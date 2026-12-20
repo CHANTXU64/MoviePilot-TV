@@ -174,12 +174,15 @@ enum PlaybackTransition {
   case part(PlaybackSwitch.PartStart)
   case retry(attempted: Set<String>)
   case restore(position: Double)
+  case restart(sameSource: Bool)
 }
 
 enum PlaybackSwitch {
   case item(String, sourceID: String?, position: Double, episode: QueuedEpisode?)
   case part(String, PartStart)
   case recovery(Recovery, reason: String)
+  /// 中断后由用户发起。nil 重取当前文件，指定版本时按手动选版处理。
+  case restart(versionID: String?)
 
   /// 顺序连播不能跳过下一段的片头，菜单选段沿用该段的续播点，跨段拖动只采用指定的段内时间。
   enum PartStart {
@@ -203,10 +206,48 @@ enum PlaybackSwitch {
     return false
   }
 
+  var isRestart: Bool {
+    if case .restart = self { return true }
+    return false
+  }
+
+  /// 当前段可能有独立的流编号。版本菜单和中断换版都以主条目的版本为准。
+  static func alternatives(to playback: PreparedPlayback) -> [ServerMediaSource] {
+    let counts = Dictionary(grouping: playback.versionSources, by: \.id)
+    return playback.versionSources.filter {
+      $0.isDirectlyPlayable && $0.versionHint != .extra && !$0.id.isEmpty
+        && $0.id != playback.versionSource.id && counts[$0.id]?.count == 1
+    }
+  }
+
   func prepare(
     from original: PreparedPlayback, read: PlaybackProgressRead, resolver: EpisodeResolver
   ) async throws -> (PreparedPlayback, PlaybackTransition) {
     switch self {
+    case .restart(let versionID):
+      let connection = original.connection
+      if let versionID {
+        guard Self.alternatives(to: original).contains(where: { $0.id == versionID }) else {
+          throw PlaybackError.notFound
+        }
+        let stream = try await connection.prepareStream(for: original.item, version: .manual(versionID))
+        guard stream.source.id == versionID, stream.source.versionHint != .extra, !stream.isExtra
+        else { throw PlaybackError.notFound }
+        var next = PreparedPlayback(connection: connection, stream: stream, episode: original.episode)
+        if original.isAdditionalPart { next = try await next.resumingParts(using: read) }
+        return (next, .restart(sameSource: false))
+      }
+      // 重新请求 PlaybackInfo，使用新的播放会话和地址。后续段必须按自己的文件和流编号取流。
+      let item = original.isAdditionalPart ? original.stream.item : original.item
+      var stream = try await connection.prepareStream(for: item, version: .fallback(original.stream.source.id))
+      guard stream.item.id == original.stream.item.id, stream.source.id == original.stream.source.id,
+        (stream.source.itemID ?? item.id) == (original.stream.source.itemID ?? item.id)
+      else { throw PlaybackError.notFound }
+      stream.versionPreference = original.stream.versionPreference
+      let next = PreparedPlayback(
+        connection: connection, stream: stream, episode: original.episode, continuing: original.isAdditionalPart ? original : nil)
+      guard next.isExtraVersion == original.isExtraVersion else { throw PlaybackError.notFound }
+      return (next, .restart(sameSource: true))
     case .recovery(let action, let reason):
       return try await PlaybackPreparation.prepare(original, recovering: action, reason: reason)
     case .part(let id, let start):

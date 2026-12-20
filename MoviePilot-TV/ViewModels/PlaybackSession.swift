@@ -49,6 +49,16 @@ final class PlaybackSession: Identifiable {
     let recovery: PlaybackSwitch.Recovery?
   }
   var onFailure: ((Failure) -> Void)?
+  /// 画面落点用于重开文件，允许写回的观看位置仍由正片进度保护决定。
+  struct Interruption {
+    let message: String
+    let position: Double
+    let progress: WatchProgress?
+    let tracks: AetherPlayer.RestartSettings?
+  }
+  private(set) var interruption: Interruption?
+  var onInterruption: ((String) -> Void)?
+  private var restart: Interruption?
   /// 播放器内的换版和分段读取提示。
   var onNotice: ((String) -> Void)?
   /// 首帧前自动换上的版本已就绪，播放界面要重新准备并起播。手动换版仍走原来的 completion。
@@ -163,6 +173,16 @@ final class PlaybackSession: Identifiable {
 
   private var currentSeconds: Double { mainProgress.position }
 
+  private var recoveryPosition: Double {
+    if isPlayingSecondaryTitle, let player {
+      // 光盘重开时引擎先把时钟清零，副标题第一次确认位置前沿用请求的落点。
+      let time = mainProgress.disc?.secondaryPosition ?? player.loadedStartTime ?? player.position
+      return time.isFinite ? max(0, time) : 0
+    }
+    if case .afterSeek(_, let latest?) = viewingState { return latest }
+    return currentSeconds
+  }
+
   /// 首帧前退出时，继续使用起播位置作为观看进度。
   nonisolated static func reportedPosition(confirmed: Double?, startPosition: Double) -> Double {
     let seconds = confirmed ?? startPosition
@@ -171,17 +191,21 @@ final class PlaybackSession: Identifiable {
 
   /// 起播当前条目：播放界面出现时，以及换条目后各调用一次。
   func start(autoplay: Bool = true, onParts: @escaping ([PlaybackPart]) -> Void = { _ in }) {
-    guard !isStopped, !isItemLoaded, scope.canContinue else { return }
+    guard !isStopped, !isItemLoaded, interruption == nil, scope.canContinue else { return }
     let player = makePlayer()
     if playerObservation == nil { observe(player) }
     PlaybackEngineLog.attach(self)
     PlaybackEngineLog.unregister(registeredLogSecrets)
-    let payload = prepared.stream.primary.payload
+    var payload = prepared.stream.primary.payload
+    let secondary = mainProgress.disc?.loadedAsMain == false
+    if secondary { payload.externalSubtitles = [] }
     registeredLogSecrets = PlaybackEngineLog.register(secretsIn: payload)
-    let startPosition = mainProgress.start
+    let startPosition = secondary ? restart?.position ?? 0 : mainProgress.start
     player.load(
       payload, startTime: startPosition > 0 ? startPosition : nil,
-      selection: trackSelection(forMainTitle: true), autoplay: autoplay)
+      selection: trackSelection(forMainTitle: !secondary), autoplay: autoplay,
+      restarting: restart?.tracks)
+    restart = nil
     guard !isStopped else { return }
     itemDidLoad(isPaused: !autoplay)
     if prepared.needsParts {
@@ -286,11 +310,11 @@ final class PlaybackSession: Identifiable {
     return true
   }
 
-  /// 片源没带片长，或拖动跨段时的分界与实测片长可能不同：采用位置前按起播意图核对，越界则从头重载。
+  /// 片源片长缺失、跨段跳转或同源重试时，以引擎实测片长核对落点。
   @discardableResult
   private func correctStartOvershootIfNeeded() -> Bool {
     guard !isStopped, isItemLoaded, let player,
-      mainProgress.isPartSeek || (prepared.stream.source.runtimeSeconds ?? 0) <= 0,
+      mainProgress.needsMeasuredDuration || (prepared.stream.source.runtimeSeconds ?? 0) <= 0,
       let duration = player.settledDuration,
       mainProgress.startOvershoots(duration: duration)
     else { return false }
@@ -323,7 +347,7 @@ final class PlaybackSession: Identifiable {
     let sameFile = !next.isAdditionalPart && !prepared.isAdditionalPart && next.item.id == item.id
       && next.connection.serverName == connection.serverName && next.connection.userID == userID
     if isItemLoaded, player?.firstFrameAt != nil { mainProgress.didShowFrame() }
-    let ended = endCurrentItem()
+    let ended = endCurrentItem() ?? interruption?.progress
     var next = next
     if case .part = transition {
       if let ended { next.item.record(ended) }
@@ -333,13 +357,20 @@ final class PlaybackSession: Identifiable {
       }
     }
     let progress = mainProgress.replacing(
-      with: next, transition: transition, sameFile: sameFile, ended: ended, leaving: mediaSource)
+      with: next, transition: transition, sameFile: sameFile, ended: ended, leaving: mediaSource,
+      interruptedAt: interruption?.position)
+    if case .restart(sameSource: true) = transition { restart = interruption }
+    interruption = nil
     player?.handOverForItemReplacement()
     loggedEngineMessages = 0
     self.startup = startup
     prepared = next
     mainProgress = progress
-    viewingState = progress.isPartSeek ? .afterSeek() : .watching
+    if restart != nil, case .afterSeek = viewingState {
+      viewingState = .afterSeek()
+    } else {
+      viewingState = progress.isPartSeek ? .afterSeek() : .watching
+    }
     lastReportedPause = false
   }
 
@@ -356,6 +387,9 @@ final class PlaybackSession: Identifiable {
     PlaybackEngineLog.unregister(registeredLogSecrets)
     registeredLogSecrets = []
     onFailure = nil
+    onInterruption = nil
+    interruption = nil
+    restart = nil
     onNotice = nil
     onAutomaticItemReplaced = nil
   }
@@ -414,7 +448,7 @@ final class PlaybackSession: Identifiable {
     let duration = prepared.durationSeconds(playerSeconds: player?.duration)
     let completion = completionSeconds(duration: duration)
     // 从服务端记录的片尾位置续播时，按通常的 90% 判定，避免一打开就清掉续播点。
-    let hasReachedCredits = completion.map { mainProgress.start < $0 && position >= $0 } ?? false
+    let hasReachedCredits = completion.map { mainProgress.viewingStart < $0 && position >= $0 } ?? false
     return WatchProgress(
       itemID: prepared.stream.item.id,
       completed: hasReachedCredits || PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: duration),
@@ -477,6 +511,7 @@ final class PlaybackSession: Identifiable {
       if isItemLoaded, !prepared.isAdditionalPart, policy == .retryAudio, retryAudioAfterNoOutput() { return }
       if player?.firstFrameAt != nil { mainProgress.didShowFrame() }
       let beforeFirstFrame = mainProgress.isStarting
+      let canRestart = isItemLoaded && (!beforeFirstFrame || mainProgress.isRestarting)
       var recovery = isItemLoaded ? mainProgress.fail() : nil
       // 菜单切到花絮失败仍可回切原版本。没有可回切目标时，不把正片当作花絮的替代品。
       if case .next = recovery {
@@ -485,6 +520,13 @@ final class PlaybackSession: Identifiable {
       }
       let message = PlaybackFailureMessage.message(
         for: failure, source: mediaSource, beforeFirstFrame: beforeFirstFrame)
+      if canRestart {
+        // 文件已经失效，立即结束它的服务器会话。等待用户选择期间不再上报或重复写回。
+        let position = recoveryPosition
+        let tracks = player?.restartSettings
+        let progress = endCurrentItem() ?? mainProgress.held
+        interruption = Interruption(message: message, position: position, progress: progress, tracks: tracks)
+      }
       onFailure?(Failure(message: message, recovery: recovery))
     case .statusChanged(.paused):
       handlePauseChange(isPaused: true)
@@ -493,7 +535,9 @@ final class PlaybackSession: Identifiable {
     case .seekStarted:
       if isItemLoaded, !isPlayingSecondaryTitle { viewingState = .afterSeek() }
     case .seekLanded(let position):
-      if case .afterSeek = viewingState, !isPlayingSecondaryTitle {
+      if isPlayingSecondaryTitle {
+        mainProgress.confirmSecondaryPosition(position)
+      } else if case .afterSeek = viewingState {
         viewingState = .afterSeek(latestPosition: position)
       }
     case .positionConfirmed(let position, let isPlaying):
@@ -501,7 +545,10 @@ final class PlaybackSession: Identifiable {
       if correctStartOvershootIfNeeded() { return }
       if mainProgress.isAwayFromMainTitle {
         if restoreClampedMainTitleIfNeeded() { return }
-        guard !isPlayingSecondaryTitle else { return }
+        if isPlayingSecondaryTitle {
+          mainProgress.confirmSecondaryPosition(position)
+          return
+        }
         mainProgress.returnedToMainTitle()
         confirmViewingPosition(position, isPlaying: isPlaying)
         lastReportedPause = player?.status == .paused
@@ -576,15 +623,7 @@ final class PlaybackSession: Identifiable {
       }
     }
     // 重载沿用画面落点；跳转观察期内的观看记录仍停在跳转前，光盘副标题也有自己的时钟。
-    let position: Double
-    if isPlayingSecondaryTitle {
-      position = player.position
-    } else if case .afterSeek(_, let latest?) = viewingState {
-      position = latest
-    } else {
-      position = currentSeconds
-    }
-    return player.retryAudio(after: failedID, at: position)
+    return player.retryAudio(after: failedID, at: recoveryPosition)
   }
 
   /// 记忆里那条音轨就是这次失败的那条？同特征的轨可能不止一条，只比特征会删掉没错的那条。
@@ -605,7 +644,7 @@ final class PlaybackSession: Identifiable {
     _ event: PlaybackReportEvent, isPaused: Bool, position: Double, kind: PlaybackReporter.Kind = .progress
   ) {
     // Emby 的观看记录属于条目。花絮连开始、停止也不发，避免服务器自行更新正片进度。
-    guard mainProgress.canReport(selected: player?.selectedDiscTitleID),
+    guard mainProgress.canReport(event, selected: player?.selectedDiscTitleID),
       prepared.stream.capabilities.contains(.reportsSession) else { return }
     let stream = prepared.stream
     let connection = prepared.connection
@@ -675,11 +714,14 @@ extension PlaybackSession {
       /// 当前这次切标题载入是否按正片上下文打开（含续播点、外挂字幕和服务器轨道映射）。
       /// 请求副标题时为 false；若引擎将副标题请求夹取回主标题，须按正片上下文重载后才算回到正片。
       var loadedAsMain = false
+      /// 副标题有自己的时钟，只用于重开当前标题。
+      var secondaryPosition: Double?
     }
 
     /// 出画后失败仍要保存最后一次观看位置，首帧前失败只结束服务器播放会话。
     private enum Phase {
       case starting(PlaybackSwitch.Recovery?)
+      case restarting
       case playing
       case failedBeforeFrame(PlaybackSwitch.Recovery?)
       case failedAfterFrame
@@ -688,12 +730,16 @@ extension PlaybackSession {
     private var phase: Phase
     var isStarting: Bool {
       if case .starting = phase { return true }
+      return isRestarting
+    }
+    var isRestarting: Bool {
+      if case .restarting = phase { return true }
       return false
     }
     var hasFailed: Bool {
       switch phase {
       case .failedBeforeFrame, .failedAfterFrame: true
-      case .starting, .playing: false
+      case .starting, .restarting, .playing: false
       }
     }
     var isPartSeek: Bool {
@@ -703,10 +749,14 @@ extension PlaybackSession {
 
     var canWriteProgress: Bool {
       if case .failedBeforeFrame = phase { return false }
-      return !isExtraVersion && (!isPartSeek || confirmed != nil)
+      if case .failedAfterFrame = phase, held == nil, position == 0 { return false }
+      return !isRestarting && !isExtraVersion && (!isPartSeek || confirmed != nil)
     }
 
-    func canReport(selected: Int?) -> Bool { !hasFailed && !isAwayFromMain(selected: selected) }
+    func canReport(_ event: PlaybackReportEvent, selected: Int?) -> Bool {
+      // 重试副标题也会取得新的播放会话。开始和停止都用冻结的正片位置，中途不上报副标题的时间。
+      !hasFailed && !isExtraVersion && (event == .start || !isOnSecondaryTitle(selected: selected))
+    }
 
     mutating func didShowFrame() {
       if isStarting { phase = .playing }
@@ -717,6 +767,9 @@ extension PlaybackSession {
       case .starting(let action):
         phase = .failedBeforeFrame(action)
         return action
+      case .restarting:
+        phase = .failedBeforeFrame(nil)
+        return nil
       case .playing:
         phase = .failedAfterFrame
         return nil
@@ -733,7 +786,7 @@ extension PlaybackSession {
       case .starting(let action), .failedBeforeFrame(let action):
         if case .previous = action { return action }
         return nil
-      case .failedAfterFrame:
+      case .restarting, .failedAfterFrame:
         return nil
       }
     }
@@ -744,6 +797,10 @@ extension PlaybackSession {
     private let intent: StartIntent
     /// 本次载入的起播点。
     private(set) var start: Double
+    /// 同源重试只重开文件，是否从片尾之前看过来仍按本次观看的原始起点判断。
+    private var startBeforeInterruption: Double?
+    var viewingStart: Double { startBeforeInterruption ?? start }
+    var needsMeasuredDuration: Bool { isPartSeek || startBeforeInterruption != nil }
     /// 本次载入最近采用的正片位置。
     private(set) var confirmed: Double?
     /// 保护期间写回的条目观看进度，只放正片的进度。
@@ -783,9 +840,34 @@ extension PlaybackSession {
 
     func replacing(
       with next: PreparedPlayback, transition: PlaybackTransition, sameFile: Bool,
-      ended: WatchProgress?, leaving source: ServerMediaSource
+      ended: WatchProgress?, leaving source: ServerMediaSource, interruptedAt: Double?
     ) -> Self {
       switch transition {
+      case .restart(let sameSource):
+        // 同一段直接回到中断点，不套用日常续播的片头和片尾门槛。跨版本的后续段各有自己的时钟。
+        let target = interruptedAt ?? position
+        var result: Self
+        if sameSource {
+          // 已播放到的落点可能超过服务器的旧片长。这里只交给引擎，实测片长到达后再核对。
+          let nextIntent: StartIntent
+          if isExtraVersion || disc != nil {
+            nextIntent = intent
+          } else if isPartSeek && confirmed == nil {
+            nextIntent = .partSeek(target: target)
+          } else {
+            nextIntent = .carryOver(requested: target)
+          }
+          result = Self(next, intent: nextIntent, held: held ?? ended)
+          result.start = disc == nil ? target : position
+          result.startBeforeInterruption = viewingStart
+          result.disc = disc
+        } else if sameFile {
+          result = Self(next, intent: .carryOver(requested: retainedMainPosition ?? target), held: held ?? ended)
+        } else {
+          result = .firstLoad(next, at: next.resumePosition ?? 0)
+        }
+        result.phase = .restarting
+        return result
       case .part(.automatic):
         return Self(next, intent: .carryOver(requested: 0), held: nil)
       case .resume, .part(.manual):
@@ -854,6 +936,7 @@ extension PlaybackSession {
     mutating func startOvershoots(duration: Double) -> Bool {
       guard confirmed == nil, disc == nil, duration > 0, duration != checkedDuration else { return false }
       checkedDuration = duration
+      if startBeforeInterruption != nil { return start >= duration }
       return intent.restarts(from: start, duration: duration)
     }
 
@@ -861,6 +944,7 @@ extension PlaybackSession {
     /// （`holdResumePoint`），重载后采用位置前仍写回它。
     mutating func restartFromBeginning() {
       start = 0
+      startBeforeInterruption = nil
     }
 
     /// 离开光盘正片标题。没有保留进度时改为保留离开时的正片进度（花絮版本不写回，不保留）。
@@ -870,7 +954,14 @@ extension PlaybackSession {
       disc = DiscExcursion(mainID: mainID, tracks: tracks)
     }
 
-    mutating func loadingDiscTitle(asMain: Bool) { disc?.loadedAsMain = asMain }
+    mutating func loadingDiscTitle(asMain: Bool) {
+      disc?.loadedAsMain = asMain
+      disc?.secondaryPosition = nil
+    }
+
+    mutating func confirmSecondaryPosition(_ position: Double) {
+      disc?.secondaryPosition = position
+    }
 
     mutating func discTracksChanged(_ tracks: PlaybackTrackIndices) { disc?.tracks = tracks }
 

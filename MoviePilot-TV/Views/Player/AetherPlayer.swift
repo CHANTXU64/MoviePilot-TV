@@ -404,7 +404,31 @@ final class AetherPlayer {
   /// 同一文件重载时，字幕要等轨道表重新就绪再应用。中途再次换轨沿用同一份选择。
   private struct ReloadState {
     let subtitle: SubtitleIntent
+    let disabledSubtitleID: Int?
     let subtitleDelay: Double
+  }
+
+  /// 用户重试同一个文件时保留的选择。播放地址、请求头、字幕地址一律从新载荷取。
+  struct RestartSettings {
+    fileprivate let audio: Int32?
+    fileprivate let audioDelay: Double
+    fileprivate let subtitle: TrackSelectionPolicy.SubtitleDecision?
+    fileprivate let disabledSubtitleID: Int?
+    fileprivate let externalIDs: [Int: Int]
+    fileprivate let subtitleDelay: Double
+    fileprivate let style: SubtitleStylePreference
+    fileprivate let discTitle: DiscTitle?
+  }
+
+  var restartSettings: RestartSettings {
+    let choice = (active.reloadState?.subtitle ?? active.subtitleIntent).confirmed
+    return RestartSettings(
+      audio: active.lastAudio ?? active.selection.forcedAudioStreamIndex,
+      audioDelay: active.audioDelay, subtitle: choice, disabledSubtitleID: disabledSubtitleTrackID,
+      externalIDs: PlaybackTrackIndexMap.externalSubtitleIDs(
+        active.payload?.externalSubtitles ?? [], source: active.selection.source),
+      subtitleDelay: active.reloadState?.subtitleDelay ?? subtitles.delay,
+      style: subtitleStyle, discTitle: active.payload?.discTitle)
   }
 
   /// 只属于一次 TV 载入的状态。`load` 整份换新，换光盘标题时只沿用 `load` 里列出的几项；换条目交接和停止换成空的。
@@ -433,6 +457,7 @@ final class AetherPlayer {
 
     var trackMap = PlaybackTrackIndexMap()
     var pendingAudio: PendingAudio?
+    var lastAudio: Int32?
     var failedAudioTrackIDs: Set<Int> = []
     var didConfirmInitialTracks = false
     var subtitleIntent: SubtitleIntent = .automatic(excluding: [])
@@ -463,6 +488,7 @@ final class AetherPlayer {
   private struct LoadPresentation {
     var subtitleMode: TrackSettings.Mode = .off
     var selectedSubtitleTrackID: Int?
+    var disabledSubtitleTrackID: Int?
     var loadingSubtitleTrackID: Int?
     var subtitleSelectionFailure: UUID?
     var hasDroppedAudio = false
@@ -476,6 +502,11 @@ final class AetherPlayer {
   var hasDroppedAudio: Bool { presentation.hasDroppedAudio }
   /// 正在显示的字幕轨；字幕关闭时为 nil。
   var selectedSubtitleTrackID: Int? { presentation.selectedSubtitleTrackID }
+  /// 关闭字幕时保留的轨道。与正在显示的轨道一起随载荷重映射或清除。
+  var disabledSubtitleTrackID: Int? {
+    get { presentation.disabledSubtitleTrackID }
+    set { presentation.disabledSubtitleTrackID = newValue }
+  }
   var loadingSubtitleTrackID: Int? { presentation.loadingSubtitleTrackID }
   var subtitleSelectionFailure: UUID? { presentation.subtitleSelectionFailure }
   var subtitleMode: TrackSettings.Mode { presentation.subtitleMode }
@@ -630,13 +661,40 @@ final class AetherPlayer {
   // MARK: 控制
 
   /// 换集时只根据新片源算起播偏好。暂停时跨段跳转也要保持暂停。
-  func load(_ payload: PlaybackPayload, startTime: Double?, selection: TrackSelectionPolicy, autoplay: Bool = true) {
-    load(payload, startTime: startTime, selection: selection, autoplay: autoplay, restoring: nil)
+  func load(
+    _ payload: PlaybackPayload, startTime: Double?, selection: TrackSelectionPolicy, autoplay: Bool = true,
+    restarting settings: RestartSettings? = nil
+  ) {
+    guard let settings else {
+      load(payload, startTime: startTime, selection: selection, autoplay: autoplay, restoring: nil)
+      return
+    }
+    var payload = payload
+    payload.discTitle = settings.discTitle
+    var selection = selection
+    selection.forcedAudioStreamIndex = settings.audio
+    selection.memory.subtitleStyle = settings.style
+    let externalIDs = PlaybackTrackIndexMap.externalSubtitleIDs(payload.externalSubtitles, source: selection.source)
+    func restoredID(_ id: Int) -> Int? {
+      guard id >= PlayerTrack.externalSubtitleID(at: 0) else { return id }
+      guard let index = settings.externalIDs.first(where: { $0.value == id })?.key else { return nil }
+      return externalIDs[index]
+    }
+    let choice = settings.subtitle.map { previous -> SubtitleChoice in
+      guard let id = previous.id else { return previous }
+      guard let restored = restoredID(id) else { return .off }
+      return SubtitleChoice(id: restored, mode: previous.mode, filterImages: previous.filterImages)
+    }
+    let state = ReloadState(
+      subtitle: choice.map(SubtitleIntent.settled) ?? .automatic(excluding: []),
+      disabledSubtitleID: settings.disabledSubtitleID.flatMap(restoredID), subtitleDelay: settings.subtitleDelay)
+    load(payload, startTime: startTime, selection: selection, autoplay: autoplay,
+      restoring: state, audioDelay: settings.audioDelay)
   }
 
   private func load(
     _ payload: PlaybackPayload, startTime: Double?, selection: TrackSelectionPolicy, autoplay: Bool,
-    restoring reload: ReloadState?
+    restoring reload: ReloadState?, audioDelay: Double? = nil
   ) {
     // 记忆里还没落下系统样式时，用账号默认补上（设备级旧样式的迁移可能晚于上一次记样式）。
     let defaultStyle = selection.settings.subtitleStyle
@@ -654,13 +712,14 @@ final class AetherPlayer {
       next.failedAudioTrackIDs = active.failedAudioTrackIDs
       next.reloadState = reload
       nextPresentation.subtitleMode = presentation.subtitleMode
+      nextPresentation.disabledSubtitleTrackID = reload.disabledSubtitleID
       nextPresentation.hasDroppedAudio = presentation.hasDroppedAudio
     }
     // 同盘换标题与同片重载都延续本次起播。换条目才清除首帧记录和音频偏移。
     if payload.discTitle != nil || reload != nil {
       next.returnedAt = active.returnedAt
       next.firstFrameAt = active.firstFrameAt
-      next.audioDelay = active.audioDelay
+      next.audioDelay = audioDelay ?? active.audioDelay
     }
     if payload.discTitle != nil {
       nextPresentation.discTitles = presentation.discTitles
@@ -873,6 +932,7 @@ final class AetherPlayer {
     selection.memory.subtitleStyle = subtitleStyle
     let state = active.reloadState ?? ReloadState(
       subtitle: active.isReturned ? active.subtitleIntent : .automatic(excluding: []),
+      disabledSubtitleID: disabledSubtitleTrackID,
       subtitleDelay: subtitles.delay)
     load(payload, startTime: position > 0 ? position : nil, selection: selection, autoplay: active.autoplay, restoring: state)
   }
@@ -882,6 +942,7 @@ final class AetherPlayer {
     func setAudioTracksForTesting(_ tracks: [PlayerTrack], selected: Int?) {
       audioTracks = tracks
       selectedAudioTrackID = selected
+      active.lastAudio = selected.flatMap(Int32.init(exactly:))
     }
   #endif
 
@@ -1409,6 +1470,7 @@ final class AetherPlayer {
       player.scheduleUpdate()
     }
     receive(signals.activeAudioTrackIndex) { player, id in
+      if let id { player.active.lastAudio = Int32(exactly: id) }
       player.selectedAudioTrackID = id
       player.scheduleUpdate()
     }
@@ -1423,7 +1485,7 @@ final class AetherPlayer {
     NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in
-        guard let self, self.engine?.needsForegroundVideoRestore == true else { return }
+        guard let self, !self.active.isFailureReported, self.engine?.needsForegroundVideoRestore == true else { return }
         self.restoreVideo(playing: false)
       }
       .store(in: &subscriptions)

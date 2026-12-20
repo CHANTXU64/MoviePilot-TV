@@ -472,36 +472,38 @@ nonisolated struct PlaybackMetadata: Equatable, Sendable {
   /// 播放器标题：电影只有片名；剧集主标题是「第 N 季 第 M 集 · 集名」，副标题是剧名。
   func playerTitles(isEpisode: Bool) -> (primary: String, secondary: String?) {
     guard isEpisode else { return (title ?? "", nil) }
-    return PlaybackTitles.episode(
-      name: title, seasonNumber: seasonNumber, episodeNumber: episodeNumber, seriesName: seriesName)
+    let parts = episodeTitleParts
+    return (PlaybackTitles.join([parts.numbers, parts.name]), parts.series)
+  }
+
+  /// 窄面板里让集名单独占一行，省略占位集名时则在季集号前换行。
+  /// 剧名和集名本身也可能带「·」，按原始字段分行。
+  var episodeTitleLines: (heading: String, detail: String)? {
+    let parts = episodeTitleParts
+    let heading = PlaybackTitles.join([parts.series, parts.name == nil ? nil : parts.numbers])
+    guard !heading.isEmpty, let detail = parts.name ?? parts.numbers else { return nil }
+    return (heading, detail)
+  }
+
+  private var episodeTitleParts: (series: String?, numbers: String?, name: String?) {
+    let numbers = episodeNumber.map { episode in
+      (seasonNumber.map { "第 \($0) 季 " } ?? "") + "第 \(episode) 集"
+    }
+    let name = trimmedNonEmpty([title]).flatMap { name in
+      numbers != nil && PlaybackTitles.isPlaceholderEpisodeName(name, episodeNumber: episodeNumber) ? nil : name
+    }
+    return (trimmedNonEmpty([seriesName]), numbers, name)
   }
 }
 
 /// 剧集标题的拼法，服务器条目和 MoviePilot 集列表共用。
 nonisolated enum PlaybackTitles {
-  /// 主标题是「第 N 季 第 M 集 · 集名」，副标题是剧名。集名只是「第 M 集」「Episode M」这类占位时省略，避免重复。
-  static func episode(
-    name: String?, seasonNumber: Int?, episodeNumber: Int?, seriesName: String?
-  ) -> (primary: String, secondary: String?) {
-    var parts: [String] = []
-    if let season = seasonNumber, let episode = episodeNumber {
-      parts.append("第 \(season) 季 第 \(episode) 集")
-    } else if let episode = episodeNumber {
-      parts.append("第 \(episode) 集")
-    }
-    if let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
-      parts.isEmpty || !isPlaceholderEpisodeName(name, episodeNumber: episodeNumber)
-    {
-      parts.append(name)
-    }
-    return (parts.joined(separator: " · "), trimmedNonEmpty([seriesName]))
+  static func singleLine(_ titles: (primary: String, secondary: String?)) -> String {
+    join([titles.secondary, titles.primary])
   }
 
-  static func singleLine(_ titles: (primary: String, secondary: String?)) -> String {
-    [titles.secondary, titles.primary]
-      .compactMap { $0 }
-      .filter { !$0.isEmpty }
-      .joined(separator: " · ")
+  static func join(_ parts: [String?]) -> String {
+    parts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
   }
 
   /// 「第1集」「第一集」「第 1 话」「Episode 1」「EP01」「E1」这类没有信息量的集名。

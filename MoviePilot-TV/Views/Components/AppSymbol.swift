@@ -79,6 +79,10 @@ nonisolated enum AppSymbol {
   static let site = "globe"
   /// 搜索来源、媒体数据源。
   static let mediaSource = "server.rack"
+  /// 播放中断时说明的版本、分段和所在服务器。
+  static let playbackVersion = movie
+  static let playbackPart = collection
+  static let playbackServer = mediaSource
   /// 入库状态（已入库、部分缺失、缺失）。
   static let libraryStatus = "film.stack"
   static let language = "character.bubble"
@@ -155,6 +159,8 @@ nonisolated enum AppSymbol {
   /// 更多播放操作；带圈的省略号已是 `loading`，这里用不带圈的。
   static let playerMenu = "ellipsis"
   static let closePlayer = "xmark"
+  /// 播放中断后改播同一部片的其他版本。
+  static let switchVersion = "arrow.left.arrow.right"
   /// 收起播放器底部面板；`chevron.down` 已是 `sortDescending`。
   static let collapsePanel = "chevron.compact.down"
   /// 跳到系统设置等其他 App：和「跳转媒体库」同一个图标。

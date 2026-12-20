@@ -1051,6 +1051,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     session.onFailure = { [weak self, weak session] failure in
       // 已有切换时由它的结果决定去向，旧文件不能再取消切换，也不能在新请求失败后继续播放。
       guard let self, let session, self.isPlaying(session), self.switchTask == nil else { return }
+      if let interruption = session.interruption {
+        session.onInterruption?(interruption.message)
+        return
+      }
       guard let action = failure.recovery else {
         self.endSession(session)
         self.failure = Failure(message: failure.message)
@@ -1095,7 +1099,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   func switchItem(
     _ request: PlaybackSwitch, in session: PlaybackSession, completion: @escaping (SwitchResult) -> Void
   ) {
-    guard scope.isActive, isPlaying(session) else {
+    guard scope.isActive, isPlaying(session),
+      request.isRestart == (session.interruption != nil), !request.isRestart || switchTask == nil
+    else {
       completion(.discarded)
       return
     }
@@ -1130,6 +1136,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           }
           session.replaceItem(with: prepared, transition: transition, startup: PlaybackStartup(requested: requested))
           result = .switched
+        case .failure(let error) where session.interruption != nil:
+          // 旧文件在准备换集时中断，换集又失败，仍然可以重试旧文件。
+          let message = PlaybackError.message(for: error)
+          result = .failed(request.isRestart ? message : session.interruption?.message ?? message)
         case .failure(let failure as PlaybackSwitch.Exhausted):
           self.endSession(session)
           self.presentVersionFailure(

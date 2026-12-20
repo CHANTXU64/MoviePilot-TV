@@ -635,6 +635,15 @@ extension VideoPlayer {
                 } onChange: { [weak self] _ in
                     self?.supplementsDidChange()
                 },
+                // 播放中断：收起控制层和面板，中断 Sheet 后面只留停住的画面。
+                ObservationToken { [weak mediaSession] in
+                    mediaSession?.interruptionMessage != nil
+                } onChange: { [weak self] interrupted in
+                    guard let self, interrupted, presentation != .hidden else { return }
+
+                    discardScrub()
+                    hideControls()
+                },
                 ObservationToken { [weak mediaSession] in
                     mediaSession?.playbackRequestStatus
                 } onChange: { [weak self] status in
@@ -813,6 +822,8 @@ extension VideoPlayer {
         }
 
         private func transition(to presentation: Presentation, focusesProgress: Bool = true) {
+            // 中断期间暂停、重试加载和缓冲都会要求露出控制层，一律保持收起，直到中断解除。
+            let presentation = mediaSession?.interruptionMessage == nil ? presentation : .hidden
 
             let wasPresentingSupplement = isPresentingSupplement
             let wasPresentingProgress = isPresentingProgress

@@ -1919,6 +1919,22 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(line(bare), "第1集")
   }
 
+  func testEpisodeTitleWrapsBetweenFieldsWithoutSplittingNames() throws {
+    let episode = PlaybackMetadata(title: "归途 · 下", seriesName: "山河 · 冬", seasonNumber: 2, episodeNumber: 12)
+    let lines = try XCTUnwrap(episode.episodeTitleLines)
+    XCTAssertEqual(lines.heading, "山河 · 冬 · 第 2 季 第 12 集")
+    XCTAssertEqual(lines.detail, "归途 · 下")
+    XCTAssertEqual(
+      PlaybackTitles.join([lines.heading, lines.detail]), PlaybackTitles.singleLine(episode.playerTitles(isEpisode: true)))
+
+    let placeholder = PlaybackMetadata(title: "EP02", seriesName: "山河", episodeNumber: 2)
+    XCTAssertEqual(placeholder.episodeTitleLines?.heading, "山河")
+    XCTAssertEqual(placeholder.episodeTitleLines?.detail, "第 2 集")
+    XCTAssertNil(PlaybackMetadata(title: "EP02", episodeNumber: 2).episodeTitleLines)
+    XCTAssertNil(PlaybackMetadata(title: "归途 · 下").episodeTitleLines)
+    XCTAssertEqual(PlaybackMetadata(title: "归途", seriesName: "山河").episodeTitleLines?.detail, "归途")
+  }
+
   @MainActor
   func testHomeCardsOfferInAppPlaybackOnlyForAdministratorMoviesAndSeriesOnPlayableEmby() throws {
     func item(_ type: String, itemID: String? = "m1") throws -> MediaServerPlayItem {
@@ -5878,35 +5894,40 @@ final class PlaybackCoordinatorTests: XCTestCase {
       let session = try await startEpisodeSession(coordinator, itemJSON: #"""
         {"Id":"e1","Type":"Episode","SeriesId":"s1","RunTimeTicks":72000000000,"UserData":{"Played":false}}
         """#)
-      let engine = EngineSignalsStandIn()
-      session.usePlayerForTesting(AetherPlayer(signalsForTesting: engine.signals))
-      session.itemDidLoadForTesting()
+      let (screen, engine) = partScreen(coordinator, session)
+      try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+      engine.finishReading(chapters: [])
       engine.hasFirstFrame = true
       session.handleCurrent(.positionConfirmed(83, isPlaying: true))
       let gate = DispatchSemaphore(value: 0)
       defer { gate.signal() }
       PlaybackURLProtocol.stub.configure {
-        $0.itemGate = gate
+        $0.playbackInfoGate = gate
         if nextFails { $0.playbackInfo = #"{"ErrorCode":"NotAllowed","MediaSources":[]}"# }
       }
       let before = PlaybackURLProtocol.stub.requests().count
-      coordinator.switchItem(to: "e2", in: session)
-      try await waitUntil { self.requestPaths(after: before).contains("GET /Users/u-admin/Items/e2") }
+      screen.playNewItem(intent: PlaybackIntent(item: BaseItemDto(id: "e2")))
+      try await waitUntil { self.requestPaths(after: before).contains("POST /Items/e2/PlaybackInfo") }
       session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "")))
       XCTAssertTrue(coordinator.session === session)
       XCTAssertNil(coordinator.failure)
       session.handleCurrent(.positionConfirmed(0, isPlaying: true))
-      PlaybackURLProtocol.stub.configure { $0.itemGate = nil }
+      XCTAssertNil(screen.interruptionMessage, "先等用户已发起的换集")
+      PlaybackURLProtocol.stub.configure { $0.playbackInfoGate = nil }
       gate.signal()
       await coordinator.switchTaskForTesting?.value
       if nextFails {
-        XCTAssertNil(coordinator.session, "两个文件都不可播，不能留在旧画面")
-        XCTAssertNotNil(coordinator.failure)
+        XCTAssertTrue(coordinator.session === session)
+        XCTAssertEqual(session.interruption?.position, 83, "换集失败仍可重试播放中断的原集")
+        XCTAssertEqual(screen.interruptionMessage, PlaybackFailureMessage.sourceRefused)
+        XCTAssertNil(coordinator.failure)
       } else {
         XCTAssertEqual(coordinator.session?.item.id, "e2")
+        XCTAssertNil(screen.interruptionMessage)
+        XCTAssertNil(session.interruption)
         XCTAssertNil(coordinator.failure)
       }
-      coordinator.endCurrentSession()
+      screen.stop()
       await coordinator.reporterForTesting.waitForQueued()
       let saved = try lastPlaybackRequestBody(path: "/Users/u-admin/Items/e1/UserData")
       XCTAssertEqual(saved["PlaybackPositionTicks"] as? Int, 830000000)
@@ -5969,7 +5990,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     }
   }
 
-  /// 出画面后的失败维持现状：不换版本，直接退出。
+  /// 出画面后的失败留在播放器，等待用户选择。
   func testPostFirstFrameFailureDoesNotSwitchVersion() async throws {
     let coordinator = makeCoordinator(makeService())
     let info = #"""
@@ -5987,8 +6008,429 @@ final class PlaybackCoordinatorTests: XCTestCase {
     session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "")))
 
     XCTAssertEqual(session.mediaSource.id, "main", "出画面后不换版")
-    XCTAssertEqual(coordinator.failure?.message, PlaybackFailureMessage.sourceRefused)
+    XCTAssertEqual(session.interruption?.message, PlaybackFailureMessage.sourceRefused)
+    XCTAssertTrue(coordinator.session === session)
+    XCTAssertNil(coordinator.failure)
+    XCTAssertNil(coordinator.switchTaskForTesting)
+    coordinator.endCurrentSession()
     XCTAssertNil(coordinator.session)
+  }
+
+  func testInterruptedPlaybackReopensSameFileAtExactTimeWithNewSessionAndTrackSettings() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSessionWithUserData(coordinator)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    let player = screen.enginePlayer
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.finishReading(chapters: [])
+    try await waitUntil { screen.canSeek && player.loadReturnedAt != nil }
+    let generation = player.generation
+    engine.activeAudioTrackIndex = 5
+    screen.playbackItem?.audioOffset = .milliseconds(250)
+    screen.playbackItem?.subtitleOffset = .milliseconds(-500)
+    screen.rate = 1.5
+    player.clockDidChange(23.5, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+    engine.pause()
+    try await waitUntil { screen.playbackRequestStatus == .paused }
+    engine.activeAudioTrackIndex = nil
+    engine.publishTransport(.error("模拟网络中断"))
+    try await waitUntil { screen.state == .error }
+    XCTAssertFalse(screen.canSeek)
+    XCTAssertTrue(screen.alternativeVersions.isEmpty)
+    XCTAssertNil(screen.startupCover)
+    XCTAssertNotNil(screen.interruptionMessage)
+    session.saveProgress()
+    screen.handlePlayerEvent(.statusChanged(.ended), generation: generation)
+    XCTAssertFalse(screen.isStopped)
+    await coordinator.reporterForTesting.waitForQueued()
+    let oldStop = try lastPlaybackRequestBody(path: "/Sessions/Playing/Stopped")
+    XCTAssertEqual(oldStop["PlaySessionId"] as? String, "ps1")
+    let saved = try lastPlaybackRequestBody(path: "/Users/u-admin/Items/e1/UserData")
+    XCTAssertEqual(saved["PlaybackPositionTicks"] as? Int, 235_000_000)
+    PlaybackURLProtocol.stub.configure {
+      $0.playbackInfo = Self.playbackInfo(container: "mkv").replacingOccurrences(of: "ps1", with: "ps2")
+    }
+    screen.retryPlayback()
+    screen.retryPlayback()
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertNil(screen.interruptionMessage)
+    XCTAssertEqual(session.playback.stream.playSessionID, "ps2")
+    XCTAssertEqual(player.generation, generation + 1)
+    XCTAssertEqual(player.loadedStartTime, 23.5)
+    XCTAssertEqual(player.loadedPreferences?.audioSourceStreamIndex, 5)
+    XCTAssertEqual(screen.playbackItem?.audioOffset, .milliseconds(250))
+    XCTAssertEqual(screen.playbackItem?.subtitleOffset, .milliseconds(-500))
+    XCTAssertEqual(screen.rate, 1.5)
+    try await engine.waitUntilEngineTakesOver(player)
+    XCTAssertEqual(engine.requestedAutoplay, false)
+    engine.becomeReadyPaused()
+    try await waitUntil { player.loadReturnedAt != nil }
+    XCTAssertEqual(player.subtitles.delay, -0.5)
+    session.handle(.failed(.init(kind: "vodSourceFailed", message: "")), generation: generation)
+    XCTAssertNil(session.interruption, "旧回调不应打断新会话")
+    screen.stop()
+    await coordinator.reporterForTesting.waitForQueued()
+    let requests = PlaybackURLProtocol.stub.requests()
+    XCTAssertEqual(requests.filter { $0.url.path.hasSuffix("/PlaybackInfo") }.count, 2)
+    XCTAssertEqual(requests.filter { $0.url.path.hasSuffix("/Stopped") }.count, 2)
+    XCTAssertEqual(requests.filter { $0.url.path.hasSuffix("/UserData") && $0.method == "POST" }.count, 1)
+  }
+
+  func testInterruptedPlaybackUsesMeasuredDurationWhenServerRuntimeIsStale() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator, playbackInfo: #"""
+      {"MediaSources":[{"Id":"main","Container":"mkv","RunTimeTicks":36000000000}]}
+      """#)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    let player = screen.enginePlayer
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.duration = 5400
+    engine.finishReading(chapters: [])
+    try await waitUntil { player.settledDuration == 5400 }
+    session.handleCurrent(.positionConfirmed(4000, isPlaying: true))
+    session.handleCurrent(.failed(.init(kind: "vodSourceFailed", message: "")))
+    screen.retryPlayback()
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(player.loadedStartTime, 4000)
+    let generation = player.generation
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.duration = 5400
+    engine.finishReading(chapters: [])
+    try await waitUntil { player.settledDuration == 5400 }
+    XCTAssertEqual(player.generation, generation)
+    session.handleCurrent(.positionConfirmed(4001, isPlaying: true))
+    XCTAssertEqual(session.watchProgress(at: 4001).durationSeconds, 5400)
+    XCTAssertFalse(session.watchProgress(at: 4001).completed)
+
+    // 同一个地址换成了更短的文件时，等引擎确认越界才回到开头。
+    session.handleCurrent(.failed(.init(kind: "vodSourceFailed", message: "")))
+    screen.retryPlayback()
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(player.loadedStartTime, 4001)
+    try await engine.waitUntilEngineTakesOver(player)
+    let reopened = player.generation
+    engine.duration = 3500
+    engine.finishReading(chapters: [])
+    try await waitUntil { player.generation != reopened }
+    XCTAssertNil(player.loadedStartTime)
+    XCTAssertEqual(session.watchProgress(at: 0).positionSeconds, 4001)
+  }
+
+  func testInterruptedPlaybackKeepsCreditsRuleAcrossRepeatedRetries() async throws {
+    for saved: Int64 in [1800, 5800] {
+      configureMovieWithCredits(resumeAt: saved)
+      let coordinator = makeCoordinator(makeService())
+      await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
+      let session = try XCTUnwrap(coordinator.session)
+      let (screen, engine) = partScreen(coordinator, session)
+      for position in [5800.0, 5805.0] {
+        try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+        engine.finishReading(chapters: [])
+        session.handleCurrent(.positionConfirmed(position, isPlaying: true))
+        session.handleCurrent(.failed(.init(kind: "vodSourceFailed", message: "")))
+        XCTAssertEqual(session.interruption?.progress?.completed, saved == 1800)
+        screen.retryPlayback()
+        await coordinator.switchTaskForTesting?.value
+        XCTAssertEqual(screen.enginePlayer.loadedStartTime, position)
+      }
+      session.handleCurrent(.positionConfirmed(5810, isPlaying: true))
+      screen.stop()
+      await coordinator.reporterForTesting.waitForQueued()
+      let data = try lastPlaybackRequestBody(path: "/Users/u-admin/Items/m1/UserData")
+      XCTAssertEqual(data["Played"] as? Bool, saved == 1800)
+      XCTAssertEqual(data["PlaybackPositionTicks"] as? Int64, saved == 1800 ? 0 : 58_100_000_000)
+    }
+  }
+
+  func testInterruptedPlaybackRetriesDiscExtraWithoutLosingItsPositionOrReportingItAsMain() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator, playbackInfo: #"""
+      {"PlaySessionId":"initial","MediaSources":[{"Id":"disc","Container":"iso","RunTimeTicks":72000000000}]}
+      """#)
+    let (screen, engine) = partScreen(coordinator, session)
+    let player = screen.enginePlayer
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.discTitles = [.init(id: 0, durationSeconds: 7200), .init(id: 1, durationSeconds: 300)]
+    engine.selectedDiscTitleID = 0
+    engine.finishReading(chapters: [])
+    try await waitUntil { screen.canControlPlayback }
+    session.handleCurrent(.positionConfirmed(2700, isPlaying: true))
+    screen.selectDiscTitle(1)
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.selectedDiscTitleID = 1
+    engine.finishReading(chapters: [])
+    // 同盘重载保留正片的 loadReturnedAt，等副标题完成本轮选轨才会接收新时钟。
+    try await waitUntil { player.isPlaybackReady && player.reportedTracks.subtitle == -1 }
+    player.clockDidChange(87, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+    for id in ["second", "third"] {
+      session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "")))
+      XCTAssertEqual(session.interruption?.position, 87)
+      PlaybackURLProtocol.stub.configure {
+        $0.playbackInfo = #"{"PlaySessionId":"\#(id)","MediaSources":[{"Id":"disc","Container":"iso","RunTimeTicks":72000000000}]}"#
+      }
+      screen.retryPlayback()
+      await coordinator.switchTaskForTesting?.value
+      XCTAssertEqual(player.loadedPayload?.discTitle, .id(1))
+      XCTAssertEqual(player.loadedStartTime, 87)
+      try await engine.waitUntilEngineTakesOver(player)
+    }
+    engine.discTitles = [.init(id: 0, durationSeconds: 7200), .init(id: 1, durationSeconds: 300)]
+    engine.selectedDiscTitleID = 1
+    engine.finishReading(chapters: [])
+    try await waitUntil { screen.canControlPlayback }
+    session.handleCurrent(.positionConfirmed(95, isPlaying: true))
+    screen.selectDiscTitle(0)
+    XCTAssertEqual(player.loadedStartTime, 2700)
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.selectedDiscTitleID = 0
+    engine.finishReading(chapters: [])
+    session.handleCurrent(.positionConfirmed(2701, isPlaying: true))
+    screen.stop()
+    await coordinator.reporterForTesting.waitForQueued()
+    for id in ["second", "third"] {
+      var events: [String] = []
+      for request in PlaybackURLProtocol.stub.requests() where request.url.path.hasPrefix("/Sessions/Playing") {
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+        guard body["PlaySessionId"] as? String == id else { continue }
+        events.append(request.url.path)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(body["PositionTicks"] as? Int64), 27_000_000_000)
+      }
+      XCTAssertEqual(events.first, "/Sessions/Playing")
+      XCTAssertEqual(events.last, "/Sessions/Playing/Stopped")
+      XCTAssertEqual(events.filter { $0 == "/Sessions/Playing" }.count, 1)
+    }
+  }
+
+  func testInterruptedPlaybackRequiresExplicitRetryAfterPreparationOrFirstFrameFailure() async throws {
+    let service = makeService()
+    let store = PlaybackVersionStore(profile: service.profileKey)
+    defer { store.clear() }
+    let coordinator = makeCoordinator(service)
+    let info = #"""
+      {"PlaySessionId":"ps","MediaSources":[
+        {"Id":"main","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"alt","Name":"备用","Container":"mp4","RunTimeTicks":72000000000},
+        {"Id":"extra","Name":"花絮","Container":"mkv","RunTimeTicks":9000000000}]}
+      """#
+    let session = try await startEpisodeSession(coordinator, playbackInfo: info)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.finishReading(chapters: [])
+    let failure = PlaybackFailure(kind: "sourceRefused", underlyingCode: 500, message: "")
+    session.handleCurrent(.positionConfirmed(95, isPlaying: true))
+    session.handleCurrent(.failed(failure))
+    XCTAssertEqual(screen.alternativeVersions.compactMap(\.id), ["alt"])
+    screen.retryPlayback(versionID: "extra")
+    XCTAssertNil(coordinator.switchTaskForTesting)
+    PlaybackURLProtocol.stub.configure {
+      $0.playbackInfo = #"{"MediaSources":[{"Id":"alt","Container":"mp4"}]}"#
+    }
+    screen.retryPlayback()
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(screen.state, .error)
+    XCTAssertEqual(session.mediaSource.id, "main", "原文件消失也不能擅自改播")
+    XCTAssertNotEqual(screen.interruptionMessage, PlaybackFailureMessage.sourceRefused)
+    PlaybackURLProtocol.stub.configure { $0.playbackInfo = info }
+    screen.retryPlayback()
+    await coordinator.switchTaskForTesting?.value
+    session.handleCurrent(.failed(failure))
+    XCTAssertEqual(screen.state, .error)
+    XCTAssertEqual(session.interruption?.position, 95)
+    XCTAssertNil(coordinator.switchTaskForTesting)
+    XCTAssertTrue(coordinator.session === session)
+    screen.retryPlayback(versionID: "alt")
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.mediaSource.id, "alt")
+    XCTAssertEqual(screen.enginePlayer.loadedStartTime, 95)
+    let file = ServerFileRef(server: "emby", itemID: "e1")
+    XCTAssertEqual(store.preference(for: file), .automatic)
+    session.handleCurrent(.positionConfirmed(96, isPlaying: true))
+    XCTAssertEqual(store.preference(for: file), .remembered("alt"))
+    XCTAssertNil(coordinator.failure)
+    XCTAssertNil(screen.interruptionMessage)
+  }
+
+  func testInterruptedPlaybackRestartsOnlyTheCurrentAdditionalPart() async throws {
+    configureMultipart(firstPlayed: true, secondSeconds: 75)
+    let coordinator = makeCoordinator(makeService())
+    let (screen, _) = try await readyPartScreen(coordinator)
+    let session = screen.session
+    session.handleCurrent(.positionConfirmed(88, isPlaying: true))
+    session.handleCurrent(.seekStarted)
+    session.handleCurrent(.seekLanded(110))
+    session.handleCurrent(.failed(.init(kind: "vodSourceFailed", message: "")))
+    XCTAssertEqual(screen.state, .error)
+    XCTAssertTrue(screen.alternativeVersions.isEmpty, "不能把第一段当成其他版本")
+    screen.retryPlayback()
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.playback.stream.item.id, "cd2")
+    XCTAssertEqual(session.playback.versionSource.id, "src-cd1")
+    XCTAssertEqual(screen.playbackItem?.selectedPartID, "cd2")
+    XCTAssertEqual(screen.enginePlayer.loadedStartTime, 110)
+    session.handleCurrent(.positionConfirmed(111, isPlaying: true))
+    screen.stop()
+    await coordinator.reporterForTesting.waitForQueued()
+    let requests = PlaybackURLProtocol.stub.requests()
+    XCTAssertEqual(requests.filter { $0.url.path.hasSuffix("/PlaybackInfo") }.map(\.url.path),
+      ["/Items/m1/PlaybackInfo", "/Items/cd2/PlaybackInfo", "/Items/cd2/PlaybackInfo"])
+    XCTAssertFalse(requests.contains { $0.url.path.hasSuffix("/m1/UserData") })
+    let saved = try lastPlaybackRequestBody(path: "/Users/u-admin/Items/cd2/UserData")
+    XCTAssertEqual(saved["PlaybackPositionTicks"] as? Int, 880_000_000, "跳转后未播满三秒，不能写回片尾预览")
+  }
+
+  func testInterruptedPlaybackBeforeFirstClockDoesNotOverwriteHistoryWithZero() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator, itemJSON: #"""
+      {"Id":"e1","Type":"Episode","SeriesId":"s1","RunTimeTicks":72000000000,"UserData":{"PlaybackPositionTicks":420000000}}
+      """#)
+    let (screen, engine) = partScreen(coordinator, session)
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.hasFirstFrame = true
+    XCTAssertEqual(session.startSeconds, 0, "历史进度不足一分钟")
+    session.handleCurrent(.failed(.init(kind: "vodSourceFailed", message: "")))
+    XCTAssertEqual(screen.state, .error)
+    session.saveProgress()
+    screen.stop()
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertFalse(requestPaths(after: 0).contains("POST /Users/u-admin/Items/e1/UserData"))
+    XCTAssertTrue(requestPaths(after: 0).contains("POST /Sessions/Playing/Stopped"))
+  }
+
+  func testInterruptedPlaybackExitCancelsPendingRestart() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSessionWithUserData(coordinator)
+    let (screen, _) = partScreen(coordinator, session)
+    session.handleCurrent(.positionConfirmed(183, isPlaying: true))
+    session.handleCurrent(.failed(.init(kind: "vodSourceFailed", message: "")))
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.playbackInfoGate = gate }
+    let before = PlaybackURLProtocol.stub.requests().count
+    screen.retryPlayback()
+    let task = try XCTUnwrap(coordinator.switchTaskForTesting)
+    try await waitUntil { self.requestPaths(after: before).contains("POST /Items/e1/PlaybackInfo") }
+    screen.stop()
+    gate.signal()
+    await task.value
+    XCTAssertTrue(session.isStopped)
+    XCTAssertNil(coordinator.session)
+    XCTAssertNil(coordinator.failure)
+    await coordinator.reporterForTesting.waitForQueued()
+    let paths = requestPaths(after: 0)
+    XCTAssertEqual(paths.filter { $0 == "POST /Sessions/Playing" }.count, 1)
+    XCTAssertEqual(paths.filter { $0 == "POST /Sessions/Playing/Stopped" }.count, 1)
+    XCTAssertEqual(paths.filter { $0 == "POST /Users/u-admin/Items/e1/UserData" }.count, 1)
+  }
+
+  func testInterruptedPlaybackCannotReopenUnderAnotherAccount() async throws {
+    let service = makeSessionOwnedPlaybackService()
+    let coordinator = service.sessionScope.playbackCoordinator
+    let session = try await startEpisodeSessionWithUserData(coordinator)
+    let (screen, _) = partScreen(coordinator, session)
+    session.handleCurrent(.positionConfirmed(90, isPlaying: true))
+    session.handleCurrent(.failed(.init(kind: "vodSourceFailed", message: "")))
+    await coordinator.reporterForTesting.waitForQueued()
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.playbackInfoGate = gate }
+    let before = PlaybackURLProtocol.stub.requests().count
+    screen.retryPlayback()
+    let task = try XCTUnwrap(coordinator.switchTaskForTesting)
+    try await waitUntil { self.requestPaths(after: before).contains("POST /Items/e1/PlaybackInfo") }
+    replacePlaybackAccount(on: service, switchingUser: true)
+    gate.signal()
+    await task.value
+    screen.retryPlayback()
+    XCTAssertTrue(session.isStopped)
+    XCTAssertNil(coordinator.session)
+    XCTAssertNil(service.sessionScope.playbackCoordinator.session)
+    XCTAssertEqual(requestPaths(after: before), ["POST /Items/e1/PlaybackInfo"])
+  }
+
+  func testInterruptedPlaybackRendersActionsInsidePlayerWhileResolvingLibraryLink() async throws {
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    // 集名、版本标签都需要换行，四个操作仍应完整显示，媒体库入口加载完不抢焦点。
+    let info = #"""
+      {"PlaySessionId":"ps","MediaSources":[
+        {"Id":"main","Name":"4K UHD BluRay REMUX Dolby Vision HDR10+ TrueHD Atmos 7.1","Container":"mkv"},
+        {"Id":"alt","Name":"备用","Container":"mp4"}]}
+      """#
+    let item = #"""
+      {"Id":"e1","Type":"Episode","SeriesName":"北纬三十度","ParentIndexNumber":2,"IndexNumber":12,
+       "Name":"穿过冬天最后一场大雪，沿着旧铁路线回家"}
+      """#
+    let session = try await startEpisodeSession(coordinator, playbackInfo: info, itemJSON: item)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal(); coordinator.endCurrentSession() }
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServerPlayGate = gate
+      $0.mediaServerPlay =
+        #"{"success":true,"data":{"url":"http://emby.local/web/index.html#!/item?id=e1&serverId=srv","item_id":"e1","server_id":"srv","server_type":"emby"}}"#
+    }
+    let engine = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: engine.signals, canSeek: true, openStream: engine.openStream)
+    session.usePlayerForTesting(player)
+    let view = InAppPlaybackScreen(
+      session: session, onExit: { coordinator.endSession(session, notice: $0) },
+      onSwitchItem: { coordinator.switchItem($0, in: session, completion: $1) })
+      .environmentObject(service)
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first { $0.isKeyWindow }
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = UIHostingController(rootView: view)
+    window.makeKeyAndVisible()
+    defer {
+      window.rootViewController?.dismiss(animated: false)
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.finishReading(chapters: [])
+    engine.hasFirstFrame = true
+    player.clockDidChange(305, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+    let failure = PlaybackFailure(
+      kind: "vodSourceFailed", underlyingDomain: NSURLErrorDomain,
+      underlyingCode: NSURLErrorNetworkConnectionLost, message: "")
+    session.handleCurrent(.failed(failure))
+    try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/mediaserver/play/e1") } }
+    // SwiftUI 把整块 Sheet 包成一个焦点区，往里一层才是各个按钮。
+    typealias Action = (item: any UIFocusItem, frame: CGRect)
+    func actions(in container: any UIFocusItemContainer) -> [Action] {
+      container.focusItems(in: container.coordinateSpace.bounds).flatMap { item -> [Action] in
+        if let inner = item.focusItemContainer {
+          let nested = actions(in: inner)
+          if !nested.isEmpty { return nested }
+        }
+        return [(item, container.coordinateSpace.convert(item.frame, to: window))]
+      }
+    }
+    let focus = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+    try await waitUntil { window.rootViewController?.presentedViewController?.view.focusItemContainer != nil }
+    let sheet = try XCTUnwrap(window.rootViewController?.presentedViewController?.view.focusItemContainer)
+    try await waitUntil { actions(in: sheet).count == 3 && focus.focusedItem != nil }
+    let retry = try XCTUnwrap(focus.focusedItem)
+    gate.signal()
+    try await waitUntil { actions(in: sheet).count == 4 }
+    // 焦点树先于按钮高亮更新，等 Sheet 的入场动画结束再核对焦点和截图。
+    try await Task.sleep(for: .milliseconds(500))
+    let buttons = actions(in: sheet)
+    XCTAssertEqual(buttons.count, 4)
+    XCTAssertTrue(focus.focusedItem === retry, "跳转入口加载完不能抢走重试焦点")
+    XCTAssertTrue(buttons.allSatisfy { window.bounds.contains($0.frame) }, "所有按钮都应在屏幕内")
+    XCTAssertTrue(buttons.min { $0.frame.minY < $1.frame.minY }?.item === retry, "焦点应在第一项重新播放")
+    XCTAssertTrue(coordinator.session === session)
+    let image = UIGraphicsImageRenderer(size: window.bounds.size).image { _ in
+      window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+    }
+    let attachment = XCTAttachment(image: image)
+    attachment.name = "PlaybackInterruption"
+    attachment.lifetime = .keepAlways
+    add(attachment)
   }
 
   /// 记忆版本 404 / FFmpeg 认不出数据时改播下一版本并遗忘；续播定位失败保留记忆。
@@ -6032,7 +6474,8 @@ final class PlaybackCoordinatorTests: XCTestCase {
 
   /// 真实载入双音轨 MKV 和本地外挂。音频失败由会话事件注入，换轨、解码和字幕确认均走播放器。
   private func makeAudioReloadFixture(
-    mode: TrackSettings.Mode = .on, sidecarText: String? = nil, player: AetherPlayer? = nil
+    mode: TrackSettings.Mode = .on, sidecarText: String? = nil, player: AetherPlayer? = nil,
+    externalIndex: Int? = 9
   ) throws -> (PlaybackSession, AetherPlayer, TrackMemoryStore) {
     let suite = UUID().uuidString
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -6050,10 +6493,10 @@ final class PlaybackCoordinatorTests: XCTestCase {
       ServerTrack(kind: .audio, serverStreamIndex: 1, position: 1, codec: "aac", language: "eng", isDefault: true),
       ServerTrack(kind: .audio, serverStreamIndex: 2, position: 2, codec: "aac", language: "jpn"),
       ServerTrack(kind: .subtitle, serverStreamIndex: 3, position: 3, codec: "srt", language: "eng", isDefault: true),
-      ServerTrack(kind: .subtitle, serverStreamIndex: 9, position: 4, codec: "srt", language: "chi", isExternal: true),
+      ServerTrack(kind: .subtitle, serverStreamIndex: externalIndex, position: 4, codec: "srt", language: "chi", isExternal: true),
     ])
     let payload = PlaybackPayload(media: .url(video), externalSubtitles: [
-      ExternalSubtitle(url: file, language: "zh", formatHint: "srt", serverStreamIndex: 9)
+      ExternalSubtitle(url: file, language: "zh", formatHint: "srt", serverStreamIndex: externalIndex)
     ])
     let stream = PreparedStream(
       item: ServerMediaItem(id: "m1", kind: .movie), source: source, sources: [source], playSessionID: "v",
@@ -6072,6 +6515,80 @@ final class PlaybackCoordinatorTests: XCTestCase {
     session.start()
     try await waitUntil { player.reportedTracks == .init(audio: 1, subtitle: mode == .off ? -1 : 3) }
     return (session, player, store)
+  }
+
+  /// 重新取流时在原字幕前插入另一条，原先的播放器轨号现在指向英文字幕。
+  private func interruptAndInsertSubtitle(_ session: PlaybackSession, index: Int? = 10) throws {
+    session.handleCurrent(.positionConfirmed(1, isPlaying: true))
+    session.handleCurrent(.failed(.init(kind: "vodSourceFailed", message: "")))
+    XCTAssertNotNil(session.interruption)
+    let old = session.playback.stream
+    var payload = old.primary.payload
+    let other = ExternalSubtitle(
+      url: try XCTUnwrap(payload.externalSubtitles.first?.url), language: "en", formatHint: "srt", serverStreamIndex: index)
+    payload.externalSubtitles.insert(other, at: 0)
+    let next = PreparedStream(
+      item: old.item, source: old.source, sources: old.sources, playSessionID: "new",
+      primary: .init(kind: .embyDirect, payload: payload), fallbacks: [], capabilities: [])
+    session.replaceItem(
+      with: PreparedPlayback(connection: session.connection, stream: next),
+      transition: .restart(sameSource: true), startup: .init(requested: .now))
+  }
+
+  func testInterruptedPlaybackRestoresConfirmedSubtitleAndDelayWithLocalMovie() async throws {
+    let (session, player, store) = try await startAudioReloadFixture()
+    defer { session.stop() }
+    let external = try XCTUnwrap(player.subtitleTracks.first(where: \.isExternal))
+    player.selectSubtitleTrack(external.id)
+    try await waitUntil { player.reportedTracks.subtitle == 9 }
+    player.setSubtitleDelay(-0.25)
+    player.setAudioDelay(0.5)
+    player.clearEngineSubtitleForTesting()
+    try interruptAndInsertSubtitle(session)
+    session.start()
+    try await waitUntil { player.isPlaybackReady && player.loadReturnedAt != nil && player.reportedTracks.subtitle == 9 }
+    XCTAssertEqual(player.selectedSubtitleTrackID, PlayerTrack.externalSubtitleID(at: 1))
+    XCTAssertEqual(player.engineAudioDelayForTesting, 0.5)
+    XCTAssertEqual(player.subtitles.delay, -0.25)
+    XCTAssertNil(store.memory(for: session.trackKey).audio)
+  }
+
+  func testInterruptedPlaybackDoesNotGuessMissingOrDuplicateExternalSubtitleIndex() async throws {
+    for index: Int? in [nil, 9] {
+      let (session, player, _) = try makeAudioReloadFixture(externalIndex: index)
+      defer { session.stop() }
+      session.start()
+      try await waitUntil { player.isPlaybackReady && player.reportedTracks.subtitle == 3 }
+      let external = try XCTUnwrap(player.subtitleTracks.first(where: \.isExternal))
+      player.selectSubtitleTrack(external.id)
+      try await waitUntil { player.selectedSubtitleTrackID == external.id }
+      try interruptAndInsertSubtitle(session, index: index)
+      session.start()
+      try await waitUntil { player.isPlaybackReady && player.loadReturnedAt != nil && player.loadingSubtitleTrackID == nil }
+      XCTAssertEqual(player.subtitleMode, .off)
+      XCTAssertNil(player.selectedSubtitleTrackID)
+    }
+  }
+
+  func testInterruptedPlaybackRemapsDisabledExternalSubtitleWhenReenabled() async throws {
+    let (session, player, _) = try await startAudioReloadFixture()
+    defer { session.stop() }
+    let old = session.playback.stream
+    let item = MediaPlayerItem(baseItem: BaseItemDto(id: old.item.id), source: old.source, player: player, startSeconds: 0)
+    player.selectSubtitleTrack(PlayerTrack.externalSubtitleID(at: 0))
+    try await waitUntil { player.reportedTracks.subtitle == 9 }
+    item.setSubtitlesEnabled(false)
+    XCTAssertEqual(item.subtitleTrackIndex(secondary: false), PlayerTrack.externalSubtitleID(at: 0))
+    try interruptAndInsertSubtitle(session)
+    let reopened = MediaPlayerItem(
+      baseItem: item.baseItem, source: session.mediaSource, player: player, startSeconds: 1, previous: item)
+    session.start()
+    try await waitUntil { player.isPlaybackReady && player.loadReturnedAt != nil }
+    XCTAssertFalse(reopened.subtitlesEnabled)
+    XCTAssertEqual(reopened.subtitleTrackIndex(secondary: false), PlayerTrack.externalSubtitleID(at: 1))
+    reopened.setSubtitlesEnabled(true)
+    try await waitUntil { player.selectedSubtitleTrackID != nil }
+    XCTAssertEqual(player.reportedTracks.subtitle, 9)
   }
 
   func testAudioFailureDuringInitialLoadStillSelectsAutomaticSubtitles() async throws {
@@ -16967,6 +17484,25 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(viewState.progressTimeline?.ranges.count, 3)
     XCTAssertEqual(try XCTUnwrap(viewState.progressRuntime).seconds, 390.092, accuracy: 0.001)
     XCTAssertEqual(viewState.scrubbedSeconds.seconds, 195.092, accuracy: 0.001)
+  }
+
+  func testInterruptedPlaybackHintIncludesPreviousPartsAndSurvivesDismissal() async throws {
+    configureMultipart(firstPlayed: true)
+    let coordinator = makeCoordinator(makeService())
+    let (screen, _) = try await readyPartScreen(coordinator)
+    defer { screen.stop() }
+    let panel = PlaybackInterruptionView(mediaSession: screen)
+    let session = screen.session
+    session.handleCurrent(.positionConfirmed(0.5, isPlaying: true))
+    session.handleCurrent(.failed(.init(kind: "vodSourceFailed", message: "")))
+    XCTAssertEqual(panel.resumeHint, "可以从 2:01 继续播放")
+    screen.retryPlayback()
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertNil(session.interruption)
+    XCTAssertEqual(panel.resumeHint, "可以从 2:01 继续播放")
+    session.handleCurrent(.positionConfirmed(65, isPlaying: true))
+    session.handleCurrent(.failed(.init(kind: "vodSourceFailed", message: "")))
+    XCTAssertEqual(panel.resumeHint, "可以从 3:05 继续播放")
   }
 
   func testMultipartDetailResumesSecondWithoutStartingFirst() async throws {
