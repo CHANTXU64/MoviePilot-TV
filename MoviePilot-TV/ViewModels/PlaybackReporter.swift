@@ -56,11 +56,13 @@ final class PlaybackReporter {
   struct Update {
     let target: PlaybackProgressKey
     let progress: WatchProgress
+    var versionSourceID: String?
 
     /// 共享主条目只共享观看记录。待写记录保留原版本的实测片长，合并到另一版本时去掉它。
-    func progress(for key: PlaybackProgressKey) -> WatchProgress? {
+    func progress(for key: PlaybackProgressKey, sourceID: String?) -> WatchProgress? {
       guard target.sharesProgress(with: key, fileID: progress.itemID) else { return nil }
-      if target == key, key.versionItemID != nil || progress.itemID != key.primary.itemID { return progress }
+      if progress.itemID != key.primary.itemID && progress.itemID != key.versionItemID { return progress }
+      if target == key, key.versionItemID != nil, let sourceID, sourceID == versionSourceID { return progress }
       return WatchProgress(
         itemID: progress.itemID, completed: progress.completed, positionSeconds: progress.positionSeconds,
         durationSeconds: nil, playedAt: progress.playedAt)
@@ -197,7 +199,7 @@ extension PlaybackReporter.Update {
   init?(_ progress: WatchProgress?, for playback: PreparedPlayback) {
     guard let progress, playback.stream.capabilities.contains(.writesProgress),
       progress.itemID == playback.stream.item.id else { return nil }
-    self.init(target: playback.progressKey, progress: progress)
+    self.init(target: playback.progressKey, progress: progress, versionSourceID: playback.version.measurementSourceID)
   }
 }
 

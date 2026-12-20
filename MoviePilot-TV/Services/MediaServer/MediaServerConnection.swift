@@ -119,7 +119,7 @@ struct PlaybackVersion: Sendable {
   let sources: [ServerMediaSource]
   let choice: PlaybackVersionPolicy.Choice
   var preference: PlaybackVersionPolicy.Preference
-  let fallbackDuration: Double?
+  var fallbackDuration: Double?
 
   init(
     item: ServerMediaItem, sources: [ServerMediaSource], choice: PlaybackVersionPolicy.Choice,
@@ -168,9 +168,10 @@ struct PlaybackSelection: Sendable {
     self.makeStream = makeStream
   }
 
-  func prepareStream() async throws -> PreparedStream {
+  func prepareStream(reopening expected: PlaybackVersion.Identity? = nil) async throws -> PreparedStream {
     let stream = try await makeStream()
     guard stream.item.id == version.firstFileID else { throw PlaybackError.notFound }
+    if let expected, stream.version.identity != expected { throw PlaybackError.notFound }
     return stream
   }
 }

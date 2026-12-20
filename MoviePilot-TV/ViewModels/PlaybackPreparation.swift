@@ -122,9 +122,10 @@ enum PlaybackPreparation {
         tried.insert(next.version.source.id).inserted
       else { throw PlaybackSwitch.Exhausted(reason: reason, count: tried.count) }
       selection = next
-      transition = .retry(attempted: tried, start: origin.fallbackStart(for: next.version))
+      // 保留起播请求。即便共用观看记录，另一版本的首段也可能已看完，需要重新选段。
+      transition = .init(operation: .retry(attempted: tried), start: original.transition.start)
     case .previous(let target):
-      let versions = try await connection.playbackVersions(for: original.item, isPlayback: true)
+      let versions = try await connection.playbackVersions(for: target.item, isPlayback: true)
       selection = try versions.reopen(target.identity)
       transition = .restore(target)
     }
@@ -192,16 +193,26 @@ enum PlaybackStart {
   case fixed(PlaybackPosition)
 }
 
-/// 取流前只确定位置的来源。取得实际片长后再裁剪，保留原始落点供首帧前恢复。
+/// 目标段确定后的段内位置。取得实际片长后再裁剪。
 enum PlaybackPosition {
-  case resume(PlaybackStart.ResumeScope, saved: Double)
+  case resume(saved: Double)
   case carryOver(requested: Double)
   case partSeek(target: Double)
   case interrupted(at: Double)
 
+  /// 短版可能需要从头播放。只有用户确认了新位置，才能替换原来的正片落点。
+  var requestedMainPosition: Double? {
+    switch self {
+    case .resume(let saved):
+      PlaybackResumePolicy.resumePosition(positionSeconds: saved, durationSeconds: nil)
+    case .carryOver(let time), .partSeek(let time), .interrupted(let time):
+      time
+    }
+  }
+
   func position(for duration: Double?) -> Double {
     switch self {
-    case .resume(_, let saved):
+    case .resume(let saved):
       return PlaybackResumePolicy.resumePosition(positionSeconds: saved, durationSeconds: duration) ?? 0
     case .carryOver(let requested), .partSeek(let requested):
       if let duration, restarts(from: requested, duration: duration) { return 0 }
@@ -220,60 +231,54 @@ enum PlaybackPosition {
   }
 }
 
-/// 一次切换只选择一次起点。准备阶段据此选段，交接时仍按同一意图决定落点和保护期。
-enum PlaybackTransition {
-  case item(Double)
-  case version(Double)
-  case resume
-  case part(PlaybackSwitch.PartStart)
-  case retry(attempted: Set<String>, start: PlaybackStart)
-  case restore(PlaybackSwitch.ReturnTarget)
-  case restart(Restart)
+/// 起点和操作分别决定选段与失败处理。例如从第二段手动换版时，按目标版本的记录续播，
+/// 首帧前失败仍要按手动换版回切，不能当成一次新的自动起播。
+struct PlaybackTransition {
+  enum Operation {
+    case item
+    case part
+    case version
+    case retry(attempted: Set<String>)
+    case restore(PlaybackSwitch.ReturnTarget)
+    case restart(Restart)
+  }
 
-  enum Restart {
-    case sameFile(PlaybackPosition)
-    case version(PlaybackStart)
+  enum Restart { case sameFile, version }
 
-    var sameSource: Bool {
-      if case .sameFile = self { return true }
-      return false
+  let operation: Operation
+  let start: PlaybackStart
+
+  static let resume = Self(operation: .item, start: .resume(.item))
+
+  static func item(_ position: Double) -> Self {
+    Self(operation: .item, start: .fixed(.carryOver(requested: position)))
+  }
+
+  static func part(_ origin: PlaybackSwitch.PartStart) -> Self {
+    let start: PlaybackStart = switch origin {
+    case .manual: .resume(.part)
+    case .automatic: .fixed(.carryOver(requested: 0))
+    case .seek(let time): .fixed(.partSeek(target: time.seconds))
     }
+    return Self(operation: .part, start: start)
   }
 
-  var start: PlaybackStart {
-    switch self {
-    case .resume: .resume(.item)
-    case .part(.manual): .resume(.part)
-    case .item(let time), .version(let time): .fixed(.carryOver(requested: time))
-    case .part(.automatic): .fixed(.carryOver(requested: 0))
-    case .part(.seek(let time)): .fixed(.partSeek(target: time.seconds))
-    case .restore(let target): .fixed(.carryOver(requested: target.position))
-    case .restart(.sameFile(let position)): .fixed(position)
-    case .retry(_, let start), .restart(.version(let start)): start
-    }
+  static func reopen(_ position: PlaybackPosition) -> Self {
+    Self(operation: .restart(.sameFile), start: .fixed(position))
   }
 
-  var measuredDuration: Double? {
-    if case .restore(let target) = self { return target.duration }
-    return nil
+  static func restore(_ target: PlaybackSwitch.ReturnTarget) -> Self {
+    Self(operation: .restore(target), start: .fixed(.carryOver(requested: target.position)))
   }
 
-  /// 目标文件已有的续播点在首次确认前受保护。跨段拖动还要经过连续播放观察期。
-  var requiresConfirmation: Bool {
-    if case .retry(_, .resume) = self { return true }
-    if case .fixed(.partSeek) = start { return true }
-    return false
-  }
-
-  /// 从记录选段时可以用该条目的估算片长。确定文件后恢复已有落点，只采信本文件片长。
+  /// 只裁剪交给当前文件的时间。保留原始落点，片长晚到或换回长版时仍能按同一意图决定起点。
   func resolve(in playback: PreparedPlayback) -> (intent: PlaybackPosition, seconds: Double) {
     switch start {
-    case .resume(let scope):
-      let intent = PlaybackPosition.resume(scope, saved: playback.savedPosition)
+    case .resume:
+      let intent = PlaybackPosition.resume(saved: playback.savedPosition)
       return (intent, intent.position(for: playback.durationSeconds(playerSeconds: nil)))
     case .fixed(let intent):
-      // 重试来自正在播放的时钟，可能已超过服务器记录的旧片长。
-      if case .restart(.sameFile) = self { return (intent, intent.position(for: nil)) }
+      if case .restart(.sameFile) = operation { return (intent, intent.position(for: nil)) }
       return (intent, intent.position(for: playback.sourceDuration))
     }
   }
@@ -295,7 +300,10 @@ enum PlaybackSwitch {
 
   /// 最后一次出画的版本。连续手选还没出画时，位置和实测片长一起保留。
   struct ReturnTarget {
+    let item: ServerMediaItem
     let identity: PlaybackVersion.Identity
+    let partIndex: Int
+    let file: PlaybackVersion.Identity
     let name: String?
     /// 回切恢复原文件的画面，离开花絮时另用正片位置。
     let position: Double
@@ -312,20 +320,14 @@ enum PlaybackSwitch {
   /// 请求发出时冻结起播依据，旧文件最终写回的进度仍在交接时取得。
   struct Origin {
     let playback: PreparedPlayback
-    let intent: PlaybackPosition
     let position: Double
     let retained: Double?
     let restartPosition: PlaybackPosition
     let interruptedAt: Double
 
-    func fallbackStart(for version: PlaybackVersion) -> PlaybackStart {
-      if case .resume(let scope, _) = intent, version.firstFileID != playback.stream.item.id { return .resume(scope) }
-      return .fixed(intent)
-    }
-
-    func manualChange(to version: PlaybackVersion, requested: Double) -> PlaybackTransition {
-      if playback.isAdditionalPart { return .resume }
-      return .version(retained ?? (version.isExtra ? position : requested))
+    func manualStart(for version: PlaybackVersion, requested: Double) -> PlaybackStart {
+      if playback.isAdditionalPart { return .resume(.item) }
+      return .fixed(.carryOver(requested: retained ?? (version.isExtra ? position : requested)))
     }
   }
 
@@ -370,8 +372,8 @@ enum PlaybackSwitch {
         guard version.source.id == versionID, version.source.versionHint != .extra, !version.isExtra
         else { throw PlaybackError.notFound }
         let plan = PlaybackPlan(connection: connection, selection: selection, episode: original.episode)
-        let start = origin.manualChange(to: version, requested: origin.interruptedAt).start
-        return try await plan.prepareStream(using: read, for: .restart(.version(start)))
+        let start = origin.manualStart(for: version, requested: origin.interruptedAt)
+        return try await plan.prepareStream(using: read, for: .init(operation: .restart(.version), start: start))
       }
       // 重新请求 PlaybackInfo，使用新的播放会话和地址。后续段必须按自己的文件和流编号取流。
       let previous = original.isAdditionalPart ? original.stream.version : original.version
@@ -379,19 +381,19 @@ enum PlaybackSwitch {
       let versions = try await connection.playbackVersions(for: item, isPlayback: true)
       let selection = try versions.reopen(previous.identity)
       let selected = selection.version
-      let transition = PlaybackTransition.restart(.sameFile(origin.restartPosition))
-      let stream = try await read.scope.run { try await selection.prepareStream() }
-      guard stream.item.id == original.stream.item.id, stream.source.id == original.stream.source.id
-      else { throw PlaybackError.notFound }
+      let transition = PlaybackTransition.reopen(origin.restartPosition)
+      let stream = try await read.scope.run {
+        try await selection.prepareStream(reopening: original.stream.version.identity)
+      }
       var version = original.isAdditionalPart ? original.version : selected
       version.preference = original.version.preference
       return PreparedPlayback(
         connection: connection, stream: stream, episode: original.episode,
-        continuing: original, mainVersion: version, partIndex: original.partIndex, transition: transition)
+        continuing: original, mainVersion: version, partIndex: original.partIndex, transition: transition, read: read)
     case .recovery(let action, let reason):
       return try await PlaybackPreparation.prepare(origin, recovering: action, reason: reason, read: read)
     case .part(let id, let start):
-      return try await original.switchingPart(to: id, start: start, in: read.scope)
+      return try await original.switchingPart(to: id, start: start, using: read)
     case .item(let id, let sourceID, let position, let episode):
       let connection = original.connection
       let queued = episode.flatMap { requested in
@@ -410,7 +412,7 @@ enum PlaybackSwitch {
       let version = plan.selection.version
       let transition: PlaybackTransition
       if sourceID != nil, version.item.id == original.item.id {
-        transition = origin.manualChange(to: version, requested: position)
+        transition = .init(operation: .version, start: origin.manualStart(for: version, requested: position))
       } else {
         transition = version.item.hasMultipleParts ? .resume : .item(position)
       }

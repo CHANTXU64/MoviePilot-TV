@@ -186,6 +186,8 @@ struct PreparedPlayback {
   var versionSources: [ServerMediaSource] { version.sources }
   /// 同一版本内切段和重试时保留首段实测片长，首段再次载入后以播放器的新读数为准。
   var pendingFirstPartDuration: Double?
+  /// 读取服务器之前冻结的待写记录。位置和看完标记必须一起交给播放会话。
+  private(set) var pendingUpdate: PlaybackReporter.Update?
   /// 按集播放时有：上一集、下一集从它往前后找。
   var episode: QueuedEpisode?
   /// 电影或所属剧的 TMDB 编号。直接播放服务器文件时可能没有队列。
@@ -196,7 +198,8 @@ struct PreparedPlayback {
   init(
     connection: any MediaServerConnection, stream: PreparedStream, episode: QueuedEpisode? = nil,
     moviePilot: PlaybackMetadata? = nil, continuing original: PreparedPlayback? = nil,
-    mainVersion: PlaybackVersion? = nil, partIndex: Int = 0, transition: PlaybackTransition = .resume
+    mainVersion: PlaybackVersion? = nil, partIndex: Int = 0, transition: PlaybackTransition = .resume,
+    read: PlaybackProgressRead? = nil
   ) {
     self.connection = connection
     self.stream = stream
@@ -212,6 +215,7 @@ struct PreparedPlayback {
     workTMDBID = original?.workTMDBID
     self.episode = original?.episode ?? episode
     self.moviePilot = original?.moviePilot ?? moviePilot
+    pendingUpdate = read?.pendingUpdate(for: self)
   }
 
   /// 首选路由的地址；按非地址方式读取时为 nil。播放流程读载荷，测试用它核对起播地址。
@@ -238,16 +242,24 @@ struct PreparedPlayback {
       positionSeconds: savedPosition, durationSeconds: durationSeconds(playerSeconds: nil))
   }
 
+  var pendingFileDuration: Double? {
+    if !isAdditionalPart { return pendingFirstPartDuration }
+    return currentPartIndex.flatMap { item.parts[$0].measuredSeconds }
+  }
+
   /// 首段取流可能只返回文件信息。起点只按实测或明确的片源片长裁剪，不能用主条目的估算片长。
   var sourceDuration: Double? {
     PlaybackDuration.seconds(
-      player: isAdditionalPart ? nil : pendingFirstPartDuration, source: stream.source.runtimeSeconds,
-      item: isAdditionalPart ? nil : versionSource.runtimeSeconds)
+      player: pendingFileDuration, source: stream.source.runtimeSeconds,
+      item: isAdditionalPart ? nil : version.fileDuration)
   }
 
   func durationSeconds(playerSeconds: Double?) -> Double? {
-    if isAdditionalPart { return stream.version.durationSeconds(player: playerSeconds) }
-    let fallback = versionSource.isOpticalDisc ? version.fallbackDuration : stream.version.fallbackDuration
+    if isAdditionalPart { return stream.version.durationSeconds(player: playerSeconds, pending: pendingFileDuration) }
+    let fallback: Double? = switch version.firstFile {
+    case .primary: version.fallbackDuration
+    case .independent: versionSource.isOpticalDisc ? version.fallbackDuration : stream.version.fallbackDuration
+    }
     return PlaybackDuration.seconds(player: playerSeconds, source: sourceDuration, item: fallback)
   }
 }

@@ -19,14 +19,30 @@ nonisolated enum PlaybackPartList: Equatable, Sendable {
 /// 列表里的段只需要条目身份和观看记录。媒体源、播放会话和轨道在切到该段时现取。
 nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
   let id: String
-  var runtimeSeconds: Double?
+  /// 首段的条目编号可能被多个版本共用。只有同一片源能复用待写记录里的片长。
+  var versionSourceID: String?
+  private var listedSeconds: Double?
+  private struct SourceDuration: Equatable, Sendable {
+    let id: String
+    let reported: Double?
+    let measured: Double?
+  }
+  private var sourceDuration: SourceDuration?
+  var measuredSeconds: Double? { sourceDuration?.measured }
+  var runtimeSeconds: Double? {
+    get { PlaybackDuration.seconds(player: measuredSeconds, source: sourceDuration?.reported, item: listedSeconds) }
+    set {
+      listedSeconds = newValue
+      sourceDuration = nil
+    }
+  }
   var position: Double
   var played: Bool
   var lastPlayedAt: Date?
 
   init(_ item: ServerMediaItem, id: String? = nil) {
     self.id = id ?? item.id
-    runtimeSeconds = item.runtimeSeconds
+    listedSeconds = item.runtimeSeconds
     position = item.resumePositionSeconds
     played = item.played
     lastPlayedAt = item.lastPlayedAt
@@ -46,13 +62,19 @@ nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
     position = progress.completed ? 0 : progress.positionSeconds
     played = progress.completed || played
     lastPlayedAt = progress.playedAt
-    runtimeSeconds = progress.durationSeconds ?? runtimeSeconds
+    if let duration = progress.durationSeconds, sourceDuration == nil { listedSeconds = duration }
+  }
+
+  /// 分段菜单展示最近一次实测值。重新打开该段时，只有相同片源可以继续使用这个值。
+  mutating func select(_ source: ServerMediaSource, measured: Double? = nil) {
+    let retained = sourceDuration?.id == source.id ? measuredSeconds : nil
+    sourceDuration = SourceDuration(id: source.id, reported: source.runtimeSeconds, measured: measured ?? retained)
   }
 
   /// AdditionalParts 返回的 Video 可以单独取流，但不作为电影或单集参与匹配。
   var streamItem: ServerMediaItem {
     ServerMediaItem(
-      id: id, kind: .other, runtimeSeconds: runtimeSeconds, resumePositionSeconds: position,
+      id: id, kind: .other, runtimeSeconds: listedSeconds, resumePositionSeconds: position,
       played: played, lastPlayedAt: lastPlayedAt)
   }
 }

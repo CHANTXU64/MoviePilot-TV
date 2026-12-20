@@ -291,8 +291,8 @@ final class PlaybackSession: Identifiable {
     else { return false }
     if !mainProgress.isAwayFromMainTitle {
       // 先算好再交给 `mainProgress`：它变更期间不能再回头读自己。
-      let progress = measuredProgress(at: currentSeconds)
-      mainProgress.leaveMainTitle(current, progress: progress, tracks: player.reportedTracks)
+      let update = watchUpdate(at: currentSeconds)
+      mainProgress.leaveMainTitle(current, update: update, tracks: player.reportedTracks)
       saveProgress()
     }
     loadDiscTitle(id, asMain: id == mainProgress.disc?.mainID, on: player)
@@ -328,7 +328,7 @@ final class PlaybackSession: Identifiable {
   @discardableResult
   private func correctStartOvershootIfNeeded() -> Bool {
     guard !isStopped, isItemLoaded, let player,
-      mainProgress.needsMeasuredDuration || (!prepared.isAdditionalPart && prepared.pendingFirstPartDuration != nil)
+      mainProgress.needsMeasuredDuration || prepared.pendingFileDuration != nil
         || (prepared.stream.source.runtimeSeconds ?? 0) <= 0,
       let duration = player.settledDuration,
       mainProgress.startOvershoots(duration: duration)
@@ -360,30 +360,34 @@ final class PlaybackSession: Identifiable {
     let target = interruption?.position ?? mainProgress.position
     let restart: PlaybackPosition = mainProgress.isPartSeek && mainProgress.confirmed == nil
       ? .partSeek(target: target) : .interrupted(at: target)
-    return .init(playback: prepared, intent: mainProgress.intent, position: mainProgress.position,
+    return .init(playback: prepared, position: mainProgress.position,
       retained: mainProgress.retainedMainPosition, restartPosition: restart, interruptedAt: target)
   }
 
   /// 准备成功后才冻结旧文件的进度。取流期间刚出画的版本也能成为回切目标。
   func replaceItem(with next: PreparedPlayback, startup: PlaybackStartup) {
     guard !isStopped else { return }
-    let transition = next.transition
+    let operation = next.transition.operation
     if isItemLoaded, player?.firstFrameAt != nil { mainProgress.didShowFrame() }
     let ended = endCurrentItem() ?? interruption?.update
     var next = next
     let measured = isPlayingSecondaryTitle ? nil : player?.settledDuration
-    switch transition {
+    switch operation {
     case .part, .restart(.sameFile):
-      if case .part = transition, let progress = ended?.progress(for: next.progressKey) { next.item.record(progress) }
+      if case .part = operation,
+        let progress = ended?.progress(for: next.progressKey, sourceID: next.version.measurementSourceID)
+      {
+        next.item.record(progress)
+      }
       next.retainPartDurations(from: prepared, measured: measured)
     default:
       break
     }
     let progress = mainProgress.replacing(with: next, ended: ended, leaving: prepared, measured: measured)
-    if case .restart(let restartMode) = transition, let interruption {
+    if case .restart(let restartMode) = operation, let interruption {
       restart = Restart(
         original: prepared, progress: mainProgress, viewing: viewingState,
-        interruption: interruption, sameSource: restartMode.sameSource)
+        interruption: interruption, sameSource: restartMode == .sameFile)
     } else {
       restart = nil
     }
@@ -489,7 +493,8 @@ final class PlaybackSession: Identifiable {
 
   /// 进度与测得片长的版本一起保留。只有确认新位置后才按当前版本重算。
   private func watchUpdate(at position: Double) -> PlaybackReporter.Update {
-    mainProgress.held ?? .init(target: prepared.progressKey, progress: measuredProgress(at: position))
+    mainProgress.held ?? .init(
+      target: prepared.progressKey, progress: measuredProgress(at: position), versionSourceID: prepared.version.measurementSourceID)
   }
 
   #if TESTING
@@ -830,8 +835,9 @@ extension PlaybackSession {
         guard source.id != next.versionSource.id, playback.versionSources.filter({ $0.id == source.id }).count == 1
         else { return .stop }
         return .previous(.init(
-          identity: playback.version.identity, name: source.name, position: position,
-          mainPosition: retainedMainPosition ?? position, duration: measured ?? playback.pendingFirstPartDuration))
+          item: playback.item, identity: playback.version.identity, partIndex: playback.partIndex,
+          file: playback.stream.version.identity, name: source.name, position: position,
+          mainPosition: retainedMainPosition ?? position, duration: measured ?? playback.pendingFileDuration))
       case .starting(let policy), .failedBeforeFrame(let policy):
         switch policy {
         case .stop: return .stop
@@ -869,23 +875,21 @@ extension PlaybackSession {
       let transition = playback.transition
       itemID = playback.stream.item.id
       progressKey = playback.progressKey
+      held = playback.pendingUpdate
       isExtraVersion = playback.isExtraVersion
       let resolved = transition.resolve(in: playback)
       intent = resolved.intent
-      requiresConfirmation = transition.requiresConfirmation
+      if case .partSeek = intent { requiresConfirmation = true } else { requiresConfirmation = false }
       start = initialPosition ?? resolved.seconds
       phase = .starting(playback.isAdditionalPart ? .stop : .next(attempted: [playback.versionSource.id]))
-      switch transition {
+      switch transition.operation {
       case .restore(let target):
         retainedMainPosition = target.mainPosition
       case .restart(.sameFile):
         break
       default:
-        if case .carryOver(let requested) = intent {
-          retainedMainPosition = requested
-        } else if start > 0 || isExtraVersion {
-          retainedMainPosition = start
-        }
+        // 花絮没有正片时钟。正片从头播放时也要保留零点，不能等花絮出画后再取它的位置。
+        retainedMainPosition = intent.requestedMainPosition ?? (isExtraVersion ? 0 : nil)
         if isExtraVersion { start = 0 }
       }
     }
@@ -900,37 +904,48 @@ extension PlaybackSession {
       with next: PreparedPlayback, ended: PlaybackReporter.Update?, leaving previous: PreparedPlayback, measured: Double?
     ) -> Self {
       var result = Self(next)
-      // 写回资格按实际文件交接，与请求来自选集、选版还是重试无关。
-      let sameOwner = itemID == result.itemID && progressKey.sharesProgress(with: result.progressKey, fileID: itemID)
-      if sameOwner {
-        result.held = held ?? ended
-        if requiresConfirmation && confirmed == nil { result.requiresConfirmation = true }
-      }
-      switch next.transition {
-      case .resume, .part:
-        return result
-      case .item:
-        result.holdResumePoint(next.savedPosition)
-        return result
+      result.inheritProgress(from: self, ended: ended, playback: next)
+      switch next.transition.operation {
+      case .part, .item:
+        break
       case .version:
-        result.phase = .starting(manualRecovery(leaving: previous, for: next, measured: measured))
-      case .retry(let attempted, _):
+        if !next.isAdditionalPart {
+          result.phase = .starting(manualRecovery(leaving: previous, for: next, measured: measured))
+        }
+      case .retry(let attempted):
         result.phase = .starting(next.isAdditionalPart ? .stop : .next(attempted: attempted))
-        result.holdResumePoint(next.savedPosition)
       case .restore:
         result.phase = .starting(.stop)
       case .restart(let mode):
         result.phase = .restarting
-        if mode.sameSource {
+        if mode == .sameFile {
           result.startBeforeInterruption = viewingStart
           result.disc = disc
           result.retainedMainPosition = retainedMainPosition
           if disc != nil { result.start = position }
         }
       }
-      // 版本间写入目标不同时，原文件已在离开时结算，新文件等确认正片后再写。
-      if !sameOwner { result.requiresConfirmation = true }
       return result
+    }
+
+    /// 同一写入目标在交接时的记录比取流前冻结的更新。不同文件只保护目标文件自己的记录。
+    private mutating func inheritProgress(
+      from previous: Self, ended: PlaybackReporter.Update?, playback: PreparedPlayback
+    ) {
+      let sameOwner = itemID == previous.itemID && progressKey.sharesProgress(with: previous.progressKey, fileID: itemID)
+      if sameOwner {
+        held = previous.held ?? ended ?? held
+        if previous.requiresConfirmation && previous.confirmed == nil { requiresConfirmation = true }
+      }
+      switch playback.transition.operation {
+      case .item:
+        if case .fixed = playback.transition.start { holdResumePoint(playback.savedPosition) }
+      case .part:
+        break
+      case .version, .retry, .restore, .restart:
+        if !sameOwner { requiresConfirmation = true }
+        if case .retry = playback.transition.operation { holdResumePoint(playback.savedPosition) }
+      }
     }
 
     /// 当前文件的时钟。离开盘内主标题时冻结，副标题另有自己的时钟。
@@ -985,9 +1000,9 @@ extension PlaybackSession {
     }
 
     /// 离开光盘正片标题。没有保留进度时改为保留离开时的正片进度（花絮版本不写回，不保留）。
-    mutating func leaveMainTitle(_ mainID: Int, progress: WatchProgress, tracks: PlaybackTrackIndices) {
+    mutating func leaveMainTitle(_ mainID: Int, update: PlaybackReporter.Update, tracks: PlaybackTrackIndices) {
       guard disc == nil else { return }
-      if held == nil, !isExtraVersion { held = .init(target: progressKey, progress: progress) }
+      if !isExtraVersion { held = update }
       if retainedMainPosition == nil { retainedMainPosition = position }
       disc = DiscExcursion(mainID: mainID, tracks: tracks)
     }
