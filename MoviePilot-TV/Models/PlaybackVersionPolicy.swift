@@ -2,6 +2,23 @@ import Foundation
 
 /// 只比较同一条目可播放的版本。片长差异可用于提示，改变播放和观看记录则需要明确标注。
 nonisolated enum PlaybackVersionPolicy {
+  /// 编号只在完整响应里唯一时才能跨请求定位。不可播的同号项也会使编号产生歧义。
+  struct UniqueIDs: Sendable {
+    private let indices: [String: Int]
+
+    init(ids: [String]) {
+      indices = Dictionary(grouping: ids.indices, by: { ids[$0] }).compactMapValues {
+        $0.count == 1 ? $0.first : nil
+      }
+    }
+
+    init(_ sources: [ServerMediaSource]) {
+      self.init(ids: sources.map(\.id))
+    }
+
+    subscript(_ id: String) -> Int? { id.nilIfBlank == nil ? nil : indices[id] }
+  }
+
   /// 当次指定的版本必须命中，历史选择仅在仍可播放且属于正片时优先。
   /// `fallback` 是首帧前自动换上的版本：同样必须命中，但不是用户选择，不写选版记忆。
   enum Preference: Equatable, Sendable {
@@ -70,10 +87,9 @@ nonisolated enum PlaybackVersionPolicy {
   }
 
   static func seriesCandidates(_ sources: [ServerMediaSource]) -> [ServerMediaSource] {
-    let byID = Dictionary(grouping: sources, by: \.id)
+    let unique = UniqueIDs(sources)
     return playable(sources).compactMap { _, source, role in
-      guard role == .regular, source.versionHint != .extra, source.id.nilIfBlank != nil,
-        byID[source.id]?.count == 1 else { return nil }
+      guard role == .regular, source.versionHint != .extra, unique[source.id] != nil else { return nil }
       return source
     }
   }
@@ -172,8 +188,7 @@ nonisolated enum PlaybackVersionPolicy {
     }
     switch preference {
     case .manual(let id), .fallback(let id):
-      let matches = sources.indices.filter { sources[$0].id == id }
-      guard matches.count == 1, let index = matches.first else { return .failure(.noSource) }
+      guard let index = UniqueIDs(ids: sources.map(\.id))[id] else { return .failure(.noSource) }
       guard let target = versions.first(where: { $0.index == index }) else {
         return .failure(sources[index].unsupported ?? .noSource)
       }
@@ -187,8 +202,8 @@ nonisolated enum PlaybackVersionPolicy {
         && (excluding.isEmpty || $0.source.hint != .extra)
     }
     guard !candidates.isEmpty else { return .failure(.noSource) }
-    if case .remembered(let id) = preference, sources.filter({ $0.id == id }).count == 1,
-      let remembered = candidates.first(where: { $0.source.id == id }) {
+    if case .remembered(let id) = preference, let index = UniqueIDs(ids: sources.map(\.id))[id],
+      let remembered = candidates.first(where: { $0.index == index }) {
       return pick(remembered, .remembered)
     }
     let resolved = candidates.filter { !$0.source.isUnresolvedSTRM }
@@ -468,10 +483,11 @@ struct PlaybackVersionStore {
     let saved = memory
     if let entry = saved.items.last(where: { $0.file == file }), !isSkipped(entry.sourceID, for: file) {
       if series == nil { return .remembered(entry.sourceID) }
-      let matches = sources.filter { $0.id == entry.sourceID }
-      if matches.count == 1, PlaybackVersionPolicy.playable(sources).contains(where: {
-        $0.source.id == entry.sourceID && $0.role != .extra
-      }) { return .remembered(entry.sourceID) }
+      if let index = PlaybackVersionPolicy.UniqueIDs(sources)[entry.sourceID],
+        PlaybackVersionPolicy.playable(sources).contains(where: { $0.index == index && $0.role != .extra })
+      {
+        return .remembered(entry.sourceID)
+      }
     }
     guard let series, let index = saved.seriesIndex(for: series),
       let id = saved.series[index].preference.match(in: sources), !isSkipped(id, for: file)

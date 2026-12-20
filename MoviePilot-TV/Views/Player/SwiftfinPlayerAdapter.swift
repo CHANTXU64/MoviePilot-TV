@@ -471,10 +471,10 @@ final class MediaSession {
   static func versions(
     of sources: [ServerMediaSource], current: PlaybackVersionPolicy.Choice? = nil
   ) -> [PlaybackMediaSourceInfo] {
-    // 重号不能作为手选目标。只保留正在播放的那一项，让菜单仍能标明当前版本。
-    let byID = Dictionary(grouping: sources, by: \.id)
+    // 重号不能作为手选目标。能按下标确定当前版本时只保留这一项，否则全部隐藏。
+    let unique = PlaybackVersionPolicy.UniqueIDs(sources)
     let versions = PlaybackVersionPolicy.playable(sources).filter {
-      $0.index == current?.index || byID[$0.source.id]?.count == 1
+      $0.index == current?.index || unique[$0.source.id] != nil
     }
     let ordered = versions.filter { $0.role != .extra } + versions.filter { $0.role == .extra }
     return ordered.map { _, source, role in

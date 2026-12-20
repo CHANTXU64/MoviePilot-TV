@@ -242,6 +242,9 @@ struct PreparedPlayback {
       positionSeconds: savedPosition, durationSeconds: durationSeconds(playerSeconds: nil))
   }
 
+  /// 片长优先采用本次实测，其次是同一片源上次的实测，最后才看服务器声明。
+  /// 首段取流缺片长时查所选版本，后续段查本段列表。条目估值只用于允许回退的文件。
+  /// 原文件重试保留原落点，自动换版时舍弃主条目估值，按目标文件重算。
   var pendingFileDuration: Double? {
     if !isAdditionalPart { return pendingFirstPartDuration }
     return currentPartIndex.flatMap { item.parts[$0].measuredSeconds }

@@ -108,7 +108,8 @@ struct PlaybackVersions: Sendable {
 
 /// 版本和候选保持同一份响应中的顺序。分段预览只用这部分信息。
 struct PlaybackVersion: Sendable {
-  /// 由连接在选版时声明。Emby 直连各版本共用主条目，独立取流的首段只认自己的记录。
+  /// Emby 直连始终使用主条目。独立首段为经 MoviePilot 按文件取流预留，
+  /// 目前仅由测试连接提供，接入时还需核对实际详情与取流响应。
   enum FirstFile: Sendable {
     case primary
     case independent(PlaybackPart)
@@ -118,6 +119,7 @@ struct PlaybackVersion: Sendable {
   var firstFile: FirstFile
   let sources: [ServerMediaSource]
   let choice: PlaybackVersionPolicy.Choice
+  let uniqueSourceID: String?
   var preference: PlaybackVersionPolicy.Preference
   var fallbackDuration: Double?
 
@@ -129,6 +131,8 @@ struct PlaybackVersion: Sendable {
     self.firstFile = firstFile
     self.sources = sources
     self.choice = choice
+    let id = sources[choice.index].id
+    uniqueSourceID = PlaybackVersionPolicy.UniqueIDs(sources)[id] == choice.index ? id : nil
     self.preference = preference
     fallbackDuration = Self.fallbackDuration(for: item, source: sources[choice.index], sources: sources)
   }

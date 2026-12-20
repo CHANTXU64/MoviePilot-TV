@@ -71,12 +71,13 @@ struct PlaybackProgressRead {
     var result = item
     let parts = partsByVersion[key]
     let update = item.independentFirstPart == nil ? primary[key.primary] : parts?[item.firstFileID]
-    let first = update?.progress(for: key, sourceID: versionSourceID ?? item.parts.first?.versionSourceID)
-    if let first { result.record(first) }
+    let measurement = update?.apply(to: &result, for: key)
     if let parts {
-      for update in parts.values where update.progress.itemID != item.firstFileID { result.record(update.progress) }
+      for update in parts.values where update.progress.itemID != item.firstFileID {
+        update.apply(to: &result, for: key)
+      }
     }
-    return (result, first?.durationSeconds)
+    return (result, measurement?.seconds(for: versionSourceID ?? item.parts.first?.sourceID))
   }
 
   /// 只有分卷需要在起播前确定版本。预览与分段列表共用预算，选版失败时保留未知状态，起播可重查。
@@ -194,12 +195,6 @@ struct PlaybackProgressRead {
 }
 
 extension PlaybackVersion {
-  /// 重号片源不能跨请求确认身份。
-  var measurementSourceID: String? {
-    guard !source.id.isEmpty, sources.filter({ $0.id == source.id }).count == 1 else { return nil }
-    return source.id
-  }
-
   /// 未探测的光盘和其他版本的首段不能借用主条目的片长。花絮片长的判断与详情页一致。
   static func fallbackDuration(
     for item: ServerMediaItem, source: ServerMediaSource, sources: [ServerMediaSource]
@@ -236,8 +231,7 @@ extension PlaybackVersion {
     } else if item.partList.versionItemID != source.itemID || item.firstFileID != firstFileID {
       result.partList = .unresolved
     } else if !item.parts.isEmpty {
-      result.parts[0].runtimeSeconds = durationSeconds()
-      result.parts[0].versionSourceID = measurementSourceID
+      result.parts[0].select(sourceID: uniqueSourceID, duration: durationSeconds())
     }
     return result
   }
@@ -252,8 +246,7 @@ extension PlaybackVersion {
       guard file.id == id else { return nil }
       first = item.independentFirstPart.flatMap { $0.id == id ? $0 : nil } ?? file
     }
-    first.runtimeSeconds = durationSeconds(pending: pending)
-    first.versionSourceID = measurementSourceID
+    first.select(sourceID: uniqueSourceID, duration: durationSeconds(), measured: pending)
     return first
   }
 }
@@ -283,10 +276,11 @@ extension PlaybackPlan {
     }
     if case .resume(let scope) = transition.start, !version.isExtra {
       let merged = read.mergingProgress(
-        versionSourceID: version.measurementSourceID, into: item, on: connection, versionItemID: version.source.itemID)
+        versionSourceID: version.uniqueSourceID, into: item, on: connection, versionItemID: version.source.itemID)
       item = merged.item
       if item.hasMultipleParts {
         pending = merged.firstDuration
+        // 手动选回首段后若首帧前自动换版，重试仍只续播首段，不能跳去后续段。
         if scope == .item, let first = version.firstPart(in: item, pending: pending), first.completed {
           if item.partList == .unresolved {
             let start = ContinuousClock.now
@@ -351,15 +345,19 @@ extension PreparedPlayback {
     if stream.item.id == version.firstFileID {
       pendingFirstPartDuration = measured
     } else if let index = item.parts.indices.dropFirst().first(where: { item.parts[$0].id == stream.item.id }) {
-      item.parts[index].select(stream.source, measured: measured)
+      item.parts[index].select(
+        sourceID: stream.version.uniqueSourceID, duration: stream.version.durationSeconds(), measured: measured)
     }
   }
 
   mutating func selectCurrentPartSource() {
     if let pendingFirstPartDuration, !item.parts.isEmpty {
-      item.parts[0].runtimeSeconds = pendingFirstPartDuration
+      item.parts[0].select(
+        sourceID: version.uniqueSourceID, duration: version.durationSeconds(), measured: pendingFirstPartDuration)
     }
-    if isAdditionalPart, let index = currentPartIndex { item.parts[index].select(stream.source) }
+    if isAdditionalPart, let index = currentPartIndex {
+      item.parts[index].select(sourceID: stream.version.uniqueSourceID, duration: stream.version.durationSeconds())
+    }
   }
 
   func switchingPart(

@@ -374,10 +374,9 @@ final class PlaybackSession: Identifiable {
     let measured = isPlayingSecondaryTitle ? nil : player?.settledDuration
     switch operation {
     case .part, .restart(.sameFile):
-      if case .part = operation,
-        let progress = ended?.progress(for: next.progressKey, sourceID: next.version.measurementSourceID)
-      {
-        next.item.record(progress)
+      if case .part = operation, let ended {
+        let target = next.progressKey
+        ended.apply(to: &next.item, for: target)
       }
       next.retainPartDurations(from: prepared, measured: measured)
     default:
@@ -494,30 +493,12 @@ final class PlaybackSession: Identifiable {
   /// 进度与测得片长的版本一起保留。只有确认新位置后才按当前版本重算。
   private func watchUpdate(at position: Double) -> PlaybackReporter.Update {
     mainProgress.held ?? .init(
-      target: prepared.progressKey, progress: measuredProgress(at: position), versionSourceID: prepared.version.measurementSourceID)
+      for: prepared, position: position, viewingStart: mainProgress.viewingStart, playerSeconds: player?.settledDuration)
   }
 
   #if TESTING
     func watchProgress(at position: Double) -> WatchProgress { watchUpdate(at: position).progress }
   #endif
-
-  /// 按当前版本的片长计算停在 `position` 的观看进度。
-  private func measuredProgress(at position: Double) -> WatchProgress {
-    let duration = prepared.durationSeconds(playerSeconds: player?.duration)
-    let completion = completionSeconds(duration: duration)
-    // 从服务端记录的片尾位置续播时，按通常的 90% 判定，避免一打开就清掉续播点。
-    let hasReachedCredits = completion.map { mainProgress.viewingStart < $0 && position >= $0 } ?? false
-    return WatchProgress(
-      itemID: prepared.stream.item.id,
-      completed: hasReachedCredits || PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: duration),
-      positionSeconds: position, durationSeconds: duration,
-      playedAt: Date())
-  }
-
-  private func completionSeconds(duration: Double?) -> Double? {
-    PlaybackResumePolicy.completionSeconds(
-      durationSeconds: duration, creditsStartSeconds: prepared.stream.source.creditsStartSeconds)
-  }
 
   private func confirmViewingPosition(_ position: Double, isPlaying: Bool) {
     if case .afterSeek(let firstPlayingPosition, _) = viewingState {
@@ -673,7 +654,7 @@ final class PlaybackSession: Identifiable {
   private func forgetRememberedVersionIfNeeded(_ failure: PlaybackFailure) {
     guard PlaybackFailureMessage.rememberedVersionAction(for: failure) == .forget,
       case .remembered(let id) = versionStore.preference(for: currentFile),
-      id == prepared.versionSource.id, mediaSources.filter({ $0.id == id }).count == 1
+      id == prepared.version.uniqueSourceID
     else { return }
     if versionStore.forget(id, for: currentFile) {
       Logger.info("[Playback] 选版记忆 \(id) 已失效，下次恢复自动选版")
@@ -832,7 +813,8 @@ extension PlaybackSession {
       switch phase {
       case .playing:
         let source = playback.versionSource
-        guard source.id != next.versionSource.id, playback.versionSources.filter({ $0.id == source.id }).count == 1
+        guard source.id != next.versionSource.id, playback.version.uniqueSourceID != nil,
+          playback.stream.version.uniqueSourceID != nil
         else { return .stop }
         return .previous(.init(
           item: playback.item, identity: playback.version.identity, partIndex: playback.partIndex,
@@ -842,7 +824,7 @@ extension PlaybackSession {
         switch policy {
         case .stop: return .stop
         case .previous(let target): return target.identity.sourceID == next.versionSource.id ? .stop : policy
-        case .next: return .next(attempted: [next.versionSource.id])
+        case .next(let attempted): return .automatic(for: next, attempted: attempted)
         }
       case .restarting, .failedAfterFrame:
         return .stop
@@ -881,7 +863,7 @@ extension PlaybackSession {
       intent = resolved.intent
       if case .partSeek = intent { requiresConfirmation = true } else { requiresConfirmation = false }
       start = initialPosition ?? resolved.seconds
-      phase = .starting(playback.isAdditionalPart ? .stop : .next(attempted: [playback.versionSource.id]))
+      phase = .starting(.automatic(for: playback))
       switch transition.operation {
       case .restore(let target):
         retainedMainPosition = target.mainPosition
@@ -909,11 +891,9 @@ extension PlaybackSession {
       case .part, .item:
         break
       case .version:
-        if !next.isAdditionalPart {
-          result.phase = .starting(manualRecovery(leaving: previous, for: next, measured: measured))
-        }
+        result.phase = .starting(manualRecovery(leaving: previous, for: next, measured: measured))
       case .retry(let attempted):
-        result.phase = .starting(next.isAdditionalPart ? .stop : .next(attempted: attempted))
+        result.phase = .starting(.automatic(for: next, attempted: attempted))
       case .restore:
         result.phase = .starting(.stop)
       case .restart(let mode):
@@ -970,7 +950,7 @@ extension PlaybackSession {
     mutating func holdResumePoint(_ saved: Double? = nil) {
       let position = saved ?? start
       guard position > 0, held == nil else { return }
-      held = .init(target: progressKey, progress: Self.resumePoint(itemID, position))
+      held = .init(target: progressKey, progress: Self.resumePoint(itemID, position), measurement: nil)
     }
 
     /// 采用一个正片位置。正片版本由此放开保留进度，起播点核对也到此结束。

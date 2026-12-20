@@ -56,16 +56,15 @@ final class PlaybackReporter {
   struct Update {
     let target: PlaybackProgressKey
     let progress: WatchProgress
-    var versionSourceID: String?
+    let measurement: PlaybackPart.Measurement?
 
-    /// 共享主条目只共享观看记录。待写记录保留原版本的实测片长，合并到另一版本时去掉它。
-    func progress(for key: PlaybackProgressKey, sourceID: String?) -> WatchProgress? {
+    /// 进度按写入目标共享，片长另由分段按实际片源核对。没有明确分卷归属时不复用片长。
+    @discardableResult
+    func apply(to item: inout ServerMediaItem, for key: PlaybackProgressKey) -> PlaybackPart.Measurement? {
       guard target.sharesProgress(with: key, fileID: progress.itemID) else { return nil }
-      if progress.itemID != key.primary.itemID && progress.itemID != key.versionItemID { return progress }
-      if target == key, key.versionItemID != nil, let sourceID, sourceID == versionSourceID { return progress }
-      return WatchProgress(
-        itemID: progress.itemID, completed: progress.completed, positionSeconds: progress.positionSeconds,
-        durationSeconds: nil, playedAt: progress.playedAt)
+      let matched = target == key && key.versionItemID != nil ? measurement : nil
+      item.record(progress, measurement: matched)
+      return matched
     }
   }
 
@@ -195,11 +194,20 @@ final class PlaybackReporter {
 }
 
 extension PlaybackReporter.Update {
-  /// 从当前文件生成待写记录。重用保留记录时，仍以原先的 target 标明片长归属。
-  init?(_ progress: WatchProgress?, for playback: PreparedPlayback) {
-    guard let progress, playback.stream.capabilities.contains(.writesProgress),
-      progress.itemID == playback.stream.item.id else { return nil }
-    self.init(target: playback.progressKey, progress: progress, versionSourceID: playback.version.measurementSourceID)
+  /// 条目和片源均取自正在播放的文件。是否允许发往服务器由写回入口检查。
+  init(for playback: PreparedPlayback, position: Double, viewingStart: Double, playerSeconds: Double?) {
+    let duration = playback.durationSeconds(playerSeconds: playerSeconds)
+    let completion = PlaybackResumePolicy.completionSeconds(
+      durationSeconds: duration, creditsStartSeconds: playback.stream.source.creditsStartSeconds)
+    // 从片尾续播时仍按通常的 90% 判断，避免刚打开就清掉续播点。
+    let reachedCredits = completion.map { viewingStart < $0 && position >= $0 } ?? false
+    let progress = WatchProgress(
+      itemID: playback.stream.item.id,
+      completed: reachedCredits || PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: duration),
+      positionSeconds: position, durationSeconds: duration, playedAt: Date())
+    self.init(
+      target: playback.progressKey, progress: progress,
+      measurement: .init(playerSeconds ?? playback.pendingFileDuration, sourceID: playback.stream.version.uniqueSourceID))
   }
 }
 

@@ -315,6 +315,12 @@ enum PlaybackSwitch {
     case next(attempted: Set<String>)
     case previous(ReturnTarget)
     case stop
+
+    /// 后续段禁止自动试其他版本。手动换版失败后恢复原文件由 previous 独立决定。
+    static func automatic(for playback: PreparedPlayback, attempted: Set<String> = []) -> Self {
+      guard !playback.isAdditionalPart else { return .stop }
+      return .next(attempted: attempted.union([playback.versionSource.id]))
+    }
   }
 
   /// 请求发出时冻结起播依据，旧文件最终写回的进度仍在交接时取得。
@@ -348,10 +354,10 @@ enum PlaybackSwitch {
 
   /// 当前段可能有独立的流编号。版本菜单和中断换版都以主条目的版本为准。
   static func alternatives(to playback: PreparedPlayback, excluding versionID: String? = nil) -> [ServerMediaSource] {
-    let counts = Dictionary(grouping: playback.versionSources, by: \.id)
+    let unique = PlaybackVersionPolicy.UniqueIDs(playback.versionSources)
     return playback.versionSources.filter {
-      $0.isDirectlyPlayable && $0.versionHint != .extra && !$0.id.isEmpty
-        && $0.id != (versionID ?? playback.versionSource.id) && counts[$0.id]?.count == 1
+      $0.isDirectlyPlayable && $0.versionHint != .extra && unique[$0.id] != nil
+        && $0.id != (versionID ?? playback.versionSource.id)
     }
   }
 

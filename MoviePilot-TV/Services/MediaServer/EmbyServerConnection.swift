@@ -148,7 +148,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       case .failure(let reason):
         switch preference {
         case .manual(let id), .fallback(let id):
-          if sources.filter({ $0.id == id }).count != 1 {
+          if PlaybackVersionPolicy.UniqueIDs(sources)[id] == nil {
             throw PlaybackError.server("所选版本已不可用，请重新选择版本")
           }
         case .automatic, .remembered: break

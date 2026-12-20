@@ -387,10 +387,10 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   }
 
   /// 只有实际写入主条目的位置才在版本间共享。分段列表中的首项编号可以与写入目标不同。
-  mutating func record(_ progress: WatchProgress) {
+  mutating func record(_ progress: WatchProgress, measurement: PlaybackPart.Measurement?) {
     if progress.itemID == firstFileID {
       var first = parts.first ?? independentFirstPart ?? PlaybackPart(self)
-      first.record(progress)
+      first.record(progress, measurement: measurement)
       if independentFirstPart != nil {
         independentFirstPart = first
       } else {
@@ -400,7 +400,7 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
       }
       if !parts.isEmpty { parts[0] = first }
     } else if let index = parts.indices.dropFirst().first(where: { parts[$0].id == progress.itemID }) {
-      parts[index].record(progress)
+      parts[index].record(progress, measurement: measurement)
     }
   }
 
