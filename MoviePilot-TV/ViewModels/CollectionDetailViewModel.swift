@@ -69,14 +69,13 @@ class CollectionDetailViewModel: ObservableObject {
   private var hasLoaded = false
 
   func loadInitialData() async {
-    guard !hasLoaded else {
-      // 重新进入页面时，若首次成功返回空，则自动重试一次。
-      if paginator.items.isEmpty, !paginator.isLoading, !paginator.hasError, !paginator.hasMore {
-        await paginator.refresh()
-      }
-      return
+    // 重新进入页面时，只有上次成功返回空才需要重试。
+    if hasLoaded {
+      guard paginator.items.isEmpty, !paginator.isLoading, !paginator.hasError, !paginator.hasMore else { return }
     }
     hasLoaded = true
+    let finishBatch = apiService.accountData.beginDetailSuggestionBatch()
+    defer { finishBatch?() }
     await paginator.refresh()
   }
 }

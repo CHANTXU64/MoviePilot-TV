@@ -1116,7 +1116,9 @@ class MediaDetailViewModel: ObservableObject {
     }
     // 记下发这次请求时的分页代际：期间又换了一轮（切季、重试）时，旧回调的结论不适用。
     let token = doubanRecommendPaginator.listIdentity
+    let finishBatch = apiService.accountData.beginDetailSuggestionBatch()
     Task { @MainActor [weak self] in
+      defer { finishBatch?() }
       await load.value
       guard let self, !Task.isCancelled else { return }
       let paginator = self.doubanRecommendPaginator
@@ -1208,7 +1210,9 @@ class MediaDetailViewModel: ObservableObject {
     hasSourceRecommendationsSource = true
     let load = sourceRecommendPaginator.startRefresh()
     let token = sourceRecommendPaginator.listIdentity
+    let finishBatch = apiService.accountData.beginDetailSuggestionBatch()
     Task { @MainActor [weak self] in
+      defer { finishBatch?() }
       await load.value
       guard let self, !Task.isCancelled else { return }
       let paginator = self.sourceRecommendPaginator
@@ -1913,8 +1917,9 @@ class MediaDetailViewModel: ObservableObject {
     // 从完整详情中派生演职员数据，作为 API 加载前的快速初始显示
     let directors = fullDetail.resolvedDirectors
     uniqueDirectors = StaffManager.processCrew(persons: directors, apiService: apiService)
+    let finishBatch = apiService.accountData.beginDetailSuggestionBatch()
     // 从完整演职员里选热门人物，分页返回的其他人共用剩余额度。
-    relatedPeople.collectPersons(uniqueDirectors + (fullDetail.actors ?? []), source: fullDetail.source)
+    relatedPeople.collectPersons(uniqueDirectors, actors: fullDetail.actors ?? [], source: fullDetail.source)
     // 详情本身的片名也收：从主屏货架、链接直接打开的详情，片名没在任何列表里出现过。
     apiService.accountData.collectSearchMedia([fullDetail], tier: .personal)
     heroTopStaff = StaffManager.getTopGroupedStaff(from: directors, count: 1)
@@ -1973,6 +1978,7 @@ class MediaDetailViewModel: ObservableObject {
 
     // 异步加载网络数据（不阻塞调用方返回，数据到达后渐进显示）
     relatedContentTask = Task { [weak self] in
+      defer { finishBatch?() }
       guard let self else { return }
       defer {
         relatedContentChildTasks.removeAll()

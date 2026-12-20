@@ -76,6 +76,51 @@ final class SearchSuggestionBenchmarkTests: XCTestCase {
     try handle.write(contentsOf: Data("]}".utf8))
   }
 
+  func testUnchangedLatestBatchDoesNotRewriteFullPartition() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SearchSuggestionStore(storageURL: root, flushDelayNanoseconds: 60_000_000_000)
+    let file = try XCTUnwrap(store.fileURL(for: "A"))
+    try seed(file, account: "A")
+    await store.prepare(accountKey: "A")
+    let batch = (0..<30).compactMap { SuggestionName("最近添加第\($0)部") }
+    store.collect(batch, tier: .discovery, accountKey: "A")
+    await store.persistNow()
+    let saved = try Data(contentsOf: file)
+    func fileNumber() throws -> UInt64 {
+      let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+      return try XCTUnwrap(attributes[.systemFileNumber] as? NSNumber).uint64Value
+    }
+
+    // 每轮等到落盘结束，等价于两次轮询间隔超过延迟写盘时间。原子替换会换文件编号。
+    let rounds = measuring ? 30 : 2
+    var writes = 0
+    var elapsed = 0.0
+    for _ in 0..<rounds {
+      let before = try fileNumber()
+      let start = ContinuousClock.now
+      store.collect(batch, tier: .discovery, accountKey: "A")
+      await store.persistNow()
+      let duration = start.duration(to: .now).components
+      elapsed += Double(duration.seconds) * 1_000 + Double(duration.attoseconds) / 1e15
+      if try fileNumber() != before { writes += 1 }
+    }
+    if measuring {
+      print("JSON_PERF unchanged rounds=\(rounds) writes=\(writes) bytes_per_file=\(saved.count) elapsed_ms=\(elapsed)")
+    }
+    XCTAssertEqual(writes, 0)
+    XCTAssertEqual(try Data(contentsOf: file), saved)
+
+    let before = try fileNumber()
+    store.collect(Array(batch.reversed()), tier: .discovery, accountKey: "A")
+    await store.persistNow()
+    XCTAssertNotEqual(try fileNumber(), before)
+    let reopened = SearchSuggestionStore(storageURL: root)
+    await reopened.prepare(accountKey: "A")
+    XCTAssertEqual(reopened.snapshot(accountKey: "A").matches("最近添加").first, batch.last?.name)
+  }
+
   func testFullPartitions() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

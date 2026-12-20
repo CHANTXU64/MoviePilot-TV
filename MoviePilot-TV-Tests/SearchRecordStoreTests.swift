@@ -346,9 +346,16 @@ final class SearchRecordStoreTests: XCTestCase {
     original.query = "独有"
     await original.waitForSuggestions()
     XCTAssertEqual(original.suggestions, ["独有片名"])
+    // 保证这行在切换完成前一直排队，不依赖登录请求的耗时。
+    let gate = AsyncStream<Void>.makeStream()
+    storage.searchSuggestions.collectRelated(accountKey: account.key) {
+      for await _ in gate.stream {}
+    }
+    first.accountData.relatedMediaCollector()([MediaInfo(source: "douban", title: "独有关联电影")])
 
     await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(b)"}}"#)
     await first.refreshCurrentUserForStartup()
+    gate.continuation.finish()
     XCTAssertFalse(first.isValid)
     let second = manager.current
     XCTAssertEqual(second.profileKey, account.profileKey)
@@ -360,6 +367,10 @@ final class SearchRecordStoreTests: XCTestCase {
     XCTAssertEqual(model.suggestions, [])
     XCTAssertEqual(second.accountData.recentSearches, [])
     XCTAssertNil(first.accountData.searchAccount)
+    await storage.searchSuggestions.persistNow()
+    let previous = SearchSuggestionStore(storageURL: temporaryFile)
+    await previous.prepare(accountKey: account.key)
+    XCTAssertEqual(previous.suggestions(for: "独有", accountKey: account.key), ["独有片名"])
     first.accountData.recordSearch("迟到")
     first.accountData.collectSearchNames(["迟到"])
     let staleClear = await first.accountData.clearSearchRecords()
@@ -642,6 +653,80 @@ final class SearchRecordStoreTests: XCTestCase {
     XCTAssertFalse(store.hasRecords(accountKey: nil))
   }
 
+  func testRepeatedBatchRetriesPendingWriteAfterStorageRecovers() async throws {
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await store.prepare(accountKey: "a")
+    let file = try XCTUnwrap(store.fileURL(for: "a"))
+    try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+    store.record(["星际旅行"], accountKey: "a")
+    await store.persistNow()
+    try FileManager.default.removeItem(at: file)
+    // 本次名称完全相同，仍应通过正常延迟写盘补上失败的那次，不能依赖强制保存。
+    store.record(["星际旅行"], accountKey: "a")
+    let deadline = ContinuousClock.now + .seconds(2)
+    while !FileManager.default.fileExists(atPath: file.path), ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    let reopened = SearchSuggestionStore(storageURL: temporaryFile)
+    await reopened.prepare(accountKey: "a")
+    XCTAssertEqual(reopened.suggestions(for: "星际", accountKey: "a"), ["星际旅行"])
+  }
+
+  func testLeavingDuringDetailCompletionSavesAndReleasesOldPartition() async throws {
+    let store = SearchSuggestionStore(storageURL: temporaryFile)
+    store.activate("a")
+    await store.prepare(accountKey: "a")
+    let finish = try XCTUnwrap(store.beginDetailLoad(accountKey: "a"))
+    store.record(["甲的电影"], accountKey: "a")
+    store.activate(nil)
+    // 让离场回调排在 release 之后，与它另行排队的写盘交错。
+    await Task { @MainActor in finish() }.value
+    try await store.waitForReleaseInTests("a")
+    let disk = SearchSuggestionStore(storageURL: temporaryFile)
+    await disk.prepare(accountKey: "a")
+    XCTAssertEqual(disk.suggestions(for: "甲", accountKey: "a"), ["甲的电影"])
+  }
+
+  func testQuickReturnResumesPendingSaveWithoutAnotherCollection() async throws {
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 50_000_000)
+    store.activate("a")
+    await store.prepare(accountKey: "a")
+    store.record(["待保存片名"], accountKey: "a")
+    store.activate("b")
+    store.activate("a")
+    try await Task.sleep(for: .milliseconds(300))
+    await store.waitForPendingWrites()
+    let disk = SearchSuggestionStore(storageURL: temporaryFile)
+    await disk.prepare(accountKey: "a")
+    XCTAssertEqual(disk.suggestions(for: "待保", accountKey: "a"), ["待保存片名"])
+  }
+
+  func testQuickReturnDoesNotInheritOldDetailWork() async throws {
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 50_000_000)
+    store.activate("a")
+    await store.prepare(accountKey: "a")
+    let finishOld = try XCTUnwrap(store.beginDetailLoad(accountKey: "a"))
+    store.record(["甲的旧片"], accountKey: "a")
+    store.collectRelated(accountKey: "a") { XCTFail("切换前排队的关联行不应继续运行") }
+    store.activate("b")
+    store.activate("a")
+    let finishNew = try XCTUnwrap(store.beginDetailLoad(accountKey: "a"))
+    store.record(["甲的新片"], accountKey: "a")
+    try await Task.sleep(for: .milliseconds(150))
+    let before = SearchSuggestionStore(storageURL: temporaryFile)
+    await before.prepare(accountKey: "a")
+    XCTAssertTrue(before.suggestions(for: "甲的新", accountKey: "a").isEmpty)
+    finishNew()
+    // 旧详情可能比新详情更晚离场；新一轮保存不应受它阻塞。
+    try await Task.sleep(for: .milliseconds(500))
+    await store.waitForPendingWrites()
+    let disk = SearchSuggestionStore(storageURL: temporaryFile)
+    await disk.prepare(accountKey: "a")
+    XCTAssertEqual(disk.suggestions(for: "甲", accountKey: "a"), ["甲的新片", "甲的旧片"])
+    finishOld()
+    XCTAssertTrue(store.hasRecords(accountKey: "a"))
+  }
+
   func testSwitchingAwayAfterFailedWriteReleasesMemoryAndPreservesLastFile() async throws {
     let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 60_000_000_000)
     store.activate("a")
@@ -652,8 +737,10 @@ final class SearchRecordStoreTests: XCTestCase {
     let backup = temporaryFile.appendingPathComponent("backup")
     try FileManager.default.moveItem(at: file, to: backup)
     try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+    let finish = try XCTUnwrap(store.beginDetailLoad(accountKey: "a"))
     store.record(["新片名"], accountKey: "a")
     store.activate("b")
+    await Task { @MainActor in finish() }.value
     await store.prepare(accountKey: "b")
     try await store.waitForReleaseInTests("a")
     try FileManager.default.removeItem(at: file)
@@ -923,12 +1010,171 @@ final class SearchRecordStoreTests: XCTestCase {
     XCTAssertTrue(reader.suggestions(for: "际七", accountKey: "p").contains("星际七"))
   }
 
+  func testRepeatedBatchSkipsOnlyIfOrderTierAndNamesAreCurrent() throws {
+    var index = SearchSuggestionIndex()
+    let movie = try XCTUnwrap(SuggestionName("星际旅行"))
+    let actor = try XCTUnwrap(SuggestionName("星际旅行", person: true))
+    let alias = try XCTUnwrap(SuggestionName("星际旅行", aliases: ["星際迷航"]))
+    let other = try XCTUnwrap(SuggestionName("星际穿越"))
+    XCTAssertTrue(index.add([movie, other, actor], tier: .discovery))
+    XCTAssertFalse(index.add([movie, other, actor], tier: .discovery))
+    XCTAssertTrue(index.add([other], tier: .personal))
+    XCTAssertFalse(index.add([movie, other, actor, movie], tier: .discovery))
+    XCTAssertTrue(index.add([alias], tier: .discovery))
+    XCTAssertFalse(index.add([movie, other, actor], tier: .discovery))
+    XCTAssertEqual(index.snapshot.matches("星際"), ["星際迷航"])
+    XCTAssertTrue(index.add([actor, movie], tier: .discovery))
+    XCTAssertTrue(index.add([movie], tier: .personal))
+    XCTAssertFalse(index.add([movie], tier: .personal))
+    XCTAssertEqual(index.snapshot.matches("星际", people: false), ["星际旅行", "星际穿越"])
+  }
+
   func testShortRelatedQuotaPrefersPrefixesAndPreservesUnicodeMatches() {
     var index = SearchSuggestionIndex()
     let names = ["旧银河", "新银河", "银河列车", "Cafe\u{301} Noir"]
     index.add(names.compactMap { SuggestionName($0) }, tier: .related)
     XCTAssertEqual(index.snapshot.matches("银河"), ["银河列车", "旧银河"])
     XCTAssertEqual(index.snapshot.matches("Café"), ["Café Noir"])
+  }
+
+  func testDetailOpeningWaitsForSlowRelatedRowBeforeAutomaticWrite() async throws {
+    let manager = await makeManager()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let service = manager.current
+    let scope = service.accountData
+    let store = scope.store.searchSuggestions
+    let key = try XCTUnwrap(scope.searchAccount?.key)
+    let file = try XCTUnwrap(store.fileURL(for: key))
+    await store.prepare(accountKey: key)
+    let measure = ProcessInfo.processInfo.environment["MEASURE_SEARCH_JSON"] == "1"
+    XCTAssertEqual(store.flushDelayNanoseconds, 30_000_000_000)
+    // 日常回归缩短计时，性能复测用真实静默期。
+    if !measure { store.flushDelayNanoseconds = 200_000_000 }
+    let quietPeriod = Duration.nanoseconds(store.flushDelayNanoseconds)
+    let stub = SessionRefreshURLProtocol.stub
+    await stub.respond("/tmdb/credits/221/movie", json: #"[{"id":1,"name":"热门演员","popularity":30}]"#)
+    await stub.respond("/tmdb/recommend/221/movie", json:
+      #"[{"tmdb_id":222,"title":"推荐电影","source":"themoviedb","popularity":80}]"#)
+    let path = "/tmdb/similar/221/movie"
+    await stub.respond(path, json:
+      #"[{"tmdb_id":223,"title":"相似电影","source":"themoviedb","popularity":80}]"#)
+    await stub.holdNext(path)
+    let item = MediaInfo(tmdb_id: 221, source: "themoviedb", title: "当前电影", type: "movie")
+    let model = MediaDetailViewModel(detail: item, apiService: service)
+    defer { model.cancelForPop() }
+    scope.collectSearchNames(["上一页的片名"])
+    model.applyFullDetail(item)
+    XCTAssertEqual(scope.suggestionSnapshot.matches("当前"), ["当前电影"])
+    await stub.waitForRequest(path: "/api/v1" + path)
+    try await Task.sleep(for: .seconds(measure ? 5 : 1))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    let start = ContinuousClock.now
+    await stub.resumeHeld()
+    let deadline = start + quietPeriod + .seconds(4)
+    while !FileManager.default.fileExists(atPath: file.path), ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(25))
+    }
+    await store.waitForPendingWrites()
+    XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    if measure { print("JSON_PERF detail_flush_after_last_response=\(start.duration(to: .now))") }
+    XCTAssertGreaterThanOrEqual(start.duration(to: .now), quietPeriod)
+    // 原子替换会改变文件编号。再等一个静默窗口，检查没有第二次写入。
+    func fileNumber() throws -> NSNumber {
+      let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+      return try XCTUnwrap(attributes[.systemFileNumber] as? NSNumber)
+    }
+    let first = try fileNumber()
+    try await Task.sleep(for: quietPeriod + .milliseconds(100))
+    await store.waitForPendingWrites()
+    XCTAssertEqual(try fileNumber(), first)
+    let disk = SearchSuggestionStore(storageURL: temporaryFile)
+    await disk.prepare(accountKey: key)
+    for title in ["上一页的片名", "当前电影", "热门演员", "推荐电影", "相似电影"] {
+      XCTAssertEqual(disk.suggestions(for: String(title.prefix(2)), accountKey: key), [title])
+    }
+  }
+
+  func testNestedDetailLoadsHoldPendingFlushAndAllowExplicitClear() async throws {
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 40_000_000)
+    await store.prepare(accountKey: "a")
+    let file = try XCTUnwrap(store.fileURL(for: "a"))
+    store.record(["首页片名"], accountKey: "a")
+    let finishFirst = try XCTUnwrap(store.beginDetailLoad(accountKey: "a"))
+    let finishSecond = try XCTUnwrap(store.beginDetailLoad(accountKey: "a"))
+    finishFirst()
+    store.record(["第二页片名"], accountKey: "a")
+    try await Task.sleep(for: .milliseconds(120))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    let cleared = await store.clear(accountKey: "a")
+    XCTAssertTrue(cleared)
+    store.record(["新片名"], accountKey: "a")
+    finishSecond()
+    let deadline = ContinuousClock.now + .seconds(2)
+    while !FileManager.default.fileExists(atPath: file.path), ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    await store.waitForPendingWrites()
+    XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    let disk = SearchSuggestionStore(storageURL: temporaryFile)
+    await disk.prepare(accountKey: "a")
+    XCTAssertEqual(disk.suggestions(for: "片名", accountKey: "a"), ["新片名"])
+  }
+
+  func testDeferredRelatedNamesRespectClearAndPendingOwnership() async throws {
+    let manager = await makeManager()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let scope = manager.current.accountData
+    let store = scope.store.searchSuggestions
+    await store.prepare(accountKey: scope.searchAccount?.key)
+    let collect = scope.relatedMediaCollector()
+    collect([MediaInfo(source: "douban", title: "片名清除前")])
+    let cleared = await scope.clearSearchRecords()
+    XCTAssertTrue(cleared)
+    await store.persistNow()
+    XCTAssertTrue(scope.suggestionSnapshot.matches("片名").isEmpty)
+    scope.collectSearchNames(["片名清除后"])
+    collect([MediaInfo(source: "douban", title: "片名待确认")])
+    manager.rejectCredential(from: manager.current)
+    await store.persistNow()
+    XCTAssertEqual(scope.suggestionSnapshot.matches("片名"), ["片名清除后"])
+    let disk = SearchSuggestionStore(storageURL: temporaryFile)
+    await disk.prepare(accountKey: scope.searchAccount?.key)
+    XCTAssertEqual(disk.suggestions(for: "片名", accountKey: scope.searchAccount?.key), ["片名清除后"])
+  }
+
+  func testDetailBatchKeepsThePopularGuestAndLimitsRelatedRows() async throws {
+    let manager = await makeManager()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let scope = manager.current.accountData
+    let store = scope.store.searchSuggestions
+    await store.prepare(accountKey: scope.searchAccount?.key)
+    let cast = try (0..<300).map { i in
+      let json = #"{"id":\#(i),"name":"演员第\#(i)","also_known_as":["Actor \#(i)","别名第\#(i)"],"popularity":\#(i == 299 ? 100 : 1)}"#
+      return try JSONDecoder().decode(Person.self, from: Data(json.utf8))
+    }
+    let related = (0..<30).map { MediaInfo(source: "themoviedb", title: "推荐电影\($0)", popularity: 70) }
+    let similar = (0..<30).map { MediaInfo(source: "themoviedb", title: "相似电影\($0)", popularity: 3) }
+    let measure = ProcessInfo.processInfo.environment["MEASURE_SEARCH_JSON"] == "1"
+    var times: [Double] = []
+    for _ in 0..<(measure ? 10 : 1) {
+      let people = RelatedSuggestions(scope: scope, people: true)
+      let recommend = scope.relatedMediaCollector()
+      let other = scope.relatedMediaCollector()
+      let start = ContinuousClock.now
+      people.collectPersons(cast, source: "themoviedb")
+      scope.collectSearchNames(["主片名"], tier: .personal)
+      recommend(related)
+      other(similar)
+      let elapsed = start.duration(to: .now).components
+      times.append(Double(elapsed.seconds) * 1_000 + Double(elapsed.attoseconds) / 1e15)
+    }
+    if measure { print("JSON_PERF detail_callback_ms=\(times.sorted())") }
+    XCTAssertEqual(scope.suggestionSnapshot.matches("主片"), ["主片名"])
+    XCTAssertTrue(scope.suggestionSnapshot.matches("演").isEmpty)
+    await store.persistNow()
+    XCTAssertEqual(scope.suggestionSnapshot.matches("演"), ["演员第299"])
+    XCTAssertEqual(scope.suggestionSnapshot.matches("推荐电影").count, 8)
+    XCTAssertEqual(scope.suggestionSnapshot.matches("相似电影").count, 3)
   }
 
   func testRelatedRowsUsePopularityAndKeepSourceOrderAcrossPages() async throws {
@@ -939,6 +1185,7 @@ final class SearchRecordStoreTests: XCTestCase {
     let collect = scope.relatedMediaCollector()
     collect((0..<12).map { MediaInfo(source: "douban", title: "剧集第\($0)") })
     collect([MediaInfo(source: "douban", title: "剧集第12")])
+    await scope.store.searchSuggestions.persistNow()
     XCTAssertEqual(scope.suggestionSnapshot.matches("剧"), (0..<5).map { "剧集第\($0)" })
     XCTAssertEqual(scope.suggestionSnapshot.matches("剧集第"), (0..<8).map { "剧集第\($0)" })
     let people = try (0..<10).map { i in
@@ -946,12 +1193,14 @@ final class SearchRecordStoreTests: XCTestCase {
       return try JSONDecoder().decode(Person.self, from: Data(json.utf8))
     }
     RelatedSuggestions(scope: scope, people: true).collectPersons(people)
+    await scope.store.searchSuggestions.persistNow()
     XCTAssertEqual(scope.suggestionSnapshot.matches("演"), ["演员第9"])
     XCTAssertEqual(scope.suggestionSnapshot.matches("演员第"), ["演员第9", "演员第0", "演员第1"])
     XCTAssertTrue(scope.suggestionSnapshot.matches("演员第", people: false).isEmpty)
     let others = scope.relatedMediaCollector()
     others((0..<10).map { MediaInfo(source: "themoviedb", title: "冷门影片\($0)", popularity: 1) })
     others([MediaInfo(source: "themoviedb", title: "冷门影片外传", popularity: 100)])
+    await scope.store.searchSuggestions.persistNow()
     XCTAssertEqual(scope.suggestionSnapshot.matches("冷"), ["冷门影片外传"])
   }
 
@@ -965,6 +1214,7 @@ final class SearchRecordStoreTests: XCTestCase {
       collect([MediaInfo(source: source, title: label + "冷门片", popularity: 0),
                MediaInfo(source: source, title: label + "未知片"),
                MediaInfo(source: source, title: label + "热门片", popularity: 10_000)])
+      await scope.store.searchSuggestions.persistNow()
       XCTAssertEqual(scope.suggestionSnapshot.matches(label), [label + "热门片"])
       XCTAssertEqual(scope.suggestionSnapshot.matches(label + "冷"), [label + "冷门片"])
       XCTAssertEqual(scope.suggestionSnapshot.matches(label + "未"), [label + "未知片"])
@@ -972,7 +1222,33 @@ final class SearchRecordStoreTests: XCTestCase {
     let others = scope.relatedMediaCollector()
     others([MediaInfo(source: "douban", title: "丙豆瓣"),
             MediaInfo(source: "plugin", title: "丙插件", popularity: 0)])
+    await scope.store.searchSuggestions.persistNow()
     XCTAssertEqual(scope.suggestionSnapshot.matches("丙"), ["丙豆瓣", "丙插件"])
+  }
+
+  func testPreparedCollectionReentryKeepsExistingFlush() async throws {
+    let manager = await makeManager()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let scope = manager.current.accountData
+    let key = try XCTUnwrap(scope.searchAccount?.key)
+    let store = scope.store.searchSuggestions
+    await store.prepare(accountKey: key)
+    let member = MediaInfo(tmdb_id: 42, title: "合集成员", type: "电影")
+    let model = CollectionDetailViewModel(
+      collectionId: 7, title: "合集", apiService: manager.current, preparedItems: [member])
+    defer { model.paginator.cancel() }
+    await store.persistNow()
+    XCTAssertEqual(model.paginator.items.first?.title, member.title)
+    store.flushDelayNanoseconds = 50_000_000
+    scope.collectSearchNames(["等待保存的电影"])
+    // 已排队的任务仍用原来的延迟；只有重置计时才会等 30 秒。
+    store.flushDelayNanoseconds = 30_000_000_000
+    await model.loadInitialData()
+    try await Task.sleep(for: .milliseconds(300))
+    await store.waitForPendingWrites()
+    let disk = SearchSuggestionStore(storageURL: temporaryFile)
+    await disk.prepare(accountKey: key)
+    XCTAssertEqual(disk.suggestions(for: "等待", accountKey: key), ["等待保存的电影"])
   }
 
   func testCollectionUsesCleanNamesWithoutRecordingThePlaceholder() async throws {

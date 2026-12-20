@@ -137,27 +137,55 @@ nonisolated struct SearchSuggestionIndex: Sendable {
   private var buckets = SuggestionTier.allCases.map { _ in Bucket() }
   var count: Int { buckets.reduce(0) { $0 + $1.positions.count } }
 
+  private func location(of id: String) -> (tier: Int, index: Int, value: SuggestionName)? {
+    for tier in buckets.indices {
+      if let index = buckets[tier].positions[id], let entry = buckets[tier].rows[index] {
+        return (tier, index, entry.value)
+      }
+    }
+    return nil
+  }
+
+  /// 轮询返回的名字已按相同顺序排在档首时，跳过整批更新。只检查本批涉及的位置和其间的空位。
+  private func alreadyAtFront(_ names: [SuggestionName], target: Int) -> Bool {
+    let rows = buckets[target].rows
+    var end = rows.endIndex
+    for name in names {
+      guard let old = location(of: Entry(name).id), old.tier <= target else { return false }
+      if old.tier < target {
+        if old.value.fillingMissingAlias(from: name) != nil { return false }
+        continue
+      }
+      if let alias = name.original, alias != old.value.original { return false }
+      // 同名可能出现在多台服务器，批内第一次出现的位置和拼写优先。
+      if old.index >= end { continue }
+      guard name.name == old.value.name,
+        rows[(old.index + 1)..<end].allSatisfy({ $0 == nil }) else { return false }
+      end = old.index
+    }
+    return true
+  }
+
   /// 批内越靠前优先级越高。弱来源不能改写高等级的访问顺序。
   @discardableResult
   mutating func add(_ names: [SuggestionName], tier: SuggestionTier) -> Bool {
     var changed = false
     let target = tier.rawValue - 1
+    guard !alreadyAtFront(names, target: target) else { return false }
     for name in names.reversed() {
       var entry = Entry(name)
       let id = entry.id
-      if let old = buckets.firstIndex(where: { $0.positions[id] != nil }),
-        let i = buckets[old].positions[id], let existing = buckets[old].rows[i]?.value
-      {
-        if old < target {
+      if let old = location(of: id) {
+        if old.tier < target {
           // 低等级来源只能原位补缺，不能把高等级的名字挪到队首。
-          if let merged = existing.fillingMissingAlias(from: name) {
-            buckets[old].rows[i] = Entry(merged)
+          if let merged = old.value.fillingMissingAlias(from: name) {
+            buckets[old.tier].rows[old.index] = Entry(merged)
             changed = true
           }
           continue
         }
-        if let merged = name.fillingMissingAlias(from: existing) { entry = Entry(merged) }
-        buckets[old].remove(id)
+        if let merged = name.fillingMissingAlias(from: old.value) { entry = Entry(merged) }
+        buckets[old.tier].remove(id)
       }
       buckets[target].append(entry, capacity: tier.capacity)
       changed = true

@@ -269,9 +269,13 @@ final class AccountDataScope {
     store.searchSuggestions.hasRecords(accountKey: searchAccount?.key)
   }
 
+  var suggestionCollectionAccount: AccountIdentity? {
+    guard let service = validService, allowsPreferenceWrite(.maintenance, service: service) else { return nil }
+    return service.session.account
+  }
+
   func collectSuggestions(_ names: [SuggestionName], tier: SuggestionTier) {
-    guard let service = validService, allowsPreferenceWrite(.maintenance, service: service),
-      let account = service.session.account else { return }
+    guard let account = suggestionCollectionAccount else { return }
     store.searchSuggestions.collect(names, tier: tier, accountKey: account.key)
   }
 

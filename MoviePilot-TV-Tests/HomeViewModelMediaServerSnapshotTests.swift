@@ -57,6 +57,49 @@ final class HomeViewModelMediaServerSnapshotTests: XCTestCase {
     XCTAssertEqual(scope.suggestionSnapshot.matches("系列"), Array((first + second).prefix(10)))
   }
 
+  func testLatestPollingOnlyPersistsRealCompletionChanges() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [HomeMediaServerSnapshotURLProtocol.self]
+    let manager = SessionManager(
+      store: SessionStore(defaults: defaults, keychain: TestKeychain()),
+      sessionConfiguration: configuration, searchSuggestionURL: root)
+    let service = manager.current
+    service.replaceSessionForTesting(
+      baseURL: "https://home-snapshot-tests.local", token: "snapshot-token",
+      currentUser: Token(access_token: "snapshot-token", token_type: "bearer", super_user: FlexibleBool(true),
+                         permissions: ["discovery": true], user_id: 15, user_name: "snapshot-admin", avatar: nil))
+    let scope = service.accountData
+    let key = try XCTUnwrap(scope.searchAccount?.key)
+    let store = scope.store.searchSuggestions
+    await store.prepare(accountKey: key)
+    let stub = HomeMediaServerSnapshotURLProtocol.stub
+    stub.setLatestResult(server: "emby", .success(["星球甲", "星球乙", "星球甲", "MOV2356"]))
+    stub.setLatestResult(server: "plex", .success(["星球丙", "星球乙"]))
+    scope.collectSearchNames(["星球乙"], tier: .personal)
+    let model = HomeViewModel(apiService: service)
+    await model.loadData()
+    await store.persistNow()
+    let file = try XCTUnwrap(store.fileURL(for: key))
+    let stamp = Date(timeIntervalSince1970: 1_700_000_000)
+    try FileManager.default.setAttributes([.modificationDate: stamp], ofItemAtPath: file.path)
+    await model.refreshData(includeContinueWatching: false)
+    await store.persistNow()
+    XCTAssertEqual(try file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, stamp)
+    XCTAssertEqual(scope.suggestionSnapshot.matches("星球"), ["星球乙", "星球甲", "星球丙"])
+
+    stub.setLatestResult(server: "emby", .success(["星球丁", "星球甲"]))
+    await model.refreshData(includeContinueWatching: false)
+    await store.persistNow()
+    let reopened = SearchSuggestionStore(storageURL: root)
+    await reopened.prepare(accountKey: key)
+    XCTAssertEqual(reopened.snapshot(accountKey: key).matches("星球"), ["星球乙", "星球丁", "星球甲", "星球丙"])
+  }
+
   func testLatestTitlesExcludeDeviceNamesFromCompletionOnly() async throws {
     let service = makeService()
     service.currentUserForTesting = Token(

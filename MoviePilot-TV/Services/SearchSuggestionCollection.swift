@@ -1,14 +1,14 @@
 import Foundation
 
 extension MediaInfo {
-  var suggestionName: SuggestionName? {
+  nonisolated var suggestionName: SuggestionName? {
     if let share = subscribeShare { return SuggestionName(share.name) }
     return SuggestionName(cleanedTitle, aliases: [cleanedOriginalTitle, cleanedOriginalName] + (cleanedNames ?? []))
   }
 }
 
 extension Person {
-  var suggestionName: SuggestionName? {
+  nonisolated var suggestionName: SuggestionName? {
     SuggestionName(name, aliases: [original_name, latin_name] + (also_known_as ?? []), person: true)
   }
 }
@@ -20,6 +20,14 @@ extension AccountDataScope {
 
   func collectSearchMedia(_ media: [MediaInfo], tier: SuggestionTier = .discovery) {
     collectSuggestions(media.compactMap(\.suggestionName), tier: tier)
+  }
+
+  func postponeSuggestionFlush() {
+    store.searchSuggestions.postponeFlush(accountKey: searchAccount?.key)
+  }
+
+  func beginDetailSuggestionBatch() -> (@MainActor () -> Void)? {
+    store.searchSuggestions.beginDetailLoad(accountKey: searchAccount?.key)
   }
 
   func relatedMediaCollector() -> @MainActor ([MediaInfo]) -> Void {
@@ -46,14 +54,40 @@ final class RelatedSuggestions {
     ordinary = people ? 2 : 3
   }
 
-  func collectPersons(_ persons: [Person], source: String? = nil) {
-    collect(persons) { ($0.suggestionName, $0.source ?? source, $0.popularity) }
+  func collectPersons(_ persons: [Person], actors: [Person] = [], source: String? = nil) {
+    collect(persons, additional: actors) { ($0.suggestionName, $0.source ?? source, $0.popularity) }
   }
 
-  func collect<Item>(_ items: [Item], values: (Item) -> (SuggestionName?, String?, Double?)) {
-    guard popular + ordinary > 0 else { return }
+  func collect<Item: Sendable>(
+    _ items: [Item], additional: [Item] = [],
+    values: @escaping @Sendable (Item) -> (SuggestionName?, String?, Double?)
+  ) {
+    guard !items.isEmpty || !additional.isEmpty, popular + ordinary > 0,
+      let account = scope.suggestionCollectionAccount else { return }
+    scope.store.searchSuggestions.collectRelated(accountKey: account.key) { [self] in
+      guard popular + ordinary > 0, scope.suggestionCollectionAccount == account else { return }
+      let result = await Self.select(
+        items, additional: additional, values: values, people: people,
+        popular: popular, ordinary: ordinary, seen: seen)
+      guard !Task.isCancelled, scope.suggestionCollectionAccount == account else { return }
+      popular -= result.hot.count
+      ordinary -= result.rest.count
+      seen.formUnion((result.hot + result.rest).map { $0.name.lowercased() })
+      scope.collectSuggestions(result.hot, tier: .popular)
+      scope.collectSuggestions(result.rest, tier: .related)
+    }
+  }
+
+  @concurrent
+  private static func select<Item: Sendable>(
+    _ items: [Item], additional: [Item],
+    values: @Sendable (Item) -> (SuggestionName?, String?, Double?),
+    people: Bool, popular: Int, ordinary: Int, seen: Set<String>
+  ) async -> (hot: [SuggestionName], rest: [SuggestionName]) {
+    var seen = seen
     var ranked: [(name: SuggestionName, points: Int?)] = []
-    for item in items {
+    for item in [items, additional].joined() {
+      if Task.isCancelled { return ([], []) }
       let (name, source, value) = values(item)
       guard let name, !seen.contains(name.name.lowercased()) else { continue }
       let scale = MediaPopularity.scale(source: source, person: people)
@@ -73,9 +107,6 @@ final class RelatedSuggestions {
     }
     let first = take(hot, limit: popular)
     let rest = take(ranked, limit: ordinary)
-    popular -= first.count
-    ordinary -= rest.count
-    scope.collectSuggestions(first, tier: .popular)
-    scope.collectSuggestions(rest, tier: .related)
+    return (first, rest)
   }
 }
