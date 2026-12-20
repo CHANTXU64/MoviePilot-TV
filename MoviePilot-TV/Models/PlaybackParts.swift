@@ -19,14 +19,41 @@ nonisolated enum PlaybackPartList: Equatable, Sendable {
 /// 列表里的段只需要条目身份和观看记录。媒体源、播放会话和轨道在切到该段时现取。
 nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
   let id: String
-  var runtimeSeconds: Double?
+  /// 片长只随实际测量的片源迁移。分段列表和用户进度都不能替片源确认身份。
+  struct Measurement: Equatable, Sendable {
+    let sourceID: String
+    let seconds: Double
+
+    init?(_ seconds: Double?, sourceID: String?) {
+      guard let sourceID, let seconds, seconds.isFinite, seconds > 0 else { return nil }
+      self.sourceID = sourceID
+      self.seconds = seconds
+    }
+
+    func seconds(for id: String?) -> Double? { id == sourceID ? seconds : nil }
+  }
+
+  private let listedSeconds: Double?
+  private struct SourceDuration: Equatable, Sendable {
+    let id: String?
+    let seconds: Double?
+  }
+  private var sourceDuration: SourceDuration?
+  private var measurement: Measurement?
+  private var recordedCompletion: Bool?
+  var sourceID: String? { sourceDuration?.id }
+  var measuredSeconds: Double? { measurement?.seconds(for: sourceID) }
+  var runtimeSeconds: Double? {
+    guard let sourceDuration else { return listedSeconds }
+    return measuredSeconds ?? sourceDuration.seconds
+  }
   var position: Double
   var played: Bool
   var lastPlayedAt: Date?
 
   init(_ item: ServerMediaItem, id: String? = nil) {
     self.id = id ?? item.id
-    runtimeSeconds = item.runtimeSeconds
+    listedSeconds = item.runtimeSeconds
     position = item.resumePositionSeconds
     played = item.played
     lastPlayedAt = item.lastPlayedAt
@@ -38,21 +65,30 @@ nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
 
   /// 重看时服务器会保留 Played，仍可从这次的有效位置继续。
   var completed: Bool {
-    (played && resumePosition == nil)
+    // 后续段取流前只知道列表片长。先按已确认的观看结果选段，取得片源后再核对段内落点。
+    if sourceDuration == nil, let recordedCompletion { return recordedCompletion }
+    return (played && resumePosition == nil)
       || PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: runtimeSeconds)
   }
 
-  mutating func record(_ progress: WatchProgress) {
+  mutating func record(_ progress: WatchProgress, measurement: Measurement?) {
     position = progress.completed ? 0 : progress.positionSeconds
     played = progress.completed || played
     lastPlayedAt = progress.playedAt
-    runtimeSeconds = progress.durationSeconds ?? runtimeSeconds
+    recordedCompletion = progress.completed
+    if let measurement { self.measurement = measurement }
+  }
+
+  /// 分段菜单展示最近一次实测值。重新打开该段时，只有相同片源可以继续使用这个值。
+  mutating func select(sourceID: String?, duration: Double?, measured: Double? = nil) {
+    sourceDuration = SourceDuration(id: sourceID, seconds: duration)
+    if let measured { measurement = Measurement(measured, sourceID: sourceID) }
   }
 
   /// AdditionalParts 返回的 Video 可以单独取流，但不作为电影或单集参与匹配。
   var streamItem: ServerMediaItem {
     ServerMediaItem(
-      id: id, kind: .other, runtimeSeconds: runtimeSeconds, resumePositionSeconds: position,
+      id: id, kind: .other, runtimeSeconds: listedSeconds, resumePositionSeconds: position,
       played: played, lastPlayedAt: lastPlayedAt)
   }
 }
@@ -119,21 +155,21 @@ nonisolated struct PlaybackWatchState: Equatable, Sendable {
   init(_ item: ServerMediaItem) {
     let parts = item.parts
     guard !parts.isEmpty else {
-      let position = item.resumePositionSeconds
+      let first = item.independentFirstPart ?? PlaybackPart(item)
+      let position = first.position
+      lastPlayedAt = first.lastPlayedAt
       if item.hasMultipleParts {
         // 有首段观看记录即可继续播放。其余段未知，不能显示整部百分比或跳到下一集。
         completed = false
-        resumes = item.played || position > 0
+        resumes = first.played || position > 0
         fraction = nil
         duration = nil
         watchedSeconds = position
-        lastPlayedAt = item.lastPlayedAt
         return
       }
-      duration = item.runtimeSeconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+      duration = first.runtimeSeconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
       watchedSeconds = position
-      lastPlayedAt = item.lastPlayedAt
-      completed = item.played || PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: duration)
+      completed = first.played || PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: duration)
       fraction = PlaybackResumePolicy.progressFraction(positionSeconds: position, durationSeconds: duration)
       resumes = item.kind == .movie ? fraction != nil
         : PlaybackResumePolicy.resumePosition(positionSeconds: position, durationSeconds: duration) != nil

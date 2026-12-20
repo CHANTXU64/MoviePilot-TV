@@ -31,9 +31,9 @@ protocol MediaServerConnection: Sendable {
   /// 分卷观看记录只需预览选版（isPlayback 为 false），真正起播时重新获取本次播放会话。
   func playbackVersions(for item: ServerMediaItem, isPlayback: Bool) async throws -> PlaybackVersions
   /// 首帧前失败后按自动选版顺序准备下一个可播正片版本；没有剩余版本时返回 nil。
-  func prepareFallbackStream(
+  func selectFallbackVersion(
     for item: ServerMediaItem, excluding: Set<String>
-  ) async throws -> PreparedStream?
+  ) async throws -> PlaybackSelection?
   /// 播放状态上报，让服务器后台显示“正在播放”。
   func report(
     _ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool,
@@ -95,7 +95,89 @@ nonisolated struct StreamCapabilities: OptionSet, Equatable, Sendable {
 /// 只属于一次起播的版本列表。具体连接保留生成播放载荷所需的响应，不把服务器字段带进选版策略。
 struct PlaybackVersions: Sendable {
   let sources: [ServerMediaSource]
-  let select: @MainActor @Sendable (PlaybackVersionPolicy.Preference) async throws -> PreparedStream
+  let select: @MainActor @Sendable (PlaybackVersionPolicy.Preference) throws -> PlaybackSelection
+
+  /// 重试、回切和返回第一段都只能重开先前选中的同一文件。
+  @MainActor
+  func reopen(_ expected: PlaybackVersion.Identity) throws -> PlaybackSelection {
+    let selection = try select(.fallback(expected.sourceID))
+    guard selection.version.identity == expected else { throw PlaybackError.notFound }
+    return selection
+  }
+}
+
+/// 版本和候选保持同一份响应中的顺序。分段预览只用这部分信息。
+struct PlaybackVersion: Sendable {
+  /// Emby 直连始终使用主条目。独立首段为经 MoviePilot 按文件取流预留，
+  /// 目前仅由测试连接提供，接入时还需核对实际详情与取流响应。
+  enum FirstFile: Sendable {
+    case primary
+    case independent(PlaybackPart)
+  }
+
+  let item: ServerMediaItem
+  var firstFile: FirstFile
+  let sources: [ServerMediaSource]
+  let choice: PlaybackVersionPolicy.Choice
+  let uniqueSourceID: String?
+  var preference: PlaybackVersionPolicy.Preference
+  var fallbackDuration: Double?
+
+  init(
+    item: ServerMediaItem, sources: [ServerMediaSource], choice: PlaybackVersionPolicy.Choice,
+    preference: PlaybackVersionPolicy.Preference, firstFile: FirstFile
+  ) {
+    self.item = item
+    self.firstFile = firstFile
+    self.sources = sources
+    self.choice = choice
+    let id = sources[choice.index].id
+    uniqueSourceID = PlaybackVersionPolicy.UniqueIDs(sources)[id] == choice.index ? id : nil
+    self.preference = preference
+    fallbackDuration = Self.fallbackDuration(for: item, source: sources[choice.index], sources: sources)
+  }
+
+  var source: ServerMediaSource { sources[choice.index] }
+  var firstFileID: String {
+    switch firstFile {
+    case .primary: item.id
+    case .independent(let file): file.id
+    }
+  }
+  var isExtra: Bool { choice.role == .extra }
+
+  /// 同一连接内的版本身份。直连时单源响应会补主条目号，多源响应可能省略。
+  /// 只有重开文件时两者等价，读取分卷仍须有明确的 source.itemID。
+  struct Identity: Equatable, Sendable {
+    let itemID: String
+    let sourceID: String
+    let firstFileID: String
+    let ownerID: String
+    let isExtra: Bool
+  }
+
+  var identity: Identity {
+    Identity(itemID: item.id, sourceID: source.id, firstFileID: firstFileID,
+      ownerID: source.itemID ?? item.id, isExtra: isExtra)
+  }
+}
+
+/// 连接捕获这次选择对应的原始数据，确定实际播放的文件后才构造播放载荷。
+struct PlaybackSelection: Sendable {
+  let version: PlaybackVersion
+  private let makeStream: @MainActor @Sendable () async throws -> PreparedStream
+
+  init(version: PlaybackVersion, makeStream: @escaping @MainActor @Sendable () async throws -> PreparedStream) {
+    self.version = version
+    self.makeStream = makeStream
+  }
+
+  func prepareStream(reopening expected: PlaybackVersion.Identity? = nil) async throws -> PreparedStream {
+    let stream = try await makeStream()
+    guard stream.item.id == version.firstFileID else { throw PlaybackError.notFound }
+    if let expected, stream.version.identity != expected { throw PlaybackError.notFound }
+    return stream
+  }
 }
 
 extension MediaServerConnection {
@@ -103,7 +185,7 @@ extension MediaServerConnection {
 
   func prepareStream(for item: ServerMediaItem, version: PlaybackVersionPolicy.Preference) async throws -> PreparedStream {
     let versions = try await playbackVersions(for: item, isPlayback: true)
-    return try await versions.select(version)
+    return try await versions.select(version).prepareStream()
   }
 
   func additionalParts(itemID: String) async throws -> [PlaybackPart] { [] }
@@ -114,9 +196,9 @@ extension MediaServerConnection {
   }
 
   /// 暂不支持自动换版的连接返回 nil，按失败流程处理。
-  func prepareFallbackStream(
+  func selectFallbackVersion(
     for item: ServerMediaItem, excluding: Set<String>
-  ) async throws -> PreparedStream? { nil }
+  ) async throws -> PlaybackSelection? { nil }
 }
 
 /// 能管理媒体库的服务器连接：列媒体库、读媒体库配置、叫服务器刷新。播放本身不依赖这些能力，
@@ -265,26 +347,22 @@ struct PlaybackRoute: Sendable {
 
 /// 选定版本、可以交给播放器的流。
 struct PreparedStream: Sendable {
-  let item: ServerMediaItem
-  let source: ServerMediaSource
-  /// 服务器返回的全部版本，供播放界面的“版本”选择。
-  let sources: [ServerMediaSource]
+  let version: PlaybackVersion
+  var item: ServerMediaItem { version.item }
+  var source: ServerMediaSource { version.source }
+  var sources: [ServerMediaSource] { version.sources }
+  var isExtra: Bool { version.isExtra }
+
   /// 服务器分配的播放会话标识（Emby 的 `PlaySessionId`），上报时带上。
   let playSessionID: String?
   /// 首选路由。
   let primary: PlaybackRoute
   /// 首选路由不可用时可以再试的路由；现在恒为空。
   let fallbacks: [PlaybackRoute]
-  var versionPreference: PlaybackVersionPolicy.Preference = .automatic
   /// 这条流的写入能力，见 `StreamCapabilities`。Emby 直连全开。
   let capabilities: StreamCapabilities
 
   var allRoutes: [PlaybackRoute] { [primary] + fallbacks }
-
-  /// 只在当前版本列表里有依据时隔离花絮。手动选版重新取得播放信息后再判断。
-  var isExtra: Bool {
-    PlaybackVersionPolicy.playable(sources).contains { $0.role == .extra && $0.source.id == source.id }
-  }
 }
 
 /// 发出事件时已核实的服务器流序号。nil 不上报，字幕 -1 表示确定关闭。

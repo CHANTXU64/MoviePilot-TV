@@ -2,6 +2,23 @@ import Foundation
 
 /// 只比较同一条目可播放的版本。片长差异可用于提示，改变播放和观看记录则需要明确标注。
 nonisolated enum PlaybackVersionPolicy {
+  /// 编号只在完整响应里唯一时才能跨请求定位。不可播的同号项也会使编号产生歧义。
+  struct UniqueIDs: Sendable {
+    private let indices: [String: Int]
+
+    init(ids: [String]) {
+      indices = Dictionary(grouping: ids.indices, by: { ids[$0] }).compactMapValues {
+        $0.count == 1 ? $0.first : nil
+      }
+    }
+
+    init(_ sources: [ServerMediaSource]) {
+      self.init(ids: sources.map(\.id))
+    }
+
+    subscript(_ id: String) -> Int? { id.nilIfBlank == nil ? nil : indices[id] }
+  }
+
   /// 当次指定的版本必须命中，历史选择仅在仍可播放且属于正片时优先。
   /// `fallback` 是首帧前自动换上的版本：同样必须命中，但不是用户选择，不写选版记忆。
   enum Preference: Equatable, Sendable {
@@ -70,10 +87,9 @@ nonisolated enum PlaybackVersionPolicy {
   }
 
   static func seriesCandidates(_ sources: [ServerMediaSource]) -> [ServerMediaSource] {
-    let byID = Dictionary(grouping: sources, by: \.id)
-    return playable(sources).compactMap { source, role in
-      guard role == .regular, source.versionHint != .extra, source.id.nilIfBlank != nil,
-        byID[source.id]?.count == 1 else { return nil }
+    let unique = UniqueIDs(sources)
+    return playable(sources).compactMap { _, source, role in
+      guard role == .regular, source.versionHint != .extra, unique[source.id] != nil else { return nil }
       return source
     }
   }
@@ -109,7 +125,7 @@ nonisolated enum PlaybackVersionPolicy {
       #"(?:^|[^\p{L}\d])(?:trailers?|samples?|featurettes?|extras?)(?:$|[^\p{L}])|花絮|预告片?|预览片|样片"#
   }
 
-  enum Role: Equatable {
+  enum Role: Equatable, Sendable {
     case regular
     /// 仅标注片长。保留顺序、选轨记忆和进度。
     case short
@@ -130,10 +146,153 @@ nonisolated enum PlaybackVersionPolicy {
     }
   }
 
-  static func playable(_ sources: [ServerMediaSource]) -> [(source: ServerMediaSource, role: Role)] {
-    let playable = sources.filter(\.isDirectlyPlayable)
-    let roles = roles(playable.map { ($0.runtimeSeconds, $0.versionHint) })
-    return Array(zip(playable, roles))
+  static func playable(_ sources: [ServerMediaSource]) -> [(index: Int, source: ServerMediaSource, role: Role)] {
+    let indices = sources.indices.filter { sources[$0].isDirectlyPlayable }
+    let roles = roles(indices.map { (sources[$0].runtimeSeconds, sources[$0].versionHint) })
+    return zip(indices, roles).map { index, role in (index, sources[index], role) }
+  }
+
+  /// 按候选在原始响应中的位置选择。服务器可能给两个不同的版本标上同一个编号。
+  struct Candidate: Sendable {
+    let id: String
+    let seconds: Double?
+    let hint: Hint
+    let isRemote: Bool
+    let isISO: Bool
+    let isUnresolvedSTRM: Bool
+    let width: Int?
+    let range: DynamicRange?
+    /// 普通版替换要求两边都明确声明相同的类型，保留尚未识别的类型值。
+    let rangeKey: String?
+    let decode: VideoDecode
+    let unsupported: PlaybackUnsupported?
+  }
+
+  struct Choice: Equatable, Sendable {
+    enum Reason: Sendable { case manual, remembered, fallback, serverOrder, unresolvedSTRM, hardware, disc }
+    let index: Int
+    let role: Role
+    let reason: Reason
+  }
+
+  /// 先在所有可播版本中判断角色。已试过的正片仍参与片长对比，随后才排除。
+  static func choose(
+    from sources: [Candidate], preference: Preference = .automatic, excluding: Set<String> = []
+  ) -> Result<Choice, PlaybackUnsupported> {
+    let playable = sources.indices.filter { sources[$0].unsupported == nil }
+    let roles = roles(playable.map { (sources[$0].seconds, sources[$0].hint) })
+    typealias Version = (index: Int, source: Candidate, role: Role)
+    let versions: [Version] = zip(playable, roles).map { index, role in (index, sources[index], role) }
+    func pick(_ version: Version, _ reason: Choice.Reason) -> Result<Choice, PlaybackUnsupported> {
+      .success(Choice(index: version.index, role: version.role, reason: reason))
+    }
+    switch preference {
+    case .manual(let id), .fallback(let id):
+      guard let index = UniqueIDs(ids: sources.map(\.id))[id] else { return .failure(.noSource) }
+      guard let target = versions.first(where: { $0.index == index }) else {
+        return .failure(sources[index].unsupported ?? .noSource)
+      }
+      return pick(target, preference == .manual(id) ? .manual : .fallback)
+    case .automatic, .remembered:
+      guard !playable.isEmpty else { return .failure(sources.first?.unsupported ?? .noSource) }
+    }
+
+    let candidates = versions.filter {
+      $0.role != .extra && !excluding.contains($0.source.id)
+        && (excluding.isEmpty || $0.source.hint != .extra)
+    }
+    guard !candidates.isEmpty else { return .failure(.noSource) }
+    if case .remembered(let id) = preference, let index = UniqueIDs(ids: sources.map(\.id))[id],
+      let remembered = candidates.first(where: { $0.index == index }) {
+      return pick(remembered, .remembered)
+    }
+    let resolved = candidates.filter { !$0.source.isUnresolvedSTRM }
+    guard !resolved.isEmpty else {
+      return pick(candidates.first { !$0.source.isRemote } ?? candidates[0], .unresolvedSTRM)
+    }
+    let local = resolved.filter { !$0.source.isRemote }
+    let pool = local.isEmpty ? resolved : local
+    let ordinary = pool.filter { !$0.source.isISO }
+    let images = pool.filter { $0.source.isISO }
+    guard let first = ordinary.first else {
+      let image = images.first { $0.role == .regular && $0.source.hint != .extra }
+        ?? images.first { $0.role == .regular } ?? pool[0]
+      return pick(image, .disc)
+    }
+
+    let replacement = first.source.decode == .software ? ordinary.dropFirst().first {
+      let a = $0.source, b = first.source
+      guard a.decode == .hardware, let x = a.seconds, let y = b.seconds, x > 0, y > 0, abs(x - y) < 60,
+        let newRange = a.rangeKey, let originalRange = b.rangeKey else { return false }
+      return !hasLowerResolution(a, than: b) && (b.range == .sdr || newRange == originalRange)
+    } : nil
+    let chosen = replacement ?? first
+    // 原盘经常缺少画质信息，只有双方都已知且确认降质时才跳过。
+    if let image = images.first(where: { candidate in
+      guard candidate.role == .regular, candidate.source.hint != .extra else { return false }
+      let a = candidate.source, b = chosen.source
+      if (a.width ?? 0) > 0, (b.width ?? 0) > 0, hasLowerResolution(a, than: b) { return false }
+      if let imageRange = a.range, let chosenRange = b.range {
+        return preservesDiscHDR(imageRange, over: chosenRange)
+      }
+      return true
+    }) {
+      return pick(image, .disc)
+    }
+    return pick(chosen, replacement == nil ? .serverOrder : .hardware)
+  }
+
+  /// 裁黑边只看宽度，留 5% 余量。普通版缺宽度时不能证明替换不降质。
+  private static func hasLowerResolution(_ candidate: Candidate, than original: Candidate) -> Bool {
+    guard let a = candidate.width, let b = original.width, a > 0, b > 0 else { return true }
+    return Double(a) < Double(b) * 0.95
+  }
+
+  /// 原盘优先对比普通版本时的动态范围判断：普通版是 SDR 时不限；同类型直接通过；
+  /// 双层杜比视界或 HDR10+ 原盘相对普通 HDR10 / HDR、以及明确 HDR10 原盘相对泛 HDR 不视为丢 HDR，其余不同类型按降级处理。
+  private static func preservesDiscHDR(
+    _ candidateRange: PlaybackVersionPolicy.DynamicRange, over chosenRange: PlaybackVersionPolicy.DynamicRange
+  ) -> Bool {
+    if chosenRange == .sdr || candidateRange == chosenRange { return true }
+    if candidateRange == .hdr10, chosenRange == .hdr { return true }
+    if (candidateRange == .dolbyVision || candidateRange == .hdr10Plus),
+      chosenRange == .hdr10 || chosenRange == .hdr
+    {
+      return true
+    }
+    return false
+  }
+
+  enum VideoDecode: Equatable, Sendable {
+    case hardware
+    case software
+    /// 读不到画面编码，或说不准（VP9 在软件路径上也可能由硬件解码）：既不被换掉，也不拿来顶替。
+    case unknown
+  }
+
+  /// 这个版本的画面在 Apple TV 上怎么解码。规则来自引擎的格式支持表：
+  /// 只有 H.264 和 HEVC 交给硬件；AV1 在 tvOS 上一律软件解码，VC-1、MPEG-2 等也是。
+  /// H.264 的 High 10 / 4:2:2 / 4:4:4、3D 蓝光 MVC（Stereo High / Multiview High）、隔行 H.264 和 HEVC 的 Rext 同样走软件。
+  /// 只有认得的档次才算硬件：H.264 的 Baseline / Main / High，HEVC 的 Main / Main 10；没有档次或不认得时算读不到。
+  static func videoDecode(codec: String?, profile: String?, isInterlaced: Bool?) -> VideoDecode {
+    guard let codec = codec?.trimmingCharacters(in: .whitespaces).lowercased(), !codec.isEmpty
+    else { return .unknown }
+    let profile = profile?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+    switch codec {
+    case "h264", "avc":
+      if isInterlaced == true || ["10", "4:2:2", "4:4:4", "stereo", "multiview"].contains(where: profile.contains) {
+        return .software
+      }
+      guard isInterlaced == false else { return .unknown }
+      return ["baseline", "constrained baseline", "main", "high"].contains(profile) ? .hardware : .unknown
+    case "hevc", "h265":
+      if ["rext", "4:2:2", "4:4:4", "12"].contains(where: profile.contains) { return .software }
+      return ["main", "main 10"].contains(profile) ? .hardware : .unknown
+    case "vp9":
+      return .unknown
+    default:
+      return .software
+    }
   }
 
   /// 即使同片长的普通版本不可播，条目时长也可能来自它。只有可播版本能作为判定花絮的参照。
@@ -324,10 +483,11 @@ struct PlaybackVersionStore {
     let saved = memory
     if let entry = saved.items.last(where: { $0.file == file }), !isSkipped(entry.sourceID, for: file) {
       if series == nil { return .remembered(entry.sourceID) }
-      let matches = sources.filter { $0.id == entry.sourceID }
-      if matches.count == 1, PlaybackVersionPolicy.playable(sources).contains(where: {
-        $0.source.id == entry.sourceID && $0.role != .extra
-      }) { return .remembered(entry.sourceID) }
+      if let index = PlaybackVersionPolicy.UniqueIDs(sources)[entry.sourceID],
+        PlaybackVersionPolicy.playable(sources).contains(where: { $0.index == index && $0.role != .extra })
+      {
+        return .remembered(entry.sourceID)
+      }
     }
     guard let series, let index = saved.seriesIndex(for: series),
       let id = saved.series[index].preference.match(in: sources), !isSkipped(id, for: file)

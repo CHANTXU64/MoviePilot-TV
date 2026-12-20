@@ -954,7 +954,7 @@ final class EpisodeResolver {
   func prepareEpisode(
     _ queued: QueuedEpisode, accepting acceptance: EpisodeMatchAcceptance, catalog: PlaybackServerCatalog,
     certificateFailures: inout [String: MediaServerError]
-  ) async throws -> PreparedPlayback {
+  ) async throws -> PlaybackPlan {
     guard let tmdbEpisodeID = queued.episode.tmdbEpisodeID else {
       throw PlaybackError.episodeUnavailable(EpisodeAvailability.UnidentifiableReason.missingEpisodeID.message)
     }
@@ -1110,7 +1110,7 @@ final class EpisodeResolver {
 
   /// 在一台服务器上起播一集的结果。
   struct EpisodeAttempt {
-    var prepared: PreparedPlayback?
+    var prepared: PlaybackPlan?
     /// 第一份读取失败的原因（服务器报错、拒绝播放等，已写明服务器和那一步）
     var failure: Error?
     /// 都不能直连时，第一份的原因
@@ -1127,7 +1127,7 @@ final class EpisodeResolver {
   }
 
   private enum EpisodeCandidate {
-    case prepared(PreparedPlayback)
+    case prepared(PlaybackPlan)
     case stale
     case missingEpisodeID
     case needsIndex
@@ -1217,7 +1217,7 @@ final class EpisodeResolver {
   /// 都没播成时：有读取失败或不能直连就报它；否则按集索引说明（没读全时说是哪一步失败，见 `ServerEpisodeIndex.availability`）。
   func prepareSwitchedEpisode(
     _ itemID: String, _ queued: QueuedEpisode, on connection: any MediaServerConnection
-  ) async throws -> PreparedPlayback {
+  ) async throws -> PlaybackPlan {
     try scope.check()
     guard let tmdbEpisodeID = queued.episode.tmdbEpisodeID else {
       throw PlaybackError.episodeUnavailable(EpisodeAvailability.UnidentifiableReason.missingEpisodeID.message)

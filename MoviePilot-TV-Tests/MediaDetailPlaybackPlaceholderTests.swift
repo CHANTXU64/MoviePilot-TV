@@ -269,11 +269,10 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
       .ready(confirmedURL, item: MediaServerItemRef(itemID: "tv1", server: "Emby")))
   }
 
-  /// 重新核对查到的是另一台服务器上的另一个条目，取它的播放地址又失败：旧链接属于原来那个条目，
-  /// 不能代替新条目，按取不到链接收尾（没有首页快照的入口收起）。
+  /// 同一台服务器重新入库后条目编号变化。新条目的播放地址请求失败时，旧链接也必须收起。
   func testRequestFailureForAnotherItemDoesNotKeepOldLink() async {
     DetailPlaceholderURLProtocol.stub.configure {
-      $0.mediaServers = Self.twoEmbyServersJSON
+      $0.mediaServers = Self.embyServerJSON
       $0.existsResponse = Self.existsJSON(itemID: "tv1", server: "Emby")
       $0.playLinks["tv1"] = Self.embyPlayJSON(itemID: "tv1")
     }
@@ -286,16 +285,32 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     XCTAssertEqual(viewModel.libraryJumpState.item, MediaServerItemRef(itemID: "tv1", server: "Emby"))
 
     DetailPlaceholderURLProtocol.stub.configure {
-      $0.existsResponse = Self.existsJSON(itemID: "e2", server: "Emby2")
+      $0.existsResponse = Self.existsJSON(itemID: "e2", server: "Emby")
       $0.playLinkStatus = 500
     }
-    let playReads = playLinkRequestCount()
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.7")
-    let reread = await waitUntil { self.playLinkRequestCount() > playReads }
-    XCTAssertTrue(reread, "要确实为新条目取了一次播放地址")
-    await settle()
+    let hidden = await waitUntil { viewModel.libraryJumpState == .hidden }
+    XCTAssertTrue(hidden)
+    XCTAssertTrue(DetailPlaceholderURLProtocol.stub.requests().contains { $0.path == "/api/v1/mediaserver/play/e2" })
 
-    XCTAssertEqual(viewModel.libraryJumpState, .hidden)
+    XCTAssertNil(viewModel.libraryAppURL)
+  }
+
+  /// 配置名不能证明同号条目的归属。多台 Emby 启用时，未确认的卡片不能按条目号逐台查跳转链接。
+  func testMultipleEmbyServersWithoutConnectedServerIDSkipPlayLinkLookup() async {
+    DetailPlaceholderURLProtocol.stub.configure {
+      $0.mediaServers = Self.twoEmbyServersJSON
+      $0.existsResponse = Self.existsJSON(itemID: "e2", server: "Emby2")
+      $0.playLinks["e2"] = Self.embyPlayJSON(itemID: "e2")
+    }
+    let detail = movie(title: "同名电影")
+    let viewModel = makeViewModel(
+      detail: detail, apiService: makeService(), libraryJumpSnapshot: embySnapshot(confirmedByNavigation: false))
+    XCTAssertEqual(viewModel.libraryJumpState, .pending)
+    viewModel.applyFullDetail(detail)
+    let unavailable = await waitUntil { viewModel.libraryJumpState == .unavailable }
+    XCTAssertTrue(unavailable)
+    XCTAssertEqual(playLinkRequestCount(), 0)
     XCTAssertNil(viewModel.libraryAppURL)
   }
 
@@ -511,8 +526,9 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
   /// /exists 返回另一台服务器的条目、取那份条目的链接又失败时，已确认的卡片链接同样保留。
   func testConfirmedSnapshotSurvivesFailedOtherServerLink() async {
     DetailPlaceholderURLProtocol.stub.configure {
-      $0.mediaServers = Self.twoEmbyServersJSON
-      $0.existsResponse = Self.existsJSON(itemID: "e2", server: "Emby2")
+      $0.mediaServers = Self.plexServerJSON
+      $0.existsResponse = Self.existsJSON(itemID: "raw-123", server: "Plex")
+      $0.playLinkStatus = 500
     }
     let service = makeService()
     let snapshot = embySnapshot(confirmedByNavigation: true)
@@ -522,6 +538,10 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
       libraryJumpSnapshot: snapshot)
 
     viewModel.applyFullDetail(movie(title: "占位电影"))
+    let requested = await waitUntil {
+      DetailPlaceholderURLProtocol.stub.requests().contains { $0.path == "/api/v1/mediaserver/play/raw-123" }
+    }
+    XCTAssertTrue(requested)
     await settle()
 
     XCTAssertNotNil(viewModel.libraryJumpState.url)
