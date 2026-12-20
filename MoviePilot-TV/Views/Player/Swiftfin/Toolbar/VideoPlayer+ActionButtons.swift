@@ -48,6 +48,11 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                 filteredButtons.removeAll { $0 == .audio || $0 == .audioOffset }
             }
 
+            // 只有一条音轨时没得换，不给音轨按钮；音频延迟照常在「…」菜单里。
+            if (mediaSession.playbackItem?.audioStreams.count ?? 0) <= 1 {
+                filteredButtons.removeAll(equalTo: .audio)
+            }
+
             if mediaSession.playbackItem?.subtitleStreams.isEmpty == true {
                 filteredButtons.removeAll { $0 == .subtitles || $0 == .subtitleOffset }
             }
@@ -58,6 +63,10 @@ extension VideoPlayer.PlaybackControls.Toolbar {
 
             if !PlaybackSettings.isAvailable(for: mediaSession.playbackItem) {
                 filteredButtons.removeAll(equalTo: .playbackSettings)
+            }
+
+            if !Versions.isAvailable(for: mediaSession.playbackItem) {
+                filteredButtons.removeAll(equalTo: .versions)
             }
 
             if mediaSession.queue == nil {
@@ -121,6 +130,8 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                 Subtitles()
             case .subtitleOffset:
                 SubtitleOffset()
+            case .versions:
+                Versions()
             }
         }
 

@@ -4434,7 +4434,6 @@ final class PlaybackCoordinatorTests: XCTestCase {
   }
 
   func testDiscExtrasFreezeMainAcrossBackgroundExitEpisodeAndVersionChanges() async throws {
-    typealias PlaybackSettingsButton = VideoPlayer.PlaybackControls.Toolbar.ActionButtons.PlaybackSettings
     for next in ["exit", "episode", "version", "returnBeforeFrame"] {
       PlaybackURLProtocol.stub.reset()
       let service = makeService()
@@ -4478,11 +4477,11 @@ final class PlaybackCoordinatorTests: XCTestCase {
         XCTAssertTrue(session.selectDiscTitle(id))
         XCTAssertEqual(player.loadedPayload?.discTitle, .id(id))
         XCTAssertEqual(player.loadedPreferences?.audioLanguages, ["en"], "副标题只读账号设置")
-        // 同盘重载期间引擎 stopInternal 会临时清空标题与选中编号，界面应保留目标标题且不让按钮消失或变空。
+        // 同盘重载期间引擎 stopInternal 会临时清空标题与选中编号，界面应保留目标标题且不让「标题」页签消失或变空。
         try await signals.waitUntilEngineTakesOver(player)
         signals.discTitles = []
         signals.selectedDiscTitleID = nil
-        XCTAssertTrue(PlaybackSettingsButton.isAvailable(for: screen.playbackItem))
+        XCTAssertEqual(try shownDiscTitles(screen)?.titles.count, 3)
         XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, id)
         signals.discTitles = [
           .init(id: 0, durationSeconds: 7200), .init(id: 1, durationSeconds: 300), .init(id: 2, durationSeconds: 100),
@@ -4556,7 +4555,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     }
   }
 
-  func testDiscSettingsButtonStaysAvailableOnSingleSourceDiscAcrossReloads() async throws {
+  func testDiscTitlesTabStaysShownOnSingleSourceDiscAcrossReloads() async throws {
     typealias PlaybackSettingsButton = VideoPlayer.PlaybackControls.Toolbar.ActionButtons.PlaybackSettings
     let coordinator = makeCoordinator(makeService())
     let session = try await startEpisodeSession(coordinator, playbackInfo: #"""
@@ -4573,17 +4572,20 @@ final class PlaybackCoordinatorTests: XCTestCase {
     signals.discChapters = chapters
     signals.finishReading(chapters: [])
     try await waitUntil { screen.canControlPlayback }
-    XCTAssertTrue(PlaybackSettingsButton.isAvailable(for: screen.playbackItem))
+    let tab = try XCTUnwrap(shownDiscTitles(screen))
+    XCTAssertEqual(tab.titles.map(\.displayTitle), ["正片", "标题 2"])
+    XCTAssertEqual(tab.selectedID, 0)
+    XCTAssertFalse(
+      PlaybackSettingsButton.isAvailable(for: screen.playbackItem), "唯一版本 ISO 的「播放」菜单只剩标题时已移到页签，不留空菜单")
 
-    // 唯一版本 ISO 上切标题或引擎内部重建（换音轨、回前台）清空 discTitles 时，工具栏按钮保持可用、不闪空菜单。
-    screen.selectDiscTitle(1)
-    XCTAssertTrue(PlaybackSettingsButton.isAvailable(for: screen.playbackItem))
-    XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, 1)
+    // 唯一版本 ISO 上切标题或引擎内部重建（换音轨、回前台）清空 discTitles 时，「标题」页签不消失，仍标着目标标题。
+    screen.selectDiscTitle(try XCTUnwrap(tab.titles.last).id)
+    XCTAssertEqual(try shownDiscTitles(screen)?.selectedID, 1)
     try await signals.waitUntilEngineTakesOver(screen.enginePlayer)
     signals.discTitles = []
     signals.selectedDiscTitleID = nil
-    XCTAssertTrue(PlaybackSettingsButton.isAvailable(for: screen.playbackItem))
-    XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, 1)
+    XCTAssertEqual(try shownDiscTitles(screen)?.titles.count, 2)
+    XCTAssertEqual(try shownDiscTitles(screen)?.selectedID, 1)
 
     signals.discTitles = titles
     signals.selectedDiscTitleID = 1
@@ -4767,7 +4769,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     screen.playbackItem?.subtitleOffset = .seconds(-1)
     screen.selectDiscTitle(1)
     XCTAssertTrue(session.isPlayingExtra)
-    XCTAssertTrue(VideoPlayer.PlaybackControls.Toolbar.ActionButtons.PlaybackSettings.isAvailable(for: screen.playbackItem))
+    XCTAssertNotNil(try shownDiscTitles(screen))
     XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, 1)
     XCTAssertEqual(screen.playbackItem?.subtitleOffset, .zero)
     XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, 0)
@@ -4778,7 +4780,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertFalse(session.watchProgress(at: 11).completed, "在 12 秒花絮里不能按花絮片长判断正片看完")
     screen.selectDiscTitle(0)
     try await waitForDisc { decisions == [0, 1, 0] && !session.isPlayingExtra && player.position >= 11 }
-    XCTAssertTrue(VideoPlayer.PlaybackControls.Toolbar.ActionButtons.PlaybackSettings.isAvailable(for: screen.playbackItem))
+    XCTAssertNotNil(try shownDiscTitles(screen))
     XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, 0)
     XCTAssertEqual(player.firstFrameAt, firstFrame)
     screen.stop()
@@ -16153,6 +16155,13 @@ extension PlaybackCoordinatorTests {
 
     viewState.presentGuestSupplement(PlaybackAdjustmentSupplement.audioOffset)
     XCTAssertEqual(container.supplementHeightForTesting, baseExpanded, accuracy: 0.5, "切到音频延迟后回落到常规面板高度")
+  }
+
+  /// 播放界面上的「标题」页签；不显示时为 nil。
+  @MainActor
+  private func shownDiscTitles(_ screen: MediaSession) throws -> DiscTitlesSupplement? {
+    VideoPlayerSupplementType.discTitles.makeSupplement(
+      for: try XCTUnwrap(screen.playbackItem), queue: nil, chapters: screen.chapters) as? DiscTitlesSupplement
   }
 
   /// 播放界面上的章节：「章节」面板（不显示时为 nil）和播放界面持有的章节列表。

@@ -620,9 +620,10 @@ extension VideoPlayer {
                     discardScrub()
                     freezePlaybackTimeIfHidden()
                 },
-                // 章节可能在播放中途从有变成没有（播放器读出的片长更短、读完发现文件里也没有章节），「章节」面板随之消失。
+                // 页签会在播放中途出现或消失：章节可能从有变成没有（播放器读出的片长更短、读完发现文件里也没有章节），
+                // 光盘标题要等播放器读出标题列表才有。
                 ObservationToken { [weak mediaSession] in
-                    mediaSession?.chapters.isShown
+                    (mediaSession?.chapters.isShown, mediaSession?.playbackItem?.showsDiscTitles)
                 } onChange: { [weak self] _ in
                     self?.supplementsDidChange()
                 },

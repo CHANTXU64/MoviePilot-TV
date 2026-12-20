@@ -98,10 +98,10 @@ enum VideoPlayerDefaults {
   static let confirmClose = false
   static let appMaximumBitrate: PlaybackBitrate = .auto
   static let supplements: [VideoPlayerSupplementType] = VideoPlayerSupplementType.supportedCases
-  /// 工具栏按钮：字幕选择直接放工具栏，不进「…」菜单。
-  static let barActionButtons: [VideoPlayerActionButton] = [.playPreviousItem, .playNextItem, .subtitles]
+  /// 工具栏按钮：字幕、音轨和版本看片中途常换，和系统播放器的字幕、音频一样直接放工具栏，不进「…」菜单。
+  static let barActionButtons: [VideoPlayerActionButton] = [.playPreviousItem, .playNextItem, .subtitles, .audio, .versions]
   static let menuActionButtons: [VideoPlayerActionButton] = [
-    .audio, .audioOffset, .subtitleOffset, .playbackSpeed, .pictureInPicture, .playbackSettings,
+    .audioOffset, .subtitleOffset, .playbackSpeed, .pictureInPicture, .playbackSettings,
   ].filter { VideoPlayerActionButton.supportedCases.contains($0) }
 }
 
@@ -1041,7 +1041,7 @@ final class MediaPlayerItem {
   let mediaSource: PlaybackMediaSourceInfo
   /// 服务器给所播片源的章节。播放界面显示的章节由 `MediaSession.chapters` 按片长和播放器读到的章节算出。
   let serverChapters: [ServerChapter]
-  /// 没有截图的章节卡片显示的图标：电影、剧集各用自己的。其他类型现在不会起播（见 `PlaybackError.unsupportedItemType`），
+  /// 没有截图的章节卡片、光盘标题卡片显示的图标：电影、剧集各用自己的。其他类型现在不会起播（见 `PlaybackError.unsupportedItemType`），
   /// 万一有也用中性的图片图标，不装成电影。
   let chapterPlaceholderSymbol: String
   let segments: MediaSegmentObserver? = MediaSegmentObserver()
@@ -1101,6 +1101,8 @@ final class MediaPlayerItem {
 
   var discTitles: [PlayerDiscTitle] { player.discTitles }
   var selectedDiscTitleID: Int? { player.displayedDiscTitleID ?? player.selectedDiscTitleID }
+  /// 有不止一个标题、且知道正在播哪个时，播放界面才给「标题」页签。
+  var showsDiscTitles: Bool { discTitles.count > 1 && selectedDiscTitleID != nil }
 
   func resetSubtitleSelection() {
     disabledSubtitleTrackIndex = nil
