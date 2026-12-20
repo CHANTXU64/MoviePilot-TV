@@ -508,7 +508,8 @@ final class PlaybackSession: Identifiable {
         "[Playback] 版本 \(mediaSource.id) 播放失败: \(failure.kind ?? "unknown") \(failure.underlyingDomain ?? "") "
           + "\(failure.underlyingCode.map(String.init) ?? "") \(PlaybackLog.redacted(failure.message))")
       let policy = PlaybackFailureMessage.firstFrameRecovery(for: failure)
-      if isItemLoaded, !prepared.isAdditionalPart, policy == .retryAudio, retryAudioAfterNoOutput() { return }
+      // 音轨属于当前文件，任一段都可原位恢复。换版本的资格仍由起播状态决定。
+      if isItemLoaded, policy == .retryAudio, retryAudioAfterNoOutput() { return }
       if player?.firstFrameAt != nil { mainProgress.didShowFrame() }
       let beforeFirstFrame = mainProgress.isStarting
       let canRestart = isItemLoaded && (!beforeFirstFrame || mainProgress.isRestarting)
@@ -576,6 +577,9 @@ final class PlaybackSession: Identifiable {
       if player?.firstFrameAt != nil { mainProgress.didShowFrame() }
       if correctStartOvershootIfNeeded() { return }
       if restoreClampedMainTitleIfNeeded() { return }
+      if let name = player?.consumeAudioLanguageChange() {
+        onNotice?("原音轨无法播放，已改用「\(name)」")
+      }
       if isItemLoaded, let startup, let loaded = player?.loadReturnedAt, let frame = player?.firstFrameAt {
         Logger.info(startup.summary(loaded: loaded, firstFrame: frame))
         self.startup = nil

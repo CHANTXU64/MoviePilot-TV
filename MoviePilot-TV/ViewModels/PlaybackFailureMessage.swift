@@ -183,8 +183,8 @@ nonisolated enum PlaybackFailureMessage {
   /// 首帧前改播了另一个版本。
   static func versionSwitched(to name: String?) -> String {
     let display = name?.nilIfBlank
-    return display.map { "所选版本无法播放，已改播「\($0)」" }
-      ?? "所选版本无法播放，已改播其他版本"
+    return display.map { "该版本无法播放，已改播「\($0)」" }
+      ?? "该版本无法播放，已改播其他版本"
   }
 
   /// 播放中手动换版的新版本首帧前失败，切回了刚才在播的版本。

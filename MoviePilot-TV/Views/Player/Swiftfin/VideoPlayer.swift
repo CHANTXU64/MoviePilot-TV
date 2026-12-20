@@ -32,7 +32,8 @@ struct VideoPlayer: View {
 
     /// 引擎报告音频无法交付时的提示；起播遮挡期间先不出，揭开后再出（提示条在遮挡下面）。
     private var droppedAudioMessage: String? {
-        guard mediaSession.startupCover == nil, mediaSession.enginePlayer.hasDroppedAudio else { return nil }
+        guard mediaSession.startupCover == nil, mediaSession.interruptionMessage == nil,
+              mediaSession.enginePlayer.hasDroppedAudio else { return nil }
         return mediaSession.enginePlayer.audioTracks.count > 1 ? L10n.audioDroppedWithTracks : L10n.audioDropped
     }
 
@@ -70,6 +71,9 @@ struct VideoPlayer: View {
         .onChange(of: mediaSession.playbackNotice) { _, _ in
             presentPlaybackNoticeIfPossible()
         }
+        .onChange(of: mediaSession.interruptionMessage) { _, _ in
+            presentPlaybackNoticeIfPossible()
+        }
         .onChange(of: mediaSession.startupCover) { _, _ in
             presentPlaybackNoticeIfPossible()
         }
@@ -84,7 +88,7 @@ struct VideoPlayer: View {
 
     /// 起播遮挡揭开后再显示提示，避免被遮挡盖住。
     private func presentPlaybackNoticeIfPossible() {
-        guard mediaSession.startupCover == nil,
+        guard mediaSession.startupCover == nil, mediaSession.interruptionMessage == nil,
               let message = mediaSession.consumePlaybackNotice()
         else { return }
         viewState.toastProxy.present(

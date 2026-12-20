@@ -162,6 +162,10 @@ nonisolated struct TrackSelectionPolicy: Sendable {
     }
   }
 
+  static func sameAudioLanguage(_ language: String?, as preferred: String) -> Bool {
+    languageMatchRank(language, for: preferred) != nil
+  }
+
   private static func languageMatchRank(
     _ tag: String?, for preferred: String, includesCantoneseInChinese: Bool = false
   ) -> Int? {

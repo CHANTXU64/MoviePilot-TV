@@ -459,6 +459,8 @@ final class AetherPlayer {
     var pendingAudio: PendingAudio?
     var lastAudio: Int32?
     var failedAudioTrackIDs: Set<Int> = []
+    /// 连续换轨只比较最初失败的语言和最终确认的语言。
+    var previousAudioLanguage: String?
     var didConfirmInitialTracks = false
     var subtitleIntent: SubtitleIntent = .automatic(excluding: [])
     var subtitleLoadID: UUID?
@@ -710,6 +712,7 @@ final class AetherPlayer {
     var nextPresentation = LoadPresentation()
     if let reload {
       next.failedAudioTrackIDs = active.failedAudioTrackIDs
+      next.previousAudioLanguage = active.previousAudioLanguage
       next.reloadState = reload
       nextPresentation.subtitleMode = presentation.subtitleMode
       nextPresentation.disabledSubtitleTrackID = reload.disabledSubtitleID
@@ -903,7 +906,7 @@ final class AetherPlayer {
   var failedAudioTrackID: Int? {
     if let pending = active.pendingAudio { return pending.manual ? nil : pending.id }
     if !active.isReturned, let forced = active.selection.forcedAudioStreamIndex { return Int(forced) }
-    return selectedAudioTrackID
+    return selectedAudioTrackID ?? active.lastAudio.map(Int.init)
   }
 
   /// 失败列表只在当前文件、当前光盘标题的重载间传递。换集、换版、切标题都由新载入自然清空。
@@ -912,12 +915,29 @@ final class AetherPlayer {
     active.failedAudioTrackIDs.insert(failedID)
     let candidates = audioTracks.filter { !active.failedAudioTrackIDs.contains($0.id) }
     let language = audioTracks.first(where: { $0.id == failedID }).map(TrackFeatures.init)?.language
-    let preferred = language.flatMap { wanted in candidates.first { TrackFeatures($0).language == wanted } }
+    let preferred = language.flatMap { wanted in
+      candidates.first { TrackSelectionPolicy.sameAudioLanguage(TrackFeatures($0).language, as: wanted) }
+    }
     guard let next = preferred ?? candidates.first, let index = Int32(exactly: next.id) else { return false }
 
+    if active.previousAudioLanguage == nil { active.previousAudioLanguage = language }
     Logger.warning("[Playback] 音频无输出，换音轨 \(failedID) -> \(next.id) 并重新载入")
     reload(payload, at: position, audioIndex: index)
     return true
+  }
+
+  /// 换轨请求本身不代表恢复成功。等新文件出画且引擎实际选中目标轨后，只通知一次。
+  func consumeAudioLanguageChange() -> String? {
+    guard let previous = active.previousAudioLanguage, active.isReturned, active.hasFirstFrame,
+      isPlaybackReady, !presentation.hasDroppedAudio, active.pendingAudio == nil,
+      let target = active.selection.forcedAudioStreamIndex, selectedAudioTrackID == Int(target),
+      let index = audioTracks.firstIndex(where: { $0.id == Int(target) })
+    else { return nil }
+    active.previousAudioLanguage = nil
+    let track = audioTracks[index]
+    guard let language = TrackFeatures(track).language,
+      !TrackSelectionPolicy.sameAudioLanguage(language, as: previous) else { return nil }
+    return PlayerTrackLabel.text(for: track, index: index)
   }
 
   /// 实测片长让续播位置越界时，沿用当前管线的选轨结果和已经排除的音轨。

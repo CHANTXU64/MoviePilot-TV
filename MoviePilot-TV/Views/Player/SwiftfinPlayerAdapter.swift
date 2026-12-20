@@ -376,8 +376,8 @@ final class MediaSession {
 
   /// 会话已换成新条目（播放中换集、换版本后），上一条目已由会话上报停止：重建条目状态并起播。
   private func itemDidChange(keepingPlaybackStatus: Bool, sameSource: Bool = false) {
-    interruptionMessage = nil
-    isSwitchingItem = false
+    // 中断恢复时拿到播放地址仍可能打不开文件。继续显示原面板和准备状态，等新画面就绪。
+    isSwitchingItem = interruptionMessage != nil
     currentItemEnded = false
     cancelPendingSeek()
     pendingPlaybackStatus = nil
@@ -643,7 +643,7 @@ final class MediaSession {
   func playFromBeginning() {
     guard canSeek else { return }
     if session.playback.isAdditionalPart, !session.isPlayingSecondaryTitle, let first = session.item.parts.first {
-      scheduleSeek(.part(id: first.id, local: .zero, elapsed: .zero))
+      _ = scheduleSeek(.part(id: first.id, local: .zero, elapsed: .zero))
     } else {
       seek(to: .zero)
     }
@@ -848,7 +848,21 @@ final class MediaSession {
   /// 处理一条播放器事件（测试也直接调用它模拟播放器）。`generation` 是事件所属的那次载入（`AetherPlayer.generation`）：
   /// 换条目后才处理到的上一条目的事件（比如播完）不能算到新条目头上，直接丢弃。失败由 `PlaybackSession` 处理。
   func handlePlayerEvent(_ event: AetherPlayer.Event, generation: UInt64) {
-    guard !isStopped, interruptionMessage == nil, generation == enginePlayer.generation else { return }
+    guard !isStopped, generation == enginePlayer.generation else { return }
+    if interruptionMessage != nil {
+      // 准备完成前仍会收到旧文件的事件。交接后，暂停载入也会发布首帧，不必等待播放时钟走动。
+      guard isSwitchingItem, session.interruption == nil else { return }
+      switch event {
+      case .updated where enginePlayer.hasFirstFrame, .positionConfirmed, .statusChanged(.ended):
+        isSwitchingItem = false
+        interruptionMessage = nil
+        if case .positionConfirmed = event {
+          refreshPlaybackState()
+          syncPlaybackRequestStatus()
+        }
+      default: return
+      }
+    }
     switch event {
     case .statusChanged(.ended):
       ended()

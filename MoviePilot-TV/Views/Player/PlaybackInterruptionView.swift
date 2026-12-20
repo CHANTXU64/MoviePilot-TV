@@ -12,7 +12,7 @@ struct PlaybackInterruptionView: View {
   @State private var message = ""
   @State private var libraryURL: URL?
   @State private var openFailed = false
-  /// 正在准备的是菜单里选的版本：转圈显示在「切换版本」上，否则显示在「重新播放」上。
+  /// 正在准备的是菜单里选的版本：转圈显示在「切换版本」上，否则显示在「重试」上。
   @State private var switchingVersion = false
   @FocusState private var retryFocused: Bool
 
@@ -30,8 +30,8 @@ struct PlaybackInterruptionView: View {
 
   var resumeHint: String {
     let elapsed = mediaSession.interruptionElapsed
-    guard elapsed >= .seconds(1) else { return "请重新播放" }
-    return "可以从 \(elapsed.formatted(.runtime)) 继续播放"
+    guard elapsed >= .seconds(1) else { return "请重试" }
+    return "重试将从 \(elapsed.formatted(.runtime)) 继续播放"
   }
 
   /// 与播放设置里的版本菜单同一个名字（短版本带片长）。
@@ -121,7 +121,7 @@ struct PlaybackInterruptionView: View {
   private var actions: some View {
     VStack(spacing: 20) {
       SheetActionButton(
-        title: "重新播放", systemImage: AppSymbol.retry, loadingTitle: "正在准备",
+        title: "重试", systemImage: AppSymbol.retry, loadingTitle: "正在准备",
         isLoading: busy && !switchingVersion, focus: $retryFocused
       ) {
         // 正在准备菜单选的版本时按这里不能把转圈挪过来。
