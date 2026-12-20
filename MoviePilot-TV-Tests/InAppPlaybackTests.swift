@@ -4599,6 +4599,50 @@ final class PlaybackCoordinatorTests: XCTestCase {
     coordinator.endCurrentSession()
   }
 
+  /// 在「标题」页签里切到其他标题后，收起面板并切到 `.progress` 露出进度条加载转圈；点当前标题或加载中不可切换时留在面板里。
+  func testSelectingDiscTitleClosesPanelToProgressAndKeepsCurrentTitleOpen() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator, playbackInfo: #"""
+      {"MediaSources":[{"Id":"disc","Container":"iso","RunTimeTicks":72000000000}]}
+      """#)
+    let (screen, signals) = try await startScreenWithEngineStandIn(session)
+    let viewState = VideoPlayer.ViewState()
+    viewState.connect(mediaSession: screen)
+    defer {
+      viewState.disconnect()
+      screen.stop()
+      coordinator.endCurrentSession()
+    }
+
+    let titles: [PlayerDiscTitle] = [.init(id: 0, durationSeconds: 7200), .init(id: 1, durationSeconds: 300)]
+    signals.discTitles = titles
+    signals.selectedDiscTitleID = 0
+    signals.finishReading(chapters: [])
+    try await waitUntil { screen.canControlPlayback }
+
+    let tab = try XCTUnwrap(shownDiscTitles(screen))
+    viewState.selectedSupplementID = tab.id
+    XCTAssertEqual(viewState.presentation, .supplement(tab.id))
+
+    // 点当前正在播的标题：不触发重载，也不收起面板。
+    DiscTitlesSupplement.selectTitle(0, in: screen, viewState: viewState)
+    XCTAssertEqual(viewState.presentation, .supplement(tab.id))
+    XCTAssertEqual(viewState.selectedSupplementID, tab.id)
+
+    // 切到另一个标题：收起面板切到 `.progress`，露出进度条上的加载转圈。
+    DiscTitlesSupplement.selectTitle(1, in: screen, viewState: viewState)
+    XCTAssertEqual(viewState.presentation, .progress)
+    XCTAssertNil(viewState.selectedSupplementID)
+    XCTAssertEqual(screen.activity, .loading)
+    XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, 1)
+
+    // 加载期间不能再次切标题：即使此时重开面板点击也不应误关面板。
+    viewState.selectedSupplementID = tab.id
+    DiscTitlesSupplement.selectTitle(0, in: screen, viewState: viewState)
+    XCTAssertEqual(viewState.presentation, .supplement(tab.id))
+    XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, 1)
+  }
+
   func testDiscSwitchBeforeFirstFrameOfShorterISODoesNotLeakLongerCutPosition() async throws {
     let coordinator = makeCoordinator(makeService())
     let session = try await startEpisodeSession(coordinator, playbackInfo: #"""

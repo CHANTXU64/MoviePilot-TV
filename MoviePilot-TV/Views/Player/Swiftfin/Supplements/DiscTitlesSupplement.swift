@@ -1,10 +1,13 @@
 import SwiftUI
 
 /// 蓝光原盘有多个标题时的「标题」页签：和「选集」一样是一排卡片，选一张就切到那个标题播放。
-/// 切换和原来的菜单走同一个入口（`MediaSession.selectDiscTitle`），载入中、跳转中按下不生效；切完面板留着，由控制条自动收起。
+/// 切换和原来的菜单走同一个入口（`MediaSession.selectDiscTitle`），载入中、跳转中或点当前标题时不生效；
+/// 切换受理后收起面板、露出进度条上的加载转圈，加载结束后自动收起（与「选集」一致）。
 @MainActor
 struct DiscTitlesSupplement: @MainActor VideoPlayerSupplement {
 
+  @Environment(VideoPlayer.ViewState.self)
+  private var viewState
   @Environment(MediaSession.self)
   private var mediaSession
 
@@ -17,6 +20,12 @@ struct DiscTitlesSupplement: @MainActor VideoPlayerSupplement {
     "标题"
   }
 
+  /// 选中一张标题卡：切换受理后收起面板露出进度条转圈，点当前标题或不可切换时留在面板里。
+  static func selectTitle(_ id: Int, in mediaSession: MediaSession, viewState: VideoPlayer.ViewState) {
+    guard mediaSession.selectDiscTitle(id) else { return }
+    viewState.showProgress(keepingControls: false)
+  }
+
   var body: some View {
     VideoPlayer.PosterCollectionView(
       data: titles,
@@ -27,7 +36,9 @@ struct DiscTitlesSupplement: @MainActor VideoPlayerSupplement {
         guard let runtime = mediaSession.timelineRuntime, runtime > .zero else { return nil }
         return mediaSession.timelineSeconds / runtime
       },
-      action: { [mediaSession] card in mediaSession.selectDiscTitle(card.id) }
+      action: { [mediaSession, viewState] card in
+        Self.selectTitle(card.id, in: mediaSession, viewState: viewState)
+      }
     )
   }
 }

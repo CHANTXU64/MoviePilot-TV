@@ -647,14 +647,16 @@ final class MediaSession {
     switchPlayback(.part(id, .manual))
   }
 
-  func selectDiscTitle(_ id: Int) {
-    guard canControlPlayback, !isSeeking, session.selectDiscTitle(id) else { return }
+  @discardableResult
+  func selectDiscTitle(_ id: Int) -> Bool {
+    guard canControlPlayback, !isSeeking, session.selectDiscTitle(id) else { return false }
     playbackItem?.resetSubtitleSelection()
     embeddedChapters = nil
     pendingPlaybackStatus = nil
     playbackRequestStatus = .playing
     commandError = nil
     refreshPlaybackState()
+    return true
   }
 
   func togglePlayPause() {
