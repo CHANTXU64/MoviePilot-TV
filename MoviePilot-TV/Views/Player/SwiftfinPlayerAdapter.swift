@@ -14,6 +14,7 @@ struct InAppPlaybackScreen: View {
   let onExit: MediaSession.Exit
   let onSwitchItem: MediaSession.SwitchItem
   @State private var mediaSession: MediaSession?
+  @FocusState private var isStartupCoverFocused: Bool
 
   init(
     session: PlaybackSession,
@@ -31,17 +32,33 @@ struct InAppPlaybackScreen: View {
     return mediaSession.startupCover
   }
 
+  /// 播放器正被起播黑屏或中断弹窗遮住，底层退出焦点与无障碍树，避免黑屏等待期间误触。
+  private var isPlayerCovered: Bool {
+    mediaSession?.isPlayerCovered ?? true
+  }
+
   var body: some View {
     ZStack {
       if let mediaSession {
         VideoPlayer(mediaSession: mediaSession)
-          .disabled(mediaSession.interruptionMessage != nil)
-          .accessibilityHidden(mediaSession.interruptionMessage != nil)
+          .disabled(isPlayerCovered)
+          .accessibilityHidden(isPlayerCovered)
       }
       // 和外层起播前的黑屏是同一个样子，播放器盖上来时看不出换了一层；从第一帧起就在，中途不换视图。
-      // 揭开不带过渡，直接出画面。
+      // 揭开不带过渡，直接出画面。遮挡期间焦点停在这里接返回键，按一次直接退出。
       if let startupCover {
         PlaybackLoadingScreen(showsIndicator: startupCover == .loading)
+          .focusable(true)
+          .focusEffectDisabled()
+          .focused($isStartupCoverFocused)
+          .onAppear { isStartupCoverFocused = true }
+          .onExitCommand {
+            if let mediaSession {
+              mediaSession.stop()
+            } else {
+              onExit(nil)
+            }
+          }
           .transition(.asymmetric(insertion: .opacity, removal: .identity))
       }
     }
@@ -237,6 +254,10 @@ final class MediaSession {
   private(set) var interruptionElapsed: Duration = .zero
   /// 起播遮挡：从起播到首帧备好整屏盖住（见 `coverUntilStartupSettles`），nil 是已揭开。只是遮挡，不影响播放。
   private(set) var startupCover: StartupCover? = .loading
+  /// 起播遮挡或中断面板盖在播放器上：底层播放界面不接焦点、按键和无障碍，提示也等揭开后再出。
+  var isPlayerCovered: Bool {
+    startupCover != nil || interruptionMessage != nil
+  }
   /// 当前文件的提示。起播遮挡揭开前，换版和分段提示可能先后到达。
   private(set) var playbackNotice: String?
 

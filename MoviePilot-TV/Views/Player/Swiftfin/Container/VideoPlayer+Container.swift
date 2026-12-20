@@ -85,9 +85,7 @@ extension VideoPlayer {
             _ uiViewController: UIContainerViewController,
             context: UIViewControllerRepresentableContext<Self>
         ) {
-            let interrupted = mediaSession.interruptionMessage != nil
-            uiViewController.view.isUserInteractionEnabled = !interrupted
-            uiViewController.view.accessibilityElementsHidden = interrupted
+            uiViewController.syncCoveredState()
         }
     }
 
@@ -563,10 +561,10 @@ extension VideoPlayer {
             view.window?.addGestureRecognizer(windowMenuGesture)
 
             if !didInitiallyAppear {
-                viewState.showControls()
                 setupPlayerView()
                 initialHitBlockView.removeFromSuperview()
                 didInitiallyAppear = true
+                viewState.revealInitialControlsIfNeeded()
             }
         }
 
@@ -581,6 +579,7 @@ extension VideoPlayer {
 
             setupOnLoadViews()
             setupOnLoadConstraints()
+            syncCoveredState()
             observeSupplementInteraction()
             observeSubtitleAvoidanceLayout()
 
@@ -876,6 +875,12 @@ extension VideoPlayer {
             return true
         }
 
+        /// 起播遮挡或中断弹窗盖在上面时，禁止容器参与交互与无障碍遍历。
+        func syncCoveredState() {
+            view.isUserInteractionEnabled = !mediaSession.isPlayerCovered
+            view.accessibilityElementsHidden = mediaSession.isPlayerCovered
+        }
+
         private var supplementInteractionObservation: ObservationToken?
         private var subtitleAvoidanceObservation: ObservationToken?
 
@@ -1062,7 +1067,7 @@ extension VideoPlayer {
 
         @objc
         private func handleMenuEnded() {
-            guard mediaSession.interruptionMessage == nil else { return }
+            guard !mediaSession.isPlayerCovered else { return }
             // Let a system menu or alert consume Back before dismissing player UI.
             guard !viewState.isFocusOutsidePlayer || viewState.presentation == .hidden else { return }
 
@@ -1128,7 +1133,7 @@ extension VideoPlayer.UIContainerViewController {
 extension VideoPlayer.UIContainerViewController: UIGestureRecognizerDelegate {
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive press: UIPress) -> Bool {
-        guard mediaSession.interruptionMessage == nil else { return false }
+        guard !mediaSession.isPlayerCovered else { return false }
         let focusedView = UIFocusSystem.focusSystem(for: view)?.focusedItem as? UIView
         return focusedView?.isDescendant(of: view) != true
     }

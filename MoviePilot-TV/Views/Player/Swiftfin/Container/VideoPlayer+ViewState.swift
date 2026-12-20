@@ -136,15 +136,8 @@ extension VideoPlayer {
         private func focusPlaybackControls() {
             let id = mediaSession?.item.isLiveStream == true ? Focus.controls : Focus.progress
 
-            // 进播放器时播放器还没就绪，进度条的滑块是 disabled 的，写焦点扑空（焦点会被工具栏的默认焦点接走）。
-            // 记下来，等能跳转了（canSeek 为真）再补这一次。
-            guard id != Focus.progress || mediaSession?.canSeek == true else {
-                isAwaitingPlaybackFocus = true
-                return
-            }
-
-            isAwaitingPlaybackFocus = false
             focusCoordinator.focus(id)
+            containerView?.setNeedsFocusUpdate()
         }
 
         func updateOverlayActionFocus(previousIDs: [OverlayAction.ID] = []) {
@@ -236,9 +229,7 @@ extension VideoPlayer {
         }
 
         private var pendingSupplementFocusID: String?
-
-        /// 起播时进度条还不可聚焦，初始焦点请求被记下，等 `canSeek` 为真再补发。
-        private var isAwaitingPlaybackFocus = false
+        private var hasCompletedInitialReveal = false
 
         var isSupplementFocusPending: Bool {
             pendingSupplementFocusID != nil
@@ -649,7 +640,7 @@ extension VideoPlayer {
                 } onChange: { [weak self] status in
                     guard let self else { return }
 
-                    if status == .paused, presentation == .hidden {
+                    if status == .paused, presentation == .hidden, self.mediaSession?.startupCover == nil {
                         showControls()
                     }
 
@@ -665,10 +656,6 @@ extension VideoPlayer {
                     }
 
                     previousActivity = state
-
-                    if state.1, isAwaitingPlaybackFocus, isPresentingProgress {
-                        focusPlaybackControls()
-                    }
 
                     if !state.1 {
                         // 不能再跳转了（重新载入、换集）：只清状态。快退快进时暂停是这里加的，恢复播放。
@@ -712,6 +699,26 @@ extension VideoPlayer {
 
             mediaSession = nil
             hiddenPlaybackSeconds = .zero
+        }
+
+        /// 起播遮挡撤下后执行一次初始控制条展示：遮挡仍在时等待；遮挡撤下时若已中断、已停止，
+        /// 或仍在加载中（如遮挡超时，由 `progressReveal` 接管露出进度条）则不改写当前形态。
+        func revealInitialControlsIfNeeded() {
+            guard !hasCompletedInitialReveal,
+                  let mediaSession,
+                  mediaSession.startupCover == nil
+            else { return }
+
+            hasCompletedInitialReveal = true
+
+            guard !isBeingDismissed,
+                  !mediaSession.isStopped,
+                  mediaSession.interruptionMessage == nil,
+                  mediaSession.activity != .loading,
+                  presentation == .hidden
+            else { return }
+
+            showControls()
         }
 
         func showControls() {
@@ -850,10 +857,6 @@ extension VideoPlayer {
 
             if isPresentingProgress, !wasPresentingProgress, focusesProgress {
                 focusPlaybackControls()
-            }
-
-            if !isPresentingProgress {
-                isAwaitingPlaybackFocus = false
             }
 
             refreshAutoDismiss()

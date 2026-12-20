@@ -9,7 +9,7 @@
 // Modifications for MoviePilot-TV are also licensed under MPL-2.0.
 //
 // 修改：补 `import Combine`（MemberImportVisibility）；左右键按系统播放器处理：点一下跳 10 秒，按住快退、快进
-// （见 PlaybackControls+PressHandling.swift），跳转不再弹顶部提示。
+// （见 PlaybackControls+PressHandling.swift），跳转不再弹顶部提示。控制层的默认焦点是进度条（直播除外）。
 //
 
 import Combine
@@ -28,6 +28,9 @@ extension VideoPlayer {
 
         @EnvironmentObject
         private var focusCoordinator: FocusCoordinator
+
+        @FocusState
+        private var focusedProgress: String?
 
         /// 正在处理的左右键（按下到松开之间）。
         @State
@@ -50,13 +53,19 @@ extension VideoPlayer {
                     .enabled(viewState.visibleElements.contains(.toolbar))
                     .padding(.bottom, 30)
 
-                PlaybackProgress()
+                PlaybackProgress(focus: $focusedProgress)
                     .fixedSize(horizontal: false, vertical: true)
                     .isVisible(viewState.isPresentingProgress)
                     .enabled(viewState.isPresentingProgress)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .edgePadding(.horizontal)
+            // 控制层默认把焦点交给进度条，避免容器重算首选焦点时落到上方工具栏的默认按钮。
+            .defaultFocus(
+                $focusedProgress,
+                mediaSession.item.isLiveStream ? nil : ViewState.Focus.progress,
+                priority: .automatic
+            )
             .focusSection()
             .coordinatedFocus(ViewState.Focus.controls)
             .animation(.easeInOut(duration: 0.25), value: viewState.isPresentingSupplement)
