@@ -13,8 +13,10 @@
 // 图标名改从 AppSymbol 取（项目统一图标来源），图标本身不变。
 // 快退、快进时在当前时间旁显示方向和倍速；控制条下面不再压暗画面，时间文字加投影，未聚焦时也保持白色。
 // 慢跳转超过延迟阈值未落定时（`viewState.showsSeekingIndicator`），同步显示转圈。
+// 进度条聚焦时当前时间垫白色胶囊、文字变黑：刚起播时已播部分几乎没有，光靠进度条看不出聚焦。
 //
 
+import Combine
 import SwiftUI
 
 extension VideoPlayer.PlaybackControls {
@@ -35,8 +37,14 @@ extension VideoPlayer.PlaybackControls {
         private var leadingTimestampSize: CGSize = .zero
         @State
         private var trailingTimestampSize: CGSize = .zero
+        /// 进度条是否聚焦。焦点记在 `FocusCoordinator`（ObservableObject）里，经 `viewState.isProgressBarFocused` 读不会触发重画，
+        /// 要等下一次时间刷新才跟上；这里直接订阅，只在聚焦与否变化时重画。
+        @State
+        private var isProgressBarFocused = false
 
         private let statusIndicatorSize: CGFloat = 22
+        /// 聚焦时当前时间白底比文字多出的左右、上下宽度。
+        private let elapsedPillInset = CGSize(width: 10, height: 3)
 
         private var scrubbedProgress: Double {
             guard let runtime = viewState.progressRuntime, runtime > .zero else { return 0 }
@@ -51,7 +59,9 @@ extension VideoPlayer.PlaybackControls {
         }
 
         private var shouldHideTrailingTimestamp: Bool {
-            let leadingTimestampMaxX = previewXOffset + leadingTimestampSize.width
+            // 聚焦时胶囊伸出文字外，再留一点空，免得胶囊边贴上剩余时间。
+            let pillOverhang = isProgressBarFocused ? elapsedPillInset.width + 10 : 0
+            let leadingTimestampMaxX = previewXOffset + leadingTimestampSize.width + pillOverhang
             let trailingTimestampMinX = contentSize.width - trailingTimestampSize.width
 
             return leadingTimestampMaxX >= trailingTimestampMinX
@@ -134,9 +144,20 @@ extension VideoPlayer.PlaybackControls {
             .trackingSize($trailingTimestampSize)
             .frame(maxWidth: .infinity, alignment: .trailing)
             .overlay(alignment: .leading) {
-                HStack(spacing: 8) {
+                // 暂停图标、转圈和时间之间留出胶囊伸出的宽度，聚焦时胶囊不压到图标。
+                HStack(spacing: elapsedPillInset.width + 6) {
                     playbackStatusIndicator
                     Text(scrubbedSeconds, format: .runtime)
+                        .foregroundStyle(isProgressBarFocused ? .black : .white)
+                        // 胶囊画在文字外面、不占布局，聚焦前后时间位置和左右避让都不变。
+                        .background {
+                            if isProgressBarFocused {
+                                Capsule()
+                                    .fill(.white)
+                                    .padding(.horizontal, -elapsedPillInset.width)
+                                    .padding(.vertical, -elapsedPillInset.height)
+                            }
+                        }
                         .accessibilityIdentifier("playbackElapsedTime")
                 }
                 .trackingSize($leadingTimestampSize)
@@ -147,8 +168,13 @@ extension VideoPlayer.PlaybackControls {
             .monospacedDigit()
             .trackingSize($contentSize)
             .foregroundStyle(.white)
-            .opacity(viewState.isProgressBarFocused ? 1 : 0.8)
+            .opacity(isProgressBarFocused ? 1 : 0.8)
             .shadow(color: .black.opacity(0.6), radius: 6, y: 1)
+            .onReceive(
+                viewState.focusCoordinator.$focusedIDs
+                    .map { $0.contains(ViewState.Focus.progress) }
+                    .removeDuplicates()
+            ) { isProgressBarFocused = $0 }
         }
     }
 }
