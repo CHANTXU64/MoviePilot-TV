@@ -11,6 +11,7 @@
 // 修改：只保留 tvOS 的横排。不用 Swiftfin 的 CollectionHStack，直接用 ScrollView + LazyHStack 排 App 自己的剧照卡
 // （`StillCard`），左右留白与播放界面其他控件对齐；剧照左下角的小字和下面的标题由调用方给。
 // 每次打开面板都滚到正在播的那一项，焦点从上面的标签移下来时也落在它上面；焦点移开后它仍标着「正在播」（见 `StillCard`）。
+// 滚动等横排有了实际宽度再做，锚点按实际宽度算。
 // 离标签的留白放在滚动区域外面，滚动区域只和卡片一样高（见 body 里的说明）。
 //
 
@@ -24,6 +25,12 @@ extension VideoPlayer {
 
         @FocusState
         private var focusedID: Data.Element.ID?
+        /// 横排的实际宽度；面板刚出现时可能还是 0。
+        @State
+        private var rowWidth: CGFloat = 0
+        /// 这次打开面板后还没滚到正在播的那一项。
+        @State
+        private var needsScrollToCurrent = false
 
         private let data: Data
         private let currentElementID: Data.Element.ID?
@@ -76,16 +83,30 @@ extension VideoPlayer {
                 .padding(.top, PlayerPanelLayout.tabGap)
                 .focusSection()
                 .defaultFocus($focusedID, currentElementID, priority: .userInitiated)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                    rowWidth = width
+                    scrollToCurrentIfNeeded(reader)
+                }
                 // 面板每次打开，托管它的视图都会重新出现：按此刻在播的位置滚，不沿用上次打开时的。
                 .onAppear {
-                    guard let currentElementID else { return }
-
-                    reader.scrollTo(
-                        currentElementID,
-                        anchor: EpisodeCardLayout.leadingScrollAnchor(cardWidth: StillCardLayout.size.width)
-                    )
+                    needsScrollToCurrent = true
+                    scrollToCurrentIfNeeded(reader)
                 }
             }
+        }
+
+        /// `scrollTo` 按横排当时的宽度对齐锚点：面板刚出现、横排还没排版（宽度为 0）时滚，
+        /// 第一张卡会被推到屏幕左边外面一截，所以等有了实际宽度再滚。
+        private func scrollToCurrentIfNeeded(_ reader: ScrollViewProxy) {
+            guard needsScrollToCurrent, rowWidth > StillCardLayout.size.width else { return }
+
+            needsScrollToCurrent = false
+            guard let currentElementID else { return }
+
+            reader.scrollTo(
+                currentElementID,
+                anchor: EpisodeCardLayout.leadingScrollAnchor(cardWidth: StillCardLayout.size.width, rowWidth: rowWidth)
+            )
         }
     }
 }
