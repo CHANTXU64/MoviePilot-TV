@@ -911,12 +911,20 @@ class SearchViewModel: ObservableObject {
   /// 只有在本次输入和搜索范围内发起的聚合请求才可以补全；卡片可以比这次输入保留更久。
   private var suggestionRun: SearchRunGate.Run?
 
-  /// 连续打字时本地候选直接换成新结果，临时补入的名字随本轮检索一起失效。
+  /// 等待后台查表时只保留仍匹配的本地候选，临时补入的名字随本轮检索一起失效。
   private var localSuggestions: [String] = []
 
   private func resetSuggestions(keepingLocal: Bool = false) {
     suggestionRun = nil
-    if !keepingLocal { localSuggestions = [] }
+    if keepingLocal && !localSuggestions.isEmpty {
+      let term = SearchSuggestionIndex.Entry.normalized(normalizedQuery)
+      localSuggestions.removeAll { suggestion in
+        let key = SearchSuggestionIndex.Entry.normalized(suggestion)
+        return key == term || !key.contains(term)
+      }
+    } else {
+      localSuggestions = []
+    }
     if suggestions != localSuggestions { suggestions = localSuggestions }
     refreshSuggestions()
   }

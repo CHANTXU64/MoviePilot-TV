@@ -2436,6 +2436,39 @@ extension SearchViewModelTests {
     }
   }
 
+  func testQueryChangeFiltersVisibleLocalSuggestionsBeforeLookupReturns() async throws {
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+    let scope = service.accountData
+    await scope.clearSearchRecords()
+    scope.collectSearchNames(["星际穿越", "星球大战", "星际", "飞向星际", "Long Journey"])
+    let model = SearchViewModel(apiService: service)
+    model.unifiedSearchDebounceNanoseconds = 60_000_000_000
+    defer { model.pauseAutoSearch() }
+
+    for type in [SearchType.unified, .resource, .subtitle] {
+      model.searchType = type
+      model.query = "星"
+      await model.waitForSuggestions()
+      XCTAssertEqual(model.suggestions, ["星际穿越", "星球大战", "星际", "飞向星际"])
+
+      model.query = " 星际 "
+      XCTAssertEqual(model.suggestions, ["星际穿越", "飞向星际"], "改字后立即撤下不匹配和完全相同的词")
+      await model.waitForSuggestions()
+      XCTAssertEqual(model.suggestions, ["星际穿越", "飞向星际"])
+
+      model.query = "long"
+      XCTAssertTrue(model.suggestions.isEmpty, "整词替换后不应短暂保留旧候选")
+      await model.waitForSuggestions()
+      XCTAssertEqual(model.suggestions, ["Long Journey"])
+      model.query = " LONG J "
+      XCTAssertEqual(model.suggestions, ["Long Journey"])
+      model.query = "long journey"
+      XCTAssertTrue(model.suggestions.isEmpty)
+    }
+  }
+
   func testTemporaryCompletionsPreferAliasPrefixAndExpireSeparatelyFromLocalNames() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
