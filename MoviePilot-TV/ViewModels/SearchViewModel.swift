@@ -269,13 +269,33 @@ class SearchViewModel: ObservableObject {
   }
   /// 还没换入显示的那一轮分页器：换词时要把它们的在途请求一起停掉。
   private var inFlightPaginators: UnifiedPaginators?
-  private var inFlightPaginatorsToken = 0
+  /// 失败时继续展示先前的卡片，另保留失败轮次的游标供按分类重试。
+  private enum ShareOutcome {
+    case finished, timedOut, cancelled
+  }
+
+  private struct FailedSearch {
+    let target: UnifiedSearchTarget
+    let paginators: UnifiedPaginators
+    let coreFailure: String?
+    let shareOutcome: ShareOutcome
+  }
+
+  @Published private var failedSearch: FailedSearch?
   /// 聚合搜索是否正在请求。
   @Published private(set) var isUnifiedSearching = false
   /// 聚合搜索是否已经拿到一次完整结果。
   @Published private(set) var unifiedHasSearched = false
   /// 聚合搜索的可见失败说明；网络失败时不再伪装成「没有结果」。
-  @Published private(set) var unifiedErrorMessage: String?
+  var unifiedErrorMessage: String? {
+    guard !isUnifiedSearching, failedSearch?.target == currentTarget else { return nil }
+    return failedSearch?.coreFailure
+  }
+
+  var canRetryShare: Bool {
+    guard let failedSearch, !isUnifiedSearching, failedSearch.target == currentTarget else { return false }
+    return failedSearch.coreFailure == nil && failedSearch.shareOutcome != .finished
+  }
 
   // MARK: - Paginator 实例
 
@@ -301,6 +321,11 @@ class SearchViewModel: ObservableObject {
     let collection: Paginator<MediaInfo>
     let person: Paginator<Person>
     let share: Paginator<MediaInfo>?
+
+    var coreWasCancelled: Bool {
+      movie.lastLoadWasCancelled || tv.lastLoadWasCancelled
+        || collection.lastLoadWasCancelled || person.lastLoadWasCancelled
+    }
 
     func cancelAll() {
       // 电影和电视剧共用这一个取数 actor，它自己创建请求任务；
@@ -586,7 +611,9 @@ class SearchViewModel: ObservableObject {
   private var personPaginatorCancellable: AnyCancellable?
   private var subscriptionSharePaginatorCancellable: AnyCancellable?
 
-  private var sharedMediaFetcher: SharedMediaFetcher?
+  private var installedPaginators: UnifiedPaginators?
+  private var sharedMediaFetcher: SharedMediaFetcher? { installedPaginators?.fetcher }
+  private var streamQuery: ResourceSearchQuery?
   private var searchStreamTask: Task<Void, Never>?
   private let searchStreamDoneCloseDelay: UInt64 = 1_500_000_000
 
@@ -617,6 +644,33 @@ class SearchViewModel: ObservableObject {
     query.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
+  /// 范围切换或编辑只改草稿，结果区的继续和重搜仍使用已提交的条件。
+  var submittedSearchSummary: String? {
+    let keyword: String
+    let sites: String?
+    let preference: SiteFilterViewModel.Preference
+    switch searchType {
+    case .unified: return nil
+    case .resource:
+      guard resourceIsLoading || resourceHasSearched, let request = pagedSearch?.query ?? streamQuery
+      else { return nil }
+      keyword = request.keyword
+      sites = request.sites
+      preference = .resource
+    case .subtitle:
+      guard let request = subtitleSearch?.request, let title = request.titleKeyword else { return nil }
+      keyword = title
+      sites = request.sites
+      preference = .subtitle
+    }
+    guard keyword != normalizedQuery || sites != siteFilter.sitesString(for: preference) else { return nil }
+    let available = siteFilter.availableSites
+    let names = sites?.split(separator: ",").map { id in
+      available.first { $0.id == Int(id) }?.name ?? "站点 #\(id)"
+    }.joined(separator: "、")
+    return "已提交「\(keyword)」 · \(names ?? "服务器默认站点")"
+  }
+
   /// 搜索框为空时不发起检索，也不让提交按钮可按。
   var canSubmitSearch: Bool {
     !normalizedQuery.isEmpty && canAccess(searchType)
@@ -632,7 +686,14 @@ class SearchViewModel: ObservableObject {
   /// 改回来不用重搜也能再显示。
   var unifiedEmptyResultHint: String? {
     // 用完整身份比：换了来源就是另一次搜索，上一轮“没有找到”的话不能再挂在屏幕上。
-    completedTarget == currentTarget ? emptyResultHint : nil
+    if canRetryShare, let failedSearch {
+      switch failedSearch.shareOutcome {
+      case .timedOut: return "订阅分享没有在时限内返回，没有找到“\(failedSearch.target.query)”的其他结果"
+      case .cancelled: return "订阅分享加载中断，没有找到“\(failedSearch.target.query)”的其他结果"
+      case .finished: break
+      }
+    }
+    return completedTarget == currentTarget ? emptyResultHint : nil
   }
   @Published private var emptyResultHint: String?
 
@@ -693,7 +754,7 @@ class SearchViewModel: ObservableObject {
         guard self.mediaSearchSource != change.defaultMediaSearchSource else { return }
         self.mediaSearchSource = change.defaultMediaSearchSource
         // 上一来源的失败提示不再对得上，先撤下；要重搜时下面会按新身份再排一次。
-        self.unifiedErrorMessage = nil
+        self.failedSearch = nil
         // 来源是聚合搜索身份的一部分：同一个词在不同来源下是另一批结果，得重搜一次。
         // 只在聚合标签下排：资源/字幕标签不该因为改默认来源而清掉聚合结果。
         guard self.searchType == .unified else { return }
@@ -743,7 +804,7 @@ class SearchViewModel: ObservableObject {
   /// 资源与字幕在按下搜索时记录；聚合搜索边打边搜，等焦点移进结果再记（见 `noteUnifiedResultFocused`）。
   private func recordRecentSearch(_ term: String) {
     guard searchType == .resource || searchType == .subtitle else { return }
-    SearchHistoryStore.shared.record(term, profileKey: apiService.profileKey)
+    apiService.accountData.recordSearch(term)
   }
 
   private func handleQueryChange() {
@@ -751,7 +812,7 @@ class SearchViewModel: ObservableObject {
     refreshSuggestions()
     guard searchType == .unified else { return }
     // 换了词，上一轮的失败提示不再对应搜索框里的内容。
-    unifiedErrorMessage = nil
+    failedSearch = nil
     // 拼音还没选字：等字上屏后由 `updateQueryComposition` 再排。
     guard !isComposingQuery else { return }
     scheduleUnifiedAutoSearch(afterDebounce: true)
@@ -786,6 +847,14 @@ class SearchViewModel: ObservableObject {
     isAutoSearchSuspended = true
     isComposingQuery = false
     cancelUnifiedDebounce()
+    // 防抖结束后，分页器和共享取数器各自持有任务。离页时一并停止，保留已发布的卡片。
+    installedPaginators?.cancelAll()
+    guard let inFlightPaginators else { return }
+    unifiedRuns.end()
+    inFlightPaginators.cancelAll()
+    self.inFlightPaginators = nil
+    isUnifiedSearching = false
+    unifiedHasSearched = false
   }
 
   /// 回到搜索页：恢复自动检索，并按当前内容补排一次。没暂停过就什么都不做，
@@ -808,7 +877,7 @@ class SearchViewModel: ObservableObject {
     let term = normalizedQuery
     guard recordedUnifiedQuery != term else { return }
     recordedUnifiedQuery = term
-    SearchHistoryStore.shared.record(term, profileKey: apiService.profileKey)
+    apiService.accountData.recordSearch(term)
   }
 
   /// 按当前搜索框内容重算补全候选。三个标签都用同一份库。
@@ -817,8 +886,7 @@ class SearchViewModel: ObservableObject {
     let next =
       normalized.isEmpty
       ? []
-      : SearchSuggestionStore.shared.suggestions(
-        for: normalized, profileKey: apiService.profileKey)
+      : apiService.accountData.suggestions(for: normalized)
     if next != suggestions { suggestions = next }
   }
 
@@ -850,7 +918,17 @@ class SearchViewModel: ObservableObject {
     // 这个目标已经搜过：结果就在手边，或者请求还在路上，都不用再发一次。
     // 比的是「词 + 来源」，所以只改默认来源也会重新搜一次。
     if requestedTarget == target, isUnifiedSearching { return }
-    if completedTarget == target, unifiedHasSearched { return }
+    if failedSearch?.target == target { return }
+    if completedTarget == target, unifiedHasSearched {
+      // 已显示的核心卡片继续使用原游标。仅补取离页时尚未返回的分享首屏。
+      if displayedTarget == target, let share = subscriptionSharePaginator,
+        share.items.isEmpty, share.hasMore, !share.isRetired, !share.hasError,
+        !share.isLoading, !share.isFirstLoading, apiService.accessPolicy.canViewShares
+      {
+        share.startRefresh()
+      }
+      return
+    }
 
     guard afterDebounce else {
       Task { @MainActor [weak self] in
@@ -888,44 +966,54 @@ class SearchViewModel: ObservableObject {
     bestResults = []
     unifiedQuery = ""
     requestedTarget = nil
+    failedSearch = nil
     displayedTarget = nil
     completedTarget = nil
     unifiedHasSearched = false
     isUnifiedSearching = false
-    unifiedErrorMessage = nil
     emptyResultHint = nil
   }
 
-  /// 搜索失败后由用户主动重试：用搜索框此刻的词与来源整轮重来。
-  /// 每轮检索都会新建分页器并退役旧的，按分类单独重发在这套结构里没有可重试的对象。
+  /// 核心分类失败只重试失败的分类。仅剩分享未完成时，可单独重试分享。
   func retryUnifiedSearch() async {
-    guard canAccess(.unified), !isComposingQuery else { return }
-    unifiedErrorMessage = nil
-    emptyResultHint = nil
-    // 手动重试取代还在等的那次防抖：不然同一个身份会前后各跑一轮。
+    guard let failedSearch, failedSearch.target == currentTarget,
+      !isAutoSearchSuspended, !isUnifiedSearching, !isComposingQuery, apiService.isValid, canAccess(.unified)
+    else { return }
     cancelUnifiedDebounce()
-    await performUnifiedSearch(query: normalizedQuery)
+    await performUnifiedSearch(query: failedSearch.target.query, retrying: failedSearch)
   }
 
-  /// 分页器被判定“没有更多”之后，用共享缓冲里属于它的条目把它恢复过来；不发任何请求。
-  ///
-  /// 电影和电视剧共用一次取数：另一行往后翻页时会把这一类的新条目带进共享缓冲，
-  /// 但这一类的分页器可能早已因为一批空结果被判成终页——不管它本来一条都没有，
-  /// 还是已经有首屏结果，都会漏。判定条件是“被判终页”而不是“整行为空”。
+  /// 焦点回调会排队到主线程执行，切走后不再开新请求。
+  func loadMore<Item>(_ row: Paginator<Item>?, focusedID: Item.ID?) async {
+    guard !isAutoSearchSuspended, let row, !row.isRetired else { return }
+    await row.loadMore(focusedID)
+    if row === moviePaginator || row === tvPaginator { await refillExhaustedMediaRows() }
+  }
+
+  func retryRow<Item>(_ row: Paginator<Item>?) async {
+    guard !isAutoSearchSuspended, let row, !row.isRetired else { return }
+    await row.startRetryAfterError().value
+    if row === moviePaginator || row === tvPaginator { await refillExhaustedMediaRows() }
+  }
+
+  /// 另一行翻页可能为已判终页或首屏失败的分类带回结果。仅消费共享缓冲，不另发请求。
   func refillExhaustedMediaRows() async {
     // 三个引用先一起取好：换轮会把 fetcher 和两个分页器同步换掉，
     // 中途换了就不能再补，否则上一轮的内容会被写进新一轮的行。
-    guard let fetcher = sharedMediaFetcher else { return }
+    guard !isAutoSearchSuspended, let fetcher = sharedMediaFetcher else { return }
     let movie = moviePaginator
     let tv = tvPaginator
     let exhausted = await fetcher.isExhausted
     guard sharedMediaFetcher === fetcher else { return }
-    if let movie, !movie.hasMore {
+    func needsRefill(_ row: Paginator<MediaInfo>) -> Bool {
+      !row.isRetired && !row.isLoading && (!row.hasMore || row.hasError || row.lastLoadWasCancelled)
+    }
+    if let movie, needsRefill(movie) {
       let buffered = await fetcher.drainBuffer(for: "电影")
       guard sharedMediaFetcher === fetcher else { return }
       if !buffered.isEmpty { movie.adoptItems(buffered, hasMore: !exhausted) }
     }
-    if let tv, !tv.hasMore {
+    if let tv, needsRefill(tv) {
       let buffered = await fetcher.drainBuffer(for: "电视剧")
       guard sharedMediaFetcher === fetcher else { return }
       if !buffered.isEmpty { tv.adoptItems(buffered, hasMore: !exhausted) }
@@ -935,8 +1023,12 @@ class SearchViewModel: ObservableObject {
   // MARK: - 聚合搜索
 
   func performUnifiedSearch(query searchQuery: String) async {
+    await performUnifiedSearch(query: searchQuery, retrying: nil)
+  }
+
+  private func performUnifiedSearch(query searchQuery: String, retrying retry: FailedSearch?) async {
     let searchQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !searchQuery.isEmpty, canAccess(.unified) else { return }
+    guard !isAutoSearchSuspended, !searchQuery.isEmpty, apiService.isValid, canAccess(.unified), !Task.isCancelled else { return }
     // 组词中的搜索框混着拼音：防抖、提交、切回标签、重试都要在这里被挡下，
     // 只挡输入变化那一条路的话，另外几个入口照样会把拼音发出去。
     guard !isComposingQuery else { return }
@@ -946,7 +1038,7 @@ class SearchViewModel: ObservableObject {
     let target = UnifiedSearchTarget(query: searchQuery, source: mediaSearchSource)
 
     let run = unifiedRuns.begin()
-    var didPublish = false
+    var keepPaginators = false
     var didComplete = false
     defer { endUnifiedRun(run, didComplete: didComplete) }
 
@@ -972,18 +1064,14 @@ class SearchViewModel: ObservableObject {
     }
     inFlightPaginators?.cancelAll()
     inFlightPaginators = nil
-    unifiedErrorMessage = nil
     emptyResultHint = nil
 
-    // 先在旁边把这一轮的分页器建好并拉一次，成功后才换到界面上。
-    let paginators = makePaginators(query: searchQuery)
-    inFlightPaginatorsToken += 1
-    let paginatorToken = inFlightPaginatorsToken
+    failedSearch = nil
+    let paginators = retry?.paginators ?? makePaginators(query: searchQuery)
     inFlightPaginators = paginators
     defer {
-      // 没换入的这一轮不再需要，直接停掉它的在途请求。
-      if !didPublish { paginators.cancelAll() }
-      if inFlightPaginatorsToken == paginatorToken { inFlightPaginators = nil }
+      if !keepPaginators { paginators.cancelAll() }
+      if unifiedRuns.owns(run) { inFlightPaginators = nil }
     }
     let moviePag = paginators.movie
     let tvPag = paginators.tv
@@ -991,38 +1079,53 @@ class SearchViewModel: ObservableObject {
     let personPag = paginators.person
     let sharePag = paginators.share
 
-    // 并发刷新所有分页器。`startRefresh` 返回时已进入加载中；任务开始前被取消就不再发请求。
-    let movieTask = moviePag.startRefresh()
-    let tvTask = tvPag.startRefresh()
-    let collectionTask = collectionPag.startRefresh()
-    let personTask = personPag.startRefresh()
-    // “订阅分享”是可选锦上添花：与核心分类并发刷新，晚到结果只填充“订阅分享”行。
-    sharePag?.startRefresh()
+    func start<Item>(_ paginator: Paginator<Item>) -> Task<Void, Never>? {
+      if retry != nil { return paginator.hasError ? paginator.startRetryAfterError() : nil }
+      return paginator.startRefresh()
+    }
+    let core = [start(moviePag), start(tvPag), start(collectionPag), start(personPag)]
+    // 用户明确重试分享时再重新发起；重试核心分类保留原分享的完成状态。
+    let fetchShare = retry?.coreFailure == nil
+    if fetchShare { sharePag?.startRefresh() }
     // 父任务被取消（离开页面、换词、防抖被撤）时立刻停掉这一轮的取数：
     // `startRefresh()` 建的是非结构化任务，不主动取消会一直跑完多页扫描。
     await withTaskCancellationHandler {
-      _ = await (
-        movieTask.value, tvTask.value, collectionTask.value, personTask.value
-      )
+      for task in core { await task?.value }
     } onCancel: {
       Task { @MainActor in paginators.cancelAll() }
     }
-    // 核心四类完成后，页面已经可以先显示；这里只为“订阅分享”再多等一会儿。
+    guard unifiedRuns.isCurrent(run) else { return }
+    if paginators.coreWasCancelled {
+      // 手动重试被认证流程打断时，保留原失败和游标，让用户仍能重试。
+      if let retry, target == currentTarget {
+        failedSearch = retry
+        keepPaginators = true
+      }
+      return
+    }
+    // 分享与核心分类并发，等待时间按核心结果区分。
     // 核心四类全空时放宽到 8 秒：这时分享若才是唯一命中，按 3 秒收口会得到一个错的结论；
     // 但也不能一直转圈，到点就停掉这一行并说明超时。
     let coreIsEmpty =
       moviePag.items.isEmpty && tvPag.items.isEmpty && collectionPag.items.isEmpty
       && personPag.items.isEmpty
-    let shareWaitTimedOut = await waitForOptionalShareIfPresent(
-      sharePag,
-      timeoutNanoseconds: coreIsEmpty
-        ? subscriptionShareEmptyResultTimeoutNanoseconds
-        : subscriptionShareTimeoutNanoseconds
-    )
-    // 只有核心全空、整页没有别的内容时才停掉分享：那时它可能是唯一命中，
-    // 但也不能一直转圈。核心已有内容时照旧不取消——晚到只会补上分享那一行。
-    if shareWaitTimedOut, coreIsEmpty, let sharePag {
-      sharePag.cancel()
+    let shareOutcome: ShareOutcome
+    if let retry, !fetchShare {
+      shareOutcome = retry.shareOutcome
+    } else {
+      let timedOut = await waitForOptionalShareIfPresent(
+        sharePag,
+        timeoutNanoseconds: coreIsEmpty
+          ? subscriptionShareEmptyResultTimeoutNanoseconds
+          : subscriptionShareTimeoutNanoseconds
+      )
+      if timedOut && coreIsEmpty {
+        sharePag?.cancel()
+        shareOutcome = .timedOut
+      } else {
+        // 核心已有卡片时允许分享晚到，离页时由已安装的分页器组取消。
+        shareOutcome = sharePag?.lastLoadWasCancelled == true ? .cancelled : .finished
+      }
     }
     guard unifiedRuns.isCurrent(run) else { return }
     // 这一轮的身份必须仍然是搜索框此刻的身份：词或来源任一变了，结果和提示都不该再发布。
@@ -1036,15 +1139,13 @@ class SearchViewModel: ObservableObject {
       share: sharePag,
       source: target.source
     )
-    guard failure == nil else {
-      // 失败时保留上一轮结果，只给可见提示；换上空的一轮会让屏幕突然变空。
-      unifiedErrorMessage = failure
+    let hasNoResult = coreIsEmpty && (sharePag?.items.isEmpty ?? true)
+    if hasNoResult && (failure != nil || shareOutcome != .finished) {
+      failedSearch = FailedSearch(
+        target: target, paginators: paginators, coreFailure: failure, shareOutcome: shareOutcome)
+      keepPaginators = true
       return
     }
-
-    let hasNoResult =
-      moviePag.items.isEmpty && tvPag.items.isEmpty && collectionPag.items.isEmpty
-      && personPag.items.isEmpty && (sharePag?.items.isEmpty ?? true)
     guard !hasNoResult else {
       // 搜过但没结果：上一轮列表保持不动，只给一行说明，避免整块空态闪一下。
       // 屏幕上的卡片不是这次搜索的，所以只记「跑完了」，不动 `displayedTarget`：
@@ -1052,11 +1153,7 @@ class SearchViewModel: ObservableObject {
       completedTarget = target
       // 确认无结果也是这一轮跑完的结论，记下提交词；屏幕上的卡片仍由 `displayedTarget` 决定。
       unifiedQuery = searchQuery
-      // 分享是等到上限被停掉的：说清楚是超时，别把它写成“就是没有”。
-      emptyResultHint =
-        shareWaitTimedOut
-        ? "订阅分享没有在时限内返回，没有找到“\(searchQuery)”的其他结果"
-        : "没有找到“\(searchQuery)”相关结果"
+      emptyResultHint = "没有找到“\(searchQuery)”相关结果"
       didComplete = true
       return
     }
@@ -1066,7 +1163,6 @@ class SearchViewModel: ObservableObject {
     unifiedQuery = searchQuery
     displayedTarget = target
     completedTarget = target
-    unifiedErrorMessage = nil
     // 基于第一页的结果计算"最佳结果"
     // 由于 media 是电影+电视剧的混合，我们需要把它们组合起来传递
     bestResults = calculateBestResults(
@@ -1075,7 +1171,7 @@ class SearchViewModel: ObservableObject {
       persons: personPag.items,
       shares: sharePag?.items ?? []
     )
-    didPublish = true
+    keepPaginators = true
     didComplete = true
   }
 
@@ -1159,9 +1255,10 @@ class SearchViewModel: ObservableObject {
     resourceResults = []
 
     let sitesStr = siteFilter.sitesString(for: .resource)
+    let request = ResourceSearchQuery(keyword: searchQuery, sites: sitesStr)
     if ResourceSearchQuery.supportsPaging(backendVersion: apiService.backendVersion) {
-      let search = ResourceSearchSession(
-        query: ResourceSearchQuery(keyword: searchQuery, sites: sitesStr), apiService: apiService)
+      streamQuery = nil
+      let search = ResourceSearchSession(query: request, apiService: apiService)
       pagedSearch = search
       resourceIsLoading = false
       resourceHasSearched = true
@@ -1170,6 +1267,7 @@ class SearchViewModel: ObservableObject {
       return
     }
 
+    streamQuery = request
     searchStreamTask = Task { @MainActor [weak self] in
       guard let self else { return }
       var collectedResults = ResourceSearchResultCollector()
@@ -1512,7 +1610,7 @@ class SearchViewModel: ObservableObject {
   private func installPaginators(_ paginators: UnifiedPaginators) {
     resetPaginators()
 
-    sharedMediaFetcher = paginators.fetcher
+    installedPaginators = paginators
     moviePaginator = paginators.movie
     tvPaginator = paginators.tv
     collectionPaginator = paginators.collection
@@ -1533,11 +1631,8 @@ class SearchViewModel: ObservableObject {
   }
 
   private func resetPaginators() {
-    moviePaginator?.cancel()
-    tvPaginator?.cancel()
-    collectionPaginator?.cancel()
-    personPaginator?.cancel()
-    subscriptionSharePaginator?.cancel()
+    installedPaginators?.cancelAll()
+    installedPaginators = nil
 
     moviePaginatorCancellable?.cancel()
     tvPaginatorCancellable?.cancel()
@@ -1545,11 +1640,6 @@ class SearchViewModel: ObservableObject {
     personPaginatorCancellable?.cancel()
     subscriptionSharePaginatorCancellable?.cancel()
 
-    // 共享取数任务是自己创建的 `Task`，取消分页器停不掉它；不显式取消，请求会跑完。
-    if let sharedMediaFetcher {
-      Task { await sharedMediaFetcher.cancelInFlight() }
-    }
-    sharedMediaFetcher = nil
     moviePaginator = nil
     tvPaginator = nil
     collectionPaginator = nil
@@ -1656,13 +1746,12 @@ actor SharedMediaFetcher {
   private static let initialLookaheadPageLimit = 3
 
   private func fetchUntil(targetType: String) async throws -> [MediaInfo] {
-    // 首屏只取第 1 页：打字期间不再连带拉第 2 页。电影和电视剧各从这一页切分一次，
-    // 之后由用户把焦点移到结果行（loadMore）再往后补。
+    // 电影和电视剧共享第一页；只有缺少的类别才继续向后查找。
     // 按“这一类切过首屏没有”判断，不看页码：另一类为了找内容可能已经往后翻了几页，
     // 这一类第一次来时缓冲里已经攒着那几页属于它的条目，直接交出去。
     var servedInitialPage = false
     if !initialPageServedTargets.contains(targetType) {
-      if apiPage == 0 { try await fetchNextApiPage() }
+      if apiPage == 0, hasMore { try await fetchNextApiPage() }
       initialPageServedTargets.insert(targetType)
       servedInitialPage = true
     }
@@ -1702,6 +1791,7 @@ actor SharedMediaFetcher {
       }
     }
 
+    try Task.checkCancellation()
     return extractAllFromBuffer(for: targetType)
   }
 
@@ -1732,14 +1822,13 @@ actor SharedMediaFetcher {
   }
 
   private func fetchNextApiPage() async throws {
+    try Task.checkCancellation()
     if let task = currentFetchTask {
       try await task.value
       return
     }
 
     let localPage = apiPage + 1
-    let isInitialFetch = (apiPage == 0)
-
     currentFetchTaskIdentity += 1
     let identity = currentFetchTaskIdentity
 
@@ -1752,30 +1841,14 @@ actor SharedMediaFetcher {
           self.currentFetchTask = nil
         }
       }
-      if isInitialFetch {
-        // 首屏只取第 1 页；第 2 页等用户把焦点移到结果行再补。
-        let page1Items = try await apiService.searchMedia(
-          query: query, page: 1, source: source)
-
-        self.appendAllItems(page1Items)
-
-        self.apiPage = 1
-        if page1Items.isEmpty {
-          self.hasMore = false
-        }
+      try Task.checkCancellation()
+      let newItems = try await apiService.searchMedia(query: query, page: localPage, source: source)
+      try Task.checkCancellation()
+      if newItems.isEmpty {
+        self.hasMore = false
       } else {
-        let newItems = try await apiService.searchMedia(
-          query: query,
-          page: localPage,
-          source: source
-        )
-
-        if newItems.isEmpty {
-          self.hasMore = false
-        } else {
-          self.appendAllItems(newItems)
-          self.apiPage = localPage
-        }
+        self.appendAllItems(newItems)
+        self.apiPage = localPage
       }
     }
 

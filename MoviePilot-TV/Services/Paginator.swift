@@ -57,6 +57,9 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// 一个布尔值，指示当前是否处于加载出错状态。
   @Published public private(set) var hasError: Bool = false
 
+  /// 取数器主动取消时，等待首屏的调用方仍可能有效，需要区分中断和成功的空页。
+  private(set) var lastLoadWasCancelled = false
+
   /// 记录最后一次发生的错误，用于向用户展示或日志排查。
   @Published public private(set) var lastError: Error?
   var loadFailureReason: String? { APIError.readFailureReason(lastError) }
@@ -238,7 +241,9 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
           if start < end {
             let urlsToWarm = items[start..<end].flatMap { provider($0) }
             if !urlsToWarm.isEmpty, let apiService, apiService.isValid {
+              let startGeneration = generation
               _ = await apiService.imageWarmer.warm(urlsToWarm)
+              guard generation == startGeneration, !Task.isCancelled else { return }
             }
             maxWarmedIndex = end - 1
           }
@@ -387,6 +392,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// 补上内容说明这一行已经恢复，错误态一并清掉，行尾不会同时出现“重试”。
   func adoptItems(_ newItems: [ItemType], hasMore: Bool) {
     guard !isRetired, !newItems.isEmpty else { return }
+    lastLoadWasCancelled = false
     consecutiveErrorCount = 0
     clearErrorState()
     let countBefore = items.count
@@ -472,10 +478,10 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
 
   /// 核心加载逻辑。如果可能，获取并处理下一页。
   private func loadNextPage(autoSettle: Bool = false) async {
-    guard hasMore, !isLoading else { return }
+    guard hasMore, !isLoading, !Task.isCancelled else { return }
 
     let currentGeneration = generation
-
+    lastLoadWasCancelled = false
     isLoading = true
     if page == 1 {
       isFirstLoading = true
@@ -553,10 +559,11 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
           hasMore = false
         }
       } catch {
-        if Task.isCancelled || error is CancellationError {
+        guard currentGeneration == generation, !Task.isCancelled else { return }
+        if error is CancellationError {
+          lastLoadWasCancelled = true
           return
         }
-        guard currentGeneration == generation, !Task.isCancelled else { return }
         Logger.error("Failed to load page \(page): \(error)")
         currentError = error
         consecutiveErrorCount += 1
@@ -629,6 +636,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     generation += 1
     pendingAutoRetryTask?.cancel()
     pendingAutoRetryTask = nil
+    lastLoadWasCancelled = false
     listIdentity = listIdentity.advanced()
     pendingRestartLoadTaskToken = nil
     inFlightLoadTask?.cancel()

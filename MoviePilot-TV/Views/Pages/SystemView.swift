@@ -28,9 +28,9 @@ struct SystemView: View {
   @StateObject private var logViewerViewModel: LogViewerViewModel
   @StateObject private var mediaSources: MediaSourceOptionsModel
   @ObservedObject private var apiService: APIService
-  @ObservedObject private var searchHistory = SearchHistoryStore.shared
+  @ObservedObject private var searchHistory: SearchHistoryStore
   /// 清空后 `revision` 递增，「清除搜索记录」那一行据此刷新。
-  @ObservedObject private var searchSuggestions = SearchSuggestionStore.shared
+  @ObservedObject private var searchSuggestions: SearchSuggestionStore
   private var memoryOptimization: MemoryOptimizationSettings
   @EnvironmentObject private var topShelfManager: TopShelfManager
   @State private var didLoadSystemInfo = false
@@ -65,6 +65,8 @@ struct SystemView: View {
     self.isSelected = isSelected
     _pendingPage = pendingPage
     self.apiService = apiService
+    searchHistory = apiService.accountData.store.searchHistory
+    searchSuggestions = apiService.accountData.store.searchSuggestions
     memoryOptimization = MemoryOptimizationSettings()
     _topShelfExplore = StateObject(wrappedValue: ExploreViewModel(apiService: apiService, sourcePolicy: .topShelf))
     _exploreContentSources = StateObject(wrappedValue: ExploreViewModel(apiService: apiService, sourcePolicy: .contentSettings))
@@ -93,10 +95,9 @@ struct SystemView: View {
   }
 
   private var searchHistorySummary: String {
-    let profileKey = apiService.profileKey
-    let count = searchHistory.terms(for: profileKey).count
+    let count = apiService.accountData.recentSearches.count
     if count > 0 { return "最近搜索 \(count) 条" }
-    return searchSuggestions.hasRecords(profileKey: profileKey) ? "有补全记录" : "无记录"
+    return apiService.accountData.hasSearchSuggestions ? "有补全记录" : "无记录"
   }
 
   /// 应用内播放需要读取媒体服务器配置，只有管理员可用。
@@ -653,13 +654,13 @@ struct SystemView: View {
         }
       }
 
-      // 聚合搜索（canSearchMedia）也能写入最近搜索与补全，入口不能只按资源搜索判。
-      if apiService.accessPolicy.canSearch || canConfigureRecommendations {
+      // 首页、订阅等浏览入口也会收集名字。清理本机记录仅需有当前账号分区。
+      if apiService.accountData.searchAccount != nil {
         section("搜索记录") {
           Button {
             Task {
               // 补全库可能没清干净（写盘失败或读不到原文件）：给用户一句可见的提示，别只留日志。
-              let cleared = await SearchRecordsCleanup.clear(profileKey: apiService.profileKey)
+              let cleared = await apiService.accountData.clearSearchRecords()
               if !cleared {
                 notificationManager.show(
                   message: "部分搜索记录未能清除，可以再点一次",

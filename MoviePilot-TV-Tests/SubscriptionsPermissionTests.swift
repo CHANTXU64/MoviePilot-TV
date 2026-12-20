@@ -36,6 +36,26 @@ final class SubscriptionsPermissionTests: XCTestCase {
     }
   }
 
+  func testSubscriptionOnlyAccountCanClearCollectedNames() async throws {
+    try await withSubscriptionPermissionService(
+      permissions: ["subscribe": true, "discovery": false, "search": false]
+    ) { service in
+      await SubscriptionPermissionURLProtocol.stub.includeSubscription()
+      let scope = service.accountData
+      await scope.store.searchSuggestions.prepare()
+      let revision = scope.store.searchSuggestions.revision
+      await SubscriptionsViewModel(apiService: service).loadData()
+      XCTAssertFalse(service.accessPolicy.canSearch)
+      XCTAssertFalse(service.accessPolicy.canRecommend)
+      XCTAssertNotNil(scope.searchAccount)
+      XCTAssertGreaterThan(scope.store.searchSuggestions.revision, revision, "首条补全应刷新设置页摘要")
+      XCTAssertEqual(scope.suggestions(for: "订阅片名"), ["订阅片名"])
+      let cleared = await scope.clearSearchRecords()
+      XCTAssertTrue(cleared)
+      XCTAssertFalse(scope.hasSearchSuggestions)
+    }
+  }
+
   func testSubscriptionsPageDoesNotRequestSubscribeWhenPermissionIsExplicitlyDenied()
     async throws
   {
@@ -87,6 +107,7 @@ final class SubscriptionsPermissionTests: XCTestCase {
       token_type: "bearer",
       super_user: FlexibleBool(false),
       permissions: permissions,
+      user_id: 13,
       user_name: "test",
       avatar: nil
     )
@@ -178,8 +199,14 @@ private struct SubscriptionPermissionServiceSnapshot {
 
 private actor SubscriptionPermissionURLProtocolStub {
   private var requests: [URLRequest] = []
+  private var hasSubscription = false
+
+  func includeSubscription() {
+    hasSubscription = true
+  }
 
   func reset() {
+    hasSubscription = false
     requests.removeAll()
   }
 
@@ -193,7 +220,10 @@ private actor SubscriptionPermissionURLProtocolStub {
       throw URLError(.badURL)
     }
 
-    let data = #"{"success":true,"data":[]}"#.data(using: .utf8)!
+    let body = hasSubscription
+      ? #"{"success":true,"data":[{"id":1,"name":"订阅片名","type":"电影","tmdbid":7}]}"#
+      : #"{"success":true,"data":[]}"#
+    let data = Data(body.utf8)
     let response = HTTPURLResponse(
       url: url,
       statusCode: 200,

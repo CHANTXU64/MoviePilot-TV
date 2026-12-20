@@ -166,6 +166,7 @@ final class SearchViewModelTests: XCTestCase {
 
     XCTAssertFalse(viewModel.isLoading)
     XCTAssertTrue(viewModel.hasSearched)
+    XCTAssertEqual(viewModel.unifiedQuery, "new", "结果换入后才更新显示的检索词")
     let bestResultTitles = viewModel.bestResults.compactMap { item -> String? in
       if case .media(let media) = item {
         return media.title
@@ -221,10 +222,12 @@ final class SearchViewModelTests: XCTestCase {
       await SearchViewModelURLProtocol.stub.waitForRequest(query: "new")
     }
 
-    XCTAssertFalse(
-      viewModel.bestResults.isEmpty,
-      "加载中保留上一轮最佳结果，等新的一轮就绪再整体换入。"
-    )
+    XCTAssertEqual(
+      viewModel.bestResults.compactMap { item -> String? in
+        if case .media(let media) = item { return media.title }
+        return nil
+      }, ["Old Result"], "加载中应保留上一轮最佳结果")
+    XCTAssertEqual(Self.mediaTitles(of: viewModel), ["Old Result"], "新搜索在途时不清空上一轮结果")
     XCTAssertEqual(viewModel.unifiedQuery, "old", "结果还没换入，显示词仍是上一轮")
     XCTAssertFalse(viewModel.unifiedHasSearched, "加载中不能把上一轮结果当成新查询的结果")
 
@@ -580,13 +583,49 @@ final class SearchViewModelTests: XCTestCase {
     XCTAssertEqual(model.unifiedErrorMessage, "部分分类搜索失败。请求过于频繁，请稍后再试")
     await stub.setSearchFailures([:])
     await stub.setPersonResults(#"[{"id":7,"name":"演员","source":"douban"}]"#, forQuery: "submitted")
+    let mediaBefore = await stub.requestCount(path: "/api/v1/media/search", type: "media")
+    let sharesBefore = await stub.requestCount(path: "/api/v1/subscribe/shares")
+    XCTAssertEqual(mediaBefore, 1)
+    XCTAssertEqual(sharesBefore, 1)
     await model.retryUnifiedSearch()
+    let mediaAfter = await stub.requestCount(path: "/api/v1/media/search", type: "media")
+    let sharesAfter = await stub.requestCount(path: "/api/v1/subscribe/shares")
+    XCTAssertEqual(mediaAfter, mediaBefore, "已成功返回空结果的分类不重查")
+    XCTAssertEqual(sharesAfter, sharesBefore, "核心分类重试不带上可选的分享请求")
     XCTAssertNil(model.unifiedErrorMessage)
     XCTAssertEqual(model.personPaginator?.items.first?.name, "演员")
     XCTAssertEqual(model.query, "submitted")
     let people = await stub.sourceValues(path: "/api/v1/media/search", type: "person")
-    // 首轮失败时没有可单独重试的分类，整轮重来，来源与词都沿用这一轮。
     XCTAssertEqual(people, ["douban", "douban"])
+  }
+
+  func testStaleRetryDoesNotSubmitEditedQueryOrSource() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://search-tests.local"
+    configureDiscoveryPermissionSession(service)
+    let stub = SearchViewModelURLProtocol.stub
+    await stub.reset()
+    await stub.setSearchFailures(["media": 503])
+    let model = SearchViewModel(apiService: service)
+    model.unifiedSearchDebounceNanoseconds = 5_000_000_000
+    model.query = "submitted"
+    model.mediaSearchSource = .bangumi
+    await model.autoSearch()
+    XCTAssertNotNil(model.unifiedErrorMessage)
+    let before = await stub.requestCount(path: "/api/v1/media/search")
+    model.mediaSearchSource = .douban
+    await model.retryUnifiedSearch()
+    model.query = "尚未提交"
+    await model.retryUnifiedSearch()
+    model.pauseAutoSearch()
+    let after = await stub.requestCount(path: "/api/v1/media/search")
+    XCTAssertEqual(after, before, "已失效的重试操作不能替用户提交新目标")
+    XCTAssertEqual(model.query, "尚未提交")
+    XCTAssertNil(model.unifiedErrorMessage)
   }
 
   func testUnifiedSearchFailureExcludesUnsupportedCategoriesAndRetryCannotReplaceNewSearch() async throws {
@@ -2755,6 +2794,22 @@ extension SearchViewModelTests {
       mediaRequestCountAfterSwitch, mediaRequestCountBefore,
       "聚合结果已经对得上搜索框时，切回聚合标签不该重搜")
     XCTAssertEqual(Self.mediaTitles(of: viewModel), unifiedTitlesBefore)
+
+    // 反方向：已经开始显示的字幕结果，不能被随后发起的聚合检索清掉或作废。
+    // 字幕会话是同步建立的，能稳定区分「聚合搜索顺手取消另外两种检索」这类实现。
+    viewModel.searchType = .subtitle
+    await viewModel.autoSearch()
+    let subtitleSession = viewModel.subtitleSearch
+    XCTAssertNotNil(subtitleSession, "字幕检索应先建立会话")
+
+    viewModel.searchType = .unified
+    viewModel.query = "another-query"
+    await viewModel.autoSearch()
+
+    XCTAssertTrue(
+      viewModel.subtitleSearch === subtitleSession,
+      "聚合检索不得取消或替换字幕检索会话")
+    XCTAssertTrue(viewModel.subtitleHasSearched, "聚合检索不得把字幕结果标成未搜过")
   }
 
   /// 聚合标签打字防抖：连打只发最后一次，中间输入不产生请求。
@@ -2791,6 +2846,7 @@ extension SearchViewModelTests {
     XCTAssertEqual(earlyAB.count, 0, "防抖窗口内的中间输入不发起检索")
     XCTAssertGreaterThan(finalABC.count, 0, "只有最后一次输入真的发起检索")
     XCTAssertEqual(viewModel.unifiedQuery, "abc")
+    XCTAssertFalse(Self.mediaTitles(of: viewModel).isEmpty, "最后一次输入必须真的把结果发布出来")
   }
 
   /// 拼音组词时搜索框的值混着拼音：组词期间不发请求，选完字才按上屏的词检索。
@@ -2989,9 +3045,9 @@ extension SearchViewModelTests {
     await SearchViewModelURLProtocol.stub.reset()
     service.baseURLForTesting = "http://search-tests.local"
     configureSuperUserSearchSession(service)
-    let profileKey = service.profileKey
-    SearchHistoryStore.shared.clear(profileKey: profileKey)
-    defer { SearchHistoryStore.shared.clear(profileKey: profileKey) }
+    let scope = service.accountData
+    await scope.clearSearchRecords()
+    defer { scope.store.searchHistory.clear(accountKey: scope.searchAccount?.key) }
 
     let viewModel = SearchViewModel(apiService: service)
     viewModel.unifiedSearchDebounceNanoseconds = 50_000_000
@@ -3000,14 +3056,14 @@ extension SearchViewModelTests {
     viewModel.query = "recent-unified"
     viewModel.noteUnifiedResultFocused()
     XCTAssertEqual(
-      SearchHistoryStore.shared.terms(for: profileKey), [], "结果还没出来时不记")
+      scope.recentSearches, [], "结果还没出来时不记")
 
     await viewModel.autoSearch()
     XCTAssertTrue(viewModel.unifiedResultsMatchQuery)
     viewModel.noteUnifiedResultFocused()
     viewModel.noteUnifiedResultFocused()
     XCTAssertEqual(
-      SearchHistoryStore.shared.terms(for: profileKey), ["recent-unified"],
+      scope.recentSearches, ["recent-unified"],
       "焦点移进结果后记下这个词，来回移动不重复记")
   }
 
@@ -3023,9 +3079,9 @@ extension SearchViewModelTests {
     await SearchViewModelURLProtocol.stub.reset()
     service.baseURLForTesting = "http://search-tests.local"
     configureSuperUserSearchSession(service)
-    let profileKey = service.profileKey
-    SearchHistoryStore.shared.clear(profileKey: profileKey)
-    defer { SearchHistoryStore.shared.clear(profileKey: profileKey) }
+    let scope = service.accountData
+    await scope.clearSearchRecords()
+    defer { scope.store.searchHistory.clear(accountKey: scope.searchAccount?.key) }
 
     let viewModel = SearchViewModel(apiService: service)
     viewModel.unifiedSearchDebounceNanoseconds = 50_000_000
@@ -3044,7 +3100,7 @@ extension SearchViewModelTests {
     // 此时聚焦到的是 A 的卡片。
     viewModel.noteUnifiedResultFocused()
     XCTAssertFalse(
-      SearchHistoryStore.shared.terms(for: profileKey).contains("empty-b"),
+      scope.recentSearches.contains("empty-b"),
       "没命中的词不能因为聚焦旧卡片被记进最近搜索")
   }
 
@@ -3308,6 +3364,204 @@ extension SearchViewModelTests {
     await gate.open()
     await searchTask.value
     XCTAssertFalse(viewModel.isUnifiedRefreshing)
+  }
+
+  private func makePagingService() -> SearchPagingService {
+    let service = APIService.isolatedTestingInstance {
+      APIService.testingManager(configuration: $0, type: SearchPagingService.self).current
+    } as! SearchPagingService
+    service.baseURLForTesting = "https://search-tests.local"
+    configureDiscoveryPermissionSession(service)
+    return service
+  }
+
+  func testRefillRecoversEmptyRowAfterLookaheadFailureWithoutRequest() async throws {
+    let service = makePagingService()
+    service.failFirstLookahead = true
+    let model = SearchViewModel(apiService: service)
+    model.mediaSearchSource = .bangumi
+    model.query = "partial"
+    await model.submitCurrentSearch()
+    let movie = try XCTUnwrap(model.moviePaginator)
+    let tv = try XCTUnwrap(model.tvPaginator)
+    XCTAssertEqual(movie.items.count, 1)
+    XCTAssertTrue(tv.hasError)
+    XCTAssertTrue(tv.hasMore)
+    await movie.loadMore(movie.items.first?.id)
+    let requests = service.pages
+    await model.refillExhaustedMediaRows()
+    XCTAssertEqual(service.pages, requests)
+    XCTAssertEqual(tv.items.map(\.title), ["第二页电视剧"])
+    XCTAssertFalse(tv.hasError)
+    XCTAssertNil(model.unifiedPartialFailureMessage)
+  }
+
+  func testCancelledRetryKeepsFailureAndCanRetryAgain() async throws {
+    let service = makePagingService()
+    let model = SearchViewModel(apiService: service)
+    model.mediaSearchSource = .bangumi
+    model.query = "retry"
+    service.failMedia = true
+    await model.submitCurrentSearch()
+    let failure = try XCTUnwrap(model.unifiedErrorMessage)
+    service.failMedia = false
+    service.cancelMedia = true
+    await model.retryUnifiedSearch()
+    XCTAssertEqual(model.unifiedErrorMessage, failure)
+    XCTAssertFalse(model.unifiedHasSearched)
+    XCTAssertNil(model.unifiedEmptyResultHint)
+    service.cancelMedia = false
+    await model.retryUnifiedSearch()
+    XCTAssertNil(model.unifiedErrorMessage)
+    XCTAssertEqual(model.moviePaginator?.items.first?.title, "首屏电影")
+  }
+
+  func testAPICancellationDoesNotCompleteTheQueryAndAllowsAutoSearchAgain() async throws {
+    let service = makePagingService()
+    service.cancelMedia = true
+    let model = SearchViewModel(apiService: service)
+    model.mediaSearchSource = .bangumi
+    model.unifiedSearchDebounceNanoseconds = 1_000_000
+    model.query = "cancel"
+    await model.submitCurrentSearch()
+    XCTAssertFalse(service.pages.isEmpty)
+    XCTAssertFalse(model.isUnifiedSearching)
+    XCTAssertFalse(model.unifiedHasSearched)
+    XCTAssertNil(model.unifiedErrorMessage)
+    XCTAssertNil(model.unifiedEmptyResultHint)
+    XCTAssertEqual(model.unifiedQuery, "")
+    service.cancelMedia = false
+    model.pauseAutoSearch()
+    model.resumeAutoSearch()
+    let deadline = Date().addingTimeInterval(2)
+    while !model.unifiedHasSearched, Date() < deadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertEqual(model.moviePaginator?.items.first?.title, "首屏电影")
+    XCTAssertTrue(model.unifiedResultsMatchQuery)
+  }
+
+  func testLeavingStopsInstalledNextPageAndPreservesCursorForReturn() async throws {
+    let service = makePagingService()
+    let model = SearchViewModel(apiService: service)
+    model.mediaSearchSource = .bangumi
+    model.query = "继续翻页"
+    await model.submitCurrentSearch()
+    let movie = try XCTUnwrap(model.moviePaginator)
+    XCTAssertEqual(service.pages, [1, 2])
+    let gate = SearchAsyncGate()
+    service.nextGate = gate
+    let loading = Task { await model.loadMore(movie, focusedID: movie.items.first?.id) }
+    let deadline = Date().addingTimeInterval(2)
+    while !service.pages.contains(3), Date() < deadline { try await Task.sleep(for: .milliseconds(5)) }
+    XCTAssertEqual(service.pages, [1, 2, 3])
+    model.pauseAutoSearch()
+    while !service.nextCancelled, Date() < deadline { try await Task.sleep(for: .milliseconds(5)) }
+    XCTAssertTrue(service.nextCancelled)
+    await gate.open()
+    await loading.value
+    XCTAssertFalse(movie.isLoading)
+    XCTAssertFalse(movie.isRetired)
+    XCTAssertTrue(movie.hasMore)
+    XCTAssertEqual(movie.items.map(\.title), ["首屏电影"])
+    await model.loadMore(movie, focusedID: movie.items.first?.id)
+    XCTAssertEqual(service.pages, [1, 2, 3])
+    model.resumeAutoSearch()
+    await model.loadMore(movie, focusedID: movie.items.first?.id)
+    XCTAssertTrue(movie === model.moviePaginator)
+    XCTAssertEqual(movie.items.count, 9)
+    XCTAssertEqual(service.pages, [1, 2, 3, 3])
+  }
+
+  func testLeavingAfterCoreRevealStopsShareAndOnlyRestartsShareOnReturn() async throws {
+    let service = makePagingService()
+    configureDiscoveryAndSubscribePermissionSession(service)
+    let gate = SearchAsyncGate()
+    service.shareGate = gate
+    let model = SearchViewModel(apiService: service)
+    model.subscriptionShareTimeoutNanoseconds = 50_000_000
+    model.mediaSearchSource = .bangumi
+    model.query = "慢分享"
+    await model.submitCurrentSearch()
+    let movie = try XCTUnwrap(model.moviePaginator)
+    let share = try XCTUnwrap(model.subscriptionSharePaginator)
+    XCTAssertTrue(share.isLoading)
+    model.pauseAutoSearch()
+    let deadline = Date().addingTimeInterval(2)
+    while !service.shareCancelled, Date() < deadline { try await Task.sleep(for: .milliseconds(5)) }
+    XCTAssertTrue(service.shareCancelled)
+    XCTAssertFalse(share.isLoading)
+    XCTAssertTrue(share.items.isEmpty)
+    await gate.open()
+    model.resumeAutoSearch()
+    while share.items.isEmpty, Date() < deadline { try await Task.sleep(for: .milliseconds(5)) }
+    XCTAssertEqual(share.items.first?.title, "Shared Old Pick")
+    XCTAssertEqual(service.sharePages, [1, 1])
+    XCTAssertEqual(service.pages, [1, 2])
+    XCTAssertTrue(movie === model.moviePaginator)
+    XCTAssertEqual(movie.items.count, 1)
+  }
+
+  func testRetryingCorePreservesShareTimeoutOrCancellationUntilShareRetry() async throws {
+    for timeout in [true, false] {
+      let service = makePagingService()
+      configureDiscoveryAndSubscribePermissionSession(service)
+      let gate = SearchAsyncGate()
+      if timeout { service.shareGate = gate } else { service.cancelShare = true }
+      service.failMedia = true
+      let model = SearchViewModel(apiService: service)
+      model.subscriptionShareEmptyResultTimeoutNanoseconds = 100_000_000
+      model.mediaSearchSource = .bangumi
+      model.query = "失败后重试"
+      await model.submitCurrentSearch()
+      XCTAssertNotNil(model.unifiedErrorMessage)
+      XCTAssertFalse(model.canRetryShare)
+      XCTAssertEqual(service.sharePages, [1])
+      service.failMedia = false
+      service.emptyMedia = true
+      let initialCount = service.pages.count
+      await model.retryUnifiedSearch()
+      XCTAssertGreaterThan(service.pages.count, initialCount)
+      XCTAssertNil(model.unifiedErrorMessage)
+      XCTAssertFalse(model.isUnifiedPending)
+      let hint = try XCTUnwrap(model.unifiedEmptyResultHint)
+      XCTAssertTrue(hint.contains(timeout ? "时限" : "中断"))
+      XCTAssertTrue(model.canRetryShare)
+      XCTAssertEqual(service.sharePages, [1])
+      let coreRequests = service.pages
+      service.cancelShare = false
+      await gate.open()
+      await model.retryUnifiedSearch()
+      XCTAssertEqual(service.pages, coreRequests)
+      XCTAssertEqual(service.sharePages, [1, 1])
+      XCTAssertEqual(model.subscriptionSharePaginator?.items.first?.title, "Shared Old Pick")
+      XCTAssertNil(model.unifiedEmptyResultHint)
+      XCTAssertFalse(model.canRetryShare)
+    }
+  }
+
+  func testPauseStopsAlreadyStartedAutoSearchAndResumesSameTarget() async throws {
+    let service = makePagingService()
+    let gate = SearchAsyncGate()
+    service.gate = gate
+    let model = SearchViewModel(apiService: service)
+    model.mediaSearchSource = .bangumi
+    model.unifiedSearchDebounceNanoseconds = 1_000_000
+    model.query = "pause"
+    let deadline = Date().addingTimeInterval(2)
+    while service.pages.isEmpty, Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertTrue(model.isUnifiedSearching)
+    model.pauseAutoSearch()
+    await gate.open()
+    while !service.firstPageReturned, Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertTrue(service.firstPageReturned)
+    XCTAssertEqual(service.pages, [1])
+    XCTAssertFalse(model.isUnifiedSearching)
+    XCTAssertFalse(model.unifiedHasSearched)
+    model.resumeAutoSearch()
+    while !model.unifiedHasSearched, Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertEqual(service.pages, [1, 1, 2])
+    XCTAssertEqual(model.tvPaginator?.items.first?.title, "第二页电视剧")
   }
 
   /// 分类出现在首屏有界扫描之外：翻过另一行之后要能把这一行补回来。
@@ -3683,23 +3937,23 @@ extension SearchViewModelTests {
     await SearchViewModelURLProtocol.stub.reset()
     service.baseURLForTesting = "http://search-tests.local"
     configureSuperUserSearchSession(service)
-    let profileKey = service.profileKey
-    SearchHistoryStore.shared.clear(profileKey: profileKey)
-    defer { SearchHistoryStore.shared.clear(profileKey: profileKey) }
+    let scope = service.accountData
+    await scope.clearSearchRecords()
+    defer { scope.store.searchHistory.clear(accountKey: scope.searchAccount?.key) }
 
     let viewModel = SearchViewModel(apiService: service)
     viewModel.searchType = .unified
     viewModel.query = "三体"
     await viewModel.autoSearch()
     viewModel.noteUnifiedResultFocused()
-    XCTAssertEqual(SearchHistoryStore.shared.terms(for: profileKey), ["三体"])
+    XCTAssertEqual(scope.recentSearches, ["三体"])
 
     // 设置页清空记录，然后同一个词重新搜一轮。
-    SearchHistoryStore.shared.clear(profileKey: profileKey)
-    await viewModel.retryUnifiedSearch()
+    await scope.clearSearchRecords()
+    await viewModel.submitCurrentSearch()
     viewModel.noteUnifiedResultFocused()
     XCTAssertEqual(
-      SearchHistoryStore.shared.terms(for: profileKey), ["三体"],
+      scope.recentSearches, ["三体"],
       "新的一轮检索要重新记一次，不能因为上一轮已经记过就被去重挡掉")
   }
 
@@ -3731,13 +3985,51 @@ extension SearchViewModelTests {
 
     viewModel.searchType = .subtitle
     viewModel.query = "typing-subtitle"
-    try await Task.sleep(nanoseconds: 300_000_000)
+    try await Task.sleep(nanoseconds: 900_000_000)
     let subtitleRequests = await SearchViewModelURLProtocol.stub.requestCount(
       path: "/api/v1/search/subtitle/title/stream")
     XCTAssertEqual(subtitleRequests, 0, "字幕检索不得随打字发起")
   }
 
   /// 改了站点不重搜：站点只影响下一次按下的检索。
+  func testManualSearchLabelsKeepSubmittedQueryAndSitesAcrossScopeChanges() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.10")
+    let model = SearchViewModel(apiService: service)
+    model.searchType = .subtitle
+    model.siteFilter.selectedSites = [3]
+    model.query = "甲片"
+    await model.submitCurrentSearch()
+    let subtitle = try XCTUnwrap(model.subtitleSearch)
+    XCTAssertNil(model.submittedSearchSummary)
+    model.searchType = .resource
+    model.query = "乙片"
+    model.siteFilter.selectedSites = [4]
+    await model.submitCurrentSearch()
+    let paged = try XCTUnwrap(model.pagedSearch)
+    XCTAssertNil(model.submittedSearchSummary)
+    model.searchType = .subtitle
+    XCTAssertTrue(model.subtitleSearch === subtitle)
+    XCTAssertEqual(model.submittedSearchSummary, "已提交「甲片」 · 站点 #3")
+    model.query = "甲片"
+    XCTAssertNotNil(model.submittedSearchSummary, "只改站点也要区分原查询")
+    model.siteFilter.selectedSites = [3]
+    XCTAssertNil(model.submittedSearchSummary)
+    model.searchType = .resource
+    XCTAssertTrue(model.pagedSearch === paged)
+    XCTAssertEqual(model.submittedSearchSummary, "已提交「乙片」 · 站点 #4")
+    model.cancelPagedSearch()
+    XCTAssertNil(model.submittedSearchSummary)
+    model.cancelSubtitleSearch()
+  }
+
   func testChangingSiteFilterDoesNotRestartResourceSearch() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
@@ -3770,6 +4062,10 @@ extension SearchViewModelTests {
     let requestsAfter = await SearchViewModelURLProtocol.stub.requestCount(
       path: "/api/v1/search/title/stream")
     XCTAssertEqual(requestsAfter, requestsBefore, "改站点不得自动重搜")
+    viewModel.query = "新草稿"
+    let submitted = try XCTUnwrap(viewModel.submittedSearchSummary)
+    XCTAssertTrue(submitted.contains("site-no-restart"))
+    XCTAssertFalse(submitted.contains("新草稿"))
   }
 
   /// 只有部分分类失败时，其余结果要保留，同时给一行可见说明。
@@ -4170,4 +4466,54 @@ private final class FallbackCancelledSearchService: APIService {
     throw CancellationError()
   }
 
+}
+
+@MainActor
+private final class SearchPagingService: APIService {
+  var pages = [Int]()
+  var cancelMedia = false
+  var failMedia = false
+  var failFirstLookahead = false
+  var gate: SearchAsyncGate?
+  var firstPageReturned = false
+  var nextGate: SearchAsyncGate?
+  var nextCancelled = false
+  var emptyMedia = false
+  var sharePages = [Int]()
+  var shareGate: SearchAsyncGate?
+  var shareCancelled = false
+  var cancelShare = false
+
+  override func searchSubscriptionShares(query: String, page: Int) async throws -> [SubscribeShare] {
+    sharePages.append(page)
+    if cancelShare { throw CancellationError() }
+    await shareGate?.wait()
+    if Task.isCancelled { shareCancelled = true }
+    return try JSONDecoder().decode([SubscribeShare].self, from: Data(shareRowsJSON().utf8))
+  }
+
+  override func searchMedia(query: String, page: Int, source: MediaSearchSource?) async throws -> [MediaInfo] {
+    pages.append(page)
+    if cancelMedia { throw CancellationError() }
+    if failMedia { throw URLError(.timedOut) }
+    if emptyMedia { return [] }
+    if page == 3, let nextGate {
+      await nextGate.wait()
+      if Task.isCancelled { nextCancelled = true }
+      return (0..<8).map { MediaInfo(tmdb_id: 200 + $0, title: "续页\($0)", type: "电影") }
+    }
+    if page == 1 {
+      await gate?.wait()
+      firstPageReturned = true
+      return [MediaInfo(tmdb_id: 101, title: "首屏电影", type: "电影")]
+    }
+    if page == 2 {
+      if failFirstLookahead {
+        failFirstLookahead = false
+        throw URLError(.timedOut)
+      }
+      return [MediaInfo(tmdb_id: 102, title: "第二页电视剧", type: "电视剧")]
+    }
+    return []
+  }
 }

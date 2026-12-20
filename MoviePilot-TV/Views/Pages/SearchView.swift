@@ -7,8 +7,8 @@ struct SearchView: View {
   @ObservedObject private var apiService: APIService
   @StateObject private var navigationCoordinator: ImageNavigationCoordinator
   @StateObject private var trending: SearchTrendingModel
-  @ObservedObject private var searchHistory = SearchHistoryStore.shared
-  @ObservedObject private var suggestionStore = SearchSuggestionStore.shared
+  @ObservedObject private var searchHistory: SearchHistoryStore
+  @ObservedObject private var suggestionStore: SearchSuggestionStore
   @State private var subscriptionHandler: SubscriptionHandler
   /// 组词检测的接线是否已确认过一次，见 `.onReceive` 里那行日志。
   @State private var didLogCompositionWiring = false
@@ -18,6 +18,8 @@ struct SearchView: View {
 
   init(apiService: APIService, isSelected: Bool = true) {
     self.apiService = apiService
+    searchHistory = apiService.accountData.store.searchHistory
+    suggestionStore = apiService.accountData.store.searchSuggestions
     _viewModel = StateObject(wrappedValue: SearchViewModel(apiService: apiService))
     _navigationCoordinator = StateObject(wrappedValue: ImageNavigationCoordinator(apiService: apiService))
     _trending = StateObject(wrappedValue: SearchTrendingModel(apiService: apiService))
@@ -57,7 +59,7 @@ struct SearchView: View {
 
   private var trendingTaskKey: TrendingTaskKey {
     TrendingTaskKey(
-      request: trendingRequest,
+      request: trending.requestToLoad(trendingRequest),
       showsTrending: viewModel.searchType == .unified && viewModel.normalizedQuery.isEmpty,
       isForeground: isSelected && scenePhase == .active
     )
@@ -103,10 +105,9 @@ struct SearchView: View {
       .onSubmit(of: .search) {
         Task { await viewModel.submitCurrentSearch() }
       }
-      .task(id: trendingTaskKey) {
+      .task(id: trendingTaskKey) { [key = trendingTaskKey] in
         // 后台时不取：用户身份请求失败会拉起认证恢复，错误却得投到一个看不见的页面上。
-        guard trendingTaskKey.showsTrending, trendingTaskKey.isForeground,
-          let request = trendingTaskKey.request
+        guard key.showsTrending, key.isForeground, let request = key.request
         else { return }
         await trending.load(request)
       }
@@ -127,7 +128,7 @@ struct SearchView: View {
       }
       .task {
         // 补全库在后台读盘，读完再按当前搜索框算一次候选。
-        await SearchSuggestionStore.shared.prepare()
+        await suggestionStore.prepare()
         viewModel.refreshSuggestions()
       }
     }
@@ -168,6 +169,7 @@ struct SearchView: View {
       }
     }
     // 设置页清空搜索记录后，正在显示的补全候选要立刻撤下。
+    .onChange(of: apiService.accountData.searchAccount) { _, _ in viewModel.refreshSuggestions() }
     .onChange(of: suggestionStore.revision) { _, _ in viewModel.refreshSuggestions() }
 
     // 系统搜索框组词（拼音还没选字）时有标记文字；SwiftUI 的绑定值分不出来，只能从输入框本身读。
@@ -205,6 +207,18 @@ struct SearchView: View {
   /// 「搜索资源／搜索字幕」与站点筛选。改了站点不重搜，按下按钮才生效。
   /// 焦点区占满整行：从下面任意位置上移都能落到这一行。
   private var actionRow: some View {
+    VStack(spacing: 10) {
+      searchControls
+      if let summary = viewModel.submittedSearchSummary {
+        Text(summary)
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+  }
+
+  private var searchControls: some View {
     HStack(spacing: 44) {
       Button {
         Task { await viewModel.submitCurrentSearch() }
@@ -399,10 +413,10 @@ struct SearchView: View {
   private var trendingRetryButton: some View {
     Button("重试") {
       guard let request = trendingRequest else { return }
-      Task { await trending.reload(request) }
+      trending.requestRetry(request)
     }
     // 换账号或货架失效时没有可重取的目标，别留一个按了没反应的按钮。
-    .disabled(trendingRequest == nil)
+    .disabled(trendingRequest == nil || trending.isLoading)
   }
 
   // MARK: - 最近搜索
@@ -410,7 +424,7 @@ struct SearchView: View {
   /// 资源与字幕标签还没搜过时显示最近搜索；点一条直接按当前标签检索。
   @ViewBuilder
   private var recentSearches: some View {
-    let terms = searchHistory.terms(for: apiService.profileKey)
+    let terms = apiService.accountData.recentSearches
     if terms.isEmpty {
       searchPlaceholder
     } else {
@@ -531,19 +545,9 @@ struct UnifiedSearchResult: View {
         isUpdating: isUpdating,
         onLoadMore: { focusedId in
           viewModel.noteUnifiedResultFocused()
-          Task {
-            await paginator?.loadMore(focusedId)
-            // 翻过一页之后，另一类可能刚在共享缓冲里拿到第一批：给它一次补上的机会。
-            await viewModel.refillExhaustedMediaRows()
-          }
+          Task { await viewModel.loadMore(paginator, focusedID: focusedId) }
         },
-        onRetry: {
-          Task {
-            await paginator?.startRetryAfterError().value
-            // 重试拉回的新页也可能带着另一类的第一批：同样给它一次补上的机会。
-            await viewModel.refillExhaustedMediaRows()
-          }
-        },
+        onRetry: { Task { await viewModel.retryRow(paginator) } },
         onShareTapped: onShareTapped
       )
       .scrollRow(rowId, focusedRow: $focusedRow, centerMarkerHeight: centerMarkerHeight)
@@ -573,9 +577,15 @@ struct UnifiedSearchResult: View {
         .font(.caption)
         .foregroundColor(.orange)
       } else if let hint = viewModel.unifiedEmptyResultHint {
-        Text(hint)
-          .font(.callout)
-          .foregroundColor(.secondary)
+        HStack(spacing: 12) {
+          Text(hint)
+            .font(.callout)
+            .foregroundColor(.secondary)
+          if viewModel.canRetryShare {
+            Button("重试分享") { Task { await viewModel.retryUnifiedSearch() } }
+              .controlSize(.small)
+          }
+        }
       } else if let partialFailure = viewModel.unifiedPartialFailureMessage {
         Text(partialFailure)
           .font(.caption)
@@ -732,7 +742,8 @@ struct UnifiedSearchResult: View {
       )
 
       // 人物结果行
-      let personResults = viewModel.personPaginator?.items ?? []
+      let personPaginator = viewModel.personPaginator
+      let personResults = personPaginator?.items ?? []
       if !personResults.isEmpty {
         PersonResultRow(
           title: "演职人员",
@@ -743,9 +754,9 @@ struct UnifiedSearchResult: View {
           isUpdating: showsUpdating && firstRow == "persons",
           onLoadMore: { focusedId in
             viewModel.noteUnifiedResultFocused()
-            Task { await viewModel.personPaginator?.loadMore(focusedId) }
+            Task { await viewModel.loadMore(personPaginator, focusedID: focusedId) }
           },
-          onRetry: { viewModel.personPaginator?.startRetryAfterError() }
+          onRetry: { Task { await viewModel.retryRow(personPaginator) } }
         )
         .scrollRow("persons", focusedRow: $focusedRow, centerMarkerHeight: centerMarkerHeight)
       }

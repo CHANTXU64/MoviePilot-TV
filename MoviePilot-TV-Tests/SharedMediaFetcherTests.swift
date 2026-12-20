@@ -174,6 +174,18 @@ final class SharedMediaFetcherTests: XCTestCase {
     APIService.removeURLProtocolForTesting(SharedMediaFetcherURLProtocol.self)
   }
 
+  func testEmptyFirstPageIsSharedEvenWhenCategoriesStartSequentially() async throws {
+    let service = APIService.isolatedTestingInstance()
+    configureSharedFetcherSession(service)
+    let fetcher = SharedMediaFetcher(query: "空结果", source: nil, apiService: service)
+    let movies = try await fetcher.fetchMovies()
+    let tv = try await fetcher.fetchTVShows()
+    let requests = await SharedFetcherURLProtocolStub.shared.requestCount(page: 1)
+    XCTAssertTrue(movies.isEmpty)
+    XCTAssertTrue(tv.isEmpty)
+    XCTAssertEqual(requests, 1)
+  }
+
   func testSharedTaskRetiresBeforeWaitersRecoverSoNextPageIsFetched() async throws {
     let service = APIService.isolatedTestingInstance()
     configureSharedFetcherSession(service)

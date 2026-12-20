@@ -17,7 +17,6 @@ class CollectionDetailViewModel: ObservableObject {
     self.apiService = apiService
     var seenKeys = Set<String>()
 
-    let session = apiService.sessionSnapshot()
     self.paginator = Paginator<MediaInfo>(
       apiService: apiService,
       threshold: 12,
@@ -41,17 +40,13 @@ class CollectionDetailViewModel: ObservableObject {
       onReset: { @MainActor in
         seenKeys.removeAll()  // 重置时清空 seenKeys
       },
-      onPageLoaded: { @MainActor [apiService, session] items in
-        // 迟到的页可能属于上一个会话：换了账号就别再写进当前账号的补全库。
-        guard apiService.isSessionUnchanged(from: session),
-          let profileKey = apiService.profileKey
-        else { return }
-        SearchSuggestionStore.shared.recordMedia(items, using: apiService, profileKey: profileKey)
+      onPageLoaded: { @MainActor [apiService] items in
+        apiService.accountData.collectSearchMedia(items)
       }
     )
     // 预备好的第一页不经过取页回调，单独交给搜索补全。
     if let preparedItems {
-      SearchSuggestionStore.shared.recordMedia(preparedItems, using: apiService)
+      apiService.accountData.collectSearchMedia(preparedItems)
     }
     // 网格在错误终态后由分页器按冷却补一次恢复检查。
     self.paginator.scheduledAutoRetryEnabled = true

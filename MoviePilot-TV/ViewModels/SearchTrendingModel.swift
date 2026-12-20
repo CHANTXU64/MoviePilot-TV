@@ -29,7 +29,8 @@ final class SearchTrendingModel: ObservableObject {
   private let fetchRecommend: @MainActor (String) async throws -> [MediaInfo]
   private let fetchSubscriptionShares: @MainActor (String) async throws -> [MediaInfo]
   private let runs: SearchRunGate
-  private var loadedRequest: Request?
+  @Published private var loadedRequest: Request?
+  private var displayedRequest: Request?
 
   init(
     apiService: APIService,
@@ -50,14 +51,19 @@ final class SearchTrendingModel: ObservableObject {
     self.runs = SearchRunGate(apiService: apiService, permission: .discovery)
   }
 
-  /// 同一目标只取一次；失败后由用户按「重试」走 `reload`。
-  func load(_ request: Request) async {
-    guard loadedRequest != request else { return }
-    await fetch(request)
+  /// 首次加载和手动重试都由搜索页同一个可取消的可见性任务执行。
+  func requestToLoad(_ request: Request?) -> Request? {
+    request == loadedRequest ? nil : request
   }
 
-  func reload(_ request: Request) async {
-    await fetch(request)
+  func requestRetry(_ request: Request) {
+    guard loadedRequest == request, errorMessage != nil, !isLoading else { return }
+    loadedRequest = nil
+  }
+
+  func load(_ request: Request) async {
+    guard !Task.isCancelled, requestToLoad(request) != nil else { return }
+    await reload(request)
   }
 
   /// 这一档能不能取：以 `AccessPolicy.canPublish` 为准（分享档看订阅分享、探索档看探索、
@@ -71,7 +77,7 @@ final class SearchTrendingModel: ObservableObject {
     return apiService.accessPolicy.canPublish(selection)
   }
 
-  private func fetch(_ request: Request) async {
+  func reload(_ request: Request) async {
     guard canPublish(request) else {
       // 权限变化可能让此前在途的运行仍被当成 current，这里一并作废。
       // 屏幕已经空掉，已加载身份也要清掉：切回有权限的那一档必须能重新拉，
@@ -81,17 +87,16 @@ final class SearchTrendingModel: ObservableObject {
       errorMessage = nil
       isLoading = false
       loadedRequest = nil
+      displayedRequest = nil
       return
     }
 
-    // 换货架就是换了一份内容：先把上一档清掉，别让旧海报冒充新档，也别让加载指示看不见。
-    // 同一档重试时不清，失败时再按 `loadedRequest` 决定要不要保留。
-    if loadedRequest != request {
+    // 同一档重试保留已有卡片，切换货架时撤下不匹配的内容。
+    if displayedRequest != request {
       items = []
-      // 数据没了，已加载身份也一起作废：切回上一档要能重新拉，不能被 `load` 的去重挡住。
-      loadedRequest = nil
+      displayedRequest = nil
     }
-
+    loadedRequest = nil
     let run = runs.begin()
     isLoading = true
     errorMessage = nil
@@ -110,11 +115,13 @@ final class SearchTrendingModel: ObservableObject {
       guard runs.isCurrent(run), canPublish(request),
         request.profileKey == apiService.profileKey
       else { return }
-      items = fetched
+      // 分享转成普通媒体后，同一影片的多个分享会共用卡片身份。
+      var seen = Set<String>()
+      items = MediaInfo.deduplicate(fetched, existingKeys: &seen)
+      displayedRequest = request
       loadedRequest = request
       // 热门行和推荐页一样是浏览到的卡片，名字收进补全库。
-      SearchSuggestionStore.shared.recordMedia(
-        fetched, using: apiService, profileKey: request.profileKey)
+      apiService.accountData.collectSearchMedia(items)
     } catch is CancellationError {
       // 认证恢复或候选登录会取消在途请求并抛这个；外层 `Task.isCancelled` 仍为 false，
       // 当失败处理会平白弹一条错误，还会把这一档锁成已加载失败的终态。
@@ -124,9 +131,6 @@ final class SearchTrendingModel: ObservableObject {
         request.profileKey == apiService.profileKey
       else { return }
       Logger.error("[SearchTrending] 热门内容加载失败: \(error)")
-      // 只有同一档重试失败才保留已经显示的那一排；换了货架还留着上一档的卡片，
-      // 就变成把别的档的内容当成本档的了。
-      if loadedRequest != request { items = [] }
       errorMessage = APIError.readFailureText(error, fallback: "热门内容加载失败。")
       loadedRequest = request
     }

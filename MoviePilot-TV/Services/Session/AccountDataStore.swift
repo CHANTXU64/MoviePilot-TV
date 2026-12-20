@@ -91,7 +91,15 @@ final class AccountDataStore {
   let defaults: UserDefaults
   private let shelfStore: TopShelfSharedStore?
 
-  init(defaults: UserDefaults = .standard, shelfStore: TopShelfSharedStore? = nil) {
+  let searchHistory: SearchHistoryStore
+  let searchSuggestions: SearchSuggestionStore
+
+  init(
+    defaults: UserDefaults = .standard, shelfStore: TopShelfSharedStore? = nil,
+    searchSuggestionURL: URL? = nil
+  ) {
+    searchHistory = SearchHistoryStore(defaults: defaults)
+    searchSuggestions = SearchSuggestionStore(storageURL: searchSuggestionURL, deletionDefaults: defaults)
     self.defaults = defaults
     self.shelfStore = shelfStore
   }
@@ -160,14 +168,14 @@ final class AccountDataStore {
     return TrialPartitionPreparation(upgradedFromLegacy: upgradedFromLegacy, migrationCompleted: true)
   }
 
-  /// 按账号归属清理本机数据（试看分区、已绑定迁移来源、未完成迁出回滚与主屏账号数据）。
+  /// 按账号归属清理试看、主屏和搜索记录，包括已绑定迁移来源与未完成迁出回滚。
   /// `afterTrialCleared` 在试看清理成功后、主屏清理前同步会话状态与重载试看，避免后续主屏清理抛错时留下过期的内存试看状态。
   /// 仍按 `profileKey` 分区的偏好不在此清除，避免误删同编号的其他 owner，留到阶段 6 迁入归属分区后补齐。
   func clearAccount(
     _ account: AccountIdentity,
     ownership: AccountOwnership,
     afterTrialCleared: (AccountOwnership, _ affectsAccount: (AccountIdentity?) -> Bool) -> Void
-  ) throws {
+  ) async throws {
     var updatedOwnership = ownership
     let affected = try EpisodeTrialStorage.clear(account, ownership: &updatedOwnership, defaults: defaults)
     afterTrialCleared(updatedOwnership) { current in
@@ -175,6 +183,7 @@ final class AccountDataStore {
       return affected.contains(current.trialKey)
     }
     try shelfStore?.clearAccount(account.shelfKey)
+    guard await clearSearchRecords(for: account).value else { throw CocoaError(.fileWriteUnknown) }
   }
 }
 
@@ -234,6 +243,50 @@ final class AccountDataScope {
 
   var hasPreferenceAccount: Bool {
     preferencePartitionID != nil
+  }
+
+  // MARK: - 搜索记录
+
+  /// 首次核实前没有可读分区。换票待核对仍可读取上次确认的分区，记录用户意图。
+  var searchAccount: AccountIdentity? {
+    guard let service = validService, service.session.token != nil else { return nil }
+    return service.session.account
+  }
+
+  var recentSearches: [String] {
+    store.searchHistory.terms(for: searchAccount?.key)
+  }
+
+  func recordSearch(_ term: String) {
+    store.searchHistory.record(term, accountKey: searchAccount?.key)
+  }
+
+  func suggestions(for query: String) -> [String] {
+    store.searchSuggestions.suggestions(for: query, accountKey: searchAccount?.key)
+  }
+
+  var hasSearchSuggestions: Bool {
+    store.searchSuggestions.hasRecords(accountKey: searchAccount?.key)
+  }
+
+  func collectSearchNames(_ names: [String]) {
+    guard let service = validService, allowsPreferenceWrite(.maintenance, service: service),
+      let account = service.session.account else { return }
+    store.searchSuggestions.record(names, accountKey: account.key)
+  }
+
+  func collectSearchMedia(_ media: [MediaInfo]) {
+    collectSearchNames(media.compactMap(\.cleanedTitle))
+  }
+
+  func collectSearchPersons(_ persons: [Person]) {
+    collectSearchNames(persons.compactMap(\.name))
+  }
+
+  @discardableResult
+  func clearSearchRecords() async -> Bool {
+    guard let account = searchAccount else { return false }
+    return await store.clearSearchRecords(for: account).value
   }
 
   // MARK: - 账号偏好（当前按 profileKey 分区）

@@ -4,17 +4,14 @@ import Foundation
 /// 搜索补全库：只存名字字符串，即媒体的中文显示名（`cleanedTitle`）和人名。
 ///
 /// 不存原名、编号和类型：补全只需要「能补出这个名字」，选中后填进搜索框即可。
-/// 按 `profileKey` 分开存；`profileKey` 为 nil 时不记录也不显示。
+/// 按 AccountIdentity.key 分区；不认领仅按地址和用户编号保存的旧记录。
 /// 名字不分大小写去重，每条记录最近一次出现时间，用于排序和淘汰。
 @MainActor
 final class SearchSuggestionStore: ObservableObject {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
-  static let shared = SearchSuggestionStore()
-
-  /// 清空或后台读盘完成时递增；已打开的搜索页据此把正在显示的补全候选立即撤下、
-  /// 设置页据此重算记录摘要。收集本身不递增，浏览页面不该让搜索页反复重算。
+  /// 读盘、清空或首次收集名字时通知搜索和设置页。后续浏览不反复触发重算。
   @Published private(set) var revision = 0
 
   /// 单账号上限。满了淘汰最久没出现的；不按时间过期，几周前看到的也要能补出来。
@@ -28,7 +25,11 @@ final class SearchSuggestionStore: ObservableObject {
     var lastSeen: Date
   }
 
-  private var byProfile: [String: SearchSuggestionBucket] = [:]
+  private var byAccount: [String: SearchSuggestionBucket] = [:]
+  /// 登出后即使写盘中断，也不能再读取该账号上一次登录留下的名字。
+  private static let pendingDeletionKey = "MP_SEARCH_PENDING_LOGOUT_DELETIONS"
+  private let deletionDefaults: UserDefaults?
+  private var pendingDeletions: Set<String>
   private var loaded = false
   /// 盘上有文件但读不出来。这时既不能当成空库，也不能拿新库覆盖原文件。
   private var loadFailed = false
@@ -48,10 +49,13 @@ final class SearchSuggestionStore: ObservableObject {
   /// 避免碰到真实账号的记录，也不用等 4 秒。
   init(
     storageURL: URL? = SearchSuggestionStore.defaultStorageURL,
+    deletionDefaults: UserDefaults? = nil,
     flushDelayNanoseconds: UInt64 = 4_000_000_000,
     writeDelayNanoseconds: UInt64 = 0
   ) {
     self.storageURL = storageURL
+    self.deletionDefaults = storageURL == nil ? nil : deletionDefaults
+    pendingDeletions = Set(self.deletionDefaults?.stringArray(forKey: Self.pendingDeletionKey) ?? [])
     self.flushDelayNanoseconds = flushDelayNanoseconds
     self.writeDelayNanoseconds = writeDelayNanoseconds
   }
@@ -60,6 +64,14 @@ final class SearchSuggestionStore: ObservableObject {
 
   /// 首次使用前把盘上的记录读进内存；反复调用只读一次。
   func prepare() async {
+    await loadIfNeeded()
+    guard loaded else { return }
+    for key in pendingDeletions {
+      await clear(accountKey: key, logoutOnly: true)
+    }
+  }
+
+  private func loadIfNeeded() async {
     guard !loaded else { return }
     if let loadingTask {
       finishLoading(await loadingTask.value)
@@ -91,14 +103,14 @@ final class SearchSuggestionStore: ObservableObject {
     }
     loadFailed = false
     let hasPendingNames = !pendingNames.isEmpty
-    for (profileKey, names) in pendingNames {
-      var bucket = merged[profileKey] ?? [:]
+    for (accountKey, names) in pendingNames {
+      var bucket = merged[accountKey] ?? [:]
       _ = merge(names, into: &bucket, at: Date())
       trimIfNeeded(&bucket)
-      merged[profileKey] = bucket
+      merged[accountKey] = bucket
     }
     pendingNames = [:]
-    byProfile = merged
+    byAccount = merged
     loaded = true
     // 读盘是后台完成的：设置页可能早就显示过「无记录」，这里要让它重算一次。
     revision &+= 1
@@ -111,11 +123,12 @@ final class SearchSuggestionStore: ObservableObject {
   /// 按搜索词给出补全候选：开头匹配排在包含匹配前面，同一档内按最近一次出现时间从新到旧。
   func suggestions(
     for query: String,
-    profileKey: String?,
+    accountKey: String?,
     limit: Int = SearchSuggestionStore.suggestionLimit
   ) -> [String] {
     let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    guard !normalizedQuery.isEmpty, let profileKey, let bucket = byProfile[profileKey] else {
+    guard !normalizedQuery.isEmpty, let accountKey,
+      !pendingDeletions.contains(accountKey), let bucket = byAccount[accountKey] else {
       return []
     }
     var prefixMatches: [Record] = []
@@ -140,28 +153,27 @@ final class SearchSuggestionStore: ObservableObject {
   }
 
   /// 这个账号有没有补全记录（含还没读盘时先收下的名字）。设置页据此决定是否显示「无记录」。
-  func hasRecords(profileKey: String?) -> Bool {
-    guard let profileKey else { return false }
-    return !(byProfile[profileKey]?.isEmpty ?? true) || !(pendingNames[profileKey]?.isEmpty ?? true)
+  func hasRecords(accountKey: String?) -> Bool {
+    guard let accountKey, !pendingDeletions.contains(accountKey) else { return false }
+    return !(byAccount[accountKey]?.isEmpty ?? true) || !(pendingNames[accountKey]?.isEmpty ?? true)
   }
 
   /// 只给测试用：还没读盘时先收下的名字条数。
-  func pendingNameCount(profileKey: String) -> Int {
-    pendingNames[profileKey]?.count ?? 0
+  func pendingNameCount(accountKey: String) -> Int {
+    pendingNames[accountKey]?.count ?? 0
   }
 
   // MARK: - 记录
 
-  /// 写入的最终落点，**不判断会话**：生产代码请走下面的 `using:` 入口。
-  /// 直接入口只留给已自行确认过写入资格的调用方和测试。
-  func record(_ names: [String], profileKey: String?) {
-    guard let profileKey else { return }
+  /// 由 AccountDataScope 核实当前实例和自动收集资格。
+  func record(_ names: [String], accountKey: String?) {
+    guard let accountKey, !pendingDeletions.contains(accountKey) else { return }
     let cleaned = names.compactMap(Self.normalizedName)
     guard !cleaned.isEmpty else { return }
 
     guard loaded else {
       // 待处理也走去重与容量上限：读盘一直失败时不能无限堆积，也不能每批都重试读坏文件。
-      var pending = pendingNames[profileKey] ?? []
+      var pending = pendingNames[accountKey] ?? []
       var seen = Set(pending.map { $0.lowercased() })
       for name in cleaned where seen.insert(name.lowercased()).inserted {
         pending.append(name)
@@ -169,46 +181,36 @@ final class SearchSuggestionStore: ObservableObject {
       if pending.count > Self.maximumCount {
         pending = Array(pending.suffix(Self.maximumCount))
       }
-      pendingNames[profileKey] = pending
+      pendingNames[accountKey] = pending
       // 没进过搜索页也可能在浏览推荐/探索/详情时收集到名字；这里补一次读盘，
       // 读完后 `finishLoading` 会并入 pending 并排写盘，否则这批名字重启就丢。
       // 已经确认读失败的话不再自动重试，等页面主动 `prepare()`。
       if loadingTask == nil, !loadFailed { Task { await self.prepare() } }
       return
     }
-    var bucket = byProfile[profileKey] ?? [:]
+    var bucket = byAccount[accountKey] ?? [:]
+    let wasEmpty = bucket.isEmpty
     guard merge(cleaned, into: &bucket, at: Date()) else { return }
     trimIfNeeded(&bucket)
-    byProfile[profileKey] = bucket
+    byAccount[accountKey] = bucket
+    if wasEmpty { revision &+= 1 }
     scheduleFlush()
   }
 
-  // MARK: - 自动收集（浏览页面）
-
-  /// 浏览页面读到什么就收什么，属于自动维护性写入：待核对或首次未核实时只读不写。
-  ///
-  /// 本库会在超过上限时淘汰最久没出现的条目并覆写磁盘，这部分数据归原账号所有，
-  /// 待核对期间不得自动淘汰或覆写；收口在这里，调用点不再各自判断会话状态。
-  /// `invalidate()` 只改有效性、不清 `session`，所以失效检查也要并进来，
-  /// 否则显式传冻结 `profileKey` 的调用方会绕过实例失效。
-  /// 可注入，回归用它构造「会话不允许维护账号」的场景，不必伪造整个会话。
-  var canCollectAutomatically: (APIService) -> Bool = {
-    $0.isValid && $0.session.canMaintainAccount
+  /// 登出要先同步登记再切走会话。清理完成前隐藏旧记录，也暂停该分区的新收集。
+  func markForLogoutDeletion(accountKey: String) {
+    guard pendingDeletions.insert(accountKey).inserted else { return }
+    deletionDefaults?.set(pendingDeletions.sorted(), forKey: Self.pendingDeletionKey)
+    revision &+= 1
   }
 
-  /// `profileKey` 由调用方在请求发起时冻结：回调里现读会把旧账号页面读到的名字写进新账号；
-  /// 省略即按当前账号收。
-  func record(_ names: [String], using apiService: APIService, profileKey: String? = nil) {
-    guard canCollectAutomatically(apiService) else { return }
-    record(names, profileKey: profileKey ?? apiService.profileKey)
-  }
-
-  func recordMedia(_ items: [MediaInfo], using apiService: APIService, profileKey: String? = nil) {
-    record(items.compactMap(\.cleanedTitle), using: apiService, profileKey: profileKey)
-  }
-
-  func recordPersons(_ items: [Person], using apiService: APIService, profileKey: String? = nil) {
-    record(items.compactMap(\.name), using: apiService, profileKey: profileKey)
+  private func finishLogoutDeletion(accountKey: String) {
+    guard pendingDeletions.remove(accountKey) != nil else { return }
+    if pendingDeletions.isEmpty {
+      deletionDefaults?.removeObject(forKey: Self.pendingDeletionKey)
+    } else {
+      deletionDefaults?.set(pendingDeletions.sorted(), forKey: Self.pendingDeletionKey)
+    }
   }
 
   /// 清空必须先把盘上的记录读进来：否则本次启动没读过盘时会漏删，
@@ -222,9 +224,9 @@ final class SearchSuggestionStore: ObservableObject {
   /// 后写的那个会把先删掉的账号整份带回来（内存和盘上各剩一个账号）。
   /// - Returns: 是否已经确认落盘；没有配置存储路径也算成功。
   @discardableResult
-  func clear(profileKey: String?) async -> Bool {
-    guard let profileKey else { return false }
-    await prepare()
+  func clear(accountKey: String?, logoutOnly: Bool = false) async -> Bool {
+    guard let accountKey else { return false }
+    await loadIfNeeded()
     guard !loadFailed else {
       // 盘上原来有什么都读不出来，就无从确认“已经清干净了”，更不能拿内存覆盖原文件。
       Logger.error("[SearchSuggestions] 读不到盘上已有的记录，清除未完成")
@@ -239,12 +241,18 @@ final class SearchSuggestionStore: ObservableObject {
       // 轮到这一次时再取快照，而不是排队前就取好。
       await previous?.value
       guard let self else { return }
-      guard self.byProfile[profileKey] != nil || self.pendingNames[profileKey] != nil else {
+      // 启动与页面可能同时续清。排队期间若已清完，不能再删除后来收集的名字。
+      if logoutOnly && !self.pendingDeletions.contains(accountKey) {
         outcome.value = true
         return
       }
-      var next = self.byProfile
-      next[profileKey] = nil
+      guard self.byAccount[accountKey] != nil || self.pendingNames[accountKey] != nil else {
+        self.finishLogoutDeletion(accountKey: accountKey)
+        outcome.value = true
+        return
+      }
+      var next = self.byAccount
+      next[accountKey] = nil
       let url = self.storageURL
       let writeDelay = self.writeDelayNanoseconds
       let written = await Task.detached(priority: .utility) {
@@ -257,8 +265,9 @@ final class SearchSuggestionStore: ObservableObject {
       }
       // 只摘掉目标账号，不能整份换成写盘前那份快照：
       // 写盘期间别的账号可能刚收进新名字，整份覆盖会把它们丢掉。
-      self.byProfile[profileKey] = nil
-      self.pendingNames[profileKey] = nil
+      self.byAccount[accountKey] = nil
+      self.pendingNames[accountKey] = nil
+      self.finishLogoutDeletion(accountKey: accountKey)
       self.revision &+= 1
       outcome.value = true
     }
@@ -325,7 +334,7 @@ final class SearchSuggestionStore: ObservableObject {
   }
 
   /// 写盘串在上一次之后，避免旧快照后落盘把新记录盖回去。
-  /// 没读盘前 `byProfile` 还是空的，此时落盘会把盘上（含其他账号）的记录覆盖掉，一律不写。
+  /// 没读盘前 `byAccount` 还是空的，此时落盘会把盘上（含其他账号）的记录覆盖掉，一律不写。
   ///
   /// 快照要在**轮到这一次时**才取（不是入队时）：排队期间可能正好清空了某个账号，
   /// 入队时取好的旧快照会在清除之后把那个账号的名字又写回盘上，重启就复活了。
@@ -337,7 +346,7 @@ final class SearchSuggestionStore: ObservableObject {
     writeTask = Task { @MainActor [weak self] in
       await previous?.value
       guard let self else { return }
-      let snapshot = self.byProfile
+      let snapshot = self.byAccount
       await Task.detached(priority: .utility) {
         if writeDelay > 0 { try? await Task.sleep(nanoseconds: writeDelay) }
         _ = Self.writeToDisk(snapshot, url)

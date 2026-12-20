@@ -123,7 +123,9 @@ final class SearchTrendingModelTests: XCTestCase {
     XCTAssertTrue(model.items.isEmpty)
 
     shouldFail = false
-    await model.reload(request)
+    XCTAssertNil(model.requestToLoad(request))
+    model.requestRetry(request)
+    await model.load(try XCTUnwrap(model.requestToLoad(request)))
 
     XCTAssertNil(model.errorMessage)
     XCTAssertEqual(model.items.map(\.title), ["重试成功"])
@@ -156,6 +158,80 @@ final class SearchTrendingModelTests: XCTestCase {
     XCTAssertEqual(
       model.items.map(\.title), ["取消后照常取"],
       "取消不能把这一档记成已加载，否则再也取不回来")
+  }
+
+  func testCancelledRetryAfterFailureDoesNotBlockReentry() async throws {
+    let service = makeService()
+    var attempts = 0
+    let model = SearchTrendingModel(apiService: service, fetchRecommend: { _ in
+      attempts += 1
+      if attempts == 1 { throw URLError(.timedOut) }
+      if attempts == 2 { throw CancellationError() }
+      return [MediaInfo(tmdb_id: 8, title: "恢复", type: "电影")]
+    })
+    let request = makeRequest(service)
+    await model.load(request)
+    XCTAssertNotNil(model.errorMessage)
+    XCTAssertNil(model.requestToLoad(request))
+    model.requestRetry(request)
+    await model.load(try XCTUnwrap(model.requestToLoad(request)))
+    XCTAssertNil(model.errorMessage)
+    XCTAssertFalse(model.isLoading)
+    await model.load(request)
+    XCTAssertEqual(attempts, 3)
+    XCTAssertEqual(model.items.map(\.title), ["恢复"])
+  }
+
+  func testLeavingDuringRetryCannotRestoreClearedSuggestions() async throws {
+    let service = makeService()
+    let scope = service.accountData
+    await scope.store.searchSuggestions.prepare()
+    scope.collectSearchNames(["旧片"])
+    XCTAssertEqual(scope.suggestions(for: "片"), ["旧片"])
+    let gate = TrendingGate()
+    var attempts = 0
+    let model = SearchTrendingModel(apiService: service, fetchRecommend: { _ in
+      attempts += 1
+      if attempts == 1 { throw URLError(.timedOut) }
+      if attempts == 2 { await gate.wait() }
+      return [MediaInfo(tmdb_id: 42, title: "新片", type: "电影")]
+    })
+    let request = makeRequest(service)
+    await model.load(request)
+    model.requestRetry(request)
+    let pending = try XCTUnwrap(model.requestToLoad(request))
+    let retry = Task { await model.load(pending) }
+    let deadline = Date().addingTimeInterval(2)
+    while attempts < 2 && Date() < deadline { try await Task.sleep(for: .milliseconds(2)) }
+    XCTAssertEqual(attempts, 2)
+    retry.cancel()
+    let cleared = await scope.clearSearchRecords()
+    XCTAssertTrue(cleared)
+    await gate.open()
+    await retry.value
+    XCTAssertTrue(model.items.isEmpty)
+    XCTAssertEqual(scope.suggestions(for: "片"), [])
+    await model.load(try XCTUnwrap(model.requestToLoad(request)))
+    XCTAssertEqual(attempts, 3)
+    XCTAssertEqual(scope.suggestions(for: "片"), ["新片"])
+  }
+
+  func testSharesOfSameFilmProduceOneTrendingCard() async throws {
+    let service = APIService.isolatedTestingInstance {
+      APIService.testingManager(configuration: $0, type: TrendingShareService.self).current
+    }
+    service.replaceSessionForTesting(
+      baseURL: "https://search-trending.local", token: "token",
+      currentUser: Token(
+        access_token: "token", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: ["discovery": true, "subscribe": true], user_id: 11, user_name: "user", avatar: nil))
+    let model = SearchTrendingModel(apiService: service)
+    var request = makeRequest(service, path: "subscribe/shares", isSubscriptionShare: true)
+    request.selection = TopShelfSelection(exploration: ExploreConfiguration(source: .subscriptionShare))
+    await model.load(request)
+    XCTAssertNil(model.errorMessage)
+    XCTAssertEqual(model.items.map(\.tmdb_id), [7, 9])
+    XCTAssertEqual(Set(model.items.map(\.id)).count, model.items.count)
   }
 
   /// 刷新失败要保留已经显示的这一排，只在上面加一条错误提示。
@@ -378,5 +454,19 @@ final class SearchTrendingModelTests: XCTestCase {
     await model.load(explore)
     XCTAssertEqual(model.items.map(\.title), ["探索结果"], "探索档只看探索权限")
     XCTAssertEqual(recorder.paths, [exploration.apiPath])
+  }
+}
+
+@MainActor
+private final class TrendingShareService: APIService {
+  override func fetchSubscriptionShares(path: String, page: Int) async throws -> [SubscribeShare] {
+    let body = #"""
+      [
+        {"id":1,"name":"同一部电影","share_user":"甲","type":"电影","tmdbid":7},
+        {"id":2,"name":"同一部电影","share_user":"乙","type":"电影","tmdbid":7},
+        {"id":3,"name":"另一部电影","share_user":"甲","type":"电影","tmdbid":9}
+      ]
+      """#
+    return try JSONDecoder().decode([SubscribeShare].self, from: Data(body.utf8))
   }
 }
