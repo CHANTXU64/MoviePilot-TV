@@ -66,7 +66,7 @@ struct PlaybackProgressRead {
     versionSourceID: String? = nil,
     into item: ServerMediaItem, on connection: any MediaServerConnection, versionItemID: String?
   ) -> (item: ServerMediaItem, firstDuration: Double?) {
-    guard !primary.isEmpty || !partsByVersion.isEmpty else { return (item, nil) }
+    guard connection.usesUserData, !primary.isEmpty || !partsByVersion.isEmpty else { return (item, nil) }
     let key = PlaybackProgressKey(item, on: connection, versionItemID: versionItemID ?? item.partList.versionItemID)
     var result = item
     let parts = partsByVersion[key]

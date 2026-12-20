@@ -453,7 +453,7 @@ class MediaDetailViewModel: ObservableObject {
   /// 仍由完整详情后的原有入库核对决定。
   private func installHintBasedHeaderState() {
     guard apiService.canRequestSuperUserEndpoints else { return }
-    // 播放占位只来自原流程认可的 item_id；Plex 的 raw_id 不进入播放。
+    // 播放占位只采用卡片确认过的服务器条目编号。
     showsPlayButtonPlaceholder = libraryItemHint != nil
     guard let snapshot = libraryJumpSnapshot, jumpSnapshotSupportsAppLink != false else { return }
     // 只有导航时已确认属于当前作品的精确深链才能首帧可点；按同名识别进来的卡片
@@ -2706,7 +2706,7 @@ class MediaDetailViewModel: ObservableObject {
   /// 预加载任务引用（由 View 注入，共享识别结果和订阅状态）
   var preloadTask: MediaPreloadTask?
   /// 从首页「最近添加」打开时那张卡在媒体服务器上的条目（见 `MediaInfo.libraryItemHint`）：入库查询查不到时用它播放。
-  /// 只有原流程认可的 `item_id` 才在这里；Plex 的 `raw_id` 只用于跳转快照。
+  /// 只保留能核对归属的服务器条目编号。
   var libraryItemHint: MediaServerItemRef?
   /// 首页「最近添加」卡片带来的跳转快照（只在本机导航时带着）：详情页首帧先按它显示加载态，
   /// 等完整详情后的入库核对确认服务器和条目后才可点。

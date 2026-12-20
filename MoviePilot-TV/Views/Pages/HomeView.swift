@@ -580,7 +580,7 @@ private struct MediaSectionView: View {
   private func continueWatchingIdentityResolver(
     for item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination?
   ) -> (@MainActor () async -> MediaInfo?)? {
-    guard trimmedNonEmpty([item.item_id?.value]) != nil else { return nil }
+    guard item.playbackItemID != nil else { return nil }
     return { await viewModel.continueWatchingMediaInfo(for: item, server: server, origin: origin) }
   }
 

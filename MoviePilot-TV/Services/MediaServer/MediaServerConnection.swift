@@ -15,6 +15,8 @@ protocol MediaServerConnection: Sendable {
   /// 服务器地址和服务器上的用户：上报队列用它们区分条目。
   var reportingServer: URL { get }
   var userID: String { get }
+  /// 以替代用户访问文件时，远端和本机待写的观看记录都不属于当前用户。
+  var usesUserData: Bool { get }
 
   /// 条目不在这台服务器上时返回 nil。
   func item(id: String, timeout: TimeInterval?) async throws -> ServerMediaItem?
@@ -182,6 +184,7 @@ struct PlaybackSelection: Sendable {
 
 extension MediaServerConnection {
   var serverID: String? { nil }
+  var usesUserData: Bool { true }
 
   func prepareStream(for item: ServerMediaItem, version: PlaybackVersionPolicy.Preference) async throws -> PreparedStream {
     let versions = try await playbackVersions(for: item, isPlayback: true)
@@ -234,9 +237,11 @@ enum MediaServerAdapters {
     displayNames.map(\.value).joined(separator: "、")
   }
 
-  static func connector(for type: String) -> (any MediaServerConnector)? {
+  static func connector(
+    for type: String, scope: PlaybackScope, previous: EmbyPlaybackAccount?, serverID: String?
+  ) -> (any MediaServerConnector)? {
     switch type.lowercased() {
-    case "emby": EmbyConnector()
+    case "emby": EmbyConnector(scope: scope, previous: previous, previousServerID: serverID)
     default: nil
     }
   }

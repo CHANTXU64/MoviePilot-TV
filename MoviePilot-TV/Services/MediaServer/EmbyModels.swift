@@ -54,6 +54,55 @@ nonisolated struct EmbyUser: Decodable, Sendable {
   }
 }
 
+/// 继续观看和最近添加都按绑定用户读取始于 v3.3.0。接口不提供远端用户 ID。
+nonisolated struct EmbyAccountBinding: Decodable, Equatable, Sendable {
+  static let minimumVersion = "v3.3.0"
+  enum Status: String, Decodable, Sendable { case bound, invalid, unbound }
+  let server: String
+  let server_type: String
+  let status: Status
+  let remote_username: String?
+}
+
+/// 直连所需的用户和可读写观看记录的用户可能不同。保留上次核实的 ID，防止删号后同名新用户接管旧记录。
+nonisolated struct EmbyPlaybackAccount: Equatable, Sendable {
+  let binding: EmbyAccountBinding?
+  let userID: String
+  let confirmedName: String?
+  let confirmedID: String?
+  let usesUserData: Bool
+
+  init?(
+    users: [EmbyUser], preferredNames: [String?], binding: EmbyAccountBinding?, previous: Self?
+  ) {
+    let users = users.filter { $0.id.nilIfBlank != nil }
+    self.binding = binding
+    let fallback = EmbyUser.select(from: users, preferredNames: preferredNames)
+    guard let binding, binding.status != .unbound else {
+      guard let fallback else { return nil }
+      userID = fallback.id
+      confirmedName = fallback.name
+      confirmedID = fallback.id
+      usesUserData = true
+      return
+    }
+    let name = binding.remote_username
+    confirmedName = name
+    let matches = users.filter { name?.nilIfBlank != nil && $0.name == name }
+    let knownID = previous?.confirmedName == name ? previous?.confirmedID : nil
+    if matches.count == 1, let match = matches.first, knownID == nil || knownID == match.id {
+      userID = match.id
+      confirmedID = match.id
+      usesUserData = true
+    } else {
+      guard let fallback else { return nil }
+      userID = fallback.id
+      confirmedID = knownID
+      usesUserData = false
+    }
+  }
+}
+
 nonisolated struct EmbyItem: Decodable, Sendable {
   let id: String
   let name: String?
@@ -167,7 +216,8 @@ nonisolated struct EmbyItem: Decodable, Sendable {
   /// 转成与服务器无关的条目。没有 `Type` 时按 `defaultKind`（剧集列表里的都是单集）。
   /// `image` 按条目 ID、图片类型和版本标签给出图片地址；不传时条目不带图片。
   func serverItem(
-    defaultKind: ServerMediaItem.Kind = .other, image: ((_ itemID: String, _ type: String, _ tag: String) -> URL?)? = nil
+    defaultKind: ServerMediaItem.Kind = .other, usesUserData: Bool = true,
+    image: ((_ itemID: String, _ type: String, _ tag: String) -> URL?)? = nil
   ) -> ServerMediaItem {
     let kind: ServerMediaItem.Kind
     switch type {
@@ -186,9 +236,9 @@ nonisolated struct EmbyItem: Decodable, Sendable {
       episodeNumber: indexNumber,
       episodeNumberEnd: indexNumberEnd,
       runtimeSeconds: playbackRuntimeTicks.map(EmbyTicks.seconds),
-      resumePositionSeconds: EmbyTicks.seconds(playbackPositionTicks),
-      played: isPlayed,
-      lastPlayedAt: lastPlayedAt,
+      resumePositionSeconds: usesUserData ? EmbyTicks.seconds(playbackPositionTicks) : 0,
+      played: usesUserData && isPlayed,
+      lastPlayedAt: usesUserData ? lastPlayedAt : nil,
       hasFile: locationType?.lowercased() != "virtual",
       externalIDs: ExternalMediaID.normalizedTable(providerIDs),
       path: path,
@@ -475,7 +525,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
   /// 只有连接层知道。不传时按静态格式判断（测试和预览用）。
   func serverSource(
     fallbackItemID: String? = nil, chapterImage: ((_ itemID: String, _ index: Int, _ tag: String) -> URL?)? = nil,
-    playableExternalSubtitlePositions: Set<Int>? = nil
+    playableExternalSubtitlePositions: Set<Int>? = nil, usesUserData: Bool = true
   ) -> ServerMediaSource {
     let unsupported = EmbyDirectPlay.unsupportedReason(self)
     let video = mediaStreams.first { $0.streamType == "video" }
@@ -493,8 +543,8 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
         ServerStream(index: $0.index, type: $0.streamType, isExternal: $0.isExternal == true)
       },
       tracks: tracks(playableExternalSubtitlePositions: playableExternalSubtitlePositions),
-      defaultAudioStreamIndex: defaultAudioStreamIndex,
-      defaultSubtitleStreamIndex: defaultSubtitleStreamIndex, versionHint: versionHint,
+      defaultAudioStreamIndex: usesUserData ? defaultAudioStreamIndex : nil,
+      defaultSubtitleStreamIndex: usesUserData ? defaultSubtitleStreamIndex : nil, versionHint: versionHint,
       versionLabel: label, videoWidth: video?.width, dynamicRange: video?.dynamicRange)
   }
 

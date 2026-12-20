@@ -43,6 +43,30 @@ extension APIService {
     }
   }
 
+  /// /clients 只列启用的服务器。即使回包多给了配置字段，也不把它带入非管理员的目录。
+  func fetchMediaServerClients(forceRefresh: Bool = false) async throws -> [MediaServerConf] {
+    try await sessionCachedValue(
+      sessionScope.mediaServerConfigCache, key: "clients", forceRefresh: forceRefresh
+    ) { [weak self] in
+      guard let self else { throw CancellationError() }
+      let data = try await self.bearerRequest(endpoint: "/mediaserver/clients")
+      let entries = try await self.decodeOrUnwrap([LossyDecodable<MediaServerConf>].self, from: data)
+      return entries.compactMap { entry in
+        guard let client = entry.value else { return nil }
+        return MediaServerConf(name: client.name, type: client.type, enabled: FlexibleBool(true))
+      }
+    }
+  }
+
+  /// 列表未包含这台服务器、重名或字段异常时不能据此认定解绑。
+  func fetchEmbyBinding(server: String) async throws -> EmbyAccountBinding? {
+    let data = try await bearerRequest(
+      endpoint: "/mediaserver/account-bindings", timeoutInterval: MediaServerHTTP.quickTimeout)
+    let entries = try await decodeOrUnwrap([LossyDecodable<EmbyAccountBinding>].self, from: data)
+    let matches = entries.compactMap(\.value).filter { $0.server == server && $0.server_type == "emby" }
+    return matches.count == 1 ? matches.first : nil
+  }
+
   /// 获取媒体服务器最新入库
   /// - 对应前端: MoviePilot-Frontend/src/views/dashboard/MediaServerLatest.vue
   /// - 应用场景: 首页仪表盘展示最近添加的影片

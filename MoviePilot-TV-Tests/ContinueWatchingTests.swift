@@ -504,6 +504,22 @@ final class HomeContinueWatchingRowTests: XCTestCase {
       .play(.serverEpisode(serverName: "emby", itemID: "e1", destination: try embyDestination(service))))
   }
 
+  func testAmbiguousContinueWatchingCardsKeepDetailInsteadOfPlayingAnUnverifiedFile() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    await viewModel.refreshData()
+    for entry in [
+      #"{"server_type":"emby","type":"电影","id":"raw-only"}"#,
+      #"{"server_type":"emby","type":"电视剧","item_type":"Series","item_id":"s1"}"#,
+      #"{"server_type":"emby","type":"电视剧","item_type":"Season","item_id":"s2"}"#,
+      #"{"server_type":"plex","type":"电影","item_id":"42"}"#,
+    ] {
+      let item = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(entry.utf8))
+      XCTAssertEqual(viewModel.continueWatchingAction(for: item, server: "emby"), .detail)
+      XCTAssertFalse(viewModel.opensMediaServerApp(item, server: "emby"))
+    }
+  }
+
   func testAuditLateConfigurationDoesNotReorderNewerWatchState() async throws {
     let service = makeService()
     let viewModel = HomeViewModel(apiService: service)

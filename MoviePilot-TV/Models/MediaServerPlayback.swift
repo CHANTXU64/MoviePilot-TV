@@ -130,6 +130,7 @@ nonisolated enum InAppPlaybackAvailability {
   /// 极性属于「新行为版本限制」：低于该版本、读不出或无法解析时不提供，设置里也打不开；可解析且不低于该版本（含热修复）时
   /// 默认提供，用户可以在设置里关掉（`PlaybackPreferences.isInAppPlaybackEnabled`）。
   static let minimumBackendVersion = "v3.2.6"
+  static let moviePilotMinimumVersion = "v3.3.2"
 
   static func supports(backendVersion: BackendVersion) -> Bool {
     BackendVersionGate.isAvailableForReading(since: minimumBackendVersion, version: backendVersion)

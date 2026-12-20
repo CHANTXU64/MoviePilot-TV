@@ -124,6 +124,7 @@ enum PlaybackError: LocalizedError, Equatable {
   case disabledInSettings
   case noPlayableServer
   case serverNotSupported(String)
+  case moviePilotTooOld(String)
   case unreachable(server: String, transportSecurity: Bool)
   case noServerUser(server: String)
   case notFound
@@ -148,6 +149,8 @@ enum PlaybackError: LocalizedError, Equatable {
       return "应用内播放已在设置中关闭"
     case .noPlayableServer:
       return "MoviePilot 中没有能在应用内播放的媒体服务器（目前支持 \(MediaServerAdapters.supportedNames)，需启用并填写地址和密钥）"
+    case .moviePilotTooOld(let name):
+      return "播放“\(name)”的内容需要 MoviePilot \(InAppPlaybackAvailability.moviePilotMinimumVersion) 及以上版本"
     case .serverNotSupported(let name):
       return "媒体服务器“\(name)”暂不支持应用内播放，目前只支持 \(MediaServerAdapters.supportedNames)"
     case .unreachable(let server, true):
@@ -291,10 +294,24 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     var libraryAppURL: URL? = nil
   }
 
-  /// 解析、播放二者互斥，同一时间只处于一个阶段。
+  /// 等用户确认时仅保留已准备的文件。取消不建立播放会话，也就没有开始、停止或进度写回。
+  struct BindingConfirmation: Identifiable {
+    let id = UUID()
+    fileprivate let server: PlaybackServer
+    fileprivate let playback: PreparedPlayback
+    fileprivate let requested: ContinuousClock.Instant
+    fileprivate let prewarm: PlaybackPrewarmState?
+
+    var message: String {
+      let progress = playback.connection.usesUserData ? "观看进度照常保存" : "本次不保存观看进度"
+      return "「\(server.name)」的继续观看暂时不可用，\(progress)。请在 MoviePilot 网页的「个人信息」里重新绑定。"
+    }
+  }
+
   enum Phase {
     case idle
     case resolving(Task<Void, Never>)
+    case awaitingBindingConfirmation(BindingConfirmation)
     case playing(PlaybackSession)
   }
 
@@ -387,6 +404,25 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   var session: PlaybackSession? {
     guard case .playing(let session) = phase else { return nil }
     return session
+  }
+
+  var bindingConfirmation: BindingConfirmation? {
+    guard case .awaitingBindingConfirmation(let confirmation) = phase else { return nil }
+    return confirmation
+  }
+
+  func respondToBindingWarning(_ id: UUID, continuePlaying: Bool) {
+    guard let pending = bindingConfirmation, pending.id == id else { return }
+    guard continuePlaying, scope.canContinue, allowsPlayback else {
+      phase = .idle
+      return
+    }
+    guard serverPool.isCurrent(pending.server) else {
+      phase = .idle
+      fail(PlaybackServerPool.CatalogChange.staleItem)
+      return
+    }
+    start(pending.playback, at: pending.playback.resumePosition ?? 0, requested: pending.requested, prewarm: pending.prewarm)
   }
 
   var isBusy: Bool {
@@ -500,7 +536,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       }
       switch outcome {
       case .success(let result):
-        // 有续播点就直接从那里接着播，不询问（HIG「Playing video」：能续播就自动续播）。
+        if let server = self.serverPool.takeBindingWarning(for: result.playback.connection) {
+          self.phase = .awaitingBindingConfirmation(BindingConfirmation(
+            server: server, playback: result.playback, requested: requested, prewarm: result.prewarm))
+          return
+        }
         self.start(
           result.playback, at: result.playback.resumePosition ?? 0, requested: requested, prewarm: result.prewarm)
       case .failure(let error):
@@ -629,7 +669,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     switch phase {
     case .resolving(let task): task.cancel()
     case .playing(let session): session.stop()
-    case .idle: break
+    case .idle, .awaitingBindingConfirmation: break
     }
     phase = .idle
     episodeResolver.tearDown()

@@ -1,12 +1,31 @@
 import Foundation
 
-/// Emby：同时探测内网和外网地址（内网优先），再按 MoviePilot `Emby.get_user` 的规则选 Emby 用户。
+/// 内外网探测和 MP 绑定核对并行，只有直连 Users 能确定实际读写的用户 ID。
 struct EmbyConnector: MediaServerConnector {
+  let scope: PlaybackScope
+  let previous: EmbyPlaybackAccount?
+  let previousServerID: String?
+
+  @MainActor private func fetchBinding(server: String) async throws -> EmbyAccountBinding? {
+    guard scope.apiService?.backendVersion.confirmedSupports(EmbyAccountBinding.minimumVersion) == true else {
+      return nil
+    }
+    do {
+      return try await scope.withAPI { try await $0.fetchEmbyBinding(server: server) }
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      try scope.check()
+      return nil
+    }
+  }
+
   @MainActor func connect(
     server: MediaServerConf, config: MediaServerConnectionConfig, candidateBaseURLs: [URL],
     preferredUserName: String?, session: URLSession, validate: @escaping @MainActor @Sendable () throws -> Void
   ) async throws -> any MediaServerConnection {
     guard let apiKey = config.apiKey else { throw PlaybackError.noPlayableServer }
+    async let binding = fetchBinding(server: server.name)
     let clients = candidateBaseURLs.map {
       EmbyClient(baseURL: $0, apiKey: apiKey, session: session)
     }
@@ -32,14 +51,21 @@ struct EmbyConnector: MediaServerConnector {
       throw PlaybackError.unreachable(server: server.name, transportSecurity: reasons.contains(.transportSecurity))
     }
     try validate()
-    // 候选顺序与 MoviePilot 首页的继续观看、最近添加相同：先当前登录的 MoviePilot 用户名，再服务器配置里的用户名。
-    // 播放读写的续播点、已看状态因此和首页显示的是同一个 Emby 用户。
     let users = try await EmbyServerConnection.perform(.listUsers, on: server.name) { try await client.users() }
+    let fetched = try await binding
     try validate()
-    guard let user = EmbyUser.select(from: users, preferredNames: [preferredUserName, config.username]) else {
-      throw PlaybackError.noServerUser(server: server.name)
-    }
-    return EmbyServerConnection(serverName: server.name, client: client, userID: user.id, serverID: serverID)
+    let moved = previousServerID != nil && serverID != nil && serverID != previousServerID
+    let prior = moved ? nil : previous
+    // 未确认版本或查询暂时失败不代表解绑。明确降级时仍保留失效保护。
+    let version = scope.apiService?.backendVersion
+    let supportsBinding = version?.confirmedSupports(EmbyAccountBinding.minimumVersion) == true
+    let retained = version?.confirmed == nil || supportsBinding || prior?.binding?.status == .invalid
+    let effectiveBinding = (supportsBinding ? fetched : nil) ?? (retained ? prior?.binding : nil)
+    guard let account = EmbyPlaybackAccount(
+      users: users, preferredNames: [preferredUserName, config.username], binding: effectiveBinding, previous: prior)
+    else { throw PlaybackError.noServerUser(server: server.name) }
+    return EmbyServerConnection(
+      serverName: server.name, client: client, userID: account.userID, serverID: serverID, account: account)
   }
 }
 
@@ -50,6 +76,8 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   let client: EmbyClient
   let userID: String
   private(set) var serverID: String? = nil
+  private(set) var account: EmbyPlaybackAccount? = nil
+  var usesUserData: Bool { account?.usesUserData ?? true }
 
   var reportingServer: URL { client.baseURL }
   /// Emby 直连的能力全开。
@@ -72,20 +100,20 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
 
   func item(id: String, timeout: TimeInterval?) async throws -> ServerMediaItem? {
     try await perform(.readItem) { try await client.item(id: id, userID: userID, timeout: timeout) }?
-      .serverItem(image: imageURL)
+      .serverItem(usesUserData: usesUserData, image: imageURL)
   }
 
   func additionalParts(itemID: String) async throws -> [PlaybackPart] {
     try await perform(.readItem) {
       try await client.additionalParts(itemID: itemID, userID: userID)
-    }.map { PlaybackPart($0.serverItem()) }
+    }.map { PlaybackPart($0.serverItem(usesUserData: usesUserData)) }
   }
 
   func items(ids: [String]) async throws -> [ServerMediaItem] {
     guard !ids.isEmpty else { return [] }
     return try await perform(.readItem) {
       try await client.items(ids: ids, userID: userID, timeout: EmbyClient.quickTimeout)
-    }.map { $0.serverItem(image: imageURL) }
+    }.map { $0.serverItem(usesUserData: usesUserData, image: imageURL) }
   }
 
   func items(
@@ -97,14 +125,14 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       try await client.items(
         withAnyProviderID: keys, type: Self.itemType(expected.kind), userID: userID,
         includingMediaSources: includingMediaSources, timeout: EmbyClient.quickTimeout)
-    }.map { $0.serverItem(image: imageURL) }
+    }.map { $0.serverItem(usesUserData: usesUserData, image: imageURL) }
   }
 
   /// 这一份剧已经删了（HTTP 404）时当作没有集；其他错误照常抛出。
   func episodes(seriesID: String) async throws -> [ServerMediaItem] {
     do {
       return try await perform(.readEpisodes) { try await client.episodes(seriesID: seriesID, userID: userID) }
-        .map { $0.serverItem(defaultKind: .episode, image: imageURL) }
+        .map { $0.serverItem(defaultKind: .episode, usesUserData: usesUserData, image: imageURL) }
     } catch let error as MediaServerError where error.reason == .notFound {
       return []
     }
@@ -134,7 +162,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       let positions = Set(resolvedExternalSubtitles(of: source).map { $0.position })
       return source.serverSource(
         fallbackItemID: fallbackItemID, chapterImage: chapterImageURL,
-        playableExternalSubtitlePositions: positions)
+        playableExternalSubtitlePositions: positions, usesUserData: usesUserData)
     }
   }
 
@@ -193,7 +221,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
         primary: PlaybackRoute(
           kind: .embyDirect,
           payload: PlaybackPayload(media: .url(streamURL), externalSubtitles: externalSubtitles(subtitles))),
-        fallbacks: [], capabilities: .all)
+        fallbacks: [], capabilities: usesUserData ? .all : [])
     }
   }
 
@@ -244,6 +272,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     _ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool,
     tracks: PlaybackTrackIndices
   ) async throws {
+    guard usesUserData, stream.capabilities.contains(.reportsSession) else { return }
     var body: [String: JSONValue] = [
       "ItemId": .string(stream.item.id),
       "MediaSourceId": .string(stream.source.id),
@@ -291,7 +320,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   }
 
   func saveProgress(_ stream: PreparedStream, progress: WatchProgress) async {
-    guard stream.capabilities.contains(.writesProgress) else { return }
+    guard usesUserData, stream.capabilities.contains(.writesProgress) else { return }
     do {
       try await writeProgress(progress)
     } catch {
