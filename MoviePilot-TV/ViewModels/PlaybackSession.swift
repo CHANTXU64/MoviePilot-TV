@@ -223,12 +223,11 @@ final class PlaybackSession: Identifiable {
       restarting: settings?.tracks)
     guard !isStopped else { return }
     itemDidLoad(isPaused: !autoplay)
-    if prepared.needsParts {
+    if prepared.needsParts, let first = prepared.firstPart {
       let original = prepared
       let read = reporter.progressRead
       partLoad = Task { [weak self] in
-        let resolved = try? await read.includingParts(
-          original.item, on: original.connection, first: original.firstPart)
+        let resolved = try? await read.includingParts(original.item, on: original.connection, first: first)
         guard let self, !Task.isCancelled else { return }
         self.partLoad = nil
         guard let resolved, self.scope.canContinue else { return }

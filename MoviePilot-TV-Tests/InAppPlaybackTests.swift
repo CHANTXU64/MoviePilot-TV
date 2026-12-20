@@ -17925,6 +17925,95 @@ extension PlaybackCoordinatorTests {
     }
   }
 
+  func testMultipartRememberedVersionWithoutItemIDNeverPlaysPrimaryParts() async throws {
+    configureMultipart(firstPlayed: true, secondSeconds: 79)
+    PlaybackURLProtocol.stub.configure {
+      $0.playbackInfoByItem["\(Self.lan)|m1"] = #"""
+        {"MediaSources":[{"Id":"main","ItemId":"m1","Container":"mkv","RunTimeTicks":1200000000},
+                         {"Id":"alt","Container":"mp4","RunTimeTicks":1500000000}]}
+        """#
+    }
+    let service = makeService()
+    let store = PlaybackVersionStore(profile: service.profileKey)
+    defer { store.clear() }
+    store.remember("alt", for: .init(server: "emby", itemID: "m1"))
+    let coordinator = makeCoordinator(service)
+    let watch = await coordinator.movieWatchState(for: multipartMovie)
+    XCTAssertEqual(watch?.completed, false)
+    XCTAssertNil(watch?.duration)
+    XCTAssertNil(watch?.fraction)
+    await run(coordinator, multipartMovie)
+    let session = try XCTUnwrap(coordinator.session)
+    let (screen, _) = partScreen(coordinator, session)
+    await session.partLoad?.value
+    XCTAssertEqual(session.mediaSource.id, "alt")
+    XCTAssertEqual(session.playback.stream.item.id, "m1")
+    XCTAssertEqual(session.item.partCount, 2)
+    XCTAssertTrue(session.item.parts.isEmpty)
+    XCTAssertNil(screen.timeline)
+    XCTAssertEqual(screen.consumePlaybackNotice(), "暂时无法获取分段信息，本次仅播放第一段")
+    XCTAssertTrue(partRequests.isEmpty)
+    XCTAssertFalse(requestPaths(after: 0).contains("POST /Items/cd2/PlaybackInfo"))
+    screen.stop()
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertFalse(requestPaths(after: 0).contains("POST /Users/u-admin/Items/cd2/UserData"))
+  }
+
+  func testMultipartDiscardedSourceCannotTurnAnotherVersionIntoTheOnlyVersion() async throws {
+    configureMultipart(episode: true, firstPlayed: true, secondPlayed: true)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|s1"] = Self.series()
+      // 主版本缺少媒体源 Id 会被解码器丢弃，剩下的版本仍不能借用它的已看完分段。
+      $0.playbackInfoByItem["\(Self.lan)|e-s2e3"] = #"""
+        {"MediaSources":[{"ItemId":"e-s2e3","Container":"mkv"},{"Id":"alt","Container":"mp4"}]}
+        """#
+    }
+    let coordinator = makeCoordinator(makeService())
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "s1"))
+    defer { coordinator.endCurrentSession() }
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.item.id, "e-s2e3")
+    XCTAssertEqual(session.mediaSource.id, "alt")
+    XCTAssertFalse(session.item.watchState.completed)
+    XCTAssertTrue(partRequests.isEmpty)
+  }
+
+  func testMultipartFallbackWithBlankItemIDDropsLoadedListAndKeepsDurationsSeparate() async throws {
+    configureMultipart(firstSeconds: 60)
+    PlaybackURLProtocol.stub.configure {
+      $0.playbackInfoByItem["\(Self.lan)|m1"] = #"""
+        {"MediaSources":[{"Id":"main","ItemId":"m1","Container":"mkv","RunTimeTicks":1200000000},
+                         {"Id":"alt","ItemId":"  ","Name":"备用","Container":"mp4","RunTimeTicks":1500000000}]}
+        """#
+    }
+    let coordinator = makeCoordinator(makeService())
+    await run(coordinator, multipartMovie)
+    let session = try XCTUnwrap(coordinator.session)
+    let (screen, _) = partScreen(coordinator, session)
+    await session.partLoad?.value
+    let original = session.item
+    XCTAssertEqual(original.parts.map(\.id), ["m1", "cd2"])
+    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "")))
+    await coordinator.switchTaskForTesting?.value
+    await session.partLoad?.value
+    XCTAssertEqual(session.mediaSource.id, "alt")
+    XCTAssertEqual(session.startSeconds, 60)
+    XCTAssertTrue(session.item.parts.isEmpty)
+    XCTAssertNil(screen.timeline)
+    XCTAssertEqual(partRequests.count, 1)
+    session.handleCurrent(.positionConfirmed(80, isPlaying: true))
+    await coordinator.reporterForTesting.waitForQueued()
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.reportStoppedGate = gate }
+    screen.stop()
+    let main = coordinator.reporterForTesting.progressRead.applying(to: original, on: session.connection)
+    XCTAssertEqual(main.parts.first?.position, 80, "首段仍共享主条目的观看位置")
+    XCTAssertEqual(main.parts.first?.runtimeSeconds, 120, "归属不明的备用版不能改写原版片长")
+    gate.signal()
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
   func testMultipartRememberedVersionNeverBorrowsShorterFirstPartDuration() async throws {
     for known in [true, false] {
       PlaybackURLProtocol.stub.reset()
@@ -18238,8 +18327,8 @@ extension PlaybackCoordinatorTests {
       $0.additionalParts["\(Self.lan)|e-next"] = Self.embyEpisodes(
         #"{"Id":"next-cd2","Type":"Video","RunTimeTicks":1200000000,"UserData":{"Played":true}}"#)
       $0.playbackInfoByItem["\(Self.lan)|e-next"] = #"""
-        {"MediaSources":[{"Id":"main","Container":"mkv","RunTimeTicks":72000000000},
-                         {"Id":"alt","Container":"mkv","RunTimeTicks":108000000000}]}
+        {"MediaSources":[{"Id":"main","ItemId":"e-next","Container":"mkv","RunTimeTicks":72000000000},
+                         {"Id":"alt","ItemId":"version-b","Container":"mkv","RunTimeTicks":108000000000}]}
         """#
     }
     let coordinator = makeCoordinator(makeService())
@@ -18504,7 +18593,7 @@ extension PlaybackCoordinatorTests {
     configureMultipart()
     PlaybackURLProtocol.stub.configure {
       $0.playbackInfoByItem["\(Self.lan)|m1"] = #"""
-        {"MediaSources":[{"Id":"main","Container":"mkv","RunTimeTicks":1200000000},
+        {"MediaSources":[{"Id":"main","ItemId":"m1","Container":"mkv","RunTimeTicks":1200000000},
                          {"Id":"alt","ItemId":"version-b","Container":"mp4","RunTimeTicks":1500000000}]}
         """#
       $0.additionalParts["\(Self.lan)|version-b"] = #"{"Items":[{"Id":"b-2","Type":"Video"}]}"#
@@ -18577,7 +18666,55 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(resolved.allSatisfy { $0.parts.isEmpty && $0.hasMultipleParts })
   }
 
-  func testOnlyQueuedPartLookupGetsAnotherChanceAtStartupAfterBatchTimeout() async throws {
+  func testMultipartSeriesRetriesFirstBatchAfterPreviewConsumesPartBudget() async throws {
+    configureMultipart(episode: true, firstPlayed: true, secondSeconds: 79)
+    let preview = DispatchSemaphore(value: 0)
+    let parts = DispatchSemaphore(value: 0)
+    defer { preview.signal(); parts.signal() }
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|s1"] = Self.series()
+      $0.playbackInfoGate = preview
+      $0.partsGate = parts
+    }
+    let coordinator = makeCoordinator(makeService())
+    coordinator.play(.serverItem(serverName: "emby", itemID: "s1"))
+    defer { coordinator.endCurrentSession() }
+    try await waitUntil {
+      PlaybackURLProtocol.stub.requests().contains { $0.url.query?.contains("IsPlayback=false") == true }
+    }
+    // 确保先到的是预览共用的截止时间，而非 AdditionalParts 自身的网络超时。
+    try await Task.sleep(for: .milliseconds(300))
+    PlaybackURLProtocol.stub.configure { $0.playbackInfoGate = nil }
+    preview.signal()
+    try await waitUntil { self.partRequests.count == 1 }
+    PlaybackURLProtocol.stub.configure { $0.partsGate = nil }
+    await coordinator.resolveTaskForTesting?.value
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.playback.stream.item.id, "cd2")
+    XCTAssertEqual(session.startSeconds, 79)
+    XCTAssertEqual(partRequests.map(\.url.path), Array(repeating: "/Videos/e-s2e3/AdditionalParts", count: 2))
+  }
+
+  func testMultipartStartupTimeoutDoesNotStartAnotherBackgroundLookup() async throws {
+    configureMultipart(firstPlayed: true, secondSeconds: 79)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.partsGate = gate }
+    let coordinator = makeCoordinator(makeService())
+    await run(coordinator, multipartMovie)
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.item.partList, .unavailable(versionItemID: "m1"))
+    PlaybackURLProtocol.stub.configure { $0.partsGate = nil }
+    let (screen, _) = partScreen(coordinator, session)
+    await session.partLoad?.value
+    XCTAssertEqual(partRequests.count, 1)
+    XCTAssertEqual(session.playback.stream.item.id, "m1")
+    XCTAssertEqual(screen.consumePlaybackNotice(), "暂时无法获取分段信息，本次仅播放第一段")
+    screen.stop()
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
+  func testBatchTimeoutLeavesBothInitialAndQueuedPartsEligibleForStartup() async throws {
     let gate = DispatchSemaphore(value: 0)
     defer { for _ in 0..<5 { gate.signal() } }
     let read = PlaybackReporter(scope: makePlaybackScope()).progressRead
@@ -18594,14 +18731,14 @@ extension PlaybackCoordinatorTests {
         scenario.additionalParts["\(Self.lan)|\(item.id)"] = Self.embyEpisodes(#"{"Id":"\#(item.id)-2","Type":"Video"}"#)
       }
     }
-    let batch = Task { try await read.includingParts(items, on: connection) }
+    let batch = Task { try await read.includingParts(items, on: connection, budget: .seconds(1)) }
     try await waitUntil { self.partRequests.count == 4 }
     XCTAssertFalse(partRequests.contains { $0.url.path == "/Videos/e1/AdditionalParts" })
     gate.signal()
     try await waitUntil { self.partRequests.count == 5 }
     let resolved = try await batch.value
     XCTAssertEqual(resolved.dropFirst().filter { $0.parts.count == 2 }.count, 1)
-    XCTAssertEqual(resolved.dropFirst().filter { $0.partList == .unavailable(versionItemID: $0.id) }.count, 3)
+    XCTAssertEqual(resolved.dropFirst().filter { $0.partList == .unresolved }.count, 3)
     XCTAssertEqual(resolved.first?.partList, .unresolved)
     PlaybackURLProtocol.stub.configure {
       $0.partsGate = nil
@@ -18869,9 +19006,11 @@ extension PlaybackCoordinatorTests {
     configureMultipart(firstPlayed: true, secondSeconds: 64)
     // 两个条目碰巧用了相同的源编号，第二段的 404 也不能淘汰主条目记忆。
     PlaybackURLProtocol.stub.configure {
-      let info = #"{"MediaSources":[{"Id":"main","Container":"mkv"},{"Id":"alt","Container":"mp4"}]}"#
-      $0.playbackInfoByItem["\(Self.lan)|m1"] = info
-      $0.playbackInfoByItem["\(Self.lan)|cd2"] = info
+      for id in ["m1", "cd2"] {
+        $0.playbackInfoByItem["\(Self.lan)|\(id)"] = #"""
+          {"MediaSources":[{"Id":"main","ItemId":"\#(id)","Container":"mkv"},{"Id":"alt","Container":"mp4"}]}
+          """#
+      }
     }
     let service = makeService()
     let store = PlaybackVersionStore(profile: service.profileKey)
@@ -18976,7 +19115,7 @@ extension PlaybackCoordinatorTests {
     configureMultipart(episode: true, firstPlayed: true, secondSeconds: 60)
     PlaybackURLProtocol.stub.configure {
       $0.playbackInfoByItem["\(Self.lan)|e-s2e3"] = #"""
-        {"MediaSources":[{"Id":"main","Container":"mkv"},
+        {"MediaSources":[{"Id":"main","ItemId":"e-s2e3","Container":"mkv"},
                          {"Id":"alt","ItemId":"version-b","Name":"第1集 - 中字","Container":"mkv"}]}
         """#
       $0.additionalParts["\(Self.lan)|version-b"] = #"{"Items":[{"Id":"b-2","Type":"Video"}]}"#
@@ -19015,7 +19154,9 @@ extension PlaybackCoordinatorTests {
   func testManualPartPreparationFailureStaysUntilAutomaticAdvanceFails() async throws {
     configureMultipart()
     PlaybackURLProtocol.stub.configure {
-      $0.playbackInfoByItem["\(Self.lan)|m1"] = #"{"MediaSources":[{"Id":"main","Container":"mkv"},{"Id":"alt","Container":"mp4"}]}"#
+      $0.playbackInfoByItem["\(Self.lan)|m1"] = #"""
+        {"MediaSources":[{"Id":"main","ItemId":"m1","Container":"mkv"},{"Id":"alt","Container":"mp4"}]}
+        """#
       $0.playbackInfoByItem["\(Self.lan)|cd2"] = #"{"ErrorCode":"NotAllowed","MediaSources":[]}"#
     }
     let coordinator = makeCoordinator(makeService())

@@ -470,7 +470,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
 
   /// 转成与服务器无关的片源：能否直连在这里按 Emby 的数据算好。
   /// `chapterImage` 按条目 ID、章节序号和版本标签给出章节截图地址；不传时章节不带截图。
-  /// 片源没给 `ItemId` 时截图挂在 `fallbackItemID` 上：只有一个版本时它就是正在播的条目。
+  /// 缺少 `ItemId` 时，只有单版本响应能用主条目的编号读取分段和章节截图。
   /// 外挂字幕的最终准入由调用方给的 `playableExternalSubtitlePositions` 决定：解析交付地址需要服务器地址和密钥，
   /// 只有连接层知道。不传时按静态格式判断（测试和预览用）。
   func serverSource(
@@ -484,13 +484,14 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     }
     let video = mediaStreams.first { $0.streamType == "video" }
     let label = versionLabel
+    let ownerID = trimmedNonEmpty([itemID, fallbackItemID])
     return ServerMediaSource(
-      id: id, itemID: trimmedNonEmpty([itemID]), name: versionName(label: label, video: video),
+      id: id, itemID: ownerID, name: versionName(label: label, video: video),
       container: container, unsupportedReason: unsupported,
       isRemote: isRemote,
       supportsDirectPlay: supportsDirectPlay,
       runtimeSeconds: runTimeTicks.map(EmbyTicks.seconds),
-      chapters: serverChapters(itemID: trimmedNonEmpty([itemID, fallbackItemID]), image: chapterImage),
+      chapters: serverChapters(itemID: ownerID, image: chapterImage),
       markers: markers,
       streams: mediaStreams.map {
         ServerStream(index: $0.index, type: $0.streamType, isExternal: $0.isExternal == true)
@@ -680,6 +681,8 @@ nonisolated struct EmbyChapter: Decodable, Sendable, Equatable {
 
 nonisolated struct EmbyPlaybackInfo: Decodable, Sendable {
   let mediaSources: [EmbyMediaSource]
+  /// 解码时丢弃损坏的版本后，剩下一项也不能认定它属于主条目。
+  let hasSingleSource: Bool
   let playSessionID: String?
   let errorCode: String?
 
@@ -694,6 +697,7 @@ nonisolated struct EmbyPlaybackInfo: Decodable, Sendable {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     playSessionID = try? container.decodeIfPresent(String.self, forKey: .playSessionID)
     errorCode = try? container.decodeIfPresent(String.self, forKey: .errorCode)
+    hasSingleSource = (try? container.nestedUnkeyedContainer(forKey: .mediaSources).count) == 1
     do {
       mediaSources = try LossyDecodable<EmbyMediaSource>.decodeArray(in: container, forKey: .mediaSources)
     } catch where errorCode?.isEmpty == false {

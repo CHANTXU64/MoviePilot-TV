@@ -197,7 +197,9 @@ struct PreparedPlayback {
     item = original?.item ?? stream.item
     versionSource = original?.versionSource ?? stream.source
     versionSources = original?.versionSources ?? stream.sources
-    if let version = item.partList.versionItemID, version != (versionSource.itemID ?? item.id) {
+    if item.hasMultipleParts, versionSource.itemID == nil {
+      item.partList = .unavailable(versionItemID: nil)
+    } else if item.partList.versionItemID != versionSource.itemID {
       item.partList = .unresolved
     }
     workTMDBID = original?.workTMDBID
@@ -206,8 +208,7 @@ struct PreparedPlayback {
     let unprobedDisc = stream.source.isOpticalDisc && (stream.source.runtimeSeconds ?? 0) <= 0
     // 剧集列表可能不带版本。起播时已有完整的可播版本，按和详情页相同的规则判断条目时长是不是花絮的
     // （`PlaybackVersionPolicy.itemRuntimeUse`）；所选版本有片长时用不到这个回退值。
-    let otherVersion = stream.item.hasMultipleParts && (stream.source.itemID.map { $0 != stream.item.id }
-      ?? (stream.sources.count > 1))
+    let otherVersion = stream.item.hasMultipleParts && stream.source.itemID != stream.item.id
     if unprobedDisc || otherVersion {
       fallbackDuration = nil
     } else if let duration = stream.item.runtimeSeconds,

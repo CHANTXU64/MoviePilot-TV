@@ -129,7 +129,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   }
 
   private func sources(in info: EmbyPlaybackInfo, for item: ServerMediaItem) -> [ServerMediaSource] {
-    let fallbackItemID = info.mediaSources.count == 1 ? item.id : nil
+    let fallbackItemID = info.hasSingleSource ? item.id : nil
     return info.mediaSources.map { source in
       let positions = Set(resolvedExternalSubtitles(of: source).map { $0.position })
       return source.serverSource(
@@ -194,7 +194,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     let streamURL = try await perform(.readPlaybackInfo) {
       try client.directStreamURL(itemID: item.id, selection: selection, playSessionID: info.playSessionID)
     }
-    let fallbackItemID = info.mediaSources.count == 1 ? item.id : nil
+    let fallbackItemID = info.hasSingleSource ? item.id : nil
     // 与版本列表共用外挂字幕准入规则，保证轨道表和播放载荷一致。
     let selectedSubtitles = resolvedExternalSubtitles(of: selection.source)
     logSkippedExternalSubtitles(

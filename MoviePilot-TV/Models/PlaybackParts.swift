@@ -3,7 +3,8 @@ import Foundation
 /// 单段由条目的 partCount 判断。多段列表只对所选版本有效，失败后本次起播不重复等待。
 nonisolated enum PlaybackPartList: Equatable, Sendable {
   case unresolved
-  case unavailable(versionItemID: String)
+  /// 多版本缺少所选版本的条目编号时为 nil，也不能借用主条目的列表。
+  case unavailable(versionItemID: String?)
   case loaded([PlaybackPart])
 
   var versionItemID: String? {
