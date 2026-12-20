@@ -205,22 +205,6 @@ private extension Character {
   }
 }
 
-/// 热度加分：按来源热度口径归一化，避免不同来源量级混算。
-/// - TMDB 热度指数（常见 0.5~1900）用 log10 基数 3；
-/// - AniList 收藏数（常见数千~数十万）用 log10 基数 6；
-/// - 其余来源无热度或口径不可比，返回 0。
-func popularityBoost(source: String?, popularity: Double) -> Int {
-  guard popularity > 0 else { return 0 }
-  let base: Double
-  switch source?.lowercased() {
-  case "themoviedb": base = 3
-  case "anilist": base = 6
-  default: return 0
-  }
-  let normalized = min(log10(1 + popularity) / base, 1)
-  return Int((normalized * 149).rounded())
-}
-
 @MainActor
 class SearchViewModel: ObservableObject {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
@@ -243,7 +227,11 @@ class SearchViewModel: ObservableObject {
   }
 
   /// 聚合搜索使用的媒体来源。页面不提供选择，始终跟随设置里的默认来源。
-  @Published var mediaSearchSource: MediaSearchSource?
+  @Published var mediaSearchSource: MediaSearchSource? {
+    didSet {
+      if oldValue != mediaSearchSource { resetSuggestions() }
+    }
+  }
 
   // MARK: - 聚合搜索状态
 
@@ -258,7 +246,7 @@ class SearchViewModel: ObservableObject {
 
   /// 正在跑（或刚发起）的那一次检索。
   private var requestedTarget: UnifiedSearchTarget?
-  /// 屏幕上这批内容对应的检索；只有真的换入内容才更新。
+  /// 屏幕上可交互结果的检索身份。只保留旧卡片时为空。
   private var displayedTarget: UnifiedSearchTarget?
   /// 最近一次跑完（有结果，或确认没有结果）的检索，用来挡住同一个目标的重复请求。
   private var completedTarget: UnifiedSearchTarget?
@@ -439,8 +427,13 @@ class SearchViewModel: ObservableObject {
       }.max() ?? -1
     }
 
-    var scoredItems: [(item: BestResultItem, score: Int, popularity: Double, boost: Int)] = []
-    var candidateSources = Set<String>()
+    var scoredItems: [(item: BestResultItem, score: Int, boost: Int)] = []
+    var sources = Set<String>()
+    func popularityBoost(_ value: Double, source: String?, person: Bool = false) -> Int {
+      guard let source = MediaIdentifier.normalizedString(source)?.lowercased() else { return 0 }
+      sources.insert(source)
+      return MediaPopularity.points(value, scale: MediaPopularity.scale(source: source, person: person)) ?? 0
+    }
 
     // 1. 处理媒体搜索结果 (电影/电视剧)
     for mediaItem in media {
@@ -464,12 +457,11 @@ class SearchViewModel: ObservableObject {
       let maxS = bestScore(Set(candidates), yearMatches)
       let pop = mediaItem.popularity ?? 0
       let hasNoPoster = mediaItem.poster_path == nil || mediaItem.poster_path?.isEmpty == true
-      let boost = popularityBoost(source: mediaItem.source, popularity: pop)
 
       // 过滤匹配度极低且无海报的结果，减少噪音
       if !(hasNoPoster && maxS < 50 && pop < 1) {
-        if let source = mediaItem.source, !source.isEmpty { candidateSources.insert(source) }
-        scoredItems.append((item: .media(mediaItem), score: maxS, popularity: pop, boost: boost))
+        let boost = popularityBoost(pop, source: mediaItem.source)
+        scoredItems.append((item: .media(mediaItem), score: maxS, boost: boost))
       }
     }
 
@@ -495,11 +487,10 @@ class SearchViewModel: ObservableObject {
       let maxS = bestScore(Set(candidates), yearMatches)
       let pop = mediaItem.popularity ?? 0
       let hasNoPoster = mediaItem.poster_path == nil || mediaItem.poster_path?.isEmpty == true
-      let boost = popularityBoost(source: mediaItem.source, popularity: pop)
 
       if !(hasNoPoster && maxS < 50 && pop < 1) {
-        if let source = mediaItem.source, !source.isEmpty { candidateSources.insert(source) }
-        scoredItems.append((item: .media(mediaItem), score: maxS, popularity: pop, boost: boost))
+        let boost = popularityBoost(pop, source: mediaItem.source)
+        scoredItems.append((item: .media(mediaItem), score: maxS, boost: boost))
       }
     }
 
@@ -517,11 +508,10 @@ class SearchViewModel: ObservableObject {
       // 会把「有可渲染 avatar 但无 profile_path」的豆瓣等来源人物当成无图低质结果排除，
       // 而同一人仍会出现在下方人物行（卡片用 source-aware 判定能渲染出图）。
       let hasNoProfileImage = !personItem.hasUsableProfileImage(using: apiService)
-      let boost = popularityBoost(source: personItem.source, popularity: pop)
 
       if !(hasNoProfileImage && maxS < 50 && pop < 1) {
-        if let source = personItem.source, !source.isEmpty { candidateSources.insert(source) }
-        scoredItems.append((item: .person(personItem), score: maxS, popularity: pop, boost: boost))
+        let boost = popularityBoost(pop, source: personItem.source, person: true)
+        scoredItems.append((item: .person(personItem), score: maxS, boost: boost))
       }
     }
 
@@ -533,32 +523,30 @@ class SearchViewModel: ObservableObject {
         !$0.isEmpty
       }
       let maxS = bestScore(Set(titles), true)
-      // 订阅分享无真实热度（复用次数与媒体热度口径不同），固定小值参与加权。
-      let pop = 0.6
       let hasNoPoster = shareItem.poster_path == nil || shareItem.poster_path?.isEmpty == true
-      let boost = popularityBoost(source: "themoviedb", popularity: pop)
 
       // 分享结果通常比较优质，放宽准入
       if !(hasNoPoster && maxS < 0) {
-        scoredItems.append((item: .media(shareItem), score: maxS, popularity: pop, boost: boost))
+        scoredItems.append((item: .media(shareItem), score: maxS, boost: 0))
       }
     }
 
-    // 候选池出现多个媒体来源（订阅分享不计）时热度口径不可比，全部不计算热度。
-    if candidateSources.count > 1 {
-      scoredItems = scoredItems.map {
-        (item: $0.item, score: $0.score, popularity: $0.popularity, boost: 0)
+    // 热度仅在同一文本匹配档内加分。混合口径和同分保留上游顺序，分享复用数不参与比较。
+    func band(_ score: Int) -> Int {
+      switch score {
+      case 1000...: 4
+      case 600...: 3
+      case 300...: 2
+      case 0...: 1
+      default: 0
       }
     }
-
-    // 核心排序逻辑：按“匹配分值 + 热度加分”倒序，总分相同时按热度倒序
+    let comparable = sources.count <= 1
     scoredItems.sort {
-      let lhsTotal = $0.score + $0.boost
-      let rhsTotal = $1.score + $1.boost
-      if lhsTotal != rhsTotal {
-        return lhsTotal > rhsTotal
-      }
-      return $0.popularity > $1.popularity
+      let lhs = band($0.score), rhs = band($1.score)
+      if lhs != rhs { return lhs > rhs }
+      if !comparable { return $0.score > $1.score }
+      return $0.score + $0.boost > $1.score + $1.boost
     }
 
     // 取前 12 个结果，并根据 ID 去重
@@ -839,7 +827,7 @@ class SearchViewModel: ObservableObject {
 
   private func handleQueryChange() {
     cancelUnifiedDebounce()
-    refreshSuggestions()
+    resetSuggestions(keepingLocal: !normalizedQuery.isEmpty)
     guard searchType == .unified else { return }
     // 换了词，上一轮的失败提示不再对应搜索框里的内容。
     failedSearch = nil
@@ -857,15 +845,16 @@ class SearchViewModel: ObservableObject {
     guard isComposingQuery != isComposing else { return }
     isComposingQuery = isComposing
     if isComposing {
+      resetSuggestions()
       cancelUnifiedDebounce()
       return
     }
     let committed = text?.trimmingCharacters(in: .whitespacesAndNewlines)
     if let committed { committedQuery = committed }
+    // 上屏通知可能早于绑定值到达。三个标签都等 handleQueryChange 收到新文字再查。
+    if let committed, committed != normalizedQuery { return }
     refreshSuggestions()
     guard searchType == .unified else { return }
-    // 通知先于绑定值到达：搜索框的值还是组词前的内容，等值变过来由 `handleQueryChange` 排。
-    if let committed, committed != normalizedQuery { return }
     scheduleUnifiedAutoSearch(afterDebounce: true)
   }
 
@@ -876,6 +865,7 @@ class SearchViewModel: ObservableObject {
   /// 只清组词标记的话，防抖照样会在后台发请求。
   func pauseAutoSearch() {
     isAutoSearchSuspended = true
+    resetSuggestions()
     isComposingQuery = false
     cancelUnifiedDebounce()
     // 防抖结束后，分页器和共享取数器各自持有任务。离页时一并停止，保留已发布的卡片。
@@ -912,17 +902,70 @@ class SearchViewModel: ObservableObject {
     apiService.accountData.recordSearch(term)
   }
 
-  /// 按当前搜索框内容重算补全候选。三个标签都用同一份库。
-  func refreshSuggestions() {
-    let normalized = normalizedQuery
-    let next =
-      normalized.isEmpty
-      ? []
-      : apiService.accountData.suggestions(for: normalized)
-    if next != suggestions { suggestions = next }
+  /// 压入详情时保留搜索结果和分页状态，返回根页只重新查本地补全。
+  var isSearchRootVisible = true {
+    didSet { if oldValue != isSearchRootVisible { resetSuggestions() } }
   }
 
+  private var suggestionTask: Task<Void, Never>?
+  /// 只有在本次输入和搜索范围内发起的聚合请求才可以补全；卡片可以比这次输入保留更久。
+  private var suggestionRun: SearchRunGate.Run?
+
+  /// 连续打字时本地候选直接换成新结果，临时补入的名字随本轮检索一起失效。
+  private var localSuggestions: [String] = []
+
+  private func resetSuggestions(keepingLocal: Bool = false) {
+    suggestionRun = nil
+    if !keepingLocal { localSuggestions = [] }
+    if suggestions != localSuggestions { suggestions = localSuggestions }
+    refreshSuggestions()
+  }
+
+  func refreshSuggestions() {
+    suggestionTask?.cancel()
+    let query = normalizedQuery
+    let scope = apiService.accountData
+    guard isSearchRootVisible, !query.isEmpty, !isComposingQuery, !isAutoSearchSuspended,
+      let account = scope.searchAccount, canAccess(searchType)
+    else {
+      localSuggestions = []
+      if !suggestions.isEmpty { suggestions = [] }
+      return
+    }
+    let snapshot = scope.suggestionSnapshot
+    let people = searchType == .unified
+    let history = scope.recentSearches
+    let temporary = people && suggestionRun != nil && unifiedResultsMatchQuery ? bestResults : []
+    let revision = scope.store.searchSuggestions.revision
+    suggestionTask = Task { [weak self] in
+      var next = await snapshot.lookup(query, people: people, history: history)
+      guard !Task.isCancelled, let self, scope.searchAccount == account,
+        scope.store.searchSuggestions.revision == revision else { return }
+      localSuggestions = next
+      if next.count < 3, !temporary.isEmpty {
+        let term = SearchSuggestionIndex.Entry.normalized(query)
+        var seen = Set(next.map(SearchSuggestionIndex.Entry.normalized))
+        for item in temporary {
+          let candidate: SuggestionName? = switch item {
+          case .media(let media): media.subscribeShare == nil ? media.suggestionName : nil
+          case .person(let person): person.suggestionName
+          }
+          guard let name = candidate, let match = SearchSuggestionIndex.Entry(name).match(term),
+            seen.insert(match.key).inserted else { continue }
+          next.append(match.text)
+          if next.count == 3 { break }
+        }
+      }
+      if next != suggestions { suggestions = next }
+    }
+  }
+
+  #if TESTING
+    func waitForSuggestions() async { await suggestionTask?.value }
+  #endif
+
   private func handleSearchTypeChange() {
+    resetSuggestions()
     // 切进聚合标签时，聚合结果必须马上对得上搜索框里的文字，不等防抖。
     guard searchType == .unified else { return }
     cancelUnifiedDebounce()
@@ -1056,6 +1099,8 @@ class SearchViewModel: ObservableObject {
     defer { endUnifiedRun(run, didComplete: didComplete) }
 
     isUnifiedSearching = true
+    if suggestionRun != nil { resetSuggestions(keepingLocal: true) }
+    suggestionRun = isSearchRootVisible && searchType == .unified ? run : nil
     // 加载中保留上一轮结果，只把「已搜过」放下来，避免旧结果被当成新查询的结果。
     unifiedHasSearched = false
     requestedTarget = target
@@ -1063,7 +1108,8 @@ class SearchViewModel: ObservableObject {
     // 一次检索就是一次记录边界：同一个词重新搜过之后，焦点再进来还能再记一次
     // （设置页清空记录后重新搜索也靠它）。
     recordedUnifiedQuery = nil
-    // 上一轮的卡片暂留作展示，不能再为旧词翻页或重试。
+    // 上一轮卡片只供展示。即使重搜相同的词，临时补全和焦点记录也要等本轮换入结果。
+    displayedTarget = nil
     installedPaginators?.stop(.retire)
     inFlightPaginators?.stop(.retire)
     inFlightPaginators = nil
@@ -1155,11 +1201,8 @@ class SearchViewModel: ObservableObject {
       return
     }
     guard !hasNoResult else {
-      // 搜过但没结果：上一轮列表保持不动，只给一行说明，避免整块空态闪一下。
-      // 屏幕上的卡片不是这次搜索的，所以只记「跑完了」，不动 `displayedTarget`：
-      // 聚焦旧卡片时不会被记成这个词，也不会把这批旧内容标到新词上。
+      // 空结果也结束本轮检索，屏幕保留旧卡片，但没有可用的显示目标。
       completedTarget = target
-      // 确认无结果也是这一轮跑完的结论，记下提交词；屏幕上的卡片仍由 `displayedTarget` 决定。
       unifiedQuery = searchQuery
       emptyResultHint = "没有找到“\(searchQuery)”相关结果"
       didComplete = true
@@ -1190,6 +1233,11 @@ class SearchViewModel: ObservableObject {
     requestedTarget = nil
     isUnifiedSearching = false
     unifiedHasSearched = didComplete && unifiedRuns.isCurrent(run)
+    if suggestionRun === run, unifiedResultsMatchQuery {
+      refreshSuggestions()
+    } else {
+      suggestionRun = nil
+    }
     unifiedRuns.end(run)
   }
 

@@ -54,6 +54,7 @@ class MediaDetailViewModel: ObservableObject {
   @Published var isUsingPosterAsBackdrop = false
 
   // 分页加载器
+  private let relatedPeople: RelatedSuggestions
   let recommendPaginator: Paginator<MediaInfo>
   let similarPaginator: Paginator<MediaInfo>
   let actorsPaginator: Paginator<Person>
@@ -306,6 +307,9 @@ class MediaDetailViewModel: ObservableObject {
     self.backgroundUrl = initialBackground.url
     self.isUsingPosterAsBackdrop = initialBackground.isPoster
 
+    let people = RelatedSuggestions(scope: apiService.accountData, people: true)
+    self.relatedPeople = people
+
     // --- Paginator for Recommend ---
     // ⚠️ 闭包 capture box（引用类型），而非 capture init 时的 detail 值。
     // applyFullDetail 会更新 box.value，让闭包读取完整数据。
@@ -330,9 +334,7 @@ class MediaDetailViewModel: ObservableObject {
       onReset: { @MainActor in
         recommendSeenKeys.removeAll()
       },
-      onPageLoaded: { @MainActor [apiService] items in
-        apiService.accountData.collectSearchMedia(items)
-      }
+      onPageLoaded: apiService.accountData.relatedMediaCollector()
     )
 
     // --- Paginator for Similar Media ---
@@ -357,9 +359,7 @@ class MediaDetailViewModel: ObservableObject {
       onReset: { @MainActor in
         similarSeenKeys.removeAll()
       },
-      onPageLoaded: { @MainActor [apiService] items in
-        apiService.accountData.collectSearchMedia(items)
-      }
+      onPageLoaded: apiService.accountData.relatedMediaCollector()
     )
 
     // --- Paginator for Actors ---
@@ -377,9 +377,7 @@ class MediaDetailViewModel: ObservableObject {
       imageWarmURLsProvider: { [apiService] item in
         [item.imageURLs(using: apiService).profile].compactMap(\.self)
       },
-      onPageLoaded: { @MainActor [apiService] items in
-        apiService.accountData.collectSearchPersons(items)
-      }
+      onPageLoaded: { items in people.collectPersons(items, source: box.value.source) }
     )
 
     self.doubanCommentsPaginator = Self.makeDoubanDiscussionPaginator(
@@ -594,9 +592,7 @@ class MediaDetailViewModel: ObservableObject {
         seenKeys.removeAll()
         pinnedSourceBox.value = nil
       },
-      onPageLoaded: { @MainActor [apiService] items in
-        apiService.accountData.collectSearchMedia(items)
-      }
+      onPageLoaded: apiService.accountData.relatedMediaCollector()
     )
   }
 
@@ -628,9 +624,7 @@ class MediaDetailViewModel: ObservableObject {
       onReset: { @MainActor in
         seenKeys.removeAll()
       },
-      onPageLoaded: { @MainActor [apiService] items in
-        apiService.accountData.collectSearchMedia(items)
-      }
+      onPageLoaded: apiService.accountData.relatedMediaCollector()
     )
   }
 
@@ -1919,10 +1913,10 @@ class MediaDetailViewModel: ObservableObject {
     // 从完整详情中派生演职员数据，作为 API 加载前的快速初始显示
     let directors = fullDetail.resolvedDirectors
     uniqueDirectors = StaffManager.processCrew(persons: directors, apiService: apiService)
-    // 导演等单独字段不走分页器，单独把名字交给搜索补全。
-    apiService.accountData.collectSearchPersons(uniqueDirectors)
+    // 从完整演职员里选热门人物，分页返回的其他人共用剩余额度。
+    relatedPeople.collectPersons(uniqueDirectors + (fullDetail.actors ?? []), source: fullDetail.source)
     // 详情本身的片名也收：从主屏货架、链接直接打开的详情，片名没在任何列表里出现过。
-    apiService.accountData.collectSearchMedia([fullDetail])
+    apiService.accountData.collectSearchMedia([fullDetail], tier: .personal)
     heroTopStaff = StaffManager.getTopGroupedStaff(from: directors, count: 1)
     // F-050：**先去重、再取前四**，不要反过来。
     //

@@ -29,6 +29,7 @@ struct ImageNavigationDestination: View {
             title: routeMedia.title ?? "合集详情",
             collectionId: collectionID,
             imageLifecycle: lifecycle,
+            suggestionName: routeMedia.suggestionName,
             allowsRequests: allowsRequests,
             previewPosterURL: entry.loadingPosterURL,
             preparedItems: entry.cachedContent?.collectionItems,

@@ -36,6 +36,46 @@ final class HomeViewModelMediaServerSnapshotTests: XCTestCase {
     return service
   }
 
+  func testCompletionRespectsCatalogAndEachServersOrdering() async throws {
+    let service = makeService()
+    service.currentUserForTesting = Token(
+      access_token: "snapshot-token", token_type: "bearer", super_user: FlexibleBool(true),
+      permissions: ["discovery": true], user_id: 12, user_name: "snapshot-admin", avatar: nil)
+    let scope = service.accountData
+    await scope.store.searchSuggestions.prepare(accountKey: try XCTUnwrap(scope.searchAccount?.key))
+    let first = (1...6).map { "系列乙\($0)" }
+    let second = (1...6).map { "系列甲\($0)" }
+    let stub = HomeMediaServerSnapshotURLProtocol.stub
+    stub.setLatestResult(server: "plex", .success(second))
+    stub.setLatestResult(server: "emby", .success(first))
+    let model = HomeViewModel(apiService: service)
+    await model.refreshData()
+    XCTAssertEqual(model.latestMediaServers, ["emby", "plex"])
+    XCTAssertEqual(scope.suggestionSnapshot.matches("系列"), Array((first + second).prefix(10)))
+    model.selectedLatestMediaServer = "plex"
+    await model.refreshData()
+    XCTAssertEqual(scope.suggestionSnapshot.matches("系列"), Array((first + second).prefix(10)))
+  }
+
+  func testLatestTitlesExcludeDeviceNamesFromCompletionOnly() async throws {
+    let service = makeService()
+    service.currentUserForTesting = Token(
+      access_token: "snapshot-token", token_type: "bearer", super_user: FlexibleBool(true),
+      permissions: ["discovery": true], user_id: 11, user_name: "snapshot-admin", avatar: nil)
+    let scope = service.accountData
+    let key = try XCTUnwrap(scope.searchAccount?.key)
+    await scope.store.searchSuggestions.prepare(accountKey: key)
+    let titles = ["MOV2356", "IMG_20261220_123456", "视频.mp4", "2046", "生日快乐"]
+    HomeMediaServerSnapshotURLProtocol.stub.setLatestResult(server: "emby", .success(titles))
+    let model = HomeViewModel(apiService: service)
+    await model.refreshData()
+    XCTAssertEqual(model.latestMedia.map(\.title), titles)
+    XCTAssertEqual(scope.suggestionSnapshot.matches("20"), ["2046"])
+    XCTAssertEqual(scope.suggestionSnapshot.matches("生日"), ["生日快乐"])
+    XCTAssertEqual(scope.suggestionSnapshot.matches("mov"), [])
+    XCTAssertEqual(scope.suggestionSnapshot.matches("视频"), [])
+  }
+
   func testServerFailureKeepsPreviousSnapshotWhileOthersUpdate() async throws {
     let service = makeService()
     let viewModel = HomeViewModel(apiService: service)

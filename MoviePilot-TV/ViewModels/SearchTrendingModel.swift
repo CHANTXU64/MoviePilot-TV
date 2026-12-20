@@ -27,7 +27,7 @@ final class SearchTrendingModel: ObservableObject {
 
   private let apiService: APIService
   private let fetchRecommend: @MainActor (String) async throws -> [MediaInfo]
-  private let fetchSubscriptionShares: @MainActor (String) async throws -> [MediaInfo]
+  private let fetchSubscriptionShares: @MainActor (String) async throws -> [SubscribeShare]
   private let runs: SearchRunGate
   @Published private var loadedRequest: Request?
   @Published private(set) var interruptedRequest: Request?
@@ -36,7 +36,7 @@ final class SearchTrendingModel: ObservableObject {
   init(
     apiService: APIService,
     fetchRecommend: (@MainActor (String) async throws -> [MediaInfo])? = nil,
-    fetchSubscriptionShares: (@MainActor (String) async throws -> [MediaInfo])? = nil
+    fetchSubscriptionShares: (@MainActor (String) async throws -> [SubscribeShare])? = nil
   ) {
     self.apiService = apiService
     self.fetchRecommend =
@@ -45,9 +45,7 @@ final class SearchTrendingModel: ObservableObject {
       }
     self.fetchSubscriptionShares =
       fetchSubscriptionShares ?? { [apiService] path in
-        try await apiService.fetchSubscriptionShares(path: path, page: 1).map { share in
-          share.toMediaInfo(includeShareMetadata: false)
-        }
+        try await apiService.fetchSubscriptionShares(path: path, page: 1)
       }
     self.runs = SearchRunGate(apiService: apiService, permission: .discovery)
   }
@@ -114,9 +112,15 @@ final class SearchTrendingModel: ObservableObject {
     }
 
     do {
-      let fetched = try await (request.isSubscriptionShare
-        ? fetchSubscriptionShares(request.requestPath)
-        : fetchRecommend(request.requestPath))
+      let fetched: [MediaInfo]
+      let shares: [SubscribeShare]
+      if request.isSubscriptionShare {
+        shares = try await fetchSubscriptionShares(request.requestPath)
+        fetched = shares.map { $0.toMediaInfo(includeShareMetadata: false) }
+      } else {
+        shares = []
+        fetched = try await fetchRecommend(request.requestPath)
+      }
       // 切账号或撤权后，旧请求不得把结果写进新会话的页面。
       guard runs.isCurrent(run), canPublish(request),
         request.profileKey == apiService.profileKey
@@ -127,7 +131,12 @@ final class SearchTrendingModel: ObservableObject {
       displayedRequest = request
       loadedRequest = request
       // 热门行和推荐页一样是浏览到的卡片，名字收进补全库。
-      apiService.accountData.collectSearchMedia(items)
+      if request.isSubscriptionShare {
+        // 卡片允许回退到自定义分享标题；补全只取分享指向的片名。
+        apiService.accountData.collectSearchNames(shares.compactMap(\.name))
+      } else {
+        apiService.accountData.collectSearchMedia(items)
+      }
     } catch is CancellationError {
       // 离页和旧实例不发布。当前页面的 API 中断保留手动恢复入口，不自动循环请求。
       guard runs.isCurrent(run), canPublish(request), request.profileKey == apiService.profileKey

@@ -261,26 +261,18 @@ final class AccountDataScope {
     store.searchHistory.record(term, accountKey: searchAccount?.key)
   }
 
-  func suggestions(for query: String) -> [String] {
-    store.searchSuggestions.suggestions(for: query, accountKey: searchAccount?.key)
+  var suggestionSnapshot: SearchSuggestionSnapshot {
+    store.searchSuggestions.snapshot(accountKey: searchAccount?.key)
   }
 
   var hasSearchSuggestions: Bool {
     store.searchSuggestions.hasRecords(accountKey: searchAccount?.key)
   }
 
-  func collectSearchNames(_ names: [String]) {
+  func collectSuggestions(_ names: [SuggestionName], tier: SuggestionTier) {
     guard let service = validService, allowsPreferenceWrite(.maintenance, service: service),
       let account = service.session.account else { return }
-    store.searchSuggestions.record(names, accountKey: account.key)
-  }
-
-  func collectSearchMedia(_ media: [MediaInfo]) {
-    collectSearchNames(media.compactMap(\.cleanedTitle))
-  }
-
-  func collectSearchPersons(_ persons: [Person]) {
-    collectSearchNames(persons.compactMap(\.name))
+    store.searchSuggestions.collect(names, tier: tier, accountKey: account.key)
   }
 
   @discardableResult
