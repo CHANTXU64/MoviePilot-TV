@@ -31,6 +31,9 @@ extension VideoPlayer {
         /// 这次打开面板后还没滚到正在播的那一项。
         @State
         private var needsScrollToCurrent = false
+        /// 延后到当前轮布局提交后再滚，避免复用的托管控制器重挂时在惰性横排排版前同步滚动。
+        @State
+        private var scrollTask: Task<Void, Never>?
 
         private let data: Data
         private let currentElementID: Data.Element.ID?
@@ -87,21 +90,36 @@ extension VideoPlayer {
                     rowWidth = width
                     scrollToCurrentIfNeeded(reader)
                 }
+                .onChange(of: currentElementID) {
+                    scrollToCurrentIfNeeded(reader)
+                }
                 // 面板每次打开，托管它的视图都会重新出现：按此刻在播的位置滚，不沿用上次打开时的。
                 .onAppear {
                     needsScrollToCurrent = true
-                    scrollToCurrentIfNeeded(reader)
+                    scrollTask?.cancel()
+                    scrollTask = Task { @MainActor in
+                        scrollToCurrentIfNeeded(reader)
+                    }
+                }
+                .onDisappear {
+                    scrollTask?.cancel()
+                    scrollTask = nil
+                    needsScrollToCurrent = false
                 }
             }
         }
 
         /// `scrollTo` 按横排当时的宽度对齐锚点：面板刚出现、横排还没排版（宽度为 0）时滚，
-        /// 第一张卡会被推到屏幕左边外面一截，所以等有了实际宽度再滚。
+        /// 第一张卡会被推到屏幕左边外面一截，所以等有了实际宽度和目标项再滚。
         private func scrollToCurrentIfNeeded(_ reader: ScrollViewProxy) {
-            guard needsScrollToCurrent, rowWidth > StillCardLayout.size.width else { return }
+            guard needsScrollToCurrent,
+                  rowWidth > StillCardLayout.size.width,
+                  let currentElementID
+            else { return }
 
             needsScrollToCurrent = false
-            guard let currentElementID else { return }
+            scrollTask?.cancel()
+            scrollTask = nil
 
             reader.scrollTo(
                 currentElementID,
