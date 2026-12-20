@@ -63,10 +63,9 @@ struct PlaybackProgressRead {
       if first != nil || (key.versionItemID != nil && shared?.target == key) {
         firstDuration = progress.durationSeconds
       }
-      // 列表加载前也要用所选首段的续播点判断从哪一段开始，远端写入目标仍是原文件。
       result.record(WatchProgress(
-        itemID: item.id, completed: progress.completed, positionSeconds: progress.positionSeconds,
-        durationSeconds: firstDuration, playedAt: progress.playedAt))
+        itemID: progress.itemID, completed: progress.completed, positionSeconds: progress.positionSeconds,
+        durationSeconds: firstDuration, playedAt: progress.playedAt), firstPartID: key.versionItemID)
     }
     if let parts {
       for progress in parts.values where progress.itemID != key.versionItemID { result.record(progress) }
@@ -206,6 +205,7 @@ extension PlaybackVersion {
   /// 选集时取得的分段列表只能给同一版本用。首段时长以本次选择为准，切段时保留此前实测值。
   var resolvedItem: ServerMediaItem {
     var result = item
+    if item.pendingFirstPart?.id != source.itemID { result.pendingFirstPart = nil }
     if item.hasMultipleParts, source.itemID == nil {
       result.partList = .unavailable(versionItemID: nil)
     } else if item.partList.versionItemID != source.itemID {
@@ -218,8 +218,8 @@ extension PlaybackVersion {
 
   func firstPart(in item: ServerMediaItem, pending: Double? = nil) -> PlaybackPart? {
     guard let id = source.itemID else { return nil }
-    if let first = item.parts.first { return first }
-    var first = PlaybackPart(item, id: id)
+    if let first = item.parts.first, first.id == id { return first }
+    var first = item.pendingFirstPart.flatMap { $0.id == id ? $0 : nil } ?? PlaybackPart(item, id: id)
     first.runtimeSeconds = durationSeconds(pending: pending)
     return first
   }
@@ -257,7 +257,7 @@ extension PlaybackPlan {
       connection: connection, stream: stream, episode: episode, moviePilot: moviePilot, mainVersion: version, partIndex: partIndex)
     result.item = item
     result.workTMDBID = workTMDBID
-    if !result.isAdditionalPart { result.pendingFirstPartDuration = pending }
+    result.pendingFirstPartDuration = pending
     return result
   }
 }
@@ -271,13 +271,29 @@ extension PreparedPlayback {
     item.hasMultipleParts && !isExtraVersion && item.partList == .unresolved
   }
 
-  /// 首段与主条目共用观看记录，但片长和后续段都归所选版本。
+  /// 首段可能有独立观看记录。片长和后续段都归所选版本。
   var firstPart: PlaybackPart? {
     version.firstPart(in: item, pending: pendingFirstPartDuration)
   }
 
   var currentPartIndex: Int? {
     item.parts.indices.contains(partIndex) ? partIndex : nil
+  }
+
+  /// 同一版本内的时间轴和续播判断共用实测片长，即使离开该段时还不能写进度。
+  mutating func retainPartDurations(from previous: Self, measured: Double?) {
+    guard item.hasMultipleParts, let firstID = versionSource.itemID, firstID == previous.versionSource.itemID else { return }
+    pendingFirstPartDuration = previous.pendingFirstPartDuration
+    if !previous.isAdditionalPart, let measured {
+      pendingFirstPartDuration = measured
+    } else if previous.isAdditionalPart, let measured,
+      let index = item.parts.firstIndex(where: { $0.id == previous.stream.item.id })
+    {
+      item.parts[index].runtimeSeconds = measured
+    }
+    if let pendingFirstPartDuration, !item.parts.isEmpty {
+      item.parts[0].runtimeSeconds = pendingFirstPartDuration
+    }
   }
 
   func switchingPart(to id: String, in scope: PlaybackScope) async throws -> Self {

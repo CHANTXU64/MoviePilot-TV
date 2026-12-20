@@ -164,7 +164,6 @@ nonisolated enum PlaybackVersionPolicy {
     from sources: [Candidate], preference: Preference = .automatic, excluding: Set<String> = []
   ) -> Result<Choice, PlaybackUnsupported> {
     let playable = sources.indices.filter { sources[$0].unsupported == nil }
-    guard !playable.isEmpty else { return .failure(sources.first?.unsupported ?? .noSource) }
     let roles = roles(playable.map { (sources[$0].seconds, sources[$0].hint) })
     typealias Version = (index: Int, source: Candidate, role: Role)
     let versions: [Version] = zip(playable, roles).map { index, role in (index, sources[index], role) }
@@ -179,7 +178,8 @@ nonisolated enum PlaybackVersionPolicy {
         return .failure(sources[index].unsupported ?? .noSource)
       }
       return pick(target, preference == .manual(id) ? .manual : .fallback)
-    case .automatic, .remembered: break
+    case .automatic, .remembered:
+      guard !playable.isEmpty else { return .failure(sources.first?.unsupported ?? .noSource) }
     }
 
     let candidates = versions.filter {
@@ -209,7 +209,7 @@ nonisolated enum PlaybackVersionPolicy {
       let a = $0.source, b = first.source
       guard a.decode == .hardware, let x = a.seconds, let y = b.seconds, x > 0, y > 0, abs(x - y) < 60,
         let newRange = a.rangeKey, let originalRange = b.rangeKey else { return false }
-      return !hasLowerResolution(a, than: b) && (originalRange == "none" || newRange == originalRange)
+      return !hasLowerResolution(a, than: b) && (b.range == .sdr || newRange == originalRange)
     } : nil
     let chosen = replacement ?? first
     // 原盘经常缺少画质信息，只有双方都已知且确认降质时才跳过。

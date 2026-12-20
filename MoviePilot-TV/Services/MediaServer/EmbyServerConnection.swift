@@ -178,7 +178,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   ) -> PlaybackSelection {
     let version = PlaybackVersion(item: item, sources: sources, choice: selection.choice, preference: preference)
     let playSessionID = info.playSessionID
-    return PlaybackSelection(version: version) {
+    return PlaybackSelection(version: version, streamItemID: item.id) {
       if selection.source.isUnresolvedSTRM {
         Logger.info("[Playback] Emby 尚未读到 STRM 的媒体信息，尝试由服务器取流")
       }

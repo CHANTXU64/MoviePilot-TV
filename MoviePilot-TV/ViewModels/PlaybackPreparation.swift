@@ -105,13 +105,14 @@ enum PlaybackPreparation {
 
   /// 沿用已核对的文件和剧集上下文，替代版本仍由连接按自动选版顺序选择。
   static func prepare(
-    _ original: PreparedPlayback, recovering action: PlaybackSwitch.Recovery, reason: String
+    _ original: PreparedPlayback, recovering action: PlaybackSwitch.Recovery, reason: String, read: PlaybackProgressRead
   ) async throws -> (PreparedPlayback, PlaybackTransition) {
     let connection = original.connection
     let selection: PlaybackSelection
     let transition: PlaybackTransition
+    let resume: Bool
     switch action {
-    case .next(var tried):
+    case .next(var tried, let resuming):
       let remaining = PlaybackVersionPolicy.playable(original.versionSources).contains {
         $0.role != .extra && $0.source.versionHint != .extra && !tried.contains($0.source.id)
       }
@@ -119,16 +120,17 @@ enum PlaybackPreparation {
         tried.insert(next.version.source.id).inserted
       else { throw PlaybackSwitch.Exhausted(reason: reason, count: tried.count) }
       selection = next
-      transition = .retry(attempted: tried)
+      // 只有普通续播换到另一份观看记录时才重选起播段。明确指定的位置始终落在首段。
+      resume = resuming && next.streamItemID != original.stream.item.id
+      transition = .retry(attempted: tried, resume: resume)
     case .previous(let id, _, let position):
       let versions = try await connection.playbackVersions(for: original.item, isPlayback: true)
       selection = try versions.select(.fallback(id))
       transition = .restore(position: position)
+      resume = false
     }
-    let stream = try await selection.prepareStream()
-    let playback = PreparedPlayback(
-      connection: connection, stream: stream, episode: original.episode, mainVersion: selection.version)
-    return (playback, transition)
+    let plan = PlaybackPlan(connection: connection, selection: selection, episode: original.episode)
+    return (try await plan.prepareStream(using: read, resume: resume), transition)
   }
 
   /// 按集播放（`episode` 不为 nil）时条目信息来自集列表；换版本时由调用方沿用原来的。
@@ -191,7 +193,7 @@ enum PlaybackTransition {
   /// 按目标文件的观看记录续播，保留按版本片长重判的资格。
   case resume
   case part(PlaybackSwitch.PartStart)
-  case retry(attempted: Set<String>)
+  case retry(attempted: Set<String>, resume: Bool)
   case restore(position: Double)
   case restart(sameSource: Bool)
 }
@@ -211,7 +213,7 @@ enum PlaybackSwitch {
   }
 
   enum Recovery {
-    case next(attempted: Set<String>)
+    case next(attempted: Set<String>, resuming: Bool)
     case previous(sourceID: String, name: String?, position: Double)
   }
 
@@ -275,10 +277,10 @@ enum PlaybackSwitch {
       version.preference = original.version.preference
       let next = PreparedPlayback(
         connection: connection, stream: stream, episode: original.episode,
-        continuing: original.isAdditionalPart ? original : nil, mainVersion: version, partIndex: original.partIndex)
+        continuing: original, mainVersion: version, partIndex: original.partIndex)
       return (next, .restart(sameSource: true))
     case .recovery(let action, let reason):
-      return try await PlaybackPreparation.prepare(original, recovering: action, reason: reason)
+      return try await PlaybackPreparation.prepare(original, recovering: action, reason: reason, read: read)
     case .part(let id, let start):
       let next = try await original.switchingPart(to: id, in: read.scope)
       return (next, .part(start))

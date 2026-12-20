@@ -183,7 +183,7 @@ struct PreparedPlayback {
   let version: PlaybackVersion
   var versionSource: ServerMediaSource { version.source }
   var versionSources: [ServerMediaSource] { version.sources }
-  /// 仅用于本次续播的首段，优先于服务器片长。新文件出画前后都以本次播放器的有效读数为准。
+  /// 同一版本内切段和重试时保留首段实测片长，首段再次载入后以播放器的新读数为准。
   var pendingFirstPartDuration: Double?
   /// 按集播放时有：上一集、下一集从它往前后找。
   var episode: QueuedEpisode?
@@ -201,7 +201,12 @@ struct PreparedPlayback {
     self.stream = stream
     self.partIndex = partIndex
     version = mainVersion ?? original?.version ?? stream.version
-    item = original?.item ?? version.resolvedItem
+    // 后续段只重取本段的流。首段重新选源后，分卷列表必须按这次响应核对归属。
+    if partIndex > 0, let original {
+      item = original.item
+    } else {
+      item = version.resolvedItem
+    }
     workTMDBID = original?.workTMDBID
     self.episode = original?.episode ?? episode
     self.moviePilot = original?.moviePilot ?? moviePilot
@@ -222,7 +227,7 @@ struct PreparedPlayback {
   var title: String { PlaybackTitles.singleLine(titles) }
 
   var savedPosition: Double {
-    currentPartIndex.map { item.parts[$0].position } ?? item.resumePositionSeconds
+    currentPartIndex.map { item.parts[$0].position } ?? firstPart?.position ?? item.resumePositionSeconds
   }
 
   var resumePosition: Double? {
@@ -230,9 +235,17 @@ struct PreparedPlayback {
       positionSeconds: savedPosition, durationSeconds: durationSeconds(playerSeconds: nil))
   }
 
-  /// 所播文件的时长（秒），见 `PlaybackDuration`。`playerSeconds` 是播放器读到的时长，还没读到时传 nil。
+  /// 首段取流可能只返回文件信息。起点只按实测或明确的片源片长裁剪，不能用主条目的估算片长。
+  var sourceDuration: Double? {
+    PlaybackDuration.seconds(
+      player: isAdditionalPart ? nil : pendingFirstPartDuration, source: stream.source.runtimeSeconds,
+      item: isAdditionalPart ? nil : versionSource.runtimeSeconds)
+  }
+
   func durationSeconds(playerSeconds: Double?) -> Double? {
-    stream.version.durationSeconds(player: playerSeconds, pending: pendingFirstPartDuration)
+    if isAdditionalPart { return stream.version.durationSeconds(player: playerSeconds) }
+    let fallback = versionSource.isOpticalDisc ? version.fallbackDuration : stream.version.fallbackDuration
+    return PlaybackDuration.seconds(player: playerSeconds, source: sourceDuration, item: fallback)
   }
 }
 

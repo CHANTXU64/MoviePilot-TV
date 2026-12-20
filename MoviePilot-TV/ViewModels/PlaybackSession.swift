@@ -328,7 +328,7 @@ final class PlaybackSession: Identifiable {
   @discardableResult
   private func correctStartOvershootIfNeeded() -> Bool {
     guard !isStopped, isItemLoaded, let player,
-      mainProgress.needsMeasuredDuration || prepared.pendingFirstPartDuration != nil
+      mainProgress.needsMeasuredDuration || (!prepared.isAdditionalPart && prepared.pendingFirstPartDuration != nil)
         || (prepared.stream.source.runtimeSeconds ?? 0) <= 0,
       let duration = player.settledDuration,
       mainProgress.startOvershoots(duration: duration)
@@ -364,15 +364,15 @@ final class PlaybackSession: Identifiable {
     if isItemLoaded, player?.firstFrameAt != nil { mainProgress.didShowFrame() }
     let ended = endCurrentItem() ?? interruption?.progress
     var next = next
-    if case .part = transition {
-      if let ended { next.item.record(ended) }
-      // 即使暂时不能写回观看进度，也要保留已量出的片长，否则来回拖动时分界会移动。
-      if let index = prepared.currentPartIndex, let duration = player?.settledDuration, !isPlayingSecondaryTitle {
-        next.item.parts[index].runtimeSeconds = duration
-      }
+    switch transition {
+    case .part, .restart(sameSource: true):
+      if case .part = transition, let ended { next.item.record(ended) }
+      next.retainPartDurations(from: prepared, measured: isPlayingSecondaryTitle ? nil : player?.settledDuration)
+    default:
+      break
     }
     let progress = mainProgress.replacing(
-      with: next, transition: transition, sameFile: sameFile, ended: ended, leaving: prepared.versionSource,
+      with: next, transition: transition, sameFile: sameFile, ended: ended, leaving: prepared.version,
       interruptedAt: interruption?.position)
     if case .restart(let sameSource) = transition, let interruption {
       restart = Restart(
@@ -744,13 +744,13 @@ extension PlaybackSession {
   fileprivate struct MainProgressGuard {
     /// 每次重试沿用同一份起播意图，保留按片长裁剪前的位置。只有续播使用 60 秒和 90% 门槛。
     enum StartIntent {
-      case resume(saved: Double)
+      case resume(saved: Double, requiresConfirmation: Bool = false)
       case carryOver(requested: Double)
       case partSeek(target: Double)
 
       func position(for duration: Double?) -> Double {
         switch self {
-        case .resume(let saved):
+        case .resume(let saved, _):
           return PlaybackResumePolicy.resumePosition(positionSeconds: saved, durationSeconds: duration) ?? 0
         case .carryOver(let requested), .partSeek(let requested):
           if let duration, restarts(from: requested, duration: duration) { return 0 }
@@ -812,7 +812,11 @@ extension PlaybackSession {
     var canWriteProgress: Bool {
       if case .failedBeforeFrame = phase { return false }
       if case .failedAfterFrame = phase, held == nil, position == 0 { return false }
-      return !isRestarting && !isExtraVersion && (!isPartSeek || confirmed != nil)
+      guard !isRestarting, !isExtraVersion else { return false }
+      switch intent {
+      case .partSeek, .resume(_, true): return confirmed != nil
+      case .carryOver, .resume: return true
+      }
     }
 
     func canReport(_ event: PlaybackReportEvent, selected: Int?) -> Bool {
@@ -872,13 +876,19 @@ extension PlaybackSession {
     private var checkedDuration: Double?
 
     private init(
-      _ playback: PreparedPlayback, intent: StartIntent, start: Double? = nil, held: WatchProgress?
+      _ playback: PreparedPlayback, intent: StartIntent, start: Double? = nil, held: WatchProgress?,
+      attempted: Set<String>? = nil
     ) {
-      phase = .starting(playback.isAdditionalPart ? nil : .next(attempted: [playback.versionSource.id]))
+      let resuming = switch intent {
+      case .resume: true
+      case .carryOver, .partSeek: false
+      }
+      phase = .starting(playback.isAdditionalPart ? nil : .next(
+        attempted: attempted ?? [playback.versionSource.id], resuming: resuming))
       itemID = playback.stream.item.id
       isExtraVersion = playback.isExtraVersion
       self.intent = intent
-      self.start = isExtraVersion ? 0 : (start ?? intent.position(for: playback.stream.source.runtimeSeconds))
+      self.start = isExtraVersion ? 0 : (start ?? intent.position(for: playback.sourceDuration))
       self.held = held
     }
 
@@ -902,7 +912,7 @@ extension PlaybackSession {
 
     func replacing(
       with next: PreparedPlayback, transition: PlaybackTransition, sameFile: Bool,
-      ended: WatchProgress?, leaving source: ServerMediaSource, interruptedAt: Double?
+      ended: WatchProgress?, leaving version: PlaybackVersion, interruptedAt: Double?
     ) -> Self {
       switch transition {
       case .restart(let sameSource):
@@ -942,17 +952,24 @@ extension PlaybackSession {
         var result = Self(
           next, intent: .carryOver(requested: targetPosition),
           held: sameFile ? (held ?? ended) : nil)
-        if sameFile, let target = rollbackTarget(leaving: source),
+        if sameFile, let target = rollbackTarget(leaving: version.source),
           case .previous(let id, _, _) = target, id != next.versionSource.id
         {
-          result.phase = .starting(target)
+          // 刚离开的版本重号时无法按编号回切，保留手选失败原因，也不再按自动顺序换版。
+          result.phase = .starting(version.sources.filter { $0.id == id }.count == 1 ? target : nil)
         }
         return result
-      case .retry(let attempted):
+      case .retry(let attempted, let resume):
         // 失败前的观看记录只供写回保护。即使本次指定从头播放，也不能把历史进度当成跳转目标。
-        var result = Self(next, intent: intent, held: held)
+        var result: Self
+        if resume {
+          // 独立文件只认自己的续播点。尚未确认位置就退出，也不能用起点 0 覆盖它的记录。
+          result = Self(next, intent: .resume(saved: next.savedPosition, requiresConfirmation: true),
+            start: next.resumePosition ?? 0, held: nil, attempted: attempted)
+        } else {
+          result = Self(next, intent: intent, held: itemID == next.stream.item.id ? held : nil, attempted: attempted)
+        }
         result.holdResumePoint(next.savedPosition)
-        result.phase = .starting(.next(attempted: attempted))
         return result
       case .restore(let position):
         var result = Self(next, intent: .carryOver(requested: position), held: held)

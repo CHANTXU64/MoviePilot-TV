@@ -124,6 +124,8 @@ struct PlaybackVersion: Sendable {
 /// 连接捕获这次选择对应的原始数据，确定实际播放的文件后才构造播放载荷。
 struct PlaybackSelection: Sendable {
   let version: PlaybackVersion
+  /// 该版本首段取流和写回的条目。直连 Emby 仍用主条目，可能与分卷列表的归属不同。
+  let streamItemID: String
   let prepareStream: @MainActor @Sendable () async throws -> PreparedStream
 }
 
