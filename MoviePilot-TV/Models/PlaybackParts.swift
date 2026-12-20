@@ -24,13 +24,6 @@ nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
   var played: Bool
   var lastPlayedAt: Date?
 
-  init(_ progress: WatchProgress) {
-    id = progress.itemID
-    position = 0
-    played = false
-    record(progress)
-  }
-
   init(_ item: ServerMediaItem, id: String? = nil) {
     self.id = id ?? item.id
     runtimeSeconds = item.runtimeSeconds
@@ -126,22 +119,21 @@ nonisolated struct PlaybackWatchState: Equatable, Sendable {
   init(_ item: ServerMediaItem) {
     let parts = item.parts
     guard !parts.isEmpty else {
-      let first = item.pendingFirstPart
-      let position = first?.position ?? item.resumePositionSeconds
+      let first = item.independentFirstPart ?? PlaybackPart(item)
+      let position = first.position
+      lastPlayedAt = first.lastPlayedAt
       if item.hasMultipleParts {
         // 有首段观看记录即可继续播放。其余段未知，不能显示整部百分比或跳到下一集。
         completed = false
-        resumes = (first?.played ?? item.played) || position > 0
+        resumes = first.played || position > 0
         fraction = nil
         duration = nil
         watchedSeconds = position
-        lastPlayedAt = first?.lastPlayedAt ?? item.lastPlayedAt
         return
       }
-      duration = item.runtimeSeconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+      duration = first.runtimeSeconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
       watchedSeconds = position
-      lastPlayedAt = item.lastPlayedAt
-      completed = item.played || PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: duration)
+      completed = first.played || PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: duration)
       fraction = PlaybackResumePolicy.progressFraction(positionSeconds: position, durationSeconds: duration)
       resumes = item.kind == .movie ? fraction != nil
         : PlaybackResumePolicy.resumePosition(positionSeconds: position, durationSeconds: duration) != nil

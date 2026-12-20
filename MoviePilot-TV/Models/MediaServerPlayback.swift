@@ -302,8 +302,9 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   var partCount: Int?
   /// 分段数量是服务器声明的事实，列表不可用时仍保留，不能据首段推断整部已看完。
   var partList: PlaybackPartList = .unresolved
-  /// 列表未到时，独立首段的记录也只属于该文件。主条目的 UserData 始终保留给共享它的版本。
-  var pendingFirstPart: PlaybackPart?
+  /// 选中独立首段时保留该文件的记录，不改写主条目的 UserData。
+  var independentFirstPart: PlaybackPart?
+  var firstFileID: String { independentFirstPart?.id ?? id }
   var parts: [PlaybackPart] {
     get {
       if case .loaded(let parts) = partList { return parts }
@@ -311,7 +312,6 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
     }
     set {
       partList = newValue.isEmpty ? .unresolved : .loaded(newValue)
-      if !newValue.isEmpty { pendingFirstPart = nil }
     }
   }
   let kind: Kind
@@ -387,18 +387,20 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   }
 
   /// 只有实际写入主条目的位置才在版本间共享。分段列表中的首项编号可以与写入目标不同。
-  mutating func record(_ progress: WatchProgress, firstPartID: String? = nil) {
-    if progress.itemID == id {
-      var first = parts.first ?? PlaybackPart(self)
+  mutating func record(_ progress: WatchProgress) {
+    if progress.itemID == firstFileID {
+      var first = parts.first ?? independentFirstPart ?? PlaybackPart(self)
       first.record(progress)
-      resumePositionSeconds = first.position
-      played = first.played
-      lastPlayedAt = first.lastPlayedAt
+      if independentFirstPart != nil {
+        independentFirstPart = first
+      } else {
+        resumePositionSeconds = first.position
+        played = first.played
+        lastPlayedAt = first.lastPlayedAt
+      }
       if !parts.isEmpty { parts[0] = first }
-    } else if let index = parts.firstIndex(where: { $0.id == progress.itemID }) {
+    } else if let index = parts.indices.dropFirst().first(where: { parts[$0].id == progress.itemID }) {
       parts[index].record(progress)
-    } else if parts.isEmpty, progress.itemID == firstPartID {
-      pendingFirstPart = PlaybackPart(progress)
     }
   }
 

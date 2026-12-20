@@ -56,8 +56,8 @@ struct PlaybackProgressRead {
     let key = PlaybackProgressKey(item, on: connection, versionItemID: versionItemID ?? item.partList.versionItemID)
     var result = item
     let parts = partsByVersion[key]
-    let shared = primary[key.primary]
-    let first = key.versionItemID.flatMap { parts?[$0] }
+    let shared = item.independentFirstPart == nil ? primary[key.primary] : nil
+    let first = parts?[item.firstFileID]
     var firstDuration: Double?
     if let progress = first ?? shared?.progress {
       if first != nil || (key.versionItemID != nil && shared?.target == key) {
@@ -65,10 +65,10 @@ struct PlaybackProgressRead {
       }
       result.record(WatchProgress(
         itemID: progress.itemID, completed: progress.completed, positionSeconds: progress.positionSeconds,
-        durationSeconds: firstDuration, playedAt: progress.playedAt), firstPartID: key.versionItemID)
+        durationSeconds: firstDuration, playedAt: progress.playedAt))
     }
     if let parts {
-      for progress in parts.values where progress.itemID != key.versionItemID { result.record(progress) }
+      for progress in parts.values where progress.itemID != item.firstFileID { result.record(progress) }
     }
     return (result, firstDuration)
   }
@@ -83,21 +83,25 @@ struct PlaybackProgressRead {
     var item = item
     item.partList = .unresolved
     let deadline = deadline ?? ContinuousClock.now.advanced(by: .seconds(MediaServerHTTP.quickTimeout))
-    let first: PlaybackPart? = await PlaybackMetadataLookup.withinTimeout(ContinuousClock.now.duration(to: deadline)) { [scope] in
+    let version: PlaybackVersion? = await PlaybackMetadataLookup.withinTimeout(ContinuousClock.now.duration(to: deadline)) { [scope] in
       do {
         let versions = try await connection.playbackVersions(for: item, isPlayback: false)
         let selection = try PlaybackPreparation.selectVersion(
           from: versions, item: item, server: connection.serverName, scope: scope, workTMDBID: workTMDBID)
-        return selection.version.firstPart(in: item)
+        return selection.version
       } catch {
         if !Task.isCancelled { Logger.warning("[Playback] 不能确认分卷版本，暂不汇总进度") }
         return nil
       }
     }
     try scope.check()
-    guard let first, ContinuousClock.now < deadline else { return applying(to: item, on: connection) }
+    guard let version else { return applying(to: item, on: connection) }
+    let selected = version.resolvedItem
+    guard let first = version.firstPart(in: selected), ContinuousClock.now < deadline else {
+      return applying(to: selected, on: connection, versionItemID: version.source.itemID)
+    }
     return try await includingParts(
-      item, on: connection, first: first, forceRefresh: forceRefresh, previewDeadline: deadline)
+      selected, on: connection, first: first, forceRefresh: forceRefresh, previewDeadline: deadline)
   }
 
   func includingParts(
@@ -205,10 +209,13 @@ extension PlaybackVersion {
   /// 选集时取得的分段列表只能给同一版本用。首段时长以本次选择为准，切段时保留此前实测值。
   var resolvedItem: ServerMediaItem {
     var result = item
-    if item.pendingFirstPart?.id != source.itemID { result.pendingFirstPart = nil }
+    switch firstFile {
+    case .primary: result.independentFirstPart = nil
+    case .independent(let file): result.independentFirstPart = file
+    }
     if item.hasMultipleParts, source.itemID == nil {
       result.partList = .unavailable(versionItemID: nil)
-    } else if item.partList.versionItemID != source.itemID {
+    } else if item.partList.versionItemID != source.itemID || item.firstFileID != firstFileID {
       result.partList = .unresolved
     } else if !item.parts.isEmpty {
       result.parts[0].runtimeSeconds = durationSeconds()
@@ -218,8 +225,14 @@ extension PlaybackVersion {
 
   func firstPart(in item: ServerMediaItem, pending: Double? = nil) -> PlaybackPart? {
     guard let id = source.itemID else { return nil }
-    if let first = item.parts.first, first.id == id { return first }
-    var first = item.pendingFirstPart.flatMap { $0.id == id ? $0 : nil } ?? PlaybackPart(item, id: id)
+    if let first = item.parts.first, first.id == id, item.firstFileID == firstFileID { return first }
+    var first: PlaybackPart
+    switch firstFile {
+    case .primary: first = PlaybackPart(item, id: id)
+    case .independent(let file):
+      guard file.id == id else { return nil }
+      first = item.independentFirstPart.flatMap { $0.id == id ? $0 : nil } ?? file
+    }
     first.runtimeSeconds = durationSeconds(pending: pending)
     return first
   }
@@ -227,12 +240,14 @@ extension PlaybackVersion {
 
 extension PlaybackPlan {
   /// 起点仍在第一段时，列表只影响菜单和播完后的去向，可以等到起播之后读。
-  func prepareStream(using read: PlaybackProgressRead, resume: Bool) async throws -> PreparedPlayback {
+  func prepareStream(
+    using read: PlaybackProgressRead, for transition: PlaybackTransition = .resume
+  ) async throws -> PreparedPlayback {
     let version = selection.version
     var item = version.resolvedItem
     var pending: Double?
     var partIndex = 0
-    if resume, !version.isExtra {
+    if transition.start.isResume, !version.isExtra {
       let merged = read.mergingProgress(into: item, on: connection, versionItemID: version.source.itemID)
       item = merged.item
       if item.hasMultipleParts {
@@ -254,10 +269,11 @@ extension PlaybackPlan {
       return try await selection.prepareStream()
     }
     var result = PreparedPlayback(
-      connection: connection, stream: stream, episode: episode, moviePilot: moviePilot, mainVersion: version, partIndex: partIndex)
+      connection: connection, stream: stream, episode: episode, moviePilot: moviePilot,
+      mainVersion: version, partIndex: partIndex, transition: transition)
     result.item = item
     result.workTMDBID = workTMDBID
-    result.pendingFirstPartDuration = pending
+    result.pendingFirstPartDuration = transition.measuredDuration ?? pending
     return result
   }
 }
@@ -296,7 +312,9 @@ extension PreparedPlayback {
     }
   }
 
-  func switchingPart(to id: String, in scope: PlaybackScope) async throws -> Self {
+  func switchingPart(
+    to id: String, start: PlaybackSwitch.PartStart = .manual, in scope: PlaybackScope
+  ) async throws -> Self {
     guard let index = item.parts.firstIndex(where: { $0.id == id }), index != currentPartIndex else {
       throw PlaybackError.notFound
     }
@@ -304,7 +322,8 @@ extension PreparedPlayback {
       if index == 0 {
         let versions = try await connection.playbackVersions(for: item, isPlayback: true)
         let first = try versions.select(.manual(versionSource.id))
-        guard first.version.source.itemID == id, first.version.isExtra == version.isExtra
+        guard first.version.source.itemID == id, first.version.firstFileID == version.firstFileID,
+          first.version.isExtra == version.isExtra
         else { throw PlaybackError.notFound }
         return (try await first.prepareStream(), first.version)
       }
@@ -314,6 +333,7 @@ extension PreparedPlayback {
     // 单纯切段不算手选版本。
     var main = selected
     main.preference = .automatic
-    return PreparedPlayback(connection: connection, stream: next, continuing: self, mainVersion: main, partIndex: index)
+    return PreparedPlayback(
+      connection: connection, stream: next, continuing: self, mainVersion: main, partIndex: index, transition: .part(start))
   }
 }

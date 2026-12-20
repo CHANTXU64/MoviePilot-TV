@@ -100,7 +100,14 @@ struct PlaybackVersions: Sendable {
 
 /// 版本和候选保持同一份响应中的顺序。分段预览只用这部分信息。
 struct PlaybackVersion: Sendable {
+  /// 由连接在选版时声明。Emby 直连各版本共用主条目，独立取流的首段只认自己的记录。
+  enum FirstFile: Sendable {
+    case primary
+    case independent(PlaybackPart)
+  }
+
   let item: ServerMediaItem
+  var firstFile: FirstFile
   let sources: [ServerMediaSource]
   let choice: PlaybackVersionPolicy.Choice
   var preference: PlaybackVersionPolicy.Preference
@@ -108,9 +115,10 @@ struct PlaybackVersion: Sendable {
 
   init(
     item: ServerMediaItem, sources: [ServerMediaSource], choice: PlaybackVersionPolicy.Choice,
-    preference: PlaybackVersionPolicy.Preference
+    preference: PlaybackVersionPolicy.Preference, firstFile: FirstFile
   ) {
     self.item = item
+    self.firstFile = firstFile
     self.sources = sources
     self.choice = choice
     self.preference = preference
@@ -118,15 +126,30 @@ struct PlaybackVersion: Sendable {
   }
 
   var source: ServerMediaSource { sources[choice.index] }
+  var firstFileID: String {
+    switch firstFile {
+    case .primary: item.id
+    case .independent(let file): file.id
+    }
+  }
   var isExtra: Bool { choice.role == .extra }
 }
 
 /// 连接捕获这次选择对应的原始数据，确定实际播放的文件后才构造播放载荷。
 struct PlaybackSelection: Sendable {
   let version: PlaybackVersion
-  /// 该版本首段取流和写回的条目。直连 Emby 仍用主条目，可能与分卷列表的归属不同。
-  let streamItemID: String
-  let prepareStream: @MainActor @Sendable () async throws -> PreparedStream
+  private let makeStream: @MainActor @Sendable () async throws -> PreparedStream
+
+  init(version: PlaybackVersion, makeStream: @escaping @MainActor @Sendable () async throws -> PreparedStream) {
+    self.version = version
+    self.makeStream = makeStream
+  }
+
+  func prepareStream() async throws -> PreparedStream {
+    let stream = try await makeStream()
+    guard stream.item.id == version.firstFileID else { throw PlaybackError.notFound }
+    return stream
+  }
 }
 
 extension MediaServerConnection {
