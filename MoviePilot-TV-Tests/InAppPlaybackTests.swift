@@ -2069,6 +2069,11 @@ final class InAppPlaybackModelTests: XCTestCase {
     }
     let plex = #"{"type":"电影","item_type":"Movie","server_type":"plex","id":"/library/metadata/123"}"#
     XCTAssertEqual(try id(plex), "123")
+    XCTAssertEqual(
+      try id(#"{"type":"电影","item_type":"","server_type":"Plex","id":"/library/metadata/456"}"#, serverType: "PLEX"), "456")
+    XCTAssertEqual(
+      try id(#"{"type":"电视剧","item_type":" ","server_type":"Emby","item_id":"e1"}"#,
+        serverType: "EMBY", version: "v3.2.6"), "e1")
     XCTAssertNil(try id(plex, serverType: "emby"))
     XCTAssertNil(try id(plex, version: "v3.3.1"))
     XCTAssertEqual(try id(#"{"type":"电视剧","server_type":"plex","id":987}"#), "987")
@@ -2560,6 +2565,47 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(PlaybackURLProtocol.stub.requests().map(\.url.path), ["/api/v1/mediaserver/clients"])
   }
 
+  func testMalformedClientsAreNotCachedAsAnEmptyCatalog() async throws {
+    backendVersion = "v3.3.2"
+    let coordinator = makeCoordinator(makeService(superUser: false))
+    PlaybackURLProtocol.stub.configure { $0.clients = #"[{"name":null},{"name":"bad","type":null}]"# }
+    do {
+      _ = try await coordinator.playbackServerCatalog()
+      XCTFail("全部损坏的服务器列表不能当作没有配置服务器")
+    } catch is DecodingError {}
+    PlaybackURLProtocol.stub.configure { $0.clients = #"{"success":true,"data":[{"name":"home","type":"plex"}]}"# }
+    let recovered = try await coordinator.playbackServerCatalog()
+    XCTAssertEqual(recovered.readableServerNames, ["home"])
+    PlaybackURLProtocol.stub.configure { $0.clients = "[]" }
+    let empty = try await coordinator.playbackServerCatalog(forceRefresh: true)
+    XCTAssertTrue(empty.servers.isEmpty)
+    _ = try await coordinator.playbackServerCatalog()
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/clients") }.count, 3)
+  }
+
+  func testDirectItemFailureDescribesTheRequestedServer() async throws {
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = """
+        [\(Self.embyServer(name: "emby", host: Self.lan)),
+        {"name":"no-key","type":"emby","enabled":true,"config":{"host":"no-key.local"}},
+        {"name":"jf","type":"jellyfin","enabled":true}]
+        """
+    }
+    for version in ["v3.3.1", "v3.3.2"] {
+      backendVersion = version
+      let coordinator = makeCoordinator(makeService())
+      let catalog = try await coordinator.playbackServerCatalog()
+      XCTAssertTrue(catalog.hasPlayableServer)
+      XCTAssertThrowsError(try catalog.serverForDirectItem(named: "no-key")) { error in
+        XCTAssertTrue(PlaybackError.message(for: error).contains("no-key"))
+        XCTAssertTrue(PlaybackError.message(for: error).contains("密钥"))
+      }
+      XCTAssertThrowsError(try catalog.serverForDirectItem(named: "jf")) { error in
+        XCTAssertEqual(error as? PlaybackError, version == "v3.3.1" ? .moviePilotTooOld("jf") : .serverNotSupported("jf"))
+      }
+    }
+  }
+
   func testAdminCatalogSelectsExactlyOneRouteAndDoesNotRetryDirectFailureThroughMP() async throws {
     backendVersion = "v3.3.2"
     PlaybackURLProtocol.stub.configure {
@@ -2618,6 +2664,91 @@ final class PlaybackCoordinatorTests: XCTestCase {
     }
   }
 
+  func testTearDownDuringBindingAndEmbyConnectionDiscardsLateResults() async throws {
+    for (users, binding, certificate) in [(200, 200, false), (401, 200, false), (200, 500, false), (200, 200, true)] {
+      PlaybackURLProtocol.stub.reset()
+      configureBinding(Self.invalidBinding)
+      let embyGate = DispatchSemaphore(value: 0)
+      let bindingGate = DispatchSemaphore(value: 0)
+      PlaybackURLProtocol.stub.configure {
+        $0.bindingGate = bindingGate
+        $0.bindingStatus = binding
+        $0.usersGate = embyGate
+        $0.usersStatus = users
+        if certificate {
+          $0.certificateErrorHosts = [Self.lan]
+          $0.certificateGate = embyGate
+        }
+      }
+      let service = makeService()
+      let coordinator = makeCoordinator(service)
+      coordinator.play(.serverItem(serverName: "emby", itemID: "m1"))
+      let task = try XCTUnwrap(coordinator.resolveTaskForTesting)
+      try await waitUntil {
+        !self.bindingRequests.isEmpty && PlaybackURLProtocol.stub.requests().contains {
+          $0.url.path.hasSuffix(certificate ? "/System/Info/Public" : "/Users")
+        }
+      }
+      XCTAssertTrue(coordinator.isResolving)
+      service.invalidate()
+      coordinator.tearDown()
+      embyGate.signal()
+      bindingGate.signal()
+      await task.value
+      XCTAssertFalse(coordinator.isBusy)
+      XCTAssertNil(coordinator.session)
+      XCTAssertNil(coordinator.bindingConfirmation)
+      XCTAssertNil(coordinator.failure)
+      XCTAssertNil(coordinator.serverPoolForTesting.currentServer(named: "emby"))
+      XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.contains("/Items/") })
+    }
+  }
+
+  func testBindingPromptWaitsForModalDismissalAndDefaultsToCancellation() async throws {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let root = UIViewController()
+    window.rootViewController = root
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    let ready = PresentationReadyAction.Controller()
+    root.addChild(ready)
+    ready.view.frame = root.view.bounds
+    root.view.addSubview(ready.view)
+    ready.didMove(toParent: root)
+    configureBinding(Self.invalidBinding)
+    for confirm in [false, true] {
+      let coordinator = makeCoordinator(makeService())
+      await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
+      let prompt = PlaybackBindingPrompt(try XCTUnwrap(coordinator.bindingConfirmation))
+      let modal = UIAlertController(title: "Emby", message: prompt.message, preferredStyle: .alert)
+      modal.addAction(UIAlertAction(title: "取消", style: .cancel))
+      root.present(modal, animated: false)
+      XCTAssertTrue(root.presentedViewController === modal)
+      ready.action = { prompt.finish(on: coordinator) }
+      if confirm { prompt.confirm() }
+      ready.checkPresentation()
+      XCTAssertNil(coordinator.session)
+      XCTAssertEqual(coordinator.bindingConfirmation?.id, prompt.id)
+
+      root.dismiss(animated: false)
+      try await waitUntil {
+        ready.checkPresentation()
+        return coordinator.bindingConfirmation == nil
+      }
+      XCTAssertEqual(coordinator.isBusy, confirm)
+      XCTAssertEqual(coordinator.session?.userID, confirm ? "u-guest" : nil)
+      XCTAssertNil(coordinator.failure)
+      coordinator.endCurrentSession()
+      ready.action = nil
+    }
+  }
+
   func testInvalidBindingOnlyWarnsOnPlayAndCancelDoesNotStartOrReport() async throws {
     configureBinding(Self.invalidBinding)
     let coordinator = makeCoordinator(makeService())
@@ -2643,6 +2774,125 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(coordinator.session?.startSeconds, 2400)
     XCTAssertEqual(bindingRequests.count, 1)
     coordinator.endCurrentSession()
+  }
+
+  /// 从播放器提示队列取结果，确认实际起播时没有借用替代用户的续播点或写入能力。
+  private func checkReadOnlyPlayback(
+    _ coordinator: PlaybackCoordinator, expectsNotice: Bool = true,
+    file: StaticString = #filePath, line: UInt = #line
+  ) async throws {
+    XCTAssertNil(coordinator.bindingConfirmation, file: file, line: line)
+    let session = try XCTUnwrap(coordinator.session, file: file, line: line)
+    XCTAssertFalse(session.connection.usesUserData, file: file, line: line)
+    XCTAssertEqual(session.startSeconds, 0, file: file, line: line)
+    XCTAssertTrue(session.playback.stream.capabilities.isEmpty, file: file, line: line)
+    let (screen, engine) = partScreen(coordinator, session)
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.finishReading(chapters: [])
+    engine.hasFirstFrame = true
+    try await waitUntil { !screen.isPlayerCovered && screen.enginePlayer.firstFrameAt != nil }
+    let notice = screen.consumePlaybackNotice()
+    if expectsNotice {
+      XCTAssertTrue(notice?.contains("本次不保存观看进度") == true, file: file, line: line)
+    } else {
+      XCTAssertNil(notice, file: file, line: line)
+    }
+    session.handleCurrent(.updated)
+    XCTAssertNil(screen.consumePlaybackNotice(), file: file, line: line)
+    screen.stop()
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
+  func testReadOnlyNoticeSurvivesAutomaticVersionSwitchBeforeFirstFrame() async throws {
+    configureBinding(#"[{"server":"emby","server_type":"emby","status":"future"}]"#)
+    PlaybackURLProtocol.stub.configure {
+      $0.playbackInfo = #"""
+        {"MediaSources":[{"Id":"main","Name":"原版","Container":"mkv","RunTimeTicks":72000000000},
+                         {"Id":"alt","Name":"备用","Container":"mkv","RunTimeTicks":72000000000}]}
+        """#
+    }
+    let coordinator = makeCoordinator(makeService())
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
+    let session = try XCTUnwrap(coordinator.session)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    XCTAssertEqual(session.mediaSource.id, "main")
+    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "")))
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.mediaSource.id, "alt")
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.finishReading(chapters: [])
+    engine.hasFirstFrame = true
+    try await waitUntil { !screen.isPlayerCovered && screen.enginePlayer.firstFrameAt != nil }
+    let notice = try XCTUnwrap(screen.consumePlaybackNotice())
+    XCTAssertTrue(notice.contains("备用"))
+    XCTAssertEqual(notice.components(separatedBy: "本次不保存观看进度").count, 2)
+    session.handleCurrent(.updated)
+    XCTAssertNil(screen.consumePlaybackNotice())
+  }
+
+  func testInvalidBindingExplainsReadOnlyPlaybackOncePerStartEvenAfterCancellation() async throws {
+    configureBinding(Self.invalidBinding)
+    PlaybackURLProtocol.stub.configure { $0.users = #"[{"Id":"u-admin","Name":"admin"}]"# }
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
+    for confirm in [false, true] {
+      let coordinator = makeCoordinator(makeService())
+      await run(coordinator, target)
+      let alert = try XCTUnwrap(coordinator.bindingConfirmation)
+      XCTAssertTrue(alert.message.contains("本次不保存观看进度"))
+      coordinator.respondToBindingWarning(alert.id, continuePlaying: confirm)
+      if confirm {
+        try await checkReadOnlyPlayback(coordinator, expectsNotice: false)
+      } else {
+        XCTAssertFalse(coordinator.isBusy)
+      }
+      await run(coordinator, target)
+      try await checkReadOnlyPlayback(coordinator)
+    }
+    XCTAssertEqual(bindingRequests.count, 2)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.path.contains("/Sessions/") || $0.url.path.hasSuffix("/UserData")
+    })
+  }
+
+  func testCachedInvalidBindingWithPendingVersionShowsNoticeWithoutConsumingAlert() async throws {
+    configureBinding(Self.invalidBinding)
+    PlaybackURLProtocol.stub.configure { $0.users = #"[{"Id":"u-admin","Name":"admin"}]"# }
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    _ = try await currentEmbyConnection(coordinator)
+    var pending = service.session
+    pending.backendVersion = pending.backendVersion.afterRefreshFailure
+    service.configureFixture(pending, cookies: [])
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
+    await run(coordinator, target)
+    try await checkReadOnlyPlayback(coordinator)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.0")
+    await run(coordinator, target)
+    let alert = try XCTUnwrap(coordinator.bindingConfirmation)
+    XCTAssertTrue(alert.message.contains("本次不保存观看进度"))
+    coordinator.respondToBindingWarning(alert.id, continuePlaying: false)
+    XCTAssertEqual(bindingRequests.count, 1)
+  }
+
+  func testLosingOriginalUserAfterWarningShowsReadOnlyNoticeWithoutSecondAlert() async throws {
+    configureBinding(Self.invalidBinding)
+    var now = Date(timeIntervalSince1970: 1_000_000)
+    let coordinator = makeCoordinator(makeService(), now: { now })
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
+    await run(coordinator, target)
+    let alert = try XCTUnwrap(coordinator.bindingConfirmation)
+    XCTAssertTrue(alert.message.contains("观看进度照常保存"))
+    coordinator.respondToBindingWarning(alert.id, continuePlaying: true)
+    XCTAssertEqual(coordinator.session?.startSeconds, 2400)
+    coordinator.endCurrentSession()
+
+    PlaybackURLProtocol.stub.configure { $0.users = #"[{"Id":"u-admin","Name":"admin"}]"# }
+    now += PlaybackServerPool.connectionTTL + 1
+    _ = try await currentEmbyConnection(coordinator)
+    await run(coordinator, target)
+    try await checkReadOnlyPlayback(coordinator)
+    XCTAssertEqual(bindingRequests.count, 2)
   }
 
   func testInvalidBindingContinuesWithOriginalUserAndRebindingResetsWarning() async throws {
@@ -2852,6 +3102,279 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(coordinator.session?.startSeconds, 0)
     XCTAssertEqual(bindingRequests.count, 2)
     coordinator.endCurrentSession()
+
+    PlaybackURLProtocol.stub.configure { $0.bindings = Self.validBinding }
+    now += PlaybackServerPool.connectionTTL + 1
+    _ = await coordinator.libraryItemLinks(serverName: "emby", itemIDs: ["m1"])
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
+    let rebound = try XCTUnwrap(coordinator.session)
+    XCTAssertNil(coordinator.bindingConfirmation)
+    XCTAssertEqual(rebound.userID, "replacement")
+    XCTAssertEqual(rebound.startSeconds, 2400)
+    XCTAssertEqual(rebound.playback.stream.capabilities, .all)
+    XCTAssertEqual(bindingRequests.count, 3)
+    coordinator.endCurrentSession()
+  }
+
+  private func currentEmbyConnection(_ coordinator: PlaybackCoordinator) async throws -> any MediaServerConnection {
+    let pool = coordinator.serverPoolForTesting
+    return try await pool.withCatalog { catalog in
+      let server = try XCTUnwrap(catalog.playableServer(named: "emby"))
+      return try await pool.withConnection(to: server) { $0 }
+    }
+  }
+
+  func testReprobingAfterItemTimeoutRetainsReadOnlyBinding() async throws {
+    configureBinding(Self.invalidBinding)
+    PlaybackURLProtocol.stub.configure { $0.users = #"[{"Id":"u-admin","Name":"admin"}]"# }
+    let coordinator = makeCoordinator(makeService())
+    let pool = coordinator.serverPoolForTesting
+    var attempts = 0
+    let recovered = try await pool.withCatalog { catalog in
+      let server = try XCTUnwrap(catalog.playableServer(named: "emby"))
+      return try await pool.withConnection(to: server) { connection in
+        attempts += 1
+        if attempts == 1 {
+          XCTAssertFalse(connection.usesUserData)
+          PlaybackURLProtocol.stub.configure { $0.bindingStatus = 500 }
+          throw MediaServerError(server: "emby", operation: .readItem, reason: .unreachable)
+        }
+        return connection
+      }
+    }
+    XCTAssertEqual(attempts, 2)
+    XCTAssertEqual(bindingRequests.count, 2)
+    XCTAssertFalse(recovered.usesUserData)
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
+    let confirmation = try XCTUnwrap(coordinator.bindingConfirmation)
+    coordinator.respondToBindingWarning(confirmation.id, continuePlaying: true)
+    XCTAssertEqual(coordinator.session?.startSeconds, 0)
+    XCTAssertEqual(coordinator.session?.playback.stream.capabilities, [])
+    coordinator.endCurrentSession()
+  }
+
+  func testFallbackNameChangeRetainsBindingButRejectsOldCards() async throws {
+    for status in [200, 500] {
+      configureBinding(Self.invalidBinding)
+      PlaybackURLProtocol.stub.configure { $0.bindingStatus = 200 }
+      let coordinator = makeCoordinator(makeService())
+      let pool = coordinator.serverPoolForTesting
+      let original = try await currentEmbyConnection(coordinator)
+      XCTAssertEqual(original.userID, "u-guest")
+      let old = try XCTUnwrap(pool.takeBindingWarning(for: original))
+      PlaybackURLProtocol.stub.configure {
+        $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan))]"
+          .replacingOccurrences(of: #""username":"admin""#, with: #""username":"fallback""#)
+        $0.users = #"[{"Id":"u-alt","Name":"fallback"},{"Id":"replacement","Name":"guest"}]"#
+        $0.bindingStatus = status
+      }
+      _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
+      XCTAssertThrowsError(try pool.checkDestination(old.destination))
+      let current = try await currentEmbyConnection(coordinator)
+      XCTAssertEqual(current.userID, "u-alt")
+      XCTAssertFalse(current.usesUserData)
+      XCTAssertNil(pool.takeBindingWarning(for: current), "同服只提醒一次")
+    }
+  }
+
+  func testMissingPersonalUserNameDoesNotProveRebinding() async throws {
+    for (status, field) in [
+      ("bound", #","remote_username":null"#), ("invalid", ""), ("bound", #","remote_username":"""#),
+      ("invalid", #","remote_username":"  ""#),
+    ] {
+      configureBinding(Self.validBinding)
+      var now = Date(timeIntervalSince1970: 1_000_000)
+      let coordinator = makeCoordinator(makeService(), now: { now })
+      let original = try await currentEmbyConnection(coordinator)
+      XCTAssertEqual(original.userID, "u-guest")
+      PlaybackURLProtocol.stub.configure {
+        $0.bindings = #"[{"server":"emby","server_type":"emby","status":"\#(status)"\#(field)}]"#
+      }
+      now += PlaybackServerPool.connectionTTL + 1
+      let sparse = try await currentEmbyConnection(coordinator)
+      XCTAssertFalse(sparse.usesUserData)
+      XCTAssertEqual(coordinator.serverPoolForTesting.takeBindingWarning(for: sparse) != nil, status == "invalid")
+      PlaybackURLProtocol.stub.configure {
+        $0.bindings = Self.validBinding
+        $0.users = #"[{"Id":"u-admin","Name":"admin"},{"Id":"replacement","Name":"guest"}]"#
+      }
+      now += PlaybackServerPool.connectionTTL + 1
+      let replacement = try await currentEmbyConnection(coordinator)
+      XCTAssertFalse(replacement.usesUserData, "\(status) \(field)")
+    }
+  }
+
+  func testSameNameReplacementRequiresNewBindingEvenWhenTVMissesInvalidation() async throws {
+    func bound(_ timestamp: Int) -> String {
+      #"[{"server":"emby","server_type":"Emby","status":"bound","remote_username":"guest","updated_at":\#(timestamp)}]"#
+    }
+    configureBinding(bound(100))
+    var now = Date(timeIntervalSince1970: 1_000_000)
+    let coordinator = makeCoordinator(makeService(), now: { now })
+    let original = try await currentEmbyConnection(coordinator)
+    XCTAssertEqual(original.userID, "u-guest")
+    PlaybackURLProtocol.stub.configure {
+      $0.users = #"[{"Id":"u-admin","Name":"admin"},{"Id":"replacement","Name":"guest"}]"#
+    }
+    for (timestamp, rebound) in [(100, false), (90, false), (100, false), (101, true)] {
+      now += PlaybackServerPool.connectionTTL + 1
+      PlaybackURLProtocol.stub.configure { $0.bindings = bound(timestamp) }
+      let current = try await currentEmbyConnection(coordinator)
+      XCTAssertEqual(current.usesUserData, rebound)
+      XCTAssertEqual(current.userID, rebound ? "replacement" : "u-admin")
+      XCTAssertEqual(current.progressNotice != nil, !rebound)
+    }
+    XCTAssertEqual(bindingRequests.count, 5)
+  }
+
+  func testOldConnectionWithSameUserIDCannotConsumeNewReadOnlyWarning() async throws {
+    configureBinding(Self.invalidBinding)
+    var now = Date(timeIntervalSince1970: 1_000_000)
+    let coordinator = makeCoordinator(makeService(), now: { now })
+    let original = try await currentEmbyConnection(coordinator)
+    XCTAssertTrue(original.usesUserData)
+    PlaybackURLProtocol.stub.configure { $0.users = #"[{"Id":"u-guest","Name":"admin"}]"# }
+    now += PlaybackServerPool.connectionTTL + 1
+    let current = try await currentEmbyConnection(coordinator)
+    XCTAssertEqual(original.userID, current.userID)
+    XCTAssertFalse(current.usesUserData)
+    let pool = coordinator.serverPoolForTesting
+    XCTAssertNil(pool.takeBindingWarning(for: original))
+    XCTAssertNotNil(pool.takeBindingWarning(for: current))
+    XCTAssertNil(pool.takeBindingWarning(for: current))
+  }
+
+  func testUnreadableBindingAllowsPlaybackWithoutUserDataUntilKnownStatusReturns() async throws {
+    configureBinding(#"[{"server":"emby","server_type":"Emby","status":"future","remote_username":"guest"}]"#)
+    var now = Date(timeIntervalSince1970: 1_000_000)
+    let coordinator = makeCoordinator(makeService(), now: { now })
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
+    await run(coordinator, target)
+    try await checkReadOnlyPlayback(coordinator)
+    now += PlaybackServerPool.connectionTTL + 1
+    PlaybackURLProtocol.stub.configure { $0.bindingStatus = 500 }
+    await run(coordinator, target)
+    try await checkReadOnlyPlayback(coordinator)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.path.contains("/Sessions/") || $0.url.path.hasSuffix("/UserData")
+    })
+    now += PlaybackServerPool.connectionTTL + 1
+    PlaybackURLProtocol.stub.configure {
+      $0.bindingStatus = 200
+      $0.bindings = Self.validBinding
+    }
+    _ = try await currentEmbyConnection(coordinator)
+    await run(coordinator, target)
+    XCTAssertEqual(coordinator.session?.userID, "u-guest")
+    XCTAssertEqual(coordinator.session?.startSeconds, 2400)
+    XCTAssertEqual(coordinator.session?.playback.stream.capabilities, .all)
+    coordinator.endCurrentSession()
+  }
+
+  func testDamagedBindingNeitherAuthorizesOldUserNorProvesSameNameRebinding() async throws {
+    configureBinding(Self.validBinding)
+    var now = Date(timeIntervalSince1970: 1_000_000)
+    let coordinator = makeCoordinator(makeService(), now: { now })
+    let original = try await currentEmbyConnection(coordinator)
+    XCTAssertEqual(original.userID, "u-guest")
+    PlaybackURLProtocol.stub.configure {
+      $0.bindings = #"[{"server":"emby","server_type":"emby","status":"bound","remote_username":42}]"#
+    }
+    now += PlaybackServerPool.connectionTTL + 1
+    let unreadable = try await currentEmbyConnection(coordinator)
+    XCTAssertFalse(unreadable.usesUserData)
+    XCTAssertNil(coordinator.serverPoolForTesting.takeBindingWarning(for: unreadable))
+    PlaybackURLProtocol.stub.configure {
+      $0.bindings = Self.validBinding
+      $0.users = #"[{"Id":"u-admin","Name":"admin"},{"Id":"replacement","Name":"guest"}]"#
+    }
+    now += PlaybackServerPool.connectionTTL + 1
+    let replacement = try await currentEmbyConnection(coordinator)
+    XCTAssertFalse(replacement.usesUserData)
+  }
+
+  func testMalformedDuplicateCannotMakeBindingLookUnique() async throws {
+    configureBinding("""
+      [{"server":"emby","server_type":"emby","status":"bound","remote_username":"guest"},
+       {"server":"emby","server_type":"Emby","status":"unknown"}]
+      """)
+    let service = makeService()
+    let binding = try await service.fetchEmbyBinding(server: "emby")
+    XCTAssertNil(binding)
+  }
+
+  func testBindingSupersedesFallbackAndAllNonPersonalStatusesClearInvalidBinding() async throws {
+    for status in ["unbound", "builtin", "unsupported"] {
+      configureBinding(Self.invalidBinding)
+      var now = Date(timeIntervalSince1970: 1_000_000)
+      let coordinator = makeCoordinator(makeService(), now: { now })
+      let original = try await currentEmbyConnection(coordinator)
+      XCTAssertEqual(original.userID, "u-guest")
+      let entry = #"{"server":"emby","server_type":"EMBY","status":"\#(status)"}"#
+      PlaybackURLProtocol.stub.configure { $0.bindings = "[\(entry)]" }
+      now += PlaybackServerPool.connectionTTL + 1
+      let fallback = try await currentEmbyConnection(coordinator)
+      XCTAssertEqual(fallback.userID, "u-admin", status)
+      XCTAssertTrue(fallback.usesUserData)
+      PlaybackURLProtocol.stub.configure {
+        $0.users = #"[{"Id":"new-admin","Name":"admin"}]"#
+        $0.bindings = #"[{"server":"emby","server_type":"Emby","status":"bound","remote_username":"admin"}]"#
+      }
+      now += PlaybackServerPool.connectionTTL + 1
+      let rebound = try await currentEmbyConnection(coordinator)
+      XCTAssertEqual(rebound.userID, "new-admin")
+      XCTAssertTrue(rebound.usesUserData, status)
+      PlaybackURLProtocol.stub.configure {
+        $0.bindings = #"[{"server":"emby","server_type":"emby","status":"invalid","remote_username":"guest"},\#(entry)]"#
+      }
+      now += PlaybackServerPool.connectionTTL + 1
+      let duplicate = try await currentEmbyConnection(coordinator)
+      XCTAssertTrue(duplicate.usesUserData, "重名回包不能取代上次核实的绑定")
+      XCTAssertNil(coordinator.serverPoolForTesting.takeBindingWarning(for: duplicate))
+    }
+  }
+
+  func testDowngradeRevertsToLegacySelectionOnlyAfterVersionIsConfirmed() async throws {
+    configureBinding(Self.invalidBinding)
+    PlaybackURLProtocol.stub.configure { $0.users = #"[{"Id":"u-admin","Name":"admin"}]"# }
+    let service = makeService()
+    var now = Date(timeIntervalSince1970: 1_000_000)
+    let coordinator = makeCoordinator(service, now: { now })
+    let original = try await currentEmbyConnection(coordinator)
+    XCTAssertFalse(original.usesUserData)
+    var pending = service.session
+    pending.backendVersion = pending.backendVersion.pending
+    service.configureFixture(pending, cookies: [])
+    now += PlaybackServerPool.connectionTTL + 1
+    let provisional = try await currentEmbyConnection(coordinator)
+    XCTAssertFalse(provisional.usesUserData)
+    XCTAssertNil(coordinator.serverPoolForTesting.takeBindingWarning(for: provisional))
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.16")
+    let legacy = try await currentEmbyConnection(coordinator)
+    XCTAssertEqual(legacy.userID, "u-admin")
+    XCTAssertTrue(legacy.usesUserData)
+    XCTAssertNil(coordinator.serverPoolForTesting.takeBindingWarning(for: legacy))
+    XCTAssertEqual(bindingRequests.count, 1)
+  }
+
+  func testDowngradeDoesNotGiveRecreatedUserAccessToOldProgress() async throws {
+    configureBinding(#"[{"server":"emby","server_type":"emby","status":"invalid","remote_username":"admin"}]"#)
+    let service = makeService()
+    var now = Date(timeIntervalSince1970: 1_000_000)
+    let coordinator = makeCoordinator(service, now: { now })
+    let original = try await currentEmbyConnection(coordinator)
+    XCTAssertEqual(original.userID, "u-admin")
+    PlaybackURLProtocol.stub.configure { $0.users = #"[{"Id":"replacement","Name":"admin"}]"# }
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.16")
+    for _ in 0..<2 {
+      let legacy = try await currentEmbyConnection(coordinator)
+      XCTAssertEqual(legacy.userID, "replacement")
+      XCTAssertFalse(legacy.usesUserData)
+      XCTAssertNotNil(legacy.progressNotice)
+      XCTAssertNil(coordinator.serverPoolForTesting.takeBindingWarning(for: legacy))
+      now += PlaybackServerPool.connectionTTL + 1
+    }
+    XCTAssertEqual(bindingRequests.count, 1)
   }
 
   func testAmbiguousBoundUserIsReadOnlyAndMissingFallbackFailsNormally() async throws {
@@ -13391,6 +13914,45 @@ extension PlaybackCoordinatorTests {
 
   // MARK: 「最近添加」卡片带去详情页的跳转快照
 
+  func testLatestUnrecognizedSeriesCardPlaysTheUnfinishedEpisode() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan))]"
+      $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
+      $0.mediaDetails["/api/v1/mediaserver/latest"] =
+        #"[{"item_id":"s1","title":"未刮削剧集","type":"电视剧","item_type":"Series","server_type":"emby"}]"#
+      $0.mediaDetails["/api/v1/media/search"] = "[]"
+      $0.mediaDetails["/api/v1/media/recognize"] = #"{"media_info":null}"#
+      $0.items["\(Self.lan)|s1"] = #"{"Id":"s1","Name":"未刮削剧集","Type":"Series"}"#
+      $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(
+        #"{"Id":"e1","Type":"Episode","ParentIndexNumber":1,"IndexNumber":1,"UserData":{"Played":true}}"#,
+        #"{"Id":"e2","Type":"Episode","ParentIndexNumber":1,"IndexNumber":2,"RunTimeTicks":72000000000,"UserData":{"PlaybackPositionTicks":18000000000}}"#)
+      $0.playbackInfo = Self.playbackInfo()
+    }
+    let service = makeSessionOwnedPlaybackService()
+    let home = HomeViewModel(apiService: service)
+    await home.refreshData(includeContinueWatching: false)
+    let card = try XCTUnwrap(home.latestMedia.first)
+    XCTAssertEqual(card.playbackKind, .series)
+    XCTAssertFalse(home.opensMediaServerApp(card, server: "emby"))
+    try await waitUntil { home.playsDirectly(card, server: "emby") }
+    let destination = await home.cardDestination(
+      for: card, server: "emby", origin: home.mediaServerDestination(named: "emby"),
+      using: MediaActionHandler(apiService: service), source: nil)
+    guard case .play(let target) = destination else { return XCTFail("未识别的整剧应从卡片起播") }
+    let coordinator = service.sessionScope.playbackCoordinator
+    await run(coordinator, target)
+    defer { coordinator.endCurrentSession() }
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.item.id, "e2")
+    XCTAssertEqual(session.startSeconds, 1800)
+    let paths = PlaybackURLProtocol.stub.requests().map(\.url.path)
+    XCTAssertTrue(paths.contains("/api/v1/media/search"))
+    XCTAssertTrue(paths.contains("/api/v1/media/recognize"))
+    XCTAssertTrue(paths.contains("/Shows/s1/Episodes"))
+    XCTAssertEqual(paths.filter { $0.hasSuffix("/PlaybackInfo") }, ["/Items/e2/PlaybackInfo"])
+  }
+
   /// 按下时现读：条目自己带 TMDB 编号的卡片，跳转快照算已确认；按片名识别出编号的不算。
   /// 两张卡都带上自己的播放线索。
   func testLatestCardConfirmsJumpOnlyByItemOwnTmdbID() async throws {
@@ -13647,12 +14209,16 @@ extension PlaybackCoordinatorTests {
     viewModel.cancelForPop()
   }
 
+  private final class DetailPlaybackClock {
+    var now = Date(timeIntervalSince1970: 1_000_000)
+  }
+
   /// 默认顺序第 1 季两集（TMDB 单集 11、12），带 `withSeason2` 时还有第 2 季两集（21、22）；Emby 上的集由 `episodes` 给出。
   /// 详情页带季信息，能按集对应。
   private func makeContinueWatchingDetailViewModel(
     _ episodes: String..., withSeason2: Bool = false, season2Readable: Bool = true, seasonInfo custom: String? = nil,
     prewarmTiming: PlaybackPrewarmTiming = .init(),
-    configure: (inout PlaybackStub.Scenario) -> Void = { _ in }
+    clock: DetailPlaybackClock? = nil, configure: (inout PlaybackStub.Scenario) -> Void = { _ in }
   ) throws
     -> (MediaDetailViewModel, APIService)
   {
@@ -13679,7 +14245,7 @@ extension PlaybackCoordinatorTests {
     service.makePlaybackCoordinatorForTesting = {
       PlaybackCoordinator(
         apiService: $0, mediaServerSession: PlaybackURLProtocol.session, isEnabledInSettings: { true },
-        tmdbDirectory: OfflineTmdbDirectory(), prewarmTiming: prewarmTiming)
+        tmdbDirectory: OfflineTmdbDirectory(), prewarmTiming: prewarmTiming, now: { clock?.now ?? Date() })
     }
     let seasons = try JSONDecoder().decode([TmdbSeason].self, from: Data(seasonInfo.utf8))
     let detail = MediaInfo(
@@ -14020,6 +14586,111 @@ extension PlaybackCoordinatorTests {
     try await replaceLibraryServer(coordinator)
     await run(coordinator, try XCTUnwrap(movie))
     assertStalePlaybackStopped(coordinator)
+  }
+
+  func testHeaderRecomputesResumeAfterBindingChange() async throws {
+    try await checkHeaderAfterBindingChange(position: 1800)
+  }
+
+  func testHeaderRecomputesNextEpisodeAfterBindingChange() async throws {
+    try await checkHeaderAfterBindingChange(position: 0)
+  }
+
+  func testHeaderRecomputesWhenSameUserIDBecomesReadOnly() async throws {
+    try await checkHeaderAfterBindingChange(position: 1800, readOnly: true)
+  }
+
+  private func checkHeaderAfterBindingChange(position: Int, readOnly: Bool = false) async throws {
+    backendVersion = "v3.3.0"
+    let clock = DetailPlaybackClock()
+    let first = Self.watchedEpisode("e1", episode: 1, tmdb: 11, played: true)
+    let second = Self.watchedEpisode("e2", episode: 2, tmdb: 12, position: position)
+    let (model, service) = try makeContinueWatchingDetailViewModel(first, second, clock: clock) {
+      $0.users = #"[{"Id":"u-admin","Name":"admin"},{"Id":"u-guest","Name":"guest"}]"#
+      $0.bindings = Self.validBinding
+      $0.playbackInfo = Self.playbackInfo()
+    }
+    let coordinator = service.sessionScope.playbackCoordinator
+    defer {
+      model.cancelForPop()
+      coordinator.endCurrentSession()
+    }
+    try await waitUntil { model.seriesPlayAction != nil }
+    guard case .play(.episode(let queued, _))? = model.seriesPlayAction?.action else {
+      return XCTFail("原用户应已定位第 2 集")
+    }
+    XCTAssertEqual(queued.episode.tmdbEpisodeID, 12)
+    XCTAssertEqual(queued.preferredFile != nil, position > 0)
+    let e1 = Self.watchedEpisode("e1", episode: 1, tmdb: 11)
+    let e2 = Self.watchedEpisode("e2", episode: 2, tmdb: 12)
+    PlaybackURLProtocol.stub.configure {
+      if readOnly {
+        $0.bindings = #"[{"server":"emby","server_type":"emby","remote_username":null,"status":"bound"}]"#
+        $0.users = #"[{"Id":"u-guest","Name":"guest","Policy":{"IsAdministrator":true}}]"#
+      } else {
+        $0.bindings = #"[{"server":"emby","server_type":"emby","remote_username":"admin","status":"bound"}]"#
+        $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(e1, e2)
+      }
+      $0.items["\(Self.lan)|e1"] = e1
+      $0.items["\(Self.lan)|e2"] = e2
+    }
+    clock.now += PlaybackServerPool.connectionTTL + 1
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    XCTAssertNil(coordinator.session)
+    XCTAssertNil(coordinator.bindingConfirmation)
+    XCTAssertTrue(playbackTokens("/PlaybackInfo").isEmpty)
+    guard coordinator.failure != nil else { return XCTFail("换人后应中止旧的自动选集") }
+    coordinator.failure = nil
+    try await waitUntil {
+      guard case .play(.episode(let fresh, _))? = model.seriesPlayAction?.action else { return false }
+      return fresh.episode.tmdbEpisodeID == 11
+    }
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    XCTAssertEqual(coordinator.session?.userID, readOnly ? "u-guest" : "u-admin")
+    XCTAssertEqual(coordinator.session?.playback.connection.usesUserData, !readOnly)
+    XCTAssertEqual(coordinator.session?.episode?.episode.tmdbEpisodeID, 11)
+    coordinator.endCurrentSession()
+
+    let manual = QueuedEpisode(context: queued.context, episode: queued.episode, seasonEpisodes: queued.seasonEpisodes)
+    await run(coordinator, .episode(manual, accepting: .confirmedOnly))
+    XCTAssertEqual(coordinator.session?.episode?.episode.tmdbEpisodeID, 12, "手选仍能按外部编号找到同一集")
+  }
+
+  func testBindingConfirmationRejectsStaleProgressFromAnotherServer() async throws {
+    backendVersion = "v3.3.0"
+    let first = Self.watchedEpisode("e1", episode: 1, tmdb: 11, played: true)
+    let second = Self.watchedEpisode("e2", episode: 2, tmdb: 12)
+    let nas = Self.embyServer(name: "nas2", host: Self.nas2, key: "nas-key")
+    let (model, service) = try makeContinueWatchingDetailViewModel(first) {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan)),\(nas)]"
+      $0.bindings = #"[{"server":"nas2","server_type":"emby","remote_username":"admin","status":"invalid"}]"#
+      $0.providerSearch["\(Self.nas2)|tmdb.100"] = Self.series()
+      $0.items["\(Self.nas2)|s1"] = Self.series()
+      $0.episodes["\(Self.nas2)|s1"] = Self.embyEpisodes(second)
+      $0.items["\(Self.nas2)|e2"] = second
+      $0.playbackInfo = Self.playbackInfo()
+    }
+    let coordinator = service.sessionScope.playbackCoordinator
+    defer {
+      model.cancelForPop()
+      coordinator.endCurrentSession()
+    }
+    try await waitUntil { model.seriesPlayAction != nil }
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    let alert = try XCTUnwrap(coordinator.bindingConfirmation)
+    XCTAssertEqual(playbackTokens("/PlaybackInfo"), ["nas-key"])
+    let reads = model.seriesProgressLoadCountForTesting
+    configurePlaybackServers(nas)
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
+    coordinator.respondToBindingWarning(alert.id, continuePlaying: true)
+    XCTAssertNil(coordinator.session)
+    XCTAssertFalse(coordinator.isBusy)
+    XCTAssertNotNil(coordinator.failure)
+    XCTAssertGreaterThan(model.seriesProgressLoadCountForTesting, reads)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.contains("/Sessions/") })
   }
 
   func testMatchedEpisodeRejectsSameNameReplacement() async throws {
@@ -16829,6 +17500,51 @@ extension PlaybackCoordinatorTests {
     coordinator.endCurrentSession()
   }
 
+  func testConflictingContinueWatchingTypeUsesTitleForDetailAndSearch() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    configureBinding(Self.validBinding, version: "v3.3.2")
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/mediaserver/playing"] =
+        #"[{"id":"/library/metadata/42","title":"原片","type":"电影","server_type":"Plex","percent":22}]"#
+      $0.items["\(Self.lan)|42"] = Self.movie(id: "42", tmdb: "222")
+      $0.mediaDetails["/api/v1/media/search"] =
+        #"[{"tmdb_id":444,"source":"themoviedb","media_id":"444","title":"原片","type":"电影"}]"#
+    }
+    let service = makeSessionOwnedPlaybackService()
+    let home = HomeViewModel(apiService: service)
+    await home.refreshContinueWatching()
+    let card = try XCTUnwrap(home.continueWatching.first)
+    let origin = try XCTUnwrap(home.mediaServerDestination(named: "emby"))
+    XCTAssertEqual(card.playbackItemID, "42")
+    XCTAssertEqual(home.continueWatchingAction(for: card, server: "emby"), .detail)
+    let info = await home.continueWatchingMediaInfo(for: card, server: "emby", origin: origin)
+    XCTAssertEqual(info?.title, "原片")
+    XCTAssertNil(info?.tmdb_id)
+    let detail = await home.continueWatchingDetailTarget(
+      for: card, server: "emby", origin: origin, using: MediaActionHandler(apiService: service), source: nil)
+    XCTAssertEqual(detail?.tmdb_id, 444)
+    XCTAssertTrue(playbackTokens("/Items/42").isEmpty)
+  }
+
+  func testMatchingContinueWatchingTypeCanIdentifyWhenInAppPlaybackIsOff() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    UserDefaults.standard.set(false, forKey: PlaybackPreferences.inAppPlaybackKey)
+    configureBinding(Self.validBinding)
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/mediaserver/playing"] =
+        #"[{"item_id":"42","title":"原片","type":"电影","server_type":"Emby","percent":22}]"#
+      $0.items["\(Self.lan)|42"] = Self.movie(id: "42", tmdb: "222")
+    }
+    let service = makeSessionOwnedPlaybackService()
+    let home = HomeViewModel(apiService: service)
+    await home.refreshContinueWatching()
+    let card = try XCTUnwrap(home.continueWatching.first)
+    XCTAssertNil(home.inAppPlaybackItemID(card, server: "emby"))
+    let info = await home.continueWatchingMediaInfo(for: card, server: "emby")
+    XCTAssertEqual(info?.tmdb_id, 222)
+    XCTAssertEqual(playbackTokens("/Items/42"), ["emby-key"])
+  }
+
   /// 首页仍然显示旧卡。原地址读文件返回 401，重读配置后可能是原服务器的新密钥，也可能已经是另一台。
   private func checkHomeResumeAfterKeyRejection(focus: Bool, replaced: Bool) async throws {
     enableInAppPlaybackPreferenceForTest()
@@ -17968,6 +18684,7 @@ private final class PlaybackStub: @unchecked Sendable {
     var clients = "[]"
     var bindings = "[]"
     var bindingStatus = 200
+    var bindingGate: DispatchSemaphore?
     var publicSystemInfo: [String: String] = [:]
     var unreachableHosts: Set<String> = []
     var transportSecurityHosts: Set<String> = []
@@ -18123,7 +18840,7 @@ private final class PlaybackURLProtocol: URLProtocol {
       } else if url.path == "/api/v1/mediaserver/clients" {
         respond(200, scenario.clients)
       } else if url.path == "/api/v1/mediaserver/account-bindings" {
-        respond(scenario.bindingStatus, #"{"success":true,"data":\#(scenario.bindings)}"#)
+        respond(scenario.bindingStatus, #"{"success":true,"data":\#(scenario.bindings)}"#, after: scenario.bindingGate)
       } else if let episodes = url.query.flatMap({ scenario.tmdbEpisodes["\(url.path)?\($0)"] })
         ?? scenario.tmdbEpisodes[url.path]
       {

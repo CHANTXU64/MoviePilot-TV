@@ -580,12 +580,12 @@ private struct MediaSectionView: View {
   private func continueWatchingIdentityResolver(
     for item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination?
   ) -> (@MainActor () async -> MediaInfo?)? {
-    guard item.playbackItemID != nil else { return nil }
+    guard viewModel.serverItemID(item, server: server) != nil else { return nil }
     return { await viewModel.continueWatchingMediaInfo(for: item, server: server, origin: origin) }
   }
 
   private func canOpenMediaLibrary(_ item: MediaServerPlayItem) -> Bool {
-    HomeViewModel.supportsMediaLibraryDeepLink(serverType: item.server_type)
+    HomeViewModel.supportsMediaLibraryDeepLink(serverType: item.serverType)
   }
 
   /// 卡片显示和进详情占位共用同一份图片来源定义，避免两处各写一遍后漂移。

@@ -72,7 +72,8 @@ enum PlaybackTarget: Equatable {
     switch self {
     case .serverEpisode(_, _, let destination), .serverItem(_, _, let destination, _): destination
     case .seriesFile(_, _, _, let destination, _): destination
-    case .libraryItem, .episode: nil
+    case .episode(let queued, _): queued.continuationDestination
+    case .libraryItem: nil
     }
   }
 
@@ -308,10 +309,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     var libraryAppURL: URL? = nil
   }
 
-  /// 等用户确认时仅保留已准备的文件。取消不建立播放会话，也就没有开始、停止或进度写回。
+  /// 等待确认时保留起播目标和已准备的文件。取消不建立播放会话，也就没有开始、停止或进度写回。
   struct BindingConfirmation: Identifiable {
     let id = UUID()
     fileprivate let server: PlaybackServer
+    fileprivate let target: PlaybackTarget
     fileprivate let playback: PreparedPlayback
     fileprivate let requested: ContinuousClock.Instant
     fileprivate let prewarm: PlaybackPrewarmState?
@@ -431,12 +433,16 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       phase = .idle
       return
     }
-    guard serverPool.isCurrent(pending.server) else {
-      phase = .idle
-      fail(PlaybackServerPool.CatalogChange.staleItem)
+    do {
+      // 选集依据的观看记录和实际播放的文件可能来自不同服务器，等待确认期间两者都可能换人。
+      guard serverPool.isCurrent(pending.server) else { throw PlaybackServerPool.CatalogChange.staleItem }
+      try serverPool.checkDestination(pending.target.destination)
+    } catch {
+      failPreparation(error, for: pending.target)
       return
     }
-    start(pending.playback, at: pending.playback.resumePosition ?? 0, requested: pending.requested, prewarm: pending.prewarm)
+    // 本次确认框已经说明是否保存进度，不再重复显示播放器提示。
+    start(pending.playback, requested: pending.requested, prewarm: pending.prewarm, progressNotice: nil)
   }
 
   var isBusy: Bool {
@@ -478,8 +484,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     try await serverPool.catalog(forceRefresh: forceRefresh)
   }
 
-  func isCurrentDestination(_ destination: PlaybackServer.Destination, on server: String) -> Bool {
-    serverPool.currentServer(named: server, destination: destination) != nil
+  func isCurrentDestination(_ destination: PlaybackServer.Destination) -> Bool {
+    serverPool.isCurrent(destination)
   }
 
   func checkLibraryTarget(_ target: PlaybackTarget) throws {
@@ -552,23 +558,35 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       case .success(let result):
         if let server = self.serverPool.takeBindingWarning(for: result.playback.connection) {
           self.phase = .awaitingBindingConfirmation(BindingConfirmation(
-            server: server, playback: result.playback, requested: requested, prewarm: result.prewarm))
+            server: server, target: target, playback: result.playback, requested: requested, prewarm: result.prewarm))
           return
         }
         self.start(
-          result.playback, at: result.playback.resumePosition ?? 0, requested: requested, prewarm: result.prewarm)
+          result.playback, requested: requested, prewarm: result.prewarm,
+          progressNotice: result.playback.connection.progressNotice)
       case .failure(let error):
-        self.phase = .idle
-        if case PlaybackServerPool.CatalogChange.superseded = error, case .seriesFile(_, _, let tmdbID, _, _) = target {
-          self.episodeIndexRefreshes.send(tmdbID)
-        }
-        if !(error is CancellationError) { self.fail(error) }
+        self.failPreparation(error, for: target)
       }
     }
     // 接受新一次播放请求就作废还在查跳转深链的旧失败提示。
     versionFailureTask?.cancel()
     versionFailureTask = nil
     phase = .resolving(task)
+  }
+
+  private func failPreparation(_ error: Error, for target: PlaybackTarget) {
+    phase = .idle
+    if error is PlaybackServerPool.CatalogChange {
+      switch target {
+      case .seriesFile(_, _, let tmdbID, _, _):
+        episodeIndexRefreshes.send(tmdbID)
+      case .episode(let queued, _) where queued.continuationDestination != nil:
+        episodeIndexRefreshes.send(queued.context.tmdbID)
+      default:
+        break
+      }
+    }
+    if !(error is CancellationError) { fail(error) }
   }
 
   /// 告诉用户一件事（不是播放失败），比如「继续播放」为什么没法直接播。
@@ -1105,14 +1123,14 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   // MARK: - 播放
 
   private func start(
-    _ prepared: PreparedPlayback, at position: Double, requested: ContinuousClock.Instant,
-    prewarm: PlaybackPrewarmState? = nil
+    _ prepared: PreparedPlayback, requested: ContinuousClock.Instant,
+    prewarm: PlaybackPrewarmState?, progressNotice: String?
   ) {
     let session = PlaybackSession(
-      prepared: prepared, startPosition: position, reporter: reporter,
+      prepared: prepared, startPosition: prepared.resumePosition ?? 0, reporter: reporter,
       trackStore: apiService.map { TrackMemoryStore(accountData: $0.accountData) } ?? .disabled,
       versionStore: scope.versionStore,
-      startup: PlaybackStartup(requested: requested, prewarm: prewarm))
+      startup: PlaybackStartup(requested: requested, prewarm: prewarm), progressNotice: progressNotice)
     session.episodeQueue = self
     session.onFailure = { [weak self, weak session] failure in
       // 已有切换时由它的结果决定去向，旧文件不能再取消切换，也不能在新请求失败后继续播放。

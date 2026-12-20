@@ -552,19 +552,28 @@ class HomeViewModel: ObservableObject {
       backendVersion: apiService.backendVersion)
   }
 
+  /// 识别详情和搜索也会按条目编号查服务器，不依赖应用内播放开关。
+  func serverItemID(_ item: MediaServerPlayItem, server: String) -> String? {
+    Self.serverItemID(item, serverType: mediaCatalog?.server(named: server)?.type)
+  }
+
+  private static func serverItemID(_ item: MediaServerPlayItem, serverType: String?) -> String? {
+    if let serverType, let reported = item.serverType, serverType.lowercased() != reported.rawValue { return nil }
+    return item.playbackItemID
+  }
+
   static func inAppPlaybackItemID(
     _ item: MediaServerPlayItem, server: String, playableServers: Set<String>, serverType: String? = nil,
     canRequestSuperUserEndpoints: Bool, backendVersion: BackendVersion
   ) -> String? {
-    if let serverType, let reported = item.server_type, serverType.lowercased() != reported.rawValue { return nil }
-    if let type = item.server_type, type != .emby,
+    if let type = item.serverType, type != .emby,
       !backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) { return nil }
     guard playableServers.contains(server), item.playbackKind != nil, item.playbackKind != .season,
       InAppPlaybackAvailability.offers(
         mediaType: item.type, canRequestSuperUserEndpoints: canRequestSuperUserEndpoints,
         backendVersion: backendVersion)
     else { return nil }
-    return item.playbackItemID
+    return serverItemID(item, serverType: serverType)
   }
 
   /// 按下「最近添加」卡片是跳到媒体服务器 App（卡片左下角有跳转图标），还是打开详情页。卡片不直接播放：
@@ -581,13 +590,13 @@ class HomeViewModel: ObservableObject {
         mediaType: item.type, canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
         backendVersion: apiService.backendVersion)
     else { return false }
-    return inAppPlaybackItemID(item, server: server) == nil
+    return item.playbackKind == .series || inAppPlaybackItemID(item, server: server) == nil
   }
 
   func opensMediaServerApp(_ item: MediaServerPlayItem, server: String) -> Bool {
     if needsDetailFallback(item, server: server) { return false }
     return Self.opensMediaServerApp(
-      canOpenMediaLibrary: Self.supportsMediaLibraryDeepLink(serverType: item.server_type),
+      canOpenMediaLibrary: Self.supportsMediaLibraryDeepLink(serverType: item.serverType),
       canPlayInApp: inAppPlaybackItemID(item, server: server) != nil)
   }
 
@@ -708,7 +717,7 @@ class HomeViewModel: ObservableObject {
   /// 这一行就是接着看，所以能在应用内播放时直接续播，不经过详情页。不能应用内播放时，支持深链的服务器
   /// 跳到它自己的 App（同 Web），不支持深链的打开 MoviePilot 详情页。
   func continueWatchingAction(for item: MediaServerPlayItem, server: String) -> ContinueWatchingAction {
-    if item.playbackKind == .series || needsDetailFallback(item, server: server) { return .detail }
+    if needsDetailFallback(item, server: server) { return .detail }
     if let itemID = inAppPlaybackItemID(item, server: server),
       let destination = mediaServerDestination(named: server)
     {
@@ -718,7 +727,7 @@ class HomeViewModel: ObservableObject {
           ? .serverEpisode(serverName: server, itemID: itemID, destination: destination)
           : .serverItem(serverName: server, itemID: itemID, destination: destination, fileOnly: true))
     }
-    return Self.supportsMediaLibraryDeepLink(serverType: item.server_type) ? .openInServerApp : .detail
+    return Self.supportsMediaLibraryDeepLink(serverType: item.serverType) ? .openInServerApp : .detail
   }
 
   /// 首页「继续观看」聚焦停留后预热这一张：只有按下会走应用内播放的卡片预热，其余停掉计时。
@@ -746,7 +755,7 @@ class HomeViewModel: ObservableObject {
   ) async -> MediaInfo? {
     let byTitle = ContinueWatchingDisplay.mediaInfo(
       title: item.title, type: item.type, subtitle: item.subtitle)
-    guard let itemID = item.playbackItemID,
+    guard let itemID = serverItemID(item, server: server),
       let destination = origin ?? mediaServerDestination(named: server)
     else { return byTitle }
     let snapshot = apiService.sessionSnapshot()
@@ -763,7 +772,7 @@ class HomeViewModel: ObservableObject {
     source: MediaActionSource?
   ) async -> MediaInfo? {
     guard source?.isCurrent ?? true, apiService.requireDetailAccess() else { return nil }
-    if item.playbackItemID == nil {
+    if serverItemID(item, server: server) == nil {
       let byTitle = ContinueWatchingDisplay.mediaInfo(
         title: item.title, type: item.type, subtitle: item.subtitle)
       return await handler.getTMDBJumpTarget(for: byTitle, source: source)
@@ -883,13 +892,13 @@ class HomeViewModel: ObservableObject {
     else { return nil }
     var appLink: URL?
     if case .url(let url) = MediaLibraryAppLink.resolve(
-      serverType: item.server_type, link: item.link, itemID: item.item_id?.value,
+      serverType: item.serverType, link: item.link, itemID: item.item_id?.value,
       serverID: item.server_id?.value, rawID: item.raw_id?.value)
     {
       appLink = url
     }
     return LibraryJumpSnapshot(
-      server: server, serverType: item.server_type, itemID: itemID,
+      server: server, serverType: item.serverType, itemID: itemID,
       appLink: appLink, isConfirmedByNavigation: confirmedByNavigation)
   }
 
@@ -1062,7 +1071,7 @@ class HomeViewModel: ObservableObject {
     onFailure: @escaping (String) -> Void
   ) {
     let outcome = MediaLibraryAppLink.resolve(
-      serverType: item.server_type, link: item.link, itemID: item.item_id?.value,
+      serverType: item.serverType, link: item.link, itemID: item.item_id?.value,
       serverID: item.server_id?.value, rawID: item.raw_id?.value)
     switch outcome {
     case .url(let url), .appOnly(let url):

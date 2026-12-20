@@ -56,10 +56,10 @@ struct EmbyConnector: MediaServerConnector {
     try validate()
     let moved = previousServerID != nil && serverID != nil && serverID != previousServerID
     let prior = moved ? nil : previous
-    // 未确认版本或查询暂时失败不代表解绑。明确降级时仍保留失效保护。
+    // 未确认版本或查询暂时失败不代表解绑。明确降级后按旧版本顺序重新选用户。
     let version = scope.apiService?.backendVersion
     let supportsBinding = version?.confirmedSupports(EmbyAccountBinding.minimumVersion) == true
-    let retained = version?.confirmed == nil || supportsBinding || prior?.binding?.status == .invalid
+    let retained = version?.confirmed == nil || supportsBinding
     let effectiveBinding = (supportsBinding ? fetched : nil) ?? (retained ? prior?.binding : nil)
     guard let account = EmbyPlaybackAccount(
       users: users, preferredNames: [preferredUserName, config.username], binding: effectiveBinding, previous: prior)
@@ -78,6 +78,11 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   private(set) var serverID: String? = nil
   private(set) var account: EmbyPlaybackAccount? = nil
   var usesUserData: Bool { account?.usesUserData ?? true }
+  var progressNotice: String? {
+    guard !usesUserData else { return nil }
+    if account?.binding?.status == .invalid { return "本次不保存观看进度" }
+    return "无法确认 Emby 用户，本次不保存观看进度"
+  }
 
   var reportingServer: URL { client.baseURL }
   /// Emby 直连的能力全开。

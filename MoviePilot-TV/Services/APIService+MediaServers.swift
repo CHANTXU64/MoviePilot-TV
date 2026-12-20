@@ -19,6 +19,22 @@ nonisolated enum MediaServerAppLinkResult: Equatable {
   }
 }
 
+/// 先按配置名和类型判断是否唯一。即使绑定内容损坏，这条记录也参与重名判断。
+private nonisolated struct MediaServerBindingEntry: Decodable, Sendable {
+  let server: String
+  let serverType: String
+  let binding: EmbyAccountBinding
+
+  private enum CodingKeys: String, CodingKey { case server, server_type }
+
+  init(from decoder: Decoder) throws {
+    let fields = try decoder.container(keyedBy: CodingKeys.self)
+    server = try fields.decode(String.self, forKey: .server)
+    serverType = try fields.decode(String.self, forKey: .server_type).lowercased()
+    binding = (try? EmbyAccountBinding(from: decoder)) ?? .unreadable
+  }
+}
+
 /// 媒体服务器相关的 MoviePilot 接口：服务器配置、最新入库、继续观看、入库查询和跳转播放地址。
 /// 接口方法只描述业务操作和认证方式；凭据选择、跳转、重登和重发由请求通道统一处理。
 extension APIService {
@@ -51,20 +67,19 @@ extension APIService {
       guard let self else { throw CancellationError() }
       let data = try await self.bearerRequest(endpoint: "/mediaserver/clients")
       let entries = try await self.decodeOrUnwrap([LossyDecodable<MediaServerConf>].self, from: data)
-      return entries.compactMap { entry in
-        guard let client = entry.value else { return nil }
-        return MediaServerConf(name: client.name, type: client.type, enabled: FlexibleBool(true))
+      return try LossyDecodable.validValues(entries).map { client in
+        MediaServerConf(name: client.name, type: client.type, enabled: FlexibleBool(true))
       }
     }
   }
 
-  /// 列表未包含这台服务器、重名或字段异常时不能据此认定解绑。
+  /// 缺项或重名时没有新结论。唯一命中的记录内容无法解码时，明确隔离该用户的观看记录。
   func fetchEmbyBinding(server: String) async throws -> EmbyAccountBinding? {
     let data = try await bearerRequest(
       endpoint: "/mediaserver/account-bindings", timeoutInterval: MediaServerHTTP.quickTimeout)
-    let entries = try await decodeOrUnwrap([LossyDecodable<EmbyAccountBinding>].self, from: data)
-    let matches = entries.compactMap(\.value).filter { $0.server == server && $0.server_type == "emby" }
-    return matches.count == 1 ? matches.first : nil
+    let entries = try await decodeOrUnwrap([LossyDecodable<MediaServerBindingEntry>].self, from: data)
+    let matches = entries.compactMap(\.value).filter { $0.server == server && $0.serverType == "emby" }
+    return matches.count == 1 ? matches.first?.binding : nil
   }
 
   /// 获取媒体服务器最新入库

@@ -74,7 +74,9 @@ final class PlaybackSession: Identifiable {
   var interruptedPlayback: PreparedPlayback { restart?.original ?? prepared }
   /// 换集、换版、切段和中断恢复共用一个在途请求。取代与退出都先取消原请求。
   var switchTask: Task<Void, Never>?
-  /// 播放器内的换版和分段读取提示。
+  /// 首帧前可能自动换版，直到真正出画才把本次播放的进度限制交给当前文件的提示队列。
+  private var pendingProgressNotice: String?
+  /// 播放器内的进度、换版和分段读取提示。
   var onNotice: ((String) -> Void)?
   /// 首帧前自动换上的版本已就绪，播放界面要重新准备并起播。手动换版仍走原来的 completion。
   var onAutomaticItemReplaced: (() -> Void)?
@@ -120,8 +122,10 @@ final class PlaybackSession: Identifiable {
 
   init(
     prepared: PreparedPlayback, startPosition: Double, reporter: PlaybackReporter,
-    trackStore: TrackMemoryStore, versionStore: PlaybackVersionStore = .disabled, startup: PlaybackStartup
+    trackStore: TrackMemoryStore, versionStore: PlaybackVersionStore = .disabled, startup: PlaybackStartup,
+    progressNotice: String? = nil
   ) {
+    pendingProgressNotice = progressNotice
     self.trackStore = trackStore
     self.versionStore = versionStore
     self.startup = startup
@@ -626,6 +630,10 @@ final class PlaybackSession: Identifiable {
       if player?.firstFrameAt != nil {
         mainProgress.didShowFrame()
         restart = nil
+        if let notice = pendingProgressNotice {
+          pendingProgressNotice = nil
+          onNotice?(notice)
+        }
       }
       if correctStartOvershootIfNeeded() { return }
       if restoreClampedMainTitleIfNeeded() { return }

@@ -57,16 +57,39 @@ nonisolated struct EmbyUser: Decodable, Sendable {
 /// 继续观看和最近添加都按绑定用户读取始于 v3.3.0。接口不提供远端用户 ID。
 nonisolated struct EmbyAccountBinding: Decodable, Equatable, Sendable {
   static let minimumVersion = "v3.3.0"
-  enum Status: String, Decodable, Sendable { case bound, invalid, unbound }
-  let server: String
-  let server_type: String
+  enum Status: String, Decodable, Sendable { case bound, invalid, unbound, builtin, unsupported, unreadable }
+  /// 已经匹配到服务器，但无法解释这条绑定。不能按未绑定用户读写。
+  static let unreadable = Self(status: .unreadable, remote_username: nil, updated_at: nil)
+
   let status: Status
   let remote_username: String?
+  let updated_at: Int?
+
+  var isPersonal: Bool { status == .bound || status == .invalid }
+  var isReadable: Bool { status != .unreadable && (!isPersonal || remote_username?.nilIfBlank != nil) }
+
+  /// 同名绑定的时间回退或缺失时保留上次时间，避免恢复到原值也被当作重绑。
+  func retainingUpdateTime(from previous: Self?) -> Self {
+    guard status == .bound, let previous, previous.status == .bound,
+      remote_username == previous.remote_username, let old = previous.updated_at, old > (updated_at ?? 0)
+    else { return self }
+    return previous
+  }
+
+  /// MP 不返回 Emby 用户 ID。同一有效绑定只有在凭据写入时间确实前进时才能重新认领同名用户。
+  func isNewBinding(after previous: Self?) -> Bool {
+    guard status == .bound else { return false }
+    guard let previous, previous.status == .bound else { return true }
+    guard let old = previous.updated_at, old > 0, let updated_at else { return false }
+    return updated_at > old
+  }
 }
 
 /// 直连所需的用户和可读写观看记录的用户可能不同。保留上次核实的 ID，防止删号后同名新用户接管旧记录。
 nonisolated struct EmbyPlaybackAccount: Equatable, Sendable {
   let binding: EmbyAccountBinding?
+  /// 记录损坏或个人绑定缺少用户名时，不能证明发生过解绑或重绑。恢复后仍按上次可识别的绑定核对同名用户。
+  private let lastReadableBinding: EmbyAccountBinding?
   let userID: String
   let confirmedName: String?
   let confirmedID: String?
@@ -76,20 +99,35 @@ nonisolated struct EmbyPlaybackAccount: Equatable, Sendable {
     users: [EmbyUser], preferredNames: [String?], binding: EmbyAccountBinding?, previous: Self?
   ) {
     let users = users.filter { $0.id.nilIfBlank != nil }
-    self.binding = binding
+    let prior = previous?.lastReadableBinding
+    self.binding = binding?.retainingUpdateTime(from: prior)
     let fallback = EmbyUser.select(from: users, preferredNames: preferredNames)
-    guard let binding, binding.status != .unbound else {
+    if self.binding?.isReadable == false {
+      guard let fallback else { return nil }
+      lastReadableBinding = prior
+      userID = fallback.id
+      confirmedName = previous?.confirmedName
+      confirmedID = previous?.confirmedID
+      usesUserData = false
+      return
+    }
+    lastReadableBinding = self.binding
+    guard let binding = self.binding, binding.isPersonal else {
       guard let fallback else { return nil }
       userID = fallback.id
       confirmedName = fallback.name
-      confirmedID = fallback.id
-      usesUserData = true
+      // 确认降级后按旧版本顺序重选，但同名新 ID 仍不能接管已核实过的账号。
+      let protected = prior?.isPersonal == true || previous?.usesUserData == false
+      let knownID = protected && previous?.confirmedName == fallback.name ? previous?.confirmedID : nil
+      confirmedID = knownID ?? fallback.id
+      usesUserData = confirmedID == fallback.id
       return
     }
     let name = binding.remote_username
     confirmedName = name
-    let matches = users.filter { name?.nilIfBlank != nil && $0.name == name }
-    let knownID = previous?.confirmedName == name ? previous?.confirmedID : nil
+    let matches = users.filter { $0.name == name }
+    let retainID = previous?.confirmedName == name && !binding.isNewBinding(after: prior)
+    let knownID = retainID ? previous?.confirmedID : nil
     if matches.count == 1, let match = matches.first, knownID == nil || knownID == match.id {
       userID = match.id
       confirmedID = match.id

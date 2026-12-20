@@ -1644,6 +1644,33 @@ final class OpenAPIContractCatalogIntegrityTests: XCTestCase {
     }
   }
 
+  func testPlaybackCatalogFollowsTVReadGatesAndBindingFields() {
+    let bindings = "GET /mediaserver/account-bindings"
+    let clients = "GET /mediaserver/clients"
+    let cases: [(String?, [String])] = [
+      (nil, []), ("dev", []), ("v3.2.16", []), ("v3.3.0", [bindings]),
+      ("v3.3.1", [bindings]), ("v3.3.2", [bindings, clients]), ("v3.3.7", [bindings, clients]),
+    ]
+    for (version, expected) in cases {
+      let entries = TVAPIContractCatalog.operations(backendVersion: version).filter {
+        $0.operationID == bindings || $0.operationID == clients
+      }
+      XCTAssertEqual(Set(entries.map(\.operationID)), Set(expected), version ?? "nil")
+      for entry in entries {
+        XCTAssertTrue(entry.parameters.isEmpty)
+        XCTAssertEqual(entry.responseKind, .moviePilotEnvelope)
+        if entry.operationID == bindings {
+          XCTAssertEqual(Set(entry.requiredResponseFields.map(\.name)), ["server", "server_type", "status"])
+          XCTAssertEqual(entry.dependedResponseFields, [
+            TVAPIFields.field("remote_username", .string), TVAPIFields.field("updated_at", .integer),
+          ])
+        } else {
+          XCTAssertEqual(Set(entry.dependedResponseFields.map(\.name)), ["name", "type"])
+        }
+      }
+    }
+  }
+
   func testProductionAPIPathsAreRegisteredInCatalog() {
     let gaps = TVAPIContractSourceScanner.coverageGaps()
     XCTAssertTrue(

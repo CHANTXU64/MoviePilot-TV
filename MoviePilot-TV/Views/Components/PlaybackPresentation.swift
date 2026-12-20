@@ -1,6 +1,27 @@
 import Observation
 import SwiftUI
 
+/// 系统可能先撤下 Alert 再执行按钮。两处共享这次选择，退场完成时未明确继续就按取消处理。
+@MainActor
+final class PlaybackBindingPrompt {
+  let id: UUID
+  let message: String
+  private var continuePlaying = false
+
+  init(_ confirmation: PlaybackCoordinator.BindingConfirmation) {
+    id = confirmation.id
+    message = confirmation.message
+  }
+
+  nonisolated deinit {}
+
+  func confirm() { continuePlaying = true }
+
+  func finish(on coordinator: PlaybackCoordinator) {
+    coordinator.respondToBindingWarning(id, continuePlaying: continuePlaying)
+  }
+}
+
 /// 挂在主界面上的播放呈现：起播前的黑屏、全屏播放器和失败提示。有续播点时直接接着播，不询问。
 struct PlaybackPresentationModifier: ViewModifier {
   @ObservedObject var coordinator: PlaybackCoordinator
@@ -31,9 +52,10 @@ struct PlaybackPresentationModifier: ViewModifier {
   /// 等播放器完全收起后再弹的「全部版本失败」提示。
   @State private var pendingLibraryFailure: LibraryFailureAlert?
   @State private var alert: PlaybackAlert?
+  @State private var dismissedBinding: PlaybackBindingPrompt?
 
   private enum PlaybackAlert {
-    case binding(PlaybackCoordinator.BindingConfirmation)
+    case binding(PlaybackBindingPrompt)
     case failure(LibraryFailureAlert)
 
     var title: String {
@@ -151,8 +173,9 @@ struct PlaybackPresentationModifier: ViewModifier {
         coordinator.failure = nil
       }
       .onChange(of: coordinator.bindingConfirmation?.id, initial: true) {
+        dismissedBinding = nil
         if let confirmation = coordinator.bindingConfirmation {
-          alert = .binding(confirmation)
+          alert = .binding(PlaybackBindingPrompt(confirmation))
         } else if case .binding = alert {
           alert = nil
         }
@@ -161,14 +184,18 @@ struct PlaybackPresentationModifier: ViewModifier {
         alert?.title ?? "",
         isPresented: Binding(
           get: { alert != nil },
-          set: { if !$0 { alert = nil } }
+          set: { isPresented in
+            guard !isPresented else { return }
+            if case .binding(let prompt) = alert { dismissedBinding = prompt }
+            alert = nil
+          }
         ),
         presenting: alert
       ) { presented in
         switch presented {
-        case .binding(let confirmation):
-          Button("继续播放") { coordinator.respondToBindingWarning(confirmation.id, continuePlaying: true) }
-          Button("取消", role: .cancel) { coordinator.respondToBindingWarning(confirmation.id, continuePlaying: false) }
+        case .binding(let prompt):
+          Button("继续播放") { prompt.confirm() }
+          Button("取消", role: .cancel) {}
         case .failure(let failure):
           Button {
             openURL(failure.url) { accepted in
@@ -183,6 +210,14 @@ struct PlaybackPresentationModifier: ViewModifier {
         }
       } message: { presented in
         Text(presented.message)
+      }
+      .background {
+        // 等系统弹窗和转场都结束，再交回页面焦点或盖播放器。
+        PresentationReadyAction(isEnabled: dismissedBinding != nil) {
+          guard let prompt = dismissedBinding else { return }
+          dismissedBinding = nil
+          prompt.finish(on: coordinator)
+        }
       }
       .onChange(of: coordinator.notice) { _, notice in
         guard let notice else { return }

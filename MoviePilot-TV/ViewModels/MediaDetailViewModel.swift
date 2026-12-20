@@ -2347,8 +2347,8 @@ class MediaDetailViewModel: ObservableObject {
   /// 每次都取消重来的话，通知比一次读取来得勤时「继续播放」一直算不完，头部「播放」也一直等着。
   /// 空闲时马上重算，同样保留刚读完的结论：通知每隔几秒来一次，不能每次都让头部「播放」重新等。
   private func reloadProgressAfterIndexChange(_ target: PlaybackTarget) {
-    if case .play(.seriesFile(let name, _, _, let destination, _))? = seriesPlayAction?.action,
-      !apiService.sessionScope.playbackCoordinator.isCurrentDestination(destination, on: name)
+    if case .play(let decision)? = seriesPlayAction?.action, let destination = decision.destination,
+      !apiService.sessionScope.playbackCoordinator.isCurrentDestination(destination)
     {
       // 换服后旧整剧 ID 也可能撞号。只按作品外部编号重找，重读期间再次按下会等新结论。
       episodePlayback = EpisodePlaybackSource(libraryItem: nil)
@@ -2525,11 +2525,10 @@ class MediaDetailViewModel: ObservableObject {
         episodePlayback?.context(media: detail, episodeGroup: nil, seasons: $0.compactMap(\.season_number))
       } ?? context
     func queued(_ episode: MoviePilotEpisode, _ season: [MoviePilotEpisode], resumeFile: ServerMediaItem?) -> PlaybackTarget {
-      var queued = QueuedEpisode(context: queueContext, episode: episode, seasonEpisodes: season)
-      if let resumeFile {
-        queued.preferredFile = ServerFileRef(server: progress.serverName, itemID: resumeFile.id)
-        queued.preferredDestination = progress.destination
-      }
+      let queued = QueuedEpisode(
+        context: queueContext, episode: episode, seasonEpisodes: season,
+        preferredFile: resumeFile.map { ServerFileRef(server: progress.serverName, itemID: $0.id) },
+        continuationDestination: progress.destination)
       return .episode(queued, accepting: .consistentNumberMatches)
     }
     switch choice {

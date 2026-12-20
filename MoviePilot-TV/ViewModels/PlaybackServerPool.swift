@@ -82,15 +82,12 @@ final class PlaybackServerPool {
     var serverID: String?
     var didWarn = false
 
-    /// 只有地址、访问方式和用户都没变时，目录才沿用旧条目 ID 所属的目标。密钥可单独轮换。
-    func retainedDestination(
+    /// 后备用户名只影响选人，不改变这台服务器上已核实的个人绑定。
+    func canRetainAccount(
       for next: MediaServerConf, availability: PlaybackServer.Availability, user: String?
-    ) -> PlaybackServer.Destination? {
-      guard server.name == next.name, server.type == next.type, server.availability == availability,
-        configuration.config?.candidateBaseURLs == next.config?.candidateBaseURLs,
-        configuration.config?.username == next.config?.username, preferredUserName == user
-      else { return nil }
-      return server.destination
+    ) -> Bool {
+      server.name == next.name && server.type == next.type && server.availability == availability
+        && configuration.config?.candidateBaseURLs == next.config?.candidateBaseURLs && preferredUserName == user
     }
   }
 
@@ -129,11 +126,13 @@ final class PlaybackServerPool {
     try? currentCatalog?.serverForDirectItem(named: name, destination: destination)
   }
 
-  /// 页面保留的本地编号只能用于当时的服务器。单纯换密钥时目录会沿用原目标。
+  func isCurrent(_ destination: PlaybackServer.Destination) -> Bool {
+    currentCatalog?.servers.contains { $0.destination == destination } == true
+  }
+
+  /// 页面保留的本地编号和观看记录只能用于当时的目标。单纯换密钥时沿用原目标。
   func checkDestination(_ destination: PlaybackServer.Destination?) throws {
-    if let destination, currentCatalog?.servers.contains(where: { $0.destination == destination }) != true {
-      throw CatalogChange.staleItem
-    }
+    if let destination, !isCurrent(destination) { throw CatalogChange.staleItem }
   }
 
   /// 配置只对管理员开放。普通账号的目录只接受 /clients 给出的名称和类型。
@@ -178,8 +177,13 @@ final class PlaybackServerPool {
         old.server.availability == availability, old.checksBinding == checksBinding {
         target = old
       } else {
-        let destination = old?.retainedDestination(for: configuration, availability: availability, user: user)
-        let retained = destination != nil ? old : nil
+        let retained = old.flatMap { target in
+          target.canRetainAccount(for: configuration, availability: availability, user: user) ? target : nil
+        }
+        // 后备用户名变化时旧卡片也要重新定位，单纯轮换密钥仍沿用原目标。
+        let destination = retained.flatMap { target in
+          target.configuration.config?.username == configuration.config?.username ? target.server.destination : nil
+        }
         target = Target(
           configuration: configuration, preferredUserName: user, checksBinding: checksBinding,
           server: PlaybackServer(
@@ -208,8 +212,8 @@ final class PlaybackServerPool {
     if version.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
       return .available(.moviePilot)
     }
-    if version.readable != nil { return .unavailable(.requiresNewerMoviePilot) }
-    return .unavailable(direct ? .incompleteConfiguration : .unsupportedType)
+    if direct { return .unavailable(.incompleteConfiguration) }
+    return .unavailable(version.readable == nil ? .unsupportedType : .requiresNewerMoviePilot)
   }
 
   /// 只接受连接缓存选出的结果。换人后让 withCatalog 用新目录重算，旧卡片不能接管同名服务器。
@@ -218,12 +222,15 @@ final class PlaybackServerPool {
     var target = try target(for: server)
     let previous = target.account
     let moved = target.serverID != nil && connection.serverID != nil && target.serverID != connection.serverID
-    if moved || account.binding?.status == .bound { target.didWarn = false }
+    if moved || (account.binding?.status == .bound && account.usesUserData) { target.didWarn = false }
     target.serverID = connection.serverID ?? target.serverID
     target.account = account
     defer { targets[server.name] = target }
-    guard let previous, moved || previous != account else { return }
+    guard let previous else { return }
+    // 即使借用的是同一用户，不能沿用按其观看记录选出的集。
     let changedUser = previous.userID != account.userID || previous.confirmedName != account.confirmedName
+      || previous.usesUserData != account.usesUserData
+    guard moved || changedUser || previous.binding?.status != account.binding?.status else { return }
     target.server = PlaybackServer(
       destination: moved || changedUser ? .init() : server.destination, name: server.name, type: server.type,
       isEnabled: server.isEnabled, availability: server.availability)
@@ -238,7 +245,8 @@ final class PlaybackServerPool {
   func takeBindingWarning(for connection: any MediaServerConnection) -> PlaybackServer? {
     guard scope.apiService?.backendVersion.confirmedSupports(EmbyAccountBinding.minimumVersion) == true,
       let target = targets[connection.serverName], !target.didWarn,
-      target.account?.binding?.status == .invalid, target.account?.userID == connection.userID
+      let account = (connection as? EmbyServerConnection)?.account,
+      account.binding?.status == .invalid, target.account == account
     else { return nil }
     targets[connection.serverName]?.didWarn = true
     return target.server
@@ -484,7 +492,8 @@ final class PlaybackServerPool {
       let connection = try await connections.value(
         for: key, forceRefresh: forceRefresh, validate: validate
       ) { [self] in
-        try validate()
+        // 重探地址时，沿用上一次建连已经核实的用户和服务器 ID。
+        let target = try self.target(for: server)
         #if TESTING
           if let override = connectionOverrideForTesting { return try await override(target.configuration) }
         #endif
@@ -638,6 +647,12 @@ nonisolated struct PlaybackServerCatalog: Equatable, Sendable {
     guard let server = current else { throw PlaybackError.noPlayableServer }
     guard server.isPlayable else {
       if server.unavailableReason == .requiresNewerMoviePilot { throw PlaybackError.moviePilotTooOld(name) }
+      if server.unavailableReason == .incompleteConfiguration || server.access == .moviePilot {
+        guard MediaServerAdapters.supportsInAppPlayback(type: server.type) else {
+          throw PlaybackError.serverNotSupported(name)
+        }
+        throw PlaybackError.server("请检查媒体服务器“\(name)”的地址和 API 密钥")
+      }
       throw server.unavailableReason == .unsupportedType
         ? PlaybackError.serverNotSupported(name) : PlaybackError.noPlayableServer
     }

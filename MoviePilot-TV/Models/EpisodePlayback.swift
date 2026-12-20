@@ -197,7 +197,8 @@ nonisolated struct QueuedEpisode: Equatable, Sendable {
   /// 先试的文件：「继续播放」接着看到一半的那一份（同一集在几个媒体库各有一份时，续播点只在那一份上）。
   /// 它不在这一集确定的文件里时照常按顺序试别的。
   var preferredFile: ServerFileRef? = nil
-  var preferredDestination: PlaybackServer.Destination? = nil
+  /// 详情页头部按这台服务器的观看记录选集，包括看完后播下一集和从头播放。手选集不依赖这份记录。
+  var continuationDestination: PlaybackServer.Destination? = nil
 }
 
 /// 某台服务器上的一个文件（条目）。

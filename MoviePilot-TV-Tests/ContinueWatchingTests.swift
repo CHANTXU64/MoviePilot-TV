@@ -784,6 +784,21 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertEqual(viewModel.continueWatchingAction(for: item, server: "emby"), .openInServerApp)
   }
 
+  func testSeriesUsesServerAppWhenInAppPlaybackIsDisabledOrUnsupported() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    await viewModel.refreshData()
+    let plex = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(
+      #"{"server_type":"Plex","type":"电视剧","item_type":"Show","item_id":"1"}"#.utf8))
+    let emby = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(
+      #"{"server_type":"Emby","type":"电视剧","item_type":"Series","item_id":"s1"}"#.utf8))
+    XCTAssertEqual(viewModel.continueWatchingAction(for: plex, server: "plex"), .openInServerApp)
+    XCTAssertEqual(viewModel.continueWatchingAction(for: emby, server: "emby"), .detail)
+    PlaybackPreferences.setInAppPlaybackEnabled(false)
+    XCTAssertEqual(viewModel.continueWatchingAction(for: emby, server: "emby"), .openInServerApp)
+    XCTAssertTrue(viewModel.opensMediaServerApp(emby, server: "emby"))
+  }
+
   func testPressOpensDetailWhenServerHasNoDeepLink() async throws {
     let service = makeService()
     let viewModel = HomeViewModel(apiService: service)

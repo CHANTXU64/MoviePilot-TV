@@ -1605,7 +1605,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
   enum PlaybackKind { case movie, series, season, episode, unspecifiedTV }
 
   var playbackKind: PlaybackKind? {
-    switch (type, item_type?.lowercased()) {
+    switch (type, item_type?.nilIfBlank?.lowercased()) {
     case ("电影", nil), ("电影", "movie"): .movie
     case ("电视剧", "series"), ("电视剧", "show"): .series
     case ("电视剧", "season"): .season
@@ -1618,7 +1618,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
   /// 接口给的服务器条目编号。SwiftUI 的 id 含类型前缀和编码，不可用于媒体服务器请求。
   var playbackItemID: String? {
     let explicit = item_id?.value.nilIfBlank
-    switch server_type {
+    switch serverType {
     case .plex: return MediaServerType.plexRatingKey(explicit ?? raw_id?.value)
     case .jellyfin, .zspace: return explicit ?? raw_id?.value.nilIfBlank
     default: return explicit
@@ -1647,6 +1647,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
   let use_cookies: FlexibleBool?
   /// 媒体服务器类型
   let server_type: MediaServerType?
+  var serverType: MediaServerType? { server_type.map { MediaServerType(rawValue: $0.rawValue.lowercased()) } }
   /// 已播放百分比（0…100），只有「继续观看」接口给；「最近添加」没有这个键。
   let percent: Double?
 

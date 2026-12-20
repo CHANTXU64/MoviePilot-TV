@@ -17,6 +17,8 @@ protocol MediaServerConnection: Sendable {
   var userID: String { get }
   /// 以替代用户访问文件时，远端和本机待写的观看记录都不属于当前用户。
   var usesUserData: Bool { get }
+  /// 这条连接的观看记录限制。是否已经向用户说明由本次起播决定。
+  var progressNotice: String? { get }
 
   /// 条目不在这台服务器上时返回 nil。
   func item(id: String, timeout: TimeInterval?) async throws -> ServerMediaItem?
@@ -185,6 +187,7 @@ struct PlaybackSelection: Sendable {
 extension MediaServerConnection {
   var serverID: String? { nil }
   var usesUserData: Bool { true }
+  var progressNotice: String? { nil }
 
   func prepareStream(for item: ServerMediaItem, version: PlaybackVersionPolicy.Preference) async throws -> PreparedStream {
     let versions = try await playbackVersions(for: item, isPlayback: true)

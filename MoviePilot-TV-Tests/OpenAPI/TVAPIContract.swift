@@ -374,6 +374,7 @@ enum TVAPIContractCatalog {
     items.append(contentsOf: systemOperations)
     items.append(contentsOf: dashboardOperations)
     items.append(contentsOf: mediaOperations)
+    items.append(contentsOf: playbackOperations(backendVersion: backendVersion))
     items.append(contentsOf: mediaMappingOperations(backendVersion: backendVersion))
     items.append(contentsOf: discoverOperations(backendVersion: backendVersion))
     items.append(contentsOf: personOperations)
@@ -633,6 +634,32 @@ enum TVAPIContractCatalog {
         coverage: read
       ),
     ]
+  }
+
+  private static func playbackOperations(backendVersion: String?) -> [TVAPIOperation] {
+    let version = BackendVersion(backendVersion)
+    var operations: [TVAPIOperation] = []
+    if version.confirmedSupports(EmbyAccountBinding.minimumVersion) {
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/account-bindings",
+        requiredResponse: [
+          TVAPIFields.field("server", .string, required: true),
+          TVAPIFields.field("server_type", .string, required: true),
+          TVAPIFields.field("status", .string, required: true),
+        ],
+        dependedResponse: [
+          TVAPIFields.field("remote_username", .string),
+          TVAPIFields.field("updated_at", .integer),
+        ],
+        coverage: [.urlProtocol, .unitDecoding]))
+    }
+    if version.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/clients",
+        dependedResponse: [TVAPIFields.field("name", .string), TVAPIFields.field("type", .string)],
+        coverage: [.urlProtocol, .unitDecoding]))
+    }
+    return operations
   }
 
   private static func mediaMappingOperations(backendVersion: String?) -> [TVAPIOperation] {

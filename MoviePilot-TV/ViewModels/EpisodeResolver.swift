@@ -958,14 +958,8 @@ final class EpisodeResolver {
     guard let tmdbEpisodeID = queued.episode.tmdbEpisodeID else {
       throw PlaybackError.episodeUnavailable(EpisodeAvailability.UnidentifiableReason.missingEpisodeID.message)
     }
-    // 按集起播时续播文件只是优先选择。换服后仍可按作品编号找到这一集。
-    var queued = queued
-    if let file = queued.preferredFile, let destination = queued.preferredDestination,
-      catalog.server(named: file.server)?.destination != destination
-    {
-      queued.preferredFile = nil
-      queued.preferredDestination = nil
-    }
+    // 换人后，原观看记录挑出的集也失效。目录重试时先复核，再按外部编号跨服找文件。
+    try serverPool.checkDestination(queued.continuationDestination)
     let candidates = catalog.playable(
       preferring: queued.preferredFile?.server ?? queued.context.libraryItem?.server)
     guard !candidates.isEmpty else { throw PlaybackError.noPlayableServer }
