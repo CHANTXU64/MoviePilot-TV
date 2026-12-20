@@ -518,14 +518,22 @@ final class AetherPlayer {
 
   /// 测试用：替换引擎的「正在缓冲」标志。真实播放时保持 nil，始终读引擎。
   @ObservationIgnored var isBufferingForTesting: Bool?
+  /// 分段测试由替身打开流，避免真实引擎访问测试地址。其余测试仍可只替换状态发布值。
+  @ObservationIgnored private var openStreamForTesting: ((LoadOptions) async throws -> Void)?
+  @ObservationIgnored private var isSeekableForTesting: Bool?
 
   convenience init() {
     self.init(signals: nil)
   }
 
   /// 测试用：状态、会话就绪、片长、首帧、跳转、解码方式、章节和缓冲读数改由 `signals` 发出，引擎的这几项不再跟随；其余照常读引擎。
-  convenience init(signalsForTesting signals: EngineSignals) {
+  convenience init(
+    signalsForTesting signals: EngineSignals, canSeek: Bool? = nil,
+    openStream: ((LoadOptions) async throws -> Void)? = nil
+  ) {
     self.init(signals: signals)
+    isSeekableForTesting = canSeek
+    openStreamForTesting = openStream
   }
 
   private init(signals: EngineSignals?) {
@@ -560,7 +568,7 @@ final class AetherPlayer {
     }
   }
 
-  var isSeekable: Bool { engine?.canSeek ?? false }
+  var isSeekable: Bool { isSeekableForTesting ?? engine?.canSeek ?? false }
   var isBuffering: Bool { isBufferingForTesting ?? engine?.isBuffering ?? false }
   /// 缓冲已走到恢复阈值的百分比（0…1）；引擎量不出目标的路径为 nil，界面退回转圈。
   /// 引擎只在软件解码路径和直播的 `liveRebufferResumeSeconds` 下给得出目标，原生点播路径始终是 nil。
@@ -617,13 +625,14 @@ final class AetherPlayer {
 
   // MARK: 控制
 
-  /// 载入并自动起播。换集时只根据新片源算起播偏好，上一条目的轨道表还在引擎中。
-  func load(_ payload: PlaybackPayload, startTime: Double?, selection: TrackSelectionPolicy) {
-    load(payload, startTime: startTime, selection: selection, restoring: nil)
+  /// 换集时只根据新片源算起播偏好。暂停时跨段跳转也要保持暂停。
+  func load(_ payload: PlaybackPayload, startTime: Double?, selection: TrackSelectionPolicy, autoplay: Bool = true) {
+    load(payload, startTime: startTime, selection: selection, autoplay: autoplay, restoring: nil)
   }
 
   private func load(
-    _ payload: PlaybackPayload, startTime: Double?, selection: TrackSelectionPolicy, restoring reload: ReloadState?
+    _ payload: PlaybackPayload, startTime: Double?, selection: TrackSelectionPolicy, autoplay: Bool = true,
+    restoring reload: ReloadState?
   ) {
     // 记忆里还没落下系统样式时，用账号默认补上（设备级旧样式的迁移可能晚于上一次记样式）。
     let defaultStyle = selection.settings.subtitleStyle
@@ -678,6 +687,7 @@ final class AetherPlayer {
       usesEmbeddedSubtitleStyle: subtitleStyle.prefersEmbedded,
       recognizesBitmapSubtitleText: UIAccessibility.isVoiceOverRunning)
     options.audioDelaySeconds = next.audioDelay
+    options.autoplay = autoplay
     let (discTitleID, discPlaylist): (Int?, String?) =
       switch payload.discTitle {
       case .id(let id): (id, nil)
@@ -687,12 +697,16 @@ final class AetherPlayer {
     loadTask = Task { [weak self] in
       do {
         guard !Task.isCancelled, self?.handToEngine(loadGeneration) == true else { return }
-        switch payload.media {
-        case .url(let url):
-          try await engine.load(
-            url: url, startPosition: startTime, options: options,
-            audioSourceStreamIndex: preferences.audioSourceStreamIndex, discTitleID: discTitleID,
-            discPlaylist: discPlaylist)
+        if let openStream = self?.openStreamForTesting {
+          try await openStream(options)
+        } else {
+          switch payload.media {
+          case .url(let url):
+            try await engine.load(
+              url: url, startPosition: startTime, options: options,
+              audioSourceStreamIndex: preferences.audioSourceStreamIndex, discTitleID: discTitleID,
+              discPlaylist: discPlaylist)
+          }
         }
         guard !Task.isCancelled else { return }
         self?.loadDidReturn(loadGeneration)

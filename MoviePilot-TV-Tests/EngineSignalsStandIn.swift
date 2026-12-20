@@ -37,6 +37,16 @@ final class EngineSignalsStandIn {
   @Published var fontAttachments: [FontAttachment] = []
   @Published var activeSubtitleTrackIndex: Int?
 
+  private(set) var requestedAutoplay: Bool?
+
+  /// 只替代打开媒体文件这一步，就绪时机、片长和首帧仍由用例分别发布。
+  func openStream(_ options: LoadOptions) async throws {
+    requestedAutoplay = options.autoplay
+    // 上一段已经就绪也要等新一次发布，避免载入完成时提前确认新段的轨道。
+    for await ready in $isSessionReady.dropFirst().values where ready { return }
+    try Task.checkCancellation()
+  }
+
   var signals: AetherPlayer.EngineSignals {
     AetherPlayer.EngineSignals(
       state: $state.eraseToAnyPublisher(), isSessionReady: $isSessionReady.eraseToAnyPublisher(),

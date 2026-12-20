@@ -167,16 +167,26 @@ enum PlaybackPreparation {
 
 /// 起播资格、续播点和失败去向在新文件交接时一起确定。
 enum PlaybackTransition {
+  /// 目标位置由队列或当前播放时钟指定。
   case item(Double)
-  case part(Double)
+  /// 按目标文件的观看记录续播，保留按版本片长重判的资格。
+  case resume
+  case part(PlaybackSwitch.PartStart)
   case retry(attempted: Set<String>)
   case restore(position: Double)
 }
 
 enum PlaybackSwitch {
   case item(String, sourceID: String?, position: Double, episode: QueuedEpisode?)
-  case part(String, automatic: Bool)
+  case part(String, PartStart)
   case recovery(Recovery, reason: String)
+
+  /// 顺序连播不能跳过下一段的片头，菜单选段沿用该段的续播点，跨段拖动只采用指定的段内时间。
+  enum PartStart {
+    case automatic
+    case manual
+    case seek(Duration)
+  }
 
   enum Recovery {
     case next(attempted: Set<String>)
@@ -188,9 +198,16 @@ enum PlaybackSwitch {
     let count: Int
   }
 
-  var isPart: Bool {
-    if case .part = self { return true }
+  var isPartSeek: Bool {
+    if case .part(_, .seek) = self { return true }
     return false
+  }
+
+  var exitsOnPreparationFailure: Bool {
+    switch self {
+    case .part(_, .automatic), .part(_, .manual): true
+    default: false
+    }
   }
 
   func prepare(
@@ -199,9 +216,9 @@ enum PlaybackSwitch {
     switch self {
     case .recovery(let action, let reason):
       return try await PlaybackPreparation.prepare(original, recovering: action, reason: reason)
-    case .part(let id, let automatic):
+    case .part(let id, let start):
       let next = try await original.switchingPart(to: id, in: read.scope)
-      return (next, .part(automatic ? 0 : next.resumePosition ?? 0))
+      return (next, .part(start))
     case .item(let id, let sourceID, let position, let episode):
       let connection = original.connection
       let queued = episode.flatMap { requested in
@@ -220,7 +237,7 @@ enum PlaybackSwitch {
       // 在后续段换版本时不能把本段的时间直接当成新版本第一段的位置。
       if prepared.item.hasMultipleParts, sourceID == nil || original.isAdditionalPart {
         let next = try await prepared.resumingParts(using: read)
-        return (next, .item(next.resumePosition ?? 0))
+        return (next, .resume)
       }
       return (prepared, .item(position))
     }

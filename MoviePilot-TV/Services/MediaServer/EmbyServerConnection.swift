@@ -284,7 +284,9 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     try await perform(.report) { try await client.report(endpoint, body: body) }
   }
 
-  /// 先上报停止，再写回观看进度：写回不会被停止上报刚更新的数据盖掉。
+  /// Stopped 表示当前流的实际停止位置。只有独立的用户进度才写 UserData，首帧前失败不写。
+  /// 系统 API Key 的 Emby 样本中，分别上报 0、74、115 秒后，用户续播点均保持 74 秒。
+  /// 其他认证方式可能关联用户，有进度时仍按先停止、后写回的顺序发送。
   func finish(_ ending: PlaybackEnd) async {
     if ending.stream.capabilities.contains(.reportsSession) {
       do {

@@ -39,7 +39,7 @@ extension VideoPlayer.PlaybackControls {
         private let statusIndicatorSize: CGFloat = 22
 
         private var scrubbedProgress: Double {
-            guard let runtime = mediaSession.item.runtime, runtime > .zero else { return 0 }
+            guard let runtime = viewState.progressRuntime, runtime > .zero else { return 0 }
 
             return scrubbedSeconds / runtime
         }
@@ -55,10 +55,6 @@ extension VideoPlayer.PlaybackControls {
             let trailingTimestampMinX = contentSize.width - trailingTimestampSize.width
 
             return leadingTimestampMaxX >= trailingTimestampMinX
-        }
-
-        private var isScrubbing: Bool {
-            viewState.isScrubbing
         }
 
         private var scrubbedSeconds: Duration {
@@ -126,7 +122,7 @@ extension VideoPlayer.PlaybackControls {
 
         var body: some View {
             ZStack {
-                if let runtime = mediaSession.item.runtime {
+                if let runtime = viewState.progressRuntime {
                     Text(.zero - (runtime - scrubbedSeconds), format: .runtime)
                         .accessibilityIdentifier("playbackRemainingTime")
                 } else {

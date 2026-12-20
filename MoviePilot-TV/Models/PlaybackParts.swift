@@ -1,5 +1,20 @@
 import Foundation
 
+/// 单段由条目的 partCount 判断。多段列表只对所选版本有效，失败后本次起播不重复等待。
+nonisolated enum PlaybackPartList: Equatable, Sendable {
+  case unresolved
+  case unavailable(versionItemID: String)
+  case loaded([PlaybackPart])
+
+  var versionItemID: String? {
+    switch self {
+    case .unresolved: nil
+    case .unavailable(let id): id
+    case .loaded(let parts): parts.first?.id
+    }
+  }
+}
+
 /// 列表里的段只需要条目身份和观看记录。媒体源、播放会话和轨道在切到该段时现取。
 nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
   let id: String
@@ -41,6 +56,56 @@ nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
   }
 }
 
+/// 播放器显示和遥控器跳转共用同一组分界。各段仍以各自的本地时钟播放和上报。
+nonisolated struct PlaybackTimeline: Equatable, Sendable {
+  struct Segment: Equatable, Sendable {
+    let id: String
+    let start: Duration
+    let end: Duration
+  }
+
+  let segments: [Segment]
+  let index: Int
+  let duration: Duration
+
+  init?(parts: [PlaybackPart], currentID: String, currentDuration: Duration?) {
+    guard parts.count > 1, let current = parts.firstIndex(where: { $0.id == currentID }) else { return nil }
+    var result: [Segment] = []
+    var offset = Duration.zero
+    for (i, part) in parts.enumerated() {
+      let seconds = i == current ? (currentDuration?.seconds ?? part.runtimeSeconds) : part.runtimeSeconds
+      guard let seconds, seconds.isFinite, seconds > 0, seconds + offset.seconds < Double(Int64.max) / 10_000_000 else {
+        return nil
+      }
+      let end = offset + .seconds(seconds)
+      guard end > offset else { return nil }
+      result.append(Segment(id: part.id, start: offset, end: end))
+      offset = end
+    }
+    guard result.allSatisfy({ $0.start / offset < $0.end / offset }) else { return nil }
+    segments = result
+    index = current
+    duration = offset
+  }
+
+  var offset: Duration { segments[index].start }
+
+  var ranges: [Range<Double>] {
+    segments.map { ($0.start / duration)..<($0.end / duration) }
+  }
+
+  func elapsed(_ local: Duration) -> Duration {
+    min(offset + max(.zero, local), segments[index].end)
+  }
+
+  /// 内部分界点归下一段。整部片尾仍落在最后一段。
+  func target(at position: Duration) -> (index: Int, id: String, local: Duration) {
+    let clamped = min(max(position, .zero), duration)
+    let i = segments.firstIndex { clamped < $0.end } ?? segments.count - 1
+    return (i, segments[i].id, clamped - segments[i].start)
+  }
+}
+
 /// 详情与选集用整部的观看状态，起播只使用目标段自己保存的位置。
 nonisolated struct PlaybackWatchState: Equatable, Sendable {
   let completed: Bool
@@ -54,6 +119,16 @@ nonisolated struct PlaybackWatchState: Equatable, Sendable {
     let parts = item.parts
     guard !parts.isEmpty else {
       let position = item.resumePositionSeconds
+      if item.hasMultipleParts {
+        // 有首段观看记录即可继续播放。其余段未知，不能显示整部百分比或跳到下一集。
+        completed = false
+        resumes = item.played || position > 0
+        fraction = nil
+        duration = nil
+        watchedSeconds = position
+        lastPlayedAt = item.lastPlayedAt
+        return
+      }
       duration = item.runtimeSeconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
       watchedSeconds = position
       lastPlayedAt = item.lastPlayedAt

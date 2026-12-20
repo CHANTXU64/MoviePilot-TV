@@ -197,8 +197,8 @@ struct PreparedPlayback {
     item = original?.item ?? stream.item
     versionSource = original?.versionSource ?? stream.source
     versionSources = original?.versionSources ?? stream.sources
-    if let first = item.parts.first, first.id != (versionSource.itemID ?? item.id) {
-      item.parts = []
+    if let version = item.partList.versionItemID, version != (versionSource.itemID ?? item.id) {
+      item.partList = .unresolved
     }
     workTMDBID = original?.workTMDBID
     // Emby 默认不探测光盘源的片长，条目时长只对应同条目里的另一个版本。选了没有片长的光盘源时
@@ -1075,6 +1075,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   private func presentVersionFailure(
     reason: String, attemptedCount: Int, serverName: String, itemID: String
   ) {
+    // 跳转目标跟随实际播放失败的电影或单集。MP 的播放链接接口只接收条目 ID，多服同号时无法指定服务器。
     guard let apiService else { return }
     versionFailureTask = Task { [weak self] in
       let result = await apiService.resolveMediaServerAppURL(serverName: serverName, itemID: itemID)

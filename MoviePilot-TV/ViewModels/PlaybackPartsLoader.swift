@@ -74,8 +74,7 @@ struct PlaybackProgressRead {
     if let additional, !additional.isEmpty {
       resolved.parts = [PlaybackPart(item, id: id)] + additional
     } else {
-      resolved.parts = []
-      resolved.partCount = nil
+      resolved.partList = .unavailable(versionItemID: id)
     }
     return applying(to: resolved, on: connection, versionItemID: versionItemID)
   }
@@ -101,7 +100,6 @@ struct PlaybackProgressRead {
     var result = items
     try await withThrowingTaskGroup(of: ServerMediaItem.self) { group in
       func publish(_ resolved: ServerMediaItem) {
-        guard resolved.hasMultipleParts else { return }
         for index in groups[resolved.id] ?? [] { result[index] = resolved }
       }
       for (offset, index) in order.enumerated() {
@@ -125,7 +123,7 @@ extension PreparedPlayback {
   var isExtraVersion: Bool { !isAdditionalPart && stream.isExtra }
 
   var needsParts: Bool {
-    item.hasMultipleParts && !isExtraVersion && item.parts.first?.id != (versionSource.itemID ?? item.id)
+    item.hasMultipleParts && !isExtraVersion && item.partList.versionItemID != (versionSource.itemID ?? item.id)
   }
 
   /// 起点仍在第一段时，列表只影响菜单和播完后的去向，可以等到起播之后读。

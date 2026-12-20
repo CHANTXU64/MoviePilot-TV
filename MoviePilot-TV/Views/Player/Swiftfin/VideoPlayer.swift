@@ -82,7 +82,7 @@ struct VideoPlayer: View {
         .toolbar(.hidden, for: .navigationBar)
     }
 
-    /// 换版提示要等起播遮挡揭开：提示条在遮挡下面，提前出会被盖住。
+    /// 起播遮挡揭开后再显示提示，避免被遮挡盖住。
     private func presentPlaybackNoticeIfPossible() {
         guard mediaSession.startupCover == nil,
               let message = mediaSession.consumePlaybackNotice()

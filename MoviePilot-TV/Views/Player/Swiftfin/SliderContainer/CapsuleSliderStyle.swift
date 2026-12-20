@@ -14,6 +14,7 @@ struct CapsuleSliderStyle: SliderContainerStyle {
 
     var showsProgressWhenUnfocused = true
     var neutralProgress: Double?
+    var partRanges: [Range<Double>] = []
 
     func makeBody(configuration: SliderContainerStyleConfiguration) -> some View {
         let progress = configuration.progress
@@ -23,19 +24,57 @@ struct CapsuleSliderStyle: SliderContainerStyle {
         let tickProgress = neutralProgress ?? origin.flatMap { abs($0 - progress) > 0.001 ? $0 : nil }
             ?? (!showsProgressWhenUnfocused && !configuration.isFocused ? progress : nil)
 
-        ProgressView(value: committedProgress, total: 1)
+        return Group {
+            if partRanges.isEmpty {
+                track(
+                    progress: committedProgress, pending: pendingProgress, tick: tickProgress,
+                    showsProgress: showsProgressWhenUnfocused || configuration.isFocused
+                )
+            } else {
+                // 仍是一个滑杆和一个焦点。每个段界两边各让出半个间隙，时间到屏幕的映射保持线性。
+                GeometryReader { geometry in
+                    let width = geometry.size.width
+                    ForEach(partRanges.indices, id: \.self) { index in
+                        let range = partRanges[index]
+                        let length = range.upperBound - range.lowerBound
+                        let inset = min(6, width * length / 4)
+                        let leading = index == 0 ? 0 : inset
+                        let trailing = index == partRanges.count - 1 ? 0 : inset
+                        let tick = tickProgress.flatMap { position -> Double? in
+                            guard range.contains(position) || (position == 1 && range.upperBound == 1) else { return nil }
+                            return (position - range.lowerBound) / length
+                        }
+
+                        track(
+                            progress: clamp((committedProgress - range.lowerBound) / length, min: 0, max: 1),
+                            pending: pendingProgress.map { clamp(($0 - range.lowerBound) / length, min: 0, max: 1) },
+                            tick: tick, showsProgress: true
+                        )
+                        .frame(width: max(0, width * length - leading - trailing), height: geometry.size.height)
+                        .offset(x: width * range.lowerBound + leading)
+                    }
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("播放进度，共 \(partRanges.count) 段")
+                .accessibilityValue(Text(progress, format: .percent.precision(.fractionLength(0))))
+            }
+        }
+        #if os(tvOS)
+        .opacity(configuration.isFocused ? 1 : 0.7)
+        .animation(.easeInOut(duration: 0.2), value: configuration.isFocused)
+        .animation(.easeInOut(duration: 0.2), value: configuration.originValue != nil)
+        #endif
+    }
+
+    private func track(progress: Double, pending: Double?, tick: Double?, showsProgress: Bool) -> some View {
+        ProgressView(value: progress, total: 1)
             .progressViewStyle(CapsuleProgressViewStyle(
-                secondaryProgress: pendingProgress,
+                secondaryProgress: pending,
                 cornerStyle: .round,
-                tickProgress: tickProgress,
-                showsProgress: showsProgressWhenUnfocused || configuration.isFocused,
+                tickProgress: tick,
+                showsProgress: showsProgress,
                 neutralProgress: neutralProgress
             ))
-            #if os(tvOS)
-            .opacity(configuration.isFocused ? 1 : 0.7)
-            .animation(.easeInOut(duration: 0.2), value: configuration.isFocused)
-            .animation(.easeInOut(duration: 0.2), value: configuration.originValue != nil)
-            #endif
     }
 }
 

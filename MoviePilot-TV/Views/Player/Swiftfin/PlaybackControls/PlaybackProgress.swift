@@ -43,7 +43,7 @@ extension VideoPlayer.PlaybackControls {
 
         private var currentProgress: Double? {
             guard isScrubbing,
-                  let runtime = mediaSession.item.runtime,
+                  let runtime = viewState.progressRuntime,
                   runtime > .zero
             else {
                 return nil
@@ -73,7 +73,7 @@ extension VideoPlayer.PlaybackControls {
             SliderContainer(
                 value: Bindable(viewState).scrubbedSeconds.map(
                     getter: {
-                        guard let runtime = mediaSession.item.runtime, runtime > .zero else { return 0 }
+                        guard let runtime = viewState.progressRuntime, runtime > .zero else { return 0 }
 
                         let seconds = $0.seconds
                         let runtimeSeconds = runtime.seconds
@@ -84,7 +84,7 @@ extension VideoPlayer.PlaybackControls {
                     setter: {
                         guard $0.isFinite else { return .zero }
 
-                        return (mediaSession.item.runtime ?? .zero) * (clamp($0, min: 0, max: 100) / 100)
+                        return (viewState.progressRuntime ?? .zero) * (clamp($0, min: 0, max: 100) / 100)
                     }
                 ),
                 total: 100,
@@ -98,7 +98,10 @@ extension VideoPlayer.PlaybackControls {
                     viewState.beginScrub()
                 }
             }
-            .sliderContainerStyle(.capsule(showsProgressWhenUnfocused: false))
+            .sliderContainerStyle(CapsuleSliderStyle(
+                showsProgressWhenUnfocused: false,
+                partRanges: viewState.progressTimeline?.ranges ?? []
+            ))
             .frame(height: sliderHeight)
             .foregroundStyle(mediaSession.canSeek ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
             .disabled(!mediaSession.canSeek)

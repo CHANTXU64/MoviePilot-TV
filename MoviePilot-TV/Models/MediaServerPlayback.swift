@@ -300,8 +300,15 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   /// 服务器自己的条目 ID
   let id: String
   var partCount: Int?
-  /// 按播放顺序排列，包含主条目。没有可靠的列表时按普通条目处理。
-  var parts: [PlaybackPart] = []
+  /// 分段数量是服务器声明的事实，列表不可用时仍保留，不能据首段推断整部已看完。
+  var partList: PlaybackPartList = .unresolved
+  var parts: [PlaybackPart] {
+    get {
+      if case .loaded(let parts) = partList { return parts }
+      return []
+    }
+    set { partList = newValue.isEmpty ? .unresolved : .loaded(newValue) }
+  }
   let kind: Kind
   let name: String?
   /// 剧集所属剧名
