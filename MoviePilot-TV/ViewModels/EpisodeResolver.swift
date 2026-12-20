@@ -229,9 +229,12 @@ final class EpisodeResolver {
         let files = episodes.map { EpisodeAvailability.serverFile($0, lookups: lookups) }
         var states = files.map { $0?.item.watchState }
         // 卡片只补本季实际展示的文件。不能把同编号的其他服务器副本的观看记录合进来。
-        let split = files.indices.filter { files[$0]?.item.hasMultipleParts == true }
-        for server in catalog.playable where !split.isEmpty {
-          let indices = split.filter { files[$0]?.server == server.name }
+        let pending = files.indices.filter { index in
+          guard let file = files[index] else { return false }
+          return progressRead.needsWatchStateRead(file.item)
+        }
+        for server in catalog.playable where !pending.isEmpty {
+          let indices = pending.filter { files[$0]?.server == server.name }
           guard !indices.isEmpty else { continue }
           let items = indices.compactMap { files[$0]?.item }
           let resolved = try await self.serverPool.recovering {

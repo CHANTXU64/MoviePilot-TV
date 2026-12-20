@@ -205,6 +205,8 @@ final class AetherPlayer {
     case failed(PlaybackFailure)
     /// 包含引擎接到的系统拖动和应用内跳转。
     case seekStarted
+    /// 暂停时落点之后不一定马上有时钟采样。只供故障恢复，不计入连续观看时间。
+    case seekLanded(Double)
     /// 已出画面且未处于跳转中的位置。同步交给进度上报，退出时可以读到最后一次采样。
     case positionConfirmed(Double, isPlaying: Bool)
   }
@@ -414,6 +416,8 @@ final class AetherPlayer {
     /// 交给引擎的内容，可能含密钥，不得写入日志。
     var payload: PlaybackPayload?
     var startTime: Double?
+    /// 同片重载延续最近的播放意图，载入中、跳转和出错都不改变它。
+    var autoplay = true
     var preferences: LoadPreferences?
     var selection = TrackSelectionPolicy()
     /// 已交给引擎。引擎载入开头会先停掉上一条目；在那之前引擎还停在上一条目上，它发来的都不属于这次载入（见 `receive`）。
@@ -631,7 +635,7 @@ final class AetherPlayer {
   }
 
   private func load(
-    _ payload: PlaybackPayload, startTime: Double?, selection: TrackSelectionPolicy, autoplay: Bool = true,
+    _ payload: PlaybackPayload, startTime: Double?, selection: TrackSelectionPolicy, autoplay: Bool,
     restoring reload: ReloadState?
   ) {
     // 记忆里还没落下系统样式时，用账号默认补上（设备级旧样式的迁移可能晚于上一次记样式）。
@@ -642,6 +646,7 @@ final class AetherPlayer {
     var next = ActiveLoad(generation: active.generation &+ 1)
     next.payload = payload
     next.startTime = startTime
+    next.autoplay = autoplay
     next.preferences = preferences
     next.selection = selection
     var nextPresentation = LoadPresentation()
@@ -761,6 +766,7 @@ final class AetherPlayer {
 
   func play() {
     guard let engine else { return }
+    active.autoplay = true
     if engine.needsForegroundVideoRestore {
       restoreVideo(playing: true)
     } else {
@@ -769,6 +775,7 @@ final class AetherPlayer {
   }
 
   func pause() {
+    active.autoplay = false
     engine?.pause()
   }
 
@@ -867,7 +874,7 @@ final class AetherPlayer {
     let state = active.reloadState ?? ReloadState(
       subtitle: active.isReturned ? active.subtitleIntent : .automatic(excluding: []),
       subtitleDelay: subtitles.delay)
-    load(payload, startTime: position > 0 ? position : nil, selection: selection, restoring: state)
+    load(payload, startTime: position > 0 ? position : nil, selection: selection, autoplay: active.autoplay, restoring: state)
   }
 
   #if TESTING
@@ -1475,6 +1482,7 @@ final class AetherPlayer {
   }
 
   private func setStatus(_ next: Status) {
+    if next == .playing || next == .paused { active.autoplay = next == .playing }
     guard status != next else { return }
     status = next
     isPlaying = next == .playing
@@ -1595,6 +1603,9 @@ final class AetherPlayer {
   /// Deferred 交接会结束旧编号，随后才开始实际跳转。只有实际落定才向命令调用方返回成功。
   func seekDidChange(_ event: SeekEvent) {
     if event.outcome == .began { events.send((.seekStarted, generation)) }
+    if case .landed(let time) = event.outcome, time.isFinite {
+      events.send((.seekLanded(max(0, time)), generation))
+    }
     guard let waiter = seekWaiter, event.origin != .nativeScrub else { return }
     guard let awaitedEventID = waiter.eventID else {
       switch event.outcome {

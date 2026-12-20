@@ -203,13 +203,6 @@ enum PlaybackSwitch {
     return false
   }
 
-  var exitsOnPreparationFailure: Bool {
-    switch self {
-    case .part(_, .automatic), .part(_, .manual): true
-    default: false
-    }
-  }
-
   func prepare(
     from original: PreparedPlayback, read: PlaybackProgressRead, resolver: EpisodeResolver
   ) async throws -> (PreparedPlayback, PlaybackTransition) {

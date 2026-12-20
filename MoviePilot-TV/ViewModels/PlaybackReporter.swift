@@ -63,14 +63,12 @@ final class PlaybackReporter {
   }
 
   var progressRead: PlaybackProgressRead {
-    var updates: [PlaybackProgressKey: [String: WatchProgress]] = [:]
-    func include(_ update: Update?) {
-      guard let update else { return }
-      updates[update.target, default: [:]][update.progress.itemID] = update.progress
+    var read = PlaybackProgressRead(scope: scope)
+    if let update = running?.update { read.include(update) }
+    for job in pending {
+      if let update = job.update { read.include(update) }
     }
-    include(running?.update)
-    for job in pending { include(job.update) }
-    return PlaybackProgressRead(scope: scope, updates: updates)
+    return read
   }
 
   private var nextSequence = 0

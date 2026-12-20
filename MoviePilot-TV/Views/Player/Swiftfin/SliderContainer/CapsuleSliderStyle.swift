@@ -21,14 +21,15 @@ struct CapsuleSliderStyle: SliderContainerStyle {
         let origin = neutralProgress == nil ? configuration.originProgress : nil
         let committedProgress = min(progress, origin ?? progress)
         let pendingProgress = origin.map { max(progress, $0) }
+        let showsProgress = showsProgressWhenUnfocused || configuration.isFocused
         let tickProgress = neutralProgress ?? origin.flatMap { abs($0 - progress) > 0.001 ? $0 : nil }
-            ?? (!showsProgressWhenUnfocused && !configuration.isFocused ? progress : nil)
+            ?? (showsProgress ? nil : progress)
 
         return Group {
             if partRanges.isEmpty {
                 track(
                     progress: committedProgress, pending: pendingProgress, tick: tickProgress,
-                    showsProgress: showsProgressWhenUnfocused || configuration.isFocused
+                    showsProgress: showsProgress
                 )
             } else {
                 // 仍是一个滑杆和一个焦点。每个段界两边各让出半个间隙，时间到屏幕的映射保持线性。
@@ -48,7 +49,7 @@ struct CapsuleSliderStyle: SliderContainerStyle {
                         track(
                             progress: clamp((committedProgress - range.lowerBound) / length, min: 0, max: 1),
                             pending: pendingProgress.map { clamp(($0 - range.lowerBound) / length, min: 0, max: 1) },
-                            tick: tick, showsProgress: true
+                            tick: tick, showsProgress: showsProgress
                         )
                         .frame(width: max(0, width * length - leading - trailing), height: geometry.size.height)
                         .offset(x: width * range.lowerBound + leading)

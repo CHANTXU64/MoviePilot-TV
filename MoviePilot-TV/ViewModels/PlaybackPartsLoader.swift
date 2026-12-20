@@ -23,23 +23,48 @@ nonisolated struct PlaybackPartsKey: Hashable, Sendable {
 @MainActor
 struct PlaybackProgressRead {
   let scope: PlaybackScope
-  let updates: [PlaybackProgressKey: [String: WatchProgress]]
+  private var primary: [PlaybackReporter.Item: PlaybackReporter.Update] = [:]
+  private var partsByVersion: [PlaybackProgressKey: [String: WatchProgress]] = [:]
+
+  init(scope: PlaybackScope) { self.scope = scope }
+
+  /// 按写回顺序覆盖。所有版本的首段共用主条目的 UserData，后续段才属于各自的版本。
+  mutating func include(_ update: PlaybackReporter.Update) {
+    let progress = update.progress
+    if progress.itemID == update.target.primary.itemID {
+      primary[update.target.primary] = update
+    } else {
+      partsByVersion[update.target, default: [:]][progress.itemID] = progress
+    }
+  }
+
+  func needsWatchStateRead(_ item: ServerMediaItem) -> Bool {
+    item.hasMultipleParts || primary.keys.contains { $0.itemID == item.id }
+  }
 
   func applying(to item: ServerMediaItem, on connection: any MediaServerConnection, versionItemID: String? = nil)
     -> ServerMediaItem
   {
-    guard !updates.isEmpty,
-      let pending = updates[PlaybackProgressKey(item, on: connection, versionItemID: versionItemID)]
-    else { return item }
+    guard !primary.isEmpty || !partsByVersion.isEmpty else { return item }
+    let key = PlaybackProgressKey(item, on: connection, versionItemID: versionItemID)
     var result = item
-    for progress in pending.values { result.record(progress) }
+    if let update = primary[key.primary] {
+      let progress = update.progress
+      // 不同版本只共享 Emby 的观看记录，片长仍属于实际播放的文件。
+      result.record(WatchProgress(
+        itemID: progress.itemID, completed: progress.completed, positionSeconds: progress.positionSeconds,
+        durationSeconds: update.target == key ? progress.durationSeconds : nil, playedAt: progress.playedAt))
+    }
+    if let parts = partsByVersion[key] {
+      for progress in parts.values { result.record(progress) }
+    }
     return result
   }
 
   func includingParts(
     _ item: ServerMediaItem, on connection: any MediaServerConnection,
     versionItemID: String? = nil, forceRefresh: Bool = false,
-    deadline: ContinuousClock.Instant? = nil
+    batch: (deadline: ContinuousClock.Instant, shortened: Bool)? = nil
   ) async throws -> ServerMediaItem {
     try scope.check()
     guard item.hasMultipleParts, let count = item.partCount else {
@@ -49,7 +74,7 @@ struct PlaybackProgressRead {
     let key = PlaybackPartsKey(connection: connection.cacheIdentity, target: target, count: count)
     if forceRefresh { scope.partCache.removeCachedValue(forKey: key) }
     let id = target.versionItemID
-    let budget = deadline.map { ContinuousClock.now.duration(to: $0) } ?? .seconds(MediaServerHTTP.quickTimeout)
+    let budget = batch.map { ContinuousClock.now.duration(to: $0.deadline) } ?? .seconds(MediaServerHTTP.quickTimeout)
     let additional: [PlaybackPart]? = await PlaybackMetadataLookup.withinTimeout(budget) { [self] in
       do {
         return try await scope.partCache.value(for: key, forceRefresh: forceRefresh, validate: scope.check) {
@@ -68,12 +93,15 @@ struct PlaybackProgressRead {
         return []
       }
     }
-    if additional == nil, scope.canContinue { Logger.warning("[Playback] 分段列表读取超时，按单段播放") }
     try scope.check()
     var resolved = item
     if let additional, !additional.isEmpty {
       resolved.parts = [PlaybackPart(item, id: id)] + additional
+    } else if additional == nil, batch?.shortened == true {
+      // 排队耗掉了单条查询的时间。若被选中，仍由起播流程单独查一次。
+      resolved.partList = .unresolved
     } else {
+      if additional == nil { Logger.warning("[Playback] 分段列表读取超时，按单段播放") }
       resolved.partList = .unavailable(versionItemID: id)
     }
     return applying(to: resolved, on: connection, versionItemID: versionItemID)
@@ -85,7 +113,7 @@ struct PlaybackProgressRead {
     budget: Duration = .seconds(MediaServerHTTP.quickTimeout)
   ) async throws -> [ServerMediaItem] {
     // 同一文件可能覆盖多集。强刷时也只读一次，按原来的位置还给每一集。
-    let items = updates.isEmpty ? items : items.map { applying(to: $0, on: connection) }
+    let items = primary.isEmpty ? items : items.map { applying(to: $0, on: connection) }
     let groups = Dictionary(grouping: items.indices.filter { items[$0].hasMultipleParts }) { items[$0].id }
     guard !groups.isEmpty else { return items }
     // 整批共用一次查询的时间。优先核对靠后且有记录的集，剩余条目仍保留单条起播时的分段读取资格。
@@ -102,12 +130,16 @@ struct PlaybackProgressRead {
       func publish(_ resolved: ServerMediaItem) {
         for index in groups[resolved.id] ?? [] { result[index] = resolved }
       }
+      let concurrency = 4
       for (offset, index) in order.enumerated() {
-        if offset >= 4, let resolved = try await group.next() { publish(resolved) }
+        let queued = offset >= concurrency
+        if queued, let resolved = try await group.next() { publish(resolved) }
         try scope.check()
         guard ContinuousClock.now < deadline else { break }
+        let shortened = queued || budget < .seconds(MediaServerHTTP.quickTimeout)
         group.addTask {
-          try await self.includingParts(items[index], on: connection, forceRefresh: forceRefresh, deadline: deadline)
+          try await self.includingParts(
+            items[index], on: connection, forceRefresh: forceRefresh, batch: (deadline, shortened))
         }
       }
       for try await resolved in group { publish(resolved) }

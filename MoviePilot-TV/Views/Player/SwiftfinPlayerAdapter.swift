@@ -245,7 +245,7 @@ final class MediaSession {
     enginePlayer = player
     playerAdapter = AetherPlayerAdapter(player: player)
     userSession = UserSession(session: session)
-    session.onAutomaticItemReplaced = { [weak self] in self?.itemDidChange() }
+    session.onAutomaticItemReplaced = { [weak self] in self?.itemDidChange(keepingPlaybackStatus: true) }
     session.onNotice = { [weak self] message in
       guard let self else { return }
       self.playbackNotice = self.playbackNotice.map { $0 + "。" + message } ?? message
@@ -355,14 +355,11 @@ final class MediaSession {
   }
 
   /// 会话已换成新条目（播放中换集、换版本后），上一条目已由会话上报停止：重建条目状态并起播。
-  private func itemDidChange(keepingPlaybackStatus: Bool = false) {
+  private func itemDidChange(keepingPlaybackStatus: Bool) {
     isSwitchingItem = false
     currentItemEnded = false
-    seekTask?.cancel()
-    seekTask = nil
-    pendingSeek = nil
+    cancelPendingSeek()
     pendingPlaybackStatus = nil
-    playsAfterSeek = false
     if !keepingPlaybackStatus { playbackRequestStatus = .playing }
     guard hasStarted else { return }
     loadCurrentItem()
@@ -423,9 +420,7 @@ final class MediaSession {
     nextLookupTask = nil
     displayTask?.cancel()
     displayTask = nil
-    seekTask?.cancel()
-    seekTask = nil
-    pendingSeek = nil
+    cancelPendingSeek()
     eventObservation = nil
     positionObservation = nil
     itemObservations.removeAll()
@@ -687,6 +682,13 @@ final class MediaSession {
     }
   }
 
+  private func cancelPendingSeek() {
+    seekTask?.cancel()
+    seekTask = nil
+    pendingSeek = nil
+    playsAfterSeek = false
+  }
+
   private func resumeAfterSeek(landed: Bool) {
     guard playsAfterSeek else { return }
     playsAfterSeek = false
@@ -697,7 +699,7 @@ final class MediaSession {
     }
   }
 
-  /// 换集、换版本没成功时怎么办：当前条目还在播，就留在原处、提示原因；已经播完（自动接下一集，或手动换集时刚好播完），
+  /// 换集、换版本或切段准备失败：当前条目还在播，就留在原处、提示原因；已经播完（自动接段、接集或手动切换时刚好播完），
   /// 画面停在片尾、一直显示加载中，只能退出并说明原因。被丢弃（播放已结束、账号已切换）时没有原因可说。
   enum SwitchFailureAction: Equatable {
     case stay(error: String?)
@@ -719,6 +721,15 @@ final class MediaSession {
   private func switchPlayback(_ request: PlaybackSwitch) {
     nextLookupTask?.cancel()
     nextLookupTask = nil
+    // 换集、换版取代旧跳转。尚未交给引擎的播放请求一起撤销，准备失败时原文件仍暂停。
+    // 跨段跳转本身则需保留目标和播放意图，直到交接完成。
+    if case .item = request {
+      if playsAfterSeek {
+        playbackRequestStatus = .paused
+        pendingPlaybackStatus = nil
+      }
+      cancelPendingSeek()
+    }
     isSwitchingItem = true
     onSwitchItem(request) {
       [weak self] result in
@@ -728,9 +739,7 @@ final class MediaSession {
       case .switched:
         self.itemDidChange(keepingPlaybackStatus: request.isPartSeek)
         return
-      case .failed(let reason):
-        if request.exitsOnPreparationFailure { return self.finish(notice: reason) }
-        message = reason
+      case .failed(let reason): message = reason
       case .discarded: message = nil
       }
       self.isSwitchingItem = false
@@ -782,7 +791,7 @@ final class MediaSession {
     case .statusChanged, .updated:
       refreshPlaybackState()
       syncPlaybackRequestStatus()
-    case .failed, .seekStarted, .positionConfirmed, .tracksConfirmed:
+    case .failed, .seekStarted, .seekLanded, .positionConfirmed, .tracksConfirmed:
       break
     }
   }

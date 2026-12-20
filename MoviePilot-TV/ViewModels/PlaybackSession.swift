@@ -33,7 +33,7 @@ final class PlaybackSession: Identifiable {
 
   private enum ViewingState {
     case watching
-    case afterSeek(firstPlayingPosition: Double?)
+    case afterSeek(firstPlayingPosition: Double? = nil, latestPosition: Double? = nil)
   }
 
   let id = UUID()
@@ -286,22 +286,17 @@ final class PlaybackSession: Identifiable {
     return true
   }
 
-  /// 片源自己没带片长时（起播前可能借了条目时长，也可能完全未知），载入返回、引擎报出片长后按起播点的来源
-  /// 核对一次（规则见 `MainProgressGuard.StartIntent.restarts`），越界则从头重载。否则退后台或退出时，这段没看过的位置
-  /// 会配上短版的时长被判成看完，写回 `Played = true` 并清掉续播点。片源带了片长的，起播前已按同一规则用它
-  /// 判过，这里不再核对。
-  /// 核对只在本次载入第一次确认位置之前进行，见 `MainProgressGuard.startOvershoots`。
+  /// 片源没带片长，或拖动跨段时的分界与实测片长可能不同：采用位置前按起播意图核对，越界则从头重载。
   @discardableResult
   private func correctStartOvershootIfNeeded() -> Bool {
     guard !isStopped, isItemLoaded, let player,
-      (prepared.stream.source.runtimeSeconds ?? 0) <= 0,
+      mainProgress.isPartSeek || (prepared.stream.source.runtimeSeconds ?? 0) <= 0,
       let duration = player.settledDuration,
       mainProgress.startOvershoots(duration: duration)
     else { return false }
     Logger.info("[Playback] 起播位置超出实际片长，从头播放")
     mainProgress.restartFromBeginning()
-    viewingState = .watching
-    lastReportedPause = false
+    viewingState = mainProgress.isPartSeek ? .afterSeek() : .watching
     player.restartFromBeginning()
     return true
   }
@@ -344,7 +339,7 @@ final class PlaybackSession: Identifiable {
     self.startup = startup
     prepared = next
     mainProgress = progress
-    viewingState = progress.isPartSeek ? .afterSeek(firstPlayingPosition: nil) : .watching
+    viewingState = progress.isPartSeek ? .afterSeek() : .watching
     lastReportedPause = false
   }
 
@@ -433,13 +428,12 @@ final class PlaybackSession: Identifiable {
   }
 
   private func confirmViewingPosition(_ position: Double, isPlaying: Bool) {
-    if case .afterSeek(let firstPlayingPosition) = viewingState {
-      guard isPlaying else { return }
+    if case .afterSeek(let firstPlayingPosition, _) = viewingState {
       // 跳转后连续播满一小段才采用新位置，落在片尾里也一样：跳到片尾看几秒就退出、拖到最后几秒直接播完，
       // 都保留跳转前的进度；跳过尾声后接着看下去（含看完片尾）照常算看完。
-      let first = min(firstPlayingPosition ?? position, position)
-      guard position - first >= Self.minimumPlaybackAfterSeek else {
-        viewingState = .afterSeek(firstPlayingPosition: first)
+      let first = isPlaying ? min(firstPlayingPosition ?? position, position) : firstPlayingPosition
+      guard isPlaying, let first, position - first >= Self.minimumPlaybackAfterSeek else {
+        viewingState = .afterSeek(firstPlayingPosition: first, latestPosition: position)
         return
       }
       viewingState = .watching
@@ -497,7 +491,11 @@ final class PlaybackSession: Identifiable {
     case .statusChanged(.playing):
       handlePauseChange(isPaused: false)
     case .seekStarted:
-      if isItemLoaded, !isPlayingSecondaryTitle { viewingState = .afterSeek(firstPlayingPosition: nil) }
+      if isItemLoaded, !isPlayingSecondaryTitle { viewingState = .afterSeek() }
+    case .seekLanded(let position):
+      if case .afterSeek = viewingState, !isPlayingSecondaryTitle {
+        viewingState = .afterSeek(latestPosition: position)
+      }
     case .positionConfirmed(let position, let isPlaying):
       guard isItemLoaded else { return }
       if correctStartOvershootIfNeeded() { return }
@@ -577,8 +575,15 @@ final class PlaybackSession: Identifiable {
         }
       }
     }
-    // 光盘副标题期间 `currentSeconds` 冻结在正片位置，重载要从副标题实际播到的地方接上。
-    let position = isPlayingSecondaryTitle ? player.position : currentSeconds
+    // 重载沿用画面落点；跳转观察期内的观看记录仍停在跳转前，光盘副标题也有自己的时钟。
+    let position: Double
+    if isPlayingSecondaryTitle {
+      position = player.position
+    } else if case .afterSeek(_, let latest?) = viewingState {
+      position = latest
+    } else {
+      position = currentSeconds
+    }
     return player.retryAudio(after: failedID, at: position)
   }
 
@@ -646,11 +651,9 @@ extension PlaybackSession {
         switch self {
         case .resume(let saved):
           return PlaybackResumePolicy.resumePosition(positionSeconds: saved, durationSeconds: duration) ?? 0
-        case .carryOver(let requested):
+        case .carryOver(let requested), .partSeek(let requested):
           if let duration, restarts(from: requested, duration: duration) { return 0 }
           return requested
-        case .partSeek(let target):
-          return target
         }
       }
 
@@ -726,7 +729,7 @@ extension PlaybackSession {
     private func rollbackTarget(leaving source: ServerMediaSource) -> PlaybackSwitch.Recovery? {
       switch phase {
       case .playing:
-        return .previous(sourceID: source.id, name: source.name, position: position)
+        return .previous(sourceID: source.id, name: source.name, position: retainedMainPosition ?? position)
       case .starting(let action), .failedBeforeFrame(let action):
         if case .previous = action { return action }
         return nil
@@ -766,6 +769,18 @@ extension PlaybackSession {
         held: playback.isExtraVersion ? resumePoint(playback.stream.item.id, position) : nil)
     }
 
+    /// 换版前尚未确认画面、正在看花絮或光盘副标题时，沿用正片的起播意图。
+    /// held 可能只是防止从头播放覆盖服务器的旧进度，不代表要跳到那里。
+    private var retainedMainPosition: Double? {
+      guard let held else { return nil }
+      if let confirmed, !isExtraVersion { return confirmed }
+      switch intent {
+      case .resume: return held.positionSeconds
+      case .carryOver(let requested): return requested
+      case .partSeek(let target): return target
+      }
+    }
+
     func replacing(
       with next: PreparedPlayback, transition: PlaybackTransition, sameFile: Bool,
       ended: WatchProgress?, leaving source: ServerMediaSource
@@ -777,11 +792,12 @@ extension PlaybackSession {
         return .firstLoad(next, at: next.resumePosition ?? 0)
       case .part(.seek(let position)):
         return Self(next, intent: .partSeek(target: position.seconds), held: nil)
-      case .item(let position):
-        let protected = sameFile ? held : nil
+      case .item(let requested):
+        let mainPosition = next.isExtraVersion ? position : requested
+        let targetPosition = sameFile ? retainedMainPosition ?? mainPosition : requested
         var result = Self(
-          next, intent: .carryOver(requested: protected?.positionSeconds ?? position),
-          held: sameFile ? (protected ?? ended) : nil)
+          next, intent: .carryOver(requested: targetPosition),
+          held: sameFile ? (held ?? ended) : nil)
         if sameFile, let target = rollbackTarget(leaving: source),
           case .previous(let id, _, _) = target, id != next.stream.source.id
         {
@@ -790,11 +806,12 @@ extension PlaybackSession {
         return result
       case .retry(let attempted):
         // 失败前的观看记录只供写回保护。即使本次指定从头播放，也不能把历史进度当成跳转目标。
-        var result = Self(next, intent: intent, held: held ?? Self.resumePoint(itemID, next.savedPosition))
+        var result = Self(next, intent: intent, held: held)
+        result.holdResumePoint(next.savedPosition)
         result.phase = .starting(.next(attempted: attempted))
         return result
       case .restore(let position):
-        var result = Self(next, intent: .carryOver(requested: held?.positionSeconds ?? position), held: held)
+        var result = Self(next, intent: .carryOver(requested: position), held: held)
         result.phase = .starting(nil)
         return result
       }

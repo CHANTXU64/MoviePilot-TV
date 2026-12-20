@@ -894,7 +894,8 @@ nonisolated enum EmbyDirectPlay {
   ) -> Result<(selection: Selection, replacedForHardware: Bool), Unsupported> {
     var firstReason: Unsupported?
     var playable: [Selection] = []
-    for source in sources where !excluding.contains(source.id) {
+    // 已尝试的正片仍是判定短盘的片长参照，确定角色后再移出候选。
+    for source in sources {
       switch evaluate(source) {
       case .success(let selection): playable.append(selection)
       case .failure(let reason): if firstReason == nil { firstReason = reason }
@@ -904,10 +905,10 @@ nonisolated enum EmbyDirectPlay {
     let roles = PlaybackVersionPolicy.roles(
       playable.map { ($0.source.runTimeTicks.map(EmbyTicks.seconds), $0.source.versionHint) })
     typealias Version = (selection: Selection, role: PlaybackVersionPolicy.Role)
-    let candidates: [Version] = zip(playable, roles).filter { $0.1 != .extra }
+    let candidates: [Version] = zip(playable, roles).filter { $0.1 != .extra && !excluding.contains($0.0.source.id) }
     guard !candidates.isEmpty else { return .failure(.noSource) }
     // 用户上次确认播出的版本优先于本地、原盘和硬解排序。消失、重号或改成花絮时照常自动选版。
-    if let id = rememberedSourceID, !excluding.contains(id), sources.filter({ $0.id == id }).count == 1,
+    if let id = rememberedSourceID, sources.filter({ $0.id == id }).count == 1,
       let remembered = candidates.first(where: { $0.selection.source.id == id }) {
       return .success((remembered.selection, false))
     }
