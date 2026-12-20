@@ -19,6 +19,17 @@ final class InAppPlaybackModelTests: XCTestCase {
     try JSONDecoder().decode(type, from: Data(json.utf8))
   }
 
+  /// 播放器页签横排打开时滚到当前卡：偏移按卡宽和间距算，第一张不滚，末尾停在行尾不滚过头。
+  @MainActor
+  func testStillCardLeadingOffsetPutsCardAtRowStartAndStopsAtRowEnd() {
+    let stride = StillCardLayout.size.width + StillCardLayout.spacing
+    XCTAssertEqual(StillCardLayout.leadingOffset(index: 0, count: 10, rowWidth: 1920), 0)
+    XCTAssertEqual(StillCardLayout.leadingOffset(index: 3, count: 10, rowWidth: 1920), 3 * stride)
+    // 10 张：内容宽 2×81 + 10×326 + 9×32 = 3710，最多滚 3710 − 1920 = 1790。
+    XCTAssertEqual(StillCardLayout.leadingOffset(index: 9, count: 10, rowWidth: 1920), 1790)
+    XCTAssertEqual(StillCardLayout.leadingOffset(index: 4, count: 5, rowWidth: 1920), 0, "五张正好铺满一屏，不用滚")
+  }
+
   /// Emby 条目经适配器转换后的样子：协调器只认 `ServerMediaItem`。
   private func embyItem(_ json: String, defaultKind: ServerMediaItem.Kind = .other) throws -> ServerMediaItem {
     try decode(EmbyItem.self, json).serverItem(defaultKind: defaultKind)
