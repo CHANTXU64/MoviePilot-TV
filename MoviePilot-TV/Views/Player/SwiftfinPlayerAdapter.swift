@@ -14,6 +14,7 @@ struct InAppPlaybackScreen: View {
   let onExit: MediaSession.Exit
   let onSwitchItem: MediaSession.SwitchItem
   @State private var mediaSession: MediaSession?
+  @FocusState private var isStartupCoverFocused: Bool
 
   init(
     session: PlaybackSession,
@@ -31,17 +32,33 @@ struct InAppPlaybackScreen: View {
     return mediaSession.startupCover
   }
 
+  /// 播放器正被起播黑屏或中断弹窗遮住，底层退出焦点与无障碍树，避免黑屏等待期间误触。
+  private var isPlayerCovered: Bool {
+    mediaSession?.isPlayerCovered ?? true
+  }
+
   var body: some View {
     ZStack {
       if let mediaSession {
         VideoPlayer(mediaSession: mediaSession)
-          .disabled(mediaSession.interruptionMessage != nil)
-          .accessibilityHidden(mediaSession.interruptionMessage != nil)
+          .disabled(isPlayerCovered)
+          .accessibilityHidden(isPlayerCovered)
       }
       // 和外层起播前的黑屏是同一个样子，播放器盖上来时看不出换了一层；从第一帧起就在，中途不换视图。
-      // 揭开不带过渡，直接出画面。
+      // 揭开不带过渡，直接出画面。遮挡期间焦点停在这里接返回键，按一次直接退出。
       if let startupCover {
         PlaybackLoadingScreen(showsIndicator: startupCover == .loading)
+          .focusable(true)
+          .focusEffectDisabled()
+          .focused($isStartupCoverFocused)
+          .onAppear { isStartupCoverFocused = true }
+          .onExitCommand {
+            if let mediaSession {
+              mediaSession.stop()
+            } else {
+              onExit(nil)
+            }
+          }
           .transition(.asymmetric(insertion: .opacity, removal: .identity))
       }
     }
@@ -81,10 +98,10 @@ enum VideoPlayerDefaults {
   static let confirmClose = false
   static let appMaximumBitrate: PlaybackBitrate = .auto
   static let supplements: [VideoPlayerSupplementType] = VideoPlayerSupplementType.supportedCases
-  /// 工具栏按钮：字幕选择直接放工具栏，不进「…」菜单。
-  static let barActionButtons: [VideoPlayerActionButton] = [.playPreviousItem, .playNextItem, .subtitles]
+  /// 工具栏按钮：字幕、音轨和版本看片中途常换，和系统播放器的字幕、音频一样直接放工具栏，不进「…」菜单。
+  static let barActionButtons: [VideoPlayerActionButton] = [.playPreviousItem, .playNextItem, .subtitles, .audio, .versions]
   static let menuActionButtons: [VideoPlayerActionButton] = [
-    .audio, .audioOffset, .subtitleOffset, .playbackSpeed, .pictureInPicture, .playbackSettings,
+    .audioOffset, .subtitleOffset, .playbackSpeed, .pictureInPicture, .playbackSettings,
   ].filter { VideoPlayerActionButton.supportedCases.contains($0) }
 }
 
@@ -237,6 +254,10 @@ final class MediaSession {
   private(set) var interruptionElapsed: Duration = .zero
   /// 起播遮挡：从起播到首帧备好整屏盖住（见 `coverUntilStartupSettles`），nil 是已揭开。只是遮挡，不影响播放。
   private(set) var startupCover: StartupCover? = .loading
+  /// 起播遮挡或中断面板盖在播放器上：底层播放界面不接焦点、按键和无障碍，提示也等揭开后再出。
+  var isPlayerCovered: Bool {
+    startupCover != nil || interruptionMessage != nil
+  }
   /// 当前文件的提示。起播遮挡揭开前，换版和分段提示可能先后到达。
   private(set) var playbackNotice: String?
 
@@ -626,14 +647,16 @@ final class MediaSession {
     switchPlayback(.part(id, .manual))
   }
 
-  func selectDiscTitle(_ id: Int) {
-    guard canControlPlayback, !isSeeking, session.selectDiscTitle(id) else { return }
+  @discardableResult
+  func selectDiscTitle(_ id: Int) -> Bool {
+    guard canControlPlayback, !isSeeking, session.selectDiscTitle(id) else { return false }
     playbackItem?.resetSubtitleSelection()
     embeddedChapters = nil
     pendingPlaybackStatus = nil
     playbackRequestStatus = .playing
     commandError = nil
     refreshPlaybackState()
+    return true
   }
 
   func togglePlayPause() {
@@ -1020,7 +1043,7 @@ final class MediaPlayerItem {
   let mediaSource: PlaybackMediaSourceInfo
   /// 服务器给所播片源的章节。播放界面显示的章节由 `MediaSession.chapters` 按片长和播放器读到的章节算出。
   let serverChapters: [ServerChapter]
-  /// 没有截图的章节卡片显示的图标：电影、剧集各用自己的。其他类型现在不会起播（见 `PlaybackError.unsupportedItemType`），
+  /// 没有截图的章节卡片、光盘标题卡片显示的图标：电影、剧集各用自己的。其他类型现在不会起播（见 `PlaybackError.unsupportedItemType`），
   /// 万一有也用中性的图片图标，不装成电影。
   let chapterPlaceholderSymbol: String
   let segments: MediaSegmentObserver? = MediaSegmentObserver()
@@ -1080,6 +1103,8 @@ final class MediaPlayerItem {
 
   var discTitles: [PlayerDiscTitle] { player.discTitles }
   var selectedDiscTitleID: Int? { player.displayedDiscTitleID ?? player.selectedDiscTitleID }
+  /// 有不止一个标题、且知道正在播哪个时，播放界面才给「标题」页签。
+  var showsDiscTitles: Bool { discTitles.count > 1 && selectedDiscTitleID != nil }
 
   func resetSubtitleSelection() {
     disabledSubtitleTrackIndex = nil

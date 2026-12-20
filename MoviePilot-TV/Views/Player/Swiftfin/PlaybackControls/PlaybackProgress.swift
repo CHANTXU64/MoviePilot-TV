@@ -12,6 +12,7 @@
 // - 去掉 `Defaults`、`JellyfinAPI`；进度条不画章节刻度（Swiftfin 的设置项 `chapterSlider` 与章节遮罩一并去掉）。
 // - 去掉拖动进度时的预览图（`PreviewImageView` / `PreviewImageProvider`），只保留时间与进度。
 // - 快退快进中不接手指滑动（见 `ViewState.scan`）。
+// - 未就绪或不可跳转时保留进度条可聚焦（拖动与跳转动作各自守 `canSeek`），避免中间层退出焦点树导致起播或重载时焦点飘移。
 //
 
 import SwiftUI
@@ -32,6 +33,8 @@ extension VideoPlayer.PlaybackControls {
 
         @Toaster
         private var toaster: ToastProxy
+
+        var focus: FocusState<String?>.Binding?
 
         private var sliderHeight: CGFloat {
             isScrubbing ? 20 : 14
@@ -104,7 +107,6 @@ extension VideoPlayer.PlaybackControls {
             ))
             .frame(height: sliderHeight)
             .foregroundStyle(mediaSession.canSeek ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
-            .disabled(!mediaSession.canSeek)
         }
 
         var body: some View {
@@ -119,7 +121,7 @@ extension VideoPlayer.PlaybackControls {
                         .foregroundStyle(.white, Color.lightGray)
                 }
             }
-            .coordinatedFocus(ViewState.Focus.progress)
+            .coordinatedFocus(ViewState.Focus.progress, selection: focus)
         }
     }
 }

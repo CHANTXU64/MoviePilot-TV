@@ -79,7 +79,7 @@ nonisolated enum AppSymbol {
   static let site = "globe"
   /// 搜索来源、媒体数据源。
   static let mediaSource = "server.rack"
-  /// 播放中断时说明的版本、分段和所在服务器。
+  /// 播放中断时说明的版本、分段和所在服务器；版本也用作播放界面工具栏的「版本」按钮。
   static let playbackVersion = movie
   static let playbackPart = collection
   static let playbackServer = mediaSource
@@ -143,7 +143,8 @@ nonisolated enum AppSymbol {
   /// 音频、字幕偏移的增减。
   static let decrease = "minus"
   static let increase = "plus"
-  static let audioTrack = "speaker.wave.2"
+  /// 音轨（语言、声道）选择。喇叭像音量；按钮本身是圆的，不用带圈的 `waveform.circle`。
+  static let audioTrack = "waveform"
   static let audioOffset = "waveform.path"
   /// 已选字幕；没选字幕时用 `subtitlesOff`。
   static let subtitlesOn = "captions.bubble.fill"

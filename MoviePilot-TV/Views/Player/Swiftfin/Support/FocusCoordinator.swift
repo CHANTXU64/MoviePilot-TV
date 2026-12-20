@@ -46,6 +46,10 @@ final class FocusCoordinator: ObservableObject {
     @Published
     fileprivate var request: Request?
 
+    var requestedFocusID: String? {
+        request?.id
+    }
+
     @Published
     private var pendingInitialFocusID: String?
 
@@ -236,7 +240,7 @@ extension View {
 
     func coordinatedFocus(
         _ id: String,
-        selection: FocusState<String?>.Binding
+        selection: FocusState<String?>.Binding?
     ) -> some View {
         modifier(CoordinatedFocusModifier(id: id, selection: selection))
     }

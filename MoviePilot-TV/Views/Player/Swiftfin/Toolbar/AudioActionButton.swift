@@ -6,6 +6,9 @@
 // Copyright (c) 2026 Jellyfin & Jellyfin Contributors
 //
 // 本文件改自 Swiftfin：Shared/Views/VideoPlayer/Components/Toolbar/ActionButtons/AudioActionButton.swift
+// Modifications for MoviePilot-TV are also licensed under MPL-2.0.
+//
+// 修改：音轨直接列在菜单里（内联选择器），点开按钮一步选完，不再套一层「音频」子菜单。
 //
 
 import SwiftUI
@@ -37,18 +40,14 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
             @Bindable
             var playbackItem = playbackItem
 
-            Picker(selection: $playbackItem.selectedAudioStreamIndex) {
+            Picker(L10n.audio, selection: $playbackItem.selectedAudioStreamIndex) {
                 ForEach(playbackItem.audioStreams, id: \.index) { stream in
                     Text(stream.displayTitle ?? L10n.unknown)
                         .tag(stream.index as Int?)
                 }
-            } label: {
-                Text(L10n.audio)
-
-                if let selectedAudioStream = playbackItem.audioStreams.first(where: { $0.index == selectedAudioStreamIndex }) {
-                    Text(selectedAudioStream.displayTitle ?? L10n.unknown)
-                }
             }
+            .pickerStyle(.inline)
+            .labelsHidden()
         }
 
         var body: some View {

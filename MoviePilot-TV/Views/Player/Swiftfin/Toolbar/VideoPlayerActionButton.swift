@@ -8,7 +8,7 @@
 // 本文件改自 Swiftfin：Shared/Objects/VideoPlayerActionButton.swift
 // Modifications for MoviePilot-TV are also licensed under MPL-2.0.
 //
-// 修改：删去 iOS 分支；去掉 Swiftfin 设置存储用的 `Storable` 一致性；图标名改从 `AppSymbol` 取。
+// 修改：删去 iOS 分支；去掉 Swiftfin 设置存储用的 `Storable` 一致性；图标名改从 `AppSymbol` 取；新增「版本」按钮（`versions`）。
 //
 
 enum VideoPlayerActionButton: String, CaseIterable, Displayable, Equatable, Identifiable, SystemImageable {
@@ -24,6 +24,7 @@ enum VideoPlayerActionButton: String, CaseIterable, Displayable, Equatable, Iden
     case previousChapter
     case subtitles
     case subtitleOffset
+    case versions
 
     var displayTitle: String {
         switch self {
@@ -49,6 +50,8 @@ enum VideoPlayerActionButton: String, CaseIterable, Displayable, Equatable, Iden
             L10n.subtitles
         case .subtitleOffset:
             L10n.subtitleDelay
+        case .versions:
+            L10n.version
         }
     }
 
@@ -69,6 +72,7 @@ enum VideoPlayerActionButton: String, CaseIterable, Displayable, Equatable, Iden
         case .previousChapter: AppSymbol.previousChapter
         case .subtitles: AppSymbol.subtitlesOn
         case .subtitleOffset: AppSymbol.subtitleOffset
+        case .versions: AppSymbol.playbackVersion
         }
     }
 

@@ -17,6 +17,15 @@ enum StillCardLayout {
   static let size = CGSize(width: 326, height: 183)
   /// 卡片之间的距离。比 20 大是为了聚焦时左右各放大 16 后仍留 16pt 空隙。
   static let spacing: CGFloat = 32
+
+  /// 把一行 `count` 张卡里的第 `index` 张滚到最左边（留出 `rowInset`）时的横向偏移。
+  /// 直接按卡宽和间距算，不看横排此刻的宽度：面板刚出现时横排可能还没排版（宽度为 0），按锚点对齐会把卡推出屏幕左边。
+  /// 末尾几张到不了最左边时停在行尾，不滚过头。
+  static func leadingOffset(index: Int, count: Int, rowWidth: CGFloat = UIScreen.main.bounds.width) -> CGFloat {
+    let contentWidth = 2 * rowInset + CGFloat(count) * size.width + CGFloat(max(0, count - 1)) * spacing
+    let maxOffset = max(0, contentWidth - rowWidth)
+    return min(CGFloat(max(0, index)) * (size.width + spacing), maxOffset)
+  }
 }
 
 struct StillCard<Item: Poster>: View {

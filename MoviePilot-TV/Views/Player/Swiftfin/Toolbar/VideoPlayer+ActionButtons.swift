@@ -11,6 +11,7 @@
 // 修改：删去 iOS 分支（投屏）；按钮列表的 Swiftfin 设置项 `barActionButtons` / `menuActionButtons` 换成
 // `VideoPlayerDefaults` 里的同名常量（取值即 Swiftfin 默认值），过滤规则不变；菜单按钮一律用不带圈的省略号
 // （`AppSymbol.playerMenu`，带圈的已是加载中）。
+// 工具栏不设默认焦点：控制层的初始焦点由 `PlaybackControls` 交给进度条，工具栏内由系统落到可聚焦的按钮，不会指向禁用的「上一集」。
 //
 
 import SwiftUI
@@ -47,6 +48,11 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                 filteredButtons.removeAll { $0 == .audio || $0 == .audioOffset }
             }
 
+            // 只有一条音轨时没得换，不给音轨按钮；音频延迟照常在「…」菜单里。
+            if (mediaSession.playbackItem?.audioStreams.count ?? 0) <= 1 {
+                filteredButtons.removeAll(equalTo: .audio)
+            }
+
             if mediaSession.playbackItem?.subtitleStreams.isEmpty == true {
                 filteredButtons.removeAll { $0 == .subtitles || $0 == .subtitleOffset }
             }
@@ -57,6 +63,10 @@ extension VideoPlayer.PlaybackControls.Toolbar {
 
             if !PlaybackSettings.isAvailable(for: mediaSession.playbackItem) {
                 filteredButtons.removeAll(equalTo: .playbackSettings)
+            }
+
+            if !Versions.isAvailable(for: mediaSession.playbackItem) {
+                filteredButtons.removeAll(equalTo: .versions)
             }
 
             if mediaSession.queue == nil {
@@ -120,6 +130,8 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                 Subtitles()
             case .subtitleOffset:
                 SubtitleOffset()
+            case .versions:
+                Versions()
             }
         }
 
@@ -171,11 +183,6 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                     .coordinatedFocus(ViewState.Focus.action("menu"), selection: $focusedButton)
                 }
             }
-            .defaultFocus(
-                $focusedButton,
-                ViewState.Focus.action(barActionButtons.first?.rawValue ?? "menu"),
-                priority: .userInitiated
-            )
             .focusSection()
         }
 

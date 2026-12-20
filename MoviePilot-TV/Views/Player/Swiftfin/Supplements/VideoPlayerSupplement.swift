@@ -10,6 +10,7 @@
 //
 // 修改：去掉 `import JellyfinAPI`；条目、章节、演职员来自 MoviePilot-TV 的 Emby 适配类型（同名）。
 // 章节不在条目上，由调用方传入 `MediaSession.chapters`；播放器还在读文件时也显示「章节」（转圈）。
+// 新增光盘「标题」页签（`DiscTitlesSupplement`）。
 //
 
 import SwiftUI
@@ -65,6 +66,15 @@ extension VideoPlayerSupplementType {
                 id: "Chapters-\(item.baseItem.id ?? "any")",
                 chapters: chapters.loaded,
                 isLoading: chapters.isLoading
+            )
+
+        case .discTitles:
+            guard item.showsDiscTitles else { return nil }
+
+            return DiscTitlesSupplement(
+                id: "DiscTitles-\(item.baseItem.id ?? "any")",
+                titles: item.discTitles.map { DiscTitleCard(title: $0, systemImage: item.chapterPlaceholderSymbol) },
+                selectedID: item.selectedDiscTitleID
             )
 
         case .queue:

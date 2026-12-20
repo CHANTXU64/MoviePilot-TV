@@ -10,8 +10,7 @@
 //
 // 修改：去掉 `import JellyfinAPI`；条目、片源换成 MoviePilot-TV 的同名 Emby 适配类型。MoviePilot-TV 只直连原文件：
 // 适配层不提供可选码率，也不把条目报告为可转码的视频（`mediaType` 为 nil），码率与分辨率两项按原逻辑自然隐藏。
-// `prepareItem` 把可直连片源写入 `mediaSources`。多于一个版本时显示「版本」，选中后用当前进度调用 `playNewItem`。
-// 「版本」右侧的当前版本名取列表里的同一项，短版本带上片长。
+// 「版本」拆成工具栏上的独立按钮（`Versions`），光盘标题放在「标题」页签（`DiscTitlesSupplement`），都不在这里选。
 // 不要把 `mediaType` 设成 `.video`，否则会露出只对转码有效的分辨率选项。
 //
 
@@ -30,8 +29,6 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
             guard let item else { return false }
 
             return item.baseItem.mediaType == .video
-                || (item.baseItem.mediaSources?.count ?? 0) > 1
-                || (item.discTitles.count > 1 && item.selectedDiscTitleID != nil)
                 || item.selectedPartID != nil
                 || item.mediaSource.supportedBitrates.isNotEmpty
         }
@@ -39,65 +36,12 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
         var body: some View {
             if let playbackItem = mediaSession.playbackItem {
                 let bitrates = playbackItem.mediaSource.supportedBitrates
-                let versions = playbackItem.baseItem.mediaSources ?? []
-                let hasVersionSection = versions.count > 1
                 let hasBitrateSection = bitrates.isNotEmpty
 
                 Menu(
                     VideoPlayerActionButton.playbackSettings.displayTitle,
                     systemImage: VideoPlayerActionButton.playbackSettings.systemImage
                 ) {
-                    if playbackItem.discTitles.count > 1, let selected = playbackItem.selectedDiscTitleID {
-                        Picker(
-                            selection: Binding(
-                                get: { playbackItem.selectedDiscTitleID ?? selected },
-                                set: { mediaSession.selectDiscTitle($0) }
-                            )
-                        ) {
-                            ForEach(playbackItem.discTitles) { title in
-                                Text(title.displayTitle).tag(title.id)
-                            }
-                        } label: {
-                            Text("标题")
-                            if let current = playbackItem.discTitles.first(where: { $0.id == selected }) {
-                                Text(current.displayTitle)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                        .disabled(!mediaSession.canControlPlayback || mediaSession.isSeeking)
-                    }
-
-                    if hasVersionSection {
-                        Picker(
-                            selection: Binding(
-                                get: { playbackItem.versionID },
-                                set: { newID in
-                                    guard let newID,
-                                          newID != playbackItem.versionID,
-                                          let newSource = versions.first(where: { $0.id == newID })
-                                    else { return }
-
-                                    var intent = playbackItem.resumingIntent(at: mediaSession.seconds)
-                                    intent.configuration.selectMediaSource(id: newSource.id)
-                                    mediaSession.playNewItem(intent: intent)
-                                }
-                            )
-                        ) {
-                            ForEach(versions) { version in
-                                Text(version.displayTitle)
-                                    .tag(version.id)
-                            }
-                        } label: {
-                            Text(L10n.version)
-                            // 用列表里的那一项：当前版本是短版本时，标题和菜单项一样带片长。
-                            Text(
-                                (versions.first { $0.id == playbackItem.versionID } ?? playbackItem.mediaSource)
-                                    .displayTitle
-                            )
-                        }
-                        .pickerStyle(.menu)
-                    }
-
                     if let selected = playbackItem.selectedPartID {
                         Picker(
                             selection: Binding(

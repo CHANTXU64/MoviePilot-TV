@@ -13,14 +13,19 @@ import UIKit
 // MARK: - 与引擎无关的值
 
 /// 标题编号由引擎提供，和服务器的片源编号、章节编号各自独立。
-nonisolated struct PlayerDiscTitle: Identifiable, Equatable, Sendable {
+nonisolated struct PlayerDiscTitle: Identifiable, Hashable, Sendable {
   let id: Int
   let durationSeconds: Double
 
-  var displayTitle: String {
-    let name = id == 0 ? "正片" : "标题 \(id + 1)"
-    guard durationSeconds.isFinite, durationSeconds > 0 else { return name }
-    return "\(name) · \(Duration.seconds(durationSeconds).formatted(.runtime))"
+  /// 0 号是引擎认定的正片，其余按编号叫「标题 N」。
+  var name: String {
+    id == 0 ? "正片" : "标题 \(id + 1)"
+  }
+
+  /// 片长；引擎读不出时为 nil。
+  var durationText: String? {
+    guard durationSeconds.isFinite, durationSeconds > 0 else { return nil }
+    return Duration.seconds(durationSeconds).formatted(.runtime)
   }
 }
 

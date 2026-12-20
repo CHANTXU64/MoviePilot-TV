@@ -19,6 +19,17 @@ final class InAppPlaybackModelTests: XCTestCase {
     try JSONDecoder().decode(type, from: Data(json.utf8))
   }
 
+  /// 播放器页签横排打开时滚到当前卡：偏移按卡宽和间距算，第一张不滚，末尾停在行尾不滚过头。
+  @MainActor
+  func testStillCardLeadingOffsetPutsCardAtRowStartAndStopsAtRowEnd() {
+    let stride = StillCardLayout.size.width + StillCardLayout.spacing
+    XCTAssertEqual(StillCardLayout.leadingOffset(index: 0, count: 10, rowWidth: 1920), 0)
+    XCTAssertEqual(StillCardLayout.leadingOffset(index: 3, count: 10, rowWidth: 1920), 3 * stride)
+    // 10 张：内容宽 2×81 + 10×326 + 9×32 = 3710，最多滚 3710 − 1920 = 1790。
+    XCTAssertEqual(StillCardLayout.leadingOffset(index: 9, count: 10, rowWidth: 1920), 1790)
+    XCTAssertEqual(StillCardLayout.leadingOffset(index: 4, count: 5, rowWidth: 1920), 0, "五张正好铺满一屏，不用滚")
+  }
+
   /// Emby 条目经适配器转换后的样子：协调器只认 `ServerMediaItem`。
   private func embyItem(_ json: String, defaultKind: ServerMediaItem.Kind = .other) throws -> ServerMediaItem {
     try decode(EmbyItem.self, json).serverItem(defaultKind: defaultKind)
@@ -4434,7 +4445,6 @@ final class PlaybackCoordinatorTests: XCTestCase {
   }
 
   func testDiscExtrasFreezeMainAcrossBackgroundExitEpisodeAndVersionChanges() async throws {
-    typealias PlaybackSettingsButton = VideoPlayer.PlaybackControls.Toolbar.ActionButtons.PlaybackSettings
     for next in ["exit", "episode", "version", "returnBeforeFrame"] {
       PlaybackURLProtocol.stub.reset()
       let service = makeService()
@@ -4478,11 +4488,11 @@ final class PlaybackCoordinatorTests: XCTestCase {
         XCTAssertTrue(session.selectDiscTitle(id))
         XCTAssertEqual(player.loadedPayload?.discTitle, .id(id))
         XCTAssertEqual(player.loadedPreferences?.audioLanguages, ["en"], "副标题只读账号设置")
-        // 同盘重载期间引擎 stopInternal 会临时清空标题与选中编号，界面应保留目标标题且不让按钮消失或变空。
+        // 同盘重载期间引擎 stopInternal 会临时清空标题与选中编号，界面应保留目标标题且不让「标题」页签消失或变空。
         try await signals.waitUntilEngineTakesOver(player)
         signals.discTitles = []
         signals.selectedDiscTitleID = nil
-        XCTAssertTrue(PlaybackSettingsButton.isAvailable(for: screen.playbackItem))
+        XCTAssertEqual(try shownDiscTitles(screen)?.titles.count, 3)
         XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, id)
         signals.discTitles = [
           .init(id: 0, durationSeconds: 7200), .init(id: 1, durationSeconds: 300), .init(id: 2, durationSeconds: 100),
@@ -4556,7 +4566,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     }
   }
 
-  func testDiscSettingsButtonStaysAvailableOnSingleSourceDiscAcrossReloads() async throws {
+  func testDiscTitlesTabStaysShownOnSingleSourceDiscAcrossReloads() async throws {
     typealias PlaybackSettingsButton = VideoPlayer.PlaybackControls.Toolbar.ActionButtons.PlaybackSettings
     let coordinator = makeCoordinator(makeService())
     let session = try await startEpisodeSession(coordinator, playbackInfo: #"""
@@ -4573,17 +4583,20 @@ final class PlaybackCoordinatorTests: XCTestCase {
     signals.discChapters = chapters
     signals.finishReading(chapters: [])
     try await waitUntil { screen.canControlPlayback }
-    XCTAssertTrue(PlaybackSettingsButton.isAvailable(for: screen.playbackItem))
+    let tab = try XCTUnwrap(shownDiscTitles(screen))
+    XCTAssertEqual(tab.titles.map(\.displayTitle), ["正片", "标题 2"])
+    XCTAssertEqual(tab.selectedID, 0)
+    XCTAssertFalse(
+      PlaybackSettingsButton.isAvailable(for: screen.playbackItem), "唯一版本 ISO 的「播放」菜单只剩标题时已移到页签，不留空菜单")
 
-    // 唯一版本 ISO 上切标题或引擎内部重建（换音轨、回前台）清空 discTitles 时，工具栏按钮保持可用、不闪空菜单。
-    screen.selectDiscTitle(1)
-    XCTAssertTrue(PlaybackSettingsButton.isAvailable(for: screen.playbackItem))
-    XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, 1)
+    // 唯一版本 ISO 上切标题或引擎内部重建（换音轨、回前台）清空 discTitles 时，「标题」页签不消失，仍标着目标标题。
+    screen.selectDiscTitle(try XCTUnwrap(tab.titles.last).id)
+    XCTAssertEqual(try shownDiscTitles(screen)?.selectedID, 1)
     try await signals.waitUntilEngineTakesOver(screen.enginePlayer)
     signals.discTitles = []
     signals.selectedDiscTitleID = nil
-    XCTAssertTrue(PlaybackSettingsButton.isAvailable(for: screen.playbackItem))
-    XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, 1)
+    XCTAssertEqual(try shownDiscTitles(screen)?.titles.count, 2)
+    XCTAssertEqual(try shownDiscTitles(screen)?.selectedID, 1)
 
     signals.discTitles = titles
     signals.selectedDiscTitleID = 1
@@ -4595,6 +4608,50 @@ final class PlaybackCoordinatorTests: XCTestCase {
 
     screen.stop()
     coordinator.endCurrentSession()
+  }
+
+  /// 在「标题」页签里切到其他标题后，收起面板并切到 `.progress` 露出进度条加载转圈；点当前标题或加载中不可切换时留在面板里。
+  func testSelectingDiscTitleClosesPanelToProgressAndKeepsCurrentTitleOpen() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator, playbackInfo: #"""
+      {"MediaSources":[{"Id":"disc","Container":"iso","RunTimeTicks":72000000000}]}
+      """#)
+    let (screen, signals) = try await startScreenWithEngineStandIn(session)
+    let viewState = VideoPlayer.ViewState()
+    viewState.connect(mediaSession: screen)
+    defer {
+      viewState.disconnect()
+      screen.stop()
+      coordinator.endCurrentSession()
+    }
+
+    let titles: [PlayerDiscTitle] = [.init(id: 0, durationSeconds: 7200), .init(id: 1, durationSeconds: 300)]
+    signals.discTitles = titles
+    signals.selectedDiscTitleID = 0
+    signals.finishReading(chapters: [])
+    try await waitUntil { screen.canControlPlayback }
+
+    let tab = try XCTUnwrap(shownDiscTitles(screen))
+    viewState.selectedSupplementID = tab.id
+    XCTAssertEqual(viewState.presentation, .supplement(tab.id))
+
+    // 点当前正在播的标题：不触发重载，也不收起面板。
+    DiscTitlesSupplement.selectTitle(0, in: screen, viewState: viewState)
+    XCTAssertEqual(viewState.presentation, .supplement(tab.id))
+    XCTAssertEqual(viewState.selectedSupplementID, tab.id)
+
+    // 切到另一个标题：收起面板切到 `.progress`，露出进度条上的加载转圈。
+    DiscTitlesSupplement.selectTitle(1, in: screen, viewState: viewState)
+    XCTAssertEqual(viewState.presentation, .progress)
+    XCTAssertNil(viewState.selectedSupplementID)
+    XCTAssertEqual(screen.activity, .loading)
+    XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, 1)
+
+    // 加载期间不能再次切标题：即使此时重开面板点击也不应误关面板。
+    viewState.selectedSupplementID = tab.id
+    DiscTitlesSupplement.selectTitle(0, in: screen, viewState: viewState)
+    XCTAssertEqual(viewState.presentation, .supplement(tab.id))
+    XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, 1)
   }
 
   func testDiscSwitchBeforeFirstFrameOfShorterISODoesNotLeakLongerCutPosition() async throws {
@@ -4767,7 +4824,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     screen.playbackItem?.subtitleOffset = .seconds(-1)
     screen.selectDiscTitle(1)
     XCTAssertTrue(session.isPlayingExtra)
-    XCTAssertTrue(VideoPlayer.PlaybackControls.Toolbar.ActionButtons.PlaybackSettings.isAvailable(for: screen.playbackItem))
+    XCTAssertNotNil(try shownDiscTitles(screen))
     XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, 1)
     XCTAssertEqual(screen.playbackItem?.subtitleOffset, .zero)
     XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, 0)
@@ -4778,7 +4835,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertFalse(session.watchProgress(at: 11).completed, "在 12 秒花絮里不能按花絮片长判断正片看完")
     screen.selectDiscTitle(0)
     try await waitForDisc { decisions == [0, 1, 0] && !session.isPlayingExtra && player.position >= 11 }
-    XCTAssertTrue(VideoPlayer.PlaybackControls.Toolbar.ActionButtons.PlaybackSettings.isAvailable(for: screen.playbackItem))
+    XCTAssertNotNil(try shownDiscTitles(screen))
     XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, 0)
     XCTAssertEqual(player.firstFrameAt, firstFrame)
     screen.stop()
@@ -7930,6 +7987,292 @@ final class PlaybackCoordinatorTests: XCTestCase {
     viewState.disconnect()
     screen.stop()
     coordinator.endCurrentSession()
+    await reporter.waitForQueued()
+  }
+
+  /// 起播遮挡还在时不提前展示控制条、底层容器退出交互与无障碍遍历；遮挡在首帧就绪后撤下时才呼出控制条并请求聚焦进度条，且只执行一次。
+  func testInitialControlsRevealWaitsForStartupCoverAndFocusesProgress() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let reporter = coordinator.reporterForTesting
+    let session = try await startEpisodeSession(coordinator)
+    let (screen, signals) = try await startScreenWithEngineStandIn(
+      session,
+      startupTiming: .init(loadingResumeDelay: .milliseconds(20), blankLimit: .milliseconds(40), loadingTimeout: .seconds(5), poll: .milliseconds(10)))
+    let viewState = VideoPlayer.ViewState()
+    let container = VideoPlayer.UIContainerViewController(
+      apiService: try XCTUnwrap(session.scope.apiService),
+      viewState: viewState,
+      mediaSession: screen,
+      videoSize: { .zero },
+      player: { _ in Color.black.eraseToAnyView() },
+      playbackControls: Color.clear.eraseToAnyView()
+    )
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first { $0.isKeyWindow }
+    let window = UIWindow(windowScene: scene)
+    window.frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+    window.rootViewController = container
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+      viewState.disconnect()
+      screen.stop()
+      coordinator.endCurrentSession()
+    }
+    container.view.layoutIfNeeded()
+    try await Task.sleep(for: .milliseconds(50))
+
+    XCTAssertNotNil(screen.startupCover)
+    XCTAssertEqual(viewState.presentation, .hidden, "起播遮挡未撤前不应提前进入控制条")
+    XCTAssertFalse(container.view.isUserInteractionEnabled, "起播遮挡期间底层容器不得接收焦点或交互")
+    XCTAssertTrue(container.view.accessibilityElementsHidden, "起播遮挡期间底层容器应退出无障碍树")
+
+    // 遮挡尚未撤下时再次尝试首次展示，仍应保持隐藏。
+    viewState.revealInitialControlsIfNeeded()
+    XCTAssertEqual(viewState.presentation, .hidden)
+
+    // 首帧就绪后遮挡撤下：恢复容器交互，首次展示控制条并请求聚焦进度条。
+    signals.finishReading(chapters: [])
+    signals.hasFirstFrame = true
+    try await waitUntil { screen.state == .playback && screen.activity == nil && screen.startupCover == nil }
+    container.syncCoveredState()
+    XCTAssertTrue(container.view.isUserInteractionEnabled)
+    XCTAssertFalse(container.view.accessibilityElementsHidden)
+
+    viewState.revealInitialControlsIfNeeded()
+    XCTAssertEqual(viewState.presentation, .controls)
+    XCTAssertEqual(viewState.focusCoordinator.requestedFocusID, VideoPlayer.ViewState.Focus.progress)
+
+    // 首次展示只生效一次：用户收起后再次调用不再自动弹回控制条。
+    viewState.hideControls()
+    XCTAssertEqual(viewState.presentation, .hidden)
+    viewState.revealInitialControlsIfNeeded()
+    XCTAssertEqual(viewState.presentation, .hidden)
+    await reporter.waitForQueued()
+  }
+
+  /// 起播遮挡超时（仍在加载）或起播期被中断时，首次展示逻辑不得把 `.progress` 或 `.hidden` 改写成完整控制条。
+  func testInitialControlsRevealRespectsStartupTimeoutAndInterruption() async throws {
+    // 1. 遮挡超时撤下但播放器仍在加载：保持 `progressReveal` 露出的 `.progress`，不改成 `.controls`。
+    do {
+      let coordinator = makeCoordinator(makeService())
+      let reporter = coordinator.reporterForTesting
+      let session = try await startEpisodeSession(coordinator)
+      let (screen, _) = try await startScreenWithEngineStandIn(
+        session,
+        startupTiming: .init(loadingResumeDelay: .milliseconds(20), blankLimit: .milliseconds(40), loadingTimeout: .milliseconds(50), poll: .milliseconds(10)))
+      let viewState = VideoPlayer.ViewState(activityIndicatorDelay: .milliseconds(60))
+      viewState.connect(mediaSession: screen)
+      defer {
+        viewState.disconnect()
+        screen.stop()
+        coordinator.endCurrentSession()
+      }
+
+      try await waitUntil { screen.startupCover == nil && viewState.presentation == .progress }
+      viewState.revealInitialControlsIfNeeded()
+      XCTAssertEqual(viewState.presentation, .progress, "遮挡超时后仍在加载，应保留仅进度条加载态")
+      await reporter.waitForQueued()
+    }
+
+    // 2. 起播遮挡期间触发中断：撤下遮挡但存在中断弹窗，容器继续禁用且控制层保持隐藏。
+    do {
+      let coordinator = makeCoordinator(makeService())
+      let reporter = coordinator.reporterForTesting
+      let session = try await startEpisodeSession(coordinator)
+      let (screen, _) = try await startScreenWithEngineStandIn(
+        session,
+        startupTiming: .init(loadingTimeout: .seconds(5), poll: .milliseconds(10)))
+      let viewState = VideoPlayer.ViewState()
+      let container = VideoPlayer.UIContainerViewController(
+        apiService: try XCTUnwrap(session.scope.apiService),
+        viewState: viewState,
+        mediaSession: screen,
+        videoSize: { .zero },
+        player: { _ in Color.black.eraseToAnyView() },
+        playbackControls: Color.clear.eraseToAnyView()
+      )
+      defer {
+        viewState.disconnect()
+        screen.stop()
+        coordinator.endCurrentSession()
+      }
+
+      session.onInterruption?(.interrupted("模拟中断"))
+      XCTAssertNil(screen.startupCover)
+      XCTAssertNotNil(screen.interruptionMessage)
+      container.syncCoveredState()
+      viewState.revealInitialControlsIfNeeded()
+      XCTAssertEqual(viewState.presentation, .hidden, "中断期间不得弹出控制条")
+      XCTAssertFalse(container.view.isUserInteractionEnabled, "中断期间底层容器保持禁用")
+      XCTAssertTrue(container.view.accessibilityElementsHidden)
+      await reporter.waitForQueued()
+    }
+  }
+
+  /// 播放器尚未可跳转（`canSeek == false`）时，进度条仍保留可聚焦并立即接住焦点请求，同时拖动本身仍被 `canSeek` 拦截。
+  func testProgressSliderRemainsFocusableBeforeCanSeekWhileScrubStaysBlocked() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let reporter = coordinator.reporterForTesting
+    let session = try await startEpisodeSession(coordinator)
+    let (screen, _) = try await startScreenWithEngineStandIn(
+      session,
+      startupTiming: .init(loadingTimeout: .seconds(5), poll: .milliseconds(10)))
+    let viewState = VideoPlayer.ViewState()
+    viewState.connect(mediaSession: screen)
+    defer {
+      viewState.disconnect()
+      screen.stop()
+      coordinator.endCurrentSession()
+    }
+
+    XCTAssertFalse(screen.canSeek)
+    viewState.showControls()
+    XCTAssertEqual(viewState.focusCoordinator.requestedFocusID, VideoPlayer.ViewState.Focus.progress, "不可跳转时也要直接请求聚焦进度条，不再挂起丢给其他区域")
+
+    viewState.beginScrub()
+    XCTAssertFalse(viewState.isScrubbing, "可聚焦不等于可拖动，canSeek 为假时仍不得进入拖动")
+
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first { $0.isKeyWindow }
+    let view = VideoPlayer.PlaybackControls.PlaybackProgress()
+      .environment(viewState)
+      .environment(screen)
+      .environmentObject(viewState.focusCoordinator)
+      .environmentObject(viewState.toastProxy)
+      .frame(width: 1600, height: 180)
+    let host = UIHostingController(rootView: view)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+
+    func findSlider(in view: UIView) -> UISliderContainer<Double>? {
+      if let slider = view as? UISliderContainer<Double> { return slider }
+      for subview in view.subviews {
+        if let found = findSlider(in: subview) { return found }
+      }
+      return nil
+    }
+
+    host.view.layoutIfNeeded()
+    try await waitUntil { findSlider(in: window) != nil }
+    let slider = try XCTUnwrap(findSlider(in: window))
+    XCTAssertTrue(slider.canBecomeFocused, "控制条显示期间即使 canSeek 为假，滑块也应保持可聚焦")
+    await reporter.waitForQueued()
+  }
+
+  /// 起播遮挡揭开时已可跳转：真实焦点系统把焦点交给进度条，不落到工具栏或标签行。
+  func testStartupRevealFocusesProgressBarInRealFocusSystem() async throws {
+    try await assertStartupRevealFocusesProgressBar(canSeek: true)
+  }
+
+  /// 起播遮挡揭开时还不能跳转：进度条仍接住焦点，焦点不会掉到底部标签行把「简介」面板自己打开。
+  func testStartupRevealBeforeCanSeekStillFocusesProgressBar() async throws {
+    try await assertStartupRevealFocusesProgressBar(canSeek: false)
+  }
+
+  /// 用真实 `.fullScreenCover` + `InAppPlaybackScreen`（含字幕轨）走起播遮挡揭开全链路，检查真实焦点落点。
+  private func assertStartupRevealFocusesProgressBar(canSeek: Bool) async throws {
+    struct RootHost: View {
+      @State var presented: PlaybackSession?
+      let session: PlaybackSession
+
+      var body: some View {
+        Button("起播") { presented = session }
+          .fullScreenCover(item: $presented) { active in
+            InAppPlaybackScreen(
+              session: active,
+              onExit: { _ in presented = nil },
+              onSwitchItem: { _, completion in completion(.discarded) }
+            )
+          }
+          .onAppear {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+              presented = session
+            }
+          }
+      }
+    }
+
+    configureMovie(
+      playbackInfo:
+        #"{"PlaySessionId":"ps1","MediaSources":[{"Id":"src1","ItemId":"m1","Container":"mkv","Protocol":"File","MediaStreams":[],"Chapters":[]}]}"#
+    )
+    let coordinator = makeCoordinator(makeService())
+    let reporter = coordinator.reporterForTesting
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
+    let session = try XCTUnwrap(coordinator.session)
+    session.onFailure = { _ in }
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals, canSeek: canSeek)
+    session.usePlayerForTesting(player)
+
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first { $0.isKeyWindow }
+    let host = UIHostingController(
+      rootView: RootHost(session: session)
+        .environmentObject(try XCTUnwrap(session.scope.apiService)))
+    let window = UIWindow(windowScene: scene)
+    window.frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+      session.stop()
+      coordinator.endCurrentSession()
+    }
+
+    func findContainer(from vc: UIViewController?) -> VideoPlayer.UIContainerViewController? {
+      guard let vc else { return nil }
+      if let target = vc as? VideoPlayer.UIContainerViewController { return target }
+      if let presented = vc.presentedViewController, let found = findContainer(from: presented) { return found }
+      for child in vc.children {
+        if let found = findContainer(from: child) { return found }
+      }
+      return nil
+    }
+
+    try await signals.waitUntilEngineTakesOver(player)
+    try await waitUntil { findContainer(from: window.rootViewController) != nil }
+    let container = try XCTUnwrap(findContainer(from: window.rootViewController))
+    let viewState = container.viewState
+    let screen = try XCTUnwrap(viewState.mediaSession)
+
+    func focusDescription() -> String {
+      let item = UIFocusSystem.focusSystem(for: window)?.focusedItem.map { String(describing: type(of: $0)) } ?? "nil"
+      return "ids=\(viewState.focusCoordinator.focusedIDs) item=\(item)"
+    }
+
+    // 起播遮挡期间：控制条尚未展开，容器禁用。
+    XCTAssertNotNil(screen.startupCover)
+    XCTAssertEqual(viewState.presentation, .hidden)
+    XCTAssertFalse(container.view.isUserInteractionEnabled)
+
+    signals.subtitleTracks = [
+      TrackInfo(id: 2, name: "简体中文", codec: "subrip", language: "zho", isDefault: true)
+    ]
+    signals.finishReading(chapters: [])
+    signals.hasFirstFrame = true
+    try await waitUntil { screen.state == .playback && screen.startupCover == nil }
+    XCTAssertEqual(screen.canSeek, canSeek)
+
+    try await waitUntil { viewState.isProgressBarFocused }
+    XCTAssertTrue(viewState.isProgressBarFocused, "起播遮挡揭开后焦点应落在进度条，实际 \(focusDescription())")
+    XCTAssertEqual(viewState.presentation, .controls)
+    XCTAssertNil(viewState.selectedSupplementID, "起播时不得自己打开补充面板")
+    XCTAssertTrue(container.view.isUserInteractionEnabled, "遮挡揭开后容器恢复交互")
+    XCTAssertFalse(container.view.accessibilityElementsHidden)
     await reporter.waitForQueued()
   }
 
@@ -15867,6 +16210,13 @@ extension PlaybackCoordinatorTests {
 
     viewState.presentGuestSupplement(PlaybackAdjustmentSupplement.audioOffset)
     XCTAssertEqual(container.supplementHeightForTesting, baseExpanded, accuracy: 0.5, "切到音频延迟后回落到常规面板高度")
+  }
+
+  /// 播放界面上的「标题」页签；不显示时为 nil。
+  @MainActor
+  private func shownDiscTitles(_ screen: MediaSession) throws -> DiscTitlesSupplement? {
+    VideoPlayerSupplementType.discTitles.makeSupplement(
+      for: try XCTUnwrap(screen.playbackItem), queue: nil, chapters: screen.chapters) as? DiscTitlesSupplement
   }
 
   /// 播放界面上的章节：「章节」面板（不显示时为 nil）和播放界面持有的章节列表。

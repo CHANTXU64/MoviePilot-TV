@@ -11,6 +11,7 @@
 // 修改：只保留 tvOS 的横排。不用 Swiftfin 的 CollectionHStack，直接用 ScrollView + LazyHStack 排 App 自己的剧照卡
 // （`StillCard`），左右留白与播放界面其他控件对齐；剧照左下角的小字和下面的标题由调用方给。
 // 每次打开面板都滚到正在播的那一项，焦点从上面的标签移下来时也落在它上面；焦点移开后它仍标着「正在播」（见 `StillCard`）。
+// 滚到正在播的那一项时直接设定偏移（`StillCardLayout.leadingOffset`），不按锚点对齐，与横排此刻的宽度无关。
 // 离标签的留白放在滚动区域外面，滚动区域只和卡片一样高（见 body 里的说明）。
 //
 
@@ -24,6 +25,8 @@ extension VideoPlayer {
 
         @FocusState
         private var focusedID: Data.Element.ID?
+        @State
+        private var scrollPosition = ScrollPosition(edge: .leading)
 
         private let data: Data
         private let currentElementID: Data.Element.ID?
@@ -49,42 +52,42 @@ extension VideoPlayer {
         }
 
         var body: some View {
-            ScrollViewReader { reader in
-                ScrollView(.horizontal) {
-                    LazyHStack(alignment: .top, spacing: StillCardLayout.spacing) {
-                        ForEach(data) { element in
-                            StillCard(
-                                item: element,
-                                badge: badge(element),
-                                title: title(element),
-                                isFocused: focusedID == element.id,
-                                isSelected: element.id == currentElementID,
-                                selectedProgress: currentProgress,
-                                action: { action(element) }
-                            )
-                            .focused($focusedID, equals: element.id)
-                        }
+            ScrollView(.horizontal) {
+                LazyHStack(alignment: .top, spacing: StillCardLayout.spacing) {
+                    ForEach(data) { element in
+                        StillCard(
+                            item: element,
+                            badge: badge(element),
+                            title: title(element),
+                            isFocused: focusedID == element.id,
+                            isSelected: element.id == currentElementID,
+                            selectedProgress: currentProgress,
+                            action: { action(element) }
+                        )
+                        .focused($focusedID, equals: element.id)
                     }
-                    .padding(.horizontal, StillCardLayout.rowInset)
                 }
-                .scrollIndicators(.hidden)
-                .scrollClipDisabled()
-                // 滚动区域和卡片一样高、上下不留白：SwiftUI 按纵向居中对准卡片时，有时按内容高度算，
-                // 内容里卡片若不居中，整行会被纵向滚上去一截。
-                .fixedSize(horizontal: false, vertical: true)
-                // 与简介面板离标签同样远；剧照聚焦时向上长出约 9pt，仍和标签隔开。
-                .padding(.top, PlayerPanelLayout.tabGap)
-                .focusSection()
-                .defaultFocus($focusedID, currentElementID, priority: .userInitiated)
-                // 面板每次打开，托管它的视图都会重新出现：按此刻在播的位置滚，不沿用上次打开时的。
-                .onAppear {
-                    guard let currentElementID else { return }
+                .padding(.horizontal, StillCardLayout.rowInset)
+            }
+            .scrollIndicators(.hidden)
+            .scrollClipDisabled()
+            .scrollPosition($scrollPosition)
+            // 滚动区域和卡片一样高、上下不留白：SwiftUI 按纵向居中对准卡片时，有时按内容高度算，
+            // 内容里卡片若不居中，整行会被纵向滚上去一截。
+            .fixedSize(horizontal: false, vertical: true)
+            // 与简介面板离标签同样远；剧照聚焦时向上长出约 9pt，仍和标签隔开。
+            .padding(.top, PlayerPanelLayout.tabGap)
+            .focusSection()
+            .defaultFocus($focusedID, currentElementID, priority: .userInitiated)
+            // 面板每次打开，托管它的视图都会重新出现：按此刻在播的位置滚，不沿用上次打开时的。
+            .onAppear {
+                guard let currentElementID,
+                      let index = data.firstIndex(where: { $0.id == currentElementID })
+                else { return }
 
-                    reader.scrollTo(
-                        currentElementID,
-                        anchor: EpisodeCardLayout.leadingScrollAnchor(cardWidth: StillCardLayout.size.width)
-                    )
-                }
+                scrollPosition.scrollTo(
+                    x: StillCardLayout.leadingOffset(index: index - data.startIndex, count: data.count)
+                )
             }
         }
     }
