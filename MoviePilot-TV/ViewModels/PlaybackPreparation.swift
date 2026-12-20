@@ -218,11 +218,11 @@ enum PlaybackSwitch {
   }
 
   /// 当前段可能有独立的流编号。版本菜单和中断换版都以主条目的版本为准。
-  static func alternatives(to playback: PreparedPlayback) -> [ServerMediaSource] {
+  static func alternatives(to playback: PreparedPlayback, excluding versionID: String? = nil) -> [ServerMediaSource] {
     let counts = Dictionary(grouping: playback.versionSources, by: \.id)
     return playback.versionSources.filter {
       $0.isDirectlyPlayable && $0.versionHint != .extra && !$0.id.isEmpty
-        && $0.id != playback.versionSource.id && counts[$0.id]?.count == 1
+        && $0.id != (versionID ?? playback.versionSource.id) && counts[$0.id]?.count == 1
     }
   }
 

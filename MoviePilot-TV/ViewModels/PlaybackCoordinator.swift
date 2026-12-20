@@ -135,7 +135,7 @@ enum PlaybackError: LocalizedError, Equatable {
 
   /// 把播放错误变成给用户看的一句话（引擎自己失败的文案见 `PlaybackFailureMessage`）。
   static func message(for error: Error) -> String {
-    (error as? LocalizedError)?.errorDescription ?? "播放失败"
+    (error as? LocalizedError)?.errorDescription ?? PlaybackFailureMessage.preparationFailedGeneric
   }
 
   var errorDescription: String? {
@@ -311,7 +311,6 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   private var apiService: APIService? { scope.apiService }
   /// 所有播放会话共用的上报队列：上一次播放的写回不会晚于下一次播放的上报和写回。
   private let reporter: PlaybackReporter
-  private var switchTask: Task<Void, Never>?
   /// 只有版本试尽且播放器已经退出时才查跳转链接，下一次播放请求会取消查询。
   private var versionFailureTask: Task<Void, Never>?
   private let serverPool: PlaybackServerPool
@@ -388,7 +387,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   #if TESTING
     var isResolving: Bool { resolvingTask != nil }
     var resolveTaskForTesting: Task<Void, Never>? { resolvingTask }
-    var switchTaskForTesting: Task<Void, Never>? { switchTask }
+    var switchTaskForTesting: Task<Void, Never>? { session?.switchTask }
     var versionFailureTaskForTesting: Task<Void, Never>? { versionFailureTask }
     var reporterForTesting: PlaybackReporter { reporter }
     var episodeResolverForTesting: EpisodeResolver { episodeResolver }
@@ -539,8 +538,6 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// `notice` 是播放结束时要告诉用户的说明（比如下一集在另一台服务器上）。
   func endSession(_ session: PlaybackSession, notice: String? = nil) {
     guard isPlaying(session) else { return }
-    switchTask?.cancel()
-    switchTask = nil
     phase = .idle
     session.stop()
     if let notice { self.notice = Failure(message: notice) }
@@ -616,8 +613,6 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     reporter.tearDown()
     versionFailureTask?.cancel()
     versionFailureTask = nil
-    switchTask?.cancel()
-    switchTask = nil
     watchStateRefreshTask?.cancel()
     watchStateRefreshTask = nil
     pendingWatchStateChanges = []
@@ -1057,9 +1052,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     session.episodeQueue = self
     session.onFailure = { [weak self, weak session] failure in
       // 已有切换时由它的结果决定去向，旧文件不能再取消切换，也不能在新请求失败后继续播放。
-      guard let self, let session, self.isPlaying(session), self.switchTask == nil else { return }
+      guard let self, let session, self.isPlaying(session), session.switchTask == nil else { return }
       if let interruption = session.interruption {
-        session.onInterruption?(interruption.message)
+        session.onInterruption?(.interrupted(interruption.message))
         return
       }
       guard let action = failure.recovery else {
@@ -1107,7 +1102,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     _ request: PlaybackSwitch, in session: PlaybackSession, completion: @escaping (SwitchResult) -> Void
   ) {
     guard scope.isActive, isPlaying(session),
-      request.isRestart == (session.interruption != nil), !request.isRestart || switchTask == nil
+      request.isRestart == (session.interruption != nil), !request.isRestart || session.switchTask == nil
     else {
       completion(.discarded)
       return
@@ -1115,8 +1110,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     let requested = ContinuousClock.now
     let original = session.playback
     let read = reporter.progressRead
-    switchTask?.cancel()
-    switchTask = Task { [weak self] in
+    session.cancelSwitch()
+    session.switchTask = Task { [weak self, weak session] in
       let outcome: Result<(PreparedPlayback, PlaybackTransition), Error>
       do {
         guard let coordinator = self else { throw CancellationError() }
@@ -1128,8 +1123,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         outcome = .failure(error)
       }
       // 取消只来自新的切换、结束会话或登出：`switchTask` 已归新任务或已清空。
-      guard let self, !Task.isCancelled else { return }
-      self.switchTask = nil
+      guard let self, let session, !Task.isCancelled else { return }
+      session.switchTask = nil
       let result: SwitchResult
       if !self.isPlaying(session) || !self.scope.isActive {
         result = .discarded

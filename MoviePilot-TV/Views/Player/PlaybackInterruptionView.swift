@@ -11,19 +11,15 @@ struct PlaybackInterruptionView: View {
   /// 重试成功时 Sheet 收起要播一段动画，这期间会话里的原因已清空，保留最后一次的原因，内容不闪空。
   @State private var message = ""
   @State private var libraryURL: URL?
-  @State private var openFailed = false
-  /// 正在准备的是菜单里选的版本：转圈显示在「切换版本」上，否则显示在「重试」上。
-  @State private var switchingVersion = false
   @FocusState private var retryFocused: Bool
 
   static let width: CGFloat = 800
 
   private var session: PlaybackSession { mediaSession.session }
-  private var busy: Bool { mediaSession.state == .loadingItem }
+  private var openingLibrary: Bool { mediaSession.interruptionAction == .openLibrary }
 
   /// 笼统的「意外中断」不单独写原因，下面直接说能从哪里接着播。
   private var reason: String? {
-    if openFailed { return MediaLibraryAppLink.openFailureMessage }
     guard !message.isEmpty, message != PlaybackFailureMessage.playbackInterrupted else { return nil }
     return message
   }
@@ -36,13 +32,13 @@ struct PlaybackInterruptionView: View {
 
   /// 与播放设置里的版本菜单同一个名字（短版本带片长）。
   private var versionTitle: String {
-    let source = session.playback.versionSource
-    return MediaSession.versions(of: session.mediaSources).first { $0.id == source.id }?.displayTitle
+    let source = session.interruptedPlayback.versionSource
+    return MediaSession.versions(of: session.interruptedPlayback.versionSources).first { $0.id == source.id }?.displayTitle
       ?? PlaybackMediaSourceInfo(source: source).displayTitle
   }
 
   private var partTitle: String? {
-    guard let item = mediaSession.playbackItem, let id = item.selectedPartID,
+    guard let item = mediaSession.interruptedItem ?? mediaSession.playbackItem, let id = item.selectedPartID,
       let index = item.parts.firstIndex(where: { $0.id == id })
     else { return nil }
     return "第 \(index + 1) 段，共 \(item.parts.count) 段"
@@ -105,9 +101,6 @@ struct PlaybackInterruptionView: View {
     .onChange(of: mediaSession.interruptionMessage, initial: true) { _, new in
       if let new { message = new }
     }
-    .onChange(of: busy) { _, busy in
-      if !busy { switchingVersion = false }
-    }
     .task {
       guard let api = session.scope.apiService, session.scope.canContinue else { return }
       let result = await api.resolveMediaServerAppURL(
@@ -117,50 +110,45 @@ struct PlaybackInterruptionView: View {
     }
   }
 
-  /// 准备中不禁用按钮：tvOS 上聚焦的按钮被禁用，焦点会跳走。准备期间的点按由各操作自己忽略。
+  /// 当前操作保留焦点并显示进度，其他版本和媒体库入口可直接取代播放器的准备任务。
   private var actions: some View {
     VStack(spacing: 20) {
       SheetActionButton(
         title: "重试", systemImage: AppSymbol.retry, loadingTitle: "正在准备",
-        isLoading: busy && !switchingVersion, focus: $retryFocused
+        isLoading: mediaSession.interruptionAction == .retry, isDisabled: openingLibrary, focus: $retryFocused
       ) {
-        // 正在准备菜单选的版本时按这里不能把转圈挪过来。
-        guard !busy else { return }
-        openFailed = false
-        switchingVersion = false
         mediaSession.retryPlayback()
       }
 
       let alternatives = mediaSession.alternativeVersions
-      if !alternatives.isEmpty {
+      let pending = mediaSession.pendingVersion
+      if !alternatives.isEmpty || pending != nil {
         // 和 Sheet 里的其他选择一样用系统菜单，不再叠一层 Sheet（见 `SheetPicker`）。
         Menu {
+          if let pending {
+            Label(pending.displayTitle, systemImage: AppSymbol.time).disabled(true)
+          }
           ForEach(alternatives) { version in
             Button(version.displayTitle) {
-              guard !busy else { return }
-              openFailed = false
-              switchingVersion = true
               mediaSession.retryPlayback(versionID: version.id)
             }
           }
         } label: {
           HStack(spacing: 8) {
-            LoadingIcon(systemImage: AppSymbol.switchVersion, isLoading: busy && switchingVersion)
-            Text(busy && switchingVersion ? "正在切换" : "切换版本")
+            LoadingIcon(systemImage: AppSymbol.switchVersion, isLoading: pending != nil)
+            Text(pending.map { "正在切换到「\($0.displayTitle)」" } ?? "切换版本")
+              .lineLimit(1)
           }
           .frame(maxWidth: .infinity)
         }
+        .disabled(openingLibrary)
       }
 
       if let libraryURL {
         SheetActionButton(
-          title: "跳转媒体库", systemImage: AppSymbol.openInLibrary, loadingTitle: "", isLoading: false
+          title: "跳转媒体库", systemImage: AppSymbol.openInLibrary, loadingTitle: "正在打开", isLoading: openingLibrary
         ) {
-          guard !busy, session.scope.isActive else { return }
-          openURL(libraryURL) { accepted in
-            guard session.scope.isActive, !session.isStopped, mediaSession.state == .error else { return }
-            if accepted { mediaSession.stop() } else { openFailed = true }
-          }
+          mediaSession.openLibrary(libraryURL, using: openURL)
         }
       }
 

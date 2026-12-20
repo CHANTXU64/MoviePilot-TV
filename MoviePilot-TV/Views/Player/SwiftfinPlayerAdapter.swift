@@ -223,7 +223,16 @@ final class MediaSession {
   private var hasStarted = false
   /// 正在为换集、换版本解析新条目。
   private var isSwitchingItem = false
+
+  enum InterruptionAction: Equatable {
+    case retry
+    case version(String)
+    case openLibrary
+  }
+
+  private(set) var interruptionAction: InterruptionAction?
   private(set) var interruptionMessage: String?
+  private(set) var interruptedItem: MediaPlayerItem?
   /// 中断面板收起期间播放条目可能已经替换，显示时间沿用发生中断时的累计时间轴。
   private(set) var interruptionElapsed: Duration = .zero
   /// 起播遮挡：从起播到首帧备好整屏盖住（见 `coverUntilStartupSettles`），nil 是已揭开。只是遮挡，不影响播放。
@@ -264,7 +273,7 @@ final class MediaSession {
     playerAdapter = AetherPlayerAdapter(player: player)
     userSession = UserSession(session: session)
     session.onAutomaticItemReplaced = { [weak self] in self?.itemDidChange(keepingPlaybackStatus: true) }
-    session.onInterruption = { [weak self] message in self?.presentInterruption(message) }
+    session.onInterruption = { [weak self] event in self?.presentInterruption(event) }
     session.onNotice = { [weak self] message in
       guard let self else { return }
       self.playbackNotice = self.playbackNotice.map { $0 + "。" + message } ?? message
@@ -437,6 +446,8 @@ final class MediaSession {
   private func finish(notice: String?) {
     guard !isStopped else { return }
     isStopped = true
+    interruptionAction = nil
+    interruptedItem = nil
     nextLookupTask?.cancel()
     nextLookupTask = nil
     displayTask?.cancel()
@@ -742,10 +753,29 @@ final class MediaSession {
     currentItemEnded ? .exit(notice: message) : .stay(error: message)
   }
 
-  private func presentInterruption(_ message: String) {
+  private func restoreInterruptedItem() {
+    guard let interruptedItem, playbackItem !== interruptedItem else { return }
+    itemObservations.removeAll()
+    playbackItem = interruptedItem
+    playbackNotice = nil
+  }
+
+  private func presentInterruption(_ event: PlaybackSession.InterruptionEvent) {
     guard !isStopped else { return }
-    let local = Duration.seconds(session.interruption?.position ?? 0)
-    interruptionElapsed = timeline?.elapsed(local) ?? local
+    switch event {
+    case .interrupted(let message):
+      let local = Duration.seconds(session.interruption?.position ?? 0)
+      interruptedItem = playbackItem
+      interruptionElapsed = timeline?.elapsed(local) ?? local
+      interruptionMessage = message
+    case .restartFailed(let reason):
+      restoreInterruptedItem()
+      interruptionMessage = pendingVersion.map { version in
+        let title = version.displayTitle
+        return PlaybackFailureMessage.versionFailed(title == .emptyDash ? nil : title, reason: reason)
+      } ?? reason
+    }
+    interruptionAction = nil
     nextLookupTask?.cancel()
     nextLookupTask = nil
     displayTask?.cancel()
@@ -755,18 +785,56 @@ final class MediaSession {
     pendingPlaybackStatus = nil
     isSwitchingItem = false
     commandError = nil
-    interruptionMessage = message
+  }
+
+  /// 取流失败时服务器可能已移除所选版本，提示沿用用户在菜单里看到的名称。
+  var pendingVersion: PlaybackMediaSourceInfo? {
+    guard case .version(let id) = interruptionAction else { return nil }
+    return Self.versions(of: session.interruptedPlayback.versionSources).first { $0.id == id }
   }
 
   var alternativeVersions: [PlaybackMediaSourceInfo] {
-    let ids = Set(PlaybackSwitch.alternatives(to: session.playback).map(\.id))
-    return Self.versions(of: session.mediaSources).filter { $0.id.map(ids.contains) == true }
+    let original = session.interruptedPlayback
+    let pending: String? = if case .version(let id) = interruptionAction { id } else { nil }
+    let ids = Set(PlaybackSwitch.alternatives(to: original, excluding: pending).map(\.id))
+    return Self.versions(of: original.versionSources).filter { $0.id.map(ids.contains) == true }
+  }
+
+  /// 面板始终对应出错时的条目。若先前的选择已经交给引擎，还要恢复原条目的音轨和字幕偏移。
+  private func beginInterruptionAction(_ action: InterruptionAction) -> Bool {
+    guard !isStopped, !session.isStopped, interruptionMessage != nil, session.scope.canContinue,
+      interruptionAction != .openLibrary, interruptionAction != action else { return false }
+    if interruptionAction != nil {
+      session.cancelRestart()
+      restoreInterruptedItem()
+    }
+    guard session.interruption != nil else { return false }
+    interruptionAction = action
+    isSwitchingItem = action != .openLibrary
+    return true
   }
 
   func retryPlayback(versionID: String? = nil) {
-    guard state == .error, session.scope.canContinue else { return }
     if let versionID, !alternativeVersions.contains(where: { $0.id == versionID }) { return }
-    switchPlayback(.restart(versionID: versionID))
+    // 换版中改回原版本等同于重试，保留原文件的分段和选轨。
+    let target = versionID == session.interruptedPlayback.versionSource.id ? nil : versionID
+    guard beginInterruptionAction(target.map(InterruptionAction.version) ?? .retry) else { return }
+    switchPlayback(.restart(versionID: target))
+  }
+
+  func openLibrary(_ url: URL, using openURL: OpenURLAction) {
+    guard session.scope.apiService?.canRequestSuperUserEndpoints == true,
+      beginInterruptionAction(.openLibrary) else { return }
+    openURL(url) { [weak self] accepted in
+      guard let self, !self.isStopped, !self.session.isStopped, self.session.scope.isActive,
+        self.interruptionAction == .openLibrary else { return }
+      if accepted {
+        self.stop()
+      } else {
+        self.interruptionAction = nil
+        self.interruptionMessage = MediaLibraryAppLink.openFailureMessage
+      }
+    }
   }
 
   /// 改播另一集或另一个版本（Swiftfin 的 `playNewItem`）。取代仍在进行的播完查询。
@@ -807,7 +875,8 @@ final class MediaSession {
       }
       self.isSwitchingItem = false
       if let interruption = self.session.interruption {
-        self.presentInterruption(message ?? interruption.message)
+        let reason = message ?? interruption.message
+        self.presentInterruption(request.isRestart ? .restartFailed(reason) : .interrupted(reason))
         return
       }
       if case .part = self.pendingSeek {
@@ -855,6 +924,8 @@ final class MediaSession {
       switch event {
       case .updated where enginePlayer.hasFirstFrame, .positionConfirmed, .statusChanged(.ended):
         isSwitchingItem = false
+        interruptionAction = nil
+        interruptedItem = nil
         interruptionMessage = nil
         if case .positionConfirmed = event {
           refreshPlaybackState()

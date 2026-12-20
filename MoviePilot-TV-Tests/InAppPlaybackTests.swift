@@ -943,6 +943,16 @@ final class InAppPlaybackModelTests: XCTestCase {
       PlaybackFailureMessage.versionSwitched(to: " "), "该版本无法播放，已改播其他版本")
   }
 
+  func testVersionFailureKeepsTheReasonWithoutRepeatingTheConclusion() {
+    typealias Message = PlaybackFailureMessage
+    XCTAssertEqual(Message.versionFailed("4K", reason: Message.decodeFailed), "「4K」无法播放：解码失败")
+    XCTAssertEqual(Message.versionFailed("4K", reason: Message.encryptedSource), "「4K」无法播放：该片源受加密保护")
+    XCTAssertEqual(Message.versionFailed("4K", reason: Message.loadFailedGeneric), "「4K」无法播放：读取片源失败")
+    for reason in [Message.playbackInterrupted, Message.playbackFailedGeneric, Message.preparationFailedGeneric, " "] {
+      XCTAssertEqual(Message.versionFailed("4K", reason: reason), "「4K」无法播放")
+    }
+  }
+
   func testLocalAndRemoteFilesUseTheMediaContainerExtension() {
     func source(
       _ container: String?, video: String? = "h264", audio: [String] = ["aac"],
@@ -6353,6 +6363,10 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(store.preference(for: file), .remembered("alt"))
     XCTAssertNil(coordinator.failure)
     XCTAssertNil(screen.interruptionMessage)
+    session.handleCurrent(.failed(failure))
+    XCTAssertEqual(session.playback.versionSource.id, "alt", "已出画后中断应当重试新版本")
+    XCTAssertEqual(session.interruption?.position, 96)
+    XCTAssertEqual(screen.interruptionMessage, PlaybackFailureMessage.sourceRefused)
   }
 
   func testInterruptedPlaybackRestartsOnlyTheCurrentAdditionalPart() async throws {
@@ -6399,6 +6413,266 @@ final class PlaybackCoordinatorTests: XCTestCase {
     await coordinator.reporterForTesting.waitForQueued()
     XCTAssertFalse(requestPaths(after: 0).contains("POST /Users/u-admin/Items/e1/UserData"))
     XCTAssertTrue(requestPaths(after: 0).contains("POST /Sessions/Playing/Stopped"))
+  }
+
+  /// 中断点超过短版全长，连续改选时能区分沿用中断位置和误用短版起点。
+  private func interruptedVersionScreen(_ coordinator: PlaybackCoordinator) async throws -> (MediaSession, EngineSignalsStandIn) {
+    let session = try await startEpisodeSession(coordinator, playbackInfo: #"""
+      {"PlaySessionId":"original","MediaSources":[
+       {"Id":"main","Container":"mkv","RunTimeTicks":72000000000},
+       {"Id":"short","Container":"mkv","RunTimeTicks":2400000000},
+       {"Id":"alt","Name":"备用版","Container":"mp4","RunTimeTicks":72000000000}]}
+      """#, itemJSON: #"{"Id":"e1","Type":"Episode","SeriesId":"s1","UserData":{"PlayCount":1}}"#)
+    let (screen, engine) = partScreen(coordinator, session)
+    let player = screen.enginePlayer
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.finishReading(chapters: [])
+    engine.hasFirstFrame = true
+    try await waitUntil { screen.canSeek && player.loadReturnedAt != nil }
+    engine.activeAudioTrackIndex = 5
+    screen.playbackItem?.audioOffset = .milliseconds(250)
+    screen.playbackItem?.subtitleOffset = .milliseconds(-500)
+    player.clockDidChange(305, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+    engine.pause()
+    try await waitUntil { screen.playbackRequestStatus == .paused }
+    session.handleCurrent(.failed(.init(kind: "vodSourceFailed", message: "")))
+    XCTAssertEqual(screen.state, .error)
+    XCTAssertEqual(session.interruption?.position, 305)
+    return (screen, engine)
+  }
+
+  func testInterruptionNewVersionSupersedesDelayedPlaybackInfoAndIgnoresDuplicateChoice() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let (screen, engine) = try await interruptedVersionScreen(coordinator)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal(); gate.signal(); screen.stop() }
+    let before = PlaybackURLProtocol.stub.requests().count
+    let info = "POST /Items/e1/PlaybackInfo"
+    PlaybackURLProtocol.stub.configure { $0.playbackInfoGate = gate }
+    screen.retryPlayback()
+    let retry = try XCTUnwrap(coordinator.switchTaskForTesting)
+    try await waitUntil { self.requestPaths(after: before).filter { $0 == info }.count == 1 }
+    screen.retryPlayback()
+    screen.retryPlayback(versionID: "unknown")
+    XCTAssertFalse(retry.isCancelled)
+    screen.retryPlayback(versionID: "short")
+    XCTAssertTrue(retry.isCancelled)
+    let short = try XCTUnwrap(coordinator.switchTaskForTesting)
+    try await waitUntil { self.requestPaths(after: before).filter { $0 == info }.count == 2 }
+    XCTAssertEqual(screen.interruptionAction, .version("short"))
+    XCTAssertEqual(screen.alternativeVersions.compactMap(\.id), ["main", "alt"])
+    screen.retryPlayback(versionID: "short")
+    XCTAssertFalse(short.isCancelled)
+    PlaybackURLProtocol.stub.configure { $0.playbackInfoGate = nil }
+    screen.retryPlayback(versionID: "alt")
+    XCTAssertTrue(short.isCancelled)
+    await coordinator.switchTaskForTesting?.value
+    let player = screen.enginePlayer
+    try await engine.waitUntilEngineTakesOver(player)
+    let generation = player.generation
+    gate.signal()
+    gate.signal()
+    await retry.value
+    await short.value
+    XCTAssertEqual(player.generation, generation)
+    XCTAssertEqual(screen.session.mediaSource.id, "alt")
+    XCTAssertEqual(player.loadedStartTime, 305)
+    XCTAssertEqual(engine.requestedAutoplay, false)
+    XCTAssertEqual(screen.interruptionAction, .version("alt"))
+    XCTAssertNotNil(screen.interruptionMessage)
+    engine.becomeReadyPaused()
+    engine.hasFirstFrame = true
+    try await waitUntil { screen.interruptionMessage == nil }
+    XCTAssertNil(screen.interruptionAction)
+    XCTAssertEqual(screen.playbackRequestStatus, .paused)
+    XCTAssertEqual(self.requestPaths(after: before).filter { $0 == info }.count, 3)
+  }
+
+  func testInterruptionSwitchDuringEngineOpenKeepsOriginalPositionAndRejectsOldCallbacks() async throws {
+    let service = makeService()
+    let store = PlaybackVersionStore(profile: service.profileKey)
+    defer { store.clear() }
+    let file = ServerFileRef(server: "emby", itemID: "e1")
+    let coordinator = makeCoordinator(service)
+    let (screen, engine) = try await interruptedVersionScreen(coordinator)
+    let player = screen.enginePlayer
+    let session = screen.session
+    screen.retryPlayback()
+    await coordinator.switchTaskForTesting?.value
+    try await engine.waitUntilEngineTakesOver(player)
+    let retry = player.generation
+    screen.retryPlayback(versionID: "short")
+    XCTAssertGreaterThan(player.generation, retry, "不用等下一个版本的取流请求完成才停止旧载入")
+    await coordinator.switchTaskForTesting?.value
+    try await engine.waitUntilEngineTakesOver(player)
+    XCTAssertEqual(session.mediaSource.id, "short")
+    XCTAssertEqual(session.startSeconds, 0)
+    let short = player.generation
+    screen.retryPlayback(versionID: "alt")
+    await coordinator.switchTaskForTesting?.value
+    try await engine.waitUntilEngineTakesOver(player)
+    XCTAssertEqual(session.mediaSource.id, "alt")
+    XCTAssertEqual(player.loadedStartTime, 305)
+    XCTAssertEqual(engine.requestedAutoplay, false)
+    for old in [retry, short] {
+      session.handle(.failed(.init(kind: "sourceRefused", message: "")), generation: old)
+      session.handle(.positionConfirmed(1, isPlaying: true), generation: old)
+      screen.handlePlayerEvent(.positionConfirmed(1, isPlaying: true), generation: old)
+      screen.handlePlayerEvent(.statusChanged(.ended), generation: old)
+    }
+    XCTAssertEqual(screen.state, .loadingItem)
+    XCTAssertNotNil(screen.interruptionMessage)
+    XCTAssertEqual(store.preference(for: file), .automatic)
+    await coordinator.reporterForTesting.waitForQueued()
+    let paths = requestPaths(after: 0)
+    XCTAssertEqual(paths.filter { $0 == "POST /Sessions/Playing/Stopped" }.count, 3)
+    XCTAssertEqual(paths.filter { $0 == "POST /Users/u-admin/Items/e1/UserData" }.count, 1)
+    let saved = try lastPlaybackRequestBody(path: "/Users/u-admin/Items/e1/UserData")
+    XCTAssertEqual(saved["PlaybackPositionTicks"] as? Int, 3_050_000_000)
+    engine.becomeReadyPaused()
+    engine.hasFirstFrame = true
+    try await waitUntil { screen.canControlPlayback }
+    player.clockDidChange(305, status: .paused, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+    XCTAssertEqual(store.preference(for: file), .remembered("alt"))
+    XCTAssertNil(screen.interruptionMessage)
+    screen.stop()
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
+  private func interruptedPartLoadingAlternate(_ coordinator: PlaybackCoordinator) async throws -> MediaSession {
+    configureMultipart(firstPlayed: true, secondSeconds: 75)
+    configureAlternateParts("m1", secondPlayed: false)
+    PlaybackURLProtocol.stub.configure {
+      $0.additionalParts["\(Self.lan)|version-b"] = Self.embyEpisodes(
+        #"{"Id":"b-2","Type":"Video","RunTimeTicks":18000000000,"UserData":{"PlaybackPositionTicks":640000000}}"#)
+    }
+    let (screen, engine) = try await readyPartScreen(coordinator)
+    let session = screen.session
+    XCTAssertEqual(session.playback.stream.item.id, "cd2")
+    session.handleCurrent(.positionConfirmed(88, isPlaying: true))
+    session.handleCurrent(.failed(.init(kind: "vodSourceFailed", message: "")))
+    screen.retryPlayback(versionID: "alt")
+    await coordinator.switchTaskForTesting?.value
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    XCTAssertEqual(session.playback.stream.item.id, "b-2")
+    XCTAssertEqual(screen.enginePlayer.loadedStartTime, 64)
+    XCTAssertEqual(screen.interruptedItem?.selectedPartID, "cd2")
+    XCTAssertEqual(screen.alternativeVersions.compactMap(\.id), ["main"])
+    return screen
+  }
+
+  func testInterruptionVersionFailureBeforeFirstFrameKeepsOriginalPartAndRetryTarget() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let screen = try await interruptedPartLoadingAlternate(coordinator)
+    let session = screen.session
+    let panel = PlaybackInterruptionView(mediaSession: screen)
+    let hint = panel.resumeHint
+    let original = try XCTUnwrap(screen.interruptedItem)
+    let failedLoad = screen.enginePlayer.generation
+    session.handleCurrent(.failed(.init(kind: "dolbyVisionRequiresHardware", message: "engine detail")))
+    XCTAssertEqual(screen.state, .error)
+    XCTAssertNil(screen.interruptionAction)
+    XCTAssertNil(coordinator.switchTaskForTesting, "换版失败留在面板等待选择")
+    XCTAssertEqual(screen.interruptionMessage, "「中字」无法播放：该片源为杜比视界格式，这台设备无法硬件解码")
+    XCTAssertEqual(session.playback.versionSource.id, "main")
+    XCTAssertEqual(session.playback.stream.item.id, "cd2")
+    XCTAssertTrue(screen.playbackItem === original)
+    XCTAssertEqual(screen.alternativeVersions.compactMap(\.id), ["alt"])
+    XCTAssertEqual(session.interruption?.position, 88)
+    XCTAssertEqual(panel.resumeHint, hint)
+    screen.retryPlayback()
+    await coordinator.switchTaskForTesting?.value
+    screen.handlePlayerEvent(.positionConfirmed(65, isPlaying: true), generation: failedLoad)
+    XCTAssertEqual(screen.interruptionAction, .retry)
+    XCTAssertEqual(session.playback.stream.item.id, "cd2")
+    XCTAssertEqual(screen.enginePlayer.loadedStartTime, 88)
+    screen.stop()
+    await coordinator.reporterForTesting.waitForQueued()
+    let paths = requestPaths(after: 0)
+    XCTAssertEqual(paths.filter { $0 == "POST /Sessions/Playing/Stopped" }.count, 3)
+    XCTAssertFalse(paths.contains("POST /Users/u-admin/Items/b-2/UserData"))
+    XCTAssertEqual(paths.filter { $0 == "POST /Users/u-admin/Items/cd2/UserData" }.count, 1)
+  }
+
+  func testInterruptionSelectingOriginalDuringVersionLoadRestoresInterruptedPart() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let screen = try await interruptedPartLoadingAlternate(coordinator)
+    let session = screen.session
+    let elapsed = screen.interruptionElapsed
+    screen.retryPlayback(versionID: "main")
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(screen.interruptionAction, .retry)
+    XCTAssertEqual(session.playback.stream.item.id, "cd2")
+    XCTAssertEqual(screen.enginePlayer.loadedStartTime, 88)
+    XCTAssertEqual(screen.interruptionElapsed, elapsed)
+    screen.stop()
+    await coordinator.reporterForTesting.waitForQueued()
+    let paths = requestPaths(after: 0)
+    XCTAssertFalse(paths.contains("POST /Users/u-admin/Items/b-2/UserData"))
+    XCTAssertEqual(paths.filter { $0 == "POST /Users/u-admin/Items/cd2/UserData" }.count, 1)
+  }
+
+  func testInterruptionFailedReplacementCanRetryOriginalWithTrackSettings() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let (screen, engine) = try await interruptedVersionScreen(coordinator)
+    let player = screen.enginePlayer
+    screen.retryPlayback(versionID: "short")
+    await coordinator.switchTaskForTesting?.value
+    try await engine.waitUntilEngineTakesOver(player)
+    PlaybackURLProtocol.stub.configure { $0.playbackInfo = #"{"MediaSources":[{"Id":"main","Container":"mkv"}]}"# }
+    screen.retryPlayback(versionID: "alt")
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(screen.state, .error)
+    XCTAssertEqual(screen.interruptionMessage, "「备用版」无法播放：所选版本已不可用，请重新选择版本")
+    XCTAssertEqual(screen.session.mediaSource.id, "main")
+    XCTAssertEqual(screen.session.interruption?.position, 305)
+    XCTAssertEqual(screen.interruptionElapsed, .seconds(305))
+    XCTAssertNil(screen.interruptionAction)
+    screen.retryPlayback()
+    await coordinator.switchTaskForTesting?.value
+    try await engine.waitUntilEngineTakesOver(player)
+    XCTAssertEqual(player.loadedStartTime, 305)
+    XCTAssertEqual(player.loadedPreferences?.audioSourceStreamIndex, 5)
+    XCTAssertEqual(screen.playbackItem?.audioOffset, .milliseconds(250))
+    XCTAssertEqual(screen.playbackItem?.subtitleOffset, .milliseconds(-500))
+    XCTAssertEqual(engine.requestedAutoplay, false)
+    screen.stop()
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
+  func testInterruptionOpenLibraryCancelsRequestAndEngineAndAllowsRetryAfterRejection() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let (screen, engine) = try await interruptedVersionScreen(coordinator)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal(); screen.stop() }
+    let library = try XCTUnwrap(URL(string: "emby://items?serverId=srv&itemId=e1"))
+    let before = PlaybackURLProtocol.stub.requests().count
+    PlaybackURLProtocol.stub.configure { $0.playbackInfoGate = gate }
+    screen.retryPlayback()
+    let retry = try XCTUnwrap(coordinator.switchTaskForTesting)
+    try await waitUntil { self.requestPaths(after: before).contains("POST /Items/e1/PlaybackInfo") }
+    var opened: [URL] = []
+    screen.openLibrary(library, using: OpenURLAction { url in opened.append(url); return .discarded })
+    try await waitUntil { screen.interruptionMessage == MediaLibraryAppLink.openFailureMessage }
+    XCTAssertTrue(retry.isCancelled)
+    gate.signal()
+    await retry.value
+    XCTAssertEqual(screen.state, .error)
+    XCTAssertEqual(screen.session.interruption?.position, 305)
+    PlaybackURLProtocol.stub.configure { $0.playbackInfoGate = nil }
+    screen.retryPlayback(versionID: "short")
+    await coordinator.switchTaskForTesting?.value
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    let generation = screen.enginePlayer.generation
+    screen.openLibrary(library, using: OpenURLAction { url in opened.append(url); return .handled })
+    try await waitUntil { screen.isStopped }
+    XCTAssertEqual(opened, [library, library])
+    XCTAssertGreaterThan(screen.enginePlayer.generation, generation)
+    XCTAssertNil(coordinator.session)
+    await coordinator.reporterForTesting.waitForQueued()
+    let paths = requestPaths(after: 0)
+    XCTAssertEqual(paths.filter { $0 == "POST /Sessions/Playing/Stopped" }.count, 2)
+    XCTAssertEqual(paths.filter { $0 == "POST /Users/u-admin/Items/e1/UserData" }.count, 1)
   }
 
   func testInterruptedPlaybackExitCancelsPendingRestart() async throws {

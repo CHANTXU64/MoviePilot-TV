@@ -179,6 +179,7 @@ nonisolated enum PlaybackFailureMessage {
   static let playbackInterrupted = "播放意外中断，无法继续播放该影片"
   static let playerInitializationFailed = "播放器初始化失败，请稍后重试"
   static let playbackFailedGeneric = "播放器出错，无法播放该影片"
+  static let preparationFailedGeneric = "播放失败"
 
   /// 首帧前改播了另一个版本。
   static func versionSwitched(to name: String?) -> String {
@@ -187,11 +188,21 @@ nonisolated enum PlaybackFailureMessage {
       ?? "该版本无法播放，已改播其他版本"
   }
 
+  static func versionFailed(_ name: String?, reason: String? = nil) -> String {
+    let display = name?.nilIfBlank ?? "所选版本"
+    let title = "「\(display)」无法播放"
+    guard let reason = reason?.nilIfBlank,
+      reason != preparationFailedGeneric, reason != playbackFailedGeneric, reason != playbackInterrupted
+    else { return title }
+    // 片源错误单独显示时带有结论，接在版本名称后只需保留原因。
+    let suffix = ["，无法播放", "，无法播放该片源", "，无法播放该影片"].first { reason.hasSuffix($0) }
+    return "\(title)：\(reason.dropLast(suffix?.count ?? 0))"
+  }
+
   /// 播放中手动换版的新版本首帧前失败，切回了刚才在播的版本。
   static func versionSwitchedBack(from failed: String?, to origin: String?) -> String {
-    let failedName = failed?.nilIfBlank ?? "所选版本"
     let originName = origin?.nilIfBlank ?? "原版本"
-    return "「\(failedName)」无法播放，已切回「\(originName)」"
+    return "\(versionFailed(failed))，已切回「\(originName)」"
   }
 
   /// 全部可播版本都失败时的提示和跳转入口。只有一个版本时直接用失败原因；
