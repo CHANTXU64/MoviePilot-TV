@@ -639,6 +639,17 @@ final class MediaSession {
     return scheduleSeek(.local(target, discChapterID: discChapterID))
   }
 
+  /// 从整片开头播放只需要首段编号，不依赖其余各段的片长。
+  func playFromBeginning() {
+    guard canSeek else { return }
+    if session.playback.isAdditionalPart, !session.isPlayingSecondaryTitle, let first = session.item.parts.first {
+      scheduleSeek(.part(id: first.id, local: .zero, elapsed: .zero))
+    } else {
+      seek(to: .zero)
+    }
+    setPlaybackRequestStatus(status: .playing)
+  }
+
   /// 拖动、连按和长按共用这一处时间换算。扫过其他段时只预览位置，确认后才发起切流。
   @discardableResult
   func seekOnTimeline(to position: Duration, using timeline: PlaybackTimeline?, preview: Bool = false) -> Bool {

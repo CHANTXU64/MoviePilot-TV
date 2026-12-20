@@ -115,8 +115,10 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     { [client] itemID, index, tag in client.chapterImageURL(itemID: itemID, index: index, tag: tag) }
   }
 
-  private func playbackInfo(for item: ServerMediaItem) async throws -> EmbyPlaybackInfo {
-    let info = try await perform(.readPlaybackInfo) { try await client.playbackInfo(itemID: item.id, userID: userID) }
+  private func playbackInfo(for item: ServerMediaItem, isPlayback: Bool = true) async throws -> EmbyPlaybackInfo {
+    let info = try await perform(.readPlaybackInfo) {
+      try await client.playbackInfo(itemID: item.id, userID: userID, isPlayback: isPlayback)
+    }
     if let code = info.errorCode, !code.isEmpty, info.mediaSources.isEmpty {
       throw PlaybackError.server("媒体服务器“\(serverName)”拒绝播放：\(code)")
     }
@@ -133,8 +135,8 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     }
   }
 
-  func playbackVersions(for item: ServerMediaItem) async throws -> PlaybackVersions {
-    let info = try await playbackInfo(for: item)
+  func playbackVersions(for item: ServerMediaItem, isPlayback: Bool) async throws -> PlaybackVersions {
+    let info = try await playbackInfo(for: item, isPlayback: isPlayback)
     let sources = sources(in: info, for: item)
     return PlaybackVersions(sources: sources) { version in
       let selection = try selectVersion(version, in: info)

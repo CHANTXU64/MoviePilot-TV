@@ -206,7 +206,9 @@ struct PreparedPlayback {
     let unprobedDisc = stream.source.isOpticalDisc && (stream.source.runtimeSeconds ?? 0) <= 0
     // 剧集列表可能不带版本。起播时已有完整的可播版本，按和详情页相同的规则判断条目时长是不是花絮的
     // （`PlaybackVersionPolicy.itemRuntimeUse`）；所选版本有片长时用不到这个回退值。
-    if unprobedDisc {
+    let otherVersion = stream.item.hasMultipleParts && (stream.source.itemID.map { $0 != stream.item.id }
+      ?? (stream.sources.count > 1))
+    if unprobedDisc || otherVersion {
       fallbackDuration = nil
     } else if let duration = stream.item.runtimeSeconds,
       PlaybackVersionPolicy.itemRuntimeUse(
@@ -219,6 +221,10 @@ struct PreparedPlayback {
     }
     self.episode = original?.episode ?? episode
     self.moviePilot = original?.moviePilot ?? moviePilot
+    // 选集时读到的列表可以沿用，首段时长以起播选中的片源为准。切段时保留此前实测的时长。
+    if original == nil, !item.parts.isEmpty {
+      item.parts[0].runtimeSeconds = durationSeconds(playerSeconds: nil)
+    }
   }
 
   /// 首选路由的地址；按非地址方式读取时为 nil。播放流程读载荷，测试用它核对起播地址。
@@ -693,7 +699,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     if let context { return await seriesProgress(context) }
     return await withLocatedLibraryItem(target) { server, connection, found, read -> EpisodeResolver.SeriesProgress? in
       guard found.kind == .series else { return nil }
-      let episodes = try await read.includingParts(connection.episodes(seriesID: found.id), on: connection)
+      let episodes = try await read.includingParts(
+        connection.episodes(seriesID: found.id), on: connection, workTMDBID: found.externalIDs["tmdb"].flatMap(Int.init))
       return EpisodeResolver.seriesProgress(server: server, episodes: episodes, connection: connection)
     }
   }

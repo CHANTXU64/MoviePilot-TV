@@ -26,20 +26,23 @@ enum PlaybackPreparation {
     if requested.kind == .series, target.requiresFile {
       throw PlaybackError.notFound
     }
-    let item = try await scope.run { try await playableItem(requested, on: connection, read: read) }
-    async let lookup = details(
-      for: item, on: connection, media: media, scope: scope, target: target, server: server, prewarm: prewarm)
-    let versions = try await connection.playbackVersions(for: item)
-    let details = await lookup
-    try scope.check()
-    let type = item.kind == .movie ? "电影" : "电视剧"
+    let type = requested.kind == .movie ? "电影" : "电视剧"
     let known = media?.type == type ? MediaIdentifier.validNumericIdentifier(media?.tmdb_id) : nil
     let seriesID = requested.kind == .series ? requested.externalIDs["tmdb"].flatMap(Int.init) : nil
+    let knownWork = known ?? MediaIdentifier.validNumericIdentifier(seriesID)
+    let item = try await scope.run {
+      try await playableItem(requested, on: connection, read: read, workTMDBID: knownWork)
+    }
+    async let lookup = details(
+      for: item, on: connection, media: media, scope: scope, target: target, server: server, prewarm: prewarm)
+    let versions = try await connection.playbackVersions(for: item, isPlayback: true)
+    let details = await lookup
+    try scope.check()
     let workTMDBID: Int?
     if case .seriesFile(_, _, let tmdbID, _, _) = target {
       workTMDBID = tmdbID
     } else {
-      workTMDBID = known ?? MediaIdentifier.validNumericIdentifier(seriesID) ?? details.resolution?.workTMDBID
+      workTMDBID = knownWork ?? details.resolution?.workTMDBID
     }
     let episode = details.resolution?.episode
     let stream = try await selectStream(
@@ -121,8 +124,10 @@ enum PlaybackPreparation {
     preferredSourceID: String? = nil, episode: QueuedEpisode? = nil
   ) async throws -> PreparedPlayback {
     let scope = read.scope
-    let item = try await scope.run { try await playableItem(requested, on: connection, read: read) }
-    let versions = try await connection.playbackVersions(for: item)
+    let item = try await scope.run {
+      try await playableItem(requested, on: connection, read: read, workTMDBID: episode?.context.tmdbID)
+    }
+    let versions = try await connection.playbackVersions(for: item, isPlayback: true)
     let stream = try await selectStream(
       from: versions, item: item, server: connection.serverName, scope: scope,
       workTMDBID: episode?.context.tmdbID, preferredSourceID: preferredSourceID)
@@ -133,7 +138,7 @@ enum PlaybackPreparation {
   }
 
   /// 整剧已解析到实际单集，多个媒体库副本也已选定本次要试的条目。
-  private static func selectStream(
+  static func selectStream(
     from versions: PlaybackVersions, item: ServerMediaItem, server: String, scope: PlaybackScope,
     workTMDBID: Int?, preferredSourceID: String? = nil
   ) async throws -> PreparedStream {
@@ -148,14 +153,15 @@ enum PlaybackPreparation {
 
   /// 电影、单集直接播；整部剧接着看到的那一集播（不带集列表上下文，没有上一集、下一集）。
   static func playableItem(
-    _ requested: ServerMediaItem, on connection: any MediaServerConnection, read: PlaybackProgressRead
+    _ requested: ServerMediaItem, on connection: any MediaServerConnection, read: PlaybackProgressRead, workTMDBID: Int?
   ) async throws -> ServerMediaItem {
     switch requested.kind {
     case .movie, .episode:
       return requested
     case .series:
       // 接着服务器上的观看记录播（见 `PlaybackEpisodeProgress.upNext`）；没看过或已看完时从第一集。
-      let episodes = try await read.includingParts(connection.episodes(seriesID: requested.id), on: connection)
+      let episodes = try await read.includingParts(
+        connection.episodes(seriesID: requested.id), on: connection, workTMDBID: workTMDBID)
       guard let first = PlaybackEpisodeProgress.upNext(in: episodes)?.episode ?? PlaybackEpisodeOrder.firstEpisode(in: episodes)
       else { throw PlaybackError.noEpisodes }
       return first

@@ -213,7 +213,7 @@ final class PlaybackSession: Identifiable {
       let read = reporter.progressRead
       partLoad = Task { [weak self] in
         let resolved = try? await read.includingParts(
-          original.item, on: original.connection, versionItemID: original.versionSource.itemID)
+          original.item, on: original.connection, first: original.firstPart)
         guard let self, !Task.isCancelled else { return }
         self.partLoad = nil
         guard let resolved, self.scope.canContinue else { return }
@@ -229,7 +229,7 @@ final class PlaybackSession: Identifiable {
   private func publishParts(to receive: ([PlaybackPart]) -> Void) {
     receive(item.parts)
     if case .unavailable = item.partList, !isPlayingExtra {
-      onNotice?("暂时无法获取分段信息，已从第一段播放")
+      onNotice?("暂时无法获取分段信息，本次仅播放第一段")
     }
   }
 

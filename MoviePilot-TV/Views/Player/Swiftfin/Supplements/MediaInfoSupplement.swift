@@ -102,8 +102,7 @@ extension MediaInfoSupplement: @MainActor VideoPlayerSupplement {
 
         private var fromBeginningButton: some View {
             Button {
-                mediaSession.seekOnTimeline(to: .zero, using: mediaSession.timeline)
-                mediaSession.setPlaybackRequestStatus(status: .playing)
+                mediaSession.playFromBeginning()
                 viewState.selectedSupplementID = nil
             } label: {
                 Label(L10n.fromBeginning, systemImage: AppSymbol.play)

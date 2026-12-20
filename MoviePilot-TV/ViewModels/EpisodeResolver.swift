@@ -156,7 +156,8 @@ final class EpisodeResolver {
           var series = try await self.readSeries(
             context, on: connection, policy: catalog.itemIDPolicy(on: server.name, origin: context.origin))
           guard !series.copies.isEmpty else { return nil }
-          series.episodes = try await progressRead.includingParts(series.episodes, on: connection, forceRefresh: forceRefresh)
+          series.episodes = try await progressRead.includingParts(
+            series.episodes, on: connection, workTMDBID: context.tmdbID, forceRefresh: forceRefresh)
           let progress = Self.seriesProgress(server: server, episodes: series.episodes, connection: connection)
           return SeriesSnapshot(server: server, series: series, progress: progress)
         }
@@ -239,7 +240,7 @@ final class EpisodeResolver {
           let items = indices.compactMap { files[$0]?.item }
           let resolved = try await self.serverPool.recovering {
             try await self.serverPool.withConnection(to: server) {
-              try await progressRead.includingParts(items, on: $0, forceRefresh: forceRefresh)
+              try await progressRead.includingParts(items, on: $0, workTMDBID: context.tmdbID, forceRefresh: forceRefresh)
             }
           }
           if case .success(let parts) = resolved {

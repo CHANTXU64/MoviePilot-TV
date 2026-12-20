@@ -15955,7 +15955,7 @@ extension PlaybackCoordinatorTests {
       return []
     }
     func episodes(seriesID: String) async throws -> [ServerMediaItem] { [] }
-    func playbackVersions(for item: ServerMediaItem) async throws -> PlaybackVersions {
+    func playbackVersions(for item: ServerMediaItem, isPlayback: Bool) async throws -> PlaybackVersions {
       throw PlaybackError.noPlayableServer
     }
     func report(
@@ -17505,6 +17505,144 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(panel.resumeHint, "可以从 3:05 继续播放")
   }
 
+  func testMultipartStartUsesSourceDurationEvenWithOnlyOneVersion() async throws {
+    for (item, source) in [(7200, 9000), (9000, 7200)] {
+      PlaybackURLProtocol.stub.reset()
+      configureMultipart()
+      PlaybackURLProtocol.stub.configure {
+        $0.items["\(Self.lan)|m1"] = """
+          {"Id":"m1","Type":"Movie","PartCount":2,"RunTimeTicks":\(item * 10000000),
+           "UserData":{"Played":false,"PlaybackPositionTicks":66000000000}}
+          """
+        $0.playbackInfoByItem["\(Self.lan)|m1"] = """
+          {"MediaSources":[{"Id":"main","ItemId":"m1","Container":"mkv","RunTimeTicks":\(source * 10000000)}]}
+          """
+      }
+      let coordinator = makeCoordinator(makeService())
+      let watch = await coordinator.movieWatchState(for: multipartMovie)
+      let expected = source == 9000 ? 6600.0 : 7200.0
+      XCTAssertEqual(watch?.watchedSeconds, expected)
+      await run(coordinator, multipartMovie)
+      let session = try XCTUnwrap(coordinator.session)
+      let (screen, _) = partScreen(coordinator, session)
+      await session.partLoad?.value
+      XCTAssertEqual(session.playback.stream.item.id, source == 9000 ? "m1" : "cd2")
+      XCTAssertEqual(session.startSeconds, source == 9000 ? 6600 : 0)
+      XCTAssertEqual(session.item.parts.first?.runtimeSeconds, Double(source))
+      screen.stop()
+      await coordinator.reporterForTesting.waitForQueued()
+    }
+  }
+
+  private func configureAlternateParts(_ id: String, secondPlayed: Bool, knownRuntime: Bool = true) {
+    PlaybackURLProtocol.stub.configure {
+      let duration = knownRuntime ? #","RunTimeTicks":90000000000"# : ""
+      $0.playbackInfoByItem["\(Self.lan)|\(id)"] = """
+        {"MediaSources":[{"Id":"main","ItemId":"\(id)","Container":"mkv","RunTimeTicks":72000000000},
+          {"Id":"alt","ItemId":"version-b","Name":"第1集 - 中字","Container":"mkv"\(duration)}]}
+        """
+      $0.additionalParts["\(Self.lan)|version-b"] = Self.embyEpisodes(
+        #"{"Id":"b-2","Type":"Video","RunTimeTicks":18000000000,"UserData":{"Played":\#(secondPlayed)}}"#)
+      $0.playbackInfoByItem["\(Self.lan)|b-2"] =
+        #"{"MediaSources":[{"Id":"b-p2","Container":"mkv","RunTimeTicks":18000000000}]}"#
+    }
+  }
+
+  func testMultipartRememberedVersionNeverBorrowsShorterFirstPartDuration() async throws {
+    for known in [true, false] {
+      PlaybackURLProtocol.stub.reset()
+      configureMultipart()
+      PlaybackURLProtocol.stub.configure {
+        $0.items["\(Self.lan)|m1"] = #"""
+          {"Id":"m1","Type":"Movie","PartCount":2,"RunTimeTicks":72000000000,
+           "UserData":{"Played":false,"PlaybackPositionTicks":66000000000}}
+          """#
+      }
+      configureAlternateParts("m1", secondPlayed: false, knownRuntime: known)
+      let service = makeService()
+      let store = PlaybackVersionStore(profile: service.profileKey)
+      defer { store.clear() }
+      store.remember("alt", for: .init(server: "emby", itemID: "m1"))
+      let coordinator = makeCoordinator(service)
+      let watch = await coordinator.movieWatchState(for: multipartMovie)
+      XCTAssertEqual(watch?.watchedSeconds, 6600)
+      XCTAssertEqual(watch?.duration, known ? 10800 : nil)
+      await run(coordinator, multipartMovie)
+      let session = try XCTUnwrap(coordinator.session)
+      let (screen, _) = partScreen(coordinator, session)
+      await session.partLoad?.value
+      XCTAssertEqual(session.playback.stream.source.id, "alt")
+      XCTAssertEqual(session.startSeconds, 6600)
+      XCTAssertEqual(session.item.parts.map(\.id), ["version-b", "b-2"])
+      XCTAssertEqual(session.item.parts.first?.runtimeSeconds, known ? 9000 : nil)
+      screen.stop()
+      await coordinator.reporterForTesting.waitForQueued()
+    }
+  }
+
+  func testMultipartMovieDetailFollowsRememberedVersionAndSelectionChanges() async throws {
+    configureMultipart(firstPlayed: true)
+    configureAlternateParts("m1", secondPlayed: true)
+    let service = makeService()
+    let store = PlaybackVersionStore(profile: service.profileKey)
+    defer { store.clear() }
+    let file = ServerFileRef(server: "emby", itemID: "m1")
+    store.remember("alt", for: file)
+    let coordinator = makeCoordinator(service)
+    let watched = await coordinator.movieWatchState(for: multipartMovie)
+    XCTAssertEqual(watched?.completed, true)
+    XCTAssertEqual(watched?.resumes, false)
+    store.remember("main", for: file)
+    let unfinished = await coordinator.movieWatchState(for: multipartMovie)
+    XCTAssertEqual(unfinished?.completed, false)
+    XCTAssertEqual(unfinished?.resumes, true)
+    XCTAssertEqual(partRequests.map(\.url.path), ["/Videos/version-b/AdditionalParts", "/Videos/m1/AdditionalParts"])
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/PlaybackInfo") }
+      .allSatisfy { $0.url.query?.contains("IsPlayback=false") == true })
+  }
+
+  func testMultipartSeriesAndEpisodeCardsUseSelectedVersionsPartsBeforeChoosingNextEpisode() async throws {
+    configureMultipart(episode: true, firstPlayed: true)
+    configureAlternateParts("e-s2e3", secondPlayed: true)
+    PlaybackURLProtocol.stub.configure { $0.items["\(Self.lan)|s1"] = Self.series() }
+    let service = makeService()
+    let store = PlaybackVersionStore(profile: service.profileKey)
+    defer { store.clear() }
+    store.remember("alt", for: .init(server: "emby", itemID: "e-s2e3"))
+    let coordinator = makeCoordinator(service)
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "s1")
+    let series = await coordinator.seriesContinuation(context())
+    let row = await coordinator.episodePlaybackLookup(for: try groupSeason1(), context: context())
+    let progress = await coordinator.seriesProgress(for: target)
+    XCTAssertEqual(series?.progress.upNext?.episode.id, "e-next")
+    XCTAssertEqual(progress?.upNext?.episode.id, "e-next")
+    XCTAssertNil(row?.watchProgress[0])
+    XCTAssertEqual(row?.serverRuntimeSeconds[0], 10800)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/e-next/PlaybackInfo") })
+    await run(coordinator, target)
+    XCTAssertEqual(coordinator.session?.item.id, "e-next")
+    XCTAssertEqual(partRequests.map(\.url.path), ["/Videos/version-b/AdditionalParts"])
+    coordinator.endCurrentSession()
+  }
+
+  func testFromBeginningSwitchesToFirstPartEvenWithoutTimeline() async throws {
+    configureMultipart(firstPlayed: true, secondSeconds: 75)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|m1"] = #"{"Id":"m1","Type":"Movie","PartCount":2,"UserData":{"Played":true}}"#
+    }
+    let coordinator = makeCoordinator(makeService())
+    let (screen, engine) = try await readyPartScreen(coordinator)
+    defer { screen.stop() }
+    XCTAssertEqual(screen.session.playback.stream.item.id, "cd2")
+    XCTAssertNil(screen.timeline)
+    engine.pause()
+    try await waitUntil { screen.playbackRequestStatus == .paused }
+    screen.playFromBeginning()
+    try await waitUntil { screen.session.playback.stream.item.id == "m1" }
+    XCTAssertEqual(screen.session.startSeconds, 0)
+    XCTAssertEqual(screen.playbackRequestStatus, .playing)
+  }
+
   func testMultipartDetailResumesSecondWithoutStartingFirst() async throws {
     configureMultipart(firstPlayed: true, secondPlayed: true, secondSeconds: 60)
     let coordinator = makeCoordinator(makeService())
@@ -17705,7 +17843,7 @@ extension PlaybackCoordinatorTests {
     try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
     XCTAssertEqual(engine.requestedAutoplay, false)
     XCTAssertEqual(screen.playbackRequestStatus, .paused)
-    XCTAssertEqual(screen.consumePlaybackNotice(), "所选版本无法播放，已改播「备用」。暂时无法获取分段信息，已从第一段播放")
+    XCTAssertEqual(screen.consumePlaybackNotice(), "所选版本无法播放，已改播「备用」。暂时无法获取分段信息，本次仅播放第一段")
     XCTAssertNil(screen.consumePlaybackNotice())
     screen.stop()
     await coordinator.reporterForTesting.waitForQueued()
@@ -18049,6 +18187,7 @@ extension PlaybackCoordinatorTests {
     }
     PlaybackURLProtocol.stub.configure { scenario in
       scenario.partsGate = gate
+      scenario.playbackInfo = Self.playbackInfo(container: "mkv")
       for item in items {
         scenario.additionalParts["\(Self.lan)|\(item.id)"] = Self.embyEpisodes(#"{"Id":"\#(item.id)-2","Type":"Video"}"#)
       }
@@ -18073,6 +18212,7 @@ extension PlaybackCoordinatorTests {
     }
     PlaybackURLProtocol.stub.configure { scenario in
       scenario.partsGate = gate
+      scenario.playbackInfo = Self.playbackInfo(container: "mkv")
       for item in items {
         scenario.additionalParts["\(Self.lan)|\(item.id)"] = Self.embyEpisodes(#"{"Id":"\#(item.id)-2","Type":"Video"}"#)
       }
@@ -18253,7 +18393,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(session.playback.stream.item.id, "e-s2e3")
     XCTAssertEqual(session.startSeconds, 0)
     XCTAssertNil(screen.playbackItem?.selectedPartID)
-    XCTAssertEqual(screen.consumePlaybackNotice(), "暂时无法获取分段信息，已从第一段播放")
+    XCTAssertEqual(screen.consumePlaybackNotice(), "暂时无法获取分段信息，本次仅播放第一段")
     XCTAssertNil(screen.consumePlaybackNotice())
     session.handleCurrent(.positionConfirmed(119, isPlaying: true))
     engine.publishTransport(.ended)
@@ -18279,7 +18419,7 @@ extension PlaybackCoordinatorTests {
     let coordinator = makeCoordinator(makeService())
     let (screen, _) = try await readyPartScreen(coordinator)
     XCTAssertEqual(screen.session.startSeconds, 74)
-    XCTAssertEqual(screen.consumePlaybackNotice(), "暂时无法获取分段信息，已从第一段播放")
+    XCTAssertEqual(screen.consumePlaybackNotice(), "暂时无法获取分段信息，本次仅播放第一段")
     XCTAssertNil(screen.consumePlaybackNotice())
     XCTAssertEqual(partRequests.count, 1)
     screen.stop()

@@ -268,13 +268,13 @@ struct EmbyClient {
 
   /// 声明任何视频都可以直接播放（播放器直连原文件），并关闭重新封装和转码，
   /// Emby 不会为此启动转码任务。
-  func playbackInfo(itemID: String, userID: String) async throws -> EmbyPlaybackInfo {
+  func playbackInfo(itemID: String, userID: String, isPlayback: Bool = true) async throws -> EmbyPlaybackInfo {
     let bitrate = "200000000"
     let target = try url(
       ["Items", itemID, "PlaybackInfo"],
       query: [
         "UserId": userID,
-        "IsPlayback": "true",
+        "IsPlayback": isPlayback ? "true" : "false",
         "AutoOpenLiveStream": "false",
         "MaxStreamingBitrate": bitrate,
         "EnableDirectPlay": "true",
