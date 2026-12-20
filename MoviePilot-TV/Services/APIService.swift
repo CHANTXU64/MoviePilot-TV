@@ -4584,7 +4584,7 @@ extension APIService {
 
   func resumeAccountWork() {
     guard isValid, token != nil else { return }
-    accountData.flushSkippedPlaybackVersionsIfAllowed()
+    accountData.flushSkippedPlaybackChoicesIfAllowed()
     // 旧设备级字幕样式只在归属核实后允许迁入；主动读一次设置，已经打开的设置页才拿得到变更通知。
     _ = TrackMemoryStore(accountData: accountData).settings
     authRecovery.schedule()

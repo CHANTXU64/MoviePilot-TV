@@ -58,6 +58,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
   let id: String
   let name: String?
   let type: String?
+  let partCount: Int?
   let runTimeTicks: Int64?
   /// 正片时长。明确属于花絮的条目时长不能用来计算续播点，即使正片尚未探测。
   private let playbackRuntimeTicks: Int64?
@@ -93,6 +94,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     case type = "Type"
     case runTimeTicks = "RunTimeTicks"
     case mediaSources = "MediaSources"
+    case partCount = "PartCount"
     case userData = "UserData"
     case indexNumber = "IndexNumber"
     case indexNumberEnd = "IndexNumberEnd"
@@ -116,6 +118,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     id = try container.decode(String.self, forKey: .id)
     name = try? container.decodeIfPresent(String.self, forKey: .name)
     type = try? container.decodeIfPresent(String.self, forKey: .type)
+    partCount = try? container.decodeIfPresent(Int.self, forKey: .partCount)
     runTimeTicks = try? container.decodeIfPresent(Int64.self, forKey: .runTimeTicks)
     if let ticks = runTimeTicks, ticks > 0,
       let sources = try? LossyDecodable<EmbyMediaSource>.decodeArray(in: container, forKey: .mediaSources) {
@@ -174,7 +177,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     case nil: kind = defaultKind
     default: kind = .other
     }
-    return ServerMediaItem(
+    var item = ServerMediaItem(
       id: id,
       kind: kind,
       name: name,
@@ -196,6 +199,8 @@ nonisolated struct EmbyItem: Decodable, Sendable {
       officialRating: officialRating,
       posterURL: posterURL(kind: kind, image: image),
       thumbnailURL: thumbnailURL(kind: kind, image: image))
+    item.partCount = partCount
+    return item
   }
 
   /// 竖版海报：单集用所属剧的主图，其他用自己的主图。
@@ -421,7 +426,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
   }
 
   /// 版本备注与容器、文件名分开处理。Emby 自动拼出的刮削编号和格式后缀不当作备注。
-  private var versionName: String? {
+  private var versionLabel: String? {
     let raw = trimmedNonEmpty([name])
     let parts = raw?.components(separatedBy: " - ") ?? []
     let lastPart = trimmedNonEmpty([parts.last])
@@ -445,30 +450,18 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     let label = isGeneratedID ? nil : stripped
     // 单段里带「(年份)」通常是 Emby 未裁掉的完整片名（如「电影 (2025)/ISO」），不当作版本备注。
     let isFullTitle = parts.count == 1 && label?.range(of: #"\(\d{4}\)$"#, options: .regularExpression) != nil
-    if isISO {
-      if let label, !isFullTitle {
-        return "\(label) · 原盘 ISO"
-      }
-      return "原盘 ISO"
-    }
-    if isBluRayFolder {
-      if let label, !isFullTitle {
-        return "\(label) · 蓝光"
-      }
-    } else if let label {
-      return label
-    }
+    return isFullTitle && (isISO || isBluRayFolder) ? nil : label
+  }
 
-    let video = mediaStreams.first { $0.streamType == "video" }
-    let resolution: String? = switch video?.width ?? 0 {
-    case 3800...: "4K"
-    case 1900...: "1080p"
-    case 1280...: "720p"
-    default: nil
-    }
-    let hdr: String? = switch video?.knownVideoRange {
-    case "dolbyvision": "杜比视界"
-    case "none", nil: nil
+  private func versionName(label: String?, video: EmbyMediaStream?) -> String? {
+    if isISO { return label.map { "\($0) · 原盘 ISO" } ?? "原盘 ISO" }
+    let isBluRayFolder = container?.lowercased() == "bluray"
+    if let label { return isBluRayFolder ? "\(label) · 蓝光" : label }
+
+    let resolution = PlaybackVersionPolicy.Resolution(width: video?.width)?.menuLabel
+    let hdr: String? = switch video?.dynamicRange {
+    case .dolbyVision: "杜比视界"
+    case .sdr, nil: nil
     default: "HDR"
     }
     let format = isBluRayFolder ? "蓝光" : container.map { EmbyDirectPlay.fileExtension(for: $0).uppercased() }
@@ -477,7 +470,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
 
   /// 转成与服务器无关的片源：能否直连在这里按 Emby 的数据算好。
   /// `chapterImage` 按条目 ID、章节序号和版本标签给出章节截图地址；不传时章节不带截图。
-  /// 片源没给 `ItemId` 时截图挂在 `fallbackItemID` 上：只有一个版本时它就是正在播的条目。
+  /// 缺少 `ItemId` 时，只有单版本响应能用主条目的编号读取分段和章节截图。
   /// 外挂字幕的最终准入由调用方给的 `playableExternalSubtitlePositions` 决定：解析交付地址需要服务器地址和密钥，
   /// 只有连接层知道。不传时按静态格式判断（测试和预览用）。
   func serverSource(
@@ -489,19 +482,24 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     case .success: unsupported = nil
     case .failure(let reason): unsupported = reason
     }
+    let video = mediaStreams.first { $0.streamType == "video" }
+    let label = versionLabel
+    let ownerID = trimmedNonEmpty([itemID, fallbackItemID])
     return ServerMediaSource(
-      id: id, name: versionName, container: container, unsupportedReason: unsupported,
+      id: id, itemID: ownerID, name: versionName(label: label, video: video),
+      container: container, unsupportedReason: unsupported,
       isRemote: isRemote,
       supportsDirectPlay: supportsDirectPlay,
       runtimeSeconds: runTimeTicks.map(EmbyTicks.seconds),
-      chapters: serverChapters(itemID: trimmedNonEmpty([itemID, fallbackItemID]), image: chapterImage),
+      chapters: serverChapters(itemID: ownerID, image: chapterImage),
       markers: markers,
       streams: mediaStreams.map {
         ServerStream(index: $0.index, type: $0.streamType, isExternal: $0.isExternal == true)
       },
       tracks: tracks(playableExternalSubtitlePositions: playableExternalSubtitlePositions),
       defaultAudioStreamIndex: defaultAudioStreamIndex,
-      defaultSubtitleStreamIndex: defaultSubtitleStreamIndex, versionHint: versionHint)
+      defaultSubtitleStreamIndex: defaultSubtitleStreamIndex, versionHint: versionHint,
+      versionLabel: label, videoWidth: video?.width, dynamicRange: video?.dynamicRange)
   }
 
   /// 片头、片尾标记：`IntroStart` 与它后面最近的 `IntroEnd` 配成片头区间，只有起点时终点为空；
@@ -619,12 +617,16 @@ extension EmbyMediaStream {
     return value.isEmpty ? nil : value
   }
 
-  /// 只有识别到的类型才能用来判断原盘是否保留画面动态范围。
-  nonisolated var knownVideoRange: String? {
-    guard let type = extendedVideoType?.lowercased() else { return nil }
-    switch type {
-    case "none", "hdr", "hdr10", "hdr10plus", "hyperloggamma", "dolbyvision": return type
-    default: return nil
+  /// 菜单、原盘优先和整剧偏好共用同一份识别结果，未探测的画面不能当作 SDR。
+  nonisolated var dynamicRange: PlaybackVersionPolicy.DynamicRange? {
+    switch extendedVideoType?.lowercased() {
+    case "none": .sdr
+    case "hdr": .hdr
+    case "hdr10": .hdr10
+    case "hdr10plus": .hdr10Plus
+    case "hyperloggamma": .hlg
+    case "dolbyvision": .dolbyVision
+    default: nil
     }
   }
 
@@ -679,6 +681,8 @@ nonisolated struct EmbyChapter: Decodable, Sendable, Equatable {
 
 nonisolated struct EmbyPlaybackInfo: Decodable, Sendable {
   let mediaSources: [EmbyMediaSource]
+  /// 解码时丢弃损坏的版本后，剩下一项也不能认定它属于主条目。
+  let hasSingleSource: Bool
   let playSessionID: String?
   let errorCode: String?
 
@@ -693,6 +697,7 @@ nonisolated struct EmbyPlaybackInfo: Decodable, Sendable {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     playSessionID = try? container.decodeIfPresent(String.self, forKey: .playSessionID)
     errorCode = try? container.decodeIfPresent(String.self, forKey: .errorCode)
+    hasSingleSource = (try? container.nestedUnkeyedContainer(forKey: .mediaSources).count) == 1
     do {
       mediaSources = try LossyDecodable<EmbyMediaSource>.decodeArray(in: container, forKey: .mediaSources)
     } catch where errorCode?.isEmpty == false {
@@ -876,8 +881,10 @@ nonisolated enum EmbyDirectPlay {
   }
 
   /// 自动播放跳过已确认的附加内容，再在同一剪辑内优先硬解。手动指定的版本直接走 evaluate。
-  static func select(from sources: [EmbyMediaSource], rememberedSourceID: String? = nil) -> Result<Selection, Unsupported> {
-    choose(from: sources, rememberedSourceID: rememberedSourceID).map { chosen in
+  static func select(
+    from sources: [EmbyMediaSource], rememberedSourceID: String? = nil, excluding: Set<String> = []
+  ) -> Result<Selection, Unsupported> {
+    choose(from: sources, rememberedSourceID: rememberedSourceID, excluding: excluding).map { chosen in
       if chosen.replacedForHardware {
         Logger.info("[Playback] 默认版本需要软件解码，改播同一剪辑的硬件解码版本 \(chosen.selection.source.id)")
       }
@@ -887,10 +894,11 @@ nonisolated enum EmbyDirectPlay {
 
   /// 纯选版决策（不记日志），供 `select(from:)` 和条目解码时的 `mainRuntime` 共用。
   private static func choose(
-    from sources: [EmbyMediaSource], rememberedSourceID: String? = nil
+    from sources: [EmbyMediaSource], rememberedSourceID: String? = nil, excluding: Set<String> = []
   ) -> Result<(selection: Selection, replacedForHardware: Bool), Unsupported> {
     var firstReason: Unsupported?
     var playable: [Selection] = []
+    // 已尝试的正片仍是判定短盘的片长参照，确定角色后再移出候选。
     for source in sources {
       switch evaluate(source) {
       case .success(let selection): playable.append(selection)
@@ -901,7 +909,7 @@ nonisolated enum EmbyDirectPlay {
     let roles = PlaybackVersionPolicy.roles(
       playable.map { ($0.source.runTimeTicks.map(EmbyTicks.seconds), $0.source.versionHint) })
     typealias Version = (selection: Selection, role: PlaybackVersionPolicy.Role)
-    let candidates: [Version] = zip(playable, roles).filter { $0.1 != .extra }
+    let candidates: [Version] = zip(playable, roles).filter { $0.1 != .extra && !excluding.contains($0.0.source.id) }
     guard !candidates.isEmpty else { return .failure(.noSource) }
     // 用户上次确认播出的版本优先于本地、原盘和硬解排序。消失、重号或改成花絮时照常自动选版。
     if let id = rememberedSourceID, sources.filter({ $0.id == id }).count == 1,
@@ -926,7 +934,12 @@ nonisolated enum EmbyDirectPlay {
     let images = pool.filter { $0.selection.source.isISO }
     guard let first = ordinary.first else {
       // 全是原盘时也先选非短版本。若本地池只有短盘，仍按服务器顺序保留可播版本。
-      guard let fallback = images.first(where: { $0.role == .regular }) ?? images.first else { return .failure(.noSource) }
+      guard
+        let fallback =
+          images.first(where: { $0.role == .regular && $0.selection.source.versionHint != .extra })
+          ?? images.first(where: { $0.role == .regular })
+          ?? images.first
+      else { return .failure(.noSource) }
       return .success((fallback.selection, false))
     }
     let replacement = videoDecode(of: first.selection.source) == .software ? ordinary.dropFirst().first {
@@ -939,14 +952,16 @@ nonisolated enum EmbyDirectPlay {
     // 仅当双方在分辨率或 HDR 上都明确已知、且原盘确认降画质或丢 HDR 时才退回普通版本。
     // Emby 默认不对 ISO 探测流信息，缺宽度或 HDR 类型不阻挡优先原盘。
     if let image = images.first(where: { candidate in
-      guard candidate.role == .regular else { return false }
+      // 标记为花絮的原盘不参与 D6 的原盘优先，但仍留在版本菜单里可手选。未探测片长时角色一律是
+      // `regular`，只能在这里按明确标记排除，不能靠角色。副盘（DISC2 等）不受影响。
+      guard candidate.role == .regular, candidate.selection.source.versionHint != .extra else { return false }
       let imageVideo = videoStream(of: candidate.selection.source)
       let chosenSource = chosen.selection.source
       let chosenVideo = videoStream(of: chosenSource)
       let knownLowerResolution = (imageVideo?.width ?? 0) > 0 && (chosenVideo?.width ?? 0) > 0
         && hasLowerResolution(candidate.selection.source, than: chosenSource)
       let knownLostHDR: Bool
-      if let imageRange = imageVideo?.knownVideoRange, let chosenRange = chosenVideo?.knownVideoRange {
+      if let imageRange = imageVideo?.dynamicRange, let chosenRange = chosenVideo?.dynamicRange {
         knownLostHDR = !preservesDiscHDR(imageRange, over: chosenRange)
       } else {
         knownLostHDR = false
@@ -1014,11 +1029,13 @@ nonisolated enum EmbyDirectPlay {
 
   /// 原盘优先对比普通版本时的动态范围判断：普通版是 SDR 时不限；同类型直接通过；
   /// 双层杜比视界或 HDR10+ 原盘相对普通 HDR10 / HDR、以及明确 HDR10 原盘相对泛 HDR 不视为丢 HDR，其余不同类型按降级处理。
-  private static func preservesDiscHDR(_ candidateRange: String, over chosenRange: String) -> Bool {
-    if chosenRange == "none" || candidateRange == chosenRange { return true }
-    if candidateRange == "hdr10", chosenRange == "hdr" { return true }
-    if (candidateRange == "dolbyvision" || candidateRange == "hdr10plus"),
-      chosenRange == "hdr10" || chosenRange == "hdr"
+  private static func preservesDiscHDR(
+    _ candidateRange: PlaybackVersionPolicy.DynamicRange, over chosenRange: PlaybackVersionPolicy.DynamicRange
+  ) -> Bool {
+    if chosenRange == .sdr || candidateRange == chosenRange { return true }
+    if candidateRange == .hdr10, chosenRange == .hdr { return true }
+    if (candidateRange == .dolbyVision || candidateRange == .hdr10Plus),
+      chosenRange == .hdr10 || chosenRange == .hdr
     {
       return true
     }

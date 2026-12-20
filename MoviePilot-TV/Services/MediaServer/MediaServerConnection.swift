@@ -8,6 +8,8 @@ protocol MediaServerConnection: Sendable {
   var cacheIdentity: UUID { get }
   /// MoviePilot 里这台服务器的配置名称
   var serverName: String { get }
+  /// 已连接实例自己的服务器编号，用于核对 MoviePilot 返回的媒体库跳转目标。
+  var serverID: String? { get }
   /// 建立连接时已知的能力，给协调器、详情页和首页判断这条连接能做什么。
   var capabilities: ConnectionCapabilities { get }
   /// 服务器地址和服务器上的用户：上报队列用它们区分条目。
@@ -16,6 +18,8 @@ protocol MediaServerConnection: Sendable {
 
   /// 条目不在这台服务器上时返回 nil。
   func item(id: String, timeout: TimeInterval?) async throws -> ServerMediaItem?
+  /// 该版本除第一段外的分段，按播放顺序返回。
+  func additionalParts(itemID: String) async throws -> [PlaybackPart]
   /// 一次读多个条目，不在这台服务器上的不返回。
   func items(ids: [String]) async throws -> [ServerMediaItem]
   /// 按外部编号搜索的候选条目，调用方须再用 `LibraryItemExpectation.accepts` 核对。没有能搜的编号时返回空。
@@ -24,8 +28,12 @@ protocol MediaServerConnection: Sendable {
   func items(matching expected: LibraryItemExpectation, includingMediaSources: Bool) async throws -> [ServerMediaItem]
   /// 剧集的全部集（服务器顺序，带外部编号），不含缺失的集。
   func episodes(seriesID: String) async throws -> [ServerMediaItem]
-  /// 一次读取最新版本列表，依次考虑本次指定、历史选择和自动选版。
-  func prepareStream(for item: ServerMediaItem, version: PlaybackVersionPolicy.Preference) async throws -> PreparedStream
+  /// 分卷观看记录只需预览选版（isPlayback 为 false），真正起播时重新获取本次播放会话。
+  func playbackVersions(for item: ServerMediaItem, isPlayback: Bool) async throws -> PlaybackVersions
+  /// 首帧前失败后按自动选版顺序准备下一个可播正片版本；没有剩余版本时返回 nil。
+  func prepareFallbackStream(
+    for item: ServerMediaItem, excluding: Set<String>
+  ) async throws -> PreparedStream?
   /// 播放状态上报，让服务器后台显示“正在播放”。
   func report(
     _ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool,
@@ -46,7 +54,8 @@ protocol MediaServerConnection: Sendable {
 struct PlaybackEnd: Sendable {
   let stream: PreparedStream
   let positionSeconds: Double
-  let progress: WatchProgress
+  /// 首帧前失败的版本只上报停止，没有可写回的观看进度。
+  let progress: WatchProgress?
   let tracks: PlaybackTrackIndices
 }
 
@@ -83,11 +92,31 @@ nonisolated struct StreamCapabilities: OptionSet, Equatable, Sendable {
   static let all: StreamCapabilities = [.reportsSession, .writesProgress]
 }
 
+/// 只属于一次起播的版本列表。具体连接保留生成播放载荷所需的响应，不把服务器字段带进选版策略。
+struct PlaybackVersions: Sendable {
+  let sources: [ServerMediaSource]
+  let select: @MainActor @Sendable (PlaybackVersionPolicy.Preference) async throws -> PreparedStream
+}
+
 extension MediaServerConnection {
+  var serverID: String? { nil }
+
+  func prepareStream(for item: ServerMediaItem, version: PlaybackVersionPolicy.Preference) async throws -> PreparedStream {
+    let versions = try await playbackVersions(for: item, isPlayback: true)
+    return try await versions.select(version)
+  }
+
+  func additionalParts(itemID: String) async throws -> [PlaybackPart] { [] }
+
   /// 不需要版本列表时的简写：起播、查找条目只读编号和展示信息。
   func items(matching expected: LibraryItemExpectation) async throws -> [ServerMediaItem] {
     try await items(matching: expected, includingMediaSources: false)
   }
+
+  /// 暂不支持自动换版的连接返回 nil，按失败流程处理。
+  func prepareFallbackStream(
+    for item: ServerMediaItem, excluding: Set<String>
+  ) async throws -> PreparedStream? { nil }
 }
 
 /// 能管理媒体库的服务器连接：列媒体库、读媒体库配置、叫服务器刷新。播放本身不依赖这些能力，

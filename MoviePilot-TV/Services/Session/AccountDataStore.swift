@@ -199,12 +199,12 @@ final class AccountDataScope {
     let credentials: [EpisodeTrialCredential]
   }
 
-  private struct SkippedPlaybackVersion: Hashable {
-    let file: ServerFileRef
-    let sourceID: String
+  private enum SkippedPlaybackChoice: Hashable {
+    case version(ServerFileRef, String)
+    case audio(TrackMemoryStore.SavedAudio)
   }
 
-  private enum SkippedVersionFlushTarget {
+  private enum FlushTarget {
     /// 首次未核实态无原归属可比对，仅在当前实例内存生效，避免首次核实为其他 owner 后误删共享偏好。
     case memoryOnly
     /// 待核对态记录上次确认的归属，核实为同一账号后自动补写磁盘。
@@ -214,8 +214,8 @@ final class AccountDataScope {
   private weak var apiService: APIService?
   let store: AccountDataStore
   private let preferenceChangeSubject = PassthroughSubject<AccountPreferenceID, Never>()
-  /// 待核对或首次未核实期间不改写磁盘上的选版记忆，仅在本实例内存里跳过首帧前确认不可播的坏版本。
-  private var skippedPlaybackVersions: [SkippedPlaybackVersion: SkippedVersionFlushTarget] = [:]
+  /// 维护写入不允许时，整个账号实例都跳过已确认失败的选择，包括重开播放器后。
+  private var skippedPlaybackChoices: [SkippedPlaybackChoice: FlushTarget] = [:]
 
   /// 按偏好键发布的变更流。供消费方按需订阅，避免无关偏好触发整屏刷新。
   var preferenceChanges: AnyPublisher<AccountPreferenceID, Never> {
@@ -400,43 +400,63 @@ final class AccountDataScope {
   }
 
   func isPlaybackVersionSkipped(_ sourceID: String, for file: ServerFileRef) -> Bool {
-    guard validService != nil else { return false }
-    return skippedPlaybackVersions[SkippedPlaybackVersion(file: file, sourceID: sourceID)] != nil
+    validService != nil && skippedPlaybackChoices[.version(file, sourceID)] != nil
   }
 
-  @discardableResult
-  func skipPlaybackVersion(_ sourceID: String, for file: ServerFileRef) -> Bool {
+  func isAudioSkipped(_ audio: TrackMemoryStore.SavedAudio) -> Bool {
+    validService != nil && skippedPlaybackChoices[.audio(audio)] != nil
+  }
+
+  private func skip(_ choice: SkippedPlaybackChoice) -> Bool {
     guard let service = validService, service.profileKey != nil else { return false }
-    let key = SkippedPlaybackVersion(file: file, sourceID: sourceID)
-    if skippedPlaybackVersions[key] == nil {
-      skippedPlaybackVersions[key] =
-        service.session.account.map(SkippedVersionFlushTarget.verifiedAccount) ?? .memoryOnly
+    if skippedPlaybackChoices[choice] == nil {
+      skippedPlaybackChoices[choice] = service.session.account.map(FlushTarget.verifiedAccount) ?? .memoryOnly
     }
     return true
   }
 
+  func skipPlaybackVersion(_ sourceID: String, for file: ServerFileRef) -> Bool {
+    skip(.version(file, sourceID))
+  }
+
+  func skipAudio(_ audio: TrackMemoryStore.SavedAudio) -> Bool {
+    skip(.audio(audio))
+  }
+
+  /// 只有原音轨随作品合并时才迁移淘汰决定。保留作出决定时的账号归属。
+  func moveSkippedAudio(from old: TrackMemoryStore.SavedAudio, to new: TrackMemoryStore.SavedAudio?) {
+    guard let target = skippedPlaybackChoices.removeValue(forKey: .audio(old)), let new else { return }
+    skippedPlaybackChoices[.audio(new)] = target
+  }
+
   func clearSkippedPlaybackVersions(for file: ServerFileRef? = nil) {
-    if let file {
-      skippedPlaybackVersions = skippedPlaybackVersions.filter { $0.key.file != file }
-    } else {
-      skippedPlaybackVersions.removeAll()
+    skippedPlaybackChoices = skippedPlaybackChoices.filter { choice, _ in
+      guard case .version(let saved, _) = choice else { return true }
+      return file != nil && saved != file
     }
   }
 
-  /// 归属核实后把待核对期间仅在内存跳过的坏选版同步落盘，避免冷重启后再试一次同一坏源；
-  /// 首次未核实期间记下的跳过项没有可比对的原归属，仅保留在内存而不自动改写磁盘。
-  func flushSkippedPlaybackVersionsIfAllowed() {
-    guard !skippedPlaybackVersions.isEmpty else { return }
-    let versionStore = PlaybackVersionStore(accountData: self)
-    for (skipped, target) in Array(skippedPlaybackVersions) {
+  func clearSkippedAudio(for keys: Set<TrackMemoryStore.Key>? = nil) {
+    skippedPlaybackChoices = skippedPlaybackChoices.filter { choice, _ in
+      guard case .audio(let saved) = choice else { return true }
+      return keys.map { !$0.contains(saved.key) } ?? false
+    }
+  }
+
+  /// 只补写归属相同、用户尚未改选的记录。首次未核实时没有原归属，保持内存跳过。
+  func flushSkippedPlaybackChoicesIfAllowed() {
+    for (choice, target) in Array(skippedPlaybackChoices) {
       guard let service = validService, service.session.canMaintainAccount else { return }
-      guard case .verifiedAccount(let expectedAccount) = target,
-        service.session.account == expectedAccount
-      else { continue }
-      guard skippedPlaybackVersions[skipped] != nil else { continue }
-      if versionStore.forget(skipped.sourceID, for: skipped.file) {
-        skippedPlaybackVersions.removeValue(forKey: skipped)
+      guard case .verifiedAccount(let expected) = target, service.session.account == expected,
+        skippedPlaybackChoices[choice] != nil else { continue }
+      let done: Bool
+      switch choice {
+      case .version(let file, let id):
+        done = PlaybackVersionStore(accountData: self).forget(id, for: file)
+      case .audio(let audio):
+        done = TrackMemoryStore(accountData: self).removeIfUnchanged(audio)
       }
+      if done { skippedPlaybackChoices.removeValue(forKey: choice) }
     }
   }
 

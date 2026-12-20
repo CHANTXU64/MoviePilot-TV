@@ -206,6 +206,18 @@ struct EmbyClient {
     }
   }
 
+  /// 分段列表必须完整，跳过无法解码的项会改变后续段的位置。
+  func additionalParts(itemID: String, userID: String) async throws -> [EmbyItem] {
+    let data = try await send(
+      url(["Videos", itemID, "AdditionalParts"], query: ["UserId": userID]), timeout: Self.quickTimeout)
+    return try await Self.decode(AdditionalParts.self, from: data).items
+  }
+
+  nonisolated private struct AdditionalParts: Decodable, Sendable {
+    let items: [EmbyItem]
+    enum CodingKeys: String, CodingKey { case items = "Items" }
+  }
+
   /// 一次读多个条目（首页「最近添加」看哪些刮到了外部编号）。不在这台服务器上的不返回。
   func items(ids: [String], userID: String, timeout: TimeInterval? = nil) async throws -> [EmbyItem] {
     let data = try await send(
@@ -223,8 +235,8 @@ struct EmbyClient {
     withAnyProviderID keys: [String], type: String?, userID: String, includingMediaSources: Bool = false,
     timeout: TimeInterval? = nil
   ) async throws -> [EmbyItem] {
-    let fields =
-      includingMediaSources ? "ProviderIds,Overview,PremiereDate,MediaSources" : "ProviderIds,Overview,PremiereDate"
+    // 列表只返回显式请求的分卷数量，单条目查询则默认带上。
+    let fields = "ProviderIds,Overview,PremiereDate,PartCount" + (includingMediaSources ? ",MediaSources" : "")
     let data = try await send(
       url(
         ["Users", userID, "Items"],
@@ -249,20 +261,20 @@ struct EmbyClient {
         ["Shows", seriesID, "Episodes"],
         query: [
           "UserId": userID, "IsMissing": "false",
-          "Fields": "ProviderIds,Path,PremiereDate,Overview,UserDataLastPlayedDate",
+          "Fields": "ProviderIds,Path,PremiereDate,Overview,UserDataLastPlayedDate,PartCount",
         ]))
     return try await Self.decode(EmbyItemsPage.self, from: data).items
   }
 
   /// 声明任何视频都可以直接播放（播放器直连原文件），并关闭重新封装和转码，
   /// Emby 不会为此启动转码任务。
-  func playbackInfo(itemID: String, userID: String) async throws -> EmbyPlaybackInfo {
+  func playbackInfo(itemID: String, userID: String, isPlayback: Bool = true) async throws -> EmbyPlaybackInfo {
     let bitrate = "200000000"
     let target = try url(
       ["Items", itemID, "PlaybackInfo"],
       query: [
         "UserId": userID,
-        "IsPlayback": "true",
+        "IsPlayback": isPlayback ? "true" : "false",
         "AutoOpenLiveStream": "false",
         "MaxStreamingBitrate": bitrate,
         "EnableDirectPlay": "true",

@@ -1,5 +1,24 @@
 import Foundation
 
+/// 条目能否在 tvOS 打开媒体服务器 App 的结论。详情页「跳转媒体库」和播放失败弹窗共用这一份判断。
+nonisolated enum MediaServerAppLinkResult: Equatable {
+  /// 能定位到条目的深链。
+  case ready(URL)
+  /// 当前账号不是管理员，读不到媒体服务器配置。
+  case unavailable
+  /// 条目所在服务器的类型不支持跳转（或类型认不出）。
+  case unsupportedServer
+  /// 能打开 App，但给不出定位到条目的深链（如裸 `plex://`）。
+  case noItemLink
+  /// 读取服务器配置或播放地址失败，没有得出结论。
+  case failed
+
+  var url: URL? {
+    if case .ready(let url) = self { return url }
+    return nil
+  }
+}
+
 /// 媒体服务器相关的 MoviePilot 接口：服务器配置、最新入库、继续观看、入库查询和跳转播放地址。
 /// 接口方法只描述业务操作和认证方式；凭据选择、跳转、重登和重发由请求通道统一处理。
 extension APIService {
@@ -89,5 +108,36 @@ extension APIService {
     guard let encoded = encodeMediaIDPathSegment(itemID), !encoded.isEmpty else { throw APIError.invalidURL }
     let data = try await bearerRequest(endpoint: "/mediaserver/play/\(encoded)")
     return try await decodeOrUnwrap(MediaServerPlayLink.self, from: data)
+  }
+
+  /// 条目在 tvOS 上能否打开媒体服务器 App，以及要打开的深链。详情页「跳转媒体库」按钮和播放失败弹窗都走这里：
+  /// 管理员、服务器类型支持、`/mediaserver/play` 给出能定位条目的深链，三者同时成立才算能跳。
+  func resolveMediaServerAppURL(
+    serverName: String?, itemID: String, serverID: String? = nil
+  ) async -> MediaServerAppLinkResult {
+    guard canRequestSuperUserEndpoints else { return .unavailable }
+    do {
+      let servers = try await fetchCachedMediaServers()
+      guard let serverType = MediaLibraryAppLink.serverType(named: serverName, in: servers),
+        MediaLibraryAppLink.isSupported(serverType: serverType)
+      else { return .unsupportedServer }
+      if serverID != nil, serverType != .emby { return .noItemLink }
+      // MP 逐台查找同号条目。只有一台启用时详情页可以沿用配置归属，多台时须有实际连接的编号。
+      if serverType == .emby, serverID == nil, servers.filter(\.isEnabled).count > 1 { return .noItemLink }
+      guard let url = try await fetchMediaServerPlayLink(itemID: itemID).appURL(serverType: serverType)
+      else { return .noItemLink }
+      // 核对最终传给 App 的目标，包含从网页链接的片段补出的编号。
+      if serverType == .emby {
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+        guard query?.first(where: { $0.name == "itemId" })?.value == itemID else { return .noItemLink }
+        if let serverID, query?.first(where: { $0.name == "serverId" })?.value != serverID { return .noItemLink }
+      }
+      return .ready(url)
+    } catch is CancellationError {
+      return .unavailable
+    } catch {
+      Logger.warning("读取媒体服务器播放地址失败: \(error.localizedDescription)")
+      return .failed
+    }
   }
 }

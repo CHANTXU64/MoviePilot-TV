@@ -162,7 +162,14 @@ extension SystemSessionBehaviorTests {
     let file = ServerFileRef(server: "emby", itemID: "e1")
     let versionsA = PlaybackVersionStore(profile: service.profileKey)
     defer { versionsA.clear() }
-    versionsA.remember("iso", for: file)
+    let next = ServerFileRef(server: file.server, itemID: "e2")
+    let series = try XCTUnwrap(TrackMemoryStore.Identity(
+      item: .init(id: file.itemID, kind: .episode, seriesID: "s1"), server: file.server, workTMDBID: 1))
+    let sources = [
+      ServerMediaSource(id: "iso", container: "iso", versionLabel: "原版"),
+      ServerMediaSource(id: "mkv", container: "mkv", versionLabel: "中字"),
+    ]
+    versionsA.remember("iso", for: file, series: series, in: sources)
     let pendingClear = service.sessionSnapshot()
 
     login(2)
@@ -178,9 +185,11 @@ extension SystemSessionBehaviorTests {
     let versionsB = PlaybackVersionStore(profile: service.profileKey)
     defer { versionsB.clear() }
     XCTAssertEqual(versionsB.preference(for: file), .automatic)
-    versionsB.remember("mkv", for: file)
+    XCTAssertEqual(versionsB.preference(for: next, series: series, in: sources), .automatic)
+    versionsB.remember("mkv", for: file, series: series, in: sources)
     viewModel.clearPlaybackMemory(.versions, for: pendingClear)
     XCTAssertEqual(versionsB.preference(for: file), .remembered("mkv"))
+    XCTAssertEqual(versionsB.preference(for: next, series: series, in: sources), .remembered("mkv"))
     viewModel.clearPlaybackMemory(.tracks, for: pendingClear)
     XCTAssertEqual(b.memory(for: key).subtitle, .off)
     login(1)
@@ -191,10 +200,13 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(a.memory(for: key), TrackMemory())
     viewModel.clearPlaybackMemory(.versions, for: pendingClear)
     XCTAssertEqual(versionsA.preference(for: file), .remembered("iso"))
+    XCTAssertEqual(versionsA.preference(for: next, series: series, in: sources), .remembered("iso"))
     a.remember(.subtitle(nil), for: key)
     viewModel.clearPlaybackMemory(.versions, for: service.sessionSnapshot())
     XCTAssertEqual(versionsA.preference(for: file), .automatic)
+    XCTAssertEqual(versionsA.preference(for: next, series: series, in: sources), .automatic)
     XCTAssertEqual(versionsB.preference(for: file), .remembered("mkv"))
+    XCTAssertEqual(versionsB.preference(for: next, series: series, in: sources), .remembered("mkv"))
     XCTAssertEqual(a.memory(for: key).subtitle, .off)
     XCTAssertEqual(b.memory(for: key).subtitle, .off)
     XCTAssertEqual(a.settings.mode, .forcedOnly)

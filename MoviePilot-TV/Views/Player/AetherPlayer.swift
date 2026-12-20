@@ -205,6 +205,8 @@ final class AetherPlayer {
     case failed(PlaybackFailure)
     /// 包含引擎接到的系统拖动和应用内跳转。
     case seekStarted
+    /// 暂停时落点之后不一定马上有时钟采样。只供故障恢复，不计入连续观看时间。
+    case seekLanded(Double)
     /// 已出画面且未处于跳转中的位置。同步交给进度上报，退出时可以读到最后一次采样。
     case positionConfirmed(Double, isPlaying: Bool)
   }
@@ -382,11 +384,51 @@ final class AetherPlayer {
     var sawLoading = false
   }
 
+  private typealias SubtitleChoice = TrackSelectionPolicy.SubtitleDecision
+
+  /// 引擎重建时会清空激活轨号，用户的选择和上次确认的轨道跟随播放条目保留。
   private enum SubtitleIntent {
     case automatic(excluding: Set<Int>)
-    case manual(id: Int, restore: Int?, mode: TrackSettings.Mode, filter: Bool)
-    case restoring
-    case settled
+    case manual(id: Int, restore: SubtitleChoice)
+    case restoring(SubtitleChoice)
+    case settled(SubtitleChoice)
+
+    var confirmed: SubtitleChoice? {
+      switch self {
+      case .automatic: nil
+      case .manual(_, let previous), .restoring(let previous), .settled(let previous): previous
+      }
+    }
+  }
+
+  /// 同一文件重载时，字幕要等轨道表重新就绪再应用。中途再次换轨沿用同一份选择。
+  private struct ReloadState {
+    let subtitle: SubtitleIntent
+    let disabledSubtitleID: Int?
+    let subtitleDelay: Double
+  }
+
+  /// 用户重试同一个文件时保留的选择。播放地址、请求头、字幕地址一律从新载荷取。
+  struct RestartSettings {
+    fileprivate let audio: Int32?
+    fileprivate let audioDelay: Double
+    fileprivate let subtitle: TrackSelectionPolicy.SubtitleDecision?
+    fileprivate let disabledSubtitleID: Int?
+    fileprivate let externalIDs: [Int: Int]
+    fileprivate let subtitleDelay: Double
+    fileprivate let style: SubtitleStylePreference
+    fileprivate let discTitle: DiscTitle?
+  }
+
+  var restartSettings: RestartSettings {
+    let choice = (active.reloadState?.subtitle ?? active.subtitleIntent).confirmed
+    return RestartSettings(
+      audio: active.lastAudio ?? active.selection.forcedAudioStreamIndex,
+      audioDelay: active.audioDelay, subtitle: choice, disabledSubtitleID: disabledSubtitleTrackID,
+      externalIDs: PlaybackTrackIndexMap.externalSubtitleIDs(
+        active.payload?.externalSubtitles ?? [], source: active.selection.source),
+      subtitleDelay: active.reloadState?.subtitleDelay ?? subtitles.delay,
+      style: subtitleStyle, discTitle: active.payload?.discTitle)
   }
 
   /// 只属于一次 TV 载入的状态。`load` 整份换新，换光盘标题时只沿用 `load` 里列出的几项；换条目交接和停止换成空的。
@@ -398,6 +440,8 @@ final class AetherPlayer {
     /// 交给引擎的内容，可能含密钥，不得写入日志。
     var payload: PlaybackPayload?
     var startTime: Double?
+    /// 同片重载延续最近的播放意图，载入中、跳转和出错都不改变它。
+    var autoplay = true
     var preferences: LoadPreferences?
     var selection = TrackSelectionPolicy()
     /// 已交给引擎。引擎载入开头会先停掉上一条目；在那之前引擎还停在上一条目上，它发来的都不属于这次载入（见 `receive`）。
@@ -413,10 +457,15 @@ final class AetherPlayer {
 
     var trackMap = PlaybackTrackIndexMap()
     var pendingAudio: PendingAudio?
+    var lastAudio: Int32?
+    var failedAudioTrackIDs: Set<Int> = []
+    /// 连续换轨只比较最初失败的语言和最终确认的语言。
+    var previousAudioLanguage: String?
     var didConfirmInitialTracks = false
     var subtitleIntent: SubtitleIntent = .automatic(excluding: [])
     var subtitleLoadID: UUID?
-    var lastConfirmedSubtitleTrackID: Int?
+    /// 当前文件重载后，待轨道表就绪才可应用的字幕选择和偏移。
+    var reloadState: ReloadState?
 
     /// 引擎的会话已就绪（`AetherEngine.isSessionReady`）。引擎每次载入先置 false，就绪后再置 true。
     var isSessionReady = false
@@ -441,6 +490,7 @@ final class AetherPlayer {
   private struct LoadPresentation {
     var subtitleMode: TrackSettings.Mode = .off
     var selectedSubtitleTrackID: Int?
+    var disabledSubtitleTrackID: Int?
     var loadingSubtitleTrackID: Int?
     var subtitleSelectionFailure: UUID?
     var hasDroppedAudio = false
@@ -451,14 +501,18 @@ final class AetherPlayer {
 
   @ObservationIgnored private var active = ActiveLoad(generation: 0)
   private var presentation = LoadPresentation()
-
   var hasDroppedAudio: Bool { presentation.hasDroppedAudio }
   /// 正在显示的字幕轨；字幕关闭时为 nil。
   var selectedSubtitleTrackID: Int? { presentation.selectedSubtitleTrackID }
+  /// 关闭字幕时保留的轨道。与正在显示的轨道一起随载荷重映射或清除。
+  var disabledSubtitleTrackID: Int? {
+    get { presentation.disabledSubtitleTrackID }
+    set { presentation.disabledSubtitleTrackID = newValue }
+  }
   var loadingSubtitleTrackID: Int? { presentation.loadingSubtitleTrackID }
   var subtitleSelectionFailure: UUID? { presentation.subtitleSelectionFailure }
   var subtitleMode: TrackSettings.Mode { presentation.subtitleMode }
-  var lastConfirmedSubtitleTrackID: Int? { active.lastConfirmedSubtitleTrackID }
+  var lastConfirmedSubtitleTrackID: Int? { active.subtitleIntent.confirmed?.id }
   var loadReturnedAt: ContinuousClock.Instant? { active.returnedAt }
   var firstFrameAt: ContinuousClock.Instant? { active.firstFrameAt }
 
@@ -501,14 +555,22 @@ final class AetherPlayer {
 
   /// 测试用：替换引擎的「正在缓冲」标志。真实播放时保持 nil，始终读引擎。
   @ObservationIgnored var isBufferingForTesting: Bool?
+  /// 分段测试由替身打开流，避免真实引擎访问测试地址。其余测试仍可只替换状态发布值。
+  @ObservationIgnored private var openStreamForTesting: ((LoadOptions) async throws -> Void)?
+  @ObservationIgnored private var isSeekableForTesting: Bool?
 
   convenience init() {
     self.init(signals: nil)
   }
 
   /// 测试用：状态、会话就绪、片长、首帧、跳转、解码方式、章节和缓冲读数改由 `signals` 发出，引擎的这几项不再跟随；其余照常读引擎。
-  convenience init(signalsForTesting signals: EngineSignals) {
+  convenience init(
+    signalsForTesting signals: EngineSignals, canSeek: Bool? = nil,
+    openStream: ((LoadOptions) async throws -> Void)? = nil
+  ) {
     self.init(signals: signals)
+    isSeekableForTesting = canSeek
+    openStreamForTesting = openStream
   }
 
   private init(signals: EngineSignals?) {
@@ -543,7 +605,7 @@ final class AetherPlayer {
     }
   }
 
-  var isSeekable: Bool { engine?.canSeek ?? false }
+  var isSeekable: Bool { isSeekableForTesting ?? engine?.canSeek ?? false }
   var isBuffering: Bool { isBufferingForTesting ?? engine?.isBuffering ?? false }
   /// 缓冲已走到恢复阈值的百分比（0…1）；引擎量不出目标的路径为 nil，界面退回转圈。
   /// 引擎只在软件解码路径和直播的 `liveRebufferResumeSeconds` 下给得出目标，原生点播路径始终是 nil。
@@ -600,9 +662,42 @@ final class AetherPlayer {
 
   // MARK: 控制
 
-  /// 载入并自动起播。换集时只根据新片源算起播偏好，上一条目的轨道表还在引擎中。
-  func load(_ payload: PlaybackPayload, startTime: Double?, selection: TrackSelectionPolicy) {
-    // 这一部片记过的样式优先；没有记忆（含花絮、光盘副标题）时用账号默认。
+  /// 换集时只根据新片源算起播偏好。暂停时跨段跳转也要保持暂停。
+  func load(
+    _ payload: PlaybackPayload, startTime: Double?, selection: TrackSelectionPolicy, autoplay: Bool = true,
+    restarting settings: RestartSettings? = nil
+  ) {
+    guard let settings else {
+      load(payload, startTime: startTime, selection: selection, autoplay: autoplay, restoring: nil)
+      return
+    }
+    var payload = payload
+    payload.discTitle = settings.discTitle
+    var selection = selection
+    selection.forcedAudioStreamIndex = settings.audio
+    selection.memory.subtitleStyle = settings.style
+    let externalIDs = PlaybackTrackIndexMap.externalSubtitleIDs(payload.externalSubtitles, source: selection.source)
+    func restoredID(_ id: Int) -> Int? {
+      guard id >= PlayerTrack.externalSubtitleID(at: 0) else { return id }
+      guard let index = settings.externalIDs.first(where: { $0.value == id })?.key else { return nil }
+      return externalIDs[index]
+    }
+    let choice = settings.subtitle.map { previous -> SubtitleChoice in
+      guard let id = previous.id else { return previous }
+      guard let restored = restoredID(id) else { return .off }
+      return SubtitleChoice(id: restored, mode: previous.mode, filterImages: previous.filterImages)
+    }
+    let state = ReloadState(
+      subtitle: choice.map(SubtitleIntent.settled) ?? .automatic(excluding: []),
+      disabledSubtitleID: settings.disabledSubtitleID.flatMap(restoredID), subtitleDelay: settings.subtitleDelay)
+    load(payload, startTime: startTime, selection: selection, autoplay: autoplay,
+      restoring: state, audioDelay: settings.audioDelay)
+  }
+
+  private func load(
+    _ payload: PlaybackPayload, startTime: Double?, selection: TrackSelectionPolicy, autoplay: Bool,
+    restoring reload: ReloadState?, audioDelay: Double? = nil
+  ) {
     // 记忆里还没落下系统样式时，用账号默认补上（设备级旧样式的迁移可能晚于上一次记样式）。
     let defaultStyle = selection.settings.subtitleStyle
     subtitleStyle =
@@ -611,16 +706,25 @@ final class AetherPlayer {
     var next = ActiveLoad(generation: active.generation &+ 1)
     next.payload = payload
     next.startTime = startTime
+    next.autoplay = autoplay
     next.preferences = preferences
     next.selection = selection
     var nextPresentation = LoadPresentation()
-    // URL 光盘的 selectTitle 也是一次 load，但固定从零开始且没有完成回调。
-    // 直接给 load 传标题和位置，沿用载入后的选轨、失败处理和取消机制。
-    // 同一张盘换标题沿用首帧记录、音频偏移和光盘菜单（菜单不闪空、不丢焦点），其余照常换新。
-    if payload.discTitle != nil {
+    if let reload {
+      next.failedAudioTrackIDs = active.failedAudioTrackIDs
+      next.previousAudioLanguage = active.previousAudioLanguage
+      next.reloadState = reload
+      nextPresentation.subtitleMode = presentation.subtitleMode
+      nextPresentation.disabledSubtitleTrackID = reload.disabledSubtitleID
+      nextPresentation.hasDroppedAudio = presentation.hasDroppedAudio
+    }
+    // 同盘换标题与同片重载都延续本次起播。换条目才清除首帧记录和音频偏移。
+    if payload.discTitle != nil || reload != nil {
       next.returnedAt = active.returnedAt
       next.firstFrameAt = active.firstFrameAt
-      next.audioDelay = active.audioDelay
+      next.audioDelay = audioDelay ?? active.audioDelay
+    }
+    if payload.discTitle != nil {
       nextPresentation.discTitles = presentation.discTitles
       nextPresentation.displayedDiscTitleID = presentation.displayedDiscTitleID
       if case .id(let id) = payload.discTitle { nextPresentation.displayedDiscTitleID = id }
@@ -650,6 +754,7 @@ final class AetherPlayer {
       usesEmbeddedSubtitleStyle: subtitleStyle.prefersEmbedded,
       recognizesBitmapSubtitleText: UIAccessibility.isVoiceOverRunning)
     options.audioDelaySeconds = next.audioDelay
+    options.autoplay = autoplay
     let (discTitleID, discPlaylist): (Int?, String?) =
       switch payload.discTitle {
       case .id(let id): (id, nil)
@@ -659,12 +764,16 @@ final class AetherPlayer {
     loadTask = Task { [weak self] in
       do {
         guard !Task.isCancelled, self?.handToEngine(loadGeneration) == true else { return }
-        switch payload.media {
-        case .url(let url):
-          try await engine.load(
-            url: url, startPosition: startTime, options: options,
-            audioSourceStreamIndex: preferences.audioSourceStreamIndex, discTitleID: discTitleID,
-            discPlaylist: discPlaylist)
+        if let openStream = self?.openStreamForTesting {
+          try await openStream(options)
+        } else {
+          switch payload.media {
+          case .url(let url):
+            try await engine.load(
+              url: url, startPosition: startTime, options: options,
+              audioSourceStreamIndex: preferences.audioSourceStreamIndex, discTitleID: discTitleID,
+              discPlaylist: discPlaylist)
+          }
         }
         guard !Task.isCancelled else { return }
         self?.loadDidReturn(loadGeneration)
@@ -719,6 +828,7 @@ final class AetherPlayer {
 
   func play() {
     guard let engine else { return }
+    active.autoplay = true
     if engine.needsForegroundVideoRestore {
       restoreVideo(playing: true)
     } else {
@@ -727,6 +837,7 @@ final class AetherPlayer {
   }
 
   func pause() {
+    active.autoplay = false
     engine?.pause()
   }
 
@@ -777,13 +888,83 @@ final class AetherPlayer {
     rate
   }
 
-  /// 只有菜单走手动入口。换音轨需要异步重建，不能把请求编号直接当成已选。
-  func selectAudioTrack(_ id: Int) {
-    guard let engine, engine.videoRoute != .remoteBypass, audioTracks.contains(where: { $0.id == id }) else { return }
-    if id == selectedAudioTrackID, active.pendingAudio == nil { return }
+  /// 只有菜单走这个入口。换音轨需要异步重建，不能把请求编号直接当成已选。
+  @discardableResult
+  func selectAudioTrack(_ id: Int) -> Bool {
+    guard let engine, engine.videoRoute != .remoteBypass, audioTracks.contains(where: { $0.id == id }) else {
+      return false
+    }
+    // 引擎出错后停在 `.error`，换轨请求会被直接丢掉；不能返回成功让调用方以为已经换过去了。
+    guard status != .failed else { return false }
+    if id == selectedAudioTrackID, active.pendingAudio == nil { return false }
     active.pendingAudio = PendingAudio(id: id, manual: true)
     engine.selectAudioTrack(index: id)
+    return true
   }
+
+  /// 引擎重建失败会先恢复旧轨号。自动校正和载入中看目标轨，载入返回后看实际轨，手动请求不重试。
+  var failedAudioTrackID: Int? {
+    if let pending = active.pendingAudio { return pending.manual ? nil : pending.id }
+    if !active.isReturned, let forced = active.selection.forcedAudioStreamIndex { return Int(forced) }
+    return selectedAudioTrackID ?? active.lastAudio.map(Int.init)
+  }
+
+  /// 失败列表只在当前文件、当前光盘标题的重载间传递。换集、换版、切标题都由新载入自然清空。
+  func retryAudio(after failedID: Int, at position: Double) -> Bool {
+    guard let payload = active.payload else { return false }
+    active.failedAudioTrackIDs.insert(failedID)
+    let candidates = audioTracks.filter { !active.failedAudioTrackIDs.contains($0.id) }
+    let language = audioTracks.first(where: { $0.id == failedID }).map(TrackFeatures.init)?.language
+    let preferred = language.flatMap { wanted in
+      candidates.first { TrackSelectionPolicy.sameAudioLanguage(TrackFeatures($0).language, as: wanted) }
+    }
+    guard let next = preferred ?? candidates.first, let index = Int32(exactly: next.id) else { return false }
+
+    if active.previousAudioLanguage == nil { active.previousAudioLanguage = language }
+    Logger.warning("[Playback] 音频无输出，换音轨 \(failedID) -> \(next.id) 并重新载入")
+    reload(payload, at: position, audioIndex: index)
+    return true
+  }
+
+  /// 换轨请求本身不代表恢复成功。等新文件出画且引擎实际选中目标轨后，只通知一次。
+  func consumeAudioLanguageChange() -> String? {
+    guard let previous = active.previousAudioLanguage, active.isReturned, active.hasFirstFrame,
+      isPlaybackReady, !presentation.hasDroppedAudio, active.pendingAudio == nil,
+      let target = active.selection.forcedAudioStreamIndex, selectedAudioTrackID == Int(target),
+      let index = audioTracks.firstIndex(where: { $0.id == Int(target) })
+    else { return nil }
+    active.previousAudioLanguage = nil
+    let track = audioTracks[index]
+    guard let language = TrackFeatures(track).language,
+      !TrackSelectionPolicy.sameAudioLanguage(language, as: previous) else { return nil }
+    return PlayerTrackLabel.text(for: track, index: index)
+  }
+
+  /// 实测片长让续播位置越界时，沿用当前管线的选轨结果和已经排除的音轨。
+  func restartFromBeginning() {
+    guard let payload = active.payload else { return }
+    reload(payload, at: 0, audioIndex: active.selection.forcedAudioStreamIndex)
+  }
+
+  private func reload(_ payload: PlaybackPayload, at position: Double, audioIndex: Int32?) {
+    var selection = active.selection
+    selection.forcedAudioStreamIndex = audioIndex
+    selection.memory.subtitleStyle = subtitleStyle
+    let state = active.reloadState ?? ReloadState(
+      subtitle: active.isReturned ? active.subtitleIntent : .automatic(excluding: []),
+      disabledSubtitleID: disabledSubtitleTrackID,
+      subtitleDelay: subtitles.delay)
+    load(payload, startTime: position > 0 ? position : nil, selection: selection, autoplay: active.autoplay, restoring: state)
+  }
+
+  #if TESTING
+    /// 测试用：注入引擎的轨道表和当前音轨，替代真实引擎的读数。
+    func setAudioTracksForTesting(_ tracks: [PlayerTrack], selected: Int?) {
+      audioTracks = tracks
+      selectedAudioTrackID = selected
+      active.lastAudio = selected.flatMap(Int32.init(exactly:))
+    }
+  #endif
 
   private func confirmAudioIfReady() {
     guard active.isReturned, isPlaybackReady else { return }
@@ -829,10 +1010,9 @@ final class AetherPlayer {
     if active.pendingAudio == nil, isPlaybackReady {
       indices.audio = active.trackMap.serverIndex(selectedAudioTrackID, kind: .audio)
     }
-    if case .settled = active.subtitleIntent {
-      // 引擎重建（换音轨、回前台、调音频偏移）及外挂重载期间保留上次已确认的轨道，避免暂停、切轨或退出上报漏掉字幕序号。
-      let activeSubtitle = presentation.selectedSubtitleTrackID ?? active.lastConfirmedSubtitleTrackID
-      indices.subtitle = presentation.subtitleMode == .off ? -1 : active.trackMap.serverIndex(activeSubtitle, kind: .subtitle)
+    // 引擎暂时清空激活轨时，仍上报最近确认的整份选择。
+    if case .settled(let choice) = active.subtitleIntent {
+      indices.subtitle = choice.mode == .off ? -1 : active.trackMap.serverIndex(choice.id, kind: .subtitle)
     }
     return indices
   }
@@ -855,35 +1035,19 @@ final class AetherPlayer {
     if let id {
       guard id != presentation.loadingSubtitleTrackID || presentation.subtitleMode == .forcedOnly else { return }
       guard subtitleTracks.contains(where: { $0.id == id }) else { return }
-      if case .manual(_, let restore, let mode, let filter) = active.subtitleIntent {
-        active.subtitleIntent = .manual(id: id, restore: restore, mode: mode, filter: filter)
-      } else {
-        active.subtitleIntent = .manual(
-          id: id, restore: active.lastConfirmedSubtitleTrackID, mode: presentation.subtitleMode, filter: subtitles.forcedOnly)
-      }
-      presentation.subtitleMode = .on
-      if presentation.selectedSubtitleTrackID == id {
-        subtitles.forcedOnly = false
-        confirmSubtitle(id)
-      } else if presentation.loadingSubtitleTrackID == id {
-        subtitles.forcedOnly = false
-      } else {
-        engine.selectSubtitleTrack(index: id)
-        subtitles.forcedOnly = false
-      }
+      applySubtitle(.manual(id: id, restore: active.subtitleIntent.confirmed ?? .off), on: engine)
     } else {
       closeSubtitles(on: engine, confirmInitial: false)
       if canConfirmInitialTracks { active.didConfirmInitialTracks = true }
       events.send((.tracksConfirmed(.subtitle(nil)), generation))
     }
-    refreshASSSubtitleRendering()
   }
 
   private func closeSubtitles(on engine: AetherEngine, confirmInitial: Bool = true) {
-    active.subtitleIntent = .settled
+    active.subtitleIntent = .settled(.off)
     presentation.subtitleMode = .off
     presentation.loadingSubtitleTrackID = nil
-    active.lastConfirmedSubtitleTrackID = nil
+    presentation.selectedSubtitleTrackID = nil
     engine.clearSubtitle()
     // 外挂还在加载时关字幕，引擎报回的空轨号会让 subtitleTrackDidChange 的「换轨」分支跳过清理，
     // 旧事件和投递结论会漏到下一次选轨；这里显式清掉。
@@ -1081,9 +1245,7 @@ final class AetherPlayer {
       confirmSubtitle(id)
     } else {
       presentation.selectedSubtitleTrackID = nil
-      // 回前台和调音频偏移的引擎重载会先经 stopInternal 清空激活轨再切到 .loading，不能用 status 判断；
-      // 显式关闭由 closeSubtitles 清理，新载入整份换新。
-      if presentation.subtitleMode == .off { active.lastConfirmedSubtitleTrackID = nil }
+      // 管线重建也会清空激活轨。只有显式关闭或确认新选择才能改变已确认的轨道。
     }
     refreshASSSubtitleRendering()
   }
@@ -1097,15 +1259,15 @@ final class AetherPlayer {
   private func confirmSubtitle(_ id: Int) {
     presentation.loadingSubtitleTrackID = nil
     presentation.selectedSubtitleTrackID = id
-    active.lastConfirmedSubtitleTrackID = id
-    if case .manual(let requested, _, _, _) = active.subtitleIntent, requested == id,
+    let intent = active.subtitleIntent
+    active.subtitleIntent = .settled(SubtitleChoice(
+      id: id, mode: presentation.subtitleMode, filterImages: subtitles.forcedOnly))
+    if case .manual(let requested, _) = intent, requested == id,
       let track = subtitleTracks.first(where: { $0.id == id })
     {
-      active.subtitleIntent = .settled
       if canConfirmInitialTracks { active.didConfirmInitialTracks = true }
       events.send((.tracksConfirmed(.subtitle(track)), generation))
     } else {
-      active.subtitleIntent = .settled
       confirmInitialTracksIfReady()
     }
     refreshASSSubtitleRendering()
@@ -1143,37 +1305,50 @@ final class AetherPlayer {
     switch active.subtitleIntent {
     case .automatic(var excluding):
       excluding.insert(id)
-      chooseSubtitle(on: engine, excluding: excluding)
+      applySubtitle(.automatic(excluding: excluding), on: engine)
       return
-    case .manual(_, let restore, let mode, let filter):
-      presentation.subtitleMode = mode
-      subtitles.forcedOnly = filter
+    case .manual(_, let previous):
       presentation.subtitleSelectionFailure = UUID()
-      active.subtitleIntent = .restoring
-      if let restore, restore != id, engine.subtitleTracks.contains(where: { $0.id == restore }) {
-        engine.selectSubtitleTrack(index: restore)
+      if let restore = previous.id, restore != id, subtitleTracks.contains(where: { $0.id == restore }) {
+        applySubtitle(.restoring(previous), on: engine)
         return
       }
-      active.subtitleIntent = .settled
     case .settled:
       // 已生效的外挂字幕在管线重建（换音轨、回前台）时重载失败：提示并关闭，不回跳到更早弃用的轨道。
       presentation.subtitleSelectionFailure = UUID()
     case .restoring:
-      active.subtitleIntent = .settled
+      break
     }
     closeSubtitles(on: engine)
   }
 
-  private func chooseSubtitle(on engine: AetherEngine, excluding: Set<Int>) {
-    let decision = active.selection.subtitleDecision(tracks: subtitleTracks, map: active.trackMap, excluding: excluding)
-    guard let id = decision.id else {
+  /// 自动选轨、手动选择和重载走同一条路径。只有选轨失败才应用原来的模式和过滤方式。
+  private func applySubtitle(_ intent: SubtitleIntent, on engine: AetherEngine) {
+    let choice: SubtitleChoice
+    switch intent {
+    case .automatic(let excluding):
+      choice = active.selection.subtitleDecision(tracks: subtitleTracks, map: active.trackMap, excluding: excluding)
+    case .manual(let id, _):
+      choice = SubtitleChoice(id: id, mode: .on)
+    case .settled(let confirmed), .restoring(let confirmed):
+      choice = confirmed
+    }
+    guard let id = choice.id else {
       closeSubtitles(on: engine)
       return
     }
-    active.subtitleIntent = .automatic(excluding: excluding)
-    presentation.subtitleMode = decision.mode
-    subtitles.forcedOnly = decision.filterImages
-    engine.selectSubtitleTrack(index: id)
+    active.subtitleIntent = intent
+    guard subtitleTracks.contains(where: { $0.id == id }) else {
+      finishTextSidecar(id, delivered: false, on: engine)
+      return
+    }
+    presentation.subtitleMode = choice.mode
+    subtitles.forcedOnly = choice.filterImages
+    if presentation.selectedSubtitleTrackID == id {
+      confirmSubtitle(id)
+    } else if presentation.loadingSubtitleTrackID != id {
+      engine.selectSubtitleTrack(index: id)
+    }
     refreshASSSubtitleRendering()
   }
 
@@ -1315,6 +1490,7 @@ final class AetherPlayer {
       player.scheduleUpdate()
     }
     receive(signals.activeAudioTrackIndex) { player, id in
+      if let id { player.active.lastAudio = Int32(exactly: id) }
       player.selectedAudioTrackID = id
       player.scheduleUpdate()
     }
@@ -1329,7 +1505,7 @@ final class AetherPlayer {
     NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in
-        guard let self, self.engine?.needsForegroundVideoRestore == true else { return }
+        guard let self, !self.active.isFailureReported, self.engine?.needsForegroundVideoRestore == true else { return }
         self.restoreVideo(playing: false)
       }
       .store(in: &subscriptions)
@@ -1388,6 +1564,7 @@ final class AetherPlayer {
   }
 
   private func setStatus(_ next: Status) {
+    if next == .playing || next == .paused { active.autoplay = next == .playing }
     guard status != next else { return }
     status = next
     isPlaying = next == .playing
@@ -1446,8 +1623,12 @@ final class AetherPlayer {
       engine.selectAudioTrack(index: id)
     }
     active.isReturned = true
-    if case .automatic(let excluding) = active.subtitleIntent {
-      chooseSubtitle(on: engine, excluding: excluding)
+    if let reload = active.reloadState {
+      active.reloadState = nil
+      setSubtitleDelay(reload.subtitleDelay)
+      applySubtitle(reload.subtitle, on: engine)
+    } else if case .automatic = active.subtitleIntent {
+      applySubtitle(active.subtitleIntent, on: engine)
     }
     confirmAudioIfReady()
     scheduleUpdate()
@@ -1504,6 +1685,9 @@ final class AetherPlayer {
   /// Deferred 交接会结束旧编号，随后才开始实际跳转。只有实际落定才向命令调用方返回成功。
   func seekDidChange(_ event: SeekEvent) {
     if event.outcome == .began { events.send((.seekStarted, generation)) }
+    if case .landed(let time) = event.outcome, time.isFinite {
+      events.send((.seekLanded(max(0, time)), generation))
+    }
     guard let waiter = seekWaiter, event.origin != .nativeScrub else { return }
     guard let awaitedEventID = waiter.eventID else {
       switch event.outcome {
@@ -1545,6 +1729,11 @@ final class AetherPlayer {
   }
 
   #if TESTING
+    var engineAudioDelayForTesting: Double? { engine?.audioDelaySeconds }
+
+    /// 模拟引擎重建管线时清空激活字幕轨，保留用户的字幕选择。
+    func clearEngineSubtitleForTesting() { engine?.clearSubtitle() }
+
     /// 测试用：在当前位置重建引擎管线（模拟换音轨或回前台恢复）。
     func reloadAtCurrentPositionForTesting() async throws {
       try await engine?.reloadAtCurrentPosition()

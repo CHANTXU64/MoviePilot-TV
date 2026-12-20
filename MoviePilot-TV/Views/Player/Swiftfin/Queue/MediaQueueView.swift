@@ -40,8 +40,8 @@ struct MediaQueueView: @MainActor VideoPlayerSupplement {
                 badge: \.snapshot.episodeLocator,
                 title: \.displayTitle,
                 currentProgress: { [mediaSession] in
-                    guard let runtime = mediaSession.runtime, runtime > .zero else { return nil }
-                    return mediaSession.seconds / runtime
+                    guard let runtime = mediaSession.timelineRuntime, runtime > .zero else { return nil }
+                    return mediaSession.timelineSeconds / runtime
                 },
                 action: queue.select
             )

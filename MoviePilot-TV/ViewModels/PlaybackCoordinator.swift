@@ -135,7 +135,7 @@ enum PlaybackError: LocalizedError, Equatable {
 
   /// 把播放错误变成给用户看的一句话（引擎自己失败的文案见 `PlaybackFailureMessage`）。
   static func message(for error: Error) -> String {
-    (error as? LocalizedError)?.errorDescription ?? "播放失败"
+    (error as? LocalizedError)?.errorDescription ?? PlaybackFailureMessage.preparationFailedGeneric
   }
 
   var errorDescription: String? {
@@ -176,7 +176,13 @@ enum PlaybackError: LocalizedError, Equatable {
 struct PreparedPlayback {
   let connection: any MediaServerConnection
   let stream: PreparedStream
+  /// 原电影或集始终负责队列、记忆和版本菜单。stream 只代表正在播放的文件。
+  var item: ServerMediaItem
+  let versionSource: ServerMediaSource
+  let versionSources: [ServerMediaSource]
   private let fallbackDuration: Double?
+  /// 仅用于本次续播的首段，优先于服务器片长。新文件出画前后都以本次播放器的有效读数为准。
+  var pendingFirstPartDuration: Double?
   /// 按集播放时有：上一集、下一集从它往前后找。
   var episode: QueuedEpisode?
   /// 电影或所属剧的 TMDB 编号。直接播放服务器文件时可能没有队列。
@@ -186,16 +192,26 @@ struct PreparedPlayback {
 
   init(
     connection: any MediaServerConnection, stream: PreparedStream, episode: QueuedEpisode? = nil,
-    moviePilot: PlaybackMetadata? = nil
+    moviePilot: PlaybackMetadata? = nil, continuing original: PreparedPlayback? = nil
   ) {
     self.connection = connection
     self.stream = stream
+    item = original?.item ?? stream.item
+    versionSource = original?.versionSource ?? stream.source
+    versionSources = original?.versionSources ?? stream.sources
+    if item.hasMultipleParts, versionSource.itemID == nil {
+      item.partList = .unavailable(versionItemID: nil)
+    } else if item.partList.versionItemID != versionSource.itemID {
+      item.partList = .unresolved
+    }
+    workTMDBID = original?.workTMDBID
     // Emby 默认不探测光盘源的片长，条目时长只对应同条目里的另一个版本。选了没有片长的光盘源时
     // 按片长未知处理，不借用别的版本或条目的时长，避免续播点被当成看完。BDMV / DVD 文件夹同样算光盘源。
     let unprobedDisc = stream.source.isOpticalDisc && (stream.source.runtimeSeconds ?? 0) <= 0
     // 剧集列表可能不带版本。起播时已有完整的可播版本，按和详情页相同的规则判断条目时长是不是花絮的
     // （`PlaybackVersionPolicy.itemRuntimeUse`）；所选版本有片长时用不到这个回退值。
-    if unprobedDisc {
+    let otherVersion = stream.item.hasMultipleParts && stream.source.itemID != stream.item.id
+    if unprobedDisc || otherVersion {
       fallbackDuration = nil
     } else if let duration = stream.item.runtimeSeconds,
       PlaybackVersionPolicy.itemRuntimeUse(
@@ -206,11 +222,14 @@ struct PreparedPlayback {
     } else {
       fallbackDuration = stream.item.runtimeSeconds
     }
-    self.episode = episode
-    self.moviePilot = moviePilot
+    self.episode = original?.episode ?? episode
+    self.moviePilot = original?.moviePilot ?? moviePilot
+    // 选集时读到的列表可以沿用，首段时长以起播选中的片源为准。切段时保留此前实测的时长。
+    if original == nil, !item.parts.isEmpty {
+      item.parts[0].runtimeSeconds = durationSeconds(playerSeconds: nil)
+    }
   }
 
-  var item: ServerMediaItem { stream.item }
   /// 首选路由的地址；按非地址方式读取时为 nil。播放流程读载荷，测试用它核对起播地址。
   var streamURL: URL? { stream.primary.payload.url }
 
@@ -225,15 +244,19 @@ struct PreparedPlayback {
 
   var title: String { PlaybackTitles.singleLine(titles) }
 
+  var savedPosition: Double {
+    currentPartIndex.map { item.parts[$0].position } ?? item.resumePositionSeconds
+  }
+
   var resumePosition: Double? {
-    PlaybackResumePolicy.resumePosition(
-      positionSeconds: item.resumePositionSeconds, durationSeconds: durationSeconds(playerSeconds: nil))
+    return PlaybackResumePolicy.resumePosition(
+      positionSeconds: savedPosition, durationSeconds: durationSeconds(playerSeconds: nil))
   }
 
   /// 所播文件的时长（秒），见 `PlaybackDuration`。`playerSeconds` 是播放器读到的时长，还没读到时传 nil。
   func durationSeconds(playerSeconds: Double?) -> Double? {
     PlaybackDuration.seconds(
-      player: playerSeconds, source: stream.source.runtimeSeconds, item: fallbackDuration)
+      player: playerSeconds, source: pendingFirstPartDuration ?? stream.source.runtimeSeconds, item: fallbackDuration)
   }
 }
 
@@ -257,6 +280,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   struct Failure: Identifiable, Equatable {
     let id = UUID()
     let message: String
+    /// 有值时用系统 alert 提供「跳转媒体库」；nil 仍用提示胶囊。
+    var libraryAppURL: URL? = nil
   }
 
   /// 解析、播放二者互斥，同一时间只处于一个阶段。
@@ -289,7 +314,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   private var apiService: APIService? { scope.apiService }
   /// 所有播放会话共用的上报队列：上一次播放的写回不会晚于下一次播放的上报和写回。
   private let reporter: PlaybackReporter
-  private var switchTask: Task<Void, Never>?
+  /// 只有版本试尽且播放器已经退出时才查跳转链接，下一次播放请求会取消查询。
+  private var versionFailureTask: Task<Void, Never>?
   private let serverPool: PlaybackServerPool
   private let episodeResolver: EpisodeResolver
   /// 首页「继续观看」聚焦预热：会话级缓存和还没到点的计时都在这里。
@@ -335,7 +361,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     serverPool = pool
     reporter = PlaybackReporter(scope: pool.scope)
     episodeResolver = EpisodeResolver(
-      serverPool: pool, tmdbDirectory: tmdbDirectory,
+      serverPool: pool, reporter: reporter, tmdbDirectory: tmdbDirectory,
       lookupRoundBudget: lookupRoundBudget, lookupRetryDelay: lookupRetryDelay, now: now)
     let prewarmStore = PlaybackPrewarmStore(
       scope: pool.scope, serverPool: pool, timing: prewarmTiming, now: now)
@@ -364,7 +390,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   #if TESTING
     var isResolving: Bool { resolvingTask != nil }
     var resolveTaskForTesting: Task<Void, Never>? { resolvingTask }
-    var switchTaskForTesting: Task<Void, Never>? { switchTask }
+    var switchTaskForTesting: Task<Void, Never>? { session?.switchTask }
+    var versionFailureTaskForTesting: Task<Void, Never>? { versionFailureTask }
     var reporterForTesting: PlaybackReporter { reporter }
     var episodeResolverForTesting: EpisodeResolver { episodeResolver }
     var serverPoolForTesting: PlaybackServerPool { serverPool }
@@ -477,6 +504,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         if !(error is CancellationError) { self.fail(error) }
       }
     }
+    // 接受新一次播放请求就作废还在查跳转深链的旧失败提示。
+    versionFailureTask?.cancel()
+    versionFailureTask = nil
     phase = .resolving(task)
   }
 
@@ -511,8 +541,6 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// `notice` 是播放结束时要告诉用户的说明（比如下一集在另一台服务器上）。
   func endSession(_ session: PlaybackSession, notice: String? = nil) {
     guard isPlaying(session) else { return }
-    switchTask?.cancel()
-    switchTask = nil
     phase = .idle
     session.stop()
     if let notice { self.notice = Failure(message: notice) }
@@ -534,11 +562,22 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       guard let self else { return }
       await self.reporter.waitForQueued(atMost: Self.pendingReportWait)
       guard self.scope.canContinue else { return }
-      self.episodeResolver.invalidateEpisodeIndexes()
+      // 等待超时先发布队列里的本地进度，写入真正结束后再以服务器结果为准。
+      if self.reporter.hasPendingProgress {
+        self.publishWatchStateChanges(self.pendingWatchStateChanges)
+        await self.reporter.waitForQueued()
+        guard self.scope.canContinue else { return }
+      }
       let changes = self.pendingWatchStateChanges
       self.pendingWatchStateChanges = []
-      changes.forEach(self.watchStateUpdates.send)
+      self.publishWatchStateChanges(changes)
     }
+  }
+
+  private func publishWatchStateChanges(_ changes: [WatchStateChange]) {
+    scope.partCache.invalidateAll()
+    episodeResolver.invalidateEpisodeIndexes()
+    changes.forEach(watchStateUpdates.send)
   }
 
   /// App 进了后台：可能去了媒体服务器 App 看片，回来时重读观看进度。
@@ -575,8 +614,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     prewarmCancellables = []
     serverPool.tearDown()
     reporter.tearDown()
-    switchTask?.cancel()
-    switchTask = nil
+    versionFailureTask?.cancel()
+    versionFailureTask = nil
     watchStateRefreshTask?.cancel()
     watchStateRefreshTask = nil
     pendingWatchStateChanges = []
@@ -656,9 +695,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 和集列表找的是同一批，见 `EpisodeResolver.readSeries`）；没有时只读 `target` 那一份。
   func seriesProgress(for target: PlaybackTarget, context: EpisodePlaybackContext? = nil) async -> EpisodeResolver.SeriesProgress? {
     if let context { return await seriesProgress(context) }
-    return await withLocatedLibraryItem(target) { server, connection, found -> EpisodeResolver.SeriesProgress? in
+    return await withLocatedLibraryItem(target) { server, connection, found, read -> EpisodeResolver.SeriesProgress? in
       guard found.kind == .series else { return nil }
-      let episodes = try await connection.episodes(seriesID: found.id)
+      let episodes = try await read.includingParts(
+        connection.episodes(seriesID: found.id), on: connection, workTMDBID: found.externalIDs["tmdb"].flatMap(Int.init))
       return EpisodeResolver.seriesProgress(server: server, episodes: episodes, connection: connection)
     }
   }
@@ -724,21 +764,18 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     try await scope.run { try await episodeResolver.playableEpisodes(inSeason: season, from: playback) }
   }
 
-  /// 详情页电影看到了哪里（0…1，规则见 `PlaybackResumePolicy.progressFraction`），「继续播放」按钮画已播放进度条用。
-  /// 以服务器此刻的续播点为准（找到条目时一起读到的）。没看、看完了、读不到时为 nil。
-  func movieProgress(for target: PlaybackTarget) async -> Double? {
-    let fraction: Double?? = await withLocatedLibraryItem(target, includingMediaSources: true) {
-      server, connection, fresh -> Double?? in
+  /// 缺少分段时长时仍可继续观看，只省略进度条。
+  func movieWatchState(for target: PlaybackTarget) async -> PlaybackWatchState? {
+    await withLocatedLibraryItem(target, includingMediaSources: true) {
+      server, connection, fresh, read -> PlaybackWatchState? in
       guard fresh.kind == .movie else { return nil }
-      let fraction = PlaybackResumePolicy.progressFraction(
-        positionSeconds: fresh.resumePositionSeconds, durationSeconds: fresh.runtimeSeconds)
+      let item = try await read.includingParts(fresh, on: connection)
       Logger.info(
         "[Playback] 电影观看进度：服务器 \(server.name)，用户 \(connection.userID)，条目 \(fresh.id)，"
-          + "续播点 \(Int(fresh.resumePositionSeconds)) 秒，时长 \(fresh.runtimeSeconds.map { "\(Int($0)) 秒" } ?? "未知")，"
-          + "已看完 \(fresh.played)")
-      return .some(fraction)
+          + "续播点 \(Int(item.resumePositionSeconds)) 秒，时长 \(item.runtimeSeconds.map { "\(Int($0)) 秒" } ?? "未知")，"
+          + "已看完 \(item.watchState.completed)")
+      return item.watchState
     }
-    return fraction ?? nil
   }
 
   /// 在可播放的服务器上找到详情页的条目（电影或整部剧），交给 `body` 读它的观看记录；第一台 `body` 给出结果的为准。
@@ -748,12 +785,15 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 起播和定位条目时不用取整份版本列表。
   private func withLocatedLibraryItem<T>(
     _ target: PlaybackTarget, includingMediaSources: Bool = false,
-    _ body: @escaping (PlaybackServer, any MediaServerConnection, ServerMediaItem) async throws -> T?
+    _ body: @escaping (PlaybackServer, any MediaServerConnection, ServerMediaItem, PlaybackProgressRead) async throws -> T?
   ) async -> T? {
     guard scope.canContinue, allowsPlayback else { return nil }
     await reporter.waitForQueued(atMost: Self.pendingReportWait)
+    let read = reporter.progressRead
     return try? await serverPool.withCatalog { catalog in
-      try await self.withLocatedLibraryItem(target, in: catalog, includingMediaSources: includingMediaSources, body)
+      try await self.withLocatedLibraryItem(target, in: catalog, includingMediaSources: includingMediaSources) {
+        try await body($0, $1, $2, read)
+      }
     }
   }
 
@@ -916,16 +956,19 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     _ target: PlaybackTarget, media: MediaInfo?, prewarm: PlaybackPrewarmRequest
   ) async throws -> (playback: PreparedPlayback, prewarm: PlaybackPrewarmState?) {
     await reporter.waitForQueued(atMost: Self.pendingReportWait)
+    let read = reporter.progressRead
     var certificateFailures: [String: MediaServerError] = [:]
     return try await serverPool.withCatalog(policy: .preparation) { catalog in
-      try await self.prepare(
-        target, catalog: catalog, media: media, prewarm: prewarm, certificateFailures: &certificateFailures)
+      var result = try await self.prepare(
+        target, catalog: catalog, media: media, prewarm: prewarm, read: read, certificateFailures: &certificateFailures)
+      result.playback = try await result.playback.resumingParts(using: read)
+      return result
     }
   }
 
   private func prepare(
     _ target: PlaybackTarget, catalog: PlaybackServerCatalog, media: MediaInfo?,
-    prewarm request: PlaybackPrewarmRequest, certificateFailures: inout [String: MediaServerError]
+    prewarm request: PlaybackPrewarmRequest, read: PlaybackProgressRead, certificateFailures: inout [String: MediaServerError]
   ) async throws -> (playback: PreparedPlayback, prewarm: PlaybackPrewarmState?) {
     let itemID: String
     let expected: LibraryItemExpectation?
@@ -984,11 +1027,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
             }
           }
           guard let item = found else { return nil }
-          var result = try await PlaybackPreparation.prepare(
-            item, on: connection, media: media, scope: self.scope, target: target,
+          return try await PlaybackPreparation.prepare(
+            item, on: connection, media: media, read: read, target: target,
             server: server, prewarm: request)
-          if let judged { result.playback.workTMDBID = judged.tmdbID }
-          return result
         }
         if let prepared { return prepared }
       } catch {
@@ -1012,73 +1053,109 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       versionStore: scope.versionStore,
       startup: PlaybackStartup(requested: requested, prewarm: prewarm))
     session.episodeQueue = self
-    session.onFailure = { [weak self, weak session] message in
-      guard let self, let session else { return }
-      self.endSession(session)
-      self.failure = Failure(message: message)
+    session.onFailure = { [weak self, weak session] failure in
+      // 已有切换时由它的结果决定去向，旧文件不能再取消切换，也不能在新请求失败后继续播放。
+      guard let self, let session, self.isPlaying(session), session.switchTask == nil else { return }
+      if let interruption = session.interruption {
+        session.onInterruption?(.interrupted(interruption.message))
+        return
+      }
+      guard let action = failure.recovery else {
+        self.endSession(session)
+        self.failure = Failure(message: failure.message)
+        return
+      }
+      let oldName = session.mediaSource.name
+      self.switchItem(.recovery(action, reason: failure.message), in: session) { [weak session] result in
+        guard case .switched = result, let session else { return }
+        session.onAutomaticItemReplaced?()
+        switch action {
+        case .next:
+          session.onNotice?(PlaybackFailureMessage.versionSwitched(to: session.mediaSource.name))
+        case .previous(_, let name, _):
+          session.onNotice?(PlaybackFailureMessage.versionSwitchedBack(from: oldName, to: name))
+        }
+      }
     }
     phase = .playing(session)
   }
 
-  // MARK: - 播放中换集、换版本
-
-  /// 在当前播放界面里改播另一集或另一个版本（对应 Swiftfin 的 `playNewItem`）。
-  /// 沿用当前会话的服务器连接，为新条目重新取播放信息、选版本；成功后会话换成新条目，
-  /// 上一条目照常上报停止，播放界面随后起播新条目。新的切换会取代仍在进行的切换，被取代的不再回报。
-  /// `episode` 是详情页集列表里的那一集和它所在那一季的列表（按集播放时），上下文沿用当前会话冻结的。
-  func switchItem(
-    to itemID: String, mediaSourceID: String? = nil, startPosition: Double = 0, episode: QueuedEpisode? = nil,
-    in session: PlaybackSession, completion: @escaping (SwitchResult) -> Void = { _ in }
+  /// 全部版本失败：只有详情页那套「跳转媒体库」判断也能给出深链时才弹 alert，否则仍用提示胶囊。
+  private func presentVersionFailure(
+    reason: String, attemptedCount: Int, connection: any MediaServerConnection, itemID: String
   ) {
-    guard scope.isActive, isPlaying(session) else {
+    guard let apiService else { return }
+    versionFailureTask = Task { [weak self] in
+      let result = await apiService.resolveMediaServerAppURL(
+        serverName: connection.serverName, itemID: itemID, serverID: connection.serverID)
+      guard let self, self.scope.canContinue else { return }
+      self.versionFailureTask = nil
+      let presentation = PlaybackFailureMessage.versionFailurePresentation(
+        reason: reason, attemptedCount: attemptedCount,
+        libraryAppURL: result.url)
+      self.failure = Failure(
+        message: presentation.message, libraryAppURL: presentation.libraryAppURL)
+    }
+  }
+
+  // MARK: - 换集、换版本、切段与首帧前恢复
+
+  /// 共用切换任务，后一次操作取代未完成的前一次操作。
+  func switchItem(
+    _ request: PlaybackSwitch, in session: PlaybackSession, completion: @escaping (SwitchResult) -> Void
+  ) {
+    guard scope.isActive, isPlaying(session),
+      request.isRestart == (session.interruption != nil), !request.isRestart || session.switchTask == nil
+    else {
       completion(.discarded)
       return
     }
     let requested = ContinuousClock.now
-    let connection = session.connection
-    let queued = episode.flatMap { requested in
-      session.episode.map {
-        QueuedEpisode(context: $0.context, episode: requested.episode, seasonEpisodes: requested.seasonEpisodes)
-      }
-    }
-    switchTask?.cancel()
-    switchTask = Task { [weak self] in
-      let outcome: Result<PreparedPlayback, Error>
+    let original = session.playback
+    let read = reporter.progressRead
+    session.cancelSwitch()
+    session.switchTask = Task { [weak self, weak session] in
+      let outcome: Result<(PreparedPlayback, PlaybackTransition), Error>
       do {
         guard let coordinator = self else { throw CancellationError() }
-        // 先确认所属实例仍有效：后面的媒体服务器条目读取不在 scope.run 内，不能等发布门禁兜。
-        try coordinator.scope.check()
-        if let queued, mediaSourceID == nil {
-          outcome = .success(try await coordinator.episodeResolver.prepareSwitchedEpisode(itemID, queued, on: connection))
-        } else {
-          guard let item = try await connection.item(id: itemID, timeout: nil) else {
-            throw PlaybackError.notFound
-          }
-          outcome = .success(
-            try await coordinator.scope.run {
-              try await PlaybackPreparation.prepare(
-                item, on: connection, scope: coordinator.scope, preferredSourceID: mediaSourceID, episode: queued)
-            })
-        }
+        outcome = .success(try await coordinator.scope.run {
+          try await request.prepare(
+            from: original, read: read, resolver: coordinator.episodeResolver)
+        })
       } catch {
         outcome = .failure(error)
       }
       // 取消只来自新的切换、结束会话或登出：`switchTask` 已归新任务或已清空。
-      guard let self, !Task.isCancelled else { return }
-      self.switchTask = nil
+      guard let self, let session, !Task.isCancelled else { return }
+      session.switchTask = nil
       let result: SwitchResult
       if !self.isPlaying(session) || !self.scope.isActive {
         result = .discarded
       } else {
         switch outcome {
-        case .success(var prepared):
+        case .success((var prepared, let transition)):
           // 换版本还是同一个条目，沿用已有的 MoviePilot 信息，不再查一次。
           if prepared.moviePilot == nil, prepared.item.id == session.item.id {
             prepared.moviePilot = session.playback.moviePilot
             prepared.workTMDBID = session.episode?.context.tmdbID ?? session.playback.workTMDBID
           }
-          session.replaceItem(with: prepared, startPosition: startPosition, startup: PlaybackStartup(requested: requested))
+          session.replaceItem(with: prepared, transition: transition, startup: PlaybackStartup(requested: requested))
           result = .switched
+        case .failure(let error) where session.interruption != nil:
+          // 旧文件在准备换集时中断，换集又失败，仍然可以重试旧文件。
+          let message = PlaybackError.message(for: error)
+          result = .failed(request.isRestart ? message : session.interruption?.message ?? message)
+        case .failure(let failure as PlaybackSwitch.Exhausted):
+          self.endSession(session)
+          self.presentVersionFailure(
+            reason: failure.reason, attemptedCount: failure.count,
+            connection: original.connection, itemID: original.item.id)
+          result = .discarded
+        case .failure(let error) where !session.canKeepPlaying:
+          // 原文件已失败，无论当前在准备手选版本还是自动恢复，都不能留在原文件。
+          self.endSession(session)
+          self.fail(error)
+          result = .discarded
         case .failure(let error) where error is CancellationError:
           result = .discarded
         case .failure(let error):

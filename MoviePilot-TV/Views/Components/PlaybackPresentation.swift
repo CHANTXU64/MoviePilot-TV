@@ -6,6 +6,7 @@ struct PlaybackPresentationModifier: ViewModifier {
   @ObservedObject var coordinator: PlaybackCoordinator
   @EnvironmentObject private var notificationManager: NotificationManager
   @Environment(\.scenePhase) private var scenePhase
+  @Environment(\.openURL) private var openURL
   /// 起播前的黑屏：按下播放淡入；播放器出来前取消或出错时淡出，退出播放时直接撤掉。
   @State private var showsLoadingScreen = false
   /// 黑屏已经完全盖住页面。播放器等到这时才出现，直接接在黑屏上。
@@ -27,6 +28,18 @@ struct PlaybackPresentationModifier: ViewModifier {
   /// 页面是否已经解除禁用。准备阶段（黑屏淡入、解析中）页面保持禁用；到真要交回焦点那一刻才解除，
   /// 之后播放期间和退出时也保持解除，系统关闭模态才能把焦点还原到页面控件。
   @State private var isHandingOffFocus = false
+  /// 等播放器完全收起后再弹的「全部版本失败」提示。
+  @State private var pendingLibraryFailure: LibraryFailureAlert?
+  @State private var libraryFailureAlert: LibraryFailureAlert?
+  /// 本次播放是否真的盖上了播放器。`hasShownPlayer` 在退出时就被清掉，不能拿它判断
+  /// 「有没有播放器要收起」：用错的后果是播放器收起动画还没走完就设置 alert，被系统丢掉。
+  @State private var wasPlayerPresented = false
+
+  private struct LibraryFailureAlert: Identifiable, Equatable {
+    let id = UUID()
+    let message: String
+    let url: URL
+  }
 
   private final class PresentedSession {
     // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
@@ -83,15 +96,18 @@ struct PlaybackPresentationModifier: ViewModifier {
           set: {
             guard $0 == nil, let session = presented.session else { return }
             coordinator.endSession(session)
-          })
+          }),
+        onDismiss: {
+          presentPendingLibraryFailure()
+          // 收起完成时深链还在查：后面的失败提示要能直接弹，不能再等一次不会发生的 dismiss。
+          if playerSession == nil { wasPlayerPresented = false }
+        }
       ) { session in
         InAppPlaybackScreen(
           session: session,
           onExit: { notice in coordinator.endSession(session, notice: notice) },
-          onSwitchItem: { itemID, sourceID, position, episode, completion in
-            coordinator.switchItem(
-              to: itemID, mediaSourceID: sourceID, startPosition: position, episode: episode, in: session,
-              completion: completion)
+          onSwitchItem: { request, completion in
+            coordinator.switchItem(request, in: session, completion: completion)
           }
         )
         .onAppear { presented.session = session }
@@ -106,8 +122,35 @@ struct PlaybackPresentationModifier: ViewModifier {
       }
       .onChange(of: coordinator.failure) { _, failure in
         guard let failure else { return }
-        notificationManager.show(message: failure.message, type: .error)
+        if let url = failure.libraryAppURL {
+          pendingLibraryFailure = LibraryFailureAlert(message: failure.message, url: url)
+          // 本次播放没有盖过播放器时不会再有 dismiss 回调，直接弹；盖过的等收起完成再弹。
+          if playerSession == nil, !wasPlayerPresented { presentPendingLibraryFailure() }
+        } else {
+          notificationManager.show(message: failure.message, type: .error)
+        }
         coordinator.failure = nil
+      }
+      .alert(
+        "无法播放",
+        isPresented: Binding(
+          get: { libraryFailureAlert != nil },
+          set: { if !$0 { libraryFailureAlert = nil } }
+        ),
+        presenting: libraryFailureAlert
+      ) { failure in
+        Button {
+          openURL(failure.url) { accepted in
+            if !accepted {
+              notificationManager.show(message: MediaLibraryAppLink.openFailureMessage, type: .error)
+            }
+          }
+        } label: {
+          Label("跳转媒体库", systemImage: AppSymbol.openInLibrary)
+        }
+        Button("关闭", role: .cancel) {}
+      } message: { failure in
+        Text(failure.message)
       }
       .onChange(of: coordinator.notice) { _, notice in
         guard let notice else { return }
@@ -119,6 +162,9 @@ struct PlaybackPresentationModifier: ViewModifier {
   private func updateLoadingScreen(isBusy: Bool) {
     guard isBusy != showsLoadingScreen else { return }
     if isBusy {
+      // 新一次播放从「还没盖上播放器」开始；上一次没弹出来的失败提示也不能留到这次。
+      wasPlayerPresented = false
+      pendingLibraryFailure = nil
       withAnimation(PlaybackLoadingScreen.fadeIn) { showsLoadingScreen = true }
       return
     }
@@ -179,8 +225,17 @@ struct PlaybackPresentationModifier: ViewModifier {
       // 和弹出播放器同一次更新里收起下面的转圈：播放器盖在上面，看不出变化。全屏弹出后底下页面停在最后画出的那一帧，
       // 退出时播放器收起的一瞬间可能露出来，那一帧里也只有黑底，不会再看到转圈。
       hasShownPlayer = true
+      wasPlayerPresented = true
       playerSession = session
     }
+  }
+
+  private func presentPendingLibraryFailure() {
+    // 已经有 alert 在显示时先留着，等它关掉再弹，不能丢。调用处只在这两种时机调用：
+    // 本次播放没盖过播放器（直接弹）和播放器收起完成（`onDismiss`）。
+    guard let failure = pendingLibraryFailure, libraryFailureAlert == nil else { return }
+    pendingLibraryFailure = nil
+    libraryFailureAlert = failure
   }
 
   /// 准备期间底下的页面已禁用，焦点落在黑屏上，返回键由这里接住、取消准备。播放器出现后黑屏只是垫在下面，

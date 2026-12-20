@@ -24,7 +24,7 @@ final class PlaybackReporter {
   }
 
   /// 上报针对的条目：同一台服务器、同一个服务器用户的同一个条目。
-  struct Item: Hashable {
+  nonisolated struct Item: Hashable, Sendable {
     let server: URL
     let userID: String
     let itemID: String
@@ -34,6 +34,7 @@ final class PlaybackReporter {
     let sequence: Int
     let kind: Kind
     let item: Item
+    let update: Update?
     let work: @MainActor () async -> Void
   }
 
@@ -44,7 +45,32 @@ final class PlaybackReporter {
   }
 
   private var pending: [Job] = []
-  private var runningSequence: Int?
+  private var running: Job?
+
+  struct Update {
+    let target: PlaybackProgressKey
+    let progress: WatchProgress
+
+    init?(_ progress: WatchProgress?, for playback: PreparedPlayback) {
+      guard let progress, playback.stream.capabilities.contains(.writesProgress) else { return nil }
+      target = PlaybackProgressKey(playback.item, on: playback.connection, versionItemID: playback.versionSource.itemID)
+      self.progress = progress
+    }
+  }
+
+  var hasPendingProgress: Bool {
+    running?.update != nil || pending.contains { $0.update != nil }
+  }
+
+  var progressRead: PlaybackProgressRead {
+    var read = PlaybackProgressRead(scope: scope)
+    if let update = running?.update { read.include(update) }
+    for job in pending {
+      if let update = job.update { read.include(update) }
+    }
+    return read
+  }
+
   private var nextSequence = 0
   private var drainTask: Task<Void, Never>?
   private var waiters: [Waiter] = []
@@ -55,7 +81,9 @@ final class PlaybackReporter {
     self.scope = scope
   }
 
-  func enqueue(_ kind: Kind, for item: Item, _ work: @escaping @MainActor () async -> Void) {
+  func enqueue(
+    _ kind: Kind, for item: Item, update: Update? = nil, _ work: @escaping @MainActor () async -> Void
+  ) {
     guard scope.canContinue else { return }
     let superseded: Set<Kind>
     switch kind {
@@ -66,7 +94,7 @@ final class PlaybackReporter {
     if !superseded.isEmpty {
       pending.removeAll { $0.item == item && superseded.contains($0.kind) }
     }
-    pending.append(Job(sequence: nextSequence, kind: kind, item: item, work: work))
+    pending.append(Job(sequence: nextSequence, kind: kind, item: item, update: update, work: work))
     nextSequence += 1
     resumeFinishedWaiters()
     if drainTask == nil {
@@ -99,9 +127,12 @@ final class PlaybackReporter {
         break
       }
       let job = pending.removeFirst()
-      runningSequence = job.sequence
+      running = job
       await job.work()
-      runningSequence = nil
+      if let update = job.update, update.progress.itemID != update.target.primary.itemID {
+        scope.partCache.invalidate { $0.target == update.target }
+      }
+      running = nil
       resumeFinishedWaiters()
     }
     drainTask = nil
@@ -112,13 +143,13 @@ final class PlaybackReporter {
     pending.removeAll()
     drainTask?.cancel()
     drainTask = nil
-    runningSequence = nil
+    running = nil
     resumeFinishedWaiters()
   }
 
   /// 队列先进先出：序号不大于 `sequence` 的都已发完或被丢弃，等价于正在发送的和排在最前的都比它新。
   private func isFinished(through sequence: Int) -> Bool {
-    if let runningSequence, runningSequence <= sequence { return false }
+    if let running, running.sequence <= sequence { return false }
     guard let first = pending.first else { return true }
     return first.sequence > sequence
   }

@@ -349,7 +349,7 @@ extension VideoPlayer {
         /// Keep hidden progress mounted without observing the live timeline.
         /// Playback actions and new scrubs must still use the session's time.
         var playbackSeconds: Duration {
-            isPresentingProgress ? mediaSession?.seconds ?? .zero : hiddenPlaybackSeconds
+            isPresentingProgress ? mediaSession?.timelineSeconds ?? .zero : hiddenPlaybackSeconds
         }
 
         var scrubbedSeconds: Duration {
@@ -390,6 +390,16 @@ extension VideoPlayer {
 
 
         private(set) var scrubOriginSeconds: Duration?
+        // 一次手势内固定时间坐标。后台刚补齐分段、引擎修正片长时，已选的位置仍指向原来的文件。
+        private var scrubTimeline: PlaybackTimeline?
+
+        var progressTimeline: PlaybackTimeline? {
+            isScrubbing ? scrubTimeline : mediaSession?.timeline
+        }
+
+        var progressRuntime: Duration? {
+            progressTimeline?.duration ?? mediaSession?.runtime
+        }
 
         /// 正在快退、快进（按住左右键开始）；拖动中但没有自动移动时为 nil。
         private(set) var scan: Scan?
@@ -405,7 +415,8 @@ extension VideoPlayer {
         func beginScrub() {
             guard !isScrubbing, !isGestureLocked, mediaSession?.canSeek == true else { return }
 
-            scrubOriginSeconds = mediaSession?.seconds
+            scrubTimeline = mediaSession?.timeline
+            scrubOriginSeconds = mediaSession?.timelineSeconds
             scrubPosition = scrubOriginSeconds
         }
 
@@ -414,8 +425,9 @@ extension VideoPlayer {
             guard isScrubbing else { return }
 
             let target = scrubbedSeconds
+            let timeline = scrubTimeline
             discardScrub()
-            mediaSession?.seek(to: target)
+            mediaSession?.seekOnTimeline(to: target, using: timeline)
 
             if resumePlayback {
                 mediaSession?.setPlaybackRequestStatus(status: .playing)
@@ -427,12 +439,13 @@ extension VideoPlayer {
             guard isScrubbing else { return }
 
             let origin = scrubOriginSeconds
+            let timeline = scrubTimeline
             let seeksBack = scanHasSeeked
             let resumesPlayback = scanResumesPlayback
             discardScrub()
 
             if seeksBack, let origin {
-                mediaSession?.seek(to: origin)
+                mediaSession?.seekOnTimeline(to: origin, using: timeline)
             }
             if resumesPlayback {
                 mediaSession?.setPlaybackRequestStatus(status: .playing)
@@ -446,19 +459,20 @@ extension VideoPlayer {
             scanResumesPlayback = false
             scrubPosition = nil
             scrubOriginSeconds = nil
+            scrubTimeline = nil
         }
 
         /// 拖动中点一下左右键：拖动位置前后挪一格，不跳转。和快进一样停在片尾前 `Scan.endMargin`，确认后不会被当成播完。
         func moveScrub(by offset: Duration) {
             guard isScrubbing else { return }
 
-            let upper = Scan.upperBound(runtime: mediaSession?.runtime ?? .zero)
+            let upper = Scan.upperBound(runtime: progressRuntime ?? .zero)
             scrubPosition = min(max(scrubbedSeconds + offset, .zero), upper)
         }
 
         /// 按住左右键：开始快退、快进。画面暂停，进度条按倍速移动（见 `Scan`）。
         func beginScan(_ direction: Scan.Direction) {
-            guard let mediaSession, mediaSession.canSeek, mediaSession.runtime != nil else { return }
+            guard let mediaSession, mediaSession.canSeek, progressRuntime != nil else { return }
 
             if !isScrubbing {
                 let wasPlaying = mediaSession.playbackRequestStatus == .playing
@@ -507,7 +521,7 @@ extension VideoPlayer {
                           let scan = self.scan,
                           let position = self.scrubPosition,
                           let mediaSession = self.mediaSession,
-                          let runtime = mediaSession.runtime
+                          let runtime = self.progressRuntime
                     else { return }
 
                     let now = clock.now
@@ -521,7 +535,7 @@ extension VideoPlayer {
                     if reachedBound || now - lastSeek >= Scan.seekInterval,
                        Scan.canSeek(to: target, runtime: runtime)
                     {
-                        if mediaSession.seek(to: target) {
+                        if mediaSession.seekOnTimeline(to: target, using: self.scrubTimeline, preview: true) {
                             self.scanHasSeeked = true
                         }
                         lastSeek = now
@@ -620,6 +634,15 @@ extension VideoPlayer {
                     mediaSession?.chapters.isShown
                 } onChange: { [weak self] _ in
                     self?.supplementsDidChange()
+                },
+                // 播放中断：收起控制层和面板，中断 Sheet 后面只留停住的画面。
+                ObservationToken { [weak mediaSession] in
+                    mediaSession?.interruptionMessage != nil
+                } onChange: { [weak self] interrupted in
+                    guard let self, interrupted, presentation != .hidden else { return }
+
+                    discardScrub()
+                    hideControls()
                 },
                 ObservationToken { [weak mediaSession] in
                     mediaSession?.playbackRequestStatus
@@ -799,6 +822,8 @@ extension VideoPlayer {
         }
 
         private func transition(to presentation: Presentation, focusesProgress: Bool = true) {
+            // 中断期间暂停、重试加载和缓冲都会要求露出控制层，一律保持收起，直到中断解除。
+            let presentation = mediaSession?.interruptionMessage == nil ? presentation : .hidden
 
             let wasPresentingSupplement = isPresentingSupplement
             let wasPresentingProgress = isPresentingProgress
@@ -904,7 +929,7 @@ extension VideoPlayer {
                 return
             }
 
-            hiddenPlaybackSeconds = mediaSession?.seconds ?? .zero
+            hiddenPlaybackSeconds = mediaSession?.timelineSeconds ?? .zero
         }
     }
 }

@@ -10,14 +10,16 @@ struct EmbyConnector: MediaServerConnector {
     let clients = candidateBaseURLs.map {
       EmbyClient(baseURL: $0, apiKey: apiKey, session: session)
     }
-    let probe = await PreferredReachability.first(of: clients, grace: MediaServerHTTP.preferredAddressGrace) {
+    let probe = await PreferredReachability.first(of: clients, grace: MediaServerHTTP.preferredAddressGrace) { client in
       try await validate()
-      _ = try await $0.publicSystemInfo()
+      let info = try await client.publicSystemInfo()
+      return (client, info.id?.nilIfBlank)
     }
     let client: EmbyClient
+    let serverID: String?
     switch probe {
     case .success(let reachable):
-      client = reachable
+      (client, serverID) = reachable
     case .failure(let failures):
       // 有地址连上了、但证书、回包或状态码不对时报这个原因，比“连不上”更能说明问题；都只是连不上（或被系统拦截）时报连不上。
       let reasons = failures.errors.compactMap { ($0 as? EmbyClientError)?.reason }
@@ -37,7 +39,7 @@ struct EmbyConnector: MediaServerConnector {
     guard let user = EmbyUser.select(from: users, preferredNames: [preferredUserName, config.username]) else {
       throw PlaybackError.noServerUser(server: server.name)
     }
-    return EmbyServerConnection(serverName: server.name, client: client, userID: user.id)
+    return EmbyServerConnection(serverName: server.name, client: client, userID: user.id, serverID: serverID)
   }
 }
 
@@ -47,6 +49,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   let serverName: String
   let client: EmbyClient
   let userID: String
+  private(set) var serverID: String? = nil
 
   var reportingServer: URL { client.baseURL }
   /// Emby 直连的能力全开。
@@ -70,6 +73,12 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   func item(id: String, timeout: TimeInterval?) async throws -> ServerMediaItem? {
     try await perform(.readItem) { try await client.item(id: id, userID: userID, timeout: timeout) }?
       .serverItem(image: imageURL)
+  }
+
+  func additionalParts(itemID: String) async throws -> [PlaybackPart] {
+    try await perform(.readItem) {
+      try await client.additionalParts(itemID: itemID, userID: userID)
+    }.map { PlaybackPart($0.serverItem()) }
   }
 
   func items(ids: [String]) async throws -> [ServerMediaItem] {
@@ -109,16 +118,41 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     { [client] itemID, index, tag in client.chapterImageURL(itemID: itemID, index: index, tag: tag) }
   }
 
-  /// 声明任何视频都可以直接播放（播放器直连原文件），并关闭重新封装和转码，Emby 不会为此启动转码任务。
-  func prepareStream(for item: ServerMediaItem, version: PlaybackVersionPolicy.Preference) async throws -> PreparedStream {
-    let info = try await perform(.readPlaybackInfo) { try await client.playbackInfo(itemID: item.id, userID: userID) }
+  private func playbackInfo(for item: ServerMediaItem, isPlayback: Bool = true) async throws -> EmbyPlaybackInfo {
+    let info = try await perform(.readPlaybackInfo) {
+      try await client.playbackInfo(itemID: item.id, userID: userID, isPlayback: isPlayback)
+    }
     if let code = info.errorCode, !code.isEmpty, info.mediaSources.isEmpty {
       throw PlaybackError.server("媒体服务器“\(serverName)”拒绝播放：\(code)")
     }
-    let selection: EmbyDirectPlay.Selection
+    return info
+  }
+
+  private func sources(in info: EmbyPlaybackInfo, for item: ServerMediaItem) -> [ServerMediaSource] {
+    let fallbackItemID = info.hasSingleSource ? item.id : nil
+    return info.mediaSources.map { source in
+      let positions = Set(resolvedExternalSubtitles(of: source).map { $0.position })
+      return source.serverSource(
+        fallbackItemID: fallbackItemID, chapterImage: chapterImageURL,
+        playableExternalSubtitlePositions: positions)
+    }
+  }
+
+  func playbackVersions(for item: ServerMediaItem, isPlayback: Bool) async throws -> PlaybackVersions {
+    let info = try await playbackInfo(for: item, isPlayback: isPlayback)
+    let sources = sources(in: info, for: item)
+    return PlaybackVersions(sources: sources) { version in
+      let selection = try selectVersion(version, in: info)
+      return try await preparedStream(for: item, info: info, sources: sources, selection: selection, version: version)
+    }
+  }
+
+  private func selectVersion(
+    _ version: PlaybackVersionPolicy.Preference, in info: EmbyPlaybackInfo
+  ) throws -> EmbyDirectPlay.Selection {
     let result: Result<EmbyDirectPlay.Selection, PlaybackUnsupported>
     switch version {
-    case .manual(let id):
+    case .manual(let id), .fallback(let id):
       let matches = info.mediaSources.filter { $0.id == id }
       guard matches.count == 1, let requested = matches.first else {
         throw PlaybackError.server("所选版本已不可用，请重新选择版本")
@@ -130,18 +164,38 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       result = EmbyDirectPlay.select(from: info.mediaSources)
     }
     switch result {
-    case .success(let value): selection = value
+    case .success(let value): return value
     case .failure(let reason): throw PlaybackError.unsupported(reason)
     }
+  }
+
+  /// 首帧前失败后按自动选版顺序准备下一个可播正片版本；没有剩余版本时返回 nil。
+  /// `excluding` 是本次起播已经试过的版本，每个版本只试一次。
+  func prepareFallbackStream(
+    for item: ServerMediaItem, excluding: Set<String>
+  ) async throws -> PreparedStream? {
+    let info = try await playbackInfo(for: item)
+    // 自动换版只试正片；明确标为花絮的版本留在菜单里手选。
+    let featureSources = info.mediaSources.filter { $0.versionHint != .extra }
+    guard let selection = try? EmbyDirectPlay.select(from: featureSources, excluding: excluding).get()
+    else { return nil }
+    return try await preparedStream(
+      for: item, info: info, sources: sources(in: info, for: item), selection: selection,
+      version: .fallback(selection.source.id))
+  }
+
+  private func preparedStream(
+    for item: ServerMediaItem, info: EmbyPlaybackInfo, sources: [ServerMediaSource],
+    selection: EmbyDirectPlay.Selection, version: PlaybackVersionPolicy.Preference
+  ) async throws -> PreparedStream {
     if selection.source.isUnresolvedSTRM {
       Logger.info("[Playback] Emby 尚未读到 STRM 的媒体信息，尝试由服务器取流")
     }
     let streamURL = try await perform(.readPlaybackInfo) {
       try client.directStreamURL(itemID: item.id, selection: selection, playSessionID: info.playSessionID)
     }
-    let fallbackItemID = info.mediaSources.count == 1 ? item.id : nil
-    // 选中版本先解析一次用于播放载荷；版本列表再各自解析用于轨道准入。两处用同一套规则，
-    // 保证 `ServerMediaSource.tracks` 和 `PlaybackPayload.externalSubtitles` 的准入一致。
+    let fallbackItemID = info.hasSingleSource ? item.id : nil
+    // 与版本列表共用外挂字幕准入规则，保证轨道表和播放载荷一致。
     let selectedSubtitles = resolvedExternalSubtitles(of: selection.source)
     logSkippedExternalSubtitles(
       in: selection.source, resolvedPositions: Set(selectedSubtitles.map { $0.position }))
@@ -150,12 +204,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       source: selection.source.serverSource(
         fallbackItemID: fallbackItemID, chapterImage: chapterImageURL,
         playableExternalSubtitlePositions: Set(selectedSubtitles.map { $0.position })),
-      sources: info.mediaSources.map { source in
-        let positions = Set(resolvedExternalSubtitles(of: source).map { $0.position })
-        return source.serverSource(
-          fallbackItemID: fallbackItemID, chapterImage: chapterImageURL,
-          playableExternalSubtitlePositions: positions)
-      },
+      sources: sources,
       playSessionID: info.playSessionID,
       primary: PlaybackRoute(
         kind: .embyDirect,
@@ -240,7 +289,9 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     try await perform(.report) { try await client.report(endpoint, body: body) }
   }
 
-  /// 先上报停止，再写回观看进度：写回不会被停止上报刚更新的数据盖掉。
+  /// Stopped 表示当前流的实际停止位置。只有独立的用户进度才写 UserData，首帧前失败不写。
+  /// 系统 API Key 的 Emby 样本中，分别上报 0、74、115 秒后，用户续播点均保持 74 秒。
+  /// 其他认证方式可能关联用户，有进度时仍按先停止、后写回的顺序发送。
   func finish(_ ending: PlaybackEnd) async {
     if ending.stream.capabilities.contains(.reportsSession) {
       do {
@@ -250,7 +301,9 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
         Logger.warning("[Playback] 播放状态上报：\(error.localizedDescription)")
       }
     }
-    await saveProgress(ending.stream, progress: ending.progress)
+    if let progress = ending.progress {
+      await saveProgress(ending.stream, progress: progress)
+    }
   }
 
   func saveProgress(_ stream: PreparedStream, progress: WatchProgress) async {

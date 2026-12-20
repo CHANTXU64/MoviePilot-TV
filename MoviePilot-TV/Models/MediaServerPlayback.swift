@@ -299,6 +299,16 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
 
   /// 服务器自己的条目 ID
   let id: String
+  var partCount: Int?
+  /// 分段数量是服务器声明的事实，列表不可用时仍保留，不能据首段推断整部已看完。
+  var partList: PlaybackPartList = .unresolved
+  var parts: [PlaybackPart] {
+    get {
+      if case .loaded(let parts) = partList { return parts }
+      return []
+    }
+    set { partList = newValue.isEmpty ? .unresolved : .loaded(newValue) }
+  }
   let kind: Kind
   let name: String?
   /// 剧集所属剧名
@@ -311,12 +321,12 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   /// 片长（秒）；服务器还没分析出时为 nil。
   let runtimeSeconds: Double?
   /// 服务器记录的续播位置（秒），没有时为 0。
-  let resumePositionSeconds: Double
+  private(set) var resumePositionSeconds: Double
   /// 服务器上这个用户已看完（标记为已播放）。详情页「继续播放」据此找接着看的那一集，见 `PlaybackEpisodeProgress.upNext`。
-  let played: Bool
+  private(set) var played: Bool
   /// 这个用户最后一次播放它的时间；服务器没给或读不出时为 nil。同一集的两份文件一份看完、一份看到一半时，
   /// 据此分辨是重新在看还是旧续播点（见 `PlaybackEpisodeProgress`）。
-  let lastPlayedAt: Date?
+  private(set) var lastPlayedAt: Date?
   /// 服务器上只有元数据、没有文件（缺失的集）时为 false。
   let hasFile: Bool
   /// 外部编号：规范来源（见 `ExternalMediaID.normalizedSource`）→ 有效编号。
@@ -369,6 +379,20 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
     self.officialRating = trimmedNonEmpty([officialRating])
     self.posterURL = posterURL
     self.thumbnailURL = thumbnailURL
+  }
+
+  /// 第一段写回主条目，后续段各有自己的写入目标。合并时保留本次读取的文件列表和其他段的记录。
+  mutating func record(_ progress: WatchProgress) {
+    if progress.itemID == id {
+      var first = parts.first ?? PlaybackPart(self)
+      first.record(progress)
+      resumePositionSeconds = first.position
+      played = first.played
+      lastPlayedAt = first.lastPlayedAt
+      if !parts.isEmpty { parts[0] = first }
+    } else if let index = parts.indices.dropFirst().first(where: { parts[$0].id == progress.itemID }) {
+      parts[index].record(progress)
+    }
   }
 
   /// 服务器上的展示信息，MoviePilot 没有的项用它补（见 `PlaybackMetadata.filling(_:)`）。
@@ -448,36 +472,38 @@ nonisolated struct PlaybackMetadata: Equatable, Sendable {
   /// 播放器标题：电影只有片名；剧集主标题是「第 N 季 第 M 集 · 集名」，副标题是剧名。
   func playerTitles(isEpisode: Bool) -> (primary: String, secondary: String?) {
     guard isEpisode else { return (title ?? "", nil) }
-    return PlaybackTitles.episode(
-      name: title, seasonNumber: seasonNumber, episodeNumber: episodeNumber, seriesName: seriesName)
+    let parts = episodeTitleParts
+    return (PlaybackTitles.join([parts.numbers, parts.name]), parts.series)
+  }
+
+  /// 窄面板里让集名单独占一行，省略占位集名时则在季集号前换行。
+  /// 剧名和集名本身也可能带「·」，按原始字段分行。
+  var episodeTitleLines: (heading: String, detail: String)? {
+    let parts = episodeTitleParts
+    let heading = PlaybackTitles.join([parts.series, parts.name == nil ? nil : parts.numbers])
+    guard !heading.isEmpty, let detail = parts.name ?? parts.numbers else { return nil }
+    return (heading, detail)
+  }
+
+  private var episodeTitleParts: (series: String?, numbers: String?, name: String?) {
+    let numbers = episodeNumber.map { episode in
+      (seasonNumber.map { "第 \($0) 季 " } ?? "") + "第 \(episode) 集"
+    }
+    let name = trimmedNonEmpty([title]).flatMap { name in
+      numbers != nil && PlaybackTitles.isPlaceholderEpisodeName(name, episodeNumber: episodeNumber) ? nil : name
+    }
+    return (trimmedNonEmpty([seriesName]), numbers, name)
   }
 }
 
 /// 剧集标题的拼法，服务器条目和 MoviePilot 集列表共用。
 nonisolated enum PlaybackTitles {
-  /// 主标题是「第 N 季 第 M 集 · 集名」，副标题是剧名。集名只是「第 M 集」「Episode M」这类占位时省略，避免重复。
-  static func episode(
-    name: String?, seasonNumber: Int?, episodeNumber: Int?, seriesName: String?
-  ) -> (primary: String, secondary: String?) {
-    var parts: [String] = []
-    if let season = seasonNumber, let episode = episodeNumber {
-      parts.append("第 \(season) 季 第 \(episode) 集")
-    } else if let episode = episodeNumber {
-      parts.append("第 \(episode) 集")
-    }
-    if let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
-      parts.isEmpty || !isPlaceholderEpisodeName(name, episodeNumber: episodeNumber)
-    {
-      parts.append(name)
-    }
-    return (parts.joined(separator: " · "), trimmedNonEmpty([seriesName]))
+  static func singleLine(_ titles: (primary: String, secondary: String?)) -> String {
+    join([titles.secondary, titles.primary])
   }
 
-  static func singleLine(_ titles: (primary: String, secondary: String?)) -> String {
-    [titles.secondary, titles.primary]
-      .compactMap { $0 }
-      .filter { !$0.isEmpty }
-      .joined(separator: " · ")
+  static func join(_ parts: [String?]) -> String {
+    parts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
   }
 
   /// 「第1集」「第一集」「第 1 话」「Episode 1」「EP01」「E1」这类没有信息量的集名。
@@ -586,9 +612,15 @@ nonisolated struct ServerStream: Equatable, Sendable {
 /// 条目的一个版本（片源）。
 nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   let id: String
+  /// 该版本所属条目，用于读取其分段。与媒体源 ID 各自独立。
+  let itemID: String?
   /// 版本名（如「4K HDR」「1080p」），播放设置里的版本选择用它。
   let name: String?
   let container: String?
+  /// 版本标签不含菜单补出的格式说明，视频参数来自该版本的主视频流。
+  let versionLabel: String?
+  let videoWidth: Int?
+  let dynamicRange: PlaybackVersionPolicy.DynamicRange?
   /// 不能直连原文件的原因；nil 表示可以直连。
   let unsupportedReason: PlaybackUnsupported?
   /// 服务器是否从远端取源、是否声明可以直放。只用于取流失败时区分提示。
@@ -614,15 +646,20 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   let defaultSubtitleStreamIndex: Int?
 
   init(
-    id: String, name: String? = nil, container: String? = nil, unsupportedReason: PlaybackUnsupported? = nil,
+    id: String, itemID: String? = nil, name: String? = nil, container: String? = nil, unsupportedReason: PlaybackUnsupported? = nil,
     isRemote: Bool = false, supportsDirectPlay: Bool? = nil,
     runtimeSeconds: Double? = nil, chapters: [ServerChapter] = [], markers: [PlaybackMarker] = [],
     streams: [ServerStream] = [], tracks: [ServerTrack] = [], defaultAudioStreamIndex: Int? = nil,
-    defaultSubtitleStreamIndex: Int? = nil, versionHint: PlaybackVersionPolicy.Hint? = nil
+    defaultSubtitleStreamIndex: Int? = nil, versionHint: PlaybackVersionPolicy.Hint? = nil,
+    versionLabel: String? = nil, videoWidth: Int? = nil, dynamicRange: PlaybackVersionPolicy.DynamicRange? = nil
   ) {
     self.id = id
     self.name = name
     self.container = container
+    self.itemID = itemID
+    self.versionLabel = versionLabel
+    self.videoWidth = videoWidth
+    self.dynamicRange = dynamicRange
     self.unsupportedReason = unsupportedReason
     self.isRemote = isRemote
     self.supportsDirectPlay = supportsDirectPlay
@@ -808,7 +845,7 @@ nonisolated enum PlaybackEpisodeProgress {
     let slots = orderedSlots(items)
     guard let last = slots.lastIndex(where: \.isReached), !slots[last].resumable else { return nil }
     let reached = position(slots[last].item)
-    return episodePool(items).filter { isWatched($0) && position($0) <= reached }.max { lhs, rhs in
+    return episodePool(items).filter { $0.watchState.completed && position($0) <= reached }.max { lhs, rhs in
       (lhs.seasonNumber ?? 0, lastEpisode(lhs) ?? 0) < (rhs.seasonNumber ?? 0, lastEpisode(rhs) ?? 0)
     }
   }
@@ -816,15 +853,6 @@ nonisolated enum PlaybackEpisodeProgress {
   /// 文件在剧里的位置（季号、起始集号），缺编号的排最后。
   private static func position(_ item: ServerMediaItem) -> (Int, Int) {
     (item.seasonNumber ?? Int.max, item.episodeNumber ?? Int.max)
-  }
-
-  private static func resumePosition(_ item: ServerMediaItem) -> Double? {
-    PlaybackResumePolicy.resumePosition(positionSeconds: item.resumePositionSeconds, durationSeconds: item.runtimeSeconds)
-  }
-
-  private static func isWatched(_ item: ServerMediaItem) -> Bool {
-    item.played
-      || PlaybackResumePolicy.isCompleted(positionSeconds: item.resumePositionSeconds, durationSeconds: item.runtimeSeconds)
   }
 
   /// 文件最后包含到第几集（一个文件含多集时是 `episodeNumberEnd`）。
@@ -871,10 +899,10 @@ nonisolated enum PlaybackEpisodeProgress {
     let pool = episodePool(items)
     // 按季记看完的集号区间（和最后播放时间），不逐集展开：服务器给的结束集号异常大时也不会卡住。
     var covered: [Int: [(range: ClosedRange<Int>, playedAt: Date?)]] = [:]
-    for item in pool where isWatched(item) {
+    for item in pool where item.watchState.completed {
       guard let season = item.seasonNumber, let first = item.episodeNumber, let last = lastEpisode(item), last >= first
       else { continue }
-      covered[season, default: []].append((first...last, item.lastPlayedAt))
+      covered[season, default: []].append((first...last, item.watchState.lastPlayedAt))
     }
     var keys: [String: Int] = [:]
     var groups: [[ServerMediaItem]] = []
@@ -897,21 +925,25 @@ nonisolated enum PlaybackEpisodeProgress {
         first.episodeNumber.map { episode in covered[season]?.filter { $0.range.contains(episode) } ?? [] }
       } ?? []
       let isCovered = !coveringWatched.isEmpty
-      let resumable = copies.filter { resumePosition($0) != nil }
+      let resumable = copies.filter { $0.watchState.resumes }
       // 重新在看：看到一半的那份比每一份看完的都播得晚（时间都读得到）。
       let rewatched = resumable.filter { copy in
-        guard let resumedAt = copy.lastPlayedAt, isCovered || copies.contains(where: isWatched) else { return false }
+        guard let resumedAt = copy.watchState.lastPlayedAt,
+          isCovered || copies.contains(where: \.watchState.completed)
+        else { return false }
         return coveringWatched.allSatisfy { $0.playedAt.map { resumedAt > $0 } ?? false }
-          && copies.filter(isWatched).allSatisfy { $0.lastPlayedAt.map { resumedAt > $0 } ?? false }
+          && copies.filter(\.watchState.completed).allSatisfy { $0.watchState.lastPlayedAt.map { resumedAt > $0 } ?? false }
       }
-      if let latest = rewatched.max(by: { ($0.lastPlayedAt ?? .distantPast) < ($1.lastPlayedAt ?? .distantPast) }) {
+      if let latest = rewatched.max(by: {
+        ($0.watchState.lastPlayedAt ?? .distantPast) < ($1.watchState.lastPlayedAt ?? .distantPast)
+      }) {
         return Slot(item: latest, watched: false, covered: false, resumable: true)
       }
-      if let watched = copies.filter(isWatched).max(by: { (lastEpisode($0) ?? 0) < (lastEpisode($1) ?? 0) }) {
+      if let watched = copies.filter(\.watchState.completed).max(by: { (lastEpisode($0) ?? 0) < (lastEpisode($1) ?? 0) }) {
         return Slot(item: watched, watched: true, covered: false, resumable: false)
       }
       if isCovered { return Slot(item: first, watched: false, covered: true, resumable: false) }
-      if let resumed = resumable.max(by: { $0.resumePositionSeconds < $1.resumePositionSeconds }) {
+      if let resumed = resumable.max(by: { $0.watchState.watchedSeconds < $1.watchState.watchedSeconds }) {
         return Slot(item: resumed, watched: false, covered: false, resumable: true)
       }
       return Slot(item: first, watched: false, covered: false, resumable: false)

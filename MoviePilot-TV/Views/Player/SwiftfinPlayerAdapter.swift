@@ -35,12 +35,27 @@ struct InAppPlaybackScreen: View {
     ZStack {
       if let mediaSession {
         VideoPlayer(mediaSession: mediaSession)
+          .disabled(mediaSession.interruptionMessage != nil)
+          .accessibilityHidden(mediaSession.interruptionMessage != nil)
       }
       // 和外层起播前的黑屏是同一个样子，播放器盖上来时看不出换了一层；从第一帧起就在，中途不换视图。
       // 揭开不带过渡，直接出画面。
       if let startupCover {
         PlaybackLoadingScreen(showsIndicator: startupCover == .loading)
           .transition(.asymmetric(insertion: .opacity, removal: .identity))
+      }
+    }
+    // 和 App 里其他面板一样用 Sheet，底下停着的播放器由系统压暗。返回键关闭 Sheet 就是退出播放；
+    // 重试成功时会话清掉中断，Sheet 随之收起，不经过这里的 set。
+    .sheet(isPresented: Binding(
+      get: { mediaSession?.interruptionMessage != nil },
+      set: { presented in
+        guard !presented, let mediaSession, mediaSession.interruptionMessage != nil else { return }
+        mediaSession.stop()
+      }
+    )) {
+      if let mediaSession {
+        PlaybackInterruptionView(mediaSession: mediaSession)
       }
     }
     .onAppear {
@@ -135,8 +150,7 @@ final class MediaSession {
 
   /// 换集、换版本：交给 `PlaybackCoordinator.switchItem`。按集播放时带上 MoviePilot 集列表里的那一集和它所在那一季的列表。
   typealias SwitchItem = (
-    _ itemID: String, _ mediaSourceID: String?, _ startPosition: Double, _ episode: QueuedEpisode?,
-    _ completion: @escaping (PlaybackCoordinator.SwitchResult) -> Void
+    _ request: PlaybackSwitch, _ completion: @escaping (PlaybackCoordinator.SwitchResult) -> Void
   ) -> Void
 
   /// 退出播放，交给 `PlaybackCoordinator.endSession`。`notice` 是要告诉用户的说明（比如下一集在另一台服务器上）。
@@ -199,9 +213,9 @@ final class MediaSession {
   /// 播放器报告的播放位置，变化满 `positionPublishStep` 才更新（见 `publishPosition`）。只有进度条和时间读它。
   private var observedPosition: Duration = .zero
   /// 界面显示的跳转目标；播放器完成跳转后清空。
-  private struct SeekTarget: Equatable {
-    let position: Duration
-    let discChapterID: Int?
+  private enum SeekTarget: Equatable {
+    case local(Duration, discChapterID: Int?)
+    case part(id: String, local: Duration, elapsed: Duration)
   }
   private var pendingSeek: SeekTarget?
   private(set) var isStopped = false
@@ -209,8 +223,22 @@ final class MediaSession {
   private var hasStarted = false
   /// 正在为换集、换版本解析新条目。
   private var isSwitchingItem = false
+
+  enum InterruptionAction: Equatable {
+    case retry
+    case version(String)
+    case openLibrary
+  }
+
+  private(set) var interruptionAction: InterruptionAction?
+  private(set) var interruptionMessage: String?
+  private(set) var interruptedItem: MediaPlayerItem?
+  /// 中断面板收起期间播放条目可能已经替换，显示时间沿用发生中断时的累计时间轴。
+  private(set) var interruptionElapsed: Duration = .zero
   /// 起播遮挡：从起播到首帧备好整屏盖住（见 `coverUntilStartupSettles`），nil 是已揭开。只是遮挡，不影响播放。
   private(set) var startupCover: StartupCover? = .loading
+  /// 当前文件的提示。起播遮挡揭开前，换版和分段提示可能先后到达。
+  private(set) var playbackNotice: String?
 
   @ObservationIgnored private let playerAdapter: AetherPlayerAdapter
   @ObservationIgnored private let startupTiming: DisplayModeGate.Timing
@@ -244,9 +272,21 @@ final class MediaSession {
     enginePlayer = player
     playerAdapter = AetherPlayerAdapter(player: player)
     userSession = UserSession(session: session)
+    session.onAutomaticItemReplaced = { [weak self] in self?.itemDidChange(keepingPlaybackStatus: true) }
+    session.onInterruption = { [weak self] event in self?.presentInterruption(event) }
+    session.onNotice = { [weak self] message in
+      guard let self else { return }
+      self.playbackNotice = self.playbackNotice.map { $0 + "。" + message } ?? message
+    }
   }
 
   var player: (any MediaPlayer)? { playerAdapter }
+
+  /// 取出并清空待显示的提示。起播遮挡还没揭开时由界面稍后再取，避免提示条被遮挡。
+  func consumePlaybackNotice() -> String? {
+    defer { playbackNotice = nil }
+    return playbackNotice
+  }
 
   var effectiveRate: Double {
     let range = playerAdapter.supportedRates
@@ -254,7 +294,7 @@ final class MediaSession {
   }
 
   /// 所播文件的片长（见 `PlaybackDuration`）：起播后以播放器读到的为准，之前用所选片源的。
-  /// 进度条、跳转上限、跳过片头片尾、信息面板的片长和结束时间都读这里，与看完判定同一个值。
+  /// 章节、片头片尾和引擎定位只用当前文件的时间。整部片的进度另由 timeline 换算。
   var runtime: Duration? {
     session.playback.durationSeconds(playerSeconds: playbackState.duration?.seconds).map { .seconds($0) }
   }
@@ -285,12 +325,27 @@ final class MediaSession {
     if isStopped { return .stopped }
     guard hasStarted else { return .initial }
     if isSwitchingItem { return .loadingItem }
+    if interruptionMessage != nil { return .error }
     return playbackState.isReady ? .playback : .preparing
   }
 
-  /// 当前显示的播放位置：有未完成的跳转时是跳转目标。
+  /// 当前文件的时间。跨段跳转尚未交接时，原文件的章节和上报都不能读到目标段的位置。
   var seconds: Duration {
-    pendingSeek?.position ?? observedPosition
+    if case .local(let position, _) = pendingSeek { return position }
+    return observedPosition
+  }
+
+  var timeline: PlaybackTimeline? {
+    guard let playbackItem, let id = playbackItem.selectedPartID,
+      !session.isPlayingExtra, !session.isPlayingSecondaryTitle else { return nil }
+    return PlaybackTimeline(parts: playbackItem.parts, currentID: id, currentDuration: runtime)
+  }
+
+  var timelineRuntime: Duration? { timeline?.duration ?? runtime }
+
+  var timelineSeconds: Duration {
+    if case .part(_, _, let elapsed) = pendingSeek { return elapsed }
+    return timeline?.elapsed(seconds) ?? seconds
   }
 
   var isSeeking: Bool { pendingSeek != nil }
@@ -329,24 +384,26 @@ final class MediaSession {
   }
 
   /// 会话已换成新条目（播放中换集、换版本后），上一条目已由会话上报停止：重建条目状态并起播。
-  private func itemDidChange() {
-    isSwitchingItem = false
+  private func itemDidChange(keepingPlaybackStatus: Bool, sameSource: Bool = false) {
+    // 中断恢复时拿到播放地址仍可能打不开文件。继续显示原面板和准备状态，等新画面就绪。
+    isSwitchingItem = interruptionMessage != nil
     currentItemEnded = false
-    seekTask?.cancel()
-    seekTask = nil
-    pendingSeek = nil
+    cancelPendingSeek()
     pendingPlaybackStatus = nil
-    playsAfterSeek = false
-    playbackRequestStatus = .playing
+    if !keepingPlaybackStatus { playbackRequestStatus = .playing }
     guard hasStarted else { return }
-    loadCurrentItem()
+    loadCurrentItem(sameSource: sameSource)
   }
 
   /// 起播会话里的当前条目，首次起播和换集、换版本共用。倍速在载入后由播放器重新设上（引擎每次载入回到 1 倍速）。
-  private func loadCurrentItem() {
-    prepareItem()
+  private func loadCurrentItem(sameSource: Bool = false) {
+    playbackNotice = nil
+    prepareItem(previous: sameSource ? playbackItem : nil)
     enginePlayer.setRate(effectiveRate)
-    session.start()
+    observedPosition = .seconds(session.startSeconds)
+    session.start(autoplay: playbackRequestStatus == .playing) { [weak playbackItem] parts in
+      playbackItem?.parts = parts
+    }
     coverUntilStartupSettles()
     refreshPlaybackState()
   }
@@ -389,13 +446,13 @@ final class MediaSession {
   private func finish(notice: String?) {
     guard !isStopped else { return }
     isStopped = true
+    interruptionAction = nil
+    interruptedItem = nil
     nextLookupTask?.cancel()
     nextLookupTask = nil
     displayTask?.cancel()
     displayTask = nil
-    seekTask?.cancel()
-    seekTask = nil
-    pendingSeek = nil
+    cancelPendingSeek()
     eventObservation = nil
     positionObservation = nil
     itemObservations.removeAll()
@@ -420,7 +477,7 @@ final class MediaSession {
   }
 
   /// 为当前条目建立 `MediaPlayerItem`、片段与队列观察。
-  private func prepareItem() {
+  private func prepareItem(previous: MediaPlayerItem?) {
     itemObservations.removeAll()
     embeddedChapters = nil
     var baseItem = BaseItemDto.playback(session.playback)
@@ -429,7 +486,9 @@ final class MediaSession {
       baseItem: baseItem,
       source: session.mediaSource,
       player: enginePlayer,
-      startSeconds: session.startSeconds)
+      startSeconds: session.startSeconds, previous: previous)
+    item.versionID = session.playback.versionSource.id
+    item.activePartID = session.playback.stream.item.id
     playbackItem = item
     if let segments = item.segments {
       itemObservations.append(segments.observe(self))
@@ -452,6 +511,8 @@ final class MediaSession {
   enum EndAction {
     /// 正在换集，上一集刚好播完：等切换完成。
     case waitForSwitch
+    case waitForParts
+    case playPart(String)
     case playNext(PlaybackIntent)
     /// 按集播放，但还不知道下一集，或已知的下一集是跳过还没入库的集找到的：重新查一次再决定。
     case lookUpNext
@@ -464,10 +525,15 @@ final class MediaSession {
   /// 不看“能否控制播放”：播完时播放器可能已经报告不再就绪。
   static func endAction(
     isSwitchingItem: Bool, isSeeking: Bool, isLiveStream: Bool,
-    nextItem: PlaybackIntent?, canLookUpNext: Bool = false, nextNeedsRecheck: Bool = false, isExtra: Bool = false
+    nextItem: PlaybackIntent?, canLookUpNext: Bool = false, nextNeedsRecheck: Bool = false, isExtra: Bool = false,
+    loadingParts: Bool = false, nextPartID: String? = nil, partsUnavailable: Bool = false
   ) -> EndAction {
     if isSwitchingItem { return .waitForSwitch }
     guard !isSeeking, !isLiveStream, !isExtra else { return .exit }
+    if loadingParts { return .waitForParts }
+    if let nextPartID { return .playPart(nextPartID) }
+    // 末段正常结束就按普通剧集连播。分段列表缺失时，不能把首段当成末段。
+    if partsUnavailable { return .exit }
     if canLookUpNext, nextItem == nil || nextNeedsRecheck { return .lookUpNext }
     if let nextItem { return .playNext(nextItem) }
     return .exit
@@ -475,14 +541,31 @@ final class MediaSession {
 
   private func ended() {
     currentItemEnded = true
+    // 连按合并期间也已选定要切换的文件，不能让旧段的结束事件抢先接段或退出。
+    if case .part = pendingSeek { return }
     let episodeQueue = queue as? MoviePilotEpisodeQueue
+    let nextPart = session.playback.currentPartIndex.flatMap {
+      session.item.parts.dropFirst($0 + 1).first
+    }
     switch Self.endAction(
       isSwitchingItem: isSwitchingItem, isSeeking: isSeeking, isLiveStream: item.isLiveStream,
       nextItem: queue?.nextItem,
       canLookUpNext: episodeQueue?.canLookUpNext == true, nextNeedsRecheck: episodeQueue?.nextNeedsRecheck == true,
-      isExtra: session.isPlayingExtra)
+      isExtra: session.isPlayingExtra, loadingParts: session.partLoad != nil,
+      nextPartID: nextPart?.id, partsUnavailable: session.item.hasMultipleParts && session.item.parts.isEmpty)
     {
     case .waitForSwitch: break
+    case .waitForParts:
+      guard let load = session.partLoad else { return }
+      isSwitchingItem = true
+      nextLookupTask = Task { [weak self] in
+        await load.value
+        guard let self, !Task.isCancelled, !self.isStopped, self.session.scope.canContinue else { return }
+        self.nextLookupTask = nil
+        self.isSwitchingItem = false
+        self.ended()
+      }
+    case .playPart(let id): switchPlayback(.part(id, .automatic))
     case .playNext(let next): playNewItem(intent: next)
     case .lookUpNext:
       guard let episodeQueue else { return stop() }
@@ -514,7 +597,7 @@ final class MediaSession {
   /// 暂停中、跳转还没落定时要求播放，先不让播放器播：否则先从跳转前的画面播一会儿再跳，跳转失败就从错的位置接着播。
   /// 界面先显示为播放，跳到最后一个目标后再播（见 `performPendingSeeks`）；其间暂停就不再播。正在播放时照常边播边跳。
   func setPlaybackRequestStatus(status: PlaybackRequestStatus) {
-    guard state != .stopped, state != .error else { return }
+    guard !isStopped, interruptionMessage == nil else { return }
     let waitsForSeek =
       status == .playing && pendingSeek != nil && (playbackRequestStatus == .paused || playsAfterSeek)
     playbackRequestStatus = status
@@ -534,6 +617,13 @@ final class MediaSession {
   func selectChapter(_ chapter: ChapterInfo.FullInfo) {
     guard seek(to: chapter.startSeconds, discChapterID: chapter.chapterInfo.discChapterID) else { return }
     setPlaybackRequestStatus(status: .playing)
+  }
+
+  func selectPart(_ id: String) {
+    guard canControlPlayback, !isSeeking, let item = playbackItem,
+      item.selectedPartID != id, item.parts.contains(where: { $0.id == id })
+    else { return }
+    switchPlayback(.part(id, .manual))
   }
 
   func selectDiscTitle(_ id: Int) {
@@ -556,13 +646,48 @@ final class MediaSession {
     guard canSeek else { return false }
     let limit = runtime
     let target = max(.zero, limit.map { min(position, $0) } ?? position)
-    commandError = nil
-    let next = SeekTarget(position: target, discChapterID: discChapterID)
-    if let pendingSeek {
-      guard pendingSeek != next else { return true }
-    } else if discChapterID == nil, target == observedPosition {
-      return true
+    if pendingSeek == nil, discChapterID == nil, target == observedPosition { return true }
+    return scheduleSeek(.local(target, discChapterID: discChapterID))
+  }
+
+  /// 从整片开头播放只需要首段编号，不依赖其余各段的片长。
+  func playFromBeginning() {
+    guard canSeek else { return }
+    if session.playback.isAdditionalPart, !session.isPlayingSecondaryTitle, let first = session.item.parts.first {
+      _ = scheduleSeek(.part(id: first.id, local: .zero, elapsed: .zero))
+    } else {
+      seek(to: .zero)
     }
+    setPlaybackRequestStatus(status: .playing)
+  }
+
+  /// 拖动、连按和长按共用这一处时间换算。扫过其他段时只预览位置，确认后才发起切流。
+  @discardableResult
+  func seekOnTimeline(to position: Duration, using timeline: PlaybackTimeline?, preview: Bool = false) -> Bool {
+    guard canSeek else { return false }
+    guard let timeline else { return seek(to: position) }
+    let target = timeline.target(at: position)
+    if target.index == timeline.index {
+      // 长按快进跨界时，预览不能先把当前文件跳到结尾，触发自动接段。
+      if preview, let runtime, !VideoPlayer.ViewState.Scan.canSeek(to: target.local, runtime: runtime) { return false }
+      return seek(to: target.local)
+    }
+    guard !preview else { return false }
+    let segment = timeline.segments[target.index]
+    // 拖到整条进度条的最右端时留出片尾，避免从文件末尾起播。
+    let local = position >= timeline.duration
+      ? VideoPlayer.ViewState.Scan.upperBound(runtime: segment.end - segment.start) : target.local
+    return scheduleSeek(.part(id: target.id, local: local, elapsed: segment.start + local))
+  }
+
+  @discardableResult
+  func seek(by offset: Duration) -> Bool {
+    seekOnTimeline(to: timelineSeconds + offset, using: timeline)
+  }
+
+  private func scheduleSeek(_ next: SeekTarget) -> Bool {
+    commandError = nil
+    guard pendingSeek != next else { return true }
     pendingSeek = next
     if seekTask == nil {
       seekTask = Task { [weak self] in await self?.performPendingSeeks() }
@@ -570,26 +695,25 @@ final class MediaSession {
     return true
   }
 
-  @discardableResult
-  func seek(by offset: Duration) -> Bool {
-    seek(to: seconds + offset)
-  }
-
   /// 一次只发一个跳转；进行中又有新目标时，完成后接着跳到最新目标。
   /// 跳完最后一个目标再处理等着的播放（见 `setPlaybackRequestStatus`）：跳转失败就停在暂停，不从没确认的位置播。
   private func performPendingSeeks() async {
-    defer { seekTask = nil }
+    defer { if !Task.isCancelled { seekTask = nil } }
     while pendingSeek != nil {
       // 合并连按，不推迟界面对每次按键的响应。
       try? await Task.sleep(for: .milliseconds(80))
       guard !Task.isCancelled, !isStopped, let target = pendingSeek else { return }
-      guard canSeek else {
+      if case .part(let id, let local, _) = target, !isSwitchingItem {
+        switchPlayback(.part(id, .seek(local)))
+        return
+      }
+      guard canSeek, case .local(let position, let chapter) = target else {
         // 重新载入、换集等：没跳，播放照原来的要求。
         pendingSeek = nil
         resumeAfterSeek(landed: true)
         return
       }
-      let succeeded = await enginePlayer.seek(to: target.position.seconds, discChapterID: target.discChapterID)
+      let succeeded = await enginePlayer.seek(to: position.seconds, discChapterID: chapter)
       guard !Task.isCancelled, !isStopped else { return }
       if pendingSeek == target {
         pendingSeek = nil
@@ -599,6 +723,13 @@ final class MediaSession {
         resumeAfterSeek(landed: succeeded || !canSeek)
       }
     }
+  }
+
+  private func cancelPendingSeek() {
+    seekTask?.cancel()
+    seekTask = nil
+    pendingSeek = nil
+    playsAfterSeek = false
   }
 
   private func resumeAfterSeek(landed: Bool) {
@@ -611,7 +742,7 @@ final class MediaSession {
     }
   }
 
-  /// 换集、换版本没成功时怎么办：当前条目还在播，就留在原处、提示原因；已经播完（自动接下一集，或手动换集时刚好播完），
+  /// 换集、换版本或切段准备失败：当前条目还在播，就留在原处、提示原因；已经播完（自动接段、接集或手动切换时刚好播完），
   /// 画面停在片尾、一直显示加载中，只能退出并说明原因。被丢弃（播放已结束、账号已切换）时没有原因可说。
   enum SwitchFailureAction: Equatable {
     case stay(error: String?)
@@ -622,25 +753,136 @@ final class MediaSession {
     currentItemEnded ? .exit(notice: message) : .stay(error: message)
   }
 
-  /// 改播另一集或另一个版本（Swiftfin 的 `playNewItem`）。取代仍在进行的播完查询。
-  func playNewItem(intent: PlaybackIntent) {
-    guard state != .stopped, let itemID = intent.item.id else { return }
+  private func restoreInterruptedItem() {
+    guard let interruptedItem, playbackItem !== interruptedItem else { return }
+    itemObservations.removeAll()
+    playbackItem = interruptedItem
+    playbackNotice = nil
+  }
+
+  private func presentInterruption(_ event: PlaybackSession.InterruptionEvent) {
+    guard !isStopped else { return }
+    switch event {
+    case .interrupted(let message):
+      let local = Duration.seconds(session.interruption?.position ?? 0)
+      interruptedItem = playbackItem
+      interruptionElapsed = timeline?.elapsed(local) ?? local
+      interruptionMessage = message
+    case .restartFailed(let reason):
+      restoreInterruptedItem()
+      interruptionMessage = pendingVersion.map { version in
+        let title = version.displayTitle
+        return PlaybackFailureMessage.versionFailed(title == .emptyDash ? nil : title, reason: reason)
+      } ?? reason
+    }
+    interruptionAction = nil
     nextLookupTask?.cancel()
     nextLookupTask = nil
+    displayTask?.cancel()
+    displayTask = nil
+    startupCover = nil
+    cancelPendingSeek()
+    pendingPlaybackStatus = nil
+    isSwitchingItem = false
+    commandError = nil
+  }
+
+  /// 取流失败时服务器可能已移除所选版本，提示沿用用户在菜单里看到的名称。
+  var pendingVersion: PlaybackMediaSourceInfo? {
+    guard case .version(let id) = interruptionAction else { return nil }
+    return Self.versions(of: session.interruptedPlayback.versionSources).first { $0.id == id }
+  }
+
+  var alternativeVersions: [PlaybackMediaSourceInfo] {
+    let original = session.interruptedPlayback
+    let pending: String? = if case .version(let id) = interruptionAction { id } else { nil }
+    let ids = Set(PlaybackSwitch.alternatives(to: original, excluding: pending).map(\.id))
+    return Self.versions(of: original.versionSources).filter { $0.id.map(ids.contains) == true }
+  }
+
+  /// 面板始终对应出错时的条目。若先前的选择已经交给引擎，还要恢复原条目的音轨和字幕偏移。
+  private func beginInterruptionAction(_ action: InterruptionAction) -> Bool {
+    guard !isStopped, !session.isStopped, interruptionMessage != nil, session.scope.canContinue,
+      interruptionAction != .openLibrary, interruptionAction != action else { return false }
+    if interruptionAction != nil {
+      session.cancelRestart()
+      restoreInterruptedItem()
+    }
+    guard session.interruption != nil else { return false }
+    interruptionAction = action
+    isSwitchingItem = action != .openLibrary
+    return true
+  }
+
+  func retryPlayback(versionID: String? = nil) {
+    if let versionID, !alternativeVersions.contains(where: { $0.id == versionID }) { return }
+    // 换版中改回原版本等同于重试，保留原文件的分段和选轨。
+    let target = versionID == session.interruptedPlayback.versionSource.id ? nil : versionID
+    guard beginInterruptionAction(target.map(InterruptionAction.version) ?? .retry) else { return }
+    switchPlayback(.restart(versionID: target))
+  }
+
+  func openLibrary(_ url: URL, using openURL: OpenURLAction) {
+    guard session.scope.apiService?.canRequestSuperUserEndpoints == true,
+      beginInterruptionAction(.openLibrary) else { return }
+    openURL(url) { [weak self] accepted in
+      guard let self, !self.isStopped, !self.session.isStopped, self.session.scope.isActive,
+        self.interruptionAction == .openLibrary else { return }
+      if accepted {
+        self.stop()
+      } else {
+        self.interruptionAction = nil
+        self.interruptionMessage = MediaLibraryAppLink.openFailureMessage
+      }
+    }
+  }
+
+  /// 改播另一集或另一个版本（Swiftfin 的 `playNewItem`）。取代仍在进行的播完查询。
+  func playNewItem(intent: PlaybackIntent) {
+    guard !isStopped, interruptionMessage == nil, let itemID = intent.item.id else { return }
+    switchPlayback(.item(
+      itemID, sourceID: intent.configuration.mediaSourceID,
+      position: intent.configuration.startSeconds?.seconds ?? 0, episode: intent.item.queuedEpisode))
+  }
+
+  private func switchPlayback(_ request: PlaybackSwitch) {
+    nextLookupTask?.cancel()
+    nextLookupTask = nil
+    // 换集、换版取代旧跳转。尚未交给引擎的播放请求一起撤销，准备失败时原文件仍暂停。
+    // 跨段跳转本身则需保留目标和播放意图，直到交接完成。
+    if case .item = request {
+      if playsAfterSeek {
+        playbackRequestStatus = .paused
+        pendingPlaybackStatus = nil
+      }
+      cancelPendingSeek()
+    }
     isSwitchingItem = true
-    let start = intent.configuration.startSeconds.map { $0.seconds } ?? 0
-    onSwitchItem(itemID, intent.configuration.mediaSourceID, start, intent.item.queuedEpisode) {
+    onSwitchItem(request) {
       [weak self] result in
       guard let self, !self.isStopped else { return }
       let message: String?
       switch result {
       case .switched:
-        self.itemDidChange()
+        if case .restart(let versionID) = request {
+          self.itemDidChange(keepingPlaybackStatus: true, sameSource: versionID == nil)
+        } else {
+          self.itemDidChange(keepingPlaybackStatus: request.isPartSeek)
+        }
         return
       case .failed(let reason): message = reason
       case .discarded: message = nil
       }
       self.isSwitchingItem = false
+      if let interruption = self.session.interruption {
+        let reason = message ?? interruption.message
+        self.presentInterruption(request.isRestart ? .restartFailed(reason) : .interrupted(reason))
+        return
+      }
+      if case .part = self.pendingSeek {
+        self.pendingSeek = nil
+        self.resumeAfterSeek(landed: false)
+      }
       switch Self.afterFailedSwitch(message: message, currentItemEnded: self.currentItemEnded) {
       case .stay(let error): if let error { self.commandError = error }
       case .exit(let notice): self.finish(notice: notice)
@@ -676,6 +918,22 @@ final class MediaSession {
   /// 换条目后才处理到的上一条目的事件（比如播完）不能算到新条目头上，直接丢弃。失败由 `PlaybackSession` 处理。
   func handlePlayerEvent(_ event: AetherPlayer.Event, generation: UInt64) {
     guard !isStopped, generation == enginePlayer.generation else { return }
+    if interruptionMessage != nil {
+      // 准备完成前仍会收到旧文件的事件。交接后，暂停载入也会发布首帧，不必等待播放时钟走动。
+      guard isSwitchingItem, session.interruption == nil else { return }
+      switch event {
+      case .updated where enginePlayer.hasFirstFrame, .positionConfirmed, .statusChanged(.ended):
+        isSwitchingItem = false
+        interruptionAction = nil
+        interruptedItem = nil
+        interruptionMessage = nil
+        if case .positionConfirmed = event {
+          refreshPlaybackState()
+          syncPlaybackRequestStatus()
+        }
+      default: return
+      }
+    }
     switch event {
     case .statusChanged(.ended):
       ended()
@@ -685,7 +943,7 @@ final class MediaSession {
     case .statusChanged, .updated:
       refreshPlaybackState()
       syncPlaybackRequestStatus()
-    case .failed, .seekStarted, .positionConfirmed, .tracksConfirmed:
+    case .failed, .seekStarted, .seekLanded, .positionConfirmed, .tracksConfirmed:
       break
     }
   }
@@ -770,7 +1028,10 @@ final class MediaPlayerItem {
 
   @ObservationIgnored private let player: AetherPlayer
   /// 字幕关闭时记住的轨道；nil 表示还没选过，打开时用默认轨道。
-  private var disabledSubtitleTrackIndex: Int?
+  private var disabledSubtitleTrackIndex: Int? {
+    get { player.disabledSubtitleTrackID }
+    set { player.disabledSubtitleTrackID = newValue }
+  }
 
   var audioOffset: Duration = .zero {
     didSet { player.setAudioDelay(audioOffset.seconds) }
@@ -784,11 +1045,17 @@ final class MediaPlayerItem {
   var secondarySubtitleOffset: Duration = .zero
 
   init(
-    baseItem: BaseItemDto, source: ServerMediaSource, player: AetherPlayer, startSeconds: Double
+    baseItem: BaseItemDto, source: ServerMediaSource, player: AetherPlayer, startSeconds: Double,
+    previous: MediaPlayerItem? = nil
   ) {
     self.baseItem = baseItem
     mediaSource = PlaybackMediaSourceInfo(source: source)
+    versionID = source.id
     self.player = player
+    if let previous {
+      audioOffset = previous.audioOffset
+      subtitleOffset = previous.subtitleOffset
+    }
     serverChapters = source.chapters
     let placeholderSymbol: String
     switch baseItem.type {
@@ -801,6 +1068,14 @@ final class MediaPlayerItem {
     configuration.startSeconds = .milliseconds(Int64(startSeconds * 1000))
     configuration.selectMediaSource(id: source.id)
     self.configuration = configuration
+  }
+
+  fileprivate(set) var parts: [PlaybackPart] = []
+  fileprivate(set) var versionID: String?
+  fileprivate var activePartID: String?
+  var selectedPartID: String? {
+    guard parts.count > 1 else { return nil }
+    return activePartID == baseItem.id ? parts.first?.id : activePartID
   }
 
   var discTitles: [PlayerDiscTitle] { player.discTitles }

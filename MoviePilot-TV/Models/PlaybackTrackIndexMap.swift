@@ -1,7 +1,7 @@
 import Foundation
 
 /// 同一个特征用于服务器核对、选轨与跨集记忆。轨道编号和默认标记只在本次载入有效。
-nonisolated struct TrackFeatures: Codable, Equatable, Sendable {
+nonisolated struct TrackFeatures: Codable, Hashable, Sendable {
   let language: String?
   let codec: String
   let channels: Int?
@@ -117,17 +117,26 @@ nonisolated struct PlaybackTrackIndexMap: Equatable, Sendable {
 
   init() {}
 
+  /// 外挂轨号由本次载荷的数组下标决定。上报和重试只认唯一、非负的服务器流序号。
+  @MainActor
+  static func externalSubtitleIDs(_ external: [ExternalSubtitle], source: ServerMediaSource?) -> [Int: Int] {
+    var ids: [Int: Int] = [:]
+    for (offset, track) in external.enumerated() {
+      guard let index = track.serverStreamIndex, index >= 0,
+        external.filter({ $0.serverStreamIndex == index }).count == 1,
+        (source?.streams.filter({ $0.index == index }).count ?? 0) <= 1
+      else { continue }
+      ids[index] = PlayerTrack.externalSubtitleID(at: offset)
+    }
+    return ids
+  }
+
   @MainActor
   init(source: ServerMediaSource, external: [ExternalSubtitle], audio: [PlayerTrack], subtitles: [PlayerTrack]) {
     self.audio = Self.verified(source, kind: .audio, tracks: audio)
     self.subtitles = Self.verified(source, kind: .subtitle, tracks: subtitles.filter { !$0.isExternal })
-    for (offset, track) in external.enumerated() {
-      let id = PlayerTrack.externalSubtitleID(at: offset)
-      guard let index = track.serverStreamIndex, index >= 0,
-        external.filter({ $0.serverStreamIndex == index }).count == 1,
-        source.streams.filter({ $0.index == index }).count <= 1,
-        subtitles.contains(where: { $0.isExternal && $0.id == id })
-      else { continue }
+    for (index, id) in Self.externalSubtitleIDs(external, source: source) {
+      guard subtitles.contains(where: { $0.isExternal && $0.id == id }) else { continue }
       self.subtitles[index] = id
     }
   }

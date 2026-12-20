@@ -84,7 +84,11 @@ extension VideoPlayer {
         func updateUIViewController(
             _ uiViewController: UIContainerViewController,
             context: UIViewControllerRepresentableContext<Self>
-        ) {}
+        ) {
+            let interrupted = mediaSession.interruptionMessage != nil
+            uiViewController.view.isUserInteractionEnabled = !interrupted
+            uiViewController.view.accessibilityElementsHidden = interrupted
+        }
     }
 
     // MARK: - UIContainerViewController
@@ -1058,6 +1062,7 @@ extension VideoPlayer {
 
         @objc
         private func handleMenuEnded() {
+            guard mediaSession.interruptionMessage == nil else { return }
             // Let a system menu or alert consume Back before dismissing player UI.
             guard !viewState.isFocusOutsidePlayer || viewState.presentation == .hidden else { return }
 
@@ -1123,6 +1128,7 @@ extension VideoPlayer.UIContainerViewController {
 extension VideoPlayer.UIContainerViewController: UIGestureRecognizerDelegate {
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive press: UIPress) -> Bool {
+        guard mediaSession.interruptionMessage == nil else { return false }
         let focusedView = UIFocusSystem.focusSystem(for: view)?.focusedItem as? UIView
         return focusedView?.isDescendant(of: view) != true
     }
