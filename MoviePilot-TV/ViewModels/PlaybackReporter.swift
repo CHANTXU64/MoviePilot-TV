@@ -1,6 +1,12 @@
 import Foundation
 import UIKit
 
+extension PreparedPlayback {
+  var progressKey: PlaybackProgressKey {
+    PlaybackProgressKey(item, on: connection, versionItemID: versionSource.itemID)
+  }
+}
+
 /// 向媒体服务器发送播放状态上报和观看进度写回的队列。由协调器持有，所有播放会话共用，按排队顺序逐条发送：
 /// 同一次播放的开始、进度、停止、写回不会乱序（后发的停止先到，服务器后台就一直显示“正在播放”），
 /// 上一次播放的写回也不会晚于下一次播放的写回，把较新的续播点盖回旧值。
@@ -51,10 +57,13 @@ final class PlaybackReporter {
     let target: PlaybackProgressKey
     let progress: WatchProgress
 
-    init?(_ progress: WatchProgress?, for playback: PreparedPlayback) {
-      guard let progress, playback.stream.capabilities.contains(.writesProgress) else { return nil }
-      target = PlaybackProgressKey(playback.item, on: playback.connection, versionItemID: playback.versionSource.itemID)
-      self.progress = progress
+    /// 共享主条目只共享观看记录。待写记录保留原版本的实测片长，合并到另一版本时去掉它。
+    func progress(for key: PlaybackProgressKey) -> WatchProgress? {
+      guard target.sharesProgress(with: key, fileID: progress.itemID) else { return nil }
+      if target == key, key.versionItemID != nil || progress.itemID != key.primary.itemID { return progress }
+      return WatchProgress(
+        itemID: progress.itemID, completed: progress.completed, positionSeconds: progress.positionSeconds,
+        durationSeconds: nil, playedAt: progress.playedAt)
     }
   }
 
@@ -180,6 +189,15 @@ final class PlaybackReporter {
   private func resumeWaiter(_ id: UUID) {
     guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
     waiters.remove(at: index).continuation.resume()
+  }
+}
+
+extension PlaybackReporter.Update {
+  /// 从当前文件生成待写记录。重用保留记录时，仍以原先的 target 标明片长归属。
+  init?(_ progress: WatchProgress?, for playback: PreparedPlayback) {
+    guard let progress, playback.stream.capabilities.contains(.writesProgress),
+      progress.itemID == playback.stream.item.id else { return nil }
+    self.init(target: playback.progressKey, progress: progress)
   }
 }
 

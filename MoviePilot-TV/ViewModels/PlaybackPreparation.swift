@@ -125,10 +125,7 @@ enum PlaybackPreparation {
       transition = .retry(attempted: tried, start: origin.fallbackStart(for: next.version))
     case .previous(let target):
       let versions = try await connection.playbackVersions(for: original.item, isPlayback: true)
-      selection = try versions.select(.fallback(target.sourceID))
-      guard selection.version.firstFileID == target.fileID, selection.version.source.itemID == target.partID else {
-        throw PlaybackError.notFound
-      }
+      selection = try versions.reopen(target.identity)
       transition = .restore(target)
     }
     let plan = PlaybackPlan(connection: connection, selection: selection, episode: original.episode)
@@ -188,27 +185,23 @@ enum PlaybackPreparation {
   }
 }
 
-/// 续播先按目标文件的记录选段。指定位置已确定文件，不能再用历史进度改选另一段。
+/// 整部续播可以改选未看完的段，手选分段只读目标段自己的位置。
 enum PlaybackStart {
-  case resume
+  enum ResumeScope { case item, part }
+  case resume(ResumeScope)
   case fixed(PlaybackPosition)
-
-  var isResume: Bool {
-    if case .resume = self { return true }
-    return false
-  }
 }
 
 /// 取流前只确定位置的来源。取得实际片长后再裁剪，保留原始落点供首帧前恢复。
 enum PlaybackPosition {
-  case resume(saved: Double)
+  case resume(PlaybackStart.ResumeScope, saved: Double)
   case carryOver(requested: Double)
   case partSeek(target: Double)
   case interrupted(at: Double)
 
   func position(for duration: Double?) -> Double {
     switch self {
-    case .resume(let saved):
+    case .resume(_, let saved):
       return PlaybackResumePolicy.resumePosition(positionSeconds: saved, durationSeconds: duration) ?? 0
     case .carryOver(let requested), .partSeek(let requested):
       if let duration, restarts(from: requested, duration: duration) { return 0 }
@@ -235,16 +228,28 @@ enum PlaybackTransition {
   case part(PlaybackSwitch.PartStart)
   case retry(attempted: Set<String>, start: PlaybackStart)
   case restore(PlaybackSwitch.ReturnTarget)
-  case restart(sameSource: Bool, start: PlaybackStart)
+  case restart(Restart)
+
+  enum Restart {
+    case sameFile(PlaybackPosition)
+    case version(PlaybackStart)
+
+    var sameSource: Bool {
+      if case .sameFile = self { return true }
+      return false
+    }
+  }
 
   var start: PlaybackStart {
     switch self {
-    case .resume, .part(.manual): .resume
+    case .resume: .resume(.item)
+    case .part(.manual): .resume(.part)
     case .item(let time), .version(let time): .fixed(.carryOver(requested: time))
     case .part(.automatic): .fixed(.carryOver(requested: 0))
     case .part(.seek(let time)): .fixed(.partSeek(target: time.seconds))
     case .restore(let target): .fixed(.carryOver(requested: target.position))
-    case .retry(_, let start), .restart(_, let start): start
+    case .restart(.sameFile(let position)): .fixed(position)
+    case .retry(_, let start), .restart(.version(let start)): start
     }
   }
 
@@ -260,10 +265,16 @@ enum PlaybackTransition {
     return false
   }
 
-  func position(saved: Double) -> PlaybackPosition {
+  /// 从记录选段时可以用该条目的估算片长。确定文件后恢复已有落点，只采信本文件片长。
+  func resolve(in playback: PreparedPlayback) -> (intent: PlaybackPosition, seconds: Double) {
     switch start {
-    case .resume: .resume(saved: saved)
-    case .fixed(let position): position
+    case .resume(let scope):
+      let intent = PlaybackPosition.resume(scope, saved: playback.savedPosition)
+      return (intent, intent.position(for: playback.durationSeconds(playerSeconds: nil)))
+    case .fixed(let intent):
+      // 重试来自正在播放的时钟，可能已超过服务器记录的旧片长。
+      if case .restart(.sameFile) = self { return (intent, intent.position(for: nil)) }
+      return (intent, intent.position(for: playback.sourceDuration))
     }
   }
 }
@@ -284,11 +295,11 @@ enum PlaybackSwitch {
 
   /// 最后一次出画的版本。连续手选还没出画时，位置和实测片长一起保留。
   struct ReturnTarget {
-    let sourceID: String
+    let identity: PlaybackVersion.Identity
     let name: String?
-    let fileID: String
-    let partID: String?
+    /// 回切恢复原文件的画面，离开花絮时另用正片位置。
     let position: Double
+    let mainPosition: Double
     let duration: Double?
   }
 
@@ -308,7 +319,7 @@ enum PlaybackSwitch {
     let interruptedAt: Double
 
     func fallbackStart(for version: PlaybackVersion) -> PlaybackStart {
-      if case .resume = intent, version.firstFileID != playback.stream.item.id { return .resume }
+      if case .resume(let scope, _) = intent, version.firstFileID != playback.stream.item.id { return .resume(scope) }
       return .fixed(intent)
     }
 
@@ -360,20 +371,15 @@ enum PlaybackSwitch {
         else { throw PlaybackError.notFound }
         let plan = PlaybackPlan(connection: connection, selection: selection, episode: original.episode)
         let start = origin.manualChange(to: version, requested: origin.interruptedAt).start
-        return try await plan.prepareStream(using: read, for: .restart(sameSource: false, start: start))
+        return try await plan.prepareStream(using: read, for: .restart(.version(start)))
       }
       // 重新请求 PlaybackInfo，使用新的播放会话和地址。后续段必须按自己的文件和流编号取流。
       let previous = original.isAdditionalPart ? original.stream.version : original.version
       let item = original.isAdditionalPart ? original.stream.item : original.item
       let versions = try await connection.playbackVersions(for: item, isPlayback: true)
-      let selection = try versions.select(.fallback(previous.source.id))
+      let selection = try versions.reopen(previous.identity)
       let selected = selection.version
-      guard selected.item.id == item.id, selected.firstFileID == original.stream.item.id,
-        selected.source.id == previous.source.id,
-        (selected.source.itemID ?? item.id) == (previous.source.itemID ?? item.id),
-        original.isAdditionalPart || selected.isExtra == original.isExtraVersion
-      else { throw PlaybackError.notFound }
-      let transition = PlaybackTransition.restart(sameSource: true, start: .fixed(origin.restartPosition))
+      let transition = PlaybackTransition.restart(.sameFile(origin.restartPosition))
       let stream = try await read.scope.run { try await selection.prepareStream() }
       guard stream.item.id == original.stream.item.id, stream.source.id == original.stream.source.id
       else { throw PlaybackError.notFound }

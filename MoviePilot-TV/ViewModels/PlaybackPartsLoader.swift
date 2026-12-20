@@ -10,6 +10,10 @@ nonisolated struct PlaybackProgressKey: Hashable, Sendable {
     primary = .init(server: connection.reportingServer, userID: connection.userID, itemID: item.id)
     self.versionItemID = versionItemID
   }
+
+  func sharesProgress(with other: Self, fileID: String) -> Bool {
+    primary == other.primary && (fileID == primary.itemID || versionItemID == other.versionItemID)
+  }
 }
 
 /// 缓存只存本次连接读到的后续段，不缓存本地待写进度。
@@ -56,21 +60,13 @@ struct PlaybackProgressRead {
     let key = PlaybackProgressKey(item, on: connection, versionItemID: versionItemID ?? item.partList.versionItemID)
     var result = item
     let parts = partsByVersion[key]
-    let shared = item.independentFirstPart == nil ? primary[key.primary] : nil
-    let first = parts?[item.firstFileID]
-    var firstDuration: Double?
-    if let progress = first ?? shared?.progress {
-      if first != nil || (key.versionItemID != nil && shared?.target == key) {
-        firstDuration = progress.durationSeconds
-      }
-      result.record(WatchProgress(
-        itemID: progress.itemID, completed: progress.completed, positionSeconds: progress.positionSeconds,
-        durationSeconds: firstDuration, playedAt: progress.playedAt))
-    }
+    let first = item.independentFirstPart == nil
+      ? primary[key.primary]?.progress(for: key) : parts?[item.firstFileID]
+    if let first { result.record(first) }
     if let parts {
       for progress in parts.values where progress.itemID != item.firstFileID { result.record(progress) }
     }
-    return (result, firstDuration)
+    return (result, first?.durationSeconds)
   }
 
   /// 只有分卷需要在起播前确定版本。预览与分段列表共用预算，选版失败时保留未知状态，起播可重查。
@@ -247,12 +243,12 @@ extension PlaybackPlan {
     var item = version.resolvedItem
     var pending: Double?
     var partIndex = 0
-    if transition.start.isResume, !version.isExtra {
+    if case .resume(let scope) = transition.start, !version.isExtra {
       let merged = read.mergingProgress(into: item, on: connection, versionItemID: version.source.itemID)
       item = merged.item
       if item.hasMultipleParts {
         pending = merged.firstDuration
-        if let first = version.firstPart(in: item, pending: pending), first.completed {
+        if scope == .item, let first = version.firstPart(in: item, pending: pending), first.completed {
           if item.partList == .unresolved {
             let start = ContinuousClock.now
             item = try await read.includingParts(item, on: connection, first: first)
@@ -321,10 +317,8 @@ extension PreparedPlayback {
     let (next, selected) = try await scope.run {
       if index == 0 {
         let versions = try await connection.playbackVersions(for: item, isPlayback: true)
-        let first = try versions.select(.manual(versionSource.id))
-        guard first.version.source.itemID == id, first.version.firstFileID == version.firstFileID,
-          first.version.isExtra == version.isExtra
-        else { throw PlaybackError.notFound }
+        let first = try versions.reopen(version.identity)
+        guard first.version.source.itemID == id else { throw PlaybackError.notFound }
         return (try await first.prepareStream(), first.version)
       }
       let stream = try await connection.prepareStream(for: item.parts[index].streamItem, version: .automatic)

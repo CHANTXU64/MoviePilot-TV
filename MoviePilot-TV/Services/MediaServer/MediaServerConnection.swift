@@ -96,6 +96,14 @@ nonisolated struct StreamCapabilities: OptionSet, Equatable, Sendable {
 struct PlaybackVersions: Sendable {
   let sources: [ServerMediaSource]
   let select: @MainActor @Sendable (PlaybackVersionPolicy.Preference) throws -> PlaybackSelection
+
+  /// 重试、回切和返回第一段都只能重开先前选中的同一文件。
+  @MainActor
+  func reopen(_ expected: PlaybackVersion.Identity) throws -> PlaybackSelection {
+    let selection = try select(.fallback(expected.sourceID))
+    guard selection.version.identity == expected else { throw PlaybackError.notFound }
+    return selection
+  }
 }
 
 /// 版本和候选保持同一份响应中的顺序。分段预览只用这部分信息。
@@ -133,6 +141,21 @@ struct PlaybackVersion: Sendable {
     }
   }
   var isExtra: Bool { choice.role == .extra }
+
+  /// 同一连接内的版本身份。直连时单源响应会补主条目号，多源响应可能省略。
+  /// 只有重开文件时两者等价，读取分卷仍须有明确的 source.itemID。
+  struct Identity: Equatable, Sendable {
+    let itemID: String
+    let sourceID: String
+    let firstFileID: String
+    let ownerID: String
+    let isExtra: Bool
+  }
+
+  var identity: Identity {
+    Identity(itemID: item.id, sourceID: source.id, firstFileID: firstFileID,
+      ownerID: source.itemID ?? item.id, isExtra: isExtra)
+  }
 }
 
 /// 连接捕获这次选择对应的原始数据，确定实际播放的文件后才构造播放载荷。

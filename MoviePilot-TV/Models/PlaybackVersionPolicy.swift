@@ -268,6 +268,7 @@ nonisolated enum PlaybackVersionPolicy {
       if isInterlaced == true || ["10", "4:2:2", "4:4:4", "stereo", "multiview"].contains(where: profile.contains) {
         return .software
       }
+      guard isInterlaced == false else { return .unknown }
       return ["baseline", "constrained baseline", "main", "high"].contains(profile) ? .hardware : .unknown
     case "hevc", "h265":
       if ["rext", "4:2:2", "4:4:4", "12"].contains(where: profile.contains) { return .software }

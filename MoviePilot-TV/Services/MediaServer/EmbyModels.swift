@@ -899,8 +899,9 @@ nonisolated enum EmbyDirectPlay {
         id: source.id, seconds: source.runTimeTicks.map(EmbyTicks.seconds), hint: source.versionHint,
         isRemote: source.isRemote, isISO: source.isISO, isUnresolvedSTRM: source.isUnresolvedSTRM,
         width: video?.width, range: video?.dynamicRange, rangeKey: video?.extendedVideoType?.lowercased(),
+        // Emby 直连沿用既有选版规则，只有明确标记隔行才按隔行处理。
         decode: PlaybackVersionPolicy.videoDecode(
-          codec: video?.codec, profile: video?.profile, isInterlaced: video?.isInterlaced),
+          codec: video?.codec, profile: video?.profile, isInterlaced: video?.isInterlaced ?? false),
         unsupported: unsupportedReason(source))
     }
     return PlaybackVersionPolicy.choose(from: candidates, preference: preference, excluding: excluding).map { choice in
