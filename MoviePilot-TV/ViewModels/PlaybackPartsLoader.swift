@@ -285,6 +285,20 @@ extension PlaybackPlan {
   func prepareStream(
     using read: PlaybackProgressRead, for transition: PlaybackTransition = .resume
   ) async throws -> PreparedPlayback {
+    do {
+      return try await openSelectedFile(using: read, for: transition)
+    } catch let changed as PlaybackSelection.Changed {
+      try read.scope.check()
+      let refreshed = PlaybackPlan(
+        connection: connection, selection: changed.selection, episode: episode,
+        moviePilot: moviePilot, workTMDBID: workTMDBID)
+      return try await refreshed.openSelectedFile(using: read, for: transition)
+    }
+  }
+
+  private func openSelectedFile(
+    using read: PlaybackProgressRead, for transition: PlaybackTransition
+  ) async throws -> PreparedPlayback {
     var version = selection.version
     // 自动换版时主条目的估算片长可能属于失败版本，选段和计算起点都只用目标文件自己的片长。
     if case .retry = transition.operation { version.fallbackDuration = nil }

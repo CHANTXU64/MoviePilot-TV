@@ -28,6 +28,8 @@ protocol MediaServerConnection: Sendable {
   func item(id: String, timeout: TimeInterval?) async throws -> ServerMediaItem?
   /// 该版本除第一段外的分段。多个版本共用条目时，须用已选首段的片源编号核对归属。
   func additionalParts(itemID: String, sourceID: String?) async throws -> [PlaybackPart]
+  /// 只下载当前文件清单中需由应用交付的外挂字幕。连接负责在发送和认证重发前核对目标。
+  func downloadSubtitle(_ track: ExternalSubtitle, limit: Int) async throws -> Data
   /// 一次读多个条目，不在这台服务器上的不返回。
   func items(ids: [String]) async throws -> [ServerMediaItem]
   /// 按外部编号搜索的候选条目，调用方须再用 `LibraryItemExpectation.accepts` 核对。没有能搜的编号时返回空。
@@ -157,7 +159,7 @@ struct PlaybackVersion: Sendable {
 
   let item: ServerMediaItem
   var firstFile: FirstFile
-  let sources: [ServerMediaSource]
+  var sources: [ServerMediaSource]
   let choice: PlaybackVersionPolicy.Choice
   let uniqueSourceID: String?
   var preference: PlaybackVersionPolicy.Preference
@@ -204,6 +206,7 @@ struct PlaybackVersion: Sendable {
 
 /// 连接捕获这次选择对应的原始数据，确定实际播放的文件后才构造播放载荷。
 struct PlaybackSelection: Sendable {
+  struct Changed: Error { let selection: PlaybackSelection }
   let version: PlaybackVersion
   private let makeStream: @MainActor @Sendable () async throws -> PreparedStream
 
@@ -226,6 +229,9 @@ extension MediaServerConnection {
   var usesUserData: Bool { true }
   var progressNotice: String? { nil }
   func validateForReading() throws {}
+  func downloadSubtitle(_ track: ExternalSubtitle, limit: Int) async throws -> Data {
+    throw PlaybackError.notFound
+  }
 
   func prepareStream(for item: ServerMediaItem, version: PlaybackVersionPolicy.Preference) async throws -> PreparedStream {
     let versions = try await playbackVersions(for: item, isPlayback: true)
@@ -382,13 +388,9 @@ nonisolated struct MediaServerError: LocalizedError, Equatable, Sendable {
 
 /// 一条可以尝试的播放路由：怎么读、交给播放器的内容。
 struct PlaybackRoute: Sendable {
-  enum Kind: Sendable {
-    /// Emby 直连原文件。
-    case embyDirect
-  }
-
-  let kind: Kind
-  let payload: PlaybackPayload
+  var payload: PlaybackPayload
+  /// 只有经连接核实的同源资源才使用登录会话的 Cookie，其他路由只带载荷自身的头。
+  var requiresSameOriginAuth = false
 }
 
 /// 选定版本、可以交给播放器的流。
@@ -403,7 +405,7 @@ struct PreparedStream: Sendable {
   let playSessionID: String?
   /// 首选路由。
   let primary: PlaybackRoute
-  /// 首选路由不可用时可以再试的路由；现在恒为空。
+  /// 同一个文件、同一次会话的备用路由。
   let fallbacks: [PlaybackRoute]
   /// 这条流的写入能力，见 `StreamCapabilities`。Emby 直连全开。
   let capabilities: StreamCapabilities

@@ -75,6 +75,21 @@ nonisolated enum MediaServerBaseURL {
     }
   }
 
+  static func httpURL(_ raw: String) -> URL? {
+    guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
+      ["http", "https"].contains(scheme), url.host?.isEmpty == false else { return nil }
+    return url
+  }
+
+  /// 使用配置地址的反代前缀。拒绝协议相对地址及去掉开头斜杠后会换主机的路径。
+  static func resolve(_ path: String, under base: URL) -> URL? {
+    let prefix = base.absoluteString
+    guard !path.hasPrefix("//"), let root = URL(string: prefix.hasSuffix("/") ? prefix : prefix + "/"),
+      let url = URL(string: path.hasPrefix("/") ? String(path.dropFirst()) : path, relativeTo: root)?.absoluteURL,
+      Origin(url) == Origin(base) else { return nil }
+    return url
+  }
+
   static func normalized(_ raw: String?) -> URL? {
     guard var value = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
       return nil
@@ -584,6 +599,7 @@ nonisolated struct ServerTrack: Equatable, Sendable, Identifiable {
   /// 这条轨在服务器上的流序号（Emby `MediaStream.Index`）。上报选轨用；服务器没给时为 nil。
   /// 没有序号的内嵌轨也保留：播放器本来就会列出它们，对默认轨时不能因为缺字段少一条。
   let serverStreamIndex: Int?
+  var subtitleID: String? = nil
   let kind: Kind
   /// 编码名，如 `eac3`、`subrip`、`pgssub`。
   let codec: String?
@@ -668,12 +684,12 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   /// 用版本名和文件名识别明确标注的附加内容。路径本身不进入播放模型。
   let versionHint: PlaybackVersionPolicy.Hint
   /// 这个版本的章节，服务器没有时为空。播放界面怎么用见 `PlaybackChapters`。
-  let chapters: [ServerChapter]
+  var chapters: [ServerChapter]
   /// 服务器检测出的片头、片尾标记；没检测或服务器不提供时为空。
   let markers: [PlaybackMarker]
   /// 这个版本的音轨和字幕轨。内嵌字幕轨全部保留；外挂字幕只留引擎能播的。
   let streams: [ServerStream]
-  let tracks: [ServerTrack]
+  var tracks: [ServerTrack]
   /// 服务器按当前用户算出的默认音轨（Emby 的 `DefaultAudioStreamIndex`）。和轨道上的文件默认标记是两回事；
   /// 服务器给负值（-1 表示没有默认轨）时当作 nil。
   let defaultAudioStreamIndex: Int?

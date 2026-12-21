@@ -226,7 +226,6 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       return PreparedStream(
         version: version, playSessionID: playSessionID,
         primary: PlaybackRoute(
-          kind: .embyDirect,
           payload: PlaybackPayload(media: .url(streamURL), externalSubtitles: externalSubtitles(subtitles))),
         fallbacks: [], capabilities: usesUserData ? .all : [])
     }

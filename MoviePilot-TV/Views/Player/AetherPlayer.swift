@@ -221,6 +221,7 @@ final class AetherPlayer {
   /// 测试换成自己的 `@Published` 替身（同样在赋值前发出新值），经同一套订阅进入播放器。
   struct EngineSignals {
     var state: AnyPublisher<PlaybackState, Never>
+    var sourceAuthorizationRefused: AnyPublisher<Int, Never>?
     var isSessionReady: AnyPublisher<Bool, Never>
     var duration: AnyPublisher<Double, Never>
     var hasFirstFrame: AnyPublisher<Bool, Never>
@@ -324,14 +325,16 @@ final class AetherPlayer {
   ) -> LoadOptions {
     var options = LoadOptions()
     options.httpHeaders = payload.headers
-    options.externalSubtitles = payload.externalSubtitles.map { subtitle in
+    options.externalSubtitles = payload.externalSubtitles.filter { $0.delivery == .engine }.map { subtitle in
       ExternalSubtitleTrack(
         url: subtitle.url, name: subtitle.title, language: subtitle.language, isForced: subtitle.isForced,
         isHearingImpaired: subtitle.isHearingImpaired, isDefault: subtitle.isDefault,
         httpHeaders: subtitle.headers, formatHint: subtitle.formatHint)
     }
     options.preferredAudioLanguages = preferences.audioLanguages
-    options.preferredSubtitleLanguages = preferences.subtitleLanguages
+    // 动态注册外挂时由 TV 应用已确认的选择，防止引擎在登记过程中自动改轨。
+    options.preferredSubtitleLanguages = payload.externalSubtitles.contains { $0.delivery != .engine }
+      ? [] : preferences.subtitleLanguages
     // 样式随时可切换。原始事件只影响 ASS/SSA，字体默认等首帧后缓冲充足再读。
     options.preserveASSMarkup = true
     options.skipsContainerAttachments = false
@@ -420,6 +423,7 @@ final class AetherPlayer {
     fileprivate let subtitle: TrackSelectionPolicy.SubtitleDecision?
     fileprivate let disabledSubtitleID: Int?
     fileprivate let externalIDs: [Int: Int]
+    fileprivate let downloadedIDs: [Int: String]
     fileprivate let subtitleDelay: Double
     fileprivate let style: SubtitleStylePreference
     fileprivate let discTitle: DiscTitle?
@@ -427,11 +431,15 @@ final class AetherPlayer {
 
   var restartSettings: RestartSettings {
     let choice = (active.reloadState?.subtitle ?? active.subtitleIntent).confirmed
+    // 探测阶段已经会发布默认音轨，载入返回后才会按完整轨道表复核偏好。
+    // 尚未选定时让备用路由完成复核，音频无输出时指定的强制轨仍须保留。
+    let audio = active.isReturned && active.pendingAudio == nil ? active.lastAudio : nil
     return RestartSettings(
-      audio: active.lastAudio ?? active.selection.forcedAudioStreamIndex,
+      audio: audio ?? active.selection.forcedAudioStreamIndex,
       audioDelay: active.audioDelay, subtitle: choice, disabledSubtitleID: disabledSubtitleTrackID,
       externalIDs: PlaybackTrackIndexMap.externalSubtitleIDs(
         active.payload?.externalSubtitles ?? [], source: active.selection.source),
+      downloadedIDs: active.deferredSubtitles.compactMapValues(\.downloadID),
       subtitleDelay: active.reloadState?.subtitleDelay ?? subtitles.delay,
       style: subtitleStyle, discTitle: active.payload?.discTitle)
   }
@@ -454,6 +462,7 @@ final class AetherPlayer {
     /// 载入已返回。返回前的出错由载入自己报，返回后的由状态变成出错时报。
     var isReturned = false
     var isFailureReported = false
+    var needsHeaderReload = false
     /// 起播耗时与首帧记录。换光盘标题沿用：首帧属于这次起播。
     var returnedAt: ContinuousClock.Instant?
     var firstFrameAt: ContinuousClock.Instant?
@@ -469,6 +478,8 @@ final class AetherPlayer {
     var didConfirmInitialTracks = false
     var subtitleIntent: SubtitleIntent = .automatic(excluding: [])
     var subtitleLoadID: UUID?
+    var deferredSubtitles: [Int: ExternalSubtitle] = [:]
+    var registeredIDs: [Int: Int] = [:]
     /// 当前文件重载后，待轨道表就绪才可应用的字幕选择和偏移。
     var reloadState: ReloadState?
 
@@ -543,6 +554,15 @@ final class AetherPlayer {
   /// 本次起播实际交给引擎的偏好。
   var loadedPreferences: LoadPreferences? { active.preferences }
   @ObservationIgnored private let engine: AetherEngine?
+  @ObservationIgnored weak var resourceCookies: ResourceCookieKeeper?
+  @ObservationIgnored var subtitleFiles: PlaybackSubtitleFiles?
+  @ObservationIgnored private var subtitleDownload: Task<Void, Never>?
+  @ObservationIgnored private var headerReload: Task<Void, Never>?
+  #if TESTING
+    @ObservationIgnored var installHeadersForTesting: (([String: String]) -> RequestHeaderUpdateOutcome)?
+    @ObservationIgnored var reloadHeadersForTesting: (() async throws -> Void)?
+  #endif
+  @ObservationIgnored private var resumeTask: Task<Void, Never>?
   @ObservationIgnored private let events = PassthroughSubject<(Event, UInt64), Never>()
   @ObservationIgnored private let positions = PassthroughSubject<Double, Never>()
   @ObservationIgnored private var subscriptions: [AnyCancellable] = []
@@ -684,6 +704,10 @@ final class AetherPlayer {
     let externalIDs = PlaybackTrackIndexMap.externalSubtitleIDs(payload.externalSubtitles, source: selection.source)
     func restoredID(_ id: Int) -> Int? {
       guard id >= PlayerTrack.externalSubtitleID(at: 0) else { return id }
+      if let key = settings.downloadedIDs[id] {
+        return payload.externalSubtitles.enumerated().first { $0.element.downloadID == key }
+          .map { $0.element.menuID(at: $0.offset) }
+      }
       guard let index = settings.externalIDs.first(where: { $0.value == id })?.key else { return nil }
       return externalIDs[index]
     }
@@ -710,6 +734,9 @@ final class AetherPlayer {
     let preferences = selection.loadPreferences()
     var next = ActiveLoad(generation: active.generation &+ 1)
     next.payload = payload
+    for (offset, track) in payload.externalSubtitles.enumerated() where track.delivery != .engine {
+      next.deferredSubtitles[track.menuID(at: offset)] = track
+    }
     next.startTime = startTime
     next.autoplay = autoplay
     next.preferences = preferences
@@ -769,6 +796,7 @@ final class AetherPlayer {
     loadTask = Task { [weak self] in
       do {
         guard !Task.isCancelled, self?.handToEngine(loadGeneration) == true else { return }
+        options.httpHeaders = self?.active.payload?.headers ?? payload.headers
         if let openStream = self?.openStreamForTesting {
           try await openStream(options)
         } else {
@@ -826,14 +854,75 @@ final class AetherPlayer {
   private func begin(_ next: ActiveLoad, presentation nextPresentation: LoadPresentation) {
     loadTask?.cancel()
     loadTask = nil
+    subtitleDownload?.cancel()
+    subtitleDownload = nil
+    headerReload?.cancel()
+    headerReload = nil
+    resumeTask?.cancel()
+    resumeTask = nil
     resolveSeekWaiter(false)
     active = next
     presentation = nextPresentation
   }
 
+  func retryRoute(_ payload: PlaybackPayload) {
+    load(payload, startTime: active.startTime, selection: active.selection,
+      autoplay: active.autoplay, restarting: restartSettings)
+  }
+
+  func updateRequestHeaders(_ headers: [String: String]) {
+    guard let engine, active.payload != nil, active.payload?.headers != headers else { return }
+    active.payload?.headers = headers
+    guard active.isHandedToEngine else { return }
+    #if TESTING
+      let outcome = installHeadersForTesting?(headers) ?? engine.updateRequestHeaders(headers)
+    #else
+      let outcome = engine.updateRequestHeaders(headers)
+    #endif
+    active.needsHeaderReload = outcome == .installedForNextRebuild
+    reloadHeadersIfNeeded()
+  }
+
+  /// 固定请求头的路径在初次 load 返回后再重建。回前台的恢复也会采用新头，无需重建两次。
+  private func reloadHeadersIfNeeded() {
+    guard active.needsHeaderReload, active.isReturned, !active.isFailureReported, headerReload == nil,
+      let engine, !engine.needsForegroundVideoRestore else { return }
+    headerReload = Task { [weak self, generation] in
+      guard let self, !Task.isCancelled, self.generation == generation else { return }
+      defer { if self.generation == generation { self.headerReload = nil } }
+      while self.active.needsHeaderReload, !self.active.isFailureReported,
+        !Task.isCancelled, self.generation == generation, !engine.needsForegroundVideoRestore {
+        self.active.needsHeaderReload = false
+        do {
+          #if TESTING
+            if let reload = self.reloadHeadersForTesting { try await reload(); continue }
+          #endif
+          try await engine.reloadAtCurrentPosition()
+        } catch {
+          if !Task.isCancelled { self.loadDidFail(error, generation: generation) }
+          return
+        }
+      }
+    }
+  }
+
   func play() {
-    guard let engine else { return }
     active.autoplay = true
+    if let resourceCookies, resourceCookies.needsRenewal {
+      guard resumeTask == nil else { return }
+      resumeTask = Task { [weak self, generation] in
+        await resourceCookies.beforeResume()
+        guard let self, !Task.isCancelled, self.generation == generation else { return }
+        self.resumeTask = nil
+        if self.active.autoplay { self.resumePlayback() }
+      }
+      return
+    }
+    resumePlayback()
+  }
+
+  private func resumePlayback() {
+    guard let engine else { return }
     if engine.needsForegroundVideoRestore {
       restoreVideo(playing: true)
     } else {
@@ -1049,6 +1138,8 @@ final class AetherPlayer {
   }
 
   private func closeSubtitles(on engine: AetherEngine, confirmInitial: Bool = true) {
+    subtitleDownload?.cancel()
+    subtitleDownload = nil
     active.subtitleIntent = .settled(.off)
     presentation.subtitleMode = .off
     presentation.loadingSubtitleTrackID = nil
@@ -1256,7 +1347,7 @@ final class AetherPlayer {
   }
 
   private func waitsForTextSidecar(_ id: Int, on engine: AetherEngine) -> Bool {
-    guard engine.videoRoute != .remoteBypass, let track = engine.subtitleTracks.first(where: { $0.id == id })
+    guard engine.videoRoute != .remoteBypass, let track = engine.subtitleTracks.first(where: { $0.id == engineID(id) })
     else { return false }
     return track.isExternal && ["subrip", "ass", "webvtt"].contains(track.codec)
   }
@@ -1279,7 +1370,7 @@ final class AetherPlayer {
   }
 
   private func subtitleLoadingDidChange(_ isLoading: Bool, on engine: AetherEngine) {
-    guard let id = presentation.loadingSubtitleTrackID, engine.activeSubtitleTrackIndex == id else { return }
+    guard let id = presentation.loadingSubtitleTrackID, engine.activeSubtitleTrackIndex == engineID(id) else { return }
     if isLoading {
       active.subtitleLoadID = UUID()
       return
@@ -1292,7 +1383,7 @@ final class AetherPlayer {
       DispatchQueue.main.async { [weak self, weak engine] in
         guard let self, let engine, self.generation == loadGeneration,
           self.presentation.loadingSubtitleTrackID == id, self.active.subtitleLoadID == loadID,
-          engine.activeSubtitleTrackIndex == id, !engine.isLoadingSubtitles else { return }
+          engine.activeSubtitleTrackIndex == self.engineID(id), !engine.isLoadingSubtitles else { return }
         self.active.subtitleLoadID = nil
         self.finishTextSidecar(id, delivered: delivered, on: engine)
       }
@@ -1327,6 +1418,44 @@ final class AetherPlayer {
     closeSubtitles(on: engine)
   }
 
+  func closeSubtitleFiles() {
+    subtitleDownload?.cancel()
+    subtitleDownload = nil
+    subtitleFiles?.close()
+    subtitleFiles = nil
+  }
+
+  private func installSubtitleMenu(_ tracks: [TrackInfo]) {
+    guard !active.deferredSubtitles.isEmpty else {
+      subtitleTracks = tracks.map(PlayerTrack.init)
+      return
+    }
+    let external = (active.payload?.externalSubtitles ?? []).enumerated().map { $0.element.menuTrack(at: $0.offset) }
+    subtitleTracks = tracks.filter { !$0.isExternal }.map(PlayerTrack.init) + external
+  }
+
+  private func engineID(_ menuID: Int) -> Int { active.registeredIDs[menuID] ?? menuID }
+
+  private func downloadSubtitle(_ track: ExternalSubtitle, id: Int, intent: SubtitleIntent, engine: AetherEngine) {
+    presentation.loadingSubtitleTrackID = id
+    subtitleDownload = Task { [weak self, weak engine, generation, subtitleFiles] in
+      let file = try? await subtitleFiles?.localFile(for: track)
+      guard let self, let engine, !Task.isCancelled, self.generation == generation else { return }
+      self.subtitleDownload = nil
+      self.presentation.loadingSubtitleTrackID = nil
+      guard let file else {
+        self.finishTextSidecar(id, delivered: false, on: engine)
+        return
+      }
+      let actual = engine.addExternalSubtitleTrack(ExternalSubtitleTrack(
+        url: file, name: track.title, language: track.language, isForced: track.isForced,
+        isHearingImpaired: track.isHearingImpaired, isDefault: track.isDefault, httpHeaders: [:],
+        formatHint: track.formatHint))
+      self.active.registeredIDs[id] = actual.id
+      self.applySubtitle(intent, on: engine)
+    }
+  }
+
   /// 自动选轨、手动选择和重载走同一条路径。只有选轨失败才应用原来的模式和过滤方式。
   private func applySubtitle(_ intent: SubtitleIntent, on engine: AetherEngine) {
     let choice: SubtitleChoice
@@ -1347,12 +1476,18 @@ final class AetherPlayer {
       finishTextSidecar(id, delivered: false, on: engine)
       return
     }
+    subtitleDownload?.cancel()
+    subtitleDownload = nil
+    if let subtitle = active.deferredSubtitles[id], active.registeredIDs[id] == nil {
+      downloadSubtitle(subtitle, id: id, intent: intent, engine: engine)
+      return
+    }
     presentation.subtitleMode = choice.mode
     subtitles.forcedOnly = choice.filterImages
     if presentation.selectedSubtitleTrackID == id {
       confirmSubtitle(id)
     } else if presentation.loadingSubtitleTrackID != id {
-      engine.selectSubtitleTrack(index: id)
+      engine.selectSubtitleTrack(index: engineID(id))
     }
     refreshASSSubtitleRendering()
   }
@@ -1408,6 +1543,10 @@ final class AetherPlayer {
   // MARK: 引擎回调
 
   private func subscribe(to engine: AetherEngine, signals: EngineSignals) {
+    receive(signals.sourceAuthorizationRefused ?? engine.sourceAuthorizationRefused) { player, status in
+      guard player.active.isHandedToEngine else { return }
+      player.resourceCookies?.refused(status)
+    }
     // `@Published` 在赋值前发出新值：这里只用传进来的值，或合并到下一轮主线程再读引擎。
     receive(signals.state) { $0.engineStateWillChange(to: $1) }
     receive(signals.isSessionReady) { player, ready in
@@ -1476,7 +1615,7 @@ final class AetherPlayer {
     receive(engine.$audioDelivery) { $0.audioDeliveryDidChange($1) }
     receive(engine.$audioTracks) { $0.audioTracks = $1.map(PlayerTrack.init) }
     receive(signals.subtitleTracks) { player, tracks in
-      player.subtitleTracks = tracks.map(PlayerTrack.init)
+      player.installSubtitleMenu(tracks)
       player.refreshASSSubtitleRendering()
     }
     receive(signals.fontAttachments) { player, fonts in
@@ -1501,6 +1640,14 @@ final class AetherPlayer {
     }
     receive(signals.activeSubtitleTrackIndex) { [weak engine] player, id in
       guard let engine else { return }
+      if let id, !player.active.deferredSubtitles.isEmpty {
+        if let menu = player.active.registeredIDs.first(where: { $0.value == id })?.key {
+          player.subtitleTrackDidChange(menu, on: engine)
+          return
+        }
+        // 原生 HLS 字幕也使用合成编号。只接受此次载入的原生轨或已登记的外挂。
+        guard player.subtitleTracks.contains(where: { $0.id == id && !$0.isExternal }) else { return }
+      }
       player.subtitleTrackDidChange(id, on: engine)
     }
     receive(engine.$isLoadingSubtitles) { [weak engine] player, isLoading in
@@ -1616,6 +1763,7 @@ final class AetherPlayer {
       presentation.displayedDiscTitleID = nil
     }
     if rate != 1 { engine.setRate(Float(rate)) }
+    if !active.deferredSubtitles.isEmpty { installSubtitleMenu(engine.subtitleTracks) }
     if let source = active.selection.source {
       active.trackMap = PlaybackTrackIndexMap(
         source: source, external: active.payload?.externalSubtitles ?? [], audio: audioTracks, subtitles: subtitleTracks)
@@ -1628,6 +1776,7 @@ final class AetherPlayer {
       engine.selectAudioTrack(index: id)
     }
     active.isReturned = true
+    reloadHeadersIfNeeded()
     if let reload = active.reloadState {
       active.reloadState = nil
       setSubtitleDelay(reload.subtitleDelay)
@@ -1970,6 +2119,10 @@ enum PlaybackEngineLog {
     secrets.forEach { EngineLog.unregisterSecret($0) }
   }
 
+  nonisolated static func redacted(_ message: String) -> String {
+    EngineLog.redacted(PlaybackLog.redacted(message))
+  }
+
   /// 播放内容里不该进系统日志的值：地址的主机名和敏感 query、外挂字幕地址的同样内容，以及请求头里的凭据。
   /// 普通请求头（`User-Agent`、`Referer` 等）不是密钥，不登记。
   nonisolated static func secrets(in payload: PlaybackPayload) -> [String] {
@@ -1980,9 +2133,17 @@ enum PlaybackEngineLog {
     }
     // 按读取方式逐种登记；加新的读取方式时编译器会要求在这里决定遮盖哪些值，不能静默漏掉主机名。
     switch payload.media {
-    case .url(let url): add(secrets(in: url))
+    case .url(let url):
+      if url.query != nil { add([url.absoluteString]) }
+      add(secrets(in: url))
     }
     add(sensitiveHeaderValues(payload.headers))
+    for (key, value) in payload.headers where key.lowercased() == "cookie" {
+      add(value.split(separator: ";").compactMap { pair in
+        let parts = pair.split(separator: "=", maxSplits: 1)
+        return parts.count == 2 ? String(parts[1]) : nil
+      })
+    }
     for subtitle in payload.externalSubtitles {
       add(secrets(in: subtitle.url))
       add(sensitiveHeaderValues(subtitle.headers ?? [:]))
@@ -1992,7 +2153,7 @@ enum PlaybackEngineLog {
 
   /// 流地址里不该进系统日志的值：主机名、设备标识和访问密钥。
   nonisolated static func secrets(in url: URL) -> [String] {
-    let sensitiveKeys: Set<String> = ["deviceid", "api_key", "x-emby-token", "x-mediabrowser-token", "token"]
+    let sensitiveKeys: Set<String> = ["deviceid", "api_key", "x-emby-token", "x-mediabrowser-token", "x-plex-token", "token", "signature", "sig", "x-amz-signature", "access_token"]
     let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
     let values = query.filter { sensitiveKeys.contains($0.name.lowercased()) }.compactMap(\.value)
     var seen = Set<String>()
@@ -2002,7 +2163,7 @@ enum PlaybackEngineLog {
 
   /// 请求头里带凭据的头（大小写不敏感）。
   nonisolated private static let sensitiveHeaderNames: Set<String> = [
-    "cookie", "authorization", "x-emby-token", "x-mediabrowser-token", "token", "x-api-key",
+    "cookie", "authorization", "x-emby-token", "x-mediabrowser-token", "token", "x-api-key", "x-emby-authorization", "x-plex-token",
   ]
 
   nonisolated private static func sensitiveHeaderValues(_ headers: [String: String]) -> [String] {

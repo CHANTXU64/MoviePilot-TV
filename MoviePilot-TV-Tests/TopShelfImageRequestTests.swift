@@ -19,6 +19,23 @@ final class TopShelfImageRequestTests: XCTestCase {
     try await super.tearDown()
   }
 
+  func testChapterImagesUseProtectedTransportOnlyOnExactMoviePilotEndpoint() async throws {
+    let service = makeService()
+    _ = try await service.fetchRecommend(path: "seed-cookie")
+    let base = "https://image-test.local"
+    let path = "/api/v1/mediaserver/chapter-image"
+    let url = try XCTUnwrap(URL(string: base + path + "?server=mp&itemid=42&index=3"))
+    let resource = try await service.fetchTopShelfImageResource(at: url)
+    XCTAssertEqual(resource.data, TopShelfTestArtwork.data)
+    let request = try XCTUnwrap(TopShelfImageURLProtocol.receivedRequest(named: "chapter"))
+    XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer image-token")
+    XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "resource_cookie=session-a")
+    for address in [base + path + "/other", "http://image-test.local" + path, "https://other" + path,
+                    base + "/api/v1/mediaserver/stream", base + "/api/v1/mediaserver/stream-subtitle"] {
+      XCTAssertFalse(isProtectedMoviePilotImageURL(try XCTUnwrap(URL(string: address)), baseURL: base))
+    }
+  }
+
   func testProtectedImageUsesFrozenSessionCredentialsAndPreservesOriginalBytes() async throws {
     let service = makeService()
     _ = try await service.fetchRecommend(path: "seed-cookie")
@@ -356,6 +373,9 @@ private final class TopShelfImageURLProtocol: URLProtocol, @unchecked Sendable {
         imageResponse()
       case ("image-test.local", "/public-final"):
         record("public-final")
+        imageResponse()
+      case ("image-test.local", "/api/v1/mediaserver/chapter-image"):
+        record("chapter")
         imageResponse()
       case ("image-test.local", "/api/v1/system/cache/image"):
         record(item == "public-to-protected-final" ? "public-to-protected-final" : "direct")

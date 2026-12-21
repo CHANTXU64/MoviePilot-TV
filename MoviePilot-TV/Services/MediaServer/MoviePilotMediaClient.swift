@@ -213,14 +213,32 @@ struct MoviePilotMediaClient: Sendable {
     else { throw PlaybackError.moviePilotTooOld(server.name) }
   }
 
+  func downloadSubtitle(_ track: ExternalSubtitle, limit: Int) async throws -> Data {
+    try await scope.withAPI { api in
+      let data = try await api.playbackSubtitle(limit: limit) {
+        try check()
+        return track.url
+      }
+      try check()
+      return data
+    }
+  }
+
+  func streamInfo(for version: PlaybackVersion) async throws -> MoviePilotStreamInfo {
+    try await read(
+      "/mediaserver/stream-info", itemID: version.firstFileID,
+      params: ["media_source_id": version.uniqueSourceID], semantics: .freshRead)
+  }
+
   private func read<T: Decodable & Sendable>(
-    _ path: String, itemID: String, params: [String: String?] = [:], timeout: TimeInterval? = nil
+    _ path: String, itemID: String, params: [String: String?] = [:], timeout: TimeInterval? = nil,
+    semantics: RequestSemantics = .read
   ) async throws -> T {
     guard itemID.nilIfBlank == itemID, server.name.nilIfBlank != nil else { throw PlaybackError.notFound }
     let endpoint = try relativeBackendEndpoint(
       path: path, params: params.merging(["server": server.name, "itemid": itemID]) { _, value in value })
     return try await scope.withAPI { api in
-      let data = try await api.bearerRequest(timeoutInterval: timeout) {
+      let data = try await api.bearerRequest(semantics: semantics, timeoutInterval: timeout) {
         try check()
         return endpoint
       }
@@ -231,11 +249,12 @@ struct MoviePilotMediaClient: Sendable {
     }
   }
 
-  func detail(_ id: String, timeout: TimeInterval? = nil) async throws -> MoviePilotMediaItem? {
+  func detail(_ id: String, timeout: TimeInterval? = nil, forceRefresh: Bool = false) async throws -> MoviePilotMediaItem? {
     let key = PlaybackItemCache.Key(server: server, itemID: id)
     do {
-      return try await scope.items.moviePilotDetails.value(for: key, validate: check) {
-        let response: MoviePilotMediaItem = try await read("/mediaserver/detail", itemID: key.itemID, timeout: timeout)
+      return try await scope.items.moviePilotDetails.value(for: key, forceRefresh: forceRefresh, validate: check) {
+        let response: MoviePilotMediaItem = try await read(
+          "/mediaserver/detail", itemID: key.itemID, timeout: timeout, semantics: forceRefresh ? .freshRead : .read)
         let detail = response.normalized(for: server)
         guard detail.item_id == key.itemID, detail.belongs(to: server) else {
           throw MediaServerError(server: server.name, operation: .readItem, reason: .invalidResponse)

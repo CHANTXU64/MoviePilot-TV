@@ -194,5 +194,5 @@ nonisolated func moviePilotImageEndpointSegments(
     let endpoint = moviePilotEndpointSegments(url, baseURL: baseURL)
   else { return nil }
   if endpoint.count > 2 && endpoint.starts(with: ["system", "img"]) { return endpoint }
-  return endpoint == ["system", "cache", "image"] ? endpoint : nil
+  return endpoint == ["system", "cache", "image"] || endpoint == ["mediaserver", "chapter-image"] ? endpoint : nil
 }

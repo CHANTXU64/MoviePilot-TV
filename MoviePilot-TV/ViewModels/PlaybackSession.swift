@@ -43,6 +43,9 @@ final class PlaybackSession: Identifiable {
   private var loggedEngineMessages = 0
   /// 登记给引擎在系统日志里遮盖的值（见 `PlaybackEngineLog.register`），换条目或停止时注销。
   private var registeredLogSecrets: [String] = []
+  private var routeIndex = 0
+  private var cookieKeeper: ResourceCookieKeeper?
+  private var currentRoute: PlaybackRoute { prepared.stream.allRoutes[routeIndex] }
   /// 会话确定当前文件还能否恢复，协调器统一决定等待用户的请求、自动恢复或退出。
   struct Failure {
     let message: String
@@ -184,7 +187,7 @@ final class PlaybackSession: Identifiable {
   #endif
 
   /// 首选路由的地址；按非地址方式读取时为 nil。可能含密钥，不得写入日志；播放流程读载荷，测试用它核对起播地址。
-  var streamURL: URL? { prepared.streamURL }
+  var streamURL: URL? { currentRoute.payload.url }
   var titles: (primary: String, secondary: String?) { prepared.titles }
   /// 以下供播放界面的信息、章节、队列等面板使用。
   var playback: PreparedPlayback { prepared }
@@ -219,7 +222,7 @@ final class PlaybackSession: Identifiable {
     guard loggedEngineMessages < Self.engineLogLimit else { return }
     loggedEngineMessages += 1
     let text = line.trimmingCharacters(in: .whitespacesAndNewlines)
-    Logger.warning("[Playback] ffmpeg \(PlaybackLog.redacted(text))")
+    Logger.warning("[Playback] ffmpeg \(PlaybackEngineLog.redacted(text))")
     if loggedEngineMessages == Self.engineLogLimit {
       Logger.warning("[Playback] FFmpeg 在这个条目上已经记了 \(Self.engineLogLimit) 条警告和错误，后面的不再记")
     }
@@ -251,11 +254,13 @@ final class PlaybackSession: Identifiable {
     let player = makePlayer()
     if playerObservation == nil { observe(player) }
     PlaybackEngineLog.attach(self)
-    PlaybackEngineLog.unregister(registeredLogSecrets)
-    var payload = prepared.stream.primary.payload
+    routeIndex = 0
+    let subtitles = currentRoute.payload.externalSubtitles
+    if subtitles.contains(where: { $0.delivery != .engine }) {
+      player.subtitleFiles = PlaybackSubtitleFiles(connection: prepared.connection, tracks: subtitles)
+    }
+    let payload = activateRoute(on: player)
     let secondary = mainProgress.disc?.loadedAsMain == false
-    if secondary { payload.externalSubtitles = [] }
-    registeredLogSecrets = PlaybackEngineLog.register(secretsIn: payload)
     let settings = restart?.sameSource == true ? restart?.interruption : nil
     let startPosition = secondary ? settings?.position ?? 0 : mainProgress.start
     player.load(
@@ -278,6 +283,45 @@ final class PlaybackSession: Identifiable {
     } else {
       publishParts(to: onParts)
     }
+  }
+
+  private func registerSecrets(_ payload: PlaybackPayload) {
+    let previous = registeredLogSecrets
+    registeredLogSecrets = PlaybackEngineLog.register(secretsIn: payload)
+    PlaybackEngineLog.unregister(previous)
+  }
+
+  private func activateRoute(on player: AetherPlayer) -> PlaybackPayload {
+    cookieKeeper?.stop()
+    cookieKeeper = nil
+    let route = currentRoute
+    var payload = route.payload
+    if mainProgress.disc?.loadedAsMain == false { payload.externalSubtitles = [] }
+    if route.requiresSameOriginAuth, let url = payload.url {
+      cookieKeeper = ResourceCookieKeeper(scope: scope, url: url) { [weak self] headers in
+        guard let self, self.isItemLoaded, !self.isStopped, let player = self.player else { return }
+        var updated = self.currentRoute.payload
+        updated.headers = headers
+        self.registerSecrets(updated)
+        player.updateRequestHeaders(headers)
+      }
+      payload.headers = cookieKeeper?.headers ?? [:]
+    }
+    player.resourceCookies = cookieKeeper
+    registerSecrets(payload)
+    return payload
+  }
+
+  /// 只替换地址和头。首帧、上报、待写快照和本次文件的选轨都属于原播放会话。
+  private func tryNextRoute(_ failure: PlaybackFailure) -> Bool {
+    // 中断面板取回的是新清单，重试光盘副标题也一样。盘内切标题本身不重开路由。
+    guard isItemLoaded, mainProgress.isStarting, mainProgress.disc == nil || restart != nil,
+      let player, player.firstFrameAt == nil, prepared.stream.allRoutes.indices.contains(routeIndex + 1),
+      PlaybackFailureMessage.canTryNextRoute(failure) else { return false }
+    routeIndex += 1
+    let payload = activateRoute(on: player)
+    player.retryRoute(payload)
+    return true
   }
 
   /// 续播前读完列表和首段起播后补读列表共用同一出口。
@@ -343,7 +387,8 @@ final class PlaybackSession: Identifiable {
   private func loadDiscTitle(_ id: Int, asMain: Bool, on player: AetherPlayer) {
     mainProgress.loadingDiscTitle(asMain: asMain)
     if asMain { viewingState = .watching }
-    var payload = prepared.stream.primary.payload
+    var payload = currentRoute.payload
+    if let cookieKeeper { payload.headers = cookieKeeper.headers }
     payload.discTitle = .id(id)
     // Emby 给的外挂、默认流编号和轨道表只对应正片。
     if !asMain { payload.externalSubtitles = [] }
@@ -442,6 +487,7 @@ final class PlaybackSession: Identifiable {
     loggedEngineMessages = 0
     self.startup = startup
     prepared = next
+    routeIndex = 0
     mainProgress = progress
     if restart?.sameSource == true, case .afterSeek = viewingState {
       viewingState = .afterSeek()
@@ -467,6 +513,7 @@ final class PlaybackSession: Identifiable {
     var original = restart.original
     carryContext(into: &original)
     prepared = original
+    routeIndex = 0
     mainProgress = restart.progress
     viewingState = restart.viewing
     interruption = restart.interruption
@@ -505,6 +552,10 @@ final class PlaybackSession: Identifiable {
 
   @discardableResult
   private func endCurrentItem() -> PlaybackReporter.Update? {
+    cookieKeeper?.stop()
+    cookieKeeper = nil
+    player?.resourceCookies = nil
+    player?.closeSubtitleFiles()
     partLoad?.cancel()
     partLoad = nil
     guard isItemLoaded else { return nil }
@@ -595,7 +646,7 @@ final class PlaybackSession: Identifiable {
     case .failed(let failure):
       Logger.error(
         "[Playback] 版本 \(mediaSource.id) 播放失败: \(failure.kind ?? "unknown") \(failure.underlyingDomain ?? "") "
-          + "\(failure.underlyingCode.map(String.init) ?? "") \(PlaybackLog.redacted(failure.message))")
+          + "\(failure.underlyingCode.map(String.init) ?? "") \(PlaybackEngineLog.redacted(failure.message))")
       let policy = PlaybackFailureMessage.firstFrameRecovery(for: failure)
       // 音轨属于当前文件，任一段都可原位恢复。换版本的资格仍由起播状态决定。
       if isItemLoaded, policy == .retryAudio, retryAudioAfterNoOutput() { return }
@@ -603,6 +654,7 @@ final class PlaybackSession: Identifiable {
         mainProgress.didShowFrame()
         restart = nil
       }
+      if tryNextRoute(failure) { return }
       let beforeFirstFrame = mainProgress.isStarting
       let message = PlaybackFailureMessage.message(
         for: failure, source: mediaSource, beforeFirstFrame: beforeFirstFrame)

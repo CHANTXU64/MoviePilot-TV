@@ -1,0 +1,193 @@
+import Foundation
+
+extension MoviePilotServerConnection {
+  struct StaleSource: Error {}
+
+  /// 将一次取流响应核对到选定的实际文件。这里决定哪些地址和附件可以交给播放器。
+  @MainActor struct Stream {
+    let info: MoviePilotStreamInfo
+    let version: PlaybackVersion
+    let target: PlaybackServer
+    let base: String
+    private var type: String { target.type.lowercased() }
+
+    private func routeURL(_ raw: String) -> URL? {
+      guard let url = MediaServerBaseURL.httpURL(raw), url.user == nil, url.password == nil, url.fragment == nil
+      else { return nil }
+      return url
+    }
+
+    /// 条目、服务器和所有业务参数均须吻合。只采纳经过核对的参数，不沿用响应中的主机、前缀或凭据。
+    private func resource(
+      _ address: String, base: String, path: String, extra: [String: String] = [:]
+    ) -> URL? {
+      guard let url = routeURL(address),
+        var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+        parts.percentEncodedPath.hasSuffix("/api/v1/mediaserver/" + path)
+      else { return nil }
+      let expected = extra.merging(["itemid": info.item_id, "server": target.name]) { _, value in value }
+      // Starlette 的 include_query_params 采用表单编码。先还原空格，保留 %2B 表示的加号。
+      parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%20")
+      guard let query = parts.queryItems, query.count == expected.count,
+        Set(query.map(\.name)).count == expected.count, query.allSatisfy({ expected[$0.name] == $0.value && $0.value != nil }),
+        let endpoint = try? relativeBackendEndpoint(path: "/mediaserver/" + path, params: expected),
+        let root = URL(string: base), let result = MediaServerBaseURL.resolve("/api/v1" + endpoint, under: root),
+        isMoviePilotAPIURL(result, baseURL: base)
+      else { return nil }
+      return result
+    }
+
+    /// 只有上游实际取流地址可以独立指认文件。缺少文件编号的地址不提供身份依据。
+    private enum SourceMatch { case matches, conflicts, unknown }
+
+    private func sourceMatch(_ url: URL) -> SourceMatch {
+      guard let source = version.uniqueSourceID else { return .unknown }
+      let path = url.pathComponents
+      switch type {
+      case "emby", "jellyfin":
+        guard path.count >= 3, path.suffix(3).first?.lowercased() == "videos",
+          path.last?.lowercased() == "stream" else { return .unknown }
+        guard path.dropLast().last == info.item_id else { return .conflicts }
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let ids = items.filter { $0.name.lowercased() == "mediasourceid" }
+        guard !ids.isEmpty else { return .unknown }
+        return ids.count == 1 && ids.first?.value == source ? .matches : .conflicts
+      case "plex":
+        guard let i = path.lastIndex(of: "parts"), i > 0, path[i - 1] == "library",
+          path.indices.contains(i + 1) else { return .unknown }
+        return path[i + 1] == source ? .matches : .conflicts
+      default: return .unknown
+      }
+    }
+
+    private func routes() throws -> [PlaybackRoute] {
+      let multi = version.sources.count > 1
+      // AetherEngine 7.82.0 还会按正文识别无后缀或伪装成普通视频的 HLS，转交 AVPlayer 时沿用请求头。
+      // 此处只能排除已知 HLS。带凭据的流还需要引擎在自动接管前阻止跨源分片或跳转携带原站凭据。
+      let hls = ["m3u8", "m3u", "hls"].contains(version.source.container?.lowercased() ?? "")
+      let raw = info.playback_routes ?? []
+      let candidates = raw.isEmpty
+        ? [MoviePilotStreamInfo.Route(kind: "mp_proxy", url: info.content_url, priority: 100, requires_same_origin_auth: true, headers: nil)]
+        : raw.compactMap(\.value)
+      var seen = Set<URL>()
+      return try candidates.sorted { ($0.priority ?? 100) < ($1.priority ?? 100) }.compactMap { route in
+        let url: URL
+        var headers: [String: String] = [:]
+        switch route.kind {
+        case "mp_proxy":
+          // /stream 在上游 404/501 时也会退到条目本地文件，多版本不能借它证明目标。
+          guard !multi, !hls, route.requires_same_origin_auth == true else { return nil }
+          var params: [String: String] = [:]
+          params["media_source_id"] = version.uniqueSourceID
+          params["play_session_id"] = info.play_session_id?.nilIfBlank
+          guard let proxy = resource(route.url, base: base, path: "stream", extra: params) else { return nil }
+          url = proxy
+        case "strm_direct", "server_lan", "server_wan":
+          guard route.requires_same_origin_auth != true, let direct = routeURL(route.url) else { return nil }
+          url = direct
+          if route.kind == "strm_direct" {
+            guard !multi, route.headers?.isEmpty != false else { return nil }
+          } else {
+            let match = sourceMatch(url)
+            if multi {
+              guard match == .matches else { return nil }
+            } else if match == .conflicts {
+              // 文件被替换后 MP 仍可回显请求编号，并让代理退回新文件。旧详情里的唯一版本也须重新核对。
+              throw StaleSource()
+            }
+            // 只交付引擎跨主机重定向时能剥离的服务器认证头及公开的客户端标识。
+            let allowed: Set<String> = [
+              "authorization", "x-emby-token", "x-emby-authorization", "x-mediabrowser-token",
+              "x-plex-token", "x-plex-client-identifier", "x-plex-product", "x-plex-version",
+              "x-plex-platform", "x-plex-device", "x-plex-device-name", "x-plex-session-identifier", "user-agent",
+            ]
+            for (key, value) in route.headers ?? [:] where allowed.contains(key.lowercased()) {
+              guard value.rangeOfCharacter(from: .controlCharacters) == nil,
+                !headers.keys.contains(where: { $0.lowercased() == key.lowercased() })
+              else { return nil }
+              headers[key] = value
+            }
+            if !headers.isEmpty && (hls || ["m3u", "m3u8"].contains(url.pathExtension.lowercased())) { return nil }
+          }
+        default: return nil
+        }
+        guard seen.insert(url).inserted else { return nil }
+        return PlaybackRoute(
+          payload: PlaybackPayload(media: .url(url), headers: headers),
+          requiresSameOriginAuth: route.requires_same_origin_auth == true)
+      }
+    }
+
+    private func sidecars() -> [ExternalSubtitle] {
+      let tracks = version.source.tracks
+      var seen = Set<String>()
+      return (info.subtitles ?? []).compactMap(\.value).compactMap { subtitle in
+        guard let id = subtitle.subtitle_id.nilIfBlank, !seen.contains(id),
+          let url = resource(subtitle.url, base: base, path: "stream-subtitle", extra: ["subtitle_id": id])
+        else { return nil }
+        let matches = tracks.filter { $0.subtitleID == id }
+        let track = matches.first
+        guard matches.count <= 1, track?.isExternal != false else { return nil }
+        if version.sources.count > 1, type == "plex" {
+          // Plex 的 ms:plex:<流号> 直接引用服务器流，流号不同于 streams[].index。
+          guard track != nil, id.hasPrefix("ms:plex:"),
+            version.sources.filter({ $0.tracks.contains { $0.subtitleID == id } }).count == 1 else { return nil }
+        } else if version.sources.count > 1 {
+          guard let index = track?.serverStreamIndex, id.hasPrefix("ms:\(version.source.id):\(index).") else { return nil }
+        } else if track == nil {
+          // 只保留本地同目录文件。媒体服务器代理的内嵌字幕即使有下载地址也不重复注册。
+          guard !id.hasPrefix("ms:"), !id.contains("/"), !id.contains("\\") else { return nil }
+        }
+        let ext = (id as NSString).pathExtension.lowercased()
+        let codec = track?.codec?.lowercased()
+        guard !["smi", "sub"].contains(ext), !["smi", "sub", "dvdsub", "dvd_subtitle"].contains(codec ?? "") else { return nil }
+        let format = EmbySubtitleFormat.hint(codec: codec, deliveryURL: nil)
+          ?? EmbySubtitleFormat.hint(codec: nil, deliveryURL: id)
+        let entry = ExternalSubtitle(
+          url: url, title: track?.title ?? subtitle.title, language: track?.language ?? subtitle.language,
+          isForced: track?.isForced == true, isDefault: track?.isDefault == true, headers: [:],
+          formatHint: format, serverStreamIndex: track?.serverStreamIndex, delivery: .download(id: id))
+        seen.insert(id)
+        return entry
+      }
+    }
+
+    private func illustratedChapters() -> [ServerChapter] {
+      let list = version.source.chapters
+      guard version.choice.index == 0 else { return list }
+      let images = Dictionary(grouping: (info.chapters ?? []).compactMap(\.value), by: \.start_ms)
+      let starts = Dictionary(grouping: list, by: \.startSeconds)
+      return list.map { chapter in
+        guard starts[chapter.startSeconds]?.count == 1,
+          let matches = images[(chapter.startSeconds * 1000).rounded()], matches.count == 1,
+          let address = matches.first?.image_url,
+          let index = URLComponents(string: address)?.queryItems?.first(where: { $0.name == "index" })?.value,
+          let number = Int(index), number >= 0,
+          let url = resource(address, base: base, path: "chapter-image", extra: ["index": index])
+        else { return chapter }
+        return ServerChapter(name: chapter.name, startSeconds: chapter.startSeconds, imageURL: url)
+      }
+    }
+
+    func prepare() throws -> PreparedStream {
+      guard info.server == target.name, target.playbackItemID(info.item_id) == version.firstFileID,
+        info.server_type == nil || info.server_type?.lowercased() == type, info.media_type == nil || info.media_type == "video"
+      else { throw PlaybackError.notFound }
+      if let id = version.uniqueSourceID, id != info.media_source_id { throw StaleSource() }
+      var candidates = try routes()
+      guard !candidates.isEmpty else {
+        if version.sources.count > 1 { throw StaleSource() }
+        throw PlaybackError.server("本次媒体流不可用")
+      }
+      var result = version
+      let external = sidecars()
+      let ids = Set(external.compactMap(\.downloadID))
+      result.sources[version.choice.index].tracks.removeAll { $0.isExternal && !ids.contains($0.subtitleID ?? "") }
+      result.sources[version.choice.index].chapters = illustratedChapters()
+      for i in candidates.indices { candidates[i].payload.externalSubtitles = external }
+      return PreparedStream(
+        version: result, playSessionID: info.play_session_id?.nilIfBlank, primary: candidates[0],
+        fallbacks: Array(candidates.dropFirst()), capabilities: [])
+    }
+  }
+}

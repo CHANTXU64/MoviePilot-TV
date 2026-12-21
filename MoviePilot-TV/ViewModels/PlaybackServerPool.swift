@@ -92,7 +92,7 @@ final class PlaybackServerPool {
   let scope: PlaybackScope
   private let mediaServerSession: URLSession
   private var targets: [String: Target] = [:]
-  // 未接入取流与进度写回前，正式目录只开放直连。
+  // 进度和权限入口验收前，正式目录只开放直连。
   #if TESTING
     var moviePilotConnector: MoviePilotConnector?
   #else

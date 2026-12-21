@@ -49,6 +49,17 @@ final class PlaybackPayloadTests: XCTestCase {
     XCTAssertFalse(options.skipsContainerAttachments, "播放中选择字幕自带样式时需要内嵌字体")
   }
 
+  func testDeferredSubtitleStaysOutOfInitialEngineOptions() throws {
+    let file = try url("https://host/api/v1/mediaserver/stream-subtitle?subtitle_id=movie.srt")
+    let track = ExternalSubtitle(url: file, language: "zh", formatHint: "srt", delivery: .download(id: "movie.srt"))
+    let payload = PlaybackPayload(media: .url(try url("https://host/movie.mkv")), externalSubtitles: [track])
+    let options = AetherPlayer.makeLoadOptions(
+      payload: payload, preferences: .init(subtitleLanguages: ["zh"]), matchContentEnabled: false)
+    XCTAssertTrue(options.externalSubtitles.isEmpty)
+    XCTAssertTrue(options.preferredSubtitleLanguages.isEmpty)
+    XCTAssertEqual(track.menuTrack(at: 0).language, "zh")
+  }
+
   /// 载荷只有地址：选项里与载荷有关的项都是空的，其余按显式参数设置（不读全局偏好，免得别的用例改过的设置影响判断）。
   func testLoadOptionsWithoutPayloadExtrasKeepNeutralDefaults() throws {
     let options = AetherPlayer.makeLoadOptions(

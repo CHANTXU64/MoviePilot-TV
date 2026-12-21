@@ -502,7 +502,7 @@ enum OpenAPIContractChecker {
       )
       return
     }
-    if catalog.responseKind == .image {
+    if catalog.responseKind == .image || catalog.responseKind == .binary {
       return
     }
 
@@ -516,7 +516,7 @@ enum OpenAPIContractChecker {
       schema = live.innerDataSchema ?? live.successSchema
     case .raw, .opaqueJSON:
       schema = live.successSchema
-    case .sse, .image:
+    case .sse, .image, .binary:
       schema = nil
     }
     guard var schema else {

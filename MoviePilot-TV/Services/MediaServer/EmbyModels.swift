@@ -634,7 +634,7 @@ nonisolated enum EmbySubtitleFormat {
     case "ass": return "ass"
     case "ssa": return "ssa"
     case "webvtt", "vtt": return "vtt"
-    case "pgssub", "pgs", "hdmv_pgs_subtitle": return "sup"
+    case "pgssub", "pgs", "hdmv_pgs_subtitle", "sup": return "sup"
     case "": break
     // 编码名认得但不支持（sub / dvdsub / smi 等）：不再拿地址后缀猜，免得把错格式交给引擎。
     default: return nil

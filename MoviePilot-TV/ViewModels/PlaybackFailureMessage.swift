@@ -21,6 +21,7 @@ nonisolated enum PlaybackFailureMessage {
     {
       return "暂不支持这种蓝光文件夹，请转成 ISO"
     }
+    if kind == .sourceRefused && failure.underlyingCode == 501 { return "本次媒体流不可用" }
     switch kind {
     // MARK: 打不开片源
 
@@ -126,6 +127,16 @@ nonisolated enum PlaybackFailureMessage {
     case switchVersion
     case retryAudio
     case fail
+  }
+
+  static func canTryNextRoute(_ failure: PlaybackFailure) -> Bool {
+    guard let raw = failure.kind, ![401, 403, 429].contains(failure.underlyingCode ?? 0) else { return false }
+    switch PlaybackErrorKind(rawValue: raw) {
+    case .sourceRefused, .sourceOpenFailed, .sourceFabricatesRanges, .vodSourceFailed, .nativeItemFailed,
+      .customSourceProbeFailed, .hlsIngestFailed, .noPlayableTrackWithinBudget:
+      return true
+    default: return false
+    }
   }
 
   static func firstFrameRecovery(for failure: PlaybackFailure) -> FirstFrameRecovery {

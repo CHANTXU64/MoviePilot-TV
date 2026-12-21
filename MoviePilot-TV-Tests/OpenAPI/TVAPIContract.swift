@@ -42,6 +42,7 @@ enum TVAPIResponseKind: Equatable {
   case moviePilotEnvelope
   case raw
   case sse
+  case binary
   case image
   case opaqueJSON
 }
@@ -675,6 +676,26 @@ enum TVAPIContractCatalog {
           TVAPIFields.field("part_count", .integer), TVAPIFields.field("parts", .array, itemType: .object),
           TVAPIFields.field("media_sources", .array, itemType: .object), TVAPIFields.field("chapters", .array, itemType: .object),
         ], coverage: [.urlProtocol, .unitDecoding]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/stream-info", query: target + [TVAPIParam.query("media_source_id")],
+        requiredResponse: [TVAPIFields.field("item_id", .string, required: true),
+          TVAPIFields.field("content_url", .string, required: true)],
+        dependedResponse: [
+          TVAPIFields.field("server", .string), TVAPIFields.field("server_type", .string),
+          TVAPIFields.field("media_source_id", .string), TVAPIFields.field("media_type", .string),
+          TVAPIFields.field("play_session_id", .string), TVAPIFields.field("progress_sync_mode", .string),
+          TVAPIFields.field("playback_routes", .array, itemType: .object),
+          TVAPIFields.field("subtitles", .array, itemType: .object), TVAPIFields.field("chapters", .array, itemType: .object),
+        ], coverage: [.urlProtocol, .unitDecoding]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/stream", query: target + [TVAPIParam.query("media_source_id"), TVAPIParam.query("play_session_id")],
+        response: .binary, coverage: [.unitDecoding]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/stream-subtitle", query: target + [TVAPIParam.query("subtitle_id", alwaysSent: true)],
+        response: .binary, coverage: [.urlProtocol]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/chapter-image", query: target + [TVAPIParam.query("index", alwaysSent: true, type: .integer)],
+        response: .image, coverage: [.unitDecoding]))
       operations.append(TVAPIOperationBuilder.get(
         "/mediaserver/seasons", query: target, requiredResponse: required,
         dependedResponse: browse, coverage: [.urlProtocol, .unitDecoding]))
