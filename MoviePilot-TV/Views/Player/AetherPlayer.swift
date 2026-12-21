@@ -557,7 +557,7 @@ final class AetherPlayer {
   /// 本次起播实际交给引擎的偏好。
   var loadedPreferences: LoadPreferences? { active.preferences }
   @ObservationIgnored private let engine: AetherEngine?
-  @ObservationIgnored weak var resourceCookies: ResourceCookieKeeper?
+  @ObservationIgnored weak var routeCredentials: (any PlaybackRouteCredentials)?
   @ObservationIgnored var subtitleFiles: PlaybackSubtitleFiles?
   @ObservationIgnored private var subtitleDownload: Task<Void, Never>?
   @ObservationIgnored private var retiredSubtitleFiles: [PlaybackSubtitleFiles] = []
@@ -883,8 +883,8 @@ final class AetherPlayer {
     #else
       let outcome = engine.updateRequestHeaders(headers)
     #endif
-    // 撤销旧凭据要立刻清头，固定请求则等新资源令牌到达后再重开。
-    active.needsHeaderReload = outcome == .installedForNextRebuild && resourceCookies?.hasResource != false
+    // 撤销旧凭据要立刻清头，固定请求则等新凭据就绪后再重开。
+    active.needsHeaderReload = outcome == .installedForNextRebuild && routeCredentials?.isReady != false
     resumeIfNeeded()
   }
 
@@ -897,7 +897,7 @@ final class AetherPlayer {
 
   func play() {
     active.autoplay = true
-    guard needsVideoRestore || resumeTask != nil || resourceCookies?.needsRenewal == true else {
+    guard needsVideoRestore || resumeTask != nil || routeCredentials?.needsRenewal == true else {
       engine?.play()
       return
     }
@@ -924,9 +924,9 @@ final class AetherPlayer {
           self.installDownloadedSubtitleIfReady()
         }
       }
-      if self.active.resumeIntent != nil, let keeper = self.resourceCookies {
-        await keeper.beforeResume()
-        guard keeper.isActive else { return }
+      if self.active.resumeIntent != nil, let credentials = self.routeCredentials {
+        await credentials.beforeResume()
+        guard credentials.isActive, self.routeCredentials === credentials else { return }
       }
       while !Task.isCancelled, self.generation == generation, !self.active.isFailureReported {
         let restore = self.needsVideoRestore
@@ -1611,7 +1611,7 @@ final class AetherPlayer {
   private func subscribe(to engine: AetherEngine, signals: EngineSignals) {
     receive(signals.sourceAuthorizationRefused ?? engine.sourceAuthorizationRefused) { player, status in
       guard player.active.isHandedToEngine else { return }
-      player.resourceCookies?.refused(status)
+      player.routeCredentials?.refused(status)
     }
     // `@Published` 在赋值前发出新值：这里只用传进来的值，或合并到下一轮主线程再读引擎。
     receive(signals.state) { $0.engineStateWillChange(to: $1) }

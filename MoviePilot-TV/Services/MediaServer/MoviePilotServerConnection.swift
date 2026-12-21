@@ -1,6 +1,6 @@
 import Foundation
 
-/// 目录只在有实际取流实现时开放经 MP 的候选。读取和选版不需要播放会话。
+/// 读取和选版不需要播放会话。
 struct MoviePilotConnector: Sendable {
   typealias StreamLoader = @MainActor @Sendable (
     MoviePilotMediaClient, PlaybackVersion, MoviePilotMediaItem.Source
@@ -14,7 +14,8 @@ struct MoviePilotConnector: Sendable {
     let client = MoviePilotMediaClient(server: server, scope: scope, validate: validate)
     try client.check()
     guard let api = scope.apiService, let url = URL(string: api.baseURL) else { throw APIError.invalidURL }
-    let identity = PlaybackReportingIdentity(server: url, userID: api.currentUserName ?? "", namespace: server.name)
+    let identity = PlaybackReportingIdentity(
+      server: url, userID: api.currentUserName ?? "", namespace: server.name, destination: server.destination)
     return MoviePilotServerConnection(client: client, reportingIdentity: identity, stream: stream)
   }
 }
@@ -155,16 +156,9 @@ struct MoviePilotServerConnection: MediaServerConnection {
     }
     try client.check()
     guard let api = client.scope.apiService else { throw CancellationError() }
-    return try Stream(info: info, version: version, target: client.server, base: api.baseURL).prepare()
+    return try Stream(info: info, version: version, client: client, base: api.baseURL).prepare()
   }
 
-  // 在进度通道接入前，未向目录提供可用的 MP 取流器。
-  func report(
-    _ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool,
-    tracks: PlaybackTrackIndices
-  ) async throws { throw PlaybackError.noPlayableServer }
-  func finish(_ ending: PlaybackEnd) async {}
-  func saveProgress(_ stream: PreparedStream, progress: WatchProgress) async {}
   func trickplayTileURL(itemID: String, width: Int, index: Int, mediaSourceID: String) -> URL? { nil }
 }
 

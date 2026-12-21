@@ -307,7 +307,7 @@ class HomeViewModel: ObservableObject {
       return
     }
     let servers = catalog.readableServerNames
-    let read = await readServerItems(servers, row: row, session: session)
+    let read = await readServerItems(catalog, row: row, session: session)
     guard !Task.isCancelled, apiService.isSessionUnchanged(from: session), mediaCatalog == catalog else { return }
     // 所有可读服务器都参与补全。按配置顺序拼接，保留各服务器的原始排名。
     let titles = servers.flatMap { read.byServer[$0]?.map(\.title) ?? [] }
@@ -411,16 +411,9 @@ class HomeViewModel: ObservableObject {
   /// 但 v3.3.0 之前只给 `/browse` 等端点用，这个端点不会这样回。本轮已确认的更低版本仍按普通失败提示。
   nonisolated static let bindingInvalidMinimumBackendVersion = EmbyAccountBinding.minimumVersion
 
-  /// MoviePilot `_browse_user_options` 在绑定失效时返回的原文。只认这一句：反代、WAF 也可能回 403，
-  /// 不能都叫用户去重新绑定。
-  private nonisolated static let bindingInvalidMessage = "媒体服务器账号绑定已失效，请重新绑定"
-
   /// 本轮版本未确认时按普通失败提示，避免仅凭上次版本就要求用户重新绑定。
   nonisolated static func rowFailure(for error: Error, version: BackendVersion) -> RowFailure {
-    guard
-      version.confirmedSupports(bindingInvalidMinimumBackendVersion),
-      case .confirmedForbidden(statusCode: 403, let message)? = error as? APIError,
-      message?.trimmingCharacters(in: .whitespacesAndNewlines) == bindingInvalidMessage
+    guard version.confirmedSupports(bindingInvalidMinimumBackendVersion), MediaServerBindingEntry.isInvalidation(error)
     else { return APIError.readFailureReason(error).map(RowFailure.read) ?? .other }
     return .bindingInvalid
   }
@@ -458,10 +451,11 @@ class HomeViewModel: ObservableObject {
   /// 并发读各台已启用服务器的同一个列表。只有成功结果（含成功空）进快照；失败记录原因，
   /// 取消不写入（合并时保留该服务器上一轮快照与失败原因）。
   private func readServerItems(
-    _ servers: [String], row: MediaServerItemRow, session: APIServiceSessionSnapshot
+    _ catalog: PlaybackServerCatalog, row: MediaServerItemRow, session: APIServiceSessionSnapshot
   ) async -> ServerItemsRead {
-    await withTaskGroup(of: (String, ServerItemOutcome).self) { group in
-      for server in servers {
+    let started = ContinuousClock.now
+    return await withTaskGroup(of: (String, ServerItemOutcome).self) { group in
+      for server in catalog.readableServerNames {
         group.addTask {
           let label = row.logName
           do {
@@ -484,8 +478,15 @@ class HomeViewModel: ObservableObject {
         case .failed(let error):
           read.failures[serverName] = Self.rowFailure(for: error, version: apiService.backendVersion)
         case .cancelled:
-          break
+          continue
         }
+        // 写回资格逐服生效，列表仍按配置顺序整行发布。
+        guard row == .continueWatching, !Task.isCancelled, apiService.isSessionUnchanged(from: session),
+          apiService.backendVersion.confirmedSupports(Self.bindingInvalidMinimumBackendVersion),
+          let server = catalog.server(named: serverName),
+          read.failures[serverName] == .bindingInvalid || read.byServer[serverName] != nil else { continue }
+        apiService.sessionScope.playbackCoordinator.updateBindingInvalid(
+          read.failures[serverName] == .bindingInvalid, for: server, observedAt: started)
       }
       return read
     }

@@ -58,24 +58,13 @@ struct EmbyClient {
   private let session: URLSession
 
   init(
-    baseURL: URL, apiKey: String, deviceID: String = EmbyClient.installDeviceID,
+    baseURL: URL, apiKey: String, deviceID: String = PlaybackDevice.id,
     session: URLSession = MediaServerHTTP.sharedSession
   ) {
     self.baseURL = baseURL
     self.apiKey = apiKey
     self.deviceID = deviceID
     self.session = session
-  }
-
-  private static let deviceIDKey = "embyDeviceID"
-
-  /// 每次安装固定的设备 ID，让 Emby 把同一台 Apple TV 识别为同一个设备。
-  static var installDeviceID: String {
-    let defaults = UserDefaults.standard
-    if let existing = defaults.string(forKey: deviceIDKey), !existing.isEmpty { return existing }
-    let created = UUID().uuidString
-    defaults.set(created, forKey: deviceIDKey)
-    return created
   }
 
   // MARK: - 地址

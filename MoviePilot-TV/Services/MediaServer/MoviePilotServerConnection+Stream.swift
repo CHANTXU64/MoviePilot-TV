@@ -7,8 +7,9 @@ extension MoviePilotServerConnection {
   @MainActor struct Stream {
     let info: MoviePilotStreamInfo
     let version: PlaybackVersion
-    let target: PlaybackServer
+    let client: MoviePilotMediaClient
     let base: String
+    private var target: PlaybackServer { client.server }
     private var type: String { target.type.lowercased() }
 
     private func routeURL(_ raw: String) -> URL? {
@@ -73,6 +74,7 @@ extension MoviePilotServerConnection {
       return try candidates.sorted { ($0.priority ?? 100) < ($1.priority ?? 100) }.compactMap { route in
         let url: URL
         var headers: [String: String] = [:]
+        var credentials: PlaybackRoute.CredentialFactory?
         switch route.kind {
         case "mp_proxy":
           // /stream 在上游 404/501 时也会退到条目本地文件，多版本不能借它证明目标。
@@ -82,6 +84,7 @@ extension MoviePilotServerConnection {
           params["play_session_id"] = info.play_session_id?.nilIfBlank
           guard let proxy = resource(route.url, base: base, path: "stream", extra: params) else { return nil }
           url = proxy
+          credentials = { [scope = client.scope] in MoviePilotResourceCookieKeeper(scope: scope, url: proxy) }
         case "strm_direct", "server_lan", "server_wan":
           guard route.requires_same_origin_auth != true, let direct = routeURL(route.url) else { return nil }
           url = direct
@@ -114,7 +117,7 @@ extension MoviePilotServerConnection {
         guard seen.insert(url).inserted else { return nil }
         return PlaybackRoute(
           payload: PlaybackPayload(media: .url(url), headers: headers),
-          requiresSameOriginAuth: route.requires_same_origin_auth == true)
+          makeCredentials: credentials)
       }
     }
 
@@ -185,9 +188,12 @@ extension MoviePilotServerConnection {
       result.sources[version.choice.index].tracks.removeAll { $0.isExternal && !ids.contains($0.subtitleID ?? "") }
       result.sources[version.choice.index].chapters = illustratedChapters()
       for i in candidates.indices { candidates[i].payload.externalSubtitles = external }
+      let reports = ProgressReports(client: client, info: info, version: version)
+      let reporting = reports.map(PlaybackReporting.withProgress)
+        ?? .independent(sessionID: info.play_session_id?.nilIfBlank, capabilities: [])
       return PreparedStream(
-        version: result, playSessionID: info.play_session_id?.nilIfBlank, primary: candidates[0],
-        fallbacks: Array(candidates.dropFirst()), capabilities: [])
+        version: result, reporting: reporting, primary: candidates[0], fallbacks: Array(candidates.dropFirst()),
+        progressNotice: reports == nil && !result.isExtra ? "本次不保存观看进度" : nil)
     }
   }
 }

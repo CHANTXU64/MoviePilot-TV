@@ -7,12 +7,12 @@ final class PlaybackItemCache {
 
   nonisolated struct Key: Hashable, Sendable {
     let server: UUID
-    let name: String
+    let destination: PlaybackServer.Destination
     let itemID: String
 
     init(server: PlaybackServer, itemID: String) {
       self.server = server.identity
-      name = server.name
+      destination = server.destination
       self.itemID = server.playbackItemID(itemID)
     }
   }
@@ -54,8 +54,8 @@ final class PlaybackItemCache {
   }
 
   func didReport(_ item: PlaybackReporter.Item, update: PlaybackReporter.Update?) {
-    if let namespace = item.identity.namespace {
-      moviePilotDetails.invalidate { $0.name == namespace && $0.itemID == item.itemID }
+    if let destination = item.identity.destination {
+      moviePilotDetails.invalidate { $0.destination == destination && $0.itemID == item.itemID }
     }
     if let update, update.progress.itemID != update.target.primary.itemID {
       parts.invalidate { $0.target == update.target }

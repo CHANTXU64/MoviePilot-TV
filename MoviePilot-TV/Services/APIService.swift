@@ -309,6 +309,9 @@ class APIService: ObservableObject {
   private(set) var session: APIServiceSessionState {
     didSet {
       let changed = oldValue.backendVersion != backendVersion
+      if changed || oldValue.canMaintainAccount != session.canMaintainAccount {
+        writeConditionsChanged.send()
+      }
       guard changed || oldValue.ownership.credentialRejected == true else { return }
       // 先让受影响的缓存失效，再通知页面重读。版本号相同但确认状态变化也可能改变权限范围。
       if changed {
@@ -321,6 +324,10 @@ class APIService: ObservableObject {
       if session.ownership.credentialRejected != true { versionChanges.send(backendVersion) }
     }
   }
+  /// 自动写入需在失去资格时立即撤销待发操作，包括凭据被拒后暂缓通知页面的阶段。
+  private let writeConditionsChanged = PassthroughSubject<Void, Never>()
+  var automaticWriteConditionsChanged: AnyPublisher<Void, Never> { writeConditionsChanged.eraseToAnyPublisher() }
+
   var backendVersion: BackendVersion { session.backendVersion }
   private let versionChanges = PassthroughSubject<BackendVersion, Never>()
   /// 会话版本变化时发出，包括版本号不变、只从待核实变为已确认。凭据被拒时先暂缓：

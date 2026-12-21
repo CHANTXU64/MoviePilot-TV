@@ -44,7 +44,7 @@ final class PlaybackSession: Identifiable {
   /// 登记给引擎在系统日志里遮盖的值（见 `PlaybackEngineLog.register`），换条目或停止时注销。
   private var registeredLogSecrets: [String] = []
   private var routeIndex = 0
-  private var cookieKeeper: ResourceCookieKeeper?
+  private var routeCredentials: (any PlaybackRouteCredentials)?
   private var currentRoute: PlaybackRoute { prepared.stream.allRoutes[routeIndex] }
   /// 会话确定当前文件还能否恢复，协调器统一决定等待用户的请求、自动恢复或退出。
   struct Failure {
@@ -77,8 +77,9 @@ final class PlaybackSession: Identifiable {
   var interruptedPlayback: PreparedPlayback { restart?.original ?? prepared }
   /// 换集、换版、切段和中断恢复共用一个在途请求。取代与退出都先取消原请求。
   var switchTask: Task<Void, Never>?
-  /// 首帧前可能自动换版，直到真正出画才把本次播放的进度限制交给当前文件的提示队列。
-  private var pendingProgressNotice: String?
+  private var progressNoticeObservation: AnyCancellable?
+  /// 对同一目标持续生效的限制只说明一次，恢复保存后再失效时重新提醒。
+  private var explainedProgress: (target: PlaybackReportingIdentity, message: String)?
   /// 播放器内的进度、换版和分段读取提示。
   var onNotice: ((String) -> Void)?
   /// 首帧前自动换上的版本已就绪，播放界面要重新准备并起播。手动换版仍走原来的 completion。
@@ -163,9 +164,11 @@ final class PlaybackSession: Identifiable {
   init(
     prepared: PreparedPlayback, startPosition: Double, reporter: PlaybackReporter,
     trackStore: TrackMemoryStore, versionStore: PlaybackVersionStore = .disabled, startup: PlaybackStartup,
-    progressNotice: String? = nil
+    progressExplained: Bool = false
   ) {
-    pendingProgressNotice = progressNotice
+    if progressExplained, let message = prepared.stream.progressNotice {
+      explainedProgress = (prepared.connection.reportingIdentity, message)
+    }
     self.trackStore = trackStore
     self.versionStore = versionStore
     self.startup = startup
@@ -291,23 +294,31 @@ final class PlaybackSession: Identifiable {
     PlaybackEngineLog.unregister(previous)
   }
 
+  private func endRoute() {
+    routeCredentials?.onChange = nil
+    routeCredentials?.stop()
+    routeCredentials = nil
+    player?.routeCredentials = nil
+  }
+
   private func activateRoute(on player: AetherPlayer) -> PlaybackPayload {
-    cookieKeeper?.stop()
-    cookieKeeper = nil
+    endRoute()
     let route = currentRoute
     var payload = route.payload
     if mainProgress.disc?.loadedAsMain == false { payload.externalSubtitles = [] }
-    if route.requiresSameOriginAuth, let url = payload.url {
-      cookieKeeper = ResourceCookieKeeper(scope: scope, url: url) { [weak self] headers in
-        guard let self, self.isItemLoaded, !self.isStopped, let player = self.player else { return }
+    if let credentials = route.makeCredentials?() {
+      routeCredentials = credentials
+      player.routeCredentials = credentials
+      credentials.onChange = { [weak self, weak credentials] headers in
+        guard let self, self.scope.canContinue, let credentials, self.routeCredentials === credentials, credentials.isActive,
+          self.isItemLoaded, !self.isStopped, let player = self.player else { return }
         var updated = self.currentRoute.payload
-        updated.headers = headers
+        updated.headers = self.currentRoute.headers(adding: headers)
         self.registerSecrets(updated)
-        player.updateRequestHeaders(headers)
+        player.updateRequestHeaders(updated.headers)
       }
-      payload.headers = cookieKeeper?.headers ?? [:]
+      payload.headers = route.headers(adding: credentials.headers)
     }
-    player.resourceCookies = cookieKeeper
     registerSecrets(payload)
     return payload
   }
@@ -377,6 +388,7 @@ final class PlaybackSession: Identifiable {
     if !mainProgress.isAwayFromMainTitle {
       // 先算好再交给 `mainProgress`：它变更期间不能再回头读自己。
       let update = watchUpdate(at: currentSeconds)
+      progressNoticeObservation = nil
       mainProgress.leaveMainTitle(current, update: update, tracks: player.reportedTracks)
       saveProgress()
     }
@@ -388,7 +400,7 @@ final class PlaybackSession: Identifiable {
     mainProgress.loadingDiscTitle(asMain: asMain)
     if asMain { viewingState = .watching }
     var payload = currentRoute.payload
-    if let cookieKeeper { payload.headers = cookieKeeper.headers }
+    if let routeCredentials { payload.headers = currentRoute.headers(adding: routeCredentials.headers) }
     payload.discTitle = .id(id)
     // Emby 给的外挂、默认流编号和轨道表只对应正片。
     if !asMain { payload.externalSubtitles = [] }
@@ -426,7 +438,7 @@ final class PlaybackSession: Identifiable {
     return true
   }
 
-  /// 当前条目已交给播放器：上报开始，之后的暂停、进度和停止也要上报。
+  /// 当前条目已交给播放器。独立会话从这里开始，写入观看记录的会话等首次确认位置。
   private func itemDidLoad(isPaused: Bool = false) {
     isItemLoaded = true
     // 接段从头播，确认观看前仍保留目标段的旧位置（包括不足续播门槛的位置）。
@@ -436,7 +448,7 @@ final class PlaybackSession: Identifiable {
       mainProgress.holdResumePoint()
     }
     lastReportedPause = isPaused
-    report(.start, isPaused: isPaused, position: mainProgress.start)
+    if prepared.stream.reporting.reportsWithoutProgress { report(.start, isPaused: isPaused) }
   }
 
   /// 测试用：不启动播放器，直接进入条目已交给播放器之后的上报流程。
@@ -546,15 +558,24 @@ final class PlaybackSession: Identifiable {
 
   /// 失败版本仍需结束服务器上的播放会话。后台保存和停止共用同一个写回判断。
   private var progressToSave: PlaybackReporter.Update? {
-    guard mainProgress.canWriteProgress else { return nil }
+    guard mainProgress.canWriteProgress(for: prepared.stream.reporting) else { return nil }
     return watchUpdate(at: currentSeconds)
+  }
+
+  /// 上报会改写观看记录的流必须已经采用过本文件的正片位置。换版或重试继承的旧记录只供本地交接。
+  private func writableProgress(_ update: PlaybackReporter.Update?) -> PlaybackReporter.Update? {
+    let stream = prepared.stream
+    guard stream.capabilities.contains(.writesProgress), let update else { return nil }
+    if case .withProgress = stream.reporting, mainProgress.confirmed == nil || update.progress.itemID != stream.item.id {
+      return nil
+    }
+    return update
   }
 
   @discardableResult
   private func endCurrentItem() -> PlaybackReporter.Update? {
-    cookieKeeper?.stop()
-    cookieKeeper = nil
-    player?.resourceCookies = nil
+    progressNoticeObservation = nil
+    endRoute()
     player?.endFileRequests()
     partLoad?.cancel()
     partLoad = nil
@@ -562,13 +583,13 @@ final class PlaybackSession: Identifiable {
     isItemLoaded = false
     guard !mainProgress.isExtraVersion else { return nil }
     let update = progressToSave
-    let caps = prepared.stream.capabilities
-    let writable = caps.contains(.writesProgress) ? update : nil
+    let reports = prepared.stream.reporting
+    let writable = writableProgress(update)
     let ending = PlaybackEnd(
       stream: prepared.stream, positionSeconds: currentSeconds, progress: writable?.progress,
       tracks: mainProgress.disc?.tracks ?? player?.reportedTracks ?? .init())
-    if caps.contains(.reportsSession) || writable != nil {
-      reporter.enqueue(.finish, for: reportedItem, update: writable) { [connection] in
+    if reports.reportsWithoutProgress || writable != nil {
+      reporter.enqueue(.finish, for: reportedItem, update: writable, reports: reports) { [connection] in
         await connection.finish(ending)
       }
     }
@@ -577,13 +598,12 @@ final class PlaybackSession: Identifiable {
 
   /// App 离开前台，排在本次开始和切轨上报之后。
   func saveProgress() {
-    guard !isStopped, isItemLoaded, scope.canContinue,
-      prepared.stream.capabilities.contains(.writesProgress), let update = progressToSave
-    else { return }
+    guard !isStopped, isItemLoaded, scope.canContinue, let update = writableProgress(progressToSave) else { return }
     let stream = prepared.stream
     let connection = prepared.connection
-    reporter.enqueue(.saveProgress, for: reportedItem, update: update) {
-      await connection.saveProgress(stream, progress: update.progress)
+    let tracks = mainProgress.disc?.tracks ?? player?.reportedTracks ?? .init()
+    reporter.enqueue(.saveProgress, for: reportedItem, update: update, reports: stream.reporting) {
+      await connection.saveProgress(stream, progress: update.progress, tracks: tracks)
     }
   }
 
@@ -618,10 +638,33 @@ final class PlaybackSession: Identifiable {
       versionStore.remember(
         id, for: currentFile, series: item.kind == .episode ? mainTrackIdentity : nil, in: mediaSources)
     }
+    let first = mainProgress.confirmed == nil
     mainProgress.confirm(position)
+    if first, case .withProgress = prepared.stream.reporting {
+      report(.start, isPaused: lastReportedPause)
+      // 开始事件不能代替暂停。首个位置确认前已暂停时，播放器不会再发一次状态变化。
+      if lastReportedPause { report(.progress(.pause), isPaused: true) }
+    }
   }
 
   // MARK: - 播放器
+
+  /// 首帧前可能改选版本，只观察真正出画的正片。换文件时取消订阅，迟到的旧回执不打扰新文件。
+  private func observeProgressNotices() {
+    guard isItemLoaded, progressNoticeObservation == nil, !mainProgress.isExtraVersion,
+      !mainProgress.isAwayFromMainTitle else { return }
+    let target = prepared.connection.reportingIdentity
+    progressNoticeObservation = prepared.stream.progressNotices.sink { [weak self] message in
+      guard let self, self.scope.isActive, self.isItemLoaded, !self.isStopped else { return }
+      guard let message else {
+        self.explainedProgress = nil
+        return
+      }
+      guard self.explainedProgress?.target != target || self.explainedProgress?.message != message else { return }
+      self.explainedProgress = (target, message)
+      self.onNotice?(message)
+    }
+  }
 
   private func observe(_ player: AetherPlayer) {
     playerObservation = player.observe { [weak self] event, generation in
@@ -632,7 +675,7 @@ final class PlaybackSession: Identifiable {
         try? await Task.sleep(for: .seconds(Self.progressInterval))
         guard let self, !self.isStopped, !Task.isCancelled else { return }
         if self.isItemLoaded, !self.mainProgress.isAwayFromMainTitle, self.player?.status == .playing {
-          self.report(.progress(.timeUpdate), isPaused: false, position: self.currentSeconds)
+          self.report(.progress(.timeUpdate), isPaused: false)
         }
       }
     }
@@ -702,9 +745,10 @@ final class PlaybackSession: Identifiable {
           return
         }
         mainProgress.returnedToMainTitle()
+        observeProgressNotices()
         confirmViewingPosition(position, isPlaying: isPlaying)
         lastReportedPause = player?.status == .paused
-        report(.progress(.timeUpdate), isPaused: lastReportedPause, position: currentSeconds)
+        report(.progress(.timeUpdate), isPaused: lastReportedPause)
         return
       }
       confirmViewingPosition(position, isPlaying: isPlaying)
@@ -723,15 +767,12 @@ final class PlaybackSession: Identifiable {
       case .subtitle: .subtitleTrackChange
       case nil: .timeUpdate
       }
-      report(.progress(progress), isPaused: player?.status == .paused, position: currentSeconds, kind: .tracks)
+      report(.progress(progress), isPaused: player?.status == .paused, kind: .tracks)
     case .updated:
       if player?.firstFrameAt != nil {
         mainProgress.didShowFrame()
         restart = nil
-        if let notice = pendingProgressNotice {
-          pendingProgressNotice = nil
-          onNotice?(notice)
-        }
+        observeProgressNotices()
       }
       if correctStartOvershootIfNeeded() { return }
       if restoreClampedMainTitleIfNeeded() { return }
@@ -750,7 +791,7 @@ final class PlaybackSession: Identifiable {
   private func handlePauseChange(isPaused: Bool) {
     guard isItemLoaded, !mainProgress.isAwayFromMainTitle, isPaused != lastReportedPause else { return }
     lastReportedPause = isPaused
-    report(.progress(isPaused ? .pause : .unpause), isPaused: isPaused, position: currentSeconds)
+    report(.progress(isPaused ? .pause : .unpause), isPaused: isPaused)
   }
 
   // MARK: - 首帧前自动换版与换音轨
@@ -803,27 +844,34 @@ final class PlaybackSession: Identifiable {
   // MARK: - 上报（排进 `PlaybackReporter` 按顺序发送，调用方不等结果，失败只记日志）
 
   private func report(
-    _ event: PlaybackReportEvent, isPaused: Bool, position: Double, kind: PlaybackReporter.Kind = .progress
+    _ event: PlaybackReportEvent, isPaused: Bool, kind: PlaybackReporter.Kind = .progress
   ) {
     // Emby 的观看记录属于条目。花絮连开始、停止也不发，避免服务器自行更新正片进度。
     guard mainProgress.canReport(event, selected: player?.selectedDiscTitleID),
       prepared.stream.capabilities.contains(.reportsSession) else { return }
     let stream = prepared.stream
     let connection = prepared.connection
-    let tracks = event == .start ? PlaybackTrackIndices() : player?.reportedTracks ?? .init()
-    reporter.enqueue(event == .start ? .start : kind, for: reportedItem) {
-      await Self.send(event, for: stream, positionSeconds: position, isPaused: isPaused, tracks: tracks, connection: connection)
+    let reports = stream.reporting
+    let position: PlaybackReportPosition
+    let update: PlaybackReporter.Update?
+    let tracks: PlaybackTrackIndices
+    switch reports {
+    case .independent:
+      position = .clock(event == .start ? mainProgress.start : currentSeconds)
+      tracks = event == .start ? .init() : player?.reportedTracks ?? .init()
+      update = nil
+    case .withProgress:
+      guard !mainProgress.isAwayFromMainTitle, let snapshot = writableProgress(progressToSave) else { return }
+      position = .progress(snapshot.progress)
+      tracks = player?.reportedTracks ?? .init()
+      update = snapshot
     }
-  }
-
-  private static func send(
-    _ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool,
-    tracks: PlaybackTrackIndices, connection: any MediaServerConnection
-  ) async {
-    do {
-      try await connection.report(event, for: stream, positionSeconds: positionSeconds, isPaused: isPaused, tracks: tracks)
-    } catch {
-      Logger.warning("[Playback] 播放状态上报：\(error.localizedDescription)")
+    reporter.enqueue(event == .start ? .start : kind, for: reportedItem, update: update, reports: reports) {
+      do {
+        try await connection.report(event, for: stream, position: position, isPaused: isPaused, tracks: tracks)
+      } catch {
+        Logger.warning("[Playback] 播放状态上报：\(error.localizedDescription)")
+      }
     }
   }
 
@@ -879,9 +927,12 @@ extension PlaybackSession {
       return false
     }
 
-    var canWriteProgress: Bool {
+    func canWriteProgress(for reporting: PlaybackReporting) -> Bool {
       if case .failedBeforeFrame = phase { return false }
-      if case .failedAfterFrame = phase, held == nil, position == 0 { return false }
+      if case .failedAfterFrame = phase, held == nil, position == 0 {
+        // 这类流的 Start 已采用确认的零位置，Stop 必须能用同一份进度结束会话。
+        guard case .withProgress = reporting, confirmed != nil else { return false }
+      }
       guard !isRestarting, !isExtraVersion else { return false }
       return !requiresConfirmation || confirmed != nil
     }

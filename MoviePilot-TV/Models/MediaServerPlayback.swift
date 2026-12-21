@@ -110,6 +110,18 @@ nonisolated enum MediaServerBaseURL {
   }
 }
 
+/// 直连与代理上报共用本次安装的匿名设备编号，保留已安装版本的键。
+nonisolated enum PlaybackDevice {
+  static let id: String = {
+    let key = "embyDeviceID"
+    let defaults = UserDefaults.standard
+    if let existing = defaults.string(forKey: key), !existing.isEmpty { return existing }
+    let created = UUID().uuidString
+    defaults.set(created, forKey: key)
+    return created
+  }()
+}
+
 /// 直连媒体服务器共用的网络会话：不缓存、不存 Cookie，单个请求最多等 15 秒。
 nonisolated enum MediaServerHTTP {
   /// 探测地址、用缓存连接发出的第一个请求所用的超时：地址失效时尽快改用其他地址，不等普通请求的 15 秒。

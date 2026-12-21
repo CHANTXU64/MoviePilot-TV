@@ -4292,7 +4292,7 @@ extension SessionAccountOwnershipTests {
       headers: ["Set-Cookie": resourceCookie("new") + "; Path=/api/v1; HttpOnly"])
     let video = try XCTUnwrap(URL(string: server + "/api/v1/mediaserver/stream?server=mp&itemid=42"))
     var videoHeaders: [[String: String]] = []
-    let keeper = try XCTUnwrap(ResourceCookieKeeper(scope: PlaybackScope(apiService: api), url: video) {
+    let keeper = try XCTUnwrap(MoviePilotResourceCookieKeeper(scope: PlaybackScope(apiService: api), url: video) {
       videoHeaders.append($0)
     })
     defer { keeper.stop() }
@@ -5328,12 +5328,12 @@ extension SessionAccountOwnershipTests {
     let url = try XCTUnwrap(URL(string: server + "/api/v1/mediaserver/stream?itemid=42&server=mp"))
     let old = api.requestCookieVault
     var headers: [[String: String]] = []
-    let keeper = try XCTUnwrap(ResourceCookieKeeper(scope: scope, url: url) { headers.append($0) })
+    let keeper = try XCTUnwrap(MoviePilotResourceCookieKeeper(scope: scope, url: url) { headers.append($0) })
     defer { keeper.stop() }
     XCTAssertEqual(keeper.headers["Cookie"], resourceCookie("old"))
-    XCTAssertNil(ResourceCookieKeeper(scope: scope, url: url.deletingLastPathComponent()) { _ in XCTFail() })
+    XCTAssertNil(MoviePilotResourceCookieKeeper(scope: scope, url: url.deletingLastPathComponent()) { _ in XCTFail() })
     let external = try XCTUnwrap(URL(string: "https://other/api/v1/mediaserver/stream"))
-    XCTAssertNil(ResourceCookieKeeper(scope: scope, url: external) { _ in XCTFail() })
+    XCTAssertNil(MoviePilotResourceCookieKeeper(scope: scope, url: external) { _ in XCTFail() })
     func issue(_ value: String, path: String = "/api/v1", to vault: ResourceCookieVault) throws {
       let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
         headerFields: ["Set-Cookie": value + "; Path=" + path + "; HttpOnly"]))
@@ -5377,7 +5377,7 @@ extension SessionAccountOwnershipTests {
     let url = try XCTUnwrap(URL(string: server + "/api/v1/mediaserver/stream"))
     let scope = PlaybackScope(apiService: api)
     var updates = 0
-    let keeper = try XCTUnwrap(ResourceCookieKeeper(scope: scope, url: url) { _ in updates += 1 })
+    let keeper = try XCTUnwrap(MoviePilotResourceCookieKeeper(scope: scope, url: url) { _ in updates += 1 })
     defer { keeper.stop() }
     await stub.respond("/user/current", json: #"{"id":1,"name":"test-user","permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#,
       headers: ["Set-Cookie": resourceCookie("new") + "; Path=/api/v1; HttpOnly"])
@@ -5387,7 +5387,7 @@ extension SessionAccountOwnershipTests {
     signals.sourceAuthorizationRefused = refused.eraseToAnyPublisher()
     let player = AetherPlayer(signalsForTesting: signals, openStream: engine.openStream)
     defer { player.stop() }
-    player.resourceCookies = keeper
+    player.routeCredentials = keeper
     player.load(.init(media: .url(url)), startTime: nil, selection: TrackSelectionPolicy())
     refused.send(401) // 载入尚未交给引擎，仍是旧请求。
     try await engine.waitUntilEngineTakesOver(player)
@@ -5411,11 +5411,11 @@ extension SessionAccountOwnershipTests {
       let url = try XCTUnwrap(URL(string: server + "/api/v1/mediaserver/stream"))
       let engine = EngineSignalsStandIn()
       let player = AetherPlayer(signalsForTesting: engine.signals, openStream: engine.openStream)
-      let keeper = try XCTUnwrap(ResourceCookieKeeper(scope: PlaybackScope(apiService: api), url: url) {
+      let keeper = try XCTUnwrap(MoviePilotResourceCookieKeeper(scope: PlaybackScope(apiService: api), url: url) {
         [weak player] headers in player?.updateRequestHeaders(headers)
       })
       defer { keeper.stop(); player.stop() }
-      player.resourceCookies = keeper
+      player.routeCredentials = keeper
       player.installHeadersForTesting = { _ in .installedForNextRebuild }
       var restores: [Bool] = []
       var headerReloads = 0
@@ -5473,7 +5473,7 @@ extension SessionAccountOwnershipTests {
     let api = manager.current
     let url = try XCTUnwrap(URL(string: server + "/api/v1/mediaserver/stream"))
     var updates: [[String: String]] = []
-    let keeper = try XCTUnwrap(ResourceCookieKeeper(scope: PlaybackScope(apiService: api), url: url) { updates.append($0) })
+    let keeper = try XCTUnwrap(MoviePilotResourceCookieKeeper(scope: PlaybackScope(apiService: api), url: url) { updates.append($0) })
     defer { keeper.stop() }
     keeper.missingCookieDelayForTesting = 0
     XCTAssertEqual(keeper.headers["Cookie"], resourceCookie("old"))
@@ -5500,7 +5500,7 @@ extension SessionAccountOwnershipTests {
     let url = try XCTUnwrap(URL(string: server + "/api/v1/mediaserver/stream"))
     await stub.respond("/user/current", status: 503)
     var updates: [[String: String]] = []
-    let keeper = try XCTUnwrap(ResourceCookieKeeper(scope: PlaybackScope(apiService: api), url: url) { updates.append($0) })
+    let keeper = try XCTUnwrap(MoviePilotResourceCookieKeeper(scope: PlaybackScope(apiService: api), url: url) { updates.append($0) })
     defer { keeper.stop() }
     await stub.waitForRequest(path: "/api/v1/user/current")
     try await waitForState { !api.authRecovery.isRecovering }
@@ -5508,7 +5508,7 @@ extension SessionAccountOwnershipTests {
     await stub.respond("/user/current", json: #"{"id":1,"name":"test-user","permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#,
       headers: ["Set-Cookie": resourceCookie("retried") + "; Path=/api/v1; HttpOnly"])
     now.addTimeInterval(1)
-    try await waitForState { keeper.hasResource }
+    try await waitForState { keeper.isReady }
     XCTAssertEqual(updates, [["Cookie": resourceCookie("retried")]])
     let attempts = await count("/user/current")
     XCTAssertEqual(attempts, 2)
@@ -5528,7 +5528,7 @@ extension SessionAccountOwnershipTests {
     XCTAssertEqual(due.timeIntervalSince1970, Double(now - 20), accuracy: 0.1)
     let scope = PlaybackScope(apiService: api)
     var updates = 0
-    let keeper = try XCTUnwrap(ResourceCookieKeeper(scope: scope, url: url) { _ in updates += 1 })
+    let keeper = try XCTUnwrap(MoviePilotResourceCookieKeeper(scope: scope, url: url) { _ in updates += 1 })
     defer { keeper.stop() }
     await stub.waitForRequest(path: "/api/v1/user/current")
     XCTAssertTrue(keeper.needsRenewal)
@@ -5571,10 +5571,121 @@ extension SessionAccountOwnershipTests {
 
   private var subtitleServer: MediaServerConf { .init(name: "mp", type: "jellyfin", enabled: FlexibleBool(true)) }
 
+  private func playbackProgressFixture(_ api: APIService) async throws
+    -> (PlaybackServerPool, PlaybackReporter, PlaybackSession)
+  {
+    let pool = PlaybackServerPool(apiService: api)
+    let target = try XCTUnwrap(pool.catalog(in: [subtitleServer]).playableServer(named: "mp"))
+    await stub.respond("/mediaserver/detail", json: """
+      {"success":true,"data":{"item_id":"42","title":"测试","duration_ms":1000000,"media_sources":[{"id":"v42"}]}}
+      """)
+    await stub.respond("/mediaserver/stream-info", json: """
+      {"success":true,"data":{"item_id":"42","server":"mp","media_source_id":"v42",
+       "content_url":"http://internal/api/v1/mediaserver/stream?server=mp&itemid=42&media_source_id=v42&play_session_id=p42",
+       "play_session_id":"p42","progress_sync_mode":"session"}}
+      """)
+    await stub.respond("/mediaserver/progress", json: #"{"success":true,"data":{"reported":true}}"#)
+    let connection = try await pool.withConnection(to: target) { $0 }
+    let stream = try await connection.prepareStream(for: ServerMediaItem(id: "42", kind: .movie), version: .automatic)
+    let reporter = PlaybackReporter(scope: pool.scope)
+    let session = PlaybackSession(
+      prepared: PreparedPlayback(connection: connection, stream: stream), startPosition: 0,
+      reporter: reporter, trackStore: TrackMemoryStore(profile: nil), startup: .init(requested: .now))
+    session.itemDidLoadForTesting()
+    return (pool, reporter, session)
+  }
+
+  func testPlaybackProgressSkipsPendingOwnerAndOnlyContinuesForSameAccount() async throws {
+    for same in [true, false] {
+      let manager = try await login()
+      let api = manager.current
+      api.authenticationRetryDelaysForTesting = []
+      await stub.respond("/widget/context", status: -1)
+      _ = try await manager.reloginStoredSession()
+      XCTAssertTrue(api.session.ownership.pending)
+      let (pool, reporter, session) = try await playbackProgressFixture(api)
+      let generation = session.makePlayer().generation
+      let checks = await count("/widget/context")
+      session.handle(.positionConfirmed(100, isPlaying: true), generation: generation)
+      session.handle(.tracksConfirmed(nil), generation: generation)
+      session.saveProgress()
+      XCTAssertFalse(reporter.hasPendingProgress)
+      await reporter.waitForQueued()
+      let reads = await count("/mediaserver/stream-info")
+      let writes = await count("/mediaserver/progress")
+      let afterWrites = await count("/widget/context")
+      XCTAssertEqual(reads, 1)
+      XCTAssertEqual(writes, 0)
+      XCTAssertEqual(checks, afterWrites)
+
+      await owner(same ? a : b)
+      await api.verifyAccount(.foreground)
+      XCTAssertEqual(pool.scope.isActive, same)
+      session.handle(.positionConfirmed(110, isPlaying: true), generation: generation)
+      session.saveProgress()
+      await reporter.waitForQueued()
+      session.stop()
+      await reporter.waitForQueued()
+      let finalWrites = await count("/mediaserver/progress")
+      XCTAssertEqual(finalWrites, same ? 2 : 0, "补核后只处理后续的暂停和停止，不补发旧事件")
+    }
+  }
+
+  func testPlaybackReverificationDropsQueuedStopButKeepsContinuousAuthorization() async throws {
+    for pending in [true, false] {
+      let manager = try await login()
+      let api = manager.current
+      api.authenticationRetryDelaysForTesting = []
+      let (pool, reporter, session) = try await playbackProgressFixture(api)
+      let path = "/mediaserver/progress"
+      let before = await count(path)
+      let marked = await count("/mediaserver/played")
+      await stub.respond("/mediaserver/played", json: #"{"success":true,"data":true}"#)
+      await stub.holdNext(path)
+      session.handle(.positionConfirmed(950, isPlaying: true), generation: session.makePlayer().generation)
+      await stub.waitForRequest(path: "/api/v1" + path, count: before + 1)
+      session.stop()
+      XCTAssertTrue(reporter.hasPendingProgress)
+      if pending { await stub.respond("/widget/context", status: -1) }
+      _ = try await manager.reloginStoredSession()
+      XCTAssertEqual(api.session.ownership.pending, pending)
+      if pending {
+        XCTAssertFalse(reporter.hasPendingProgress)
+        await owner(a)
+        await api.verifyAccount(.foreground)
+      }
+      XCTAssertTrue(pool.scope.isActive)
+      XCTAssertTrue(api.session.canMaintainAccount)
+      XCTAssertEqual(reporter.hasPendingProgress, !pending)
+      await stub.resumeHeld()
+      await reporter.waitForQueued()
+      let progressCount = await count(path)
+      let playedCount = await count("/mediaserver/played")
+      XCTAssertEqual(progressCount - before, pending ? 1 : 2)
+      XCTAssertEqual(playedCount - marked, pending ? 0 : 1)
+    }
+  }
+
+  func testPlaybackProgressDoesNotReplayStopAfterBearerChallenge() async throws {
+    let manager = try await login()
+    let api = manager.current
+    let (pool, reporter, session) = try await playbackProgressFixture(api)
+    session.handle(.positionConfirmed(950, isPlaying: true), generation: session.makePlayer().generation)
+    await reporter.waitForQueued()
+    await expireBearer()
+    await stub.respond("/mediaserver/progress", status: 401)
+    session.stop()
+    await reporter.waitForQueued()
+    let posts = await count("/mediaserver/progress")
+    let played = await count("/mediaserver/played")
+    XCTAssertTrue(pool.scope.isActive)
+    XCTAssertEqual(posts, 2)
+    XCTAssertEqual(played, 0)
+  }
+
   /// 沿用实际登录实例、连接池和清单生成的附件。测试可在下载途中替换目录或凭据。
   private func subtitleFixture(_ api: APIService) async throws -> (PlaybackServerPool, PlaybackSubtitleFiles, ExternalSubtitle) {
     let pool = PlaybackServerPool(apiService: api)
-    pool.moviePilotConnector = MoviePilotConnector()
     let target = try XCTUnwrap(pool.catalog(in: [subtitleServer]).playableServer(named: "mp"))
     await stub.respond("/mediaserver/detail", json: """
       {"success":true,"data":{"item_id":"42","title":"测试","media_sources":[{"id":"v42"}]}}

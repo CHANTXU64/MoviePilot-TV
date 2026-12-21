@@ -44,7 +44,10 @@ final class PlaybackReporter {
     let kind: Kind
     let item: Item
     let update: Update?
+    let canSend: @MainActor () -> Bool
     let work: @MainActor () async -> Void
+
+    @MainActor var pendingUpdate: Update? { canSend() ? update : nil }
   }
 
   private struct Waiter {
@@ -72,14 +75,14 @@ final class PlaybackReporter {
   }
 
   var hasPendingProgress: Bool {
-    running?.update != nil || pending.contains { $0.update != nil }
+    running?.pendingUpdate != nil || pending.contains { $0.pendingUpdate != nil }
   }
 
   var progressRead: PlaybackProgressRead {
     var read = PlaybackProgressRead(scope: scope)
-    if let update = running?.update { read.include(update) }
+    if let update = running?.pendingUpdate { read.include(update) }
     for job in pending {
-      if let update = job.update { read.include(update) }
+      if let update = job.pendingUpdate { read.include(update) }
     }
     return read
   }
@@ -95,9 +98,11 @@ final class PlaybackReporter {
   }
 
   func enqueue(
-    _ kind: Kind, for item: Item, update: Update? = nil, _ work: @escaping @MainActor () async -> Void
+    _ kind: Kind, for item: Item, update: Update? = nil, reports: PlaybackReporting? = nil,
+    _ work: @escaping @MainActor () async -> Void
   ) {
-    guard scope.canContinue else { return }
+    let canSend = reports?.sendCheck() ?? { @MainActor @Sendable in true }
+    guard scope.canContinue, canSend() else { return }
     let superseded: Set<Kind>
     switch kind {
     case .start, .tracks: superseded = []
@@ -107,7 +112,7 @@ final class PlaybackReporter {
     if !superseded.isEmpty {
       pending.removeAll { $0.item == item && superseded.contains($0.kind) }
     }
-    pending.append(Job(sequence: nextSequence, kind: kind, item: item, update: update, work: work))
+    pending.append(Job(sequence: nextSequence, kind: kind, item: item, update: update, canSend: canSend, work: work))
     nextSequence += 1
     resumeFinishedWaiters()
     if drainTask == nil {
@@ -140,9 +145,11 @@ final class PlaybackReporter {
         break
       }
       let job = pending.removeFirst()
-      running = job
-      await job.work()
-      scope.items.didReport(job.item, update: job.update)
+      if job.canSend() {
+        running = job
+        await job.work()
+        if scope.canContinue { scope.items.didReport(job.item, update: job.update) }
+      }
       running = nil
       resumeFinishedWaiters()
     }

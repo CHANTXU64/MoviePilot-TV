@@ -1671,6 +1671,23 @@ final class OpenAPIContractCatalogIntegrityTests: XCTestCase {
     }
   }
 
+  func testPlaybackWritesFollowTheTVStreamingVersionGate() throws {
+    let writes = ["POST /mediaserver/progress", "POST /mediaserver/played"]
+    for version in [nil, "dev", "v3.3.1", "v3.3.2", "v3.3.7"] {
+      let entries = TVAPIContractCatalog.operations(backendVersion: version).filter { writes.contains($0.operationID) }
+      guard version == "v3.3.2" || version == "v3.3.7" else {
+        XCTAssertTrue(entries.isEmpty, version ?? "nil")
+        continue
+      }
+      XCTAssertEqual(Set(entries.map(\.operationID)), Set(writes))
+      let progress = try XCTUnwrap(entries.first { $0.operationID == writes[0] })
+      XCTAssertEqual(Set(progress.dependedResponseFields.map(\.name)), ["reported", "needs_account_bind", "play_session_id"])
+      XCTAssertFalse(progress.bodyFields.contains { $0.name == "platform" })
+      let played = try XCTUnwrap(entries.first { $0.operationID == writes[1] })
+      XCTAssertEqual(Set(played.bodyFields.map(\.name)), ["server", "item_id", "played"])
+    }
+  }
+
   func testProductionAPIPathsAreRegisteredInCatalog() {
     let gaps = TVAPIContractSourceScanner.coverageGaps()
     XCTAssertTrue(

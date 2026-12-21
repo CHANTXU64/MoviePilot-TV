@@ -20,10 +20,16 @@ nonisolated enum MediaServerAppLinkResult: Equatable {
 }
 
 /// 先按配置名和类型判断是否唯一。即使绑定内容损坏，这条记录也参与重名判断。
-private nonisolated struct MediaServerBindingEntry: Decodable, Sendable {
+nonisolated struct MediaServerBindingEntry: Decodable, Sendable {
   let server: String
   let serverType: String
   let binding: EmbyAccountBinding
+
+  /// 只认 MP 的绑定失效回包，普通权限和反代拒绝也可能是 403。
+  static func isInvalidation(_ error: Error) -> Bool {
+    guard case .confirmedForbidden(statusCode: 403, let message)? = error as? APIError else { return false }
+    return message?.trimmingCharacters(in: .whitespacesAndNewlines) == "媒体服务器账号绑定已失效，请重新绑定"
+  }
 
   private enum CodingKeys: String, CodingKey { case server, server_type }
 
@@ -74,12 +80,11 @@ extension APIService {
   }
 
   /// 保留所有同服记录。连接确认服务器身份后才能判断重名时有没有可沿用的个人绑定。
-  func fetchEmbyBindings(server: String) async throws -> [EmbyAccountBinding] {
+  func fetchMediaServerBindings() async throws -> [MediaServerBindingEntry] {
     let data = try await bearerRequest(
       endpoint: "/mediaserver/account-bindings", timeoutInterval: MediaServerHTTP.quickTimeout)
     let entries = try await decodeOrUnwrap([LossyDecodable<MediaServerBindingEntry>].self, from: data)
     return try LossyDecodable.validValues(entries)
-      .filter { $0.server == server && $0.serverType == "emby" }.map(\.binding)
   }
 
   /// 获取媒体服务器最新入库

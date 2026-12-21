@@ -707,6 +707,23 @@ enum TVAPIContractCatalog {
         "/mediaserver/clients",
         dependedResponse: [TVAPIFields.field("name", .string), TVAPIFields.field("type", .string)],
         coverage: [.urlProtocol, .unitDecoding]))
+      let file = [TVAPIFields.field("server", .string, required: true), TVAPIFields.field("item_id", .string, required: true)]
+      operations.append(TVAPIOperationBuilder.mutation(
+        "POST", "/mediaserver/progress", body: file + [
+          TVAPIFields.field("media_source_id", .string), TVAPIFields.field("play_session_id", .string, alwaysSent: true),
+          TVAPIFields.field("client_id", .string, alwaysSent: true), TVAPIFields.field("device_name", .string, alwaysSent: true),
+          TVAPIFields.field("app_version", .string, alwaysSent: true), TVAPIFields.field("play_method", .string, alwaysSent: true),
+          TVAPIFields.field("event_name", .string, alwaysSent: true), TVAPIFields.field("state", .string, alwaysSent: true),
+          TVAPIFields.field("seq", .integer, alwaysSent: true), TVAPIFields.field("position_ms", .integer, alwaysSent: true),
+          TVAPIFields.field("duration_ms", .integer), TVAPIFields.field("is_paused", .boolean, alwaysSent: true),
+          TVAPIFields.field("audio_stream_index", .integer), TVAPIFields.field("subtitle_stream_index", .integer),
+        ], dependedResponse: [
+          TVAPIFields.field("reported", .boolean), TVAPIFields.field("needs_account_bind", .boolean),
+          TVAPIFields.field("play_session_id", .string),
+        ], coverage: [.urlProtocol, .unitDecoding]))
+      operations.append(TVAPIOperationBuilder.mutation(
+        "POST", "/mediaserver/played", body: file + [TVAPIFields.field("played", .boolean, required: true)],
+        coverage: [.urlProtocol, .unitDecoding]))
     }
     return operations
   }

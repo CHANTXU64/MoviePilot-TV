@@ -324,7 +324,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     fileprivate let prewarm: PlaybackPrewarmState?
 
     var message: String {
-      let progress = playback.connection.usesUserData ? "观看进度照常保存" : "本次不保存观看进度"
+      let progress = playback.stream.capabilities.contains(.writesProgress) ? "观看进度照常保存" : "本次不保存观看进度"
       return "「\(server.name)」的继续观看暂时不可用，\(progress)。请在 MoviePilot 网页的「个人信息」里重新绑定。"
     }
   }
@@ -447,7 +447,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       return
     }
     // 本次确认框已经说明是否保存进度，不再重复显示播放器提示。
-    start(pending.playback, target: pending.target, requested: pending.requested, prewarm: pending.prewarm, progressNotice: nil)
+    start(pending.playback, target: pending.target, requested: pending.requested, prewarm: pending.prewarm,
+      progressExplained: true)
   }
 
   var isBusy: Bool {
@@ -492,6 +493,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   func invalidateItemDetails() {
     scope.items.invalidateDetails()
+  }
+
+  func updateBindingInvalid(
+    _ invalid: Bool, for server: PlaybackServer, observedAt: ContinuousClock.Instant = .now
+  ) {
+    scope.updateBindingInvalid(invalid, for: server, observedAt: observedAt)
   }
 
   /// 播放用的服务器目录（首页、详情页判断应用内播放入口用）：列表从哪来由连接池统一决定，
@@ -577,9 +584,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
             server: server, target: target, playback: result.playback, requested: requested, prewarm: result.prewarm))
           return
         }
-        self.start(
-          result.playback, target: target, requested: requested, prewarm: result.prewarm,
-          progressNotice: result.playback.connection.progressNotice)
+        self.start(result.playback, target: target, requested: requested, prewarm: result.prewarm)
       case .failure(let error):
         self.failPreparation(error, for: target)
       }
@@ -1145,13 +1150,13 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   private func start(
     _ prepared: PreparedPlayback, target: PlaybackTarget, requested: ContinuousClock.Instant,
-    prewarm: PlaybackPrewarmState?, progressNotice: String?
+    prewarm: PlaybackPrewarmState?, progressExplained: Bool = false
   ) {
     let session = PlaybackSession(
       prepared: prepared, startPosition: prepared.resumePosition ?? 0, reporter: reporter,
       trackStore: apiService.map { TrackMemoryStore(accountData: $0.accountData) } ?? .disabled,
       versionStore: scope.versionStore,
-      startup: PlaybackStartup(requested: requested, prewarm: prewarm), progressNotice: progressNotice)
+      startup: PlaybackStartup(requested: requested, prewarm: prewarm), progressExplained: progressExplained)
     session.episodeQueue = self
     session.onFailure = { [weak self, weak session] failure in
       // 已有切换时由它的结果决定去向，旧文件不能再取消切换，也不能在新请求失败后继续播放。

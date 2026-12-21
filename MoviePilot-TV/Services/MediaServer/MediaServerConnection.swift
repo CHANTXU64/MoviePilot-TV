@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// 一台媒体服务器上的播放连接。目录选择访问方式，连接负责数据转换、准备策略和上报身份。
@@ -21,8 +22,6 @@ protocol MediaServerConnection: Sendable {
   var capabilities: ConnectionCapabilities { get }
   /// 以替代用户访问文件时，远端和本机待写的观看记录都不属于当前用户。
   var usesUserData: Bool { get }
-  /// 这条连接的观看记录限制。是否已经向用户说明由本次起播决定。
-  var progressNotice: String? { get }
 
   /// 条目不在这台服务器上时返回 nil。
   func item(id: String, timeout: TimeInterval?) async throws -> ServerMediaItem?
@@ -46,8 +45,8 @@ protocol MediaServerConnection: Sendable {
   ) async throws -> PlaybackSelection?
   /// 播放状态上报，让服务器后台显示“正在播放”。
   func report(
-    _ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool,
-    tracks: PlaybackTrackIndices
+    _ event: PlaybackReportEvent, for stream: PreparedStream, position: PlaybackReportPosition,
+    isPaused: Bool, tracks: PlaybackTrackIndices
   ) async throws
   /// 结束一次播放的写入：先上报停止，再写回观看进度（续播点、已看完、最后播放时间）。
   /// 顺序和请求由连接决定，各步失败只记日志，不打断上报队列。
@@ -55,7 +54,7 @@ protocol MediaServerConnection: Sendable {
   /// 换账号后旧会话不能借新账号凭据续发请求。Emby 直连用自己的密钥、不经过 MoviePilot 凭据，不需要逐步校验。
   func finish(_ ending: PlaybackEnd) async
   /// 只写回观看进度，不结束播放（App 退到后台）。
-  func saveProgress(_ stream: PreparedStream, progress: WatchProgress) async
+  func saveProgress(_ stream: PreparedStream, progress: WatchProgress, tracks: PlaybackTrackIndices) async
   /// 拖动预览图的图集地址（如 Jellyfin trickplay）；服务器没有时为 nil。
   func trickplayTileURL(itemID: String, width: Int, index: Int, mediaSourceID: String) -> URL?
 }
@@ -65,6 +64,7 @@ nonisolated struct PlaybackReportingIdentity: Hashable, Sendable {
   let server: URL
   let userID: String
   var namespace: String? = nil
+  var destination: PlaybackServer.Destination? = nil
 }
 
 nonisolated enum AdditionalPartsCachePolicy: Sendable {
@@ -234,10 +234,13 @@ struct PlaybackSelection: Sendable {
 }
 
 extension MediaServerConnection {
+  func saveProgress(_ stream: PreparedStream, progress: WatchProgress) async {
+    await saveProgress(stream, progress: progress, tracks: .init())
+  }
+
   var userID: String { reportingIdentity.userID }
   var serverID: String? { nil }
   var usesUserData: Bool { true }
-  var progressNotice: String? { nil }
   func validateForReading() throws {}
   func downloadSubtitle(_ track: ExternalSubtitle, limit: Int) async throws -> Data {
     throw PlaybackError.notFound
@@ -396,11 +399,86 @@ nonisolated struct MediaServerError: LocalizedError, Equatable, Sendable {
   }
 }
 
-/// 一条可以尝试的播放路由：怎么读、交给播放器的内容。
+/// 路由激活后才开始监听凭据。固定头随载荷交付，凭据来源与续期策略由连接决定。
+@MainActor
+protocol PlaybackRouteCredentials: AnyObject {
+  var headers: [String: String] { get }
+  var onChange: (@MainActor ([String: String]) -> Void)? { get set }
+  var isActive: Bool { get }
+  /// 撤销旧头时仍需立即通知引擎，固定请求头的管线等新凭据就绪后再重建。
+  var isReady: Bool { get }
+  var needsRenewal: Bool { get }
+  func beforeResume() async
+  func refused(_ status: Int)
+  func stop()
+}
+
 struct PlaybackRoute: Sendable {
+  typealias CredentialFactory = @MainActor @Sendable () -> (any PlaybackRouteCredentials)?
+
   var payload: PlaybackPayload
-  /// 只有经连接核实的同源资源才使用登录会话的 Cookie，其他路由只带载荷自身的头。
-  var requiresSameOriginAuth = false
+  var makeCredentials: CredentialFactory?
+
+  /// 引擎更新请求头时替换整个集合，每次都从路由原始头重新合并。
+  func headers(adding credentials: [String: String]) -> [String: String] {
+    let names = Set(credentials.keys.map { $0.lowercased() })
+    return payload.headers.filter { !names.contains($0.key.lowercased()) }.merging(credentials) { _, new in new }
+  }
+}
+
+/// 独立会话上报播放时钟，带写入的事件只能取已经确认的完整进度。
+enum PlaybackReportPosition: Sendable {
+  case clock(Double)
+  case progress(WatchProgress)
+
+  var seconds: Double {
+    switch self {
+    case .clock(let seconds): seconds
+    case .progress(let progress): progress.positionSeconds
+    }
+  }
+}
+
+/// 独立上报允许先于正片出画，写观看记录的上报必须携带获准的进度。
+enum PlaybackReporting: Sendable {
+  case independent(sessionID: String?, capabilities: StreamCapabilities)
+  case withProgress(any PlaybackProgressReporting)
+
+  var sessionID: String? {
+    switch self {
+    case .independent(let id, _): id
+    case .withProgress(let reports): reports.sessionID
+    }
+  }
+
+  var capabilities: StreamCapabilities {
+    switch self {
+    case .independent(_, let capabilities): capabilities
+    case .withProgress: .all
+    }
+  }
+
+  var reportsWithoutProgress: Bool {
+    if case .independent(_, let capabilities) = self { return capabilities.contains(.reportsSession) }
+    return false
+  }
+
+  /// 只允许同一段连续授权期内的事件出队。独立上报仍由原连接控制。
+  @MainActor func sendCheck() -> @MainActor () -> Bool {
+    guard case .withProgress(let reports) = self else { return { true } }
+    let authorization = reports.writeAuthorization
+    return { authorization != nil && reports.writeAuthorization == authorization }
+  }
+}
+
+/// 由连接为实际文件创建。换路由共享，换文件或重试重新建立。
+@MainActor
+protocol PlaybackProgressReporting: Sendable {
+  nonisolated var sessionID: String { get }
+  var writeAuthorization: UUID? { get }
+  /// 仅发布明确的进度限制，临时等待账号或版本核实不代表本次停写。
+  var progressNotices: AnyPublisher<String?, Never> { get }
+  func send(_ event: PlaybackReportEvent, progress: WatchProgress, isPaused: Bool, tracks: PlaybackTrackIndices) async
 }
 
 /// 选定版本、可以交给播放器的流。
@@ -411,14 +489,22 @@ struct PreparedStream: Sendable {
   var sources: [ServerMediaSource] { version.sources }
   var isExtra: Bool { version.isExtra }
 
-  /// 服务器分配的播放会话标识（Emby 的 `PlaySessionId`），上报时带上。
-  let playSessionID: String?
+  let reporting: PlaybackReporting
+  var playSessionID: String? { reporting.sessionID }
+  var capabilities: StreamCapabilities { reporting.capabilities }
   /// 首选路由。
   let primary: PlaybackRoute
   /// 同一个文件、同一次会话的备用路由。
   let fallbacks: [PlaybackRoute]
-  /// 这条流的写入能力，见 `StreamCapabilities`。Emby 直连全开。
-  let capabilities: StreamCapabilities
+  /// 取流时已经确定的限制。播放途中才发生的变化由同一条流的上报会话发布。
+  var progressNotice: String?
+
+  @MainActor var progressNotices: AnyPublisher<String?, Never> {
+    switch reporting {
+    case .independent: Just(progressNotice).eraseToAnyPublisher()
+    case .withProgress(let reports): reports.progressNotices
+    }
+  }
 
   var allRoutes: [PlaybackRoute] { [primary] + fallbacks }
 }
@@ -435,13 +521,13 @@ enum PlaybackReportEvent: Equatable, Sendable {
   case progress(Progress)
   case stopped
 
-  enum Progress: Equatable, Sendable {
+  enum Progress: String, Equatable, Sendable {
     /// 周期进度
-    case timeUpdate
-    case pause
-    case unpause
-    case audioTrackChange
-    case subtitleTrackChange
+    case timeUpdate = "TimeUpdate"
+    case pause = "Pause"
+    case unpause = "Unpause"
+    case audioTrackChange = "AudioTrackChange"
+    case subtitleTrackChange = "SubtitleTrackChange"
   }
 }
 

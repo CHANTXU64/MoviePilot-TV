@@ -3,7 +3,7 @@ import Foundation
 
 /// 一条同源视频路由的请求头。探测、换票、退避都交给当前实例已有的认证恢复。
 @MainActor
-final class ResourceCookieKeeper {
+final class MoviePilotResourceCookieKeeper: PlaybackRouteCredentials {
   nonisolated deinit {}
   private let scope: PlaybackScope
   private let url: URL
@@ -15,15 +15,15 @@ final class ResourceCookieKeeper {
   #if TESTING
     var missingCookieDelayForTesting: TimeInterval?
   #endif
-  private let changed: @MainActor ([String: String]) -> Void
+  var onChange: (@MainActor ([String: String]) -> Void)?
 
-  init?(scope: PlaybackScope, url: URL, changed: @escaping @MainActor ([String: String]) -> Void) {
+  init?(scope: PlaybackScope, url: URL, changed: (@MainActor ([String: String]) -> Void)? = nil) {
     guard let api = scope.apiService, isMoviePilotAPIURL(url, baseURL: api.baseURL),
       moviePilotEndpointSegments(url, baseURL: api.baseURL) == ["mediaserver", "stream"],
       url.scheme?.lowercased() == URL(string: api.baseURL)?.scheme?.lowercased() else { return nil }
     self.scope = scope
     self.url = url
-    self.changed = changed
+    onChange = changed
     vault = api.requestCookieVault
     request = vault.request(for: url)
     observation = NotificationCenter.default.publisher(for: ResourceCookieVault.didChange)
@@ -35,7 +35,7 @@ final class ResourceCookieKeeper {
   }
 
   var headers: [String: String] { request.header.map { ["Cookie": $0] } ?? [:] }
-  var hasResource: Bool { request.hasResource }
+  var isReady: Bool { request.hasResource }
   var isActive: Bool { observation != nil && scope.canContinue }
 
   private func observe(_ updated: ResourceCookieVault) {
@@ -45,7 +45,7 @@ final class ResourceCookieKeeper {
     let previous = headers
     vault = updated
     request = latest
-    if previous != headers { changed(headers) }
+    if previous != headers { onChange?(headers) }
     schedule()
   }
 
@@ -105,6 +105,7 @@ final class ResourceCookieKeeper {
   }
 
   func stop() {
+    onChange = nil
     observation = nil
     timer?.cancel()
     challenge?.cancel()

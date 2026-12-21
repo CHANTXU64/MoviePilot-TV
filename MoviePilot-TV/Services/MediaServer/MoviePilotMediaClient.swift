@@ -249,17 +249,35 @@ struct MoviePilotMediaClient: Sendable {
     }
   }
 
+  /// 仅这三类浏览读取和继续观看使用严格个人绑定。收到明确拒绝后再作废缓存，
+  /// 避免在共享加载内部作废自身、让等待者重新请求已被拒绝的条目。
+  private func browse<T>(_ body: () async throws -> T) async throws -> T {
+    let started = ContinuousClock.now
+    do {
+      return try await body()
+    } catch {
+      try check()
+      if MediaServerBindingEntry.isInvalidation(error),
+        scope.apiService?.backendVersion.confirmedSupports(InAppPlaybackAvailability.moviePilotMinimumVersion) == true {
+        scope.updateBindingInvalid(true, for: server, observedAt: started)
+      }
+      throw error
+    }
+  }
+
   func detail(_ id: String, timeout: TimeInterval? = nil, forceRefresh: Bool = false) async throws -> MoviePilotMediaItem? {
     let key = PlaybackItemCache.Key(server: server, itemID: id)
     do {
-      return try await scope.items.moviePilotDetails.value(for: key, forceRefresh: forceRefresh, validate: check) {
-        let response: MoviePilotMediaItem = try await read(
-          "/mediaserver/detail", itemID: key.itemID, timeout: timeout, semantics: forceRefresh ? .freshRead : .read)
-        let detail = response.normalized(for: server)
-        guard detail.item_id == key.itemID, detail.belongs(to: server) else {
-          throw MediaServerError(server: server.name, operation: .readItem, reason: .invalidResponse)
+      return try await browse {
+        try await scope.items.moviePilotDetails.value(for: key, forceRefresh: forceRefresh, validate: check) {
+          let response: MoviePilotMediaItem = try await read(
+            "/mediaserver/detail", itemID: key.itemID, timeout: timeout, semantics: forceRefresh ? .freshRead : .read)
+          let detail = response.normalized(for: server)
+          guard detail.item_id == key.itemID, detail.belongs(to: server) else {
+            throw MediaServerError(server: server.name, operation: .readItem, reason: .invalidResponse)
+          }
+          return detail
         }
-        return detail
       }
     } catch APIError.httpStatus(404, _, _) {
       try check()
@@ -278,7 +296,9 @@ struct MoviePilotMediaClient: Sendable {
       season.series_id == nil || season.series_id == seriesID,
       id != nil || (number ?? -1) >= 0 else { throw invalidEpisodes }
     let params = id.map { ["season_id": $0] } ?? ["season": number.map(String.init)]
-    let list: [MoviePilotMediaItem] = try await read("/mediaserver/season-episodes", itemID: seriesID, params: params)
+    let list: [MoviePilotMediaItem] = try await browse {
+      try await read("/mediaserver/season-episodes", itemID: seriesID, params: params)
+    }
     return try list.map { response in
       let entry = response.normalized(for: server)
       guard entry.belongs(to: server), let file = entry.item(seriesID: seriesID, season: number),
@@ -292,7 +312,9 @@ struct MoviePilotMediaClient: Sendable {
   /// 省略 page/count 返回完整列表。任一季读取失败都不能把残缺列表当成全部集。
   func episodes(seriesID: String) async throws -> [ServerMediaItem] {
     let seriesID = server.playbackItemID(seriesID)
-    let seasons: [MoviePilotMediaItem] = try await read("/mediaserver/seasons", itemID: seriesID)
+    let seasons: [MoviePilotMediaItem] = try await browse {
+      try await read("/mediaserver/seasons", itemID: seriesID)
+    }
     var lists = [[ServerMediaItem]](repeating: [], count: seasons.count)
     try await withThrowingTaskGroup(of: (Int, [ServerMediaItem]).self) { group in
       for (index, season) in seasons.enumerated() {

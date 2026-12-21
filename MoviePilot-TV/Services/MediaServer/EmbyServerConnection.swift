@@ -11,7 +11,8 @@ struct EmbyConnector: MediaServerConnector {
       return []
     }
     do {
-      return try await scope.withAPI { try await $0.fetchEmbyBindings(server: server) }
+      let entries = try await scope.fetchMediaServerBindings()
+      return entries.filter { $0.server == server && $0.serverType == "emby" }.map(\.binding)
     } catch is CancellationError {
       throw CancellationError()
     } catch {
@@ -85,7 +86,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   private(set) var serverID: String? = nil
   private(set) var account: EmbyPlaybackAccount? = nil
   var usesUserData: Bool { account?.usesUserData ?? true }
-  var progressNotice: String? {
+  private var progressNotice: String? {
     guard !usesUserData else { return nil }
     if account?.binding?.status == .invalid { return "本次不保存观看进度" }
     return "无法确认 Emby 用户，本次不保存观看进度"
@@ -224,10 +225,10 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       let subtitles = resolvedExternalSubtitles(of: selection.source)
       logSkippedExternalSubtitles(in: selection.source, resolvedPositions: Set(subtitles.map { $0.position }))
       return PreparedStream(
-        version: version, playSessionID: playSessionID,
+        version: version, reporting: .independent(sessionID: playSessionID, capabilities: usesUserData ? .all : []),
         primary: PlaybackRoute(
           payload: PlaybackPayload(media: .url(streamURL), externalSubtitles: externalSubtitles(subtitles))),
-        fallbacks: [], capabilities: usesUserData ? .all : [])
+        fallbacks: [], progressNotice: progressNotice)
     }
   }
 
@@ -275,14 +276,14 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   }
 
   func report(
-    _ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool,
-    tracks: PlaybackTrackIndices
+    _ event: PlaybackReportEvent, for stream: PreparedStream, position: PlaybackReportPosition,
+    isPaused: Bool, tracks: PlaybackTrackIndices
   ) async throws {
     guard usesUserData, stream.capabilities.contains(.reportsSession) else { return }
     var body: [String: JSONValue] = [
       "ItemId": .string(stream.item.id),
       "MediaSourceId": .string(stream.source.id),
-      "PositionTicks": .int(EmbyTicks.from(seconds: positionSeconds)),
+      "PositionTicks": .int(EmbyTicks.from(seconds: position.seconds)),
       "IsPaused": .bool(isPaused),
       "CanSeek": .bool(true),
       "PlayMethod": .string("DirectPlay"),
@@ -297,7 +298,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     case .progress(let progress):
       endpoint = .progress
       // 省略时 Emby 一律按 TimeUpdate 处理，暂停、继续要明确告诉它。
-      body["EventName"] = .string(Self.eventName(progress))
+      body["EventName"] = .string(progress.rawValue)
     case .stopped:
       endpoint = .stopped
     }
@@ -315,7 +316,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     if ending.stream.capabilities.contains(.reportsSession) {
       do {
         try await report(
-          .stopped, for: ending.stream, positionSeconds: ending.positionSeconds, isPaused: true, tracks: ending.tracks)
+          .stopped, for: ending.stream, position: .clock(ending.positionSeconds), isPaused: true, tracks: ending.tracks)
       } catch {
         Logger.warning("[Playback] 播放状态上报：\(error.localizedDescription)")
       }
@@ -325,7 +326,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     }
   }
 
-  func saveProgress(_ stream: PreparedStream, progress: WatchProgress) async {
+  func saveProgress(_ stream: PreparedStream, progress: WatchProgress, tracks: PlaybackTrackIndices = .init()) async {
     guard usesUserData, stream.capabilities.contains(.writesProgress) else { return }
     do {
       try await writeProgress(progress)
@@ -391,13 +392,4 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     }
   }
 
-  private static func eventName(_ progress: PlaybackReportEvent.Progress) -> String {
-    switch progress {
-    case .timeUpdate: "TimeUpdate"
-    case .pause: "Pause"
-    case .unpause: "Unpause"
-    case .audioTrackChange: "AudioTrackChange"
-    case .subtitleTrackChange: "SubtitleTrackChange"
-    }
-  }
 }
