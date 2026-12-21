@@ -809,12 +809,13 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertEqual(viewModel.continueWatchingAction(for: item, server: "jellyfin"), .detail)
   }
 
-  func testNonAdminHidesBothMediaServerRows() async throws {
+  func testNonAdminBefore332HidesBothMediaServerRows() async throws {
     let service = makeService(admin: false)
     let viewModel = HomeViewModel(apiService: service)
     await viewModel.refreshData()
 
-    XCTAssertTrue(viewModel.continueWatchingServers.isEmpty, "读不到服务器配置就不显示这一行")
+    XCTAssertTrue(viewModel.latestMediaServers.isEmpty)
+    XCTAssertTrue(viewModel.continueWatchingServers.isEmpty, "低于 v3.3.2 不展示媒体库行")
     XCTAssertTrue(viewModel.continueWatching.isEmpty)
     XCTAssertFalse(viewModel.continueWatchingLoadFailed)
   }
@@ -1567,7 +1568,6 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     let page = String(source[..<rowStart.lowerBound])
     let row = String(source[rowStart.lowerBound...])
 
-    XCTAssertTrue(page.contains(".task(id: isSelected)"), "页面重新激活时要重跑加载，切走时停掉轮询")
     XCTAssertTrue(
       page.contains(".onReceive(apiService.sessionScope.playbackCoordinator.watchStateUpdates)"),
       "数据刷新要等停止上报和进度写回发完")

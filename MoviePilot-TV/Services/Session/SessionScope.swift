@@ -236,7 +236,7 @@ final class SessionScope {
       tmdbArtworkCache.invalidateAll()
     }
     // 季集列表从支持应用内播放的版本起才返回单集 ID。
-    let episodeIDs = InAppPlaybackAvailability.minimumBackendVersion
+    let episodeIDs = InAppPlaybackAvailability.directMinimumVersion
     if old.supportsReading(episodeIDs) != new.supportsReading(episodeIDs) {
       tmdbEpisodesCache.invalidateAll()
     }

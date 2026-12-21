@@ -251,7 +251,7 @@ final class PlaybackServerPool {
       if api.canRequestSuperUserEndpoints {
         return try await api.fetchCachedMediaServers(forceRefresh: forceRefresh)
       }
-      guard api.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) else { return [] }
+      guard api.playbackAvailability.canReadMediaRows else { return [] }
       return try await api.fetchMediaServerClients(forceRefresh: forceRefresh)
     }
     return catalog(in: servers)
@@ -318,7 +318,7 @@ final class PlaybackServerPool {
   ) -> PlaybackServer.Availability {
     guard server.isEnabled else { return .unavailable(.disabled) }
     guard server.type.nilIfBlank != nil else { return .unavailable(.unsupportedType) }
-    let direct = MediaServerAdapters.supportsInAppPlayback(type: server.type)
+    let direct = MediaServerAdapters.supportsDirectConnection(type: server.type)
     if direct, let config = server.config, config.apiKey != nil, !config.candidateBaseURLs.isEmpty {
       return .available(.embyDirect, requiresItemOwner: false)
     }

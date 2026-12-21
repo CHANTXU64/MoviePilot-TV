@@ -9,7 +9,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     XCTAssertTrue(APIService.installURLProtocolForTesting(ContentViewModelURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(ContentViewModelURLProtocol.self) }
     await ContentViewModelURLProtocol.stub.reset()
-    await ContentViewModelURLProtocol.stub.setBackendVersionOverride("v3.3.5")
+    await ContentViewModelURLProtocol.stub.setBackendVersionOverride("v3.3.1")
     let defaults = UserDefaults.standard
     let mode = defaults.object(forKey: MemoryOptimizationSettings.modeKey)
     let playback = defaults.object(forKey: PlaybackPreferences.inAppPlaybackKey)
@@ -47,7 +47,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     let admin = Token(
       access_token: "admin", token_type: "bearer", super_user: FlexibleBool(true),
       permissions: nil, user_id: 1, user_name: "admin", avatar: nil)
-    let check = AccountCheck(owner: .denied(403), settings: GlobalSettings(BACKEND_VERSION: "v3.3.5"))
+    let check = AccountCheck(owner: .denied(403), settings: GlobalSettings(BACKEND_VERSION: "v3.3.1"))
     manager.replaceSession(
       baseURL: "https://memory.content-view-model-tests.local", token: admin.access_token,
       currentUser: admin, username: nil, password: nil, persist: false, check: check)
@@ -56,8 +56,14 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     }
     let viewer = token("admin", userID: 1, userName: "admin")
     try manager.acceptProbe(from: manager.current, credential: manager.session.credentialID, user: viewer, check: check)
-    try await waitUntil("权限撤回后应重新启用自动内存优化") {
+    try await waitUntil("v3.3.1 上失去管理员权限后应重新启用自动内存优化") {
       DetailBackdropReturnPolicy.waitsForRemovedPageBackdrop
+    }
+    await ContentViewModelURLProtocol.stub.setBackendVersionOverride("v3.3.2")
+    let upgraded = AccountCheck(owner: .denied(403), settings: GlobalSettings(BACKEND_VERSION: "v3.3.2"))
+    try manager.acceptProbe(from: manager.current, credential: manager.session.credentialID, user: viewer, check: upgraded)
+    try await waitUntil("普通账号可经 MoviePilot 播放后应停用自动内存优化") {
+      !DetailBackdropReturnPolicy.waitsForRemovedPageBackdrop
     }
   }
 

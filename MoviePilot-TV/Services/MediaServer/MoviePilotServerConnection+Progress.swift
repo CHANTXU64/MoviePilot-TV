@@ -5,8 +5,6 @@ extension MoviePilotServerConnection {
   /// 会话、同步约定与序号属于取流结果，同一连接可能先后或同时准备多个文件。
   @MainActor final class ProgressReports: PlaybackProgressReporting {
     nonisolated deinit {}
-    private enum Mode: String { case session, userdata }
-    private let mode: Mode
     private let client: MoviePilotMediaClient
     private let itemID: String
     private let sourceID: String?
@@ -27,9 +25,7 @@ extension MoviePilotServerConnection {
         .eraseToAnyPublisher()
     }
 
-    init?(client: MoviePilotMediaClient, info: MoviePilotStreamInfo, version: PlaybackVersion) {
-      guard let mode = Mode(rawValue: info.progress_sync_mode ?? ""), !version.isExtra else { return nil }
-      self.mode = mode
+    init(client: MoviePilotMediaClient, info: MoviePilotStreamInfo, version: PlaybackVersion) {
       self.client = client
       itemID = version.firstFileID
       sourceID = version.uniqueSourceID ?? info.media_source_id?.nilIfBlank
@@ -70,7 +66,7 @@ extension MoviePilotServerConnection {
         let receipt: ApiResponse<ProgressReceipt> = try await write(
           "/mediaserver/progress", body: request, authorization: authorization)
         // MP 可能已经用服务器默认令牌重报。即使本次失败或仍显示 session，也不能继续写。
-        if mode == .session, receipt.data?.needs_account_bind == true { stopped = true }
+        if receipt.data?.needs_account_bind == true { stopped = true }
         guard receipt.success == true, receipt.data?.reported == true,
           receipt.data?.play_session_id == nil || receipt.data?.play_session_id == sessionID else {
           Logger.warning("[Playback] 媒体服务器未确认本次进度上报")
@@ -82,7 +78,7 @@ extension MoviePilotServerConnection {
         Logger.warning("[Playback] 播放进度写入未确认")
         return
       }
-      guard event == .stopped, progress.completed, mode == .session, writeAuthorization == authorization, !binding.unbound,
+      guard event == .stopped, progress.completed, writeAuthorization == authorization, !binding.unbound,
         ["emby", "jellyfin", "plex"].contains(client.server.type.lowercased()) else { return }
       do {
         try await markPlayed(authorization: authorization)

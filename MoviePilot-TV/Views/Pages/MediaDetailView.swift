@@ -2015,7 +2015,7 @@ struct MediaDetailView: View {
               // 首页带入库快照时首帧先给 pending，深链到了再可点，不在页面就绪后凭空出现。
               let libraryAppURL = libraryJumpState.url
               Button {
-                guard allowsRequests, !isEntryLoading, let libraryAppURL else { return }
+                guard allowsRequests, apiService.canRequestSuperUserEndpoints, !isEntryLoading, let libraryAppURL else { return }
                 openURL(libraryAppURL) { accepted in
                   if !accepted {
                     notificationManager.show(message: MediaLibraryAppLink.openFailureMessage, type: .error)

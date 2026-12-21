@@ -1,7 +1,7 @@
 import Foundation
 
 // 应用内播放与具体媒体服务器无关的部分：连接配置、入口条件，以及协调器、播放会话和播放界面使用的条目、片源模型。
-// 各类服务器（目前是 Emby）在各自的适配器里把接口数据转换成这里的类型，见 `MediaServerConnection`。
+// 各类服务器在各自的适配器里把接口数据转换成这里的类型，见 `MediaServerConnection`。
 
 /// MoviePilot `MediaServers` 配置里的连接信息，只有超管读取 `/system/setting/MediaServers` 时才有。
 ///
@@ -151,55 +151,45 @@ nonisolated enum PlaybackLog {
 }
 
 /// 应用内播放入口的统一判断，首页和详情页共用；单台服务器能否播放只看服务器目录摘要（`PlaybackServerPool.catalog`）。
-nonisolated enum InAppPlaybackAvailability {
-  /// 应用内播放从 MoviePilot v3.2.6 起开放：按集播放依赖这个版本起季集列表返回的 TMDB 单集 ID，
-  /// 入库查询返回条目所属服务器也从这个版本起才有。
-  /// 极性属于「新行为版本限制」：低于该版本、读不出或无法解析时不提供，设置里也打不开；可解析且不低于该版本（含热修复）时
-  /// 默认提供，用户可以在设置里关掉（`PlaybackPreferences.isInAppPlaybackEnabled`）。
-  static let minimumBackendVersion = "v3.2.6"
+nonisolated struct InAppPlaybackAvailability {
+  /// 直连需要季集列表的 TMDB 单集 ID 和入库条目所属的服务器。普通账号只能通过 MoviePilot 播放。
+  static let directMinimumVersion = "v3.2.6"
   static let moviePilotMinimumVersion = "v3.3.2"
 
-  static func supports(backendVersion: BackendVersion) -> Bool {
-    BackendVersionGate.isAvailableForReading(since: minimumBackendVersion, version: backendVersion)
+  let canRequestSuperUserEndpoints: Bool
+  let backendVersion: BackendVersion
+
+  var minimumVersion: String {
+    canRequestSuperUserEndpoints ? Self.directMinimumVersion : Self.moviePilotMinimumVersion
   }
 
-  /// 仅供设置页说明未开放的原因。版本流先于设置发布，不能用旧设置里的版本号替代会话版本。
-  static func versionRequirementText(
-    backendVersion: BackendVersion, rawVersion: String?
-  ) -> (summary: String, detail: String) {
-    let requirement = "应用内播放需要 MoviePilot \(minimumBackendVersion) 或更高版本。"
+  var isSupported: Bool {
+    BackendVersionGate.isAvailableForReading(since: minimumVersion, version: backendVersion)
+  }
+
+  /// 管理员在旧版也能浏览和跳转媒体库。浏览不受本机播放开关影响。
+  var canReadMediaRows: Bool { canRequestSuperUserEndpoints || isSupported }
+
+  func isEnabled(userEnabled: Bool = PlaybackPreferences.isInAppPlaybackEnabled) -> Bool {
+    userEnabled && isSupported
+  }
+
+  func offers(mediaType: String?, userEnabled: Bool = PlaybackPreferences.isInAppPlaybackEnabled) -> Bool {
+    isEnabled(userEnabled: userEnabled) && (mediaType == "电影" || mediaType == "电视剧")
+  }
+
+  /// 版本流先于设置发布，不能用旧设置里的版本号替代会话版本。
+  func versionRequirementText(rawVersion: String?) -> (summary: String, detail: String) {
+    let requirement = "应用内播放需要 MoviePilot \(minimumVersion) 或更高版本。"
     if let version = backendVersion.readable {
       let label = backendVersion.confirmed == nil ? "上次确认的版本" : "当前版本"
-      return ("需要 \(minimumBackendVersion)", "\(label)为 \(version)。\(requirement)")
+      return ("需要 \(minimumVersion)", "\(label)为 \(version)。\(requirement)")
     }
     if let raw = rawVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
       !raw.isEmpty, MoviePilotVersion(raw) == nil {
       return ("无法识别后端版本", "无法识别 MoviePilot 版本“\(raw)”。\(requirement)")
     }
     return ("未读取到后端版本", "未读取到 MoviePilot 版本。\(requirement)")
-  }
-
-  /// 后端支持且用户没在设置里关掉。
-  static func isEnabled(backendVersion: BackendVersion, userEnabled: Bool) -> Bool {
-    userEnabled && supports(backendVersion: backendVersion)
-  }
-
-  static func isEnabledForSession(
-    canRequestSuperUserEndpoints: Bool, backendVersion: BackendVersion, userEnabled: Bool
-  ) -> Bool {
-    canRequestSuperUserEndpoints && isEnabled(backendVersion: backendVersion, userEnabled: userEnabled)
-  }
-
-  /// 只有管理员能读取媒体服务器地址和密钥；支持电影和剧集。
-  static func offers(
-    mediaType: String?, canRequestSuperUserEndpoints: Bool, backendVersion: BackendVersion,
-    userEnabled: Bool = PlaybackPreferences.isInAppPlaybackEnabled
-  ) -> Bool {
-    isEnabledForSession(
-      canRequestSuperUserEndpoints: canRequestSuperUserEndpoints,
-      backendVersion: backendVersion,
-      userEnabled: userEnabled
-    ) && (mediaType == "电影" || mediaType == "电视剧")
   }
 }
 
@@ -210,7 +200,7 @@ nonisolated enum PlaybackPreferences {
   /// 应用内播放开关变化后发出，已打开的页面据此收起或补回播放入口。
   static let inAppPlaybackDidChangeNotification = Notification.Name("InAppPlaybackPreferenceDidChange")
 
-  /// 应用内播放开关，默认开。后端低于 `InAppPlaybackAvailability.minimumBackendVersion` 时不管它是什么都不提供。
+  /// 应用内播放开关，默认开。是否可用还取决于当前账号和后端版本。
   static var isInAppPlaybackEnabled: Bool {
     bool(forKey: inAppPlaybackKey, default: defaultInAppPlaybackEnabled)
   }

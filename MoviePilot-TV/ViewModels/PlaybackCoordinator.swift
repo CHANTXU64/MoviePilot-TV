@@ -125,8 +125,7 @@ nonisolated enum EpisodeMatchAcceptance: Comparable, Sendable {
 }
 
 enum PlaybackError: LocalizedError, Equatable {
-  case notAllowed
-  case backendTooOld
+  case backendTooOld(minimum: String)
   case disabledInSettings
   case noPlayableServer
   case serverNotSupported(String)
@@ -147,18 +146,16 @@ enum PlaybackError: LocalizedError, Equatable {
 
   var errorDescription: String? {
     switch self {
-    case .notAllowed:
-      return "只有管理员账号可以在应用内播放"
-    case .backendTooOld:
-      return "应用内播放需要 MoviePilot \(InAppPlaybackAvailability.minimumBackendVersion) 及以上版本"
+    case .backendTooOld(let minimum):
+      return "应用内播放需要 MoviePilot \(minimum) 及以上版本"
     case .disabledInSettings:
       return "应用内播放已在设置中关闭"
     case .noPlayableServer:
-      return "MoviePilot 中没有能在应用内播放的媒体服务器（目前支持 \(MediaServerAdapters.supportedNames)，需启用并填写地址和密钥）"
+      return "MoviePilot 中没有能在应用内播放的媒体服务器"
     case .moviePilotTooOld(let name):
       return "播放“\(name)”的内容需要 MoviePilot \(InAppPlaybackAvailability.moviePilotMinimumVersion) 及以上版本"
     case .serverNotSupported(let name):
-      return "媒体服务器“\(name)”暂不支持应用内播放，目前只支持 \(MediaServerAdapters.supportedNames)"
+      return "媒体服务器“\(name)”暂不支持应用内播放"
     case .unreachable(let server, true):
       return "无法连接“\(server)”：系统不允许连接 http 域名地址，请为媒体服务器配置 https 地址或内网 IP"
     case .unreachable(let server, false):
@@ -474,14 +471,24 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     var isWaitingForPrewarmForTesting: Bool { prewarm.resolvingWaitersForTesting > 0 }
   #endif
 
-  /// 当前会话能否在应用内播放：管理员、后端版本支持、设置里没关。各入口另外判断媒体类型和服务器。
   private var allowsPlayback: Bool {
-    guard let apiService else { return false }
-    return InAppPlaybackAvailability.isEnabledForSession(
-      canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
-      backendVersion: apiService.backendVersion,
-      userEnabled: isEnabledInSettings()
-    )
+    apiService?.playbackAvailability.isEnabled(userEnabled: isEnabledInSettings()) == true
+  }
+
+  private func checkPlaybackAccess() throws {
+    guard let availability = apiService?.playbackAvailability else { throw CancellationError() }
+    guard availability.isSupported else { throw PlaybackError.backendTooOld(minimum: availability.minimumVersion) }
+    guard isEnabledInSettings() else { throw PlaybackError.disabledInSettings }
+  }
+
+  /// 准备文件、选集期间后端可能降级，返回的目标也要符合当前账号的播放条件。
+  private func withPlaybackAccess<T>(_ body: () async throws -> T) async throws -> T {
+    try await scope.run {
+      try checkPlaybackAccess()
+      let result = try await body()
+      try checkPlaybackAccess()
+      return result
+    }
   }
 
   func backendChanged(from old: BackendVersion, to new: BackendVersion) {
@@ -538,17 +545,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     // 按下播放后取消聚焦任务。已在途的加载由缓存持有，起播可以独立等待它。
     // 放在可用性检查之前：播放被拒绝时也不该留着一个到点就会发请求的计时。
     prewarm.cancelFocus()
-    guard scope.canContinue, !isBusy, let apiService else { return }
-    guard apiService.canRequestSuperUserEndpoints else {
-      fail(PlaybackError.notAllowed)
-      return
-    }
-    guard InAppPlaybackAvailability.supports(backendVersion: apiService.backendVersion) else {
-      fail(PlaybackError.backendTooOld)
-      return
-    }
-    guard isEnabledInSettings() else {
-      fail(PlaybackError.disabledInSettings)
+    guard scope.canContinue, !isBusy else { return }
+    do {
+      try checkPlaybackAccess()
+    } catch {
+      fail(error)
       return
     }
     // 等待媒体服务器时，同账号换票仍能沿用准备结果。换账号或权限变化后作用域失效，旧结果不能接管播放器。
@@ -566,8 +567,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       let outcome: Result<(playback: PreparedPlayback, prewarm: PlaybackPrewarmState?), Error>
       do {
         guard let self else { return }
-        let request = prewarmRequest ?? self.prewarm.request(for: target, requested: requested, enabled: false)
-        outcome = .success(try await self.prepare(target, media: media, prewarm: request))
+        outcome = .success(try await self.withPlaybackAccess {
+          let request = prewarmRequest ?? self.prewarm.request(for: target, requested: requested, enabled: false)
+          return try await self.prepare(target, media: media, prewarm: request)
+        })
       } catch {
         outcome = .failure(error)
       }
@@ -816,7 +819,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   // MARK: - 按集播放（转发给 EpisodeResolver）
 
   /// 详情页每一集能不能播，与 `episodes` 一一对应：在各台可播放的服务器上找，确定有的优先，其次第一台有的（见 `EpisodeAvailability.resolve`）。
-  /// 不提供应用内播放（非管理员、后端版本过低、没有可播放的服务器）时返回 nil，详情页不显示播放状态。
+  /// 不提供应用内播放（后端版本过低、设置关闭、没有可播放的服务器）时返回 nil，详情页不显示播放状态。
   /// `forceRefresh` 时重新读各服务器上这部剧的集（比如重新进入详情页），不沿用缓存。
   func episodeAvailability(
     for episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, forceRefresh: Bool = false
@@ -848,7 +851,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   /// 试看的这一集整理好了：叫媒体服务器马上入库，不等它自己发现新文件（规则见 `EpisodeResolver.requestLibraryScan`）。
   func requestLibraryScan(context: EpisodePlaybackContext, scope: LibraryScanRequest) async {
-    guard self.scope.canContinue, allowsPlayback else { return }
+    guard self.scope.canContinue, allowsPlayback, apiService?.canRequestSuperUserEndpoints == true else { return }
     await episodeResolver.requestLibraryScan(context: context, scope: scope)
   }
 
@@ -860,11 +863,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   func adjacentEpisode(
     _ direction: EpisodeNavigator.Direction, from playback: PreparedPlayback, refresh: Bool = false
   ) async throws -> EpisodeNavigator.Outcome {
-    try await scope.run { try await episodeResolver.adjacentEpisode(direction, from: playback, refresh: refresh) }
+    try await withPlaybackAccess { try await episodeResolver.adjacentEpisode(direction, from: playback, refresh: refresh) }
   }
 
   func playableEpisodes(inSeason season: Int, from playback: PreparedPlayback) async throws -> [EpisodeQueueEntry] {
-    try await scope.run { try await episodeResolver.playableEpisodes(inSeason: season, from: playback) }
+    try await withPlaybackAccess { try await episodeResolver.playableEpisodes(inSeason: season, from: playback) }
   }
 
   /// 缺少分段时长时仍可继续观看，只省略进度条。
@@ -967,6 +970,22 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       if let link = LibraryItemLink(item: item) { links[item.id] = link }
     }
     return links
+  }
+
+  /// 按下「最近添加」时才允许单条读取，列表里即使只有一张卡也不逐条请求详情。
+  func libraryItemLink(server: PlaybackServer, itemID: String) async -> LibraryItemLink? {
+    try? await withPlaybackAccess {
+      try await serverPool.withNamedConnection(to: server) { connection in
+        let item: ServerMediaItem?
+        if connection.capabilities.contains(.batchItemLookup) {
+          item = try await connection.items(ids: [itemID]).first { $0.id == itemID }
+        } else {
+          item = try await connection.item(id: itemID, timeout: MediaServerHTTP.quickTimeout)
+        }
+        guard let item, item.id == itemID else { return nil }
+        return LibraryItemLink(item: item)
+      }
+    }
   }
 
   /// 首页「继续观看」的详情与搜索入口用：按用户点的条目认出是哪部片，给出带 TMDB 编号的媒体信息。
@@ -1227,7 +1246,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       let outcome: Result<PreparedPlayback, Error>
       do {
         guard let coordinator = self else { throw CancellationError() }
-        outcome = .success(try await coordinator.scope.run {
+        outcome = .success(try await coordinator.withPlaybackAccess {
           try await request.prepare(
             from: origin, read: read, resolver: coordinator.episodeResolver)
         })

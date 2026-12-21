@@ -1780,6 +1780,7 @@ extension SystemSessionBehaviorTests {
     _ = try await manager.login(username: "test-user", password: "password", serverURL: "https://session-refresh-tests.local")
     let api = manager.current
     let model = SystemViewModel(apiService: api)
+    XCTAssertFalse(api.canRequestSuperUserEndpoints)
     XCTAssertFalse(model.backendSupportsInAppPlayback)
 
     // 在同一次基础设置提交中，版本流先同步发出，随后才发布 settings。
@@ -1790,13 +1791,13 @@ extension SystemSessionBehaviorTests {
       availability.append(model.backendSupportsInAppPlayback)
     }
     defer { observation.cancel() }
-    for version in ["v3.2.6", "v3.2.5"] {
+    for version in ["v3.2.6", "v3.3.2", "v3.3.1"] {
       await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"\#(version)"}"#)
       _ = try await api.fetchSettings()
       XCTAssertEqual(api.settings?.BACKEND_VERSION, version)
     }
-    XCTAssertEqual(previousSettings, ["v3.2.5", "v3.2.6"])
-    XCTAssertEqual(availability, [true, false])
+    XCTAssertEqual(previousSettings, ["v3.2.5", "v3.2.6", "v3.3.2"])
+    XCTAssertEqual(availability, [false, true, false])
   }
 
   private func makeProductionSessionManager() -> SessionManager {

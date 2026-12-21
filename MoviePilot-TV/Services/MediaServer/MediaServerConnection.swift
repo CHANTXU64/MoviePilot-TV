@@ -283,18 +283,10 @@ protocol MediaServerConnector: Sendable {
   ) async throws -> any MediaServerConnection
 }
 
-/// 支持应用内播放的服务器类型（MoviePilot 配置里的 `type`）。新增类型时 `displayNames` 和 `connector(for:)` 一起改。
+/// 可按管理员配置直连的服务器类型。
 enum MediaServerAdapters {
-  /// 类型（小写）→ 提示文字里的名称，按显示顺序。
-  nonisolated private static let displayNames: KeyValuePairs<String, String> = ["emby": "Emby"]
-
-  nonisolated static func supportsInAppPlayback(type: String) -> Bool {
-    displayNames.contains { $0.key == type.lowercased() }
-  }
-
-  /// 提示文字用：目前支持哪几种服务器，如「Emby」。
-  nonisolated static var supportedNames: String {
-    displayNames.map(\.value).joined(separator: "、")
+  nonisolated static func supportsDirectConnection(type: String) -> Bool {
+    type.lowercased() == "emby"
   }
 
   static func connector(

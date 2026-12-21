@@ -100,11 +100,6 @@ struct SystemView: View {
     return apiService.accountData.hasSearchSuggestions ? "有补全记录" : "无记录"
   }
 
-  /// 应用内播放需要读取媒体服务器配置，只有管理员可用。
-  private var canConfigurePlayback: Bool {
-    apiService.canRequestSuperUserEndpoints
-  }
-
   private var canConfigureCustomFilters: Bool {
     canConfigureSearch && apiService.accessPolicy.canReadRules
   }
@@ -404,9 +399,7 @@ struct SystemView: View {
               case .exploreContent:
                 if canConfigureExplore { exploreContentPage }
               case .playback:
-                if canConfigurePlayback {
-                  playbackPage
-                }
+                playbackPage
               case .changelog:
                 changelogPage
               case .licenses:
@@ -504,16 +497,14 @@ struct SystemView: View {
         }
       }
 
-      if canConfigurePlayback {
-        section("播放") {
-          Button {
-            viewModel.reloadPlaybackSettings()
-            push(.playback)
-          } label: {
-            row("播放设置", value: playbackSummary, showsDisclosure: true)
-          }
-          .focused($focusedItem, equals: .playbackSettings)
+      section("播放") {
+        Button {
+          viewModel.reloadPlaybackSettings()
+          push(.playback)
+        } label: {
+          row("播放设置", value: playbackSummary, showsDisclosure: true)
         }
+        .focused($focusedItem, equals: .playbackSettings)
       }
 
       if apiService.accessPolicy.canViewDetails {
@@ -1458,7 +1449,7 @@ struct SystemView: View {
   private var versionRequirementValue: String {
     if viewModel.isCheckingBackendVersion { return "正在检查…" }
     if viewModel.backendVersionCheckFailed { return "检查失败，按下重试" }
-    return Self.backendVersionRequirement(InAppPlaybackAvailability.minimumBackendVersion)
+    return Self.backendVersionRequirement(apiService.playbackAvailability.minimumVersion)
   }
 
   private var playbackSummary: String {
@@ -1469,8 +1460,7 @@ struct SystemView: View {
   }
 
   private var playbackVersionRequirement: (summary: String, detail: String) {
-    InAppPlaybackAvailability.versionRequirementText(
-      backendVersion: apiService.backendVersion, rawVersion: apiService.settings?.BACKEND_VERSION)
+    apiService.playbackAvailability.versionRequirementText(rawVersion: apiService.settings?.BACKEND_VERSION)
   }
 
   private func section<Content: View>(
@@ -1868,7 +1858,7 @@ struct SystemView: View {
       guard viewModel.backendSupportsInAppPlayback else {
         return playbackVersionRequirement.detail + "按一下这里重新检查，通过后就能在这里设置。"
       }
-      return "开启后，管理员可以在应用内直接播放 \(MediaServerAdapters.supportedNames) 中的电影和剧集，首页“最近添加”按下打开详情页（认不出是哪部作品的直接播放）；关闭后详情页和首页都不再提供应用内播放。"
+      return viewModel.inAppPlaybackDescription
     case (.playback, .upscalesFullHDVideo):
       let summary = "把 1080P 影片放大到电视分辨率，画面更清晰。"
       guard UpscaleAvailability.isSupported else {

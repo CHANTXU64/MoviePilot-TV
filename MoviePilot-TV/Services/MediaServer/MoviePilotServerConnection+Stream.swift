@@ -188,12 +188,25 @@ extension MoviePilotServerConnection {
       result.sources[version.choice.index].tracks.removeAll { $0.isExternal && !ids.contains($0.subtitleID ?? "") }
       result.sources[version.choice.index].chapters = illustratedChapters()
       for i in candidates.indices { candidates[i].payload.externalSubtitles = external }
-      let reports = ProgressReports(client: client, info: info, version: version)
-      let reporting = reports.map(PlaybackReporting.withProgress)
-        ?? .independent(sessionID: info.play_session_id?.nilIfBlank, capabilities: [])
+      // userdata 用服务器密钥写入，目标可能是配置用户或管理员。只有会话模式可以开始上报。
+      let reporting: PlaybackReporting
+      let notice: String?
+      if !result.isExtra, info.progress_sync_mode == "session" {
+        reporting = .withProgress(ProgressReports(client: client, info: info, version: version))
+        notice = nil
+      } else {
+        reporting = .independent(sessionID: info.play_session_id?.nilIfBlank, capabilities: [])
+        if result.isExtra {
+          notice = nil
+        } else if info.progress_sync_mode == "userdata" {
+          notice = "本次不保存观看进度，请绑定媒体服务器账号"
+        } else {
+          notice = "本次不保存观看进度"
+        }
+      }
       return PreparedStream(
         version: result, reporting: reporting, primary: candidates[0], fallbacks: Array(candidates.dropFirst()),
-        progressNotice: reports == nil && !result.isExtra ? "本次不保存观看进度" : nil)
+        progressNotice: notice)
     }
   }
 }

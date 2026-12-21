@@ -93,12 +93,13 @@ struct HomeView: View {
         }
       }
       .pageLoadingOverlay(viewModel.showsLoadingPlaceholder)
-      .task(id: isSelected) {
+      .task(id: isSelected ? viewModel.canReadMediaRows : nil) {
         // 成为当前 Tab 时加载：首屏完整加载，再次进入重刷一次（「继续观看」不跟轮询，见 `loadData`）。
         // 切走时任务取消，轮询不再在后台空转。
         guard isSelected else { return }
         await viewModel.loadData()
 
+        guard viewModel.canReadMediaRows else { return }
         // 定期刷新数据（类似 Status 页面的下载器/整理信息）。「继续观看」不跟着轮询：
         // 后端会为每条续播条目向媒体服务器探测封面，持续轮询会把这份开销压到媒体服务器上。
         while !Task.isCancelled {
@@ -508,7 +509,7 @@ private struct MediaSectionView: View {
         } label: {
           Label("详情", systemImage: AppSymbol.details)
         }
-      } else if !opensApp && canOpenMediaLibrary(item) {
+      } else if !opensApp && viewModel.canOpenMediaLibrary(item) {
         Button {
           openMediaItem(item)
         } label: {
@@ -562,7 +563,7 @@ private struct MediaSectionView: View {
           Label("详情", systemImage: AppSymbol.details)
         }
       }
-      if case .play = action, canOpenMediaLibrary(item) {
+      if case .play = action, viewModel.canOpenMediaLibrary(item) {
         Button {
           openMediaItem(item)
         } label: {
@@ -582,10 +583,6 @@ private struct MediaSectionView: View {
   ) -> (@MainActor () async -> MediaInfo?)? {
     guard viewModel.serverItemID(item, server: server) != nil else { return nil }
     return { await viewModel.continueWatchingMediaInfo(for: item, server: server, origin: origin) }
-  }
-
-  private func canOpenMediaLibrary(_ item: MediaServerPlayItem) -> Bool {
-    HomeViewModel.supportsMediaLibraryDeepLink(serverType: item.serverType)
   }
 
   /// 卡片显示和进详情占位共用同一份图片来源定义，避免两处各写一遍后漂移。

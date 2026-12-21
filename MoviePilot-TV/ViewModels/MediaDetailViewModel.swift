@@ -158,6 +158,7 @@ class MediaDetailViewModel: ObservableObject {
   #if TESTING
     /// 测试用：开始过几次观看进度读取。
     private(set) var seriesProgressLoadCountForTesting = 0
+    func waitForMediaServerCheckForTesting() async { await mediaServerExistsTask?.value }
     /// 测试用：头部「播放」现在能不能直接按已有的结论做。
     var isSeriesProgressDecidedForTesting: Bool { seriesProgressDecided }
   #endif
@@ -288,7 +289,7 @@ class MediaDetailViewModel: ObservableObject {
     self.routeMedia = routeMedia ?? detail
     self.apiService = apiService
     self.libraryItemHint = libraryItemHint
-    self.libraryJumpSnapshot = libraryJumpSnapshot
+    self.libraryJumpSnapshot = apiService.canRequestSuperUserEndpoints ? libraryJumpSnapshot : nil
     self.now = now
     self.doubanLookups = doubanLookups ?? DefaultDoubanDiscussionLookups(apiService: apiService)
     self.siteFilter = SiteFilterViewModel(apiService: apiService)
@@ -452,9 +453,7 @@ class MediaDetailViewModel: ObservableObject {
   /// 首页「最近添加」带入库快照时，首帧只决定按钮要不要占位；什么时候能播、能不能跳
   /// 仍由完整详情后的原有入库核对决定。
   private func installHintBasedHeaderState() {
-    guard apiService.canRequestSuperUserEndpoints else { return }
-    // 播放占位只采用卡片确认过的服务器条目编号。
-    showsPlayButtonPlaceholder = libraryItemHint != nil
+    showsPlayButtonPlaceholder = libraryItemHint != nil && apiService.playbackAvailability.offers(mediaType: detail.type)
     guard let snapshot = libraryJumpSnapshot, jumpSnapshotSupportsAppLink != false else { return }
     // 只有导航时已确认属于当前作品的精确深链才能首帧可点；按同名识别进来的卡片
     // 还要等详情页核对服务器和条目，避免跳到另一部同名作品。
@@ -469,9 +468,7 @@ class MediaDetailViewModel: ObservableObject {
   /// 应用内播放开关或后端版本变了：不再提供时立即收起播放入口；再重新查一次入库状态和播放目标，
   /// 可以提供时补回入口。正在进行的上一次查询被取代。
   private func inAppPlaybackAvailabilityDidChange() {
-    let isEnabled = InAppPlaybackAvailability.isEnabled(
-      backendVersion: apiService.backendVersion, userEnabled: PlaybackPreferences.isInAppPlaybackEnabled)
-    if !isEnabled {
+    if !apiService.playbackAvailability.isEnabled() {
       episodePlayback = nil
       inAppPlaybackTarget = nil
       showsPlayButtonPlaceholder = false
@@ -1903,12 +1900,7 @@ class MediaDetailViewModel: ObservableObject {
     hasAppliedFullDetail = true
     verifyNameRecognizedRoute(against: fullDetail)
     // 完整详情没有可用身份或不提供应用内播放（如媒体类型不支持）：播放占位到此为止，不再等入库核对的结果。
-    if fullDetail.identity == nil
-      || !InAppPlaybackAvailability.offers(
-        mediaType: fullDetail.type,
-        canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
-        backendVersion: apiService.backendVersion)
-    {
+    if fullDetail.identity == nil || !apiService.playbackAvailability.offers(mediaType: fullDetail.type) {
       endPlayButtonPlaceholder()
     }
     // 卡片自带 tmdb_id 的来源季 ≥ 2：后台确认一次，不阻塞首屏。
@@ -2118,15 +2110,13 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   private func loadMediaServerExists() async {
-    // 入库状态只用于应用内播放和「跳转媒体库」，两者都只对管理员（能读媒体服务器配置）提供。
-    guard detail.identity != nil, apiService.canRequestSuperUserEndpoints else {
+    // 管理员关闭播放后仍要核对「跳转媒体库」。普通账号只为应用内播放核对入库状态。
+    let offersPlayback = apiService.playbackAvailability.offers(mediaType: detail.type)
+    guard detail.identity != nil, offersPlayback || apiService.canRequestSuperUserEndpoints else {
       endPendingLibraryJump()
       endPlayButtonPlaceholder()
       return
     }
-    let offersPlayback = InAppPlaybackAvailability.offers(
-      mediaType: detail.type, canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
-      backendVersion: apiService.backendVersion)
     let snapshot = apiService.sessionSnapshot()
     let itemRef: MediaServerItemRef?
     do {
