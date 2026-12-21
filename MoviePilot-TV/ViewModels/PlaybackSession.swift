@@ -85,6 +85,43 @@ final class PlaybackSession: Identifiable {
 
   private var prepared: PreparedPlayback
   private(set) var partLoad: Task<Void, Never>?
+  private(set) var episodeContextLoad: Task<Void, Never>?
+  var onEpisodeContextLoaded: (() -> Void)?
+
+  /// 已知文件可直接起播。队列和展示信息只交给发起查询的这一集。
+  func loadEpisodeContext() {
+    episodeContextLoad = Task { [weak self, item, connection, scope] in
+      defer { if !Task.isCancelled { self?.episodeContextLoad = nil } }
+      guard scope.canContinue, (try? connection.validateForReading()) != nil,
+        let result = await PlaybackMetadataLookup.metadata(
+          for: item, media: nil, on: connection, scope: scope, includingQueue: true),
+        let self, scope.canContinue, !isStopped, (try? connection.validateForReading()) != nil
+      else { return }
+      prepared.episode = result.episode
+      prepared.moviePilot = result.metadata
+      prepared.workTMDBID = result.workTMDBID
+      onEpisodeContextLoaded?()
+    }
+  }
+
+  private func cancelEpisodeContextLoad() {
+    episodeContextLoad?.cancel()
+    episodeContextLoad = nil
+  }
+
+  /// 补队列属于主集，切段、换版和原位重试只替换流。取流期间已补齐的资料也要交给新流。
+  private func carryContext(into next: inout PreparedPlayback) {
+    guard next.connection.cacheIdentity == connection.cacheIdentity, next.item.id == item.id else {
+      cancelEpisodeContextLoad()
+      return
+    }
+    if next.episode == nil { next.episode = prepared.episode }
+    if next.moviePilot == nil {
+      next.moviePilot = prepared.moviePilot
+      next.workTMDBID = episode?.context.tmdbID ?? prepared.workTMDBID
+    }
+  }
+
   /// 本次载入的起播点、确认位置和正片进度保护，见 `MainProgressGuard`。换集、换版时整份换新。
   private var mainProgress: MainProgressGuard
 
@@ -375,6 +412,12 @@ final class PlaybackSession: Identifiable {
     if isItemLoaded, player?.firstFrameAt != nil { mainProgress.didShowFrame() }
     let ended = endCurrentItem() ?? interruption?.update
     var next = next
+    if case .item = operation {
+      // 同一个文件可能覆盖多集，用户选中了另一集时以新的判断为准。
+      cancelEpisodeContextLoad()
+    } else {
+      carryContext(into: &next)
+    }
     let measured = isPlayingSecondaryTitle ? nil : player?.settledDuration
     switch operation {
     case .part, .restart(.sameFile):
@@ -421,7 +464,9 @@ final class PlaybackSession: Identifiable {
     guard let restart else { return }
     endCurrentItem()
     player?.stop(keepsDisplayMode: true)
-    prepared = restart.original
+    var original = restart.original
+    carryContext(into: &original)
+    prepared = original
     mainProgress = restart.progress
     viewingState = restart.viewing
     interruption = restart.interruption
@@ -432,6 +477,7 @@ final class PlaybackSession: Identifiable {
   func stop() {
     guard !isStopped else { return }
     isStopped = true
+    cancelEpisodeContextLoad()
     cancelSwitch()
     endCurrentItem()
     playerObservation = nil
@@ -448,6 +494,7 @@ final class PlaybackSession: Identifiable {
     restart = nil
     onNotice = nil
     onAutomaticItemReplaced = nil
+    onEpisodeContextLoaded = nil
   }
 
   /// 失败版本仍需结束服务器上的播放会话。后台保存和停止共用同一个写回判断。
@@ -490,8 +537,7 @@ final class PlaybackSession: Identifiable {
   }
 
   private var reportedItem: PlaybackReporter.Item {
-    PlaybackReporter.Item(
-      server: prepared.connection.reportingServer, userID: prepared.connection.userID, itemID: prepared.stream.item.id)
+    .file(prepared.stream.item.id, on: prepared.connection)
   }
 
   /// 进度与测得片长的版本一起保留。只有确认新位置后才按当前版本重算。

@@ -294,6 +294,12 @@ final class MediaSession {
     playerAdapter = AetherPlayerAdapter(player: player)
     userSession = UserSession(session: session)
     session.onAutomaticItemReplaced = { [weak self] in self?.itemDidChange(keepingPlaybackStatus: true) }
+    session.onEpisodeContextLoaded = { [weak self] in
+      guard let self, !isStopped, let playbackItem else { return }
+      // 只补资料和选集队列，保留播放器、轨道、偏移和分卷观察。
+      playbackItem.baseItem = currentDescription()
+      updateQueue()
+    }
     session.onInterruption = { [weak self] event in self?.presentInterruption(event) }
     session.onNotice = { [weak self] message in
       guard let self else { return }
@@ -507,14 +513,18 @@ final class MediaSession {
     }
   }
 
+  private func currentDescription() -> BaseItemDto {
+    var baseItem = BaseItemDto.playback(session.playback)
+    baseItem.mediaSources = Self.versions(of: session.playback.version)
+    return baseItem
+  }
+
   /// 为当前条目建立 `MediaPlayerItem`、片段与队列观察。
   private func prepareItem(previous: MediaPlayerItem?) {
     itemObservations.removeAll()
     embeddedChapters = nil
-    var baseItem = BaseItemDto.playback(session.playback)
-    baseItem.mediaSources = Self.versions(of: session.playback.version)
     let item = MediaPlayerItem(
-      baseItem: baseItem,
+      baseItem: currentDescription(),
       source: session.mediaSource,
       player: enginePlayer,
       startSeconds: session.startSeconds, previous: previous)
@@ -525,9 +535,11 @@ final class MediaSession {
       itemObservations.append(segments.observe(self))
     }
 
-    // 只有带剧集上下文起播（详情页集列表、认出这一集的「继续观看」）才有选集和上一集/下一集。
-    // 没有上下文时取集列表恒为空，挂上面板只会是个空面板，所以不挂。
-    if baseItem.type == .episode, session.episode != nil {
+    updateQueue()
+  }
+
+  private func updateQueue() {
+    if playbackItem?.baseItem.type == .episode, session.episode != nil {
       if queue == nil {
         let queue = MoviePilotEpisodeQueue()
         self.queue = queue
@@ -1049,7 +1061,7 @@ extension UserSession: EpisodeQueueSource {}
 final class MediaPlayerItem {
   nonisolated deinit {}
 
-  let baseItem: BaseItemDto
+  fileprivate(set) var baseItem: BaseItemDto
   let mediaSource: PlaybackMediaSourceInfo
   /// 服务器给所播片源的章节。播放界面显示的章节由 `MediaSession.chapters` 按片长和播放器读到的章节算出。
   let serverChapters: [ServerChapter]

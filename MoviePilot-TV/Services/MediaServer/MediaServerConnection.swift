@@ -1,20 +1,24 @@
 import Foundation
 
-/// 一台媒体服务器上已连通的地址和选中的用户。播放协调器、播放会话和播放界面只通过它访问服务器，
-/// 各类服务器（目前是 Emby）各自实现；新增类型时实现这个协议和 `MediaServerConnector`，并在 `MediaServerAdapters` 登记。
-/// 能管理媒体库的连接再实现 `MediaLibraryManaging`（播放本身不需要这个能力）。
+/// 一台媒体服务器上的播放连接。目录选择访问方式，连接负责数据转换、准备策略和上报身份。
+/// 能管理媒体库的连接另实现 `MediaLibraryManaging`，播放本身不需要这个能力。
 protocol MediaServerConnection: Sendable {
   /// 连接实例的不透明身份。依赖这条连接读到的集索引不能跨重连共用。
   var cacheIdentity: UUID { get }
+  /// 用于同一会话内的写回队列和待写快照，重连到同一目标时保持稳定。
+  var reportingIdentity: PlaybackReportingIdentity { get }
+  /// 分段列表含观看记录。由条目详情派生时只合并在途请求，不另外延长其有效期。
+  var additionalPartsCache: AdditionalPartsCachePolicy { get }
+  /// 已指定文件后，起播是否还需提前准备辅助信息。
+  var filePreparation: PlaybackFilePreparation { get }
+  /// 异步补齐资料时，除播放作用域外还需核对原连接的读取条件。
+  func validateForReading() throws
   /// MoviePilot 里这台服务器的配置名称
   var serverName: String { get }
   /// 已连接实例自己的服务器编号，用于核对 MoviePilot 返回的媒体库跳转目标。
   var serverID: String? { get }
   /// 建立连接时已知的能力，给协调器、详情页和首页判断这条连接能做什么。
   var capabilities: ConnectionCapabilities { get }
-  /// 服务器地址和服务器上的用户：上报队列用它们区分条目。
-  var reportingServer: URL { get }
-  var userID: String { get }
   /// 以替代用户访问文件时，远端和本机待写的观看记录都不属于当前用户。
   var usesUserData: Bool { get }
   /// 这条连接的观看记录限制。是否已经向用户说明由本次起播决定。
@@ -22,8 +26,8 @@ protocol MediaServerConnection: Sendable {
 
   /// 条目不在这台服务器上时返回 nil。
   func item(id: String, timeout: TimeInterval?) async throws -> ServerMediaItem?
-  /// 该版本除第一段外的分段，按播放顺序返回。
-  func additionalParts(itemID: String) async throws -> [PlaybackPart]
+  /// 该版本除第一段外的分段。多个版本共用条目时，须用已选首段的片源编号核对归属。
+  func additionalParts(itemID: String, sourceID: String?) async throws -> [PlaybackPart]
   /// 一次读多个条目，不在这台服务器上的不返回。
   func items(ids: [String]) async throws -> [ServerMediaItem]
   /// 按外部编号搜索的候选条目，调用方须再用 `LibraryItemExpectation.accepts` 核对。没有能搜的编号时返回空。
@@ -52,6 +56,25 @@ protocol MediaServerConnection: Sendable {
   func saveProgress(_ stream: PreparedStream, progress: WatchProgress) async
   /// 拖动预览图的图集地址（如 Jellyfin trickplay）；服务器没有时为 nil。
   func trickplayTileURL(itemID: String, width: Int, index: Int, mediaSourceID: String) -> URL?
+}
+
+/// 同一地址和用户背后可能有多个独立的编号空间。
+nonisolated struct PlaybackReportingIdentity: Hashable, Sendable {
+  let server: URL
+  let userID: String
+  var namespace: String? = nil
+}
+
+nonisolated enum AdditionalPartsCachePolicy: Sendable {
+  case independent
+  case derivedFromItem
+}
+
+nonisolated enum PlaybackFilePreparation: Sendable {
+  /// 预热作品资料和单集队列。文件及其观看进度始终现读。
+  case withContext
+  /// 预热选版所需的文件详情。指定单集可在起播后再核对目标、补齐队列。
+  case itemOnly
 }
 
 /// 离开条目时一次冻结。停止位置属于当前流，写回进度可能仍保护着另一版本的续播点。
@@ -185,16 +208,18 @@ struct PlaybackSelection: Sendable {
 }
 
 extension MediaServerConnection {
+  var userID: String { reportingIdentity.userID }
   var serverID: String? { nil }
   var usesUserData: Bool { true }
   var progressNotice: String? { nil }
+  func validateForReading() throws {}
 
   func prepareStream(for item: ServerMediaItem, version: PlaybackVersionPolicy.Preference) async throws -> PreparedStream {
     let versions = try await playbackVersions(for: item, isPlayback: true)
     return try await versions.select(version).prepareStream()
   }
 
-  func additionalParts(itemID: String) async throws -> [PlaybackPart] { [] }
+  func additionalParts(itemID: String, sourceID: String?) async throws -> [PlaybackPart] { [] }
 
   /// 不需要版本列表时的简写：起播、查找条目只读编号和展示信息。
   func items(matching expected: LibraryItemExpectation) async throws -> [ServerMediaItem] {

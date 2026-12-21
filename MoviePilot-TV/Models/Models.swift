@@ -1583,6 +1583,11 @@ nonisolated struct MediaServerType: RawRepresentable, Codable, Hashable, Equatab
   static let ugreen = MediaServerType(rawValue: "ugreen")
   static let zspace = MediaServerType(rawValue: "zspace")
 
+  /// 入库记录和浏览接口可能用两种形式表示同一条目。其他服务器的原生编号不转换。
+  func playbackItemID(_ id: String) -> String {
+    self == .plex ? Self.plexRatingKey(id) ?? id : id
+  }
+
   /// 播放请求和进度接口共用数字 ratingKey，深链仍可使用完整 metadataKey。
   static func plexRatingKey(_ value: String?) -> String? {
     guard let value = value?.nilIfBlank else { return nil }

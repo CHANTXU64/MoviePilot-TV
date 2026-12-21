@@ -8,12 +8,10 @@ final class PlaybackScope {
   /// 创建时所属实例的快照。同一个客户端对象后来被装成新实例时，旧作用域也不能复活。
   private let snapshot: APIServiceSessionSnapshot
 
-  let partCache: CoalescingCache<PlaybackPartsKey, [PlaybackPart]>
+  let items: PlaybackItemCache
 
   init(apiService: APIService, now: @escaping () -> Date = Date.init) {
-    partCache = CoalescingCache(
-      ttl: EpisodeResolver.episodeIndexTTL, capacity: 128, renewsTTLOnAccess: false,
-      cancelsAbandonedLoads: true, ttlForValue: { $0.isEmpty ? nil : EpisodeResolver.episodeIndexTTL }, now: now)
+    items = PlaybackItemCache(now: now)
     owningService = apiService
     snapshot = apiService.sessionSnapshot()
   }
@@ -94,6 +92,12 @@ final class PlaybackServerPool {
   let scope: PlaybackScope
   private let mediaServerSession: URLSession
   private var targets: [String: Target] = [:]
+  // 未接入取流与进度写回前，正式目录只开放直连。
+  #if TESTING
+    var moviePilotConnector: MoviePilotConnector?
+  #else
+    private let moviePilotConnector: MoviePilotConnector? = nil
+  #endif
   private var currentCatalog: PlaybackServerCatalog?
   private let connections: CoalescingCache<ConnectionKey, any MediaServerConnection>
 
@@ -115,7 +119,7 @@ final class PlaybackServerPool {
   /// 只清目标和连接缓存。作用域是否仍可用由所属 `APIService` 的实例有效性决定：
   /// 会话拆除时先 `APIService.invalidate()` 再调这里，单独调用本方法不会作废作用域。
   func tearDown() {
-    scope.partCache.invalidateAll()
+    scope.items.invalidateAll()
     targets.removeAll()
     currentCatalog = nil
     connections.invalidateAll()
@@ -169,7 +173,7 @@ final class PlaybackServerPool {
       let name = configuration.name
       let old = targets[name]
       let availability = Self.availability(for: configuration, version: version)
-      let checksBinding = availability == .available(.embyDirect)
+      let checksBinding = availability.access == .embyDirect
         && (version.confirmedSupports(EmbyAccountBinding.minimumVersion)
           || (version.confirmed == nil && old?.checksBinding == true))
       let target: Target
@@ -188,11 +192,15 @@ final class PlaybackServerPool {
           configuration: configuration, preferredUserName: user, checksBinding: checksBinding,
           server: PlaybackServer(
             destination: destination ?? .init(), name: name, type: configuration.type,
-            isEnabled: configuration.isEnabled, availability: availability),
+            isEnabled: configuration.isEnabled, availability: availability,
+            hasMoviePilotStream: availability.access == .moviePilot && moviePilotConnector != nil),
           account: retained?.account, serverID: retained?.serverID, didWarn: retained?.didWarn ?? false)
       }
       next[name] = target
       entries.append(target.server)
+    }
+    for (name, old) in targets where next[name]?.server.identity != old.server.identity {
+      scope.items.invalidate(server: old.server.identity)
     }
     targets = next
     let catalog = PlaybackServerCatalog(servers: entries)
@@ -207,10 +215,10 @@ final class PlaybackServerPool {
     guard server.type.nilIfBlank != nil else { return .unavailable(.unsupportedType) }
     let direct = MediaServerAdapters.supportsInAppPlayback(type: server.type)
     if direct, let config = server.config, config.apiKey != nil, !config.candidateBaseURLs.isEmpty {
-      return .available(.embyDirect)
+      return .available(.embyDirect, requiresItemOwner: false)
     }
     if version.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
-      return .available(.moviePilot)
+      return .available(.moviePilot, requiresItemOwner: true)
     }
     if direct { return .unavailable(.incompleteConfiguration) }
     return .unavailable(version.readable == nil ? .unsupportedType : .requiresNewerMoviePilot)
@@ -436,7 +444,7 @@ final class PlaybackServerPool {
     _ request: MediaLibraryRefreshScope, on server: PlaybackServer, selectedBy connection: (any MediaServerConnection)? = nil
   ) throws -> LibraryRefresh {
     _ = try target(for: server)
-    let selected = connection.map { (url: $0.reportingServer, user: $0.userID) }
+    let selected = connection?.reportingIdentity
     return LibraryRefresh(serverName: server.name, request: request) { [self] in
       var destination = selected
       var submitted = false
@@ -446,12 +454,8 @@ final class PlaybackServerPool {
         }
         let library = try await execute(on: current) { connection -> (any MediaLibraryManaging)? in
           guard let library = connection as? any MediaLibraryManaging else { return nil }
-          if let destination {
-            guard destination.url == connection.reportingServer, destination.user == connection.userID else {
-              throw CatalogChange.superseded
-            }
-          }
-          destination = (connection.reportingServer, connection.userID)
+          if let destination, destination != connection.reportingIdentity { throw CatalogChange.superseded }
+          destination = connection.reportingIdentity
           return library
         }
         guard let library else { return false }
@@ -497,6 +501,9 @@ final class PlaybackServerPool {
         #if TESTING
           if let override = connectionOverrideForTesting { return try await override(target.configuration) }
         #endif
+        if server.access == .moviePilot, let moviePilotConnector {
+          return try moviePilotConnector.connect(server: server, scope: scope, validate: validate)
+        }
         guard server.access == .embyDirect, let config = target.configuration.config else {
           throw PlaybackError.noPlayableServer
         }
@@ -536,8 +543,13 @@ nonisolated struct PlaybackServer: Equatable, Sendable {
   }
 
   fileprivate nonisolated enum Availability: Equatable, Sendable {
-    case available(Access)
+    case available(Access, requiresItemOwner: Bool)
     case unavailable(UnavailableReason)
+
+    var access: Access? {
+      if case .available(let access, _) = self { return access }
+      return nil
+    }
   }
 
   /// 仅在本会话内标记条目 ID 的归属。不向页面传递配置、地址或密钥。
@@ -553,9 +565,11 @@ nonisolated struct PlaybackServer: Equatable, Sendable {
   let isEnabled: Bool
   fileprivate let availability: Availability
 
-  var access: Access? {
-    if case .available(let access) = availability { return access }
-    return nil
+  var access: Access? { availability.access }
+
+  /// 编号格式由媒体服务器类型决定，和连接方式无关。
+  func playbackItemID(_ id: String) -> String {
+    MediaServerType(rawValue: type.lowercased()).playbackItemID(id)
   }
 
   var unavailableReason: UnavailableReason? {
@@ -564,7 +578,8 @@ nonisolated struct PlaybackServer: Equatable, Sendable {
   }
 
   /// MP 读取、取流与进度写回接齐之前，目录可以决定访问方式，播放入口仍只开放直连。
-  var isPlayable: Bool { access == .embyDirect }
+  fileprivate var hasMoviePilotStream = false
+  var isPlayable: Bool { access == .embyDirect || (access == .moviePilot && hasMoviePilotStream) }
 }
 
 /// 本轮现读的条目沿用目录规则。详情页留存的编号要记住当时能否确认归属。
@@ -609,16 +624,23 @@ nonisolated struct PlaybackServerCatalog: Equatable, Sendable {
     }
   }
 
-  func itemIDPolicy(on name: String, origin: LibraryItemOrigin = .current) -> ItemIDPolicy {
-    if case .server(let destination) = origin, server(named: name)?.destination != destination { return .externalOnly }
+  /// 目录可推断直连服务器上的旧编号。经代理取得的本地编号必须由入库记录指明所属服务器。
+  func itemIDPolicy(on name: String, owner: String? = nil, origin: LibraryItemOrigin = .current) -> ItemIDPolicy {
+    let server = server(named: name)
+    if owner == nil, case .available(_, requiresItemOwner: true) = server?.availability { return .externalOnly }
+    if case .server(let destination) = origin, server?.destination != destination { return .externalOnly }
     if origin == .unconfirmed || newDestinations.contains(name) { return .requireMatch }
     return requiresStrictMatch ? .multiple : .single
+  }
+
+  func itemIDPolicy(on name: String, for context: EpisodePlaybackContext) -> ItemIDPolicy {
+    itemIDPolicy(on: name, owner: context.libraryItem?.server, origin: context.origin)
   }
 
   func origin(forOwner owner: String?) -> LibraryItemOrigin {
     let source: PlaybackServer?
     if let owner { source = server(named: owner) }
-    else { source = requiresStrictMatch ? nil : playable.first }
+    else { source = playable.first.flatMap { itemIDPolicy(on: $0.name) == .single ? $0 : nil } }
     return source.map { .server($0.destination) } ?? .unconfirmed
   }
 

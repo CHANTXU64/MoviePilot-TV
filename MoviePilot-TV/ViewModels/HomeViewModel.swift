@@ -185,6 +185,7 @@ class HomeViewModel: ObservableObject {
   /// 续播条目向媒体服务器探测一次封面（`_get_resume_image`），持续轮询会把这份开销压到媒体服务器上；
   /// Web 也只在页面激活时读。「继续观看」另由页面激活、手动重试和进度写回完成后触发。
   func refreshData(includeContinueWatching: Bool = true) async {
+    if includeContinueWatching { apiService.sessionScope.playbackCoordinator.invalidateItemDetails() }
     await refreshMedia(includeContinueWatching ? .both : .latest)
   }
 

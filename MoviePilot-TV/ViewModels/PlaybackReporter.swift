@@ -31,9 +31,12 @@ final class PlaybackReporter {
 
   /// 上报针对的条目：同一台服务器、同一个服务器用户的同一个条目。
   nonisolated struct Item: Hashable, Sendable {
-    let server: URL
-    let userID: String
+    let identity: PlaybackReportingIdentity
     let itemID: String
+
+    @MainActor static func file(_ id: String, on connection: any MediaServerConnection) -> Self {
+      Self(identity: connection.reportingIdentity, itemID: id)
+    }
   }
 
   private struct Job {
@@ -139,9 +142,7 @@ final class PlaybackReporter {
       let job = pending.removeFirst()
       running = job
       await job.work()
-      if let update = job.update, update.progress.itemID != update.target.primary.itemID {
-        scope.partCache.invalidate { $0.target == update.target }
-      }
+      scope.items.didReport(job.item, update: job.update)
       running = nil
       resumeFinishedWaiters()
     }

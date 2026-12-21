@@ -7,7 +7,7 @@ nonisolated struct PlaybackProgressKey: Hashable, Sendable {
 
   @MainActor
   init(_ item: ServerMediaItem, on connection: any MediaServerConnection, versionItemID: String?) {
-    primary = .init(server: connection.reportingServer, userID: connection.userID, itemID: item.id)
+    primary = .file(item.id, on: connection)
     self.versionItemID = versionItemID
   }
 
@@ -21,6 +21,8 @@ nonisolated struct PlaybackPartsKey: Hashable, Sendable {
   let connection: UUID
   let target: PlaybackProgressKey
   let count: Int
+  let policy: AdditionalPartsCachePolicy
+  let sourceID: String?
 }
 
 /// 在读取服务器前冻结队列里的最新写入。即使读到一半写回已结束，本轮选集、选段和起播也使用同一份记录。
@@ -85,10 +87,20 @@ struct PlaybackProgressRead {
     workTMDBID: Int? = nil, forceRefresh: Bool = false, deadline: ContinuousClock.Instant? = nil
   ) async throws -> ServerMediaItem {
     try scope.check()
-    guard item.hasMultipleParts else { return applying(to: item, on: connection) }
-    var item = item
-    item.partList = .unresolved
     let deadline = deadline ?? ContinuousClock.now.advanced(by: .seconds(MediaServerHTTP.quickTimeout))
+    var item = item
+    if item.partList == .unverified {
+      let id = item.id
+      let detail: ServerMediaItem? = await PlaybackMetadataLookup.withinTimeout(ContinuousClock.now.duration(to: deadline)) {
+        try? await connection.item(id: id, timeout: MediaServerHTTP.quickTimeout)
+      }
+      try scope.check()
+      if let detail { item.supplementEpisode(from: detail) }
+      guard item.partList != .unverified else { return item }
+    }
+    guard item.hasMultipleParts else { return applying(to: item, on: connection) }
+    item.partList = .unresolved
+    guard ContinuousClock.now < deadline else { return applying(to: item, on: connection) }
     let version: PlaybackVersion? = await PlaybackMetadataLookup.withinTimeout(ContinuousClock.now.duration(to: deadline)) { [scope] in
       do {
         let versions = try await connection.playbackVersions(for: item, isPlayback: false)
@@ -117,14 +129,16 @@ struct PlaybackProgressRead {
     try scope.check()
     guard let count = item.partCount else { return item }
     let target = PlaybackProgressKey(item, on: connection, versionItemID: first.id)
-    let key = PlaybackPartsKey(connection: connection.cacheIdentity, target: target, count: count)
-    if forceRefresh { scope.partCache.removeCachedValue(forKey: key) }
+    let policy = connection.additionalPartsCache
+    let key = PlaybackPartsKey(
+      connection: connection.cacheIdentity, target: target, count: count, policy: policy,
+      sourceID: policy == .derivedFromItem ? first.selectedSourceID : nil)
     let id = first.id
     let budget = previewDeadline.map { ContinuousClock.now.duration(to: $0) } ?? .seconds(MediaServerHTTP.quickTimeout)
     let additional: [PlaybackPart]? = await PlaybackMetadataLookup.withinTimeout(budget) { [self] in
       do {
-        return try await scope.partCache.value(for: key, forceRefresh: forceRefresh, validate: scope.check) {
-          let result = try await connection.additionalParts(itemID: id)
+        return try await scope.items.additionalParts(for: key, forceRefresh: forceRefresh, validate: scope.check) {
+          let result = try await connection.additionalParts(itemID: id, sourceID: key.sourceID)
           var ids: Set<String> = [id, item.id]
           guard result.count == key.count - 1,
             result.allSatisfy({ $0.id.nilIfBlank == $0.id && ids.insert($0.id).inserted })
@@ -156,14 +170,22 @@ struct PlaybackProgressRead {
   /// 仅在判断观看记录时补齐分段。建索引、播放中查上下集不应触发整季的额外请求。
   func includingParts(
     _ items: [ServerMediaItem], on connection: any MediaServerConnection, workTMDBID: Int? = nil, forceRefresh: Bool = false,
-    budget: Duration = .seconds(MediaServerHTTP.quickTimeout)
+    checkingContinuation: Bool = false, budget: Duration = .seconds(MediaServerHTTP.quickTimeout)
   ) async throws -> [ServerMediaItem] {
+    let deadline = ContinuousClock.now.advanced(by: budget)
+    var files = primary.isEmpty ? items : items.map { applying(to: $0, on: connection) }
+    // 缺少分段数的集摘要不能证明整集完成，排队超时的副本也不能促使跳集。
+    if checkingContinuation {
+      for i in PlaybackEpisodeProgress.lastWatchedCopies(in: files) where files[i].isEpisodeSummary && files[i].partCount == nil {
+        files[i].partList = .unverified
+      }
+    }
     // 同一文件可能覆盖多集。强刷时也只读一次，按原来的位置还给每一集。
-    let items = primary.isEmpty ? items : items.map { applying(to: $0, on: connection) }
-    let groups = Dictionary(grouping: items.indices.filter { items[$0].hasMultipleParts }) { items[$0].id }
+    let items = files
+    let pending = items.indices.filter { items[$0].hasMultipleParts || items[$0].partList == .unverified }
+    let groups = Dictionary(grouping: pending) { items[$0].id }
     guard !groups.isEmpty else { return items }
     // 整批共用一次查询的时间。优先核对靠后且有记录的集，剩余条目仍保留单条起播时的分段读取资格。
-    let deadline = ContinuousClock.now.advanced(by: budget)
     let order = groups.values.compactMap(\.first).sorted { lhs, rhs in
       func priority(_ i: Int) -> (Int, Int, Int, Int) {
         let item = items[i]

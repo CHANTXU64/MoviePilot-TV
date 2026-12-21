@@ -1,0 +1,206 @@
+import Foundation
+
+/// 目录只在有实际取流实现时开放经 MP 的候选。读取和选版不需要播放会话。
+struct MoviePilotConnector: Sendable {
+  typealias StreamLoader = @MainActor @Sendable (
+    MoviePilotMediaClient, PlaybackVersion, MoviePilotMediaItem.Source
+  ) async throws -> PreparedStream
+  let stream: StreamLoader
+
+  @MainActor func connect(
+    server: PlaybackServer, scope: PlaybackScope, validate: @escaping @MainActor @Sendable () throws -> Void
+  ) throws -> MoviePilotServerConnection {
+    let client = MoviePilotMediaClient(server: server, scope: scope, validate: validate)
+    try client.check()
+    guard let api = scope.apiService, let url = URL(string: api.baseURL) else { throw APIError.invalidURL }
+    let identity = PlaybackReportingIdentity(server: url, userID: api.currentUserName ?? "", namespace: server.name)
+    return MoviePilotServerConnection(client: client, reportingIdentity: identity, stream: stream)
+  }
+}
+
+struct MoviePilotServerConnection: MediaServerConnection {
+  let client: MoviePilotMediaClient
+  let reportingIdentity: PlaybackReportingIdentity
+  let stream: MoviePilotConnector.StreamLoader
+  var additionalPartsCache: AdditionalPartsCachePolicy { .derivedFromItem }
+  var filePreparation: PlaybackFilePreparation { .itemOnly }
+  func validateForReading() throws { try client.check() }
+
+  var serverName: String { client.server.name }
+  var cacheIdentity: UUID { client.server.identity }
+  // v3.3.2 至 v3.3.7 的季集列表没有单集外部编号，也没有按外部编号搜索和批量读条目的接口。
+  var capabilities: ConnectionCapabilities { [] }
+
+  func item(id: String, timeout: TimeInterval?) async throws -> ServerMediaItem? {
+    try await client.detail(id, timeout: timeout)?.item()
+  }
+
+  func items(ids: [String]) async throws -> [ServerMediaItem] { [] }
+
+  func items(
+    matching expected: LibraryItemExpectation, includingMediaSources: Bool
+  ) async throws -> [ServerMediaItem] { [] }
+
+  func episodes(seriesID: String) async throws -> [ServerMediaItem] {
+    try await client.episodes(seriesID: seriesID)
+  }
+
+  func additionalParts(itemID: String, sourceID: String?) async throws -> [PlaybackPart] {
+    guard let sourceID, let detail = try await client.detail(itemID), let main = detail.item(), main.hasMultipleParts,
+      let parts = detail.orderedParts, detail.primarySourceID(first: parts.first) == sourceID
+    else { return [] }
+    var result: [PlaybackPart] = []
+    for part in parts.dropFirst() {
+      guard let id = part.item_id, let file = try await client.detail(id, timeout: MediaServerHTTP.quickTimeout) else { return [] }
+      let sources = file.media_sources ?? []
+      let seconds = part.duration_ms.flatMap { $0 > 0 ? $0 / 1000 : nil }
+      guard let source = part.media_source_id?.nilIfBlank ?? (sources.count == 1 ? sources.first?.id.nilIfBlank : nil),
+        let item = file.item(partSourceID: source, partSeconds: seconds),
+        item.hasFile, item.kind == .other || item.kind == main.kind,
+        item.seriesID == nil || main.seriesID == nil || item.seriesID == main.seriesID,
+        item.seasonNumber == nil || main.seasonNumber == nil || item.seasonNumber == main.seasonNumber,
+        item.episodeNumber == nil || main.episodeNumber == nil || item.episodeNumber == main.episodeNumber
+      else { return [] }
+      result.append(PlaybackPart(item))
+    }
+    return result
+  }
+
+  func playbackVersions(for item: ServerMediaItem, isPlayback: Bool) async throws -> PlaybackVersions {
+    try await versions(for: item, excluding: [])
+  }
+
+  func selectFallbackVersion(
+    for item: ServerMediaItem, excluding: Set<String>
+  ) async throws -> PlaybackSelection? {
+    let versions = try await versions(for: item, excluding: excluding)
+    do { return try versions.select(.automatic) }
+    catch PlaybackError.unsupported(.noSource) { return nil }
+  }
+
+  private func versions(for item: ServerMediaItem, excluding: Set<String>) async throws -> PlaybackVersions {
+    guard let detail = try await client.detail(item.id),
+      let fresh = detail.item(partSourceID: item.partMediaSourceID, partSeconds: item.runtimeSeconds), fresh.hasFile,
+      item.kind == .other || item.kind == fresh.kind else { throw PlaybackError.notFound }
+    if item.isEpisodeSummary, !ServerEpisodeIndex.matchesSummary(item, fresh) { throw PlaybackError.notFound }
+    let raw = detail.media_sources ?? []
+    let candidates = detail.candidates
+    let sources = detail.sources(for: fresh, candidates: candidates)
+    return PlaybackVersions(sources: sources) { preference in
+      var preference = preference
+      if case .automatic = preference, let source = item.partMediaSourceID, excluding.isEmpty {
+        preference = .manual(source)
+      }
+      let choice: PlaybackVersionPolicy.Choice
+      switch PlaybackVersionPolicy.choose(from: candidates, preference: preference, excluding: excluding) {
+      case .failure(let reason): throw PlaybackError.unsupported(reason)
+      case .success(let value): choice = value
+      }
+      let selected = raw[choice.index]
+      if !excluding.isEmpty { preference = .fallback(selected.id) }
+      let version = PlaybackVersion(
+        item: fresh, sources: sources, choice: choice, preference: preference, firstFile: .primary)
+      return PlaybackSelection(version: version) {
+        try client.check()
+        let result = try await stream(client, version, selected)
+        try client.check()
+        return result
+      }
+    }
+  }
+
+  // 在进度通道接入前，未向目录提供可用的 MP 取流器。
+  func report(
+    _ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool,
+    tracks: PlaybackTrackIndices
+  ) async throws { throw PlaybackError.noPlayableServer }
+  func finish(_ ending: PlaybackEnd) async {}
+  func saveProgress(_ stream: PreparedStream, progress: WatchProgress) async {}
+  func trickplayTileURL(itemID: String, width: Int, index: Int, mediaSourceID: String) -> URL? { nil }
+}
+
+nonisolated extension MoviePilotMediaItem {
+  /// 选版和补读可能用到两次详情。两次都必须能在完整列表中唯一确认首段片源。
+  fileprivate func primarySourceID(first: Part?) -> String? {
+    let files = media_sources ?? []
+    guard let id = first?.media_source_id?.nilIfBlank ?? (files.count == 1 ? files.first?.id : nil),
+      PlaybackVersionPolicy.UniqueIDs(ids: files.map(\.id))[id] != nil else { return nil }
+    return id
+  }
+
+  fileprivate var candidates: [PlaybackVersionPolicy.Candidate] {
+    let files = media_sources ?? []
+    let unique = PlaybackVersionPolicy.UniqueIDs(ids: files.map(\.id))
+    let plex = server_type?.lowercased() == "plex"
+    return files.enumerated().map { offset, source in
+      let video = source.streams?.first { $0.type == "video" }
+      let remote = source.direct_url?.nilIfBlank != nil
+      return .init(
+        id: source.id, seconds: source.duration_ms.flatMap { $0 > 0 ? $0 / 1000 : nil },
+        hint: plex ? .ordinary : .init(name: source.name, container: source.container), isRemote: remote,
+        isISO: source.container?.lowercased() == "iso", isUnresolvedSTRM: source.container?.lowercased() == "strm" && !remote,
+        width: video?.width, range: video?.range, rangeKey: video?.range?.rawValue,
+        decode: PlaybackVersionPolicy.videoDecode(codec: video?.codec, profile: nil, isInterlaced: nil),
+        unsupported: unique[source.id] == offset ? nil : .noSource)
+    }
+  }
+
+  func mainRuntime(_ seconds: Double) -> Double? {
+    guard media_sources?.contains(where: { $0.duration_ms == duration_ms }) == true else { return seconds }
+    let versions = candidates
+    guard versions.contains(where: { $0.seconds == seconds && $0.hint == .extra }) else { return seconds }
+    let selected = (try? PlaybackVersionPolicy.choose(from: versions).get()).flatMap { versions[$0.index].seconds }
+    switch PlaybackVersionPolicy.itemRuntimeUse(
+      seconds, selected: selected, in: versions.map { ($0.seconds, $0.hint, $0.unsupported == nil) })
+    {
+    case .item: return seconds
+    case .selected: return selected
+    case .unknown: return nil
+    }
+  }
+
+  fileprivate func sources(for item: ServerMediaItem, candidates: [PlaybackVersionPolicy.Candidate]) -> [ServerMediaSource] {
+    let first = orderedParts?.first
+    let owner = primarySourceID(first: first)
+    return zip(media_sources ?? [], candidates).map { source, candidate in
+      // MP 不提供每个版本自己的条目 ID。只使用能由首段明确指认的版本，绝不把媒体源 ID 当成条目 ID。
+      let belongs = owner == source.id
+      let tracks = source.streams ?? []
+      let chapterList = source.chapters?.isEmpty == false ? source.chapters : (belongs ? chapters : nil)
+      return ServerMediaSource(
+        id: source.id, itemID: belongs && (!item.hasMultipleParts || first != nil) ? item.id : nil,
+        name: source.name, container: source.container,
+        unsupportedReason: candidate.unsupported, isRemote: candidate.isRemote, runtimeSeconds: candidate.seconds,
+        chapters: (chapterList ?? []).compactMap { chapter in
+          guard chapter.start_ms >= 0 else { return nil }
+          return ServerChapter(name: chapter.title, startSeconds: chapter.start_ms / 1000)
+        },
+        streams: tracks.map { ServerStream(index: $0.index, type: $0.type, isExternal: $0.is_external == true) },
+        tracks: tracks.enumerated().compactMap { $0.element.track(position: $0.offset) },
+        versionHint: candidate.hint, versionLabel: source.name?.nilIfBlank,
+        videoWidth: candidate.width, dynamicRange: candidate.range)
+    }
+  }
+}
+
+private nonisolated extension MoviePilotMediaItem.Stream {
+  var range: PlaybackVersionPolicy.DynamicRange? {
+    switch video_range?.lowercased() {
+    case "sdr": .sdr
+    case "hdr": .hdr
+    case "hdr10": .hdr10
+    case "hdr10+", "hdr10plus": .hdr10Plus
+    case "hlg": .hlg
+    case "dolby vision", "dolbyvision": .dolbyVision
+    default: nil
+    }
+  }
+
+  func track(position: Int) -> ServerTrack? {
+    guard type == "audio" || type == "subtitle" else { return nil }
+    return ServerTrack(
+      kind: type == "audio" ? .audio : .subtitle, serverStreamIndex: index, position: position,
+      codec: codec, language: language, title: title?.nilIfBlank, channels: channels,
+      isDefault: is_default == true, isForced: is_forced, isExternal: is_external == true)
+  }
+}

@@ -135,7 +135,8 @@ nonisolated struct MediaServerItemRef: Hashable, Codable, Sendable {
 
   func bound(in catalog: PlaybackServerCatalog) -> Self {
     guard origin == .current else { return self }
-    return Self(itemID: itemID, server: server, origin: catalog.origin(forOwner: server))
+    let owner = server.flatMap { catalog.server(named: $0) }
+    return Self(itemID: owner?.playbackItemID(itemID) ?? itemID, server: server, origin: catalog.origin(forOwner: server))
   }
 }
 

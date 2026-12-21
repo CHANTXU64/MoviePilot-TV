@@ -301,6 +301,10 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   /// 服务器自己的条目 ID
   let id: String
   var partCount: Int?
+  /// 分卷列表明确指定的该段媒体源；不参与整部作品的选版记忆。
+  var partMediaSourceID: String?
+  /// 季集摘要可能省略外部编号和分段数，起播详情可以补齐。
+  var isEpisodeSummary = false
   /// 分段数量是服务器声明的事实，列表不可用时仍保留，不能据首段推断整部已看完。
   var partList: PlaybackPartList = .unresolved
   /// 选中独立首段时保留该文件的记录，不改写主条目的 UserData。
@@ -325,7 +329,7 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   let episodeNumber: Int?
   let episodeNumberEnd: Int?
   /// 片长（秒）；服务器还没分析出时为 nil。
-  let runtimeSeconds: Double?
+  private(set) var runtimeSeconds: Double?
   /// 服务器记录的续播位置（秒），没有时为 0。
   private(set) var resumePositionSeconds: Double
   /// 服务器上这个用户已看完（标记为已播放）。详情页「继续播放」据此找接着看的那一集，见 `PlaybackEpisodeProgress.upNext`。
@@ -337,11 +341,11 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   let hasFile: Bool
   /// 外部编号：规范来源（见 `ExternalMediaID.normalizedSource`）→ 有效编号。
   /// 剧集的单集条目上，`tmdb` 是 TMDB 单集 ID，不是剧的 ID。
-  let externalIDs: [String: String]
+  private(set) var externalIDs: [String: String]
   /// 服务器看到的文件路径；服务器没给（或这个用户看不到）时为 nil。单集对应拿它和 MoviePilot 的整理记录比。
   let path: String?
   /// 首播日期，服务器给的原样（如 `2025-01-05T00:00:00.0000000Z`）；单集对应按季号集号对上时用来核对。
-  let premiereDate: String?
+  private(set) var premiereDate: String?
   /// 单集所属剧在这台服务器上的条目 ID；按剧的外部编号去 MoviePilot 取信息时用。
   let seriesID: String?
   /// 以下是服务器自己的展示信息。播放界面以 MoviePilot 的为准，MoviePilot 没有这个条目（如手动下载、认不出的资源）
@@ -385,6 +389,17 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
     self.officialRating = trimmedNonEmpty([officialRating])
     self.posterURL = posterURL
     self.thumbnailURL = thumbnailURL
+  }
+
+  /// 只补齐同一集的判断依据，保留本轮读取和本机待写合并后的观看记录。
+  mutating func supplementEpisode(from detail: ServerMediaItem) {
+    guard isEpisodeSummary, ServerEpisodeIndex.matchesSummary(self, detail) else { return }
+    externalIDs = detail.externalIDs
+    premiereDate = detail.premiereDate ?? premiereDate
+    // 详情按版本核对过正片时长。未知时也不能沿用摘要里可能属于花絮的片长来判定完播。
+    runtimeSeconds = detail.runtimeSeconds
+    partCount = detail.partCount
+    partList = .unresolved
   }
 
   /// 只有实际写入主条目的位置才在版本间共享。分段列表中的首项编号可以与写入目标不同。
@@ -863,6 +878,22 @@ nonisolated enum PlaybackEpisodeProgress {
     }
   }
 
+  /// 任一份看完的副本都能让选集前进，决定是否跳集前必须核实同一集的全部完成记录。
+  static func lastWatchedCopies(in items: [ServerMediaItem]) -> [Int] {
+    guard let last = lastWatched(in: items) else { return [] }
+    let key = slotKey(last)
+    return items.indices.filter { index in
+      let item = items[index]
+      return item.kind == .episode && item.hasFile && item.watchState.completed
+        && (item.id == last.id || (key != nil && slotKey(item) == key))
+    }
+  }
+
+  private static func slotKey(_ item: ServerMediaItem) -> String? {
+    guard let season = item.seasonNumber, let episode = item.episodeNumber else { return nil }
+    return "\(season)|\(episode)"
+  }
+
   /// 文件在剧里的位置（季号、起始集号），缺编号的排最后。
   private static func position(_ item: ServerMediaItem) -> (Int, Int) {
     (item.seasonNumber ?? Int.max, item.episodeNumber ?? Int.max)
@@ -920,14 +951,14 @@ nonisolated enum PlaybackEpisodeProgress {
     var keys: [String: Int] = [:]
     var groups: [[ServerMediaItem]] = []
     for item in pool {
-      guard let season = item.seasonNumber, let episode = item.episodeNumber else {
+      guard let key = slotKey(item) else {
         groups.append([item])
         continue
       }
-      if let index = keys["\(season)|\(episode)"] {
+      if let index = keys[key] {
         groups[index].append(item)
       } else {
-        keys["\(season)|\(episode)"] = groups.count
+        keys[key] = groups.count
         groups.append([item])
       }
     }

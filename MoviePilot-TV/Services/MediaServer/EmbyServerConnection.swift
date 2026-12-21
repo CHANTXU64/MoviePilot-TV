@@ -84,7 +84,9 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     return "无法确认 Emby 用户，本次不保存观看进度"
   }
 
-  var reportingServer: URL { client.baseURL }
+  var reportingIdentity: PlaybackReportingIdentity { .init(server: client.baseURL, userID: userID) }
+  var additionalPartsCache: AdditionalPartsCachePolicy { .independent }
+  var filePreparation: PlaybackFilePreparation { .withContext }
   /// Emby 直连的能力全开。
   var capabilities: ConnectionCapabilities { .all }
 
@@ -108,7 +110,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       .serverItem(usesUserData: usesUserData, image: imageURL)
   }
 
-  func additionalParts(itemID: String) async throws -> [PlaybackPart] {
+  func additionalParts(itemID: String, sourceID: String?) async throws -> [PlaybackPart] {
     try await perform(.readItem) {
       try await client.additionalParts(itemID: itemID, userID: userID)
     }.map { PlaybackPart($0.serverItem(usesUserData: usesUserData)) }

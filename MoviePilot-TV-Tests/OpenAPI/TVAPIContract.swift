@@ -654,6 +654,34 @@ enum TVAPIContractCatalog {
         coverage: [.urlProtocol, .unitDecoding]))
     }
     if version.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
+      let target = [TVAPIParam.query("itemid", alwaysSent: true), TVAPIParam.query("server", alwaysSent: true)]
+      let required = [TVAPIFields.field("title", .string, required: true)]
+      let browse = [
+        TVAPIFields.field("item_id", .string), TVAPIFields.field("item_type", .string),
+        TVAPIFields.field("server", .string), TVAPIFields.field("server_type", .string),
+        TVAPIFields.field("season_id", .string), TVAPIFields.field("series_id", .string),
+        TVAPIFields.field("season_number", .integer), TVAPIFields.field("episode_number", .integer),
+        TVAPIFields.field("premiere_date", .string), TVAPIFields.field("series_name", .string),
+        TVAPIFields.field("overview", .string), TVAPIFields.field("rating", .number),
+        TVAPIFields.field("duration_ms", .integer), TVAPIFields.field("resume_position_ms", .integer),
+        TVAPIFields.field("played", .boolean),
+      ]
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/detail", query: target, requiredResponse: required,
+        dependedResponse: browse + [
+          TVAPIFields.field("tmdb_id", .string), TVAPIFields.field("tvdb_id", .string),
+          TVAPIFields.field("imdb_id", .string), TVAPIFields.field("douban_id", .string),
+          TVAPIFields.field("official_rating", .string), TVAPIFields.field("can_play", .boolean),
+          TVAPIFields.field("part_count", .integer), TVAPIFields.field("parts", .array, itemType: .object),
+          TVAPIFields.field("media_sources", .array, itemType: .object), TVAPIFields.field("chapters", .array, itemType: .object),
+        ], coverage: [.urlProtocol, .unitDecoding]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/seasons", query: target, requiredResponse: required,
+        dependedResponse: browse, coverage: [.urlProtocol, .unitDecoding]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/season-episodes", query: target + [
+          TVAPIParam.query("season_id"), TVAPIParam.query("season", type: .integer),
+        ], requiredResponse: required, dependedResponse: browse, coverage: [.urlProtocol, .unitDecoding]))
       operations.append(TVAPIOperationBuilder.get(
         "/mediaserver/clients",
         dependedResponse: [TVAPIFields.field("name", .string), TVAPIFields.field("type", .string)],

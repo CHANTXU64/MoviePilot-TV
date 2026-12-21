@@ -28,7 +28,9 @@ enum PlaybackPreparation {
   ) async throws -> (playback: PlaybackPlan, prewarm: PlaybackPrewarmState?) {
     let scope = read.scope
     // 服务器文件入口没有第二个候选。读回另一个 ID 时不能替用户播放那一份。
-    if let file = target.serverFile, file.server != connection.serverName || file.itemID != requested.id {
+    if let file = target.serverFile,
+      file.server != connection.serverName || server.playbackItemID(file.itemID) != requested.id
+    {
       throw PlaybackError.notFound
     }
     // 首页续播保留原 ID。电影与单集互变时按现读类型冷查，变成整剧会另选文件，必须停止。
@@ -69,6 +71,11 @@ enum PlaybackPreparation {
   ) async -> Details {
     let file = ServerFileRef(server: connection.serverName, itemID: item.id)
     let isEpisodeEntry = item.kind == .episode && target.isServerEpisode && target.serverFile == file
+
+    if target.defersFileContext(on: connection) {
+      let state = prewarm.state.map { prewarm.serverIdentity == server.identity ? $0 : .cold }
+      return Details(prewarm: state)
+    }
 
     // 每轮目录和连接重试都重新核对。换身份后不再等旧请求，用剩余时间查新条目。
     if prewarm.serverIdentity == server.identity {
@@ -176,7 +183,8 @@ enum PlaybackPreparation {
     case .series:
       // 接着服务器上的观看记录播（见 `PlaybackEpisodeProgress.upNext`）；没看过或已看完时从第一集。
       let episodes = try await read.includingParts(
-        connection.episodes(seriesID: requested.id), on: connection, workTMDBID: workTMDBID)
+        connection.episodes(seriesID: requested.id), on: connection, workTMDBID: workTMDBID,
+        checkingContinuation: true)
       guard let first = PlaybackEpisodeProgress.upNext(in: episodes)?.episode ?? PlaybackEpisodeOrder.firstEpisode(in: episodes)
       else { throw PlaybackError.noEpisodes }
       return first

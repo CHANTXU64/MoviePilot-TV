@@ -267,8 +267,10 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     case openPanel
   }
 
-  /// 按下卡片：确定能播就直接播，否则打开单集面板（只按季号集号找到的，先在面板里说明再播）。
-  var primaryAction: PrimaryAction { isPlayable ? .play : .openPanel }
+  /// 默认只直接播放已确认的文件。候选来自缺少可靠单集编号的列表时，沿用该候选的季集号准入判断。
+  private var canPlayFromCard: Bool { isPlayable || uncertainMatch?.match.acceptsCardPlayback == true }
+
+  var primaryAction: PrimaryAction { canPlayFromCard ? .play : .openPanel }
 
   enum PlayPauseAction: Equatable, Sendable {
     case play
@@ -277,9 +279,9 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     case explain(String)
   }
 
-  /// 遥控器播放键：确定能播就播；只按季号集号找到的打开面板；不能播时说明原因。
+  /// 遥控器播放键和按下卡片用相同的准入判断，不能播时说明原因。
   var playPauseAction: PlayPauseAction? {
-    if isPlayable { return .play }
+    if canPlayFromCard { return .play }
     if uncertainMatch != nil { return .openPanel }
     return notPlayableMessage.map(PlayPauseAction.explain)
   }
@@ -292,10 +294,10 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   }
 
   /// 长按菜单：只列现在能做的，最后是详情。菜单里的操作单集面板里都有。
-  /// 只按季号集号找到的集不放「播放」、有认不出是哪一集的文件时不放「试看」：要先看面板里的说明，从「详情」进去。
+  /// 需要先看说明的集不放「播放」；有认不出是哪一集的文件时不放「试看」。
   var menuActions: [MenuAction] {
     var actions: [MenuAction] = []
-    if isPlayable {
+    if canPlayFromCard {
       actions.append(.play)
     } else if trial.isInProgress, let id = cancellableSubscriptionID {
       actions.append(.cancelTrial(subscriptionID: id))

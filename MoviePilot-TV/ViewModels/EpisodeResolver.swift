@@ -154,10 +154,11 @@ final class EpisodeResolver {
       do {
         let read = try await self.serverPool.withConnection(to: server) { connection -> SeriesSnapshot? in
           var series = try await self.readSeries(
-            context, on: connection, policy: catalog.itemIDPolicy(on: server.name, origin: context.origin))
+            context, on: connection, policy: catalog.itemIDPolicy(on: server.name, for: context))
           guard !series.copies.isEmpty else { return nil }
           series.episodes = try await progressRead.includingParts(
-            series.episodes, on: connection, workTMDBID: context.tmdbID, forceRefresh: forceRefresh)
+            series.episodes, on: connection, workTMDBID: context.tmdbID, forceRefresh: forceRefresh,
+            checkingContinuation: true)
           let progress = Self.seriesProgress(server: server, episodes: series.episodes, connection: connection)
           return SeriesSnapshot(server: server, series: series, progress: progress)
         }
@@ -314,7 +315,7 @@ final class EpisodeResolver {
         let server = targets[position]
         group.addTask {
           let lookup = try await self.episodeLookup(
-            context, on: server, policy: catalog.itemIDPolicy(on: server.name, origin: context.origin), refresh: round, reads: reads)
+            context, on: server, policy: catalog.itemIDPolicy(on: server.name, for: context), refresh: round, reads: reads)
           return (position, lookup)
         }
       }
@@ -328,7 +329,8 @@ final class EpisodeResolver {
 
   /// 试看的这一集整理好了：叫媒体服务器马上入库，不等它自己发现新文件。按位置刷新时照 MoviePilot 的媒体库刷新：
   /// 已有这部剧的服务器只刷新这部剧；哪台都还没有时，刷新整理后的文件所在的媒体库（见 `MediaLibraryScan`）；
-  /// 也对不上（比如 Docker 里两边挂载的路径不同）时，每台都刷新整个库。`.everything` 是试看服务的兜底，直接每台刷新整个库。
+  /// 也对不上（比如 Docker 里两边挂载的路径不同）时，和试看的 `.everything` 兜底一样刷新可管理的库。
+  /// 所属服务器不能管理时，只刷新其他库上核实过的副本。
   /// 只等服务器受理，不等扫描完成；哪台连不上或报错只记日志，不影响别的服务器。
   func requestLibraryScan(context: EpisodePlaybackContext, scope: LibraryScanRequest) async {
     let plan: [Scan]
@@ -367,18 +369,23 @@ final class EpisodeResolver {
     func wholeLibraries(_ servers: [PlaybackServer]) throws -> [Scan] {
       try servers.map { try serverPool.libraryRefresh(.all, on: $0) }
     }
-    guard case .located(let file) = scope else { return try wholeLibraries(targets) }
+    // 先确认管理能力，再查副本。不能管理或已经替换的所属服务器不能触发其他库的整库扫描。
+    let owner = context.libraryItem?.server
     var reached: [PlaybackServer] = []
     var series: [Scan] = []
     for server in targets {
       do {
-        series += try await serverPool.withConnection(to: server) { connection in
+        let scans = try await serverPool.withConnection(to: server) { connection -> [Scan]? in
+          guard Self.libraryManager(connection) != nil else { return nil }
+          guard case .located = scope else { return [] }
           let copies = try await self.seriesCopies(
-            context, on: connection, policy: catalog.itemIDPolicy(on: server.name, origin: context.origin)).items
+            context, on: connection, policy: catalog.itemIDPolicy(on: server.name, for: context)).items
           return try copies.map {
             try self.serverPool.libraryRefresh(.series(id: $0.id), on: server, selectedBy: connection)
           }
         }
+        guard let scans else { continue }
+        series += scans
         reached.append(server)
       } catch {
         try PlaybackServerPool.rethrowIfInterrupted(error)
@@ -386,6 +393,9 @@ final class EpisodeResolver {
       }
     }
     if !series.isEmpty { return series }
+    if let owner, !reached.contains(where: { $0.name == owner })
+      || catalog.itemIDPolicy(on: owner, for: context) == .externalOnly { return [] }
+    guard case .located(let file) = scope else { return try wholeLibraries(reached) }
     var libraries: [Scan] = []
     for server in reached {
       do {
@@ -503,7 +513,7 @@ final class EpisodeResolver {
   ) async throws -> ServerEpisodeIndex {
     let key = [
       connection.cacheIdentity.uuidString, context.seriesLookupKey,
-      policy.rawValue, "evidence\(version)",
+      policy.rawValue, context.episodeGroup == nil ? "default" : "group", "evidence\(version)",
     ].joined(separator: "|")
     return try await episodeIndexes.value(for: key, forceRefresh: refresh != nil, validate: scope.check) {
       [weak self] in
@@ -535,8 +545,10 @@ final class EpisodeResolver {
           try await MoviePilotReads.seasons(of: context, episodeGroup: episodeGroup, apiService: $0)
         }.compactMap(\.season_number)
       },
+      permitsNumberPlayback: context.episodeGroup == nil && !connection.capabilities.contains(.reliableEpisodeIdentity),
       transferRecords: { [weak self] files in
         guard let self else { throw CancellationError() }
+        guard self.scope.apiService?.accessPolicy.canViewHistory == true else { return [] }
         let fileKeys = Set(files.map { "\(Self.profileKey(connection))|\($0)" })
         return try await self.seriesTransferRecords(context, files: fileKeys, round: refresh)
       },
@@ -549,7 +561,7 @@ final class EpisodeResolver {
   // MARK: 单集对应的补查
 
   private static func profileKey(_ connection: any MediaServerConnection) -> String {
-    [connection.serverName, connection.reportingServer.absoluteString, connection.userID].joined(separator: "|")
+    [connection.serverName, connection.reportingIdentity.server.absoluteString, connection.userID].joined(separator: "|")
   }
 
   /// 读过的媒体库配置和它还新不新（过了 `PlaybackServerPool.connectionTTL` 要重读）；没读过时为 nil。过期的照常用到重读成功为止，
@@ -568,6 +580,8 @@ final class EpisodeResolver {
     episodes: [ServerMediaItem], local: ServerEpisodeIndex, tmdbID: Int, on connection: any MediaServerConnection
   ) async -> EpisodeEvidence {
     // 按连接身份分：服务器改了地址、换了用户或两台同名时，不沿用另一个连接的核对状态。
+    guard Self.libraryManager(connection) != nil, scope.apiService?.canRequestSuperUserEndpoints == true
+    else { return EpisodeEvidence() }
     let roundKey = "\(Self.profileKey(connection))|\(tmdbID)"
     var evidence = EpisodeEvidence()
     var needsRound = false
@@ -732,6 +746,7 @@ final class EpisodeResolver {
     else { return true }
     let access: TmdbAccess
     do {
+      guard scope.apiService?.canRequestSuperUserEndpoints == true else { return true }
       access = try await scope.withAPI { try await $0.fetchTmdbAccess() }
       tmdbLocale = access.locale
     } catch {
@@ -868,7 +883,7 @@ final class EpisodeResolver {
     _ context: EpisodePlaybackContext, on connection: any MediaServerConnection, forceRefresh: Bool = false
   ) async throws -> SessionIndex {
     try await serverPool.withCatalog { catalog in
-      let policy = catalog.itemIDPolicy(on: connection.serverName, origin: context.origin)
+      let policy = catalog.itemIDPolicy(on: connection.serverName, for: context)
       let index = try await self.episodeIndex(
         context, on: connection, policy: policy, refresh: forceRefresh ? RefreshRound() : nil)
       return SessionIndex(index: index, policy: policy)
@@ -977,21 +992,15 @@ final class EpisodeResolver {
     /// （`numberMatches`）再试日期对不上的（`uncertain`），说明过编号冲突（`identityConflicts`）才试编号指向别的剧的。
     enum Pass { case cached, refreshed, credible, uncertain, conflicting }
     for pass in [Pass.cached, .refreshed, .credible, .uncertain, .conflicting] {
-      let required: EpisodeMatchAcceptance? =
-        switch pass {
-        case .cached, .refreshed: nil
-        case .credible: .consistentNumberMatches
-        case .uncertain: .numberMatches
-        case .conflicting: .identityConflicts
-        }
-      let servers: [PlaybackServer] =
-        switch pass {
-        case .cached: candidates
-        case .refreshed: outdated
-        case .credible, .uncertain, .conflicting:
-          acceptance >= required!
-            ? candidates.filter { server in uncertain.contains { $0.name == server.name } } : []
-        }
+      let servers: [PlaybackServer]
+      switch pass {
+      case .cached: servers = candidates
+      case .refreshed: servers = outdated
+      case .credible, .uncertain, .conflicting:
+        if pass == .uncertain && acceptance < .numberMatches { continue }
+        if pass == .conflicting && acceptance < .identityConflicts { continue }
+        servers = candidates.filter { server in uncertain.contains { $0.name == server.name } }
+      }
       for server in servers {
         do {
           let (index, attempt) = try await serverPool.withPreparationConnection(
@@ -1003,7 +1012,7 @@ final class EpisodeResolver {
               let refresh = pass == .refreshed || reread
               if refresh { refreshedServers.insert(server.name) }
               let index = try await self.episodeIndex(
-                queued.context, on: connection, policy: catalog.itemIDPolicy(on: server.name, origin: queued.context.origin),
+                queued.context, on: connection, policy: catalog.itemIDPolicy(on: server.name, for: queued.context),
                 refresh: refresh ? refreshRound : nil)
               let uncertainFiles = index.uncertainEpisodes(tmdbEpisodeID: tmdbEpisodeID)
               // 重建后的索引里，这份文件可能已按新编号确定，或者换成了另一档：确定的先试，冲突的仍按许可。
@@ -1042,7 +1051,7 @@ final class EpisodeResolver {
               }
               // 「继续播放」不问就播的只按季号集号对上的文件，起播前重新读到的条目也要没有反证（日期可能刚补上），
               // 按建索引时核对这个文件用的日期比。
-              let rechecksDate: [String: String?] = acceptance == .consistentNumberMatches
+              let rechecksDate: [String: String?] = acceptance <= .consistentNumberMatches
                 ? Dictionary(uncertainFiles.map { ($0.item.id, $0.match.referenceAirDate) }, uniquingKeysWith: { first, _ in first })
                 : [:]
               let attempt = try await self.prepareFirstPlayable(
@@ -1062,9 +1071,11 @@ final class EpisodeResolver {
           if firstError == nil { firstError = attempt.error }
           if missingIdentity == nil { missingIdentity = attempt.missingIdentity }
           guard pass == .cached || pass == .refreshed else { continue }
-          let hasUncertain = !index.uncertainEpisodes(tmdbEpisodeID: tmdbEpisodeID).isEmpty
-          if hasUncertain, !uncertain.contains(where: { $0.name == server.name }) { uncertain.append(server) }
-          let isMissing = index.confirmedEpisodes(tmdbEpisodeID: tmdbEpisodeID).isEmpty && !hasUncertain
+          let matches = index.uncertainEpisodes(tmdbEpisodeID: tmdbEpisodeID)
+          // 面板明确允许的冲突文件留到最后一轮，不能用前两轮排除冲突的规则筛掉整台服务器。
+          let canTry = matches.contains { acceptance == .identityConflicts || Self.accepts($0.match, acceptance) }
+          if canTry, !uncertain.contains(where: { $0.name == server.name }) { uncertain.append(server) }
+          let isMissing = index.confirmedEpisodes(tmdbEpisodeID: tmdbEpisodeID).isEmpty && matches.isEmpty
           if pass == .cached, index.hasSeries, isMissing || attempt.foundStale || index.incompleteReason != nil {
             outdated.append(server)
           }
@@ -1134,7 +1145,7 @@ final class EpisodeResolver {
   static func accepts(_ match: UncertainEpisodeMatch, _ acceptance: EpisodeMatchAcceptance) -> Bool {
     guard !match.identityConflict else { return false }
     if acceptance >= .numberMatches { return true }
-    return acceptance >= .consistentNumberMatches && match.hasNoContraryEvidence
+    return match.acceptsCardPlayback || (acceptance >= .consistentNumberMatches && match.hasNoContraryEvidence)
   }
 
   /// 把要先试的文件（`QueuedEpisode.preferredFile`）排到最前，其余保持原顺序。不在这台服务器上、不在 `files` 里时原样返回。
@@ -1396,7 +1407,7 @@ final class EpisodeResolver {
     try await serverPool.withCatalog { catalog in
       // 播放中的连接始终是当前服务器。重算时只有核对规则不变才能复用播完时的索引。
       let currentLookup: ServerEpisodeLookup
-      let policy = catalog.itemIDPolicy(on: current.serverName, origin: context.origin)
+      let policy = catalog.itemIDPolicy(on: current.serverName, for: context)
       if let currentIndex, currentIndex.policy == policy {
         currentLookup = .loaded(currentIndex.index)
       } else {
