@@ -23188,6 +23188,57 @@ extension PlaybackCoordinatorTests {
     assertNoAdministrativePlaybackRequests()
   }
 
+  func testAdminHomeReloadsCatalogWhenCrossingMoviePilotVersionBoundary() async throws {
+    let (coordinator, api, _) = mpPlayback(
+      servers: [
+        Self.mpLibrary,
+        #"{"name":"no-key","type":"emby","enabled":true,"config":{"host":"lan.playback-tests.local"}}"#,
+      ],
+      admin: true, version: "v3.3.1")
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/mediaserver/latest"] = "[]"
+      $0.browse["mp|playing"] = "[]"
+      $0.browse["no-key|playing"] = "[]"
+    }
+    func count(_ endpoint: String) -> Int {
+      PlaybackURLProtocol.stub.requests().filter { $0.url.lastPathComponent == endpoint }.count
+    }
+    let host = UIHostingController(rootView: HomeView(apiService: api, isSelected: true)
+      .environmentObject(api)
+      .environmentObject(MediaActionHandler(apiService: api))
+      .environmentObject(NotificationManager(manager: api.fixtureManager)))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    try await waitUntil { count("MediaServers") == 1 && count("latest") == 2 && count("playing") == 2 }
+    XCTAssertNil(coordinator.serverPoolForTesting.currentServer(named: "mp"))
+    XCTAssertNil(coordinator.serverPoolForTesting.currentServer(named: "no-key"))
+
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.2")
+    try await waitUntil { count("MediaServers") == 2 && count("latest") == 4 && count("playing") == 4 }
+    XCTAssertNotNil(coordinator.serverPoolForTesting.currentServer(named: "mp"))
+    XCTAssertNotNil(coordinator.serverPoolForTesting.currentServer(named: "no-key"))
+
+    // 同在支持区间内的小版本变化不重复拉取目录和两行。
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.7")
+    try await waitUntilStubRequestsSettle()
+    XCTAssertEqual(count("MediaServers"), 2)
+    XCTAssertEqual(count("latest"), 4)
+    XCTAssertEqual(count("playing"), 4)
+
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.1")
+    try await waitUntil { count("MediaServers") == 3 && count("latest") == 6 && count("playing") == 6 }
+    XCTAssertNil(coordinator.serverPoolForTesting.currentServer(named: "mp"))
+    XCTAssertNil(coordinator.serverPoolForTesting.currentServer(named: "no-key"))
+  }
+
   func testNonAdminEmbyFailureAndInterruptionCannotOfferOrOpenLibraryApp() async throws {
     let (coordinator, api, _) = mpPlayback(servers: [#"{"name":"mp","type":"emby"}"#], admin: false)
     let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
@@ -23250,6 +23301,40 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(coordinator.session?.item.id, "42")
     XCTAssertEqual(streams.selected, ["mp|42|v42"])
     XCTAssertEqual(mpReads.map(mpQuery), [["server": "mp", "itemid": "42"]], "起播复用刚查过的详情")
+    assertNoAdministrativePlaybackRequests()
+  }
+
+  func testMPLatestWithExplorePlaysUnrecognizedSeriesOnlyAfterSelection() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, streams) = mpPlayback(admin: false, canExplore: true)
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/mediaserver/latest"] =
+        #"[{"id":"s1","title":"自制剧","type":"电视剧","item_type":"Series","server_type":"jellyfin"}]"#
+      $0.mediaDetails["/api/v1/media/search"] = "[]"
+      $0.mediaDetails["/api/v1/media/recognize"] = #"{"media_info":null}"#
+      $0.browse["mp|detail|s1"] = #"{"item_id":"s1","item_type":"Series","title":"自制剧"}"#
+      $0.browse["mp|seasons|s1"] = "[\(Self.mpSeason)]"
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(Self.mpEpisode)]"
+      $0.browse["mp|detail|e1"] = String(Self.mpEpisode.dropLast()) + #","media_sources":[{"id":"source1"}]}"#
+    }
+    let home = HomeViewModel(apiService: api)
+    await home.refreshData(includeContinueWatching: false)
+    let card = try XCTUnwrap(home.latestMedia.first)
+    try await waitUntilStubRequestsSettle()
+    XCTAssertTrue(mpReads.isEmpty, "列表加载不预读整剧详情")
+    let handler = MediaActionHandler(apiService: api)
+    let destination = await home.cardDestination(for: card, server: "mp", using: handler, source: nil)
+    guard case .play(let target) = destination else { return XCTFail("已核对的整剧识别无结果时应从原卡起播") }
+    XCTAssertEqual(target, .serverItem(
+      serverName: "mp", itemID: "s1", destination: try XCTUnwrap(home.mediaServerDestination(named: "mp")), fileOnly: false))
+    XCTAssertFalse(handler.showTMDBNotFoundAlert)
+    XCTAssertTrue(streams.selected.isEmpty)
+    await run(coordinator, target)
+    defer { coordinator.endCurrentSession() }
+    XCTAssertEqual(coordinator.session?.item.id, "e1")
+    XCTAssertEqual(streams.selected, ["mp|e1|source1"])
+    XCTAssertEqual(mpReads.map(\.url.lastPathComponent), ["detail", "seasons", "season-episodes", "detail"], "起播复用刚查过的整剧详情")
+    XCTAssertEqual(mpReads.map { mpQuery($0)["itemid"] }, ["s1", "s1", "s1", "e1"])
     assertNoAdministrativePlaybackRequests()
   }
 

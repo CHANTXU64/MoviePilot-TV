@@ -167,8 +167,24 @@ nonisolated struct InAppPlaybackAvailability {
     BackendVersionGate.isAvailableForReading(since: minimumVersion, version: backendVersion)
   }
 
+  /// 首页两行加载与目录可用的门槛：可读两行、本角色支持播放、支持经 MoviePilot 播放。
+  /// 跨越门槛时重新拉取目录，未跨门槛的小版本变化不重复刷新。
+  struct HomeMediaRowScope: Equatable {
+    let canReadMediaRows: Bool
+    let isSupported: Bool
+    let supportsMoviePilotPlayback: Bool
+  }
+
   /// 管理员在旧版也能浏览和跳转媒体库。浏览不受本机播放开关影响。
   var canReadMediaRows: Bool { canRequestSuperUserEndpoints || isSupported }
+
+  var homeMediaRowScope: HomeMediaRowScope {
+    HomeMediaRowScope(
+      canReadMediaRows: canReadMediaRows,
+      isSupported: isSupported,
+      supportsMoviePilotPlayback: BackendVersionGate.isAvailableForReading(
+        since: Self.moviePilotMinimumVersion, version: backendVersion))
+  }
 
   func isEnabled(userEnabled: Bool = PlaybackPreferences.isInAppPlaybackEnabled) -> Bool {
     userEnabled && isSupported

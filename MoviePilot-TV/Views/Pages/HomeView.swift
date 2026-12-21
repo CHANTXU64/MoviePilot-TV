@@ -93,8 +93,8 @@ struct HomeView: View {
         }
       }
       .pageLoadingOverlay(viewModel.showsLoadingPlaceholder)
-      .task(id: isSelected ? viewModel.canReadMediaRows : nil) {
-        // 成为当前 Tab 时加载：首屏完整加载，再次进入重刷一次（「继续观看」不跟轮询，见 `loadData`）。
+      .task(id: isSelected ? viewModel.mediaRowScope : nil) {
+        // 成为当前 Tab 或跨越播放版本门槛时加载：首屏完整加载，再次进入重刷一次（「继续观看」不跟轮询，见 `loadData`）。
         // 切走时任务取消，轮询不再在后台空转。
         guard isSelected else { return }
         await viewModel.loadData()

@@ -39,6 +39,27 @@ final class EpisodePlaybackModelTests: XCTestCase {
         }
       }
     }
+    XCTAssertNotEqual(
+      playback(BackendVersion("v3.2.5")).homeMediaRowScope,
+      playback(BackendVersion("v3.2.6")).homeMediaRowScope)
+    XCTAssertEqual(
+      playback(BackendVersion("v3.2.6")).homeMediaRowScope,
+      playback(BackendVersion("v3.3.1")).homeMediaRowScope)
+    XCTAssertNotEqual(
+      playback(BackendVersion("v3.3.1")).homeMediaRowScope,
+      playback(BackendVersion("v3.3.2")).homeMediaRowScope)
+    XCTAssertEqual(
+      playback(BackendVersion("v3.3.2")).homeMediaRowScope,
+      playback(BackendVersion("v3.3.7")).homeMediaRowScope)
+    XCTAssertEqual(
+      playback(BackendVersion("v3.2.5"), admin: false).homeMediaRowScope,
+      playback(BackendVersion("v3.3.1"), admin: false).homeMediaRowScope)
+    XCTAssertNotEqual(
+      playback(BackendVersion("v3.3.1"), admin: false).homeMediaRowScope,
+      playback(BackendVersion("v3.3.2"), admin: false).homeMediaRowScope)
+    XCTAssertEqual(
+      playback(BackendVersion("v3.3.2"), admin: false).homeMediaRowScope,
+      playback(BackendVersion("v3.3.7"), admin: false).homeMediaRowScope)
   }
 
   func testPlaybackVersionRequirementDistinguishesOldUnrecognizedAndMissingVersions() {

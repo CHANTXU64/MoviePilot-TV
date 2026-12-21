@@ -68,6 +68,7 @@ class HomeViewModel: ObservableObject {
     isLoading && continueWatchingServers.isEmpty && latestMediaServers.isEmpty
   }
   var canReadMediaRows: Bool { apiService.playbackAvailability.canReadMediaRows }
+  var mediaRowScope: InAppPlaybackAvailability.HomeMediaRowScope { apiService.playbackAvailability.homeMediaRowScope }
   /// 当前目录中能在应用内播放的媒体服务器名称。
   var inAppPlayableServers: Set<String> { mediaCatalog?.playableNames ?? [] }
   /// 能在应用内播放的服务器上，「最近添加」各条目按下做什么（有没有 TMDB 编号），键见 `itemKey`。每次读列表时一起重读。
@@ -106,7 +107,7 @@ class HomeViewModel: ObservableObject {
     self.displayedLatestMediaServer = service.accountData.string(for: .homeLatestMediaServer) ?? ""
     self.displayedContinueWatchingServer = service.accountData.string(for: .homeContinueWatchingServer) ?? ""
 
-    // 冷启动读到可用版本时让首页补读两行。降级时即使页面不可见也要撤销在途刷新和旧卡片。
+    // 跨越可用版本或播放能力门槛时让首页刷新目录。普通账号降级时即使页面不可见也要撤销在途刷新和旧卡片。
     service.backendVersionChanges
       .prepend(service.backendVersion)
       .map(\.readable)
