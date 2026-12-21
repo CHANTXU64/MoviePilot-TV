@@ -349,7 +349,7 @@ final class EpisodeResolver {
       guard self.scope.canContinue else { return }
       do {
         guard try await scan.perform() else {
-          Logger.warning("[Playback] “\(scan.serverName)”不支持叫它入库，跳过")
+          Logger.info("[Playback] “\(scan.serverName)”不支持叫它入库，跳过")
           continue
         }
         Logger.info("[Playback] 已叫“\(scan.serverName)”入库（\(Self.describe(scan.request))）")
@@ -401,7 +401,7 @@ final class EpisodeResolver {
       do {
         let scan = try await serverPool.withConnection(to: server) { connection -> Scan? in
           guard let library = Self.libraryManager(connection) else {
-            Logger.warning("[Playback] “\(server.name)”不支持读取媒体库，跳过按媒体库刷新")
+            Logger.info("[Playback] “\(server.name)”不支持读取媒体库，跳过按媒体库刷新")
             return nil
           }
           let folders = try await library.libraryFolders()
@@ -736,7 +736,7 @@ final class EpisodeResolver {
         profiles = stored.profiles
       }
     } else {
-      Logger.warning("[Playback] “\(connection.serverName)”不支持读取媒体库配置，不用单集外部编号和标题核实")
+      Logger.info("[Playback] “\(connection.serverName)”不支持读取媒体库配置，不用单集外部编号和标题核实")
       guard let stored else { return false }
       profiles = stored.profiles
     }

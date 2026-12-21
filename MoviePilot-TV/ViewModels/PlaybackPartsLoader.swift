@@ -225,7 +225,7 @@ extension PlaybackVersion {
       !item.hasMultipleParts || source.itemID == item.id,
       PlaybackVersionPolicy.itemRuntimeUse(
         duration, selected: source.runtimeSeconds,
-        in: sources.map { ($0.runtimeSeconds, $0.versionHint, $0.isDirectlyPlayable) }) == .item
+        in: sources.map { ($0.runtimeSeconds, $0.versionHint, $0.unsupportedReason) }) == .item
     else { return nil }
     return duration
   }

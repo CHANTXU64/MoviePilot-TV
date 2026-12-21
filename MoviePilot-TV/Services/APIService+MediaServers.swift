@@ -73,13 +73,13 @@ extension APIService {
     }
   }
 
-  /// 缺项或重名时没有新结论。唯一命中的记录内容无法解码时，明确隔离该用户的观看记录。
-  func fetchEmbyBinding(server: String) async throws -> EmbyAccountBinding? {
+  /// 保留所有同服记录。连接确认服务器身份后才能判断重名时有没有可沿用的个人绑定。
+  func fetchEmbyBindings(server: String) async throws -> [EmbyAccountBinding] {
     let data = try await bearerRequest(
       endpoint: "/mediaserver/account-bindings", timeoutInterval: MediaServerHTTP.quickTimeout)
     let entries = try await decodeOrUnwrap([LossyDecodable<MediaServerBindingEntry>].self, from: data)
-    let matches = entries.compactMap(\.value).filter { $0.server == server && $0.serverType == "emby" }
-    return matches.count == 1 ? matches.first?.binding : nil
+    return try LossyDecodable.validValues(entries)
+      .filter { $0.server == server && $0.serverType == "emby" }.map(\.binding)
   }
 
   /// 获取媒体服务器最新入库

@@ -39,8 +39,10 @@ enum PlaybackPreparation {
     }
     let type = requested.kind == .movie ? "电影" : "电视剧"
     let known = media?.type == type ? MediaIdentifier.validNumericIdentifier(media?.tmdb_id) : nil
-    let seriesID = requested.kind == .series ? requested.externalIDs["tmdb"].flatMap(Int.init) : nil
-    let knownWork = known ?? MediaIdentifier.validNumericIdentifier(seriesID)
+    // 只预热文件时，电影编号来自已核对的文件详情，独立于后续的展示查询。单集编号不代表所属剧。
+    let fileMovie = requested.kind == .movie && target.prewarmsItemOnly(on: connection)
+    let workID = requested.kind == .series || fileMovie ? requested.externalIDs["tmdb"].flatMap(Int.init) : nil
+    let knownWork = known ?? MediaIdentifier.validNumericIdentifier(workID)
     let item = try await scope.run {
       try await playableItem(requested, on: connection, read: read, workTMDBID: knownWork)
     }
@@ -72,13 +74,13 @@ enum PlaybackPreparation {
     let file = ServerFileRef(server: connection.serverName, itemID: item.id)
     let isEpisodeEntry = item.kind == .episode && target.isServerEpisode && target.serverFile == file
 
-    if target.defersFileContext(on: connection) {
-      let state = prewarm.state.map { prewarm.serverIdentity == server.identity ? $0 : .cold }
-      return Details(prewarm: state)
-    }
+    // 只预热文件时，单集在起播后补队列，电影仍用剩余时间查作品资料。
+    let itemOnly = target.prewarmsItemOnly(on: connection)
+    let state = prewarm.state.map { itemOnly && prewarm.serverIdentity == server.identity ? $0 : .cold }
+    if itemOnly, item.kind == .episode { return Details(prewarm: state) }
 
     // 每轮目录和连接重试都重新核对。换身份后不再等旧请求，用剩余时间查新条目。
-    if prewarm.serverIdentity == server.identity {
+    if !itemOnly, prewarm.serverIdentity == server.identity {
       let value = await prewarm.value()
       guard scope.canContinue else { return Details() }
       switch value {
@@ -107,7 +109,7 @@ enum PlaybackPreparation {
     let resolved = await PlaybackMetadataLookup.metadata(
       for: item, media: media, on: connection, scope: scope,
       deadline: prewarm.deadline, includingQueue: isEpisodeEntry)
-    return Details(resolution: resolved, prewarm: prewarm.state == nil ? nil : .cold)
+    return Details(resolution: resolved, prewarm: state)
   }
 
   /// 沿用已核对的文件和剧集上下文，替代版本仍由连接按自动选版顺序选择。

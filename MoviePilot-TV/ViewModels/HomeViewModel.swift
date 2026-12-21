@@ -558,23 +558,27 @@ class HomeViewModel: ObservableObject {
     Self.serverItemID(item, serverType: mediaCatalog?.server(named: server)?.type)
   }
 
-  private static func serverItemID(_ item: MediaServerPlayItem, serverType: String?) -> String? {
-    if let serverType, let reported = item.serverType, serverType.lowercased() != reported.rawValue { return nil }
-    return item.playbackItemID
+  private static func serverItemID(
+    _ item: MediaServerPlayItem, serverType: String?, playbackVersion: BackendVersion? = nil
+  ) -> String? {
+    let configured = serverType.map { MediaServerType(rawValue: $0.lowercased()) }
+    if let configured, let reported = item.serverType, configured != reported { return nil }
+    let type = item.serverType ?? configured
+    if let playbackVersion, let type, type != .emby,
+      !playbackVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) { return nil }
+    return item.playbackItemID(for: type)
   }
 
   static func inAppPlaybackItemID(
     _ item: MediaServerPlayItem, server: String, playableServers: Set<String>, serverType: String? = nil,
     canRequestSuperUserEndpoints: Bool, backendVersion: BackendVersion
   ) -> String? {
-    if let type = item.serverType, type != .emby,
-      !backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) { return nil }
     guard playableServers.contains(server), item.playbackKind != nil, item.playbackKind != .season,
       InAppPlaybackAvailability.offers(
         mediaType: item.type, canRequestSuperUserEndpoints: canRequestSuperUserEndpoints,
         backendVersion: backendVersion)
     else { return nil }
-    return serverItemID(item, serverType: serverType)
+    return serverItemID(item, serverType: serverType, playbackVersion: backendVersion)
   }
 
   /// 按下「最近添加」卡片是跳到媒体服务器 App（卡片左下角有跳转图标），还是打开详情页。卡片不直接播放：

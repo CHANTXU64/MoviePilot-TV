@@ -56,6 +56,70 @@ nonisolated enum PlaybackVersionPolicy {
     case sdr, hdr, hdr10, hdr10Plus, hlg, dolbyVision
   }
 
+  /// 版本备注与容器、文件名分开处理。Emby 自动拼出的刮削编号和格式后缀不当作备注。
+  private static func versionLabel(name: String?, container: String?) -> String? {
+    let isISO = container?.lowercased() == "iso"
+    let raw = trimmedNonEmpty([name])
+    let parts = raw?.components(separatedBy: " - ") ?? []
+    let lastPart = trimmedNonEmpty([parts.last])
+    let isBluRayFolder = container?.lowercased() == "bluray"
+    // Emby 会给光盘源末尾拼 `/ISO`、`/Bluray`，先剥离格式标记，再判断剩余部分是否为可读版本名。
+    let stripped: String? = lastPart.flatMap { value in
+      if isISO {
+        let cleaned = value.replacingOccurrences(of: #"(?i)/iso$"#, with: "", options: .regularExpression)
+        let trimmed = trimmedNonEmpty([cleaned])
+        return trimmed?.lowercased() == "iso" ? nil : trimmed
+      }
+      if isBluRayFolder {
+        let cleaned = value.replacingOccurrences(of: #"(?i)/bluray$"#, with: "", options: .regularExpression)
+        let trimmed = trimmedNonEmpty([cleaned])
+        return trimmed?.lowercased() == "bluray" ? nil : trimmed
+      }
+      return value
+    }
+    let isGeneratedID = stripped?.range(
+      of: #"(?i)^(?:(?:tmdb|tvdb)id-\d+|imdbid-(?:tt)?\d+|\d+)$"#, options: .regularExpression) != nil
+    let label = isGeneratedID ? nil : stripped
+    // 单段里带「(年份)」通常是 Emby 未裁掉的完整片名（如「电影 (2025)/ISO」），不当作版本备注。
+    let isFullTitle = parts.count == 1 && label?.range(of: #"\(\d{4}\)$"#, options: .regularExpression) != nil
+    return isFullTitle && (isISO || isBluRayFolder) ? nil : label
+  }
+
+  static func versionName(
+    name: String?, container: String?, width: Int?, range: DynamicRange?
+  ) -> (name: String?, label: String?) {
+    let label = versionLabel(name: name, container: container)
+    if container?.lowercased() == "iso" { return (label.map { "\($0) · 原盘 ISO" } ?? "原盘 ISO", label) }
+    let isBluRayFolder = container?.lowercased() == "bluray"
+    if let label { return (isBluRayFolder ? "\(label) · 蓝光" : label, label) }
+
+    let resolution = Resolution(width: width)?.menuLabel
+    let hdr: String? = switch range {
+    case .dolbyVision: "杜比视界"
+    case .sdr, nil: nil
+    default: "HDR"
+    }
+    let format = isBluRayFolder ? "蓝光" : container.map { fileExtension(for: $0).uppercased() }
+    return ([resolution, hdr, format].compactMap { $0 }.joined(separator: " ").nilIfBlank, nil)
+  }
+
+  static func fileExtension(for container: String) -> String {
+    // Emby 可能返回 ffprobe 的格式名，例如 `mov,mp4,m4a,3gp,3g2,mj2`、`matroska,webm`。
+    let containerNames = container
+      .lowercased()
+      .split(separator: ",")
+      .map { $0.trimmingCharacters(in: .whitespaces) }
+      .filter { !$0.isEmpty }
+    if containerNames.contains(where: { $0 == "matroska" || $0 == "mkv" }) { return "mkv" }
+    if containerNames.contains("mp4") { return "mp4" }
+    let candidate = containerNames.first ?? ""
+    let allowed = CharacterSet.alphanumerics
+    guard !candidate.isEmpty, candidate.unicodeScalars.allSatisfy(allowed.contains) else {
+      return "mkv"
+    }
+    return candidate
+  }
+
   /// 跨集只保留可比较的特征。菜单补出的容器、分辨率和原盘提示不参与标签匹配。
   struct SeriesPreference: Equatable, Codable, Sendable {
     let label: String?
@@ -129,7 +193,7 @@ nonisolated enum PlaybackVersionPolicy {
     case regular
     /// 仅标注片长。保留顺序、选轨记忆和进度。
     case short
-    /// 有明确的附加内容标记，且存在时长足够的其他可播版本。
+    /// 有明确的附加内容标记，且存在时长足够的其他正片版本。
     case extra
   }
 
@@ -146,10 +210,25 @@ nonisolated enum PlaybackVersionPolicy {
     }
   }
 
+  typealias Runtime = (seconds: Double?, hint: Hint, unsupported: PlaybackUnsupported?)
+
+  /// 重号只影响取流定位，正片依然能证明短花絮不是正片。编号缺失或格式不支持的版本不作参照。
+  private static func indexedRoles(_ versions: [Runtime]) -> [(index: Int, role: Role)] {
+    let indices = versions.indices.filter {
+      let reason = versions[$0].unsupported
+      return reason == nil || reason == .ambiguousSource
+    }
+    let roles = roles(indices.map { (versions[$0].seconds, versions[$0].hint) })
+    return Array(zip(indices, roles))
+  }
+
+  private static func playableRoles(_ versions: [Runtime]) -> [(index: Int, role: Role)] {
+    indexedRoles(versions).filter { versions[$0.index].unsupported == nil }
+  }
+
   static func playable(_ sources: [ServerMediaSource]) -> [(index: Int, source: ServerMediaSource, role: Role)] {
-    let indices = sources.indices.filter { sources[$0].isDirectlyPlayable }
-    let roles = roles(indices.map { (sources[$0].runtimeSeconds, sources[$0].versionHint) })
-    return zip(indices, roles).map { index, role in (index, sources[index], role) }
+    let roles = playableRoles(sources.map { ($0.runtimeSeconds, $0.versionHint, $0.unsupportedReason) })
+    return roles.map { index, role in (index, sources[index], role) }
   }
 
   /// 按候选在原始响应中的位置选择。服务器可能给两个不同的版本标上同一个编号。
@@ -175,14 +254,13 @@ nonisolated enum PlaybackVersionPolicy {
     let reason: Reason
   }
 
-  /// 先在所有可播版本中判断角色。已试过的正片仍参与片长对比，随后才排除。
+  /// 先判断角色。已试过的正片仍参与片长对比，随后才排除。
   static func choose(
     from sources: [Candidate], preference: Preference = .automatic, excluding: Set<String> = []
   ) -> Result<Choice, PlaybackUnsupported> {
-    let playable = sources.indices.filter { sources[$0].unsupported == nil }
-    let roles = roles(playable.map { (sources[$0].seconds, sources[$0].hint) })
+    let playable = playableRoles(sources.map { ($0.seconds, $0.hint, $0.unsupported) })
     typealias Version = (index: Int, source: Candidate, role: Role)
-    let versions: [Version] = zip(playable, roles).map { index, role in (index, sources[index], role) }
+    let versions: [Version] = playable.map { index, role in (index, sources[index], role) }
     func pick(_ version: Version, _ reason: Choice.Reason) -> Result<Choice, PlaybackUnsupported> {
       .success(Choice(index: version.index, role: version.role, reason: reason))
     }
@@ -194,14 +272,20 @@ nonisolated enum PlaybackVersionPolicy {
       }
       return pick(target, preference == .manual(id) ? .manual : .fallback)
     case .automatic, .remembered:
-      guard !playable.isEmpty else { return .failure(sources.first?.unsupported ?? .noSource) }
+      break
     }
 
     let candidates = versions.filter {
       $0.role != .extra && !excluding.contains($0.source.id)
         && (excluding.isEmpty || $0.source.hint != .extra)
     }
-    guard !candidates.isEmpty else { return .failure(.noSource) }
+    guard !candidates.isEmpty else {
+      if excluding.isEmpty, sources.contains(where: { $0.unsupported == .ambiguousSource }) {
+        return .failure(.ambiguousSource)
+      }
+      if versions.isEmpty, let reason = sources.first?.unsupported { return .failure(reason) }
+      return .failure(.noSource)
+    }
     if case .remembered(let id) = preference, let index = UniqueIDs(ids: sources.map(\.id))[id],
       let remembered = candidates.first(where: { $0.index == index }) {
       return pick(remembered, .remembered)
@@ -295,13 +379,6 @@ nonisolated enum PlaybackVersionPolicy {
     }
   }
 
-  /// 即使同片长的普通版本不可播，条目时长也可能来自它。只有可播版本能作为判定花絮的参照。
-  static func isExtraRuntime(_ seconds: Double, in versions: [(seconds: Double?, hint: Hint, playable: Bool)]) -> Bool {
-    guard !versions.contains(where: { $0.seconds == seconds && $0.hint != .extra }) else { return false }
-    let playable = versions.filter(\.playable).map { (seconds: $0.seconds, hint: $0.hint) }
-    return zip(playable, roles(playable)).contains { version, role in version.seconds == seconds && role == .extra }
-  }
-
   /// 条目时长能不能当作所选版本的片长。
   enum ItemRuntimeUse: Equatable {
     /// 照常用条目时长。
@@ -313,18 +390,17 @@ nonisolated enum PlaybackVersionPolicy {
   }
 
   /// 条目时长只对上明确标注的花絮版本时，它不是正片时长：所选版本没有片长时按未知处理，不借用花絮的时长；
-  /// 所选版本有片长、且花絮明确短于正片（见 `isExtraRuntime`）时改用所选版本的片长。条目时长对上普通版本，
+  /// 所选版本有片长、且花絮明确短于正片时改用所选版本的片长。条目时长对上普通版本，
   /// 或哪个版本都对不上（如只有一个没探测片长的 STRM，条目时长来自 TMDB），照常使用。
   /// 两种情况有意不对称：所选版本没有片长时，条目时长只对上花絮就不用它，花絮可不可播都算——借错会把续播点
-  /// 判成看完、从头播，不借只是少一条进度条；所选版本有片长时才按 `isExtraRuntime` 只拿可播版本作参照。
+  /// 判成看完、从头播，不借只是少一条进度条。所选版本有片长时按选版时的同一份规则判定花絮。
   /// 详情页、继续观看（条目解码时）和起播（`PreparedPlayback`）共用这一条。
-  static func itemRuntimeUse(
-    _ seconds: Double, selected: Double?, in versions: [(seconds: Double?, hint: Hint, playable: Bool)]
-  ) -> ItemRuntimeUse {
+  static func itemRuntimeUse(_ seconds: Double, selected: Double?, in versions: [Runtime]) -> ItemRuntimeUse {
     let matching = versions.filter { $0.seconds == seconds }
     guard !matching.isEmpty, matching.allSatisfy({ $0.hint == .extra }) else { return .item }
     guard let selected, selected.isFinite, selected > 0 else { return .unknown }
-    return isExtraRuntime(seconds, in: versions) ? .selected : .item
+    let extra = indexedRoles(versions).contains { index, role in versions[index].seconds == seconds && role == .extra }
+    return extra ? .selected : .item
   }
 
   static func lengthText(seconds: Double) -> String {

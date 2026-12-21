@@ -6,17 +6,17 @@ struct EmbyConnector: MediaServerConnector {
   let previous: EmbyPlaybackAccount?
   let previousServerID: String?
 
-  @MainActor private func fetchBinding(server: String) async throws -> EmbyAccountBinding? {
+  @MainActor private func fetchBindings(server: String) async throws -> [EmbyAccountBinding] {
     guard scope.apiService?.backendVersion.confirmedSupports(EmbyAccountBinding.minimumVersion) == true else {
-      return nil
+      return []
     }
     do {
-      return try await scope.withAPI { try await $0.fetchEmbyBinding(server: server) }
+      return try await scope.withAPI { try await $0.fetchEmbyBindings(server: server) }
     } catch is CancellationError {
       throw CancellationError()
     } catch {
       try scope.check()
-      return nil
+      return []
     }
   }
 
@@ -25,7 +25,7 @@ struct EmbyConnector: MediaServerConnector {
     preferredUserName: String?, session: URLSession, validate: @escaping @MainActor @Sendable () throws -> Void
   ) async throws -> any MediaServerConnection {
     guard let apiKey = config.apiKey else { throw PlaybackError.noPlayableServer }
-    async let binding = fetchBinding(server: server.name)
+    async let bindings = fetchBindings(server: server.name)
     let clients = candidateBaseURLs.map {
       EmbyClient(baseURL: $0, apiKey: apiKey, session: session)
     }
@@ -52,15 +52,22 @@ struct EmbyConnector: MediaServerConnector {
     }
     try validate()
     let users = try await EmbyServerConnection.perform(.listUsers, on: server.name) { try await client.users() }
-    let fetched = try await binding
+    let fetched = try await bindings
     try validate()
     let moved = previousServerID != nil && serverID != nil && serverID != previousServerID
     let prior = moved ? nil : previous
     // 未确认版本或查询暂时失败不代表解绑。明确降级后按旧版本顺序重新选用户。
     let version = scope.apiService?.backendVersion
     let supportsBinding = version?.confirmedSupports(EmbyAccountBinding.minimumVersion) == true
-    let retained = version?.confirmed == nil || supportsBinding
-    let effectiveBinding = (supportsBinding ? fetched : nil) ?? (retained ? prior?.binding : nil)
+    let effectiveBinding: EmbyAccountBinding?
+    if !supportsBinding {
+      effectiveBinding = version?.confirmed == nil ? prior?.binding : nil
+    } else if fetched.count > 1 {
+      // 重名不能授权回退用户。已经确认过的个人绑定仍须通过本轮 Users 核对。
+      effectiveBinding = prior?.binding?.isPersonal == true ? prior?.binding : .unreadable
+    } else {
+      effectiveBinding = fetched.first ?? prior?.binding
+    }
     guard let account = EmbyPlaybackAccount(
       users: users, preferredNames: [preferredUserName, config.username], binding: effectiveBinding, previous: prior)
     else { throw PlaybackError.noServerUser(server: server.name) }
@@ -181,14 +188,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       switch EmbyDirectPlay.select(from: info.mediaSources, preference: preference) {
       case .success(let value): selection = value
       case .failure(let reason):
-        switch preference {
-        case .manual(let id), .fallback(let id):
-          if PlaybackVersionPolicy.UniqueIDs(sources)[id] == nil {
-            throw PlaybackError.server("所选版本已不可用，请重新选择版本")
-          }
-        case .automatic, .remembered: break
-        }
-        throw PlaybackError.unsupported(reason)
+        throw PlaybackVersions.selectionError(reason, for: preference, in: sources)
       }
       return selectedVersion(
         for: item, info: info, sources: sources, selection: selection, preference: preference)

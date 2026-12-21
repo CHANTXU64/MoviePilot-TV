@@ -89,12 +89,12 @@ final class PlaybackSession: Identifiable {
   var onEpisodeContextLoaded: (() -> Void)?
 
   /// 已知文件可直接起播。队列和展示信息只交给发起查询的这一集。
-  func loadEpisodeContext() {
+  func loadEpisodeContext(includingQueue: Bool) {
     episodeContextLoad = Task { [weak self, item, connection, scope] in
       defer { if !Task.isCancelled { self?.episodeContextLoad = nil } }
       guard scope.canContinue, (try? connection.validateForReading()) != nil,
         let result = await PlaybackMetadataLookup.metadata(
-          for: item, media: nil, on: connection, scope: scope, includingQueue: true),
+          for: item, media: nil, on: connection, scope: scope, includingQueue: includingQueue),
         let self, scope.canContinue, !isStopped, (try? connection.validateForReading()) != nil
       else { return }
       prepared.episode = result.episode

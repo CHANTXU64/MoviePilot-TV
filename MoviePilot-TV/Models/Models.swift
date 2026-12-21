@@ -1621,10 +1621,12 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
   }
 
   /// 接口给的服务器条目编号。SwiftUI 的 id 含类型前缀和编码，不可用于媒体服务器请求。
-  var playbackItemID: String? {
+  var playbackItemID: String? { playbackItemID(for: serverType) }
+
+  func playbackItemID(for serverType: MediaServerType?) -> String? {
     let explicit = item_id?.value.nilIfBlank
     switch serverType {
-    case .plex: return MediaServerType.plexRatingKey(explicit ?? raw_id?.value)
+    case .plex: return MediaServerType.plexRatingKey(explicit) ?? MediaServerType.plexRatingKey(raw_id?.value)
     case .jellyfin, .zspace: return explicit ?? raw_id?.value.nilIfBlank
     default: return explicit
     }

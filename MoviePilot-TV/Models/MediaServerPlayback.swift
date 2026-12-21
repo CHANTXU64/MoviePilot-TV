@@ -549,12 +549,15 @@ nonisolated enum PlaybackTitles {
 /// 不能直连原文件的原因。
 nonisolated enum PlaybackUnsupported: Error, Equatable, Sendable {
   case noSource
+  case ambiguousSource
   case unsupportedFormat
 
   var message: String {
     switch self {
     case .noSource:
       return "媒体服务器没有返回可播放的文件"
+    case .ambiguousSource:
+      return "媒体服务器返回了重复的版本编号，无法确定播放文件"
     case .unsupportedFormat:
       return "所选版本的格式不支持播放"
     }
@@ -635,6 +638,12 @@ nonisolated struct ServerStream: Equatable, Sendable {
   let index: Int?
   let type: String?
   let isExternal: Bool
+
+  /// 流序号从 0 开始。负值可表示无默认轨，不能作为实际轨道上报。
+  static func normalizedIndex(_ index: Int?) -> Int? {
+    guard let index, index >= 0 else { return nil }
+    return index
+  }
 }
 
 /// 条目的一个版本（片源）。

@@ -67,8 +67,8 @@ enum PlaybackTarget: Equatable {
     }
   }
 
-  /// 指定服务器文件时才可延后补队列。按集和已复核的续播沿用原判断。
-  func defersFileContext(on connection: any MediaServerConnection) -> Bool {
+  /// 连接决定何时补资料。是否给指定文件附加选集队列由播放入口决定。
+  func prewarmsItemOnly(on connection: any MediaServerConnection) -> Bool {
     serverFile != nil && connection.filePreparation == .itemOnly
   }
 
@@ -1179,8 +1179,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       }
     }
     phase = .playing(session)
-    if prepared.item.kind == .episode, target.defersFileContext(on: prepared.connection) {
-      session.loadEpisodeContext()
+    if prepared.item.kind == .episode, target.prewarmsItemOnly(on: prepared.connection) {
+      session.loadEpisodeContext(includingQueue: target.isServerEpisode)
     }
   }
 

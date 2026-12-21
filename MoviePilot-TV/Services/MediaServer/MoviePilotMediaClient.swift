@@ -13,10 +13,59 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
   let tmdb_id, tvdb_id, imdb_id, douban_id: String?
   let media_sources: [Source]?
   let chapters: [Chapter]?
-  let parts: [Part]?
+  private(set) var parts: [Part]?
+
+  private enum CodingKeys: String, CodingKey {
+    case item_id, series_id, season_id, server, server_type, item_type, title, series_name, overview
+    case premiere_date, official_rating, season_number, episode_number, part_count, rating
+    case duration_ms, resume_position_ms, played, can_play, tmdb_id, tvdb_id, imdb_id, douban_id
+    case media_sources, chapters, parts
+  }
+
+  init(from decoder: Decoder) throws {
+    let fields = try decoder.container(keyedBy: CodingKeys.self)
+    // 身份、观看记录和可播性不能因坏值回退成另一条记录。可选展示字段逐项忽略。
+    item_id = try fields.decodeIfPresent(String.self, forKey: .item_id)
+    series_id = try fields.decodeIfPresent(String.self, forKey: .series_id)
+    season_id = try fields.decodeIfPresent(String.self, forKey: .season_id)
+    server = try fields.decodeIfPresent(String.self, forKey: .server)
+    server_type = try fields.decodeIfPresent(String.self, forKey: .server_type)
+    item_type = fields.contains(.item_type) ? try fields.decode(String.self, forKey: .item_type) : "Movie"
+    title = try fields.decode(String.self, forKey: .title)
+    series_name = try? fields.decode(String.self, forKey: .series_name)
+    overview = try? fields.decode(String.self, forKey: .overview)
+    official_rating = try? fields.decode(String.self, forKey: .official_rating)
+    rating = try? fields.decode(Double.self, forKey: .rating)
+    premiere_date = try fields.decodeIfPresent(String.self, forKey: .premiere_date)
+    season_number = try fields.decodeIfPresent(Int.self, forKey: .season_number)
+    episode_number = try fields.decodeIfPresent(Int.self, forKey: .episode_number)
+    duration_ms = try fields.decodeIfPresent(Double.self, forKey: .duration_ms)
+    resume_position_ms = try fields.decodeIfPresent(Double.self, forKey: .resume_position_ms)
+    played = try fields.decodeIfPresent(Bool.self, forKey: .played)
+    can_play = try fields.decodeIfPresent(Bool.self, forKey: .can_play)
+    tmdb_id = try fields.decodeIfPresent(String.self, forKey: .tmdb_id)
+    tvdb_id = try fields.decodeIfPresent(String.self, forKey: .tvdb_id)
+    imdb_id = try fields.decodeIfPresent(String.self, forKey: .imdb_id)
+    douban_id = try fields.decodeIfPresent(String.self, forKey: .douban_id)
+    media_sources = try fields.decodeIfPresent([Source].self, forKey: .media_sources)
+    chapters = (try? fields.decode([LossyDecodable<Chapter>].self, forKey: .chapters))?.compactMap(\.value)
+
+    let count = try fields.decodeIfPresent(Int.self, forKey: .part_count)
+    let entries = try fields.decodeIfPresent([LossyDecodable<Part>].self, forKey: .parts)
+    let valid = entries?.compactMap(\.value)
+    // 一段损坏即放弃整份分卷表，保留多段证据，不能按单文件认定已看完。
+    if let entries, entries.count != valid?.count {
+      parts = nil
+      part_count = max(count ?? 0, entries.count)
+    } else {
+      parts = valid
+      part_count = count
+    }
+  }
 
   struct Part: Decodable, Sendable {
-    let item_id, media_source_id: String?
+    var item_id: String?
+    let media_source_id: String?
     let index: Int?
     let duration_ms: Double?
   }
@@ -25,14 +74,50 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
     let id: String
     let name, container, direct_url: String?
     let duration_ms: Double?
-    let streams: [Stream]?
+    let streams: [Stream?]
     let chapters: [Chapter]?
+
+    private enum CodingKeys: String, CodingKey { case id, name, container, direct_url, duration_ms, streams, chapters }
+
+    init(from decoder: Decoder) throws {
+      // 版本下标用于取流。损坏的元素保留原位，编号能读出时仍参与判重。
+      let fields = try? decoder.container(keyedBy: CodingKeys.self)
+      id = (try? fields?.decode(String.self, forKey: .id)) ?? ""
+      name = try? fields?.decode(String.self, forKey: .name)
+      container = try? fields?.decode(String.self, forKey: .container)
+      direct_url = try? fields?.decode(String.self, forKey: .direct_url)
+      duration_ms = try? fields?.decode(Double.self, forKey: .duration_ms)
+      streams = (try? fields?.decode([LossyDecodable<Stream>].self, forKey: .streams))?.map(\.value) ?? []
+      chapters = (try? fields?.decode([LossyDecodable<Chapter>].self, forKey: .chapters))?.compactMap(\.value)
+    }
   }
 
   struct Stream: Decodable, Sendable {
     let index, channels, width: Int?
     let type, codec, language, title, display_title, subtitle_id, video_range: String?
     let is_external, is_default, is_forced: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+      case index, channels, width, type, codec, language, title, display_title, subtitle_id, video_range
+      case is_external, is_default, is_forced
+    }
+
+    init(from decoder: Decoder) throws {
+      let fields = try decoder.container(keyedBy: CodingKeys.self)
+      type = try fields.decode(String.self, forKey: .type).lowercased()
+      is_external = try fields.decodeIfPresent(Bool.self, forKey: .is_external)
+      index = ServerStream.normalizedIndex(try fields.decodeIfPresent(Int.self, forKey: .index))
+      channels = try? fields.decode(Int.self, forKey: .channels)
+      width = try? fields.decode(Int.self, forKey: .width)
+      codec = try? fields.decode(String.self, forKey: .codec)
+      language = try? fields.decode(String.self, forKey: .language)
+      title = try? fields.decode(String.self, forKey: .title)
+      display_title = try? fields.decode(String.self, forKey: .display_title)
+      subtitle_id = try? fields.decode(String.self, forKey: .subtitle_id)
+      video_range = try? fields.decode(String.self, forKey: .video_range)
+      is_default = try? fields.decode(Bool.self, forKey: .is_default)
+      is_forced = try? fields.decode(Bool.self, forKey: .is_forced)
+    }
   }
 
   struct Chapter: Decodable, Sendable {
@@ -46,6 +131,11 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
     copy.item_id = item_id.map(server.playbackItemID)
     copy.series_id = series_id.map(server.playbackItemID)
     copy.season_id = season_id.map(server.playbackItemID)
+    copy.parts = parts?.map { part in
+      var part = part
+      part.item_id = part.item_id.map(server.playbackItemID)
+      return part
+    }
     return copy
   }
 

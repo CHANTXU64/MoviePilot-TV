@@ -124,6 +124,19 @@ struct PlaybackVersions: Sendable {
   let sources: [ServerMediaSource]
   let select: @MainActor @Sendable (PlaybackVersionPolicy.Preference) throws -> PlaybackSelection
 
+  static func selectionError(
+    _ reason: PlaybackUnsupported, for preference: PlaybackVersionPolicy.Preference, in sources: [ServerMediaSource]
+  ) -> PlaybackError {
+    switch preference {
+    case .manual(let id), .fallback(let id):
+      if PlaybackVersionPolicy.UniqueIDs(sources)[id] == nil {
+        return .server("所选版本已不可用，请重新选择版本")
+      }
+    case .automatic, .remembered: break
+    }
+    return .unsupported(reason)
+  }
+
   /// 重试、回切和返回第一段都只能重开先前选中的同一文件。
   @MainActor
   func reopen(_ expected: PlaybackVersion.Identity) throws -> PlaybackSelection {
