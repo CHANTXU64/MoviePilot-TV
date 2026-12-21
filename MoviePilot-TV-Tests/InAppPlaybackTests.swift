@@ -2597,6 +2597,36 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/clients") }.count, 3)
   }
 
+  /// 设置里的「只使用 MoviePilot 播放」只改目录选出的访问方式，切换后直连时的旧卡片不能带进新目录。
+  func testMoviePilotOnlySwitchRoutesCompleteEmbyThroughMoviePilotWhenSupported() async throws {
+    let key = PlaybackPreferences.moviePilotOnlyKey
+    let saved = UserDefaults.standard.object(forKey: key)
+    defer {
+      if let saved { UserDefaults.standard.set(saved, forKey: key) } else { UserDefaults.standard.removeObject(forKey: key) }
+    }
+    PlaybackPreferences.setMoviePilotOnly(false)
+    PlaybackURLProtocol.stub.configure { $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan))]" }
+    backendVersion = "v3.3.2"
+    let coordinator = makeCoordinator(makeService())
+    let direct = try await coordinator.playbackServerCatalog().serverForDirectItem(named: "emby")
+    XCTAssertEqual(direct.access, .embyDirect)
+
+    PlaybackPreferences.setMoviePilotOnly(true)
+    let routed = try await coordinator.playbackServerCatalog()
+    XCTAssertEqual(try routed.serverForDirectItem(named: "emby").access, .moviePilot)
+    XCTAssertThrowsError(
+      try routed.serverForDirectItem(named: "emby", destination: direct.destination), "直连时的旧卡片不能用于经 MoviePilot 的目录")
+
+    PlaybackPreferences.setMoviePilotOnly(false)
+    let restored = try await coordinator.playbackServerCatalog()
+    XCTAssertEqual(try restored.serverForDirectItem(named: "emby").access, .embyDirect)
+
+    PlaybackPreferences.setMoviePilotOnly(true)
+    backendVersion = "v3.3.1"
+    let old = try await makeCoordinator(makeService()).playbackServerCatalog()
+    XCTAssertEqual(try old.serverForDirectItem(named: "emby").access, .embyDirect, "后端不支持经 MoviePilot 播放时开关不生效")
+  }
+
   func testDirectItemFailureDescribesTheRequestedServer() async throws {
     PlaybackURLProtocol.stub.configure {
       $0.mediaServers = """

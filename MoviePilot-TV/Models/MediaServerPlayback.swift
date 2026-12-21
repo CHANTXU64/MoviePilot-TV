@@ -226,6 +226,20 @@ nonisolated enum PlaybackPreferences {
     NotificationCenter.default.post(name: inAppPlaybackDidChangeNotification, object: nil)
   }
 
+  static let moviePilotOnlyKey = "moviePilotOnlyPlayback"
+
+  /// 直连出问题（或测试经 MP 播放）时由用户打开：有完整直连配置也不直连，所有服务器都经 MoviePilot。默认关，存本机不随账号。
+  /// 只在后端支持经 MP 播放时生效（见 `PlaybackServerPool.availability`）。
+  static var moviePilotOnly: Bool {
+    bool(forKey: moviePilotOnlyKey, default: false)
+  }
+
+  /// 访问方式变了，已打开的页面要和应用内播放开关一样重新判断播放入口，所以发同一个通知。
+  static func setMoviePilotOnly(_ enabled: Bool) {
+    UserDefaults.standard.set(enabled, forKey: moviePilotOnlyKey)
+    NotificationCenter.default.post(name: inAppPlaybackDidChangeNotification, object: nil)
+  }
+
   static let upscalesFullHDVideoKey = "upscalesFullHDVideo"
   /// 1080p 上采样默认关：引擎为此把会话切到软件解码路径，GPU 每帧多几毫秒，让用户自己权衡。
   static let defaultUpscalesFullHDVideo = false

@@ -333,11 +333,23 @@ final class EpisodePlaybackModelTests: XCTestCase {
     XCTAssertEqual(SystemViewModel.playbackSettingRows(availability: old, inAppPlaybackEnabled: true), [.versionRequirement])
     XCTAssertEqual(old.versionRequirementText(rawVersion: nil).summary, "需要 v3.3.2")
     let current = playback(BackendVersion("v3.3.2").pending, admin: false)
-    for enabled in [true, false] {
+    let commonRows: [SystemViewModel.PlaybackSettingRow] = [
+      .inAppPlayback, .upscalesFullHDVideo, .losslessSurroundAudio, .audioLanguage, .subtitleLanguage,
+      .subtitleMode, .defaultTextStyle, .clearTrackMemory, .clearVersionMemory,
+    ]
+    for admin in [true, false] {
+      let account = playback(BackendVersion("v3.3.2").pending, admin: admin)
       XCTAssertEqual(
-        SystemViewModel.playbackSettingRows(availability: current, inAppPlaybackEnabled: enabled),
-        SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: enabled))
+        SystemViewModel.playbackSettingRows(availability: account, inAppPlaybackEnabled: true),
+        commonRows + [.moviePilotOnly], "支持经 MoviePilot 播放时所有账号都能看到开发者开关")
+      XCTAssertEqual(
+        SystemViewModel.playbackSettingRows(availability: account, inAppPlaybackEnabled: false), [.inAppPlayback])
     }
+    XCTAssertEqual(
+      SystemViewModel.playbackSettingRows(availability: current, inAppPlaybackEnabled: true).last, .moviePilotOnly)
+    XCTAssertEqual(
+      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.3.1")), inAppPlaybackEnabled: true),
+      commonRows, "管理员直连可用但后端不支持经 MoviePilot 播放时不显示开发者开关")
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.5")), inAppPlaybackEnabled: true), [.versionRequirement],
       "旧后端只有版本说明，开关打不开")

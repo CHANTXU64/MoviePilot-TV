@@ -278,7 +278,8 @@ final class PlaybackServerPool {
     for configuration in servers {
       let name = configuration.name
       let old = targets[name]
-      let availability = Self.availability(for: configuration, version: version)
+      let availability = Self.availability(
+        for: configuration, version: version, moviePilotOnly: PlaybackPreferences.moviePilotOnly)
       let checksBinding = availability.access == .embyDirect
         && (version.confirmedSupports(EmbyAccountBinding.minimumVersion)
           || (version.confirmed == nil && old?.checksBinding == true))
@@ -313,16 +314,19 @@ final class PlaybackServerPool {
     return catalog
   }
 
+  /// `moviePilotOnly` 是设置里的「只使用 MoviePilot 播放」。后端不支持经 MP 播放时不生效，避免直连的服务器变成不能播。
   private static func availability(
-    for server: MediaServerConf, version: BackendVersion
+    for server: MediaServerConf, version: BackendVersion, moviePilotOnly: Bool
   ) -> PlaybackServer.Availability {
     guard server.isEnabled else { return .unavailable(.disabled) }
     guard server.type.nilIfBlank != nil else { return .unavailable(.unsupportedType) }
     let direct = MediaServerAdapters.supportsDirectConnection(type: server.type)
-    if direct, let config = server.config, config.apiKey != nil, !config.candidateBaseURLs.isEmpty {
+    let viaMoviePilot = version.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion)
+    if direct, !(moviePilotOnly && viaMoviePilot), let config = server.config, config.apiKey != nil,
+      !config.candidateBaseURLs.isEmpty {
       return .available(.embyDirect, requiresItemOwner: false)
     }
-    if version.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
+    if viaMoviePilot {
       return .available(.moviePilot, requiresItemOwner: true)
     }
     if direct { return .unavailable(.incompleteConfiguration) }

@@ -205,6 +205,14 @@ class SystemViewModel: ObservableObject {
     didSet { PlaybackPreferences.setLosslessSurroundAudio(losslessSurroundAudio) }
   }
 
+  /// 不直连媒体服务器，全部经 MoviePilot 中转播放（见 `PlaybackPreferences.moviePilotOnly`）。
+  @Published var moviePilotOnly: Bool = PlaybackPreferences.moviePilotOnly {
+    didSet {
+      guard moviePilotOnly != oldValue else { return }
+      PlaybackPreferences.setMoviePilotOnly(moviePilotOnly)
+    }
+  }
+
   @Published private(set) var trackSettings = TrackSettings()
   private var trackPartitionID: String?
 
@@ -264,6 +272,8 @@ class SystemViewModel: ObservableObject {
     case losslessSurroundAudio
     case audioLanguage, subtitleLanguage, subtitleMode, defaultTextStyle, clearTrackMemory,
       clearVersionMemory
+    /// 强制经 MoviePilot 中转。只在后端支持经 MoviePilot 播放时列出，所有账号都能看到。
+    case moviePilotOnly
   }
 
   var playbackSettingRows: [PlaybackSettingRow] {
@@ -278,11 +288,15 @@ class SystemViewModel: ObservableObject {
   ) -> [PlaybackSettingRow] {
     guard availability.isSupported else { return [.versionRequirement] }
     guard inAppPlaybackEnabled else { return [.inAppPlayback] }
-    return [
+    var rows: [PlaybackSettingRow] = [
       .inAppPlayback, .upscalesFullHDVideo, .losslessSurroundAudio,
       .audioLanguage, .subtitleLanguage, .subtitleMode, .defaultTextStyle, .clearTrackMemory,
       .clearVersionMemory,
     ]
+    if availability.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
+      rows.append(.moviePilotOnly)
+    }
+    return rows
   }
 
   @Published private(set) var isCheckingBackendVersion = false
@@ -317,6 +331,8 @@ class SystemViewModel: ObservableObject {
     if upscalesFullHDVideo != upscales { upscalesFullHDVideo = upscales }
     let lossless = PlaybackPreferences.losslessSurroundAudio
     if losslessSurroundAudio != lossless { losslessSurroundAudio = lossless }
+    let moviePilotOnly = PlaybackPreferences.moviePilotOnly
+    if self.moviePilotOnly != moviePilotOnly { self.moviePilotOnly = moviePilotOnly }
   }
 
   // MARK: - 站点设置
