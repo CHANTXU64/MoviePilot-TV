@@ -1063,6 +1063,25 @@ final class APIRequestRedirectTests: XCTestCase {
     XCTAssertTrue(APIRequestRedirectURLProtocol.requests(host: "redirect-elsewhere.local").isEmpty)
   }
 
+  func testPlaybackSubtitleRejectsRedirectWithoutWaitingForBody() async throws {
+    let service = makeAuthorizedService(timeout: 5)
+    defer { clearSession(service) }
+    let url = try XCTUnwrap(URL(string: "https://redirect-tests.local/api/v1/mediaserver/stream-subtitle?itemid=42"))
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.finalStatus = 302
+      $0.holdFinalBody = true
+    }
+    let start = ContinuousClock.now
+    do {
+      _ = try await service.playbackSubtitle(limit: 1024, address: { url })
+      XCTFail("缺少 Location 的跳转不能作为字幕交付")
+    } catch APIError.untrustedRedirect(let failure) {
+      XCTAssertEqual(failure.reason, .unknown)
+      XCTAssertLessThan(start.duration(to: .now), .milliseconds(1500), "拒绝跳转无需等两秒的错误正文超时")
+    }
+    XCTAssertEqual(APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").count, 1)
+  }
+
   func testPlaybackSubtitleKeepsBearerWithoutVideoCookieAndRejectsCrossHost() async throws {
     let service = makeAuthorizedService()
     defer { clearSession(service) }
@@ -2329,8 +2348,8 @@ final class APIRequestRedirectTests: XCTestCase {
   }
 
   /// 已登录会话，供需要真实入口的用例使用；用完必须 `clearSession`，避免影响其它用例。
-  private func makeAuthorizedService() -> APIService {
-    let service = makeService()
+  private func makeAuthorizedService(timeout: TimeInterval = 1) -> APIService {
+    let service = makeService(timeout: timeout)
     service.replaceSessionForTesting(
       baseURL: "https://redirect-tests.local",
       token: "session-token",
@@ -2422,6 +2441,7 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
     var currentUser: URL?
     var currentUserStatus: Int?
     var finalStatus: Int?
+    var holdFinalBody = false
     var embyRedirect: URL?
     var embyPlaybackInfo: [String: URL] = [:]
     /// GET 上带副作用的端点：暂停/继续下载、跑整理服务、v2 的订阅搜索与重置。
@@ -2539,7 +2559,7 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
     record(request)
     let redirects = currentRedirects()
     if let status = redirects.finalStatus {
-      respond(statusCode: status, contentType: "application/json", data: Data())
+      respond(statusCode: status, contentType: "application/json", data: Data(), holdBody: redirects.holdFinalBody)
       return
     }
 
@@ -2770,7 +2790,7 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
     client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: target), redirectResponse: response)
   }
 
-  private func respond(statusCode: Int, contentType: String, data: Data) {
+  private func respond(statusCode: Int, contentType: String, data: Data, holdBody: Bool = false) {
     let response = HTTPURLResponse(
       url: request.url!,
       statusCode: statusCode,
@@ -2778,6 +2798,7 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
       headerFields: ["Content-Type": contentType]
     )!
     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    if holdBody { return }
     client?.urlProtocol(self, didLoad: data)
     client?.urlProtocolDidFinishLoading(self)
   }

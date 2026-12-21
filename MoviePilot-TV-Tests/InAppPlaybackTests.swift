@@ -19130,7 +19130,13 @@ private final class PlaybackURLProtocol: URLProtocol {
       url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
       headerFields: ["Content-Type": contentType])!
     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-    client?.urlProtocol(self, didLoad: body)
+    if request.url?.lastPathComponent == "stream-subtitle" {
+      for offset in stride(from: 0, to: body.count, by: 65536) {
+        client?.urlProtocol(self, didLoad: body.subdata(in: offset..<min(body.count, offset + 65536)))
+      }
+    } else {
+      client?.urlProtocol(self, didLoad: body)
+    }
     client?.urlProtocolDidFinishLoading(self)
   }
 
@@ -24430,7 +24436,10 @@ extension PlaybackCoordinatorTests {
     let versions = try await mpVersions("""
       {"id":"v42","streams":[
         {"index":2,"type":"subtitle","subtitle_id":"ms:v42:2.srt"},
-        {"index":3,"type":"subtitle","is_external":true,"subtitle_id":"ms:v42:3.pgs","codec":"pgssub","is_forced":true,"is_default":true}],
+        {"index":3,"type":"subtitle","is_external":true,"subtitle_id":"ms:v42:3.pgs","codec":"pgssub","is_forced":true,"is_default":true},
+        {"index":4,"type":"subtitle","is_external":true,"subtitle_id":"ms:v42:4.srt","codec":"vobsub"},
+        {"index":5,"type":"subtitle","is_external":true,"subtitle_id":"ms:v42:5.srt","codec":"dvbsub"},
+        {"index":6,"type":"subtitle","is_external":true,"subtitle_id":"ms:v42:6.idx","codec":"subrip"}],
        "chapters":[{"start_ms":0},{"start_ms":4000},{"start_ms":8000}]}
       """, on: connection)
     let version = try versions.select(.automatic).version
@@ -24442,7 +24451,8 @@ extension PlaybackCoordinatorTests {
       {"kind":"strm_direct","priority":5,"url":"https://files/film?sig=one%2Btwo"},
       {"kind":"mp_proxy","priority":1,"url":"https://internal/other","requires_same_origin_auth":true}
       """
-    let subtitles = ["ms:v42:2.srt","ms:v42:3.pgs","ms:v42:3.pgs","ms:v42:1.ass","a.sub","a.smi","本地.srt"]
+    let subtitles = ["ms:v42:2.srt","ms:v42:3.pgs","ms:v42:3.pgs","ms:v42:1.ass","a.sub","a.smi","本地.srt",
+                     "ms:v42:4.srt","ms:v42:5.srt","ms:v42:6.idx"]
       .map(Self.sidecar).joined(separator: ",")
     let chapters = """
       {"start_ms":0,"image_url":"http://internal/api/v1/mediaserver/chapter-image?server=mp&itemid=42&index=0"},
@@ -24548,7 +24558,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(mpManifests.compactMap { mpQuery($0)["media_source_id"] }, ["101", "202"])
   }
 
-  func testMPStaleSelectionRefreshesOnceAndReplansOnlyForRememberedVersion() async throws {
+  func testMPStaleSelectionRefreshesOnceAndPreservesManualChoice() async throws {
     let (coordinator, _) = mpStreaming()
     let connection = try await mpConnection(coordinator)
     for (id, manual) in [("42", true), ("43", false)] {
@@ -24571,6 +24581,58 @@ extension PlaybackCoordinatorTests {
       XCTAssertEqual(mpReads.filter { mpQuery($0)["itemid"] == id }.count, 2)
     }
     XCTAssertEqual(mpManifests.compactMap { mpQuery($0)["media_source_id"] }, ["B", "B", "A"])
+  }
+
+  func testMPAutomaticReplacementReplansPartsAndKeepsLaterFileSeparate() async throws {
+    let (coordinator, _) = mpStreaming()
+    let connection = try await mpConnection(coordinator)
+    let old = try await mpVersions(#"{"id":"old"}"#, on: connection)
+    let selection = try old.select(.automatic)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = """
+        {"item_id":"42","title":"新片源","played":true,"duration_ms":3600000,
+         "media_sources":[{"id":"new","duration_ms":3600000}],"part_count":2,
+         "parts":[{"index":1,"item_id":"42","media_source_id":"new"},{"index":2,"item_id":"43","media_source_id":"part"}]}
+        """
+      $0.browse["mp|detail|43"] = #"{"item_id":"43","title":"下半部","media_sources":[{"id":"part"}]}"#
+      $0.browseStatus["mp|stream-info|42|old"] = 404
+      $0.browse["mp|stream-info|43|part"] = Self.manifest("43", source: "part")
+    }
+    let prepared = try await PlaybackPlan(connection: connection, selection: selection)
+      .prepareStream(using: coordinator.reporterForTesting.progressRead)
+    XCTAssertEqual(prepared.item.id, "42")
+    XCTAssertEqual(prepared.version.source.id, "new")
+    XCTAssertEqual(prepared.stream.item.id, "43")
+    XCTAssertEqual(prepared.stream.source.id, "part")
+    XCTAssertEqual(prepared.partIndex, 1)
+    XCTAssertEqual(mpManifests.compactMap { mpQuery($0)["media_source_id"] }, ["old", "part"])
+    XCTAssertEqual(mpReads.filter { mpQuery($0)["itemid"] == "42" }.count, 2)
+  }
+
+  func testMPDirectFileRefreshesAutomaticAndMissedMemoryOnlyOnce() async throws {
+    let (coordinator, _) = mpStreaming()
+    let connection = try await mpConnection(coordinator)
+    for id in ["42", "43", "44", "45"] {
+      _ = try await mpVersions(#"{"id":"old"}"#, on: connection, id: id)
+      PlaybackURLProtocol.stub.configure {
+        let extra = id == "44" ? #",{"id":"old"}"# : ""
+        $0.browse["mp|detail|\(id)"] =
+          #"{"item_id":"\#(id)","title":"新片源","media_sources":[{"id":"new"}\#(extra)]}"#
+        $0.browseStatus["mp|stream-info|\(id)|old"] = 404
+        if id != "45" { $0.browse["mp|stream-info|\(id)|new"] = Self.manifest(id, source: "new") }
+      }
+      do {
+        let stream = try await connection.prepareStream(for: ServerMediaItem(id: id, kind: .movie),
+          version: id == "43" ? .remembered("missing") : .automatic)
+        XCTAssertTrue(id == "42" || id == "43")
+        XCTAssertEqual(stream.source.id, "new")
+      } catch PlaybackError.server(let reason) {
+        XCTAssertTrue(id == "44" || id == "45")
+        XCTAssertEqual(reason, "无法确认所选版本")
+      }
+      XCTAssertEqual(mpReads.filter { mpQuery($0)["itemid"] == id }.count, 2)
+      XCTAssertEqual(mpManifests.filter { mpQuery($0)["itemid"] == id }.count, id == "44" ? 1 : 2)
+    }
   }
 }
 
@@ -24962,6 +25024,113 @@ extension PlaybackCoordinatorTests {
     try issue("late")
     await Task.yield()
     XCTAssertEqual(headers.count, 4)
+  }
+
+  func testMPChunkedSubtitleAcceptsExactLimitAndRejectsOverflow() async throws {
+    let (_, api) = mpStreaming()
+    let url = try XCTUnwrap(URL(string: api.baseURL + "/api/v1/mediaserver/stream-subtitle?subtitle_id=large.sup"))
+    var expected = Data(repeating: 0x50, count: 20 * 1024 * 1024)
+    expected.append(0x47)
+    PlaybackURLProtocol.stub.configure { $0.subtitleBytes = expected }
+    let data = try await api.playbackSubtitle(limit: expected.count, address: { url })
+    XCTAssertEqual(data, expected)
+    do {
+      _ = try await api.playbackSubtitle(limit: expected.count - 1, address: { url })
+      XCTFail("最后一块超出限制时不能交付部分字幕")
+    } catch let error as URLError { XCTAssertEqual(error.code, .dataLengthExceedsMaximum) }
+  }
+
+  func testMPDownloadedSubtitleResumesWhenOnlyPlaybackStateChanges() async throws {
+    let (coordinator, _) = mpStreaming()
+    let connection = try await mpConnection(coordinator)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest(subtitles: Self.sidecar("local.sup"))
+      $0.subtitleBytes = Self.pgsSample
+    }
+    let stream = try await connection.prepareStream(for: .init(id: "42", kind: .movie), version: .automatic)
+    let payload = stream.primary.payload
+    for state in [PlaybackState.playing, .paused] {
+      let signals = EngineSignalsStandIn()
+      let player = AetherPlayer(signalsForTesting: signals.signals, openStream: signals.openStream)
+      var confirmed = false
+      let observation = player.observe { event, _ in
+        if case .tracksConfirmed(nil) = event { confirmed = true }
+      }
+      defer { observation.cancel(); player.stop() }
+      player.subtitleFiles = PlaybackSubtitleFiles(connection: connection, tracks: payload.externalSubtitles)
+      var selection = TrackSelectionPolicy()
+      selection.settings.mode = .off
+      player.load(payload, startTime: nil, selection: selection)
+      try await signals.waitUntilEngineTakesOver(player)
+      signals.finishReading(chapters: [])
+      try await waitUntil { confirmed }
+      let external = try XCTUnwrap(player.subtitleTracks.first(where: \.isExternal))
+      player.selectSubtitleTrack(external.id)
+      signals.publishTransport(.loading)
+      try await waitUntil { player.hasDownloadedSubtitleForTesting }
+      XCTAssertEqual(player.loadingSubtitleTrackID, external.id)
+      // 就绪信号已经发过，恢复时只发布播放状态，不再借助首帧、音轨等其他通知。
+      signals.publishTransport(state)
+      try await waitUntil { player.loadingSubtitleTrackID == nil }
+      signals.activeSubtitleTrackIndex = 100_000
+      XCTAssertEqual(player.selectedSubtitleTrackID, external.id)
+    }
+  }
+
+  func testMPAudioRebuildUsesInstalledHeadersAndDefersSubtitleRegistrationUntilReady() async throws {
+    let (coordinator, _) = mpStreaming()
+    let connection = try await mpConnection(coordinator)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest(subtitles: Self.sidecar("local.sup"))
+      $0.subtitleBytes = Self.pgsSample
+    }
+    let stream = try await connection.prepareStream(for: .init(id: "42", kind: .movie), version: .automatic)
+    let payload = stream.primary.payload
+    let files = PlaybackSubtitleFiles(connection: connection, tracks: payload.externalSubtitles)
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals, openStream: signals.openStream)
+    defer { player.stop() }
+    player.subtitleFiles = files
+    var reloads = 0
+    player.installHeadersForTesting = { _ in .installedForNextRebuild }
+    player.reloadHeadersForTesting = { reloads += 1 }
+    let tracks = [1, 2].map { PlayerTrack(id: $0, title: "国语", language: "zh", codec: "aac") }
+    let memory = TrackMemory(audio: TrackFeatures(tracks[1]), audioOrdinal: .init(tracks[1], in: tracks))
+    var selection = TrackSelectionPolicy(memory: memory)
+    selection.settings.mode = .off
+    player.load(payload, startTime: nil, selection: selection)
+    try await signals.waitUntilEngineTakesOver(player)
+    player.setAudioTracksForTesting(tracks, selected: 1)
+    player.updateRequestHeaders(["Cookie": "new"])
+    signals.finishReading(chapters: [])
+    try await waitUntil { player.loadReturnedAt != nil }
+    XCTAssertEqual(player.failedAudioTrackID, 2)
+    let external = try XCTUnwrap(player.subtitleTracks.first(where: \.isExternal))
+    player.selectSubtitleTrack(external.id)
+    signals.beginAudioReload()
+    signals.activeSubtitleTrackIndex = nil
+    XCTAssertEqual(player.loadingSubtitleTrackID, external.id)
+    try await waitUntil { player.hasDownloadedSubtitleForTesting }
+    XCTAssertEqual(player.loadingSubtitleTrackID, external.id)
+    XCTAssertEqual(reloads, 0)
+    signals.activeAudioTrackIndex = 2
+    signals.finishReopen(chapters: [])
+    try await waitUntil { player.loadingSubtitleTrackID == nil }
+    signals.activeSubtitleTrackIndex = 100_000
+    XCTAssertEqual(player.selectedSubtitleTrackID, external.id)
+    XCTAssertEqual(reloads, 0)
+    player.updateRequestHeaders(["Cookie": "latest"])
+    try await waitUntil { reloads == 1 }
+
+    let local = try await files.localFile(for: XCTUnwrap(payload.externalSubtitles.first))
+    player.endFileRequests()
+    player.handOverForItemReplacement()
+    XCTAssertTrue(FileManager.default.fileExists(atPath: local.path))
+    player.load(.init(media: .url(try XCTUnwrap(URL(string: "https://lan/next")))), startTime: nil, selection: .init())
+    try await signals.waitUntilEngineTakesOver(player)
+    signals.finishReading(chapters: [])
+    try await waitUntil { player.loadReturnedAt != nil }
+    XCTAssertFalse(FileManager.default.fileExists(atPath: local.deletingLastPathComponent().path))
   }
 }
 

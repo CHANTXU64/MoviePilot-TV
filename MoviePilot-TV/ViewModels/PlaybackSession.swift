@@ -555,7 +555,7 @@ final class PlaybackSession: Identifiable {
     cookieKeeper?.stop()
     cookieKeeper = nil
     player?.resourceCookies = nil
-    player?.closeSubtitleFiles()
+    player?.endFileRequests()
     partLoad?.cancel()
     partLoad = nil
     guard isItemLoaded else { return nil }

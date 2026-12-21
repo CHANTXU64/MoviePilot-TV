@@ -139,10 +139,10 @@ extension MoviePilotServerConnection {
           guard !id.hasPrefix("ms:"), !id.contains("/"), !id.contains("\\") else { return nil }
         }
         let ext = (id as NSString).pathExtension.lowercased()
-        let codec = track?.codec?.lowercased()
-        guard !["smi", "sub"].contains(ext), !["smi", "sub", "dvdsub", "dvd_subtitle"].contains(codec ?? "") else { return nil }
-        let format = EmbySubtitleFormat.hint(codec: codec, deliveryURL: nil)
-          ?? EmbySubtitleFormat.hint(codec: nil, deliveryURL: id)
+        let codec = track?.codec?.nilIfBlank
+        guard !["smi", "sub", "idx"].contains(ext),
+          !["smi", "sami", "sub", "dvd", "dvb", "xsub"].contains(TrackFeatures.codec(codec ?? "")) else { return nil }
+        let format = EmbySubtitleFormat.hint(codec: codec, deliveryURL: id)
         let entry = ExternalSubtitle(
           url: url, title: track?.title ?? subtitle.title, language: track?.language ?? subtitle.language,
           isForced: track?.isForced == true, isDefault: track?.isDefault == true, headers: [:],

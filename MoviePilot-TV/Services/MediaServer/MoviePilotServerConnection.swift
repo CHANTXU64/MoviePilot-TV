@@ -130,11 +130,12 @@ struct MoviePilotServerConnection: MediaServerConnection {
           guard !refreshing else { throw PlaybackError.server("无法确认所选版本") }
           let refreshed = try await versions(for: item, excluding: excluding, refreshing: true)
           let replacement = try refreshed.select(version.preference)
-          guard replacement.version.source.id != version.source.id else {
-            throw PlaybackError.server("无法确认所选版本")
+          // 旧片源仍在时，顺序变化不能消除清单里的身份冲突。手选、重开仍须命中原文件。
+          switch version.preference {
+          case .manual, .fallback: throw PlaybackError.server("无法确认所选版本")
+          case .automatic, .remembered: break
           }
-          // 只有失效的历史记忆允许改选。先按新版本重新选段，不能沿用旧版本的续播判断。
-          guard case .remembered = version.preference, version.choice.reason == .remembered else {
+          guard !refreshed.sources.contains(where: { $0.id == selected.id }) else {
             throw PlaybackError.server("无法确认所选版本")
           }
           throw PlaybackSelection.Changed(selection: replacement)

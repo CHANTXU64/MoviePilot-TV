@@ -12,6 +12,9 @@ final class ResourceCookieKeeper {
   private var timer: Task<Void, Never>?
   private var challenge: Task<Void, Never>?
   private var observation: AnyCancellable?
+  #if TESTING
+    var missingCookieDelayForTesting: TimeInterval?
+  #endif
   private let changed: @MainActor ([String: String]) -> Void
 
   init?(scope: PlaybackScope, url: URL, changed: @escaping @MainActor ([String: String]) -> Void) {
@@ -32,9 +35,11 @@ final class ResourceCookieKeeper {
   }
 
   var headers: [String: String] { request.header.map { ["Cookie": $0] } ?? [:] }
+  var hasResource: Bool { request.hasResource }
+  var isActive: Bool { observation != nil && scope.canContinue }
 
   private func observe(_ updated: ResourceCookieVault) {
-    guard observation != nil, scope.canContinue, let api = scope.apiService, updated === api.requestCookieVault else { return }
+    guard isActive, let api = scope.apiService, updated === api.requestCookieVault else { return }
     let latest = updated.request(for: url)
     guard updated !== vault || !latest.matchesResources(of: request) else { return }
     let previous = headers
@@ -44,14 +49,15 @@ final class ResourceCookieKeeper {
     schedule()
   }
 
-  private func schedule() {
+  private func schedule(recheckingAt retry: Date? = nil) {
     timer?.cancel()
-    guard let due = request.renewalDate else { return }
+    // 换票后旧保管库已撤销。新保管库缺少资源令牌时，立即向会话层申请一次。
+    guard let due = retry ?? (request.hasResource ? request.renewalDate : Date()) else { return }
     timer = Task { [weak self] in
       let delay = max(0, due.timeIntervalSinceNow)
       guard (try? await Task.sleep(for: .seconds(min(delay, 86400)))) != nil else { return }
-      guard due <= Date() else { self?.schedule(); return }
-      await self?.renew(background: true)
+      guard due <= Date() else { self?.schedule(recheckingAt: retry); return }
+      await self?.renew(background: true, canRecheck: retry == nil)
     }
   }
 
@@ -79,13 +85,23 @@ final class ResourceCookieKeeper {
     if needsRenewal { await renew(background: false) }
   }
 
-  private func renew(background: Bool) async {
-    guard observation != nil, scope.canContinue, let api = scope.apiService else { return }
-    let renewed = await SessionOperation.$isBackground.withValue(background) { [request, vault] in
-      try? await api.renewResourceCookie(for: request, in: vault)
+  private func renew(background: Bool, canRecheck: Bool = true) async {
+    guard isActive, let api = scope.apiService else { return }
+    let original = vault
+    let sent = request
+    let renewed = await SessionOperation.$isBackground.withValue(background) {
+      try? await api.renewResourceCookie(for: sent, in: original)
     }
-    guard renewed == true, observation != nil, scope.canContinue else { return }
+    guard isActive else { return }
     observe(api.requestCookieVault)
+    // 传输失败的退避由 AuthRecovery 负责。仅探测成功却没签发新令牌时补查一次。
+    guard renewed == false, canRecheck, original === vault, request.matchesResources(of: sent),
+      !request.hasResource || request.renewalDate.map({ $0 <= Date() }) == true else { return }
+    var delay: TimeInterval = 30
+    #if TESTING
+      delay = missingCookieDelayForTesting ?? delay
+    #endif
+    schedule(recheckingAt: Date().addingTimeInterval(delay))
   }
 
   func stop() {

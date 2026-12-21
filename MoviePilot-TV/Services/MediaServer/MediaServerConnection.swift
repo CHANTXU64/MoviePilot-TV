@@ -216,6 +216,16 @@ struct PlaybackSelection: Sendable {
   }
 
   func prepareStream(reopening expected: PlaybackVersion.Identity? = nil) async throws -> PreparedStream {
+    do {
+      return try await openFile(reopening: expected)
+    } catch let change as Changed {
+      guard expected == nil, change.selection.version.item.id == version.item.id else { throw PlaybackError.notFound }
+      return try await change.selection.openFile()
+    }
+  }
+
+  /// 整部影片的首段改选须重新计算分卷和续播点。单个文件的改选只在 prepareStream 内处理。
+  func openFile(reopening expected: PlaybackVersion.Identity? = nil) async throws -> PreparedStream {
     let stream = try await makeStream()
     guard stream.item.id == version.firstFileID else { throw PlaybackError.notFound }
     if let expected, stream.version.identity != expected { throw PlaybackError.notFound }

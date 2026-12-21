@@ -463,6 +463,9 @@ final class AetherPlayer {
     var isReturned = false
     var isFailureReported = false
     var needsHeaderReload = false
+    /// 回前台默认暂停。用户在续期或重建期间的操作优先于引擎的过渡状态。
+    var resumeIntent: Bool?
+    var downloadedSubtitle: (track: ExternalSubtitle, id: Int, file: URL?)?
     /// 起播耗时与首帧记录。换光盘标题沿用：首帧属于这次起播。
     var returnedAt: ContinuousClock.Instant?
     var firstFrameAt: ContinuousClock.Instant?
@@ -557,10 +560,12 @@ final class AetherPlayer {
   @ObservationIgnored weak var resourceCookies: ResourceCookieKeeper?
   @ObservationIgnored var subtitleFiles: PlaybackSubtitleFiles?
   @ObservationIgnored private var subtitleDownload: Task<Void, Never>?
-  @ObservationIgnored private var headerReload: Task<Void, Never>?
+  @ObservationIgnored private var retiredSubtitleFiles: [PlaybackSubtitleFiles] = []
   #if TESTING
     @ObservationIgnored var installHeadersForTesting: (([String: String]) -> RequestHeaderUpdateOutcome)?
     @ObservationIgnored var reloadHeadersForTesting: (() async throws -> Void)?
+    @ObservationIgnored var restoreVideoForTesting: ((Bool) async throws -> Void)?
+    var hasDownloadedSubtitleForTesting: Bool { active.downloadedSubtitle != nil }
   #endif
   @ObservationIgnored private var resumeTask: Task<Void, Never>?
   @ObservationIgnored private let events = PassthroughSubject<(Event, UInt64), Never>()
@@ -779,7 +784,7 @@ final class AetherPlayer {
       return
     }
     // 读屏状态在载入时取一次：播放中切换不为它重载画面（会打断），
-    // 回前台重建会按当时的系统状态同步（见 `restoreVideo`）。
+    // 回前台重建会按当时的系统状态同步（见 `reloadVideo`）。
     var options = Self.makeLoadOptions(
       payload: payload, preferences: preferences,
       matchContentEnabled: DisplayModeGate.currentDisplay?.isDisplayCriteriaMatchingEnabled ?? true,
@@ -826,6 +831,8 @@ final class AetherPlayer {
     subtitles.reset()
     discardASSSubtitleRendering()
     engine?.stop(resetDisplayCriteria: !keepsDisplayMode, finalTeardown: !keepsDisplayMode)
+    endFileRequests()
+    releaseRetiredFiles()
     // 放在引擎停止之后：图片字幕正处于负延迟时，先清零会同步触发引擎从前向预读重建为落点补读，
     // 刚起一个后台任务又立刻被停止。
     resetSubtitleAdvance()
@@ -854,10 +861,7 @@ final class AetherPlayer {
   private func begin(_ next: ActiveLoad, presentation nextPresentation: LoadPresentation) {
     loadTask?.cancel()
     loadTask = nil
-    subtitleDownload?.cancel()
-    subtitleDownload = nil
-    headerReload?.cancel()
-    headerReload = nil
+    cancelSubtitleDownload()
     resumeTask?.cancel()
     resumeTask = nil
     resolveSeekWaiter(false)
@@ -879,60 +883,95 @@ final class AetherPlayer {
     #else
       let outcome = engine.updateRequestHeaders(headers)
     #endif
-    active.needsHeaderReload = outcome == .installedForNextRebuild
-    reloadHeadersIfNeeded()
+    // 撤销旧凭据要立刻清头，固定请求则等新资源令牌到达后再重开。
+    active.needsHeaderReload = outcome == .installedForNextRebuild && resourceCookies?.hasResource != false
+    resumeIfNeeded()
   }
 
-  /// 固定请求头的路径在初次 load 返回后再重建。回前台的恢复也会采用新头，无需重建两次。
-  private func reloadHeadersIfNeeded() {
-    guard active.needsHeaderReload, active.isReturned, !active.isFailureReported, headerReload == nil,
-      let engine, !engine.needsForegroundVideoRestore else { return }
-    headerReload = Task { [weak self, generation] in
+  private var needsVideoRestore: Bool {
+    #if TESTING
+      if restoreVideoForTesting != nil { return true }
+    #endif
+    return engine?.needsForegroundVideoRestore == true
+  }
+
+  func play() {
+    active.autoplay = true
+    guard needsVideoRestore || resumeTask != nil || resourceCookies?.needsRenewal == true else {
+      engine?.play()
+      return
+    }
+    active.resumeIntent = true
+    resumeIfNeeded()
+  }
+
+  func pause() {
+    active.autoplay = false
+    if active.resumeIntent != nil || resumeTask != nil { active.resumeIntent = false }
+    engine?.pause()
+  }
+
+  /// 回前台、手动恢复和固定请求头共用一次重建。等音轨重建接手已安装的头，再处理途中到达的新头。
+  private func resumeIfNeeded() {
+    guard resumeTask == nil, active.isReturned, !active.isFailureReported, let engine,
+      active.resumeIntent != nil || (active.needsHeaderReload && !needsVideoRestore),
+      active.pendingAudio == nil || needsVideoRestore else { return }
+    resumeTask = Task { [weak self, generation] in
       guard let self, !Task.isCancelled, self.generation == generation else { return }
-      defer { if self.generation == generation { self.headerReload = nil } }
-      while self.active.needsHeaderReload, !self.active.isFailureReported,
-        !Task.isCancelled, self.generation == generation, !engine.needsForegroundVideoRestore {
+      defer {
+        if !Task.isCancelled, self.generation == generation {
+          self.resumeTask = nil
+          self.installDownloadedSubtitleIfReady()
+        }
+      }
+      if self.active.resumeIntent != nil, let keeper = self.resourceCookies {
+        await keeper.beforeResume()
+        guard keeper.isActive else { return }
+      }
+      while !Task.isCancelled, self.generation == generation, !self.active.isFailureReported {
+        let restore = self.needsVideoRestore
+        if restore && self.active.resumeIntent == nil { return }
+        if !restore && self.active.pendingAudio != nil { return }
+        let intent = self.active.resumeIntent
+        if !restore && !self.active.needsHeaderReload {
+          self.active.resumeIntent = nil
+          if let intent {
+            if intent { engine.play() } else { engine.pause() }
+          }
+          return
+        }
+        if restore { self.active.resumeIntent = nil }
         self.active.needsHeaderReload = false
         do {
-          #if TESTING
-            if let reload = self.reloadHeadersForTesting { try await reload(); continue }
-          #endif
-          try await engine.reloadAtCurrentPosition()
+          try await self.reloadVideo(on: engine, playing: restore ? intent : nil)
         } catch {
-          if !Task.isCancelled { self.loadDidFail(error, generation: generation) }
+          guard !Task.isCancelled, self.generation == generation else { return }
+          if restore {
+            Logger.warning("[Playback] 回到前台后重建画面失败: \(PlaybackEngineLog.redacted(String(describing: error)))")
+          } else {
+            self.loadDidFail(error, generation: generation)
+          }
           return
         }
       }
     }
   }
 
-  func play() {
-    active.autoplay = true
-    if let resourceCookies, resourceCookies.needsRenewal {
-      guard resumeTask == nil else { return }
-      resumeTask = Task { [weak self, generation] in
-        await resourceCookies.beforeResume()
-        guard let self, !Task.isCancelled, self.generation == generation else { return }
-        self.resumeTask = nil
-        if self.active.autoplay { self.resumePlayback() }
-      }
-      return
-    }
-    resumePlayback()
-  }
-
-  private func resumePlayback() {
-    guard let engine else { return }
-    if engine.needsForegroundVideoRestore {
-      restoreVideo(playing: true)
+  private func reloadVideo(on engine: AetherEngine, playing: Bool?) async throws {
+    if let playing {
+      #if TESTING
+        if let restore = restoreVideoForTesting { try await restore(playing); return }
+      #endif
+      try await engine.reloadAtCurrentPosition(applying: {
+        $0.autoplay = playing
+        $0.recognizesBitmapSubtitleText = UIAccessibility.isVoiceOverRunning
+      })
     } else {
-      engine.play()
+      #if TESTING
+        if let reload = reloadHeadersForTesting { try await reload(); return }
+      #endif
+      try await engine.reloadAtCurrentPosition()
     }
-  }
-
-  func pause() {
-    active.autoplay = false
-    engine?.pause()
   }
 
   func setRate(_ rate: Double) {
@@ -1138,8 +1177,7 @@ final class AetherPlayer {
   }
 
   private func closeSubtitles(on engine: AetherEngine, confirmInitial: Bool = true) {
-    subtitleDownload?.cancel()
-    subtitleDownload = nil
+    cancelSubtitleDownload()
     active.subtitleIntent = .settled(.off)
     presentation.subtitleMode = .off
     presentation.loadingSubtitleTrackID = nil
@@ -1325,6 +1363,8 @@ final class AetherPlayer {
   /// 在引擎发布轨道编号时，文字外挂还可能在解码。内嵌字幕、外挂图片字幕（`.sup` / `pgssub`）和 AVPlayer 接管的
   /// `remoteBypass` 路径不会按整文件 `subtitleCues` 交付，按各自的轨道状态直接确认。
   private func subtitleTrackDidChange(_ id: Int?, on engine: AetherEngine) {
+    // 重建会先清空再恢复旧轨，不能用这些事件确认或结束尚未交给引擎的选择。
+    guard subtitleDownload == nil else { return }
     // 外挂切轨时引擎先报新轨号，再清空旧的事件和脚本头，不能拿旧轨内容按新轨格式解释。
     if let previous = selectedSubtitleTrackID ?? loadingSubtitleTrackID, previous != id {
       latestSubtitleCues = []
@@ -1418,11 +1458,28 @@ final class AetherPlayer {
     closeSubtitles(on: engine)
   }
 
-  func closeSubtitleFiles() {
+  private func cancelSubtitleDownload() {
     subtitleDownload?.cancel()
     subtitleDownload = nil
-    subtitleFiles?.close()
+    active.downloadedSubtitle = nil
+  }
+
+  /// 交接只会暂停旧引擎。下一次 load 接管或 stop 完成前，引擎仍可能重新打开旧字幕。
+  func endFileRequests() {
+    resumeTask?.cancel()
+    resumeTask = nil
+    active.resumeIntent = nil
+    active.needsHeaderReload = false
+    cancelSubtitleDownload()
+    guard let files = subtitleFiles else { return }
+    files.retire()
+    retiredSubtitleFiles.append(files)
     subtitleFiles = nil
+  }
+
+  private func releaseRetiredFiles() {
+    retiredSubtitleFiles.forEach { $0.close() }
+    retiredSubtitleFiles.removeAll()
   }
 
   private func installSubtitleMenu(_ tracks: [TrackInfo]) {
@@ -1436,24 +1493,34 @@ final class AetherPlayer {
 
   private func engineID(_ menuID: Int) -> Int { active.registeredIDs[menuID] ?? menuID }
 
-  private func downloadSubtitle(_ track: ExternalSubtitle, id: Int, intent: SubtitleIntent, engine: AetherEngine) {
+  private func downloadSubtitle(_ track: ExternalSubtitle, id: Int) {
     presentation.loadingSubtitleTrackID = id
-    subtitleDownload = Task { [weak self, weak engine, generation, subtitleFiles] in
+    subtitleDownload = Task { [weak self, generation, subtitleFiles] in
       let file = try? await subtitleFiles?.localFile(for: track)
-      guard let self, let engine, !Task.isCancelled, self.generation == generation else { return }
-      self.subtitleDownload = nil
-      self.presentation.loadingSubtitleTrackID = nil
-      guard let file else {
-        self.finishTextSidecar(id, delivered: false, on: engine)
-        return
-      }
-      let actual = engine.addExternalSubtitleTrack(ExternalSubtitleTrack(
-        url: file, name: track.title, language: track.language, isForced: track.isForced,
-        isHearingImpaired: track.isHearingImpaired, isDefault: track.isDefault, httpHeaders: [:],
-        formatHint: track.formatHint))
-      self.active.registeredIDs[id] = actual.id
-      self.applySubtitle(intent, on: engine)
+      guard let self, !Task.isCancelled, self.generation == generation else { return }
+      self.active.downloadedSubtitle = (track, id, file)
+      self.installDownloadedSubtitleIfReady()
     }
+  }
+
+  /// 引擎重建完成时会恢复重建前的外挂注册表。期间只保留下载结果，待新会话就绪再登记。
+  private func installDownloadedSubtitleIfReady() {
+    guard let (track, id, file) = active.downloadedSubtitle, let engine, active.isReturned,
+      isPlaybackReady, !active.isFailureReported, resumeTask == nil, !active.needsHeaderReload,
+      active.pendingAudio == nil, !needsVideoRestore else { return }
+    active.downloadedSubtitle = nil
+    subtitleDownload = nil
+    presentation.loadingSubtitleTrackID = nil
+    guard let file else {
+      finishTextSidecar(id, delivered: false, on: engine)
+      return
+    }
+    let actual = engine.addExternalSubtitleTrack(ExternalSubtitleTrack(
+      url: file, name: track.title, language: track.language, isForced: track.isForced,
+      isHearingImpaired: track.isHearingImpaired, isDefault: track.isDefault, httpHeaders: [:],
+      formatHint: track.formatHint))
+    active.registeredIDs[id] = actual.id
+    applySubtitle(active.subtitleIntent, on: engine)
   }
 
   /// 自动选轨、手动选择和重载走同一条路径。只有选轨失败才应用原来的模式和过滤方式。
@@ -1476,10 +1543,9 @@ final class AetherPlayer {
       finishTextSidecar(id, delivered: false, on: engine)
       return
     }
-    subtitleDownload?.cancel()
-    subtitleDownload = nil
+    cancelSubtitleDownload()
     if let subtitle = active.deferredSubtitles[id], active.registeredIDs[id] == nil {
-      downloadSubtitle(subtitle, id: id, intent: intent, engine: engine)
+      downloadSubtitle(subtitle, id: id)
       return
     }
     presentation.subtitleMode = choice.mode
@@ -1657,8 +1723,9 @@ final class AetherPlayer {
     NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in
-        guard let self, !self.active.isFailureReported, self.engine?.needsForegroundVideoRestore == true else { return }
-        self.restoreVideo(playing: false)
+        guard let self, !self.active.isFailureReported, self.needsVideoRestore else { return }
+        if self.active.resumeIntent == nil { self.active.resumeIntent = false }
+        self.resumeIfNeeded()
       }
       .store(in: &subscriptions)
   }
@@ -1739,13 +1806,17 @@ final class AetherPlayer {
         reportFailure(Self.failure(engine?.errorInfo, message: message), generation: generation)
       }
     }
-    if next == .loading, active.pendingAudio != nil { active.pendingAudio?.sawLoading = true }
+    if next == .loading, active.pendingAudio?.sawLoading == false {
+      active.pendingAudio?.sawLoading = true
+      active.needsHeaderReload = false
+    }
     setStatus(next)
-    if active.pendingAudio != nil || !active.didConfirmInitialTracks { scheduleUpdate() }
+    if active.pendingAudio != nil || !active.didConfirmInitialTracks || active.downloadedSubtitle != nil { scheduleUpdate() }
   }
 
   private func loadDidReturn(_ loadGeneration: UInt64) {
     guard loadGeneration == generation, let engine else { return }
+    releaseRetiredFiles()
     if active.returnedAt == nil { active.returnedAt = .now }
     if case .error(let message) = engine.state {
       reportFailure(Self.failure(engine.errorInfo, message: message), generation: loadGeneration)
@@ -1776,7 +1847,7 @@ final class AetherPlayer {
       engine.selectAudioTrack(index: id)
     }
     active.isReturned = true
-    reloadHeadersIfNeeded()
+    resumeIfNeeded()
     if let reload = active.reloadState {
       active.reloadState = nil
       setSubtitleDelay(reload.subtitleDelay)
@@ -1790,6 +1861,7 @@ final class AetherPlayer {
 
   private func loadDidFail(_ error: any Error, generation loadGeneration: UInt64) {
     guard loadGeneration == generation else { return }
+    releaseRetiredFiles()
     let info = engine?.errorInfo
     reportFailure(Self.failure(info, message: info?.message ?? String(describing: error)), generation: loadGeneration)
   }
@@ -1815,6 +1887,8 @@ final class AetherPlayer {
         self.isUpdateScheduled = false
         self.refreshVideoSize()
         self.confirmAudioIfReady()
+        self.resumeIfNeeded()
+        self.installDownloadedSubtitleIfReady()
         self.events.send((.updated, self.generation))
       }
     }
@@ -1860,25 +1934,6 @@ final class AetherPlayer {
     case .superseded where event.origin == .deferred: seekWaiter?.eventID = nil
     case .stalled, .rejected, .superseded: resolveSeekWaiter(false)
     case .began: break
-    }
-  }
-
-  /// 回到前台：引擎在后台释放了画面，先在原位置重建。`playing` 为真时重建后接着播。
-  private func restoreVideo(playing: Bool) {
-    guard let engine else { return }
-    let restoringGeneration = generation
-    Task { [weak self] in
-      do {
-        try await engine.reloadAtCurrentPosition(applying: {
-          $0.autoplay = playing
-          // 去了系统设置开关读屏再回来：这次重建顺带把图片字幕识别换成当前状态，不另开一次重建。
-          $0.recognizesBitmapSubtitleText = UIAccessibility.isVoiceOverRunning
-        })
-      } catch is CancellationError {
-      } catch {
-        guard let self, restoringGeneration == self.generation else { return }
-        Logger.warning("[Playback] 回到前台后重建画面失败: \(PlaybackLog.redacted(String(describing: error)))")
-      }
     }
   }
 
@@ -2141,7 +2196,7 @@ enum PlaybackEngineLog {
     for (key, value) in payload.headers where key.lowercased() == "cookie" {
       add(value.split(separator: ";").compactMap { pair in
         let parts = pair.split(separator: "=", maxSplits: 1)
-        return parts.count == 2 ? String(parts[1]) : nil
+        return parts.count == 2 ? parts[1].trimmingCharacters(in: .whitespaces) : nil
       })
     }
     for subtitle in payload.externalSubtitles {

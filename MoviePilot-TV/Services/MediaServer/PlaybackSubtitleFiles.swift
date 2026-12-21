@@ -4,7 +4,7 @@ import Foundation
 /// 每次实际播放文件独占目录。一次只准备当前选择的轨道，改选时由播放器取消旧下载。
 @MainActor
 final class PlaybackSubtitleFiles {
-  nonisolated deinit {}
+  nonisolated deinit { try? FileManager.default.removeItem(at: directory) }
   private let connection: any MediaServerConnection
   private let tracks: [ExternalSubtitle]
   private let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -90,9 +90,13 @@ final class PlaybackSubtitleFiles {
     guard decoded && ended else { throw invalid }
   }
 
-  func close() {
+  func retire() {
     closed = true
     files.removeAll()
+  }
+
+  func close() {
+    retire()
     try? FileManager.default.removeItem(at: directory)
   }
 }

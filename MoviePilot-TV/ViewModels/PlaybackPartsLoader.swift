@@ -343,7 +343,8 @@ extension PlaybackPlan {
         }
         return try await connection.prepareStream(for: file, version: .automatic)
       }
-      return try await selection.prepareStream(reopening: target?.file)
+      if let target { return try await selection.prepareStream(reopening: target.file) }
+      return try await selection.openFile()
     }
     var result = PreparedPlayback(
       connection: connection, stream: stream, episode: episode, moviePilot: moviePilot,

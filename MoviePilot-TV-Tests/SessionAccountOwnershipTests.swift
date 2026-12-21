@@ -1,3 +1,4 @@
+import AetherEngine
 import Combine
 import Kingfisher
 import UIKit
@@ -5402,6 +5403,117 @@ extension SessionAccountOwnershipTests {
     XCTAssertEqual(resumed, paused + 1)
   }
 
+  func testPlaybackForegroundAndPlayWaitForFreshHeadersAndHonorLastIntent() async throws {
+    enum Action { case foreground, playDuringRestore, pauseDuringRestore, stop, play }
+    for action in [Action.foreground, .playDuringRestore, .pauseDuringRestore, .stop, .play] {
+      let manager = try await login()
+      let api = manager.current
+      let url = try XCTUnwrap(URL(string: server + "/api/v1/mediaserver/stream"))
+      let engine = EngineSignalsStandIn()
+      let player = AetherPlayer(signalsForTesting: engine.signals, openStream: engine.openStream)
+      let keeper = try XCTUnwrap(ResourceCookieKeeper(scope: PlaybackScope(apiService: api), url: url) {
+        [weak player] headers in player?.updateRequestHeaders(headers)
+      })
+      defer { keeper.stop(); player.stop() }
+      player.resourceCookies = keeper
+      player.installHeadersForTesting = { _ in .installedForNextRebuild }
+      var restores: [Bool] = []
+      var headerReloads = 0
+      player.reloadHeadersForTesting = { headerReloads += 1 }
+      player.load(.init(media: .url(url)), startTime: nil, selection: .init())
+      try await engine.waitUntilEngineTakesOver(player)
+      engine.becomeReadyPaused()
+      try await waitForState { player.loadReturnedAt != nil }
+      await stub.waitForRequest(path: "/api/v1/user/current")
+      try await waitForState { !api.authRecovery.hasRecoveryAttempt }
+      XCTAssertTrue(keeper.needsRenewal)
+      let fresh = resourceCookie("fresh")
+      await stub.respond("/user/current", json: #"{"id":1,"name":"test-user","permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#,
+        headers: ["Set-Cookie": fresh + "; Path=/api/v1; HttpOnly"])
+      await stub.holdNext("/user/current")
+      if action == .play {
+        player.play()
+      } else {
+        player.restoreVideoForTesting = { [weak player] playing in
+          XCTAssertEqual(player?.loadedPayload?.headers["Cookie"], fresh)
+          restores.append(playing)
+          player?.restoreVideoForTesting = nil
+        }
+        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+      }
+      await stub.waitForRequest(path: "/api/v1/user/current", count: 2)
+      XCTAssertTrue(restores.isEmpty)
+      if action == .playDuringRestore || action == .pauseDuringRestore { player.play() }
+      if action == .pauseDuringRestore { player.pause() }
+      if action == .stop { player.stop(); keeper.stop() }
+      await stub.resumeHeld()
+      try await waitForState { !api.authRecovery.hasRecoveryAttempt }
+      switch action {
+      case .stop:
+        XCTAssertTrue(restores.isEmpty)
+        XCTAssertNil(player.loadedPayload)
+      case .play:
+        try await waitForState { headerReloads == 1 }
+        XCTAssertEqual(player.loadedPayload?.headers["Cookie"], fresh)
+      default:
+        try await waitForState { !restores.isEmpty }
+        XCTAssertEqual(restores, [action == .playDuringRestore])
+        XCTAssertEqual(headerReloads, 0)
+      }
+      let count = await count("/user/current")
+      XCTAssertEqual(count, 2)
+    }
+  }
+
+  func testPlaybackEmptyReplacementVaultChecksForMissingResourceOnceMore() async throws {
+    await configure()
+    await stub.setResourceCookie(resourceCookie("old"))
+    let manager = launch()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let api = manager.current
+    let url = try XCTUnwrap(URL(string: server + "/api/v1/mediaserver/stream"))
+    var updates: [[String: String]] = []
+    let keeper = try XCTUnwrap(ResourceCookieKeeper(scope: PlaybackScope(apiService: api), url: url) { updates.append($0) })
+    defer { keeper.stop() }
+    keeper.missingCookieDelayForTesting = 0
+    XCTAssertEqual(keeper.headers["Cookie"], resourceCookie("old"))
+    await stub.setResourceCookie(nil)
+    await stub.holdNext("/user/current")
+    _ = try await manager.reloginStoredSession()
+    await stub.waitForRequest(path: "/api/v1/user/current")
+    XCTAssertNil(keeper.headers["Cookie"], "新凭据不能沿用已经撤销的保管库")
+    await stub.respond("/user/current", json: #"{"id":1,"name":"test-user","permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#,
+      headers: ["Set-Cookie": resourceCookie("recovered") + "; Path=/api/v1; HttpOnly"])
+    await stub.resumeHeld()
+    try await waitForState { keeper.headers["Cookie"] == self.resourceCookie("recovered") }
+    XCTAssertEqual(updates.last?["Cookie"], resourceCookie("recovered"))
+    let probes = await count("/user/current")
+    XCTAssertEqual(probes, 2)
+  }
+
+  func testPlaybackCookieTimerSharesSessionRetryAfterTemporaryFailure() async throws {
+    let manager = try await login()
+    let api = manager.current
+    var now = Date()
+    api.authRecovery.nowForTesting = { now }
+    api.authenticationRetryDelaysForTesting = [0.12]
+    let url = try XCTUnwrap(URL(string: server + "/api/v1/mediaserver/stream"))
+    await stub.respond("/user/current", status: 503)
+    var updates: [[String: String]] = []
+    let keeper = try XCTUnwrap(ResourceCookieKeeper(scope: PlaybackScope(apiService: api), url: url) { updates.append($0) })
+    defer { keeper.stop() }
+    await stub.waitForRequest(path: "/api/v1/user/current")
+    try await waitForState { !api.authRecovery.isRecovering }
+    XCTAssertTrue(api.isAuthenticationRetryScheduledForTesting)
+    await stub.respond("/user/current", json: #"{"id":1,"name":"test-user","permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#,
+      headers: ["Set-Cookie": resourceCookie("retried") + "; Path=/api/v1; HttpOnly"])
+    now.addTimeInterval(1)
+    try await waitForState { keeper.hasResource }
+    XCTAssertEqual(updates, [["Cookie": resourceCookie("retried")]])
+    let attempts = await count("/user/current")
+    XCTAssertEqual(attempts, 2)
+  }
+
   func testPlaybackCookieTimerAndResumeRequireFreshResource() async throws {
     let manager = try await login()
     let api = manager.current
@@ -5435,6 +5547,28 @@ extension SessionAccountOwnershipTests {
 
 extension SessionAccountOwnershipTests {
   private static let subtitlePath = "/mediaserver/stream-subtitle"
+
+  func testSubtitleRejectsOversizedDeclaredLengthAndCancelsHeldBody() async throws {
+    let manager = try await login()
+    let api = manager.current
+    let url = try XCTUnwrap(URL(string: server + "/api/v1" + Self.subtitlePath + "?subtitle_id=film.srt"))
+    await stub.respond(Self.subtitlePath, data: Data([1]), headers: ["Content-Length": "100000000"])
+    do {
+      _ = try await api.playbackSubtitle(limit: 1024, address: { url })
+      XCTFail("超限时不应交付正文")
+    } catch let error as URLError { XCTAssertEqual(error.code, .dataLengthExceedsMaximum) }
+    await stub.respond(Self.subtitlePath, json: "字幕")
+    await stub.holdNext(Self.subtitlePath)
+    let pending = Task { try await api.playbackSubtitle(limit: 1024, address: { url }) }
+    await stub.waitForRequest(path: "/api/v1" + Self.subtitlePath, count: 2)
+    pending.cancel()
+    do {
+      _ = try await pending.value
+      XCTFail("取消下载后不能交付文件")
+    } catch is CancellationError {}
+    await stub.resumeHeld()
+  }
+
   private var subtitleServer: MediaServerConf { .init(name: "mp", type: "jellyfin", enabled: FlexibleBool(true)) }
 
   /// 沿用实际登录实例、连接池和清单生成的附件。测试可在下载途中替换目录或凭据。
