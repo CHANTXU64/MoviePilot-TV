@@ -24810,6 +24810,17 @@ extension PlaybackCoordinatorTests {
   }
 
   func testMPDiscExtraRetryUsesSecondaryClockOnBackupRoute() async throws {
+    try await checkMPDiscExtraRetry(syncMode: "none", paused: false)
+  }
+
+  func testMPDiscRetryStartsOnlyOnReturnToMainTitle() async throws {
+    for paused in [false, true] {
+      PlaybackURLProtocol.stub.reset()
+      try await checkMPDiscExtraRetry(syncMode: "session", paused: paused)
+    }
+  }
+
+  private func checkMPDiscExtraRetry(syncMode: String, paused: Bool) async throws {
     let (coordinator, _) = mpStreaming()
     PlaybackURLProtocol.stub.configure {
       $0.browse["mp|detail|42"] = #"{"item_id":"42","title":"电影","media_sources":[{"id":"disc","container":"iso","duration_ms":7200000}]}"#
@@ -24840,9 +24851,12 @@ extension PlaybackCoordinatorTests {
     session.handleCurrent(failure)
     XCTAssertEqual(session.interruption?.position, 87)
     XCTAssertEqual(session.streamURL?.host, "lan", "出画后中断要等用户选择")
+    let reporter = coordinator.reporterForTesting
+    await reporter.waitForQueued()
+    let beforeRetry = mpEvents.count
     PlaybackURLProtocol.stub.configure {
       let key = "mp|stream-info|42|disc"
-      $0.browse[key] = $0.browse[key]?.replacingOccurrences(of: #""session""#, with: #""none""#)
+      $0.browse[key] = $0.browse[key]?.replacingOccurrences(of: #""session""#, with: "\"\(syncMode)\"")
     }
     screen.retryPlayback()
     await coordinator.switchTaskForTesting?.value
@@ -24862,13 +24876,44 @@ extension PlaybackCoordinatorTests {
     session.handleCurrent(.updated)
     session.handleCurrent(.positionConfirmed(93, isPlaying: true))
     XCTAssertNil(screen.consumePlaybackNotice())
-    XCTAssertTrue(screen.selectDiscTitle(0))
+    await reporter.waitForQueued()
+    XCTAssertEqual(mpEvents.count, beforeRetry, "副标题不应提前开始正片会话")
+
+    func returnToMainTitle() async throws {
+      XCTAssertTrue(screen.selectDiscTitle(0))
+      try await engine.waitUntilEngineTakesOver(player)
+      engine.selectedDiscTitleID = 0
+      engine.finishReading(chapters: [])
+      try await waitUntil { player.isPlaybackReady && player.selectedDiscTitleID == 0 && player.reportedTracks.subtitle == -1 }
+      if paused { engine.pause() }
+      player.clockDidChange(2700, status: player.status, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+      await reporter.waitForQueued()
+    }
+
+    try await returnToMainTitle()
+    if syncMode == "none" {
+      XCTAssertEqual(screen.consumePlaybackNotice(), "本次不保存观看进度")
+      XCTAssertEqual(mpEvents.count, beforeRetry)
+      return
+    }
+    let started = mpEvents.dropFirst(beforeRetry)
+    XCTAssertEqual(started.compactMap { $0["event_name"] as? String }, paused ? ["Start", "Pause"] : ["Start"])
+    XCTAssertEqual(started.compactMap { $0["state"] as? String }, paused ? ["started", "paused"] : ["started"])
+    XCTAssertEqual(started.compactMap { $0["is_paused"] as? Bool }, paused ? [true, true] : [false])
+    XCTAssertEqual(started.compactMap { $0["position_ms"] as? Int }, paused ? [2700000, 2700000] : [2700000])
+
+    // 同一流再次切回，只刷新正片状态，不能再开一次会话。
+    XCTAssertTrue(screen.selectDiscTitle(1))
     try await engine.waitUntilEngineTakesOver(player)
-    engine.selectedDiscTitleID = 0
+    engine.selectedDiscTitleID = 1
     engine.finishReading(chapters: [])
-    try await waitUntil { player.isPlaybackReady && player.selectedDiscTitleID == 0 }
-    session.handleCurrent(.positionConfirmed(2700, isPlaying: true))
-    XCTAssertEqual(screen.consumePlaybackNotice(), "本次不保存观看进度")
+    try await waitUntil { screen.canControlPlayback && player.reportedTracks.subtitle == -1 }
+    await reporter.waitForQueued()
+    let beforeReturn = mpEvents.count
+    try await returnToMainTitle()
+    XCTAssertEqual(Array(mpEventNames.dropFirst(beforeReturn)), ["TimeUpdate"])
+    XCTAssertEqual(mpEvents.last?["is_paused"] as? Bool, paused)
+    XCTAssertEqual(mpEvents.last?["position_ms"] as? Int, 2700000)
   }
 
   func testRouteRetryCompletesAudioSelectionAfterProvisionalProbe() async throws {
@@ -25956,6 +26001,57 @@ extension PlaybackCoordinatorTests {
       await coordinator.reporterForTesting.waitForQueued()
       XCTAssertEqual(mpEventNames, confirmed ? ["Start", "Stop"] : [])
       XCTAssertEqual(mpEvents.compactMap { $0["position_ms"] as? Int }, confirmed ? [0, 0] : [])
+    }
+  }
+
+  func testMPConfirmedZeroPauseAndStopUseTheSamePosition() async throws {
+    let (coordinator, _, session) = try await mpProgressSession()
+    let reporter = coordinator.reporterForTesting
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(0, isPlaying: true))
+    session.handleCurrent(.statusChanged(.paused))
+    await reporter.waitForQueued()
+    XCTAssertEqual(mpEventNames, ["Start", "Pause"])
+    coordinator.endCurrentSession()
+    await reporter.waitForQueued()
+    XCTAssertEqual(mpEventNames, ["Start", "Pause", "Stop"])
+    XCTAssertEqual(mpEvents.compactMap { $0["position_ms"] as? Int }, [0, 0, 0])
+    XCTAssertEqual(mpEvents.compactMap { $0["state"] as? String }, ["started", "paused", "stopped"])
+  }
+
+  func testMPFirstClockUsesCurrentTransportBeforeQueuedStatusChange() async throws {
+    for (paused, rapidToggle) in [(false, false), (true, false), (false, true), (true, true)] {
+      PlaybackURLProtocol.stub.reset()
+      let (coordinator, _, session) = try await mpProgressSession()
+      let engine = EngineSignalsStandIn()
+      let player = AetherPlayer(signalsForTesting: engine.signals, openStream: engine.openStream)
+      session.usePlayerForTesting(player)
+      var delivered: [AetherPlayer.Status] = []
+      let observation = player.observe { event, _ in
+        if case .statusChanged(let status) = event { delivered.append(status) }
+      }
+      defer { observation.cancel() }
+      session.start(autoplay: paused)
+      try await engine.waitUntilEngineTakesOver(player)
+      if paused { engine.finishReading(chapters: []) } else { engine.becomeReadyPaused() }
+      try await waitUntil { delivered.last == (paused ? .playing : .paused) && player.reportedTracks.subtitle == -1 }
+      let before = delivered.count
+      engine.hasFirstFrame = true
+      if rapidToggle {
+        engine.publishTransport(paused ? .paused : .playing)
+        engine.publishTransport(paused ? .playing : .paused)
+      }
+      engine.publishTransport(paused ? .paused : .playing)
+      XCTAssertNotEqual(delivered.last, player.status)
+      // 播放中缓冲时 isPlaying 也为 false，不能用它推断暂停。
+      player.clockDidChange(61, status: player.status, hasFirstFrame: true, isSeeking: false, isBuffering: !paused)
+      try await waitUntil { delivered.count == before + (rapidToggle ? 3 : 1) }
+      XCTAssertEqual(delivered.last, player.status)
+      await coordinator.reporterForTesting.waitForQueued()
+      XCTAssertEqual(mpEventNames, paused ? ["Start", "Pause"] : ["Start"])
+      XCTAssertEqual(mpEvents.compactMap { $0["is_paused"] as? Bool }, paused ? [true, true] : [false])
+      coordinator.endCurrentSession()
+      await coordinator.reporterForTesting.waitForQueued()
     }
   }
 

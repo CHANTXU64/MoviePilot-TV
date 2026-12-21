@@ -622,6 +622,16 @@ final class PlaybackSession: Identifiable {
   #endif
 
   private func confirmViewingPosition(_ position: Double, isPlaying: Bool) {
+    let returningToMain = mainProgress.isAwayFromMainTitle
+    if returningToMain {
+      if restoreClampedMainTitleIfNeeded() { return }
+      if isPlayingSecondaryTitle {
+        mainProgress.confirmSecondaryPosition(position)
+        return
+      }
+      mainProgress.returnedToMainTitle()
+      observeProgressNotices()
+    }
     if case .afterSeek(let firstPlayingPosition, _) = viewingState {
       // 跳转后连续播满一小段才采用新位置，落在片尾里也一样：跳到片尾看几秒就退出、拖到最后几秒直接播完，
       // 都保留跳转前的进度；跳过尾声后接着看下去（含看完片尾）照常算看完。
@@ -633,18 +643,26 @@ final class PlaybackSession: Identifiable {
       viewingState = .watching
     }
     // 沿用当前载入代际的首个正片位置确认。请求受理、轨道就绪、首帧前退出都不产生版本记忆。
-    if mainProgress.confirmed == nil, case .manual(let id) = prepared.version.preference,
+    let first = mainProgress.confirmed == nil
+    if first, case .manual(let id) = prepared.version.preference,
       id == prepared.versionSource.id, !isPlayingExtra {
       versionStore.remember(
         id, for: currentFile, series: item.kind == .episode ? mainTrackIdentity : nil, in: mediaSources)
     }
-    let first = mainProgress.confirmed == nil
     mainProgress.confirm(position)
+
+    // 重试后可能在返回正片时才首次采用位置。已有会话才需要额外刷新正片状态。
+    let event: PlaybackReportEvent
     if first, case .withProgress = prepared.stream.reporting {
-      report(.start, isPaused: lastReportedPause)
-      // 开始事件不能代替暂停。首个位置确认前已暂停时，播放器不会再发一次状态变化。
-      if lastReportedPause { report(.progress(.pause), isPaused: true) }
+      event = .start
+    } else if returningToMain {
+      event = .progress(.timeUpdate)
+    } else {
+      return
     }
+    lastReportedPause = currentPauseState ?? lastReportedPause
+    report(event, isPaused: lastReportedPause)
+    if event == .start, lastReportedPause { report(.progress(.pause), isPaused: true) }
   }
 
   // MARK: - 播放器
@@ -738,19 +756,6 @@ final class PlaybackSession: Identifiable {
       guard isItemLoaded else { return }
       restart = nil
       if correctStartOvershootIfNeeded() { return }
-      if mainProgress.isAwayFromMainTitle {
-        if restoreClampedMainTitleIfNeeded() { return }
-        if isPlayingSecondaryTitle {
-          mainProgress.confirmSecondaryPosition(position)
-          return
-        }
-        mainProgress.returnedToMainTitle()
-        observeProgressNotices()
-        confirmViewingPosition(position, isPlaying: isPlaying)
-        lastReportedPause = player?.status == .paused
-        report(.progress(.timeUpdate), isPaused: lastReportedPause)
-        return
-      }
       confirmViewingPosition(position, isPlaying: isPlaying)
     case .tracksConfirmed(let choice):
       guard isItemLoaded, !isPlayingExtra else { return }
@@ -788,8 +793,19 @@ final class PlaybackSession: Identifiable {
     }
   }
 
+  /// 时钟同步到达，状态通知可能还在主队列里。缓冲时 isPlaying 也为 false，不能据此判断暂停。
+  private var currentPauseState: Bool? {
+    switch player?.status {
+    case .playing: false
+    case .paused: true
+    default: nil
+    }
+  }
+
   private func handlePauseChange(isPaused: Bool) {
     guard isItemLoaded, !mainProgress.isAwayFromMainTitle, isPaused != lastReportedPause else { return }
+    // 过时的状态变化不能用刚确认的新位置写回。
+    if case .withProgress = prepared.stream.reporting, let currentPauseState, currentPauseState != isPaused { return }
     lastReportedPause = isPaused
     report(.progress(isPaused ? .pause : .unpause), isPaused: isPaused)
   }
