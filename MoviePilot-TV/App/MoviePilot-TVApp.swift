@@ -14,7 +14,7 @@ struct MoviePilot_TVApp: App {
     Self.bootstrapLogging()
     let manager = SessionManager(
       shelfStore: TopShelfSharedStore.appGroupStore(),
-      searchSuggestionURL: SearchSuggestionStore.defaultStorageURL)
+      searchSuggestionURL: SearchSuggestionStore.defaultStorageURL, retainsAccounts: true)
     sessions = manager
     manager.accountData.searchSuggestions.activate(manager.current.accountData.searchAccount?.key)
   }
@@ -40,18 +40,21 @@ struct MoviePilot_TVApp: App {
 
 private struct ApplicationRoot: View {
   let manager: SessionManager
+  @State private var accountBook: SessionAccountBook
   @StateObject private var notifications: NotificationManager
   @StateObject private var topShelf: TopShelfManager
   @StateObject private var router = TopShelfNavigationRouter()
 
   init(manager: SessionManager) {
     self.manager = manager
+    _accountBook = State(initialValue: SessionAccountBook(manager: manager))
     _notifications = StateObject(wrappedValue: NotificationManager(manager: manager))
     _topShelf = StateObject(wrappedValue: TopShelfManager(manager: manager))
   }
 
   var body: some View {
     ContentView(viewModel: ContentViewModel(manager: manager))
+      .environment(\.accountBook, accountBook)
       .environmentObject(notifications)
       .environmentObject(topShelf)
       .environmentObject(router)

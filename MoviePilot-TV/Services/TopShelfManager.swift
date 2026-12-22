@@ -131,7 +131,7 @@ final class TopShelfManager: ObservableObject {
   }
 
   func start(refreshImmediately: Bool = true) {
-    guard !started else { return }
+    guard !started, !manager.awaitsLaunchSelection else { return }
     started = true
     manager.sessions.sink { [weak self] state in
       guard let self else { return }

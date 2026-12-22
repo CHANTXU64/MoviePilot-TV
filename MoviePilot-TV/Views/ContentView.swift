@@ -6,6 +6,7 @@ struct ContentView: View {
   @EnvironmentObject private var topShelfNavigationRouter: TopShelfNavigationRouter
   @EnvironmentObject private var topShelfManager: TopShelfManager
   @EnvironmentObject private var notificationManager: NotificationManager
+  @Environment(\.accountBook) private var accountBook
 
   init(viewModel: @autoclosure @escaping () -> ContentViewModel) {
     _viewModel = StateObject(wrappedValue: viewModel())
@@ -13,14 +14,23 @@ struct ContentView: View {
 
   var body: some View {
     ZStack {
-      if viewModel.canPresentContent {
+      if let accountBook, accountBook.awaitsLaunchSelection {
+        AccountPickerView(book: accountBook)
+      } else if viewModel.canPresentContent {
         let client = viewModel.sessionManager.current
         MainContentView(viewModel: viewModel, apiService: client)
           .environmentObject(client)
           .environmentObject(notificationManager.sender(for: client))
           .id(viewModel.sessionInstanceID)
       } else if viewModel.isPreparingStartupSession {
-        ProgressView("正在准备会话…")
+        if let account = accountBook?.enteringAccount {
+          AccountSwitchingView(account: account)
+        } else {
+          ProgressView("正在准备会话…")
+        }
+      } else if let accountBook, !accountBook.accounts.isEmpty {
+        // 退出登录、移除当前账号或需要重新登录时，先回到这台 Apple TV 上的账号列表。
+        AccountPickerView(book: accountBook)
       } else {
         LoginView(manager: viewModel.sessionManager)
       }
@@ -33,10 +43,16 @@ struct ContentView: View {
       blocksInteraction: viewModel.isOpeningTopShelf,
       didPresent: { viewModel.finishTopShelfOpening(id: $0) }
     ))
-    .task {
+    .task(id: viewModel.startupRequest) {
       updateTopShelfPriority()
-      topShelfManager.start()
+      if accountBook?.awaitsLaunchSelection != true { topShelfManager.start() }
       await viewModel.prepareStartupIfNeeded()
+    }
+    .onChange(of: accountBook?.awaitsLaunchSelection) { _, waiting in
+      if waiting == false {
+        updateTopShelfPriority()
+        topShelfManager.start()
+      }
     }
     .task(id: scenePhase == .active) {
       guard scenePhase == .active else { return }
@@ -146,7 +162,8 @@ struct SessionAlerts: ViewModifier {
 
   private var prompts: [Prompt] {
     // 主屏入口等待根弹窗关闭才能入栈。只收起弹窗，登录信息的保存决定仍留在管理器中。
-    guard !viewModel.isOpeningTopShelf else { return [] }
+    guard !viewModel.isOpeningTopShelf, !manager.awaitsLaunchSelection,
+      !manager.manualSwitch else { return [] }
     // 先完成启动核对，避免对已经失效的登录询问保存决定。
     let consent = viewModel.isPreparingStartupSession ? nil : manager.pendingPlaintextConsent
     return [

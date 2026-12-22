@@ -2230,7 +2230,7 @@ final class APIRequestRedirectTests: XCTestCase {
     try await waitUntil { notificationManager.isShowing }
     XCTAssertEqual(
       notificationManager.message,
-      "服务器要求跳转，登录验证已暂停。请在设置的“连接”中核对地址，修改地址需退出登录后重新填写。修好后下次操作时会自动重试。")
+      "服务器要求跳转，登录验证已暂停。请在设置中核对服务器地址。如需修改地址，请添加账号。修好后下次操作时会自动重试。")
     try await Task.sleep(for: .milliseconds(300))
     XCTAssertEqual(userCurrentRequestCount(), 1, "跳转拒绝后不应安排自动重试")
 

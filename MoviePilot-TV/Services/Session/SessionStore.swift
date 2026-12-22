@@ -208,7 +208,8 @@ final class SessionStore {
 
   // MARK: 启动恢复
 
-  func loadInitialSession() -> InitialSession {
+  func loadInitialSession(waitForSelection: Bool = false) -> InitialSession {
+    if waitForSelection { return loggedOutInitialSession(baseURL: Self.defaultBaseURL) }
     let storedBaseURL = Self.normalizedBaseURL(defaults.string(forKey: Self.serverURLKey))
     let fallbackBaseURL = storedBaseURL ?? Self.defaultBaseURL
     let persistedLoginDraft = loadLoginDraft()
@@ -260,7 +261,7 @@ final class SessionStore {
     return session
   }
 
-  func restoreAccount(_ id: UUID) -> InitialSession? {
+  func restoreAccount(_ id: UUID, switching: Bool = false) -> InitialSession? {
     guard let account = index.account(id) else { return nil }
     let stored = marker(for: id)
     if stored?.storage != .userDefaults { defaults.removeObject(forKey: Self.recordKey(id)) }
@@ -270,7 +271,7 @@ final class SessionStore {
       return nil
     }
     let result = restoreInitialSession(
-      from: marker, fallbackBaseURL: account.baseURL, loginDraft: nil, account: account)
+      from: marker, fallbackBaseURL: account.baseURL, loginDraft: nil, account: account, switching: switching)
     guard result.state.token != nil else {
       defaults.removeObject(forKey: Self.recordKey(id))
       return nil
@@ -281,7 +282,7 @@ final class SessionStore {
   private func restoreInitialSession(
     from marker: StoredSessionMarker,
     fallbackBaseURL: String,
-    loginDraft: LoginDraft?, account: StoredAccount? = nil
+    loginDraft: LoginDraft?, account: StoredAccount? = nil, switching: Bool = false
   ) -> InitialSession {
     guard marker.storage != .tombstone,
       let record = loadRecord(from: marker.storage, id: account?.id),
@@ -320,7 +321,7 @@ final class SessionStore {
         baseURL: normalizedURL,
         token: record.token,
         currentUser: restoredUser,
-        imageNamespace: record.imageNamespace,
+        imageNamespace: switching ? UUID().uuidString : record.imageNamespace,
         ownership: ownership,
         backendVersion: profile == nil ? .unknown : BackendVersion(record.lastConfirmedBackendVersion).pending
       ),
@@ -441,6 +442,11 @@ final class SessionStore {
   func marker(for id: UUID?) -> StoredSessionMarker? {
     guard let data = defaults.data(forKey: Self.markerKey(id)) else { return nil }
     return try? JSONDecoder().decode(StoredSessionMarker.self, from: data)
+  }
+
+  func savedStorage(for id: UUID) -> StoredSessionMarker.Storage? {
+    guard let storage = marker(for: id)?.storage, storage != .tombstone else { return nil }
+    return storage
   }
 
   func nextRevision(for id: UUID?) -> UInt64 {

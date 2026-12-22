@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import TVServices
 
 /// 页面和业务操作按实例判断归属。同账号换票保留快照，A → B → A 也不能让最早的快照重新有效。
 nonisolated struct APIServiceSessionSnapshot: Equatable, Hashable {
@@ -135,6 +136,19 @@ final class SessionManager: ObservableObject {
   private(set) var loginID = UUID()
   private var upgradingLogin = false
   private let retainsAccounts: Bool
+  static let selectAtLaunchKey = "accounts.selectAtLaunch"
+  let accountUpdates = PassthroughSubject<Void, Never>()
+  enum AccountOperationFailure { case switching, removal }
+  let accountOperationFailed = PassthroughSubject<AccountOperationFailure, Never>()
+  let receivedAvatar = PassthroughSubject<String?, Never>()
+  private(set) var awaitsLaunchSelection = false
+  private(set) var acceptsLaunchLink = false
+  private(set) var signInTarget: UUID?
+  private(set) var restoringAccountID: UUID?
+  private(set) var restorationRequest: UUID?
+  private(set) var manualSwitch = false
+  private(set) var unreadableAccounts = Set<UUID>()
+
   private var declinedForCurrentLogin = false
 
   #if TESTING
@@ -174,7 +188,11 @@ final class SessionManager: ObservableObject {
     self.accountData = AccountDataStore(
       defaults: store.defaults, shelfStore: shelfStore, searchSuggestionURL: searchSuggestionURL)
     configuration = sessionConfiguration.copy() as! URLSessionConfiguration
-    let initial = store.loadInitialSession()
+    let waits = retainsAccounts && store.index.accounts.count > 1
+      && store.defaults.bool(forKey: Self.selectAtLaunchKey)
+    awaitsLaunchSelection = waits
+    acceptsLaunchLink = waits
+    let initial = store.loadInitialSession(waitForSelection: waits)
     accountData.migrateGlobalPreferences(to: initial.state.profileKey)
     current = serviceType.init(
       state: initial.state, sessionConfiguration: configuration, cookies: [], mediaStores: mediaStores,
@@ -187,6 +205,16 @@ final class SessionManager: ObservableObject {
     current.sessionManager = self
     if session.token != nil {
       resumeCredentials(initial)
+      if retainsAccounts { restoringAccountID = recordID }
+    } else if retainsAccounts, !waits, store.hasIndex {
+      if let failed = store.index.account(store.index.restoreID) {
+        unreadableAccounts.insert(failed.id)
+        signInTarget = failed.id
+      } else if store.index.accounts.count == 1, let only = store.index.accounts.first,
+        store.savedStorage(for: only.id) == nil {
+        // 移除上次使用的人以后，仍有凭据的账号留给用户手动选择。
+        signInTarget = only.id
+      }
     } else if !store.hasIndex && !store.hasMarker {
       store.invalidateRecord(revision: 1, id: nil)
     }
@@ -218,11 +246,11 @@ final class SessionManager: ObservableObject {
     username: String,
     password: String,
     serverURL: String? = nil,
-    fromLoginPage: Bool = false
+    fromLoginPage: Bool = false, target: StoredAccount? = nil
   ) async throws -> Token {
     current.authRecovery.cancelRenewal()
     return try await performLogin(username: username, password: password, serverURL: serverURL,
-      fromLoginPage: fromLoginPage, renewing: false, attempt: UUID())
+      fromLoginPage: fromLoginPage, renewing: false, attempt: UUID(), target: target)
   }
 
   #if TESTING
@@ -240,7 +268,8 @@ final class SessionManager: ObservableObject {
   }
 
   private func performLogin(
-    username: String, password: String, serverURL: String?, fromLoginPage: Bool, renewing: Bool, attempt: UUID
+    username: String, password: String, serverURL: String?, fromLoginPage: Bool, renewing: Bool, attempt: UUID,
+    target: StoredAccount? = nil
   ) async throws -> Token {
     try Task.checkCancellation()
     let origin = current
@@ -274,6 +303,16 @@ final class SessionManager: ObservableObject {
     guard candidate == attempt, current === origin, session.credentialID == credential else {
       throw CancellationError()
     }
+    let profile = APIServiceSessionState.profile(baseURL: result.baseURL, user: result.token)
+    if let target {
+      try reloginTarget(id: target.id, login: target.loginID, owner: target.lastOwner)
+      guard profile == target.profileKey else {
+        throw APIError.serverMessage("登录返回了其他账号，请改用“添加账号”。")
+      }
+    }
+    if !renewing, retainsAccounts, profile == nil {
+      throw APIError.serverMessage("未取得用户编号，请检查服务器后重试。")
+    }
     candidate = nil
     replaceSession(
       baseURL: result.baseURL, token: result.token.access_token, currentUser: result.token,
@@ -302,6 +341,7 @@ final class SessionManager: ObservableObject {
       accountData.clearSearchRecords(for: account, onLogout: true)
     }
     endLogin(reason: .signedOut)
+    signInTarget = retainsAccounts && store.index.accounts.count == 1 ? recordID : nil
     loginDraft = nil
     store.clearLoginDraft()
     replaceSession(
@@ -324,6 +364,7 @@ final class SessionManager: ObservableObject {
       reason: reason
     )
     let hasRow = retainsAccounts && recordID != nil
+    signInTarget = hasRow ? recordID : nil
     endLogin(reason: reason == .mfaUnsupported ? .mfaUnsupported : .expired)
     if hasRow {
       store.clearLoginDraft()
@@ -468,6 +509,11 @@ final class SessionManager: ObservableObject {
     source: SessionUpdate = .login, check: AccountCheck? = nil
   ) {
     let previous = current
+    defer {
+      if verifiedPermissions, let currentUser, session.profileKey != nil {
+        receivedAvatar.send(currentUser.avatar)
+      }
+    }
     let normalizedURL = SessionStore.normalizedBaseURL(rawBaseURL) ?? session.baseURL
     let transition = SessionTransition(
       from: session, baseURL: normalizedURL, user: currentUser, source: source, check: check)
@@ -505,6 +551,16 @@ final class SessionManager: ObservableObject {
       }
     }
     let reuse = transition.reusesInstance
+    if source == .login {
+      if token != nil {
+        signInTarget = nil
+        if awaitsLaunchSelection { clearDeferredShelf() }
+      }
+      awaitsLaunchSelection = false
+      acceptsLaunchLink = false
+      restoringAccountID = nil
+      manualSwitch = false
+    }
     var next = APIServiceSessionState(
       baseURL: normalizedURL, token: token, currentUser: currentUser,
       imageNamespace: reuse ? session.imageNamespace : UUID().uuidString,
@@ -551,6 +607,7 @@ final class SessionManager: ObservableObject {
       }
       persistSession(next, username: username, password: password)
     }
+    if let recordID { unreadableAccounts.remove(recordID) }
     storedUsername = username
     storedPassword = password
     store.saveServerURL(normalizedURL)
@@ -634,6 +691,7 @@ final class SessionManager: ObservableObject {
     guard request == pendingPlaintextConsent, request.recordID == recordID,
       request.instanceID == session.instanceID, request.loginID == loginID else { return }
     pendingPlaintextConsent = nil
+    defer { accountUpdates.send() }
     guard allow else {
       declinedForCurrentLogin = true
       return
@@ -647,6 +705,7 @@ final class SessionManager: ObservableObject {
     guard current.isSessionUnchanged(from: snapshot), plaintextPermission.canRevoke,
       let profile = session.profileKey, let recordID else { return true }
     guard store.revokeConsent(for: profile) else { return false }
+    defer { accountUpdates.send() }
     plaintextPermission = .none
     if storageLocation == .userDefaults {
       if upgradingLogin {
@@ -821,5 +880,158 @@ final class SessionManager: ObservableObject {
     }
     storageLocation = .tombstone
     pendingPlaintextConsent = nil
+  }
+}
+
+extension SessionManager {
+  func beganChoosingAccount() { acceptsLaunchLink = false }
+
+  func consumeSignInTarget() {
+    signInTarget = nil
+    accountUpdates.send()
+  }
+
+  func finishAccountRestoration() {
+    restoringAccountID = nil
+    manualSwitch = false
+    accountUpdates.send()
+  }
+
+  /// 只有尚未操作的冷启动选择页能使用上次账号的卡片，不能根据卡片搜索其他账号。
+  func openLaunchAccount(for key: String?) -> Bool {
+    guard awaitsLaunchSelection, acceptsLaunchLink, let key,
+      let row = store.index.account(store.index.restoreID), row.id == store.index.lastUsedID,
+      row.cleanupIdentity?.shelfKey == key else { return false }
+    return activateAccount(row.id, fromLaunchCard: true)
+  }
+
+  @discardableResult
+  func activateAccount(_ id: UUID, fromLaunchCard: Bool = false) -> Bool {
+    if id == recordID, session.token != nil { return true }
+    guard !Task.isCancelled, let row = store.index.account(id) else { return false }
+    if !fromLaunchCard { beganChoosingAccount() }
+    // 选回上次登录等同于延迟冷启动恢复。手动选择仍需挡住核对期间迟到的卡片。
+    let resumingLastLogin = awaitsLaunchSelection && recordID == nil
+      && store.index.restoreID == id && store.index.lastUsedID == id
+    guard let initial = store.restoreAccount(id, switching: !resumingLastLogin) else {
+      unreadableAccounts.insert(id)
+      accountUpdates.send()
+      return false
+    }
+    // 索引可能还保留上一次登录的清理归属。卡片无法交接时，仍可手动进入这份登录。
+    if fromLaunchCard, initial.state.account?.shelfKey != row.cleanupIdentity?.shelfKey { return false }
+    var next = store.index
+    next.restoreID = id
+    next.lastUsedID = id
+    let old = store.index.account(recordID ?? store.index.restoreID)
+    guard store.saveIndex(next) else {
+      Logger.error("[Session] 无法更新切换目标")
+      accountOperationFailed.send(.switching)
+      return false
+    }
+    if !resumingLastLogin, let old { withdrawShelf(for: old) }
+    candidate = nil
+    awaitsLaunchSelection = false
+    acceptsLaunchLink = false
+    manualSwitch = !fromLaunchCard
+    restoringAccountID = id
+    restorationRequest = initial.state.instanceID
+    signInTarget = nil
+    unreadableAccounts.remove(id)
+    accountData.migrateGlobalPreferences(to: row.profileKey)
+    publishSession {
+      current.invalidate()
+      pendingPlaintextConsent = nil
+      declinedForCurrentLogin = false
+      plaintextPermission = .none
+      loginDraft = nil
+      storedUsername = initial.username
+      storedPassword = initial.password
+      recordFormatVersion = initial.formatVersion
+      storageLocation = initial.storage
+      let service = APIService(
+        state: initial.state, sessionConfiguration: configuration, cookies: [], mediaStores: mediaStores,
+        accountData: accountData)
+      service.sessionManager = self
+      current = service
+      resumeCredentials(initial)
+      store.saveServerURL(row.baseURL)
+    }
+    return true
+  }
+
+  private func withdrawShelf(for row: StoredAccount) {
+    if accountData.withdrawShelf(for: row) { TVTopShelfContentProvider.topShelfContentDidChange() }
+  }
+
+  private func clearDeferredShelf() {
+    if let old = store.index.account(store.index.restoreID) { withdrawShelf(for: old) }
+  }
+
+  /// 对话框固定的登录未变时，允许首次核对补齐归属，拒绝已经确认的归属发生变化。
+  func confirmedRow(id: UUID, login: UUID, owner: AccountOwner?) -> StoredAccount? {
+    guard let row = store.index.account(id), row.loginID == login,
+      owner == nil || owner == row.lastOwner else { return nil }
+    return row
+  }
+
+  @discardableResult
+  func reloginTarget(id: UUID, login: UUID, owner: AccountOwner?) throws -> StoredAccount {
+    guard let row = confirmedRow(id: id, login: login, owner: owner) else {
+      throw APIError.serverMessage("账号已更改，请返回重新选择。")
+    }
+    return row
+  }
+
+  @discardableResult
+  func removeAccount(_ target: StoredAccount) -> Bool {
+    guard let row = confirmedRow(id: target.id, login: target.loginID, owner: target.lastOwner) else { return false }
+    let isCurrent = recordID == row.id
+    let id = row.id
+    beganChoosingAccount()
+    guard store.revokeConsent(for: row.profileKey) else {
+      Logger.error("[Session] 未能清除个人授权，保留账号")
+      accountOperationFailed.send(.removal)
+      return false
+    }
+    store.discardRecord(id)
+    if isCurrent {
+      candidate = nil
+      current.invalidate()
+      pendingPlaintextConsent = nil
+      storageLocation = .tombstone
+    }
+    let registered = accountData.beginRemoval(of: row)
+    withdrawShelf(for: row)
+    var next = store.index
+    if registered {
+      next.accounts.removeAll { $0.id == id }
+      if next.lastUsedID == id { next.lastUsedID = nil }
+    }
+    if next.restoreID == id { next.restoreID = nil }
+    let saved = store.saveIndex(next)
+    unreadableAccounts.remove(id)
+    signInTarget = nil
+    if store.index.accounts.isEmpty { awaitsLaunchSelection = false }
+    if isCurrent {
+      loginDraft = nil
+      store.clearLoginDraft()
+      replaceSession(baseURL: session.baseURL, token: nil, currentUser: nil,
+        username: nil, password: nil, persist: false)
+      NotificationCenter.default.post(name: .sessionDidLogout, object: nil)
+    } else {
+      accountUpdates.send()
+    }
+    guard registered && saved else {
+      Logger.error("[Session] 移除未完成，保留账号行供重试")
+      accountOperationFailed.send(.removal)
+      return false
+    }
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      let cleared = accountData.retryTrialDeletions(for: row.profileKey)
+      if let active = session.account, cleared.contains(active.trialKey) { current.resetTrial() }
+    }
+    return true
   }
 }

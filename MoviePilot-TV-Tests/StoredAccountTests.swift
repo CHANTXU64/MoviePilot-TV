@@ -302,6 +302,23 @@ final class StoredAccountTests: XCTestCase {
     XCTAssertNil(keychain.items["sessionRecord.v2"])
   }
 
+  func testTokenOnlySettingsStayOnSystemWhenFirstAccountBecomesAvailable() throws {
+    keychain.canWrite = true
+    seedLegacy(id: nil)
+    let manager = launch(multiple: true)
+    let content = ContentViewModel(manager: manager)
+    let original = manager.current
+    content.selectedTab = .system
+    XCTAssertNil(manager.recordID)
+    try manager.acceptProbe(from: original, credential: original.session.credentialID,
+      user: user(1, token: "legacy-token"), check: AccountCheck(owner: .unavailable, settings: nil))
+    XCTAssertFalse(original.isValid)
+    XCTAssertNotNil(manager.recordID)
+    XCTAssertEqual(content.selectedTab, .system)
+    install(manager, id: 2, owner: .owner(second))
+    XCTAssertEqual(content.selectedTab, .home)
+  }
+
   private func seedServerAuthorizedPlaintext() {
     defaults.set(Data(#"{"revision":1,"storage":"userDefaults"}"#.utf8), forKey: "sessionMarker.v2")
     defaults.set("""

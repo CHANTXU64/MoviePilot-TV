@@ -2,7 +2,7 @@ import Foundation
 
 /// 失效标记和凭据独立于列表。列表能回答“移除谁”，不能证明该账号仍能登录。
 struct StoredAccount: Codable, Equatable, Identifiable {
-  enum SignInReason: String, Codable { case signedOut, expired, mfaUnsupported, notSaved }
+  nonisolated enum SignInReason: String, Codable { case signedOut, expired, mfaUnsupported, notSaved }
 
   let id: UUID
   let profileKey: String

@@ -74,6 +74,16 @@ class NotificationManager: ObservableObject {
       }
       .store(in: &cancellables)
 
+    manager.accountOperationFailed
+      .sink { [weak self] failure in
+        let message = switch failure {
+        case .switching: "未能切换账号，请重试。"
+        case .removal: "账号未能完全移除，请在账号列表中重试。"
+        }
+        self?.show(message: message, type: .error)
+      }
+      .store(in: &cancellables)
+
     manager.notifications(.detailAccessDenied)
       .sink { [weak self] _ in
         self?.showDetailAccessDenied()
@@ -113,7 +123,7 @@ class NotificationManager: ObservableObject {
     manager.notifications(.sessionRecoveryBlocked, onMainQueue: true)
       .sink { [weak self] _ in
         self?.show(
-          message: "服务器要求跳转，登录验证已暂停。请在设置的“连接”中核对地址，修改地址需退出登录后重新填写。修好后下次操作时会自动重试。",
+          message: "服务器要求跳转，登录验证已暂停。请在设置中核对服务器地址。如需修改地址，请添加账号。修好后下次操作时会自动重试。",
           type: .warning, duration: 10
         )
       }

@@ -280,7 +280,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     let rootPage = source[rootStart.lowerBound..<rootEnd.lowerBound]
 
     XCTAssertFalse(rootPage.contains("section(\"诊断\")"))
-    XCTAssertTrue(rootPage.contains("section(\"连接与APP信息\")"))
+    XCTAssertTrue(rootPage.contains("section(accountBook?.currentAccount == nil ? \"连接与APP信息\" : \"关于\")"))
     XCTAssertTrue(rootPage.contains("\"查看日志\""))
     XCTAssertTrue(rootPage.contains("push(.logs)"))
     XCTAssertTrue(source.contains("if page == .logs"))
@@ -301,7 +301,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertNotNil(source.range(of: "target = .logRecording"))
     XCTAssertTrue(source.contains("case logRecording"))
 
-    let section = try XCTUnwrap(rootPage.range(of: "section(\"连接与APP信息\")"))
+    let section = try XCTUnwrap(rootPage.range(of: "\"连接与APP信息\""))
     let changelog = try XCTUnwrap(rootPage.range(of: "push(.changelog)"))
     let logs = try XCTUnwrap(rootPage.range(of: "push(.logs)"))
     XCTAssertLessThan(section.lowerBound, changelog.lowerBound)

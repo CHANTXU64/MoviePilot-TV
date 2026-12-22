@@ -379,6 +379,9 @@ final class ContentViewModelBehaviorTests: XCTestCase {
       viewModel?.backendVersionWarning?.backendVersion == "v3.0.2"
     }
     XCTAssertNotEqual(viewModel?.backendVersionWarning?.id, displayed.warning.id)
+    service.baseURLForTesting = "https://other.content-view-model-tests.local"
+    XCTAssertNil(viewModel?.backendVersionWarning, "切服时同步收起上台服务器的提示")
+    XCTAssertNil(viewModel?.pendingBackendVersionWarning)
   }
 
   func testLegacyAcknowledgementMigratesWithoutShowingWarningAgain() async throws {

@@ -1,7 +1,7 @@
 import Foundation
 
 /// 已核实过的分区。未取得归属与确认服务器不提供 owner 是两种不同的状态。
-enum AccountOwner: Codable, Equatable {
+nonisolated enum AccountOwner: Codable, Equatable {
   case verified(String)
   case unsupported
 
@@ -10,7 +10,7 @@ enum AccountOwner: Codable, Equatable {
   }
 }
 
-struct AccountIdentity: Equatable {
+struct AccountIdentity: Codable, Equatable {
   let profileKey: String
   let owner: AccountOwner
 

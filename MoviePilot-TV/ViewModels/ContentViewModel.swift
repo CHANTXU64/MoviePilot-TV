@@ -65,6 +65,7 @@ class ContentViewModel: ObservableObject {
   /// 权限变化后仍可打开的主屏入口，等新导航栈就绪再续接。
   private var deferredRehandoffRoute: PendingTopShelfRoute?
   private var observedCredential: UUID?
+  @Published private(set) var startupRequest: UUID?
   private var didPrepareStartup = false
   private var isRefreshingStartupSession = false
   private var backendVersionCheckKey: BackendVersionCheckKey?
@@ -102,6 +103,10 @@ class ContentViewModel: ObservableObject {
     sessionInstanceID = apiService.session.instanceID
     updateAccountPermissionWarning(for: currentUser)
 
+    sessionManager.accountUpdates
+      .sink { [weak self] in self?.objectWillChange.send() }
+      .store(in: &cancellables)
+
     sessionManager.$current
       .map { $0.accountData.changes(for: [.focusEmphasis]) }
       .switchToLatest()
@@ -112,7 +117,17 @@ class ContentViewModel: ObservableObject {
     sessionManager.sessions
       .sink { [weak self] session in
         guard let self else { return }
+        if self.startupRequest != self.sessionManager.restorationRequest {
+          self.startupRequest = self.sessionManager.restorationRequest
+          self.isPreparingStartupSession = true
+          self.didPrepareStartup = false
+          self.isRefreshingStartupSession = false
+        }
         let sessionChanged = self.sessionInstanceID != session.instanceID
+        // 旧 token 离线进入设置后首次补齐编号，连接页随旧实例拆除，新实例回设置首页。
+        let returnToSettings = self.selectedTab == .system && self.isLoggedIn
+          && (self.currentUser?.user_id ?? 0) <= 0 && session.profileKey != nil
+          && !self.sessionManager.manualSwitch
         let credentialChanged = self.observedCredential != session.credentialID
         self.observedCredential = session.credentialID
         self.isLoggedIn = session.token != nil
@@ -121,6 +136,12 @@ class ContentViewModel: ObservableObject {
         // 已完成的交接随旧导航栈一起结束：先清理再判有效性，
         // 否则换账号会为一个早已结束的入口报过期、触发货架重建和提示。
         if sessionChanged {
+          // 同服换票也可能更换客户端，服务器版本提示沿用到本轮设置返回。
+          if (self.backendVersionWarningBaseURL ?? self.pendingBackendVersionWarning?.baseURL) != session.baseURL {
+            self.resetBackendVersionCheck()
+          }
+          self.pendingSettingsPage = nil
+          if self.sessionManager.manualSwitch { self.cancelTopShelfOpening() }
           if !self.isOpeningTopShelf {
             self.topShelfRoute = nil
           } else if let route = self.topShelfRoute,
@@ -169,7 +190,7 @@ class ContentViewModel: ObservableObject {
           }
         }
         self.selectedTab = Self.resolvedSelectedTab(
-          sessionChanged ? (self.topShelfRoute?.targetTab ?? .home) : self.selectedTab,
+          sessionChanged ? (self.topShelfRoute?.targetTab ?? (returnToSettings ? .system : .home)) : self.selectedTab,
           visibleTabs: self.visibleTabs
         )
         let profileIdentity = session.currentUser.map {
@@ -301,6 +322,7 @@ class ContentViewModel: ObservableObject {
   /// 硬超时只在激活期间计时，离开激活就停掉，回到激活时正在交接的入口重新计满。
   /// 后台的时间不能算进去，否则计时可能抢在激活回调之前结束交接，焦点还停在 Tab 栏。
   func scenePhaseDidChange(_ phase: ScenePhase) {
+    if phase == .background { sessionManager.beganChoosingAccount() }
     isSceneActive = phase == .active
     guard isSceneActive else {
       topShelfOpeningWatchdog?.cancel()
@@ -322,6 +344,13 @@ class ContentViewModel: ObservableObject {
   func handleTopShelfURL(
     _ url: URL, router: TopShelfNavigationRouter
   ) -> TopShelfURLOpening {
+    if sessionManager.awaitsLaunchSelection {
+      guard let payload = TopShelfDeepLink.payload(from: url), PendingTopShelfRoute(payload: payload) != nil
+      else { return .unrecognized }
+      guard !CostlyModalPresentation.isPresenting,
+        sessionManager.openLaunchAccount(for: payload.accountKey) else { return .interrupted }
+    }
+    guard !sessionManager.manualSwitch else { return .interrupted }
     guard
       router.handle(url, currentSessionID: apiService.session.imageNamespace),
       let route = router.pendingRoute
@@ -598,10 +627,13 @@ class ContentViewModel: ObservableObject {
     didPrepareStartup = true
 
     if apiService.isLoggedIn {
+      let request = startupRequest
       // 有持久化会话时先占住启动门，避免旧权限状态先构造主界面。
       isRefreshingStartupSession = true
       isPreparingStartupSession = true
       await apiService.refreshCurrentUserForStartup()
+      guard startupRequest == request else { return }
+      sessionManager.finishAccountRestoration()
       isPreparingStartupSession = false
       isRefreshingStartupSession = false
       isLoggedIn = apiService.isLoggedIn

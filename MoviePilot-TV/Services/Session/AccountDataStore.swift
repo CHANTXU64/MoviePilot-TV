@@ -113,6 +113,12 @@ final class AccountDataStore {
 
   let defaults: UserDefaults
   private let shelfStore: TopShelfSharedStore?
+  private struct TrialDeletion: Codable {
+    let account: AccountIdentity
+    let binding: AccountOwnership.TrialMigration?
+  }
+  private static let deletionsKey = "episodeTrial.pendingDeletions.v1"
+  private var trialDeletions: [String: TrialDeletion] = [:]
   private let updates = PassthroughSubject<(String, Set<AccountPreferenceID>), Never>()
 
   let searchHistory: SearchHistoryStore
@@ -126,6 +132,80 @@ final class AccountDataStore {
     searchSuggestions = SearchSuggestionStore(storageURL: searchSuggestionURL, deletionDefaults: defaults)
     self.defaults = defaults
     self.shelfStore = shelfStore
+    if let data = defaults.data(forKey: Self.deletionsKey) {
+      do {
+        trialDeletions = try JSONDecoder().decode([String: TrialDeletion].self, from: data)
+        retryTrialDeletions()
+      } catch { Logger.error("[试看] 无法读取待移除记录") }
+    }
+  }
+
+  func withdrawShelf(for row: StoredAccount) -> Bool {
+    do {
+      return try shelfStore?.clearAccount(row.cleanupIdentity?.shelfKey, imageNamespace: row.imageNamespace) == true
+    } catch {
+      Logger.error("[TopShelf] 未能撤下原账号的主屏内容")
+      return false
+    }
+  }
+
+  /// 在账号行消失之前固定删除范围。重加后只重试未完成的分区，不清理新写入的偏好和搜索。
+  func beginRemoval(of row: StoredAccount) -> Bool {
+    if let account = row.cleanupIdentity {
+      if trialDeletions[account.trialKey] == nil {
+        var next = trialDeletions
+        next[account.trialKey] = TrialDeletion(account: account, binding: row.trialMigration)
+        guard saveTrialDeletions(next) else { return false }
+      }
+      clearSearchRecords(for: account, onLogout: true)
+    }
+    clearPreferences(for: row.profileKey)
+    return true
+  }
+
+  /// 删除意图可读回后才能移除账号行，撤销意图可读回后才能让重加的账号写入新试看。
+  private func saveTrialDeletions(_ next: [String: TrialDeletion]) -> Bool {
+    if next.isEmpty {
+      defaults.removeObject(forKey: Self.deletionsKey)
+      guard defaults.object(forKey: Self.deletionsKey) == nil else { return false }
+    } else {
+      guard let data = try? JSONEncoder().encode(next) else { return false }
+      defaults.set(data, forKey: Self.deletionsKey)
+      guard defaults.data(forKey: Self.deletionsKey) == data else { return false }
+    }
+    trialDeletions = next
+    return true
+  }
+
+  fileprivate func deletionPending(_ account: AccountIdentity) -> Bool {
+    trialDeletions[account.trialKey] != nil || trialDeletions.values.contains { $0.binding?.source == account.trialKey }
+  }
+
+  private func blocksMigration(to account: AccountIdentity) -> Bool {
+    if deletionPending(account) { return true }
+    guard !trialDeletions.isEmpty, case .verified = account.owner else { return false }
+    let fallback = AccountIdentity(profileKey: account.profileKey, owner: .unsupported)
+    return trialDeletions[fallback.trialKey] != nil
+      && EpisodeTrialStorage.incomingJournalSources(for: account, defaults: defaults).contains(fallback.trialKey)
+  }
+
+  @discardableResult
+  func retryTrialDeletions(for profile: String? = nil) -> Set<String> {
+    var affected = Set<String>()
+    for (key, deletion) in trialDeletions where profile == nil || deletion.account.profileKey == profile {
+      var ownership = AccountOwnership(trialMigration: deletion.binding)
+      do {
+        let cleared = try EpisodeTrialStorage.clear(deletion.account, ownership: &ownership, defaults: defaults)
+        var next = trialDeletions
+        next[key] = nil
+        guard saveTrialDeletions(next) else {
+          Logger.warning("[试看] 未能撤销待删除标记，保留分区隔离")
+          continue
+        }
+        affected.formUnion(cleared)
+      } catch { Logger.warning("[试看] 账号数据未清理完，稍后重试") }
+    }
+    return affected
   }
 
   // MARK: - 偏好通知与升级
@@ -208,7 +288,7 @@ final class AccountDataStore {
 
   /// 目标分区自身正在迁出，或存在明确指向它的未完成迁入日志时，分区均不可打开或写入。
   func hasPendingTrialJournal(for account: AccountIdentity) -> Bool {
-    EpisodeTrialStorage.hasOutgoingJournal(for: account, defaults: defaults)
+    deletionPending(account) || EpisodeTrialStorage.hasOutgoingJournal(for: account, defaults: defaults)
       || EpisodeTrialStorage.incomingJournalSource(for: account, defaults: defaults) != nil
   }
 
@@ -216,6 +296,7 @@ final class AccountDataStore {
   func hasResumableTrialMigration(for state: APIServiceSessionState) -> Bool {
     guard state.canMaintainAccount else { return false }
     if state.pendingTrialMigration != nil { return true }
+    if let account = state.account, blocksMigration(to: account) { return true }
     guard let account = state.account, case .verified = account.owner else { return false }
     return EpisodeTrialStorage.incomingJournalSource(for: account, defaults: defaults) != nil
   }
@@ -227,6 +308,12 @@ final class AccountDataStore {
   func prepareTrialPartition(
     for account: AccountIdentity, ownership: inout AccountOwnership
   ) -> TrialPartitionPreparation {
+    if blocksMigration(to: account) {
+      retryTrialDeletions(for: account.profileKey)
+      if blocksMigration(to: account) {
+        return TrialPartitionPreparation(upgradedFromLegacy: false, migrationCompleted: false)
+      }
+    }
     // 1. 核实目标归属后立即绑定尚未定目标的 migrationSource，避免第一份迁入日志重试失败时
     //    把第二来源留在未绑定的 migrationSource 里（否则换账号可能误认领，同账号续期则会丢失）。
     ownership.bindTrialMigration(to: account)
@@ -675,12 +762,12 @@ final class AccountDataScope {
   }
 
   func readTrialData(_ slot: EpisodeTrialStorage.Slot, for account: AccountIdentity) -> Data? {
-    guard let service = validService, service.session.account == account else { return nil }
+    guard let service = validService, service.session.account == account, !store.deletionPending(account) else { return nil }
     return store.defaults.data(forKey: EpisodeTrialStorage.key(for: account, slot: slot))
   }
 
   func readTrialFlag(_ slot: EpisodeTrialStorage.Slot, for account: AccountIdentity) -> Bool {
-    guard let service = validService, service.session.account == account else { return false }
+    guard let service = validService, service.session.account == account, !store.deletionPending(account) else { return false }
     return store.defaults.bool(forKey: EpisodeTrialStorage.key(for: account, slot: slot))
   }
 
