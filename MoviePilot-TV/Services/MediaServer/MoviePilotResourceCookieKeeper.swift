@@ -35,17 +35,21 @@ final class MoviePilotResourceCookieKeeper: PlaybackRouteCredentials {
   }
 
   var headers: [String: String] { request.header.map { ["Cookie": $0] } ?? [:] }
+  var requestCookieVault: ResourceCookieVault? { vault }
   var isReady: Bool { request.hasResource }
   var isActive: Bool { observation != nil && scope.canContinue }
 
   private func observe(_ updated: ResourceCookieVault) {
     guard isActive, let api = scope.apiService, updated === api.requestCookieVault else { return }
     let latest = updated.request(for: url)
-    guard updated !== vault || updated.isRevoked || !latest.matchesResources(of: request) else { return }
-    let previous = headers
+    let replaced = updated !== vault
+    let credentialsChanged = replaced || updated.isRevoked || !latest.matchesResources(of: request)
+    let headerChanged = latest.header != request.header
     vault = updated
     request = latest
-    if previous != headers { onChange?(headers) }
+    // 代理 Cookie 单独变化只影响下一次读取，不唤醒等候资源令牌的请求，也不重置续期定时器。
+    guard credentialsChanged else { return }
+    if headerChanged || replaced { onChange?(headers) }
     schedule()
   }
 

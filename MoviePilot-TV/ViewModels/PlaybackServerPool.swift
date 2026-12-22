@@ -25,9 +25,15 @@ final class PlaybackScope {
     fileprivate var account: EmbyAccountBinding?
     fileprivate var observedAt: ContinuousClock.Instant?
     fileprivate var accountReadAt: ContinuousClock.Instant?
-    var unbound: Bool { account?.status == .unbound }
-    var hasPersonalBinding: Bool { account?.status == .bound && loss == nil }
+    var hasPersonalBinding: Bool { account?.status == .bound && account?.isReadable == true && loss == nil }
+
+    func needsCheck(after foreground: ContinuousClock.Instant?, now: ContinuousClock.Instant = .now) -> Bool {
+      guard let accountReadAt else { return true }
+      if let foreground, accountReadAt < foreground { return true }
+      return accountReadAt.duration(to: now) >= .seconds(PlaybackServerPool.connectionTTL)
+    }
   }
+  var returnedToForegroundAt: ContinuousClock.Instant?
   private var bindings: [PlaybackServer.Destination: Binding] = [:]
   fileprivate var replaceBindingTarget: ((PlaybackServer, EmbyAccountBinding?) -> PlaybackServer?)?
 
@@ -86,6 +92,18 @@ final class PlaybackScope {
   func directBinding(for name: String) -> EmbyAccountBinding? {
     guard let server = catalog?.server(named: name), server.access == .embyDirect else { return nil }
     return bindings[server.destination]?.account
+  }
+
+  /// 只认可本次请求确认、且仍属于当前目录目标的个人身份。另一台服务器的全服查询可能先返回。
+  func personalBindingStatus(for server: PlaybackServer) async -> EmbyAccountBinding.Status? {
+    guard let entries = try? await fetchMediaServerBindings(checking: server.name),
+      catalog?.servers.contains(server) == true else { return nil }
+    let matches = entries.filter { $0.server == server.name && $0.serverType == server.type.lowercased() }
+    guard matches.count == 1, let account = matches.first?.binding else { return nil }
+    let current = binding(for: server)
+    guard current.account == account else { return nil }
+    if account.status == .bound { return current.hasPersonalBinding ? .bound : nil }
+    return account.status
   }
 
   /// 绑定接口一次返回所有服务器。其他直连目标也可能已经建连，当前连接则由 /Users 核实后再发布。

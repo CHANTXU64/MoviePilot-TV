@@ -69,8 +69,8 @@ struct EmbyConnector: MediaServerConnector {
     } else if fetched.first?.status == .unreadable || (fetched.isEmpty && prior?.binding?.status == .unreadable) {
       effectiveBinding = .unreadable
     } else {
-      // 等待 /Users 期间另一台服务器可能已拿到更新的全服绑定。
-      effectiveBinding = (moved ? nil : scope.directBinding(for: server.name)) ?? fetched.first ?? prior?.binding
+      // 等待 /Users 期间另一台服务器可能已拿到更新的全服绑定。查询失败或缺少本服记录不能证明未绑定。
+      effectiveBinding = (moved ? nil : scope.directBinding(for: server.name)) ?? fetched.first ?? prior?.binding ?? .unreadable
     }
     guard let account = EmbyPlaybackAccount(
       users: users, preferredNames: [preferredUserName, config.username], binding: effectiveBinding, previous: prior)

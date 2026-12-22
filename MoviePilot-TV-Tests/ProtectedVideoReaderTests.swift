@@ -76,6 +76,50 @@ final class ProtectedVideoReaderTests: XCTestCase {
     XCTAssertFalse(try XCTUnwrap(requests.all.last).contains("cookie:"))
   }
 
+  func testProxyCookieRotationAndDeletionAffectOnlyFutureRanges() async throws {
+    let requests = Requests()
+    let server = try await PlaybackHTTPFixture.start { request in
+      requests.record(request)
+      return Self.range(request, data: Data(0..<6), limit: 2)
+    }
+    defer { server.cancel() }
+    let url = try url(server)
+    let vault = ResourceCookieVault()
+    func install(_ cookie: String) throws {
+      let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+        headerFields: ["Set-Cookie": cookie + "; Path=/stream"]))
+      vault.update(from: response, for: url)
+    }
+    let resource = "mp=header.eyJwdXJwb3NlIjoicmVzb3VyY2UifQ.signature"
+    try install(resource)
+    try install("proxy=old")
+    let reader = ProtectedVideoReader(url: url, headers: ["Cookie": try XCTUnwrap(vault.cookieHeader(for: url))],
+      cookieVault: vault, probeDisc: false) { _ in XCTFail("代理 Cookie 不能触发资源续期") }
+    defer { reader.retire() }
+    func read(_ expected: UInt8) async {
+      await Task.detached {
+        var byte: UInt8 = 0
+        XCTAssertEqual(reader.read(&byte, size: 1), 1)
+        XCTAssertEqual(byte, expected)
+      }.value
+    }
+    await read(0)
+    try install("proxy=new")
+    await read(1)
+    XCTAssertEqual(requests.all.count, 1)
+    await read(2)
+    try install("proxy=; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
+    await read(3)
+    XCTAssertEqual(requests.all.count, 2)
+    await read(4)
+    let logged = requests.all
+    XCTAssertEqual(logged.count, 3)
+    XCTAssertTrue(logged.allSatisfy { $0.contains(resource.lowercased()) })
+    XCTAssertTrue(logged.first?.contains("proxy=old") == true)
+    XCTAssertTrue(logged.dropFirst().first?.contains("proxy=new") == true)
+    XCTAssertFalse(try XCTUnwrap(logged.last).contains("proxy="))
+  }
+
   func testRedirectDropsSecretsAndForeign401DoesNotRenew() async throws {
     let requests = Requests()
     let destination = try await PlaybackHTTPFixture.start { request in
@@ -291,8 +335,11 @@ extension ProtectedVideoReaderTests {
     defer { server.cancel() }
     let start = try url(server)
     bounce.withLock { $0 = start.appendingPathComponent("back") }
-    let headers = ["Cookie": "fake", "X-Plex-Token": "fake", "Authorization": "Bearer fake"]
-    let reader = ProtectedVideoReader(url: start, headers: headers, probeDisc: false) { _ in
+    let vault = ResourceCookieVault()
+    vault.update(from: try XCTUnwrap(HTTPURLResponse(url: start, statusCode: 200, httpVersion: nil,
+      headerFields: ["Set-Cookie": "fake=current; Path=/"])), for: start)
+    let headers = ["Cookie": "fake=old", "X-Plex-Token": "fake", "Authorization": "Bearer fake"]
+    let reader = ProtectedVideoReader(url: start, headers: headers, cookieVault: vault, probeDisc: false) { _ in
       challenges.record("401")
     }
     defer { reader.retire() }
@@ -302,7 +349,7 @@ extension ProtectedVideoReaderTests {
     }.value
     XCTAssertEqual(log.all.count, 3)
     guard log.all.count == 3 else { return }
-    XCTAssertTrue(log.all[0].contains("cookie: fake"))
+    XCTAssertTrue(log.all[0].contains("cookie: fake=current"))
     XCTAssertFalse(log.all[1].contains("fake"))
     XCTAssertFalse(log.all[2].contains("cookie: fake"), "跳回重发 Cookie")
     XCTAssertFalse(log.all[2].contains("x-plex-token: fake"), "跳回重发 Plex Token")
@@ -563,8 +610,13 @@ extension ProtectedVideoReaderTests {
 
   func testRepeatedShortDisconnectsBackOffAndStopWithinOneWindow() async throws {
     let requests = Requests()
+    let consumed = OSAllocatedUnfairLock(initialState: 0)
     let server = try await PlaybackHTTPFixture.start { request in
       requests.record(request)
+      // 截断时 URLSession 可能没有交付最后一个字节。下一次 Range 必须从播放器实际读到的位置开始。
+      let offset = consumed.withLock { $0 }
+      XCTAssertTrue(request.lowercased().contains("range: bytes=\(offset)-"), "应从第 \(offset) 字节续读")
+      if requests.all.count == 1 { return Self.range(request, data: Data(0..<128), limit: 1) }
       return Self.range(request, data: Data(0..<128), disconnectAfter: 1)
     }
     defer { server.cancel() }
@@ -573,18 +625,19 @@ extension ProtectedVideoReaderTests {
     let start = ContinuousClock.now
     await Task.detached {
       var byte: UInt8 = 0
-      for _ in 0..<8 {
-        if reader.read(&byte, size: 1) < 0 { return }
+      for index in 0..<9 {
+        let count = reader.read(&byte, size: 1)
+        if count < 0 { return }
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(byte, UInt8(index))
+        consumed.withLock { $0 += 1 }
       }
       XCTFail("重复断线不能无限续读")
     }.value
     let elapsed = start.duration(to: .now)
     XCTAssertGreaterThanOrEqual(elapsed, .seconds(8))
     XCTAssertLessThan(elapsed, .seconds(13))
-    XCTAssertTrue((4...7).contains(requests.all.count))
-    for (index, request) in requests.all.enumerated() {
-      XCTAssertTrue(request.contains("range: bytes=\(index)-"))
-    }
+    XCTAssertTrue((4...7).contains(requests.all.dropFirst().count))
     XCTAssertEqual(reader.failure?.kind, "sourceOpenFailed")
   }
 }

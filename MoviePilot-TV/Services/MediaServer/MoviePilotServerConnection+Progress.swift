@@ -13,13 +13,15 @@ extension MoviePilotServerConnection {
     private var sequence = 0
     private var authorization = UUID()
     private var writeConditions: AnyCancellable?
-    @Published private var stopped = false
+    private enum StopReason { case invalid, unconfirmed }
+    @Published private var stopped: StopReason?
 
     var progressNotices: AnyPublisher<String?, Never> {
       $stopped.combineLatest(binding.$loss)
         .map { stopped, loss in
           if loss == .changed { return "账号绑定已变更，后续观看进度将不再保存" }
-          return stopped || loss != nil ? "账号绑定已失效，后续观看进度将不再保存" : nil
+          if stopped == .unconfirmed, loss == nil { return "无法确认媒体服务器账号绑定，后续观看进度将不再保存" }
+          return stopped != nil || loss != nil ? "账号绑定已失效，后续观看进度将不再保存" : nil
         }
         .removeDuplicates()
         .eraseToAnyPublisher()
@@ -44,15 +46,33 @@ extension MoviePilotServerConnection {
     }
 
     var writeAuthorization: UUID? {
-      guard !stopped, binding.loss == nil, hasWriteAccess, (try? client.validate()) != nil else { return nil }
+      guard stopped == nil, binding.loss == nil, !client.requiresPersonalBinding || binding.hasPersonalBinding,
+        hasWriteAccess, (try? client.validate()) != nil else { return nil }
       return authorization
+    }
+
+    /// 进度队列串行执行。恢复、结束和过期后的第一笔写入先核对个人绑定，旧流不能接管新绑定。
+    private func verifyBinding(for event: PlaybackReportEvent, authorization: UUID) async -> Bool {
+      guard client.requiresPersonalBinding else { return true }
+      guard event == .progress(.unpause) || event == .stopped
+        || binding.needsCheck(after: client.scope.returnedToForegroundAt) else { return true }
+      let status = await SessionOperation.$isBackground.withValue(true) {
+        await client.scope.personalBindingStatus(for: client.server)
+      }
+      guard !Task.isCancelled, writeAuthorization == authorization else { return false }
+      guard status == .bound, client.scope.binding(for: client.server) === binding else {
+        stopped = .unconfirmed
+        return false
+      }
+      return true
     }
 
     func send(
       _ event: PlaybackReportEvent, progress: WatchProgress, isPaused: Bool, tracks: PlaybackTrackIndices
     ) async {
       guard let authorization = writeAuthorization, progress.itemID == itemID,
-        let position = Self.milliseconds(progress.positionSeconds) else { return }
+        let position = Self.milliseconds(progress.positionSeconds),
+        await verifyBinding(for: event, authorization: authorization) else { return }
       let duration = progress.durationSeconds.flatMap(Self.milliseconds)
       sequence += 1
       let request = ProgressRequest(
@@ -66,7 +86,7 @@ extension MoviePilotServerConnection {
         let receipt: ApiResponse<ProgressReceipt> = try await write(
           "/mediaserver/progress", body: request, authorization: authorization)
         // MP 可能已经用服务器默认令牌重报。即使本次失败或仍显示 session，也不能继续写。
-        if receipt.data?.needs_account_bind == true { stopped = true }
+        if receipt.data?.needs_account_bind == true { stopped = .invalid }
         guard receipt.success == true, receipt.data?.reported == true,
           receipt.data?.play_session_id == nil || receipt.data?.play_session_id == sessionID else {
           Logger.warning("[Playback] 媒体服务器未确认本次进度上报")
@@ -78,8 +98,8 @@ extension MoviePilotServerConnection {
         Logger.warning("[Playback] 播放进度写入未确认")
         return
       }
-      guard event == .stopped, progress.completed, writeAuthorization == authorization, !binding.unbound,
-        ["emby", "jellyfin", "plex"].contains(client.server.type.lowercased()) else { return }
+      guard event == .stopped, progress.completed, writeAuthorization == authorization,
+        client.requiresPersonalBinding else { return }
       do {
         try await markPlayed(authorization: authorization)
       } catch is CancellationError {
@@ -158,20 +178,20 @@ private extension MoviePilotServerConnection.ProgressReports {
     }
     let result: ApiResponse<Bool> = try await write(
       "/mediaserver/played", body: Played(server: client.server.name, item_id: itemID, played: true),
-      authorization: authorization, requiresBinding: true)
+      authorization: authorization)
     guard result.success == true, result.data == true else { throw APIError.invalidResponse("已看状态未确认") }
   }
 
   /// 背景写入不触发主动补核，也不能自动重发。保留失败回执里的绑定信息。
   private func write<Body: Encodable, Result: Decodable>(
-    _ path: String, body: Body, authorization: UUID, requiresBinding: Bool = false
+    _ path: String, body: Body, authorization: UUID
   ) async throws -> ApiResponse<Result> {
     try await SessionOperation.$isBackground.withValue(true) {
       try await client.scope.withAPI { api in
         let data = try await api.bearerRequest(
           semantics: .mutation(method: "POST"), body: JSONEncoder().encode(body), timeoutInterval: 15
         ) {
-          guard writeAuthorization == authorization, !requiresBinding || !binding.unbound else { throw CancellationError() }
+          guard writeAuthorization == authorization else { throw CancellationError() }
           return path
         }
         return try JSONDecoder().decode(ApiResponse<Result>.self, from: data)

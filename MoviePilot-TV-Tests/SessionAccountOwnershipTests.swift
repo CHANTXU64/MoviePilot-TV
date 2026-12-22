@@ -5341,7 +5341,9 @@ extension SessionAccountOwnershipTests {
     }
     try issue(resourceCookie("other"), path: "/api/v1/another", to: old)
     try issue("front=proxy", to: old)
-    await Task.yield()
+    try await waitForState { keeper.headers["Cookie"]?.contains("front=proxy") == true }
+    XCTAssertTrue(keeper.requestCookieVault === old)
+    XCTAssertFalse(keeper.needsRenewal)
     XCTAssertTrue(headers.isEmpty)
     try issue(resourceCookie("same-bearer"), to: old)
     try await waitForState { headers.count == 1 }
@@ -5576,6 +5578,9 @@ extension SessionAccountOwnershipTests {
   {
     let pool = PlaybackServerPool(apiService: api)
     let target = try XCTUnwrap(pool.catalog(in: [subtitleServer]).playableServer(named: "mp"))
+    await stub.respond("/mediaserver/account-bindings", json: """
+      {"success":true,"data":[{"server":"mp","server_type":"jellyfin","status":"bound","remote_username":"viewer","updated_at":100}]}
+      """)
     await stub.respond("/mediaserver/detail", json: """
       {"success":true,"data":{"item_id":"42","title":"测试","duration_ms":1000000,"media_sources":[{"id":"v42"}]}}
       """)

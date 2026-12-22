@@ -208,6 +208,11 @@ struct MoviePilotMediaClient: Sendable {
   let scope: PlaybackScope
   let validate: @MainActor @Sendable () throws -> Void
 
+  /// 这些服务器使用当前 MP 用户绑定的个人凭据。其他内建会话没有独立的绑定账号。
+  var requiresPersonalBinding: Bool {
+    ["emby", "jellyfin", "plex"].contains(server.type.lowercased())
+  }
+
   func check() throws {
     try validate()
     guard scope.apiService?.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) == true

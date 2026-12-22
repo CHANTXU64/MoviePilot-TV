@@ -813,7 +813,7 @@ final class AetherPlayer {
               let probeDisc = payload.discTitle != nil || ServerMediaSource.discImageFormat(selection.source?.container) != nil
                 || ServerMediaSource.discImageFormat(url.pathExtension) != nil
               self?.active.videoReader = ProtectedVideoReader(
-                url: url, headers: options.httpHeaders,
+                url: url, headers: options.httpHeaders, cookieVault: self?.routeCredentials?.requestCookieVault,
                 probeDisc: probeDisc, refused: self?.videoRenewal(for: loadGeneration))
               options.httpHeaders = [:]
             }
@@ -897,11 +897,11 @@ final class AetherPlayer {
   }
 
   func updateRequestHeaders(_ headers: [String: String]) {
-    guard let engine, active.payload != nil, active.payload?.headers != headers else { return }
+    guard let engine, active.payload != nil, active.payload?.headers != headers || active.videoReader != nil else { return }
     active.payload?.headers = headers
     guard active.isHandedToEngine else { return }
     if let reader = active.videoReader {
-      reader.update(headers: headers, isReady: routeCredentials?.isReady != false)
+      reader.update(headers: headers, isReady: routeCredentials?.isReady != false, cookieVault: routeCredentials?.requestCookieVault)
       return
     }
     #if TESTING

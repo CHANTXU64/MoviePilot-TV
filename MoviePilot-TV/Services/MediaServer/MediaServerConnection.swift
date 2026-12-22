@@ -394,6 +394,8 @@ nonisolated struct MediaServerError: LocalizedError, Equatable, Sendable {
 /// 路由激活后才开始监听凭据。固定头随载荷交付，凭据来源与续期策略由连接决定。
 @MainActor
 protocol PlaybackRouteCredentials: AnyObject {
+  /// 每次视频请求按目标地址匹配最新 Cookie。仅资源令牌变化参与续期和重试。
+  var requestCookieVault: ResourceCookieVault? { get }
   var headers: [String: String] { get }
   var onChange: (@MainActor ([String: String]) -> Void)? { get set }
   var isActive: Bool { get }
@@ -403,6 +405,10 @@ protocol PlaybackRouteCredentials: AnyObject {
   func beforeResume() async
   func refused(_ status: Int)
   func stop()
+}
+
+extension PlaybackRouteCredentials {
+  var requestCookieVault: ResourceCookieVault? { nil }
 }
 
 struct PlaybackRoute: Sendable {

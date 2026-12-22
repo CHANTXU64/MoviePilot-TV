@@ -12,13 +12,15 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     let readers = NSHashTable<ProtectedVideoReader>.weakObjects()
     let refused: Renewal?
     var headers: [String: String]?
+    var cookieVault: ResourceCookieVault?
     var isReady = true
     // 同一份凭据只发起一次续期。主播放和辅助读指针等同一轮结果，各自处理失败。
     var renewalDeadline: Date?
 
-    init(url: URL, headers: [String: String], refused: Renewal?) {
+    init(url: URL, headers: [String: String], cookieVault: ResourceCookieVault?, refused: Renewal?) {
       self.url = url
       self.headers = headers
+      self.cookieVault = cookieVault
       self.refused = refused
     }
   }
@@ -57,7 +59,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     if case .reading(let task) = state { return task }
     return nil
   }
-  // 记录当前一跳实际发出的头。跳出原站后整条跳转链都不能重新取得凭据，也不能触发原站续期。
+  // 续期只比较本次使用的认证快照。跳出原站后整条跳转链都不能重新取得凭据，也不能触发原站续期。
   private var sentHeaders: [String: String]?
   private var retriedAuthorization = false
   private var receivedData = false
@@ -73,8 +75,8 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   private var error: PlaybackFailure?
   var failure: PlaybackFailure? { condition.withLock { error } }
 
-  init(url: URL, headers: [String: String], probeDisc: Bool, refused: Renewal? = nil) {
-    source = Source(url: url, headers: headers, refused: refused)
+  init(url: URL, headers: [String: String], cookieVault: ResourceCookieVault? = nil, probeDisc: Bool, refused: Renewal? = nil) {
+    source = Source(url: url, headers: headers, cookieVault: cookieVault, refused: refused)
     discImageProbeEnabled = probeDisc
     super.init()
     source.readers.add(self)
@@ -95,11 +97,12 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     }
   }
 
-  func update(headers: [String: String], isReady: Bool = true) {
+  func update(headers: [String: String], isReady: Bool = true, cookieVault: ResourceCookieVault? = nil) {
     condition.withLock {
       guard source.headers != nil else { return }
       if source.headers != headers { source.renewalDeadline = nil }
       source.headers = headers
+      source.cookieVault = cookieVault
       source.isReady = isReady && !headers.isEmpty
       condition.broadcast()
     }
@@ -108,6 +111,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   func retire() {
     condition.withLock {
       source.headers = nil
+      source.cookieVault = nil
       for reader in source.readers.allObjects { reader.stop() }
     }
   }
@@ -134,6 +138,9 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     if sentHeaders != nil, MediaServerBaseURL.Origin(url) == MediaServerBaseURL.Origin(source.url) {
       sentHeaders = headers
       request.allHTTPHeaderFields = headers
+      if let vault = source.cookieVault {
+        request.setValue(vault.cookieHeader(for: url), forHTTPHeaderField: "Cookie")
+      }
     } else {
       sentHeaders = nil
     }

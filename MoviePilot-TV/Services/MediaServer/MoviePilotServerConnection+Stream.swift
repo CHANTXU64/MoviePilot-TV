@@ -174,7 +174,7 @@ extension MoviePilotServerConnection {
       }
     }
 
-    func prepare(plexBinding: EmbyAccountBinding.Status? = nil) throws -> PreparedStream {
+    func prepare() async throws -> PreparedStream {
       guard info.server == target.name, target.playbackItemID(info.item_id) == version.firstFileID,
         info.server_type == nil || info.server_type?.lowercased() == type, info.media_type == nil || info.media_type == "video"
       else { throw PlaybackError.notFound }
@@ -185,7 +185,7 @@ extension MoviePilotServerConnection {
       var candidates = try routes()
       guard !candidates.isEmpty else {
         if version.sources.count > 1 {
-          if ["emby", "jellyfin", "plex"].contains(type),
+          if client.requiresPersonalBinding,
             !(info.playback_routes ?? []).contains(where: { ["server_lan", "server_wan"].contains($0.value?.kind) }) {
             throw StaleSource(message: "无法确认所选版本的播放地址。请尝试在 MoviePilot 网页绑定媒体服务器账号后重试。")
           }
@@ -200,20 +200,28 @@ extension MoviePilotServerConnection {
       result.sources[version.choice.index].tracks.removeAll { $0.isExternal && !ids.contains($0.subtitleID ?? "") }
       result.sources[version.choice.index].chapters = illustratedChapters()
       for i in candidates.indices { candidates[i].payload.externalSubtitles = external }
+      // session 没有标明远端账号。只给确实可播的正片查询个人绑定，后续上报持有这一份绑定。
+      let personal = client.requiresPersonalBinding && info.progress_sync_mode == "session" && !result.isExtra
+      let bindingStatus: EmbyAccountBinding.Status?
+      if personal, client.scope.apiService?.backendVersion.confirmedSupports(InAppPlaybackAvailability.moviePilotMinimumVersion) == true {
+        bindingStatus = await client.scope.personalBindingStatus(for: target) ?? .unreadable
+        try client.check()
+      } else {
+        bindingStatus = nil
+      }
       // userdata 用服务器密钥写入，目标可能是配置用户或管理员。只有会话模式可以开始上报。
       let reporting: PlaybackReporting
       let notice: String?
-      let needsPlexBinding = type == "plex" && info.progress_sync_mode == "session" && plexBinding != .bound
-      if !result.isExtra, info.progress_sync_mode == "session", !needsPlexBinding {
+      if !result.isExtra, info.progress_sync_mode == "session", !personal || bindingStatus == .bound {
         reporting = .withProgress(ProgressReports(client: client, info: info, version: version))
         notice = nil
       } else {
         reporting = .independent(sessionID: info.play_session_id?.nilIfBlank, capabilities: [])
-        if result.isExtra {
+        if result.isExtra || (personal && bindingStatus == nil) {
           notice = nil
-        } else if needsPlexBinding && plexBinding != .unbound && plexBinding != .invalid {
-          notice = "无法确认 Plex 账号绑定，本次不保存观看进度"
-        } else if info.progress_sync_mode == "userdata" || needsPlexBinding {
+        } else if personal && bindingStatus != .unbound && bindingStatus != .invalid {
+          notice = type == "plex" ? "无法确认 Plex 账号绑定，本次不保存观看进度" : "无法确认媒体服务器账号绑定，本次不保存观看进度"
+        } else if info.progress_sync_mode == "userdata" || personal {
           notice = "本次不保存观看进度，请绑定媒体服务器账号"
         } else {
           notice = "本次不保存观看进度"
