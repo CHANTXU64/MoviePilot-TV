@@ -3,7 +3,7 @@ import Foundation
 // MARK: - 落盘格式
 
 /// 落盘的会话记录。`formatVersion` 缺失表示旧客户端只保存了分类，不区分“后端未配置功能开关”。
-struct StoredSessionRecord: Codable {
+struct StoredSessionRecord: Codable, Equatable {
   /// 功能权限开始随记录保存的格式版本。
   static let featurePermissionsVersion = 1
 
@@ -19,8 +19,12 @@ struct StoredSessionRecord: Codable {
   /// 待核实时仍保存上次确认的版本号。恢复原账号时只作待核实值，无法确定账号时按未知处理。
   var lastConfirmedBackendVersion: String?
 
+  var recordID: UUID?
+  var loginID: UUID?
+
   enum CodingKeys: String, CodingKey {
-    case formatVersion, revision, baseURL, token, currentUser, username, password, imageNamespace, ownership, lastConfirmedBackendVersion
+    case formatVersion, revision, baseURL, token, currentUser, username, password
+    case imageNamespace, ownership, lastConfirmedBackendVersion, recordID, loginID
   }
 }
 
@@ -47,6 +51,9 @@ struct InitialSession {
   let storage: StoredSessionMarker.Storage
   let loginDraft: LoginDraft?
   var formatVersion: Int? = nil
+  var recordID: UUID?
+  var loginID: UUID?
+  var legacyPersonalConsent = false
 }
 
 /// 当前 token 对应的已保存用户，按来源区分“没有”和“读不出来”。
@@ -104,23 +111,99 @@ final class SessionStore {
   /// 新格式标记引入前，各类凭据分别写在独立的钥匙串项里。
   private static let legacyCredentialAccounts = ["accessToken", "currentUser", "username", "password"]
 
-  private static let consentKey = "sessionPlaintextConsent.v1"
+  nonisolated static let indexKey = "sessionAccounts.v1"
+  static let migrationKey = "sessionAccounts.pending.v1"
+  static let legacyConsentKey = "sessionPlaintextConsent.v1"
+  nonisolated static let consentPrefix = "sessionPlaintextConsent.v2."
+  private enum LegacyConsent: Codable { case account(String), server(String) }
+
   let defaults: UserDefaults
   private let keychain: any SessionKeychain
+  private(set) var index: StoredAccountIndex
+  private(set) var hasIndex: Bool
 
   init(defaults: UserDefaults = .standard, keychain: any SessionKeychain = KeychainHelper.shared) {
     self.defaults = defaults
     self.keychain = keychain
+    hasIndex = defaults.object(forKey: Self.indexKey) != nil
+    index = Self.readIndex(defaults) ?? StoredAccountIndex()
   }
 
-  var plaintextConsents: Set<PlaintextConsentScope> {
-    get {
-      guard let data = defaults.data(forKey: Self.consentKey) else { return [] }
-      return (try? JSONDecoder().decode(Set<PlaintextConsentScope>.self, from: data)) ?? []
+  private static func readIndex(_ defaults: UserDefaults) -> StoredAccountIndex? {
+    guard let data = defaults.data(forKey: indexKey),
+      let index = try? JSONDecoder().decode(StoredAccountIndex.self, from: data),
+      Set(index.accounts.map(\.id)).count == index.accounts.count,
+      Set(index.accounts.map(\.profileKey)).count == index.accounts.count
+    else { return nil }
+    return index
+  }
+
+  @discardableResult
+  func saveIndex(_ next: StoredAccountIndex) -> Bool {
+    if hasIndex, next == index { return true }
+    guard let data = try? JSONEncoder().encode(next) else { return false }
+    defaults.set(data, forKey: Self.indexKey)
+    guard Self.readIndex(defaults) == next else { return false }
+    hasIndex = true
+    index = next
+    return true
+  }
+
+  // 每个账号的授权独立保存。撤回先删除授权，索引更新中断也不能重新允许明文。
+  func consent(for profile: String) -> StoredPlaintextConsent {
+    guard let data = defaults.data(forKey: Self.consentPrefix + profile),
+      let value = try? JSONDecoder().decode(StoredPlaintextConsent.self, from: data)
+    else { return StoredPlaintextConsent() }
+    return value
+  }
+
+  func saveConsent(_ consent: StoredPlaintextConsent, for profile: String) -> Bool {
+    let key = Self.consentPrefix + profile
+    if consent == StoredPlaintextConsent() {
+      defaults.removeObject(forKey: key)
+      return defaults.object(forKey: key) == nil
     }
-    set {
-      defaults.set(try? JSONEncoder().encode(newValue), forKey: Self.consentKey)
+    guard let data = try? JSONEncoder().encode(consent) else { return false }
+    defaults.set(data, forKey: key)
+    return defaults.data(forKey: key) == data
+  }
+
+  func revokeConsent(for profile: String) -> Bool {
+    // 接管中断时旧记录仍是恢复来源。只撤销其授权，不动仍保存在钥匙串的凭据。
+    if !hasIndex {
+      defaults.removeObject(forKey: Self.legacyConsentKey)
+      guard defaults.object(forKey: Self.legacyConsentKey) == nil else { return false }
     }
+    return saveConsent(StoredPlaintextConsent(), for: profile)
+  }
+
+  func endTemporaryConsent(for profile: String) {
+    var value = consent(for: profile)
+    guard value.temporary != nil else { return }
+    value.temporary = nil
+    if !saveConsent(value, for: profile) {
+      Logger.warning("[Session] 未能清理已失效的临时明文授权")
+    }
+  }
+
+  /// 迁移可跨进程重试。新登录不使用这个目标，避免误接管上次中断的凭据。
+  func migrationTarget(for profile: String) -> UUID {
+    if let pending = defaults.stringArray(forKey: Self.migrationKey), pending.count == 2,
+      pending[0] == profile, let id = UUID(uuidString: pending[1]) { return id }
+    let id = UUID()
+    defaults.set([profile, id.uuidString], forKey: Self.migrationKey)
+    return id
+  }
+
+  func retireLegacySession() {
+    if let pending = defaults.stringArray(forKey: Self.migrationKey),
+      let raw = pending.last, let id = UUID(uuidString: raw), index.account(id) == nil {
+      discardRecord(id)
+    }
+    invalidateRecord(revision: nextRevision(for: nil), id: nil)
+    deleteKeychainRecord(id: nil)
+    defaults.removeObject(forKey: Self.legacyConsentKey)
+    defaults.removeObject(forKey: Self.migrationKey)
   }
 
   // MARK: 启动恢复
@@ -129,10 +212,16 @@ final class SessionStore {
     let storedBaseURL = Self.normalizedBaseURL(defaults.string(forKey: Self.serverURLKey))
     let fallbackBaseURL = storedBaseURL ?? Self.defaultBaseURL
     let persistedLoginDraft = loadLoginDraft()
-    if hasMarker {
-      for account in Self.legacyCredentialAccounts { defaults.removeObject(forKey: account) }
+    if hasIndex {
+      // 已接管后即使索引为空或损坏，也绝不再尝试旧字段。
+      if defaults.object(forKey: Self.migrationKey) != nil || defaults.object(forKey: Self.legacyConsentKey) != nil {
+        retireLegacySession()
+      }
+      if let id = index.restoreID, let restored = restoreAccount(id) { return restored }
+      return loggedOutInitialSession(baseURL: fallbackBaseURL, loginDraft: persistedLoginDraft)
     }
-    if let marker = loadMarker() {
+    if hasMarker { clearLegacyDefaults() }
+    if let marker = marker(for: nil) {
       let restored = restoreInitialSession(
         from: marker,
         fallbackBaseURL: fallbackBaseURL,
@@ -141,7 +230,7 @@ final class SessionStore {
       if restored.storage != .userDefaults {
         defaults.removeObject(forKey: Self.sessionRecordAccount)
       }
-      return restored
+      return applyLegacyConsent(to: restored)
     }
 
     defaults.removeObject(forKey: Self.sessionRecordAccount)
@@ -150,20 +239,53 @@ final class SessionStore {
       return loggedOutInitialSession(baseURL: fallbackBaseURL, loginDraft: persistedLoginDraft)
     }
 
-    return migrateLegacyInitialSession(
+    return applyLegacyConsent(to: migrateLegacyInitialSession(
       baseURL: storedBaseURL,
       fallbackBaseURL: fallbackBaseURL,
       persistedLoginDraft: persistedLoginDraft
-    )
+    ))
+  }
+
+  private func applyLegacyConsent(to session: InitialSession) -> InitialSession {
+    var session = session
+    if let profile = session.state.profileKey, let data = defaults.data(forKey: Self.legacyConsentKey),
+      let scopes = try? JSONDecoder().decode([LegacyConsent].self, from: data) {
+      session.legacyPersonalConsent = scopes.contains {
+        if case .account(let key) = $0 { return key == profile }
+        return false
+      }
+    } else if session.state.token == nil {
+      defaults.removeObject(forKey: Self.legacyConsentKey)
+    }
+    return session
+  }
+
+  func restoreAccount(_ id: UUID) -> InitialSession? {
+    guard let account = index.account(id) else { return nil }
+    let stored = marker(for: id)
+    if stored?.storage != .userDefaults { defaults.removeObject(forKey: Self.recordKey(id)) }
+    guard let marker = stored, marker.storage != .tombstone else { return nil }
+    if marker.storage == .userDefaults, !consent(for: account.profileKey).permits(account.loginID) {
+      invalidateRecord(revision: marker.revision &+ 1, id: id)
+      return nil
+    }
+    let result = restoreInitialSession(
+      from: marker, fallbackBaseURL: account.baseURL, loginDraft: nil, account: account)
+    guard result.state.token != nil else {
+      defaults.removeObject(forKey: Self.recordKey(id))
+      return nil
+    }
+    return result
   }
 
   private func restoreInitialSession(
     from marker: StoredSessionMarker,
     fallbackBaseURL: String,
-    loginDraft: LoginDraft?
+    loginDraft: LoginDraft?, account: StoredAccount? = nil
   ) -> InitialSession {
     guard marker.storage != .tombstone,
-      let record = loadRecord(from: marker.storage),
+      let record = loadRecord(from: marker.storage, id: account?.id),
+      record.recordID == account?.id, record.loginID == account?.loginID,
       record.revision == marker.revision,
       let normalizedURL = Self.normalizedBaseURL(record.baseURL),
       !record.token.isEmpty
@@ -182,6 +304,9 @@ final class SessionStore {
       )
     }
     let profile = APIServiceSessionState.profile(baseURL: normalizedURL, user: restoredUser)
+    if let account, profile != account.profileKey || normalizedURL != account.baseURL {
+      return loggedOutInitialSession(baseURL: fallbackBaseURL)
+    }
     var ownership = record.ownership ?? .upgrade(profile: profile)
     ownership.pending = true
     if case .verified(let owner) = ownership.lastConfirmed, !AccountOwner.isValid(owner) {
@@ -203,7 +328,7 @@ final class SessionStore {
       password: record.password,
       storage: marker.storage,
       loginDraft: nil,
-      formatVersion: record.formatVersion
+      formatVersion: record.formatVersion, recordID: record.recordID, loginID: record.loginID
     )
   }
 
@@ -218,7 +343,8 @@ final class SessionStore {
     let legacyPassword = keychain.read(
       service: Self.keychainService, account: "password")
       ?? defaults.string(forKey: "password")
-    guard let legacyToken = storedAccessToken, !legacyToken.isEmpty else {
+    let secureToken = keychain.read(service: Self.keychainService, account: Self.accessTokenAccount)
+    guard let legacyToken = secureToken ?? defaults.string(forKey: Self.accessTokenAccount), !legacyToken.isEmpty else {
       clearStoredSessionCredentials()
       return loggedOutInitialSession(baseURL: fallbackBaseURL, loginDraft: persistedLoginDraft)
     }
@@ -240,6 +366,8 @@ final class SessionStore {
     } else {
       legacyUser = nil
     }
+    // 旧版各字段可分散在两处。保留钥匙串里的来源，明文副本读入内存后即清除。
+    if secureToken != nil { clearLegacyDefaults() }
     return InitialSession(
       state: APIServiceSessionState(
         baseURL: baseURL,
@@ -250,7 +378,7 @@ final class SessionStore {
       ),
       username: legacyUsername,
       password: legacyPassword,
-      storage: .userDefaults,
+      storage: secureToken == nil ? .userDefaults : .keychain,
       loginDraft: nil
     )
   }
@@ -302,82 +430,138 @@ final class SessionStore {
     defaults.object(forKey: Self.sessionMarkerKey) != nil
   }
 
-  func loadMarker() -> StoredSessionMarker? {
-    guard let data = defaults.data(forKey: Self.sessionMarkerKey) else { return nil }
+  static func recordKey(_ id: UUID?) -> String {
+    id.map { "sessionRecord.v3.\($0.uuidString)" } ?? sessionRecordAccount
+  }
+
+  static func markerKey(_ id: UUID?) -> String {
+    id.map { "sessionMarker.v3.\($0.uuidString)" } ?? sessionMarkerKey
+  }
+
+  func marker(for id: UUID?) -> StoredSessionMarker? {
+    guard let data = defaults.data(forKey: Self.markerKey(id)) else { return nil }
     return try? JSONDecoder().decode(StoredSessionMarker.self, from: data)
   }
 
-  private func saveMarker(_ marker: StoredSessionMarker) {
-    guard let data = try? JSONEncoder().encode(marker) else { return }
-    defaults.set(data, forKey: Self.sessionMarkerKey)
+  func nextRevision(for id: UUID?) -> UInt64 {
+    (marker(for: id)?.revision ?? 0) &+ 1
   }
 
-  private func loadRecord(from storage: StoredSessionMarker.Storage) -> StoredSessionRecord? {
+  private func saveMarker(_ marker: StoredSessionMarker, id: UUID?) {
+    guard let data = try? JSONEncoder().encode(marker) else { return }
+    defaults.set(data, forKey: Self.markerKey(id))
+  }
+
+  private func loadRecord(from storage: StoredSessionMarker.Storage, id: UUID?) -> StoredSessionRecord? {
+    let key = Self.recordKey(id)
     let json: String?
     switch storage {
-    case .keychain:
-      json = keychain.read(
-        service: Self.keychainService, account: Self.sessionRecordAccount)
-    case .userDefaults:
-      json = defaults.string(forKey: Self.sessionRecordAccount)
-    case .tombstone:
-      json = nil
+    case .keychain: json = keychain.read(service: Self.keychainService, account: key)
+    case .userDefaults: json = defaults.string(forKey: key)
+    case .tombstone: json = nil
     }
-    guard let json, let data = json.data(using: .utf8) else { return nil }
-    return try? JSONDecoder().decode(StoredSessionRecord.self, from: data)
+    guard let json else { return nil }
+    return try? JSONDecoder().decode(StoredSessionRecord.self, from: Data(json.utf8))
   }
 
-  /// 无论新记录最终写到哪里，先让旧记录失效，包括删除失败的钥匙串项。
-  func invalidateRecord(revision: UInt64) {
-    saveMarker(StoredSessionMarker(revision: revision, storage: .tombstone))
-    defaults.removeObject(forKey: Self.sessionRecordAccount)
-    clearStoredSessionCredentials()
+  func invalidateRecord(revision: UInt64, id: UUID?) {
+    saveMarker(StoredSessionMarker(revision: revision, storage: .tombstone), id: id)
+    defaults.removeObject(forKey: Self.recordKey(id))
+    if id == nil { clearStoredSessionCredentials() }
+  }
+
+  func discardRecord(_ id: UUID) {
+    invalidateRecord(revision: nextRevision(for: id), id: id)
+    if deleteKeychainRecord(id: id) {
+      defaults.removeObject(forKey: Self.markerKey(id))
+    }
+  }
+
+  /// 先撤销旧 revision，再发布新位置。拒绝保存后即使钥匙串恢复也要遵守本次选择。
+  func writeCredentials(
+    _ record: StoredSessionRecord, allowPlaintext: Bool, declined: Bool
+  ) -> StoredSessionMarker.Storage {
+    invalidateRecord(revision: record.revision, id: record.recordID)
+    if !declined, saveRecordInKeychain(record) { return .keychain }
+    deleteKeychainRecord(id: record.recordID)
+    if !declined, allowPlaintext, savePlaintextRecord(record) { return .userDefaults }
+    return .tombstone
   }
 
   func saveRecordInKeychain(_ record: StoredSessionRecord) -> Bool {
     guard let data = try? JSONEncoder().encode(record),
-      keychain.save(
-        String(decoding: data, as: UTF8.self),
-        service: Self.keychainService,
-        account: Self.sessionRecordAccount)
+      keychain.save(String(decoding: data, as: UTF8.self),
+        service: Self.keychainService, account: Self.recordKey(record.recordID))
     else { return false }
-    saveMarker(StoredSessionMarker(revision: record.revision, storage: .keychain))
+    saveMarker(StoredSessionMarker(revision: record.revision, storage: .keychain), id: record.recordID)
     return true
   }
 
-  func savePlaintextRecord(_ record: StoredSessionRecord) -> Bool {
+  private func savePlaintextRecord(_ record: StoredSessionRecord) -> Bool {
     guard let data = try? JSONEncoder().encode(record) else { return false }
-    defaults.set(String(decoding: data, as: UTF8.self), forKey: Self.sessionRecordAccount)
-    saveMarker(StoredSessionMarker(revision: record.revision, storage: .userDefaults))
+    defaults.set(String(decoding: data, as: UTF8.self), forKey: Self.recordKey(record.recordID))
+    saveMarker(StoredSessionMarker(revision: record.revision, storage: .userDefaults), id: record.recordID)
     return true
   }
 
-  func deleteKeychainRecord() {
-    if !keychain.delete(
-      service: Self.keychainService,
-      account: Self.sessionRecordAccount
-    ) {
-      Logger.warning("Failed to delete keychain item for account: \(Self.sessionRecordAccount)")
-    }
+  enum AccountCommit {
+    case saved
+    case unreadable
+    case indexFailed
   }
 
-  // MARK: 已保存用户
-
-  /// 新格式记录里与当前 token 匹配的用户；记录不可信或没有时返回 `.missing`。
-  func persistedCurrentUserState(storedToken: String) -> StoredCurrentUserState {
-    if let marker = loadMarker(), marker.storage != .tombstone,
-      let record = loadRecord(from: marker.storage),
-      record.revision == marker.revision,
-      record.token == storedToken,
-      let storedUser = record.currentUser
-    {
-      guard storedUser.hasKnownFeaturePermissions else { return .missing }
-      guard let restoredUser = storedUser.withRestoredAccessToken(storedToken) else {
-        return .invalidToken
-      }
-      return .restored(restoredUser)
+  /// 只在原记录仍可恢复、目标完整时完成接管。主动拒绝保存时直接发布失效状态。
+  func commitAccount(
+    _ record: StoredSessionRecord, storage: StoredSessionMarker.Storage,
+    upgrading: Bool, retainsAccounts: Bool
+  ) -> AccountCommit {
+    let previous = index.account(record.recordID)
+    guard var account = StoredAccount(record, previous: previous, defaults: defaults) else { return .indexFailed }
+    if upgrading, storage != .tombstone, !verifies(record, storage: storage) {
+      discardRecord(account.id)
+      Logger.error("[Session] 无法校验迁移后的登录记录")
+      return .unreadable
     }
-    return .missing
+    var next = index
+    if !retainsAccounts {
+      for old in next.accounts where old.id != account.id {
+        discardRecord(old.id)
+        endTemporaryConsent(for: old.profileKey)
+      }
+      next.accounts.removeAll()
+    }
+    if storage == .tombstone { account.reason = .notSaved }
+    next.upsert(account)
+    let first = !hasIndex
+    guard saveIndex(next) else {
+      if !upgrading, storage != .tombstone, index.restoreID == account.id,
+        previous?.matchesLoginAndCleanup(account) == true, Self.readIndex(defaults) == index,
+        verifies(record, storage: storage) {
+        Logger.warning("[Session] 登录记录已保存，账号展示资料未更新")
+        return .saved
+      }
+      discardRecord(account.id)
+      Logger.error("[Session] 无法保存账号索引")
+      return .indexFailed
+    }
+    if first { retireLegacySession() }
+    return .saved
+  }
+
+  /// 旧记录迁移必须确认目标可读，才可发布索引、淘汰来源。
+  private func verifies(_ record: StoredSessionRecord, storage: StoredSessionMarker.Storage) -> Bool {
+    guard let marker = marker(for: record.recordID), marker.storage == storage,
+      marker.revision == record.revision,
+      let copy = loadRecord(from: storage, id: record.recordID)
+    else { return false }
+    return copy == record
+  }
+
+  @discardableResult
+  func deleteKeychainRecord(id: UUID?) -> Bool {
+    let success = keychain.delete(service: Self.keychainService, account: Self.recordKey(id))
+    if !success { Logger.warning("[Session] 删除钥匙串登录记录失败，原记录已作废") }
+    return success
   }
 
   /// 旧版独立 `currentUser` 项里的用户，只用于迁移前的兼容读取。
@@ -391,6 +575,7 @@ final class SessionStore {
   }
 
   func loadStoredCurrentUser() -> Token? {
+    guard !hasIndex else { return nil }
     guard
       let json = keychain.read(
         service: Self.keychainService, account: Self.currentUserAccount)
@@ -402,18 +587,16 @@ final class SessionStore {
     return try? JSONDecoder().decode(Token.self, from: data)
   }
 
-  var storedAccessToken: String? {
-    keychain.read(
-      service: Self.keychainService, account: Self.accessTokenAccount)
-      ?? defaults.string(forKey: Self.accessTokenAccount)
+  private func clearLegacyDefaults() {
+    for account in Self.legacyCredentialAccounts { defaults.removeObject(forKey: account) }
   }
 
   private func clearStoredSessionCredentials() {
+    clearLegacyDefaults()
     for account in Self.legacyCredentialAccounts {
       if !keychain.delete(service: Self.keychainService, account: account) {
         Logger.warning("Failed to delete keychain item for account: \(account)")
       }
-      defaults.removeObject(forKey: account)
     }
   }
 

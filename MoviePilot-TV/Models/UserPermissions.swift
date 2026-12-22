@@ -173,23 +173,22 @@ struct Token: Codable, Equatable {
   }
 
   func withoutPersistedAccessToken() -> Token {
-    Token(
-      access_token: "",
-      token_type: token_type,
-      super_user: super_user,
-      permissions: permissions,
-      features: permissionFlags?.features ?? [:],
-      user_id: user_id,
-      user_name: user_name,
-      avatar: avatar
-    )
+    copy(accessToken: "", avatar: nil)
   }
 
   func withRestoredAccessToken(_ storedToken: String) -> Token? {
     guard access_token == storedToken || access_token.isEmpty else { return nil }
     guard access_token.isEmpty else { return self }
-    return Token(
-      access_token: storedToken,
+    return copy(accessToken: storedToken, avatar: avatar)
+  }
+
+  func withAvatar(_ value: String?) -> Token {
+    copy(accessToken: access_token, avatar: value)
+  }
+
+  private func copy(accessToken: String, avatar: String?) -> Token {
+    Token(
+      access_token: accessToken,
       token_type: token_type,
       super_user: super_user,
       permissions: permissions,

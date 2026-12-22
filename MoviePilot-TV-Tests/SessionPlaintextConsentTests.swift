@@ -52,14 +52,15 @@ final class SessionPlaintextConsentTests: XCTestCase {
   }
 
   private func assertNoPlaintext(file: StaticString = #filePath, line: UInt = #line) {
-    for key in ["sessionRecord.v2", "accessToken", "currentUser", "password"] {
+    let accounts = defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix("sessionRecord.v3.") }
+    for key in ["sessionRecord.v2", "accessToken", "currentUser", "password"] + accounts {
       XCTAssertNil(defaults.object(forKey: key), key, file: file, line: line)
     }
     let json = defaults.string(forKey: "loginDraft.v1") ?? ""
     XCTAssertFalse(json.contains("password"), file: file, line: line)
   }
 
-  func testPresentedConsentUsesLiveScopeAndQueuesPermissionWarning() async throws {
+  func testPresentedConsentIsPersonalAndQueuesPermissionWarning() async throws {
     let sessionRoot = launch().fixtureManager
     var service: APIService { sessionRoot.current }
     let model = ContentViewModel(manager: service.fixtureManager, warningDefaults: defaults)
@@ -91,7 +92,8 @@ final class SessionPlaintextConsentTests: XCTestCase {
     }
 
     install(service, admin: true)
-    let adminAlert = try await waitForAlert(containing: "此服务器上所有账号")
+    let adminAlert = try await waitForAlert(containing: "当前账号的密码")
+    XCTAssertFalse(adminAlert.message?.contains("所有账号") == true)
     XCTAssertEqual(Set(adminAlert.actions.compactMap(\.title)), ["明文保存", "不保存"])
     XCTAssertEqual(adminAlert.actions.first(where: { $0.title == "不保存" })?.style, .cancel)
     // 外部入口要能等到弹窗关闭，交接期间保留问题，既不代答也不阻断导航。
@@ -116,7 +118,7 @@ final class SessionPlaintextConsentTests: XCTestCase {
     model.advanceTopShelfHandoff()
     XCTAssertEqual(model.recommendNavigation.topEntryID, route.id)
     model.finishTopShelfOpening(id: route.id)
-    _ = try await waitForAlert(containing: "此服务器上所有账号")
+    _ = try await waitForAlert(containing: "当前账号的密码")
 
     install(service, id: 2)
     let ordinaryAlert = try await waitForAlert(containing: "当前账号的密码")
@@ -133,7 +135,7 @@ final class SessionPlaintextConsentTests: XCTestCase {
     var service: APIService { sessionRoot.current }
     keychain.canWrite = true
     install(service, id: 8, token: "old")
-    let oldMarker = try XCTUnwrap(service.fixtureManager.store.loadMarker())
+    let oldID = try XCTUnwrap(sessionRoot.recordID)
     keychain.canWrite = false
     keychain.canDelete = false
 
@@ -141,9 +143,10 @@ final class SessionPlaintextConsentTests: XCTestCase {
     XCTAssertEqual(service.token, "fresh-token")
     XCTAssertEqual(service.storedCredentialsForTesting.password, "test-password")
     XCTAssertNotNil(service.fixtureManager.pendingPlaintextConsent)
-    XCTAssertNotNil(keychain.items["sessionRecord.v2"])
-    let marker = try XCTUnwrap(service.fixtureManager.store.loadMarker())
-    XCTAssertGreaterThan(marker.revision, oldMarker.revision)
+    XCTAssertNotNil(keychain.items[SessionStore.recordKey(oldID)])
+    let marker = try XCTUnwrap(service.fixtureManager.store.marker(for: service.fixtureManager.recordID))
+    XCTAssertNotEqual(sessionRoot.recordID, oldID)
+    XCTAssertEqual(sessionRoot.store.marker(for: oldID)?.storage, .tombstone)
     XCTAssertEqual(marker.storage, .tombstone)
     assertNoPlaintext()
 
@@ -164,13 +167,16 @@ final class SessionPlaintextConsentTests: XCTestCase {
     let originalSettings = SystemViewModel(apiService: service)
     XCTAssertEqual(originalSettings.storageDescription, "仅本次登录有效")
     let prompt = try XCTUnwrap(service.fixtureManager.pendingPlaintextConsent)
-    XCTAssertFalse(prompt.isServerWide)
+    XCTAssertEqual(prompt.instanceID, service.session.instanceID)
     install(service, token: "new", password: "new-secret")
-    // 权限已变，保存提示沿用同一次登录，设置页则随客户端重建。
+    // 权限改变后，原实例上的确认不能替新实例授权。
     let settings = SystemViewModel(apiService: service)
-    XCTAssertEqual(service.fixtureManager.pendingPlaintextConsent, prompt)
+    let currentPrompt = try XCTUnwrap(sessionRoot.pendingPlaintextConsent)
+    XCTAssertNotEqual(currentPrompt, prompt)
     let snapshot = service.sessionSnapshot()
-    service.fixtureManager.respondToPlaintextConsent(prompt, allow: true)
+    sessionRoot.respondToPlaintextConsent(prompt, allow: true)
+    assertNoPlaintext()
+    sessionRoot.respondToPlaintextConsent(currentPrompt, allow: true)
     XCTAssertEqual(originalSettings.storageDescription, "未登录")
     XCTAssertEqual(originalSettings.plaintextPermission, .none)
     XCTAssertNil(originalSettings.storageLocation)
@@ -179,7 +185,7 @@ final class SessionPlaintextConsentTests: XCTestCase {
     XCTAssertEqual(settings.storageDescription, "明文保存")
     XCTAssertEqual(settings.plaintextPermission, .account)
     XCTAssertNil(defaults.object(forKey: "loginDraft.v1"))
-    let record = try XCTUnwrap(defaults.string(forKey: "sessionRecord.v2"))
+    let record = try XCTUnwrap(defaults.string(forKey: SessionStore.recordKey(sessionRoot.recordID)))
     let saved = try JSONDecoder().decode(StoredSessionRecord.self, from: Data(record.utf8))
     XCTAssertEqual(saved.token, "new")
     XCTAssertEqual(saved.password, "new-secret")
@@ -325,34 +331,25 @@ final class SessionPlaintextConsentTests: XCTestCase {
     assertNoPlaintext()
   }
 
-  func testServerConsentIsInheritedAndOnlyAdministratorCanRevokeIt() throws {
-    let sessionRoot = launch().fixtureManager
-    var service: APIService { sessionRoot.current }
-    install(service, admin: true)
-    XCTAssertTrue(try XCTUnwrap(service.fixtureManager.pendingPlaintextConsent).isServerWide)
-    try respond(service, allow: true)
-    service.fixtureManager.logout()
-    let restarted = launch()
-    install(restarted, id: 2)
-    let settings = SystemViewModel(apiService: restarted.fixtureManager.current)
-    XCTAssertEqual(settings.plaintextPermission, .inherited)
-    XCTAssertNil(restarted.fixtureManager.pendingPlaintextConsent)
-    restarted.fixtureManager.revokePlaintextConsent(for: restarted.fixtureManager.current.sessionSnapshot())
-    XCTAssertEqual(settings.plaintextPermission, .inherited)
-    XCTAssertNotNil(defaults.object(forKey: "sessionRecord.v2"))
-    install(restarted, id: 2, url: "https://other.local")
-    XCTAssertNotNil(restarted.fixtureManager.pendingPlaintextConsent)
-    install(restarted, admin: true)
-    XCTAssertEqual(settings.plaintextPermission, .none, "旧页面不能获得新管理员的撤回权限")
-    let adminSettings = SystemViewModel(apiService: restarted.fixtureManager.current)
-    XCTAssertEqual(adminSettings.plaintextPermission, .server)
-    restarted.fixtureManager.revokePlaintextConsent(for: restarted.fixtureManager.current.sessionSnapshot())
-    XCTAssertEqual(adminSettings.plaintextPermission, .none)
+  func testAdministratorAndViewerEachDecideAndCanRevokeIndependently() throws {
+    let manager = launch().fixtureManager
+    install(manager.current, admin: true)
+    try respond(manager.current, allow: true)
+    manager.logout()
+    let restarted = launch().fixtureManager
+    install(restarted.current, id: 2)
+    XCTAssertEqual(restarted.plaintextPermission, .none)
+    try respond(restarted.current, allow: true)
+    restarted.logout()
+    install(restarted.current, admin: true)
+    XCTAssertEqual(restarted.plaintextPermission, .account)
+    restarted.revokePlaintextConsent(for: restarted.current.sessionSnapshot())
+    XCTAssertEqual(restarted.plaintextPermission, .none)
     assertNoPlaintext()
-    let afterRevocation = launch()
-    XCTAssertFalse(afterRevocation.isLoggedIn)
-    install(afterRevocation, id: 2)
-    XCTAssertNotNil(afterRevocation.fixtureManager.pendingPlaintextConsent)
+    restarted.logout()
+    install(restarted.current, id: 2)
+    XCTAssertEqual(restarted.plaintextPermission, .account)
+    XCTAssertEqual(restarted.storageLocation, .userDefaults)
   }
 
   func testStaleConfirmationCannotGrantAnotherSessionOrExpandScope() throws {
@@ -368,13 +365,13 @@ final class SessionPlaintextConsentTests: XCTestCase {
     install(service, admin: true)
     service.fixtureManager.respondToPlaintextConsent(ordinary, allow: true)
     assertNoPlaintext()
-    XCTAssertTrue(try XCTUnwrap(service.fixtureManager.pendingPlaintextConsent).isServerWide)
+    XCTAssertNotEqual(service.fixtureManager.pendingPlaintextConsent, ordinary)
     try respond(service, allow: true)
     let old = service.sessionSnapshot()
     service.fixtureManager.logout()
     install(service, admin: true)
     service.fixtureManager.revokePlaintextConsent(for: old)
-    XCTAssertEqual(service.fixtureManager.plaintextPermission, .server)
+    XCTAssertEqual(service.fixtureManager.plaintextPermission, .account)
   }
 
   func testKeychainRecoveryRemovesPlaintextAndRevokingLeavesSecureRecord() throws {
@@ -431,7 +428,8 @@ final class SessionPlaintextConsentTests: XCTestCase {
     try respond(service, allow: true)
     keychain.canWrite = true
     install(service, token: "secure")
-    defaults.set(keychain.items["sessionRecord.v2"], forKey: "sessionRecord.v2")
+    let key = SessionStore.recordKey(sessionRoot.recordID)
+    defaults.set(keychain.items[key], forKey: key)
     keychain.canRead = false
     keychain.canWrite = false
     let restarted = launch()

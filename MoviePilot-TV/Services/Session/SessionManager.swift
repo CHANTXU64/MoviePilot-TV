@@ -9,7 +9,7 @@ nonisolated struct APIServiceSessionSnapshot: Equatable, Hashable {
 struct APIServiceSessionState: Equatable {
   let baseURL: String
   let token: String?
-  let currentUser: Token?
+  var currentUser: Token?
   let imageNamespace: String
   var ownership = AccountOwnership()
   var backendVersion: BackendVersion = .unknown
@@ -35,30 +35,18 @@ struct APIServiceSessionState: Equatable {
   var pendingTrialMigration: String? { ownership.trialMigration?.source }
 }
 
-/// 复用会话规范化后的服务器地址和账号键。两种范围分开编码，管理员同意不依赖用户名。
-enum PlaintextConsentScope: Codable, Hashable {
-  case account(String)
-  case server(String)
-}
-
 struct PlaintextConsentRequest: Identifiable, Equatable {
   let id = UUID()
-  let profileKey: String
-  let scope: PlaintextConsentScope
-
-  var isServerWide: Bool {
-    if case .server = scope { return true }
-    return false
-  }
+  let recordID: UUID
+  let instanceID: UUID
+  let loginID: UUID
 }
 
 enum PlaintextPermission {
   case none
   case account
-  case server
-  case inherited
 
-  var canRevoke: Bool { self == .account || self == .server }
+  var canRevoke: Bool { self == .account }
 }
 
 /// 同一管理器创建的客户端共享这两份按服务器分区的缓存。详情预载收尾时可能只剩客户端，
@@ -134,7 +122,11 @@ final class SessionManager: ObservableObject {
   private(set) var recordFormatVersion: Int?
   @Published private(set) var storageLocation: StoredSessionMarker.Storage
   @Published private(set) var pendingPlaintextConsent: PlaintextConsentRequest?
-  @Published private var plaintextConsents: Set<PlaintextConsentScope>
+  @Published private(set) var plaintextPermission: PlaintextPermission = .none
+  private(set) var recordID: UUID?
+  private(set) var loginID = UUID()
+  private var upgradingLogin = false
+  private let retainsAccounts: Bool
   private var declinedForCurrentLogin = false
 
   #if TESTING
@@ -165,8 +157,10 @@ final class SessionManager: ObservableObject {
     serviceType: APIService.Type = APIService.self,
     shelfStore: TopShelfSharedStore? = nil,
     searchSuggestionURL: URL? = nil,
-    mediaStores: ServerMediaStores = ServerMediaStores()
+    mediaStores: ServerMediaStores = ServerMediaStores(),
+    retainsAccounts: Bool = false
   ) {
+    self.retainsAccounts = retainsAccounts
     self.mediaStores = mediaStores
     self.store = store
     self.accountData = AccountDataStore(
@@ -181,17 +175,30 @@ final class SessionManager: ObservableObject {
     storedPassword = initial.password
     recordFormatVersion = initial.formatVersion
     storageLocation = initial.storage
-    plaintextConsents = store.plaintextConsents
     current.sessionManager = self
     if session.token != nil {
-      if storageLocation == .userDefaults {
-        // 旧版独立字段和明文记录都重新尝试钥匙串，并按当前同意范围处理失败。
-        persistSession(session, username: storedUsername, password: storedPassword)
-      } else {
-        store.clearLoginDraft()
-      }
-    } else if !store.hasMarker {
-      store.invalidateRecord(revision: nextStoredRevision())
+      resumeCredentials(initial)
+    } else if !store.hasIndex && !store.hasMarker {
+      store.invalidateRecord(revision: 1, id: nil)
+    }
+  }
+
+  private func resumeCredentials(_ initial: InitialSession) {
+    recordID = initial.recordID
+    loginID = initial.loginID ?? UUID()
+    upgradingLogin = initial.recordID == nil
+    if initial.legacyPersonalConsent || session.profileKey.map({ store.consent(for: $0).permits(loginID) }) == true {
+      plaintextPermission = .account
+    } else if upgradingLogin && initial.storage == .userDefaults {
+      // 旧明文没有本人的许可。即使新记录校验失败或索引写入中断，也只保留本次内存登录。
+      store.invalidateRecord(revision: store.nextRevision(for: nil), id: nil)
+      storageLocation = .tombstone
+    }
+    if initial.storage == .userDefaults || (upgradingLogin && session.profileKey != nil) {
+      persistSession(session, username: storedUsername, password: storedPassword,
+        legacyConsent: initial.legacyPersonalConsent)
+    } else {
+      store.clearLoginDraft()
     }
   }
 
@@ -285,7 +292,7 @@ final class SessionManager: ObservableObject {
     if let account = current.accountData.searchAccount {
       accountData.clearSearchRecords(for: account, onLogout: true)
     }
-    clearStoredSession()
+    endLogin(reason: .signedOut)
     loginDraft = nil
     store.clearLoginDraft()
     replaceSession(
@@ -307,8 +314,14 @@ final class SessionManager: ObservableObject {
       password: storedPassword,
       reason: reason
     )
-    clearStoredSession()
-    loginDraft = store.saveLoginDraft(draft)
+    let hasRow = retainsAccounts && recordID != nil
+    endLogin(reason: reason == .mfaUnsupported ? .mfaUnsupported : .expired)
+    if hasRow {
+      store.clearLoginDraft()
+      loginDraft = nil
+    } else {
+      loginDraft = store.saveLoginDraft(draft)
+    }
     replaceSession(
       baseURL: draft.serverURL,
       token: nil,
@@ -472,11 +485,15 @@ final class SessionManager: ObservableObject {
     }
     // 首次核实功能权限时仍要升级旧登录记录。归属已核实也可能有上次未写完的本地迁移。
     let unchangedProbe = probe && session.backendVersion == version
-      && currentUser == session.currentUser && transition.ownership == session.ownership
+      && currentUser?.withoutPersistedAccessToken() == session.currentUser?.withoutPersistedAccessToken()
+      && transition.ownership == session.ownership
       && (!verifiedPermissions || recordFormatVersion != nil)
-    if unchangedProbe && !accountData.hasResumableTrialMigration(for: session) {
-      previous.applyCheck(check)
-      return
+    if unchangedProbe {
+      previous.updateAvatar(currentUser?.avatar)
+      if !accountData.hasResumableTrialMigration(for: session) {
+        previous.applyCheck(check)
+        return
+      }
     }
     let reuse = transition.reusesInstance
     var next = APIServiceSessionState(
@@ -488,7 +505,18 @@ final class SessionManager: ObservableObject {
     if !reuse { candidate = nil }
     // “本次不保存”跟随这次登录。同账号自动续期、首次核实归属或权限改变都不能重新询问。
     if !transition.continuesLogin {
+      loginID = UUID()
+      recordID = next.profileKey.flatMap { store.index.account(profile: $0)?.id }
+      upgradingLogin = probe && upgradingLogin && session.profileKey == nil
       declinedForCurrentLogin = false
+      plaintextPermission = .none
+      pendingPlaintextConsent = nil
+    } else if source == .renewal && (session.account == nil || next.account == nil) {
+      // 无法按同一归属换票时，新凭据不能继承尚未核实的保存许可。
+      loginID = UUID()
+      plaintextPermission = .none
+      pendingPlaintextConsent = nil
+    } else if !reuse {
       pendingPlaintextConsent = nil
     }
     if verifiedPermissions {
@@ -532,10 +560,36 @@ final class SessionManager: ObservableObject {
     }
   }
 
+  /// 主屏共享区实际启用本实例后，才替换上一次的清理依据。
+  func didActivateShelf(for state: APIServiceSessionState) {
+    guard state.instanceID == session.instanceID, let account = state.account, let recordID else { return }
+    var index = store.index
+    guard let i = index.accounts.firstIndex(where: { $0.id == recordID }),
+      index.accounts[i].loginID == loginID, index.accounts[i].cleanupIdentity == account,
+      index.accounts[i].imageNamespace != state.imageNamespace else { return }
+    index.accounts[i].imageNamespace = state.imageNamespace
+    if !store.saveIndex(index) { Logger.warning("[Session] 无法更新主屏清理依据") }
+  }
+
   /// 供移除账号时按归属清理本机数据。试看回滚失败时不撤销绑定，下一次核对可继续恢复。
   func clearAccountData(_ account: AccountIdentity) async throws {
     var state = session
-    try await accountData.clearAccount(account, ownership: state.ownership) { ownership, affectsAccount in
+    let currentProfile = state.profileKey == account.profileKey
+    var cleanup = currentProfile ? state.ownership : AccountOwnership()
+    let row = store.index.account(profile: account.profileKey)
+    if cleanup.trialMigration == nil, row?.cleanupIdentity == account,
+      let binding = row?.trialMigration, binding.destination == account.trialKey {
+      cleanup.trialMigration = binding
+    }
+    try await accountData.clearAccount(account, ownership: cleanup) { ownership, affectsAccount in
+      if let row, row.cleanupIdentity == account, row.trialMigration != nil {
+        var index = store.index
+        if let i = index.accounts.firstIndex(where: { $0.id == row.id }) {
+          index.accounts[i].trialMigration = nil
+          if !store.saveIndex(index) { Logger.warning("[Session] 未能清除试看迁移绑定") }
+        }
+      }
+      guard currentProfile else { return }
       state.ownership = ownership
       let reloadTrial = affectsAccount(state.account)
       if state.ownership != session.ownership {
@@ -552,111 +606,160 @@ final class SessionManager: ObservableObject {
 
   // MARK: - 本机凭据保存
 
-  var plaintextPermission: PlaintextPermission {
-    plaintextPermission(for: session)
-  }
-
-  private func plaintextPermission(for state: APIServiceSessionState) -> PlaintextPermission {
-    guard state.token != nil else { return .none }
-    if plaintextConsents.contains(.server(state.baseURL)) {
-      return state.currentUser?.canRequestSuperUserEndpoints == true ? .server : .inherited
-    }
-    if let key = state.profileKey, plaintextConsents.contains(.account(key)) {
-      return .account
-    }
-    return .none
-  }
-
   func respondToPlaintextConsent(_ request: PlaintextConsentRequest, allow: Bool) {
-    guard request == pendingPlaintextConsent else { return }
+    guard request == pendingPlaintextConsent, request.recordID == recordID,
+      request.instanceID == session.instanceID, request.loginID == loginID else { return }
     pendingPlaintextConsent = nil
     guard allow else {
       declinedForCurrentLogin = true
       return
     }
-    plaintextConsents.insert(request.scope)
-    store.plaintextConsents = plaintextConsents
-    // 弹窗期间同账号可能已换票。只保存此刻的内存记录，不在弹窗里持有密码或令牌。
+    plaintextPermission = .account
     persistSession(session, username: storedUsername, password: storedPassword)
   }
 
-  func revokePlaintextConsent(for snapshot: APIServiceSessionSnapshot) {
-    guard current.isSessionUnchanged(from: snapshot), plaintextPermission.canRevoke else { return }
-
+  @discardableResult
+  func revokePlaintextConsent(for snapshot: APIServiceSessionSnapshot) -> Bool {
+    guard current.isSessionUnchanged(from: snapshot), plaintextPermission.canRevoke,
+      let profile = session.profileKey, let recordID else { return true }
+    guard store.revokeConsent(for: profile) else { return false }
+    plaintextPermission = .none
     if storageLocation == .userDefaults {
+      if upgradingLogin {
+        store.retireLegacySession()
+        upgradingLogin = false
+      }
       declinedForCurrentLogin = true
-      clearStoredSession()
+      store.invalidateRecord(revision: store.nextRevision(for: recordID), id: recordID)
+      storageLocation = .tombstone
       saveUnsavedSessionPrefill(session, username: storedUsername)
+      var next = store.index
+      next.restoreID = nil
+      if let i = next.accounts.firstIndex(where: { $0.id == recordID }) {
+        next.accounts[i].reason = .notSaved
+      }
+      if !store.saveIndex(next) {
+        Logger.warning("[Session] 明文已撤回，账号索引未能更新")
+      }
     }
-    if let key = session.profileKey {
-      plaintextConsents.remove(.account(key))
+    return true
+  }
+
+  /// 本人明确同意可随同次登录延续。重新登录时，只有核实了相同归属才能沿用。
+  private func reconcileConsent(for state: APIServiceSessionState, profile: String, legacyConsent: Bool) {
+    let saved = store.consent(for: profile)
+    var next = saved
+    if let owner = state.ownership.lastConfirmed, !state.ownership.pending, let previous = saved.confirmed {
+      if previous.owner != owner {
+        next.confirmed = nil
+        if previous.loginID == loginID { plaintextPermission = .none }
+      } else if !declinedForCurrentLogin {
+        plaintextPermission = .account
+      }
     }
-    if session.currentUser?.canRequestSuperUserEndpoints == true {
-      plaintextConsents.remove(.server(session.baseURL))
+    next.temporary = nil
+    if plaintextPermission == .account {
+      if case .legacy(let id, let owner) = saved.temporary, id == loginID {
+        // 首次核实只固定本次许可的边界。后续探测短暂失去归属时，仍须识别换人。
+        if let owner, let current = state.account?.owner, current != owner {
+          plaintextPermission = .none
+        } else {
+          next.temporary = .legacy(loginID, owner: owner ?? state.account?.owner)
+        }
+      } else if legacyConsent && state.account == nil {
+        next.temporary = .legacy(loginID, owner: nil)
+      } else if let owner = state.ownership.lastConfirmed {
+        next.confirmed = .init(owner: owner, loginID: loginID)
+      } else if next.confirmed?.loginID != loginID {
+        next.temporary = .pending(loginID)
+      }
     }
-    store.plaintextConsents = plaintextConsents
+    if next != saved, !store.saveConsent(next, for: profile) {
+      plaintextPermission = .none
+      Logger.error("[Session] 未能保存个人授权，不写入明文")
+    }
   }
 
   private func persistSession(
-    _ state: APIServiceSessionState,
-    username: String?,
-    password: String?
+    _ state: APIServiceSessionState, username: String?, password: String?, legacyConsent: Bool = false
   ) {
     guard let token = state.token, !token.isEmpty else { return }
-    // 已经选择本次不保存时，后台换票也不能重新开启自动登录。退出后主动登录仍先试钥匙串。
-    if storageLocation == .tombstone, declinedForCurrentLogin {
+    if let profile = state.profileKey {
+      if recordID == nil {
+        recordID = store.index.account(profile: profile)?.id ?? (upgradingLogin ? store.migrationTarget(for: profile) : UUID())
+      }
+      reconcileConsent(for: state, profile: profile, legacyConsent: legacyConsent)
+    } else if store.hasIndex {
+      var next = store.index
+      // 新登录尚无稳定编号，不可写入旧账号的槽位，也不可让重启回到上一个账号。
+      if !retainsAccounts {
+        for old in next.accounts {
+          store.discardRecord(old.id)
+          store.endTemporaryConsent(for: old.profileKey)
+        }
+        next.accounts.removeAll()
+        next.lastUsedID = nil
+      }
+      next.restoreID = nil
+      store.saveIndex(next)
+      storageLocation = .tombstone
       saveUnsavedSessionPrefill(state, username: username)
       return
-    }
-    let revision = nextStoredRevision()
-    store.invalidateRecord(revision: revision)
-    let record = StoredSessionRecord(
-      formatVersion: recordFormatVersion,
-      revision: revision,
-      baseURL: state.baseURL,
-      token: token,
-      currentUser: state.currentUser?.withoutPersistedAccessToken(),
-      username: username,
-      password: password,
-      imageNamespace: state.imageNamespace,
-      ownership: state.ownership,
-      lastConfirmedBackendVersion: state.backendVersion.readable?.description
-    )
-    loginDraft = nil
-    if store.saveRecordInKeychain(record) {
-      storageLocation = .keychain
-    } else {
-      store.deleteKeychainRecord()
-      if plaintextPermission(for: state) != .none, store.savePlaintextRecord(record) {
-        storageLocation = .userDefaults
-      } else {
-        storageLocation = .tombstone
-        saveUnsavedSessionPrefill(state, username: username)
-        requestPlaintextConsentIfNeeded(for: state)
-        return
-      }
-    }
-    pendingPlaintextConsent = nil
-    store.clearLoginDraft()
-  }
-
-  private func requestPlaintextConsentIfNeeded(for state: APIServiceSessionState) {
-    // 只有 token 的旧记录先留在内存，等 /user/current 补齐身份后再问。
-    guard let key = state.profileKey, let user = state.currentUser,
-      let id = user.user_id, id > 0, !declinedForCurrentLogin,
-      plaintextPermission(for: state) == .none
-    else {
-      pendingPlaintextConsent = nil
+    } else if upgradingLogin && storageLocation == .keychain && state.ownership.credentialRejected != true {
+      // 只有版本更新时保留原钥匙串记录。凭据已被明确拒绝时必须把拒绝结论一并写入。
       return
     }
-    let scope: PlaintextConsentScope = user.canRequestSuperUserEndpoints
-      ? .server(state.baseURL) : .account(key)
-    if pendingPlaintextConsent?.profileKey != key || pendingPlaintextConsent?.scope != scope {
-      pendingPlaintextConsent = PlaintextConsentRequest(profileKey: key, scope: scope)
+
+    let revision = store.nextRevision(for: recordID)
+    let record = StoredSessionRecord(
+      formatVersion: recordFormatVersion, revision: revision, baseURL: state.baseURL, token: token,
+      currentUser: state.currentUser?.withoutPersistedAccessToken(),
+      username: username, password: password, imageNamespace: state.imageNamespace,
+      ownership: state.ownership, lastConfirmedBackendVersion: state.backendVersion.readable?.description,
+      recordID: recordID, loginID: recordID == nil ? nil : loginID)
+    var storage = store.writeCredentials(record, allowPlaintext: plaintextPermission == .account,
+      declined: declinedForCurrentLogin)
+    var keychainUnavailable = storage == .tombstone
+    if recordID != nil {
+      let result = store.commitAccount(record, storage: storage, upgrading: upgradingLogin, retainsAccounts: retainsAccounts)
+      if result == .saved {
+        upgradingLogin = false
+      } else {
+        if upgradingLogin, storageLocation != .tombstone {
+          // 仅允许仍有效的来源留到下次启动重试。
+          guard state.ownership.credentialRejected == true else { return }
+          store.retireLegacySession()
+          upgradingLogin = false
+        }
+        // 索引写入失败时，改存明文也不能解决索引故障。
+        if result == .unreadable { keychainUnavailable = true }
+        storage = .tombstone
+      }
+    }
+    storageLocation = storage
+    loginDraft = nil
+    if storage == .tombstone {
+      saveUnsavedSessionPrefill(state, username: username)
+      guard keychainUnavailable else {
+        pendingPlaintextConsent = nil
+        return
+      }
+      if let recordID, !declinedForCurrentLogin, plaintextPermission == .none,
+        pendingPlaintextConsent == nil {
+        pendingPlaintextConsent = PlaintextConsentRequest(
+          recordID: recordID, instanceID: state.instanceID, loginID: loginID)
+      }
+    } else {
+      pendingPlaintextConsent = nil
+      store.clearLoginDraft()
     }
   }
 
   private func saveUnsavedSessionPrefill(_ state: APIServiceSessionState, username: String?) {
+    if retainsAccounts && recordID != nil {
+      store.clearLoginDraft()
+      return
+    }
     store.saveLoginDraft(LoginDraft(
       serverURL: state.baseURL,
       username: username ?? state.currentUser?.user_name ?? "",
@@ -665,14 +768,34 @@ final class SessionManager: ObservableObject {
     ))
   }
 
-  private func clearStoredSession() {
-    store.invalidateRecord(revision: nextStoredRevision())
-    store.deleteKeychainRecord()
+  private func endLogin(reason: StoredAccount.SignInReason) {
+    // 先清除未接管的来源，不能让后续写入空索引掩盖这次迁移。
+    if !store.hasIndex {
+      if let profile = session.profileKey { store.endTemporaryConsent(for: profile) }
+      store.retireLegacySession()
+      upgradingLogin = false
+    } else if let recordID {
+      var next = store.index
+      if retainsAccounts {
+        store.invalidateRecord(revision: store.nextRevision(for: recordID), id: recordID)
+        store.deleteKeychainRecord(id: recordID)
+      } else {
+        store.discardRecord(recordID)
+      }
+      if let i = next.accounts.firstIndex(where: { $0.id == recordID }) {
+        let profile = next.accounts[i].profileKey
+        store.endTemporaryConsent(for: profile)
+        if retainsAccounts {
+          next.accounts[i].reason = reason
+        } else {
+          next.accounts.remove(at: i)
+          next.lastUsedID = nil
+        }
+      }
+      next.restoreID = nil
+      store.saveIndex(next)
+    }
     storageLocation = .tombstone
     pendingPlaintextConsent = nil
-  }
-
-  private func nextStoredRevision() -> UInt64 {
-    (store.loadMarker()?.revision ?? 0) &+ 1
   }
 }

@@ -640,7 +640,8 @@ extension TokenPermissionCompatibilityTests {
 
     func formatVersion() throws -> Int? {
       let snapshot = APIServicePersistenceSnapshot.capture()
-      let stored = try XCTUnwrap(snapshot.keychainRecord ?? snapshot.defaultsRecord)
+      let key = SessionStore.recordKey(try XCTUnwrap(apiRoot.recordID))
+      let stored = try XCTUnwrap(snapshot.accountKeychain[key] ?? snapshot.accountDefaults[key] as? String)
       let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(stored.utf8)) as? [String: Any])
       return json["formatVersion"] as? Int
     }

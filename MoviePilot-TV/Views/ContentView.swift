@@ -135,9 +135,8 @@ struct SessionAlerts: ViewModifier {
 
     var message: String {
       switch self {
-      case .consent(let request):
-        let scope = request.isServerWide ? "此服务器上所有账号" : "当前账号"
-        return "钥匙串不可用。\(scope)的密码将以明文保存在本机，有泄露风险。若不保存，下次需重新登录。"
+      case .consent:
+        return "钥匙串不可用。当前账号的密码和登录令牌将以明文保存在这台 Apple TV 上，有泄露风险。若不保存，下次需重新登录。"
       case .permission(let warning): return warning.message
       case .version(let presentation): return presentation.warning.message
       }
@@ -147,7 +146,7 @@ struct SessionAlerts: ViewModifier {
   private var prompts: [Prompt] {
     // 主屏入口等待根弹窗关闭才能入栈。只收起弹窗，登录信息的保存决定仍留在管理器中。
     guard !viewModel.isOpeningTopShelf else { return [] }
-    // 启动校验可能改变账号或管理员身份。只有授权范围需要等这次校验结束。
+    // 先完成启动核对，避免对已经失效的登录询问保存决定。
     let consent = viewModel.isPreparingStartupSession ? nil : manager.pendingPlaintextConsent
     return [
       consent.map(Prompt.consent),

@@ -584,6 +584,7 @@ final class TopShelfManager: ObservableObject {
     )
     do {
       try store.invalidatePublishedState(emptyState)
+      if canDisplay { manager.didActivateShelf(for: state) }
       notifyChange()
       status =
         if selection == nil {
@@ -739,6 +740,7 @@ final class TopShelfManager: ObservableObject {
       suspendRefresh(for: state)
       return
     }
+    if published?.activeSessionID == state.imageNamespace { manager.didActivateShelf(for: state) }
     let previous = published?.refreshConfiguration
     guard isAvailableForCurrentBackend, let token = state.token,
       isSelectionPermitted(in: state), selection != nil, let settings = currentSessionSettings

@@ -2070,7 +2070,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
     publisher.start(refreshImmediately: false)
     await publisher.refreshNow()
     let configuration = try XCTUnwrap(try store.loadState()?.refreshConfiguration)
-    let revision = try XCTUnwrap(manager.store.loadMarker()).revision
+    let revision = try XCTUnwrap(manager.store.marker(for: manager.recordID)).revision
     keychain.canWrite = false
 
     for status in [-1, 503, 401, 429] {
@@ -2079,7 +2079,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
       XCTAssertTrue(manager.current === service)
       XCTAssertTrue(manager.session.canMaintainAccount, "上次已核实，探测失败 \(status) 不改变归属")
       XCTAssertEqual(manager.session.account?.owner, .verified(a))
-      XCTAssertEqual(manager.store.loadMarker()?.revision, revision)
+      XCTAssertEqual(manager.store.marker(for: manager.recordID)?.revision, revision)
       XCTAssertNil(manager.pendingPlaintextConsent)
       XCTAssertEqual(try store.loadState()?.refreshConfiguration, configuration)
     }
@@ -2276,6 +2276,8 @@ final class SessionAccountOwnershipTests: XCTestCase {
     let record = StoredSessionRecord(
       formatVersion: nil, revision: 1, baseURL: server, token: "original", currentUser: user,
       username: "original", password: "secret", imageNamespace: "legacy-namespace", ownership: ownership)
+    // 同一用例会多次模拟从旧客户端升级，每轮从尚未接管的旧存储开始。
+    defaults.removeObject(forKey: SessionStore.indexKey)
     XCTAssertTrue(SessionStore(defaults: defaults, keychain: keychain).saveRecordInKeychain(record))
     let target = EpisodeTrialTarget(
       identity: MediaIdentity(source: "themoviedb", mediaId: "101"), season: 1, episodeGroup: nil,
@@ -3906,6 +3908,26 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertNotEqual(cached.cacheType, .none)
     let requests = await count(path)
     XCTAssertEqual(requests, 1)
+  }
+
+  func testShelfCleanupNamespaceChangesOnlyWhenReplacementBecomesActive() async throws {
+    let manager = try await login()
+    let id = try XCTUnwrap(manager.recordID)
+    let store = try shelfStore()
+    let publisher = shelf(manager, store: store)
+    await publisher.refreshNow()
+    let initial = try XCTUnwrap(try store.loadState()?.activeSessionID)
+
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let updated = manager.session.imageNamespace
+    XCTAssertNotEqual(updated, initial)
+    XCTAssertEqual(manager.store.index.account(id)?.imageNamespace, initial)
+    XCTAssertEqual(try store.loadState()?.activeSessionID, initial)
+
+    await publisher.refreshNow()
+    XCTAssertEqual(try store.loadState()?.activeSessionID, updated)
+    let persisted = SessionStore(defaults: defaults, keychain: keychain)
+    XCTAssertEqual(persisted.index.account(id)?.imageNamespace, updated)
   }
 
   func testShelfRefreshSurvivesVerifiedRenewalButNotRejectionOrAccountChange() async throws {

@@ -19,6 +19,8 @@ struct APIServicePersistenceSnapshot {
   private static let keychainService = "MoviePilot-TV"
   private static let legacyAccounts = ["accessToken", "currentUser", "username", "password"]
 
+  let accountDefaults: [String: Any]
+  let accountKeychain: [String: String]
   let marker: Data?
   let keychainRecord: String?
   let defaultsRecord: String?
@@ -32,16 +34,37 @@ struct APIServicePersistenceSnapshot {
   let legacyDefaultsValues: [String: String]
 
   @MainActor
+  private static var accountKeys: [String] {
+    let store = SessionStore()
+    var ids = store.index.accounts.map(\.id)
+    if let raw = store.defaults.stringArray(forKey: SessionStore.migrationKey)?.last,
+      let id = UUID(uuidString: raw), !ids.contains(id) { ids.append(id) }
+    return [SessionStore.indexKey, SessionStore.migrationKey, SessionStore.legacyConsentKey]
+      + ids.flatMap { [SessionStore.recordKey($0), SessionStore.markerKey($0)] }
+      + store.defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix(SessionStore.consentPrefix) }
+  }
+
+  @MainActor
   static func capture() -> APIServicePersistenceSnapshot {
+    let keys = accountKeys
+    let accountDefaults = Dictionary(uniqueKeysWithValues: keys.compactMap { key in
+      UserDefaults.standard.object(forKey: key).map { (key, $0) }
+    })
+    let accountKeychain = Dictionary(uniqueKeysWithValues: keys.compactMap { key -> (String, String)? in
+      guard key.hasPrefix("sessionRecord.") else { return nil }
+      return KeychainHelper.shared.read(service: keychainService, account: key).map { (key, $0) }
+    })
     let keychainRecord = KeychainHelper.shared.read(
       service: keychainService,
       account: "sessionRecord.v2"
     )
     let defaultsRecord = UserDefaults.standard.string(forKey: "sessionRecord.v2")
-    let credentials = (keychainRecord ?? defaultsRecord)
+    let active = SessionStore.recordKey(SessionStore().index.restoreID)
+    let credentials = (accountKeychain[active] ?? accountDefaults[active] as? String ?? keychainRecord ?? defaultsRecord)
       .flatMap { $0.data(using: .utf8) }
       .flatMap { try? JSONDecoder().decode(StoredSessionCredentials.self, from: $0) }
     return APIServicePersistenceSnapshot(
+      accountDefaults: accountDefaults, accountKeychain: accountKeychain,
       marker: UserDefaults.standard.data(forKey: "sessionMarker.v2"),
       keychainRecord: keychainRecord,
       defaultsRecord: defaultsRecord,
@@ -70,7 +93,18 @@ struct APIServicePersistenceSnapshot {
 
   /// 仅在独立测试 App 的存储内清空 fixture，避免测试实例继承上一用例的会话。
   @MainActor
+  static func clearAccountSlots() {
+    for key in accountKeys {
+      UserDefaults.standard.removeObject(forKey: key)
+      if key.hasPrefix("sessionRecord.") {
+        _ = KeychainHelper.shared.delete(service: keychainService, account: key)
+      }
+    }
+  }
+
+  @MainActor
   static func clearForTesting() {
+    clearAccountSlots()
     UserDefaults.standard.removeObject(forKey: "sessionMarker.v2")
     UserDefaults.standard.removeObject(forKey: "sessionRecord.v2")
     UserDefaults.standard.removeObject(forKey: "loginDraftMarker.v1")
@@ -86,6 +120,11 @@ struct APIServicePersistenceSnapshot {
 
   @MainActor
   func restore() {
+    Self.clearAccountSlots()
+    for (key, value) in accountDefaults { UserDefaults.standard.set(value, forKey: key) }
+    for (key, value) in accountKeychain {
+      _ = KeychainHelper.shared.save(value, service: Self.keychainService, account: key)
+    }
     if let serverURL {
       UserDefaults.standard.set(serverURL, forKey: "serverURL")
     } else {

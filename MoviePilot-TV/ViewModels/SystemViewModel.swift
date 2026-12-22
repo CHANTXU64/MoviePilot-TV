@@ -48,8 +48,9 @@ class SystemViewModel: ObservableObject {
     activeManager?.plaintextPermission ?? .none
   }
 
-  func revokePlaintextConsent(for snapshot: APIServiceSessionSnapshot) {
-    activeManager?.revokePlaintextConsent(for: snapshot)
+  @discardableResult
+  func revokePlaintextConsent(for snapshot: APIServiceSessionSnapshot) -> Bool {
+    activeManager?.revokePlaintextConsent(for: snapshot) ?? true
   }
 
   // MARK: - 系统信息

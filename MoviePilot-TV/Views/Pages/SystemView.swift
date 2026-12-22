@@ -711,7 +711,7 @@ struct SystemView: View {
           Button {
             revokingPlaintext = apiService.sessionSnapshot()
           } label: {
-            row("撤回明文保存授权", value: viewModel.plaintextPermission == .server ? "此服务器" : "当前账号")
+            row("撤回明文保存授权", value: "当前账号")
           }
           .focused($focusedItem, equals: .revokePlaintext)
         }
@@ -731,9 +731,6 @@ struct SystemView: View {
 
         VStack(spacing: 24) {
           staticRow("登录状态", viewModel.storageDescription)
-          if viewModel.plaintextPermission == .inherited {
-            staticRow("明文保存", "管理员已允许")
-          }
           staticRow("服务器", viewModel.serverURL.isEmpty ? "未连接" : viewModel.serverURL)
           staticRow("登录用户", viewModel.username.isEmpty ? "未知" : viewModel.username)
           staticRow("MoviePilot 版本", viewModel.backendVersionText)
@@ -748,17 +745,19 @@ struct SystemView: View {
       focusFirstItem(on: .connection)
     }
     .alert(
-      viewModel.plaintextPermission == .server ? "撤回此服务器的明文保存授权？" : "撤回明文保存授权？",
+      "撤回当前账号的明文保存授权？",
       isPresented: Binding(get: { revokingPlaintext != nil }, set: { if !$0 { revokingPlaintext = nil } }),
       presenting: revokingPlaintext
     ) { snapshot in
       Button("取消", role: .cancel) {}
       Button("撤回", role: .destructive) {
-        viewModel.revokePlaintextConsent(for: snapshot)
+        if !viewModel.revokePlaintextConsent(for: snapshot) {
+          notificationManager.show(message: "未能撤回明文保存授权，请重试。", type: .error)
+        }
       }
     } message: { _ in
       if viewModel.storageLocation == .userDefaults {
-        Text("本机保存的明文密码将被删除，下次需重新登录。")
+        Text("本机保存的当前账号明文密码和登录令牌将被删除，下次需重新登录。")
       } else {
         Text("钥匙串中的登录信息不受影响。")
       }
