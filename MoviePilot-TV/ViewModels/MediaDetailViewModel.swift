@@ -424,13 +424,8 @@ class MediaDetailViewModel: ObservableObject {
       .store(in: &cancellables)
 
     // 设置页关掉豆瓣开关后，已经打开的详情页要立刻跟着隐藏（或打开后补一次解析）。
-    NotificationCenter.default.publisher(for: .detailDoubanPreferencesDidChange)
-      .receive(on: DispatchQueue.main)
-      .sink { [weak self] _ in
-        Task { @MainActor in
-          self?.doubanPreferencesDidChange()
-        }
-      }
+    apiService.accountData.changes(for: [.doubanComments, .doubanRecommendations])
+      .sink { [weak self] _ in self?.doubanPreferencesDidChange() }
       .store(in: &cancellables)
 
     // 详情页可能留在另一个标签页的导航栈里，也可能在读到后端设置之前就打开了（比如从 Top Shelf 冷启动直接进来），
@@ -520,7 +515,7 @@ class MediaDetailViewModel: ObservableObject {
           DoubanDiscussionAvailability.supports(
             backendVersion: apiService.backendVersion),
           let source = sourceBox.value,
-          source.origin == .route || SystemViewModel.shouldShowDoubanCommentsInDetail
+          source.origin == .route || apiService.accountData.bool(for: .doubanComments)
         else { throw CancellationError() }
         let pageSize = DoubanDiscussionAvailability.pageSize
         let start = cursor.offset
@@ -571,7 +566,7 @@ class MediaDetailViewModel: ObservableObject {
         // 固定条目来自来源时不看开关；来自反向识别时才看推荐开关。
         if pinnedSourceBox.value == nil { pinnedSourceBox.value = sourceBox.value }
         guard let source = pinnedSourceBox.value,
-          source.origin == .route || SystemViewModel.shouldShowDoubanRecommendationsInDetail
+          source.origin == .route || apiService.accountData.bool(for: .doubanRecommendations)
         else { throw CancellationError() }
         return try await apiService.fetchDoubanRecommendations(
           doubanID: source.doubanID, typeName: source.mediaType, page: page)
@@ -822,10 +817,10 @@ class MediaDetailViewModel: ObservableObject {
   /// 有豆瓣来源的页面看短评开关；普通 TMDB 页两个开关有一个开着就行。
   private var allowsDoubanReverseRecognition: Bool {
     if hasDoubanRouteSource {
-      return SystemViewModel.shouldShowDoubanCommentsInDetail
+      return apiService.accountData.bool(for: .doubanComments)
     }
-    return SystemViewModel.shouldShowDoubanCommentsInDetail
-      || SystemViewModel.shouldShowDoubanRecommendationsInDetail
+    return apiService.accountData.bool(for: .doubanComments)
+      || apiService.accountData.bool(for: .doubanRecommendations)
   }
 
   /// 当前解析结果是否来自来源条目（直接显示，不看豆瓣开关）。
@@ -838,8 +833,8 @@ class MediaDetailViewModel: ObservableObject {
   private var canResolveDoubanSources: Bool {
     canLoadDoubanDiscussion
       && supportsDoubanContent
-      && (hasDoubanRouteSource || SystemViewModel.shouldShowDoubanCommentsInDetail
-        || SystemViewModel.shouldShowDoubanRecommendationsInDetail)
+      && (hasDoubanRouteSource || apiService.accountData.bool(for: .doubanComments)
+        || apiService.accountData.bool(for: .doubanRecommendations))
   }
 
   /// 豆瓣内容只出现在 TMDB 详情页和详情自带豆瓣条目的页面；其他来源的详情页保持原样。
@@ -852,7 +847,7 @@ class MediaDetailViewModel: ObservableObject {
   var hasDoubanComments: Bool {
     guard hasDoubanDiscussionSource || (doubanResolutionFailed && doubanCommentsPaginator.items.isEmpty)
     else { return false }
-    return isCurrentDoubanFromRoute || SystemViewModel.shouldShowDoubanCommentsInDetail
+    return isCurrentDoubanFromRoute || apiService.accountData.bool(for: .doubanComments)
   }
 
   /// 豆瓣推荐行是否显示：固定条目来自来源时不看开关，来自反向识别时看推荐开关。
@@ -860,7 +855,7 @@ class MediaDetailViewModel: ObservableObject {
     guard hasDoubanRecommendationsSource, isTMDBDetailPage,
       let pinned = pinnedDoubanSourceBox.value
     else { return false }
-    return pinned.origin == .route || SystemViewModel.shouldShowDoubanRecommendationsInDetail
+    return pinned.origin == .route || apiService.accountData.bool(for: .doubanRecommendations)
   }
 
   /// 来源推荐行（Bangumi / AniList）：只随导航来源出现，不按季切换、不受豆瓣开关控制。
@@ -965,8 +960,8 @@ class MediaDetailViewModel: ObservableObject {
     }
     guard DoubanDiscussionAvailability.canLoad(
         mediaType: detail.type, backendVersion: apiService.backendVersion),
-      SystemViewModel.shouldShowDoubanCommentsInDetail
-        || SystemViewModel.shouldShowDoubanRecommendationsInDetail
+      apiService.accountData.bool(for: .doubanComments)
+        || apiService.accountData.bool(for: .doubanRecommendations)
     else { return .hidden }
     // 普通 TMDB 页：固定指向第一次识别成功的条目，之后切季不换。
     if fixedDoubanJumpSource != nil { return .ready }
@@ -1019,8 +1014,8 @@ class MediaDetailViewModel: ObservableObject {
     {
       return doubanJumpMediaInfo(doubanID: origin.mediaID, mediaType: mediaType)
     }
-    guard SystemViewModel.shouldShowDoubanCommentsInDetail
-      || SystemViewModel.shouldShowDoubanRecommendationsInDetail,
+    guard apiService.accountData.bool(for: .doubanComments)
+      || apiService.accountData.bool(for: .doubanRecommendations),
       let source = fixedDoubanJumpSource
     else { return nil }
     return doubanJumpMediaInfo(doubanID: source.doubanID, mediaType: source.mediaType)
@@ -1080,7 +1075,7 @@ class MediaDetailViewModel: ObservableObject {
 
   private func startDoubanDiscussionIfNeeded(_ kind: DoubanDiscussionEntry.Kind) {
     guard let source = doubanSourceBox.value,
-      source.origin == .route || SystemViewModel.shouldShowDoubanCommentsInDetail,
+      source.origin == .route || apiService.accountData.bool(for: .doubanComments),
       !requestedDoubanKinds.contains(kind)
     else { return }
     requestedDoubanKinds.insert(kind)
@@ -1101,7 +1096,7 @@ class MediaDetailViewModel: ObservableObject {
     }
     guard !hasRequestedDoubanRecommendations else { return }
     let isRouteSource = source.origin == .route
-    guard isRouteSource || SystemViewModel.shouldShowDoubanRecommendationsInDetail else {
+    guard isRouteSource || apiService.accountData.bool(for: .doubanRecommendations) else {
       return
     }
     hasRequestedDoubanRecommendations = true
@@ -1433,8 +1428,8 @@ class MediaDetailViewModel: ObservableObject {
   /// 推荐首屏失败后需要重试时，也不能为了推荐把已经显示或正在加载的来源短评换掉。
   private var detailResolutionHasConsumer: Bool {
     guard isCurrentDoubanFromRoute else { return true }
-    if SystemViewModel.shouldShowDoubanCommentsInDetail { return true }
-    return SystemViewModel.shouldShowDoubanRecommendationsInDetail
+    if apiService.accountData.bool(for: .doubanComments) { return true }
+    return apiService.accountData.bool(for: .doubanRecommendations)
       && !hasRequestedDoubanRecommendations
       && !hasDisplayedRouteDoubanContent
   }

@@ -4,18 +4,22 @@ import XCTest
 
 @MainActor
 final class RecommendShelfOrderTests: XCTestCase {
+  private nonisolated static let profile = "http://recommend-order.local|user:502"
+  private nonisolated static let visibilityKey = AccountPreferenceID.recommendVisibility.storageKey(profileKey: profile)
+  private nonisolated static let orderKey = AccountPreferenceID.recommendOrder.storageKey(profileKey: profile)
+
   override func setUp() {
     super.setUp()
-    UserDefaults.standard.removeObject(forKey: RecommendViewModel.localConfigKey)
-    UserDefaults.standard.removeObject(forKey: RecommendViewModel.orderConfigKey)
+    UserDefaults.standard.removeObject(forKey: Self.visibilityKey)
+    UserDefaults.standard.removeObject(forKey: Self.orderKey)
     RecommendOrderURLProtocol.reset()
     XCTAssertTrue(APIService.installURLProtocolForTesting(RecommendOrderURLProtocol.self))
   }
 
   override func tearDown() {
     APIService.removeURLProtocolForTesting(RecommendOrderURLProtocol.self)
-    UserDefaults.standard.removeObject(forKey: RecommendViewModel.localConfigKey)
-    UserDefaults.standard.removeObject(forKey: RecommendViewModel.orderConfigKey)
+    UserDefaults.standard.removeObject(forKey: Self.visibilityKey)
+    UserDefaults.standard.removeObject(forKey: Self.orderKey)
     super.tearDown()
   }
 
@@ -25,7 +29,7 @@ final class RecommendShelfOrderTests: XCTestCase {
     let reordered = ["recommend/douban_movie_hot", "recommend/tmdb_trending"]
     viewModel.saveShelfOrder(reordered)
     XCTAssertEqual(viewModel.filteredShelves.prefix(2).map(\.id), reordered)
-    XCTAssertEqual(RecommendViewModel.storedShelfOrder().prefix(2).map { $0 }, reordered)
+    XCTAssertEqual(storedOrder.prefix(2).map { $0 }, reordered)
 
     let reopened = RecommendViewModel(selectShelf: false, apiService: makeService())
     await reopened.refreshSources(selectShelf: false)
@@ -73,8 +77,8 @@ final class RecommendShelfOrderTests: XCTestCase {
     visible.removeAll { $0 == "plugin/b" }
     visible.insert("plugin/b", at: 2)
     viewModel.saveShelfOrder(visible)
-    XCTAssertEqual(RecommendViewModel.storedShelfOrder().first, "plugin/a")
-    XCTAssertEqual(RecommendViewModel.storedShelfOrder()[3], "plugin/b")
+    XCTAssertEqual(storedOrder.first, "plugin/a")
+    XCTAssertEqual(storedOrder[3], "plugin/b")
 
     // A 重装后回到原槽位；新插件 C 追加末尾且默认开启。
     RecommendOrderURLProtocol.setSources("""
@@ -113,29 +117,32 @@ final class RecommendShelfOrderTests: XCTestCase {
   func testResetOrderRestoresDefaultAndKeepsVisibility() async throws {
     let viewModel = RecommendViewModel(selectShelf: false, apiService: makeService())
     await viewModel.refreshSources(selectShelf: false)
-    viewModel.saveEnableConfig(["recommend/tmdb_trending": false])
+    viewModel.setShelfEnabled(false, for: "recommend/tmdb_trending")
+    XCTAssertEqual(viewModel.enableConfig["recommend/douban_showing"], true)
     viewModel.saveShelfOrder(["recommend/douban_movie_hot", "recommend/tmdb_trending"])
     viewModel.resetShelfOrder()
-    XCTAssertTrue(RecommendViewModel.storedShelfOrder().isEmpty)
+    XCTAssertTrue(storedOrder.isEmpty)
     XCTAssertEqual(viewModel.orderedShelves.map(\.id), RecommendViewModel.allShelves.map(\.id))
     XCTAssertEqual(viewModel.enableConfig["recommend/tmdb_trending"], false)
   }
 
   func testReenablingShelfAfterHideAllRecreatesPaginator() async throws {
     let trending = "recommend/tmdb_trending"
-    let viewModel = RecommendViewModel(selectShelf: true, apiService: makeService())
+    let service = makeService()
+    let viewModel = RecommendViewModel(selectShelf: true, apiService: service)
     await viewModel.refreshSources()
     try await waitForItems(in: viewModel)
     XCTAssertEqual(viewModel.selectedShelf?.id, trending)
 
     // 全部隐藏：选中清空、分页器取消。
-    viewModel.saveEnableConfig(Dictionary(uniqueKeysWithValues: RecommendViewModel.allShelves.map { ($0.id, false) }))
+    service.accountData.save(
+      Dictionary(uniqueKeysWithValues: RecommendViewModel.allShelves.map { ($0.id, false) }), for: .recommendVisibility)
     viewModel.reloadLocalConfig()
     XCTAssertNil(viewModel.selectedShelf)
     XCTAssertNil(viewModel.paginator)
 
     // 重新启用同一货架：X→nil→X 被去重管道吞掉，必须显式重建分页器。
-    viewModel.saveEnableConfig([trending: true])
+    viewModel.setShelfEnabled(true, for: trending)
     viewModel.reloadLocalConfig()
     XCTAssertEqual(viewModel.selectedShelf?.id, trending)
     try await waitForItems(in: viewModel)
@@ -143,16 +150,18 @@ final class RecommendShelfOrderTests: XCTestCase {
   }
 
   func testReenablingDifferentShelfAfterHideAllCreatesSinglePaginator() async throws {
-    let viewModel = RecommendViewModel(selectShelf: true, apiService: makeService())
+    let service = makeService()
+    let viewModel = RecommendViewModel(selectShelf: true, apiService: service)
     await viewModel.refreshSources()
     try await waitForItems(in: viewModel)
 
-    viewModel.saveEnableConfig(Dictionary(uniqueKeysWithValues: RecommendViewModel.allShelves.map { ($0.id, false) }))
+    service.accountData.save(
+      Dictionary(uniqueKeysWithValues: RecommendViewModel.allShelves.map { ($0.id, false) }), for: .recommendVisibility)
     viewModel.reloadLocalConfig()
     XCTAssertNil(viewModel.paginator)
 
     // 重开一个不同的货架（A→nil→B）：管道单一负责，不得与补偿路径重复创建。
-    viewModel.saveEnableConfig(["recommend/douban_showing": true])
+    viewModel.setShelfEnabled(true, for: "recommend/douban_showing")
     viewModel.reloadLocalConfig()
     XCTAssertEqual(viewModel.selectedShelf?.id, "recommend/douban_showing")
     try await waitForItems(in: viewModel)
@@ -164,14 +173,16 @@ final class RecommendShelfOrderTests: XCTestCase {
   }
 
   func testStaleDebouncedShelfDoesNotCreatePaginatorAfterHideAll() async throws {
-    let viewModel = RecommendViewModel(selectShelf: true, apiService: makeService())
+    let service = makeService()
+    let viewModel = RecommendViewModel(selectShelf: true, apiService: service)
     await viewModel.refreshSources()
     try await waitForItems(in: viewModel)
 
     // 切换货架触发 100ms debounce，在触发前全部隐藏。
     let next = try XCTUnwrap(viewModel.filteredShelves.dropFirst().first)
     viewModel.selectedShelf = next
-    viewModel.saveEnableConfig(Dictionary(uniqueKeysWithValues: RecommendViewModel.allShelves.map { ($0.id, false) }))
+    service.accountData.save(
+      Dictionary(uniqueKeysWithValues: RecommendViewModel.allShelves.map { ($0.id, false) }), for: .recommendVisibility)
     viewModel.reloadLocalConfig()
     XCTAssertNil(viewModel.paginator)
 
@@ -211,6 +222,11 @@ final class RecommendShelfOrderTests: XCTestCase {
     let first = viewModel.editingSessionID
     viewModel.restartEditingSession()
     XCTAssertNotEqual(viewModel.editingSessionID, first)
+  }
+
+  private var storedOrder: [String] {
+    guard let data = UserDefaults.standard.data(forKey: Self.orderKey) else { return [] }
+    return (try? JSONDecoder().decode([String].self, from: data)) ?? []
   }
 
   private func makeService() -> APIService {

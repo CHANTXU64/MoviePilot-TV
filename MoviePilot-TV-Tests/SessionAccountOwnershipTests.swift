@@ -517,7 +517,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
       await stub.respond(path, status: missingArtwork ? 404 : 401)
       await stub.holdNext(path)
       let publisher = TopShelfManager(
-        manager: manager, store: store, defaults: defaults, fetchSources: { [] },
+        manager: manager, store: store, fetchSources: { [] },
         fetchRecommendations: { _ in try await api.fetchRecommend(path: "/recommend/movie") },
         fetchDetail: { $0 },
         fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
@@ -552,7 +552,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
       json: #"[{"tmdb_id":10,"type":"电影","title":"卡片","poster_path":"https://images.local/1.jpg"}]"#)
     await stub.holdNext("/recommend/movie")
     let publisher = TopShelfManager(
-      manager: manager, store: store, defaults: defaults, fetchSources: { [] },
+      manager: manager, store: store, fetchSources: { [] },
       fetchRecommendations: { _ in try await api.fetchRecommend(path: "/recommend/movie") },
       fetchDetail: { $0 },
       fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
@@ -3830,9 +3830,6 @@ final class SessionAccountOwnershipTests: XCTestCase {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     addTeardownBlock { try? FileManager.default.removeItem(at: url) }
-    defaults.set(try JSONEncoder().encode(
-      Dictionary(uniqueKeysWithValues: RecommendViewModel.allShelves.map { ($0.id, true) })),
-      forKey: RecommendViewModel.localConfigKey)
     return TopShelfSharedStore(containerURL: url)
   }
 
@@ -3841,7 +3838,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
     onShare: @escaping @MainActor (String) -> Void = { _ in }
   ) -> TopShelfManager {
     TopShelfManager(
-      manager: manager, store: store, defaults: defaults,
+      manager: manager, store: store,
       fetchSources: { [] },
       fetchRecommendations: { _ in
         [MediaInfo(tmdb_id: 10, source: "themoviedb", title: "卡片", type: "电影",
@@ -4462,7 +4459,7 @@ extension SessionAccountOwnershipTests {
       await stub.respond("/media/\(id)", json: #"{"tmdb_id":\#(id),"type":"电影","title":"卡片"}"#)
     }
     let publisher = TopShelfManager(
-      manager: manager, store: store, defaults: defaults, fetchSources: { [] },
+      manager: manager, store: store, fetchSources: { [] },
       fetchRecommendations: { _ in cards },
       fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
       storeToken: { _, _ in true }, notifyChange: {})

@@ -146,18 +146,18 @@ class SystemViewModel: ObservableObject {
 
   // MARK: - 详情页设置
 
-  private static let defaultOpenTMDBDetailKey = "defaultOpenTMDBDetail"
   private static let preloadTMDBDetailsKey = "preloadTMDBDetails"
-  private static let doubanCommentsInDetailKey = "detailDoubanComments"
-  private static let doubanRecommendationsInDetailKey = "detailDoubanRecommendations"
-  private static let autoSearchNewSubscriptionsKey = "autoSearchNewSubscriptions"
+
+  var focusEmphasisEnabled: Bool {
+    get { apiService.accountData.focusEmphasisEnabled }
+    set { apiService.accountData.setBool(newValue, for: .focusEmphasis) }
+  }
 
   /// 打开豆瓣/Bangumi/AniList 条目时是否先识别 TMDB 并打开 TMDB 详情页；识别不到或超过等待时间再打开原来源详情页。
   /// 只在后端共享映射与按需识别/上报 API 可用（v3.2.9 起且版本可解析）时显示和生效。默认开启。
-  @Published var defaultOpenTMDBDetail: Bool = true {
-    didSet {
-      UserDefaults.standard.set(defaultOpenTMDBDetail, forKey: Self.defaultOpenTMDBDetailKey)
-    }
+  var defaultOpenTMDBDetail: Bool {
+    get { apiService.accountData.bool(for: .defaultOpenTMDBDetail) }
+    set { apiService.accountData.setBool(newValue, for: .defaultOpenTMDBDetail) }
   }
 
   /// 是否在豆瓣/Bangumi 详情识别完成后预加载对应 TMDB 详情。默认开启。
@@ -168,27 +168,21 @@ class SystemViewModel: ObservableObject {
   }
 
   /// 详情页是否显示豆瓣短评/影评。默认开启。
-  @Published var doubanCommentsInDetail: Bool = true {
-    didSet {
-      UserDefaults.standard.set(doubanCommentsInDetail, forKey: Self.doubanCommentsInDetailKey)
-      NotificationCenter.default.post(name: .detailDoubanPreferencesDidChange, object: nil)
-    }
+  var doubanCommentsInDetail: Bool {
+    get { apiService.accountData.bool(for: .doubanComments) }
+    set { apiService.accountData.setBool(newValue, for: .doubanComments) }
   }
 
   /// 详情页是否显示豆瓣推荐（放在「TMDB推荐」行上面）。默认开启。
-  @Published var doubanRecommendationsInDetail: Bool = true {
-    didSet {
-      UserDefaults.standard.set(
-        doubanRecommendationsInDetail, forKey: Self.doubanRecommendationsInDetailKey)
-      NotificationCenter.default.post(name: .detailDoubanPreferencesDidChange, object: nil)
-    }
+  var doubanRecommendationsInDetail: Bool {
+    get { apiService.accountData.bool(for: .doubanRecommendations) }
+    set { apiService.accountData.setBool(newValue, for: .doubanRecommendations) }
   }
 
   /// 新增订阅保存后是否立即触发一次手动搜索。默认开启，保持现有 TV 行为。
-  @Published var autoSearchNewSubscriptions: Bool = true {
-    didSet {
-      UserDefaults.standard.set(autoSearchNewSubscriptions, forKey: Self.autoSearchNewSubscriptionsKey)
-    }
+  var autoSearchNewSubscriptions: Bool {
+    get { apiService.accountData.bool(for: .autoSearchNewSubscriptions) }
+    set { apiService.accountData.setBool(newValue, for: .autoSearchNewSubscriptions) }
   }
 
   /// 应用内播放开关，默认开；当前账号的后端版本不满足要求时设置页不让打开，入口也不显示（见 `InAppPlaybackAvailability`）。
@@ -412,11 +406,7 @@ class SystemViewModel: ObservableObject {
     latestAppReleaseTag = appUpdateService.cachedLatestTag
     remoteCompatibleMoviePilotVersions = manifestService.cachedVersions(
       appVersion: AppVersionInfo.currentAppVersion())
-    defaultOpenTMDBDetail = Self.shouldDefaultOpenTMDBDetail
     preloadTMDBDetails = Self.shouldPreloadTMDBDetails
-    doubanCommentsInDetail = Self.shouldShowDoubanCommentsInDetail
-    doubanRecommendationsInDetail = Self.shouldShowDoubanRecommendationsInDetail
-    autoSearchNewSubscriptions = Self.shouldAutoSearchNewSubscriptions
     inAppPlaybackEnabled = PlaybackPreferences.isInAppPlaybackEnabled
     reloadTrackSettings()
     siteFilter.objectWillChange
@@ -430,12 +420,13 @@ class SystemViewModel: ObservableObject {
     // 账号偏好通过仓库更新时同步刷新设置页展示。
     apiService.accountData.changes(for: [
       .defaultSearchSites, .defaultSubtitleSearchSites, .defaultMediaSearchSource,
-      .hardFilterRuleID, .softFilterRuleID, .trackSettings,
+      .hardFilterRuleID, .softFilterRuleID, .trackSettings, .focusEmphasis, .defaultOpenTMDBDetail,
+      .doubanComments, .doubanRecommendations, .autoSearchNewSubscriptions,
     ])
-    .sink { [weak self] id in
+    .sink { [weak self] ids in
       guard let self else { return }
       // 音轨和字幕偏好缓存在 ViewModel 里，设置页保存或迁移补写文本样式后要重读，只重绘会停在旧值。
-      if id == .trackSettings { self.reloadTrackSettings() }
+      if ids.contains(.trackSettings) { self.reloadTrackSettings() }
       self.objectWillChange.send()
     }
     .store(in: &cancellables)
@@ -639,47 +630,10 @@ class SystemViewModel: ObservableObject {
     }
   }
 
-  /// 豆瓣/Bangumi/AniList 条目是否默认先识别 TMDB 并打开 TMDB 详情页。
-  static var shouldDefaultOpenTMDBDetail: Bool {
-    guard UserDefaults.standard.object(forKey: defaultOpenTMDBDetailKey) != nil else {
-      return true
-    }
-    return UserDefaults.standard.bool(forKey: defaultOpenTMDBDetailKey)
-  }
-
   static var shouldPreloadTMDBDetails: Bool {
     guard UserDefaults.standard.object(forKey: preloadTMDBDetailsKey) != nil else {
       return true
     }
     return UserDefaults.standard.bool(forKey: preloadTMDBDetailsKey)
   }
-
-  /// 详情页是否显示豆瓣短评/影评。默认开启。
-  static var shouldShowDoubanCommentsInDetail: Bool {
-    guard UserDefaults.standard.object(forKey: doubanCommentsInDetailKey) != nil else {
-      return true
-    }
-    return UserDefaults.standard.bool(forKey: doubanCommentsInDetailKey)
-  }
-
-  /// 详情页是否显示豆瓣推荐。默认开启。
-  static var shouldShowDoubanRecommendationsInDetail: Bool {
-    guard UserDefaults.standard.object(forKey: doubanRecommendationsInDetailKey) != nil else {
-      return true
-    }
-    return UserDefaults.standard.bool(forKey: doubanRecommendationsInDetailKey)
-  }
-
-  static var shouldAutoSearchNewSubscriptions: Bool {
-    guard UserDefaults.standard.object(forKey: autoSearchNewSubscriptionsKey) != nil else {
-      return true
-    }
-    return UserDefaults.standard.bool(forKey: autoSearchNewSubscriptionsKey)
-  }
-}
-
-extension Notification.Name {
-  /// 详情页的豆瓣开关变了：已经打开的详情页据此刷新显示。
-  nonisolated static let detailDoubanPreferencesDidChange = Notification.Name(
-    "detailDoubanPreferencesDidChange")
 }

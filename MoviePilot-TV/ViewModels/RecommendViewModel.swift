@@ -63,9 +63,6 @@ class RecommendViewModel: ObservableObject {
   private var paginatorCancellable: AnyCancellable?
   private var extraSourceSnapshot: [RecommendSourceDescriptor] = []
 
-  nonisolated static let localConfigKey = "MP_RECOMMEND"
-  nonisolated static let orderConfigKey = "MP_RECOMMEND_ORDER"
-
   // 所有货架配置
   nonisolated static let allShelves: [RecommendShelf] = [
     // 全部分类（流行趋势作为默认）
@@ -148,9 +145,12 @@ class RecommendViewModel: ObservableObject {
   init(selectShelf: Bool = true, apiService: APIService) {
     self.apiService = apiService
     shelves = Self.allShelves
-    enableConfig = Dictionary(uniqueKeysWithValues: Self.allShelves.map { ($0.id, true) })
     loadConfig()
-    // 默认选中流行趋势
+    apiService.accountData.changes(for: [.recommendVisibility, .recommendOrder])
+      .sink { [weak self] _ in
+        self?.loadConfig()
+        if selectShelf { self?.reconcileSelection() }
+      }.store(in: &cancellables)
     // 当 selectedShelf 改变时，自动创建一个新的 Paginator 实例。
     // 保留 nil（不 compactMap）：全隐藏→重开同一货架的 X→nil→X 不会被去重吞掉，
     // 分页器生命周期由这条管道单一负责，nil 取消、非 nil 建立。
@@ -246,29 +246,23 @@ class RecommendViewModel: ObservableObject {
     }
   }
 
-  func saveEnableConfig(_ config: [String: Bool]) {
-    enableConfig = config
-    if let data = try? JSONEncoder().encode(enableConfig) {
-      UserDefaults.standard.set(data, forKey: Self.localConfigKey)
-    }
+  private static let defaultVisibility = Dictionary(uniqueKeysWithValues: allShelves.map { ($0.id, true) })
+
+  func setShelfEnabled(_ enabled: Bool, for id: String) {
+    // 页面还包含从旧标题推导的开关。手动操作只改原始配置中的目标栏目。
+    let scope = apiService.accountData
+    var stored = scope.decoded([String: Bool].self, for: .recommendVisibility) ?? Self.defaultVisibility
+    stored[id] = enabled
+    scope.save(stored, for: .recommendVisibility)
   }
 
   func saveShelfOrder(_ reorderedVisible: [String]) {
     let merged = ContentOrdering.persistOrder(stored: shelfOrder, reorderedVisible: reorderedVisible)
-    shelfOrder = merged
-    if let data = try? JSONEncoder().encode(merged) {
-      UserDefaults.standard.set(data, forKey: Self.orderConfigKey)
-    }
+    apiService.accountData.save(merged, for: .recommendOrder)
   }
 
   func resetShelfOrder() {
-    shelfOrder = []
-    UserDefaults.standard.removeObject(forKey: Self.orderConfigKey)
-  }
-
-  nonisolated static func storedShelfOrder(defaults: UserDefaults = .standard) -> [String] {
-    guard let data = defaults.data(forKey: orderConfigKey) else { return [] }
-    return (try? JSONDecoder().decode([String].self, from: data)) ?? []
+    apiService.accountData.setData(nil, for: .recommendOrder)
   }
 
   func refreshSources(selectShelf: Bool = true) async {
@@ -296,7 +290,7 @@ class RecommendViewModel: ObservableObject {
       // 同名货架，再切换为稳定 id 持久化。失败时保留 title，供下次刷新继续迁移。
       let migrated = Self.migrateTitleKeys(in: enableConfig, shelves: shelves)
       if migrated != enableConfig {
-        saveEnableConfig(migrated)
+        apiService.accountData.save(migrated, for: .recommendVisibility, policy: .maintenance)
       }
     }
     guard selectShelf else { return }
@@ -398,21 +392,13 @@ class RecommendViewModel: ObservableObject {
     return out
   }
 
-  nonisolated static func storedEnableConfig(
-    defaults: UserDefaults = .standard
-  ) -> [String: Bool]? {
-    guard let data = defaults.data(forKey: localConfigKey) else { return nil }
-    return try? JSONDecoder().decode([String: Bool].self, from: data)
-  }
-
   private func loadConfig() {
     var config: [String: Bool]
-    if let stored = Self.storedEnableConfig() {
+    if let stored = apiService.accountData.decoded([String: Bool].self, for: .recommendVisibility) {
       // 来源尚未完整加载时暂留旧 title 键，让随后出现的同名来源继承开关。
       config = Self.migrateTitleKeys(in: stored, shelves: shelves, consumeMatchedTitles: false)
     } else {
-      UserDefaults.standard.removeObject(forKey: Self.localConfigKey)
-      config = Dictionary(uniqueKeysWithValues: Self.allShelves.map { ($0.id, true) })
+      config = Self.defaultVisibility
     }
 
     // 插件来源默认显示；已保存的关闭选择优先，旧版内置货架的缺省语义保持不变。
@@ -423,6 +409,6 @@ class RecommendViewModel: ObservableObject {
       if config[shelf.id] == nil { config[shelf.id] = true }
     }
     enableConfig = config
-    shelfOrder = Self.storedShelfOrder()
+    shelfOrder = apiService.accountData.decoded([String].self, for: .recommendOrder) ?? []
   }
 }

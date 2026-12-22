@@ -56,6 +56,7 @@ class ContentViewModel: ObservableObject {
   @Published var selectedTab: Tab = .home
 
   private var apiService: APIService { sessionManager.current }
+  var focusEmphasisEnabled: Bool { sessionManager.focusEmphasisEnabled }
   let sessionManager: SessionManager
   private let warningDefaults: UserDefaults
   private let appVersion: String
@@ -100,6 +101,12 @@ class ContentViewModel: ObservableObject {
     currentUser = apiService.currentUser
     sessionInstanceID = apiService.session.instanceID
     updateAccountPermissionWarning(for: currentUser)
+
+    sessionManager.$current
+      .map { $0.accountData.changes(for: [.focusEmphasis]) }
+      .switchToLatest()
+      .sink { [weak self] _ in self?.objectWillChange.send() }
+      .store(in: &cancellables)
 
     // 单一会话权威：登录、登出、换账号、切服与权限变化都从同一原子状态发布。
     sessionManager.sessions

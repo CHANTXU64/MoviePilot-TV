@@ -44,7 +44,7 @@ struct MediaContextMenuItems: View {
   }
 
   private var usesDefaultTMDBDetail: Bool {
-    SystemViewModel.shouldDefaultOpenTMDBDetail && apiService.supportsTMDBRecognitionReporting
+    apiService.accountData.bool(for: .defaultOpenTMDBDetail) && apiService.supportsTMDBRecognitionReporting
   }
 
   private var alternateDetailSourceTitle: String? {

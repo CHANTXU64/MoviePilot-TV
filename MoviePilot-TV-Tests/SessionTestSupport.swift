@@ -265,6 +265,15 @@ extension APIService {
     return testingManager(configuration: configuration).current
   }
 
+  static func testingInstance(defaults: UserDefaults) -> APIService {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = apiServiceProtocolClasses
+    let manager = SessionManager(
+      store: SessionStore(defaults: defaults, keychain: TestKeychain()), sessionConfiguration: configuration)
+    TestSessionLifetime.shared.hold(manager)
+    return manager.current
+  }
+
   static func isolatedTestingInstance() -> APIService {
     isolatedTestingInstance { testingManager(configuration: $0).current }
   }

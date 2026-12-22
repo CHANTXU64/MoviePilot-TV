@@ -1,0 +1,224 @@
+import XCTest
+
+@testable import MoviePilot_TV
+
+private final class UpgradeSizeDefaults: UserDefaults {
+  var didWrite: (() -> Void)?
+
+  override func set(_ value: Any?, forKey key: String) {
+    super.set(value, forKey: key)
+    didWrite?()
+  }
+}
+
+@MainActor
+final class PlaybackMemoryCodecTests: XCTestCase {
+  private let suite = "PlaybackMemoryCodecTests.\(UUID())"
+  private lazy var defaults: UserDefaults = {
+    let name = suite
+    addTeardownBlock { UserDefaults().removePersistentDomain(forName: name) }
+    return UserDefaults(suiteName: name)!
+  }()
+  private let audio = PlayerTrack(id: 2, title: "国语", language: "chi", codec: "dca", channels: 6)
+  private let subtitle = PlayerTrack(id: 4, title: "简体中文", language: "chi", codec: "ass")
+
+  func testLegacyMemoryReadsWithoutRewritingAndCompressesOnlyOnNextWrite() throws {
+    let tracks = TrackMemoryStore(profile: "viewer", defaults: defaults)
+    let versions = PlaybackVersionStore(profile: "viewer", defaults: defaults)
+    let key = TrackMemoryStore.Key.server(name: "Emby", type: "movie", id: "123")
+    let file = ServerFileRef(server: "Emby", itemID: "123")
+    let trackKey = AccountPreferenceID.trackMemory.storageKey(profileKey: "viewer")
+    let versionKey = AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: "viewer")
+    tracks.remember(.audio(audio), for: key)
+    versions.remember("v1", for: file)
+    let trackJSON = try XCTUnwrap(defaults.data(forKey: trackKey).flatMap(PlaybackMemoryCodec.json))
+    let versionJSON = try XCTUnwrap(defaults.data(forKey: versionKey).flatMap(PlaybackMemoryCodec.json))
+    let legacyItems = Data(#"[{"file":{"server":"Emby","itemID":"123"},"sourceID":"v1"}]"#.utf8)
+    for old in [legacyItems, versionJSON] {
+      defaults.set(trackJSON, forKey: trackKey)
+      defaults.set(old, forKey: versionKey)
+      XCTAssertEqual(tracks.memory(for: key).audio, TrackFeatures(audio))
+      XCTAssertEqual(versions.preference(for: file), .remembered("v1"))
+      XCTAssertEqual(defaults.data(forKey: trackKey), trackJSON)
+      XCTAssertEqual(defaults.data(forKey: versionKey), old)
+      tracks.remember(.subtitle(subtitle), for: key)
+      versions.remember("v2", for: file)
+      for storage in [trackKey, versionKey] {
+        XCTAssertTrue(try XCTUnwrap(defaults.data(forKey: storage)).starts(with: PlaybackMemoryCodec.header))
+      }
+      XCTAssertEqual(tracks.memory(for: key).subtitle, .track(TrackFeatures(subtitle)))
+      XCTAssertEqual(tracks.memory(for: key).audio, TrackFeatures(audio))
+      XCTAssertEqual(versions.preference(for: file), .remembered("v2"))
+    }
+    tracks.settings = TrackSettings()
+    let settingsKey = AccountPreferenceID.trackSettings.storageKey(profileKey: "viewer")
+    XCTAssertNoThrow(try JSONDecoder().decode(TrackSettings.self, from: XCTUnwrap(defaults.data(forKey: settingsKey))))
+  }
+
+  func testCorruptionIsEmptyAndFailedCompressionKeepsOriginal() throws {
+    let tracks = TrackMemoryStore(profile: "viewer", defaults: defaults)
+    let versions = PlaybackVersionStore(profile: "viewer", defaults: defaults)
+    let key = TrackMemoryStore.Key.server(name: "Emby", type: "movie", id: "123")
+    let file = ServerFileRef(server: "Emby", itemID: "123")
+    let trackKey = AccountPreferenceID.trackMemory.storageKey(profileKey: "viewer")
+    let versionKey = AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: "viewer")
+    for invalid in [Data([0]), PlaybackMemoryCodec.header + Data([1, 2, 3])] {
+      defaults.set(invalid, forKey: trackKey)
+      defaults.set(invalid, forKey: versionKey)
+      XCTAssertEqual(tracks.memory(for: key), TrackMemory())
+      XCTAssertEqual(versions.preference(for: file), .automatic)
+      tracks.remember(.audio(audio), for: key)
+      versions.remember("v2", for: file)
+      let before = try XCTUnwrap(defaults.data(forKey: versionKey))
+      let saved = PlaybackMemoryCodec.write(["new"], compress: { _ in throw CocoaError(.fileWriteUnknown) }) {
+        defaults.set($0, forKey: versionKey)
+        return true
+      }
+      XCTAssertFalse(saved)
+      XCTAssertEqual(defaults.data(forKey: versionKey), before)
+      XCTAssertEqual(tracks.memory(for: key).audio, TrackFeatures(audio))
+      XCTAssertEqual(versions.preference(for: file), .remembered("v2"))
+    }
+  }
+
+  private func size() throws -> Int {
+    let domain = try XCTUnwrap(defaults.persistentDomain(forName: suite))
+    return try PropertyListSerialization.data(fromPropertyList: domain, format: .binary, options: 0).count
+  }
+
+  /// 用真实存储路径写满三类记忆。样本含每账号 5 次搜索、10 项试看、明文登录和设置。
+  func testCapacityAndEvictionAtFullLimits() throws {
+    let manager = SessionManager(store: SessionStore(defaults: defaults, keychain: TestKeychain()), retainsAccounts: true)
+    var old: [String: Data] = [:]
+    var compressed: [String: Data] = [:]
+    var globals: [String: Any] = [:]
+    var sizes: [Int] = []
+    for id in 1...3 {
+      let token = Token(
+        access_token: String(repeating: "t", count: 256), token_type: "bearer", super_user: FlexibleBool(true),
+        permissions: nil, user_id: id, user_name: "viewer-\(id)", avatar: nil)
+      manager.replaceSession(baseURL: "https://tv-tests.local/mp", token: token.access_token, currentUser: token,
+        username: token.user_name, password: "test-password", persist: true, verifiedPermissions: true,
+        check: AccountCheck(owner: .owner(String(repeating: "\(id)", count: 32)),
+          settings: GlobalSettings(BACKEND_VERSION: "v3.3.5")))
+      manager.respondToPlaintextConsent(try XCTUnwrap(manager.pendingPlaintextConsent), allow: true)
+      XCTAssertEqual(manager.storageLocation, .userDefaults)
+      let account = try XCTUnwrap(manager.session.account)
+      let scope = manager.current.accountData
+      let tracks = TrackMemoryStore(accountData: scope)
+      let versions = PlaybackVersionStore(accountData: scope)
+      for index in 1...5 { scope.recordSearch("测试电影 \(id)-\(index)") }
+      let trials = (1...10).map { index in
+        EpisodeTrialCredential(marker: "trial-\(index)", target: EpisodeTrialTarget(
+          identity: MediaIdentity(source: "themoviedb", mediaId: "\(index)"), season: 1,
+          episodeGroup: nil, seasonKey: "\(index)-1", episodeKey: "\(index)-1-1",
+          episodeNumber: 1, title: "剧集"), owner: token.user_name)
+      }
+      try scope.writeTrialState(credentials: JSONEncoder().encode(trials), downloads: nil, for: account)
+      let shelves = RecommendViewModel.allShelves.map(\.id)
+      scope.save(shelves, for: .recommendOrder)
+      scope.save(Dictionary(uniqueKeysWithValues: shelves.map { ($0, true) }), for: .recommendVisibility)
+      scope.save(DiscoverSource.allCases.map(\.id), for: .exploreOrder)
+      scope.save(["bangumi": false], for: .exploreVisibility)
+      scope.save(ExploreConfiguration(), for: .exploreDefault)
+      scope.saveTopShelf(TopShelfSelection(exploration: ExploreConfiguration()), disabled: false, policy: .userIntent)
+      for key in [AccountPreferenceID.doubanComments, .doubanRecommendations, .focusEmphasis,
+        .autoSearchNewSubscriptions, .defaultOpenTMDBDetail] {
+        scope.setBool(false, for: key)
+      }
+      tracks.settings = TrackSettings()
+      let server = "Emby-\(id)"
+      let sourceID = UUID().uuidString
+      let sample = ServerMediaSource(id: sourceID, container: "mkv", versionLabel: "4K HDR")
+      var series: [TrackMemoryStore.Identity] = []
+      var files: [ServerFileRef] = []
+      for index in 1...201 {
+        let itemID = UUID().uuidString
+        let item = ServerMediaItem(id: itemID, kind: .episode, externalIDs: [:], seriesID: UUID().uuidString)
+        let identity = try XCTUnwrap(TrackMemoryStore.Identity(item: item, server: server, workTMDBID: id * 1000 + index))
+        let file = ServerFileRef(server: server, itemID: itemID)
+        series.append(identity)
+        files.append(file)
+        tracks.remember(.audio(audio), for: identity.key, serverKey: identity.serverKey)
+        tracks.remember(.subtitle(subtitle), for: identity.key)
+        tracks.rememberTextStyle(SubtitleStylePreference(profileID: "large", hasChosenSystemStyle: true), for: identity.key)
+        let source = ServerMediaSource(id: UUID().uuidString, container: "mkv", versionLabel: "4K HDR")
+        versions.remember(source.id, for: file, series: identity, in: [source])
+      }
+      XCTAssertEqual(tracks.memory(for: series[0].key), TrackMemory())
+      XCTAssertEqual(tracks.memory(for: series[1].key).audio, TrackFeatures(audio))
+      XCTAssertEqual(versions.preference(for: files[0]), .automatic)
+      XCTAssertNotEqual(versions.preference(for: files[1]), .automatic)
+      XCTAssertEqual(versions.preference(for: files[0], series: series[0], in: [sample]), .automatic)
+      XCTAssertEqual(versions.preference(for: files[0], series: series[1], in: [sample]), .remembered(sourceID))
+      for key in [AccountPreferenceID.trackMemory, .playbackVersionMemory] {
+        let storage = key.storageKey(profileKey: account.profileKey)
+        let data = try XCTUnwrap(defaults.data(forKey: storage))
+        let json = try XCTUnwrap(PlaybackMemoryCodec.json(from: data))
+        XCTAssertLessThan(data.count, json.count)
+        old[storage] = json
+        compressed[storage] = data
+      }
+      if id == 1 {
+        for (key, global) in AccountPreferenceID.globalKeys {
+          globals[global] = try XCTUnwrap(defaults.object(forKey: key.storageKey(profileKey: account.profileKey)))
+        }
+      }
+      sizes.append(try size())
+    }
+    for (key, value) in old where !key.hasSuffix("|user:3") { defaults.set(value, forKey: key) }
+    let mixed = try size()
+    for (key, value) in old where key.hasSuffix("|user:3") { defaults.set(value, forKey: key) }
+    let allLegacy = try size()
+    XCTAssertGreaterThan(allLegacy, mixed)
+    XCTAssertGreaterThan(mixed, sizes[2])
+    print("6B_CAPACITY single=\(sizes[0]) double=\(sizes[1]) triple=\(sizes[2]) mixed=\(mixed) allLegacy=\(allLegacy)")
+    try measureUpgrade(from: manager, globals: globals, old: old)
+    for (key, value) in old where key.hasSuffix("|user:1") {
+      print("6B_MEMORY \(key.hasPrefix("playback.track") ? "track" : "version") old=\(value.count) compressed=\(compressed[key]!.count)")
+    }
+  }
+
+  /// 旧版只保存当前登录和一套全局设置，三个账号都可以有历史记忆、试看和最近搜索。
+  private func measureUpgrade(from manager: SessionManager, globals: [String: Any], old: [String: Data]) throws {
+    let name = suite + ".upgrade"
+    let legacy = try XCTUnwrap(UpgradeSizeDefaults(suiteName: name))
+    defer { legacy.removePersistentDomain(forName: name) }
+    let domain = try XCTUnwrap(defaults.persistentDomain(forName: suite))
+    let historical = domain.filter { key, _ in
+      key.hasPrefix("playback.") || key.hasPrefix("episodeTrial.") || key == SearchHistoryStore.defaultsKey
+    }
+    legacy.setPersistentDomain(historical.merging(globals) { _, new in new }, forName: name)
+    let profile = try XCTUnwrap(manager.session.profileKey)
+    let key = SessionStore.recordKey(try XCTUnwrap(manager.recordID))
+    let json = try XCTUnwrap(defaults.string(forKey: key))
+    var record = try JSONDecoder().decode(StoredSessionRecord.self, from: Data(json.utf8))
+    record.recordID = nil
+    record.loginID = nil
+    let store = SessionStore(defaults: legacy, keychain: TestKeychain())
+    XCTAssertEqual(store.writeCredentials(record, allowPlaintext: true, declined: false), .userDefaults)
+    legacy.set(Data(#"[{"account":{"_0":"\#(profile)"}}]"#.utf8), forKey: SessionStore.legacyConsentKey)
+
+    func bytes() throws -> Int {
+      let domain = try XCTUnwrap(legacy.persistentDomain(forName: name))
+      return try PropertyListSerialization.data(fromPropertyList: domain, format: .binary, options: 0).count
+    }
+    let before = try bytes()
+    var peak = before
+    legacy.didWrite = {
+      do { peak = max(peak, try bytes()) }
+      catch { XCTFail("无法测量升级期间的偏好大小 \(error)") }
+    }
+    let restored = SessionManager(store: store)
+    legacy.didWrite = nil
+    XCTAssertEqual(restored.session.profileKey, profile)
+    XCTAssertEqual(restored.storageLocation, .userDefaults)
+    XCTAssertNil(legacy.object(forKey: SessionStore.recordKey(nil)))
+    XCTAssertNotNil(legacy.object(forKey: SessionStore.indexKey))
+    for key in globals.keys { XCTAssertNil(legacy.object(forKey: key)) }
+    for (key, value) in old { XCTAssertEqual(legacy.data(forKey: key), value) }
+    let after = try bytes()
+    XCTAssertGreaterThan(peak, max(before, after))
+    print("6B_UPGRADE before=\(before) peak=\(peak) after=\(after)")
+  }
+}

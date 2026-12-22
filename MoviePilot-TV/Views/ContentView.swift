@@ -27,6 +27,7 @@ struct ContentView: View {
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background(AppBackground())
+    .environment(\.focusEmphasisEnabled, viewModel.focusEmphasisEnabled)
     .environment(\.topShelfPresentation, TopShelfOpeningContext(
       routeID: viewModel.topShelfRoute?.id,
       blocksInteraction: viewModel.isOpeningTopShelf,

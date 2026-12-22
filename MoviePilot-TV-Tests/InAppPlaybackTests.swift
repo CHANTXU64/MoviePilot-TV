@@ -721,7 +721,7 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(store.preference(for: next, series: try series("other", nil), in: candidates), .automatic)
     store.remember(source.id, for: first, series: known, in: [source])
     XCTAssertTrue(store.forget(source.id, for: first))
-    let data = try XCTUnwrap(defaults.data(forKey: key))
+    let data = try XCTUnwrap(defaults.data(forKey: key).flatMap(PlaybackMemoryCodec.json))
     XCTAssertFalse(String(decoding: data, as: UTF8.self).contains(source.id))
     XCTAssertEqual(store.preference(for: next, series: local, in: candidates), .remembered("new-id"))
     XCTAssertEqual(store.preference(for: next, series: try series("other", 100), in: candidates), .remembered("new-id"))
@@ -17924,6 +17924,53 @@ extension PlaybackCoordinatorTests {
   fileprivate final class VideoSizeBox {
     nonisolated deinit {}
     var size: CGSize = .zero
+  }
+
+  private struct FocusPreferenceProbe: @MainActor VideoPlayerSupplement {
+    let id = "focus-probe"
+    let displayTitle = "聚焦测试"
+    let report: (Bool) -> Void
+    @Environment(\.focusEmphasisEnabled) var enabled
+
+    var body: some View {
+      Color.clear.onAppear { report(enabled) }
+    }
+  }
+
+  func testSupplementHostUsesPlaybackAccountFocusPreference() async throws {
+    let service = makeService()
+    let key = AccountPreferenceID.focusEmphasis.storageKey(profileKey: try XCTUnwrap(service.profileKey))
+    let defaults = service.accountData.store.defaults
+    let previousValue = defaults.object(forKey: key)
+    defer { defaults.set(previousValue, forKey: key) }
+    SystemViewModel(apiService: service).focusEmphasisEnabled = true
+    let coordinator = makeCoordinator(service)
+    let session = try await startEpisodeSession(coordinator)
+    let screen = MediaSession(
+      session: session, onExit: { _ in }, onSwitchItem: { _, completion in completion(.discarded) })
+    let state = VideoPlayer.ViewState()
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first { $0.isKeyWindow }
+    let window = UIWindow(windowScene: scene)
+    var playerAppeared = false
+    window.rootViewController = VideoPlayer.UIContainerViewController(
+      apiService: service, viewState: state, mediaSession: screen, videoSize: { .zero },
+      player: { _ in Color.black.onAppear { playerAppeared = true }.eraseToAnyView() },
+      playbackControls: Color.clear.eraseToAnyView())
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+      state.disconnect()
+      screen.stop()
+      coordinator.endCurrentSession()
+    }
+    var observed: Bool?
+    try await waitUntil { playerAppeared }
+    state.presentGuestSupplement(FocusPreferenceProbe { observed = $0 })
+    try await waitUntil { observed != nil }
+    XCTAssertEqual(observed, true)
   }
 
   /// 字幕延迟面板打开时按实际视频尺寸抬高；起播后刚读出宽银幕尺寸时容器自动跟着更新，切回其他面板时回落。

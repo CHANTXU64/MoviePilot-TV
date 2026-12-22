@@ -20,7 +20,6 @@ struct SystemView: View {
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.topShelfPresentation) private var topShelfPresentation
   @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-  @AppStorage(FocusEmphasis.storageKey) private var focusEmphasisEnabled = FocusEmphasis.defaultEnabled
   @StateObject private var viewModel: SystemViewModel
   @StateObject private var recommendViewModel: RecommendViewModel
   @StateObject private var topShelfExplore: ExploreViewModel
@@ -572,8 +571,12 @@ struct SystemView: View {
         if colorSchemeContrast == .increased {
           // 系统「增强对比度」打开时一直生效，开关关不掉。
           readOnlySettingRow("聚焦增强显示", value: "已随系统打开", focus: .focusEmphasis)
+        } else if !apiService.accountData.hasPreferenceAccount {
+          readOnlySettingRow(
+            "聚焦增强显示", value: "暂不可用", focus: .focusEmphasis,
+            accessibilityHint: "账号信息恢复后才能修改")
         } else {
-          Toggle("聚焦增强显示", isOn: $focusEmphasisEnabled)
+          Toggle("聚焦增强显示", isOn: $viewModel.focusEmphasisEnabled)
             .font(.body.bold())
             .focused($focusedItem, equals: .focusEmphasis)
         }
@@ -883,7 +886,7 @@ struct SystemView: View {
 
   private var topShelfSelectionPage: some View {
     section(nil) {
-      Button { topShelfManager.select(nil) } label: {
+      Button { topShelfManager.select(nil, from: apiService) } label: {
         row("不显示", value: visibleTopShelfSelection == nil ? "已选择" : nil)
       }
       .focused($focusedItem, equals: .topShelfDisabled)
@@ -907,7 +910,7 @@ struct SystemView: View {
   private var topShelfRecommendationsPage: some View {
     section(nil) {
       ForEach(topShelfSelectionOptions) { selection in
-        Button { topShelfManager.select(selection) } label: {
+        Button { topShelfManager.select(selection, from: apiService) } label: {
           row(selection.title, value: visibleTopShelfSelection == selection ? "已选择" : nil)
         }
         .focused($focusedItem, equals: .topShelfSource(selection.shelfID))
@@ -947,7 +950,7 @@ struct SystemView: View {
       } label: { row("重置筛选") }
         .focused($focusedItem, equals: .topShelfExploreReset)
       Button {
-        topShelfManager.select(TopShelfSelection(exploration: topShelfExplore.configuration))
+        topShelfManager.select(TopShelfSelection(exploration: topShelfExplore.configuration), from: apiService)
         pop()
       } label: { row("保存") }
         .disabled(topShelfExplore.selectedSource == .subscriptionShare && !apiService.accessPolicy.canViewShares)
@@ -1018,11 +1021,7 @@ struct SystemView: View {
         isEnabled: { shelf in recommendViewModel.enableConfig[shelf.id] == true },
         isOrdering: isOrderingContent,
         movingID: $movingContentID,
-        onToggle: { shelf, enabled in
-          var config = recommendViewModel.enableConfig
-          config[shelf.id] = enabled
-          recommendViewModel.saveEnableConfig(config)
-        },
+        onToggle: { shelf, enabled in recommendViewModel.setShelfEnabled(enabled, for: shelf.id) },
         onReorder: { recommendViewModel.saveShelfOrder($0) },
         focus: { .recommendationShelf($0.id) },
         focusedItem: $focusedItem

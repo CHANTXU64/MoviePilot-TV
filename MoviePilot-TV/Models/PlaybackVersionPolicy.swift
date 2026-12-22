@@ -537,7 +537,7 @@ struct PlaybackVersionStore {
   }
 
   private var memory: Memory {
-    guard let data = readData() else { return Memory() }
+    guard let data = readData().flatMap(PlaybackMemoryCodec.json) else { return Memory() }
     let decoder = JSONDecoder()
     if let decoded = try? decoder.decode(Memory.self, from: data) { return decoded }
     // 旧版只有单条目数组，等下次有写入时再一并保存。
@@ -546,8 +546,7 @@ struct PlaybackVersionStore {
 
   private func save(_ memory: Memory, policy: AccountPreferenceWritePolicy) -> Bool {
     let trimmed = Memory(items: Array(memory.items.suffix(limit)), series: Array(memory.series.suffix(limit)))
-    guard let data = try? JSONEncoder().encode(trimmed) else { return false }
-    return writeData(data, policy: policy)
+    return PlaybackMemoryCodec.write(trimmed) { writeData($0, policy: policy) }
   }
 
   private func isSkipped(_ sourceID: String, for file: ServerFileRef) -> Bool {

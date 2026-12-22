@@ -25,9 +25,6 @@ final class TopShelfManager: ObservableObject {
   typealias DetailFetcher = @MainActor (MediaInfo) async throws -> MediaInfo
   typealias CollectionFetcher = @MainActor (MediaInfo) async throws -> [MediaInfo]
 
-  static let selectionDefaultsKey = "MP_TOP_SHELF_SELECTION"
-  static let selectionDisabledDefaultsKey = "MP_TOP_SHELF_DISABLED"
-  private static let explorationDefaultsKey = "MP_TOP_SHELF_EXPLORATION"
   static let maximumItems = TopShelfSnapshot.maximumItems
 
   @Published private(set) var selection: TopShelfSelection?
@@ -38,8 +35,7 @@ final class TopShelfManager: ObservableObject {
 
   var savedExploration: ExploreConfiguration? {
     if let exploration = selection?.exploration { return exploration }
-    guard let data = defaults.data(forKey: Self.explorationDefaultsKey) else { return nil }
-    return try? JSONDecoder().decode(ExploreConfiguration.self, from: data)
+    return apiService.accountData.decoded(ExploreConfiguration.self, for: .topShelfExploration)
   }
 
   private let manager: SessionManager
@@ -48,7 +44,8 @@ final class TopShelfManager: ObservableObject {
   private var backendVersionObservation: AnyCancellable?
   private weak var observedService: APIService?
   private let store: TopShelfSharedStore?
-  private let defaults: UserDefaults
+  private var preferenceObservation: AnyCancellable?
+  private var selectionProfile: String?
   private let fetchRecommendations: RecommendationFetcher?
   private let fetchSubscriptionShares: RecommendationFetcher?
   private let fetchImage: ImageFetcher?
@@ -74,7 +71,6 @@ final class TopShelfManager: ObservableObject {
   init(
     manager: SessionManager,
     store: TopShelfSharedStore? = TopShelfSharedStore.appGroupStore(),
-    defaults: UserDefaults = .standard,
     fetchSources: SourceFetcher? = nil,
     fetchRecommendations: RecommendationFetcher? = nil,
     fetchSubscriptionShares: RecommendationFetcher? = nil,
@@ -92,7 +88,6 @@ final class TopShelfManager: ObservableObject {
   ) {
     self.manager = manager
     self.store = store
-    self.defaults = defaults
     self.fetchSources = fetchSources
     self.fetchRecommendations = fetchRecommendations
     self.fetchSubscriptionShares = fetchSubscriptionShares
@@ -104,16 +99,9 @@ final class TopShelfManager: ObservableObject {
     self.notifyChange = notifyChange
     self.now = now
 
-    let saved = Self.loadSelection(defaults: defaults)
-    let isExplicitlyDisabled = defaults.bool(forKey: Self.selectionDisabledDefaultsKey)
-    let initialSelection =
-      isExplicitlyDisabled
-      ? nil
-      : TopShelfSelectionPolicy.resolve(
-        saved: saved,
-        shelves: RecommendViewModel.allShelves
-      )
-    self.isExplicitlyDisabled = isExplicitlyDisabled
+    selectionProfile = manager.current.profileKey
+    let (initialSelection, disabled) = Self.storedSelection(for: manager.current)
+    isExplicitlyDisabled = disabled
     selection = initialSelection
     status =
       store == nil
@@ -124,6 +112,24 @@ final class TopShelfManager: ObservableObject {
     refreshTask?.cancel()
   }
 
+  private static func storedSelection(for service: APIService) -> (TopShelfSelection?, Bool) {
+    let scope = service.accountData
+    guard !scope.bool(for: .topShelfDisabled, default: false) else { return (nil, true) }
+    let saved = scope.decoded(TopShelfSelection.self, for: .topShelfSelection)
+    return (TopShelfSelectionPolicy.resolve(saved: saved, shelves: RecommendViewModel.allShelves), false)
+  }
+
+  @discardableResult
+  private func reloadSelection() -> Bool {
+    let (value, disabled) = Self.storedSelection(for: apiService)
+    selectionProfile = apiService.profileKey
+    guard value != selection || disabled != isExplicitlyDisabled else { return false }
+    selectionRevision &+= 1
+    selection = value
+    isExplicitlyDisabled = disabled
+    return true
+  }
+
   func start(refreshImmediately: Bool = true) {
     guard !started else { return }
     started = true
@@ -132,6 +138,13 @@ final class TopShelfManager: ObservableObject {
       let initial = self.observedService == nil
       if self.observedService !== self.apiService {
         self.observedService = self.apiService
+        self.reloadSelection()
+        self.preferenceObservation = self.apiService.accountData.changes(for: [
+          .topShelfSelection, .topShelfDisabled, .topShelfExploration,
+        ]).sink { [weak self] _ in
+          guard let self, self.reloadSelection() else { return }
+          self.handleSessionChange(self.apiService.session, scheduleRefresh: true)
+        }
         // 切换客户端时一并换掉订阅。当前值由下方 `handleSessionChange` 处理。
         self.settingsObservation = self.apiService.$settings.dropFirst().sink { [weak self] settings in
           self?.handleSettingsChange(settings)
@@ -140,6 +153,7 @@ final class TopShelfManager: ObservableObject {
           self?.updateBackendAvailability()
         }
       }
+      if self.selectionProfile != state.profileKey { self.reloadSelection() }
       if !initial, state.canMaintainAccount, self.isAvailableForCurrentBackend,
         let settings = self.currentSessionSettings, let published = try? self.store?.loadState(),
         published.selection == self.selection, self.isSelectionPermitted(in: state),
@@ -153,8 +167,9 @@ final class TopShelfManager: ObservableObject {
     }.store(in: &cancellables)
   }
 
-  func select(_ newSelection: TopShelfSelection?) {
-    applySelection(newSelection, explicitlyDisabled: newSelection == nil)
+  func select(_ newSelection: TopShelfSelection?, from service: APIService) {
+    guard apiService === service, service.accountData.hasPreferenceAccount else { return }
+    applySelection(newSelection, explicitlyDisabled: newSelection == nil, policy: .userIntent)
   }
 
   func setSynchronizationDeferred(_ deferred: Bool) {
@@ -176,6 +191,7 @@ final class TopShelfManager: ObservableObject {
   private func applySelection(
     _ newSelection: TopShelfSelection?,
     explicitlyDisabled: Bool,
+    policy: AccountPreferenceWritePolicy = .maintenance,
     restartRefresh: Bool = true
   ) -> Bool {
     guard selection != newSelection || isExplicitlyDisabled != explicitlyDisabled else {
@@ -184,7 +200,7 @@ final class TopShelfManager: ObservableObject {
     selection = newSelection
     isExplicitlyDisabled = explicitlyDisabled
     selectionRevision &+= 1
-    persistSelection(newSelection, explicitlyDisabled: explicitlyDisabled)
+    apiService.accountData.saveTopShelf(newSelection, disabled: explicitlyDisabled, policy: policy)
     if restartRefresh {
       refreshTask?.cancel()
       refreshTask = nil
@@ -208,18 +224,8 @@ final class TopShelfManager: ObservableObject {
     return true
   }
 
-  func reconcileSelection(
-    shelves: [RecommendShelf]
-  ) {
-    guard !isExplicitlyDisabled else { return }
-    let resolved = TopShelfSelectionPolicy.resolve(
-      saved: selection,
-      shelves: shelves
-    )
-    applySelection(resolved, explicitlyDisabled: false)
-  }
-
   func refreshNow() async {
+    if selectionProfile != apiService.profileKey { reloadSelection() }
     await SessionOperation.$isBackground.withValue(true) { await refresh(using: apiService) }
   }
 
@@ -761,32 +767,6 @@ final class TopShelfManager: ObservableObject {
       try store.setRefreshConfiguration(
         refreshConfiguration(for: state, settings: settings))
     } catch { Logger.warning("[TopShelf] Unable to configure extension refresh: \(error)") }
-  }
-
-  private func persistSelection(
-    _ selection: TopShelfSelection?,
-    explicitlyDisabled: Bool
-  ) {
-    if explicitlyDisabled {
-      defaults.set(true, forKey: Self.selectionDisabledDefaultsKey)
-    } else {
-      defaults.removeObject(forKey: Self.selectionDisabledDefaultsKey)
-    }
-    if let selection, let data = try? JSONEncoder().encode(selection) {
-      defaults.set(data, forKey: Self.selectionDefaultsKey)
-      if let exploration = selection.exploration,
-        let data = try? JSONEncoder().encode(exploration)
-      {
-        defaults.set(data, forKey: Self.explorationDefaultsKey)
-      }
-    } else {
-      defaults.removeObject(forKey: Self.selectionDefaultsKey)
-    }
-  }
-
-  private static func loadSelection(defaults: UserDefaults) -> TopShelfSelection? {
-    guard let data = defaults.data(forKey: selectionDefaultsKey) else { return nil }
-    return try? JSONDecoder().decode(TopShelfSelection.self, from: data)
   }
 
   private static func routePayload(

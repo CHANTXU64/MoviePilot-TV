@@ -101,6 +101,32 @@ final class AccountDataStoreTests: XCTestCase {
     return credential
   }
 
+  func testFailedOrCancelledLoginCannotClaimGlobalPreferences() async throws {
+    await configureAdmin()
+    defaults.set(false, forKey: "autoSearchNewSubscriptions")
+    let manager = launch()
+    await stub.respond("/login/access-token", status: 401, json: #"{"detail":"用户名或密码错误"}"#)
+    do {
+      _ = try await manager.login(username: "bad", password: "wrong", serverURL: server)
+      XCTFail("无效登录不应成功")
+    } catch {
+      XCTAssertNil(defaults.object(forKey: AccountDataStore.migrationKey))
+    }
+    await configureAdmin()
+    await stub.holdNext("/login/access-token")
+    let cancelled = Task { try await manager.login(username: "cancelled", password: "test", serverURL: server) }
+    await stub.waitForRequest(path: "/api/v1/login/access-token")
+    cancelled.cancel()
+    await stub.resumeHeld()
+    do { _ = try await cancelled.value; XCTFail("已取消登录不应提交") } catch is CancellationError {}
+    XCTAssertNil(defaults.object(forKey: AccountDataStore.migrationKey))
+    XCTAssertEqual(defaults.object(forKey: "autoSearchNewSubscriptions") as? Bool, false)
+    _ = try await manager.login(username: "admin", password: "secret", serverURL: server)
+    XCTAssertNil(manager.session.account)
+    XCTAssertFalse(SystemViewModel(apiService: manager.current).autoSearchNewSubscriptions)
+    XCTAssertNil(defaults.object(forKey: "autoSearchNewSubscriptions"))
+  }
+
   // MARK: - 待核对期间（已打开上次归属分区）
 
   func testPendingAccountProtectsSiteTrimmingAndTrackMergeAndVersionForgetWhileSavingUserRuleAndCleaningMissingRules()
@@ -1051,7 +1077,7 @@ final class AccountDataStoreTests: XCTestCase {
     var siteEvents: [AccountPreferenceID] = []
     var systemChanges = 0
     var cancellables = Set<AnyCancellable>()
-    api.accountData.changes(for: [.defaultSearchSites]).sink { siteEvents.append($0) }.store(in: &cancellables)
+    api.accountData.changes(for: [.defaultSearchSites]).sink { siteEvents.append(contentsOf: $0) }.store(in: &cancellables)
     system.objectWillChange.sink { systemChanges += 1 }.store(in: &cancellables)
 
     home.selectedLatestMediaServer = "emby"

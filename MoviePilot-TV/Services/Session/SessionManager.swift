@@ -100,6 +100,14 @@ final class SessionManager: ObservableObject {
     }
   }
 
+  var focusEmphasisEnabled: Bool {
+    if current.accountData.hasPreferenceAccount {
+      return current.accountData.focusEmphasisEnabled
+    }
+    guard session.token == nil else { return FocusEmphasis.defaultEnabled }
+    return accountData.focusEmphasis(forLastUsed: store.index.account(store.index.lastUsedID))
+  }
+
   private(set) var candidate: UUID?
 
   /// 先订阅当前实例，再在消费队列核对发送者，过滤已排队的旧通知。
@@ -167,6 +175,7 @@ final class SessionManager: ObservableObject {
       defaults: store.defaults, shelfStore: shelfStore, searchSuggestionURL: searchSuggestionURL)
     configuration = sessionConfiguration.copy() as! URLSessionConfiguration
     let initial = store.loadInitialSession()
+    accountData.migrateGlobalPreferences(to: initial.state.profileKey)
     current = serviceType.init(
       state: initial.state, sessionConfiguration: configuration, cookies: [], mediaStores: mediaStores,
       accountData: accountData)
@@ -537,6 +546,9 @@ final class SessionManager: ObservableObject {
       }
     }
     if persist, token != nil {
+      if next.profileKey != session.profileKey || source == .login {
+        accountData.migrateGlobalPreferences(to: next.profileKey)
+      }
       persistSession(next, username: username, password: password)
     }
     storedUsername = username
@@ -571,20 +583,32 @@ final class SessionManager: ObservableObject {
     if !store.saveIndex(index) { Logger.warning("[Session] 无法更新主屏清理依据") }
   }
 
-  /// 供移除账号时按归属清理本机数据。试看回滚失败时不撤销绑定，下一次核对可继续恢复。
+  /// 移除账号使用确认过的目标行。未核实过归属时只清偏好，不猜测搜索和试看的分区。
+  func clearAccountData(for row: StoredAccount) async throws {
+    try await clearAccountData(profileKey: row.profileKey, owner: row.lastOwner, row: row)
+  }
+
+  /// 清理指定的已知分区，包括同一编号下尚未完成迁出的旧分区。
   func clearAccountData(_ account: AccountIdentity) async throws {
+    try await clearAccountData(
+      profileKey: account.profileKey, owner: account.owner, row: store.index.account(profile: account.profileKey))
+  }
+
+  private func clearAccountData(profileKey: String, owner: AccountOwner?, row: StoredAccount?) async throws {
+    accountData.clearPreferences(for: profileKey)
+    guard let owner else { return }
+    let account = AccountIdentity(profileKey: profileKey, owner: owner)
     var state = session
-    let currentProfile = state.profileKey == account.profileKey
+    let currentProfile = state.profileKey == profileKey
     var cleanup = currentProfile ? state.ownership : AccountOwnership()
-    let row = store.index.account(profile: account.profileKey)
     if cleanup.trialMigration == nil, row?.cleanupIdentity == account,
       let binding = row?.trialMigration, binding.destination == account.trialKey {
       cleanup.trialMigration = binding
     }
-    try await accountData.clearAccount(account, ownership: cleanup) { ownership, affectsAccount in
+    try await accountData.clearOwnedData(account, ownership: cleanup) { ownership, affectsAccount in
       if let row, row.cleanupIdentity == account, row.trialMigration != nil {
         var index = store.index
-        if let i = index.accounts.firstIndex(where: { $0.id == row.id }) {
+        if let i = index.accounts.firstIndex(of: row) {
           index.accounts[i].trialMigration = nil
           if !store.saveIndex(index) { Logger.warning("[Session] 未能清除试看迁移绑定") }
         }

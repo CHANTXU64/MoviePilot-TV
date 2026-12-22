@@ -184,11 +184,9 @@ final class SuccessEmptyReactivationTests: XCTestCase {
   // MARK: 推荐 shelf：成功空后重新激活自动重试
 
   func testRecommendSuccessEmptyShelfRetriesOnReactivation() async throws {
-    UserDefaults.standard.removeObject(forKey: "MP_RECOMMEND")
-    defer { UserDefaults.standard.removeObject(forKey: "MP_RECOMMEND") }
-
     let service = APIService.isolatedTestingInstance()
     configureSuccessEmptySession(service)
+    service.accountData.setData(nil, for: .recommendVisibility)
 
     await SuccessEmptyURLProtocol.stub.setResponses(
       ["[]", mediaJSON(id: 11, title: "回归片")],

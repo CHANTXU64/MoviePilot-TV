@@ -620,7 +620,9 @@ final class StoredAccountTests: XCTestCase {
 
     install(manager, id: 2, owner: .owner(second))
     let other = manager.session
-    try await manager.clearAccountData(target)
+    let row = try XCTUnwrap(manager.store.index.account(id))
+    XCTAssertEqual(row.cleanupIdentity, target)
+    try await manager.clearAccountData(for: row)
     XCTAssertEqual(manager.session, other)
     XCTAssertNil(defaults.object(forKey: legacy + ".filterGroupSeen"))
     XCTAssertNil(manager.store.index.account(id)?.trialMigration)

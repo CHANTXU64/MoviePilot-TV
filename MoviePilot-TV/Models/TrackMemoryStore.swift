@@ -362,14 +362,15 @@ struct TrackMemoryStore {
   }
 
   private var entries: [Entry] {
-    guard let data = readData(.trackMemory) else { return [] }
+    guard let data = readData(.trackMemory).flatMap(PlaybackMemoryCodec.json) else { return [] }
     return (try? JSONDecoder().decode([Entry].self, from: data)) ?? []
   }
 
   @discardableResult
   private func writeEntries(_ newValue: [Entry], policy: AccountPreferenceWritePolicy) -> Bool {
-    guard let encoded = try? JSONEncoder().encode(Array(newValue.suffix(limit))) else { return false }
-    return writeData(encoded, for: .trackMemory, policy: policy)
+    PlaybackMemoryCodec.write(Array(newValue.suffix(limit))) {
+      writeData($0, for: .trackMemory, policy: policy)
+    }
   }
 
   /// 失败的是磁盘中某个作品的具体音轨。补核时还要复核特征和同类轨道中的位置。

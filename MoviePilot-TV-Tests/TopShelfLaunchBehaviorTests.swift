@@ -309,11 +309,8 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     await model.prepareStartupIfNeeded()
     service.settingsForTesting = try JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    let suite = "TopShelfBackground-\(UUID())"
-    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
     defer {
       try? FileManager.default.removeItem(at: directory)
-      defaults.removePersistentDomain(forName: suite)
     }
     let store = TopShelfSharedStore(containerURL: directory)
     let item = MediaInfo(tmdb_id: 42, title: "已发布", type: "电影", poster_path: "https://image.local/42.jpg")
@@ -326,7 +323,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     var requests = 0
     var pending: CheckedContinuation<[MediaInfo], Never>?
     let manager = TopShelfManager(
-      manager: service.fixtureManager, store: store, defaults: defaults,
+      manager: service.fixtureManager, store: store,
       fetchSources: { [] }, fetchRecommendations: { _ in
         requests += 1
         guard shouldWait else {
@@ -566,11 +563,8 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let service = makeService()
     service.settingsForTesting = try JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    let suite = "TopShelfPrepared-\(UUID())"
-    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
     defer {
       try? FileManager.default.removeItem(at: directory)
-      defaults.removePersistentDomain(forName: suite)
     }
     let store = TopShelfSharedStore(containerURL: directory)
     let summary = MediaInfo(
@@ -583,7 +577,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let imageData = TopShelfTestArtwork.landscapeData()
     var downloads: [URL] = []
     var manager: TopShelfManager? = TopShelfManager(
-      manager: service.fixtureManager, store: store, defaults: defaults,
+      manager: service.fixtureManager, store: store,
       fetchSources: { [] }, fetchRecommendations: { _ in [summary] }, fetchDetail: { _ in detail },
       fetchImage: { url in
         downloads.append(url)
@@ -896,16 +890,13 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     model.accountPermissionWarning = nil
 
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    let suite = "TopShelfDenied-\(UUID())"
-    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
     defer {
       try? FileManager.default.removeItem(at: directory)
-      defaults.removePersistentDomain(forName: suite)
     }
     let store = TopShelfSharedStore(containerURL: directory)
     var reloads = 0
     let manager = TopShelfManager(
-      manager: service.fixtureManager, store: store, defaults: defaults, fetchSources: { [] },
+      manager: service.fixtureManager, store: store, fetchSources: { [] },
       fetchRecommendations: { _ in XCTFail("无详情权限时不应重拉卡片"); return [] },
       storeToken: { _, _ in true }, notifyChange: { reloads += 1 })
     let notices = NotificationManager(manager: service.fixtureManager)

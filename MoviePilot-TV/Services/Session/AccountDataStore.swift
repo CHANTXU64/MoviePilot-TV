@@ -25,8 +25,7 @@ enum AccountTrialWritePolicy {
 }
 
 /// 账号偏好项标识，集中维护磁盘键名与旧版迁移规则。
-/// 当前 10 项保持既有按 `profileKey` 分区的磁盘键名，阶段 6 迁入 `AccountIdentity` 分区时只改此处。
-enum AccountPreferenceID: Hashable, CaseIterable {
+nonisolated enum AccountPreferenceID: String, Hashable, CaseIterable {
   case homeLatestMediaServer
   case homeContinueWatchingServer
   case defaultSearchSites
@@ -37,6 +36,29 @@ enum AccountPreferenceID: Hashable, CaseIterable {
   case trackSettings
   case trackMemory
   case playbackVersionMemory
+  case recommendVisibility
+  case recommendOrder
+  case exploreVisibility
+  case exploreOrder
+  case exploreDefault
+  case topShelfSelection
+  case topShelfDisabled
+  case topShelfExploration
+  case autoSearchNewSubscriptions
+  case focusEmphasis
+  case defaultOpenTMDBDetail
+  case doubanComments
+  case doubanRecommendations
+
+  static let globalKeys: [Self: String] = [
+    .recommendVisibility: "MP_RECOMMEND", .recommendOrder: "MP_RECOMMEND_ORDER",
+    .exploreVisibility: "MP_EXPLORE_VISIBILITY", .exploreOrder: "MP_EXPLORE_ORDER",
+    .exploreDefault: "MP_EXPLORE_DEFAULT", .topShelfSelection: "MP_TOP_SHELF_SELECTION",
+    .topShelfDisabled: "MP_TOP_SHELF_DISABLED", .topShelfExploration: "MP_TOP_SHELF_EXPLORATION",
+    .autoSearchNewSubscriptions: "autoSearchNewSubscriptions", .focusEmphasis: "focusEmphasisEnabled",
+    .defaultOpenTMDBDetail: "defaultOpenTMDBDetail", .doubanComments: "detailDoubanComments",
+    .doubanRecommendations: "detailDoubanRecommendations",
+  ]
 
   func storageKey(profileKey: String) -> String {
     switch self {
@@ -50,6 +72,7 @@ enum AccountPreferenceID: Hashable, CaseIterable {
     case .trackSettings: "playback.trackSettings.\(profileKey)"
     case .trackMemory: "playback.trackMemory.\(profileKey)"
     case .playbackVersionMemory: "playback.versionMemory.\(profileKey)"
+    default: "account.preference.\(rawValue).\(profileKey)"
     }
   }
 
@@ -70,7 +93,7 @@ enum AccountPreferenceID: Hashable, CaseIterable {
       default: return nil
       }
       return "\(prefix)_\(baseURL)_\(username)"
-    case .homeContinueWatchingServer, .trackSettings, .trackMemory, .playbackVersionMemory:
+    default:
       return nil
     }
   }
@@ -90,6 +113,7 @@ final class AccountDataStore {
 
   let defaults: UserDefaults
   private let shelfStore: TopShelfSharedStore?
+  private let updates = PassthroughSubject<(String, Set<AccountPreferenceID>), Never>()
 
   let searchHistory: SearchHistoryStore
   let searchSuggestions: SearchSuggestionStore
@@ -102,6 +126,84 @@ final class AccountDataStore {
     searchSuggestions = SearchSuggestionStore(storageURL: searchSuggestionURL, deletionDefaults: defaults)
     self.defaults = defaults
     self.shelfStore = shelfStore
+  }
+
+  // MARK: - 偏好通知与升级
+
+  var preferenceUpdates: AnyPublisher<(String, Set<AccountPreferenceID>), Never> {
+    updates.eraseToAnyPublisher()
+  }
+
+  fileprivate func notify(_ ids: Set<AccountPreferenceID>, for profile: String) {
+    updates.send((profile, ids))
+  }
+
+  static let migrationKey = "account.preferences.migration.v1"
+
+  /// 非空值锁定首次取得稳定编号的账号，空串表示已完成。中断后只补缺项。
+  func migrateGlobalPreferences(to profile: String?) {
+    guard let profile else { return }
+    if defaults.object(forKey: Self.migrationKey) == nil {
+      defaults.set(profile, forKey: Self.migrationKey)
+    }
+    guard let target = defaults.string(forKey: Self.migrationKey) else { return }
+    if target.isEmpty {
+      removeGlobalPreferences()
+      return
+    }
+    guard target == profile else { return }
+    var changed = Set<AccountPreferenceID>()
+    for (id, key) in AccountPreferenceID.globalKeys {
+      let destination = id.storageKey(profileKey: target)
+      guard let value = defaults.object(forKey: key) as? NSObject else { continue }
+      changed.insert(id)
+      guard defaults.object(forKey: destination) == nil else { continue }
+      defaults.set(value, forKey: destination)
+      guard value.isEqual(defaults.object(forKey: destination)) else {
+        Logger.warning("[AccountData] 账号偏好迁移未完成，下次恢复时继续")
+        return
+      }
+    }
+    defaults.set("", forKey: Self.migrationKey)
+    guard defaults.string(forKey: Self.migrationKey) == "" else { return }
+    removeGlobalPreferences()
+    if !changed.isEmpty { notify(changed, for: target) }
+  }
+
+  private func removeGlobalPreferences() {
+    for key in AccountPreferenceID.globalKeys.values where defaults.object(forKey: key) != nil {
+      defaults.removeObject(forKey: key)
+    }
+  }
+
+  /// 迁移中断时，只有原目标能读取尚未复制的全局值。显式关闭和空选择仍以新值为准。
+  fileprivate func pendingGlobalKey(for id: AccountPreferenceID, profile: String) -> String? {
+    guard let key = AccountPreferenceID.globalKeys[id], defaults.string(forKey: Self.migrationKey) == profile
+    else { return nil }
+    return key
+  }
+
+  fileprivate func preferenceValue(for id: AccountPreferenceID, profile: String) -> Any? {
+    if let value = defaults.object(forKey: id.storageKey(profileKey: profile)) { return value }
+    guard let key = pendingGlobalKey(for: id, profile: profile) else { return nil }
+    return defaults.object(forKey: key)
+  }
+
+  func focusEmphasis(forLastUsed row: StoredAccount?) -> Bool {
+    guard let row else { return FocusEmphasis.defaultEnabled }
+    return preferenceValue(for: .focusEmphasis, profile: row.profileKey) as? Bool ?? FocusEmphasis.defaultEnabled
+  }
+
+  func clearPreferences(for profile: String) {
+    if defaults.string(forKey: Self.migrationKey) == profile {
+      // 正在移除迁移目标，旧全局值也属于这次清理。
+      removeGlobalPreferences()
+      defaults.set("", forKey: Self.migrationKey)
+    }
+    for id in AccountPreferenceID.allCases {
+      defaults.removeObject(forKey: id.storageKey(profileKey: profile))
+    }
+    notify(Set(AccountPreferenceID.allCases), for: profile)
   }
 
   /// 目标分区自身正在迁出，或存在明确指向它的未完成迁入日志时，分区均不可打开或写入。
@@ -168,22 +270,27 @@ final class AccountDataStore {
     return TrialPartitionPreparation(upgradedFromLegacy: upgradedFromLegacy, migrationCompleted: true)
   }
 
-  /// 按账号归属清理试看、主屏和搜索记录，包括已绑定迁移来源与未完成迁出回滚。
-  /// `afterTrialCleared` 在试看清理成功后、主屏清理前同步会话状态与重载试看，避免后续主屏清理抛错时留下过期的内存试看状态。
-  /// 仍按 `profileKey` 分区的偏好不在此清除，避免误删同编号的其他 owner，留到阶段 6 迁入归属分区后补齐。
-  func clearAccount(
+  /// 各分区独立清理。试看回滚失败仍需清除其余数据，并把原错误交给调用方重试。
+  func clearOwnedData(
     _ account: AccountIdentity,
     ownership: AccountOwnership,
     afterTrialCleared: (AccountOwnership, _ affectsAccount: (AccountIdentity?) -> Bool) -> Void
   ) async throws {
-    var updatedOwnership = ownership
-    let affected = try EpisodeTrialStorage.clear(account, ownership: &updatedOwnership, defaults: defaults)
-    afterTrialCleared(updatedOwnership) { current in
-      guard let current else { return false }
-      return affected.contains(current.trialKey)
-    }
-    try shelfStore?.clearAccount(account.shelfKey)
-    guard await clearSearchRecords(for: account).value else { throw CocoaError(.fileWriteUnknown) }
+    let search = clearSearchRecords(for: account)
+    var failure: Error?
+    do {
+      var updated = ownership
+      let affected = try EpisodeTrialStorage.clear(account, ownership: &updated, defaults: defaults)
+      afterTrialCleared(updated) { current in
+        guard let current else { return false }
+        return affected.contains(current.trialKey)
+      }
+    } catch { failure = error }
+    do {
+      try shelfStore?.clearAccount(account.shelfKey)
+    } catch { failure = failure ?? error }
+    if !(await search.value) { failure = failure ?? CocoaError(.fileWriteUnknown) }
+    if let failure { throw failure }
   }
 }
 
@@ -213,17 +320,18 @@ final class AccountDataScope {
 
   private weak var apiService: APIService?
   let store: AccountDataStore
-  private let preferenceChangeSubject = PassthroughSubject<AccountPreferenceID, Never>()
   /// 维护写入不允许时，整个账号实例都跳过已确认失败的选择，包括重开播放器后。
   private var skippedPlaybackChoices: [SkippedPlaybackChoice: FlushTarget] = [:]
 
-  /// 按偏好键发布的变更流。供消费方按需订阅，避免无关偏好触发整屏刷新。
-  var preferenceChanges: AnyPublisher<AccountPreferenceID, Never> {
-    preferenceChangeSubject.eraseToAnyPublisher()
+  /// 一次批量写入只通知一次。失效实例不能收到同一编号后来发出的更新。
+  var preferenceChanges: AnyPublisher<Set<AccountPreferenceID>, Never> {
+    store.preferenceUpdates.compactMap { [weak self] profile, ids in
+      self?.preferencePartitionID == profile ? ids : nil
+    }.eraseToAnyPublisher()
   }
 
-  func changes(for ids: Set<AccountPreferenceID>) -> AnyPublisher<AccountPreferenceID, Never> {
-    preferenceChangeSubject.filter { ids.contains($0) }.eraseToAnyPublisher()
+  func changes(for ids: Set<AccountPreferenceID>) -> AnyPublisher<Set<AccountPreferenceID>, Never> {
+    preferenceChanges.filter { !$0.isDisjoint(with: ids) }.eraseToAnyPublisher()
   }
 
   init(apiService: APIService, store: AccountDataStore) {
@@ -307,7 +415,6 @@ final class AccountDataScope {
     _ id: AccountPreferenceID, targetKey: String, service: APIService
   ) {
     guard service.session.canMaintainAccount,
-      store.defaults.object(forKey: targetKey) == nil,
       let legacyKey = id.legacyMigrationKey(
         baseURL: service.baseURL, username: service.currentUser?.user_name)
     else { return }
@@ -318,13 +425,24 @@ final class AccountDataScope {
       legacyValue = store.defaults.object(forKey: legacyKey)
     }
     guard let legacyValue else { return }
-    store.defaults.set(legacyValue, forKey: targetKey)
+    if store.defaults.object(forKey: targetKey) == nil {
+      store.defaults.set(legacyValue, forKey: targetKey)
+      guard store.defaults.object(forKey: targetKey) != nil else { return }
+    }
     store.defaults.removeObject(forKey: legacyKey)
   }
 
+  /// 仍在等归属核实的旧键不能提前消费。保留显式空选择，让核实后的迁移优先使用新值。
+  private func hasLegacyValue(_ id: AccountPreferenceID, service: APIService) -> Bool {
+    guard let key = id.legacyMigrationKey(baseURL: service.baseURL, username: service.currentUser?.user_name)
+    else { return false }
+    return store.defaults.object(forKey: key) != nil
+  }
+
   func string(for id: AccountPreferenceID) -> String? {
-    guard let (_, key) = resolvedPreferenceKey(for: id) else { return nil }
-    return store.defaults.string(forKey: key)
+    guard let (_, key) = resolvedPreferenceKey(for: id),
+      let value = store.defaults.string(forKey: key), !value.isEmpty else { return nil }
+    return value
   }
 
   @discardableResult
@@ -336,16 +454,69 @@ final class AccountDataScope {
     else { return false }
     if let value {
       store.defaults.set(value, forKey: key)
+    } else if hasLegacyValue(id, service: service) {
+      store.defaults.set("", forKey: key)
     } else {
       store.defaults.removeObject(forKey: key)
     }
-    preferenceChangeSubject.send(id)
+    notifyPreferenceChange(id)
     return true
   }
 
-  /// 只发布变更、不写盘。给仓库内部的迁移在落盘并处理后事之后补一次通知用。
+  /// 完成写入和旧键清理后再发布，避免观察者读到中间状态。
   func notifyPreferenceChange(_ id: AccountPreferenceID) {
-    preferenceChangeSubject.send(id)
+    guard let profile = preferencePartitionID else { return }
+    store.notify([id], for: profile)
+  }
+
+  var focusEmphasisEnabled: Bool {
+    bool(for: .focusEmphasis, default: FocusEmphasis.defaultEnabled)
+  }
+
+  func bool(for id: AccountPreferenceID, default fallback: Bool = true) -> Bool {
+    guard let profile = preferencePartitionID else { return fallback }
+    return store.preferenceValue(for: id, profile: profile) as? Bool ?? fallback
+  }
+
+  @discardableResult
+  func setBool(_ value: Bool, for id: AccountPreferenceID) -> Bool {
+    guard let (_, key) = resolvedPreferenceKey(for: id) else { return false }
+    if store.defaults.object(forKey: key) as? Bool != value {
+      store.defaults.set(value, forKey: key)
+      notifyPreferenceChange(id)
+    }
+    return true
+  }
+
+  func decoded<T: Decodable>(_ type: T.Type, for id: AccountPreferenceID) -> T? {
+    guard let data = data(for: id) else { return nil }
+    return try? JSONDecoder().decode(type, from: data)
+  }
+
+  @discardableResult
+  func save<T: Encodable>(
+    _ value: T, for id: AccountPreferenceID, policy: AccountPreferenceWritePolicy = .userIntent
+  ) -> Bool {
+    guard let data = try? JSONEncoder().encode(value) else { return false }
+    return setData(data, for: id, policy: policy)
+  }
+
+  /// 同时提交选择、关闭状态和最近一次探索配置，避免观察者读到中间状态。
+  func saveTopShelf(
+    _ selection: TopShelfSelection?, disabled: Bool, policy: AccountPreferenceWritePolicy
+  ) {
+    guard let service = validService, let profile = service.profileKey,
+      allowsPreferenceWrite(policy, service: service) else { return }
+    do {
+      let data = try selection.map { try JSONEncoder().encode($0) }
+      let exploration = try selection?.exploration.map { try JSONEncoder().encode($0) }
+      setData(data, for: .topShelfSelection, policy: policy, notifyPreferenceChange: false)
+      store.defaults.set(disabled, forKey: AccountPreferenceID.topShelfDisabled.storageKey(profileKey: profile))
+      if let exploration {
+        store.defaults.set(exploration, forKey: AccountPreferenceID.topShelfExploration.storageKey(profileKey: profile))
+      }
+      store.notify([.topShelfSelection, .topShelfDisabled, .topShelfExploration], for: profile)
+    } catch { Logger.warning("[AccountData] 无法保存主屏选择") }
   }
 
   func intSet(for id: AccountPreferenceID) -> Set<Int> {
@@ -362,18 +533,18 @@ final class AccountDataScope {
       allowsPreferenceWrite(policy, service: service)
     else { return false }
     let sorted = values.sorted()
-    if sorted.isEmpty {
+    if sorted.isEmpty && !hasLegacyValue(id, service: service) {
       store.defaults.removeObject(forKey: key)
     } else {
       store.defaults.set(sorted, forKey: key)
     }
-    preferenceChangeSubject.send(id)
+    notifyPreferenceChange(id)
     return true
   }
 
   func data(for id: AccountPreferenceID) -> Data? {
-    guard let (_, key) = resolvedPreferenceKey(for: id) else { return nil }
-    return store.defaults.data(forKey: key)
+    guard let profile = preferencePartitionID else { return nil }
+    return store.preferenceValue(for: id, profile: profile) as? Data
   }
 
   /// `notifyPreferenceChange` 只给仓库内部的迁移用：迁移发生在读取路径里，通知会让订阅方立刻回读、
@@ -389,9 +560,12 @@ final class AccountDataScope {
     if let data {
       store.defaults.set(data, forKey: key)
     } else {
+      if let profile = service.profileKey, let legacy = store.pendingGlobalKey(for: id, profile: profile) {
+        store.defaults.removeObject(forKey: legacy)
+      }
       store.defaults.removeObject(forKey: key)
     }
-    if notifyPreferenceChange { preferenceChangeSubject.send(id) }
+    if notifyPreferenceChange { self.notifyPreferenceChange(id) }
     return true
   }
 

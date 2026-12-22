@@ -280,7 +280,7 @@ private struct SubscribeItemView: View {
   }
 
   private var sourceDetailTitle: String? {
-    guard SystemViewModel.shouldDefaultOpenTMDBDetail,
+    guard apiService.accountData.bool(for: .defaultOpenTMDBDetail),
       apiService.supportsTMDBRecognitionReporting
     else { return nil }
     return MediaDetailMenuPolicy.alternateDetailSourceTitle(

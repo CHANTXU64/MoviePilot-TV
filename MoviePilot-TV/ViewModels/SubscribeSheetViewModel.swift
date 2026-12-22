@@ -965,7 +965,7 @@ class SubscribeSheetViewModel: ObservableObject {
         }
       }
 
-      guard !ownsCreatedSubscription || SystemViewModel.shouldAutoSearchNewSubscriptions,
+      guard !ownsCreatedSubscription || apiService.accountData.bool(for: .autoSearchNewSubscriptions),
         await canContinue() else { return true }
       let aliases = owner?.confirmedMenuSubscriptions.compactMap { $0.value == id ? $0.key : nil } ?? []
       do {

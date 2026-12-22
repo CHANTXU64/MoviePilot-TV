@@ -689,10 +689,6 @@ class ExploreViewModel: ObservableObject {
   private var extraSourceSnapshot: [DiscoverSourceDescriptor] = []
   private var hasCompletedFirstSourceLoad = false
 
-  nonisolated static let visibilityDefaultsKey = "MP_EXPLORE_VISIBILITY"
-  nonisolated static let orderDefaultsKey = "MP_EXPLORE_ORDER"
-  nonisolated static let defaultConfigurationKey = "MP_EXPLORE_DEFAULT"
-
   /// 上次触发 Paginator 重建的 "sourceID\0path" 键，用于在 sink 内代替
   /// removeDuplicates 做去重（元组不满足 Equatable 协议，无法直接入链）。
   private var lastPaginatorReloadKey: String?
@@ -708,6 +704,12 @@ class ExploreViewModel: ObservableObject {
     loadLocalConfig()
     pluginFilterControls = PluginFilterControlParser.parse(configuration.selectedSource.descriptor?.filter_ui ?? [])
     applySources()
+    apiService.accountData.changes(for: [.exploreVisibility, .exploreOrder, .exploreDefault])
+      .sink { [weak self] ids in
+        guard let self else { return }
+        self.loadLocalConfig()
+        if ids.contains(.exploreVisibility) || ids.contains(.exploreOrder) { self.applySources() }
+      }.store(in: &cancellables)
     guard loadsResults else { return }
     // 独立配置草稿不订阅结果加载；普通探索继续按条件刷新分页器。
     $configuration
@@ -1211,36 +1213,13 @@ class ExploreViewModel: ObservableObject {
 
   // MARK: - 本地显隐/顺序/默认配置
 
-  nonisolated static func storedVisibility(defaults: UserDefaults = .standard) -> [String: Bool] {
-    guard let data = defaults.data(forKey: visibilityDefaultsKey) else { return [:] }
-    return (try? JSONDecoder().decode([String: Bool].self, from: data)) ?? [:]
-  }
-
-  nonisolated static func storedOrder(defaults: UserDefaults = .standard) -> [String] {
-    guard let data = defaults.data(forKey: orderDefaultsKey) else { return [] }
-    return (try? JSONDecoder().decode([String].self, from: data)) ?? []
-  }
-
-  nonisolated static func storedDefaultConfiguration(defaults: UserDefaults = .standard) -> ExploreConfiguration? {
-    guard let data = defaults.data(forKey: defaultConfigurationKey) else { return nil }
-    return try? JSONDecoder().decode(ExploreConfiguration.self, from: data)
-  }
-
-  nonisolated static func saveDefaultConfiguration(
-    _ configuration: ExploreConfiguration, defaults: UserDefaults = .standard
-  ) {
-    guard let data = try? JSONEncoder().encode(configuration) else { return }
-    defaults.set(data, forKey: defaultConfigurationKey)
-  }
-
   /// 插件来源要出现在最近一次成功的目录里才允许保存；内置来源始终可保存。
   var canSaveCurrentConfigurationAsDefault: Bool { isSelectedPluginInCatalog }
 
   /// 把正在看的来源/类型/筛选存为默认；当前页面已经生效。
-  func saveCurrentConfigurationAsDefault(defaults: UserDefaults = .standard) {
+  func saveCurrentConfigurationAsDefault() {
     guard canSaveCurrentConfigurationAsDefault else { return }
-    Self.saveDefaultConfiguration(configuration, defaults: defaults)
-    storedDefault = configuration
+    apiService.accountData.save(configuration, for: .exploreDefault)
   }
 
   /// 正在看的内容就是已保存的默认（没保存过时按初始默认比较）。
@@ -1264,7 +1243,7 @@ class ExploreViewModel: ObservableObject {
 
   /// 探索页 VM：冷启动读取持久化默认。供 StateObject autoclosure 延迟到首次使用才解码。
   static func makeBrowseViewModel(apiService: APIService) -> ExploreViewModel {
-    let saved = storedDefaultConfiguration()
+    let saved = apiService.accountData.decoded(ExploreConfiguration.self, for: .exploreDefault)
     return ExploreViewModel(
       apiService: apiService,
       configuration: saved ?? ExploreConfiguration()
@@ -1272,36 +1251,24 @@ class ExploreViewModel: ObservableObject {
   }
 
   func saveSourceVisibility(_ config: [String: Bool]) {
-    sourceVisibility = config
-    if let data = try? JSONEncoder().encode(config) {
-      UserDefaults.standard.set(data, forKey: Self.visibilityDefaultsKey)
-    }
-    applySources()
+    apiService.accountData.save(config, for: .exploreVisibility)
   }
 
   func saveSourceOrder(_ reorderedVisible: [String]) {
     let merged = ContentOrdering.persistOrder(stored: sourceOrder, reorderedVisible: reorderedVisible)
-    sourceOrder = merged
-    if let data = try? JSONEncoder().encode(merged) {
-      UserDefaults.standard.set(data, forKey: Self.orderDefaultsKey)
-    }
-    applySources()
+    apiService.accountData.save(merged, for: .exploreOrder)
   }
 
   func resetSourceOrder() {
-    sourceOrder = []
-    UserDefaults.standard.removeObject(forKey: Self.orderDefaultsKey)
-    applySources()
+    apiService.accountData.setData(nil, for: .exploreOrder)
   }
 
   private func loadLocalConfig() {
-    sourceVisibility = Self.storedVisibility()
-    sourceOrder = Self.storedOrder()
-    // 回到探索页时重新读取已保存的默认（可能在别处被改过）。
-    let stored = Self.storedDefaultConfiguration() ?? ExploreConfiguration()
-    if storedDefault != stored {
-      storedDefault = stored
-    }
+    let scope = apiService.accountData
+    sourceVisibility = scope.decoded([String: Bool].self, for: .exploreVisibility) ?? [:]
+    sourceOrder = scope.decoded([String].self, for: .exploreOrder) ?? []
+    let stored = scope.decoded(ExploreConfiguration.self, for: .exploreDefault) ?? ExploreConfiguration()
+    if storedDefault != stored { storedDefault = stored }
   }
 
   /// 来源是否已是默认顺序；保存里还有已消失来源的位置时不算（见 `ContentOrdering.isDefault`）。
