@@ -222,20 +222,20 @@ struct TrackMemoryStore {
   private let storage: Storage
   private let limit: Int
 
-  static var disabled: Self { Self(storage: .disabled, limit: 200) }
+  static var disabled: Self { Self(storage: .disabled, limit: PlaybackMemoryCodec.entryLimit) }
 
   private init(storage: Storage, limit: Int) {
     self.storage = storage
     self.limit = limit
   }
 
-  init(accountData: AccountDataScope, limit: Int = 200) {
+  init(accountData: AccountDataScope, limit: Int = PlaybackMemoryCodec.entryLimit) {
     storage = .account(accountData)
     self.limit = limit
   }
 
   #if TESTING
-    init(profile: String?, defaults: UserDefaults = .standard, limit: Int = 200) {
+    init(profile: String?, defaults: UserDefaults = .standard, limit: Int = PlaybackMemoryCodec.entryLimit) {
       storage = .standalone(profile: profile?.nilIfBlank, defaults: defaults)
       self.limit = limit
     }
@@ -251,15 +251,16 @@ struct TrackMemoryStore {
     }
   }
 
-  private func readData(_ id: AccountPreferenceID) -> Data? {
+  private func readData(_ id: AccountPreferenceID) throws -> Data? {
     switch storage {
     case .account(let scope):
-      return scope.data(for: id)
+      return try scope.readData(for: id)
     case .disabled:
       return nil
     #if TESTING
       case .standalone(let profile, let defaults):
         guard let profile else { return nil }
+        if id == .trackMemory { return try PlaybackMemoryFiles(defaults: defaults).read(id, profile: profile) }
         return defaults.data(forKey: id.storageKey(profileKey: profile))
     #endif
     }
@@ -290,6 +291,9 @@ struct TrackMemoryStore {
     #if TESTING
       case .standalone(let profile, let defaults):
         guard let profile else { return false }
+        if id == .trackMemory {
+          return PlaybackMemoryFiles(defaults: defaults).save(data, for: id, profile: profile, policy: policy)
+        }
         let key = id.storageKey(profileKey: profile)
         if let data {
           defaults.set(data, forKey: key)
@@ -331,7 +335,7 @@ struct TrackMemoryStore {
     // 回读确认真的落盘了才删旧键：删掉旧键就再也恢复不了，待核对期间更是根本不该动它。
     guard let encoded = try? JSONEncoder().encode(migrated),
       writeData(encoded, for: .trackSettings, policy: .maintenance, notifyPreferenceChange: false),
-      readData(.trackSettings) == encoded
+      (try? readData(.trackSettings)) == encoded
     else { return }
     defaults.removeObject(forKey: legacyKey)
     settings = migrated
@@ -343,7 +347,7 @@ struct TrackMemoryStore {
   var settings: TrackSettings {
     get {
       var settings = TrackSettings()
-      if let data = readData(.trackSettings) {
+      if let data = try? readData(.trackSettings) {
         guard let decoded = try? JSONDecoder().decode(TrackSettings.self, from: data) else { return .init() }
         settings = decoded
       }
@@ -361,15 +365,18 @@ struct TrackMemoryStore {
     return writeData(encoded, for: .trackSettings, policy: .userIntent)
   }
 
-  private var entries: [Entry] {
-    guard let data = readData(.trackMemory) else { return [] }
+  private func loadEntries() throws -> [Entry] {
+    guard let data = try readData(.trackMemory).flatMap(PlaybackMemoryCodec.json) else { return [] }
     return (try? JSONDecoder().decode([Entry].self, from: data)) ?? []
   }
 
   @discardableResult
   private func writeEntries(_ newValue: [Entry], policy: AccountPreferenceWritePolicy) -> Bool {
-    guard let encoded = try? JSONEncoder().encode(Array(newValue.suffix(limit))) else { return false }
-    return writeData(encoded, for: .trackMemory, policy: policy)
+    let entries = Array(newValue.suffix(limit))
+    if entries.isEmpty { return writeData(nil, for: .trackMemory, policy: policy) }
+    return PlaybackMemoryCodec.write(entries) {
+      writeData($0, for: .trackMemory, policy: policy)
+    }
   }
 
   /// 失败的是磁盘中某个作品的具体音轨。补核时还要复核特征和同类轨道中的位置。
@@ -416,7 +423,7 @@ struct TrackMemoryStore {
   }
 
   func removeIfUnchanged(_ saved: SavedAudio) -> Bool {
-    var list = entries
+    guard var list = try? loadEntries() else { return false }
     guard let index = list.firstIndex(where: { $0.key == saved.key }),
       SavedAudio(saved.key, list[index].memory) == saved else { return true }
     list[index].memory.audio = nil
@@ -443,7 +450,7 @@ struct TrackMemoryStore {
     policy: AccountPreferenceWritePolicy? = nil
   ) -> (memory: TrackMemory, wrote: Bool, savedAudio: SavedAudio?) {
     guard let key, hasStorage else { return (.init(), true, nil) }
-    let original = entries
+    guard let original = try? loadEntries() else { return (.init(), false, nil) }
     var list = original
     var entry = Entry(key: key, memory: .init())
     if let index = list.firstIndex(where: { $0.matches(key) }) {
@@ -507,9 +514,11 @@ struct TrackMemoryStore {
     return (entry.memory, true, stored)
   }
 
-  func clear() {
+  @discardableResult
+  func clear() -> Bool {
+    guard writeData(nil, for: .trackMemory, policy: .userIntent) else { return false }
     if case .account(let scope) = storage { scope.clearSkippedAudio() }
-    writeData(nil, for: .trackMemory, policy: .userIntent)
+    return true
   }
 }
 

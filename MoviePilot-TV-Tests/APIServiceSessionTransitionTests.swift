@@ -1471,7 +1471,7 @@ extension SystemSessionBehaviorTests {
       baseURL: "https://session-refresh-tests.local",
       token: "stale-token",
       currentUser: sessionToken(
-        userId: 1,
+        userId: 2,
         accessToken: "stale-token",
         userName: "test-user"
       )

@@ -1,0 +1,179 @@
+import SwiftUI
+import UIKit
+
+/// 账号头像：用 MoviePilot 里上传的头像；没上传或读不出来时显示用户名首字母，底色按账号固定。
+struct AccountAvatar: View {
+  let account: AccountSummary
+  let size: CGFloat
+  @State private var decoded: UIImage?
+  @State private var decodedURL: URL?
+
+  var body: some View {
+    ZStack {
+      Circle()
+        .fill(Self.color(for: account.id))
+      Text(Self.initial(of: account.username))
+        .font(.system(size: size * 0.44, weight: .semibold))
+        .foregroundStyle(.white)
+
+      if let decoded, decodedURL == account.avatar {
+        Image(uiImage: decoded)
+          .resizable()
+          .aspectRatio(contentMode: .fill)
+      }
+    }
+    .frame(width: size, height: size)
+    .clipShape(Circle())
+    .accessibilityHidden(true)
+    .task(id: account.avatar) {
+      decoded = nil
+      guard let url = account.avatar, url.isFileURL else { return }
+      let image = await Task.detached(priority: .userInitiated) {
+        UIImage(contentsOfFile: url.path)?.preparingForDisplay()
+      }.value
+      guard !Task.isCancelled else { return }
+      decodedURL = url
+      decoded = image
+    }
+  }
+
+  nonisolated static func isEmbeddedImage(_ value: String) -> Bool {
+    let prefix = "data:image/"
+    return value.prefix(prefix.count + 8).trimmingCharacters(in: .whitespaces).lowercased().hasPrefix(prefix)
+  }
+
+  /// `data:image/png;base64,...` 里的图片数据；不是 base64 的 data URL 返回空。
+  nonisolated static func embeddedImageData(_ avatar: String?) -> Data? {
+    guard let avatar, isEmbeddedImage(avatar),
+      let marker = avatar.range(of: ";base64,", options: .caseInsensitive)
+    else { return nil }
+    return Data(base64Encoded: String(avatar[marker.upperBound...]), options: .ignoreUnknownCharacters)
+  }
+
+  nonisolated static func initial(of username: String) -> String {
+    username.trimmingCharacters(in: .whitespacesAndNewlines).first.map { String($0).uppercased() } ?? "?"
+  }
+
+  /// 底色按账号身份取，每次启动都一样（不用 `hashValue`，它每次运行都会变）。
+  nonisolated static func colorIndex(for id: AccountSummary.ID) -> Int {
+    var hash: UInt32 = 2_166_136_261
+    for byte in id.uuidString.utf8 {
+      hash = (hash ^ UInt32(byte)) &* 16_777_619
+    }
+    return Int(hash % UInt32(palette.count))
+  }
+
+  static func color(for id: AccountSummary.ID) -> Color {
+    let (red, green, blue) = palette[colorIndex(for: id)]
+    return Color(red: red, green: green, blue: blue)
+  }
+
+  /// 压暗的几种颜色，白色首字母在上面都看得清。
+  nonisolated private static let palette: [(Double, Double, Double)] = [
+    (0.18, 0.53, 0.50),  // 青
+    (0.46, 0.36, 0.68),  // 紫
+    (0.25, 0.43, 0.68),  // 蓝
+    (0.70, 0.42, 0.22),  // 橙
+    (0.66, 0.30, 0.43),  // 玫红
+    (0.33, 0.52, 0.30),  // 绿
+  ]
+}
+
+/// 设置页里一个账号的行：头像、用户名、身份和地址。
+struct AccountRowLabel: View {
+  enum Accessory {
+    case none
+    case current
+    case disclosure
+  }
+
+  let account: AccountSummary
+  var avatarSize: CGFloat = 64
+  var accessory: Accessory = .none
+
+  var body: some View {
+    HStack(spacing: 24) {
+      AccountAvatar(account: account, size: avatarSize)
+
+      VStack(alignment: .leading, spacing: 4) {
+        Text(account.username)
+          .font(.body.bold())
+        subtitle
+          .font(.caption)
+      }
+      .lineLimit(1)
+
+      Spacer(minLength: 16)
+
+      switch accessory {
+      case .none:
+        EmptyView()
+      case .current:
+        Image(systemName: AppSymbol.selected)
+          .foregroundStyle(.secondary)
+          .accessibilityLabel("当前账号")
+      case .disclosure:
+        Image(systemName: AppSymbol.disclosure)
+          .foregroundStyle(.secondary)
+      }
+    }
+    .padding(.vertical, 6)
+  }
+
+  private var subtitle: Text {
+    let base = Text(account.subtitle).foregroundStyle(.secondary)
+    guard account.needsSignIn else { return base }
+    return base + Text(" · 需要重新登录").foregroundStyle(.orange)
+  }
+}
+
+/// 设置页左侧聚焦账号时的大头像。账号页再列出服务器、身份、登录信息和版本。
+struct AccountSettingsPreview: View {
+  let account: AccountSummary
+  let showsDetails: Bool
+  let currentVersion: String?
+
+  var body: some View {
+    VStack(spacing: 0) {
+      AccountAvatar(account: account, size: showsDetails ? 220 : 260)
+
+      Text(account.username)
+        .font(.title3.bold())
+        .lineLimit(1)
+        .padding(.top, 30)
+
+      if showsDetails {
+        Grid(alignment: .leading, horizontalSpacing: 28, verticalSpacing: 12) {
+          detailRow("服务器", account.serverURL)
+          detailRow("身份", account.roleText)
+          detailRow("登录信息", account.credentialText)
+          if let version = currentVersion ?? account.backendVersion, !version.isEmpty {
+            detailRow("MoviePilot", version)
+          }
+        }
+        .font(.callout)
+        .frame(width: 540)
+        .padding(.top, 30)
+      } else {
+        Text(account.subtitle)
+          .font(.callout)
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
+          .padding(.top, 8)
+      }
+    }
+    .frame(width: 600)
+  }
+
+  private func detailRow(_ title: String, _ value: String) -> some View {
+    GridRow {
+      Text(title)
+        .foregroundStyle(.secondary)
+      Text(value)
+        .lineLimit(1)
+        .truncationMode(.middle)
+        .gridColumnAlignment(.trailing)
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+  }
+}

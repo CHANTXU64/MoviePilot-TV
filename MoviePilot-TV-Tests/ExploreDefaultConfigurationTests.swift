@@ -18,20 +18,24 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
   }
 
   nonisolated private static func clearDefaults() {
-    for key in [
-      ExploreViewModel.visibilityDefaultsKey, ExploreViewModel.orderDefaultsKey,
-      ExploreViewModel.defaultConfigurationKey,
-    ] {
-      UserDefaults.standard.removeObject(forKey: key)
+    for id in [AccountPreferenceID.exploreVisibility, .exploreOrder, .exploreDefault] {
+      UserDefaults.standard.removeObject(forKey: id.storageKey(profileKey: "http://explore-visibility.local|user:504"))
     }
+  }
+
+  private lazy var settingsService = makeService()
+  private var preferences: AccountDataScope { settingsService.accountData }
+
+  private var storedDefault: ExploreConfiguration? {
+    preferences.decoded(ExploreConfiguration.self, for: .exploreDefault)
   }
 
   func testDefaultConfigurationRoundTripsWithPluginValues() throws {
     var config = ExploreConfiguration(source: .custom(makeDescriptor(path: "plugin/discover/old")))
     config.pluginFilterValues = ["sort": .string("hot"), "tags": .array([.string("a"), .string("b")])]
     config.selectedType = .tvs
-    ExploreViewModel.saveDefaultConfiguration(config)
-    XCTAssertEqual(ExploreViewModel.storedDefaultConfiguration(), config)
+    XCTAssertTrue(preferences.save(config, for: .exploreDefault))
+    XCTAssertEqual(storedDefault, config)
   }
 
   func testColdStartRestoresBuiltInDefaultWithTypeAndSort() async throws {
@@ -39,12 +43,9 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
     config.selectedType = .tvs
     config.tmdbSortBy = "vote_average.desc"
     config.tmdbVoteCount = 500
-    ExploreViewModel.saveDefaultConfiguration(config)
+    XCTAssertTrue(preferences.save(config, for: .exploreDefault))
 
-    let viewModel = ExploreViewModel(
-      apiService: makeService(),
-      configuration: ExploreViewModel.storedDefaultConfiguration() ?? ExploreConfiguration()
-    )
+    let viewModel = ExploreViewModel.makeBrowseViewModel(apiService: makeService())
     await viewModel.refreshSources()
     XCTAssertEqual(viewModel.selectedSource.id, "themoviedb")
     XCTAssertEqual(viewModel.selectedType, .tvs)
@@ -57,7 +58,7 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
   func testPluginDefaultContractChangeResetsToNewDefaults() async throws {
     var saved = ExploreConfiguration(source: .custom(makeDescriptor(path: "plugin/discover/old")))
     saved.pluginFilterValues = ["sort": .string("hot")]
-    ExploreViewModel.saveDefaultConfiguration(saved)
+    XCTAssertTrue(preferences.save(saved, for: .exploreDefault))
     // 插件升级：filter_params 合同变化（新增 lang）。对齐 Web ExtraSourceView：
     // 合同变化时清空旧值、用新默认重建，废弃字段不再发送。
     ExploreVisibilityURLProtocol.setSources("""
@@ -65,10 +66,7 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
         "filter_params":{"sort":"new","lang":"zh"},"filter_ui":[]}]
       """)
 
-    let viewModel = ExploreViewModel(
-      apiService: makeService(),
-      configuration: ExploreViewModel.storedDefaultConfiguration() ?? ExploreConfiguration()
-    )
+    let viewModel = ExploreViewModel.makeBrowseViewModel(apiService: makeService())
     // 首次来源加载完成前：不回退、保留保存值。
     XCTAssertEqual(viewModel.selectedSource.id, "custom:plug")
     XCTAssertEqual(viewModel.availableSources.first?.id, "custom:plug")
@@ -82,23 +80,20 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
     XCTAssertTrue(viewModel.buildApiPath().hasPrefix("plugin/discover/new"))
     XCTAssertFalse(viewModel.buildApiPath().contains("sort=hot"), "废弃的保存值不得再发送")
     // 运行时解析不覆盖持久化默认。
-    XCTAssertEqual(ExploreViewModel.storedDefaultConfiguration(), saved)
+    XCTAssertEqual(storedDefault, saved)
   }
 
   func testPluginDefaultContractUnchangedPreservesSavedValues() async throws {
     var saved = ExploreConfiguration(source: .custom(makeDescriptor(path: "plugin/discover/old")))
     saved.pluginFilterValues = ["sort": .string("hot")]
-    ExploreViewModel.saveDefaultConfiguration(saved)
+    XCTAssertTrue(preferences.save(saved, for: .exploreDefault))
     // 仅 api_path 变化、filter_params 合同不变：保留用户保存值。
     ExploreVisibilityURLProtocol.setSources("""
       [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/new",
         "filter_params":{"sort":"new"},"filter_ui":[]}]
       """)
 
-    let viewModel = ExploreViewModel(
-      apiService: makeService(),
-      configuration: ExploreViewModel.storedDefaultConfiguration() ?? ExploreConfiguration()
-    )
+    let viewModel = ExploreViewModel.makeBrowseViewModel(apiService: makeService())
     await viewModel.refreshSources()
     XCTAssertEqual(viewModel.selectedSource.descriptor?.api_path, "plugin/discover/new")
     XCTAssertEqual(viewModel.pluginFilterValues["sort"], .string("hot"), "合同不变应保留保存值")
@@ -106,42 +101,33 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
 
   func testPluginDefaultConfirmedAbsentFallsBackWithoutOverwritingStore() async throws {
     let saved = ExploreConfiguration(source: .custom(makeDescriptor(path: "plugin/discover/gone")))
-    ExploreViewModel.saveDefaultConfiguration(saved)
+    XCTAssertTrue(preferences.save(saved, for: .exploreDefault))
     ExploreVisibilityURLProtocol.setSources("[]")
 
-    let viewModel = ExploreViewModel(
-      apiService: makeService(),
-      configuration: ExploreViewModel.storedDefaultConfiguration() ?? ExploreConfiguration()
-    )
+    let viewModel = ExploreViewModel.makeBrowseViewModel(apiService: makeService())
     await viewModel.refreshSources()
     XCTAssertEqual(viewModel.selectedSource.id, "themoviedb")
-    XCTAssertEqual(ExploreViewModel.storedDefaultConfiguration(), saved)
+    XCTAssertEqual(storedDefault, saved)
   }
 
   func testHiddenDefaultSourceFallsBackWithoutOverwritingStore() async throws {
     let saved = ExploreConfiguration(source: .douban)
-    ExploreViewModel.saveDefaultConfiguration(saved)
+    XCTAssertTrue(preferences.save(saved, for: .exploreDefault))
     let settings = ExploreViewModel(apiService: makeService(), sourcePolicy: .contentSettings)
     settings.saveSourceVisibility(["douban": false])
 
-    let viewModel = ExploreViewModel(
-      apiService: makeService(),
-      configuration: ExploreViewModel.storedDefaultConfiguration() ?? ExploreConfiguration()
-    )
+    let viewModel = ExploreViewModel.makeBrowseViewModel(apiService: makeService())
     await viewModel.refreshSources()
     XCTAssertEqual(viewModel.selectedSource.id, "themoviedb")
-    XCTAssertEqual(ExploreViewModel.storedDefaultConfiguration(), saved)
+    XCTAssertEqual(storedDefault, saved)
   }
 
   func testSavedDefaultAppliesOnCreationAndNotAgainOnRefresh() async throws {
     var saved = ExploreConfiguration(source: .douban)
     saved.doubanSort = "R"
-    ExploreViewModel.saveDefaultConfiguration(saved)
+    XCTAssertTrue(preferences.save(saved, for: .exploreDefault))
 
-    let viewModel = ExploreViewModel(
-      apiService: makeService(),
-      configuration: ExploreViewModel.storedDefaultConfiguration() ?? ExploreConfiguration()
-    )
+    let viewModel = ExploreViewModel.makeBrowseViewModel(apiService: makeService())
     await viewModel.refreshSources()
     XCTAssertEqual(viewModel.selectedSource.id, "douban")
     XCTAssertEqual(viewModel.doubanSort, "R")
@@ -193,7 +179,7 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
 
   func testHiddenPluginDefaultFallsBackBeforeFirstLoad() async throws {
     let saved = ExploreConfiguration(source: .custom(makeDescriptor(path: "plugin/discover/plug")))
-    ExploreViewModel.saveDefaultConfiguration(saved)
+    XCTAssertTrue(preferences.save(saved, for: .exploreDefault))
     let settings = ExploreViewModel(apiService: makeService(), sourcePolicy: .contentSettings)
     settings.saveSourceVisibility(["custom:plug": false])
     // 不刷新来源（首次加载未完成）：已隐藏的插件默认不得保留，应回退第一个可用来源。
@@ -206,13 +192,10 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
   func testBuiltInSavedDefaultSurvivesSourceCatalogFailure() async throws {
     var saved = ExploreConfiguration(source: .douban)
     saved.selectedType = .tvs
-    ExploreViewModel.saveDefaultConfiguration(saved)
+    XCTAssertTrue(preferences.save(saved, for: .exploreDefault))
 
     ExploreVisibilityURLProtocol.setSources("[]", statusCode: 503)
-    let browse = ExploreViewModel(
-      apiService: makeService(),
-      configuration: ExploreViewModel.storedDefaultConfiguration() ?? ExploreConfiguration()
-    )
+    let browse = ExploreViewModel.makeBrowseViewModel(apiService: makeService())
     await browse.refreshSources()
     XCTAssertEqual(browse.selectedSource.id, "douban")
     XCTAssertEqual(browse.selectedType, .tvs)
@@ -222,17 +205,14 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
   func testSlowCatalogDoesNotOverrideManualSelectionDuringRefresh() async throws {
     var saved = ExploreConfiguration(source: .custom(makeDescriptor(path: "plugin/discover/plug")))
     saved.pluginFilterValues = ["sort": .string("new")]
-    ExploreViewModel.saveDefaultConfiguration(saved)
+    XCTAssertTrue(preferences.save(saved, for: .exploreDefault))
 
     ExploreVisibilityURLProtocol.setSources(
       """
       [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug",
         "filter_params":{"sort":"new"},"filter_ui":[]}]
       """, delayMilliseconds: 400)
-    let browse = ExploreViewModel(
-      apiService: makeService(),
-      configuration: ExploreViewModel.storedDefaultConfiguration() ?? ExploreConfiguration()
-    )
+    let browse = ExploreViewModel.makeBrowseViewModel(apiService: makeService())
     let refresh = Task { await browse.refreshSources() }
     try await Task.sleep(for: .milliseconds(100))
     browse.selectSource(.bangumi)
@@ -371,7 +351,7 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
 
     browse.saveCurrentConfigurationAsDefault()
 
-    let stored = try XCTUnwrap(ExploreViewModel.storedDefaultConfiguration())
+    let stored = try XCTUnwrap(storedDefault)
     XCTAssertEqual(stored.selectedType, .tvs)
     XCTAssertEqual(stored.tmdbSortBy, "vote_average.desc")
 
@@ -397,7 +377,7 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
     browse.tmdbSortBy = "vote_average.desc"
     XCTAssertFalse(browse.isCurrentConfigurationDefault)
 
-    ExploreViewModel.saveDefaultConfiguration(ExploreConfiguration())
+    XCTAssertTrue(preferences.save(ExploreConfiguration(), for: .exploreDefault))
     browse.reloadLocalConfig()
     browse.restoreConfiguration(ExploreConfiguration())
     XCTAssertTrue(browse.isCurrentConfigurationDefault, "重新读取后按新保存的默认比较")
@@ -410,7 +390,7 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
       filter_params: ["sort": .string("hot")], filter_ui: [], depends: nil)
     var config = ExploreConfiguration(source: .custom(saved))
     config.pluginFilterValues = ["sort": .string("new")]
-    ExploreViewModel.saveDefaultConfiguration(config)
+    XCTAssertTrue(preferences.save(config, for: .exploreDefault))
     ExploreVisibilityURLProtocol.setSources("""
       [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/new",
         "filter_params":{"sort":"hot"},"filter_ui":[]}]
@@ -438,7 +418,7 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
     let configB = ExploreConfiguration(source: .custom(pluginB))
     XCTAssertEqual(configA.apiPath, configB.apiPath)
 
-    ExploreViewModel.saveDefaultConfiguration(configA)
+    XCTAssertTrue(preferences.save(configA, for: .exploreDefault))
     let viewModel = ExploreViewModel(
       apiService: makeService(), sourcePolicy: .topShelf)
     viewModel.reloadLocalConfig()

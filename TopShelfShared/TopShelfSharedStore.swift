@@ -34,13 +34,17 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
   static func appGroupStore(
     fileManager: FileManager = .default, bundle: Bundle = .main
   ) -> TopShelfSharedStore? {
-    guard
-      let appGroupIdentifier = appGroupIdentifier(in: bundle),
-      let containerURL = fileManager.containerURL(
-        forSecurityApplicationGroupIdentifier: appGroupIdentifier
-      ),
-      let defaults = UserDefaults(suiteName: appGroupIdentifier)
-    else { return nil }
+    try? openAppGroupStore(fileManager: fileManager, bundle: bundle)
+  }
+
+  /// 没有可用的共享组时不启用主屏。已配置的共享组暂时打不开时，账号清理必须能重试。
+  static func openAppGroupStore(
+    fileManager: FileManager = .default, bundle: Bundle = .main
+  ) throws -> TopShelfSharedStore? {
+    guard let id = appGroupIdentifier(in: bundle) else { return nil }
+    guard let containerURL = fileManager.containerURL(forSecurityApplicationGroupIdentifier: id),
+      let defaults = UserDefaults(suiteName: id)
+    else { throw CocoaError(.fileReadUnknown) }
     return TopShelfSharedStore(containerURL: containerURL, persistentDefaults: defaults)
   }
 
@@ -61,14 +65,16 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
   }
 
   func loadState() throws -> TopShelfSharedState? {
-    let data: Data
-    if FileManager.default.fileExists(atPath: stateFileURL.path) {
-      data = try Data(contentsOf: stateFileURL)
-    } else {
-      guard let persistentDefaults else { return nil }
-      guard let saved = persistentDefaults.data(forKey: Self.recoveryKey) else { return nil }
-      data = saved
-    }
+    guard FileManager.default.fileExists(atPath: stateFileURL.path) else { return try recoveryState() }
+    return try decodeState(Data(contentsOf: stateFileURL))
+  }
+
+  private func recoveryState() throws -> TopShelfSharedState? {
+    guard let data = persistentDefaults?.data(forKey: Self.recoveryKey) else { return nil }
+    return try decodeState(data)
+  }
+
+  private func decodeState(_ data: Data) throws -> TopShelfSharedState {
     let state = try JSONDecoder().decode(TopShelfSharedState.self, from: data)
     guard state.schemaVersion == 1 || state.schemaVersion == TopShelfSharedState.currentSchemaVersion else {
       throw TopShelfSharedStoreError.unsupportedSchema
@@ -184,13 +190,41 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
 
   /// 会话切换、登出、撤权或关闭展示时先把旧状态移出发布路径。
   /// 即使随后 disabled state 写失败，扩展也无法再读取旧快照。
-  func clearAccount(_ key: String?) throws {
-    try withPublicationLock {
-      guard let key, let state = try loadState(),
-        (state.snapshot?.refreshConfiguration?.accountKey ?? state.refreshConfiguration?.accountKey) == key
-      else { return }
-      if let id = state.activeSessionID { TopShelfCredentials.delete(id) }
-      try invalidateState(.disabled(selection: state.selection))
+  @discardableResult
+  func clearAccount(_ key: String?, imageNamespace: String? = nil) throws -> Bool {
+    func revoke(_ id: String) throws {
+      guard TopShelfCredentials.delete(id) else { throw CocoaError(.fileWriteUnknown) }
+    }
+    return try withPublicationLock {
+      let published: TopShelfSharedState?
+      do {
+        published = try loadState()
+      } catch {
+        // 缓存损坏时扩展仍可能在缓存清空后用备用配置刷新。仅在撤回已知会话时核对备用记录。
+        guard let imageNamespace else { throw error }
+        guard let recovery = try? recoveryState() else {
+          TopShelfCredentials.delete(imageNamespace)
+          throw error
+        }
+        published = recovery
+      }
+      guard let state = published else {
+        if let imageNamespace { try revoke(imageNamespace) }
+        return false
+      }
+      let publishedKey = state.snapshot?.refreshConfiguration?.accountKey ?? state.refreshConfiguration?.accountKey
+      if let imageNamespace {
+        guard state.activeSessionID == imageNamespace else {
+          try revoke(imageNamespace)
+          return false
+        }
+        if let publishedKey, key != publishedKey { return false }
+      } else {
+        guard let key, publishedKey == key else { return false }
+      }
+      if let id = state.activeSessionID { try revoke(id) }
+      try invalidateState(.disabled(selection: nil))
+      return true
     }
   }
 

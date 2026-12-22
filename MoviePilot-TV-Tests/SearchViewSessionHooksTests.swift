@@ -1,8 +1,7 @@
 import Foundation
 import XCTest
 
-/// 搜索页这几处接线是 develop 侧会话架构加的，变基时被整段覆盖丢掉过一次。
-/// `SearchView` 是 SwiftUI 视图，接线本身没法在单测里跑起来，这里按源码断言盯住。
+/// 检查 SearchView 源码中的站点来源监听、前台条件和当前会话的导航重置订阅。
 final class SearchViewSessionHooksTests: XCTestCase {
   private static let path = "MoviePilot-TV/Views/Pages/SearchView.swift"
 

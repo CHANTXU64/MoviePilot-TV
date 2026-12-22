@@ -1,0 +1,1637 @@
+import Combine
+import SwiftUI
+import UIKit
+import XCTest
+
+@testable import MoviePilot_TV
+
+private final class RemovalDefaults: UserDefaults {
+  var blocked: String?
+  var blockedWrite: String?
+  var blockIndexWrite = false
+  override func set(_ value: Any?, forKey key: String) {
+    if blockIndexWrite && key == SessionStore.indexKey { return }
+    if key != blockedWrite { super.set(value, forKey: key) }
+  }
+  override func removeObject(forKey key: String) {
+    if key != blocked { super.removeObject(forKey: key) }
+  }
+}
+
+@MainActor
+private final class AccountPickerHost<Content: View>: UIHostingController<Content> {
+  nonisolated deinit {}
+  private(set) var appeared = false
+
+  override func viewDidAppear(_ animated: Bool) {
+    super.viewDidAppear(animated)
+    appeared = true
+  }
+}
+
+@MainActor
+final class AccountSwitchingTests: XCTestCase {
+  private let server = "https://session-refresh-tests.local"
+  private let stub = SessionRefreshURLProtocol.stub
+  private let keychain = TestKeychain()
+  private let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  private lazy var shelf = TopShelfSharedStore(containerURL: root)
+  private lazy var defaults: RemovalDefaults = {
+    let suite = "AccountSwitchingTests.\(UUID())"
+    let directory = root
+    addTeardownBlock {
+      UserDefaults().removePersistentDomain(forName: suite)
+      try? FileManager.default.removeItem(at: directory)
+    }
+    keychain.canWrite = true
+    return RemovalDefaults(suiteName: suite)!
+  }()
+
+  private func launch(
+    shelfStore: (() throws -> TopShelfSharedStore?)? = nil, notifyShelfChange: @escaping () -> Void = {}
+  ) -> SessionManager {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [SessionRefreshURLProtocol.self]
+    return SessionManager(store: SessionStore(defaults: defaults, keychain: keychain),
+      sessionConfiguration: configuration, shelfStore: shelfStore ?? { [shelf] in shelf },
+      notifyShelfChange: notifyShelfChange,
+      searchSuggestionURL: root.appendingPathComponent("suggestions"), retainsAccounts: true)
+  }
+
+  private func book(_ manager: SessionManager) -> SessionAccountBook {
+    SessionAccountBook(manager: manager, avatars: AccountAvatarCache(root: root.appendingPathComponent("avatars")))
+  }
+
+  @discardableResult
+  private func login(_ manager: SessionManager, id: Int, base: String? = nil,
+    owner: String? = "a", name: String = "same", avatar: String? = nil,
+    source: SessionManager.SessionUpdate = .login) throws -> StoredAccount {
+    let token = "token-\(id)"
+    let user = Token(access_token: token, token_type: "bearer", super_user: FlexibleBool(id == 1),
+      permissions: ["discovery": true, "search": true], user_id: id, user_name: name, avatar: avatar)
+    manager.replaceSession(baseURL: base ?? server, token: token, currentUser: user, username: name,
+      password: "pw-\(id)", persist: true, verifiedPermissions: true, source: source,
+      check: AccountCheck(owner: owner.map { .owner(String(repeating: $0, count: 32)) } ?? .unavailable,
+        settings: GlobalSettings(BACKEND_VERSION: "v3.3.5")))
+    return try XCTUnwrap(manager.store.index.account(manager.recordID))
+  }
+
+  func testRoundTripReplacesClientsAndRestoresOnlySelectedCredentials() throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let a = try login(manager, id: 1)
+    let first = manager.current
+    let priorPlayback = first.sessionScope.playbackCoordinator
+    first.accountData.recordSearch("甲")
+    first.accountData.setBool(true, for: .focusEmphasis)
+    let b = try login(manager, id: 2)
+    let second = manager.current
+    XCTAssertFalse(first.isValid)
+    XCTAssertNil(accounts.switchAccount(to: b.id))
+    XCTAssertTrue(second === manager.current)
+    XCTAssertNil(accounts.switchAccount(to: a.id))
+    let third = manager.current
+    XCTAssertFalse(second.isValid)
+    XCTAssertFalse(third === first)
+    XCTAssertFalse(priorPlayback.reporterForTesting.scope.canContinue)
+    XCTAssertFalse(priorPlayback === third.sessionScope.playbackCoordinator)
+    XCTAssertNotEqual(third.session.imageNamespace, a.imageNamespace)
+    XCTAssertEqual(manager.storedPassword, "pw-1")
+    XCTAssertEqual(third.token, "token-1")
+    XCTAssertEqual(third.accountData.recentSearches, ["甲"])
+    XCTAssertTrue(manager.focusEmphasisEnabled)
+    XCTAssertTrue(manager.session.ownership.pending)
+    XCTAssertFalse(manager.session.canMaintainAccount)
+    XCTAssertEqual(accounts.accounts.map(\.id), [a.id, b.id])
+    XCTAssertEqual(accounts.activatingAccountID, a.id)
+    XCTAssertEqual(launch().recordID, a.id)
+    manager.finishAccountRestoration()
+    XCTAssertNil(accounts.switchAccount(to: b.id))
+    XCTAssertFalse(third.isValid)
+    XCTAssertEqual(manager.current.token, "token-2")
+    XCTAssertFalse(manager.current.currentUser?.canRequestSuperUserEndpoints == true)
+    XCTAssertTrue(manager.current.accountData.recentSearches.isEmpty)
+    XCTAssertFalse(manager.focusEmphasisEnabled)
+  }
+
+  func testIndexWriteFailureDoesNotPromptForPasswordOrStopCurrentAccount() throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let a = try login(manager, id: 1)
+    let b = try login(manager, id: 2)
+    let original = manager.current
+    let notifications = NotificationManager(manager: manager)
+    defaults.blockedWrite = SessionStore.indexKey
+    XCTAssertNil(accounts.switchAccount(to: a.id))
+    XCTAssertTrue(notifications.isShowing)
+    XCTAssertTrue(notifications.message.contains("切换"))
+    XCTAssertTrue(original.isValid && manager.current === original)
+    XCTAssertEqual(manager.store.index.restoreID, b.id)
+    XCTAssertEqual(accounts.account(a.id)?.credential, .keychain)
+    defaults.blockedWrite = nil
+    XCTAssertNil(accounts.switchAccount(to: a.id))
+    XCTAssertEqual(manager.recordID, a.id)
+  }
+
+  private func configureLogin(id: Int, name: String) async {
+    await stub.reset()
+    await stub.respond("/login/access-token", json:
+      #"{"access_token":"fresh","token_type":"bearer","user_id":\#(id),"user_name":"\#(name)","super_user":true}"#)
+    await stub.respond("/user/current", json: #"{"id":\#(id),"name":"\#(name)","is_superuser":true}"#)
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#)
+    await stub.respond("/system/global", json: #"{"success":true,"data":{"BACKEND_VERSION":"v3.3.5"}}"#)
+  }
+
+  func testProbeCannotReplaceOtherAccountsPlaintextLogin() async throws {
+    try await verifyMismatchedUser(renew: false)
+  }
+
+  func testRenewalCannotReplaceOtherAccountsPlaintextLogin() async throws {
+    try await verifyMismatchedUser(renew: true)
+  }
+
+  private func verifyMismatchedUser(renew: Bool) async throws {
+    await configureLogin(id: 2, name: "other")
+    let manager = launch()
+    let accounts = book(manager)
+    keychain.canWrite = false
+    let other = try login(manager, id: 2, name: "other")
+    manager.respondToPlaintextConsent(try XCTUnwrap(manager.pendingPlaintextConsent), allow: true)
+    let row = try XCTUnwrap(manager.store.index.account(other.id))
+    let consent = manager.store.consent(for: row.profileKey)
+    let raw = try XCTUnwrap(defaults.string(forKey: SessionStore.recordKey(row.id)))
+    keychain.canWrite = true
+    let original = try login(manager, id: 1, name: "original")
+    keychain.canWrite = false
+    if renew {
+      do {
+        _ = try await manager.reloginStoredSession()
+        XCTFail("自动续期不能切换账号")
+      } catch APIError.credentialsRejected {} catch is CancellationError {}
+    } else {
+      await manager.current.verifyAccount(.foreground)
+    }
+    XCTAssertNil(manager.session.token)
+    XCTAssertEqual(accounts.signInTarget?.id, original.id)
+    XCTAssertNil(manager.store.restoreAccount(original.id))
+    XCTAssertEqual(manager.store.index.account(row.id), row)
+    XCTAssertEqual(manager.store.consent(for: row.profileKey), consent)
+    XCTAssertEqual(defaults.string(forKey: SessionStore.recordKey(row.id)), raw)
+    XCTAssertEqual(launch().store.restoreAccount(row.id)?.password, "pw-2")
+  }
+
+  func testRenameFollowsProfileForRenewalAndAllowsCorrectionAtSignIn() async throws {
+    await configureLogin(id: 1, name: "renamed")
+    let manager = launch()
+    let accounts = book(manager)
+    let original = try login(manager, id: 1, name: "original")
+    await manager.current.verifyAccount(.foreground)
+    XCTAssertEqual(accounts.currentAccount?.loginName, "renamed")
+    XCTAssertEqual(manager.store.restoreAccount(original.id)?.username, "renamed")
+    _ = try await manager.reloginStoredSession()
+    let automatic = await stub.lastLoginName
+    XCTAssertEqual(automatic, "renamed")
+    manager.logout()
+    let target = try XCTUnwrap(accounts.signInTarget)
+    XCTAssertEqual(target.loginName, "renamed")
+    try await accounts.relogin(target, username: "auth+alias", password: "new")
+    let manual = await stub.lastLoginName
+    XCTAssertEqual(manual, "auth+alias")
+    await configureLogin(id: 1, name: "newDisplay")
+    await manager.current.verifyAccount(.foreground)
+    XCTAssertEqual(accounts.currentAccount?.id, original.id)
+    XCTAssertEqual(accounts.currentAccount?.username, "newDisplay")
+    XCTAssertEqual(accounts.currentAccount?.loginName, "auth+alias")
+    XCTAssertEqual(launch().storedUsername, "auth+alias")
+  }
+
+  func testFailedAddLeavesCurrentAccountAndItsSaveDecisionInPlace() async throws {
+    await configureLogin(id: 2, name: "new")
+    let manager = launch()
+    let accounts = book(manager)
+    keychain.canWrite = false
+    let original = try login(manager, id: 1)
+    let request = try XCTUnwrap(manager.pendingPlaintextConsent)
+    let client = manager.current
+    keychain.canWrite = true
+    defaults.blockedWrite = SessionStore.indexKey
+    do {
+      try await accounts.addAccount(serverURL: server, username: "new", password: "secret")
+      XCTFail("无法写入索引时应留在原账号")
+    } catch APIError.serverMessage(let message) {
+      XCTAssertTrue(message.contains("账号列表"))
+    }
+    XCTAssertTrue(manager.current === client && client.isValid)
+    XCTAssertEqual(manager.pendingPlaintextConsent, request)
+    XCTAssertEqual(accounts.currentAccountID, original.id)
+    XCTAssertEqual(accounts.accounts.map(\.id), [original.id])
+    defaults.blockedWrite = nil
+    manager.respondToPlaintextConsent(request, allow: true)
+    XCTAssertEqual(launch().session.token, "token-1")
+  }
+
+  func testFailedAddPreservesRestorableCredentialsEvenForDuplicateProfile() async throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let row = try login(manager, id: 1, name: "original")
+    let client = manager.current
+    defaults.blockedWrite = SessionStore.indexKey
+    for id in [2, 1] {
+      await configureLogin(id: id, name: "candidate")
+      do {
+        try await accounts.addAccount(serverURL: server, username: "candidate", password: "new")
+        XCTFail("索引未保存时不应切换")
+      } catch APIError.serverMessage {}
+      XCTAssertTrue(manager.current === client && client.isValid)
+      XCTAssertEqual(accounts.currentAccount?.loginID, row.loginID)
+      let restarted = launch()
+      XCTAssertEqual(restarted.session.token, "token-1")
+      XCTAssertEqual(restarted.storedUsername, "original")
+      XCTAssertEqual(restarted.storedPassword, "pw-1")
+    }
+  }
+
+  func testStandaloneSettingsRefreshPublishesBothStorageTransitions() throws {
+    let manager = launch()
+    let accounts = book(manager)
+    keychain.canWrite = false
+    let row = try login(manager, id: 1)
+    manager.respondToPlaintextConsent(try XCTUnwrap(manager.pendingPlaintextConsent), allow: true)
+    for (canWrite, version) in [(true, "v3.3.6"), (false, "v3.3.7")] {
+      keychain.canWrite = canWrite
+      try manager.acceptBaseSettings(GlobalSettings(BACKEND_VERSION: version),
+        from: manager.current, credential: manager.session.credentialID)
+      XCTAssertEqual(manager.store.savedStorage(for: row.id), canWrite ? .keychain : .userDefaults)
+      XCTAssertEqual(accounts.currentAccount?.credential, canWrite ? .keychain : .plaintext)
+      XCTAssertEqual(accounts.currentAccount?.backendVersion, manager.session.backendVersion.readable?.description)
+    }
+  }
+
+  func testUnreadableRecordKeepsCurrentClientAndOffersOnlyTargetSignIn() throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let a = try login(manager, id: 1)
+    let b = try login(manager, id: 2)
+    let active = manager.current
+    keychain.canRead = false
+    let target = try XCTUnwrap(accounts.switchAccount(to: a.id))
+    XCTAssertEqual(target.id, a.id)
+    XCTAssertTrue(target.needsSignIn)
+    XCTAssertTrue(manager.current === active && active.isValid)
+    XCTAssertEqual(manager.recordID, b.id)
+    XCTAssertEqual(manager.store.index.restoreID, b.id)
+    XCTAssertNil(accounts.signInTarget)
+    XCTAssertTrue(accounts.remove(target))
+    XCTAssertEqual(accounts.accounts.map(\.id), [b.id])
+  }
+
+  func testOnlyOneSignInPresentationAfterLogoutAndMFA() throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let a = try login(manager, id: 1)
+    accounts.logout(try XCTUnwrap(accounts.currentAccount))
+    XCTAssertEqual(accounts.signInTarget?.id, a.id)
+    XCTAssertEqual(accounts.signInTarget?.credential, .needsSignIn(.signedOut))
+    accounts.consumeSignInTarget()
+    XCTAssertNil(accounts.signInTarget)
+    XCTAssertEqual(book(launch()).signInTarget?.credential, .needsSignIn(.signedOut))
+    let b = try login(manager, id: 2)
+    manager.requireReauthentication(reason: .mfaUnsupported)
+    XCTAssertEqual(accounts.signInTarget?.id, b.id)
+    XCTAssertEqual(accounts.signInTarget?.credential, .needsSignIn(.mfaUnsupported))
+    XCTAssertNil(manager.loginDraft)
+    try login(manager, id: 2)
+    manager.logout()
+    XCTAssertNil(accounts.signInTarget)
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.account(b.id))))
+    XCTAssertNil(accounts.signInTarget)
+    XCTAssertEqual(accounts.accounts.map(\.id), [a.id])
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.account(a.id))))
+    XCTAssertTrue(accounts.accounts.isEmpty)
+    XCTAssertNil(launch().session.token)
+  }
+
+  func testUnreadableAutomaticRestoreStillPromptsForOnlyThatAccount() throws {
+    let manager = launch()
+    let a = try login(manager, id: 1)
+    let b = try login(manager, id: 2)
+    keychain.canRead = false
+    let restarted = launch()
+    let accounts = book(restarted)
+    XCTAssertEqual(accounts.signInTarget?.id, b.id)
+    XCTAssertEqual(accounts.signInTarget?.credential, .needsSignIn(.expired))
+    XCTAssertEqual(accounts.account(a.id)?.credential, .keychain)
+    keychain.canRead = true
+    XCTAssertNil(accounts.switchAccount(to: a.id))
+    XCTAssertEqual(restarted.recordID, a.id)
+  }
+
+  func testRetainedRowsHaveIndependentConsentAndUnsavedAccountDoesNotTravel() throws {
+    let manager = launch()
+    keychain.canWrite = false
+    let accounts = book(manager)
+    let a = try login(manager, id: 1)
+    let pending = try XCTUnwrap(manager.pendingPlaintextConsent)
+    let b = try login(manager, id: 2)
+    manager.respondToPlaintextConsent(pending, allow: true)
+    XCTAssertEqual(accounts.account(a.id)?.credential, .needsSignIn(.notSaved))
+    XCTAssertEqual(accounts.account(b.id)?.credential, .sessionOnly)
+    manager.respondToPlaintextConsent(try XCTUnwrap(manager.pendingPlaintextConsent), allow: true)
+    XCTAssertEqual(accounts.account(b.id)?.credential, .plaintext)
+    XCTAssertEqual(accounts.switchAccount(to: a.id)?.id, a.id)
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.account(a.id))))
+    XCTAssertEqual(launch().recordID, b.id)
+    XCTAssertEqual(manager.store.restoreAccount(b.id)?.state.token, "token-2")
+  }
+
+  func testConfirmationAllowsFirstOwnerButRejectsReplacedLoginOrRemovedRow() throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let a = try login(manager, id: 1, owner: nil)
+    let pending = try XCTUnwrap(accounts.account(a.id))
+    try login(manager, id: 1, source: .probe)
+    XCTAssertTrue(accounts.remove(pending))
+    let replacement = try login(manager, id: 1)
+    XCTAssertNotEqual(replacement.id, a.id)
+    XCTAssertFalse(accounts.remove(pending))
+    let confirmed = try XCTUnwrap(accounts.currentAccount)
+    let renamed = try login(manager, id: 1, owner: "b", name: "renamed")
+    XCTAssertEqual(renamed.id, replacement.id)
+    XCTAssertFalse(accounts.remove(confirmed))
+    accounts.logout(confirmed)
+    XCTAssertEqual(manager.recordID, renamed.id)
+    try login(manager, id: 1, base: server + "/other")
+    try login(manager, id: 1, base: "https://another.local")
+    XCTAssertEqual(accounts.accounts.count, 3)
+    XCTAssertEqual(accounts.accounts.first?.username, "renamed")
+  }
+
+  private func link(_ account: StoredAccount, key: String?) throws -> URL {
+    try TopShelfDeepLink.url(for: TopShelfRoutePayload(
+      sessionID: account.imageNamespace, entryOrigin: .recommend, accountKey: key, source: "themoviedb",
+      mediaID: nil, mediaIDPrefix: nil, tmdbID: 42, doubanID: nil, bangumiID: nil,
+      anilistID: nil, imdbID: nil, tvdbID: nil, title: "电影", type: "电影", year: "2026",
+      season: nil, posterPath: nil, collectionID: nil, overview: nil, voteAverage: nil))
+  }
+
+  private func seedPicker() throws -> (StoredAccount, StoredAccount) {
+    let manager = launch()
+    let a = try login(manager, id: 1)
+    let b = try login(manager, id: 2)
+    book(manager).selectsAccountAtLaunch = true
+    try shelf.saveState(TopShelfSharedState(schemaVersion: TopShelfSharedState.currentSchemaVersion,
+      activeSessionID: b.imageNamespace, selection: TopShelfSelection(shelfID: "plugin/test", title: "榜单"),
+      snapshot: nil))
+    return (a, b)
+  }
+
+  func testLaunchWaitHasNoClientWorkAndOnlyTheRestorableRowCanOpenACard() async throws {
+    await stub.reset()
+    let (a, b) = try seedPicker()
+    let manager = launch()
+    let accounts = book(manager)
+    let content = ContentViewModel(manager: manager)
+    let router = TopShelfNavigationRouter(store: shelf)
+    let top = TopShelfManager(manager: manager, store: shelf)
+    top.start()
+    await content.prepareStartupIfNeeded()
+    XCTAssertTrue(accounts.awaitsLaunchSelection)
+    XCTAssertNil(manager.session.token)
+    let paths = await stub.requestPaths()
+    XCTAssertTrue(paths.isEmpty)
+    for key in [a.cleanupIdentity?.shelfKey, nil] {
+      XCTAssertEqual(content.handleTopShelfURL(try link(b, key: key), router: router), .interrupted)
+      XCTAssertNil(content.topShelfRoute)
+      XCTAssertNil(content.staleTopShelfSignal)
+      XCTAssertNil(manager.recordID)
+      XCTAssertEqual(try shelf.loadState()?.activeSessionID, b.imageNamespace)
+    }
+    let valid = try link(b, key: b.cleanupIdentity?.shelfKey)
+    XCTAssertEqual(content.handleTopShelfURL(valid, router: router), .accepted)
+    XCTAssertEqual(manager.recordID, b.id)
+    XCTAssertEqual(manager.session.imageNamespace, b.imageNamespace)
+    XCTAssertFalse(accounts.awaitsLaunchSelection)
+    XCTAssertTrue(content.isPreparingStartupSession)
+    XCTAssertNil(router.pendingRoute)
+    XCTAssertNotNil(content.topShelfRoute)
+    content.cancelTopShelfOpening()
+  }
+
+  func testChoosingLastAccountOfflineKeepsSnapshotButRejectsLateLink() async throws {
+    await stub.reset()
+    for path in ["/user/current", "/system/global", "/widget/context"] {
+      await stub.respond(path, status: -1)
+    }
+    let (_, last) = try seedPicker()
+    let manager = launch()
+    let accounts = book(manager)
+    let content = ContentViewModel(manager: manager)
+    let top = TopShelfManager(manager: manager, store: shelf)
+    let selection = try XCTUnwrap(top.selection)
+    let key = try XCTUnwrap(last.cleanupIdentity?.shelfKey)
+    let link = try link(last, key: key)
+    let configuration = TopShelfRefreshConfiguration(
+      sessionID: last.imageNamespace, accountKey: key, baseURL: server,
+      useImageCache: false, bangumiProxyEnabled: false, bangumiImageDomain: nil)
+    let snapshot = TopShelfSnapshot(
+      sessionID: last.imageNamespace, selection: selection, generatedAt: Date(),
+      items: [TopShelfSnapshotItem(identifier: "themoviedb:42", title: "离线快照",
+        imageRelativePath: "images/old.jpg", displayURL: link)], refreshConfiguration: configuration)
+    try shelf.saveState(TopShelfSharedState(schemaVersion: TopShelfSharedState.currentSchemaVersion,
+      activeSessionID: last.imageNamespace, selection: selection, snapshot: snapshot,
+      refreshConfiguration: configuration))
+    await content.prepareStartupIfNeeded()
+    XCTAssertTrue(accounts.awaitsLaunchSelection)
+    XCTAssertNil(accounts.switchAccount(to: last.id))
+    XCTAssertEqual(manager.session.imageNamespace, last.imageNamespace)
+    XCTAssertEqual(try shelf.loadState()?.snapshot, snapshot)
+    XCTAssertEqual(content.handleTopShelfURL(link, router: TopShelfNavigationRouter(store: shelf)), .interrupted)
+    XCTAssertNil(content.topShelfRoute)
+    top.start()
+    XCTAssertNil(try shelf.loadState()?.refreshConfiguration)
+    await content.prepareStartupIfNeeded()
+    XCTAssertTrue(content.canPresentContent)
+    XCTAssertTrue(manager.session.ownership.pending)
+    XCTAssertEqual(try shelf.loadState()?.snapshot, snapshot)
+    XCTAssertNil(try shelf.loadState()?.refreshConfiguration)
+  }
+
+  func testFirstInteractionRejectsLateLinkAndChoosingOtherAccountWithdrawsOldShelf() throws {
+    let (a, b) = try seedPicker()
+    let manager = launch()
+    let accounts = book(manager)
+    let content = ContentViewModel(manager: manager)
+    let valid = try link(b, key: b.cleanupIdentity?.shelfKey)
+    let router = TopShelfNavigationRouter(store: shelf)
+    accounts.beganChoosingAccount()
+    XCTAssertEqual(content.handleTopShelfURL(valid, router: router), .interrupted)
+    XCTAssertTrue(manager.awaitsLaunchSelection)
+    XCTAssertNil(accounts.switchAccount(to: a.id))
+    XCTAssertEqual(manager.recordID, a.id)
+    XCTAssertNotEqual(manager.session.imageNamespace, a.imageNamespace)
+    XCTAssertNil(try shelf.loadState()?.activeSessionID)
+    XCTAssertTrue(content.isPreparingStartupSession)
+    XCTAssertEqual(content.handleTopShelfURL(valid, router: router), .interrupted)
+    XCTAssertNil(content.topShelfRoute)
+  }
+
+  func testMissingOwnerOrUnreadableRestorableAccountNeverStartsFromCard() throws {
+    let (_, b) = try seedPicker()
+    let manager = launch()
+    keychain.canRead = false
+    XCTAssertFalse(manager.openLaunchAccount(for: b.cleanupIdentity?.shelfKey))
+    XCTAssertTrue(manager.awaitsLaunchSelection)
+    XCTAssertEqual(try shelf.loadState()?.activeSessionID, b.imageNamespace)
+    keychain.canRead = true
+    let c = try login(manager, id: 3, owner: nil)
+    let waiting = launch()
+    XCTAssertNil(c.cleanupIdentity)
+    XCTAssertFalse(waiting.openLaunchAccount(for: b.cleanupIdentity?.shelfKey))
+    XCTAssertTrue(waiting.awaitsLaunchSelection)
+    XCTAssertNil(waiting.session.token)
+  }
+
+  func testRemoveLastUsedRowWhileWaitingClearsFocusButDoesNotEnterRemainingAccount() throws {
+    let (a, b) = try seedPicker()
+    let key = AccountPreferenceID.focusEmphasis.storageKey(profileKey: b.profileKey)
+    defaults.set(true, forKey: key)
+    let manager = launch()
+    let content = ContentViewModel(manager: manager)
+    let accounts = book(manager)
+    var updates = 0
+    let observation = content.objectWillChange.sink { updates += 1 }
+    defer { observation.cancel() }
+    XCTAssertTrue(content.focusEmphasisEnabled)
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.account(b.id))))
+    XCTAssertGreaterThan(updates, 0)
+    XCTAssertFalse(content.focusEmphasisEnabled)
+    XCTAssertNil(manager.recordID)
+    XCTAssertNil(accounts.signInTarget)
+    XCTAssertNil(try shelf.loadState()?.activeSessionID)
+    XCTAssertEqual(accounts.accounts.map(\.id), [a.id])
+    let restarted = launch()
+    let remaining = book(restarted)
+    XCTAssertFalse(restarted.awaitsLaunchSelection)
+    XCTAssertNil(remaining.signInTarget)
+    XCTAssertNil(restarted.session.token)
+    XCTAssertEqual(remaining.account(a.id)?.credential, .keychain)
+    XCTAssertNil(remaining.switchAccount(to: a.id))
+    XCTAssertEqual(restarted.session.token, "token-1")
+  }
+
+  func testCardWithOnlyHistoricalOwnerDoesNotInvalidateReadableLogin() throws {
+    let (a, _) = try seedPicker()
+    let manager = launch()
+    let latest = try login(manager, id: 1, owner: nil)
+    XCTAssertEqual(latest.cleanupIdentity, a.cleanupIdentity)
+    let restarted = launch()
+    let accounts = book(restarted)
+    let content = ContentViewModel(manager: restarted)
+    let url = try link(a, key: a.cleanupIdentity?.shelfKey)
+    XCTAssertEqual(content.handleTopShelfURL(url, router: TopShelfNavigationRouter(store: shelf)), .interrupted)
+    XCTAssertTrue(accounts.awaitsLaunchSelection)
+    XCTAssertNil(restarted.session.token)
+    XCTAssertNil(content.topShelfRoute)
+    XCTAssertEqual(accounts.account(a.id)?.credential, .keychain)
+    XCTAssertNil(accounts.switchAccount(to: a.id))
+    XCTAssertEqual(restarted.session.token, "token-1")
+    XCTAssertNil(restarted.session.account)
+  }
+
+  func testRemovalMustRevokePlaintextBeforeForgettingAnAccount() throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let notifications = NotificationManager(manager: manager)
+    keychain.canWrite = false
+    let a = try login(manager, id: 1)
+    manager.respondToPlaintextConsent(try XCTUnwrap(manager.pendingPlaintextConsent), allow: true)
+    let b = try login(manager, id: 2)
+    manager.respondToPlaintextConsent(try XCTUnwrap(manager.pendingPlaintextConsent), allow: true)
+    let target = try XCTUnwrap(accounts.account(a.id))
+    defaults.blocked = SessionStore.consentPrefix + a.profileKey
+    XCTAssertFalse(accounts.remove(target))
+    XCTAssertTrue(notifications.isShowing)
+    XCTAssertTrue(notifications.message.contains("重试"))
+    XCTAssertEqual(accounts.account(a.id)?.credential, .plaintext)
+    XCTAssertEqual(manager.recordID, b.id)
+    defaults.blocked = nil
+    XCTAssertTrue(accounts.remove(target))
+    let restarted = launch()
+    XCTAssertEqual(restarted.recordID, b.id)
+    XCTAssertEqual(restarted.storageLocation, .userDefaults)
+    let added = try login(restarted, id: 1)
+    XCTAssertNotEqual(a.id, added.id)
+    XCTAssertNotNil(restarted.pendingPlaintextConsent)
+    XCTAssertTrue(defaults.object(forKey: SessionStore.recordKey(added.id)) == nil)
+    XCTAssertEqual(restarted.store.restoreAccount(b.id)?.state.token, "token-2")
+  }
+
+  func testSignOutCanRetryWhenMarkerIndexAndKeychainDeleteAllFail() throws {
+    try checkSignOutRetry(plaintext: false)
+  }
+
+  func testPlaintextSignOutCannotRelyOnDeletionOfAnEmptyKeychainSlot() throws {
+    try checkSignOutRetry(plaintext: true)
+  }
+
+  private func checkSignOutRetry(plaintext: Bool) throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let notifications = NotificationManager(manager: manager)
+    keychain.canWrite = !plaintext
+    let row = try login(manager, id: 1)
+    if plaintext {
+      manager.respondToPlaintextConsent(try XCTUnwrap(manager.pendingPlaintextConsent), allow: true)
+    }
+    let client = manager.current
+    client.accountData.recordSearch("保留到退出成功")
+    let target = try XCTUnwrap(accounts.currentAccount)
+    XCTAssertEqual(target.credential, plaintext ? .plaintext : .keychain)
+    defaults.blockedWrite = SessionStore.markerKey(row.id)
+    defaults.blockIndexWrite = true
+    defaults.blocked = plaintext ? SessionStore.recordKey(row.id) : nil
+    keychain.canDelete = plaintext
+    accounts.logout(target)
+    XCTAssertTrue(notifications.isShowing)
+    XCTAssertEqual(notifications.message, "退出登录未完成，请重试。")
+    XCTAssertTrue(client.isValid && manager.current === client)
+    XCTAssertEqual(accounts.currentAccount?.credential, target.credential)
+    XCTAssertEqual(client.accountData.recentSearches, ["保留到退出成功"])
+    XCTAssertEqual(manager.store.restoreAccount(row.id)?.state.token, "token-1")
+
+    // 只有原存储的删除恢复，标记和索引仍不可写。
+    defaults.blocked = nil
+    keychain.canDelete = true
+    accounts.logout(target)
+    XCTAssertNil(manager.session.token)
+    XCTAssertFalse(client.isValid)
+    XCTAssertFalse(notifications.isShowing)
+    XCTAssertTrue(try XCTUnwrap(accounts.account(row.id)).needsSignIn)
+    let restarted = launch()
+    XCTAssertNil(restarted.session.token)
+    XCTAssertNil(restarted.store.restoreAccount(row.id))
+  }
+
+  func testRejectedSessionCannotStayActiveOrBeReselectedAfterFailedInvalidation() throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let notifications = NotificationManager(manager: manager)
+    let row = try login(manager, id: 1)
+    let client = manager.current
+    defaults.blockedWrite = SessionStore.markerKey(row.id)
+    defaults.blockIndexWrite = true
+    keychain.canDelete = false
+    manager.requireReauthentication(reason: .credentialsRejected)
+    XCTAssertNil(manager.session.token)
+    XCTAssertFalse(client.isValid)
+    XCTAssertTrue(notifications.isShowing)
+    XCTAssertTrue(notifications.message.contains("未能清除"))
+    XCTAssertEqual(accounts.switchAccount(to: row.id)?.credential, .needsSignIn(.expired))
+    XCTAssertFalse(manager.activateAccount(row.id))
+
+    XCTAssertFalse(accounts.remove(try XCTUnwrap(accounts.account(row.id))))
+    XCTAssertEqual(accounts.switchAccount(to: row.id)?.credential, .needsSignIn(.expired))
+    XCTAssertFalse(manager.activateAccount(row.id))
+    XCTAssertNil(manager.session.token)
+
+    defaults.blockIndexWrite = false
+    defaults.blockedWrite = nil
+    keychain.canDelete = true
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.account(row.id))))
+    XCTAssertNil(accounts.account(row.id))
+    XCTAssertNil(launch().session.token)
+  }
+
+  func testSignOutRejectsOldKeychainRecordEvenWhenBothInvalidationWritesFail() throws {
+    let manager = launch()
+    let other = try login(manager, id: 2)
+    let row = try login(manager, id: 1)
+    defaults.blockedWrite = SessionStore.markerKey(row.id)
+    keychain.canDelete = false
+    manager.logout()
+    let restarted = launch()
+    let accounts = book(restarted)
+    XCTAssertEqual(restarted.store.index.account(row.id)?.reason, .signedOut)
+    XCTAssertEqual(restarted.store.marker(for: row.id)?.storage, .keychain)
+    XCTAssertNotNil(keychain.items[SessionStore.recordKey(row.id)])
+    XCTAssertNil(restarted.store.savedStorage(for: row.id))
+    XCTAssertNil(restarted.store.restoreAccount(row.id))
+    XCTAssertEqual(accounts.switchAccount(to: row.id)?.credential, .needsSignIn(.signedOut))
+    XCTAssertNil(restarted.current.token)
+    XCTAssertNil(accounts.switchAccount(to: other.id))
+    XCTAssertEqual(restarted.current.token, "token-2")
+  }
+
+  func testPreferenceDeleteFailureKeepsRowForRetryBeforeReadding() throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let notifications = NotificationManager(manager: manager)
+    let row = try login(manager, id: 1)
+    let key = AccountPreferenceID.focusEmphasis.storageKey(profileKey: row.profileKey)
+    manager.current.accountData.setBool(true, for: .focusEmphasis)
+    defaults.blocked = key
+    XCTAssertFalse(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
+    XCTAssertTrue(notifications.isShowing)
+    XCTAssertTrue(defaults.bool(forKey: key))
+    XCTAssertNil(manager.session.token)
+    let restarted = launch()
+    let rows = book(restarted)
+    let target = try XCTUnwrap(rows.account(row.id))
+    XCTAssertEqual(target.credential, .needsSignIn(.signedOut))
+    defaults.blocked = nil
+    XCTAssertTrue(rows.remove(target))
+    XCTAssertNil(defaults.object(forKey: key))
+    let replacement = try login(restarted, id: 1)
+    XCTAssertNotEqual(row.id, replacement.id)
+    XCTAssertFalse(restarted.focusEmphasisEnabled)
+  }
+
+  func testLegacyMemoryDeleteFailureCannotFinishAccountRemovalOrResurrectChoices() throws {
+    let initial = launch()
+    let row = try login(initial, id: 1)
+    let key = AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: row.profileKey)
+    let old = Data(#"[{"file":{"server":"Emby","itemID":"1"},"sourceID":"old"}]"#.utf8)
+    defaults.set(old, forKey: key)
+    defaults.blocked = key
+    let manager = launch()
+    let accounts = book(manager)
+    let file = ServerFileRef(server: "Emby", itemID: "1")
+    XCTAssertEqual(PlaybackVersionStore(accountData: manager.current.accountData).preference(for: file), .remembered("old"))
+    XCTAssertFalse(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
+    XCTAssertEqual(defaults.data(forKey: key), old)
+    defaults.blocked = nil
+    let retry = launch()
+    let rows = book(retry)
+    XCTAssertNil(defaults.data(forKey: key))
+    XCTAssertTrue(rows.remove(try XCTUnwrap(rows.account(row.id))))
+    try login(retry, id: 1)
+    XCTAssertEqual(PlaybackVersionStore(accountData: retry.current.accountData).preference(for: file), .automatic)
+  }
+
+  func testLossDateWriteFailureLeavesEvidenceForNextLaunch() throws {
+    let manager = launch()
+    let row = try login(manager, id: 1)
+    let tracks = TrackMemoryStore(accountData: manager.current.accountData)
+    tracks.remember(.subtitle(nil), for: .server(name: "Emby", type: "movie", id: "1"))
+    try FileManager.default.removeItem(at: manager.accountData.playbackMemory.directory)
+    let key = AccountPreferenceID.trackMemory.storageKey(profileKey: row.profileKey)
+    defaults.blockedWrite = "missing." + key
+    let settings = SystemViewModel(apiService: manager.current)
+    settings.reloadPlaybackSettings()
+    XCTAssertNil(defaults.object(forKey: "missing." + key))
+    XCTAssertTrue(defaults.bool(forKey: "saved." + key))
+    defaults.blockedWrite = nil
+    let restarted = launch()
+    let next = SystemViewModel(apiService: restarted.current)
+    next.reloadPlaybackSettings()
+    XCTAssertTrue(try XCTUnwrap(next.playbackMemoryStatusLine).contains("发现选轨记忆丢失"))
+    XCTAssertFalse(defaults.bool(forKey: "saved." + key))
+  }
+
+  func testBlockedMemoryMarkerDeleteReportsFailureAndRetriesFromPlaybackSettings() throws {
+    let manager = launch()
+    let row = try login(manager, id: 1)
+    let settings = SystemViewModel(apiService: manager.current)
+    let tracks = TrackMemoryStore(accountData: manager.current.accountData)
+    let key = TrackMemoryStore.Key.server(name: "Emby", type: "movie", id: "1")
+    tracks.remember(.subtitle(nil), for: key)
+    defaults.blocked = "saved." + AccountPreferenceID.trackMemory.storageKey(profileKey: row.profileKey)
+    let snapshot = manager.current.sessionSnapshot()
+    settings.clearPlaybackMemory(.tracks, for: snapshot)
+    XCTAssertEqual(settings.playbackMemoryStatusLine, "清除选轨记忆未完成，请重试")
+    XCTAssertEqual(tracks.memory(for: key).subtitle, .off)
+    defaults.blocked = nil
+    settings.clearPlaybackMemory(.tracks, for: snapshot)
+    XCTAssertNil(settings.playbackMemoryStatusLine)
+    XCTAssertEqual(tracks.memory(for: key), TrackMemory())
+  }
+
+  func testFailedMemoryFileDeletionPreservesLossHistoryAndReportsFailure() throws {
+    let manager = launch()
+    let row = try login(manager, id: 1)
+    let settings = SystemViewModel(apiService: manager.current)
+    let versions = PlaybackVersionStore(accountData: manager.current.accountData)
+    let file = ServerFileRef(server: "Emby", itemID: "1")
+    let url = manager.accountData.playbackMemory.file(.playbackVersionMemory, profile: row.profileKey)
+    versions.remember("old", for: file)
+    try FileManager.default.removeItem(at: url)
+    versions.remember("new", for: file)
+    let date = try XCTUnwrap(manager.current.accountData.playbackMemoryLossDates()[.playbackVersionMemory])
+    let folder = url.deletingLastPathComponent().path
+    let snapshot = manager.current.sessionSnapshot()
+    do {
+      try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder)
+      defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder) }
+      settings.clearPlaybackMemory(.versions, for: snapshot)
+      XCTAssertEqual(settings.playbackMemoryStatusLine, "清除选版记忆未完成，请重试")
+      XCTAssertEqual(versions.preference(for: file), .remembered("new"))
+      XCTAssertEqual(manager.current.accountData.playbackMemoryLossDates()[.playbackVersionMemory], date)
+    }
+    settings.clearPlaybackMemory(.versions, for: snapshot)
+    XCTAssertNil(settings.playbackMemoryStatusLine)
+    XCTAssertEqual(versions.preference(for: file), .automatic)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+  }
+
+  func testEvictingLastChoiceDoesNotFlagCacheLossOrEraseEarlierLossDate() throws {
+    let manager = launch()
+    let row = try login(manager, id: 1)
+    let settings = SystemViewModel(apiService: manager.current)
+    let tracks = TrackMemoryStore(accountData: manager.current.accountData)
+    let versions = PlaybackVersionStore(accountData: manager.current.accountData)
+    let key = TrackMemoryStore.Key.server(name: "Emby", type: "movie", id: "1")
+    let file = ServerFileRef(server: "Emby", itemID: "1")
+    let files = manager.accountData.playbackMemory
+    tracks.remember(.audio(PlayerTrack(id: 1, language: "en", codec: "aac")), for: key)
+    versions.remember("gone", for: file)
+    XCTAssertTrue(tracks.forgetAudio(for: key))
+    XCTAssertTrue(versions.forget("gone", for: file))
+    for kind in PlaybackMemoryFiles.kinds {
+      XCTAssertFalse(FileManager.default.fileExists(atPath: files.file(kind, profile: row.profileKey).path))
+    }
+    try FileManager.default.removeItem(at: files.directory)
+    settings.reloadPlaybackSettings()
+    XCTAssertNil(settings.playbackMemoryStatusLine)
+
+    versions.remember("first", for: file)
+    try FileManager.default.removeItem(at: files.directory)
+    settings.reloadPlaybackSettings()
+    let notice = try XCTUnwrap(settings.playbackMemoryStatusLine)
+    versions.remember("second", for: file)
+    XCTAssertTrue(versions.forget("second", for: file))
+    settings.reloadPlaybackSettings()
+    XCTAssertEqual(settings.playbackMemoryStatusLine, notice)
+  }
+
+  func testPlaybackSettingsKeepLossDateThroughNewChoicesAndClearOnlyAffectedHistory() throws {
+    let manager = launch()
+    let row = try login(manager, id: 1)
+    let settings = SystemViewModel(apiService: manager.current)
+    settings.reloadPlaybackSettings()
+    XCTAssertNil(settings.playbackMemoryStatusLine)
+    let tracks = TrackMemoryStore(accountData: manager.current.accountData)
+    let versions = PlaybackVersionStore(accountData: manager.current.accountData)
+    let key = TrackMemoryStore.Key.server(name: "Emby", type: "movie", id: "1")
+    let file = ServerFileRef(server: "Emby", itemID: "1")
+    tracks.remember(.subtitle(nil), for: key)
+    versions.remember("original", for: file)
+    settings.reloadPlaybackSettings()
+    XCTAssertNil(settings.playbackMemoryStatusLine)
+    let files = manager.accountData.playbackMemory
+    try FileManager.default.removeItem(at: files.file(.playbackVersionMemory, profile: row.profileKey))
+    versions.remember("new", for: file)
+    let date = try XCTUnwrap(manager.current.accountData.playbackMemoryLossDates()[.playbackVersionMemory])
+    let restarted = launch()
+    let restored = SystemViewModel(apiService: restarted.current)
+    restored.reloadPlaybackSettings()
+    XCTAssertTrue(try XCTUnwrap(restored.playbackMemoryStatusLine).contains("发现选版记忆丢失"))
+    XCTAssertEqual(restarted.current.accountData.playbackMemoryLossDates()[.playbackVersionMemory], date)
+    try FileManager.default.removeItem(at: files.directory)
+    restored.reloadPlaybackSettings()
+    XCTAssertTrue(try XCTUnwrap(restored.playbackMemoryStatusLine).contains("发现选轨和选版记忆丢失"))
+    let snapshot = restarted.current.sessionSnapshot()
+    restored.clearPlaybackMemory(.versions, for: snapshot)
+    XCTAssertTrue(try XCTUnwrap(restored.playbackMemoryStatusLine).contains("发现选轨记忆丢失"))
+    restored.clearPlaybackMemory(.tracks, for: snapshot)
+    XCTAssertNil(restored.playbackMemoryStatusLine)
+    PlaybackVersionStore(accountData: restarted.current.accountData).remember("ok", for: file)
+    restored.clearPlaybackMemory(.versions, for: snapshot)
+    restored.reloadPlaybackSettings()
+    XCTAssertNil(restored.playbackMemoryStatusLine)
+  }
+
+  func testMissingMemoryNoticeIsScopedToTheAccountAndClearedOnRemoval() throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let first = try login(manager, id: 1)
+    let file = ServerFileRef(server: "Emby", itemID: "1")
+    PlaybackVersionStore(accountData: manager.current.accountData).remember("a", for: file)
+    try FileManager.default.removeItem(at: manager.accountData.playbackMemory.directory)
+    let firstSettings = SystemViewModel(apiService: manager.current)
+    firstSettings.reloadPlaybackSettings()
+    XCTAssertNotNil(firstSettings.playbackMemoryStatusLine)
+    try login(manager, id: 2)
+    XCTAssertNil(firstSettings.playbackMemoryStatusLine)
+    let secondSettings = SystemViewModel(apiService: manager.current)
+    secondSettings.reloadPlaybackSettings()
+    XCTAssertNil(secondSettings.playbackMemoryStatusLine)
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.account(first.id))))
+    try login(manager, id: 1)
+    let newSettings = SystemViewModel(apiService: manager.current)
+    newSettings.reloadPlaybackSettings()
+    XCTAssertNil(newSettings.playbackMemoryStatusLine)
+  }
+
+  func testPlaybackMemoryFilesStayIsolatedAcrossSwitchClearAndRemoval() throws {
+    let manager = launch()
+    let key = TrackMemoryStore.Key.server(name: "Emby", type: "movie", id: "1")
+    let file = ServerFileRef(server: "Emby", itemID: "1")
+    let audio = PlayerTrack(id: 1, language: "en", codec: "aac")
+    let first = try login(manager, id: 1)
+    TrackMemoryStore(accountData: manager.current.accountData).remember(.audio(audio), for: key)
+    PlaybackVersionStore(accountData: manager.current.accountData).remember("a", for: file)
+    let second = try login(manager, id: 2)
+    XCTAssertEqual(TrackMemoryStore(accountData: manager.current.accountData).memory(for: key), TrackMemory())
+    let versions = PlaybackVersionStore(accountData: manager.current.accountData)
+    XCTAssertEqual(versions.preference(for: file), .automatic)
+    versions.remember("b", for: file)
+    let restarted = launch()
+    let accounts = book(restarted)
+    XCTAssertNil(accounts.switchAccount(to: first.id))
+    restarted.finishAccountRestoration()
+    let tracks = TrackMemoryStore(accountData: restarted.current.accountData)
+    XCTAssertEqual(tracks.memory(for: key).audio, TrackFeatures(audio))
+    tracks.clear()
+    XCTAssertEqual(tracks.memory(for: key), TrackMemory())
+    XCTAssertEqual(PlaybackVersionStore(accountData: restarted.current.accountData).preference(for: file), .remembered("a"))
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
+    XCTAssertNil(accounts.switchAccount(to: second.id))
+    restarted.finishAccountRestoration()
+    XCTAssertEqual(PlaybackVersionStore(accountData: restarted.current.accountData).preference(for: file), .remembered("b"))
+    try login(restarted, id: 1)
+    XCTAssertEqual(PlaybackVersionStore(accountData: restarted.current.accountData).preference(for: file), .automatic)
+  }
+
+  func testTrialIntentWriteFailureKeepsRemovalRetriable() throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let notifications = NotificationManager(manager: manager)
+    let a = try login(manager, id: 1)
+    let flag = try XCTUnwrap(a.cleanupIdentity).trialKey + ".filterGroupSeen"
+    defaults.set(true, forKey: flag)
+    defaults.blockedWrite = "episodeTrial.pendingDeletions.v1"
+    XCTAssertFalse(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
+    XCTAssertTrue(notifications.isShowing)
+    XCTAssertNil(manager.session.token)
+    let restarted = launch()
+    let rows = book(restarted)
+    let target = try XCTUnwrap(rows.account(a.id))
+    XCTAssertTrue(defaults.bool(forKey: flag))
+    defaults.blockedWrite = nil
+    XCTAssertTrue(rows.remove(target))
+    let next = try login(restarted, id: 1)
+    XCTAssertNotEqual(a.id, next.id)
+    XCTAssertFalse(defaults.bool(forKey: flag))
+  }
+
+  func testStaleTrialDeletionCannotEraseNewRecordsAfterRestart() throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let a = try login(manager, id: 1)
+    let identity = try XCTUnwrap(a.cleanupIdentity)
+    let flag = identity.trialKey + ".filterGroupSeen"
+    defaults.set(true, forKey: flag)
+    defaults.blocked = "episodeTrial.pendingDeletions.v1"
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
+    try login(manager, id: 1)
+    let scope = manager.current.accountData
+    XCTAssertFalse(defaults.bool(forKey: flag))
+    XCTAssertNil(scope.openTrialPartition())
+    XCTAssertFalse(scope.setTrialFlag(true, for: .filterGroupSeen, account: identity))
+    defaults.blocked = nil
+    try login(manager, id: 1, source: .probe)
+    XCTAssertNotNil(scope.openTrialPartition())
+    XCTAssertTrue(scope.setTrialFlag(true, for: .filterGroupSeen, account: identity))
+    let restarted = launch()
+    XCTAssertTrue(restarted.current.accountData.readTrialFlag(.filterGroupSeen, for: identity))
+  }
+
+  func testUnavailableShelfCanBeReopenedToRetryRemovalWithoutRestart() throws {
+    let (_, row) = try seedPicker()
+    let namespace = row.imageNamespace
+    defer { TopShelfCredentials.delete(namespace) }
+    XCTAssertTrue(TopShelfCredentials.save("temporary", sessionID: namespace))
+    var accessible = false
+    let manager = launch(shelfStore: { [shelf] in
+      guard accessible else { throw CocoaError(.fileReadUnknown) }
+      return shelf
+    })
+    let accounts = book(manager)
+    let target = try XCTUnwrap(accounts.account(row.id))
+    XCTAssertTrue(accounts.awaitsLaunchSelection)
+    XCTAssertFalse(accounts.remove(target))
+    XCTAssertNotNil(manager.store.restoreAccount(row.id))
+    XCTAssertNotNil(accounts.account(row.id))
+    XCTAssertEqual(try shelf.loadState()?.activeSessionID, namespace)
+    XCTAssertNotNil(TopShelfCredentials.read(namespace))
+    accessible = true
+    XCTAssertTrue(accounts.remove(target))
+    XCTAssertNil(accounts.account(row.id))
+    XCTAssertNil(TopShelfCredentials.read(namespace))
+    XCTAssertEqual(try shelf.loadState(), .disabled(selection: nil))
+  }
+
+  func testRemovalNotifiesWhenOldShelfWasMovedButWritingDisabledStateFailed() throws {
+    let (_, row) = try seedPicker()
+    let broken = TopShelfSharedStore(containerURL: root, writeData: { _, _ in throw CocoaError(.fileWriteUnknown) })
+    var refreshes = 0
+    let manager = launch(shelfStore: { broken }, notifyShelfChange: { refreshes += 1 })
+    let accounts = book(manager)
+    let target = try XCTUnwrap(accounts.account(row.id))
+    XCTAssertFalse(accounts.remove(target))
+    XCTAssertNil(try shelf.loadState())
+    XCTAssertEqual(refreshes, 1)
+    XCTAssertNotNil(accounts.account(row.id))
+    XCTAssertTrue(accounts.remove(target))
+    XCTAssertNil(accounts.account(row.id))
+    XCTAssertEqual(refreshes, 1)
+  }
+
+  func testUnavailablePublicationLockKeepsAccountRemovableAfterRestart() throws {
+    let (_, removed) = try seedPicker()
+    let namespace = removed.imageNamespace
+    defer { TopShelfCredentials.delete(namespace) }
+    let configuration = TopShelfRefreshConfiguration(
+      sessionID: namespace, accountKey: removed.cleanupIdentity?.shelfKey, baseURL: server,
+      useImageCache: false, bangumiProxyEnabled: false, bangumiImageDomain: nil)
+    try shelf.saveState(TopShelfSharedState(schemaVersion: TopShelfSharedState.currentSchemaVersion,
+      activeSessionID: namespace, selection: TopShelfSelection(shelfID: "plugin/test", title: "榜单"),
+      snapshot: nil, refreshConfiguration: configuration))
+    XCTAssertTrue(TopShelfCredentials.save("temporary", sessionID: namespace))
+    let lock = shelf.stateFileURL.deletingLastPathComponent().appendingPathComponent("publication.lock")
+    try FileManager.default.removeItem(at: lock)
+    try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: false)
+    let manager = launch()
+    let accounts = book(manager)
+    let notifications = NotificationManager(manager: manager)
+    XCTAssertTrue(accounts.awaitsLaunchSelection)
+    XCTAssertFalse(accounts.remove(try XCTUnwrap(accounts.account(removed.id))))
+    XCTAssertTrue(notifications.isShowing)
+    XCTAssertNotNil(accounts.account(removed.id))
+    XCTAssertNotNil(manager.store.restoreAccount(removed.id))
+    try FileManager.default.removeItem(at: lock)
+    let restarted = launch()
+    let rows = book(restarted)
+    XCTAssertTrue(rows.remove(try XCTUnwrap(rows.account(removed.id))))
+    XCTAssertNil(rows.account(removed.id))
+    XCTAssertNil(TopShelfCredentials.read(namespace))
+    XCTAssertNil(try shelf.loadState()?.refreshConfiguration)
+    XCTAssertNil(try shelf.loadState()?.activeSessionID)
+  }
+
+  func testShelfDoesNotShareTokenUntilCleanupNamespaceIsPersisted() async throws {
+    let manager = launch()
+    let row = try login(manager, id: 1)
+    try login(manager, id: 1)
+    let next = manager.session.imageNamespace
+    XCTAssertNotEqual(next, row.imageNamespace)
+    var shared: [String] = []
+    let publisher = TopShelfManager(manager: manager, store: shelf,
+      fetchSources: { [] }, fetchRecommendations: { _ in [] },
+      storeToken: { _, id in shared.append(id); return true }, notifyChange: {})
+    defaults.blockedWrite = SessionStore.indexKey
+    await publisher.refreshNow()
+    XCTAssertTrue(shared.isEmpty)
+    XCTAssertNil(try shelf.loadState()?.refreshConfiguration)
+    XCTAssertEqual(manager.store.index.account(row.id)?.imageNamespace, row.imageNamespace)
+    defaults.blockedWrite = nil
+    await publisher.refreshNow()
+    XCTAssertEqual(shared.last, next)
+    XCTAssertEqual(manager.store.index.account(row.id)?.imageNamespace, next)
+  }
+
+  func testCorruptShelfFileDoesNotLeaveRemovedAccountRefreshable() throws {
+    shelf = TopShelfSharedStore(containerURL: root, persistentDefaults: defaults)
+    let (other, removed) = try seedPicker()
+    let namespace = removed.imageNamespace
+    defer { TopShelfCredentials.delete(namespace) }
+    let configuration = TopShelfRefreshConfiguration(
+      sessionID: namespace, accountKey: removed.cleanupIdentity?.shelfKey, baseURL: server,
+      useImageCache: false, bangumiProxyEnabled: false, bangumiImageDomain: nil)
+    let selection = TopShelfSelection(shelfID: "plugin/test", title: "榜单")
+    try shelf.saveState(TopShelfSharedState(schemaVersion: TopShelfSharedState.currentSchemaVersion,
+      activeSessionID: namespace, selection: selection, snapshot: nil, refreshConfiguration: configuration))
+    XCTAssertTrue(TopShelfCredentials.save("temporary", sessionID: namespace))
+    try Data("invalid".utf8).write(to: shelf.stateFileURL)
+    let manager = launch()
+    let accounts = book(manager)
+    XCTAssertTrue(accounts.awaitsLaunchSelection)
+    XCTAssertFalse(try manager.accountData.withdrawShelf(for: other))
+    XCTAssertNotNil(TopShelfCredentials.read(namespace))
+    try FileManager.default.removeItem(at: shelf.stateFileURL)
+    XCTAssertEqual(try shelf.loadState()?.refreshConfiguration, configuration)
+    try Data("invalid".utf8).write(to: shelf.stateFileURL)
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.account(removed.id))))
+    XCTAssertNil(TopShelfCredentials.read(namespace))
+    XCTAssertEqual(try shelf.loadState(), .disabled(selection: nil))
+    if FileManager.default.fileExists(atPath: shelf.stateFileURL.path) {
+      try FileManager.default.removeItem(at: shelf.stateFileURL)
+    }
+    XCTAssertNil(try shelf.loadState()?.refreshConfiguration)
+    XCTAssertNil(try shelf.loadState()?.selection)
+  }
+
+  func testManualRestoreChecksSavedUserAndReturnsToLibraryAfterOfflineCheck() async throws {
+    await stub.reset()
+    await stub.respond("/user/current", status: -1)
+    await stub.respond("/system/global", status: -1)
+    await stub.respond("/widget/context", status: -1)
+    let (a, _) = try seedPicker()
+    let manager = launch()
+    let accounts = book(manager)
+    let content = ContentViewModel(manager: manager)
+    await content.prepareStartupIfNeeded()
+    XCTAssertNil(accounts.switchAccount(to: a.id))
+    XCTAssertFalse(content.canPresentContent)
+    await content.prepareStartupIfNeeded()
+    XCTAssertNil(accounts.activatingAccountID)
+    XCTAssertTrue(content.canPresentContent)
+    XCTAssertEqual(manager.recordID, a.id)
+    XCTAssertTrue(manager.session.ownership.pending)
+    XCTAssertNil(accounts.signInTarget)
+    let bearer = await stub.header(named: "Authorization", forPath: "/api/v1/user/current")
+    XCTAssertEqual(bearer, "Bearer token-1")
+  }
+
+  func testRemovedReloginTargetReportsSameErrorBeforeAndAfterRequest() async throws {
+    await stub.reset()
+    await stub.respond("/login/access-token", json: #"{"access_token":"new","token_type":"bearer","user_id":1,"user_name":"same","super_user":true}"#)
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#)
+    await stub.respond("/system/global", json: #"{"success":true,"data":{"BACKEND_VERSION":"v3.3.5"}}"#)
+    let manager = launch()
+    let accounts = book(manager)
+    let a = try login(manager, id: 1)
+    manager.logout()
+    let b = try login(manager, id: 2)
+    let target = try XCTUnwrap(accounts.account(a.id))
+    let original = manager.current
+    await stub.setHoldLoginResponses(true)
+    let request = Task { try await accounts.relogin(target, username: target.loginName, password: "pw") }
+    await stub.waitForRequest(path: "/api/v1/login/access-token")
+    XCTAssertTrue(accounts.remove(target))
+    await stub.releaseLoginResponses()
+    for attempt in [request, Task { try await accounts.relogin(target, username: target.loginName, password: "pw") }] {
+      do {
+        try await attempt.value
+        XCTFail("不能重新添加已移除的账号")
+      } catch APIError.serverMessage(let message) {
+        XCTAssertEqual(message, "账号已更改，请返回重新选择。")
+      }
+    }
+    XCTAssertTrue(manager.current === original && original.isValid)
+    XCTAssertEqual(accounts.accounts.map(\.id), [b.id])
+  }
+
+  func testReloginCannotCommitAnotherUserAndAddCancellationKeepsCurrent() async throws {
+    await stub.reset()
+    await stub.respond("/login/access-token", json: #"{"access_token":"third","token_type":"bearer","user_id":3,"user_name":"same","super_user":false,"permissions":{"discovery":true}}"#)
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#)
+    await stub.respond("/system/global", json: #"{"success":true,"data":{"BACKEND_VERSION":"v3.3.5"}}"#)
+    let manager = launch()
+    let accounts = book(manager)
+    let a = try login(manager, id: 1)
+    manager.logout()
+    let b = try login(manager, id: 2)
+    let original = manager.current
+    do {
+      try await accounts.relogin(XCTUnwrap(accounts.account(a.id)), username: "third", password: "bad")
+      XCTFail("指定重登不能把新编号写入原行")
+    } catch APIError.serverMessage(let message) {
+      XCTAssertTrue(message.contains("添加账号"))
+    }
+    XCTAssertTrue(manager.current === original)
+    XCTAssertEqual(manager.recordID, b.id)
+    await stub.setHoldLoginResponses(true)
+    let task = Task { try await accounts.addAccount(serverURL: server, username: "same", password: "pw") }
+    await stub.waitForRequest(path: "/api/v1/login/access-token", count: 2)
+    task.cancel()
+    await stub.releaseLoginResponses()
+    do {
+      try await task.value
+      XCTFail("已放弃的候选不能提交")
+    } catch is CancellationError {}
+    XCTAssertTrue(manager.current === original)
+    XCTAssertEqual(accounts.accounts.map(\.id), [a.id, b.id])
+    try await accounts.addAccount(serverURL: server, username: "same", password: "pw")
+    XCTAssertFalse(original.isValid)
+    XCTAssertEqual(accounts.accounts.count, 3)
+    XCTAssertEqual(manager.session.token, "third")
+    XCTAssertNil(accounts.activatingAccountID)
+  }
+
+  func testRemovalAfterOwnerDenialCleansBothOpenedPartitionsAcrossRestart() async throws {
+    await configureLogin(id: 1, name: "same")
+    let manager = launch()
+    let original = try login(manager, id: 1)
+    let verified = try XCTUnwrap(original.cleanupIdentity)
+    let unrelated = AccountIdentity(profileKey: original.profileKey, owner: .verified(String(repeating: "b", count: 32)))
+    defaults.set(true, forKey: unrelated.trialKey + ".filterGroupSeen")
+    let target = EpisodeTrialTarget(identity: MediaIdentity(source: "themoviedb", mediaId: "101"),
+      season: 1, episodeGroup: nil, seasonKey: "101-1", episodeKey: "101-1-2", episodeNumber: 2, title: "剧集")
+    var credential = EpisodeTrialCredential(marker: "saved-trial", target: target, owner: "same")
+    credential.subscriptionID = 55
+    let key = verified.trialKey + ".credentials"
+    defaults.set(try JSONEncoder().encode([credential]), forKey: key)
+    manager.current.accountData.recordSearch("原分区")
+    await stub.respond("/widget/context", status: 403)
+    _ = try await manager.reloginStoredSession()
+    let fallback = try XCTUnwrap(manager.session.account)
+    XCTAssertEqual(fallback.owner, .unsupported)
+    manager.current.accountData.recordSearch("备用分区")
+    defaults.set(true, forKey: fallback.trialKey + ".filterGroupSeen")
+    let restored = launch()
+    let accounts = book(restored)
+    defaults.blocked = key
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
+    let readded = try login(restored, id: 1)
+    XCTAssertNotEqual(readded.id, original.id)
+    let scope = restored.current.accountData
+    XCTAssertTrue(scope.recentSearches.isEmpty)
+    XCTAssertNil(scope.openTrialPartition())
+    XCTAssertNil(defaults.object(forKey: fallback.trialKey + ".filterGroupSeen"))
+    defaults.blocked = nil
+    try login(restored, id: 1, source: .probe)
+    XCTAssertTrue(try XCTUnwrap(scope.openTrialPartition()).credentials.isEmpty)
+    XCTAssertTrue(defaults.bool(forKey: unrelated.trialKey + ".filterGroupSeen"))
+    _ = try await restored.reloginStoredSession()
+    XCTAssertEqual(restored.session.account, fallback)
+    XCTAssertTrue(restored.current.accountData.recentSearches.isEmpty)
+  }
+
+  private func openVerifiedAndFallbackPartitions(_ manager: SessionManager) async throws -> (String, String) {
+    await configureLogin(id: 1, name: "same")
+    let row = try login(manager, id: 1)
+    let original = try XCTUnwrap(row.cleanupIdentity)
+    let fallback = AccountIdentity(profileKey: row.profileKey, owner: .unsupported)
+    let originalKey = original.trialKey + ".filterGroupSeen"
+    let fallbackKey = fallback.trialKey + ".filterGroupSeen"
+    // 已有记录的备用分区不能自动迁给后来核实的用户。
+    defaults.set(true, forKey: originalKey)
+    defaults.set(true, forKey: fallbackKey)
+    await stub.respond("/widget/context", status: 403)
+    _ = try await manager.reloginStoredSession()
+    XCTAssertEqual(manager.session.account, fallback)
+    manager.current.accountData.recordSearch("备用分区")
+    return (originalKey, fallbackKey)
+  }
+
+  func testLogoutFromFallbackThenVerifiedReloginClearsBothPartitionsOnRemoval() async throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let (original, fallback) = try await openVerifiedAndFallbackPartitions(manager)
+    manager.logout()
+    await configureLogin(id: 1, name: "same")
+    let target = try XCTUnwrap(accounts.signInTarget)
+    try await accounts.relogin(target, username: target.loginName, password: "pw")
+    XCTAssertNotEqual(accounts.currentAccount?.loginID, target.loginID)
+    XCTAssertTrue(defaults.bool(forKey: original) && defaults.bool(forKey: fallback))
+    let restarted = launch()
+    let restored = book(restarted)
+    XCTAssertTrue(restored.remove(try XCTUnwrap(restored.currentAccount)))
+    restarted.accountData.retryTrialDeletions()
+    XCTAssertNil(defaults.object(forKey: original))
+    XCTAssertNil(defaults.object(forKey: fallback))
+  }
+
+  func testExpiredVerifiedLoginKeepsFallbackCleanupAfterDelayedOwnerCheck() async throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let (original, fallback) = try await openVerifiedAndFallbackPartitions(manager)
+    await configureLogin(id: 1, name: "same")
+    _ = try await manager.reloginStoredSession()
+    XCTAssertEqual(manager.session.account?.owner, .verified(String(repeating: "a", count: 32)))
+    manager.requireReauthentication(reason: .credentialsRejected)
+    await stub.respond("/widget/context", status: -1)
+    let target = try XCTUnwrap(accounts.signInTarget)
+    try await accounts.relogin(target, username: target.loginName, password: "pw")
+    XCTAssertNil(manager.session.account)
+    await configureLogin(id: 1, name: "same")
+    await manager.current.verifyAccount(.foreground)
+    XCTAssertEqual(manager.session.account?.owner, target.owner)
+    XCTAssertTrue(defaults.bool(forKey: original) && defaults.bool(forKey: fallback))
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
+    manager.accountData.retryTrialDeletions()
+    XCTAssertNil(defaults.object(forKey: original))
+    XCTAssertNil(defaults.object(forKey: fallback))
+    await stub.respond("/widget/context", status: 403)
+    try await accounts.addAccount(serverURL: server, username: "same", password: "pw")
+    XCTAssertEqual(manager.session.account?.owner, .unsupported)
+    XCTAssertTrue(manager.current.accountData.recentSearches.isEmpty)
+  }
+
+  func testFallbackReloginCannotClearPreviousVerifiedOwner() async throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let (original, fallback) = try await openVerifiedAndFallbackPartitions(manager)
+    manager.logout()
+    let target = try XCTUnwrap(accounts.signInTarget)
+    try await accounts.relogin(target, username: target.loginName, password: "pw")
+    XCTAssertEqual(manager.session.account?.owner, .unsupported)
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
+    manager.accountData.retryTrialDeletions()
+    XCTAssertTrue(defaults.bool(forKey: original))
+    XCTAssertNil(defaults.object(forKey: fallback))
+  }
+
+  func testRemovalAfterVerifiedOwnerReplacementDoesNotClearOriginalPartition() throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let original = try login(manager, id: 1, owner: "a")
+    let identity = try XCTUnwrap(original.cleanupIdentity)
+    let key = identity.trialKey + ".filterGroupSeen"
+    defaults.set(true, forKey: key)
+    manager.current.accountData.recordSearch("原用户")
+    let replacement = try login(manager, id: 1, owner: "b", source: .probe)
+    XCTAssertEqual(replacement.id, original.id)
+    XCTAssertNotEqual(replacement.loginID, original.loginID)
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
+    manager.accountData.retryTrialDeletions()
+    try login(manager, id: 1, owner: "a")
+    XCTAssertEqual(manager.current.accountData.recentSearches, ["原用户"])
+    XCTAssertTrue(defaults.bool(forKey: key))
+  }
+
+  func testRemovalBeforeLazyMigrationDoesNotResurrectOrStealLegacyPreferences() throws {
+    let home = "home.latestMedia.selectedServer.v1"
+    let prefixes = ["defaultSearchSites", "defaultSubtitleSearchSites", "defaultMediaSearchSource",
+      "selectedCustomFilterRuleId", "selectedSoftFilterRuleId"]
+    defaults.set("old", forKey: home)
+    for name in ["first", "other"] {
+      for prefix in prefixes { defaults.set([7], forKey: "\(prefix)_\(server)_\(name)") }
+    }
+    let manager = launch()
+    let accounts = book(manager)
+    let first = try login(manager, id: 1, owner: nil, name: "first")
+    try login(manager, id: 2, name: "other")
+    XCTAssertNil(manager.current.accountData.string(for: .homeLatestMediaServer))
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
+    XCTAssertEqual(defaults.string(forKey: home), "old")
+    XCTAssertNotNil(defaults.object(forKey: "defaultSearchSites_\(server)_first"))
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.account(first.id))))
+    for prefix in prefixes {
+      XCTAssertNil(defaults.object(forKey: "\(prefix)_\(server)_first"))
+    }
+    try login(manager, id: 1, name: "first")
+    XCTAssertTrue(manager.current.accountData.intSet(for: .defaultSearchSites).isEmpty)
+    XCTAssertNil(manager.current.accountData.string(for: .homeLatestMediaServer))
+  }
+
+  func testInterruptedTrialRemovalBlocksOnlyOldPartitionUntilRecheck() async throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let row = try login(manager, id: 1)
+    let identity = try XCTUnwrap(row.cleanupIdentity)
+    let flag = identity.trialKey + ".filterGroupSeen"
+    defaults.set(true, forKey: flag)
+    defaults.blocked = flag
+    manager.current.accountData.recordSearch("旧")
+    manager.current.accountData.setBool(true, for: .focusEmphasis)
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
+    XCTAssertNil(manager.session.token)
+    XCTAssertNil(manager.store.restoreAccount(row.id))
+    let replacement = try login(manager, id: 1)
+    XCTAssertNotEqual(row.id, replacement.id)
+    let scope = manager.current.accountData
+    XCTAssertFalse(scope.focusEmphasisEnabled)
+    XCTAssertTrue(scope.recentSearches.isEmpty)
+    scope.recordSearch("新")
+    scope.setBool(true, for: .focusEmphasis)
+    XCTAssertNil(scope.openTrialPartition())
+    XCTAssertFalse(scope.canMaintainTrial(for: identity))
+    XCTAssertFalse(scope.readTrialFlag(.filterGroupSeen, for: identity))
+    await Task.yield()
+    XCTAssertNil(scope.openTrialPartition())
+    defaults.blocked = nil
+    try login(manager, id: 1, source: .probe)
+    XCTAssertNotNil(scope.openTrialPartition())
+    XCTAssertNil(defaults.object(forKey: flag))
+    XCTAssertEqual(scope.recentSearches, ["新"])
+    XCTAssertTrue(scope.focusEmphasisEnabled)
+    XCTAssertTrue(scope.setTrialFlag(true, for: .filterGroupSeen, account: identity))
+    await Task.yield()
+    XCTAssertTrue(defaults.bool(forKey: flag))
+  }
+
+  func testRestartRetriesTrialDeletionAndStaleShelfClearDoesNotRemoveReplacement() throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let row = try login(manager, id: 1)
+    let identity = try XCTUnwrap(row.cleanupIdentity)
+    let flag = identity.trialKey + ".filterGroupSeen"
+    defaults.set(true, forKey: flag)
+    defaults.blocked = flag
+    keychain.canDelete = false
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
+    XCTAssertNotNil(keychain.items[SessionStore.recordKey(row.id)])
+    XCTAssertEqual(manager.store.marker(for: row.id)?.storage, .tombstone)
+    let pending = launch()
+    XCTAssertNil(pending.session.token)
+    XCTAssertTrue(pending.accountData.hasPendingTrialJournal(for: identity))
+    defaults.blocked = nil
+    let fresh = launch()
+    XCTAssertFalse(fresh.accountData.hasPendingTrialJournal(for: identity))
+    XCTAssertFalse(defaults.bool(forKey: flag))
+    let replacement = try login(fresh, id: 1)
+    try shelf.saveState(TopShelfSharedState(schemaVersion: TopShelfSharedState.currentSchemaVersion,
+      activeSessionID: replacement.imageNamespace, selection: nil, snapshot: nil))
+    XCTAssertFalse(try fresh.accountData.withdrawShelf(for: row))
+    XCTAssertEqual(try shelf.loadState()?.activeSessionID, replacement.imageNamespace)
+    XCTAssertTrue(try fresh.accountData.withdrawShelf(for: replacement))
+    XCTAssertNil(try shelf.loadState()?.activeSessionID)
+  }
+
+  private func waitFor(_ predicate: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(3)
+    while !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(15)) }
+    XCTAssertTrue(predicate())
+  }
+
+  func testMissingAvatarDoesNotRepeatedlyNotifyTheBook() throws {
+    let manager = launch()
+    let row = try login(manager, id: 1)
+    let cache = AccountAvatarCache(root: root.appendingPathComponent("avatars"))
+    var changes = 0
+    for value: String? in [nil, "", "   "] {
+      cache.update(value, for: row, using: manager.current) { changes += 1 }
+    }
+    XCTAssertEqual(changes, 0)
+    XCTAssertNil(cache.updateTaskForTesting)
+  }
+
+  func testEmbeddedAvatarReplacementAndRemovalAreLocalAndOwnerScoped() async throws {
+    let manager = launch()
+    let accounts = book(manager)
+    func avatar(_ color: UIColor) throws -> String {
+      let size = CGSize(width: 700, height: 700)
+      let data = UIGraphicsImageRenderer(size: size).image { context in
+        color.setFill()
+        context.fill(CGRect(origin: .zero, size: size))
+      }.pngData()
+      return "data:image/png;base64," + (try XCTUnwrap(data)).base64EncodedString()
+    }
+    let row = try login(manager, id: 1, avatar: avatar(.red))
+    try await waitFor { accounts.currentAccount?.avatar != nil }
+    let url = try XCTUnwrap(accounts.currentAccount?.avatar)
+    XCTAssertTrue(url.isFileURL)
+    XCTAssertLessThanOrEqual(try XCTUnwrap(UIImage(contentsOfFile: url.path)?.cgImage?.width), 520)
+    let old = keychain.items[SessionStore.recordKey(row.id)]
+    let green = try avatar(.green)
+    try login(manager, id: 1, avatar: green, source: .probe)
+    try await waitFor { accounts.currentAccount?.avatar != nil && accounts.currentAccount?.avatar != url }
+    XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    XCTAssertEqual(keychain.items[SessionStore.recordKey(row.id)], old)
+    let latest = try XCTUnwrap(accounts.currentAccount?.avatar)
+    let restarted = launch()
+    let cache = AccountAvatarCache(root: root.appendingPathComponent("avatars"))
+    let cold = SessionAccountBook(manager: restarted, avatars: cache)
+    XCTAssertEqual(cold.currentAccount?.avatar, latest)
+    try login(restarted, id: 1, avatar: green, source: .probe)
+    XCTAssertNil(cache.updateTaskForTesting)
+    XCTAssertEqual(cold.currentAccount?.avatar, latest)
+    try FileManager.default.removeItem(at: latest)
+    XCTAssertNil(book(launch()).currentAccount?.avatar)
+    try login(manager, id: 1, avatar: green, source: .probe)
+    try await waitFor { FileManager.default.fileExists(atPath: latest.path) }
+    try login(manager, id: 1, owner: "b", avatar: nil, source: .probe)
+    XCTAssertNil(accounts.currentAccount?.avatar)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: latest.path))
+    try login(manager, id: 1, owner: "b", avatar: avatar(.blue))
+    try await waitFor { accounts.currentAccount?.avatar != nil }
+    let last = try XCTUnwrap(accounts.currentAccount?.avatar)
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: last.path))
+  }
+
+  func testOwnerOnlyVerificationKeepsAvatarOfThisLogin() async throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let avatar = "data:image/gif;base64," + TopShelfTestArtwork.data.base64EncodedString()
+    let row = try login(manager, id: 1, owner: nil, avatar: avatar)
+    try await waitFor { accounts.currentAccount?.avatar != nil }
+    try manager.acceptProbe(from: manager.current, credential: manager.session.credentialID, user: nil,
+      check: AccountCheck(owner: .owner(String(repeating: "a", count: 32)),
+        settings: GlobalSettings(BACKEND_VERSION: "v3.3.5")))
+    XCTAssertEqual(manager.loginID, row.loginID)
+    XCTAssertNotNil(manager.session.account)
+    try await waitFor { accounts.currentAccount?.avatar != nil }
+    let cached = try XCTUnwrap(accounts.currentAccount?.avatar)
+    XCTAssertEqual(book(launch()).currentAccount?.avatar, cached)
+    try login(manager, id: 1, owner: nil, avatar: "bad-image")
+    XCTAssertNil(accounts.currentAccount?.avatar)
+  }
+
+  func testInvalidAvatarClearsOldImageButTemporaryRemoteFailurePreservesIt() async throws {
+    await stub.reset()
+    let manager = launch()
+    let cache = AccountAvatarCache(root: root.appendingPathComponent("avatars"))
+    let accounts = SessionAccountBook(manager: manager, avatars: cache)
+    let image = "data:image/gif;base64," + TopShelfTestArtwork.data.base64EncodedString()
+    let path = "/system/img/0"
+    await stub.respond(path, status: -1)
+    for invalid in ["bad-image", "data:image/png;base64,AAAA"] {
+      try login(manager, id: 1, avatar: image)
+      await cache.updateTaskForTesting?.value
+      let current = try XCTUnwrap(accounts.currentAccount?.avatar)
+      try login(manager, id: 1, avatar: server + "/api/v1" + path, source: .probe)
+      await cache.updateTaskForTesting?.value
+      XCTAssertEqual(accounts.currentAccount?.avatar, current)
+      try login(manager, id: 1, avatar: invalid, source: .probe)
+      await cache.updateTaskForTesting?.value
+      XCTAssertNil(accounts.currentAccount?.avatar)
+      XCTAssertFalse(FileManager.default.fileExists(atPath: current.path))
+    }
+  }
+
+  func testRemoteAvatarCoalescesProbesAndRechecksAfterEvictionAndRestart() async throws {
+    await stub.reset()
+    let path = "/system/img/0"
+    let url = server + "/api/v1" + path
+    await stub.respond(path, data: TopShelfTestArtwork.data, headers: ["Content-Type": "image/gif"])
+    let manager = launch()
+    let dir = root.appendingPathComponent("avatars")
+    let cache = AccountAvatarCache(root: dir)
+    let accounts = SessionAccountBook(manager: manager, avatars: cache)
+    await stub.holdNext(path)
+    try login(manager, id: 1, avatar: url)
+    await stub.waitForRequest(path: "/api/v1" + path)
+    try login(manager, id: 1, avatar: url, source: .probe)
+    await stub.resumeHeld()
+    await cache.updateTaskForTesting?.value
+    let first = try XCTUnwrap(accounts.currentAccount?.avatar)
+    try login(manager, id: 1, avatar: url, source: .probe)
+    await cache.updateTaskForTesting?.value
+    let requests = await stub.calls(under: path)
+    XCTAssertEqual(requests.count, 1)
+    try FileManager.default.removeItem(at: first)
+    try login(manager, id: 1, avatar: url, source: .probe)
+    await cache.updateTaskForTesting?.value
+    XCTAssertTrue(FileManager.default.fileExists(atPath: first.path))
+    let restarted = launch()
+    let freshCache = AccountAvatarCache(root: dir)
+    let rows = SessionAccountBook(manager: restarted, avatars: freshCache)
+    XCTAssertEqual(rows.currentAccount?.avatar, first)
+    await stub.respond(path, data: TopShelfTestArtwork.landscapeData(), headers: ["Content-Type": "image/jpeg"])
+    try login(restarted, id: 1, avatar: url, source: .probe)
+    await freshCache.updateTaskForTesting?.value
+    let refreshed = try XCTUnwrap(rows.currentAccount?.avatar)
+    XCTAssertNotEqual(first, refreshed)
+    let total = await stub.calls(under: path)
+    XCTAssertEqual(total.count, 3)
+  }
+
+  func testRemoteAvatarUsesCurrentSessionOnlyAndCannotReturnAfterRemoval() async throws {
+    await stub.reset()
+    let path = "/system/img/0"
+    let url = server + "/api/v1" + path
+    await stub.respond(path, data: TopShelfTestArtwork.data, headers: ["Content-Type": "image/gif"])
+    let manager = launch()
+    let accounts = book(manager)
+    await stub.holdNext(path)
+    try login(manager, id: 1, owner: nil, avatar: url)
+    await stub.waitForRequest(path: "/api/v1" + path, count: 1)
+    try manager.acceptProbe(from: manager.current, credential: manager.session.credentialID, user: nil,
+      check: AccountCheck(owner: .owner(String(repeating: "a", count: 32)),
+        settings: GlobalSettings(BACKEND_VERSION: "v3.3.5")))
+    await stub.resumeHeld()
+    try await waitFor { accounts.currentAccount?.avatar != nil }
+    let cached = try XCTUnwrap(accounts.currentAccount?.avatar)
+    XCTAssertTrue(cached.isFileURL)
+    let header = await stub.header(named: "Authorization", forPath: "/api/v1" + path)
+    XCTAssertEqual(header, "Bearer token-1")
+    await stub.holdNext(path)
+    let old = try login(manager, id: 1, avatar: url + "?new", source: .probe)
+    await stub.waitForRequest(path: "/api/v1" + path, count: 2)
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
+    let next = try login(manager, id: 1)
+    await stub.resumeHeld()
+    XCTAssertNotEqual(next.id, old.id)
+    XCTAssertNil(accounts.currentAccount?.avatar)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: cached.path))
+  }
+
+  func testSuggestionDeletionRetryDoesNotDeleteSearchHistoryAfterReadding() async throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let row = try login(manager, id: 1)
+    let key = try XCTUnwrap(row.cleanupIdentity?.key)
+    let suggestions = manager.accountData.searchSuggestions
+    let file = try XCTUnwrap(suggestions.fileURL(for: key))
+    try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+    manager.current.accountData.recordSearch("原来的搜索")
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
+    try login(manager, id: 1)
+    let scope = manager.current.accountData
+    XCTAssertTrue(scope.recentSearches.isEmpty)
+    scope.recordSearch("重新添加后的搜索")
+    await suggestions.prepare(accountKey: key)
+    XCTAssertFalse(scope.hasSearchSuggestions)
+    try FileManager.default.removeItem(at: file)
+    await suggestions.prepare(accountKey: key)
+    scope.collectSearchNames(["新电影"])
+    XCTAssertEqual(scope.suggestionSnapshot.matches("新", limit: 10), ["新电影"])
+    XCTAssertEqual(scope.recentSearches, ["重新添加后的搜索"])
+  }
+
+  func testMountedSingleAccountSignInConsumesRouteAndRejectsCardDuringEditing() async throws {
+    let manager = launch()
+    let a = try login(manager, id: 1)
+    manager.logout()
+    let accounts = book(manager)
+    let model = ContentViewModel(manager: manager)
+    let router = TopShelfNavigationRouter(store: shelf)
+    let root = ContentView(viewModel: model)
+      .environment(\.accountBook, accounts)
+      .environment(\.scenePhase, .active)
+      .environmentObject(router)
+      .environmentObject(TopShelfManager(manager: manager, store: nil))
+      .environmentObject(NotificationManager(manager: manager))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let host = AccountPickerHost(rootView: root)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    try await waitFor { host.appeared && accounts.signInTarget == nil && CostlyModalPresentation.isPresenting }
+    XCTAssertEqual(model.handleTopShelfURL(try link(a, key: a.cleanupIdentity?.shelfKey), router: router), .interrupted)
+    XCTAssertNil(model.topShelfRoute)
+    XCTAssertNil(model.staleTopShelfSignal)
+  }
+
+  func testLateLoginFromPreviousInstanceCannotWinAfterSwitchingBack() async throws {
+    await stub.reset()
+    await stub.setHoldLoginResponses(true)
+    let manager = launch()
+    let accounts = book(manager)
+    let a = try login(manager, id: 1)
+    let b = try login(manager, id: 2)
+    let old = manager.current
+    let attempt = Task { try await accounts.addAccount(serverURL: server, username: "late", password: "pw") }
+    await stub.waitForLoginRequest()
+    XCTAssertNil(accounts.switchAccount(to: a.id))
+    XCTAssertNil(accounts.switchAccount(to: b.id))
+    await stub.releaseLoginResponses()
+    do {
+      try await attempt.value
+      XCTFail("迟到的登录不应覆盖新实例")
+    } catch is CancellationError {}
+    XCTAssertFalse(old.isValid)
+    XCTAssertEqual(manager.recordID, b.id)
+    XCTAssertEqual(manager.session.token, "token-2")
+    XCTAssertEqual(accounts.accounts.map(\.id), [a.id, b.id])
+  }
+
+  func testOrdinaryProbeDoesNotRepeatAnotherAccountsFailedRemoval() async throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let a = try login(manager, id: 1)
+    let identity = try XCTUnwrap(a.cleanupIdentity)
+    let flag = identity.trialKey + ".filterGroupSeen"
+    defaults.set(true, forKey: flag)
+    defaults.blocked = flag
+    let b = try login(manager, id: 2)
+    let client = manager.current
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.account(a.id))))
+    await Task.yield()
+    let before = manager.store.marker(for: b.id)?.revision
+    try login(manager, id: 2, source: .probe)
+    XCTAssertEqual(manager.store.marker(for: b.id)?.revision, before)
+    XCTAssertTrue(manager.current === client)
+    XCTAssertTrue(manager.accountData.hasPendingTrialJournal(for: identity))
+    XCTAssertNotNil(client.accountData.openTrialPartition())
+  }
+}

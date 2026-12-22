@@ -308,6 +308,9 @@ class APIService: ObservableObject {
   /// 旧任务可能晚于切换账号才结束。它读到的始终是发起请求的实例状态，不会跟随管理器换人。
   private(set) var session: APIServiceSessionState {
     didSet {
+      if oldValue.currentUser?.avatar != session.currentUser?.avatar {
+        avatarUpdates.send(session.currentUser?.avatar)
+      }
       let changed = oldValue.backendVersion != backendVersion
       if changed || oldValue.canMaintainAccount != session.canMaintainAccount {
         writeConditionsChanged.send()
@@ -324,6 +327,16 @@ class APIService: ObservableObject {
       if session.ownership.credentialRejected != true { versionChanges.send(backendVersion) }
     }
   }
+  /// 头像只在所属实例内刷新，不触发换票和会话持久化。
+  private let avatarUpdates = PassthroughSubject<String?, Never>()
+  var avatarChanges: AnyPublisher<String?, Never> { avatarUpdates.eraseToAnyPublisher() }
+
+  func updateAvatar(_ avatar: String?) {
+    guard isValid, let user = session.currentUser, user.avatar != avatar else { return }
+    objectWillChange.send()
+    session.currentUser = user.withAvatar(avatar)
+  }
+
   /// 自动写入需在失去资格时立即撤销待发操作，包括凭据被拒后暂缓通知页面的阶段。
   private let writeConditionsChanged = PassthroughSubject<Void, Never>()
   var automaticWriteConditionsChanged: AnyPublisher<Void, Never> { writeConditionsChanged.eraseToAnyPublisher() }

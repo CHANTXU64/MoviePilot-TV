@@ -280,7 +280,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     let rootPage = source[rootStart.lowerBound..<rootEnd.lowerBound]
 
     XCTAssertFalse(rootPage.contains("section(\"诊断\")"))
-    XCTAssertTrue(rootPage.contains("section(\"连接与APP信息\")"))
+    XCTAssertTrue(rootPage.contains("section(accountBook?.currentAccount == nil ? \"连接与APP信息\" : \"关于\")"))
     XCTAssertTrue(rootPage.contains("\"查看日志\""))
     XCTAssertTrue(rootPage.contains("push(.logs)"))
     XCTAssertTrue(source.contains("if page == .logs"))
@@ -301,7 +301,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertNotNil(source.range(of: "target = .logRecording"))
     XCTAssertTrue(source.contains("case logRecording"))
 
-    let section = try XCTUnwrap(rootPage.range(of: "section(\"连接与APP信息\")"))
+    let section = try XCTUnwrap(rootPage.range(of: "\"连接与APP信息\""))
     let changelog = try XCTUnwrap(rootPage.range(of: "push(.changelog)"))
     let logs = try XCTUnwrap(rootPage.range(of: "push(.logs)"))
     XCTAssertLessThan(section.lowerBound, changelog.lowerBound)
@@ -444,7 +444,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
   func testMediaDetailSeasonInformationButtonStaysEnabled() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/MediaDetailView.swift")
 
-    // 目标分支把直接订阅门禁收口到 blocksHeaderSubscribe（取消中或订阅状态仍在等结论）。
+    // 仅在取消订阅或等待订阅状态时禁用直接订阅，分季信息加载失败不影响按钮。
     XCTAssertTrue(source.contains("!Self.blocksHeaderSubscribe("))
     XCTAssertTrue(source.contains("return isUnsubscribing || preloadTask.isDirectSubscriptionStatusPending"))
     XCTAssertFalse(

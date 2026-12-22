@@ -107,6 +107,27 @@ class HomeViewModel: ObservableObject {
     self.displayedLatestMediaServer = service.accountData.string(for: .homeLatestMediaServer) ?? ""
     self.displayedContinueWatchingServer = service.accountData.string(for: .homeContinueWatchingServer) ?? ""
 
+    service.accountData.changes(for: [.homeLatestMediaServer, .homeContinueWatchingServer])
+      .sink { [weak self] ids in
+        guard let self else { return }
+        let scope = self.apiService.accountData
+        if ids.contains(.homeLatestMediaServer) {
+          let selected = scope.string(for: .homeLatestMediaServer) ?? ""
+          if self.displayedLatestMediaServer != selected {
+            self.displayedLatestMediaServer = selected
+            self.applyLatestMediaSelection()
+          }
+        }
+        if ids.contains(.homeContinueWatchingServer) {
+          let selected = scope.string(for: .homeContinueWatchingServer) ?? ""
+          if self.displayedContinueWatchingServer != selected {
+            self.displayedContinueWatchingServer = selected
+            self.applyContinueWatchingSelection()
+          }
+        }
+      }
+      .store(in: &cancellables)
+
     // 跨越可用版本或播放能力门槛时让首页刷新目录。普通账号降级时即使页面不可见也要撤销在途刷新和旧卡片。
     service.backendVersionChanges
       .prepend(service.backendVersion)

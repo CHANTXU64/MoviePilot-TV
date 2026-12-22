@@ -18,11 +18,8 @@ final class ExploreSourceVisibilityTests: XCTestCase {
   }
 
   nonisolated private static func clearDefaults() {
-    for key in [
-      ExploreViewModel.visibilityDefaultsKey, ExploreViewModel.orderDefaultsKey,
-      ExploreViewModel.defaultConfigurationKey,
-    ] {
-      UserDefaults.standard.removeObject(forKey: key)
+    for id in [AccountPreferenceID.exploreVisibility, .exploreOrder, .exploreDefault] {
+      UserDefaults.standard.removeObject(forKey: id.storageKey(profileKey: "http://explore-visibility.local|user:503"))
     }
   }
 
@@ -71,7 +68,7 @@ final class ExploreSourceVisibilityTests: XCTestCase {
     visible.removeAll { $0 == "custom:b" }
     visible.insert("custom:b", at: 1)
     settings.saveSourceOrder(visible)
-    XCTAssertEqual(ExploreViewModel.storedOrder()[1], "custom:a")
+    XCTAssertEqual(makeService().accountData.decoded([String].self, for: .exploreOrder)?[1], "custom:a")
 
     // A 重装回到原槽位。
     ExploreVisibilityURLProtocol.setSources("""

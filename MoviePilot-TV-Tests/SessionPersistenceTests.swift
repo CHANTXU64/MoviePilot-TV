@@ -7,6 +7,7 @@ extension SystemSessionBehaviorTests {
   func testStoredSessionRevisionMismatchFailsClosed() {
     let snapshot = APIServicePersistenceSnapshot.capture()
     defer { snapshot.restore() }
+    APIServicePersistenceSnapshot.clearAccountSlots()
     UserDefaults.standard.set(
       Data(#"{"revision":7,"storage":"userDefaults"}"#.utf8),
       forKey: "sessionMarker.v2"
@@ -26,6 +27,7 @@ extension SystemSessionBehaviorTests {
   func testStoredSessionTombstoneBlocksLegacyCredentialResurrection() {
     let snapshot = APIServicePersistenceSnapshot.capture()
     defer { snapshot.restore() }
+    APIServicePersistenceSnapshot.clearAccountSlots()
     UserDefaults.standard.set(
       Data(#"{"revision":9,"storage":"tombstone"}"#.utf8),
       forKey: "sessionMarker.v2"
@@ -45,6 +47,7 @@ extension SystemSessionBehaviorTests {
   func testCorruptStoredSessionMarkerBlocksLegacyCredentialResurrection() {
     let snapshot = APIServicePersistenceSnapshot.capture()
     defer { snapshot.restore() }
+    APIServicePersistenceSnapshot.clearAccountSlots()
     UserDefaults.standard.set(Data("not-json".utf8), forKey: "sessionMarker.v2")
     UserDefaults.standard.set("legacy-token", forKey: "accessToken")
     persistStoredCurrentUserJSON(
@@ -61,6 +64,7 @@ extension SystemSessionBehaviorTests {
   func testLegacySessionMigrationClearsLegacyCredentialsAndCannotResurrect() {
     let snapshot = APIServicePersistenceSnapshot.capture()
     defer { snapshot.restore() }
+    APIServicePersistenceSnapshot.clearAccountSlots()
 
     UserDefaults.standard.removeObject(forKey: "sessionMarker.v2")
     UserDefaults.standard.removeObject(forKey: "sessionRecord.v2")
@@ -88,7 +92,8 @@ extension SystemSessionBehaviorTests {
       XCTAssertNil(effectiveCredential(account: account))
     }
 
-    UserDefaults.standard.removeObject(forKey: "sessionMarker.v2")
+    guard let id = migratedService.fixtureManager.recordID else { return XCTFail("未建立账号行") }
+    UserDefaults.standard.removeObject(forKey: SessionStore.markerKey(id))
     let restoredAfterMarkerLoss = APIService.testingInstance()
 
     XCTAssertNil(restoredAfterMarkerLoss.token)
@@ -98,6 +103,7 @@ extension SystemSessionBehaviorTests {
   func testLegacyTokenWithoutStoredServerURLRequiresPrefilledReauthentication() {
     let snapshot = APIServicePersistenceSnapshot.capture()
     defer { snapshot.restore() }
+    APIServicePersistenceSnapshot.clearAccountSlots()
 
     UserDefaults.standard.removeObject(forKey: "sessionMarker.v2")
     UserDefaults.standard.removeObject(forKey: "sessionRecord.v2")
@@ -128,6 +134,7 @@ extension SystemSessionBehaviorTests {
   func testLegacyPlaintextLoginDraftMigratesToKeychain() {
     let snapshot = APIServicePersistenceSnapshot.capture()
     defer { snapshot.restore() }
+    APIServicePersistenceSnapshot.clearAccountSlots()
 
     UserDefaults.standard.set(
       Data(#"{"revision":12,"storage":"tombstone"}"#.utf8),
@@ -157,6 +164,7 @@ extension SystemSessionBehaviorTests {
   func testLoginDraftTombstoneBlocksStalePasswordCopies() {
     let snapshot = APIServicePersistenceSnapshot.capture()
     defer { snapshot.restore() }
+    APIServicePersistenceSnapshot.clearAccountSlots()
 
     UserDefaults.standard.set(
       Data(#"{"revision":8,"storage":"tombstone"}"#.utf8),
@@ -179,6 +187,7 @@ extension SystemSessionBehaviorTests {
   func testIsolatedTestingInstanceDoesNotLoadLeftoverLoginDraft() {
     let snapshot = APIServicePersistenceSnapshot.capture()
     defer { snapshot.restore() }
+    APIServicePersistenceSnapshot.clearAccountSlots()
 
     UserDefaults.standard.set(
       Data(#"{"revision":12,"storage":"tombstone"}"#.utf8),
@@ -207,6 +216,7 @@ extension SystemSessionBehaviorTests {
   func testIsolatedTestingSessionDoesNotPersistFixtureServerURL() {
     let snapshot = APIServicePersistenceSnapshot.capture()
     defer { snapshot.restore() }
+    APIServicePersistenceSnapshot.clearAccountSlots()
 
     UserDefaults.standard.set("https://user-server.local/mp", forKey: "serverURL")
     let isolated = APIService.isolatedTestingInstance()
@@ -231,6 +241,7 @@ extension SystemSessionBehaviorTests {
   func testReplaceSessionForTestingClearsInMemoryLoginDraftLoadedFromDefaults() {
     let snapshot = APIServicePersistenceSnapshot.capture()
     defer { snapshot.restore() }
+    APIServicePersistenceSnapshot.clearAccountSlots()
 
     UserDefaults.standard.set(
       Data(#"{"revision":12,"storage":"tombstone"}"#.utf8),
@@ -259,6 +270,7 @@ extension SystemSessionBehaviorTests {
   func testLegacyCredentialsWithoutTokenAreClearedInsteadOfReloggedIn() {
     let snapshot = APIServicePersistenceSnapshot.capture()
     defer { snapshot.restore() }
+    APIServicePersistenceSnapshot.clearAccountSlots()
 
     UserDefaults.standard.removeObject(forKey: "sessionMarker.v2")
     UserDefaults.standard.removeObject(forKey: "sessionRecord.v2")
@@ -285,6 +297,7 @@ extension SystemSessionBehaviorTests {
     await SessionRefreshURLProtocol.stub.reset()
     let snapshot = APIServicePersistenceSnapshot.capture()
     defer { snapshot.restore() }
+    APIServicePersistenceSnapshot.clearAccountSlots()
     let service = APIService.testingInstance()
 
     _ = try await service.fixtureManager.login(

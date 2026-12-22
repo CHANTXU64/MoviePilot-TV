@@ -865,7 +865,7 @@ class MediaPreloadTask: ObservableObject {
         let candidate = self.partialMedia
         if TMDBDetailOpenPolicy.decision(
           for: candidate,
-          isEnabled: SystemViewModel.shouldDefaultOpenTMDBDetail,
+          isEnabled: apiService.accountData.bool(for: .defaultOpenTMDBDetail),
           hasRecognitionReporting: apiService.supportsTMDBRecognitionReporting
         ) != .openSource,
           TMDBDetailOpenPolicy.targetKeepsConfirmedSeason(target.target, for: candidate)

@@ -6,7 +6,8 @@ import XCTest
 
 @MainActor
 final class SubscribeSheetViewModelTests: XCTestCase {
-  private let autoSearchKey = "autoSearchNewSubscriptions"
+  private let autoSearchKey = AccountPreferenceID.autoSearchNewSubscriptions.storageKey(
+    profileKey: "http://subscribe-sheet-tests.local|user:1")
 
   func testTotalEpisodeTextKeepsZeroAndTreatsNegativeAsNil() {
     let viewModel = SubscribeSheetViewModel(
@@ -142,10 +143,14 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     UserDefaults.standard.removeObject(forKey: autoSearchKey)
     defer { restoreUserDefaultsValue(originalValue, forKey: autoSearchKey) }
 
-    let viewModel = SystemViewModel(apiService: APIService.isolatedTestingInstance())
-
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://subscribe-sheet-tests.local"
+    configureSubscriber(service)
+    let viewModel = SystemViewModel(apiService: service)
     XCTAssertTrue(viewModel.autoSearchNewSubscriptions)
-    XCTAssertTrue(SystemViewModel.shouldAutoSearchNewSubscriptions)
+    XCTAssertNil(UserDefaults.standard.object(forKey: autoSearchKey))
+    viewModel.autoSearchNewSubscriptions = false
+    XCTAssertFalse(service.accountData.bool(for: .autoSearchNewSubscriptions))
   }
 
   func testSubscriptionHandlerDistinguishesNewAndExistingEditors() async throws {
@@ -1079,7 +1084,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     await SubscribeSheetURLProtocol.stub.reset()
     service.baseURLForTesting = "http://subscribe-sheet-tests.local"
     configureSubscriber(service)
-    UserDefaults.standard.set(false, forKey: autoSearchKey)
+    service.accountData.setBool(false, for: .autoSearchNewSubscriptions)
 
     let viewModel = await prepareNewSubscription(
       id: 777,
@@ -1151,7 +1156,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     await SubscribeSheetURLProtocol.stub.reset()
     service.baseURLForTesting = "http://subscribe-sheet-tests.local"
     configureSubscriber(service)
-    UserDefaults.standard.set(false, forKey: autoSearchKey)
+    service.accountData.setBool(false, for: .autoSearchNewSubscriptions)
 
     let viewModel = SubscribeSheetViewModel(
       subscribe: Subscribe(id: 779, name: "已有订阅", type: "电影", tmdbid: 123458),
@@ -1302,7 +1307,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     await SubscribeSheetURLProtocol.stub.reset()
     service.baseURLForTesting = "http://subscribe-sheet-tests.local"
     configureSubscriber(service)
-    UserDefaults.standard.set(false, forKey: autoSearchKey)
+    service.accountData.setBool(false, for: .autoSearchNewSubscriptions)
 
     let notifications = SubscribeSheetNotificationCounter()
     let observer = NotificationCenter.default.addObserver(
@@ -3272,7 +3277,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     await SubscribeSheetURLProtocol.stub.reset()
     service.baseURLForTesting = "http://subscribe-sheet-tests.local"
     configureSubscriber(service)
-    UserDefaults.standard.set(true, forKey: autoSearchKey)
+    service.accountData.setBool(true, for: .autoSearchNewSubscriptions)
 
     let notifications = SubscribeSheetNotificationCounter()
     let observer = NotificationCenter.default.addObserver(
@@ -3327,7 +3332,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     await SubscribeSheetURLProtocol.stub.reset()
     service.baseURLForTesting = "http://subscribe-sheet-tests.local"
     configureSubscriber(service, features: features)
-    UserDefaults.standard.set(true, forKey: autoSearchKey)
+    service.accountData.setBool(true, for: .autoSearchNewSubscriptions)
     let viewModel = await prepareNewSubscription(
       id: id, name: name, tmdbID: tmdbID, apiService: service)
     let cleanup = {
@@ -3668,7 +3673,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
       let activation = path + "/status/832"
       let alreadyActivated = stage == "启用后变更"
       let skipSearch = stage == "已启用且关闭自动搜索"
-      if skipSearch { UserDefaults.standard.set(false, forKey: autoSearchKey) }
+      if skipSearch { service.accountData.setBool(false, for: .autoSearchNewSubscriptions) }
       let matches = stage == "保存后未变" || skipSearch
       let held = alreadyActivated ? activation : path
       await stub.suspend(method: "PUT", path: held)

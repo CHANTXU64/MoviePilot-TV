@@ -58,7 +58,8 @@ extension VideoPlayer.UIContainerViewController {
             .environmentObject(viewState.focusCoordinator)
             .environment(mediaSession)
             .environmentObject(apiService)
-            // 面板内容由单独的托管控制器显示，不继承外层的深色；玻璃和文字颜色要按深色画。
+            // 选集和章节由独立的托管控制器显示，需要重新注入账号偏好和深色外观。
+            .environment(\.focusEmphasisEnabled, apiService.accountData.focusEmphasisEnabled)
             .environment(\.colorScheme, .dark)
         }
 

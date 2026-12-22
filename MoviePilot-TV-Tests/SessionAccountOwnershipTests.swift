@@ -517,7 +517,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
       await stub.respond(path, status: missingArtwork ? 404 : 401)
       await stub.holdNext(path)
       let publisher = TopShelfManager(
-        manager: manager, store: store, defaults: defaults, fetchSources: { [] },
+        manager: manager, store: store, fetchSources: { [] },
         fetchRecommendations: { _ in try await api.fetchRecommend(path: "/recommend/movie") },
         fetchDetail: { $0 },
         fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
@@ -552,7 +552,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
       json: #"[{"tmdb_id":10,"type":"电影","title":"卡片","poster_path":"https://images.local/1.jpg"}]"#)
     await stub.holdNext("/recommend/movie")
     let publisher = TopShelfManager(
-      manager: manager, store: store, defaults: defaults, fetchSources: { [] },
+      manager: manager, store: store, fetchSources: { [] },
       fetchRecommendations: { _ in try await api.fetchRecommend(path: "/recommend/movie") },
       fetchDetail: { $0 },
       fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
@@ -2070,7 +2070,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
     publisher.start(refreshImmediately: false)
     await publisher.refreshNow()
     let configuration = try XCTUnwrap(try store.loadState()?.refreshConfiguration)
-    let revision = try XCTUnwrap(manager.store.loadMarker()).revision
+    let revision = try XCTUnwrap(manager.store.marker(for: manager.recordID)).revision
     keychain.canWrite = false
 
     for status in [-1, 503, 401, 429] {
@@ -2079,7 +2079,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
       XCTAssertTrue(manager.current === service)
       XCTAssertTrue(manager.session.canMaintainAccount, "上次已核实，探测失败 \(status) 不改变归属")
       XCTAssertEqual(manager.session.account?.owner, .verified(a))
-      XCTAssertEqual(manager.store.loadMarker()?.revision, revision)
+      XCTAssertEqual(manager.store.marker(for: manager.recordID)?.revision, revision)
       XCTAssertNil(manager.pendingPlaintextConsent)
       XCTAssertEqual(try store.loadState()?.refreshConfiguration, configuration)
     }
@@ -2276,6 +2276,8 @@ final class SessionAccountOwnershipTests: XCTestCase {
     let record = StoredSessionRecord(
       formatVersion: nil, revision: 1, baseURL: server, token: "original", currentUser: user,
       username: "original", password: "secret", imageNamespace: "legacy-namespace", ownership: ownership)
+    // 同一用例会多次模拟从旧客户端升级，每轮从尚未接管的旧存储开始。
+    defaults.removeObject(forKey: SessionStore.indexKey)
     XCTAssertTrue(SessionStore(defaults: defaults, keychain: keychain).saveRecordInKeychain(record))
     let target = EpisodeTrialTarget(
       identity: MediaIdentity(source: "themoviedb", mediaId: "101"), season: 1, episodeGroup: nil,
@@ -3828,9 +3830,6 @@ final class SessionAccountOwnershipTests: XCTestCase {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     addTeardownBlock { try? FileManager.default.removeItem(at: url) }
-    defaults.set(try JSONEncoder().encode(
-      Dictionary(uniqueKeysWithValues: RecommendViewModel.allShelves.map { ($0.id, true) })),
-      forKey: RecommendViewModel.localConfigKey)
     return TopShelfSharedStore(containerURL: url)
   }
 
@@ -3839,7 +3838,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
     onShare: @escaping @MainActor (String) -> Void = { _ in }
   ) -> TopShelfManager {
     TopShelfManager(
-      manager: manager, store: store, defaults: defaults,
+      manager: manager, store: store,
       fetchSources: { [] },
       fetchRecommendations: { _ in
         [MediaInfo(tmdb_id: 10, source: "themoviedb", title: "卡片", type: "电影",
@@ -3906,6 +3905,26 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertNotEqual(cached.cacheType, .none)
     let requests = await count(path)
     XCTAssertEqual(requests, 1)
+  }
+
+  func testShelfCleanupNamespaceChangesOnlyWhenReplacementBecomesActive() async throws {
+    let manager = try await login()
+    let id = try XCTUnwrap(manager.recordID)
+    let store = try shelfStore()
+    let publisher = shelf(manager, store: store)
+    await publisher.refreshNow()
+    let initial = try XCTUnwrap(try store.loadState()?.activeSessionID)
+
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let updated = manager.session.imageNamespace
+    XCTAssertNotEqual(updated, initial)
+    XCTAssertEqual(manager.store.index.account(id)?.imageNamespace, initial)
+    XCTAssertEqual(try store.loadState()?.activeSessionID, initial)
+
+    await publisher.refreshNow()
+    XCTAssertEqual(try store.loadState()?.activeSessionID, updated)
+    let persisted = SessionStore(defaults: defaults, keychain: keychain)
+    XCTAssertEqual(persisted.index.account(id)?.imageNamespace, updated)
   }
 
   func testShelfRefreshSurvivesVerifiedRenewalButNotRejectionOrAccountChange() async throws {
@@ -4440,7 +4459,7 @@ extension SessionAccountOwnershipTests {
       await stub.respond("/media/\(id)", json: #"{"tmdb_id":\#(id),"type":"电影","title":"卡片"}"#)
     }
     let publisher = TopShelfManager(
-      manager: manager, store: store, defaults: defaults, fetchSources: { [] },
+      manager: manager, store: store, fetchSources: { [] },
       fetchRecommendations: { _ in cards },
       fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
       storeToken: { _, _ in true }, notifyChange: {})

@@ -553,14 +553,11 @@ final class TopShelfRefreshClientTests: XCTestCase {
     service.replaceSessionForTesting(
       baseURL: "http://shelf.local/mp", token: "test", currentUser: user)
     service.settingsForTesting = try JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
-    let suiteName = "top-shelf-identity-\(UUID())"
-    let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-    defer { defaults.removePersistentDomain(forName: suiteName) }
     let media = MediaInfo(
       tmdb_id: 1, source: "custom", media_id: "id+0/中文", title: "卡片0",
       type: "电影+原声", poster_path: "http://image.local/0.jpg")
     let manager = TopShelfManager(
-      manager: service.fixtureManager, store: store, defaults: defaults,
+      manager: service.fixtureManager, store: store,
       fetchSources: { [] }, fetchRecommendations: { _ in [media] }, fetchDetail: { $0 },
       fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
       },
@@ -806,8 +803,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
       avatar: nil)
     service.replaceSessionForTesting(
       baseURL: "http://shelf.local/mp", token: "test", currentUser: token)
-    let defaults = UserDefaults(suiteName: "top-shelf-ui-\(UUID())")!
-    let manager = TopShelfManager(manager: service.fixtureManager, store: store, defaults: defaults)
+    let manager = TopShelfManager(manager: service.fixtureManager, store: store)
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
     for page: SystemSettingsPage in [

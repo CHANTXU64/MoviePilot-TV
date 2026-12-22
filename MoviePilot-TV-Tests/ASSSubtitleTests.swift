@@ -4,7 +4,7 @@ import CoreText
 
 @testable import MoviePilot_TV
 
-/// 阶段 5：libass 字幕自带样式。覆盖读屏文字提取、载入参数、账号设置兼容和真实渲染。
+/// 验证 libass 字幕自带样式的读屏文字提取、载入参数、账号设置兼容和实际渲染。
 final class ASSSubtitleTests: XCTestCase {
 
   // MARK: - 读屏文字

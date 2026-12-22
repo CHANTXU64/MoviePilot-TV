@@ -20,7 +20,7 @@ final class TopShelfExploreTests: XCTestCase {
     suite = "TopShelfExploreTests-\(UUID())"
     defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
     store = TopShelfSharedStore(containerURL: directory)
-    service = APIService.isolatedTestingInstance()
+    service = APIService.testingInstance(defaults: defaults)
     service.replaceSessionForTesting(
       baseURL: "http://explore.local/mp", token: "test", currentUser: token())
     service.settingsForTesting = try JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
@@ -45,7 +45,7 @@ final class TopShelfExploreTests: XCTestCase {
 
   private func manager() -> TopShelfManager {
     TopShelfManager(
-      manager: service.fixtureManager, store: store, defaults: defaults,
+      manager: service.fixtureManager, store: store,
       storeToken: { _, _ in true }, notifyChange: {})
   }
 
@@ -84,7 +84,7 @@ final class TopShelfExploreTests: XCTestCase {
     var saved = ExploreConfiguration()
     saved.tmdbGenre = "18"
     saved.tmdbSortBy = "vote_average.desc"
-    manager.select(TopShelfSelection(exploration: saved))
+    manager.select(TopShelfSelection(exploration: saved), from: service)
     let draft = ExploreViewModel(apiService: service, configuration: saved, sourcePolicy: .topShelf)
     let genre = try XCTUnwrap(draft.settingsFields.first { $0.id == "genre" })
     genre.value.wrappedValue = .string("35")
@@ -99,15 +99,15 @@ final class TopShelfExploreTests: XCTestCase {
     try XCTUnwrap(draft.settingsFields.first { $0.id == "type" }).value.wrappedValue = .string(
       "电视剧")
     XCTAssertEqual(draft.tmdbSortBy, "popularity.desc", "类型变化不能提交已隐藏的电影排序")
-    manager.select(TopShelfSelection(exploration: draft.configuration))
+    manager.select(TopShelfSelection(exploration: draft.configuration), from: service)
     let restoredManager = self.manager()
     XCTAssertEqual(restoredManager.selection?.exploration, draft.configuration)
     draft.tmdbGenre = "16"
     XCTAssertNotEqual(manager.selection?.exploration, draft.configuration)
     let committed = try XCTUnwrap(manager.selection?.exploration)
-    manager.select(TopShelfSelection(shelfID: "recommend/tmdb_trending", title: "流行趋势"))
+    manager.select(TopShelfSelection(shelfID: "recommend/tmdb_trending", title: "流行趋势"), from: service)
     XCTAssertEqual(self.manager().savedExploration, committed, "切换模式不丢失已保存的筛选")
-    manager.select(nil)
+    manager.select(nil, from: service)
     XCTAssertNil(self.manager().selection)
     XCTAssertEqual(self.manager().savedExploration, committed, "关闭主屏展示也保留探索设置")
   }
@@ -130,7 +130,7 @@ final class TopShelfExploreTests: XCTestCase {
       "opaque": .string("保留未知值"),
     ]
     let manager = manager()
-    manager.select(TopShelfSelection(exploration: saved))
+    manager.select(TopShelfSelection(exploration: saved), from: service)
     let ui = try JSONDecoder().decode([JSONValue].self, from: Data(#"""
       [
         {"component":"VSelect","props":{"model":"category","label":"新版分类","items":["all","chosen","new"]}},
@@ -164,14 +164,14 @@ final class TopShelfExploreTests: XCTestCase {
     draft.setPluginFilter("company", value: .int(12))
     try XCTUnwrap(draft.settingsFields.first { $0.id == "category" }).value.wrappedValue = .string("new")
     XCTAssertEqual(draft.pluginFilterValues["company"], .null, "使用新版依赖定义")
-    manager.select(TopShelfSelection(exploration: draft.configuration))
+    manager.select(TopShelfSelection(exploration: draft.configuration), from: service)
     XCTAssertEqual(self.manager().savedExploration, draft.configuration)
   }
 
   func testNormalExploreReloadsFromFieldChangesWithoutChangingSavedShelf() async throws {
     let manager = manager()
     let saved = TopShelfSelection(exploration: ExploreConfiguration(source: .douban))
-    manager.select(saved)
+    manager.select(saved, from: service)
     let browse = ExploreViewModel(apiService: service)
     for _ in 0..<60 {
       if browse.paginator?.items.isEmpty == false { break }
@@ -239,7 +239,7 @@ final class TopShelfExploreTests: XCTestCase {
       config.anilistGenre = "Science Fiction"
       config.pluginFilterValues["tags"] = .array([.string("A+B"), .string("中文 & x=y")])
       let manager = manager()
-      manager.select(TopShelfSelection(exploration: config))
+      manager.select(TopShelfSelection(exploration: config), from: service)
       await manager.refreshNow()
       let appState = try XCTUnwrap(store.loadState())
       XCTAssertEqual(appState.snapshot?.items.count, 1, source.title)
@@ -269,7 +269,7 @@ final class TopShelfExploreTests: XCTestCase {
   func testSubscriptionSharesPublishMediaDetailsAndDeduplicateMediaAcrossAuthors() async throws {
     TopShelfExploreURLProtocol.duplicates = true
     let manager = manager()
-    manager.select(TopShelfSelection(exploration: ExploreConfiguration(source: .subscriptionShare)))
+    manager.select(TopShelfSelection(exploration: ExploreConfiguration(source: .subscriptionShare)), from: service)
     await manager.refreshNow()
     let app = try XCTUnwrap(store.loadState()?.snapshot)
     XCTAssertEqual(app.items.count, 2, "同影片同季的不同分享人只占一张，不同季保留")
@@ -308,7 +308,7 @@ final class TopShelfExploreTests: XCTestCase {
 
   func testSharePermissionRevocationWithdrawsExtensionConfigurationAndCards() async throws {
     let manager = manager()
-    manager.select(TopShelfSelection(exploration: ExploreConfiguration(source: .subscriptionShare)))
+    manager.select(TopShelfSelection(exploration: ExploreConfiguration(source: .subscriptionShare)), from: service)
     manager.start(refreshImmediately: false)
     await manager.refreshNow()
     XCTAssertNotNil(store.presentation(at: Date()))

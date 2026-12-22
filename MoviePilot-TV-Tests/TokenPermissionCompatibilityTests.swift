@@ -640,7 +640,8 @@ extension TokenPermissionCompatibilityTests {
 
     func formatVersion() throws -> Int? {
       let snapshot = APIServicePersistenceSnapshot.capture()
-      let stored = try XCTUnwrap(snapshot.keychainRecord ?? snapshot.defaultsRecord)
+      let key = SessionStore.recordKey(try XCTUnwrap(apiRoot.recordID))
+      let stored = try XCTUnwrap(snapshot.accountKeychain[key] ?? snapshot.accountDefaults[key] as? String)
       let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(stored.utf8)) as? [String: Any])
       return json["formatVersion"] as? Int
     }
@@ -652,15 +653,12 @@ extension TokenPermissionCompatibilityTests {
     api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-    let suite = UUID().uuidString
-    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
     defer {
       try? FileManager.default.removeItem(at: folder)
-      defaults.removePersistentDomain(forName: suite)
     }
     let store = TopShelfSharedStore(containerURL: folder)
     let manager = TopShelfManager(
-      manager: api.fixtureManager, store: store, defaults: defaults, fetchSources: { [] },
+      manager: api.fixtureManager, store: store, fetchSources: { [] },
       fetchRecommendations: { _ in
         [MediaInfo(tmdb_id: 17, title: "电影", type: "电影", poster_path: "https://images.local/17.jpg")]
       },

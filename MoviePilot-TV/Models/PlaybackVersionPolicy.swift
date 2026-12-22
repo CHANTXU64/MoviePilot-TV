@@ -472,20 +472,20 @@ struct PlaybackVersionStore {
   private let storage: Storage
   private let limit: Int
 
-  static var disabled: Self { Self(storage: .disabled, limit: 200) }
+  static var disabled: Self { Self(storage: .disabled, limit: PlaybackMemoryCodec.entryLimit) }
 
   private init(storage: Storage, limit: Int) {
     self.storage = storage
     self.limit = limit
   }
 
-  init(accountData: AccountDataScope, limit: Int = 200) {
+  init(accountData: AccountDataScope, limit: Int = PlaybackMemoryCodec.entryLimit) {
     storage = .account(accountData)
     self.limit = limit
   }
 
   #if TESTING
-    init(profile: String?, defaults: UserDefaults = .standard, limit: Int = 200) {
+    init(profile: String?, defaults: UserDefaults = .standard, limit: Int = PlaybackMemoryCodec.entryLimit) {
       storage = .standalone(profile: profile?.nilIfBlank, defaults: defaults)
       self.limit = limit
     }
@@ -501,16 +501,16 @@ struct PlaybackVersionStore {
     }
   }
 
-  private func readData() -> Data? {
+  private func readData() throws -> Data? {
     switch storage {
     case .account(let scope):
-      return scope.data(for: .playbackVersionMemory)
+      return try scope.readData(for: .playbackVersionMemory)
     case .disabled:
       return nil
     #if TESTING
       case .standalone(let profile, let defaults):
         guard let profile else { return nil }
-        return defaults.data(forKey: AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: profile))
+        return try PlaybackMemoryFiles(defaults: defaults).read(.playbackVersionMemory, profile: profile)
     #endif
     }
   }
@@ -525,19 +525,13 @@ struct PlaybackVersionStore {
     #if TESTING
       case .standalone(let profile, let defaults):
         guard let profile else { return false }
-        let key = AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: profile)
-        if let data {
-          defaults.set(data, forKey: key)
-        } else {
-          defaults.removeObject(forKey: key)
-        }
-        return true
+        return PlaybackMemoryFiles(defaults: defaults).save(data, for: .playbackVersionMemory, profile: profile, policy: policy)
     #endif
     }
   }
 
-  private var memory: Memory {
-    guard let data = readData() else { return Memory() }
+  private func loadMemory() throws -> Memory {
+    guard let data = try readData().flatMap(PlaybackMemoryCodec.json) else { return Memory() }
     let decoder = JSONDecoder()
     if let decoded = try? decoder.decode(Memory.self, from: data) { return decoded }
     // 旧版只有单条目数组，等下次有写入时再一并保存。
@@ -546,8 +540,8 @@ struct PlaybackVersionStore {
 
   private func save(_ memory: Memory, policy: AccountPreferenceWritePolicy) -> Bool {
     let trimmed = Memory(items: Array(memory.items.suffix(limit)), series: Array(memory.series.suffix(limit)))
-    guard let data = try? JSONEncoder().encode(trimmed) else { return false }
-    return writeData(data, policy: policy)
+    if trimmed.items.isEmpty && trimmed.series.isEmpty { return writeData(nil, policy: policy) }
+    return PlaybackMemoryCodec.write(trimmed) { writeData($0, policy: policy) }
   }
 
   private func isSkipped(_ sourceID: String, for file: ServerFileRef) -> Bool {
@@ -559,7 +553,7 @@ struct PlaybackVersionStore {
   func preference(
     for file: ServerFileRef, series: TrackMemoryStore.Identity? = nil, in sources: [ServerMediaSource] = []
   ) -> PlaybackVersionPolicy.Preference {
-    let saved = memory
+    guard let saved = try? loadMemory() else { return .automatic }
     if let entry = saved.items.last(where: { $0.file == file }), !isSkipped(entry.sourceID, for: file) {
       if series == nil { return .remembered(entry.sourceID) }
       if let index = PlaybackVersionPolicy.UniqueIDs(sources)[entry.sourceID],
@@ -580,7 +574,7 @@ struct PlaybackVersionStore {
     in sources: [ServerMediaSource] = []
   ) {
     guard hasStorage, file.server.nilIfBlank != nil, file.itemID.nilIfBlank != nil, sourceID.nilIfBlank != nil else { return }
-    var saved = memory
+    guard var saved = try? loadMemory() else { return }
     saved.items.removeAll { $0.file == file }
     saved.items.append(Entry(file: file, sourceID: sourceID))
     if let series, let source = PlaybackVersionPolicy.seriesCandidates(sources).first(where: { $0.id == sourceID }) {
@@ -595,25 +589,28 @@ struct PlaybackVersionStore {
   /// 待核对期间不改写磁盘，仅在当前实例内存里跳过该坏源，返回是否已生效（已落盘或本实例已跳过）。
   @discardableResult
   func forget(_ sourceID: String, for file: ServerFileRef) -> Bool {
-    guard hasStorage else { return false }
-    var saved = memory
-    guard let index = saved.items.firstIndex(where: { $0.file == file && $0.sourceID == sourceID }) else { return true }
-    saved.items.remove(at: index)
-    if save(saved, policy: .maintenance) {
-      if case .account(let scope) = storage {
-        scope.clearSkippedPlaybackVersions(for: file)
-      }
-      return true
-    }
-    if case .account(let scope) = storage {
-      return scope.skipPlaybackVersion(sourceID, for: file)
-    }
-    return false
+    if removeIfUnchanged(sourceID, for: file) { return true }
+    guard case .account(let scope) = storage else { return false }
+    return scope.skipPlaybackVersion(sourceID, for: file)
   }
 
-  func clear() {
-    if writeData(nil, policy: .userIntent), case .account(let scope) = storage {
-      scope.clearSkippedPlaybackVersions()
+  /// 补写只在原记录已变化或删除落盘时完成。失败时继续保留当前实例的跳过项。
+  func removeIfUnchanged(_ sourceID: String, for file: ServerFileRef) -> Bool {
+    guard hasStorage else { return false }
+    guard var saved = try? loadMemory() else { return false }
+    guard let index = saved.items.firstIndex(where: { $0.file == file && $0.sourceID == sourceID }) else { return true }
+    saved.items.remove(at: index)
+    guard save(saved, policy: .maintenance) else { return false }
+    if case .account(let scope) = storage {
+      scope.clearSkippedPlaybackVersions(for: file)
     }
+    return true
+  }
+
+  @discardableResult
+  func clear() -> Bool {
+    guard writeData(nil, policy: .userIntent) else { return false }
+    if case .account(let scope) = storage { scope.clearSkippedPlaybackVersions() }
+    return true
   }
 }

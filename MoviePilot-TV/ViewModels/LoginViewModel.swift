@@ -59,7 +59,7 @@ class LoginViewModel: ObservableObject {
         reason: .mfaUnsupported
       )
       showsMFAUnsupportedNotice = true
-      errorMessage = "当前账号已开启 MFA，TV 端暂不支持，请关闭 MFA 后重试"
+      errorMessage = LoginFailureMessage.text(for: APIError.mfaUnsupported)
       return false
     } catch APIError.credentialsRejected {
       manager.updateLoginDraft(
@@ -69,11 +69,25 @@ class LoginViewModel: ObservableObject {
         reason: .credentialsRejected
       )
       showsMFAUnsupportedNotice = false
-      errorMessage = "用户名或密码错误"
+      errorMessage = LoginFailureMessage.text(for: APIError.credentialsRejected)
       return false
     } catch {
-      errorMessage = "登录失败: \(error.localizedDescription)"
+      errorMessage = LoginFailureMessage.text(for: error)
       return false
+    }
+  }
+}
+
+/// 登录失败时给用户看的原因，登录页和多账号的登录表单共用。
+enum LoginFailureMessage {
+  static func text(for error: Error) -> String {
+    switch error as? APIError {
+    case .mfaUnsupported?:
+      return "当前账号已开启 MFA，TV 端暂不支持，请关闭 MFA 后重试"
+    case .credentialsRejected?:
+      return "用户名或密码错误"
+    default:
+      return "登录失败: \(error.localizedDescription)"
     }
   }
 }

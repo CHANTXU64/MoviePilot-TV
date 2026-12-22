@@ -20,7 +20,7 @@ struct SystemView: View {
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.topShelfPresentation) private var topShelfPresentation
   @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-  @AppStorage(FocusEmphasis.storageKey) private var focusEmphasisEnabled = FocusEmphasis.defaultEnabled
+  @Environment(\.accountBook) private var accountBook
   @StateObject private var viewModel: SystemViewModel
   @StateObject private var recommendViewModel: RecommendViewModel
   @StateObject private var topShelfExplore: ExploreViewModel
@@ -42,6 +42,10 @@ struct SystemView: View {
   @State private var revokingPlaintext: APIServiceSessionSnapshot?
   @State private var clearingMemory: (kind: SystemViewModel.PlaybackMemory, snapshot: APIServiceSessionSnapshot)?
   @State private var showsEpisodeTrialRule = false
+  /// 等待确认的退出登录或移除账号。
+  @State private var accountConfirmation: AccountConfirmation?
+  /// 盖在设置页上的添加账号、重新登录表单。
+  @State private var accountForm: AccountFormRequest?
   /// 「货架与顺序」「数据源与顺序」是否处于排序模式；同一时间只有一个排序页在前台。
   @State private var isOrderingContent = false
   /// 排序模式里当前拿起的行（货架或数据源 id）；拿起时返回键先放下。
@@ -187,9 +191,21 @@ struct SystemView: View {
       revokingPlaintext = nil
       clearingMemory = nil
       showsEpisodeTrialRule = false
+      accountConfirmation = nil
+      accountForm = nil
     }
     .onChange(of: pendingPage) { _, _ in
       consumePendingPage()
+    }
+    .onChange(of: accountBook?.currentAccountID) { _, id in
+      guard id != nil else { return }
+      if route.last == .connection {
+        showLogoutConfirmation = false
+        revokingPlaintext = nil
+        pop()
+      } else if focusedItem == .connection {
+        focusedItem = .accounts
+      }
     }
     .onChange(of: isSelected) { _, selected in
       guard selected else { return }
@@ -201,6 +217,7 @@ struct SystemView: View {
     }
     .task(id: shouldCheckVersions) {
       guard shouldCheckVersions else { return }
+      if activePage == .playback { viewModel.reloadPlaybackSettings() }
       async let appUpdate: Void = viewModel.checkAppUpdateIfNeeded()
       async let compatibility: Void = viewModel.checkCompatibilityManifestIfNeeded()
       _ = await (appUpdate, compatibility)
@@ -219,6 +236,21 @@ struct SystemView: View {
     }
     .sheet(isPresented: $showsEpisodeTrialRule) {
       EpisodeTrialRuleSheet(service: apiService.sessionScope.episodeTrial, apiService: apiService)
+    }
+    .fullScreenCover(item: $accountForm) { request in
+      if let accountBook {
+        AccountSignInView(
+          book: accountBook,
+          mode: request.mode,
+          onCancel: { accountForm = nil },
+          onFinish: { accountForm = nil }
+        )
+        .background(AppBackground())
+      }
+    }
+    .accountConfirmationAlert($accountConfirmation, book: accountBook) { _ in
+      // 移除的是其他账号时，那一行消失，焦点交给当前账号。移除当前账号后整个设置页会换掉。
+      focusFirstItem(on: .accounts)
     }
     .sheet(item: $selectedDetail) { detail in
       // 更新历史和日志详情共用这一个 item sheet，写法与版本更新历史相同。
@@ -277,14 +309,23 @@ struct SystemView: View {
   }
 
   private func preview(for page: SystemSettingsPage, focusedItem: SystemSettingsFocus?) -> some View {
-    // 状态区只在根页面显示；进入二级页面时左侧说明属于那一页，跟着显示会显得乱。
-    let statusLines = page == .root ? viewModel.versionStatusLines : []
+    let statusLines: [String] = switch page {
+    case .root: viewModel.versionStatusLines
+    case .playback: viewModel.playbackMemoryStatusLine.map { [$0] } ?? []
+    default: []
+    }
 
     return VStack(spacing: 0) {
-      Image("SettingsLogoGlass")
-        .resizable()
-        .scaledToFit()
-        .frame(width: 660, height: 440)
+      // 聚焦账号时，图标换成这个账号的大头像；账号页再列出服务器、身份和登录信息。
+      if let account = previewAccount(for: page, focusedItem: focusedItem) {
+        AccountSettingsPreview(account: account, showsDetails: page == .accounts,
+          currentVersion: account.id == accountBook?.currentAccountID ? viewModel.backendVersionText : nil)
+      } else {
+        Image("SettingsLogoGlass")
+          .resizable()
+          .scaledToFit()
+          .frame(width: 660, height: 440)
+      }
 
       if !statusLines.isEmpty {
         VStack(spacing: 6) {
@@ -313,6 +354,15 @@ struct SystemView: View {
     }
   }
 
+  private func previewAccount(for page: SystemSettingsPage, focusedItem: SystemSettingsFocus?) -> AccountSummary? {
+    guard let accountBook else { return nil }
+    switch (page, focusedItem) {
+    case (.root, .accounts?): return accountBook.currentAccount
+    case (.accounts, .account(let id)?): return accountBook.account(id)
+    default: return nil
+    }
+  }
+
   private func slidingPage(_ page: SystemSettingsPage, isActive: Bool) -> some View {
     pageView(page, isActive: isActive)
       .frame(width: Self.listWidth, alignment: .top)
@@ -320,6 +370,7 @@ struct SystemView: View {
       .allowsHitTesting(isActive)
       .systemSettingsExitCommand(
         isEnabled: !topShelfPresentation.blocksInteraction && isSelected && isActive && page != .root && clearingMemory == nil
+          && accountConfirmation == nil && accountForm == nil
       ) {
         guard revokingPlaintext == nil, !PresentationReadyAction.isModalPresenting else { return }
         // 排序时拿起了一行：返回键先放下，留在本页。
@@ -354,6 +405,10 @@ struct SystemView: View {
                 rootPage
               case .connection:
                 connectionPage
+              case .accounts:
+                if let accountBook {
+                  accountsPage(accountBook)
+                }
               case .mediaSourceSelection:
                 if apiService.accessPolicy.canSearchMedia {
                   mediaSourceSelectionPage
@@ -421,7 +476,8 @@ struct SystemView: View {
           // 会同时触发 scrollTo(top)，随后焦点恢复又滚回原行，形成"先上滑再下滑"。
           isEnabled: !topShelfPresentation.blocksInteraction && isSelected && isActive && page == .root
             && !showAppInfo && updateNotice == nil && selectedDetail == nil
-            && !showLogoutConfirmation && clearingMemory == nil && !showsEpisodeTrialRule,
+            && !showLogoutConfirmation && clearingMemory == nil && !showsEpisodeTrialRule
+            && accountConfirmation == nil && accountForm == nil,
           onExitPress: {
             focusedItem = nil
             withAnimation(.easeInOut(duration: 0.24)) {
@@ -435,6 +491,19 @@ struct SystemView: View {
 
   private var rootPage: some View {
     VStack(spacing: 38) {
+      // 所有账号都有这一组，不看权限。
+      if let current = accountBook?.currentAccount {
+        section("账号") {
+          Button {
+            push(.accounts)
+          } label: {
+            AccountRowLabel(account: current, avatarSize: 72, accessory: .disclosure)
+          }
+          .focused($focusedItem, equals: .accounts)
+        }
+        .defaultFocus($focusedItem, .accounts)
+      }
+
       if canConfigureExplore && topShelfManager.isAvailableForCurrentBackend {
         topShelfSettings
       }
@@ -572,8 +641,12 @@ struct SystemView: View {
         if colorSchemeContrast == .increased {
           // 系统「增强对比度」打开时一直生效，开关关不掉。
           readOnlySettingRow("聚焦增强显示", value: "已随系统打开", focus: .focusEmphasis)
+        } else if !apiService.accountData.hasPreferenceAccount {
+          readOnlySettingRow(
+            "聚焦增强显示", value: "暂不可用", focus: .focusEmphasis,
+            accessibilityHint: "账号信息恢复后才能修改")
         } else {
-          Toggle("聚焦增强显示", isOn: $focusEmphasisEnabled)
+          Toggle("聚焦增强显示", isOn: $viewModel.focusEmphasisEnabled)
             .font(.body.bold())
             .focused($focusedItem, equals: .focusEmphasis)
         }
@@ -665,13 +738,16 @@ struct SystemView: View {
         }
       }
 
-      section("连接与APP信息") {
-        Button {
-          push(.connection)
-        } label: {
-          row("连接", value: viewModel.storageDescription, showsDisclosure: true)
+      // 当前登录还没有账号记录时，保留「连接」页供用户核对地址和退出登录。
+      section(accountBook?.currentAccount == nil ? "连接与APP信息" : "关于") {
+        if accountBook?.currentAccount == nil {
+          Button {
+            push(.connection)
+          } label: {
+            row("连接", value: viewModel.storageDescription, showsDisclosure: true)
+          }
+          .focused($focusedItem, equals: .connection)
         }
-        .focused($focusedItem, equals: .connection)
 
         Button {
           showAppInfo = true
@@ -705,16 +781,9 @@ struct SystemView: View {
   }
 
   private var connectionPage: some View {
-    VStack(spacing: 38) {
+    let page = VStack(spacing: 38) {
       section("登录凭据") {
-        if viewModel.plaintextPermission.canRevoke {
-          Button {
-            revokingPlaintext = apiService.sessionSnapshot()
-          } label: {
-            row("撤回明文保存授权", value: viewModel.plaintextPermission == .server ? "此服务器" : "当前账号")
-          }
-          .focused($focusedItem, equals: .revokePlaintext)
-        }
+        revokePlaintextRow
 
         Button {
           showLogoutConfirmation = true
@@ -731,9 +800,6 @@ struct SystemView: View {
 
         VStack(spacing: 24) {
           staticRow("登录状态", viewModel.storageDescription)
-          if viewModel.plaintextPermission == .inherited {
-            staticRow("明文保存", "管理员已允许")
-          }
           staticRow("服务器", viewModel.serverURL.isEmpty ? "未连接" : viewModel.serverURL)
           staticRow("登录用户", viewModel.username.isEmpty ? "未知" : viewModel.username)
           staticRow("MoviePilot 版本", viewModel.backendVersionText)
@@ -741,36 +807,155 @@ struct SystemView: View {
       }
       .padding(.leading, 16)
     }
-    .onChange(of: apiService.session.credentialID) { _, _ in revokingPlaintext = nil }
-    .onChange(of: viewModel.plaintextPermission.canRevoke) { _, canRevoke in
-      // 撤回按钮消失后，焦点明确交给「退出登录」，不让系统落到侧边栏。
-      guard !canRevoke, isSelected, route.last == .connection, apiService.isLoggedIn else { return }
-      focusFirstItem(on: .connection)
-    }
-    .alert(
-      viewModel.plaintextPermission == .server ? "撤回此服务器的明文保存授权？" : "撤回明文保存授权？",
-      isPresented: Binding(get: { revokingPlaintext != nil }, set: { if !$0 { revokingPlaintext = nil } }),
-      presenting: revokingPlaintext
-    ) { snapshot in
-      Button("取消", role: .cancel) {}
-      Button("撤回", role: .destructive) {
-        viewModel.revokePlaintextConsent(for: snapshot)
+    return withPlaintextRevocation(page, on: .connection)
+      .alert("退出登录", isPresented: $showLogoutConfirmation) {
+        Button("取消", role: .cancel) {}
+        Button("确认退出登录", role: .destructive) {
+          viewModel.logout()
+        }
+      } message: {
+        Text("确定要退出当前账号吗？")
       }
-    } message: { _ in
-      if viewModel.storageLocation == .userDefaults {
-        Text("本机保存的明文密码将被删除，下次需重新登录。")
-      } else {
-        Text("钥匙串中的登录信息不受影响。")
+  }
+
+  /// 账号页左侧显示焦点所在账号的连接信息。
+  private func accountsPage(_ book: any AccountBook) -> some View {
+    let page = VStack(spacing: 38) {
+      Text("任何使用这台 Apple TV 的人都能切换到已保存登录信息的账号。如需限制使用，请在用完后退出登录。")
+        .font(.callout)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+      section("账号") {
+        ForEach(book.accounts) { account in
+          let isCurrent = account.id == book.currentAccountID
+          Button {
+            selectAccount(account, in: book)
+          } label: {
+            AccountRowLabel(account: account, accessory: isCurrent ? .current : .none)
+          }
+          .focused($focusedItem, equals: .account(account.id))
+          .contextMenu {
+            if isCurrent {
+              Button {
+                accountConfirmation = .logout(account)
+              } label: {
+                Label("退出登录", systemImage: AppSymbol.signOut)
+              }
+            } else {
+              Button {
+                selectAccount(account, in: book)
+              } label: {
+                Label("切换到此账号", systemImage: AppSymbol.switchAccount)
+              }
+            }
+            Button(role: .destructive) {
+              accountConfirmation = .remove(account)
+            } label: {
+              Label("移除账号", systemImage: AppSymbol.delete)
+            }
+          }
+        }
+
+        Button {
+          let server = (book.currentAccount ?? book.lastUsedAccount)?.serverURL
+          accountForm = AccountFormRequest(mode: .add(defaultServerURL: server ?? viewModel.serverURL))
+        } label: {
+          HStack(spacing: 24) {
+            Image(systemName: AppSymbol.addAccount)
+              .font(.title3)
+              .frame(width: 64, height: 64)
+            Text("添加账号")
+              .font(.body.bold())
+            Spacer()
+          }
+          .padding(.vertical, 6)
+        }
+        .focused($focusedItem, equals: .addAccount)
+      }
+
+      if let current = book.currentAccount {
+        section("当前账号") {
+          revokePlaintextRow
+
+          Button {
+            accountConfirmation = .logout(current)
+          } label: {
+            row("退出登录")
+          }
+          .focused($focusedItem, equals: .logout)
+
+          Button(role: .destructive) {
+            accountConfirmation = .remove(current)
+          } label: {
+            row("移除此账号")
+          }
+          .focused($focusedItem, equals: .removeCurrentAccount)
+        }
+      }
+
+      if book.accounts.count >= 2 {
+        section("启动") {
+          Toggle(
+            "启动时选择账号",
+            isOn: Binding(
+              get: { book.selectsAccountAtLaunch },
+              set: { book.selectsAccountAtLaunch = $0 }
+            )
+          )
+          .font(.body.bold())
+          .focused($focusedItem, equals: .selectAccountAtLaunch)
+        }
       }
     }
-    .alert("退出登录", isPresented: $showLogoutConfirmation) {
-      Button("取消", role: .cancel) {}
-      Button("确认退出登录", role: .destructive) {
-        viewModel.logout()
-      }
-    } message: {
-      Text("确定要退出当前账号吗？")
+    return withPlaintextRevocation(page, on: .accounts)
+  }
+
+  private func selectAccount(_ account: AccountSummary, in book: any AccountBook) {
+    guard account.id != book.currentAccountID else { return }
+    if let target = book.switchAccount(to: account.id) {
+      accountForm = AccountFormRequest(mode: .relogin(target))
     }
+  }
+
+  @ViewBuilder
+  private var revokePlaintextRow: some View {
+    if viewModel.plaintextPermission.canRevoke {
+      Button {
+        revokingPlaintext = apiService.sessionSnapshot()
+      } label: {
+        row("撤回明文保存授权", value: "当前账号")
+      }
+      .focused($focusedItem, equals: .revokePlaintext)
+    }
+  }
+
+  /// 「撤回明文保存授权」的确认和撤回后的焦点。连接页和账号页不会同时出现，各挂一份。
+  private func withPlaintextRevocation(_ content: some View, on page: SystemSettingsPage) -> some View {
+    content
+      .onChange(of: apiService.session.credentialID) { _, _ in revokingPlaintext = nil }
+      .onChange(of: viewModel.plaintextPermission.canRevoke) { _, canRevoke in
+        // 撤回按钮消失后，焦点明确交给「退出登录」，不让系统落到侧边栏。
+        guard !canRevoke, isSelected, route.last == page, apiService.isLoggedIn else { return }
+        DispatchQueue.main.async { focusedItem = .logout }
+      }
+      .alert(
+        "撤回当前账号的明文保存授权？",
+        isPresented: Binding(get: { revokingPlaintext != nil }, set: { if !$0 { revokingPlaintext = nil } }),
+        presenting: revokingPlaintext
+      ) { snapshot in
+        Button("取消", role: .cancel) {}
+        Button("撤回", role: .destructive) {
+          if !viewModel.revokePlaintextConsent(for: snapshot) {
+            notificationManager.show(message: "未能撤回明文保存授权，请重试。", type: .error)
+          }
+        }
+      } message: { _ in
+        if viewModel.storageLocation == .userDefaults {
+          Text("本机保存的当前账号明文密码和登录令牌将被删除，下次需重新登录。")
+        } else {
+          Text("钥匙串中的登录信息不受影响。")
+        }
+      }
   }
 
   private var appInfoSheet: some View {
@@ -884,7 +1069,7 @@ struct SystemView: View {
 
   private var topShelfSelectionPage: some View {
     section(nil) {
-      Button { topShelfManager.select(nil) } label: {
+      Button { topShelfManager.select(nil, from: apiService) } label: {
         row("不显示", value: visibleTopShelfSelection == nil ? "已选择" : nil)
       }
       .focused($focusedItem, equals: .topShelfDisabled)
@@ -908,7 +1093,7 @@ struct SystemView: View {
   private var topShelfRecommendationsPage: some View {
     section(nil) {
       ForEach(topShelfSelectionOptions) { selection in
-        Button { topShelfManager.select(selection) } label: {
+        Button { topShelfManager.select(selection, from: apiService) } label: {
           row(selection.title, value: visibleTopShelfSelection == selection ? "已选择" : nil)
         }
         .focused($focusedItem, equals: .topShelfSource(selection.shelfID))
@@ -948,7 +1133,7 @@ struct SystemView: View {
       } label: { row("重置筛选") }
         .focused($focusedItem, equals: .topShelfExploreReset)
       Button {
-        topShelfManager.select(TopShelfSelection(exploration: topShelfExplore.configuration))
+        topShelfManager.select(TopShelfSelection(exploration: topShelfExplore.configuration), from: apiService)
         pop()
       } label: { row("保存") }
         .disabled(topShelfExplore.selectedSource == .subscriptionShare && !apiService.accessPolicy.canViewShares)
@@ -1019,11 +1204,7 @@ struct SystemView: View {
         isEnabled: { shelf in recommendViewModel.enableConfig[shelf.id] == true },
         isOrdering: isOrderingContent,
         movingID: $movingContentID,
-        onToggle: { shelf, enabled in
-          var config = recommendViewModel.enableConfig
-          config[shelf.id] = enabled
-          recommendViewModel.saveEnableConfig(config)
-        },
+        onToggle: { shelf, enabled in recommendViewModel.setShelfEnabled(enabled, for: shelf.id) },
         onReorder: { recommendViewModel.saveShelfOrder($0) },
         focus: { .recommendationShelf($0.id) },
         focusedItem: $focusedItem
@@ -1629,7 +1810,9 @@ struct SystemView: View {
     let target: SystemSettingsFocus
     switch poppedPage {
     case .connection, .root:
-      target = .connection
+      target = accountBook?.currentAccount == nil ? .connection : .accounts
+    case .accounts:
+      target = .accounts
     case .changelog:
       target = .changelog
     case .licenses:
@@ -1671,6 +1854,9 @@ struct SystemView: View {
       target = .preloadTMDBDetails
     case .connection:
       target = viewModel.plaintextPermission.canRevoke ? .revokePlaintext : .logout
+    case .accounts:
+      let account = accountBook?.currentAccount ?? accountBook?.accounts.first
+      target = account.map { .account($0.id) } ?? .addAccount
     case .changelog:
       target = AppChangelog.latest.map { .changelogVersion($0.version) } ?? .changelog
     case .licenses:
@@ -1720,7 +1906,7 @@ struct SystemView: View {
     switch route.last {
     case .softFilter:
       return .softFilterNone
-    case .root, .connection, .changelog, .licenses, .logs, .mediaSourceSelection, .memoryOptimization,
+    case .root, .connection, .accounts, .changelog, .licenses, .logs, .mediaSourceSelection, .memoryOptimization,
       .siteSelection, .subtitleSiteSelection, .hardFilter, .playback,
       .recommendation, .exploreContent,
       .topShelfSelection, .topShelfRecommendations, .topShelfExplore,
@@ -1733,7 +1919,7 @@ struct SystemView: View {
     switch route.last {
     case .softFilter:
       return .softFilterRule(ruleId)
-    case .root, .connection, .changelog, .licenses, .logs, .mediaSourceSelection, .memoryOptimization,
+    case .root, .connection, .accounts, .changelog, .licenses, .logs, .mediaSourceSelection, .memoryOptimization,
       .siteSelection, .subtitleSiteSelection, .hardFilter, .playback,
       .recommendation, .exploreContent,
       .topShelfSelection, .topShelfRecommendations, .topShelfExplore,
@@ -1828,6 +2014,8 @@ struct SystemView: View {
         return "选择 Apple TV 主屏幕显示的内容。"
       case .connection:
         return "查看当前登录状态、服务器地址和后端连接状态。"
+      case .accounts:
+        return "每个账号有自己的设置、搜索记录和播放记忆。预载详情、内存优化和 1080p 放大、无损环绕声这类设备设置，所有账号共用。"
       case .appInfo:
         return nil
       case .changelog:
@@ -1837,7 +2025,7 @@ struct SystemView: View {
       case .logs:
         return "查看本机保存的应用日志，可按级别和时间筛选，最长保留 7 天。"
       case .allSites, .site, .allSubtitleSites, .subtitleSite, .defaultMediaSource, .mediaSource,
-        .revokePlaintext, .logout,
+        .revokePlaintext, .logout, .account, .addAccount, .removeCurrentAccount, .selectAccountAtLaunch,
         .hardFilterNone, .softFilterNone, .hardFilterRule, .softFilterRule,
         .recommendationShelf, .recommendationOrdering, .recommendationResetOrder,
         .exploreContentOrdering, .exploreContentResetOrder, .exploreSource,
@@ -1895,6 +2083,20 @@ struct SystemView: View {
       return "蓝光原盘的 TrueHD、DTS-HD 等音轨按无损多声道播放，需要接功放或支持 eARC 的回音壁。音响只支持 ARC 时，打开后会失去环绕声，只剩左右两个声道；不确定请保持关闭。"
     case (.memoryOptimization, .memoryOptimizationMode(let mode)):
       return memoryOptimizationModeDescription(for: mode)
+    case (.accounts, .account(let id)):
+      guard let book = accountBook else { break }
+      if id == book.currentAccountID { return "正在使用的账号。长按可以退出登录或移除。" }
+      return book.account(id)?.needsSignIn == true
+        ? "选择后输入密码，即可切换到这个账号。长按可移除。"
+        : "选择即可切换到这个账号。长按可移除。"
+    case (.accounts, .addAccount):
+      return "登录同一台或其他 MoviePilot 上的账号，登录成功后切换过去。"
+    case (.accounts, .logout):
+      return "退出后账号留在列表里，下次使用要重新输入密码。"
+    case (.accounts, .removeCurrentAccount):
+      return "从这台 Apple TV 删除这个账号的登录信息、设置、搜索记录和播放记忆。"
+    case (.accounts, .selectAccountAtLaunch):
+      return "打开后，每次打开 App 先选择账号。从主屏卡片打开时不问。"
     default:
       break
     }
@@ -1904,6 +2106,8 @@ struct SystemView: View {
       return nil
     case .connection:
       return "查看当前登录状态、服务器地址和后端连接状态。"
+    case .accounts:
+      return "管理这台 Apple TV 上的 MoviePilot 账号。"
     case .changelog:
       return "查看 MoviePilot TV 各版本的更新摘要、完整改动和后端兼容版本。"
     case .licenses:
@@ -2000,6 +2204,18 @@ struct SystemView: View {
 
 }
 
+/// 设置页盖上的账号表单。按目标区分，同一个表单重复打开不换身份。
+private struct AccountFormRequest: Identifiable {
+  let mode: AccountSignInView.Mode
+
+  var id: String {
+    switch mode {
+    case .add: "add"
+    case .relogin(let account): "relogin-\(account.id.uuidString)"
+    }
+  }
+}
+
 private enum SystemSettingsDetailItem: Identifiable {
   case changelog(AppChangelogEntry)
   case license(ThirdPartyNotice)
@@ -2020,6 +2236,7 @@ private enum SystemSettingsDetailItem: Identifiable {
 enum SystemSettingsPage: Hashable {
   case root
   case connection
+  case accounts
   case changelog
   case licenses
   case logs
@@ -2041,6 +2258,11 @@ enum SystemSettingsPage: Hashable {
 
 enum SystemSettingsFocus: Hashable {
   case connection
+  case accounts
+  case account(AccountSummary.ID)
+  case addAccount
+  case removeCurrentAccount
+  case selectAccountAtLaunch
   case clearSearchRecords
   case changelog
   case changelogVersion(String)

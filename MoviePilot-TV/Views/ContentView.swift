@@ -6,6 +6,7 @@ struct ContentView: View {
   @EnvironmentObject private var topShelfNavigationRouter: TopShelfNavigationRouter
   @EnvironmentObject private var topShelfManager: TopShelfManager
   @EnvironmentObject private var notificationManager: NotificationManager
+  @Environment(\.accountBook) private var accountBook
 
   init(viewModel: @autoclosure @escaping () -> ContentViewModel) {
     _viewModel = StateObject(wrappedValue: viewModel())
@@ -13,29 +14,45 @@ struct ContentView: View {
 
   var body: some View {
     ZStack {
-      if viewModel.canPresentContent {
+      if let accountBook, accountBook.awaitsLaunchSelection {
+        AccountPickerView(book: accountBook)
+      } else if viewModel.canPresentContent {
         let client = viewModel.sessionManager.current
         MainContentView(viewModel: viewModel, apiService: client)
           .environmentObject(client)
           .environmentObject(notificationManager.sender(for: client))
           .id(viewModel.sessionInstanceID)
       } else if viewModel.isPreparingStartupSession {
-        ProgressView("正在准备会话…")
+        if let account = accountBook?.enteringAccount {
+          AccountSwitchingView(account: account)
+        } else {
+          ProgressView("正在准备会话…")
+        }
+      } else if let accountBook, !accountBook.accounts.isEmpty {
+        // 退出登录、移除当前账号或需要重新登录时，先回到这台 Apple TV 上的账号列表。
+        AccountPickerView(book: accountBook)
       } else {
         LoginView(manager: viewModel.sessionManager)
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background(AppBackground())
+    .environment(\.focusEmphasisEnabled, viewModel.focusEmphasisEnabled)
     .environment(\.topShelfPresentation, TopShelfOpeningContext(
       routeID: viewModel.topShelfRoute?.id,
       blocksInteraction: viewModel.isOpeningTopShelf,
       didPresent: { viewModel.finishTopShelfOpening(id: $0) }
     ))
-    .task {
+    .task(id: viewModel.startupRequest) {
       updateTopShelfPriority()
-      topShelfManager.start()
+      if accountBook?.awaitsLaunchSelection != true { topShelfManager.start() }
       await viewModel.prepareStartupIfNeeded()
+    }
+    .onChange(of: accountBook?.awaitsLaunchSelection) { _, waiting in
+      if waiting == false {
+        updateTopShelfPriority()
+        topShelfManager.start()
+      }
     }
     .task(id: scenePhase == .active) {
       guard scenePhase == .active else { return }
@@ -135,9 +152,8 @@ struct SessionAlerts: ViewModifier {
 
     var message: String {
       switch self {
-      case .consent(let request):
-        let scope = request.isServerWide ? "此服务器上所有账号" : "当前账号"
-        return "钥匙串不可用。\(scope)的密码将以明文保存在本机，有泄露风险。若不保存，下次需重新登录。"
+      case .consent:
+        return "钥匙串不可用。当前账号的密码和登录令牌将以明文保存在这台 Apple TV 上，有泄露风险。若不保存，下次需重新登录。"
       case .permission(let warning): return warning.message
       case .version(let presentation): return presentation.warning.message
       }
@@ -146,8 +162,9 @@ struct SessionAlerts: ViewModifier {
 
   private var prompts: [Prompt] {
     // 主屏入口等待根弹窗关闭才能入栈。只收起弹窗，登录信息的保存决定仍留在管理器中。
-    guard !viewModel.isOpeningTopShelf else { return [] }
-    // 启动校验可能改变账号或管理员身份。只有授权范围需要等这次校验结束。
+    guard !viewModel.isOpeningTopShelf, !manager.awaitsLaunchSelection,
+      !manager.manualSwitch else { return [] }
+    // 先完成启动核对，避免对已经失效的登录询问保存决定。
     let consent = viewModel.isPreparingStartupSession ? nil : manager.pendingPlaintextConsent
     return [
       consent.map(Prompt.consent),

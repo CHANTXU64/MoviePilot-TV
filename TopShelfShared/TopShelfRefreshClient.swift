@@ -58,9 +58,11 @@ nonisolated enum TopShelfCredentials {
     return String(data: data, encoding: .utf8)
   }
 
-  static func delete(_ sessionID: String) {
-    guard let query = query(sessionID) else { return }
-    SecItemDelete(query as CFDictionary)
+  @discardableResult
+  static func delete(_ sessionID: String) -> Bool {
+    guard let query = query(sessionID) else { return false }
+    let status = SecItemDelete(query as CFDictionary)
+    return status == errSecSuccess || status == errSecItemNotFound
   }
 }
 

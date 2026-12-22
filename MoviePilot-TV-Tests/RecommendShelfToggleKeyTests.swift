@@ -6,11 +6,31 @@ import XCTest
 /// 而不是可重复的 `shelf.title`。旧版本本地配置按 title 保存，读取时做一次性迁移。
 @MainActor
 final class RecommendShelfToggleKeyTests: XCTestCase {
-  private static let configKey = "MP_RECOMMEND"
+  private nonisolated static let configKey = AccountPreferenceID.recommendVisibility.storageKey(
+    profileKey: "http://recommend-shelf-toggle.local|user:501")
 
   override func tearDown() {
     UserDefaults.standard.removeObject(forKey: Self.configKey)
     super.tearDown()
+  }
+
+  private func makeService() -> APIService {
+    let service = APIService.isolatedTestingInstance()
+    let account = Token(
+      access_token: "recommend-shelf-token",
+      token_type: "bearer",
+      super_user: FlexibleBool(false),
+      permissions: ["discovery": true],
+      user_id: 501,
+      user_name: "recommend-shelf-user",
+      avatar: nil
+    )
+    service.replaceSessionForTesting(
+      baseURL: "http://recommend-shelf-toggle.local",
+      token: account.access_token,
+      currentUser: account
+    )
+    return service
   }
 
   private func seedLegacyConfig(_ config: [String: Bool]) {
@@ -70,7 +90,7 @@ final class RecommendShelfToggleKeyTests: XCTestCase {
     ])
     defer { UserDefaults.standard.removeObject(forKey: Self.configKey) }
 
-    let viewModel = RecommendViewModel(selectShelf: false, apiService: APIService.isolatedTestingInstance())
+    let viewModel = RecommendViewModel(selectShelf: false, apiService: makeService())
 
     XCTAssertEqual(viewModel.enableConfig["recommend/tmdb_trending"], true)
     XCTAssertEqual(viewModel.enableConfig["recommend/douban_movie_top250"], false)
@@ -98,21 +118,7 @@ final class RecommendShelfToggleKeyTests: XCTestCase {
     defer { APIService.removeURLProtocolForTesting(RecommendShelfSourceURLProtocol.self) }
 
     seedLegacyConfig(["流行趋势": true])
-    let service = APIService.isolatedTestingInstance()
-    let account = Token(
-      access_token: "recommend-shelf-token",
-      token_type: "bearer",
-      super_user: FlexibleBool(false),
-      permissions: ["discovery": true],
-      user_id: 501,
-      user_name: "recommend-shelf-user",
-      avatar: nil
-    )
-    service.replaceSessionForTesting(
-      baseURL: "http://recommend-shelf-toggle.local",
-      token: account.access_token,
-      currentUser: account
-    )
+    let service = makeService()
     RecommendShelfSourceURLProtocol.sourcesJSON =
       #"[{"name":"流行趋势","api_path":"plugin/custom-trending","type":"榜单"}]"#
 
