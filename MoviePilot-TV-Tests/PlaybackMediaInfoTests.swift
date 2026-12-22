@@ -45,6 +45,9 @@ final class PlaybackMediaInfoTests: XCTestCase {
     XCTAssertEqual(Info.bitrate(640_000), "640 kbps")
     XCTAssertNil(Info.bitrate(0), "文件没写码率时引擎给 0")
     XCTAssertNil(Info.bitrate(nil))
+    for value in [Double(Int64.max), .infinity, .nan] {
+      XCTAssertNil(Info.bitrate(value), "片源乱填的码率不能让 App 崩溃")
+    }
   }
 
   func testDecodingFollowsEngineDecoderLabel() {
@@ -97,6 +100,9 @@ final class PlaybackMediaInfoTests: XCTestCase {
     XCTAssertEqual(output(.bridged, audio("eac3"), "EAC3 → FLAC bridge"), "转为 FLAC", "片源的编码不当成输出格式")
     XCTAssertEqual(output(.bridged, audio("dca"), nil), "转换后输出")
     XCTAssertEqual(output(.streamCopy, audio("eac3", isAtmos: true), "Stream-copy (EAC3+JOC Atmos)"), "原样输出")
+    XCTAssertEqual(
+      output(.streamCopy, audio("eac3", isAtmos: true), "Stream-copy (EAC3 5.1 core; Atmos objects decode silent)"),
+      "只输出 5.1 声道，没有全景声")
     XCTAssertEqual(output(.droppedNoPipeline, atmos, nil), "无法播放")
     XCTAssertNil(output(.playerManaged, atmos, "AVPlayer"), "系统自己选轨时不猜输出方式")
   }
@@ -132,6 +138,12 @@ final class PlaybackMediaInfoTests: XCTestCase {
     XCTAssertEqual(Info.container("bluray"), "蓝光原盘")
     XCTAssertNil(Info.container(" "), "服务器没给格式时不猜成 MKV")
     XCTAssertNil(Info.container(nil))
+
+    XCTAssertEqual(Info.container("strm", opened: "MKV"), "MKV", "STRM 是链接文件，不是视频的格式")
+    XCTAssertNil(Info.container("strm", opened: nil))
+    XCTAssertEqual(Info.container(nil, opened: Info.container("mpegts")), "TS")
+    XCTAssertEqual(Info.container("mov", opened: "MP4"), "MOV", "引擎分不开 MOV 和 MP4")
+    XCTAssertEqual(Info.container("iso", opened: "TS"), "ISO 原盘")
   }
 
   func testLiveReadingsText() {
@@ -224,6 +236,15 @@ final class PlaybackMediaInfoTests: XCTestCase {
   }
 
   // MARK: 播放器读数
+
+  func testOpenedFormatIsReadFromEngine() async throws {
+    let video = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "track-selection", withExtension: "mkv"))
+    let player = AetherPlayer()
+    defer { player.stop() }
+    player.load(PlaybackPayload(media: .url(video)), startTime: nil, selection: TrackSelectionPolicy())
+    for _ in 0..<500 where !player.isPlaybackReady { try await Task.sleep(for: .milliseconds(20)) }
+    XCTAssertEqual(player.readMediaInfo()?.container, "MKV")
+  }
 
   /// 引擎还停在上一条目时读到的属于上一条目，新条目就绪前不能显示。
   func testReadingsWaitForCurrentItemAndFollowSubtitleSelection() async throws {

@@ -117,8 +117,9 @@ nonisolated extension PlaybackMediaInfo {
   }
 
   static func bitrate(_ bitsPerSecond: Double?) -> String? {
-    guard let bitsPerSecond, bitsPerSecond.isFinite, bitsPerSecond > 0 else { return nil }
-    return Int(bitsPerSecond).formatted(.bitRate)
+    // 片源里写的码率可能是乱填的数，超出整数范围时不显示。
+    guard let value = bitsPerSecond.flatMap({ Int(exactly: $0.rounded()) }), value > 0 else { return nil }
+    return value.formatted(.bitRate)
   }
 
   /// 引擎只公开解码器名，硬解、软解写在末尾。
@@ -175,10 +176,11 @@ nonisolated extension PlaybackMediaInfo {
   }
 
   /// `pipeline`：引擎写的声音处理过程，如「TrueHD → FLAC bridge」，转成了什么格式只写在这里面。
+  /// 有些 E-AC-3 全景声在系统解码器里没有声音，引擎改放 5.1 核心声道，这时仍报原样输出，也只有这里看得出来。
   static func audioOutput(_ delivery: AudioDelivery, track: TrackInfo, pipeline: String?) -> String? {
     let format: String?
     switch delivery {
-    case .streamCopy: return "原样输出"
+    case .streamCopy: return pipeline?.contains("5.1 core") == true ? "只输出 5.1 声道，没有全景声" : "原样输出"
     case .droppedNoPipeline: return Audio.unplayable
     case .none, .noAudioInSource, .playerManaged: return nil
     case .decoded: format = "PCM"
@@ -213,7 +215,14 @@ nonisolated extension PlaybackMediaInfo {
     guard let container = container?.nilIfBlank else { return nil }
     if let image = ServerMediaSource.discImageFormat(container) { return "\(image.uppercased()) 原盘" }
     if container.lowercased() == "bluray" { return "蓝光原盘" }
+    if container.lowercased() == "mpegts" { return "TS" }
     return PlaybackVersionPolicy.fileExtension(for: container).uppercased()
+  }
+
+  /// `opened`：引擎打开文件后认出的格式。服务器写的更细（MOV 和 MP4、WebM 和 MKV 分得开），有就用服务器的。
+  /// STRM 只是链接文件，不是视频的格式。
+  static func container(_ declared: String?, opened: String?) -> String? {
+    declared?.lowercased() == "strm" ? opened : container(declared) ?? opened
   }
 
   /// 服务器没给时可能是 0；STRM 给的可能是链接文件自己的大小（几百字节），不是视频的。
@@ -248,7 +257,7 @@ extension MediaSession {
   /// 此刻的媒体信息；播放器还没就绪（起播、重建中）时为 nil。不向服务器发请求。
   func readMediaInfo() -> PlaybackMediaInfo? {
     guard var info = enginePlayer.readMediaInfo() else { return nil }
-    info.container = PlaybackMediaInfo.container(playbackItem?.mediaSource.container)
+    info.container = PlaybackMediaInfo.container(playbackItem?.mediaSource.container, opened: info.container)
     // 起播时随片源一起读到的，这里不再向服务器要。
     info.fileSize = PlaybackMediaInfo.fileSize(playbackItem?.mediaSource.fileSize)
     info.source = session.sourceDescription

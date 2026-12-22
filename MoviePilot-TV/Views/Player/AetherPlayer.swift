@@ -2010,6 +2010,7 @@ final class AetherPlayer {
     } else if !subtitleTracks.isEmpty {
       info.subtitle = .off
     }
+    info.container = Info.container(engine.sourceContainerFormat)
     info.audioTrackCount = audioTracks.count
     info.subtitleTrackCount = subtitleTracks.count
 
