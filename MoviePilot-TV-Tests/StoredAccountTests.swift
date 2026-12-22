@@ -503,6 +503,23 @@ final class StoredAccountTests: XCTestCase {
     XCTAssertNotNil(restored.pendingPlaintextConsent)
   }
 
+  func testLegacyAccessTokenLogoutCanRetryUntilTokenOrMarkerIsRetired() throws {
+    defaults.set(server, forKey: "serverURL")
+    keychain.items["accessToken"] = "old-token"
+    let manager = launch(multiple: true)
+    let notifications = NotificationManager(manager: manager)
+    defaults.refusedKey = SessionStore.markerKey(nil)
+    keychain.canDelete = false
+    manager.logout()
+    XCTAssertTrue(notifications.isShowing)
+    XCTAssertEqual(manager.session.token, "old-token")
+    defaults.refusedKey = nil
+    manager.logout()
+    XCTAssertNil(manager.session.token)
+    XCTAssertNotNil(keychain.items["accessToken"])
+    XCTAssertNil(launch(multiple: true).session.token)
+  }
+
   func testSeparateKeychainTokenWaitsForUserIDWithoutLosingTheSource() throws {
     defaults.set(server, forKey: "serverURL")
     keychain.items["accessToken"] = "separate-token"

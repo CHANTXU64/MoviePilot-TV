@@ -140,7 +140,7 @@ final class SessionManager: ObservableObject {
   private let retainsAccounts: Bool
   static let selectAtLaunchKey = "accounts.selectAtLaunch"
   let accountUpdates = PassthroughSubject<Void, Never>()
-  enum AccountOperationFailure { case switching, removal }
+  enum AccountOperationFailure { case switching, removal, logout, expiredCredentials }
   let accountOperationFailed = PassthroughSubject<AccountOperationFailure, Never>()
   let receivedAvatar = PassthroughSubject<String?, Never>()
   private(set) var awaitsLaunchSelection = false
@@ -357,11 +357,14 @@ final class SessionManager: ObservableObject {
   }
 
   func logout() {
+    guard endLogin(reason: .signedOut) else {
+      accountOperationFailed.send(.logout)
+      return
+    }
     // 退出只清理这次登录已打开的分区。凭据被拒后重新登录可能没有稳定账号编号。
     if let account = current.accountData.searchAccount {
       accountData.clearSearchRecords(for: account, onLogout: true)
     }
-    endLogin(reason: .signedOut)
     signInTarget = retainsAccounts && store.index.accounts.count == 1 ? indexedAccountID : nil
     loginDraft = nil
     store.clearLoginDraft()
@@ -385,7 +388,7 @@ final class SessionManager: ObservableObject {
       reason: reason
     )
     signInTarget = retainsAccounts ? indexedAccountID : nil
-    endLogin(reason: reason == .mfaUnsupported ? .mfaUnsupported : .expired)
+    let retired = endLogin(reason: reason == .mfaUnsupported ? .mfaUnsupported : .expired)
     if signInTarget != nil {
       store.clearLoginDraft()
       loginDraft = nil
@@ -400,6 +403,7 @@ final class SessionManager: ObservableObject {
       password: loginDraft?.password,
       persist: false
     )
+    if !retired { accountOperationFailed.send(.expiredCredentials) }
   }
 
   func updateLoginDraft(
@@ -897,23 +901,16 @@ final class SessionManager: ObservableObject {
     ))
   }
 
-  private func endLogin(reason: StoredAccount.SignInReason) {
+  /// 主动退出必须确认重启后不能恢复。服务端拒绝的会话即使清理失败也要立即停用。
+  private func endLogin(reason: StoredAccount.SignInReason) -> Bool {
+    var retired = true
     // 先清除未接管的来源，不能让后续写入空索引掩盖这次迁移。
     if !store.hasIndex {
-      if let profile = session.profileKey { store.endTemporaryConsent(for: profile) }
-      store.retireLegacySession()
-      upgradingLogin = false
+      retired = store.retireLegacySession()
     } else if let recordID {
       var next = store.index
-      if retainsAccounts {
-        store.invalidateRecord(revision: store.nextRevision(for: recordID), id: recordID)
-        store.deleteKeychainRecord(id: recordID)
-      } else {
-        store.discardRecord(recordID)
-      }
+      let invalidated = store.discardRecord(recordID, keepingMarker: retainsAccounts)
       if let i = next.accounts.firstIndex(where: { $0.id == recordID }) {
-        let profile = next.accounts[i].profileKey
-        store.endTemporaryConsent(for: profile)
         if retainsAccounts {
           next.accounts[i].reason = reason
         } else {
@@ -922,10 +919,19 @@ final class SessionManager: ObservableObject {
         }
       }
       next.restoreID = nil
-      store.saveIndex(next)
+      let indexed = store.saveIndex(next)
+      retired = indexed || invalidated
+      if !indexed, retired || reason != .signedOut { unreadableAccounts.insert(recordID) }
     }
+    if !retired {
+      Logger.error("[Session] 无法确认本机登录记录已失效")
+      if reason == .signedOut { return false }
+    }
+    if let profile = session.profileKey { store.endTemporaryConsent(for: profile) }
+    upgradingLogin = false
     storageLocation = .tombstone
     pendingPlaintextConsent = nil
+    return retired
   }
 }
 
@@ -954,7 +960,7 @@ extension SessionManager {
   @discardableResult
   func activateAccount(_ id: UUID, fromLaunchCard: Bool = false) -> Bool {
     if id == recordID, session.token != nil { return true }
-    guard !Task.isCancelled, let row = store.index.account(id) else { return false }
+    guard !Task.isCancelled, !unreadableAccounts.contains(id), let row = store.index.account(id) else { return false }
     if !fromLaunchCard { beganChoosingAccount() }
     // 选回上次登录等同于延迟冷启动恢复。手动选择仍需挡住核对期间迟到的卡片。
     let resumingLastLogin = awaitsLaunchSelection && recordID == nil

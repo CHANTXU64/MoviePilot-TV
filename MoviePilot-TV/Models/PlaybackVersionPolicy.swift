@@ -501,16 +501,16 @@ struct PlaybackVersionStore {
     }
   }
 
-  private func readData() -> Data? {
+  private func readData() throws -> Data? {
     switch storage {
     case .account(let scope):
-      return scope.data(for: .playbackVersionMemory)
+      return try scope.readData(for: .playbackVersionMemory)
     case .disabled:
       return nil
     #if TESTING
       case .standalone(let profile, let defaults):
         guard let profile else { return nil }
-        return PlaybackMemoryFiles(defaults: defaults).read(.playbackVersionMemory, profile: profile)
+        return try PlaybackMemoryFiles(defaults: defaults).read(.playbackVersionMemory, profile: profile)
     #endif
     }
   }
@@ -530,8 +530,8 @@ struct PlaybackVersionStore {
     }
   }
 
-  private var memory: Memory {
-    guard let data = readData().flatMap(PlaybackMemoryCodec.json) else { return Memory() }
+  private func loadMemory() throws -> Memory {
+    guard let data = try readData().flatMap(PlaybackMemoryCodec.json) else { return Memory() }
     let decoder = JSONDecoder()
     if let decoded = try? decoder.decode(Memory.self, from: data) { return decoded }
     // 旧版只有单条目数组，等下次有写入时再一并保存。
@@ -553,7 +553,7 @@ struct PlaybackVersionStore {
   func preference(
     for file: ServerFileRef, series: TrackMemoryStore.Identity? = nil, in sources: [ServerMediaSource] = []
   ) -> PlaybackVersionPolicy.Preference {
-    let saved = memory
+    guard let saved = try? loadMemory() else { return .automatic }
     if let entry = saved.items.last(where: { $0.file == file }), !isSkipped(entry.sourceID, for: file) {
       if series == nil { return .remembered(entry.sourceID) }
       if let index = PlaybackVersionPolicy.UniqueIDs(sources)[entry.sourceID],
@@ -574,7 +574,7 @@ struct PlaybackVersionStore {
     in sources: [ServerMediaSource] = []
   ) {
     guard hasStorage, file.server.nilIfBlank != nil, file.itemID.nilIfBlank != nil, sourceID.nilIfBlank != nil else { return }
-    var saved = memory
+    guard var saved = try? loadMemory() else { return }
     saved.items.removeAll { $0.file == file }
     saved.items.append(Entry(file: file, sourceID: sourceID))
     if let series, let source = PlaybackVersionPolicy.seriesCandidates(sources).first(where: { $0.id == sourceID }) {
@@ -597,7 +597,7 @@ struct PlaybackVersionStore {
   /// 补写只在原记录已变化或删除落盘时完成。失败时继续保留当前实例的跳过项。
   func removeIfUnchanged(_ sourceID: String, for file: ServerFileRef) -> Bool {
     guard hasStorage else { return false }
-    var saved = memory
+    guard var saved = try? loadMemory() else { return false }
     guard let index = saved.items.firstIndex(where: { $0.file == file && $0.sourceID == sourceID }) else { return true }
     saved.items.remove(at: index)
     guard save(saved, policy: .maintenance) else { return false }

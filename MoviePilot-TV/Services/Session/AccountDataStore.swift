@@ -669,8 +669,13 @@ final class AccountDataScope {
   }
 
   func data(for id: AccountPreferenceID) -> Data? {
+    try? readData(for: id)
+  }
+
+  /// 修改已有数据时必须能区分尚无记录和文件读取失败。
+  func readData(for id: AccountPreferenceID) throws -> Data? {
     guard let profile = preferencePartitionID else { return nil }
-    if PlaybackMemoryFiles.kinds.contains(id) { return store.playbackMemory.read(id, profile: profile) }
+    if PlaybackMemoryFiles.kinds.contains(id) { return try store.playbackMemory.read(id, profile: profile) }
     return store.preferenceValue(for: id, profile: profile) as? Data
   }
 

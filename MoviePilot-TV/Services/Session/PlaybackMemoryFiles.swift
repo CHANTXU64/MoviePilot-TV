@@ -122,9 +122,17 @@ struct PlaybackMemoryFiles {
     }
   }
 
-  func read(_ kind: AccountPreferenceID, profile: String) -> Data? {
+  /// 只有文件缺失才允许从空记录开始写。暂时不可读时保留原文件，等下次操作再读。
+  func read(_ kind: AccountPreferenceID, profile: String) throws -> Data? {
     if let legacy = defaults.data(forKey: kind.storageKey(profileKey: profile)) { return legacy }
-    return try? Data(contentsOf: file(kind, profile: profile))
+    do {
+      return try Data(contentsOf: file(kind, profile: profile))
+    } catch CocoaError.fileReadNoSuchFile {
+      return nil
+    } catch {
+      Logger.warning("[Playback] 播放记忆暂时无法读取，保留原文件")
+      throw error
+    }
   }
 
   private func write(_ data: Data, to url: URL, legacyKey: String) throws {

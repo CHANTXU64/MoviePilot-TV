@@ -78,8 +78,8 @@ final class PlaybackMemoryCodecTests: XCTestCase {
     let files = AccountDataStore(defaults: defaults).playbackMemory
     XCTAssertNil(defaults.object(forKey: track))
     XCTAssertNil(defaults.object(forKey: version))
-    XCTAssertNil(files.read(.trackMemory, profile: profile))
-    XCTAssertNil(files.read(.playbackVersionMemory, profile: profile))
+    XCTAssertNil(try files.read(.trackMemory, profile: profile))
+    XCTAssertNil(try files.read(.playbackVersionMemory, profile: profile))
     XCTAssertTrue(files.lossDates(profile: profile).isEmpty)
   }
 

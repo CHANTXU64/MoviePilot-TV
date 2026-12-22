@@ -251,16 +251,16 @@ struct TrackMemoryStore {
     }
   }
 
-  private func readData(_ id: AccountPreferenceID) -> Data? {
+  private func readData(_ id: AccountPreferenceID) throws -> Data? {
     switch storage {
     case .account(let scope):
-      return scope.data(for: id)
+      return try scope.readData(for: id)
     case .disabled:
       return nil
     #if TESTING
       case .standalone(let profile, let defaults):
         guard let profile else { return nil }
-        if id == .trackMemory { return PlaybackMemoryFiles(defaults: defaults).read(id, profile: profile) }
+        if id == .trackMemory { return try PlaybackMemoryFiles(defaults: defaults).read(id, profile: profile) }
         return defaults.data(forKey: id.storageKey(profileKey: profile))
     #endif
     }
@@ -335,7 +335,7 @@ struct TrackMemoryStore {
     // 回读确认真的落盘了才删旧键：删掉旧键就再也恢复不了，待核对期间更是根本不该动它。
     guard let encoded = try? JSONEncoder().encode(migrated),
       writeData(encoded, for: .trackSettings, policy: .maintenance, notifyPreferenceChange: false),
-      readData(.trackSettings) == encoded
+      (try? readData(.trackSettings)) == encoded
     else { return }
     defaults.removeObject(forKey: legacyKey)
     settings = migrated
@@ -347,7 +347,7 @@ struct TrackMemoryStore {
   var settings: TrackSettings {
     get {
       var settings = TrackSettings()
-      if let data = readData(.trackSettings) {
+      if let data = try? readData(.trackSettings) {
         guard let decoded = try? JSONDecoder().decode(TrackSettings.self, from: data) else { return .init() }
         settings = decoded
       }
@@ -365,8 +365,8 @@ struct TrackMemoryStore {
     return writeData(encoded, for: .trackSettings, policy: .userIntent)
   }
 
-  private var entries: [Entry] {
-    guard let data = readData(.trackMemory).flatMap(PlaybackMemoryCodec.json) else { return [] }
+  private func loadEntries() throws -> [Entry] {
+    guard let data = try readData(.trackMemory).flatMap(PlaybackMemoryCodec.json) else { return [] }
     return (try? JSONDecoder().decode([Entry].self, from: data)) ?? []
   }
 
@@ -423,7 +423,7 @@ struct TrackMemoryStore {
   }
 
   func removeIfUnchanged(_ saved: SavedAudio) -> Bool {
-    var list = entries
+    guard var list = try? loadEntries() else { return false }
     guard let index = list.firstIndex(where: { $0.key == saved.key }),
       SavedAudio(saved.key, list[index].memory) == saved else { return true }
     list[index].memory.audio = nil
@@ -450,7 +450,7 @@ struct TrackMemoryStore {
     policy: AccountPreferenceWritePolicy? = nil
   ) -> (memory: TrackMemory, wrote: Bool, savedAudio: SavedAudio?) {
     guard let key, hasStorage else { return (.init(), true, nil) }
-    let original = entries
+    guard let original = try? loadEntries() else { return (.init(), false, nil) }
     var list = original
     var entry = Entry(key: key, memory: .init())
     if let index = list.firstIndex(where: { $0.matches(key) }) {

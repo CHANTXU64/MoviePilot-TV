@@ -8,7 +8,9 @@ import XCTest
 private final class RemovalDefaults: UserDefaults {
   var blocked: String?
   var blockedWrite: String?
+  var blockIndexWrite = false
   override func set(_ value: Any?, forKey key: String) {
+    if blockIndexWrite && key == SessionStore.indexKey { return }
     if key != blockedWrite { super.set(value, forKey: key) }
   }
   override func removeObject(forKey key: String) {
@@ -562,6 +564,75 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertNotNil(restarted.pendingPlaintextConsent)
     XCTAssertTrue(defaults.object(forKey: SessionStore.recordKey(added.id)) == nil)
     XCTAssertEqual(restarted.store.restoreAccount(b.id)?.state.token, "token-2")
+  }
+
+  func testSignOutCanRetryWhenMarkerIndexAndKeychainDeleteAllFail() throws {
+    try checkSignOutRetry(plaintext: false)
+  }
+
+  func testPlaintextSignOutCannotRelyOnDeletionOfAnEmptyKeychainSlot() throws {
+    try checkSignOutRetry(plaintext: true)
+  }
+
+  private func checkSignOutRetry(plaintext: Bool) throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let notifications = NotificationManager(manager: manager)
+    keychain.canWrite = !plaintext
+    let row = try login(manager, id: 1)
+    if plaintext {
+      manager.respondToPlaintextConsent(try XCTUnwrap(manager.pendingPlaintextConsent), allow: true)
+    }
+    let client = manager.current
+    client.accountData.recordSearch("保留到退出成功")
+    let target = try XCTUnwrap(accounts.currentAccount)
+    XCTAssertEqual(target.credential, plaintext ? .plaintext : .keychain)
+    defaults.blockedWrite = SessionStore.markerKey(row.id)
+    defaults.blockIndexWrite = true
+    defaults.blocked = plaintext ? SessionStore.recordKey(row.id) : nil
+    keychain.canDelete = plaintext
+    accounts.logout(target)
+    XCTAssertTrue(notifications.isShowing)
+    XCTAssertEqual(notifications.message, "退出登录未完成，请重试。")
+    XCTAssertTrue(client.isValid && manager.current === client)
+    XCTAssertEqual(accounts.currentAccount?.credential, target.credential)
+    XCTAssertEqual(client.accountData.recentSearches, ["保留到退出成功"])
+    XCTAssertEqual(manager.store.restoreAccount(row.id)?.state.token, "token-1")
+
+    // 只有原存储的删除恢复，标记和索引仍不可写。
+    defaults.blocked = nil
+    keychain.canDelete = true
+    accounts.logout(target)
+    XCTAssertNil(manager.session.token)
+    XCTAssertFalse(client.isValid)
+    XCTAssertFalse(notifications.isShowing)
+    XCTAssertTrue(try XCTUnwrap(accounts.account(row.id)).needsSignIn)
+    let restarted = launch()
+    XCTAssertNil(restarted.session.token)
+    XCTAssertNil(restarted.store.restoreAccount(row.id))
+  }
+
+  func testRejectedSessionCannotStayActiveOrBeReselectedAfterFailedInvalidation() throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let notifications = NotificationManager(manager: manager)
+    let row = try login(manager, id: 1)
+    let client = manager.current
+    defaults.blockedWrite = SessionStore.markerKey(row.id)
+    defaults.blockIndexWrite = true
+    keychain.canDelete = false
+    manager.requireReauthentication(reason: .credentialsRejected)
+    XCTAssertNil(manager.session.token)
+    XCTAssertFalse(client.isValid)
+    XCTAssertTrue(notifications.isShowing)
+    XCTAssertTrue(notifications.message.contains("未能清除"))
+    XCTAssertEqual(accounts.switchAccount(to: row.id)?.credential, .needsSignIn(.expired))
+    XCTAssertFalse(manager.activateAccount(row.id))
+    defaults.blockIndexWrite = false
+    defaults.blockedWrite = nil
+    keychain.canDelete = true
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.account(row.id))))
+    XCTAssertNil(launch().session.token)
   }
 
   func testSignOutRejectsOldKeychainRecordEvenWhenBothInvalidationWritesFail() throws {

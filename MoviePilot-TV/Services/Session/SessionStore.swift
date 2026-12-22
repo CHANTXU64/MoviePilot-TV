@@ -195,15 +195,16 @@ final class SessionStore {
     return id
   }
 
-  func retireLegacySession() {
+  @discardableResult
+  func retireLegacySession() -> Bool {
     if let pending = defaults.stringArray(forKey: Self.migrationKey),
       let raw = pending.last, let id = UUID(uuidString: raw), index.account(id) == nil {
       discardRecord(id)
     }
-    invalidateRecord(revision: nextRevision(for: nil), id: nil)
-    deleteKeychainRecord(id: nil)
+    let retired = discardRecord(nil)
     defaults.removeObject(forKey: Self.legacyConsentKey)
     defaults.removeObject(forKey: Self.migrationKey)
+    return retired
   }
 
   // MARK: 启动恢复
@@ -471,16 +472,32 @@ final class SessionStore {
     return try? JSONDecoder().decode(StoredSessionRecord.self, from: Data(json.utf8))
   }
 
-  func invalidateRecord(revision: UInt64, id: UUID?) {
+  private func markInvalid(revision: UInt64, id: UUID?) {
     saveMarker(StoredSessionMarker(revision: revision, storage: .tombstone), id: id)
     defaults.removeObject(forKey: Self.recordKey(id))
+  }
+
+  func invalidateRecord(revision: UInt64, id: UUID?) {
+    markInvalid(revision: revision, id: id)
     if id == nil { clearStoredSessionCredentials() }
   }
 
-  func discardRecord(_ id: UUID) {
-    invalidateRecord(revision: nextRevision(for: id), id: id)
-    if deleteKeychainRecord(id: id) {
+  /// 按恢复入口仍能读到的标记核对。删除另一种存储里的副本不能证明本次登录已失效。
+  @discardableResult
+  func discardRecord(_ id: UUID?, keepingMarker: Bool = false) -> Bool {
+    markInvalid(revision: nextRevision(for: id), id: id)
+    let legacyTokenRemoved = id != nil || clearStoredSessionCredentials()
+    let keychainRemoved = deleteKeychainRecord(id: id)
+    if let id, !keepingMarker, keychainRemoved {
       defaults.removeObject(forKey: Self.markerKey(id))
+    }
+    switch marker(for: id)?.storage {
+    case .tombstone: return true
+    case .keychain: return keychainRemoved
+    case .userDefaults: return defaults.object(forKey: Self.recordKey(id)) == nil
+    case nil:
+      // 只有未接管、且从未写入过标记的旧格式才可能恢复独立的 accessToken。
+      return id != nil || hasMarker || legacyTokenRemoved
     }
   }
 
@@ -581,7 +598,7 @@ final class SessionStore {
   @discardableResult
   func deleteKeychainRecord(id: UUID?) -> Bool {
     let success = keychain.delete(service: Self.keychainService, account: Self.recordKey(id))
-    if !success { Logger.warning("[Session] 删除钥匙串登录记录失败，原记录已作废") }
+    if !success { Logger.warning("[Session] 删除钥匙串登录记录失败") }
     return success
   }
 
@@ -612,13 +629,17 @@ final class SessionStore {
     for account in Self.legacyCredentialAccounts { defaults.removeObject(forKey: account) }
   }
 
-  private func clearStoredSessionCredentials() {
+  @discardableResult
+  private func clearStoredSessionCredentials() -> Bool {
     clearLegacyDefaults()
+    var tokenRemoved = defaults.object(forKey: Self.accessTokenAccount) == nil
     for account in Self.legacyCredentialAccounts {
       if !keychain.delete(service: Self.keychainService, account: account) {
+        if account == Self.accessTokenAccount { tokenRemoved = false }
         Logger.warning("Failed to delete keychain item for account: \(account)")
       }
     }
+    return tokenRemoved
   }
 
   // MARK: 登录草稿

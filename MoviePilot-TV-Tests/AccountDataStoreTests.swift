@@ -430,6 +430,63 @@ final class AccountDataStoreTests: XCTestCase {
       "核实结果切换为另一 owner 时，旧实例不得把待核对跳过项落盘覆盖原记录")
   }
 
+  func testUnreadablePlaybackFilesPreserveChoicesAndPendingEvictionsUntilRetry() async throws {
+    let manager = try await makePendingVerifiedSession()
+    let api = manager.current
+    let scope = api.accountData
+    let profile = try XCTUnwrap(api.profileKey)
+    let tracks = TrackMemoryStore(accountData: scope)
+    let versions = PlaybackVersionStore(accountData: scope)
+    let audio = PlayerTrack(id: 1, language: "en", codec: "aac")
+    let key = TrackMemoryStore.Key.server(name: "emby", type: "movie", id: "1")
+    let other = TrackMemoryStore.Key.server(name: "emby", type: "movie", id: "2")
+    let file = ServerFileRef(server: "emby", itemID: "1")
+    let otherFile = ServerFileRef(server: "emby", itemID: "2")
+    tracks.remember(.audio(audio), for: key)
+    tracks.remember(.subtitle(nil), for: other)
+    versions.remember("gone", for: file)
+    versions.remember("keep", for: otherFile)
+    XCTAssertTrue(tracks.forgetAudio(for: key))
+    XCTAssertTrue(versions.forget("gone", for: file))
+    let saved = try PlaybackMemoryFiles.kinds.map { kind in
+      let url = scope.store.playbackMemory.file(kind, profile: profile)
+      return (url, try Data(contentsOf: url))
+    }
+    do {
+      // 目录仍能写入，读失败后错误地从空表保存会覆盖原文件。
+      defer {
+        for (url, _) in saved { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path) }
+      }
+      for (url, _) in saved {
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path)
+        XCTAssertThrowsError(try Data(contentsOf: url))
+      }
+      await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
+      await api.verifyAccount()
+      XCTAssertTrue(api.session.canMaintainAccount)
+      XCTAssertTrue(scope.isPlaybackVersionSkipped("gone", for: file))
+      XCTAssertEqual(versions.preference(for: otherFile), .automatic)
+      XCTAssertEqual(tracks.memory(for: other), TrackMemory())
+      versions.remember("replacement", for: otherFile)
+      tracks.remember(.audio(audio), for: other)
+      tracks.remember(.subtitle(nil), for: .tmdb(.init(type: "movie", id: 2)), serverKey: other)
+      XCTAssertTrue(scope.playbackMemoryLossDates().isEmpty)
+    }
+    for (url, original) in saved { XCTAssertEqual(try Data(contentsOf: url), original) }
+    let diskTracks = TrackMemoryStore(profile: profile, defaults: defaults)
+    let diskVersions = PlaybackVersionStore(profile: profile, defaults: defaults)
+    XCTAssertEqual(diskTracks.memory(for: key).audio, TrackFeatures(audio))
+    XCTAssertNil(tracks.memory(for: key).audio)
+    XCTAssertEqual(diskVersions.preference(for: file), .remembered("gone"))
+    XCTAssertEqual(versions.preference(for: file), .automatic)
+    api.resumeAccountWork()
+    XCTAssertNil(diskTracks.memory(for: key).audio)
+    XCTAssertEqual(diskVersions.preference(for: file), .automatic)
+    XCTAssertFalse(scope.isPlaybackVersionSkipped("gone", for: file))
+    XCTAssertEqual(tracks.memory(for: other).subtitle, .off)
+    XCTAssertEqual(versions.preference(for: otherFile), .remembered("keep"))
+  }
+
   func testFailedVersionFlushKeepsSkippingUntilRemovalSucceeds() async throws {
     let manager = try await makePendingVerifiedSession()
     let api = manager.current

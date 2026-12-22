@@ -79,6 +79,8 @@ class NotificationManager: ObservableObject {
         let message = switch failure {
         case .switching: "未能切换账号，请重试。"
         case .removal: "账号未能完全移除，请在账号列表中重试。"
+        case .logout: "退出登录未完成，请重试。"
+        case .expiredCredentials: "登录已失效，本机登录信息未能清除。请重新登录或移除账号。"
         }
         self?.show(message: message, type: .error)
       }
