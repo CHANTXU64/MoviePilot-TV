@@ -779,7 +779,16 @@ class ContentViewModel: ObservableObject {
     )
     guard warningKey != lastAccountPermissionWarningKey else { return }
     lastAccountPermissionWarningKey = warningKey
-    accountPermissionWarning = warning
+    let acknowledged = apiService.accountData.decoded([String].self, for: .acknowledgedPermissionWarning)
+    accountPermissionWarning = acknowledged == warning.missingPermissions.map(\.rawValue) ? nil : warning
+  }
+
+  /// 按账号记住用户已知道缺少哪些权限。切换账号或重启后，缺少的权限没变就不再提示。
+  func acknowledgeAccountPermissionWarning(_ warning: AccountPermissionWarning) {
+    guard accountPermissionWarning == warning else { return }
+    apiService.accountData.save(
+      warning.missingPermissions.map(\.rawValue), for: .acknowledgedPermissionWarning)
+    accountPermissionWarning = nil
   }
 
   private static func accountProfileIdentity(

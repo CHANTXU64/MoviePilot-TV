@@ -114,6 +114,44 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertFalse(manager.focusEmphasisEnabled)
   }
 
+  func testPermissionWarningIsShownOncePerAccountUntilMissingPermissionsChange() throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let admin = try login(manager, id: 1)
+    let limited = try login(manager, id: 2)
+    let model = ContentViewModel(manager: manager)
+    let warning = try XCTUnwrap(model.accountPermissionWarning)
+    XCTAssertEqual(warning.missingPermissions, [.subscribe])
+    model.acknowledgeAccountPermissionWarning(warning)
+    XCTAssertNil(model.accountPermissionWarning)
+    for id in [admin.id, limited.id] {
+      XCTAssertNil(accounts.switchAccount(to: id))
+      XCTAssertEqual(manager.recordID, id)
+      XCTAssertNil(model.accountPermissionWarning)
+      manager.finishAccountRestoration()
+    }
+    XCTAssertNil(ContentViewModel(manager: launch()).accountPermissionWarning, "重启后不再重复提示")
+
+    try login(manager, id: 3)
+    XCTAssertNotNil(model.accountPermissionWarning, "另一个受限账号仍要提示")
+    model.acknowledgeAccountPermissionWarning(warning)
+    XCTAssertNotNil(model.accountPermissionWarning, "旧弹窗的关闭回调不能确认别的账号")
+
+    XCTAssertNil(accounts.switchAccount(to: limited.id))
+    let reduced = Token(access_token: "token-2", token_type: "bearer", super_user: FlexibleBool(false),
+      permissions: ["discovery": true], user_id: 2, user_name: "same", avatar: nil)
+    try manager.acceptProbe(from: manager.current, credential: manager.session.credentialID, user: reduced,
+      check: AccountCheck(owner: .owner(String(repeating: "a", count: 32)),
+        settings: GlobalSettings(BACKEND_VERSION: "v3.3.5")))
+    let changed = try XCTUnwrap(model.accountPermissionWarning)
+    XCTAssertEqual(changed.missingPermissions, [.search, .subscribe])
+    model.acknowledgeAccountPermissionWarning(changed)
+
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
+    try login(manager, id: 2)
+    XCTAssertNotNil(model.accountPermissionWarning, "移除后重新添加按新账号提示")
+  }
+
   func testIndexWriteFailureDoesNotPromptForPasswordOrStopCurrentAccount() throws {
     let manager = launch()
     let accounts = book(manager)

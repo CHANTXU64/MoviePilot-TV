@@ -302,7 +302,7 @@ final class SearchRecordStoreTests: XCTestCase {
     XCTAssertEqual(store.searchSuggestions.suggestions(for: "旧", accountKey: legacyKey), ["旧片"])
   }
 
-  func testFailureToClearSuggestionsIsReportedToSettingsAndAccountRemoval() async throws {
+  func testFailureToClearSuggestionsIsReportedToSettings() async throws {
     let manager = await makeManager()
     _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
     let scope = manager.current.accountData
@@ -315,12 +315,6 @@ final class SearchRecordStoreTests: XCTestCase {
     XCTAssertEqual(reopened.current.accountData.searchAccount, account)
     let cleared = await reopened.current.accountData.clearSearchRecords()
     XCTAssertFalse(cleared)
-    do {
-      try await reopened.clearAccountData(account)
-      XCTFail("补全库未能清除时，不能把移除账号判为全部完成")
-    } catch let error as CocoaError {
-      XCTAssertEqual(error.code, .fileWriteUnknown)
-    }
     XCTAssertTrue(FileManager.default.fileExists(atPath: partitionFile.path))
   }
 
@@ -380,7 +374,8 @@ final class SearchRecordStoreTests: XCTestCase {
 
     second.accountData.collectSearchNames(["乙片"])
     second.accountData.recordSearch("乙的词")
-    try await manager.clearAccountData(account)
+    let clearedPrevious = await storage.clearSearchRecords(for: account).value
+    XCTAssertTrue(clearedPrevious)
     XCTAssertEqual(second.accountData.recentSearches, ["乙的词"])
     await storage.searchSuggestions.prepare(accountKey: second.session.account?.key)
     XCTAssertEqual(second.accountData.suggestionSnapshot.matches("乙"), ["乙片"])

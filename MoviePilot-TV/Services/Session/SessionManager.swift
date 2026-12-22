@@ -684,51 +684,6 @@ final class SessionManager: ObservableObject {
     return true
   }
 
-  /// 移除账号使用确认过的目标行。未核实过归属时只清偏好，不猜测搜索和试看的分区。
-  func clearAccountData(for row: StoredAccount) async throws {
-    try await clearAccountData(profileKey: row.profileKey, owner: row.lastOwner, row: row)
-  }
-
-  /// 清理指定的已知分区，包括同一编号下尚未完成迁出的旧分区。
-  func clearAccountData(_ account: AccountIdentity) async throws {
-    try await clearAccountData(
-      profileKey: account.profileKey, owner: account.owner, row: store.index.account(profile: account.profileKey))
-  }
-
-  private func clearAccountData(profileKey: String, owner: AccountOwner?, row: StoredAccount?) async throws {
-    guard accountData.clearPreferences(for: profileKey, row: row) else { throw CocoaError(.fileWriteUnknown) }
-    guard let owner else { return }
-    let account = AccountIdentity(profileKey: profileKey, owner: owner)
-    var state = session
-    let currentProfile = state.profileKey == profileKey
-    var cleanup = currentProfile ? state.ownership : AccountOwnership()
-    if cleanup.trialMigration == nil, row?.cleanupIdentity == account,
-      let binding = row?.trialMigration, binding.destination == account.trialKey {
-      cleanup.trialMigration = binding
-    }
-    try await accountData.clearOwnedData(account, ownership: cleanup) { ownership, affectsAccount in
-      if let row, row.cleanupIdentity == account, row.trialMigration != nil {
-        var index = store.index
-        if let i = index.accounts.firstIndex(of: row) {
-          index.accounts[i].trialMigration = nil
-          if !store.saveIndex(index) { Logger.warning("[Session] 未能清除试看迁移绑定") }
-        }
-      }
-      guard currentProfile else { return }
-      state.ownership = ownership
-      let reloadTrial = affectsAccount(state.account)
-      if state.ownership != session.ownership {
-        persistSession(state, username: storedUsername, password: storedPassword)
-        publishSession {
-          current.install(state, cookies: current.sessionCookies, check: nil, probe: true)
-          if reloadTrial { current.resetTrial() }
-        }
-      } else if reloadTrial {
-        current.resetTrial()
-      }
-    }
-  }
-
   // MARK: - 本机凭据保存
 
   func respondToPlaintextConsent(_ request: PlaintextConsentRequest, allow: Bool) {
