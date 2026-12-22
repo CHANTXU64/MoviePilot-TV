@@ -7,7 +7,7 @@ struct EmbyConnector: MediaServerConnector {
   let previousServerID: String?
 
   @MainActor private func fetchBindings(server: String) async throws -> [EmbyAccountBinding] {
-    guard scope.apiService?.backendVersion.confirmedSupports(EmbyAccountBinding.minimumVersion) == true else {
+    guard EmbyAccountBinding.support(in: scope.apiService?.backendVersion ?? .unknown) == .supported else {
       return []
     }
     do {
@@ -57,12 +57,11 @@ struct EmbyConnector: MediaServerConnector {
     try validate()
     let moved = previousServerID != nil && serverID != nil && serverID != previousServerID
     let prior = moved ? nil : previous
-    // 未确认版本或查询暂时失败不代表解绑。明确降级后按旧版本顺序重新选用户。
-    let version = scope.apiService?.backendVersion
-    let supportsBinding = version?.confirmedSupports(EmbyAccountBinding.minimumVersion) == true
+    // 只有确认是旧版才能跳过绑定核对。版本待核实时沿用可信记录，没有记录则只读播放。
+    let support = EmbyAccountBinding.support(in: scope.apiService?.backendVersion ?? .unknown)
     let effectiveBinding: EmbyAccountBinding?
-    if !supportsBinding {
-      effectiveBinding = version?.confirmed == nil ? prior?.binding : nil
+    if support == .legacy {
+      effectiveBinding = nil
     } else if fetched.count > 1 {
       // 重名不能授权回退用户。已经确认过的个人绑定仍须通过本轮 Users 核对。
       effectiveBinding = prior?.binding?.isPersonal == true ? prior?.binding : .unreadable

@@ -474,6 +474,8 @@ enum PlaybackReporting: Sendable {
 protocol PlaybackProgressReporting: Sendable {
   nonisolated var sessionID: String { get }
   var writeAuthorization: UUID? { get }
+  /// 恢复播放的通知先于上报入队，后续进度可能合并掉 Unpause。
+  func playbackResumed()
   /// 仅发布明确的进度限制，临时等待账号或版本核实不代表本次停写。
   var progressNotices: AnyPublisher<String?, Never> { get }
   func send(_ event: PlaybackReportEvent, progress: WatchProgress, isPaused: Bool, tracks: PlaybackTrackIndices) async

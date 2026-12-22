@@ -27,9 +27,9 @@ final class PlaybackScope {
     fileprivate var accountReadAt: ContinuousClock.Instant?
     var hasPersonalBinding: Bool { account?.status == .bound && account?.isReadable == true && loss == nil }
 
-    func needsCheck(after foreground: ContinuousClock.Instant?, now: ContinuousClock.Instant = .now) -> Bool {
+    func needsCheck(after cutoff: ContinuousClock.Instant?, now: ContinuousClock.Instant = .now) -> Bool {
       guard let accountReadAt else { return true }
-      if let foreground, accountReadAt < foreground { return true }
+      if let cutoff, accountReadAt < cutoff { return true }
       return accountReadAt.duration(to: now) >= .seconds(PlaybackServerPool.connectionTTL)
     }
   }
@@ -194,15 +194,20 @@ final class PlaybackServerPool {
   private struct Target {
     let configuration: MediaServerConf
     let preferredUserName: String?
-    /// 仅配置变化需要重建连接。建连时发现换人，保留刚建好的连接，换掉页面和预热所用的身份。
+    /// 配置或选人规则变化时重建连接。建连时发现换人，保留刚建好的连接，换掉页面和预热所用的身份。
     let connectionID = UUID()
-    let checksBinding: Bool
+    let bindingSupport: EmbyAccountBinding.Support?
     var server: PlaybackServer
     var account: EmbyPlaybackAccount?
     /// 旧账号只供下次 /Users 防止同名新用户接管，不再用于起播或消费提醒。
     var retiredAccount: EmbyPlaybackAccount?
     var serverID: String?
     var didWarn = false
+
+    /// 版本暂时无法核实时，已确认过绑定状态的连接仍可用到原有过期时间。
+    func acceptsBindingSupport(_ next: EmbyAccountBinding.Support?) -> Bool {
+      bindingSupport == next || (next == .unconfirmed && bindingSupport == .supported && account?.binding?.isReadable == true)
+    }
 
     /// 后备用户名只影响选人，不改变这台服务器上已核实的个人绑定。
     func canRetainAccount(
@@ -334,27 +339,29 @@ final class PlaybackServerPool {
       let old = targets[name]
       let availability = Self.availability(
         for: configuration, version: version, moviePilotOnly: PlaybackPreferences.moviePilotOnly)
-      let checksBinding = availability.access == .embyDirect
-        && (version.confirmedSupports(EmbyAccountBinding.minimumVersion)
-          || (version.confirmed == nil && old?.checksBinding == true))
+      let bindingSupport = availability.access == .embyDirect ? EmbyAccountBinding.support(in: version) : nil
       let target: Target
       if let old, old.configuration == configuration, old.preferredUserName == user,
-        old.server.availability == availability, old.checksBinding == checksBinding {
+        old.server.availability == availability, old.acceptsBindingSupport(bindingSupport) {
         target = old
       } else {
         let retained = old.flatMap { target in
           target.canRetainAccount(for: configuration, availability: availability, user: user) ? target : nil
         }
-        // 后备用户名变化时旧卡片也要重新定位，单纯轮换密钥仍沿用原目标。
+        // 版本核实状态变化时，未核对过绑定的选人结果只供 /Users 保护旧 ID，不能继续用于卡片和续播。
+        let reselect = retained.map { target in
+          target.bindingSupport != bindingSupport && target.account != nil && target.account?.binding?.isReadable != true
+        } ?? false
         let destination = retained.flatMap { target in
-          target.configuration.config?.username == configuration.config?.username ? target.server.destination : nil
+          !reselect && target.configuration.config?.username == configuration.config?.username ? target.server.destination : nil
         }
         target = Target(
-          configuration: configuration, preferredUserName: user, checksBinding: checksBinding,
+          configuration: configuration, preferredUserName: user, bindingSupport: bindingSupport,
           server: PlaybackServer(
             destination: destination ?? .init(), name: name, type: configuration.type,
             isEnabled: configuration.isEnabled, availability: availability),
-          account: retained?.account, retiredAccount: retained?.retiredAccount,
+          account: reselect ? nil : retained?.account,
+          retiredAccount: reselect ? retained?.account : retained?.retiredAccount,
           serverID: retained?.serverID, didWarn: retained?.didWarn ?? false)
       }
       next[name] = target

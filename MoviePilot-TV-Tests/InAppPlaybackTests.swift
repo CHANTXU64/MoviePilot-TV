@@ -3555,7 +3555,10 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertTrue(bindingRequests.isEmpty)
     XCTAssertNil(coordinator.bindingConfirmation)
     XCTAssertEqual(coordinator.session?.userID, "u-admin")
-    coordinator.endCurrentSession()
+    try await checkReadOnlyPlayback(coordinator)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.path.contains("/Sessions/") || $0.url.path.hasSuffix("/UserData")
+    })
 
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.0")
     _ = try await coordinator.playbackServerCatalog()
@@ -3566,6 +3569,62 @@ final class PlaybackCoordinatorTests: XCTestCase {
     coordinator.respondToBindingWarning(alert.id, continuePlaying: true)
     XCTAssertEqual(coordinator.session?.userID, "u-guest")
     coordinator.endCurrentSession()
+  }
+
+  func testDirectPendingVersionAndLegacyConnectionsDoNotShareWriteAccess() async throws {
+    configureBinding(Self.validBinding, version: "v3.2.16")
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
+    let legacy = try await currentEmbyConnection(coordinator)
+    XCTAssertTrue(legacy.usesUserData)
+    let pool = coordinator.serverPoolForTesting
+    let original = try XCTUnwrap(pool.currentServer(named: "emby"))
+
+    var pending = service.session
+    pending.backendVersion = pending.backendVersion.afterRefreshFailure
+    service.configureFixture(pending, cookies: [])
+    await run(coordinator, target)
+    try await checkReadOnlyPlayback(coordinator)
+    XCTAssertThrowsError(try pool.checkDestination(original.destination))
+    let provisional = try XCTUnwrap(pool.currentServer(named: "emby"))
+
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.16")
+    await run(coordinator, target)
+    XCTAssertThrowsError(try pool.checkDestination(provisional.destination))
+    XCTAssertEqual(coordinator.session?.userID, "u-admin")
+    XCTAssertEqual(coordinator.session?.startSeconds, 2400)
+    XCTAssertEqual(coordinator.session?.playback.stream.capabilities, .all)
+    XCTAssertTrue(bindingRequests.isEmpty)
+    coordinator.endCurrentSession()
+  }
+
+  func testPendingVersionKeepsVerifiedEmbyUserButRejectsSameNameReplacement() async throws {
+    configureBinding(Self.validBinding)
+    var now = Date()
+    let service = makeService()
+    let coordinator = makeCoordinator(service, now: { now })
+    _ = try await currentEmbyConnection(coordinator)
+    var pending = service.session
+    pending.backendVersion = pending.backendVersion.pending
+    service.configureFixture(pending, cookies: [])
+    now += PlaybackServerPool.connectionTTL + 1
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
+    await run(coordinator, target)
+    XCTAssertEqual(coordinator.session?.userID, "u-guest")
+    XCTAssertEqual(coordinator.session?.startSeconds, 2400)
+    XCTAssertEqual(coordinator.session?.playback.stream.capabilities, .all)
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+
+    now += PlaybackServerPool.connectionTTL + 1
+    PlaybackURLProtocol.stub.configure {
+      $0.users = #"[{"Id":"u-admin","Name":"admin"},{"Id":"replacement","Name":"guest"}]"#
+    }
+    _ = try await currentEmbyConnection(coordinator)
+    await run(coordinator, target)
+    try await checkReadOnlyPlayback(coordinator)
+    XCTAssertEqual(bindingRequests.count, 1)
   }
 
   func testBindingAlertCannotContinueAfterServerReplacement() async throws {
@@ -26692,6 +26751,91 @@ extension PlaybackCoordinatorTests {
         XCTAssertFalse(reporter.hasPendingProgress)
       }
     }
+  }
+
+  func testMPResumeRechecksBindingEvenWhenQueuedUnpauseIsReplaced() async throws {
+    enum Replacement: CaseIterable { case periodic, pause, background }
+    for replacement in Replacement.allCases {
+      for changed in [true, false] {
+        PlaybackURLProtocol.stub.reset()
+        let (coordinator, _, session) = try await mpProgressSession(admin: false)
+        let reporter = coordinator.reporterForTesting
+        session.itemDidLoadForTesting()
+        session.handleCurrent(.positionConfirmed(120, isPlaying: true))
+        await reporter.waitForQueued()
+
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        PlaybackURLProtocol.stub.configure { $0.progressGates["Pause"] = gate }
+        session.handleCurrent(.statusChanged(.paused))
+        try await waitUntil { self.mpEventNames == ["Start", "Pause"] }
+        PlaybackURLProtocol.stub.configure {
+          $0.progressGates["Pause"] = nil
+          if changed {
+            $0.bindings = #"[{"server":"mp","server_type":"jellyfin","status":"bound","remote_username":"B"}]"#
+          }
+        }
+        session.handleCurrent(.statusChanged(.playing))
+        session.handleCurrent(.positionConfirmed(145, isPlaying: true))
+        switch replacement {
+        case .periodic: session.reportPeriodicProgress()
+        case .pause: session.handleCurrent(.statusChanged(.paused))
+        case .background: coordinator.saveProgressForBackground()
+        }
+        XCTAssertEqual(bindingRequests.count, 1)
+        gate.signal()
+        await reporter.waitForQueued()
+        let event = replacement == .periodic ? "TimeUpdate" : "Pause"
+        XCTAssertEqual(bindingRequests.count, 2, "\(replacement)")
+        XCTAssertEqual(mpEventNames, changed ? ["Start", "Pause"] : ["Start", "Pause", event], "\(replacement)")
+        XCTAssertEqual(mpEvents.last?["position_ms"] as? Int, changed ? 120000 : 145000)
+        XCTAssertTrue(session.canKeepPlaying)
+        if replacement == .periodic {
+          session.reportPeriodicProgress()
+          await reporter.waitForQueued()
+          XCTAssertEqual(bindingRequests.count, 2)
+          XCTAssertEqual(mpEvents.count, changed ? 2 : 4)
+        }
+        coordinator.endCurrentSession()
+        await reporter.waitForQueued()
+        XCTAssertFalse(reporter.hasPendingProgress)
+        if changed {
+          XCTAssertEqual(mpWrites.count, 2)
+        } else {
+          XCTAssertEqual(mpEventNames.last, "Stop")
+          XCTAssertEqual(bindingRequests.count, 3)
+        }
+      }
+    }
+  }
+
+  func testMPBindingCheckStartedBeforeSecondResumeCannotAuthorizeLaterProgress() async throws {
+    let (coordinator, _, session) = try await mpProgressSession(admin: false)
+    let reporter = coordinator.reporterForTesting
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(120, isPlaying: true))
+    session.handleCurrent(.statusChanged(.paused))
+    await reporter.waitForQueued()
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.bindingGate = gate }
+    session.handleCurrent(.statusChanged(.playing))
+    try await waitUntil { self.bindingRequests.count == 2 }
+    session.handleCurrent(.statusChanged(.paused))
+    PlaybackURLProtocol.stub.configure {
+      $0.bindingGate = nil
+      $0.bindings = #"[{"server":"mp","server_type":"jellyfin","status":"unbound"}]"#
+    }
+    session.handleCurrent(.statusChanged(.playing))
+    session.reportPeriodicProgress()
+    gate.signal()
+    await reporter.waitForQueued()
+    XCTAssertEqual(bindingRequests.count, 3)
+    XCTAssertEqual(mpEventNames, ["Start", "Pause"])
+    XCTAssertTrue(session.canKeepPlaying)
+    coordinator.endCurrentSession()
+    await reporter.waitForQueued()
+    XCTAssertEqual(mpWrites.count, 2)
   }
 
   func testMPProgressDoesNotResumeOldStreamAfterBindingReturns() async throws {

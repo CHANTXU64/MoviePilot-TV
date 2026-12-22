@@ -57,6 +57,13 @@ nonisolated struct EmbyUser: Decodable, Sendable {
 /// 继续观看和最近添加都按绑定用户读取始于 v3.3.0。接口不提供远端用户 ID。
 nonisolated struct EmbyAccountBinding: Decodable, Equatable, Sendable {
   static let minimumVersion = "v3.3.0"
+  enum Support { case legacy, unconfirmed, supported }
+
+  static func support(in version: BackendVersion) -> Support {
+    guard version.confirmed != nil else { return .unconfirmed }
+    return version.confirmedSupports(minimumVersion) ? .supported : .legacy
+  }
+
   enum Status: String, Decodable, Sendable { case bound, invalid, unbound, builtin, unsupported, unreadable }
   /// 已经匹配到服务器，但无法解释这条绑定。不能按未绑定用户读写。
   static let unreadable = Self(status: .unreadable, remote_username: nil, updated_at: nil)

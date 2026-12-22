@@ -9,6 +9,7 @@ extension MoviePilotServerConnection {
     private let itemID: String
     private let sourceID: String?
     private let binding: PlaybackScope.Binding
+    private var resumedAt: ContinuousClock.Instant?
     let sessionID: String
     private var sequence = 0
     private var authorization = UUID()
@@ -51,11 +52,19 @@ extension MoviePilotServerConnection {
       return authorization
     }
 
+    func playbackResumed() {
+      resumedAt = .now
+    }
+
+    private var needsBindingCheck: Bool {
+      let latest = [resumedAt, client.scope.returnedToForegroundAt].compactMap { $0 }.max()
+      return binding.needsCheck(after: latest)
+    }
+
     /// 进度队列串行执行。恢复、结束和过期后的第一笔写入先核对个人绑定，旧流不能接管新绑定。
     private func verifyBinding(for event: PlaybackReportEvent, authorization: UUID) async -> Bool {
       guard client.requiresPersonalBinding else { return true }
-      guard event == .progress(.unpause) || event == .stopped
-        || binding.needsCheck(after: client.scope.returnedToForegroundAt) else { return true }
+      guard event == .stopped || needsBindingCheck else { return true }
       let status = await SessionOperation.$isBackground.withValue(true) {
         await client.scope.personalBindingStatus(for: client.server)
       }
@@ -64,7 +73,8 @@ extension MoviePilotServerConnection {
         stopped = .unconfirmed
         return false
       }
-      return true
+      // 等待核对时可能再次恢复播放，较早发出的查询不能放行新一轮写入。
+      return !needsBindingCheck
     }
 
     func send(

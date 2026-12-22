@@ -692,11 +692,14 @@ final class PlaybackSession: Identifiable {
       while !Task.isCancelled {
         try? await Task.sleep(for: .seconds(Self.progressInterval))
         guard let self, !self.isStopped, !Task.isCancelled else { return }
-        if self.isItemLoaded, !self.mainProgress.isAwayFromMainTitle, self.player?.status == .playing {
-          self.report(.progress(.timeUpdate), isPaused: false)
-        }
+        if self.player?.status == .playing { self.reportPeriodicProgress() }
       }
     }
+  }
+
+  func reportPeriodicProgress() {
+    guard isItemLoaded, !mainProgress.isAwayFromMainTitle else { return }
+    report(.progress(.timeUpdate), isPaused: false)
   }
 
   /// 处理播放器事件（测试也直接调用它模拟播放器）。`generation` 是事件所属的那次载入（`AetherPlayer.generation`）：
@@ -805,7 +808,10 @@ final class PlaybackSession: Identifiable {
   private func handlePauseChange(isPaused: Bool) {
     guard isItemLoaded, !mainProgress.isAwayFromMainTitle, isPaused != lastReportedPause else { return }
     // 过时的状态变化不能用刚确认的新位置写回。
-    if case .withProgress = prepared.stream.reporting, let currentPauseState, currentPauseState != isPaused { return }
+    if case .withProgress(let reports) = prepared.stream.reporting {
+      if let currentPauseState, currentPauseState != isPaused { return }
+      if !isPaused { reports.playbackResumed() }
+    }
     lastReportedPause = isPaused
     report(.progress(isPaused ? .pause : .unpause), isPaused: isPaused)
   }
