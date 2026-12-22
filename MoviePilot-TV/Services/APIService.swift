@@ -4508,7 +4508,7 @@ extension APIService {
     return VerificationFailure(error)
   }
 
-  private static func retryDate(_ response: HTTPURLResponse) -> Date? {
+  nonisolated static func retryDate(_ response: HTTPURLResponse) -> Date? {
     guard let header = response.value(forHTTPHeaderField: "Retry-After") else { return nil }
     if let seconds = TimeInterval(header), seconds.isFinite {
       return Date().addingTimeInterval(max(seconds, 0))

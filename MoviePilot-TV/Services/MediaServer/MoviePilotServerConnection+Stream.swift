@@ -1,7 +1,9 @@
 import Foundation
 
 extension MoviePilotServerConnection {
-  struct StaleSource: Error {}
+  struct StaleSource: Error {
+    var message = "无法确认所选版本"
+  }
 
   /// 将一次取流响应核对到选定的实际文件。这里决定哪些地址和附件可以交给播放器。
   @MainActor struct Stream {
@@ -63,8 +65,7 @@ extension MoviePilotServerConnection {
 
     private func routes() throws -> [PlaybackRoute] {
       let multi = version.sources.count > 1
-      // AetherEngine 7.82.0 还会按正文识别无后缀或伪装成普通视频的 HLS，转交 AVPlayer 时沿用请求头。
-      // 此处只能排除已知 HLS。带凭据的流还需要引擎在自动接管前阻止跨源分片或跳转携带原站凭据。
+      // 已知 HLS 不接收凭据。其他带凭据的路由由 ProtectedVideoReader 提供字节。
       let hls = ["m3u8", "m3u", "hls"].contains(version.source.container?.lowercased() ?? "")
       let raw = info.playback_routes ?? []
       let candidates = raw.isEmpty
@@ -89,7 +90,7 @@ extension MoviePilotServerConnection {
           guard route.requires_same_origin_auth != true, let direct = routeURL(route.url) else { return nil }
           url = direct
           if route.kind == "strm_direct" {
-            guard !multi, route.headers?.isEmpty != false else { return nil }
+            guard !target.proxyOnly, !multi, route.headers?.isEmpty != false else { return nil }
           } else {
             let match = sourceMatch(url)
             if multi {
@@ -98,7 +99,8 @@ extension MoviePilotServerConnection {
               // 文件被替换后 MP 仍可回显请求编号，并让代理退回新文件。旧详情里的唯一版本也须重新核对。
               throw StaleSource()
             }
-            // 只交付引擎跨主机重定向时能剥离的服务器认证头及公开的客户端标识。
+            guard !target.proxyOnly else { return nil }
+            // 只接受已知的服务器认证头及公开的客户端标识。
             let allowed: Set<String> = [
               "authorization", "x-emby-token", "x-emby-authorization", "x-mediabrowser-token",
               "x-plex-token", "x-plex-client-identifier", "x-plex-product", "x-plex-version",
@@ -172,14 +174,24 @@ extension MoviePilotServerConnection {
       }
     }
 
-    func prepare() throws -> PreparedStream {
+    func prepare(plexBinding: EmbyAccountBinding.Status? = nil) throws -> PreparedStream {
       guard info.server == target.name, target.playbackItemID(info.item_id) == version.firstFileID,
         info.server_type == nil || info.server_type?.lowercased() == type, info.media_type == nil || info.media_type == "video"
       else { throw PlaybackError.notFound }
       if let id = version.uniqueSourceID, id != info.media_source_id { throw StaleSource() }
+      if target.proxyOnly, version.sources.count > 1 {
+        throw PlaybackError.server("影片有多个版本，MoviePilot 中转无法确认所选版本。请尝试关闭「只使用 MoviePilot 播放」。")
+      }
       var candidates = try routes()
       guard !candidates.isEmpty else {
-        if version.sources.count > 1 { throw StaleSource() }
+        if version.sources.count > 1 {
+          if ["emby", "jellyfin", "plex"].contains(type),
+            !(info.playback_routes ?? []).contains(where: { ["server_lan", "server_wan"].contains($0.value?.kind) }) {
+            throw StaleSource(message: "无法确认所选版本的播放地址。请尝试在 MoviePilot 网页绑定媒体服务器账号后重试。")
+          }
+          throw StaleSource()
+        }
+        if target.proxyOnly { throw PlaybackError.server("本次没有可用的 MoviePilot 中转地址") }
         throw PlaybackError.server("本次媒体流不可用")
       }
       var result = version
@@ -191,14 +203,17 @@ extension MoviePilotServerConnection {
       // userdata 用服务器密钥写入，目标可能是配置用户或管理员。只有会话模式可以开始上报。
       let reporting: PlaybackReporting
       let notice: String?
-      if !result.isExtra, info.progress_sync_mode == "session" {
+      let needsPlexBinding = type == "plex" && info.progress_sync_mode == "session" && plexBinding != .bound
+      if !result.isExtra, info.progress_sync_mode == "session", !needsPlexBinding {
         reporting = .withProgress(ProgressReports(client: client, info: info, version: version))
         notice = nil
       } else {
         reporting = .independent(sessionID: info.play_session_id?.nilIfBlank, capabilities: [])
         if result.isExtra {
           notice = nil
-        } else if info.progress_sync_mode == "userdata" {
+        } else if needsPlexBinding && plexBinding != .unbound && plexBinding != .invalid {
+          notice = "无法确认 Plex 账号绑定，本次不保存观看进度"
+        } else if info.progress_sync_mode == "userdata" || needsPlexBinding {
           notice = "本次不保存观看进度，请绑定媒体服务器账号"
         } else {
           notice = "本次不保存观看进度"

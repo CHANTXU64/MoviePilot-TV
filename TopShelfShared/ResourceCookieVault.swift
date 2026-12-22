@@ -8,10 +8,13 @@ nonisolated final class ResourceCookieVault: @unchecked Sendable {
 
   /// 每份凭据独占一个保管库。撤销后，迟到的普通响应、跳转和流响应都不能再填回 Cookie。
   func revoke() {
-    lock.withLock {
+    let changed = lock.withLock {
+      guard !revoked else { return false }
       revoked = true
       cookies.removeAll()
+      return true
     }
+    if changed { NotificationCenter.default.post(name: Self.didChange, object: self) }
   }
 
   var isRevoked: Bool { lock.withLock { revoked } }

@@ -7,7 +7,7 @@ import Observation
 import SwiftUI
 import UIKit
 
-// AetherEngine 只在这个文件和字幕、失败提示两处直接使用。播放会话和播放界面经 `AetherPlayer` 读写播放器，
+// 播放会话和播放界面经 `AetherPlayer` 读写播放器，
 // 引擎的类型在这里换成与引擎无关的值（`PlaybackFailure`、`PlayerTrack`、`SubtitleSnapshot`）。
 
 // MARK: - 与引擎无关的值
@@ -452,6 +452,7 @@ final class AetherPlayer {
     let generation: UInt64
     /// 交给引擎的内容，可能含密钥，不得写入日志。
     var payload: PlaybackPayload?
+    var videoReader: ProtectedVideoReader?
     var startTime: Double?
     /// 同片重载延续最近的播放意图，载入中、跳转和出错都不改变它。
     var autoplay = true
@@ -807,8 +808,17 @@ final class AetherPlayer {
         } else {
           switch payload.media {
           case .url(let url):
+            if !url.isFileURL, self?.routeCredentials != nil || !options.httpHeaders.isEmpty {
+              // 切到副标题会移除正片的选轨来源，盘内重开仍须识别无后缀镜像。
+              let probeDisc = payload.discTitle != nil || ServerMediaSource.discImageFormat(selection.source?.container) != nil
+                || ServerMediaSource.discImageFormat(url.pathExtension) != nil
+              self?.active.videoReader = ProtectedVideoReader(
+                url: url, headers: options.httpHeaders,
+                probeDisc: probeDisc, refused: self?.videoRenewal(for: loadGeneration))
+              options.httpHeaders = [:]
+            }
             try await engine.load(
-              url: url, startPosition: startTime, options: options,
+              source: self?.active.videoReader.map { .custom($0) } ?? .url(url), startPosition: startTime, options: options,
               audioSourceStreamIndex: preferences.audioSourceStreamIndex, discTitleID: discTitleID,
               discPlaylist: discPlaylist)
           }
@@ -859,6 +869,7 @@ final class AetherPlayer {
 
   /// 换下当前载入：在途的载入不再返回发布，等待中的跳转按失败结束，单次载入的状态整份换成 `next`。
   private func begin(_ next: ActiveLoad, presentation nextPresentation: LoadPresentation) {
+    active.videoReader?.retire()
     loadTask?.cancel()
     loadTask = nil
     cancelSubtitleDownload()
@@ -874,10 +885,25 @@ final class AetherPlayer {
       autoplay: active.autoplay, restarting: restartSettings)
   }
 
+  private func videoRenewal(for loadGeneration: UInt64) -> ProtectedVideoReader.Renewal? {
+    guard routeCredentials != nil else { return nil }
+    return { [weak self] sent in
+      Task { @MainActor [weak self] in
+        guard let self, generation == loadGeneration, active.videoReader != nil,
+          active.payload?.headers == sent, let routeCredentials, routeCredentials.isActive else { return }
+        routeCredentials.refused(401)
+      }
+    }
+  }
+
   func updateRequestHeaders(_ headers: [String: String]) {
     guard let engine, active.payload != nil, active.payload?.headers != headers else { return }
     active.payload?.headers = headers
     guard active.isHandedToEngine else { return }
+    if let reader = active.videoReader {
+      reader.update(headers: headers, isReady: routeCredentials?.isReady != false)
+      return
+    }
     #if TESTING
       let outcome = installHeadersForTesting?(headers) ?? engine.updateRequestHeaders(headers)
     #else
@@ -1466,6 +1492,7 @@ final class AetherPlayer {
 
   /// 交接只会暂停旧引擎。下一次 load 接管或 stop 完成前，引擎仍可能重新打开旧字幕。
   func endFileRequests() {
+    active.videoReader?.retire()
     resumeTask?.cancel()
     resumeTask = nil
     active.resumeIntent = nil
@@ -1610,7 +1637,7 @@ final class AetherPlayer {
 
   private func subscribe(to engine: AetherEngine, signals: EngineSignals) {
     receive(signals.sourceAuthorizationRefused ?? engine.sourceAuthorizationRefused) { player, status in
-      guard player.active.isHandedToEngine else { return }
+      guard player.active.isHandedToEngine, player.active.videoReader == nil else { return }
       player.routeCredentials?.refused(status)
     }
     // `@Published` 在赋值前发出新值：这里只用传进来的值，或合并到下一轮主线程再读引擎。
@@ -1869,7 +1896,7 @@ final class AetherPlayer {
   private func reportFailure(_ failure: PlaybackFailure, generation failedGeneration: UInt64) {
     guard failedGeneration == generation, !active.isFailureReported else { return }
     active.isFailureReported = true
-    post(.failed(failure), generation: failedGeneration)
+    post(.failed(active.videoReader?.failure ?? failure), generation: failedGeneration)
   }
 
   private static func failure(_ info: PlaybackErrorInfo?, message: String) -> PlaybackFailure {

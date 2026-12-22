@@ -11,7 +11,7 @@ struct EmbyConnector: MediaServerConnector {
       return []
     }
     do {
-      let entries = try await scope.fetchMediaServerBindings()
+      let entries = try await scope.fetchMediaServerBindings(checking: server)
       return entries.filter { $0.server == server && $0.serverType == "emby" }.map(\.binding)
     } catch is CancellationError {
       throw CancellationError()
@@ -66,8 +66,11 @@ struct EmbyConnector: MediaServerConnector {
     } else if fetched.count > 1 {
       // 重名不能授权回退用户。已经确认过的个人绑定仍须通过本轮 Users 核对。
       effectiveBinding = prior?.binding?.isPersonal == true ? prior?.binding : .unreadable
+    } else if fetched.first?.status == .unreadable || (fetched.isEmpty && prior?.binding?.status == .unreadable) {
+      effectiveBinding = .unreadable
     } else {
-      effectiveBinding = fetched.first ?? prior?.binding
+      // 等待 /Users 期间另一台服务器可能已拿到更新的全服绑定。
+      effectiveBinding = (moved ? nil : scope.directBinding(for: server.name)) ?? fetched.first ?? prior?.binding
     }
     guard let account = EmbyPlaybackAccount(
       users: users, preferredNames: [preferredUserName, config.username], binding: effectiveBinding, previous: prior)

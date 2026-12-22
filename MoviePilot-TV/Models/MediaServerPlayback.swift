@@ -129,6 +129,13 @@ nonisolated enum MediaServerHTTP {
   /// 内网、外网地址都连通时，排在前面的（内网）可以晚到这么久仍被选中（见 `PreferredReachability`）。
   static let preferredAddressGrace: Duration = .milliseconds(500)
 
+  /// 证书和加密连接问题：地址是通的，换地址重试不会好，要换证书或改用别的地址。
+  static let certificateErrors: Set<URLError.Code> = [
+    .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
+    .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid, .clientCertificateRejected,
+    .clientCertificateRequired,
+  ]
+
   static let sharedSession: URLSession = {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -760,13 +767,21 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
 
   var isDirectlyPlayable: Bool { unsupportedReason == nil }
 
-  /// 光盘源：ISO 镜像、蓝光或 DVD 文件夹。Emby 解析时已把识别出的镜像统一成 `iso`，
-  /// 这里比对归一化后的容器。判版本角色和判片长是否探测过都读它，不要再各写一份容器名。
+  /// 镜像与光盘文件夹都要保护片长，只有镜像需要引擎按原盘探测文件内容。
   var isOpticalDisc: Bool { Self.isOpticalDiscContainer(container) }
 
-  /// 只按容器名判断光盘源；原始文件名的 `.iso` 后缀由 `PlaybackVersionPolicy.Hint` 另行兜底。
+  static func discImageFormat(_ format: String?) -> String? {
+    guard let value = format?.lowercased(), ["iso", "img", "udf"].contains(value) else { return nil }
+    return value
+  }
+
+  static func discImageFormat(inPath path: String?) -> String? {
+    guard let file = path?.prefix(while: { $0 != "?" && $0 != "#" }) else { return nil }
+    return discImageFormat((String(file) as NSString).pathExtension)
+  }
+
   static func isOpticalDiscContainer(_ container: String?) -> Bool {
-    ["iso", "bluray", "dvd"].contains(container?.lowercased() ?? "")
+    discImageFormat(container) != nil || ["bluray", "dvd"].contains(container?.lowercased() ?? "")
   }
 
   /// 服务器检测出的片尾起点（秒），由 `markers` 里的片尾标记派生；多个时取最早的（与检测出多个标记时的旧行为一致）。

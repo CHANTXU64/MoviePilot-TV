@@ -58,17 +58,17 @@ nonisolated enum PlaybackVersionPolicy {
 
   /// 版本备注与容器、文件名分开处理。Emby 自动拼出的刮削编号和格式后缀不当作备注。
   private static func versionLabel(name: String?, container: String?) -> String? {
-    let isISO = container?.lowercased() == "iso"
+    let isImage = ServerMediaSource.discImageFormat(container) != nil
     let raw = trimmedNonEmpty([name])
     let parts = raw?.components(separatedBy: " - ") ?? []
     let lastPart = trimmedNonEmpty([parts.last])
     let isBluRayFolder = container?.lowercased() == "bluray"
     // Emby 会给光盘源末尾拼 `/ISO`、`/Bluray`，先剥离格式标记，再判断剩余部分是否为可读版本名。
     let stripped: String? = lastPart.flatMap { value in
-      if isISO {
-        let cleaned = value.replacingOccurrences(of: #"(?i)/iso$"#, with: "", options: .regularExpression)
+      if isImage {
+        let cleaned = value.replacingOccurrences(of: #"(?i)/(iso|img|udf)$"#, with: "", options: .regularExpression)
         let trimmed = trimmedNonEmpty([cleaned])
-        return trimmed?.lowercased() == "iso" ? nil : trimmed
+        return ServerMediaSource.discImageFormat(trimmed) != nil ? nil : trimmed
       }
       if isBluRayFolder {
         let cleaned = value.replacingOccurrences(of: #"(?i)/bluray$"#, with: "", options: .regularExpression)
@@ -82,14 +82,17 @@ nonisolated enum PlaybackVersionPolicy {
     let label = isGeneratedID ? nil : stripped
     // 单段里带「(年份)」通常是 Emby 未裁掉的完整片名（如「电影 (2025)/ISO」），不当作版本备注。
     let isFullTitle = parts.count == 1 && label?.range(of: #"\(\d{4}\)$"#, options: .regularExpression) != nil
-    return isFullTitle && (isISO || isBluRayFolder) ? nil : label
+    return isFullTitle && (isImage || isBluRayFolder) ? nil : label
   }
 
   static func versionName(
     name: String?, container: String?, width: Int?, range: DynamicRange?
   ) -> (name: String?, label: String?) {
     let label = versionLabel(name: name, container: container)
-    if container?.lowercased() == "iso" { return (label.map { "\($0) · 原盘 ISO" } ?? "原盘 ISO", label) }
+    if let image = ServerMediaSource.discImageFormat(container) {
+      let format = "原盘 \(image.uppercased())"
+      return (label.map { "\($0) · \(format)" } ?? format, label)
+    }
     let isBluRayFolder = container?.lowercased() == "bluray"
     if let label { return (isBluRayFolder ? "\(label) · 蓝光" : label, label) }
 
@@ -129,7 +132,7 @@ nonisolated enum PlaybackVersionPolicy {
 
     init(_ source: ServerMediaSource) {
       label = source.versionLabel?.nilIfBlank
-      isISO = source.container?.lowercased() == "iso"
+      isISO = ServerMediaSource.discImageFormat(source.container) != nil
       resolution = Resolution(width: source.videoWidth)
       dynamicRange = source.dynamicRange
     }
@@ -169,7 +172,7 @@ nonisolated enum PlaybackVersionPolicy {
       let hasPartLabel = labels.contains { $0.range(of: Self.partPattern, options: .regularExpression) != nil }
       let hasExtraLabel = labels.contains { $0.range(of: Self.extraPattern, options: .regularExpression) != nil }
       let isDiscContainer = ServerMediaSource.isOpticalDiscContainer(container)
-        || file?.lowercased().hasSuffix(".iso") == true
+        || ServerMediaSource.discImageFormat(inPath: file) != nil
       // 明确标注的附加内容优先于容器：原盘本身也可能只是一个花絮。分卷标记仍排在它前面，
       // 保留多碟原盘不按短片长判为花絮的防误判。
       if hasPartLabel {

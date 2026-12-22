@@ -1045,6 +1045,20 @@ final class OpenAPIContractOfflineTests: XCTestCase {
     XCTAssertTrue(report.failures.contains { $0.kind == .unverifiedSchema })
   }
 
+  func testBinaryPlaybackRequiresFileResponsesAndVideoRangeSupport() throws {
+    let video = "/mediaserver/stream"
+    let subtitle = "/mediaserver/stream-subtitle"
+    let live = try makeDocument(paths: [
+      "/api/v1" + video: .object(["get": .object(["responses": .object(["200": .object([:])])])]),
+      "/api/v1" + subtitle: .object(["get": simpleGET()]),
+    ])
+    let catalog = [video, subtitle].map { TVAPIOperationBuilder.get($0, response: .binary, coverage: [.urlProtocol]) }
+    let report = OpenAPIContractChecker.check(live: live, baseline: nil, catalog: catalog)
+    XCTAssertTrue(report.failures.contains { $0.operationID == catalog[0].operationID && $0.path == "response.206" })
+    XCTAssertTrue(report.failures.contains { $0.operationID == catalog[1].operationID && $0.path == "response" })
+    XCTAssertTrue(report.coverageGaps.contains { $0.operationID == catalog[0].operationID && $0.kind == .opaqueSchema })
+  }
+
   func testJSONSuccessResponseDisappearingAgainstBaselineIsFailure() throws {
     let baseline = try makeDocument(
       paths: [

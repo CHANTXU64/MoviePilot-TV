@@ -502,7 +502,27 @@ enum OpenAPIContractChecker {
       )
       return
     }
-    if catalog.responseKind == .image || catalog.responseKind == .binary {
+    if catalog.responseKind == .binary {
+      // 视频按字节范围读取。字幕整份下载，只接受 200。上游当前只声明状态码，没有文件类型。
+      let expected: Set<String> = catalog.pathTemplate == "/mediaserver/stream" ? ["200", "206"] : ["200"]
+      for code in expected.subtracting(live.responseCodes).sorted() {
+        report.findings.append(OpenAPIFinding(
+          severity: .failure, kind: .responseStructureChanged, operationID: catalog.operationID,
+          path: "response.\(code)", message: "取文件依赖的 HTTP \(code) 响应已缺失"))
+      }
+      if let type = live.successContentType?.lowercased() {
+        if type.contains("json") || type == "text/event-stream" || type == "text/html" {
+          report.findings.append(OpenAPIFinding(
+            severity: .failure, kind: .responseStructureChanged, operationID: catalog.operationID,
+            path: "response", message: "TV 按文件读取，但成功响应声明为 \(type)"))
+        }
+      } else {
+        report.coverageGaps.append(OpenAPICoverageGap(
+          kind: .opaqueSchema, operationID: catalog.operationID, message: "OpenAPI 没有声明文件类型，文件内容由播放测试验证"))
+      }
+      return
+    }
+    if catalog.responseKind == .image {
       return
     }
 

@@ -34,8 +34,8 @@ nonisolated enum PlaybackFailureMessage {
     case .sourceRefused?:
       if let source, source.isRemote, let code = failure.underlyingCode, (500...599).contains(code) {
         return source.container?.lowercased() == "strm"
-          ? "Emby 读不到这个 STRM 指向的地址，请检查链接是否有效"
-          : "Emby 暂时读不到这个 STRM 指向的地址，请稍后再试"
+          ? "媒体服务器读不到这个 STRM 指向的地址，请检查链接是否有效"
+          : "媒体服务器暂时读不到这个 STRM 指向的地址，请稍后再试"
       }
       if beforeFirstFrame, source?.supportsDirectPlay == false,
         failure.underlyingCode != 401, failure.underlyingCode != 403
@@ -51,7 +51,6 @@ nonisolated enum PlaybackFailureMessage {
       // 源把不位于请求偏移的字节当成该偏移返回（IPTV 时移常见），本应用不按地址重读，播不下去。
       return sourceRangesUnreliable
     case .customSourceProbeFailed?:
-      // 只出现在宿主自建 `IOReader` 的片源；本应用只用 URL 片源，列出来免得落到通用提示。
       return loadFailedGeneric
     case .encryptedWithoutKey?:
       return encryptedSource

@@ -11,6 +11,9 @@ struct HomeView: View {
 
   // 导航状态
   @StateObject private var navigationCoordinator: ImageNavigationCoordinator
+  #if TESTING
+    var pollingChangedForTesting: ((HomeViewModel, Bool) -> Void)?
+  #endif
 
   init(apiService: APIService, isSelected: Bool = true) {
     self.apiService = apiService
@@ -99,7 +102,11 @@ struct HomeView: View {
         guard isSelected else { return }
         await viewModel.loadData()
 
-        guard viewModel.canReadMediaRows else { return }
+        guard !Task.isCancelled, viewModel.canReadMediaRows else { return }
+        #if TESTING
+          pollingChangedForTesting?(viewModel, true)
+          defer { pollingChangedForTesting?(viewModel, false) }
+        #endif
         // 定期刷新数据（类似 Status 页面的下载器/整理信息）。「继续观看」不跟着轮询：
         // 后端会为每条续播条目向媒体服务器探测封面，持续轮询会把这份开销压到媒体服务器上。
         while !Task.isCancelled {

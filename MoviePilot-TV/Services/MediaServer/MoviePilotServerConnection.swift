@@ -127,17 +127,17 @@ struct MoviePilotServerConnection: MediaServerConnection {
         }
         do {
           return try await loadStream(version)
-        } catch is StaleSource {
-          guard !refreshing else { throw PlaybackError.server("无法确认所选版本") }
+        } catch let stale as StaleSource {
+          guard !refreshing else { throw PlaybackError.server(stale.message) }
           let refreshed = try await versions(for: item, excluding: excluding, refreshing: true)
           let replacement = try refreshed.select(version.preference)
           // 旧片源仍在时，顺序变化不能消除清单里的身份冲突。手选、重开仍须命中原文件。
           switch version.preference {
-          case .manual, .fallback: throw PlaybackError.server("无法确认所选版本")
+          case .manual, .fallback: throw PlaybackError.server(stale.message)
           case .automatic, .remembered: break
           }
           guard !refreshed.sources.contains(where: { $0.id == selected.id }) else {
-            throw PlaybackError.server("无法确认所选版本")
+            throw PlaybackError.server(stale.message)
           }
           throw PlaybackSelection.Changed(selection: replacement)
         }
@@ -156,7 +156,21 @@ struct MoviePilotServerConnection: MediaServerConnection {
     }
     try client.check()
     guard let api = client.scope.apiService else { throw CancellationError() }
-    return try Stream(info: info, version: version, client: client, base: api.baseURL).prepare()
+    let manifest = Stream(info: info, version: version, client: client, base: api.baseURL)
+    // 未绑定的 Plex 同样返回 session，且可直接向实例默认账号上报。每次新流只认本轮明确的个人绑定。
+    if client.server.type.lowercased() == "plex", info.progress_sync_mode == "session", !version.isExtra,
+      api.backendVersion.confirmedSupports(InAppPlaybackAvailability.moviePilotMinimumVersion) {
+      let entries = try? await client.scope.fetchMediaServerBindings(checking: serverName)
+      try client.check()
+      let matches = entries?.filter { $0.server == serverName && $0.serverType == "plex" } ?? []
+      let status = matches.count == 1 ? matches[0].binding.status : nil
+      // 较早发出的请求可能晚于另一台服务器的全服查询返回。只有两者都确认绑定才授权本次流。
+      if status == .bound, !client.scope.binding(for: client.server).hasPersonalBinding {
+        return try manifest.prepare()
+      }
+      return try manifest.prepare(plexBinding: status)
+    }
+    return try manifest.prepare()
   }
 
   func trickplayTileURL(itemID: String, width: Int, index: Int, mediaSourceID: String) -> URL? { nil }
@@ -183,7 +197,7 @@ nonisolated extension MoviePilotMediaItem {
       return .init(
         id: source.id, seconds: source.duration_ms.flatMap { $0 > 0 ? $0 / 1000 : nil },
         hint: plex ? .ordinary : .init(name: source.name, container: source.container), isRemote: remote,
-        isISO: source.container?.lowercased() == "iso", isUnresolvedSTRM: source.container?.lowercased() == "strm",
+        isISO: ServerMediaSource.discImageFormat(source.container) != nil, isUnresolvedSTRM: source.container?.lowercased() == "strm",
         width: video?.width, range: video?.range, rangeKey: video?.range?.rawValue,
         decode: PlaybackVersionPolicy.videoDecode(codec: video?.codec, profile: nil, isInterlaced: nil),
         unsupported: unsupported)

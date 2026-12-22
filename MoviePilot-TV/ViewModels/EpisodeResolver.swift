@@ -231,17 +231,22 @@ final class EpisodeResolver {
         let files = episodes.map { EpisodeAvailability.serverFile($0, lookups: lookups) }
         var states = files.map { $0?.item.watchState }
         // 卡片只补本季实际展示的文件。不能把同编号的其他服务器副本的观看记录合进来。
-        let pending = files.indices.filter { index in
-          guard let file = files[index] else { return false }
-          return progressRead.needsWatchStateRead(file.item)
-        }
-        for server in catalog.playable where !pending.isEmpty {
-          let indices = pending.filter { files[$0]?.server == server.name }
-          guard !indices.isEmpty else { continue }
-          let items = indices.compactMap { files[$0]?.item }
+        for server in catalog.playable {
+          let indices = files.indices.filter { files[$0]?.server == server.name }
+          var items = indices.compactMap { files[$0]?.item }
+          // 复用详情页已确认的分卷。摘要没有分段数时只补核影响续播的最后一集，不逐集请求详情。
+          for i in items.indices where items[i].isEpisodeSummary {
+            let key = PlaybackItemCache.Key(server: server, itemID: items[i].id)
+            if let detail = self.scope.items.moviePilotDetails.cachedValue(for: key)?.item(), detail.hasMultipleParts {
+              items[i].supplementEpisode(from: detail)
+            }
+          }
+          guard items.contains(where: { progressRead.needsWatchStateRead($0) || ($0.isEpisodeSummary && $0.watchState.completed) })
+          else { continue }
           let resolved = try await self.serverPool.recovering {
             try await self.serverPool.withConnection(to: server) {
-              try await progressRead.includingParts(items, on: $0, workTMDBID: context.tmdbID, forceRefresh: forceRefresh)
+              try await progressRead.includingParts(
+                items, on: $0, workTMDBID: context.tmdbID, forceRefresh: forceRefresh, checkingContinuation: true)
             }
           }
           if case .success(let parts) = resolved {

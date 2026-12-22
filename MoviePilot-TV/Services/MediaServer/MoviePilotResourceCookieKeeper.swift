@@ -41,7 +41,7 @@ final class MoviePilotResourceCookieKeeper: PlaybackRouteCredentials {
   private func observe(_ updated: ResourceCookieVault) {
     guard isActive, let api = scope.apiService, updated === api.requestCookieVault else { return }
     let latest = updated.request(for: url)
-    guard updated !== vault || !latest.matchesResources(of: request) else { return }
+    guard updated !== vault || updated.isRevoked || !latest.matchesResources(of: request) else { return }
     let previous = headers
     vault = updated
     request = latest
@@ -51,6 +51,7 @@ final class MoviePilotResourceCookieKeeper: PlaybackRouteCredentials {
 
   private func schedule(recheckingAt retry: Date? = nil) {
     timer?.cancel()
+    guard !vault.isRevoked else { return }
     // 换票后旧保管库已撤销。新保管库缺少资源令牌时，立即向会话层申请一次。
     guard let due = retry ?? (request.hasResource ? request.renewalDate : Date()) else { return }
     timer = Task { [weak self] in
@@ -61,9 +62,7 @@ final class MoviePilotResourceCookieKeeper: PlaybackRouteCredentials {
     }
   }
 
-  /// 引擎仅在当前请求头首次被拒时通知一次。403 是业务拒绝。
-  /// AetherEngine 7.82.0 只给状态码。同源代理跳转到异源后，目标站的 401 也会触发 MP 探测。
-  /// 需要引擎按实际响应来源过滤拒绝，或同时提供响应地址，才能确认拒绝来自原站。
+  /// 只有原站拒绝当前请求头才探测凭据。403 是业务拒绝。
   func refused(_ status: Int) {
     guard status == 401, observation != nil, challenge == nil else { return }
     challenge = Task { [weak self] in
@@ -86,7 +85,7 @@ final class MoviePilotResourceCookieKeeper: PlaybackRouteCredentials {
   }
 
   private func renew(background: Bool, canRecheck: Bool = true) async {
-    guard isActive, let api = scope.apiService else { return }
+    guard isActive, !vault.isRevoked, let api = scope.apiService else { return }
     let original = vault
     let sent = request
     let renewed = await SessionOperation.$isBackground.withValue(background) {

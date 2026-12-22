@@ -476,11 +476,11 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     let normalizedFormat = format?.lowercased()
     let isDiscFolder = normalizedFormat == "bluray" || normalizedFormat == "dvd"
     // Emby 未分析过的原盘只有容器或路径。部分服务器分析后把容器填成了盘内的 MPEG-TS。
-    let isImage = normalizedFormat == "iso" || videoType?.lowercased() == "iso"
-      || ["bluray", "dvd"].contains(isoType?.lowercased() ?? "")
-      || path?.split(whereSeparator: { $0 == "?" || $0 == "#" }).first?.lowercased().hasSuffix(".iso") == true
-    // 明确标为光盘文件夹或 STRM 时不改写成 ISO：光盘文件夹走文件夹提示，STRM 的 Path 只是链接目标。
-    self.container = isImage && !isDiscFolder && normalizedFormat != "strm" ? "iso" : format
+    let image = ServerMediaSource.discImageFormat(format) ?? ServerMediaSource.discImageFormat(inPath: path)
+      ?? ServerMediaSource.discImageFormat(videoType)
+      ?? (["bluray", "dvd"].contains(isoType?.lowercased() ?? "") ? "iso" : nil)
+    // 文件夹保持原类型，STRM 的 Path 只是链接目标。镜像保留取流所需的格式后缀。
+    self.container = isDiscFolder || normalizedFormat == "strm" ? format : image ?? format
     versionHint = .init(name: name, container: self.container, path: path)
     supportsDirectPlay = try? container.decode(Bool.self, forKey: .supportsDirectPlay)
     self.protocol = try? container.decodeIfPresent(String.self, forKey: .protocol)
@@ -504,7 +504,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     }
   }
 
-  var isISO: Bool { container?.lowercased() == "iso" }
+  var isISO: Bool { ServerMediaSource.discImageFormat(container) != nil }
   var isUnresolvedSTRM: Bool { container?.lowercased() == "strm" }
   /// 远端片源：显式声明 `IsRemote: true`，或 `Protocol` 非 `File` 时视为远端。
   /// 两者均缺失时按本地处理，避免老版本或稀疏回包误触发 STRM 文案与本地降权。
@@ -641,6 +641,7 @@ nonisolated enum EmbySubtitleFormat {
     }
     guard let path = deliveryURL?.split(separator: "?", maxSplits: 1).first.map(String.init) else { return nil }
     let fileExtension = (path as NSString).pathExtension.lowercased()
+    if fileExtension == "pgs" { return "sup" }
     return ["srt", "ass", "ssa", "vtt", "sup"].contains(fileExtension) ? fileExtension : nil
   }
 }

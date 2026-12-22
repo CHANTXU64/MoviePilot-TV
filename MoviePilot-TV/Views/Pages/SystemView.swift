@@ -1890,7 +1890,7 @@ struct SystemView: View {
       let summary = "手动切换版本后，再次播放同一部电影或同一集时会优先使用上次的版本。清除后恢复自动选版。"
       return !apiService.accountData.hasPreferenceAccount ? summary + "账号信息恢复后才能清除。" : summary
     case (.playback, .moviePilotOnly):
-      return "直连媒体服务器播放出问题时，可以打开这里，改由 MoviePilot 中转播放，下次播放时生效。要保存观看进度，需要在 MoviePilot 网页的“个人信息”里绑定媒体服务器账号。"
+      return "打开后，视频只通过 MoviePilot 中转。同一条目包含多个版本时将无法播放。更改后请重启 App。要保存观看进度，请在 MoviePilot 网页的“个人信息”里绑定媒体服务器账号。"
     case (.playback, .losslessSurroundAudio):
       return "蓝光原盘的 TrueHD、DTS-HD 等音轨按无损多声道播放，需要接功放或支持 eARC 的回音壁。音响只支持 ARC 时，打开后会失去环绕声，只剩左右两个声道；不确定请保持关闭。"
     case (.memoryOptimization, .memoryOptimizationMode(let mode)):

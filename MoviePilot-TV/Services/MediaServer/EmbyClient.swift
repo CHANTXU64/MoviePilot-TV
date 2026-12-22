@@ -342,13 +342,6 @@ struct EmbyClient {
 
   private static let encoder = JSONEncoder()
 
-  /// 证书和加密连接问题：地址是通的，换地址重试不会好，要换证书或改用别的地址。
-  private static let certificateErrors: Set<URLError.Code> = [
-    .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
-    .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid, .clientCertificateRejected,
-    .clientCertificateRequired,
-  ]
-
   private static let clientVersion = AppVersionInfo.currentAppVersion()
     .trimmingCharacters(in: CharacterSet(charactersIn: "v"))
 
@@ -388,7 +381,7 @@ struct EmbyClient {
     } catch let error as URLError {
       if error.code == .cancelled { throw CancellationError() }
       if let failure = redirect.failure(on: error) { throw EmbyClientError.untrustedRedirect(failure) }
-      if Self.certificateErrors.contains(error.code) { throw EmbyClientError.certificate }
+      if MediaServerHTTP.certificateErrors.contains(error.code) { throw EmbyClientError.certificate }
       throw EmbyClientError.unreachable(
         transportSecurity: error.code == .appTransportSecurityRequiresSecureConnection)
     }

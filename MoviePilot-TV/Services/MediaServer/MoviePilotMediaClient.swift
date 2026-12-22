@@ -160,7 +160,8 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
       let sources = media_sources ?? []
       guard let index = PlaybackVersionPolicy.UniqueIDs(ids: sources.map(\.id))[partSourceID] else { return nil }
       let source = sources[index]
-      let listed = partSeconds ?? (sources.count == 1 && source.container?.lowercased() != "iso" ? seconds : nil)
+      let image = ServerMediaSource.discImageFormat(source.container) != nil
+      let listed = partSeconds ?? (sources.count == 1 && !image ? seconds : nil)
       seconds = PlaybackDuration.seconds(player: nil, source: source.duration_ms.map { $0 / 1000 }, item: listed)
     } else {
       seconds = seconds.flatMap(mainRuntime)
@@ -251,10 +252,12 @@ struct MoviePilotMediaClient: Sendable {
 
   /// 仅这三类浏览读取和继续观看使用严格个人绑定。收到明确拒绝后再作废缓存，
   /// 避免在共享加载内部作废自身、让等待者重新请求已被拒绝的条目。
-  private func browse<T>(_ body: () async throws -> T) async throws -> T {
+  private func browse<T>(cached: Bool = false, _ body: () async throws -> T) async throws -> T {
     let started = ContinuousClock.now
     do {
-      return try await body()
+      let value = try await body()
+      if !cached { confirmedBrowse(started) }
+      return value
     } catch {
       try check()
       if MediaServerBindingEntry.isInvalidation(error),
@@ -265,17 +268,25 @@ struct MoviePilotMediaClient: Sendable {
     }
   }
 
+  private func confirmedBrowse(_ started: ContinuousClock.Instant) {
+    guard scope.apiService?.backendVersion.confirmedSupports(InAppPlaybackAvailability.moviePilotMinimumVersion) == true
+    else { return }
+    scope.updateBindingInvalid(false, for: server, observedAt: started)
+  }
+
   func detail(_ id: String, timeout: TimeInterval? = nil, forceRefresh: Bool = false) async throws -> MoviePilotMediaItem? {
     let key = PlaybackItemCache.Key(server: server, itemID: id)
     do {
-      return try await browse {
+      return try await browse(cached: true) {
         try await scope.items.moviePilotDetails.value(for: key, forceRefresh: forceRefresh, validate: check) {
+          let started = ContinuousClock.now
           let response: MoviePilotMediaItem = try await read(
             "/mediaserver/detail", itemID: key.itemID, timeout: timeout, semantics: forceRefresh ? .freshRead : .read)
           let detail = response.normalized(for: server)
           guard detail.item_id == key.itemID, detail.belongs(to: server) else {
             throw MediaServerError(server: server.name, operation: .readItem, reason: .invalidResponse)
           }
+          confirmedBrowse(started)
           return detail
         }
       }
