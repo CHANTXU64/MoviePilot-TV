@@ -1073,7 +1073,6 @@ extension SessionManager {
     }
     if next.restoreID == id { next.restoreID = nil }
     let saved = store.saveIndex(next)
-    unreadableAccounts.remove(id)
     signInTarget = nil
     if store.index.accounts.isEmpty { awaitsLaunchSelection = false }
     if isCurrent {
@@ -1090,6 +1089,7 @@ extension SessionManager {
       accountOperationFailed.send(.removal)
       return false
     }
+    unreadableAccounts.remove(id)
     Task { @MainActor [weak self] in
       guard let self else { return }
       let cleared = accountData.retryTrialDeletions(for: row.profileKey)

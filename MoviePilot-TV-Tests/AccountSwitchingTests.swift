@@ -628,10 +628,17 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertTrue(notifications.message.contains("未能清除"))
     XCTAssertEqual(accounts.switchAccount(to: row.id)?.credential, .needsSignIn(.expired))
     XCTAssertFalse(manager.activateAccount(row.id))
+
+    XCTAssertFalse(accounts.remove(try XCTUnwrap(accounts.account(row.id))))
+    XCTAssertEqual(accounts.switchAccount(to: row.id)?.credential, .needsSignIn(.expired))
+    XCTAssertFalse(manager.activateAccount(row.id))
+    XCTAssertNil(manager.session.token)
+
     defaults.blockIndexWrite = false
     defaults.blockedWrite = nil
     keychain.canDelete = true
     XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.account(row.id))))
+    XCTAssertNil(accounts.account(row.id))
     XCTAssertNil(launch().session.token)
   }
 
