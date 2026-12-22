@@ -18,6 +18,7 @@
 // - 遥控器行为按系统播放器：去掉长按右键的 2 倍速，改为按住左右键快退、快进（`Scan`，见 VideoPlayer+RemoteCommands.swift）；
 //   拖动分「确认」「取消（回到原处）」「丢弃（换集、退出时直接清掉）」三种结束方式。
 // - 控制条不再压黑色渐变，只有打开面板时才压暗画面；控制条 5 秒、只显示进度条时 2 秒后自动收起。
+// - 新增「媒体信息」面板的详细显示开关 `showsDetailedMediaInfo`。
 // - 起播遮挡撤下后、控制条隐藏期间遇到加载或持续缓冲，自动露出进度条显示转圈/缓冲环；慢跳转超时未落定也在进度条补显示转圈。
 //
 
@@ -170,6 +171,9 @@ extension VideoPlayer {
                 }
             }
         }
+
+        /// 「媒体信息」面板是否详细显示。跟着播放界面走：换集、换版本后保持，退出播放即恢复成关，不存偏好。
+        var showsDetailedMediaInfo = false
 
         var isBeingDismissed = false
         var isCompact: Bool = false

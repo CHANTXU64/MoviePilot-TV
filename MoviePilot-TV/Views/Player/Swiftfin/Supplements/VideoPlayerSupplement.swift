@@ -10,7 +10,7 @@
 //
 // 修改：去掉 `import JellyfinAPI`；条目、章节、演职员来自 MoviePilot-TV 的 Emby 适配类型（同名）。
 // 章节不在条目上，由调用方传入 `MediaSession.chapters`；播放器还在读文件时也显示「章节」（转圈）。
-// 新增光盘「标题」页签（`DiscTitlesSupplement`）。
+// 新增光盘「标题」页签（`DiscTitlesSupplement`）；「播放信息」换成「媒体信息」（`MediaDetailsSupplement`）。
 //
 
 import SwiftUI
@@ -87,8 +87,8 @@ extension VideoPlayerSupplementType {
 
             return MediaPeopleSupplement(people: people)
 
-        case .playbackInformation:
-            return item.baseItem.id.map { PlaybackInfoSupplement(itemID: $0) }
+        case .mediaDetails:
+            return MediaDetailsSupplement(itemID: item.baseItem.id)
         }
     }
 }

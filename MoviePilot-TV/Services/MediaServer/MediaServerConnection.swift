@@ -416,6 +416,8 @@ struct PlaybackRoute: Sendable {
 
   var payload: PlaybackPayload
   var makeCredentials: CredentialFactory?
+  /// 从哪里取流，只在播放界面的「媒体信息」里显示，不得据此分支。
+  var sourceDescription: String?
 
   /// 引擎更新请求头时替换整个集合，每次都从路由原始头重新合并。
   func headers(adding credentials: [String: String]) -> [String: String] {

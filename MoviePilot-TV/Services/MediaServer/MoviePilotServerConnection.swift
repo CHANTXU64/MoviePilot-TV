@@ -232,6 +232,7 @@ nonisolated extension MoviePilotMediaItem {
         id: source.id, itemID: belongs && (!item.hasMultipleParts || first != nil) ? item.id : nil,
         name: version.name, container: source.container,
         unsupportedReason: candidate.unsupported, isRemote: candidate.isRemote, runtimeSeconds: candidate.seconds,
+        fileSize: source.size,
         chapters: Self.serverChapters(chapterList),
         streams: source.streams.map { stream in
           // 不明流可能是外挂，不能据此推算后续内嵌流的播放器序号。

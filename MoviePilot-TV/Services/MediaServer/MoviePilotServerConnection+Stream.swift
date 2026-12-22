@@ -119,7 +119,16 @@ extension MoviePilotServerConnection {
         guard seen.insert(url).inserted else { return nil }
         return PlaybackRoute(
           payload: PlaybackPayload(media: .url(url), headers: headers),
-          makeCredentials: credentials)
+          makeCredentials: credentials, sourceDescription: sourceDescription(route.kind))
+      }
+    }
+
+    /// 只有代理路由经过 MoviePilot，其余由电视直接连到媒体服务器或 STRM 里写的地址。
+    private func sourceDescription(_ kind: String) -> String {
+      switch kind {
+      case "mp_proxy": "经 MoviePilot 中转"
+      case "strm_direct": "STRM 直链"
+      default: "直连 \(type.capitalized)"
       }
     }
 

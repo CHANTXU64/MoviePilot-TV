@@ -1143,10 +1143,6 @@ final class MediaPlayerItem {
       codec: track.codec)
   }
 
-  var videoStreams: [MediaStream] {
-    (mediaSource.mediaStreams ?? []).filter { $0.type == .video }
-  }
-
   var audioStreams: [MediaStream] {
     player.audioTracks.enumerated().map { stream(for: $1, offset: $0, type: .audio) }
   }
@@ -1245,24 +1241,24 @@ final class MediaPlayerItem {
 /// 轨道显示名：片源写了标题就只用标题，否则用语言加编码。
 enum PlayerTrackLabel {
   static func text(for track: PlayerTrack, index: Int) -> String {
-    var parts: [String] = []
-    if let title = track.title {
-      parts.append(title)
-    } else {
-      if let language = track.language.flatMap({ trimmedNonEmpty([$0]) }) {
-        // 先按完整标识取本地化名：中文系统下 zh-Hans / zh-Hant 分别是「简体中文」「繁体中文」，
-        // 只按语言代码取会都变成「中文」，分不清简繁。
-        parts.append(
-          Locale.current.localizedString(forIdentifier: language)
-            ?? Locale.current.localizedString(forLanguageCode: language)
-            ?? language)
-      } else {
-        parts.append("轨道 \(index + 1)")
-      }
-      if !track.codec.isEmpty, track.codec != "unknown" { parts.append(track.codec.uppercased()) }
-    }
+    var parts = [name(for: track, index: index)]
+    if track.title == nil, !track.codec.isEmpty, track.codec != "unknown" { parts.append(track.codec.uppercased()) }
     if track.isForced { parts.append("强制") }
     if track.isExternal { parts.append("外挂") }
     return parts.joined(separator: " · ")
+  }
+
+  /// 不带编码和标记的名字：片源写的标题，没写时用语言，都没有时按次序命名。
+  static func name(for track: PlayerTrack, index: Int) -> String {
+    track.title ?? languageName(track.language) ?? "轨道 \(index + 1)"
+  }
+
+  /// 先按完整标识取本地化名：中文系统下 zh-Hans / zh-Hant 分别是「简体中文」「繁体中文」，
+  /// 只按语言代码取会都变成「中文」，分不清简繁。
+  static func languageName(_ language: String?) -> String? {
+    guard let language = trimmedNonEmpty([language]) else { return nil }
+    return Locale.current.localizedString(forIdentifier: language)
+      ?? Locale.current.localizedString(forLanguageCode: language)
+      ?? language
   }
 }

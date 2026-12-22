@@ -251,7 +251,9 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
 
     item.setSubtitleTrack(index: firstExternalID, secondary: false)
     XCTAssertEqual(player.loadingSubtitleTrackID, firstExternalID)
+    XCTAssertEqual(player.readMediaInfo()?.subtitle?.format, "SRT · 外挂", "下载期间媒体信息已显示选中的外挂字幕")
     item.setSubtitlesEnabled(false)
+    XCTAssertEqual(player.readMediaInfo()?.subtitle, .off)
     XCTAssertNil(player.loadingSubtitleTrackID)
     XCTAssertNil(item.selectedSubtitleStreamIndex)
     XCTAssertFalse(item.subtitlesRequested)

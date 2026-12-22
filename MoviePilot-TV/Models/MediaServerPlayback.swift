@@ -720,6 +720,8 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   let supportsDirectPlay: Bool?
   /// 这个版本的片长（秒）；服务器没给时为 nil。同一条目的各版本可能长短不一（如加长版）。
   let runtimeSeconds: Double?
+  /// 文件大小（字节）；服务器没给时为 nil。只供播放界面的「媒体信息」显示。
+  let fileSize: Int64?
   /// 用版本名和文件名识别明确标注的附加内容。路径本身不进入播放模型。
   let versionHint: PlaybackVersionPolicy.Hint
   /// 这个版本的章节，服务器没有时为空。播放界面怎么用见 `PlaybackChapters`。
@@ -740,7 +742,7 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   init(
     id: String, itemID: String? = nil, name: String? = nil, container: String? = nil, unsupportedReason: PlaybackUnsupported? = nil,
     isRemote: Bool = false, supportsDirectPlay: Bool? = nil,
-    runtimeSeconds: Double? = nil, chapters: [ServerChapter] = [], markers: [PlaybackMarker] = [],
+    runtimeSeconds: Double? = nil, fileSize: Int64? = nil, chapters: [ServerChapter] = [], markers: [PlaybackMarker] = [],
     streams: [ServerStream] = [], tracks: [ServerTrack] = [], defaultAudioStreamIndex: Int? = nil,
     defaultSubtitleStreamIndex: Int? = nil, versionHint: PlaybackVersionPolicy.Hint? = nil,
     versionLabel: String? = nil, videoWidth: Int? = nil, dynamicRange: PlaybackVersionPolicy.DynamicRange? = nil
@@ -756,6 +758,7 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
     self.isRemote = isRemote
     self.supportsDirectPlay = supportsDirectPlay
     self.runtimeSeconds = runtimeSeconds
+    self.fileSize = fileSize
     self.versionHint = versionHint ?? .init(name: name, container: container)
     self.chapters = chapters
     self.markers = markers
