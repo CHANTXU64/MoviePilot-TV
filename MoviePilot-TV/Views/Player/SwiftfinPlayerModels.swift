@@ -399,38 +399,17 @@ enum PlaybackChapterList {
 
 // MARK: - 片源与流
 
-nonisolated enum MediaProtocol: String {
-  case file = "File"
-  case http = "Http"
-  case other = "Other"
-}
-
-nonisolated enum MediaStreamProtocol: String {
-  case hls
-}
-
-nonisolated struct VideoRangeType: RawRepresentable, Hashable {
-  let rawValue: String
-}
-
 nonisolated enum MediaStreamType {
   case video, audio, subtitle, other
 }
 
 /// 与 Jellyfin `MediaStream` 同名的轨道适配。`index` 是播放器的轨道编号（文件里的流序号，播放器用它切换）；
-/// 编码取播放器报告的值，码率、声道、分辨率等详情暂不接入。
+/// 只放菜单要用的字段，码率、声道等参数见 `PlaybackMediaInfo`。
 nonisolated struct MediaStream: Hashable {
   var index: Int?
   var type: MediaStreamType = .other
   var displayTitle: String?
   var codec: String?
-  var profile: String?
-  var bitRate: Int?
-  var channels: Int?
-  var sampleRate: Int?
-  var width: Int?
-  var height: Int?
-  var videoRangeType: VideoRangeType?
 }
 
 /// 对应 Jellyfin `MediaSourceInfo` 的片源适配（工程里已有同名的 MoviePilot 类型，改名为 `PlaybackMediaSourceInfo`）。
@@ -438,22 +417,18 @@ nonisolated struct PlaybackMediaSourceInfo: Identifiable, Hashable {
   var id: String?
   var name: String?
   var container: String?
-  var size: Int?
-  var bitrate: Int?
-  var `protocol`: MediaProtocol?
-  /// 转码播放才有，MoviePilot-TV 只直连。
-  var transcodingSubProtocol: MediaStreamProtocol? { nil }
+  var fileSize: Int64?
   /// 可选的转码码率，MoviePilot-TV 只直连，为空。
   var supportedBitrates: [PlaybackBitrate] { [] }
-  var mediaStreams: [MediaStream]?
   /// 短版本（多半是花絮）标在名字后面的片长，见 `MediaSession.versions(of:)`。
   var lengthNote: String?
 
-  /// 记录片源 ID、版本名和容器；大小、码率和流详情暂不接入。
+  /// 记录片源 ID、版本名、容器和文件大小。
   init(source: ServerMediaSource) {
     id = source.id
     name = source.name
     container = source.container
+    fileSize = source.fileSize
   }
 
   var displayTitle: String {
@@ -639,45 +614,5 @@ struct JellyfinClient {
 
   func trickplayTileURL(itemID: String, width: Int, index: Int, mediaSourceID: String) -> URL? {
     connection.trickplayTileURL(itemID: itemID, width: width, index: index, mediaSourceID: mediaSourceID)
-  }
-}
-
-// MARK: - 播放信息面板
-
-nonisolated struct TranscodeReason: Hashable {
-  let displayTitle: String
-}
-
-nonisolated enum HardwareAccelerationType: String {
-  case none
-}
-
-/// 与 Jellyfin `TranscodingInfo` 同名。MoviePilot-TV 只直连，恒为 nil。
-nonisolated struct TranscodingInfo {
-  var videoCodec: String?
-  var audioCodec: String?
-  var isVideoDirect: Bool?
-  var isAudioDirect: Bool?
-  var hardwareAccelerationType: HardwareAccelerationType?
-  var completionPercentage: Double?
-  var transcodeReasons: [TranscodeReason]?
-}
-
-/// 与 Jellyfin `SessionInfoDto` 同名：播放信息面板读取的本设备会话信息。
-nonisolated struct SessionInfoDto {
-  var playMethodDisplayTitle: String?
-  var transcodingInfo: TranscodingInfo?
-}
-
-/// 与 Swiftfin 同名。原版订阅 Jellyfin WebSocket 会话；MoviePilot-TV 只直连原文件，播放方式固定为“直接播放”，没有转码信息。
-@MainActor
-@Observable
-final class PlaybackInformationProvider {
-  nonisolated deinit {}
-
-  var currentSession: SessionInfoDto?
-
-  func observe(itemID: String) {
-    currentSession = SessionInfoDto(playMethodDisplayTitle: L10n.directPlay, transcodingInfo: nil)
   }
 }

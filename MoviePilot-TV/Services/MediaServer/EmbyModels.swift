@@ -428,6 +428,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
   let versionHint: PlaybackVersionPolicy.Hint
   /// 这个版本的片长。条目上的 `RunTimeTicks` 只对应其中一个版本。
   let runTimeTicks: Int64?
+  let size: Int64?
   /// 这个版本对应的条目（多版本时各版本是不同条目），章节截图挂在它上面。
   let itemID: String?
   let chapters: [EmbyChapter]
@@ -448,6 +449,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     self.mediaStreams = mediaStreams
     versionHint = .init(name: name, container: container)
     self.runTimeTicks = runTimeTicks
+    size = nil
     itemID = nil
     chapters = []
     defaultAudioStreamIndex = nil
@@ -466,6 +468,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     case isoType = "IsoType"
     case supportsDirectPlay = "SupportsDirectPlay"
     case runTimeTicks = "RunTimeTicks"
+    case size = "Size"
     case itemID = "ItemId"
     case chapters = "Chapters"
     case defaultAudioStreamIndex = "DefaultAudioStreamIndex"
@@ -495,6 +498,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     let streams = try? container.decodeIfPresent([LossyDecodable<EmbyMediaStream>].self, forKey: .mediaStreams)
     mediaStreams = streams?.compactMap(\.value) ?? []
     runTimeTicks = try? container.decodeIfPresent(Int64.self, forKey: .runTimeTicks)
+    size = try? container.decodeIfPresent(Int64.self, forKey: .size)
     itemID = try? container.decodeIfPresent(String.self, forKey: .itemID)
     defaultAudioStreamIndex = ServerStream.normalizedIndex(
       try? container.decodeIfPresent(Int.self, forKey: .defaultAudioStreamIndex))
@@ -539,7 +543,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
       container: container, unsupportedReason: unsupported,
       isRemote: isRemote,
       supportsDirectPlay: supportsDirectPlay,
-      runtimeSeconds: runTimeTicks.map(EmbyTicks.seconds),
+      runtimeSeconds: runTimeTicks.map(EmbyTicks.seconds), fileSize: size,
       chapters: serverChapters(itemID: ownerID, image: chapterImage),
       markers: markers,
       streams: mediaStreams.map {

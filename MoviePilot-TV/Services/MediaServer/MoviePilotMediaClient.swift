@@ -74,10 +74,11 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
     let id: String
     let name, container, direct_url: String?
     let duration_ms: Double?
+    let size: Int64?
     let streams: [Stream?]
     let chapters: [Chapter]?
 
-    private enum CodingKeys: String, CodingKey { case id, name, container, direct_url, duration_ms, streams, chapters }
+    private enum CodingKeys: String, CodingKey { case id, name, container, direct_url, duration_ms, size, streams, chapters }
 
     init(from decoder: Decoder) throws {
       // 版本下标用于取流。损坏的元素保留原位，编号能读出时仍参与判重。
@@ -87,6 +88,7 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
       container = try? fields?.decode(String.self, forKey: .container)
       direct_url = try? fields?.decode(String.self, forKey: .direct_url)
       duration_ms = try? fields?.decode(Double.self, forKey: .duration_ms)
+      size = try? fields?.decode(Int64.self, forKey: .size)
       streams = (try? fields?.decode([LossyDecodable<Stream>].self, forKey: .streams))?.map(\.value) ?? []
       chapters = (try? fields?.decode([LossyDecodable<Chapter>].self, forKey: .chapters))?.compactMap(\.value)
     }

@@ -4051,6 +4051,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let session = try XCTUnwrap(coordinator.session)
     XCTAssertNil(session.player, "播放器等播放界面出现再创建")
     let streamURL = try XCTUnwrap(session.streamURL)
+    XCTAssertEqual(session.sourceDescription, "直连 Emby")
     XCTAssertEqual(streamURL.path, "/Videos/m1/stream.mkv")
     let query = URLComponents(url: streamURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
     XCTAssertTrue(query.contains(URLQueryItem(name: "Static", value: "true")))
@@ -23058,7 +23059,7 @@ extension PlaybackCoordinatorTests {
 extension PlaybackCoordinatorTests {
   private static let mpLibrary = #"{"name":"mp","type":"jellyfin","enabled":true}"#
   private static let mpMovie =
-    #"{"item_id":"42","item_type":"Movie","title":"电影","duration_ms":7200000,"resume_position_ms":61000,"media_sources":[{"id":"v42","name":"正片","container":"mkv","streams":[{"type":"video","width":1920,"codec":"h264"},{"type":"audio","index":1,"language":"zh","is_default":true},{"type":"subtitle","index":2,"is_external":true,"is_forced":true,"subtitle_id":"sub"}]}],"chapters":[{"start_ms":15500,"title":"第二章"}]}"#
+    #"{"item_id":"42","item_type":"Movie","title":"电影","duration_ms":7200000,"resume_position_ms":61000,"media_sources":[{"id":"v42","name":"正片","container":"mkv","size":62534725632,"streams":[{"type":"video","width":1920,"codec":"h264"},{"type":"audio","index":1,"language":"zh","is_default":true},{"type":"subtitle","index":2,"is_external":true,"is_forced":true,"subtitle_id":"sub"}]}],"chapters":[{"start_ms":15500,"title":"第二章"}]}"#
 
   @MainActor private final class MPStreamRequests {
     var selected: [String] = []
@@ -23160,6 +23161,7 @@ extension PlaybackCoordinatorTests {
     await run(coordinator, target, prewarm: true)
     let session = try XCTUnwrap(coordinator.session)
     XCTAssertEqual(session.startSeconds, 61)
+    XCTAssertEqual(session.mediaSource.fileSize, 62_534_725_632, "媒体信息显示的大小随片源带来，不另发请求")
     session.itemDidLoadForTesting()
     session.handleCurrent(.positionConfirmed(123, isPlaying: true))
     coordinator.endCurrentSession()
@@ -25253,6 +25255,9 @@ extension PlaybackCoordinatorTests {
     let stream = try await prepare(json)
     XCTAssertEqual(stream.allRoutes.map { $0.makeCredentials != nil }, [false, false, true])
     XCTAssertEqual(stream.allRoutes.compactMap { $0.payload.url?.host }, ["files", "lan", "host"])
+    XCTAssertEqual(
+      stream.allRoutes.map(\.sourceDescription), ["STRM 直链", "直连 Jellyfin", "经 MoviePilot 中转"],
+      "媒体信息按实际取流的路由写来源")
     XCTAssertEqual(stream.primary.payload.url?.absoluteString, "https://files/film?sig=one%2Btwo")
     XCTAssertEqual(stream.primary.payload.headers, [:])
     XCTAssertEqual(stream.fallbacks.first?.payload.headers, ["X-Emby-Token": "local"])
@@ -25450,8 +25455,9 @@ extension PlaybackCoordinatorTests {
     let connection = session.playback.connection
     let read = try await connection.item(id: "e2", timeout: nil)
     let selected = try await connection.prepareStream(for: XCTUnwrap(read), version: .automatic)
-    let routes = try ["backup", "last"].map { name in
-      PlaybackRoute(payload: .init(media: .url(try XCTUnwrap(URL(string: "https://\(name)/film")))))
+    let routes = try ["backup", "last"].map { (name: String) in
+      PlaybackRoute(
+        payload: .init(media: .url(try XCTUnwrap(URL(string: "https://\(name)/film")))), sourceDescription: name)
     }
     let stream = PreparedStream(
       version: selected.version, playSessionID: "second", primary: selected.primary, fallbacks: routes, capabilities: .all)
@@ -25470,6 +25476,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertNotEqual(player.generation, first)
     XCTAssertEqual(signals.requestedAutoplay, false)
     XCTAssertEqual(session.streamURL?.host, "backup")
+    XCTAssertEqual(session.sourceDescription, "backup", "换备用路由后来源跟着变")
     session.handle(failure, generation: first)
     XCTAssertEqual(session.streamURL?.host, "backup")
     signals.finishReading(chapters: [])
@@ -25494,7 +25501,7 @@ extension PlaybackCoordinatorTests {
     PlaybackURLProtocol.stub.configure {
       $0.browse["mp|detail|42"] = """
         {"item_id":"42","title":"电影","duration_ms":7100000,"media_sources":[
-          {"id":"A","container":"mkv","duration_ms":7100000},{"id":"B","container":"mkv","duration_ms":7100000}]}
+          {"id":"A","container":"mkv","size":62534725632,"duration_ms":7100000},{"id":"B","container":"mkv","duration_ms":7100000}]}
         """
       for id in ["A", "B"] {
         $0.browse["mp|stream-info|42|\(id)"] = Self.manifest(source: id, routes: """
@@ -25526,6 +25533,9 @@ extension PlaybackCoordinatorTests {
     try await reachWAN()
     engine.finishReading(chapters: [])
     try await waitUntil { player.loadReturnedAt != nil }
+    let info = try XCTUnwrap(screen.readMediaInfo())
+    XCTAssertEqual([info.container, info.fileSize, info.source], ["MKV", "58.24 GB", "直连 Jellyfin"])
+    XCTAssertNotNil(info.memory, "播放器读数和片源资料合成一份")
     engine.activeAudioTrackIndex = 3
     player.clockDidChange(95, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
     session.handleCurrent(failure)

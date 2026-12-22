@@ -1,0 +1,266 @@
+import AetherEngine
+import Darwin
+import Foundation
+
+/// 「媒体信息」面板显示的内容，读一次播放器得到一份。
+/// 都是写好的文字：每秒读一次，文字没变时整份相等，界面不重算。读不到的项为 nil，界面不显示那一项。
+nonisolated struct PlaybackMediaInfo: Equatable {
+  struct Video: Equatable {
+    /// 清晰度和动态范围，如「4K 杜比视界」。
+    var title: String?
+    var size: String?
+    /// 隔行扫描的片源才有，逐行扫描不提。
+    var scan: String?
+    var codec: String?
+    var frameRate: String?
+    var bitrate: String?
+    /// 硬件解码还是软件解码。
+    var decoding: String?
+    /// 电视此刻显示的动态范围；电视还没确认时为 nil，不拿片源的格式充数。
+    var output: String?
+    /// 「1080P 超分」正在放大到的尺寸；这部片没有放大时为 nil。
+    var upscale: String?
+  }
+
+  struct Audio: Equatable {
+    var format: String?
+    var channels: String?
+    var name: String?
+    var bitrate: String?
+    var output: String?
+
+    /// 引擎放不出声音、只播画面时的 `output`。软件解码仍会给出选中的音轨，原生路径一条都不给。
+    static let unplayable = "无法播放"
+    var isUnplayable: Bool { output == Self.unplayable }
+  }
+
+  struct Subtitle: Equatable {
+    var name: String
+    var format: String?
+
+    static let off = Subtitle(name: "未开启")
+  }
+
+  var video = Video()
+  var audio: Audio?
+  /// 片源没有字幕时为 nil，有字幕但没开时是 `off`。
+  var subtitle: Subtitle?
+  var container: String?
+  var fileSize: String?
+  var audioTrackCount = 0
+  var subtitleTrackCount = 0
+  /// 从哪里取流，见 `PlaybackRoute.sourceDescription`。
+  var source: String?
+  var bitrate: String?
+  var buffered: String?
+  var droppedFrames: String?
+  var memory: String?
+
+  var audioTracks: String? { audioTrackCount > 0 ? "\(audioTrackCount) 条音轨" : nil }
+  var subtitleTracks: String? { subtitleTrackCount > 0 ? "\(subtitleTrackCount) 条字幕" : nil }
+}
+
+// MARK: - 文字
+
+nonisolated extension PlaybackMediaInfo {
+  static func videoTitle(
+    width: Int, height: Int, range: VideoFormat, dolbyVisionProfile: Int? = nil, isInterlaced: Bool = false
+  ) -> String? {
+    guard width > 0, height > 0 else { return nil }
+    // 上下有黑边的片源高度不足，按宽度算；像素不是正方形的片源宽度不足（1440 × 1080、2880 × 2160），按高度算。
+    let resolutionWidth = max(width, height * 16 / 9)
+    // 版本菜单把 1440p 归在 1080p 里，这里下面就写着实际尺寸，要分开。
+    var resolution =
+      (2500..<3800).contains(resolutionWidth)
+      ? "1440p" : PlaybackVersionPolicy.Resolution(width: resolutionWidth)?.menuLabel ?? "\(height)p"
+    if isInterlaced, resolution.hasSuffix("p") { resolution = resolution.dropLast() + "i" }
+    let profile = range == .dolbyVision ? dolbyVisionProfile.map { "P\($0)" } : nil
+    return [resolution, rangeName(range), profile].compactMap { $0 }.joined(separator: " ")
+  }
+
+  static func size(width: Int, height: Int) -> String? {
+    width > 0 && height > 0 ? "\(width) × \(height)" : nil
+  }
+
+  /// `target`：正在放大到的尺寸，没有放大时为 nil。`wasDisabled`：引擎放大跟不上帧率时自己关掉过，之后按原尺寸输出。
+  static func upscale(to target: CGSize?, wasDisabled: Bool) -> String? {
+    guard let target else { return wasDisabled ? "超分已自动关闭" : nil }
+    return size(width: Int(target.width), height: Int(target.height)).map { "超分到 \($0)" }
+  }
+
+  static func rangeName(_ range: VideoFormat) -> String {
+    switch range {
+    case .sdr: "SDR"
+    case .hdr10: "HDR10"
+    case .hdr10Plus: "HDR10+"
+    case .dolbyVision: "杜比视界"
+    case .hlg: "HLG"
+    }
+  }
+
+  static func videoCodec(_ codec: String?, bitDepth: Int?) -> String? {
+    guard let codec = codec?.nilIfBlank else { return nil }
+    let name =
+      switch codec.lowercased() {
+      case "h264": "H.264"
+      case "mpeg2video": "MPEG-2"
+      case "mpeg4": "MPEG-4"
+      case "vc1": "VC-1"
+      default: codec.uppercased()
+      }
+    return [name, bitDepth.map { "\($0) bit" }].compactMap { $0 }.joined(separator: " ")
+  }
+
+  static func frameRate(_ value: Double?) -> String? {
+    guard let value, value.isFinite, value > 0 else { return nil }
+    return "\(value.formatted(.number.precision(.fractionLength(0...3)))) 帧/秒"
+  }
+
+  static func bitrate(_ bitsPerSecond: Double?) -> String? {
+    // 片源里写的码率可能是乱填的数，超出整数范围时不显示。
+    guard let value = bitsPerSecond.flatMap({ Int(exactly: $0.rounded()) }), value > 0 else { return nil }
+    return value.formatted(.bitRate)
+  }
+
+  /// 引擎只公开解码器名，硬解、软解写在末尾。
+  static func decoding(_ decoder: String?) -> String? {
+    guard let decoder else { return nil }
+    if decoder.hasSuffix("(HW)") { return "硬件解码" }
+    if decoder.hasSuffix("(SW)") { return "软件解码" }
+    return nil
+  }
+
+  /// 编码是解码器的名字（DTS 是 `dca`，MP3 是 `mp3float`），DTS-HD、TrueHD 全景声只写在档次里。
+  static func audioFormat(_ track: TrackInfo) -> String? {
+    switch track.codec.lowercased() {
+    case "", "unknown": return nil
+    case "truehd": return isObjectAudio(track) ? "TrueHD 全景声" : "TrueHD"
+    case "eac3": return isObjectAudio(track) ? "E-AC-3 全景声" : "E-AC-3"
+    case "ac3": return "AC-3"
+    case "dca", "dts":
+      if track.isDTSX { return "DTS:X" }
+      return track.profile.flatMap { $0.hasPrefix("DTS") ? $0 : nil } ?? "DTS"
+    case "aac_latm": return "AAC"
+    case let codec where codec.hasPrefix("pcm_"): return "PCM"
+    case let codec where codec.hasSuffix("float"): return codec.dropLast("float".count).uppercased()
+    case let codec: return codec.uppercased()
+    }
+  }
+
+  /// 与音轨菜单一致，先用片源写的标题：国语和粤语常常都标成「中文」，只有标题分得清。
+  @MainActor static func audioName(_ track: PlayerTrack) -> String? {
+    track.title ?? PlayerTrackLabel.languageName(track.language == "und" ? nil : track.language)
+  }
+
+  /// 带对象的音轨：杜比全景声和 DTS:X。
+  static func isObjectAudio(_ track: TrackInfo) -> Bool {
+    track.isAtmos || track.isDTSX || track.profile?.localizedCaseInsensitiveContains("atmos") == true
+  }
+
+  static func channels(_ track: TrackInfo) -> String? {
+    switch track.channels {
+    case ...0: return nil
+    case 1: return "单声道"
+    case 2: return "立体声"
+    default: break
+    }
+    // 布局可能带后缀，如「5.1(side)」。
+    if let layout = track.channelLayout?.prefix(while: { $0.isNumber || $0 == "." }), layout.contains(".") {
+      return "\(layout) 声道"
+    }
+    return switch track.channels {
+    case 6: "5.1 声道"
+    case 8: "7.1 声道"
+    default: "\(track.channels) 声道"
+    }
+  }
+
+  /// `pipeline`：引擎写的声音处理过程，如「TrueHD → FLAC bridge」，转成了什么格式只写在这里面。
+  /// 有些 E-AC-3 全景声在系统解码器里没有声音，引擎改放 5.1 核心声道，这时仍报原样输出，也只有这里看得出来。
+  static func audioOutput(_ delivery: AudioDelivery, track: TrackInfo, pipeline: String?) -> String? {
+    let format: String?
+    switch delivery {
+    case .streamCopy: return pipeline?.contains("5.1 core") == true ? "只输出 5.1 声道，没有全景声" : "原样输出"
+    case .droppedNoPipeline: return Audio.unplayable
+    case .none, .noAudioInSource, .playerManaged: return nil
+    case .decoded: format = "PCM"
+    case .bridged:
+      format = [("EAC3", "E-AC-3"), ("FLAC", "FLAC"), ("PCM", "PCM")]
+        .first { pipeline?.contains("→ \($0.0)") == true }?.1
+    }
+    // 本应用没开引擎的对象渲染组件，转换后只剩声道。
+    if isObjectAudio(track) { return format.map { "转为 \($0) 普通环绕声" } ?? "转为普通环绕声" }
+    return format.map { "转为 \($0)" } ?? "转换后输出"
+  }
+
+  static func subtitleFormat(_ track: PlayerTrack) -> String? {
+    let format: String? =
+      switch track.codec.lowercased() {
+      case "", "unknown": nil
+      case "subrip", "srt": "SRT"
+      case "ass", "ssa": "ASS"
+      case "pgssub", "hdmv_pgs_subtitle": "PGS"
+      case "dvdsub", "dvd_subtitle": "VobSub"
+      case "webvtt": "WebVTT"
+      case "mov_text": "MP4 字幕"
+      case "dvbsub", "dvb_subtitle": "DVB 字幕"
+      case let codec where codec.contains("teletext"): "图文电视字幕"
+      case let codec: codec.uppercased()
+      }
+    let parts = [format, track.isForced ? "强制" : nil, track.isExternal ? "外挂" : nil].compactMap { $0 }
+    return parts.isEmpty ? nil : parts.joined(separator: " · ")
+  }
+
+  static func container(_ container: String?) -> String? {
+    guard let container = container?.nilIfBlank else { return nil }
+    if let image = ServerMediaSource.discImageFormat(container) { return "\(image.uppercased()) 原盘" }
+    if container.lowercased() == "bluray" { return "蓝光原盘" }
+    if container.lowercased() == "mpegts" { return "TS" }
+    return PlaybackVersionPolicy.fileExtension(for: container).uppercased()
+  }
+
+  /// `opened`：引擎打开文件后认出的格式。服务器写的更细（MOV 和 MP4、WebM 和 MKV 分得开），有就用服务器的。
+  /// STRM 只是链接文件，不是视频的格式。
+  static func container(_ declared: String?, opened: String?) -> String? {
+    declared?.lowercased() == "strm" ? opened : container(declared) ?? opened
+  }
+
+  /// 服务器没给时可能是 0；STRM 给的可能是链接文件自己的大小（几百字节），不是视频的。
+  @MainActor static func fileSize(_ bytes: Int64?) -> String? {
+    guard let bytes, bytes >= 1_048_576 else { return nil }
+    return bytes.formattedBytes()
+  }
+
+  static func buffered(until end: Double, from position: Double) -> String? {
+    guard end.isFinite, position.isFinite else { return nil }
+    return "\(Int(max(0, end - position))) 秒"
+  }
+
+  static func memory(_ bytes: UInt64?) -> String? {
+    bytes.map { "\($0 / 1_048_576) MB" }
+  }
+
+  /// 本 App 占用的内存，与 Xcode 显示、系统判断是否关闭 App 用的是同一个值；引擎给的是常驻内存，口径不同。
+  static func memoryFootprint() -> UInt64? {
+    var info = task_vm_info_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+    let result = withUnsafeMutablePointer(to: &info) {
+      $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+        task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+      }
+    }
+    return result == KERN_SUCCESS ? info.phys_footprint : nil
+  }
+}
+
+extension MediaSession {
+  /// 此刻的媒体信息；播放器还没就绪（起播、重建中）时为 nil。不向服务器发请求。
+  func readMediaInfo() -> PlaybackMediaInfo? {
+    guard var info = enginePlayer.readMediaInfo() else { return nil }
+    info.container = PlaybackMediaInfo.container(playbackItem?.mediaSource.container, opened: info.container)
+    // 起播时随片源一起读到的，这里不再向服务器要。
+    info.fileSize = PlaybackMediaInfo.fileSize(playbackItem?.mediaSource.fileSize)
+    info.source = session.sourceDescription
+    return info
+  }
+}

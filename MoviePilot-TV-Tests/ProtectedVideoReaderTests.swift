@@ -444,17 +444,25 @@ extension ProtectedVideoReaderTests {
 
   func testNetworkDisconnectResumesWithoutSkippingOrDuplicatingBytes() async throws {
     let requests = Requests()
+    let (consumed, consumption) = AsyncStream.makeStream(of: Void.self)
     let server = try await PlaybackHTTPFixture.start { request in
       requests.record(request)
       return Self.range(request, data: Data(0..<16), disconnectAfter: requests.all.count == 1 ? 12 : nil)
+    } beforeClosing: {
+      for await _ in consumed {}
     }
     defer { server.cancel() }
     let reader = ProtectedVideoReader(url: try url(server), headers: ["Cookie": "value"], probeDisc: false)
     defer { reader.retire() }
     let values = await Task.detached {
+      defer { consumption.finish() }
       var seen = [UInt8]()
       var byte: UInt8 = 0
-      while reader.read(&byte, size: 1) == 1 { seen.append(byte) }
+      while reader.read(&byte, size: 1) == 1 {
+        seen.append(byte)
+        // 读完首轮的 12 字节才让服务端断开。
+        if seen.count == 12 { consumption.finish() }
+      }
       return seen
     }.value
     XCTAssertEqual(values, Array(0..<16), "连接首轮少发四字节，服务端支持按偏移恢复")
@@ -488,6 +496,9 @@ extension ProtectedVideoReaderTests {
       if count > 128 { calls.record(request) }
       let actual = calls.all.count == 1 ? min(count, 64) : count
       return head + video[start..<(start + actual)]
+    } beforeClosing: {
+      // 播放器不会报告已收到多少字节，只能留出交付时间。
+      try? await Task.sleep(for: .milliseconds(200))
     }
     defer { server.cancel() }
     let player = AetherPlayer()

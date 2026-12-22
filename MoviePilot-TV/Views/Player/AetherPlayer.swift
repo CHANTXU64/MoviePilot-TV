@@ -496,6 +496,8 @@ final class AetherPlayer {
     var isSeeking = false
     /// 引擎已定下解码方式（`videoRoute` 不是 `.none`）。
     var hasVideoRoute = false
+    /// 引擎放大跟不上帧率，自己关掉了超分。它关掉后会重载一次并清空 `activeUpscale`，所以记在这里。
+    var isUpscaleDisabled = false
     var fileChapters: [ServerChapter] = []
     var discChapters: [ServerChapter] = []
     /// 最近一次发布的缓冲读数。百分比从这里算，界面和测试走同一个来源，不再另读引擎。
@@ -1706,6 +1708,9 @@ final class AetherPlayer {
       player.refreshASSSubtitleRendering()
     }
     receive(engine.$audioDelivery) { $0.audioDeliveryDidChange($1) }
+    receive(engine.$activeUpscale) { player, status in
+      if status?.disabledReason != nil { player.active.isUpscaleDisabled = true }
+    }
     receive(engine.$audioTracks) { $0.audioTracks = $1.map(PlayerTrack.init) }
     receive(signals.subtitleTracks) { player, tracks in
       player.installSubtitleMenu(tracks)
@@ -1962,6 +1967,59 @@ final class AetherPlayer {
     case .stalled, .rejected, .superseded: resolveSeekWaiter(false)
     case .began: break
     }
+  }
+
+  /// 片源参数和播放状况，界面显示时每秒读一次。没就绪时为 nil：引擎还停在上一条目或正在重建，读数不属于当前画面。
+  func readMediaInfo() -> PlaybackMediaInfo? {
+    guard let engine, isPlaybackReady else { return nil }
+    typealias Info = PlaybackMediaInfo
+    var info = Info()
+
+    let width = Int(engine.sourceVideoWidth)
+    let height = Int(engine.sourceVideoHeight)
+    let isInterlaced = engine.sourceVideoScan.isInterlaced
+    info.video.title = Info.videoTitle(
+      width: width, height: height, range: engine.sourceVideoFormat, dolbyVisionProfile: engine.sourceDVProfile,
+      isInterlaced: isInterlaced)
+    info.video.size = Info.size(width: width, height: height)
+    if isInterlaced { info.video.scan = "隔行扫描" }
+    info.video.codec = Info.videoCodec(
+      engine.sourceVideoCodecName, bitDepth: engine.sourceVideoStreamFormat?.bitDepth)
+    info.video.frameRate = Info.frameRate(engine.sourceVideoFrameRate)
+    info.video.bitrate = Info.bitrate(Double(engine.sourceVideoBitrate))
+    info.video.decoding = Info.decoding(engine.activeVideoDecoder)
+    if case .confirmed(let range) = engine.dynamicRangeState { info.video.output = Info.rangeName(range) }
+    info.video.upscale = Info.upscale(
+      to: active.isUpscaleDisabled ? nil : engine.activeUpscale?.targetSize, wasDisabled: active.isUpscaleDisabled)
+
+    if let track = engine.audioTracks.first(where: { $0.id == selectedAudioTrackID }) {
+      info.audio = Info.Audio(
+        format: Info.audioFormat(track), channels: Info.channels(track),
+        name: Info.audioName(PlayerTrack(track)),
+        bitrate: Info.bitrate(Double(track.bitrate)),
+        output: Info.audioOutput(engine.audioDelivery, track: track, pipeline: engine.activeAudioDecoder))
+    } else if hasDroppedAudio {
+      info.audio = Info.Audio(output: Info.Audio.unplayable)
+    }
+    // 外挂字幕选中后要先下载，这期间已经算开着。
+    let subtitleID = loadingSubtitleTrackID ?? selectedSubtitleTrackID
+    if let index = subtitleTracks.firstIndex(where: { $0.id == subtitleID }) {
+      let track = subtitleTracks[index]
+      info.subtitle = Info.Subtitle(
+        name: PlayerTrackLabel.name(for: track, index: index), format: Info.subtitleFormat(track))
+    } else if !subtitleTracks.isEmpty {
+      info.subtitle = .off
+    }
+    info.container = Info.container(engine.sourceContainerFormat)
+    info.audioTrackCount = audioTracks.count
+    info.subtitleTrackCount = subtitleTracks.count
+
+    let telemetry = engine.liveTelemetry
+    info.bitrate = Info.bitrate(telemetry?.instantBitrateMbps.map { $0 * 1_000_000 })
+    info.buffered = Info.buffered(until: engine.clock.bufferedPosition, from: engine.clock.currentTime)
+    info.droppedFrames = telemetry?.droppedFrameCount.map { "\($0)" }
+    info.memory = Info.memory(Info.memoryFootprint())
+    return info
   }
 
   #if TESTING

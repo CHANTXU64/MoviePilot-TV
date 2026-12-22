@@ -9,7 +9,8 @@
 // Modifications for MoviePilot-TV are also licensed under MPL-2.0.
 //
 // 修改：去掉 Swiftfin 设置存储相关的 `Storable`、`SupportedCaseIterable` 一致性（设置项由 `VideoPlayerDefaults` 提供）；
-// 页签只显示文字，删去没有读取方的 `systemImage` 与 `SystemImageable` 一致性；新增蓝光原盘的「标题」页签（`discTitles`）。
+// 页签只显示文字，删去没有读取方的 `systemImage` 与 `SystemImageable` 一致性；新增蓝光原盘的「标题」页签（`discTitles`）；
+// 原版的「播放信息」（`playbackInformation`，全屏列出转码会话）换成「媒体信息」（`mediaDetails`）。
 //
 
 enum VideoPlayerSupplementType: String, CaseIterable, Displayable, Equatable, Identifiable {
@@ -18,7 +19,7 @@ enum VideoPlayerSupplementType: String, CaseIterable, Displayable, Equatable, Id
     case chapters
     case discTitles
     case queue
-    case playbackInformation
+    case mediaDetails
     case people
 
     var displayTitle: String {
@@ -33,8 +34,8 @@ enum VideoPlayerSupplementType: String, CaseIterable, Displayable, Equatable, Id
             L10n.queue
         case .people:
             L10n.people
-        case .playbackInformation:
-            L10n.session
+        case .mediaDetails:
+            MediaDetailsSupplement.title
         }
     }
 
@@ -42,5 +43,5 @@ enum VideoPlayerSupplementType: String, CaseIterable, Displayable, Equatable, Id
         rawValue
     }
 
-    static let supportedCases: [VideoPlayerSupplementType] = [.info, .chapters, .discTitles, .queue]
+    static let supportedCases: [VideoPlayerSupplementType] = [.info, .chapters, .discTitles, .queue, .mediaDetails]
 }
