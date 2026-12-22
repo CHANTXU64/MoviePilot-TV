@@ -191,7 +191,7 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
   /// 会话切换、登出、撤权或关闭展示时先把旧状态移出发布路径。
   /// 即使随后 disabled state 写失败，扩展也无法再读取旧快照。
   @discardableResult
-  func clearAccount(_ key: String?, imageNamespace: String? = nil) throws -> Bool {
+  func clearAccount(_ key: String?, imageNamespace: String) throws -> Bool {
     func revoke(_ id: String) throws {
       guard TopShelfCredentials.delete(id) else { throw CocoaError(.fileWriteUnknown) }
     }
@@ -200,8 +200,7 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
       do {
         published = try loadState()
       } catch {
-        // 缓存损坏时扩展仍可能在缓存清空后用备用配置刷新。仅在撤回已知会话时核对备用记录。
-        guard let imageNamespace else { throw error }
+        // 缓存损坏时扩展仍可能在缓存清空后用备用配置刷新，核对备用记录后再撤回。
         guard let recovery = try? recoveryState() else {
           TopShelfCredentials.delete(imageNamespace)
           throw error
@@ -209,19 +208,15 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
         published = recovery
       }
       guard let state = published else {
-        if let imageNamespace { try revoke(imageNamespace) }
+        try revoke(imageNamespace)
         return false
       }
       let publishedKey = state.snapshot?.refreshConfiguration?.accountKey ?? state.refreshConfiguration?.accountKey
-      if let imageNamespace {
-        guard state.activeSessionID == imageNamespace else {
-          try revoke(imageNamespace)
-          return false
-        }
-        if let publishedKey, key != publishedKey { return false }
-      } else {
-        guard let key, publishedKey == key else { return false }
+      guard state.activeSessionID == imageNamespace else {
+        try revoke(imageNamespace)
+        return false
       }
+      if let publishedKey, key != publishedKey { return false }
       if let id = state.activeSessionID { try revoke(id) }
       try invalidateState(.disabled(selection: nil))
       return true

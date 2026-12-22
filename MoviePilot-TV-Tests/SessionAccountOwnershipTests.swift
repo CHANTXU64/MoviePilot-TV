@@ -49,6 +49,11 @@ final class SessionAccountOwnershipTests: XCTestCase {
     return manager
   }
 
+  private func removeCurrentAccount(_ manager: SessionManager) throws {
+    XCTAssertTrue(manager.removeAccount(try XCTUnwrap(manager.store.index.account(manager.recordID))))
+    manager.accountData.retryTrialDeletions()
+  }
+
   private func count(_ path: String) async -> Int {
     await stub.requestPaths().filter { $0 == "/api/v1" + path }.count
   }
@@ -2780,7 +2785,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
       let endings = try JSONDecoder().decode([EpisodeTrialStoredEnding].self, from: XCTUnwrap(defaults.data(forKey: key)))
       XCTAssertEqual(endings, [other])
       XCTAssertFalse(EpisodeTrialStorage.hasData(for: fallback, defaults: defaults))
-      try await manager.clearAccountData(account)
+      try removeCurrentAccount(manager)
     }
   }
 
@@ -2815,7 +2820,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertNil(defaults.data(forKey: legacy + ".credentials"))
   }
 
-  func testNewerTargetProgressWinsAndClearingOneAccountCannotAffectOther() async throws {
+  func testNewerTargetProgressWinsAndRemovingOneAccountCannotAffectOther() async throws {
     await configure()
     var newer = try seedLegacy()
     newer.batchID = "new"
@@ -2826,7 +2831,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
     let manager = launch()
     await manager.current.refreshCurrentUserForStartup()
     XCTAssertEqual(manager.current.sessionScope.episodeTrial.credentials, [newer])
-    try await manager.clearAccountData(target)
+    try removeCurrentAccount(manager)
     XCTAssertNil(defaults.data(forKey: target.trialKey + ".credentials"))
     XCTAssertTrue(defaults.bool(forKey: other.trialKey + ".filterGroupSeen"))
   }
@@ -3430,28 +3435,23 @@ final class SessionAccountOwnershipTests: XCTestCase {
     return (manager, credential)
   }
 
-  func testClearingBoundMigrationCannotRestoreTrialOnNextLaunch() async throws {
+  func testRemovingAccountWithBoundMigrationCannotRestoreTrialOnNextLogin() async throws {
     for beforeJournal in [true, false] {
       let (manager, _) = try await interruptMigration(beforeJournal: beforeJournal)
       let target = try XCTUnwrap(manager.session.account)
       let other = AccountIdentity(profileKey: target.profileKey, owner: .verified(b))
       defaults.set(true, forKey: other.trialKey + ".filterGroupSeen")
-      let client = manager.current
-      let old = client.sessionScope.episodeTrial
       defaults.refused = nil
-      try await manager.clearAccountData(target)
+      try removeCurrentAccount(manager)
 
-      XCTAssertTrue(client === manager.current)
-      XCTAssertFalse(client.sessionScope.episodeTrial === old)
-      XCTAssertNil(manager.session.pendingTrialMigration)
-      XCTAssertNil(manager.session.ownership.migrationSource)
       XCTAssertFalse(EpisodeTrialStorage.hasData(for: target, defaults: defaults))
       XCTAssertNil(defaults.object(forKey: legacy + ".outgoing"))
       XCTAssertNil(defaults.object(forKey: legacy + ".credentials"))
       XCTAssertNil(defaults.object(forKey: legacy + ".filterGroupSeen"))
       let cold = launch()
+      XCTAssertNil(cold.session.token)
+      _ = try await cold.login(username: "test-user", password: "secret", serverURL: server)
       XCTAssertNil(cold.session.pendingTrialMigration)
-      await cold.current.refreshCurrentUserForStartup()
       XCTAssertEqual(cold.session.account, target)
       XCTAssertTrue(cold.current.sessionScope.episodeTrial.credentials.isEmpty)
       XCTAssertFalse(cold.current.sessionScope.episodeTrial.hasSeenFilterGroup)
@@ -3464,12 +3464,12 @@ final class SessionAccountOwnershipTests: XCTestCase {
     let target = try XCTUnwrap(manager.session.account)
     let other = AccountIdentity(profileKey: target.profileKey, owner: .verified(b))
     let journal = try XCTUnwrap(defaults.data(forKey: legacy + ".outgoing"))
-    let trial = manager.current.sessionScope.episodeTrial
     defaults.set(true, forKey: other.trialKey + ".filterGroupSeen")
-    try await manager.clearAccountData(other)
+    var ownership = manager.session.ownership
+    let affected = try EpisodeTrialStorage.clear(other, ownership: &ownership, defaults: defaults)
+    XCTAssertEqual(affected, [other.trialKey])
+    XCTAssertEqual(ownership, manager.session.ownership)
     XCTAssertFalse(EpisodeTrialStorage.hasData(for: other, defaults: defaults))
-    XCTAssertTrue(manager.current.sessionScope.episodeTrial === trial)
-    XCTAssertEqual(manager.session.pendingTrialMigration, legacy)
     XCTAssertEqual(defaults.data(forKey: legacy + ".outgoing"), journal)
     defaults.refused = nil
     let cold = launch()
@@ -3477,7 +3477,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertEqual(cold.current.sessionScope.episodeTrial.credentials, [credential])
   }
 
-  func testClearingUnsupportedAccountRevokesItsUnboundMigrationSource() async throws {
+  func testRemovingUnsupportedAccountLeavesUnboundLegacyDataUnclaimed() async throws {
     await configure()
     _ = try seedLegacy()
     await stub.respond("/widget/context", status: 403)
@@ -3488,18 +3488,18 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertNil(defaults.object(forKey: legacy + ".credentials"), "迁移成功后原记录已删除")
     // 同一编号下后来出现的旧版数据没有迁移绑定，不能认作这个分区的记录。
     defaults.set(true, forKey: legacy + ".filterGroupSeen")
-    try await manager.clearAccountData(fallback)
-    XCTAssertTrue(defaults.bool(forKey: legacy + ".filterGroupSeen"))
-    XCTAssertNil(manager.session.ownership.migrationSource)
+    try removeCurrentAccount(manager)
     XCTAssertFalse(EpisodeTrialStorage.hasData(for: fallback, defaults: defaults))
     let cold = launch()
-    XCTAssertNil(cold.session.ownership.migrationSource)
     await owner(a)
-    await cold.current.refreshCurrentUserForStartup()
+    _ = try await cold.login(username: "test-user", password: "secret", serverURL: server)
+    XCTAssertEqual(cold.session.account?.owner, .verified(a))
     XCTAssertTrue(cold.current.sessionScope.episodeTrial.credentials.isEmpty)
+    XCTAssertFalse(cold.current.sessionScope.episodeTrial.hasSeenFilterGroup)
+    XCTAssertTrue(defaults.bool(forKey: legacy + ".filterGroupSeen"))
   }
 
-  func testClearingOutgoingSourceDoesNotActivatePartiallyCopiedTrials() async throws {
+  func testRemovingOutgoingSourceDoesNotActivatePartiallyCopiedTrials() async throws {
     try await checkInterruptedOutgoingCopy(hasOriginal: false)
     try await checkInterruptedOutgoingCopy(hasOriginal: true)
   }
@@ -3537,36 +3537,38 @@ final class SessionAccountOwnershipTests: XCTestCase {
     let newer = EpisodeTrialStoredEnding(key: "101-1-4", ending: .noEligibleResource, endedAt: Date())
     let updated = try JSONEncoder().encode([newer])
     defaults.set(updated, forKey: endingKey)
+    // 重登后归属接口又被拒绝，这行只剩备用分区。移除它时要回滚未完成的迁出，不能动目标账号自己的记录。
+    manager.logout()
+    await stub.respond("/widget/context", status: 403)
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    XCTAssertEqual(manager.session.account, fallback)
+    let row = try XCTUnwrap(manager.store.index.account(manager.recordID))
+    XCTAssertEqual(row.cleanupPartitions.map(\.owner), [.unsupported])
+    await owner(a)
     if let interrupt {
       defaults.refused = interrupt == .restoreTarget ? credentialsKey : fallback.trialKey + ".credentials"
-      do {
-        try await manager.clearAccountData(fallback)
-        XCTFail("回滚未完成时应保留迁移日志并报告错误")
-      } catch {}
-      XCTAssertEqual(manager.session.pendingTrialMigration, fallback.trialKey)
+      try removeCurrentAccount(manager)
       XCTAssertNotNil(defaults.data(forKey: fallback.trialKey + ".outgoing"))
       if interrupt == .restoreTarget { XCTAssertEqual(defaults.data(forKey: credentialsKey), copy) }
+      _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+      XCTAssertEqual(manager.session.account, target)
+      XCTAssertFalse(manager.current.sessionScope.episodeTrial.isPartitionOpen, "回滚完成前不能打开目标分区")
       XCTAssertTrue(manager.current.sessionScope.episodeTrial.credentials.isEmpty)
       defaults.refused = nil
-      let resumed = launch()
-      await resumed.current.refreshCurrentUserForStartup()
-      XCTAssertNil(resumed.session.pendingTrialMigration)
-      XCTAssertFalse(EpisodeTrialStorage.hasData(for: fallback, defaults: defaults))
-      XCTAssertEqual(defaults.data(forKey: endingKey), updated)
-      XCTAssertEqual(resumed.current.sessionScope.episodeTrial.credentials, hasOriginal ? [original] : [])
-      return
+    } else {
+      defaults.refused = nil
+      try removeCurrentAccount(manager)
     }
-    defaults.refused = nil
-    try await manager.clearAccountData(fallback)
-
-    XCTAssertFalse(EpisodeTrialStorage.hasData(for: fallback, defaults: defaults))
-    XCTAssertNil(manager.session.pendingTrialMigration)
-    XCTAssertEqual(manager.session.account, target)
-    XCTAssertEqual(defaults.data(forKey: endingKey), updated)
-    XCTAssertEqual(manager.current.sessionScope.episodeTrial.credentials, hasOriginal ? [original] : [])
     let cold = launch()
+    if interrupt == nil {
+      _ = try await cold.login(username: "test-user", password: "secret", serverURL: server)
+    } else {
+      await cold.current.refreshCurrentUserForStartup()
+    }
+    XCTAssertEqual(cold.session.account, target)
     XCTAssertNil(cold.session.pendingTrialMigration)
-    await cold.current.refreshCurrentUserForStartup()
+    XCTAssertFalse(EpisodeTrialStorage.hasData(for: fallback, defaults: defaults))
+    XCTAssertEqual(defaults.data(forKey: endingKey), updated)
     XCTAssertEqual(cold.current.sessionScope.episodeTrial.credentials, hasOriginal ? [original] : [])
   }
 

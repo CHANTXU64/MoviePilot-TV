@@ -213,7 +213,7 @@ final class AccountPreferenceMigrationTests: XCTestCase {
     defaults.blocked = nil
     login(manager, id: 2)
     let second = try XCTUnwrap(manager.session.profileKey)
-    XCTAssertEqual(AccountPreferenceID.allCases.count, 23)
+    XCTAssertEqual(AccountPreferenceID.allCases.count, 24)
     for id in AccountPreferenceID.allCases {
       defaults.set("A", forKey: id.storageKey(profileKey: first))
       defaults.set("B", forKey: id.storageKey(profileKey: second))
@@ -227,7 +227,8 @@ final class AccountPreferenceMigrationTests: XCTestCase {
       defaults.set(true, forKey: account.trialKey + ".filterGroupSeen")
     }
     let active = manager.session
-    try await manager.clearAccountData(for: row)
+    XCTAssertTrue(manager.removeAccount(row))
+    manager.accountData.retryTrialDeletions()
     XCTAssertEqual(manager.session, active)
     for account in [prior, fallback] {
       XCTAssertEqual(manager.accountData.searchHistory.terms(for: account.key), ["历史"])
@@ -242,7 +243,7 @@ final class AccountPreferenceMigrationTests: XCTestCase {
     XCTAssertNil(defaults.data(forKey: "MP_EXPLORE_VISIBILITY"))
   }
 
-  func testClearFailureDoesNotSkipPreferencesAndHistory() async throws {
+  func testCorruptTrialJournalDoesNotKeepRemovedAccountsPreferencesAndHistory() async throws {
     let manager = launch()
     login(manager, id: 1, owner: ownerA)
     try manager.acceptProbe(from: manager.current, credential: manager.session.credentialID, user: user(1),
@@ -254,28 +255,12 @@ final class AccountPreferenceMigrationTests: XCTestCase {
     manager.current.accountData.setBool(true, for: .focusEmphasis)
     let row = try XCTUnwrap(manager.store.index.account(manager.recordID))
     XCTAssertEqual(row.cleanupIdentity, fallback)
-    do {
-      try await manager.clearAccountData(for: row)
-      XCTFail("应返回损坏的迁出日志错误")
-    } catch {
-      XCTAssertNotNil(defaults.data(forKey: fallback.trialKey + ".outgoing"))
-    }
-    XCTAssertFalse(manager.focusEmphasisEnabled)
+    XCTAssertTrue(manager.removeAccount(row))
+    manager.accountData.retryTrialDeletions()
+    XCTAssertNotNil(defaults.data(forKey: fallback.trialKey + ".outgoing"))
+    XCTAssertTrue(manager.accountData.hasPendingTrialJournal(for: fallback))
+    XCTAssertNil(defaults.object(forKey: AccountPreferenceID.focusEmphasis.storageKey(profileKey: row.profileKey)))
     XCTAssertEqual(manager.accountData.searchHistory.terms(for: fallback.key), [])
-  }
-
-  func testClearingUnindexedProfileDoesNotGuessLegacyUsername() async throws {
-    let manager = launch()
-    login(manager, id: 2, owner: ownerB)
-    let historical = AccountIdentity(profileKey: server + "|user:1", owner: .verified(ownerA))
-    let key = AccountPreferenceID.focusEmphasis.storageKey(profileKey: historical.profileKey)
-    let activeLegacyKey = "defaultSearchSites_\(server)_user2"
-    defaults.set(true, forKey: key)
-    defaults.set([7], forKey: activeLegacyKey)
-    XCTAssertNil(manager.store.index.account(profile: historical.profileKey))
-    try await manager.clearAccountData(historical)
-    XCTAssertNil(defaults.object(forKey: key))
-    XCTAssertEqual(defaults.array(forKey: activeLegacyKey) as? [Int], [7])
   }
 
   func testLivePreferencesResetTogetherAndIgnoreRetiredPages() throws {
@@ -295,7 +280,7 @@ final class AccountPreferenceMigrationTests: XCTestCase {
     let row = try XCTUnwrap(manager.store.index.account(profile: profile))
     let legacyKey = "defaultSearchSites_\(server)_user1"
     defaults.set([7], forKey: legacyKey)
-    XCTAssertTrue(manager.accountData.clearPreferences(for: profile, row: row))
+    XCTAssertTrue(manager.accountData.clearPreferences(for: row))
     XCTAssertNil(defaults.object(forKey: legacyKey))
     XCTAssertEqual(page.selectedLatestMediaServer, "")
     XCTAssertEqual(page.selectedContinueWatchingServer, "")

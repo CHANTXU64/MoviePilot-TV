@@ -49,6 +49,8 @@ nonisolated enum AccountPreferenceID: String, Hashable, CaseIterable {
   case defaultOpenTMDBDetail
   case doubanComments
   case doubanRecommendations
+  /// 用户点过“继续使用”的账号权限提示，保存当时缺少的权限。
+  case acknowledgedPermissionWarning
 
   static let globalKeys: [Self: String] = [
     .recommendVisibility: "MP_RECOMMEND", .recommendOrder: "MP_RECOMMEND_ORDER",
@@ -162,7 +164,7 @@ final class AccountDataStore {
     for entry in partitions {
       clearSearchRecords(for: entry.account, onLogout: true)
     }
-    return clearPreferences(for: row.profileKey, row: row)
+    return clearPreferences(for: row)
   }
 
   /// 删除意图可读回后才能移除账号行，撤销意图可读回后才能让重加的账号写入新试看。
@@ -282,18 +284,16 @@ final class AccountDataStore {
     return preferenceValue(for: .focusEmphasis, profile: row.profileKey) as? Bool ?? FocusEmphasis.defaultEnabled
   }
 
-  /// 移除账号时传入目标行以清除旧用户名键。仅清理无对应账号行的历史分区时传 nil。
-  func clearPreferences(for profile: String, row: StoredAccount?) -> Bool {
+  func clearPreferences(for row: StoredAccount) -> Bool {
+    let profile = row.profileKey
     let ownsHome = defaults.string(forKey: Self.legacyHomeProfile) == profile
     let ownsGlobals = defaults.string(forKey: Self.migrationKey) == profile
     var keys = Set(AccountPreferenceID.allCases.map { $0.storageKey(profileKey: profile) })
     if ownsHome { keys.insert(AccountPreferenceID.legacyHomeKey) }
     if ownsGlobals { keys.formUnion(AccountPreferenceID.globalKeys.values) }
     // 旧键使用服务端返回的用户名，不使用可能属于辅助认证的登录别名。
-    if let row, row.profileKey == profile {
-      for id in AccountPreferenceID.allCases where id != .homeLatestMediaServer {
-        if let key = id.legacyMigrationKey(baseURL: row.baseURL, username: row.displayName) { keys.insert(key) }
-      }
+    for id in AccountPreferenceID.allCases where id != .homeLatestMediaServer {
+      if let key = id.legacyMigrationKey(baseURL: row.baseURL, username: row.displayName) { keys.insert(key) }
     }
     defer { notify(Set(AccountPreferenceID.allCases), for: profile) }
     for key in keys { defaults.removeObject(forKey: key) }
@@ -384,29 +384,6 @@ final class AccountDataStore {
       ownership.migrationSource = account.trialKey
     }
     return TrialPartitionPreparation(upgradedFromLegacy: upgradedFromLegacy, migrationCompleted: true)
-  }
-
-  /// 各分区独立清理。试看回滚失败仍需清除其余数据，并把原错误交给调用方重试。
-  func clearOwnedData(
-    _ account: AccountIdentity,
-    ownership: AccountOwnership,
-    afterTrialCleared: (AccountOwnership, _ affectsAccount: (AccountIdentity?) -> Bool) -> Void
-  ) async throws {
-    let search = clearSearchRecords(for: account)
-    var failure: Error?
-    do {
-      var updated = ownership
-      let affected = try EpisodeTrialStorage.clear(account, ownership: &updated, defaults: defaults)
-      afterTrialCleared(updated) { current in
-        guard let current else { return false }
-        return affected.contains(current.trialKey)
-      }
-    } catch { failure = error }
-    do {
-      try shelfStore()?.clearAccount(account.shelfKey)
-    } catch { failure = failure ?? error }
-    if !(await search.value) { failure = failure ?? CocoaError(.fileWriteUnknown) }
-    if let failure { throw failure }
   }
 }
 

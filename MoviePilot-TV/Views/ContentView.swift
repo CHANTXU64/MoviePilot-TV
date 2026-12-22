@@ -192,9 +192,7 @@ struct SessionAlerts: ViewModifier {
           Button("不保存", role: .cancel) { manager.respondToPlaintextConsent(request, allow: false) }
           Button("明文保存", role: .destructive) { manager.respondToPlaintextConsent(request, allow: true) }
         case .permission(let warning):
-          Button("继续使用", role: .cancel) {
-            if viewModel.accountPermissionWarning == warning { viewModel.accountPermissionWarning = nil }
-          }
+          Button("继续使用", role: .cancel) { viewModel.acknowledgeAccountPermissionWarning(warning) }
         case .version(let presentation):
           Button("继续使用", role: .cancel) { viewModel.acknowledgeBackendVersionWarning(presentation) }
         }

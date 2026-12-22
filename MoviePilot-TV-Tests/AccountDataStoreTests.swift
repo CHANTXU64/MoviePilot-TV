@@ -963,26 +963,19 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertEqual(mergedIDs, [77, 88], "ownerA 自动续期后恢复核实不得丢失第二季试看凭据")
   }
 
-  func testClearingUnsupportedSourceDoesNotBlockRetryingRemainingIncomingJournal() async throws {
+  func testRemovingFallbackAccountKeepsUnfinishedJournalOfVerifiedOwner() async throws {
     let (manager, legacy, targetA, unsupportedTarget) = try await seedLegacyJournalAndUnsupportedSeason2()
+    let row = try XCTUnwrap(manager.store.index.account(manager.recordID))
+    XCTAssertEqual(row.cleanupPartitions.map(\.owner), [.unsupported])
 
-    defaults.refusedKey = EpisodeTrialStorage.key(for: targetA, slot: .credentials)
-    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
-    await manager.current.verifyAccount(.startup)
-    XCTAssertEqual(
-      manager.session.ownership.trialMigration,
-      AccountOwnership.TrialMigration(source: unsupportedTarget.trialKey, destination: targetA.trialKey))
-    XCTAssertFalse(manager.current.sessionScope.episodeTrial.isPartitionOpen)
+    XCTAssertTrue(manager.removeAccount(row))
+    manager.accountData.retryTrialDeletions()
+    XCTAssertFalse(manager.accountData.hasTrialData(for: unsupportedTarget))
+    XCTAssertNotNil(defaults.data(forKey: legacy + ".outgoing"), "移除未核实的登录不能删掉 ownerA 的迁入日志")
 
-    // 清除 .unsupported 后会话里的 pendingTrialMigration 变为 nil，但 legacy.outgoing 仍在磁盘上。
-    try await manager.clearAccountData(unsupportedTarget)
-    XCTAssertNil(manager.session.pendingTrialMigration)
-    XCTAssertNotNil(defaults.data(forKey: legacy + ".outgoing"))
-    XCTAssertFalse(manager.current.sessionScope.episodeTrial.isPartitionOpen)
-
-    // 磁盘恢复后在同一会话内再次核对，不得因 pendingTrialMigration == nil 提前返回，应直接恢复第一季并打开分区。
-    defaults.refusedKey = nil
-    await manager.current.verifyAccount(.startup)
+    await configureAdmin(owner: ownerA)
+    _ = try await manager.login(username: "admin", password: "secret", serverURL: server)
+    XCTAssertEqual(manager.session.account, targetA)
     XCTAssertNil(defaults.data(forKey: legacy + ".outgoing"))
     XCTAssertTrue(manager.current.sessionScope.episodeTrial.isPartitionOpen)
     XCTAssertEqual(manager.current.sessionScope.episodeTrial.credentials.compactMap(\.subscriptionID), [77])
@@ -1100,9 +1093,9 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertEqual(defaults.data(forKey: trialRuleKey), savedTrialRule)
   }
 
-  // MARK: - 按账号清除（试看 + 主屏）与变更流
+  // MARK: - 移除账号（试看 + 主屏）与变更流
 
-  func testClearAccountDataClearsTrialAndTopShelfAccountWhileLeavingOtherOwnerIntact() async throws {
+  func testRemovingAccountClearsTrialAndTopShelfWhileLeavingOtherOwnerIntact() async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(
       "AccountDataStoreShelf-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -1144,12 +1137,13 @@ final class AccountDataStoreTests: XCTestCase {
       ))
     XCTAssertNotNil(try shelfStore.loadState()?.snapshot)
 
-    try await manager.clearAccountData(targetA)
+    let row = try XCTUnwrap(manager.store.index.account(manager.recordID))
+    XCTAssertTrue(manager.removeAccount(row))
+    manager.accountData.retryTrialDeletions()
 
     XCTAssertFalse(manager.accountData.hasTrialData(for: targetA))
-    XCTAssertTrue(manager.accountData.hasTrialData(for: targetB), "清理账号 A 不得影响同编号账号 B 的试看数据")
-    XCTAssertTrue(manager.current.sessionScope.episodeTrial.credentials.isEmpty)
-    XCTAssertNil(try shelfStore.loadState()?.snapshot, "清理账号 A 应同步清除其主屏货架快照")
+    XCTAssertTrue(manager.accountData.hasTrialData(for: targetB), "移除账号 A 不得影响同编号账号 B 的试看数据")
+    XCTAssertNil(try shelfStore.loadState()?.snapshot, "移除账号 A 应同步清除其主屏货架快照")
   }
 
   func testPreferenceChangesPublishOnlyMatchingKeysAndTriggerSystemViewModelRefresh() async throws {
