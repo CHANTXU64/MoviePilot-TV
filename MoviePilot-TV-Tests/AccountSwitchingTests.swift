@@ -128,6 +128,140 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(manager.recordID, a.id)
   }
 
+  private func configureLogin(id: Int, name: String) async {
+    await stub.reset()
+    await stub.respond("/login/access-token", json:
+      #"{"access_token":"fresh","token_type":"bearer","user_id":\#(id),"user_name":"\#(name)","super_user":true}"#)
+    await stub.respond("/user/current", json: #"{"id":\#(id),"name":"\#(name)","is_superuser":true}"#)
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#)
+    await stub.respond("/system/global", json: #"{"success":true,"data":{"BACKEND_VERSION":"v3.3.5"}}"#)
+  }
+
+  func testProbeCannotReplaceOtherAccountsPlaintextLogin() async throws {
+    try await verifyMismatchedUser(renew: false)
+  }
+
+  func testRenewalCannotReplaceOtherAccountsPlaintextLogin() async throws {
+    try await verifyMismatchedUser(renew: true)
+  }
+
+  private func verifyMismatchedUser(renew: Bool) async throws {
+    await configureLogin(id: 2, name: "other")
+    let manager = launch()
+    let accounts = book(manager)
+    keychain.canWrite = false
+    let other = try login(manager, id: 2, name: "other")
+    manager.respondToPlaintextConsent(try XCTUnwrap(manager.pendingPlaintextConsent), allow: true)
+    let row = try XCTUnwrap(manager.store.index.account(other.id))
+    let consent = manager.store.consent(for: row.profileKey)
+    let raw = try XCTUnwrap(defaults.string(forKey: SessionStore.recordKey(row.id)))
+    keychain.canWrite = true
+    let original = try login(manager, id: 1, name: "original")
+    keychain.canWrite = false
+    if renew {
+      do {
+        _ = try await manager.reloginStoredSession()
+        XCTFail("自动续期不能切换账号")
+      } catch APIError.credentialsRejected {} catch is CancellationError {}
+    } else {
+      await manager.current.verifyAccount(.foreground)
+    }
+    XCTAssertNil(manager.session.token)
+    XCTAssertEqual(accounts.signInTarget?.id, original.id)
+    XCTAssertNil(manager.store.restoreAccount(original.id))
+    XCTAssertEqual(manager.store.index.account(row.id), row)
+    XCTAssertEqual(manager.store.consent(for: row.profileKey), consent)
+    XCTAssertEqual(defaults.string(forKey: SessionStore.recordKey(row.id)), raw)
+    XCTAssertEqual(launch().store.restoreAccount(row.id)?.password, "pw-2")
+  }
+
+  func testRenameFollowsProfileForRenewalAndAllowsCorrectionAtSignIn() async throws {
+    await configureLogin(id: 1, name: "renamed")
+    let manager = launch()
+    let accounts = book(manager)
+    let original = try login(manager, id: 1, name: "original")
+    await manager.current.verifyAccount(.foreground)
+    XCTAssertEqual(accounts.currentAccount?.loginName, "renamed")
+    XCTAssertEqual(manager.store.restoreAccount(original.id)?.username, "renamed")
+    _ = try await manager.reloginStoredSession()
+    let automatic = await stub.lastLoginName
+    XCTAssertEqual(automatic, "renamed")
+    manager.logout()
+    let target = try XCTUnwrap(accounts.signInTarget)
+    XCTAssertEqual(target.loginName, "renamed")
+    try await accounts.relogin(target, username: "auth+alias", password: "new")
+    let manual = await stub.lastLoginName
+    XCTAssertEqual(manual, "auth+alias")
+    await configureLogin(id: 1, name: "newDisplay")
+    await manager.current.verifyAccount(.foreground)
+    XCTAssertEqual(accounts.currentAccount?.id, original.id)
+    XCTAssertEqual(accounts.currentAccount?.username, "newDisplay")
+    XCTAssertEqual(accounts.currentAccount?.loginName, "auth+alias")
+    XCTAssertEqual(launch().storedUsername, "auth+alias")
+  }
+
+  func testFailedAddLeavesCurrentAccountAndItsSaveDecisionInPlace() async throws {
+    await configureLogin(id: 2, name: "new")
+    let manager = launch()
+    let accounts = book(manager)
+    keychain.canWrite = false
+    let original = try login(manager, id: 1)
+    let request = try XCTUnwrap(manager.pendingPlaintextConsent)
+    let client = manager.current
+    keychain.canWrite = true
+    defaults.blockedWrite = SessionStore.indexKey
+    do {
+      try await accounts.addAccount(serverURL: server, username: "new", password: "secret")
+      XCTFail("无法写入索引时应留在原账号")
+    } catch APIError.serverMessage(let message) {
+      XCTAssertTrue(message.contains("账号列表"))
+    }
+    XCTAssertTrue(manager.current === client && client.isValid)
+    XCTAssertEqual(manager.pendingPlaintextConsent, request)
+    XCTAssertEqual(accounts.currentAccountID, original.id)
+    XCTAssertEqual(accounts.accounts.map(\.id), [original.id])
+    defaults.blockedWrite = nil
+    manager.respondToPlaintextConsent(request, allow: true)
+    XCTAssertEqual(launch().session.token, "token-1")
+  }
+
+  func testFailedAddPreservesRestorableCredentialsEvenForDuplicateProfile() async throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let row = try login(manager, id: 1, name: "original")
+    let client = manager.current
+    defaults.blockedWrite = SessionStore.indexKey
+    for id in [2, 1] {
+      await configureLogin(id: id, name: "candidate")
+      do {
+        try await accounts.addAccount(serverURL: server, username: "candidate", password: "new")
+        XCTFail("索引未保存时不应切换")
+      } catch APIError.serverMessage {}
+      XCTAssertTrue(manager.current === client && client.isValid)
+      XCTAssertEqual(accounts.currentAccount?.loginID, row.loginID)
+      let restarted = launch()
+      XCTAssertEqual(restarted.session.token, "token-1")
+      XCTAssertEqual(restarted.storedUsername, "original")
+      XCTAssertEqual(restarted.storedPassword, "pw-1")
+    }
+  }
+
+  func testStandaloneSettingsRefreshPublishesBothStorageTransitions() throws {
+    let manager = launch()
+    let accounts = book(manager)
+    keychain.canWrite = false
+    let row = try login(manager, id: 1)
+    manager.respondToPlaintextConsent(try XCTUnwrap(manager.pendingPlaintextConsent), allow: true)
+    for (canWrite, version) in [(true, "v3.3.6"), (false, "v3.3.7")] {
+      keychain.canWrite = canWrite
+      try manager.acceptBaseSettings(GlobalSettings(BACKEND_VERSION: version),
+        from: manager.current, credential: manager.session.credentialID)
+      XCTAssertEqual(manager.store.savedStorage(for: row.id), canWrite ? .keychain : .userDefaults)
+      XCTAssertEqual(accounts.currentAccount?.credential, canWrite ? .keychain : .plaintext)
+      XCTAssertEqual(accounts.currentAccount?.backendVersion, manager.session.backendVersion.readable?.description)
+    }
+  }
+
   func testUnreadableRecordKeepsCurrentClientAndOffersOnlyTargetSignIn() throws {
     let manager = launch()
     let accounts = book(manager)
@@ -494,10 +628,12 @@ final class AccountSwitchingTests: XCTestCase {
     try Data("invalid".utf8).write(to: shelf.stateFileURL)
     XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.account(removed.id))))
     XCTAssertNil(TopShelfCredentials.read(namespace))
+    XCTAssertEqual(try shelf.loadState(), .disabled(selection: nil))
     if FileManager.default.fileExists(atPath: shelf.stateFileURL.path) {
       try FileManager.default.removeItem(at: shelf.stateFileURL)
     }
     XCTAssertNil(try shelf.loadState()?.refreshConfiguration)
+    XCTAssertNil(try shelf.loadState()?.selection)
   }
 
   func testManualRestoreChecksSavedUserAndReturnsToLibraryAfterOfflineCheck() async throws {
@@ -535,11 +671,11 @@ final class AccountSwitchingTests: XCTestCase {
     let target = try XCTUnwrap(accounts.account(a.id))
     let original = manager.current
     await stub.setHoldLoginResponses(true)
-    let request = Task { try await accounts.relogin(target, password: "pw") }
+    let request = Task { try await accounts.relogin(target, username: target.loginName, password: "pw") }
     await stub.waitForRequest(path: "/api/v1/login/access-token")
     XCTAssertTrue(accounts.remove(target))
     await stub.releaseLoginResponses()
-    for attempt in [request, Task { try await accounts.relogin(target, password: "pw") }] {
+    for attempt in [request, Task { try await accounts.relogin(target, username: target.loginName, password: "pw") }] {
       do {
         try await attempt.value
         XCTFail("不能重新添加已移除的账号")
@@ -563,7 +699,7 @@ final class AccountSwitchingTests: XCTestCase {
     let b = try login(manager, id: 2)
     let original = manager.current
     do {
-      try await accounts.relogin(XCTUnwrap(accounts.account(a.id)), password: "bad")
+      try await accounts.relogin(XCTUnwrap(accounts.account(a.id)), username: "third", password: "bad")
       XCTFail("指定重登不能把新编号写入原行")
     } catch APIError.serverMessage(let message) {
       XCTAssertTrue(message.contains("添加账号"))
@@ -586,6 +722,163 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(accounts.accounts.count, 3)
     XCTAssertEqual(manager.session.token, "third")
     XCTAssertNil(accounts.activatingAccountID)
+  }
+
+  func testRemovalAfterOwnerDenialCleansBothOpenedPartitionsAcrossRestart() async throws {
+    await configureLogin(id: 1, name: "same")
+    let manager = launch()
+    let original = try login(manager, id: 1)
+    let verified = try XCTUnwrap(original.cleanupIdentity)
+    let unrelated = AccountIdentity(profileKey: original.profileKey, owner: .verified(String(repeating: "b", count: 32)))
+    defaults.set(true, forKey: unrelated.trialKey + ".filterGroupSeen")
+    let target = EpisodeTrialTarget(identity: MediaIdentity(source: "themoviedb", mediaId: "101"),
+      season: 1, episodeGroup: nil, seasonKey: "101-1", episodeKey: "101-1-2", episodeNumber: 2, title: "剧集")
+    var credential = EpisodeTrialCredential(marker: "saved-trial", target: target, owner: "same")
+    credential.subscriptionID = 55
+    let key = verified.trialKey + ".credentials"
+    defaults.set(try JSONEncoder().encode([credential]), forKey: key)
+    manager.current.accountData.recordSearch("原分区")
+    await stub.respond("/widget/context", status: 403)
+    _ = try await manager.reloginStoredSession()
+    let fallback = try XCTUnwrap(manager.session.account)
+    XCTAssertEqual(fallback.owner, .unsupported)
+    manager.current.accountData.recordSearch("备用分区")
+    defaults.set(true, forKey: fallback.trialKey + ".filterGroupSeen")
+    let restored = launch()
+    let accounts = book(restored)
+    defaults.blocked = key
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
+    let readded = try login(restored, id: 1)
+    XCTAssertNotEqual(readded.id, original.id)
+    let scope = restored.current.accountData
+    XCTAssertTrue(scope.recentSearches.isEmpty)
+    XCTAssertNil(scope.openTrialPartition())
+    XCTAssertNil(defaults.object(forKey: fallback.trialKey + ".filterGroupSeen"))
+    defaults.blocked = nil
+    try login(restored, id: 1, source: .probe)
+    XCTAssertTrue(try XCTUnwrap(scope.openTrialPartition()).credentials.isEmpty)
+    XCTAssertTrue(defaults.bool(forKey: unrelated.trialKey + ".filterGroupSeen"))
+    _ = try await restored.reloginStoredSession()
+    XCTAssertEqual(restored.session.account, fallback)
+    XCTAssertTrue(restored.current.accountData.recentSearches.isEmpty)
+  }
+
+  private func openVerifiedAndFallbackPartitions(_ manager: SessionManager) async throws -> (String, String) {
+    await configureLogin(id: 1, name: "same")
+    let row = try login(manager, id: 1)
+    let original = try XCTUnwrap(row.cleanupIdentity)
+    let fallback = AccountIdentity(profileKey: row.profileKey, owner: .unsupported)
+    let originalKey = original.trialKey + ".filterGroupSeen"
+    let fallbackKey = fallback.trialKey + ".filterGroupSeen"
+    // 已有记录的备用分区不能自动迁给后来核实的用户。
+    defaults.set(true, forKey: originalKey)
+    defaults.set(true, forKey: fallbackKey)
+    await stub.respond("/widget/context", status: 403)
+    _ = try await manager.reloginStoredSession()
+    XCTAssertEqual(manager.session.account, fallback)
+    manager.current.accountData.recordSearch("备用分区")
+    return (originalKey, fallbackKey)
+  }
+
+  func testLogoutFromFallbackThenVerifiedReloginClearsBothPartitionsOnRemoval() async throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let (original, fallback) = try await openVerifiedAndFallbackPartitions(manager)
+    manager.logout()
+    await configureLogin(id: 1, name: "same")
+    let target = try XCTUnwrap(accounts.signInTarget)
+    try await accounts.relogin(target, username: target.loginName, password: "pw")
+    XCTAssertNotEqual(accounts.currentAccount?.loginID, target.loginID)
+    XCTAssertTrue(defaults.bool(forKey: original) && defaults.bool(forKey: fallback))
+    let restarted = launch()
+    let restored = book(restarted)
+    XCTAssertTrue(restored.remove(try XCTUnwrap(restored.currentAccount)))
+    restarted.accountData.retryTrialDeletions()
+    XCTAssertNil(defaults.object(forKey: original))
+    XCTAssertNil(defaults.object(forKey: fallback))
+  }
+
+  func testExpiredVerifiedLoginKeepsFallbackCleanupAfterDelayedOwnerCheck() async throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let (original, fallback) = try await openVerifiedAndFallbackPartitions(manager)
+    await configureLogin(id: 1, name: "same")
+    _ = try await manager.reloginStoredSession()
+    XCTAssertEqual(manager.session.account?.owner, .verified(String(repeating: "a", count: 32)))
+    manager.requireReauthentication(reason: .credentialsRejected)
+    await stub.respond("/widget/context", status: -1)
+    let target = try XCTUnwrap(accounts.signInTarget)
+    try await accounts.relogin(target, username: target.loginName, password: "pw")
+    XCTAssertNil(manager.session.account)
+    await configureLogin(id: 1, name: "same")
+    await manager.current.verifyAccount(.foreground)
+    XCTAssertEqual(manager.session.account?.owner, target.owner)
+    XCTAssertTrue(defaults.bool(forKey: original) && defaults.bool(forKey: fallback))
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
+    manager.accountData.retryTrialDeletions()
+    XCTAssertNil(defaults.object(forKey: original))
+    XCTAssertNil(defaults.object(forKey: fallback))
+    await stub.respond("/widget/context", status: 403)
+    try await accounts.addAccount(serverURL: server, username: "same", password: "pw")
+    XCTAssertEqual(manager.session.account?.owner, .unsupported)
+    XCTAssertTrue(manager.current.accountData.recentSearches.isEmpty)
+  }
+
+  func testFallbackReloginCannotClearPreviousVerifiedOwner() async throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let (original, fallback) = try await openVerifiedAndFallbackPartitions(manager)
+    manager.logout()
+    let target = try XCTUnwrap(accounts.signInTarget)
+    try await accounts.relogin(target, username: target.loginName, password: "pw")
+    XCTAssertEqual(manager.session.account?.owner, .unsupported)
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
+    manager.accountData.retryTrialDeletions()
+    XCTAssertTrue(defaults.bool(forKey: original))
+    XCTAssertNil(defaults.object(forKey: fallback))
+  }
+
+  func testRemovalAfterVerifiedOwnerReplacementDoesNotClearOriginalPartition() throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let original = try login(manager, id: 1, owner: "a")
+    let identity = try XCTUnwrap(original.cleanupIdentity)
+    let key = identity.trialKey + ".filterGroupSeen"
+    defaults.set(true, forKey: key)
+    manager.current.accountData.recordSearch("原用户")
+    let replacement = try login(manager, id: 1, owner: "b", source: .probe)
+    XCTAssertEqual(replacement.id, original.id)
+    XCTAssertNotEqual(replacement.loginID, original.loginID)
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
+    manager.accountData.retryTrialDeletions()
+    try login(manager, id: 1, owner: "a")
+    XCTAssertEqual(manager.current.accountData.recentSearches, ["原用户"])
+    XCTAssertTrue(defaults.bool(forKey: key))
+  }
+
+  func testRemovalBeforeLazyMigrationDoesNotResurrectOrStealLegacyPreferences() throws {
+    let home = "home.latestMedia.selectedServer.v1"
+    let prefixes = ["defaultSearchSites", "defaultSubtitleSearchSites", "defaultMediaSearchSource",
+      "selectedCustomFilterRuleId", "selectedSoftFilterRuleId"]
+    defaults.set("old", forKey: home)
+    for name in ["first", "other"] {
+      for prefix in prefixes { defaults.set([7], forKey: "\(prefix)_\(server)_\(name)") }
+    }
+    let manager = launch()
+    let accounts = book(manager)
+    let first = try login(manager, id: 1, owner: nil, name: "first")
+    try login(manager, id: 2, name: "other")
+    XCTAssertNil(manager.current.accountData.string(for: .homeLatestMediaServer))
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
+    XCTAssertEqual(defaults.string(forKey: home), "old")
+    XCTAssertNotNil(defaults.object(forKey: "defaultSearchSites_\(server)_first"))
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.account(first.id))))
+    for prefix in prefixes {
+      XCTAssertNil(defaults.object(forKey: "\(prefix)_\(server)_first"))
+    }
+    try login(manager, id: 1, name: "first")
+    XCTAssertTrue(manager.current.accountData.intSet(for: .defaultSearchSites).isEmpty)
+    XCTAssertNil(manager.current.accountData.string(for: .homeLatestMediaServer))
   }
 
   func testInterruptedTrialRemovalBlocksOnlyOldPartitionUntilRecheck() async throws {
@@ -656,6 +949,18 @@ final class AccountSwitchingTests: XCTestCase {
     let deadline = ContinuousClock.now + .seconds(3)
     while !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(15)) }
     XCTAssertTrue(predicate())
+  }
+
+  func testMissingAvatarDoesNotRepeatedlyNotifyTheBook() throws {
+    let manager = launch()
+    let row = try login(manager, id: 1)
+    let cache = AccountAvatarCache(root: root.appendingPathComponent("avatars"))
+    var changes = 0
+    for value: String? in [nil, "", "   "] {
+      cache.update(value, for: row, using: manager.current) { changes += 1 }
+    }
+    XCTAssertEqual(changes, 0)
+    XCTAssertNil(cache.updateTaskForTesting)
   }
 
   func testEmbeddedAvatarReplacementAndRemovalAreLocalAndOwnerScoped() async throws {

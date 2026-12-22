@@ -17,6 +17,20 @@ struct StoredAccount: Codable, Equatable, Identifiable {
   /// 退出后只用于评估移除范围和清理，不能反向填入新会话的 ownership。
   let lastOwner: AccountOwner?
   var trialMigration: AccountOwnership.TrialMigration?
+  /// 同一用户可能在已核实分区和服务端不支持归属时的分区之间往返。
+  struct CleanupPartition: Codable, Equatable {
+    let owner: AccountOwner
+    let migration: AccountOwnership.TrialMigration?
+  }
+  private var alternatePartition: CleanupPartition?
+  /// 重登时暂未读到归属，沿用的 lastOwner 不能证明新登录使用过这个分区。
+  private var awaitingOwnerConfirmation: Bool?
+  var cleanupPartitions: [CleanupPartition] {
+    guard let lastOwner else { return [] }
+    let current = CleanupPartition(owner: lastOwner, migration: trialMigration)
+    guard let alternatePartition, awaitingOwnerConfirmation != true else { return [current] }
+    return lastOwner == .unsupported ? [alternatePartition, current] : [current, alternatePartition]
+  }
   /// 已启用的主屏命名空间。重登产生的候选值不能提前替换仍在展示的那份。
   var imageNamespace: String
 
@@ -29,6 +43,7 @@ struct StoredAccount: Codable, Equatable, Identifiable {
     id == other.id && loginID == other.loginID && profileKey == other.profileKey
       && baseURL == other.baseURL && reason == other.reason && lastOwner == other.lastOwner
       && imageNamespace == other.imageNamespace && trialMigration == other.trialMigration
+      && alternatePartition == other.alternatePartition && awaitingOwnerConfirmation == other.awaitingOwnerConfirmation
   }
 
   @MainActor
@@ -45,15 +60,35 @@ struct StoredAccount: Codable, Equatable, Identifiable {
     isAdministrator = user.canRequestSuperUserEndpoints
     lastOwner = record.ownership?.lastConfirmed ?? previous?.lastOwner
     let sameOwner = previous?.lastOwner == lastOwner
+    if let previous, let before = previous.lastOwner, let lastOwner {
+      let sameLogin = previous.loginID == loginID && previous.awaitingOwnerConfirmation != true
+      if record.ownership?.lastConfirmed == nil {
+        if !sameLogin { awaitingOwnerConfirmation = true }
+        alternatePartition = previous.alternatePartition
+      } else if sameLogin || previous.hasVerifiedOwner(lastOwner) {
+        // 跨登录只在重新核实为同一用户时保留另一侧。只拿到 403 不能证明身份。
+        if sameOwner {
+          alternatePartition = previous.alternatePartition
+        } else if before == .unsupported || lastOwner == .unsupported {
+          alternatePartition = CleanupPartition(owner: before, migration: previous.trialMigration)
+        }
+      }
+    }
     backendVersion = record.lastConfirmedBackendVersion ?? (sameOwner ? previous?.backendVersion : nil)
     imageNamespace = (sameOwner ? previous?.imageNamespace : nil) ?? record.imageNamespace
     trialMigration = record.ownership?.trialMigration
     // 首次写迁移日志就中断时，旧绑定仍是移除来源的唯一依据。不能赋回新会话。
-    if trialMigration == nil, sameOwner, let binding = previous?.trialMigration,
-      binding.destination == previous?.cleanupIdentity?.trialKey,
+    let priorBinding = sameOwner ? previous?.trialMigration : previous?.alternatePartition?.migration
+    if trialMigration == nil, let binding = priorBinding,
+      binding.destination == cleanupIdentity?.trialKey,
       EpisodeTrialStorage.hasData(in: binding.source, defaults: defaults) {
       trialMigration = binding
     }
+  }
+
+  private func hasVerifiedOwner(_ owner: AccountOwner) -> Bool {
+    guard case .verified = owner else { return false }
+    return lastOwner == owner || alternatePartition?.owner == owner
   }
 }
 

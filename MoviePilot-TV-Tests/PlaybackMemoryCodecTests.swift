@@ -90,7 +90,6 @@ final class PlaybackMemoryCodecTests: XCTestCase {
   func testCapacityAndEvictionAtFullLimits() throws {
     let manager = SessionManager(store: SessionStore(defaults: defaults, keychain: TestKeychain()), retainsAccounts: true)
     var old: [String: Data] = [:]
-    var compressed: [String: Data] = [:]
     var globals: [String: Any] = [:]
     var sizes: [Int] = []
     for id in 1...3 {
@@ -132,7 +131,10 @@ final class PlaybackMemoryCodecTests: XCTestCase {
       let sample = ServerMediaSource(id: sourceID, container: "mkv", versionLabel: "4K HDR")
       var series: [TrackMemoryStore.Identity] = []
       var files: [ServerFileRef] = []
-      for index in 1...201 {
+      let keys = [AccountPreferenceID.trackMemory, .playbackVersionMemory].map {
+        $0.storageKey(profileKey: account.profileKey)
+      }
+      for index in 1...401 {
         let itemID = UUID().uuidString
         let item = ServerMediaItem(id: itemID, kind: .episode, externalIDs: [:], seriesID: UUID().uuidString)
         let identity = try XCTUnwrap(TrackMemoryStore.Identity(item: item, server: server, workTMDBID: id * 1000 + index))
@@ -144,6 +146,12 @@ final class PlaybackMemoryCodecTests: XCTestCase {
         tracks.rememberTextStyle(SubtitleStylePreference(profileID: "large", hasChosenSystemStyle: true), for: identity.key)
         let source = ServerMediaSource(id: UUID().uuidString, container: "mkv", versionLabel: "4K HDR")
         versions.remember(source.id, for: file, series: identity, in: [source])
+        // 未压缩版本最多保存 200 条。升级样本沿用当时的上限。
+        if index == 200 {
+          for key in keys {
+            old[key] = try XCTUnwrap(defaults.data(forKey: key).flatMap(PlaybackMemoryCodec.json))
+          }
+        }
       }
       XCTAssertEqual(tracks.memory(for: series[0].key), TrackMemory())
       XCTAssertEqual(tracks.memory(for: series[1].key).audio, TrackFeatures(audio))
@@ -151,13 +159,10 @@ final class PlaybackMemoryCodecTests: XCTestCase {
       XCTAssertNotEqual(versions.preference(for: files[1]), .automatic)
       XCTAssertEqual(versions.preference(for: files[0], series: series[0], in: [sample]), .automatic)
       XCTAssertEqual(versions.preference(for: files[0], series: series[1], in: [sample]), .remembered(sourceID))
-      for key in [AccountPreferenceID.trackMemory, .playbackVersionMemory] {
-        let storage = key.storageKey(profileKey: account.profileKey)
+      for storage in keys {
         let data = try XCTUnwrap(defaults.data(forKey: storage))
         let json = try XCTUnwrap(PlaybackMemoryCodec.json(from: data))
         XCTAssertLessThan(data.count, json.count)
-        old[storage] = json
-        compressed[storage] = data
       }
       if id == 1 {
         for (key, global) in AccountPreferenceID.globalKeys {
@@ -172,15 +177,20 @@ final class PlaybackMemoryCodecTests: XCTestCase {
     let allLegacy = try size()
     XCTAssertGreaterThan(allLegacy, mixed)
     XCTAssertGreaterThan(mixed, sizes[2])
-    print("6B_CAPACITY single=\(sizes[0]) double=\(sizes[1]) triple=\(sizes[2]) mixed=\(mixed) allLegacy=\(allLegacy)")
-    try measureUpgrade(from: manager, globals: globals, old: old)
-    for (key, value) in old where key.hasSuffix("|user:1") {
-      print("6B_MEMORY \(key.hasPrefix("playback.track") ? "track" : "version") old=\(value.count) compressed=\(compressed[key]!.count)")
-    }
+    XCTAssertLessThan(sizes[2], 512 * 1024)
+    let peak = try measureUpgrade(from: manager, globals: globals, old: old)
+    XCTAssertLessThan(peak, 1024 * 1024)
+    let report = XCTAttachment(string: """
+      单账号 \(sizes[0])，双账号 \(sizes[1])，三账号 \(sizes[2])
+      新旧混合 \(mixed)，全部旧格式 \(allLegacy)，旧版升级峰值 \(peak)
+      """)
+    report.name = "播放记忆满量样本的偏好库大小（字节）"
+    report.lifetime = .keepAlways
+    add(report)
   }
 
   /// 旧版只保存当前登录和一套全局设置，三个账号都可以有历史记忆、试看和最近搜索。
-  private func measureUpgrade(from manager: SessionManager, globals: [String: Any], old: [String: Data]) throws {
+  private func measureUpgrade(from manager: SessionManager, globals: [String: Any], old: [String: Data]) throws -> Int {
     let name = suite + ".upgrade"
     let legacy = try XCTUnwrap(UpgradeSizeDefaults(suiteName: name))
     defer { legacy.removePersistentDomain(forName: name) }
@@ -219,6 +229,6 @@ final class PlaybackMemoryCodecTests: XCTestCase {
     for (key, value) in old { XCTAssertEqual(legacy.data(forKey: key), value) }
     let after = try bytes()
     XCTAssertGreaterThan(peak, max(before, after))
-    print("6B_UPGRADE before=\(before) peak=\(peak) after=\(after)")
+    return peak
   }
 }

@@ -516,6 +516,20 @@ final class SessionStore {
     case indexFailed
   }
 
+  /// 仅用于用户主动登录。新行先按未保存登记，凭据写完才允许冷启动恢复。
+  func registerLogin(_ record: StoredSessionRecord) -> Bool {
+    var next = index
+    guard var row = StoredAccount(record, previous: index.account(record.recordID), defaults: defaults) else {
+      return false
+    }
+    row.reason = .notSaved
+    next.upsert(row)
+    let first = !hasIndex
+    guard saveIndex(next) else { return false }
+    if first { retireLegacySession() }
+    return true
+  }
+
   /// 只在原记录仍可恢复、目标完整时完成接管。主动拒绝保存时直接发布失效状态。
   func commitAccount(
     _ record: StoredSessionRecord, storage: StoredSessionMarker.Storage,

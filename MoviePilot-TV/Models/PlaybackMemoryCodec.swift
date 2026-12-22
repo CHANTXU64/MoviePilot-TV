@@ -1,7 +1,9 @@
 import Foundation
 
-/// 仅用于两类播放记忆。旧值是 JSON 数组或对象，读取时不改写原数据。
+/// 选轨和选版记忆各自兼容旧 JSON，各自在下次写回时压缩整份数据。
 nonisolated enum PlaybackMemoryCodec {
+  /// 选轨、单条目选版和整剧选版分别保留最近的记录。
+  static let entryLimit = 400
   static let header = Data("MPM1".utf8)
 
   static func json(from data: Data) -> Data? {

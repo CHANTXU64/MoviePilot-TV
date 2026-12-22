@@ -372,6 +372,54 @@ final class StoredAccountTests: XCTestCase {
     XCTAssertNil(launch().session.token)
   }
 
+  func testUnindexedUpgradeKeepsReauthenticationDraftAndNoPhantomTarget() throws {
+    keychain.canWrite = true
+    seedLegacy()
+    defaults.interruptIndexWrite = true
+    let manager = launch(multiple: true)
+    let book = SessionAccountBook(manager: manager)
+    XCTAssertNotNil(manager.recordID)
+    XCTAssertNil(book.currentAccountID)
+    manager.requireReauthentication(reason: .mfaUnsupported)
+    XCTAssertNil(manager.signInTarget)
+    XCTAssertEqual(manager.loginDraft?.reason, .mfaUnsupported)
+    XCTAssertEqual(manager.loginDraft?.username, "legacy")
+    defaults.interruptIndexWrite = false
+    let restarted = launch(multiple: true)
+    XCTAssertNil(restarted.session.token)
+    XCTAssertEqual(restarted.loginDraft?.reason, .mfaUnsupported)
+  }
+
+  func testRevokingPersonalPlaintextDuringInterruptedUpgradeKeepsOnlyPrefill() throws {
+    seedServerAuthorizedPlaintext()
+    defaults.set(Data(#"[{"account":{"_0":"\#(server)|user:1"}}]"#.utf8), forKey: SessionStore.legacyConsentKey)
+    defaults.interruptIndexWrite = true
+    let manager = launch(multiple: true)
+    XCTAssertEqual(manager.storageLocation, .userDefaults)
+    defaults.interruptIndexWrite = false
+    XCTAssertTrue(manager.revokePlaintextConsent(for: manager.current.sessionSnapshot()))
+    XCTAssertFalse(manager.store.hasIndex)
+    let restarted = launch(multiple: true)
+    XCTAssertNil(restarted.session.token)
+    XCTAssertEqual(restarted.loginDraft?.reason, .sessionNotSaved)
+    XCTAssertEqual(restarted.loginDraft?.username, "legacy")
+    XCTAssertNil(restarted.loginDraft?.password)
+  }
+
+  func testCurrentAccountAppearsOnlyWhenInterruptedIndexIsRepaired() throws {
+    keychain.canWrite = true
+    seedLegacy()
+    defaults.interruptIndexWrite = true
+    let manager = launch(multiple: true)
+    let book = SessionAccountBook(manager: manager)
+    XCTAssertNil(book.currentAccountID)
+    defaults.interruptIndexWrite = false
+    try manager.acceptBaseSettings(GlobalSettings(BACKEND_VERSION: "v3.3.6"),
+      from: manager.current, credential: manager.session.credentialID)
+    XCTAssertEqual(try XCTUnwrap(book.currentAccountID), manager.recordID)
+    XCTAssertNotNil(book.currentAccount)
+  }
+
   func testRevokingDuringInterruptedUpgradePreservesSecureSource() throws {
     keychain.canWrite = true
     seedLegacy()

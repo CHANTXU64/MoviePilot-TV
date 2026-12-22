@@ -444,7 +444,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
   func testMediaDetailSeasonInformationButtonStaysEnabled() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/MediaDetailView.swift")
 
-    // 目标分支把直接订阅门禁收口到 blocksHeaderSubscribe（取消中或订阅状态仍在等结论）。
+    // 仅在取消订阅或等待订阅状态时禁用直接订阅，分季信息加载失败不影响按钮。
     XCTAssertTrue(source.contains("!Self.blocksHeaderSubscribe("))
     XCTAssertTrue(source.contains("return isUnsubscribing || preloadTask.isDirectSubscriptionStatusPending"))
     XCTAssertFalse(

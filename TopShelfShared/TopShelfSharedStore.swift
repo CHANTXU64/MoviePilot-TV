@@ -216,7 +216,7 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
         guard let key, publishedKey == key else { return false }
       }
       if let id = state.activeSessionID { TopShelfCredentials.delete(id) }
-      try invalidateState(.disabled(selection: state.selection))
+      try invalidateState(.disabled(selection: nil))
       return true
     }
   }

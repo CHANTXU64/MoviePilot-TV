@@ -499,6 +499,7 @@ actor SessionRefreshURLProtocolStub {
 
   private var requests: [URLRequest] = []
   private(set) var missingSeasonQueryBodies: [Data] = []
+  private(set) var lastLoginName: String?
   private var responses: [String: (Int, Data, [String: String])] = [:]
   private var heldPath: String?
   private var heldMethod: String?
@@ -544,6 +545,7 @@ actor SessionRefreshURLProtocolStub {
   func reset() {
     requests.removeAll()
     missingSeasonQueryBodies.removeAll()
+    lastLoginName = nil
     responses.removeAll()
     resumeHeld()
     loginFailureStatusCode = nil
@@ -669,6 +671,11 @@ actor SessionRefreshURLProtocolStub {
       missingSeasonQueryBodies.append(body)
     }
     let isLogin = url.path == "/api/v1/login/access-token"
+    if isLogin, let body = request.readBodyForTesting() {
+      var form = URLComponents()
+      form.percentEncodedQuery = String(decoding: body, as: UTF8.self)
+      lastLoginName = form.queryItems?.first { $0.name == "username" }?.value
+    }
     if isLogin, holdLoginResponses {
       await withCheckedContinuation { continuation in
         loginWaiters.append(continuation)

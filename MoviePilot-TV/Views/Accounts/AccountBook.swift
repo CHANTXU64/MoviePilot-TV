@@ -2,7 +2,7 @@ import SwiftUI
 
 /// 多账号界面需要的账号簿：列表、当前账号和切换、添加、退出、移除。
 ///
-/// 界面只依赖这份接口。实现属于会话机制（阶段 6），须用 `@Observable` 类，界面才能随列表变化刷新。
+/// 账号簿由可观察对象实现，界面随列表变化刷新。
 /// 环境里没有账号簿时（`\.accountBook` 为空），设置页和根视图保持单账号的样子。
 @MainActor
 protocol AccountBook: AnyObject, Observable {
@@ -16,18 +16,18 @@ protocol AccountBook: AnyObject, Observable {
   var activatingAccountID: AccountSummary.ID? { get }
   /// 「启动时选择账号」开关。
   var selectsAccountAtLaunch: Bool { get set }
-  /// 这次启动正在等用户选择账号。从主屏卡片打开或回到前台时不会出现。
+  /// 冷启动正在等待选择账号。只有匹配上次可恢复账号的主屏卡片才能跳过选择。
   var awaitsLaunchSelection: Bool { get }
 
-  /// 用这个账号保存的登录信息进入。需要重新登录的账号由界面先收密码，走 `relogin`。
+  /// 尝试恢复已保存的登录信息。需要重新登录时返回目标账号供界面填写表单。
   func switchAccount(to id: AccountSummary.ID) -> AccountSummary?
   var signInTarget: AccountSummary? { get }
   func consumeSignInTarget()
   func beganChoosingAccount()
   /// 登录一个账号并切换过去。登录成功前当前账号不受影响；列表里已有同一账号时只更新它的登录信息。
   func addAccount(serverURL: String, username: String, password: String) async throws
-  /// 给需要重新登录的账号输入密码，成功后切换过去。
-  func relogin(_ account: AccountSummary, password: String) async throws
+  /// 登录名可以更正，服务器和目标用户编号固定。
+  func relogin(_ account: AccountSummary, username: String, password: String) async throws
   /// 退出登录：清掉登录信息和搜索记录，账号留在列表里。
   func logout(_ account: AccountSummary)
   /// 从这台 Apple TV 删除账号的登录信息和全部本机数据。
@@ -69,6 +69,7 @@ nonisolated struct AccountSummary: Identifiable, Equatable {
   let loginID: UUID
   let owner: AccountOwner?
   let username: String
+  let loginName: String
   /// 规范化后的服务器地址。
   let serverURL: String
   /// 仅引用本机缩略图，内容更新后文件名改变。
@@ -121,7 +122,7 @@ nonisolated struct AccountSummary: Identifiable, Equatable {
   }
 }
 
-/// 等待用户确认的账号操作。弹出确认框时就定下目标和后果，确认时不再重新查。
+/// 弹框时固定操作和目标账号，确认时由账号簿复核目标身份。
 nonisolated enum AccountConfirmation: Equatable {
   case logout(AccountSummary)
   case remove(AccountSummary)

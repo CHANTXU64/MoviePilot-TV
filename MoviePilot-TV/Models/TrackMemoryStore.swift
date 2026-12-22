@@ -222,20 +222,20 @@ struct TrackMemoryStore {
   private let storage: Storage
   private let limit: Int
 
-  static var disabled: Self { Self(storage: .disabled, limit: 200) }
+  static var disabled: Self { Self(storage: .disabled, limit: PlaybackMemoryCodec.entryLimit) }
 
   private init(storage: Storage, limit: Int) {
     self.storage = storage
     self.limit = limit
   }
 
-  init(accountData: AccountDataScope, limit: Int = 200) {
+  init(accountData: AccountDataScope, limit: Int = PlaybackMemoryCodec.entryLimit) {
     storage = .account(accountData)
     self.limit = limit
   }
 
   #if TESTING
-    init(profile: String?, defaults: UserDefaults = .standard, limit: Int = 200) {
+    init(profile: String?, defaults: UserDefaults = .standard, limit: Int = PlaybackMemoryCodec.entryLimit) {
       storage = .standalone(profile: profile?.nilIfBlank, defaults: defaults)
       self.limit = limit
     }

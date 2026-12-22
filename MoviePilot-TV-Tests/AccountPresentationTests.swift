@@ -13,7 +13,7 @@ final class AccountPresentationTests: XCTestCase {
   ) -> AccountSummary {
     AccountSummary(
       id: UUID(), loginID: UUID(), owner: nil,
-      username: username,
+      username: username, loginName: username,
       serverURL: serverURL,
       avatar: nil,
       isAdministrator: isAdministrator,

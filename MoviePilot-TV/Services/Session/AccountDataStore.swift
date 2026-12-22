@@ -76,10 +76,12 @@ nonisolated enum AccountPreferenceID: String, Hashable, CaseIterable {
     }
   }
 
+  fileprivate static let legacyHomeKey = "home.latestMedia.selectedServer.v1"
+
   fileprivate func legacyMigrationKey(baseURL: String, username: String?) -> String? {
     switch self {
     case .homeLatestMediaServer:
-      return "home.latestMedia.selectedServer.v1"
+      return Self.legacyHomeKey
     case .defaultSearchSites, .defaultSubtitleSearchSites, .defaultMediaSearchSource,
       .hardFilterRuleID, .softFilterRuleID:
       guard let username, !username.isEmpty else { return nil }
@@ -151,13 +153,22 @@ final class AccountDataStore {
 
   /// 在账号行消失之前固定删除范围。重加后只重试未完成的分区，不清理新写入的偏好和搜索。
   func beginRemoval(of row: StoredAccount) -> Bool {
-    if let account = row.cleanupIdentity {
-      if trialDeletions[account.trialKey] == nil {
-        var next = trialDeletions
-        next[account.trialKey] = TrialDeletion(account: account, binding: row.trialMigration)
-        guard saveTrialDeletions(next) else { return false }
+    let partitions = row.cleanupPartitions.map {
+      TrialDeletion(account: AccountIdentity(profileKey: row.profileKey, owner: $0.owner), binding: $0.migration)
+    }
+    var next = trialDeletions
+    for entry in partitions where next[entry.account.trialKey] == nil {
+      next[entry.account.trialKey] = entry
+    }
+    if next.count != trialDeletions.count, !saveTrialDeletions(next) { return false }
+    for entry in partitions {
+      clearSearchRecords(for: entry.account, onLogout: true)
+    }
+    // 旧键使用服务端返回的用户名，不使用可能属于辅助认证的登录别名。
+    for id in AccountPreferenceID.allCases where id != .homeLatestMediaServer {
+      if let key = id.legacyMigrationKey(baseURL: row.baseURL, username: row.displayName) {
+        defaults.removeObject(forKey: key)
       }
-      clearSearchRecords(for: account, onLogout: true)
     }
     clearPreferences(for: row.profileKey)
     return true
@@ -219,6 +230,7 @@ final class AccountDataStore {
   }
 
   static let migrationKey = "account.preferences.migration.v1"
+  fileprivate static let legacyHomeProfile = "account.preferences.legacyHomeProfile"
 
   /// 非空值锁定首次取得稳定编号的账号，空串表示已完成。中断后只补缺项。
   func migrateGlobalPreferences(to profile: String?) {
@@ -227,6 +239,11 @@ final class AccountDataStore {
       defaults.set(profile, forKey: Self.migrationKey)
     }
     guard let target = defaults.string(forKey: Self.migrationKey) else { return }
+    // 旧首页选择没有用户名。固定首个归属，但仍等核实后才读取和迁移。
+    if defaults.object(forKey: AccountPreferenceID.legacyHomeKey) != nil,
+      defaults.object(forKey: Self.legacyHomeProfile) == nil {
+      defaults.set(target.isEmpty ? profile : target, forKey: Self.legacyHomeProfile)
+    }
     if target.isEmpty {
       removeGlobalPreferences()
       return
@@ -275,6 +292,10 @@ final class AccountDataStore {
   }
 
   func clearPreferences(for profile: String) {
+    if defaults.string(forKey: Self.legacyHomeProfile) == profile {
+      defaults.removeObject(forKey: AccountPreferenceID.legacyHomeKey)
+      defaults.removeObject(forKey: Self.legacyHomeProfile)
+    }
     if defaults.string(forKey: Self.migrationKey) == profile {
       // 正在移除迁移目标，旧全局值也属于这次清理。
       removeGlobalPreferences()
@@ -498,12 +519,16 @@ final class AccountDataScope {
     return (service, key)
   }
 
+  private func legacyPreferenceKey(_ id: AccountPreferenceID, service: APIService) -> String? {
+    if id == .homeLatestMediaServer, let target = store.defaults.string(forKey: AccountDataStore.legacyHomeProfile),
+      target != service.profileKey { return nil }
+    return id.legacyMigrationKey(baseURL: service.baseURL, username: service.currentUser?.user_name)
+  }
+
   private func migrateLegacyPreferenceIfAllowed(
     _ id: AccountPreferenceID, targetKey: String, service: APIService
   ) {
-    guard service.session.canMaintainAccount,
-      let legacyKey = id.legacyMigrationKey(
-        baseURL: service.baseURL, username: service.currentUser?.user_name)
+    guard service.session.canMaintainAccount, let legacyKey = legacyPreferenceKey(id, service: service)
     else { return }
     let legacyValue: Any?
     if id == .homeLatestMediaServer {
@@ -517,11 +542,12 @@ final class AccountDataScope {
       guard store.defaults.object(forKey: targetKey) != nil else { return }
     }
     store.defaults.removeObject(forKey: legacyKey)
+    if id == .homeLatestMediaServer { store.defaults.removeObject(forKey: AccountDataStore.legacyHomeProfile) }
   }
 
   /// 仍在等归属核实的旧键不能提前消费。保留显式空选择，让核实后的迁移优先使用新值。
   private func hasLegacyValue(_ id: AccountPreferenceID, service: APIService) -> Bool {
-    guard let key = id.legacyMigrationKey(baseURL: service.baseURL, username: service.currentUser?.user_name)
+    guard let key = legacyPreferenceKey(id, service: service)
     else { return false }
     return store.defaults.object(forKey: key) != nil
   }

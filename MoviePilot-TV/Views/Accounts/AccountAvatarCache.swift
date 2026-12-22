@@ -16,6 +16,7 @@ final class AccountAvatarCache {
   private let root: URL
   // 只在本次运行中记住已处理的来源。远程地址不变时，下次冷启动仍能更新图片。
   private var rendered: [UUID: (source: Source, file: URL)] = [:]
+  private var emptyAccount: UUID?
   private var updating: (source: Source, instanceID: UUID)?
   private var task: Task<Void, Never>?
 
@@ -50,11 +51,19 @@ final class AccountAvatarCache {
   }
 
   func update(_ value: String?, for row: StoredAccount, using service: APIService, changed: @escaping () -> Void) {
+    if let pending = updating, pending.instanceID != service.session.instanceID {
+      task?.cancel()
+      updating = nil
+    }
     guard let source = value?.trimmingCharacters(in: .whitespacesAndNewlines), !source.isEmpty else {
+      guard emptyAccount != row.id else { return }
+      let hadImage = thumbnail(for: row) != nil
       remove(row.id)
-      changed()
+      emptyAccount = row.id
+      if hadImage { changed() }
       return
     }
+    emptyAccount = nil
     let input = Source(recordID: row.id, loginID: row.loginID, digest: fingerprint(Data(source.utf8)))
     if updating?.source == input, updating?.instanceID == service.session.instanceID { return }
     task?.cancel()

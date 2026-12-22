@@ -314,7 +314,8 @@ struct SystemView: View {
     return VStack(spacing: 0) {
       // 聚焦账号时，图标换成这个账号的大头像；账号页再列出服务器、身份和登录信息。
       if let account = previewAccount(for: page, focusedItem: focusedItem) {
-        AccountSettingsPreview(account: account, showsDetails: page == .accounts)
+        AccountSettingsPreview(account: account, showsDetails: page == .accounts,
+          currentVersion: account.id == accountBook?.currentAccountID ? viewModel.backendVersionText : nil)
       } else {
         Image("SettingsLogoGlass")
           .resizable()
@@ -733,7 +734,7 @@ struct SystemView: View {
         }
       }
 
-      // 有账号簿时，连接信息并进了顶上的账号页。
+      // 当前登录还没有账号记录时，保留「连接」页供用户核对地址和退出登录。
       section(accountBook?.currentAccount == nil ? "连接与APP信息" : "关于") {
         if accountBook?.currentAccount == nil {
           Button {
@@ -813,7 +814,7 @@ struct SystemView: View {
       }
   }
 
-  /// 账号页：列表、添加、当前账号的退出和移除。原「连接」页的信息改在左侧随焦点显示。
+  /// 账号页左侧显示焦点所在账号的连接信息。
   private func accountsPage(_ book: any AccountBook) -> some View {
     let page = VStack(spacing: 38) {
       Text("任何使用这台 Apple TV 的人都能切换到已保存登录信息的账号。如需限制使用，请在用完后退出登录。")

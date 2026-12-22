@@ -38,15 +38,16 @@ final class SessionAccountBook: AccountBook {
       let owner = row.lastOwner, oldOwner != owner {
       avatars.remove(row.id)
     }
-    currentAccountID = manager.session.token != nil ? manager.recordID : nil
+    currentAccountID = manager.session.token != nil ? manager.indexedAccountID : nil
     lastUsedAccountID = index.lastUsedID
     activatingAccountID = manager.restoringAccountID
     awaitsLaunchSelection = manager.awaitsLaunchSelection
     let rows = index.accounts.map { row in
       AccountSummary(
-        id: row.id, loginID: row.loginID, owner: row.lastOwner, username: row.displayName,
+        id: row.id, loginID: row.loginID, owner: row.lastOwner, username: row.displayName, loginName: row.username,
         serverURL: row.baseURL, avatar: avatars.thumbnail(for: row), isAdministrator: row.isAdministrator,
-        credential: credential(for: row), backendVersion: row.backendVersion)
+        credential: credential(for: row), backendVersion: row.id == currentAccountID
+          ? manager.session.backendVersion.readable?.description : row.backendVersion)
     }
     if accounts != rows { accounts = rows }
     signInTarget = account(manager.signInTarget)
@@ -79,9 +80,9 @@ final class SessionAccountBook: AccountBook {
     manager.confirmedRow(id: account.id, login: account.loginID, owner: account.owner)
   }
 
-  func relogin(_ account: AccountSummary, password: String) async throws {
+  func relogin(_ account: AccountSummary, username: String, password: String) async throws {
     let row = try manager.reloginTarget(id: account.id, login: account.loginID, owner: account.owner)
-    _ = try await manager.login(username: row.username, password: password, serverURL: row.baseURL,
+    _ = try await manager.login(username: username, password: password, serverURL: row.baseURL,
       fromLoginPage: true, target: row)
   }
 

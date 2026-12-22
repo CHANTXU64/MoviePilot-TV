@@ -8,7 +8,7 @@ struct AccountSignInView: View {
   enum Mode: Equatable {
     /// 地址预填上次使用的服务器。
     case add(defaultServerURL: String)
-    /// 地址和用户名固定，只输密码。要换就走「添加账号」，不改另一个账号的身份。
+    /// 地址固定，预填上次的登录名，允许在服务端改名后更正。
     case relogin(AccountSummary)
   }
 
@@ -47,11 +47,11 @@ struct AccountSignInView: View {
           TextField("服务器地址 (例如 http://192.168.1.5:3000)", text: $serverURL)
             .keyboardType(.URL)
             .focused($focusedField, equals: .serverURL)
-
-          TextField("用户名", text: $username)
-            .textContentType(.username)
-            .focused($focusedField, equals: .username)
         }
+
+        TextField("用户名", text: $username)
+          .textContentType(.username)
+          .focused($focusedField, equals: .username)
 
         SecureField("密码", text: $password)
           .textContentType(.password)
@@ -115,12 +115,12 @@ struct AccountSignInView: View {
         .bold()
     case .relogin(let account):
       VStack(spacing: 0) {
-        AccountAvatar(account: account, size: 200)
+        AccountAvatar(account: account, size: 150)
         Text(account.username)
           .font(.title3.bold())
           .lineLimit(1)
           .padding(.top, 30)
-        Text(account.serverDisplayName)
+        Text(account.serverURL)
           .font(.callout)
           .foregroundStyle(.secondary)
           .lineLimit(1)
@@ -145,13 +145,15 @@ struct AccountSignInView: View {
     case .add:
       !serverURL.trimmingCharacters(in: .whitespaces).isEmpty && !username.isEmpty && !password.isEmpty
     case .relogin:
-      !password.isEmpty
+      !username.isEmpty && !password.isEmpty
     }
   }
 
   private func prefill() {
-    guard case .add(let defaultServerURL) = mode, serverURL.isEmpty else { return }
-    serverURL = defaultServerURL
+    switch mode {
+    case .add(let url): if serverURL.isEmpty { serverURL = url }
+    case .relogin(let account): if username.isEmpty { username = account.loginName }
+    }
   }
 
   private func submit() {
@@ -170,7 +172,7 @@ struct AccountSignInView: View {
         case .add:
           try await book.addAccount(serverURL: serverURL, username: username, password: password)
         case .relogin(let account):
-          try await book.relogin(account, password: password)
+          try await book.relogin(account, username: username, password: password)
         }
         guard !Task.isCancelled else { return }
         onFinish()

@@ -131,6 +131,7 @@ struct AccountRowLabel: View {
 struct AccountSettingsPreview: View {
   let account: AccountSummary
   let showsDetails: Bool
+  let currentVersion: String?
 
   var body: some View {
     VStack(spacing: 0) {
@@ -143,10 +144,10 @@ struct AccountSettingsPreview: View {
 
       if showsDetails {
         Grid(alignment: .leading, horizontalSpacing: 28, verticalSpacing: 12) {
-          detailRow("服务器", account.serverDisplayName)
+          detailRow("服务器", account.serverURL)
           detailRow("身份", account.roleText)
           detailRow("登录信息", account.credentialText)
-          if let version = account.backendVersion, !version.isEmpty {
+          if let version = currentVersion ?? account.backendVersion, !version.isEmpty {
             detailRow("MoviePilot", version)
           }
         }
