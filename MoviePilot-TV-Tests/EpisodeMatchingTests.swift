@@ -404,7 +404,8 @@ final class EpisodeMatchingTests: XCTestCase {
         seasonReads.append(group)
         return [1, 2]
       },
-      transferRecords: { _ in
+      transferRecords: { ids in
+        XCTAssertEqual(ids, ["e1"])
         recordReads += 1
         throw URLError(.timedOut)
       })
@@ -418,8 +419,8 @@ final class EpisodeMatchingTests: XCTestCase {
 
     let unidentified = try await EpisodeMatchLoader.index(
       serverName: "emby", hasSeries: true,
-      episodes: [file("e1", episode: 1), file("s2", season: 2, episode: 1)], incompleteReason: nil,
-      sources: sources, describe: { _ in "超时" })
+      episodes: [file("e1", episode: 1, path: "/series/S01/e1.mkv"), file("s2", season: 2, episode: 1)],
+      incompleteReason: nil, sources: sources, describe: { _ in "超时" })
     XCTAssertEqual(recordReads, 1)
     XCTAssertEqual(
       Set(listReads), [EpisodeListKey(episodeGroup: nil, season: 1), EpisodeListKey(episodeGroup: nil, season: 2)])
@@ -510,7 +511,7 @@ final class EpisodeMatchingTests: XCTestCase {
     // 这部剧按剧集组 g1 整理过：没有记录的文件按 g1 的编号比，g1 没有第 3、4 季，读一次 g1 的季列表就够了。
     var reads: [String?] = []
     let index = try await loadIndex(
-      [file("g3", season: 3, episode: 1), file("g4", season: 4, episode: 1)],
+      [file("g3", season: 3, episode: 1, path: "/series/S03/e1.mkv"), file("g4", season: 4, episode: 1)],
       seasons: { group in
         reads.append(group)
         return [1, 2]
@@ -519,5 +520,58 @@ final class EpisodeMatchingTests: XCTestCase {
     XCTAssertEqual(reads, ["g1"])
     XCTAssertNil(index.incompleteReason)
     XCTAssertEqual(index.availability(of: 104), .notOnServer)
+  }
+}
+
+extension EpisodeMatchingTests {
+  @MainActor
+  func testMPNumberPlaybackRequiresANonconflictingSingleEpisode() async throws {
+    let files = [
+      file("e1", episode: 1, premiere: "2025-01-01", seriesID: "s"),
+      file("e2", episode: 2, premiere: "2025-03-12", seriesID: "s"),
+      file("two", episode: 3, end: 4, seriesID: "s"),
+      file("unknown", episode: 5),
+    ]
+    let index = ServerEpisodeIndex(
+      serverName: "mp", hasSeries: true, episodes: files, lists: lists, permitsNumberPlayback: true)
+    for id in [101, 102, 103, 104, 105] {
+      let result = index.availability(of: id)
+      guard case .uncertain(_, var match) = result else { return XCTFail("季集号不升级为确定") }
+      XCTAssertEqual(EpisodeEntry(availability: result).primaryAction, id == 101 ? .play : .openPanel)
+      XCTAssertEqual(EpisodeResolver.accepts(match, .confirmedOnly), id == 101)
+      match.identityConflict = true
+      XCTAssertFalse(match.acceptsCardPlayback)
+      XCTAssertFalse(EpisodeResolver.accepts(match, .confirmedOnly))
+    }
+  }
+
+  func testMPSummaryAllowsSupplementalIDsOnlyOnSameEpisode() {
+    func episode(
+      _ id: String = "e1", series: String = "s1", number: Int = 1, end: Int? = nil, ids: [String: String] = [:]
+    ) -> ServerMediaItem {
+      ServerMediaItem(id: id, kind: .episode, seasonNumber: 1, episodeNumber: number, episodeNumberEnd: end,
+        externalIDs: ids, seriesID: series)
+    }
+    var list = episode(ids: ["tvdb": "10"])
+    list.isEpisodeSummary = true
+    let judgement = EpisodeFileJudgement(file: list, tmdbEpisodeID: 101)
+    let added = ["tvdb":"10", "imdb":"tt11", "tmdb":"101"]
+    let byFile = EpisodeFileJudgement(file: list, tmdbEpisodeID: nil)
+    XCTAssertEqual(ServerEpisodeIndex.admit(episode(ids: added), as: byFile), .same)
+    XCTAssertEqual(ServerEpisodeIndex.admit(episode(number: 2, ids: added), as: byFile), .changed)
+    var verified = list
+    verified.supplementEpisode(from: episode(ids: added))
+    let known = EpisodeFileJudgement(file: verified, tmdbEpisodeID: nil)
+    XCTAssertEqual(ServerEpisodeIndex.admit(episode(ids: added), as: known), .same)
+    XCTAssertEqual(ServerEpisodeIndex.admit(episode(ids: ["tvdb":"10", "imdb":"tt11", "tmdb":"102"]), as: known), .changed)
+    XCTAssertEqual(ServerEpisodeIndex.admit(episode(ids: ["tvdb":"10", "imdb":"tt11"]), as: known), .changed)
+    XCTAssertEqual(ServerEpisodeIndex.admit(episode(ids: added), as: judgement), .same)
+    XCTAssertEqual(ServerEpisodeIndex.admit(episode(ids: ["tvdb":"10", "imdb":"tt11"]), as: judgement), .same)
+    for conflict in [
+      episode("e2", ids: added), episode(series: "s2", ids: added), episode(number: 2, ids: added),
+      episode(end: 2, ids: added), episode(ids: ["tmdb":"101", "tvdb":"99"]), episode(ids: ["tvdb":"10", "tmdb":"102"]),
+    ] {
+      XCTAssertEqual(ServerEpisodeIndex.admit(conflict, as: judgement), .changed)
+    }
   }
 }

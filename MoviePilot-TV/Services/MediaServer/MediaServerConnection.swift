@@ -1,25 +1,34 @@
+import Combine
 import Foundation
 
-/// 一台媒体服务器上已连通的地址和选中的用户。播放协调器、播放会话和播放界面只通过它访问服务器，
-/// 各类服务器（目前是 Emby）各自实现；新增类型时实现这个协议和 `MediaServerConnector`，并在 `MediaServerAdapters` 登记。
-/// 能管理媒体库的连接再实现 `MediaLibraryManaging`（播放本身不需要这个能力）。
+/// 一台媒体服务器上的播放连接。目录选择访问方式，连接负责数据转换、准备策略和上报身份。
+/// 能管理媒体库的连接另实现 `MediaLibraryManaging`，播放本身不需要这个能力。
 protocol MediaServerConnection: Sendable {
   /// 连接实例的不透明身份。依赖这条连接读到的集索引不能跨重连共用。
   var cacheIdentity: UUID { get }
+  /// 用于同一会话内的写回队列和待写快照，重连到同一目标时保持稳定。
+  var reportingIdentity: PlaybackReportingIdentity { get }
+  /// 分段列表含观看记录。由条目详情派生时只合并在途请求，不另外延长其有效期。
+  var additionalPartsCache: AdditionalPartsCachePolicy { get }
+  /// 已指定文件后，起播是否还需提前准备辅助信息。
+  var filePreparation: PlaybackFilePreparation { get }
+  /// 异步补齐资料时，除播放作用域外还需核对原连接的读取条件。
+  func validateForReading() throws
   /// MoviePilot 里这台服务器的配置名称
   var serverName: String { get }
   /// 已连接实例自己的服务器编号，用于核对 MoviePilot 返回的媒体库跳转目标。
   var serverID: String? { get }
   /// 建立连接时已知的能力，给协调器、详情页和首页判断这条连接能做什么。
   var capabilities: ConnectionCapabilities { get }
-  /// 服务器地址和服务器上的用户：上报队列用它们区分条目。
-  var reportingServer: URL { get }
-  var userID: String { get }
+  /// 以替代用户访问文件时，远端和本机待写的观看记录都不属于当前用户。
+  var usesUserData: Bool { get }
 
   /// 条目不在这台服务器上时返回 nil。
   func item(id: String, timeout: TimeInterval?) async throws -> ServerMediaItem?
-  /// 该版本除第一段外的分段，按播放顺序返回。
-  func additionalParts(itemID: String) async throws -> [PlaybackPart]
+  /// 该版本除第一段外的分段。多个版本共用条目时，须用已选首段的片源编号核对归属。
+  func additionalParts(itemID: String, sourceID: String?) async throws -> [PlaybackPart]
+  /// 只下载当前文件清单中需由应用交付的外挂字幕。连接负责在发送和认证重发前核对目标。
+  func downloadSubtitle(_ track: ExternalSubtitle, limit: Int) async throws -> Data
   /// 一次读多个条目，不在这台服务器上的不返回。
   func items(ids: [String]) async throws -> [ServerMediaItem]
   /// 按外部编号搜索的候选条目，调用方须再用 `LibraryItemExpectation.accepts` 核对。没有能搜的编号时返回空。
@@ -36,8 +45,8 @@ protocol MediaServerConnection: Sendable {
   ) async throws -> PlaybackSelection?
   /// 播放状态上报，让服务器后台显示“正在播放”。
   func report(
-    _ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool,
-    tracks: PlaybackTrackIndices
+    _ event: PlaybackReportEvent, for stream: PreparedStream, position: PlaybackReportPosition,
+    isPaused: Bool, tracks: PlaybackTrackIndices
   ) async throws
   /// 结束一次播放的写入：先上报停止，再写回观看进度（续播点、已看完、最后播放时间）。
   /// 顺序和请求由连接决定，各步失败只记日志，不打断上报队列。
@@ -45,9 +54,29 @@ protocol MediaServerConnection: Sendable {
   /// 换账号后旧会话不能借新账号凭据续发请求。Emby 直连用自己的密钥、不经过 MoviePilot 凭据，不需要逐步校验。
   func finish(_ ending: PlaybackEnd) async
   /// 只写回观看进度，不结束播放（App 退到后台）。
-  func saveProgress(_ stream: PreparedStream, progress: WatchProgress) async
+  func saveProgress(_ stream: PreparedStream, progress: WatchProgress, tracks: PlaybackTrackIndices) async
   /// 拖动预览图的图集地址（如 Jellyfin trickplay）；服务器没有时为 nil。
   func trickplayTileURL(itemID: String, width: Int, index: Int, mediaSourceID: String) -> URL?
+}
+
+/// 同一地址和用户背后可能有多个独立的编号空间。
+nonisolated struct PlaybackReportingIdentity: Hashable, Sendable {
+  let server: URL
+  let userID: String
+  var namespace: String? = nil
+  var destination: PlaybackServer.Destination? = nil
+}
+
+nonisolated enum AdditionalPartsCachePolicy: Sendable {
+  case independent
+  case derivedFromItem
+}
+
+nonisolated enum PlaybackFilePreparation: Sendable {
+  /// 预热作品资料和单集队列。文件及其观看进度始终现读。
+  case withContext
+  /// 预热选版所需的文件详情。指定单集可在起播后再核对目标、补齐队列。
+  case itemOnly
 }
 
 /// 离开条目时一次冻结。停止位置属于当前流，写回进度可能仍保护着另一版本的续播点。
@@ -97,6 +126,19 @@ struct PlaybackVersions: Sendable {
   let sources: [ServerMediaSource]
   let select: @MainActor @Sendable (PlaybackVersionPolicy.Preference) throws -> PlaybackSelection
 
+  static func selectionError(
+    _ reason: PlaybackUnsupported, for preference: PlaybackVersionPolicy.Preference, in sources: [ServerMediaSource]
+  ) -> PlaybackError {
+    switch preference {
+    case .manual(let id), .fallback(let id):
+      if PlaybackVersionPolicy.UniqueIDs(sources)[id] == nil {
+        return .server("所选版本已不可用，请重新选择版本")
+      }
+    case .automatic, .remembered: break
+    }
+    return .unsupported(reason)
+  }
+
   /// 重试、回切和返回第一段都只能重开先前选中的同一文件。
   @MainActor
   func reopen(_ expected: PlaybackVersion.Identity) throws -> PlaybackSelection {
@@ -117,7 +159,7 @@ struct PlaybackVersion: Sendable {
 
   let item: ServerMediaItem
   var firstFile: FirstFile
-  let sources: [ServerMediaSource]
+  var sources: [ServerMediaSource]
   let choice: PlaybackVersionPolicy.Choice
   let uniqueSourceID: String?
   var preference: PlaybackVersionPolicy.Preference
@@ -164,6 +206,7 @@ struct PlaybackVersion: Sendable {
 
 /// 连接捕获这次选择对应的原始数据，确定实际播放的文件后才构造播放载荷。
 struct PlaybackSelection: Sendable {
+  struct Changed: Error { let selection: PlaybackSelection }
   let version: PlaybackVersion
   private let makeStream: @MainActor @Sendable () async throws -> PreparedStream
 
@@ -173,6 +216,16 @@ struct PlaybackSelection: Sendable {
   }
 
   func prepareStream(reopening expected: PlaybackVersion.Identity? = nil) async throws -> PreparedStream {
+    do {
+      return try await openFile(reopening: expected)
+    } catch let change as Changed {
+      guard expected == nil, change.selection.version.item.id == version.item.id else { throw PlaybackError.notFound }
+      return try await change.selection.openFile()
+    }
+  }
+
+  /// 整部影片的首段改选须重新计算分卷和续播点。单个文件的改选只在 prepareStream 内处理。
+  func openFile(reopening expected: PlaybackVersion.Identity? = nil) async throws -> PreparedStream {
     let stream = try await makeStream()
     guard stream.item.id == version.firstFileID else { throw PlaybackError.notFound }
     if let expected, stream.version.identity != expected { throw PlaybackError.notFound }
@@ -181,14 +234,24 @@ struct PlaybackSelection: Sendable {
 }
 
 extension MediaServerConnection {
+  func saveProgress(_ stream: PreparedStream, progress: WatchProgress) async {
+    await saveProgress(stream, progress: progress, tracks: .init())
+  }
+
+  var userID: String { reportingIdentity.userID }
   var serverID: String? { nil }
+  var usesUserData: Bool { true }
+  func validateForReading() throws {}
+  func downloadSubtitle(_ track: ExternalSubtitle, limit: Int) async throws -> Data {
+    throw PlaybackError.notFound
+  }
 
   func prepareStream(for item: ServerMediaItem, version: PlaybackVersionPolicy.Preference) async throws -> PreparedStream {
     let versions = try await playbackVersions(for: item, isPlayback: true)
     return try await versions.select(version).prepareStream()
   }
 
-  func additionalParts(itemID: String) async throws -> [PlaybackPart] { [] }
+  func additionalParts(itemID: String, sourceID: String?) async throws -> [PlaybackPart] { [] }
 
   /// 不需要版本列表时的简写：起播、查找条目只读编号和展示信息。
   func items(matching expected: LibraryItemExpectation) async throws -> [ServerMediaItem] {
@@ -220,23 +283,17 @@ protocol MediaServerConnector: Sendable {
   ) async throws -> any MediaServerConnection
 }
 
-/// 支持应用内播放的服务器类型（MoviePilot 配置里的 `type`）。新增类型时 `displayNames` 和 `connector(for:)` 一起改。
+/// 可按管理员配置直连的服务器类型。
 enum MediaServerAdapters {
-  /// 类型（小写）→ 提示文字里的名称，按显示顺序。
-  nonisolated private static let displayNames: KeyValuePairs<String, String> = ["emby": "Emby"]
-
-  nonisolated static func supportsInAppPlayback(type: String) -> Bool {
-    displayNames.contains { $0.key == type.lowercased() }
+  nonisolated static func supportsDirectConnection(type: String) -> Bool {
+    type.lowercased() == "emby"
   }
 
-  /// 提示文字用：目前支持哪几种服务器，如「Emby」。
-  nonisolated static var supportedNames: String {
-    displayNames.map(\.value).joined(separator: "、")
-  }
-
-  static func connector(for type: String) -> (any MediaServerConnector)? {
+  static func connector(
+    for type: String, scope: PlaybackScope, previous: EmbyPlaybackAccount?, serverID: String?
+  ) -> (any MediaServerConnector)? {
     switch type.lowercased() {
-    case "emby": EmbyConnector()
+    case "emby": EmbyConnector(scope: scope, previous: previous, previousServerID: serverID)
     default: nil
     }
   }
@@ -334,15 +391,94 @@ nonisolated struct MediaServerError: LocalizedError, Equatable, Sendable {
   }
 }
 
-/// 一条可以尝试的播放路由：怎么读、交给播放器的内容。
+/// 路由激活后才开始监听凭据。固定头随载荷交付，凭据来源与续期策略由连接决定。
+@MainActor
+protocol PlaybackRouteCredentials: AnyObject {
+  /// 每次视频请求按目标地址匹配最新 Cookie。仅资源令牌变化参与续期和重试。
+  var requestCookieVault: ResourceCookieVault? { get }
+  var headers: [String: String] { get }
+  var onChange: (@MainActor ([String: String]) -> Void)? { get set }
+  var isActive: Bool { get }
+  /// 撤销旧头时仍需立即通知引擎，固定请求头的管线等新凭据就绪后再重建。
+  var isReady: Bool { get }
+  var needsRenewal: Bool { get }
+  func beforeResume() async
+  func refused(_ status: Int)
+  func stop()
+}
+
+extension PlaybackRouteCredentials {
+  var requestCookieVault: ResourceCookieVault? { nil }
+}
+
 struct PlaybackRoute: Sendable {
-  enum Kind: Sendable {
-    /// Emby 直连原文件。
-    case embyDirect
+  typealias CredentialFactory = @MainActor @Sendable () -> (any PlaybackRouteCredentials)?
+
+  var payload: PlaybackPayload
+  var makeCredentials: CredentialFactory?
+
+  /// 引擎更新请求头时替换整个集合，每次都从路由原始头重新合并。
+  func headers(adding credentials: [String: String]) -> [String: String] {
+    let names = Set(credentials.keys.map { $0.lowercased() })
+    return payload.headers.filter { !names.contains($0.key.lowercased()) }.merging(credentials) { _, new in new }
+  }
+}
+
+/// 独立会话上报播放时钟，带写入的事件只能取已经确认的完整进度。
+enum PlaybackReportPosition: Sendable {
+  case clock(Double)
+  case progress(WatchProgress)
+
+  var seconds: Double {
+    switch self {
+    case .clock(let seconds): seconds
+    case .progress(let progress): progress.positionSeconds
+    }
+  }
+}
+
+/// 独立上报允许先于正片出画，写观看记录的上报必须携带获准的进度。
+enum PlaybackReporting: Sendable {
+  case independent(sessionID: String?, capabilities: StreamCapabilities)
+  case withProgress(any PlaybackProgressReporting)
+
+  var sessionID: String? {
+    switch self {
+    case .independent(let id, _): id
+    case .withProgress(let reports): reports.sessionID
+    }
   }
 
-  let kind: Kind
-  let payload: PlaybackPayload
+  var capabilities: StreamCapabilities {
+    switch self {
+    case .independent(_, let capabilities): capabilities
+    case .withProgress: .all
+    }
+  }
+
+  var reportsWithoutProgress: Bool {
+    if case .independent(_, let capabilities) = self { return capabilities.contains(.reportsSession) }
+    return false
+  }
+
+  /// 只允许同一段连续授权期内的事件出队。独立上报仍由原连接控制。
+  @MainActor func sendCheck() -> @MainActor () -> Bool {
+    guard case .withProgress(let reports) = self else { return { true } }
+    let authorization = reports.writeAuthorization
+    return { authorization != nil && reports.writeAuthorization == authorization }
+  }
+}
+
+/// 由连接为实际文件创建。换路由共享，换文件或重试重新建立。
+@MainActor
+protocol PlaybackProgressReporting: Sendable {
+  nonisolated var sessionID: String { get }
+  var writeAuthorization: UUID? { get }
+  /// 恢复播放的通知先于上报入队，后续进度可能合并掉 Unpause。
+  func playbackResumed()
+  /// 仅发布明确的进度限制，临时等待账号或版本核实不代表本次停写。
+  var progressNotices: AnyPublisher<String?, Never> { get }
+  func send(_ event: PlaybackReportEvent, progress: WatchProgress, isPaused: Bool, tracks: PlaybackTrackIndices) async
 }
 
 /// 选定版本、可以交给播放器的流。
@@ -353,14 +489,22 @@ struct PreparedStream: Sendable {
   var sources: [ServerMediaSource] { version.sources }
   var isExtra: Bool { version.isExtra }
 
-  /// 服务器分配的播放会话标识（Emby 的 `PlaySessionId`），上报时带上。
-  let playSessionID: String?
+  let reporting: PlaybackReporting
+  var playSessionID: String? { reporting.sessionID }
+  var capabilities: StreamCapabilities { reporting.capabilities }
   /// 首选路由。
   let primary: PlaybackRoute
-  /// 首选路由不可用时可以再试的路由；现在恒为空。
+  /// 同一个文件、同一次会话的备用路由。
   let fallbacks: [PlaybackRoute]
-  /// 这条流的写入能力，见 `StreamCapabilities`。Emby 直连全开。
-  let capabilities: StreamCapabilities
+  /// 取流时已经确定的限制。播放途中才发生的变化由同一条流的上报会话发布。
+  var progressNotice: String?
+
+  @MainActor var progressNotices: AnyPublisher<String?, Never> {
+    switch reporting {
+    case .independent: Just(progressNotice).eraseToAnyPublisher()
+    case .withProgress(let reports): reports.progressNotices
+    }
+  }
 
   var allRoutes: [PlaybackRoute] { [primary] + fallbacks }
 }
@@ -377,13 +521,13 @@ enum PlaybackReportEvent: Equatable, Sendable {
   case progress(Progress)
   case stopped
 
-  enum Progress: Equatable, Sendable {
+  enum Progress: String, Equatable, Sendable {
     /// 周期进度
-    case timeUpdate
-    case pause
-    case unpause
-    case audioTrackChange
-    case subtitleTrackChange
+    case timeUpdate = "TimeUpdate"
+    case pause = "Pause"
+    case unpause = "Unpause"
+    case audioTrackChange = "AudioTrackChange"
+    case subtitleTrackChange = "SubtitleTrackChange"
   }
 }
 

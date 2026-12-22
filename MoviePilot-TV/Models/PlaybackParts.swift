@@ -3,13 +3,15 @@ import Foundation
 /// 单段由条目的 partCount 判断。多段列表只对所选版本有效，失败后本次起播不重复等待。
 nonisolated enum PlaybackPartList: Equatable, Sendable {
   case unresolved
+  /// 季集摘要记录了首段看完，但未能核实这集是否还有后续段。
+  case unverified
   /// 多版本缺少所选版本的条目编号时为 nil，也不能借用主条目的列表。
   case unavailable(versionItemID: String?)
   case loaded([PlaybackPart])
 
   var versionItemID: String? {
     switch self {
-    case .unresolved: nil
+    case .unresolved, .unverified: nil
     case .unavailable(let id): id
     case .loaded(let parts): parts.first?.id
     }
@@ -30,30 +32,39 @@ nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
       self.seconds = seconds
     }
 
-    func seconds(for id: String?) -> Double? { id == sourceID ? seconds : nil }
+    func matching(_ id: String?) -> Self? { id == sourceID ? self : nil }
   }
 
   private let listedSeconds: Double?
-  private struct SourceDuration: Equatable, Sendable {
-    let id: String?
-    let seconds: Double?
+  private let mediaSourceID: String?
+  /// 列表片长始终保留给下次取流。预览独立文件时，菜单版本还不能确定实际片源。
+  enum Source: Equatable, Sendable {
+    case preview(duration: Double?)
+    case selected(id: String?, duration: Double?)
   }
-  private var sourceDuration: SourceDuration?
+  private var source: Source
   private var measurement: Measurement?
   private var recordedCompletion: Bool?
-  var sourceID: String? { sourceDuration?.id }
-  var measuredSeconds: Double? { measurement?.seconds(for: sourceID) }
+  var selectedSourceID: String? {
+    guard case .selected(let id, _) = source else { return nil }
+    return id
+  }
+  var selectedMeasurement: Measurement? { measurement?.matching(selectedSourceID) }
   var runtimeSeconds: Double? {
-    guard let sourceDuration else { return listedSeconds }
-    return measuredSeconds ?? sourceDuration.seconds
+    switch source {
+    case .preview(let duration): duration
+    case .selected(_, let duration): selectedMeasurement?.seconds ?? duration
+    }
   }
   var position: Double
   var played: Bool
   var lastPlayedAt: Date?
 
   init(_ item: ServerMediaItem, id: String? = nil) {
+    mediaSourceID = item.partMediaSourceID
     self.id = id ?? item.id
     listedSeconds = item.runtimeSeconds
+    source = .preview(duration: item.runtimeSeconds)
     position = item.resumePositionSeconds
     played = item.played
     lastPlayedAt = item.lastPlayedAt
@@ -65,8 +76,8 @@ nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
 
   /// 重看时服务器会保留 Played，仍可从这次的有效位置继续。
   var completed: Bool {
-    // 后续段取流前只知道列表片长。先按已确认的观看结果选段，取得片源后再核对段内落点。
-    if sourceDuration == nil, let recordedCompletion { return recordedCompletion }
+    // 预览只按已确认的观看结果选段，取得片源后再核对段内落点。
+    if case .preview = source, let recordedCompletion { return recordedCompletion }
     return (played && resumePosition == nil)
       || PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: runtimeSeconds)
   }
@@ -80,16 +91,18 @@ nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
   }
 
   /// 分段菜单展示最近一次实测值。重新打开该段时，只有相同片源可以继续使用这个值。
-  mutating func select(sourceID: String?, duration: Double?, measured: Double? = nil) {
-    sourceDuration = SourceDuration(id: sourceID, seconds: duration)
-    if let measured { measurement = Measurement(measured, sourceID: sourceID) }
+  mutating func select(_ source: Source, measurement: Measurement? = nil) {
+    self.source = source
+    if let measurement { self.measurement = measurement }
   }
 
   /// AdditionalParts 返回的 Video 可以单独取流，但不作为电影或单集参与匹配。
   var streamItem: ServerMediaItem {
-    ServerMediaItem(
+    var file = ServerMediaItem(
       id: id, kind: .other, runtimeSeconds: listedSeconds, resumePositionSeconds: position,
       played: played, lastPlayedAt: lastPlayedAt)
+    file.partMediaSourceID = mediaSourceID
+    return file
   }
 }
 
@@ -158,7 +171,7 @@ nonisolated struct PlaybackWatchState: Equatable, Sendable {
       let first = item.independentFirstPart ?? PlaybackPart(item)
       let position = first.position
       lastPlayedAt = first.lastPlayedAt
-      if item.hasMultipleParts {
+      if item.hasMultipleParts || item.partList == .unverified {
         // 有首段观看记录即可继续播放。其余段未知，不能显示整部百分比或跳到下一集。
         completed = false
         resumes = first.played || position > 0

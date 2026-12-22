@@ -500,7 +500,7 @@ nonisolated struct TMDBRouteOrigin: Equatable, Hashable {
 }
 
 /// 首页「最近添加」卡片带来的「跳转媒体库」快照（只在本机导航时携带，不编码、不参与身份比较）。
-/// 播放线索单独放在 `MediaInfo.libraryItemHint`，这里只用于跳转；Plex 的 `raw_id` 只作为这里的条目编号。
+/// 播放线索单独放在 `MediaInfo.libraryItemHint`，这里只用于跳转。
 nonisolated struct LibraryJumpSnapshot: Hashable, Sendable {
   /// 卡片所在服务器名（MoviePilot 配置里的名字）。
   var server: String
@@ -518,7 +518,11 @@ nonisolated struct LibraryJumpSnapshot: Hashable, Sendable {
   /// 这份快照是否就是入库查询给出的那条条目（服务器和编号都对得上）。
   func matches(_ ref: MediaServerItemRef) -> Bool {
     guard let server = ref.server else { return false }
-    return server == self.server && ref.itemID == itemID
+    guard server == self.server else { return false }
+    if serverType == .plex, let key = MediaServerType.plexRatingKey(itemID) {
+      return MediaServerType.plexRatingKey(ref.itemID) == key
+    }
+    return ref.itemID == itemID
   }
 }
 
@@ -613,8 +617,7 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
   /// 关联的原始订阅分享对象（如果适用）
   let subscribeShare: SubscribeShare?
   /// 从首页「最近添加」打开时，那张卡在媒体服务器上的条目（只在本机导航时带着，不编码、不参与身份比较）。
-  /// 只有原流程认可的 `item_id` 才带；MoviePilot 还没同步到这个条目时（入库查询查不到），详情页用它播放，
-  /// 起播前照常按编号核对。Plex 的 `raw_id` 不进入这里，只放在 `libraryJumpSnapshot`。
+  /// 只携带可核对的服务器条目编号。入库查询暂时查不到时，详情页用它播放，起播前照常核对。
   var libraryItemHint: MediaServerItemRef? = nil
   /// 上面这张卡片带来的「跳转媒体库」快照（只在本机导航时带着，不编码、不参与身份比较）。
   var libraryJumpSnapshot: LibraryJumpSnapshot? = nil
@@ -1569,7 +1572,7 @@ nonisolated struct MediaServerConfigList: Decodable, Sendable {
 }
 
 /// 媒体服务器类型（采用结构体模拟枚举，以保证向后兼容性）
-struct MediaServerType: RawRepresentable, Codable, Hashable, Equatable {
+nonisolated struct MediaServerType: RawRepresentable, Codable, Hashable, Equatable, Sendable {
   let rawValue: String
   init(rawValue: String) { self.rawValue = rawValue }
 
@@ -1579,6 +1582,20 @@ struct MediaServerType: RawRepresentable, Codable, Hashable, Equatable {
   static let trimemedia = MediaServerType(rawValue: "trimemedia")
   static let ugreen = MediaServerType(rawValue: "ugreen")
   static let zspace = MediaServerType(rawValue: "zspace")
+
+  /// 入库记录和浏览接口可能用两种形式表示同一条目。其他服务器的原生编号不转换。
+  func playbackItemID(_ id: String) -> String {
+    self == .plex ? Self.plexRatingKey(id) ?? id : id
+  }
+
+  /// 播放请求和进度接口共用数字 ratingKey，深链仍可使用完整 metadataKey。
+  static func plexRatingKey(_ value: String?) -> String? {
+    guard let value = value?.nilIfBlank else { return nil }
+    let prefix = "/library/metadata/"
+    let key = value.hasPrefix(prefix) ? String(value.dropFirst(prefix.count)) : value
+    guard !key.isEmpty, key.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+    return key
+  }
 }
 
 /// 媒体服务器最近播放/新增项
@@ -1587,7 +1604,35 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
     let image: URL?
   }
 
-  /// 真实接口返回的原始 ID（保留，以便未来跳转或 API 请求使用）
+  /// 最近添加可区分整剧、季和单集。继续观看没有 item_type 时，电视剧按单集处理。
+  let item_type: String?
+
+  enum PlaybackKind { case movie, series, season, episode, unspecifiedTV }
+
+  var playbackKind: PlaybackKind? {
+    switch (type, item_type?.nilIfBlank?.lowercased()) {
+    case ("电影", nil), ("电影", "movie"): .movie
+    case ("电视剧", "series"), ("电视剧", "show"): .series
+    case ("电视剧", "season"): .season
+    case ("电视剧", "episode"): .episode
+    case ("电视剧", nil): .unspecifiedTV
+    default: nil
+    }
+  }
+
+  /// 接口给的服务器条目编号。SwiftUI 的 id 含类型前缀和编码，不可用于媒体服务器请求。
+  var playbackItemID: String? { playbackItemID(for: serverType) }
+
+  func playbackItemID(for serverType: MediaServerType?) -> String? {
+    let explicit = item_id?.value.nilIfBlank
+    switch serverType {
+    case .plex: return MediaServerType.plexRatingKey(explicit) ?? MediaServerType.plexRatingKey(raw_id?.value)
+    case .jellyfin, .zspace: return explicit ?? raw_id?.value.nilIfBlank
+    default: return explicit
+    }
+  }
+
+  /// 真实接口返回的原始 ID
   let raw_id: FlexibleString?
   /// 媒体服务器项目 ID
   let item_id: FlexibleString?
@@ -1609,6 +1654,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
   let use_cookies: FlexibleBool?
   /// 媒体服务器类型
   let server_type: MediaServerType?
+  var serverType: MediaServerType? { server_type.map { MediaServerType(rawValue: $0.rawValue.lowercased()) } }
   /// 已播放百分比（0…100），只有「继续观看」接口给；「最近添加」没有这个键。
   let percent: Double?
 
@@ -1623,7 +1669,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
 
   enum CodingKeys: String, CodingKey {
     case raw_id = "id"
-    case item_id, server_id, title, subtitle, type, image, link, use_cookies, server_type, percent
+    case item_id, item_type, server_id, title, subtitle, type, image, link, use_cookies, server_type, percent
   }
 
   private static func stableID(
@@ -1657,6 +1703,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     raw_id = try container.decodeIfPresent(FlexibleString.self, forKey: .raw_id)
     item_id = try container.decodeIfPresent(FlexibleString.self, forKey: .item_id)
+    item_type = try? container.decodeIfPresent(String.self, forKey: .item_type)
     server_id = try container.decodeIfPresent(FlexibleString.self, forKey: .server_id)
     // 后端允许最近媒体没有标题；单项缺值不应让整个服务器列表解码失败。
     title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
@@ -1719,6 +1766,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
   ) {
     self.raw_id = FlexibleString(id)
     self.item_id = nil
+    self.item_type = nil
     self.server_id = nil
     self.id = Self.stableID(
       rawID: id, itemID: nil, serverID: nil, link: link, serverType: server_type)

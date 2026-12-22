@@ -19,9 +19,36 @@ nonisolated enum MediaServerAppLinkResult: Equatable {
   }
 }
 
+/// 先按配置名和类型判断是否唯一。即使绑定内容损坏，这条记录也参与重名判断。
+nonisolated struct MediaServerBindingEntry: Decodable, Sendable {
+  let server: String
+  let serverType: String
+  let binding: EmbyAccountBinding
+
+  /// 只认 MP 的绑定失效回包，普通权限和反代拒绝也可能是 403。
+  static func isInvalidation(_ error: Error) -> Bool {
+    guard case .confirmedForbidden(statusCode: 403, let message)? = error as? APIError else { return false }
+    return message?.trimmingCharacters(in: .whitespacesAndNewlines) == "媒体服务器账号绑定已失效，请重新绑定"
+  }
+
+  private enum CodingKeys: String, CodingKey { case server, server_type }
+
+  init(from decoder: Decoder) throws {
+    let fields = try decoder.container(keyedBy: CodingKeys.self)
+    server = try fields.decode(String.self, forKey: .server)
+    serverType = try fields.decode(String.self, forKey: .server_type).lowercased()
+    binding = (try? EmbyAccountBinding(from: decoder)) ?? .unreadable
+  }
+}
+
 /// 媒体服务器相关的 MoviePilot 接口：服务器配置、最新入库、继续观看、入库查询和跳转播放地址。
 /// 接口方法只描述业务操作和认证方式；凭据选择、跳转、重登和重发由请求通道统一处理。
 extension APIService {
+  var playbackAvailability: InAppPlaybackAvailability {
+    InAppPlaybackAvailability(
+      canRequestSuperUserEndpoints: canRequestSuperUserEndpoints, backendVersion: backendVersion)
+  }
+
   /// 获取媒体服务器配置
   /// - 对应前端: MoviePilot-Frontend/src/views/setting/AccountSettingSystem.vue, src/views/dashboard/MediaServerLatest.vue 等
   /// - 应用场景: 获取已配置的媒体服务器（Emby/Jellyfin/Plex）列表。该接口是首页仪表盘展示“最新入库”、“正在播放”及“媒体库统计”的基础数据源。
@@ -35,12 +62,38 @@ extension APIService {
   /// 会话内缓存的媒体服务器配置，供首页、详情页判断能否应用内播放，以及播放时连接 Emby。
   /// 配置里有密钥，只保存在内存。`forceRefresh` 重新读取并写回缓存（首页加载、播放失败后核对配置）。
   func fetchCachedMediaServers(forceRefresh: Bool = false) async throws -> [MediaServerConf] {
-    try await sessionCachedValue(
+    guard canRequestSuperUserEndpoints else { throw CancellationError() }
+    return try await sessionCachedValue(
       sessionScope.mediaServerConfigCache, key: "MediaServers", forceRefresh: forceRefresh
     ) { [weak self] in
       guard let self else { throw CancellationError() }
       return try await self.fetchMediaServers()
     }
+  }
+
+  /// /clients 只列启用的服务器。即使回包多给了配置字段，也不把它带入非管理员的目录。
+  func fetchMediaServerClients(forceRefresh: Bool = false) async throws -> [MediaServerConf] {
+    try await sessionCachedValue(
+      sessionScope.mediaServerConfigCache, key: "clients", forceRefresh: forceRefresh
+    ) { [weak self] in
+      guard let self else { throw CancellationError() }
+      let data = try await self.bearerRequest {
+        guard self.playbackAvailability.canReadMediaRows else { throw CancellationError() }
+        return "/mediaserver/clients"
+      }
+      let entries = try await self.decodeOrUnwrap([LossyDecodable<MediaServerConf>].self, from: data)
+      return try LossyDecodable.validValues(entries).map { client in
+        MediaServerConf(name: client.name, type: client.type, enabled: client.enabled ?? FlexibleBool(true))
+      }
+    }
+  }
+
+  /// 保留所有同服记录。连接确认服务器身份后才能判断重名时有没有可沿用的个人绑定。
+  func fetchMediaServerBindings() async throws -> [MediaServerBindingEntry] {
+    let data = try await bearerRequest(
+      endpoint: "/mediaserver/account-bindings", timeoutInterval: MediaServerHTTP.quickTimeout)
+    let entries = try await decodeOrUnwrap([LossyDecodable<MediaServerBindingEntry>].self, from: data)
+    return try LossyDecodable.validValues(entries)
   }
 
   /// 获取媒体服务器最新入库
@@ -67,7 +120,7 @@ extension APIService {
   /// 查询媒体是否已入库，返回媒体服务器中的条目（MoviePilot 媒体库同步表），未入库为 nil。
   /// - 对应前端: MoviePilot-Frontend/src/components/cards/MediaCard.vue (handleCheckExists)、
   ///   MoviePilot-Frontend/src/views/discover/MediaDetailView.vue（`existsItemId`，用于“播放”按钮）
-  /// - 应用场景: 电影详情页订阅按钮展示入库状态；管理员的应用内播放入口
+  /// - 应用场景: 电影详情页订阅按钮展示入库状态；应用内播放入口和管理员的媒体库跳转
   /// - 备注: v3.0.1 起该接口的 `success` 恒为 `true`，命中与否只体现在 `data.item`
   ///   （Web 读 `result.item?.id`）；v2 才把命中结果放在 `success` 上。两者都以 `data.item.id` 为准。
   ///   v3.2.6 起 `data.item.server` 是条目所属服务器的配置名称，与 ID 取自同一条记录；更早的版本或旧缓存没有这个键，

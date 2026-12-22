@@ -319,13 +319,35 @@ final class HomeViewModelMediaServerLinkTests: XCTestCase {
     XCTAssertEqual(MediaLibraryAppLink.serverType(named: "Plex", in: servers), .plex)
   }
 
+  private func makeHome(admin: Bool = true) -> HomeViewModel {
+    let api = APIService.isolatedTestingInstance()
+    api.currentUserForTesting = Token(
+      access_token: "token", token_type: "bearer", super_user: FlexibleBool(admin),
+      permissions: nil, user_id: 1, user_name: "home", avatar: nil)
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.2")
+    return HomeViewModel(apiService: api)
+  }
+
+  func testNonAdminCannotOpenOrForwardAnEmbyLink() throws {
+    let home = makeHome(admin: false)
+    let item = try decodePlayItem(#"{"item_id":"42","server_id":"srv","server_type":"emby","title":"电影","type":"电影"}"#)
+    XCTAssertFalse(home.canOpenMediaLibrary(item))
+    XCTAssertFalse(home.opensMediaServerApp(item, server: "mp"))
+    XCTAssertEqual(home.continueWatchingAction(for: item, server: "mp"), .detail)
+    XCTAssertNil(home.libraryJumpSnapshot(for: item, server: "mp", confirmedByNavigation: true))
+    home.openMediaItem(item, using: OpenURLAction { _ in
+      XCTFail("不应打开媒体服务器 App")
+      return .discarded
+    }) { _ in XCTFail("失效菜单不应再触发跳转") }
+  }
+
   private func openMediaItemURL(_ item: MediaServerPlayItem) -> URL? {
     var openedURL: URL?
     let action = OpenURLAction { url in
       openedURL = url
       return .handled
     }
-    HomeViewModel(apiService: APIService.isolatedTestingInstance()).openMediaItem(item, using: action) { _ in }
+    makeHome().openMediaItem(item, using: action) { _ in }
     return openedURL
   }
 
@@ -336,7 +358,7 @@ final class HomeViewModelMediaServerLinkTests: XCTestCase {
     var failureMessage: String?
     let completion = expectation(description: "openMediaItem 失败出口")
     let action = OpenURLAction { _ in handlerResult }
-    HomeViewModel(apiService: APIService.isolatedTestingInstance()).openMediaItem(item, using: action) { message in
+    makeHome().openMediaItem(item, using: action) { message in
       failureMessage = message
       completion.fulfill()
     }

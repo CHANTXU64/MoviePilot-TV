@@ -1,6 +1,27 @@
 import Observation
 import SwiftUI
 
+/// 系统可能先撤下 Alert 再执行按钮。两处共享这次选择，退场完成时未明确继续就按取消处理。
+@MainActor
+final class PlaybackBindingPrompt {
+  let id: UUID
+  let message: String
+  private var continuePlaying = false
+
+  init(_ confirmation: PlaybackCoordinator.BindingConfirmation) {
+    id = confirmation.id
+    message = confirmation.message
+  }
+
+  nonisolated deinit {}
+
+  func confirm() { continuePlaying = true }
+
+  func finish(on coordinator: PlaybackCoordinator) {
+    coordinator.respondToBindingWarning(id, continuePlaying: continuePlaying)
+  }
+}
+
 /// 挂在主界面上的播放呈现：起播前的黑屏、全屏播放器和失败提示。有续播点时直接接着播，不询问。
 struct PlaybackPresentationModifier: ViewModifier {
   @ObservedObject var coordinator: PlaybackCoordinator
@@ -30,7 +51,27 @@ struct PlaybackPresentationModifier: ViewModifier {
   @State private var isHandingOffFocus = false
   /// 等播放器完全收起后再弹的「全部版本失败」提示。
   @State private var pendingLibraryFailure: LibraryFailureAlert?
-  @State private var libraryFailureAlert: LibraryFailureAlert?
+  @State private var alert: PlaybackAlert?
+  @State private var dismissedBinding: PlaybackBindingPrompt?
+
+  private enum PlaybackAlert {
+    case binding(PlaybackBindingPrompt)
+    case failure(LibraryFailureAlert)
+
+    var title: String {
+      switch self {
+      case .binding: "Emby 账号绑定已失效"
+      case .failure: "无法播放"
+      }
+    }
+
+    var message: String {
+      switch self {
+      case .binding(let confirmation): confirmation.message
+      case .failure(let failure): failure.message
+      }
+    }
+  }
   /// 本次播放是否真的盖上了播放器。`hasShownPlayer` 在退出时就被清掉，不能拿它判断
   /// 「有没有播放器要收起」：用错的后果是播放器收起动画还没走完就设置 alert，被系统丢掉。
   @State private var wasPlayerPresented = false
@@ -131,26 +172,52 @@ struct PlaybackPresentationModifier: ViewModifier {
         }
         coordinator.failure = nil
       }
-      .alert(
-        "无法播放",
-        isPresented: Binding(
-          get: { libraryFailureAlert != nil },
-          set: { if !$0 { libraryFailureAlert = nil } }
-        ),
-        presenting: libraryFailureAlert
-      ) { failure in
-        Button {
-          openURL(failure.url) { accepted in
-            if !accepted {
-              notificationManager.show(message: MediaLibraryAppLink.openFailureMessage, type: .error)
-            }
-          }
-        } label: {
-          Label("跳转媒体库", systemImage: AppSymbol.openInLibrary)
+      .onChange(of: coordinator.bindingConfirmation?.id, initial: true) {
+        dismissedBinding = nil
+        if let confirmation = coordinator.bindingConfirmation {
+          alert = .binding(PlaybackBindingPrompt(confirmation))
+        } else if case .binding = alert {
+          alert = nil
         }
-        Button("关闭", role: .cancel) {}
-      } message: { failure in
-        Text(failure.message)
+      }
+      .alert(
+        alert?.title ?? "",
+        isPresented: Binding(
+          get: { alert != nil },
+          set: { isPresented in
+            guard !isPresented else { return }
+            if case .binding(let prompt) = alert { dismissedBinding = prompt }
+            alert = nil
+          }
+        ),
+        presenting: alert
+      ) { presented in
+        switch presented {
+        case .binding(let prompt):
+          Button("继续播放") { prompt.confirm() }
+          Button("取消", role: .cancel) {}
+        case .failure(let failure):
+          Button {
+            openURL(failure.url) { accepted in
+              if !accepted {
+                notificationManager.show(message: MediaLibraryAppLink.openFailureMessage, type: .error)
+              }
+            }
+          } label: {
+            Label("跳转媒体库", systemImage: AppSymbol.openInLibrary)
+          }
+          Button("关闭", role: .cancel) {}
+        }
+      } message: { presented in
+        Text(presented.message)
+      }
+      .background {
+        // 等系统弹窗和转场都结束，再交回页面焦点或盖播放器。
+        PresentationReadyAction(isEnabled: dismissedBinding != nil) {
+          guard let prompt = dismissedBinding else { return }
+          dismissedBinding = nil
+          prompt.finish(on: coordinator)
+        }
       }
       .onChange(of: coordinator.notice) { _, notice in
         guard let notice else { return }
@@ -233,20 +300,24 @@ struct PlaybackPresentationModifier: ViewModifier {
   private func presentPendingLibraryFailure() {
     // 已经有 alert 在显示时先留着，等它关掉再弹，不能丢。调用处只在这两种时机调用：
     // 本次播放没盖过播放器（直接弹）和播放器收起完成（`onDismiss`）。
-    guard let failure = pendingLibraryFailure, libraryFailureAlert == nil else { return }
+    guard let failure = pendingLibraryFailure, alert == nil else { return }
     pendingLibraryFailure = nil
-    libraryFailureAlert = failure
+    alert = .failure(failure)
   }
 
   /// 准备期间底下的页面已禁用，焦点落在黑屏上，返回键由这里接住、取消准备。播放器出现后黑屏只是垫在下面，
   /// 不再可聚焦，退出播放时焦点直接回到页面。
-  private func loadingScreen(isPreparing: Bool) -> some View {
-    PlaybackLoadingScreen(showsIndicator: !hasShownPlayer)
-      .focusable(isPreparing)
-      .focusEffectDisabled()
-      .focused($isLoadingScreenFocused)
-      .onAppear { isLoadingScreenFocused = isPreparing }
-      .onExitCommand { coordinator.cancelResolving() }
+  @ViewBuilder private func loadingScreen(isPreparing: Bool) -> some View {
+    if isPreparing {
+      PlaybackLoadingScreen(showsIndicator: true)
+        .focusable()
+        .focusEffectDisabled()
+        .focused($isLoadingScreenFocused)
+        .onAppear { isLoadingScreenFocused = true }
+        .onExitCommand { coordinator.cancelResolving() }
+    } else {
+      PlaybackLoadingScreen(showsIndicator: !hasShownPlayer && coordinator.bindingConfirmation == nil)
+    }
   }
 }
 

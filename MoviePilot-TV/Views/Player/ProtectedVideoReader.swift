@@ -1,0 +1,373 @@
+import AetherEngine
+import Foundation
+
+/// 带请求头的文件只给引擎字节，避免无后缀播放列表被自动转交给会向其他主机重放请求头的原生 HLS。
+/// 解封装、预览和换轨各有读指针，共用本次载入的请求头。同步读取只发生在引擎的解封装线程。
+nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionDataDelegate, @unchecked Sendable {
+  typealias Renewal = @Sendable ([String: String]) -> Void
+
+  private final class Source {
+    let url: URL
+    let condition = NSCondition()
+    let readers = NSHashTable<ProtectedVideoReader>.weakObjects()
+    let refused: Renewal?
+    var headers: [String: String]?
+    var cookieVault: ResourceCookieVault?
+    var isReady = true
+    // 同一份凭据只发起一次续期。主播放和辅助读指针等同一轮结果，各自处理失败。
+    var renewalDeadline: Date?
+
+    init(url: URL, headers: [String: String], cookieVault: ResourceCookieVault?, refused: Renewal?) {
+      self.url = url
+      self.headers = headers
+      self.cookieVault = cookieVault
+      self.refused = refused
+    }
+  }
+
+  private enum State {
+    case idle
+    case reading(URLSessionDataTask)
+    case renewing(sent: [String: String], until: Date)
+    case reconnecting(after: Date)
+    case cancelled
+  }
+
+  /// 已经收到数据的读指针才原位恢复。退避和等待重连响应共用预算，保留最后一次请求的时间。
+  private struct Recovery {
+    static let delays: [TimeInterval] = [0, 0.5, 1, 2, 2.5, 3]
+    static let budget: TimeInterval = 10
+    var attempts = 0
+    var deadline: Date?
+
+    mutating func next(retryAfter: Date?) -> Date? {
+      guard attempts < Self.delays.count else { return nil }
+      let now = Date()
+      let date = max(now.addingTimeInterval(Self.delays[attempts]), retryAfter ?? now)
+      guard date < (deadline ?? now.addingTimeInterval(Self.budget)) else { return nil }
+      attempts += 1
+      return date
+    }
+  }
+
+  private let source: Source
+  private var condition: NSCondition { source.condition }
+  let discImageProbeEnabled: Bool
+  private var closed = false
+  private var state = State.idle
+  private var task: URLSessionDataTask? {
+    if case .reading(let task) = state { return task }
+    return nil
+  }
+  // 续期只比较本次使用的认证快照。跳出原站后整条跳转链都不能重新取得凭据，也不能触发原站续期。
+  private var sentHeaders: [String: String]?
+  private var retriedAuthorization = false
+  private var receivedData = false
+  private var recovery = Recovery()
+  private var requestStart: Int64 = 0
+  private var redirects = 0
+  private var position: Int64 = 0
+  private var length: Int64?
+  private var responseEnd: Int64?
+  private var seekable = true
+  private var buffer = Data()
+  private var suspended = false
+  private var error: PlaybackFailure?
+  var failure: PlaybackFailure? { condition.withLock { error } }
+
+  init(url: URL, headers: [String: String], cookieVault: ResourceCookieVault? = nil, probeDisc: Bool, refused: Renewal? = nil) {
+    source = Source(url: url, headers: headers, cookieVault: cookieVault, refused: refused)
+    discImageProbeEnabled = probeDisc
+    super.init()
+    source.readers.add(self)
+  }
+
+  private init(copying reader: ProtectedVideoReader) {
+    source = reader.source
+    discImageProbeEnabled = reader.discImageProbeEnabled
+    length = reader.length
+    super.init()
+    source.readers.add(self)
+  }
+
+  func makeIndependentReader() -> IOReader? {
+    condition.withLock {
+      guard source.headers != nil, seekable else { return nil }
+      return ProtectedVideoReader(copying: self)
+    }
+  }
+
+  func update(headers: [String: String], isReady: Bool = true, cookieVault: ResourceCookieVault? = nil) {
+    condition.withLock {
+      guard source.headers != nil else { return }
+      if source.headers != headers { source.renewalDeadline = nil }
+      source.headers = headers
+      source.cookieVault = cookieVault
+      source.isReady = isReady && !headers.isEmpty
+      condition.broadcast()
+    }
+  }
+
+  func retire() {
+    condition.withLock {
+      source.headers = nil
+      source.cookieVault = nil
+      for reader in source.readers.allObjects { reader.stop() }
+    }
+  }
+
+  func close() { condition.withLock { closed = true; stop() } }
+  func cancel() { condition.withLock { stop() } }
+
+  private func stop() {
+    task?.cancel()
+    state = .cancelled
+    sentHeaders = nil
+    retriedAuthorization = false
+    recovery = Recovery()
+    buffer = Data()
+    suspended = false
+    responseEnd = nil
+    condition.broadcast()
+  }
+
+  private func request(to url: URL) -> URLRequest? {
+    guard let headers = source.headers else { return nil }
+    var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+    request.httpShouldHandleCookies = false
+    if sentHeaders != nil, MediaServerBaseURL.Origin(url) == MediaServerBaseURL.Origin(source.url) {
+      sentHeaders = headers
+      request.allHTTPHeaderFields = headers
+      if let vault = source.cookieVault {
+        request.setValue(vault.cookieHeader(for: url), forHTTPHeaderField: "Cookie")
+      }
+    } else {
+      sentHeaders = nil
+    }
+    request.setValue("bytes=\(position)-", forHTTPHeaderField: "Range")
+    request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+    return request
+  }
+
+  private func reconnect(retryAfter: Date? = nil) -> Bool {
+    guard receivedData, seekable, position + Int64(buffer.count) != length,
+      let after = recovery.next(retryAfter: retryAfter) else { return false }
+    state = .reconnecting(after: after)
+    condition.broadcast()
+    return true
+  }
+
+  /// 首次探测和后续读取都在这里等待。只有新的调用可以复用取消后的指针，正在等待的调用立即退出。
+  private func waitForInput(probing: Bool) -> Bool {
+    if case .cancelled = state { state = .idle }
+    while !closed, error == nil, let headers = source.headers {
+      if probing ? length != nil || !seekable : !buffer.isEmpty || position == length { return true }
+      switch state {
+      case .cancelled:
+        return false
+      case .reading:
+        if let deadline = recovery.deadline, position == requestStart {
+          // 仅限制重连到首批数据的时间，不能缩短恢复后整条流的正常读取超时。
+          if deadline <= Date() { fail(.sourceOpenFailed, domain: NSURLErrorDomain, code: NSURLErrorTimedOut) }
+          else { condition.wait(until: deadline) }
+        } else {
+          condition.wait()
+        }
+      case .renewing(let sent, let deadline):
+        if source.isReady, sent != headers {
+          state = .idle
+        } else if deadline <= Date() {
+          fail(.sourceRefused, code: 401)
+        } else {
+          condition.wait(until: deadline)
+        }
+      case .reconnecting(let date):
+        // 先耗尽缓冲再开始计时，暂停播放期间无需建立新连接。
+        if recovery.deadline == nil { recovery.deadline = Date().addingTimeInterval(Recovery.budget) }
+        if date > Date() { condition.wait(until: date) }
+        else { state = .idle }
+      case .idle:
+        // 先交付已收到的字节。新请求从下一个未读字节开始，包括服务端主动缩短 Range 的情形。
+        requestStart = position
+        responseEnd = nil
+        sentHeaders = headers
+        redirects = 0
+        guard let request = request(to: source.url) else { return false }
+        let next = MediaServerHTTP.sharedSession.dataTask(with: request)
+        state = .reading(next)
+        next.delegate = self
+        next.resume()
+      }
+    }
+    return false
+  }
+
+  func read(_ pointer: UnsafeMutablePointer<UInt8>?, size: Int32) -> Int32 {
+    guard let pointer, size > 0 else { return -1 }
+    condition.lock()
+    defer { condition.unlock() }
+    guard waitForInput(probing: false) else { return -1 }
+    if buffer.isEmpty { return 0 }
+    let count = min(Int(size), buffer.count)
+    buffer.copyBytes(to: pointer, count: count)
+    advance(count)
+    return Int32(count)
+  }
+
+  private func advance(_ count: Int) {
+    position += Int64(count)
+    buffer.removeFirst(count)
+    if buffer.isEmpty { buffer = Data() }
+    else if buffer.startIndex >= 4 << 20 { buffer = Data(buffer) }
+    if suspended, buffer.count < 1 << 20 {
+      suspended = false
+      task?.resume()
+    }
+  }
+
+  func seek(offset: Int64, whence: Int32) -> Int64 {
+    condition.lock()
+    defer { condition.unlock() }
+    guard !closed, source.headers != nil, error == nil else { return -1 }
+    let mode = whence & ~0x20000 // AVSEEK_FORCE
+    // 引擎在第一次读之前用 SEEK_SET(0) 探测能否拖动。服务端忽略 Range 时只能顺序读取。
+    if length == nil, seekable, mode == 0x10000 || mode == SEEK_END || (mode == SEEK_SET && offset == 0) {
+      guard waitForInput(probing: true) else { return -1 }
+    }
+    if mode == 0x10000 { return length ?? -1 }
+    guard seekable else { return -1 }
+    let base: Int64
+    switch mode {
+    case SEEK_SET: base = 0
+    case SEEK_CUR: base = position
+    case SEEK_END: base = length ?? 0
+    default: return -1
+    }
+    let (next, overflow) = base.addingReportingOverflow(offset)
+    guard !overflow, next >= 0, next <= (length ?? .max) else { return -1 }
+    if next >= position, next - position <= buffer.count {
+      advance(Int(next - position))
+    } else {
+      stop()
+      position = next
+    }
+    return position
+  }
+
+  func urlSession(
+    _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+    newRequest proposed: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
+  ) {
+    let next = condition.withLock { () -> URLRequest? in
+      guard task === self.task, redirects < 8, RequestRedirectPolicy.redirectStatusCodes.contains(response.statusCode),
+        let url = proposed.url, MediaServerBaseURL.httpURL(url.absoluteString) != nil,
+        url.user == nil, url.password == nil,
+        response.url?.scheme?.lowercased() != "https" || url.scheme?.lowercased() == "https" else { return nil }
+      redirects += 1
+      return request(to: url)
+    }
+    completionHandler(next)
+  }
+
+  func urlSession(
+    _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+  ) {
+    var refusedHeaders: [String: String]?
+    let accepted = condition.withLock {
+      guard dataTask === task else { return false }
+      defer { condition.broadcast() }
+      guard let http = response as? HTTPURLResponse else { fail(.sourceOpenFailed); return false }
+      switch http.statusCode {
+      case 206:
+        guard let range = http.value(forHTTPHeaderField: "Content-Range"),
+          let fields = range.wholeMatch(of: /(?i:bytes) (\d+)-(\d+)\/(\d+)/),
+          Int64(fields.1) == position, let last = Int64(fields.2), let total = Int64(fields.3),
+          last >= position, last < total, length == nil || length == total,
+          http.expectedContentLength < 0 || http.expectedContentLength == last - position + 1
+        else { fail(.sourceFabricatesRanges); return false }
+        length = total
+        responseEnd = last + 1
+      case 200 where position == 0:
+        seekable = false
+        length = http.expectedContentLength < 0 ? nil : http.expectedContentLength
+        responseEnd = length
+      case 200:
+        fail(.sourceFabricatesRanges)
+        return false
+      default:
+        if [502, 503, 504].contains(http.statusCode), reconnect(retryAfter: APIService.retryDate(http)) {
+          return false
+        }
+        if http.statusCode == 401, !retriedAuthorization, let sentHeaders, source.refused != nil, let url = http.url,
+          MediaServerBaseURL.Origin(url) == MediaServerBaseURL.Origin(source.url) {
+          // 旧请求迟到的 401 只重读，不挑战刚换好的凭据。重试仍被拒绝时交给播放器。
+          retriedAuthorization = true
+          let deadline = source.renewalDeadline ?? Date().addingTimeInterval(MediaServerHTTP.quickTimeout)
+          if sentHeaders == source.headers, source.renewalDeadline == nil {
+            source.renewalDeadline = deadline
+            refusedHeaders = sentHeaders
+          }
+          state = .renewing(sent: sentHeaders, until: deadline)
+          return false
+        }
+        fail(http.statusCode == 429 ? .sourceRateLimited : .sourceRefused, code: http.statusCode)
+        return false
+      }
+      return true
+    }
+    completionHandler(accepted ? .allow : .cancel)
+    if let refusedHeaders { source.refused?(refusedHeaders) }
+  }
+
+  func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    condition.withLock {
+      guard dataTask === task else { return }
+      if let responseEnd, data.count > responseEnd - position - Int64(buffer.count) {
+        fail(.sourceFabricatesRanges)
+        return
+      }
+      if !data.isEmpty {
+        receivedData = true
+        retriedAuthorization = false
+      }
+      buffer.append(data)
+      if !suspended, buffer.count >= 4 << 20 {
+        suspended = true
+        dataTask.suspend()
+      }
+      condition.broadcast()
+    }
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    condition.withLock {
+      guard task === self.task else { return }
+      state = .idle
+      suspended = false
+      let end = position + Int64(buffer.count)
+      // 短连接只交付几个字节时沿用原预算，避免无限断线重连。
+      if end - requestStart >= 1 << 20 { recovery = Recovery() }
+      let truncated = responseEnd.map { end < $0 } ?? false
+      let transient: Bool
+      if let error { transient = APIError.networkError(error).isTemporary }
+      else { transient = truncated }
+      if transient, reconnect() { return }
+      if let error = error as? URLError {
+        fail(MediaServerHTTP.certificateErrors.contains(error.code) ? .sourceCertificateRejected : .sourceOpenFailed,
+          domain: NSURLErrorDomain, code: error.errorCode)
+      } else if error != nil || truncated {
+        fail(.sourceOpenFailed)
+      } else {
+        recovery = Recovery()
+        if length == nil { length = end }
+      }
+      condition.broadcast()
+    }
+  }
+
+  private func fail(_ kind: PlaybackErrorKind, domain: String? = nil, code: Int? = nil) {
+    error = PlaybackFailure(kind: kind.rawValue, underlyingDomain: domain, underlyingCode: code, message: kind.rawValue)
+    stop()
+  }
+}

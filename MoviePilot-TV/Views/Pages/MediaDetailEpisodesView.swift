@@ -290,7 +290,7 @@ private struct EpisodeBrowser: View {
     var serverRuntimes: [MoviePilotEpisode.ID: Double] = [:]
     /// 看过一部分的集看到了哪里（0…1），卡片上画已播放进度条。
     var watchProgress: [MoviePilotEpisode.ID: Double] = [:]
-    /// 应用内播放不可用（不是管理员、版本不支持、设置里关了、没有能播放的服务器）：不显示播放和试看。
+    /// 应用内播放不可用（版本不支持、设置里关了、没有能播放的服务器）：不显示播放和试看。
     var isOffered = true
     /// 重查期间沿用上次的结果，按钮显示加载中，焦点不跳。
     var isRefreshing = false

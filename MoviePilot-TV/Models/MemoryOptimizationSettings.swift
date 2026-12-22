@@ -32,10 +32,6 @@ struct MemoryOptimizationSettings: DynamicProperty {
   }
 
   func automaticIsEnabled(using apiService: APIService) -> Bool {
-    !InAppPlaybackAvailability.isEnabledForSession(
-      canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
-      backendVersion: apiService.backendVersion,
-      userEnabled: inAppPlaybackEnabled
-    )
+    !apiService.playbackAvailability.isEnabled(userEnabled: inAppPlaybackEnabled)
   }
 }

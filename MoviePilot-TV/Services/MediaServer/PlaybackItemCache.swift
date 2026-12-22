@@ -1,0 +1,81 @@
+import Foundation
+
+/// 一次登录中的播放条目缓存。详情包含观看记录，分段列表可能直接由多份详情组成。
+@MainActor
+final class PlaybackItemCache {
+  nonisolated deinit {}
+
+  nonisolated struct Key: Hashable, Sendable {
+    let server: UUID
+    let destination: PlaybackServer.Destination
+    let itemID: String
+
+    init(server: PlaybackServer, itemID: String) {
+      self.server = server.identity
+      destination = server.destination
+      self.itemID = server.playbackItemID(itemID)
+    }
+  }
+
+  private struct PartList: Sendable {
+    let files: [PlaybackPart]
+    let policy: AdditionalPartsCachePolicy
+  }
+
+  let moviePilotDetails: CoalescingCache<Key, MoviePilotMediaItem>
+  private let parts: CoalescingCache<PlaybackPartsKey, PartList>
+
+  init(now: @escaping () -> Date) {
+    moviePilotDetails = CoalescingCache(
+      ttl: MoviePilotMediaClient.detailTTL, capacity: 32, renewsTTLOnAccess: false, now: now)
+    let ttl = EpisodeResolver.episodeIndexTTL
+    parts = CoalescingCache(
+      ttl: ttl, capacity: 128, renewsTTLOnAccess: false, cancelsAbandonedLoads: true,
+      ttlForValue: { $0.policy == .independent && !$0.files.isEmpty ? ttl : nil }, now: now)
+  }
+
+  /// 已完成的详情仍由连接在使用时复核有效期。等待者只绑定按下时的那次加载。
+  func prewarmedItem(for key: Key, deadline: ContinuousClock.Instant) -> PlaybackPrewarmRequest? {
+    if moviePilotDetails.cachedValue(for: key) != nil {
+      return PlaybackPrewarmRequest(deadline: deadline, state: .hit, serverIdentity: key.server)
+    }
+    guard let wait = moviePilotDetails.pendingLoad(for: key) else { return nil }
+    return PlaybackPrewarmRequest(deadline: deadline, state: .inFlight, serverIdentity: key.server, pendingItem: wait)
+  }
+
+  func additionalParts(
+    for key: PlaybackPartsKey, forceRefresh: Bool, validate: () throws -> Void,
+    load: @escaping @MainActor () async throws -> [PlaybackPart]
+  ) async throws -> [PlaybackPart] {
+    if forceRefresh { parts.removeCachedValue(forKey: key) }
+    return try await parts.value(for: key, forceRefresh: forceRefresh, validate: validate) {
+      PartList(files: try await load(), policy: key.policy)
+    }.files
+  }
+
+  func didReport(_ item: PlaybackReporter.Item, update: PlaybackReporter.Update?) {
+    if let destination = item.identity.destination {
+      moviePilotDetails.invalidate { $0.destination == destination && $0.itemID == item.itemID }
+    }
+    if let update, update.progress.itemID != update.target.primary.itemID {
+      parts.invalidate { $0.target == update.target }
+    }
+  }
+
+  func invalidate(server: UUID) {
+    moviePilotDetails.invalidate { $0.server == server }
+    parts.invalidate { $0.connection == server }
+  }
+
+  func invalidateDetails() {
+    moviePilotDetails.invalidateAll()
+    parts.invalidate { $0.policy == .derivedFromItem }
+  }
+
+  func invalidateParts() { parts.invalidateAll() }
+
+  func invalidateAll() {
+    moviePilotDetails.invalidateAll()
+    invalidateParts()
+  }
+}

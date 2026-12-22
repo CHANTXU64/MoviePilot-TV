@@ -21,6 +21,7 @@ nonisolated enum PlaybackFailureMessage {
     {
       return "暂不支持这种蓝光文件夹，请转成 ISO"
     }
+    if kind == .sourceRefused && failure.underlyingCode == 501 { return "本次媒体流不可用" }
     switch kind {
     // MARK: 打不开片源
 
@@ -33,8 +34,8 @@ nonisolated enum PlaybackFailureMessage {
     case .sourceRefused?:
       if let source, source.isRemote, let code = failure.underlyingCode, (500...599).contains(code) {
         return source.container?.lowercased() == "strm"
-          ? "Emby 读不到这个 STRM 指向的地址，请检查链接是否有效"
-          : "Emby 暂时读不到这个 STRM 指向的地址，请稍后再试"
+          ? "媒体服务器读不到这个 STRM 指向的地址，请检查链接是否有效"
+          : "媒体服务器暂时读不到这个 STRM 指向的地址，请稍后再试"
       }
       if beforeFirstFrame, source?.supportsDirectPlay == false,
         failure.underlyingCode != 401, failure.underlyingCode != 403
@@ -50,7 +51,6 @@ nonisolated enum PlaybackFailureMessage {
       // 源把不位于请求偏移的字节当成该偏移返回（IPTV 时移常见），本应用不按地址重读，播不下去。
       return sourceRangesUnreliable
     case .customSourceProbeFailed?:
-      // 只出现在宿主自建 `IOReader` 的片源；本应用只用 URL 片源，列出来免得落到通用提示。
       return loadFailedGeneric
     case .encryptedWithoutKey?:
       return encryptedSource
@@ -126,6 +126,16 @@ nonisolated enum PlaybackFailureMessage {
     case switchVersion
     case retryAudio
     case fail
+  }
+
+  static func canTryNextRoute(_ failure: PlaybackFailure) -> Bool {
+    guard let raw = failure.kind, ![401, 403, 429].contains(failure.underlyingCode ?? 0) else { return false }
+    switch PlaybackErrorKind(rawValue: raw) {
+    case .sourceRefused, .sourceOpenFailed, .sourceFabricatesRanges, .vodSourceFailed, .nativeItemFailed,
+      .customSourceProbeFailed, .hlsIngestFailed, .noPlayableTrackWithinBudget:
+      return true
+    default: return false
+    }
   }
 
   static func firstFrameRecovery(for failure: PlaybackFailure) -> FirstFrameRecovery {

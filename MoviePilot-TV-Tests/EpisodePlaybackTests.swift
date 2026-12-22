@@ -11,44 +11,72 @@ final class EpisodePlaybackModelTests: XCTestCase {
     try JSONDecoder().decode(type, from: Data(json.utf8))
   }
 
-  func testInAppPlaybackStartsFromBackend326() {
-    XCTAssertFalse(InAppPlaybackAvailability.supports(backendVersion: BackendVersion("v3.2.5")))
-    XCTAssertFalse(InAppPlaybackAvailability.supports(backendVersion: BackendVersion("v3.1.9")))
-    XCTAssertTrue(InAppPlaybackAvailability.supports(backendVersion: BackendVersion("v3.2.6")))
-    XCTAssertTrue(InAppPlaybackAvailability.supports(backendVersion: BackendVersion("3.2.6")))
-    XCTAssertTrue(InAppPlaybackAvailability.supports(backendVersion: BackendVersion("v3.2.6-1")), "热修复版本照常提供")
-    XCTAssertTrue(InAppPlaybackAvailability.supports(backendVersion: BackendVersion("v9.9.9")), "未登记的更新版本照常提供")
-    XCTAssertFalse(InAppPlaybackAvailability.supports(backendVersion: BackendVersion(nil)), "读不出版本时不提供")
-    XCTAssertFalse(InAppPlaybackAvailability.supports(backendVersion: BackendVersion("dev")), "无法解析的版本不提供")
-    XCTAssertTrue(
-      InAppPlaybackAvailability.offers(mediaType: "电视剧", canRequestSuperUserEndpoints: true, backendVersion: BackendVersion("v3.2.6")))
-    XCTAssertFalse(
-      InAppPlaybackAvailability.offers(mediaType: "电视剧", canRequestSuperUserEndpoints: true, backendVersion: BackendVersion("v3.2.5")))
-    XCTAssertFalse(
-      InAppPlaybackAvailability.offers(mediaType: "电影", canRequestSuperUserEndpoints: false, backendVersion: BackendVersion("v3.2.6")))
-    XCTAssertFalse(
-      InAppPlaybackAvailability.offers(
-        mediaType: "电影", canRequestSuperUserEndpoints: true, backendVersion: BackendVersion("v3.2.6"), userEnabled: false),
-      "设置里关掉后不提供")
-    XCTAssertFalse(
-      InAppPlaybackAvailability.isEnabled(backendVersion: BackendVersion("v3.2.5"), userEnabled: true), "旧后端设置里打开也不提供")
+  private func playback(_ version: BackendVersion, admin: Bool = true) -> InAppPlaybackAvailability {
+    InAppPlaybackAvailability(canRequestSuperUserEndpoints: admin, backendVersion: version)
+  }
+
+  func testPlaybackUsesReadableVersionAndAccountMinimum() {
+    for admin in [true, false] {
+      for raw in [nil, "dev", "v3.1.9", "v3.2.5"] as [String?] {
+        let availability = playback(BackendVersion(raw), admin: admin)
+        XCTAssertFalse(availability.isSupported)
+        XCTAssertFalse(availability.isEnabled(userEnabled: true))
+        XCTAssertEqual(availability.canReadMediaRows, admin)
+        XCTAssertTrue(availability.versionRequirementText(rawVersion: raw).detail.contains(admin ? "v3.2.6" : "v3.3.2"))
+      }
+      for raw in ["v3.2.6", "3.2.6", "v3.2.6-1", "v3.3.0", "v3.3.1"] {
+        let availability = playback(BackendVersion(raw), admin: admin)
+        XCTAssertEqual(availability.offers(mediaType: "电视剧", userEnabled: true), admin, raw)
+        XCTAssertEqual(availability.canReadMediaRows, admin)
+      }
+      for raw in ["v3.3.2", "v3.3.2-1", "v9.9.9"] {
+        for version in [BackendVersion(raw), BackendVersion(raw).pending] {
+          let availability = playback(version, admin: admin)
+          XCTAssertTrue(availability.canReadMediaRows)
+          XCTAssertTrue(availability.offers(mediaType: "电影", userEnabled: true))
+          XCTAssertFalse(availability.offers(mediaType: "音乐", userEnabled: true))
+          XCTAssertFalse(availability.offers(mediaType: "电影", userEnabled: false))
+        }
+      }
+    }
+    XCTAssertNotEqual(
+      playback(BackendVersion("v3.2.5")).homeMediaRowScope,
+      playback(BackendVersion("v3.2.6")).homeMediaRowScope)
+    XCTAssertEqual(
+      playback(BackendVersion("v3.2.6")).homeMediaRowScope,
+      playback(BackendVersion("v3.3.1")).homeMediaRowScope)
+    XCTAssertNotEqual(
+      playback(BackendVersion("v3.3.1")).homeMediaRowScope,
+      playback(BackendVersion("v3.3.2")).homeMediaRowScope)
+    XCTAssertEqual(
+      playback(BackendVersion("v3.3.2")).homeMediaRowScope,
+      playback(BackendVersion("v3.3.7")).homeMediaRowScope)
+    XCTAssertEqual(
+      playback(BackendVersion("v3.2.5"), admin: false).homeMediaRowScope,
+      playback(BackendVersion("v3.3.1"), admin: false).homeMediaRowScope)
+    XCTAssertNotEqual(
+      playback(BackendVersion("v3.3.1"), admin: false).homeMediaRowScope,
+      playback(BackendVersion("v3.3.2"), admin: false).homeMediaRowScope)
+    XCTAssertEqual(
+      playback(BackendVersion("v3.3.2"), admin: false).homeMediaRowScope,
+      playback(BackendVersion("v3.3.7"), admin: false).homeMediaRowScope)
   }
 
   func testPlaybackVersionRequirementDistinguishesOldUnrecognizedAndMissingVersions() {
     let old = BackendVersion("v3.2.5")
-    let confirmed = InAppPlaybackAvailability.versionRequirementText(backendVersion: old, rawVersion: nil)
+    let confirmed = playback(old).versionRequirementText(rawVersion: nil)
     XCTAssertEqual(confirmed.summary, "需要 v3.2.6")
     XCTAssertTrue(confirmed.detail.contains("当前版本为 v3.2.5"))
-    let pending = InAppPlaybackAvailability.versionRequirementText(backendVersion: old.pending, rawVersion: "v3.3.5")
+    let pending = playback(old.pending).versionRequirementText(rawVersion: "v3.3.5")
     XCTAssertTrue(pending.detail.contains("上次确认的版本为 v3.2.5"))
     XCTAssertFalse(pending.detail.contains("v3.3.5"))
 
-    let custom = InAppPlaybackAvailability.versionRequirementText(backendVersion: .unknown, rawVersion: " dev ")
+    let custom = playback(.unknown).versionRequirementText(rawVersion: " dev ")
     XCTAssertEqual(custom.summary, "无法识别后端版本")
     XCTAssertTrue(custom.detail.contains("“dev”"))
     XCTAssertTrue(custom.detail.contains("v3.2.6"))
     for raw in [nil, "  ", "v3.3.5"] as [String?] {
-      let missing = InAppPlaybackAvailability.versionRequirementText(backendVersion: .unknown, rawVersion: raw)
+      let missing = playback(.unknown).versionRequirementText(rawVersion: raw)
       XCTAssertEqual(missing.summary, "未读取到后端版本")
       XCTAssertTrue(missing.detail.contains("未读取到 MoviePilot 版本"))
       XCTAssertFalse(missing.detail.contains("v3.3.5"))
@@ -301,17 +329,38 @@ final class EpisodePlaybackModelTests: XCTestCase {
 
   @MainActor
   func testPlaybackSettingRowsFollowBackendVersionAndToggle() {
+    let old = playback(BackendVersion("v3.3.1"), admin: false)
+    XCTAssertEqual(SystemViewModel.playbackSettingRows(availability: old, inAppPlaybackEnabled: true), [.versionRequirement])
+    XCTAssertEqual(old.versionRequirementText(rawVersion: nil).summary, "需要 v3.3.2")
+    let current = playback(BackendVersion("v3.3.2").pending, admin: false)
+    let commonRows: [SystemViewModel.PlaybackSettingRow] = [
+      .inAppPlayback, .upscalesFullHDVideo, .losslessSurroundAudio, .audioLanguage, .subtitleLanguage,
+      .subtitleMode, .defaultTextStyle, .clearTrackMemory, .clearVersionMemory,
+    ]
+    for admin in [true, false] {
+      let account = playback(BackendVersion("v3.3.2").pending, admin: admin)
+      XCTAssertEqual(
+        SystemViewModel.playbackSettingRows(availability: account, inAppPlaybackEnabled: true),
+        commonRows + [.moviePilotOnly], "支持经 MoviePilot 播放时所有账号都能看到开发者开关")
+      XCTAssertEqual(
+        SystemViewModel.playbackSettingRows(availability: account, inAppPlaybackEnabled: false), [.inAppPlayback])
+    }
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(backendVersion: BackendVersion("v3.2.5"), inAppPlaybackEnabled: true), [.versionRequirement],
+      SystemViewModel.playbackSettingRows(availability: current, inAppPlaybackEnabled: true).last, .moviePilotOnly)
+    XCTAssertEqual(
+      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.3.1")), inAppPlaybackEnabled: true),
+      commonRows, "管理员直连可用但后端不支持经 MoviePilot 播放时不显示开发者开关")
+    XCTAssertEqual(
+      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.5")), inAppPlaybackEnabled: true), [.versionRequirement],
       "旧后端只有版本说明，开关打不开")
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(backendVersion: BackendVersion(nil), inAppPlaybackEnabled: true), [.versionRequirement])
+      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion(nil)), inAppPlaybackEnabled: true), [.versionRequirement])
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(backendVersion: BackendVersion("v3.2.6"), inAppPlaybackEnabled: true),
+      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: true),
       [.inAppPlayback, .upscalesFullHDVideo, .losslessSurroundAudio, .audioLanguage, .subtitleLanguage,
         .subtitleMode, .defaultTextStyle, .clearTrackMemory, .clearVersionMemory])
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(backendVersion: BackendVersion("v3.2.6"), inAppPlaybackEnabled: false),
+      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: false),
       [.inAppPlayback],
       "关掉应用内播放后只留应用内播放开关：1080p 上采样和无损环绕声都只作用于应用内播放器")
   }

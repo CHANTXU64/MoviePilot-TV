@@ -50,12 +50,21 @@ struct AccountCheck {
   var retryAfter: Date?
 }
 
+/// 反向代理的 Cookie 始终按目标地址匹配。只有主动续发的探测才要求成功回包后再接收新令牌。
+private enum ResourceCookiePolicy {
+  case include
+  case omit
+  case renew
+
+  var excludesResource: Bool { self != .include }
+}
+
 private struct APIServiceSessionLease {
   let credentialID: UUID
   let baseURL: String
   let token: String?
   let runtime: APIServiceSessionRuntime
-  var renewingResource = false
+  var resourceCookie: ResourceCookiePolicy = .include
 }
 
 private final class APIServiceSessionRuntime: @unchecked Sendable {
@@ -300,6 +309,9 @@ class APIService: ObservableObject {
   private(set) var session: APIServiceSessionState {
     didSet {
       let changed = oldValue.backendVersion != backendVersion
+      if changed || oldValue.canMaintainAccount != session.canMaintainAccount {
+        writeConditionsChanged.send()
+      }
       guard changed || oldValue.ownership.credentialRejected == true else { return }
       // 先让受影响的缓存失效，再通知页面重读。版本号相同但确认状态变化也可能改变权限范围。
       if changed {
@@ -312,6 +324,10 @@ class APIService: ObservableObject {
       if session.ownership.credentialRejected != true { versionChanges.send(backendVersion) }
     }
   }
+  /// 自动写入需在失去资格时立即撤销待发操作，包括凭据被拒后暂缓通知页面的阶段。
+  private let writeConditionsChanged = PassthroughSubject<Void, Never>()
+  var automaticWriteConditionsChanged: AnyPublisher<Void, Never> { writeConditionsChanged.eraseToAnyPublisher() }
+
   var backendVersion: BackendVersion { session.backendVersion }
   private let versionChanges = PassthroughSubject<BackendVersion, Never>()
   /// 会话版本变化时发出，包括版本号不变、只从待核实变为已确认。凭据被拒时先暂缓：
@@ -666,13 +682,13 @@ class APIService: ObservableObject {
 
   var imageWarmer: MPImageWarmer { sessionScope.imageWarmer }
 
-  private func currentLease(renewingResource: Bool = false) -> APIServiceSessionLease {
+  private func currentLease(resourceCookie: ResourceCookiePolicy = .include) -> APIServiceSessionLease {
     APIServiceSessionLease(
       credentialID: session.credentialID,
       baseURL: session.baseURL,
       token: session.token,
       runtime: runtime,
-      renewingResource: renewingResource
+      resourceCookie: resourceCookie
     )
   }
 
@@ -759,7 +775,7 @@ class APIService: ObservableObject {
 
   func probeCurrentUser() async -> AuthRecovery.Probe {
     // 任一资源请求都可能加入在途探测。探测不带旧资源令牌，让 MP 随有效的 Bearer 签发新令牌。
-    let lease = currentLease(renewingResource: true)
+    let lease = currentLease(resourceCookie: .renew)
     do {
       let outcome = try await performRequest(
         endpoint: "/user/current",
@@ -865,7 +881,7 @@ class APIService: ObservableObject {
     if let token = lease.token {
       request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     }
-    if let cookieHeader = lease.runtime.cookieVault.cookieHeader(for: url, excludingResource: lease.renewingResource) {
+    if let cookieHeader = lease.runtime.cookieVault.cookieHeader(for: url, excludingResource: lease.resourceCookie.excludesResource) {
       request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
     }
     request.setValue("zh-CN", forHTTPHeaderField: "X-MoviePilot-Locale")
@@ -927,10 +943,10 @@ class APIService: ObservableObject {
       template: request,
       semantics: semantics,
       boundary: .moviePilot(baseURL: lease.baseURL),
-      credentials: { [vault = lease.runtime.cookieVault, token = lease.token, renewing = lease.renewingResource] url in
+      credentials: { [vault = lease.runtime.cookieVault, token = lease.token, exclude = lease.resourceCookie.excludesResource] url in
         var headers: [String: String] = [:]
         if let token { headers["Authorization"] = "Bearer \(token)" }
-        if let cookie = vault.cookieHeader(for: url, excludingResource: renewing) {
+        if let cookie = vault.cookieHeader(for: url, excludingResource: exclude) {
           headers["Cookie"] = cookie
         }
         return headers
@@ -958,7 +974,7 @@ class APIService: ObservableObject {
       endpoint == "/user/current" || endpoint == "/system/global?token=moviepilot" {
       throw failure
     }
-    if response.statusCode != 401, response.statusCode != 403, !lease.renewingResource || success,
+    if response.statusCode != 401, response.statusCode != 403, lease.resourceCookie != .renew || success,
       let responseURL = response.url {
       lease.runtime.cookieVault.update(from: response, for: responseURL)
     }
@@ -2540,31 +2556,81 @@ class APIService: ObservableObject {
 
   /// 只在收到事件之前恢复。重连策略和事件消费由各自的流负责。
   private func openSSE(endpoint: () throws -> String) async throws -> URLSession.AsyncBytes {
-    try await performMPRequest(authentication: .resourceCookie) {
-      try await openStreamOnce(endpoint: endpoint(), lease: currentLease())
+    let body = try await openStream(.events, authentication: .resourceCookie, cookies: .include, endpoint: endpoint)
+    guard case .events(let bytes) = body else { throw APIError.invalidResponse("无效事件流") }
+    return bytes
+  }
+
+  /// 每次发送前由连接复核原目标。请求通道只允许向本实例字幕端点发送 Bearer。
+  func playbackSubtitle(limit: Int, address: () throws -> URL) async throws -> Data {
+    let body = try await openStream(.file(limit), authentication: .bearer, cookies: .omit) {
+      let url = try address()
+      guard let server = URL(string: baseURL), MediaServerBaseURL.Origin(server) == MediaServerBaseURL.Origin(url),
+        isMoviePilotAPIURL(url, baseURL: baseURL),
+        moviePilotEndpointSegments(url, baseURL: baseURL) == ["mediaserver", "stream-subtitle"],
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedQuery
+      else { throw APIError.invalidURL }
+      return "/mediaserver/stream-subtitle?" + query
+    }
+    guard case .file(let data) = body, !data.isEmpty else { throw URLError(.zeroByteResource) }
+    return data
+  }
+
+  private enum StreamKind { case events, file(Int) }
+  private enum StreamBody { case events(URLSession.AsyncBytes), file(Data) }
+
+  private func openStream(
+    _ kind: StreamKind, authentication: MPRequestAuthentication, cookies: ResourceCookiePolicy,
+    endpoint: () throws -> String
+  ) async throws -> StreamBody {
+    try await performMPRequest(authentication: authentication) {
+      try await openStreamOnce(kind, endpoint: endpoint(), lease: currentLease(resourceCookie: cookies),
+        authentication: authentication)
     }
   }
 
-  private func openStreamOnce(endpoint: String, lease: APIServiceSessionLease) async throws -> URLSession.AsyncBytes {
+  private func openStreamOnce(
+    _ kind: StreamKind, endpoint: String, lease: APIServiceSessionLease, authentication: MPRequestAuthentication
+  ) async throws -> StreamBody {
     try validate(lease)
     guard let url = URL(string: "\(lease.baseURL)/api/v1\(endpoint)") else { throw APIError.invalidURL }
     var request = URLRequest(url: url)
-    request.timeoutInterval = 300
-    request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+    switch kind {
+    case .events:
+      request.timeoutInterval = 300
+      request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+    case .file:
+      request.cachePolicy = .reloadIgnoringLocalCacheData
+      request.timeoutInterval = 30
+      request.setValue("*/*", forHTTPHeaderField: "Accept")
+    }
     if let token = lease.token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-    let resource = lease.runtime.cookieVault.request(for: url)
+    let vault = lease.runtime.cookieVault
+    let sent = lease.resourceCookie == .include ? vault.request(for: url) : nil
+    let cookie = if let sent { sent.header } else { vault.cookieHeader(for: url, excludingResource: true) }
     let distinguishedAtStart = accessPolicy.distinguishesForbidden
-    request.setValue(resource.header, forHTTPHeaderField: "Cookie")
+    request.setValue(cookie, forHTTPHeaderField: "Cookie")
     request.setValue("zh-CN", forHTTPHeaderField: "X-MoviePilot-Locale")
     request.setValue("zh-CN", forHTTPHeaderField: "Accept-Language")
     let redirect = redirectDelegate(for: request, lease: lease, semantics: .read)
-    let bytes: URLSession.AsyncBytes
+    let body: StreamBody
     let response: URLResponse
     do {
-      (bytes, response) = try await lease.runtime.transport.bytes(for: request, delegate: redirect)
+      switch kind {
+      case .events:
+        let bytes: URLSession.AsyncBytes
+        (bytes, response) = try await lease.runtime.transport.bytes(for: request, delegate: redirect)
+        body = .events(bytes)
+      case .file(let limit):
+        let data: Data
+        (data, response) = try await BoundedFileDownload.data(
+          for: request, in: lease.runtime.transport, redirect: redirect, limit: limit)
+        body = .file(data)
+      }
     } catch {
       try Task.checkCancellation()
       try validate(lease)
+      if (error as? URLError)?.code == .dataLengthExceedsMaximum { throw error }
       throw Self.transportFailure(error, redirect: redirect)
     }
     do {
@@ -2580,10 +2646,14 @@ class APIService: ObservableObject {
       guard status == 200 else {
         if challenged {
           throw MPRequestRejection(
-            status: status, failure: APIError.unauthorized, vault: lease.runtime.cookieVault, resource: resource)
+            status: status, failure: APIError.unauthorized, vault: lease.runtime.cookieVault,
+            resource: authentication == .resourceCookie ? sent : nil)
         }
         try validate(lease)
-        let data = await Self.readErrorBody(from: bytes)
+        let data: Data = switch body {
+        case .events(let bytes): await Self.readErrorBody(from: bytes)
+        case .file(let data): data
+        }
         if status == 403 {
           try Task.checkCancellation()
           try validate(lease)
@@ -2597,9 +2667,9 @@ class APIService: ObservableObject {
       }
       lease.runtime.cookieVault.update(from: response, for: response.url ?? url)
       if lease.token != nil { authRecovery.businessSucceeded(credential: lease.credentialID) }
-      return bytes
+      return body
     } catch {
-      bytes.task.cancel()
+      if case .events(let bytes) = body { bytes.task.cancel() }
       throw error
     }
   }
@@ -4438,7 +4508,7 @@ extension APIService {
     return VerificationFailure(error)
   }
 
-  private static func retryDate(_ response: HTTPURLResponse) -> Date? {
+  nonisolated static func retryDate(_ response: HTTPURLResponse) -> Date? {
     guard let header = response.value(forHTTPHeaderField: "Retry-After") else { return nil }
     if let seconds = TimeInterval(header), seconds.isFinite {
       return Date().addingTimeInterval(max(seconds, 0))

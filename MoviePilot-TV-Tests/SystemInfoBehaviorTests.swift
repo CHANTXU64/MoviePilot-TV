@@ -84,6 +84,31 @@ extension SystemSessionBehaviorTests {
     XCTAssertTrue(paths.contains("/api/v1/system/global"))
   }
 
+  func testPlaybackDescriptionFollowsConfirmedBindingSupportAndDetailAccess() {
+    let api = APIService.isolatedTestingInstance()
+    api.currentUserForTesting = superUserToken()
+    let model = SystemViewModel(apiService: api)
+    for version in ["v3.2.6", "v3.2.14", "v3.2.18", "v3.3.0"] {
+      api.settingsForTesting = GlobalSettings(BACKEND_VERSION: version)
+      XCTAssertTrue(model.backendSupportsInAppPlayback)
+      XCTAssertEqual(model.inAppPlaybackDescription.contains("绑定"), version == "v3.3.0")
+      XCTAssertTrue(model.inAppPlaybackDescription.contains("详情页"))
+    }
+    var pending = api.session
+    pending.backendVersion = pending.backendVersion.pending
+    api.configureFixture(pending, cookies: [])
+    XCTAssertTrue(model.backendSupportsInAppPlayback)
+    XCTAssertFalse(model.inAppPlaybackDescription.contains("绑定"))
+    let viewer = APIService.isolatedTestingInstance()
+    viewer.currentUserForTesting = manageToken()
+    viewer.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.2")
+    let viewerModel = SystemViewModel(apiService: viewer)
+    XCTAssertFalse(viewer.accessPolicy.canViewDetails)
+    XCTAssertTrue(viewerModel.inAppPlaybackDescription.contains("首页"))
+    XCTAssertFalse(viewerModel.inAppPlaybackDescription.contains("详情页"))
+    XCTAssertTrue(viewerModel.inAppPlaybackDescription.contains("绑定"))
+  }
+
   func testRecheckingBackendVersionAlsoUpdatesTheVersionRow() async throws {
     // 播放设置页按“重新检查”后，连接信息里的「MoviePilot 版本」也要显示新版本。
     XCTAssertTrue(APIService.installURLProtocolForTesting(SystemInfoURLProtocol.self))
@@ -101,8 +126,15 @@ extension SystemSessionBehaviorTests {
 
     let viewModel = SystemViewModel(apiService: service)
     viewModel.backendVersion = "v3.2.5"
+    XCTAssertFalse(viewModel.backendSupportsInAppPlayback)
+    XCTAssertEqual(viewModel.playbackSettingRows, [.versionRequirement])
 
     await viewModel.recheckBackendVersion()
+
+    XCTAssertTrue(viewModel.backendSupportsInAppPlayback)
+    XCTAssertEqual(viewModel.playbackSettingRows.first, .inAppPlayback)
+    let paths = await SystemInfoURLProtocol.stub.requestPaths()
+    XCTAssertFalse(paths.contains("/api/v1/system/env"))
 
     XCTAssertEqual(service.settings?.BACKEND_VERSION, "v9.9.9")
     XCTAssertEqual(viewModel.backendVersion, "v9.9.9")
@@ -246,6 +278,12 @@ extension SystemSessionBehaviorTests {
     XCTAssertTrue(settings.isEnabled(using: service))
     settings.mode = .automatic
     service.currentUserForTesting = nonManageToken()
+    XCTAssertTrue(settings.isEnabled(using: service))
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.1")
+    XCTAssertTrue(settings.isEnabled(using: service))
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.2")
+    XCTAssertFalse(settings.isEnabled(using: service))
+    PlaybackPreferences.setInAppPlaybackEnabled(false)
     XCTAssertTrue(settings.isEnabled(using: service))
     settings.mode = .disabled
     XCTAssertFalse(settings.isEnabled(using: service))

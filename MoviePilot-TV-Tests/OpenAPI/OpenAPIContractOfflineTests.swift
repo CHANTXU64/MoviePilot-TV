@@ -1045,6 +1045,20 @@ final class OpenAPIContractOfflineTests: XCTestCase {
     XCTAssertTrue(report.failures.contains { $0.kind == .unverifiedSchema })
   }
 
+  func testBinaryPlaybackRequiresFileResponsesAndVideoRangeSupport() throws {
+    let video = "/mediaserver/stream"
+    let subtitle = "/mediaserver/stream-subtitle"
+    let live = try makeDocument(paths: [
+      "/api/v1" + video: .object(["get": .object(["responses": .object(["200": .object([:])])])]),
+      "/api/v1" + subtitle: .object(["get": simpleGET()]),
+    ])
+    let catalog = [video, subtitle].map { TVAPIOperationBuilder.get($0, response: .binary, coverage: [.urlProtocol]) }
+    let report = OpenAPIContractChecker.check(live: live, baseline: nil, catalog: catalog)
+    XCTAssertTrue(report.failures.contains { $0.operationID == catalog[0].operationID && $0.path == "response.206" })
+    XCTAssertTrue(report.failures.contains { $0.operationID == catalog[1].operationID && $0.path == "response" })
+    XCTAssertTrue(report.coverageGaps.contains { $0.operationID == catalog[0].operationID && $0.kind == .opaqueSchema })
+  }
+
   func testJSONSuccessResponseDisappearingAgainstBaselineIsFailure() throws {
     let baseline = try makeDocument(
       paths: [
@@ -1641,6 +1655,50 @@ final class OpenAPIContractCatalogIntegrityTests: XCTestCase {
         XCTAssertFalse(operation.parameters.contains { $0.name == "manual_paging" || $0.name == "source" })
         XCTAssertFalse(operation.parameters.contains { $0.name == "page" || $0.name == "title" || $0.name == "year" })
       }
+    }
+  }
+
+  func testPlaybackCatalogFollowsTVReadGatesAndBindingFields() {
+    let bindings = "GET /mediaserver/account-bindings"
+    let clients = "GET /mediaserver/clients"
+    let cases: [(String?, [String])] = [
+      (nil, []), ("dev", []), ("v3.2.16", []), ("v3.3.0", [bindings]),
+      ("v3.3.1", [bindings]), ("v3.3.2", [bindings, clients]), ("v3.3.7", [bindings, clients]),
+    ]
+    for (version, expected) in cases {
+      let entries = TVAPIContractCatalog.operations(backendVersion: version).filter {
+        $0.operationID == bindings || $0.operationID == clients
+      }
+      XCTAssertEqual(Set(entries.map(\.operationID)), Set(expected), version ?? "nil")
+      for entry in entries {
+        XCTAssertTrue(entry.parameters.isEmpty)
+        XCTAssertEqual(entry.responseKind, .moviePilotEnvelope)
+        if entry.operationID == bindings {
+          XCTAssertEqual(Set(entry.requiredResponseFields.map(\.name)), ["server", "server_type", "status"])
+          XCTAssertEqual(entry.dependedResponseFields, [
+            TVAPIFields.field("remote_username", .string), TVAPIFields.field("updated_at", .integer),
+          ])
+        } else {
+          XCTAssertEqual(Set(entry.dependedResponseFields.map(\.name)), ["name", "type"])
+        }
+      }
+    }
+  }
+
+  func testPlaybackWritesFollowTheTVStreamingVersionGate() throws {
+    let writes = ["POST /mediaserver/progress", "POST /mediaserver/played"]
+    for version in [nil, "dev", "v3.3.1", "v3.3.2", "v3.3.7"] {
+      let entries = TVAPIContractCatalog.operations(backendVersion: version).filter { writes.contains($0.operationID) }
+      guard version == "v3.3.2" || version == "v3.3.7" else {
+        XCTAssertTrue(entries.isEmpty, version ?? "nil")
+        continue
+      }
+      XCTAssertEqual(Set(entries.map(\.operationID)), Set(writes))
+      let progress = try XCTUnwrap(entries.first { $0.operationID == writes[0] })
+      XCTAssertEqual(Set(progress.dependedResponseFields.map(\.name)), ["reported", "needs_account_bind", "play_session_id"])
+      XCTAssertFalse(progress.bodyFields.contains { $0.name == "platform" })
+      let played = try XCTUnwrap(entries.first { $0.operationID == writes[1] })
+      XCTAssertEqual(Set(played.bodyFields.map(\.name)), ["server", "item_id", "played"])
     }
   }
 

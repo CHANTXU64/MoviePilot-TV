@@ -14,6 +14,14 @@ import XCTest
 
 private extension PreparedStream {
   init(
+    version: PlaybackVersion, playSessionID: String?, primary: PlaybackRoute,
+    fallbacks: [PlaybackRoute], capabilities: StreamCapabilities
+  ) {
+    self.init(version: version, reporting: .independent(sessionID: playSessionID, capabilities: capabilities),
+      primary: primary, fallbacks: fallbacks)
+  }
+
+  init(
     item: ServerMediaItem, source: ServerMediaSource, playSessionID: String?, primary: PlaybackRoute,
     fallbacks: [PlaybackRoute], capabilities: StreamCapabilities
   ) {
@@ -770,6 +778,26 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertFalse(PlaybackResumePolicy.isCompleted(positionSeconds: 2700, durationSeconds: 0))
   }
 
+  func testDiscImageSelectionPreservesStreamExtensionAndExcludesFoldersAndLinks() throws {
+    let sources = try decode(EmbyPlaybackInfo.self, #"""
+      {"MediaSources":[
+        {"Id":"main","Container":"mkv","Path":"https://example.org/main.mkv?title=extra.img"},
+        {"Id":"image","Container":"mpegts","Path":"/film.IMG?signature=fixture"},
+        {"Id":"disc","Container":"UDF","Name":"电影 - 正片/UDF"},
+        {"Id":"folder","Container":"bluray","Path":"/folder.img"},
+        {"Id":"link","Container":"strm","Path":"https://example.org/title.udf"}
+      ]}
+      """#).mediaSources
+    XCTAssertEqual(sources.map(\.container), ["mkv", "img", "udf", "bluray", "strm"])
+    for index in [1, 2] {
+      let selected = try EmbyDirectPlay.select(from: [sources[0], sources[index]]).get()
+      XCTAssertEqual(selected.source.id, sources[index].id)
+      XCTAssertEqual(selected.fileExtension, sources[index].container)
+      XCTAssertTrue(selected.source.serverSource().isOpticalDisc)
+    }
+    XCTAssertEqual(sources[2].serverSource().name, "正片 · 原盘 UDF")
+  }
+
   func testEmbyMediaSourceDetectsRemoteFromIsRemoteFlagOrProtocol() throws {
     let info = try decode(EmbyPlaybackInfo.self, #"""
       {"MediaSources":[
@@ -1517,6 +1545,7 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(EmbySubtitleFormat.hint(codec: "ssa", deliveryURL: nil), "ssa")
     XCTAssertEqual(EmbySubtitleFormat.hint(codec: "webvtt", deliveryURL: nil), "vtt")
     XCTAssertEqual(EmbySubtitleFormat.hint(codec: "pgssub", deliveryURL: nil), "sup")
+    XCTAssertEqual(EmbySubtitleFormat.hint(codec: nil, deliveryURL: "字幕.PGS?token=x"), "sup")
     XCTAssertEqual(EmbySubtitleFormat.hint(codec: "hdmv_pgs_subtitle", deliveryURL: nil), "sup")
     XCTAssertEqual(
       EmbySubtitleFormat.hint(codec: nil, deliveryURL: "/Videos/a.SRT?api_key=k"), "srt", "编码读不出时按地址后缀")
@@ -2030,7 +2059,7 @@ final class InAppPlaybackModelTests: XCTestCase {
   }
 
   @MainActor
-  func testHomeCardsOfferInAppPlaybackOnlyForAdministratorMoviesAndSeriesOnPlayableEmby() throws {
+  func testHomeCardsOfferPlaybackByRoleVersionTypeAndServer() throws {
     func item(_ type: String, itemID: String? = "m1") throws -> MediaServerPlayItem {
       let idField = itemID.map { #","item_id":"\#($0)""# } ?? ""
       return try JSONDecoder().decode(
@@ -2048,6 +2077,7 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(itemID(try item("电影")), "m1")
     XCTAssertEqual(itemID(try item("电视剧", itemID: " m2 ")), "m2")
     XCTAssertNil(itemID(try item("电影"), admin: false))
+    XCTAssertEqual(itemID(try item("电影"), admin: false, backendVersion: BackendVersion("v3.3.2")), "m1")
     XCTAssertNil(itemID(try item("音乐")))
     XCTAssertNil(itemID(try item("电影"), server: "emby-unconfigured"), "服务器未配置地址和密钥时不显示播放")
     XCTAssertNil(itemID(try item("电影", itemID: nil)))
@@ -2055,6 +2085,46 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertNil(itemID(try item("电影"), backendVersion: BackendVersion("v3.2.5")), "v3.2.6 以前的后端不提供应用内播放")
     XCTAssertNil(itemID(try item("电影"), backendVersion: BackendVersion(nil)), "读不出版本时不提供")
     XCTAssertEqual(itemID(try item("电影"), backendVersion: BackendVersion("v3.2.6-1")), "m1")
+  }
+
+  @MainActor
+  func testHomePlaybackIDsUseServerContractsAndKeepUIIDsOutOfRequests() throws {
+    func id(_ body: String, serverType: String? = nil, version: String = "v3.3.2") throws -> String? {
+      let item = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(body.utf8))
+      let result = HomeViewModel.inAppPlaybackItemID(
+        item, server: "home", playableServers: ["home"], serverType: serverType,
+        canRequestSuperUserEndpoints: true, backendVersion: BackendVersion(version))
+      XCTAssertNotEqual(result, item.id)
+      return result
+    }
+    let plex = #"{"type":"电影","item_type":"Movie","server_type":"plex","id":"/library/metadata/123"}"#
+    XCTAssertEqual(try id(plex), "123")
+    XCTAssertEqual(
+      try id(#"{"type":"电影","item_type":"","server_type":"Plex","id":"/library/metadata/456"}"#, serverType: "PLEX"), "456")
+    XCTAssertEqual(
+      try id(#"{"type":"电视剧","item_type":" ","server_type":"Emby","item_id":"e1"}"#,
+        serverType: "EMBY", version: "v3.2.6"), "e1")
+    XCTAssertNil(try id(plex, serverType: "emby"))
+    XCTAssertNil(try id(plex, version: "v3.3.1"))
+    XCTAssertEqual(try id(#"{"type":"电视剧","server_type":"plex","id":987}"#), "987")
+    XCTAssertEqual(try id(#"{"type":"电影","server_type":"plex","id":"12","item_id":"/library/metadata/42"}"#), "42")
+    XCTAssertEqual(try id(#"{"type":"电影","server_type":"plex","id":"12","item_id":"bad"}"#), "12")
+    let sparse = #"{"type":"电影","id":"/library/metadata/99"}"#
+    XCTAssertEqual(try id(sparse, serverType: "Plex"), "99")
+    XCTAssertNil(try id(sparse, serverType: "plex", version: "v3.3.1"))
+    XCTAssertEqual(try id(#"{"type":"电影","id":"file"}"#, serverType: "Jellyfin"), "file")
+    for bad in ["/library/metadata/", "/library/metadata/42?x=1", "42/children", "-1", "abc"] {
+      XCTAssertNil(try id(#"{"type":"电影","server_type":"plex","id":"\#(bad)"}"#))
+    }
+    XCTAssertEqual(try id(#"{"type":"电视剧","item_type":"Episode","server_type":"jellyfin","id":"e-1"}"#), "e-1")
+    XCTAssertEqual(try id(#"{"type":"电视剧","item_type":"Series","server_type":"zspace","id":"s-1"}"#), "s-1")
+    XCTAssertNil(try id(#"{"type":"电视剧","item_type":"Season","server_type":"plex","id":"42"}"#))
+    XCTAssertNil(try id(#"{"type":"电影","item_type":"Episode","server_type":"jellyfin","id":"e-1"}"#))
+    XCTAssertNil(try id(#"{"type":"电影","server_type":"emby","id":"raw"}"#))
+    XCTAssertNil(try id(#"{"type":"电影","server_type":"custom","id":"raw"}"#))
+    let snapshot = LibraryJumpSnapshot(server: "one", serverType: .plex, itemID: "123", appLink: nil, isConfirmedByNavigation: false)
+    XCTAssertTrue(snapshot.matches(MediaServerItemRef(itemID: "/library/metadata/123", server: "one")))
+    XCTAssertFalse(snapshot.matches(MediaServerItemRef(itemID: "123", server: "two")))
   }
 
   func testPlaybackFailureMessageFollowsEngineErrorKind() {
@@ -2416,13 +2486,13 @@ final class PlaybackCoordinatorTests: XCTestCase {
     super.tearDown()
   }
 
-  private func makeService(superUser: Bool = true) -> APIService {
+  private func makeService(superUser: Bool = true, permissions: [String: Bool]? = nil) -> APIService {
     let service = APIService.isolatedTestingInstance()
     service.baseURLForTesting = Self.mpBase
     service.tokenForTesting = "mp-token"
     service.currentUserForTesting = Token(
       access_token: "mp-token", token_type: "bearer", super_user: FlexibleBool(superUser),
-      permissions: nil, user_id: 1, user_name: "admin", avatar: nil)
+      permissions: permissions, user_id: 1, user_name: "admin", avatar: nil)
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: backendVersion)
     return service
   }
@@ -2490,10 +2560,1092 @@ final class PlaybackCoordinatorTests: XCTestCase {
     await coordinator.resolveTaskForTesting?.value
   }
 
-  func testNonAdministratorCannotPlayAndSendsNoRequests() async {
+  private static let invalidBinding =
+    #"[{"server":"emby","server_type":"emby","remote_username":"guest","status":"invalid","bound":false}]"#
+  private static let validBinding =
+    #"[{"server":"emby","server_type":"emby","remote_username":"guest","status":"bound","bound":true}]"#
+
+  private func configureBinding(_ bindings: String, version: String = "v3.3.0") {
+    backendVersion = version
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan))]"
+      $0.bindings = bindings
+      $0.users = #"[{"Id":"u-admin","Name":"admin"},{"Id":"u-guest","Name":"guest"}]"#
+      $0.items = ["\(Self.lan)|m1": Self.movie(positionSeconds: 2400)]
+      $0.playbackInfo = Self.playbackInfo()
+    }
+  }
+
+  private var bindingRequests: [PlaybackStub.Recorded] {
+    PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/account-bindings") }
+  }
+
+  func testCatalogUsesClientsOnlyForEligibleNonAdminAndIgnoresDirectCredentials() async throws {
+    PlaybackURLProtocol.stub.configure {
+      $0.clients = #"[{"name":"emby","type":"emby","enabled":true,"config":{"host":"lan.playback-tests.local","apikey":"key"}},{"name":null},{"name":"jf","type":"jellyfin"}]"#
+    }
+    backendVersion = "v3.3.1"
+    let old = makeCoordinator(makeService(superUser: false))
+    let empty = try await old.playbackServerCatalog()
+    XCTAssertTrue(empty.servers.isEmpty)
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().isEmpty)
+    backendVersion = "v3.3.2"
+    let coordinator = makeCoordinator(makeService(superUser: false))
+    let catalog = try await coordinator.playbackServerCatalog()
+    XCTAssertEqual(catalog.readableServerNames, ["emby", "jf"])
+    XCTAssertEqual(catalog.servers.map(\.access), [.moviePilot, .moviePilot])
+    XCTAssertEqual(catalog.playableNames, ["emby", "jf"])
+    let connection = try await mpConnection(coordinator, server: "emby")
+    XCTAssertFalse(connection is any MediaLibraryManaging)
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().map(\.url.path), ["/api/v1/mediaserver/clients"])
+  }
+
+  func testMalformedClientsAreNotCachedAsAnEmptyCatalog() async throws {
+    backendVersion = "v3.3.2"
+    let coordinator = makeCoordinator(makeService(superUser: false))
+    PlaybackURLProtocol.stub.configure { $0.clients = #"[{"name":null},{"name":"bad","type":null}]"# }
+    do {
+      _ = try await coordinator.playbackServerCatalog()
+      XCTFail("全部损坏的服务器列表不能当作没有配置服务器")
+    } catch is DecodingError {}
+    PlaybackURLProtocol.stub.configure { $0.clients = #"{"success":true,"data":[{"name":"home","type":"plex"}]}"# }
+    let recovered = try await coordinator.playbackServerCatalog()
+    XCTAssertEqual(recovered.readableServerNames, ["home"])
+    PlaybackURLProtocol.stub.configure { $0.clients = "[]" }
+    let empty = try await coordinator.playbackServerCatalog(forceRefresh: true)
+    XCTAssertTrue(empty.servers.isEmpty)
+    _ = try await coordinator.playbackServerCatalog()
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/clients") }.count, 3)
+  }
+
+  /// 设置里的「只使用 MoviePilot 播放」切换目录访问方式，切换后直连时的旧卡片不能带进新目录。
+  func testMoviePilotOnlySwitchRoutesCompleteEmbyThroughMoviePilotWhenSupported() async throws {
+    let key = PlaybackPreferences.moviePilotOnlyKey
+    let saved = UserDefaults.standard.object(forKey: key)
+    defer {
+      if let saved { UserDefaults.standard.set(saved, forKey: key) } else { UserDefaults.standard.removeObject(forKey: key) }
+    }
+    PlaybackPreferences.setMoviePilotOnly(false)
+    PlaybackURLProtocol.stub.configure { $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan))]" }
+    backendVersion = "v3.3.2"
+    let coordinator = makeCoordinator(makeService())
+    let direct = try await coordinator.playbackServerCatalog().serverForDirectItem(named: "emby")
+    XCTAssertEqual(direct.access, .embyDirect)
+
+    PlaybackPreferences.setMoviePilotOnly(true)
+    let routed = try await coordinator.playbackServerCatalog()
+    XCTAssertEqual(try routed.serverForDirectItem(named: "emby").access, .moviePilot)
+    XCTAssertThrowsError(
+      try routed.serverForDirectItem(named: "emby", destination: direct.destination), "直连时的旧卡片不能用于经 MoviePilot 的目录")
+
+    PlaybackPreferences.setMoviePilotOnly(false)
+    let restored = try await coordinator.playbackServerCatalog()
+    XCTAssertEqual(try restored.serverForDirectItem(named: "emby").access, .embyDirect)
+
+    PlaybackPreferences.setMoviePilotOnly(true)
+    backendVersion = "v3.3.1"
+    let old = try await makeCoordinator(makeService()).playbackServerCatalog()
+    XCTAssertEqual(try old.serverForDirectItem(named: "emby").access, .embyDirect, "后端不支持经 MoviePilot 播放时开关不生效")
+  }
+
+  func testDirectItemFailureDescribesTheRequestedServer() async throws {
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = """
+        [\(Self.embyServer(name: "emby", host: Self.lan)),
+        {"name":"no-key","type":"emby","enabled":true,"config":{"host":"no-key.local"}},
+        {"name":"jf","type":"jellyfin","enabled":true}]
+        """
+    }
+    for version in ["v3.3.1", "v3.3.2"] {
+      backendVersion = version
+      let coordinator = makeCoordinator(makeService())
+      let catalog = try await coordinator.playbackServerCatalog()
+      XCTAssertTrue(catalog.hasPlayableServer)
+      if version == "v3.3.2" {
+        XCTAssertEqual(try catalog.serverForDirectItem(named: "no-key").access, .moviePilot)
+        XCTAssertEqual(try catalog.serverForDirectItem(named: "jf").access, .moviePilot)
+        continue
+      }
+      XCTAssertThrowsError(try catalog.serverForDirectItem(named: "no-key")) { error in
+        XCTAssertTrue(PlaybackError.message(for: error).contains("no-key"))
+        XCTAssertTrue(PlaybackError.message(for: error).contains("密钥"))
+      }
+      XCTAssertThrowsError(try catalog.serverForDirectItem(named: "jf")) { error in
+        XCTAssertEqual(error as? PlaybackError, .moviePilotTooOld("jf"))
+      }
+    }
+  }
+
+  func testAdminCatalogSelectsExactlyOneRouteAndDoesNotRetryDirectFailureThroughMP() async throws {
+    backendVersion = "v3.3.2"
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = """
+        [\(Self.embyServer(name: "emby", host: Self.lan)),
+        {"name":"no-key","type":"emby","enabled":true},
+        {"name":"jf","type":"jellyfin","enabled":true},{"name":"off","type":"plex","enabled":false}]
+        """
+      $0.unreachableHosts = [Self.lan]
+    }
+    let coordinator = makeCoordinator(makeService())
+    let catalog = try await coordinator.playbackServerCatalog()
+    XCTAssertEqual(catalog.servers.map(\.access), [.embyDirect, .moviePilot, .moviePilot, nil])
+    XCTAssertEqual(catalog.playableNames, ["emby", "no-key", "jf"])
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
+    XCTAssertNil(coordinator.session)
+    XCTAssertNotNil(coordinator.failure)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.path.contains("/mediaserver/") && !$0.url.path.hasSuffix("/account-bindings")
+    })
+  }
+
+  func testBindingRequiresConfirmedVersionAndExactServerAndType() async throws {
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
+    configureBinding(Self.invalidBinding, version: "v3.2.16")
+    let old = makeCoordinator(makeService())
+    await run(old, target)
+    XCTAssertEqual(old.session?.userID, "u-admin")
+    XCTAssertTrue(bindingRequests.isEmpty)
+    old.endCurrentSession()
+
+    configureBinding(#"[{"server":"other","server_type":"emby","status":"invalid","remote_username":"admin"},{"server":"emby","server_type":"plex","status":"invalid"},{"server":"emby","server_type":"emby","status":"bound","remote_username":"guest"}]"#)
+    let coordinator = makeCoordinator(makeService())
+    await run(coordinator, target)
+    XCTAssertNil(coordinator.bindingConfirmation)
+    XCTAssertEqual(coordinator.session?.userID, "u-guest")
+    XCTAssertEqual(bindingRequests.count, 1)
+    XCTAssertEqual(bindingRequests.first?.method, "GET")
+    XCTAssertEqual(bindingRequests.first?.headers["Authorization"], "Bearer mp-token")
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().filter { $0.url.host == Self.lan }.allSatisfy {
+      $0.headers["Authorization"] != "Bearer mp-token"
+    })
+    coordinator.endCurrentSession()
+  }
+
+  func testFirstBindingFailureIsReadOnlyButConfirmedUnboundUsesDefaultUser() async throws {
+    for status in [403, 500, 200] {
+      PlaybackURLProtocol.stub.reset()
+      configureBinding(#"[{"server":"emby","server_type":"emby","status":"unbound","bound":false}]"#)
+      PlaybackURLProtocol.stub.configure { $0.bindingStatus = status }
+      let coordinator = makeCoordinator(makeService())
+      await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
+      XCTAssertNil(coordinator.bindingConfirmation)
+      XCTAssertEqual(coordinator.session?.userID, "u-admin")
+      if status == 200 {
+        XCTAssertEqual(coordinator.session?.startSeconds, 2400)
+        XCTAssertEqual(coordinator.session?.playback.stream.capabilities, .all)
+        coordinator.endCurrentSession()
+      } else {
+        try await checkReadOnlyPlayback(coordinator)
+        XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains {
+          $0.url.path.contains("/Sessions/") || $0.url.path.hasSuffix("/UserData")
+        })
+      }
+    }
+  }
+
+  func testMissingBindingRecordCannotAuthorizeFallbackAndAConfirmedAccountSurvivesAnOutage() async throws {
+    configureBinding("[]")
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
+    let first = makeCoordinator(makeService())
+    await run(first, target)
+    try await checkReadOnlyPlayback(first)
+
+    configureBinding(Self.validBinding)
+    var now = Date()
+    let coordinator = makeCoordinator(makeService(), now: { now })
+    let account = try await currentEmbyConnection(coordinator)
+    XCTAssertEqual(account.userID, "u-guest")
+    now += PlaybackServerPool.connectionTTL + 1
+    PlaybackURLProtocol.stub.configure { $0.bindingStatus = 500 }
+    await run(coordinator, target)
+    XCTAssertEqual(coordinator.session?.userID, "u-guest")
+    XCTAssertEqual(coordinator.session?.startSeconds, 2400)
+    XCTAssertEqual(coordinator.session?.playback.stream.capabilities, .all)
+    coordinator.endCurrentSession()
+  }
+
+  func testTearDownDuringBindingAndEmbyConnectionDiscardsLateResults() async throws {
+    for (users, binding, certificate) in [(200, 200, false), (401, 200, false), (200, 500, false), (200, 200, true)] {
+      PlaybackURLProtocol.stub.reset()
+      configureBinding(Self.invalidBinding)
+      let embyGate = DispatchSemaphore(value: 0)
+      let bindingGate = DispatchSemaphore(value: 0)
+      PlaybackURLProtocol.stub.configure {
+        $0.bindingGate = bindingGate
+        $0.bindingStatus = binding
+        $0.usersGate = embyGate
+        $0.usersStatus = users
+        if certificate {
+          $0.certificateErrorHosts = [Self.lan]
+          $0.certificateGate = embyGate
+        }
+      }
+      let service = makeService()
+      let coordinator = makeCoordinator(service)
+      coordinator.play(.serverItem(serverName: "emby", itemID: "m1"))
+      let task = try XCTUnwrap(coordinator.resolveTaskForTesting)
+      try await waitUntil {
+        !self.bindingRequests.isEmpty && PlaybackURLProtocol.stub.requests().contains {
+          $0.url.path.hasSuffix(certificate ? "/System/Info/Public" : "/Users")
+        }
+      }
+      XCTAssertTrue(coordinator.isResolving)
+      service.invalidate()
+      coordinator.tearDown()
+      embyGate.signal()
+      bindingGate.signal()
+      await task.value
+      XCTAssertFalse(coordinator.isBusy)
+      XCTAssertNil(coordinator.session)
+      XCTAssertNil(coordinator.bindingConfirmation)
+      XCTAssertNil(coordinator.failure)
+      XCTAssertNil(coordinator.serverPoolForTesting.currentServer(named: "emby"))
+      XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.contains("/Items/") })
+    }
+  }
+
+  func testBindingPromptWaitsForModalDismissalAndDefaultsToCancellation() async throws {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let root = UIViewController()
+    window.rootViewController = root
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    let ready = PresentationReadyAction.Controller()
+    root.addChild(ready)
+    ready.view.frame = root.view.bounds
+    root.view.addSubview(ready.view)
+    ready.didMove(toParent: root)
+    configureBinding(Self.invalidBinding)
+    for confirm in [false, true] {
+      let coordinator = makeCoordinator(makeService())
+      await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
+      let prompt = PlaybackBindingPrompt(try XCTUnwrap(coordinator.bindingConfirmation))
+      let modal = UIAlertController(title: "Emby", message: prompt.message, preferredStyle: .alert)
+      modal.addAction(UIAlertAction(title: "取消", style: .cancel))
+      root.present(modal, animated: false)
+      XCTAssertTrue(root.presentedViewController === modal)
+      ready.action = { prompt.finish(on: coordinator) }
+      if confirm { prompt.confirm() }
+      ready.checkPresentation()
+      XCTAssertNil(coordinator.session)
+      XCTAssertEqual(coordinator.bindingConfirmation?.id, prompt.id)
+
+      root.dismiss(animated: false)
+      try await waitUntil {
+        ready.checkPresentation()
+        return coordinator.bindingConfirmation == nil
+      }
+      XCTAssertEqual(coordinator.isBusy, confirm)
+      XCTAssertEqual(coordinator.session?.userID, confirm ? "u-guest" : nil)
+      XCTAssertNil(coordinator.failure)
+      coordinator.endCurrentSession()
+      ready.action = nil
+    }
+  }
+
+  func testInvalidBindingOnlyWarnsOnPlayAndCancelDoesNotStartOrReport() async throws {
+    configureBinding(Self.invalidBinding)
+    let coordinator = makeCoordinator(makeService())
+    _ = await coordinator.libraryItemLinks(serverName: "emby", itemIDs: ["m1"])
+    XCTAssertNil(coordinator.bindingConfirmation)
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
+    await run(coordinator, target)
+    let alert = try XCTUnwrap(coordinator.bindingConfirmation)
+    XCTAssertEqual(alert.message, "「emby」的继续观看暂时不可用，观看进度照常保存。请在 MoviePilot 网页的「个人信息」里重新绑定。")
+    XCTAssertTrue(coordinator.isBusy)
+    XCTAssertFalse(coordinator.isResolving)
+    XCTAssertNil(coordinator.session)
+    coordinator.respondToBindingWarning(alert.id, continuePlaying: false)
+    XCTAssertFalse(coordinator.isBusy)
+    XCTAssertNil(coordinator.failure)
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.contains("/Sessions/") || $0.url.path.hasSuffix("/UserData") })
+
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
+    await run(coordinator, target)
+    XCTAssertNil(coordinator.bindingConfirmation)
+    XCTAssertEqual(coordinator.session?.userID, "u-guest")
+    XCTAssertEqual(coordinator.session?.startSeconds, 2400)
+    XCTAssertEqual(bindingRequests.count, 1)
+    coordinator.endCurrentSession()
+  }
+
+  /// 从播放器提示队列取结果，确认实际起播时没有借用替代用户的续播点或写入能力。
+  private func checkReadOnlyPlayback(
+    _ coordinator: PlaybackCoordinator, expectsNotice: Bool = true,
+    file: StaticString = #filePath, line: UInt = #line
+  ) async throws {
+    XCTAssertNil(coordinator.bindingConfirmation, file: file, line: line)
+    let session = try XCTUnwrap(coordinator.session, file: file, line: line)
+    XCTAssertFalse(session.connection.usesUserData, file: file, line: line)
+    XCTAssertEqual(session.startSeconds, 0, file: file, line: line)
+    XCTAssertTrue(session.playback.stream.capabilities.isEmpty, file: file, line: line)
+    let (screen, engine) = partScreen(coordinator, session)
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.finishReading(chapters: [])
+    engine.hasFirstFrame = true
+    try await waitUntil { !screen.isPlayerCovered && screen.enginePlayer.firstFrameAt != nil }
+    let notice = screen.consumePlaybackNotice()
+    if expectsNotice {
+      XCTAssertTrue(notice?.contains("本次不保存观看进度") == true, file: file, line: line)
+    } else {
+      XCTAssertNil(notice, file: file, line: line)
+    }
+    session.handleCurrent(.updated)
+    XCTAssertNil(screen.consumePlaybackNotice(), file: file, line: line)
+    screen.stop()
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
+  func testReadOnlyNoticeSurvivesAutomaticVersionSwitchBeforeFirstFrame() async throws {
+    configureBinding(#"[{"server":"emby","server_type":"emby","status":"future"}]"#)
+    PlaybackURLProtocol.stub.configure {
+      $0.playbackInfo = #"""
+        {"MediaSources":[{"Id":"main","Name":"原版","Container":"mkv","RunTimeTicks":72000000000},
+                         {"Id":"alt","Name":"备用","Container":"mkv","RunTimeTicks":72000000000}]}
+        """#
+    }
+    let coordinator = makeCoordinator(makeService())
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
+    let session = try XCTUnwrap(coordinator.session)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    XCTAssertEqual(session.mediaSource.id, "main")
+    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "")))
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.mediaSource.id, "alt")
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.finishReading(chapters: [])
+    engine.hasFirstFrame = true
+    try await waitUntil { !screen.isPlayerCovered && screen.enginePlayer.firstFrameAt != nil }
+    let notice = try XCTUnwrap(screen.consumePlaybackNotice())
+    XCTAssertTrue(notice.contains("备用"))
+    XCTAssertEqual(notice.components(separatedBy: "本次不保存观看进度").count, 2)
+    session.handleCurrent(.updated)
+    XCTAssertNil(screen.consumePlaybackNotice())
+  }
+
+  func testInvalidBindingExplainsReadOnlyPlaybackOncePerStartEvenAfterCancellation() async throws {
+    configureBinding(Self.invalidBinding)
+    PlaybackURLProtocol.stub.configure { $0.users = #"[{"Id":"u-admin","Name":"admin"}]"# }
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
+    for confirm in [false, true] {
+      let coordinator = makeCoordinator(makeService())
+      await run(coordinator, target)
+      let alert = try XCTUnwrap(coordinator.bindingConfirmation)
+      XCTAssertTrue(alert.message.contains("本次不保存观看进度"))
+      coordinator.respondToBindingWarning(alert.id, continuePlaying: confirm)
+      if confirm {
+        try await checkReadOnlyPlayback(coordinator, expectsNotice: false)
+      } else {
+        XCTAssertFalse(coordinator.isBusy)
+      }
+      await run(coordinator, target)
+      try await checkReadOnlyPlayback(coordinator)
+    }
+    XCTAssertEqual(bindingRequests.count, 2)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.path.contains("/Sessions/") || $0.url.path.hasSuffix("/UserData")
+    })
+  }
+
+  func testCachedInvalidBindingWithPendingVersionShowsNoticeWithoutConsumingAlert() async throws {
+    configureBinding(Self.invalidBinding)
+    PlaybackURLProtocol.stub.configure { $0.users = #"[{"Id":"u-admin","Name":"admin"}]"# }
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    _ = try await currentEmbyConnection(coordinator)
+    var pending = service.session
+    pending.backendVersion = pending.backendVersion.afterRefreshFailure
+    service.configureFixture(pending, cookies: [])
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
+    await run(coordinator, target)
+    try await checkReadOnlyPlayback(coordinator)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.0")
+    await run(coordinator, target)
+    let alert = try XCTUnwrap(coordinator.bindingConfirmation)
+    XCTAssertTrue(alert.message.contains("本次不保存观看进度"))
+    coordinator.respondToBindingWarning(alert.id, continuePlaying: false)
+    XCTAssertEqual(bindingRequests.count, 1)
+  }
+
+  func testLosingOriginalUserAfterWarningShowsReadOnlyNoticeWithoutSecondAlert() async throws {
+    configureBinding(Self.invalidBinding)
+    var now = Date(timeIntervalSince1970: 1_000_000)
+    let coordinator = makeCoordinator(makeService(), now: { now })
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
+    await run(coordinator, target)
+    let alert = try XCTUnwrap(coordinator.bindingConfirmation)
+    XCTAssertTrue(alert.message.contains("观看进度照常保存"))
+    coordinator.respondToBindingWarning(alert.id, continuePlaying: true)
+    XCTAssertEqual(coordinator.session?.startSeconds, 2400)
+    coordinator.endCurrentSession()
+
+    PlaybackURLProtocol.stub.configure { $0.users = #"[{"Id":"u-admin","Name":"admin"}]"# }
+    now += PlaybackServerPool.connectionTTL + 1
+    _ = try await currentEmbyConnection(coordinator)
+    await run(coordinator, target)
+    try await checkReadOnlyPlayback(coordinator)
+    XCTAssertEqual(bindingRequests.count, 2)
+  }
+
+  func testInvalidBindingContinuesWithOriginalUserAndRebindingResetsWarning() async throws {
+    configureBinding(Self.invalidBinding)
+    var now = Date(timeIntervalSince1970: 1_000_000)
+    let coordinator = makeCoordinator(makeService(), now: { now })
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
+    await run(coordinator, target)
+    let first = try XCTUnwrap(coordinator.bindingConfirmation)
+    coordinator.respondToBindingWarning(first.id, continuePlaying: true)
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.userID, "u-guest")
+    XCTAssertEqual(session.startSeconds, 2400)
+    let stream = try await session.connection.prepareStream(for: ServerMediaItem(id: "m1", kind: .movie), version: .automatic)
+    XCTAssertEqual(stream.capabilities, .all)
+    await session.connection.saveProgress(stream, progress: WatchProgress(
+      itemID: "m1", completed: false, positionSeconds: 2800, durationSeconds: 7200, playedAt: now))
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/Users/u-guest/Items/m1/UserData" })
+    coordinator.endCurrentSession()
+
+    for status in [500, 200] {
+      now += PlaybackServerPool.connectionTTL + 1
+      PlaybackURLProtocol.stub.configure {
+        $0.bindingStatus = status
+        $0.bindings = Self.validBinding
+      }
+      await run(coordinator, target)
+      XCTAssertNil(coordinator.bindingConfirmation)
+      XCTAssertEqual(coordinator.session?.userID, "u-guest")
+      coordinator.endCurrentSession()
+    }
+    now += PlaybackServerPool.connectionTTL + 1
+    PlaybackURLProtocol.stub.configure { $0.bindings = Self.invalidBinding }
+    await run(coordinator, target)
+    let next = try XCTUnwrap(coordinator.bindingConfirmation)
+    XCTAssertNotEqual(first.id, next.id)
+    coordinator.respondToBindingWarning(first.id, continuePlaying: false)
+    XCTAssertEqual(coordinator.bindingConfirmation?.id, next.id)
+    XCTAssertEqual(bindingRequests.count, 4)
+    coordinator.tearDown()
+    coordinator.respondToBindingWarning(next.id, continuePlaying: true)
+    XCTAssertFalse(coordinator.isBusy)
+  }
+
+  func testBindingConfirmationKeepsPreparedResumePartAndWritesOnlyThatFile() async throws {
+    configureMultipart(firstPlayed: true, secondSeconds: 74)
+    backendVersion = "v3.3.0"
+    PlaybackURLProtocol.stub.configure {
+      $0.bindings = Self.invalidBinding
+      $0.users = #"[{"Id":"u-admin","Name":"admin"},{"Id":"u-guest","Name":"guest"}]"#
+    }
+    let coordinator = makeCoordinator(makeService())
+    await run(coordinator, multipartMovie)
+    let alert = try XCTUnwrap(coordinator.bindingConfirmation)
+    let prepared = PlaybackURLProtocol.stub.requests().count
+    XCTAssertNil(coordinator.session)
+    XCTAssertEqual(partRequests.count, 1)
+    coordinator.respondToBindingWarning(alert.id, continuePlaying: true)
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.playback.version.uniqueSourceID, "src-cd1")
+    XCTAssertEqual(session.playback.stream.version.uniqueSourceID, "src-cd2")
+    XCTAssertEqual(session.playback.currentPartIndex, 1)
+    XCTAssertEqual(session.startSeconds, 74)
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(82, isPlaying: true))
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+    let paths = requestPaths(after: prepared)
+    XCTAssertFalse(paths.contains { $0.hasSuffix("/PlaybackInfo") || $0.hasSuffix("/AdditionalParts") })
+    XCTAssertEqual(paths.filter { $0.hasSuffix("/UserData") }, ["POST /Users/u-guest/Items/cd2/UserData"])
+  }
+
+  func testSubstituteUserCannotSelectResumePartFromQueuedCompletionOrMeasurement() async throws {
+    configureMultipart(firstPlayed: true, secondSeconds: 74)
+    backendVersion = "v3.3.0"
+    PlaybackURLProtocol.stub.configure { $0.bindings = Self.invalidBinding }
+    let coordinator = makeCoordinator(makeService())
+    await run(coordinator, multipartMovie)
+    let alert = try XCTUnwrap(coordinator.bindingConfirmation)
+    coordinator.respondToBindingWarning(alert.id, continuePlaying: true)
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.playback.stream.item.id, "m1")
+    XCTAssertEqual(session.startSeconds, 0)
+    XCTAssertFalse(session.connection.usesUserData)
+
+    // 同服同用户的普通连接可用这份待写记录跳过首段。借用这个账号访问文件时两段都不能读它的记录。
+    var read = PlaybackProgressRead(scope: coordinator.serverPoolForTesting.scope)
+    let item = session.item
+    let normal = stubEmbyConnection
+    let prior = try await PlaybackPreparation.prepare(item, on: normal, read: read).prepareStream(using: read)
+    read.include(.init(for: prior, position: 150, viewingStart: 0, playerSeconds: 150))
+    let resumed = try await PlaybackPreparation.prepare(item, on: normal, read: read).prepareStream(using: read)
+    XCTAssertEqual(resumed.stream.item.id, "cd2")
+    XCTAssertEqual(resumed.firstPart?.runtimeSeconds, 150)
+    read.include(.init(for: resumed, position: 80, viewingStart: 0, playerSeconds: 180))
+    let isolated = try await read.includingParts(item, on: session.connection)
+    XCTAssertEqual(isolated.parts.map(\.position), [0, 0])
+    XCTAssertFalse(isolated.parts.contains(where: \.played))
+    let plan = try await PlaybackPreparation.prepare(isolated, on: session.connection, read: read)
+    let first = try await plan.prepareStream(using: read)
+    XCTAssertEqual(first.stream.item.id, "m1")
+    XCTAssertNil(first.pendingFileDuration)
+    XCTAssertEqual(first.firstPart?.runtimeSeconds, 120.092)
+    XCTAssertNil(first.pendingUpdate)
+    let second = try await first.switchingPart(to: "cd2", using: read)
+    XCTAssertNil(second.pendingUpdate)
+    XCTAssertNil(second.pendingFileDuration)
+    XCTAssertEqual(second.savedPosition, 0)
+    XCTAssertTrue(second.stream.capabilities.isEmpty)
+    coordinator.endCurrentSession()
+  }
+
+  func testMissingOriginalUserIsolatesAllReadsPendingProgressAndWrites() async throws {
+    configureBinding(Self.invalidBinding)
+    let movie = #"{"Id":"m1","Type":"Movie","RunTimeTicks":72000000000,"UserData":{"Played":true,"LastPlayedDate":"2026-04-01T00:00:00Z","PlaybackPositionTicks":24000000000}}"#
+    PlaybackURLProtocol.stub.configure {
+      $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
+      $0.items["\(Self.lan)|m1"] = movie
+      $0.providerSearch["\(Self.lan)|tmdb.123"] = movie
+      $0.episodes["\(Self.lan)|s1"] = #"{"Items":[\#(movie)]}"#
+      $0.additionalParts["\(Self.lan)|m1"] = #"{"Items":[\#(movie)]}"#
+      $0.playbackInfo = #"""
+        {"PlaySessionId":"ps1","MediaSources":[{"Id":"src1","Container":"mkv","Protocol":"File",
+          "DefaultAudioStreamIndex":3,"DefaultSubtitleStreamIndex":4,
+          "MediaStreams":[{"Type":"Video","Codec":"hevc","Index":0},
+          {"Type":"Audio","Codec":"aac","Index":1,"IsDefault":true},
+          {"Type":"Audio","Codec":"aac","Index":3},{"Type":"Subtitle","Codec":"subrip","Index":4}]}]}
+        """#
+    }
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
+    let alert = try XCTUnwrap(coordinator.bindingConfirmation)
+    XCTAssertTrue(alert.message.contains("本次不保存观看进度"))
+    coordinator.respondToBindingWarning(alert.id, continuePlaying: true)
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.startSeconds, 0)
+    let connection = session.connection
+    XCTAssertEqual(connection.userID, "u-admin")
+    let raw = try await connection.item(id: "m1", timeout: nil)
+    let item = try XCTUnwrap(raw)
+    let batch = try await connection.items(ids: ["m1"])
+    let search = try await connection.items(matching: LibraryItemExpectation(mediaType: "电影", externalIDs: ["tmdb":"123"]))
+    let episodes = try await connection.episodes(seriesID: "s1")
+    let results = [item] + batch + search + episodes
+    XCTAssertEqual(results.count, 4)
+    for result in results {
+      XCTAssertEqual(result.resumePositionSeconds, 0)
+      XCTAssertFalse(result.played)
+      XCTAssertNil(result.lastPlayedAt)
+    }
+    let parts = try await connection.additionalParts(itemID: "m1", sourceID: nil)
+    let part = try XCTUnwrap(parts.first)
+    XCTAssertEqual(part.position, 0)
+    XCTAssertFalse(part.played)
+    XCTAssertNil(part.lastPlayedAt)
+
+    let stream = try await connection.prepareStream(for: item, version: .automatic)
+    XCTAssertTrue(stream.capabilities.isEmpty)
+    XCTAssertNil(stream.source.defaultAudioStreamIndex)
+    XCTAssertNil(stream.source.defaultSubtitleStreamIndex)
+    XCTAssertTrue(stream.source.tracks.contains { $0.serverStreamIndex == 1 && $0.isDefault })
+    let normal = try await stubEmbyConnection.prepareStream(for: item, version: .automatic)
+    XCTAssertEqual(normal.source.defaultAudioStreamIndex, 3)
+    XCTAssertEqual(normal.source.defaultSubtitleStreamIndex, 4)
+    let prior = PreparedPlayback(connection: stubEmbyConnection, stream: normal)
+    var read = PlaybackProgressRead(scope: coordinator.serverPoolForTesting.scope)
+    read.include(PlaybackReporter.Update(for: prior, position: 1500, viewingStart: 0, playerSeconds: 7200))
+    XCTAssertEqual(read.applying(to: item, on: prior.connection).resumePositionSeconds, 1500)
+    XCTAssertEqual(read.pendingUpdate(for: prior)?.progress.positionSeconds, 1500)
+    XCTAssertEqual(read.applying(to: item, on: connection).resumePositionSeconds, 0)
+    XCTAssertNil(read.pendingUpdate(for: session.playback))
+
+    session.itemDidLoadForTesting()
+    session.saveProgress()
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+    await connection.finish(stoppedItem())
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.contains("/Sessions/") || $0.url.path.hasSuffix("/UserData") })
+  }
+
+  func testDeletedAndRecreatedEmbyUserCannotInheritBoundAccount() async throws {
+    configureBinding(Self.validBinding)
+    var now = Date(timeIntervalSince1970: 1_000_000)
+    let coordinator = makeCoordinator(makeService(), now: { now })
+    let first = try await coordinator.playbackServerCatalog().serverForDirectItem(named: "emby")
+    let card = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1", destination: first.destination)
+    await run(coordinator, card)
+    XCTAssertEqual(coordinator.session?.userID, "u-guest")
+    coordinator.endCurrentSession()
+    now += PlaybackServerPool.connectionTTL + 1
+    PlaybackURLProtocol.stub.configure {
+      $0.bindings = Self.invalidBinding
+      $0.users = #"[{"Id":"u-admin","Name":"admin"},{"Id":"replacement","Name":"guest"}]"#
+    }
+    await run(coordinator, card)
+    XCTAssertNil(coordinator.session)
+    XCTAssertNil(coordinator.bindingConfirmation)
+    let current = try await coordinator.playbackServerCatalog().serverForDirectItem(named: "emby")
+    XCTAssertNotEqual(first.destination, current.destination)
+    XCTAssertNotEqual(first.identity, current.identity)
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "m1", destination: current.destination))
+    let alert = try XCTUnwrap(coordinator.bindingConfirmation)
+    XCTAssertTrue(alert.message.contains("本次不保存观看进度"))
+    coordinator.respondToBindingWarning(alert.id, continuePlaying: true)
+    XCTAssertEqual(coordinator.session?.userID, "u-admin")
+    XCTAssertEqual(coordinator.session?.startSeconds, 0)
+    XCTAssertEqual(bindingRequests.count, 2)
+    coordinator.endCurrentSession()
+
+    PlaybackURLProtocol.stub.configure { $0.bindings = Self.validBinding }
+    now += PlaybackServerPool.connectionTTL + 1
+    _ = await coordinator.libraryItemLinks(serverName: "emby", itemIDs: ["m1"])
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
+    let rebound = try XCTUnwrap(coordinator.session)
+    XCTAssertNil(coordinator.bindingConfirmation)
+    XCTAssertEqual(rebound.userID, "replacement")
+    XCTAssertEqual(rebound.startSeconds, 2400)
+    XCTAssertEqual(rebound.playback.stream.capabilities, .all)
+    XCTAssertEqual(bindingRequests.count, 3)
+    coordinator.endCurrentSession()
+  }
+
+  private func currentEmbyConnection(_ coordinator: PlaybackCoordinator) async throws -> any MediaServerConnection {
+    let pool = coordinator.serverPoolForTesting
+    return try await pool.withCatalog { catalog in
+      let server = try XCTUnwrap(catalog.playableServer(named: "emby"))
+      return try await pool.withConnection(to: server) { $0 }
+    }
+  }
+
+  func testReprobingAfterItemTimeoutRetainsReadOnlyBinding() async throws {
+    configureBinding(Self.invalidBinding)
+    PlaybackURLProtocol.stub.configure { $0.users = #"[{"Id":"u-admin","Name":"admin"}]"# }
+    let coordinator = makeCoordinator(makeService())
+    let pool = coordinator.serverPoolForTesting
+    var attempts = 0
+    let recovered = try await pool.withCatalog { catalog in
+      let server = try XCTUnwrap(catalog.playableServer(named: "emby"))
+      return try await pool.withConnection(to: server) { connection in
+        attempts += 1
+        if attempts == 1 {
+          XCTAssertFalse(connection.usesUserData)
+          PlaybackURLProtocol.stub.configure { $0.bindingStatus = 500 }
+          throw MediaServerError(server: "emby", operation: .readItem, reason: .unreachable)
+        }
+        return connection
+      }
+    }
+    XCTAssertEqual(attempts, 2)
+    XCTAssertEqual(bindingRequests.count, 2)
+    XCTAssertFalse(recovered.usesUserData)
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
+    let confirmation = try XCTUnwrap(coordinator.bindingConfirmation)
+    coordinator.respondToBindingWarning(confirmation.id, continuePlaying: true)
+    XCTAssertEqual(coordinator.session?.startSeconds, 0)
+    XCTAssertEqual(coordinator.session?.playback.stream.capabilities, [])
+    coordinator.endCurrentSession()
+  }
+
+  func testFallbackNameChangeRetainsBindingButRejectsOldCards() async throws {
+    for status in [200, 500] {
+      configureBinding(Self.invalidBinding)
+      PlaybackURLProtocol.stub.configure { $0.bindingStatus = 200 }
+      let coordinator = makeCoordinator(makeService())
+      let pool = coordinator.serverPoolForTesting
+      let original = try await currentEmbyConnection(coordinator)
+      XCTAssertEqual(original.userID, "u-guest")
+      let old = try XCTUnwrap(pool.takeBindingWarning(for: original))
+      PlaybackURLProtocol.stub.configure {
+        $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan))]"
+          .replacingOccurrences(of: #""username":"admin""#, with: #""username":"fallback""#)
+        $0.users = #"[{"Id":"u-alt","Name":"fallback"},{"Id":"replacement","Name":"guest"}]"#
+        $0.bindingStatus = status
+      }
+      _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
+      XCTAssertThrowsError(try pool.checkDestination(old.destination))
+      let current = try await currentEmbyConnection(coordinator)
+      XCTAssertEqual(current.userID, "u-alt")
+      XCTAssertFalse(current.usesUserData)
+      XCTAssertNil(pool.takeBindingWarning(for: current), "同服只提醒一次")
+    }
+  }
+
+  func testMissingPersonalUserNameDoesNotProveRebinding() async throws {
+    for (status, field) in [
+      ("bound", #","remote_username":null"#), ("invalid", ""), ("bound", #","remote_username":"""#),
+      ("invalid", #","remote_username":"  ""#),
+    ] {
+      configureBinding(Self.validBinding)
+      var now = Date(timeIntervalSince1970: 1_000_000)
+      let coordinator = makeCoordinator(makeService(), now: { now })
+      let original = try await currentEmbyConnection(coordinator)
+      XCTAssertEqual(original.userID, "u-guest")
+      PlaybackURLProtocol.stub.configure {
+        $0.bindings = #"[{"server":"emby","server_type":"emby","status":"\#(status)"\#(field)}]"#
+      }
+      now += PlaybackServerPool.connectionTTL + 1
+      let sparse = try await currentEmbyConnection(coordinator)
+      XCTAssertFalse(sparse.usesUserData)
+      XCTAssertEqual(coordinator.serverPoolForTesting.takeBindingWarning(for: sparse) != nil, status == "invalid")
+      PlaybackURLProtocol.stub.configure {
+        $0.bindings = Self.validBinding
+        $0.users = #"[{"Id":"u-admin","Name":"admin"},{"Id":"replacement","Name":"guest"}]"#
+      }
+      now += PlaybackServerPool.connectionTTL + 1
+      let replacement = try await currentEmbyConnection(coordinator)
+      XCTAssertFalse(replacement.usesUserData, "\(status) \(field)")
+    }
+  }
+
+  func testSameNameReplacementRequiresNewBindingEvenWhenTVMissesInvalidation() async throws {
+    func bound(_ timestamp: Int) -> String {
+      #"[{"server":"emby","server_type":"Emby","status":"bound","remote_username":"guest","updated_at":\#(timestamp)}]"#
+    }
+    configureBinding(bound(100))
+    var now = Date(timeIntervalSince1970: 1_000_000)
+    let coordinator = makeCoordinator(makeService(), now: { now })
+    let original = try await currentEmbyConnection(coordinator)
+    XCTAssertEqual(original.userID, "u-guest")
+    PlaybackURLProtocol.stub.configure {
+      $0.users = #"[{"Id":"u-admin","Name":"admin"},{"Id":"replacement","Name":"guest"}]"#
+    }
+    for (timestamp, rebound) in [(100, false), (90, false), (100, false), (101, true)] {
+      now += PlaybackServerPool.connectionTTL + 1
+      PlaybackURLProtocol.stub.configure { $0.bindings = bound(timestamp) }
+      let current = try await currentEmbyConnection(coordinator)
+      XCTAssertEqual(current.usesUserData, rebound)
+      XCTAssertEqual(current.userID, rebound ? "replacement" : "u-admin")
+      let stream = try await current.prepareStream(for: ServerMediaItem(id: "m1", kind: .movie), version: .automatic)
+      XCTAssertEqual(stream.progressNotice != nil, !rebound)
+    }
+    XCTAssertEqual(bindingRequests.count, 5)
+  }
+
+  func testOldConnectionWithSameUserIDCannotConsumeNewReadOnlyWarning() async throws {
+    configureBinding(Self.invalidBinding)
+    var now = Date(timeIntervalSince1970: 1_000_000)
+    let coordinator = makeCoordinator(makeService(), now: { now })
+    let original = try await currentEmbyConnection(coordinator)
+    XCTAssertTrue(original.usesUserData)
+    PlaybackURLProtocol.stub.configure { $0.users = #"[{"Id":"u-guest","Name":"admin"}]"# }
+    now += PlaybackServerPool.connectionTTL + 1
+    let current = try await currentEmbyConnection(coordinator)
+    XCTAssertEqual(original.userID, current.userID)
+    XCTAssertFalse(current.usesUserData)
+    let pool = coordinator.serverPoolForTesting
+    XCTAssertNil(pool.takeBindingWarning(for: original))
+    XCTAssertNotNil(pool.takeBindingWarning(for: current))
+    XCTAssertNil(pool.takeBindingWarning(for: current))
+  }
+
+  func testUnreadableBindingAllowsPlaybackWithoutUserDataUntilKnownStatusReturns() async throws {
+    configureBinding(#"[{"server":"emby","server_type":"Emby","status":"future","remote_username":"guest"}]"#)
+    var now = Date(timeIntervalSince1970: 1_000_000)
+    let coordinator = makeCoordinator(makeService(), now: { now })
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
+    await run(coordinator, target)
+    try await checkReadOnlyPlayback(coordinator)
+    now += PlaybackServerPool.connectionTTL + 1
+    PlaybackURLProtocol.stub.configure { $0.bindingStatus = 500 }
+    await run(coordinator, target)
+    try await checkReadOnlyPlayback(coordinator)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.path.contains("/Sessions/") || $0.url.path.hasSuffix("/UserData")
+    })
+    now += PlaybackServerPool.connectionTTL + 1
+    PlaybackURLProtocol.stub.configure {
+      $0.bindingStatus = 200
+      $0.bindings = Self.validBinding
+    }
+    _ = try await currentEmbyConnection(coordinator)
+    await run(coordinator, target)
+    XCTAssertEqual(coordinator.session?.userID, "u-guest")
+    XCTAssertEqual(coordinator.session?.startSeconds, 2400)
+    XCTAssertEqual(coordinator.session?.playback.stream.capabilities, .all)
+    coordinator.endCurrentSession()
+  }
+
+  func testDamagedBindingNeitherAuthorizesOldUserNorProvesSameNameRebinding() async throws {
+    configureBinding(Self.validBinding)
+    var now = Date(timeIntervalSince1970: 1_000_000)
+    let coordinator = makeCoordinator(makeService(), now: { now })
+    let original = try await currentEmbyConnection(coordinator)
+    XCTAssertEqual(original.userID, "u-guest")
+    PlaybackURLProtocol.stub.configure {
+      $0.bindings = #"[{"server":"emby","server_type":"emby","status":"bound","remote_username":42}]"#
+    }
+    now += PlaybackServerPool.connectionTTL + 1
+    let unreadable = try await currentEmbyConnection(coordinator)
+    XCTAssertFalse(unreadable.usesUserData)
+    XCTAssertNil(coordinator.serverPoolForTesting.takeBindingWarning(for: unreadable))
+    PlaybackURLProtocol.stub.configure {
+      $0.bindings = Self.validBinding
+      $0.users = #"[{"Id":"u-admin","Name":"admin"},{"Id":"replacement","Name":"guest"}]"#
+    }
+    now += PlaybackServerPool.connectionTTL + 1
+    let replacement = try await currentEmbyConnection(coordinator)
+    XCTAssertFalse(replacement.usesUserData)
+  }
+
+  func testMalformedDuplicateCannotMakeBindingLookUnique() async throws {
+    configureBinding("""
+      [{"server":"emby","server_type":"emby","status":"bound","remote_username":"guest"},
+       {"server":"emby","server_type":"Emby","status":"unknown"}]
+      """)
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
+    try await checkReadOnlyPlayback(coordinator)
+  }
+
+  func testAllDamagedBindingEntriesAreNotAnEmptyResponse() async throws {
+    configureBinding("[null,{}]")
+    let service = makeService()
+    do {
+      _ = try await service.fetchMediaServerBindings()
+      XCTFail("全部损坏的记录不能当成正常空列表")
+    } catch is DecodingError {}
+    PlaybackURLProtocol.stub.configure { $0.bindings = "[]" }
+    let empty = try await service.fetchMediaServerBindings()
+    XCTAssertTrue(empty.isEmpty)
+  }
+
+  func testBindingSupersedesFallbackAndAllNonPersonalStatusesClearInvalidBinding() async throws {
+    for status in ["unbound", "builtin", "unsupported"] {
+      configureBinding(Self.invalidBinding)
+      var now = Date(timeIntervalSince1970: 1_000_000)
+      let coordinator = makeCoordinator(makeService(), now: { now })
+      let original = try await currentEmbyConnection(coordinator)
+      XCTAssertEqual(original.userID, "u-guest")
+      let entry = #"{"server":"emby","server_type":"EMBY","status":"\#(status)"}"#
+      PlaybackURLProtocol.stub.configure { $0.bindings = "[\(entry)]" }
+      now += PlaybackServerPool.connectionTTL + 1
+      let fallback = try await currentEmbyConnection(coordinator)
+      XCTAssertEqual(fallback.userID, "u-admin", status)
+      XCTAssertTrue(fallback.usesUserData)
+      PlaybackURLProtocol.stub.configure {
+        $0.users = #"[{"Id":"new-admin","Name":"admin"}]"#
+        $0.bindings = #"[{"server":"emby","server_type":"Emby","status":"bound","remote_username":"admin"}]"#
+      }
+      now += PlaybackServerPool.connectionTTL + 1
+      let rebound = try await currentEmbyConnection(coordinator)
+      XCTAssertEqual(rebound.userID, "new-admin")
+      XCTAssertTrue(rebound.usesUserData, status)
+      PlaybackURLProtocol.stub.configure {
+        $0.bindings = #"[{"server":"emby","server_type":"emby","status":"invalid","remote_username":"guest"},\#(entry)]"#
+      }
+      now += PlaybackServerPool.connectionTTL + 1
+      let duplicate = try await currentEmbyConnection(coordinator)
+      XCTAssertTrue(duplicate.usesUserData, "重名回包不能取代上次核实的绑定")
+      XCTAssertNil(coordinator.serverPoolForTesting.takeBindingWarning(for: duplicate))
+    }
+  }
+
+  func testDowngradeRevertsToLegacySelectionOnlyAfterVersionIsConfirmed() async throws {
+    configureBinding(Self.invalidBinding)
+    PlaybackURLProtocol.stub.configure { $0.users = #"[{"Id":"u-admin","Name":"admin"}]"# }
+    let service = makeService()
+    var now = Date(timeIntervalSince1970: 1_000_000)
+    let coordinator = makeCoordinator(service, now: { now })
+    let original = try await currentEmbyConnection(coordinator)
+    XCTAssertFalse(original.usesUserData)
+    var pending = service.session
+    pending.backendVersion = pending.backendVersion.pending
+    service.configureFixture(pending, cookies: [])
+    now += PlaybackServerPool.connectionTTL + 1
+    let provisional = try await currentEmbyConnection(coordinator)
+    XCTAssertFalse(provisional.usesUserData)
+    XCTAssertNil(coordinator.serverPoolForTesting.takeBindingWarning(for: provisional))
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.16")
+    let legacy = try await currentEmbyConnection(coordinator)
+    XCTAssertEqual(legacy.userID, "u-admin")
+    XCTAssertTrue(legacy.usesUserData)
+    XCTAssertNil(coordinator.serverPoolForTesting.takeBindingWarning(for: legacy))
+    XCTAssertEqual(bindingRequests.count, 1)
+  }
+
+  func testDowngradeDoesNotGiveRecreatedUserAccessToOldProgress() async throws {
+    configureBinding(#"[{"server":"emby","server_type":"emby","status":"invalid","remote_username":"admin"}]"#)
+    let service = makeService()
+    var now = Date(timeIntervalSince1970: 1_000_000)
+    let coordinator = makeCoordinator(service, now: { now })
+    let original = try await currentEmbyConnection(coordinator)
+    XCTAssertEqual(original.userID, "u-admin")
+    PlaybackURLProtocol.stub.configure { $0.users = #"[{"Id":"replacement","Name":"admin"}]"# }
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.16")
+    for _ in 0..<2 {
+      let legacy = try await currentEmbyConnection(coordinator)
+      XCTAssertEqual(legacy.userID, "replacement")
+      XCTAssertFalse(legacy.usesUserData)
+      let stream = try await legacy.prepareStream(for: ServerMediaItem(id: "m1", kind: .movie), version: .automatic)
+      XCTAssertNotNil(stream.progressNotice)
+      XCTAssertNil(coordinator.serverPoolForTesting.takeBindingWarning(for: legacy))
+      now += PlaybackServerPool.connectionTTL + 1
+    }
+    XCTAssertEqual(bindingRequests.count, 1)
+  }
+
+  func testAmbiguousBoundUserIsReadOnlyAndMissingFallbackFailsNormally() async throws {
+    configureBinding(Self.validBinding)
+    PlaybackURLProtocol.stub.configure {
+      $0.users = #"[{"Id":"u-admin","Name":"admin"},{"Id":"one","Name":"guest"},{"Id":"two","Name":"guest"}]"#
+    }
+    let coordinator = makeCoordinator(makeService())
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
+    await run(coordinator, target)
+    XCTAssertNil(coordinator.bindingConfirmation)
+    XCTAssertEqual(coordinator.session?.userID, "u-admin")
+    XCTAssertEqual(coordinator.session?.connection.usesUserData, false)
+    coordinator.endCurrentSession()
+    PlaybackURLProtocol.stub.configure {
+      $0.users = "[]"
+      $0.bindings = Self.invalidBinding
+    }
+    let other = makeCoordinator(makeService())
+    await run(other, target)
+    XCTAssertNil(other.bindingConfirmation)
+    XCTAssertEqual(other.failure?.message, PlaybackError.noServerUser(server: "emby").errorDescription)
+  }
+
+  func testBindingPromptFollowsLoginInstanceAcrossTokenRotationAndAccountChange() async throws {
+    configureBinding(Self.invalidBinding)
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    await run(coordinator, target)
+    let first = try XCTUnwrap(coordinator.bindingConfirmation)
+    replacePlaybackAccount(on: service, switchingUser: false)
+    coordinator.respondToBindingWarning(first.id, continuePlaying: true)
+    XCTAssertEqual(coordinator.session?.userID, "u-guest")
+    coordinator.endCurrentSession()
+    await run(coordinator, target)
+    XCTAssertNil(coordinator.bindingConfirmation)
+    XCTAssertEqual(coordinator.session?.userID, "u-guest")
+    XCTAssertEqual(bindingRequests.count, 1)
+    coordinator.endCurrentSession()
+
+    let newLogin = makeService()
+    let other = makeCoordinator(newLogin)
+    await run(other, target)
+    let second = try XCTUnwrap(other.bindingConfirmation)
+    replacePlaybackAccount(on: newLogin, switchingUser: true)
+    other.respondToBindingWarning(second.id, continuePlaying: true)
+    XCTAssertFalse(other.isBusy)
+    XCTAssertNil(other.session)
+    XCTAssertEqual(bindingRequests.count, 2)
+  }
+
+  func testUnconfirmedVersionDoesNotQueryOrWarnUntilConfirmed() async throws {
+    configureBinding(Self.invalidBinding)
+    let service = makeService()
+    var pending = service.session
+    pending.backendVersion = pending.backendVersion.pending
+    service.configureFixture(pending, cookies: [])
+    XCTAssertNil(service.backendVersion.confirmed)
+    let coordinator = makeCoordinator(service)
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
+    await run(coordinator, target)
+    XCTAssertTrue(bindingRequests.isEmpty)
+    XCTAssertNil(coordinator.bindingConfirmation)
+    XCTAssertEqual(coordinator.session?.userID, "u-admin")
+    try await checkReadOnlyPlayback(coordinator)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.path.contains("/Sessions/") || $0.url.path.hasSuffix("/UserData")
+    })
+
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.0")
+    _ = try await coordinator.playbackServerCatalog()
+    _ = await coordinator.libraryItemLinks(serverName: "emby", itemIDs: ["m1"])
+    XCTAssertEqual(bindingRequests.count, 1)
+    await run(coordinator, target)
+    let alert = try XCTUnwrap(coordinator.bindingConfirmation)
+    coordinator.respondToBindingWarning(alert.id, continuePlaying: true)
+    XCTAssertEqual(coordinator.session?.userID, "u-guest")
+    coordinator.endCurrentSession()
+  }
+
+  func testDirectPendingVersionAndLegacyConnectionsDoNotShareWriteAccess() async throws {
+    configureBinding(Self.validBinding, version: "v3.2.16")
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
+    let legacy = try await currentEmbyConnection(coordinator)
+    XCTAssertTrue(legacy.usesUserData)
+    let pool = coordinator.serverPoolForTesting
+    let original = try XCTUnwrap(pool.currentServer(named: "emby"))
+
+    var pending = service.session
+    pending.backendVersion = pending.backendVersion.afterRefreshFailure
+    service.configureFixture(pending, cookies: [])
+    await run(coordinator, target)
+    try await checkReadOnlyPlayback(coordinator)
+    XCTAssertThrowsError(try pool.checkDestination(original.destination))
+    let provisional = try XCTUnwrap(pool.currentServer(named: "emby"))
+
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.16")
+    await run(coordinator, target)
+    XCTAssertThrowsError(try pool.checkDestination(provisional.destination))
+    XCTAssertEqual(coordinator.session?.userID, "u-admin")
+    XCTAssertEqual(coordinator.session?.startSeconds, 2400)
+    XCTAssertEqual(coordinator.session?.playback.stream.capabilities, .all)
+    XCTAssertTrue(bindingRequests.isEmpty)
+    coordinator.endCurrentSession()
+  }
+
+  func testPendingVersionKeepsVerifiedEmbyUserButRejectsSameNameReplacement() async throws {
+    configureBinding(Self.validBinding)
+    var now = Date()
+    let service = makeService()
+    let coordinator = makeCoordinator(service, now: { now })
+    _ = try await currentEmbyConnection(coordinator)
+    var pending = service.session
+    pending.backendVersion = pending.backendVersion.pending
+    service.configureFixture(pending, cookies: [])
+    now += PlaybackServerPool.connectionTTL + 1
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
+    await run(coordinator, target)
+    XCTAssertEqual(coordinator.session?.userID, "u-guest")
+    XCTAssertEqual(coordinator.session?.startSeconds, 2400)
+    XCTAssertEqual(coordinator.session?.playback.stream.capabilities, .all)
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+
+    now += PlaybackServerPool.connectionTTL + 1
+    PlaybackURLProtocol.stub.configure {
+      $0.users = #"[{"Id":"u-admin","Name":"admin"},{"Id":"replacement","Name":"guest"}]"#
+    }
+    _ = try await currentEmbyConnection(coordinator)
+    await run(coordinator, target)
+    try await checkReadOnlyPlayback(coordinator)
+    XCTAssertEqual(bindingRequests.count, 1)
+  }
+
+  func testBindingAlertCannotContinueAfterServerReplacement() async throws {
+    configureBinding(Self.invalidBinding)
+    let coordinator = makeCoordinator(makeService())
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
+    let alert = try XCTUnwrap(coordinator.bindingConfirmation)
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: "other.playback-tests.local"))]"
+    }
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
+    coordinator.respondToBindingWarning(alert.id, continuePlaying: true)
+    XCTAssertNil(coordinator.session)
+    XCTAssertFalse(coordinator.isBusy)
+    XCTAssertNotNil(coordinator.failure)
+  }
+
+  func testNonAdministratorOnOlderBackendCannotPlayAndSendsNoRequests() async {
     let coordinator = makeCoordinator(makeService(superUser: false))
     await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
-    XCTAssertEqual(coordinator.failure?.message, PlaybackError.notAllowed.errorDescription)
+    XCTAssertEqual(coordinator.failure?.message, PlaybackError.backendTooOld(minimum: "v3.3.2").errorDescription)
     XCTAssertFalse(coordinator.isResolving)
     XCTAssertNil(coordinator.session)
     XCTAssertTrue(PlaybackURLProtocol.stub.requests().isEmpty)
@@ -2908,9 +4060,9 @@ final class PlaybackCoordinatorTests: XCTestCase {
   func testSTRMSamplesUseEmbyStaticStreamAndClassify500() async throws {
     // 对应 403422 / 403423 / 403425。路径、会话和凭据都用替身；额外提供直连地址和请求头，确保不会转交。
     let variants = [
-      ("Http", "mkv", "http://127.0.0.1/source.mkv", "stream.mkv", "Emby 暂时读不到这个 STRM 指向的地址，请稍后再试"),
+      ("Http", "mkv", "http://127.0.0.1/source.mkv", "stream.mkv", "媒体服务器暂时读不到这个 STRM 指向的地址，请稍后再试"),
       ("File", "mkv", "/library/source.mkv", "stream.mkv", PlaybackFailureMessage.sourceRefused),
-      ("Http", "strm", "http://missing.invalid/404", "stream", "Emby 读不到这个 STRM 指向的地址，请检查链接是否有效"),
+      ("Http", "strm", "http://missing.invalid/404", "stream", "媒体服务器读不到这个 STRM 指向的地址，请检查链接是否有效"),
     ]
     for (proto, container, path, last, expected) in variants {
       let info = """
@@ -3876,7 +5028,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     }
     let coordinator = makeCoordinator(makeService())
     await run(coordinator, .serverItem(serverName: "jf", itemID: "m1"))
-    XCTAssertEqual(coordinator.failure?.message, PlaybackError.serverNotSupported("jf").errorDescription)
+    XCTAssertEqual(coordinator.failure?.message, PlaybackError.moviePilotTooOld("jf").errorDescription)
     XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.host == "lan.playback-tests.local" })
   }
 
@@ -4371,7 +5523,6 @@ final class PlaybackCoordinatorTests: XCTestCase {
       stream: PreparedStream(
         item: item, source: source, playSessionID: "ps1",
         primary: PlaybackRoute(
-          kind: .embyDirect,
           payload: PlaybackPayload(media: .url(URL(string: "http://lan.playback-tests.local/Videos/e1/stream.mkv")!))),
         fallbacks: [], capabilities: .all),
       positionSeconds: 60,
@@ -4806,12 +5957,11 @@ final class PlaybackCoordinatorTests: XCTestCase {
 
   /// 本地合成 UDF 蓝光镜像（压缩存储），两个单片段播放列表分别长 24 秒和 12 秒，各有两章。
   /// 画面为 ffmpeg 生成的黑场，音频为静音 AC-3。这里实际经过光盘解析、选轨、章节时间轴和重载。
-  func testDiscPlaybackReopensTitleReselectsTracksAndReturnsToMain() async throws {
+  private func discImageServer() async throws -> PlaybackHTTPFixture {
     let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "disc-selection", withExtension: "deflate"))
     let compressed = try XCTUnwrap(NSData(contentsOf: fixture))
     let image = try compressed.decompressed(using: .zlib) as Data
-    // 模拟实测的 Emby 响应。媒体类型 video/iso 本身不足以让引擎认盘，必须保留 URL 后缀。
-    let server = try await PlaybackHTTPFixture.start { request in
+    return try await PlaybackHTTPFixture.start { request in
       let field = request.split(whereSeparator: \.isNewline).first { $0.lowercased().hasPrefix("range:") }
       let bounds = field?.split(separator: "=").last?.split(separator: "-", omittingEmptySubsequences: false)
       let size = image.count
@@ -4823,6 +5973,76 @@ final class PlaybackCoordinatorTests: XCTestCase {
         + "Content-Range: bytes \(start)-\(end)/\(size)\r\nContent-Length: \(end - start + 1)\r\nConnection: close\r\n\r\n"
       return Data(headers.utf8) + image[start...end]
     }
+  }
+
+  func testDiscTitlesOnProtectedExtensionlessStream() async throws { try await checkProtectedDisc(container: "iso") }
+  func testDiscTitlesOnProtectedISOFile() async throws { try await checkProtectedDisc(suffix: ".iso") }
+  func testDiscTitlesOnProtectedIMGFile() async throws { try await checkProtectedDisc(suffix: ".IMG") }
+  func testDiscTitlesOnProtectedUDFFile() async throws { try await checkProtectedDisc(suffix: ".udf") }
+  func testDiscTitlesOnExtensionlessIMGStream() async throws { try await checkProtectedDisc(container: "img") }
+  func testDiscTitlesOnExtensionlessUDFStream() async throws { try await checkProtectedDisc(container: "UDF") }
+
+  private func checkProtectedDisc(suffix: String = "", container: String? = nil) async throws {
+    let server = try await discImageServer()
+    defer { server.cancel() }
+    let port = try XCTUnwrap(server.port)
+    let selection = try EmbyDirectPlay.select(from: [
+      EmbyMediaSource(id: "image", container: container, mediaStreams: [])
+    ]).get()
+    let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port.rawValue)/api/v1/mediaserver/stream\(suffix)?itemid=e1"))
+    let source = selection.source.serverSource()
+    let item = ServerMediaItem(id: "e1", kind: .episode)
+    let stream = PreparedStream(
+      item: item, source: source, playSessionID: "disc",
+      primary: PlaybackRoute(payload: PlaybackPayload(media: .url(url), headers: ["Cookie": "fixture"])), fallbacks: [], capabilities: .all)
+    let reporter = PlaybackReporter(scope: makePlaybackScope())
+    let session = PlaybackSession(
+      prepared: PreparedPlayback(connection: stubEmbyConnection, stream: stream), startPosition: 0,
+      reporter: reporter, trackStore: TrackMemoryStore(profile: nil), startup: .init(requested: .now))
+    let screen = MediaSession(
+      session: session, onExit: { _ in session.stop() }, onSwitchItem: { _, completion in completion(.discarded) })
+    let player = screen.enginePlayer
+    var decisions: [Int] = []
+    let observation = player.observe { event, _ in
+      if event == .tracksConfirmed(nil), let id = player.selectedDiscTitleID { decisions.append(id) }
+    }
+    var failure: String?
+    session.onFailure = { failure = $0.message }
+    defer {
+      observation.cancel()
+      screen.stop()
+    }
+    func waitForDisc(_ ready: () -> Bool) async throws {
+      for _ in 0..<500 where !ready() && failure == nil { try await Task.sleep(for: .milliseconds(20)) }
+      if let failure { return XCTFail("光盘标题载入失败，已确认的标题为 \(decisions)，错误为 \(failure)") }
+      XCTAssertTrue(ready(), "标题 \(String(describing: player.selectedDiscTitleID))，状态 \(player.status)，位置 \(player.position)，选轨 \(decisions)")
+    }
+
+    screen.start()
+    try await waitForDisc { decisions == [0] && screen.canSeek && player.firstFrameAt != nil }
+    guard failure == nil else { return }
+    XCTAssertGreaterThan(try XCTUnwrap(session.watchProgress(at: 12).durationSeconds), 20)
+    XCTAssertFalse(session.watchProgress(at: 12).completed)
+    XCTAssertTrue(session.watchProgress(at: 23).completed, "服务器没有片长时，按播放器给的正片时长判断")
+    XCTAssertEqual(player.discTitles.map(\.id), [0, 1])
+    XCTAssertEqual(player.discTitles.map(\.durationSeconds), [24, 12])
+    XCTAssertTrue(session.selectDiscTitle(1))
+    try await waitForDisc { decisions == [0, 1] && screen.canSeek }
+    guard failure == nil else { return }
+    XCTAssertEqual(player.selectedDiscTitleID, 1)
+    // 备用路由会从重开设置恢复标题。副标题没有正片的轨道来源。
+    player.retryRoute(stream.primary.payload)
+    try await waitForDisc { decisions == [0, 1, 1] && screen.canSeek }
+    guard failure == nil else { return }
+    XCTAssertEqual(player.selectedDiscTitleID, 1)
+    XCTAssertTrue(session.selectDiscTitle(0))
+    try await waitForDisc { decisions == [0, 1, 1, 0] && screen.canSeek }
+    guard failure == nil else { return }
+    XCTAssertEqual(player.selectedDiscTitleID, 0)
+  }
+
+  func testDiscPlaybackReopensTitleReselectsTracksAndReturnsToMain() async throws {
+    let server = try await discImageServer()
     defer { server.cancel() }
     let port = try XCTUnwrap(server.port)
     let client = EmbyClient(
@@ -4836,7 +6056,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let item = ServerMediaItem(id: "e1", kind: .episode)
     let stream = PreparedStream(
       item: item, source: source, playSessionID: "disc",
-      primary: PlaybackRoute(kind: .embyDirect, payload: PlaybackPayload(media: .url(url))), fallbacks: [], capabilities: .all)
+      primary: PlaybackRoute(payload: PlaybackPayload(media: .url(url))), fallbacks: [], capabilities: .all)
     let reporter = PlaybackReporter(scope: makePlaybackScope())
     let session = PlaybackSession(
       prepared: PreparedPlayback(connection: stubEmbyConnection, stream: stream), startPosition: 0,
@@ -4922,21 +6142,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
   /// 引擎对越界 `discTitleID` 会夹取回有效编号：重载返回后必须同步界面显示标题，并继续放出 `.positionConfirmed`，
   /// 不得因为 `selectedDiscTitleID != requested` 而永久卡住冻结的正片进度。
   func testDiscClampedTitleSyncsDisplayedTitleAndUnfreezesMainProgress() async throws {
-    let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "disc-selection", withExtension: "deflate"))
-    let compressed = try XCTUnwrap(NSData(contentsOf: fixture))
-    let image = try compressed.decompressed(using: .zlib) as Data
-    let server = try await PlaybackHTTPFixture.start { request in
-      let field = request.split(whereSeparator: \.isNewline).first { $0.lowercased().hasPrefix("range:") }
-      let bounds = field?.split(separator: "=").last?.split(separator: "-", omittingEmptySubsequences: false)
-      let size = image.count
-      guard let bounds, bounds.count == 2, let start = Int(bounds[0]), start >= 0, start < size else {
-        return Data("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
-      }
-      let end = max(start, min(Int(bounds[1]) ?? size - 1, size - 1))
-      let headers = "HTTP/1.1 206 Partial Content\r\nContent-Type: video/iso\r\nAccept-Ranges: bytes\r\n"
-        + "Content-Range: bytes \(start)-\(end)/\(size)\r\nContent-Length: \(end - start + 1)\r\nConnection: close\r\n\r\n"
-      return Data(headers.utf8) + image[start...end]
-    }
+    let server = try await discImageServer()
     defer { server.cancel() }
     let port = try XCTUnwrap(server.port)
     let client = EmbyClient(
@@ -4950,7 +6156,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let item = ServerMediaItem(id: "e1", kind: .episode)
     let stream = PreparedStream(
       item: item, source: source, playSessionID: "disc-clamp",
-      primary: PlaybackRoute(kind: .embyDirect, payload: PlaybackPayload(media: .url(url))), fallbacks: [], capabilities: .all)
+      primary: PlaybackRoute(payload: PlaybackPayload(media: .url(url))), fallbacks: [], capabilities: .all)
     let reporter = PlaybackReporter(scope: makePlaybackScope())
     let session = PlaybackSession(
       prepared: PreparedPlayback(connection: stubEmbyConnection, stream: stream), startPosition: 0,
@@ -5012,7 +6218,6 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let stream = PreparedStream(
       item: item, source: source, playSessionID: "disc-clamp-entry",
       primary: PlaybackRoute(
-        kind: .embyDirect,
         payload: PlaybackPayload(
           media: .url(try XCTUnwrap(URL(string: "http://lan.playback-tests.local/Videos/e1/stream.iso?Static=true"))),
           externalSubtitles: [external])),
@@ -7275,7 +8480,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     ])
     let stream = PreparedStream(
       item: ServerMediaItem(id: "m1", kind: .movie), source: source, playSessionID: "v",
-      primary: .init(kind: .embyDirect, payload: payload), fallbacks: [], capabilities: [])
+      primary: .init(payload: payload), fallbacks: [], capabilities: [])
     let session = PlaybackSession(
       prepared: PreparedPlayback(connection: stubEmbyConnection, stream: stream), startPosition: 0,
       reporter: PlaybackReporter(scope: makePlaybackScope()), trackStore: store, startup: .init(requested: .now))
@@ -7304,7 +8509,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     payload.externalSubtitles.insert(other, at: 0)
     let next = PreparedStream(
       version: old.version, playSessionID: "new",
-      primary: .init(kind: .embyDirect, payload: payload), fallbacks: [], capabilities: [])
+      primary: .init(payload: payload), fallbacks: [], capabilities: [])
     let playback = PreparedPlayback(
       connection: session.connection, stream: next,
       transition: .reopen(session.switchOrigin.restartPosition))
@@ -8697,7 +9902,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
         item: ServerMediaItem(id: "m1", kind: .movie, name: "片", runtimeSeconds: 6),
         source: ServerMediaSource(id: "src1", container: "mkv", runtimeSeconds: 6),
         playSessionID: "ps1",
-        primary: PlaybackRoute(kind: .embyDirect, payload: PlaybackPayload(media: .url(fixture))),
+        primary: PlaybackRoute(payload: PlaybackPayload(media: .url(fixture))),
         fallbacks: [], capabilities: .all),
       moviePilot: nil)
     let reporter = PlaybackReporter(scope: makePlaybackScope())
@@ -8867,7 +10072,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     ])
     let stream = PreparedStream(
       item: ServerMediaItem(id: "m1", kind: .movie), source: source, playSessionID: "v",
-      primary: .init(kind: .embyDirect, payload: payload), fallbacks: [], capabilities: .all)
+      primary: .init(payload: payload), fallbacks: [], capabilities: .all)
     let reporter = PlaybackReporter(scope: makePlaybackScope())
     let session = PlaybackSession(
       prepared: PreparedPlayback(connection: stubEmbyConnection, stream: stream), startPosition: 0,
@@ -8946,7 +10151,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     ])
     let stream = PreparedStream(
       item: ServerMediaItem(id: "m1", kind: .movie), source: source, playSessionID: "v",
-      primary: .init(kind: .embyDirect, payload: payload), fallbacks: [], capabilities: .all)
+      primary: .init(payload: payload), fallbacks: [], capabilities: .all)
     let reporter = PlaybackReporter(scope: makePlaybackScope())
     let session = PlaybackSession(
       prepared: PreparedPlayback(connection: stubEmbyConnection, stream: stream), startPosition: 0,
@@ -8990,7 +10195,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     ])
     let stream = PreparedStream(
       item: ServerMediaItem(id: "m1", kind: .movie), source: source, playSessionID: "v",
-      primary: .init(kind: .embyDirect, payload: payload), fallbacks: [], capabilities: .all)
+      primary: .init(payload: payload), fallbacks: [], capabilities: .all)
     let reporter = PlaybackReporter(scope: makePlaybackScope())
     let session = PlaybackSession(
       prepared: PreparedPlayback(connection: stubEmbyConnection, stream: stream), startPosition: 0,
@@ -9034,7 +10239,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
         media: .url(URL(string: "http://lan.playback-tests.local/Videos/\(item.id)/stream.mkv")!))
       let stream = PreparedStream(
         item: item, source: source, playSessionID: "style-\(item.id)",
-        primary: PlaybackRoute(kind: .embyDirect, payload: payload), fallbacks: [],
+        primary: PlaybackRoute(payload: payload), fallbacks: [],
         capabilities: .all)
       let reporter = PlaybackReporter(scope: makePlaybackScope())
       let session = PlaybackSession(
@@ -9142,7 +10347,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
       media: .url(URL(string: "http://lan.playback-tests.local/Videos/m5/stream.mkv")!))
     let stream = PreparedStream(
       item: movie, source: source, playSessionID: "style-default",
-      primary: PlaybackRoute(kind: .embyDirect, payload: payload), fallbacks: [], capabilities: .all)
+      primary: PlaybackRoute(payload: payload), fallbacks: [], capabilities: .all)
     let reporter = PlaybackReporter(scope: makePlaybackScope())
     let session = PlaybackSession(
       prepared: PreparedPlayback(connection: stubEmbyConnection, stream: stream), startPosition: 0,
@@ -9173,7 +10378,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
       media: .url(URL(string: "http://lan.playback-tests.local/Videos/m1/stream.mkv")!))
     let stream = PreparedStream(
       item: ServerMediaItem(id: "m1", kind: .movie), source: source,
-      playSessionID: "style-live", primary: PlaybackRoute(kind: .embyDirect, payload: payload),
+      playSessionID: "style-live", primary: PlaybackRoute(payload: payload),
       fallbacks: [], capabilities: .all)
     let reporter = PlaybackReporter(scope: PlaybackScope(apiService: service))
     let session = PlaybackSession(
@@ -9205,7 +10410,6 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let stream = PreparedStream(
       item: item, source: source, playSessionID: "disc-style",
       primary: PlaybackRoute(
-        kind: .embyDirect,
         payload: PlaybackPayload(
           media: .url(URL(string: "http://lan.playback-tests.local/Videos/e1/stream.iso?Static=true")!))),
       fallbacks: [], capabilities: .all)
@@ -9259,7 +10463,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let stream = PreparedStream(
       item: ServerMediaItem(id: "e1", kind: .episode, seriesID: "s1"),
       source: source, playSessionID: "v",
-      primary: .init(kind: .embyDirect, payload: PlaybackPayload(media: .url(fixture))), fallbacks: [], capabilities: .all)
+      primary: .init(payload: PlaybackPayload(media: .url(fixture))), fallbacks: [], capabilities: .all)
     let reporter = PlaybackReporter(scope: makePlaybackScope())
     let session = PlaybackSession(prepared: PreparedPlayback(connection: stubEmbyConnection, stream: stream),
       startPosition: 0, reporter: reporter, trackStore: .init(profile: nil), startup: .init(requested: .now))
@@ -9298,7 +10502,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
       let store = TrackMemoryStore(profile: "a", defaults: defaults)
       let stream = PreparedStream(
         item: ServerMediaItem(id: "m1", kind: .movie), source: source, playSessionID: "dup",
-        primary: .init(kind: .embyDirect, payload: PlaybackPayload(media: .url(fixture))), fallbacks: [], capabilities: .all)
+        primary: .init(payload: PlaybackPayload(media: .url(fixture))), fallbacks: [], capabilities: .all)
       let session = PlaybackSession(
         prepared: PreparedPlayback(connection: stubEmbyConnection, stream: stream),
         startPosition: 0, reporter: reporter, trackStore: store, startup: .init(requested: .now))
@@ -9347,7 +10551,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
       let stream = PreparedStream(
         item: ServerMediaItem(id: item, kind: .episode, seriesID: "s1"),
         source: source, playSessionID: version,
-        primary: .init(kind: .embyDirect, payload: PlaybackPayload(media: .url(video))), fallbacks: [], capabilities: .all)
+        primary: .init(payload: PlaybackPayload(media: .url(video))), fallbacks: [], capabilities: .all)
       return PreparedPlayback(connection: stubEmbyConnection, stream: stream, transition: transition)
     }
     let reporter = PlaybackReporter(scope: makePlaybackScope())
@@ -9411,7 +10615,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
 
   func testQueuedTrackChangesSurviveTimeUpdatesAndStop() async throws {
     let reporter = PlaybackReporter(scope: makePlaybackScope())
-    let item = PlaybackReporter.Item(server: stubEmbyConnection.reportingServer, userID: "u", itemID: "i")
+    let item = PlaybackReporter.Item(identity: .init(server: stubEmbyConnection.reportingIdentity.server, userID: "u"), itemID: "i")
     var sent: [String] = []
     reporter.enqueue(.start, for: item) { sent.append("start") }
     reporter.enqueue(.tracks, for: item) { sent.append("initial") }
@@ -9719,9 +10923,12 @@ extension PlaybackCoordinatorTests {
   }
 
   /// Emby 上的一集：`tmdb` 是 TMDB 单集 ID，`season`/`episode` 是文件的季集号。
-  private static func embyEpisode(_ id: String, season: Int, episode: Int, tmdb: Int?) -> String {
+  private static func embyEpisode(
+    _ id: String, season: Int, episode: Int, tmdb: Int?, withPath: Bool = false
+  ) -> String {
+    let path = withPath ? #","Path":"/series/Season \#(season)/\#(id).mkv""# : ""
     let ids = tmdb.map { #","ProviderIds":{"Tmdb":"\#($0)"}"# } ?? ""
-    return #"{"Id":"\#(id)","Type":"Episode","Name":"Emby 集名","SeriesName":"长风渡","ParentIndexNumber":\#(season),"IndexNumber":\#(episode)\#(ids)}"#
+    return #"{"Id":"\#(id)","Type":"Episode","Name":"Emby 集名","SeriesName":"长风渡","ParentIndexNumber":\#(season),"IndexNumber":\#(episode)\#(ids)\#(path)}"#
   }
 
   /// 适配器转换后的同一集。
@@ -9888,7 +11095,7 @@ extension PlaybackCoordinatorTests {
 
   func testServerEpisodeWithoutTMDBIDIsMatchedByDefaultNumberingAndPlays() async throws {
     // 详情页看的是剧集组，文件按默认顺序命名为第 2 季第 3 集、没有 TMDB 单集 ID：按默认顺序对上组内第 10 集（555），不确定。
-    configureLibraryWithoutEpisodeIDs(Self.embyEpisode("e-s2e3", season: 2, episode: 3, tmdb: nil))
+    configureLibraryWithoutEpisodeIDs(Self.embyEpisode("e-s2e3", season: 2, episode: 3, tmdb: nil, withPath: true))
     let coordinator = makeCoordinator(makeService())
     let availability = await coordinator.episodeAvailability(for: [try groupEpisode(0)], context: context())
     XCTAssertEqual(
@@ -10771,13 +11978,13 @@ extension PlaybackCoordinatorTests {
 
   func testForcedRereadOnSeveralServersAsksForTransferRecordsOnce() async throws {
     // 两台服务器上的文件都没有 TMDB 单集编号：强制重读时两台的集都重读，这部剧的整理记录只重读一次，两台共用。
-    configureLibraryWithoutEpisodeIDs(Self.embyEpisode("e-s2e3", season: 2, episode: 3, tmdb: nil))
+    configureLibraryWithoutEpisodeIDs(Self.embyEpisode("e-s2e3", season: 2, episode: 3, tmdb: nil, withPath: true))
     let second = "lan2.playback-tests.local"
     PlaybackURLProtocol.stub.configure {
       $0.mediaServers =
         "[\(Self.embyServer(name: "emby", host: Self.lan)),\(Self.embyServer(name: "emby2", host: second))]"
       $0.providerSearch["\(second)|tmdb.100"] = Self.series(id: "t1")
-      $0.episodes["\(second)|t1"] = Self.embyEpisodes(Self.embyEpisode("f1", season: 2, episode: 4, tmdb: nil))
+      $0.episodes["\(second)|t1"] = Self.embyEpisodes(Self.embyEpisode("f1", season: 2, episode: 4, tmdb: nil, withPath: true))
       $0.transferHistoryPages = ["长风渡*|1": Self.transferPage([Self.transferRecord(mediaID: "100")], total: 1)]
     }
     let coordinator = makeCoordinator(makeService())
@@ -11350,7 +12557,7 @@ extension PlaybackCoordinatorTests {
     let availability = await coordinator.episodeAvailability(for: [try groupEpisode(0)], context: context())
     XCTAssertNil(availability, "旧后端不显示每集的播放状态")
     await run(coordinator, .episode(try queued(0), accepting: .numberMatches))
-    XCTAssertEqual(coordinator.failure?.message, PlaybackError.backendTooOld.errorDescription)
+    XCTAssertEqual(coordinator.failure?.message, PlaybackError.backendTooOld(minimum: "v3.2.6").errorDescription)
     XCTAssertTrue(PlaybackURLProtocol.stub.requests().isEmpty, "不发任何请求")
   }
 
@@ -12936,6 +14143,45 @@ extension PlaybackCoordinatorTests {
 
   // MARK: 「最近添加」卡片带去详情页的跳转快照
 
+  func testLatestUnrecognizedSeriesCardPlaysTheUnfinishedEpisode() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan))]"
+      $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
+      $0.mediaDetails["/api/v1/mediaserver/latest"] =
+        #"[{"item_id":"s1","title":"未刮削剧集","type":"电视剧","item_type":"Series","server_type":"emby"}]"#
+      $0.mediaDetails["/api/v1/media/search"] = "[]"
+      $0.mediaDetails["/api/v1/media/recognize"] = #"{"media_info":null}"#
+      $0.items["\(Self.lan)|s1"] = #"{"Id":"s1","Name":"未刮削剧集","Type":"Series"}"#
+      $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(
+        #"{"Id":"e1","Type":"Episode","ParentIndexNumber":1,"IndexNumber":1,"UserData":{"Played":true}}"#,
+        #"{"Id":"e2","Type":"Episode","ParentIndexNumber":1,"IndexNumber":2,"RunTimeTicks":72000000000,"UserData":{"PlaybackPositionTicks":18000000000}}"#)
+      $0.playbackInfo = Self.playbackInfo()
+    }
+    let service = makeSessionOwnedPlaybackService()
+    let home = HomeViewModel(apiService: service)
+    await home.refreshData(includeContinueWatching: false)
+    let card = try XCTUnwrap(home.latestMedia.first)
+    XCTAssertEqual(card.playbackKind, .series)
+    XCTAssertFalse(home.opensMediaServerApp(card, server: "emby"))
+    try await waitUntil { home.playsDirectly(card, server: "emby") }
+    let destination = await home.cardDestination(
+      for: card, server: "emby", origin: home.mediaServerDestination(named: "emby"),
+      using: MediaActionHandler(apiService: service), source: nil)
+    guard case .play(let target) = destination else { return XCTFail("未识别的整剧应从卡片起播") }
+    let coordinator = service.sessionScope.playbackCoordinator
+    await run(coordinator, target)
+    defer { coordinator.endCurrentSession() }
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.item.id, "e2")
+    XCTAssertEqual(session.startSeconds, 1800)
+    let paths = PlaybackURLProtocol.stub.requests().map(\.url.path)
+    XCTAssertTrue(paths.contains("/api/v1/media/search"))
+    XCTAssertTrue(paths.contains("/api/v1/media/recognize"))
+    XCTAssertTrue(paths.contains("/Shows/s1/Episodes"))
+    XCTAssertEqual(paths.filter { $0.hasSuffix("/PlaybackInfo") }, ["/Items/e2/PlaybackInfo"])
+  }
+
   /// 按下时现读：条目自己带 TMDB 编号的卡片，跳转快照算已确认；按片名识别出编号的不算。
   /// 两张卡都带上自己的播放线索。
   func testLatestCardConfirmsJumpOnlyByItemOwnTmdbID() async throws {
@@ -13192,12 +14438,16 @@ extension PlaybackCoordinatorTests {
     viewModel.cancelForPop()
   }
 
+  private final class DetailPlaybackClock {
+    var now = Date(timeIntervalSince1970: 1_000_000)
+  }
+
   /// 默认顺序第 1 季两集（TMDB 单集 11、12），带 `withSeason2` 时还有第 2 季两集（21、22）；Emby 上的集由 `episodes` 给出。
   /// 详情页带季信息，能按集对应。
   private func makeContinueWatchingDetailViewModel(
     _ episodes: String..., withSeason2: Bool = false, season2Readable: Bool = true, seasonInfo custom: String? = nil,
     prewarmTiming: PlaybackPrewarmTiming = .init(),
-    configure: (inout PlaybackStub.Scenario) -> Void = { _ in }
+    clock: DetailPlaybackClock? = nil, configure: (inout PlaybackStub.Scenario) -> Void = { _ in }
   ) throws
     -> (MediaDetailViewModel, APIService)
   {
@@ -13224,7 +14474,7 @@ extension PlaybackCoordinatorTests {
     service.makePlaybackCoordinatorForTesting = {
       PlaybackCoordinator(
         apiService: $0, mediaServerSession: PlaybackURLProtocol.session, isEnabledInSettings: { true },
-        tmdbDirectory: OfflineTmdbDirectory(), prewarmTiming: prewarmTiming)
+        tmdbDirectory: OfflineTmdbDirectory(), prewarmTiming: prewarmTiming, now: { clock?.now ?? Date() })
     }
     let seasons = try JSONDecoder().decode([TmdbSeason].self, from: Data(seasonInfo.utf8))
     let detail = MediaInfo(
@@ -13565,6 +14815,114 @@ extension PlaybackCoordinatorTests {
     try await replaceLibraryServer(coordinator)
     await run(coordinator, try XCTUnwrap(movie))
     assertStalePlaybackStopped(coordinator)
+  }
+
+  func testHeaderRecomputesResumeAfterBindingChange() async throws {
+    try await checkHeaderAfterBindingChange(position: 1800)
+  }
+
+  func testHeaderRecomputesNextEpisodeAfterBindingChange() async throws {
+    try await checkHeaderAfterBindingChange(position: 0)
+  }
+
+  func testHeaderRecomputesWhenSameUserIDBecomesReadOnly() async throws {
+    try await checkHeaderAfterBindingChange(position: 1800, readOnly: true)
+  }
+
+  private func checkHeaderAfterBindingChange(position: Int, readOnly: Bool = false) async throws {
+    backendVersion = "v3.3.0"
+    let clock = DetailPlaybackClock()
+    let first = Self.watchedEpisode("e1", episode: 1, tmdb: 11, played: true)
+    let second = Self.watchedEpisode("e2", episode: 2, tmdb: 12, position: position)
+    let (model, service) = try makeContinueWatchingDetailViewModel(first, second, clock: clock) {
+      $0.users = #"[{"Id":"u-admin","Name":"admin"},{"Id":"u-guest","Name":"guest"}]"#
+      $0.bindings = Self.validBinding
+      $0.playbackInfo = Self.playbackInfo()
+    }
+    let coordinator = service.sessionScope.playbackCoordinator
+    defer {
+      model.cancelForPop()
+      coordinator.endCurrentSession()
+    }
+    try await waitUntil { model.seriesPlayAction != nil }
+    guard case .play(.episode(let queued, _))? = model.seriesPlayAction?.action else {
+      return XCTFail("原用户应已定位第 2 集")
+    }
+    XCTAssertEqual(queued.episode.tmdbEpisodeID, 12)
+    XCTAssertEqual(queued.preferredFile != nil, position > 0)
+    let e1 = Self.watchedEpisode("e1", episode: 1, tmdb: 11)
+    let e2 = Self.watchedEpisode("e2", episode: 2, tmdb: 12)
+    PlaybackURLProtocol.stub.configure {
+      if readOnly {
+        $0.bindings = #"[{"server":"emby","server_type":"emby","remote_username":null,"status":"bound"}]"#
+        $0.users = #"[{"Id":"u-guest","Name":"guest","Policy":{"IsAdministrator":true}}]"#
+      } else {
+        $0.bindings = #"[{"server":"emby","server_type":"emby","remote_username":"admin","status":"bound"}]"#
+        $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(e1, e2)
+      }
+      $0.items["\(Self.lan)|e1"] = e1
+      $0.items["\(Self.lan)|e2"] = e2
+    }
+    clock.now += PlaybackServerPool.connectionTTL + 1
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    XCTAssertNil(coordinator.session)
+    XCTAssertNil(coordinator.bindingConfirmation)
+    XCTAssertTrue(playbackTokens("/PlaybackInfo").isEmpty)
+    guard coordinator.failure != nil else { return XCTFail("换人后应中止旧的自动选集") }
+    coordinator.failure = nil
+    try await waitUntil {
+      guard case .play(.episode(let fresh, _))? = model.seriesPlayAction?.action else { return false }
+      return fresh.episode.tmdbEpisodeID == 11
+    }
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    XCTAssertEqual(coordinator.session?.userID, readOnly ? "u-guest" : "u-admin")
+    XCTAssertEqual(coordinator.session?.playback.connection.usesUserData, !readOnly)
+    XCTAssertEqual(coordinator.session?.episode?.episode.tmdbEpisodeID, 11)
+    coordinator.endCurrentSession()
+
+    let manual = QueuedEpisode(context: queued.context, episode: queued.episode, seasonEpisodes: queued.seasonEpisodes)
+    await run(coordinator, .episode(manual, accepting: .confirmedOnly))
+    XCTAssertEqual(coordinator.session?.episode?.episode.tmdbEpisodeID, 12, "手选仍能按外部编号找到同一集")
+  }
+
+  func testBindingConfirmationRejectsStaleProgressFromAnotherServer() async throws {
+    backendVersion = "v3.3.0"
+    let first = Self.watchedEpisode("e1", episode: 1, tmdb: 11, played: true)
+    let second = Self.watchedEpisode("e2", episode: 2, tmdb: 12)
+    let nas = Self.embyServer(name: "nas2", host: Self.nas2, key: "nas-key")
+    let (model, service) = try makeContinueWatchingDetailViewModel(first) {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan)),\(nas)]"
+      $0.bindings = """
+        [{"server":"emby","server_type":"emby","status":"unbound"},
+         {"server":"nas2","server_type":"emby","remote_username":"admin","status":"invalid"}]
+        """
+      $0.providerSearch["\(Self.nas2)|tmdb.100"] = Self.series()
+      $0.items["\(Self.nas2)|s1"] = Self.series()
+      $0.episodes["\(Self.nas2)|s1"] = Self.embyEpisodes(second)
+      $0.items["\(Self.nas2)|e2"] = second
+      $0.playbackInfo = Self.playbackInfo()
+    }
+    let coordinator = service.sessionScope.playbackCoordinator
+    defer {
+      model.cancelForPop()
+      coordinator.endCurrentSession()
+    }
+    try await waitUntil { model.seriesPlayAction != nil }
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    let alert = try XCTUnwrap(coordinator.bindingConfirmation)
+    XCTAssertEqual(playbackTokens("/PlaybackInfo"), ["nas-key"])
+    let reads = model.seriesProgressLoadCountForTesting
+    configurePlaybackServers(nas)
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
+    coordinator.respondToBindingWarning(alert.id, continuePlaying: true)
+    XCTAssertNil(coordinator.session)
+    XCTAssertFalse(coordinator.isBusy)
+    XCTAssertNotNil(coordinator.failure)
+    XCTAssertGreaterThan(model.seriesProgressLoadCountForTesting, reads)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.contains("/Sessions/") })
   }
 
   func testMatchedEpisodeRejectsSameNameReplacement() async throws {
@@ -15603,7 +16961,7 @@ extension PlaybackCoordinatorTests {
     // 同一会话里确认的版本低于应用内播放要求：可用性拒绝也要先停掉预热计时。
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.5")
     coordinator.play(target, prewarm: true)
-    XCTAssertEqual(coordinator.failure?.message, PlaybackError.backendTooOld.errorDescription)
+    XCTAssertEqual(coordinator.failure?.message, PlaybackError.backendTooOld(minimum: "v3.2.6").errorDescription)
     XCTAssertFalse(coordinator.hasPendingPrewarmFocusForTesting, "被拒绝的播放也要停掉预热计时")
   }
 
@@ -16374,6 +17732,51 @@ extension PlaybackCoordinatorTests {
     coordinator.endCurrentSession()
   }
 
+  func testConflictingContinueWatchingTypeUsesTitleForDetailAndSearch() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    configureBinding(Self.validBinding, version: "v3.3.2")
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/mediaserver/playing"] =
+        #"[{"id":"/library/metadata/42","title":"原片","type":"电影","server_type":"Plex","percent":22}]"#
+      $0.items["\(Self.lan)|42"] = Self.movie(id: "42", tmdb: "222")
+      $0.mediaDetails["/api/v1/media/search"] =
+        #"[{"tmdb_id":444,"source":"themoviedb","media_id":"444","title":"原片","type":"电影"}]"#
+    }
+    let service = makeSessionOwnedPlaybackService()
+    let home = HomeViewModel(apiService: service)
+    await home.refreshContinueWatching()
+    let card = try XCTUnwrap(home.continueWatching.first)
+    let origin = try XCTUnwrap(home.mediaServerDestination(named: "emby"))
+    XCTAssertEqual(card.playbackItemID, "42")
+    XCTAssertEqual(home.continueWatchingAction(for: card, server: "emby"), .detail)
+    let info = await home.continueWatchingMediaInfo(for: card, server: "emby", origin: origin)
+    XCTAssertEqual(info?.title, "原片")
+    XCTAssertNil(info?.tmdb_id)
+    let detail = await home.continueWatchingDetailTarget(
+      for: card, server: "emby", origin: origin, using: MediaActionHandler(apiService: service), source: nil)
+    XCTAssertEqual(detail?.tmdb_id, 444)
+    XCTAssertTrue(playbackTokens("/Items/42").isEmpty)
+  }
+
+  func testMatchingContinueWatchingTypeCanIdentifyWhenInAppPlaybackIsOff() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    UserDefaults.standard.set(false, forKey: PlaybackPreferences.inAppPlaybackKey)
+    configureBinding(Self.validBinding)
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/mediaserver/playing"] =
+        #"[{"item_id":"42","title":"原片","type":"电影","server_type":"Emby","percent":22}]"#
+      $0.items["\(Self.lan)|42"] = Self.movie(id: "42", tmdb: "222")
+    }
+    let service = makeSessionOwnedPlaybackService()
+    let home = HomeViewModel(apiService: service)
+    await home.refreshContinueWatching()
+    let card = try XCTUnwrap(home.continueWatching.first)
+    XCTAssertNil(home.inAppPlaybackItemID(card, server: "emby"))
+    let info = await home.continueWatchingMediaInfo(for: card, server: "emby")
+    XCTAssertEqual(info?.tmdb_id, 222)
+    XCTAssertEqual(playbackTokens("/Items/42"), ["emby-key"])
+  }
+
   /// 首页仍然显示旧卡。原地址读文件返回 401，重读配置后可能是原服务器的新密钥，也可能已经是另一台。
   private func checkHomeResumeAfterKeyRejection(focus: Bool, replaced: Bool) async throws {
     enableInAppPlaybackPreferenceForTest()
@@ -17038,7 +18441,13 @@ extension PlaybackCoordinatorTests {
     let serverName = "emby"
     let capabilities: ConnectionCapabilities
     let userID = "u-admin"
-    var reportingServer: URL { URL(string: "http://lan.playback-tests.local")! }
+    var additionalPartsCache: AdditionalPartsCachePolicy = .independent
+    var filePreparation: PlaybackFilePreparation = .withContext
+    var namespace: String?
+    var reportingIdentity: PlaybackReportingIdentity {
+      .init(server: URL(string: "http://lan.playback-tests.local")!, userID: userID, namespace: namespace)
+    }
+    var filesByID: [String: ServerMediaItem] = [:]
     private let itemToReturn: ServerMediaItem?
     private(set) var batchLookupCalls = 0
     private(set) var itemLookupCalls = 0
@@ -17059,7 +18468,7 @@ extension PlaybackCoordinatorTests {
 
     func item(id: String, timeout: TimeInterval?) async throws -> ServerMediaItem? {
       itemLookupCalls += 1
-      return itemToReturn
+      return filesByID[id] ?? itemToReturn
     }
     func items(ids: [String]) async throws -> [ServerMediaItem] {
       batchLookupCalls += 1
@@ -17070,8 +18479,8 @@ extension PlaybackCoordinatorTests {
       return []
     }
     func episodes(seriesID: String) async throws -> [ServerMediaItem] { [] }
-    func additionalParts(itemID: String) async throws -> [PlaybackPart] {
-      try await playback?.additionalParts(itemID: itemID) ?? []
+    func additionalParts(itemID: String, sourceID: String?) async throws -> [PlaybackPart] {
+      try await playback?.additionalParts(itemID: itemID, sourceID: sourceID) ?? []
     }
     func playbackVersions(for item: ServerMediaItem, isPlayback: Bool) async throws -> PlaybackVersions {
       guard let playback else { throw PlaybackError.noPlayableServer }
@@ -17099,11 +18508,11 @@ extension PlaybackCoordinatorTests {
       }
     }
     func report(
-      _ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool,
-      tracks: PlaybackTrackIndices
+      _ event: PlaybackReportEvent, for stream: PreparedStream, position: PlaybackReportPosition,
+      isPaused: Bool, tracks: PlaybackTrackIndices
     ) async throws {}
     func finish(_ ending: PlaybackEnd) async { endings.append(ending) }
-    func saveProgress(_ stream: PreparedStream, progress: WatchProgress) async { saves.append(progress) }
+    func saveProgress(_ stream: PreparedStream, progress: WatchProgress, tracks: PlaybackTrackIndices) async { saves.append(progress) }
     func trickplayTileURL(itemID: String, width: Int, index: Int, mediaSourceID: String) -> URL? { nil }
   }
 
@@ -17112,7 +18521,6 @@ extension PlaybackCoordinatorTests {
     return PreparedStream(
       item: ServerMediaItem(id: itemID, kind: .episode), source: source, playSessionID: "ps1",
       primary: PlaybackRoute(
-        kind: .embyDirect,
         payload: PlaybackPayload(media: .url(URL(string: "http://lan.playback-tests.local/Videos/\(itemID)/stream.mkv")!))),
       fallbacks: [], capabilities: capabilities)
   }
@@ -17137,6 +18545,7 @@ extension PlaybackCoordinatorTests {
   func testStreamWithoutWriteCapabilitiesSendsNoReportsOrProgress() async throws {
     let (session, reporter) = cappedSession([])
     session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(120, isPlaying: true))
     session.saveProgress()
     session.stop()
     await reporter.waitForQueued()
@@ -17146,6 +18555,7 @@ extension PlaybackCoordinatorTests {
   func testStreamReportsStopWithoutWritingProgress() async throws {
     let (session, reporter) = cappedSession([.reportsSession])
     session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(120, isPlaying: true))
     session.saveProgress()
     session.stop()
     await reporter.waitForQueued()
@@ -17162,6 +18572,7 @@ extension PlaybackCoordinatorTests {
     }
     let (session, reporter) = cappedSession([.writesProgress])
     session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(120, isPlaying: true))
     session.saveProgress()
     await reporter.waitForQueued()
     XCTAssertEqual(
@@ -17183,6 +18594,105 @@ extension PlaybackCoordinatorTests {
       PlaybackURLProtocol.stub.requests().map { "\($0.method) \($0.url.path)" },
       ["GET /Users/u-admin/Items/e1", "POST /Users/u-admin/Items/e1/UserData"],
       "只有写回能力时，停止不报停止上报、仍写回观看进度")
+  }
+
+  func testFilePreparationUsesConnectionPolicyForPrewarmAndQueue() async throws {
+    configureResumableEpisode()
+    let coordinator = makeCoordinator(makeService(), prewarmTiming: .init(focusDelay: .milliseconds(1)))
+    let connection = CapabilityStubConnection(capabilities: .all, playback: stubEmbyConnection)
+    connection.filesByID = [
+      "e1": ServerMediaItem(id: "e1", kind: .episode, seasonNumber: 1, episodeNumber: 2, seriesID: "s1"),
+      "s1": ServerMediaItem(id: "s1", kind: .series, externalIDs: ["tmdb": "100"]),
+    ]
+    connection.filePreparation = .itemOnly
+    coordinator.serverPoolForTesting.connectionOverrideForTesting = { _ in connection }
+    let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
+    coordinator.focusPrewarm(target)
+    try await waitUntil { !coordinator.hasPendingPrewarmFocusForTesting }
+    XCTAssertEqual(connection.itemLookupCalls, 1)
+    XCTAssertEqual(mediaDetailReads(), 0)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.mediaDetailGate = gate }
+    await run(coordinator, target, prewarm: true)
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertNil(session.episode)
+    XCTAssertEqual(connection.preparedFiles, ["e1"])
+    let load = try XCTUnwrap(session.episodeContextLoad)
+    gate.signal()
+    await load.value
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 12)
+    XCTAssertEqual(mediaDetailReads(), 1)
+    coordinator.endCurrentSession()
+  }
+
+  func testScanDoesNotExpandFromOwnerWithoutLibraryManagement() async throws {
+    configureTwoServersWithSeriesOnTheFirst()
+    let coordinator = makeCoordinator(makeService())
+    let owner = CapabilityStubConnection(capabilities: .all)
+    let other = EmbyServerConnection(
+      serverName: "nas2",
+      client: EmbyClient(
+        baseURL: try XCTUnwrap(URL(string: "http://\(Self.nas2)")), apiKey: "key", deviceID: "device",
+        session: PlaybackURLProtocol.session),
+      userID: "u-admin")
+    coordinator.serverPoolForTesting.connectionOverrideForTesting = {
+      if $0.name == "emby" { return owner }
+      return other
+    }
+    let source = context(group: nil, libraryServer: "emby")
+    await coordinator.requestLibraryScan(context: source, scope: .located(Self.organizedFile))
+    await coordinator.requestLibraryScan(context: source, scope: .everything)
+    XCTAssertTrue(refreshRequests().isEmpty)
+    XCTAssertEqual(owner.matchingLookupCalls, 0)
+    XCTAssertEqual(owner.itemLookupCalls, 0)
+    PlaybackURLProtocol.stub.configure { $0.providerSearch["\(Self.nas2)|tmdb.100"] = Self.series(id: "copy") }
+    await coordinator.requestLibraryScan(context: source, scope: .located(Self.organizedFile))
+    XCTAssertEqual(refreshRequests(), ["\(Self.nas2)/Items/copy/Refresh?Recursive=true"])
+  }
+
+  func testEpisodeSummaryChecksMissingPartCountIndependentlyOfConnectionType() async throws {
+    var first = ServerMediaItem(id: "e1", kind: .episode, seasonNumber: 1, episodeNumber: 1, played: true, seriesID: "s")
+    first.isEpisodeSummary = true
+    let second = ServerMediaItem(id: "e2", kind: .episode, seasonNumber: 1, episodeNumber: 2, seriesID: "s")
+    let connection = CapabilityStubConnection(capabilities: .all)
+    let read = PlaybackProgressRead(scope: makePlaybackScope())
+    let unresolved = try await read.includingParts([first, second], on: connection, checkingContinuation: true)
+    XCTAssertEqual(connection.itemLookupCalls, 1)
+    XCTAssertEqual(PlaybackEpisodeProgress.upNext(in: unresolved)?.episode.id, "e1")
+    first.partCount = 1
+    let known = try await read.includingParts([first, second], on: connection, checkingContinuation: true)
+    XCTAssertEqual(connection.itemLookupCalls, 1)
+    XCTAssertEqual(PlaybackEpisodeProgress.upNext(in: known)?.episode.id, "e2")
+  }
+
+  func testDerivedPartsDoNotExtendCachedProgress() async throws {
+    let (coordinator, connection, root) = makeVersionPartFixture()
+    connection.additionalPartsCache = .derivedFromItem
+    let read = coordinator.reporterForTesting.progressRead
+    let first = try await read.includingParts(root, on: connection)
+    XCTAssertEqual(first.parts.last?.position, 70)
+    PlaybackURLProtocol.stub.configure {
+      $0.additionalParts["\(Self.lan)|200"] = Self.embyEpisodes(
+        #"{"Id":"201","Type":"Video","RunTimeTicks":1100000000,"UserData":{"PlaybackPositionTicks":820000000}}"#)
+    }
+    let fresh = try await read.includingParts(root, on: connection)
+    XCTAssertEqual(fresh.parts.last?.position, 82)
+    XCTAssertEqual(partRequests.count, 2)
+  }
+
+  func testReportQueueUsesConnectionIdentityForCoalescing() async throws {
+    let one = CapabilityStubConnection(capabilities: [])
+    let two = CapabilityStubConnection(capabilities: [])
+    one.namespace = "A"
+    two.namespace = "B"
+    let reporter = PlaybackReporter(scope: makePlaybackScope())
+    var sent = [String]()
+    reporter.enqueue(.progress, for: .file("42", on: one)) { sent.append("A") }
+    reporter.enqueue(.progress, for: .file("42", on: two)) { sent.append("B") }
+    reporter.enqueue(.progress, for: .file("42", on: one)) { sent.append("A2") }
+    await reporter.waitForQueued()
+    XCTAssertEqual(sent, ["B", "A2"])
   }
 
   func testConnectionWithoutExternalIDSearchFallsBackToItemID() async throws {
@@ -17208,7 +18718,7 @@ extension PlaybackCoordinatorTests {
     let reporter = coordinator.reporterForTesting
     let gate = QueryGate()
     defer { gate.continuation?.resume() }
-    let blocker = PlaybackReporter.Item(server: session.connection.reportingServer, userID: "u-admin", itemID: "e1")
+    let blocker = PlaybackReporter.Item.file("e1", on: session.connection)
     reporter.enqueue(.start, for: blocker) {
       await withCheckedContinuation { gate.continuation = $0 }
     }
@@ -17251,7 +18761,7 @@ extension PlaybackCoordinatorTests {
     services.append(service)
     let scope = PlaybackScope(apiService: service)
     let reporter = PlaybackReporter(scope: scope)
-    let item = PlaybackReporter.Item(server: URL(string: "http://lan.playback-tests.local")!, userID: "u", itemID: "i")
+    let item = PlaybackReporter.Item(identity: .init(server: URL(string: "http://lan.playback-tests.local")!, userID: "u"), itemID: "i")
     let gate = QueryGate()
     defer { gate.continuation?.resume() }
     var ran: [String] = []
@@ -17444,7 +18954,7 @@ extension PlaybackCoordinatorTests {
     let service = makeSessionOwnedPlaybackService()
     let coordinator = service.sessionScope.playbackCoordinator
     let reporter = coordinator.reporterForTesting
-    let item = PlaybackReporter.Item(server: try XCTUnwrap(URL(string: Self.mpBase)), userID: "u-admin", itemID: "s1")
+    let item = PlaybackReporter.Item(identity: .init(server: try XCTUnwrap(URL(string: Self.mpBase)), userID: "u-admin"), itemID: "s1")
     var ran = 0
     reporter.enqueue(.progress, for: item) { ran += 1 }
     await reporter.waitForQueued()
@@ -17490,7 +19000,7 @@ extension PlaybackCoordinatorTests {
       XCTAssertFalse(reporter.scope.canContinue, "\(change)：旧播放作用域已作废")
       var ran = false
       let item = PlaybackReporter.Item(
-        server: try XCTUnwrap(URL(string: Self.mpBase)), userID: "u-admin", itemID: "s1")
+        identity: .init(server: try XCTUnwrap(URL(string: Self.mpBase)), userID: "u-admin"), itemID: "s1")
       reporter.enqueue(.progress, for: item) { ran = true }
       await reporter.waitForQueued()
       XCTAssertFalse(ran, "\(change)：旧作用域排入的上报不发")
@@ -17510,6 +19020,17 @@ private final class PlaybackStub: @unchecked Sendable {
 
   struct Scenario {
     var mediaServers = "[]"
+    var clients = "[]"
+    /// MP 浏览接口。按配置名、条目和季区分响应，便于核对同号隔离。
+    var browse: [String: String] = [:]
+    var browseStatus: [String: Int] = [:]
+    var browseGates: [String: DispatchSemaphore] = [:]
+    var progressReceipts: [String: String] = [:]
+    var progressGates: [String: DispatchSemaphore] = [:]
+    var playedStatus = 200
+    var bindings: String?
+    var bindingStatus = 200
+    var bindingGate: DispatchSemaphore?
     var publicSystemInfo: [String: String] = [:]
     var unreachableHosts: Set<String> = []
     var transportSecurityHosts: Set<String> = []
@@ -17560,6 +19081,8 @@ private final class PlaybackStub: @unchecked Sendable {
     var mediaSeasonsGate: DispatchSemaphore?
     /// MoviePilot 媒体详情（`/api/v1/media/{id}`）：路径 → 详情 JSON；没列出的回 404。
     var mediaDetails: [String: String] = [:]
+    /// 字幕下载也可能返回未编码为文字的 PGS。
+    var subtitleBytes: Data?
     /// 卡住 MoviePilot 媒体详情的查询
     var mediaDetailGate: DispatchSemaphore?
     /// 只卡住 `mediaDetails` 里某一个路径（如按片名识别的搜索），其余照常回
@@ -17662,6 +19185,32 @@ private final class PlaybackURLProtocol: URLProtocol {
     if host == "mp.playback-tests.local" {
       if url.path == "/api/v1/system/setting/MediaServers" {
         respond(200, #"{"value":\#(scenario.mediaServers)}"#, after: scenario.mediaServersGate)
+      } else if url.path == "/api/v1/mediaserver/clients" {
+        respond(200, scenario.clients)
+      } else if url.path == "/api/v1/mediaserver/playing", let name = URLComponents(
+        url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "server" })?.value,
+        let body = scenario.browse[name + "|playing"] {
+        let key = name + "|playing"
+        respond(scenario.browseStatus[key] ?? 200, body, after: scenario.browseGates[key])
+      } else if url.path == "/api/v1/mediaserver/progress" {
+        let fields = try? JSONSerialization.jsonObject(with: recorded.body) as? [String: Any]
+        let event = fields?["event_name"] as? String ?? ""
+        let receipt = scenario.progressReceipts[event] ?? #"{"success":true,"data":{"reported":true,"mode":"session","needs_account_bind":false}}"#
+        respond(200, receipt, after: scenario.progressGates[event])
+      } else if url.path == "/api/v1/mediaserver/played" {
+        respond(scenario.playedStatus, #"{"success":true,"data":true}"#)
+      } else if ["/api/v1/mediaserver/detail", "/api/v1/mediaserver/seasons", "/api/v1/mediaserver/season-episodes",
+                 "/api/v1/mediaserver/stream-info"].contains(url.path) {
+        let params = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        func param(_ name: String) -> String? { params.first { $0.name == name }?.value }
+        let key = [param("server"), url.lastPathComponent, param("itemid"), param("season_id") ?? param("season") ?? param("media_source_id")]
+          .compactMap { $0 }.joined(separator: "|")
+        let data = scenario.browse[key]
+        let status = scenario.browseStatus[key] ?? (data == nil ? 404 : 200)
+        let body = status == 403 ? data ?? "{}" : #"{"success":true,"data":\#(data ?? "null")}"#
+        respond(status, body, after: scenario.browseGates[key])
+      } else if url.path == "/api/v1/mediaserver/account-bindings" {
+        respond(scenario.bindingStatus, #"{"success":true,"data":\#(scenario.bindings ?? "[]")}"#, after: scenario.bindingGate)
       } else if let episodes = url.query.flatMap({ scenario.tmdbEpisodes["\(url.path)?\($0)"] })
         ?? scenario.tmdbEpisodes[url.path]
       {
@@ -17680,6 +19229,8 @@ private final class PlaybackURLProtocol: URLProtocol {
         respond(200, scenario.mediaServerExists)
       } else if url.path.hasPrefix("/api/v1/mediaserver/play/"), let play = scenario.mediaServerPlay {
         respond(200, play, after: scenario.mediaServerPlayGate)
+      } else if url.path == "/api/v1/mediaserver/stream-subtitle", let bytes = scenario.subtitleBytes {
+        respond(200, bytes, contentType: "application/octet-stream")
       } else if let detail = scenario.mediaDetails[url.path] {
         respond(200, detail, after: scenario.mediaDetailGates[url.path] ?? scenario.mediaDetailGate)
       } else {
@@ -17804,11 +19355,21 @@ private final class PlaybackURLProtocol: URLProtocol {
   }
 
   private func respond(_ status: Int, _ body: String) {
+    respond(status, Data(body.utf8), contentType: "application/json")
+  }
+
+  private func respond(_ status: Int, _ body: Data, contentType: String) {
     let response = HTTPURLResponse(
       url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
-      headerFields: ["Content-Type": "application/json"])!
+      headerFields: ["Content-Type": contentType])!
     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-    client?.urlProtocol(self, didLoad: Data(body.utf8))
+    if request.url?.lastPathComponent == "stream-subtitle" {
+      for offset in stride(from: 0, to: body.count, by: 65536) {
+        client?.urlProtocol(self, didLoad: body.subdata(in: offset..<min(body.count, offset + 65536)))
+      }
+    } else {
+      client?.urlProtocol(self, didLoad: body)
+    }
     client?.urlProtocolDidFinishLoading(self)
   }
 
@@ -17836,7 +19397,7 @@ extension PlaybackCoordinatorTests {
     let service = makeSessionOwnedPlaybackService()
     let coordinator = service.sessionScope.playbackCoordinator
     let gate = QueryGate()
-    let key = PlaybackReporter.Item(server: try XCTUnwrap(URL(string: Self.mpBase)), userID: "u-admin", itemID: "s1")
+    let key = PlaybackReporter.Item(identity: .init(server: try XCTUnwrap(URL(string: Self.mpBase)), userID: "u-admin"), itemID: "s1")
     coordinator.reporterForTesting.enqueue(.finish, for: key) {
       await withCheckedContinuation { gate.continuation = $0 }
     }
@@ -18063,7 +19624,7 @@ extension PlaybackCoordinatorTests {
   private func checkTransferLookupDuringRenewal(_ outcome: TransferLookupOutcome) async throws {
     // 成功时只能靠重发拿到的整理记录匹配。再次被拒时还有服务器上的季集号可供判断。
     configureLibraryWithoutEpisodeIDs(outcome == .recovered
-      ? Self.unnumberedFile : Self.embyEpisode("unnumbered", season: 2, episode: 3, tmdb: nil))
+      ? Self.unnumberedFile : Self.embyEpisode("unnumbered", season: 2, episode: 3, tmdb: nil, withPath: true))
     let service = makeSessionOwnedPlaybackService()
     let coordinator = service.sessionScope.playbackCoordinator
     let episode = try groupEpisode(0)
@@ -18972,6 +20533,145 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(connection.endings.last?.progress?.itemID, "200")
   }
 
+  func testIndependentFirstPendingMeasurementKeepsUnfinishedFirstBeforeLaterPart() async throws {
+    let (coordinator, connection, root) = makeVersionPartFixture()
+    let (screen, _) = try await measuredIndependentFirst(coordinator, root: root, change: .same)
+    let reporter = coordinator.reporterForTesting
+    let gate = QueryGate()
+    defer { gate.continuation?.resume(); screen.stop(); coordinator.endCurrentSession() }
+    reporter.enqueue(.start, for: screen.session.playback.progressKey.primary) {
+      await withCheckedContinuation { gate.continuation = $0 }
+    }
+    try await waitUntil { gate.continuation != nil }
+    screen.stop()
+    let preview = try await reporter.progressRead.includingParts(root, on: connection)
+    XCTAssertEqual(preview.parts.first?.completed, false)
+    XCTAssertTrue(preview.watchState.resumes)
+    XCTAssertEqual(preview.watchState.watchedSeconds, 115)
+    XCTAssertEqual(connection.preparedFiles, ["200"])
+
+    await run(coordinator, .serverItem(serverName: "emby", itemID: root.id))
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertTrue(reporter.hasPendingProgress)
+    XCTAssertEqual(connection.preparedFiles, ["200", "200"])
+    XCTAssertEqual(session.playback.savedPosition, 115)
+    let next = partScreen(coordinator, session).0
+    await session.partLoad?.value
+    XCTAssertEqual(session.startSeconds, 115)
+    XCTAssertEqual(next.enginePlayer.loadedStartTime, 115)
+    XCTAssertEqual(session.playback.durationSeconds(playerSeconds: nil), 180)
+    XCTAssertEqual(session.item.parts.first?.runtimeSeconds, 180)
+    next.stop()
+    gate.continuation?.resume()
+    gate.continuation = nil
+    await reporter.waitForQueued()
+    XCTAssertEqual(connection.endings.last?.progress?.itemID, "200")
+    XCTAssertEqual(connection.endings.last?.progress?.positionSeconds, 115)
+    XCTAssertEqual(connection.endings.last?.progress?.durationSeconds, 180)
+  }
+
+  func testIndependentFirstPendingMeasurementResumesWhenAllLaterPartsAreDone() async throws {
+    try await checkPendingIndependentFirst(laterPlayed: true)
+  }
+
+  func testIndependentFirstReopenRequiresUniqueMatchingFileSource() async throws {
+    for change in [FirstSourceChange.replaced, .duplicateBefore, .duplicateAfter] {
+      PlaybackURLProtocol.stub.reset()
+      try await checkPendingIndependentFirst(laterPlayed: false, change: change)
+    }
+  }
+
+  private enum FirstSourceChange { case same, replaced, duplicateBefore, duplicateAfter }
+
+  private func configureFirstFileSource(_ change: FirstSourceChange, before: Bool) {
+    guard change != .same else { return }
+    let id = change == .replaced && !before ? "new-file-200" : "file-200"
+    let duplicate = change == (before ? .duplicateBefore : .duplicateAfter)
+    let other = duplicate ? #",{"Id":"file-200","Protocol":"Rtmp","Container":"mkv"}"# : ""
+    PlaybackURLProtocol.stub.configure {
+      $0.playbackInfoByItem["\(Self.lan)|200"] =
+        #"{"MediaSources":[{"Id":"\#(id)","Container":"mkv","RunTimeTicks":1200000000}\#(other)]}"#
+    }
+  }
+
+  /// 版本 B 指向文件 200。115 秒按声明的 120 秒算已看完，按实测的 180 秒仍可续播。
+  private func measuredIndependentFirst(
+    _ coordinator: PlaybackCoordinator, root: ServerMediaItem, change: FirstSourceChange
+  ) async throws -> (MediaSession, EngineSignalsStandIn) {
+    configureFirstFileSource(change, before: true)
+    await run(coordinator, .serverItem(serverName: "emby", itemID: root.id))
+    let session = try XCTUnwrap(coordinator.session)
+    let (screen, engine) = partScreen(coordinator, session)
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    await session.partLoad?.value
+    engine.duration = 180
+    engine.finishReading(chapters: [])
+    try await waitUntil { screen.canControlPlayback && screen.enginePlayer.settledDuration == 180 }
+    session.handleCurrent(.positionConfirmed(115, isPlaying: true))
+    XCTAssertEqual(session.playback.versionSource.id, "B")
+    XCTAssertEqual(session.mediaSource.id, "file-200")
+    XCTAssertFalse(session.watchProgress(at: 115).completed)
+    return (screen, engine)
+  }
+
+  private func checkPendingIndependentFirst(laterPlayed: Bool, change: FirstSourceChange = .same) async throws {
+    let (coordinator, connection, root) = makeVersionPartFixture()
+    if laterPlayed {
+      PlaybackURLProtocol.stub.configure {
+        $0.additionalParts["\(Self.lan)|200"] = Self.embyEpisodes(
+          #"{"Id":"201","Type":"Video","RunTimeTicks":1100000000,"UserData":{"Played":true}}"#)
+      }
+    }
+    let (screen, _) = try await measuredIndependentFirst(coordinator, root: root, change: change)
+    let reporter = coordinator.reporterForTesting
+    screen.stop()
+    let read = reporter.progressRead
+    XCTAssertTrue(reporter.hasPendingProgress)
+    await reporter.waitForQueued()
+
+    // 本轮读取已冻结。即使写回先结束，预览和重新取流也要核对同一份观看记录。
+    configureFirstFileSource(change, before: false)
+    let preview = try await read.includingParts(root, on: connection)
+    XCTAssertEqual(preview.parts.first?.completed, false)
+    XCTAssertTrue(preview.watchState.resumes)
+    XCTAssertEqual(preview.watchState.watchedSeconds, laterPlayed ? 225 : 115)
+    let plan = try await PlaybackPreparation.prepare(root, on: connection, read: read)
+    let next = try await plan.prepareStream(using: read)
+    XCTAssertEqual(connection.preparedFiles, ["200", "200"])
+    XCTAssertEqual(next.savedPosition, 115)
+    XCTAssertEqual(next.firstPart?.runtimeSeconds, change == .same ? 180 : 120)
+    XCTAssertEqual(next.transition.resolve(in: next).seconds, change == .same ? 115 : 0)
+    XCTAssertEqual(next.pendingUpdate?.progress.positionSeconds, 115)
+  }
+
+  func testReturningToIndependentFirstChecksActualSourceEvenWithSameMenuVersion() async throws {
+    for change in [FirstSourceChange.same, .replaced, .duplicateBefore, .duplicateAfter] {
+      PlaybackURLProtocol.stub.reset()
+      let (coordinator, connection, root) = makeVersionPartFixture()
+      let (screen, engine) = try await measuredIndependentFirst(coordinator, root: root, change: change)
+      defer { screen.stop() }
+      screen.selectPart("201")
+      await coordinator.switchTaskForTesting?.value
+      try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+      engine.duration = 110
+      engine.finishReading(chapters: [])
+      try await waitUntil { screen.canControlPlayback }
+      configureFirstFileSource(change, before: false)
+      screen.selectPart("200")
+      await coordinator.switchTaskForTesting?.value
+      XCTAssertEqual(connection.preparedFiles, ["200", "201", "200"])
+      XCTAssertEqual(screen.session.playback.versionSource.id, "B")
+      XCTAssertEqual(screen.session.mediaSource.id, change == .replaced ? "new-file-200" : "file-200")
+      XCTAssertEqual(screen.session.playback.savedPosition, 115)
+      XCTAssertEqual(screen.session.playback.durationSeconds(playerSeconds: nil), change == .same ? 180 : 120)
+      XCTAssertEqual(screen.session.item.parts.first?.runtimeSeconds, change == .same ? 180 : 120)
+      XCTAssertEqual(screen.session.startSeconds, change == .same ? 115 : 0)
+      XCTAssertEqual(screen.enginePlayer.loadedStartTime, change == .same ? 115 : nil)
+      screen.stop()
+      await coordinator.reporterForTesting.waitForQueued()
+    }
+  }
+
   func testIndependentFirstFileCanFallBackButLaterPartCannot() async throws {
     for firstPlayed in [false, true] {
       PlaybackURLProtocol.stub.reset()
@@ -19135,7 +20835,7 @@ extension PlaybackCoordinatorTests {
       XCTAssertEqual(session.playback.stream.item.id, initialFile)
       session.itemDidLoadForTesting()
       let reporter = coordinator.reporterForTesting
-      let file = PlaybackReporter.Item(server: connection.reportingServer, userID: connection.userID, itemID: "300")
+      let file = PlaybackReporter.Item.file("300", on: connection)
       reporter.enqueue(.saveProgress, for: file, update: update) {
         await connection.saveProgress(prior.stream, progress: update.progress)
       }
@@ -21352,5 +23052,4437 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(session.startSeconds, 79)
     XCTAssertEqual(partRequests.count, 1)
     coordinator.endCurrentSession()
+  }
+}
+
+extension PlaybackCoordinatorTests {
+  private static let mpLibrary = #"{"name":"mp","type":"jellyfin","enabled":true}"#
+  private static let mpMovie =
+    #"{"item_id":"42","item_type":"Movie","title":"电影","duration_ms":7200000,"resume_position_ms":61000,"media_sources":[{"id":"v42","name":"正片","container":"mkv","streams":[{"type":"video","width":1920,"codec":"h264"},{"type":"audio","index":1,"language":"zh","is_default":true},{"type":"subtitle","index":2,"is_external":true,"is_forced":true,"subtitle_id":"sub"}]}],"chapters":[{"start_ms":15500,"title":"第二章"}]}"#
+
+  @MainActor private final class MPStreamRequests {
+    var selected: [String] = []
+    var gate: QueryGate?
+    var connector: MoviePilotConnector {
+      MoviePilotConnector { [self] client, version, source in
+        selected.append("\(client.server.name)|\(version.firstFileID)|\(source.id)")
+        if let gate { await withCheckedContinuation { gate.continuation = $0 } }
+        let video = try XCTUnwrap(Bundle(for: PlaybackCoordinatorTests.self).url(forResource: "track-selection", withExtension: "mkv"))
+        let payload = PlaybackPayload(media: .url(video))
+        return PreparedStream(
+          version: version, playSessionID: nil, primary: .init(payload: payload),
+          fallbacks: [], capabilities: [])
+      }
+    }
+  }
+
+  private static func mpBound(_ type: String = "jellyfin", server: String = "mp") -> String {
+    #"{"server":"\#(server)","server_type":"\#(type)","status":"bound","remote_username":"A","updated_at":100}"#
+  }
+
+  private func mpPlayback(
+    servers: [String] = [mpLibrary], admin: Bool = true, version: String = "v3.3.7", canExplore: Bool = false,
+    now: @escaping () -> Date = Date.init
+  ) -> (PlaybackCoordinator, APIService, MPStreamRequests) {
+    backendVersion = version
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(servers.joined(separator: ","))]"
+      $0.clients = $0.mediaServers
+      if $0.bindings == nil { $0.bindings = "[\(Self.mpBound())]" }
+      $0.browse["mp|detail|42"] = Self.mpMovie
+    }
+    let api = makeService(superUser: admin, permissions: canExplore ? ["discovery": true] : nil)
+    let streams = MPStreamRequests()
+    api.makePlaybackCoordinatorForTesting = {
+      let coordinator = PlaybackCoordinator(
+        apiService: $0, mediaServerSession: PlaybackURLProtocol.session, isEnabledInSettings: { true },
+        tmdbDirectory: OfflineTmdbDirectory(), prewarmTiming: .init(focusDelay: .milliseconds(1)), now: now)
+      coordinator.serverPoolForTesting.moviePilotConnector = streams.connector
+      return coordinator
+    }
+    services.append(api)
+    return (api.sessionScope.playbackCoordinator, api, streams)
+  }
+
+  private func mpConnection(_ coordinator: PlaybackCoordinator, server name: String = "mp") async throws -> any MediaServerConnection {
+    let pool = coordinator.serverPoolForTesting
+    return try await pool.withCatalog { catalog in
+      try await pool.withConnection(to: XCTUnwrap(catalog.playableServer(named: name))) { $0 }
+    }
+  }
+
+  private var mpReads: [PlaybackStub.Recorded] {
+    PlaybackURLProtocol.stub.requests().filter { ["detail", "seasons", "season-episodes"].contains($0.url.lastPathComponent) }
+  }
+
+  private func mpQuery(_ read: PlaybackStub.Recorded) -> [String: String] {
+    let params = URLComponents(url: read.url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+    return Dictionary(params.map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { _, _ in "duplicate" })
+  }
+
+  private func assertNoAdministrativePlaybackRequests(file: StaticString = #filePath, line: UInt = #line) {
+    let forbidden = PlaybackURLProtocol.stub.requests().filter {
+      let path = $0.url.path
+      return $0.url.host != "mp.playback-tests.local" || path.hasPrefix("/api/v1/system/setting/MediaServers")
+        || path == "/api/v1/system/env" || path.hasPrefix("/api/v1/mediaserver/play/")
+        || path.hasPrefix("/api/v1/history/transfer")
+    }
+    XCTAssertEqual(forbidden.map(\.url.path), [], file: file, line: line)
+  }
+
+  func testNonAdminHomeUsesClientsThroughStreamingAndProgressWithoutExplore() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, _) = mpPlayback(admin: false, version: "v3.3.2")
+    coordinator.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
+    XCTAssertFalse(api.accessPolicy.canViewDetails)
+    let cards = #"[{"id":"42","title":"电影","type":"电影","server_type":"jellyfin"}]"#
+    PlaybackURLProtocol.stub.configure {
+      $0.clients = #"[{"name":"mp","type":"jellyfin"},{"name":"off","type":"emby","enabled":false}]"#
+      $0.mediaDetails["/api/v1/mediaserver/latest"] = cards
+      $0.browse["mp|playing"] = cards
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest()
+    }
+    let home = HomeViewModel(apiService: api)
+    await home.loadData()
+    XCTAssertEqual(home.inAppPlayableServers, ["mp"])
+    let recent = try XCTUnwrap(home.latestMedia.first)
+    let resume = try XCTUnwrap(home.continueWatching.first)
+    XCTAssertTrue(home.playsDirectly(recent, server: "mp"))
+    let destination = await home.cardDestination(
+      for: recent, server: "mp", using: MediaActionHandler(apiService: api), source: nil)
+    guard case .play(let target) = destination else { return XCTFail("无详情权限也能播放自己的媒体库条目") }
+    XCTAssertEqual(home.continueWatchingAction(for: resume, server: "mp"), .play(target))
+    XCTAssertEqual(target, .serverItem(
+      serverName: "mp", itemID: "42", destination: try XCTUnwrap(home.mediaServerDestination(named: "mp")), fileOnly: true))
+    home.focusContinueWatchingPrewarm(resume, server: "mp")
+    try await waitUntil { !coordinator.hasPendingPrewarmFocusForTesting }
+    XCTAssertTrue(bindingRequests.isEmpty)
+    await run(coordinator, target, prewarm: true)
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.startSeconds, 61)
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(123, isPlaying: true))
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertEqual(mpEventNames, ["Start", "Stop"])
+    XCTAssertEqual(mpEvents.last?["position_ms"] as? Int, 123000)
+    let requests = PlaybackURLProtocol.stub.requests()
+    XCTAssertEqual(bindingRequests.count, 2)
+    XCTAssertTrue(bindingRequests.allSatisfy { $0.method == "GET" })
+    XCTAssertEqual(requests.filter { $0.url.lastPathComponent == "clients" }.count, 1)
+    XCTAssertEqual(requests.filter { $0.url.lastPathComponent == "stream-info" }.map(mpQuery),
+      [["server": "mp", "itemid": "42", "media_source_id": "v42"]])
+    XCTAssertFalse(requests.contains { $0.url.path.hasPrefix("/api/v1/media/") })
+    assertNoAdministrativePlaybackRequests()
+  }
+
+  func testNonAdminHomeDowngradeClearsBothRowsAndCancelsOldRefresh() async throws {
+    let (coordinator, api, _) = mpPlayback(admin: false, version: "v3.3.2")
+    let home = HomeViewModel(apiService: api)
+    let cards = #"[{"id":"42","title":"电影","type":"电影","server_type":"jellyfin"}]"#
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/mediaserver/latest"] = cards
+      $0.browse["mp|playing"] = cards
+    }
+    await home.loadData()
+    let item = try XCTUnwrap(home.continueWatching.first)
+    XCTAssertEqual(home.latestMedia.count, 1)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.browseGates["mp|playing"] = gate }
+    let task = Task { await home.refreshContinueWatching() }
+    try await waitUntil { PlaybackURLProtocol.stub.requests().filter { $0.url.lastPathComponent == "playing" }.count == 2 }
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.1")
+    XCTAssertFalse(home.canReadMediaRows)
+    XCTAssertTrue(home.latestMediaServers.isEmpty)
+    XCTAssertTrue(home.continueWatchingServers.isEmpty)
+    gate.signal()
+    await task.value
+    XCTAssertTrue(home.latestMedia.isEmpty)
+    XCTAssertTrue(home.continueWatching.isEmpty)
+    XCTAssertEqual(home.continueWatchingAction(for: item, server: "mp"), .detail)
+    let count = PlaybackURLProtocol.stub.requests().count
+    await home.refreshData()
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
+    XCTAssertNil(coordinator.session)
+    XCTAssertEqual(coordinator.failure?.message, PlaybackError.backendTooOld(minimum: "v3.3.2").errorDescription)
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().count, count)
+    assertNoAdministrativePlaybackRequests()
+  }
+
+  func testNonAdminColdDetailWaitsForVersionAndNeverPublishesLibraryLink() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, streams) = mpPlayback(admin: false, version: "dev", canExplore: true)
+    XCTAssertTrue(api.accessPolicy.canViewDetails)
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServerExists = #"{"success":true,"data":{"item":{"id":"42","server":"mp"}}}"#
+      $0.browse["mp|detail|42"] = Self.mpMovie.replacingOccurrences(of: #""title":"电影""#, with: #""title":"电影","tmdb_id":"100""#)
+    }
+    let detail = MediaInfo(tmdb_id: 100, source: "themoviedb", media_id: "100", title: "电影", type: "电影")
+    let ref = MediaServerItemRef(itemID: "42", server: "mp")
+    let jump = LibraryJumpSnapshot(
+      server: "mp", serverType: .emby, itemID: "42", appLink: URL(string: "emby://items?serverId=s&itemId=42"),
+      isConfirmedByNavigation: true)
+    let model = MediaDetailViewModel(detail: detail, apiService: api, libraryItemHint: ref, libraryJumpSnapshot: jump)
+    defer { model.cancelForPop(); coordinator.endCurrentSession() }
+    XCTAssertFalse(model.showsPlayButtonPlaceholder)
+    XCTAssertEqual(model.libraryJumpState, .hidden)
+    model.applyFullDetail(detail)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertNil(model.inAppPlaybackTarget)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasPrefix("/api/v1/mediaserver/") })
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.2")
+    let warm = MediaDetailViewModel(detail: detail, apiService: api, libraryItemHint: ref, libraryJumpSnapshot: jump)
+    XCTAssertTrue(warm.showsPlayButtonPlaceholder)
+    XCTAssertEqual(warm.libraryJumpState, .hidden)
+    warm.cancelForPop()
+    try await waitUntil { model.inAppPlaybackTarget != nil }
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(model.libraryJumpState, .hidden)
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    XCTAssertEqual(coordinator.session?.item.id, "42")
+    XCTAssertEqual(streams.selected, ["mp|42|v42"])
+    coordinator.endCurrentSession()
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.1")
+    try await waitUntil { model.inAppPlaybackTarget == nil }
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains { $0.url.lastPathComponent == "exists" })
+    assertNoAdministrativePlaybackRequests()
+  }
+
+  func testNonAdminEpisodeCardPlayKeyAndAdjacentFilesUseSameServer() async throws {
+    let (coordinator, api, streams) = mpPlayback(admin: false, version: "v3.3.2", canExplore: true)
+    let first = try mpSeriesFixture()
+    let second = #"{"item_id":"e2","item_type":"Episode","title":"第二集","season_number":1,"episode_number":2,"series_id":"s1","duration_ms":3600000}"#
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(Self.mpEpisode),\(second)]"
+      $0.browse["mp|detail|e2"] = String(second.dropLast()) + #","media_sources":[{"id":"source2"}]}"#
+    }
+    let model = try mpContinueDetail(api, episodes: Self.twoEpisodeSeason1)
+    defer { model.cancelForPop(); coordinator.endCurrentSession() }
+    try await waitUntil { model.episodePlayback != nil }
+    XCTAssertEqual(model.libraryJumpState, .hidden)
+    let context = try XCTUnwrap(model.episodePlayback?.context(media: model.detail, episodeGroup: nil, seasons: [1]))
+    let lookup = await coordinator.episodeAvailability(for: first.seasonEpisodes, context: context)
+    let entry = EpisodeEntry(availability: lookup?.first)
+    XCTAssertEqual(entry.primaryAction, .play)
+    XCTAssertEqual(entry.playPauseAction, .play)
+    let queued = QueuedEpisode(context: context, episode: first.episode, seasonEpisodes: first.seasonEpisodes)
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.item.id, "e1")
+    guard case .play(let next, _) = try await coordinator.adjacentEpisode(.next, from: session.playback)
+    else { return XCTFail("同服第二集应可播放") }
+    let queue = QueuedEpisode(context: context, episode: next.episode, seasonEpisodes: next.seasonEpisodes)
+    coordinator.switchItem(to: next.item.id, episode: queue, in: session)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.item.id, "e2")
+    guard case .play(let previous, _) = try await coordinator.adjacentEpisode(.previous, from: session.playback)
+    else { return XCTFail("应能返回第一集") }
+    XCTAssertEqual(previous.item.id, "e1")
+    XCTAssertEqual(streams.selected, ["mp|e1|source1", "mp|e2|source2"])
+    await coordinator.requestLibraryScan(context: context, scope: .everything)
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.1")
+    try await waitUntil { model.episodePlayback == nil }
+    let count = PlaybackURLProtocol.stub.requests().count
+    coordinator.switchItem(to: previous.item.id, episode: queued, in: session)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.item.id, "e2")
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().count, count)
+    assertNoAdministrativePlaybackRequests()
+  }
+
+  func testNonAdminPendingVersionAllowsReadingButNotWriting() async throws {
+    let (coordinator, api, _) = mpPlayback(admin: false, version: "v3.3.2")
+    coordinator.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
+    var pending = api.session
+    pending.backendVersion = pending.backendVersion.pending
+    api.configureFixture(pending, cookies: [])
+    XCTAssertNil(api.backendVersion.confirmed)
+    PlaybackURLProtocol.stub.configure { $0.browse["mp|stream-info|42|v42"] = Self.manifest() }
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertTrue(bindingRequests.isEmpty)
+    XCTAssertNil(session.playback.stream.progressNotice)
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(123, isPlaying: true))
+    session.saveProgress()
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertTrue(mpWrites.isEmpty)
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains { $0.url.lastPathComponent == "stream-info" })
+    assertNoAdministrativePlaybackRequests()
+  }
+
+  func testNonAdminDisabledPlaybackKeepsRowsWithoutLibraryJumpOrPlayback() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    PlaybackPreferences.setInAppPlaybackEnabled(false)
+    backendVersion = "v3.3.2"
+    let api = makeService(superUser: false, permissions: ["discovery": true])
+    let coordinator = api.sessionScope.playbackCoordinator
+    let cards = #"[{"item_id":"42","server_id":"srv","title":"电影","type":"电影","server_type":"emby"}]"#
+    PlaybackURLProtocol.stub.configure {
+      $0.clients = #"[{"name":"mp","type":"emby"}]"#
+      $0.mediaDetails["/api/v1/mediaserver/latest"] = cards
+      $0.browse["mp|playing"] = cards
+    }
+    let home = HomeViewModel(apiService: api)
+    await home.loadData()
+    let recent = try XCTUnwrap(home.latestMedia.first)
+    let resume = try XCTUnwrap(home.continueWatching.first)
+    XCTAssertFalse(home.canOpenMediaLibrary(recent))
+    XCTAssertFalse(home.opensMediaServerApp(recent, server: "mp"))
+    XCTAssertFalse(home.playsDirectly(recent, server: "mp"))
+    XCTAssertEqual(home.continueWatchingAction(for: resume, server: "mp"), .detail)
+    home.focusContinueWatchingPrewarm(resume, server: "mp")
+    XCTAssertFalse(coordinator.hasPendingPrewarmFocusForTesting)
+    let detail = MediaInfo(tmdb_id: 100, source: "themoviedb", title: "电影", type: "电影")
+    let model = MediaDetailViewModel(detail: detail, apiService: api, libraryItemHint: .init(itemID: "42", server: "mp"))
+    defer { model.cancelForPop() }
+    XCTAssertFalse(model.showsPlayButtonPlaceholder)
+    model.applyFullDetail(detail)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(model.libraryJumpState, .hidden)
+    XCTAssertNil(model.inAppPlaybackTarget)
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
+    XCTAssertEqual(coordinator.failure?.message, PlaybackError.disabledInSettings.errorDescription)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { ["exists", "stream-info", "detail"].contains($0.url.lastPathComponent) })
+    assertNoAdministrativePlaybackRequests()
+  }
+
+  private func configureHomeCards(_ name: String) {
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/mediaserver/latest"] = #"[{"id":"42","title":"最新\#(name)","type":"电影","server_type":"jellyfin"}]"#
+      $0.browse["mp|playing"] = #"[{"id":"43","title":"续播\#(name)","type":"电影","server_type":"jellyfin"}]"#
+    }
+  }
+
+  func testNonAdminHomeReloadsBothRowsWhenVersionArrivesAndTabReactivates() async throws {
+    let (coordinator, api, _) = mpPlayback(admin: false, version: "dev")
+    configureHomeCards("初次")
+    var displayed: Bool?
+    var polling: HomeViewModel?
+    func page(selected: Bool) -> some View {
+      var page = HomeView(apiService: api, isSelected: selected)
+      page.pollingChangedForTesting = { model, active in polling = active ? model : nil }
+      return page
+        .environmentObject(api)
+        .environmentObject(MediaActionHandler(apiService: api))
+        .environmentObject(NotificationManager(manager: api.fixtureManager))
+        .onChange(of: selected, initial: true) { _, value in displayed = value }
+    }
+    func count(_ endpoint: String) -> Int {
+      PlaybackURLProtocol.stub.requests().filter { $0.url.lastPathComponent == endpoint }.count
+    }
+    let host = UIHostingController(rootView: page(selected: true))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    try await waitUntil { displayed == true }
+    XCTAssertEqual(count("clients"), 0)
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.2")
+    try await waitUntil { polling != nil }
+    XCTAssertEqual(polling?.latestMedia.first?.title, "最新初次")
+    XCTAssertEqual(polling?.continueWatching.first?.title, "续播初次")
+    XCTAssertEqual(count("playing"), 1)
+    coordinator.watchStateUpdates.send(.unknown)
+    try await waitUntil { count("playing") == 2 }
+    XCTAssertEqual(count("latest"), 1, "写回完成只刷新继续观看")
+    host.rootView = page(selected: false)
+    try await waitUntil { displayed == false && polling == nil }
+    coordinator.watchStateUpdates.send(.unknown)
+    try await waitUntilStubRequestsSettle()
+    XCTAssertEqual(count("playing"), 2, "已离开首页时不重读")
+    configureHomeCards("返回")
+    host.rootView = page(selected: true)
+    try await waitUntil { polling != nil }
+    XCTAssertEqual(polling?.latestMedia.first?.title, "最新返回")
+    XCTAssertEqual(polling?.continueWatching.first?.title, "续播返回")
+    XCTAssertEqual(count("latest"), 2)
+    XCTAssertEqual(count("playing"), 3)
+    XCTAssertEqual(count("clients"), 3)
+    assertNoAdministrativePlaybackRequests()
+  }
+
+  func testAdminHomeReloadsCatalogWhenCrossingMoviePilotVersionBoundary() async throws {
+    let (coordinator, api, _) = mpPlayback(
+      servers: [
+        Self.mpLibrary,
+        #"{"name":"no-key","type":"emby","enabled":true,"config":{"host":"lan.playback-tests.local"}}"#,
+      ],
+      admin: true, version: "v3.2.5")
+    configureHomeCards("旧版")
+    PlaybackURLProtocol.stub.configure { $0.browse["no-key|playing"] = "[]" }
+    func count(_ endpoint: String) -> Int {
+      PlaybackURLProtocol.stub.requests().filter { $0.url.lastPathComponent == endpoint }.count
+    }
+    var page = HomeView(apiService: api, isSelected: true)
+    var published: [(String?, String?)] = []
+    page.pollingChangedForTesting = { model, active in
+      if active { published.append((model.latestMedia.first?.title, model.continueWatching.first?.title)) }
+    }
+    let host = UIHostingController(rootView: page
+      .environmentObject(api)
+      .environmentObject(MediaActionHandler(apiService: api))
+      .environmentObject(NotificationManager(manager: api.fixtureManager)))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    func checkReload(_ times: Int, _ name: String) async throws {
+      try await waitUntil { published.count == times }
+      XCTAssertEqual(count("MediaServers"), times)
+      XCTAssertEqual(count("latest"), times * 2)
+      XCTAssertEqual(count("playing"), times * 2)
+      XCTAssertEqual(published.last?.0, "最新" + name)
+      XCTAssertEqual(published.last?.1, "续播" + name)
+    }
+    try await checkReload(1, "旧版")
+    configureHomeCards("直连")
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.6")
+    try await checkReload(2, "直连")
+    XCTAssertNil(coordinator.serverPoolForTesting.currentServer(named: "mp"))
+    XCTAssertNil(coordinator.serverPoolForTesting.currentServer(named: "no-key"))
+
+    configureHomeCards("中转")
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.2")
+    try await checkReload(3, "中转")
+    XCTAssertNotNil(coordinator.serverPoolForTesting.currentServer(named: "mp"))
+    XCTAssertNotNil(coordinator.serverPoolForTesting.currentServer(named: "no-key"))
+
+    // 同在支持区间内的小版本变化不重复拉取目录和两行。
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.7")
+    try await waitUntilStubRequestsSettle()
+    try await checkReload(3, "中转")
+
+    configureHomeCards("降级")
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.1")
+    try await checkReload(4, "降级")
+    XCTAssertNil(coordinator.serverPoolForTesting.currentServer(named: "mp"))
+    XCTAssertNil(coordinator.serverPoolForTesting.currentServer(named: "no-key"))
+  }
+
+  func testNonAdminEmbyFailureAndInterruptionCannotOfferOrOpenLibraryApp() async throws {
+    let (coordinator, api, _) = mpPlayback(servers: [#"{"name":"mp","type":"emby"}"#], admin: false)
+    let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
+    let link = try XCTUnwrap(URL(string: "emby://items?serverId=srv&itemId=42"))
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServerPlay =
+        #"{"success":true,"data":{"url":"http://emby.local/web/index.html#!/item?id=42&serverId=srv","item_id":"42","server_id":"srv","server_type":"emby"}}"#
+    }
+    await run(coordinator, target)
+    let failed = try XCTUnwrap(coordinator.session)
+    failed.itemDidLoadForTesting()
+    failed.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "server")))
+    try await waitUntil { coordinator.failure != nil }
+    XCTAssertNil(coordinator.failure?.libraryAppURL)
+    coordinator.failure = nil
+    await run(coordinator, target)
+    let session = try XCTUnwrap(coordinator.session)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.finishReading(chapters: [])
+    engine.hasFirstFrame = true
+    try await waitUntil { screen.enginePlayer.firstFrameAt != nil }
+    session.handleCurrent(.failed(.init(kind: "vodSourceFailed", message: "")))
+    XCTAssertNotNil(session.interruption)
+    let result = await api.resolveMediaServerAppURL(serverName: "mp", itemID: "42")
+    XCTAssertEqual(result, .unavailable)
+    screen.openLibrary(link, using: OpenURLAction { _ in
+      XCTFail("中断面板不能通过旧链接打开媒体库")
+      return .discarded
+    })
+    XCTAssertNil(screen.interruptionAction)
+    assertNoAdministrativePlaybackRequests()
+  }
+
+  func testMPLatestWithExplorePlaysUnrecognizedMovieOnlyAfterSelection() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, streams) = mpPlayback(admin: false, canExplore: true)
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/mediaserver/latest"] =
+        #"[{"id":"42","title":"自制影片","type":"电影","server_type":"jellyfin"}]"#
+      $0.mediaDetails["/api/v1/media/search"] = "[]"
+      $0.mediaDetails["/api/v1/media/recognize"] = #"{"media_info":null}"#
+    }
+    let home = HomeViewModel(apiService: api)
+    await home.refreshData(includeContinueWatching: false)
+    let card = try XCTUnwrap(home.latestMedia.first)
+    try await waitUntilStubRequestsSettle()
+    XCTAssertTrue(mpReads.isEmpty, "即使列表只有一个条目也不预读详情")
+    let handler = MediaActionHandler(apiService: api)
+    let destination = await home.cardDestination(for: card, server: "mp", using: handler, source: nil)
+    guard case .play(let target) = destination else { return XCTFail("已核对的电影识别无结果时应播放原文件") }
+    XCTAssertEqual(target, .serverItem(
+      serverName: "mp", itemID: "42", destination: try XCTUnwrap(home.mediaServerDestination(named: "mp")), fileOnly: true))
+    XCTAssertFalse(handler.showTMDBNotFoundAlert)
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/media/search" })
+    XCTAssertTrue(streams.selected.isEmpty)
+    await run(coordinator, target)
+    defer { coordinator.endCurrentSession() }
+    XCTAssertEqual(coordinator.session?.item.id, "42")
+    XCTAssertEqual(streams.selected, ["mp|42|v42"])
+    XCTAssertEqual(mpReads.map(mpQuery), [["server": "mp", "itemid": "42"]], "起播复用刚查过的详情")
+    assertNoAdministrativePlaybackRequests()
+  }
+
+  func testMPLatestWithExplorePlaysUnrecognizedSeriesOnlyAfterSelection() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, streams) = mpPlayback(admin: false, canExplore: true)
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/mediaserver/latest"] =
+        #"[{"id":"s1","title":"自制剧","type":"电视剧","item_type":"Series","server_type":"jellyfin"}]"#
+      $0.mediaDetails["/api/v1/media/search"] = "[]"
+      $0.mediaDetails["/api/v1/media/recognize"] = #"{"media_info":null}"#
+      $0.browse["mp|detail|s1"] = #"{"item_id":"s1","item_type":"Series","title":"自制剧"}"#
+      $0.browse["mp|seasons|s1"] = "[\(Self.mpSeason)]"
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(Self.mpEpisode)]"
+      $0.browse["mp|detail|e1"] = String(Self.mpEpisode.dropLast()) + #","media_sources":[{"id":"source1"}]}"#
+    }
+    let home = HomeViewModel(apiService: api)
+    await home.refreshData(includeContinueWatching: false)
+    let card = try XCTUnwrap(home.latestMedia.first)
+    try await waitUntilStubRequestsSettle()
+    XCTAssertTrue(mpReads.isEmpty, "列表加载不预读整剧详情")
+    let handler = MediaActionHandler(apiService: api)
+    let destination = await home.cardDestination(for: card, server: "mp", using: handler, source: nil)
+    guard case .play(let target) = destination else { return XCTFail("已核对的整剧识别无结果时应从原卡起播") }
+    XCTAssertEqual(target, .serverItem(
+      serverName: "mp", itemID: "s1", destination: try XCTUnwrap(home.mediaServerDestination(named: "mp")), fileOnly: false))
+    XCTAssertFalse(handler.showTMDBNotFoundAlert)
+    XCTAssertTrue(streams.selected.isEmpty)
+    await run(coordinator, target)
+    defer { coordinator.endCurrentSession() }
+    XCTAssertEqual(coordinator.session?.item.id, "e1")
+    XCTAssertEqual(streams.selected, ["mp|e1|source1"])
+    XCTAssertEqual(mpReads.map(\.url.lastPathComponent), ["detail", "seasons", "season-episodes", "detail"], "起播复用刚查过的整剧详情")
+    XCTAssertEqual(mpReads.map { mpQuery($0)["itemid"] }, ["s1", "s1", "s1", "e1"])
+    assertNoAdministrativePlaybackRequests()
+  }
+
+  func testMPLatestUsesOnlyTheSelectedItemsExternalIDAndRefreshesAfterInvalidation() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, streams) = mpPlayback(admin: false, canExplore: true)
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/mediaserver/latest"] =
+        #"[{"id":"42","title":"同名","type":"电影","server_type":"jellyfin"},{"id":"43","title":"同名","type":"电影","server_type":"jellyfin"}]"#
+    }
+    let home = HomeViewModel(apiService: api)
+    await home.refreshData(includeContinueWatching: false)
+    let card = try XCTUnwrap(home.latestMedia.first { $0.playbackItemID == "42" })
+    let handler = MediaActionHandler(apiService: api)
+    for id in [100, 101] {
+      coordinator.invalidateItemDetails()
+      PlaybackURLProtocol.stub.configure {
+        $0.browse["mp|detail|42"] = #"{"item_id":"42","item_type":"Movie","title":"同名","tmdb_id":"\#(id)"}"#
+      }
+      let target = try await detailTarget(home.cardDestination(for: card, server: "mp", using: handler, source: nil))
+      XCTAssertEqual(target.tmdb_id, id)
+      XCTAssertEqual(target.libraryItemHint?.itemID, "42")
+      XCTAssertNil(target.libraryJumpSnapshot)
+    }
+    XCTAssertEqual(mpReads.map { mpQuery($0)["itemid"] }, ["42", "42"])
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/media/search" })
+    XCTAssertTrue(streams.selected.isEmpty)
+    assertNoAdministrativePlaybackRequests()
+  }
+
+  func testMPLatestDiscardsSelectionWhenRecognitionIsCancelledOrServerChanges() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    for cancelled in [true, false] {
+      PlaybackURLProtocol.stub.reset()
+      let (coordinator, api, streams) = mpPlayback(admin: false, canExplore: true)
+      let gate = DispatchSemaphore(value: 0)
+      defer { gate.signal() }
+      PlaybackURLProtocol.stub.configure {
+        $0.mediaDetails["/api/v1/mediaserver/latest"] =
+          #"[{"id":"42","title":"待识别电影","type":"电影","server_type":"jellyfin"}]"#
+        $0.mediaDetails["/api/v1/media/search"] = "[]"
+        $0.mediaDetails["/api/v1/media/recognize"] = #"{"media_info":null}"#
+        $0.mediaDetailGates["/api/v1/media/search"] = gate
+      }
+      let home = HomeViewModel(apiService: api)
+      await home.refreshData(includeContinueWatching: false)
+      let card = try XCTUnwrap(home.latestMedia.first)
+      let handler = MediaActionHandler(apiService: api)
+      let selection = Task { await home.cardDestination(for: card, server: "mp", using: handler, source: nil) }
+      try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/media/search" } }
+      if cancelled {
+        selection.cancel()
+      } else {
+        PlaybackURLProtocol.stub.configure { $0.clients = #"[{"name":"mp","type":"emby"}]"# }
+        _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
+      }
+      gate.signal()
+      let result = await selection.value
+      XCTAssertNil(result)
+      XCTAssertNil(home.libraryLink(for: card, server: "mp"))
+      XCTAssertFalse(handler.showTMDBNotFoundAlert)
+      XCTAssertTrue(streams.selected.isEmpty)
+      assertNoAdministrativePlaybackRequests()
+    }
+  }
+
+  func testMPMoviePrewarmUsesOnlyDetailAndSharesSelectedVersion() async throws {
+    var now = Date()
+    let (coordinator, _, streams) = mpPlayback(now: { now })
+    let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
+    coordinator.focusPrewarm(target)
+    try await waitUntil { !coordinator.hasPendingPrewarmFocusForTesting }
+    XCTAssertEqual(mpReads.count, 1)
+    XCTAssertTrue(streams.selected.isEmpty)
+    let read = try XCTUnwrap(mpReads.first)
+    XCTAssertEqual(read.headers["Authorization"], "Bearer mp-token")
+    XCTAssertEqual(mpQuery(read), ["itemid": "42", "server": "mp"])
+    await run(coordinator, target, prewarm: true)
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.startupPrewarmForTesting, .hit)
+    XCTAssertEqual(session.startSeconds, 61)
+    XCTAssertEqual(session.mediaSource.tracks.map(\.serverStreamIndex), [1, 2])
+    XCTAssertEqual(session.mediaSource.tracks.last?.isForced, true)
+    XCTAssertEqual(session.mediaSource.chapters.first?.startSeconds, 15.5)
+    XCTAssertEqual(streams.selected, ["mp|42|v42"])
+    XCTAssertEqual(mpReads.count, 1)
+    coordinator.endCurrentSession()
+    now += MoviePilotMediaClient.detailTTL + 1
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = Self.mpMovie.replacingOccurrences(of: "61000", with: "122000")
+    }
+    await run(coordinator, target, prewarm: true)
+    XCTAssertEqual(coordinator.session?.startupPrewarmForTesting, .cold)
+    XCTAssertEqual(coordinator.session?.startSeconds, 122)
+    XCTAssertEqual(mpReads.count, 2)
+    coordinator.endCurrentSession()
+  }
+
+  func testMPInFlightPrewarmSurvivesFocusChangeAndSharesRequest() async throws {
+    let (coordinator, _, streams) = mpPlayback()
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.browseGates["mp|detail|42"] = gate }
+    let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
+    coordinator.focusPrewarm(target)
+    try await waitUntil { !self.mpReads.isEmpty }
+    coordinator.focusPrewarm(nil)
+    coordinator.play(target, prewarm: true)
+    XCTAssertEqual(coordinator.prewarmStateForTesting(target), .inFlight)
+    XCTAssertTrue(coordinator.isResolving)
+    XCTAssertNil(coordinator.session)
+    XCTAssertTrue(streams.selected.isEmpty)
+    gate.signal()
+    await coordinator.resolveTaskForTesting?.value
+    XCTAssertEqual(coordinator.session?.startupPrewarmForTesting, .inFlight)
+    XCTAssertEqual(mpReads.count, 1)
+    XCTAssertEqual(streams.selected, ["mp|42|v42"])
+    coordinator.endCurrentSession()
+  }
+
+  func testMPInvalidatedDetailAfterFocusMovesDoesNotReadAgain() async throws {
+    let (coordinator, _, _) = mpPlayback()
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
+    PlaybackURLProtocol.stub.configure { $0.browseGates["mp|detail|42"] = gate }
+    coordinator.focusPrewarm(target)
+    try await waitUntil { self.mpReads.count == 1 }
+    coordinator.focusPrewarm(nil)
+    coordinator.invalidateItemDetails()
+    PlaybackURLProtocol.stub.configure { $0.browseGates = [:] }
+    gate.signal()
+    try await waitUntilStubRequestsSettle()
+    XCTAssertEqual(mpReads.count, 1)
+    XCTAssertEqual(coordinator.prewarmStateForTesting(target), .cold)
+    coordinator.focusPrewarm(target)
+    try await waitForPrewarm(coordinator, target, .hit)
+    XCTAssertEqual(mpReads.count, 2)
+  }
+
+  func testMPFailedPrewarmIsSilentAndColdStartRetries() async throws {
+    let (coordinator, _, streams) = mpPlayback()
+    let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
+    PlaybackURLProtocol.stub.configure { $0.browseStatus["mp|detail|42"] = 500 }
+    coordinator.focusPrewarm(target)
+    try await waitUntil { !coordinator.hasPendingPrewarmFocusForTesting }
+    XCTAssertNil(coordinator.failure)
+    XCTAssertTrue(streams.selected.isEmpty)
+    PlaybackURLProtocol.stub.configure { $0.browseStatus = [:] }
+    await run(coordinator, target, prewarm: true)
+    XCTAssertEqual(coordinator.session?.startupPrewarmForTesting, .cold)
+    XCTAssertEqual(mpReads.count, 2)
+    coordinator.endCurrentSession()
+  }
+
+  func testMPDetailsStayWithinAccountServerAndVersion() async throws {
+    let other = #"{"name":"影音 & +","type":"jellyfin","enabled":true}"#
+    let (coordinator, api, _) = mpPlayback(servers: [Self.mpLibrary, other], admin: false, version: "v3.3.2")
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["影音 & +|detail|42"] = Self.mpMovie.replacingOccurrences(of: "61000", with: "121000")
+    }
+    let one = try await mpConnection(coordinator)
+    let two = try await mpConnection(coordinator, server: "影音 & +")
+    XCTAssertFalse(one is any MediaLibraryManaging)
+    XCTAssertEqual(one.capabilities, [])
+    let a = try await one.item(id: "42", timeout: nil)
+    let b = try await two.item(id: "42", timeout: nil)
+    XCTAssertEqual(a?.resumePositionSeconds, 61)
+    XCTAssertEqual(b?.resumePositionSeconds, 121)
+    XCTAssertNotEqual(PlaybackReporter.Item.file("42", on: one), .file("42", on: two))
+    XCTAssertEqual(mpReads.map { mpQuery($0)["server"] }, ["mp", "影音 & +"])
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.contains("/system/") })
+    replacePlaybackAccount(on: api, switchingUser: true)
+    do {
+      _ = try await one.item(id: "42", timeout: nil)
+      XCTFail("旧账号不能从缓存继续读")
+    } catch is CancellationError {}
+    XCTAssertEqual(mpReads.count, 2)
+    let (old, _, _) = mpPlayback(version: "v3.3.1")
+    let older = try await old.playbackServerCatalog()
+    XCTAssertTrue(older.playable.isEmpty)
+  }
+
+  func testMPDetailInvalidationAndCredentialRotation() async throws {
+    let (coordinator, api, _) = mpPlayback()
+    let connection = try await mpConnection(coordinator)
+    _ = try await connection.item(id: "42", timeout: nil)
+    replacePlaybackAccount(on: api, switchingUser: false)
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.7")
+    _ = try await connection.item(id: "42", timeout: nil)
+    XCTAssertEqual(mpReads.count, 1)
+    coordinator.noteEnteredBackground()
+    coordinator.refreshWatchStateAfterReturningToForeground()
+    _ = try await connection.item(id: "42", timeout: nil)
+    XCTAssertEqual(mpReads.count, 2)
+    XCTAssertEqual(mpReads.last?.headers["Authorization"], "Bearer refreshed-token")
+    let reporter = coordinator.reporterForTesting
+    reporter.enqueue(.finish, for: .file("42", on: connection)) {}
+    await reporter.waitForQueued()
+    _ = try await connection.item(id: "42", timeout: nil)
+    XCTAssertEqual(mpReads.count, 3)
+    await HomeViewModel(apiService: api).refreshData()
+    _ = try await connection.item(id: "42", timeout: nil)
+    XCTAssertEqual(mpReads.count, 4)
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.1")
+    do {
+      _ = try await connection.item(id: "42", timeout: nil)
+      XCTFail("降级后不能读旧缓存")
+    } catch {}
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.7")
+    _ = try await connection.item(id: "42", timeout: nil)
+    XCTAssertEqual(mpReads.count, 5)
+  }
+
+  func testMPRefreshCannotPublishEarlierResponse() async throws {
+    let (coordinator, _, _) = mpPlayback()
+    let connection = try await mpConnection(coordinator)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.browseGates["mp|detail|42"] = gate }
+    let pending = Task { try await connection.item(id: "42", timeout: nil) }
+    try await waitUntil { !self.mpReads.isEmpty }
+    coordinator.invalidateItemDetails()
+    PlaybackURLProtocol.stub.configure {
+      $0.browseGates = [:]
+      $0.browse["mp|detail|42"] = Self.mpMovie.replacingOccurrences(of: "61000", with: "122000")
+    }
+    let fresh = try await connection.item(id: "42", timeout: nil)
+    gate.signal()
+    let old = try await pending.value
+    XCTAssertEqual(fresh?.resumePositionSeconds, 122)
+    XCTAssertEqual(old, fresh)
+    XCTAssertEqual(mpReads.count, 2)
+  }
+
+  private static let mpSeries =
+    #"{"item_id":"s1","item_type":"Series","title":"长风渡","tmdb_id":"100"}"#
+  private static let mpSeason =
+    #"{"item_id":"season1","item_type":"Season","title":"第一季","season_number":1,"series_id":"s1"}"#
+  private static let mpEpisode =
+    #"{"item_id":"e1","item_type":"Episode","title":"第一集","season_number":1,"episode_number":1,"series_id":"s1","duration_ms":3600000,"resume_position_ms":60000}"#
+
+  private func mpSeriesFixture(
+    detail: String = #""tvdb_id":"10001","imdb_id":"tt001""#, episode: String = mpEpisode
+  ) throws -> QueuedEpisode {
+    let episodes = try JSONDecoder().decode([TmdbEpisode].self, from: Data(Self.twoEpisodeSeason1.utf8))
+    let season = MoviePilotEpisode.list(episodes, season: 1)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|s1"] = Self.mpSeries
+      $0.browse["mp|seasons|s1"] = "[\(Self.mpSeason)]"
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(episode)]"
+      $0.browse["mp|detail|e1"] = String(episode.dropLast()) + ",\(detail)," + #""media_sources":[{"id":"source1"}]}"#
+      $0.tmdbEpisodes["/api/v1/tmdb/100/1"] = Self.twoEpisodeSeason1
+    }
+    return QueuedEpisode(context: context(group: nil, libraryServer: "mp"), episode: season[0], seasonEpisodes: season)
+  }
+
+  func testMPReadsWholeSeasonsIncludingSpecialsAndRejectsPartialFailure() async throws {
+    let (coordinator, _, _) = mpPlayback()
+    let connection = try await mpConnection(coordinator)
+    _ = try mpSeriesFixture()
+    PlaybackURLProtocol.stub.configure {
+      let sp = #"{"item_type":"Season","title":"特别篇","season_number":0}"#
+      $0.browse["mp|seasons|s1"] = "[\(sp),\(Self.mpSeason)]"
+      $0.browse["mp|season-episodes|s1|0"] =
+        #"[{"item_id":"sp","item_type":"Episode","title":"特别篇","episode_number":1}]"#
+    }
+    let files = try await connection.episodes(seriesID: "s1")
+    XCTAssertEqual(files.map(\.id), ["sp", "e1"])
+    XCTAssertEqual(files.map(\.seasonNumber), [0, 1])
+    XCTAssertEqual(mpReads.count, 3)
+    let queries = mpReads.map(mpQuery)
+    XCTAssertTrue(queries.contains(["server": "mp", "itemid": "s1", "season": "0"]))
+    XCTAssertTrue(queries.contains(["server": "mp", "itemid": "s1", "season_id": "season1"]))
+    XCTAssertTrue(queries.allSatisfy { $0["page"] == nil && $0["count"] == nil })
+    PlaybackURLProtocol.stub.configure { $0.browseStatus["mp|season-episodes|s1|0"] = 502 }
+    do {
+      _ = try await connection.episodes(seriesID: "s1")
+      XCTFail("失败的一季不能当作缺集")
+    } catch APIError.httpStatus(502, _, _) {}
+    PlaybackURLProtocol.stub.configure {
+      $0.browseStatus = [:]
+      $0.browse["mp|seasons|s1"] = "[]"
+    }
+    let empty = try await connection.episodes(seriesID: "s1")
+    XCTAssertTrue(empty.isEmpty)
+  }
+
+  func testMPCardAndPlayKeyAdmitNumbersWithoutPromotingEvidence() async throws {
+    let (coordinator, _, streams) = mpPlayback()
+    let queued = try mpSeriesFixture()
+    let results = await coordinator.episodeAvailability(for: [queued.episode], context: queued.context)
+    guard case .uncertain(let name, _)? = results?.first else { return XCTFail("仍然是季集号对应") }
+    XCTAssertEqual(name, "mp")
+    let entry = EpisodeEntry(availability: results?.first)
+    XCTAssertEqual(entry.primaryAction, .play)
+    XCTAssertEqual(entry.playPauseAction, .play)
+    XCTAssertFalse(entry.isPlayable)
+    XCTAssertFalse(mpReads.contains { mpQuery($0)["itemid"] == "e1" })
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    XCTAssertEqual(coordinator.session?.item.id, "e1")
+    XCTAssertEqual(coordinator.session?.startSeconds, 60)
+    XCTAssertEqual(streams.selected, ["mp|e1|source1"])
+    XCTAssertEqual(mpReads.filter { mpQuery($0)["itemid"] == "e1" }.count, 1)
+    XCTAssertTrue(transferHistoryQueries().isEmpty)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/system/env") })
+    coordinator.endCurrentSession()
+  }
+
+  func testMPGroupedEpisodeDoesNotReuseDefaultOrderPermission() async throws {
+    let (coordinator, _, streams) = mpPlayback()
+    let queued = try mpSeriesFixture()
+    let normal = await coordinator.episodeAvailability(for: [queued.episode], context: queued.context)
+    XCTAssertEqual(EpisodeEntry(availability: normal?.first).primaryAction, .play)
+    let group = context(group: "g1", libraryServer: "mp")
+    let result = await coordinator.episodeAvailability(for: [queued.episode], context: group)
+    let entry = EpisodeEntry(availability: result?.first)
+    XCTAssertEqual(entry.primaryAction, .openPanel)
+    XCTAssertEqual(entry.playPauseAction, .openPanel)
+    let selected = QueuedEpisode(context: group, episode: queued.episode, seasonEpisodes: queued.seasonEpisodes)
+    await run(coordinator, .episode(selected, accepting: .confirmedOnly))
+    XCTAssertNil(coordinator.session)
+    XCTAssertTrue(streams.selected.isEmpty)
+  }
+
+  func testMPConflictDoesNotAuthorizeUncertainDirectCopy() async throws {
+    let direct = Self.embyServer(name: "emby", host: Self.lan)
+    let (coordinator, _, streams) = mpPlayback(servers: [direct, Self.mpLibrary])
+    let queued = try mpSeriesFixture(detail: #""tmdb_id":"12""#)
+    PlaybackURLProtocol.stub.configure {
+      $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
+      $0.providerSearch["\(Self.lan)|tmdb.100"] = Self.series()
+      $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(Self.embyEpisode("direct", season: 1, episode: 1, tmdb: nil))
+      $0.items["\(Self.lan)|direct"] = Self.embyEpisode("direct", season: 1, episode: 1, tmdb: nil)
+      $0.playbackInfo = Self.playbackInfo()
+    }
+    let result = await coordinator.episodeAvailability(for: [queued.episode], context: queued.context)
+    XCTAssertEqual(EpisodeEntry(availability: result?.first).primaryAction, .play)
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    XCTAssertNil(coordinator.session)
+    XCTAssertTrue(streams.selected.isEmpty)
+    XCTAssertTrue(playbackTokens("/Items/direct").isEmpty)
+    XCTAssertTrue(playbackTokens("/PlaybackInfo").isEmpty)
+    XCTAssertTrue(mpReads.contains { mpQuery($0)["itemid"] == "e1" })
+    XCTAssertTrue(transferHistoryQueries().isEmpty)
+  }
+
+  func testMPCardRejectsDateConflictAddedAtStart() async throws {
+    let (coordinator, _, streams) = mpPlayback()
+    let queued = try mpSeriesFixture(detail: #""premiere_date":"2025-05-20""#)
+    PlaybackURLProtocol.stub.configure {
+      $0.tmdbEpisodes["/api/v1/tmdb/100/1"] =
+        #"[{"id":11,"season_number":1,"episode_number":1,"air_date":"2025-02-01"}]"#
+    }
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    XCTAssertNil(coordinator.session)
+    XCTAssertTrue(streams.selected.isEmpty)
+    XCTAssertNotNil(coordinator.failure)
+  }
+
+  func testMPPlexExistsPathAndHomeRatingKeyShareVerifiedDetail() async throws {
+    let (coordinator, api, streams) = mpPlayback(servers: [#"{"name":"mp","type":"plex","enabled":true}"#])
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServerExists = #"{"success":true,"data":{"item":{"id":"/library/metadata/42","server":"mp"}}}"#
+      $0.browse["mp|detail|42"] = Self.mpMovie.replacingOccurrences(of: #""title":"电影""#, with: #""title":"电影","tmdb_id":"100""#)
+      $0.browse["mp|detail|/library/metadata/42"] = $0.browse["mp|detail|42"]
+    }
+    let media = MediaInfo(tmdb_id: 100, source: "themoviedb", title: "电影", type: "电影")
+    let lookup = try await api.fetchMediaServerItemRef(media: media)
+    let ref = try XCTUnwrap(lookup)
+    let catalog = try await coordinator.playbackServerCatalog()
+    XCTAssertEqual(ref.bound(in: catalog).itemID, "42")
+    XCTAssertEqual(ref.itemID, "/library/metadata/42", "原始跳转记录仍用 Plex 的路径")
+    let target = try await coordinator.locateLibraryItem(ref, expected: expectation(tmdb: "100"), catalog: catalog)
+    let home = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
+    coordinator.focusPrewarm(home)
+    try await waitUntil { !coordinator.hasPendingPrewarmFocusForTesting }
+    await run(coordinator, try XCTUnwrap(target))
+    XCTAssertEqual(coordinator.session?.item.id, "42")
+    XCTAssertEqual(streams.selected, ["mp|42|v42"])
+    XCTAssertEqual(mpReads.map { mpQuery($0)["itemid"] }, ["42"])
+    coordinator.endCurrentSession()
+
+    coordinator.invalidateItemDetails()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = Self.mpMovie.replacingOccurrences(of: #""42""#, with: #""43""#)
+    }
+    await run(coordinator, home)
+    XCTAssertNil(coordinator.session)
+    XCTAssertEqual(streams.selected.count, 1)
+  }
+
+  func testMPPlexSeriesAndEpisodesUseCanonicalIDsOnlyOnPlex() async throws {
+    let (coordinator, _, _) = mpPlayback(servers: [
+      #"{"name":"mp","type":"plex","enabled":true}"#, #"{"name":"other","type":"jellyfin","enabled":true}"#,
+    ])
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = Self.mpSeries.replacingOccurrences(of: "s1", with: "/library/metadata/42")
+      $0.browse["mp|seasons|42"] =
+        #"[{"item_id":"/library/metadata/50","series_id":"42","item_type":"Season","title":"第一季","season_number":1}]"#
+      $0.browse["mp|season-episodes|42|50"] =
+        #"[{"item_id":"/library/metadata/60","series_id":"/library/metadata/42","season_id":"50","item_type":"Episode","title":"第一集","episode_number":1,"resume_position_ms":65000}]"#
+      $0.browse["other|detail|/library/metadata/42"] = Self.mpMovie
+    }
+    let origin = context(group: nil, libraryServer: "mp", libraryItemID: "/library/metadata/42")
+    let progress = await coordinator.seriesProgress(for: .serverItem(serverName: "mp", itemID: "42"), context: origin)
+    XCTAssertEqual(progress?.upNext?.episode.id, "60")
+    XCTAssertEqual(progress?.upNext?.episode.seriesID, "42")
+    XCTAssertEqual(mpReads.map { mpQuery($0)["itemid"] }, ["42", "42", "42"])
+    XCTAssertEqual(mpReads.last.map(mpQuery)?["season_id"], "50")
+    let other = try await mpConnection(coordinator, server: "other")
+    do {
+      _ = try await other.item(id: "/library/metadata/42", timeout: nil)
+      XCTFail("其他服务器不能套用 Plex 编号规则")
+    } catch let error as MediaServerError {
+      XCTAssertEqual(error.reason, .invalidResponse)
+    }
+  }
+
+  func testMPSingleServerStillRequiresNamedLibraryOwner() async throws {
+    let (coordinator, _, streams) = mpPlayback()
+    let expected = expectation()
+    let located = await coordinator.locateLibraryItem("42", expected: expected)
+    XCTAssertNil(located)
+    let unknown = PlaybackTarget.libraryItem(itemID: "42", expected: expected)
+    let state = await coordinator.movieWatchState(for: unknown)
+    XCTAssertNil(state)
+    await run(coordinator, unknown)
+    XCTAssertNil(coordinator.session)
+    XCTAssertTrue(mpReads.isEmpty)
+    XCTAssertTrue(streams.selected.isEmpty)
+    coordinator.failure = nil
+    let known = await coordinator.locateLibraryItem("42", expected: expected, preferredServer: "mp")
+    await run(coordinator, try XCTUnwrap(known))
+    XCTAssertEqual(streams.selected, ["mp|42|v42"])
+    coordinator.endCurrentSession()
+  }
+
+  func testMPJudgedFileKeepsDecidedMetadataWithoutAddingQueue() async throws {
+    let (coordinator, _, _) = mpPlayback()
+    let episode = try mpSeriesFixture().episode
+    let connection = try await mpConnection(coordinator)
+    let files = try await connection.episodes(seriesID: "s1")
+    let judgement = EpisodeFileJudgement(file: try XCTUnwrap(files.first), tmdbEpisodeID: episode.tmdbEpisodeID)
+    let destination = try XCTUnwrap(coordinator.serverPoolForTesting.currentServer(named: "mp")?.destination)
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/media/100"] = #"{"tmdb_id":100,"source":"themoviedb","title":"长风渡","type":"电视剧"}"#
+      $0.tmdbEpisodes["/api/v1/tmdb/100/1"] = #"[{"id":11,"episode_number":1,"name":"后补集名"}]"#
+    }
+    await run(coordinator, .seriesFile(
+      serverName: "mp", judgement: judgement, tmdbID: 100, destination: destination, episode: episode))
+    let session = try XCTUnwrap(coordinator.session)
+    await session.episodeContextLoad?.value
+    XCTAssertNil(session.episode)
+    XCTAssertEqual(session.playback.moviePilot?.title, episode.name)
+    XCTAssertEqual(mpReads.filter { $0.url.lastPathComponent == "detail" }.compactMap { mpQuery($0)["itemid"] }, ["e1"])
+    coordinator.endCurrentSession()
+  }
+
+  func testMPScanAndUnownedLibraryDoNotGuessOtherServers() async throws {
+    let direct = Self.embyServer(name: "emby", host: Self.lan)
+    let (coordinator, _, _) = mpPlayback(servers: [direct, Self.mpLibrary])
+    PlaybackURLProtocol.stub.configure { $0.users = #"[{"Id":"u-admin","Name":"admin"}]"# }
+    let queued = try mpSeriesFixture()
+    for status in [404, 403, 200] {
+      PlaybackURLProtocol.stub.configure { $0.browseStatus["mp|detail|s1"] = status }
+      await coordinator.requestLibraryScan(context: queued.context, scope: .located(Self.organizedFile))
+      XCTAssertTrue(refreshRequests().isEmpty, "已有 MP 归属时不能扩大扫描范围，详情响应 \(status)")
+    }
+    await coordinator.requestLibraryScan(context: queued.context, scope: .everything)
+    XCTAssertTrue(refreshRequests().isEmpty, "试看延迟兜底也不能扫描无关服务器")
+    PlaybackURLProtocol.stub.configure { $0.providerSearch["\(Self.lan)|tmdb.100"] = Self.series(id: "direct") }
+    await coordinator.requestLibraryScan(context: queued.context, scope: .located(Self.organizedFile))
+    XCTAssertEqual(refreshRequests(), ["\(Self.lan)/Items/direct/Refresh?Recursive=true"])
+    let server = try await coordinator.playbackServerCatalog().serverForDirectItem(named: "mp")
+    let links = await coordinator.libraryItemLinks(server: server, itemIDs: ["42", "43"])
+    XCTAssertNil(links)
+    await run(coordinator, .libraryItem(itemID: "42", expected: expectation(tmdb: "100"), owner: "emby"))
+    XCTAssertNil(coordinator.session)
+    XCTAssertFalse(mpReads.contains { mpQuery($0)["itemid"] == "42" })
+  }
+
+  func testMPTrialDoesNotExpandScanWhenOwnerIsRemovedOrReplaced() async throws {
+    let direct = Self.embyServer(name: "emby", host: Self.lan)
+    let (coordinator, _, _) = mpPlayback(servers: [direct, Self.mpLibrary])
+    PlaybackURLProtocol.stub.configure { $0.users = #"[{"Id":"u-admin","Name":"admin"}]"# }
+    let catalog = try await coordinator.playbackServerCatalog()
+    let ref = MediaServerItemRef(itemID: "s1", server: "mp").bound(in: catalog)
+    let media = MediaInfo(tmdb_id: 100, source: "themoviedb", title: "长风渡", type: "电视剧")
+    let origin = try XCTUnwrap(EpisodePlaybackContext(media: media, episodeGroup: nil, seasons: [1], libraryItem: ref))
+    await coordinator.requestLibraryScan(context: origin, scope: .located(Self.organizedFile))
+    let replacement = Self.embyServer(name: "mp", host: Self.nas2)
+    for entries in [direct, "\(direct),\(replacement)"] {
+      PlaybackURLProtocol.stub.configure { $0.mediaServers = "[\(entries)]" }
+      _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
+      await coordinator.requestLibraryScan(context: origin, scope: .everything)
+      await coordinator.requestLibraryScan(context: origin, scope: .located(Self.organizedFile))
+      XCTAssertTrue(refreshRequests().isEmpty)
+    }
+    PlaybackURLProtocol.stub.configure { $0.providerSearch["\(Self.lan)|tmdb.100"] = Self.series(id: "confirmed") }
+    await coordinator.requestLibraryScan(context: origin, scope: .located(Self.organizedFile))
+    XCTAssertEqual(refreshRequests(), ["\(Self.lan)/Items/confirmed/Refresh?Recursive=true"])
+  }
+
+  func testMPSeriesVerifiesEveryWatchedCopyOfTheLastEpisodeOnly() async throws {
+    let (coordinator, _, streams) = mpPlayback()
+    let first = Self.mpEpisode.replacingOccurrences(of: #""resume_position_ms":60000"#, with: #""played":true"#)
+    let other = first.replacingOccurrences(of: "e1", with: "copy")
+    let queued = try mpSeriesFixture(episode: first)
+    PlaybackURLProtocol.stub.configure {
+      let next = #"{"item_id":"e2","item_type":"Episode","title":"第二集","season_number":1,"episode_number":2,"series_id":"s1"}"#
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(first),\(other),\(next)]"
+      for (id, summary) in [("e1", first), ("copy", other)] {
+        $0.browse["mp|detail|\(id)"] = String(summary.dropLast()) + """
+          ,"media_sources":[{"id":"a"}],"part_count":2,"parts":[{"index":1,"item_id":"\(id)"},{"index":2,"item_id":"\(id)-cd2"}]}
+          """
+        $0.browse["mp|detail|\(id)-cd2"] = """
+          {"item_id":"\(id)-cd2","item_type":"Video","title":"下","resume_position_ms":80000,"media_sources":[{"id":"b"}]}
+          """
+      }
+    }
+    let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "s1")
+    let partial = await coordinator.seriesProgress(for: target, context: queued.context)
+    XCTAssertEqual(partial?.upNext?.episode.episodeNumber, 1)
+    XCTAssertEqual(partial?.upNext?.resumes, true)
+    XCTAssertNil(partial?.lastWatched)
+    let details = mpReads.filter { $0.url.lastPathComponent == "detail" }
+    XCTAssertEqual(details.compactMap { mpQuery($0)["itemid"] }.sorted(), ["copy", "copy-cd2", "e1", "e1-cd2", "s1"])
+
+    coordinator.invalidateItemDetails()
+    PlaybackURLProtocol.stub.configure { $0.browseStatus = ["mp|detail|e1": 404, "mp|detail|copy": 404] }
+    let unknown = await coordinator.seriesProgress(for: target)
+    XCTAssertEqual(unknown?.upNext?.episode.episodeNumber, 1)
+    XCTAssertNil(unknown?.lastWatched)
+    PlaybackURLProtocol.stub.configure {
+      $0.browseStatus["mp|detail|copy"] = nil
+      $0.browse["mp|detail|copy"] = other
+    }
+    let completed = await coordinator.seriesProgress(for: target)
+    XCTAssertEqual(completed?.upNext?.episode.id, "e2")
+    XCTAssertEqual(completed?.lastWatched?.id, "copy")
+    XCTAssertTrue(streams.selected.isEmpty)
+  }
+
+  func testMPSeriesCannotAdvancePastUnverifiedLastEpisode() async throws {
+    let (coordinator, _, streams) = mpPlayback()
+    let first = Self.mpEpisode.replacingOccurrences(of: #""resume_position_ms":60000"#, with: #""played":true"#)
+    let queued = try mpSeriesFixture(episode: first)
+    let next = #"{"item_id":"e2","item_type":"Episode","title":"第二集","season_number":1,"episode_number":2,"series_id":"s1"}"#
+    let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "s1")
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(first),\(next)]"
+      $0.browse["mp|detail|e2"] = String(next.dropLast()) + #","media_sources":[{"id":"source2"}]}"#
+    }
+    for status in [404, 502, 200] {
+      coordinator.invalidateItemDetails()
+      PlaybackURLProtocol.stub.configure {
+        $0.browseStatus["mp|detail|e1"] = status
+        $0.browse["mp|detail|e1"] = first.replacingOccurrences(of: "s1", with: "elsewhere")
+      }
+      let progress = await coordinator.seriesProgress(for: target, context: queued.context)
+      XCTAssertEqual(progress?.upNext?.episode.id, "e1")
+      XCTAssertEqual(progress?.upNext?.resumes, true)
+      XCTAssertNil(progress?.lastWatched)
+      await run(coordinator, target)
+      XCTAssertNil(coordinator.session)
+      coordinator.endCurrentSession()
+      coordinator.failure = nil
+    }
+    XCTAssertTrue(streams.selected.isEmpty)
+    XCTAssertFalse(mpReads.contains { mpQuery($0)["itemid"] == "e2" })
+
+    coordinator.invalidateItemDetails()
+    PlaybackURLProtocol.stub.configure {
+      $0.browseStatus = [:]
+      $0.browse["mp|detail|e1"] = first
+    }
+    let verified = await coordinator.seriesProgress(for: target)
+    XCTAssertEqual(verified?.upNext?.episode.id, "e2", "明确是单段且看完后应前进")
+  }
+
+  func testMPSeriesCheckTimesOutWithoutCompletingLastEpisode() async throws {
+    let (coordinator, _, _) = mpPlayback()
+    let connection = try await mpConnection(coordinator)
+    _ = try mpSeriesFixture(episode: Self.mpEpisode.replacingOccurrences(of: #""resume_position_ms":60000"#, with: #""played":true"#))
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.browseGates["mp|detail|e1"] = gate }
+    let episodes = try await connection.episodes(seriesID: "s1")
+    let checked = try await coordinator.reporterForTesting.progressRead.includingParts(
+      episodes, on: connection, checkingContinuation: true, budget: .milliseconds(60))
+    XCTAssertNil(PlaybackEpisodeProgress.lastWatched(in: checked))
+    XCTAssertEqual(PlaybackEpisodeProgress.upNext(in: checked)?.episode.id, "e1")
+    XCTAssertNil(checked.first?.partCount)
+    gate.signal()
+    _ = try await connection.item(id: "e1", timeout: nil)
+  }
+
+  func testMPLastPlayedEpisodeChecksForUnfinishedAdditionalPartBeforeAdvancing() async throws {
+    let (coordinator, _, streams) = mpPlayback()
+    let first = Self.mpEpisode.replacingOccurrences(of: #""resume_position_ms":60000"#, with: #""played":true"#)
+    let queued = try mpSeriesFixture(
+      detail: #""part_count":2,"parts":[{"index":1,"item_id":"e1","media_source_id":"source1"},{"index":2,"item_id":"cd2","media_source_id":"source2"}]"#,
+      episode: first)
+    PlaybackURLProtocol.stub.configure {
+      let next = #"{"item_id":"e2","item_type":"Episode","title":"第二集","season_number":1,"episode_number":2,"series_id":"s1"}"#
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(first),\(next)]"
+      $0.browse["mp|detail|cd2"] = """
+        {"item_id":"cd2","item_type":"Episode","title":"第一集下","series_id":"s1","season_number":1,"episode_number":1,
+         "duration_ms":3600000,"resume_position_ms":120000,"media_sources":[{"id":"source2","duration_ms":3600000}]}
+        """
+    }
+    let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "s1")
+    for context in [queued.context, nil] {
+      let progress = await coordinator.seriesProgress(for: target, context: context)
+      XCTAssertEqual(progress?.upNext?.episode.id, "e1")
+      XCTAssertEqual(progress?.upNext?.resumes, true)
+      XCTAssertNil(progress?.lastWatched)
+    }
+    XCTAssertTrue(streams.selected.isEmpty)
+    await run(coordinator, target)
+    XCTAssertEqual(coordinator.session?.playback.stream.item.id, "cd2")
+    XCTAssertEqual(coordinator.session?.startSeconds, 120)
+    XCTAssertEqual(streams.selected, ["mp|cd2|source2"])
+    let details = mpReads.filter { $0.url.lastPathComponent == "detail" }
+    XCTAssertEqual(details.map { mpQuery($0)["itemid"] }, ["s1", "e1", "cd2"])
+    coordinator.endCurrentSession()
+  }
+
+  func testMPMultipartResumesOnlySecondFileWithItsOwnSource() async throws {
+    let (coordinator, _, streams) = mpPlayback()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = """
+        {"item_id":"42","item_type":"Movie","title":"电影","played":true,"duration_ms":3600000,
+         "media_sources":[{"id":"fileA","duration_ms":3600000},{"id":"fileB","duration_ms":3600000}],
+         "part_count":2,"parts":[{"index":1,"item_id":"42","media_source_id":"fileA"},
+         {"index":2,"item_id":"43","media_source_id":"partB"}]}
+        """
+      $0.browse["mp|detail|43"] = """
+        {"item_id":"43","item_type":"Movie","title":"下一段","resume_position_ms":950000,"duration_ms":1000000,
+         "media_sources":[{"id":"partA","duration_ms":1000000},{"id":"partB","duration_ms":2000000}]}
+        """
+    }
+    let connection = try await mpConnection(coordinator)
+    let detail = try await connection.item(id: "42", timeout: nil)
+    let item = try XCTUnwrap(detail)
+    let versions = try await connection.playbackVersions(for: item, isPlayback: false)
+    let other = try versions.select(.manual("fileB")).version.resolvedItem
+    XCTAssertEqual(other.partList, .unavailable(versionItemID: nil))
+    XCTAssertFalse(other.watchState.completed)
+    let preview = try await coordinator.reporterForTesting.progressRead.includingParts(item, on: connection)
+    XCTAssertEqual(preview.parts.map(\.id), ["42", "43"])
+    XCTAssertEqual(preview.parts.last?.position, 950)
+    XCTAssertEqual(preview.parts.last?.runtimeSeconds, 2000)
+    XCTAssertFalse(preview.watchState.completed)
+    XCTAssertTrue(streams.selected.isEmpty)
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.playback.item.id, "42")
+    XCTAssertEqual(session.playback.currentPartIndex, 1)
+    XCTAssertEqual(session.playback.stream.item.id, "43")
+    XCTAssertEqual(session.startSeconds, 950)
+    XCTAssertEqual(streams.selected, ["mp|43|partB"])
+    XCTAssertEqual(mpReads.map { mpQuery($0)["itemid"] }, ["42", "43"])
+    coordinator.endCurrentSession()
+  }
+
+  func testMPMissingSourceDurationFallsBackToVerifiedPartOnly() async throws {
+    let (coordinator, _, streams) = mpPlayback()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = """
+        {"item_id":"42","item_type":"Movie","title":"电影","played":true,"duration_ms":3600000,
+         "media_sources":[{"id":"main"}],"part_count":2,"parts":[{"index":1,"item_id":"42"},
+         {"index":2,"item_id":"43","media_source_id":"partB","duration_ms":2000000}]}
+        """
+      $0.browse["mp|detail|43"] = """
+        {"item_id":"43","item_type":"Video","title":"第二段","resume_position_ms":950000,"duration_ms":1000000,
+         "media_sources":[{"id":"partA","duration_ms":1000000},{"id":"partB"}]}
+        """
+    }
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.startSeconds, 950)
+    XCTAssertEqual(session.item.parts.last?.runtimeSeconds, 2000)
+    XCTAssertEqual(streams.selected, ["mp|43|partB"])
+    coordinator.endCurrentSession()
+
+    coordinator.invalidateItemDetails()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = $0.browse["mp|detail|42"]?.replacingOccurrences(of: "2000000", with: "0")
+    }
+    let connection = try await mpConnection(coordinator)
+    let parts = try await connection.additionalParts(itemID: "42", sourceID: "main")
+    let second = try XCTUnwrap(parts.first)
+    XCTAssertNil(second.runtimeSeconds, "多版本没有本段时长时不借其他版本的片长")
+    XCTAssertFalse(second.completed)
+  }
+
+  func testMPVideoIsPlayableOnlyAsAnIdentifiedAdditionalPart() async throws {
+    let (coordinator, _, streams) = mpPlayback()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = """
+        {"item_id":"42","item_type":"Movie","title":"电影","played":true,"duration_ms":3600000,
+         "media_sources":[{"id":"a"}],"part_count":2,"parts":[{"index":1,"item_id":"42"},{"index":2,"item_id":"43"}]}
+        """
+      $0.browse["mp|detail|43"] = """
+        {"item_id":"43","item_type":"Video","can_play":true,"title":"第二段","duration_ms":3600000,
+         "resume_position_ms":76000,"media_sources":[{"id":"b"}]}
+        """
+    }
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "43"))
+    XCTAssertNil(coordinator.session)
+    XCTAssertTrue(streams.selected.isEmpty)
+    coordinator.failure = nil
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
+    XCTAssertEqual(coordinator.session?.playback.currentPartIndex, 1)
+    XCTAssertEqual(coordinator.session?.startSeconds, 76)
+    XCTAssertEqual(streams.selected, ["mp|43|b"])
+    let session = try XCTUnwrap(coordinator.session)
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(105, isPlaying: true))
+    session.handleCurrent(.failed(.init(kind: "vodSourceFailed", message: "")))
+    XCTAssertNotNil(session.interruption)
+    coordinator.invalidateItemDetails()
+    coordinator.switchItem(.restart(versionID: nil), in: session) { result in
+      guard case .switched = result else { return XCTFail("Video 后续段应能原位重试") }
+    }
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.startSeconds, 105)
+    XCTAssertEqual(session.playback.currentPartIndex, 1)
+    XCTAssertEqual(streams.selected, ["mp|43|b", "mp|43|b"])
+    coordinator.endCurrentSession()
+
+    coordinator.invalidateItemDetails()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|43"] = """
+        {"item_id":"43","item_type":"Video","can_play":true,"title":"第二段",
+         "media_sources":[{"id":"b"},{"id":"c"}]}
+        """
+    }
+    let connection = try await mpConnection(coordinator)
+    let ambiguous = try await connection.additionalParts(itemID: "42", sourceID: "a")
+    XCTAssertTrue(ambiguous.isEmpty, "分卷列表没有指定版本且后续段有多份片源时不能猜")
+  }
+
+  func testMPInvalidPartsAndUnconfirmedVersionsCannotBorrowFirstFile() throws {
+    for (first, next, index, count) in [("42","42",2,2), ("wrong","43",2,2), ("42","43",3,2), ("42","43",2,3)] {
+      let raw = """
+        {"item_id":"42","item_type":"Movie","title":"电影","played":true,"part_count":\(count),
+         "parts":[{"index":1,"item_id":"\(first)"},{"index":\(index),"item_id":"\(next)"}]}
+        """
+      let detail = try JSONDecoder().decode(MoviePilotMediaItem.self, from: Data(raw.utf8))
+      XCTAssertNil(detail.orderedParts)
+      XCTAssertFalse(try XCTUnwrap(detail.item()).watchState.completed)
+    }
+  }
+
+  private func startMPWithPendingQueue(
+    _ coordinator: PlaybackCoordinator, gate: DispatchSemaphore, multipart: Bool = false
+  ) async throws -> PlaybackSession {
+    if multipart {
+      _ = try mpSeriesFixture(
+        detail: #""part_count":2,"parts":[{"index":1,"item_id":"e1","media_source_id":"source1"},{"index":2,"item_id":"cd2"}]"#,
+        episode: Self.mpEpisode.replacingOccurrences(of: #""resume_position_ms":60000"#, with: #""played":true"#))
+      PlaybackURLProtocol.stub.configure {
+        $0.browse["mp|detail|cd2"] =
+          #"{"item_id":"cd2","item_type":"Video","title":"第二段","duration_ms":1000000,"media_sources":[{"id":"cd2-source"}]}"#
+      }
+    } else {
+      _ = try mpSeriesFixture()
+    }
+    PlaybackURLProtocol.stub.configure {
+      $0.browseGates["mp|detail|s1"] = gate
+      $0.mediaDetails["/api/v1/media/100"] = #"{"tmdb_id":100,"source":"themoviedb","title":"长风渡","type":"电视剧"}"#
+      $0.browse["mp|detail|e1"] = $0.browse["mp|detail|e1"]?.replacingOccurrences(
+        of: #"{"id":"source1"}"#, with: #"{"id":"source1"},{"id":"source2"}"#)
+    }
+    await run(coordinator, .serverEpisode(serverName: "mp", itemID: "e1"))
+    let session = try XCTUnwrap(coordinator.session)
+    try await waitUntil { self.mpReads.contains { self.mpQuery($0)["itemid"] == "s1" } }
+    XCTAssertNil(session.episode)
+    return session
+  }
+
+  func testMPQueueCompletesAfterAutomaticVersionFallback() async throws {
+    let (coordinator, _, streams) = mpPlayback()
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal(); coordinator.endCurrentSession() }
+    let session = try await startMPWithPendingQueue(coordinator, gate: gate)
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "")))
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(streams.selected.count, 2)
+    gate.signal()
+    await session.episodeContextLoad?.value
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 11)
+    XCTAssertEqual(mpReads.filter { mpQuery($0)["itemid"] == "s1" }.count, 1)
+    try await waitUntilStubRequestsSettle()
+  }
+
+  func testMPQueueCompletesDuringManualVersionSwitch() async throws {
+    let (coordinator, _, streams) = mpPlayback()
+    let gate = DispatchSemaphore(value: 0)
+    let streamGate = QueryGate()
+    defer { gate.signal(); streamGate.continuation?.resume(); coordinator.endCurrentSession() }
+    let session = try await startMPWithPendingQueue(coordinator, gate: gate)
+    streams.gate = streamGate
+    let other = session.mediaSource.id == "source1" ? "source2" : "source1"
+    coordinator.switchItem(to: "e1", mediaSourceID: other, in: session)
+    try await waitUntil { streamGate.continuation != nil }
+    gate.signal()
+    await session.episodeContextLoad?.value
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 11)
+    streamGate.continuation?.resume()
+    streamGate.continuation = nil
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.mediaSource.id, other)
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 11)
+    XCTAssertEqual(mpReads.filter { mpQuery($0)["itemid"] == "s1" }.count, 1)
+  }
+
+  func testMPQueueCompletesAfterReturningToFirstPart() async throws {
+    let (coordinator, _, _) = mpPlayback()
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal(); coordinator.endCurrentSession() }
+    let session = try await startMPWithPendingQueue(coordinator, gate: gate, multipart: true)
+    XCTAssertEqual(session.playback.stream.item.id, "cd2")
+    coordinator.switchItem(.part("e1", .manual), in: session) { result in
+      guard case .switched = result else { return XCTFail("应切回第一段") }
+    }
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.playback.stream.item.id, "e1")
+    gate.signal()
+    await session.episodeContextLoad?.value
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 11)
+  }
+
+  func testMPQueueSurvivesRestartCancellationAndRetry() async throws {
+    let (coordinator, _, _) = mpPlayback()
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal(); coordinator.endCurrentSession() }
+    let session = try await startMPWithPendingQueue(coordinator, gate: gate)
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(85, isPlaying: true))
+    session.handleCurrent(.failed(.init(kind: "vodSourceFailed", message: "")))
+    XCTAssertNotNil(session.interruption)
+    coordinator.switchItem(.restart(versionID: nil), in: session) { result in
+      guard case .switched = result else { return XCTFail("应原位重试") }
+    }
+    await coordinator.switchTaskForTesting?.value
+    gate.signal()
+    await session.episodeContextLoad?.value
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 11)
+    session.cancelRestart()
+    XCTAssertNotNil(session.interruption)
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 11)
+    coordinator.switchItem(.restart(versionID: nil), in: session) { result in
+      guard case .switched = result else { return XCTFail("取消后应能再次重试") }
+    }
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 11)
+    XCTAssertEqual(session.startSeconds, 85)
+  }
+
+  func testMPQueueCannotAttachToADifferentItemAfterSwitch() async throws {
+    let (coordinator, _, _) = mpPlayback()
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal(); coordinator.endCurrentSession() }
+    let session = try await startMPWithPendingQueue(coordinator, gate: gate)
+    let pending = try XCTUnwrap(session.episodeContextLoad)
+    coordinator.switchItem(to: "42", in: session)
+    await coordinator.switchTaskForTesting?.value
+    gate.signal()
+    await pending.value
+    XCTAssertTrue(pending.isCancelled)
+    XCTAssertEqual(session.item.id, "42")
+    XCTAssertNil(session.episode)
+    try await waitUntilStubRequestsSettle()
+  }
+
+  private func checkMPServerItemMetadataWithoutQueue(
+    itemID: String, fileOnly: Bool, file: StaticString = #filePath, line: UInt = #line
+  ) async throws {
+    let (coordinator, _, streams) = mpPlayback()
+    _ = try mpSeriesFixture()
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal(); coordinator.endCurrentSession() }
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/media/100"] = #"{"tmdb_id":100,"source":"themoviedb","title":"长风渡","type":"电视剧"}"#
+      $0.tmdbEpisodes["/api/v1/tmdb/100/1"] =
+        #"[{"id":11,"episode_number":1,"name":"补齐集名"},{"id":12,"episode_number":2,"name":"下一集"}]"#
+      $0.mediaDetailGates["/api/v1/media/100"] = gate
+    }
+    await run(coordinator, .serverItem(serverName: "mp", itemID: itemID, fileOnly: fileOnly))
+    let session = try XCTUnwrap(coordinator.session, file: file, line: line)
+    let load = try XCTUnwrap(session.episodeContextLoad, file: file, line: line)
+    let (screen, _) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    let playing = try XCTUnwrap(screen.playbackItem, file: file, line: line)
+    XCTAssertEqual(streams.selected, ["mp|e1|source1"], file: file, line: line)
+    XCTAssertEqual(session.startSeconds, 60, file: file, line: line)
+    gate.signal()
+    await load.value
+    XCTAssertEqual(session.playback.moviePilot?.title, "补齐集名", file: file, line: line)
+    XCTAssertEqual(session.playback.workTMDBID, 100, file: file, line: line)
+    XCTAssertTrue(screen.playbackItem === playing, file: file, line: line)
+    XCTAssertNil(playing.baseItem.queuedEpisode?.episode.tmdbEpisodeID, file: file, line: line)
+    XCTAssertNil(session.episode, file: file, line: line)
+    XCTAssertNil(screen.queue, file: file, line: line)
+  }
+
+  func testMPServerItemFileOnlyLoadsEpisodeMetadataWithoutQueue() async throws {
+    try await checkMPServerItemMetadataWithoutQueue(itemID: "e1", fileOnly: true)
+  }
+
+  func testMPServerItemEpisodeLoadsMetadataWithoutQueue() async throws {
+    try await checkMPServerItemMetadataWithoutQueue(itemID: "e1", fileOnly: false)
+  }
+
+  func testMPServerItemSeriesResumesEpisodeWithoutQueue() async throws {
+    try await checkMPServerItemMetadataWithoutQueue(itemID: "s1", fileOnly: false)
+  }
+
+  func testMPPrewarmingEpisodeDoesNotReadSeasonOrStartPlayback() async throws {
+    let (coordinator, _, streams) = mpPlayback()
+    _ = try mpSeriesFixture()
+    let target = PlaybackTarget.serverEpisode(serverName: "mp", itemID: "e1")
+    coordinator.focusPrewarm(target)
+    try await waitUntil { !coordinator.hasPendingPrewarmFocusForTesting }
+    XCTAssertEqual(mpReads.map { mpQuery($0)["itemid"] }, ["e1"])
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.contains("/tmdb/") })
+    XCTAssertTrue(streams.selected.isEmpty)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure {
+      $0.browseGates["mp|detail|s1"] = gate
+      $0.mediaDetails["/api/v1/media/100"] = #"{"tmdb_id":100,"source":"themoviedb","title":"长风渡","type":"电视剧"}"#
+    }
+    await run(coordinator, target, prewarm: true)
+    let session = try XCTUnwrap(coordinator.session)
+    let engine = EngineSignalsStandIn()
+    session.usePlayerForTesting(AetherPlayer(signalsForTesting: engine.signals))
+    let screen = MediaSession(session: session, onExit: { _ in }, onSwitchItem: { _, completion in completion(.discarded) })
+    screen.start()
+    let playing = try XCTUnwrap(screen.playbackItem)
+    XCTAssertNil(screen.queue)
+    XCTAssertNil(session.episode)
+    XCTAssertEqual(streams.selected, ["mp|e1|source1"])
+    gate.signal()
+    await session.episodeContextLoad?.value
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 11)
+    XCTAssertNotNil(screen.queue)
+    XCTAssertTrue(screen.playbackItem === playing)
+    XCTAssertEqual(playing.baseItem.queuedEpisode?.episode.tmdbEpisodeID, 11)
+    // 挂上队列后可以读取本季。等实际加载结束再交还 URLProtocol，不能串到下一条用例。
+    try await waitUntil { self.mpReads.contains { $0.url.lastPathComponent == "season-episodes" } }
+    screen.stop()
+    coordinator.endCurrentSession()
+    try await waitUntilStubRequestsSettle()
+  }
+}
+
+extension PlaybackCoordinatorTests {
+  func testMPLatePartsMustStillBelongToSelectedSource() async throws {
+    var now = Date()
+    let (coordinator, _, streams) = mpPlayback(now: { now })
+    let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
+    func list(_ owner: String) -> String {
+      """
+      {"item_id":"42","item_type":"Movie","title":"电影","part_count":2,
+       "media_sources":[{"id":"A"},{"id":"B"}],"parts":[{"index":1,"item_id":"42","media_source_id":"\(owner)"},
+       {"index":2,"item_id":"\(owner)2","media_source_id":"next"}]}
+      """
+    }
+    for owner in ["B", "A"] {
+      coordinator.invalidateItemDetails()
+      PlaybackURLProtocol.stub.configure {
+        $0.browse["mp|detail|42"] = list("A")
+        $0.browse["mp|detail|\(owner)2"] = """
+          {"item_id":"\(owner)2","item_type":"Video","title":"下","media_sources":[{"id":"next"}]}
+          """
+      }
+      await run(coordinator, target)
+      let session = try XCTUnwrap(coordinator.session)
+      defer { coordinator.endCurrentSession() }
+      XCTAssertEqual(session.mediaSource.id, "A")
+      now += MoviePilotMediaClient.detailTTL + 1
+      PlaybackURLProtocol.stub.configure { $0.browse["mp|detail|42"] = list(owner) }
+      let engine = EngineSignalsStandIn()
+      session.usePlayerForTesting(AetherPlayer(signalsForTesting: engine.signals))
+      session.start()
+      await session.partLoad?.value
+      if owner == "B" {
+        XCTAssertTrue(session.item.parts.isEmpty)
+        XCTAssertFalse(session.item.watchState.completed)
+        XCTAssertFalse(mpReads.contains { mpQuery($0)["itemid"] == "B2" })
+      } else {
+        XCTAssertEqual(session.item.parts.map(\.id), ["42", "A2"])
+      }
+    }
+    XCTAssertEqual(streams.selected, ["mp|42|A", "mp|42|A"])
+  }
+
+  func testMPOverlappingPartReadsDoNotShareDifferentSources() async throws {
+    var now = Date()
+    let (coordinator, _, _) = mpPlayback(now: { now })
+    let connection = try await mpConnection(coordinator)
+    let read = coordinator.reporterForTesting.progressRead
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    func main(_ owner: String) async throws -> ServerMediaItem {
+      PlaybackURLProtocol.stub.configure {
+        $0.browse["mp|detail|42"] = """
+          {"item_id":"42","item_type":"Movie","title":"电影","part_count":2,"media_sources":[{"id":"\(owner)"}],
+           "parts":[{"index":1,"item_id":"42"},{"index":2,"item_id":"\(owner)2"}]}
+          """
+        $0.browse["mp|detail|\(owner)2"] = """
+          {"item_id":"\(owner)2","item_type":"Video","title":"下","media_sources":[{"id":"next"}]}
+          """
+        $0.browseGates["mp|detail|A2"] = gate
+      }
+      let detail = try await connection.item(id: "42", timeout: nil)
+      return try XCTUnwrap(detail)
+    }
+    let a = try await main("A")
+    let pending = Task { try await read.includingParts(a, on: connection) }
+    try await waitUntil { self.mpReads.contains { self.mpQuery($0)["itemid"] == "A2" } }
+    now += MoviePilotMediaClient.detailTTL + 1
+    let b = try await main("B")
+    let second = try await read.includingParts(b, on: connection)
+    gate.signal()
+    let first = try await pending.value
+    XCTAssertEqual(first.parts.map(\.id), ["42", "A2"])
+    XCTAssertEqual(second.parts.map(\.id), ["42", "B2"])
+  }
+
+  func testMPSeriesResumesMainEpisodeWhenSummaryUsesExtraDuration() async throws {
+    let (coordinator, _, streams) = mpPlayback()
+    let summary = Self.mpEpisode.replacingOccurrences(of: "3600000", with: "720000")
+      .replacingOccurrences(of: #""resume_position_ms":60000"#, with: #""resume_position_ms":660000"#)
+    let queued = try mpSeriesFixture(episode: summary)
+    let next = #"{"item_id":"e2","item_type":"Episode","title":"第二集","season_number":1,"episode_number":2,"series_id":"s1"}"#
+    for duration in [7200, nil] as [Int?] {
+      coordinator.invalidateItemDetails()
+      PlaybackURLProtocol.stub.configure {
+        $0.browse["mp|season-episodes|s1|season1"] = "[\(summary),\(next)]"
+        let runtime = duration.map { #","duration_ms":\#($0 * 1000)"# } ?? ""
+        $0.browse["mp|detail|e1"] = String(summary.dropLast()) + """
+          ,"media_sources":[{"id":"main","name":"正片"\(runtime)},{"id":"extra","name":"花絮","duration_ms":720000}]}
+          """
+      }
+      let read = await coordinator.seriesContinuation(queued.context)
+      XCTAssertNil(read?.progress.lastWatched)
+      XCTAssertEqual(read?.progress.upNext?.episode.id, "e1")
+      XCTAssertEqual(read?.progress.upNext?.episode.runtimeSeconds, duration.map(Double.init))
+      XCTAssertEqual(read?.progress.upNext?.resumes, true)
+      await run(coordinator, .serverItem(serverName: "mp", itemID: "s1"))
+      XCTAssertEqual(coordinator.session?.item.id, "e1")
+      XCTAssertEqual(coordinator.session?.startSeconds, 660)
+      coordinator.endCurrentSession()
+    }
+    XCTAssertEqual(streams.selected, ["mp|e1|main", "mp|e1|main"])
+  }
+
+  func testMPMainMovieProgressExcludesOnlyConfirmedExtraRuntime() async throws {
+    let (coordinator, _, streams) = mpPlayback()
+    let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
+    func progress(_ sources: String) async throws -> PlaybackWatchState {
+      coordinator.invalidateItemDetails()
+      PlaybackURLProtocol.stub.configure {
+        $0.browse["mp|detail|42"] = """
+          {"item_id":"42","item_type":"Movie","title":"电影","duration_ms":720000,"resume_position_ms":2700000,
+           "media_sources":[\(sources),{"id":"extra","name":"幕后花絮","duration_ms":720000}]}
+          """
+      }
+      let state = await coordinator.movieWatchState(for: target)
+      return try XCTUnwrap(state)
+    }
+    let main = #"{"id":"main","name":"正片","duration_ms":7200000}"#
+    let watch = try await progress(main)
+    XCTAssertEqual(watch.fraction, 0.375)
+    XCTAssertFalse(watch.completed)
+    XCTAssertTrue(watch.resumes)
+    XCTAssertTrue(streams.selected.isEmpty)
+    await run(coordinator, target)
+    XCTAssertEqual(coordinator.session?.startSeconds, 2700)
+    XCTAssertEqual(streams.selected, ["mp|42|main"])
+    coordinator.endCurrentSession()
+    let unknown = try await progress(#"{"id":"main","name":"正片"}"#)
+    XCTAssertNil(unknown.duration)
+    XCTAssertFalse(unknown.completed)
+    let ambiguous = try await progress(main + #",{"id":"edit","name":"剪辑版","duration_ms":720000}"#)
+    XCTAssertEqual(ambiguous.duration, 720)
+    let duplicate = try await progress(
+      [main, main, #"{"id":"edit","name":"剪辑版","duration_ms":1100000}"#].joined(separator: ","))
+    XCTAssertEqual(duplicate.duration, 1100, "重号正片仍能证明条目时长来自花絮")
+  }
+
+  func testMPTrackMappingAndMemoryUseFileTitles() async throws {
+    let (coordinator, _, _) = mpPlayback()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = """
+        {"item_id":"42","item_type":"Movie","title":"电影","media_sources":[{"id":"main","streams":[
+          {"index":0,"type":"video","codec":"h264"},
+          {"index":1,"type":"audio","language":"chi","codec":"aac","title":"国语","display_title":"国语 · chi · AAC"},
+          {"index":2,"type":"audio","language":"chi","codec":"aac","title":"导评","display_title":"导评 · chi · AAC"},
+          {"index":3,"type":"subtitle","language":"chi","codec":"srt","title":"简体","display_title":"简体 · chi · SRT"},
+          {"index":4,"type":"subtitle","language":"eng","codec":"srt","display_title":"eng · SRT"}]}]}
+        """
+    }
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
+    defer { coordinator.endCurrentSession() }
+    let source = try XCTUnwrap(coordinator.session?.mediaSource)
+    let audio = [PlayerTrack(id: 1, title: "国语", language: "zh", codec: "aac"),
+                 PlayerTrack(id: 2, title: "导评", language: "zh", codec: "aac")]
+    let subtitle = PlayerTrack(id: 3, title: "简体", language: "chi", codec: "subrip")
+    let map = PlaybackTrackIndexMap(source: source, external: [], audio: audio, subtitles: [subtitle])
+    XCTAssertEqual(map.playerID(1, kind: .audio), 1)
+    XCTAssertEqual(map.serverIndex(2, kind: .audio), 2)
+    XCTAssertEqual(map.playerID(3, kind: .subtitle), 3)
+    XCTAssertEqual(map.serverIndex(3, kind: .subtitle), 3)
+    XCTAssertNil(source.tracks.last?.title)
+    let policy = TrackSelectionPolicy(source: source, memory: TrackMemory(audio: TrackFeatures(audio[1])))
+    XCTAssertEqual(policy.loadPreferences().audioSourceStreamIndex, 2)
+  }
+
+  private func mpContinueDetail(_ api: APIService, episodes: String) throws -> MediaDetailViewModel {
+    enableInAppPlaybackPreferenceForTest()
+    let info = #"[{"season_number":1,"episode_count":3}]"#
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServerExists = #"{"success":true,"data":{"item":{"id":"s1","server":"mp"}}}"#
+      $0.mediaSeasons = info
+      $0.tmdbEpisodes["/api/v1/tmdb/100/1"] = episodes
+    }
+    let seasons = try JSONDecoder().decode([TmdbSeason].self, from: Data(info.utf8))
+    let detail = MediaInfo(
+      tmdb_id: 100, source: "themoviedb", media_id: "100", title: "长风渡", type: "电视剧", season_info: seasons)
+    let model = MediaDetailViewModel(detail: detail, apiService: api)
+    model.applyFullDetail(detail)
+    return model
+  }
+
+  func testMPDeferredQueueDiscardsMetadataAfterBackendDowngrade() async throws {
+    let (coordinator, api, _) = mpPlayback()
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal(); coordinator.endCurrentSession() }
+    _ = try mpSeriesFixture()
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/media/100"] = #"{"tmdb_id":100,"source":"themoviedb","title":"长风渡","type":"电视剧"}"#
+      $0.mediaDetailGate = gate
+    }
+    await run(coordinator, .serverEpisode(serverName: "mp", itemID: "e1"))
+    let session = try XCTUnwrap(coordinator.session)
+    let load = try XCTUnwrap(session.episodeContextLoad)
+    try await waitUntil { self.mediaDetailReads() == 1 }
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.1")
+    gate.signal()
+    await load.value
+    XCTAssertTrue(coordinator.session === session)
+    XCTAssertNil(session.episodeContextLoad)
+    XCTAssertNil(session.episode)
+    XCTAssertNil(session.playback.workTMDBID)
+    XCTAssertNil(session.playback.moviePilot)
+  }
+
+  func testMPWatchedSummaryKeepsProgressAndChecksDetailDate() async throws {
+    let (coordinator, _, _) = mpPlayback()
+    let watched = Self.mpEpisode.replacingOccurrences(of: #""resume_position_ms":60000"#, with: #""played":true"#)
+    let queued = try mpSeriesFixture(detail: #""premiere_date":"2025-05-20","tvdb_id":"10001""#, episode: watched)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|e1"] = $0.browse["mp|detail|e1"]?.replacingOccurrences(of: #""played":true"#, with: #""played":false"#)
+      $0.tmdbEpisodes["/api/v1/tmdb/100/1"] = Self.twoEpisodeSeason1.replacingOccurrences(
+        of: #""id":11"#, with: #""id":11,"air_date":"2025-01-01""#)
+    }
+    let read = await coordinator.seriesContinuation(queued.context)
+    let last = try XCTUnwrap(read?.progress.lastWatched)
+    XCTAssertTrue(last.played)
+    XCTAssertEqual(last.externalIDs["tvdb"], "10001")
+    XCTAssertEqual(last.premiereDate, "2025-05-20")
+    guard case .loaded(let index)? = read?.lookups.first else { return XCTFail("应有同轮集索引") }
+    XCTAssertEqual(index.numberMatches[last.id]?[11]?.hasNoContraryEvidence, false)
+  }
+
+  func testMPDetailResumesUnlistedFileWithNewEpisodeID() async throws {
+    let (coordinator, api, streams) = mpPlayback()
+    let unlisted = Self.mpEpisode.replacingOccurrences(of: #""episode_number":1"#, with: #""episode_number":3"#)
+    _ = try mpSeriesFixture(detail: #""tmdb_id":"13""#, episode: unlisted)
+    let model = try mpContinueDetail(api, episodes: Self.twoEpisodeSeason1)
+    defer { model.cancelForPop(); coordinator.endCurrentSession() }
+    try await waitUntil { model.seriesPlayAction != nil }
+    XCTAssertEqual(Self.judgedServerFileID(model, server: "mp"), "e1")
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    try await waitUntil { coordinator.failure != nil || coordinator.session != nil }
+    XCTAssertNil(coordinator.failure)
+    XCTAssertEqual(coordinator.session?.startSeconds, 60)
+    XCTAssertNil(coordinator.session?.episode)
+    XCTAssertEqual(streams.selected, ["mp|e1|source1"])
+  }
+
+  func testMPDetailUsesVerifiedEpisodeIDToAdvancePastWatchedFile() async throws {
+    let (coordinator, api, streams) = mpPlayback()
+    let watched = Self.mpEpisode.replacingOccurrences(of: #""resume_position_ms":60000"#, with: #""played":true"#)
+    _ = try mpSeriesFixture(detail: #""tmdb_id":"12""#, episode: watched)
+    PlaybackURLProtocol.stub.configure {
+      let second = #"{"item_id":"e2","item_type":"Episode","title":"第二集","season_number":1,"episode_number":2,"series_id":"s1"}"#
+      let third = #"{"item_id":"e3","item_type":"Episode","title":"第三集","season_number":1,"episode_number":3,"series_id":"s1"}"#
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(watched),\(second),\(third)]"
+      $0.browse["mp|detail|e3"] = String(third.dropLast()) + #","tmdb_id":"13","media_sources":[{"id":"third"}]}"#
+    }
+    let episodes = String(Self.twoEpisodeSeason1.dropLast()) + #",{"id":13,"season_number":1,"episode_number":3}]"#
+    let model = try mpContinueDetail(api, episodes: episodes)
+    defer { model.cancelForPop(); coordinator.endCurrentSession() }
+    try await waitUntil { model.seriesPlayAction != nil }
+    guard case .play(.episode(let queued, _))? = model.seriesPlayAction?.action else {
+      return XCTFail("已确认看过第二集，应接着播第三集")
+    }
+    XCTAssertEqual(queued.episode.tmdbEpisodeID, 13)
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    try await waitUntil { coordinator.failure != nil || coordinator.session != nil }
+    XCTAssertEqual(coordinator.session?.item.id, "e3")
+    XCTAssertEqual(streams.selected, ["mp|e3|third"])
+  }
+}
+
+extension PlaybackCoordinatorTests {
+  func testMPHomeMovieLooksUpMetadataAfterItemOnlyPrewarm() async throws {
+    let (coordinator, _, streams) = mpPlayback()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = Self.mpMovie.replacingOccurrences(
+        of: #""title":"电影""#, with: #""title":"电影","douban_id":"777""#)
+      $0.mediaDetails["/api/v1/media/777"] =
+        #"{"tmdb_id":888,"source":"themoviedb","title":"MP 片名","type":"电影","overview":"简介"}"#
+    }
+    let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42", fileOnly: true)
+    coordinator.focusPrewarm(target)
+    try await waitUntil { !coordinator.hasPendingPrewarmFocusForTesting }
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/media/777" })
+    await run(coordinator, target, prewarm: true)
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.startupPrewarmForTesting, .hit)
+    XCTAssertEqual(session.playback.moviePilot?.title, "MP 片名")
+    XCTAssertEqual(session.playback.workTMDBID, 888)
+    XCTAssertEqual(session.trackKey, .tmdb(TMDBRef(type: "movie", id: 888)))
+    XCTAssertEqual(mpReads.count, 1)
+    XCTAssertEqual(streams.selected, ["mp|42|v42"])
+    coordinator.endCurrentSession()
+  }
+
+  func testMPHomeMovieKeepsKnownTMDBWhenMetadataIsUnavailable() async throws {
+    let (coordinator, _, _) = mpPlayback()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = Self.mpMovie.replacingOccurrences(
+        of: #""title":"电影""#, with: #""title":"电影","tmdb_id":"777""#)
+      $0.mediaDetails["/api/v1/media/777"] = "{}"
+    }
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42", fileOnly: true))
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertNil(session.playback.moviePilot)
+    XCTAssertEqual(session.playback.workTMDBID, 777)
+    coordinator.endCurrentSession()
+  }
+
+  private func mpVersions(
+    _ sources: String, on connection: any MediaServerConnection, id: String = "42"
+  ) async throws -> PlaybackVersions {
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|\(id)"] = """
+        {"item_id":"\(id)","item_type":"Movie","title":"电影","media_sources":[\(sources)]}
+        """
+    }
+    return try await connection.playbackVersions(for: ServerMediaItem(id: id, kind: .movie), isPlayback: false)
+  }
+
+  func testMPVersionLabelsMatchAcrossEpisodesAndKeepGeneratedNamesOutOfMemory() async throws {
+    let (coordinator, _, _) = mpPlayback()
+    let connection = try await mpConnection(coordinator)
+    let first = try await mpVersions("""
+      {"id":"A","name":"剧 S01E01 - 4K HDR"},
+      {"id":"B","name":"1419406/ISO","container":"iso"},
+      {"id":"C","name":"mkv","container":"mkv","streams":[{"type":"Video","width":3840,"video_range":"hdr10"}]}
+      """, on: connection)
+    XCTAssertEqual(first.sources.map(\.name), ["4K HDR", "原盘 ISO", "4K HDR MKV"])
+    XCTAssertEqual(first.sources.map(\.versionLabel), ["4K HDR", nil, nil])
+    let next = try await mpVersions(
+      #"{"id":"D","name":"剧 S01E02 - 4K HDR"},{"id":"E","name":"普通版"}"#, on: connection, id: "43")
+    let preference = PlaybackVersionPolicy.SeriesPreference(try XCTUnwrap(first.sources.first))
+    XCTAssertEqual(preference.match(in: next.sources), "D")
+  }
+
+  func testMPDiscImagesUseDiscSelectionAndDurationRules() async throws {
+    let (coordinator, _, _) = mpPlayback()
+    let connection = try await mpConnection(coordinator)
+    for format in ["IMG", "udf"] {
+      let versions = try await mpVersions("""
+        {"id":"file","container":"mkv"},{"id":"disc","container":"\(format)"}
+        """, on: connection, id: format)
+      let selected = try versions.select(.automatic).version.source
+      XCTAssertEqual(selected.id, "disc")
+      XCTAssertTrue(PlaybackVersionPolicy.SeriesPreference(selected).isISO)
+      XCTAssertEqual(selected.name, "原盘 \(format.uppercased())")
+      let detail = try JSONDecoder().decode(MoviePilotMediaItem.self, from: Data("""
+        {"item_id":"43","item_type":"Video","title":"第二段","duration_ms":1000000,
+         "media_sources":[{"id":"disc","container":"\(format)"}]}
+        """.utf8))
+      let part = try XCTUnwrap(detail.item(partSourceID: "disc"))
+      XCTAssertNil(part.runtimeSeconds)
+      XCTAssertEqual(detail.item(partSourceID: "disc", partSeconds: 600)?.runtimeSeconds, 600)
+    }
+  }
+
+  func testMPRemoteSTRMWithDirectURLDoesNotDisplaceResolvedVersion() async throws {
+    let (coordinator, _, _) = mpPlayback()
+    let connection = try await mpConnection(coordinator)
+    let versions = try await mpVersions("""
+      {"id":"unresolved","container":"STRM","direct_url":"https://example.org/a"},
+      {"id":"resolved","container":"mkv","direct_url":"https://example.org/b"}
+      """, on: connection)
+    XCTAssertEqual(try versions.select(.automatic).version.source.id, "resolved")
+    XCTAssertEqual(try versions.select(.manual("unresolved")).version.source.id, "unresolved")
+  }
+
+  func testMPAmbiguousVersionsKeepRuntimeReferenceWithoutSelectingAnExtra() async throws {
+    let (coordinator, _, streams) = mpPlayback()
+    let connection = try await mpConnection(coordinator)
+    let sources = """
+      {"id":"dup","duration_ms":7200000},{"id":"dup","duration_ms":7200000},
+      {"id":"clip","name":"花絮","duration_ms":120000}
+      """
+    let versions = try await mpVersions(sources, on: connection)
+    XCTAssertThrowsError(try versions.select(.automatic)) { error in
+      XCTAssertEqual(error as? PlaybackError, .unsupported(.ambiguousSource))
+    }
+    XCTAssertThrowsError(try versions.select(.remembered("dup")))
+    XCTAssertTrue(try versions.select(.manual("clip")).version.isExtra)
+    XCTAssertEqual(PlaybackVersionPolicy.playable(versions.sources).map(\.role), [.extra])
+    for id in ["dup", "gone"] {
+      XCTAssertThrowsError(try versions.select(.manual(id))) { error in
+        guard case PlaybackError.server(let message) = error else { return XCTFail("\(error)") }
+        XCTAssertEqual(message, "所选版本已不可用，请重新选择版本")
+      }
+    }
+    let safe = try await mpVersions(sources + #",{"id":"safe"}"#, on: connection, id: "43")
+    XCTAssertEqual(try safe.select(.remembered("dup")).version.choice.index, 3)
+    XCTAssertTrue(streams.selected.isEmpty)
+  }
+
+  func testMPSparseMoviePreservesPositionsAndSkipsBadDisplayFieldsAndExternalAudio() async throws {
+    let (coordinator, _, _) = mpPlayback()
+    let connection = try await mpConnection(coordinator)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = """
+        {"item_id":"42","title":"电影","overview":{},"chapters":[null,{"start_ms":3000}],
+         "media_sources":[{"id":"main","streams":[null,{"type":"audio","index":3,"is_external":true},
+           {"type":"Audio","index":-1,"title":{},"language":"zh"},{"type":"Subtitle","index":5}],
+           "chapters":[null,{"start_ms":2000,"title":"第二章"}]}]}
+        """
+    }
+    let result = try await connection.item(id: "42", timeout: nil)
+    let item = try XCTUnwrap(result)
+    XCTAssertEqual(item.kind, .movie)
+    let versions = try await connection.playbackVersions(for: item, isPlayback: false)
+    let source = try versions.select(.automatic).version.source
+    XCTAssertEqual(source.chapters.map(\.startSeconds), [2])
+    XCTAssertEqual(source.tracks.map(\.id), ["audio:pos2", "subtitle:5"])
+    XCTAssertEqual(source.tracks.first?.language, "zh")
+    XCTAssertNil(PlaybackTrackIndexMap.candidate(5, in: source, kind: .subtitle))
+    let externalAudio = try await mpVersions(
+      #"{"id":"main","streams":[{"type":"AUDIO","is_external":true,"index":0},{"type":"Audio","index":1}]}"#,
+      on: connection, id: "44")
+    let audio = try externalAudio.select(.automatic).version.source
+    XCTAssertEqual(audio.tracks.map(\.serverStreamIndex), [1])
+    XCTAssertEqual(PlaybackTrackIndexMap.candidate(1, in: audio, kind: .audio), 0)
+    let damaged = try await mpVersions(
+      #"null,{"id":"dup","name":{}},{"id":"dup"},{"id":"safe"}"#, on: connection, id: "43")
+    XCTAssertThrowsError(try damaged.select(.manual("dup")))
+    XCTAssertEqual(try damaged.select(.automatic).version.choice.index, 3)
+  }
+
+  func testMPSeasonDisplayDamageDoesNotHideEpisodesOrMaskFailures() async throws {
+    let (coordinator, _, _) = mpPlayback()
+    let connection = try await mpConnection(coordinator)
+    _ = try mpSeriesFixture()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|season-episodes|s1|season1"] = """
+        [\(Self.mpEpisode),{"item_id":"e2","item_type":"Episode","title":"第二集","episode_number":2,"rating":[]}]
+        """
+    }
+    let files = try await connection.episodes(seriesID: "s1")
+    XCTAssertEqual(files.map(\.id), ["e1", "e2"])
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(Self.mpEpisode),null]"
+    }
+    do {
+      _ = try await connection.episodes(seriesID: "s1")
+      XCTFail("不能把缺少身份的季集列表当成完整队列")
+    } catch APIError.decodingError {}
+    PlaybackURLProtocol.stub.configure { $0.browseStatus["mp|seasons|s1"] = 404 }
+    do {
+      _ = try await connection.episodes(seriesID: "s1")
+      XCTFail("请求失败不能解释为空剧")
+    } catch APIError.httpStatus(404, _, _) {}
+  }
+
+  func testMPPlexPartIdentifiersNormalizeBeforeMembershipAndDuplicateChecks() async throws {
+    let (coordinator, _, _) = mpPlayback(servers: [#"{"name":"mp","type":"plex","enabled":true}"#])
+    let connection = try await mpConnection(coordinator)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = """
+        {"item_id":"42","item_type":"Movie","title":"正片","media_sources":[{"id":"main"}],"part_count":2,
+         "parts":[{"index":1,"item_id":"/library/metadata/42"},{"index":2,"item_id":"/library/metadata/43"}]}
+        """
+      $0.browse["mp|detail|43"] =
+        #"{"item_id":"43","item_type":"Video","title":"下","media_sources":[{"id":"part"}]}"#
+    }
+    let parts = try await connection.additionalParts(itemID: "42", sourceID: "main")
+    XCTAssertEqual(parts.map(\.id), ["43"])
+    for tail in [#"{"index":2,"item_id":"/library/metadata/42"}"#, "null"] {
+      coordinator.invalidateItemDetails()
+      PlaybackURLProtocol.stub.configure {
+        $0.browse["mp|detail|42"] = """
+          {"item_id":"42","item_type":"Movie","title":"正片","media_sources":[{"id":"main"}],
+           "parts":[{"index":1,"item_id":"42"},\(tail)],"part_count":2}
+          """
+      }
+      let item = try await connection.item(id: "42", timeout: nil)
+      XCTAssertEqual(item?.hasMultipleParts, true)
+      let incomplete = try await connection.additionalParts(itemID: "42", sourceID: "main")
+      XCTAssertTrue(incomplete.isEmpty)
+    }
+  }
+
+  func testMPDetailDeadlineDoesNotCancelSharedFlight() async throws {
+    backendVersion = "v3.3.7"
+    configurePlaybackServers(Self.mpLibrary)
+    let api = makeService()
+    let coordinator = makeCoordinator(
+      api, prewarmTiming: .init(focusDelay: .milliseconds(1), metadataTimeout: .milliseconds(50)))
+    let streams = MPStreamRequests()
+    coordinator.serverPoolForTesting.moviePilotConnector = streams.connector
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = Self.mpMovie
+      $0.browseGates["mp|detail|42"] = gate
+    }
+    let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
+    coordinator.focusPrewarm(target)
+    try await waitUntil { !self.mpReads.isEmpty }
+    coordinator.play(target, prewarm: true)
+    try await waitUntil { coordinator.failure != nil }
+    XCTAssertNil(coordinator.session)
+    XCTAssertTrue(streams.selected.isEmpty)
+    gate.signal()
+    coordinator.failure = nil
+    let connection = try await mpConnection(coordinator)
+    _ = try await connection.item(id: "42", timeout: nil)
+    await run(coordinator, target, prewarm: true)
+    XCTAssertEqual(coordinator.session?.startupPrewarmForTesting, .hit)
+    XCTAssertEqual(mpReads.count, 1)
+    coordinator.endCurrentSession()
+  }
+
+  func testMPForbiddenMissingAndMismatchedDetailsRemainDistinct() async throws {
+    let (coordinator, _, streams) = mpPlayback()
+    let connection = try await mpConnection(coordinator)
+    let missing = try await connection.item(id: "missing", timeout: nil)
+    XCTAssertNil(missing)
+    PlaybackURLProtocol.stub.configure { $0.browseStatus["mp|detail|42"] = 403 }
+    do {
+      _ = try await connection.item(id: "42", timeout: nil)
+      XCTFail("403 不能当作未入库")
+    } catch APIError.confirmedForbidden(403, _) {}
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.path.contains("/login/") || $0.url.path.hasSuffix("/user/current")
+    })
+    PlaybackURLProtocol.stub.configure {
+      $0.browseStatus = [:]
+      $0.browse["mp|detail|42"] = Self.mpMovie.replacingOccurrences(of: #""42""#, with: #""43""#)
+    }
+    do {
+      _ = try await connection.item(id: "42", timeout: nil)
+      XCTFail("不能用别的条目作为本次结果")
+    } catch let error as MediaServerError {
+      XCTAssertEqual(error.reason, .invalidResponse)
+    }
+    XCTAssertTrue(streams.selected.isEmpty)
+    XCTAssertEqual(mpReads.count, 3)
+  }
+
+  func testMPNoHistoryPermissionSkipsLookupEvenWithAFilePath() async throws {
+    let (coordinator, api, _) = mpPlayback(servers: [#"{"name":"emby","type":"emby","enabled":true}"#], admin: false)
+    let direct = stubEmbyConnection
+    coordinator.serverPoolForTesting.connectionOverrideForTesting = { _ in direct }
+    XCTAssertFalse(api.accessPolicy.canViewHistory)
+    XCTAssertFalse(api.canRequestSuperUserEndpoints)
+    PlaybackURLProtocol.stub.configure {
+      $0.providerSearch["\(Self.lan)|tmdb.100"] = Self.series()
+      $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(
+        #"{"Id":"e1","Type":"Episode","SeriesId":"s1","Path":"/series/season1/e1.mkv","ParentIndexNumber":1,"IndexNumber":1,"ProviderIds":{"Tvdb":"101"}}"#)
+    }
+    let queued = try mpSeriesFixture()
+    let result = await coordinator.episodeResolverForTesting.episodeAvailability(for: [queued.episode], context: context(group: nil))
+    guard case .uncertain? = result?.first else { return XCTFail("缺权限保留不确定结果") }
+    XCTAssertTrue(transferHistoryQueries().isEmpty)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.path.hasSuffix("/system/env") || $0.url.path.contains("VirtualFolders")
+    })
+  }
+
+  func testMPCardPrefersConfirmedDirectFileOverSeasonMatch() async throws {
+    let (coordinator, _, streams) = mpPlayback(servers: [Self.mpLibrary, Self.embyServer(name: "emby", host: Self.lan)])
+    let queued = try mpSeriesFixture()
+    let direct = Self.embyEpisode("direct", season: 1, episode: 1, tmdb: 11)
+    PlaybackURLProtocol.stub.configure {
+      $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
+      $0.providerSearch["\(Self.lan)|tmdb.100"] = Self.series()
+      $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(direct)
+      $0.items["\(Self.lan)|direct"] = direct
+      $0.playbackInfo = Self.playbackInfo()
+    }
+    let result = await coordinator.episodeAvailability(for: [queued.episode], context: queued.context)
+    XCTAssertEqual(result, [.playable(server: "emby")])
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    XCTAssertEqual(coordinator.session?.item.id, "direct")
+    XCTAssertTrue(streams.selected.isEmpty)
+    XCTAssertFalse(mpReads.contains { mpQuery($0)["itemid"] == "e1" })
+    coordinator.endCurrentSession()
+  }
+
+  func testMPPlaybackStopsAtTeardownDuringDetailLoad() async throws {
+    let (coordinator, api, streams) = mpPlayback()
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.browseGates["mp|detail|42"] = gate }
+    coordinator.play(.serverItem(serverName: "mp", itemID: "42"))
+    let task = coordinator.resolveTaskForTesting
+    try await waitUntil { !self.mpReads.isEmpty }
+    replacePlaybackAccount(on: api, switchingUser: true)
+    gate.signal()
+    await task?.value
+    XCTAssertNil(coordinator.session)
+    XCTAssertNil(coordinator.failure)
+    XCTAssertTrue(streams.selected.isEmpty)
+    XCTAssertEqual(mpReads.count, 1)
+  }
+}
+
+// MARK: - 经 MoviePilot 为实际文件取流
+
+extension PlaybackCoordinatorTests {
+  private func mpStreaming() -> (PlaybackCoordinator, APIService) {
+    let (coordinator, api, _) = mpPlayback()
+    coordinator.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
+    return (coordinator, api)
+  }
+
+  private var mpManifests: [PlaybackStub.Recorded] {
+    PlaybackURLProtocol.stub.requests().filter { $0.url.lastPathComponent == "stream-info" }
+  }
+
+  private static func manifest(
+    _ id: String = "42", source: String? = "v42", routes: String = "", subtitles: String = "", chapters: String = ""
+  ) -> String {
+    let sourceParam = source.map { "&media_source_id=" + $0 } ?? ""
+    let field = source.map { #""media_source_id":"\#($0)","# } ?? ""
+    return """
+      {"item_id":"\(id)","server":"mp","server_type":"jellyfin","media_type":"video",\(field)
+       "content_url":"http://internal/api/v1/mediaserver/stream?itemid=\(id)&server=mp\(sourceParam)&play_session_id=p\(id)",
+       "play_session_id":"p\(id)","progress_sync_mode":"session","playback_routes":[\(routes)],
+       "subtitles":[\(subtitles)],"chapters":[\(chapters)]}
+      """
+  }
+
+  private static func sidecar(_ id: String) -> String {
+    #"{"subtitle_id":"\#(id)","url":"http://internal/api/v1/mediaserver/stream-subtitle?server=mp&itemid=42&subtitle_id=\#(id)"}"#
+  }
+
+  func testMPManifestOnlyForResumedFileAndNeverReused() async throws {
+    let (coordinator, _) = mpStreaming()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = """
+        {"item_id":"42","item_type":"Movie","title":"电影","played":true,"duration_ms":3600000,
+         "media_sources":[{"id":"v42","duration_ms":3600000}],
+         "part_count":2,"parts":[{"index":1,"item_id":"42","media_source_id":"v42"},
+         {"index":2,"item_id":"43","media_source_id":"partB"}]}
+        """
+      $0.browse["mp|detail|43"] = """
+        {"item_id":"43","title":"下一段","resume_position_ms":950000,"duration_ms":1000000,
+         "media_sources":[{"id":"partB","duration_ms":2000000}]}
+        """
+      $0.browse["mp|stream-info|43|partB"] = Self.manifest("43", source: "partB")
+    }
+    let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
+    coordinator.focusPrewarm(target)
+    try await waitUntil { !coordinator.hasPendingPrewarmFocusForTesting }
+    XCTAssertTrue(mpManifests.isEmpty)
+    for count in 1...2 {
+      await run(coordinator, target, prewarm: count == 1)
+      let session = try XCTUnwrap(coordinator.session)
+      let stream = session.playback.stream
+      XCTAssertEqual(session.startSeconds, 950)
+      XCTAssertEqual(stream.source.runtimeSeconds, 2000)
+      XCTAssertEqual(stream.item.id, "43")
+      XCTAssertEqual(stream.playSessionID, "p43")
+      XCTAssertNotNil(stream.primary.makeCredentials)
+      XCTAssertEqual(session.streamURL?.host, "mp.playback-tests.local")
+      XCTAssertEqual(mpManifests.count, count)
+      let read = try XCTUnwrap(mpManifests.last)
+      XCTAssertEqual(mpQuery(read), ["server": "mp", "itemid": "43", "media_source_id": "partB"])
+      XCTAssertEqual(read.headers["Authorization"], "Bearer mp-token")
+      if count == 1 {
+        session.itemDidLoadForTesting()
+        session.handleCurrent(.positionConfirmed(1900, isPlaying: true))
+      }
+      coordinator.endCurrentSession()
+      await coordinator.reporterForTesting.waitForQueued()
+    }
+    XCTAssertEqual(mpEventNames, ["Start", "Stop"])
+    XCTAssertEqual(mpEvents.compactMap { $0["play_session_id"] as? String }, ["p43", "p43"])
+    XCTAssertEqual(mpEvents.compactMap { $0["media_source_id"] as? String }, ["partB", "partB"])
+    XCTAssertEqual(mpWrites.map { $0.url.lastPathComponent }, ["progress", "progress", "played"])
+    for request in mpWrites {
+      let body = try JSONSerialization.jsonObject(with: request.body) as? [String: Any]
+      XCTAssertEqual(body?["item_id"] as? String, "43")
+    }
+    XCTAssertEqual(mpReads.filter { mpQuery($0)["itemid"] == "43" }.count, 2)
+  }
+
+  func testMPDefaultStreamOnlyWhenNoVersionsAndNoManualSelection() async throws {
+    let (coordinator, _) = mpStreaming()
+    let connection = try await mpConnection(coordinator)
+    let list = try await mpVersions("", on: connection)
+    XCTAssertThrowsError(try list.select(.manual("missing")))
+    XCTAssertTrue(mpManifests.isEmpty)
+    PlaybackURLProtocol.stub.configure { $0.browse["mp|stream-info|42"] = Self.manifest(source: nil) }
+    let stream = try await list.select(.automatic).prepareStream()
+    XCTAssertNil(stream.version.uniqueSourceID)
+    XCTAssertEqual(mpManifests.map(mpQuery), [["server": "mp", "itemid": "42"]])
+    let duplicates = try await mpVersions(#"{"id":"dup"},{"id":"dup"}"#, on: connection, id: "43")
+    XCTAssertThrowsError(try duplicates.select(.automatic))
+    XCTAssertEqual(mpManifests.count, 1)
+  }
+
+  func testMPManifestRebuildsOnlyVerifiedProxyAndMatchedAttachments() async throws {
+    let (coordinator, _) = mpStreaming()
+    let connection = try await mpConnection(coordinator)
+    let client = try XCTUnwrap(connection as? MoviePilotServerConnection).client
+    let versions = try await mpVersions("""
+      {"id":"v42","streams":[
+        {"index":2,"type":"subtitle","subtitle_id":"ms:v42:2.srt"},
+        {"index":3,"type":"subtitle","is_external":true,"subtitle_id":"ms:v42:3.pgs","codec":"pgssub","is_forced":true,"is_default":true},
+        {"index":4,"type":"subtitle","is_external":true,"subtitle_id":"ms:v42:4.srt","codec":"vobsub"},
+        {"index":5,"type":"subtitle","is_external":true,"subtitle_id":"ms:v42:5.srt","codec":"dvbsub"},
+        {"index":6,"type":"subtitle","is_external":true,"subtitle_id":"ms:v42:6.idx","codec":"subrip"}],
+       "chapters":[{"start_ms":0},{"start_ms":4000},{"start_ms":8000}]}
+      """, on: connection)
+    let version = try versions.select(.automatic).version
+    let routes = """
+      {"kind":"mp_proxy","priority":99,"requires_same_origin_auth":true,
+        "url":"https://internal/api/v1/mediaserver/stream?server=mp&media_source_id=v42&itemid=42&play_session_id=p42"},
+      {"kind":"server_lan","priority":10,"url":"https://lan/video?sig=123","headers":{"X-Emby-Token":"local","Cookie":"stolen","X-Unknown":"bad"}},
+      {"kind":"server_wan","priority":30,"url":"https://wan/video.m3u8","headers":{"X-Emby-Token":"secret"}},
+      {"kind":"strm_direct","priority":5,"url":"https://files/film?sig=one%2Btwo"},
+      {"kind":"mp_proxy","priority":1,"url":"https://internal/other","requires_same_origin_auth":true}
+      """
+    let subtitles = ["ms:v42:2.srt","ms:v42:3.pgs","ms:v42:3.pgs","ms:v42:1.ass","a.sub","a.smi","本地.srt",
+                     "ms:v42:4.srt","ms:v42:5.srt","ms:v42:6.idx"]
+      .map(Self.sidecar).joined(separator: ",")
+    let chapters = """
+      {"start_ms":0,"image_url":"http://internal/api/v1/mediaserver/chapter-image?server=mp&itemid=42&index=0"},
+      {"start_ms":4000,"image_url":"http://internal/api/v1/mediaserver/chapter-image?server=mp&itemid=42&index=1"},
+      {"start_ms":4000},{"start_ms":8000,"image_url":"http://internal/api/v1/mediaserver/chapter-image?server=mp&itemid=21&index=2"}
+      """
+    let json = Self.manifest(routes: routes, subtitles: subtitles, chapters: chapters)
+    let base = "https://host/prefix"
+    func prepare(_ json: String) async throws -> PreparedStream {
+      let info = try JSONDecoder().decode(MoviePilotStreamInfo.self, from: Data(json.utf8))
+      return try await MoviePilotServerConnection.Stream(info: info, version: version, client: client, base: base).prepare()
+    }
+    let stream = try await prepare(json)
+    XCTAssertEqual(stream.allRoutes.map { $0.makeCredentials != nil }, [false, false, true])
+    XCTAssertEqual(stream.allRoutes.compactMap { $0.payload.url?.host }, ["files", "lan", "host"])
+    XCTAssertEqual(stream.primary.payload.url?.absoluteString, "https://files/film?sig=one%2Btwo")
+    XCTAssertEqual(stream.primary.payload.headers, [:])
+    XCTAssertEqual(stream.fallbacks.first?.payload.headers, ["X-Emby-Token": "local"])
+    let proxy = try XCTUnwrap(stream.fallbacks.last?.payload.url)
+    XCTAssertEqual(proxy.host, "host")
+    XCTAssertEqual(proxy.path, "/prefix/api/v1/mediaserver/stream")
+    let tracks = stream.primary.payload.externalSubtitles
+    XCTAssertEqual(tracks.compactMap(\.downloadID), ["ms:v42:3.pgs", "本地.srt"])
+    XCTAssertEqual(tracks.compactMap(\.formatHint), ["sup", "srt"])
+    let forced = try XCTUnwrap(tracks.first)
+    XCTAssertTrue(forced.isDefault && forced.isForced)
+    XCTAssertEqual(forced.headers, [:])
+    XCTAssertEqual(forced.url.path, "/prefix/api/v1/mediaserver/stream-subtitle")
+    XCTAssertEqual(forced.serverStreamIndex, 3)
+    XCTAssertFalse(isProtectedMoviePilotImageURL(forced.url, baseURL: base))
+    XCTAssertFalse(isProtectedMoviePilotImageURL(proxy, baseURL: base))
+    let images = stream.source.chapters.compactMap(\.imageURL)
+    XCTAssertEqual(images.count, 1)
+    XCTAssertTrue(isProtectedMoviePilotImageURL(try XCTUnwrap(images.first), baseURL: base))
+    for bad in [
+      Self.manifest("other"), Self.manifest(source: "other"),
+      Self.manifest().replacingOccurrences(of: "server=mp", with: "server=mp&server=mp"),
+      Self.manifest().replacingOccurrences(of: #""server":"mp""#, with: #""server":"unknown""#),
+      Self.manifest(routes: #"{"kind":"mp_proxy","url":"https://wrong/stream","requires_same_origin_auth":true}"#),
+      Self.manifest(routes: #"{"kind":"server_lan","url":"file:///local"}"#),
+      Self.manifest(routes: #"{"kind":"bad"}"#),
+    ] {
+      do {
+        _ = try await prepare(bad)
+        XCTFail("错误的取流清单不应被接受")
+      } catch is MoviePilotServerConnection.StaleSource {
+      } catch is PlaybackError {}
+    }
+    XCTAssertEqual(bindingRequests.count, 1, "只核实有效清单的绑定")
+  }
+
+  func testMPMultiversionSTRMRejectsEchoedIDsAndAmbiguousAttachments() async throws {
+    let (coordinator, _) = mpStreaming()
+    let connection = try await mpConnection(coordinator)
+    let client = try XCTUnwrap(connection as? MoviePilotServerConnection).client
+    let versions = try await mpVersions("""
+      {"id":"A","container":"strm"},{"id":"B","container":"mkv","direct_url":"https://files/A",
+       "streams":[{"type":"subtitle","index":3,"is_external":true,"subtitle_id":"ms:A:3.srt"},
+       {"type":"subtitle","index":4,"is_external":true,"subtitle_id":"ms:B:4.srt"}]}
+      """, on: connection)
+    let version = try versions.select(.manual("B")).version
+    let direct = #"{"kind":"strm_direct","url":"https://files/A","priority":1}"#
+    let proxy = #"{"kind":"mp_proxy","url":"http://internal/api/v1/mediaserver/stream?server=mp&itemid=42&media_source_id=B&play_session_id=p42","requires_same_origin_auth":true}"#
+    let wrong = #"{"kind":"server_lan","url":"https://lan/Videos/42/stream?MediaSourceId=A"}"#
+    let right = #"{"kind":"server_wan","url":"https://wan/Videos/42/stream?MediaSourceId=B"}"#
+    func prepare(_ routes: [String], _ subs: [String]) async throws -> PreparedStream {
+      let json = Self.manifest(source: "B", routes: routes.joined(separator: ","), subtitles: subs.map(Self.sidecar).joined(separator: ","))
+      let info = try JSONDecoder().decode(MoviePilotStreamInfo.self, from: Data(json.utf8))
+      return try await MoviePilotServerConnection.Stream(info: info, version: version, client: client, base: "https://host").prepare()
+    }
+    for (routes, subs) in [([direct], ["ms:B:4.srt"]), ([direct, proxy], ["ms:A:3.srt"]),
+                           ([direct, wrong], ["ms:B:4.srt"]), ([], [])] {
+      do {
+        _ = try await prepare(routes, subs)
+        XCTFail("缺少能确认版本的播放路由")
+      } catch is MoviePilotServerConnection.StaleSource {}
+    }
+    XCTAssertTrue(bindingRequests.isEmpty)
+    let verified = try await prepare([direct, proxy, wrong, right], ["local.srt","ms:A:3.srt","ms:B:4.srt"])
+    XCTAssertEqual(verified.allRoutes.compactMap { $0.payload.url?.host }, ["wan"])
+    XCTAssertEqual(verified.primary.payload.externalSubtitles.compactMap(\.downloadID), ["ms:B:4.srt"])
+  }
+
+  func testMPReplacedSinglePlexPartInvalidatesTheWholeManifest() async throws {
+    let (coordinator, _, _) = mpPlayback(servers: [#"{"name":"mp","type":"plex","enabled":true}"#])
+    coordinator.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
+    let connection = try await mpConnection(coordinator)
+    let versions = try await mpVersions(#"{"id":"101","container":"mkv"}"#, on: connection)
+    let selected = try versions.select(.manual("101"))
+    func plex(_ source: String) -> String {
+      let routes = """
+        {"kind":"server_lan","url":"https://lan/library/parts/202/123/file.mkv","priority":20},
+        {"kind":"mp_proxy","url":"http://internal/api/v1/mediaserver/stream?server=mp&itemid=42&media_source_id=\(source)&play_session_id=p42","requires_same_origin_auth":true}
+        """
+      return Self.manifest(source: source, routes: routes).replacingOccurrences(of: "jellyfin", with: "plex")
+    }
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = #"{"item_id":"42","title":"新文件","media_sources":[{"id":"202","container":"mkv"}]}"#
+      $0.browse["mp|stream-info|42|101"] = plex("101")
+      $0.browse["mp|stream-info|42|202"] = plex("202")
+    }
+    do {
+      _ = try await selected.prepareStream()
+      XCTFail("直连实际指向 202，不能继续使用回显 101 的清单或其代理")
+    } catch PlaybackError.server(let reason) {
+      XCTAssertEqual(reason, "所选版本已不可用，请重新选择版本")
+    }
+    XCTAssertEqual(mpReads.count, 2)
+    let refreshed = try await connection.playbackVersions(for: ServerMediaItem(id: "42", kind: .movie), isPlayback: true)
+    let stream = try await refreshed.select(.manual("202")).prepareStream()
+    XCTAssertEqual(stream.source.id, "202")
+    XCTAssertEqual(stream.primary.payload.url?.path, "/library/parts/202/123/file.mkv")
+    XCTAssertEqual(stream.fallbacks.count, 1)
+    XCTAssertEqual(mpManifests.compactMap { mpQuery($0)["media_source_id"] }, ["101", "202"])
+  }
+
+  func testMPStaleSelectionRefreshesOnceAndPreservesManualChoice() async throws {
+    let (coordinator, _) = mpStreaming()
+    let connection = try await mpConnection(coordinator)
+    for (id, manual) in [("42", true), ("43", false)] {
+      let list = try await mpVersions(#"{"id":"A"},{"id":"B"}"#, on: connection, id: id)
+      let selection = try list.select(manual ? .manual("B") : .remembered("B"))
+      PlaybackURLProtocol.stub.configure {
+        $0.browse["mp|detail|\(id)"] = #"{"item_id":"\#(id)","title":"新文件","media_sources":[{"id":"A"}]}"#
+        $0.browse["mp|stream-info|\(id)|B"] = Self.manifest(id, source: "B", routes: #"{"kind":"strm_direct","url":"https://files/A"}"#)
+        $0.browse["mp|stream-info|\(id)|A"] = Self.manifest(id, source: "A")
+      }
+      do {
+        let prepared = try await PlaybackPlan(connection: connection, selection: selection)
+          .prepareStream(using: coordinator.reporterForTesting.progressRead)
+        XCTAssertFalse(manual)
+        XCTAssertEqual(prepared.stream.source.id, "A")
+      } catch PlaybackError.server(let reason) {
+        XCTAssertTrue(manual)
+        XCTAssertEqual(reason, "所选版本已不可用，请重新选择版本")
+      }
+      XCTAssertEqual(mpReads.filter { mpQuery($0)["itemid"] == id }.count, 2)
+    }
+    XCTAssertEqual(mpManifests.compactMap { mpQuery($0)["media_source_id"] }, ["B", "B", "A"])
+  }
+
+  func testMPAutomaticReplacementReplansPartsAndKeepsLaterFileSeparate() async throws {
+    let (coordinator, _) = mpStreaming()
+    let connection = try await mpConnection(coordinator)
+    let old = try await mpVersions(#"{"id":"old"}"#, on: connection)
+    let selection = try old.select(.automatic)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = """
+        {"item_id":"42","title":"新片源","played":true,"duration_ms":3600000,
+         "media_sources":[{"id":"new","duration_ms":3600000}],"part_count":2,
+         "parts":[{"index":1,"item_id":"42","media_source_id":"new"},{"index":2,"item_id":"43","media_source_id":"part"}]}
+        """
+      $0.browse["mp|detail|43"] = #"{"item_id":"43","title":"下半部","media_sources":[{"id":"part"}]}"#
+      $0.browseStatus["mp|stream-info|42|old"] = 404
+      $0.browse["mp|stream-info|43|part"] = Self.manifest("43", source: "part")
+    }
+    let prepared = try await PlaybackPlan(connection: connection, selection: selection)
+      .prepareStream(using: coordinator.reporterForTesting.progressRead)
+    XCTAssertEqual(prepared.item.id, "42")
+    XCTAssertEqual(prepared.version.source.id, "new")
+    XCTAssertEqual(prepared.stream.item.id, "43")
+    XCTAssertEqual(prepared.stream.source.id, "part")
+    XCTAssertEqual(prepared.partIndex, 1)
+    XCTAssertEqual(mpManifests.compactMap { mpQuery($0)["media_source_id"] }, ["old", "part"])
+    XCTAssertEqual(mpReads.filter { mpQuery($0)["itemid"] == "42" }.count, 2)
+  }
+
+  func testMPDirectFileRefreshesAutomaticAndMissedMemoryOnlyOnce() async throws {
+    let (coordinator, _) = mpStreaming()
+    let connection = try await mpConnection(coordinator)
+    for id in ["42", "43", "44", "45"] {
+      _ = try await mpVersions(#"{"id":"old"}"#, on: connection, id: id)
+      PlaybackURLProtocol.stub.configure {
+        let extra = id == "44" ? #",{"id":"old"}"# : ""
+        $0.browse["mp|detail|\(id)"] =
+          #"{"item_id":"\#(id)","title":"新片源","media_sources":[{"id":"new"}\#(extra)]}"#
+        $0.browseStatus["mp|stream-info|\(id)|old"] = 404
+        if id != "45" { $0.browse["mp|stream-info|\(id)|new"] = Self.manifest(id, source: "new") }
+      }
+      do {
+        let stream = try await connection.prepareStream(for: ServerMediaItem(id: id, kind: .movie),
+          version: id == "43" ? .remembered("missing") : .automatic)
+        XCTAssertTrue(id == "42" || id == "43")
+        XCTAssertEqual(stream.source.id, "new")
+      } catch PlaybackError.server(let reason) {
+        XCTAssertTrue(id == "44" || id == "45")
+        XCTAssertEqual(reason, "无法确认所选版本")
+      }
+      XCTAssertEqual(mpReads.filter { mpQuery($0)["itemid"] == id }.count, 2)
+      XCTAssertEqual(mpManifests.filter { mpQuery($0)["itemid"] == id }.count, id == "44" ? 1 : 2)
+    }
+  }
+}
+
+extension PlaybackCoordinatorTests {
+  /// 复用会话上报已经启用的连接，第一集已出画，第二集首路在 load 返回之前失败。
+  func testSecondEpisodeRoutesShareOneSessionAndPreservePausedAndClosedSubtitle() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator)
+    let reporter = coordinator.reporterForTesting
+    defer { coordinator.endCurrentSession() }
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals, canSeek: true, openStream: signals.openStream)
+    session.usePlayerForTesting(player)
+    session.start()
+    try await signals.waitUntilEngineTakesOver(player)
+    signals.finishReading(chapters: [])
+    signals.hasFirstFrame = true
+    try await waitUntil { player.firstFrameAt != nil }
+    let connection = session.playback.connection
+    let read = try await connection.item(id: "e2", timeout: nil)
+    let selected = try await connection.prepareStream(for: XCTUnwrap(read), version: .automatic)
+    let routes = try ["backup", "last"].map { name in
+      PlaybackRoute(payload: .init(media: .url(try XCTUnwrap(URL(string: "https://\(name)/film")))))
+    }
+    let stream = PreparedStream(
+      version: selected.version, playSessionID: "second", primary: selected.primary, fallbacks: routes, capabilities: .all)
+    session.replaceItem(with: .init(connection: connection, stream: stream), startup: .init(requested: .now))
+    await reporter.waitForQueued()
+    let before = PlaybackURLProtocol.stub.requests().count
+    session.start()
+    try await signals.waitUntilEngineTakesOver(player)
+    let first = player.generation
+    XCTAssertNil(player.firstFrameAt)
+    player.pause()
+    player.selectSubtitleTrack(nil)
+    let failure = AetherPlayer.Event.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: ""))
+    session.handle(failure, generation: first)
+    try await signals.waitUntilEngineTakesOver(player)
+    XCTAssertNotEqual(player.generation, first)
+    XCTAssertEqual(signals.requestedAutoplay, false)
+    XCTAssertEqual(session.streamURL?.host, "backup")
+    session.handle(failure, generation: first)
+    XCTAssertEqual(session.streamURL?.host, "backup")
+    signals.finishReading(chapters: [])
+    signals.publishTransport(.paused)
+    signals.hasFirstFrame = true
+    try await waitUntil { player.firstFrameAt != nil && player.reportedTracks.subtitle == -1 }
+    await reporter.waitForQueued()
+    let posts = PlaybackURLProtocol.stub.requests().dropFirst(before).filter { $0.method == "POST" }
+    XCTAssertEqual(posts.filter { $0.url.path == "/Sessions/Playing" }.count, 1)
+    XCTAssertFalse(posts.contains { $0.url.path == "/Sessions/Playing/Stopped" })
+    XCTAssertEqual(session.playback.stream.playSessionID, "second")
+    session.handleCurrent(failure)
+    XCTAssertNotNil(session.interruption)
+    XCTAssertEqual(session.streamURL?.host, "backup")
+  }
+
+  func testMPInterruptionRetriesEachFreshManifestBeforeReturningToPanel() async throws {
+    let (coordinator, api) = mpStreaming()
+    let versions = PlaybackVersionStore(accountData: api.accountData)
+    versions.clear()
+    defer { versions.clear() }
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = """
+        {"item_id":"42","title":"电影","duration_ms":7100000,"media_sources":[
+          {"id":"A","container":"mkv","duration_ms":7100000},{"id":"B","container":"mkv","duration_ms":7100000}]}
+        """
+      for id in ["A", "B"] {
+        $0.browse["mp|stream-info|42|\(id)"] = Self.manifest(source: id, routes: """
+          {"kind":"server_lan","url":"https://lan/Videos/42/stream?MediaSourceId=\(id)","priority":20},
+          {"kind":"server_wan","url":"https://wan/Videos/42/stream?MediaSourceId=\(id)","priority":30}
+          """)
+      }
+    }
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
+    let session = try XCTUnwrap(coordinator.session)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    let player = screen.enginePlayer
+    let failure = AetherPlayer.Event.failed(.init(kind: "sourceOpenFailed", message: ""))
+    func reachWAN() async throws {
+      try await engine.waitUntilEngineTakesOver(player)
+      XCTAssertEqual(session.streamURL?.host, "lan")
+      let first = player.generation
+      session.handleCurrent(failure)
+      guard session.streamURL?.host == "wan" else {
+        XCTFail("首路不可达时应在同一份清单内改用 WAN")
+        throw PlaybackError.notFound
+      }
+      try await engine.waitUntilEngineTakesOver(player)
+      session.handle(failure, generation: first)
+      XCTAssertEqual(session.streamURL?.host, "wan")
+      XCTAssertNil(session.interruption)
+    }
+    try await reachWAN()
+    engine.finishReading(chapters: [])
+    try await waitUntil { player.loadReturnedAt != nil }
+    engine.activeAudioTrackIndex = 3
+    player.clockDidChange(95, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+    session.handleCurrent(failure)
+    XCTAssertEqual(screen.state, .error)
+    screen.retryPlayback()
+    await coordinator.switchTaskForTesting?.value
+    try await reachWAN()
+    XCTAssertEqual(player.loadedStartTime, 95)
+    XCTAssertEqual(player.loadedPreferences?.audioSourceStreamIndex, 3)
+    session.handleCurrent(failure)
+    XCTAssertEqual(screen.state, .error)
+    XCTAssertEqual(session.interruption?.position, 95)
+    XCTAssertEqual(mpManifests.count, 2)
+    screen.retryPlayback(versionID: "B")
+    await coordinator.switchTaskForTesting?.value
+    try await reachWAN()
+    XCTAssertEqual(session.mediaSource.id, "B")
+    XCTAssertEqual(player.loadedStartTime, 95)
+    engine.finishReading(chapters: [])
+    player.clockDidChange(96, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+    try await waitUntil { screen.interruptionMessage == nil }
+    XCTAssertEqual(mpManifests.compactMap { mpQuery($0)["media_source_id"] }, ["A", "A", "B"])
+    XCTAssertEqual(versions.preference(for: ServerFileRef(server: "mp", itemID: "42")), .remembered("B"))
+    screen.stop()
+    await coordinator.reporterForTesting.waitForQueued()
+    let lifecycle = mpEvents.filter { ["Start", "Stop"].contains($0["event_name"] as? String ?? "") }
+    XCTAssertEqual(lifecycle.compactMap { $0["event_name"] as? String }, ["Start", "Stop", "Start", "Stop"])
+    XCTAssertEqual(lifecycle.compactMap { $0["media_source_id"] as? String }, ["A", "A", "B", "B"])
+    XCTAssertEqual(lifecycle.filter { $0["event_name"] as? String == "Start" }.compactMap { $0["seq"] as? Int }, [1, 1])
+  }
+
+  func testMPDiscExtraRetryUsesSecondaryClockOnBackupRoute() async throws {
+    try await checkMPDiscExtraRetry(syncMode: "none", paused: false)
+  }
+
+  func testMPDiscRetryStartsOnlyOnReturnToMainTitle() async throws {
+    for paused in [false, true] {
+      PlaybackURLProtocol.stub.reset()
+      try await checkMPDiscExtraRetry(syncMode: "session", paused: paused)
+    }
+  }
+
+  private func checkMPDiscExtraRetry(syncMode: String, paused: Bool) async throws {
+    let (coordinator, _) = mpStreaming()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = #"{"item_id":"42","title":"电影","media_sources":[{"id":"disc","container":"iso","duration_ms":7200000}]}"#
+      $0.browse["mp|stream-info|42|disc"] = Self.manifest(source: "disc", routes: """
+        {"kind":"server_lan","url":"https://lan/Videos/42/stream?MediaSourceId=disc","priority":20},
+        {"kind":"server_wan","url":"https://wan/Videos/42/stream?MediaSourceId=disc","priority":30}
+        """, subtitles: Self.sidecar("main.srt"))
+    }
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
+    let session = try XCTUnwrap(coordinator.session)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    let player = screen.enginePlayer
+    try await engine.waitUntilEngineTakesOver(player)
+    XCTAssertEqual(player.loadedPayload?.externalSubtitles.count, 1)
+    engine.discTitles = [.init(id: 0, durationSeconds: 7200), .init(id: 1, durationSeconds: 300)]
+    engine.selectedDiscTitleID = 0
+    engine.finishReading(chapters: [])
+    try await waitUntil { screen.canControlPlayback && player.loadReturnedAt != nil }
+    session.handleCurrent(.positionConfirmed(2700, isPlaying: true))
+    XCTAssertTrue(screen.selectDiscTitle(1))
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.selectedDiscTitleID = 1
+    engine.finishReading(chapters: [])
+    try await waitUntil { player.isPlaybackReady && player.reportedTracks.subtitle == -1 }
+    player.clockDidChange(87, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+    let failure = AetherPlayer.Event.failed(.init(kind: "sourceOpenFailed", message: ""))
+    session.handleCurrent(failure)
+    XCTAssertEqual(session.interruption?.position, 87)
+    XCTAssertEqual(session.streamURL?.host, "lan", "出画后中断要等用户选择")
+    let reporter = coordinator.reporterForTesting
+    await reporter.waitForQueued()
+    let beforeRetry = mpEvents.count
+    PlaybackURLProtocol.stub.configure {
+      let key = "mp|stream-info|42|disc"
+      $0.browse[key] = $0.browse[key]?.replacingOccurrences(of: #""session""#, with: "\"\(syncMode)\"")
+    }
+    screen.retryPlayback()
+    await coordinator.switchTaskForTesting?.value
+    try await engine.waitUntilEngineTakesOver(player)
+    session.handleCurrent(failure)
+    XCTAssertEqual(session.streamURL?.host, "wan")
+    XCTAssertEqual(player.loadedStartTime, 87)
+    XCTAssertEqual(player.loadedPayload?.discTitle, .id(1))
+    XCTAssertEqual(player.loadedPayload?.externalSubtitles, [])
+    XCTAssertEqual(mpManifests.count, 2)
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.discTitles = [.init(id: 0, durationSeconds: 7200), .init(id: 1, durationSeconds: 300)]
+    engine.selectedDiscTitleID = 1
+    engine.finishReading(chapters: [])
+    engine.hasFirstFrame = true
+    try await waitUntil { player.firstFrameAt != nil && screen.canControlPlayback }
+    session.handleCurrent(.updated)
+    session.handleCurrent(.positionConfirmed(93, isPlaying: true))
+    XCTAssertNil(screen.consumePlaybackNotice())
+    await reporter.waitForQueued()
+    XCTAssertEqual(mpEvents.count, beforeRetry, "副标题不应提前开始正片会话")
+
+    func returnToMainTitle() async throws {
+      XCTAssertTrue(screen.selectDiscTitle(0))
+      try await engine.waitUntilEngineTakesOver(player)
+      engine.selectedDiscTitleID = 0
+      engine.finishReading(chapters: [])
+      try await waitUntil { player.isPlaybackReady && player.selectedDiscTitleID == 0 && player.reportedTracks.subtitle == -1 }
+      if paused { engine.pause() }
+      player.clockDidChange(2700, status: player.status, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+      await reporter.waitForQueued()
+    }
+
+    try await returnToMainTitle()
+    if syncMode == "none" {
+      XCTAssertEqual(screen.consumePlaybackNotice(), "本次不保存观看进度")
+      XCTAssertEqual(mpEvents.count, beforeRetry)
+      return
+    }
+    let started = mpEvents.dropFirst(beforeRetry)
+    XCTAssertEqual(started.compactMap { $0["event_name"] as? String }, paused ? ["Start", "Pause"] : ["Start"])
+    XCTAssertEqual(started.compactMap { $0["state"] as? String }, paused ? ["started", "paused"] : ["started"])
+    XCTAssertEqual(started.compactMap { $0["is_paused"] as? Bool }, paused ? [true, true] : [false])
+    XCTAssertEqual(started.compactMap { $0["position_ms"] as? Int }, paused ? [2700000, 2700000] : [2700000])
+
+    // 同一流再次切回，只刷新正片状态，不能再开一次会话。
+    XCTAssertTrue(screen.selectDiscTitle(1))
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.selectedDiscTitleID = 1
+    engine.finishReading(chapters: [])
+    try await waitUntil { screen.canControlPlayback && player.reportedTracks.subtitle == -1 }
+    await reporter.waitForQueued()
+    let beforeReturn = mpEvents.count
+    try await returnToMainTitle()
+    XCTAssertEqual(Array(mpEventNames.dropFirst(beforeReturn)), ["TimeUpdate"])
+    XCTAssertEqual(mpEvents.last?["is_paused"] as? Bool, paused)
+    XCTAssertEqual(mpEvents.last?["position_ms"] as? Int, 2700000)
+  }
+
+  func testRouteRetryCompletesAudioSelectionAfterProvisionalProbe() async throws {
+    let engine = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: engine.signals, openStream: engine.openStream)
+    defer { player.stop() }
+    let tracks = [1, 2].map { PlayerTrack(id: $0, title: "国语", language: "zh", codec: "aac") }
+    let memory = TrackMemory(audio: TrackFeatures(tracks[1]), audioOrdinal: .init(tracks[1], in: tracks))
+    var confirmed = false
+    let observation = player.observe { event, _ in
+      if case .tracksConfirmed(nil) = event { confirmed = true }
+    }
+    defer { observation.cancel() }
+    let payload = PlaybackPayload(media: .url(try XCTUnwrap(URL(string: "https://lan/film"))))
+    player.load(payload, startTime: nil, selection: .init(memory: memory))
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.activeAudioTrackIndex = 1
+    XCTAssertNil(player.loadReturnedAt)
+    let backup = PlaybackPayload(media: .url(try XCTUnwrap(URL(string: "https://wan/film"))))
+    player.retryRoute(backup)
+    try await engine.waitUntilEngineTakesOver(player)
+    XCTAssertNil(player.loadedPreferences?.audioSourceStreamIndex)
+    player.setAudioTracksForTesting(tracks, selected: 1)
+    engine.finishReading(chapters: [])
+    try await waitUntil { player.loadReturnedAt != nil }
+    XCTAssertEqual(player.failedAudioTrackID, 2, "备用路由载入后应按同特征音轨的记忆顺序选第二条")
+    XCTAssertFalse(confirmed)
+    engine.activeAudioTrackIndex = 2
+    try await waitUntil { confirmed }
+    XCTAssertEqual(player.selectedAudioTrackID, 2)
+    player.retryRoute(payload)
+    XCTAssertEqual(player.loadedPreferences?.audioSourceStreamIndex, 2)
+  }
+
+  func testMPNativeHLSSelectionSurvivesDynamicSubtitleRegistration() async throws {
+    let (coordinator, api) = mpStreaming()
+    let store = TrackMemoryStore(accountData: api.accountData)
+    store.clear()
+    defer { store.clear() }
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest(
+        routes: #"{"kind":"strm_direct","url":"https://files/movie.m3u8"}"#, subtitles: Self.sidecar("local.sup"))
+      $0.subtitleBytes = Self.pgsSample
+    }
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
+    let session = try XCTUnwrap(coordinator.session)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    let player = screen.enginePlayer
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.becomeReadyPaused()
+    try await waitUntil { player.loadReturnedAt != nil }
+    engine.settleRoute(chapters: [], route: .remoteBypass)
+    let native = TrackInfo(id: 200_000, name: "原生", codec: "webvtt", language: "zh",
+      isDefault: false, isNativelyRenderedSubtitle: true)
+    engine.subtitleTracks = [native]
+    let nativeTrack = try XCTUnwrap(player.subtitleTracks.first { $0.id == native.id })
+    let external = try XCTUnwrap(player.subtitleTracks.first(where: \.isExternal))
+    player.selectSubtitleTrack(external.id)
+    try await waitUntil { player.loadingSubtitleTrackID == nil }
+    engine.activeSubtitleTrackIndex = 100_000
+    XCTAssertEqual(player.selectedSubtitleTrackID, external.id)
+    player.selectSubtitleTrack(native.id)
+    engine.activeSubtitleTrackIndex = native.id
+    XCTAssertEqual(player.selectedSubtitleTrackID, native.id)
+    XCTAssertEqual(player.lastConfirmedSubtitleTrackID, native.id)
+    XCTAssertEqual(store.memory(for: session.trackKey).subtitle, .track(TrackFeatures(nativeTrack)))
+    engine.activeSubtitleTrackIndex = 100_001
+    XCTAssertEqual(player.selectedSubtitleTrackID, native.id, "未登记的旧外挂不可覆盖原生轨")
+    player.selectSubtitleTrack(nil)
+    engine.activeSubtitleTrackIndex = nil
+    XCTAssertEqual(player.reportedTracks.subtitle, -1)
+    XCTAssertEqual(store.memory(for: session.trackKey).subtitle, .off)
+  }
+
+  func testMPSubtitleDownloadsOnlySelectedTrackUnderCurrentCredentialAndCleansUp() async throws {
+    let (coordinator, api) = mpStreaming()
+    let connection = try await mpConnection(coordinator)
+    let versions = try await mpVersions("""
+      {"id":"v42","container":"mkv","streams":[
+        {"index":9,"type":"subtitle","is_external":true,"subtitle_id":"ms:v42:9.srt","codec":"subrip","language":"en"},
+        {"index":17,"type":"subtitle","is_external":true,"subtitle_id":"ms:v42:17.ass","codec":"ass","language":"zh"},
+        {"index":18,"type":"subtitle","is_external":true,"subtitle_id":"ms:v42:18.sup","codec":"pgssub","language":"ja"}]}
+      """, on: connection)
+    let path = "/api/v1/mediaserver/stream-subtitle"
+    let script = ASSSubtitleTests.assHeader + "\n"
+      + #"Dialogue: 0,0:00:00.00,0:01:00.00,Default,,0,0,0,,{\pos(192,54)\an8\fs14\b1}车站"# + "\n"
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest(
+        subtitles: ["ms:v42:9.srt", "ms:v42:17.ass", "ms:v42:18.sup"].map(Self.sidecar).joined(separator: ","))
+      $0.mediaDetails[path] = script
+    }
+    let prepared = try await versions.select(.automatic).prepareStream()
+    var payload = prepared.primary.payload
+    payload.media = .url(try XCTUnwrap(Bundle(for: Self.self).url(forResource: "subtitle-selection", withExtension: "mkv")))
+    let stream = PreparedStream(
+      version: prepared.version, playSessionID: "p", primary: .init(payload: payload),
+      fallbacks: [], capabilities: [])
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = TrackMemoryStore(profile: "mp", defaults: defaults)
+    store.settings = .init(audio: .english, mode: .off)
+    let session = PlaybackSession(
+      prepared: PreparedPlayback(connection: connection, stream: stream), startPosition: 0,
+      reporter: coordinator.reporterForTesting, trackStore: store, startup: .init(requested: .now))
+    let player = session.makePlayer()
+    session.start()
+    defer { session.stop() }
+    func downloads() -> [PlaybackStub.Recorded] { PlaybackURLProtocol.stub.requests().filter { $0.url.path == path } }
+    try await waitUntil { player.isPlaybackReady && player.reportedTracks.subtitle == -1 }
+    player.pause()
+    let tracks = player.subtitleTracks.filter(\.isExternal)
+    XCTAssertEqual(tracks.count, 3)
+    let second = try XCTUnwrap(tracks.first { $0.codec == "ass" })
+    let generation = player.generation
+    XCTAssertTrue(downloads().isEmpty)
+    replacePlaybackAccount(on: api, switchingUser: false)
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.7")
+    player.setSubtitleDelay(-0.25)
+    player.selectSubtitleTrack(second.id)
+    try await waitUntil { player.reportedTracks.subtitle == 17 && player.subtitles.snapshot?.text == "车站" }
+    XCTAssertEqual(player.selectedSubtitleTrackID, second.id)
+    XCTAssertEqual(player.textStyleMenu?.supportsEmbedded, true)
+    let first = try XCTUnwrap(downloads().first)
+    XCTAssertEqual(mpQuery(first)["subtitle_id"], "ms:v42:17.ass")
+    XCTAssertEqual(first.headers["Authorization"], "Bearer refreshed-token")
+    XCTAssertNil(first.headers["Cookie"])
+    let files = try XCTUnwrap(player.subtitleFiles)
+    let local = try await files.localFile(for: XCTUnwrap(payload.externalSubtitles.first { $0.formatHint == "ass" }))
+    XCTAssertTrue(local.isFileURL)
+    XCTAssertEqual(local.pathExtension, "ass")
+    XCTAssertEqual(try Data(contentsOf: local), Data(script.utf8))
+    player.selectSubtitleTrack(nil)
+    player.selectSubtitleTrack(second.id)
+    try await waitUntil { player.reportedTracks.subtitle == 17 }
+    XCTAssertEqual(downloads().count, 1)
+    PlaybackURLProtocol.stub.configure { $0.mediaDetails[path] = "" }
+    player.selectSubtitleTrack(try XCTUnwrap(tracks.first).id)
+    try await waitUntil { player.subtitleSelectionFailure != nil }
+    XCTAssertEqual(player.selectedSubtitleTrackID, second.id)
+    XCTAssertEqual(player.reportedTracks.subtitle, 17)
+    XCTAssertEqual(player.subtitles.delay, -0.25)
+    XCTAssertEqual(player.generation, generation)
+    let previous = player.subtitleSelectionFailure
+    let memory = store.memory(for: session.trackKey)
+    XCTAssertNotNil(memory.subtitle)
+    PlaybackURLProtocol.stub.configure { $0.subtitleBytes = Data("PG\u{0}损坏的图形字幕".utf8) }
+    player.selectSubtitleTrack(try XCTUnwrap(tracks.last).id)
+    try await waitUntil { player.loadingSubtitleTrackID == nil && downloads().count == 3 }
+    XCTAssertNotEqual(player.subtitleSelectionFailure, previous)
+    XCTAssertEqual(player.selectedSubtitleTrackID, second.id)
+    XCTAssertEqual(player.reportedTracks.subtitle, 17)
+    XCTAssertEqual(player.subtitles.snapshot?.text, "车站")
+    XCTAssertEqual(store.memory(for: session.trackKey), memory)
+    XCTAssertEqual(player.subtitles.delay, -0.25)
+    XCTAssertEqual(player.generation, generation)
+    let rejected = player.subtitleSelectionFailure
+    PlaybackURLProtocol.stub.configure { $0.subtitleBytes = Self.pgsSample?.dropLast() }
+    player.selectSubtitleTrack(try XCTUnwrap(tracks.last).id)
+    try await waitUntil { player.subtitleSelectionFailure != rejected }
+    XCTAssertEqual(downloads().count, 4, "损坏的文件不能缓存")
+    XCTAssertEqual(player.selectedSubtitleTrackID, second.id)
+    XCTAssertEqual(store.memory(for: session.trackKey), memory)
+    session.stop()
+    PlaybackURLProtocol.stub.configure {
+      $0.subtitleBytes = nil
+      $0.mediaDetails[path] = script
+    }
+    XCTAssertFalse(FileManager.default.fileExists(atPath: local.deletingLastPathComponent().path))
+    do {
+      _ = try await api.playbackSubtitle(limit: 3, address: { first.url })
+      XCTFail("超过大小上限的文件不能交给引擎")
+    } catch let error as URLError { XCTAssertEqual(error.code, .dataLengthExceedsMaximum) }
+  }
+}
+
+extension PlaybackCoordinatorTests {
+  @MainActor private final class RotatingHeaders: PlaybackRouteCredentials {
+    nonisolated deinit {}
+    var headers = ["Authorization": "first"]
+    var onChange: (@MainActor ([String: String]) -> Void)?
+    var isReady = true
+    var isActive = true
+    var needsRenewal = false
+    var refusals: [Int] = []
+    var resumes = 0
+    var activations = 0
+
+    func beforeResume() async {
+      resumes += 1
+      needsRenewal = false
+      rotate("resumed")
+    }
+
+    func refused(_ status: Int) { refusals.append(status) }
+    func stop() { isActive = false }
+
+    func rotate(_ value: String) {
+      headers = ["Authorization": value]
+      onChange?(headers)
+    }
+  }
+
+  func testRouteCredentialsAreLazyAndOldCallbacksCannotReplaceNewHeaders() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let first = RotatingHeaders()
+    let second = RotatingHeaders()
+    func route(_ name: String, credentials: RotatingHeaders) throws -> PlaybackRoute {
+      let url = try XCTUnwrap(URL(string: "https://\(name).playback-tests.local/movie"))
+      return PlaybackRoute(payload: .init(media: .url(url), headers: ["X-Device": name])) {
+        credentials.activations += 1
+        return credentials
+      }
+    }
+    let stream = PreparedStream(
+      item: ServerMediaItem(id: "m1", kind: .movie), source: ServerMediaSource(id: "src1", container: "mkv"),
+      playSessionID: nil, primary: try route("one", credentials: first),
+      fallbacks: [try route("two", credentials: second)], capabilities: [])
+    let session = PlaybackSession(
+      prepared: .init(connection: stubEmbyConnection, stream: stream), startPosition: 0,
+      reporter: coordinator.reporterForTesting, trackStore: TrackMemoryStore(profile: nil), startup: .init(requested: .now))
+    let engine = EngineSignalsStandIn()
+    let refused = PassthroughSubject<Int, Never>()
+    var signals = engine.signals
+    signals.sourceAuthorizationRefused = refused.eraseToAnyPublisher()
+    let player = AetherPlayer(signalsForTesting: signals, openStream: engine.openStream)
+    var updates: [[String: String]] = []
+    player.installHeadersForTesting = { updates.append($0); return .appliedToLiveRequests }
+    session.usePlayerForTesting(player)
+    defer { session.stop() }
+    XCTAssertEqual(first.activations, 0)
+    session.start()
+    try await engine.waitUntilEngineTakesOver(player)
+    XCTAssertEqual(first.activations, 1)
+    XCTAssertEqual(second.activations, 0)
+    XCTAssertEqual(player.loadedPayload?.headers, ["Authorization": "first", "X-Device": "one"])
+    let oldChange = try XCTUnwrap(first.onChange)
+    session.handleCurrent(.failed(.init(kind: "sourceOpenFailed", message: "")))
+    try await engine.waitUntilEngineTakesOver(player)
+    XCTAssertFalse(first.isActive)
+    XCTAssertEqual(second.activations, 1)
+    second.rotate("second")
+    oldChange(["Authorization": "stale"])
+    XCTAssertEqual(updates, [["Authorization": "second", "X-Device": "two"]])
+    refused.send(401)
+    try await waitUntil { second.refusals == [401] }
+    XCTAssertTrue(first.refusals.isEmpty)
+    engine.becomeReadyPaused()
+    try await waitUntil { player.loadReturnedAt != nil }
+    second.needsRenewal = true
+    player.play()
+    try await waitUntil { second.resumes == 1 }
+    XCTAssertEqual(updates.last, ["Authorization": "resumed", "X-Device": "two"])
+    session.stop()
+    XCTAssertFalse(second.isActive)
+    second.rotate("retired")
+    XCTAssertEqual(updates.count, 2)
+  }
+
+  func testMPProxyFactoryUsesLatestCookieFromOriginalScopeOnly() async throws {
+    let (coordinator, api) = mpStreaming()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest(routes: """
+        {"kind":"server_lan","priority":10,"url":"https://lan/Videos/42/stream?MediaSourceId=v42"},
+        {"kind":"mp_proxy","priority":99,"requires_same_origin_auth":true,
+         "url":"http://internal/api/v1/mediaserver/stream?server=mp&media_source_id=v42&itemid=42&play_session_id=p42"}
+        """)
+    }
+    let connection = try await mpConnection(coordinator)
+    let stream = try await connection.prepareStream(for: ServerMediaItem(id: "42", kind: .movie), version: .automatic)
+    XCTAssertNil(stream.primary.makeCredentials)
+    let proxy = try XCTUnwrap(stream.fallbacks.first)
+    let url = try XCTUnwrap(proxy.payload.url)
+    let make = try XCTUnwrap(proxy.makeCredentials)
+    func issue(_ value: String) throws -> String {
+      let cookie = "MyMP=header.eyJwdXJwb3NlIjoicmVzb3VyY2UifQ.\(value)"
+      let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+        headerFields: ["Set-Cookie": cookie + "; Path=/api/v1/mediaserver/stream; HttpOnly"]))
+      api.requestCookieVault.update(from: response, for: url)
+      return cookie
+    }
+    replacePlaybackAccount(on: api, switchingUser: false)
+    let fresh = try issue("renewed")
+    let credentials = try XCTUnwrap(make())
+    XCTAssertEqual(credentials.headers, ["Cookie": fresh])
+    credentials.stop()
+    replacePlaybackAccount(on: api, switchingUser: true)
+    _ = try issue("replacement")
+    XCTAssertNil(make(), "旧线路不能用新账号签发的凭据重新激活")
+  }
+
+  func testMPProxyInstallsFreshHeadersAndRebuildsOnlyForFixedRequests() async throws {
+    let (coordinator, api) = mpStreaming()
+    PlaybackURLProtocol.stub.configure { $0.browse["mp|stream-info|42|v42"] = Self.manifest() }
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
+    let session = try XCTUnwrap(coordinator.session)
+    defer { coordinator.endCurrentSession() }
+    let engine = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: engine.signals, openStream: engine.openStream)
+    session.usePlayerForTesting(player)
+    var headers: [[String: String]] = []
+    var reloads = 0
+    player.installHeadersForTesting = {
+      headers.append($0)
+      switch headers.count {
+      case 1, 4: return .installedForNextRebuild
+      case 2: return .appliedToLiveRequests
+      default: return .noActiveSession
+      }
+    }
+    player.reloadHeadersForTesting = { reloads += 1 }
+    let url = try XCTUnwrap(session.streamURL)
+    func issue(_ signature: String) throws {
+      let cookie = "MyMP=header.eyJwdXJwb3NlIjoicmVzb3VyY2UifQ.\(signature)"
+      let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+        headerFields: ["Set-Cookie": cookie + "; Path=/api/v1; HttpOnly"]))
+      api.requestCookieVault.update(from: response, for: url)
+    }
+    try issue("original")
+    session.start()
+    try await engine.waitUntilEngineTakesOver(player)
+    try issue("pending")
+    try await waitUntil { headers.count == 1 }
+    XCTAssertEqual(reloads, 0)
+    engine.finishReading(chapters: [])
+    try await waitUntil { reloads == 1 }
+    let generation = player.generation
+    try issue("live")
+    try await waitUntil { headers.count == 2 }
+    try issue("inactive")
+    try await waitUntil { headers.count == 3 }
+    XCTAssertEqual(reloads, 1)
+    try issue("fixed")
+    try await waitUntil { reloads == 2 }
+    XCTAssertEqual(headers.last, ["Cookie": "MyMP=header.eyJwdXJwb3NlIjoicmVzb3VyY2UifQ.fixed"])
+    XCTAssertFalse(PlaybackEngineLog.redacted("header.eyJwdXJwb3NlIjoicmVzb3VyY2UifQ.fixed").contains(".fixed"))
+    XCTAssertEqual(player.generation, generation)
+    XCTAssertEqual(mpManifests.count, 1)
+    session.stop()
+    try issue("late")
+    await Task.yield()
+    XCTAssertEqual(headers.count, 4)
+  }
+
+  func testMPChunkedSubtitleAcceptsExactLimitAndRejectsOverflow() async throws {
+    let (_, api) = mpStreaming()
+    let url = try XCTUnwrap(URL(string: api.baseURL + "/api/v1/mediaserver/stream-subtitle?subtitle_id=large.sup"))
+    var expected = Data(repeating: 0x50, count: 20 * 1024 * 1024)
+    expected.append(0x47)
+    PlaybackURLProtocol.stub.configure { $0.subtitleBytes = expected }
+    let data = try await api.playbackSubtitle(limit: expected.count, address: { url })
+    XCTAssertEqual(data, expected)
+    do {
+      _ = try await api.playbackSubtitle(limit: expected.count - 1, address: { url })
+      XCTFail("最后一块超出限制时不能交付部分字幕")
+    } catch let error as URLError { XCTAssertEqual(error.code, .dataLengthExceedsMaximum) }
+  }
+
+  func testMPDownloadedSubtitleResumesWhenOnlyPlaybackStateChanges() async throws {
+    let (coordinator, _) = mpStreaming()
+    let connection = try await mpConnection(coordinator)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest(subtitles: Self.sidecar("local.sup"))
+      $0.subtitleBytes = Self.pgsSample
+    }
+    let stream = try await connection.prepareStream(for: .init(id: "42", kind: .movie), version: .automatic)
+    let payload = stream.primary.payload
+    for state in [PlaybackState.playing, .paused] {
+      let signals = EngineSignalsStandIn()
+      let player = AetherPlayer(signalsForTesting: signals.signals, openStream: signals.openStream)
+      var confirmed = false
+      let observation = player.observe { event, _ in
+        if case .tracksConfirmed(nil) = event { confirmed = true }
+      }
+      defer { observation.cancel(); player.stop() }
+      player.subtitleFiles = PlaybackSubtitleFiles(connection: connection, tracks: payload.externalSubtitles)
+      var selection = TrackSelectionPolicy()
+      selection.settings.mode = .off
+      player.load(payload, startTime: nil, selection: selection)
+      try await signals.waitUntilEngineTakesOver(player)
+      signals.finishReading(chapters: [])
+      try await waitUntil { confirmed }
+      let external = try XCTUnwrap(player.subtitleTracks.first(where: \.isExternal))
+      player.selectSubtitleTrack(external.id)
+      signals.publishTransport(.loading)
+      try await waitUntil { player.hasDownloadedSubtitleForTesting }
+      XCTAssertEqual(player.loadingSubtitleTrackID, external.id)
+      // 就绪信号已经发过，恢复时只发布播放状态，不再借助首帧、音轨等其他通知。
+      signals.publishTransport(state)
+      try await waitUntil { player.loadingSubtitleTrackID == nil }
+      signals.activeSubtitleTrackIndex = 100_000
+      XCTAssertEqual(player.selectedSubtitleTrackID, external.id)
+    }
+  }
+
+  func testMPAudioRebuildUsesInstalledHeadersAndDefersSubtitleRegistrationUntilReady() async throws {
+    let (coordinator, _) = mpStreaming()
+    let connection = try await mpConnection(coordinator)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest(subtitles: Self.sidecar("local.sup"))
+      $0.subtitleBytes = Self.pgsSample
+    }
+    let stream = try await connection.prepareStream(for: .init(id: "42", kind: .movie), version: .automatic)
+    let payload = stream.primary.payload
+    let files = PlaybackSubtitleFiles(connection: connection, tracks: payload.externalSubtitles)
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals, openStream: signals.openStream)
+    defer { player.stop() }
+    player.subtitleFiles = files
+    var reloads = 0
+    player.installHeadersForTesting = { _ in .installedForNextRebuild }
+    player.reloadHeadersForTesting = { reloads += 1 }
+    let tracks = [1, 2].map { PlayerTrack(id: $0, title: "国语", language: "zh", codec: "aac") }
+    let memory = TrackMemory(audio: TrackFeatures(tracks[1]), audioOrdinal: .init(tracks[1], in: tracks))
+    var selection = TrackSelectionPolicy(memory: memory)
+    selection.settings.mode = .off
+    player.load(payload, startTime: nil, selection: selection)
+    try await signals.waitUntilEngineTakesOver(player)
+    player.setAudioTracksForTesting(tracks, selected: 1)
+    player.updateRequestHeaders(["Cookie": "new"])
+    signals.finishReading(chapters: [])
+    try await waitUntil { player.loadReturnedAt != nil }
+    XCTAssertEqual(player.failedAudioTrackID, 2)
+    let external = try XCTUnwrap(player.subtitleTracks.first(where: \.isExternal))
+    player.selectSubtitleTrack(external.id)
+    signals.beginAudioReload()
+    signals.activeSubtitleTrackIndex = nil
+    XCTAssertEqual(player.loadingSubtitleTrackID, external.id)
+    try await waitUntil { player.hasDownloadedSubtitleForTesting }
+    XCTAssertEqual(player.loadingSubtitleTrackID, external.id)
+    XCTAssertEqual(reloads, 0)
+    signals.activeAudioTrackIndex = 2
+    signals.finishReopen(chapters: [])
+    try await waitUntil { player.loadingSubtitleTrackID == nil }
+    signals.activeSubtitleTrackIndex = 100_000
+    XCTAssertEqual(player.selectedSubtitleTrackID, external.id)
+    XCTAssertEqual(reloads, 0)
+    player.updateRequestHeaders(["Cookie": "latest"])
+    try await waitUntil { reloads == 1 }
+
+    let local = try await files.localFile(for: XCTUnwrap(payload.externalSubtitles.first))
+    player.endFileRequests()
+    player.handOverForItemReplacement()
+    XCTAssertTrue(FileManager.default.fileExists(atPath: local.path))
+    player.load(.init(media: .url(try XCTUnwrap(URL(string: "https://lan/next")))), startTime: nil, selection: .init())
+    try await signals.waitUntilEngineTakesOver(player)
+    signals.finishReading(chapters: [])
+    try await waitUntil { player.loadReturnedAt != nil }
+    XCTAssertFalse(FileManager.default.fileExists(atPath: local.deletingLastPathComponent().path))
+  }
+}
+
+extension PlaybackCoordinatorTests {
+  func testMPUnconfirmedVersionDoesNotTryAnotherAnd501OnlyAffectsOneStream() async throws {
+    let (coordinator, _) = mpStreaming()
+    let connection = try await mpConnection(coordinator)
+    let list = try await mpVersions(#"{"id":"A"},{"id":"B","direct_url":"https://files/A"}"#, on: connection)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|stream-info|42|B"] = Self.manifest(source: "B", routes: #"{"kind":"strm_direct","url":"https://files/A"}"#)
+    }
+    do {
+      _ = try await list.select(.manual("B")).prepareStream()
+      XCTFail("不能因 B 的地址和错误直链相同就采用它")
+    } catch PlaybackError.server(let reason) { XCTAssertTrue(reason.contains("绑定媒体服务器账号")) }
+    XCTAssertEqual(mpReads.count, 2)
+    XCTAssertEqual(mpManifests.compactMap { mpQuery($0)["media_source_id"] }, ["B"])
+    let next = try await mpVersions(#"{"id":"v43"}"#, on: connection, id: "43")
+    PlaybackURLProtocol.stub.configure { $0.browseStatus["mp|stream-info|43|v43"] = 501 }
+    do {
+      _ = try await next.select(.automatic).prepareStream()
+      XCTFail("501 应提示本次媒体流不可用")
+    } catch PlaybackError.server(let reason) { XCTAssertEqual(reason, "本次媒体流不可用") }
+    PlaybackURLProtocol.stub.configure {
+      $0.browseStatus["mp|stream-info|43|v43"] = nil
+      $0.browse["mp|stream-info|43|v43"] = Self.manifest("43", source: "v43")
+    }
+    let stream = try await next.select(.automatic).prepareStream()
+    XCTAssertEqual(stream.playSessionID, "p43")
+  }
+}
+
+extension PlaybackCoordinatorTests {
+  private static var pgsSample: Data? {
+    // 合成的一组 PGS 显示段。1920×1080 画布上显示 4×4 的白色方块，10 秒时清除。
+    Data(base64Encoded:
+      "UEcAAAAAAAAAABYAEweABDgQAAGAAAABAAEAAAMAAgBQRwAAAAAAAAAAFwAKAQADAAIAAAQABFBHAAAAAAAAAAAUAAcAAAHrgID/"
+      + "UEcAAAAAAAAAABUAIwABAMAAABwABAAEAQEBAQAAAQEBAQAAAQEBAQAAAQEBAQAAUEcAAAAAAAAAAIAAAFBHAA27oAAAAAAW"
+      + "AAsHgAQ4EAACAAAAAFBHAA27oAAAAACAAAA=")
+  }
+
+  func testMPPGSSidecarDeliversBitmapThroughLocalSUP() async throws {
+    let sup = try XCTUnwrap(Self.pgsSample)
+    let (coordinator, _) = mpStreaming()
+    let connection = try await mpConnection(coordinator)
+    let versions = try await mpVersions("""
+      {"id":"v42","container":"mkv","streams":[
+        {"index":9,"type":"subtitle","is_external":true,"subtitle_id":"ms:v42:9.srt","codec":"pgssub","language":"zh"}]}
+      """, on: connection)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest(subtitles: Self.sidecar("ms:v42:9.srt"))
+      $0.subtitleBytes = sup
+    }
+    let prepared = try await versions.select(.automatic).prepareStream()
+    var payload = prepared.primary.payload
+    payload.media = .url(try XCTUnwrap(Bundle(for: Self.self).url(forResource: "subtitle-selection", withExtension: "mkv")))
+    let video = PreparedStream(version: prepared.version, playSessionID: "p",
+      primary: .init(payload: payload), fallbacks: [], capabilities: [])
+    let session = PlaybackSession(
+      prepared: PreparedPlayback(connection: connection, stream: video), startPosition: 0,
+      reporter: coordinator.reporterForTesting, trackStore: TrackMemoryStore(profile: nil), startup: .init(requested: .now))
+    let player = session.makePlayer()
+    session.start()
+    defer { session.stop() }
+    try await waitUntil { player.isPlaybackReady && player.subtitleTracks.contains(where: \.isExternal) }
+    let track = try XCTUnwrap(player.subtitleTracks.first(where: \.isExternal))
+    player.pause()
+    player.setSubtitleDelay(5)
+    player.selectSubtitleTrack(track.id)
+    try await waitUntil { player.reportedTracks.subtitle == 9 }
+    XCTAssertNil(player.subtitles.snapshot, "当前时刻无字幕时也应确认有效的 PGS")
+    player.setSubtitleDelay(0)
+    try await waitUntil { player.subtitles.snapshot?.images.first?.image.width == 4 }
+    XCTAssertEqual(player.reportedTracks.subtitle, 9)
+    XCTAssertEqual(player.subtitles.snapshot?.images.first?.image.height, 4)
+    let files = try XCTUnwrap(player.subtitleFiles)
+    let url = try await files.localFile(for: XCTUnwrap(payload.externalSubtitles.first))
+    XCTAssertEqual(url.pathExtension, "sup")
+    XCTAssertEqual(try Data(contentsOf: url), sup)
+  }
+}
+
+// MARK: - 经 MoviePilot 上报实际文件的观看进度
+
+extension PlaybackCoordinatorTests {
+  private var mpWrites: [PlaybackStub.Recorded] {
+    PlaybackURLProtocol.stub.requests().filter {
+      $0.method == "POST" && ["/api/v1/mediaserver/progress", "/api/v1/mediaserver/played"].contains($0.url.path)
+    }
+  }
+
+  private var mpEvents: [[String: Any]] {
+    mpWrites.filter { $0.url.lastPathComponent == "progress" }
+      .compactMap { try? JSONSerialization.jsonObject(with: $0.body) as? [String: Any] }
+  }
+
+  private var mpEventNames: [String] { mpEvents.compactMap { $0["event_name"] as? String } }
+
+  private func mpProgressSession(
+    mode: String = "session", type: String = "jellyfin", detail: String? = nil, version: String = "v3.3.7",
+    admin: Bool = true
+  ) async throws -> (PlaybackCoordinator, APIService, PlaybackSession) {
+    backendVersion = version
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = #"[{"name":"mp","type":"\#(type)","enabled":true}]"#
+      $0.clients = $0.mediaServers
+      if $0.bindings == nil { $0.bindings = "[\(Self.mpBound(type))]" }
+      $0.browse["mp|detail|42"] = detail ?? Self.mpMovie
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest()
+        .replacingOccurrences(of: "jellyfin", with: type)
+        .replacingOccurrences(of: #""session""#, with: "\"\(mode)\"")
+    }
+    let api = makeService(superUser: admin)
+    let coordinator = makeCoordinator(api)
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
+    return (coordinator, api, try XCTUnwrap(coordinator.session))
+  }
+
+  func testProgressNoticeFollowsTheDisplayedFileAndResetsAfterSavingResumes() async throws {
+    let (coordinator, _, session) = try await mpProgressSession(mode: "none")
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    let player = screen.enginePlayer
+    func showFrame() async throws {
+      try await engine.waitUntilEngineTakesOver(player)
+      XCTAssertNil(screen.consumePlaybackNotice())
+      engine.finishReading(chapters: [])
+      engine.hasFirstFrame = true
+      try await waitUntil { player.firstFrameAt != nil && !screen.isPlayerCovered }
+      session.handleCurrent(.updated)
+    }
+    try await showFrame()
+    XCTAssertEqual(screen.consumePlaybackNotice(), "本次不保存观看进度")
+    session.handleCurrent(.updated)
+    XCTAssertNil(screen.consumePlaybackNotice())
+    for (id, mode, notice) in [("43", "none", false), ("44", "session", false), ("45", "none", true)] {
+      PlaybackURLProtocol.stub.configure {
+        $0.browse["mp|detail|\(id)"] = Self.mpMovie.replacingOccurrences(of: "42", with: id)
+        $0.browse["mp|stream-info|\(id)|v\(id)"] = Self.manifest(id, source: "v" + id)
+          .replacingOccurrences(of: #""session""#, with: "\"\(mode)\"")
+      }
+      let stream = try await session.connection.prepareStream(for: ServerMediaItem(id: id, kind: .movie), version: .automatic)
+      engine.hasFirstFrame = false
+      session.replaceItem(with: .init(connection: session.connection, stream: stream), startup: .init(requested: .now))
+      session.start()
+      try await showFrame()
+      XCTAssertEqual(screen.consumePlaybackNotice(), notice ? "本次不保存观看进度" : nil, id)
+    }
+  }
+
+  func testProgressNoticeOnlyReflectsBindingLossThatStopsThisStream() async throws {
+    for mode in ["session", "independent", "pending", "changed", "unconfirmed"] {
+      PlaybackURLProtocol.stub.reset()
+      let (coordinator, api, session) = try await mpProgressSession()
+      let (screen, engine) = partScreen(coordinator, session)
+      defer { screen.stop() }
+      let player = screen.enginePlayer
+      try await engine.waitUntilEngineTakesOver(player)
+      engine.finishReading(chapters: [])
+      engine.hasFirstFrame = true
+      try await waitUntil { player.firstFrameAt != nil && !screen.isPlayerCovered }
+      session.handleCurrent(.positionConfirmed(150, isPlaying: true))
+      await coordinator.reporterForTesting.waitForQueued()
+      XCTAssertNil(screen.consumePlaybackNotice())
+      var expected = "账号绑定已失效，后续观看进度将不再保存"
+      if mode == "pending" {
+        let before = mpWrites.count
+        api.settingsForTesting = nil
+        session.saveProgress()
+        await coordinator.reporterForTesting.waitForQueued()
+        XCTAssertEqual(mpWrites.count, before)
+        XCTAssertNil(screen.consumePlaybackNotice())
+        XCTAssertTrue(session.canKeepPlaying)
+        continue
+      } else if mode == "changed" || mode == "unconfirmed" {
+        let before = mpWrites.count
+        PlaybackURLProtocol.stub.configure {
+          if mode == "changed" {
+            $0.bindings = #"[{"server":"mp","server_type":"jellyfin","status":"bound","remote_username":"B"}]"#
+          } else {
+            $0.bindingStatus = 500
+          }
+        }
+        coordinator.noteEnteredBackground()
+        coordinator.refreshWatchStateAfterReturningToForeground()
+        session.saveProgress()
+        await coordinator.reporterForTesting.waitForQueued()
+        XCTAssertEqual(mpWrites.count, before)
+        expected = mode == "changed" ? "账号绑定已变更，后续观看进度将不再保存" : "无法确认媒体服务器账号绑定，后续观看进度将不再保存"
+      } else if mode == "independent" {
+        let target = try XCTUnwrap(coordinator.serverPoolForTesting.currentServer(named: "mp"))
+        coordinator.updateBindingInvalid(true, for: target)
+        coordinator.updateBindingInvalid(true, for: target)
+      } else {
+        PlaybackURLProtocol.stub.configure {
+          $0.progressReceipts["Pause"] = #"{"success":false,"data":{"reported":false,"needs_account_bind":true}}"#
+        }
+        session.saveProgress()
+        await coordinator.reporterForTesting.waitForQueued()
+        XCTAssertEqual(mpEventNames.last, "Pause")
+      }
+      XCTAssertEqual(screen.consumePlaybackNotice(), expected)
+      let count = mpWrites.count
+      session.handleCurrent(.updated)
+      session.saveProgress()
+      await coordinator.reporterForTesting.waitForQueued()
+      XCTAssertEqual(mpWrites.count, count)
+      XCTAssertNil(screen.consumePlaybackNotice())
+      XCTAssertTrue(session.canKeepPlaying)
+    }
+  }
+
+  func testLateBindingLossDoesNotWarnOnTheNextFile() async throws {
+    let (coordinator, _, session) = try await mpProgressSession()
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    let player = screen.enginePlayer
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.finishReading(chapters: [])
+    engine.hasFirstFrame = true
+    try await waitUntil { player.firstFrameAt != nil }
+    session.handleCurrent(.positionConfirmed(150, isPlaying: true))
+    await coordinator.reporterForTesting.waitForQueued()
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure {
+      $0.progressGates["Pause"] = gate
+      $0.progressReceipts["Pause"] = #"{"success":true,"data":{"reported":true,"needs_account_bind":true}}"#
+      $0.browse["mp|detail|43"] = Self.mpMovie.replacingOccurrences(of: "42", with: "43")
+      $0.browse["mp|stream-info|43|v43"] = Self.manifest("43", source: "v43")
+    }
+    session.saveProgress()
+    try await waitUntil { self.mpEventNames.last == "Pause" }
+    let next = try await session.connection.prepareStream(for: ServerMediaItem(id: "43", kind: .movie), version: .automatic)
+    engine.hasFirstFrame = false
+    session.replaceItem(with: .init(connection: session.connection, stream: next), startup: .init(requested: .now))
+    session.start()
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.finishReading(chapters: [])
+    engine.hasFirstFrame = true
+    try await waitUntil { player.firstFrameAt != nil }
+    session.handleCurrent(.positionConfirmed(160, isPlaying: true))
+    gate.signal()
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertNil(screen.consumePlaybackNotice())
+    XCTAssertEqual(mpEvents.last?["item_id"] as? String, "43")
+    XCTAssertFalse(mpEventNames.contains("Stop"))
+  }
+
+  func testMPProgressUsesMeasuredDurationAndConfirmedTracksBeforeStop() async throws {
+    let movie = #"{"item_id":"42","title":"电影","duration_ms":1200000,"media_sources":[{"id":"v42","duration_ms":1200000,"streams":[{"type":"audio","index":1,"language":"eng","codec":"aac"}]}]}"#
+    let (coordinator, _, session) = try await mpProgressSession(detail: movie, version: "v3.3.2")
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals, openStream: signals.openStream)
+    session.usePlayerForTesting(player)
+    session.start()
+    try await signals.waitUntilEngineTakesOver(player)
+    player.setAudioTracksForTesting([.init(id: 1, title: "English", language: "eng", codec: "aac")], selected: 1)
+    signals.duration = 1000
+    signals.finishReading(chapters: [])
+    try await waitUntil { player.reportedTracks.audio == 1 && player.settledDuration == 1000 }
+    session.handleCurrent(.statusChanged(.paused))
+    session.saveProgress()
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertTrue(mpWrites.isEmpty)
+    session.handleCurrent(.statusChanged(.playing))
+    signals.hasFirstFrame = true
+    player.clockDidChange(948.5, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+    player.clockDidChange(950, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertEqual(mpEventNames, ["Start", "Stop"])
+    XCTAssertEqual(mpEvents.compactMap { $0["seq"] as? Int }, [1, 2])
+    XCTAssertEqual(mpEvents.compactMap { $0["state"] as? String }, ["started", "stopped"])
+    XCTAssertEqual(mpEvents.compactMap { $0["position_ms"] as? Int }, [948500, 950000])
+    for body in mpEvents {
+      XCTAssertEqual(body["duration_ms"] as? Int, 1000000)
+      XCTAssertEqual(body["audio_stream_index"] as? Int, 1)
+      XCTAssertEqual(body["server"] as? String, "mp")
+      XCTAssertEqual(body["item_id"] as? String, "42")
+      XCTAssertEqual(body["media_source_id"] as? String, "v42")
+      XCTAssertEqual(body["play_session_id"] as? String, "p42")
+      XCTAssertEqual(body["client_id"] as? String, PlaybackDevice.id)
+      XCTAssertEqual(body["device_name"] as? String, "Apple TV")
+      XCTAssertEqual(body["play_method"] as? String, "DirectPlay")
+      XCTAssertNotNil(body["app_version"])
+      XCTAssertNil(body["platform"])
+    }
+    XCTAssertEqual(mpWrites.map { $0.url.lastPathComponent }, ["progress", "progress", "played"])
+    XCTAssertTrue(mpWrites.allSatisfy { $0.headers["Authorization"] == "Bearer mp-token" })
+    let played = try JSONSerialization.jsonObject(with: XCTUnwrap(mpWrites.last).body) as? [String: Any]
+    XCTAssertEqual(played?["played"] as? Bool, true)
+    XCTAssertEqual(played?["item_id"] as? String, "42")
+    XCTAssertEqual(played?["server"] as? String, "mp")
+    XCTAssertEqual(bindingRequests.count, 2)
+  }
+
+  func testMPProgressWaitsForConfirmedPositionAndSendsLateTrackAndBackgroundPause() async throws {
+    let movie = #"{"item_id":"42","title":"电影","media_sources":[{"id":"v42"}]}"#
+    let (coordinator, _, session) = try await mpProgressSession(detail: movie)
+    let reporter = coordinator.reporterForTesting
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.statusChanged(.paused))
+    session.handleCurrent(.tracksConfirmed(nil))
+    session.saveProgress()
+    await reporter.waitForQueued()
+    XCTAssertTrue(mpWrites.isEmpty)
+    session.handleCurrent(.statusChanged(.playing))
+    session.handleCurrent(.positionConfirmed(1.5, isPlaying: true))
+    session.handleCurrent(.tracksConfirmed(nil))
+    session.handleCurrent(.statusChanged(.paused))
+    await reporter.waitForQueued()
+    session.handleCurrent(.statusChanged(.playing))
+    await reporter.waitForQueued()
+    session.handleCurrent(.positionConfirmed(3.125, isPlaying: true))
+    coordinator.saveProgressForBackground()
+    await reporter.waitForQueued()
+    XCTAssertEqual(mpEventNames, ["Start", "TimeUpdate", "Pause", "Unpause", "Pause"])
+    XCTAssertEqual(mpEvents.compactMap { $0["state"] as? String }, ["started", "playing", "paused", "playing", "paused"])
+    XCTAssertEqual(mpEvents.compactMap { $0["is_paused"] as? Bool }, [false, false, true, false, true])
+    XCTAssertEqual(mpEvents.compactMap { $0["position_ms"] as? Int }, [1500, 1500, 1500, 1500, 3125])
+    XCTAssertTrue(mpEvents.allSatisfy { $0["duration_ms"] == nil })
+    coordinator.endCurrentSession()
+    await reporter.waitForQueued()
+    XCTAssertEqual(mpEventNames.last, "Stop")
+    XCTAssertEqual(mpWrites.count, 6)
+  }
+
+  func testMPProgressSuppressesUnsupportedModesAndFailedOpen() async throws {
+    for mode in ["none", "scrobble", "future", "session"] {
+      PlaybackURLProtocol.stub.reset()
+      let (coordinator, _, session) = try await mpProgressSession(mode: mode)
+      session.itemDidLoadForTesting()
+      if mode == "session" {
+        session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "")))
+      } else {
+        XCTAssertEqual(session.playback.stream.capabilities, [])
+        session.handleCurrent(.positionConfirmed(7000, isPlaying: true))
+      }
+      session.saveProgress()
+      coordinator.endCurrentSession()
+      await coordinator.reporterForTesting.waitForQueued()
+      XCTAssertTrue(mpWrites.isEmpty, mode)
+    }
+  }
+
+  func testMPProgressOnManualExtraNeverWritesTheMainMovie() async throws {
+    let (coordinator, _) = mpStreaming()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = """
+        {"item_id":"42","title":"电影","duration_ms":7200000,"media_sources":[
+         {"id":"main","name":"正片","duration_ms":7200000},{"id":"extra","name":"幕后花絮","duration_ms":720000}]}
+        """
+      $0.browse["mp|stream-info|42|extra"] = Self.manifest(
+        source: "extra", routes: #"{"kind":"server_lan","url":"https://lan/Videos/42/stream?MediaSourceId=extra"}"#)
+    }
+    let connection = try await mpConnection(coordinator)
+    let stream = try await connection.prepareStream(for: ServerMediaItem(id: "42", kind: .movie), version: .manual("extra"))
+    XCTAssertTrue(stream.isExtra)
+    XCTAssertEqual(stream.capabilities, [])
+    let session = PlaybackSession(
+      prepared: PreparedPlayback(connection: connection, stream: stream), startPosition: 0,
+      reporter: coordinator.reporterForTesting, trackStore: TrackMemoryStore(profile: nil), startup: .init(requested: .now))
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.finishReading(chapters: [])
+    engine.hasFirstFrame = true
+    try await waitUntil { screen.enginePlayer.firstFrameAt != nil }
+    XCTAssertNil(screen.consumePlaybackNotice())
+    session.handleCurrent(.positionConfirmed(700, isPlaying: true))
+    session.handleCurrent(.statusChanged(.paused))
+    session.saveProgress()
+    session.stop()
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertTrue(mpWrites.isEmpty)
+  }
+
+  func testMPProgressStopDiscardsEarlierInFlightPrewarm() async throws {
+    let (coordinator, _) = mpStreaming()
+    let stop = DispatchSemaphore(value: 0)
+    let detail = DispatchSemaphore(value: 0)
+    defer {
+      stop.signal()
+      detail.signal()
+    }
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest()
+      $0.progressGates["Stop"] = stop
+    }
+    let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
+    await run(coordinator, target)
+    let session = try XCTUnwrap(coordinator.session)
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(200, isPlaying: true))
+    coordinator.endCurrentSession()
+    try await waitUntil { self.mpEventNames.last == "Stop" }
+    PlaybackURLProtocol.stub.configure { $0.browseGates["mp|detail|42"] = detail }
+    coordinator.focusPrewarm(target)
+    try await waitUntil { self.mpReads.count == 2 }
+    stop.signal()
+    await coordinator.reporterForTesting.waitForQueued()
+    PlaybackURLProtocol.stub.configure {
+      $0.browseGates.removeAll()
+      $0.browse["mp|detail|42"] = Self.mpMovie.replacingOccurrences(of: "61000", with: "200000")
+    }
+    detail.signal()
+    try await waitUntilStubRequestsSettle()
+    await run(coordinator, target, prewarm: true)
+    XCTAssertEqual(coordinator.session?.startSeconds, 200)
+    XCTAssertEqual(mpReads.count, 3)
+    coordinator.endCurrentSession()
+  }
+
+  func testMPProgressWaitsForPartSeekAndIgnoresUnconfirmedRestart() async throws {
+    for confirmed in [false, true] {
+      PlaybackURLProtocol.stub.reset()
+      let (coordinator, _, session) = try await mpProgressSession()
+      let reporter = coordinator.reporterForTesting
+      let connection = session.connection
+      session.replaceItem(with: PreparedPlayback(
+        connection: connection, stream: session.playback.stream, transition: .part(.seek(.seconds(300)))),
+        startup: .init(requested: .now))
+      session.itemDidLoadForTesting()
+      session.handleCurrent(.positionConfirmed(300, isPlaying: true))
+      session.handleCurrent(.positionConfirmed(302, isPlaying: true))
+      session.handleCurrent(.statusChanged(.paused))
+      session.handleCurrent(.tracksConfirmed(nil))
+      session.saveProgress()
+      await reporter.waitForQueued()
+      XCTAssertTrue(mpWrites.isEmpty)
+      if confirmed {
+        session.handleCurrent(.statusChanged(.playing))
+        session.handleCurrent(.positionConfirmed(303, isPlaying: true))
+        session.handleCurrent(.positionConfirmed(304, isPlaying: true))
+        let next = try await connection.prepareStream(for: session.playback.item, version: .automatic)
+        session.replaceItem(with: PreparedPlayback(
+          connection: connection, stream: next, transition: .reopen(.interrupted(at: 304))),
+          startup: .init(requested: .now))
+        session.itemDidLoadForTesting()
+        session.handleCurrent(.statusChanged(.paused))
+        session.handleCurrent(.tracksConfirmed(nil))
+        session.saveProgress()
+        session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "")))
+      }
+      coordinator.endCurrentSession()
+      await reporter.waitForQueued()
+      XCTAssertEqual(mpEventNames, confirmed ? ["Start", "Stop"] : [])
+      XCTAssertEqual(mpEvents.compactMap { $0["position_ms"] as? Int }, confirmed ? [303000, 304000] : [])
+      XCTAssertEqual(mpManifests.count, confirmed ? 2 : 1)
+    }
+  }
+
+  func testMPProgressSameNumberOnTwoServersKeepsSeparateQueueAndCachedDetails() async throws {
+    let (coordinator, _) = mpStreaming()
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.mpLibrary),\(Self.mpLibrary.replacingOccurrences(of: "mp", with: "two"))]"
+      $0.bindings = "[\(Self.mpBound()),\(Self.mpBound(server: "two"))]"
+      $0.browse["two|detail|42"] = Self.mpMovie
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest()
+      $0.browse["two|stream-info|42|v42"] = Self.manifest().replacingOccurrences(of: "mp", with: "two")
+    }
+    let one = try await mpConnection(coordinator)
+    let two = try await mpConnection(coordinator, server: "two")
+    let reporter = coordinator.reporterForTesting
+    func makeSession(_ connection: any MediaServerConnection) async throws -> PlaybackSession {
+      let stream = try await connection.prepareStream(for: ServerMediaItem(id: "42", kind: .movie), version: .automatic)
+      return PlaybackSession(
+        prepared: PreparedPlayback(connection: connection, stream: stream), startPosition: 0,
+        reporter: reporter, trackStore: TrackMemoryStore(profile: nil), startup: .init(requested: .now))
+    }
+    let first = try await makeSession(one)
+    let second = try await makeSession(two)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.progressGates["Start"] = gate }
+    first.itemDidLoadForTesting()
+    first.handleCurrent(.positionConfirmed(100, isPlaying: true))
+    try await waitUntil { self.mpEventNames == ["Start"] }
+    first.saveProgress()
+    second.itemDidLoadForTesting()
+    second.handleCurrent(.positionConfirmed(200, isPlaying: true))
+    second.saveProgress()
+    let read = reporter.progressRead
+    XCTAssertEqual(read.applying(to: first.playback.item, on: one).resumePositionSeconds, 100)
+    XCTAssertEqual(read.applying(to: second.playback.item, on: two).resumePositionSeconds, 200)
+    PlaybackURLProtocol.stub.configure { $0.progressGates.removeAll() }
+    gate.signal()
+    await reporter.waitForQueued()
+    XCTAssertEqual(mpEventNames, ["Start", "Pause", "Start", "Pause"])
+    XCTAssertEqual(mpEvents.compactMap { $0["seq"] as? Int }, [1, 2, 1, 2])
+    XCTAssertEqual(mpEvents.compactMap { $0["server"] as? String }, ["mp", "mp", "two", "two"])
+    _ = try await one.item(id: "42", timeout: nil)
+    _ = try await two.item(id: "42", timeout: nil)
+    let requests = mpReads.count
+    first.stop()
+    await reporter.waitForQueued()
+    _ = try await two.item(id: "42", timeout: nil)
+    XCTAssertEqual(mpReads.count, requests)
+    _ = try await one.item(id: "42", timeout: nil)
+    XCTAssertEqual(mpReads.count, requests + 1)
+    second.stop()
+    await reporter.waitForQueued()
+    XCTAssertEqual(mpEvents.suffix(2).compactMap { $0["server"] as? String }, ["mp", "two"])
+  }
+
+  func testMPProgressRequiresPersonalPlexBindingForEachStream() async throws {
+    for status in ["unbound", "invalid", "bound"] {
+      PlaybackURLProtocol.stub.reset()
+      configureBinding(#"[{"server":"mp","server_type":"plex","status":"\#(status)","remote_username":"A"}]"#, version: "v3.3.7")
+      PlaybackURLProtocol.stub.configure {
+        $0.mediaServers = """
+          [\(Self.embyServer(name: "emby", host: Self.lan)),{"name":"mp","type":"plex","enabled":true}]
+          """
+        $0.browse["mp|detail|42"] = Self.mpMovie
+        $0.browse["mp|stream-info|42|v42"] = Self.manifest().replacingOccurrences(of: "jellyfin", with: "plex")
+      }
+      let coordinator = makeCoordinator(makeService())
+      _ = try await currentEmbyConnection(coordinator)
+      XCTAssertEqual(bindingRequests.count, 1)
+      await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
+      let session = try XCTUnwrap(coordinator.session)
+      session.itemDidLoadForTesting()
+      session.handleCurrent(.positionConfirmed(7000, isPlaying: true))
+      coordinator.endCurrentSession()
+      await coordinator.reporterForTesting.waitForQueued()
+      XCTAssertEqual(mpEventNames, status == "bound" ? ["Start", "Stop"] : [])
+      XCTAssertEqual(mpWrites.filter { $0.url.lastPathComponent == "played" }.count, status == "bound" ? 1 : 0)
+      XCTAssertEqual(bindingRequests.count, status == "bound" ? 3 : 2)
+    }
+  }
+
+  func testNonAdminPlexPlaybackWithoutUniqueBindingContinuesWithoutWriting() async throws {
+    let bound = Self.mpBound("plex")
+    for (status, entries) in [(200, "[]"), (200, "[\(bound),\(bound)]"), (500, "[\(bound)]")] {
+      PlaybackURLProtocol.stub.reset()
+      PlaybackURLProtocol.stub.configure {
+        $0.bindings = entries
+        $0.bindingStatus = status
+      }
+      let (coordinator, _, session) = try await mpProgressSession(type: "plex", admin: false)
+      let (screen, engine) = partScreen(coordinator, session)
+      defer { screen.stop() }
+      let player = screen.enginePlayer
+      try await engine.waitUntilEngineTakesOver(player)
+      engine.finishReading(chapters: [])
+      XCTAssertNil(screen.consumePlaybackNotice())
+      engine.hasFirstFrame = true
+      try await waitUntil { player.firstFrameAt != nil && !screen.isPlayerCovered }
+      session.handleCurrent(.updated)
+      XCTAssertEqual(screen.consumePlaybackNotice(), "无法确认 Plex 账号绑定，本次不保存观看进度")
+      session.handleCurrent(.positionConfirmed(7000, isPlaying: true))
+      session.saveProgress()
+      XCTAssertTrue(session.canKeepPlaying)
+      coordinator.endCurrentSession()
+      await coordinator.reporterForTesting.waitForQueued()
+      XCTAssertTrue(mpWrites.isEmpty)
+      XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasPrefix("/api/v1/system/setting/MediaServers") })
+    }
+  }
+
+  func testMPPersonalSessionRequiresConfirmedIdentityWithoutDirectConnection() async throws {
+    for type in ["emby", "jellyfin", "plex"] {
+      for unavailable in [false, true] {
+        PlaybackURLProtocol.stub.reset()
+        PlaybackURLProtocol.stub.configure {
+          $0.bindingStatus = unavailable ? 500 : 200
+          $0.bindings = unavailable ? "[\(Self.mpBound(type))]" : #"[{"server":"mp","server_type":"\#(type)","status":"bound"}]"#
+        }
+        let (coordinator, _, session) = try await mpProgressSession(type: type, admin: false)
+        XCTAssertEqual(bindingRequests.count, 1)
+        XCTAssertTrue(session.playback.stream.capabilities.isEmpty)
+        XCTAssertTrue(session.playback.stream.progressNotice?.contains("无法确认") == true)
+        session.itemDidLoadForTesting()
+        session.handleCurrent(.positionConfirmed(7000, isPlaying: true))
+        session.saveProgress()
+        coordinator.endCurrentSession()
+        await coordinator.reporterForTesting.waitForQueued()
+        XCTAssertTrue(mpWrites.isEmpty)
+      }
+    }
+  }
+
+  func testMPPersonalBindingExpiresEvenDuringUninterruptedPlayback() async throws {
+    let (coordinator, _, session) = try await mpProgressSession(admin: false)
+    defer { coordinator.endCurrentSession() }
+    let pool = coordinator.serverPoolForTesting
+    let server = try XCTUnwrap(pool.currentServer(named: "mp"))
+    let binding = pool.scope.binding(for: server)
+    XCTAssertFalse(binding.needsCheck(after: nil))
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(123, isPlaying: true))
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertEqual(mpEventNames, ["Start"])
+    XCTAssertEqual(bindingRequests.count, 1)
+    XCTAssertTrue(binding.needsCheck(after: nil, now: .now + .seconds(PlaybackServerPool.connectionTTL)))
+  }
+
+  func testMPRebindOrUnbindDuringPlaybackPreventsResumedAndFinalWrites() async throws {
+    for type in ["emby", "jellyfin", "plex"] {
+      for change in ["resume", "foreground", "stop", "failure"] {
+        PlaybackURLProtocol.stub.reset()
+        let (coordinator, _, session) = try await mpProgressSession(type: type, admin: false)
+        let reporter = coordinator.reporterForTesting
+        session.itemDidLoadForTesting()
+        session.handleCurrent(.positionConfirmed(7000, isPlaying: true))
+        await reporter.waitForQueued()
+        XCTAssertEqual(mpEventNames, ["Start"])
+        session.handleCurrent(.statusChanged(.paused))
+        await reporter.waitForQueued()
+        XCTAssertEqual(bindingRequests.count, 1)
+        XCTAssertEqual(mpEventNames, ["Start", "Pause"])
+        PlaybackURLProtocol.stub.configure {
+          if change == "failure" { $0.bindingStatus = 500 }
+          let status = change == "stop" ? "unbound" : "bound"
+          $0.bindings = #"[{"server":"mp","server_type":"\#(type)","status":"\#(status)","remote_username":"B","updated_at":101}]"#
+        }
+        switch change {
+        case "foreground":
+          coordinator.noteEnteredBackground()
+          coordinator.refreshWatchStateAfterReturningToForeground()
+          session.saveProgress()
+        case "stop": break
+        default: session.handleCurrent(.statusChanged(.playing))
+        }
+        await reporter.waitForQueued()
+        if change != "stop" {
+          XCTAssertEqual(bindingRequests.count, 2)
+          XCTAssertTrue(session.canKeepPlaying)
+          session.saveProgress()
+        }
+        coordinator.endCurrentSession()
+        await reporter.waitForQueued()
+        XCTAssertEqual(bindingRequests.count, 2)
+        XCTAssertEqual(mpEventNames, ["Start", "Pause"], "\(type) \(change)")
+        XCTAssertEqual(mpWrites.count, 2)
+        XCTAssertFalse(reporter.hasPendingProgress)
+      }
+    }
+  }
+
+  func testMPResumeRechecksBindingEvenWhenQueuedUnpauseIsReplaced() async throws {
+    enum Replacement: CaseIterable { case periodic, pause, background }
+    for replacement in Replacement.allCases {
+      for changed in [true, false] {
+        PlaybackURLProtocol.stub.reset()
+        let (coordinator, _, session) = try await mpProgressSession(admin: false)
+        let reporter = coordinator.reporterForTesting
+        session.itemDidLoadForTesting()
+        session.handleCurrent(.positionConfirmed(120, isPlaying: true))
+        await reporter.waitForQueued()
+
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        PlaybackURLProtocol.stub.configure { $0.progressGates["Pause"] = gate }
+        session.handleCurrent(.statusChanged(.paused))
+        try await waitUntil { self.mpEventNames == ["Start", "Pause"] }
+        PlaybackURLProtocol.stub.configure {
+          $0.progressGates["Pause"] = nil
+          if changed {
+            $0.bindings = #"[{"server":"mp","server_type":"jellyfin","status":"bound","remote_username":"B"}]"#
+          }
+        }
+        session.handleCurrent(.statusChanged(.playing))
+        session.handleCurrent(.positionConfirmed(145, isPlaying: true))
+        switch replacement {
+        case .periodic: session.reportPeriodicProgress()
+        case .pause: session.handleCurrent(.statusChanged(.paused))
+        case .background: coordinator.saveProgressForBackground()
+        }
+        XCTAssertEqual(bindingRequests.count, 1)
+        gate.signal()
+        await reporter.waitForQueued()
+        let event = replacement == .periodic ? "TimeUpdate" : "Pause"
+        XCTAssertEqual(bindingRequests.count, 2, "\(replacement)")
+        XCTAssertEqual(mpEventNames, changed ? ["Start", "Pause"] : ["Start", "Pause", event], "\(replacement)")
+        XCTAssertEqual(mpEvents.last?["position_ms"] as? Int, changed ? 120000 : 145000)
+        XCTAssertTrue(session.canKeepPlaying)
+        if replacement == .periodic {
+          session.reportPeriodicProgress()
+          await reporter.waitForQueued()
+          XCTAssertEqual(bindingRequests.count, 2)
+          XCTAssertEqual(mpEvents.count, changed ? 2 : 4)
+        }
+        coordinator.endCurrentSession()
+        await reporter.waitForQueued()
+        XCTAssertFalse(reporter.hasPendingProgress)
+        if changed {
+          XCTAssertEqual(mpWrites.count, 2)
+        } else {
+          XCTAssertEqual(mpEventNames.last, "Stop")
+          XCTAssertEqual(bindingRequests.count, 3)
+        }
+      }
+    }
+  }
+
+  func testMPBindingCheckStartedBeforeSecondResumeCannotAuthorizeLaterProgress() async throws {
+    let (coordinator, _, session) = try await mpProgressSession(admin: false)
+    let reporter = coordinator.reporterForTesting
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(120, isPlaying: true))
+    session.handleCurrent(.statusChanged(.paused))
+    await reporter.waitForQueued()
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.bindingGate = gate }
+    session.handleCurrent(.statusChanged(.playing))
+    try await waitUntil { self.bindingRequests.count == 2 }
+    session.handleCurrent(.statusChanged(.paused))
+    PlaybackURLProtocol.stub.configure {
+      $0.bindingGate = nil
+      $0.bindings = #"[{"server":"mp","server_type":"jellyfin","status":"unbound"}]"#
+    }
+    session.handleCurrent(.statusChanged(.playing))
+    session.reportPeriodicProgress()
+    gate.signal()
+    await reporter.waitForQueued()
+    XCTAssertEqual(bindingRequests.count, 3)
+    XCTAssertEqual(mpEventNames, ["Start", "Pause"])
+    XCTAssertTrue(session.canKeepPlaying)
+    coordinator.endCurrentSession()
+    await reporter.waitForQueued()
+    XCTAssertEqual(mpWrites.count, 2)
+  }
+
+  func testMPProgressDoesNotResumeOldStreamAfterBindingReturns() async throws {
+    let (coordinator, _, session) = try await mpProgressSession()
+    let target = try XCTUnwrap(coordinator.serverPoolForTesting.currentServer(named: "mp"))
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(123, isPlaying: true))
+    coordinator.updateBindingInvalid(true, for: target)
+    coordinator.updateBindingInvalid(false, for: target)
+    session.saveProgress()
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertTrue(mpWrites.isEmpty)
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
+    let next = try XCTUnwrap(coordinator.session)
+    next.itemDidLoadForTesting()
+    next.handleCurrent(.positionConfirmed(140, isPlaying: true))
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertEqual(mpEventNames, ["Start", "Stop"])
+  }
+
+  func testMPProgressOvershootKeepsOldPositionUntilNewClockConfirmed() async throws {
+    let movie = """
+      {"item_id":"42","title":"电影","duration_ms":7200000,"resume_position_ms":6000000,
+       "media_sources":[{"id":"v42","container":"iso"}]}
+      """
+    let (coordinator, _, session) = try await mpProgressSession(detail: movie)
+    XCTAssertEqual(session.startSeconds, 6000)
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals, openStream: signals.openStream)
+    session.usePlayerForTesting(player)
+    session.start()
+    try await signals.waitUntilEngineTakesOver(player)
+    let generation = player.generation
+    signals.duration = 3600
+    signals.becomeReadyPaused()
+    try await waitUntil { player.generation != generation }
+    XCTAssertEqual(session.startSeconds, 0)
+    session.handleCurrent(.statusChanged(.paused))
+    session.handleCurrent(.tracksConfirmed(nil))
+    coordinator.saveProgressForBackground()
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertTrue(mpWrites.isEmpty)
+  }
+
+  func testMPProgressDiscardsStaleQueuedReportsOnBindingLoss() async throws {
+    for (event, success) in [("Start", true), ("Start", false), ("Pause", false), ("Stop", true)] {
+      PlaybackURLProtocol.stub.reset()
+      PlaybackURLProtocol.stub.configure {
+        $0.bindings = #"[{"server":"mp","server_type":"plex","status":"bound","remote_username":"test"}]"#
+      }
+      let (coordinator, _, session) = try await mpProgressSession(type: "plex")
+      let gate = DispatchSemaphore(value: 0)
+      PlaybackURLProtocol.stub.configure {
+        $0.progressReceipts[event] = #"{"success":\#(success),"data":{"reported":\#(success),"needs_account_bind":true,"mode":"session"}}"#
+        $0.progressGates[event] = gate
+      }
+      let reporter = coordinator.reporterForTesting
+      session.itemDidLoadForTesting()
+      session.handleCurrent(.positionConfirmed(7000, isPlaying: true))
+      if event == "Pause" { session.handleCurrent(.statusChanged(.paused)) }
+      if event == "Stop" { coordinator.endCurrentSession() }
+      try await waitUntil { self.mpEventNames.last == event }
+      if event != "Stop" {
+        session.handleCurrent(.tracksConfirmed(nil))
+        session.saveProgress()
+        coordinator.endCurrentSession()
+      }
+      gate.signal()
+      await reporter.waitForQueued()
+      XCTAssertEqual(mpEventNames, event == "Start" ? ["Start"] : ["Start", event])
+      XCTAssertEqual(mpWrites.count, mpEvents.count)
+      XCTAssertFalse(reporter.hasPendingProgress)
+      XCTAssertEqual(bindingRequests.count, event == "Stop" ? 2 : 1)
+    }
+  }
+
+  func testMPUserdataPromptsAfterFirstFrameAndNeverWritesForEitherRole() async throws {
+    for admin in [true, false] {
+      for type in ["emby", "jellyfin"] {
+        PlaybackURLProtocol.stub.reset()
+        let (coordinator, _, session) = try await mpProgressSession(mode: "userdata", type: type, admin: admin)
+        let (screen, engine) = partScreen(coordinator, session)
+        defer { screen.stop() }
+        let player = screen.enginePlayer
+        try await engine.waitUntilEngineTakesOver(player)
+        engine.finishReading(chapters: [])
+        XCTAssertNil(screen.consumePlaybackNotice())
+        engine.hasFirstFrame = true
+        try await waitUntil { player.firstFrameAt != nil && !screen.isPlayerCovered }
+        session.handleCurrent(.updated)
+        XCTAssertEqual(screen.consumePlaybackNotice(), "本次不保存观看进度，请绑定媒体服务器账号")
+        session.handleCurrent(.positionConfirmed(7000, isPlaying: true))
+        session.handleCurrent(.statusChanged(.paused))
+        session.handleCurrent(.tracksConfirmed(nil))
+        session.saveProgress()
+        session.handleCurrent(.statusChanged(.playing))
+        session.handleCurrent(.updated)
+        XCTAssertTrue(session.canKeepPlaying)
+        XCTAssertNil(screen.consumePlaybackNotice())
+        let reporter = coordinator.reporterForTesting
+        XCTAssertFalse(reporter.hasPendingProgress)
+        coordinator.endCurrentSession()
+        await reporter.waitForQueued()
+        XCTAssertTrue(mpWrites.isEmpty, "userdata 不应发送进度或追加已看")
+        XCTAssertTrue(bindingRequests.isEmpty)
+        if !admin { assertNoAdministrativePlaybackRequests() }
+      }
+    }
+  }
+
+  func testMPUnreportedSessionEventsDoNotDisableLaterWrites() async throws {
+    let (coordinator, _, session) = try await mpProgressSession()
+    PlaybackURLProtocol.stub.configure {
+      $0.progressReceipts["Start"] = #"{"success":false,"data":{"reported":false,"needs_account_bind":false}}"#
+      $0.progressReceipts["Stop"] = #"{"success":true,"data":{"reported":true,"needs_account_bind":false}}"#
+      $0.playedStatus = 403
+    }
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(7000, isPlaying: true))
+    await coordinator.reporterForTesting.waitForQueued()
+    session.saveProgress()
+    await coordinator.reporterForTesting.waitForQueued()
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertEqual(mpEventNames, ["Start", "Pause", "Stop"])
+    XCTAssertEqual(mpWrites.count, 4)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/user/current") })
+    XCTAssertEqual(bindingRequests.count, 2)
+  }
+
+  func testMPProgressStopRequiresSuccessfulReportedReceiptBeforePlayed() async throws {
+    for receipt in [#"{"success":false,"data":{"reported":true}}"#, #"{"success":true,"data":{"reported":false}}"#,
+                    #"{"success":true,"data":{"reported":true,"play_session_id":"other"}}"#, "{}", ""] {
+      PlaybackURLProtocol.stub.reset()
+      let (coordinator, _, session) = try await mpProgressSession()
+      PlaybackURLProtocol.stub.configure { $0.progressReceipts["Stop"] = receipt }
+      session.itemDidLoadForTesting()
+      session.handleCurrent(.positionConfirmed(7000, isPlaying: true))
+      coordinator.endCurrentSession()
+      await coordinator.reporterForTesting.waitForQueued()
+      XCTAssertEqual(mpEventNames, ["Start", "Stop"])
+      XCTAssertEqual(mpWrites.count, 2)
+    }
+  }
+
+  func testMPProgressEndsAfterConfirmedZeroAndKeepsUnconfirmedResumeProtected() async throws {
+    for confirmed in [true, false] {
+      PlaybackURLProtocol.stub.reset()
+      let (coordinator, _, session) = try await mpProgressSession(
+        detail: confirmed ? #"{"item_id":"42","title":"电影","media_sources":[{"id":"v42"}]}"# : nil)
+      session.itemDidLoadForTesting()
+      if confirmed { session.handleCurrent(.positionConfirmed(0, isPlaying: true)) }
+      await coordinator.reporterForTesting.waitForQueued()
+      session.handleCurrent(.failed(.init(kind: "sourceOpenFailed", message: "")))
+      coordinator.endCurrentSession()
+      await coordinator.reporterForTesting.waitForQueued()
+      XCTAssertEqual(mpEventNames, confirmed ? ["Start", "Stop"] : [])
+      XCTAssertEqual(mpEvents.compactMap { $0["position_ms"] as? Int }, confirmed ? [0, 0] : [])
+    }
+  }
+
+  func testMPConfirmedZeroPauseAndStopUseTheSamePosition() async throws {
+    let (coordinator, _, session) = try await mpProgressSession()
+    let reporter = coordinator.reporterForTesting
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(0, isPlaying: true))
+    session.handleCurrent(.statusChanged(.paused))
+    await reporter.waitForQueued()
+    XCTAssertEqual(mpEventNames, ["Start", "Pause"])
+    coordinator.endCurrentSession()
+    await reporter.waitForQueued()
+    XCTAssertEqual(mpEventNames, ["Start", "Pause", "Stop"])
+    XCTAssertEqual(mpEvents.compactMap { $0["position_ms"] as? Int }, [0, 0, 0])
+    XCTAssertEqual(mpEvents.compactMap { $0["state"] as? String }, ["started", "paused", "stopped"])
+  }
+
+  func testMPFirstClockUsesCurrentTransportBeforeQueuedStatusChange() async throws {
+    for (paused, rapidToggle) in [(false, false), (true, false), (false, true), (true, true)] {
+      PlaybackURLProtocol.stub.reset()
+      let (coordinator, _, session) = try await mpProgressSession()
+      let engine = EngineSignalsStandIn()
+      let player = AetherPlayer(signalsForTesting: engine.signals, openStream: engine.openStream)
+      session.usePlayerForTesting(player)
+      var delivered: [AetherPlayer.Status] = []
+      let observation = player.observe { event, _ in
+        if case .statusChanged(let status) = event { delivered.append(status) }
+      }
+      defer { observation.cancel() }
+      session.start(autoplay: paused)
+      try await engine.waitUntilEngineTakesOver(player)
+      if paused { engine.finishReading(chapters: []) } else { engine.becomeReadyPaused() }
+      try await waitUntil { delivered.last == (paused ? .playing : .paused) && player.reportedTracks.subtitle == -1 }
+      let before = delivered.count
+      engine.hasFirstFrame = true
+      if rapidToggle {
+        engine.publishTransport(paused ? .paused : .playing)
+        engine.publishTransport(paused ? .playing : .paused)
+      }
+      engine.publishTransport(paused ? .paused : .playing)
+      XCTAssertNotEqual(delivered.last, player.status)
+      // 播放中缓冲时 isPlaying 也为 false，不能用它推断暂停。
+      player.clockDidChange(61, status: player.status, hasFirstFrame: true, isSeeking: false, isBuffering: !paused)
+      try await waitUntil { delivered.count == before + (rapidToggle ? 3 : 1) }
+      XCTAssertEqual(delivered.last, player.status)
+      await coordinator.reporterForTesting.waitForQueued()
+      XCTAssertEqual(mpEventNames, paused ? ["Start", "Pause"] : ["Start"])
+      XCTAssertEqual(mpEvents.compactMap { $0["is_paused"] as? Bool }, paused ? [true, true] : [false])
+      coordinator.endCurrentSession()
+      await coordinator.reporterForTesting.waitForQueued()
+    }
+  }
+
+  func testMPProgressStartsPausedOnlyAfterFirstConfirmedPosition() async throws {
+    let (coordinator, _, session) = try await mpProgressSession()
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.statusChanged(.paused))
+    session.handleCurrent(.tracksConfirmed(nil))
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertTrue(mpWrites.isEmpty)
+    session.handleCurrent(.positionConfirmed(61, isPlaying: false))
+    session.handleCurrent(.statusChanged(.paused))
+    session.handleCurrent(.positionConfirmed(61, isPlaying: false))
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertEqual(mpEventNames, ["Start", "Pause"])
+    XCTAssertEqual(mpEvents.compactMap { $0["state"] as? String }, ["started", "paused"])
+    XCTAssertEqual(mpEvents.compactMap { $0["position_ms"] as? Int }, [61000, 61000])
+    XCTAssertEqual(mpEvents.compactMap { $0["seq"] as? Int }, [1, 2])
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
+  func testMPUnverifiedVersionRetiresQueuedStopAndPendingPlayed() async throws {
+    for event in ["Start", "Stop"] {
+      PlaybackURLProtocol.stub.reset()
+      let (coordinator, api, session) = try await mpProgressSession()
+      let gate = DispatchSemaphore(value: 0)
+      PlaybackURLProtocol.stub.configure { $0.progressGates[event] = gate }
+      session.itemDidLoadForTesting()
+      session.handleCurrent(.positionConfirmed(7000, isPlaying: true))
+      coordinator.endCurrentSession()
+      let reporter = coordinator.reporterForTesting
+      try await waitUntil { self.mpEventNames.last == event }
+      XCTAssertTrue(reporter.hasPendingProgress)
+      api.settingsForTesting = nil
+      XCTAssertFalse(reporter.hasPendingProgress)
+      api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.7")
+      XCTAssertFalse(reporter.hasPendingProgress)
+      gate.signal()
+      await reporter.waitForQueued()
+      XCTAssertEqual(mpEventNames, event == "Start" ? ["Start"] : ["Start", "Stop"])
+      XCTAssertEqual(mpWrites.count, mpEvents.count)
+    }
+  }
+
+  private static let mpInvalidResponse = #"{"detail":"媒体服务器账号绑定已失效，请重新绑定"}"#
+
+  func testMPBrowseBinding403StopsActiveFileButPermission403DoesNot() async throws {
+    for path in ["detail|other", "seasons|s1", "season-episodes|s1|season1", "detail|denied"] {
+      PlaybackURLProtocol.stub.reset()
+      let (coordinator, _, session) = try await mpProgressSession()
+      let invalid = !path.hasSuffix("denied")
+      session.itemDidLoadForTesting()
+      session.handleCurrent(.positionConfirmed(90, isPlaying: true))
+      await coordinator.reporterForTesting.waitForQueued()
+      _ = try mpSeriesFixture()
+      PlaybackURLProtocol.stub.configure {
+        $0.browse["mp|" + path] = invalid ? Self.mpInvalidResponse : #"{"detail":"没有权限"}"#
+        $0.browseStatus["mp|" + path] = 403
+      }
+      do {
+        if path.hasPrefix("detail") {
+          _ = try await session.connection.item(id: invalid ? "other" : "denied", timeout: nil)
+        } else {
+          _ = try await session.connection.episodes(seriesID: "s1")
+        }
+        XCTFail("预期收到 403")
+      } catch APIError.confirmedForbidden(403, _) {}
+      XCTAssertTrue(session.canKeepPlaying)
+      session.saveProgress()
+      await coordinator.reporterForTesting.waitForQueued()
+      coordinator.endCurrentSession()
+      await coordinator.reporterForTesting.waitForQueued()
+      XCTAssertEqual(mpEventNames, invalid ? ["Start"] : ["Start", "Pause", "Stop"], path)
+      XCTAssertEqual(bindingRequests.count, invalid ? 1 : 2)
+    }
+  }
+
+  func testMPKnownRebindingRetiresQueuedStopAndCachedDetailWithoutAnotherLookup() async throws {
+    for change in ["other", "sameName", "unbound", "unchanged", "delayed", "noPrior"] {
+      PlaybackURLProtocol.stub.reset()
+      configureBinding(
+        #"[{"server":"mp","server_type":"jellyfin","status":"bound","remote_username":"A","updated_at":100}]"#,
+        version: "v3.3.7")
+      let gate = DispatchSemaphore(value: 0)
+      PlaybackURLProtocol.stub.configure {
+        $0.mediaServers = """
+          [\(Self.embyServer(name: "emby", host: Self.lan)),\(Self.embyServer(name: "second", host: Self.lan)),\(Self.mpLibrary)]
+          """
+        $0.browse["mp|detail|42"] = Self.mpMovie
+        $0.browse["mp|detail|43"] = Self.mpMovie.replacingOccurrences(of: "42", with: "43")
+        $0.browse["mp|stream-info|42|v42"] = Self.manifest()
+        $0.progressGates["Start"] = gate
+      }
+      let api = makeSessionOwnedPlaybackService()
+      services.append(api)
+      let coordinator = api.sessionScope.playbackCoordinator
+      if change != "noPrior" { _ = try await currentEmbyConnection(coordinator) }
+      await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
+      let session = try XCTUnwrap(coordinator.session)
+      let old = session.connection
+      let cached = try await old.item(id: "43", timeout: nil)
+      XCTAssertEqual(cached?.resumePositionSeconds, 61)
+      session.itemDidLoadForTesting()
+      session.handleCurrent(.positionConfirmed(7000, isPlaying: true))
+      let reporter = coordinator.reporterForTesting
+      try await waitUntil { self.mpEventNames == ["Start"] }
+      coordinator.endCurrentSession()
+      XCTAssertTrue(reporter.hasPendingProgress)
+      PlaybackURLProtocol.stub.configure {
+        let status = change == "unbound" ? "unbound" : "bound"
+        let name = ["other", "delayed", "noPrior"].contains(change) ? "B" : "A"
+        let updated = change == "sameName" ? 101 : 100
+        $0.bindings = """
+          [{"server":"mp","server_type":"jellyfin","status":"\(status)","remote_username":"\(name)","updated_at":\(updated)}]
+          """
+        $0.browse["mp|detail|43"] = $0.browse["mp|detail|43"]?.replacingOccurrences(of: "61000", with: "91000")
+      }
+      if change == "delayed" {
+        let bindings = DispatchSemaphore(value: 0)
+        PlaybackURLProtocol.stub.configure {
+          $0.bindingGate = bindings
+          for name in ["mp", "emby", "second"] { $0.browse[name + "|playing"] = "[]" }
+        }
+        let second = Task { _ = try await self.mpConnection(coordinator, server: "second") }
+        try await waitUntil { self.bindingRequests.count == 3 }
+        await HomeViewModel(apiService: api).refreshContinueWatching()
+        bindings.signal()
+        try await second.value
+      } else {
+        _ = try await mpConnection(coordinator, server: "second")
+      }
+      let unchanged = change == "unchanged"
+      XCTAssertEqual(reporter.hasPendingProgress, unchanged, change)
+      let fresh = try await mpConnection(coordinator)
+      XCTAssertEqual(old.reportingIdentity == fresh.reportingIdentity, unchanged, change)
+      let other = try await fresh.item(id: "43", timeout: nil)
+      XCTAssertEqual(other?.resumePositionSeconds, unchanged ? 61 : 91, change)
+      gate.signal()
+      await reporter.waitForQueued()
+      XCTAssertEqual(mpEventNames, unchanged ? ["Start", "Stop"] : ["Start"], change)
+      XCTAssertEqual(mpWrites.count, unchanged ? 3 : 1)
+      XCTAssertEqual(bindingRequests.count, change == "noPrior" ? 2 : (unchanged ? 4 : 3))
+    }
+  }
+
+  func testMPHomeBindingLossStopsWritesBeforeSlowServerFinishes() async throws {
+    let (coordinator, api, _) = mpPlayback(servers: [Self.mpLibrary, #"{"name":"slow","type":"plex","enabled":true}"#])
+    coordinator.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
+    let rowGate = DispatchSemaphore(value: 0)
+    let startGate = DispatchSemaphore(value: 0)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest()
+      $0.browse["mp|playing"] = Self.mpInvalidResponse
+      $0.browseStatus["mp|playing"] = 403
+      $0.browse["slow|playing"] = "[]"
+      $0.browseGates["slow|playing"] = rowGate
+      $0.progressGates["Start"] = startGate
+    }
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
+    let session = try XCTUnwrap(coordinator.session)
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(123, isPlaying: true))
+    try await waitUntil { self.mpEventNames == ["Start"] }
+    let reporter = coordinator.reporterForTesting
+    XCTAssertTrue(reporter.hasPendingProgress)
+    let home = HomeViewModel(apiService: api)
+    let row = Task { await home.refreshContinueWatching() }
+    try await waitUntil { !reporter.hasPendingProgress }
+    coordinator.endCurrentSession()
+    startGate.signal()
+    await reporter.waitForQueued()
+    XCTAssertEqual(mpEventNames, ["Start"])
+    rowGate.signal()
+    await row.value
+    XCTAssertEqual(home.continueWatchingFailures["mp"], .bindingInvalid)
+  }
+
+  func testMPHomeOlderResponseCannotOverrideNewerBindingEvidence() async throws {
+    for invalid in [true, false] {
+      PlaybackURLProtocol.stub.reset()
+      configureBinding("[\(Self.mpBound())]")
+      let (coordinator, api, _) = mpPlayback(servers: [Self.mpLibrary, Self.embyServer(name: "emby", host: Self.lan)])
+      coordinator.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
+      let gate = DispatchSemaphore(value: 0)
+      PlaybackURLProtocol.stub.configure {
+        $0.browse["mp|stream-info|42|v42"] = Self.manifest()
+        $0.browse["mp|playing"] = invalid ? "[]" : Self.mpInvalidResponse
+        $0.browseStatus["mp|playing"] = invalid ? 200 : 403
+        $0.browseGates["mp|playing"] = gate
+        $0.browse["emby|playing"] = "[]"
+      }
+      await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
+      let session = try XCTUnwrap(coordinator.session)
+      let home = HomeViewModel(apiService: api)
+      let row = Task { await home.refreshContinueWatching() }
+      try await waitUntil {
+        PlaybackURLProtocol.stub.requests().contains {
+          $0.url.lastPathComponent == "playing" && self.mpQuery($0)["server"] == "mp"
+        }
+      }
+      if invalid {
+        PlaybackURLProtocol.stub.configure {
+          $0.bindings = #"[{"server":"mp","server_type":"jellyfin","status":"invalid","remote_username":"A"}]"#
+        }
+      }
+      _ = try await currentEmbyConnection(coordinator)
+      gate.signal()
+      await row.value
+      // 在另一次严格绑定读取之前检查迟到响应的影响。旧流即便停写也不能单独证明新绑定的状态。
+      let pool = coordinator.serverPoolForTesting
+      let server = try XCTUnwrap(pool.currentServer(named: "mp"))
+      XCTAssertEqual(pool.scope.binding(for: server).loss, invalid ? .invalid : nil)
+      XCTAssertEqual(mpReads.count, 1)
+      session.itemDidLoadForTesting()
+      session.handleCurrent(.positionConfirmed(123, isPlaying: true))
+      coordinator.endCurrentSession()
+      await coordinator.reporterForTesting.waitForQueued()
+      XCTAssertEqual(mpEventNames, invalid ? [] : ["Start", "Stop"])
+      XCTAssertEqual(bindingRequests.count, invalid ? 2 : 3)
+    }
+  }
+
+  func testMPProgressRechecksQueuedTargetAndConfirmedBackendBeforeWriting() async throws {
+    for change in ["server", "version", "binding", "logout"] {
+      PlaybackURLProtocol.stub.reset()
+      let (coordinator, api, session) = try await mpProgressSession()
+      let pool = coordinator.serverPoolForTesting
+      let reporter = coordinator.reporterForTesting
+      session.itemDidLoadForTesting()
+      session.handleCurrent(.positionConfirmed(7000, isPlaying: true))
+      coordinator.endCurrentSession()
+      XCTAssertTrue(reporter.hasPendingProgress)
+      switch change {
+      case "server": _ = pool.catalog(in: [])
+      case "version": api.settingsForTesting = nil
+      case "binding": coordinator.updateBindingInvalid(true, for: try XCTUnwrap(pool.currentServer(named: "mp")))
+      default: replacePlaybackAccount(on: api, switchingUser: true)
+      }
+      XCTAssertFalse(reporter.hasPendingProgress)
+      await reporter.waitForQueued()
+      XCTAssertTrue(mpWrites.isEmpty, change)
+    }
+  }
+}
+
+extension PlaybackCoordinatorTests {
+  func testForceMPVideoRoute() async throws {
+    let key = PlaybackPreferences.moviePilotOnlyKey
+    let saved = UserDefaults.standard.object(forKey: key)
+    defer {
+      if let saved { UserDefaults.standard.set(saved, forKey: key) } else { UserDefaults.standard.removeObject(forKey: key) }
+    }
+    PlaybackPreferences.setMoviePilotOnly(true)
+    backendVersion = "v3.3.7"
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "mp", host: Self.lan))]"
+      $0.browse["mp|detail|42"] = Self.mpMovie
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest(routes: """
+        {"kind":"server_lan","url":"http://lan.playback-tests.local/Videos/42/stream?MediaSourceId=v42","priority":20,"headers":{"X-Emby-Token":"test"},"requires_same_origin_auth":false},
+        {"kind":"mp_proxy","url":"http://internal/api/v1/mediaserver/stream?itemid=42&server=mp&media_source_id=v42&play_session_id=p42","priority":100,"requires_same_origin_auth":true}
+        """).replacingOccurrences(of: "jellyfin", with: "emby")
+    }
+    let coordinator = makeCoordinator(makeService())
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(mpManifests.count, 1)
+    XCTAssertEqual(session.streamURL?.host, "mp.playback-tests.local")
+    XCTAssertTrue(session.playback.stream.fallbacks.isEmpty)
+    coordinator.endCurrentSession()
+
+    let connection = try await mpConnection(coordinator)
+    let versions = try await mpVersions(#"{"id":"A"},{"id":"B"}"#, on: connection, id: "43")
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|stream-info|43|B"] = Self.manifest("43", source: "B", routes: """
+        {"kind":"server_lan","url":"http://lan.playback-tests.local/Videos/43/stream?MediaSourceId=B"},
+        {"kind":"mp_proxy","url":"http://internal/api/v1/mediaserver/stream?itemid=43&server=mp&media_source_id=B&play_session_id=p43","requires_same_origin_auth":true}
+        """).replacingOccurrences(of: "jellyfin", with: "emby")
+    }
+    do {
+      _ = try await versions.select(.manual("B")).prepareStream()
+      XCTFail("不能用直连绕过中转设置，也不能让代理替换用户手选的版本")
+    } catch PlaybackError.server(let message) {
+      XCTAssertTrue(message.contains("只使用 MoviePilot 播放"))
+    }
+    XCTAssertEqual(mpReads.filter { mpQuery($0)["itemid"] == "43" }.count, 1)
+  }
+
+  private func playAfterOtherServerBindingRead(_ changed: String, fromExistingCard: Bool = false) async throws -> PlaybackCoordinator {
+    configureBinding(Self.validBinding, version: "v3.3.7")
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan)),\(Self.embyServer(name: "second", host: "wan.playback-tests.local"))]"
+    }
+    let coordinator = makeCoordinator(makeService())
+    let first = try await currentEmbyConnection(coordinator)
+    XCTAssertEqual((first as? EmbyServerConnection)?.userID, "u-guest")
+    let server = try XCTUnwrap(coordinator.serverPoolForTesting.currentServer(named: "emby"))
+    PlaybackURLProtocol.stub.configure { $0.bindings = changed }
+    _ = try await mpConnection(coordinator, server: "second")
+    XCTAssertEqual(bindingRequests.count, 2)
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "m1", destination: fromExistingCard ? server.destination : nil))
+    return coordinator
+  }
+
+  func testRebindFromOtherEmby() async throws {
+    let coordinator = try await playAfterOtherServerBindingRead(Self.validBinding.replacingOccurrences(of: "guest", with: "admin"))
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.userID, "u-admin")
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(2700, isPlaying: true))
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+    let writes = PlaybackURLProtocol.stub.requests().filter { $0.method == "POST" && $0.url.path.hasSuffix("/UserData") }
+    XCTAssertEqual(writes.map { $0.url.path }, ["/Users/u-admin/Items/m1/UserData"])
+  }
+
+  func testInvalidFromOtherEmby() async throws {
+    let coordinator = try await playAfterOtherServerBindingRead(Self.invalidBinding, fromExistingCard: true)
+    let alert = try XCTUnwrap(coordinator.bindingConfirmation)
+    XCTAssertNil(coordinator.session?.userID)
+    coordinator.respondToBindingWarning(alert.id, continuePlaying: true)
+    XCTAssertEqual(coordinator.session?.userID, "u-guest")
+    XCTAssertEqual(coordinator.session?.startSeconds, 2400)
+    coordinator.endCurrentSession()
+  }
+}
+
+extension PlaybackCoordinatorTests {
+  func testNewSessionAfterConfirmedBrowseRebind() async throws {
+    let (coordinator, _) = mpStreaming()
+    let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
+    let connection = try await mpConnection(coordinator)
+    PlaybackURLProtocol.stub.configure {
+      $0.browseStatus["mp|detail|42"] = 403
+      $0.browse["mp|detail|42"] = Self.mpInvalidResponse
+    }
+    do {
+      _ = try await connection.item(id: "42", timeout: nil)
+      XCTFail("应收到绑定失效 403")
+    } catch APIError.confirmedForbidden(403, _) {}
+    PlaybackURLProtocol.stub.configure {
+      $0.browseStatus["mp|detail|42"] = 200
+      $0.browse["mp|detail|42"] = Self.mpMovie
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest()
+    }
+    await run(coordinator, target)
+    let fresh = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(mpReads.filter { $0.url.lastPathComponent == "detail" }.count, 2)
+    XCTAssertEqual(mpManifests.count, 1)
+    XCTAssertEqual(bindingRequests.count, 1)
+    fresh.itemDidLoadForTesting()
+    fresh.handleCurrent(.positionConfirmed(90, isPlaying: true))
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertEqual(mpEventNames, ["Start", "Stop"])
+  }
+
+  func testProxyLosesCookieOnCredentialRejection() async throws {
+    let (coordinator, api) = mpStreaming()
+    PlaybackURLProtocol.stub.configure { $0.browse["mp|stream-info|42|v42"] = Self.manifest() }
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
+    let session = try XCTUnwrap(coordinator.session)
+    defer { coordinator.endCurrentSession() }
+    let engine = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: engine.signals, openStream: engine.openStream)
+    session.usePlayerForTesting(player)
+    var installed: [[String: String]] = []
+    player.installHeadersForTesting = { headers in
+      installed.append(headers)
+      return .appliedToLiveRequests
+    }
+    let url = try XCTUnwrap(session.streamURL)
+    func issue(_ suffix: String) throws {
+      let cookie = "MyMP=header.eyJwdXJwb3NlIjoicmVzb3VyY2UifQ.\(suffix)"
+      let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+        headerFields: ["Set-Cookie": cookie + "; Path=/api/v1; HttpOnly"]))
+      api.requestCookieVault.update(from: response, for: url)
+    }
+    try issue("original")
+    session.start()
+    try await engine.waitUntilEngineTakesOver(player)
+    try issue("renewed")
+    try await waitUntil { installed.count == 1 }
+    XCTAssertNotNil(installed.first?["Cookie"])
+    var rejected = api.session
+    rejected.ownership.pending = true
+    rejected.ownership.credentialRejected = true
+    rejected.backendVersion = rejected.backendVersion.pending
+    api.markCredentialRejected(rejected)
+    XCTAssertTrue(api.requestCookieVault.isRevoked)
+    XCTAssertNil(api.requestCookieVault.request(for: url).header)
+    try await waitUntil { installed.last?["Cookie"] == nil }
+    XCTAssertNil(installed.last?["Cookie"])
+  }
+
+  func testMultipartCardAndPlay() async throws {
+    let (coordinator, _, streams) = mpPlayback()
+    let first = Self.mpEpisode.replacingOccurrences(of: #""resume_position_ms":60000"#, with: #""played":true"#)
+    let queued = try mpSeriesFixture(
+      detail: #""part_count":2,"parts":[{"index":1,"item_id":"e1","media_source_id":"source1"},{"index":2,"item_id":"cd2","media_source_id":"source2"}]"#,
+      episode: first)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|cd2"] = """
+        {"item_id":"cd2","item_type":"Episode","title":"第一集下","series_id":"s1","season_number":1,"episode_number":1,
+         "duration_ms":3600000,"resume_position_ms":120000,"media_sources":[{"id":"source2","duration_ms":3600000}]}
+        """
+    }
+    let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "s1")
+    let header = await coordinator.seriesProgress(for: target, context: queued.context)
+    XCTAssertEqual(header?.upNext?.episode.id, "e1")
+    XCTAssertEqual(header?.upNext?.resumes, true)
+    let row = await coordinator.episodePlaybackLookup(for: [queued.episode], context: queued.context)
+    XCTAssertNotNil(row)
+    XCTAssertEqual(row?.serverRuntimeSeconds, [7200])
+    XCTAssertEqual(row?.watchProgress, [3720.0 / 7200.0])
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    XCTAssertEqual(coordinator.session?.playback.stream.item.id, "cd2")
+    XCTAssertEqual(coordinator.session?.startSeconds, 120)
+    XCTAssertEqual(streams.selected, ["mp|cd2|source2"])
+    coordinator.endCurrentSession()
+  }
+}
+
+extension PlaybackCoordinatorTests {
+  func testDirectBindingVersionVariants() async throws {
+    for v: String? in ["v3.3.0-1", "v3.2.16", nil, "custom"] {
+      PlaybackURLProtocol.stub.reset()
+      configureBinding(Self.invalidBinding)
+      backendVersion = v
+      let coordinator = makeCoordinator(makeService())
+      let connection = try await currentEmbyConnection(coordinator)
+      let supports = v == "v3.3.0-1"
+      XCTAssertEqual(bindingRequests.count, supports ? 1 : 0)
+      XCTAssertEqual(coordinator.serverPoolForTesting.takeBindingWarning(for: connection) != nil, supports)
+      coordinator.tearDown()
+    }
   }
 }

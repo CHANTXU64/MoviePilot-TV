@@ -117,7 +117,7 @@ nonisolated struct PlaybackTrackIndexMap: Equatable, Sendable {
 
   init() {}
 
-  /// 外挂轨号由本次载荷的数组下标决定。上报和重试只认唯一、非负的服务器流序号。
+  /// 选轨策略使用菜单编号。上报和重试只认唯一、非负的服务器流序号。
   @MainActor
   static func externalSubtitleIDs(_ external: [ExternalSubtitle], source: ServerMediaSource?) -> [Int: Int] {
     var ids: [Int: Int] = [:]
@@ -126,7 +126,7 @@ nonisolated struct PlaybackTrackIndexMap: Equatable, Sendable {
         external.filter({ $0.serverStreamIndex == index }).count == 1,
         (source?.streams.filter({ $0.index == index }).count ?? 0) <= 1
       else { continue }
-      ids[index] = PlayerTrack.externalSubtitleID(at: offset)
+      ids[index] = track.menuID(at: offset)
     }
     return ids
   }

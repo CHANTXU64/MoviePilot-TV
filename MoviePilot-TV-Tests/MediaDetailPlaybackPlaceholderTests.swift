@@ -119,7 +119,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
       detail: MediaInfo(title: "纪录片", type: "纪录片"),
       apiService: service,
       libraryItemHint: MediaServerItemRef(itemID: "d1", server: "Emby"))
-    XCTAssertTrue(viewModel.showsPlayButtonPlaceholder)
+    XCTAssertFalse(viewModel.showsPlayButtonPlaceholder)
 
     viewModel.applyFullDetail(MediaInfo(tmdb_id: 1, source: "themoviedb", title: "纪录片", type: "纪录片"))
 
@@ -345,7 +345,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     let item = try decodeItem(
       #"{"item_id":"e1","title":"Emby 电影","type":"电影","link":"http://emby.local/web/index.html#!/item?id=e1&serverId=srv","server_id":"srv","server_type":"emby"}"#)
     let snapshot = try XCTUnwrap(
-      HomeViewModel.libraryJumpSnapshot(
+      HomeViewModel(apiService: makeService()).libraryJumpSnapshot(
         for: item, server: "Emby", confirmedByNavigation: true))
 
     XCTAssertEqual(snapshot.itemID, "e1")
@@ -366,7 +366,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
       "Plex 的 raw_id 不能进入播放线索")
 
     let snapshot = try XCTUnwrap(
-      HomeViewModel.libraryJumpSnapshot(
+      HomeViewModel(apiService: makeService()).libraryJumpSnapshot(
         for: item, server: "Plex", confirmedByNavigation: false))
     XCTAssertEqual(snapshot.itemID, "raw-123")
     XCTAssertEqual(snapshot.serverType, .plex)
@@ -390,7 +390,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     let item = try decodeItem(
       #"{"id":"raw-123","title":"Plex 电影","type":"电影","link":"https://plex.local/web/index.html","server_type":"plex"}"#)
     let snapshot = try XCTUnwrap(
-      HomeViewModel.libraryJumpSnapshot(
+      HomeViewModel(apiService: makeService()).libraryJumpSnapshot(
         for: item, server: "Plex", confirmedByNavigation: false))
     XCTAssertNil(snapshot.appLink, "裸 plex:// 只打开 App 首页，不能当成条目深链")
   }

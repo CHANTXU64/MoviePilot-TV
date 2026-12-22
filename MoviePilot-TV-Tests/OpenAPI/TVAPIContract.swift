@@ -42,6 +42,7 @@ enum TVAPIResponseKind: Equatable {
   case moviePilotEnvelope
   case raw
   case sse
+  case binary
   case image
   case opaqueJSON
 }
@@ -374,6 +375,7 @@ enum TVAPIContractCatalog {
     items.append(contentsOf: systemOperations)
     items.append(contentsOf: dashboardOperations)
     items.append(contentsOf: mediaOperations)
+    items.append(contentsOf: playbackOperations(backendVersion: backendVersion))
     items.append(contentsOf: mediaMappingOperations(backendVersion: backendVersion))
     items.append(contentsOf: discoverOperations(backendVersion: backendVersion))
     items.append(contentsOf: personOperations)
@@ -633,6 +635,97 @@ enum TVAPIContractCatalog {
         coverage: read
       ),
     ]
+  }
+
+  private static func playbackOperations(backendVersion: String?) -> [TVAPIOperation] {
+    let version = BackendVersion(backendVersion)
+    var operations: [TVAPIOperation] = []
+    if version.confirmedSupports(EmbyAccountBinding.minimumVersion) {
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/account-bindings",
+        requiredResponse: [
+          TVAPIFields.field("server", .string, required: true),
+          TVAPIFields.field("server_type", .string, required: true),
+          TVAPIFields.field("status", .string, required: true),
+        ],
+        dependedResponse: [
+          TVAPIFields.field("remote_username", .string),
+          TVAPIFields.field("updated_at", .integer),
+        ],
+        coverage: [.urlProtocol, .unitDecoding]))
+    }
+    if version.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
+      let target = [TVAPIParam.query("itemid", alwaysSent: true), TVAPIParam.query("server", alwaysSent: true)]
+      let required = [TVAPIFields.field("title", .string, required: true)]
+      let browse = [
+        TVAPIFields.field("item_id", .string), TVAPIFields.field("item_type", .string),
+        TVAPIFields.field("server", .string), TVAPIFields.field("server_type", .string),
+        TVAPIFields.field("season_id", .string), TVAPIFields.field("series_id", .string),
+        TVAPIFields.field("season_number", .integer), TVAPIFields.field("episode_number", .integer),
+        TVAPIFields.field("premiere_date", .string), TVAPIFields.field("series_name", .string),
+        TVAPIFields.field("overview", .string), TVAPIFields.field("rating", .number),
+        TVAPIFields.field("duration_ms", .integer), TVAPIFields.field("resume_position_ms", .integer),
+        TVAPIFields.field("played", .boolean),
+      ]
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/detail", query: target, requiredResponse: required,
+        dependedResponse: browse + [
+          TVAPIFields.field("tmdb_id", .string), TVAPIFields.field("tvdb_id", .string),
+          TVAPIFields.field("imdb_id", .string), TVAPIFields.field("douban_id", .string),
+          TVAPIFields.field("official_rating", .string), TVAPIFields.field("can_play", .boolean),
+          TVAPIFields.field("part_count", .integer), TVAPIFields.field("parts", .array, itemType: .object),
+          TVAPIFields.field("media_sources", .array, itemType: .object), TVAPIFields.field("chapters", .array, itemType: .object),
+        ], coverage: [.urlProtocol, .unitDecoding]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/stream-info", query: target + [TVAPIParam.query("media_source_id")],
+        requiredResponse: [TVAPIFields.field("item_id", .string, required: true),
+          TVAPIFields.field("content_url", .string, required: true)],
+        dependedResponse: [
+          TVAPIFields.field("server", .string), TVAPIFields.field("server_type", .string),
+          TVAPIFields.field("media_source_id", .string), TVAPIFields.field("media_type", .string),
+          TVAPIFields.field("play_session_id", .string), TVAPIFields.field("progress_sync_mode", .string),
+          TVAPIFields.field("playback_routes", .array, itemType: .object),
+          TVAPIFields.field("subtitles", .array, itemType: .object), TVAPIFields.field("chapters", .array, itemType: .object),
+        ], coverage: [.urlProtocol, .unitDecoding]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/stream", query: target + [TVAPIParam.query("media_source_id"), TVAPIParam.query("play_session_id")],
+        response: .binary, coverage: [.unitDecoding]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/stream-subtitle", query: target + [TVAPIParam.query("subtitle_id", alwaysSent: true)],
+        response: .binary, coverage: [.urlProtocol]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/chapter-image", query: target + [TVAPIParam.query("index", alwaysSent: true, type: .integer)],
+        response: .image, coverage: [.unitDecoding]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/seasons", query: target, requiredResponse: required,
+        dependedResponse: browse, coverage: [.urlProtocol, .unitDecoding]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/season-episodes", query: target + [
+          TVAPIParam.query("season_id"), TVAPIParam.query("season", type: .integer),
+        ], requiredResponse: required, dependedResponse: browse, coverage: [.urlProtocol, .unitDecoding]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/clients",
+        dependedResponse: [TVAPIFields.field("name", .string), TVAPIFields.field("type", .string)],
+        coverage: [.urlProtocol, .unitDecoding]))
+      let file = [TVAPIFields.field("server", .string, required: true), TVAPIFields.field("item_id", .string, required: true)]
+      operations.append(TVAPIOperationBuilder.mutation(
+        "POST", "/mediaserver/progress", body: file + [
+          TVAPIFields.field("media_source_id", .string), TVAPIFields.field("play_session_id", .string, alwaysSent: true),
+          TVAPIFields.field("client_id", .string, alwaysSent: true), TVAPIFields.field("device_name", .string, alwaysSent: true),
+          TVAPIFields.field("app_version", .string, alwaysSent: true), TVAPIFields.field("play_method", .string, alwaysSent: true),
+          TVAPIFields.field("event_name", .string, alwaysSent: true), TVAPIFields.field("state", .string, alwaysSent: true),
+          TVAPIFields.field("seq", .integer, alwaysSent: true), TVAPIFields.field("position_ms", .integer, alwaysSent: true),
+          TVAPIFields.field("duration_ms", .integer), TVAPIFields.field("is_paused", .boolean, alwaysSent: true),
+          TVAPIFields.field("audio_stream_index", .integer), TVAPIFields.field("subtitle_stream_index", .integer),
+        ], dependedResponse: [
+          TVAPIFields.field("reported", .boolean), TVAPIFields.field("needs_account_bind", .boolean),
+          TVAPIFields.field("play_session_id", .string),
+        ], coverage: [.urlProtocol, .unitDecoding]))
+      operations.append(TVAPIOperationBuilder.mutation(
+        "POST", "/mediaserver/played", body: file + [TVAPIFields.field("played", .boolean, required: true)],
+        coverage: [.urlProtocol, .unitDecoding]))
+    }
+    return operations
   }
 
   private static func mediaMappingOperations(backendVersion: String?) -> [TVAPIOperation] {

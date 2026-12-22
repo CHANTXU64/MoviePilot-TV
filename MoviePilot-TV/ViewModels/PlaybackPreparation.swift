@@ -28,7 +28,9 @@ enum PlaybackPreparation {
   ) async throws -> (playback: PlaybackPlan, prewarm: PlaybackPrewarmState?) {
     let scope = read.scope
     // 服务器文件入口没有第二个候选。读回另一个 ID 时不能替用户播放那一份。
-    if let file = target.serverFile, file.server != connection.serverName || file.itemID != requested.id {
+    if let file = target.serverFile,
+      file.server != connection.serverName || server.playbackItemID(file.itemID) != requested.id
+    {
       throw PlaybackError.notFound
     }
     // 首页续播保留原 ID。电影与单集互变时按现读类型冷查，变成整剧会另选文件，必须停止。
@@ -37,8 +39,10 @@ enum PlaybackPreparation {
     }
     let type = requested.kind == .movie ? "电影" : "电视剧"
     let known = media?.type == type ? MediaIdentifier.validNumericIdentifier(media?.tmdb_id) : nil
-    let seriesID = requested.kind == .series ? requested.externalIDs["tmdb"].flatMap(Int.init) : nil
-    let knownWork = known ?? MediaIdentifier.validNumericIdentifier(seriesID)
+    // 只预热文件时，电影编号来自已核对的文件详情，独立于后续的展示查询。单集编号不代表所属剧。
+    let fileMovie = requested.kind == .movie && target.prewarmsItemOnly(on: connection)
+    let workID = requested.kind == .series || fileMovie ? requested.externalIDs["tmdb"].flatMap(Int.init) : nil
+    let knownWork = known ?? MediaIdentifier.validNumericIdentifier(workID)
     let item = try await scope.run {
       try await playableItem(requested, on: connection, read: read, workTMDBID: knownWork)
     }
@@ -70,8 +74,13 @@ enum PlaybackPreparation {
     let file = ServerFileRef(server: connection.serverName, itemID: item.id)
     let isEpisodeEntry = item.kind == .episode && target.isServerEpisode && target.serverFile == file
 
+    // 只预热文件时，单集在起播后补队列，电影仍用剩余时间查作品资料。
+    let itemOnly = target.prewarmsItemOnly(on: connection)
+    let state = prewarm.state.map { itemOnly && prewarm.serverIdentity == server.identity ? $0 : .cold }
+    if itemOnly, item.kind == .episode { return Details(prewarm: state) }
+
     // 每轮目录和连接重试都重新核对。换身份后不再等旧请求，用剩余时间查新条目。
-    if prewarm.serverIdentity == server.identity {
+    if !itemOnly, prewarm.serverIdentity == server.identity {
       let value = await prewarm.value()
       guard scope.canContinue else { return Details() }
       switch value {
@@ -100,7 +109,7 @@ enum PlaybackPreparation {
     let resolved = await PlaybackMetadataLookup.metadata(
       for: item, media: media, on: connection, scope: scope,
       deadline: prewarm.deadline, includingQueue: isEpisodeEntry)
-    return Details(resolution: resolved, prewarm: prewarm.state == nil ? nil : .cold)
+    return Details(resolution: resolved, prewarm: state)
   }
 
   /// 沿用已核对的文件和剧集上下文，替代版本仍由连接按自动选版顺序选择。
@@ -176,7 +185,8 @@ enum PlaybackPreparation {
     case .series:
       // 接着服务器上的观看记录播（见 `PlaybackEpisodeProgress.upNext`）；没看过或已看完时从第一集。
       let episodes = try await read.includingParts(
-        connection.episodes(seriesID: requested.id), on: connection, workTMDBID: workTMDBID)
+        connection.episodes(seriesID: requested.id), on: connection, workTMDBID: workTMDBID,
+        checkingContinuation: true)
       guard let first = PlaybackEpisodeProgress.upNext(in: episodes)?.episode ?? PlaybackEpisodeOrder.firstEpisode(in: episodes)
       else { throw PlaybackError.noEpisodes }
       return first
@@ -308,7 +318,7 @@ enum PlaybackSwitch {
     /// 回切恢复原文件的画面，离开花絮时另用正片位置。
     let position: Double
     let mainPosition: Double
-    let duration: Double?
+    let measurement: PlaybackPart.Measurement?
   }
 
   enum Recovery {

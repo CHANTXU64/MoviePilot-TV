@@ -225,6 +225,7 @@ final class SessionScope {
   /// 站点来源、协议形状和各项能力分别决定缓存范围。只清受影响的结果，保留仍可复用的读取。
   func backendChanged(from old: BackendVersion, to new: BackendVersion, siteSourceChanged: Bool) {
     if siteSourceChanged { searchableSites.invalidateAll() }
+    playbackCoordinator.backendChanged(from: old, to: new)
     if type(of: old.endpoints) != type(of: new.endpoints) {
       mediaDetailCache.invalidateAll()
       mediaSeasonsCache.invalidateAll()
@@ -235,7 +236,7 @@ final class SessionScope {
       tmdbArtworkCache.invalidateAll()
     }
     // 季集列表从支持应用内播放的版本起才返回单集 ID。
-    let episodeIDs = InAppPlaybackAvailability.minimumBackendVersion
+    let episodeIDs = InAppPlaybackAvailability.directMinimumVersion
     if old.supportsReading(episodeIDs) != new.supportsReading(episodeIDs) {
       tmdbEpisodesCache.invalidateAll()
     }

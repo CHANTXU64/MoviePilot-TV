@@ -1,0 +1,235 @@
+import Foundation
+
+extension MoviePilotServerConnection {
+  struct StaleSource: Error {
+    var message = "无法确认所选版本"
+  }
+
+  /// 将一次取流响应核对到选定的实际文件。这里决定哪些地址和附件可以交给播放器。
+  @MainActor struct Stream {
+    let info: MoviePilotStreamInfo
+    let version: PlaybackVersion
+    let client: MoviePilotMediaClient
+    let base: String
+    private var target: PlaybackServer { client.server }
+    private var type: String { target.type.lowercased() }
+
+    private func routeURL(_ raw: String) -> URL? {
+      guard let url = MediaServerBaseURL.httpURL(raw), url.user == nil, url.password == nil, url.fragment == nil
+      else { return nil }
+      return url
+    }
+
+    /// 条目、服务器和所有业务参数均须吻合。只采纳经过核对的参数，不沿用响应中的主机、前缀或凭据。
+    private func resource(
+      _ address: String, base: String, path: String, extra: [String: String] = [:]
+    ) -> URL? {
+      guard let url = routeURL(address),
+        var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+        parts.percentEncodedPath.hasSuffix("/api/v1/mediaserver/" + path)
+      else { return nil }
+      let expected = extra.merging(["itemid": info.item_id, "server": target.name]) { _, value in value }
+      // Starlette 的 include_query_params 采用表单编码。先还原空格，保留 %2B 表示的加号。
+      parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%20")
+      guard let query = parts.queryItems, query.count == expected.count,
+        Set(query.map(\.name)).count == expected.count, query.allSatisfy({ expected[$0.name] == $0.value && $0.value != nil }),
+        let endpoint = try? relativeBackendEndpoint(path: "/mediaserver/" + path, params: expected),
+        let root = URL(string: base), let result = MediaServerBaseURL.resolve("/api/v1" + endpoint, under: root),
+        isMoviePilotAPIURL(result, baseURL: base)
+      else { return nil }
+      return result
+    }
+
+    /// 只有上游实际取流地址可以独立指认文件。缺少文件编号的地址不提供身份依据。
+    private enum SourceMatch { case matches, conflicts, unknown }
+
+    private func sourceMatch(_ url: URL) -> SourceMatch {
+      guard let source = version.uniqueSourceID else { return .unknown }
+      let path = url.pathComponents
+      switch type {
+      case "emby", "jellyfin":
+        guard path.count >= 3, path.suffix(3).first?.lowercased() == "videos",
+          path.last?.lowercased() == "stream" else { return .unknown }
+        guard path.dropLast().last == info.item_id else { return .conflicts }
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let ids = items.filter { $0.name.lowercased() == "mediasourceid" }
+        guard !ids.isEmpty else { return .unknown }
+        return ids.count == 1 && ids.first?.value == source ? .matches : .conflicts
+      case "plex":
+        guard let i = path.lastIndex(of: "parts"), i > 0, path[i - 1] == "library",
+          path.indices.contains(i + 1) else { return .unknown }
+        return path[i + 1] == source ? .matches : .conflicts
+      default: return .unknown
+      }
+    }
+
+    private func routes() throws -> [PlaybackRoute] {
+      let multi = version.sources.count > 1
+      // 已知 HLS 不接收凭据。其他带凭据的路由由 ProtectedVideoReader 提供字节。
+      let hls = ["m3u8", "m3u", "hls"].contains(version.source.container?.lowercased() ?? "")
+      let raw = info.playback_routes ?? []
+      let candidates = raw.isEmpty
+        ? [MoviePilotStreamInfo.Route(kind: "mp_proxy", url: info.content_url, priority: 100, requires_same_origin_auth: true, headers: nil)]
+        : raw.compactMap(\.value)
+      var seen = Set<URL>()
+      return try candidates.sorted { ($0.priority ?? 100) < ($1.priority ?? 100) }.compactMap { route in
+        let url: URL
+        var headers: [String: String] = [:]
+        var credentials: PlaybackRoute.CredentialFactory?
+        switch route.kind {
+        case "mp_proxy":
+          // /stream 在上游 404/501 时也会退到条目本地文件，多版本不能借它证明目标。
+          guard !multi, !hls, route.requires_same_origin_auth == true else { return nil }
+          var params: [String: String] = [:]
+          params["media_source_id"] = version.uniqueSourceID
+          params["play_session_id"] = info.play_session_id?.nilIfBlank
+          guard let proxy = resource(route.url, base: base, path: "stream", extra: params) else { return nil }
+          url = proxy
+          credentials = { [scope = client.scope] in MoviePilotResourceCookieKeeper(scope: scope, url: proxy) }
+        case "strm_direct", "server_lan", "server_wan":
+          guard route.requires_same_origin_auth != true, let direct = routeURL(route.url) else { return nil }
+          url = direct
+          if route.kind == "strm_direct" {
+            guard !target.proxyOnly, !multi, route.headers?.isEmpty != false else { return nil }
+          } else {
+            let match = sourceMatch(url)
+            if multi {
+              guard match == .matches else { return nil }
+            } else if match == .conflicts {
+              // 文件被替换后 MP 仍可回显请求编号，并让代理退回新文件。旧详情里的唯一版本也须重新核对。
+              throw StaleSource()
+            }
+            guard !target.proxyOnly else { return nil }
+            // 只接受已知的服务器认证头及公开的客户端标识。
+            let allowed: Set<String> = [
+              "authorization", "x-emby-token", "x-emby-authorization", "x-mediabrowser-token",
+              "x-plex-token", "x-plex-client-identifier", "x-plex-product", "x-plex-version",
+              "x-plex-platform", "x-plex-device", "x-plex-device-name", "x-plex-session-identifier", "user-agent",
+            ]
+            for (key, value) in route.headers ?? [:] where allowed.contains(key.lowercased()) {
+              guard value.rangeOfCharacter(from: .controlCharacters) == nil,
+                !headers.keys.contains(where: { $0.lowercased() == key.lowercased() })
+              else { return nil }
+              headers[key] = value
+            }
+            if !headers.isEmpty && (hls || ["m3u", "m3u8"].contains(url.pathExtension.lowercased())) { return nil }
+          }
+        default: return nil
+        }
+        guard seen.insert(url).inserted else { return nil }
+        return PlaybackRoute(
+          payload: PlaybackPayload(media: .url(url), headers: headers),
+          makeCredentials: credentials)
+      }
+    }
+
+    private func sidecars() -> [ExternalSubtitle] {
+      let tracks = version.source.tracks
+      var seen = Set<String>()
+      return (info.subtitles ?? []).compactMap(\.value).compactMap { subtitle in
+        guard let id = subtitle.subtitle_id.nilIfBlank, !seen.contains(id),
+          let url = resource(subtitle.url, base: base, path: "stream-subtitle", extra: ["subtitle_id": id])
+        else { return nil }
+        let matches = tracks.filter { $0.subtitleID == id }
+        let track = matches.first
+        guard matches.count <= 1, track?.isExternal != false else { return nil }
+        if version.sources.count > 1, type == "plex" {
+          // Plex 的 ms:plex:<流号> 直接引用服务器流，流号不同于 streams[].index。
+          guard track != nil, id.hasPrefix("ms:plex:"),
+            version.sources.filter({ $0.tracks.contains { $0.subtitleID == id } }).count == 1 else { return nil }
+        } else if version.sources.count > 1 {
+          guard let index = track?.serverStreamIndex, id.hasPrefix("ms:\(version.source.id):\(index).") else { return nil }
+        } else if track == nil {
+          // 只保留本地同目录文件。媒体服务器代理的内嵌字幕即使有下载地址也不重复注册。
+          guard !id.hasPrefix("ms:"), !id.contains("/"), !id.contains("\\") else { return nil }
+        }
+        let ext = (id as NSString).pathExtension.lowercased()
+        let codec = track?.codec?.nilIfBlank
+        guard !["smi", "sub", "idx"].contains(ext),
+          !["smi", "sami", "sub", "dvd", "dvb", "xsub"].contains(TrackFeatures.codec(codec ?? "")) else { return nil }
+        let format = EmbySubtitleFormat.hint(codec: codec, deliveryURL: id)
+        let entry = ExternalSubtitle(
+          url: url, title: track?.title ?? subtitle.title, language: track?.language ?? subtitle.language,
+          isForced: track?.isForced == true, isDefault: track?.isDefault == true, headers: [:],
+          formatHint: format, serverStreamIndex: track?.serverStreamIndex, delivery: .download(id: id))
+        seen.insert(id)
+        return entry
+      }
+    }
+
+    private func illustratedChapters() -> [ServerChapter] {
+      let list = version.source.chapters
+      guard version.choice.index == 0 else { return list }
+      let images = Dictionary(grouping: (info.chapters ?? []).compactMap(\.value), by: \.start_ms)
+      let starts = Dictionary(grouping: list, by: \.startSeconds)
+      return list.map { chapter in
+        guard starts[chapter.startSeconds]?.count == 1,
+          let matches = images[(chapter.startSeconds * 1000).rounded()], matches.count == 1,
+          let address = matches.first?.image_url,
+          let index = URLComponents(string: address)?.queryItems?.first(where: { $0.name == "index" })?.value,
+          let number = Int(index), number >= 0,
+          let url = resource(address, base: base, path: "chapter-image", extra: ["index": index])
+        else { return chapter }
+        return ServerChapter(name: chapter.name, startSeconds: chapter.startSeconds, imageURL: url)
+      }
+    }
+
+    func prepare() async throws -> PreparedStream {
+      guard info.server == target.name, target.playbackItemID(info.item_id) == version.firstFileID,
+        info.server_type == nil || info.server_type?.lowercased() == type, info.media_type == nil || info.media_type == "video"
+      else { throw PlaybackError.notFound }
+      if let id = version.uniqueSourceID, id != info.media_source_id { throw StaleSource() }
+      if target.proxyOnly, version.sources.count > 1 {
+        throw PlaybackError.server("影片有多个版本，MoviePilot 中转无法确认所选版本。请尝试关闭「只使用 MoviePilot 播放」。")
+      }
+      var candidates = try routes()
+      guard !candidates.isEmpty else {
+        if version.sources.count > 1 {
+          if client.requiresPersonalBinding,
+            !(info.playback_routes ?? []).contains(where: { ["server_lan", "server_wan"].contains($0.value?.kind) }) {
+            throw StaleSource(message: "无法确认所选版本的播放地址。请尝试在 MoviePilot 网页绑定媒体服务器账号后重试。")
+          }
+          throw StaleSource()
+        }
+        if target.proxyOnly { throw PlaybackError.server("本次没有可用的 MoviePilot 中转地址") }
+        throw PlaybackError.server("本次媒体流不可用")
+      }
+      var result = version
+      let external = sidecars()
+      let ids = Set(external.compactMap(\.downloadID))
+      result.sources[version.choice.index].tracks.removeAll { $0.isExternal && !ids.contains($0.subtitleID ?? "") }
+      result.sources[version.choice.index].chapters = illustratedChapters()
+      for i in candidates.indices { candidates[i].payload.externalSubtitles = external }
+      // session 没有标明远端账号。只给确实可播的正片查询个人绑定，后续上报持有这一份绑定。
+      let personal = client.requiresPersonalBinding && info.progress_sync_mode == "session" && !result.isExtra
+      let bindingStatus: EmbyAccountBinding.Status?
+      if personal, client.scope.apiService?.backendVersion.confirmedSupports(InAppPlaybackAvailability.moviePilotMinimumVersion) == true {
+        bindingStatus = await client.scope.personalBindingStatus(for: target) ?? .unreadable
+        try client.check()
+      } else {
+        bindingStatus = nil
+      }
+      // userdata 用服务器密钥写入，目标可能是配置用户或管理员。只有会话模式可以开始上报。
+      let reporting: PlaybackReporting
+      let notice: String?
+      if !result.isExtra, info.progress_sync_mode == "session", !personal || bindingStatus == .bound {
+        reporting = .withProgress(ProgressReports(client: client, info: info, version: version))
+        notice = nil
+      } else {
+        reporting = .independent(sessionID: info.play_session_id?.nilIfBlank, capabilities: [])
+        if result.isExtra || (personal && bindingStatus == nil) {
+          notice = nil
+        } else if personal && bindingStatus != .unbound && bindingStatus != .invalid {
+          notice = type == "plex" ? "无法确认 Plex 账号绑定，本次不保存观看进度" : "无法确认媒体服务器账号绑定，本次不保存观看进度"
+        } else if info.progress_sync_mode == "userdata" || personal {
+          notice = "本次不保存观看进度，请绑定媒体服务器账号"
+        } else {
+          notice = "本次不保存观看进度"
+        }
+      }
+      return PreparedStream(
+        version: result, reporting: reporting, primary: candidates[0], fallbacks: Array(candidates.dropFirst()),
+        progressNotice: notice)
+    }
+  }
+}

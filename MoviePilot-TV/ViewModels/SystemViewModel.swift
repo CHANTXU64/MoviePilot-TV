@@ -190,7 +190,7 @@ class SystemViewModel: ObservableObject {
     }
   }
 
-  /// 应用内播放开关，默认开；后端低于 v3.2.6 时设置页不让打开，入口也不显示（见 `InAppPlaybackAvailability`）。
+  /// 应用内播放开关，默认开；当前账号的后端版本不满足要求时设置页不让打开，入口也不显示（见 `InAppPlaybackAvailability`）。
   @Published var inAppPlaybackEnabled: Bool = true {
     didSet { PlaybackPreferences.setInAppPlaybackEnabled(inAppPlaybackEnabled) }
   }
@@ -203,6 +203,14 @@ class SystemViewModel: ObservableObject {
   /// 要转码的蓝光音轨（TrueHD、DTS-HD 等）用无损多声道输出，默认关（见 `PlaybackPreferences.losslessSurroundAudio`）。
   @Published var losslessSurroundAudio: Bool = PlaybackPreferences.losslessSurroundAudio {
     didSet { PlaybackPreferences.setLosslessSurroundAudio(losslessSurroundAudio) }
+  }
+
+  /// 不直连媒体服务器，全部经 MoviePilot 中转播放（见 `PlaybackPreferences.moviePilotOnly`）。
+  @Published var moviePilotOnly: Bool = PlaybackPreferences.moviePilotOnly {
+    didSet {
+      guard moviePilotOnly != oldValue else { return }
+      PlaybackPreferences.setMoviePilotOnly(moviePilotOnly)
+    }
   }
 
   @Published private(set) var trackSettings = TrackSettings()
@@ -241,9 +249,16 @@ class SystemViewModel: ObservableObject {
     trackSettings = TrackMemoryStore(accountData: apiService.accountData).settings
   }
 
-  /// 后端版本是否支持应用内播放。
+  /// 当前账号和后端版本是否支持应用内播放。
   var backendSupportsInAppPlayback: Bool {
-    InAppPlaybackAvailability.supports(backendVersion: apiService.backendVersion)
+    apiService.playbackAvailability.isSupported
+  }
+
+  var inAppPlaybackDescription: String {
+    let entry = apiService.accessPolicy.canViewDetails ? "首页和详情页" : "首页"
+    let description = "开启后，可以在\(entry)播放媒体库里的电影和剧集。"
+    guard apiService.backendVersion.confirmedSupports(EmbyAccountBinding.minimumVersion) else { return description }
+    return description + "请在 MoviePilot 网页的“个人信息”里绑定媒体服务器账号，以便保存观看进度。"
   }
 
   /// 「播放」设置页的行。
@@ -257,23 +272,31 @@ class SystemViewModel: ObservableObject {
     case losslessSurroundAudio
     case audioLanguage, subtitleLanguage, subtitleMode, defaultTextStyle, clearTrackMemory,
       clearVersionMemory
+    /// 强制经 MoviePilot 中转。只在后端支持经 MoviePilot 播放时列出，所有账号都能看到。
+    case moviePilotOnly
   }
 
   var playbackSettingRows: [PlaybackSettingRow] {
     Self.playbackSettingRows(
-      backendVersion: apiService.backendVersion, inAppPlaybackEnabled: inAppPlaybackEnabled)
+      availability: apiService.playbackAvailability, inAppPlaybackEnabled: inAppPlaybackEnabled)
   }
 
-  /// 后端低于 v3.2.6 时只有版本说明，开关打不开；开关关着时，「1080p 上采样」「无损环绕声」都不显示
+  /// 当前账号的后端版本不满足要求时只有版本说明，开关打不开；开关关着时，「1080p 上采样」「无损环绕声」都不显示
   /// ——它们都只作用于应用内播放器，功能没启用时摆出来没有意义。
-  static func playbackSettingRows(backendVersion: BackendVersion, inAppPlaybackEnabled: Bool) -> [PlaybackSettingRow] {
-    guard InAppPlaybackAvailability.supports(backendVersion: backendVersion) else { return [.versionRequirement] }
+  static func playbackSettingRows(
+    availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool
+  ) -> [PlaybackSettingRow] {
+    guard availability.isSupported else { return [.versionRequirement] }
     guard inAppPlaybackEnabled else { return [.inAppPlayback] }
-    return [
+    var rows: [PlaybackSettingRow] = [
       .inAppPlayback, .upscalesFullHDVideo, .losslessSurroundAudio,
       .audioLanguage, .subtitleLanguage, .subtitleMode, .defaultTextStyle, .clearTrackMemory,
       .clearVersionMemory,
     ]
+    if availability.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
+      rows.append(.moviePilotOnly)
+    }
+    return rows
   }
 
   @Published private(set) var isCheckingBackendVersion = false
@@ -308,6 +331,8 @@ class SystemViewModel: ObservableObject {
     if upscalesFullHDVideo != upscales { upscalesFullHDVideo = upscales }
     let lossless = PlaybackPreferences.losslessSurroundAudio
     if losslessSurroundAudio != lossless { losslessSurroundAudio = lossless }
+    let moviePilotOnly = PlaybackPreferences.moviePilotOnly
+    if self.moviePilotOnly != moviePilotOnly { self.moviePilotOnly = moviePilotOnly }
   }
 
   // MARK: - 站点设置

@@ -1,7 +1,7 @@
 import Foundation
 
 // 应用内播放与具体媒体服务器无关的部分：连接配置、入口条件，以及协调器、播放会话和播放界面使用的条目、片源模型。
-// 各类服务器（目前是 Emby）在各自的适配器里把接口数据转换成这里的类型，见 `MediaServerConnection`。
+// 各类服务器在各自的适配器里把接口数据转换成这里的类型，见 `MediaServerConnection`。
 
 /// MoviePilot `MediaServers` 配置里的连接信息，只有超管读取 `/system/setting/MediaServers` 时才有。
 ///
@@ -75,6 +75,21 @@ nonisolated enum MediaServerBaseURL {
     }
   }
 
+  static func httpURL(_ raw: String) -> URL? {
+    guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
+      ["http", "https"].contains(scheme), url.host?.isEmpty == false else { return nil }
+    return url
+  }
+
+  /// 使用配置地址的反代前缀。拒绝协议相对地址及去掉开头斜杠后会换主机的路径。
+  static func resolve(_ path: String, under base: URL) -> URL? {
+    let prefix = base.absoluteString
+    guard !path.hasPrefix("//"), let root = URL(string: prefix.hasSuffix("/") ? prefix : prefix + "/"),
+      let url = URL(string: path.hasPrefix("/") ? String(path.dropFirst()) : path, relativeTo: root)?.absoluteURL,
+      Origin(url) == Origin(base) else { return nil }
+    return url
+  }
+
   static func normalized(_ raw: String?) -> URL? {
     guard var value = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
       return nil
@@ -95,12 +110,31 @@ nonisolated enum MediaServerBaseURL {
   }
 }
 
+/// 直连与代理上报共用本次安装的匿名设备编号，保留已安装版本的键。
+nonisolated enum PlaybackDevice {
+  static let id: String = {
+    let key = "embyDeviceID"
+    let defaults = UserDefaults.standard
+    if let existing = defaults.string(forKey: key), !existing.isEmpty { return existing }
+    let created = UUID().uuidString
+    defaults.set(created, forKey: key)
+    return created
+  }()
+}
+
 /// 直连媒体服务器共用的网络会话：不缓存、不存 Cookie，单个请求最多等 15 秒。
 nonisolated enum MediaServerHTTP {
   /// 探测地址、用缓存连接发出的第一个请求所用的超时：地址失效时尽快改用其他地址，不等普通请求的 15 秒。
   static let quickTimeout: TimeInterval = 3
   /// 内网、外网地址都连通时，排在前面的（内网）可以晚到这么久仍被选中（见 `PreferredReachability`）。
   static let preferredAddressGrace: Duration = .milliseconds(500)
+
+  /// 证书和加密连接问题：地址是通的，换地址重试不会好，要换证书或改用别的地址。
+  static let certificateErrors: Set<URLError.Code> = [
+    .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
+    .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid, .clientCertificateRejected,
+    .clientCertificateRequired,
+  ]
 
   static let sharedSession: URLSession = {
     let configuration = URLSessionConfiguration.ephemeral
@@ -124,54 +158,61 @@ nonisolated enum PlaybackLog {
 }
 
 /// 应用内播放入口的统一判断，首页和详情页共用；单台服务器能否播放只看服务器目录摘要（`PlaybackServerPool.catalog`）。
-nonisolated enum InAppPlaybackAvailability {
-  /// 应用内播放从 MoviePilot v3.2.6 起开放：按集播放依赖这个版本起季集列表返回的 TMDB 单集 ID，
-  /// 入库查询返回条目所属服务器也从这个版本起才有。
-  /// 极性属于「新行为版本限制」：低于该版本、读不出或无法解析时不提供，设置里也打不开；可解析且不低于该版本（含热修复）时
-  /// 默认提供，用户可以在设置里关掉（`PlaybackPreferences.isInAppPlaybackEnabled`）。
-  static let minimumBackendVersion = "v3.2.6"
+nonisolated struct InAppPlaybackAvailability {
+  /// 直连需要季集列表的 TMDB 单集 ID 和入库条目所属的服务器。普通账号只能通过 MoviePilot 播放。
+  static let directMinimumVersion = "v3.2.6"
+  static let moviePilotMinimumVersion = "v3.3.2"
 
-  static func supports(backendVersion: BackendVersion) -> Bool {
-    BackendVersionGate.isAvailableForReading(since: minimumBackendVersion, version: backendVersion)
+  let canRequestSuperUserEndpoints: Bool
+  let backendVersion: BackendVersion
+
+  var minimumVersion: String {
+    canRequestSuperUserEndpoints ? Self.directMinimumVersion : Self.moviePilotMinimumVersion
   }
 
-  /// 仅供设置页说明未开放的原因。版本流先于设置发布，不能用旧设置里的版本号替代会话版本。
-  static func versionRequirementText(
-    backendVersion: BackendVersion, rawVersion: String?
-  ) -> (summary: String, detail: String) {
-    let requirement = "应用内播放需要 MoviePilot \(minimumBackendVersion) 或更高版本。"
+  var isSupported: Bool {
+    BackendVersionGate.isAvailableForReading(since: minimumVersion, version: backendVersion)
+  }
+
+  /// 首页两行加载与目录可用的门槛：可读两行、本角色支持播放、支持经 MoviePilot 播放。
+  /// 跨越门槛时重新拉取目录，未跨门槛的小版本变化不重复刷新。
+  struct HomeMediaRowScope: Equatable {
+    let canReadMediaRows: Bool
+    let isSupported: Bool
+    let supportsMoviePilotPlayback: Bool
+  }
+
+  /// 管理员在旧版也能浏览和跳转媒体库。浏览不受本机播放开关影响。
+  var canReadMediaRows: Bool { canRequestSuperUserEndpoints || isSupported }
+
+  var homeMediaRowScope: HomeMediaRowScope {
+    HomeMediaRowScope(
+      canReadMediaRows: canReadMediaRows,
+      isSupported: isSupported,
+      supportsMoviePilotPlayback: BackendVersionGate.isAvailableForReading(
+        since: Self.moviePilotMinimumVersion, version: backendVersion))
+  }
+
+  func isEnabled(userEnabled: Bool = PlaybackPreferences.isInAppPlaybackEnabled) -> Bool {
+    userEnabled && isSupported
+  }
+
+  func offers(mediaType: String?, userEnabled: Bool = PlaybackPreferences.isInAppPlaybackEnabled) -> Bool {
+    isEnabled(userEnabled: userEnabled) && (mediaType == "电影" || mediaType == "电视剧")
+  }
+
+  /// 版本流先于设置发布，不能用旧设置里的版本号替代会话版本。
+  func versionRequirementText(rawVersion: String?) -> (summary: String, detail: String) {
+    let requirement = "应用内播放需要 MoviePilot \(minimumVersion) 或更高版本。"
     if let version = backendVersion.readable {
       let label = backendVersion.confirmed == nil ? "上次确认的版本" : "当前版本"
-      return ("需要 \(minimumBackendVersion)", "\(label)为 \(version)。\(requirement)")
+      return ("需要 \(minimumVersion)", "\(label)为 \(version)。\(requirement)")
     }
     if let raw = rawVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
       !raw.isEmpty, MoviePilotVersion(raw) == nil {
       return ("无法识别后端版本", "无法识别 MoviePilot 版本“\(raw)”。\(requirement)")
     }
     return ("未读取到后端版本", "未读取到 MoviePilot 版本。\(requirement)")
-  }
-
-  /// 后端支持且用户没在设置里关掉。
-  static func isEnabled(backendVersion: BackendVersion, userEnabled: Bool) -> Bool {
-    userEnabled && supports(backendVersion: backendVersion)
-  }
-
-  static func isEnabledForSession(
-    canRequestSuperUserEndpoints: Bool, backendVersion: BackendVersion, userEnabled: Bool
-  ) -> Bool {
-    canRequestSuperUserEndpoints && isEnabled(backendVersion: backendVersion, userEnabled: userEnabled)
-  }
-
-  /// 只有管理员能读取媒体服务器地址和密钥；支持电影和剧集。
-  static func offers(
-    mediaType: String?, canRequestSuperUserEndpoints: Bool, backendVersion: BackendVersion,
-    userEnabled: Bool = PlaybackPreferences.isInAppPlaybackEnabled
-  ) -> Bool {
-    isEnabledForSession(
-      canRequestSuperUserEndpoints: canRequestSuperUserEndpoints,
-      backendVersion: backendVersion,
-      userEnabled: userEnabled
-    ) && (mediaType == "电影" || mediaType == "电视剧")
   }
 }
 
@@ -182,13 +223,27 @@ nonisolated enum PlaybackPreferences {
   /// 应用内播放开关变化后发出，已打开的页面据此收起或补回播放入口。
   static let inAppPlaybackDidChangeNotification = Notification.Name("InAppPlaybackPreferenceDidChange")
 
-  /// 应用内播放开关，默认开。后端低于 `InAppPlaybackAvailability.minimumBackendVersion` 时不管它是什么都不提供。
+  /// 应用内播放开关，默认开。是否可用还取决于当前账号和后端版本。
   static var isInAppPlaybackEnabled: Bool {
     bool(forKey: inAppPlaybackKey, default: defaultInAppPlaybackEnabled)
   }
 
   static func setInAppPlaybackEnabled(_ enabled: Bool) {
     UserDefaults.standard.set(enabled, forKey: inAppPlaybackKey)
+    NotificationCenter.default.post(name: inAppPlaybackDidChangeNotification, object: nil)
+  }
+
+  static let moviePilotOnlyKey = "moviePilotOnlyPlayback"
+
+  /// 直连出问题（或测试经 MP 播放）时由用户打开：有完整直连配置也不直连，所有服务器都经 MoviePilot。默认关，存本机不随账号。
+  /// 只在后端支持经 MP 播放时生效（见 `PlaybackServerPool.availability`）。
+  static var moviePilotOnly: Bool {
+    bool(forKey: moviePilotOnlyKey, default: false)
+  }
+
+  /// 访问方式变了，已打开的页面要和应用内播放开关一样重新判断播放入口，所以发同一个通知。
+  static func setMoviePilotOnly(_ enabled: Bool) {
+    UserDefaults.standard.set(enabled, forKey: moviePilotOnlyKey)
     NotificationCenter.default.post(name: inAppPlaybackDidChangeNotification, object: nil)
   }
 
@@ -300,6 +355,10 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   /// 服务器自己的条目 ID
   let id: String
   var partCount: Int?
+  /// 分卷列表明确指定的该段媒体源；不参与整部作品的选版记忆。
+  var partMediaSourceID: String?
+  /// 季集摘要可能省略外部编号和分段数，起播详情可以补齐。
+  var isEpisodeSummary = false
   /// 分段数量是服务器声明的事实，列表不可用时仍保留，不能据首段推断整部已看完。
   var partList: PlaybackPartList = .unresolved
   /// 选中独立首段时保留该文件的记录，不改写主条目的 UserData。
@@ -324,7 +383,7 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   let episodeNumber: Int?
   let episodeNumberEnd: Int?
   /// 片长（秒）；服务器还没分析出时为 nil。
-  let runtimeSeconds: Double?
+  private(set) var runtimeSeconds: Double?
   /// 服务器记录的续播位置（秒），没有时为 0。
   private(set) var resumePositionSeconds: Double
   /// 服务器上这个用户已看完（标记为已播放）。详情页「继续播放」据此找接着看的那一集，见 `PlaybackEpisodeProgress.upNext`。
@@ -336,11 +395,11 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   let hasFile: Bool
   /// 外部编号：规范来源（见 `ExternalMediaID.normalizedSource`）→ 有效编号。
   /// 剧集的单集条目上，`tmdb` 是 TMDB 单集 ID，不是剧的 ID。
-  let externalIDs: [String: String]
+  private(set) var externalIDs: [String: String]
   /// 服务器看到的文件路径；服务器没给（或这个用户看不到）时为 nil。单集对应拿它和 MoviePilot 的整理记录比。
   let path: String?
   /// 首播日期，服务器给的原样（如 `2025-01-05T00:00:00.0000000Z`）；单集对应按季号集号对上时用来核对。
-  let premiereDate: String?
+  private(set) var premiereDate: String?
   /// 单集所属剧在这台服务器上的条目 ID；按剧的外部编号去 MoviePilot 取信息时用。
   let seriesID: String?
   /// 以下是服务器自己的展示信息。播放界面以 MoviePilot 的为准，MoviePilot 没有这个条目（如手动下载、认不出的资源）
@@ -384,6 +443,17 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
     self.officialRating = trimmedNonEmpty([officialRating])
     self.posterURL = posterURL
     self.thumbnailURL = thumbnailURL
+  }
+
+  /// 只补齐同一集的判断依据，保留本轮读取和本机待写合并后的观看记录。
+  mutating func supplementEpisode(from detail: ServerMediaItem) {
+    guard isEpisodeSummary, ServerEpisodeIndex.matchesSummary(self, detail) else { return }
+    externalIDs = detail.externalIDs
+    premiereDate = detail.premiereDate ?? premiereDate
+    // 详情按版本核对过正片时长。未知时也不能沿用摘要里可能属于花絮的片长来判定完播。
+    runtimeSeconds = detail.runtimeSeconds
+    partCount = detail.partCount
+    partList = .unresolved
   }
 
   /// 只有实际写入主条目的位置才在版本间共享。分段列表中的首项编号可以与写入目标不同。
@@ -533,12 +603,15 @@ nonisolated enum PlaybackTitles {
 /// 不能直连原文件的原因。
 nonisolated enum PlaybackUnsupported: Error, Equatable, Sendable {
   case noSource
+  case ambiguousSource
   case unsupportedFormat
 
   var message: String {
     switch self {
     case .noSource:
       return "媒体服务器没有返回可播放的文件"
+    case .ambiguousSource:
+      return "媒体服务器返回了重复的版本编号，无法确定播放文件"
     case .unsupportedFormat:
       return "所选版本的格式不支持播放"
     }
@@ -565,6 +638,7 @@ nonisolated struct ServerTrack: Equatable, Sendable, Identifiable {
   /// 这条轨在服务器上的流序号（Emby `MediaStream.Index`）。上报选轨用；服务器没给时为 nil。
   /// 没有序号的内嵌轨也保留：播放器本来就会列出它们，对默认轨时不能因为缺字段少一条。
   let serverStreamIndex: Int?
+  var subtitleID: String? = nil
   let kind: Kind
   /// 编码名，如 `eac3`、`subrip`、`pgssub`。
   let codec: String?
@@ -619,6 +693,12 @@ nonisolated struct ServerStream: Equatable, Sendable {
   let index: Int?
   let type: String?
   let isExternal: Bool
+
+  /// 流序号从 0 开始。负值可表示无默认轨，不能作为实际轨道上报。
+  static func normalizedIndex(_ index: Int?) -> Int? {
+    guard let index, index >= 0 else { return nil }
+    return index
+  }
 }
 
 /// 条目的一个版本（片源）。
@@ -643,12 +723,12 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   /// 用版本名和文件名识别明确标注的附加内容。路径本身不进入播放模型。
   let versionHint: PlaybackVersionPolicy.Hint
   /// 这个版本的章节，服务器没有时为空。播放界面怎么用见 `PlaybackChapters`。
-  let chapters: [ServerChapter]
+  var chapters: [ServerChapter]
   /// 服务器检测出的片头、片尾标记；没检测或服务器不提供时为空。
   let markers: [PlaybackMarker]
   /// 这个版本的音轨和字幕轨。内嵌字幕轨全部保留；外挂字幕只留引擎能播的。
   let streams: [ServerStream]
-  let tracks: [ServerTrack]
+  var tracks: [ServerTrack]
   /// 服务器按当前用户算出的默认音轨（Emby 的 `DefaultAudioStreamIndex`）。和轨道上的文件默认标记是两回事；
   /// 服务器给负值（-1 表示没有默认轨）时当作 nil。
   let defaultAudioStreamIndex: Int?
@@ -687,13 +767,21 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
 
   var isDirectlyPlayable: Bool { unsupportedReason == nil }
 
-  /// 光盘源：ISO 镜像、蓝光或 DVD 文件夹。Emby 解析时已把识别出的镜像统一成 `iso`，
-  /// 这里比对归一化后的容器。判版本角色和判片长是否探测过都读它，不要再各写一份容器名。
+  /// 镜像与光盘文件夹都要保护片长，只有镜像需要引擎按原盘探测文件内容。
   var isOpticalDisc: Bool { Self.isOpticalDiscContainer(container) }
 
-  /// 只按容器名判断光盘源；原始文件名的 `.iso` 后缀由 `PlaybackVersionPolicy.Hint` 另行兜底。
+  static func discImageFormat(_ format: String?) -> String? {
+    guard let value = format?.lowercased(), ["iso", "img", "udf"].contains(value) else { return nil }
+    return value
+  }
+
+  static func discImageFormat(inPath path: String?) -> String? {
+    guard let file = path?.prefix(while: { $0 != "?" && $0 != "#" }) else { return nil }
+    return discImageFormat((String(file) as NSString).pathExtension)
+  }
+
   static func isOpticalDiscContainer(_ container: String?) -> Bool {
-    ["iso", "bluray", "dvd"].contains(container?.lowercased() ?? "")
+    discImageFormat(container) != nil || ["bluray", "dvd"].contains(container?.lowercased() ?? "")
   }
 
   /// 服务器检测出的片尾起点（秒），由 `markers` 里的片尾标记派生；多个时取最早的（与检测出多个标记时的旧行为一致）。
@@ -862,6 +950,22 @@ nonisolated enum PlaybackEpisodeProgress {
     }
   }
 
+  /// 任一份看完的副本都能让选集前进，决定是否跳集前必须核实同一集的全部完成记录。
+  static func lastWatchedCopies(in items: [ServerMediaItem]) -> [Int] {
+    guard let last = lastWatched(in: items) else { return [] }
+    let key = slotKey(last)
+    return items.indices.filter { index in
+      let item = items[index]
+      return item.kind == .episode && item.hasFile && item.watchState.completed
+        && (item.id == last.id || (key != nil && slotKey(item) == key))
+    }
+  }
+
+  private static func slotKey(_ item: ServerMediaItem) -> String? {
+    guard let season = item.seasonNumber, let episode = item.episodeNumber else { return nil }
+    return "\(season)|\(episode)"
+  }
+
   /// 文件在剧里的位置（季号、起始集号），缺编号的排最后。
   private static func position(_ item: ServerMediaItem) -> (Int, Int) {
     (item.seasonNumber ?? Int.max, item.episodeNumber ?? Int.max)
@@ -919,14 +1023,14 @@ nonisolated enum PlaybackEpisodeProgress {
     var keys: [String: Int] = [:]
     var groups: [[ServerMediaItem]] = []
     for item in pool {
-      guard let season = item.seasonNumber, let episode = item.episodeNumber else {
+      guard let key = slotKey(item) else {
         groups.append([item])
         continue
       }
-      if let index = keys["\(season)|\(episode)"] {
+      if let index = keys[key] {
         groups[index].append(item)
       } else {
-        keys["\(season)|\(episode)"] = groups.count
+        keys[key] = groups.count
         groups.append([item])
       }
     }
