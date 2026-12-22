@@ -299,7 +299,7 @@ final class TopShelfManager: ObservableObject {
         sessionID: sessionID,
         selection: selection
       )
-      updateRefreshConfiguration(for: apiService.session)
+      guard updateRefreshConfiguration(for: apiService.session) else { throw CocoaError(.fileWriteUnknown) }
     } catch {
       status = .failed("无法更新顶层推荐共享状态")
       Logger.error("[TopShelf] Failed to prepare shared state: \(error)")
@@ -739,21 +739,29 @@ final class TopShelfManager: ObservableObject {
     }
   }
 
-  private func updateRefreshConfiguration(for state: APIServiceSessionState) {
-    guard let store else { return }
+  /// 返回主 App 能否继续发布卡片。仅扩展令牌保存失败时，仍可展示主 App 准备的内容。
+  @discardableResult
+  private func updateRefreshConfiguration(for state: APIServiceSessionState) -> Bool {
+    guard let store else { return false }
     let published = try? store.loadState()
-    guard state.canMaintainAccount, !isUpgrading(published, for: state) else {
+    let upgrading = isUpgrading(published, for: state)
+    guard state.canMaintainAccount, !upgrading else {
       suspendRefresh(for: state)
-      return
+      return upgrading
     }
-    if published?.activeSessionID == state.imageNamespace { manager.didActivateShelf(for: state) }
-    let previous = published?.refreshConfiguration
+    // 账号索引必须能定位已启用的主屏，才能把刷新令牌交给扩展。
+    guard let published, published.activeSessionID == state.imageNamespace else { return false }
+    guard manager.didActivateShelf(for: state) else {
+      suspendRefresh(for: state)
+      return false
+    }
+    let previous = published.refreshConfiguration
     guard isAvailableForCurrentBackend, let token = state.token,
       isSelectionPermitted(in: state), selection != nil, let settings = currentSessionSettings
     else {
       if let previous { TopShelfCredentials.delete(previous.sessionID) }
       try? store.setRefreshConfiguration(nil)
-      return
+      return true
     }
     if let previous, previous.sessionID != state.imageNamespace {
       TopShelfCredentials.delete(previous.sessionID)
@@ -761,12 +769,13 @@ final class TopShelfManager: ObservableObject {
     guard storeToken(token, state.imageNamespace) else {
       try? store.setRefreshConfiguration(nil)
       Logger.warning("[TopShelf] Shared credential unavailable; retaining prepared content")
-      return
+      return true
     }
     do {
       try store.setRefreshConfiguration(
         refreshConfiguration(for: state, settings: settings))
     } catch { Logger.warning("[TopShelf] Unable to configure extension refresh: \(error)") }
+    return true
   }
 
   private static func routePayload(

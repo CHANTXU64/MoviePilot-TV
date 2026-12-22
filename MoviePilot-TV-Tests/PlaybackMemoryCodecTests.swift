@@ -22,7 +22,8 @@ final class PlaybackMemoryCodecTests: XCTestCase {
   private let audio = PlayerTrack(id: 2, title: "国语", language: "chi", codec: "dca", channels: 6)
   private let subtitle = PlayerTrack(id: 4, title: "简体中文", language: "chi", codec: "ass")
 
-  func testLegacyMemoryReadsWithoutRewritingAndCompressesOnlyOnNextWrite() throws {
+  func testMigrationMovesBothLegacyFormatsBeforeLoginAndKeepsSettingsInDefaults() throws {
+    let files = PlaybackMemoryFiles(defaults: defaults)
     let tracks = TrackMemoryStore(profile: "viewer", defaults: defaults)
     let versions = PlaybackVersionStore(profile: "viewer", defaults: defaults)
     let key = TrackMemoryStore.Key.server(name: "Emby", type: "movie", id: "123")
@@ -31,21 +32,28 @@ final class PlaybackMemoryCodecTests: XCTestCase {
     let versionKey = AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: "viewer")
     tracks.remember(.audio(audio), for: key)
     versions.remember("v1", for: file)
-    let trackJSON = try XCTUnwrap(defaults.data(forKey: trackKey).flatMap(PlaybackMemoryCodec.json))
-    let versionJSON = try XCTUnwrap(defaults.data(forKey: versionKey).flatMap(PlaybackMemoryCodec.json))
+    let trackURL = files.file(.trackMemory, profile: "viewer")
+    let versionURL = files.file(.playbackVersionMemory, profile: "viewer")
+    let trackJSON = try XCTUnwrap(PlaybackMemoryCodec.json(from: Data(contentsOf: trackURL)))
+    let packed = try Data(contentsOf: versionURL)
+    let versionJSON = try XCTUnwrap(PlaybackMemoryCodec.json(from: packed))
     let legacyItems = Data(#"[{"file":{"server":"Emby","itemID":"123"},"sourceID":"v1"}]"#.utf8)
-    for old in [legacyItems, versionJSON] {
+    for old in [legacyItems, versionJSON, packed] {
+      try files.clear(profile: "viewer")
       defaults.set(trackJSON, forKey: trackKey)
       defaults.set(old, forKey: versionKey)
+      _ = AccountDataStore(defaults: defaults)
+      XCTAssertNil(defaults.object(forKey: trackKey))
+      XCTAssertNil(defaults.object(forKey: versionKey))
+      XCTAssertTrue(try Data(contentsOf: trackURL).starts(with: PlaybackMemoryCodec.header))
+      XCTAssertTrue(try Data(contentsOf: versionURL).starts(with: PlaybackMemoryCodec.header))
+      if old == packed { XCTAssertEqual(try Data(contentsOf: versionURL), packed) }
       XCTAssertEqual(tracks.memory(for: key).audio, TrackFeatures(audio))
       XCTAssertEqual(versions.preference(for: file), .remembered("v1"))
-      XCTAssertEqual(defaults.data(forKey: trackKey), trackJSON)
-      XCTAssertEqual(defaults.data(forKey: versionKey), old)
       tracks.remember(.subtitle(subtitle), for: key)
       versions.remember("v2", for: file)
-      for storage in [trackKey, versionKey] {
-        XCTAssertTrue(try XCTUnwrap(defaults.data(forKey: storage)).starts(with: PlaybackMemoryCodec.header))
-      }
+      XCTAssertNil(defaults.object(forKey: trackKey))
+      XCTAssertNil(defaults.object(forKey: versionKey))
       XCTAssertEqual(tracks.memory(for: key).subtitle, .track(TrackFeatures(subtitle)))
       XCTAssertEqual(tracks.memory(for: key).audio, TrackFeatures(audio))
       XCTAssertEqual(versions.preference(for: file), .remembered("v2"))
@@ -53,6 +61,43 @@ final class PlaybackMemoryCodecTests: XCTestCase {
     tracks.settings = TrackSettings()
     let settingsKey = AccountPreferenceID.trackSettings.storageKey(profileKey: "viewer")
     XCTAssertNoThrow(try JSONDecoder().decode(TrackSettings.self, from: XCTUnwrap(defaults.data(forKey: settingsKey))))
+    try FileManager.default.removeItem(at: files.directory)
+    XCTAssertEqual(tracks.memory(for: key), TrackMemory())
+    XCTAssertEqual(versions.preference(for: file), .automatic)
+    XCTAssertNotNil(defaults.data(forKey: settingsKey))
+    versions.remember("v3", for: file)
+    XCTAssertEqual(versions.preference(for: file), .remembered("v3"))
+  }
+
+  func testEmptyLegacyFilesDoNotStartTrackingCacheLoss() throws {
+    let profile = "empty"
+    let track = AccountPreferenceID.trackMemory.storageKey(profileKey: profile)
+    let version = AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: profile)
+    defaults.set(Data("[]".utf8), forKey: track)
+    defaults.set(try PlaybackMemoryCodec.packed(Data(#"{"items":[],"series":[]}"#.utf8)), forKey: version)
+    let files = AccountDataStore(defaults: defaults).playbackMemory
+    XCTAssertNil(defaults.object(forKey: track))
+    XCTAssertNil(defaults.object(forKey: version))
+    XCTAssertNil(files.read(.trackMemory, profile: profile))
+    XCTAssertNil(files.read(.playbackVersionMemory, profile: profile))
+    XCTAssertTrue(files.lossDates(profile: profile).isEmpty)
+  }
+
+  func testFailedCacheMigrationKeepsReadableOriginalAndRetriesOnLaunch() throws {
+    let files = PlaybackMemoryFiles(defaults: defaults)
+    let file = ServerFileRef(server: "Emby", itemID: "123")
+    let key = AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: "offline")
+    let old = Data(#"[{"file":{"server":"Emby","itemID":"123"},"sourceID":"v1"}]"#.utf8)
+    defaults.set(old, forKey: key)
+    try Data([0]).write(to: files.directory)
+    _ = AccountDataStore(defaults: defaults)
+    let versions = PlaybackVersionStore(profile: "offline", defaults: defaults)
+    XCTAssertEqual(defaults.data(forKey: key), old)
+    XCTAssertEqual(versions.preference(for: file), .remembered("v1"))
+    try FileManager.default.removeItem(at: files.directory)
+    _ = AccountDataStore(defaults: defaults)
+    XCTAssertNil(defaults.data(forKey: key))
+    XCTAssertEqual(versions.preference(for: file), .remembered("v1"))
   }
 
   func testCorruptionIsEmptyAndFailedCompressionKeepsOriginal() throws {
@@ -60,22 +105,21 @@ final class PlaybackMemoryCodecTests: XCTestCase {
     let versions = PlaybackVersionStore(profile: "viewer", defaults: defaults)
     let key = TrackMemoryStore.Key.server(name: "Emby", type: "movie", id: "123")
     let file = ServerFileRef(server: "Emby", itemID: "123")
-    let trackKey = AccountPreferenceID.trackMemory.storageKey(profileKey: "viewer")
-    let versionKey = AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: "viewer")
+    let files = PlaybackMemoryFiles(defaults: defaults)
+    let versionURL = files.file(.playbackVersionMemory, profile: "viewer")
     for invalid in [Data([0]), PlaybackMemoryCodec.header + Data([1, 2, 3])] {
-      defaults.set(invalid, forKey: trackKey)
-      defaults.set(invalid, forKey: versionKey)
+      XCTAssertTrue(files.save(invalid, for: .trackMemory, profile: "viewer"))
+      XCTAssertTrue(files.save(invalid, for: .playbackVersionMemory, profile: "viewer"))
       XCTAssertEqual(tracks.memory(for: key), TrackMemory())
       XCTAssertEqual(versions.preference(for: file), .automatic)
       tracks.remember(.audio(audio), for: key)
       versions.remember("v2", for: file)
-      let before = try XCTUnwrap(defaults.data(forKey: versionKey))
+      let before = try Data(contentsOf: versionURL)
       let saved = PlaybackMemoryCodec.write(["new"], compress: { _ in throw CocoaError(.fileWriteUnknown) }) {
-        defaults.set($0, forKey: versionKey)
-        return true
+        files.save($0, for: .playbackVersionMemory, profile: "viewer")
       }
       XCTAssertFalse(saved)
-      XCTAssertEqual(defaults.data(forKey: versionKey), before)
+      XCTAssertEqual(try Data(contentsOf: versionURL), before)
       XCTAssertEqual(tracks.memory(for: key).audio, TrackFeatures(audio))
       XCTAssertEqual(versions.preference(for: file), .remembered("v2"))
     }
@@ -92,6 +136,7 @@ final class PlaybackMemoryCodecTests: XCTestCase {
     var old: [String: Data] = [:]
     var globals: [String: Any] = [:]
     var sizes: [Int] = []
+    var fileBytes = 0
     for id in 1...3 {
       let token = Token(
         access_token: String(repeating: "t", count: 256), token_type: "bearer", super_user: FlexibleBool(true),
@@ -132,7 +177,7 @@ final class PlaybackMemoryCodecTests: XCTestCase {
       var series: [TrackMemoryStore.Identity] = []
       var files: [ServerFileRef] = []
       let keys = [AccountPreferenceID.trackMemory, .playbackVersionMemory].map {
-        $0.storageKey(profileKey: account.profileKey)
+        ($0.storageKey(profileKey: account.profileKey), manager.accountData.playbackMemory.file($0, profile: account.profileKey))
       }
       for index in 1...401 {
         let itemID = UUID().uuidString
@@ -148,8 +193,8 @@ final class PlaybackMemoryCodecTests: XCTestCase {
         versions.remember(source.id, for: file, series: identity, in: [source])
         // 未压缩版本最多保存 200 条。升级样本沿用当时的上限。
         if index == 200 {
-          for key in keys {
-            old[key] = try XCTUnwrap(defaults.data(forKey: key).flatMap(PlaybackMemoryCodec.json))
+          for (key, url) in keys {
+            old[key] = try XCTUnwrap(PlaybackMemoryCodec.json(from: Data(contentsOf: url)))
           }
         }
       }
@@ -159,8 +204,10 @@ final class PlaybackMemoryCodecTests: XCTestCase {
       XCTAssertNotEqual(versions.preference(for: files[1]), .automatic)
       XCTAssertEqual(versions.preference(for: files[0], series: series[0], in: [sample]), .automatic)
       XCTAssertEqual(versions.preference(for: files[0], series: series[1], in: [sample]), .remembered(sourceID))
-      for storage in keys {
-        let data = try XCTUnwrap(defaults.data(forKey: storage))
+      for (storage, url) in keys {
+        XCTAssertNil(defaults.object(forKey: storage))
+        let data = try Data(contentsOf: url)
+        fileBytes += data.count
         let json = try XCTUnwrap(PlaybackMemoryCodec.json(from: data))
         XCTAssertLessThan(data.count, json.count)
       }
@@ -171,18 +218,12 @@ final class PlaybackMemoryCodecTests: XCTestCase {
       }
       sizes.append(try size())
     }
-    for (key, value) in old where !key.hasSuffix("|user:3") { defaults.set(value, forKey: key) }
-    let mixed = try size()
-    for (key, value) in old where key.hasSuffix("|user:3") { defaults.set(value, forKey: key) }
-    let allLegacy = try size()
-    XCTAssertGreaterThan(allLegacy, mixed)
-    XCTAssertGreaterThan(mixed, sizes[2])
     XCTAssertLessThan(sizes[2], 512 * 1024)
-    let peak = try measureUpgrade(from: manager, globals: globals, old: old)
-    XCTAssertLessThan(peak, 1024 * 1024)
+    let upgrade = try measureUpgrade(from: manager, globals: globals, old: old)
     let report = XCTAttachment(string: """
       单账号 \(sizes[0])，双账号 \(sizes[1])，三账号 \(sizes[2])
-      新旧混合 \(mixed)，全部旧格式 \(allLegacy)，旧版升级峰值 \(peak)
+      三账号播放记忆文件合计 \(fileBytes)
+      升级前 \(upgrade.before)，升级峰值 \(upgrade.peak)，升级后 \(upgrade.after)
       """)
     report.name = "播放记忆满量样本的偏好库大小（字节）"
     report.lifetime = .keepAlways
@@ -190,7 +231,8 @@ final class PlaybackMemoryCodecTests: XCTestCase {
   }
 
   /// 旧版只保存当前登录和一套全局设置，三个账号都可以有历史记忆、试看和最近搜索。
-  private func measureUpgrade(from manager: SessionManager, globals: [String: Any], old: [String: Data]) throws -> Int {
+  private func measureUpgrade(from manager: SessionManager, globals: [String: Any], old: [String: Data]) throws
+    -> (before: Int, peak: Int, after: Int) {
     let name = suite + ".upgrade"
     let legacy = try XCTUnwrap(UpgradeSizeDefaults(suiteName: name))
     defer { legacy.removePersistentDomain(forName: name) }
@@ -198,7 +240,9 @@ final class PlaybackMemoryCodecTests: XCTestCase {
     let historical = domain.filter { key, _ in
       key.hasPrefix("playback.") || key.hasPrefix("episodeTrial.") || key == SearchHistoryStore.defaultsKey
     }
-    legacy.setPersistentDomain(historical.merging(globals) { _, new in new }, forName: name)
+    var domainToMigrate = historical.merging(globals) { _, new in new }
+    for (key, value) in old { domainToMigrate[key] = value }
+    legacy.setPersistentDomain(domainToMigrate, forName: name)
     let profile = try XCTUnwrap(manager.session.profileKey)
     let key = SessionStore.recordKey(try XCTUnwrap(manager.recordID))
     let json = try XCTUnwrap(defaults.string(forKey: key))
@@ -226,9 +270,18 @@ final class PlaybackMemoryCodecTests: XCTestCase {
     XCTAssertNil(legacy.object(forKey: SessionStore.recordKey(nil)))
     XCTAssertNotNil(legacy.object(forKey: SessionStore.indexKey))
     for key in globals.keys { XCTAssertNil(legacy.object(forKey: key)) }
-    for (key, value) in old { XCTAssertEqual(legacy.data(forKey: key), value) }
+    for id in 1...3 {
+      let owner = "https://tv-tests.local/mp|user:\(id)"
+      for kind in [AccountPreferenceID.trackMemory, .playbackVersionMemory] {
+        let storage = kind.storageKey(profileKey: owner)
+        XCTAssertNil(legacy.object(forKey: storage))
+        let data = try Data(contentsOf: restored.accountData.playbackMemory.file(kind, profile: owner))
+        XCTAssertEqual(PlaybackMemoryCodec.json(from: data), try XCTUnwrap(old[storage]))
+      }
+    }
     let after = try bytes()
-    XCTAssertGreaterThan(peak, max(before, after))
-    return peak
+    XCTAssertEqual(peak, before, "先迁移大块播放记忆，避免升级继续抬高偏好库峰值")
+    XCTAssertLessThan(after, 512 * 1024)
+    return (before, peak, after)
   }
 }

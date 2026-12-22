@@ -102,6 +102,23 @@ final class StoredAccountTests: XCTestCase {
     XCTAssertEqual(launch(multiple: true).session.token, "original-token")
   }
 
+  func testSignInReasonRejectsMatchingCredentialsEvenWithStaleRestoreTarget() throws {
+    keychain.canWrite = true
+    let manager = launch(multiple: true)
+    install(manager, owner: .owner(first))
+    let id = try XCTUnwrap(manager.recordID)
+    var index = manager.store.index
+    XCTAssertEqual(index.restoreID, id)
+    for reason in [StoredAccount.SignInReason.signedOut, .expired, .notSaved, .mfaUnsupported] {
+      index.accounts[0].reason = reason
+      XCTAssertTrue(manager.store.saveIndex(index))
+      let restarted = launch(multiple: true)
+      XCTAssertNil(restarted.session.token)
+      XCTAssertNil(restarted.store.savedStorage(for: id))
+      XCTAssertNil(restarted.store.restoreAccount(id, switching: true))
+    }
+  }
+
   func testRetainedSignedOutRowHasCleanupIdentityButNoRestorableCredentialsOrDraft() throws {
     keychain.canWrite = true
     let manager = launch(multiple: true)

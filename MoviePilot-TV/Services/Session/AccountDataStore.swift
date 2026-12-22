@@ -114,7 +114,8 @@ final class AccountDataStore {
   }
 
   let defaults: UserDefaults
-  private let shelfStore: TopShelfSharedStore?
+  let playbackMemory: PlaybackMemoryFiles
+  private let shelfStore: () throws -> TopShelfSharedStore?
   private struct TrialDeletion: Codable {
     let account: AccountIdentity
     let binding: AccountOwnership.TrialMigration?
@@ -127,13 +128,15 @@ final class AccountDataStore {
   let searchSuggestions: SearchSuggestionStore
 
   init(
-    defaults: UserDefaults = .standard, shelfStore: TopShelfSharedStore? = nil,
+    defaults: UserDefaults = .standard, shelfStore: @escaping () throws -> TopShelfSharedStore? = { nil },
     searchSuggestionURL: URL? = nil
   ) {
     searchHistory = SearchHistoryStore(defaults: defaults)
     searchSuggestions = SearchSuggestionStore(storageURL: searchSuggestionURL, deletionDefaults: defaults)
     self.defaults = defaults
     self.shelfStore = shelfStore
+    playbackMemory = PlaybackMemoryFiles(defaults: defaults)
+    playbackMemory.migrateLegacy()
     if let data = defaults.data(forKey: Self.deletionsKey) {
       do {
         trialDeletions = try JSONDecoder().decode([String: TrialDeletion].self, from: data)
@@ -142,13 +145,8 @@ final class AccountDataStore {
     }
   }
 
-  func withdrawShelf(for row: StoredAccount) -> Bool {
-    do {
-      return try shelfStore?.clearAccount(row.cleanupIdentity?.shelfKey, imageNamespace: row.imageNamespace) == true
-    } catch {
-      Logger.error("[TopShelf] 未能撤下原账号的主屏内容")
-      return false
-    }
+  func withdrawShelf(for row: StoredAccount) throws -> Bool {
+    try shelfStore()?.clearAccount(row.cleanupIdentity?.shelfKey, imageNamespace: row.imageNamespace) == true
   }
 
   /// 在账号行消失之前固定删除范围。重加后只重试未完成的分区，不清理新写入的偏好和搜索。
@@ -164,14 +162,7 @@ final class AccountDataStore {
     for entry in partitions {
       clearSearchRecords(for: entry.account, onLogout: true)
     }
-    // 旧键使用服务端返回的用户名，不使用可能属于辅助认证的登录别名。
-    for id in AccountPreferenceID.allCases where id != .homeLatestMediaServer {
-      if let key = id.legacyMigrationKey(baseURL: row.baseURL, username: row.displayName) {
-        defaults.removeObject(forKey: key)
-      }
-    }
-    clearPreferences(for: row.profileKey)
-    return true
+    return clearPreferences(for: row.profileKey, row: row)
   }
 
   /// 删除意图可读回后才能移除账号行，撤销意图可读回后才能让重加的账号写入新试看。
@@ -291,20 +282,37 @@ final class AccountDataStore {
     return preferenceValue(for: .focusEmphasis, profile: row.profileKey) as? Bool ?? FocusEmphasis.defaultEnabled
   }
 
-  func clearPreferences(for profile: String) {
-    if defaults.string(forKey: Self.legacyHomeProfile) == profile {
-      defaults.removeObject(forKey: AccountPreferenceID.legacyHomeKey)
+  /// 移除账号时传入目标行以清除旧用户名键。仅清理无对应账号行的历史分区时传 nil。
+  func clearPreferences(for profile: String, row: StoredAccount?) -> Bool {
+    let ownsHome = defaults.string(forKey: Self.legacyHomeProfile) == profile
+    let ownsGlobals = defaults.string(forKey: Self.migrationKey) == profile
+    var keys = Set(AccountPreferenceID.allCases.map { $0.storageKey(profileKey: profile) })
+    if ownsHome { keys.insert(AccountPreferenceID.legacyHomeKey) }
+    if ownsGlobals { keys.formUnion(AccountPreferenceID.globalKeys.values) }
+    // 旧键使用服务端返回的用户名，不使用可能属于辅助认证的登录别名。
+    if let row, row.profileKey == profile {
+      for id in AccountPreferenceID.allCases where id != .homeLatestMediaServer {
+        if let key = id.legacyMigrationKey(baseURL: row.baseURL, username: row.displayName) { keys.insert(key) }
+      }
+    }
+    defer { notify(Set(AccountPreferenceID.allCases), for: profile) }
+    for key in keys { defaults.removeObject(forKey: key) }
+    do { try playbackMemory.clear(profile: profile) }
+    catch {
+      Logger.error("[AccountData] 未能删除账号的播放记忆")
+      return false
+    }
+    // 旧值清空前保留迁移目标，重试时仍能定位未清完的键。
+    guard keys.allSatisfy({ defaults.object(forKey: $0) == nil }) else { return false }
+    if ownsHome {
       defaults.removeObject(forKey: Self.legacyHomeProfile)
+      guard defaults.object(forKey: Self.legacyHomeProfile) == nil else { return false }
     }
-    if defaults.string(forKey: Self.migrationKey) == profile {
-      // 正在移除迁移目标，旧全局值也属于这次清理。
-      removeGlobalPreferences()
+    if ownsGlobals {
       defaults.set("", forKey: Self.migrationKey)
+      guard defaults.string(forKey: Self.migrationKey) == "" else { return false }
     }
-    for id in AccountPreferenceID.allCases {
-      defaults.removeObject(forKey: id.storageKey(profileKey: profile))
-    }
-    notify(Set(AccountPreferenceID.allCases), for: profile)
+    return true
   }
 
   /// 目标分区自身正在迁出，或存在明确指向它的未完成迁入日志时，分区均不可打开或写入。
@@ -395,7 +403,7 @@ final class AccountDataStore {
       }
     } catch { failure = error }
     do {
-      try shelfStore?.clearAccount(account.shelfKey)
+      try shelfStore()?.clearAccount(account.shelfKey)
     } catch { failure = failure ?? error }
     if !(await search.value) { failure = failure ?? CocoaError(.fileWriteUnknown) }
     if let failure { throw failure }
@@ -459,6 +467,11 @@ final class AccountDataScope {
 
   var hasPreferenceAccount: Bool {
     preferencePartitionID != nil
+  }
+
+  func playbackMemoryLossDates() -> [AccountPreferenceID: Date] {
+    guard let profile = preferencePartitionID else { return [:] }
+    return store.playbackMemory.lossDates(profile: profile)
   }
 
   // MARK: - 搜索记录
@@ -657,6 +670,7 @@ final class AccountDataScope {
 
   func data(for id: AccountPreferenceID) -> Data? {
     guard let profile = preferencePartitionID else { return nil }
+    if PlaybackMemoryFiles.kinds.contains(id) { return store.playbackMemory.read(id, profile: profile) }
     return store.preferenceValue(for: id, profile: profile) as? Data
   }
 
@@ -670,7 +684,10 @@ final class AccountDataScope {
     guard let (service, key) = resolvedPreferenceKey(for: id),
       allowsPreferenceWrite(policy, service: service)
     else { return false }
-    if let data {
+    if PlaybackMemoryFiles.kinds.contains(id) {
+      guard let profile = service.profileKey, store.playbackMemory.save(data, for: id, profile: profile, policy: policy)
+      else { return false }
+    } else if let data {
       store.defaults.set(data, forKey: key)
     } else {
       if let profile = service.profileKey, let legacy = store.pendingGlobalKey(for: id, profile: profile) {
@@ -735,7 +752,7 @@ final class AccountDataScope {
       let done: Bool
       switch choice {
       case .version(let file, let id):
-        done = PlaybackVersionStore(accountData: self).forget(id, for: file)
+        done = PlaybackVersionStore(accountData: self).removeIfUnchanged(id, for: file)
       case .audio(let audio):
         done = TrackMemoryStore(accountData: self).removeIfUnchanged(audio)
       }

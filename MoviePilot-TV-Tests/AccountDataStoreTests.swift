@@ -6,6 +6,12 @@ import XCTest
 
 private final class RefusingAccountDefaults: UserDefaults {
   var refusedKey: String?
+  var refusedRemoval: String?
+
+  override func removeObject(forKey defaultName: String) {
+    if defaultName == refusedRemoval { return }
+    super.removeObject(forKey: defaultName)
+  }
 
   override func set(_ value: Any?, forKey defaultName: String) {
     if defaultName == refusedKey { return }
@@ -37,7 +43,7 @@ final class AccountDataStoreTests: XCTestCase {
     return SessionManager(
       store: SessionStore(defaults: defaults, keychain: keychain),
       sessionConfiguration: configuration,
-      shelfStore: shelfStore
+      shelfStore: { shelfStore }
     )
   }
 
@@ -156,22 +162,22 @@ final class AccountDataStoreTests: XCTestCase {
     let workKey = TrackMemoryStore.Key.tmdb(TMDBRef(type: "tv", id: 100))
     let audio = PlayerTrack(id: 1, language: "chi", codec: "dca", channels: 6)
     trackStore.remember(.audio(audio), for: nativeKey, tracks: [audio])
-    let trackMemoryKey = AccountPreferenceID.trackMemory.storageKey(profileKey: profile)
-    let rawBeforeMergeRead = try XCTUnwrap(defaults.data(forKey: trackMemoryKey))
+    let trackURL = manager.accountData.playbackMemory.file(.trackMemory, profile: profile)
+    let rawBeforeMergeRead = try Data(contentsOf: trackURL)
 
     let mergedWhilePending = trackStore.memory(for: workKey, serverKey: nativeKey)
     XCTAssertEqual(mergedWhilePending.audio, TrackFeatures(audio), "待核对期间读选轨记忆应照常返回合并结果")
-    XCTAssertEqual(defaults.data(forKey: trackMemoryKey), rawBeforeMergeRead, "待核对期间读时合并不得写回磁盘")
+    XCTAssertEqual(try Data(contentsOf: trackURL), rawBeforeMergeRead, "待核对期间读时合并不得写回磁盘")
 
     // 3. 选版记忆：待核对期间自动 forget 不改写磁盘，但在当前实例内存里跳过该坏源；手动重选会解除跳过。
     let versionStore = PlaybackVersionStore(accountData: api.accountData)
-    let versionKey = AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: profile)
+    let versionURL = manager.accountData.playbackMemory.file(.playbackVersionMemory, profile: profile)
     let file = ServerFileRef(server: "emby", itemID: "item-1")
     versionStore.remember("source-a", for: file)
-    let versionDataBeforeForget = try XCTUnwrap(defaults.data(forKey: versionKey))
+    let versionDataBeforeForget = try Data(contentsOf: versionURL)
     XCTAssertEqual(versionStore.preference(for: file), .remembered("source-a"))
     XCTAssertTrue(versionStore.forget("source-a", for: file), "待核对期间应在本实例内临时跳过坏源")
-    XCTAssertEqual(defaults.data(forKey: versionKey), versionDataBeforeForget, "待核对期间 forget 不得改写磁盘")
+    XCTAssertEqual(try Data(contentsOf: versionURL), versionDataBeforeForget, "待核对期间 forget 不得改写磁盘")
     XCTAssertEqual(versionStore.preference(for: file), .automatic, "当前实例应跳过该坏源以允许换版重试")
     XCTAssertEqual(
       PlaybackVersionStore(profile: profile, defaults: defaults).preference(for: file), .remembered("source-a"),
@@ -214,7 +220,7 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertTrue(api.session.canMaintainAccount)
 
     _ = trackStore.memory(for: workKey, serverKey: nativeKey)
-    XCTAssertNotEqual(defaults.data(forKey: trackMemoryKey), rawBeforeMergeRead, "核实后读时合并应写回磁盘")
+    XCTAssertNotEqual(try Data(contentsOf: trackURL), rawBeforeMergeRead, "核实后读时合并应写回磁盘")
     XCTAssertTrue(versionStore.forget("source-a", for: file))
     XCTAssertEqual(versionStore.preference(for: file), .automatic)
     XCTAssertEqual(
@@ -422,6 +428,29 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertEqual(
       PlaybackVersionStore(profile: profile, defaults: defaults).preference(for: fileB), .remembered("source-b"),
       "核实结果切换为另一 owner 时，旧实例不得把待核对跳过项落盘覆盖原记录")
+  }
+
+  func testFailedVersionFlushKeepsSkippingUntilRemovalSucceeds() async throws {
+    let manager = try await makePendingVerifiedSession()
+    let api = manager.current
+    let profile = try XCTUnwrap(api.profileKey)
+    let legacy = AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: profile)
+    let file = ServerFileRef(server: "emby", itemID: "1")
+    defaults.set(Data(#"[{"file":{"server":"emby","itemID":"1"},"sourceID":"gone"}]"#.utf8), forKey: legacy)
+    defaults.refusedRemoval = legacy
+    let versions = PlaybackVersionStore(accountData: api.accountData)
+    XCTAssertTrue(versions.forget("gone", for: file))
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
+    await api.verifyAccount()
+    XCTAssertTrue(api.session.canMaintainAccount)
+    XCTAssertEqual(versions.preference(for: file), .automatic)
+    XCTAssertTrue(api.accountData.isPlaybackVersionSkipped("gone", for: file))
+    let disk = PlaybackVersionStore(profile: profile, defaults: defaults)
+    XCTAssertEqual(disk.preference(for: file), .remembered("gone"))
+    defaults.refusedRemoval = nil
+    api.resumeAccountWork()
+    XCTAssertFalse(api.accountData.isPlaybackVersionSkipped("gone", for: file))
+    XCTAssertEqual(disk.preference(for: file), .automatic)
   }
 
   func testFirstUnverifiedSkippedPlaybackVersionStaysInMemoryAndDoesNotFlushDiskOnVerification() async throws {
@@ -961,13 +990,13 @@ final class AccountDataStoreTests: XCTestCase {
     let homeKey = AccountPreferenceID.homeLatestMediaServer.storageKey(profileKey: oldProfile)
     let hardKey = AccountPreferenceID.hardFilterRuleID.storageKey(profileKey: oldProfile)
     let trackSettingsKey = AccountPreferenceID.trackSettings.storageKey(profileKey: oldProfile)
-    let trackMemoryKey = AccountPreferenceID.trackMemory.storageKey(profileKey: oldProfile)
-    let versionKey = AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: oldProfile)
+    let trackURL = manager.accountData.playbackMemory.file(.trackMemory, profile: oldProfile)
+    let versionURL = manager.accountData.playbackMemory.file(.playbackVersionMemory, profile: oldProfile)
     let trialRuleKey = EpisodeTrialStorage.key(for: oldAccount, slot: .rule)
 
     let savedTrackSettings = defaults.data(forKey: trackSettingsKey)
-    let savedTrackMemory = defaults.data(forKey: trackMemoryKey)
-    let savedVersionMemory = defaults.data(forKey: versionKey)
+    let savedTrackMemory = try Data(contentsOf: trackURL)
+    let savedVersionMemory = try Data(contentsOf: versionURL)
     let savedTrialRule = defaults.data(forKey: trialRuleKey)
 
     var changeCountAfterInvalidation = 0
@@ -1009,8 +1038,8 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertEqual(defaults.array(forKey: sitesKey) as? [Int], [2])
     XCTAssertEqual(defaults.string(forKey: hardKey), "rule-a")
     XCTAssertEqual(defaults.data(forKey: trackSettingsKey), savedTrackSettings)
-    XCTAssertEqual(defaults.data(forKey: trackMemoryKey), savedTrackMemory)
-    XCTAssertEqual(defaults.data(forKey: versionKey), savedVersionMemory)
+    XCTAssertEqual(try Data(contentsOf: trackURL), savedTrackMemory)
+    XCTAssertEqual(try Data(contentsOf: versionURL), savedVersionMemory)
     XCTAssertEqual(defaults.data(forKey: trialRuleKey), savedTrialRule)
   }
 

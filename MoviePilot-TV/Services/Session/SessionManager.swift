@@ -78,6 +78,7 @@ final class SessionManager: ObservableObject {
   let accountData: AccountDataStore
   private let configuration: URLSessionConfiguration
   private let mediaStores: ServerMediaStores
+  private let notifyShelfChange: () -> Void
   @Published private(set) var current: APIService
   var session: APIServiceSessionState { current.session }
   private let changes = PassthroughSubject<APIServiceSessionState, Never>()
@@ -178,13 +179,15 @@ final class SessionManager: ObservableObject {
     store: SessionStore = SessionStore(),
     sessionConfiguration: URLSessionConfiguration = .ephemeral,
     serviceType: APIService.Type = APIService.self,
-    shelfStore: TopShelfSharedStore? = nil,
+    shelfStore: @escaping () throws -> TopShelfSharedStore? = { nil },
+    notifyShelfChange: @escaping () -> Void = { TVTopShelfContentProvider.topShelfContentDidChange() },
     searchSuggestionURL: URL? = nil,
     mediaStores: ServerMediaStores = ServerMediaStores(),
     retainsAccounts: Bool = false
   ) {
     self.retainsAccounts = retainsAccounts
     self.mediaStores = mediaStores
+    self.notifyShelfChange = notifyShelfChange
     self.store = store
     self.accountData = AccountDataStore(
       defaults: store.defaults, shelfStore: shelfStore, searchSuggestionURL: searchSuggestionURL)
@@ -661,14 +664,20 @@ final class SessionManager: ObservableObject {
   }
 
   /// 主屏共享区实际启用本实例后，才替换上一次的清理依据。
-  func didActivateShelf(for state: APIServiceSessionState) {
-    guard state.instanceID == session.instanceID, let account = state.account, let recordID else { return }
+  @discardableResult
+  func didActivateShelf(for state: APIServiceSessionState) -> Bool {
+    guard state.instanceID == session.instanceID, let account = state.account else { return false }
+    guard let recordID else { return !retainsAccounts }
     var index = store.index
     guard let i = index.accounts.firstIndex(where: { $0.id == recordID }),
-      index.accounts[i].loginID == loginID, index.accounts[i].cleanupIdentity == account,
-      index.accounts[i].imageNamespace != state.imageNamespace else { return }
+      index.accounts[i].loginID == loginID, index.accounts[i].cleanupIdentity == account else { return false }
+    if index.accounts[i].imageNamespace == state.imageNamespace { return true }
     index.accounts[i].imageNamespace = state.imageNamespace
-    if !store.saveIndex(index) { Logger.warning("[Session] 无法更新主屏清理依据") }
+    guard store.saveIndex(index) else {
+      Logger.warning("[Session] 无法更新主屏清理依据")
+      return false
+    }
+    return true
   }
 
   /// 移除账号使用确认过的目标行。未核实过归属时只清偏好，不猜测搜索和试看的分区。
@@ -683,7 +692,7 @@ final class SessionManager: ObservableObject {
   }
 
   private func clearAccountData(profileKey: String, owner: AccountOwner?, row: StoredAccount?) async throws {
-    accountData.clearPreferences(for: profileKey)
+    guard accountData.clearPreferences(for: profileKey, row: row) else { throw CocoaError(.fileWriteUnknown) }
     guard let owner else { return }
     let account = AccountIdentity(profileKey: profileKey, owner: owner)
     var state = session
@@ -997,8 +1006,18 @@ extension SessionManager {
     return true
   }
 
-  private func withdrawShelf(for row: StoredAccount) {
-    if accountData.withdrawShelf(for: row) { TVTopShelfContentProvider.topShelfContentDidChange() }
+  /// 主屏属于另一账号时无须撤回。共享存储无法访问时保留账号行供重试。
+  @discardableResult
+  private func withdrawShelf(for row: StoredAccount) -> Bool {
+    do {
+      if try accountData.withdrawShelf(for: row) { notifyShelfChange() }
+      return true
+    } catch {
+      // 旧快照可能已经移走，只有写入空状态失败。此时重试不会再匹配旧快照。
+      notifyShelfChange()
+      Logger.error("[TopShelf] 未能撤下原账号的主屏内容")
+      return false
+    }
   }
 
   /// 对话框固定的登录未变时，允许首次核对补齐归属，拒绝已经确认的归属发生变化。
@@ -1022,6 +1041,10 @@ extension SessionManager {
     let isCurrent = recordID == row.id
     let id = row.id
     beganChoosingAccount()
+    guard withdrawShelf(for: row) else {
+      accountOperationFailed.send(.removal)
+      return false
+    }
     guard store.revokeConsent(for: row.profileKey) else {
       Logger.error("[Session] 未能清除个人授权，保留账号")
       accountOperationFailed.send(.removal)
@@ -1035,11 +1058,12 @@ extension SessionManager {
       storageLocation = .tombstone
     }
     let registered = accountData.beginRemoval(of: row)
-    withdrawShelf(for: row)
     var next = store.index
     if registered {
       next.accounts.removeAll { $0.id == id }
       if next.lastUsedID == id { next.lastUsedID = nil }
+    } else if let i = next.accounts.firstIndex(where: { $0.id == id }) {
+      next.accounts[i].reason = .signedOut
     }
     if next.restoreID == id { next.restoreID = nil }
     let saved = store.saveIndex(next)

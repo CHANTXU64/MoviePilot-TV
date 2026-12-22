@@ -5,10 +5,10 @@ import XCTest
 @testable import MoviePilot_TV
 
 private final class AppGroupFileManager: FileManager, @unchecked Sendable {
-  let container: URL
+  let container: URL?
   var requestedGroup: String?
 
-  init(container: URL) {
+  init(container: URL?) {
     self.container = container
     super.init()
   }
@@ -40,9 +40,19 @@ final class TopShelfSharedTests: XCTestCase {
       let bundle = try configurationBundle(group: value)
       let fileManager = AppGroupFileManager(container: FileManager.default.temporaryDirectory)
       XCTAssertNil(TopShelfSharedStore.appGroupStore(fileManager: fileManager, bundle: bundle))
+      XCTAssertNil(try TopShelfSharedStore.openAppGroupStore(fileManager: fileManager, bundle: bundle))
       XCTAssertNil(fileManager.requestedGroup)
       XCTAssertNil(TopShelfCredentials.query("session", bundle: bundle))
     }
+  }
+
+  func testConfiguredButInaccessibleGroupReportsCleanupFailure() throws {
+    let identifier = "group.com.example.shared"
+    let bundle = try configurationBundle(group: identifier)
+    let fileManager = AppGroupFileManager(container: nil)
+    XCTAssertThrowsError(try TopShelfSharedStore.openAppGroupStore(fileManager: fileManager, bundle: bundle))
+    XCTAssertEqual(fileManager.requestedGroup, identifier)
+    XCTAssertNil(TopShelfSharedStore.appGroupStore(fileManager: fileManager, bundle: bundle))
   }
 
   func testBuiltAppAndExtensionUseTheSameExpandedGroup() throws {

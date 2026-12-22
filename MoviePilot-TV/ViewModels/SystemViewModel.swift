@@ -229,14 +229,33 @@ class SystemViewModel: ObservableObject {
     case versions = "清除选版记忆"
   }
 
+  @Published private(set) var playbackMemoryStatusLine: String?
+
+  private func reloadPlaybackMemoryStatus() {
+    let dates = apiService.accountData.playbackMemoryLossDates()
+    guard let latest = dates.values.max() else {
+      playbackMemoryStatusLine = nil
+      return
+    }
+    let kinds = dates.filter { Calendar.current.isDate($0.value, inSameDayAs: latest) }
+    let name = kinds.count == 2 ? "选轨和选版" : (kinds[.trackMemory] != nil ? "选轨" : "选版")
+    let date = latest.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh_CN")))
+    playbackMemoryStatusLine = "\(date)发现\(name)记忆丢失"
+  }
+
   func clearPlaybackMemory(_ memory: PlaybackMemory, for snapshot: APIServiceSessionSnapshot) {
     guard apiService.isSessionUnchanged(from: snapshot),
       let trackPartitionID, trackPartitionID == apiService.accountData.preferencePartitionID
     else { return }
-    switch memory {
+    let cleared = switch memory {
     case .tracks: TrackMemoryStore(accountData: apiService.accountData).clear()
     case .versions: PlaybackVersionStore(accountData: apiService.accountData).clear()
     }
+    guard cleared else {
+      playbackMemoryStatusLine = "\(memory.rawValue)未完成，请重试"
+      return
+    }
+    reloadPlaybackMemoryStatus()
   }
 
   private func reloadTrackSettings() {
@@ -320,6 +339,7 @@ class SystemViewModel: ObservableObject {
   /// 进入「播放」设置页时重读。
   func reloadPlaybackSettings() {
     reloadTrackSettings()
+    reloadPlaybackMemoryStatus()
     let enabled = PlaybackPreferences.isInAppPlaybackEnabled
     if inAppPlaybackEnabled != enabled { inAppPlaybackEnabled = enabled }
     let upscales = PlaybackPreferences.upscalesFullHDVideo
@@ -438,6 +458,7 @@ class SystemViewModel: ObservableObject {
         let partitionID = self.apiService.accountData.preferencePartitionID
         if self.trackPartitionID != partitionID {
           self.reloadTrackSettings()
+          self.reloadPlaybackMemoryStatus()
         }
       }
       .store(in: &cancellables)

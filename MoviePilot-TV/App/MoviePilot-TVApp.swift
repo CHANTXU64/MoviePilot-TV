@@ -15,7 +15,7 @@ struct MoviePilot_TVApp: App {
     }
     Self.bootstrapLogging()
     let manager = SessionManager(
-      shelfStore: TopShelfSharedStore.appGroupStore(),
+      shelfStore: { try TopShelfSharedStore.openAppGroupStore() },
       searchSuggestionURL: SearchSuggestionStore.defaultStorageURL, retainsAccounts: true)
     sessions = manager
     accountBook = SessionAccountBook(manager: manager)

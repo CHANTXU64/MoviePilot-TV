@@ -217,6 +217,7 @@ struct SystemView: View {
     }
     .task(id: shouldCheckVersions) {
       guard shouldCheckVersions else { return }
+      if activePage == .playback { viewModel.reloadPlaybackSettings() }
       async let appUpdate: Void = viewModel.checkAppUpdateIfNeeded()
       async let compatibility: Void = viewModel.checkCompatibilityManifestIfNeeded()
       _ = await (appUpdate, compatibility)
@@ -308,8 +309,11 @@ struct SystemView: View {
   }
 
   private func preview(for page: SystemSettingsPage, focusedItem: SystemSettingsFocus?) -> some View {
-    // 状态区只在根页面显示；进入二级页面时左侧说明属于那一页，跟着显示会显得乱。
-    let statusLines = page == .root ? viewModel.versionStatusLines : []
+    let statusLines: [String] = switch page {
+    case .root: viewModel.versionStatusLines
+    case .playback: viewModel.playbackMemoryStatusLine.map { [$0] } ?? []
+    default: []
+    }
 
     return VStack(spacing: 0) {
       // 聚焦账号时，图标换成这个账号的大头像；账号页再列出服务器、身份和登录信息。

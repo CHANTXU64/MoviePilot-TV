@@ -45,11 +45,14 @@ final class AccountSwitchingTests: XCTestCase {
     return RemovalDefaults(suiteName: suite)!
   }()
 
-  private func launch() -> SessionManager {
+  private func launch(
+    shelfStore: (() throws -> TopShelfSharedStore?)? = nil, notifyShelfChange: @escaping () -> Void = {}
+  ) -> SessionManager {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [SessionRefreshURLProtocol.self]
     return SessionManager(store: SessionStore(defaults: defaults, keychain: keychain),
-      sessionConfiguration: configuration, shelfStore: shelf,
+      sessionConfiguration: configuration, shelfStore: shelfStore ?? { [shelf] in shelf },
+      notifyShelfChange: notifyShelfChange,
       searchSuggestionURL: root.appendingPathComponent("suggestions"), retainsAccounts: true)
   }
 
@@ -561,6 +564,256 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(restarted.store.restoreAccount(b.id)?.state.token, "token-2")
   }
 
+  func testSignOutRejectsOldKeychainRecordEvenWhenBothInvalidationWritesFail() throws {
+    let manager = launch()
+    let other = try login(manager, id: 2)
+    let row = try login(manager, id: 1)
+    defaults.blockedWrite = SessionStore.markerKey(row.id)
+    keychain.canDelete = false
+    manager.logout()
+    let restarted = launch()
+    let accounts = book(restarted)
+    XCTAssertEqual(restarted.store.index.account(row.id)?.reason, .signedOut)
+    XCTAssertEqual(restarted.store.marker(for: row.id)?.storage, .keychain)
+    XCTAssertNotNil(keychain.items[SessionStore.recordKey(row.id)])
+    XCTAssertNil(restarted.store.savedStorage(for: row.id))
+    XCTAssertNil(restarted.store.restoreAccount(row.id))
+    XCTAssertEqual(accounts.switchAccount(to: row.id)?.credential, .needsSignIn(.signedOut))
+    XCTAssertNil(restarted.current.token)
+    XCTAssertNil(accounts.switchAccount(to: other.id))
+    XCTAssertEqual(restarted.current.token, "token-2")
+  }
+
+  func testPreferenceDeleteFailureKeepsRowForRetryBeforeReadding() throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let notifications = NotificationManager(manager: manager)
+    let row = try login(manager, id: 1)
+    let key = AccountPreferenceID.focusEmphasis.storageKey(profileKey: row.profileKey)
+    manager.current.accountData.setBool(true, for: .focusEmphasis)
+    defaults.blocked = key
+    XCTAssertFalse(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
+    XCTAssertTrue(notifications.isShowing)
+    XCTAssertTrue(defaults.bool(forKey: key))
+    XCTAssertNil(manager.session.token)
+    let restarted = launch()
+    let rows = book(restarted)
+    let target = try XCTUnwrap(rows.account(row.id))
+    XCTAssertEqual(target.credential, .needsSignIn(.signedOut))
+    defaults.blocked = nil
+    XCTAssertTrue(rows.remove(target))
+    XCTAssertNil(defaults.object(forKey: key))
+    let replacement = try login(restarted, id: 1)
+    XCTAssertNotEqual(row.id, replacement.id)
+    XCTAssertFalse(restarted.focusEmphasisEnabled)
+  }
+
+  func testLegacyMemoryDeleteFailureCannotFinishAccountRemovalOrResurrectChoices() throws {
+    let initial = launch()
+    let row = try login(initial, id: 1)
+    let key = AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: row.profileKey)
+    let old = Data(#"[{"file":{"server":"Emby","itemID":"1"},"sourceID":"old"}]"#.utf8)
+    defaults.set(old, forKey: key)
+    defaults.blocked = key
+    let manager = launch()
+    let accounts = book(manager)
+    let file = ServerFileRef(server: "Emby", itemID: "1")
+    XCTAssertEqual(PlaybackVersionStore(accountData: manager.current.accountData).preference(for: file), .remembered("old"))
+    XCTAssertFalse(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
+    XCTAssertEqual(defaults.data(forKey: key), old)
+    defaults.blocked = nil
+    let retry = launch()
+    let rows = book(retry)
+    XCTAssertNil(defaults.data(forKey: key))
+    XCTAssertTrue(rows.remove(try XCTUnwrap(rows.account(row.id))))
+    try login(retry, id: 1)
+    XCTAssertEqual(PlaybackVersionStore(accountData: retry.current.accountData).preference(for: file), .automatic)
+  }
+
+  func testLossDateWriteFailureLeavesEvidenceForNextLaunch() throws {
+    let manager = launch()
+    let row = try login(manager, id: 1)
+    let tracks = TrackMemoryStore(accountData: manager.current.accountData)
+    tracks.remember(.subtitle(nil), for: .server(name: "Emby", type: "movie", id: "1"))
+    try FileManager.default.removeItem(at: manager.accountData.playbackMemory.directory)
+    let key = AccountPreferenceID.trackMemory.storageKey(profileKey: row.profileKey)
+    defaults.blockedWrite = "missing." + key
+    let settings = SystemViewModel(apiService: manager.current)
+    settings.reloadPlaybackSettings()
+    XCTAssertNil(defaults.object(forKey: "missing." + key))
+    XCTAssertTrue(defaults.bool(forKey: "saved." + key))
+    defaults.blockedWrite = nil
+    let restarted = launch()
+    let next = SystemViewModel(apiService: restarted.current)
+    next.reloadPlaybackSettings()
+    XCTAssertTrue(try XCTUnwrap(next.playbackMemoryStatusLine).contains("发现选轨记忆丢失"))
+    XCTAssertFalse(defaults.bool(forKey: "saved." + key))
+  }
+
+  func testBlockedMemoryMarkerDeleteReportsFailureAndRetriesFromPlaybackSettings() throws {
+    let manager = launch()
+    let row = try login(manager, id: 1)
+    let settings = SystemViewModel(apiService: manager.current)
+    let tracks = TrackMemoryStore(accountData: manager.current.accountData)
+    let key = TrackMemoryStore.Key.server(name: "Emby", type: "movie", id: "1")
+    tracks.remember(.subtitle(nil), for: key)
+    defaults.blocked = "saved." + AccountPreferenceID.trackMemory.storageKey(profileKey: row.profileKey)
+    let snapshot = manager.current.sessionSnapshot()
+    settings.clearPlaybackMemory(.tracks, for: snapshot)
+    XCTAssertEqual(settings.playbackMemoryStatusLine, "清除选轨记忆未完成，请重试")
+    XCTAssertEqual(tracks.memory(for: key).subtitle, .off)
+    defaults.blocked = nil
+    settings.clearPlaybackMemory(.tracks, for: snapshot)
+    XCTAssertNil(settings.playbackMemoryStatusLine)
+    XCTAssertEqual(tracks.memory(for: key), TrackMemory())
+  }
+
+  func testFailedMemoryFileDeletionPreservesLossHistoryAndReportsFailure() throws {
+    let manager = launch()
+    let row = try login(manager, id: 1)
+    let settings = SystemViewModel(apiService: manager.current)
+    let versions = PlaybackVersionStore(accountData: manager.current.accountData)
+    let file = ServerFileRef(server: "Emby", itemID: "1")
+    let url = manager.accountData.playbackMemory.file(.playbackVersionMemory, profile: row.profileKey)
+    versions.remember("old", for: file)
+    try FileManager.default.removeItem(at: url)
+    versions.remember("new", for: file)
+    let date = try XCTUnwrap(manager.current.accountData.playbackMemoryLossDates()[.playbackVersionMemory])
+    let folder = url.deletingLastPathComponent().path
+    let snapshot = manager.current.sessionSnapshot()
+    do {
+      try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder)
+      defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder) }
+      settings.clearPlaybackMemory(.versions, for: snapshot)
+      XCTAssertEqual(settings.playbackMemoryStatusLine, "清除选版记忆未完成，请重试")
+      XCTAssertEqual(versions.preference(for: file), .remembered("new"))
+      XCTAssertEqual(manager.current.accountData.playbackMemoryLossDates()[.playbackVersionMemory], date)
+    }
+    settings.clearPlaybackMemory(.versions, for: snapshot)
+    XCTAssertNil(settings.playbackMemoryStatusLine)
+    XCTAssertEqual(versions.preference(for: file), .automatic)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+  }
+
+  func testEvictingLastChoiceDoesNotFlagCacheLossOrEraseEarlierLossDate() throws {
+    let manager = launch()
+    let row = try login(manager, id: 1)
+    let settings = SystemViewModel(apiService: manager.current)
+    let tracks = TrackMemoryStore(accountData: manager.current.accountData)
+    let versions = PlaybackVersionStore(accountData: manager.current.accountData)
+    let key = TrackMemoryStore.Key.server(name: "Emby", type: "movie", id: "1")
+    let file = ServerFileRef(server: "Emby", itemID: "1")
+    let files = manager.accountData.playbackMemory
+    tracks.remember(.audio(PlayerTrack(id: 1, language: "en", codec: "aac")), for: key)
+    versions.remember("gone", for: file)
+    XCTAssertTrue(tracks.forgetAudio(for: key))
+    XCTAssertTrue(versions.forget("gone", for: file))
+    for kind in PlaybackMemoryFiles.kinds {
+      XCTAssertFalse(FileManager.default.fileExists(atPath: files.file(kind, profile: row.profileKey).path))
+    }
+    try FileManager.default.removeItem(at: files.directory)
+    settings.reloadPlaybackSettings()
+    XCTAssertNil(settings.playbackMemoryStatusLine)
+
+    versions.remember("first", for: file)
+    try FileManager.default.removeItem(at: files.directory)
+    settings.reloadPlaybackSettings()
+    let notice = try XCTUnwrap(settings.playbackMemoryStatusLine)
+    versions.remember("second", for: file)
+    XCTAssertTrue(versions.forget("second", for: file))
+    settings.reloadPlaybackSettings()
+    XCTAssertEqual(settings.playbackMemoryStatusLine, notice)
+  }
+
+  func testPlaybackSettingsKeepLossDateThroughNewChoicesAndClearOnlyAffectedHistory() throws {
+    let manager = launch()
+    let row = try login(manager, id: 1)
+    let settings = SystemViewModel(apiService: manager.current)
+    settings.reloadPlaybackSettings()
+    XCTAssertNil(settings.playbackMemoryStatusLine)
+    let tracks = TrackMemoryStore(accountData: manager.current.accountData)
+    let versions = PlaybackVersionStore(accountData: manager.current.accountData)
+    let key = TrackMemoryStore.Key.server(name: "Emby", type: "movie", id: "1")
+    let file = ServerFileRef(server: "Emby", itemID: "1")
+    tracks.remember(.subtitle(nil), for: key)
+    versions.remember("original", for: file)
+    settings.reloadPlaybackSettings()
+    XCTAssertNil(settings.playbackMemoryStatusLine)
+    let files = manager.accountData.playbackMemory
+    try FileManager.default.removeItem(at: files.file(.playbackVersionMemory, profile: row.profileKey))
+    versions.remember("new", for: file)
+    let date = try XCTUnwrap(manager.current.accountData.playbackMemoryLossDates()[.playbackVersionMemory])
+    let restarted = launch()
+    let restored = SystemViewModel(apiService: restarted.current)
+    restored.reloadPlaybackSettings()
+    XCTAssertTrue(try XCTUnwrap(restored.playbackMemoryStatusLine).contains("发现选版记忆丢失"))
+    XCTAssertEqual(restarted.current.accountData.playbackMemoryLossDates()[.playbackVersionMemory], date)
+    try FileManager.default.removeItem(at: files.directory)
+    restored.reloadPlaybackSettings()
+    XCTAssertTrue(try XCTUnwrap(restored.playbackMemoryStatusLine).contains("发现选轨和选版记忆丢失"))
+    let snapshot = restarted.current.sessionSnapshot()
+    restored.clearPlaybackMemory(.versions, for: snapshot)
+    XCTAssertTrue(try XCTUnwrap(restored.playbackMemoryStatusLine).contains("发现选轨记忆丢失"))
+    restored.clearPlaybackMemory(.tracks, for: snapshot)
+    XCTAssertNil(restored.playbackMemoryStatusLine)
+    PlaybackVersionStore(accountData: restarted.current.accountData).remember("ok", for: file)
+    restored.clearPlaybackMemory(.versions, for: snapshot)
+    restored.reloadPlaybackSettings()
+    XCTAssertNil(restored.playbackMemoryStatusLine)
+  }
+
+  func testMissingMemoryNoticeIsScopedToTheAccountAndClearedOnRemoval() throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let first = try login(manager, id: 1)
+    let file = ServerFileRef(server: "Emby", itemID: "1")
+    PlaybackVersionStore(accountData: manager.current.accountData).remember("a", for: file)
+    try FileManager.default.removeItem(at: manager.accountData.playbackMemory.directory)
+    let firstSettings = SystemViewModel(apiService: manager.current)
+    firstSettings.reloadPlaybackSettings()
+    XCTAssertNotNil(firstSettings.playbackMemoryStatusLine)
+    try login(manager, id: 2)
+    XCTAssertNil(firstSettings.playbackMemoryStatusLine)
+    let secondSettings = SystemViewModel(apiService: manager.current)
+    secondSettings.reloadPlaybackSettings()
+    XCTAssertNil(secondSettings.playbackMemoryStatusLine)
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.account(first.id))))
+    try login(manager, id: 1)
+    let newSettings = SystemViewModel(apiService: manager.current)
+    newSettings.reloadPlaybackSettings()
+    XCTAssertNil(newSettings.playbackMemoryStatusLine)
+  }
+
+  func testPlaybackMemoryFilesStayIsolatedAcrossSwitchClearAndRemoval() throws {
+    let manager = launch()
+    let key = TrackMemoryStore.Key.server(name: "Emby", type: "movie", id: "1")
+    let file = ServerFileRef(server: "Emby", itemID: "1")
+    let audio = PlayerTrack(id: 1, language: "en", codec: "aac")
+    let first = try login(manager, id: 1)
+    TrackMemoryStore(accountData: manager.current.accountData).remember(.audio(audio), for: key)
+    PlaybackVersionStore(accountData: manager.current.accountData).remember("a", for: file)
+    let second = try login(manager, id: 2)
+    XCTAssertEqual(TrackMemoryStore(accountData: manager.current.accountData).memory(for: key), TrackMemory())
+    let versions = PlaybackVersionStore(accountData: manager.current.accountData)
+    XCTAssertEqual(versions.preference(for: file), .automatic)
+    versions.remember("b", for: file)
+    let restarted = launch()
+    let accounts = book(restarted)
+    XCTAssertNil(accounts.switchAccount(to: first.id))
+    restarted.finishAccountRestoration()
+    let tracks = TrackMemoryStore(accountData: restarted.current.accountData)
+    XCTAssertEqual(tracks.memory(for: key).audio, TrackFeatures(audio))
+    tracks.clear()
+    XCTAssertEqual(tracks.memory(for: key), TrackMemory())
+    XCTAssertEqual(PlaybackVersionStore(accountData: restarted.current.accountData).preference(for: file), .remembered("a"))
+    XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
+    XCTAssertNil(accounts.switchAccount(to: second.id))
+    restarted.finishAccountRestoration()
+    XCTAssertEqual(PlaybackVersionStore(accountData: restarted.current.accountData).preference(for: file), .remembered("b"))
+    try login(restarted, id: 1)
+    XCTAssertEqual(PlaybackVersionStore(accountData: restarted.current.accountData).preference(for: file), .automatic)
+  }
+
   func testTrialIntentWriteFailureKeepsRemovalRetriable() throws {
     let manager = launch()
     let accounts = book(manager)
@@ -605,6 +858,100 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertTrue(restarted.current.accountData.readTrialFlag(.filterGroupSeen, for: identity))
   }
 
+  func testUnavailableShelfCanBeReopenedToRetryRemovalWithoutRestart() throws {
+    let (_, row) = try seedPicker()
+    let namespace = row.imageNamespace
+    defer { TopShelfCredentials.delete(namespace) }
+    XCTAssertTrue(TopShelfCredentials.save("temporary", sessionID: namespace))
+    var accessible = false
+    let manager = launch(shelfStore: { [shelf] in
+      guard accessible else { throw CocoaError(.fileReadUnknown) }
+      return shelf
+    })
+    let accounts = book(manager)
+    let target = try XCTUnwrap(accounts.account(row.id))
+    XCTAssertTrue(accounts.awaitsLaunchSelection)
+    XCTAssertFalse(accounts.remove(target))
+    XCTAssertNotNil(manager.store.restoreAccount(row.id))
+    XCTAssertNotNil(accounts.account(row.id))
+    XCTAssertEqual(try shelf.loadState()?.activeSessionID, namespace)
+    XCTAssertNotNil(TopShelfCredentials.read(namespace))
+    accessible = true
+    XCTAssertTrue(accounts.remove(target))
+    XCTAssertNil(accounts.account(row.id))
+    XCTAssertNil(TopShelfCredentials.read(namespace))
+    XCTAssertEqual(try shelf.loadState(), .disabled(selection: nil))
+  }
+
+  func testRemovalNotifiesWhenOldShelfWasMovedButWritingDisabledStateFailed() throws {
+    let (_, row) = try seedPicker()
+    let broken = TopShelfSharedStore(containerURL: root, writeData: { _, _ in throw CocoaError(.fileWriteUnknown) })
+    var refreshes = 0
+    let manager = launch(shelfStore: { broken }, notifyShelfChange: { refreshes += 1 })
+    let accounts = book(manager)
+    let target = try XCTUnwrap(accounts.account(row.id))
+    XCTAssertFalse(accounts.remove(target))
+    XCTAssertNil(try shelf.loadState())
+    XCTAssertEqual(refreshes, 1)
+    XCTAssertNotNil(accounts.account(row.id))
+    XCTAssertTrue(accounts.remove(target))
+    XCTAssertNil(accounts.account(row.id))
+    XCTAssertEqual(refreshes, 1)
+  }
+
+  func testUnavailablePublicationLockKeepsAccountRemovableAfterRestart() throws {
+    let (_, removed) = try seedPicker()
+    let namespace = removed.imageNamespace
+    defer { TopShelfCredentials.delete(namespace) }
+    let configuration = TopShelfRefreshConfiguration(
+      sessionID: namespace, accountKey: removed.cleanupIdentity?.shelfKey, baseURL: server,
+      useImageCache: false, bangumiProxyEnabled: false, bangumiImageDomain: nil)
+    try shelf.saveState(TopShelfSharedState(schemaVersion: TopShelfSharedState.currentSchemaVersion,
+      activeSessionID: namespace, selection: TopShelfSelection(shelfID: "plugin/test", title: "榜单"),
+      snapshot: nil, refreshConfiguration: configuration))
+    XCTAssertTrue(TopShelfCredentials.save("temporary", sessionID: namespace))
+    let lock = shelf.stateFileURL.deletingLastPathComponent().appendingPathComponent("publication.lock")
+    try FileManager.default.removeItem(at: lock)
+    try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: false)
+    let manager = launch()
+    let accounts = book(manager)
+    let notifications = NotificationManager(manager: manager)
+    XCTAssertTrue(accounts.awaitsLaunchSelection)
+    XCTAssertFalse(accounts.remove(try XCTUnwrap(accounts.account(removed.id))))
+    XCTAssertTrue(notifications.isShowing)
+    XCTAssertNotNil(accounts.account(removed.id))
+    XCTAssertNotNil(manager.store.restoreAccount(removed.id))
+    try FileManager.default.removeItem(at: lock)
+    let restarted = launch()
+    let rows = book(restarted)
+    XCTAssertTrue(rows.remove(try XCTUnwrap(rows.account(removed.id))))
+    XCTAssertNil(rows.account(removed.id))
+    XCTAssertNil(TopShelfCredentials.read(namespace))
+    XCTAssertNil(try shelf.loadState()?.refreshConfiguration)
+    XCTAssertNil(try shelf.loadState()?.activeSessionID)
+  }
+
+  func testShelfDoesNotShareTokenUntilCleanupNamespaceIsPersisted() async throws {
+    let manager = launch()
+    let row = try login(manager, id: 1)
+    try login(manager, id: 1)
+    let next = manager.session.imageNamespace
+    XCTAssertNotEqual(next, row.imageNamespace)
+    var shared: [String] = []
+    let publisher = TopShelfManager(manager: manager, store: shelf,
+      fetchSources: { [] }, fetchRecommendations: { _ in [] },
+      storeToken: { _, id in shared.append(id); return true }, notifyChange: {})
+    defaults.blockedWrite = SessionStore.indexKey
+    await publisher.refreshNow()
+    XCTAssertTrue(shared.isEmpty)
+    XCTAssertNil(try shelf.loadState()?.refreshConfiguration)
+    XCTAssertEqual(manager.store.index.account(row.id)?.imageNamespace, row.imageNamespace)
+    defaults.blockedWrite = nil
+    await publisher.refreshNow()
+    XCTAssertEqual(shared.last, next)
+    XCTAssertEqual(manager.store.index.account(row.id)?.imageNamespace, next)
+  }
+
   func testCorruptShelfFileDoesNotLeaveRemovedAccountRefreshable() throws {
     shelf = TopShelfSharedStore(containerURL: root, persistentDefaults: defaults)
     let (other, removed) = try seedPicker()
@@ -621,7 +968,7 @@ final class AccountSwitchingTests: XCTestCase {
     let manager = launch()
     let accounts = book(manager)
     XCTAssertTrue(accounts.awaitsLaunchSelection)
-    XCTAssertFalse(manager.accountData.withdrawShelf(for: other))
+    XCTAssertFalse(try manager.accountData.withdrawShelf(for: other))
     XCTAssertNotNil(TopShelfCredentials.read(namespace))
     try FileManager.default.removeItem(at: shelf.stateFileURL)
     XCTAssertEqual(try shelf.loadState()?.refreshConfiguration, configuration)
@@ -939,9 +1286,9 @@ final class AccountSwitchingTests: XCTestCase {
     let replacement = try login(fresh, id: 1)
     try shelf.saveState(TopShelfSharedState(schemaVersion: TopShelfSharedState.currentSchemaVersion,
       activeSessionID: replacement.imageNamespace, selection: nil, snapshot: nil))
-    XCTAssertFalse(fresh.accountData.withdrawShelf(for: row))
+    XCTAssertFalse(try fresh.accountData.withdrawShelf(for: row))
     XCTAssertEqual(try shelf.loadState()?.activeSessionID, replacement.imageNamespace)
-    XCTAssertTrue(fresh.accountData.withdrawShelf(for: replacement))
+    XCTAssertTrue(try fresh.accountData.withdrawShelf(for: replacement))
     XCTAssertNil(try shelf.loadState()?.activeSessionID)
   }
 

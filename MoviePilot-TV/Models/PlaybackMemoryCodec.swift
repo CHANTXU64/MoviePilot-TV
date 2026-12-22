@@ -1,6 +1,6 @@
 import Foundation
 
-/// 选轨和选版记忆各自兼容旧 JSON，各自在下次写回时压缩整份数据。
+/// 文件和旧偏好共用压缩格式，未压缩的旧 JSON 仍可直接解码。
 nonisolated enum PlaybackMemoryCodec {
   /// 选轨、单条目选版和整剧选版分别保留最近的记录。
   static let entryLimit = 400
@@ -13,15 +13,19 @@ nonisolated enum PlaybackMemoryCodec {
     return try? (Data(payload) as NSData).decompressed(using: .lzfse) as Data
   }
 
+  static func packed(_ json: Data) throws -> Data {
+    let compressed = try (json as NSData).compressed(using: .lzfse) as Data
+    guard !compressed.isEmpty else { throw CocoaError(.fileWriteUnknown) }
+    return header + compressed
+  }
+
   static func write<T: Encodable>(
     _ value: T,
-    compress: (Data) throws -> Data = { try ($0 as NSData).compressed(using: .lzfse) as Data },
+    compress: (Data) throws -> Data = packed,
     save: (Data) -> Bool
   ) -> Bool {
     do {
-      let compressed = try compress(JSONEncoder().encode(value))
-      guard !compressed.isEmpty else { return false }
-      return save(header + compressed)
+      return try save(compress(JSONEncoder().encode(value)))
     } catch {
       Logger.warning("[Playback] 无法压缩播放记忆，保留原值")
       return false

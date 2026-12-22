@@ -34,13 +34,17 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
   static func appGroupStore(
     fileManager: FileManager = .default, bundle: Bundle = .main
   ) -> TopShelfSharedStore? {
-    guard
-      let appGroupIdentifier = appGroupIdentifier(in: bundle),
-      let containerURL = fileManager.containerURL(
-        forSecurityApplicationGroupIdentifier: appGroupIdentifier
-      ),
-      let defaults = UserDefaults(suiteName: appGroupIdentifier)
-    else { return nil }
+    try? openAppGroupStore(fileManager: fileManager, bundle: bundle)
+  }
+
+  /// 没有可用的共享组时不启用主屏。已配置的共享组暂时打不开时，账号清理必须能重试。
+  static func openAppGroupStore(
+    fileManager: FileManager = .default, bundle: Bundle = .main
+  ) throws -> TopShelfSharedStore? {
+    guard let id = appGroupIdentifier(in: bundle) else { return nil }
+    guard let containerURL = fileManager.containerURL(forSecurityApplicationGroupIdentifier: id),
+      let defaults = UserDefaults(suiteName: id)
+    else { throw CocoaError(.fileReadUnknown) }
     return TopShelfSharedStore(containerURL: containerURL, persistentDefaults: defaults)
   }
 
@@ -188,7 +192,10 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
   /// 即使随后 disabled state 写失败，扩展也无法再读取旧快照。
   @discardableResult
   func clearAccount(_ key: String?, imageNamespace: String? = nil) throws -> Bool {
-    try withPublicationLock {
+    func revoke(_ id: String) throws {
+      guard TopShelfCredentials.delete(id) else { throw CocoaError(.fileWriteUnknown) }
+    }
+    return try withPublicationLock {
       let published: TopShelfSharedState?
       do {
         published = try loadState()
@@ -202,20 +209,20 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
         published = recovery
       }
       guard let state = published else {
-        if let imageNamespace { TopShelfCredentials.delete(imageNamespace) }
+        if let imageNamespace { try revoke(imageNamespace) }
         return false
       }
       let publishedKey = state.snapshot?.refreshConfiguration?.accountKey ?? state.refreshConfiguration?.accountKey
       if let imageNamespace {
         guard state.activeSessionID == imageNamespace else {
-          TopShelfCredentials.delete(imageNamespace)
+          try revoke(imageNamespace)
           return false
         }
         if let publishedKey, key != publishedKey { return false }
       } else {
         guard let key, publishedKey == key else { return false }
       }
-      if let id = state.activeSessionID { TopShelfCredentials.delete(id) }
+      if let id = state.activeSessionID { try revoke(id) }
       try invalidateState(.disabled(selection: nil))
       return true
     }

@@ -1,0 +1,165 @@
+import CryptoKit
+import Foundation
+
+/// 每个偏好分区各有一份选轨和选版记忆。缓存被系统回收后按没有记忆处理。
+@MainActor
+struct PlaybackMemoryFiles {
+  static let kinds: [AccountPreferenceID] = [.trackMemory, .playbackVersionMemory]
+  private let defaults: UserDefaults
+  let directory: URL
+
+  #if TESTING
+    // 测试可同时使用多个独立偏好库，同一个库的播放器和重启后的管理器共用目录。
+    private static let testDirectories = NSMapTable<UserDefaults, NSURL>(
+      keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
+  #endif
+
+  init(defaults: UserDefaults) {
+    self.defaults = defaults
+    #if TESTING
+      if defaults !== UserDefaults.standard {
+        if let url = Self.testDirectories.object(forKey: defaults) {
+          directory = url as URL
+        } else {
+          directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+          Self.testDirectories.setObject(directory as NSURL, forKey: defaults)
+        }
+        return
+      }
+    #endif
+    directory = URL.cachesDirectory.appendingPathComponent("PlaybackMemory", isDirectory: true)
+  }
+
+  private func folder(for profile: String) -> URL {
+    let digest = SHA256.hash(data: Data(profile.utf8)).map { String(format: "%02x", $0) }.joined()
+    return directory.appendingPathComponent(digest, isDirectory: true)
+  }
+
+  func file(_ kind: AccountPreferenceID, profile: String) -> URL {
+    folder(for: profile).appendingPathComponent(kind.rawValue + ".mpm")
+  }
+
+  private func remove(_ url: URL) throws {
+    do { try FileManager.default.removeItem(at: url) }
+    catch CocoaError.fileNoSuchFile {}
+  }
+
+  func clear(profile: String) throws {
+    for kind in Self.kinds {
+      try clearFile(file(kind, profile: profile), key: kind.storageKey(profileKey: profile), clearHistory: true)
+    }
+    try remove(folder(for: profile))
+  }
+
+  /// 只在确认文件不存在时记下发现日期。读取受限或旧值还在时，不能断定记忆丢失。
+  private func checkForLoss(at url: URL, key: String) {
+    guard defaults.bool(forKey: "saved." + key), defaults.object(forKey: key) == nil else { return }
+    do {
+      _ = try FileManager.default.attributesOfItem(atPath: url.path)
+    } catch CocoaError.fileReadNoSuchFile {
+      let detected = Date()
+      defaults.set(detected, forKey: "missing." + key)
+      guard defaults.object(forKey: "missing." + key) as? Date == detected else { return }
+      defaults.removeObject(forKey: "saved." + key)
+    } catch {}
+  }
+
+  func lossDates(profile: String) -> [AccountPreferenceID: Date] {
+    var dates: [AccountPreferenceID: Date] = [:]
+    for kind in Self.kinds {
+      let key = kind.storageKey(profileKey: profile)
+      checkForLoss(at: file(kind, profile: profile), key: key)
+      dates[kind] = defaults.object(forKey: "missing." + key) as? Date
+    }
+    return dates
+  }
+
+  private func clearFile(_ url: URL, key: String, clearHistory: Bool) throws {
+    try removeDefault(key)
+    // 主动删除前先撤销文件存在标记，失败时恢复它。自动淘汰不清除之前的丢失日期。
+    let marker = "saved." + key
+    let expected = defaults.bool(forKey: marker)
+    if expected { try removeDefault(marker) }
+    do {
+      try remove(url)
+    } catch {
+      if expected { defaults.set(true, forKey: marker) }
+      throw error
+    }
+    if clearHistory { try removeDefault("missing." + key) }
+  }
+
+  /// 旧版淘汰最后一条记录后可能留下空数组，或两类选版记录都为空的对象。
+  private func isEmptyLegacyMemory(_ json: Data) -> Bool {
+    guard let value = try? JSONSerialization.jsonObject(with: json) else { return false }
+    if let entries = value as? [Any] { return entries.isEmpty }
+    guard let versions = value as? [String: [Any]], versions.count == 2 else { return false }
+    return versions["items"]?.isEmpty == true && versions["series"]?.isEmpty == true
+  }
+
+  /// 旧版可能留有不再登录的账号。只搬运字节，不合并作品或改变淘汰顺序。
+  func migrateLegacy() {
+    let keys = defaults.dictionaryRepresentation().keys
+    for kind in Self.kinds {
+      let prefix = kind.storageKey(profileKey: "")
+      for key in keys where key.hasPrefix(prefix) && key != prefix {
+        guard let legacy = defaults.data(forKey: key) else { continue }
+        let profile = String(key.dropFirst(prefix.count))
+        do {
+          let packed = legacy.starts(with: PlaybackMemoryCodec.header)
+          let url = file(kind, profile: profile)
+          if let json = PlaybackMemoryCodec.json(from: legacy), isEmptyLegacyMemory(json) {
+            try clearFile(url, key: key, clearHistory: false)
+            continue
+          }
+          let data = packed ? legacy : try PlaybackMemoryCodec.packed(legacy)
+          guard packed || PlaybackMemoryCodec.json(from: data) == legacy else { throw CocoaError(.fileReadCorruptFile) }
+          try write(data, to: url, legacyKey: key)
+        } catch {
+          Logger.warning("[Playback] 播放记忆迁移未完成，保留旧值供下次启动重试")
+        }
+      }
+    }
+  }
+
+  func read(_ kind: AccountPreferenceID, profile: String) -> Data? {
+    if let legacy = defaults.data(forKey: kind.storageKey(profileKey: profile)) { return legacy }
+    return try? Data(contentsOf: file(kind, profile: profile))
+  }
+
+  private func write(_ data: Data, to url: URL, legacyKey: String) throws {
+    // 用户可能在打开播放设置之前就重新选过音轨或版本。
+    checkForLoss(at: url, key: legacyKey)
+    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try data.write(to: url, options: .atomic)
+    if defaults.object(forKey: legacyKey) != nil {
+      // 删除旧值前先读回验证。中途退出时，偏好库里的原件仍然优先。
+      guard try Data(contentsOf: url) == data else { throw CocoaError(.fileWriteUnknown) }
+      try removeDefault(legacyKey)
+    }
+    if !defaults.bool(forKey: "saved." + legacyKey) { defaults.set(true, forKey: "saved." + legacyKey) }
+  }
+
+  private func removeDefault(_ key: String) throws {
+    defaults.removeObject(forKey: key)
+    guard defaults.object(forKey: key) == nil else { throw CocoaError(.fileWriteUnknown) }
+  }
+
+  func save(
+    _ data: Data?, for kind: AccountPreferenceID, profile: String, policy: AccountPreferenceWritePolicy = .userIntent
+  ) -> Bool {
+    let url = file(kind, profile: profile)
+    let key = kind.storageKey(profileKey: profile)
+    do {
+      if let data {
+        try write(data, to: url, legacyKey: key)
+      } else {
+        try clearFile(url, key: key, clearHistory: policy == .userIntent)
+      }
+      return true
+    } catch {
+      Logger.warning("[Playback] 无法更新播放记忆文件")
+      return false
+    }
+  }
+}

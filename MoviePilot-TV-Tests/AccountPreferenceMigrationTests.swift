@@ -264,6 +264,20 @@ final class AccountPreferenceMigrationTests: XCTestCase {
     XCTAssertEqual(manager.accountData.searchHistory.terms(for: fallback.key), [])
   }
 
+  func testClearingUnindexedProfileDoesNotGuessLegacyUsername() async throws {
+    let manager = launch()
+    login(manager, id: 2, owner: ownerB)
+    let historical = AccountIdentity(profileKey: server + "|user:1", owner: .verified(ownerA))
+    let key = AccountPreferenceID.focusEmphasis.storageKey(profileKey: historical.profileKey)
+    let activeLegacyKey = "defaultSearchSites_\(server)_user2"
+    defaults.set(true, forKey: key)
+    defaults.set([7], forKey: activeLegacyKey)
+    XCTAssertNil(manager.store.index.account(profile: historical.profileKey))
+    try await manager.clearAccountData(historical)
+    XCTAssertNil(defaults.object(forKey: key))
+    XCTAssertEqual(defaults.array(forKey: activeLegacyKey) as? [Int], [7])
+  }
+
   func testLivePreferencesResetTogetherAndIgnoreRetiredPages() throws {
     let manager = launch()
     login(manager, id: 1, owner: ownerA)
@@ -277,7 +291,12 @@ final class AccountPreferenceMigrationTests: XCTestCase {
     XCTAssertTrue(root.focusEmphasisEnabled)
     XCTAssertEqual(page.selectedLatestMediaServer, "library")
     XCTAssertEqual(page.selectedContinueWatchingServer, "library")
-    manager.accountData.clearPreferences(for: try XCTUnwrap(old.profileKey))
+    let profile = try XCTUnwrap(old.profileKey)
+    let row = try XCTUnwrap(manager.store.index.account(profile: profile))
+    let legacyKey = "defaultSearchSites_\(server)_user1"
+    defaults.set([7], forKey: legacyKey)
+    XCTAssertTrue(manager.accountData.clearPreferences(for: profile, row: row))
+    XCTAssertNil(defaults.object(forKey: legacyKey))
     XCTAssertEqual(page.selectedLatestMediaServer, "")
     XCTAssertEqual(page.selectedContinueWatchingServer, "")
     XCTAssertFalse(root.focusEmphasisEnabled)

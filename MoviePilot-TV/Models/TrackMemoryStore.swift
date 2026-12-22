@@ -260,6 +260,7 @@ struct TrackMemoryStore {
     #if TESTING
       case .standalone(let profile, let defaults):
         guard let profile else { return nil }
+        if id == .trackMemory { return PlaybackMemoryFiles(defaults: defaults).read(id, profile: profile) }
         return defaults.data(forKey: id.storageKey(profileKey: profile))
     #endif
     }
@@ -290,6 +291,9 @@ struct TrackMemoryStore {
     #if TESTING
       case .standalone(let profile, let defaults):
         guard let profile else { return false }
+        if id == .trackMemory {
+          return PlaybackMemoryFiles(defaults: defaults).save(data, for: id, profile: profile, policy: policy)
+        }
         let key = id.storageKey(profileKey: profile)
         if let data {
           defaults.set(data, forKey: key)
@@ -368,7 +372,9 @@ struct TrackMemoryStore {
 
   @discardableResult
   private func writeEntries(_ newValue: [Entry], policy: AccountPreferenceWritePolicy) -> Bool {
-    PlaybackMemoryCodec.write(Array(newValue.suffix(limit))) {
+    let entries = Array(newValue.suffix(limit))
+    if entries.isEmpty { return writeData(nil, for: .trackMemory, policy: policy) }
+    return PlaybackMemoryCodec.write(entries) {
       writeData($0, for: .trackMemory, policy: policy)
     }
   }
@@ -508,9 +514,11 @@ struct TrackMemoryStore {
     return (entry.memory, true, stored)
   }
 
-  func clear() {
+  @discardableResult
+  func clear() -> Bool {
+    guard writeData(nil, for: .trackMemory, policy: .userIntent) else { return false }
     if case .account(let scope) = storage { scope.clearSkippedAudio() }
-    writeData(nil, for: .trackMemory, policy: .userIntent)
+    return true
   }
 }
 

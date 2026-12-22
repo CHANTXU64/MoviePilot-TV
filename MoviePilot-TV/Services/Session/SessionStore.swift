@@ -262,7 +262,7 @@ final class SessionStore {
   }
 
   func restoreAccount(_ id: UUID, switching: Bool = false) -> InitialSession? {
-    guard let account = index.account(id) else { return nil }
+    guard let account = index.account(id), account.reason == nil else { return nil }
     let stored = marker(for: id)
     if stored?.storage != .userDefaults { defaults.removeObject(forKey: Self.recordKey(id)) }
     guard let marker = stored, marker.storage != .tombstone else { return nil }
@@ -445,7 +445,8 @@ final class SessionStore {
   }
 
   func savedStorage(for id: UUID) -> StoredSessionMarker.Storage? {
-    guard let storage = marker(for: id)?.storage, storage != .tombstone else { return nil }
+    guard let account = index.account(id), account.reason == nil,
+      let storage = marker(for: id)?.storage, storage != .tombstone else { return nil }
     return storage
   }
 

@@ -510,7 +510,7 @@ struct PlaybackVersionStore {
     #if TESTING
       case .standalone(let profile, let defaults):
         guard let profile else { return nil }
-        return defaults.data(forKey: AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: profile))
+        return PlaybackMemoryFiles(defaults: defaults).read(.playbackVersionMemory, profile: profile)
     #endif
     }
   }
@@ -525,13 +525,7 @@ struct PlaybackVersionStore {
     #if TESTING
       case .standalone(let profile, let defaults):
         guard let profile else { return false }
-        let key = AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: profile)
-        if let data {
-          defaults.set(data, forKey: key)
-        } else {
-          defaults.removeObject(forKey: key)
-        }
-        return true
+        return PlaybackMemoryFiles(defaults: defaults).save(data, for: .playbackVersionMemory, profile: profile, policy: policy)
     #endif
     }
   }
@@ -546,6 +540,7 @@ struct PlaybackVersionStore {
 
   private func save(_ memory: Memory, policy: AccountPreferenceWritePolicy) -> Bool {
     let trimmed = Memory(items: Array(memory.items.suffix(limit)), series: Array(memory.series.suffix(limit)))
+    if trimmed.items.isEmpty && trimmed.series.isEmpty { return writeData(nil, policy: policy) }
     return PlaybackMemoryCodec.write(trimmed) { writeData($0, policy: policy) }
   }
 
@@ -594,25 +589,28 @@ struct PlaybackVersionStore {
   /// 待核对期间不改写磁盘，仅在当前实例内存里跳过该坏源，返回是否已生效（已落盘或本实例已跳过）。
   @discardableResult
   func forget(_ sourceID: String, for file: ServerFileRef) -> Bool {
+    if removeIfUnchanged(sourceID, for: file) { return true }
+    guard case .account(let scope) = storage else { return false }
+    return scope.skipPlaybackVersion(sourceID, for: file)
+  }
+
+  /// 补写只在原记录已变化或删除落盘时完成。失败时继续保留当前实例的跳过项。
+  func removeIfUnchanged(_ sourceID: String, for file: ServerFileRef) -> Bool {
     guard hasStorage else { return false }
     var saved = memory
     guard let index = saved.items.firstIndex(where: { $0.file == file && $0.sourceID == sourceID }) else { return true }
     saved.items.remove(at: index)
-    if save(saved, policy: .maintenance) {
-      if case .account(let scope) = storage {
-        scope.clearSkippedPlaybackVersions(for: file)
-      }
-      return true
-    }
+    guard save(saved, policy: .maintenance) else { return false }
     if case .account(let scope) = storage {
-      return scope.skipPlaybackVersion(sourceID, for: file)
+      scope.clearSkippedPlaybackVersions(for: file)
     }
-    return false
+    return true
   }
 
-  func clear() {
-    if writeData(nil, policy: .userIntent), case .account(let scope) = storage {
-      scope.clearSkippedPlaybackVersions()
-    }
+  @discardableResult
+  func clear() -> Bool {
+    guard writeData(nil, policy: .userIntent) else { return false }
+    if case .account(let scope) = storage { scope.clearSkippedPlaybackVersions() }
+    return true
   }
 }
