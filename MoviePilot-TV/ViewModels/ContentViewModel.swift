@@ -770,6 +770,11 @@ class ContentViewModel: ObservableObject {
     else {
       lastAccountPermissionWarningKey = nil
       accountPermissionWarning = nil
+      // 权限恢复完整后忘掉上次的确认，以后再被撤销时重新提示。
+      let accountData = apiService.accountData
+      if accountData.data(for: .acknowledgedPermissionWarning) != nil {
+        accountData.setData(nil, for: .acknowledgedPermissionWarning, policy: .maintenance)
+      }
       return
     }
 

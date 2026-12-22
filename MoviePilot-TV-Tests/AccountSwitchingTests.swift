@@ -138,18 +138,24 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertNotNil(model.accountPermissionWarning, "旧弹窗的关闭回调不能确认别的账号")
 
     XCTAssertNil(accounts.switchAccount(to: limited.id))
-    let reduced = Token(access_token: "token-2", token_type: "bearer", super_user: FlexibleBool(false),
-      permissions: ["discovery": true], user_id: 2, user_name: "same", avatar: nil)
-    try manager.acceptProbe(from: manager.current, credential: manager.session.credentialID, user: reduced,
-      check: AccountCheck(owner: .owner(String(repeating: "a", count: 32)),
-        settings: GlobalSettings(BACKEND_VERSION: "v3.3.5")))
-    let changed = try XCTUnwrap(model.accountPermissionWarning)
-    XCTAssertEqual(changed.missingPermissions, [.search, .subscribe])
-    model.acknowledgeAccountPermissionWarning(changed)
+    func refresh(_ permissions: [String: Bool]) throws -> [UserPermissionKey]? {
+      let user = Token(access_token: "token-2", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: permissions, user_id: 2, user_name: "same", avatar: nil)
+      try manager.acceptProbe(from: manager.current, credential: manager.session.credentialID, user: user,
+        check: AccountCheck(owner: .owner(String(repeating: "a", count: 32)),
+          settings: GlobalSettings(BACKEND_VERSION: "v3.3.5")))
+      let warning = model.accountPermissionWarning
+      warning.map(model.acknowledgeAccountPermissionWarning)
+      return warning?.missingPermissions
+    }
+    XCTAssertEqual(try refresh(["discovery": true]), [.search, .subscribe])
+    XCTAssertNil(try refresh(["discovery": true, "search": true, "subscribe": true]))
+    XCTAssertEqual(try refresh(["discovery": true]), [.search, .subscribe], "权限恢复后再次撤销应重新提示")
 
+    XCTAssertEqual(try refresh(["discovery": true, "search": true]), [.subscribe])
     XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
     try login(manager, id: 2)
-    XCTAssertNotNil(model.accountPermissionWarning, "移除后重新添加按新账号提示")
+    XCTAssertEqual(model.accountPermissionWarning?.missingPermissions, [.subscribe], "移除后重新添加按新账号提示")
   }
 
   func testIndexWriteFailureDoesNotPromptForPasswordOrStopCurrentAccount() throws {
