@@ -319,17 +319,28 @@ final class HomeViewModelMediaServerLinkTests: XCTestCase {
     XCTAssertEqual(MediaLibraryAppLink.serverType(named: "Plex", in: servers), .plex)
   }
 
-  private func makeHome(admin: Bool = true) -> HomeViewModel {
+  private func makeHome(admin: Bool = true, version: String = "v3.3.2") -> HomeViewModel {
     let api = APIService.isolatedTestingInstance()
     api.currentUserForTesting = Token(
       access_token: "token", token_type: "bearer", super_user: FlexibleBool(admin),
       permissions: nil, user_id: 1, user_name: "home", avatar: nil)
-    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.2")
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: version)
     return HomeViewModel(apiService: api)
   }
 
-  func testNonAdminCannotOpenOrForwardAnEmbyLink() throws {
+  func testNonAdminCanOpenAndForwardAnEmbyLinkFrom332() throws {
     let home = makeHome(admin: false)
+    let item = try decodePlayItem(#"{"item_id":"42","server_id":"srv","server_type":"emby","title":"电影","type":"电影"}"#)
+    let expected = URL(string: "emby://items?serverId=srv&itemId=42")
+    XCTAssertTrue(home.canOpenMediaLibrary(item))
+    XCTAssertEqual(home.libraryJumpSnapshot(for: item, server: "mp", confirmedByNavigation: true)?.appLink, expected)
+    var opened: URL?
+    home.openMediaItem(item, using: OpenURLAction { opened = $0; return .handled }) { _ in XCTFail() }
+    XCTAssertEqual(opened, expected)
+  }
+
+  func testNonAdminCannotOpenOrForwardAnEmbyLinkBefore332() throws {
+    let home = makeHome(admin: false, version: "v3.3.1")
     let item = try decodePlayItem(#"{"item_id":"42","server_id":"srv","server_type":"emby","title":"电影","type":"电影"}"#)
     XCTAssertFalse(home.canOpenMediaLibrary(item))
     XCTAssertFalse(home.opensMediaServerApp(item, server: "mp"))

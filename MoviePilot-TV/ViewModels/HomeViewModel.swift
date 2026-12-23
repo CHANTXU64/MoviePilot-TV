@@ -269,7 +269,7 @@ class HomeViewModel: ObservableObject {
     let catalog: PlaybackServerCatalog?
     var failureReason: String?
     do {
-      catalog = try await apiService.sessionScope.playbackCoordinator.playbackServerCatalog(forceRefresh: true)
+      catalog = try await apiService.sessionScope.playbackCoordinator.playbackServerCatalog(forceRefresh: true, waitForConnections: false)
     } catch is CancellationError {
       return
     } catch {
@@ -934,7 +934,7 @@ class HomeViewModel: ObservableObject {
   func libraryJumpSnapshot(
     for item: MediaServerPlayItem, server: String, confirmedByNavigation: Bool
   ) -> LibraryJumpSnapshot? {
-    guard apiService.canRequestSuperUserEndpoints,
+    guard canReadMediaRows,
       let itemID = item.playbackItemID ?? trimmedNonEmpty([item.item_id?.value, item.raw_id?.value])
     else { return nil }
     var appLink: URL?
@@ -1113,7 +1113,7 @@ class HomeViewModel: ObservableObject {
   }
 
   func canOpenMediaLibrary(_ item: MediaServerPlayItem) -> Bool {
-    apiService.canRequestSuperUserEndpoints && Self.supportsMediaLibraryDeepLink(serverType: item.serverType)
+    canReadMediaRows && Self.supportsMediaLibraryDeepLink(serverType: item.serverType)
   }
 
   func openMediaItem(
@@ -1121,7 +1121,7 @@ class HomeViewModel: ObservableObject {
     using openURL: OpenURLAction,
     onFailure: @escaping (String) -> Void
   ) {
-    guard apiService.canRequestSuperUserEndpoints else { return }
+    guard canReadMediaRows else { return }
     let outcome = MediaLibraryAppLink.resolve(
       serverType: item.serverType, link: item.link, itemID: item.item_id?.value,
       serverID: item.server_id?.value, rawID: item.raw_id?.value)

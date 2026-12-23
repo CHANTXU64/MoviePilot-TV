@@ -1131,7 +1131,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     let configReadsBefore = Self.configReads()
 
     // 让身份读取停在读服务器配置那一步，期间换账号。
-    service.sessionScope.mediaServerConfigCache.invalidateAll()
+    service.mediaServerConfigCache.invalidateAll()
     let gate = DispatchSemaphore(value: 0)
     HomeContinueWatchingURLProtocol.stub.gateNextConfigRead(gate)
     let pending = Task { await viewModel.continueWatchingMediaInfo(for: item, server: "jellyfin") }
@@ -1275,7 +1275,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertTrue(viewModel.latestMediaServers.isEmpty && viewModel.continueWatchingServers.isEmpty)
 
     // 让再次进入的那一轮停在读配置那一步。
-    service.sessionScope.mediaServerConfigCache.invalidateAll()
+    service.mediaServerConfigCache.invalidateAll()
     let gate = DispatchSemaphore(value: 0)
     HomeContinueWatchingURLProtocol.stub.gateNextConfigRead(gate)
     let configReadsBefore = Self.configReads()

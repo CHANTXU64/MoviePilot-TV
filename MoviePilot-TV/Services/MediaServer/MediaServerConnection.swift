@@ -14,6 +14,8 @@ protocol MediaServerConnection: Sendable {
   var filePreparation: PlaybackFilePreparation { get }
   /// 异步补齐资料时，除播放作用域外还需核对原连接的读取条件。
   func validateForReading() throws
+  /// 连接可能只允许已经开始的电影或单集收尾。
+  var delegatedAuthorization: DelegatedPlaybackAuthorization? { get }
   /// MoviePilot 里这台服务器的配置名称
   var serverName: String { get }
   /// 已连接实例自己的服务器编号，用于核对 MoviePilot 返回的媒体库跳转目标。
@@ -242,6 +244,7 @@ extension MediaServerConnection {
   var serverID: String? { nil }
   var usesUserData: Bool { true }
   func validateForReading() throws {}
+  var delegatedAuthorization: DelegatedPlaybackAuthorization? { nil }
   func downloadSubtitle(_ track: ExternalSubtitle, limit: Int) async throws -> Data {
     throw PlaybackError.notFound
   }

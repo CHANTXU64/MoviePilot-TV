@@ -78,6 +78,14 @@ final class SessionManager: ObservableObject {
   let accountData: AccountDataStore
   private let configuration: URLSessionConfiguration
   private let mediaStores: ServerMediaStores
+
+  func backgroundClient(for state: APIServiceSessionState, login: any AuthenticationOwner) -> APIService {
+    let client = APIService(state: state, sessionConfiguration: configuration, cookies: [],
+      mediaStores: mediaStores, accountData: accountData)
+    client.backgroundLogin = login
+    return client
+  }
+
   private let notifyShelfChange: () -> Void
   @Published private(set) var current: APIService
   var session: APIServiceSessionState { current.session }
@@ -482,7 +490,7 @@ final class SessionManager: ObservableObject {
 
   /// 本次登录的保存选择按服务器和用户编号延续。账号分区还要核实 owner，
   /// 复用页面和缓存则还要核对有效权限。只有原凭据的首次核实可以原地打开分区。
-  private struct SessionTransition {
+  struct SessionTransition {
     let ownership: AccountOwnership
     let continuesLogin: Bool
     let reusesInstance: Bool
@@ -1018,6 +1026,7 @@ extension SessionManager {
       pendingPlaintextConsent = nil
       storageLocation = .tombstone
     }
+    current.removingAccount(id)
     let registered = accountData.beginRemoval(of: row)
     var next = store.index
     if registered {

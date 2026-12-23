@@ -99,7 +99,7 @@ class MediaDetailViewModel: ObservableObject {
   }
   /// 「跳转媒体库」按钮可点时打开的 App 深链。
   var libraryAppURL: URL? { libraryJumpState.url }
-  /// 管理员且条目在（或无法确认不在）可在应用内播放的服务器上时，应用内播放的目标。
+  /// 条目在（或无法确认不在）可在应用内播放的服务器上时，应用内播放的目标。
   @Published private(set) var inAppPlaybackTarget: PlaybackTarget?
   /// 电视剧集列表的按集播放和试看，应用内播放可用时才有；这部剧不在媒体库里时也有（每集都可以试看）。
   /// 入库查询结束后才给出，集列表据此查每集能不能播，不会在还不知道入库条目时先把每集都当成不在库。
@@ -289,7 +289,7 @@ class MediaDetailViewModel: ObservableObject {
     self.routeMedia = routeMedia ?? detail
     self.apiService = apiService
     self.libraryItemHint = libraryItemHint
-    self.libraryJumpSnapshot = apiService.canRequestSuperUserEndpoints ? libraryJumpSnapshot : nil
+    self.libraryJumpSnapshot = libraryJumpSnapshot
     self.now = now
     self.doubanLookups = doubanLookups ?? DefaultDoubanDiscussionLookups(apiService: apiService)
     self.siteFilter = SiteFilterViewModel(apiService: apiService)
@@ -449,7 +449,7 @@ class MediaDetailViewModel: ObservableObject {
   /// 仍由完整详情后的原有入库核对决定。
   private func installHintBasedHeaderState() {
     showsPlayButtonPlaceholder = libraryItemHint != nil && apiService.playbackAvailability.offers(mediaType: detail.type)
-    guard let snapshot = libraryJumpSnapshot, jumpSnapshotSupportsAppLink != false else { return }
+    guard apiService.playbackAvailability.canReadMediaRows, let snapshot = libraryJumpSnapshot, jumpSnapshotSupportsAppLink != false else { return }
     // 只有导航时已确认属于当前作品的精确深链才能首帧可点；按同名识别进来的卡片
     // 还要等详情页核对服务器和条目，避免跳到另一部同名作品。
     if let appLink = snapshot.appLink, snapshot.isConfirmedByNavigation {
@@ -463,6 +463,7 @@ class MediaDetailViewModel: ObservableObject {
   /// 应用内播放开关或后端版本变了：不再提供时立即收起播放入口；再重新查一次入库状态和播放目标，
   /// 可以提供时补回入口。正在进行的上一次查询被取代。
   private func inAppPlaybackAvailabilityDidChange() {
+    if !apiService.playbackAvailability.canReadMediaRows { setLibraryJumpState(.hidden) }
     if !apiService.playbackAvailability.isEnabled() {
       episodePlayback = nil
       inAppPlaybackTarget = nil
@@ -2105,9 +2106,9 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   private func loadMediaServerExists() async {
-    // 管理员关闭播放后仍要核对「跳转媒体库」。普通账号只为应用内播放核对入库状态。
+    // 关闭应用内播放后仍要核对「跳转媒体库」。
     let offersPlayback = apiService.playbackAvailability.offers(mediaType: detail.type)
-    guard detail.identity != nil, offersPlayback || apiService.canRequestSuperUserEndpoints else {
+    guard detail.identity != nil, apiService.playbackAvailability.canReadMediaRows else {
       endPendingLibraryJump()
       endPlayButtonPlaceholder()
       return
@@ -2216,10 +2217,10 @@ class MediaDetailViewModel: ObservableObject {
     case hidden
   }
 
-  /// 「跳转媒体库」的 App 深链。和媒体库页一样只对管理员（能读媒体服务器配置）提供：服务器类型按入库条目所在服务器的配置定，
+  /// 「跳转媒体库」的 App 深链。按入库条目所属的服务器确定类型，
   /// 服务器编号和播放地址和 Web 一样向 `/mediaserver/play` 要。确定不了类型、类型打不开或读不到时分别返回原因。
   private func resolveLibraryAppURL(for ref: MediaServerItemRef?) async -> LibraryAppURLResult {
-    guard apiService.canRequestSuperUserEndpoints else { return .hidden }
+    guard apiService.playbackAvailability.canReadMediaRows else { return .hidden }
     // 卡片快照和入库条目对得上、又带精确深链时直接复用：不再按条目编号逐台查 `/mediaserver/play`。
     if let ref, let snapshot = libraryJumpSnapshot, snapshot.matches(ref),
       let appLink = snapshot.appLink, jumpSnapshotSupportsAppLink != false

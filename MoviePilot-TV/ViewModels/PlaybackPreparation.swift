@@ -375,9 +375,45 @@ enum PlaybackSwitch {
     from origin: Origin, read: PlaybackProgressRead, resolver: EpisodeResolver
   ) async throws -> PreparedPlayback {
     let original = origin.playback
+    let connection = original.connection
+    if let access = connection.delegatedAuthorization {
+      if continues(original) {
+        return try await DelegatedPlaybackAuthorization.$continuing.withValue(access) {
+          try access.validate()
+          return try await prepare(from: origin, read: read, resolver: resolver, connection: connection)
+        }
+      }
+      // 换集也复用播放器。重新按目录选连接，不能把当前条目的收尾资格带到下一集。
+      return try await resolver.serverPool.withCatalog(policy: .preparation) { catalog in
+        let server = try catalog.serverForDirectItem(named: connection.serverName, destination: access.destination)
+        return try await resolver.serverPool.withConnection(to: server) { current in
+          try await prepare(from: origin, read: read, resolver: resolver, connection: current)
+        }
+      }
+    }
+    return try await prepare(from: origin, read: read, resolver: resolver, connection: connection)
+  }
+
+  private func continues(_ original: PreparedPlayback) -> Bool {
+    switch self {
+    case .item(let id, let sourceID, _, _): sourceID != nil && id == original.item.id
+    case .recovery(.previous(let target), _): target.item.id == original.item.id
+    case .part, .restart, .recovery: true
+    }
+  }
+
+  func canReplace(_ original: PreparedPlayback, with next: PreparedPlayback) -> Bool {
+    guard let access = next.connection.delegatedAuthorization, !access.permitsNewPlayback else { return true }
+    return access === original.connection.delegatedAuthorization && continues(original) && original.item.id == next.item.id
+      && access.canFinish
+  }
+
+  private func prepare(
+    from origin: Origin, read: PlaybackProgressRead, resolver: EpisodeResolver, connection: any MediaServerConnection
+  ) async throws -> PreparedPlayback {
+    let original = origin.playback
     switch self {
     case .restart(let versionID):
-      let connection = original.connection
       if let versionID {
         guard Self.alternatives(to: original).contains(where: { $0.id == versionID }) else {
           throw PlaybackError.notFound
@@ -411,7 +447,6 @@ enum PlaybackSwitch {
     case .part(let id, let start):
       return try await original.switchingPart(to: id, start: start, using: read)
     case .item(let id, let sourceID, let position, let episode):
-      let connection = original.connection
       let queued = episode.flatMap { requested in
         original.episode.map {
           QueuedEpisode(context: $0.context, episode: requested.episode, seasonEpisodes: requested.seasonEpisodes)

@@ -408,6 +408,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     let prewarmStore = PlaybackPrewarmStore(
       scope: pool.scope, serverPool: pool, timing: prewarmTiming, now: now)
     prewarm = prewarmStore
+    pool.activeConnection = { [weak self] in self?.session?.playback.connection }
+    pool.onAccessChange = { [weak self] in
+      self?.prewarm.invalidate()
+      self?.episodeResolver.invalidateEpisodeIndexes()
+    }
     prewarmCancellables = [
       watchStateUpdates.sink { [weak prewarmStore] _ in prewarmStore?.invalidate() },
       episodeResolver.episodeIndexRefreshes.sink { [weak prewarmStore] _ in prewarmStore?.invalidate() },
@@ -471,6 +476,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     var isWaitingForPrewarmForTesting: Bool { prewarm.resolvingWaitersForTesting > 0 }
   #endif
 
+  var canOpenMediaLibrary: Bool { apiService?.playbackAvailability.canReadMediaRows == true }
+
   private var allowsPlayback: Bool {
     apiService?.playbackAvailability.isEnabled(userEnabled: isEnabledInSettings()) == true
   }
@@ -510,8 +517,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   /// 播放用的服务器目录（首页、详情页判断应用内播放入口用）：列表从哪来由连接池统一决定，
   /// 页面不自己读 MoviePilot 的服务器配置。
-  func playbackServerCatalog(forceRefresh: Bool = false) async throws -> PlaybackServerCatalog {
-    try await serverPool.catalog(forceRefresh: forceRefresh)
+  func playbackServerCatalog(
+    forceRefresh: Bool = false, waitForConnections: Bool = true
+  ) async throws -> PlaybackServerCatalog {
+    try await serverPool.catalog(forceRefresh: forceRefresh, waitForConnections: waitForConnections)
   }
 
   func isCurrentDestination(_ destination: PlaybackServer.Destination) -> Bool {
@@ -692,7 +701,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 从后台回到前台：期间可能在媒体服务器 App 里看过（本应用收不到），作废集索引、通知每个详情页重读每集的已播放进度
   /// 和「继续播放」。只是短暂不活跃（没进后台）时不读；正在应用内播放时等播完一起通知（见 `endSession`）。
   func refreshWatchStateAfterReturningToForeground() {
-    if isInBackground { scope.returnedToForegroundAt = .now }
+    if isInBackground {
+      scope.returnedToForegroundAt = .now
+      serverPool.resetDelegatedConnectionChecks()
+    }
     isInBackground = false
     if returnsFromBackground { invalidateItemDetails() }
     guard returnsFromBackground, session == nil else { return }
@@ -1172,6 +1184,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     _ prepared: PreparedPlayback, target: PlaybackTarget, requested: ContinuousClock.Instant,
     prewarm: PlaybackPrewarmState?, progressExplained: Bool = false
   ) {
+    do { try prepared.connection.validateForReading() }
+    catch {
+      failPreparation(error, for: target)
+      return
+    }
     let session = PlaybackSession(
       prepared: prepared, startPosition: prepared.resumePosition ?? 0, reporter: reporter,
       trackStore: apiService.map { TrackMemoryStore(accountData: $0.accountData) } ?? .disabled,
@@ -1262,6 +1279,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         result = .discarded
       } else {
         switch outcome {
+        case .success(let prepared) where !request.canReplace(session.playback, with: prepared):
+          result = .failed("媒体服务器登录已变化，请重新选择要播放的单集")
         case .success(let prepared):
           session.replaceItem(with: prepared, startup: PlaybackStartup(requested: requested))
           result = .switched

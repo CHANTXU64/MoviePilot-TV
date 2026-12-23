@@ -27,7 +27,7 @@ final class EpisodeResolver {
     "“\(server)”上这部剧的核对结果正在更新，稍后再试"
   }
   private var scope: PlaybackScope { serverPool.scope }
-  private let serverPool: PlaybackServerPool
+  let serverPool: PlaybackServerPool
   private let reporter: PlaybackReporter
   private let episodeIndexes: CoalescingCache<String, ServerEpisodeIndex>
   /// 这部剧在 MoviePilot 的整理记录，各台服务器的集索引共用。键是“TMDB 编号|剧名”。
@@ -553,7 +553,8 @@ final class EpisodeResolver {
       permitsNumberPlayback: context.episodeGroup == nil && !connection.capabilities.contains(.reliableEpisodeIdentity),
       transferRecords: { [weak self] files in
         guard let self else { throw CancellationError() }
-        guard self.scope.apiService?.accessPolicy.canViewHistory == true else { return [] }
+        guard let api = self.scope.apiService,
+          api.accessPolicy.canViewHistory || api.adminSessionProxy?.isReady == true else { return [] }
         let fileKeys = Set(files.map { "\(Self.profileKey(connection))|\($0)" })
         return try await self.seriesTransferRecords(context, files: fileKeys, round: refresh)
       },
@@ -586,6 +587,7 @@ final class EpisodeResolver {
   ) async -> EpisodeEvidence {
     // 按连接身份分：服务器改了地址、换了用户或两台同名时，不沿用另一个连接的核对状态。
     guard Self.libraryManager(connection) != nil, scope.apiService?.canRequestSuperUserEndpoints == true
+      || connection.delegatedAuthorization?.permitsNewPlayback == true
     else { return EpisodeEvidence() }
     let roundKey = "\(Self.profileKey(connection))|\(tmdbID)"
     var evidence = EpisodeEvidence()
@@ -751,6 +753,13 @@ final class EpisodeResolver {
     else { return true }
     let access: TmdbAccess
     do {
+      if let proxy = scope.apiService?.adminSessionProxy {
+        try connection.validateForReading()
+        let result = try await proxy.supplement(request, directory: tmdbDirectory, deadline: deadline)
+        try connection.validateForReading()
+        tmdbLocale = result.locale
+        return result.complete
+      }
       guard scope.apiService?.canRequestSuperUserEndpoints == true else { return true }
       access = try await scope.withAPI { try await $0.fetchTmdbAccess() }
       tmdbLocale = access.locale
@@ -827,8 +836,15 @@ final class EpisodeResolver {
           try await $0.fetchEpisodeMatchTransferRecords(title: query, page: page, count: Self.transferRecordPageSize)
         }
       }
-      func read(_ query: String, after previous: TransferRecordQuery?) async throws -> TransferRecordQuery {
-        try await TransferRecordQuery.read(
+      @MainActor func read(_ query: String, after previous: TransferRecordQuery?) async throws -> TransferRecordQuery {
+        guard let api = self?.scope.apiService else { throw CancellationError() }
+        if !api.accessPolicy.canViewHistory {
+          guard let proxy = api.adminSessionProxy else { throw CancellationError() }
+          return try await proxy.transferRecords(
+            query: query, tmdbID: tmdbID, previous: previous, pageSize: Self.transferRecordPageSize,
+            pageLimit: Self.transferRecordPageLimit)
+        }
+        return try await TransferRecordQuery.read(
           query: query, tmdbID: tmdbID, previous: previous, pageSize: Self.transferRecordPageSize,
           pageLimit: Self.transferRecordPageLimit, fetch: fetch)
       }

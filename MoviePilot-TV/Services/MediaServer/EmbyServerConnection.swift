@@ -5,8 +5,11 @@ struct EmbyConnector: MediaServerConnector {
   let scope: PlaybackScope
   let previous: EmbyPlaybackAccount?
   let previousServerID: String?
+  var authorization: DelegatedPlaybackAuthorization? = nil
+  var verifiedBinding: EmbyAccountBinding? = nil
 
   @MainActor private func fetchBindings(server: String) async throws -> [EmbyAccountBinding] {
+    if let verifiedBinding { return [verifiedBinding] }
     guard EmbyAccountBinding.support(in: scope.apiService?.backendVersion ?? .unknown) == .supported else {
       return []
     }
@@ -60,7 +63,14 @@ struct EmbyConnector: MediaServerConnector {
     // 只有确认是旧版才能跳过绑定核对。版本待核实时沿用可信记录，没有记录则只读播放。
     let support = EmbyAccountBinding.support(in: scope.apiService?.backendVersion ?? .unknown)
     let effectiveBinding: EmbyAccountBinding?
-    if support == .legacy {
+    if authorization != nil {
+      guard support == .supported, fetched.count == 1, let binding = fetched.first,
+        binding.isReadable, binding.isPersonal,
+        users.filter({ $0.name == binding.remote_username }).count == 1,
+        scope.latestBinding(for: server.name) == binding.retainingUpdateTime(from: scope.latestBinding(for: server.name))
+      else { throw PlaybackError.noServerUser(server: server.name) }
+      effectiveBinding = binding
+    } else if support == .legacy {
       effectiveBinding = nil
     } else if fetched.count > 1 {
       // 重名不能授权回退用户。已经确认过的个人绑定仍须通过本轮 Users 核对。
@@ -74,8 +84,12 @@ struct EmbyConnector: MediaServerConnector {
     guard let account = EmbyPlaybackAccount(
       users: users, preferredNames: [preferredUserName, config.username], binding: effectiveBinding, previous: prior)
     else { throw PlaybackError.noServerUser(server: server.name) }
+    if authorization != nil, !account.usesUserData || account.confirmedID != account.userID {
+      throw PlaybackError.noServerUser(server: server.name)
+    }
     return EmbyServerConnection(
-      serverName: server.name, client: client, userID: account.userID, serverID: serverID, account: account)
+      serverName: server.name, client: client, userID: account.userID, serverID: serverID, account: account,
+      delegatedAuthorization: authorization)
   }
 }
 
@@ -87,6 +101,12 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   let userID: String
   private(set) var serverID: String? = nil
   private(set) var account: EmbyPlaybackAccount? = nil
+  private(set) var delegatedAuthorization: DelegatedPlaybackAuthorization? = nil
+
+  func validateForReading() throws {
+    try delegatedAuthorization?.validate()
+  }
+
   var usesUserData: Bool { account?.usesUserData ?? true }
   private var progressNotice: String? {
     guard !usesUserData else { return nil }
@@ -112,7 +132,12 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   }
 
   private func perform<T>(_ operation: MediaServerError.Operation, _ work: () async throws -> T) async throws -> T {
-    try await Self.perform(operation, on: serverName, work)
+    let playback = operation == .report || operation == .saveProgress
+    let management = operation == .readLibraries || operation == .refreshLibrary
+    try delegatedAuthorization?.validate(reporting: playback, management: management)
+    let result = try await Self.perform(operation, on: serverName, work)
+    try delegatedAuthorization?.validate(reporting: playback, management: management)
+    return result
   }
 
   func item(id: String, timeout: TimeInterval?) async throws -> ServerMediaItem? {

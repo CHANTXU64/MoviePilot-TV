@@ -353,6 +353,51 @@ class APIService: ObservableObject {
       .prepend(accessPolicy.ruleAccess).removeDuplicates().dropFirst().eraseToAnyPublisher()
   }
   weak var sessionManager: SessionManager?
+  weak var backgroundLogin: (any AuthenticationOwner)?
+  var authenticationOwner: (any AuthenticationOwner)? { backgroundLogin ?? sessionManager }
+
+  private var activeAdminProxy: AdminSessionProxy?
+  var adminSessionProxy: AdminSessionProxy? {
+    guard isValid, !canRequestSuperUserEndpoints, currentUser != nil, let sessionManager else { return nil }
+    if activeAdminProxy == nil { activeAdminProxy = AdminSessionProxy(member: self, manager: sessionManager) }
+    return activeAdminProxy
+  }
+
+  func removingAccount(_ id: UUID) { activeAdminProxy?.removingAccount(id) }
+
+  // 后台核实和查重只需要请求缓存。创建这些缓存不能启动页面预载、播放器或试看恢复。
+  let subscriptionSnapshotCache = CoalescingCache<String, [Subscribe]>(
+    ttl: 30,
+    capacity: 1,
+    renewsTTLOnAccess: false
+  )
+  private lazy var episodeTrialDownloadClientsCache: CoalescingCache<String, [DownloaderConf]> = {
+    let downloadClientsCacheClock: () -> Date
+    #if TESTING
+      downloadClientsCacheClock = self.episodeTrialDownloadClientsCacheClock
+    #else
+      downloadClientsCacheClock = Date.init
+    #endif
+    return CoalescingCache(
+      ttl: 60, capacity: 1, renewsTTLOnAccess: false, retainsExpiredValues: true,
+      cancelsAbandonedLoads: true, now: downloadClientsCacheClock)
+  }()
+  /// 媒体服务器配置含密钥，只在内存里保存；读取不续期，到期后重新读取。播放失败时另行强制核对。
+  let mediaServerConfigCache = CoalescingCache<String, [MediaServerConf]>(
+    ttl: 300, capacity: 1, renewsTTLOnAccess: false)
+  /// TMDB 的 key、接口地址和代理（单集对应补查用），同样只在内存里，读取不续期。
+  let tmdbAccessCache = CoalescingCache<String, TmdbAccessSettings>(ttl: 300, capacity: 1, renewsTTLOnAccess: false)
+
+  private func invalidateRequestCaches() {
+    subscriptionSnapshotCache.invalidateAll()
+    episodeTrialDownloadClientsCache.invalidateAll()
+    mediaServerConfigCache.invalidateAll()
+    tmdbAccessCache.invalidateAll()
+  }
+
+  #if TESTING
+    var hasSessionScopeForTesting: Bool { activeSessionScope != nil }
+  #endif
   private let sessionConfiguration: URLSessionConfiguration
   private var runtime: APIServiceSessionRuntime
   // 换票后，下载任务和跳转回调可能比旧传输活得更久。弱引用让它们自然释放，
@@ -480,6 +525,7 @@ class APIService: ObservableObject {
 
   /// 接口缓存随会话作用域存活；尚未创建作用域时没有缓存可失效。
   private func invalidateSubscriptionCaches(removing target: SessionScope.RemovedSubscription? = nil) {
+    subscriptionSnapshotCache.invalidateAll()
     activeSessionScope?.invalidateSubscriptionCaches(removing: target)
   }
 
@@ -554,6 +600,8 @@ class APIService: ObservableObject {
   // 显式非隔离析构。tvOS 18 的隔离析构回部署会在 TaskLocal 里释放未分配指针。
   nonisolated deinit {
     MainActor.assumeIsolated {
+      activeAdminProxy?.stop()
+      invalidateRequestCaches()
       activeSessionScope?.tearDown()
       cancelSessionTransports()
     }
@@ -593,6 +641,9 @@ class APIService: ObservableObject {
   func invalidate() {
     guard isValid else { return }
     validity.send(false)
+    activeAdminProxy?.stop()
+    activeAdminProxy = nil
+    invalidateRequestCaches()
     resetVerification()
     activeSessionScope?.tearDown()
     cancelSessionTransports()
@@ -628,6 +679,7 @@ class APIService: ObservableObject {
       runtime.imageDownloader.service = self
       runtime.cookieVault.replace(with: cookies)
       previousCookieVaults.add(old.cookieVault)
+      subscriptionSnapshotCache.invalidateInFlight()
       activeSessionScope?.credentialChanged()
     }
     session = state
@@ -684,6 +736,7 @@ class APIService: ObservableObject {
 
   /// 同一实例按需创建一次。先保存作用域再启动试看，避免启动回调再次访问这里时创建第二份服务。
   var sessionScope: SessionScope {
+    precondition(backgroundLogin == nil)
     if let activeSessionScope { return activeSessionScope }
     let scope = SessionScope(apiService: self)
     activeSessionScope = scope
@@ -1007,7 +1060,7 @@ class APIService: ObservableObject {
         }
       }
       if requireCurrentLease {
-        if sessionManager?.candidate != nil && !authRecovery.isRenewing {
+        if authenticationOwner?.candidate != nil && !authRecovery.isRenewing {
           throw CancellationError()
         }
         return MPAuthenticationChallenge(response: response, messages: errorPayload?.allMessages ?? [])
@@ -1265,7 +1318,7 @@ class APIService: ObservableObject {
       // 反向代理的登录页、地址不是 MoviePilot 时这里解不出来；原始 DecodingError 的默认描述是英文，不给用户看。
       throw APIError.decodingError(error)
     }
-    guard isValid, session.credentialID == startingEpoch, sessionManager?.candidate == attempt else {
+    guard isValid, session.credentialID == startingEpoch, authenticationOwner?.candidate == attempt else {
       throw CancellationError()
     }
     guard !tokenResponse.access_token.isEmpty else { throw APIError.unauthorized }
@@ -1378,7 +1431,7 @@ class APIService: ObservableObject {
   /// MoviePilot 的 TMDB 访问配置（key、接口地址、语言、网络代理），单集对应直接请求 TMDB 补查时用。
   /// 系统配置接口只有管理员能读，回包里还有其他密码，只解码这几项；只在会话作用域的内存里缓存几分钟。
   func fetchTmdbAccess() async throws -> TmdbAccess {
-    let settings = try await sessionCachedValue(sessionScope.tmdbAccessCache, key: "tmdb") { [weak self] in
+    let settings = try await sessionCachedValue(tmdbAccessCache, key: "tmdb") { [weak self] in
       guard let self else { throw CancellationError() }
       let data = try await self.bearerRequest(endpoint: "/system/env")
       return try await self.decodeOrUnwrap(TmdbAccessSettings.self, from: data)
@@ -2276,13 +2329,13 @@ class APIService: ObservableObject {
   }
 
   func cachedEpisodeTrialDownloadClients(allowExpired: Bool = false) -> [DownloaderConf]? {
-    sessionScope.episodeTrialDownloadClientsCache.cachedValue(for: "clients", allowExpired: allowExpired)
+    episodeTrialDownloadClientsCache.cachedValue(for: "clients", allowExpired: allowExpired)
   }
 
   /// 查找已有下载时强制刷新。估算用的后台刷新没有数据时直接降级。
   func fetchEpisodeTrialDownloadClients(forceRefresh: Bool = false) async throws -> [DownloaderConf] {
     try await sessionCachedValue(
-      sessionScope.episodeTrialDownloadClientsCache, key: "clients", forceRefresh: forceRefresh
+      episodeTrialDownloadClientsCache, key: "clients", forceRefresh: forceRefresh
     ) { [weak self] in
       guard let self else { throw CancellationError() }
       if forceRefresh { return try await self.fetchDownloadClients() }
@@ -4145,7 +4198,7 @@ class APIService: ObservableObject {
   /// - 应用场景: 1. **订阅列表页面** (`SubscribeListView`) 的核心数据源。 2. **日历视图** (`FullCalendarView`) 的数据源。 (注: 全局搜索栏不直接调用此API)
   func fetchSubscriptions(forceRefresh: Bool = false) async throws -> [Subscribe] {
     return try await credentialBoundValue(
-      sessionScope.subscriptionSnapshotCache,
+      subscriptionSnapshotCache,
       key: "subscriptions",
       forceRefresh: forceRefresh
     ) { [weak self] attempt in
@@ -4597,6 +4650,7 @@ extension APIService {
   typealias VerificationTrigger = AuthRecovery.Trigger
 
   func verifyAccount(_ trigger: VerificationTrigger = .write) async {
+    if trigger == .foreground { activeAdminProxy?.resume() }
     _ = try? await authRecovery.run(trigger)
   }
 
@@ -4605,7 +4659,7 @@ extension APIService {
   }
 
   private func shouldReadOwner(_ trigger: VerificationTrigger) -> Bool {
-    if trigger == .startup || !session.canMaintainAccount { return true }
+    if trigger == .startup || (backgroundLogin != nil && trigger == .foreground) || !session.canMaintainAccount { return true }
     // 明确被拒的接口随版本补读重查。已知支持时只在回前台补查，切换 Tab 不反复探测。
     guard case .denied = evidence?.owner else { return false }
     return backendVersion.confirmed == nil
@@ -4625,8 +4679,9 @@ extension APIService {
   func checkAccount(_ trigger: VerificationTrigger, credential: UUID) async -> AccountLookup? {
     guard isValid, session.credentialID == credential, !Task.isCancelled else { return nil }
     let settingsID = settingsAttempt
-    let needsOwnership = trigger == .startup || !session.canMaintainAccount
-    let result = await readAccount(using: currentLease(), previous: trigger == .startup ? nil : evidence,
+    let recheck = trigger == .startup || (backgroundLogin != nil && trigger == .foreground)
+    let needsOwnership = recheck || !session.canMaintainAccount
+    let result = await readAccount(using: currentLease(), previous: recheck ? nil : evidence,
       needsOwner: shouldReadOwner(trigger))
     return AccountLookup(check: result, settingsID: settingsID, neededOwnership: needsOwnership)
   }
@@ -4634,10 +4689,10 @@ extension APIService {
   func publishVerification(
     _ lookup: AccountLookup?, user: Token?, authenticationFailure: Error?, credential: UUID
   ) throws {
-    guard let sessionManager else { throw CancellationError() }
+    guard let sessionManager = authenticationOwner else { throw CancellationError() }
     guard let lookup else {
       if let user {
-        try sessionManager.acceptProbe(from: self, credential: credential, user: user)
+        try sessionManager.acceptProbe(from: self, credential: credential, user: user, check: nil)
         if isValid, session.credentialID == credential, needsVerification {
           if evidence == nil { evidence = AccountCheck(owner: .unavailable) }
           evidence?.authenticationFailure = nil
@@ -4654,7 +4709,7 @@ extension APIService {
     result.authenticationFailure = authenticationFailure
     // 只拿到版本时仍走独立设置刷新，跨过支持 owner 的版本边界必须先重新核对。
     if !lookup.neededOwnership && result.owner == .unavailable {
-      if let user { try sessionManager.acceptProbe(from: self, credential: credential, user: user) }
+      if let user { try sessionManager.acceptProbe(from: self, credential: credential, user: user, check: nil) }
       if result.publishesSettings {
         try sessionManager.acceptBaseSettings(result.settings, from: self, credential: credential,
           failure: result.versionFailure)
@@ -4667,6 +4722,10 @@ extension APIService {
 
   func resumeAccountWork() {
     guard isValid, token != nil else { return }
+    if backgroundLogin != nil {
+      authRecovery.schedule()
+      return
+    }
     accountData.flushSkippedPlaybackChoicesIfAllowed()
     // 旧设备级字幕样式只在归属核实后允许迁入；主动读一次设置，已经打开的设置页才拿得到变更通知。
     _ = TrackMemoryStore(accountData: accountData).settings

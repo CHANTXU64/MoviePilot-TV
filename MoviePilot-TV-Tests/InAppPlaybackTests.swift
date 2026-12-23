@@ -7390,7 +7390,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
 
     let nonAdmin = makeService(superUser: false)
     let nonAdminResult = await nonAdmin.resolveMediaServerAppURL(serverName: "Jellyfin", itemID: "e1")
-    XCTAssertEqual(nonAdminResult, .unavailable, "非管理员不弹 alert，只留提示胶囊")
+    XCTAssertEqual(nonAdminResult, .unavailable, "旧版后端普通账号不可跳转")
     let nonAdminPresentation = PlaybackFailureMessage.versionFailurePresentation(
       reason: "媒体服务器拒绝提供片源，请检查服务器状态",
       attemptedCount: 1, libraryAppURL: nonAdminResult.url)
@@ -17358,7 +17358,7 @@ extension PlaybackCoordinatorTests {
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
     coordinator.focusPrewarm(target)
     try await waitUntil { mediaDetailReads() == 1 }
-    service.sessionScope.mediaServerConfigCache.invalidateAll()
+    service.mediaServerConfigCache.invalidateAll()
     PlaybackURLProtocol.stub.configure { $0.mediaServersGate = config }
     XCTAssertEqual(coordinator.prewarmStateForTesting(target), .inFlight)
     coordinator.play(target, prewarm: true)
@@ -23174,7 +23174,7 @@ extension PlaybackCoordinatorTests {
     let forbidden = PlaybackURLProtocol.stub.requests().filter {
       let path = $0.url.path
       return $0.url.host != "mp.playback-tests.local" || path.hasPrefix("/api/v1/system/setting/MediaServers")
-        || path == "/api/v1/system/env" || path.hasPrefix("/api/v1/mediaserver/play/")
+        || path == "/api/v1/system/env"
         || path.hasPrefix("/api/v1/history/transfer")
     }
     XCTAssertEqual(forbidden.map(\.url.path), [], file: file, line: line)
@@ -23261,7 +23261,7 @@ extension PlaybackCoordinatorTests {
     assertNoAdministrativePlaybackRequests()
   }
 
-  func testNonAdminColdDetailWaitsForVersionAndNeverPublishesLibraryLink() async throws {
+  func testNonAdminColdDetailWaitsForVersionAndUpdatesLibraryLink() async throws {
     enableInAppPlaybackPreferenceForTest()
     let (coordinator, api, streams) = mpPlayback(admin: false, version: "dev", canExplore: true)
     XCTAssertTrue(api.accessPolicy.canViewDetails)
@@ -23285,18 +23285,18 @@ extension PlaybackCoordinatorTests {
     api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.2")
     let warm = MediaDetailViewModel(detail: detail, apiService: api, libraryItemHint: ref, libraryJumpSnapshot: jump)
     XCTAssertTrue(warm.showsPlayButtonPlaceholder)
-    XCTAssertEqual(warm.libraryJumpState, .hidden)
+    XCTAssertEqual(warm.libraryAppURL, jump.appLink)
     warm.cancelForPop()
     try await waitUntil { model.inAppPlaybackTarget != nil }
     await model.waitForMediaServerCheckForTesting()
-    XCTAssertEqual(model.libraryJumpState, .hidden)
+    XCTAssertEqual(model.libraryAppURL, jump.appLink)
     model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
     await coordinator.resolveTaskForTesting?.value
     XCTAssertEqual(coordinator.session?.item.id, "42")
     XCTAssertEqual(streams.selected, ["mp|42|v42"])
     coordinator.endCurrentSession()
     api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.1")
-    try await waitUntil { model.inAppPlaybackTarget == nil }
+    try await waitUntil { model.inAppPlaybackTarget == nil && model.libraryJumpState == .hidden }
     XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains { $0.url.lastPathComponent == "exists" })
     assertNoAdministrativePlaybackRequests()
   }
@@ -23365,7 +23365,7 @@ extension PlaybackCoordinatorTests {
     assertNoAdministrativePlaybackRequests()
   }
 
-  func testNonAdminDisabledPlaybackKeepsRowsWithoutLibraryJumpOrPlayback() async throws {
+  func testNonAdminDisabledPlaybackKeepsRowsAndLibraryJump() async throws {
     enableInAppPlaybackPreferenceForTest()
     PlaybackPreferences.setInAppPlaybackEnabled(false)
     backendVersion = "v3.3.2"
@@ -23373,6 +23373,8 @@ extension PlaybackCoordinatorTests {
     let coordinator = api.sessionScope.playbackCoordinator
     let cards = #"[{"item_id":"42","server_id":"srv","title":"电影","type":"电影","server_type":"emby"}]"#
     PlaybackURLProtocol.stub.configure {
+      $0.mediaServerExists = #"{"success":true,"data":{"item":{"id":"42","server":"mp"}}}"#
+      $0.mediaServerPlay = #"{"success":true,"data":{"item_id":"42","server_id":"srv"}}"#
       $0.clients = #"[{"name":"mp","type":"emby"}]"#
       $0.mediaDetails["/api/v1/mediaserver/latest"] = cards
       $0.browse["mp|playing"] = cards
@@ -23381,10 +23383,10 @@ extension PlaybackCoordinatorTests {
     await home.loadData()
     let recent = try XCTUnwrap(home.latestMedia.first)
     let resume = try XCTUnwrap(home.continueWatching.first)
-    XCTAssertFalse(home.canOpenMediaLibrary(recent))
-    XCTAssertFalse(home.opensMediaServerApp(recent, server: "mp"))
+    XCTAssertTrue(home.canOpenMediaLibrary(recent))
+    XCTAssertTrue(home.opensMediaServerApp(recent, server: "mp"))
     XCTAssertFalse(home.playsDirectly(recent, server: "mp"))
-    XCTAssertEqual(home.continueWatchingAction(for: resume, server: "mp"), .detail)
+    XCTAssertEqual(home.continueWatchingAction(for: resume, server: "mp"), .openInServerApp)
     home.focusContinueWatchingPrewarm(resume, server: "mp")
     XCTAssertFalse(coordinator.hasPendingPrewarmFocusForTesting)
     let detail = MediaInfo(tmdb_id: 100, source: "themoviedb", title: "电影", type: "电影")
@@ -23393,11 +23395,11 @@ extension PlaybackCoordinatorTests {
     XCTAssertFalse(model.showsPlayButtonPlaceholder)
     model.applyFullDetail(detail)
     await model.waitForMediaServerCheckForTesting()
-    XCTAssertEqual(model.libraryJumpState, .hidden)
+    XCTAssertEqual(model.libraryAppURL?.absoluteString, "emby://items?serverId=srv&itemId=42")
     XCTAssertNil(model.inAppPlaybackTarget)
     await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
     XCTAssertEqual(coordinator.failure?.message, PlaybackError.disabledInSettings.errorDescription)
-    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { ["exists", "stream-info", "detail"].contains($0.url.lastPathComponent) })
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { ["stream-info", "detail"].contains($0.url.lastPathComponent) })
     assertNoAdministrativePlaybackRequests()
   }
 
@@ -23526,7 +23528,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(coordinator.serverPoolForTesting.currentServer(named: "no-key"))
   }
 
-  func testNonAdminEmbyFailureAndInterruptionCannotOfferOrOpenLibraryApp() async throws {
+  func testNonAdminEmbyFailureAndInterruptionOfferAndOpenLibraryApp() async throws {
     let (coordinator, api, _) = mpPlayback(servers: [#"{"name":"mp","type":"emby"}"#], admin: false)
     let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
     let link = try XCTUnwrap(URL(string: "emby://items?serverId=srv&itemId=42"))
@@ -23539,7 +23541,7 @@ extension PlaybackCoordinatorTests {
     failed.itemDidLoadForTesting()
     failed.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "server")))
     try await waitUntil { coordinator.failure != nil }
-    XCTAssertNil(coordinator.failure?.libraryAppURL)
+    XCTAssertEqual(coordinator.failure?.libraryAppURL, link)
     coordinator.failure = nil
     await run(coordinator, target)
     let session = try XCTUnwrap(coordinator.session)
@@ -23552,12 +23554,10 @@ extension PlaybackCoordinatorTests {
     session.handleCurrent(.failed(.init(kind: "vodSourceFailed", message: "")))
     XCTAssertNotNil(session.interruption)
     let result = await api.resolveMediaServerAppURL(serverName: "mp", itemID: "42")
-    XCTAssertEqual(result, .unavailable)
-    screen.openLibrary(link, using: OpenURLAction { _ in
-      XCTFail("中断面板不能通过旧链接打开媒体库")
-      return .discarded
-    })
-    XCTAssertNil(screen.interruptionAction)
+    XCTAssertEqual(result, .ready(link))
+    var opened: URL?
+    screen.openLibrary(link, using: OpenURLAction { opened = $0; return .handled })
+    XCTAssertEqual(opened, link)
     assertNoAdministrativePlaybackRequests()
   }
 
@@ -23644,7 +23644,9 @@ extension PlaybackCoordinatorTests {
       let target = try await detailTarget(home.cardDestination(for: card, server: "mp", using: handler, source: nil))
       XCTAssertEqual(target.tmdb_id, id)
       XCTAssertEqual(target.libraryItemHint?.itemID, "42")
-      XCTAssertNil(target.libraryJumpSnapshot)
+      XCTAssertEqual(
+        target.libraryJumpSnapshot,
+        LibraryJumpSnapshot(server: "mp", serverType: .jellyfin, itemID: "42", appLink: nil, isConfirmedByNavigation: true))
     }
     XCTAssertEqual(mpReads.map { mpQuery($0)["itemid"] }, ["42", "42"])
     XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/media/search" })

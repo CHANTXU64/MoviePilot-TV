@@ -1,5 +1,20 @@
 import Foundation
 
+/// 认证恢复只负责核实与换票。是否持久化、是否切换前台实例由各自的登录负责。
+@MainActor
+protocol AuthenticationOwner: AnyObject {
+  var candidate: UUID? { get }
+  func renew(from service: APIService, attempt: UUID) async throws -> Token
+  func rejectCredential(from service: APIService)
+  func requireReauthentication(reason: LoginDraftReason)
+  func acceptProbe(from service: APIService, credential: UUID, user: Token?, check: AccountCheck?) throws
+  func acceptBaseSettings(
+    _ basic: GlobalSettings?, from service: APIService, credential: UUID, failure: VerificationFailure?
+  ) throws
+}
+
+extension SessionManager: AuthenticationOwner {}
+
 /// 每个客户端独占一次认证恢复。调用者只等当前尝试，下一次尝试由本实例调度。
 @MainActor
 final class AuthRecovery {
@@ -136,7 +151,7 @@ final class AuthRecovery {
     try Task.checkCancellation()
     if let login { return try await login.value() }
     try checkBudget(.write)
-    guard let service, service.isValid, let manager = service.sessionManager,
+    guard let service, service.isValid, let manager = service.authenticationOwner,
       manager.candidate == nil else { throw CancellationError() }
     let credential = service.session.credentialID
     let attempt = SharedAttempt<Token> { [self] id in
@@ -186,10 +201,10 @@ final class AuthRecovery {
       guard blocked == nil else { return }
       blocked = failure
       Logger.warning("[Auth] 自动恢复会话被跳转拒绝，停止重试")
-      NotificationCenter.default.post(name: .sessionRecoveryBlocked, object: service)
+      if service.backgroundLogin == nil { NotificationCenter.default.post(name: .sessionRecoveryBlocked, object: service) }
     case APIError.authenticationChallenge:
       ambiguousChallenges += 1
-      if ambiguousChallenges == 3 {
+      if ambiguousChallenges == 3, service.backgroundLogin == nil {
         NotificationCenter.default.post(name: .authenticationNeedsAttention, object: service)
       }
     default: break
@@ -230,7 +245,7 @@ final class AuthRecovery {
     scheduled?.cancel()
     scheduled = nil
     guard let service, service.isValid, service.token != nil, !isRecovering, checking == nil,
-      service.sessionManager?.candidate == nil, blocked == nil, !delays.isEmpty else { return }
+      service.authenticationOwner?.candidate == nil, blocked == nil, !delays.isEmpty else { return }
     var due = bearer.retry
     if service.needsVerification, service.hasVerifiedUser {
       if supplement.attempts == 0 {
@@ -260,7 +275,7 @@ final class AuthRecovery {
   func run(_ trigger: Trigger) async throws -> Outcome {
     try Task.checkCancellation()
     guard let service, service.isValid, service.token?.isEmpty == false,
-      let manager = service.sessionManager else { throw CancellationError() }
+      let manager = service.authenticationOwner else { throw CancellationError() }
     let credential = service.session.credentialID
     let pendingCheck = checking?.attempt
     func wait(for attempt: SharedAttempt<Outcome>) async throws -> Outcome {
@@ -322,7 +337,7 @@ final class AuthRecovery {
   }
 
   private func perform(
-    _ id: UUID, service: APIService, manager: SessionManager, credential: UUID, probe: Bool
+    _ id: UUID, service: APIService, manager: any AuthenticationOwner, credential: UUID, probe: Bool
   ) async throws -> Outcome {
     func validate() throws {
       try Task.checkCancellation()
@@ -379,7 +394,7 @@ final class AuthRecovery {
   }
 
   private func recoverCredential(
-    _ service: APIService, manager: SessionManager, credential: UUID
+    _ service: APIService, manager: any AuthenticationOwner, credential: UUID
   ) async throws -> Outcome {
     let previous = service.backendVersion
     manager.rejectCredential(from: service)

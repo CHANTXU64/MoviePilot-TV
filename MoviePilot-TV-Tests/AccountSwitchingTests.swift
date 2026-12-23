@@ -65,9 +65,9 @@ final class AccountSwitchingTests: XCTestCase {
   @discardableResult
   private func login(_ manager: SessionManager, id: Int, base: String? = nil,
     owner: String? = "a", name: String = "same", avatar: String? = nil,
-    source: SessionManager.SessionUpdate = .login) throws -> StoredAccount {
+    source: SessionManager.SessionUpdate = .login, administrator: Bool = false) throws -> StoredAccount {
     let token = "token-\(id)"
-    let user = Token(access_token: token, token_type: "bearer", super_user: FlexibleBool(id == 1),
+    let user = Token(access_token: token, token_type: "bearer", super_user: FlexibleBool(id == 1 || administrator),
       permissions: ["discovery": true, "search": true], user_id: id, user_name: name, avatar: avatar)
     manager.replaceSession(baseURL: base ?? server, token: token, currentUser: user, username: name,
       password: "pw-\(id)", persist: true, verifiedPermissions: true, source: source,
@@ -184,6 +184,181 @@ final class AccountSwitchingTests: XCTestCase {
     await stub.respond("/user/current", json: #"{"id":\#(id),"name":"\#(name)","is_superuser":true}"#)
     await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#)
     await stub.respond("/system/global", json: #"{"success":true,"data":{"BACKEND_VERSION":"v3.3.5"}}"#)
+  }
+
+  private func familyPool(_ manager: SessionManager, status: String = "bound") async throws -> PlaybackServerPool {
+    await configureLogin(id: 1, name: "same")
+    await stub.respond("/mediaserver/clients", json: #"[{"name":"Living","type":"emby"}]"#)
+    let config = #"{"host":"\#(server)/api/v1","apikey":"test-key","username":"Admin"}"#
+    await stub.respond("/system/setting/MediaServers",
+      json: #"{"data":{"value":[{"name":"Living","type":"emby","enabled":true,"config":\#(config)}]}}"#)
+    await stub.respond("/mediaserver/account-bindings",
+      json: #"[{"server":"Living","server_type":"emby","status":"\#(status)","remote_username":"same"}]"#)
+    await stub.respond("/System/Info/Public", json: #"{"Id":"living-room"}"#)
+    await stub.respond("/Users", json: #"[{"Id":"admin","Name":"Admin"},{"Id":"personal","Name":"same"}]"#)
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [SessionRefreshURLProtocol.self]
+    let session = URLSession(configuration: configuration)
+    addTeardownBlock { session.invalidateAndCancel() }
+    return PlaybackServerPool(apiService: manager.current, mediaServerSession: session)
+  }
+
+  func testFamilyDirectUsesOnlyMembersInvalidBindingAndRevokesOnRemoval() async throws {
+    let manager = launch()
+    let admin = try login(manager, id: 1)
+    let member = try login(manager, id: 2)
+    let index = manager.store.index
+    let pool = try await familyPool(manager, status: "invalid")
+    let proxy = try XCTUnwrap(manager.current.adminSessionProxy)
+    let first = try await pool.catalog(waitForConnections: false)
+    let mp = try XCTUnwrap(first.playable.first)
+    XCTAssertEqual(mp.access, .moviePilot)
+    let catalog = try await pool.catalog()
+    let direct = try XCTUnwrap(catalog.playable.first)
+    XCTAssertEqual(direct.access, .embyDirect)
+    XCTAssertEqual(direct.destination, mp.destination)
+    XCTAssertNotEqual(direct.identity, mp.identity)
+    let connection = try await pool.withConnection(to: direct) { $0 }
+    XCTAssertEqual(connection.userID, "personal")
+    XCTAssertTrue(connection.usesUserData)
+    XCTAssertEqual(pool.takeBindingWarning(for: connection), direct)
+    XCTAssertNil(pool.takeBindingWarning(for: connection))
+    let configs = await stub.header(named: "Authorization", forPath: "/api/v1/system/setting/MediaServers")
+    let bindings = await stub.header(named: "Authorization", forPath: "/api/v1/mediaserver/account-bindings")
+    XCTAssertEqual(configs, "Bearer token-1")
+    XCTAssertEqual(bindings, "Bearer token-2")
+    XCTAssertEqual(index, manager.store.index)
+    XCTAssertFalse(proxy.createdSessionScope)
+    XCTAssertEqual(manager.recordID, member.id)
+    pool.activeConnection = { connection }
+    XCTAssertTrue(manager.removeAccount(admin))
+    XCTAssertFalse(proxy.isReady)
+    XCTAssertTrue(manager.current.isValid)
+    XCTAssertEqual(manager.current.token, "token-2")
+    let fallback = try XCTUnwrap(pool.currentServer(named: "Living"))
+    XCTAssertEqual(fallback.access, .moviePilot)
+    XCTAssertEqual(fallback.destination, mp.destination)
+    XCTAssertNotEqual(fallback.identity, mp.identity)
+    XCTAssertThrowsError(try connection.validateForReading())
+    let access = try XCTUnwrap(connection.delegatedAuthorization)
+    try DelegatedPlaybackAuthorization.$continuing.withValue(access) {
+      try connection.validateForReading()
+      XCTAssertThrowsError(try access.validate(management: true))
+    }
+    try access.validate(reporting: true)
+  }
+
+  func testFamilyUsesNoFallbackUserOrStaleBinding() async throws {
+    let manager = launch()
+    try login(manager, id: 1)
+    try login(manager, id: 2)
+    let pool = try await familyPool(manager)
+    let initial = try await pool.catalog()
+    let original = try XCTUnwrap(initial.playable.first)
+    XCTAssertEqual(original.access, .embyDirect)
+    await stub.respond("/Users", json: #"[{"Id":"replacement","Name":"same"},{"Id":"admin","Name":"Admin"}]"#)
+    let conflict = try await pool.catalog(forceRefresh: true)
+    XCTAssertEqual(conflict.playable.first?.access, .moviePilot)
+    await stub.respond("/Users", json: #"[{"Id":"personal","Name":"same"}]"#)
+    for status in ["unbound", "builtin", "unsupported", "unreadable"] {
+      await stub.respond("/mediaserver/account-bindings",
+        json: #"[{"server":"Living","server_type":"emby","status":"\#(status)","remote_username":"same"}]"#)
+      let refreshed = try await pool.catalog(forceRefresh: true)
+      XCTAssertEqual(refreshed.playable.first?.access, .moviePilot)
+    }
+    await stub.respond("/mediaserver/account-bindings", status: -1)
+    let failed = try await pool.catalog(forceRefresh: true)
+    XCTAssertEqual(failed.playable.first?.access, .moviePilot)
+  }
+
+  func testFamilyRenewalDoesNotUpdateStoredLoginOrStartScope() async throws {
+    let manager = launch()
+    let admin = try login(manager, id: 1)
+    try login(manager, id: 2)
+    await configureLogin(id: 1, name: "same")
+    await stub.respond("/user/current", status: 401, headers: ["WWW-Authenticate": "Bearer"])
+    let proxy = try XCTUnwrap(manager.current.adminSessionProxy)
+    await proxy.prepare()
+    XCTAssertTrue(proxy.isReady)
+    XCTAssertFalse(proxy.createdSessionScope)
+    XCTAssertEqual(manager.store.readAccount(admin)?.state.token, "token-1")
+    XCTAssertEqual(manager.current.token, "token-2")
+    let logins = await stub.calls(under: "/login/")
+    XCTAssertEqual(logins.count, 1)
+  }
+
+  func testFamilyRejectsWrongIdentityAndDoesNotSwitchAfterSelection() async throws {
+    let manager = launch()
+    try login(manager, id: 3, administrator: true)
+    try login(manager, id: 1)
+    try login(manager, id: 2)
+    await configureLogin(id: 1, name: "same")
+    let proxy = try XCTUnwrap(manager.current.adminSessionProxy)
+    await proxy.prepare()
+    XCTAssertTrue(proxy.isReady)
+    let probes = await stub.calls(under: "/user/current")
+    XCTAssertEqual(probes.count, 2)
+    let selected = await stub.header(named: "Authorization", forPath: "/api/v1/user/current")
+    XCTAssertEqual(selected, "Bearer token-1")
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#)
+    proxy.resume()
+    await proxy.prepare()
+    XCTAssertEqual(proxy.status, .signInRequired)
+    proxy.resume()
+    await proxy.prepare()
+    let all = await stub.calls(under: "/user/current")
+    XCTAssertEqual(all.count, 3)
+    XCTAssertTrue(manager.current.isValid)
+    XCTAssertEqual(manager.current.token, "token-2")
+  }
+
+  func testFamilyBrokenMarkerCannotLoadOrRepairCredentials() throws {
+    let manager = launch()
+    let admin = try login(manager, id: 1)
+    try login(manager, id: 2)
+    XCTAssertNotNil(manager.store.readAccount(admin))
+    let key = SessionStore.markerKey(admin.id)
+    for storage in [StoredSessionMarker.Storage.tombstone, .keychain, .userDefaults] {
+      let marker = StoredSessionMarker(revision: 5000, storage: storage)
+      let encoded = try JSONEncoder().encode(marker)
+      defaults.set(encoded, forKey: key)
+      XCTAssertNil(manager.store.readAccount(admin))
+      XCTAssertEqual(defaults.data(forKey: key), encoded)
+    }
+  }
+
+  func testFamilyFailedKeyIsNotRetriedUntilForeground() async throws {
+    let manager = launch()
+    try login(manager, id: 1)
+    try login(manager, id: 2)
+    let pool = try await familyPool(manager)
+    await stub.respond("/Users", status: 401)
+    for _ in 0..<2 {
+      let servers = try await pool.catalog(forceRefresh: true)
+      XCTAssertEqual(servers.playable.first?.access, .moviePilot)
+    }
+    let probes = await stub.calls(under: "/Users")
+    XCTAssertEqual(probes.count, 1)
+    await stub.respond("/Users", json: #"[{"Id":"personal","Name":"same"}]"#)
+    let proxy = try XCTUnwrap(manager.current.adminSessionProxy)
+    proxy.resume()
+    await proxy.prepare()
+    let restored = try await pool.catalog(forceRefresh: true)
+    XCTAssertEqual(restored.playable.first?.access, .embyDirect)
+  }
+
+  func testFamilyMoviePilotOnlyDoesNotRequestAdminConfiguration() async throws {
+    let preference = PlaybackPreferences.moviePilotOnly
+    PlaybackPreferences.setMoviePilotOnly(true)
+    defer { PlaybackPreferences.setMoviePilotOnly(preference) }
+    let manager = launch()
+    try login(manager, id: 1)
+    try login(manager, id: 2)
+    let pool = try await familyPool(manager)
+    let catalog = try await pool.catalog()
+    XCTAssertEqual(catalog.playable.first?.access, .moviePilot)
+    let calls = await stub.calls(under: "/system/setting/MediaServers")
+    XCTAssertTrue(calls.isEmpty)
   }
 
   func testProbeCannotReplaceOtherAccountsPlaintextLogin() async throws {

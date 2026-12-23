@@ -80,7 +80,7 @@ extension APIService {
       try validateSessionSnapshot(snapshot)
       if cachedRead == .replay { throw finalRejection(rejection, authentication: authentication) }
       guard authentication != .anonymous, token != nil,
-        sessionManager?.candidate == nil || authRecovery.isRenewing else { throw CancellationError() }
+        authenticationOwner?.candidate == nil || authRecovery.isRenewing else { throw CancellationError() }
       // v3 起 403 是业务拒绝，保留原因，不探测、不重登、不重发。
       if rejection.status == 403 && accessPolicy.distinguishesForbidden {
         if rejection.vault === requestCookieVault { refreshPermissionsAfterDenial(messages: rejection.messages) }

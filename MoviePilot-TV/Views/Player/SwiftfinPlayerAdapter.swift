@@ -868,7 +868,7 @@ final class MediaSession {
   }
 
   func openLibrary(_ url: URL, using openURL: OpenURLAction) {
-    guard session.scope.apiService?.canRequestSuperUserEndpoints == true,
+    guard session.scope.apiService?.playbackAvailability.canReadMediaRows == true,
       beginInterruptionAction(.openLibrary) else { return }
     openURL(url) { [weak self] accepted in
       guard let self, !self.isStopped, !self.session.isStopped, self.session.scope.isActive,

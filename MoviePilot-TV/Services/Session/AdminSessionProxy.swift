@@ -1,0 +1,376 @@
+import Combine
+import Foundation
+
+/// 代当前普通账号执行受限的管理员操作。每次会话至多选定一位同服管理员，登录和客户端只在此文件内使用。
+@MainActor
+final class AdminSessionProxy {
+  nonisolated deinit {}
+
+  enum Status: Equatable {
+    case absent, checking, unavailable, signInRequired, ready
+
+    var reason: String? {
+      switch self {
+      case .absent: "请先在这台 Apple TV 登录同一台 MoviePilot 的管理员账号"
+      case .checking: "正在核实本机管理员登录"
+      case .unavailable: "暂时无法核实本机管理员登录，请稍后再试"
+      case .signInRequired: "请在这台 Apple TV 重新登录 MoviePilot 管理员账号"
+      case .ready: nil
+      }
+    }
+  }
+
+  private weak var member: APIService?
+  private weak var manager: SessionManager?
+  private var login: BackgroundAdminLogin?
+  private var selected = false
+  private var stopped = false
+  private var rejected: Set<UUID> = []
+  private var checking: SharedAttempt<Void>?
+  private(set) var status: Status {
+    didSet { if status != oldValue { changes.send(status) } }
+  }
+  let changes = PassthroughSubject<Status, Never>()
+
+  init(member: APIService, manager: SessionManager) {
+    self.member = member
+    self.manager = manager
+    status = .absent
+    if !candidates.isEmpty { status = .checking }
+  }
+
+  private var candidates: [StoredAccount] {
+    guard let member, let manager else { return [] }
+    return manager.store.index.accounts.filter {
+      $0.baseURL == member.baseURL && $0.profileKey != member.session.profileKey && $0.isAdministrator
+    }
+  }
+
+  private var active: Bool {
+    guard let member else { return false }
+    return !stopped && member.isValid && member === manager?.current && !member.canRequestSuperUserEndpoints
+      && member.session.ownership.credentialRejected != true
+      && member.backendVersion.confirmedSupports(InAppPlaybackAvailability.moviePilotMinimumVersion)
+  }
+
+  private func begin(_ trigger: AuthRecovery.Trigger) -> SharedAttempt<Void>? {
+    guard active else { return nil }
+    if let checking { return checking }
+    guard status != .absent, status != .signInRequired else { return nil }
+    let attempt = SharedAttempt<Void> { [weak self] id in
+      guard let self else { return }
+      defer { if checking?.id == id { checking = nil } }
+      await verify(trigger)
+    }
+    checking = attempt
+    return attempt
+  }
+
+  func resume() {
+    failedConfigurations.removeAll()
+    _ = begin(.foreground)
+  }
+
+  func prepare() async {
+    guard status == .checking || checking != nil else { return }
+    try? await begin(.startup)?.value()
+  }
+
+  private func verify(_ trigger: AuthRecovery.Trigger) async {
+    guard let manager else { return }
+    while active && !Task.isCancelled {
+      if login == nil {
+        guard !selected, let row = candidates.first(where: { !rejected.contains($0.id) }) else {
+          status = .signInRequired
+          return
+        }
+        guard let stored = manager.store.readAccount(row) else {
+          rejected.insert(row.id)
+          continue
+        }
+        login = BackgroundAdminLogin(row: row, stored: stored, manager: manager) { [weak self] login in
+          self?.updated(login)
+        }
+      }
+      guard let current = login else { return }
+      await current.client.verifyAccount(trigger)
+      guard active, !Task.isCancelled else { return }
+      if login !== current { continue }
+      updated(current)
+      if status != .ready { status = .unavailable }
+      return
+    }
+  }
+
+  private func updated(_ source: BackgroundAdminLogin) {
+    guard source === login, !stopped else { return }
+    if !source.client.isValid {
+      rejected.insert(source.row.id)
+      login = nil
+      status = selected ? .signInRequired : .checking
+      if !selected { _ = begin(.startup) }
+    } else if source.ready {
+      selected = true
+      status = .ready
+    } else if selected {
+      status = .unavailable
+    }
+  }
+
+  func removingAccount(_ id: UUID) {
+    rejected.insert(id)
+    if login?.row.id == id { stop(removed: true) }
+  }
+
+  private var configurations: [String: MediaServerConnectionConfig] = [:]
+  private var revisions: [String: UUID] = [:]
+  private var failedConfigurations: [String: MediaServerConnectionConfig] = [:]
+  private(set) var removed = false
+
+  func stop(removed: Bool = false) {
+    guard !stopped else { return }
+    stopped = true
+    self.removed = removed
+    checking?.task.cancel()
+    checking = nil
+    login?.client.invalidate()
+    login = nil
+    configurations.removeAll()
+    failedConfigurations.removeAll()
+    status = removed ? .absent : .signInRequired
+  }
+
+  var isReady: Bool { active && status == .ready && login?.ready == true }
+
+  /// 不继承普通账号正在执行的写入。回包也必须来自同一次仍有效的登录。
+  private func use<T>(_ work: (APIService) async throws -> T) async throws -> T {
+    await prepare()
+    try Task.checkCancellation()
+    guard isReady, let login else { throw APIError.requestRejected(status.reason ?? "管理员登录不可用") }
+    let result = try await SessionOperation.$verifiedMutation.withValue(nil) { try await work(login.client) }
+    try Task.checkCancellation()
+    guard self.login === login, isReady else { throw CancellationError() }
+    return result
+  }
+
+  /// 服务器名来自本人的 /clients。完整配置和故障指纹只保留在本次授权内。
+  func connect(
+    server: PlaybackServer, scope: PlaybackScope, previous: EmbyPlaybackAccount?, previousServerID: String?,
+    session: URLSession, forceRefresh: Bool, validate: @escaping @MainActor @Sendable () throws -> Void
+  ) async throws -> EmbyServerConnection? {
+    guard server.type.lowercased() == "emby", server.isEnabled, scope.apiService === member,
+      !PlaybackPreferences.moviePilotOnly else { return nil }
+    return try await use { api in
+      let name = server.name
+      let config: MediaServerConnectionConfig
+      do {
+        let all = try await api.fetchCachedMediaServers(forceRefresh: forceRefresh)
+        try validate()
+        let matches = all.filter { $0.name == name && $0.type.lowercased() == "emby" && $0.isEnabled }
+        guard matches.count == 1, let value = matches.first?.config else {
+          configurations[name] = nil
+          return nil
+        }
+        config = value
+        if configurations[name] != value { revisions[name] = UUID() }
+        configurations[name] = value
+      } catch {
+        try validate()
+        guard (error as? APIError)?.isTemporary == true, let prior = configurations[name] else { throw error }
+        config = prior
+      }
+      guard isReady, !PlaybackPreferences.moviePilotOnly, config.apiKey != nil, !config.candidateBaseURLs.isEmpty
+      else { return nil }
+      if let failed = failedConfigurations[name], failed.apiKey == config.apiKey,
+        failed.candidateBaseURLs == config.candidateBaseURLs { return nil }
+      failedConfigurations[name] = nil
+      // 先用本人的凭据核对本轮绑定。未绑定、读取失败和重名时不探测 Emby，也不查用户列表。
+      let entries = try await scope.fetchMediaServerBindings(checking: name).filter {
+        $0.server == name && $0.serverType == "emby"
+      }
+      try validate()
+      guard entries.count == 1, let binding = entries.first?.binding, binding.isReadable, binding.isPersonal
+      else { return nil }
+      let connector = EmbyConnector(scope: scope, previous: previous, previousServerID: previousServerID,
+        authorization: DelegatedPlaybackAuthorization(destination: server.destination, revision: revisions[name]),
+        verifiedBinding: binding)
+      do {
+        let connection = try await connector.connect(
+          server: MediaServerConf(name: name, type: server.type, enabled: FlexibleBool(true)), config: config,
+          candidateBaseURLs: config.candidateBaseURLs, preferredUserName: nil, session: session, validate: validate)
+        return connection as? EmbyServerConnection
+      } catch PlaybackError.noServerUser {
+        return nil
+      } catch {
+        try validate()
+        if !(error is CancellationError) { failedConfigurations[name] = config }
+        throw error
+      }
+    }
+  }
+
+  func failedConnection(named name: String) { failedConfigurations[name] = configurations[name] }
+
+  func transferRecords(
+    query: String, tmdbID: Int, previous: TransferRecordQuery?, pageSize: Int, pageLimit: Int
+  ) async throws -> TransferRecordQuery {
+    guard member?.accessPolicy.canViewHistory == false, tmdbID > 0 else { throw CancellationError() }
+    return try await use { api in
+      try await TransferRecordQuery.read(
+        query: query, tmdbID: tmdbID, previous: previous, pageSize: pageSize, pageLimit: pageLimit
+      ) { title, page in
+        try await api.fetchEpisodeMatchTransferRecords(title: title, page: page, count: pageSize)
+      }
+    }
+  }
+
+  func supplement(
+    _ request: ExternalEvidenceRequest, directory: any TmdbEpisodeDirectory, deadline: ContinuousClock.Instant
+  ) async throws -> (locale: String?, complete: Bool) {
+    try await use { api in
+      let access = try await api.fetchTmdbAccess()
+      let evidence = await TmdbEpisodeEvidence.collect(request, access: access, directory: directory, deadline: deadline)
+      return (access.locale, evidence.isComplete)
+    }
+  }
+
+  #if TESTING
+    var createdSessionScope: Bool { login?.client.hasSessionScopeForTesting == true }
+  #endif
+}
+
+/// 后台只沿用认证流程。票据更新、拒绝和退避都局限于内存，不选人、不持久化。
+@MainActor
+private final class BackgroundAdminLogin: AuthenticationOwner {
+  nonisolated deinit {}
+  let row: StoredAccount
+  private let stored: InitialSession
+  private let changed: (BackgroundAdminLogin) -> Void
+  private(set) var client: APIService!
+  private(set) var candidate: UUID?
+  private var verifiedUser = false
+
+  init(row: StoredAccount, stored: InitialSession, manager: SessionManager, changed: @escaping (BackgroundAdminLogin) -> Void) {
+    self.row = row
+    self.stored = stored
+    self.changed = changed
+    client = manager.backgroundClient(for: stored.state, login: self)
+  }
+
+  var ready: Bool {
+    client.isValid && verifiedUser && client.session.canMaintainAccount && client.canRequestSuperUserEndpoints
+      && client.backendVersion.confirmedSupports(InAppPlaybackAvailability.moviePilotMinimumVersion)
+  }
+
+  func requireReauthentication(reason: LoginDraftReason) {
+    client.invalidate()
+    changed(self)
+  }
+
+  func rejectCredential(from service: APIService) {
+    guard service === client, service.isValid else { return }
+    verifiedUser = false
+    var state = service.session
+    state.ownership.pending = true
+    state.ownership.credentialRejected = true
+    state.backendVersion = state.backendVersion.pending
+    service.markCredentialRejected(state)
+    changed(self)
+  }
+
+  func renew(from service: APIService, attempt: UUID) async throws -> Token {
+    guard service === client, client.isValid, candidate == nil else { throw CancellationError() }
+    guard let username = stored.username?.nilIfBlank, let password = stored.password, !password.isEmpty else {
+      throw APIError.credentialsUnavailable
+    }
+    candidate = attempt
+    defer {
+      candidate = nil
+      if service.isValid { service.authRecovery.schedule() }
+    }
+    let result: APIServiceLoginResult
+    do {
+      result = try await service.performLoginRequest(
+        username: username, password: password, fromLoginPage: false, attempt: attempt)
+    } catch {
+      guard service.isValid, !Task.isCancelled else { throw CancellationError() }
+      switch error {
+      case APIError.credentialsRejected: requireReauthentication(reason: .credentialsRejected)
+      case APIError.mfaUnsupported: requireReauthentication(reason: .mfaUnsupported)
+      default: break
+      }
+      throw error
+    }
+    try Task.checkCancellation()
+    guard service.isValid else { throw CancellationError() }
+    try install(user: result.token, check: result.check, renewal: result)
+    return result.token
+  }
+
+  func acceptProbe(from service: APIService, credential: UUID, user: Token?, check: AccountCheck?) throws {
+    guard service === client, service.isValid, service.session.credentialID == credential, candidate == nil,
+      service.session.ownership.credentialRejected != true else { throw CancellationError() }
+    try install(user: user, check: check)
+  }
+
+  private func install(user: Token?, check: AccountCheck?, renewal: APIServiceLoginResult? = nil) throws {
+    let old = client.session
+    let nextUser = user ?? old.currentUser
+    let transition = SessionManager.SessionTransition(
+      from: old, baseURL: old.baseURL, user: nextUser, source: renewal == nil ? .probe : .renewal, check: check)
+    guard APIServiceSessionState.profile(baseURL: old.baseURL, user: nextUser) == row.profileKey,
+      nextUser?.canRequestSuperUserEndpoints == true,
+      old.ownership.lastConfirmed == nil || transition.ownership.lastConfirmed == old.ownership.lastConfirmed
+    else {
+      requireReauthentication(reason: .credentialsRejected)
+      throw CancellationError()
+    }
+    if user != nil { verifiedUser = true }
+    let version = check?.settings.map { BackendVersion($0.BACKEND_VERSION) }
+      ?? (renewal == nil ? old.backendVersion : old.backendVersion.pending)
+    let next = APIServiceSessionState(
+      baseURL: old.baseURL, token: renewal?.token.access_token ?? old.token, currentUser: nextUser,
+      imageNamespace: old.imageNamespace, ownership: transition.ownership, backendVersion: version,
+      instanceID: old.instanceID, credentialID: renewal == nil ? old.credentialID : UUID())
+    client.install(next, cookies: renewal?.cookies ?? [], check: check, probe: renewal == nil)
+    changed(self)
+  }
+
+  func acceptBaseSettings(
+    _ basic: GlobalSettings?, from service: APIService, credential: UUID, failure: VerificationFailure?
+  ) throws {
+    guard service === client, service.isValid, service.session.credentialID == credential else { throw CancellationError() }
+    var state = service.session
+    state.backendVersion = basic.map { BackendVersion($0.BACKEND_VERSION) } ?? state.backendVersion.afterRefreshFailure
+    service.installBaseSettings(basic, state: state, failure: failure)
+    changed(self)
+  }
+}
+
+/// 连接只随正在播放的条目保留。临时允许的读权限随同一条目的切段、换版和重试传递。
+@MainActor
+final class DelegatedPlaybackAuthorization {
+  nonisolated deinit {}
+  @TaskLocal static var continuing: DelegatedPlaybackAuthorization?
+  private(set) var destination: PlaybackServer.Destination
+  private(set) var permitsNewPlayback = true
+  private(set) var canFinish = true
+
+  let revision: UUID?
+  init(destination: PlaybackServer.Destination, revision: UUID?) {
+    self.destination = destination
+    self.revision = revision
+  }
+
+  func adopt(_ destination: PlaybackServer.Destination) { self.destination = destination }
+
+  func revoke(allowFinishing: Bool) {
+    permitsNewPlayback = false
+    canFinish = canFinish && allowFinishing
+  }
+
+  func validate(reporting: Bool = false, management: Bool = false) throws {
+    guard permitsNewPlayback || (canFinish && !management && (reporting || Self.continuing === self))
+    else { throw PlaybackServerPool.CatalogChange.staleItem }
+  }
+}

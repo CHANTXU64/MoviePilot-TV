@@ -4,7 +4,7 @@ import Foundation
 nonisolated enum MediaServerAppLinkResult: Equatable {
   /// 能定位到条目的深链。
   case ready(URL)
-  /// 当前账号不是管理员，读不到媒体服务器配置。
+  /// 当前账号或后端版本不支持跳转。
   case unavailable
   /// 条目所在服务器的类型不支持跳转（或类型认不出）。
   case unsupportedServer
@@ -64,17 +64,24 @@ extension APIService {
   func fetchCachedMediaServers(forceRefresh: Bool = false) async throws -> [MediaServerConf] {
     guard canRequestSuperUserEndpoints else { throw CancellationError() }
     return try await sessionCachedValue(
-      sessionScope.mediaServerConfigCache, key: "MediaServers", forceRefresh: forceRefresh
+      mediaServerConfigCache, key: "MediaServers", forceRefresh: forceRefresh
     ) { [weak self] in
       guard let self else { throw CancellationError() }
       return try await self.fetchMediaServers()
     }
   }
 
+  /// 普通账号只读启用的服务器名称和类型。跳转和播放目录共用资格和数据来源。
+  func playbackServers(forceRefresh: Bool = false) async throws -> [MediaServerConf] {
+    guard playbackAvailability.canReadMediaRows else { return [] }
+    if canRequestSuperUserEndpoints { return try await fetchCachedMediaServers(forceRefresh: forceRefresh) }
+    return try await fetchMediaServerClients(forceRefresh: forceRefresh)
+  }
+
   /// /clients 只列启用的服务器。即使回包多给了配置字段，也不把它带入非管理员的目录。
   func fetchMediaServerClients(forceRefresh: Bool = false) async throws -> [MediaServerConf] {
     try await sessionCachedValue(
-      sessionScope.mediaServerConfigCache, key: "clients", forceRefresh: forceRefresh
+      mediaServerConfigCache, key: "clients", forceRefresh: forceRefresh
     ) { [weak self] in
       guard let self else { throw CancellationError() }
       let data = try await self.bearerRequest {
@@ -120,7 +127,7 @@ extension APIService {
   /// 查询媒体是否已入库，返回媒体服务器中的条目（MoviePilot 媒体库同步表），未入库为 nil。
   /// - 对应前端: MoviePilot-Frontend/src/components/cards/MediaCard.vue (handleCheckExists)、
   ///   MoviePilot-Frontend/src/views/discover/MediaDetailView.vue（`existsItemId`，用于“播放”按钮）
-  /// - 应用场景: 电影详情页订阅按钮展示入库状态；应用内播放入口和管理员的媒体库跳转
+  /// - 应用场景: 电影详情页订阅按钮展示入库状态；应用内播放入口和媒体库跳转
   /// - 备注: v3.0.1 起该接口的 `success` 恒为 `true`，命中与否只体现在 `data.item`
   ///   （Web 读 `result.item?.id`）；v2 才把命中结果放在 `success` 上。两者都以 `data.item.id` 为准。
   ///   v3.2.6 起 `data.item.server` 是条目所属服务器的配置名称，与 ID 取自同一条记录；更早的版本或旧缓存没有这个键，
@@ -164,13 +171,14 @@ extension APIService {
   }
 
   /// 条目在 tvOS 上能否打开媒体服务器 App，以及要打开的深链。详情页「跳转媒体库」按钮和播放失败弹窗都走这里：
-  /// 管理员、服务器类型支持、`/mediaserver/play` 给出能定位条目的深链，三者同时成立才算能跳。
+  /// 账号可读媒体库、服务器类型支持、`/mediaserver/play` 给出能定位条目的深链，三者同时成立才算能跳。
   func resolveMediaServerAppURL(
     serverName: String?, itemID: String, serverID: String? = nil
   ) async -> MediaServerAppLinkResult {
-    guard canRequestSuperUserEndpoints else { return .unavailable }
+    guard playbackAvailability.canReadMediaRows else { return .unavailable }
     do {
-      let servers = try await fetchCachedMediaServers()
+      let servers = try await playbackServers()
+      guard playbackAvailability.canReadMediaRows else { return .unavailable }
       guard let serverType = MediaLibraryAppLink.serverType(named: serverName, in: servers),
         MediaLibraryAppLink.isSupported(serverType: serverType)
       else { return .unsupportedServer }
@@ -185,7 +193,7 @@ extension APIService {
         guard query?.first(where: { $0.name == "itemId" })?.value == itemID else { return .noItemLink }
         if let serverID, query?.first(where: { $0.name == "serverId" })?.value != serverID { return .noItemLink }
       }
-      return .ready(url)
+      return playbackAvailability.canReadMediaRows ? .ready(url) : .unavailable
     } catch is CancellationError {
       return .unavailable
     } catch {
