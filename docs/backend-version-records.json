@@ -679,6 +679,28 @@
           "- **验证边界**：OpenAPI 对照 `v3.3.6`（`359f112a`）→ `v3.3.7`（`85082f966`），路径 478 不变、schema 827 不变，仅 `TransferHistory-Input`/`-Output` 各新增 4 个可空可选字段，无增删路径、操作、组件或安全方案；契约检查 117 个接口，0 failure、4 review（上述新增可选响应字段）、19 条覆盖缺口、250 条信息，review 已逐项确认不影响 TV；独立行为审查 B01–B06 全部 PASS。未运行真实后端兼容测试，未做 UI 视觉验收。"
         ]
       }
+    },
+    {
+      "tag": "v3.3.8",
+      "commit": "b1608bb827a4e359626282795c2aa81ad44e4068",
+      "web": "v3.3.8",
+      "webCommit": "961618418ef0f4ad8e217ba402f3c593a01b2029",
+      "summary": "新增 TMDB→豆瓣评论标的反查接口与 Fanart 图片代理域名设置、APP_AGENT_ENABLE 全局开关；媒体卡片批量状态改为本地候选取数，绿联多挂载媒体库完整扫描，RSS/Rust 候选索引/通知与插件内部健壮性修复。TV 已登记路径的请求、返回字段和写回未变",
+      "review": {
+        "range": "v3.3.7 → v3.3.8",
+        "body": [
+          "对照官方后端 [85082f96...v3.3.8](https://github.com/jxxghp/MoviePilot/compare/85082f966d397984b6c0925b81ba8751efe96ad8...b1608bb827a4e359626282795c2aa81ad44e4068)（`85082f966..b1608bb82` 为 33 个提交、含 6 个合并；98 个文件）及 Web [ae0046d6...96161841](https://github.com/jxxghp/MoviePilot-Frontend/compare/ae0046d696bda24ff82a3b1295ed3b31aa0474d2...961618418ef0f4ad8e217ba402f3c593a01b2029)（11 个提交、58 个文件）。本地浅克隆已用官方 compare API 复核：后端 33 ahead / 1 behind，Web 11 ahead / 0 behind。登记起点 `85082f966d397984b6c0925b81ba8751efe96ad8` 是 v3.3.7 末尾只改默认插件市场仓库列表的 `build(plugin-market)` 快照，不在目标历史中；仍以登记起点做整体 diff 并反向核对该快照，净差异只在 `app/runtime/config.py`，不影响 TV。后端目标提交 `b1608bb827a4e359626282795c2aa81ad44e4068`，Web 起点 `ae0046d696bda24ff82a3b1295ed3b31aa0474d2`。核对时点 2026-12-23。",
+          "- **OpenAPI（A01）**：`v3.3.7` 基线 → `v3.3.8` 只新增 `GET /api/v1/douban/match/{tmdbid}/{type_name}` 与 `MediaCommentTarget`、`Response_MediaCommentTarget_` 两个 schema；路径 478→479、schema 827→829，无移除路径或 schema、无改动操作/schema/其它组件/顶层 security。契约检查 117 个 TV 接口，0 failure、0 review、20 条覆盖缺口、251 条信息；新增路径只列为 `relatedUnevaluated` 覆盖缺口，TV 对 `douban/match` 零调用，既有 `/douban/interests`、`/douban/reviews` 未变，PASS。",
+          "- **B01 绿联多挂载目录（PASS）**：`4d7b55422` 把内部 `_library_paths` 从每个媒体库集合只存一个路径改为聚合全部不重复路径，`_iter_library_videos` 遍历全部起始目录并用 `visited` 去重；`/mediaserver/*` 接口与返回 schema 未变。受影响的是媒体库同步写入的本地缓存，TV 详情页用 `/mediaserver/exists` 查的“已入库”读这份缓存：以前漏扫目录里的影片会显示未入库，后端升级并重新同步后恢复正常。最近入库（`/mediaserver/latest`）和继续观看（`/mediaserver/playing`）不走目录遍历，不受影响。不必改模型或加门禁，PASS。",
+          "- **B02 成功整理后的空源目录清理异常（PASS）**：`5d5b3d31d` 在 `TransferSettlementOwner` 捕获成功结算后清理空源目录的异常，只记日志，不再中断后续收尾或把已入库结果改判失败。TV 手动整理走 `POST /transfer/manual?background=true`，请求和响应未变，无需改代码。同一提交给旧同步 ABI 新增的“已转入后台自动重试”“已转入人工复核”两句提示和 `failure_stage` 只返回给经 `ChainBase.transfer` 调用的旧插件，不经过 `/transfer/manual`，TV 收不到，整理文案不用跟着改。",
+          "- **其余后端行为排除**：`/media/status` 的 `MediaStatusService`（`809de6b55`、`7017dc05c`）只服务该端点；TV 不调用 `/media/status`，继续走 `/mediaserver/exists` 与 `/subscribe/media/{id}` 再读 `/subscribe/`，这些请求与字段均未变。`MediaServerQueryService`、`SubscriptionQueryService` 新增的是实例内缓存，两个服务都由路由依赖按请求新建，跨请求结果不变。`APP_AGENT_ENABLE`（`442cde709`）和 `FANART_IMAGE_DOMAIN`（`3ae107ecb`）只新增配置/白名单元数据；TV 的 `GlobalSettings` 固定 `CodingKeys` 会忽略未知键，现有 TV 无智能助手入口且不消费 Fanart 刮削图，配套 Web 的 AI 整理入口仍只看 `AI_AGENT_ENABLE`，与 TV 一致。新 `/douban/match` 只供 Web 在 TMDB 详情缺豆瓣 ID 时补查评论；TV 已有来源/共享映射/IMDb/名称识别的 TMDB→豆瓣评论解析链，既有评论路由未变。",
+          "- **其余后端内部项**：后端 RSS Rust 直出 extras（`ab42baec9`）仍返回同一 `subtitle`/`labels`；Rust 候选索引/RUST_ACCEL（`f84f3e31b`、`a38339306`、`865873fd0`、`3056209eb`）、内存/cgroup 限额（`048e43370`、`aec3cbfcf` 等）、站点未读通知去重（`425a16490`）、飞书/QQ/Rousi 通知（`f0a209f94`、`cc84e51d2`、`d2b4cbbb6`、`6fe8589c5` 等）、插件生命周期与市场兜底（`c39e19877`、`b0962ad98`、`b1608bb82`）、Agent 技能与渠道授权（`240315832`、`75de24787`）只在后端内部或 TV 没有对应入口。TV 不调用 `/media/status`、`/douban/match`、`/system/image/proxy`、插件市场/渠道/Agent 路由，也不读站点未读或通知字段；无新增权限或写回限制。",
+          "- **配套 Web（11 提交）排除**：`media/status` 批量并发/超时/缓存、`usePluginNativeSubscribe` 改走新批量端点、音乐页 revision 和媒体状态缓存仅 Web 或 Web 原生桥，TV 无对应调用。`MUSIC_ENABLE` 关闭后隐藏音乐菜单、筛选和直达路由是 Web 客户端行为；TV 没有音乐订阅入口、独立音乐页或媒体库搜索筛选，不读取该开关，也没有会丢失的已保存音乐选择。最近搜索逐条删除/清空是 Web 本地交互，已列为功能候选。节日彩蛋/Logo 挂件/Canvas、Agent 浮层、存储重命名弹窗、搜索按钮悬停样式都是 Web 独有 UI。`MediaInfo.season`/`Subscribe.season` 类型改成 `number | null` 与 TV 的 `Int?` 一致。路由改动只在音乐路由前补读设置，不改变 TV 权限判定或拒绝语义。",
+          "- **功能候选**：`docs/frontend-update-todo.md` 新增「最近搜索与逐条删除」（Web `1d28f04b`；已发布的 TV 没有最近搜索，`develop` 已有最近搜索但不能逐条删除、不能在搜索页清空）。同步更新既有「媒体卡片状态批量查询」候选的 v3.3.8 语义，仍不是兼容必修。TMDB 来源豆瓣评论 TV 已具备；绿联多目录完整扫描和整理收尾修正升级后端后自动生效；Fanart 图片代理、`APP_AGENT_ENABLE`、Web 音乐开关、节日彩蛋/Agent/存储/状态交互暂不跟进。",
+          "- **`compatibility.json`**：追加 v3.3.8 到 `0.100.2` 段。标签 `v0.100.2` 与登记前的 `main`（`6c20a050`）在 `MoviePilot-TV/`、`TopShelfShared/`、`MoviePilot-TV-TopShelf/` 下没有差异，上面各项结论同样适用于已发布版本，也没有发布后删改的 TV 调用需要反查。",
+          "- **验证边界**：契约检查用登记前的 v3.3.7 基线对照 v3.3.8 快照，在 `main` 代码上运行。行为审查先在 `develop` 上完成，再按 `main` 的实际调用逐项复核，本条目只记录 `main` 上成立的结论。未运行真实后端兼容测试，未做 UI 视觉验收。"
+        ]
+      }
     }
   ]
 }
