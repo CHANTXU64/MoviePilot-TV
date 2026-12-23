@@ -295,14 +295,13 @@ final class SearchRecordStoreTests: XCTestCase {
     XCTAssertFalse(current.accountData.hasSearchSuggestions)
     current.accountData.collectSearchNames(["未确认"])
     current.accountData.recordSearch("新记录")
-    let cleared = await current.accountData.clearSearchRecords()
-    XCTAssertFalse(cleared)
+    current.accountData.clearRecentSearches()
     XCTAssertEqual(store.searchHistory.terms(for: legacyKey), ["旧记录"])
     XCTAssertEqual(store.searchSuggestions.suggestions(for: "未确认", accountKey: legacyKey), [])
     XCTAssertEqual(store.searchSuggestions.suggestions(for: "旧", accountKey: legacyKey), ["旧片"])
   }
 
-  func testFailureToClearSuggestionsIsReportedToSettings() async throws {
+  func testFailedSuggestionDeletionIsReported() async throws {
     let manager = await makeManager()
     _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
     let scope = manager.current.accountData
@@ -313,7 +312,7 @@ final class SearchRecordStoreTests: XCTestCase {
     let reopened = await makeManager()
     _ = try await reopened.login(username: "test-user", password: "secret", serverURL: server)
     XCTAssertEqual(reopened.current.accountData.searchAccount, account)
-    let cleared = await reopened.current.accountData.clearSearchRecords()
+    let cleared = await reopened.accountData.clearSearchRecords(for: account).value
     XCTAssertFalse(cleared)
     XCTAssertTrue(FileManager.default.fileExists(atPath: partitionFile.path))
   }
@@ -367,8 +366,7 @@ final class SearchRecordStoreTests: XCTestCase {
     XCTAssertEqual(previous.suggestions(for: "独有", accountKey: account.key), ["独有片名"])
     first.accountData.recordSearch("迟到")
     first.accountData.collectSearchNames(["迟到"])
-    let staleClear = await first.accountData.clearSearchRecords()
-    XCTAssertFalse(staleClear)
+    first.accountData.clearRecentSearches()
     XCTAssertEqual(storage.searchHistory.terms(for: account.key), ["甲的词"])
     XCTAssertEqual(storage.searchSuggestions.suggestions(for: "迟到", accountKey: account.key), [])
 
@@ -535,33 +533,20 @@ final class SearchRecordStoreTests: XCTestCase {
     await store.persistNow()
   }
 
-  func testSettingsClearExcludesDuplicateClicksAndCanRetryAfterFailure() async throws {
+  /// 设置页「清除搜索记录」只清搜过的词，片名候选和别的账号不受影响。
+  func testClearingRecentSearchesKeepsSuggestions() async throws {
     let manager = await makeManager()
     _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
-    let model = SystemViewModel(apiService: manager.current)
     let scope = manager.current.accountData
-    await manager.accountData.searchSuggestions.prepare(accountKey: scope.searchAccount?.key)
+    let store = manager.accountData
+    await store.searchSuggestions.prepare(accountKey: scope.searchAccount?.key)
     scope.collectSearchNames(["之前的电影"])
-    await manager.accountData.searchSuggestions.persistNow()
-    let partitionFile = try XCTUnwrap(manager.accountData.searchSuggestions.fileURL(for: XCTUnwrap(scope.searchAccount?.key)))
-    try FileManager.default.removeItem(at: partitionFile)
-    try FileManager.default.createDirectory(at: partitionFile, withIntermediateDirectories: true)
-
-    let clearing = try XCTUnwrap(model.startClearingSearchRecords())
-    XCTAssertTrue(model.isClearingSearchRecords)
-    XCTAssertNil(model.startClearingSearchRecords())
-    let success = await clearing.value
-    XCTAssertFalse(success)
-    XCTAssertFalse(model.isClearingSearchRecords)
-    XCTAssertTrue(scope.hasSearchSuggestions)
-    try FileManager.default.removeItem(at: partitionFile)
-    let retry = try XCTUnwrap(model.startClearingSearchRecords())
-    let retried = await retry.value
-    XCTAssertTrue(retried)
-    XCTAssertFalse(model.isClearingSearchRecords)
-    XCTAssertFalse(scope.hasSearchSuggestions)
-    manager.logout()
-    XCTAssertNil(model.startClearingSearchRecords())
+    scope.recordSearch("搜过的词")
+    store.searchHistory.record("别人的词", accountKey: "other")
+    scope.clearRecentSearches()
+    XCTAssertEqual(scope.recentSearches, [])
+    XCTAssertEqual(scope.suggestionSnapshot.matches("之前"), ["之前的电影"])
+    XCTAssertEqual(store.searchHistory.terms(for: "other"), ["别人的词"])
   }
 
   func testRecordBeforePrepareIsNotLost() async {
@@ -631,7 +616,7 @@ final class SearchRecordStoreTests: XCTestCase {
       SuggestionTier.discovery.capacity)
   }
 
-  /// 设置页按它显示「有补全记录」：清空后这个账号必须变回没有，别的账号不受影响。
+  /// 清空后这个账号必须变回没有，别的账号不受影响。
   func testHasRecordsFollowsRecordAndClear() async {
     let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
     XCTAssertFalse(store.hasRecords(accountKey: "a"))
@@ -1375,7 +1360,7 @@ final class SearchRecordStoreTests: XCTestCase {
     scope.collectSearchNames(["我的片"])
     store.searchHistory.record("别人的词", accountKey: other.key)
     store.searchSuggestions.record(["别人的片"], accountKey: other.key)
-    let cleared = await scope.clearSearchRecords()
+    let cleared = await store.clearSearchRecords(for: account).value
     XCTAssertTrue(cleared)
     XCTAssertEqual(scope.recentSearches, [])
     XCTAssertEqual(scope.suggestionSnapshot.matches("我的"), [])
@@ -1383,8 +1368,8 @@ final class SearchRecordStoreTests: XCTestCase {
     XCTAssertEqual(store.searchSuggestions.suggestions(for: "别人的", accountKey: other.key), ["别人的片"])
   }
 
-  /// 后台读盘完成后要递增 revision，设置页才会把「无记录」改成真实摘要。
-  func testPrepareBumpsRevisionSoSettingsSummaryRefreshes() async throws {
+  /// 后台读盘完成后要递增 revision，搜索页才会重新算候选。
+  func testPrepareBumpsRevisionSoSuggestionsRefresh() async throws {
     let writer = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
     await writer.prepare(accountKey: "p")
     writer.record(["流浪地球"], accountKey: "p")

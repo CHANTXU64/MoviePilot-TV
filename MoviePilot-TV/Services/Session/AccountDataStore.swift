@@ -162,7 +162,7 @@ final class AccountDataStore {
     }
     if next.count != trialDeletions.count, !saveTrialDeletions(next) { return false }
     for entry in partitions {
-      clearSearchRecords(for: entry.account, onLogout: true)
+      clearSearchRecords(for: entry.account)
     }
     return clearPreferences(for: row)
   }
@@ -467,12 +467,13 @@ final class AccountDataScope {
     store.searchHistory.record(term, accountKey: searchAccount?.key)
   }
 
-  var suggestionSnapshot: SearchSuggestionSnapshot {
-    store.searchSuggestions.snapshot(accountKey: searchAccount?.key)
+  /// 只清用户搜过的词。搜索框下方的片名候选来自浏览，退出或移除账号时才清。
+  func clearRecentSearches() {
+    store.searchHistory.clear(accountKey: searchAccount?.key)
   }
 
-  var hasSearchSuggestions: Bool {
-    store.searchSuggestions.hasRecords(accountKey: searchAccount?.key)
+  var suggestionSnapshot: SearchSuggestionSnapshot {
+    store.searchSuggestions.snapshot(accountKey: searchAccount?.key)
   }
 
   var suggestionCollectionAccount: AccountIdentity? {
@@ -483,12 +484,6 @@ final class AccountDataScope {
   func collectSuggestions(_ names: [SuggestionName], tier: SuggestionTier) {
     guard let account = suggestionCollectionAccount else { return }
     store.searchSuggestions.collect(names, tier: tier, accountKey: account.key)
-  }
-
-  @discardableResult
-  func clearSearchRecords() async -> Bool {
-    guard let account = searchAccount else { return false }
-    return await store.clearSearchRecords(for: account).value
   }
 
   // MARK: - 账号偏好（当前按 profileKey 分区）

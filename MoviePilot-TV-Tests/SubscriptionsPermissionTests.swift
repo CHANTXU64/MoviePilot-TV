@@ -36,7 +36,7 @@ final class SubscriptionsPermissionTests: XCTestCase {
     }
   }
 
-  func testSubscriptionOnlyAccountCanClearCollectedNames() async throws {
+  func testSubscriptionOnlyAccountCollectsNames() async throws {
     try await withSubscriptionPermissionService(
       permissions: ["subscribe": true, "discovery": false, "search": false]
     ) { service in
@@ -48,11 +48,8 @@ final class SubscriptionsPermissionTests: XCTestCase {
       XCTAssertFalse(service.accessPolicy.canSearch)
       XCTAssertFalse(service.accessPolicy.canRecommend)
       XCTAssertNotNil(scope.searchAccount)
-      XCTAssertGreaterThan(scope.store.searchSuggestions.revision, revision, "首条补全应刷新设置页摘要")
+      XCTAssertGreaterThan(scope.store.searchSuggestions.revision, revision, "首条补全应通知搜索页刷新候选")
       XCTAssertEqual(scope.suggestionSnapshot.matches("订阅片"), ["订阅片名"])
-      let cleared = await scope.clearSearchRecords()
-      XCTAssertTrue(cleared)
-      XCTAssertFalse(scope.hasSearchSuggestions)
     }
   }
 

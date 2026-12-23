@@ -73,16 +73,6 @@ class SystemViewModel: ObservableObject {
   }
   private let apiService: APIService
 
-  @Published private(set) var isClearingSearchRecords = false
-
-  func startClearingSearchRecords() -> Task<Bool, Never>? {
-    guard !isClearingSearchRecords, apiService.accountData.searchAccount != nil else { return nil }
-    isClearingSearchRecords = true
-    return Task {
-      defer { isClearingSearchRecords = false }
-      return await apiService.accountData.clearSearchRecords()
-    }
-  }
   private let appUpdateService: AppUpdateService
   private let manifestService: CompatibilityManifestService
   private var cancellables = Set<AnyCancellable>()
@@ -269,10 +259,9 @@ class SystemViewModel: ObservableObject {
   }
 
   var inAppPlaybackDescription: String {
-    let entry = apiService.accessPolicy.canViewDetails ? "首页和详情页" : "首页"
-    let description = "开启后，可以在\(entry)播放媒体库里的电影和剧集。"
+    let description = "直接在 App 里播放媒体库的影片。"
     guard apiService.backendVersion.confirmedSupports(EmbyAccountBinding.minimumVersion) else { return description }
-    return description + "请在 MoviePilot 网页的“个人信息”里绑定媒体服务器账号，以便保存观看进度。"
+    return description + "要保存观看进度，请在 MoviePilot 网页的“个人信息”里绑定媒体服务器账号。"
   }
 
   /// 「播放」设置页的行。

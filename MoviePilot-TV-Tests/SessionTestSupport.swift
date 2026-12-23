@@ -872,3 +872,17 @@ private final class TestSessionLifetime: NSObject, XCTestObservation, @unchecked
     if Thread.isMainThread { release() } else { DispatchQueue.main.sync(execute: release) }
   }
 }
+
+extension AccountDataScope {
+  var hasSearchSuggestions: Bool {
+    store.searchSuggestions.hasRecords(accountKey: searchAccount?.key)
+  }
+
+  /// 清空这个账号的最近搜索和片名候选，让用例从没有记录开始。
+  @discardableResult
+  func clearSearchRecords() async -> Bool {
+    guard let account = searchAccount else { return false }
+    store.searchHistory.clear(accountKey: account.key)
+    return await store.searchSuggestions.clear(accountKey: account.key)
+  }
+}

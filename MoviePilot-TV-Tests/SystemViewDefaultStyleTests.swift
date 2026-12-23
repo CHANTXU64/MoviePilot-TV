@@ -232,7 +232,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
   func testLogViewerPageFiltersLevelAndTimeThenShowsLogCardsInSource() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/LogViewerView.swift")
 
-    XCTAssertTrue(source.contains("Toggle(\"记录日志\", isOn: $viewModel.isRecordingEnabled)"))
+    XCTAssertTrue(source.contains("Toggle(isOn: $viewModel.isRecordingEnabled) {\n            SettingTitle(\"记录日志\""))
     XCTAssertTrue(source.contains("Picker(\"级别\", selection: $viewModel.levelFilter)"))
     XCTAssertTrue(source.contains("Picker(\"时间\", selection: $viewModel.timeFilter)"))
     XCTAssertTrue(source.contains(".pickerStyle(.menu)"))

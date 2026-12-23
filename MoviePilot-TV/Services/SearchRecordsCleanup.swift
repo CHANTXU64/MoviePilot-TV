@@ -1,13 +1,14 @@
 import Foundation
 
 extension AccountDataStore {
-  /// 在切换会话前固定清除目标并同步移除最近搜索。补全库串行写盘，设置和移除账号时等写入结果。
+  /// 退出登录或移除账号时，清掉这个账号的最近搜索和片名候选。在切换会话前固定清除目标，
+  /// 最近搜索同步移除，片名候选先隐藏再串行删除文件。
   @discardableResult
-  func clearSearchRecords(for account: AccountIdentity, onLogout: Bool = false) -> Task<Bool, Never> {
-    if onLogout { searchSuggestions.markForLogoutDeletion(accountKey: account.key) }
+  func clearSearchRecords(for account: AccountIdentity) -> Task<Bool, Never> {
+    searchSuggestions.markForLogoutDeletion(accountKey: account.key)
     searchHistory.clear(accountKey: account.key)
     return Task { [searchSuggestions] in
-      let cleared = await searchSuggestions.clear(accountKey: account.key, logoutOnly: onLogout)
+      let cleared = await searchSuggestions.clear(accountKey: account.key, logoutOnly: true)
       if !cleared {
         Logger.warning("[Search] 补全记录未确认清除")
       }

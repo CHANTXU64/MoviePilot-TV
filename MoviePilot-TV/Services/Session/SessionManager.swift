@@ -381,7 +381,7 @@ final class SessionManager: ObservableObject {
     }
     // 退出只清理这次登录已打开的分区。凭据被拒后重新登录可能没有稳定账号编号。
     if let account = current.accountData.searchAccount {
-      accountData.clearSearchRecords(for: account, onLogout: true)
+      accountData.clearSearchRecords(for: account)
     }
     signInTarget = retainsAccounts && store.index.accounts.count == 1 ? indexedAccountID : nil
     loginDraft = nil
