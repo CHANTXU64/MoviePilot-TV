@@ -864,7 +864,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   /// 试看的这一集整理好了：叫媒体服务器马上入库，不等它自己发现新文件（规则见 `EpisodeResolver.requestLibraryScan`）。
   func requestLibraryScan(context: EpisodePlaybackContext, scope: LibraryScanRequest) async {
-    guard self.scope.canContinue, allowsPlayback, apiService?.canRequestSuperUserEndpoints == true else { return }
+    guard self.scope.canContinue, allowsPlayback else { return }
     await episodeResolver.requestLibraryScan(context: context, scope: scope)
   }
 

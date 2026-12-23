@@ -4798,5 +4798,10 @@ extension APIService {
       throw versionFailure
     }
     try requirement.validate(from: originalVersion, to: backendVersion, user: currentUser)
+    if (verified?.requirement == .episodeTrial || requirement == .episodeTrial), !canRequestSuperUserEndpoints {
+      guard playbackAvailability.isEnabled(), adminSessionProxy?.isReady == true else {
+        throw APIError.requestRejected("试看需要应用内播放和可用的同服管理员登录")
+      }
+    }
   }
 }

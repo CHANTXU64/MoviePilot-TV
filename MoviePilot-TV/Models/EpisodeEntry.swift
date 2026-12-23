@@ -1,7 +1,7 @@
 import Foundation
 
 // 详情页集列表里一集的入口：能不能播、试看到哪一步，决定卡片上显示什么、按下做什么、长按菜单和单集面板里有哪些操作。
-// 只在应用内播放可用时（管理员、后端版本支持、设置里没关、有能播放的服务器）才有播放和试看；否则只能看单集简介。
+// 只在应用内播放可用时（后端版本支持、设置里没关、有能播放的服务器）才有播放和试看；否则只能看单集简介。
 
 /// 试看服务里和这一集有关的部分，卡片和单集面板据此显示。卡片不刷新进度，只读服务已有的结果。
 nonisolated struct EpisodeTrialSnapshot: Equatable, Sendable {
@@ -81,7 +81,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   let trial: EpisodeTrialSnapshot
   /// 不能发起试看的原因；nil 表示条件都满足。
   let trialBlock: EpisodeTrialBlock?
-  /// 能不能取消试看（管理员）。
+  /// 当前账号能否取消本机发起的试看。
   let canCancelTrial: Bool
   let allowsSeasonDateOffset: Bool
 

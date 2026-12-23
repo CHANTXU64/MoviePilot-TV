@@ -2402,7 +2402,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
       method: "DELETE", path: "/api/v1/subscribe/814")
     XCTAssertFalse(loaded)
     XCTAssertTrue(viewModel.isHeldByEpisodeTrial)
-    XCTAssertFalse(viewModel.canCancelEpisodeTrial, "不是管理员不提供取消")
+    XCTAssertTrue(viewModel.canCancelEpisodeTrial, "普通账号能取消本人在这台设备发起的试看，关闭弹窗不自动取消")
     XCTAssertNil(viewModel.loadErrorMessage)
     XCTAssertTrue(viewModel.isNewSubscription)
     XCTAssertNil(viewModel.subscribe.id)

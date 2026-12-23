@@ -89,7 +89,13 @@ nonisolated enum MutationRequirement: Sendable, Equatable {
       guard AccessPolicy(user: user, version: original).downloads == AccessPolicy(user: user, version: current).downloads
       else { throw BackendChanged.downloadScope }
     case .episodeTrial:
-      guard current.confirmedSupports(EpisodeTrialAvailability.minimumBackendVersion) else { throw BackendChanged.server }
+      let access = AccessPolicy(user: user, version: current)
+      let minimum = access.isAdministrator
+        ? EpisodeTrialAvailability.minimumBackendVersion : EpisodeTrialAvailability.memberMinimumVersion
+      guard current.confirmedSupports(minimum) else { throw BackendChanged.server }
+      guard access.isAdministrator || (user != nil && access.canSubscribe) else {
+        throw APIError.requestRejected("当前账号没有订阅权限")
+      }
     case .transfer(let reflink, let storage):
       if reflink && !current.confirmedSupports(ReorganizeTransferCapability.reflinkMinimumBackendVersion) {
         throw BackendChanged.server

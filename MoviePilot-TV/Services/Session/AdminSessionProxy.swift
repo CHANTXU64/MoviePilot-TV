@@ -143,7 +143,7 @@ final class AdminSessionProxy {
   var isReady: Bool { active && status == .ready && login?.ready == true }
 
   /// 不继承普通账号正在执行的写入。回包也必须来自同一次仍有效的登录。
-  private func use<T>(_ work: (APIService) async throws -> T) async throws -> T {
+  fileprivate func use<T>(_ work: (APIService) async throws -> T) async throws -> T {
     await prepare()
     try Task.checkCancellation()
     guard isReady, let login else { throw APIError.requestRejected(status.reason ?? "管理员登录不可用") }
@@ -372,5 +372,160 @@ final class DelegatedPlaybackAuthorization {
   func validate(reporting: Bool = false, management: Bool = false) throws {
     guard permitsNewPlayback || (canFinish && !management && (reporting || Self.continuing === self))
     else { throw PlaybackServerPool.CatalogChange.staleItem }
+  }
+}
+
+/// 试看只接收匹配范围内的回执和进度。全服查重与后续跟踪使用同一可见范围。
+@MainActor
+struct EpisodeTrialLookup {
+  private let member: APIService
+  init(_ member: APIService) { self.member = member }
+
+  private func query<T>(_ body: (APIService) async throws -> T) async throws -> T {
+    if member.canRequestSuperUserEndpoints { return try await body(member) }
+    guard let proxy = member.adminSessionProxy, member.accessPolicy.canSubscribe,
+      member.playbackAvailability.isEnabled() else { throw CancellationError() }
+    return try await proxy.use(body)
+  }
+
+  func conflict(for request: EpisodeTrialRequest, excluding markers: Set<String>) async throws -> EpisodeTrialProgress? {
+    try await query { api in
+      let all = try await api.fetchSubscriptions(forceRefresh: true)
+      return Self.conflict(
+        for: request, subscriptions: all, excluding: markers, member: member.currentUserName,
+        isAdministrator: member.canRequestSuperUserEndpoints)
+    }
+  }
+
+  /// 管理员建订阅按全服查重。普通账号的占位订阅只与本人冲突。
+  private static func conflict(
+    for request: EpisodeTrialRequest, subscriptions: [Subscribe], excluding ownMarkers: Set<String>,
+    member: String?, isAdministrator: Bool
+  ) -> EpisodeTrialProgress? {
+    let related = subscriptions.filter { row in
+      guard isRelated(row, to: request), !ownMarkers.contains(row.filter ?? "") else { return false }
+      return isAdministrator || !row.hasEpisodeTrialMarker || row.username == member
+    }
+    if let row = related.first(where: {
+      $0.season == request.season && trimmedNonEmpty([$0.episode_group]) == request.episodeGroup
+        && $0.identity.map(request.knownIdentities.contains) == true
+    }) {
+      return existingSubscription(row, member: member, isAdministrator: isAdministrator)
+    }
+    return related.isEmpty ? nil : .unavailable("已有相关订阅，无法确认与当前季集使用同一套编号")
+  }
+
+  static func existingSubscription(
+    _ row: Subscribe, member: String?, isAdministrator: Bool
+  ) -> EpisodeTrialProgress {
+    if isAdministrator, row.hasEpisodeTrialMarker, row.username != member {
+      return .unavailable("其他家人正在试看这一季，请到订阅列表查看，或切回发起账号处理")
+    }
+    return row.state == "S" ? .subscriptionPaused : .waitingForSubscription
+  }
+
+  private static func isRelated(_ row: Subscribe, to request: EpisodeTrialRequest) -> Bool {
+    guard row.type == "电视剧", row.season == nil || row.season == request.season else { return false }
+    let names = [request.media.title, request.media.original_title].compactMap { trimmedNonEmpty([$0]) }
+    let rowName = trimmedNonEmpty([row.name])
+    let sameTitle = rowName.map { name in names.contains { $0.caseInsensitiveCompare(name) == .orderedSame } } ?? false
+    // 年份可能是空字符串，和没有年份一样处理。
+    let rowYear = trimmedNonEmpty([row.year])
+    let mediaYear = trimmedNonEmpty([request.media.year])
+    if let identity = row.identity {
+      if request.knownIdentities.contains(identity) { return true }
+      // 同一个来源的编号对不上：多半是另一部剧（比如同名翻拍，年份不同）。但 TMDB 合并重复条目后，旧订阅会留着旧编号，
+      // MoviePilot 不会把它和新的试看订阅合并；片名和年份都对得上时仍算同一部，免得重复下载。
+      // 任一边没有年份时不认：宁可漏挡一条旧编号的订阅，也不把同名的另一部剧当成同一部挡住试看。
+      if request.knownIdentities.contains(where: { $0.source == identity.source }) {
+        return sameTitle && rowYear != nil && rowYear == mediaYear
+      }
+    }
+    // 跨来源认不出时看片名和年份。
+    return sameTitle && (rowYear == nil || mediaYear == nil || rowYear == mediaYear)
+  }
+
+  func rule() async throws -> EpisodeTrialRule {
+    try await query { api in
+      guard let account = api.session.account else { throw OwnershipUnconfirmed.pending }
+      guard let data = api.accountData.readTrialData(.rule, for: account) else { return EpisodeTrialRule() }
+      return try JSONDecoder().decode(EpisodeTrialRule.self, from: data)
+    }
+  }
+
+  func globalGroups() async throws -> [String] {
+    try await query { try await $0.fetchSubscribeFilterRuleGroups() }
+  }
+
+  func downloadHistory(
+    page: Int, target: EpisodeTrialTarget, request: EpisodeTrialRequest?
+  ) async throws -> (records: [EpisodeTrialHistoryRecord], hasMore: Bool) {
+    try await query { api in
+      let batch = try await api.fetchEpisodeTrialDownloadHistory(page: page)
+      let matching = batch.filter { record in request.map { record.matches($0) } ?? record.matches(target) }
+      return (matching, batch.count >= APIService.episodeTrialHistoryPageSize)
+    }
+  }
+
+  func transferHistory(
+    title: String?, target: EpisodeTrialTarget, hash: String
+  ) async throws -> [EpisodeTrialHistoryRecord] {
+    try await query { api in
+      try await api.fetchEpisodeTrialTransferHistory(title: title).filter {
+        $0.download_hash == hash && $0.matches(target)
+      }
+    }
+  }
+
+  func queuedDownloads(
+    target: EpisodeTrialTarget, receipts: [EpisodeTrialService.DownloadReceipt]
+  ) async throws -> [Set<String>] {
+    try await query { api in
+      let jobs = try await api.fetchEpisodeTrialTransferQueue()
+      return receipts.map { receipt in
+        Set(jobs.flatMap { $0.downloaders(for: target, hash: receipt.hash, among: receipt.possibleDownloaders) })
+      }
+    }
+  }
+
+  struct Progress {
+    let hash: String
+    let season_episode: String?
+    let state: String?
+    let progress: Double?
+    let dlspeed: String?
+    let selectedSize: Double?
+    let left_time: String?
+  }
+
+  func downloads(on client: String, matching hashes: Set<String>) async throws -> [Progress] {
+    try await query { api in
+      try await api.fetchDownloading(clientName: client).compactMap { task in
+        guard let hash = task.hash, hashes.contains(hash) else { return nil }
+        return Progress(hash: hash, season_episode: task.season_episode, state: task.state,
+          progress: task.progress, dlspeed: task.dlspeed, selectedSize: task.selectedSize, left_time: task.left_time)
+      }
+    }
+  }
+
+  func enabledClients() async throws -> [String] {
+    try await query { api in
+      try await api.fetchEpisodeTrialDownloadClients(forceRefresh: true).filter { $0.enabled?.value != false }.map(\.name)
+    }
+  }
+
+  func warmClientTypes() async throws {
+    try await query { api in _ = try await api.fetchEpisodeTrialDownloadClients() }
+  }
+
+  func requestOrganization() async throws -> Bool {
+    try await query { api in try await api.runDownloadTransfer().success }
+  }
+}
+
+extension AdminSessionProxy {
+  func downloaderType(_ name: String, allowExpired: Bool) -> String? {
+    guard isReady else { return nil }
+    return login?.client.cachedEpisodeTrialDownloadClients(allowExpired: allowExpired)?.first { $0.name == name }?.type
   }
 }
