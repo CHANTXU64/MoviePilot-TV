@@ -9,6 +9,8 @@ import Foundation
 /// 而试看入口本身要求 v3.2.10，所以调用方只需通过试看门禁，不需要额外的版本判断。
 @MainActor
 final class EpisodeTrialFilterProvisioner {
+  nonisolated deinit {}
+
   /// 单次补齐的结果。
   enum Outcome: Equatable {
     /// 规则组已在服务器上（刚建好，或原本就有）。

@@ -41,6 +41,8 @@ extension AccountDataScope {
 /// 一行共用一份额度，分页不重置。职员与演员也可共享同一份额度。
 @MainActor
 final class RelatedSuggestions {
+  nonisolated deinit {}
+
   private let scope: AccountDataScope
   private let people: Bool
   private var popular: Int
