@@ -856,6 +856,7 @@ struct SystemView: View {
             } else {
               Button {
                 // 等菜单收起再切换，切换期间留住的画面里才不会有菜单。
+                // 点下菜单项时系统就不再算有弹窗，`PresentationReadyAction` 会立刻放行，只能按收起动画的时长（约 0.3 秒）等。
                 Task {
                   try? await Task.sleep(for: .milliseconds(350))
                   selectAccount(account, in: book)
