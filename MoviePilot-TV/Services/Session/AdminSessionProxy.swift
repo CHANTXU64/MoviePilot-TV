@@ -46,11 +46,21 @@ final class AdminSessionProxy {
     }
   }
 
+  private var currentMember: APIService? {
+    guard !stopped, let member, member.isValid, member === manager?.current,
+      !member.canRequestSuperUserEndpoints else { return nil }
+    return member
+  }
+
   private var active: Bool {
-    guard let member else { return false }
-    return !stopped && member.isValid && member === manager?.current && !member.canRequestSuperUserEndpoints
-      && member.session.ownership.credentialRejected != true
-      && member.backendVersion.confirmedSupports(InAppPlaybackAvailability.moviePilotMinimumVersion)
+    guard let currentMember, currentMember.session.ownership.credentialRejected != true else { return false }
+    return currentMember.backendVersion.confirmedSupports(InAppPlaybackAvailability.moviePilotMinimumVersion)
+  }
+
+  /// 已起播的条目用原 Emby 连接写回进度，不依赖任一 MP 账号的新票据或本轮版本核实。
+  var allowsFinishingPlayback: Bool {
+    (status == .ready || status == .unavailable)
+      && currentMember?.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) == true
   }
 
   private func begin(_ trigger: AuthRecovery.Trigger) -> SharedAttempt<Void>? {
@@ -67,8 +77,12 @@ final class AdminSessionProxy {
   }
 
   func resume() {
-    failedConfigurations.removeAll()
     _ = begin(.foreground)
+  }
+
+  func resetPlaybackConfiguration() {
+    failedConfigurations.removeAll()
+    login?.client.mediaServerConfigCache.invalidateAll()
   }
 
   func prepare() async {
@@ -370,8 +384,10 @@ final class DelegatedPlaybackAuthorization {
   }
 
   func validate(reporting: Bool = false, management: Bool = false) throws {
-    guard permitsNewPlayback || (canFinish && !management && (reporting || Self.continuing === self))
-    else { throw PlaybackServerPool.CatalogChange.staleItem }
+    if permitsNewPlayback { return }
+    guard canFinish, !management else { throw PlaybackServerPool.CatalogChange.staleItem }
+    // 已起播的条目仍用原连接。其余读取交给目录按当前访问方式重新选择。
+    guard reporting || Self.continuing === self else { throw PlaybackServerPool.CatalogChange.superseded }
   }
 }
 

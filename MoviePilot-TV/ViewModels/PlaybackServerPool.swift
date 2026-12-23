@@ -245,6 +245,7 @@ final class PlaybackServerPool {
   private var adminProxyChanges: AnyCancellable?
   private let authorizations = NSHashTable<DelegatedPlaybackAuthorization>.weakObjects()
   var activeConnection: (() -> (any MediaServerConnection)?)?
+  weak var reporter: PlaybackReporter?
   var onAccessChange: (() -> Void)?
   #if TESTING
     var moviePilotConnector = MoviePilotConnector()
@@ -316,8 +317,7 @@ final class PlaybackServerPool {
   /// 会话拆除时先 `APIService.invalidate()` 再调这里，单独调用本方法不会作废作用域。
   func tearDown() {
     adminProxyChanges = nil
-    checkingConnections.values.forEach { $0.task.cancel() }
-    checkingConnections.removeAll()
+    cancelConnectionChecks()
     authorizations.allObjects.forEach { $0.revoke(allowFinishing: false) }
     scope.items.invalidateAll()
     targets.removeAll()
@@ -349,14 +349,15 @@ final class PlaybackServerPool {
       adminProxyChanges = proxy.changes.sink { [weak self, weak proxy] status in
         guard let self else { return }
         if status == .ready { resetDelegatedConnectionChecks() }
-        else { withdrawConnections(removed: proxy?.removed == true) }
+        else { withdrawConnections(for: proxy) }
       }
     }
     let checks = catalog.playable.compactMap { server -> SharedAttempt<Void>? in
       guard server.type.lowercased() == "emby", servers.filter({ $0.name == server.name }).count == 1 else {
         return nil
       }
-      return verifyConnection(server, proxy: proxy, forceRefresh: forceRefresh)
+      // 首页后台刷新只强制重读服务器列表，直连核实沿用连接有效期。
+      return verifyConnection(server, proxy: proxy, forceRefresh: forceRefresh && waitForConnections)
     }
     if waitForConnections {
       for check in checks { _ = try? await check.value() }
@@ -365,7 +366,21 @@ final class PlaybackServerPool {
     return scope.catalog ?? catalog
   }
 
-  func resetDelegatedConnectionChecks() {
+  func returnedToForeground() {
+    scope.returnedToForegroundAt = .now
+    guard adminProxyChanges != nil else { return }
+    // 配置由所有服务器共用。先作废后台的核实，让本轮建连共用一次新读取。
+    cancelConnectionChecks()
+    scope.apiService?.adminSessionProxy?.resetPlaybackConfiguration()
+    resetDelegatedConnectionChecks()
+  }
+
+  private func cancelConnectionChecks() {
+    checkingConnections.values.forEach { $0.task.cancel() }
+    checkingConnections.removeAll()
+  }
+
+  private func resetDelegatedConnectionChecks() {
     for name in targets.keys { targets[name]?.checkedAt = nil }
   }
 
@@ -375,15 +390,23 @@ final class PlaybackServerPool {
     }
   }
 
-  private func withdrawConnections(removed: Bool) {
-    checkingConnections.values.forEach { $0.task.cancel() }
-    checkingConnections.removeAll()
+  private func withdrawConnections(for proxy: AdminSessionProxy?) {
+    cancelConnectionChecks()
     let playing = activeConnection?()?.delegatedAuthorization
-    for access in authorizations.allObjects { access.revoke(allowFinishing: removed && access === playing) }
+    let canFinish = proxy?.allowsFinishingPlayback == true
+    for access in authorizations.allObjects {
+      access.revoke(allowFinishing: canFinish || (proxy?.removed == true && access === playing))
+    }
     for target in targets.values where target.delegatedConnection != nil {
       changeAccess(for: target.server, to: nil, binding: target.account?.binding)
     }
     resetDelegatedConnectionChecks()
+  }
+
+  /// 直连会替换 MP 客户端和绑定。等当前播放和该目标的上报都结束后再切换。
+  private func usesMoviePilotConnection(_ server: PlaybackServer) -> Bool {
+    server.access == .moviePilot && (activeConnection?()?.reportingIdentity.destination == server.destination
+      || reporter?.hasReports(for: server.destination) == true)
   }
 
   private func verifyConnection(
@@ -391,7 +414,7 @@ final class PlaybackServerPool {
   ) -> SharedAttempt<Void>? {
     let name = server.name
     if let pending = checkingConnections[name] { return pending }
-    guard let target = targets[name], target.server == server else { return nil }
+    guard let target = targets[name], target.server == server, !usesMoviePilotConnection(server) else { return nil }
     if !forceRefresh, let checked = target.checkedAt, now().timeIntervalSince(checked) < Self.connectionTTL {
       return nil
     }
@@ -399,7 +422,7 @@ final class PlaybackServerPool {
       guard let self else { return }
       defer { if checkingConnections[name]?.id == id { checkingConnections[name] = nil } }
       let validate: @MainActor @Sendable () throws -> Void = { [weak self] in
-        guard let self, checkingConnections[name]?.id == id, proxy.isReady,
+        guard let self, checkingConnections[name]?.id == id, proxy.isReady, !usesMoviePilotConnection(server),
           !PlaybackPreferences.moviePilotOnly else { throw CancellationError() }
         _ = try self.target(for: server)
       }
@@ -469,6 +492,11 @@ final class PlaybackServerPool {
 
   /// 同一份配置反复读取时保留身份。停用、删除后重新加入的同名服务器也不能接管旧请求。
   func catalog(in servers: [MediaServerConf]) -> PlaybackServerCatalog {
+    // 普通账号的核实状态也会影响代理资格。先退回 MP，保留同一服务器的条目归属。
+    if targets.values.contains(where: { $0.delegatedConnection != nil }) {
+      let proxy = scope.apiService?.adminSessionProxy
+      if proxy?.isReady != true { withdrawConnections(for: proxy) }
+    }
     let user = scope.apiService?.currentUserName
     let version = scope.apiService?.backendVersion ?? .unknown
     var next: [String: Target] = [:]
@@ -481,7 +509,7 @@ final class PlaybackServerPool {
       let bindingSupport = availability.access == .embyDirect ? EmbyAccountBinding.support(in: version) : nil
       let target: Target
       if let old, old.delegatedConnection != nil, old.configuration == configuration, old.preferredUserName == user,
-        availability == .available(.moviePilot), scope.apiService?.adminSessionProxy?.isReady == true,
+        availability == .available(.moviePilot),
         servers.filter({ $0.name == name }).count == 1 {
         target = old
       } else if let old, old.configuration == configuration, old.preferredUserName == user,

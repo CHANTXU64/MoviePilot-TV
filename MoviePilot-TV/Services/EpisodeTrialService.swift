@@ -462,11 +462,19 @@ final class EpisodeTrialService: ObservableObject {
     }
   }
 
+  private func pausedDownloadProgress(for key: String) -> EpisodeTrialProgress? {
+    guard observations[key] != nil, api?.canRequestSuperUserEndpoints == false,
+      let reason = unavailableReason else { return nil }
+    return .unavailable("暂时无法更新下载进度。\(reason)")
+  }
+
   /// 集列表里一集的试看状态，卡片和单集面板据此显示。`key`、`seasonKey` 与 `EpisodeTrialRequest` 的相同。
   func snapshot(key: String, seasonKey: String) -> EpisodeTrialSnapshot {
-    EpisodeTrialSnapshot(
+    var snapshot = EpisodeTrialSnapshot(
       key: key, seasonKey: seasonKey, progress: progress, endings: endings, credentials: credentials,
       followedDownloads: followedDownloads)
+    if let paused = pausedDownloadProgress(for: key) { snapshot.progress = paused }
+    return snapshot
   }
 
   /// 这些集里本次运行查到已经入库的。详情页重新查播放状态前记下，查完交给 `libraryRechecked`。
@@ -831,8 +839,11 @@ final class EpisodeTrialService: ObservableObject {
     }
     if !api.canRequestSuperUserEndpoints {
       await prepareAvailability()
-      if let reason = unavailableReason, kind == .start || credential(forSeason: request.seasonKey) == nil {
-        return kind == .start ? .unavailable(reason) : progress[request.key] ?? .unavailable(reason)
+      if let reason = unavailableReason {
+        if kind == .start { return .unavailable(reason) }
+        if observations[request.key] == nil && credential(forSeason: request.seasonKey) == nil {
+          return progress[request.key] ?? .unavailable(reason)
+        }
       }
     }
     guard api.backendVersion.confirmedSupports(EpisodeTrialAvailability.minimumBackendVersion)
@@ -934,7 +945,9 @@ final class EpisodeTrialService: ObservableObject {
     let key = request.key
     let mayCreate = kind == .start
     if mayCreate { clearEnding(key) }
-    let library = await availability(request, mayCreate || Self.libraryMayChange(progress[key]))
+    // 无法跟踪下载时仍可用本人账号确认入库，不能按上次的下载进度判断媒体库没有变化。
+    let fresh = mayCreate || Self.libraryMayChange(progress[key]) || pausedDownloadProgress(for: key) != nil
+    let library = await availability(request, fresh)
     try operation.check()
 
     var reusableMarker: String?
@@ -977,6 +990,7 @@ final class EpisodeTrialService: ObservableObject {
       clearEnding(key)
       return ready
     }
+    if let paused = pausedDownloadProgress(for: key) { return paused }
     // 整理成功后在等入库：媒体服务器连续确认没有这一集时启动宽限，避免整理记录/文件被删后永远停在等待入库。
     // .waitingForLibrary 每轮都会 fresh 查库；读取失败、还在核对或只认得不确定的文件都不计数。
     if progress[key] == .waitingForLibrary, observations[key] != nil {

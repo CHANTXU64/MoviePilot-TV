@@ -230,6 +230,72 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testMemberLosingAdminShowsWhyTrackingPausedAndStillFindsTheEpisode() async throws {
+    backend.addDownload(hash: "shared", progress: 27)
+    try await withFamily { manager, service, request in
+      let started = await service.start(request)
+      XCTAssertEqual(started, .downloading(progress: 27))
+      await service.waitForNudgesForTesting()
+      let admin = try XCTUnwrap(manager.store.index.accounts.first(where: \.isAdministrator))
+      XCTAssertTrue(manager.removeAccount(admin))
+      let reason = "暂时无法更新下载进度。" + (try XCTUnwrap(service.unavailableReason))
+      XCTAssertTrue(reason.contains("管理员"))
+      let before = backend.requestLog
+      let snapshot = service.snapshot(key: request.key, seasonKey: request.seasonKey)
+      XCTAssertEqual(EpisodeEntry(availability: .notOnServer, trial: snapshot).panel.detail, reason)
+      let paused = await service.refresh(request)
+      XCTAssertEqual(paused, .unavailable(reason))
+      XCTAssertEqual(service.progress[request.key], paused)
+      XCTAssertTrue(service.followedDownloads.contains(request.key))
+      service.tearDown()
+
+      let library = LibraryBox()
+      let resumed = EpisodeTrialService(api: manager.current, sleep: ScriptedSleeper().sleep) { _, fresh in
+        fresh ? library.value : .notOnServer
+      }
+      defer { resumed.tearDown() }
+      let restored = await resumed.refresh(request)
+      XCTAssertEqual(restored, .unavailable(reason))
+      XCTAssertEqual(resumed.progress[request.key], restored)
+      XCTAssertTrue(resumed.followedDownloads.contains(request.key))
+      library.value = .playable(server: "个人媒体库")
+      let ready = await resumed.refresh(request)
+      XCTAssertEqual(ready, .ready(server: "个人媒体库"))
+      XCTAssertFalse(resumed.followedDownloads.contains(request.key))
+      XCTAssertEqual(backend.requestLog, before)
+      XCTAssertTrue(backend.scheduledJobs.isEmpty)
+    }
+  }
+
+  func testMemberResumesTheSavedDownloadWhenAdminSignsInAgain() async throws {
+    backend.addDownload(hash: "shared", progress: 27)
+    try await withFamily { manager, service, request in
+      let member = try XCTUnwrap(manager.recordID)
+      let admin = try XCTUnwrap(manager.store.index.accounts.first(where: \.isAdministrator))
+      let login = try XCTUnwrap(manager.store.readAccount(admin))
+      _ = await service.start(request)
+      XCTAssertTrue(manager.removeAccount(admin))
+      _ = await service.refresh(request)
+      service.tearDown()
+      backend.clearDownloadHistory()
+      backend.setProgress("shared", 68)
+
+      manager.replaceSession(baseURL: login.state.baseURL, token: login.state.token, currentUser: login.state.currentUser,
+        username: login.username, password: login.password, persist: true, verifiedPermissions: true,
+        check: AccountCheck(owner: .owner(String(repeating: "a", count: 32)),
+          settings: GlobalSettings(BACKEND_VERSION: "v3.3.5")))
+      XCTAssertTrue(manager.activateAccount(member))
+      await manager.current.verifyAccount(.startup)
+      let resumed = EpisodeTrialService(api: manager.current, sleep: ScriptedSleeper().sleep) { _, _ in .notOnServer }
+      defer { resumed.tearDown() }
+      let progress = await resumed.refresh(request)
+      XCTAssertEqual(progress, .downloading(progress: 68))
+      XCTAssertEqual(resumed.snapshot(key: request.key, seasonKey: request.seasonKey).progress, progress)
+      XCTAssertTrue(backend.mutations.isEmpty)
+      XCTAssertFalse(backend.authorized("GET download", as: "fixture"))
+    }
+  }
+
   func testMemberViewingSharedProgressDoesNotNudgeAndFormalSubscriptionBlocksCreation() async throws {
     backend.addDownload(hash: "shared", progress: 31)
     try await withFamily { _, service, request in

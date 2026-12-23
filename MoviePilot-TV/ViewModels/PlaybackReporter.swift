@@ -78,6 +78,11 @@ final class PlaybackReporter {
     running?.pendingUpdate != nil || pending.contains { $0.pendingUpdate != nil }
   }
 
+  /// 播放器关闭后，停止上报仍可能在排队或等服务器确认。
+  func hasReports(for destination: PlaybackServer.Destination) -> Bool {
+    running?.item.identity.destination == destination || pending.contains { $0.item.identity.destination == destination }
+  }
+
   var progressRead: PlaybackProgressRead {
     var read = PlaybackProgressRead(scope: scope)
     if let update = running?.pendingUpdate { read.include(update) }

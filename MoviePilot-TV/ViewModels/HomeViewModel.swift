@@ -308,22 +308,24 @@ class HomeViewModel: ObservableObject {
     }
   }
 
-  /// 同名服务器换了配置或用户时，不能把旧条目 ID、详情链接或上次的失败原因套到新服务器上。
+  /// 连接变化时重查详情链接。只有条目归属变了，才丢弃该服务器的卡片和读取结果。
   private func updateCatalog(_ catalog: PlaybackServerCatalog) {
     guard mediaCatalog != catalog else { return }
-    let retired = Set((mediaCatalog?.servers ?? []).compactMap { old in
-      catalog.server(named: old.name) == old ? nil : old.name
-    })
+    var changed = Set<String>()
+    for old in mediaCatalog?.servers ?? [] {
+      let current = catalog.server(named: old.name)
+      guard current != old else { continue }
+      changed.insert(old.name)
+      guard current?.destination != old.destination else { continue }
+      latestMediaByServer[old.name] = nil
+      continueWatchingByServer[old.name] = nil
+      latestFailures[old.name] = nil
+      continueWatchingFailures[old.name] = nil
+    }
     mediaCatalog = catalog
-    if !retired.isEmpty {
+    if !changed.isEmpty {
       libraryLinksTask?.cancel()
-      libraryLinks = libraryLinks.filter { key, _ in !retired.contains { key.hasPrefix("\($0)|") } }
-      for name in retired {
-        latestMediaByServer[name] = nil
-        continueWatchingByServer[name] = nil
-        latestFailures[name] = nil
-        continueWatchingFailures[name] = nil
-      }
+      libraryLinks = libraryLinks.filter { key, _ in !changed.contains { key.hasPrefix("\($0)|") } }
       applyLatestMediaSelection()
       applyContinueWatchingSelection()
     }

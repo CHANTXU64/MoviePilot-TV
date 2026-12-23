@@ -409,6 +409,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       scope: pool.scope, serverPool: pool, timing: prewarmTiming, now: now)
     prewarm = prewarmStore
     pool.activeConnection = { [weak self] in self?.session?.playback.connection }
+    pool.reporter = reporter
     pool.onAccessChange = { [weak self] in
       self?.prewarm.invalidate()
       self?.episodeResolver.invalidateEpisodeIndexes()
@@ -701,10 +702,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 从后台回到前台：期间可能在媒体服务器 App 里看过（本应用收不到），作废集索引、通知每个详情页重读每集的已播放进度
   /// 和「继续播放」。只是短暂不活跃（没进后台）时不读；正在应用内播放时等播完一起通知（见 `endSession`）。
   func refreshWatchStateAfterReturningToForeground() {
-    if isInBackground {
-      scope.returnedToForegroundAt = .now
-      serverPool.resetDelegatedConnectionChecks()
-    }
+    if isInBackground { serverPool.returnedToForeground() }
     isInBackground = false
     if returnsFromBackground { invalidateItemDetails() }
     guard returnsFromBackground, session == nil else { return }
