@@ -312,6 +312,9 @@ class APIService: ObservableObject {
         avatarUpdates.send(session.currentUser?.avatar)
       }
       let changed = oldValue.backendVersion != backendVersion
+      if changed || oldValue.ownership.credentialRejected != session.ownership.credentialRejected {
+        activeAdminProxy?.memberConditionsChanged()
+      }
       if changed || oldValue.canMaintainAccount != session.canMaintainAccount {
         writeConditionsChanged.send()
       }

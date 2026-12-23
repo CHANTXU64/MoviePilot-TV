@@ -20,6 +20,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
 
   private func withFamily(
     canSubscribe: Bool = true, version: String = "v3.3.5", hasAdmin: Bool = true,
+    damagedRule: Bool = false,
     _ check: (SessionManager, EpisodeTrialService, EpisodeTrialRequest) async throws -> Void
   ) async throws {
     let suite = "TrialFamily.\(UUID())"
@@ -43,7 +44,8 @@ final class EpisodeTrialServiceTests: XCTestCase {
       login(id: 1, name: "admin")
       let admin = try XCTUnwrap(manager.session.account)
       let rule = EpisodeTrialRule(sites: [7], include: "Family-WEB")
-      defaults.set(try JSONEncoder().encode(rule), forKey: admin.trialKey + ".rule")
+      let data = try JSONEncoder().encode(rule)
+      defaults.set(damagedRule ? Data("invalid".utf8) : data, forKey: admin.trialKey + ".rule")
     }
     login(id: 81, name: "fixture")
     let service = EpisodeTrialService(api: manager.current, sleep: ScriptedSleeper().sleep) { _, _ in .notOnServer }
@@ -52,6 +54,59 @@ final class EpisodeTrialServiceTests: XCTestCase {
       media: MediaInfo(tmdb_id: 91, title: "试看测试", type: "电视剧"),
       episode: MoviePilotEpisode(TmdbEpisode(id: 234, episodeNumber: 5), season: 2, index: 4)))
     try await check(manager, service, request)
+  }
+
+  func testMemberConfirmsCompletedBatchThroughAdminWhenSubscriptionDisappears() async throws {
+    try await withFamily { _, service, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true, recordsHistory: false)
+      backend.deleteElsewhere(81)
+      let result = await service.refresh(request)
+      XCTAssertEqual(result, EpisodeTrialService.untrackable)
+      XCTAssertTrue(backend.authorized("GET subscribe/execution/batches/" + FakeMoviePilot.batchID, as: "admin"))
+      XCTAssertFalse(backend.mutations.contains("DELETE subscribe/81"))
+      XCTAssertTrue(service.credentials.isEmpty)
+    }
+  }
+
+  func testMemberDoesNotTreatHiddenBatchAsDeletionWithoutEvidence() async throws {
+    try await withFamily { _, service, request in
+      _ = await service.start(request)
+      backend.loseBatch()
+      backend.deleteElsewhere(81)
+      let result = await service.refresh(request)
+      XCTAssertEqual(result, EpisodeTrialService.untrackable)
+      XCTAssertTrue(service.credentials.isEmpty)
+    }
+  }
+
+  func testMemberLosesAccessBetweenReadingSubscriptionAndBatch() async throws {
+    try await withFamily { _, service, request in
+      _ = await service.start(request)
+      let batch = "GET subscribe/execution/batches/" + FakeMoviePilot.batchID
+      backend.hold(batch)
+      let refresh = Task { await service.refresh(request) }
+      do {
+        defer { backend.releaseHold() }
+        try await waitUntil { backend.isHolding }
+        backend.finishSearch(submitted: true, recordsHistory: false)
+        backend.deleteElsewhere(81)
+      }
+      let result = await refresh.value
+      XCTAssertEqual(result, EpisodeTrialService.untrackable)
+      XCTAssertTrue(backend.authorized(batch, as: "admin"))
+      XCTAssertFalse(backend.mutations.contains("DELETE subscribe/81"))
+      XCTAssertTrue(service.credentials.isEmpty)
+    }
+  }
+
+  func testDamagedAdminRuleUsesDefaultsBeforeMemberSearch() async throws {
+    try await withFamily(damagedRule: true) { _, service, request in
+      let started = await service.start(request)
+      XCTAssertEqual(started, .searching)
+      XCTAssertTrue(backend.authorized("POST subscribe/search/81", as: "fixture"))
+      XCTAssertNotEqual(backend.searched.first?["include"] as? String, EpisodeTrialTemporarySubscription.blockedInclude)
+    }
   }
 
   func testMemberCreatesSearchesCancelsAndDeletesWithOwnLoginAndAdminRule() async throws {
@@ -225,49 +280,137 @@ final class EpisodeTrialServiceTests: XCTestCase {
       let admin = try XCTUnwrap(manager.store.index.accounts.first(where: \.isAdministrator))
       XCTAssertTrue(manager.removeAccount(admin))
       _ = await resumed.refresh(request)
-      XCTAssertTrue(resumed.followedDownloads.contains(request.key))
+      XCTAssertFalse(resumed.followedDownloads.contains(request.key))
       XCTAssertTrue(backend.mutations.isEmpty)
     }
   }
 
-  func testMemberLosingAdminShowsWhyTrackingPausedAndStillFindsTheEpisode() async throws {
+  func testTemporaryVersionFailurePreservesOwnedDownloadWithoutAlert() async throws {
     backend.addDownload(hash: "shared", progress: 27)
     try await withFamily { manager, service, request in
+      let root = ContentViewModel(manager: manager)
+      _ = await service.start(request)
+      let api = manager.current
+      try manager.acceptBaseSettings(nil, from: api, credential: api.session.credentialID,
+        failure: VerificationFailure(reason: .timeout, underlying: URLError(.timedOut)))
+      let before = backend.requestLog
+      _ = await service.refresh(request)
+      XCTAssertEqual(backend.requestLog, before)
+      XCTAssertTrue(service.followedDownloads.contains(request.key))
+      XCTAssertFalse(root.trialTrackingStopped)
+      backend.clearDownloadHistory()
+      backend.setProgress("shared", 68)
+      try manager.acceptBaseSettings(GlobalSettings(BACKEND_VERSION: "v3.3.5"),
+        from: api, credential: api.session.credentialID)
+      let progress = await service.refresh(request)
+      XCTAssertEqual(progress, .downloading(progress: 68))
+      XCTAssertFalse(root.trialTrackingStopped)
+    }
+  }
+
+  func testAdminRemovalEndsLocalTrackingOnceAndDoesNotTouchDownload() async throws {
+    backend.addDownload(hash: "shared", progress: 27)
+    try await withFamily { manager, service, request in
+      let root = ContentViewModel(manager: manager)
       let started = await service.start(request)
       XCTAssertEqual(started, .downloading(progress: 27))
       await service.waitForNudgesForTesting()
       let admin = try XCTUnwrap(manager.store.index.accounts.first(where: \.isAdministrator))
-      XCTAssertTrue(manager.removeAccount(admin))
-      let reason = "暂时无法更新下载进度。" + (try XCTUnwrap(service.unavailableReason))
-      XCTAssertTrue(reason.contains("管理员"))
       let before = backend.requestLog
-      let snapshot = service.snapshot(key: request.key, seasonKey: request.seasonKey)
-      XCTAssertEqual(EpisodeEntry(availability: .notOnServer, trial: snapshot).panel.detail, reason)
-      let paused = await service.refresh(request)
-      XCTAssertEqual(paused, .unavailable(reason))
-      XCTAssertEqual(service.progress[request.key], paused)
-      XCTAssertTrue(service.followedDownloads.contains(request.key))
+      XCTAssertTrue(manager.removeAccount(admin))
+      XCTAssertTrue(root.trialTrackingStopped)
+      root.trialTrackingStopped = false
+      XCTAssertFalse(service.snapshot(key: request.key, seasonKey: request.seasonKey).isInProgress)
+      XCTAssertTrue(service.followedDownloads.isEmpty)
+      _ = await service.refresh(request)
+      XCTAssertFalse(root.trialTrackingStopped)
       service.tearDown()
 
-      let library = LibraryBox()
-      let resumed = EpisodeTrialService(api: manager.current, sleep: ScriptedSleeper().sleep) { _, fresh in
-        fresh ? library.value : .notOnServer
+      let reopened = EpisodeTrialService(api: manager.current, sleep: ScriptedSleeper().sleep) { _, _ in
+        XCTFail("跟踪已结束，不再轮询入库")
+        return .notOnServer
       }
-      defer { resumed.tearDown() }
-      let restored = await resumed.refresh(request)
-      XCTAssertEqual(restored, .unavailable(reason))
-      XCTAssertEqual(resumed.progress[request.key], restored)
-      XCTAssertTrue(resumed.followedDownloads.contains(request.key))
-      library.value = .playable(server: "个人媒体库")
-      let ready = await resumed.refresh(request)
-      XCTAssertEqual(ready, .ready(server: "个人媒体库"))
-      XCTAssertFalse(resumed.followedDownloads.contains(request.key))
+      defer { reopened.tearDown() }
+      XCTAssertTrue(reopened.followedDownloads.isEmpty)
+      _ = await reopened.refresh(request)
+      XCTAssertFalse(root.trialTrackingStopped)
       XCTAssertEqual(backend.requestLog, before)
       XCTAssertTrue(backend.scheduledJobs.isEmpty)
     }
   }
 
-  func testMemberResumesTheSavedDownloadWhenAdminSignsInAgain() async throws {
+  func testSwitchingBackAfterAdminRemovalEndsTrackingBeforeOpeningDetails() async throws {
+    for shared in [false, true] {
+      backend.reset()
+      try await withFamily { manager, service, request in
+        let root = ContentViewModel(manager: manager)
+        let member = try XCTUnwrap(manager.recordID)
+        let admin = try XCTUnwrap(manager.store.index.accounts.first(where: \.isAdministrator))
+        if shared { backend.addDownload(hash: "shared", progress: 27) }
+        _ = await service.start(request)
+        if !shared {
+          backend.finishSearch(submitted: true)
+          _ = await service.refresh(request)
+        }
+        XCTAssertTrue(service.followedDownloads.contains(request.key))
+        await service.waitForNudgesForTesting()
+        let writes = backend.mutations
+        XCTAssertTrue(manager.activateAccount(admin.id))
+        XCTAssertTrue(manager.removeAccount(admin))
+        XCTAssertFalse(root.trialTrackingStopped)
+        XCTAssertTrue(manager.activateAccount(member))
+        let api = manager.current
+        // 分区可能先于登录核实打开，也可能在核实完成后才创建。
+        if !shared { _ = api.sessionScope.episodeTrial }
+        await api.verifyAccount(.startup)
+        let restored = api.sessionScope.episodeTrial
+        XCTAssertEqual(api.adminSessionProxy?.status, .absent)
+        XCTAssertFalse(restored.snapshot(key: request.key, seasonKey: request.seasonKey).isInProgress)
+        XCTAssertTrue(restored.followedDownloads.isEmpty)
+        XCTAssertTrue(root.trialTrackingStopped)
+        root.trialTrackingStopped = false
+        api.resetTrial()
+        XCTAssertTrue(api.sessionScope.episodeTrial.followedDownloads.isEmpty)
+        await api.sessionScope.episodeTrial.prepareAvailability()
+        XCTAssertFalse(root.trialTrackingStopped)
+        XCTAssertEqual(backend.mutations, writes)
+        XCTAssertTrue(backend.scheduledJobs.isEmpty)
+      }
+    }
+  }
+
+  func testAdminRemovalDropsPassiveObservationWithoutAlert() async throws {
+    backend.addDownload(hash: "shared", progress: 27)
+    try await withFamily { manager, service, request in
+      let root = ContentViewModel(manager: manager)
+      _ = await service.refresh(request)
+      XCTAssertTrue(service.followedDownloads.contains(request.key))
+      let admin = try XCTUnwrap(manager.store.index.accounts.first(where: \.isAdministrator))
+      XCTAssertTrue(manager.removeAccount(admin))
+      XCTAssertFalse(root.trialTrackingStopped)
+      XCTAssertTrue(service.followedDownloads.isEmpty)
+      XCTAssertTrue(backend.mutations.isEmpty)
+    }
+  }
+
+  func testRemovingAdminDuringSearchStillCleansUpSubscriptionWithoutFollowingDownload() async throws {
+    try await withFamily { manager, service, request in
+      let root = ContentViewModel(manager: manager)
+      let started = await service.start(request)
+      XCTAssertEqual(started, .searching)
+      let admin = try XCTUnwrap(manager.store.index.accounts.first(where: \.isAdministrator))
+      XCTAssertTrue(manager.removeAccount(admin))
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      XCTAssertTrue(backend.authorized("DELETE subscribe/81", as: "fixture"))
+      XCTAssertFalse(backend.authorized("GET download", as: "fixture"))
+      XCTAssertTrue(root.trialTrackingStopped)
+      XCTAssertTrue(service.credentials.isEmpty)
+      XCTAssertTrue(service.followedDownloads.isEmpty)
+    }
+  }
+
+  func testAdministratorSignInDoesNotRestartEndedDownloadTracking() async throws {
     backend.addDownload(hash: "shared", progress: 27)
     try await withFamily { manager, service, request in
       let member = try XCTUnwrap(manager.recordID)
@@ -288,9 +431,10 @@ final class EpisodeTrialServiceTests: XCTestCase {
       await manager.current.verifyAccount(.startup)
       let resumed = EpisodeTrialService(api: manager.current, sleep: ScriptedSleeper().sleep) { _, _ in .notOnServer }
       defer { resumed.tearDown() }
+      XCTAssertTrue(resumed.followedDownloads.isEmpty)
       let progress = await resumed.refresh(request)
-      XCTAssertEqual(progress, .downloading(progress: 68))
-      XCTAssertEqual(resumed.snapshot(key: request.key, seasonKey: request.seasonKey).progress, progress)
+      XCTAssertEqual(progress, .notStarted)
+      XCTAssertFalse(resumed.snapshot(key: request.key, seasonKey: request.seasonKey).isInProgress)
       XCTAssertTrue(backend.mutations.isEmpty)
       XCTAssertFalse(backend.authorized("GET download", as: "fixture"))
     }
@@ -4790,6 +4934,9 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       if searchProbeStatus != nil { throw FakeHTTPStatus(code: 401, detail: "登录已失效") }
       return try search(trailingID!)
     case ("GET", batchPath):
+      if request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture", rows[81] == nil {
+        throw FakeHTTPStatus(code: 404, detail: "没有找到这次搜索，请刷新后重试")
+      }
       if batchMissing { throw FakeHTTPStatus(code: 404, detail: "没有找到这次搜索，请刷新后重试") }
       if batchQueryFails { throw URLError(.networkConnectionLost) }
       if let status = batchQueryStatus {

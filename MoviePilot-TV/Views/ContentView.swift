@@ -141,12 +141,14 @@ struct SessionAlerts: ViewModifier {
     case consent(PlaintextConsentRequest)
     case permission(AccountPermissionWarning)
     case version(BackendVersionWarningPresentation)
+    case trialTrackingStopped
 
     var title: String {
       switch self {
       case .consent: "允许明文保存登录信息吗？"
       case .permission(let warning): warning.title
       case .version(let presentation): presentation.warning.title
+      case .trialTrackingStopped: "已停止跟踪试看进度"
       }
     }
 
@@ -156,6 +158,7 @@ struct SessionAlerts: ViewModifier {
         return "钥匙串不可用。当前账号的密码和登录令牌将以明文保存在这台 Apple TV 上，有泄露风险。若不保存，下次需重新登录。"
       case .permission(let warning): return warning.message
       case .version(let presentation): return presentation.warning.message
+      case .trialTrackingStopped: return "管理员账号不可用，已停止跟踪本次试看进度。已提交的下载不受影响。"
       }
     }
   }
@@ -170,6 +173,7 @@ struct SessionAlerts: ViewModifier {
       consent.map(Prompt.consent),
       viewModel.accountPermissionWarning.map(Prompt.permission),
       viewModel.backendVersionWarningPresentation.map(Prompt.version),
+      viewModel.trialTrackingStopped ? Prompt.trialTrackingStopped : nil,
     ].compactMap { $0 }
   }
 
@@ -195,6 +199,8 @@ struct SessionAlerts: ViewModifier {
           Button("继续使用", role: .cancel) { viewModel.acknowledgeAccountPermissionWarning(warning) }
         case .version(let presentation):
           Button("继续使用", role: .cancel) { viewModel.acknowledgeBackendVersionWarning(presentation) }
+        case .trialTrackingStopped:
+          Button("知道了", role: .cancel) { viewModel.trialTrackingStopped = false }
         }
       } message: { prompt in
         Text(prompt.message)

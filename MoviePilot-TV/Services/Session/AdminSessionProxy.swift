@@ -28,7 +28,7 @@ final class AdminSessionProxy {
   private var rejected: Set<UUID> = []
   private var checking: SharedAttempt<Void>?
   private(set) var status: Status {
-    didSet { if status != oldValue { changes.send(status) } }
+    didSet { if status != oldValue { changes.send(availability) } }
   }
   let changes = PassthroughSubject<Status, Never>()
 
@@ -47,20 +47,34 @@ final class AdminSessionProxy {
   }
 
   private var currentMember: APIService? {
-    guard !stopped, let member, member.isValid, member === manager?.current,
+    guard let member, member.isValid, member === manager?.current,
       !member.canRequestSuperUserEndpoints else { return nil }
     return member
   }
 
   private var active: Bool {
-    guard let currentMember, currentMember.session.ownership.credentialRejected != true else { return false }
+    guard !stopped, let currentMember, currentMember.session.ownership.credentialRejected != true else { return false }
     return currentMember.backendVersion.confirmedSupports(InAppPlaybackAvailability.moviePilotMinimumVersion)
   }
 
-  /// 已起播的条目用原 Emby 连接写回进度，不依赖任一 MP 账号的新票据或本轮版本核实。
+  /// 登录状态只描述后台账号。对外的可用性还要同时核对前台账号。
+  var availability: Status {
+    guard status == .ready else { return status }
+    return active && login?.ready == true ? .ready : .unavailable
+  }
+
+  func memberConditionsChanged() {
+    guard !stopped else { return }
+    changes.send(availability)
+    if active, status == .unavailable { resume() }
+  }
+
   var allowsFinishingPlayback: Bool {
-    (status == .ready || status == .unavailable)
-      && currentMember?.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) == true
+    let minimum = InAppPlaybackAvailability.moviePilotMinimumVersion
+    guard currentMember?.backendVersion.supportsReading(minimum) == true else { return false }
+    if removed { return true }
+    return (status == .ready || status == .unavailable)
+      && login?.client.backendVersion.supportsReading(minimum) == true
   }
 
   private func begin(_ trigger: AuthRecovery.Trigger) -> SharedAttempt<Void>? {
@@ -85,9 +99,14 @@ final class AdminSessionProxy {
     login?.client.mediaServerConfigCache.invalidateAll()
   }
 
-  func prepare() async {
-    guard status == .checking || checking != nil else { return }
-    try? await begin(.startup)?.value()
+  func prepare(retry: Bool = false) async {
+    if retry, status == .unavailable {
+      // 已有续登时目录可以立即退回本人连接，不能让一次强刷阻塞正在播放的条目。
+      guard checking == nil, login?.client.authRecovery.isRecovering != true else { return }
+      try? await begin(.foreground)?.value()
+    } else if status == .checking || checking != nil {
+      try? await begin(.startup)?.value()
+    }
   }
 
   private func verify(_ trigger: AuthRecovery.Trigger) async {
@@ -133,7 +152,9 @@ final class AdminSessionProxy {
 
   func removingAccount(_ id: UUID) {
     rejected.insert(id)
-    if login?.row.id == id { stop(removed: true) }
+    if login?.row.id == id || (!selected && login == nil && !candidates.contains(where: { $0.id != id })) {
+      stop(removed: true)
+    }
   }
 
   private var configurations: [String: MediaServerConnectionConfig] = [:]
@@ -154,7 +175,18 @@ final class AdminSessionProxy {
     status = removed ? .absent : .signInRequired
   }
 
-  var isReady: Bool { active && status == .ready && login?.ready == true }
+  var isReady: Bool { availability == .ready }
+
+  /// 只等现有的登录核实和自动重试，不为下载跟踪另起登录循环。
+  var isRecovering: Bool {
+    switch availability {
+    case .absent, .signInRequired, .ready: return false
+    case .checking: return true
+    case .unavailable:
+      return checking != nil || login?.client.authRecovery.hasPendingVerification == true
+        || member?.authRecovery.hasPendingVerification == true
+    }
+  }
 
   /// 不继承普通账号正在执行的写入。回包也必须来自同一次仍有效的登录。
   fileprivate func use<T>(_ work: (APIService) async throws -> T) async throws -> T {
@@ -170,7 +202,8 @@ final class AdminSessionProxy {
   /// 服务器名来自本人的 /clients。完整配置和故障指纹只保留在本次授权内。
   func connect(
     server: PlaybackServer, scope: PlaybackScope, previous: EmbyPlaybackAccount?, previousServerID: String?,
-    session: URLSession, forceRefresh: Bool, validate: @escaping @MainActor @Sendable () throws -> Void
+    session: URLSession, forceRefresh: Bool, onStaleConfiguration: (APIError) -> Void,
+    validate: @escaping @MainActor @Sendable () throws -> Void
   ) async throws -> EmbyServerConnection? {
     guard server.type.lowercased() == "emby", server.isEnabled, scope.apiService === member,
       !PlaybackPreferences.moviePilotOnly else { return nil }
@@ -190,7 +223,9 @@ final class AdminSessionProxy {
         configurations[name] = value
       } catch {
         try validate()
-        guard (error as? APIError)?.isTemporary == true, let prior = configurations[name] else { throw error }
+        guard let failure = error as? APIError, failure.isTemporary, let prior = configurations[name] else { throw error }
+        api.mediaServerConfigCache.removeCachedValue(forKey: "MediaServers")
+        onStaleConfiguration(failure)
         config = prior
       }
       guard isReady, !PlaybackPreferences.moviePilotOnly, config.apiKey != nil, !config.candidateBaseURLs.isEmpty
@@ -214,7 +249,7 @@ final class AdminSessionProxy {
           candidateBaseURLs: config.candidateBaseURLs, preferredUserName: nil, session: session, validate: validate)
         return connection as? EmbyServerConnection
       } catch PlaybackError.noServerUser {
-        return nil
+        throw PlaybackError.noServerUser(server: name)
       } catch {
         try validate()
         if !(error is CancellationError) { failedConfigurations[name] = config }
@@ -340,8 +375,7 @@ private final class BackgroundAdminLogin: AuthenticationOwner {
       throw CancellationError()
     }
     if user != nil { verifiedUser = true }
-    let version = check?.settings.map { BackendVersion($0.BACKEND_VERSION) }
-      ?? (renewal == nil ? old.backendVersion : old.backendVersion.pending)
+    let version = old.version(after: check, isProbe: renewal == nil)
     let next = APIServiceSessionState(
       baseURL: old.baseURL, token: renewal?.token.access_token ?? old.token, currentUser: nextUser,
       imageNamespace: old.imageNamespace, ownership: transition.ownership, backendVersion: version,
@@ -358,36 +392,6 @@ private final class BackgroundAdminLogin: AuthenticationOwner {
     state.backendVersion = basic.map { BackendVersion($0.BACKEND_VERSION) } ?? state.backendVersion.afterRefreshFailure
     service.installBaseSettings(basic, state: state, failure: failure)
     changed(self)
-  }
-}
-
-/// 连接只随正在播放的条目保留。临时允许的读权限随同一条目的切段、换版和重试传递。
-@MainActor
-final class DelegatedPlaybackAuthorization {
-  nonisolated deinit {}
-  @TaskLocal static var continuing: DelegatedPlaybackAuthorization?
-  private(set) var destination: PlaybackServer.Destination
-  private(set) var permitsNewPlayback = true
-  private(set) var canFinish = true
-
-  let revision: UUID?
-  init(destination: PlaybackServer.Destination, revision: UUID?) {
-    self.destination = destination
-    self.revision = revision
-  }
-
-  func adopt(_ destination: PlaybackServer.Destination) { self.destination = destination }
-
-  func revoke(allowFinishing: Bool) {
-    permitsNewPlayback = false
-    canFinish = canFinish && allowFinishing
-  }
-
-  func validate(reporting: Bool = false, management: Bool = false) throws {
-    if permitsNewPlayback { return }
-    guard canFinish, !management else { throw PlaybackServerPool.CatalogChange.staleItem }
-    // 已起播的条目仍用原连接。其余读取交给目录按当前访问方式重新选择。
-    guard reporting || Self.continuing === self else { throw PlaybackServerPool.CatalogChange.superseded }
   }
 }
 
@@ -465,7 +469,18 @@ struct EpisodeTrialLookup {
     try await query { api in
       guard let account = api.session.account else { throw OwnershipUnconfirmed.pending }
       guard let data = api.accountData.readTrialData(.rule, for: account) else { return EpisodeTrialRule() }
-      return try JSONDecoder().decode(EpisodeTrialRule.self, from: data)
+      return (try? JSONDecoder().decode(EpisodeTrialRule.self, from: data)) ?? EpisodeTrialRule()
+    }
+  }
+
+  /// 本人订阅完成后不再出现在可见列表里。只核对本机记录的单条补搜回执，不返回批次内的资源。
+  func submittedDownload(for credential: EpisodeTrialCredential) async throws -> Bool? {
+    guard credential.subscriptionID != nil, let batchID = credential.batchID,
+      credential.owner == member.currentUserName else { return nil }
+    return try await query { api in
+      let batch = try await api.fetchEpisodeTrialBatch(id: batchID)
+      guard batch.total_count == 1, batch.isFinished || batch.submittedCount > 0 else { return nil }
+      return batch.submittedCount > 0
     }
   }
 

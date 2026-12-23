@@ -376,19 +376,9 @@ enum PlaybackSwitch {
   ) async throws -> PreparedPlayback {
     let original = origin.playback
     let connection = original.connection
-    if let access = connection.delegatedAuthorization {
-      if continues(original) {
-        return try await DelegatedPlaybackAuthorization.$continuing.withValue(access) {
-          try access.validate()
-          return try await prepare(from: origin, read: read, resolver: resolver, connection: connection)
-        }
-      }
-      // 换集也复用播放器。重新按目录选连接，不能把当前条目的收尾资格带到下一集。
-      return try await resolver.serverPool.withCatalog(policy: .preparation) { catalog in
-        let server = try catalog.serverForDirectItem(named: connection.serverName, destination: access.destination)
-        return try await resolver.serverPool.withConnection(to: server) { current in
-          try await prepare(from: origin, read: read, resolver: resolver, connection: current)
-        }
+    if connection.delegatedAuthorization != nil, !continues(original) {
+      return try await resolver.serverPool.withEpisodeConnection(from: connection, policy: .preparation) { _, current in
+        try await prepare(from: origin, read: read, resolver: resolver, connection: current)
       }
     }
     return try await prepare(from: origin, read: read, resolver: resolver, connection: connection)
@@ -400,12 +390,6 @@ enum PlaybackSwitch {
     case .recovery(.previous(let target), _): target.item.id == original.item.id
     case .part, .restart, .recovery: true
     }
-  }
-
-  func canReplace(_ original: PreparedPlayback, with next: PreparedPlayback) -> Bool {
-    guard let access = next.connection.delegatedAuthorization, !access.permitsNewPlayback else { return true }
-    return access === original.connection.delegatedAuthorization && continues(original) && original.item.id == next.item.id
-      && access.canFinish
   }
 
   private func prepare(

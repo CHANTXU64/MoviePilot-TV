@@ -110,25 +110,66 @@ final class EpisodeTrialService: ObservableObject {
     }
     if let reason = EpisodeTrialAvailability.memberRestriction(api) { return reason }
     guard let proxy = api.adminSessionProxy else { return AdminSessionProxy.Status.absent.reason }
-    return proxy.isReady ? nil : proxy.status.reason ?? AdminSessionProxy.Status.unavailable.reason
+    return proxy.availability.reason
   }
 
   /// 打开单集页或需要恢复已确认的试看时才核实，保持设置和其他页面独立。
-  func prepareAvailability() async {
-    guard !isTornDown, let api, !api.canRequestSuperUserEndpoints,
-      EpisodeTrialAvailability.memberRestriction(api) == nil, let proxy = api.adminSessionProxy else { return }
-    if adminProxyUpdates == nil {
-      adminProxyUpdates = proxy.changes.sink { [weak self] status in
-        guard let self, !isTornDown else { return }
-        objectWillChange.send()
-        if status == .ready {
-          scheduleDrive()
-          for pages in visiblePages.values { for page in pages.values { page.yield() } }
+  func prepareAvailability(retry: Bool = false) async {
+    guard !isTornDown, let api, !api.canRequestSuperUserEndpoints, let proxy = api.adminSessionProxy else { return }
+    if EpisodeTrialAvailability.memberRestriction(api) == nil {
+      watchAdministrator(proxy)
+      await proxy.prepare(retry: retry)
+    }
+    stopTrackingIfUnavailable(proxy)
+  }
+
+  private func watchAdministrator(_ proxy: AdminSessionProxy) {
+    guard adminProxyUpdates == nil else { return }
+    adminProxyUpdates = proxy.changes.sink { [weak self, weak proxy] status in
+      guard let self, !isTornDown, let proxy else { return }
+      objectWillChange.send()
+      if status == .ready {
+        scheduleDrive()
+        for pages in visiblePages.values { for page in pages.values { page.yield() } }
+      } else if status == .unavailable {
+        // 版本变化先发布，同一轮核实随后才安排重试。等本轮结束再判断是否还在自动恢复。
+        Task { [weak self, weak proxy] in
+          if let proxy { self?.stopTrackingIfUnavailable(proxy) }
         }
+      } else {
+        stopTrackingIfUnavailable(proxy)
       }
     }
-    await proxy.prepare()
   }
+
+  private func stopTrackingIfUnavailable(_ proxy: AdminSessionProxy) {
+    guard !observations.isEmpty, !proxy.isReady else { return }
+    stopTracking(observations.filter { !$0.value.isOwnTrial || !proxy.isRecovering })
+  }
+
+  /// 只结束本机对下载的观察。本人订阅仍按原流程收尾，不操作下载器里的任务。
+  private func stopTracking(_ stopped: [String: Observation]) {
+    guard !stopped.isEmpty, canMaintain, let api else { return }
+    let remaining = observations.filter { stopped[$0.key] == nil }
+    if stopped.values.contains(where: { $0.shouldPersist }) {
+      do { try persist(credentials, observations: remaining) }
+      catch {
+        Logger.warning("[试看] 未能清除下载跟踪：\(error.localizedDescription)")
+        observations = remaining
+      }
+    } else {
+      observations = remaining
+    }
+    for key in stopped.keys {
+      followers.removeValue(forKey: key)?.task.cancel()
+      cancelOrganizeCheck(key)
+      progress[key] = nil
+    }
+    if stopped.values.contains(where: { $0.isOwnTrial }) {
+      NotificationCenter.default.post(name: .episodeTrialTrackingStopped, object: api)
+    }
+  }
+
   private var isTornDown = false
   /// 正在显示这一集的页面，各自等着这一集被发起后接着刷新。有页面时进度直接显示在页面上，不另发通知。
   private var visiblePages: [String: [UUID: AsyncStream<Void>.Continuation]] = [:]
@@ -184,6 +225,8 @@ final class EpisodeTrialService: ObservableObject {
     /// 本机发起的试看（本机的试看订阅提交的下载，或用户按「试看」时接上的已有下载）：可提前催 MoviePilot 整理、
     /// 整理好叫媒体服务器入库。只是打开面板时接上的别处下载只显示进度，不替用户叫这些。
     var isOwnTrial: Bool
+    /// 普通账号通过本机管理员查询下载。旧回执没有记录这一点，恢复账号时不能据此清除。
+    let requiresAdministrator: Bool?
     /// 找不到下载记录时显示的说明。
     let missingEnding: EpisodeTrialEnding?
     /// 本机试看订阅的添加时间（MoviePilot 的时钟）。订阅 ID 会被复用，只认这之后写的下载记录。
@@ -219,7 +262,7 @@ final class EpisodeTrialService: ObservableObject {
     var shouldPersist: Bool { subscriptionID != nil || (isOwnTrial && receipt?.fromSharedLookup == true) }
 
     private enum CodingKeys: String, CodingKey {
-      case target, subscriptionID, isOwnTrial, missingEnding, notBefore, receipt, missingSince
+      case target, subscriptionID, isOwnTrial, requiresAdministrator, missingEnding, notBefore, receipt, missingSince
     }
   }
 
@@ -320,10 +363,23 @@ final class EpisodeTrialService: ObservableObject {
   #endif
 
   func activate() {
-    guard openedAccount == nil, !isTornDown, let opened = accountData.openTrialPartition() else { return }
-    openedAccount = opened.account
-    credentials = opened.credentials
-    loadState(for: opened.account)
+    guard !isTornDown else { return }
+    if openedAccount == nil {
+      guard let opened = accountData.openTrialPartition() else { return }
+      openedAccount = opened.account
+      credentials = opened.credentials
+      loadState(for: opened.account)
+    }
+    guard canMaintain else { return }
+    if !observations.isEmpty, let proxy = api?.adminSessionProxy {
+      switch proxy.status {
+      case .absent, .signInRequired:
+        stopTracking(observations.filter { $0.value.requiresAdministrator == true })
+      case .checking, .unavailable, .ready:
+        watchAdministrator(proxy)
+      }
+    }
+    scheduleDrive()
   }
 
   private func loadState(for account: AccountIdentity) {
@@ -350,13 +406,11 @@ final class EpisodeTrialService: ObservableObject {
         Logger.warning("[试看] 保存的试看结局读不出来，按没有结局处理：\(error.localizedDescription)")
       }
     }
-    scheduleDrive()
   }
 
   func resumeIfVerified() {
     activate()
     guard canMaintain else { return }
-    scheduleDrive()
     setUpFilterRulesIfAvailable()
     for pages in visiblePages.values { for page in pages.values { page.yield() } }
   }
@@ -377,7 +431,7 @@ final class EpisodeTrialService: ObservableObject {
   /// 用户按「试看」：先按服务器现状对账，这一集已经在路上就接着显示，都没有才新建。
   func start(_ request: EpisodeTrialRequest) async -> EpisodeTrialProgress {
     if api?.canRequestSuperUserEndpoints == false {
-      await prepareAvailability()
+      await prepareAvailability(retry: true)
       if let reason = unavailableReason { return .unavailable(reason) }
     }
     guard api?.backendVersion.supportsReading(EpisodeTrialAvailability.minimumBackendVersion) == true else {
@@ -462,19 +516,11 @@ final class EpisodeTrialService: ObservableObject {
     }
   }
 
-  private func pausedDownloadProgress(for key: String) -> EpisodeTrialProgress? {
-    guard observations[key] != nil, api?.canRequestSuperUserEndpoints == false,
-      let reason = unavailableReason else { return nil }
-    return .unavailable("暂时无法更新下载进度。\(reason)")
-  }
-
   /// 集列表里一集的试看状态，卡片和单集面板据此显示。`key`、`seasonKey` 与 `EpisodeTrialRequest` 的相同。
   func snapshot(key: String, seasonKey: String) -> EpisodeTrialSnapshot {
-    var snapshot = EpisodeTrialSnapshot(
+    EpisodeTrialSnapshot(
       key: key, seasonKey: seasonKey, progress: progress, endings: endings, credentials: credentials,
       followedDownloads: followedDownloads)
-    if let paused = pausedDownloadProgress(for: key) { snapshot.progress = paused }
-    return snapshot
   }
 
   /// 这些集里本次运行查到已经入库的。详情页重新查播放状态前记下，查完交给 `libraryRechecked`。
@@ -639,6 +685,9 @@ final class EpisodeTrialService: ObservableObject {
   /// 下一次刷新前等多久；nil 表示没有要跟的事。
   private func pollDelay(for key: String, isVisible: Bool) -> Duration? {
     let current = progress[key]
+    if observations[key] != nil, api?.canRequestSuperUserEndpoints == false, unavailableReason != nil {
+      return Self.slowPollInterval
+    }
     guard isTracked(key) else {
       return current == .waitingForSubscription || current == .subscriptionPaused ? Self.slowPollInterval : nil
     }
@@ -841,7 +890,7 @@ final class EpisodeTrialService: ObservableObject {
       await prepareAvailability()
       if let reason = unavailableReason {
         if kind == .start { return .unavailable(reason) }
-        if observations[request.key] == nil && credential(forSeason: request.seasonKey) == nil {
+        if credential(forSeason: request.seasonKey) == nil {
           return progress[request.key] ?? .unavailable(reason)
         }
       }
@@ -945,8 +994,7 @@ final class EpisodeTrialService: ObservableObject {
     let key = request.key
     let mayCreate = kind == .start
     if mayCreate { clearEnding(key) }
-    // 无法跟踪下载时仍可用本人账号确认入库，不能按上次的下载进度判断媒体库没有变化。
-    let fresh = mayCreate || Self.libraryMayChange(progress[key]) || pausedDownloadProgress(for: key) != nil
+    let fresh = mayCreate || Self.libraryMayChange(progress[key])
     let library = await availability(request, fresh)
     try operation.check()
 
@@ -990,7 +1038,6 @@ final class EpisodeTrialService: ObservableObject {
       clearEnding(key)
       return ready
     }
-    if let paused = pausedDownloadProgress(for: key) { return paused }
     // 整理成功后在等入库：媒体服务器连续确认没有这一集时启动宽限，避免整理记录/文件被删后永远停在等待入库。
     // .waitingForLibrary 每轮都会 fresh 查库；读取失败、还在核对或只认得不确定的文件都不计数。
     if progress[key] == .waitingForLibrary, observations[key] != nil {
@@ -1091,7 +1138,8 @@ final class EpisodeTrialService: ObservableObject {
       else if !downloaders.isEmpty { receipt.matchingDownloaders = downloaders.sorted() }
     }
     var observation = Observation(
-      target: request.target, subscriptionID: nil, isOwnTrial: isOwnTrial, missingEnding: nil, receipt: receipt)
+      target: request.target, subscriptionID: nil, isOwnTrial: isOwnTrial,
+      requiresAdministrator: api?.canRequestSuperUserEndpoints == false, missingEnding: nil, receipt: receipt)
     observation.downloadSeen = true
     try setObservation(observation, for: request.key)
   }
@@ -1248,14 +1296,7 @@ final class EpisodeTrialService: ObservableObject {
         try remove(credential)
         return .ended(conclude(credential.target.episodeKey, Self.removedElsewhere))
       }
-      var submitted = false
-      if let batchID = credential.batchID {
-        let batch = try? await searchBatch(batchID, operation: operation)
-        submitted = (batch?.submittedCount ?? 0) > 0
-        try operation.check()
-      }
-      try remove(credential, following: submitted ? Self.untrackable : Self.removedElsewhere)
-      return .ended(submitted ? .downloading(progress: nil) : .submissionUnconfirmed)
+      return try await handOffMissingSubscription(credential, operation: operation)
     }
     if credential.subscribedAt == nil, let date = trimmedNonEmpty([row.date]) {
       credential.subscribedAt = date
@@ -1281,6 +1322,24 @@ final class EpisodeTrialService: ObservableObject {
       return try await submitSearch(credential, row: row, operation: operation)
     }
     return try await checkSearch(credential, operation: operation)
+  }
+
+  /// 普通账号看不到已经完成并移除的订阅批次。批次读不到时仍查下载历史，不能据此认定有人删除。
+  private func handOffMissingSubscription(
+    _ credential: EpisodeTrialCredential, batch: EpisodeTrialBatch? = nil, operation: Operation
+  ) async throws -> Driven {
+    let submitted: Bool?
+    if let batch { submitted = batch.submittedCount > 0 }
+    else if operation.api.canRequestSuperUserEndpoints {
+      if let id = credential.batchID, let result = try? await searchBatch(id, operation: operation) {
+        submitted = result.submittedCount > 0
+      } else { submitted = false }
+    } else {
+      submitted = try? await operation.lookup.submittedDownload(for: credential)
+    }
+    try operation.check()
+    try remove(credential, following: submitted == false ? Self.removedElsewhere : Self.untrackable)
+    return .ended(submitted == true ? .downloading(progress: nil) : .submissionUnconfirmed)
   }
 
   private func submitSearch(
@@ -1342,14 +1401,14 @@ final class EpisodeTrialService: ObservableObject {
     warmDownloadClients(operation: operation)
     guard let batchID = credential.batchID else { return .inProgress(.searching) }
     guard let batch = try await searchBatch(batchID, operation: operation) else {
-      // MoviePilot 已经没有这次搜索的记录，等不到它结束：删掉订阅，按下载记录看有没有提交过下载。
+      // 批次可能随订阅一起变为不可见，收尾时再按本人订阅和下载记录核实。
       return try await finish(credential, batch: nil, outcome: Self.batchLost, batchLost: true, operation: operation)
     }
     guard batch.isFinished else { return .inProgress(.searching) }
     return try await finish(credential, batch: batch, outcome: nil, operation: operation)
   }
 
-  /// 查批次。MoviePilot 明确说没有这次搜索（404）时返回 nil；网络等其他失败照常抛出，下次对账再查。
+  /// 当前账号看不到批次（404）时返回 nil，网络等其他失败照常抛出。
   private func searchBatch(_ id: String, operation: Operation) async throws -> EpisodeTrialBatch? {
     do {
       let batch = try await operation.api.fetchEpisodeTrialBatch(id: id)
@@ -1495,8 +1554,11 @@ final class EpisodeTrialService: ObservableObject {
   ) async throws -> Driven {
     guard let id = credential.subscriptionID else { return .unconfirmed }
     let key = credential.target.episodeKey
-    let row = try await operation.api.fetchSubscription(id: id)
+    let current = try await operation.api.fetchSubscriptionIfPresent(id: id)
     try operation.check()
+    guard let row = current else {
+      return try await handOffMissingSubscription(credential, batch: batch, operation: operation)
+    }
     guard EpisodeTrialTemporarySubscription.isUntouched(row, by: credential) else {
       try remove(credential)
       return .ended(conclude(key, Self.released))
@@ -1607,6 +1669,7 @@ final class EpisodeTrialService: ObservableObject {
     if let missingRecord {
       next[credential.target.episodeKey] = Observation(
         target: credential.target, subscriptionID: credential.subscriptionID, isOwnTrial: true,
+        requiresAdministrator: api?.canRequestSuperUserEndpoints == false,
         missingEnding: EpisodeTrialEnding(missingRecord), notBefore: credential.subscribedAt)
     }
     try persist(remaining, observations: missingRecord == nil ? nil : next)
@@ -1676,6 +1739,15 @@ final class EpisodeTrialService: ObservableObject {
   private func observe(
     _ key: String, request: EpisodeTrialRequest?, scheduled: Bool = false, operation: Operation
   ) async throws -> EpisodeTrialProgress {
+    if let proxy = operation.api.adminSessionProxy {
+      watchAdministrator(proxy)
+      await proxy.prepare()
+      try operation.check()
+      if !proxy.isReady {
+        stopTrackingIfUnavailable(proxy)
+        return observations[key] == nil ? .notStarted : Self.unconfirmedQuery
+      }
+    }
     guard var observation = observations[key] else { return .notStarted }
     let receipt: DownloadReceipt
     if let saved = observation.receipt {

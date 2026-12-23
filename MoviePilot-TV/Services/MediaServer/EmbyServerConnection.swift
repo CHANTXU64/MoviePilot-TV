@@ -102,9 +102,17 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   private(set) var serverID: String? = nil
   private(set) var account: EmbyPlaybackAccount? = nil
   private(set) var delegatedAuthorization: DelegatedPlaybackAuthorization? = nil
+  private var playingItem = false
+
+  func forPlayback() -> Self {
+    guard delegatedAuthorization?.permitsNewPlayback == true else { return self }
+    var copy = self
+    copy.playingItem = true
+    return copy
+  }
 
   func validateForReading() throws {
-    try delegatedAuthorization?.validate()
+    try delegatedAuthorization?.validate(continuing: playingItem)
   }
 
   var usesUserData: Bool { account?.usesUserData ?? true }
@@ -132,11 +140,10 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   }
 
   private func perform<T>(_ operation: MediaServerError.Operation, _ work: () async throws -> T) async throws -> T {
-    let playback = operation == .report || operation == .saveProgress
     let management = operation == .readLibraries || operation == .refreshLibrary
-    try delegatedAuthorization?.validate(reporting: playback, management: management)
+    try delegatedAuthorization?.validate(continuing: playingItem && !management)
     let result = try await Self.perform(operation, on: serverName, work)
-    try delegatedAuthorization?.validate(reporting: playback, management: management)
+    try delegatedAuthorization?.validate(continuing: playingItem && !management)
     return result
   }
 

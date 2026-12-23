@@ -277,7 +277,8 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(index, manager.store.index)
     XCTAssertFalse(proxy.createdSessionScope)
     XCTAssertEqual(manager.recordID, member.id)
-    pool.activeConnection = { connection }
+    let playing = try XCTUnwrap(connection as? EmbyServerConnection).forPlayback()
+    pool.activeConnection = { playing }
     XCTAssertTrue(manager.removeAccount(admin))
     XCTAssertFalse(proxy.isReady)
     XCTAssertTrue(manager.current.isValid)
@@ -287,12 +288,13 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(fallback.destination, mp.destination)
     XCTAssertNotEqual(fallback.identity, mp.identity)
     XCTAssertThrowsError(try connection.validateForReading())
-    let access = try XCTUnwrap(connection.delegatedAuthorization)
-    try DelegatedPlaybackAuthorization.$continuing.withValue(access) {
-      try connection.validateForReading()
-      XCTAssertThrowsError(try access.validate(management: true))
-    }
-    try access.validate(reporting: true)
+    try playing.validateForReading()
+    do {
+      try await playing.refreshLibrary(.all)
+      XCTFail("已移除的管理员不能再触发扫描")
+    } catch is PlaybackServerPool.CatalogChange {}
+    let scans = await stub.calls(under: "/Library/Refresh")
+    XCTAssertTrue(scans.isEmpty)
   }
 
   func testFamilyUsesNoFallbackUserOrStaleBinding() async throws {
@@ -376,6 +378,147 @@ final class AccountSwitchingTests: XCTestCase {
 
   func testFamilyFailedKeyIsNotRetriedUntilForeground() async throws {
     try await verifyForegroundRetry(rotatingKey: false)
+  }
+
+  func testRemovingOnlyAdministratorBeforeFirstProbeShowsMissingAccount() async throws {
+    let manager = launch()
+    let admin = try login(manager, id: 1)
+    try login(manager, id: 2)
+    let proxy = try XCTUnwrap(manager.current.adminSessionProxy)
+    XCTAssertEqual(proxy.status, .checking)
+    XCTAssertTrue(manager.removeAccount(admin))
+    await proxy.prepare()
+    XCTAssertEqual(proxy.status, .absent)
+  }
+
+  func testMemberRecoveryWakesUnavailableAdminAndExplicitRetryCanProbeAgain() async throws {
+    let manager = launch()
+    try login(manager, id: 1)
+    try login(manager, id: 2)
+    let api = manager.current
+    defer { api.invalidate() }
+    let pool = try await familyPool(manager)
+    let proxy = try XCTUnwrap(api.adminSessionProxy)
+    await stub.respond("/user/current", status: 503)
+    _ = try await pool.catalog()
+    XCTAssertEqual(proxy.status, .unavailable)
+    await stub.respond("/user/current", json: #"{"id":1,"name":"same","is_superuser":true}"#)
+    let retried = try await pool.catalog(forceRefresh: true)
+    XCTAssertEqual(retried.playable.first?.access, .embyDirect)
+    await stub.respond("/system/global", status: -1)
+    proxy.resume()
+    await proxy.prepare()
+    XCTAssertEqual(proxy.status, .unavailable)
+    XCTAssertEqual(pool.currentServer(named: "Living")?.access, .moviePilot)
+    try manager.acceptBaseSettings(nil, from: api, credential: api.session.credentialID,
+      failure: VerificationFailure(reason: .timeout, underlying: URLError(.timedOut)))
+    proxy.resume()
+    await stub.respond("/system/global", json: #"{"success":true,"data":{"BACKEND_VERSION":"v3.3.5"}}"#)
+    try manager.acceptBaseSettings(GlobalSettings(BACKEND_VERSION: "v3.3.5"), from: api, credential: api.session.credentialID)
+    await proxy.prepare()
+    XCTAssertTrue(proxy.isReady)
+  }
+
+  func testAdminRetryUsesCatalogUpdatedWhileWaitingForLogin() async throws {
+    let manager = launch()
+    try login(manager, id: 1)
+    try login(manager, id: 2)
+    let pool = try await familyPool(manager)
+    defer { pool.tearDown(); manager.current.invalidate() }
+    let proxy = try XCTUnwrap(manager.current.adminSessionProxy)
+    await stub.respond("/user/current", status: 503)
+    await proxy.prepare()
+    XCTAssertEqual(proxy.status, .unavailable)
+
+    await stub.respond("/mediaserver/clients", json: #"[{"name":"Old","type":"emby"}]"#)
+    await stub.respond("/user/current", json: #"{"id":1,"name":"same","is_superuser":true}"#)
+    await stub.holdNext("/user/current")
+    let retry = Task { try await pool.catalog(forceRefresh: true) }
+    await stub.waitForRequest(path: "/api/v1/user/current", count: 2)
+    XCTAssertNotNil(pool.currentServer(named: "Old"))
+    await stub.respond("/mediaserver/clients", json: #"[{"name":"Living","type":"emby"}]"#)
+    let latest = try? await pool.catalog(forceRefresh: true, waitForConnections: false)
+    await stub.resumeHeld()
+    let refreshed = try await retry.value
+    XCTAssertEqual(latest?.playable.first?.access, .moviePilot)
+    XCTAssertEqual(refreshed.playable.map(\.name), ["Living"])
+    XCTAssertEqual(refreshed.playable.first?.destination, latest?.playable.first?.destination)
+    XCTAssertEqual(refreshed.playable.first?.access, .embyDirect)
+  }
+
+  func testTemporaryBindingFailureRetriesAfterShortDelayWithoutPollingEveryTenSeconds() async throws {
+    let manager = launch()
+    try login(manager, id: 1)
+    try login(manager, id: 2)
+    let session = await familySession()
+    var now = Date()
+    let pool = PlaybackServerPool(apiService: manager.current, mediaServerSession: session, now: { now })
+    defer { pool.tearDown(); manager.current.invalidate() }
+    await stub.respond("/mediaserver/account-bindings", status: -1)
+    let failed = try await pool.catalog()
+    XCTAssertEqual(failed.playable.first?.access, .moviePilot)
+    await stub.respond("/mediaserver/account-bindings",
+      json: #"[{"server":"Living","server_type":"emby","status":"bound","remote_username":"same"}]"#)
+    now.addTimeInterval(10)
+    _ = try await pool.catalog(forceRefresh: true, waitForConnections: false)
+    let delayed = try await pool.catalog()
+    XCTAssertEqual(delayed.playable.first?.access, .moviePilot)
+    now.addTimeInterval(50)
+    let restored = try await pool.catalog()
+    XCTAssertEqual(restored.playable.first?.access, .embyDirect)
+  }
+
+  func testTemporaryConfigurationFailureReusesConnectionButRechecksBeforeExpiry() async throws {
+    let manager = launch()
+    try login(manager, id: 1)
+    try login(manager, id: 2)
+    let session = await familySession()
+    var now = Date()
+    let pool = PlaybackServerPool(apiService: manager.current, mediaServerSession: session, now: { now })
+    defer { pool.tearDown(); manager.current.invalidate() }
+    let initial = try await pool.catalog()
+    let first = try XCTUnwrap(initial.playable.first)
+    let connection = try await pool.withConnection(to: first) { $0 }
+    await stub.respond("/system/setting/MediaServers", status: -1)
+    let stale = try await pool.catalog(forceRefresh: true)
+    XCTAssertEqual(stale.playable.first, first)
+    try connection.validateForReading()
+    let config = #"{"host":"\#(server)/api/v1","apikey":"rotated"}"#
+    await stub.respond("/system/setting/MediaServers",
+      json: #"{"data":{"value":[{"name":"Living","type":"emby","enabled":true,"config":\#(config)}]}}"#)
+    now.addTimeInterval(60)
+    let fresh = try await pool.catalog()
+    XCTAssertEqual(fresh.playable.first?.destination, first.destination)
+    XCTAssertThrowsError(try connection.validateForReading())
+    let key = await stub.header(named: "X-Emby-Token", forPath: "/api/v1/Users")
+    XCTAssertEqual(key, "rotated")
+  }
+
+  func testDirectConnectionAdoptsReachableAddressAndRetiresPreviousConnection() async throws {
+    let manager = launch()
+    try login(manager, id: 1)
+    try login(manager, id: 2)
+    let pool = try await familyPool(manager)
+    defer { pool.tearDown(); manager.current.invalidate() }
+    let config = #"{"host":"\#(server)/api/v1","play_host":"\#(server)/api/v1/wan","apikey":"test-key"}"#
+    await stub.respond("/system/setting/MediaServers",
+      json: #"{"data":{"value":[{"name":"Living","type":"emby","enabled":true,"config":\#(config)}]}}"#)
+    await stub.respond("/wan/System/Info/Public", status: -1)
+    let initial = try await pool.catalog()
+    let old = try XCTUnwrap(initial.playable.first)
+    let connection = try await pool.withConnection(to: old) { try XCTUnwrap($0 as? EmbyServerConnection) }
+    await stub.respond("/System/Info/Public", status: -1)
+    await stub.respond("/wan/System/Info/Public", json: #"{"Id":"living-room"}"#)
+    await stub.respond("/wan/Users", json: #"[{"Id":"personal","Name":"same"}]"#)
+    let refreshed = try await pool.catalog(forceRefresh: true)
+    let new = try XCTUnwrap(refreshed.playable.first)
+    XCTAssertEqual(new.destination, old.destination)
+    let updated = try await pool.withConnection(to: new) { try XCTUnwrap($0 as? EmbyServerConnection) }
+    XCTAssertTrue(updated.client.baseURL.path.hasSuffix("/wan"))
+    XCTAssertThrowsError(try connection.validateForReading())
+    await stub.respond("/mediaserver/account-bindings", status: -1)
+    _ = try await pool.catalog(forceRefresh: true)
+    XCTAssertThrowsError(try updated.validateForReading())
   }
 
   func testForegroundRetryUsesUpdatedKeyBeforeConfigurationCacheExpires() async throws {
@@ -1978,10 +2121,68 @@ extension AccountSwitchingTests {
     return (coordinator, server, connection)
   }
 
+  func testAdministratorRemovalKeepsProgressOnlyWhileMemberVersionSupportsPlayback() async throws {
+    let manager = launch()
+    defer { manager.current.invalidate() }
+    let (_, _, connection) = try await memberPlayback(manager)
+    let api = manager.current
+    let playing = connection.forPlayback()
+    let stream = movieStream(.independent(sessionID: "ongoing", capabilities: .all))
+    let admin = try XCTUnwrap(manager.store.index.accounts.first(where: \.isAdministrator))
+    XCTAssertTrue(manager.removeAccount(admin))
+    try playing.validateForReading()
+    await playing.saveProgress(stream, progress: watchPosition(100))
+    let initial = await stub.calls(under: "/Users/personal/Items/42/UserData")
+    XCTAssertEqual(initial.count, 1)
+
+    try manager.acceptBaseSettings(GlobalSettings(BACKEND_VERSION: "v3.3.1"),
+      from: api, credential: api.session.credentialID)
+    XCTAssertTrue(manager.current === api)
+    XCTAssertThrowsError(try playing.validateForReading())
+    await playing.saveProgress(stream, progress: watchPosition(120))
+    let afterDowngrade = await stub.calls(under: "/Users/personal/Items/42/UserData")
+    XCTAssertEqual(afterDowngrade.count, initial.count)
+  }
+
+  func testQueueAndNextEpisodeReadMoviePilotAfterAdministratorRemoval() async throws {
+    let manager = launch()
+    defer { manager.current.invalidate() }
+    let (coordinator, _, connection) = try await memberPlayback(manager)
+    let admin = try XCTUnwrap(manager.store.index.accounts.first(where: \.isAdministrator))
+    let context = try XCTUnwrap(EpisodePlaybackContext(
+      media: MediaInfo(tmdb_id: 100, source: "themoviedb", media_id: "100", title: "测试", type: "电视剧"),
+      episodeGroup: nil, seasons: [1], libraryItem: MediaServerItemRef(itemID: "s1", server: "Living")))
+    let episodes = #"[{"id":11,"season_number":1,"episode_number":1},{"id":12,"season_number":1,"episode_number":2}]"#
+    let list = MoviePilotEpisode.list(try JSONDecoder().decode([TmdbEpisode].self, from: Data(episodes.utf8)), season: 1)
+    let queued = QueuedEpisode(context: context, episode: list[0], seasonEpisodes: list)
+    let playback = PreparedPlayback(connection: connection, stream: movieStream(.independent(sessionID: nil, capabilities: .all)),
+      episode: queued).forPlayback()
+    await stub.respond("/tmdb/100/1", json: episodes)
+    await stub.respond("/mediaserver/detail", json: #"{"item_id":"s1","item_type":"Series","title":"测试","tmdb_id":"100"}"#)
+    await stub.respond("/mediaserver/seasons",
+      json: #"[{"item_id":"s01","item_type":"Season","title":"第一季","season_number":1,"series_id":"s1"}]"#)
+    await stub.respond("/mediaserver/season-episodes", json: """
+      [{"item_id":"42","item_type":"Episode","title":"第一集","season_number":1,"episode_number":1,"series_id":"s1"},
+       {"item_id":"43","item_type":"Episode","title":"第二集","season_number":1,"episode_number":2,"series_id":"s1"}]
+      """)
+    XCTAssertTrue(manager.removeAccount(admin))
+    try playback.connection.validateForReading()
+    let entries = try await coordinator.playableEpisodes(inSeason: 1, from: playback)
+    XCTAssertEqual(entries.map(\.item.id), ["42", "43"])
+    let next = try await coordinator.adjacentEpisode(.next, from: playback, refresh: true)
+    guard case .play(let entry, _) = next else { return XCTFail("应能接下一集，实际 \(next)") }
+    XCTAssertEqual(entry.item.id, "43")
+    let header = await stub.header(named: "Authorization", forPath: "/api/v1/mediaserver/season-episodes")
+    XCTAssertEqual(header, "Bearer token-2")
+    let reads = await stub.calls(under: "/Users/personal")
+    XCTAssertTrue(reads.isEmpty)
+  }
+
   private func verifyConcurrentRenewal(memberFirst: Bool) async throws {
     let manager = launch()
     defer { manager.current.invalidate() }
     let (coordinator, _, connection) = try await memberPlayback(manager)
+    let playing = connection.forPlayback()
     let api = manager.current
     let proxy = try XCTUnwrap(api.adminSessionProxy)
     let stream = movieStream(.independent(sessionID: "ongoing", capabilities: .all))
@@ -2000,7 +2201,7 @@ extension AccountSwitchingTests {
     XCTAssertEqual(proxy.status, .unavailable)
     XCTAssertFalse(proxy.isReady)
     XCTAssertThrowsError(try connection.validateForReading())
-    await connection.saveProgress(stream, progress: watchPosition(150))
+    await playing.saveProgress(stream, progress: watchPosition(150))
     await stub.releaseLoginResponses()
     await verification.value
     await proxy.prepare()
@@ -2009,21 +2210,21 @@ extension AccountSwitchingTests {
     XCTAssertTrue(proxy.isReady)
     let restored = try await coordinator.serverPoolForTesting.catalog()
     XCTAssertEqual(restored.playable.first?.access, .embyDirect)
-    await connection.finish(PlaybackEnd(stream: stream, positionSeconds: 200, progress: watchPosition(200), tracks: .init()))
+    await playing.finish(PlaybackEnd(stream: stream, positionSeconds: 200, progress: watchPosition(200), tracks: .init()))
     let writes = await stub.calls(under: "/Users/personal/Items/42/UserData")
     let stops = await stub.calls(under: "/Sessions/Playing/Stopped")
     XCTAssertEqual(writes.count, 2)
     XCTAssertEqual(stops.count, 1)
     manager.logout()
     XCTAssertFalse(api.isValid)
-    let authorization = try XCTUnwrap(connection.delegatedAuthorization)
-    XCTAssertThrowsError(try authorization.validate(reporting: true))
+    XCTAssertThrowsError(try playing.validateForReading())
   }
 
   func testMemberRenewalWithoutVersionKeepsDirectProgressOnlyUntilAccountChanges() async throws {
     let manager = launch()
     defer { manager.current.invalidate() }
     let (coordinator, _, connection) = try await memberPlayback(manager)
+    let playing = connection.forPlayback()
     let api = manager.current
     let stream = movieStream(.independent(sessionID: "ongoing", capabilities: .all))
     api.authRecovery.delaysForTesting = []
@@ -2036,12 +2237,12 @@ extension AccountSwitchingTests {
     let fallback = try await coordinator.serverPoolForTesting.catalog(forceRefresh: true)
     XCTAssertEqual(fallback.playable.first?.access, .moviePilot)
     XCTAssertThrowsError(try connection.validateForReading())
-    await connection.saveProgress(stream, progress: watchPosition(150))
+    await playing.saveProgress(stream, progress: watchPosition(150))
     let during = await stub.calls(under: "/Users/personal/Items/42/UserData")
     XCTAssertEqual(during.count, 1)
     try login(manager, id: 3, name: "other")
     XCTAssertFalse(api.isValid)
-    await connection.saveProgress(stream, progress: watchPosition(200))
+    await playing.saveProgress(stream, progress: watchPosition(200))
     let after = await stub.calls(under: "/Users/personal/Items/42/UserData")
     XCTAssertEqual(after.count, during.count)
   }
@@ -2050,6 +2251,7 @@ extension AccountSwitchingTests {
     let manager = launch()
     defer { manager.current.invalidate() }
     let (coordinator, server, connection) = try await memberPlayback(manager)
+    let playing = connection.forPlayback()
     let pool = coordinator.serverPoolForTesting
     let api = manager.current
     let stream = movieStream(.independent(sessionID: "ongoing", capabilities: .all))
@@ -2057,16 +2259,18 @@ extension AccountSwitchingTests {
       failure: VerificationFailure(reason: .timeout, underlying: URLError(.timedOut)))
     XCTAssertEqual(api.adminSessionProxy?.status, .ready)
     XCTAssertEqual(api.adminSessionProxy?.isReady, false)
+    XCTAssertThrowsError(try connection.validateForReading())
+    XCTAssertEqual(pool.currentServer(named: "Living")?.access, .moviePilot)
     let fallback = try await pool.catalog(forceRefresh: true)
     XCTAssertEqual(fallback.playable.first?.access, .moviePilot)
     XCTAssertEqual(fallback.playable.first?.destination, server.destination)
     XCTAssertThrowsError(try connection.validateForReading())
-    await connection.saveProgress(stream, progress: watchPosition(111))
+    await playing.saveProgress(stream, progress: watchPosition(111))
 
     try manager.acceptBaseSettings(GlobalSettings(BACKEND_VERSION: "v3.3.5"), from: api, credential: api.session.credentialID)
     let restored = try await pool.catalog()
     XCTAssertEqual(restored.playable.first?.access, .embyDirect)
-    await connection.saveProgress(stream, progress: watchPosition(125))
+    await playing.saveProgress(stream, progress: watchPosition(125))
     let writes = await stub.calls(under: "/Users/personal/Items/42/UserData")
     XCTAssertEqual(writes.count, 2)
   }
@@ -2125,11 +2329,12 @@ extension AccountSwitchingTests {
     let manager = launch()
     defer { manager.current.invalidate() }
     let (coordinator, server, connection) = try await memberPlayback(manager)
+    let playing = connection.forPlayback()
     let pool = coordinator.serverPoolForTesting
     let stream = movieStream(.independent(sessionID: "only-session", capabilities: .all))
     await stub.respond("/Sessions/Playing/Progress")
-    try await connection.report(.progress(.pause), for: stream, position: .clock(50), isPaused: true, tracks: .init())
-    await connection.saveProgress(stream, progress: watchPosition(50))
+    try await playing.report(.progress(.pause), for: stream, position: .clock(50), isPaused: true, tracks: .init())
+    await playing.saveProgress(stream, progress: watchPosition(50))
     let initialWrites = await stub.calls(under: "/Users/personal/Items/42/UserData")
     let initialEvents = await stub.calls(under: "/Sessions/Playing")
     XCTAssertEqual(initialWrites.count, 1)
@@ -2144,7 +2349,7 @@ extension AccountSwitchingTests {
     XCTAssertEqual(duringRenewal.playable.first?.access, .moviePilot)
     XCTAssertEqual(duringRenewal.playable.first?.destination, server.destination)
     XCTAssertThrowsError(try connection.validateForReading())
-    await connection.saveProgress(stream, progress: watchPosition(100))
+    await playing.saveProgress(stream, progress: watchPosition(100))
     await stub.releaseLoginResponses()
     await proxy.prepare()
     let logins = await stub.calls(under: "/login/")
@@ -2152,8 +2357,8 @@ extension AccountSwitchingTests {
     XCTAssertTrue(proxy.isReady)
     let restored = try await pool.catalog()
     XCTAssertEqual(restored.playable.first?.access, .embyDirect)
-    await connection.saveProgress(stream, progress: watchPosition(175))
-    await connection.finish(PlaybackEnd(stream: stream, positionSeconds: 192, progress: watchPosition(192), tracks: .init()))
+    await playing.saveProgress(stream, progress: watchPosition(175))
+    await playing.finish(PlaybackEnd(stream: stream, positionSeconds: 192, progress: watchPosition(192), tracks: .init()))
     let finalWrites = await stub.calls(under: "/Users/personal/Items/42/UserData")
     let finalEvents = await stub.calls(under: "/Sessions/Playing")
     XCTAssertEqual(finalWrites.count, initialWrites.count + 3)
@@ -2163,7 +2368,7 @@ extension AccountSwitchingTests {
     proxy.resume()
     await proxy.prepare()
     XCTAssertEqual(proxy.status, .signInRequired)
-    await connection.saveProgress(stream, progress: watchPosition(210))
+    await playing.saveProgress(stream, progress: watchPosition(210))
     let afterDemotion = await stub.calls(under: "/Users/personal/Items/42/UserData")
     XCTAssertEqual(afterDemotion.count, finalWrites.count)
   }

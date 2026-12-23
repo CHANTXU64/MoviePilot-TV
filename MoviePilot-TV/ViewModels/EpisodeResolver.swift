@@ -897,17 +897,18 @@ final class EpisodeResolver {
   private struct SessionIndex {
     let index: ServerEpisodeIndex
     let policy: PlaybackServerCatalog.ItemIDPolicy
+    let connectionID: UUID
   }
 
   /// 播放中的当前服务器上这部剧的集索引，ID 核对规则按当前的服务器配置。
   private func sessionEpisodeIndex(
     _ context: EpisodePlaybackContext, on connection: any MediaServerConnection, forceRefresh: Bool = false
   ) async throws -> SessionIndex {
-    try await serverPool.withCatalog { catalog in
+    try await serverPool.withEpisodeConnection(from: connection) { catalog, connection in
       let policy = catalog.itemIDPolicy(on: connection.serverName, for: context)
       let index = try await self.episodeIndex(
         context, on: connection, policy: policy, refresh: forceRefresh ? RefreshRound() : nil)
-      return SessionIndex(index: index, policy: policy)
+      return SessionIndex(index: index, policy: policy, connectionID: connection.cacheIdentity)
     }
   }
 
@@ -1425,11 +1426,10 @@ final class EpisodeResolver {
     _ episode: MoviePilotEpisode, context: EpisodePlaybackContext, current: any MediaServerConnection,
     currentIndex: SessionIndex? = nil
   ) async throws -> EpisodeQueueStatus {
-    try await serverPool.withCatalog { catalog in
-      // 播放中的连接始终是当前服务器。重算时只有核对规则不变才能复用播完时的索引。
+    try await serverPool.withEpisodeConnection(from: current) { catalog, current in
       let currentLookup: ServerEpisodeLookup
       let policy = catalog.itemIDPolicy(on: current.serverName, for: context)
-      if let currentIndex, currentIndex.policy == policy {
+      if let currentIndex, currentIndex.policy == policy, currentIndex.connectionID == current.cacheIdentity {
         currentLookup = .loaded(currentIndex.index)
       } else {
         do {

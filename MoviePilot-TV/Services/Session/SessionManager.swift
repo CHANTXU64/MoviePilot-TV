@@ -33,6 +33,14 @@ struct APIServiceSessionState: Equatable {
 
   var canMaintainAccount: Bool { token != nil && account != nil && !ownership.pending }
 
+  /// 只探测用户时保留版本。换票后必须重新核实，同一凭据下的临时失败只保留原读取范围。
+  func version(after check: AccountCheck?, isProbe: Bool) -> BackendVersion {
+    if let basic = check?.settings { return BackendVersion(basic.BACKEND_VERSION) }
+    guard isProbe else { return backendVersion.pending }
+    guard check?.publishesSettings == true else { return backendVersion }
+    return check?.versionFailure == nil ? backendVersion.pending : backendVersion.afterRefreshFailure
+  }
+
   var pendingTrialMigration: String? { ownership.trialMigration?.source }
 }
 
@@ -552,23 +560,8 @@ final class SessionManager: ObservableObject {
       Logger.warning("[Session] 账号归属接口返回 \(status)，按服务器和用户编号区分账号")
     }
     let probe = source == .probe
-    // 有基础设置就以本轮结果为准。同一实例只探测用户时保留版本，换票或读取失败时改为待核实。
-    // 新实例没有本轮设置时不能继承旧实例的版本。
-    let version: BackendVersion
-    if let basic = check?.settings {
-      version = BackendVersion(basic.BACKEND_VERSION)
-    } else if transition.reusesInstance {
-      if probe && check?.publishesSettings != true {
-        version = session.backendVersion
-      } else if probe && check?.versionFailure != nil {
-        version = session.backendVersion.afterRefreshFailure
-      } else {
-        version = session.backendVersion.pending
-      }
-    } else {
-      version = .unknown
-    }
     let reuse = transition.reusesInstance
+    let version = reuse ? session.version(after: check, isProbe: probe) : BackendVersion(check?.settings?.BACKEND_VERSION)
     var next = APIServiceSessionState(
       baseURL: normalizedURL, token: token, currentUser: currentUser,
       imageNamespace: reuse ? session.imageNamespace : UUID().uuidString,

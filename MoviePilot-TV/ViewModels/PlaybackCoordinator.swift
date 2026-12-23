@@ -180,7 +180,15 @@ enum PlaybackError: LocalizedError, Equatable {
 
 /// 解析完成、可以交给播放器的结果。
 struct PreparedPlayback {
-  let connection: any MediaServerConnection
+  private(set) var connection: any MediaServerConnection
+
+  /// 仅交给播放器的这一份保留当前条目的读取和写回能力。目录、预热和待确认的条目仍须使用有效连接。
+  func forPlayback() -> Self {
+    guard let emby = connection as? EmbyServerConnection, emby.delegatedAuthorization != nil else { return self }
+    var copy = self
+    copy.connection = emby.forPlayback()
+    return copy
+  }
   let stream: PreparedStream
   let transition: PlaybackTransition
   /// 在所选版本中的段序号，从 0 开始。单文件、尚未加载列表和按独立条目取流的首段均为 0。
@@ -1262,10 +1270,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       let outcome: Result<PreparedPlayback, Error>
       do {
         guard let coordinator = self else { throw CancellationError() }
-        outcome = .success(try await coordinator.withPlaybackAccess {
+        let next = try await coordinator.withPlaybackAccess {
           try await request.prepare(
             from: origin, read: read, resolver: coordinator.episodeResolver)
-        })
+        }
+        try next.connection.validateForReading()
+        outcome = .success(next)
       } catch {
         outcome = .failure(error)
       }
@@ -1277,8 +1287,6 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         result = .discarded
       } else {
         switch outcome {
-        case .success(let prepared) where !request.canReplace(session.playback, with: prepared):
-          result = .failed("媒体服务器登录已变化，请重新选择要播放的单集")
         case .success(let prepared):
           session.replaceItem(with: prepared, startup: PlaybackStartup(requested: requested))
           result = .switched

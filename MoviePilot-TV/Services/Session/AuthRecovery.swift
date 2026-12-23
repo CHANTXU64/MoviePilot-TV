@@ -99,6 +99,7 @@ final class AuthRecovery {
   }
 
   var isRenewing: Bool { login != nil }
+  var hasPendingVerification: Bool { scheduled != nil || checking != nil || isRecovering }
 
   /// 超过 10 分钟没有成功的 MP 认证请求（含后台请求），用户首次写入先确认登录。阈值尚未经实测。
   var isIdle: Bool { now.timeIntervalSince(lastAuthenticated) > 600 }

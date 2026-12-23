@@ -578,7 +578,7 @@ private struct EpisodeBrowser: View {
       await loadEpisodesIfNeeded(season: requestedSeason, session: session)
     }
     .task(id: allowsRequests && playback != nil && apiService.backendVersion.confirmed != nil) {
-      if allowsRequests, playback != nil { await trial.prepareAvailability() }
+      if allowsRequests, playback != nil { await trial.prepareAvailability(retry: true) }
     }
     .task(id: availabilityRequest) {
       await loadAvailability(availabilityRequest)

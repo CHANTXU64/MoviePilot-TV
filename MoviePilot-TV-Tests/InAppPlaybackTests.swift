@@ -18507,6 +18507,11 @@ extension PlaybackCoordinatorTests {
     /// 模拟版本目录和实际取流文件分开的连接。主条目仍提供版本菜单。
     var filesBySource: [String: ServerMediaItem] = [:]
     var didSelectFallback: (() -> Void)?
+    var canRead = true
+
+    func validateForReading() throws {
+      guard canRead else { throw PlaybackServerPool.CatalogChange.staleItem }
+    }
     private(set) var endings: [PlaybackEnd] = []
     private(set) var saves: [WatchProgress] = []
 
@@ -21144,6 +21149,20 @@ extension PlaybackCoordinatorTests {
     await coordinator.switchTaskForTesting?.value
     XCTAssertEqual(connection.preparedFiles, ["200"])
     coordinator.tearDown()
+  }
+
+  func testRevokedConnectionAtAutomaticFallbackClosesFailedPlayer() async throws {
+    let (coordinator, connection, root) = makeVersionPartFixture()
+    await run(coordinator, .serverItem(serverName: "emby", itemID: root.id))
+    let session = try XCTUnwrap(coordinator.session)
+    connection.didSelectFallback = { [weak connection] in connection?.canRead = false }
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "")))
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(connection.preparedFiles, ["200", "300"])
+    XCTAssertFalse(session.canKeepPlaying)
+    XCTAssertNil(coordinator.session)
+    XCTAssertNotNil(coordinator.failure)
   }
 
   func testManualSwitchFromDuplicateIDKeepsFailureAndNeverTriesAnotherVersion() async throws {
