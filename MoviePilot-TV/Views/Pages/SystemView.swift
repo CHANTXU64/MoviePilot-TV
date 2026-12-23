@@ -59,6 +59,8 @@ struct SystemView: View {
   @State private var pageOffsetDepth = 0
   @State private var navigationRevision = 0
   @FocusState private var focusedItem: SystemSettingsFocus?
+  /// 左侧图标和说明对应的那一行。弹窗、长按菜单、选项菜单打开时焦点不在列表里，这里仍是原来的行。
+  @State private var previewedItem: SystemSettingsFocus?
 
   init(
     isSelected: Bool = true,
@@ -138,7 +140,7 @@ struct SystemView: View {
     let shouldCheckVersions = isSelected && scenePhase == .active
 
     HStack(alignment: .top, spacing: Self.columnSpacing) {
-      preview(for: activePage, focusedItem: focusedItem)
+      preview(for: activePage, item: previewedItem)
         .frame(width: Self.previewWidth)
         .padding(.top, Self.previewTopPadding)
         .offset(x: 50, y: -40)
@@ -207,8 +209,14 @@ struct SystemView: View {
         focusedItem = .accounts
       }
     }
+    .onChange(of: focusedItem) { _, item in
+      if let item { previewedItem = item }
+    }
     .onChange(of: isSelected) { _, selected in
-      guard selected else { return }
+      guard selected else {
+        previewedItem = nil
+        return
+      }
       presentUpdateNoticeIfNeeded()
     }
     .task(id: isSelected && canConfigureCustomFilters) {
@@ -250,7 +258,11 @@ struct SystemView: View {
     }
     .accountConfirmationAlert($accountConfirmation, book: accountBook) { _ in
       // 移除的是其他账号时，那一行消失，焦点交给当前账号。移除当前账号后整个设置页会换掉。
-      focusFirstItem(on: .accounts)
+      moveFocus(to: firstItem(on: .accounts))
+    }
+    .onChange(of: accountConfirmation == nil && accountForm == nil) { _, closed in
+      // 从长按菜单打开时，系统记住的焦点是已经消失的菜单，关闭后会落到标签栏，要主动交还给原来的行。
+      if closed, let previewedItem { moveFocus(to: previewedItem) }
     }
     .sheet(item: $selectedDetail) { detail in
       // 更新历史和日志详情共用这一个 item sheet，写法与版本更新历史相同。
@@ -308,7 +320,7 @@ struct SystemView: View {
     }
   }
 
-  private func preview(for page: SystemSettingsPage, focusedItem: SystemSettingsFocus?) -> some View {
+  private func preview(for page: SystemSettingsPage, item: SystemSettingsFocus?) -> some View {
     let statusLines: [String] = switch page {
     case .root: viewModel.versionStatusLines
     case .playback: viewModel.playbackMemoryStatusLine.map { [$0] } ?? []
@@ -316,16 +328,7 @@ struct SystemView: View {
     }
 
     return VStack(spacing: 0) {
-      // 聚焦账号时，图标换成这个账号的大头像；账号页再列出服务器、身份和登录信息。
-      if let account = previewAccount(for: page, focusedItem: focusedItem) {
-        AccountSettingsPreview(account: account, showsDetails: page == .accounts,
-          currentVersion: account.id == accountBook?.currentAccountID ? viewModel.backendVersionText : nil)
-      } else {
-        Image("SettingsLogoGlass")
-          .resizable()
-          .scaledToFit()
-          .frame(width: 660, height: 440)
-      }
+      artwork(for: page, item: item)
 
       if !statusLines.isEmpty {
         VStack(spacing: 6) {
@@ -342,7 +345,7 @@ struct SystemView: View {
         .padding(.top, 28)
       }
 
-      if let description = previewDescription(for: page, focusedItem: focusedItem) {
+      if let description = previewDescription(for: page, focusedItem: item) {
         Text(description)
           .foregroundStyle(.secondary)
           .multilineTextAlignment(.center)
@@ -352,34 +355,64 @@ struct SystemView: View {
           .padding(.top, statusLines.isEmpty ? 58 : 26)
       }
     }
+    // 账号页的图标区更高，说明随换页平移，不和正在淡出的账号信息叠在一起。
+    .transaction(value: page, Self.animatePreview)
   }
 
-  private func previewAccount(for page: SystemSettingsPage, focusedItem: SystemSettingsFocus?) -> AccountSummary? {
-    guard let accountBook else { return nil }
-    switch (page, focusedItem) {
-    case (.root, .accounts?): return accountBook.currentAccount
-    case (.accounts, .account(let id)?): return accountBook.account(id)
-    default: return nil
+  /// 图标变了才淡入淡出。同一页的图标区高度不变，换图标时下面的说明不跟着上下跳。
+  private func artwork(for page: SystemSettingsPage, item: SystemSettingsFocus?) -> some View {
+    let artwork = SystemSettingsArtwork.resolve(
+      page: page, item: item,
+      accountIDs: accountBook?.accounts.map(\.id) ?? [], currentAccountID: accountBook?.currentAccountID)
+
+    return ZStack(alignment: .top) {
+      Group {
+        switch artwork {
+        case .image(let name):
+          Image(name)
+            .resizable()
+            .scaledToFit()
+            .frame(width: 660, height: 440)
+        case .account(let id):
+          // 账号页再列出服务器、身份和登录信息。
+          if let account = accountBook?.account(id) {
+            AccountSettingsPreview(account: account, showsDetails: page == .accounts,
+              currentVersion: id == accountBook?.currentAccountID ? viewModel.backendVersionText : nil)
+          }
+        }
+      }
+      .id(artwork)
+      .transition(.opacity)
     }
+    .transaction(value: artwork, Self.animatePreview)
+    .frame(minHeight: page == .accounts ? 540 : 440, alignment: .top)
+  }
+
+  /// 换页时 `updateRoute` 关掉了隐式动画，`.animation` 不会生效，所以直接改事务。
+  private static func animatePreview(_ transaction: inout Transaction) {
+    transaction.animation = .easeInOut(duration: pageAnimationDuration)
   }
 
   private func slidingPage(_ page: SystemSettingsPage, isActive: Bool) -> some View {
-    pageView(page, isActive: isActive)
+    let handlesExit = !topShelfPresentation.blocksInteraction && isSelected && isActive && page != .root
+    return pageView(page, isActive: isActive)
       .frame(width: Self.listWidth, alignment: .top)
       .frame(maxHeight: .infinity, alignment: .top)
       .allowsHitTesting(isActive)
-      .systemSettingsExitCommand(
-        isEnabled: !topShelfPresentation.blocksInteraction && isSelected && isActive && page != .root && clearingMemory == nil
-          && accountConfirmation == nil && accountForm == nil
-      ) {
-        guard revokingPlaintext == nil, !PresentationReadyAction.isModalPresenting else { return }
-        // 排序时拿起了一行：返回键先放下，留在本页。
-        if movingContentID != nil {
-          movingContentID = nil
-        } else {
-          pop()
-        }
-      }
+      // 修饰符一直挂着，不需要时只传空：按条件拆装会让整页重建，弹窗关闭后焦点和滚动位置都会丢。
+      .onExitCommand(perform: handlesExit ? { handleExit() } : nil)
+  }
+
+  /// 子页的返回键。弹窗开着或正在关闭时不处理，避免关弹窗的同时退出本页。
+  private func handleExit() {
+    guard clearingMemory == nil, accountConfirmation == nil, accountForm == nil, revokingPlaintext == nil,
+      !PresentationReadyAction.isModalPresenting else { return }
+    // 排序时拿起了一行：返回键先放下，留在本页。
+    if movingContentID != nil {
+      movingContentID = nil
+    } else {
+      pop()
+    }
   }
 
   private func pageView(_ page: SystemSettingsPage, isActive: Bool) -> some View {
@@ -396,8 +429,9 @@ struct SystemView: View {
         } else {
           ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 30) {
+              // 顶部留白算在锚点里：锚点从内容最上沿开始，滚回顶部时才不会滚过头，列表不会挪一下。
               Color.clear
-                .frame(height: 1)
+                .frame(height: 9)
                 .id(Self.topAnchorID)
 
               switch page {
@@ -464,7 +498,6 @@ struct SystemView: View {
               }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 8)
             .padding(.bottom, Self.contentBottomPadding)
           }
         }
@@ -480,6 +513,8 @@ struct SystemView: View {
             && accountConfirmation == nil && accountForm == nil,
           onExitPress: {
             focusedItem = nil
+            // 列表滚回顶部，左侧也回到首页默认的样子，不停在已经滚走的那一行。
+            previewedItem = nil
             withAnimation(.easeInOut(duration: 0.24)) {
               scrollProxy.scrollTo(Self.topAnchorID, anchor: .top)
             }
@@ -936,7 +971,7 @@ struct SystemView: View {
       .onChange(of: viewModel.plaintextPermission.canRevoke) { _, canRevoke in
         // 撤回按钮消失后，焦点明确交给「退出登录」，不让系统落到侧边栏。
         guard !canRevoke, isSelected, route.last == page, apiService.isLoggedIn else { return }
-        DispatchQueue.main.async { focusedItem = .logout }
+        moveFocus(to: .logout)
       }
       .alert(
         "撤回当前账号的明文保存授权？",
@@ -1339,7 +1374,7 @@ struct SystemView: View {
     default:
       return
     }
-    DispatchQueue.main.async { focusedItem = target }
+    moveFocus(to: target)
   }
 
   /// 其他页面请求打开的子页：从设置首页进入，和手动进入走同一条路径。
@@ -1760,8 +1795,7 @@ struct SystemView: View {
   private func push(_ page: SystemSettingsPage) {
     navigationRevision += 1
     let nextRoute = route + [page]
-    updateRoute(nextRoute, displayedRoute: nextRoute)
-    focusFirstItem(on: page)
+    updateRoute(nextRoute, displayedRoute: nextRoute, focusing: firstItem(on: page))
 
     withAnimation(.easeInOut(duration: Self.pageAnimationDuration)) {
       pageOffsetDepth = nextRoute.count
@@ -1779,8 +1813,9 @@ struct SystemView: View {
     let previousRoute = route
     let poppedPage = route.last ?? .root
     let nextRoute = Array(route.dropLast())
-    updateRoute(nextRoute, displayedRoute: previousRoute)
-    focusAfterPop(from: poppedPage, to: nextRoute.last ?? .root)
+    updateRoute(
+      nextRoute, displayedRoute: previousRoute,
+      focusing: itemAfterPop(from: poppedPage, to: nextRoute.last ?? .root))
 
     withAnimation(.easeInOut(duration: Self.pageAnimationDuration)) {
       pageOffsetDepth = nextRoute.count
@@ -1792,19 +1827,16 @@ struct SystemView: View {
     }
   }
 
-  private func focusAfterPop(from poppedPage: SystemSettingsPage, to page: SystemSettingsPage) {
+  /// 返回上一页后焦点落在哪一行：进入那个子页的行。
+  private func itemAfterPop(from poppedPage: SystemSettingsPage, to page: SystemSettingsPage) -> SystemSettingsFocus {
     if page != .root {
-      let target: SystemSettingsFocus?
       switch poppedPage {
-      case .topShelfExploreSources: target = .topShelfExploreSource
-      case .topShelfExploreField(let id): target = .topShelfExploreField(id)
-      case .topShelfExplore: target = .topShelfModeExplore
-      case .topShelfRecommendations: target = .topShelfModeRecommendation
-      default: target = nil
+      case .topShelfExploreSources: return .topShelfExploreSource
+      case .topShelfExploreField(let id): return .topShelfExploreField(id)
+      case .topShelfExplore: return .topShelfModeExplore
+      case .topShelfRecommendations: return .topShelfModeRecommendation
+      default: return firstItem(on: page)
       }
-      if let target { DispatchQueue.main.async { focusedItem = target } }
-      else { focusFirstItem(on: page) }
-      return
     }
 
     let target: SystemSettingsFocus
@@ -1842,12 +1874,10 @@ struct SystemView: View {
       target = .logs
     }
 
-    DispatchQueue.main.async {
-      focusedItem = target
-    }
+    return target
   }
 
-  private func focusFirstItem(on page: SystemSettingsPage) {
+  private func firstItem(on page: SystemSettingsPage) -> SystemSettingsFocus {
     let target: SystemSettingsFocus
     switch page {
     case .root:
@@ -1897,9 +1927,7 @@ struct SystemView: View {
       target = .logRecording
     }
 
-    DispatchQueue.main.async {
-      focusedItem = target
-    }
+    return target
   }
 
   private var filterNoneFocusTarget: SystemSettingsFocus {
@@ -1930,14 +1958,22 @@ struct SystemView: View {
 
   private func updateRoute(
     _ nextRoute: [SystemSettingsPage],
-    displayedRoute nextDisplayedRoute: [SystemSettingsPage]
+    displayedRoute nextDisplayedRoute: [SystemSettingsPage],
+    focusing target: SystemSettingsFocus? = nil
   ) {
     var transaction = Transaction()
     transaction.disablesAnimations = true
     withTransaction(transaction) {
       route = nextRoute
       displayedRoute = nextDisplayedRoute
+      // 左侧和页面一起换，不等焦点落定，图标只切换一次。
+      if let target { moveFocus(to: target) }
     }
+  }
+
+  private func moveFocus(to target: SystemSettingsFocus) {
+    previewedItem = target
+    DispatchQueue.main.async { focusedItem = target }
   }
 
   private func presentUpdateNoticeIfNeeded() {
@@ -1972,9 +2008,8 @@ struct SystemView: View {
     for page: SystemSettingsPage,
     focusedItem: SystemSettingsFocus?
   ) -> String? {
-    guard let focusedItem else { return nil }
-
     if page == .root {
+      guard let focusedItem else { return nil }
       switch focusedItem {
       case .autoSearch:
         return "新增订阅后立即开始搜索，无需等待 MoviePilot 稍后自动处理。（只影响 TV 端）"
@@ -2256,6 +2291,34 @@ enum SystemSettingsPage: Hashable {
   case playback
 }
 
+/// 设置页左侧的图标：按页面决定，和账号有关的位置换成账号头像。
+/// 给某个二级页换图标：把图片放进 `Assets.xcassets`，再在 `resolve` 里给这个页面加一个分支。
+enum SystemSettingsArtwork: Hashable {
+  case image(String)
+  case account(AccountSummary.ID)
+
+  static let logo = image("SettingsLogoGlass")
+
+  static func resolve(
+    page: SystemSettingsPage,
+    item: SystemSettingsFocus?,
+    accountIDs: [AccountSummary.ID],
+    currentAccountID: AccountSummary.ID?
+  ) -> Self {
+    let currentAccount = currentAccountID.map(Self.account) ?? .logo
+    switch page {
+    case .root:
+      return item == .accounts ? currentAccount : .logo
+    case .accounts:
+      // 停在某个账号上时显示它；停在其他按钮上，或那个账号刚被移除时，显示当前账号。
+      if case .account(let id)? = item, accountIDs.contains(id) { return .account(id) }
+      return currentAccount
+    default:
+      return .logo
+    }
+  }
+}
+
 enum SystemSettingsFocus: Hashable {
   case connection
   case accounts
@@ -2335,20 +2398,6 @@ private struct ThirdPartyLicenseSheet: View, Equatable {
 
   var body: some View {
     ReadingSheet(title: notice.name, blocks: SystemView.licenseBlocks(notice))
-  }
-}
-
-private extension View {
-  @ViewBuilder
-  func systemSettingsExitCommand(
-    isEnabled: Bool,
-    perform action: @escaping () -> Void
-  ) -> some View {
-    if isEnabled {
-      onExitCommand(perform: action)
-    } else {
-      self
-    }
   }
 }
 
