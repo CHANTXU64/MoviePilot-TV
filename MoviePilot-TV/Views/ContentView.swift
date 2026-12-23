@@ -7,6 +7,7 @@ struct ContentView: View {
   @EnvironmentObject private var topShelfManager: TopShelfManager
   @EnvironmentObject private var notificationManager: NotificationManager
   @Environment(\.accountBook) private var accountBook
+  @State private var spinnerSpots = AccountSpinnerSpots()
 
   init(viewModel: @autoclosure @escaping () -> ContentViewModel) {
     _viewModel = StateObject(wrappedValue: viewModel())
@@ -22,12 +23,8 @@ struct ContentView: View {
           .environmentObject(client)
           .environmentObject(notificationManager.sender(for: client))
           .id(viewModel.sessionInstanceID)
-      } else if viewModel.isPreparingStartupSession {
-        if let account = accountBook?.enteringAccount {
-          AccountSwitchingView(account: account)
-        } else {
-          ProgressView("正在准备会话…")
-        }
+      } else if viewModel.isAwaitingRoot {
+        StartupWaitView()
       } else if let accountBook, !accountBook.accounts.isEmpty {
         // 退出登录、移除当前账号或需要重新登录时，先回到这台 Apple TV 上的账号列表。
         AccountPickerView(book: accountBook)
@@ -37,6 +34,8 @@ struct ContentView: View {
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background(AppBackground())
+    .background { ScreenHold(viewModel: viewModel, spinnerSpots: spinnerSpots) }
+    .environment(\.accountSpinnerSpots, spinnerSpots)
     .environment(\.focusEmphasisEnabled, viewModel.focusEmphasisEnabled)
     .environment(\.topShelfPresentation, TopShelfOpeningContext(
       routeID: viewModel.topShelfRoute?.id,
@@ -132,6 +131,21 @@ struct ContentView: View {
     topShelfManager.setSynchronizationDeferred(
       scenePhase != .active || viewModel.isPreparingStartupSession || viewModel.isOpeningTopShelf
     )
+  }
+}
+
+/// 核对账号期间的底层画面。打开 App 直接恢复账号时看得到它，平时很快就过去，等得久了才显示转圈。
+private struct StartupWaitView: View {
+  @State private var isSlow = false
+
+  var body: some View {
+    ProgressView()
+      .accessibilityLabel("正在核对账号")
+      .opacity(isSlow ? 1 : 0)
+      .task {
+        try? await Task.sleep(for: .seconds(1))
+        if !Task.isCancelled { isSlow = true }
+      }
   }
 }
 

@@ -12,8 +12,6 @@ protocol AccountBook: AnyObject, Observable {
   var currentAccountID: AccountSummary.ID? { get }
   /// 上次使用的账号，选择账号页的默认焦点和「添加账号」预填的服务器都按它来。
   var lastUsedAccountID: AccountSummary.ID? { get }
-  /// 正在进入的账号：切换或冷启动准备期间，过渡画面显示它；为空时显示当前账号。
-  var activatingAccountID: AccountSummary.ID? { get }
   /// 「启动时选择账号」开关。
   var selectsAccountAtLaunch: Bool { get set }
   /// 冷启动正在等待选择账号。只有匹配上次可恢复账号的主屏卡片才能跳过选择。
@@ -37,8 +35,6 @@ protocol AccountBook: AnyObject, Observable {
 extension AccountBook {
   var currentAccount: AccountSummary? { account(currentAccountID) }
   var lastUsedAccount: AccountSummary? { account(lastUsedAccountID) }
-  /// 过渡画面上显示的账号。
-  var enteringAccount: AccountSummary? { account(activatingAccountID) ?? currentAccount }
 
   func account(_ id: AccountSummary.ID?) -> AccountSummary? {
     guard let id else { return nil }

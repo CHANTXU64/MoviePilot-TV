@@ -855,7 +855,11 @@ struct SystemView: View {
               }
             } else {
               Button {
-                selectAccount(account, in: book)
+                // 等菜单收起再切换，切换期间留住的画面里才不会有菜单。
+                Task {
+                  try? await Task.sleep(for: .milliseconds(350))
+                  selectAccount(account, in: book)
+                }
               } label: {
                 Label("切换到此账号", systemImage: AppSymbol.switchAccount)
               }

@@ -46,6 +46,8 @@ class ContentViewModel: ObservableObject {
   @Published var trialTrackingStopped = false
   @Published private(set) var currentUser: Token?
   @Published private(set) var sessionInstanceID: UUID
+  /// 根视图就要换成另一个画面。必须在重绘之前同步发出，`ScreenHold` 才截得到旧画面。
+  let rootWillChange = PassthroughSubject<Void, Never>()
   @Published private(set) var topShelfRoute: PendingTopShelfRoute?
   @Published private(set) var isOpeningTopShelf = false
   /// 其他页面请求打开的设置子页（如空页面的「打开设置」）；设置页取走后清空。
@@ -124,6 +126,9 @@ class ContentViewModel: ObservableObject {
     sessionManager.sessions
       .sink { [weak self] session in
         guard let self else { return }
+        if self.sessionInstanceID != session.instanceID || self.isLoggedIn != (session.token != nil) {
+          self.rootWillChange.send()
+        }
         if self.startupRequest != self.sessionManager.restorationRequest {
           self.startupRequest = self.sessionManager.restorationRequest
           self.isPreparingStartupSession = true
@@ -277,6 +282,9 @@ class ContentViewModel: ObservableObject {
       navigation(for: $0.targetTab).topEntryID == $0.id
     } == true)
   }
+
+  /// 还在核对账号，主界面和登录界面都不能显示。
+  var isAwaitingRoot: Bool { isPreparingStartupSession && !canPresentContent }
 
   func disposition(for route: PendingTopShelfRoute) -> TopShelfNavigationDisposition {
     topShelfDecision(for: route).disposition
@@ -642,6 +650,7 @@ class ContentViewModel: ObservableObject {
       await apiService.refreshCurrentUserForStartup()
       guard startupRequest == request else { return }
       sessionManager.finishAccountRestoration()
+      rootWillChange.send()
       isPreparingStartupSession = false
       isRefreshingStartupSession = false
       isLoggedIn = apiService.isLoggedIn

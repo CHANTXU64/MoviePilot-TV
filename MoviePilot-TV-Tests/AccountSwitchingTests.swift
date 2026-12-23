@@ -103,7 +103,6 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertTrue(manager.session.ownership.pending)
     XCTAssertFalse(manager.session.canMaintainAccount)
     XCTAssertEqual(accounts.accounts.map(\.id), [a.id, b.id])
-    XCTAssertEqual(accounts.activatingAccountID, a.id)
     XCTAssertEqual(launch().recordID, a.id)
     manager.finishAccountRestoration()
     XCTAssertNil(accounts.switchAccount(to: b.id))
@@ -1595,7 +1594,6 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertNil(accounts.switchAccount(to: a.id))
     XCTAssertFalse(content.canPresentContent)
     await content.prepareStartupIfNeeded()
-    XCTAssertNil(accounts.activatingAccountID)
     XCTAssertTrue(content.canPresentContent)
     XCTAssertEqual(manager.recordID, a.id)
     XCTAssertTrue(manager.session.ownership.pending)
@@ -1667,7 +1665,6 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertFalse(original.isValid)
     XCTAssertEqual(accounts.accounts.count, 3)
     XCTAssertEqual(manager.session.token, "third")
-    XCTAssertNil(accounts.activatingAccountID)
   }
 
   func testLoginTrimsUsernameSoServerCannotCreateAnotherUser() async throws {
@@ -2133,6 +2130,56 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(model.handleTopShelfURL(try link(a, key: a.cleanupIdentity?.shelfKey), router: router), .interrupted)
     XCTAssertNil(model.topShelfRoute)
     XCTAssertNil(model.staleTopShelfSignal)
+  }
+
+  /// 核对账号时转圈在按下的头像上。留住的画面不能妨碍新的主界面拿到焦点，否则遥控器会没有反应。
+  func testChoosingAccountSpinsOnItsAvatarThenFocusesMainTabBar() async throws {
+    let defaults = UserDefaults.standard
+    let presentedVersion = defaults.string(forKey: AppChangelog.presentedVersionKey)
+    defaults.set("99.0.0", forKey: AppChangelog.presentedVersionKey)
+    defer { defaults.set(presentedVersion, forKey: AppChangelog.presentedVersionKey) }
+    let seed = launch()
+    let a = try login(seed, id: 1, administrator: true)
+    _ = try login(seed, id: 2, administrator: true)
+    book(seed).selectsAccountAtLaunch = true
+    await stub.respond("/user/current", json: #"{"id":1,"name":"home","is_superuser":true,"permissions":{}}"#)
+    await stub.holdNext("/user/current")
+    let manager = launch()
+    let accounts = book(manager)
+    let model = ContentViewModel(manager: manager)
+    let root = ContentView(viewModel: model)
+      .environment(\.accountBook, accounts)
+      .environment(\.scenePhase, .active)
+      .environmentObject(TopShelfNavigationRouter(store: shelf))
+      .environmentObject(TopShelfManager(manager: manager, store: nil))
+      .environmentObject(NotificationManager(manager: manager))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let host = AccountPickerHost(rootView: root)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    let focus = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+    try await waitFor { host.appeared && accounts.awaitsLaunchSelection && focus.focusedItem != nil }
+
+    XCTAssertNil(accounts.switchAccount(to: a.id))
+
+    var spinner: UIView? { window.subviews.first { $0.subviews.first is UIActivityIndicatorView } }
+    try await waitFor { spinner != nil }
+    XCTAssertGreaterThanOrEqual(try XCTUnwrap(spinner).frame.width, 240)
+    XCTAssertFalse(model.canPresentContent)
+
+    await stub.resumeHeld()
+    try await waitFor { model.canPresentContent && spinner == nil && isInTabBar(focus.focusedItem) }
+  }
+
+  private func isInTabBar(_ item: (any UIFocusItem)?) -> Bool {
+    sequence(first: item as? UIView, next: { $0?.superview }).contains { $0 is UITabBar }
   }
 
   func testLateLoginFromPreviousInstanceCannotWinAfterSwitchingBack() async throws {

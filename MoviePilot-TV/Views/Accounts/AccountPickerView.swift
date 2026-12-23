@@ -9,18 +9,26 @@ struct AccountPickerView: View {
     case relogin(AccountSummary)
   }
 
+  /// 列表先淡出，表单再淡入，两边的标题不会叠出重影。
+  private static let fade = AnyTransition.asymmetric(
+    insertion: .opacity.animation(.easeOut(duration: 0.2).delay(0.15)),
+    removal: .opacity.animation(.easeOut(duration: 0.15)))
+
   let book: any AccountBook
-  @State private var route: Route = .choose
+  @State private var route: Route
   @State private var confirmation: AccountConfirmation?
   @FocusState private var focus: AccountPickerFocus?
 
+  init(book: any AccountBook) {
+    self.book = book
+    // 一开始就停在要重新登录的账号上，不先露出账号列表再淡到表单。
+    _route = State(initialValue: book.signInTarget.map(Route.relogin) ?? .choose)
+  }
+
   var body: some View {
-    content
+    ZStack { content }
       .onAppear {
-        if let target = book.signInTarget {
-          route = .relogin(target)
-          book.consumeSignInTarget()
-        }
+        if book.signInTarget != nil { book.consumeSignInTarget() }
       }
       .onChange(of: focus) { previous, next in
         if previous != nil, next != nil { book.beganChoosingAccount() }
@@ -32,6 +40,7 @@ struct AccountPickerView: View {
     switch route {
     case .choose:
       chooser
+        .transition(Self.fade)
     case .add:
       AccountSignInView(
         book: book,
@@ -39,6 +48,7 @@ struct AccountPickerView: View {
         onCancel: { route = .choose },
         // 登录成功后由账号簿切换，根视图随即换掉这一页；留在表单上，不先闪回列表。
         onFinish: {})
+        .transition(Self.fade)
     case .relogin(let account):
       AccountSignInView(
         book: book,
@@ -48,6 +58,7 @@ struct AccountPickerView: View {
           : .init(title: "添加账号") { route = .add },
         onCancel: { route = .choose },
         onFinish: {})
+        .transition(Self.fade)
     }
   }
 
@@ -93,6 +104,7 @@ struct AccountPickerView: View {
           }
         ) {
           AccountAvatar(account: account, size: accountPickerArtworkSize)
+            .accountSpinnerSpot(account.id)
         }
       }
 
@@ -194,25 +206,5 @@ private struct AccountRemoveMenu: ViewModifier {
     } else {
       content
     }
-  }
-}
-
-/// 切换账号和冷启动准备期间的过渡画面：只有头像、名字和系统转圈。
-struct AccountSwitchingView: View {
-  let account: AccountSummary
-
-  var body: some View {
-    VStack(spacing: 0) {
-      AccountAvatar(account: account, size: 260)
-      Text(account.username)
-        .font(.title3.bold())
-        .lineLimit(1)
-        .padding(.top, 44)
-      ProgressView()
-        .padding(.top, 80)
-    }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .accessibilityElement(children: .ignore)
-    .accessibilityLabel("正在进入 \(account.username)")
   }
 }

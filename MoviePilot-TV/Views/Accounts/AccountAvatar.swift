@@ -107,6 +107,7 @@ struct AccountRowLabel: View {
   var body: some View {
     HStack(spacing: 24) {
       AccountAvatar(account: account, size: avatarSize)
+        .accountSpinnerSpot(account.id)
 
       VStack(alignment: .leading, spacing: 4) {
         Text(account.username)

@@ -162,7 +162,6 @@ final class SessionManager: ObservableObject {
   private(set) var awaitsLaunchSelection = false
   private(set) var acceptsLaunchLink = false
   private(set) var signInTarget: UUID?
-  private(set) var restoringAccountID: UUID?
   private(set) var restorationRequest: UUID?
   private(set) var manualSwitch = false
   private(set) var unreadableAccounts = Set<UUID>()
@@ -225,7 +224,6 @@ final class SessionManager: ObservableObject {
     current.sessionManager = self
     if session.token != nil {
       resumeCredentials(initial)
-      if retainsAccounts { restoringAccountID = indexedAccountID }
     } else if retainsAccounts, !waits, store.hasIndex {
       if let failed = store.index.account(store.index.restoreID) {
         unreadableAccounts.insert(failed.id)
@@ -586,7 +584,6 @@ final class SessionManager: ObservableObject {
       }
       awaitsLaunchSelection = false
       acceptsLaunchLink = false
-      restoringAccountID = nil
       manualSwitch = false
     }
     defer {
@@ -902,7 +899,6 @@ extension SessionManager {
   }
 
   func finishAccountRestoration() {
-    restoringAccountID = nil
     manualSwitch = false
     accountUpdates.send()
   }
@@ -944,7 +940,6 @@ extension SessionManager {
     awaitsLaunchSelection = false
     acceptsLaunchLink = false
     manualSwitch = !fromLaunchCard
-    restoringAccountID = id
     restorationRequest = initial.state.instanceID
     signInTarget = nil
     unreadableAccounts.remove(id)
