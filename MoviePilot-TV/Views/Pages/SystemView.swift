@@ -44,8 +44,8 @@ struct SystemView: View {
   @State private var showsEpisodeTrialRule = false
   /// 等待确认的退出登录或移除账号。
   @State private var accountConfirmation: AccountConfirmation?
-  /// 盖在设置页上的添加账号、重新登录表单。
-  @State private var accountForm: AccountFormRequest?
+  /// 添加账号、重新登录表单，由根视图呈现。
+  @Binding private var accountForm: AccountFormRequest?
   /// 「货架与顺序」「数据源与顺序」是否处于排序模式；同一时间只有一个排序页在前台。
   @State private var isOrderingContent = false
   /// 排序模式里当前拿起的行（货架或数据源 id）；拿起时返回键先放下。
@@ -66,10 +66,12 @@ struct SystemView: View {
     isSelected: Bool = true,
     apiService: APIService,
     initialPage: SystemSettingsPage = .root,
-    pendingPage: Binding<SystemSettingsPage?> = .constant(nil)
+    pendingPage: Binding<SystemSettingsPage?> = .constant(nil),
+    accountForm: Binding<AccountFormRequest?> = .constant(nil)
   ) {
     self.isSelected = isSelected
     _pendingPage = pendingPage
+    _accountForm = accountForm
     self.apiService = apiService
     searchHistory = apiService.accountData.store.searchHistory
     searchSuggestions = apiService.accountData.store.searchSuggestions
@@ -245,17 +247,6 @@ struct SystemView: View {
     .sheet(isPresented: $showsEpisodeTrialRule) {
       EpisodeTrialRuleSheet(service: apiService.sessionScope.episodeTrial, apiService: apiService)
     }
-    .fullScreenCover(item: $accountForm) { request in
-      if let accountBook {
-        AccountSignInView(
-          book: accountBook,
-          mode: request.mode,
-          onCancel: { accountForm = nil },
-          onFinish: { accountForm = nil }
-        )
-        .background(AppBackground())
-      }
-    }
     .accountConfirmationAlert($accountConfirmation, book: accountBook) { _ in
       // 移除的是其他账号时，那一行消失，焦点交给当前账号。移除当前账号后整个设置页会换掉。
       moveFocus(to: firstItem(on: .accounts))
@@ -349,8 +340,8 @@ struct SystemView: View {
         Text(description)
           .foregroundStyle(.secondary)
           .multilineTextAlignment(.center)
-          // 最长的根页面说明约 5 行，状态区出现时也保留 5 行，只缩小上方间距，避免说明被截断。
-          .lineLimit(5)
+          // 最长的说明是 6 行，状态区出现时也保留 6 行，只缩小上方间距，避免说明被截断。
+          .lineLimit(6)
           .frame(maxWidth: 600)
           .padding(.top, statusLines.isEmpty ? 58 : 26)
       }
@@ -2237,18 +2228,6 @@ struct SystemView: View {
     viewModel.defaultMediaSearchSource.map(mediaSources.title(for:)) ?? "默认"
   }
 
-}
-
-/// 设置页盖上的账号表单。按目标区分，同一个表单重复打开不换身份。
-private struct AccountFormRequest: Identifiable {
-  let mode: AccountSignInView.Mode
-
-  var id: String {
-    switch mode {
-    case .add: "add"
-    case .relogin(let account): "relogin-\(account.id.uuidString)"
-    }
-  }
 }
 
 private enum SystemSettingsDetailItem: Identifiable {

@@ -500,6 +500,7 @@ actor SessionRefreshURLProtocolStub {
   private var requests: [URLRequest] = []
   private(set) var missingSeasonQueryBodies: [Data] = []
   private(set) var lastLoginName: String?
+  private(set) var lastLoginPassword: String?
   private var responses: [String: (Int, Data, [String: String])] = [:]
   private var loginResponses: [String: Data] = [:]
   private var heldPath: String?
@@ -554,6 +555,7 @@ actor SessionRefreshURLProtocolStub {
     requests.removeAll()
     missingSeasonQueryBodies.removeAll()
     lastLoginName = nil
+    lastLoginPassword = nil
     responses.removeAll()
     loginResponses.removeAll()
     resumeHeld()
@@ -685,6 +687,7 @@ actor SessionRefreshURLProtocolStub {
       var form = URLComponents()
       form.percentEncodedQuery = String(decoding: body, as: UTF8.self)
       lastLoginName = form.queryItems?.first { $0.name == "username" }?.value
+      lastLoginPassword = form.queryItems?.first { $0.name == "password" }?.value
       if let lastLoginName, let data = loginResponses[lastLoginName] { loginResponse = (200, data, [:]) }
     }
     if isLogin, holdLoginResponses {

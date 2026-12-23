@@ -269,7 +269,9 @@ final class SessionManager: ObservableObject {
     fromLoginPage: Bool = false, target: StoredAccount? = nil
   ) async throws -> Token {
     current.authRecovery.cancelRenewal()
-    return try await performLogin(username: username, password: password, serverURL: serverURL,
+    // MP 按用户名精确匹配，多出的空格会被当成另一个用户，开启辅助认证时还会自动新建它。
+    return try await performLogin(username: username.trimmingCharacters(in: .whitespacesAndNewlines),
+      password: password, serverURL: serverURL,
       fromLoginPage: fromLoginPage, renewing: false, attempt: UUID(), target: target)
   }
 

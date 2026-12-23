@@ -185,3 +185,15 @@ struct AccountSignInView: View {
     }
   }
 }
+
+/// 从设置页打开的账号表单。按目标区分，同一个表单重复打开不换身份。
+struct AccountFormRequest: Identifiable {
+  let mode: AccountSignInView.Mode
+
+  var id: String {
+    switch mode {
+    case .add: "add"
+    case .relogin(let account): "relogin-\(account.id.uuidString)"
+    }
+  }
+}

@@ -81,7 +81,8 @@ struct AccountPickerView: View {
       ForEach(book.accounts) { account in
         AccountPickerCard(
           title: account.username,
-          subtitle: account.needsSignIn ? "\(account.serverDisplayName) · 需要重新登录" : account.serverDisplayName,
+          // 卡片窄，放不下地址加提示，需要登录时只显示提示。
+          subtitle: account.needsSignIn ? "需要重新登录" : account.serverDisplayName,
           highlightsSubtitle: account.needsSignIn,
           focus: $focus,
           value: .account(account.id),

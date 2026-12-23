@@ -1670,6 +1670,28 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertNil(accounts.activatingAccountID)
   }
 
+  func testLoginTrimsUsernameSoServerCannotCreateAnotherUser() async throws {
+    await configureLogin(id: 1, name: "home")
+    let manager = launch()
+    let accounts = book(manager)
+    try await accounts.addAccount(serverURL: server, username: " home ", password: " pw ")
+    let added = try XCTUnwrap(accounts.accounts.first)
+    XCTAssertEqual(added.loginName, "home")
+    var sentName = await stub.lastLoginName
+    var sentPassword = await stub.lastLoginPassword
+    XCTAssertEqual(sentName, "home")
+    XCTAssertEqual(sentPassword, " pw ")
+
+    manager.logout()
+    await configureLogin(id: 1, name: "home")
+    try await accounts.relogin(XCTUnwrap(accounts.account(added.id)), username: " home", password: " pw ")
+    sentName = await stub.lastLoginName
+    sentPassword = await stub.lastLoginPassword
+    XCTAssertEqual(sentName, "home")
+    XCTAssertEqual(sentPassword, " pw ")
+    XCTAssertEqual(accounts.accounts.map(\.id), [added.id])
+  }
+
   func testRemovalAfterOwnerDenialCleansBothOpenedPartitionsAcrossRestart() async throws {
     await configureLogin(id: 1, name: "same")
     let manager = launch()

@@ -114,6 +114,17 @@ struct ContentView: View {
       }
     ))
     .modifier(SessionAlerts(viewModel: viewModel))
+    .fullScreenCover(item: $viewModel.accountForm) { request in
+      if let accountBook {
+        AccountSignInView(
+          book: accountBook,
+          mode: request.mode,
+          onCancel: { viewModel.accountForm = nil },
+          onFinish: { viewModel.accountForm = nil }
+        )
+        .background(AppBackground())
+      }
+    }
     .withNotification()
   }
 
@@ -271,7 +282,9 @@ struct MainContentView: View {
       }
       Tab("设置", systemImage: AppSymbol.tabSettings, value: ContentViewModel.Tab.system) {
         if allowsRequests {
-          SystemView(isSelected: selectedTab == .system, apiService: apiService, pendingPage: $viewModel.pendingSettingsPage)
+          SystemView(
+            isSelected: selectedTab == .system, apiService: apiService,
+            pendingPage: $viewModel.pendingSettingsPage, accountForm: $viewModel.accountForm)
         }
       }
     }

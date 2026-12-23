@@ -50,6 +50,8 @@ class ContentViewModel: ObservableObject {
   @Published private(set) var isOpeningTopShelf = false
   /// 其他页面请求打开的设置子页（如空页面的「打开设置」）；设置页取走后清空。
   @Published var pendingSettingsPage: SystemSettingsPage?
+  /// 设置页打开的添加账号、重新登录表单。登录成功会按新账号重建主界面，表单放在根视图上才不会跟着重置成空白。
+  @Published var accountForm: AccountFormRequest?
   /// 最近一次被判为过期/跨账号的外部入口；`ContentView` 观察它来重建货架并提示用户。
   @Published private(set) var staleTopShelfSignal: TopShelfStaleSignal?
   @Published private(set) var recommendNavigation: ImageNavigationCoordinator
