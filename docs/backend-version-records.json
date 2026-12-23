@@ -701,6 +701,27 @@
           "- **验证边界**：契约检查用登记前的 v3.3.7 基线对照 v3.3.8 快照，在 `main` 代码上运行。行为审查先在 `develop` 上完成，再按 `main` 的实际调用逐项复核，本条目只记录 `main` 上成立的结论。未运行真实后端兼容测试，未做 UI 视觉验收。"
         ]
       }
+    },
+    {
+      "tag": "v3.3.9",
+      "commit": "33267bc0cd3421e0a30314f1a405af8253092a67",
+      "web": "v3.3.9",
+      "webCommit": "c162b0a71bfc38ba40ea12ae18cf9a659c01ee52",
+      "summary": "新增 2026 年度自动化报告接口（仅超管，只读聚合）与 XBTIT 站点解析器；插件市场默认仓库快照跨区间净差异为零。TV 已登记路径的请求、返回字段和写回未变",
+      "review": {
+        "range": "v3.3.8 → v3.3.9",
+        "body": [
+          "对照官方后端 [b1608bb8...v3.3.9](https://github.com/jxxghp/MoviePilot/compare/b1608bb827a4e359626282795c2aa81ad44e4068...33267bc0cd3421e0a30314f1a405af8253092a67)（`b1608bb82..33267bc0c` 为 7 个提交、19 个文件）及 Web [96161841...c162b0a7](https://github.com/jxxghp/MoviePilot-Frontend/compare/961618418ef0f4ad8e217ba402f3c593a01b2029...c162b0a71bfc38ba40ea12ae18cf9a659c01ee52)（6 个提交、65 个文件）。两仓均为完整克隆，`git log`/`git diff --stat` 直接覆盖两区间全部提交。登记起点 `b1608bb827a4e359626282795c2aa81ad44e4068` 是 v3.3.8 末尾只改 `app/runtime/config.py` 的 `build(plugin-market)` 快照，不是目标提交的直系祖先；跨区间净 diff 不含 `config.py`，反向 `33267bc0..b1608bb8` 只有该快照提交，不影响核对。Web 目标标签 v3.3.9 在本轮期间被上游从 `712b81be` 前移到 `c162b0a7`（多 1 个只改 `glass.scss` 及其测试的提交），本轮按最终指向的 `c162b0a7` 核对全部 6 个提交。后端目标 `33267bc0cd3421e0a30314f1a405af8253092a67`，Web 起点 `961618418ef0f4ad8e217ba402f3c593a01b2029`。核对时点 2026-12-24。",
+          "- **OpenAPI（A01）**：`v3.3.8` 基线 → `v3.3.9` 只新增 `GET /api/v1/annual-report`（仅超管，`year` 默认 2026）与 21 个 `AnnualReport*`/`Response_AnnualReportData_` schema；路径 479→480、schema 829→850，无移除路径、操作或 schema，无改动操作/schema/`securitySchemes` 或顶层 `security`。契约检查 117 个 TV 接口，0 failure、0 review、19 条覆盖缺口、251 条信息；TV 全仓对 `annual`/`AnnualReport` 零命中，接口目录与 `dynamicFamilies` 无该路径，PASS。`SubscriptionOwnerAccount` 在快照比对里的 `additionalProperties` 差异是上一版快照用 pydantic 2.14.4 生成的环境偏差，本轮 2.13.4 与基线 fixture 一致，上游定义未改。",
+          "- **B01 版本号展示（PASS）**：`091203dbe` 只把 `version.py` 的 `APP_VERSION`/`FRONTEND_VERSION` 改为 `v3.3.9`。登记前 TV 设置页对 v3.3.9 显示「当前连接的是较新的 MoviePilot v3.3.9，可能有兼容性问题」（`.newerThanRegistry`），只是展示，不改请求、权限或门禁（最低 v2.15.6，`since:` 门禁最高 v3.3.5）；本轮登记后自动消除。",
+          "- **B02 XBTIT 站点解析器（PASS）**：`8f3d5d6f9` 新增 `SiteSchema.Xbtit` 与 `parser/xbtit.py`，只在站点显式声明该 schema 时用于刷新用户资料；`/site/`、`/site/rss` 的 `Site` 字段和投影未变，TV 不调用 `/site/userdata`、`/site/test`、`/site/reset`，不读站点 schema。",
+          "- **其余后端排除**：年度报告全部只读（适配器只有 `select`、服务纯内存聚合，仅超管依赖守卫），路由挂在 `/annual-report`，与 TV 已用前缀无重叠；`HistoryRuntime` 只给 `annual_report_repository` 加默认 `None` 字段；`33267bc0c` 的 `PLUGIN_MARKET` 默认值与起点净差异为零，TV 固定 `CodingKeys` 不读该键，也不调用插件市场路由。",
+          "- **配套 Web（6 提交）排除**：`src/api/*`、`src/utils/permission.ts` 零改动。年度报告页、主题皮肤与 PNG 导出是 Web 独有；`4da329fc` 的会话恢复/设置合并去重、`browserPush.ts` 降级只在浏览器端生效，依赖的 `/user/current`、`/system/global/user` 后端未变；`d75063c8` 的 PWA 插件图标缓存只动同源静态资源；`c162b0a7` 只改 `glass.scss` 与其可读性测试。",
+          "- **功能候选**：`docs/frontend-update-todo.md` 新增「2026 年度自动化报告」（仅 ≥ v3.3.9、仅超管、入口窗口至本地 2027-02-28，只读聚合）；本轮无订阅契约、`episode_group`、缓存或刷新语义变化。XBTIT 解析器、插件市场默认值、Web 主题与 PWA 图标缓存暂不跟进。",
+          "- **`compatibility.json`**：追加 v3.3.9 到 `0.100.2` 段。已发布版本审批单独核对 `v0.100.2`（`ef09d17d`）：发布以来 TV 业务代码只多一行登记表里的 v3.3.8，TV 的 41 条 `endpoint:` 字面路径（去重 35 条）与 `main` 完全一致，TV 已用路径在 v3.3.9 快照里逐操作比对无改动（v3.3.8→v3.3.9 无移除路径、操作或 schema），反查发布以来删改调用为零，A01 与行为项在已发布版本同样成立。",
+          "- **验证边界**：契约检查用登记前的 v3.3.8 基线对照 v3.3.9 快照，在登记前 `main`（`ec8ce31e`）上运行；行为审查、OpenAPI 审批与已发布版本审批均由独立只读子代理完成。未运行真实后端兼容测试，未做 UI 视觉验收。"
+        ]
+      }
     }
   ]
 }
