@@ -89,6 +89,25 @@ final class PlaybackScope {
     }
   }
 
+  func latestBinding(for name: String) -> EmbyAccountBinding? {
+    guard let server = catalog?.server(named: name) else { return nil }
+    return bindings[server.destination]?.account
+  }
+
+  fileprivate func resetBinding(for server: PlaybackServer, account: EmbyAccountBinding?) {
+    let prior = bindings.removeValue(forKey: server.destination)
+    prior?.loss = .changed
+    if let account {
+      let fresh = binding(for: server)
+      fresh.account = account
+      if prior?.account == account {
+        fresh.accountReadAt = prior?.accountReadAt
+        fresh.observedAt = prior?.observedAt
+      }
+      if server.access == .moviePilot, account.status == .invalid { fresh.loss = .invalid }
+    }
+  }
+
   func directBinding(for name: String) -> EmbyAccountBinding? {
     guard let server = catalog?.server(named: name), server.access == .embyDirect else { return nil }
     return bindings[server.destination]?.account
@@ -175,6 +194,36 @@ final class PlaybackScope {
   }
 }
 
+/// 池中只有当前连接可以发起新操作。播放器保留的副本可继续访问同一目标，不能沿用旧连接管理媒体库。
+@MainActor
+final class DelegatedPlaybackAuthorization {
+  nonisolated deinit {}
+  private weak var pool: PlaybackServerPool?
+  private(set) var destination: PlaybackServer.Destination
+  let revision: UUID?
+
+  init(destination: PlaybackServer.Destination, revision: UUID?) {
+    self.destination = destination
+    self.revision = revision
+  }
+
+  fileprivate func install(in pool: PlaybackServerPool, for destination: PlaybackServer.Destination) {
+    self.pool = pool
+    self.destination = destination
+  }
+
+  var permitsNewPlayback: Bool { pool?.provides(self) == true }
+
+  func validate(continuing: Bool = false) throws {
+    if permitsNewPlayback { return }
+    guard let pool, pool.isCurrent(destination),
+      pool.scope.apiService?.adminSessionProxy?.allowsFinishingPlayback == true else {
+      throw PlaybackServerPool.CatalogChange.staleItem
+    }
+    guard continuing else { throw PlaybackServerPool.CatalogChange.superseded }
+  }
+}
+
 /// 播放用到的媒体服务器目录与连接缓存：哪些服务器能在应用内播放、按什么顺序试，以及同一服务器的连接复用和过期重连。
 /// 只负责“找哪台服务器、拿哪条连接”，不关心单集对应和播放阶段；换账号或登出时随会话作用域拆除。
 @MainActor
@@ -203,6 +252,8 @@ final class PlaybackServerPool {
     var retiredAccount: EmbyPlaybackAccount?
     var serverID: String?
     var didWarn = false
+    var delegatedConnection: EmbyServerConnection?
+    var nextCheckAt: Date?
 
     /// 版本暂时无法核实时，已确认过绑定状态的连接仍可用到原有过期时间。
     func acceptsBindingSupport(_ next: EmbyAccountBinding.Support?) -> Bool {
@@ -221,6 +272,12 @@ final class PlaybackServerPool {
   let scope: PlaybackScope
   private let mediaServerSession: URLSession
   private var targets: [String: Target] = [:]
+  private let now: () -> Date
+  private var checkingConnections: [String: SharedAttempt<Void>] = [:]
+  private var adminProxyChanges: AnyCancellable?
+  var activeConnection: (() -> (any MediaServerConnection)?)?
+  weak var reporter: PlaybackReporter?
+  var onAccessChange: (() -> Void)?
   #if TESTING
     var moviePilotConnector = MoviePilotConnector()
   #else
@@ -239,6 +296,7 @@ final class PlaybackServerPool {
   ) {
     scope = PlaybackScope(apiService: apiService, now: now)
     self.mediaServerSession = mediaServerSession
+    self.now = now
     connections = CoalescingCache(
       ttl: Self.connectionTTL, capacity: 8, renewsTTLOnAccess: false, now: now)
     scope.replaceBindingTarget = { [weak self] in self?.replaceBindingTarget($0, directBinding: $1) }
@@ -262,6 +320,10 @@ final class PlaybackServerPool {
       }
       scope.items.invalidate(server: server.identity)
     }
+    if target.delegatedConnection != nil {
+      changeAccess(for: server, to: nil, destination: destination, binding: directBinding)
+      return targets[server.name]?.server
+    }
     replaceServer(server, in: &target, destination: destination)
     targets[server.name] = target
     return target.server
@@ -284,6 +346,8 @@ final class PlaybackServerPool {
   /// 只清目标和连接缓存。作用域是否仍可用由所属 `APIService` 的实例有效性决定：
   /// 会话拆除时先 `APIService.invalidate()` 再调这里，单独调用本方法不会作废作用域。
   func tearDown() {
+    adminProxyChanges = nil
+    cancelConnectionChecks()
     scope.items.invalidateAll()
     targets.removeAll()
     scope.catalog = nil
@@ -305,15 +369,179 @@ final class PlaybackServerPool {
   }
 
   /// 配置只对管理员开放。普通账号的目录只接受 /clients 给出的名称和类型。
-  func catalog(forceRefresh: Bool = false) async throws -> PlaybackServerCatalog {
-    let servers = try await scope.withAPI { api -> [MediaServerConf] in
-      if api.canRequestSuperUserEndpoints {
-        return try await api.fetchCachedMediaServers(forceRefresh: forceRefresh)
-      }
-      guard api.playbackAvailability.canReadMediaRows else { return [] }
-      return try await api.fetchMediaServerClients(forceRefresh: forceRefresh)
+  func catalog(forceRefresh: Bool = false, waitForConnections: Bool = true) async throws -> PlaybackServerCatalog {
+    let servers = try await scope.withAPI { try await $0.playbackServers(forceRefresh: forceRefresh) }
+    let initial = catalog(in: servers)
+    guard !PlaybackPreferences.moviePilotOnly, let proxy = scope.apiService?.adminSessionProxy else { return initial }
+    if forceRefresh && waitForConnections && proxy.status == .unavailable {
+      await proxy.prepare(retry: true)
+      try scope.check()
     }
-    return catalog(in: servers)
+    let catalog = scope.catalog ?? initial
+    guard proxy.status == .checking || proxy.isReady else { return catalog }
+    if adminProxyChanges == nil {
+      adminProxyChanges = proxy.changes.sink { [weak self] status in
+        guard let self else { return }
+        if status == .ready { resetDelegatedConnectionChecks() }
+        else { withdrawConnections() }
+      }
+    }
+    let checks = catalog.playable.compactMap { server -> SharedAttempt<Void>? in
+      guard server.type.lowercased() == "emby", catalog.servers.filter({ $0.name == server.name }).count == 1 else {
+        return nil
+      }
+      // 首页后台刷新只强制重读服务器列表，直连核实沿用连接有效期。
+      return verifyConnection(server, proxy: proxy, forceRefresh: forceRefresh && waitForConnections)
+    }
+    if waitForConnections {
+      for check in checks { _ = try? await check.value() }
+      try scope.check()
+    }
+    return scope.catalog ?? catalog
+  }
+
+  func returnedToForeground() {
+    scope.returnedToForegroundAt = .now
+    guard adminProxyChanges != nil else { return }
+    // 配置由所有服务器共用。先作废后台的核实，让本轮建连共用一次新读取。
+    cancelConnectionChecks()
+    scope.apiService?.adminSessionProxy?.resetPlaybackConfiguration()
+    resetDelegatedConnectionChecks()
+  }
+
+  private func cancelConnectionChecks() {
+    checkingConnections.values.forEach { $0.task.cancel() }
+    checkingConnections.removeAll()
+  }
+
+  private func resetDelegatedConnectionChecks() {
+    for name in targets.keys { targets[name]?.nextCheckAt = nil }
+  }
+
+  fileprivate func provides(_ access: DelegatedPlaybackAuthorization) -> Bool {
+    scope.apiService?.adminSessionProxy?.isReady == true
+      && targets.values.contains { $0.delegatedConnection?.delegatedAuthorization === access }
+  }
+
+  private func withdrawConnections() {
+    cancelConnectionChecks()
+    for target in targets.values where target.delegatedConnection != nil {
+      changeAccess(for: target.server, to: nil, binding: target.account?.binding)
+    }
+    resetDelegatedConnectionChecks()
+  }
+
+  /// 直连会替换 MP 客户端和绑定。等当前播放和该目标的上报都结束后再切换。
+  private func usesMoviePilotConnection(_ server: PlaybackServer) -> Bool {
+    server.access == .moviePilot && (activeConnection?()?.reportingIdentity.destination == server.destination
+      || reporter?.hasReports(for: server.destination) == true)
+  }
+
+  /// 建连和已连接后的读取共用故障分类。临时故障稍后重探，明确的配置问题等回前台或配置变化。
+  private func nextConnectionCheck(
+    for name: String, after failure: Error?, staleConfiguration: APIError? = nil
+  ) -> Date {
+    let checkedAt = now()
+    // 使用旧配置重探 Emby 时仍遵守 MP 返回的 Retry-After。
+    let retry = max(checkedAt.addingTimeInterval(30), staleConfiguration?.retryAfter ?? .distantPast)
+    let regular = staleConfiguration == nil ? checkedAt.addingTimeInterval(Self.connectionTTL) : retry
+    guard let failure else { return regular }
+    switch failure {
+    case let error as APIError where error.isTemporary:
+      return max(retry, error.retryAfter ?? .distantPast)
+    case PlaybackError.unreachable(_, false):
+      return retry
+    case PlaybackError.unreachable(_, true):
+      break
+    case let error as MediaServerError:
+      switch error.reason {
+      case .unreachable, .serverError, .status(408), .status(429): return retry
+      case .unauthorized, .forbidden, .certificate, .transportSecurity, .invalidURL, .untrustedRedirect: break
+      default: return regular
+      }
+    default: return regular
+    }
+    scope.apiService?.adminSessionProxy?.rejectConfiguration(named: name)
+    return regular
+  }
+
+  private func verifyConnection(
+    _ server: PlaybackServer, proxy: AdminSessionProxy, forceRefresh: Bool
+  ) -> SharedAttempt<Void>? {
+    let name = server.name
+    if let pending = checkingConnections[name] { return pending }
+    guard let target = targets[name], target.server == server, !usesMoviePilotConnection(server) else { return nil }
+    if !forceRefresh, let next = target.nextCheckAt, now() < next {
+      return nil
+    }
+    let attempt = SharedAttempt<Void> { [weak self] id in
+      guard let self else { return }
+      defer { if checkingConnections[name]?.id == id { checkingConnections[name] = nil } }
+      let validate: @MainActor @Sendable () throws -> Void = { [weak self] in
+        guard let self, checkingConnections[name]?.id == id, proxy.isReady, !usesMoviePilotConnection(server),
+          !PlaybackPreferences.moviePilotOnly else { throw CancellationError() }
+        _ = try self.target(for: server)
+      }
+      let connection: EmbyServerConnection?
+      var staleConfiguration: APIError?
+      var failure: Error?
+      var lostUser = false
+      do {
+        connection = try await proxy.connect(
+          server: server, scope: scope, previous: target.account ?? target.retiredAccount,
+          previousServerID: target.serverID, session: mediaServerSession, forceRefresh: forceRefresh,
+          onStaleConfiguration: { staleConfiguration = $0 }, validate: validate)
+      } catch PlaybackError.noServerUser {
+        lostUser = target.account != nil
+        connection = nil
+      } catch {
+        failure = error
+        connection = nil
+      }
+      try validate()
+      let binding = scope.latestBinding(for: name)
+      let previous = target.account
+      let moved = connection?.serverID != nil && target.serverID != nil && connection?.serverID != target.serverID
+      let rebound = previous.map { old in
+        guard let binding, binding.isReadable else { return false }
+        return !binding.isPersonal || binding.remote_username != old.confirmedName || binding.isNewBinding(after: old.binding)
+      } ?? false
+      let destination = moved || rebound || lostUser ? PlaybackServer.Destination() : server.destination
+      changeAccess(for: server, to: connection, destination: destination, binding: binding)
+      targets[name]?.nextCheckAt = nextConnectionCheck(for: name, after: failure, staleConfiguration: staleConfiguration)
+    }
+    checkingConnections[name] = attempt
+    return attempt
+  }
+
+  /// 只变访问方式时，卡片的服务器归属不变。连接、预热、详情和旧流的绑定对象各自失效。
+  private func changeAccess(
+    for server: PlaybackServer, to connection: EmbyServerConnection?,
+    destination proposed: PlaybackServer.Destination? = nil, binding: EmbyAccountBinding?
+  ) {
+    guard var target = targets[server.name], target.server == server else { return }
+    let destination = proposed ?? server.destination
+    if destination != server.destination {
+      target.didWarn = false
+    } else if target.delegatedConnection?.account == connection?.account,
+      target.delegatedConnection?.delegatedAuthorization?.revision == connection?.delegatedAuthorization?.revision,
+      target.delegatedConnection?.serverID == connection?.serverID,
+      target.delegatedConnection?.client.baseURL == connection?.client.baseURL { return }
+    if connection?.account?.binding?.status == .bound { target.didWarn = false }
+    connection?.delegatedAuthorization?.install(in: self, for: destination)
+    target.delegatedConnection = connection
+    target.retiredAccount = connection == nil ? target.account ?? target.retiredAccount : nil
+    target.account = connection?.account
+    target.serverID = connection?.serverID ?? target.serverID
+    let replacement = PlaybackServer(destination: destination, name: server.name, type: server.type,
+      isEnabled: server.isEnabled, availability: .available(connection == nil ? .moviePilot : .embyDirect))
+    target.server = replacement
+    targets[server.name] = target
+    connections.invalidate { $0.identity == target.connectionID }
+    scope.items.invalidate(server: server.identity)
+    scope.catalog = scope.catalog.map { PlaybackServerCatalog(servers: $0.servers.map { $0 == server ? replacement : $0 }) }
+    scope.resetBinding(for: replacement, account: binding)
+    onAccessChange?()
   }
 
   /// 失败重试前强制重读服务器目录：取消照常抛出，普通读取失败返回 nil 让调用方报原来的错。
@@ -341,7 +569,11 @@ final class PlaybackServerPool {
         for: configuration, version: version, moviePilotOnly: PlaybackPreferences.moviePilotOnly)
       let bindingSupport = availability.access == .embyDirect ? EmbyAccountBinding.support(in: version) : nil
       let target: Target
-      if let old, old.configuration == configuration, old.preferredUserName == user,
+      if let old, old.delegatedConnection != nil, old.configuration == configuration, old.preferredUserName == user,
+        availability == .available(.moviePilot),
+        servers.filter({ $0.name == name }).count == 1 {
+        target = old
+      } else if let old, old.configuration == configuration, old.preferredUserName == user,
         old.server.availability == availability, old.acceptsBindingSupport(bindingSupport) {
         target = old
       } else {
@@ -368,6 +600,7 @@ final class PlaybackServerPool {
       entries.append(target.server)
     }
     for (name, old) in targets where next[name]?.server.identity != old.server.identity {
+      checkingConnections.removeValue(forKey: name)?.task.cancel()
       scope.items.invalidate(server: old.server.identity)
     }
     targets = next
@@ -561,6 +794,16 @@ final class PlaybackServerPool {
   ) async throws -> T {
     let original = try target(for: server)
     let snapshot = scope.catalog
+    if original.delegatedConnection != nil {
+      do {
+        return try await execute(on: original, body)
+      } catch let error as MediaServerError where error.reason.isServerWide || error.reason == .forbidden {
+        guard isCurrent(server) else { throw CatalogChange.superseded }
+        targets[server.name]?.nextCheckAt = nextConnectionCheck(for: server.name, after: error)
+        changeAccess(for: server, to: nil, binding: original.account?.binding)
+        throw CatalogChange.superseded
+      }
+    }
     do {
       do {
         return try await execute(on: original, body)
@@ -582,9 +825,26 @@ final class PlaybackServerPool {
   func withNamedConnection<T>(
     to server: PlaybackServer, _ body: (any MediaServerConnection) async throws -> T
   ) async throws -> T {
-    _ = try target(for: server)
+    if scope.apiService?.canRequestSuperUserEndpoints == true {
+      _ = try target(for: server)
+    } else {
+      _ = try? await checkingConnections[server.name]?.value()
+      try checkDestination(server.destination)
+    }
     return try await withCatalog(startingAt: scope.catalog) { catalog in
       try await self.withConnection(to: catalog.serverForDirectItem(named: server.name), body)
+    }
+  }
+
+  /// 队列和换集按当前目录取连接。新连接必须仍指向原服务器和个人绑定。
+  func withEpisodeConnection<T>(
+    from original: any MediaServerConnection, policy: ReadPolicy = .lookup,
+    _ body: (PlaybackServerCatalog, any MediaServerConnection) async throws -> T
+  ) async throws -> T {
+    try await withCatalog(policy: policy) { catalog in
+      guard let access = original.delegatedAuthorization else { return try await body(catalog, original) }
+      let server = try catalog.serverForDirectItem(named: original.serverName, destination: access.destination)
+      return try await self.withConnection(to: server) { try await body(catalog, $0) }
     }
   }
 
@@ -657,6 +917,13 @@ final class PlaybackServerPool {
     let validate: @MainActor @Sendable () throws -> Void = { [weak self] in
       guard let self else { throw CancellationError() }
       _ = try self.target(for: server)
+    }
+    if let direct = target.delegatedConnection {
+      try validate()
+      try direct.validateForReading()
+      let result = try await body(direct)
+      try validate()
+      return result
     }
     let key = ConnectionKey(identity: target.connectionID, restrictedAddresses: restrictedAddresses)
     do {

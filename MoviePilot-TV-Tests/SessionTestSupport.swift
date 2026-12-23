@@ -501,8 +501,10 @@ actor SessionRefreshURLProtocolStub {
   private(set) var missingSeasonQueryBodies: [Data] = []
   private(set) var lastLoginName: String?
   private var responses: [String: (Int, Data, [String: String])] = [:]
+  private var loginResponses: [String: Data] = [:]
   private var heldPath: String?
   private var heldMethod: String?
+  private var heldAuthorization: String?
   private var release: CheckedContinuation<Void, Never>?
 
   func respond(_ path: String, status: Int = 200, json: String = "{}", headers: [String: String] = [:]) {
@@ -513,14 +515,20 @@ actor SessionRefreshURLProtocolStub {
     responses["/api/v1" + path] = (200, data, headers)
   }
 
-  func holdNext(_ path: String, method: String? = nil) {
+  func respondToLogin(username: String, json: String) {
+    loginResponses[username] = Data(json.utf8)
+  }
+
+  func holdNext(_ path: String, method: String? = nil, authorization: String? = nil) {
     heldPath = "/api/v1" + path
     heldMethod = method
+    heldAuthorization = authorization
   }
 
   func resumeHeld(holdingNext path: String? = nil) {
     heldPath = path.map { "/api/v1" + $0 }
     heldMethod = nil
+    heldAuthorization = nil
     release?.resume()
     release = nil
   }
@@ -547,6 +555,7 @@ actor SessionRefreshURLProtocolStub {
     missingSeasonQueryBodies.removeAll()
     lastLoginName = nil
     responses.removeAll()
+    loginResponses.removeAll()
     resumeHeld()
     loginFailureStatusCode = nil
     loginFailureJSON = #"{"detail":"用户名或密码错误"}"#
@@ -671,18 +680,21 @@ actor SessionRefreshURLProtocolStub {
       missingSeasonQueryBodies.append(body)
     }
     let isLogin = url.path == "/api/v1/login/access-token"
+    var loginResponse: (Int, Data, [String: String])?
     if isLogin, let body = request.readBodyForTesting() {
       var form = URLComponents()
       form.percentEncodedQuery = String(decoding: body, as: UTF8.self)
       lastLoginName = form.queryItems?.first { $0.name == "username" }?.value
+      if let lastLoginName, let data = loginResponses[lastLoginName] { loginResponse = (200, data, [:]) }
     }
     if isLogin, holdLoginResponses {
       await withCheckedContinuation { continuation in
         loginWaiters.append(continuation)
       }
     }
-    if let (code, body, headers) = responses[url.path] {
-      if heldPath == url.path, heldMethod == nil || heldMethod == request.httpMethod {
+    if let (code, body, headers) = loginResponse ?? responses[url.path] {
+      if heldPath == url.path, heldMethod == nil || heldMethod == request.httpMethod,
+        heldAuthorization == nil || heldAuthorization == request.value(forHTTPHeaderField: "Authorization") {
         heldPath = nil
         await withCheckedContinuation { release = $0 }
       }

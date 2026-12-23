@@ -180,7 +180,15 @@ enum PlaybackError: LocalizedError, Equatable {
 
 /// 解析完成、可以交给播放器的结果。
 struct PreparedPlayback {
-  let connection: any MediaServerConnection
+  private(set) var connection: any MediaServerConnection
+
+  /// 仅交给播放器的这一份保留当前条目的读取和写回能力。目录、预热和待确认的条目仍须使用有效连接。
+  func forPlayback() -> Self {
+    guard let emby = connection as? EmbyServerConnection, emby.delegatedAuthorization != nil else { return self }
+    var copy = self
+    copy.connection = emby.forPlayback()
+    return copy
+  }
   let stream: PreparedStream
   let transition: PlaybackTransition
   /// 在所选版本中的段序号，从 0 开始。单文件、尚未加载列表和按独立条目取流的首段均为 0。
@@ -408,6 +416,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     let prewarmStore = PlaybackPrewarmStore(
       scope: pool.scope, serverPool: pool, timing: prewarmTiming, now: now)
     prewarm = prewarmStore
+    pool.activeConnection = { [weak self] in self?.session?.playback.connection }
+    pool.reporter = reporter
+    pool.onAccessChange = { [weak self] in
+      self?.prewarm.invalidate()
+      self?.episodeResolver.invalidateEpisodeIndexes()
+    }
     prewarmCancellables = [
       watchStateUpdates.sink { [weak prewarmStore] _ in prewarmStore?.invalidate() },
       episodeResolver.episodeIndexRefreshes.sink { [weak prewarmStore] _ in prewarmStore?.invalidate() },
@@ -471,6 +485,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     var isWaitingForPrewarmForTesting: Bool { prewarm.resolvingWaitersForTesting > 0 }
   #endif
 
+  var canOpenMediaLibrary: Bool { apiService?.playbackAvailability.canReadMediaRows == true }
+
   private var allowsPlayback: Bool {
     apiService?.playbackAvailability.isEnabled(userEnabled: isEnabledInSettings()) == true
   }
@@ -510,8 +526,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   /// 播放用的服务器目录（首页、详情页判断应用内播放入口用）：列表从哪来由连接池统一决定，
   /// 页面不自己读 MoviePilot 的服务器配置。
-  func playbackServerCatalog(forceRefresh: Bool = false) async throws -> PlaybackServerCatalog {
-    try await serverPool.catalog(forceRefresh: forceRefresh)
+  func playbackServerCatalog(
+    forceRefresh: Bool = false, waitForConnections: Bool = true
+  ) async throws -> PlaybackServerCatalog {
+    try await serverPool.catalog(forceRefresh: forceRefresh, waitForConnections: waitForConnections)
   }
 
   func isCurrentDestination(_ destination: PlaybackServer.Destination) -> Bool {
@@ -692,7 +710,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 从后台回到前台：期间可能在媒体服务器 App 里看过（本应用收不到），作废集索引、通知每个详情页重读每集的已播放进度
   /// 和「继续播放」。只是短暂不活跃（没进后台）时不读；正在应用内播放时等播完一起通知（见 `endSession`）。
   func refreshWatchStateAfterReturningToForeground() {
-    if isInBackground { scope.returnedToForegroundAt = .now }
+    if isInBackground { serverPool.returnedToForeground() }
     isInBackground = false
     if returnsFromBackground { invalidateItemDetails() }
     guard returnsFromBackground, session == nil else { return }
@@ -852,7 +870,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   /// 试看的这一集整理好了：叫媒体服务器马上入库，不等它自己发现新文件（规则见 `EpisodeResolver.requestLibraryScan`）。
   func requestLibraryScan(context: EpisodePlaybackContext, scope: LibraryScanRequest) async {
-    guard self.scope.canContinue, allowsPlayback, apiService?.canRequestSuperUserEndpoints == true else { return }
+    guard self.scope.canContinue, allowsPlayback else { return }
     await episodeResolver.requestLibraryScan(context: context, scope: scope)
   }
 
@@ -1172,6 +1190,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     _ prepared: PreparedPlayback, target: PlaybackTarget, requested: ContinuousClock.Instant,
     prewarm: PlaybackPrewarmState?, progressExplained: Bool = false
   ) {
+    do { try prepared.connection.validateForReading() }
+    catch {
+      failPreparation(error, for: target)
+      return
+    }
     let session = PlaybackSession(
       prepared: prepared, startPosition: prepared.resumePosition ?? 0, reporter: reporter,
       trackStore: apiService.map { TrackMemoryStore(accountData: $0.accountData) } ?? .disabled,
@@ -1247,10 +1270,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       let outcome: Result<PreparedPlayback, Error>
       do {
         guard let coordinator = self else { throw CancellationError() }
-        outcome = .success(try await coordinator.withPlaybackAccess {
+        let next = try await coordinator.withPlaybackAccess {
           try await request.prepare(
             from: origin, read: read, resolver: coordinator.episodeResolver)
-        })
+        }
+        try next.connection.validateForReading()
+        outcome = .success(next)
       } catch {
         outcome = .failure(error)
       }

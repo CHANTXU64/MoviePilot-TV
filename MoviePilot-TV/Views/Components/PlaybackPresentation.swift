@@ -198,6 +198,7 @@ struct PlaybackPresentationModifier: ViewModifier {
           Button("取消", role: .cancel) {}
         case .failure(let failure):
           Button {
+            guard coordinator.canOpenMediaLibrary else { return }
             openURL(failure.url) { accepted in
               if !accepted {
                 notificationManager.show(message: MediaLibraryAppLink.openFailureMessage, type: .error)

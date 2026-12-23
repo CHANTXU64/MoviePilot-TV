@@ -759,7 +759,7 @@ class SubscribeSheetViewModel: ObservableObject {
     isHeldByEpisodeTrial = false
   }
 
-  /// 当前账号能否取消试看订阅（管理员）。只在新增订阅时提供：取消后接着准备的是这次新增；
+  /// 当前账号能否取消自己发起的试看订阅。只在新增订阅时提供：取消后接着准备的是这次新增；
   /// 编辑的就是那条试看订阅时，取消后没有可编辑的了，只提示等试看结束。
   var canCancelEpisodeTrial: Bool {
     isNewSubscription && heldTrialSubscriptionID != nil && episodeTrials.canCancelTrial

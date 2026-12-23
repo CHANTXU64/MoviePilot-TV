@@ -577,6 +577,9 @@ private struct EpisodeBrowser: View {
     ) {
       await loadEpisodesIfNeeded(season: requestedSeason, session: session)
     }
+    .task(id: allowsRequests && playback != nil && apiService.backendVersion.confirmed != nil) {
+      if allowsRequests, playback != nil { await trial.prepareAvailability(retry: true) }
+    }
     .task(id: availabilityRequest) {
       await loadAvailability(availabilityRequest)
     }
@@ -994,9 +997,7 @@ private struct EpisodeBrowser: View {
     if state?.isOffered == false { return nil }
     var snapshot = EpisodeTrialSnapshot()
     // 账号和版本的限制先说：换哪一集都一样，用户要知道缺的是什么。
-    let accountReason = EpisodeTrialAvailability.unavailableReason(
-      canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
-      backendVersion: apiService.backendVersion)
+    let accountReason = trial.unavailableReason
     var block: EpisodeTrialBlock? = .unsupported(accountReason ?? EpisodeTrialAvailability.missingIdentityMessage)
     if let key = trialKey(for: episode) {
       let seasonKey = EpisodeTrialRequest.seasonKey(

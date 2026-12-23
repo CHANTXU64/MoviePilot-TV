@@ -269,7 +269,7 @@ class HomeViewModel: ObservableObject {
     let catalog: PlaybackServerCatalog?
     var failureReason: String?
     do {
-      catalog = try await apiService.sessionScope.playbackCoordinator.playbackServerCatalog(forceRefresh: true)
+      catalog = try await apiService.sessionScope.playbackCoordinator.playbackServerCatalog(forceRefresh: true, waitForConnections: false)
     } catch is CancellationError {
       return
     } catch {
@@ -308,22 +308,24 @@ class HomeViewModel: ObservableObject {
     }
   }
 
-  /// 同名服务器换了配置或用户时，不能把旧条目 ID、详情链接或上次的失败原因套到新服务器上。
+  /// 连接变化时重查详情链接。只有条目归属变了，才丢弃该服务器的卡片和读取结果。
   private func updateCatalog(_ catalog: PlaybackServerCatalog) {
     guard mediaCatalog != catalog else { return }
-    let retired = Set((mediaCatalog?.servers ?? []).compactMap { old in
-      catalog.server(named: old.name) == old ? nil : old.name
-    })
+    var changed = Set<String>()
+    for old in mediaCatalog?.servers ?? [] {
+      let current = catalog.server(named: old.name)
+      guard current != old else { continue }
+      changed.insert(old.name)
+      guard current?.destination != old.destination else { continue }
+      latestMediaByServer[old.name] = nil
+      continueWatchingByServer[old.name] = nil
+      latestFailures[old.name] = nil
+      continueWatchingFailures[old.name] = nil
+    }
     mediaCatalog = catalog
-    if !retired.isEmpty {
+    if !changed.isEmpty {
       libraryLinksTask?.cancel()
-      libraryLinks = libraryLinks.filter { key, _ in !retired.contains { key.hasPrefix("\($0)|") } }
-      for name in retired {
-        latestMediaByServer[name] = nil
-        continueWatchingByServer[name] = nil
-        latestFailures[name] = nil
-        continueWatchingFailures[name] = nil
-      }
+      libraryLinks = libraryLinks.filter { key, _ in !changed.contains { key.hasPrefix("\($0)|") } }
       applyLatestMediaSelection()
       applyContinueWatchingSelection()
     }
@@ -934,7 +936,7 @@ class HomeViewModel: ObservableObject {
   func libraryJumpSnapshot(
     for item: MediaServerPlayItem, server: String, confirmedByNavigation: Bool
   ) -> LibraryJumpSnapshot? {
-    guard apiService.canRequestSuperUserEndpoints,
+    guard canReadMediaRows,
       let itemID = item.playbackItemID ?? trimmedNonEmpty([item.item_id?.value, item.raw_id?.value])
     else { return nil }
     var appLink: URL?
@@ -1113,7 +1115,7 @@ class HomeViewModel: ObservableObject {
   }
 
   func canOpenMediaLibrary(_ item: MediaServerPlayItem) -> Bool {
-    apiService.canRequestSuperUserEndpoints && Self.supportsMediaLibraryDeepLink(serverType: item.serverType)
+    canReadMediaRows && Self.supportsMediaLibraryDeepLink(serverType: item.serverType)
   }
 
   func openMediaItem(
@@ -1121,7 +1123,7 @@ class HomeViewModel: ObservableObject {
     using openURL: OpenURLAction,
     onFailure: @escaping (String) -> Void
   ) {
-    guard apiService.canRequestSuperUserEndpoints else { return }
+    guard canReadMediaRows else { return }
     let outcome = MediaLibraryAppLink.resolve(
       serverType: item.serverType, link: item.link, itemID: item.item_id?.value,
       serverID: item.server_id?.value, rawID: item.raw_id?.value)

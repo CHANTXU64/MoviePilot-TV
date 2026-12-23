@@ -165,7 +165,10 @@ struct HomeView: View {
 
   /// 手动重试：两行一起重读（与进入页面相同）。
   private func retry() {
-    Task { await viewModel.refreshData() }
+    Task {
+      if !PlaybackPreferences.moviePilotOnly { await apiService.adminSessionProxy?.prepare(retry: true) }
+      await viewModel.refreshData()
+    }
   }
 
   private func updateStackForeground() {

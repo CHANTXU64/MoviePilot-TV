@@ -175,7 +175,7 @@ final class PlaybackSession: Identifiable {
     #if TESTING
       startupPrewarmForTesting = startup.prewarm
     #endif
-    self.prepared = prepared
+    self.prepared = prepared.forPlayback()
     mainProgress = .firstLoad(prepared, at: startPosition)
     self.reporter = reporter
     settingsObservation = scope.apiService?.accountData.changes(for: [.trackSettings])
@@ -500,7 +500,7 @@ final class PlaybackSession: Identifiable {
     player?.handOverForItemReplacement()
     loggedEngineMessages = 0
     self.startup = startup
-    prepared = next
+    prepared = next.forPlayback()
     routeIndex = 0
     mainProgress = progress
     if restart?.sameSource == true, case .afterSeek = viewingState {

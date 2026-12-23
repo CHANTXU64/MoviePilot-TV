@@ -43,6 +43,7 @@ class ContentViewModel: ObservableObject {
   @Published var backendVersionWarning: BackendVersionWarning?
   @Published private(set) var pendingBackendVersionWarning: BackendVersionWarningPresentation?
   @Published var accountPermissionWarning: AccountPermissionWarning?
+  @Published var trialTrackingStopped = false
   @Published private(set) var currentUser: Token?
   @Published private(set) var sessionInstanceID: UUID
   @Published private(set) var topShelfRoute: PendingTopShelfRoute?
@@ -107,6 +108,10 @@ class ContentViewModel: ObservableObject {
       .sink { [weak self] in self?.objectWillChange.send() }
       .store(in: &cancellables)
 
+    sessionManager.notifications(.episodeTrialTrackingStopped)
+      .sink { [weak self] _ in self?.trialTrackingStopped = true }
+      .store(in: &cancellables)
+
     sessionManager.$current
       .map { $0.accountData.changes(for: [.focusEmphasis]) }
       .switchToLatest()
@@ -136,6 +141,7 @@ class ContentViewModel: ObservableObject {
         // 已完成的交接随旧导航栈一起结束：先清理再判有效性，
         // 否则换账号会为一个早已结束的入口报过期、触发货架重建和提示。
         if sessionChanged {
+          self.trialTrackingStopped = false
           // 同服换票也可能更换客户端，服务器版本提示沿用到本轮设置返回。
           if (self.backendVersionWarningBaseURL ?? self.pendingBackendVersionWarning?.baseURL) != session.baseURL {
             self.resetBackendVersionCheck()

@@ -262,6 +262,20 @@ final class SessionStore {
     return session
   }
 
+  /// 后台只读。不可用的记录由本人登录或移除时处理，不能在别人的会话中清除。
+  func readAccount(_ account: StoredAccount) -> InitialSession? {
+    guard account.reason == nil, index.account(account.id) == account,
+      let marker = marker(for: account.id), marker.storage != .tombstone,
+      marker.storage != .userDefaults || consent(for: account.profileKey).permits(account.loginID)
+    else { return nil }
+    let result = restoreInitialSession(
+      from: marker, fallbackBaseURL: account.baseURL, loginDraft: nil, account: account, switching: true)
+    guard result.state.token?.nilIfBlank != nil, result.state.ownership.lastConfirmed == account.lastOwner else {
+      return nil
+    }
+    return result
+  }
+
   func restoreAccount(_ id: UUID, switching: Bool = false) -> InitialSession? {
     guard let account = index.account(id), account.reason == nil else { return nil }
     let stored = marker(for: id)
