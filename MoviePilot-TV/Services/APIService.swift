@@ -692,6 +692,12 @@ class APIService: ObservableObject {
   /// 归属和版本各自补核。仍有缺项时按退避规则重试，具体写入是否需要版本由操作决定。
   var needsVerification: Bool { session.ownership.pending || backendVersion.confirmed == nil }
 
+  /// 自动重试次数用完后，网络故障仍然可能阻止账号或版本核实。
+  var verificationInterrupted: Bool {
+    authRecovery.lastFailureWasTemporary || (backendVersion.confirmed == nil && versionFailure != nil)
+      || (session.ownership.pending && evidence?.owner == .unavailable)
+  }
+
   func applyCheck(_ check: AccountCheck?) {
     guard let check else { return }
     evidence = check

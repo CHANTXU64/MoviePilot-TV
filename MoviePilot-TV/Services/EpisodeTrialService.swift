@@ -143,8 +143,8 @@ final class EpisodeTrialService: ObservableObject {
   }
 
   private func stopTrackingIfUnavailable(_ proxy: AdminSessionProxy) {
-    guard !observations.isEmpty, !proxy.isReady else { return }
-    stopTracking(observations.filter { !$0.value.isOwnTrial || !proxy.isRecovering })
+    guard !observations.isEmpty, !proxy.canKeepTrackingDownloads else { return }
+    stopTracking(observations)
   }
 
   /// 只结束本机对下载的观察。本人订阅仍按原流程收尾，不操作下载器里的任务。
@@ -465,7 +465,7 @@ final class EpisodeTrialService: ObservableObject {
     var wakeUps = started.makeAsyncIterator()
     while !Task.isCancelled, !isTornDown {
       let before = progress[key]
-      let wasTracked = isOwnTrial(key)
+      let wasTracked = isTracked(key)
       let current = await update(request, kind: .poll)
       // 刷新途中页面离开了，这次变成可以播放已经没人看到，照样通知。从没试看过、本来就在库里的不算。
       if Task.isCancelled, wasTracked, visiblePages[key]?.count == 1 {
@@ -673,13 +673,8 @@ final class EpisodeTrialService: ObservableObject {
       || credentials.contains { $0.target.episodeKey == key && $0.subscriptionID != nil }
   }
 
-  private func isOwnTrial(_ key: String) -> Bool {
-    if let observation = observations[key] { return observation.isOwnTrial }
-    return isTracked(key)
-  }
-
   private func backgroundDelay(for key: String) -> Duration? {
-    isOwnTrial(key) ? pollDelay(for: key, isVisible: false) : nil
+    isTracked(key) ? pollDelay(for: key, isVisible: false) : nil
   }
 
   /// 下一次刷新前等多久；nil 表示没有要跟的事。

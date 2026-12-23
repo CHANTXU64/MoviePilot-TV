@@ -385,6 +385,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
         progress.completed ? 0 : EmbyTicks.from(seconds: progress.positionSeconds))
       if progress.completed { userData["Played"] = .bool(true) }
       userData["LastPlayedDate"] = .string(ISO8601DateFormatter().string(from: progress.playedAt))
+      try validateForReading()
       try await client.updateUserData(userID: userID, itemID: progress.itemID, userData: userData)
     }
   }

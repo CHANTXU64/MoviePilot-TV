@@ -308,6 +308,44 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testMoviePilotOutageKeepsDownloadPastLastAutomaticLoginAttempt() async throws {
+    backend.addDownload(hash: "shared", progress: 27)
+    try await withFamily { manager, service, request in
+      let root = ContentViewModel(manager: manager)
+      let initial = await service.start(request)
+      XCTAssertEqual(initial, .downloading(progress: 27))
+      await service.waitForNudgesForTesting()
+      let proxy = try XCTUnwrap(manager.current.adminSessionProxy)
+      let clock = ClockBox()
+      proxy.setVerificationTimingForTesting(delays: [0], now: { clock.now })
+      let reads = backend.requestLog.filter { $0 == "GET user/current" }.count
+      backend.setOffline(true)
+      proxy.resume()
+      await proxy.prepare()
+      try await waitUntil {
+        self.backend.requestLog.filter { $0 == "GET user/current" }.count >= reads + 5
+          && !proxy.verificationPendingForTesting
+      }
+      XCTAssertEqual(proxy.status, .unavailable)
+      let offlineRequests = backend.requestLog
+      for _ in 0..<2 { _ = await service.refresh(request) }
+      XCTAssertEqual(backend.requestLog, offlineRequests)
+      XCTAssertTrue(service.followedDownloads.contains(request.key))
+      XCTAssertFalse(root.trialTrackingStopped)
+
+      backend.clearDownloadHistory()
+      backend.setProgress("shared", 68)
+      backend.setOffline(false)
+      clock.advance(by: 120)
+      await manager.current.verifyAccount(.foreground)
+      await proxy.prepare()
+      let resumed = await service.refresh(request)
+      XCTAssertEqual(resumed, .downloading(progress: 68))
+      XCTAssertTrue(backend.mutations.isEmpty)
+      XCTAssertFalse(root.trialTrackingStopped)
+    }
+  }
+
   func testAdminRemovalEndsLocalTrackingOnceAndDoesNotTouchDownload() async throws {
     backend.addDownload(hash: "shared", progress: 27)
     try await withFamily { manager, service, request in
@@ -4079,6 +4117,43 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testViewingAnotherDownloadKeepsReadyNoticeForAdminAndMember() async throws {
+    for member in [false, true] {
+      backend.reset()
+      backend.addDownload(hash: "shared", progress: 27)
+      try await withFamily { manager, original, request in
+        original.tearDown()
+        if !member {
+          let admin = try XCTUnwrap(manager.store.index.accounts.first(where: \.isAdministrator))
+          XCTAssertTrue(manager.activateAccount(admin.id))
+          await manager.current.verifyAccount(.startup)
+        }
+        let api = manager.current
+        XCTAssertEqual(api.canRequestSuperUserEndpoints, !member)
+        let notices = ReadyNoticeRecorder(api: api)
+        let library = LibraryBox()
+        let scans = LibraryScanRecorder()
+        let sleeper = ScriptedSleeper(polls: [
+          .suspend, .run { FakeMoviePilot.shared.finishDownload("shared") },
+          .run { FakeMoviePilot.shared.organize("shared", succeeded: true) },
+          .run { library.value = .playable(server: "测试媒体库") },
+        ])
+        let service = EpisodeTrialService(api: api, sleep: sleeper.sleep, libraryScan: scans.record) { _, _ in library.value }
+        defer { service.tearDown() }
+        let page = try await openPage(service, request)
+        XCTAssertEqual(service.progress[request.key], .downloading(progress: 27))
+        page.cancel()
+        await page.value
+        try await waitUntil { notices.messages.count == 1 }
+        await service.waitForNudgesForTesting()
+        XCTAssertEqual(service.progress[request.key], .ready(server: "测试媒体库"))
+        XCTAssertTrue(backend.scheduledJobs.isEmpty)
+        XCTAssertTrue(scans.scopes.isEmpty)
+        XCTAssertTrue(backend.mutations.isEmpty)
+      }
+    }
+  }
+
   func testLeavingThePageHandsOverAndAnnouncesWhenReady() async throws {
     let library = LibraryBox()
     // 第 1 次等待属于页面；页面离开后第 2 次属于后台跟踪，这时这一集已经入库。
@@ -4460,6 +4535,8 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   static let subscribedAt = "2026-11-21 12:00:00"
 
   private let lock = NSLock()
+  private var offline = false
+  func setOffline(_ value: Bool) { lock.withLock { offline = value } }
   private var rows: [Int: [String: Any]] = [:]
   private var nextID = 81
   private var batchState: String?
@@ -4587,6 +4664,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
 
   func reset() {
     lock.withLock {
+      offline = false
       rows = [:]
       nextID = 81
       batchState = nil
@@ -4872,6 +4950,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       let query = Dictionary(items.map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { first, _ in first })
       totalRequests += 1
       allRequests.append("\(method) \(path)")
+      if offline { throw URLError(.cannotConnectToHost) }
       authorizations["\(method) \(path)", default: []].append(request.value(forHTTPHeaderField: "Authorization") ?? "")
       if method != "GET" { requests.append("\(method) \(path)") }
       let redirects = redirectedWrite == "\(method) \(path)"

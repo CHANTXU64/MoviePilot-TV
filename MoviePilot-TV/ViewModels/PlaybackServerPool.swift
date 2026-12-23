@@ -437,6 +437,34 @@ final class PlaybackServerPool {
       || reporter?.hasReports(for: server.destination) == true)
   }
 
+  /// 建连和已连接后的读取共用故障分类。临时故障稍后重探，明确的配置问题等回前台或配置变化。
+  private func nextConnectionCheck(
+    for name: String, after failure: Error?, staleConfiguration: APIError? = nil
+  ) -> Date {
+    let checkedAt = now()
+    // 使用旧配置重探 Emby 时仍遵守 MP 返回的 Retry-After。
+    let retry = max(checkedAt.addingTimeInterval(30), staleConfiguration?.retryAfter ?? .distantPast)
+    let regular = staleConfiguration == nil ? checkedAt.addingTimeInterval(Self.connectionTTL) : retry
+    guard let failure else { return regular }
+    switch failure {
+    case let error as APIError where error.isTemporary:
+      return max(retry, error.retryAfter ?? .distantPast)
+    case PlaybackError.unreachable(_, false):
+      return retry
+    case PlaybackError.unreachable(_, true):
+      break
+    case let error as MediaServerError:
+      switch error.reason {
+      case .unreachable, .serverError, .status(408), .status(429): return retry
+      case .unauthorized, .forbidden, .certificate, .transportSecurity, .invalidURL, .untrustedRedirect: break
+      default: return regular
+      }
+    default: return regular
+    }
+    scope.apiService?.adminSessionProxy?.rejectConfiguration(named: name)
+    return regular
+  }
+
   private func verifyConnection(
     _ server: PlaybackServer, proxy: AdminSessionProxy, forceRefresh: Bool
   ) -> SharedAttempt<Void>? {
@@ -455,18 +483,19 @@ final class PlaybackServerPool {
         _ = try self.target(for: server)
       }
       let connection: EmbyServerConnection?
-      var temporaryFailure: APIError?
+      var staleConfiguration: APIError?
+      var failure: Error?
       var lostUser = false
       do {
         connection = try await proxy.connect(
           server: server, scope: scope, previous: target.account ?? target.retiredAccount,
           previousServerID: target.serverID, session: mediaServerSession, forceRefresh: forceRefresh,
-          onStaleConfiguration: { temporaryFailure = $0 }, validate: validate)
+          onStaleConfiguration: { staleConfiguration = $0 }, validate: validate)
       } catch PlaybackError.noServerUser {
         lostUser = target.account != nil
         connection = nil
       } catch {
-        if let failure = error as? APIError, failure.isTemporary { temporaryFailure = failure }
+        failure = error
         connection = nil
       }
       try validate()
@@ -479,12 +508,7 @@ final class PlaybackServerPool {
       } ?? false
       let destination = moved || rebound || lostUser ? PlaybackServer.Destination() : server.destination
       changeAccess(for: server, to: connection, destination: destination, binding: binding)
-      // MP 临时不可用时跳过几轮首页轮询再试，同时遵守服务器要求的等待时间。
-      if let temporaryFailure {
-        targets[name]?.nextCheckAt = max(now().addingTimeInterval(30), temporaryFailure.retryAfter ?? .distantPast)
-      } else {
-        targets[name]?.nextCheckAt = now().addingTimeInterval(Self.connectionTTL)
-      }
+      targets[name]?.nextCheckAt = nextConnectionCheck(for: name, after: failure, staleConfiguration: staleConfiguration)
     }
     checkingConnections[name] = attempt
     return attempt
@@ -775,7 +799,7 @@ final class PlaybackServerPool {
         return try await execute(on: original, body)
       } catch let error as MediaServerError where error.reason.isServerWide || error.reason == .forbidden {
         guard isCurrent(server) else { throw CatalogChange.superseded }
-        scope.apiService?.adminSessionProxy?.failedConnection(named: server.name)
+        targets[server.name]?.nextCheckAt = nextConnectionCheck(for: server.name, after: error)
         changeAccess(for: server, to: nil, binding: original.account?.binding)
         throw CatalogChange.superseded
       }

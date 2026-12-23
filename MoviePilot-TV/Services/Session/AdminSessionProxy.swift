@@ -177,14 +177,15 @@ final class AdminSessionProxy {
 
   var isReady: Bool { availability == .ready }
 
-  /// 只等现有的登录核实和自动重试，不为下载跟踪另起登录循环。
-  var isRecovering: Bool {
+  /// 断线时保留跟踪，等正常登录核实。管理员已被移除或要求重新登录时直接结束。
+  var canKeepTrackingDownloads: Bool {
     switch availability {
-    case .absent, .signInRequired, .ready: return false
-    case .checking: return true
+    case .absent, .signInRequired: return false
+    case .checking, .ready: return true
     case .unavailable:
-      return checking != nil || login?.client.authRecovery.hasPendingVerification == true
-        || member?.authRecovery.hasPendingVerification == true
+      return checking != nil || [member, login?.client].compactMap { $0 }.contains {
+        $0.authRecovery.hasPendingVerification || $0.verificationInterrupted
+      }
     }
   }
 
@@ -243,22 +244,14 @@ final class AdminSessionProxy {
       let connector = EmbyConnector(scope: scope, previous: previous, previousServerID: previousServerID,
         authorization: DelegatedPlaybackAuthorization(destination: server.destination, revision: revisions[name]),
         verifiedBinding: binding)
-      do {
-        let connection = try await connector.connect(
-          server: MediaServerConf(name: name, type: server.type, enabled: FlexibleBool(true)), config: config,
-          candidateBaseURLs: config.candidateBaseURLs, preferredUserName: nil, session: session, validate: validate)
-        return connection as? EmbyServerConnection
-      } catch PlaybackError.noServerUser {
-        throw PlaybackError.noServerUser(server: name)
-      } catch {
-        try validate()
-        if !(error is CancellationError) { failedConfigurations[name] = config }
-        throw error
-      }
+      let connection = try await connector.connect(
+        server: MediaServerConf(name: name, type: server.type, enabled: FlexibleBool(true)), config: config,
+        candidateBaseURLs: config.candidateBaseURLs, preferredUserName: nil, session: session, validate: validate)
+      return connection as? EmbyServerConnection
     }
   }
 
-  func failedConnection(named name: String) { failedConfigurations[name] = configurations[name] }
+  func rejectConfiguration(named name: String) { failedConfigurations[name] = configurations[name] }
 
   func transferRecords(
     query: String, tmdbID: Int, previous: TransferRecordQuery?, pageSize: Int, pageLimit: Int
@@ -285,6 +278,11 @@ final class AdminSessionProxy {
 
   #if TESTING
     var createdSessionScope: Bool { login?.client.hasSessionScopeForTesting == true }
+    var verificationPendingForTesting: Bool { login?.client.authRecovery.hasPendingVerification == true }
+    func setVerificationTimingForTesting(delays: [TimeInterval], now: @escaping () -> Date) {
+      login?.client.authRecovery.delaysForTesting = delays
+      login?.client.authRecovery.nowForTesting = now
+    }
   #endif
 }
 
