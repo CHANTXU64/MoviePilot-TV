@@ -106,6 +106,10 @@ private struct BadgeOverlay: View, Equatable {
   let source: MediaSource?
   /// 左下角最前面的图标（如按下会跳到媒体服务器 App 的跳转图标）。
   var bottomLeftIcon: String? = nil
+  /// 左下角的图标和主要状态用提醒色。
+  var emphasizesStatus = false
+
+  private var statusColor: Color { emphasizesStatus ? .orange : .white }
 
   private var hasRating: Bool {
     guard let ratingText, !ratingText.isEmpty, let score = Double(ratingText) else { return false }
@@ -228,7 +232,7 @@ private struct BadgeOverlay: View, Equatable {
       if let status = bottomLeftText, !status.isEmpty {
         Text(status)
           .font(.caption2.bold())
-          .foregroundStyle(.white)
+          .foregroundStyle(statusColor)
           .lineLimit(1)
           .tag("statusText")
       }
@@ -244,7 +248,7 @@ private struct BadgeOverlay: View, Equatable {
       if let bottomLeftIcon {
         Image(systemName: bottomLeftIcon)
           .font(.caption.bold())
-          .foregroundStyle(.white)
+          .foregroundStyle(statusColor)
           .tag("bottomLeftIcon")
       }
 
@@ -265,6 +269,7 @@ private struct BadgeOverlay: View, Equatable {
       && lhs.bottomLeftText == rhs.bottomLeftText
       && lhs.bottomLeftSecondaryText == rhs.bottomLeftSecondaryText
       && lhs.source == rhs.source && lhs.bottomLeftIcon == rhs.bottomLeftIcon
+      && lhs.emphasizesStatus == rhs.emphasizesStatus
   }
 }
 
@@ -295,8 +300,10 @@ struct MediaCard: View {
   let bottomLeftText: String?  // 左下角：主要状态 (例如 "已订阅")
   let bottomLeftSecondaryText: String?  // 左下角：次要状态 (例如 "更新至 10 集")
   let source: MediaSource?  // 右下角：数据源图标
-  /// 左下角最前面的图标：按下会离开本 App（跳到媒体服务器 App）时显示跳转图标。
+  /// 左下角最前面的图标：按下会离开本 App（跳到媒体服务器 App）时显示跳转图标，订阅卡显示状态图标。
   var bottomLeftIcon: String? = nil
+  /// 左下角的状态需要留意（如「没有合适资源」），用橙色。
+  var emphasizesStatus = false
 
   var showBadges: Bool = true
   var loadsImage: Bool = true
@@ -330,6 +337,7 @@ struct MediaCard: View {
     bottomLeftSecondaryText: String? = nil,
     source: MediaSource? = nil,
     bottomLeftIcon: String? = nil,
+    emphasizesStatus: Bool = false,
     showBadges: Bool = true,
     loadsImage: Bool = true,
     width: CGFloat = defaultPosterSize.width,
@@ -349,6 +357,7 @@ struct MediaCard: View {
     self.bottomLeftSecondaryText = bottomLeftSecondaryText
     self.source = source
     self.bottomLeftIcon = bottomLeftIcon
+    self.emphasizesStatus = emphasizesStatus
     self.showBadges = showBadges
     self.loadsImage = loadsImage
     self.width = width
@@ -373,6 +382,7 @@ struct MediaCard: View {
       .focusEffectDisabled()
       .focused($isFocused)
       .accessibilityLabel(title)
+      .accessibilityValue(bottomLeftText ?? "")
 
       // 标题和副标题 - 在按钮外部，清晰分离
       textInfoView
@@ -451,7 +461,8 @@ struct MediaCard: View {
           bottomLeftText: bottomLeftText,
           bottomLeftSecondaryText: bottomLeftSecondaryText,
           source: source,
-          bottomLeftIcon: bottomLeftIcon
+          bottomLeftIcon: bottomLeftIcon,
+          emphasizesStatus: emphasizesStatus
         )
         .equatable()
       }

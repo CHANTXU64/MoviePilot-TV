@@ -1,7 +1,7 @@
 import Combine
 import Foundation
 
-/// 「订阅」页：读订阅列表、按电影/电视剧分两行，以及订阅卡片长按菜单里的操作。
+/// 「订阅」页：读订阅列表，配上下载进度和更新日期算出每条订阅现在怎么样，以及订阅卡片和状态面板里的操作。
 @MainActor
 class SubscriptionsViewModel: ObservableObject {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
@@ -11,6 +11,21 @@ class SubscriptionsViewModel: ObservableObject {
   @Published var movieSubscriptions: [Subscribe] = []
   /// 电视剧订阅列表
   @Published var tvSubscriptions: [Subscribe] = []
+
+  /// 网格显示的卡片：电影和电视剧混排，新订阅的在前，只含当前筛选的。
+  @Published private(set) var cards: [SubscriptionCardItem] = []
+  @Published private(set) var summary = SubscriptionSummary.empty
+  /// 只看摘要里的哪一格；空表示全部。
+  @Published private(set) var group: SubscriptionStatus.Group?
+  @Published private(set) var typeFilter = SubscriptionTypeFilter.all
+  /// 换筛选时换新的，刷新时不变。
+  @Published private(set) var listIdentity = GridListIdentity.make()
+  /// 不受筛选影响的全部卡片，状态面板从这里取最新的。
+  @Published private var allCards: [SubscriptionCardItem] = []
+  /// 空表示没有权限读或还没读到，不能当成「没有任务」。
+  private var downloads: [SubscriptionDownloadTask]?
+  private var airings: SubscriptionAirings
+  private var trialHolds: Set<EpisodeTrialHold> = []
   /// 订阅加载失败标记（成功空视为有效结果；失败保留旧数组并置位）
   @Published private(set) var subscriptionsLoadError: String?
   var subscriptionsLoadFailed: Bool { subscriptionsLoadError != nil }
@@ -28,10 +43,13 @@ class SubscriptionsViewModel: ObservableObject {
   let apiService: APIService
   private(set) var subscriptionOrigin: SubscriptionWriteTarget.Origin
   private var cancellables = Set<AnyCancellable>()
+  private let now: () -> Date
 
-  init(apiService: APIService) {
+  init(apiService: APIService, now: @escaping () -> Date = Date.init) {
     self.apiService = apiService
+    self.now = now
     subscriptionOrigin = apiService.subscriptionOrigin
+    airings = Self.supportsCalendar(apiService) ? .loading : .unavailable
 
     // 在其他页面订阅、编辑或取消订阅后立即刷新
     NotificationCenter.default.publisher(for: .subscriptionDidUpdate)
@@ -54,12 +72,150 @@ class SubscriptionsViewModel: ObservableObject {
     isLoading = false
   }
 
+  // MARK: - 卡片状态
+
+  private static func supportsCalendar(_ apiService: APIService) -> Bool {
+    BackendVersionGate.isAvailableForReading(
+      since: APIService.subscriptionCalendarMinimumVersion, version: apiService.backendVersion)
+  }
+
+  /// 更新日期要重读的时机：订阅有增减、换了季或剧集组，或者过了一天。空表示不用读。
+  var calendarKey: String? {
+    let subscriptions = movieSubscriptions + tvSubscriptions
+    guard !subscriptions.isEmpty, Self.supportsCalendar(apiService) else { return nil }
+    let entries = subscriptions.map {
+      "\($0.id ?? 0):\($0.apiMediaId ?? ""):\($0.season ?? 0):\($0.episode_group ?? "")"
+    }
+    return ([SubscriptionCalendarClock.key(for: now())] + entries).joined(separator: "|")
+  }
+
+  /// 往前看一个月、往后看两个月，合起来不超过接口的 93 天。
+  private static let calendarDaysBefore = 30
+  private static let calendarDaysAfter = 63
+
+  /// 读各订阅的更新日期。第一次可能要等一两分钟，和列表分开读；没读到时卡片照常显示。
+  func loadCalendar() async {
+    guard let key = calendarKey else {
+      if !Self.supportsCalendar(apiService) { setAirings(.unavailable) }
+      return
+    }
+    let session = apiService.sessionSnapshot()
+    let ids = (movieSubscriptions + tvSubscriptions).compactMap(\.id)
+    let today = SubscriptionCalendarClock.key(for: now())
+    guard let start = SubscriptionCalendarClock.key(byAdding: -Self.calendarDaysBefore, to: today),
+      let end = SubscriptionCalendarClock.key(byAdding: Self.calendarDaysAfter, to: today)
+    else { return }
+    if case .loaded = airings {} else { setAirings(.loading) }
+    do {
+      let events = try await apiService.fetchSubscriptionCalendar(start: start, end: end, cacheKey: key)
+      guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
+      setAirings(SubscriptionAirings(events: events, for: ids))
+    } catch {
+      guard !(error is CancellationError), !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
+      Logger.warning("读取订阅的更新日期失败: \(error)")
+      // 已有的日期还能用，只有从没读到过才算失败。
+      if case .loaded = airings { return }
+      setAirings(.failed)
+    }
+  }
+
+  private func setAirings(_ value: SubscriptionAirings) {
+    guard airings != value else { return }
+    airings = value
+    rebuildCards()
+  }
+
+  /// 读下载进度。没有权限时不请求；读失败时按读不到进度显示，不影响列表，也不留着旧的百分比。
+  func refreshDownloads() async {
+    guard apiService.accessPolicy.downloads != .unavailable else {
+      setDownloads(nil)
+      return
+    }
+    let session = apiService.sessionSnapshot()
+    do {
+      let tasks = try await apiService.fetchSubscriptionDownloads()
+      guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
+      setDownloads(tasks)
+    } catch {
+      guard !(error is CancellationError), !Task.isCancelled else { return }
+      Logger.debug("读取订阅的下载进度失败: \(error)")
+      guard apiService.isSessionUnchanged(from: session) else { return }
+      setDownloads(nil)
+    }
+  }
+
+  /// 本机试看的认领、取消和了结，由页面转过来。
+  func updateTrialHolds(_ holds: Set<EpisodeTrialHold>) {
+    guard trialHolds != holds else { return }
+    trialHolds = holds
+    rebuildCards()
+  }
+
+  private func setDownloads(_ value: [SubscriptionDownloadTask]?) {
+    guard downloads != value else { return }
+    downloads = value
+    rebuildCards()
+  }
+
+  func select(group newGroup: SubscriptionStatus.Group?) {
+    guard group != newGroup else { return }
+    group = newGroup
+    listIdentity = .make()
+    publishCards()
+  }
+
+  func select(type: SubscriptionTypeFilter) {
+    guard typeFilter != type else { return }
+    typeFilter = type
+    listIdentity = .make()
+    publishCards()
+  }
+
+  /// 状态面板打开期间跟着刷新；订阅完成或被取消后返回空。
+  func card(id: String) -> SubscriptionCardItem? { allCards.first { $0.id == id } }
+
+  /// 用手上的订阅、下载和更新日期重算每张卡。
+  private func rebuildCards() {
+    let date = now()
+    let newCards = (movieSubscriptions + tvSubscriptions)
+      .sorted { ($0.id ?? 0) > ($1.id ?? 0) }
+      .map { subscribe in
+        SubscriptionCardItem(
+          subscribe: subscribe,
+          status: .resolve(subscribe, downloads: downloads, airings: airings, now: date),
+          trial: EpisodeTrialHold.state(of: subscribe, in: trialHolds))
+      }
+    if allCards != newCards { allCards = newCards }
+    publishCards()
+  }
+
+  private func publishCards() {
+    var newSummary = SubscriptionSummary(cards: allCards, type: typeFilter)
+    // 只剩一种类型时菜单会收起，不能停在已经没有内容的类型上。
+    if typeFilter != .all, !newSummary.hasBothTypes {
+      typeFilter = .all
+      listIdentity = .make()
+      newSummary = SubscriptionSummary(cards: allCards, type: .all)
+    }
+    // 正在看的这一格空了，格子会收起，回到全部。
+    if let group, !newSummary.tiles.contains(where: { $0.group == group }) {
+      self.group = nil
+      listIdentity = .make()
+    }
+    if summary != newSummary { summary = newSummary }
+    let visible = allCards.filter { typeFilter.matches($0.subscribe) && (group == nil || $0.group == group) }
+    if cards != visible { cards = visible }
+  }
+
+  // MARK: - 订阅列表
+
   /// 加载所有订阅并按电影/电视剧分类，且按 ID 倒序排列，也就是最新的在最前面
   @discardableResult
   func refreshSubscriptions(forceRefresh: Bool = false) async -> Bool {
     guard apiService.accessPolicy.canViewSubscriptions else {
       if !movieSubscriptions.isEmpty { movieSubscriptions = [] }
       if !tvSubscriptions.isEmpty { tvSubscriptions = [] }
+      rebuildCards()
       subscriptionsLoadError = nil
       return true
     }
@@ -84,6 +240,8 @@ class SubscriptionsViewModel: ObservableObject {
       if self.tvSubscriptions != newTVs {
         self.tvSubscriptions = newTVs
       }
+      // 列表没变也重算：过了零点「明天更新」要变成「今天更新」。
+      rebuildCards()
       subscriptionsLoadError = nil
       return true
     } catch is CancellationError {

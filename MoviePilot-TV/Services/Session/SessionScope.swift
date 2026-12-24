@@ -132,6 +132,9 @@ final class SessionScope {
   /// TMDB 条目的海报和背景图路径（没有的记为 nil），「最近添加」海报和「继续观看」剧照读不出来时替用。
   let tmdbArtworkCache = CoalescingCache<String, TmdbArtwork>(
     ttl: 12 * 3600, capacity: 4096, renewsTTLOnAccess: false)
+  /// 订阅的更新日期。后端第一次要逐部查，存 10 分钟；订阅增减或换了季、剧集组时键会变，直接重读。
+  let subscriptionCalendarCache = CoalescingCache<String, [SubscriptionCalendarEvent]>(
+    ttl: 600, capacity: 2, renewsTTLOnAccess: false)
   /// 非 TMDB 来源到 TMDB 的共享映射未命中缓存：只记「查过、没查到」，避免每次打开详情都走后端查询。
   /// 确认到的关系存在 `APIService` 持有的 `MediaMappingStore` 里（30 天、按服务器隔离、写盘），不放这里。
   let mediaMappingCache = CoalescingCache<String, MediaMappingCacheEntry>(
@@ -244,6 +247,7 @@ final class SessionScope {
     libraryRecognitionCache.invalidateAll()
     doubanRecognitionCache.invalidateAll()
     tmdbArtworkCache.invalidateAll()
+    subscriptionCalendarCache.invalidateAll()
     mediaMappingCache.invalidateAll()
     mediaDetailCache.invalidateAll()
   }

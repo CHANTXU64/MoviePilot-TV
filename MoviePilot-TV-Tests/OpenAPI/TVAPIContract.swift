@@ -383,7 +383,7 @@ enum TVAPIContractCatalog {
     items.append(contentsOf: downloadOperations(backendVersion: backendVersion))
     items.append(contentsOf: transferOperations(backendVersion: backendVersion))
     items.append(contentsOf: siteOperations)
-    items.append(contentsOf: subscribeOperations)
+    items.append(contentsOf: subscribeOperations(backendVersion: backendVersion))
     items.append(contentsOf: imageOperations)
     return items
   }
@@ -1110,7 +1110,8 @@ enum TVAPIContractCatalog {
       TVAPIOperationBuilder.get("/download/clients", coverage: read),
       TVAPIOperationBuilder.get(
         "/download/",
-        query: [TVAPIParam.query("name", alwaysSent: true)],
+        // 下载管理页按下载器读；订阅页不传名称，读全部下载器的任务。
+        query: [TVAPIParam.query("name")],
         coverage: read
       ),
       TVAPIOperationBuilder.get(
@@ -1296,8 +1297,44 @@ enum TVAPIContractCatalog {
     ]
   }
 
-  private static var subscribeOperations: [TVAPIOperation] {
+  private static func subscribeOperations(backendVersion: String?) -> [TVAPIOperation] {
+    var items = baseSubscribeOperations
+    if BackendVersionGate.isAvailableForReading(since: "v3.1.5", version: BackendVersion(backendVersion)) {
+      items.append(
+        TVAPIOperationBuilder.get(
+          "/subscribe/{subscription_id}/activity",
+          query: [
+            TVAPIParam.query("kind"),
+            TVAPIParam.query("before"),
+            TVAPIParam.query("limit", alwaysSent: true, type: .integer),
+          ],
+          pathParams: [TVAPIParam.path("subscription_id", type: .integer)],
+          coverage: [.urlProtocol, .unitDecoding]
+        ))
+    }
+    if BackendVersionGate.isAvailableForReading(since: "v3.2.1", version: BackendVersion(backendVersion)) {
+      items.append(
+        TVAPIOperationBuilder.get(
+          "/subscribe/calendar",
+          query: [
+            TVAPIParam.query("start", alwaysSent: true),
+            TVAPIParam.query("end", alwaysSent: true),
+            TVAPIParam.query("page", alwaysSent: true, type: .integer),
+            TVAPIParam.query("count", alwaysSent: true, type: .integer),
+          ],
+          coverage: [.urlProtocol, .unitDecoding]
+        ))
+    }
+    return items
+  }
+
+  private static var baseSubscribeOperations: [TVAPIOperation] {
     [
+      TVAPIOperationBuilder.get(
+        "/subscribe/files/{subscribe_id}",
+        pathParams: [TVAPIParam.path("subscribe_id", type: .integer)],
+        coverage: [.urlProtocol, .unitDecoding]
+      ),
       TVAPIOperationBuilder.get(
         "/subscribe/",
         requiredResponse: TVAPIFields.subscribeRequired,

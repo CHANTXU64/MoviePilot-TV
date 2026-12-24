@@ -119,6 +119,14 @@ nonisolated enum AppSymbol {
   static let subscriptionPending = "hourglass"
   /// 单集试看用的临时订阅。
   static let subscriptionTrial = "ticket"
+  /// 没有搜到能下载的资源：和搜索没有结果同一个意思。
+  static let subscriptionNoResource = noResults
+  /// 排队等着搜索。
+  static let subscriptionQueued = time
+  /// 知道哪天更新或上映。
+  static let subscriptionUpcoming = "calendar"
+  /// 还在等资源：订阅生效中，和「订阅中」同一个意思。
+  static let subscriptionWaiting = subscriptionActive
   /// 正在加载（如详情页按季订阅按钮在等季信息）。
   static let loading = "ellipsis.circle"
   /// 正在检查、正在核对这类要等一会儿的状态说明：静态的转圈图标，不加动画（会一直闪）。
