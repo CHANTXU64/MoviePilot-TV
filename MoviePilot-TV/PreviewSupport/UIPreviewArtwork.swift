@@ -70,7 +70,7 @@
         drawLandscape(in: size, seed: abs(seed), context: context) { color(0.02, 0.7, $0) }
         // 横图和真实背景一样不带字。海报和媒体库封面的字放在中间，让开 App 画在四角的图标。
         guard kind == .poster || kind == .library else { return }
-        let text = kind == .library ? (["movies": "电影", "shows": "剧集", "anime": "动画"][id] ?? id) : title?.title ?? id
+        let text = kind == .library ? (["movies": "电影", "shows": "剧集", "anime": "动画", "films": "纪录片", "music": "演唱会"][id] ?? id) : title?.title ?? id
         let label = NSAttributedString(
           string: text,
           attributes: [
