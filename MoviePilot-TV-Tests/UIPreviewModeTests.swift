@@ -27,12 +27,13 @@ final class UIPreviewModeTests: XCTestCase {
     }
   }
 
+  private func request(_ method: String, _ path: String) -> UIPreviewRequest {
+    var request = URLRequest(url: URL(string: UIPreviewBackend.serverURL + path)!)
+    request.httpMethod = method
+    return UIPreviewRequest(request)
+  }
+
   func testOverrideMatchesMethodAndPrefix() {
-    func request(_ method: String, _ path: String) -> UIPreviewRequest {
-      var request = URLRequest(url: URL(string: UIPreviewBackend.serverURL + path)!)
-      request.httpMethod = method
-      return UIPreviewRequest(request)
-    }
     let prefix = UIPreviewOverride(pattern: "/media/*", reply: .offline)
     XCTAssertTrue(prefix.matches(request("GET", "/api/v1/media/693134?title=1")))
     XCTAssertFalse(prefix.matches(request("GET", "/api/v1/mediaserver/latest")))
@@ -40,5 +41,63 @@ final class UIPreviewModeTests: XCTestCase {
     XCTAssertTrue(login.matches(request("POST", "/api/v1/login/access-token")))
     XCTAssertFalse(login.matches(request("GET", "/api/v1/login/access-token")))
     XCTAssertTrue(UIPreviewOverride(pattern: "/Videos/*", reply: .never).matches(request("GET", "/Videos/1/stream")))
+  }
+
+  func testOverrideMatchesQueryAfterQuestionMark() {
+    let version = UIPreviewOverride(pattern: "/Videos/*?693134-v1", reply: .offline)
+    XCTAssertTrue(version.matches(request("GET", "/Videos/693134/stream.mkv?MediaSourceId=693134-v1")))
+    XCTAssertFalse(version.matches(request("GET", "/Videos/693134/stream.mkv?MediaSourceId=693134-v0")))
+    XCTAssertFalse(version.matches(request("GET", "/Videos/693134/stream.mkv")))
+  }
+
+  /// 刷新失败的场景靠第一次成功、之后失败；换场景要重新算起。
+  func testAfterFirstRepliesOnlyFromSecondRequest() {
+    defer { UIPreviewBackend.use([]) }
+    let list = request("GET", "/api/v1/subscribe/")
+    for _ in 0..<2 {
+      UIPreviewBackend.use([UIPreviewOverride(pattern: "GET /subscribe/", reply: .afterFirst(.offline))])
+      guard case .data = UIPreviewBackend.reply(to: list) else { return XCTFail("第一次应该照默认的回") }
+      guard case .failure = UIPreviewBackend.reply(to: list) else { return XCTFail("第二次应该失败") }
+    }
+  }
+
+  /// 试看整理完的场景靠第一次查到在整理、之后查不到。
+  func testOnlyFirstFallsBackToDefaultFromSecondRequest() {
+    defer { UIPreviewBackend.use([]) }
+    let list = request("GET", "/api/v1/subscribe/")
+    UIPreviewBackend.use([UIPreviewOverride(pattern: "GET /subscribe/", reply: .onlyFirst(.offline))])
+    guard case .failure = UIPreviewBackend.reply(to: list) else { return XCTFail("第一次应该失败") }
+    guard case .data = UIPreviewBackend.reply(to: list) else { return XCTFail("第二次应该照默认的回") }
+  }
+
+  func testCutOffKeepsVideoButStopsPartway() {
+    defer { UIPreviewBackend.use([]) }
+    UIPreviewBackend.use([UIPreviewOverride(pattern: "/Videos/*", reply: .cutOff(0.4))])
+    var video = URLRequest(url: URL(string: UIPreviewBackend.mediaServerURL + "/Videos/693134/stream.mkv")!)
+    video.httpMethod = "GET"
+    guard case .file(_, _, let readable) = UIPreviewBackend.reply(to: UIPreviewRequest(video)) else {
+      return XCTFail("应该还是那个视频文件")
+    }
+    XCTAssertEqual(readable, 0.4)
+  }
+
+  /// App 改完订阅会马上读回来核对，新加的规则也一样；假服务器要记得住，换场景再忘掉。
+  func testBackendRemembersAddedRuleGroupUntilNextScene() throws {
+    func groupNames() throws -> [String] {
+      guard case .data(let data, _, _, _) = UIPreviewBackend.reply(to: request("GET", "/api/v1/system/setting/UserFilterRuleGroups")) else { return [] }
+      let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+      let value = try XCTUnwrap((json["data"] as? [String: Any])?["value"] as? [[String: Any]])
+      return value.compactMap { $0["name"] as? String }
+    }
+    defer { UIPreviewBackend.use([]) }
+    UIPreviewBackend.use([])
+    let original = try groupNames()
+    var add = URLRequest(url: URL(string: UIPreviewBackend.serverURL + "/api/v1/rule/groups")!)
+    add.httpMethod = "POST"
+    add.httpBody = try JSONEncoder().encode(EpisodeTrialFilterProvisioning.group)
+    _ = UIPreviewBackend.reply(to: UIPreviewRequest(add))
+    XCTAssertEqual(try groupNames(), original + [EpisodeTrialFilterProvisioning.groupName])
+    UIPreviewBackend.use([])
+    XCTAssertEqual(try groupNames(), original)
   }
 }

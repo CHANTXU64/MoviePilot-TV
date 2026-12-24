@@ -134,6 +134,21 @@
       .init(id: 947, name: "汉斯·季默", original: "Hans Zimmer", role: "配乐"),
     ]
 
+    /// 正在更新的季：哪一集在离今天几天时播出，其余每周一集。订阅日历、分集列表和媒体服务器里的集都按它算。
+    private static let airing: [Int: (season: Int, episode: Int, day: Int)] = [
+      209867: (2, 7, 0), 125988: (2, 5, 0), 95396: (2, 10, 4), 100088: (2, 1, 3), 37854: (22, 59, 2), 94605: (2, 9, -3),
+    ]
+
+    /// 离今天几天播出；早就播完的季为 nil。
+    static func airingDay(_ id: Int, _ season: Int, _ episode: Int) -> Int? {
+      guard let plan = airing[id], plan.season == season else { return nil }
+      return plan.day + (episode - plan.episode) * 7
+    }
+
+    static func airDate(_ title: UIPreviewTitle, _ season: Int, _ episode: Int) -> String {
+      airingDay(title.id, season, episode).map(day) ?? "\(title.seasonYear(season))\(title.date.dropFirst(4))"
+    }
+
     static func person(named name: String) -> UIPreviewPerson? { people.first { $0.name == name } }
 
     static let episodeNames = [

@@ -35,15 +35,21 @@
   }
 
   nonisolated enum UIPreviewReply: Sendable {
-    case data(Data, type: String, status: Int)
+    case data(Data, type: String, status: Int, headers: [String: String] = [:])
     /// SSE：每条事件之间隔一小段时间。`ends` 为 false 时发完不断开，画面停在最后一条。
     case events([Data], ends: Bool)
-    /// 支持 Range 的本地文件。
-    case file(URL, type: String)
+    /// 支持 Range 的本地文件；`readable` 是能读到的比例，后面的部分读到就断线。
+    case file(URL, type: String, readable: Double = 1)
     case failure(URLError.Code)
     /// 一直不回，用来看加载中的样子。
     case never
     indirect case delayed(Double, UIPreviewReply)
+    /// 第一次照默认的回，之后都用这个，用来看刷新失败的样子。
+    indirect case afterFirst(UIPreviewReply)
+    /// 只有第一次用这个，之后照默认的回，用来看一件事做完以后的样子。
+    indirect case onlyFirst(UIPreviewReply)
+    /// 照默认的回，但视频读到这个比例就断线，用来看播到一半中断的样子。
+    case cutOff(Double)
 
     static func json(_ value: Any, status: Int = 200) -> Self {
       .data(encoded(value), type: "application/json", status: status)
@@ -55,7 +61,9 @@
 
     static func rejected(_ message: String) -> Self { json(["success": false, "message": message]) }
 
-    static func http(_ status: Int, _ detail: String) -> Self { json(["detail": detail], status: status) }
+    static func http(_ status: Int, _ detail: String, headers: [String: String] = [:]) -> Self {
+      .data(encoded(["detail": detail]), type: "application/json", status: status, headers: headers)
+    }
 
     static func stream(_ events: [[String: Any]], ends: Bool = true) -> Self {
       .events(events.map(encoded), ends: ends)
@@ -70,7 +78,7 @@
   }
 
   /// 场景里和默认数据不同的部分。先匹配的先用；路径结尾的 `*` 表示前缀，`POST /x` 只管那种方法。
-  /// MoviePilot 的路径不带 `/api/v1`，媒体服务器按原路径写，如 `/Videos/*`。
+  /// MoviePilot 的路径不带 `/api/v1`，媒体服务器按原路径写，如 `/Videos/*`；后面加 `?文字` 时查询参数里也要有这段文字。
   nonisolated struct UIPreviewOverride: Sendable {
     let pattern: String
     let reply: UIPreviewReply
@@ -79,8 +87,9 @@
       let endpoint = request.endpoint ?? request.url.path(percentEncoded: false)
       let parts = pattern.split(separator: " ", maxSplits: 1)
       if parts.count == 2, parts[0] != request.method { return false }
-      let path = parts[parts.count - 1]
-      return path.hasSuffix("*") ? endpoint.hasPrefix(path.dropLast()) : endpoint == path
+      let target = parts[parts.count - 1].split(separator: "?", maxSplits: 1)
+      if target.count == 2, request.url.query()?.contains(target[1]) != true { return false }
+      return target[0].hasSuffix("*") ? endpoint.hasPrefix(target[0].dropLast()) : endpoint == target[0]
     }
   }
 
@@ -90,6 +99,8 @@
     static let mediaServerURL = "http://192.168.1.20:8096"
 
     private static let overrides = Mutex<[UIPreviewOverride]>([])
+    /// 请求过一次的 `afterFirst` 和 `onlyFirst`，按路径记。
+    private static let requested = Mutex<Set<String>>([])
 
     /// 接管系统两种默认会话配置，之后创建的会话都不会访问真实网络。
     static func install() {
@@ -106,11 +117,26 @@
 
     static func use(_ overrides: [UIPreviewOverride]) {
       self.overrides.withLock { $0 = overrides }
-      UIPreviewMoviePilot.forgetCreatedSubscription()
+      requested.withLock { $0 = [] }
+      UIPreviewMoviePilot.forgetEdits()
     }
 
     static func reply(to request: UIPreviewRequest) -> UIPreviewReply {
-      if let match = overrides.withLock({ $0.first { $0.matches(request) } }) { return match.reply }
+      if let match = overrides.withLock({ $0.first { $0.matches(request) } }) {
+        switch match.reply {
+        case .afterFirst(let next):
+          if !requested.withLock({ $0.insert(match.pattern).inserted }) { return next }
+        case .onlyFirst(let first):
+          if requested.withLock({ $0.insert(match.pattern).inserted }) { return first }
+        case .cutOff(let readable):
+          if case .file(let url, let type, _) = defaultReply(to: request) { return .file(url, type: type, readable: readable) }
+        case let reply: return reply
+        }
+      }
+      return defaultReply(to: request)
+    }
+
+    private static func defaultReply(to request: UIPreviewRequest) -> UIPreviewReply {
       if let image = UIPreviewArtwork.reply(to: request) { return image }
       let reply = request.endpoint == nil
         ? UIPreviewEmby.reply(to: request) : UIPreviewMoviePilot.reply(to: request)
@@ -153,8 +179,8 @@
 
     private func send(_ reply: UIPreviewReply, for request: UIPreviewRequest) {
       switch reply {
-      case .data(let data, let type, let status):
-        var headers = ["Content-Type": type, "Content-Length": "\(data.count)"]
+      case .data(let data, let type, let status, let more):
+        var headers = more.merging(["Content-Type": type, "Content-Length": "\(data.count)"]) { $1 }
         // App 只认带 Bearer 质询的 401，和 MoviePilot 的真实回包一样。
         if status == 401 { headers["WWW-Authenticate"] = "Bearer" }
         start(request, status: status, headers: headers)
@@ -162,13 +188,13 @@
       case .events(let events, let ends):
         start(request, status: 200, headers: ["Content-Type": "text/event-stream"])
         send(events[...], ends: ends)
-      case .file(let url, let type):
-        sendFile(url, type: type, for: request)
+      case .file(let url, let type, let readable):
+        sendFile(url, type: type, readable: readable, for: request)
       case .failure(let code):
         // 系统报的错误自带说明文字，有的界面会直接显示。
         let text = code == .notConnectedToInternet ? "似乎已断开与互联网的连接。" : "未能连接到服务器。"
         whileActive { $0.urlProtocol(self, didFailWithError: URLError(code, userInfo: [NSLocalizedDescriptionKey: text])) }
-      case .never:
+      case .never, .afterFirst, .onlyFirst, .cutOff:
         break
       case .delayed(let seconds, let next):
         after(seconds) { self.send(next, for: request) }
@@ -184,7 +210,7 @@
       after(0.25) { self.send(events.dropFirst(), ends: ends) }
     }
 
-    private func sendFile(_ file: URL, type: String, for request: UIPreviewRequest) {
+    private func sendFile(_ file: URL, type: String, readable: Double, for request: UIPreviewRequest) {
       guard let data = try? Data(contentsOf: file, options: .mappedIfSafe) else {
         whileActive { $0.urlProtocol(self, didFailWithError: URLError(.fileDoesNotExist)) }
         return
@@ -194,13 +220,33 @@
       guard let range, let bounds = Self.bounds(range, count: data.count) else {
         headers["Content-Length"] = "\(data.count)"
         start(request, status: 200, headers: headers)
-        finish(with: request.method == "HEAD" ? Data() : data)
+        request.method == "HEAD" ? finish(with: Data()) : send(data, 0..<data.count, readable: readable)
         return
+      }
+      // 断线后再来接着要后面的部分时，文件已经不在了，播放器不用反复重试。
+      guard bounds.lowerBound < Self.end(of: data, readable: readable) || Self.isIndex(bounds, of: data) else {
+        return send(.http(404, "Not Found"), for: request)
       }
       headers["Content-Length"] = "\(bounds.count)"
       headers["Content-Range"] = "bytes \(bounds.lowerBound)-\(bounds.upperBound - 1)/\(data.count)"
       start(request, status: 206, headers: headers)
-      finish(with: data.subdata(in: bounds))
+      send(data, bounds, readable: readable)
+    }
+
+    private func send(_ data: Data, _ bounds: Range<Int>, readable: Double) {
+      let end = Self.end(of: data, readable: readable)
+      guard bounds.upperBound > end, !Self.isIndex(bounds, of: data) else { return finish(with: data.subdata(in: bounds)) }
+      whileActive {
+        $0.urlProtocol(self, didLoad: data.subdata(in: bounds.lowerBound..<end))
+        $0.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+      }
+    }
+
+    private static func end(of data: Data, readable: Double) -> Int { Int(Double(data.count) * readable) }
+
+    /// 跳转用的索引在文件最后，读不到就开不了头。
+    private static func isIndex(_ bounds: Range<Int>, of data: Data) -> Bool {
+      bounds.lowerBound > Int(Double(data.count) * 0.99)
     }
 
     private static func bounds(_ header: String, count: Int) -> Range<Int>? {

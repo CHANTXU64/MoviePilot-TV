@@ -18,7 +18,8 @@
         }
       }
       .task {
-        guard let id = UIPreviewMode.launchSceneID else { return }
+        // tvOS 18 关掉全屏面板后会再走一次这里。
+        guard stage == nil, let id = UIPreviewMode.launchSceneID else { return }
         guard let scene = UIPreviewScene.all.first(where: { $0.id == id }) else {
           failure = "没有这个场景：\(id)"
           return
@@ -26,7 +27,9 @@
         open(scene)
       }
       .onChange(of: scenePhase) { _, phase in
-        if phase == .background, UIPreviewMode.launchSceneID == nil { stage = nil }
+        guard phase == .background, UIPreviewMode.launchSceneID == nil else { return }
+        stage?.close()
+        stage = nil
       }
     }
 

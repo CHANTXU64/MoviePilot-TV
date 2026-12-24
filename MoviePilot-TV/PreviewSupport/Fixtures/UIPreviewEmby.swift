@@ -54,7 +54,7 @@
         "Id": id, "Name": UIPreviewLibrary.episodeNames[(number - 1) % UIPreviewLibrary.episodeNames.count], "Type": "Episode",
         "IndexNumber": number, "ParentIndexNumber": season, "SeriesName": title.title, "SeriesId": title.itemID,
         "ProviderIds": ["Tmdb": "\(title.id * 1000 + season * 100 + number)"], "RunTimeTicks": ticks, "LocationType": "FileSystem",
-        "PremiereDate": "\(title.seasonYear(season))\(title.date.dropFirst(4))T00:00:00.0000000Z", "Overview": title.overview,
+        "PremiereDate": "\(UIPreviewLibrary.airDate(title, season, number))T00:00:00.0000000Z", "Overview": title.overview,
         "Path": "/media/tv/\(title.title)/S\(season)E\(number).mkv", "ImageTags": ["Primary": "1"], "MediaSources": sources(id),
         "UserData": number < 7 ? userData(played: true) : number == 7 ? userData(position: 0.62) : userData(),
       ]
@@ -93,7 +93,7 @@
       ]
       return ["1080p WEB-DL", "1080p BluRay"].enumerated().map { index, name in
         [
-          "Id": "\(id)-v\(index)", "Name": name, "Container": "mkv", "Protocol": "File", "Path": "/media/\(id)-\(index).mkv",
+          "Id": "\(id)-v\(index)", "ItemId": id, "Name": name, "Container": "mkv", "Protocol": "File", "Path": "/media/\(id)-\(index).mkv",
           "RunTimeTicks": ticks, "Size": 1_663_423, "SupportsDirectPlay": true, "MediaStreams": streams,
           "Chapters": [("序章", 0), ("山脊", 30), ("海边", 75), ("歌声", 120), ("片尾", 160)].enumerated().map {
             ["Name": $1.0, "StartPositionTicks": $1.1 * 10_000_000, "ChapterIndex": $0, "ImageTag": "1"] as JSON
@@ -118,11 +118,17 @@
       case "stream-info":
         let source = query["media_source_id"] ?? "\(id)-v0"
         var address = URLComponents(string: "\(UIPreviewBackend.serverURL)/api/v1/mediaserver/stream")!
-        address.queryItems = ["server": query["server"] ?? "", "itemid": id, "media_source_id": source, "play_session_id": "preview"]
+        address.queryItems = ["server": query["server"] ?? "", "itemid": id, "media_source_id": source, "play_session_id": "mp.preview"]
           .map { URLQueryItem(name: $0.key, value: $0.value) }
+        // 绑定了自己的媒体服务器账号：先从局域网直接连服务器，连不上再经 MoviePilot 中转。
+        let direct = "\(UIPreviewBackend.mediaServerURL)/Videos/\(id)/stream?Static=true&MediaSourceId=\(source)"
         return .ok([
-          "item_id": id, "server": query["server"] ?? "", "media_source_id": source, "play_session_id": "preview",
-          "progress_sync_mode": "session", "content_url": address.string!,
+          "item_id": id, "server": query["server"] ?? "", "server_type": "emby", "title": item(id)?["Name"] ?? "",
+          "media_source_id": source, "play_session_id": "mp.preview", "progress_sync_mode": "session", "content_url": address.string!,
+          "playback_routes": [
+            ["kind": "server_lan", "url": direct, "headers": ["X-Emby-Token": "preview"], "priority": 20, "requires_same_origin_auth": false],
+            ["kind": "mp_proxy", "url": address.string!, "headers": JSON(), "priority": 100, "requires_same_origin_auth": true],
+          ] as [JSON],
         ])
       case "stream": return .file(sample, type: "video/x-matroska")
       case "progress": return .ok(["reported": true])

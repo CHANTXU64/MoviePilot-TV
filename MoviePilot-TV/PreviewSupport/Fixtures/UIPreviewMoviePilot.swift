@@ -52,6 +52,7 @@
     private nonisolated(unsafe) static let users: [String: (id: Int, administrator: Bool, permissions: JSON)] = [
       "admin": (1, true, [:]),
       "妈妈": (2, false, ["discovery": true, "search": true, "subscribe": true, "manage": false]),
+      "爸爸": (5, false, ["discovery": true, "search": true, "subscribe": true, "manage": true]),
       "访客": (4, false, ["discovery": true, "search": false, "subscribe": false, "manage": false]),
       "小朋友": (3, false, ["discovery": false, "search": false, "subscribe": false, "manage": false]),
     ]
@@ -92,10 +93,13 @@
       case "storage/directories": return .json(directories)
       case "system/setting/public/DefaultTvSubscribeConfig": return .ok(["value": JSON()])
       case "system/setting/SubscribeFilterRuleGroups": return .ok(["value": ["4K 优先"]])
-      case "system/setting/CustomFilterRules": return .ok(["value": customRules])
-      case "system/setting/UserFilterRuleGroups": return .ok(["value": ruleGroups])
-      case "rule/custom": return .ok(["rules": customRules])
-      case "rule/groups": return .ok(["rule_groups": ruleGroups])
+      case "rule/custom" where request.method == "POST", "rule/groups" where request.method == "POST":
+        addedRules.withLock { $0[parts[1], default: []].append(request.body) }
+        return .ok()
+      case "system/setting/CustomFilterRules": return .ok(["value": customRules + added("custom")])
+      case "system/setting/UserFilterRuleGroups": return .ok(["value": ruleGroups + added("groups")])
+      case "rule/custom": return .ok(["rules": customRules + added("custom")])
+      case "rule/groups": return .ok(["rule_groups": ruleGroups + added("groups")])
       case "site": return .json(siteList)
       case "site/rss": return .json(siteList)
       case "transfer/queue": return .json([])
@@ -150,17 +154,20 @@
 
     private static func mediaServer(_ parts: [String], _ request: UIPreviewRequest) -> UIPreviewReply? {
       switch parts.dropFirst().first {
-      case "clients": return .json([["name": "客厅 Emby", "type": "emby", "enabled": true]])
+      case "clients": return .json(mediaServers)
       case "account-bindings":
-        return .ok([["server": "客厅 Emby", "server_type": "emby", "status": "builtin", "remote_username": "admin"]])
+        let (name, user) = signedInUser(request)
+        return .ok([["server": "客厅 Emby", "server_type": "emby", "status": user.administrator ? "builtin" : "bound", "remote_username": name]])
       case "latest": return .json([204541, 693134, 129, 87108, 872585, 209867, 842675, 1_011_985, 496243, 10997].compactMap(latest))
       case "playing":
         return .json([
           playing(95396, 2, 7, percent: 62), playing(693134, percent: 34), playing(126308, 1, 4, percent: 8),
           playing(37854, 21, 188, percent: 91), playing(1_011_985, percent: 50),
         ].compactMap { $0 })
+      case "library" where request.query["server"] == secondServer:
+        return .json([library("films", "纪录片", "电影", 58), library("music", "演唱会", "电影", 23)])
       case "library": return .json([library("movies", "电影", "电影", 1286), library("shows", "剧集", "电视剧", 342), library("anime", "动画", "电视剧", 97)])
-      case "browse": return .json(browse(request.query))
+      case "browse": return .json(request.query["parent_id"] == nil ? browse(request.query) : collection)
       case "filters": return .json(["genres": ["动画", "剧情", "科幻", "悬疑", "犯罪"], "years": [2024, 2023, 2022, 2021, 2019]])
       case "exists": return .ok(["item": exists(request.query)])
       case "play": return .ok(["url": "emby://items/preview/\(parts.last ?? "")", "item_id": parts.last ?? "", "server_id": "preview"])
@@ -170,6 +177,12 @@
       case nil: return nil
       }
     }
+
+    static let secondServer = "书房 Jellyfin"
+    nonisolated(unsafe) static let twoServers: [JSON] = mediaServers + [
+      ["name": secondServer, "type": "jellyfin", "enabled": true, "config": ["host": "http://192.168.1.21:8096", "apikey": "preview"]]
+    ]
+    static let invalidBinding = UIPreviewReply.http(403, "媒体服务器账号绑定已失效，请重新绑定")
 
     private static func image(_ item: String, _ kind: String = "Primary") -> String {
       "\(UIPreviewBackend.mediaServerURL)/Items/\(item)/Images/\(kind)"
@@ -213,6 +226,9 @@
       let source = isMovies ? Library.movies : Library.shows
       let total = 60
       let items: [JSON] = (start..<min(start + 30, total)).map { index in
+        if isMovies, index == 2 {
+          return ["item_id": "c726871", "item_type": "BoxSet", "server_type": "emby", "title": "沙丘（系列）", "poster": image("438631")]
+        }
         let title = source[index % source.count]
         return [
           "item_id": index < source.count ? title.itemID : "\(title.itemID)-\(index)", "item_type": isMovies ? "Movie" : "Series",
@@ -221,6 +237,14 @@
         ]
       }
       return ["items": items, "has_more": start + 30 < total, "next_start_index": start + items.count]
+    }
+
+    private static var collection: JSON {
+      let items: [JSON] = Library.movies.filter { $0.collection == 726871 }.map {
+        ["item_id": $0.itemID, "item_type": "Movie", "media_type": "电影", "server_type": "emby", "title": $0.title, "year": $0.year,
+          "poster": image($0.itemID), "played": $0.id == 438631]
+      }
+      return ["items": items, "has_more": false]
     }
 
     /// 编号为奇数位的片当作还没入库，详情页两种样子都看得到。
@@ -267,6 +291,14 @@
       return json
     }
 
+    /// 豆瓣条目里没有 TMDB 编号，要另外识别。
+    static func doubanMedia(_ title: UIPreviewTitle, detailed: Bool = false) -> JSON {
+      var json = media(title, detailed: detailed)
+      json.merge(["source": "douban", "media_source": "douban", "media_id": title.doubanID, "douban_id": title.doubanID]) { $1 }
+      json["tmdb_id"] = nil
+      return json
+    }
+
     static func seasons(of title: UIPreviewTitle) -> [JSON] {
       title.seasons.enumerated().map { index, count in
         [
@@ -283,14 +315,13 @@
       guard title.seasons.indices.contains(season - 1) else { return [] }
       let count = title.seasons[season - 1]
       return (1...count).map { number in
-        // 最后一季的末两集还没播。
-        let isUpcoming = season == title.seasons.count && number > count - 2 && title.id == 209867
+        let isUpcoming = (Library.airingDay(title.id, season, number) ?? -1) > 0
         return [
           "id": title.id * 1000 + season * 100 + number, "episode_number": number, "season_number": season,
           "name": number % 9 == 0 ? "第 \(number) 集" : episodeName(number),
           "overview": isUpcoming ? "" : "这一集里，旧的问题有了答案，新的麻烦也找上门来。\(title.overview)",
           "still_path": isUpcoming ? NSNull() : "/still-\(title.id)-\(season)-\(number).jpg",
-          "air_date": isUpcoming ? Library.day((number - count + 2) * 7) : "\(title.seasonYear(season))\(title.date.dropFirst(4))",
+          "air_date": Library.airDate(title, season, number),
           "runtime": title.runtime, "vote_average": isUpcoming ? 0 : title.vote - Double(number % 4) * 0.1,
         ]
       }
@@ -317,7 +348,7 @@
       case let id?:
         let number = id.split(separator: ":").last.map(String.init) ?? id
         guard let title = Library.all.first(where: { "\($0.id)" == number || $0.doubanID == number }) else { return .http(404, "没有找到媒体信息") }
-        return .json(media(title, detailed: true))
+        return .json(number == title.doubanID ? doubanMedia(title, detailed: true) : media(title, detailed: true))
       default: return nil
       }
     }
@@ -512,20 +543,29 @@
       var total = 0
       var execution: JSON?
       var user = "admin"
+      var more: JSON = [:]
     }
 
+    private static func search(_ state: String, _ more: JSON = [:]) -> JSON {
+      ["source": "scheduled", "batch_id": "b1", "state": state, "updated_at": Library.iso(hoursAgo: 1)].merging(more) { $1 }
+    }
+
+    /// 每种状态至少一条，订阅页一打开就都看得到。
     private nonisolated(unsafe) static let subscriptions: [Subscription] = [
-      .init(id: 1, title: 209867, season: 2, have: [1, 2, 3, 4, 6], total: 10,
-        execution: ["source": "manual", "batch_id": "b1", "state": "running", "phase": "searching", "updated_at": Library.iso(hoursAgo: 0)]),
+      .init(id: 1, title: 209867, season: 2, have: Array(1...6), total: 10, execution: search("completed", ["submitted_count": 1])),
       .init(id: 2, title: 95396, season: 2, have: Array(1...8), total: 10),
       .init(id: 3, title: 157336),
       .init(id: 4, title: 136315, season: 3, state: "S", have: [1, 2, 3], total: 10, user: "妈妈"),
       .init(id: 5, title: 100088, season: 2, state: "N", total: 7),
-      .init(id: 6, title: 125988, season: 2, have: Array(1...4), total: 10,
-        execution: ["source": "scheduled", "state": "failed", "error": "站点连接超时", "updated_at": Library.iso(hoursAgo: 2)]),
+      .init(id: 6, title: 125988, season: 2, have: [1, 2, 3], total: 10, execution: search("completed", ["submitted_count": 0])),
       .init(id: 7, title: 27205, state: "P"),
-      .init(id: 8, title: 37854, season: 22, have: Array(1...58), total: 60),
-      .init(id: 9, title: 1_011_985, user: "妈妈"),
+      .init(id: 8, title: 37854, season: 22, have: Array(1...57), total: 60),
+      .init(id: 9, title: 1_011_985, execution: search("failed", ["error": "站点连接超时"]), user: "妈妈"),
+      .init(id: 10, title: 94605, season: 2, have: Array(1...6), total: 9, execution: search("running", ["phase": "searching"])),
+      .init(id: 11, title: 220_102, season: 1, total: 30,
+        execution: search("running", ["phase": "waiting_site_budget", "next_run_at": Library.iso(hoursAgo: -0.5)])),
+      .init(id: 12, title: 155),
+      .init(id: 13, title: 872585, more: ["best_version": 1, "current_priority": 60]),
     ]
 
     private static func json(_ item: Subscription) -> JSON {
@@ -546,29 +586,68 @@
         json["note"] = item.have
       }
       if let execution = item.execution { json["execution_status"] = execution }
-      return json
+      return json.merging(item.more) { $1 }
     }
 
     nonisolated(unsafe) static let subscriptionList: [JSON] = subscriptions.map(json)
 
-    /// 场景里新增的订阅。App 建好后会马上读回来核对，所以要记住。
-    private static let created = Mutex<Data?>(nil)
+    /// 在场景里新建、改过或删掉（nil）的订阅，按编号记。App 改完会马上读回来核对。
+    private static let edits = Mutex<[Int: Data?]>([:])
 
-    static func forgetCreatedSubscription() { created.withLock { $0 = nil } }
+    /// 在场景里添加的过滤规则（custom）和规则组（groups）。试看可用时 App 登录后会自动添加试看规则组。
+    private static let addedRules = Mutex<[String: [Data]]>([:])
 
-    private static var createdSubscription: JSON? {
-      created.withLock { $0 }.flatMap { try? JSONSerialization.jsonObject(with: $0) as? JSON }
+    private static func added(_ kind: String) -> [JSON] {
+      addedRules.withLock { $0[kind] ?? [] }.map {
+        var json = try! JSONSerialization.jsonObject(with: $0) as! JSON
+        // 新增自定义规则时叫 `rule_id`，读回来叫 `id`。
+        if let id = json["rule_id"] { json["id"] = id }
+        return json
+      }
+    }
+
+    static func forgetEdits() {
+      edits.withLock { $0 = [:] }
+      addedRules.withLock { $0 = [:] }
+    }
+
+    private static var currentSubscriptions: [JSON] {
+      let edits = edits.withLock { $0 }
+      let changed = edits.compactMapValues { $0 }.mapValues { try! JSONSerialization.jsonObject(with: $0) as! JSON }
+      let original = subscriptionList.filter { edits[$0["id"] as! Int] == nil }
+      return (original + changed.values).sorted { ($0["id"] as! Int) < ($1["id"] as! Int) }
+    }
+
+    /// 改完的订阅；`change` 返回 nil 表示删除。
+    private static func edit(_ id: Int, _ change: (JSON) -> JSON?) {
+      let json = change(currentSubscriptions.first { $0["id"] as? Int == id } ?? ["id": id])
+      edits.withLock { [data = json.map(UIPreviewReply.encoded)] in $0[id] = .some(data) }
     }
 
     private static func subscribe(_ parts: [String], _ request: UIPreviewRequest) -> UIPreviewReply? {
       let tail = parts.dropFirst()
       switch tail.first {
-      case nil where request.method == "POST":
-        var json = (try? JSONSerialization.jsonObject(with: request.body) as? JSON) ?? [:]
-        json.merge(["id": 99, "state": "N", "username": signedInUser(request).name, "date": Library.time(hoursAgo: 0)]) { $1 }
-        created.withLock { [data = UIPreviewReply.encoded(json)] in $0 = data }
-        return .ok(["id": 99])
-      case nil: return request.method == "GET" ? .json(subscriptionList + [createdSubscription].compactMap(\.self)) : .ok()
+      case nil:
+        guard request.method != "GET" else { return .json(currentSubscriptions) }
+        let body = (try? JSONSerialization.jsonObject(with: request.body) as? JSON) ?? [:]
+        let id = body["id"] as? Int ?? 99
+        guard request.method == "POST" else {
+          edit(id) { $0.merging(body) { $1 } }
+          return .ok(["id": id])
+        }
+        // MoviePilot 识别出影片后自己补上海报、简介等，App 不用传。
+        var added: JSON = ["id": id, "state": "N", "username": signedInUser(request).name, "date": Library.time(hoursAgo: 0)]
+        if let title = (body["media_id"] as? String).flatMap(Int.init).flatMap(Library.title) {
+          added.merge([
+            "poster": UIPreviewArtwork.url(.poster, "\(title.id)"), "backdrop": UIPreviewArtwork.url(.backdrop, "\(title.id)"),
+            "vote": title.vote, "description": title.overview,
+          ]) { $1 }
+        }
+        edit(id) { [added] in $0.merging(body) { $1 }.merging(added) { $1 } }
+        return .ok(["id": id])
+      case "status":
+        edit(Int(tail.last!) ?? 0) { $0.merging(["state": request.query["state"] ?? "R"]) { $1 } }
+        return .ok()
       case "calendar":
         // App 分几段日期分别读，每段只给落在里面的。
         let days = (request.query["start"] ?? "")...(request.query["end"] ?? "9999")
@@ -580,21 +659,27 @@
         let name = request.query["name"] ?? ""
         let rows = shares.filter { name.isEmpty || ($0["share_title"] as! String).contains(name) }
         return .json(request.query["page"] ?? "1" == "1" ? rows : [])
-      case "files": return .ok(["subscribe": subscriptionList[0], "episodes": JSON()])
+      case "files": return .ok(["subscribe": currentSubscriptions.first { "\($0["id"]!)" == tail.last } ?? [:], "episodes": JSON()])
+      case "search":
+        return .ok(["batch_id": searchBatchID, "batch_ids": [searchBatchID], "single": true, "target_count": 1])
       case "fork": return .ok(["id": 1])
       case "execution":
-        return .json(["batch_id": "b1", "state": "running", "total_count": 1, "finished_count": 0, "download_counts": JSON()])
+        return .json(["batch_id": searchBatchID, "state": "running", "total_count": 1, "finished_count": 0, "download_counts": JSON()])
       case "media" where request.method == "GET":
         let season = request.query["season"].flatMap(Int.init)
-        let match = subscriptions.first { "\($0.title)" == tail.last && (season == nil || $0.season == season) }
-        return .json(match.map(json) ?? [:])
+        return .json(currentSubscriptions.first {
+          "\($0["tmdbid"] ?? 0)" == tail.last && (season == nil || $0["season"] as? Int == season)
+        } ?? [:])
       case let id?:
+        if tail.last == "activity" { return .json(["items": activity(of: id)]) }
+        if request.method == "DELETE" { edit(Int(id) ?? 0) { _ in nil } }
         guard request.method == "GET" else { return .ok() }
-        if tail.last == "activity" { return .json(activityPage) }
-        let rows = subscriptionList + [createdSubscription].compactMap(\.self)
-        return .json(rows.first { "\($0["id"] ?? 0)" == id } ?? [:])
+        return .json(currentSubscriptions.first { "\($0["id"]!)" == id } ?? [:])
       }
     }
+
+    /// 试看只认 32 位十六进制的批次号。
+    static let searchBatchID = String(repeating: "a1b2c3d4", count: 4)
 
     static func shareForSheet() -> JSON { shares[0] }
 
@@ -616,24 +701,34 @@
         return json
       }
 
-    private nonisolated(unsafe) static let calendar: [JSON] = {
-      let plan: [(Int, Int, [Int])] = [(1, -7, [5]), (1, -1, [6]), (1, 0, [7]), (1, 7, [8]), (2, -3, [9]), (2, 4, [10]), (6, 0, [5]), (6, 1, [6]), (8, 2, [59, 60]), (5, 3, [1])]
-      return plan.map { id, offset, episodes in
-        [
-          "date": Library.day(offset), "subscribe": ["id": id],
-          "episodes": episodes.map { ["episode_number": $0, "name": episodeName($0)] as JSON },
-        ]
+    private nonisolated(unsafe) static let calendar: [JSON] = subscriptions.flatMap { item -> [JSON] in
+      guard let season = item.season else { return [] }
+      return (1...item.total).compactMap { number in
+        Library.airingDay(item.title, season, number).map { day in
+          ["date": Library.day(day), "subscribe": ["id": item.id], "episodes": [["episode_number": number, "name": episodeName(number)]]]
+        }
       }
-    }()
+    } + [["date": Library.day(18), "subscribe": ["id": 12]]]
 
-    private nonisolated(unsafe) static let activityPage: JSON = [
-      "items": [
-        ["event_id": "a1", "kind": "refresh", "status": "completed", "started_at": Library.iso(hoursAgo: 1), "counts": ["related": 3, "submitted": 1]],
-        ["event_id": "a2", "kind": "search", "status": "completed", "started_at": Library.iso(hoursAgo: 5), "counts": ["related": 12, "submitted": 0]],
-        ["event_id": "a3", "kind": "search", "status": "failed", "started_at": Library.iso(hoursAgo: 28), "counts": JSON(), "details": ["reason": "站点连接超时"]],
-        ["event_id": "a4", "kind": "created", "status": "completed", "started_at": Library.iso(hoursAgo: 60), "counts": JSON()],
-      ],
-    ]
+    private static func activity(of id: String) -> [JSON] {
+      func event(_ kind: String, _ status: String, _ hoursAgo: Double, _ counts: JSON = [:], _ details: JSON = [:]) -> JSON {
+        ["event_id": "\(kind)-\(hoursAgo)", "kind": kind, "status": status, "started_at": Library.iso(hoursAgo: hoursAgo),
+          "counts": counts, "details": details]
+      }
+      let created = [event("updated", "completed", 119), event("created", "completed", 120)]
+      let unsuitable = event("search", "completed", 5, ["related": 12, "submitted": 0, "sites": 6],
+        ["reason": "匹配到 12 个相关资源，均未通过过滤条件：不符合优先级过滤规则（8）；不符合订阅的分辨率（4）"])
+      let checks = [1.5, 2.5, 3.5].map { event("refresh", "empty", $0, ["related": 0]) }
+      let submitted = event("search", "completed", 30, ["related": 9, "qualified": 3, "submitted": 1, "sites": 6])
+      let failed = event("search", "failed", 28, [:], ["reason": "站点连接超时"])
+      switch id {
+      case "5", "11", "99": return [event("created", "completed", 0.2)]
+      case "6": return checks + [unsuitable, submitted] + created
+      case "9": return [failed] + created
+      case "4": return [event("status", "completed", 20, [:], ["changes": [["field": "state", "before": "R", "after": "S"]]]), submitted] + created
+      default: return checks + [submitted, failed] + created
+      }
+    }
 
     private static func history(isMovie: Bool) -> [JSON] {
       (isMovie ? [693134, 872585, 129, 496243] : [126308, 204541, 87108]).enumerated().map { index, id in
@@ -643,6 +738,31 @@
           id: 200 + index, title: id, season: isMovie ? nil : 1, have: total > 0 ? Array(1...total) : [], total: total)
         return json(item).merging(["date": Library.time(hoursAgo: Double(index * 40 + 3))]) { $1 }
       }
+    }
+
+    // MARK: - 单集试看
+
+    /// 《幕府将军》第 8 集正在试看时各处的记录：按下「试看」会接上已有的下载，不用真的搜一遍。
+    private static let trialHash = "trial0008"
+    private nonisolated(unsafe) static let trialEpisode: JSON = [
+      "media_source": "themoviedb", "media_id": "126308", "title": "幕府将军", "type": "电视剧", "seasons": "S01", "episodes": "E08",
+      "download_hash": trialHash, "date": Library.time(hoursAgo: 0.1),
+    ]
+    nonisolated(unsafe) static let trialDownloads: [JSON] = [trialEpisode.merging([
+      "id": 900, "note": ["confirmed_selection": ["version": 3, "downloaders": ["qBittorrent": [[1, 8]]]]],
+    ]) { $1 }]
+    nonisolated(unsafe) static let trialTask: [JSON] = [[
+      "hash": trialHash, "title": "Shogun.2024.S01E08.2160p.DSNP.WEB-DL.DDP5.1.Atmos.DV.H.265-FLUX", "name": "幕府将军", "state": "downloading",
+      "progress": 46.0, "dlspeed": "18.2M", "upspeed": "0B", "size": 7_800_000_000, "left_time": "3分52秒", "season_episode": "S01E08",
+      "username": "admin", "media": ["image": UIPreviewArtwork.url(.backdrop, "126308"), "title": "幕府将军", "season": "S01", "episode": "E08"],
+    ]]
+    nonisolated(unsafe) static let trialQueue: [JSON] = [[
+      "media": ["media_source": "themoviedb", "media_id": "126308"], "season": 1,
+      "tasks": [["downloader": "qBittorrent", "download_hash": trialHash, "state": "running", "meta": ["begin_season": 1, "episode_list": [8]]]],
+    ]]
+    static func trialTransfer(succeeded: Bool) -> UIPreviewReply {
+      let record = trialEpisode.merging(["id": 901, "status": succeeded, "errmsg": succeeded ? "" : "目标磁盘空间不足"]) { $1 }
+      return .ok(["list": [record], "total": 1])
     }
 
     // MARK: - 状态页
@@ -666,21 +786,27 @@
     }
 
     private nonisolated(unsafe) static let downloads: [JSON] = [
-      ["hash": "d1", "title": "Severance.S02E09.2160p.ATVP.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX", "name": "人生切割术", "state": "downloading", "progress": 63.4, "dlspeed": "28.6 MB", "upspeed": "1.2 MB", "size": 9_600_000_000, "left_time": "2分钟", "season_episode": "S02E09", "username": "admin", "media": ["image": UIPreviewArtwork.url(.backdrop, "95396"), "title": "人生切割术", "season": "S02", "episode": "E09"]],
-      ["hash": "d2", "title": "Interstellar.2014.2160p.UHD.BluRay.REMUX.HDR.HEVC.DTS-HD.MA.5.1-FraMeSToR", "name": "星际穿越", "state": "downloading", "progress": 8.0, "dlspeed": "9.8 MB", "upspeed": "0 B", "size": 74_500_000_000, "left_time": "1小时56分钟", "username": "admin", "media": ["image": UIPreviewArtwork.url(.backdrop, "157336"), "title": "星际穿越"]],
-      ["hash": "d3", "title": "One.Piece.S22E59.1080p.CR.WEB-DL.AAC2.0.H.264", "name": "海贼王", "state": "paused", "progress": 41.0, "dlspeed": "0 B", "upspeed": "0 B", "size": 1_400_000_000, "left_time": "", "season_episode": "S22E59", "username": "妈妈", "media": ["image": UIPreviewArtwork.url(.backdrop, "37854"), "title": "海贼王", "season": "S22", "episode": "E59"]],
+      ["hash": "d1", "title": "Severance.S02E09.2160p.ATVP.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX", "name": "人生切割术", "state": "downloading", "progress": 63.4, "dlspeed": "28.6M", "upspeed": "1.2M", "size": 9_600_000_000, "left_time": "2分5秒", "season_episode": "S02E09", "username": "admin", "media": ["image": UIPreviewArtwork.url(.backdrop, "95396"), "title": "人生切割术", "season": "S02", "episode": "E09"]],
+      ["hash": "d2", "title": "Interstellar.2014.2160p.UHD.BluRay.REMUX.HDR.HEVC.DTS-HD.MA.5.1-FraMeSToR", "name": "星际穿越", "state": "downloading", "progress": 8.0, "dlspeed": "9.8M", "upspeed": "0B", "size": 74_500_000_000, "left_time": "1时56分3秒", "username": "admin", "media": ["image": UIPreviewArtwork.url(.backdrop, "157336"), "title": "星际穿越"]],
+      ["hash": "d3", "title": "One.Piece.S22E58.1080p.CR.WEB-DL.AAC2.0.H.264", "name": "海贼王", "state": "paused", "progress": 41.0, "dlspeed": "0B", "upspeed": "0B", "size": 1_400_000_000, "left_time": "", "season_episode": "S22E58", "username": "妈妈", "media": ["image": UIPreviewArtwork.url(.backdrop, "37854"), "title": "海贼王", "season": "S22", "episode": "E58"]],
     ]
 
-    nonisolated(unsafe) static let transfers: [JSON] = [(95396, "S02", "E08", true, ""), (693134, "", "", true, ""), (209867, "S02", "E06", false, "未识别到媒体信息"), (126308, "S01", "E01-E10", true, ""), (10997, "", "", false, "目标文件已存在，且大小相同"), (37854, "S22", "E58", true, "")]
+    nonisolated(unsafe) static let transfers: [JSON] = [(95396, "S02", "E08", true, ""), (693134, "", "", true, ""), (209867, "S02", "E06", false, "未识别到媒体信息"), (126308, "S01", "E01-E10", true, ""), (10997, "", "", false, "目标文件已存在，且大小相同"), (37854, "S22", "E57", true, "")]
       .enumerated().map { index, item in
         let title = Library.title(item.0)!
-        let name = "\(title.original.replacing(" ", with: ".")).\(item.1)\(item.2).2160p.WEB-DL.mkv"
+        let release = title.original.replacing(":", with: "").replacing(" ", with: ".")
+        let name = [release, item.1 + item.2, "2160p.WEB-DL.mkv"].filter { !$0.isEmpty }.joined(separator: ".")
         let source = "/downloads/\(title.isMovie ? "movie" : "tv")/\(name)"
         let target = "/media/\(title.isMovie ? "movie" : "tv")/\(title.title) (\(title.year))/\(name)"
+        // 没识别出影片的记录只有从文件名读到的信息。
+        let isRecognized = item.4 != "未识别到媒体信息"
+        let category = title.isMovie ? "外语电影" : title.id == 37854 ? "日番" : "欧美剧"
         return [
-          "id": index + 1, "title": title.title, "type": title.type, "seasons": item.1, "episodes": item.2, "category": title.isMovie ? "外语电影" : "欧美剧",
-          "src": source, "dest": item.3 ? target : "", "src_storage": "local", "dest_storage": "local", "mode": "link", "status": item.3,
-          "errmsg": item.4, "date": Library.time(hoursAgo: Double(index * 9 + 1)), "media_source": "themoviedb", "media_id": "\(title.id)",
+          "id": index + 1, "title": isRecognized ? title.title : title.original, "type": title.type, "seasons": item.1, "episodes": item.2,
+          "category": isRecognized ? category : NSNull(),
+          "src": source, "dest": item.3 ? target : NSNull(), "src_storage": "local", "dest_storage": item.3 ? "local" : NSNull(), "mode": "link", "status": item.3,
+          "errmsg": item.4, "date": Library.time(hoursAgo: Double(index * 9 + 1)),
+          "media_source": isRecognized ? "themoviedb" : NSNull(), "media_id": isRecognized ? "\(title.id)" : NSNull(),
           "src_fileitem": ["name": name, "path": source, "type": "file", "size": 9_600_000_000, "storage": "local"],
         ]
       }
