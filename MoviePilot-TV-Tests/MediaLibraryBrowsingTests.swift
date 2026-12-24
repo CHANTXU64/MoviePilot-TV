@@ -436,6 +436,61 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertFalse(model.paginator.items.contains { ["5", "20"].contains($0.item_id?.value) }, "重新读取后才消失")
   }
 
+  func testTitlePushedToTheNextPageIsNotMarkedAsPlayed() async throws {
+    let service = makeService()
+    let model = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: try library()), apiService: service)
+    let added = StubNumbers()
+    stub.handler = { path, query in
+      guard path == "/browse" else { return #"{"success":true,"data":{}}"# }
+      let all = (added.contains(200) ? [200] : []) + Array(0..<100)
+      let start = Int(query["start_index"] ?? "") ?? 0, limit = Int(query["limit"] ?? "") ?? 0
+      return Self.page(all.dropFirst(start).prefix(limit), hasMore: start + limit < all.count)
+    }
+    model.select(watchState: .unplayed)
+    await model.loadInitialData()
+    try await waitUntil { model.paginator.items.count == 48 }
+
+    // 焦点停在第一页最后一部上，期间服务器新添了一部，把它挤到了第二页。
+    model.lastFocusedItemID = model.paginator.items[47].id
+    added.insert(200)
+    service.sessionScope.playbackCoordinator.watchStateUpdates.send(.unknown)
+    try await waitUntil { self.stub.queries("/browse").count == 2 }
+    try await Task.sleep(for: .milliseconds(80))
+    XCTAssertNil(model.paginator.items[47].watchText)
+
+    await model.paginator.loadMore()
+    await model.paginator.loadMore()
+    XCTAssertEqual(model.paginator.items.map(\.title), (0..<100).map { "片\($0)" })
+  }
+
+  func testTitleFinishedWhileTheNextPageLoadsDoesNotSkipAnother() async throws {
+    let service = makeService()
+    let model = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: try library()), apiService: service)
+    let finished = StubNumbers()
+    stub.handler = { path, query in
+      guard path == "/browse" else { return #"{"success":true,"data":{}}"# }
+      let remaining = (0..<100).filter { !finished.contains($0) }
+      let start = Int(query["start_index"] ?? "") ?? 0, limit = Int(query["limit"] ?? "") ?? 0
+      return Self.page(remaining.dropFirst(start).prefix(limit), hasMore: start + limit < remaining.count)
+    }
+    model.select(watchState: .unplayed)
+    await model.loadInitialData()
+    try await waitUntil { model.paginator.items.count == 48 }
+
+    let gate = stub.holdNextBrowse()
+    defer { gate.signal() }
+    let next = Task { await model.paginator.loadMore() }
+    try await waitUntil { self.stub.queries("/browse").count == 2 }
+    finished.insert(5)
+    service.sessionScope.playbackCoordinator.watchStateUpdates.send(
+      WatchStateChange(tmdbID: 100, itemIDs: ["5"], serverName: "家里"))
+    try await waitUntil { model.paginator.items[5].watchText == "已看" }
+    gate.signal()
+    await next.value
+    await model.paginator.loadMore()
+    XCTAssertEqual(model.paginator.items.map(\.title), (0..<100).map { "片\($0)" })
+  }
+
   func testAnotherServersMatchingItemIDDoesNotRefreshOrRemoveTheCard() async throws {
     let service = makeService()
     let model = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: try library()), apiService: service)
@@ -607,6 +662,22 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     await model.prefetch(library)
     await model.load(library)
     XCTAssertEqual(stub.queries("/browse").count, 2)
+  }
+
+  func testLateFailureDoesNotReplaceARowAlreadyLoadedInTheSameRound() async throws {
+    let model = MediaLibraryRowsModel(apiService: makeService())
+    let library = try library()
+    stub.respond("/browse", nil)
+    let gate = stub.holdNextBrowse()
+    defer { gate.signal() }
+    let prefetch = Task { await model.prefetch(library) }
+    try await waitUntil { self.stub.queries("/browse").count == 1 }
+    stub.respond("/browse", Self.page(0..<3, hasMore: false))
+    await model.load(library)
+    gate.signal()
+    await prefetch.value
+    XCTAssertNil(model.row(for: library).failure)
+    XCTAssertEqual(model.row(for: library).items.count, 3)
   }
 
   func testEmptyRowIsReadAgainOnceTheLibraryCountIsKnown() async throws {

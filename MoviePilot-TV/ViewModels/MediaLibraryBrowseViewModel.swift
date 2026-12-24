@@ -296,6 +296,11 @@ private final class PageReader {
     guard let start = pageStarts[id] else { return nil }
     var query = query
     query.startIndex = start
+    if query.options.watchState == .unplayed {
+      // 找不到就算看完。服务器增减过别的条目时它会挪到邻页，前后各多读半页（一次最多 100 条）。
+      query.startIndex = max(0, start - query.limit / 2)
+      query.limit *= 2
+    }
     return try await api.browseMediaServer(query)
   }
 
@@ -324,6 +329,8 @@ private final class PageReader {
       let page = try await api.browseMediaServer(query)
       // 条件变了以后，旧请求的结果不能推进新列表的位置。
       try Task.checkCancellation()
+      // 读这一页期间看完的条目移出了列表，后面的都往前挪了，从调整后的位置重读。
+      guard start == query.startIndex else { continue }
       if let next = page.nextStartIndex, next > start {
         query.startIndex = next
       } else if page.hasMore {

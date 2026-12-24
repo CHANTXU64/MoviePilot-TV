@@ -232,7 +232,7 @@ nonisolated struct MediaServerBrowseQuery: Equatable, Sendable {
   var options = MediaLibraryBrowseOptions()
   var keyword: String?
   var startIndex = 0
-  let limit: Int
+  var limit: Int
 
   var params: [String: String?] {
     var params: [String: String?] = [

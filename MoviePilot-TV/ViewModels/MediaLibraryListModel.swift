@@ -241,7 +241,8 @@ final class MediaLibraryRowsModel: ObservableObject {
       row.failure = nil
       row.isLoaded = true
     } catch {
-      if error is CancellationError { return }
+      // 首页预读和行自己读可能同时进行，另一次已经读到就不用这次的失败盖掉。
+      if error is CancellationError || loadedGenerations[key] == generation { return }
       Logger.error("加载媒体库 \(library.name) 失败: \(error)")
       row.failure = HomeViewModel.rowFailure(for: error, version: apiService.backendVersion)
     }
