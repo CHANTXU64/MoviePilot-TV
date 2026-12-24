@@ -1,0 +1,130 @@
+import SwiftUI
+
+/// 媒体服务器条目的海报卡：「最近添加」、每个库的行和库的浏览页共用。
+/// 能在应用内播放时按下打开详情页，认不出是哪部片就直接播放；否则跳到媒体服务器 App。合集打开合集里的内容。
+struct MediaServerPosterCard: View {
+  /// 卡片海报向服务端请求的缩略宽度，与卡片降采样后实际保留的像素一致。
+  static let posterPixelWidth = MediaCard.posterThumbnailMaxWidth(for: MediaCard.defaultPosterSize)
+
+  @EnvironmentObject private var apiService: APIService
+  @EnvironmentObject private var mediaActionHandler: MediaActionHandler
+  @EnvironmentObject private var notificationManager: NotificationManager
+  @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
+  @Environment(\.openURL) private var openURL
+  @ObservedObject var viewModel: HomeViewModel
+  let item: MediaServerPlayItem
+  /// 卡片所在的服务器（建卡片时取）：条目 ID 只在它自己的服务器上有意义。
+  let server: String
+  let origin: PlaybackServer.Destination?
+  let loadsImage: Bool
+  /// 不经过详情页直接起播，由所在的行或页面登记退出后焦点交回哪张卡。
+  let onPlay: (PlaybackTarget) -> Void
+  /// 打开这个合集；不会出现合集的地方不传。
+  var onOpenCollection: (() -> Void)? = nil
+  var onFocus: ((Bool) -> Void)? = nil
+
+  private var opensCollection: Bool { item.isCollection && onOpenCollection != nil }
+
+  var body: some View {
+    let opensApp = !opensCollection && viewModel.opensMediaServerApp(item, server: server)
+    let playsDirectly = !opensCollection && !opensApp && viewModel.playsDirectly(item, server: server)
+    let sources = posterSources
+    MediaCard(
+      title: item.title,
+      posterUrl: sources.primary?.resolveURLs(using: apiService).first,
+      posterFallbackUrl: sources.fallback?.resolveURLs(using: apiService).first,
+      typeText: item.type,
+      ratingText: nil,
+      bottomLeftText: item.watchText,
+      bottomLeftSecondaryText: nil,
+      source: nil,
+      // 左下角标出按下不是打开详情页的卡片：跳到媒体服务器 App 的是跳转图标；没有 TMDB 编号、
+      // MoviePilot 没有详情页的，按下直接播放，是播放图标（和单集卡片一样）。其余的按下打开详情页。
+      bottomLeftIcon: opensApp ? AppSymbol.openInLibrary : playsDirectly ? AppSymbol.play : nil,
+      loadsImage: loadsImage,
+      action: {
+        if opensCollection {
+          onOpenCollection?()
+        } else if opensApp {
+          openInServerApp()
+        } else {
+          openDetail()
+        }
+      },
+      onFocus: onFocus,
+      // 媒体服务器上没有封面或读不到时，改用 TMDB 海报。合集不是影片，按名称找只会找错。
+      onPosterUnavailable: {
+        guard !item.isCollection else { return }
+        viewModel.loadPosterFallback(for: item, server: server)
+      }
+    )
+    .accessibilityValue(item.watchText ?? "")
+    .accessibilityHint(
+      opensCollection
+        ? "打开合集" : opensApp ? "在媒体服务器 App 中打开" : playsDirectly ? "播放" : "打开详情")
+    .compositingGroup()
+    .contextMenu {
+      // 按下打开的那一种不再重复列出；有详情页的不在这里直接播放，播放从详情页开始。
+      // 跳转媒体服务器 App 只在不能应用内播放时发生，这时没有「直接播放」可选，只给详情。
+      if opensApp && navigationCoordinator.canViewDetails {
+        Button(action: openDetail) {
+          Label("详情", systemImage: AppSymbol.details)
+        }
+      } else if !opensApp && viewModel.canOpenMediaLibrary(item) {
+        Button(action: openInServerApp) {
+          Label("跳转媒体库", systemImage: AppSymbol.openInLibrary)
+        }
+      }
+      if !item.isCollection {
+        MediaServerSearchMenuItems(
+          info: MediaInfo(title: item.title, type: item.type, year: item.subtitle))
+      }
+    }
+  }
+
+  /// 卡片显示和进详情占位共用同一份图片来源定义，避免两处各写一遍后漂移。
+  private var posterSources: (primary: MediaDetailEntryPosterSource?, fallback: MediaDetailEntryPosterSource?) {
+    (
+      item.image?.nilIfBlank.map {
+        .mediaServer(
+          image: $0, useCookies: item.use_cookies?.value, cardPosterPixelWidth: Self.posterPixelWidth)
+      },
+      viewModel.posterFallbackSource(for: item, server: server)
+    )
+  }
+
+  /// 打开详情页，没有 TMDB 编号的直接播放（见 `HomeViewModel.cardDestination`）。
+  /// 期间页面变了（已经进了别的页）就不再推入、不再起播。
+  private func openDetail() {
+    let navigationSource = navigationCoordinator.sourceToken()
+    let actionSource = MediaActionSource(coordinator: navigationCoordinator, token: navigationSource)
+    let loadingPosterURL = item.imageURLs(using: apiService).image
+    Task {
+      switch await viewModel.cardDestination(
+        for: item, server: server, origin: origin, using: mediaActionHandler, source: actionSource)
+      {
+      case .detail(let target):
+        let sources = posterSources
+        var entrySources = [sources.primary, sources.fallback].compactMap { $0 }
+        if let image = item.image?.nilIfBlank {
+          entrySources.append(
+            .mediaServer(image: image, useCookies: item.use_cookies?.value, cardPosterPixelWidth: nil))
+        }
+        navigationCoordinator.push(
+          target, loadingPosterURL: loadingPosterURL, sourcePosterSources: entrySources,
+          ifCurrent: navigationSource)
+      case .play(let target):
+        guard navigationCoordinator.isCurrent(navigationSource) else { return }
+        onPlay(target)
+      case nil:
+        break
+      }
+    }
+  }
+
+  private func openInServerApp() {
+    viewModel.openMediaItem(item, using: openURL) { message in
+      notificationManager.show(message: message, type: .error)
+    }
+  }
+}

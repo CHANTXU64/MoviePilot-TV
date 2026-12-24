@@ -526,6 +526,7 @@ enum ImageNavigationRoute: Hashable {
   case subtitleSearch(SubtitleSearchRequest)
   case subscribeSeason(SubscribeSeasonRequest)
   case mediaEpisodes(MediaEpisodeGridRequest)
+  case mediaLibrary(MediaLibraryBrowseRequest)
 }
 
 struct ImageNavigationEntry: Identifiable, Hashable {
@@ -733,7 +734,7 @@ final class ImageNavigationCoordinator: ObservableObject {
   private func permits(_ entry: ImageNavigationEntry) -> Bool {
     switch entry.route {
     case .media, .mediaEpisodes: apiService.requireDetailAccess()
-    case .person, .resourceSearch, .subtitleSearch, .subscribeSeason: true
+    case .person, .resourceSearch, .subtitleSearch, .subscribeSeason, .mediaLibrary: true
     }
   }
 
@@ -1085,6 +1086,12 @@ final class ImageNavigationCoordinator: ObservableObject {
   @discardableResult
   func push(_ request: MediaEpisodeGridRequest) -> ImageNavigationEntry {
     push(.mediaEpisodes(request))
+  }
+
+  /// 只在媒体库页的导航栈里用：浏览页沿用首页的 `HomeViewModel` 处理卡片。
+  @discardableResult
+  func push(_ request: MediaLibraryBrowseRequest) -> ImageNavigationEntry {
+    push(.mediaLibrary(request))
   }
 
   func lifecycle(for entry: ImageNavigationEntry) -> PageImageLifecycle {

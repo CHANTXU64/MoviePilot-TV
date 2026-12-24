@@ -112,6 +112,9 @@ final class SessionScope {
     ttl: 0, capacity: 1, cancelsAbandonedLoads: true, ttlForValue: { _ in nil })
 
   let mediaSourceCatalogCache = CoalescingCache<String, [MediaSourceInfo]>(ttl: 300, capacity: 1)
+  /// 各台媒体服务器上的库，存 10 分钟：媒体库页反复进出和设置页不用每次都让后端重新统计。
+  let mediaServerLibrariesCache = CoalescingCache<MediaLibraryServer, [MediaServerLibrary]>(
+    ttl: 600, capacity: 32, renewsTTLOnAccess: false)
   /// 媒体库条目按标题、年份识别出的 TMDB 编号（认不出的记为 nil），首页「最近添加」每次刷新不再重新识别。
   /// 认出存 7 天，认不出存 1 小时；请求失败不写缓存。
   let libraryRecognitionCache = CoalescingCache<String, Int?>(
@@ -208,6 +211,7 @@ final class SessionScope {
       mediaDetailCache.invalidateAll()
       mediaSeasonsCache.invalidateAll()
       mediaSourceCatalogCache.invalidateAll()
+      mediaServerLibrariesCache.invalidateAll()
       subscriptionStatusCache.invalidateAll()
       libraryRecognitionCache.invalidateAll()
       doubanRecognitionCache.invalidateAll()
@@ -235,6 +239,7 @@ final class SessionScope {
     groupSeasonsCache.invalidateAll()
     tmdbEpisodesCache.invalidateAll()
     mediaSourceCatalogCache.invalidateAll()
+    mediaServerLibrariesCache.invalidateAll()
     libraryRecognitionCache.invalidateAll()
     doubanRecognitionCache.invalidateAll()
     tmdbArtworkCache.invalidateAll()

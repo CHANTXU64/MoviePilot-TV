@@ -1,0 +1,241 @@
+import Combine
+import Foundation
+
+/// 各台媒体服务器上的全部库，以及用户选的开关和顺序。首页和设置页各持一个：读到的库在会话里共用，开关和顺序跟账号走。
+@MainActor
+final class MediaLibraryListModel: ObservableObject {
+  // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
+  nonisolated deinit {}
+
+  /// 没读到库的一台服务器。
+  struct Failure: Identifiable, Equatable {
+    let server: String
+    let reason: HomeViewModel.RowFailure
+    var id: String { server }
+
+    var message: String {
+      switch reason {
+      case .bindingInvalid: "\(server)的账号绑定已失效，请到 MoviePilot 网页端重新绑定"
+      case .read(let reason): "\(server)的媒体库加载失败。\(reason)"
+      case .other: "\(server)的媒体库加载失败"
+      }
+    }
+  }
+
+  /// 读到的库：服务器按配置顺序，库按服务器给的顺序。含已关掉的。
+  @Published private(set) var libraries: [MediaLibrary] = []
+  /// 这次没读到的服务器，按配置顺序。之前读到的库照常显示。
+  @Published private(set) var failures: [Failure] = []
+  /// 首轮读取还没跑完；之后再读不回到加载中。
+  @Published private(set) var isLoading = true
+  /// 要读的服务器不止一台，库名旁边要写上服务器名。
+  @Published private(set) var hasMultipleServers = false
+  /// 设置页读取库列表的进度和失败原因。
+  @Published private(set) var settingsState: SourceCatalogState = .idle
+  /// 设置页每次打开、每次按「重试」加一，页面任务据此重新读取。
+  @Published private(set) var editingSessionID = 0
+  @Published private var visibility: [String: Bool] = [:]
+  @Published private var order: [String] = []
+
+  private let apiService: APIService
+  private var librariesByServer: [MediaLibraryServer: [MediaLibrary]] = [:]
+  private var failuresByServer: [MediaLibraryServer: HomeViewModel.RowFailure] = [:]
+  private var cancellables = Set<AnyCancellable>()
+
+  init(apiService: APIService) {
+    self.apiService = apiService
+    loadPreferences()
+    apiService.accountData.changes(for: [.mediaLibraryVisibility, .mediaLibraryOrder])
+      .sink { [weak self] _ in self?.loadPreferences() }
+      .store(in: &cancellables)
+  }
+
+  // MARK: - 读取
+
+  /// 并发读各台服务器的库，读到一台显示一台；没读到的保留之前的库并记下原因。
+  /// 读到过的一段时间内用缓存，所以重试时只有上次没读到的会重新请求。
+  func load(_ servers: [MediaLibraryServer]) async {
+    // 停用的、同名但换了服务器的，旧库一起丢掉。
+    librariesByServer = librariesByServer.filter { servers.contains($0.key) }
+    failuresByServer = failuresByServer.filter { servers.contains($0.key) }
+    hasMultipleServers = servers.count > 1
+    publish(servers)
+    let session = apiService.sessionSnapshot()
+    await withTaskGroup(of: (MediaLibraryServer, Result<[MediaServerLibrary], Error>).self) { group in
+      for server in servers {
+        group.addTask {
+          do {
+            return (server, .success(try await self.apiService.fetchMediaServerLibraries(server: server)))
+          } catch {
+            return (server, .failure(error))
+          }
+        }
+      }
+      for await (server, result) in group {
+        guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
+        switch result {
+        case .success(let libraries):
+          librariesByServer[server] = libraries.map { MediaLibrary(server: server, info: $0) }
+          failuresByServer[server] = nil
+        case .failure(let error):
+          Logger.error("加载服务器 \(server.name) 的媒体库列表失败: \(error)")
+          failuresByServer[server] = HomeViewModel.rowFailure(for: error, version: apiService.backendVersion)
+        }
+        publish(servers)
+      }
+    }
+    guard !Task.isCancelled else { return }
+    isLoading = false
+  }
+
+  /// 设置页自己读服务器目录，不等首页先打开过。
+  func loadForSettings() async {
+    settingsState = .loading
+    do {
+      let catalog = try await apiService.sessionScope.playbackCoordinator
+        .playbackServerCatalog(waitForConnections: false)
+      await load(catalog.browsableServers)
+      guard !Task.isCancelled else { return }
+      settingsState = failures.isEmpty ? .loaded : .failed(failures.map(\.message).joined(separator: "\n"))
+    } catch {
+      guard !Task.isCancelled, !(error is CancellationError) else { return }
+      Logger.error("设置页读取媒体服务器列表失败: \(error)")
+      settingsState = .failed(APIError.readFailureReason(error) ?? "媒体服务器列表加载失败")
+    }
+  }
+
+  func restartEditingSession() {
+    editingSessionID += 1
+    settingsState = .idle
+  }
+
+  private func publish(_ servers: [MediaLibraryServer]) {
+    let libraries = servers.flatMap { librariesByServer[$0] ?? [] }
+    if self.libraries != libraries { self.libraries = libraries }
+    let failures = servers.compactMap { server in
+      failuresByServer[server].map { Failure(server: server.name, reason: $0) }
+    }
+    if self.failures != failures { self.failures = failures }
+  }
+
+  // MARK: - 开关和顺序
+
+  /// 按用户保存的顺序排好的全部库，新出现的排在最后。
+  var orderedLibraries: [MediaLibrary] {
+    let byID = Dictionary(libraries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    return ContentOrdering.orderedVisibleIDs(stored: order, current: libraries.map(\.id)).compactMap { byID[$0] }
+  }
+
+  /// 首页要显示的库。
+  var visibleLibraries: [MediaLibrary] { orderedLibraries.filter { isEnabled($0.id) } }
+
+  var isDefaultOrder: Bool { ContentOrdering.isDefault(stored: order, current: libraries.map(\.id)) }
+
+  /// 没动过开关的库（包括后来新建的）默认显示。
+  func isEnabled(_ id: MediaLibrary.ID) -> Bool { visibility[id] ?? true }
+
+  func setEnabled(_ enabled: Bool, for id: MediaLibrary.ID) {
+    var updated = visibility
+    updated[id] = enabled
+    apiService.accountData.save(updated, for: .mediaLibraryVisibility)
+  }
+
+  /// 没列出来的库（服务器连不上时）留在原来的位置。
+  func saveOrder(_ reordered: [MediaLibrary.ID]) {
+    apiService.accountData.save(
+      ContentOrdering.persistOrder(stored: order, reorderedVisible: reordered), for: .mediaLibraryOrder)
+  }
+
+  func resetOrder() {
+    apiService.accountData.setData(nil, for: .mediaLibraryOrder)
+  }
+
+  private func loadPreferences() {
+    visibility = apiService.accountData.decoded([String: Bool].self, for: .mediaLibraryVisibility) ?? [:]
+    order = apiService.accountData.decoded([String].self, for: .mediaLibraryOrder) ?? []
+  }
+}
+
+/// 媒体库页每个库那一行最近添加的内容，滚到哪一行读哪一行。
+@MainActor
+final class MediaLibraryRowsModel: ObservableObject {
+  // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
+  nonisolated deinit {}
+
+  static let itemCount = 20
+
+  struct Row: Equatable {
+    var items: [MediaServerPlayItem] = []
+    var failure: HomeViewModel.RowFailure?
+    /// 读到过结果（含成功空）。
+    var isLoaded = false
+    /// 上次读取时这个库有多少内容。
+    var libraryCount: Int?
+  }
+
+  private struct Key: Hashable {
+    let server: MediaLibraryServer
+    let libraryID: String
+
+    init(_ library: MediaLibrary) {
+      server = library.server
+      libraryID = library.info.id
+    }
+  }
+
+  /// 每次进入页面、看完一部后加一：屏幕上的行立即重读，其余等滚到时再读。
+  @Published private(set) var generation = 0
+  @Published private var rows: [Key: Row] = [:]
+  private var loadedGenerations: [Key: Int] = [:]
+  private let apiService: APIService
+
+  init(apiService: APIService) {
+    self.apiService = apiService
+  }
+
+  func row(for library: MediaLibrary) -> Row { rows[Key(library)] ?? Row() }
+
+  /// 空库不占一行。读出来是空的（比如只有音乐），等库里的数量变了再试。
+  func isHidden(_ library: MediaLibrary) -> Bool {
+    if library.info.itemCount == 0 { return true }
+    let row = row(for: library)
+    return row.isLoaded && row.items.isEmpty && row.failure == nil && row.libraryCount == library.info.itemCount
+  }
+
+  func setNeedsReload() { generation += 1 }
+
+  /// 读这个库最近添加的内容；这一轮已经读过、库里的数量也没变就不再读。重读时保留已显示的内容。
+  func load(_ library: MediaLibrary) async {
+    let key = Key(library)
+    let generation = generation
+    var row = row(for: library)
+    guard loadedGenerations[key] != generation || row.libraryCount != library.info.itemCount else { return }
+    let session = apiService.sessionSnapshot()
+    do {
+      let page = try await apiService.browseMediaServer(MediaServerBrowseQuery(
+        server: library.server.name, libraryID: library.info.id, itemTypes: library.itemTypes,
+        limit: Self.itemCount))
+      row.items = MediaServerPlayItem.unique(page.items.compactMap { MediaServerPlayItem($0, in: library.info) })
+      row.failure = nil
+      row.isLoaded = true
+    } catch {
+      if error is CancellationError { return }
+      Logger.error("加载媒体库 \(library.name) 失败: \(error)")
+      row.failure = HomeViewModel.rowFailure(for: error, version: apiService.backendVersion)
+    }
+    guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
+    loadedGenerations[key] = generation
+    row.libraryCount = library.info.itemCount
+    if row.failure == nil {
+      apiService.accountData.collectSearchNames(row.items.map(\.title), tier: .discovery)
+    }
+    if rows[key] != row { rows[key] = row }
+  }
+
+  func retry(_ library: MediaLibrary) {
+    let key = Key(library)
+    loadedGenerations[key] = nil
+    rows[key]?.failure = nil
+    Task { await load(library) }
+  }
+}

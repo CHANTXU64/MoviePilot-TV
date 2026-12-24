@@ -162,6 +162,8 @@ nonisolated struct InAppPlaybackAvailability {
   /// 直连需要季集列表的 TMDB 单集 ID 和入库条目所属的服务器。普通账号的入口与经 MoviePilot 播放使用同一版本门槛。
   static let directMinimumVersion = "v3.2.6"
   static let moviePilotMinimumVersion = "v3.3.2"
+  /// `/mediaserver/browse`、`/mediaserver/filters` 的起始版本。
+  static let libraryBrowseMinimumVersion = "v3.2.10"
 
   let canRequestSuperUserEndpoints: Bool
   let backendVersion: BackendVersion
@@ -184,6 +186,12 @@ nonisolated struct InAppPlaybackAvailability {
 
   /// 管理员在旧版也能浏览和跳转媒体库。浏览不受本机播放开关影响。
   var canReadMediaRows: Bool { canRequestSuperUserEndpoints || isSupported }
+
+  /// 媒体库页能不能列出每个库和库里的内容。
+  var canBrowseLibraries: Bool {
+    canReadMediaRows
+      && BackendVersionGate.isAvailableForReading(since: Self.libraryBrowseMinimumVersion, version: backendVersion)
+  }
 
   var homeMediaRowScope: HomeMediaRowScope {
     HomeMediaRowScope(

@@ -1043,6 +1043,13 @@ nonisolated struct PlaybackServerCatalog: Equatable, Sendable {
     }.map(\.name)
   }
 
+  /// 媒体库页能浏览的服务器，和首页读取集合一致。
+  var browsableServers: [MediaLibraryServer] {
+    readableServerNames.compactMap { name in
+      server(named: name).map { MediaLibraryServer(name: name, destination: $0.destination) }
+    }
+  }
+
   /// 只在一次读取中途换目录时使用，不写回连接池当前目录。
   fileprivate var newDestinations: Set<String> = []
 

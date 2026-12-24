@@ -1,0 +1,305 @@
+import Foundation
+
+// 媒体库页浏览各台媒体服务器上的库：库列表、库里的条目、筛选项和浏览条件。
+
+/// 媒体服务器上的一个库。
+/// 回包里的 `server` 是适配器类型名，不是 MoviePilot 里的配置名，所以不解码；配置名用发请求时的那个（见 `MediaLibrary`）。
+nonisolated struct MediaServerLibrary: Decodable, Hashable, Sendable {
+  enum Kind: Hashable, Sendable {
+    case movie, series, collection, mixed
+  }
+
+  let id: String
+  let name: String
+  /// MoviePilot 的媒体类型文字：电影、电视剧、合集、音乐、未知。
+  let type: String?
+  let itemCount: Int?
+  let serverType: MediaServerType?
+  let serverID: String?
+  let link: String?
+  /// 库封面。Plex 和飞牛没有封面，只给 `posters`。
+  let image: String?
+  let posters: [String]
+  let useCookies: Bool
+  /// 能单独浏览这个库。绿联用「内部」方式连接时，后端的浏览接口不区分库，每个库读到的都是同一批内容；
+  /// 这种方式的库没有 `item_id`，「媒体库服务」方式的都有。
+  let canBrowse: Bool
+
+  /// 音乐库不在这里浏览，为 nil。
+  var kind: Kind? {
+    switch type {
+    case "电影": .movie
+    case "电视剧": .series
+    case "合集": .collection
+    case "音乐": nil
+    default: .mixed
+    }
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case id, name, type, item_count, server_type, server_id, item_id, link, image, image_list, use_cookies
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    id = try container.decode(FlexibleString.self, forKey: .id).value
+    guard !id.isEmpty else {
+      throw DecodingError.dataCorruptedError(forKey: .id, in: container, debugDescription: "媒体库编号为空")
+    }
+    name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
+    type = try container.decodeIfPresent(String.self, forKey: .type)
+    itemCount = try? container.decodeIfPresent(Int.self, forKey: .item_count)
+    serverType = try container.decodeIfPresent(MediaServerType.self, forKey: .server_type)
+      .map { MediaServerType(rawValue: $0.rawValue.lowercased()) }
+    serverID = try container.decodeIfPresent(FlexibleString.self, forKey: .server_id)?.value
+    link = try? container.decodeIfPresent(String.self, forKey: .link)
+    image = (try? container.decodeIfPresent(String.self, forKey: .image))?.nilIfBlank
+    posters = ((try? container.decodeIfPresent([String?].self, forKey: .image_list)) ?? [])
+      .compactMap { $0?.nilIfBlank }
+    useCookies = (try? container.decodeIfPresent(FlexibleBool.self, forKey: .use_cookies))?.value ?? false
+    let itemID = (try? container.decodeIfPresent(FlexibleString.self, forKey: .item_id))?.value.nilIfBlank
+    canBrowse = serverType != .ugreen || itemID != nil
+  }
+}
+
+/// 一台要浏览的媒体服务器。同名配置改指别的服务器后 `destination` 会变，库和条目编号都不能混用。
+nonisolated struct MediaLibraryServer: Hashable, Sendable {
+  /// MoviePilot 里的配置名，请求都用它。
+  let name: String
+  let destination: PlaybackServer.Destination
+}
+
+/// 媒体库页上的一个库：哪台服务器上的哪个库。
+nonisolated struct MediaLibrary: Identifiable, Hashable, Sendable {
+  let server: MediaLibraryServer
+  let info: MediaServerLibrary
+
+  /// 设置里的开关、顺序和浏览条件都按它保存。
+  var id: String { "\(server.name)|\(info.id)" }
+  var name: String { info.name.nilIfBlank ?? "未命名的媒体库" }
+
+  /// 飞牛的浏览接口不支持搜索、排序和筛选。
+  var supportsFiltering: Bool { info.serverType != .trimemedia }
+  /// Plex 搜索或筛选后给的总数不是筛选后的数量。
+  var reportsFilteredCount: Bool { info.serverType != .plex }
+
+  func countText(_ count: Int) -> String {
+    "\(count.formatted()) \(info.kind == .collection ? "个合集" : "部")"
+  }
+
+  /// 只取影片本身，不把季、集和音乐混进海报墙。飞牛带上这个参数会把全部条目滤掉，只能取回来再挑。
+  var itemTypes: String? {
+    guard info.serverType != .trimemedia else { return nil }
+    return switch info.kind {
+    case .movie: "Movie"
+    case .series: "Series"
+    case .collection: "BoxSet"
+    case .mixed, nil: "Movie,Series"
+    }
+  }
+}
+
+/// 浏览媒体库得到的一个条目，只解码海报墙要用的字段。
+nonisolated struct MediaServerBrowseItem: Decodable, Equatable, Sendable {
+  let itemID: String
+  let itemType: String?
+  let mediaType: String?
+  let serverType: MediaServerType?
+  let title: String
+  let seriesName: String?
+  let year: String?
+  let poster: String?
+  let played: Bool
+  let unplayedCount: Int?
+  let useCookies: Bool
+
+  private enum CodingKeys: String, CodingKey {
+    case item_id, item_type, media_type, server_type, title, series_name, year, poster, played, unplayed_count,
+      use_cookies
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    itemID = try container.decode(FlexibleString.self, forKey: .item_id).value
+    guard !itemID.isEmpty else {
+      throw DecodingError.dataCorruptedError(forKey: .item_id, in: container, debugDescription: "条目编号为空")
+    }
+    itemType = try container.decodeIfPresent(String.self, forKey: .item_type)
+    mediaType = try container.decodeIfPresent(String.self, forKey: .media_type)
+    serverType = try container.decodeIfPresent(MediaServerType.self, forKey: .server_type)
+    title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
+    seriesName = try? container.decodeIfPresent(String.self, forKey: .series_name)
+    year = try container.decodeIfPresent(FlexibleString.self, forKey: .year)?.value.nilIfBlank
+    poster = try container.decodeIfPresent(String.self, forKey: .poster)
+    // 观看状态只用来画角标，给不出时不画。
+    played = (try? container.decodeIfPresent(FlexibleBool.self, forKey: .played))?.value ?? false
+    unplayedCount = try? container.decodeIfPresent(Int.self, forKey: .unplayed_count)
+    useCookies = (try? container.decodeIfPresent(FlexibleBool.self, forKey: .use_cookies))?.value ?? false
+  }
+
+  var watchText: String? {
+    if played { return "已看" }
+    guard let unplayedCount, unplayedCount > 0 else { return nil }
+    return "\(unplayedCount) 集未看"
+  }
+}
+
+/// 浏览媒体库的一页。
+nonisolated struct MediaServerBrowsePage: Decodable, Sendable {
+  let items: [MediaServerBrowseItem]
+  let totalCount: Int?
+  let hasMore: Bool
+  /// 下一页从哪里开始；这一页有条目被服务端去掉时，不等于起点加每页条数。
+  let nextStartIndex: Int?
+
+  private enum CodingKeys: String, CodingKey { case items, total_count, has_more, next_start_index }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    items = try LossyDecodable<MediaServerBrowseItem>.decodeArray(in: container, forKey: .items)
+    totalCount = try container.decodeIfPresent(Int.self, forKey: .total_count)
+    hasMore = try container.decodeIfPresent(Bool.self, forKey: .has_more) ?? false
+    nextStartIndex = try container.decodeIfPresent(Int.self, forKey: .next_start_index)
+  }
+}
+
+/// 一个库能用的风格和年份。服务器读不到时 MoviePilot 也回空列表。
+nonisolated struct MediaServerFilterOptions: Decodable, Equatable, Sendable {
+  var genres: [String] = []
+  var years: [Int] = []
+
+  init() {}
+
+  private enum CodingKeys: String, CodingKey { case genres, years }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    genres = try container.decodeIfPresent([String].self, forKey: .genres) ?? []
+    years = try container.decodeIfPresent([Int].self, forKey: .years) ?? []
+  }
+}
+
+/// 一个库的排序和筛选，每个库各记一份。搜索词不保存。
+nonisolated struct MediaLibraryBrowseOptions: Codable, Equatable, Sendable {
+  enum Sort: String, Codable, CaseIterable, Sendable {
+    case dateAdded = "date_created"
+    case releaseDate = "premiere_date"
+    case rating
+    case name
+
+    var title: String {
+      switch self {
+      case .dateAdded: "最近添加"
+      case .releaseDate: "上映日期"
+      case .rating: "评分"
+      case .name: "名称"
+      }
+    }
+
+    /// 名称从 A 开始，其余从最新、最高开始。
+    var defaultAscending: Bool { self == .name }
+  }
+
+  enum WatchState: String, Codable, CaseIterable, Sendable {
+    case unplayed, played
+
+    var title: String { self == .played ? "已看" : "未看" }
+  }
+
+  private(set) var sort: Sort = .dateAdded
+  var isAscending = false
+  var genre: String?
+  var year: Int?
+  var watchState: WatchState?
+
+  var hasFilter: Bool { genre != nil || year != nil || watchState != nil }
+
+  /// 换排序字段时方向跟着换成这个字段的默认方向。
+  mutating func select(_ sort: Sort) {
+    guard self.sort != sort else { return }
+    self.sort = sort
+    isAscending = sort.defaultAscending
+  }
+}
+
+/// 一次浏览请求。
+nonisolated struct MediaServerBrowseQuery: Equatable, Sendable {
+  let server: String
+  let libraryID: String
+  /// 合集编号；有值时只取合集里的内容。
+  var parentID: String?
+  var itemTypes: String?
+  var options = MediaLibraryBrowseOptions()
+  var keyword: String?
+  var startIndex = 0
+  let limit: Int
+
+  var params: [String: String?] {
+    var params: [String: String?] = [
+      "server": server, "library_id": libraryID,
+      "sort_by": options.sort.rawValue, "sort_order": options.isAscending ? "asc" : "desc",
+      "start_index": String(startIndex), "limit": String(limit),
+    ]
+    params["parent_id"] = parentID
+    params["item_type"] = itemTypes
+    params["genre"] = options.genre
+    params["year"] = options.year.map(String.init)
+    params["played_filter"] = options.watchState?.rawValue
+    params["keyword"] = keyword
+    return params
+  }
+}
+
+/// 浏览页显示哪个库；给了合集时显示这个库里的一个合集。
+nonisolated struct MediaLibraryBrowseRequest: Hashable, Sendable {
+  let library: MediaLibrary
+  let collectionID: String?
+  let title: String
+
+  init(library: MediaLibrary) {
+    self.library = library
+    collectionID = nil
+    title = library.name
+  }
+
+  init(library: MediaLibrary, collection: MediaServerPlayItem) {
+    self.library = library
+    collectionID = collection.item_id?.value
+    title = collection.title
+  }
+}
+
+extension MediaServerPlayItem {
+  /// 库里的条目按首页卡片的同一种条目处理，按下、跳转和补图共用一套规则。浏览接口不给服务器编号和链接，
+  /// 用所在库的；条目编号同时当 `raw_id`，Plex 的条目深链要靠它。认不出的类型（文件夹、音乐）返回 nil。
+  init?(_ item: MediaServerBrowseItem, in library: MediaServerLibrary) {
+    var title = item.title
+    var year = item.year
+    var itemType = item.itemType
+    switch item.itemType?.lowercased() {
+    case "movie", "series", "boxset": break
+    // 飞牛没归类的单个视频，按影片处理。
+    case "video": itemType = "Movie"
+    case "season", "episode":
+      title = item.seriesName?.nilIfBlank ?? item.title
+      // 给的是这一季、这一集的年份，不能当成剧的首播年份去识别。
+      year = nil
+    default: return nil
+    }
+    let isCollection = itemType?.lowercased() == "boxset"
+    self.init(
+      id: item.itemID, title: title, subtitle: year,
+      type: isCollection ? "合集" : item.mediaType, image: item.poster, link: library.link,
+      use_cookies: FlexibleBool(item.useCookies), server_type: item.serverType ?? library.serverType,
+      item_id: FlexibleString(item.itemID), item_type: itemType,
+      server_id: library.serverID.map { FlexibleString($0) }, watchText: item.watchText)
+  }
+
+  var isCollection: Bool { item_type?.lowercased() == "boxset" }
+
+  /// 按编号去重，保留先出现的。
+  static func unique(_ items: [MediaServerPlayItem]) -> [MediaServerPlayItem] {
+    var seen = Set<String>()
+    return items.filter { seen.insert($0.id).inserted }
+  }
+}

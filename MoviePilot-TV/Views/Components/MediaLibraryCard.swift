@@ -1,0 +1,95 @@
+import Kingfisher
+import SwiftUI
+
+/// 媒体库页「我的媒体库」里的一张卡：一个库一张，名称、服务器和数量都写在图上。
+struct MediaLibraryCard: View {
+  static let columnCount = 3
+  /// 三张排满时与六列海报墙同宽。
+  static let size: CGSize = {
+    let posterRow = DetailExpansionGridLayout.width(
+      columnWidth: MediaCard.defaultPosterSize.width, columnCount: MediaCard.defaultGridColumns.count)
+    let gaps = DetailExpansionGridLayout.columnSpacing * CGFloat(columnCount - 1)
+    let width = ((posterRow - gaps) / CGFloat(columnCount)).rounded(.down)
+    return CGSize(width: width, height: (width * 9 / 16).rounded())
+  }()
+  /// 没有封面的库用模糊海报垫底：解码时缩小再模糊，显示时拉伸，聚焦放大时不用重新模糊（同 `MoreCard`）。
+  private static let blurredSize = CGSize(width: 64, height: 96)
+
+  @EnvironmentObject private var apiService: APIService
+  let library: MediaLibrary
+  /// 多台服务器时才写服务器名。
+  let showsServerName: Bool
+  let action: () -> Void
+
+  @FocusState private var isFocused: Bool
+  /// 读不出来的封面，改用第一张海报。
+  @State private var unavailableCover: String?
+
+  private var detailText: String {
+    [showsServerName ? library.server.name : nil, library.info.itemCount.map(library.countText)]
+      .compactMap { $0 }.joined(separator: " · ")
+  }
+
+  private var coverImage: String? {
+    library.info.image == unavailableCover ? nil : library.info.image
+  }
+
+  private var hasCover: Bool { coverImage != nil }
+
+  private var imageURL: URL? {
+    apiService.getMediaServerPosterImageURL(
+      image: coverImage ?? library.info.posters.first, useCookies: library.info.useCookies,
+      cardPosterPixelWidth: hasCover ? Int(Self.size.width) : MediaCard.posterThumbnailMaxWidth(for: Self.blurredSize))
+  }
+
+  var body: some View {
+    Button(action: action) {
+      cover.posterCardFocusLift(isFocused: isFocused, width: Self.size.width)
+    }
+    .buttonStyle(PosterCardButtonStyle())
+    .focusEffectDisabled()
+    .focused($isFocused)
+    .posterCardFocusAnimation(isFocused: isFocused)
+    .accessibilityLabel(library.name)
+    .accessibilityValue(detailText)
+  }
+
+  private var cover: some View {
+    ZStack(alignment: .bottomLeading) {
+      Color(white: 0.12)
+      PageManagedImage(
+        url: imageURL,
+        processor: hasCover
+          ? DownsamplingImageProcessor(size: Self.size)
+          : DownsamplingImageProcessor(size: Self.blurredSize) |> BlurImageProcessor(blurRadius: 5),
+        isEnabled: true,
+        participatesInPageLifecycle: true,
+        skipsMemoryCache: true,
+        onFailure: {
+          if let coverImage { unavailableCover = coverImage }
+        }
+      )
+      .frame(width: Self.size.width, height: Self.size.height)
+      .clipped()
+
+      // 名称和数量两行字压在图上，渐变要盖住两行。
+      LinearGradient(gradient: ImageBadgeScrim.textGradient, startPoint: .bottom, endPoint: .top)
+        .frame(height: Self.size.height * 0.5)
+
+      VStack(alignment: .leading, spacing: 2) {
+        Text(library.name)
+          .font(.headline)
+          .foregroundStyle(.white)
+        if !detailText.isEmpty {
+          Text(detailText)
+            .font(.caption)
+            .foregroundStyle(.white.opacity(0.8))
+        }
+      }
+      .lineLimit(1)
+      .padding(.horizontal, 24)
+      .padding(.bottom, 20)
+    }
+    .frame(width: Self.size.width, height: Self.size.height)
+  }
+}

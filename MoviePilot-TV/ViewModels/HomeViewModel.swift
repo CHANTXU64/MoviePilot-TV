@@ -69,6 +69,11 @@ class HomeViewModel: ObservableObject {
   }
   var canReadMediaRows: Bool { apiService.playbackAvailability.canReadMediaRows }
   var mediaRowScope: InAppPlaybackAvailability.HomeMediaRowScope { apiService.playbackAvailability.homeMediaRowScope }
+  /// 能列出库和库里内容的服务器，按配置顺序；MoviePilot 版本不够时为空。
+  var mediaLibraryServers: [MediaLibraryServer] {
+    guard apiService.playbackAvailability.canBrowseLibraries, let mediaCatalog else { return [] }
+    return mediaCatalog.browsableServers
+  }
   /// 当前目录中能在应用内播放的媒体服务器名称。
   var inAppPlayableServers: Set<String> { mediaCatalog?.playableNames ?? [] }
   /// 能在应用内播放的服务器上，「最近添加」各条目按下做什么（有没有 TMDB 编号），键见 `itemKey`。每次读列表时一起重读。

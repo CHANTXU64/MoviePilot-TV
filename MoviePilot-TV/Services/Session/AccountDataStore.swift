@@ -41,6 +41,10 @@ nonisolated enum AccountPreferenceID: String, Hashable, CaseIterable {
   case exploreVisibility
   case exploreOrder
   case exploreDefault
+  case mediaLibraryVisibility
+  case mediaLibraryOrder
+  /// 每个库各自的排序和筛选，按库编号存。
+  case mediaLibraryBrowse
   case topShelfSelection
   case topShelfDisabled
   case topShelfExploration

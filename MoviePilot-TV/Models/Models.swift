@@ -100,7 +100,7 @@ nonisolated struct RecommendSourceDescriptor: Codable, Hashable, Sendable {
 
 /// 包装类型，用于处理 API 响应中可能是 String 或 Int 的字段，统一转为 String。
 /// 常见于 Plex 服务器中 ID 可能为数字的情况。如果是 nil 则保持为 nil。
-struct FlexibleString: Codable, Hashable, ExpressibleByStringLiteral {
+nonisolated struct FlexibleString: Codable, Hashable, ExpressibleByStringLiteral, Sendable {
   let value: String
 
   init(_ value: String) {
@@ -1658,6 +1658,8 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
   var serverType: MediaServerType? { server_type.map { MediaServerType(rawValue: $0.rawValue.lowercased()) } }
   /// 已播放百分比（0…100），只有「继续观看」接口给；「最近添加」没有这个键。
   let percent: Double?
+  /// 「已看」或「N 集未看」，只有浏览媒体库的条目给。
+  let watchText: String?
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
   /// `cardPosterPixelWidth` 只给卡片用；详情入口拿同一个 URL 当全屏背景兜底，不传，保持原图。
@@ -1716,6 +1718,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
     server_type = try container.decodeIfPresent(MediaServerType.self, forKey: .server_type)
     // 进度只用来画角标：个别条目给不出数字时这一项不画，不拖垮整批条目。
     percent = try? container.decodeIfPresent(Double.self, forKey: .percent)
+    watchText = nil
 
     self.id = Self.stableID(
       rawID: raw_id?.value,
@@ -1759,18 +1762,19 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
     return replacements
   }
 
-  /// 供手动构造使用的 init (常用于 Preview 或 Mock)
+  /// 不经解码构造：媒体库浏览条目的投影，以及 Preview、Mock。
   init(
     id: String, title: String, subtitle: String? = nil, type: String? = nil, image: String? = nil,
     link: String? = nil, use_cookies: FlexibleBool? = nil, server_type: MediaServerType? = nil,
-    percent: Double? = nil
+    percent: Double? = nil, item_id: FlexibleString? = nil, item_type: String? = nil,
+    server_id: FlexibleString? = nil, watchText: String? = nil
   ) {
     self.raw_id = FlexibleString(id)
-    self.item_id = nil
-    self.item_type = nil
-    self.server_id = nil
+    self.item_id = item_id
+    self.item_type = item_type
+    self.server_id = server_id
     self.id = Self.stableID(
-      rawID: id, itemID: nil, serverID: nil, link: link, serverType: server_type)
+      rawID: id, itemID: item_id?.value, serverID: server_id?.value, link: link, serverType: server_type)
     self.title = title
     self.subtitle = subtitle
     self.type = type
@@ -1779,6 +1783,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
     self.use_cookies = use_cookies
     self.server_type = server_type
     self.percent = percent
+    self.watchText = watchText
   }
 }
 
