@@ -1,7 +1,8 @@
 import Combine
 import SwiftUI
 
-/// 「订阅」Tab：电影订阅、电视剧订阅两行。按下卡片编辑订阅，长按给详情、搜索、暂停/启用、重置和取消。
+/// 「订阅」Tab：顶部一行摘要，下面六列海报墙，每张卡的左下角写这部现在怎么样。
+/// 按下卡片打开订阅状态面板，长按给详情、编辑、搜索、暂停/启用、重置和取消。
 @MainActor
 struct SubscriptionsView: View {
   @ObservedObject private var apiService: APIService
@@ -10,6 +11,10 @@ struct SubscriptionsView: View {
   @Environment(\.scenePhase) private var scenePhase
 
   @State private var selectedSubscribe: SubscriptionEditorRequest?
+  /// 正在看状态的订阅。
+  @State private var statusCard: SubscriptionCardItem?
+  /// 状态面板关掉后再做的事：打开编辑面板或进详情页都要等它收完。
+  @State private var afterStatusDismiss: (() -> Void)?
   @StateObject private var navigationCoordinator: ImageNavigationCoordinator
   @EnvironmentObject private var mediaActionHandler: MediaActionHandler
 
@@ -22,77 +27,56 @@ struct SubscriptionsView: View {
 
   var body: some View {
     NavigationStack(path: $navigationCoordinator.path) {
-      ScrollView {
-        LazyVStack(alignment: .leading, spacing: 30) {
-          if viewModel.showsLoadingPlaceholder {
-            // 整页加载的转圈由 ScrollView 外层的 pageLoadingOverlay 居中显示。
-            EmptyView()
-          } else if viewModel.movieSubscriptions.isEmpty && viewModel.tvSubscriptions.isEmpty {
-            emptyState
-          } else {
-            // 刷新失败：保留旧列表并提示（成功空不算失败）
-            if let error = viewModel.subscriptionsLoadError {
-              HStack {
-                Text("当前显示的是旧数据。\(error)")
-                  .font(.body)
-                  .foregroundColor(.secondary)
-                Button("重试") {
-                  Task { await viewModel.refreshSubscriptions(forceRefresh: true) }
-                }
-              }
-              .padding(.horizontal)
-            }
+      grid
+        .task(id: isSelected) {
+          // 成为当前 Tab 时加载，之后每 10 秒刷新一次，跟上下载进度和状态变化。切走时任务取消，轮询不再在后台空转。
+          guard isSelected else { return }
+          async let downloads: Void = viewModel.refreshDownloads()
+          await viewModel.loadData()
+          await downloads
 
-            if !viewModel.movieSubscriptions.isEmpty {
-              SubscribeSectionView(
-                title: "电影订阅",
-                items: viewModel.movieSubscriptions,
-                isFirstRow: true,
-                loadsPageImages: true,
-                viewModel: viewModel,
-                onEdit: presentEditSheet,
-                onViewDetail: navigateToDetail,
-                onViewSourceDetail: navigateToSourceDetail
-              )
-            }
-
-            if !viewModel.tvSubscriptions.isEmpty {
-              SubscribeSectionView(
-                title: "电视剧订阅",
-                items: viewModel.tvSubscriptions,
-                isFirstRow: viewModel.movieSubscriptions.isEmpty,
-                loadsPageImages: true,
-                viewModel: viewModel,
-                onEdit: presentEditSheet,
-                onViewDetail: navigateToDetail,
-                onViewSourceDetail: navigateToSourceDetail
-              )
+          while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 10 * 1_000_000_000)
+            guard !Task.isCancelled else { break }
+            await SessionOperation.$isBackground.withValue(true) {
+              async let downloads: Void = viewModel.refreshDownloads()
+              await viewModel.refreshSubscriptions(forceRefresh: true)
+              await downloads
             }
           }
         }
-      }
-      .pageLoadingOverlay(viewModel.showsLoadingPlaceholder)
-      .task(id: isSelected) {
-        // 成为当前 Tab 时加载，之后每 10 秒刷新一次，跟上下载进度和状态变化。切走时任务取消，轮询不再在后台空转。
-        guard isSelected else { return }
-        await viewModel.loadData()
-
-        while !Task.isCancelled {
-          try? await Task.sleep(nanoseconds: 10 * 1_000_000_000)
-          guard !Task.isCancelled else { break }
+        // 更新日期第一次可能要等一两分钟，单独读，不挡列表和轮询。
+        .task(id: isSelected ? viewModel.calendarKey : nil) {
+          guard isSelected else { return }
           await SessionOperation.$isBackground.withValue(true) {
-            await viewModel.refreshSubscriptions(forceRefresh: true)
+            await viewModel.loadCalendar()
           }
         }
-      }
-      // 编辑订阅 Sheet
-      .onReceive(apiService.navigationResets) { _ in selectedSubscribe = nil }
-      .sheet(item: $selectedSubscribe) { selection in
-        SubscribeSheet(apiService: apiService, request: selection)
-      }
-      .navigationDestination(for: ImageNavigationEntry.self) { entry in
-        ImageNavigationDestination(entry: entry)
-      }
+        .onReceive(
+          viewModel.episodeTrials.$credentials.map(EpisodeTrialHold.holds(in:)).removeDuplicates(),
+          perform: viewModel.updateTrialHolds
+        )
+        .onReceive(apiService.navigationResets) { _ in
+          selectedSubscribe = nil
+          afterStatusDismiss = nil
+          statusCard = nil
+        }
+        .sheet(item: $statusCard, onDismiss: runAfterStatusDismiss) { card in
+          SubscriptionStatusSheet(
+            apiService: apiService,
+            viewModel: viewModel,
+            card: card,
+            onDetail: { closeStatus { navigateToDetail(for: $0) } },
+            onEdit: { closeStatus { presentEditSheet(for: $0) } }
+          )
+        }
+        // 编辑订阅 Sheet
+        .sheet(item: $selectedSubscribe) { selection in
+          SubscribeSheet(apiService: apiService, request: selection)
+        }
+        .navigationDestination(for: ImageNavigationEntry.self) { entry in
+          ImageNavigationDestination(entry: entry)
+        }
     }
     .environment(\.pageImageLifecycle, navigationCoordinator.rootLifecycle)
     .environmentObject(navigationCoordinator)
@@ -107,33 +91,93 @@ struct SubscriptionsView: View {
     }
   }
 
-  /// 没有订阅可显示：读失败时给重试，读成功但为空时说明订阅从哪里来。
-  @ViewBuilder
-  private var emptyState: some View {
-    VStack(spacing: 12) {
-      if let error = viewModel.subscriptionsLoadError {
-        Text(error)
-          .font(.headline)
-          .foregroundColor(.secondary)
-        Button("重试") {
-          Task { await viewModel.refreshSubscriptions(forceRefresh: true) }
-        }
-      } else {
-        Text("还没有订阅")
-          .font(.headline)
-          .foregroundColor(.secondary)
-        Text("在影片详情页订阅后，可以在这里查看进度、暂停或取消订阅。")
-          .font(.callout)
-          .foregroundStyle(.tertiary)
+  private var grid: some View {
+    PosterGrid(
+      imageLifecycle: navigationCoordinator.rootLifecycle,
+      listIdentity: viewModel.listIdentity,
+      items: viewModel.cards,
+      isLoading: viewModel.showsLoadingPlaceholder,
+      isLoadingMore: false,
+      hasError: viewModel.subscriptionsLoadFailed,
+      failureReason: viewModel.subscriptionsLoadError,
+      emptyText: "还没有订阅。在影片详情页订阅后，可以在这里看到它现在怎么样。",
+      onRetry: retry,
+      onLoadMore: { _ in },
+      header: { header },
+      card: { item, index, onFocus in
+        SubscriptionGridCard(
+          item: item,
+          viewModel: viewModel,
+          listIdentity: viewModel.listIdentity,
+          itemIndex: index,
+          itemCount: viewModel.cards.count,
+          imageConfigurationIdentity: apiService.imageConfigurationIdentity,
+          canViewDetails: viewModel.canViewDetails,
+          canCancelTrial: viewModel.canCancelEpisodeTrial,
+          sourceDetailTitle: sourceDetailTitle(for: item.subscribe),
+          onOpen: { statusCard = $0 },
+          onEdit: presentEditSheet,
+          onViewDetail: navigateToDetail,
+          onViewSourceDetail: navigateToSourceDetail,
+          onFocus: onFocus
+        )
+        .equatable()
       }
+    )
+  }
+
+  @ViewBuilder
+  private var header: some View {
+    if !viewModel.movieSubscriptions.isEmpty || !viewModel.tvSubscriptions.isEmpty {
+      VStack(alignment: .leading, spacing: 20) {
+        SubscriptionSummaryBar(
+          summary: viewModel.summary, selection: viewModel.group, type: viewModel.typeFilter,
+          onSelect: viewModel.select(group:), onSelectType: viewModel.select(type:))
+        // 刷新失败：保留旧列表并提示
+        if let error = viewModel.subscriptionsLoadError {
+          HStack {
+            Text("当前显示的是旧数据。\(error)")
+              .font(.body)
+              .foregroundColor(.secondary)
+            Button("重试", action: retry)
+          }
+          .focusSection()
+        }
+      }
+      // 摘要的光晕会进入下方海报，页头画在网格上面。
+      .zIndex(1)
     }
-    .frame(maxWidth: .infinity, minHeight: 400)
+  }
+
+  private func retry() {
+    Task { await viewModel.refreshSubscriptions(forceRefresh: true) }
+  }
+
+  private func sourceDetailTitle(for subscribe: Subscribe) -> String? {
+    guard apiService.accountData.bool(for: .defaultOpenTMDBDetail),
+      apiService.supportsTMDBRecognitionReporting
+    else { return nil }
+    return MediaDetailMenuPolicy.alternateDetailSourceTitle(
+      for: subscribe.navigationMediaInfo(), defaultOpenTMDBDetail: true)
   }
 
   // MARK: - 动作
 
   private func presentEditSheet(for subscribe: Subscribe) {
     selectedSubscribe = SubscriptionEditorRequest(subscribe: subscribe, origin: viewModel.subscriptionOrigin)
+  }
+
+  /// 先关状态面板，收完再用最新的订阅记录执行。
+  private func closeStatus(then action: @escaping (Subscribe) -> Void) {
+    guard let card = statusCard else { return }
+    afterStatusDismiss = { action((viewModel.card(id: card.id) ?? card).subscribe) }
+    statusCard = nil
+  }
+
+  private func runAfterStatusDismiss() {
+    let action = afterStatusDismiss
+    afterStatusDismiss = nil
+    action?()
   }
 
   private func navigateToDetail(for subscribe: Subscribe) {
@@ -166,8 +210,8 @@ struct SubscriptionsView: View {
   }
 }
 
-/// 订阅卡片的焦点值：直接用订阅编号的十进制字符串，不能带 `Optional(...)` 包装。
-enum SubscribeFocusID {
+/// 订阅卡片的标识：直接用订阅编号的十进制字符串，不能带 `Optional(...)` 包装。
+nonisolated enum SubscribeFocusID {
   static func value(for id: Int?) -> String? {
     id.map(String.init)
   }
@@ -175,147 +219,93 @@ enum SubscribeFocusID {
 
 // MARK: - 子视图
 
-private struct SubscribeSectionView: View {
-  @EnvironmentObject private var apiService: APIService
-  private var memoryOptimization = MemoryOptimizationSettings()
-  let title: String
-  let items: [Subscribe]
-  var isFirstRow: Bool = false
-  let loadsPageImages: Bool
-  @ObservedObject var viewModel: SubscriptionsViewModel
+/// 一张订阅卡。网格重新求值时，内容和位置没变的卡片直接跳过。
+private struct SubscriptionGridCard: View, Equatable {
+  let card: SubscriptionCardItem
+  let viewModel: SubscriptionsViewModel
+  let listIdentity: GridListIdentity
+  let itemIndex: Int
+  let itemCount: Int
+  let imageConfigurationIdentity: String
+  let canViewDetails: Bool
+  let canCancelTrial: Bool
+  /// 默认进 TMDB 详情时，另给一个打开原来源详情的入口。
+  let sourceDetailTitle: String?
+  let onOpen: (SubscriptionCardItem) -> Void
   let onEdit: (Subscribe) -> Void
   let onViewDetail: (Subscribe) -> Void
   let onViewSourceDetail: (Subscribe) -> Void
+  let onFocus: (Bool) -> Void
 
-  @FocusState private var focusedItemId: String?
-  @State private var hasRedirectedFocus: Bool = false
-  @State private var imageAnchorId: String?
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 0) {
-      Text(title)
-        .font(.callout)
-        .bold()
-        .foregroundStyle(.secondary)
-        .focusLiftHeaderPart()
-        .padding(.leading, 8)
-
-      if isFirstRow {
-        // 顶部焦点重定向器：确保在首次加载时来自上方的焦点进入第一个项目，然后禁用自身。
-        FocusRedirector(isEnabled: !hasRedirectedFocus) {
-          focusedItemId = SubscribeFocusID.value(for: items.first?.id)
-          hasRedirectedFocus = true
-        }
-      }
-
-      ScrollView(.horizontal, showsIndicators: false) {
-        LazyHStack(spacing: 40) {
-          ForEach(Array(items.enumerated()), id: \.element.id) { entry in
-            let index = entry.offset
-            let item = entry.element
-            SubscribeItemView(
-              item: item,
-              loadsImage: loadsPageImages
-                && ImageLoadWindow.containsHorizontalItem(
-                  at: index,
-                  itemCount: items.count,
-                  anchorIndex: imageAnchorId.flatMap { id in
-                    items.firstIndex(where: { SubscribeFocusID.value(for: $0.id) == id })
-                  },
-                  cardKind: .media,
-                  usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
-                ),
-              viewModel: viewModel,
-              trials: viewModel.episodeTrials,
-              onEdit: { onEdit(item) },
-              onViewDetail: { onViewDetail(item) },
-              onViewSourceDetail: { onViewSourceDetail(item) }
-            )
-            .focused($focusedItemId, equals: SubscribeFocusID.value(for: item.id))
-          }
-        }
-        .padding(.top, 25)
-        .padding(.bottom, 30)
-        .onChange(of: focusedItemId) { _, newId in
-          // Push 或上下文菜单可能暂时清空焦点；保留当前图片窗口锚点。
-          guard let newId else { return }
-          imageAnchorId = newId
-        }
-      }
-      .scrollClipDisabled()
-      .focusSection()
-    }
-    .focusLiftRow(cardImageSize: MediaCard.defaultPosterSize)
-  }
-}
-
-private struct SubscribeItemView: View {
-  private var apiService: APIService { viewModel.apiService }
-  let item: Subscribe
-  let loadsImage: Bool
-  @ObservedObject var viewModel: SubscriptionsViewModel
-  /// 只跟随本机试看订阅的认领、取消和了结，试看进度刷新时不重算整排订阅卡。
-  let trials: EpisodeTrialService
-  let onEdit: () -> Void
-  let onViewDetail: () -> Void
-  let onViewSourceDetail: () -> Void
   @EnvironmentObject private var notificationManager: NotificationManager
   @State private var unsubscribeTarget: Subscribe?
   @State private var showsEpisodeTrialNotice = false
-  @State private var trialHolds: Set<EpisodeTrialHold>
 
   init(
-    item: Subscribe, loadsImage: Bool, viewModel: SubscriptionsViewModel, trials: EpisodeTrialService,
-    onEdit: @escaping () -> Void, onViewDetail: @escaping () -> Void,
-    onViewSourceDetail: @escaping () -> Void
+    item: SubscriptionCardItem, viewModel: SubscriptionsViewModel, listIdentity: GridListIdentity,
+    itemIndex: Int, itemCount: Int, imageConfigurationIdentity: String,
+    canViewDetails: Bool, canCancelTrial: Bool, sourceDetailTitle: String?,
+    onOpen: @escaping (SubscriptionCardItem) -> Void, onEdit: @escaping (Subscribe) -> Void,
+    onViewDetail: @escaping (Subscribe) -> Void, onViewSourceDetail: @escaping (Subscribe) -> Void,
+    onFocus: @escaping (Bool) -> Void
   ) {
-    self.item = item
-    self.loadsImage = loadsImage
+    card = item
     self.viewModel = viewModel
-    self.trials = trials
+    self.listIdentity = listIdentity
+    self.itemIndex = itemIndex
+    self.itemCount = itemCount
+    self.imageConfigurationIdentity = imageConfigurationIdentity
+    self.canViewDetails = canViewDetails
+    self.canCancelTrial = canCancelTrial
+    self.sourceDetailTitle = sourceDetailTitle
+    self.onOpen = onOpen
     self.onEdit = onEdit
     self.onViewDetail = onViewDetail
     self.onViewSourceDetail = onViewSourceDetail
-    _trialHolds = State(initialValue: EpisodeTrialHold.holds(in: trials.credentials))
+    self.onFocus = onFocus
   }
 
-  private var sourceDetailTitle: String? {
-    guard apiService.accountData.bool(for: .defaultOpenTMDBDetail),
-      apiService.supportsTMDBRecognitionReporting
-    else { return nil }
-    return MediaDetailMenuPolicy.alternateDetailSourceTitle(
-      for: item.navigationMediaInfo(), defaultOpenTMDBDetail: true)
+  static func == (lhs: SubscriptionGridCard, rhs: SubscriptionGridCard) -> Bool {
+    lhs.listIdentity == rhs.listIdentity
+      && lhs.card == rhs.card
+      && lhs.itemIndex == rhs.itemIndex
+      && lhs.itemCount == rhs.itemCount
+      && lhs.imageConfigurationIdentity == rhs.imageConfigurationIdentity
+      && lhs.canViewDetails == rhs.canViewDetails
+      && lhs.canCancelTrial == rhs.canCancelTrial
+      && lhs.sourceDetailTitle == rhs.sourceDetailTitle
   }
+
+  private var apiService: APIService { viewModel.apiService }
+  private var item: Subscribe { card.subscribe }
+  private var isEpisodeTrial: Bool { card.trial != nil }
+  private var isCancellingTrial: Bool { card.trial == .cancelling }
 
   var body: some View {
-    let trialState = EpisodeTrialHold.state(of: item, in: trialHolds)
-    let isEpisodeTrial = trialState != nil
-    let isCancellingTrial = trialState == .cancelling
     MediaCard(
       title: item.name,
       posterUrl: item.imageURLs(using: apiService).poster,
-      typeText: isEpisodeTrial ? "试看" : formatState(item.state),
-      ratingText: nil,
+      typeText: isEpisodeTrial ? "试看" : nil,
       bottomLeftText: isCancellingTrial
         ? "取消试看中"
-        : isEpisodeTrial
-          ? item.episodeTrialTargetText : formatProgress(total: item.total_episode, lack: item.lack_episode),
-      bottomLeftSecondaryText: item.last_update?.toRelativeDateString() ?? nil,
-      source: nil,
-      loadsImage: loadsImage,
+        : isEpisodeTrial ? item.episodeTrialTargetText : card.status.text(isMovie: card.isMovie),
+      bottomLeftIcon: isEpisodeTrial ? nil : card.status.symbol,
+      emphasizesStatus: !isEpisodeTrial && card.status.needsAttention,
+      subTitleBelow: card.subtitle,
       action: {
         if isEpisodeTrial {
           showsEpisodeTrialNotice = true
         } else {
-          onEdit()
+          onOpen(card)
         }
-      }
+      },
+      onFocus: onFocus
     )
     .compositingGroup()
     .contextMenu {
       if isEpisodeTrial {
         detailActions
-        if viewModel.canCancelEpisodeTrial, !isCancellingTrial {
+        if canCancelTrial, !isCancellingTrial {
           Button(role: .destructive) {
             showsEpisodeTrialNotice = true
           } label: {
@@ -330,9 +320,8 @@ private struct SubscribeItemView: View {
       unsubscribeTarget = nil
       showsEpisodeTrialNotice = false
     }
-    .onReceive(trials.$credentials.map(EpisodeTrialHold.holds(in:)).removeDuplicates()) { holds in
-      trialHolds = holds
-      if let target = unsubscribeTarget, EpisodeTrialHold.state(of: target, in: holds) != nil {
+    .onChange(of: isEpisodeTrial) { _, isTrial in
+      if isTrial, unsubscribeTarget != nil {
         unsubscribeTarget = nil
         showsEpisodeTrialNotice = true
       }
@@ -351,7 +340,7 @@ private struct SubscribeItemView: View {
     }
     .episodeTrialNotice(
       isPresented: $showsEpisodeTrialNotice, context: .manage, isCancelling: isCancellingTrial,
-      canCancel: viewModel.canCancelEpisodeTrial
+      canCancel: canCancelTrial
     ) {
       cancelEpisodeTrial()
     }
@@ -370,16 +359,16 @@ private struct SubscribeItemView: View {
 
   @ViewBuilder
   private var detailActions: some View {
-    if viewModel.canViewDetails {
+    if canViewDetails {
       Button {
-        onViewDetail()
+        onViewDetail(item)
       } label: {
         Label("详情", systemImage: AppSymbol.details)
       }
 
       if let sourceDetailTitle {
         Button {
-          onViewSourceDetail()
+          onViewSourceDetail(item)
         } label: {
           Label(sourceDetailTitle, systemImage: AppSymbol.details)
         }
@@ -391,7 +380,7 @@ private struct SubscribeItemView: View {
   private var actionMenu: some View {
     // 1. 编辑订阅
     Button {
-      onEdit()
+      onEdit(item)
     } label: {
       Label("编辑订阅", systemImage: AppSymbol.editSubscription)
     }
@@ -509,23 +498,23 @@ private struct SubscribeItemView: View {
     guard !(error is CancellationError) else { return }
     notificationManager.show(message: APIError.failureText(error, fallback: "订阅请求失败，请稍后重试。"), type: .error)
   }
+}
 
-  // 辅助格式化函数
-  func formatProgress(total: Int?, lack: Int?) -> String? {
-    guard let total = total, total > 0 else { return nil }
-    if let lack = lack, lack > 0 {
-      return "\(total - lack) / \(total)"
-    }
-    return "已完结"
-  }
-
-  func formatState(_ state: String?) -> String? {
-    switch state {
-    case "N": return "新"
-    case "R": return "阅"
-    case "P": return "待"
-    case "S": return "停"
-    default: return state
+extension SubscriptionStatus {
+  /// 卡片左下角和状态面板用同一个图标。
+  var symbol: String? {
+    switch self {
+    case .noResource: AppSymbol.subscriptionNoResource
+    case .searchFailed: AppSymbol.warning
+    case .searching: AppSymbol.search
+    case .queued: AppSymbol.subscriptionQueued
+    case .downloading(let progress): progress.isPaused ? AppSymbol.pause : AppSymbol.download
+    case .submitted: AppSymbol.download
+    case .upcoming: AppSymbol.subscriptionUpcoming
+    case .paused: AppSymbol.subscriptionPaused
+    case .pending: AppSymbol.subscriptionPending
+    case .waiting: AppSymbol.subscriptionWaiting
+    case .checking: nil
     }
   }
 }

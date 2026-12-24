@@ -74,7 +74,7 @@
 ### 订阅日历与特殊季显示
 
 - 来源：Web 在订阅日历、特殊季标签、订阅进度展示上有持续优化；`v3.2.12` 给 `CalendarSubscription` 增加可选 `start_episode`，并把 `completed_episode` 的派生计算改为把起始集之前的集数视为无需下载，不再重复计入缺集（同时影响订阅列表和 `/subscribe/calendar` 的响应值）。`v3.3.6`（`a3b643811`）把 `/subscribe/calendar` 的电影日期改为优先取 TMDB `release_dates` 中 `type=4` 的数字发行日、缺失才回退 `release_date`，响应字段和类型不变。
-- 当前判断：目前不是 TV 端兼容阻断；订阅核心契约仍由 `docs/subscription-compatibility-checklist.md` 维护。TV 没有日历视图，订阅卡片上的 `completed_episode` 是原值透传，v3.2.12 只是让该值更准确。
+- 当前判断：目前不是 TV 端兼容阻断；订阅核心契约仍由 `docs/subscription-compatibility-checklist.md` 维护。TV 还没有日历视图，只用 `/subscribe/calendar` 判断订阅卡片的更新日期和缺集，契约见上述清单；已下载集数由 `total_episode` 减 `lack_episode` 得出，不用 `completed_episode`。
 - 可评估方向：
   - 是否增加 TV 端订阅日历视图。若跟进，必须用 `start_episode` 过滤起始集之前的日期和集号，并按 `>= v3.2.12` 门禁；低于该版本没有该字段，不能自行从 `total_episode`/`lack_episode` 反推。
   - 未来接入日历要接受电影日期的两种口径：`v3.3.6` 起是数字发行日，更低版本是院线首映日；字段本身无需版本门禁，展示时不要自行推算或改写后端给的日期。

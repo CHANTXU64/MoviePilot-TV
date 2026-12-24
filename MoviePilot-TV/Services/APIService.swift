@@ -4224,6 +4224,74 @@ class APIService: ObservableObject {
     }
   }
 
+  /// 订阅日历的起始版本。
+  nonisolated static let subscriptionCalendarMinimumVersion = "v3.2.1"
+  /// 订阅活动的起始版本。
+  nonisolated static let subscriptionActivityMinimumVersion = "v3.1.5"
+
+  /// 一段日期内各订阅的更新日期，包含 `start`、不包含 `end`，最多 93 天。
+  /// - 对应前端: `MoviePilot-Frontend/src/views/subscribe/FullCalendarView.vue`
+  /// - 应用场景: 订阅卡片写「今天更新」，以及判断播出过的集有没有下到。
+  /// - 备注: 后端第一次要逐部查元数据，很慢，等待时间和 Web 一样放到 120 秒。
+  func fetchSubscriptionCalendar(start: String, end: String, cacheKey: String) async throws -> [SubscriptionCalendarEvent] {
+    try await sessionCachedValue(
+      sessionScope.subscriptionCalendarCache, key: "\(start)|\(end)|\(cacheKey)"
+    ) { [weak self] in
+      var events: [SubscriptionCalendarEvent] = []
+      var received = 0
+      var page = 1
+      while true {
+        guard let self else { throw CancellationError() }
+        let endpoint = try self.buildEndpoint(
+          path: "/subscribe/calendar",
+          params: ["start": start, "end": end, "page": String(page), "count": "200"])
+        let data = try await self.bearerRequest(endpoint: endpoint, timeoutInterval: 120)
+        let result = try await self.decodeOrUnwrap(SubscriptionCalendarPage.self, from: data)
+        events += result.items
+        received += result.receivedCount
+        guard result.receivedCount > 0, received < result.total else { return events }
+        page += 1
+      }
+    }
+  }
+
+  /// 一条订阅的活动记录，新的在前。
+  /// - 对应前端: `MoviePilot-Frontend/src/components/dialog/SubscribeActivityDialog.vue`
+  /// - 应用场景: 订阅状态面板的「最近活动」和没有下载的原因。
+  func fetchSubscriptionActivity(
+    id: Int, kind: String? = nil, before cursor: String? = nil, limit: Int
+  ) async throws -> SubscriptionActivityPage {
+    let endpoint = try buildEndpoint(
+      path: "/subscribe/\(id)/activity", params: ["kind": kind, "before": cursor, "limit": String(limit)])
+    let data = try await bearerRequest(endpoint: endpoint)
+    return try await decodeOrUnwrap(SubscriptionActivityPage.self, from: data)
+  }
+
+  /// 一条剧集订阅里已经有下载文件或媒体库文件的集。
+  /// - 对应前端: `MoviePilot-Frontend/src/components/dialog/SubscribeFilesDialog.vue`
+  /// - 应用场景: 订阅之前就在媒体库里的集不在订阅记录里，状态面板要靠它才知道是哪几集。
+  func fetchSubscriptionObtainedEpisodes(id: Int) async throws -> Set<Int> {
+    struct Files: Decodable {
+      struct Episode: Decodable {
+        let download: [JSONValue]?
+        let library: [JSONValue]?
+      }
+      let episodes: [String: Episode]
+    }
+    let data = try await bearerRequest(endpoint: "/subscribe/files/\(id)")
+    let files = try await decodeOrUnwrap(Files.self, from: data)
+    return Set(files.episodes.compactMap { key, episode in
+      (episode.download ?? []).isEmpty && (episode.library ?? []).isEmpty ? nil : Int(key)
+    })
+  }
+
+  /// 全部下载器里正在下载的任务。
+  /// - 应用场景: 订阅卡片上的下载进度。不传下载器名称时后端合并返回全部下载器的任务。
+  func fetchSubscriptionDownloads() async throws -> [SubscriptionDownloadTask] {
+    let data = try await bearerRequest(endpoint: "/download/")
+    return try await decodeOrUnwrap([LossyDecodable<SubscriptionDownloadTask>].self, from: data).compactMap(\.value)
+  }
+
   /// 添加下载任务
   /// - 对应前端: MoviePilot-Frontend/src/components/dialog/AddDownloadDialog.vue
   /// - 应用场景: 在资源搜索结果中选择特定条目后，将其推送到后端下载器执行下载。
