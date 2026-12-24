@@ -22,6 +22,8 @@ final class SearchSuggestionStore: ObservableObject {
   private(set) var diskReadAttempts = 0
 
   private final class Partition {
+    nonisolated deinit {}
+
     var index = SearchSuggestionIndex()
     var loaded = false
     var failed = false

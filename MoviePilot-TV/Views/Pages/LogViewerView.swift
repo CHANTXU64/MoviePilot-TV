@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct LogViewerView: View {
+  let isRecordingShared: Bool
   @ObservedObject var viewModel: LogViewerViewModel
   var focusedItem: FocusState<SystemSettingsFocus?>.Binding
   @Binding var selectedRecord: LogRecord?
@@ -9,9 +10,11 @@ struct LogViewerView: View {
     ScrollView(.vertical) {
       LazyVStack(alignment: .leading, spacing: 28) {
         VStack(alignment: .leading, spacing: 0) {
-          Toggle("记录日志", isOn: $viewModel.isRecordingEnabled)
-            .font(.body.bold())
-            .focused(focusedItem, equals: .logRecording)
+          Toggle(isOn: $viewModel.isRecordingEnabled) {
+            SettingTitle("记录日志", isShared: isRecordingShared)
+          }
+          .font(.body.bold())
+          .focused(focusedItem, equals: .logRecording)
 
           Color.clear
             .frame(maxWidth: .infinity)

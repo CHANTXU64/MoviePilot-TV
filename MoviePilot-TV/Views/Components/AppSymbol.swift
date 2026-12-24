@@ -101,6 +101,8 @@ nonisolated enum AppSymbol {
   static let progress = "checklist"
   static let transferMode = "arrow.right.doc.on.clipboard"
   static let account = "person.crop.circle"
+  /// 所有账号共用的设置。
+  static let sharedByAccounts = "person.2.badge.gearshape.fill"
   static let addAccount = "person.crop.circle.badge.plus"
   static let signOut = "rectangle.portrait.and.arrow.right"
   /// 切换到另一个账号：和播放中切换版本同一个图标。

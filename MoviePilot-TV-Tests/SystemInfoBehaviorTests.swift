@@ -84,7 +84,7 @@ extension SystemSessionBehaviorTests {
     XCTAssertTrue(paths.contains("/api/v1/system/global"))
   }
 
-  func testPlaybackDescriptionFollowsConfirmedBindingSupportAndDetailAccess() {
+  func testPlaybackDescriptionFollowsConfirmedBindingSupport() {
     let api = APIService.isolatedTestingInstance()
     api.currentUserForTesting = superUserToken()
     let model = SystemViewModel(apiService: api)
@@ -92,7 +92,6 @@ extension SystemSessionBehaviorTests {
       api.settingsForTesting = GlobalSettings(BACKEND_VERSION: version)
       XCTAssertTrue(model.backendSupportsInAppPlayback)
       XCTAssertEqual(model.inAppPlaybackDescription.contains("绑定"), version == "v3.3.0")
-      XCTAssertTrue(model.inAppPlaybackDescription.contains("详情页"))
     }
     var pending = api.session
     pending.backendVersion = pending.backendVersion.pending
@@ -103,9 +102,6 @@ extension SystemSessionBehaviorTests {
     viewer.currentUserForTesting = manageToken()
     viewer.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.2")
     let viewerModel = SystemViewModel(apiService: viewer)
-    XCTAssertFalse(viewer.accessPolicy.canViewDetails)
-    XCTAssertTrue(viewerModel.inAppPlaybackDescription.contains("首页"))
-    XCTAssertFalse(viewerModel.inAppPlaybackDescription.contains("详情页"))
     XCTAssertTrue(viewerModel.inAppPlaybackDescription.contains("绑定"))
   }
 

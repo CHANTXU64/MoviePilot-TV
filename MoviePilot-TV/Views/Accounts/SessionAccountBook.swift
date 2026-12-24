@@ -12,7 +12,6 @@ final class SessionAccountBook: AccountBook {
   private(set) var accounts: [AccountSummary] = []
   private(set) var currentAccountID: UUID?
   private(set) var lastUsedAccountID: UUID?
-  private(set) var activatingAccountID: UUID?
   private(set) var awaitsLaunchSelection = false
   private(set) var signInTarget: AccountSummary?
   var selectsAccountAtLaunch: Bool {
@@ -40,7 +39,6 @@ final class SessionAccountBook: AccountBook {
     }
     currentAccountID = manager.session.token != nil ? manager.indexedAccountID : nil
     lastUsedAccountID = index.lastUsedID
-    activatingAccountID = manager.restoringAccountID
     awaitsLaunchSelection = manager.awaitsLaunchSelection
     let rows = index.accounts.map { row in
       AccountSummary(

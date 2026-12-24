@@ -217,12 +217,17 @@ extension PresentationReadyAction {
 
   /// 控制器树里第一个被 present 的控制器。用访问集合防重复、不按深度截断：
   /// 截断会让「判定说有模态」和「日志写无模态」同时成立。
+  /// 搜索页的 `UISearchController` 由系统一直 present 着，离开搜索页也不收起，它本身不算弹窗；
+  /// 从搜索页弹出的弹窗挂在它上面，所以仍要继续往里找。
   @MainActor static func firstPresentedController(in root: UIViewController?) -> UIViewController? {
     var visited: Set<ObjectIdentifier> = []
     var stack: [UIViewController] = root.map { [$0] } ?? []
     while let controller = stack.popLast() {
       guard visited.insert(ObjectIdentifier(controller)).inserted else { continue }
-      if let presented = controller.presentedViewController { return presented }
+      if let presented = controller.presentedViewController {
+        guard presented is UISearchController else { return presented }
+        stack.append(presented)
+      }
       stack.append(contentsOf: controller.children)
     }
     return nil

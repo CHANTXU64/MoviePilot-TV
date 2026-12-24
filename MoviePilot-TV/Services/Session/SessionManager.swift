@@ -162,7 +162,6 @@ final class SessionManager: ObservableObject {
   private(set) var awaitsLaunchSelection = false
   private(set) var acceptsLaunchLink = false
   private(set) var signInTarget: UUID?
-  private(set) var restoringAccountID: UUID?
   private(set) var restorationRequest: UUID?
   private(set) var manualSwitch = false
   private(set) var unreadableAccounts = Set<UUID>()
@@ -225,7 +224,6 @@ final class SessionManager: ObservableObject {
     current.sessionManager = self
     if session.token != nil {
       resumeCredentials(initial)
-      if retainsAccounts { restoringAccountID = indexedAccountID }
     } else if retainsAccounts, !waits, store.hasIndex {
       if let failed = store.index.account(store.index.restoreID) {
         unreadableAccounts.insert(failed.id)
@@ -269,7 +267,9 @@ final class SessionManager: ObservableObject {
     fromLoginPage: Bool = false, target: StoredAccount? = nil
   ) async throws -> Token {
     current.authRecovery.cancelRenewal()
-    return try await performLogin(username: username, password: password, serverURL: serverURL,
+    // MP 按用户名精确匹配，多出的空格会被当成另一个用户，开启辅助认证时还会自动新建它。
+    return try await performLogin(username: username.trimmingCharacters(in: .whitespacesAndNewlines),
+      password: password, serverURL: serverURL,
       fromLoginPage: fromLoginPage, renewing: false, attempt: UUID(), target: target)
   }
 
@@ -379,7 +379,7 @@ final class SessionManager: ObservableObject {
     }
     // 退出只清理这次登录已打开的分区。凭据被拒后重新登录可能没有稳定账号编号。
     if let account = current.accountData.searchAccount {
-      accountData.clearSearchRecords(for: account, onLogout: true)
+      accountData.clearSearchRecords(for: account)
     }
     signInTarget = retainsAccounts && store.index.accounts.count == 1 ? indexedAccountID : nil
     loginDraft = nil
@@ -584,7 +584,6 @@ final class SessionManager: ObservableObject {
       }
       awaitsLaunchSelection = false
       acceptsLaunchLink = false
-      restoringAccountID = nil
       manualSwitch = false
     }
     defer {
@@ -900,7 +899,6 @@ extension SessionManager {
   }
 
   func finishAccountRestoration() {
-    restoringAccountID = nil
     manualSwitch = false
     accountUpdates.send()
   }
@@ -942,7 +940,6 @@ extension SessionManager {
     awaitsLaunchSelection = false
     acceptsLaunchLink = false
     manualSwitch = !fromLaunchCard
-    restoringAccountID = id
     restorationRequest = initial.state.instanceID
     signInTarget = nil
     unreadableAccounts.remove(id)

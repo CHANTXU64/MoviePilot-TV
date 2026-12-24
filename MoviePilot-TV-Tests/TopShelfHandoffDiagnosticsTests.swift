@@ -48,6 +48,40 @@ final class TopShelfHandoffDiagnosticsTests: XCTestCase {
     XCTAssertTrue(PresentationReadyAction.firstPresentedController(in: root) === presented)
   }
 
+  private final class StubSearchController: UISearchController {
+    var stubPresented: UIViewController?
+    override var presentedViewController: UIViewController? { stubPresented }
+  }
+
+  /// 搜索页的搜索控制器离开后仍被 present 着，不能当成弹窗，否则设置返回键和主屏卡片一直被挡住。
+  func testFirstPresentedControllerIgnoresSearchController() {
+    let root = UIViewController()
+    let searchPage = StubPresentingController()
+    searchPage.stubPresented = StubSearchController(searchResultsController: UIViewController())
+    root.addChild(searchPage)
+    root.addChild(UIViewController())
+    XCTAssertNil(PresentationReadyAction.firstPresentedController(in: root))
+  }
+
+  /// 搜索控制器之后和之上的真弹窗仍要找到。
+  func testFirstPresentedControllerFindsModalBesideOrAboveSearchController() {
+    let root = UIViewController()
+    let settingsPage = StubPresentingController()
+    let searchPage = StubPresentingController()
+    let search = StubSearchController(searchResultsController: UIViewController())
+    searchPage.stubPresented = search
+    root.addChild(settingsPage)
+    root.addChild(searchPage)
+
+    let modal = UIViewController()
+    settingsPage.stubPresented = modal
+    XCTAssertTrue(PresentationReadyAction.firstPresentedController(in: root) === modal)
+
+    settingsPage.stubPresented = nil
+    search.stubPresented = modal
+    XCTAssertTrue(PresentationReadyAction.firstPresentedController(in: root) === modal)
+  }
+
   func testDescribingReportsWindowIndexAndUnloadedState() {
     let modal = PresentationReadyAction.PresentedModal(
       windowIndex: 3, controller: UIViewController())

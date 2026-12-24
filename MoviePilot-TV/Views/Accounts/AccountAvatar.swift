@@ -5,35 +5,47 @@ import UIKit
 struct AccountAvatar: View {
   let account: AccountSummary
   let size: CGFloat
-  @State private var decoded: UIImage?
-  @State private var decodedURL: URL?
+  /// 解码过的头像。缩略图内容变化后文件名也会变，按地址共用不会拿到旧图；
+  /// 同一头像再次出现时直接显示，不先闪一下首字母。
+  private static let decodedImages = NSCache<NSURL, UIImage>()
+  @State private var decoded: (url: URL, image: UIImage)?
+
+  private var image: UIImage? {
+    guard let url = account.avatar else { return nil }
+    if let decoded, decoded.url == url { return decoded.image }
+    return Self.decodedImages.object(forKey: url as NSURL)
+  }
 
   var body: some View {
     ZStack {
-      Circle()
-        .fill(Self.color(for: account.id))
-      Text(Self.initial(of: account.username))
-        .font(.system(size: size * 0.44, weight: .semibold))
-        .foregroundStyle(.white)
-
-      if let decoded, decodedURL == account.avatar {
-        Image(uiImage: decoded)
+      // 首字母不垫在头像下面，否则淡入淡出时会透出来。
+      if let image {
+        Image(uiImage: image)
           .resizable()
           .aspectRatio(contentMode: .fill)
+      } else {
+        Circle()
+          .fill(Self.color(for: account.id))
+        Text(Self.initial(of: account.username))
+          .font(.system(size: size * 0.44, weight: .semibold))
+          .foregroundStyle(.white)
       }
     }
     .frame(width: size, height: size)
     .clipShape(Circle())
     .accessibilityHidden(true)
     .task(id: account.avatar) {
-      decoded = nil
       guard let url = account.avatar, url.isFileURL else { return }
-      let image = await Task.detached(priority: .userInitiated) {
+      if let image {
+        decoded = (url, image)
+        return
+      }
+      let loaded = await Task.detached(priority: .userInitiated) {
         UIImage(contentsOfFile: url.path)?.preparingForDisplay()
       }.value
-      guard !Task.isCancelled else { return }
-      decodedURL = url
-      decoded = image
+      guard let loaded, !Task.isCancelled else { return }
+      Self.decodedImages.setObject(loaded, forKey: url as NSURL)
+      decoded = (url, loaded)
     }
   }
 
@@ -90,10 +102,12 @@ struct AccountRowLabel: View {
   let account: AccountSummary
   var avatarSize: CGFloat = 64
   var accessory: Accessory = .none
+  @Environment(\.isFocused) private var isFocused
 
   var body: some View {
     HStack(spacing: 24) {
       AccountAvatar(account: account, size: avatarSize)
+        .accountSpinnerSpot(account.id)
 
       VStack(alignment: .leading, spacing: 4) {
         Text(account.username)
@@ -123,7 +137,9 @@ struct AccountRowLabel: View {
   private var subtitle: Text {
     let base = Text(account.subtitle).foregroundStyle(.secondary)
     guard account.needsSignIn else { return base }
-    return base + Text(" · 需要重新登录").foregroundStyle(.orange)
+    // 聚焦时底色变白，橙色看不清，改用和用户名一样的深色。
+    return base + Text(" · 需要重新登录")
+      .foregroundStyle(isFocused ? AnyShapeStyle(.primary) : AnyShapeStyle(.orange))
   }
 }
 
@@ -135,7 +151,8 @@ struct AccountSettingsPreview: View {
 
   var body: some View {
     VStack(spacing: 0) {
-      AccountAvatar(account: account, size: showsDetails ? 220 : 260)
+      // 设置首页和账号页用同一尺寸，进出账号页时头像和名字留在原位。
+      AccountAvatar(account: account, size: 240)
 
       Text(account.username)
         .font(.title3.bold())

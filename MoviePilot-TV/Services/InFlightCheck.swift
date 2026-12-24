@@ -5,6 +5,8 @@ import Foundation
 /// 这样设置页重建时既不会拿旧缓存干等，也不会重复请求或让旧结果覆盖新结果。
 @MainActor
 final class InFlightCheck<Value: Sendable> {
+  nonisolated deinit {}
+
   private var tasks: [String: Task<Value, Never>] = [:]
 
   func run(_ key: String, operation: @escaping @MainActor () async -> Value) async -> Value {
