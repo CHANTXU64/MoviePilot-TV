@@ -1,4 +1,5 @@
 import Combine
+import SwiftUI
 import XCTest
 
 @testable import MoviePilot_TV
@@ -302,6 +303,40 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     model.paginator.startRefresh()
     try await waitUntil { self.stub.queries("/browse").count == 3 }
     XCTAssertEqual(stub.queries(path).count, first + 1, "主动刷新重新核对目录")
+  }
+
+  func testGridCardStopsFocusWorkUnderPushedCollectionAndReactivatesOnPop() throws {
+    let api = makeService()
+    let home = HomeViewModel(apiService: api)
+    let library = try library()
+    let item = try XCTUnwrap(MediaServerPlayItem(
+      try decode(MediaServerBrowseItem.self,
+        #"{"item_id":"1","item_type":"Movie","title":"片名","media_type":"电影"}"#), in: library.info))
+    let navigation = ImageNavigationCoordinator(apiService: api)
+    defer { navigation.retire() }
+    navigation.setStackPresentation(isSelected: true, scenePhase: .active)
+    let entry = navigation.push(MediaLibraryBrowseRequest(library: library))
+    let lifecycle = navigation.lifecycle(for: entry)
+    let list = GridListIdentity.make()
+    func card() -> MediaLibraryGridCard {
+      MediaLibraryGridCard(
+        viewModel: home, item: item, library: library, listIdentity: list, itemIndex: 0, itemCount: 1,
+        imageConfigurationIdentity: api.imageConfigurationIdentity, pagePhase: lifecycle.phase,
+        onPlay: { _ in }, onOpenCollection: {}, onFocus: { _ in })
+    }
+    let visible = card()
+    XCTAssertTrue(visible.body.isPageActive)
+    let collection = try XCTUnwrap(MediaServerPlayItem(
+      try decode(MediaServerBrowseItem.self,
+        #"{"item_id":"9","item_type":"BoxSet","title":"合集"}"#), in: library.info))
+    navigation.push(MediaLibraryBrowseRequest(library: library, collection: collection))
+    XCTAssertTrue(navigation.isStackInteractive)
+    let covered = card()
+    XCTAssertNotEqual(visible, covered)
+    XCTAssertFalse(covered.body.isPageActive)
+    navigation.path.removeLast()
+    XCTAssertEqual(card(), visible)
+    XCTAssertTrue(card().body.isPageActive)
   }
 
   func testSearchRechecksServerEvenWhileHomePollingIsPaused() async throws {
@@ -678,6 +713,99 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertEqual(stub.queries("/browse").count, 2)
   }
 
+  func testUnknownLibrarySizeOnlyHidesAnEmptyRowForTheCurrentVisit() async throws {
+    let rows = MediaLibraryRowsModel(apiService: makeService())
+    let unknown = try library(count: nil)
+    stub.respond("/browse", Self.page(0..<0, hasMore: false))
+    await rows.load(unknown)
+    XCTAssertTrue(rows.isHidden(unknown))
+    rows.setNeedsReload()
+    XCTAssertFalse(rows.isHidden(unknown))
+    stub.respond("/browse", Self.page(0..<1, hasMore: false))
+    await rows.prefetch(unknown)
+    XCTAssertEqual(rows.row(for: unknown).items.map(\.title), ["片0"])
+    XCTAssertFalse(rows.isHidden(unknown))
+    await rows.load(unknown)
+    XCTAssertEqual(stub.queries("/browse").count, 2, "新一轮预取和可见行共用请求")
+  }
+
+  func testLibraryListDoesNotReportRetiredServerAsFailure() async throws {
+    let api = makeService()
+    let list = MediaLibraryListModel(apiService: api)
+    let old = server()
+    let other = server("异地")
+    stub.respond("/library", #"{"success":true,"data":[{"id":"17","name":"电影","type":"电影"}]}"#)
+    _ = api.sessionScope.playbackCoordinator.serverPoolForTesting.catalog(
+      in: LibraryStub.configurations.filter { $0.name != old.name })
+    await list.load([old, other])
+    XCTAssertTrue(list.failures.isEmpty)
+    XCTAssertEqual(list.libraries.map(\.server), [other])
+    XCTAssertFalse(list.hasMultipleServers)
+    XCTAssertFalse(list.isLoading)
+  }
+
+  func testLastLibraryResponseAfterServerRemovalDropsOldLibrariesAndFailure() async throws {
+    let api = makeService()
+    let list = MediaLibraryListModel(apiService: api)
+    let old = server(), other = server("异地")
+    let body = #"{"success":true,"data":[{"id":"17","name":"电影","type":"电影"}]}"#
+    stub.respond("/library", body)
+    await list.load([old])
+    api.sessionScope.mediaServerLibrariesCache.invalidate(old)
+    stub.respond("/library", nil)
+    await list.load([old])
+    XCTAssertEqual(list.libraries.map(\.server), [old], "暂时失败仍保留上次读到的库")
+    XCTAssertEqual(list.failures.map(\.server), [old.name])
+
+    stub.respond("/library", body)
+    _ = try await api.fetchMediaServerLibraries(server: other)
+    let reads = stub.queries("/library").count
+    let gate = stub.holdNextLibrary()
+    defer { gate.signal() }
+    let retry = Task { await list.load([old, other]) }
+    try await waitUntil { self.stub.queries("/library").count > reads && list.libraries.map(\.server) == [old, other] }
+    XCTAssertTrue(list.hasMultipleServers)
+    _ = api.sessionScope.playbackCoordinator.serverPoolForTesting.catalog(
+      in: LibraryStub.configurations.filter { $0.name != old.name })
+    gate.signal()
+    await retry.value
+
+    XCTAssertEqual(list.libraries.map(\.server), [other])
+    XCTAssertTrue(list.failures.isEmpty)
+    XCTAssertFalse(list.hasMultipleServers)
+  }
+
+  func testEarlierLibraryLoadCannotRestoreRemovedServers() async throws {
+    let list = MediaLibraryListModel(apiService: makeService())
+    let first = server(), second = server("异地")
+    stub.respond("/library", #"{"success":true,"data":[{"id":"1","name":"电影","type":"电影"}]}"#)
+    let gate = stub.holdNextLibrary()
+    defer { gate.signal() }
+    let old = Task { await list.load([first]) }
+    try await waitUntil { self.stub.queries("/library").count == 1 }
+    await list.load([second])
+    XCTAssertEqual(list.libraries.map(\.server), [second])
+    gate.signal()
+    await old.value
+    XCTAssertEqual(list.libraries.map(\.server), [second])
+  }
+
+  func testSettingsLoadDoesNotPublishAfterSessionInvalidation() async throws {
+    let api = makeService()
+    let list = MediaLibraryListModel(apiService: api)
+    stub.respond("/library", #"{"success":true,"data":[]}"#)
+    let gate = stub.holdNextLibrary()
+    defer { gate.signal() }
+    let load = Task { await list.loadForSettings() }
+    try await waitUntil { !self.stub.queries("/library").isEmpty }
+    api.invalidate()
+    gate.signal()
+    await load.value
+    XCTAssertTrue(list.isLoading)
+    XCTAssertEqual(list.settingsState, .loading, "已失效的页面不再发布读取完成或错误状态")
+    XCTAssertTrue(list.failures.isEmpty)
+  }
+
   func testRowsHideEmptyLibrariesAndKeepItemsWhenReloadFails() async throws {
     let model = MediaLibraryRowsModel(apiService: makeService())
     let library = try library()
@@ -779,6 +907,20 @@ private final class LibraryStub: @unchecked Sendable {
   private var fixed: [String: String?] = [:]
   private var custom: Handler?
   private var nextGate: DispatchSemaphore?
+  private var libraryGate: DispatchSemaphore?
+
+  func holdNextLibrary() -> DispatchSemaphore {
+    let gate = DispatchSemaphore(value: 0)
+    lock.withLock { libraryGate = gate }
+    return gate
+  }
+
+  func takeLibraryGate() -> DispatchSemaphore? {
+    lock.withLock {
+      defer { libraryGate = nil }
+      return libraryGate
+    }
+  }
 
   func holdNextBrowse() -> DispatchSemaphore {
     let gate = DispatchSemaphore(value: 0)
@@ -807,6 +949,7 @@ private final class LibraryStub: @unchecked Sendable {
       fixed = [:]
       custom = nil
       nextGate = nil
+      libraryGate = nil
     }
   }
 
@@ -839,7 +982,11 @@ private final class LibraryURLProtocol: URLProtocol {
     let path = url.path.replacingOccurrences(of: "/api/v1/mediaserver", with: "")
     let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
     let query = Dictionary(items.map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { first, _ in first })
-    let gate = path == "/browse" ? Self.stub.takeGate() : nil
+    let gate: DispatchSemaphore? = switch path {
+    case "/browse": Self.stub.takeGate()
+    case "/library": Self.stub.takeLibraryGate()
+    default: nil
+    }
     let body = Self.stub.body(path, query)
     if let gate {
       let reply = DispatchWorkItem { [weak self] in self?.respond(url, body: body) }

@@ -63,6 +63,7 @@ struct MediaLibraryBrowseView: View {
           itemIndex: index,
           itemCount: paginator.items.count,
           imageConfigurationIdentity: apiService.imageConfigurationIdentity,
+          pagePhase: imageLifecycle.phase,
           onPlay: { play($0, from: item) },
           onOpenCollection: {
             navigationCoordinator.push(MediaLibraryBrowseRequest(library: library, collection: item))
@@ -159,7 +160,7 @@ private struct GridPlaybackFocusReturn: View {
 }
 
 /// 网格重新求值时，内容和位置没变的卡片直接跳过。
-private struct MediaLibraryGridCard: View, Equatable {
+struct MediaLibraryGridCard: View, Equatable {
   let viewModel: HomeViewModel
   let item: MediaServerPlayItem
   let library: MediaLibrary
@@ -167,6 +168,7 @@ private struct MediaLibraryGridCard: View, Equatable {
   let itemIndex: Int
   let itemCount: Int
   let imageConfigurationIdentity: String
+  let pagePhase: PageImagePhase
   let onPlay: (PlaybackTarget) -> Void
   let onOpenCollection: () -> Void
   let onFocus: (Bool) -> Void
@@ -178,9 +180,10 @@ private struct MediaLibraryGridCard: View, Equatable {
       && lhs.itemIndex == rhs.itemIndex
       && lhs.itemCount == rhs.itemCount
       && lhs.imageConfigurationIdentity == rhs.imageConfigurationIdentity
+      && lhs.pagePhase == rhs.pagePhase
   }
 
-  var body: some View {
+  var body: MediaServerPosterCard {
     MediaServerPosterCard(
       viewModel: viewModel,
       item: item,
@@ -189,7 +192,8 @@ private struct MediaLibraryGridCard: View, Equatable {
       loadsImage: true,
       onPlay: onPlay,
       onOpenCollection: onOpenCollection,
-      onFocus: onFocus
+      onFocus: onFocus,
+      isPageActive: pagePhase == .active
     )
   }
 }

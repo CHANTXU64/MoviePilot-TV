@@ -18,6 +18,14 @@ struct LibraryCardFocus: Equatable {
 nonisolated enum FocusedMedia: Sendable {
   case work(Int?)
   case item(ServerMediaItem)
+
+  /// 已随预热返回的作品编号，单集自身的外部编号不能用于整剧。
+  var knownWorkID: Int? {
+    switch self {
+    case .work(let id): id
+    case .item(let file): LibraryItemLink(item: file)?.tmdbID
+    }
+  }
 }
 
 /// 同一会话只有一张当前焦点卡。两个时限都从获焦时刻起算，补图消费预热结果。

@@ -128,6 +128,16 @@ enum PlaybackMetadataLookup {
     return Resolution(metadata: metadata, workTMDBID: MediaIdentifier.validNumericIdentifier(detail.tmdb_id))
   }
 
+  /// 单集自身的外部编号属于这一集。详情、识别和预热都要从所属整剧读取作品编号。
+  static func seriesItem(
+    for item: ServerMediaItem, on connection: any MediaServerConnection, scope: PlaybackScope
+  ) async -> ServerMediaItem? {
+    guard scope.canContinue, let seriesID = item.seriesID,
+      let series = try? await connection.item(id: seriesID, timeout: MediaServerHTTP.quickTimeout),
+      scope.canContinue, series.id == seriesID, series.kind == .series else { return nil }
+    return series
+  }
+
   /// 单集所属整剧的 MoviePilot 详情：按 `SeriesId` 取服务器上的整剧条目，再按它的外部编号查详情。
   /// `media` 是详情页已有的详情，类型对得上就直接用。认不出整剧时 nil。
   /// 播放界面信息和「继续观看」的队列上下文共用这一跳。
@@ -140,10 +150,7 @@ enum PlaybackMetadataLookup {
     if media?.type == "电视剧" {
       series = nil
     } else {
-      guard let seriesID = item.seriesID,
-        let found = try? await connection.item(id: seriesID, timeout: MediaServerHTTP.quickTimeout)
-      else { return nil }
-      guard scope.canContinue, found.id == seriesID, found.kind == .series else { return nil }
+      guard let found = await seriesItem(for: item, on: connection, scope: scope) else { return nil }
       series = found
       if let id = MediaIdentifier.validNumericIdentifier(found.externalIDs["tmdb"].flatMap(Int.init)) {
         foundTMDBID(id)

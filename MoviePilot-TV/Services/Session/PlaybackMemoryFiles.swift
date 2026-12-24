@@ -116,7 +116,7 @@ struct PlaybackMemoryFiles {
           }
           let data = packed ? legacy : try PlaybackMemoryCodec.packed(legacy)
           guard packed || PlaybackMemoryCodec.json(from: data) == legacy else { throw CocoaError(.fileReadCorruptFile) }
-          try write(data, to: url, legacyKey: key)
+          try write(data, to: url, legacyKey: key, trackLoss: true)
         } catch {
           Logger.warning("[Playback] 播放记忆迁移未完成，保留旧值供下次启动重试")
         }
@@ -132,14 +132,14 @@ struct PlaybackMemoryFiles {
     } catch CocoaError.fileReadNoSuchFile {
       return nil
     } catch {
-      Logger.warning("[Playback] 播放记忆暂时无法读取，保留原文件")
+      Logger.warning("账号偏好文件暂时无法读取，保留原文件")
       throw error
     }
   }
 
-  private func write(_ data: Data, to url: URL, legacyKey: String) throws {
+  private func write(_ data: Data, to url: URL, legacyKey: String, trackLoss: Bool) throws {
     // 用户可能在打开播放设置之前就重新选过音轨或版本。
-    checkForLoss(at: url, key: legacyKey)
+    if trackLoss { checkForLoss(at: url, key: legacyKey) }
     try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
     try data.write(to: url, options: .atomic)
     if defaults.object(forKey: legacyKey) != nil {
@@ -147,7 +147,7 @@ struct PlaybackMemoryFiles {
       guard try Data(contentsOf: url) == data else { throw CocoaError(.fileWriteUnknown) }
       try removeDefault(legacyKey)
     }
-    if !defaults.bool(forKey: "saved." + legacyKey) { defaults.set(true, forKey: "saved." + legacyKey) }
+    if trackLoss && !defaults.bool(forKey: "saved." + legacyKey) { defaults.set(true, forKey: "saved." + legacyKey) }
   }
 
   private func removeDefault(_ key: String) throws {
@@ -162,13 +162,13 @@ struct PlaybackMemoryFiles {
     let key = kind.storageKey(profileKey: profile)
     do {
       if let data {
-        try write(data, to: url, legacyKey: key)
+        try write(data, to: url, legacyKey: key, trackLoss: Self.kinds.contains(kind))
       } else {
         try clearFile(url, key: key, clearHistory: policy == .userIntent)
       }
       return true
     } catch {
-      Logger.warning("[Playback] 无法更新播放记忆文件")
+      Logger.warning("无法更新账号偏好文件")
       return false
     }
   }

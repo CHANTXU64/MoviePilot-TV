@@ -97,9 +97,9 @@ final class LibraryCardResolver: ObservableObject {
   }
 
   /// 各入口可能同时预读部分相同的卡片，按条目接受最新一批结果。
-  func preload(_ cards: [(id: String, item: MediaServerPlayItem)], on server: PlaybackServer) async {
+  func preload(_ cards: [(id: String, item: MediaServerPlayItem)], on server: PlaybackServer) async -> Bool {
     let session = api.sessionSnapshot()
-    guard !cards.isEmpty, isCurrent(server, session: session) else { return }
+    guard !cards.isEmpty, isCurrent(server, session: session) else { return false }
     let batch = UUID()
     let keys = cards.map { Key(server: server.name, id: $0.id) }
     for key in keys { readers[key] = batch }
@@ -108,13 +108,16 @@ final class LibraryCardResolver: ObservableObject {
     }
     let coordinator = api.sessionScope.playbackCoordinator
     guard let raw = await coordinator.libraryCardItems(server: server, itemIDs: cards.map(\.id)),
-      isCurrent(server, session: session) else { return }
+      isCurrent(server, session: session) else { return false }
     var updated = links
     for (key, card) in zip(keys, cards) where readers[key] == batch {
-      let input = LibraryRecognitionInput(card.item)
-      let link = raw[key.id].flatMap { LibraryItemLink(item: $0) }
-      batchItems[key] = link.map { BatchItem(link: $0, addedAt: raw[key.id]?.addedAt) }
+      let item = raw[key.id]
+      let link = item.flatMap { LibraryItemLink(item: $0) }
+      batchItems[key] = link.map { BatchItem(link: $0, addedAt: item?.addedAt) }
+      // 列表可能省略条目类型。单集的编号不能判断所属剧是否已匹配。
+      if item?.kind == .episode { continue }
       if link == .libraryOnly {
+        let input = LibraryRecognitionInput(card.item)
         if updated[key]?.isConfirmedByItem == true || updated[key]?.input != input.origin { updated[key] = nil }
       } else {
         updated[key] = link.map { Result(link: $0, isConfirmedByItem: true) }
@@ -124,10 +127,30 @@ final class LibraryCardResolver: ObservableObject {
       links = updated
       linksChanged.send(server.name)
     }
+    return keys.allSatisfy { readers[$0] == batch }
+  }
+
+  /// 单集卡片和续播卡片都需要作品编号。已做过预热的只补查尚未读取的所属剧。
+  private func workLink(
+    itemID: String?, on server: PlaybackServer, type: String?, resume: Bool, trigger: Trigger
+  ) async -> LibraryItemLink? {
+    guard let itemID else { return nil }
+    let file: ServerMediaItem?
+    if resume, case .focus(let media) = trigger {
+      if let id = media?.knownWorkID { return .detail(tmdbID: id, mediaType: type ?? "") }
+      guard case .item(let raw) = media else { return nil }
+      file = raw
+    } else {
+      file = nil
+    }
+    guard let info = await api.sessionScope.playbackCoordinator.resumeItemIdentity(
+      serverName: server.name, itemID: itemID, destination: server.destination, focusedItem: file),
+      let id = MediaIdentifier.validNumericIdentifier(info.tmdb_id) else { return nil }
+    return .detail(tmdbID: id, mediaType: info.type ?? type ?? "")
   }
 
   func resolve(
-    _ item: MediaServerPlayItem, on server: PlaybackServer, playableID: String?,
+    _ item: MediaServerPlayItem, on server: PlaybackServer, itemID: String?,
     resume: Bool, trigger: Trigger
   ) async throws -> Result {
     let session = api.sessionSnapshot()
@@ -146,30 +169,28 @@ final class LibraryCardResolver: ObservableObject {
     guard !item.isCollection, let namespace = coordinator.recognitionNamespace(for: libraryServer)
     else { throw CancellationError() }
     let input = LibraryRecognitionInput(item, resume: resume)
-    let key = Key(server: server.name, id: playableID ?? input.id)
+    let key = Key(server: server.name, id: itemID ?? input.id)
     func confirmed() -> Result? {
-      guard !resume, let link = batchItems[key]?.link, link.tmdbID != nil else { return nil }
+      guard itemID != nil, let link = batchItems[key]?.link, link.tmdbID != nil else { return nil }
       return Result(link: link, isConfirmedByItem: true)
     }
     func publish(_ result: Result) -> Result {
-      if !resume, links[key] != result {
+      if (!resume || result.isConfirmedByItem), links[key] != result {
         links[key] = result
         linksChanged.send(server.name)
       }
       return result
     }
 
-    if resume, case .focus(let media?) = trigger {
-      let id = await coordinator.focusedWorkTMDBID(media, serverName: server.name, destination: server.destination)
-      try validate()
-      if let id {
-        return Result(link: .detail(tmdbID: id, mediaType: input.type ?? ""), isConfirmedByItem: true)
-      }
-    }
     if let result = confirmed() { return result }
     var addedAt = batchItems[key]?.addedAt
-    if !resume, let playableID, batchItems[key] == nil {
-      let raw = await coordinator.libraryCardItem(server: server, itemID: playableID)
+    if resume || item.playbackKind == .episode {
+      let work = await workLink(itemID: itemID, on: server, type: input.type, resume: resume, trigger: trigger)
+      try validate()
+      if let result = confirmed() { return result }
+      if let work { return publish(Result(link: work, isConfirmedByItem: true)) }
+    } else if let itemID, batchItems[key] == nil {
+      let raw = await coordinator.libraryCardItem(server: server, itemID: itemID)
       try validate()
       if let result = confirmed() { return result }
       if let raw, let link = LibraryItemLink(item: raw), link.tmdbID != nil {
@@ -214,8 +235,11 @@ final class LibraryCardResolver: ObservableObject {
       guard trigger.isExplicit || canAutoRecognize else { throw CancellationError() }
       history.record(match, key: historyKey, addedAt: addedAt, account: api.accountData)
     }
-    return publish(Result(
+    let result = Result(
       link: match.map { .detail(tmdbID: $0, mediaType: input.type ?? "") } ?? .libraryOnly,
-      isConfirmedByItem: false, input: input.origin))
+      isConfirmedByItem: false, input: input.origin)
+    // 本次可直接播放不代表已经确认无匹配。跳过查询时保留原来的卡片状态。
+    guard shouldSearch || match != nil || history.hasConfirmedMiss(historyKey) else { return result }
+    return publish(result)
   }
 }

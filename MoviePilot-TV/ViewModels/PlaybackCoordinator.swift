@@ -1037,19 +1037,6 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     }
   }
 
-  /// 补图只消费预热读到的条目。未预热的卡片不会因此读取播放详情。
-  func focusedWorkTMDBID(
-    _ media: FocusedMedia, serverName: String, destination: PlaybackServer.Destination
-  ) async -> Int? {
-    switch media {
-    case .work(let id): return id
-    case .item(let file):
-      let info = await resumeItemIdentity(
-        serverName: serverName, itemID: file.id, destination: destination, focusedItem: file)
-      return MediaIdentifier.validNumericIdentifier(info?.tmdb_id)
-    }
-  }
-
   /// 首页「继续观看」的详情与搜索入口用：按用户点的条目认出是哪部片，给出带 TMDB 编号的媒体信息。
   /// 电影用条目自己的外部编号（有 TMDB 编号直接用，只有豆瓣编号时查 MoviePilot 详情）；单集用 `SeriesId` 对应整剧的
   /// （单集编号不是剧的编号），复用播放界面信息那条链。
@@ -1071,23 +1058,23 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         if let focusedItem { item = focusedItem }
         else { item = try await connection.item(id: itemID, timeout: MediaServerHTTP.quickTimeout) }
         guard let item, item.id == server.playbackItemID(itemID) else { return nil }
+        let work: ServerMediaItem
         switch item.kind {
         case .episode:
-          // 单集自己的编号不是剧的编号，详情页要的是整剧。
-          return await PlaybackMetadataLookup.seriesDetail(
-            for: item, media: nil, on: connection, scope: self.scope)
-        case .movie, .series:
-          let type = item.kind == .movie ? "电影" : "电视剧"
-          guard let query = PlaybackMetadataLookup.lookupMedia(externalIDs: item.externalIDs, type: type)
+          guard let series = await PlaybackMetadataLookup.seriesItem(for: item, on: connection, scope: self.scope)
           else { return nil }
-          if let tmdbID = query.tmdb_id {
-            return MediaInfo(tmdb_id: tmdbID, source: "themoviedb", title: item.name, type: type)
-          }
-          // 只有豆瓣编号：查 MoviePilot 详情（同单集查整剧那一跳），和单集的身份规则一致。
-          return await PlaybackMetadataLookup.mediaDetail(of: item, type: type, scope: self.scope)
-        case .other:
-          return nil
+          work = series
+        case .movie, .series: work = item
+        case .other: return nil
         }
+        let type = work.kind == .movie ? "电影" : "电视剧"
+        guard let query = PlaybackMetadataLookup.lookupMedia(externalIDs: work.externalIDs, type: type)
+        else { return nil }
+        if let tmdbID = query.tmdb_id {
+          return MediaInfo(tmdb_id: tmdbID, source: "themoviedb", title: work.name, type: type)
+        }
+        // 只有豆瓣编号时才需要向 MoviePilot 查询映射。
+        return await PlaybackMetadataLookup.mediaDetail(of: work, type: type, scope: self.scope)
       }
     }
   }

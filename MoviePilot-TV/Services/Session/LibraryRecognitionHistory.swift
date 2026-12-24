@@ -71,7 +71,7 @@ final class LibraryRecognitionHistory {
   #endif
 
   private func load(_ account: AccountDataScope) {
-    guard !loaded else { return }
+    guard !loaded, account.hasPreferenceAccount else { return }
     do {
       if let data = try account.readData(for: .libraryRecognitionHistory) {
         let existing = try JSONDecoder().decode([String: Entry].self, from: data)
@@ -124,9 +124,15 @@ final class LibraryRecognitionHistory {
     return entry.checkedAt != nil || date.timeIntervalSince(entry.addedAt) >= Entry.cutoff
   }
 
+  func hasConfirmedMiss(_ key: String) -> Bool {
+    guard let entry = entries[key] else { return false }
+    return entry.checkedAt != nil && entry.tmdbID == nil
+  }
+
   func failed(_ key: String) { failures[key] = now() }
 
   func record(_ tmdbID: Int?, key: String, addedAt: Date? = nil, account: AccountDataScope) {
+    guard account.hasPreferenceAccount else { return }
     load(account)
     failures[key] = nil
     let date = now()
@@ -139,6 +145,7 @@ final class LibraryRecognitionHistory {
   }
 
   func forgetMatch(_ key: String, account: AccountDataScope) {
+    load(account)
     guard entries[key]?.tmdbID != nil else { return }
     entries[key] = nil
     dirty = true

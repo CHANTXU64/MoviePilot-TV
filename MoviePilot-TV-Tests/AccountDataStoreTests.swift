@@ -1146,6 +1146,23 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertNil(try shelfStore.loadState()?.snapshot, "移除账号 A 应同步清除其主屏货架快照")
   }
 
+  func testRecognitionHistoryWaitsForPreferenceAccountAndLoadsBeforeForgetting() async throws {
+    let manager = launch()
+    let reader = LibraryRecognitionHistory()
+    XCTAssertFalse(manager.current.accountData.hasPreferenceAccount)
+    XCTAssertNil(reader.match("existing", account: manager.current.accountData))
+    await configureAdmin(owner: ownerA)
+    _ = try await manager.login(username: "admin", password: "secret", serverURL: server)
+    let account = manager.current.accountData
+    manager.current.sessionScope.libraryRecognition.record(123, key: "existing", account: account)
+    reader.record(456, key: "new", account: account)
+    XCTAssertEqual(reader.match("existing", account: account), 123)
+    LibraryRecognitionHistory().forgetMatch("existing", account: account)
+    let reloaded = LibraryRecognitionHistory()
+    XCTAssertNil(reloaded.match("existing", account: account))
+    XCTAssertEqual(reloaded.match("new", account: account), 456)
+  }
+
   func testLibraryRecognitionSettingsAndHistoryAreRemovedWithTheirAccount() async throws {
     await configureAdmin(owner: ownerA)
     let manager = launch()
@@ -1156,6 +1173,12 @@ final class AccountDataStoreTests: XCTestCase {
     let history = manager.current.sessionScope.libraryRecognition
     history.record(123, key: "test", account: account)
     let file = manager.accountData.playbackMemory.file(.libraryRecognitionHistory, profile: row.profileKey)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    let historyKey = AccountPreferenceID.libraryRecognitionHistory.storageKey(profileKey: row.profileKey)
+    XCTAssertNil(defaults.object(forKey: "saved." + historyKey))
+    try FileManager.default.removeItem(at: file)
+    history.record(456, key: "second", account: account)
+    XCTAssertNil(defaults.object(forKey: "missing." + historyKey))
     XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
     let key = AccountPreferenceID.autoRecognizeLibraryItems.storageKey(profileKey: row.profileKey)
     XCTAssertEqual(defaults.object(forKey: key) as? Bool, false)
