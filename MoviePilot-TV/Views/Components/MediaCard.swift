@@ -106,10 +106,11 @@ private struct BadgeOverlay: View, Equatable {
   let source: MediaSource?
   /// 左下角最前面的图标（如按下会跳到媒体服务器 App 的跳转图标）。
   var bottomLeftIcon: String? = nil
-  /// 左下角的图标和主要状态用提醒色。
+  /// 左下角的状态用提醒色：有次要状态时只给次要状态上色。
   var emphasizesStatus = false
 
-  private var statusColor: Color { emphasizesStatus ? .orange : .white }
+  private var hasSecondary: Bool { bottomLeftSecondaryText?.isEmpty == false }
+  private var statusColor: Color { emphasizesStatus && !hasSecondary ? .orange : .white }
 
   private var hasRating: Bool {
     guard let ratingText, !ratingText.isEmpty, let score = Double(ratingText) else { return false }
@@ -240,7 +241,7 @@ private struct BadgeOverlay: View, Equatable {
       if let secondary = bottomLeftSecondaryText, !secondary.isEmpty {
         Text(secondary)
           .font(.caption2.weight(.semibold))
-          .foregroundStyle(.white.opacity(0.8))
+          .foregroundStyle(emphasizesStatus ? .orange : .white.opacity(0.8))
           .lineLimit(1)
           .tag("secondaryText")
       }
@@ -382,7 +383,7 @@ struct MediaCard: View {
       .focusEffectDisabled()
       .focused($isFocused)
       .accessibilityLabel(title)
-      .accessibilityValue(bottomLeftText ?? "")
+      .accessibilityValue([bottomLeftText, bottomLeftSecondaryText].compactMap { $0 }.joined(separator: "，"))
 
       // 标题和副标题 - 在按钮外部，清晰分离
       textInfoView

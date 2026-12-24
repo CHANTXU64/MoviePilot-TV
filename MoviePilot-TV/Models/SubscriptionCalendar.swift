@@ -38,12 +38,36 @@ nonisolated enum SubscriptionCalendarClock {
   static func upcomingText(_ key: String, today: String) -> String {
     guard let days = days(from: today, to: key), let date = date(fromKey: key) else { return key }
     switch days {
-    case 0: return "今天"
-    case 1: return "明天"
-    case 2: return "后天"
-    case 3: return "大后天"
+    case 0...3: return nearText(days) ?? key
     case 4...6: return weekdayText(date)
     default: return monthDayText(date)
+    }
+  }
+
+  /// 日期条上的叫法：大前天到大后天写全，其他写周几。
+  static func stripText(_ key: String, today: String) -> String {
+    guard let days = days(from: today, to: key), let date = date(fromKey: key) else { return key }
+    return nearText(days) ?? weekdayText(date)
+  }
+
+  /// 日历里一天的标题：「今天」「5 天后」和「12月29日 周二」。
+  static func dayTitle(_ key: String, today: String) -> (relative: String, date: String) {
+    guard let days = days(from: today, to: key), let date = date(fromKey: key) else { return (key, "") }
+    return (
+      nearText(days) ?? (days < 0 ? "\(-days) 天前" : "\(days) 天后"), "\(monthDayText(date)) \(weekdayText(date))"
+    )
+  }
+
+  private static func nearText(_ days: Int) -> String? {
+    switch days {
+    case -3: "大前天"
+    case -2: "前天"
+    case -1: "昨天"
+    case 0: "今天"
+    case 1: "明天"
+    case 2: "后天"
+    case 3: "大后天"
+    default: nil
     }
   }
 
@@ -85,6 +109,8 @@ nonisolated enum SubscriptionCalendarClock {
 nonisolated struct SubscriptionAiring: Equatable, Sendable {
   let date: String
   let episodes: [Int]
+  /// 集名，没有的集不在里面。
+  var titles: [Int: String] = [:]
 }
 
 /// 后端 `GET /subscribe/calendar` 的一条，只解码订阅页用到的字段。
@@ -94,15 +120,22 @@ nonisolated struct SubscriptionCalendarEvent: Decodable, Sendable {
 
   private enum CodingKeys: String, CodingKey { case date, episodes, subscribe }
   private struct Owner: Decodable { let id: Int }
-  private struct Episode: Decodable { let episode_number: Int }
+  private struct Episode: Decodable {
+    let episode_number: Int
+    let name: String?
+  }
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     subscriptionID = try container.decode(Owner.self, forKey: .subscribe).id
-    let episodes = try container.decodeIfPresent([LossyDecodable<Episode>].self, forKey: .episodes) ?? []
+    let episodes = (try container.decodeIfPresent([LossyDecodable<Episode>].self, forKey: .episodes) ?? [])
+      .compactMap(\.value)
     airing = SubscriptionAiring(
       date: try container.decode(String.self, forKey: .date),
-      episodes: episodes.compactMap { $0.value?.episode_number })
+      episodes: episodes.map(\.episode_number),
+      titles: Dictionary(
+        episodes.compactMap { episode in trimmedNonEmpty([episode.name]).map { (episode.episode_number, $0) } },
+        uniquingKeysWith: { first, _ in first }))
   }
 }
 
@@ -137,4 +170,154 @@ nonisolated enum SubscriptionAirings: Equatable, Sendable {
     for event in events { airings[event.subscriptionID]?.append(event.airing) }
     self = .loaded(airings.mapValues { $0.sorted { $0.date < $1.date } })
   }
+}
+
+// MARK: - 日历
+
+/// 日历里的一张卡：一条订阅在某一天的更新。
+nonisolated struct SubscriptionCalendarItem: Identifiable, Equatable, Sendable {
+  enum State: Hashable, Sendable {
+    case obtained
+    /// 昨天或更早播出，还没下载到。
+    case missing
+    /// 今天或以后播出，还没下载到。
+    case upcoming
+  }
+
+  let card: SubscriptionCardItem
+  let date: String
+  /// 升序；电影为空。
+  let episodes: [Int]
+  /// 没下载到的集数，电影按 1 算。
+  let missingCount: Int
+  let episodeTitle: String?
+  let state: State
+
+  var id: String { "\(date)|\(card.id)" }
+
+  /// 起始集之前的集不要，过滤后没有集的返回空。
+  init?(card: SubscriptionCardItem, airing: SubscriptionAiring, today: String) {
+    self.card = card
+    date = airing.date
+    if card.isMovie {
+      episodes = []
+      episodeTitle = nil
+      missingCount = card.subscribe.hasMovieVersion ? 0 : 1
+    } else {
+      let progress = SubscriptionEpisodeProgress(card.subscribe)
+      episodes = Set(airing.episodes.filter(progress.covers)).sorted()
+      guard !episodes.isEmpty else { return nil }
+      episodeTitle = episodes.count == 1 ? airing.titles[episodes[0]] : nil
+      missingCount = episodes.count { !progress.has($0) }
+    }
+    state = missingCount == 0 ? .obtained : date < today ? .missing : .upcoming
+  }
+
+  /// 「1季 5集」；电影写「上映」。
+  var episodeText: String {
+    guard !card.isMovie else { return "上映" }
+    let season = card.subscribe.season.map { "\($0)季 " } ?? ""
+    return season + SubscriptionEpisodeText.ranges(episodes, separator: "-", shortest: 2).joined(separator: "、") + "集"
+  }
+
+  var statusText: String? {
+    switch state {
+    case .obtained: "已下载"
+    case .missing: missingCount < episodes.count ? "缺 \(missingCount) 集" : "未下载"
+    case .upcoming: nil
+    }
+  }
+}
+
+nonisolated struct SubscriptionCalendarDay: Identifiable, Equatable, Sendable {
+  let date: String
+  let items: [SubscriptionCalendarItem]
+
+  var id: String { date }
+
+  /// 海报那一排里能停焦点的位置：每张卡；没有更新的今天是写着「今天没有更新」的那一块。不会是空的。
+  var focusIDs: [String] { items.isEmpty ? [id] : items.map(\.id) }
+}
+
+/// 日历的全部内容：有更新的日子（今天没有更新也算一天），以及日期条怎么排。
+nonisolated struct SubscriptionCalendarSchedule: Equatable, Sendable {
+  enum StripElement: Identifiable, Equatable, Sendable {
+    /// `hasUpdates` 为 false 的日子只显示，焦点跳过。
+    case day(String, hasUpdates: Bool)
+    /// 进入新的一个月。
+    case month(Int, id: String)
+    /// 连着好多天没有更新，收成一段。
+    case gap(days: Int, id: String)
+
+    var id: String {
+      switch self {
+      case .day(let date, _): date
+      case .month(_, let id): "month-\(id)"
+      case .gap(_, let id): "gap-\(id)"
+      }
+    }
+  }
+
+  /// 空这么多天就收成一段，再少的照样列出日期。
+  private static let shortestGap = 4
+
+  let today: String
+  let days: [SubscriptionCalendarDay]
+  let strip: [StripElement]
+
+  var isEmpty: Bool { days.allSatisfy(\.items.isEmpty) }
+
+  init(cards: [SubscriptionCardItem], airings: [Int: [SubscriptionAiring]], today: String) {
+    var items: [String: [SubscriptionCalendarItem]] = [today: []]
+    // 试看用的临时订阅不算订阅的更新。
+    for card in cards where card.trial == nil {
+      for airing in card.subscribe.id.flatMap({ airings[$0] }) ?? [] {
+        guard SubscriptionCalendarClock.date(fromKey: airing.date) != nil,
+          let item = SubscriptionCalendarItem(card: card, airing: airing, today: today)
+        else { continue }
+        items[airing.date, default: []].append(item)
+      }
+    }
+    self.today = today
+    days = items.keys.sorted().map { SubscriptionCalendarDay(date: $0, items: items[$0] ?? []) }
+    strip = Self.strip(days: days)
+  }
+
+  func index(of date: String) -> Int? { days.firstIndex { $0.date == date } }
+
+  private static func strip(days: [SubscriptionCalendarDay]) -> [StripElement] {
+    var elements: [StripElement] = []
+    var month: Substring?
+    func append(_ date: String, hasUpdates: Bool) {
+      let ownMonth = date.dropLast(3)
+      if let month, month != ownMonth, let number = Int(ownMonth.suffix(2)) {
+        elements.append(.month(number, id: date))
+      }
+      month = ownMonth
+      elements.append(.day(date, hasUpdates: hasUpdates))
+    }
+    var previous: String?
+    for day in days {
+      if let previous {
+        let empty = (SubscriptionCalendarClock.days(from: previous, to: day.date) ?? 1) - 1
+        if empty >= shortestGap {
+          elements.append(.gap(days: empty, id: day.date))
+        } else if empty > 0 {
+          for offset in 1...empty {
+            SubscriptionCalendarClock.key(byAdding: offset, to: previous).map { append($0, hasUpdates: false) }
+          }
+        }
+      }
+      append(day.date, hasUpdates: true)
+      previous = day.date
+    }
+    return elements
+  }
+}
+
+/// 日历页要显示什么。
+nonisolated enum SubscriptionCalendarContent: Equatable, Sendable {
+  case loading
+  case failed
+  case loaded(SubscriptionCalendarSchedule)
 }

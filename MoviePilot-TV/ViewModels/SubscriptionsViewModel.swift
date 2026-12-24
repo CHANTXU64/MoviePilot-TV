@@ -22,6 +22,7 @@ class SubscriptionsViewModel: ObservableObject {
   @Published private(set) var listIdentity = GridListIdentity.make()
   /// 不受筛选影响的全部卡片，状态面板从这里取最新的。
   @Published private var allCards: [SubscriptionCardItem] = []
+  @Published private(set) var calendar = SubscriptionCalendarContent.loading
   /// 空表示没有权限读或还没读到，不能当成「没有任务」。
   private var downloads: [SubscriptionDownloadTask]?
   private var airings: SubscriptionAirings
@@ -74,6 +75,9 @@ class SubscriptionsViewModel: ObservableObject {
 
   // MARK: - 卡片状态
 
+  /// 旧版 MoviePilot 没有更新日期，不显示「日历」。
+  var supportsCalendar: Bool { Self.supportsCalendar(apiService) }
+
   private static func supportsCalendar(_ apiService: APIService) -> Bool {
     BackendVersionGate.isAvailableForReading(
       since: APIService.subscriptionCalendarMinimumVersion, version: apiService.backendVersion)
@@ -89,9 +93,9 @@ class SubscriptionsViewModel: ObservableObject {
     return ([SubscriptionCalendarClock.key(for: now())] + entries).joined(separator: "|")
   }
 
-  /// 往前看一个月、往后看两个月，合起来不超过接口的 93 天。
+  /// 往前看一个月、往后看三个月：只订了电影时，上映日往往在一个月以后。
   private static let calendarDaysBefore = 30
-  private static let calendarDaysAfter = 63
+  private static let calendarDaysAfter = 90
 
   /// 读各订阅的更新日期。第一次可能要等一两分钟，和列表分开读；没读到时卡片照常显示。
   func loadCalendar() async {
@@ -186,6 +190,13 @@ class SubscriptionsViewModel: ObservableObject {
           trial: EpisodeTrialHold.state(of: subscribe, in: trialHolds))
       }
     if allCards != newCards { allCards = newCards }
+    let newCalendar: SubscriptionCalendarContent = switch airings {
+    case .unavailable, .loading: .loading
+    case .failed: .failed
+    case .loaded(let all):
+      .loaded(SubscriptionCalendarSchedule(cards: newCards, airings: all, today: SubscriptionCalendarClock.key(for: date)))
+    }
+    if calendar != newCalendar { calendar = newCalendar }
     publishCards()
   }
 

@@ -1,8 +1,8 @@
 import Combine
 import SwiftUI
 
-/// 「订阅」Tab：顶部一行摘要，下面六列海报墙，每张卡的左下角写这部现在怎么样。
-/// 按下卡片打开订阅状态面板，长按给详情、编辑、搜索、暂停/启用、重置和取消。
+/// 「订阅」Tab：顶部切换订阅和日历。订阅是一行摘要加六列海报墙，每张卡的左下角写这部现在怎么样；日历按播出日期排。
+/// 两边的卡片都一样：按下打开订阅状态面板，长按给详情、编辑、搜索、暂停/启用、重置和取消。
 @MainActor
 struct SubscriptionsView: View {
   @ObservedObject private var apiService: APIService
@@ -10,6 +10,7 @@ struct SubscriptionsView: View {
   @StateObject private var viewModel: SubscriptionsViewModel
   @Environment(\.scenePhase) private var scenePhase
 
+  @State private var selectedMode = SubscriptionsPageMode.list
   @State private var selectedSubscribe: SubscriptionEditorRequest?
   /// 正在看状态的订阅。
   @State private var statusCard: SubscriptionCardItem?
@@ -91,6 +92,9 @@ struct SubscriptionsView: View {
     }
   }
 
+  private var mode: SubscriptionsPageMode { viewModel.supportsCalendar ? selectedMode : .list }
+
+  /// 日历也放在海报墙的页头里：分段控件始终是同一个，切换时焦点不丢。
   private var grid: some View {
     PosterGrid(
       imageLifecycle: navigationCoordinator.rootLifecycle,
@@ -103,50 +107,144 @@ struct SubscriptionsView: View {
       emptyText: "还没有订阅。在影片详情页订阅后，可以在这里看到它现在怎么样。",
       onRetry: retry,
       onLoadMore: { _ in },
+      showsItems: mode == .list,
       header: { header },
       card: { item, index, onFocus in
-        SubscriptionGridCard(
-          item: item,
-          viewModel: viewModel,
-          listIdentity: viewModel.listIdentity,
-          itemIndex: index,
-          itemCount: viewModel.cards.count,
-          imageConfigurationIdentity: apiService.imageConfigurationIdentity,
-          canViewDetails: viewModel.canViewDetails,
-          canCancelTrial: viewModel.canCancelEpisodeTrial,
-          sourceDetailTitle: sourceDetailTitle(for: item.subscribe),
-          onOpen: { statusCard = $0 },
-          onEdit: presentEditSheet,
-          onViewDetail: navigateToDetail,
-          onViewSourceDetail: navigateToSourceDetail,
-          onFocus: onFocus
-        )
-        .equatable()
+        card(item, itemIndex: index, itemCount: viewModel.cards.count, onFocus: onFocus)
       }
     )
   }
 
-  @ViewBuilder
+  private func card(
+    _ item: SubscriptionCardItem, airing: SubscriptionCalendarItem? = nil, loadsImage: Bool = true,
+    itemIndex: Int = 0, itemCount: Int = 0, onFocus: @escaping (Bool) -> Void = { _ in }
+  ) -> some View {
+    SubscriptionGridCard(
+      item: item,
+      airing: airing,
+      loadsImage: loadsImage,
+      viewModel: viewModel,
+      listIdentity: viewModel.listIdentity,
+      itemIndex: itemIndex,
+      itemCount: itemCount,
+      imageConfigurationIdentity: apiService.imageConfigurationIdentity,
+      canViewDetails: viewModel.canViewDetails,
+      canCancelTrial: viewModel.canCancelEpisodeTrial,
+      sourceDetailTitle: sourceDetailTitle(for: item.subscribe),
+      onOpen: { statusCard = $0 },
+      onEdit: presentEditSheet,
+      onViewDetail: navigateToDetail,
+      onViewSourceDetail: navigateToSourceDetail,
+      onFocus: onFocus
+    )
+    .equatable()
+  }
+
+  private var hasSubscriptions: Bool {
+    !viewModel.movieSubscriptions.isEmpty || !viewModel.tvSubscriptions.isEmpty
+  }
+
   private var header: some View {
-    if !viewModel.movieSubscriptions.isEmpty || !viewModel.tvSubscriptions.isEmpty {
-      VStack(alignment: .leading, spacing: 20) {
-        SubscriptionSummaryBar(
-          summary: viewModel.summary, selection: viewModel.group, type: viewModel.typeFilter,
-          onSelect: viewModel.select(group:), onSelectType: viewModel.select(type:))
-        // 刷新失败：保留旧列表并提示
-        if let error = viewModel.subscriptionsLoadError {
-          HStack {
-            Text("当前显示的是旧数据。\(error)")
-              .font(.body)
-              .foregroundColor(.secondary)
-            Button("重试", action: retry)
+    VStack(alignment: .leading, spacing: 20) {
+      if viewModel.supportsCalendar {
+        Picker("订阅视图", selection: $selectedMode) {
+          ForEach(SubscriptionsPageMode.allCases, id: \.self) { mode in
+            Text(mode.title).tag(mode)
           }
-          .focusSection()
+        }
+        .pickerStyle(.segmented)
+        .fixedSize()
+        // 整行当作焦点区域：分段只占中间一段，从左右两边的标签或卡片过来也要能进。
+        .frame(maxWidth: .infinity)
+        .focusSection()
+      }
+      switch mode {
+      case .list:
+        if hasSubscriptions {
+          SubscriptionSummaryBar(
+            summary: viewModel.summary, selection: viewModel.group, type: viewModel.typeFilter,
+            onSelect: viewModel.select(group:), onSelectType: viewModel.select(type:))
+          staleNotice
+        }
+      case .calendar:
+        staleNotice
+        calendar
+      }
+    }
+    // 画在分段后面：左边是日历选中的月份，右边是连按播放键的提示，都不能聚焦。
+    .backgroundPreferenceValue(SubscriptionCalendarTitleKey.self, alignment: .top) { title in
+      if let title {
+        HStack {
+          Text(title.monthText)
+            .font(.title3.bold())
+            .contentTransition(.numericText())
+          Spacer()
+          PlayPauseDoublePressHint(text: "回到今天")
+            .opacity(title.showsHint ? 1 : 0)
+        }
+        .animation(.default, value: title)
+      }
+    }
+    // 摘要的光晕会进入下方海报，页头画在网格上面。
+    .zIndex(1)
+  }
+
+  /// 刷新失败：保留旧列表并提示。一条都没读到时由海报墙的失败提示和重试处理。
+  @ViewBuilder
+  private var staleNotice: some View {
+    if hasSubscriptions, let error = viewModel.subscriptionsLoadError {
+      HStack {
+        Text("当前显示的是旧数据。\(error)")
+          .font(.body)
+          .foregroundColor(.secondary)
+        Button("重试", action: retry)
+      }
+      .focusSection()
+    }
+  }
+
+  @ViewBuilder
+  private var calendar: some View {
+    if !hasSubscriptions {
+      if viewModel.isLoading {
+        calendarMessage { ProgressView() }
+      } else if let error = viewModel.subscriptionsLoadError {
+        calendarMessage {
+          Text(error)
+          Button("重试", action: retry)
+        }
+      } else {
+        calendarMessage { Text("还没有订阅。在影片详情页订阅后，可以在这里看到哪天更新。") }
+      }
+    } else {
+      switch viewModel.calendar {
+      case .loading:
+        calendarMessage {
+          ProgressView()
+          Text("正在读取更新日期。第一次要逐部查询，可能要等一两分钟。")
+        }
+      case .failed:
+        calendarMessage {
+          Text("更新日期加载失败")
+          Button("重试") { Task { await viewModel.loadCalendar() } }
+        }
+      case .loaded(let schedule) where schedule.isEmpty:
+        calendarMessage { Text("最近一个月和接下来三个月都没有更新") }
+      case .loaded(let schedule):
+        SubscriptionCalendarView(schedule: schedule) { item, loadsImage in
+          card(item.card, airing: item, loadsImage: loadsImage)
         }
       }
-      // 摘要的光晕会进入下方海报，页头画在网格上面。
-      .zIndex(1)
     }
+  }
+
+  private func calendarMessage(@ViewBuilder content: () -> some View) -> some View {
+    VStack(spacing: 24, content: content)
+      .font(.body)
+      .foregroundStyle(.secondary)
+      .frame(maxWidth: .infinity, minHeight: 500)
+      // 整块当作焦点区域：从分段往下按能进到「重试」。
+      .focusSection()
   }
 
   private func retry() {
@@ -219,9 +317,23 @@ nonisolated enum SubscribeFocusID {
 
 // MARK: - 子视图
 
-/// 一张订阅卡。网格重新求值时，内容和位置没变的卡片直接跳过。
+private enum SubscriptionsPageMode: CaseIterable {
+  case list, calendar
+
+  var title: String {
+    switch self {
+    case .list: "订阅"
+    case .calendar: "日历"
+    }
+  }
+}
+
+/// 一张订阅卡，订阅和日历共用。网格重新求值时，内容和位置没变的卡片直接跳过。
 private struct SubscriptionGridCard: View, Equatable {
   let card: SubscriptionCardItem
+  /// 在日历里时是哪天的哪几集：左下角写集数和有没有下载，不写订阅的状态。
+  let airing: SubscriptionCalendarItem?
+  let loadsImage: Bool
   let viewModel: SubscriptionsViewModel
   let listIdentity: GridListIdentity
   let itemIndex: Int
@@ -242,7 +354,8 @@ private struct SubscriptionGridCard: View, Equatable {
   @State private var showsEpisodeTrialNotice = false
 
   init(
-    item: SubscriptionCardItem, viewModel: SubscriptionsViewModel, listIdentity: GridListIdentity,
+    item: SubscriptionCardItem, airing: SubscriptionCalendarItem?, loadsImage: Bool,
+    viewModel: SubscriptionsViewModel, listIdentity: GridListIdentity,
     itemIndex: Int, itemCount: Int, imageConfigurationIdentity: String,
     canViewDetails: Bool, canCancelTrial: Bool, sourceDetailTitle: String?,
     onOpen: @escaping (SubscriptionCardItem) -> Void, onEdit: @escaping (Subscribe) -> Void,
@@ -250,6 +363,8 @@ private struct SubscriptionGridCard: View, Equatable {
     onFocus: @escaping (Bool) -> Void
   ) {
     card = item
+    self.airing = airing
+    self.loadsImage = loadsImage
     self.viewModel = viewModel
     self.listIdentity = listIdentity
     self.itemIndex = itemIndex
@@ -268,6 +383,8 @@ private struct SubscriptionGridCard: View, Equatable {
   static func == (lhs: SubscriptionGridCard, rhs: SubscriptionGridCard) -> Bool {
     lhs.listIdentity == rhs.listIdentity
       && lhs.card == rhs.card
+      && lhs.airing == rhs.airing
+      && lhs.loadsImage == rhs.loadsImage
       && lhs.itemIndex == rhs.itemIndex
       && lhs.itemCount == rhs.itemCount
       && lhs.imageConfigurationIdentity == rhs.imageConfigurationIdentity
@@ -281,26 +398,46 @@ private struct SubscriptionGridCard: View, Equatable {
   private var isEpisodeTrial: Bool { card.trial != nil }
   private var isCancellingTrial: Bool { card.trial == .cancelling }
 
+  @ViewBuilder
+  private var poster: some View {
+    if let airing {
+      MediaCard(
+        title: item.name,
+        posterUrl: item.imageURLs(using: apiService).poster,
+        bottomLeftText: airing.episodeText,
+        bottomLeftSecondaryText: airing.statusText,
+        bottomLeftIcon: airing.state == .obtained ? AppSymbol.subscriptionObtained : nil,
+        emphasizesStatus: airing.state == .missing,
+        loadsImage: loadsImage,
+        subTitleBelow: card.isMovie ? "电影" : airing.episodeTitle,
+        action: { onOpen(card) },
+        onFocus: onFocus
+      )
+    } else {
+      MediaCard(
+        title: item.name,
+        posterUrl: item.imageURLs(using: apiService).poster,
+        typeText: isEpisodeTrial ? "试看" : nil,
+        bottomLeftText: isCancellingTrial
+          ? "取消试看中"
+          : isEpisodeTrial ? item.episodeTrialTargetText : card.status.text(isMovie: card.isMovie),
+        bottomLeftIcon: isEpisodeTrial ? nil : card.status.symbol,
+        emphasizesStatus: !isEpisodeTrial && card.status.needsAttention,
+        subTitleBelow: card.subtitle,
+        action: {
+          if isEpisodeTrial {
+            showsEpisodeTrialNotice = true
+          } else {
+            onOpen(card)
+          }
+        },
+        onFocus: onFocus
+      )
+    }
+  }
+
   var body: some View {
-    MediaCard(
-      title: item.name,
-      posterUrl: item.imageURLs(using: apiService).poster,
-      typeText: isEpisodeTrial ? "试看" : nil,
-      bottomLeftText: isCancellingTrial
-        ? "取消试看中"
-        : isEpisodeTrial ? item.episodeTrialTargetText : card.status.text(isMovie: card.isMovie),
-      bottomLeftIcon: isEpisodeTrial ? nil : card.status.symbol,
-      emphasizesStatus: !isEpisodeTrial && card.status.needsAttention,
-      subTitleBelow: card.subtitle,
-      action: {
-        if isEpisodeTrial {
-          showsEpisodeTrialNotice = true
-        } else {
-          onOpen(card)
-        }
-      },
-      onFocus: onFocus
-    )
+    poster
     .compositingGroup()
     .contextMenu {
       if isEpisodeTrial {

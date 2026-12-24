@@ -48,13 +48,19 @@ final class SubscriptionsViewModelTests: XCTestCase {
 
   private func respondWithLists() {
     stub.respond("/subscribe", #"{"success":true,"data":[\#(Self.show),\#(Self.movie)]}"#)
-    stub.respond("/subscribe/calendar", #"""
-      {"success":true,"data":{"total":3,"items":[
-        {"date":"2026-12-17","episodes":[{"episode_number":5}],"subscribe":{"id":1}},
-        {"date":"2026-12-24","episodes":[{"episode_number":6},{"broken":true}],"subscribe":{"id":1}},
-        {"date":"2026-12-25","episodes":[]}
-      ]}}
-      """#)
+    // 分两段读，第二段只有电影的上映日。
+    stub.handler = { path, query in
+      guard path == "/subscribe/calendar" else { return nil }
+      return query["start"] == "2026-11-24"
+        ? #"""
+        {"success":true,"data":{"total":3,"items":[
+          {"date":"2026-12-17","episodes":[{"episode_number":5}],"subscribe":{"id":1}},
+          {"date":"2026-12-24","episodes":[{"episode_number":6,"name":"归途"},{"broken":true}],"subscribe":{"id":1}},
+          {"date":"2026-12-25","episodes":[]}
+        ]}}
+        """#
+        : #"{"success":true,"data":{"total":1,"items":[{"date":"2027-03-01","subscribe":{"id":2}}]}}"#
+    }
     stub.respond("/download", #"{"success":true,"data":[{"title":"手动添加"},{"media":{"type":"电影","tmdbid":9},"progress":3}]}"#)
   }
 
@@ -68,11 +74,14 @@ final class SubscriptionsViewModelTests: XCTestCase {
     await viewModel.loadCalendar()
     XCTAssertEqual(
       viewModel.card(id: "1")?.status, .noResource(missing: SubscriptionMissingEpisodes(numbers: [5], isExact: true)))
-    let query = try XCTUnwrap(stub.queries("/subscribe/calendar").first)
-    XCTAssertEqual(query["start"], "2026-11-24")
-    XCTAssertEqual(query["end"], "2027-02-25")
+    let windows = stub.queries("/subscribe/calendar").map { [$0["start"], $0["end"]] }
+    XCTAssertEqual(windows, [["2026-11-24", "2027-02-25"], ["2027-02-25", "2027-03-24"]], "接口一次最多给 93 天")
     await viewModel.loadCalendar()
-    XCTAssertEqual(stub.queries("/subscribe/calendar").count, 1, "订阅没变就用缓存")
+    XCTAssertEqual(stub.queries("/subscribe/calendar").count, 2, "订阅没变就用缓存")
+    guard case .loaded(let schedule) = viewModel.calendar else { return XCTFail("日历应已读到") }
+    XCTAssertEqual(schedule.days.map(\.date), ["2026-12-17", "2026-12-24", "2027-03-01"])
+    XCTAssertEqual(schedule.days[1].items.map(\.episodeTitle), ["归途"])
+    XCTAssertEqual(schedule.days[2].items.map(\.card.id), ["2"])
 
     stub.respond(
       "/download", #"{"success":true,"data":[{"media":{"type":"电视剧","tmdbid":100,"season":"S01"},"progress":42.0}]}"#)
@@ -89,10 +98,12 @@ final class SubscriptionsViewModelTests: XCTestCase {
 
   func testCalendarFailureKeepsCardsUsable() async {
     respondWithLists()
-    stub.respond("/subscribe/calendar", nil)
+    stub.handler = nil
     let viewModel = makeViewModel(makeService())
     await viewModel.loadData()
+    XCTAssertEqual(viewModel.calendar, .loading)
     await viewModel.loadCalendar()
+    XCTAssertEqual(viewModel.calendar, .failed)
     XCTAssertEqual(viewModel.card(id: "1")?.status, .waiting(hasVersion: false))
     XCTAssertFalse(viewModel.subscriptionsLoadFailed)
   }
@@ -103,6 +114,7 @@ final class SubscriptionsViewModelTests: XCTestCase {
       let viewModel = makeViewModel(makeService(version: version))
       await viewModel.loadData()
       XCTAssertEqual(viewModel.calendarKey != nil, supported, version)
+      XCTAssertEqual(viewModel.supportsCalendar, supported, version)
       await viewModel.loadCalendar()
       XCTAssertEqual(stub.queries("/subscribe/calendar").isEmpty, !supported, version)
     }

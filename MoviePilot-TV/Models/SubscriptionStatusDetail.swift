@@ -75,6 +75,13 @@ nonisolated struct SubscriptionStatusExplanation: Equatable, Sendable {
 nonisolated enum SubscriptionEpisodeText {
   /// 「第 6 集」「第 1–3、5 集」；段数太多时只写前三段和总数。
   static func list(_ episodes: [Int]) -> String {
+    let texts = ranges(episodes, separator: "–", shortest: 3)
+    guard texts.count > 3 else { return "第 \(texts.joined(separator: "、")) 集" }
+    return "第 \(texts.prefix(3).joined(separator: "、")) 集等 \(episodes.count) 集"
+  }
+
+  /// 连着 `shortest` 集以上写成一段：「1–3」「5」，不够的分开写。
+  static func ranges(_ episodes: [Int], separator: String, shortest: Int) -> [String] {
     var ranges: [ClosedRange<Int>] = []
     for episode in episodes.sorted() {
       if let last = ranges.last, episode <= last.upperBound + 1 {
@@ -83,15 +90,9 @@ nonisolated enum SubscriptionEpisodeText {
         ranges.append(episode...episode)
       }
     }
-    let texts = ranges.map { range in
-      switch range.count {
-      case 1: "\(range.lowerBound)"
-      case 2: "\(range.lowerBound)、\(range.upperBound)"
-      default: "\(range.lowerBound)–\(range.upperBound)"
-      }
+    return ranges.flatMap { range in
+      range.count >= shortest ? ["\(range.lowerBound)\(separator)\(range.upperBound)"] : range.map(String.init)
     }
-    guard texts.count > 3 else { return "第 \(texts.joined(separator: "、")) 集" }
-    return "第 \(texts.prefix(3).joined(separator: "、")) 集等 \(episodes.count) 集"
   }
 }
 
