@@ -28,6 +28,8 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
   /// 已经不符合筛选的条目。页面被详情页盖着时先留着，回到这一页再去掉，焦点才交得出去。
   private var finishedItemID: String?
   private var watchStateTask: Task<Void, Never>?
+  /// 已经提前读过编号的卡片，和读的时候服务器怎么连；连接方式变了全部重读。
+  private var linkedCards: (server: PlaybackServer, ids: Set<String>)?
   private var cancellables = Set<AnyCancellable>()
 
   init(request: MediaLibraryBrowseRequest, apiService: APIService) {
@@ -112,6 +114,20 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
       paginator.startRefresh()
     }
     await loadFilters()
+  }
+
+  /// 提前读好海报按下做什么（见 `HomeViewModel.loadLibraryLinks`），一次一页。列表变长时重新开始，先读用户正看着的最后一页。
+  func loadLibraryLinks(using home: HomeViewModel, on server: PlaybackServer?) async {
+    guard let server else { return }
+    if linkedCards?.server != server { linkedCards = (server, []) }
+    var unread = paginator.items.filter { linkedCards?.ids.contains($0.id) != true }
+    while !unread.isEmpty {
+      let page = Array(unread.suffix(Self.pageSize))
+      unread.removeLast(page.count)
+      await home.loadLibraryLinks(for: page, on: server)
+      guard !Task.isCancelled else { return }
+      linkedCards?.ids.formUnion(page.map(\.id))
+    }
   }
 
   /// 页面可见性：被详情页覆盖或出栈时关掉定时恢复检查。

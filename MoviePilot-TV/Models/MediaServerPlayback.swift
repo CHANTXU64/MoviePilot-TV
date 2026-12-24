@@ -821,7 +821,7 @@ nonisolated struct ServerChapter: Equatable, Sendable {
   }
 }
 
-/// 首页「最近添加」的卡片按下做什么（见 `PlaybackCoordinator.libraryItemLinks`）。
+/// 「最近添加」和各个库的卡片按下做什么（见 `PlaybackCoordinator.libraryItemLinks`）。
 nonisolated enum LibraryItemLink: Equatable, Sendable {
   /// 刮到了 TMDB 编号：打开这部片的详情页。`mediaType` 是「电影」或「电视剧」。
   case detail(tmdbID: Int, mediaType: String)

@@ -76,7 +76,7 @@ class HomeViewModel: ObservableObject {
   }
   /// 当前目录中能在应用内播放的媒体服务器名称。
   var inAppPlayableServers: Set<String> { mediaCatalog?.playableNames ?? [] }
-  /// 能在应用内播放的服务器上，「最近添加」各条目按下做什么（有没有 TMDB 编号），键见 `itemKey`。每次读列表时一起重读。
+  /// 能在应用内播放的服务器上，「最近添加」和各个库的条目按下做什么（有没有 TMDB 编号），键见 `itemKey`。读列表时一起读（见 `loadLibraryLinks`）。
   @Published private(set) var libraryLinks: [String: ResolvedLibraryLink] = [:]
   /// 一张卡片按下做什么，连同这个结论的来历。两者来自同一次读取，一起写、一起换，不会一个新一个旧。
   nonisolated struct ResolvedLibraryLink: Equatable, Sendable {
@@ -378,7 +378,7 @@ class HomeViewModel: ObservableObject {
     let hasFailure = !merged.failures.isEmpty
     if latestLoadFailed != hasFailure { latestLoadFailed = hasFailure }
     if latestFailures != merged.failures { latestFailures = merged.failures }
-    loadLibraryLinks(read.byServer, catalog: catalog, session: session)
+    loadLatestLinks(read.byServer, catalog: catalog)
     if latestMediaServers != merged.servers { latestMediaServers = merged.servers }
     displayedLatestMediaServer = merged.selected
     applyLatestMediaSelection()
@@ -650,51 +650,77 @@ class HomeViewModel: ObservableObject {
       canPlayInApp: inAppPlaybackItemID(item, server: server) != nil)
   }
 
-  /// 读列表后一次读出各台能在应用内播放的服务器上这些条目的 TMDB 编号（见 `PlaybackCoordinator.libraryItemLinks`），
-  /// 没有编号的再按标题、年份识别（见 `resolve`），卡片据此决定按下打开详情页还是直接播放。
-  /// 还没读到、识别请求失败的不写，按下时现读；读不到的服务器保留上一次的结果。
-  private func loadLibraryLinks(
-    _ latestByServer: [String: [MediaServerPlayItem]], catalog: PlaybackServerCatalog, session: APIServiceSessionSnapshot
-  ) {
+  /// 「最近添加」每次读到列表后，各台服务器的卡片一起重读。
+  private func loadLatestLinks(_ latestByServer: [String: [MediaServerPlayItem]], catalog: PlaybackServerCatalog) {
     libraryLinksTask?.cancel()
-    guard apiService.accessPolicy.canViewDetails else { return }
-    let playableServers = catalog.playableNames
-    let requests: [(server: String, items: [String: MediaServerPlayItem])] = latestByServer.compactMap { server, items in
-      var byID: [String: MediaServerPlayItem] = [:]
-      for item in items {
-        guard
-          let id = Self.inAppPlaybackItemID(
-            item, server: server, playableServers: playableServers, serverType: catalog.server(named: server)?.type,
-            canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
-            backendVersion: apiService.backendVersion)
-        else { continue }
-        byID[id] = item
-      }
-      return byID.isEmpty ? nil : (server, byID)
-    }
-    guard !requests.isEmpty else { return }
-    let coordinator = apiService.sessionScope.playbackCoordinator
     libraryLinksTask = Task { [weak self] in
-      for request in requests {
-        guard let server = catalog.playableServer(named: request.server) else { continue }
-        let raw = await coordinator.libraryItemLinks(server: server, itemIDs: Array(request.items.keys))
-        guard let self, !Task.isCancelled else { return }
-        guard let raw else { continue }
-        var links: [String: ResolvedLibraryLink] = [:]
-        await withTaskGroup(of: (String, ResolvedLibraryLink?).self) { group in
-          for (id, link) in raw {
-            guard let item = request.items[id] else { continue }
-            group.addTask { (id, await self.resolveLink(link, for: item)) }
-          }
-          for await (id, link) in group { links[id] = link }
-        }
-        guard !Task.isCancelled, self.apiService.isSessionUnchanged(from: session) else { return }
-        var next = self.libraryLinks.filter { !$0.key.hasPrefix("\(request.server)|") }
-        for (id, link) in links { next[Self.itemKey(server: request.server, itemID: id)] = link }
-        self.libraryLinks = next
-        self.refreshPosterFallbacks(on: request.server)
+      for (name, items) in latestByServer {
+        guard let server = catalog.playableServer(named: name) else { continue }
+        await self?.loadLibraryLinks(for: items, on: server)
       }
     }
+  }
+
+  /// 这个库的服务器当前怎么连；不能在应用内播放，或同名配置已经改指别的服务器时为 nil。
+  func playableServer(for server: MediaLibraryServer) -> PlaybackServer? {
+    guard let current = mediaCatalog?.playableServer(named: server.name), current.destination == server.destination
+    else { return nil }
+    return current
+  }
+
+  /// 提前读好一批卡片按下打开详情页还是直接播放：一次读出条目自己的 TMDB 编号（见 `PlaybackCoordinator.libraryItemLinks`），
+  /// 没有编号的再按标题、年份识别（见 `resolve`）。「最近添加」、每个库的行和浏览页读到列表后都走这里。
+  /// 识别请求失败的不写，按下时现读；服务器读不到、不支持一次读多个条目时保留上一次的结果。
+  func loadLibraryLinks(for items: [MediaServerPlayItem], on server: PlaybackServer) async {
+    guard apiService.accessPolicy.canViewDetails else { return }
+    let cards = items.compactMap { item in
+      inAppPlaybackItemID(item, server: server.name).map { (id: $0, item: item) }
+    }
+    guard !cards.isEmpty else { return }
+    let session = apiService.sessionSnapshot()
+    let raw = await apiService.sessionScope.playbackCoordinator.libraryItemLinks(server: server, itemIDs: cards.map(\.id))
+    guard let raw, canPublishLinks(from: server, session: session) else { return }
+    var links = libraryLinks
+    for (id, _) in cards where raw[id] != .libraryOnly {
+      links[Self.itemKey(server: server.name, itemID: id)] = raw[id].map {
+        ResolvedLibraryLink(link: $0, isConfirmedByItem: true)
+      }
+    }
+    publishLinks(links, on: server.name)
+
+    // 整页都没有编号时要逐个识别，一次只发几个，不和海报抢连接。
+    var unnumbered = cards.filter { raw[$0.id] == .libraryOnly }[...]
+    await withTaskGroup(of: Void.self) { group in
+      for (id, item) in unnumbered.prefix(4) {
+        group.addTask { await self.loadRecognizedLink(for: item, itemID: id, on: server, session: session) }
+      }
+      unnumbered = unnumbered.dropFirst(4)
+      while await group.next() != nil, !Task.isCancelled, let (id, item) = unnumbered.popFirst() {
+        group.addTask { await self.loadRecognizedLink(for: item, itemID: id, on: server, session: session) }
+      }
+    }
+  }
+
+  /// 识别完立即写，不攒成一批：识别返回前已经按最新的认错记录核对过，等着的时候可能又有新的认错。
+  private func loadRecognizedLink(
+    for item: MediaServerPlayItem, itemID: String, on server: PlaybackServer, session: APIServiceSessionSnapshot
+  ) async {
+    let link = await resolveLink(.libraryOnly, for: item)
+    guard canPublishLinks(from: server, session: session) else { return }
+    var links = libraryLinks
+    links[Self.itemKey(server: server.name, itemID: itemID)] = link
+    publishLinks(links, on: server.name)
+  }
+
+  private func canPublishLinks(from server: PlaybackServer, session: APIServiceSessionSnapshot) -> Bool {
+    !Task.isCancelled && apiService.isSessionUnchanged(from: session)
+      && mediaCatalog?.playableServer(named: server.name) == server
+  }
+
+  private func publishLinks(_ links: [String: ResolvedLibraryLink], on server: String) {
+    guard links != libraryLinks else { return }
+    libraryLinks = links
+    refreshPosterFallbacks(on: server)
   }
 
   /// 读到的条目链接连同来历：条目自己带 TMDB 编号的算已确认，按标题识别出来的不算。识别请求失败时为 nil。

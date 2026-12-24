@@ -37,6 +37,7 @@ struct MediaLibraryBrowseView: View {
   var body: some View {
     let paginator = viewModel.paginator
     let itemIDs = paginator.items.map(\.id)
+    let server = homeViewModel.playableServer(for: library.server)
     PosterGrid(
       imageLifecycle: imageLifecycle,
       listIdentity: paginator.listIdentity,
@@ -74,6 +75,9 @@ struct MediaLibraryBrowseView: View {
     .background(GridPlaybackFocusReturn(
       restore: $focusRestore, focusedItemID: $focusedItemID, ownerID: focusOwnerID, itemIDs: itemIDs))
     .task { await viewModel.loadInitialData() }
+    .task(id: LinkLoad(server: server, itemIDs: itemIDs)) {
+      await viewModel.loadLibraryLinks(using: homeViewModel, on: server)
+    }
     .onReceive(viewModel.focusHandovers) { handover in
       // 用户已经移到别处时不抢焦点。
       guard focusedControl == nil, focusedItemID == nil || focusedItemID == handover.removed else { return }
@@ -81,6 +85,11 @@ struct MediaLibraryBrowseView: View {
     }
     .onAppear { viewModel.setPageActive(true) }
     .onDisappear { viewModel.setPageActive(false) }
+  }
+
+  private struct LinkLoad: Equatable {
+    let server: PlaybackServer?
+    let itemIDs: [String]
   }
 
   private var header: some View {

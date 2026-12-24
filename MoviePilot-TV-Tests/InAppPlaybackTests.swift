@@ -14230,6 +14230,44 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(guessedTarget.libraryJumpSnapshot?.isConfirmedByNavigation, false)
   }
 
+  /// 每个库的行和浏览页的卡片和「最近添加」一样提前读好；「最近添加」刷新时不清掉它们。
+  func testLibraryCardsPreloadLinksLikeLatest() async throws {
+    let (home, own, guessed) = try await makeLatestCardHome(listsLatestItems: false)
+    let service = try XCTUnwrap(services.last)
+    let destination = try XCTUnwrap(home.mediaServerDestination(named: "a"))
+    let libraryServer = MediaLibraryServer(name: "a", destination: destination)
+    let server = try XCTUnwrap(home.playableServer(for: libraryServer))
+    XCTAssertNil(
+      home.playableServer(for: MediaLibraryServer(name: "a", destination: PlaybackServer.Destination())),
+      "同名配置改指别的服务器后，旧库的编号不能拿去查")
+
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/mediaserver/browse"] =
+        #"{"success":true,"data":{"items":[{"item_id":"731","item_type":"Movie","title":"测试电影","media_type":"电影"},{"item_id":"800","item_type":"Movie","title":"同名电影","media_type":"电影"}],"total_count":2,"has_more":false}}"#
+    }
+    let info = try JSONDecoder().decode(
+      MediaServerLibrary.self, from: Data(#"{"id":"1","name":"电影","type":"电影","server_type":"emby"}"#.utf8))
+    let page = MediaLibraryBrowseViewModel(
+      request: MediaLibraryBrowseRequest(library: MediaLibrary(server: libraryServer, info: info)), apiService: service)
+    await page.loadInitialData()
+    try await waitUntil { page.paginator.items.count == 2 }
+    let itemReads = embyItemReadCount()
+    await page.loadLibraryLinks(using: home, on: server)
+    XCTAssertEqual(home.libraryLink(for: own, server: "a"), .detail(tmdbID: 222, mediaType: "电影"))
+    XCTAssertEqual(home.libraryLink(for: guessed, server: "a"), .detail(tmdbID: 444, mediaType: "电影"))
+    XCTAssertEqual(embyItemReadCount(), itemReads + 1, "一页只读一次")
+    await page.loadLibraryLinks(using: home, on: server)
+    XCTAssertEqual(embyItemReadCount(), itemReads + 1, "列表没变长就不重读")
+
+    await home.refreshData(includeContinueWatching: false)
+    let card = try XCTUnwrap(page.paginator.items.first)
+    let target = try await detailTarget(
+      home.cardDestination(
+        for: card, server: "a", origin: destination, using: MediaActionHandler(apiService: service), source: nil))
+    XCTAssertEqual(target.tmdb_id, 222)
+    XCTAssertEqual(embyItemReadCount(), itemReads + 1, "按下时用提前读好的，不再读条目")
+  }
+
   /// 按下时现读的片名识别还没回来，读列表先写好了同一张卡（条目这时已经刮到自己的 TMDB 编号）：
   /// 按下的结果沿用列表的结论，链接和「已确认」来自同一次读取，旧的识别结果不能覆盖进去。
   func testSlowRecognitionDoesNotOverwriteListedConfirmation() async throws {

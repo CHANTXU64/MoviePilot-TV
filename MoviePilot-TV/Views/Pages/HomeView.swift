@@ -196,6 +196,7 @@ struct HomeView: View {
   /// 一个库的行：最近添加的内容，滚到时才读。
   private func libraryRow(_ library: MediaLibrary) -> some View {
     let row = libraryRows.row(for: library)
+    let server = viewModel.playableServer(for: library.server)
     return MediaSectionView(
       content: .library(library),
       title: library.latestTitle,
@@ -212,14 +213,18 @@ struct HomeView: View {
       onMore: row.showsMore ? { openLibrary(library) } : nil,
       viewModel: viewModel
     )
-    .task(id: LibraryRowLoad(library: library, generation: libraryRows.generation)) {
+    .task(id: LibraryRowLoad(library: library, generation: libraryRows.generation, server: server)) {
       await libraryRows.load(library)
+      guard let server else { return }
+      await viewModel.loadLibraryLinks(for: libraryRows.row(for: library).shownItems, on: server)
     }
   }
 
   private struct LibraryRowLoad: Equatable {
     let library: MediaLibrary
     let generation: Int
+    /// 刚打开时可能还没连上 Emby，连上后才能提前读卡片的编号。
+    let server: PlaybackServer?
   }
 
   private func openLibrary(_ library: MediaLibrary) {
