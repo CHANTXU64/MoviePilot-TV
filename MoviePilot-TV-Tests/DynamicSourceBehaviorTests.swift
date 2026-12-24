@@ -58,6 +58,7 @@ final class DynamicSourceBehaviorTests: XCTestCase {
         gridSource,
         [
           ".id(listIdentity.id)",
+          ".focusSection()",
           ".padding(.horizontal, -12)",
         ]
       )

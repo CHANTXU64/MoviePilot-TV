@@ -361,6 +361,31 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertFalse(model.isHidden(try self.library(count: 101, on: library.server)), "数量变了再试一次")
   }
 
+  func testRowEndsWithMoreOnlyWhenSomethingIsLeftOut() async throws {
+    let model = MediaLibraryRowsModel(apiService: makeService())
+    let library = try library()
+
+    stub.respond("/browse", Self.page(0..<6, hasMore: false))
+    await model.load(library)
+    XCTAssertFalse(model.row(for: library).showsMore)
+    XCTAssertEqual(model.row(for: library).shownItems.count, 6, "放得下就全部列出")
+
+    stub.respond("/browse", Self.page(0..<7, hasMore: false))
+    model.setNeedsReload()
+    await model.load(library)
+    XCTAssertTrue(model.row(for: library).showsMore)
+    XCTAssertEqual(model.row(for: library).shownItems.map(\.title), (0..<5).map { "片\($0)" })
+    XCTAssertEqual(model.row(for: library).nextItem?.title, "片5")
+
+    // 取回来的大多是文件夹，去掉后不满一行，但库里还有别的。
+    stub.respond("/browse", Self.page(0..<3, hasMore: true))
+    model.setNeedsReload()
+    await model.load(library)
+    XCTAssertTrue(model.row(for: library).showsMore)
+    XCTAssertEqual(model.row(for: library).shownItems.count, 3)
+    XCTAssertNil(model.row(for: library).nextItem)
+  }
+
   // MARK: - 开关、顺序和多台服务器
 
   func testListKeepsOtherServersWhenOneFailsAndAppliesSavedOrder() async throws {

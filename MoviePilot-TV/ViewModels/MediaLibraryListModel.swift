@@ -162,15 +162,30 @@ final class MediaLibraryRowsModel: ObservableObject {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
+  /// 比一行放得下的多取一些：夹着文件夹和音乐的库，去掉它们以后也凑得满一行。
   static let itemCount = 20
+  /// 一行放六张卡，与浏览页的六列海报墙对齐，正好一屏宽。
+  static let cardsPerRow = MediaCard.defaultGridColumns.count
 
   struct Row: Equatable {
     var items: [MediaServerPlayItem] = []
+    /// 服务器上还有没取回来的内容。
+    var hasMore = false
     var failure: HomeViewModel.RowFailure?
     /// 读到过结果（含成功空）。
     var isLoaded = false
     /// 上次读取时这个库有多少内容。
     var libraryCount: Int?
+
+    /// 一行放不下全部内容时，最后一张换成「更多」。
+    var showsMore: Bool { hasMore || items.count > cardsPerRow }
+    var shownItems: [MediaServerPlayItem] {
+      showsMore ? Array(items.prefix(cardsPerRow - 1)) : items
+    }
+    /// 没列出来的下一部，海报垫在「更多」后面。
+    var nextItem: MediaServerPlayItem? {
+      showsMore ? items.dropFirst(cardsPerRow - 1).first : nil
+    }
   }
 
   private struct Key: Hashable {
@@ -216,6 +231,7 @@ final class MediaLibraryRowsModel: ObservableObject {
         server: library.server.name, libraryID: library.info.id, itemTypes: library.itemTypes,
         limit: Self.itemCount))
       row.items = MediaServerPlayItem.unique(page.items.compactMap { MediaServerPlayItem($0, in: library.info) })
+      row.hasMore = page.hasMore
       row.failure = nil
       row.isLoaded = true
     } catch {
@@ -230,6 +246,12 @@ final class MediaLibraryRowsModel: ObservableObject {
       apiService.accountData.collectSearchNames(row.items.map(\.title), tier: .discovery)
     }
     if rows[key] != row { rows[key] = row }
+  }
+
+  /// 还没读到过才读；读过的由行自己按 `generation` 重读。
+  func prefetch(_ library: MediaLibrary) async {
+    guard !row(for: library).isLoaded else { return }
+    await load(library)
   }
 
   func retry(_ library: MediaLibrary) {

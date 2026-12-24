@@ -295,7 +295,9 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
               )
             }
           }
+          // `focusSection`：只有几个结果时，从页头右侧的控件往下按也能进到海报，不必正好在海报正上方。
           .id(listIdentity.id)
+          .focusSection()
           .padding(.horizontal, -12)
           // 页头画在网格上面；第一排聚焦长高后不能钻到页头下面。
           .padding(.top, Self.gridTopInset)

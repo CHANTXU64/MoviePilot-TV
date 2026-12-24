@@ -11,9 +11,8 @@ struct MediaLibraryBrowseView: View {
 
   @State private var searchText = ""
   @State private var focusOwnerID = UUID()
-  /// 等着写到某张卡上的焦点：首次读到内容时的第一张，或播放结束后起播的那一张。
+  /// 等着写到某张卡上的焦点：播放结束后起播的那一张，或看完被去掉的那张后面一张。
   @State private var focusRestore = PlaybackFocusRestore<String>()
-  @State private var hasFocusedContent = false
   /// 本页 body 不读这两个焦点值，焦点移动时不会让整面墙重新求值。
   @FocusState private var focusedItemID: String?
   @FocusState private var focusedControl: MediaLibraryBrowseControls.Control?
@@ -75,10 +74,6 @@ struct MediaLibraryBrowseView: View {
     .background(GridPlaybackFocusReturn(
       restore: $focusRestore, focusedItemID: $focusedItemID, ownerID: focusOwnerID, itemIDs: itemIDs))
     .task { await viewModel.loadInitialData() }
-    .onChange(of: paginator.isFirstLoading) { _, isLoading in
-      guard !isLoading else { return }
-      focusFirstItemOnce()
-    }
     .onReceive(viewModel.focusHandovers) { handover in
       // 用户已经移到别处时不抢焦点。
       guard focusedControl == nil, focusedItemID == nil || focusedItemID == handover.removed else { return }
@@ -113,14 +108,6 @@ struct MediaLibraryBrowseView: View {
 
   // MARK: - 焦点
 
-  /// 首次读到内容时把焦点从搜索框移到第一张海报，带着上次记住的筛选打开时也一样；用户已经在用搜索或别的控件时不动。
-  private func focusFirstItemOnce() {
-    guard !hasFocusedContent, let first = viewModel.paginator.items.first?.id else { return }
-    hasFocusedContent = true
-    guard focusedControl == nil || focusedControl == .search, searchText.isEmpty else { return }
-    moveFocus(to: first)
-  }
-
   private func moveFocus(to id: String) {
     focusRestore.pending = id
     Task {
@@ -141,7 +128,7 @@ struct MediaLibraryBrowseView: View {
   }
 }
 
-/// 起播和首次进入的焦点交接。单独成一个视图，焦点每移动一次只重新求值这里。
+/// 起播和看完后的焦点交接。单独成一个视图，焦点每移动一次只重新求值这里。
 private struct GridPlaybackFocusReturn: View {
   @Binding var restore: PlaybackFocusRestore<String>
   @FocusState.Binding var focusedItemID: String?
@@ -197,10 +184,10 @@ private struct MediaLibraryGridCard: View, Equatable {
   }
 }
 
-/// 搜索、排序和筛选。改了立即生效。
+/// 排序和筛选在左，搜索在最右，改了立即生效。打开页面时焦点落在最左边的「排序」上，内容读到后不移动。
 struct MediaLibraryBrowseControls: View {
   enum Control: Hashable {
-    case search, sort, direction, genre, year, watchState, reset
+    case sort, direction, genre, year, watchState, reset, search
   }
 
   @ObservedObject var viewModel: MediaLibraryBrowseViewModel
@@ -209,14 +196,12 @@ struct MediaLibraryBrowseControls: View {
 
   private typealias Options = MediaLibraryBrowseOptions
 
+  private static let posterRowWidth = DetailExpansionGridLayout.width(
+    columnWidth: MediaCard.defaultPosterSize.width, columnCount: MediaCard.defaultGridColumns.count)
+
   var body: some View {
     ScrollView(.horizontal, showsIndicators: false) {
       HStack(spacing: 20) {
-        TextField("搜索", text: $searchText)
-          .frame(width: 300)
-          .focused(focusedControl, equals: .search)
-          .onSubmit { viewModel.search(searchText) }
-
         ShelfMenuPicker(
           title: "排序",
           selection: Binding(get: { viewModel.options.sort }, set: { viewModel.select(sort: $0) }),
@@ -267,15 +252,24 @@ struct MediaLibraryBrowseControls: View {
           }
           .focused(focusedControl, equals: .reset)
         }
+
+        Spacer(minLength: 0)
+
+        TextField("搜索", text: $searchText)
+          .frame(width: 300)
+          .focused(focusedControl, equals: .search)
+          .onSubmit { viewModel.search(searchText) }
       }
+      // 与下方六列海报同宽，搜索框对齐最右一列；放不下时整行横向滚动。
+      .frame(minWidth: Self.posterRowWidth)
       .lineLimit(1)
       .buttonBorderShape(.capsule)
     }
     .scrollClipDisabled()
     .focusSection()
-    // 改了字没按完成就离开搜索框时，也按框里的字搜，框里和下面的内容才对得上。
-    .onChange(of: focusedControl.wrappedValue) { old, _ in
-      if old == .search { viewModel.search(searchText) }
+    // 改了字没按完成就关掉键盘或离开搜索框时，也按框里的字搜，框里和下面的内容才对得上。
+    .onChange(of: focusedControl.wrappedValue) { old, new in
+      if old == .search || new == .search { viewModel.search(searchText) }
     }
   }
 

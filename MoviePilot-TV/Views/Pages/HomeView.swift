@@ -100,11 +100,16 @@ struct HomeView: View {
             .rowInsertionAnimation(rowInsertionKey)
 
             if !viewModel.mediaLibraryServers.isEmpty {
+              let rows = libraryList.visibleLibraries.filter { !libraryRows.isHidden($0) }
               MediaLibraryCardsSection(
                 list: libraryList,
                 onOpen: openLibrary,
                 onRetry: { libraryListRetries += 1 })
-              ForEach(libraryList.visibleLibraries.filter { !libraryRows.isHidden($0) }) { library in
+                // 第一行在屏幕外时还没挂载，先读好它，往下按才有卡片接焦点；后面的行在上一行显示时就会挂载。
+                .task(id: rows.first?.id) {
+                  if let first = rows.first { await libraryRows.prefetch(first) }
+                }
+              ForEach(rows) { library in
                 libraryRow(library)
               }
             }
@@ -193,8 +198,8 @@ struct HomeView: View {
     let row = libraryRows.row(for: library)
     return MediaSectionView(
       content: .library(library),
-      title: library.name,
-      items: row.items,
+      title: library.latestTitle,
+      items: row.shownItems,
       servers: [library.server.name],
       selectedServer: .constant(library.server.name),
       failure: row.failure,
@@ -203,7 +208,8 @@ struct HomeView: View {
       loadsPageImages: true,
       serverLabel: libraryList.hasMultipleServers ? library.server.name : nil,
       isLoading: !row.isLoaded,
-      onExpand: { openLibrary(library) },
+      moreItem: row.nextItem,
+      onMore: row.showsMore ? { openLibrary(library) } : nil,
       viewModel: viewModel
     )
     .task(id: LibraryRowLoad(library: library, generation: libraryRows.generation)) {
@@ -356,7 +362,7 @@ private struct MediaSectionView: View {
     case latest
     /// 剧照卡（播放图标、进度、季集）；按下接着看。
     case continueWatching
-    /// 一个库最近添加的内容，卡片同「最近添加」；行头右侧是「展开」。
+    /// 一个库最近添加的内容，卡片同「最近添加」；放不下时行尾是「更多」。
     case library(MediaLibrary)
   }
 
@@ -383,8 +389,10 @@ private struct MediaSectionView: View {
   var serverLabel: String? = nil
   /// 还没读到过内容。
   var isLoading: Bool = false
-  /// 行头右侧的「展开」，打开完整内容。
-  var onExpand: (() -> Void)? = nil
+  /// 没列出来的下一部，海报垫在行尾的「更多」后面。
+  var moreItem: MediaServerPlayItem? = nil
+  /// 行尾的「更多」，打开完整内容；已经全部列出时不传。
+  var onMore: (() -> Void)? = nil
   @ObservedObject var viewModel: HomeViewModel
 
   @Environment(\.openURL) private var openURL
@@ -408,9 +416,9 @@ private struct MediaSectionView: View {
     content == .continueWatching ? .episode : .media
   }
 
-  /// 服务器选择器、「展开」和「重试」不上移，聚焦的卡片长高后靠这段留白隔开；只有文字标题时标题自己上移，不用补。
+  /// 服务器选择器和「重试」不上移，聚焦的卡片长高后靠这段留白隔开；只有文字标题时标题自己上移，不用补。
   private var headerControlClearance: CGFloat {
-    guard servers.count > 1 || onExpand != nil || showsHeaderRetry else { return 0 }
+    guard servers.count > 1 || showsHeaderRetry else { return 0 }
     return PosterCardFocus.extraTopClearance(forImageSize: cardImageSize, existingInset: 25)
   }
 
@@ -500,11 +508,6 @@ private struct MediaSectionView: View {
           }
           .pickerStyle(.menu)
         }
-
-        if let onExpand {
-          Button("展开", action: onExpand)
-            .accessibilityLabel("展开\(title)")
-        }
       }
       .padding(.horizontal, 8)
       .focusSection()
@@ -544,6 +547,11 @@ private struct MediaSectionView: View {
                 posterCard(item, at: entry.offset)
                   .focused($focusedItemId, equals: item.id)
               }
+            }
+            if let onMore {
+              MoreCard(
+                titleText: "更多", posterUrl: moreItem.flatMap(posterURL), loadsImage: loadsPageImages,
+                action: onMore)
             }
           }
           .padding(.top, 25)
@@ -626,6 +634,15 @@ private struct MediaSectionView: View {
         cardKind: cardKind,
         usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
       )
+  }
+
+  private func posterURL(_ item: MediaServerPlayItem) -> URL? {
+    item.image?.nilIfBlank.flatMap {
+      MediaDetailEntryPosterSource.mediaServer(
+        image: $0, useCookies: item.use_cookies?.value,
+        cardPosterPixelWidth: MediaServerPosterCard.posterPixelWidth
+      ).resolveURLs(using: apiService).first
+    }
   }
 
   /// 「最近添加」和各个库的海报卡。

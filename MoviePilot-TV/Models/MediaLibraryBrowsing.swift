@@ -77,6 +77,8 @@ nonisolated struct MediaLibrary: Identifiable, Hashable, Sendable {
   /// 设置里的开关、顺序和浏览条件都按它保存。
   var id: String { "\(server.name)|\(info.id)" }
   var name: String { info.name.nilIfBlank ?? "未命名的媒体库" }
+  /// 首页那一行的标题。库名以英文或数字开头时隔一个空格。
+  var latestTitle: String { name.first?.isASCII == true ? "最新 \(name)" : "最新\(name)" }
 
   /// 飞牛的浏览接口不支持搜索、排序和筛选。
   var supportsFiltering: Bool { info.serverType != .trimemedia }
