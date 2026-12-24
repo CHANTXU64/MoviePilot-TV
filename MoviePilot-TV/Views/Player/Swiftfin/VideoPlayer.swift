@@ -27,6 +27,18 @@ struct VideoPlayer: View {
 
     let mediaSession: MediaSession
 
+    init(mediaSession: MediaSession) {
+        self.mediaSession = mediaSession
+    }
+
+    #if DEBUG
+      /// UI 预览：从场景外部注入 `ViewState`，以便直接展示拖动、面板、隐藏控件等状态。
+      init(mediaSession: MediaSession, previewViewState: ViewState) {
+        self.mediaSession = mediaSession
+        _viewState = State(initialValue: previewViewState)
+      }
+    #endif
+
     /// 一句话要读完，比默认的 2 秒长一些。
     private static let longToastDuration: TimeInterval = 5
 

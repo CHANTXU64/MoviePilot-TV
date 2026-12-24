@@ -62,6 +62,8 @@ nonisolated enum AppSymbol {
   static let playPauseButton = "playpause.fill"
   static let openInLibrary = "arrow.up.right.square"
   static let link = "link"
+  /// 站点筛选入口（资源搜索 / 字幕搜索的站点菜单）。
+  static let siteFilter = "antenna.radiowaves.left.and.right"
   static let filter = "line.3.horizontal.decrease.circle"
   static let filterActive = "line.3.horizontal.decrease.circle.fill"
   static let sortAscending = "chevron.up"

@@ -378,6 +378,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 播放写回、集索引刷新后作废预热；换账号随协调器一起拆除。
   private var prewarmCancellables: [AnyCancellable] = []
 
+  #if DEBUG
+  /// UI 预览专用：让「正在准备播放」遮罩出现的守护任务。
+  private var uiPreviewResolvingTask: Task<Void, Never>?
+  #endif
+
   /// 一轮补查结束时发出这部剧的 TMDB 编号（集索引已作废，结果在本机缓存里），详情页据此重读播放状态：
   /// 查到的集变成能播，“正在核对”的集按查完的结果显示。
   var evidenceUpdates: PassthroughSubject<Int, Never> { episodeResolver.evidenceUpdates }
@@ -438,6 +443,23 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     guard case .resolving(let task) = phase else { return nil }
     return task
   }
+
+  #if DEBUG
+  /// UI 预览专用：直接安装「解析中」呈现状态，渲染真实 `PlaybackPresentationModifier`
+  /// 的黑屏与转圈，不发起真实起播。任务永不结束，页面离开时由预览场景取消。
+  func installUIPreviewResolving() {
+    let task = Task<Void, Never> {}
+    uiPreviewResolvingTask = task
+    phase = .resolving(task)
+  }
+
+  /// 退出预览场景时把协调器恢复成空闲，避免守护任务常驻。
+  func clearUIPreviewResolving() {
+    uiPreviewResolvingTask?.cancel()
+    uiPreviewResolvingTask = nil
+    if case .resolving = phase { phase = .idle }
+  }
+  #endif
 
   var session: PlaybackSession? {
     guard case .playing(let session) = phase else { return nil }

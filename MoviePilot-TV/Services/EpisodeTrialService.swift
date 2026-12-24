@@ -804,6 +804,15 @@ final class EpisodeTrialService: ObservableObject {
     accountData.setTrialFlag(true, for: .filterGroupDeletedNotified, account: openedAccount, policy: .maintenance)
   }
 
+  #if DEBUG
+    /// UI 预览：清掉「见过试看规则组」的标记，避免一个预览场景影响另一个场景的提示文案。
+    func resetFilterGroupSeenForPreview() {
+      guard let storageKey else { return }
+      defaults.removeObject(forKey: storageKey + Self.filterGroupSeenKey)
+      defaults.removeObject(forKey: storageKey + Self.filterGroupDeletedNotifiedKey)
+    }
+  #endif
+
   /// 在服务器上看到了试看组（试看时读到、设置页读到或刚添加上）：记下见过，重新开始「删除后提示一次」。
   func noteFilterGroupPresent() {
     filterGroupMissingEpisodes.removeAll()

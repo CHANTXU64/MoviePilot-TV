@@ -4,12 +4,27 @@ import SwiftUI
 struct EpisodeTrialRuleSheet: View {
   @Environment(\.dismiss) private var dismiss
   @StateObject private var viewModel: EpisodeTrialRuleViewModel
+  private let apiService: APIService
   @FocusState private var focusedField: SubscribeSettingField?
   @FocusState private var isSaveFocused: Bool
+  #if DEBUG
+    private var previewAutoAddTrialGroup = false
+    @State private var didPreviewAutoAddTrialGroup = false
+  #endif
 
   init(service: EpisodeTrialService, apiService: APIService) {
+    self.apiService = apiService
     _viewModel = StateObject(wrappedValue: EpisodeTrialRuleViewModel(service: service, apiService: apiService))
   }
+
+  #if DEBUG
+    /// UI 预览：加载完选项后自动按一次「添加试看规则组」，用来展示添加中与添加失败。
+    init(service: EpisodeTrialService, apiService: APIService, previewAutoAddTrialGroup: Bool) {
+      self.apiService = apiService
+      _viewModel = StateObject(wrappedValue: EpisodeTrialRuleViewModel(service: service, apiService: apiService))
+      self.previewAutoAddTrialGroup = previewAutoAddTrialGroup
+    }
+  #endif
 
   var body: some View {
     SheetSettingsPanel(
@@ -64,6 +79,18 @@ struct EpisodeTrialRuleSheet: View {
         unspecifiedChoiceTitle: EpisodeTrialRuleViewModel.unspecifiedChoiceTitle)
     }
     .task { await viewModel.load() }
+    #if DEBUG
+      // 自动按一次「添加试看规则组」：用独立任务，面板重新求值或被重新呈现时不会把添加过程打断。
+      .onAppear {
+        guard previewAutoAddTrialGroup, !didPreviewAutoAddTrialGroup else { return }
+        didPreviewAutoAddTrialGroup = true
+        Task {
+          // 预览直接打开面板，没有启动阶段读全局设置；不补这一步后端版本读不到，添加会直接判为不可用。
+          _ = try? await apiService.fetchSettings()
+          await viewModel.addTrialGroup()
+        }
+      }
+    #endif
   }
 
   /// 只在选用了试看组时说明它的状态；没选时试看不用它，不必提。
