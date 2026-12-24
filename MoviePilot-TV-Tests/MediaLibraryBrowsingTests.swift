@@ -19,7 +19,10 @@ final class MediaLibraryBrowsingTests: XCTestCase {
 
   private var stub: LibraryStub { LibraryURLProtocol.stub }
 
-  private func makeService() -> APIService {
+  private lazy var fixture = makeFixture()
+  private func makeService() -> APIService { fixture.service }
+
+  private func makeFixture() -> (service: APIService, servers: [MediaLibraryServer]) {
     let service = APIService.isolatedTestingInstance()
     service.baseURLForTesting = "https://library-tests.local"
     service.tokenForTesting = "library-token"
@@ -31,7 +34,8 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     for id in [AccountPreferenceID.mediaLibraryVisibility, .mediaLibraryOrder, .mediaLibraryBrowse] {
       service.accountData.setData(nil, for: id)
     }
-    return service
+    let catalog = service.sessionScope.playbackCoordinator.serverPoolForTesting.catalog(in: LibraryStub.configurations)
+    return (service, catalog.browsableServers)
   }
 
   private func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
@@ -39,7 +43,7 @@ final class MediaLibraryBrowsingTests: XCTestCase {
   }
 
   private func server(_ name: String = "家里") -> MediaLibraryServer {
-    MediaLibraryServer(name: name, destination: PlaybackServer.Destination())
+    fixture.servers.first { $0.name == name }!
   }
 
   private func library(
@@ -149,7 +153,7 @@ final class MediaLibraryBrowsingTests: XCTestCase {
 
   func testQuerySendsOnlySelectedConditions() throws {
     var options = MediaLibraryBrowseOptions()
-    var query = MediaServerBrowseQuery(server: "家里", libraryID: "7", itemTypes: "Movie", options: options, limit: 48)
+    var query = MediaServerBrowseQuery(server: server(), libraryID: "7", itemTypes: "Movie", options: options, limit: 48)
     XCTAssertEqual(query.params.compactMapValues { $0 }, [
       "server": "家里", "library_id": "7", "item_type": "Movie", "sort_by": "date_created", "sort_order": "desc",
       "start_index": "0", "limit": "48",
@@ -176,6 +180,207 @@ final class MediaLibraryBrowsingTests: XCTestCase {
   }
 
   // MARK: - 浏览页
+
+  func testReplacingServerStopsOldPageAndDoesNotMixLibraries() async throws {
+    let service = makeService()
+    let library = try library()
+    stub.respond("/browse", Self.page(0..<48, hasMore: true, next: 48))
+    stub.respond("/filters", #"{"success":true,"data":{"genres":["动作"]}}"#)
+    let model = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: library), apiService: service)
+    await model.loadInitialData()
+    try await waitUntil { model.paginator.items.count == 48 }
+    let old = library.server.destination
+    stub.respond("/browse", Self.page(48..<70, hasMore: false))
+    let gate = stub.holdNextBrowse()
+    defer { gate.signal() }
+    let load = Task { await model.paginator.loadMore() }
+    try await waitUntil { self.stub.queries("/browse").count == 2 }
+    let pool = service.sessionScope.playbackCoordinator.serverPoolForTesting
+    let changed = pool.catalog(in: [MediaServerConf(name: "家里", type: "plex", enabled: FlexibleBool(true))])
+    XCTAssertNotEqual(changed.browsableServers.first?.destination, old)
+    gate.signal()
+    await load.value
+    XCTAssertTrue(model.paginator.isRetired)
+    XCTAssertTrue(model.paginator.items.isEmpty)
+    XCTAssertTrue(model.filters.genres.isEmpty)
+    model.search("电影")
+    await model.loadInitialData()
+    await model.paginator.loadMore()
+    XCTAssertEqual(stub.queries("/browse").count, 2)
+    XCTAssertEqual(stub.queries("/filters").count, 1)
+  }
+
+  func testSearchRechecksServerEvenWhileHomePollingIsPaused() async throws {
+    let service = makeService()
+    let model = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: try library()), apiService: service)
+    stub.respond("/browse", Self.page(0..<3, hasMore: false))
+    stub.respond("/filters", #"{"success":true,"data":{}}"#)
+    await model.loadInitialData()
+    try await waitUntil { model.paginator.items.count == 3 }
+    stub.respond("/api/v1/system/setting/MediaServers", #"{"value":[{"name":"家里","type":"plex","enabled":true}]}"#)
+    model.search("电影")
+    try await waitUntil { model.paginator.isRetired }
+    XCTAssertTrue(model.paginator.items.isEmpty)
+    XCTAssertEqual(stub.queries("/browse").count, 1, "旧库编号不能交给同名的新服务器")
+  }
+
+  func testShortPageFollowsSmallerForwardCursorWithoutSkippingTitles() async throws {
+    stub.handler = { path, query in
+      guard path == "/browse" else { return #"{"success":true,"data":{}}"# }
+      let start = Int(query["start_index"] ?? "") ?? 0
+      return start == 0 ? Self.page(0..<30, hasMore: true, next: 30) : Self.page(start..<60, hasMore: false)
+    }
+    let model = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: try library()), apiService: makeService())
+    await model.loadInitialData()
+    try await waitUntil { model.paginator.items.count == 30 }
+    await model.paginator.loadMore()
+    XCTAssertEqual(stub.queries("/browse").map { $0["start_index"] }, ["0", "30"])
+    XCTAssertEqual(model.paginator.items.map(\.title), (0..<60).map { "片\($0)" })
+  }
+
+  func testFiveDirectoryPagesDoNotHideFollowingMovies() async throws {
+    stub.handler = { _, query in
+      let start = Int(query["start_index"] ?? "") ?? 0
+      if start < 240 { return Self.page(start..<(start + 48), type: "Directory", hasMore: true) }
+      return Self.page(240..<243, hasMore: false)
+    }
+    let model = MediaLibraryBrowseViewModel(
+      request: MediaLibraryBrowseRequest(library: try library(serverType: "trimemedia")), apiService: makeService())
+    await model.loadInitialData()
+    try await waitUntil { !model.paginator.isFirstLoading }
+    XCTAssertEqual(model.paginator.items.map(\.title), ["片240", "片241", "片242"])
+    XCTAssertFalse(model.paginator.hasMore)
+  }
+
+  func testDirectoryScanCanContinueFromSavedOffsetAfterBoundedEmptyBatch() async throws {
+    stub.handler = { _, query in
+      let start = Int(query["start_index"] ?? "") ?? 0
+      return start < 336 ? Self.page(start..<(start + 48), type: "Directory", hasMore: true)
+        : Self.page(336..<338, hasMore: false)
+    }
+    let model = MediaLibraryBrowseViewModel(
+      request: MediaLibraryBrowseRequest(library: try library(serverType: "trimemedia")), apiService: makeService())
+    await model.loadInitialData()
+    try await waitUntil { !model.paginator.isFirstLoading }
+    XCTAssertTrue(model.paginator.needsContinuation)
+    XCTAssertTrue(model.paginator.hasMore)
+    XCTAssertFalse(model.paginator.hasError)
+    await model.paginator.startLoadMoreOrRetryAfterError().value
+    XCTAssertEqual(stub.queries("/browse").map { $0["start_index"] }, (0..<8).map { String($0 * 48) })
+    XCTAssertEqual(model.paginator.items.map(\.title), ["片336", "片337"])
+    XCTAssertFalse(model.paginator.hasMore)
+    XCTAssertFalse(model.paginator.needsContinuation)
+  }
+
+  func testUnplayedRemovalKeepsDeepFocusTargetMountedAndImagesEnabled() async throws {
+    let service = makeService()
+    let model = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: try library()), apiService: service)
+    stub.handler = { path, query in
+      guard path == "/browse" else { return #"{"success":true,"data":{}}"# }
+      let start = Int(query["start_index"] ?? "") ?? 0
+      return Self.page(start..<(start + 48), hasMore: start == 0, total: 96)
+    }
+    model.select(watchState: .unplayed)
+    await model.loadInitialData()
+    try await waitUntil { model.paginator.items.count == 48 }
+    await model.paginator.loadMore()
+    let list = model.paginator.listIdentity
+    let before = model.paginator.items.map(\.id)
+    let columns = MediaCard.defaultGridColumns.count
+    let dom = GridDOMRetentionController(listIdentity: list, itemIDs: before, columnCount: columns)
+    let lifecycle = PageImageLifecycle()
+    let images = GridImageLifecycleController(
+      listIdentity: list, itemIDs: before, columnCount: columns, imageLifecycle: lifecycle)
+    images.pageImageStackStateDidChange(
+      PageImageStackState(isInteractive: true, isForeground: true, releaseEpoch: lifecycle.stackReleaseEpoch))
+    dom.setStackInteractive(true)
+    dom.setViewActive(true)
+    let finished = before[49]
+    let next = before[50]
+    model.lastFocusedItemID = finished
+    XCTAssertTrue(dom.cardFocusChanged(listIdentity: list, itemID: finished, itemIndex: 49, isFocused: true))
+    XCTAssertTrue(images.cardFocusChanged(listIdentity: list, itemID: finished, itemIndex: 49, isFocused: true))
+    var target: String?
+    let subscription = model.focusHandovers.sink { target = $0.next }
+    defer { subscription.cancel() }
+    model.setPageActive(false)
+    stub.handler = { _, _ in Self.page((48..<96).filter { $0 != 49 }, hasMore: false, total: 95) }
+    service.sessionScope.playbackCoordinator.watchStateUpdates.send(
+      WatchStateChange(tmdbID: 100, itemIDs: ["49"], serverName: "家里"))
+    try await waitUntil { model.countText == "95 部" }
+    model.setPageActive(true)
+    let after = model.paginator.items.map(\.id)
+    XCTAssertEqual(target, next)
+    XCTAssertEqual(model.lastFocusedItemID, next)
+    dom.reconcile(listIdentity: model.paginator.listIdentity, itemIDs: after, retaining: model.lastFocusedItemID)
+    images.reconcile(listIdentity: model.paginator.listIdentity, itemIDs: after, retaining: model.lastFocusedItemID)
+    let mounted = after.prefix(dom.retainedItemCount(for: after.count, listIdentity: list))
+    XCTAssertEqual(mounted.firstIndex(of: next), 49)
+    XCTAssertTrue(images.allowsImages(listIdentity: list, itemIndex: 49))
+    XCTAssertFalse(dom.cardFocusChanged(listIdentity: list, itemID: finished, itemIndex: 49, isFocused: true))
+    XCTAssertTrue(dom.cardFocusChanged(listIdentity: list, itemID: next, itemIndex: 49, isFocused: true))
+    dom.reconcile(listIdentity: list.advanced(), itemIDs: after, retaining: next)
+    XCTAssertEqual(dom.retainedItemLimit, 24, "重置筛选仍应从顶部开始")
+  }
+
+  func testCompletedMovieIsRemovedAfterFocusMovesBeforeWriteback() async throws {
+    let service = makeService()
+    let model = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: try library()), apiService: service)
+    stub.respond("/browse", Self.page(0..<48, hasMore: true, next: 48, total: 60))
+    stub.respond("/filters", #"{"success":true,"data":{}}"#)
+    model.setPageActive(true)
+    await model.loadInitialData()
+    model.select(watchState: .unplayed)
+    try await waitUntil { model.paginator.items.count == 48 }
+    model.lastFocusedItemID = model.paginator.items[6].id
+    let focused = model.lastFocusedItemID
+    stub.handler = { _, query in
+      let start = Int(query["start_index"] ?? "") ?? 0
+      let remaining = (0..<60).filter { $0 != 5 }
+      return Self.page(remaining.dropFirst(start).prefix(48), hasMore: start + 48 < 59, total: 59)
+    }
+    service.sessionScope.playbackCoordinator.watchStateUpdates.send(
+      WatchStateChange(tmdbID: 100, itemIDs: ["5"], serverName: "家里"))
+    try await waitUntil { model.countText == "59 部" }
+    XCTAssertFalse(model.paginator.items.contains { $0.item_id?.value == "5" })
+    XCTAssertEqual(model.lastFocusedItemID, focused)
+    await model.paginator.loadMore()
+    XCTAssertEqual(model.paginator.items.map(\.title), (0..<60).filter { $0 != 5 }.map { "片\($0)" })
+  }
+
+  func testAnotherServersMatchingItemIDDoesNotRefreshOrRemoveTheCard() async throws {
+    let service = makeService()
+    let model = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: try library()), apiService: service)
+    stub.respond("/browse", Self.page(0..<10, hasMore: false, total: 10))
+    stub.respond("/filters", #"{"success":true,"data":{}}"#)
+    model.select(watchState: .unplayed)
+    await model.loadInitialData()
+    try await waitUntil { model.paginator.items.count == 10 }
+    model.setPageActive(true)
+    model.lastFocusedItemID = model.paginator.items[5].id
+    let count = stub.queries("/browse").count
+    stub.respond("/browse", Self.page(0..<5, hasMore: false, total: 5))
+    service.sessionScope.playbackCoordinator.watchStateUpdates.send(
+      WatchStateChange(tmdbID: 100, itemIDs: ["5"], serverName: "异地"))
+    try await Task.sleep(for: .milliseconds(80))
+    XCTAssertEqual(stub.queries("/browse").count, count)
+    XCTAssertEqual(model.paginator.items.count, 10)
+  }
+
+  func testVersionDowngradeClosesLoadedLibrary() async throws {
+    let service = makeService()
+    let model = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: try library()), apiService: service)
+    stub.respond("/browse", Self.page(0..<3, hasMore: false))
+    stub.respond("/filters", #"{"success":true,"data":{}}"#)
+    await model.loadInitialData()
+    try await waitUntil { model.paginator.items.count == 3 }
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    XCTAssertTrue(model.paginator.isRetired)
+    XCTAssertTrue(model.paginator.items.isEmpty)
+    model.search("电影")
+    await model.loadInitialData()
+    XCTAssertEqual(stub.queries("/browse").count, 1)
+  }
 
   func testPagingFollowsServerPositionAndSkipsPagesWithoutTitles() async throws {
     stub.handler = { path, query in
@@ -337,6 +542,48 @@ final class MediaLibraryBrowsingTests: XCTestCase {
 
   // MARK: - 首页的行
 
+  func testPrefetchSharesRowReadAndCannotOverwriteANewerGeneration() async throws {
+    let model = MediaLibraryRowsModel(apiService: makeService())
+    let library = try library()
+    stub.respond("/browse", Self.page(0..<3, hasMore: false))
+    let gate = stub.holdNextBrowse()
+    defer { gate.signal() }
+    let prefetch = Task { await model.prefetch(library) }
+    try await waitUntil { self.stub.queries("/browse").count == 1 }
+    let visible = Task { await model.load(library) }
+    try await Task.sleep(for: .milliseconds(80))
+    XCTAssertEqual(stub.queries("/browse").count, 1)
+    stub.respond("/browse", Self.page(8..<10, hasMore: false))
+    model.setNeedsReload()
+    await model.load(library)
+    XCTAssertEqual(model.row(for: library).items.map(\.title), ["片8", "片9"])
+    gate.signal()
+    await prefetch.value
+    await visible.value
+    XCTAssertEqual(model.row(for: library).items.map(\.title), ["片8", "片9"])
+    await model.load(library)
+    XCTAssertEqual(stub.queries("/browse").count, 2)
+  }
+
+  func testNewLibraryCountReplacesPendingPrefetchWithinSameGeneration() async throws {
+    let model = MediaLibraryRowsModel(apiService: makeService())
+    let before = try library(count: 3)
+    let after = try library(count: 4)
+    stub.respond("/browse", Self.page(0..<3, hasMore: false))
+    let gate = stub.holdNextBrowse()
+    defer { gate.signal() }
+    let prefetch = Task { await model.prefetch(before) }
+    try await waitUntil { self.stub.queries("/browse").count == 1 }
+    stub.respond("/browse", Self.page(0..<4, hasMore: false))
+    await model.load(after)
+    gate.signal()
+    await prefetch.value
+    XCTAssertEqual(model.row(for: after).libraryCount, 4)
+    XCTAssertEqual(model.row(for: after).items.map(\.title), ["片0", "片1", "片2", "片3"])
+    await model.load(after)
+    XCTAssertEqual(stub.queries("/browse").count, 2)
+  }
+
   func testRowsHideEmptyLibrariesAndKeepItemsWhenReloadFails() async throws {
     let model = MediaLibraryRowsModel(apiService: makeService())
     let library = try library()
@@ -428,12 +675,29 @@ final class MediaLibraryBrowsingTests: XCTestCase {
 }
 
 private final class LibraryStub: @unchecked Sendable {
+  static let configurations = ["家里", "异地", "内部", "媒体库服务"].map {
+    MediaServerConf(name: $0, type: "emby", enabled: FlexibleBool(true))
+  }
   typealias Handler = @Sendable (String, [String: String]) -> String?
 
   private let lock = NSLock()
   private var recorded: [(path: String, query: [String: String])] = []
   private var fixed: [String: String?] = [:]
   private var custom: Handler?
+  private var nextGate: DispatchSemaphore?
+
+  func holdNextBrowse() -> DispatchSemaphore {
+    let gate = DispatchSemaphore(value: 0)
+    lock.withLock { nextGate = gate }
+    return gate
+  }
+
+  func takeGate() -> DispatchSemaphore? {
+    lock.withLock {
+      defer { nextGate = nil }
+      return nextGate
+    }
+  }
 
   /// 按路径（`/mediaserver` 之后的部分）和参数给回包；nil 表示 502。
   var handler: Handler? {
@@ -448,6 +712,7 @@ private final class LibraryStub: @unchecked Sendable {
       recorded = []
       fixed = [:]
       custom = nil
+      nextGate = nil
     }
   }
 
@@ -458,6 +723,10 @@ private final class LibraryStub: @unchecked Sendable {
   func body(_ path: String, _ query: [String: String]) -> String? {
     let (handler, body) = lock.withLock { () -> (Handler?, String?) in
       recorded.append((path, query))
+      if path == "/api/v1/system/setting/MediaServers" {
+        let servers = Self.configurations.map { #"{"name":"\#($0.name)","type":"emby","enabled":true}"# }
+        return (nil, fixed[path] ?? #"{"value":[\#(servers.joined(separator: ","))]}"#)
+      }
       return (custom, fixed[path] ?? nil)
     }
     return handler.map { $0(path, query) } ?? body
@@ -466,6 +735,7 @@ private final class LibraryStub: @unchecked Sendable {
 
 private final class LibraryURLProtocol: URLProtocol {
   static let stub = LibraryStub()
+  private var delayedResponse: DispatchWorkItem?
 
   override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "library-tests.local" }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -475,7 +745,21 @@ private final class LibraryURLProtocol: URLProtocol {
     let path = url.path.replacingOccurrences(of: "/api/v1/mediaserver", with: "")
     let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
     let query = Dictionary(items.map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { first, _ in first })
+    let gate = path == "/browse" ? Self.stub.takeGate() : nil
     let body = Self.stub.body(path, query)
+    if let gate {
+      let reply = DispatchWorkItem { [weak self] in self?.respond(url, body: body) }
+      delayedResponse = reply
+      DispatchQueue.global().async(execute: DispatchWorkItem {
+        _ = gate.wait(timeout: .now() + 8)
+        reply.perform()
+      })
+    } else {
+      respond(url, body: body)
+    }
+  }
+
+  private func respond(_ url: URL, body: String?) {
     let response = HTTPURLResponse(
       url: url, statusCode: body == nil ? 502 : 200, httpVersion: nil,
       headerFields: ["Content-Type": "application/json"])!
@@ -484,5 +768,5 @@ private final class LibraryURLProtocol: URLProtocol {
     client?.urlProtocolDidFinishLoading(self)
   }
 
-  override func stopLoading() {}
+  override func stopLoading() { delayedResponse?.cancel() }
 }

@@ -15,7 +15,7 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
   @Published private(set) var options: MediaLibraryBrowseOptions
   @Published private(set) var keyword = ""
   @Published private(set) var filters = MediaServerFilterOptions()
-  /// 最后聚焦的那张卡。看完回来时从它所在的那一页重读观看状态。
+  /// 保留网格位置。从其他 App 回来没有播放编号时，也用它定位要重读的页。
   var lastFocusedItemID: String?
   /// 看完的条目不再符合筛选、从列表里去掉之前发出：焦点从 `removed` 交给 `next`。
   let focusHandovers = PassthroughSubject<(removed: String, next: String), Never>()
@@ -26,7 +26,8 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
   private var hasLoadedFilters = false
   private var isPageActive = false
   /// 已经不符合筛选的条目。页面被详情页盖着时先留着，回到这一页再去掉，焦点才交得出去。
-  private var finishedItemID: String?
+  private var finishedItemIDs = Set<String>()
+  private var pendingWatchIDs = Set<String>()
   private var watchStateTask: Task<Void, Never>?
   /// 已经提前读过编号的卡片，和读的时候服务器怎么连；连接方式变了全部重读。
   private var linkedCards: (server: PlaybackServer, ids: Set<String>)?
@@ -76,24 +77,38 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
     paginator.objectWillChange
       .sink { [weak self] _ in self?.objectWillChange.send() }
       .store(in: &cancellables)
-    // 停止上报和进度写回发完后才发，从媒体服务器 App 回到前台时也发（见 `PlaybackCoordinator.watchStateUpdates`）。
-    apiService.sessionScope.playbackCoordinator.watchStateUpdates
-      .sink { [weak self] _ in
-        guard let self else { return }
-        watchStateTask?.cancel()
-        watchStateTask = Task { [weak self] in await self?.refreshWatchState() }
-      }
+    paginator.$listIdentity.dropFirst()
+      .sink { [weak self] _ in self?.resetWatchState() }
       .store(in: &cancellables)
+    let coordinator = apiService.sessionScope.playbackCoordinator
+    coordinator.watchStateUpdates
+      .sink { [weak self] change in self?.queueWatchStateRefresh(change) }
+      .store(in: &cancellables)
+    coordinator.destinationRemoved(request.library.server.destination)
+      .merge(with: apiService.backendVersionChanges.map { _ in () },
+        apiService.sessionInvalidationPublisher(for: apiService.sessionSnapshot()))
+      .sink { [weak self] in self?.checkAvailability() }
+      .store(in: &cancellables)
+    checkAvailability()
+  }
+
+  private func checkAvailability() {
+    guard !paginator.isRetired, !apiService.canBrowseLibrary(on: request.library.server) else { return }
+    paginator.clear()
+    paginator.retire()
+    filters = MediaServerFilterOptions()
+    linkedCards = nil
   }
 
   /// 库本身才能搜索、排序和筛选；合集里的内容少，直接列出来。
-  var supportsFiltering: Bool { request.collectionID == nil && request.library.supportsFiltering }
+  var supportsFiltering: Bool { !paginator.isRetired && request.collectionID == nil && request.library.supportsFiltering }
   var isFiltering: Bool { options.hasFilter || !keyword.isEmpty }
   /// 和刚打开、什么都没动过时不一样，可以重置。
   var canReset: Bool { !keyword.isEmpty || options != MediaLibraryBrowseOptions() }
 
   /// 「共 N 部」。Plex 筛选或搜索后给不出准确数量，不显示。
   var countText: String? {
+    guard !paginator.isRetired else { return nil }
     let library = request.library
     if isFiltering {
       guard library.reportsFilteredCount, !paginator.isFirstLoading else { return nil }
@@ -109,6 +124,7 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
 
   /// 再次回到这一页时保留已加载的内容和位置。
   func loadInitialData() async {
+    guard !paginator.isRetired else { return }
     if !hasLoaded {
       hasLoaded = true
       paginator.startRefresh()
@@ -118,14 +134,14 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
 
   /// 提前读好海报按下做什么（见 `HomeViewModel.loadLibraryLinks`），一次一页。列表变长时重新开始，先读用户正看着的最后一页。
   func loadLibraryLinks(using home: HomeViewModel, on server: PlaybackServer?) async {
-    guard let server else { return }
+    guard !paginator.isRetired, let server, server.destination == request.library.server.destination else { return }
     if linkedCards?.server != server { linkedCards = (server, []) }
     var unread = paginator.items.filter { linkedCards?.ids.contains($0.id) != true }
     while !unread.isEmpty {
       let page = Array(unread.suffix(Self.pageSize))
       unread.removeLast(page.count)
       await home.loadLibraryLinks(for: page, on: server)
-      guard !Task.isCancelled else { return }
+      guard !Task.isCancelled, !paginator.isRetired else { return }
       linkedCards?.ids.formUnion(page.map(\.id))
     }
   }
@@ -134,12 +150,37 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
   func setPageActive(_ active: Bool) {
     isPageActive = active
     paginator.isAutoRetryWakeUpAllowed = active
-    removeFinishedItem()
+    removeFinishedItems()
   }
 
-  /// 看完回来只重读最后聚焦的那张卡所在的一页，就地换掉角标，不动位置；读不到时保留原样。
-  private func refreshWatchState() async {
-    guard let id = lastFocusedItemID else { return }
+  private func resetWatchState() {
+    watchStateTask?.cancel()
+    watchStateTask = nil
+    pendingWatchIDs.removeAll()
+    finishedItemIDs.removeAll()
+    lastFocusedItemID = nil
+  }
+
+  /// 写回可能晚于焦点移动，连续播放还可能在同一轮收到多个条目的通知。
+  private func queueWatchStateRefresh(_ change: WatchStateChange) {
+    guard !paginator.isRetired, change.serverName == nil || change.serverName == request.library.server.name else { return }
+    if change == .unknown {
+      if let lastFocusedItemID { pendingWatchIDs.insert(lastFocusedItemID) }
+    } else {
+      for item in paginator.items {
+        if let id = item.playbackItemID, change.itemIDs.contains(id) { pendingWatchIDs.insert(item.id) }
+      }
+    }
+    guard watchStateTask == nil, !pendingWatchIDs.isEmpty else { return }
+    watchStateTask = Task { [weak self] in
+      while !Task.isCancelled, let id = self?.pendingWatchIDs.popFirst() {
+        await self?.refreshWatchState(for: id)
+      }
+      if !Task.isCancelled { self?.watchStateTask = nil }
+    }
+  }
+
+  private func refreshWatchState(for id: String) async {
     let list = paginator.listIdentity
     do {
       guard let page = try await reader.reloadPage(containing: id, using: apiService),
@@ -150,9 +191,9 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
         page.items.compactMap { MediaServerPlayItem($0, in: request.library.info) }.map { ($0.id, $0) },
         uniquingKeysWith: { first, _ in first })
       paginator.reviseItems { fresh[$0.id] ?? $0 }
-      if options.watchState != nil, fresh[id] == nil {
-        finishedItemID = id
-        removeFinishedItem()
+      if options.watchState != nil, fresh[id] == nil, finishedItemIDs.insert(id).inserted {
+        reader.itemRemoved(id)
+        removeFinishedItems()
       }
     } catch is CancellationError {
       return
@@ -161,16 +202,19 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
     }
   }
 
-  private func removeFinishedItem() {
-    guard isPageActive, let id = finishedItemID else { return }
-    finishedItemID = nil
+  private func removeFinishedItems() {
+    guard isPageActive, !finishedItemIDs.isEmpty else { return }
+    let removed = finishedItemIDs
+    finishedItemIDs.removeAll()
     let ids = paginator.items.map(\.id)
-    guard ids.contains(id) else { return }
-    if let next = HomeRowFocus.neighbor(of: id, from: ids, in: ids.filter { $0 != id }) {
-      focusHandovers.send((removed: id, next: next))
+    if let id = lastFocusedItemID, removed.contains(id) {
+      lastFocusedItemID = HomeRowFocus.neighbor(of: id, from: ids, in: ids.filter { !removed.contains($0) })
+      if let next = lastFocusedItemID { focusHandovers.send((removed: id, next: next)) }
     }
-    reader.itemRemoved(id)
-    paginator.reviseItems { $0.id == id ? nil : $0 }
+    paginator.reviseItems { removed.contains($0.id) ? nil : $0 }
+    if paginator.items.isEmpty, paginator.hasMore, !paginator.isLoading {
+      paginator.startLoadMoreOrRetryAfterError()
+    }
   }
 
   /// 读不到时不显示风格和年份，不影响海报墙；下次回到这一页再试。后端读不到媒体服务器时回的也是空表。
@@ -178,7 +222,10 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
     guard supportsFiltering, !hasLoadedFilters else { return }
     let library = request.library
     do {
-      filters = try await apiService.fetchMediaServerFilters(server: library.server.name, libraryID: library.info.id)
+      try await reader.checkServer(using: apiService)
+      let result = try await apiService.fetchMediaServerFilters(server: library.server, libraryID: library.info.id)
+      guard !paginator.isRetired, !Task.isCancelled else { return }
+      filters = result
       hasLoadedFilters = filters != MediaServerFilterOptions()
     } catch is CancellationError {
       return
@@ -196,6 +243,7 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
   func select(watchState: MediaLibraryBrowseOptions.WatchState?) { update { $0.watchState = watchState } }
 
   func search(_ text: String) {
+    guard !paginator.isRetired else { return }
     let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard text != keyword else { return }
     keyword = text
@@ -203,7 +251,7 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
   }
 
   func reset() {
-    guard canReset else { return }
+    guard !paginator.isRetired, canReset else { return }
     keyword = ""
     options = MediaLibraryBrowseOptions()
     saveOptions()
@@ -211,6 +259,7 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
   }
 
   private func update(_ change: (inout MediaLibraryBrowseOptions) -> Void) {
+    guard !paginator.isRetired else { return }
     var updated = options
     change(&updated)
     guard updated != options else { return }
@@ -228,7 +277,7 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
     _ request: MediaLibraryBrowseRequest, options: MediaLibraryBrowseOptions, keyword: String
   ) -> MediaServerBrowseQuery {
     MediaServerBrowseQuery(
-      server: request.library.server.name, libraryID: request.library.info.id, parentID: request.collectionID,
+      server: request.library.server, libraryID: request.library.info.id, parentID: request.collectionID,
       itemTypes: request.collectionID == nil ? request.library.itemTypes : nil,
       options: options, keyword: keyword.nilIfBlank, limit: pageSize)
   }
@@ -252,8 +301,10 @@ private final class PageReader {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
-  /// 一次最多连续跳过几页没有影片的内容，防止服务端一直说还有下一页。
-  private static let maxPagesPerBatch = 5
+  /// 一次跳过五页后再读一页。仍无可显示的条目时保留游标，交给「继续加载」。
+  private static let maxSkippedPages = 5
+  private let serverChecks = CoalescingCache<MediaLibraryServer, Bool>(
+    ttl: 0, capacity: 1, cancelsAbandonedLoads: true, ttlForValue: { _ in nil })
 
   var query: MediaServerBrowseQuery
   private let library: MediaLibrary
@@ -272,11 +323,24 @@ private final class PageReader {
     pageStarts = [:]
   }
 
+  /// 浏览页盖住首页后，首页的服务器目录轮询会暂停。每批开始时核对配置，筛选和首批共用在途读取。
+  func checkServer(using api: APIService) async throws {
+    let server = library.server
+    guard api.canBrowseLibrary(on: server) else { throw CancellationError() }
+    let current = try await api.sessionCachedValue(serverChecks, key: server) {
+      let catalog = try await api.sessionScope.playbackCoordinator
+        .playbackServerCatalog(forceRefresh: true, waitForConnections: false)
+      return catalog.browsableServers.contains(server)
+    }
+    guard current, api.canBrowseLibrary(on: server) else { throw CancellationError() }
+  }
+
   /// 重读某个条目所在的那一页，不影响接着往后读的位置。
   func reloadPage(containing id: String, using api: APIService) async throws -> MediaServerBrowsePage? {
     guard let start = pageStarts[id] else { return nil }
     var query = query
     query.startIndex = start
+    try await checkServer(using: api)
     return try await api.browseMediaServer(query)
   }
 
@@ -289,19 +353,27 @@ private final class PageReader {
 
   /// `loadedCount` 是此前各批返回的条数，用来告诉分页器这一批之后已经到底。
   func nextBatch(after loadedCount: Int, using api: APIService) async throws -> PaginatedBatch<MediaServerPlayItem> {
-    for _ in 0..<Self.maxPagesPerBatch {
+    try await checkServer(using: api)
+    for _ in 0...Self.maxSkippedPages {
       let start = query.startIndex
       let page = try await api.browseMediaServer(query)
       // 条件变了以后，旧请求的结果不能推进新列表的位置。
       try Task.checkCancellation()
+      // 在途时已看条目移出筛选结果，从调整后的位置重取这一页。
+      guard start == query.startIndex else { continue }
       totalCount = page.totalCount
-      query.startIndex = max(page.nextStartIndex ?? 0, query.startIndex + query.limit)
+      if let next = page.nextStartIndex, next > start {
+        query.startIndex = next
+      } else if page.hasMore {
+        guard start <= Int.max - query.limit else { throw APIError.invalidResponse("媒体库分页位置无效") }
+        query.startIndex = start + query.limit
+      }
       let items = page.items.compactMap { MediaServerPlayItem($0, in: library.info) }
       for item in items where pageStarts[item.id] == nil { pageStarts[item.id] = start }
       if !page.hasMore { return PaginatedBatch(items: items, total: loadedCount + items.count) }
       // 整页都不是影片时接着往后读，空批会被当成到底。
       if !items.isEmpty { return PaginatedBatch(items: items) }
     }
-    return PaginatedBatch(items: [])
+    return PaginatedBatch(items: [], continuesAfterEmptyBatch: true)
   }
 }

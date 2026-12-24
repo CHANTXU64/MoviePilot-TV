@@ -85,6 +85,8 @@ class HomeViewModel: ObservableObject {
     let isConfirmedByItem: Bool
   }
   private var libraryLinksTask: Task<Void, Never>?
+  /// 批量读取的条目可能部分重叠。只有各条目最后一次发起的批次能发布，片名识别也沿用同一次归属。
+  private var linkReaders: [String: UUID] = [:]
   /// 「最近添加」里海报读不出来的条目改用的 TMDB 海报，键见 `itemKey`。
   private var posterFallbacks = ImageFallbackStore<PosterRequestIdentity>()
   /// 「继续观看」里剧照读不出来的条目改用的 TMDB 背景图（详情页同一张），键见 `itemKey`。
@@ -672,16 +674,24 @@ class HomeViewModel: ObservableObject {
   /// 没有编号的再按标题、年份识别（见 `resolve`）。「最近添加」、每个库的行和浏览页读到列表后都走这里。
   /// 识别请求失败的不写，按下时现读；服务器读不到、不支持一次读多个条目时保留上一次的结果。
   func loadLibraryLinks(for items: [MediaServerPlayItem], on server: PlaybackServer) async {
-    guard apiService.accessPolicy.canViewDetails else { return }
+    guard !Task.isCancelled, apiService.accessPolicy.canViewDetails,
+      mediaCatalog?.playableServer(named: server.name) == server else { return }
     let cards = items.compactMap { item in
       inAppPlaybackItemID(item, server: server.name).map { (id: $0, item: item) }
     }
     guard !cards.isEmpty else { return }
+    let batch = UUID()
+    let keys = cards.map { Self.itemKey(server: server.name, itemID: $0.id) }
+    for key in keys { linkReaders[key] = batch }
+    defer {
+      for key in keys where linkReaders[key] == batch { linkReaders[key] = nil }
+    }
     let session = apiService.sessionSnapshot()
     let raw = await apiService.sessionScope.playbackCoordinator.libraryItemLinks(server: server, itemIDs: cards.map(\.id))
     guard let raw, canPublishLinks(from: server, session: session) else { return }
     var links = libraryLinks
-    for (id, _) in cards where raw[id] != .libraryOnly {
+    let current = cards.filter { linkReaders[Self.itemKey(server: server.name, itemID: $0.id)] == batch }
+    for (id, _) in current where raw[id] != .libraryOnly {
       links[Self.itemKey(server: server.name, itemID: id)] = raw[id].map {
         ResolvedLibraryLink(link: $0, isConfirmedByItem: true)
       }
@@ -689,32 +699,36 @@ class HomeViewModel: ObservableObject {
     publishLinks(links, on: server.name)
 
     // 整页都没有编号时要逐个识别，一次只发几个，不和海报抢连接。
-    var unnumbered = cards.filter { raw[$0.id] == .libraryOnly }[...]
+    var unnumbered = current.filter { raw[$0.id] == .libraryOnly }[...]
     await withTaskGroup(of: Void.self) { group in
       for (id, item) in unnumbered.prefix(4) {
-        group.addTask { await self.loadRecognizedLink(for: item, itemID: id, on: server, session: session) }
+        group.addTask { await self.loadRecognizedLink(for: item, itemID: id, on: server, session: session, batch: batch) }
       }
       unnumbered = unnumbered.dropFirst(4)
       while await group.next() != nil, !Task.isCancelled, let (id, item) = unnumbered.popFirst() {
-        group.addTask { await self.loadRecognizedLink(for: item, itemID: id, on: server, session: session) }
+        group.addTask { await self.loadRecognizedLink(for: item, itemID: id, on: server, session: session, batch: batch) }
       }
     }
   }
 
   /// 识别完立即写，不攒成一批：识别返回前已经按最新的认错记录核对过，等着的时候可能又有新的认错。
   private func loadRecognizedLink(
-    for item: MediaServerPlayItem, itemID: String, on server: PlaybackServer, session: APIServiceSessionSnapshot
+    for item: MediaServerPlayItem, itemID: String, on server: PlaybackServer, session: APIServiceSessionSnapshot,
+    batch: UUID
   ) async {
+    let key = Self.itemKey(server: server.name, itemID: itemID)
+    guard linkReaders[key] == batch else { return }
     let link = await resolveLink(.libraryOnly, for: item)
-    guard canPublishLinks(from: server, session: session) else { return }
+    guard linkReaders[key] == batch, canPublishLinks(from: server, session: session) else { return }
     var links = libraryLinks
-    links[Self.itemKey(server: server.name, itemID: itemID)] = link
+    links[key] = link
     publishLinks(links, on: server.name)
   }
 
   private func canPublishLinks(from server: PlaybackServer, session: APIServiceSessionSnapshot) -> Bool {
     !Task.isCancelled && apiService.isSessionUnchanged(from: session)
       && mediaCatalog?.playableServer(named: server.name) == server
+      && apiService.sessionScope.playbackCoordinator.isCurrentDestination(server.destination)
   }
 
   private func publishLinks(_ links: [String: ResolvedLibraryLink], on server: String) {

@@ -108,11 +108,12 @@ final class GridImageLifecycleController: ObservableObject, PageImageStackObserv
     }
   }
 
-  /// 同一 Paginator 的尾部追加保留窗口；新 listID 或非追加变化立即关闭旧窗口。
+  /// 同一列表原地删除时，图片窗口随焦点交接到新位置。其他非追加变化恢复顶部窗口。
   @discardableResult
   func reconcile(
     listIdentity newIdentity: GridListIdentity,
-    itemIDs newItemIDs: [MediaInfo.ID]
+    itemIDs newItemIDs: [MediaInfo.ID],
+    retaining focusID: MediaInfo.ID? = nil
   ) -> Bool {
     let previousPermissions = permissionSnapshot
     guard newIdentity.generation >= listIdentity.generation else { return false }
@@ -129,7 +130,11 @@ final class GridImageLifecycleController: ObservableObject, PageImageStackObserv
     itemIDs = newItemIDs
 
     guard appendedByPaginator else {
-      setActivation(restoredActivation, changedFrom: previousPermissions)
+      if canShowVisibleTop, let focusID, let index = newItemIDs.firstIndex(of: focusID) {
+        setActivation(.armed(itemID: focusID, itemIndex: index), changedFrom: previousPermissions)
+      } else {
+        setActivation(restoredActivation, changedFrom: previousPermissions)
+      }
       return true
     }
 

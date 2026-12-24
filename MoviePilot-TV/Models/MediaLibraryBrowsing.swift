@@ -226,7 +226,7 @@ nonisolated struct MediaLibraryBrowseOptions: Codable, Equatable, Sendable {
 
 /// 一次浏览请求。
 nonisolated struct MediaServerBrowseQuery: Equatable, Sendable {
-  let server: String
+  let server: MediaLibraryServer
   let libraryID: String
   /// 合集编号；有值时只取合集里的内容。
   var parentID: String?
@@ -238,7 +238,7 @@ nonisolated struct MediaServerBrowseQuery: Equatable, Sendable {
 
   var params: [String: String?] {
     var params: [String: String?] = [
-      "server": server, "library_id": libraryID,
+      "server": server.name, "library_id": libraryID,
       "sort_by": options.sort.rawValue, "sort_order": options.isAscending ? "asc" : "desc",
       "start_index": String(startIndex), "limit": String(limit),
     ]

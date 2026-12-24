@@ -5486,6 +5486,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     coordinator.endSession(session)
     await fulfillment(of: [fired], timeout: 10)
     XCTAssertTrue(savedBeforeNotice, "进度写回发完之后才通知详情页重读")
+    XCTAssertEqual(change?.serverName, session.connection.serverName)
     XCTAssertTrue(change?.itemIDs.contains("e1") == true, "带着刚播的是哪个条目，别的详情页不重读")
     subscription.cancel()
   }
@@ -14232,6 +14233,7 @@ extension PlaybackCoordinatorTests {
 
   /// 每个库的行和浏览页的卡片和「最近添加」一样提前读好；「最近添加」刷新时不清掉它们。
   func testLibraryCardsPreloadLinksLikeLatest() async throws {
+    backendVersion = "v3.2.10"
     let (home, own, guessed) = try await makeLatestCardHome(listsLatestItems: false)
     let service = try XCTUnwrap(services.last)
     let destination = try XCTUnwrap(home.mediaServerDestination(named: "a"))
@@ -14266,6 +14268,35 @@ extension PlaybackCoordinatorTests {
         for: card, server: "a", origin: destination, using: MediaActionHandler(apiService: service), source: nil))
     XCTAssertEqual(target.tmdb_id, 222)
     XCTAssertEqual(embyItemReadCount(), itemReads + 1, "按下时用提前读好的，不再读条目")
+  }
+
+  func testSlowLibraryRowRecognitionCannotReplaceNewerConfirmedLatestLink() async throws {
+    backendVersion = "v3.2.10"
+    let (home, own, guessed) = try await makeLatestCardHome(listsLatestItems: false)
+    let service = try XCTUnwrap(services.last)
+    let destination = try XCTUnwrap(home.mediaServerDestination(named: "a"))
+    let server = try XCTUnwrap(home.playableServer(for: MediaLibraryServer(name: "a", destination: destination)))
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.mediaDetailGates["/api/v1/media/search"] = gate }
+    let row = Task { await home.loadLibraryLinks(for: [guessed, own], on: server) }
+    try await waitUntil {
+      PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/media/search" }
+    }
+    PlaybackURLProtocol.stub.configure {
+      $0.items["lan.playback-tests.local|800"] = Self.movie(id: "800", tmdb: "555")
+      $0.mediaDetails["/api/v1/mediaserver/latest"] =
+        #"[{"id":"800","item_id":"800","title":"同名电影","type":"电影","server_type":"emby"}]"#
+    }
+    await home.refreshData(includeContinueWatching: false)
+    try await waitUntil { home.libraryLink(for: guessed, server: "a")?.tmdbID == 555 }
+    gate.signal()
+    await row.value
+    let target = try detailTarget(await home.cardDestination(
+      for: guessed, server: "a", using: MediaActionHandler(apiService: service), source: nil))
+    XCTAssertEqual(target.tmdb_id, 555)
+    XCTAssertEqual(target.libraryJumpSnapshot?.isConfirmedByNavigation, true)
+    XCTAssertEqual(home.libraryLink(for: own, server: "a")?.tmdbID, 222)
   }
 
   /// 按下时现读的片名识别还没回来，读列表先写好了同一张卡（条目这时已经刮到自己的 TMDB 编号）：

@@ -159,6 +159,8 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
   let emptyText: String
   let onRetry: () -> Void
   let onLoadMore: (Item.ID?) -> Void
+  let onContinue: (() -> Void)?
+  let retainedFocusID: Item.ID?
   let loadMoreThreshold: Int
   /// 关掉时聚焦卡片不触发预读和加载更多。
   let allowsRequests: Bool
@@ -184,6 +186,8 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
     emptyText: String = "暂无数据",
     onRetry: @escaping () -> Void,
     onLoadMore: @escaping (Item.ID?) -> Void,
+    onContinue: (() -> Void)? = nil,
+    retainedFocusID: Item.ID? = nil,
     loadMoreThreshold: Int = 24,
     allowsRequests: Bool = true,
     onFocusChange: @escaping (Item, GridListIdentity, Bool) -> Void = { _, _, _ in },
@@ -201,6 +205,8 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
     self.emptyText = emptyText
     self.onRetry = onRetry
     self.onLoadMore = onLoadMore
+    self.onContinue = onContinue
+    self.retainedFocusID = retainedFocusID
     self.loadMoreThreshold = loadMoreThreshold
     self.allowsRequests = allowsRequests
     self.onFocusChange = onFocusChange
@@ -243,6 +249,8 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
         if isLoading {
           // 整页加载的转圈由 ScrollView 外层的 pageLoadingOverlay 居中显示。
           EmptyView()
+        } else if items.isEmpty, let onContinue, !hasError {
+          continueButton(onContinue)
         } else if items.isEmpty {
           if hasError {
             // 首屏加载失败没有卡片可触底，「加载更多」那条自动重试路径到不了这里。
@@ -306,6 +314,8 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
           // 加载更多指示器
           if isLoadingMore && retainedItemCount == items.count {
             ListLoadingFooter()
+          } else if let onContinue, retainedItemCount == items.count {
+            continueButton(hasError ? onRetry : onContinue)
           }
         }
       }
@@ -328,19 +338,15 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
       imageRetention.setUsesFocusWindow(enabled)
     }
     .onAppear {
-      domRetention.reconcile(listIdentity: listIdentity, itemIDs: items.map(\.id))
-      imageRetention.reconcile(listIdentity: listIdentity, itemIDs: items.map(\.id))
+      reconcile(currentItemIDs)
       domRetention.setViewActive(true)
       domRetention.setStackInteractive(navigationCoordinator.isStackInteractive)
     }
     .onChange(of: currentItemIDs) { _, newItemIDs in
-      domRetention.reconcile(listIdentity: listIdentity, itemIDs: newItemIDs)
-      imageRetention.reconcile(listIdentity: listIdentity, itemIDs: newItemIDs)
+      reconcile(newItemIDs)
     }
-    .onChange(of: listIdentity) { _, newIdentity in
-      let itemIDs = items.map(\.id)
-      domRetention.reconcile(listIdentity: newIdentity, itemIDs: itemIDs)
-      imageRetention.reconcile(listIdentity: newIdentity, itemIDs: itemIDs)
+    .onChange(of: listIdentity) { _, _ in
+      reconcile(currentItemIDs)
     }
     .onChange(of: navigationCoordinator.isStackInteractive) { _, isInteractive in
       domRetention.setStackInteractive(isInteractive)
@@ -348,6 +354,17 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
     .onDisappear {
       domRetention.setViewActive(false)
     }
+  }
+
+  private func continueButton(_ action: @escaping () -> Void) -> some View {
+    Button(hasError ? "重试" : "继续加载", action: action)
+      .frame(maxWidth: .infinity, minHeight: 120)
+      .focusSection()
+  }
+
+  private func reconcile(_ ids: [Item.ID]) {
+    domRetention.reconcile(listIdentity: listIdentity, itemIDs: ids, retaining: retainedFocusID)
+    imageRetention.reconcile(listIdentity: listIdentity, itemIDs: ids, retaining: retainedFocusID)
   }
 
   /// 集中处理焦点变化逻辑（由 per-card @FocusState 驱动，不触发 grid body 重新求值）

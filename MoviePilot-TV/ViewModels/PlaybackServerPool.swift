@@ -10,10 +10,13 @@ final class PlaybackScope {
   private let snapshot: APIServiceSessionSnapshot
 
   let items: PlaybackItemCache
+  let removedDestinations = PassthroughSubject<Set<PlaybackServer.Destination>, Never>()
   fileprivate var catalog: PlaybackServerCatalog? {
     didSet {
       let current = Set(catalog?.servers.map(\.destination) ?? [])
       bindings = bindings.filter { current.contains($0.key) }
+      let removed = Set(oldValue?.servers.map(\.destination) ?? []).subtracting(current)
+      if !removed.isEmpty { removedDestinations.send(removed) }
     }
   }
 

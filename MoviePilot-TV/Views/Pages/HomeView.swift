@@ -106,7 +106,7 @@ struct HomeView: View {
                 onOpen: openLibrary,
                 onRetry: { libraryListRetries += 1 })
                 // 第一行在屏幕外时还没挂载，先读好它，往下按才有卡片接焦点；后面的行在上一行显示时就会挂载。
-                .task(id: rows.first?.id) {
+                .task(id: rows.first.map { LibraryRowLoad(library: $0, generation: libraryRows.generation, server: nil) }) {
                   if let first = rows.first { await libraryRows.prefetch(first) }
                 }
               ForEach(rows) { library in

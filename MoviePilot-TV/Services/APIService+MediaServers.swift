@@ -124,16 +124,33 @@ extension APIService {
     return try await decodeOrUnwrap([MediaServerPlayItem].self, from: data)
   }
 
+  func canBrowseLibrary(on server: MediaLibraryServer) -> Bool {
+    isValid && playbackAvailability.canBrowseLibraries
+      && sessionScope.playbackCoordinator.isCurrentDestination(server.destination)
+  }
+
+  /// MP 只用配置名寻址。重登重发和接收结果时，配置名仍须指向原来的服务器和用户。
+  private func libraryData(
+    on server: MediaLibraryServer, path: String, params: [String: String?]
+  ) async throws -> Data {
+    let data = try await bearerRequest {
+      guard self.canBrowseLibrary(on: server) else { throw CancellationError() }
+      return try self.buildEndpoint(path: path, params: params)
+    }
+    guard canBrowseLibrary(on: server) else { throw CancellationError() }
+    return data
+  }
+
   /// 一台媒体服务器上的库，只取 MoviePilot 里设为同步的，不含音乐库和不能单独浏览的库。
   /// - 对应前端: MoviePilot-Frontend/src/views/dashboard/MediaServerLibrary.vue（`mediaserver/library`）
   /// - 应用场景: 媒体库页「我的媒体库」、下面每个库的行，以及设置里的「媒体库与顺序」
   /// - 备注: 后端每次都逐个库统计数量，比较慢，所以在会话里记住一会儿，不跟着首页轮询。
   func fetchMediaServerLibraries(server: MediaLibraryServer) async throws -> [MediaServerLibrary] {
-    try await sessionCachedValue(sessionScope.mediaServerLibrariesCache, key: server) { [weak self] in
+    guard canBrowseLibrary(on: server) else { throw CancellationError() }
+    return try await sessionCachedValue(sessionScope.mediaServerLibrariesCache, key: server) { [weak self] in
       guard let self else { throw CancellationError() }
-      let endpoint = try self.buildEndpoint(
-        path: "/mediaserver/library", params: ["server": server.name, "hidden": "true"])
-      let data = try await self.bearerRequest(endpoint: endpoint)
+      let data = try await self.libraryData(
+        on: server, path: "/mediaserver/library", params: ["server": server.name, "hidden": "true"])
       let entries = try await self.decodeOrUnwrap([LossyDecodable<MediaServerLibrary>].self, from: data)
       return try LossyDecodable.validValues(entries).filter { $0.kind != nil && $0.canBrowse }
     }
@@ -144,18 +161,16 @@ extension APIService {
   /// - 应用场景: 媒体库页每个库的行、库和合集的浏览页
   /// - 备注: v3.2.10 起才有，入口由 `InAppPlaybackAvailability.canBrowseLibraries` 控制。
   func browseMediaServer(_ query: MediaServerBrowseQuery) async throws -> MediaServerBrowsePage {
-    let endpoint = try buildEndpoint(path: "/mediaserver/browse", params: query.params)
-    let data = try await bearerRequest(endpoint: endpoint)
+    let data = try await libraryData(on: query.server, path: "/mediaserver/browse", params: query.params)
     return try await decodeOrUnwrap(MediaServerBrowsePage.self, from: data)
   }
 
   /// 一个库能筛选的风格和年份。
   /// - 对应前端: 同 `browseMediaServer`（`mediaserver/filters`）
   /// - 备注: v3.2.10 起才有；后端读不到媒体服务器时也回空列表。
-  func fetchMediaServerFilters(server: String, libraryID: String) async throws -> MediaServerFilterOptions {
-    let endpoint = try buildEndpoint(
-      path: "/mediaserver/filters", params: ["server": server, "library_id": libraryID])
-    let data = try await bearerRequest(endpoint: endpoint)
+  func fetchMediaServerFilters(server: MediaLibraryServer, libraryID: String) async throws -> MediaServerFilterOptions {
+    let data = try await libraryData(
+      on: server, path: "/mediaserver/filters", params: ["server": server.name, "library_id": libraryID])
     return try await decodeOrUnwrap(MediaServerFilterOptions.self, from: data)
   }
 

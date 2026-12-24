@@ -10,13 +10,17 @@ nonisolated struct WatchStateChange: Equatable, Sendable {
   let tmdbID: Int?
   /// 播的条目和它所属的剧在服务器上的 ID。
   let itemIDs: Set<String>
+  /// 条目编号只在所属服务器上有效。回到前台时没有确定的服务器。
+  let serverName: String?
 
-  init(tmdbID: Int?, itemIDs: Set<String>) {
+  init(tmdbID: Int?, itemIDs: Set<String>, serverName: String? = nil) {
     self.tmdbID = tmdbID
     self.itemIDs = itemIDs
+    self.serverName = serverName
   }
 
-  init(_ item: ServerMediaItem, episode: QueuedEpisode?) {
+  init(_ item: ServerMediaItem, episode: QueuedEpisode?, serverName: String? = nil) {
+    self.serverName = serverName
     let movieTMDB = item.kind == .movie ? item.externalID(for: "tmdb").flatMap { Int($0) } : nil
     tmdbID = episode?.context.tmdbID ?? MediaIdentifier.validNumericIdentifier(movieTMDB)
     itemIDs = Set([item.id, item.seriesID].compactMap { $0 })
@@ -536,6 +540,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     serverPool.isCurrent(destination)
   }
 
+  func destinationRemoved(_ destination: PlaybackServer.Destination) -> AnyPublisher<Void, Never> {
+    scope.removedDestinations.first { $0.contains(destination) }.map { _ in () }.eraseToAnyPublisher()
+  }
+
   func checkLibraryTarget(_ target: PlaybackTarget) throws {
     if case .server(let destination) = target.libraryOrigin { try serverPool.checkDestination(destination) }
   }
@@ -665,7 +673,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     phase = .idle
     session.stop()
     if let notice { self.notice = Failure(message: notice) }
-    refreshWatchStateAfterReports(WatchStateChange(session.item, episode: session.episode))
+    refreshWatchStateAfterReports(WatchStateChange(
+      session.item, episode: session.episode, serverName: session.connection.serverName))
     // 播放期间进过后台、已经回到前台：期间可能在媒体服务器 App 里看过别的片，每个详情页都重读。还在后台时等回到前台再读。
     if returnsFromBackground, !isInBackground {
       returnsFromBackground = false

@@ -18,10 +18,13 @@ struct PageCursor: Equatable {
 struct PaginatedBatch<Item> {
   let items: [Item]
   let total: Int?
+  /// 取数器已经推进上游游标，本批全被过滤，仍可由用户继续向后读。
+  let continuesAfterEmptyBatch: Bool
 
-  init(items: [Item], total: Int? = nil) {
+  init(items: [Item], total: Int? = nil, continuesAfterEmptyBatch: Bool = false) {
     self.items = items
     self.total = total
+    self.continuesAfterEmptyBatch = continuesAfterEmptyBatch
   }
 }
 
@@ -53,6 +56,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
 
   /// 一个布尔值，指示是否还有更多内容要加载。
   @Published public private(set) var hasMore: Bool = true
+  @Published private(set) var needsContinuation = false
 
   /// 一个布尔值，指示当前是否处于加载出错状态。
   @Published public private(set) var hasError: Bool = false
@@ -539,6 +543,11 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
         consecutiveErrorCount = 0
         clearErrorState()
 
+        if newItems.isEmpty && batch.continuesAfterEmptyBatch {
+          needsContinuation = true
+          return
+        }
+        if needsContinuation { needsContinuation = false }
         if newItems.isEmpty {
           hasMore = false
           break
@@ -660,6 +669,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     isFirstLoading = false
     isLoadingMore = false
     hasMore = true
+    if needsContinuation { needsContinuation = false }
     if total != nil {
       total = nil
     }
