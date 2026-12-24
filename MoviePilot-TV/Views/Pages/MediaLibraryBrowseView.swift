@@ -11,7 +11,7 @@ struct MediaLibraryBrowseView: View {
 
   @State private var searchText = ""
   @State private var focusOwnerID = UUID()
-  /// 等着写到某张卡上的焦点：播放结束后起播的那一张，或看完被去掉的那张后面一张。
+  /// 播放结束后等着写回起播那张卡的焦点。
   @State private var focusRestore = PlaybackFocusRestore<String>()
   /// 本页 body 不读这两个焦点值，焦点移动时不会让整面墙重新求值。
   @FocusState private var focusedItemID: String?
@@ -49,9 +49,7 @@ struct MediaLibraryBrowseView: View {
       failureReason: paginator.loadFailureReason,
       emptyText: emptyText,
       onRetry: { paginator.startRetryAfterError() },
-      onLoadMore: { if !paginator.needsContinuation { paginator.startLoadMoreOrRetryAfterError($0) } },
-      onContinue: paginator.needsContinuation ? { paginator.startLoadMoreOrRetryAfterError() } : nil,
-      retainedFocusID: viewModel.lastFocusedItemID,
+      onLoadMore: { paginator.startLoadMoreOrRetryAfterError($0) },
       onFocused: { item, _ in viewModel.lastFocusedItemID = item.id },
       header: { header },
       card: { item, index, onFocus in
@@ -79,11 +77,6 @@ struct MediaLibraryBrowseView: View {
     .task { await viewModel.loadInitialData() }
     .task(id: LinkLoad(server: server, itemIDs: itemIDs)) {
       await viewModel.loadLibraryLinks(using: homeViewModel, on: server)
-    }
-    .onReceive(viewModel.focusHandovers) { handover in
-      // 用户已经移到别处时不抢焦点。
-      guard focusedControl == nil, focusedItemID == nil || focusedItemID == handover.removed else { return }
-      moveFocus(to: handover.next)
     }
     .onAppear { viewModel.setPageActive(true) }
     .onDisappear { viewModel.setPageActive(false) }
@@ -119,15 +112,6 @@ struct MediaLibraryBrowseView: View {
 
   // MARK: - 焦点
 
-  private func moveFocus(to id: String) {
-    focusRestore.pending = id
-    Task {
-      // 一直写不进去（页面已经被盖住）就放弃，不留到回来时再抢焦点。
-      try? await Task.sleep(for: .seconds(3))
-      if focusRestore.pending == id { focusRestore.pending = nil }
-    }
-  }
-
   /// 不经过详情页直接起播：播放器盖上之后退出时，焦点要回到这张卡。
   private func play(_ target: PlaybackTarget, from item: MediaServerPlayItem) {
     let coordinator = apiService.sessionScope.playbackCoordinator
@@ -139,7 +123,7 @@ struct MediaLibraryBrowseView: View {
   }
 }
 
-/// 起播和看完后的焦点交接。单独成一个视图，焦点每移动一次只重新求值这里。
+/// 起播后的焦点交接。单独成一个视图，焦点每移动一次只重新求值这里。
 private struct GridPlaybackFocusReturn: View {
   @Binding var restore: PlaybackFocusRestore<String>
   @FocusState.Binding var focusedItemID: String?

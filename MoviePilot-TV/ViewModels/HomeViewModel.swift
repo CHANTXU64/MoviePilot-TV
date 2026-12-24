@@ -176,8 +176,7 @@ class HomeViewModel: ObservableObject {
     let affected = posterFallbacks.identities.filter { request in
       isRejected(request.link)
         || (request.link == nil
-          && Self.recognitionOrigin(title: request.item.title, year: request.item.subtitle, type: request.item.type)
-            == check.origin)
+          && LibraryRecognitionInput(request.item).origin == check.origin)
     }
     var posters = posterFallbacks
     let isAffected: (PosterRequestIdentity) -> Bool = { identity in
@@ -196,11 +195,6 @@ class HomeViewModel: ObservableObject {
       objectWillChange.send()
       continueWatchingPosterFallbacks = stills
     }
-  }
-
-  /// 媒体库条目没有来源身份，名称识别的反向缓存按片名、年份和类型记。
-  private static func recognitionOrigin(title: String?, year: String?, type: String?) -> MediaRecognitionOrigin? {
-    MediaRecognitionOrigin(identity: nil, title: title, year: year, type: type)
   }
 
   /// 页面成为当前 Tab 或普通账号刚取得可读版本时调用：两个板块各自刷新、各自发布。
@@ -878,7 +872,9 @@ class HomeViewModel: ObservableObject {
     }
     switch resolved.link {
     case .detail(let tmdbID, let mediaType):
-      let typed = MediaInfo(title: item.title, type: mediaType, year: item.subtitle)
+      // 详情页核对出认错时按这里的片名和年份记，要和识别时用的一致。
+      let input = LibraryRecognitionInput(item)
+      let typed = MediaInfo(title: input.title, type: mediaType, year: input.year)
       guard var target = await handler.getTMDBJumpTarget(
         for: typed, targetTmdbId: tmdbID, source: source, attempt: attempt) else { return nil }
       // 单集文件可直接播放，但其编号不能用来定位整剧。

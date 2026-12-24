@@ -280,7 +280,7 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertEqual(stub.queries("/filters").count, 1)
   }
 
-  func testPagingDoesNotRefreshCatalogOrDisplaceRecognitionHistory() async throws {
+  func testBrowsingDoesNotRefreshCatalogOrDisplaceRecognitionHistory() async throws {
     let api = makeService()
     let account = api.accountData
     defer { account.setData(nil, for: .libraryRecognitionHistory) }
@@ -293,16 +293,13 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     stub.respond("/browse", Self.page(0..<48, hasMore: true, next: 48))
     await model.loadInitialData()
     try await waitUntil { model.paginator.items.count == 48 }
-    let first = stub.queries(path).count
-    XCTAssertGreaterThan(first, 0)
     stub.respond("/browse", Self.page(48..<96, hasMore: false))
     await model.paginator.loadMore()
     XCTAssertEqual(model.paginator.items.count, 96)
-    XCTAssertEqual(stub.queries(path).count, first, "翻页只读内容")
     XCTAssertTrue(account.data(for: .libraryRecognitionHistory) == stored, "浏览不改写已识别记录")
-    model.paginator.startRefresh()
-    try await waitUntil { self.stub.queries("/browse").count == 3 }
-    XCTAssertEqual(stub.queries(path).count, first + 1, "主动刷新重新核对目录")
+    model.search("片")
+    try await waitUntil { self.stub.queries("/browse").count == 3 && !model.paginator.isLoading }
+    XCTAssertTrue(stub.queries(path).isEmpty, "打开、翻页和搜索都只读内容，不先核对服务器")
   }
 
   func testGridCardStopsFocusWorkUnderPushedCollectionAndReactivatesOnPop() throws {
@@ -339,18 +336,34 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertTrue(card().body.isPageActive)
   }
 
-  func testSearchRechecksServerEvenWhileHomePollingIsPaused() async throws {
-    let service = makeService()
-    let model = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: try library()), apiService: service)
-    stub.respond("/browse", Self.page(0..<3, hasMore: false))
-    stub.respond("/filters", #"{"success":true,"data":{}}"#)
-    await model.loadInitialData()
-    try await waitUntil { model.paginator.items.count == 3 }
-    stub.respond("/api/v1/system/setting/MediaServers", #"{"value":[{"name":"家里","type":"plex","enabled":true}]}"#)
-    model.search("电影")
-    try await waitUntil { model.paginator.isRetired }
-    XCTAssertTrue(model.paginator.items.isEmpty)
-    XCTAssertEqual(stub.queries("/browse").count, 1, "旧库编号不能交给同名的新服务器")
+  func testServerIsRecheckedOnlyAfterAReadFailsOrTheWholeLibraryIsEmpty() async throws {
+    let path = "/api/v1/system/setting/MediaServers"
+    let replaced = #"{"value":[{"name":"家里","type":"plex","enabled":true}]}"#
+    for body in [nil, Self.page(0..<0, hasMore: false)] {
+      stub.reset()
+      fixture = makeFixture()
+      let model = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: try library()), apiService: makeService())
+      stub.respond("/browse", Self.page(0..<3, hasMore: false))
+      stub.respond("/filters", #"{"success":true,"data":{}}"#)
+      await model.loadInitialData()
+      try await waitUntil { model.paginator.items.count == 3 }
+      stub.respond("/browse", body)
+      if body == nil { model.search("电影") } else { model.paginator.startRefresh() }
+      try await waitUntil { self.stub.queries(path).count == 1 }
+      XCTAssertFalse(model.paginator.isRetired, "服务器没换，只是读不到或没有内容")
+      stub.respond(path, replaced)
+      model.paginator.startRefresh()
+      try await waitUntil { model.paginator.isRetired }
+      XCTAssertTrue(model.paginator.items.isEmpty)
+    }
+
+    stub.reset()
+    fixture = makeFixture()
+    let filtered = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: try library()), apiService: makeService())
+    stub.respond("/browse", Self.page(0..<0, hasMore: false))
+    filtered.search("没有的片")
+    try await waitUntil { !self.stub.queries("/browse").isEmpty && !filtered.paginator.isLoading }
+    XCTAssertTrue(stub.queries(path).isEmpty, "搜不到内容是正常结果")
   }
 
   func testShortPageFollowsSmallerForwardCursorWithoutSkippingTitles() async throws {
@@ -367,7 +380,7 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertEqual(model.paginator.items.map(\.title), (0..<60).map { "片\($0)" })
   }
 
-  func testFiveDirectoryPagesDoNotHideFollowingMovies() async throws {
+  func testDirectoryPagesDoNotHideFollowingMovies() async throws {
     stub.handler = { _, query in
       let start = Int(query["start_index"] ?? "") ?? 0
       if start < 240 { return Self.page(start..<(start + 48), type: "Directory", hasMore: true) }
@@ -381,100 +394,46 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertFalse(model.paginator.hasMore)
   }
 
-  func testDirectoryScanCanContinueFromSavedOffsetAfterBoundedEmptyBatch() async throws {
-    stub.handler = { _, query in
-      let start = Int(query["start_index"] ?? "") ?? 0
-      return start < 336 ? Self.page(start..<(start + 48), type: "Directory", hasMore: true)
-        : Self.page(336..<338, hasMore: false)
-    }
-    let model = MediaLibraryBrowseViewModel(
-      request: MediaLibraryBrowseRequest(library: try library(serverType: "trimemedia")), apiService: makeService())
-    await model.loadInitialData()
-    try await waitUntil { !model.paginator.isFirstLoading }
-    XCTAssertTrue(model.paginator.needsContinuation)
-    XCTAssertTrue(model.paginator.hasMore)
-    XCTAssertFalse(model.paginator.hasError)
-    await model.paginator.startLoadMoreOrRetryAfterError().value
-    XCTAssertEqual(stub.queries("/browse").map { $0["start_index"] }, (0..<8).map { String($0 * 48) })
-    XCTAssertEqual(model.paginator.items.map(\.title), ["片336", "片337"])
-    XCTAssertFalse(model.paginator.hasMore)
-    XCTAssertFalse(model.paginator.needsContinuation)
-  }
-
-  func testUnplayedRemovalKeepsDeepFocusTargetMountedAndImagesEnabled() async throws {
+  func testFinishedTitlesStayInUnplayedListMarkedAsPlayed() async throws {
     let service = makeService()
     let model = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: try library()), apiService: service)
+    let finished = StubNumbers()
     stub.handler = { path, query in
       guard path == "/browse" else { return #"{"success":true,"data":{}}"# }
+      let remaining = (0..<100).filter { !finished.contains($0) }
       let start = Int(query["start_index"] ?? "") ?? 0
-      return Self.page(start..<(start + 48), hasMore: start == 0, total: 96)
+      return Self.page(
+        remaining.dropFirst(start).prefix(48), hasMore: start + 48 < remaining.count, total: remaining.count)
     }
     model.select(watchState: .unplayed)
     await model.loadInitialData()
     try await waitUntil { model.paginator.items.count == 48 }
-    await model.paginator.loadMore()
     let list = model.paginator.listIdentity
     let before = model.paginator.items.map(\.id)
-    let columns = MediaCard.defaultGridColumns.count
-    let dom = GridDOMRetentionController(listIdentity: list, itemIDs: before, columnCount: columns)
-    let lifecycle = PageImageLifecycle()
-    let images = GridImageLifecycleController(
-      listIdentity: list, itemIDs: before, columnCount: columns, imageLifecycle: lifecycle)
-    images.pageImageStackStateDidChange(
-      PageImageStackState(isInteractive: true, isForeground: true, releaseEpoch: lifecycle.stackReleaseEpoch))
-    dom.setStackInteractive(true)
-    dom.setViewActive(true)
-    let finished = before[49]
-    let next = before[50]
-    model.lastFocusedItemID = finished
-    XCTAssertTrue(dom.cardFocusChanged(listIdentity: list, itemID: finished, itemIndex: 49, isFocused: true))
-    XCTAssertTrue(images.cardFocusChanged(listIdentity: list, itemID: finished, itemIndex: 49, isFocused: true))
-    var target: String?
-    let subscription = model.focusHandovers.sink { target = $0.next }
-    defer { subscription.cancel() }
-    model.setPageActive(false)
-    stub.handler = { _, _ in Self.page((48..<96).filter { $0 != 49 }, hasMore: false, total: 95) }
-    service.sessionScope.playbackCoordinator.watchStateUpdates.send(
-      WatchStateChange(tmdbID: 100, itemIDs: ["49"], serverName: "家里"))
-    try await waitUntil { model.countText == "95 部" }
-    model.setPageActive(true)
-    let after = model.paginator.items.map(\.id)
-    XCTAssertEqual(target, next)
-    XCTAssertEqual(model.lastFocusedItemID, next)
-    dom.reconcile(listIdentity: model.paginator.listIdentity, itemIDs: after, retaining: model.lastFocusedItemID)
-    images.reconcile(listIdentity: model.paginator.listIdentity, itemIDs: after, retaining: model.lastFocusedItemID)
-    let mounted = after.prefix(dom.retainedItemCount(for: after.count, listIdentity: list))
-    XCTAssertEqual(mounted.firstIndex(of: next), 49)
-    XCTAssertTrue(images.allowsImages(listIdentity: list, itemIndex: 49))
-    XCTAssertFalse(dom.cardFocusChanged(listIdentity: list, itemID: finished, itemIndex: 49, isFocused: true))
-    XCTAssertTrue(dom.cardFocusChanged(listIdentity: list, itemID: next, itemIndex: 49, isFocused: true))
-    dom.reconcile(listIdentity: list.advanced(), itemIDs: after, retaining: next)
-    XCTAssertEqual(dom.retainedItemLimit, 24, "重置筛选仍应从顶部开始")
-  }
+    let updates = service.sessionScope.playbackCoordinator.watchStateUpdates
 
-  func testCompletedMovieIsRemovedAfterFocusMovesBeforeWriteback() async throws {
-    let service = makeService()
-    let model = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: try library()), apiService: service)
-    stub.respond("/browse", Self.page(0..<48, hasMore: true, next: 48, total: 60))
-    stub.respond("/filters", #"{"success":true,"data":{}}"#)
-    model.setPageActive(true)
-    await model.loadInitialData()
-    model.select(watchState: .unplayed)
-    try await waitUntil { model.paginator.items.count == 48 }
-    model.lastFocusedItemID = model.paginator.items[6].id
-    let focused = model.lastFocusedItemID
-    stub.handler = { _, query in
-      let start = Int(query["start_index"] ?? "") ?? 0
-      let remaining = (0..<60).filter { $0 != 5 }
-      return Self.page(remaining.dropFirst(start).prefix(48), hasMore: start + 48 < 59, total: 59)
-    }
-    service.sessionScope.playbackCoordinator.watchStateUpdates.send(
-      WatchStateChange(tmdbID: 100, itemIDs: ["5"], serverName: "家里"))
-    try await waitUntil { model.countText == "59 部" }
-    XCTAssertFalse(model.paginator.items.contains { $0.item_id?.value == "5" })
-    XCTAssertEqual(model.lastFocusedItemID, focused)
+    // 焦点停在看完的那部上，写回时没有给出条目编号。
+    model.lastFocusedItemID = before[5]
+    finished.insert(5)
+    updates.send(.unknown)
+    try await waitUntil { model.countText == "99 部" }
+    // 连续播放看完的另一部，焦点不在它上面。
+    finished.insert(20)
+    updates.send(WatchStateChange(tmdbID: 100, itemIDs: ["20"], serverName: "家里"))
+    try await waitUntil { model.countText == "98 部" }
+
+    XCTAssertEqual(model.paginator.items.map(\.id), before, "看完的留在原位，别的卡片不挪动")
+    XCTAssertEqual(model.paginator.listIdentity, list)
+    XCTAssertEqual(model.paginator.items.filter { $0.watchText == "已看" }.map(\.id), [before[5], before[20]])
+    XCTAssertEqual(model.lastFocusedItemID, before[5])
+
     await model.paginator.loadMore()
-    XCTAssertEqual(model.paginator.items.map(\.title), (0..<60).filter { $0 != 5 }.map { "片\($0)" })
+    await model.paginator.loadMore()
+    XCTAssertEqual(model.paginator.items.map(\.title), (0..<100).map { "片\($0)" }, "后面的一部不漏")
+
+    model.paginator.startRefresh()
+    try await waitUntil { !model.paginator.isLoading && model.paginator.listIdentity != list && !model.paginator.items.isEmpty }
+    XCTAssertFalse(model.paginator.items.contains { ["5", "20"].contains($0.item_id?.value) }, "重新读取后才消失")
   }
 
   func testAnotherServersMatchingItemIDDoesNotRefreshOrRemoveTheCard() async throws {
@@ -572,43 +531,6 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertEqual(model.paginator.listIdentity, identity, "列表没有重来，位置不变")
   }
 
-  func testFinishedTitleLeavesUnplayedListWhenPageReturns() async throws {
-    stub.handler = { path, query in
-      guard path == "/browse" else { return #"{"success":true,"data":{}}"# }
-      return Self.page(0..<48, hasMore: true, next: 48, total: 60)
-    }
-    let service = makeService()
-    let model = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: try library()), apiService: service)
-    model.select(watchState: .unplayed)
-    await model.loadInitialData()
-    try await waitUntil { !model.paginator.isLoading && !model.paginator.items.isEmpty }
-    var handovers: [(removed: String, next: String)] = []
-    let subscription = model.focusHandovers.sink { handovers.append($0) }
-    defer { subscription.cancel() }
-
-    // 详情页盖在上面时看完：服务器的列表里少了第 5 部，后面的都前移一位。
-    let finished = model.paginator.items[5].id, next = model.paginator.items[6].id
-    model.lastFocusedItemID = finished
-    model.setPageActive(false)
-    stub.handler = { _, query in
-      let list = (0..<60).filter { $0 != 5 }
-      let start = Int(query["start_index"] ?? "") ?? 0
-      return Self.page(list.dropFirst(start).prefix(48), hasMore: start + 48 < 59, next: start + 48, total: 59)
-    }
-    service.sessionScope.playbackCoordinator.watchStateUpdates.send(.unknown)
-    try await waitUntil { model.countText == "59 部" }
-    XCTAssertTrue(model.paginator.items.contains { $0.id == finished }, "还没回到这一页，先留着")
-
-    model.setPageActive(true)
-    XCTAssertFalse(model.paginator.items.contains { $0.id == finished })
-    XCTAssertEqual(handovers.map(\.removed), [finished])
-    XCTAssertEqual(handovers.map(\.next), [next], "焦点交给后面一张")
-
-    await model.paginator.loadMore()
-    XCTAssertEqual(stub.queries("/browse").last?["start_index"], "47")
-    XCTAssertEqual(model.paginator.items.map(\.title), (0..<60).filter { $0 != 5 }.map { "片\($0)" }, "下一页一个不漏")
-  }
-
   func testChangingConditionsRestartsFromTopAndRemembersThemPerLibrary() async throws {
     stub.handler = { path, query in
       path == "/browse" ? Self.page(0..<3, hasMore: false, total: query["genre"] == nil ? 100 : 3) : #"{"success":true,"data":{}}"#
@@ -671,62 +593,36 @@ final class MediaLibraryBrowsingTests: XCTestCase {
 
   // MARK: - 首页的行
 
-  func testPrefetchSharesRowReadAndCannotOverwriteANewerGeneration() async throws {
+  func testRetryStartedBeforeANewRoundCannotOverwriteIt() async throws {
     let model = MediaLibraryRowsModel(apiService: makeService())
     let library = try library()
     stub.respond("/browse", Self.page(0..<3, hasMore: false))
     let gate = stub.holdNextBrowse()
     defer { gate.signal() }
-    let prefetch = Task { await model.prefetch(library) }
+    model.retry(library)
     try await waitUntil { self.stub.queries("/browse").count == 1 }
-    let visible = Task { await model.load(library) }
-    try await Task.sleep(for: .milliseconds(80))
-    XCTAssertEqual(stub.queries("/browse").count, 1)
     stub.respond("/browse", Self.page(8..<10, hasMore: false))
     model.setNeedsReload()
     await model.load(library)
     XCTAssertEqual(model.row(for: library).items.map(\.title), ["片8", "片9"])
     gate.signal()
-    await prefetch.value
-    await visible.value
+    try await Task.sleep(for: .milliseconds(80))
     XCTAssertEqual(model.row(for: library).items.map(\.title), ["片8", "片9"])
+    await model.prefetch(library)
     await model.load(library)
     XCTAssertEqual(stub.queries("/browse").count, 2)
   }
 
-  func testNewLibraryCountReplacesPendingPrefetchWithinSameGeneration() async throws {
-    let model = MediaLibraryRowsModel(apiService: makeService())
-    let before = try library(count: 3)
-    let after = try library(count: 4)
-    stub.respond("/browse", Self.page(0..<3, hasMore: false))
-    let gate = stub.holdNextBrowse()
-    defer { gate.signal() }
-    let prefetch = Task { await model.prefetch(before) }
-    try await waitUntil { self.stub.queries("/browse").count == 1 }
-    stub.respond("/browse", Self.page(0..<4, hasMore: false))
-    await model.load(after)
-    gate.signal()
-    await prefetch.value
-    XCTAssertEqual(model.row(for: after).libraryCount, 4)
-    XCTAssertEqual(model.row(for: after).items.map(\.title), ["片0", "片1", "片2", "片3"])
-    await model.load(after)
-    XCTAssertEqual(stub.queries("/browse").count, 2)
-  }
-
-  func testUnknownLibrarySizeOnlyHidesAnEmptyRowForTheCurrentVisit() async throws {
+  func testEmptyRowIsReadAgainOnceTheLibraryCountIsKnown() async throws {
     let rows = MediaLibraryRowsModel(apiService: makeService())
-    let unknown = try library(count: nil)
+    let unknown = try library(count: nil), known = try library(count: 1)
     stub.respond("/browse", Self.page(0..<0, hasMore: false))
     await rows.load(unknown)
     XCTAssertTrue(rows.isHidden(unknown))
-    rows.setNeedsReload()
-    XCTAssertFalse(rows.isHidden(unknown))
+    XCTAssertFalse(rows.isHidden(known))
     stub.respond("/browse", Self.page(0..<1, hasMore: false))
-    await rows.prefetch(unknown)
-    XCTAssertEqual(rows.row(for: unknown).items.map(\.title), ["片0"])
-    XCTAssertFalse(rows.isHidden(unknown))
-    await rows.load(unknown)
-    XCTAssertEqual(stub.queries("/browse").count, 2, "新一轮预取和可见行共用请求")
+    await rows.load(known)
+    XCTAssertEqual(rows.row(for: known).items.map(\.title), ["片0"])
   }
 
   func testLibraryListDoesNotReportRetiredServerAsFailure() async throws {
@@ -740,11 +636,10 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     await list.load([old, other])
     XCTAssertTrue(list.failures.isEmpty)
     XCTAssertEqual(list.libraries.map(\.server), [other])
-    XCTAssertFalse(list.hasMultipleServers)
     XCTAssertFalse(list.isLoading)
   }
 
-  func testLastLibraryResponseAfterServerRemovalDropsOldLibrariesAndFailure() async throws {
+  func testTemporaryFailureKeepsLibrariesUntilTheServerIsRemoved() async throws {
     let api = makeService()
     let list = MediaLibraryListModel(apiService: api)
     let old = server(), other = server("异地")
@@ -758,18 +653,7 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertEqual(list.failures.map(\.server), [old.name])
 
     stub.respond("/library", body)
-    _ = try await api.fetchMediaServerLibraries(server: other)
-    let reads = stub.queries("/library").count
-    let gate = stub.holdNextLibrary()
-    defer { gate.signal() }
-    let retry = Task { await list.load([old, other]) }
-    try await waitUntil { self.stub.queries("/library").count > reads && list.libraries.map(\.server) == [old, other] }
-    XCTAssertTrue(list.hasMultipleServers)
-    _ = api.sessionScope.playbackCoordinator.serverPoolForTesting.catalog(
-      in: LibraryStub.configurations.filter { $0.name != old.name })
-    gate.signal()
-    await retry.value
-
+    await list.load([other])
     XCTAssertEqual(list.libraries.map(\.server), [other])
     XCTAssertTrue(list.failures.isEmpty)
     XCTAssertFalse(list.hasMultipleServers)
@@ -783,6 +667,8 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     defer { gate.signal() }
     let old = Task { await list.load([first]) }
     try await waitUntil { self.stub.queries("/library").count == 1 }
+    // 服务器变了，页面任务先取消上一次读取再开始新的。
+    old.cancel()
     await list.load([second])
     XCTAssertEqual(list.libraries.map(\.server), [second])
     gate.signal()
@@ -894,6 +780,14 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertTrue(settings.isDefaultOrder)
     XCTAssertFalse(settings.isEnabled("家里|1"), "恢复顺序不改开关")
   }
+}
+
+/// 回包里已经看完的条目，读取和写入不在同一个线程。
+private final class StubNumbers: @unchecked Sendable {
+  private let lock = NSLock()
+  private var values = Set<Int>()
+  func insert(_ value: Int) { lock.withLock { _ = values.insert(value) } }
+  func contains(_ value: Int) -> Bool { lock.withLock { values.contains(value) } }
 }
 
 private final class LibraryStub: @unchecked Sendable {

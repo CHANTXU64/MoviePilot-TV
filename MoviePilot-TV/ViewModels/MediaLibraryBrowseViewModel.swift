@@ -17,16 +17,11 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
   @Published private(set) var filters = MediaServerFilterOptions()
   /// 保留网格位置。从其他 App 回来没有播放编号时，也用它定位要重读的页。
   var lastFocusedItemID: String?
-  /// 看完的条目不再符合筛选、从列表里去掉之前发出：焦点从 `removed` 交给 `next`。
-  let focusHandovers = PassthroughSubject<(removed: String, next: String), Never>()
 
   private let apiService: APIService
   private let reader: PageReader
   private var hasLoaded = false
   private var hasLoadedFilters = false
-  private var isPageActive = false
-  /// 已经不符合筛选的条目。页面被详情页盖着时先留着，回到这一页再去掉，焦点才交得出去。
-  private var finishedItemIDs = Set<String>()
   private var pendingWatchIDs = Set<String>()
   private var watchStateTask: Task<Void, Never>?
   /// 已经提前读过编号的卡片，和读的时候服务器怎么连；连接方式变了全部重读。
@@ -148,16 +143,13 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
 
   /// 页面可见性：被详情页覆盖或出栈时关掉定时恢复检查。
   func setPageActive(_ active: Bool) {
-    isPageActive = active
     paginator.isAutoRetryWakeUpAllowed = active
-    removeFinishedItems()
   }
 
   private func resetWatchState() {
     watchStateTask?.cancel()
     watchStateTask = nil
     pendingWatchIDs.removeAll()
-    finishedItemIDs.removeAll()
     lastFocusedItemID = nil
   }
 
@@ -190,10 +182,14 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
       let fresh = Dictionary(
         page.items.compactMap { MediaServerPlayItem($0, in: request.library.info) }.map { ($0.id, $0) },
         uniquingKeysWith: { first, _ in first })
-      paginator.reviseItems { fresh[$0.id] ?? $0 }
-      if options.watchState != nil, fresh[id] == nil, finishedItemIDs.insert(id).inserted {
-        reader.itemRemoved(id)
-        removeFinishedItems()
+      // 只看「未看」时，看完的那部已经不在服务器的列表里。标上已看，留在原位，下次打开再消失。
+      let finished = options.watchState == .unplayed && fresh[id] == nil
+      if finished { reader.itemRemoved(id) }
+      paginator.reviseItems { item in
+        guard finished, item.id == id else { return fresh[item.id] ?? item }
+        var item = item
+        item.watchText = MediaServerBrowseItem.playedText
+        return item
       }
     } catch is CancellationError {
       return
@@ -202,27 +198,11 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
     }
   }
 
-  private func removeFinishedItems() {
-    guard isPageActive, !finishedItemIDs.isEmpty else { return }
-    let removed = finishedItemIDs
-    finishedItemIDs.removeAll()
-    let ids = paginator.items.map(\.id)
-    if let id = lastFocusedItemID, removed.contains(id) {
-      lastFocusedItemID = HomeRowFocus.neighbor(of: id, from: ids, in: ids.filter { !removed.contains($0) })
-      if let next = lastFocusedItemID { focusHandovers.send((removed: id, next: next)) }
-    }
-    paginator.reviseItems { removed.contains($0.id) ? nil : $0 }
-    if paginator.items.isEmpty, paginator.hasMore, !paginator.isLoading {
-      paginator.startLoadMoreOrRetryAfterError()
-    }
-  }
-
   /// 读不到时不显示风格和年份，不影响海报墙；下次回到这一页再试。后端读不到媒体服务器时回的也是空表。
   private func loadFilters() async {
     guard supportsFiltering, !hasLoadedFilters else { return }
     let library = request.library
     do {
-      try await reader.checkServer(using: apiService)
       let result = try await apiService.fetchMediaServerFilters(server: library.server, libraryID: library.info.id)
       guard !paginator.isRetired, !Task.isCancelled else { return }
       filters = result
@@ -301,10 +281,8 @@ private final class PageReader {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
-  /// 一次跳过五页后再读一页。仍无可显示的条目时保留游标，交给「继续加载」。
-  private static let maxSkippedPages = 5
-  private let serverChecks = CoalescingCache<MediaLibraryServer, Bool>(
-    ttl: 0, capacity: 1, cancelsAbandonedLoads: true, ttlForValue: { _ in nil })
+  /// 连续这么多页都没有影片就当作到底。
+  private static let maxPagesPerBatch = 6
 
   var query: MediaServerBrowseQuery
   private let library: MediaLibrary
@@ -323,16 +301,11 @@ private final class PageReader {
     pageStarts = [:]
   }
 
-  /// 首次进入、搜索或刷新列表时核对目录。翻页沿用当前目标，由请求层在发出和接收时核对归属。
-  func checkServer(using api: APIService) async throws {
-    let server = library.server
-    guard api.canBrowseLibrary(on: server) else { throw CancellationError() }
-    let current = try await api.sessionCachedValue(serverChecks, key: server) {
-      let catalog = try await api.sessionScope.playbackCoordinator
-        .playbackServerCatalog(forceRefresh: true, waitForConnections: false)
-      return catalog.browsableServers.contains(server)
-    }
-    guard current, api.canBrowseLibrary(on: server) else { throw CancellationError() }
+  /// 平时不核对服务器，免得每次打开和搜索都多等一个请求。读取失败或整库是空的才重读目录，不耽误先显示结果。
+  /// 服务器确实换了，页面会收到 `destinationRemoved`，自己关掉这个库。
+  private func recheckServer(using api: APIService) {
+    let coordinator = api.sessionScope.playbackCoordinator
+    Task { _ = try? await coordinator.playbackServerCatalog(forceRefresh: true, waitForConnections: false) }
   }
 
   /// 重读某个条目所在的那一页，不影响接着往后读的位置。
@@ -352,14 +325,22 @@ private final class PageReader {
 
   /// `loadedCount` 是此前各批返回的条数，用来告诉分页器这一批之后已经到底。
   func nextBatch(after loadedCount: Int, using api: APIService) async throws -> PaginatedBatch<MediaServerPlayItem> {
-    if query.startIndex == 0 { try await checkServer(using: api) }
-    for _ in 0...Self.maxSkippedPages {
+    do {
+      let batch = try await readBatch(after: loadedCount, using: api)
+      if loadedCount == 0, batch.items.isEmpty, !query.options.hasFilter, query.keyword == nil { recheckServer(using: api) }
+      return batch
+    } catch {
+      if !(error is CancellationError), !Task.isCancelled { recheckServer(using: api) }
+      throw error
+    }
+  }
+
+  private func readBatch(after loadedCount: Int, using api: APIService) async throws -> PaginatedBatch<MediaServerPlayItem> {
+    for _ in 0..<Self.maxPagesPerBatch {
       let start = query.startIndex
       let page = try await api.browseMediaServer(query)
       // 条件变了以后，旧请求的结果不能推进新列表的位置。
       try Task.checkCancellation()
-      // 在途时已看条目移出筛选结果，从调整后的位置重取这一页。
-      guard start == query.startIndex else { continue }
       totalCount = page.totalCount
       if let next = page.nextStartIndex, next > start {
         query.startIndex = next
@@ -373,6 +354,6 @@ private final class PageReader {
       // 整页都不是影片时接着往后读，空批会被当成到底。
       if !items.isEmpty { return PaginatedBatch(items: items) }
     }
-    return PaginatedBatch(items: [], continuesAfterEmptyBatch: true)
+    return PaginatedBatch(items: [])
   }
 }

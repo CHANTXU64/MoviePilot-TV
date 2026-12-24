@@ -139,8 +139,10 @@ nonisolated struct MediaServerBrowseItem: Decodable, Equatable, Sendable {
     useCookies = (try? container.decodeIfPresent(FlexibleBool.self, forKey: .use_cookies))?.value ?? false
   }
 
+  static let playedText = "已看"
+
   var watchText: String? {
-    if played { return "已看" }
+    if played { return Self.playedText }
     guard let unplayedCount, unplayedCount > 0 else { return nil }
     return "\(unplayedCount) 集未看"
   }

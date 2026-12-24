@@ -28,7 +28,7 @@ nonisolated enum FocusedMedia: Sendable {
   }
 }
 
-/// 同一会话只有一张当前焦点卡。两个时限都从获焦时刻起算，补图消费预热结果。
+/// 同一会话只有一张当前焦点卡。停够时间后先预热，读完再识别，识别用得上预热读到的编号。
 @MainActor
 final class LibraryCardFocusScheduler {
   nonisolated deinit { current?.cancel() }
@@ -55,19 +55,14 @@ final class LibraryCardFocusScheduler {
     guard !Task.isCancelled else { return nil }
     cancel()
     guard prewarm != nil || onDwell != nil else { return nil }
-    let start = ContinuousClock.now
     let task = Task { [weak self, timing] in
       defer { if !Task.isCancelled { self?.current = nil } }
       await SessionOperation.$isBackground.withValue(true) {
         do {
-          var media: FocusedMedia?
-          if let prewarm {
-            try await Task.sleep(until: start.advanced(by: timing.focusDelay), clock: .continuous)
-            media = try await prewarm()
-          }
-          guard let onDwell, !Task.isCancelled else { return }
-          try await Task.sleep(until: start.advanced(by: timing.recognitionDelay), clock: .continuous)
-          await onDwell(media)
+          try await Task.sleep(for: timing.focusDelay)
+          let media = try await prewarm?()
+          guard !Task.isCancelled else { return }
+          await onDwell?(media)
         } catch {
           // 焦点移走、播放开始或原服务器失效时，余下的工作一起结束。
         }

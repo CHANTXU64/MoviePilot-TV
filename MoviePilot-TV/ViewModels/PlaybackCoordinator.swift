@@ -994,21 +994,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     return nil
   }
 
-  /// 首页「最近添加」的卡片按下做什么：一次读这台服务器上的这些条目，看各自有没有 TMDB 编号（剧是整部剧的编号）。
+  /// 一次读这台服务器上的这些条目，看各自有没有 TMDB 编号（剧是整部剧的编号）。
   /// 条目上的编号就是 MoviePilot 同步媒体库时读的那个，按它打开的详情页与这份文件一一对应。
-  /// 返回读到的条目（不在服务器上、不是电影或剧的不在里面）；应用内播放不可用、服务器读不到时为 nil，调用方改按标题识别。
-  func libraryItemLinks(serverName: String, itemIDs: [String]) async -> [String: LibraryItemLink]? {
-    guard scope.canContinue, allowsPlayback, !itemIDs.isEmpty else { return nil }
-    guard let catalog = try? await serverPool.catalog(),
-      let server = catalog.playableServer(named: serverName)
-    else { return nil }
-    return await libraryItemLinks(server: server, itemIDs: itemIDs)
-  }
-
-  func libraryItemLinks(server: PlaybackServer, itemIDs: [String]) async -> [String: LibraryItemLink]? {
-    await libraryCardItems(server: server, itemIDs: itemIDs)?.compactMapValues { LibraryItemLink(item: $0) }
-  }
-
+  /// 不在服务器上的不在结果里；应用内播放不可用、服务器读不到或不能一次读多个时为 nil。
   func libraryCardItems(server: PlaybackServer, itemIDs: [String]) async -> [String: ServerMediaItem]? {
     guard scope.canContinue, allowsPlayback, !itemIDs.isEmpty else { return nil }
     let items = try? await serverPool.withNamedConnection(to: server) {
@@ -1040,7 +1028,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 首页「继续观看」的详情与搜索入口用：按用户点的条目认出是哪部片，给出带 TMDB 编号的媒体信息。
   /// 电影用条目自己的外部编号（有 TMDB 编号直接用，只有豆瓣编号时查 MoviePilot 详情）；单集用 `SeriesId` 对应整剧的
   /// （单集编号不是剧的编号），复用播放界面信息那条链。
-  /// 不要求应用内播放可用——这条路正是应用内播放不可用、服务器又不支持深链时才走的，所以不能用 `libraryItemLinks`。
+  /// 不要求应用内播放可用——这条路正是应用内播放不可用、服务器又不支持深链时才走的，所以不能用 `libraryCardItems`。
   /// 读不到、认不出或超时返回 nil，调用方退回按标题识别。
   func resumeItemIdentity(
     serverName: String, itemID: String, destination: PlaybackServer.Destination? = nil,

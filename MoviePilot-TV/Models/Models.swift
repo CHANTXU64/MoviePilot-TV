@@ -1659,7 +1659,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
   /// 已播放百分比（0…100），只有「继续观看」接口给；「最近添加」没有这个键。
   let percent: Double?
   /// 「已看」或「N 集未看」，只有浏览媒体库的条目给。
-  let watchText: String?
+  var watchText: String?
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
   /// `cardPosterPixelWidth` 只给卡片用；详情入口拿同一个 URL 当全屏背景兜底，不传，保持原图。

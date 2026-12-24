@@ -6,6 +6,7 @@ struct LibraryRecognitionInput {
   let year: String?
   let type: String?
   let id: String
+  /// 媒体库条目没有来源身份，名称识别的反向缓存按片名、年份和类型记。
   var origin: MediaRecognitionOrigin? {
     MediaRecognitionOrigin(identity: nil, title: title, year: year, type: type)
   }
@@ -18,7 +19,9 @@ struct LibraryRecognitionInput {
       year = info.year
       type = info.type
     } else {
-      title = item.title
+      // Plex「最近添加」的整剧标题带「共 N 季」，媒体库里没有；去掉才搜得到，两处也共用一条记录。
+      title = item.serverType == .plex
+        ? item.title.replacingOccurrences(of: #"\s+共\d+季$"#, with: "", options: .regularExpression) : item.title
       year = item.subtitle
       type = item.type
     }

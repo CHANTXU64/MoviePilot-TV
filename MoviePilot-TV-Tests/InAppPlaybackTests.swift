@@ -14233,6 +14233,42 @@ extension PlaybackCoordinatorTests {
   }
 
   /// 每个库的行和浏览页的卡片和「最近添加」一样提前读好；「最近添加」刷新时不清掉它们。
+  /// Plex「最近添加」的整剧标题带「共 N 季」，要按剧名搜索，并和媒体库里的同一部剧共用识别记录。
+  func testPlexLatestShowSharesRecognitionWithItsLibraryCard() async throws {
+    backendVersion = "v3.3.7"
+    enableInAppPlaybackPreferenceForTest()
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = #"[{"name":"p","type":"plex","enabled":true}]"#
+      $0.mediaDetails["/api/v1/media/search"] = #"[{"tmdb_id":555,"title":"某剧","type":"电视剧","year":"2020"}]"#
+    }
+    let service = makeSessionOwnedPlaybackService()
+    service.accountData.setData(nil, for: .libraryRecognitionHistory)
+    service.accountData.setData(nil, for: .autoRecognizeLibraryItems)
+    services.append(service)
+    let home = HomeViewModel(apiService: service)
+    await home.refreshData(includeContinueWatching: false)
+    let origin = try XCTUnwrap(home.mediaServerDestination(named: "p"))
+    let latest = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(
+      #"{"id":"/library/metadata/9","title":"某剧 共2季","subtitle":"2020","type":"电视剧","item_type":"Series","server_type":"plex"}"#
+        .utf8))
+    let library = try JSONDecoder().decode(MediaServerLibrary.self, from: Data(
+      #"{"id":"1","name":"剧集","type":"电视剧","server_type":"plex"}"#.utf8))
+    let listed = try XCTUnwrap(MediaServerPlayItem(JSONDecoder().decode(MediaServerBrowseItem.self, from: Data(
+      #"{"item_id":"9","item_type":"Series","media_type":"电视剧","title":"某剧","year":2020,"server_type":"plex"}"#
+        .utf8)), in: library))
+
+    await home.focusCard(latest, server: "p", origin: origin)
+    XCTAssertEqual(home.libraryLink(for: latest, server: "p"), .detail(tmdbID: 555, mediaType: "电视剧"))
+    XCTAssertEqual(home.libraryLink(for: listed, server: "p"), .detail(tmdbID: 555, mediaType: "电视剧"))
+    await home.focusCard(listed, server: "p", origin: origin)
+    XCTAssertEqual(titleSearchCount(), 1)
+
+    let target = try await detailTarget(
+      home.cardDestination(for: latest, server: "p", using: MediaActionHandler(apiService: service), source: nil))
+    XCTAssertEqual(
+      target.nameRecognitionCheck?.origin, LibraryRecognitionInput(listed).origin, "详情页核对出认错时，两处一起排除")
+  }
+
   func testLibraryCardsPreloadLinksLikeLatest() async throws {
     backendVersion = "v3.2.10"
     let (home, own, guessed) = try await makeLatestCardHome(listsLatestItems: false)
@@ -17072,7 +17108,7 @@ extension PlaybackCoordinatorTests {
   }
 
   /// 应用内播放不可用（后端太旧）时也要能认出身份：详情入口正是这种时候才走的，
-  /// 所以不能沿用要求应用内播放可用的 `libraryItemLinks`。
+  /// 所以不能沿用要求应用内播放可用的 `libraryCardItems`。
   func testResumeItemIdentityWorksWhenInAppPlaybackIsUnavailable() async throws {
     configureResumableEpisode()
     backendVersion = "v3.2.5"
@@ -17171,7 +17207,7 @@ extension PlaybackCoordinatorTests {
     let origin = try XCTUnwrap(home.mediaServerDestination(named: "emby"))
     let focus = Task { await home.focusCard(card, server: "emby", origin: origin, resume: true) }
     try await waitUntil { self.mediaDetailReads() == 1 }
-    // 让预热跨过识别时限，补图应等待同一次查询。
+    // 预热读得慢时，补图应等待同一次查询。
     try await Task.sleep(for: .milliseconds(300))
     PlaybackURLProtocol.stub.configure { $0.mediaDetailGates["/api/v1/media/100"] = nil }
     gate.signal()
@@ -17214,9 +17250,15 @@ extension PlaybackCoordinatorTests {
     func fileReads() -> Int {
       PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/Items/800") }.count
     }
+    // 卡住文件读取，保证取消时还没开始识别。
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.itemGate = gate }
     let old = Task { await home.focusCard(card, server: "a", origin: nil, resume: true) }
     try await waitUntil { fileReads() == 1 }
     old.cancel()
+    PlaybackURLProtocol.stub.configure { $0.itemGate = nil }
+    gate.signal()
     await old.value
     try await Task.sleep(for: .milliseconds(250))
     XCTAssertEqual(titleSearchCount(), 0, "离开后不再按标题识别")
@@ -24694,7 +24736,7 @@ extension PlaybackCoordinatorTests {
     await coordinator.requestLibraryScan(context: queued.context, scope: .located(Self.organizedFile))
     XCTAssertEqual(refreshRequests(), ["\(Self.lan)/Items/direct/Refresh?Recursive=true"])
     let server = try await coordinator.playbackServerCatalog().serverForDirectItem(named: "mp")
-    let links = await coordinator.libraryItemLinks(server: server, itemIDs: ["42", "43"])
+    let links = await coordinator.libraryCardItems(server: server, itemIDs: ["42", "43"])
     XCTAssertNil(links)
     await run(coordinator, .libraryItem(itemID: "42", expected: expectation(tmdb: "100"), owner: "emby"))
     XCTAssertNil(coordinator.session)
@@ -28164,5 +28206,13 @@ extension PlaybackCoordinatorTests {
       XCTAssertEqual(coordinator.serverPoolForTesting.takeBindingWarning(for: connection) != nil, supports)
       coordinator.tearDown()
     }
+  }
+}
+
+extension PlaybackCoordinator {
+  /// 按服务器名读一批条目的编号，不经过首页的卡片。
+  fileprivate func libraryItemLinks(serverName: String, itemIDs: [String]) async -> [String: LibraryItemLink]? {
+    guard let server = try? await playbackServerCatalog().playableServer(named: serverName) else { return nil }
+    return await libraryCardItems(server: server, itemIDs: itemIDs)?.compactMapValues { LibraryItemLink(item: $0) }
   }
 }

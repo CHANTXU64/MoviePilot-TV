@@ -65,12 +65,11 @@ final class GridDOMRetentionController: ObservableObject {
     min(itemCount, requestedIdentity == listIdentity ? retainedItemLimit : initialLimit)
   }
 
-  /// 尾部追加保留窗口。同一列表原地删除时，页面可指定仍需挂载的焦点目标。
+  /// Paginator 只在原数组尾部追加时保留当前上界；换源、重排或截断都视为新列表。
   @discardableResult
   func reconcile(
     listIdentity newIdentity: GridListIdentity,
-    itemIDs newItemIDs: [MediaInfo.ID],
-    retaining focusID: MediaInfo.ID? = nil
+    itemIDs newItemIDs: [MediaInfo.ID]
   ) -> Bool {
     guard newIdentity.generation >= listIdentity.generation else { return false }
     guard newIdentity.generation != listIdentity.generation || newIdentity.id == listIdentity.id
@@ -78,19 +77,12 @@ final class GridDOMRetentionController: ObservableObject {
     guard newIdentity != listIdentity || newItemIDs != itemIDs else { return true }
 
     let appendedByPaginator = newIdentity == listIdentity && isPaginatorAppend(newItemIDs)
-    let retainedIndex = newIdentity == listIdentity ? focusID.flatMap { newItemIDs.firstIndex(of: $0) } : nil
     listIdentity = newIdentity
     itemIDs = newItemIDs
 
     guard !appendedByPaginator else { return true }
 
     invalidatePendingTrim()
-    if let retainedIndex {
-      focusedItemID = focusID
-      preservesLimitForRestoredFocus = true
-      setRetainedItemLimit(max(retainedItemLimit, itemLimit(for: retainedIndex)))
-      return true
-    }
     focusedItemID = nil
     adjustedOffsetY = nil
     observedEligibleScrollMovement = false

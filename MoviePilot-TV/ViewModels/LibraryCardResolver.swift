@@ -40,7 +40,6 @@ final class LibraryCardResolver: ObservableObject {
     let addedAt: Date?
   }
   private var batchItems: [Key: BatchItem] = [:]
-  private var readers: [Key: UUID] = [:]
   @Published private var links: [Key: Result] = [:]
   /// 先发布链接，随后通知报过缺图的卡片按新编号取图。
   let linksChanged = PassthroughSubject<String, Never>()
@@ -55,7 +54,6 @@ final class LibraryCardResolver: ObservableObject {
   func clear(servers: Set<String>? = nil) {
     func keep(_ key: Key) -> Bool { servers?.contains(key.server) == false }
     links = links.filter { keep($0.key) }
-    readers = readers.filter { keep($0.key) }
     batchItems = batchItems.filter { keep($0.key) }
   }
 
@@ -96,21 +94,16 @@ final class LibraryCardResolver: ObservableObject {
     return .detail(tmdbID: id, mediaType: input.type ?? "")
   }
 
-  /// 各入口可能同时预读部分相同的卡片，按条目接受最新一批结果。
+  /// 一次读一批卡片在服务器上的编号，没读到时返回 false。
   func preload(_ cards: [(id: String, item: MediaServerPlayItem)], on server: PlaybackServer) async -> Bool {
     let session = api.sessionSnapshot()
     guard !cards.isEmpty, isCurrent(server, session: session) else { return false }
-    let batch = UUID()
-    let keys = cards.map { Key(server: server.name, id: $0.id) }
-    for key in keys { readers[key] = batch }
-    defer {
-      for key in keys where readers[key] == batch { readers[key] = nil }
-    }
     let coordinator = api.sessionScope.playbackCoordinator
     guard let raw = await coordinator.libraryCardItems(server: server, itemIDs: cards.map(\.id)),
       isCurrent(server, session: session) else { return false }
     var updated = links
-    for (key, card) in zip(keys, cards) where readers[key] == batch {
+    for card in cards {
+      let key = Key(server: server.name, id: card.id)
       let item = raw[key.id]
       let link = item.flatMap { LibraryItemLink(item: $0) }
       batchItems[key] = link.map { BatchItem(link: $0, addedAt: item?.addedAt) }
@@ -127,7 +120,7 @@ final class LibraryCardResolver: ObservableObject {
       links = updated
       linksChanged.send(server.name)
     }
-    return keys.allSatisfy { readers[$0] == batch }
+    return true
   }
 
   /// 单集卡片和续播卡片都需要作品编号。已做过预热的只补查尚未读取的所属剧。

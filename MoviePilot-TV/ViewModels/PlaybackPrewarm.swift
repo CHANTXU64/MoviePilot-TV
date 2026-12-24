@@ -59,10 +59,8 @@ nonisolated struct PlaybackPrewarmRequest: Sendable {
 
 /// 预热的时间参数。默认值即线上行为，测试注入更短的时长。
 nonisolated struct PlaybackPrewarmTiming: Sendable {
-  /// 聚焦停留多久后开始预热。
+  /// 聚焦停留多久后开始预热和自动识别。
   var focusDelay: Duration = .milliseconds(300)
-  /// 同一次聚焦起算，自动识别的最早时间。
-  var recognitionDelay: Duration = .milliseconds(500)
   /// 单集起播最多等剧集上下文这么久，与冷起播的 `serverEpisodeContextTimeout` 同一来源。
   var contextTimeout: Duration = PlaybackPreparation.serverEpisodeContextTimeout
   /// 电影起播最多等 MoviePilot 显示信息这么久，与 `PlaybackMetadataLookup.timeout` 同一来源。
@@ -165,7 +163,7 @@ final class PlaybackPrewarmStore {
       let read: @MainActor () async throws -> ServerMediaItem? = {
         try await connection.item(id: key.itemID, timeout: MediaServerHTTP.quickTimeout)
       }
-      // MP 连接只预热必需详情。聚焦达到识别时限且缺图时，才可能需要补读所属剧。
+      // MP 连接只预热必需详情。只有接下来要识别且缺图时，才可能需要补读所属剧。
       if case .itemOnly = connection.filePreparation {
         guard let item = try await read(), item.id == key.itemID else { return .work(nil) }
         return .item(item)
