@@ -49,6 +49,13 @@ final class SubscriptionStatusTests: XCTestCase {
     XCTAssertEqual(texts, ["今天", "明天", "后天", "大后天", "周一", "周三", "12月31日"])
     XCTAssertEqual(SubscriptionCalendarClock.pastDayText("2025-12-23", today: today), "2025年12月23日")
     XCTAssertEqual(SubscriptionCalendarClock.pastDayTitle("2026-12-21", today: today), "12月21日 周一")
+    let strip = [-4, -3, -2, -1, 0, 1, 2, 3, 4].map {
+      SubscriptionCalendarClock.stripText(SubscriptionCalendarClock.key(byAdding: $0, to: today)!, today: today)
+    }
+    XCTAssertEqual(strip, ["周日", "大前天", "前天", "昨天", "今天", "明天", "后天", "大后天", "周一"])
+    XCTAssertEqual(SubscriptionCalendarClock.dayTitle("2026-12-29", today: today).relative, "5 天后")
+    XCTAssertEqual(SubscriptionCalendarClock.dayTitle("2026-12-17", today: today).relative, "7 天前")
+    XCTAssertEqual(SubscriptionCalendarClock.dayTitle("2026-12-29", today: today).date, "12月29日 周二")
   }
 
   // MARK: - 状态
@@ -181,6 +188,101 @@ final class SubscriptionStatusTests: XCTestCase {
     XCTAssertEqual(SubscriptionSummary(cards: cards, type: .movie).tiles.map(\.count), [1, 1])
     XCTAssertEqual(cards[0].subtitle, "第 1 季 · 0/12 集")
     XCTAssertEqual(cards[3].subtitle, "2025")
+  }
+
+  // MARK: - 日历
+
+  private func schedule(_ cards: [SubscriptionCardItem], _ airings: [Int: [SubscriptionAiring]]) -> SubscriptionCalendarSchedule {
+    SubscriptionCalendarSchedule(cards: cards, airings: airings, today: today)
+  }
+
+  private func airing(_ date: String, _ episodes: [Int] = [], titles: [Int: String] = [:]) -> SubscriptionAiring {
+    SubscriptionAiring(date: date, episodes: episodes, titles: titles)
+  }
+
+  func testCalendarCardsSayWhichEpisodesAndWhetherTheyArrived() throws {
+    let subscribe = try show(["start_episode": 3, "note": [3, 4, 9], "lack_episode": 7])
+    func item(_ subscribe: Subscribe, _ airing: SubscriptionAiring) -> SubscriptionCalendarItem? {
+      SubscriptionCalendarItem(card: card(subscribe, .checking), airing: airing, today: today)
+    }
+    // 起始集之前的集不要，整天都在起始集之前就没有这张卡。
+    XCTAssertNil(item(subscribe, airing("2026-12-10", [1, 2])))
+    let cases: [(SubscriptionAiring, episodes: String, status: String?, state: SubscriptionCalendarItem.State)] = [
+      (airing("2026-12-11", [2, 3]), "1季 3集", "已下载", .obtained),
+      (airing("2026-12-18", [4, 5]), "1季 4-5集", "缺 1 集", .missing),
+      (airing("2026-12-23", [6]), "1季 6集", "未下载", .missing),
+      (airing(today, [7, 8, 10]), "1季 7-8、10集", nil, .upcoming),
+      (airing(today, [9]), "1季 9集", "已下载", .obtained),
+    ]
+    for (airing, episodes, status, state) in cases {
+      let item = try XCTUnwrap(item(subscribe, airing))
+      XCTAssertEqual(item.episodeText, episodes)
+      XCTAssertEqual(item.statusText, status, episodes)
+      XCTAssertEqual(item.state, state, episodes)
+    }
+    // 只有一集时才写集名。
+    XCTAssertEqual(item(subscribe, airing(today, [7], titles: [7: "归途"]))?.episodeTitle, "归途")
+    XCTAssertNil(item(subscribe, airing(today, [7, 8], titles: [7: "归途"]))?.episodeTitle)
+
+    XCTAssertEqual(item(try movie(), airing("2026-12-26"))?.episodeText, "上映")
+    XCTAssertEqual(item(try movie(), airing("2026-12-20"))?.statusText, "未下载")
+    XCTAssertEqual(
+      item(try movie(["best_version": 1, "current_priority": 90]), airing("2026-12-20"))?.state, .obtained)
+  }
+
+  /// 空三天以内照样列出日期，四天以上收成一段；跨月标出月份；今天没有更新也有一格。
+  func testCalendarStripCollapsesLongGaps() throws {
+    let cards = [card(try show(), .checking), card(try movie(), .checking)]
+    let schedule = schedule(
+      cards, [1: [airing("2026-12-20", [1]), airing("2026-12-29", [2])], 2: [airing("2027-01-31")]])
+    XCTAssertEqual(schedule.days.map(\.date), ["2026-12-20", today, "2026-12-29", "2027-01-31"])
+    XCTAssertEqual(schedule.days.map(\.items.count), [1, 0, 1, 1])
+    XCTAssertEqual(schedule.days[1].focusIDs, [today], "没有更新的今天也要能停焦点")
+    XCTAssertEqual(schedule.days[2].focusIDs, schedule.days[2].items.map(\.id))
+    XCTAssertEqual(
+      schedule.strip,
+      [
+        .day("2026-12-20", hasUpdates: true),
+        .day("2026-12-21", hasUpdates: false), .day("2026-12-22", hasUpdates: false),
+        .day("2026-12-23", hasUpdates: false),
+        .day(today, hasUpdates: true),
+        .gap(days: 4, id: "2026-12-29"), .day("2026-12-29", hasUpdates: true),
+        .gap(days: 32, id: "2027-01-31"), .month(1, id: "2027-01-31"), .day("2027-01-31", hasUpdates: true),
+      ])
+    XCTAssertEqual(Set(schedule.strip.map(\.id)).count, schedule.strip.count)
+  }
+
+  func testCalendarLeavesOutTrialsAndKnowsWhenItIsEmpty() throws {
+    let trial = card(try show(), .checking, trial: .active)
+    XCTAssertTrue(schedule([trial], [1: [airing(today, [7])]]).isEmpty)
+    XCTAssertTrue(schedule([card(try show(), .checking)], [1: []]).isEmpty)
+    XCTAssertFalse(schedule([card(try show(), .checking)], [1: [airing(today, [7])]]).isEmpty)
+  }
+
+  /// 位置是算出来的，和实际排版用同一组尺寸。
+  func testCalendarPositionsFollowDaysAndCards() throws {
+    let cards = try (1...8).map { card(try show(["id": $0]), .checking) }
+    var airings = Dictionary(uniqueKeysWithValues: (1...8).map { ($0, [airing(today, [7])]) })
+    airings[1]?.insert(airing("2026-12-17", [6]), at: 0)
+    airings[2]?.insert(airing("2026-12-17", [6]), at: 0)
+    let schedule = schedule(cards, airings)
+    typealias Layout = SubscriptionCalendarLayout
+    let twoCards = Layout.cardWidth * 2 + Layout.cardSpacing
+    XCTAssertEqual(Layout.shelfOffset(of: "2026-12-17", in: schedule), 0)
+    XCTAssertEqual(Layout.shelfOffset(of: today, in: schedule), twoCards + Layout.daySpacing)
+    // 一屏六张：第六张不用动，第八张再往右两张。
+    let items = schedule.days[1].items
+    XCTAssertEqual(
+      Layout.shelfOffset(of: today, showing: items[5].id, in: schedule), Layout.shelfOffset(of: today, in: schedule))
+    XCTAssertEqual(
+      Layout.shelfOffset(of: today, showing: items[7].id, in: schedule),
+      Layout.shelfOffset(of: today, in: schedule) + 2 * (Layout.cardWidth + Layout.cardSpacing))
+    // 第一格不能滚出左边。
+    XCTAssertEqual(Layout.stripOffset(of: "2026-12-17", in: schedule), 0)
+    XCTAssertEqual(
+      Layout.stripOffset(of: today, in: schedule),
+      Layout.gapWidth + Layout.stripSpacing - (Layout.chipSize.width + Layout.stripSpacing))
+    XCTAssertEqual(SubscriptionCalendarTitle(month: "2027-01-31", showsHint: true).monthText, "2027年1月")
   }
 
   // MARK: - 状态面板

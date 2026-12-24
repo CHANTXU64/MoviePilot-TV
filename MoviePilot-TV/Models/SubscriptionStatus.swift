@@ -63,6 +63,11 @@ nonisolated struct SubscriptionEpisodeProgress: Equatable, Sendable {
   }
 }
 
+nonisolated extension Subscribe {
+  /// 洗版的电影已经下载过一个版本。普通电影下载后订阅就完成了，不会还在列表里。
+  var hasMovieVersion: Bool { (current_priority ?? 0) > 0 && (best_version ?? 0) > 0 }
+}
+
 // MARK: - 下载任务
 
 /// 下载器里的一个任务，只解码用来对订阅的字段。
@@ -249,8 +254,7 @@ nonisolated enum SubscriptionStatus: Equatable, Sendable {
 
     let isMovie = subscribe.type != "电视剧"
     let progress = SubscriptionEpisodeProgress(subscribe)
-    let hasVersion = isMovie
-      ? (subscribe.current_priority ?? 0) > 0 && (subscribe.best_version ?? 0) > 0 : progress.isComplete
+    let hasVersion = isMovie ? subscribe.hasMovieVersion : progress.isComplete
     // 刚建好、还没轮到第一次搜索。
     let isUntouched = subscribe.state == "N" && search == nil
 

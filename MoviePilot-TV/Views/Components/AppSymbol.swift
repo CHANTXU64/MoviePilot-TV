@@ -58,6 +58,8 @@ nonisolated enum AppSymbol {
   static let aiReorganize = "wand.and.stars"
   /// 应用内播放影片；订阅的“恢复”用 `resume`，两者不混用。
   static let play = "play.fill"
+  /// 遥控器上的播放/暂停键。
+  static let playPauseButton = "playpause.fill"
   static let openInLibrary = "arrow.up.right.square"
   static let link = "link"
   static let filter = "line.3.horizontal.decrease.circle"
@@ -125,6 +127,8 @@ nonisolated enum AppSymbol {
   static let subscriptionQueued = time
   /// 知道哪天更新或上映。
   static let subscriptionUpcoming = "calendar"
+  /// 日历卡片上「已下载」的对勾。
+  static let subscriptionObtained = save
   /// 还在等资源：订阅生效中，和「订阅中」同一个意思。
   static let subscriptionWaiting = subscriptionActive
   /// 正在加载（如详情页按季订阅按钮在等季信息）。

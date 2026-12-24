@@ -4229,29 +4229,35 @@ class APIService: ObservableObject {
   /// 订阅活动的起始版本。
   nonisolated static let subscriptionActivityMinimumVersion = "v3.1.5"
 
-  /// 一段日期内各订阅的更新日期，包含 `start`、不包含 `end`，最多 93 天。
+  /// 一段日期内各订阅的更新日期，包含 `start`、不包含 `end`。接口一次最多给 93 天，更长的分段读。
   /// - 对应前端: `MoviePilot-Frontend/src/views/subscribe/FullCalendarView.vue`
-  /// - 应用场景: 订阅卡片写「今天更新」，以及判断播出过的集有没有下到。
+  /// - 应用场景: 订阅日历、订阅卡片上的「今天更新」，以及判断播出过的集有没有下到。
   /// - 备注: 后端第一次要逐部查元数据，很慢，等待时间和 Web 一样放到 120 秒。
   func fetchSubscriptionCalendar(start: String, end: String, cacheKey: String) async throws -> [SubscriptionCalendarEvent] {
     try await sessionCachedValue(
       sessionScope.subscriptionCalendarCache, key: "\(start)|\(end)|\(cacheKey)"
     ) { [weak self] in
       var events: [SubscriptionCalendarEvent] = []
-      var received = 0
-      var page = 1
-      while true {
-        guard let self else { throw CancellationError() }
-        let endpoint = try self.buildEndpoint(
-          path: "/subscribe/calendar",
-          params: ["start": start, "end": end, "page": String(page), "count": "200"])
-        let data = try await self.bearerRequest(endpoint: endpoint, timeoutInterval: 120)
-        let result = try await self.decodeOrUnwrap(SubscriptionCalendarPage.self, from: data)
-        events += result.items
-        received += result.receivedCount
-        guard result.receivedCount > 0, received < result.total else { return events }
-        page += 1
+      var windowStart = start
+      while windowStart < end {
+        let windowEnd = min(end, SubscriptionCalendarClock.key(byAdding: 93, to: windowStart) ?? end)
+        var received = 0
+        var page = 1
+        while true {
+          guard let self else { throw CancellationError() }
+          let endpoint = try self.buildEndpoint(
+            path: "/subscribe/calendar",
+            params: ["start": windowStart, "end": windowEnd, "page": String(page), "count": "200"])
+          let data = try await self.bearerRequest(endpoint: endpoint, timeoutInterval: 120)
+          let result = try await self.decodeOrUnwrap(SubscriptionCalendarPage.self, from: data)
+          events += result.items
+          received += result.receivedCount
+          guard result.receivedCount > 0, received < result.total else { break }
+          page += 1
+        }
+        windowStart = windowEnd
       }
+      return events
     }
   }
 

@@ -22,11 +22,11 @@
 
 ## 订阅状态与更新日期
 
-订阅页的卡片状态、摘要和状态面板由以下数据得出，都只读。上游改变含义时，TV 会把正常的订阅误报成「没有合适资源」，或者反过来漏报。
+订阅页的卡片状态、摘要、日历和状态面板由以下数据得出，都只读。上游改变含义时，TV 会把正常的订阅误报成「没有合适资源」，或者反过来漏报。
 
 - 已下载的集：`note` 和 `episode_priority` 只记订阅自己下载的集；订阅之前就在媒体库里的、手动下载的只体现在 `lack_episode`。两边对不上时 TV 不按集号下结论，状态面板改读 `GET /subscribe/files/{id}` 的 `episodes.{集号}.download|library`。
 - 最近一次搜索：`execution_status`（v3.0.0 起）结束后以 `state` 为准，进行中以 `phase` 为准，与 Web `subscriptionExecution.ts` 相同；`submitted_count` 从 v3.2.4 起才有，缺失不等于 0。上游新增阶段名时，TV 按「搜索中」显示。
-- 更新日期：`GET /subscribe/calendar`（v3.2.1 起，低版本不请求）。TV 依赖 `items[].date`、`items[].episodes[].episode_number`、`items[].subscribe.id` 和 `total`，按最多 93 天、每页 200 条读取；起始集之前的集由 TV 用订阅记录的 `start_episode` 去掉。电影日期 v3.3.6 起是数字发行日，更低版本是院线首映日。
+- 更新日期：`GET /subscribe/calendar`（v3.2.1 起，低版本不请求）。日历和卡片共用这份数据，低版本不显示日历。TV 依赖 `items[].date`、`items[].episodes[].episode_number`、`items[].subscribe.id` 和 `total`，集名 `items[].episodes[].name` 可以没有；读今天前 30 天到后 90 天，接口一次最多给 93 天，所以分两段、每页 200 条读取；起始集之前的集由 TV 用订阅记录的 `start_episode` 去掉。电影日期 v3.3.6 起是数字发行日，更低版本是院线首映日。
 - 最近活动：`GET /subscribe/{id}/activity`（v3.1.5 起，低版本不请求）。TV 依赖 `kind`、`status`、`started_at`、`counts`（`related`、`qualified`、`submitted`、`requested_sites`、`sites`）和 `details` 的 `reason`、`retry_at`、`changes`。都不合适时的具体原因从 v3.3.0 起写在 `reason` 里，TV 按「过滤条件：A（8）；B（4）」拆行，格式变了就原样显示。
 - 下载进度：`GET /download/` 不传 `name`，后端返回全部下载器的任务；TV 按 `media` 的来源编号（旧版 `tmdbid`）和季对到订阅，没有编号时按片名。
 
