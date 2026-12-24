@@ -90,6 +90,27 @@ nonisolated enum SubscriptionCalendarClock {
     return (year == today.prefix(4) ? "" : "\(year)年") + monthDayText(date)
   }
 
+  /// 过去某天离现在多久：「今天」「3 天前」「上周」「2 个月前」「1 年前」。
+  static func agoText(_ key: String, today: String) -> String {
+    guard let days = days(from: key, to: today), days >= 0, let date = date(fromKey: key),
+      let now = self.date(fromKey: today)
+    else { return key }
+    if days <= 2 { return nearText(-days) ?? key }
+    if days < 7 { return "\(days) 天前" }
+    let then = calendar.dateComponents([.year, .month], from: date)
+    let current = calendar.dateComponents([.year, .month], from: now)
+    let months = ((current.year ?? 0) - (then.year ?? 0)) * 12 + (current.month ?? 0) - (then.month ?? 0)
+    if days < 30 || months == 0 {
+      // 按周一开始的自然周数，满七天至少是上周。
+      let weeks = (days + daysAfterMonday(date) - daysAfterMonday(now)) / 7
+      return weeks == 1 ? "上周" : "\(weeks) 周前"
+    }
+    if months < 12 { return months == 1 ? "上个月" : "\(months) 个月前" }
+    return "\(months / 12) 年前"
+  }
+
+  private static func daysAfterMonday(_ date: Date) -> Int { (calendar.component(.weekday, from: date) + 5) % 7 }
+
   static func timeText(_ date: Date) -> String {
     let parts = calendar.dateComponents([.hour, .minute], from: date)
     return String(format: "%02d:%02d", parts.hour ?? 0, parts.minute ?? 0)

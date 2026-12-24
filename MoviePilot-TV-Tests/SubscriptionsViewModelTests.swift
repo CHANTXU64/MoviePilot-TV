@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 
 @testable import MoviePilot_TV
@@ -216,13 +217,210 @@ final class SubscriptionsViewModelTests: XCTestCase {
     await panel.load(try subscribe(Self.show.replacingOccurrences(of: "[1,2,3,4]", with: "[2]")))
     XCTAssertEqual(panel.obtainedEpisodes, [1])
   }
+
+  // MARK: - 历史
+
+  /// 编号越大越新，都是 12 月 23 日完成的。
+  nonisolated private static func record(_ id: Int, type: String = "电影") -> String {
+    #"""
+    {"id":\#(id),"name":"片\#(id)","type":"\#(type)","year":"2025","media_source":"tmdb","media_id":"\#(id)",
+     "date":"2026-12-23 10:00:00","username":"me","total_episode":0,"unknown_setting":{"keep":[1,2.5,null]}}
+    """#
+  }
+
+  /// 按服务器上现有的编号分页，和后端一样每次按页码切。
+  private func serveMovieHistory(_ ids: [Int]) {
+    stub.handler = { path, query in
+      guard path == "/subscribe/history/电影", let page = Int(query["page"] ?? ""), let count = Int(query["count"] ?? "")
+      else { return nil }
+      let records = ids.dropFirst((page - 1) * count).prefix(count).map { Self.record($0) }
+      return #"{"success":true,"data":[\#(records.joined(separator: ","))]}"#
+    }
+  }
+
+  private func makeHistory(_ service: APIService) -> SubscriptionHistoryViewModel {
+    let now = now
+    return SubscriptionHistoryViewModel(apiService: service, now: { now })
+  }
+
+  private func ids(_ history: SubscriptionHistoryViewModel) -> [Int] { history.cards.compactMap { $0.history?.id } }
+
+  /// 往下翻一页：聚焦最后一张。
+  private func loadNextPage(_ history: SubscriptionHistoryViewModel) async throws {
+    let requests = stub.queries("/subscribe/history/电影").count
+    history.loadMore(history.cards.last?.id)
+    try await waitUntil { self.stub.queries("/subscribe/history/电影").count > requests && !history.isLoadingMore }
+  }
+
+  private func waitUntil(_ condition: @MainActor () -> Bool) async throws {
+    for _ in 0..<500 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertTrue(condition())
+  }
+
+  func testHistoryShowsDownloadsUntilTheyFinish() async throws {
+    stub.respond("/subscribe/history/电视剧", #"""
+      {"success":true,"data":[
+        {"id":1,"name":"某剧","type":"电视剧","season":2,"media_source":"tmdb","media_id":"100","total_episode":0,
+         "date":"2026-12-24 08:00:00"},
+        {"name":"缺编号","type":"电视剧"},
+        {"id":2,"name":"旧剧","type":"电视剧","season":1,"media_source":"tmdb","media_id":"101","date":null}
+      ]}
+      """#)
+    let history = makeHistory(makeService())
+    XCTAssertTrue(history.isLoading, "还没开始读时不能显示成空的")
+    await history.load()
+    XCTAssertFalse(history.isLoading)
+    XCTAssertEqual(history.cards.map(\.id), ["history-1", "history-2"], "一条坏数据不拖垮整页，编号和订阅的分开")
+    XCTAssertEqual(history.cards.map(\.subtitle), ["第 2 季 · 今天", "第 1 季"])
+    XCTAssertEqual(history.cards.map { $0.status.text(isMovie: false) }, [nil, nil], "没读到下载列表前不说已完成")
+
+    let tasks = try JSONDecoder().decode([SubscriptionDownloadTask].self, from: Data(
+      #"[{"media":{"type":"电视剧","tmdbid":100,"season":"S02"},"progress":45.2,"left_time":"2时10分5秒"}]"#.utf8))
+    history.updateDownloads(tasks)
+    XCTAssertEqual(history.cards.map { $0.status.text(isMovie: false) }, ["下载中 45%", "已完成"])
+    XCTAssertEqual(
+      SubscriptionStatusExplanation(history.cards[0], latestSearch: nil).detail, "还剩 2 小时 10 分。下载完成后会自动整理入库。")
+    history.updateDownloads([])
+    XCTAssertEqual(history.cards.map { $0.status.text(isMovie: false) }, ["已完成", "已完成"])
+  }
+
+  func testHistoryFollowsTheAccountsTypes() async {
+    let service = makeService(permissions: ["subscribe": true])
+    XCTAssertEqual(makeHistory(service).types, [.tv, .movie])
+    let none = makeHistory(makeService(permissions: ["subscribe": false]))
+    XCTAssertTrue(none.types.isEmpty)
+    await none.load()
+    XCTAssertTrue(stub.queries("/subscribe/history/电视剧").isEmpty, "没有权限时不请求")
+  }
+
+  func testHistoryPagesStayCompleteAfterDeleting() async throws {
+    let all = Array((1...70).reversed())
+    serveMovieHistory(all)
+    stub.respond("/subscribe/history/70", #"{"success":true,"data":{"status":"deleted"}}"#)
+    stub.respond("/subscribe/history/69", #"{"success":true}"#)
+    let history = makeHistory(makeService())
+    history.select(.movie)
+    await history.load()
+    XCTAssertEqual(ids(history), Array(all.prefix(30)))
+    XCTAssertEqual(history.cards[0].subtitle, "2025 · 昨天")
+
+    // 删掉两条，后面的整体前移，接着翻不能漏。
+    history.cardFocused("history-70")
+    for id in [70, 69] {
+      serveMovieHistory(all.filter { $0 < id })
+      let record = try XCTUnwrap(history.card(id: "history-\(id)")?.history)
+      let result = try await history.delete(record)
+      XCTAssertTrue(result.success)
+      XCTAssertEqual(history.focusTarget, "history-\(id - 1)", "焦点落到补上来的那张")
+      history.cardFocused("history-\(id - 1)")
+      XCTAssertNil(history.focusTarget)
+    }
+    XCTAssertEqual(stub.requests("/subscribe/history/70").map(\.method), ["DELETE"])
+
+    // 第一页末尾补进来的旧记录不能当成新完成的插到前面。
+    await history.load()
+    XCTAssertEqual(ids(history), Array(all[2..<30]))
+
+    try await loadNextPage(history)
+    XCTAssertEqual(ids(history), Array(all[2..<32]))
+    try await loadNextPage(history)
+    try await loadNextPage(history)
+    XCTAssertEqual(ids(history), Array(all[2...]))
+    let requests = stub.queries("/subscribe/history/电影").count
+    history.loadMore(history.cards.last?.id)
+    try await Task.sleep(for: .milliseconds(50))
+    XCTAssertEqual(stub.queries("/subscribe/history/电影").count, requests, "到底后不再请求")
+  }
+
+  func testHistoryPicksUpNewlyFinishedWithoutLosingItsPlace() async throws {
+    serveMovieHistory(Array((1...40).reversed()))
+    let history = makeHistory(makeService())
+    history.select(.movie)
+    await history.load()
+    let identity = history.listIdentity
+    serveMovieHistory(Array((1...42).reversed()))
+    await history.load()
+    XCTAssertEqual(ids(history), Array((11...42).reversed()))
+    XCTAssertEqual(history.listIdentity, identity)
+    try await loadNextPage(history)
+    XCTAssertEqual(ids(history), Array((1...42).reversed()))
+
+    // 新的超过一页，和已读的接不上，重新读。
+    serveMovieHistory(Array((1...100).reversed()))
+    await history.load()
+    try await waitUntil { !history.isLoading }
+    XCTAssertEqual(ids(history), Array((71...100).reversed()))
+    XCTAssertNotEqual(history.listIdentity, identity)
+  }
+
+  func testHistoryDeletionFailureKeepsTheRecord() async throws {
+    serveMovieHistory([1])
+    let history = makeHistory(makeService())
+    history.select(.movie)
+    await history.load()
+    let record = try XCTUnwrap(history.cards.first?.history)
+    stub.respond("/subscribe/history/1", #"{"success":false,"message":"无权删除该订阅历史"}"#)
+    let result = try await history.delete(record)
+    XCTAssertFalse(result.success)
+    XCTAssertEqual(result.message, "无权删除该订阅历史")
+    XCTAssertEqual(ids(history), [1])
+
+    // 不知道删没删掉时重新读。
+    stub.respond("/subscribe/history/1", nil)
+    serveMovieHistory([])
+    do {
+      _ = try await history.delete(record)
+      XCTFail("没有回执应报错")
+    } catch {}
+    try await waitUntil { !history.isLoading }
+    XCTAssertTrue(history.cards.isEmpty)
+  }
+
+  /// 和 Web 一样把整条记录原样交回去，TV 不认识的设置也在。
+  func testResubscribeSendsTheWholeRecord() async throws {
+    serveMovieHistory([7])
+    stub.respond("/subscribe", #"{"success":true,"data":{"id":12}}"#)
+    let service = makeService()
+    let history = makeHistory(service)
+    history.select(.movie)
+    await history.load()
+    var notices = 0
+    let observer = NotificationCenter.default.publisher(for: .subscriptionSaveDidComplete, object: service).sink { _ in notices += 1 }
+    defer { observer.cancel() }
+    let succeeded = try await history.resubscribe(try XCTUnwrap(history.cards.first?.history))
+    XCTAssertTrue(succeeded)
+    XCTAssertEqual(notices, 1)
+    let request = try XCTUnwrap(stub.requests("/subscribe").first { $0.method == "POST" })
+    XCTAssertEqual(
+      try JSONDecoder().decode(JSONValue.self, from: request.body),
+      try JSONDecoder().decode(JSONValue.self, from: Data(Self.record(7).utf8)))
+    XCTAssertEqual(ids(history), [7], "记录还在")
+  }
+
+  func testHistoryPanelReadsActivityByHistoryID() async throws {
+    stub.respond("/subscribe/1/activity", Self.activity(1...3, next: "older"))
+    let now = now
+    let panel = SubscriptionStatusSheetViewModel(
+      apiService: makeService(), subscriber: nil, isHistory: true, now: { now })
+    let subscribe = try subscribe()
+    await panel.load(subscribe)
+    await panel.loadMore(subscribe)
+    XCTAssertEqual(stub.queries("/subscribe/1/activity").map { $0["history"] }, ["true", "true"])
+    XCTAssertTrue(stub.queries("/subscribe/files/1").isEmpty)
+  }
 }
 
 private final class SubscriptionPageStub: @unchecked Sendable {
   typealias Handler = @Sendable (String, [String: String]) -> String?
+  struct Request {
+    let method: String
+    let path: String
+    let query: [String: String]
+    let body: Data
+  }
 
   private let lock = NSLock()
-  private var recorded: [(path: String, query: [String: String])] = []
+  private var recorded: [Request] = []
   private var fixed: [String: String] = [:]
   private var custom: Handler?
 
@@ -234,16 +432,17 @@ private final class SubscriptionPageStub: @unchecked Sendable {
 
   func respond(_ path: String, _ body: String?) { lock.withLock { fixed[path] = body } }
   func queries(_ path: String) -> [[String: String]] {
-    lock.withLock { recorded.filter { $0.path == path }.map(\.query) }
+    requests(path).map(\.query)
   }
+  func requests(_ path: String) -> [Request] { lock.withLock { recorded.filter { $0.path == path } } }
   func reset() { lock.withLock { (recorded, fixed, custom) = ([], [:], nil) } }
 
-  func body(_ path: String, _ query: [String: String]) -> String? {
+  func respond(to request: Request) -> String? {
     let handler = lock.withLock {
-      recorded.append((path, query))
+      recorded.append(request)
       return custom
     }
-    return handler?(path, query) ?? lock.withLock { fixed[path] }
+    return handler?(request.path, request.query) ?? lock.withLock { fixed[request.path] }
   }
 }
 
@@ -260,7 +459,8 @@ private final class SubscriptionPageURLProtocol: URLProtocol {
     let path = url.path.replacingOccurrences(of: "/api/v1", with: "")
     let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
     let query = Dictionary(items.map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { first, _ in first })
-    let body = Self.stub.body(path, query)
+    let body = Self.stub.respond(to: .init(
+      method: request.httpMethod ?? "GET", path: path, query: query, body: Self.bodyData(request)))
     let response = HTTPURLResponse(
       url: url, statusCode: body == nil ? 502 : 200, httpVersion: nil,
       headerFields: ["Content-Type": "application/json"])!
@@ -270,4 +470,14 @@ private final class SubscriptionPageURLProtocol: URLProtocol {
   }
 
   override func stopLoading() {}
+
+  private static func bodyData(_ request: URLRequest) -> Data {
+    guard let stream = request.httpBodyStream else { return request.httpBody ?? Data() }
+    stream.open()
+    defer { stream.close() }
+    var data = Data()
+    var buffer = [UInt8](repeating: 0, count: 4096)
+    while case let count = stream.read(&buffer, maxLength: buffer.count), count > 0 { data.append(contentsOf: buffer[..<count]) }
+    return data
+  }
 }

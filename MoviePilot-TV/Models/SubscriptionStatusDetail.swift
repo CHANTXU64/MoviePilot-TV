@@ -24,6 +24,7 @@ nonisolated struct SubscriptionStatusExplanation: Equatable, Sendable {
     case .upcoming(_, let episodes) where !episodes.isEmpty:
       (status.text(isMovie: false) ?? "") + SubscriptionEpisodeText.list(episodes)
     case .checking: "正在读取更新日期"
+    case .completed: "订阅已完成"
     default: status.text(isMovie: card.isMovie) ?? ""
     }
     detail = switch status {
@@ -47,6 +48,8 @@ nonisolated struct SubscriptionStatusExplanation: Equatable, Sendable {
         ? "已经下载了一个版本，正在等更好的版本。" : "要的集都已下载，有新的集会自动下载。"
     case .waiting: (Self.unsuitable(latestSearch) ?? "") + "有合适的资源后会自动下载。"
     case .checking: "第一次要逐部查询，可能要等一两分钟。"
+    case .completed(knowsDownloads: true): "没有正在下载的任务了，整理入库后就可以看。"
+    case .completed: "资源已经交给下载器，现在看不到下载进度。"
     }
   }
 

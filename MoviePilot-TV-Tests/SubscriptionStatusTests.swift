@@ -56,6 +56,16 @@ final class SubscriptionStatusTests: XCTestCase {
     XCTAssertEqual(SubscriptionCalendarClock.dayTitle("2026-12-29", today: today).relative, "5 天后")
     XCTAssertEqual(SubscriptionCalendarClock.dayTitle("2026-12-17", today: today).relative, "7 天前")
     XCTAssertEqual(SubscriptionCalendarClock.dayTitle("2026-12-29", today: today).date, "12月29日 周二")
+    // 12 月 24 日是周四：12 月 14 日到 20 日是上周。
+    let past = [
+      "2026-12-24", "2026-12-23", "2026-12-22", "2026-12-21", "2026-12-18", "2026-12-17", "2026-12-14", "2026-12-13",
+      "2026-12-01", "2026-11-23", "2026-10-31", "2026-01-01", "2025-12-25", "2025-12-24", "2024-11-30",
+    ].map { SubscriptionCalendarClock.agoText($0, today: today) }
+    XCTAssertEqual(past, [
+      "今天", "昨天", "前天", "3 天前", "6 天前", "上周", "上周", "2 周前",
+      "3 周前", "上个月", "2 个月前", "11 个月前", "1 年前", "1 年前", "2 年前",
+    ])
+    XCTAssertEqual(SubscriptionCalendarClock.agoText("2026-12-01", today: "2026-12-31"), "4 周前", "同一个月里不说几个月前")
   }
 
   // MARK: - 状态
@@ -344,6 +354,10 @@ final class SubscriptionStatusTests: XCTestCase {
       [.detail, .search, .edit, .toggle])
     XCTAssertEqual(
       SubscriptionStatusSheet.actions(for: .paused, canViewDetails: false, canSubscribe: true), [.search, .edit, .toggle])
+    XCTAssertEqual(
+      SubscriptionStatusSheet.actions(
+        for: .completed(knowsDownloads: true), isHistory: true, canViewDetails: true, canSubscribe: true),
+      [.detail, .resubscribe, .deleteRecord])
   }
 
   func testEpisodeGridStates() throws {

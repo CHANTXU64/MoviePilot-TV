@@ -1304,6 +1304,7 @@ enum TVAPIContractCatalog {
         TVAPIOperationBuilder.get(
           "/subscribe/{subscription_id}/activity",
           query: [
+            TVAPIParam.query("history", type: .boolean),
             TVAPIParam.query("kind"),
             TVAPIParam.query("before"),
             TVAPIParam.query("limit", alwaysSent: true, type: .integer),
@@ -1334,6 +1335,23 @@ enum TVAPIContractCatalog {
         "/subscribe/files/{subscribe_id}",
         pathParams: [TVAPIParam.path("subscribe_id", type: .integer)],
         coverage: [.urlProtocol, .unitDecoding]
+      ),
+      TVAPIOperationBuilder.get(
+        "/subscribe/history/{mtype}",
+        query: [
+          TVAPIParam.query("page", alwaysSent: true, type: .integer),
+          TVAPIParam.query("count", alwaysSent: true, type: .integer),
+        ],
+        pathParams: [TVAPIParam.path("mtype")],
+        requiredResponse: TVAPIFields.subscribeRequired,
+        dependedResponse: [TVAPIFields.field("date", .string)],
+        coverage: [.urlProtocol, .unitDecoding]
+      ),
+      TVAPIOperationBuilder.mutation(
+        "DELETE",
+        "/subscribe/history/{history_id}",
+        pathParams: [TVAPIParam.path("history_id", type: .integer)],
+        coverage: [.urlProtocol]
       ),
       TVAPIOperationBuilder.get(
         "/subscribe/",

@@ -127,7 +127,7 @@ nonisolated enum AppSymbol {
   static let subscriptionQueued = time
   /// 知道哪天更新或上映。
   static let subscriptionUpcoming = "calendar"
-  /// 日历卡片上「已下载」的对勾。
+  /// 日历卡片上「已下载」、历史卡片上「已完成」的对勾。
   static let subscriptionObtained = save
   /// 还在等资源：订阅生效中，和「订阅中」同一个意思。
   static let subscriptionWaiting = subscriptionActive

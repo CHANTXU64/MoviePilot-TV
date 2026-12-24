@@ -24,7 +24,7 @@ class SubscriptionsViewModel: ObservableObject {
   @Published private var allCards: [SubscriptionCardItem] = []
   @Published private(set) var calendar = SubscriptionCalendarContent.loading
   /// 空表示没有权限读或还没读到，不能当成「没有任务」。
-  private var downloads: [SubscriptionDownloadTask]?
+  @Published private(set) var downloads: [SubscriptionDownloadTask]?
   private var airings: SubscriptionAirings
   private var trialHolds: Set<EpisodeTrialHold> = []
   /// 订阅加载失败标记（成功空视为有效结果；失败保留旧数组并置位）

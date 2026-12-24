@@ -2,6 +2,7 @@ import Combine
 import Foundation
 
 /// 订阅状态面板右栏：每集的播出日期和下载情况、最近活动。面板打开时才读，读不到都不影响左栏。
+/// 历史里的只读活动：接口不再给它的集数。
 @MainActor
 final class SubscriptionStatusSheetViewModel: ObservableObject {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
@@ -28,6 +29,7 @@ final class SubscriptionStatusSheetViewModel: ObservableObject {
 
   private let apiService: APIService
   private let subscriber: String?
+  private let isHistory: Bool
   private let now: () -> Date
   private var events: [SubscriptionActivityEvent] = []
   private var cursor: String?
@@ -35,9 +37,12 @@ final class SubscriptionStatusSheetViewModel: ObservableObject {
 
   private static let pageSize = 100
 
-  init(apiService: APIService, subscriber: String?, now: @escaping () -> Date = Date.init) {
+  init(
+    apiService: APIService, subscriber: String?, isHistory: Bool = false, now: @escaping () -> Date = Date.init
+  ) {
     self.apiService = apiService
     self.subscriber = subscriber
+    self.isHistory = isHistory
     self.now = now
     activityState = BackendVersionGate.isAvailableForReading(
       since: APIService.subscriptionActivityMinimumVersion, version: apiService.backendVersion)
@@ -46,6 +51,7 @@ final class SubscriptionStatusSheetViewModel: ObservableObject {
 
   /// 打开面板和订阅有变化时调用。
   func load(_ subscribe: Subscribe) async {
+    guard !isHistory else { return await loadActivity(subscribe) }
     async let episodes: Void = loadEpisodes(subscribe)
     await loadActivity(subscribe)
     await episodes
@@ -54,9 +60,9 @@ final class SubscriptionStatusSheetViewModel: ObservableObject {
   private func loadActivity(_ subscribe: Subscribe) async {
     guard activityState != .unsupported, let id = subscribe.id else { return }
     let session = apiService.sessionSnapshot()
-    async let search = try? apiService.fetchSubscriptionActivity(id: id, kind: "search", limit: 1)
+    async let search = isHistory ? nil : try? apiService.fetchSubscriptionActivity(id: id, kind: "search", limit: 1)
     do {
-      let page = try await apiService.fetchSubscriptionActivity(id: id, limit: Self.pageSize)
+      let page = try await apiService.fetchSubscriptionActivity(id: id, isHistory: isHistory, limit: Self.pageSize)
       let recentSearch = await search?.items.first
       guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
       latestSearch = recentSearch ?? page.items.first { $0.kind == "search" }
@@ -94,7 +100,8 @@ final class SubscriptionStatusSheetViewModel: ObservableObject {
     defer { isLoadingMore = false }
     let session = apiService.sessionSnapshot()
     do {
-      let page = try await apiService.fetchSubscriptionActivity(id: id, before: before, limit: Self.pageSize)
+      let page = try await apiService.fetchSubscriptionActivity(
+        id: id, isHistory: isHistory, before: before, limit: Self.pageSize)
       // 等待期间首页可能已经重读过，游标换了就不接。
       guard !Task.isCancelled, apiService.isSessionUnchanged(from: session), cursor == before else { return }
       let known = Set(events.map(\.id))

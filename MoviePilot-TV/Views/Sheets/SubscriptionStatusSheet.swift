@@ -1,23 +1,27 @@
 import SwiftUI
 
 /// 订阅状态面板：左栏说这部现在怎么样、能做什么，右栏是依据（每集情况和最近活动）。
-/// 版式和单集面板一致。开着时跟着订阅列表的刷新变化。
+/// 版式和单集面板一致。开着时跟着订阅列表的刷新变化。历史里的订阅也用它，左栏换成重新订阅和删除记录。
 struct SubscriptionStatusSheet: View {
   enum Action: Hashable {
-    case search, detail, edit, toggle
+    case search, detail, edit, toggle, resubscribe, deleteRecord
   }
 
   @ObservedObject var viewModel: SubscriptionsViewModel
+  @ObservedObject var history: SubscriptionHistoryViewModel
   /// 打开时的卡片；之后以列表里最新的为准。
   let card: SubscriptionCardItem
   let onDetail: () -> Void
   let onEdit: () -> Void
+  let onDeleteRecord: () -> Void
 
+  @Environment(\.dismiss) private var dismiss
   @StateObject private var model: SubscriptionStatusSheetViewModel
   /// 打开时定下的按钮顺序：状态变化时按钮不换位置，焦点不会跳走。
   @State private var actions: [Action]
   @State private var runningAction: Action?
   @State private var failure: String?
+  @State private var deletingCard: SubscriptionCardItem?
   @FocusState private var focusedAction: Action?
 
   static let sidebarWidth: CGFloat = 380
@@ -25,30 +29,46 @@ struct SubscriptionStatusSheet: View {
   private let subscriber: String?
 
   init(
-    apiService: APIService, viewModel: SubscriptionsViewModel, card: SubscriptionCardItem,
-    onDetail: @escaping () -> Void, onEdit: @escaping () -> Void
+    apiService: APIService, viewModel: SubscriptionsViewModel, history: SubscriptionHistoryViewModel,
+    card: SubscriptionCardItem,
+    onDetail: @escaping () -> Void, onEdit: @escaping () -> Void, onDeleteRecord: @escaping () -> Void
   ) {
     self.viewModel = viewModel
+    self.history = history
     self.card = card
     self.onDetail = onDetail
     self.onEdit = onEdit
+    self.onDeleteRecord = onDeleteRecord
     let username = trimmedNonEmpty([card.subscribe.username])
     let subscriber = username == apiService.currentUserName ? nil : username
     self.subscriber = subscriber
     _model = StateObject(
-      wrappedValue: SubscriptionStatusSheetViewModel(apiService: apiService, subscriber: subscriber))
+      wrappedValue: SubscriptionStatusSheetViewModel(
+        apiService: apiService, subscriber: subscriber, isHistory: card.history != nil))
     let policy = apiService.accessPolicy
     _actions = State(initialValue: Self.actions(
-      for: card.status, canViewDetails: policy.canViewDetails, canSubscribe: policy.canSubscribe))
+      for: card.status, isHistory: card.history != nil,
+      canViewDetails: policy.canViewDetails, canSubscribe: policy.canSubscribe))
   }
 
   /// 有问题时先给「搜索订阅」，没问题时先给「详情」。
-  static func actions(for status: SubscriptionStatus, canViewDetails: Bool, canSubscribe: Bool) -> [Action] {
-    let order: [Action] = status.needsAttention ? [.search, .detail, .edit, .toggle] : [.detail, .search, .edit, .toggle]
+  static func actions(
+    for status: SubscriptionStatus, isHistory: Bool = false, canViewDetails: Bool, canSubscribe: Bool
+  ) -> [Action] {
+    let order: [Action] = if isHistory {
+      [.detail, .resubscribe, .deleteRecord]
+    } else if status.needsAttention {
+      [.search, .detail, .edit, .toggle]
+    } else {
+      [.detail, .search, .edit, .toggle]
+    }
     return order.filter { $0 == .detail ? canViewDetails : canSubscribe }
   }
 
-  private var current: SubscriptionCardItem? { viewModel.card(id: card.id) }
+  /// 空表示已经不在订阅里。历史记录不会自己消失，列表重读时用打开时的。
+  private var current: SubscriptionCardItem? {
+    card.history == nil ? viewModel.card(id: card.id) : history.card(id: card.id) ?? card
+  }
   private var shown: SubscriptionCardItem { current ?? card }
   private var subscribe: Subscribe { shown.subscribe }
 
@@ -67,6 +87,7 @@ struct SubscriptionStatusSheet: View {
       width: ReadingSheetLayout.sheetWidth, height: ReadingSheetLayout.sheetHeight, alignment: .topLeading)
     .defaultFocus($focusedAction, actions.first)
     .task(id: refreshKey) { await model.load(subscribe) }
+    .subscriptionHistoryDeletionAlert($deletingCard) { _ in onDeleteRecord() }
   }
 
   /// 订阅或最近一次搜索有变化时重读右栏。
@@ -136,14 +157,14 @@ struct SubscriptionStatusSheet: View {
     return parts.compactMap { $0 }.joined(separator: " · ")
   }
 
-  /// 「妈妈订阅于 12月21日」；自己订的写「我」。
+  /// 「妈妈订阅于 12月21日」；自己订的写「我」。历史里只有完成时间：「妈妈的订阅 · 12月21日完成」。
   private var ownerText: String? {
-    guard let date = trimmedNonEmpty([subscribe.date]), date.count >= 10 else {
-      return subscriber.map { "\($0)的订阅" }
-    }
-    let owner = subscriber ?? (trimmedNonEmpty([subscribe.username]) == nil ? "" : "我")
+    let owned = subscriber.map { "\($0)的订阅" }
+    guard let date = trimmedNonEmpty([subscribe.date]), date.count >= 10 else { return owned }
     let day = SubscriptionCalendarClock.pastDayText(
       String(date.prefix(10)), today: SubscriptionCalendarClock.key(for: Date()))
+    if card.history != nil { return [owned, "\(day)完成"].compactMap { $0 }.joined(separator: " · ") }
+    let owner = subscriber ?? (trimmedNonEmpty([subscribe.username]) == nil ? "" : "我")
     return "\(owner)订阅于 \(day)"
   }
 
@@ -164,6 +185,12 @@ struct SubscriptionStatusSheet: View {
     case .toggle:
       title = isPaused ? "启用订阅" : "暂停订阅"
       symbol = isPaused ? AppSymbol.resume : AppSymbol.pause
+    case .resubscribe:
+      title = "重新订阅"
+      symbol = AppSymbol.subscribe
+    case .deleteRecord:
+      title = SubscriptionHistoryDeletion.title
+      symbol = AppSymbol.delete
     }
     return SheetActionButton(
       title: title, systemImage: symbol, loadingTitle: title, isLoading: runningAction == action,
@@ -186,6 +213,15 @@ struct SubscriptionStatusSheet: View {
       submit(action, failureText: subscribe.state == "S" ? "启用订阅失败。" : "暂停订阅失败。") { subscribe in
         try await viewModel.toggleSubscribeStatus(subscribe: subscribe)
       }
+    case .resubscribe:
+      guard let record = card.history else { return }
+      submit(action, failureText: "重新订阅失败，请稍后重试。") { _ in
+        // 成功后收起面板，「订阅成功」的提示才看得到。
+        if try await history.resubscribe(record) { dismiss() }
+        return (true, nil)
+      }
+    case .deleteRecord:
+      deletingCard = card
     }
   }
 
@@ -262,11 +298,7 @@ struct SubscriptionStatusSheet: View {
     switch model.activityState {
     case .unsupported:
       // 旧版 MoviePilot 没有活动记录，电影这一栏就只剩简介可看。
-      if let description = trimmedNonEmpty([subscribe.description]) {
-        section("简介") {
-          Text(description).font(.body)
-        }
-      }
+      overview
     case .loading:
       section("最近活动") { ProgressView() }
     case .failed(let message):
@@ -276,7 +308,9 @@ struct SubscriptionStatusSheet: View {
           .foregroundStyle(.secondary)
       }
     case .loaded:
-      if model.days.isEmpty, !model.hasMore {
+      if model.days.isEmpty, !model.hasMore, card.history != nil, trimmedNonEmpty([subscribe.description]) != nil {
+        overview
+      } else if model.days.isEmpty, !model.hasMore {
         section("最近活动") {
           Text("还没有活动记录")
             .font(.callout)
@@ -297,6 +331,15 @@ struct SubscriptionStatusSheet: View {
             // 读完一页页脚还在屏幕上就接着读。
             .task(id: model.loadedCount) { await model.loadMore(subscribe) }
         }
+      }
+    }
+  }
+
+  @ViewBuilder
+  private var overview: some View {
+    if let description = trimmedNonEmpty([subscribe.description]) {
+      section("简介") {
+        Text(description).font(.body)
       }
     }
   }
