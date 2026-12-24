@@ -1,6 +1,10 @@
 // Shared build settings; project/target differences belong in their owning configuration.
 #include "Base.xcconfig"
 
+// UI 预览分支：Debug App 用独立身份，和日常 App 各用各的偏好、钥匙串和 App Group。
+APP_BUNDLE_IDENTIFIER = org.chantxu.MoviePilot-TV.Preview
+APP_DISPLAY_NAME = MoviePilot 预览
+APP_URL_SCHEME = moviepilot-tv-preview
 DEBUG_INFORMATION_FORMAT = dwarf
 ENABLE_TESTABILITY = YES
 GCC_DYNAMIC_NO_PIC = NO
