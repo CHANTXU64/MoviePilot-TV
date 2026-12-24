@@ -101,20 +101,6 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
   /// 和刚打开、什么都没动过时不一样，可以重置。
   var canReset: Bool { !keyword.isEmpty || options != MediaLibraryBrowseOptions() }
 
-  /// 「共 N 部」。Plex 筛选或搜索后给不出准确数量，不显示。
-  var countText: String? {
-    guard !paginator.isRetired else { return nil }
-    let library = request.library
-    if isFiltering {
-      guard library.reportsFilteredCount, !paginator.isFirstLoading else { return nil }
-      return reader.totalCount.map(library.countText)
-    }
-    if request.collectionID != nil {
-      return !paginator.hasMore && !paginator.hasError ? "\(paginator.items.count) 部" : nil
-    }
-    return library.info.itemCount.map(library.countText)
-  }
-
   // MARK: - 读取
 
   /// 再次回到这一页时保留已加载的内容和位置。
@@ -178,7 +164,6 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
       guard let page = try await reader.reloadPage(containing: id, using: apiService),
         !Task.isCancelled, paginator.listIdentity == list
       else { return }
-      reader.totalCount = page.totalCount
       let fresh = Dictionary(
         page.items.compactMap { MediaServerPlayItem($0, in: request.library.info) }.map { ($0.id, $0) },
         uniquingKeysWith: { first, _ in first })
@@ -286,7 +271,6 @@ private final class PageReader {
 
   var query: MediaServerBrowseQuery
   private let library: MediaLibrary
-  var totalCount: Int?
   /// 每个条目所在的那一页从哪里开始。
   private var pageStarts: [String: Int] = [:]
 
@@ -297,7 +281,6 @@ private final class PageReader {
 
   func restart() {
     query.startIndex = 0
-    totalCount = nil
     pageStarts = [:]
   }
 
@@ -341,7 +324,6 @@ private final class PageReader {
       let page = try await api.browseMediaServer(query)
       // 条件变了以后，旧请求的结果不能推进新列表的位置。
       try Task.checkCancellation()
-      totalCount = page.totalCount
       if let next = page.nextStartIndex, next > start {
         query.startIndex = next
       } else if page.hasMore {

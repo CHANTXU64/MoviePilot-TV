@@ -82,8 +82,6 @@ nonisolated struct MediaLibrary: Identifiable, Hashable, Sendable {
 
   /// 飞牛的浏览接口不支持搜索、排序和筛选。
   var supportsFiltering: Bool { info.serverType != .trimemedia }
-  /// Plex 搜索或筛选后给的总数不是筛选后的数量。
-  var reportsFilteredCount: Bool { info.serverType != .plex }
 
   func countText(_ count: Int) -> String {
     "\(count.formatted()) \(info.kind == .collection ? "个合集" : "部")"
@@ -151,17 +149,15 @@ nonisolated struct MediaServerBrowseItem: Decodable, Equatable, Sendable {
 /// 浏览媒体库的一页。
 nonisolated struct MediaServerBrowsePage: Decodable, Sendable {
   let items: [MediaServerBrowseItem]
-  let totalCount: Int?
   let hasMore: Bool
   /// 下一页从哪里开始；这一页有条目被服务端去掉时，不等于起点加每页条数。
   let nextStartIndex: Int?
 
-  private enum CodingKeys: String, CodingKey { case items, total_count, has_more, next_start_index }
+  private enum CodingKeys: String, CodingKey { case items, has_more, next_start_index }
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     items = try LossyDecodable<MediaServerBrowseItem>.decodeArray(in: container, forKey: .items)
-    totalCount = try container.decodeIfPresent(Int.self, forKey: .total_count)
     hasMore = try container.decodeIfPresent(Bool.self, forKey: .has_more) ?? false
     nextStartIndex = try container.decodeIfPresent(Int.self, forKey: .next_start_index)
   }
@@ -258,18 +254,15 @@ nonisolated struct MediaServerBrowseQuery: Equatable, Sendable {
 nonisolated struct MediaLibraryBrowseRequest: Hashable, Sendable {
   let library: MediaLibrary
   let collectionID: String?
-  let title: String
 
   init(library: MediaLibrary) {
     self.library = library
     collectionID = nil
-    title = library.name
   }
 
   init(library: MediaLibrary, collection: MediaServerPlayItem) {
     self.library = library
     collectionID = collection.item_id?.value
-    title = collection.title
   }
 }
 

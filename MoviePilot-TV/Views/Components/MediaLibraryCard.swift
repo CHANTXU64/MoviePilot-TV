@@ -78,12 +78,12 @@ struct MediaLibraryCard: View {
 
       VStack(alignment: .leading, spacing: 2) {
         Text(library.name)
-          .font(.headline)
-          .foregroundStyle(.white)
+          .font(.body.weight(.semibold))
+          .foregroundStyle(isFocused ? .white : .secondary)
         if !detailText.isEmpty {
           Text(detailText)
-            .font(.caption)
-            .foregroundStyle(.white.opacity(0.8))
+            .font(.caption2)
+            .foregroundStyle(isFocused ? .white.opacity(0.8) : .secondary)
         }
       }
       .lineLimit(1)

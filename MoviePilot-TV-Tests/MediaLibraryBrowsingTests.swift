@@ -416,11 +416,11 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     model.lastFocusedItemID = before[5]
     finished.insert(5)
     updates.send(.unknown)
-    try await waitUntil { model.countText == "99 部" }
+    try await waitUntil { model.paginator.items[5].watchText == "已看" }
     // 连续播放看完的另一部，焦点不在它上面。
     finished.insert(20)
     updates.send(WatchStateChange(tmdbID: 100, itemIDs: ["20"], serverName: "家里"))
-    try await waitUntil { model.countText == "98 部" }
+    try await waitUntil { model.paginator.items[20].watchText == "已看" }
 
     XCTAssertEqual(model.paginator.items.map(\.id), before, "看完的留在原位，别的卡片不挪动")
     XCTAssertEqual(model.paginator.listIdentity, list)
@@ -485,7 +485,6 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     await model.loadInitialData()
     try await waitUntil { !model.paginator.isLoading && !model.paginator.items.isEmpty }
     XCTAssertEqual(model.filters.genres, ["动作"])
-    XCTAssertEqual(model.countText, "100 部", "没有筛选时用库自己的数量")
 
     await model.paginator.loadMore()
     XCTAssertEqual(stub.queries("/browse").map { $0["start_index"] }, ["0", "60", "108"])
@@ -549,7 +548,6 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertEqual(last["genre"], "动作")
     XCTAssertEqual(last["keyword"], "星")
     XCTAssertEqual(last["start_index"], "0")
-    XCTAssertEqual(model.countText, "3 部")
     XCTAssertTrue(model.canReset)
 
     let reopened = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: library), apiService: service)
@@ -565,7 +563,7 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertEqual(afterReset.options, MediaLibraryBrowseOptions())
   }
 
-  func testFilteredCountIsHiddenForPlexAndCollectionsIgnoreFilters() async throws {
+  func testCollectionsIgnoreFilters() async throws {
     stub.handler = { path, _ in path == "/browse" ? Self.page(0..<3, hasMore: false, total: 3) : #"{"success":true,"data":{}}"# }
     let service = makeService()
     let plex = try library(serverType: "plex")
@@ -573,7 +571,6 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     await model.loadInitialData()
     model.select(watchState: .unplayed)
     try await waitUntil { !model.paginator.isLoading && !model.paginator.items.isEmpty }
-    XCTAssertNil(model.countText)
 
     let boxSet = try decode(MediaServerBrowseItem.self, #"{"item_id":"9","item_type":"BoxSet","title":"系列"}"#)
     let item = try XCTUnwrap(MediaServerPlayItem(boxSet, in: plex.info))
@@ -588,7 +585,6 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertNil(query["item_type"])
     XCTAssertEqual(query["sort_by"], "premiere_date")
     XCTAssertEqual(query["sort_order"], "asc")
-    XCTAssertEqual(collection.countText, "3 部")
   }
 
   // MARK: - 首页的行

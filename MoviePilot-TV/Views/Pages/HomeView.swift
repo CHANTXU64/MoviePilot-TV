@@ -13,6 +13,9 @@ struct HomeView: View {
   @ObservedObject private var apiService: APIService
   @Environment(\.scenePhase) private var scenePhase
 
+  /// 焦点在哪一行。本页 body 不读它，焦点移动时不会让整页重新求值。
+  @FocusState private var focusedRow: HomeRow?
+
   // 导航状态
   @StateObject private var navigationCoordinator: ImageNavigationCoordinator
   #if TESTING
@@ -30,90 +33,102 @@ struct HomeView: View {
 
   var body: some View {
     NavigationStack(path: $navigationCoordinator.path) {
-      ScrollView {
-        LazyVStack(alignment: .leading, spacing: 30) {
-          if viewModel.showsLoadingPlaceholder {
-            // 整页加载的转圈由 ScrollView 外层的 pageLoadingOverlay 居中显示。
-            EmptyView()
-          } else if !showsContinueWatchingRow && !showsLatestMediaRow {
-            // 全页失败或空态不放进行容器：重试成功或轮询拿到第一行时直接挂载行容器，
-            // 不走延迟淡入（避免整屏先闪空、焦点落到透明行），也不让「暂无内容」下移淡出。
-            if viewModel.latestLoadFailed || viewModel.continueWatchingLoadFailed {
-              VStack(spacing: 12) {
-                Text(viewModel.catalogFailureReason ?? "加载失败，请重试")
+      ScrollViewReader { proxy in
+        ScrollView {
+          LazyVStack(alignment: .leading, spacing: 30) {
+            if viewModel.showsLoadingPlaceholder {
+              // 整页加载的转圈由 ScrollView 外层的 pageLoadingOverlay 居中显示。
+              EmptyView()
+            } else if !showsContinueWatchingRow && !showsLatestMediaRow {
+              // 全页失败或空态不放进行容器：重试成功或轮询拿到第一行时直接挂载行容器，
+              // 不走延迟淡入（避免整屏先闪空、焦点落到透明行），也不让「暂无内容」下移淡出。
+              if viewModel.latestLoadFailed || viewModel.continueWatchingLoadFailed {
+                VStack(spacing: 12) {
+                  Text(viewModel.catalogFailureReason ?? "加载失败，请重试")
+                    .font(.headline)
+                    .foregroundColor(.secondary)
+                  Button("重试", action: retry)
+                }
+                .frame(maxWidth: .infinity, minHeight: 200)
+                // 整块撑满宽度当作焦点区域：上下按时不管从哪一列过来，都能进到唯一的「重试」。
+                .focusSection()
+              } else {
+                Text("暂无内容")
                   .font(.headline)
                   .foregroundColor(.secondary)
-                Button("重试", action: retry)
+                  .frame(maxWidth: .infinity, minHeight: 200)
               }
-              .frame(maxWidth: .infinity, minHeight: 200)
-              // 整块撑满宽度当作焦点区域：上下按时不管从哪一列过来，都能进到唯一的「重试」。
-              .focusSection()
             } else {
-              Text("暂无内容")
-                .font(.headline)
-                .foregroundColor(.secondary)
-                .frame(maxWidth: .infinity, minHeight: 200)
-            }
-          } else {
-            // 行容器：至少已有一行时才挂载；两行在同一个子树里，后到的行插入和下方让位才会同时走动画。
-            // 加载中、全页失败和空态时不挂载这里，首次出内容和重试成功都不会空等延迟淡入。
-            VStack(alignment: .leading, spacing: 30) {
-              // 读取失败的提示放在出问题的那一行里（见 `MediaSectionView` 的 `failure`），不在页顶汇总。
-              // 第1节：继续观看。这一行没有条目时不把标签栏下来的焦点重定向到卡片，交给下面的行（条件见各行的 isFirstRow）；
-              // 行里有失败提示时，它的「重试」在最上面，往下按会先落到它。
-              if showsContinueWatchingRow {
-                MediaSectionView(
-                  content: .continueWatching,
-                  title: "继续观看",
-                  items: viewModel.continueWatching,
-                  servers: viewModel.continueWatchingServers,
-                  selectedServer: $viewModel.selectedContinueWatchingServer,
-                  failure: viewModel.continueWatchingSelectedFailure,
-                  onRetry: retry,
-                  isFirstRow: !viewModel.continueWatching.isEmpty,
-                  isPageActive: isPageActive,
-                  loadsPageImages: true,
-                  viewModel: viewModel
-                )
-                .rowInsertion()
-              }
-
-              // 第2节：最近添加
-              if showsLatestMediaRow {
-                MediaSectionView(
-                  content: .latest,
-                  title: "最近添加",
-                  items: viewModel.latestMedia,
-                  servers: viewModel.latestMediaServers,
-                  selectedServer: $viewModel.selectedLatestMediaServer,
-                  failure: viewModel.latestSelectedFailure,
-                  onRetry: retry,
-                  isFirstRow: viewModel.continueWatching.isEmpty && !viewModel.latestMedia.isEmpty,
-                  isPageActive: isPageActive,
-                  loadsPageImages: true,
-                  viewModel: viewModel
-                )
-                .rowInsertion()
-              }
-            }
-            // 「继续观看」晚到时会插到「最近添加」上面：只按「哪几行在」带动画。
-            .rowInsertionAnimation(rowInsertionKey)
-
-            if !viewModel.mediaLibraryServers.isEmpty {
-              let rows = libraryList.visibleLibraries.filter { !libraryRows.isHidden($0) }
-              MediaLibraryCardsSection(
-                list: libraryList,
-                onOpen: openLibrary,
-                onRetry: { libraryListRetries += 1 })
-                // 第一行在屏幕外时还没挂载，先读好它，往下按才有卡片接焦点；后面的行在上一行显示时就会挂载。
-                .task(id: rows.first) {
-                  if let first = rows.first { await libraryRows.prefetch(first) }
+              // 行容器：至少已有一行时才挂载；两行在同一个子树里，后到的行插入和下方让位才会同时走动画。
+              // 加载中、全页失败和空态时不挂载这里，首次出内容和重试成功都不会空等延迟淡入。
+              VStack(alignment: .leading, spacing: 30) {
+                // 读取失败的提示放在出问题的那一行里（见 `MediaSectionView` 的 `failure`），不在页顶汇总。
+                // 第1节：继续观看。这一行没有条目时不把标签栏下来的焦点重定向到卡片，交给下面的行（条件见各行的 isFirstRow）；
+                // 行里有失败提示时，它的「重试」在最上面，往下按会先落到它。
+                if showsContinueWatchingRow {
+                  MediaSectionView(
+                    content: .continueWatching,
+                    title: "继续观看",
+                    items: viewModel.continueWatching,
+                    servers: viewModel.continueWatchingServers,
+                    selectedServer: $viewModel.selectedContinueWatchingServer,
+                    failure: viewModel.continueWatchingSelectedFailure,
+                    onRetry: retry,
+                    isFirstRow: !viewModel.continueWatching.isEmpty,
+                    isPageActive: isPageActive,
+                    loadsPageImages: true,
+                    viewModel: viewModel
+                  )
+                  .homeRow(.continueWatching, focusedRow: $focusedRow)
+                  .rowInsertion()
                 }
-              ForEach(rows) { library in
-                libraryRow(library)
+
+                // 第2节：最近添加
+                if showsLatestMediaRow {
+                  MediaSectionView(
+                    content: .latest,
+                    title: "最近添加",
+                    items: viewModel.latestMedia,
+                    servers: viewModel.latestMediaServers,
+                    selectedServer: $viewModel.selectedLatestMediaServer,
+                    failure: viewModel.latestSelectedFailure,
+                    onRetry: retry,
+                    isFirstRow: viewModel.continueWatching.isEmpty && !viewModel.latestMedia.isEmpty,
+                    isPageActive: isPageActive,
+                    loadsPageImages: true,
+                    viewModel: viewModel
+                  )
+                  .homeRow(.latest, focusedRow: $focusedRow)
+                  .rowInsertion()
+                }
+              }
+              // 「继续观看」晚到时会插到「最近添加」上面：只按「哪几行在」带动画。
+              .rowInsertionAnimation(rowInsertionKey)
+
+              if !viewModel.mediaLibraryServers.isEmpty {
+                let rows = libraryList.visibleLibraries.filter { !libraryRows.isHidden($0) }
+                MediaLibraryCardsSection(
+                  list: libraryList,
+                  focusedRow: $focusedRow,
+                  onOpen: openLibrary,
+                  onRetry: { libraryListRetries += 1 })
+                  // 第一行在屏幕外时还没挂载，先读好它，往下按才有卡片接焦点；后面的行在上一行显示时就会挂载。
+                  .task(id: rows.first) {
+                    if let first = rows.first { await libraryRows.prefetch(first) }
+                  }
+                ForEach(rows) { library in
+                  libraryRow(library)
+                    .homeRow(.library(library.id), focusedRow: $focusedRow)
+                }
               }
             }
           }
+        }
+        .background {
+          HomeRowScroller(
+            focusedRow: $focusedRow, proxy: proxy,
+            firstRow: showsContinueWatchingRow ? .continueWatching : .latest,
+            libraryIDs: libraryList.visibleLibraries.map(\.id))
         }
       }
       .pageLoadingOverlay(viewModel.showsLoadingPlaceholder)
@@ -210,6 +225,7 @@ struct HomeView: View {
       serverLabel: libraryList.hasMultipleServers ? library.server.name : nil,
       isLoading: !row.isLoaded,
       moreItem: row.nextItem,
+      moreDetail: library.info.itemCount.map { "共 \(library.countText($0))" },
       onMore: row.showsMore ? { openLibrary(library) } : nil,
       viewModel: viewModel
     )
@@ -301,11 +317,66 @@ enum HomeRowFocus {
   }
 }
 
+// MARK: - 换行滚动
+
+/// 首页的一行。「我的媒体库」可能有好几排卡片，按卡片记，同一排的算一行。
+private enum HomeRow: Hashable {
+  case continueWatching
+  case latest
+  case libraryCard(MediaLibrary.ID)
+  case libraryFailures
+  case library(MediaLibrary.ID)
+}
+
+extension View {
+  /// 登记焦点所属的行，并放一个和行等大的滚动定位点。
+  fileprivate func homeRow(_ row: HomeRow, focusedRow: FocusState<HomeRow?>.Binding) -> some View {
+    focused(focusedRow, equals: row)
+      .background { Color.clear.id(row) }
+  }
+}
+
+/// 焦点换行时把那一行滚到屏幕中间，和详情页第二页一致。系统只滚到刚好露出焦点，下一行几乎看不见。
+/// 单独成一个视图，焦点每移动一次只重新求值这里。
+private struct HomeRowScroller: View {
+  @FocusState.Binding var focusedRow: HomeRow?
+  let proxy: ScrollViewProxy
+  let firstRow: HomeRow
+  let libraryIDs: [MediaLibrary.ID]
+
+  /// 焦点最后停过的行。去标签栏、详情页或播放器再回来，还是这一行就不滚。
+  @State private var lastRow: HomeRow?
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  var body: some View {
+    Color.clear
+      .onChange(of: focusedRow) { _, row in
+        guard let row else { return }
+        let previous = lastRow
+        lastRow = row
+        guard let previous, !isSameLine(previous, row) else { return }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.45)) {
+          // 第一行回到页面顶部，靠后的行由滚动区自己停在末尾。
+          proxy.scrollTo(row, anchor: row == firstRow ? .top : .center)
+        }
+      }
+  }
+
+  private func isSameLine(_ lhs: HomeRow, _ rhs: HomeRow) -> Bool {
+    if lhs == rhs { return true }
+    guard case .libraryCard(let left) = lhs, case .libraryCard(let right) = rhs,
+      let leftIndex = libraryIDs.firstIndex(of: left), let rightIndex = libraryIDs.firstIndex(of: right)
+    else { return false }
+    return leftIndex / MediaLibraryCard.columnCount == rightIndex / MediaLibraryCard.columnCount
+  }
+}
+
 // MARK: - 子视图
 
 /// 「我的媒体库」：各台服务器的库放在一起，一个库一张卡，一行三张。
 private struct MediaLibraryCardsSection: View {
   @ObservedObject var list: MediaLibraryListModel
+  let focusedRow: FocusState<HomeRow?>.Binding
   let onOpen: (MediaLibrary) -> Void
   let onRetry: () -> Void
 
@@ -328,10 +399,13 @@ private struct MediaLibraryCardsSection: View {
           ) {
             ForEach(libraries) { library in
               MediaLibraryCard(library: library, showsServerName: list.hasMultipleServers) { onOpen(library) }
+                .homeRow(.libraryCard(library.id), focusedRow: focusedRow)
             }
           }
           .padding(.vertical, 25)
           .focusSection()
+
+          LastLibraryRedirector(focusedRow: focusedRow, libraryIDs: libraries.map(\.id))
         } else if list.isLoading {
           FirstLoadIndicator(minHeight: MediaLibraryCard.size.height + 50)
         }
@@ -350,8 +424,27 @@ private struct MediaLibraryCardsSection: View {
           .frame(maxWidth: .infinity, minHeight: 120)
           .padding(.vertical, 25)
           .focusSection()
+          .homeRow(.libraryFailures, focusedRow: focusedRow)
         }
       }
+    }
+  }
+}
+
+/// 最后一排没排满时，从上一排空位上方往下按，正下方没有卡片，焦点会越过这一排。接住后交给最后一张。
+private struct LastLibraryRedirector: View {
+  @FocusState.Binding var focusedRow: HomeRow?
+  let libraryIDs: [MediaLibrary.ID]
+
+  /// 只在焦点停在上面几排时接，焦点已在最后一排或从下面上来时放行。
+  private var isAboveLastLine: Bool {
+    guard case .libraryCard(let id) = focusedRow, let index = libraryIDs.firstIndex(of: id) else { return false }
+    return index / MediaLibraryCard.columnCount < (libraryIDs.count - 1) / MediaLibraryCard.columnCount
+  }
+
+  var body: some View {
+    FocusRedirector(isEnabled: isAboveLastLine) {
+      if let last = libraryIDs.last { focusedRow = .libraryCard(last) }
     }
   }
 }
@@ -396,6 +489,8 @@ private struct MediaSectionView: View {
   var isLoading: Bool = false
   /// 没列出来的下一部，海报垫在行尾的「更多」后面。
   var moreItem: MediaServerPlayItem? = nil
+  /// 「更多」下面的小字：这个库一共有多少部。
+  var moreDetail: String? = nil
   /// 行尾的「更多」，打开完整内容；已经全部列出时不传。
   var onMore: (() -> Void)? = nil
   @ObservedObject var viewModel: HomeViewModel
@@ -555,8 +650,8 @@ private struct MediaSectionView: View {
             }
             if let onMore {
               MoreCard(
-                titleText: "更多", posterUrl: moreItem.flatMap(posterURL), loadsImage: loadsPageImages,
-                action: onMore)
+                titleText: "更多", detailText: moreDetail, posterUrl: moreItem.flatMap(posterURL),
+                loadsImage: loadsPageImages, action: onMore)
             }
           }
           .padding(.top, 25)

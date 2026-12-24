@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 一个库的浏览页：标题、搜索排序筛选一行、六列海报墙。打开合集时显示合集里的内容，没有控件行。
+/// 一个库的浏览页：搜索排序筛选一行、六列海报墙。打开合集时显示合集里的内容，没有控件行。
 struct MediaLibraryBrowseView: View {
   @ObservedObject private var apiService: APIService
   @ObservedObject private var imageLifecycle: PageImageLifecycle
@@ -24,10 +24,6 @@ struct MediaLibraryBrowseView: View {
   }
 
   private var library: MediaLibrary { viewModel.request.library }
-
-  private var subtitle: String {
-    [library.server.name, viewModel.countText.map { "共 \($0)" }].compactMap { $0 }.joined(separator: " · ")
-  }
 
   private var emptyText: String {
     if viewModel.paginator.isRetired { return "媒体库已变更或不可用，请返回后重新打开" }
@@ -87,27 +83,14 @@ struct MediaLibraryBrowseView: View {
     let itemIDs: [String]
   }
 
+  /// 不写库名和数量，首页的卡片上已经有。
+  @ViewBuilder
   private var header: some View {
-    VStack(alignment: .leading, spacing: 20) {
-      HStack(alignment: .firstTextBaseline, spacing: 20) {
-        Text(viewModel.request.title)
-          .font(.title2.bold())
-          .foregroundStyle(.secondary)
-          .accessibilityAddTraits(.isHeader)
-        Text(subtitle)
-          .font(.callout)
-          .foregroundStyle(.tertiary)
-      }
-      .lineLimit(1)
-      .padding(.horizontal, 8)
-
-      if viewModel.supportsFiltering {
-        MediaLibraryBrowseControls(viewModel: viewModel, searchText: $searchText, focusedControl: $focusedControl)
-      }
+    if viewModel.supportsFiltering {
+      MediaLibraryBrowseControls(viewModel: viewModel, searchText: $searchText, focusedControl: $focusedControl)
+        // 控件的光晕会进入下方海报，页头画在网格上面。
+        .zIndex(1)
     }
-    .frame(maxWidth: .infinity, alignment: .leading)
-    // 控件的光晕会进入下方海报，页头画在网格上面。
-    .zIndex(1)
   }
 
   // MARK: - 焦点
