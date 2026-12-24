@@ -414,6 +414,13 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     items = items.map(revise)
   }
 
+  /// 就地增删已加载的条目，不改变页游标和加载状态。
+  /// 服务端列表因此错开的位置由取数器自己处理，只用于忽略页游标的分页器。
+  func editItems(_ edit: (inout [ItemType]) -> Void) {
+    guard !isRetired else { return }
+    edit(&items)
+  }
+
   /// 将下一次加载的页游标向后推进指定页数。
   /// 适用于外部已通过其它方式消费了最新若干页的场景（如增量轮询）。
   /// 仅调整游标，不触发实际请求。

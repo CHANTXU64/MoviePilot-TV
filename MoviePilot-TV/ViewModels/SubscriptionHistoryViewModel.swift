@@ -1,0 +1,274 @@
+import Combine
+import Foundation
+
+/// 订阅页的「历史」：已完成的订阅，电视剧和电影各一份，按完成时间从新到旧往下翻。
+@MainActor
+final class SubscriptionHistoryViewModel: ObservableObject {
+  // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
+  nonisolated deinit {}
+
+  private struct List {
+    let reader: SubscriptionHistoryReader
+    let paginator: Paginator<SubscriptionHistoryRecord>
+
+    init(type: SubscriptionHistoryType, apiService: APIService) {
+      reader = SubscriptionHistoryReader(type: type, apiService: apiService)
+      paginator = reader.makePaginator()
+    }
+  }
+
+  /// 当前类型的卡片。
+  @Published private(set) var cards: [SubscriptionCardItem] = []
+  /// 删掉正停着的卡片后，焦点该去的那张；空表示不用管。
+  @Published private(set) var focusTarget: String?
+  @Published private var selectedType = SubscriptionHistoryType.tv
+  private var lastFocusedID: String?
+
+  private let apiService: APIService
+  private let now: () -> Date
+  private let tvList: List
+  private let movieList: List
+  /// 空表示读不到，不能当成「没有任务」。
+  private var downloads: [SubscriptionDownloadTask]?
+  private var busyRecords: Set<Int> = []
+  private var cancellables = Set<AnyCancellable>()
+
+  init(apiService: APIService, now: @escaping () -> Date = Date.init) {
+    self.apiService = apiService
+    self.now = now
+    tvList = List(type: .tv, apiService: apiService)
+    movieList = List(type: .movie, apiService: apiService)
+    for type in SubscriptionHistoryType.allCases {
+      let paginator = list(for: type).paginator
+      paginator.objectWillChange
+        .sink { [weak self] in self?.objectWillChange.send() }
+        .store(in: &cancellables)
+      paginator.$items.dropFirst()
+        .sink { [weak self] items in
+          guard let self, type == self.type else { return }
+          publishCards(items)
+        }
+        .store(in: &cancellables)
+    }
+  }
+
+  /// 当前账号能看的类型。
+  var types: [SubscriptionHistoryType] {
+    SubscriptionHistoryType.allCases.filter { apiService.accessPolicy.canViewSubscriptionList(for: $0.rawValue) }
+  }
+
+  var type: SubscriptionHistoryType {
+    let types = types
+    return types.contains(selectedType) ? selectedType : types.first ?? selectedType
+  }
+
+  private var list: List { list(for: type) }
+  private func list(for type: SubscriptionHistoryType) -> List {
+    switch type {
+    case .tv: tvList
+    case .movie: movieList
+    }
+  }
+
+  var listIdentity: GridListIdentity { list.paginator.listIdentity }
+  /// 还没开始读时也算在读，不闪一下空态。
+  var isLoading: Bool { list.paginator.isFirstLoading || !list.reader.hasStarted }
+  var isLoadingMore: Bool { list.paginator.isLoadingMore }
+  var hasError: Bool { list.paginator.hasError }
+  var failureReason: String? { list.paginator.loadFailureReason }
+
+  func card(id: String) -> SubscriptionCardItem? { cards.first { $0.id == id } }
+
+  func cardFocused(_ id: String) {
+    lastFocusedID = id
+    if focusTarget != nil { focusTarget = nil }
+  }
+
+  // MARK: - 读取
+
+  func select(_ type: SubscriptionHistoryType) {
+    guard type != self.type else { return }
+    selectedType = type
+    publishCards(list.paginator.items)
+  }
+
+  func updateDownloads(_ value: [SubscriptionDownloadTask]?) {
+    guard downloads != value else { return }
+    downloads = value
+    publishCards(list.paginator.items)
+  }
+
+  /// 停在历史里时调用。第一次从头读；之后只看有没有新完成的，已经翻出来的和位置都留着。
+  func load() async {
+    guard apiService.accessPolicy.canViewSubscriptionList(for: type.rawValue) else { return }
+    let list = list
+    if !list.reader.hasStarted {
+      list.reader.hasStarted = true
+      await list.paginator.startRefresh().value
+      return
+    }
+    // 过了零点「今天」要变成「昨天」。
+    publishCards(list.paginator.items)
+    // 出错时由分页器自己重试。
+    guard !list.paginator.isLoading, !list.paginator.hasError else { return }
+    do {
+      switch try await list.reader.newest() {
+      case .unchanged: break
+      case .added(let records): list.paginator.editItems { $0.insert(contentsOf: records, at: 0) }
+      case .replaced: list.paginator.startRefresh()
+      }
+    } catch {
+      guard !(error is CancellationError) else { return }
+      Logger.debug("检查新完成的订阅失败: \(error)")
+    }
+  }
+
+  func loadMore(_ id: String?) {
+    list.paginator.startLoadMoreOrRetryAfterError(id.flatMap { id in cards.first { $0.id == id }?.history?.id })
+  }
+
+  func retry() { list.paginator.startRefresh() }
+
+  /// 不在历史里时停掉出错后的定时重试。
+  func setActive(_ active: Bool) {
+    for type in SubscriptionHistoryType.allCases {
+      list(for: type).paginator.isAutoRetryWakeUpAllowed = active && type == self.type
+    }
+  }
+
+  private func publishCards(_ records: [SubscriptionHistoryRecord]) {
+    let today = SubscriptionCalendarClock.key(for: now())
+    let newCards = records.map { SubscriptionCardItem(history: $0, downloads: downloads, today: today) }
+    if cards != newCards { cards = newCards }
+  }
+
+  // MARK: - 操作
+
+  /// 按记录里的设置重新订阅，历史记录还在。同一条正在提交时返回 false。
+  func resubscribe(_ record: SubscriptionHistoryRecord) async throws -> Bool {
+    guard busyRecords.insert(record.id).inserted else { return false }
+    defer { busyRecords.remove(record.id) }
+    let session = apiService.sessionSnapshot()
+    _ = try await apiService.resubscribe(record)
+    try apiService.validateSessionSnapshot(session)
+    NotificationCenter.default.post(name: .subscriptionDidUpdate, object: nil)
+    NotificationCenter.default.post(name: .subscriptionSaveDidComplete, object: apiService)
+    return true
+  }
+
+  /// 只删记录，不影响下载任务和已下载的文件。同一条正在删时什么都不做。
+  func delete(_ record: SubscriptionHistoryRecord) async throws -> (success: Bool, message: String?) {
+    guard let type = SubscriptionHistoryType(rawValue: record.subscribe.type),
+      busyRecords.insert(record.id).inserted
+    else { return (true, nil) }
+    defer { busyRecords.remove(record.id) }
+    let list = list(for: type)
+    let session = apiService.sessionSnapshot()
+    do {
+      let result = try await apiService.deleteSubscriptionHistory(id: record.id)
+      try apiService.validateSessionSnapshot(session)
+      if result.success { remove(record, from: list) }
+      return result
+    } catch {
+      // 不知道删没删掉，重新读一遍。
+      if APIError.WriteFailure(error) == .unknown, !(error is CancellationError),
+        apiService.isSessionUnchanged(from: session) { list.paginator.startRefresh() }
+      throw error
+    }
+  }
+
+  private func remove(_ record: SubscriptionHistoryRecord, from list: List) {
+    if let index = cards.firstIndex(where: { $0.history?.id == record.id }), lastFocusedID == cards[index].id {
+      // 焦点落在补上来的那张；删的是最后一张就往前一张。
+      focusTarget = (index + 1 < cards.count ? cards[index + 1] : index > 0 ? cards[index - 1] : nil)?.id
+    }
+    list.reader.recordRemoved()
+    list.paginator.editItems { $0.removeAll { $0.id == record.id } }
+    // 读到的都删完了，后面还有就接着读。
+    if list.paginator.items.isEmpty, list.paginator.hasMore { list.paginator.startRefresh() }
+  }
+}
+
+/// 读一种类型的历史。接口按页给，删掉记录后后面的整体前移，所以自己记着读到第几条，不用分页器的页码。
+@MainActor
+private final class SubscriptionHistoryReader {
+  // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
+  nonisolated deinit {}
+
+  enum Newest {
+    case unchanged
+    case added([SubscriptionHistoryRecord])
+    /// 第一页和已读的接不上，要重新读。
+    case replaced
+  }
+
+  private static let pageSize = 30
+
+  var hasStarted = false
+  private let type: SubscriptionHistoryType
+  private let apiService: APIService
+  /// 服务器上已经读过的条数。
+  private var readCount = 0
+  private var removedCount = 0
+  /// 删掉的也留着：删除前就发出的请求还可能把它带回来。
+  private var knownIDs = Set<Int>()
+
+  init(type: SubscriptionHistoryType, apiService: APIService) {
+    self.type = type
+    self.apiService = apiService
+  }
+
+  func makePaginator() -> Paginator<SubscriptionHistoryRecord> {
+    let paginator = Paginator<SubscriptionHistoryRecord>(
+      apiService: apiService,
+      threshold: 24,
+      cursorFetcher: { @MainActor cursor in try await self.nextBatch(after: cursor.offset) },
+      processor: { @MainActor items, newItems in
+        let fresh = newItems.filter { self.knownIDs.insert($0.id).inserted }
+        items.append(contentsOf: fresh)
+        return !fresh.isEmpty
+      },
+      onReset: { @MainActor in
+        self.readCount = 0
+        self.knownIDs.removeAll()
+      }
+    )
+    // 网格在错误终态后由分页器按冷却补一次恢复检查。
+    paginator.scheduledAutoRetryEnabled = true
+    return paginator
+  }
+
+  func recordRemoved() {
+    readCount = max(0, readCount - 1)
+    removedCount += 1
+  }
+
+  /// `loadedCount` 是此前各批返回的条数，用来告诉分页器这一批之后已经到底。
+  private func nextBatch(after loadedCount: Int) async throws -> PaginatedBatch<SubscriptionHistoryRecord> {
+    while true {
+      let page = readCount / Self.pageSize + 1
+      let removedBefore = removedCount
+      let result = try await apiService.fetchSubscriptionHistory(type: type, page: page, count: Self.pageSize)
+      try Task.checkCancellation()
+      // 等待期间删掉的可能还算在这一页里，按没算往回退：多读几条重复的，不漏。
+      readCount = max(0, (page - 1) * Self.pageSize + result.receivedCount - (removedCount - removedBefore))
+      let fresh = result.records.filter { !knownIDs.contains($0.id) }
+      let isLast = result.receivedCount < Self.pageSize
+      if isLast || !fresh.isEmpty {
+        return PaginatedBatch(items: fresh, total: isLast ? loadedCount + fresh.count : nil)
+      }
+    }
+  }
+
+  /// 读第一页，看有没有新完成的。
+  func newest() async throws -> Newest {
+    let result = try await apiService.fetchSubscriptionHistory(type: type, page: 1, count: Self.pageSize)
+    try Task.checkCancellation()
+    // 只取排在已读记录前面的：删过记录后第一页末尾也会补进没读过的，那些留给往下翻时读。
+    let fresh = Array(result.records.prefix { !knownIDs.contains($0.id) })
+    guard !fresh.isEmpty else { return .unchanged }
+    guard fresh.count < result.records.count else { return .replaced }
+    fresh.forEach { knownIDs.insert($0.id) }
+    return .added(fresh)
+  }
+}

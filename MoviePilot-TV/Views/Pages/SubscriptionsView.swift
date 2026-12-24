@@ -1,13 +1,15 @@
 import Combine
 import SwiftUI
 
-/// 「订阅」Tab：顶部切换订阅和日历。订阅是一行摘要加六列海报墙，每张卡的左下角写这部现在怎么样；日历按播出日期排。
-/// 两边的卡片都一样：按下打开订阅状态面板，长按给详情、编辑、搜索、暂停/启用、重置和取消。
+/// 「订阅」Tab：顶部切换订阅、日历和历史。订阅是一行摘要加六列海报墙，每张卡的左下角写这部现在怎么样；
+/// 日历按播出日期排；历史是已完成的订阅，左下角写还在下载还是已完成。
+/// 三处的卡片都一样：按下打开订阅状态面板，长按给详情和其他操作。
 @MainActor
 struct SubscriptionsView: View {
   @ObservedObject private var apiService: APIService
   private let isSelected: Bool
   @StateObject private var viewModel: SubscriptionsViewModel
+  @StateObject private var history: SubscriptionHistoryViewModel
   @Environment(\.scenePhase) private var scenePhase
 
   @State private var selectedMode = SubscriptionsPageMode.list
@@ -16,14 +18,18 @@ struct SubscriptionsView: View {
   @State private var statusCard: SubscriptionCardItem?
   /// 状态面板关掉后再做的事：打开编辑面板或进详情页都要等它收完。
   @State private var afterStatusDismiss: (() -> Void)?
+  /// 正在确认要不要删的历史记录。
+  @State private var deletingCard: SubscriptionCardItem?
   @StateObject private var navigationCoordinator: ImageNavigationCoordinator
   @EnvironmentObject private var mediaActionHandler: MediaActionHandler
+  @EnvironmentObject private var notificationManager: NotificationManager
 
   init(apiService: APIService, isSelected: Bool = true) {
     self.apiService = apiService
     _navigationCoordinator = StateObject(wrappedValue: ImageNavigationCoordinator(apiService: apiService))
     self.isSelected = isSelected
     _viewModel = StateObject(wrappedValue: SubscriptionsViewModel(apiService: apiService))
+    _history = StateObject(wrappedValue: SubscriptionHistoryViewModel(apiService: apiService))
   }
 
   var body: some View {
@@ -53,6 +59,19 @@ struct SubscriptionsView: View {
             await viewModel.loadCalendar()
           }
         }
+        // 停在历史里时读，之后每 10 秒看一次有没有新完成的。
+        .task(id: isSelected && mode == .history ? history.type : nil) {
+          guard isSelected, mode == .history else { return }
+          history.setActive(true)
+          defer { history.setActive(false) }
+          await history.load()
+          while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(10))
+            guard !Task.isCancelled else { break }
+            await SessionOperation.$isBackground.withValue(true) { await history.load() }
+          }
+        }
+        .onReceive(viewModel.$downloads, perform: history.updateDownloads)
         .onReceive(
           viewModel.episodeTrials.$credentials.map(EpisodeTrialHold.holds(in:)).removeDuplicates(),
           perform: viewModel.updateTrialHolds
@@ -61,14 +80,18 @@ struct SubscriptionsView: View {
           selectedSubscribe = nil
           afterStatusDismiss = nil
           statusCard = nil
+          deletingCard = nil
         }
+        .subscriptionHistoryDeletionAlert($deletingCard, onConfirm: deleteRecord)
         .sheet(item: $statusCard, onDismiss: runAfterStatusDismiss) { card in
           SubscriptionStatusSheet(
             apiService: apiService,
             viewModel: viewModel,
+            history: history,
             card: card,
             onDetail: { closeStatus { navigateToDetail(for: $0) } },
-            onEdit: { closeStatus { presentEditSheet(for: $0) } }
+            onEdit: { closeStatus { presentEditSheet(for: $0) } },
+            onDeleteRecord: { closeStatus { _ in deleteRecord(card) } }
           )
         }
         // 编辑订阅 Sheet
@@ -92,27 +115,65 @@ struct SubscriptionsView: View {
     }
   }
 
-  private var mode: SubscriptionsPageMode { viewModel.supportsCalendar ? selectedMode : .list }
+  /// 旧版 MoviePilot 没有更新日期，不显示「日历」。
+  private var modes: [SubscriptionsPageMode] {
+    viewModel.supportsCalendar ? [.list, .calendar, .history] : [.list, .history]
+  }
+  private var mode: SubscriptionsPageMode { modes.contains(selectedMode) ? selectedMode : .list }
 
-  /// 日历也放在海报墙的页头里：分段控件始终是同一个，切换时焦点不丢。
+  /// 三个分段共用一个海报墙，日历放在它的页头里：分段控件始终是同一个，切换时焦点不丢。
   private var grid: some View {
-    PosterGrid(
+    let isHistory = mode == .history
+    let items = isHistory ? history.cards : viewModel.cards
+    return PosterGrid(
       imageLifecycle: navigationCoordinator.rootLifecycle,
-      listIdentity: viewModel.listIdentity,
-      items: viewModel.cards,
-      isLoading: viewModel.showsLoadingPlaceholder,
-      isLoadingMore: false,
-      hasError: viewModel.subscriptionsLoadFailed,
-      failureReason: viewModel.subscriptionsLoadError,
-      emptyText: "还没有订阅。在影片详情页订阅后，可以在这里看到它现在怎么样。",
-      onRetry: retry,
-      onLoadMore: { _ in },
-      showsItems: mode == .list,
+      listIdentity: isHistory ? history.listIdentity : viewModel.listIdentity,
+      items: items,
+      isLoading: isHistory ? history.isLoading : viewModel.showsLoadingPlaceholder,
+      isLoadingMore: isHistory && history.isLoadingMore,
+      hasError: isHistory ? history.hasError : viewModel.subscriptionsLoadFailed,
+      failureReason: isHistory ? history.failureReason : viewModel.subscriptionsLoadError,
+      emptyText: isHistory
+        ? "还没有完成的\(history.type.rawValue)订阅。完成后会移到这里，没下载完的也能看到进度。"
+        : "还没有订阅。在影片详情页订阅后，可以在这里看到它现在怎么样。",
+      onRetry: isHistory ? history.retry : retry,
+      onLoadMore: { if isHistory { history.loadMore($0) } },
+      showsItems: mode != .calendar,
       header: { header },
       card: { item, index, onFocus in
-        card(item, itemIndex: index, itemCount: viewModel.cards.count, onFocus: onFocus)
+        if let record = item.history {
+          historyCard(item, record: record, itemIndex: index, itemCount: items.count, onFocus: onFocus)
+        } else {
+          card(item, itemIndex: index, itemCount: items.count, onFocus: onFocus)
+        }
       }
     )
+  }
+
+  private func historyCard(
+    _ item: SubscriptionCardItem, record: SubscriptionHistoryRecord, itemIndex: Int, itemCount: Int,
+    onFocus: @escaping (Bool) -> Void
+  ) -> some View {
+    SubscriptionHistoryCard(
+      card: item,
+      itemIndex: itemIndex,
+      itemCount: itemCount,
+      imageConfigurationIdentity: apiService.imageConfigurationIdentity,
+      canViewDetails: viewModel.canViewDetails,
+      canSubscribe: apiService.accessPolicy.canSubscribe,
+      sourceDetailTitle: sourceDetailTitle(for: item.subscribe),
+      takesFocus: history.focusTarget == item.id,
+      onOpen: { statusCard = item },
+      onViewDetail: { navigateToDetail(for: item.subscribe) },
+      onViewSourceDetail: { navigateToSourceDetail(for: item.subscribe) },
+      onResubscribe: { resubscribe(record) },
+      onDelete: { deletingCard = item },
+      onFocus: { isFocused in
+        if isFocused { history.cardFocused(item.id) }
+        onFocus(isFocused)
+      }
+    )
+    .equatable()
   }
 
   private func card(
@@ -146,18 +207,16 @@ struct SubscriptionsView: View {
 
   private var header: some View {
     VStack(alignment: .leading, spacing: 20) {
-      if viewModel.supportsCalendar {
-        Picker("订阅视图", selection: $selectedMode) {
-          ForEach(SubscriptionsPageMode.allCases, id: \.self) { mode in
-            Text(mode.title).tag(mode)
-          }
+      Picker("订阅视图", selection: $selectedMode) {
+        ForEach(modes, id: \.self) { mode in
+          Text(mode.title).tag(mode)
         }
-        .pickerStyle(.segmented)
-        .fixedSize()
-        // 整行当作焦点区域：分段只占中间一段，从左右两边的标签或卡片过来也要能进。
-        .frame(maxWidth: .infinity)
-        .focusSection()
       }
+      .pickerStyle(.segmented)
+      .fixedSize()
+      // 整行当作焦点区域：分段只占中间一段，从左右两边的标签或卡片过来也要能进。
+      .frame(maxWidth: .infinity)
+      .focusSection()
       switch mode {
       case .list:
         if hasSubscriptions {
@@ -169,6 +228,14 @@ struct SubscriptionsView: View {
       case .calendar:
         staleNotice
         calendar
+      case .history:
+        if history.types.count > 1 {
+          ShelfPicker(
+            items: history.types,
+            selection: Binding(get: { history.type }, set: { if let type = $0 { history.select(type) } }),
+            title: \.rawValue
+          )
+        }
       }
     }
     // 画在分段后面：左边是日历选中的月份，右边是连按播放键的提示，都不能聚焦。
@@ -272,6 +339,36 @@ struct SubscriptionsView: View {
     statusCard = nil
   }
 
+  private func resubscribe(_ record: SubscriptionHistoryRecord) {
+    Task {
+      do {
+        _ = try await history.resubscribe(record)
+      } catch {
+        showFailure(error, fallback: "重新订阅失败，请重试")
+      }
+    }
+  }
+
+  private func deleteRecord(_ card: SubscriptionCardItem) {
+    guard let record = card.history else { return }
+    Task {
+      do {
+        let result = try await history.delete(record)
+        guard !result.success else { return }
+        showFailure(
+          nil,
+          fallback: MediaIdentifier.normalizedString(result.message) ?? SubscriptionHistoryDeletion.failureMessage)
+      } catch {
+        showFailure(error, fallback: SubscriptionHistoryDeletion.failureMessage)
+      }
+    }
+  }
+
+  private func showFailure(_ error: Error?, fallback: String) {
+    guard !(error is CancellationError) else { return }
+    notificationManager.show(message: APIError.failureText(error, fallback: fallback), type: .error)
+  }
+
   private func runAfterStatusDismiss() {
     let action = afterStatusDismiss
     afterStatusDismiss = nil
@@ -317,13 +414,14 @@ nonisolated enum SubscribeFocusID {
 
 // MARK: - 子视图
 
-private enum SubscriptionsPageMode: CaseIterable {
-  case list, calendar
+private enum SubscriptionsPageMode {
+  case list, calendar, history
 
   var title: String {
     switch self {
     case .list: "订阅"
     case .calendar: "日历"
+    case .history: "历史"
     }
   }
 }
@@ -494,23 +592,10 @@ private struct SubscriptionGridCard: View, Equatable {
     }
   }
 
-  @ViewBuilder
   private var detailActions: some View {
-    if canViewDetails {
-      Button {
-        onViewDetail(item)
-      } label: {
-        Label("详情", systemImage: AppSymbol.details)
-      }
-
-      if let sourceDetailTitle {
-        Button {
-          onViewSourceDetail(item)
-        } label: {
-          Label(sourceDetailTitle, systemImage: AppSymbol.details)
-        }
-      }
-    }
+    SubscriptionDetailActions(
+      canViewDetails: canViewDetails, sourceDetailTitle: sourceDetailTitle,
+      onViewDetail: { onViewDetail(item) }, onViewSourceDetail: { onViewSourceDetail(item) })
   }
 
   @ViewBuilder
@@ -637,6 +722,27 @@ private struct SubscriptionGridCard: View, Equatable {
   }
 }
 
+/// 长按菜单里进详情页的一两项，订阅和历史共用。
+struct SubscriptionDetailActions: View {
+  let canViewDetails: Bool
+  let sourceDetailTitle: String?
+  let onViewDetail: () -> Void
+  let onViewSourceDetail: () -> Void
+
+  var body: some View {
+    if canViewDetails {
+      Button(action: onViewDetail) {
+        Label("详情", systemImage: AppSymbol.details)
+      }
+      if let sourceDetailTitle {
+        Button(action: onViewSourceDetail) {
+          Label(sourceDetailTitle, systemImage: AppSymbol.details)
+        }
+      }
+    }
+  }
+}
+
 extension SubscriptionStatus {
   /// 卡片左下角和状态面板用同一个图标。
   var symbol: String? {
@@ -651,7 +757,8 @@ extension SubscriptionStatus {
     case .paused: AppSymbol.subscriptionPaused
     case .pending: AppSymbol.subscriptionPending
     case .waiting: AppSymbol.subscriptionWaiting
-    case .checking: nil
+    case .completed(knowsDownloads: true): AppSymbol.subscriptionObtained
+    case .checking, .completed: nil
     }
   }
 }

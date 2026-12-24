@@ -189,6 +189,8 @@ nonisolated enum SubscriptionStatus: Equatable, Sendable {
   case waiting(hasVersion: Bool)
   /// 更新日期还没读到，先不下结论。
   case checking
+  /// 已移到历史，下载器里也没有它的任务。`knowsDownloads` 为 false 是读不到下载列表，可能还没下完。
+  case completed(knowsDownloads: Bool)
 
   /// 摘要里除「全部订阅」外的四格，每个状态只归一格。
   enum Group: CaseIterable, Hashable, Sendable {
@@ -208,7 +210,7 @@ nonisolated enum SubscriptionStatus: Equatable, Sendable {
     switch self {
     case .noResource, .searchFailed: .noResource
     case .searching, .queued, .downloading, .submitted: .active
-    case .upcoming, .waiting, .checking: .waiting
+    case .upcoming, .waiting, .checking, .completed: .waiting
     case .paused, .pending: .paused
     }
   }
@@ -230,11 +232,19 @@ nonisolated enum SubscriptionStatus: Equatable, Sendable {
     case .paused: return "已暂停"
     case .pending: return "待定"
     case .waiting: return "等待资源"
-    case .checking: return nil
+    case .completed(knowsDownloads: true): return "已完成"
+    case .checking, .completed: return nil
     }
   }
 
   // MARK: 判定
+
+  /// 历史里的订阅只看下载器里还有没有它的任务：交给下载器就算订阅完成，可能还没下完。
+  static func resolve(history subscribe: Subscribe, downloads: [SubscriptionDownloadTask]?) -> SubscriptionStatus {
+    guard let downloads else { return .completed(knowsDownloads: false) }
+    return SubscriptionDownloadProgress(downloads.filter { $0.belongs(to: subscribe) }).map { .downloading($0) }
+      ?? .completed(knowsDownloads: true)
+  }
 
   /// 从上到下，先符合的先用。`downloads` 为空表示读不到下载列表。
   static func resolve(
@@ -369,15 +379,20 @@ nonisolated enum SubscriptionTypeFilter: CaseIterable, Hashable, Sendable {
   }
 }
 
-/// 网格里的一张订阅卡。
+/// 网格里的一张订阅卡，历史里的也用它。
 nonisolated struct SubscriptionCardItem: Identifiable, Equatable, Sendable {
   let subscribe: Subscribe
   let status: SubscriptionStatus
   /// 本机正在试看的订阅。
   let trial: EpisodeTrialState?
+  /// 历史里的才有。
+  var history: SubscriptionHistoryRecord? = nil
+  /// 历史里的是哪天完成的：「昨天」「3 天前」。
+  var completedText: String? = nil
 
   var id: String {
-    SubscribeFocusID.value(for: subscribe.id) ?? "\(subscribe.type)-\(subscribe.name)-\(subscribe.season ?? 0)"
+    if let history { return "history-\(history.id)" }
+    return SubscribeFocusID.value(for: subscribe.id) ?? "\(subscribe.type)-\(subscribe.name)-\(subscribe.season ?? 0)"
   }
 
   /// 试看用的临时订阅一直在找资源，不参与「没有合适资源」的提醒。
@@ -385,11 +400,21 @@ nonisolated struct SubscriptionCardItem: Identifiable, Equatable, Sendable {
 
   var isMovie: Bool { subscribe.type != "电视剧" }
 
-  /// 标题下的一行：剧集写季和进度，电影写年份。
+  /// 标题下的一行：剧集写季和进度，电影写年份；历史里的再写哪天完成的。
   var subtitle: String? {
-    guard !isMovie else { return trimmedNonEmpty([subscribe.year]) }
-    let parts = [subscribe.season.map { "第 \($0) 季" }, SubscriptionEpisodeProgress(subscribe).text].compactMap { $0 }
+    let parts = (isMovie
+      ? [trimmedNonEmpty([subscribe.year]), completedText]
+      : [subscribe.season.map { "第 \($0) 季" }, SubscriptionEpisodeProgress(subscribe).text, completedText])
+      .compactMap { $0 }
     return parts.isEmpty ? nil : parts.joined(separator: " · ")
+  }
+}
+
+nonisolated extension SubscriptionCardItem {
+  init(history record: SubscriptionHistoryRecord, downloads: [SubscriptionDownloadTask]?, today: String) {
+    self.init(
+      subscribe: record.subscribe, status: .resolve(history: record.subscribe, downloads: downloads), trial: nil,
+      history: record, completedText: record.completedDay.map { SubscriptionCalendarClock.agoText($0, today: today) })
   }
 }
 

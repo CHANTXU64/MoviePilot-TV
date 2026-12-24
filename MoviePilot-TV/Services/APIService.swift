@@ -3870,6 +3870,34 @@ class APIService: ObservableObject {
     return id
   }
 
+  /// 已完成的订阅，按完成时间从新到旧。普通账号只会拿到自己的。
+  /// - 对应前端: `MoviePilot-Frontend/src/components/dialog/SubscribeHistoryDialog.vue`
+  /// - 应用场景: 订阅页的「历史」。
+  /// - 备注: 接口只按完成时间排序，同一秒完成的几条在页与页之间可能换位置。
+  func fetchSubscriptionHistory(
+    type: SubscriptionHistoryType, page: Int, count: Int
+  ) async throws -> SubscriptionHistoryPage {
+    guard let path = encodeMediaIDPathSegment(type.rawValue) else { throw APIError.invalidURL }
+    let endpoint = try buildEndpoint(
+      path: "/subscribe/history/\(path)", params: ["page": String(page), "count": String(count)])
+    let data = try await bearerRequest(endpoint: endpoint)
+    let entries = try await decodeOrUnwrap([LossyDecodable<SubscriptionHistoryRecord>].self, from: data)
+    return SubscriptionHistoryPage(
+      records: try LossyDecodable.validValues(entries), receivedCount: entries.count)
+  }
+
+  /// 按历史记录里的设置再订阅一次，和 Web 一样把整条记录原样交回去，由后端去掉系统字段。
+  /// 这部已经在订阅里时返回那条订阅的编号。
+  func resubscribe(_ record: SubscriptionHistoryRecord) async throws -> Int {
+    try await createSubscription(
+      endpoint: "/subscribe/", body: JSONEncoder().encode(record.raw), requiring: .fixed, action: "重新订阅")
+  }
+
+  /// 删除一条历史记录，不影响下载任务和已下载的文件。
+  func deleteSubscriptionHistory(id: Int) async throws -> (success: Bool, message: String?) {
+    try await performSubscriptionEdit(endpoint: "/subscribe/history/\(id)", method: "DELETE", removing: nil)
+  }
+
   func createEpisodeTrialSubscription(
     _ request: EpisodeTrialCreateSubscription
   ) async throws -> EpisodeTrialCreateReceipt {
@@ -4264,11 +4292,13 @@ class APIService: ObservableObject {
   /// 一条订阅的活动记录，新的在前。
   /// - 对应前端: `MoviePilot-Frontend/src/components/dialog/SubscribeActivityDialog.vue`
   /// - 应用场景: 订阅状态面板的「最近活动」和没有下载的原因。
+  /// - 备注: 已移到历史的要传 `isHistory`，这时 `id` 是历史编号。
   func fetchSubscriptionActivity(
-    id: Int, kind: String? = nil, before cursor: String? = nil, limit: Int
+    id: Int, isHistory: Bool = false, kind: String? = nil, before cursor: String? = nil, limit: Int
   ) async throws -> SubscriptionActivityPage {
     let endpoint = try buildEndpoint(
-      path: "/subscribe/\(id)/activity", params: ["kind": kind, "before": cursor, "limit": String(limit)])
+      path: "/subscribe/\(id)/activity",
+      params: ["history": isHistory ? "true" : nil, "kind": kind, "before": cursor, "limit": String(limit)])
     let data = try await bearerRequest(endpoint: endpoint)
     return try await decodeOrUnwrap(SubscriptionActivityPage.self, from: data)
   }
