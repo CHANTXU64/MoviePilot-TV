@@ -147,13 +147,12 @@ fix/paginator: 防止过期加载结果覆盖列表
 
 保留 `ai/ui-preview-mode` 及远程 `origin/ai/ui-preview-mode`。这是 UI 预览测试分支，不计划合并到 `main`；清理分支时不要删除它。
 
-维护该分支时：
+改这个分支时：
 
-1. 预览入口与全部预览代码只允许放在 `#if DEBUG` 中；该分支 Debug 运行默认进入预览目录（测试宿主除外）。
-2. 预览渲染的是线上真实 View/ViewModel，只通过 `APIService` 的 DEBUG fixture 钩子替换数据。修改生产 ViewModel/View 的加载链路、模型字段或页面入口后，要同步检查预览目录对应场景是否仍能正常渲染，并补充新增页面/状态（如订阅 Tab、媒体库「继续观看」、单集操作面板、试看规则与进度）。页面级场景必须走真实整页容器并铺 `AppBackground`，不能只拉某个子视图再用固定 padding 伪装整页；Sheet 场景走 `UIPreviewSheetHost`，纯组件特写只放在「核心组件」分区。
-3. 不要把 `.github/workflows/release-preview-guard.yml` 删掉或放宽；它负责确保 Release 产物不包含预览入口。
-4. 预览数据、订阅/下载等写操作都必须走模拟后端，不能在预览里访问真实 MoviePilot 后端或写入真实登录状态。
-5. 补充页面状态时优先用真实错误对象：`UIPreviewBackend.Behavior.error(UIPreviewErrorKind)` 覆盖超时、离线、4xx/5xx、解析失败、鉴权与业务错误；全局提示用 `UIPreviewBannerHost`，播放呈现代码用 `PlaybackCoordinator.installUIPreviewPresentation`（均只在 Debug 编译）。目录标题会显示总场景数，便于核对覆盖面。
+1. 场景只能打开正式界面，差别只写在 `PreviewSupport/` 里：假服务器的回包、登录账号、本机设置和打开的位置。不要另写界面，也不要往 `APIService`、ViewModel 或页面里加返回假数据的分支；正式代码只允许现有的 App 入口和打开设置子页两处接入。
+2. 回包按 MoviePilot 或媒体服务器的真实格式写。控制台出现「没有准备这个接口的回包」时补上回包，不要改正式代码绕过。
+3. 一个画面只留一个场景；只有错误码不同、画面相同的不重复加。
+4. 截图用自己新建的模拟器，启动参数 `-uiPreviewScene <场景 id>` 直接打开一个场景。
 
 ## 文档维护规则
 

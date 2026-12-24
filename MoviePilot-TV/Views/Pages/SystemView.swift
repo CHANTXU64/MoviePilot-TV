@@ -1433,6 +1433,12 @@ struct SystemView: View {
   private func consumePendingPage() {
     guard let page = pendingPage else { return }
     pendingPage = nil
+    #if DEBUG
+      // 预览目录可以直接打开任意设置子页。
+      if UIPreviewMode.isEnabled, page != .recommendation, page != .exploreContent {
+        return page == .mediaLibraries ? openMediaLibrariesPage() : push(page)
+      }
+    #endif
     guard (page == .recommendation && canConfigureRecommendations)
       || (page == .exploreContent && canConfigureExplore) else { return }
     if !route.isEmpty {

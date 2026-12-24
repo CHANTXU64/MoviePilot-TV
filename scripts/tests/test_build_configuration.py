@@ -39,8 +39,9 @@ class SharedBuildConfigurationTests(unittest.TestCase):
                 targets = current_settings(configuration)
                 app = targets["MoviePilot-TV"]
                 extension = targets["MoviePilot-TV-TopShelf"]
-                identifier = "org.chantxu.MoviePilot-TV" + (".Testing" if configuration == "Testing" else "")
-                scheme = "moviepilot-tv-tests" if configuration == "Testing" else "moviepilot-tv"
+                # UI 预览分支的 Debug App 是预览 App，和日常 App 分开安装。
+                identifier = "org.chantxu.MoviePilot-TV" + {"Testing": ".Testing", "Debug": ".Preview"}.get(configuration, "")
+                scheme = {"Testing": "moviepilot-tv-tests", "Debug": "moviepilot-tv-preview"}.get(configuration, "moviepilot-tv")
                 self.assertEqual(app["PRODUCT_BUNDLE_IDENTIFIER"], identifier)
                 self.assertEqual(extension["PRODUCT_BUNDLE_IDENTIFIER"], identifier + ".TopShelf")
                 for target in (app, extension):

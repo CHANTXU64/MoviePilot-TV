@@ -1,35 +1,12 @@
 #if DEBUG
-import Foundation
+  import Foundation
 
-enum UIPreviewMode {
-  /// 仅在测试宿主里用来显式开启预览（诊断用）；App 运行不依赖它。
-  nonisolated static let launchArgument = "-uiPreviewMode"
-  nonisolated static let sceneLaunchArgument = "-uiPreviewScene"
+  /// UI 预览：每个场景都是完整的真实 App，只换掉网络回包、登录账号和打开的位置。
+  /// 只在预览分支的 Debug App 里启用，靠独立 Bundle ID 识别。测试宿主用 `.Testing`，不会进来。
+  nonisolated enum UIPreviewMode {
+    static let isEnabled = Bundle.main.bundleIdentifier?.hasSuffix(".Preview") == true
 
-  /// 该分支 Debug App 运行即预览；测试宿主必须保持关闭，否则单元测试会走到 fixture。
-  nonisolated static func isEnabled(
-    arguments: [String] = ProcessInfo.processInfo.arguments,
-    isRunningTests: Bool = UIPreviewMode.isRunningTests
-  ) -> Bool {
-    if isRunningTests { return arguments.contains(launchArgument) }
-    return true
+    /// `-uiPreviewScene <id>` 直接打开一个场景，供截图和自动驱动使用。
+    static let launchSceneID = UserDefaults.standard.string(forKey: "uiPreviewScene")
   }
-
-  nonisolated static var isRunningTests: Bool {
-    let environment = ProcessInfo.processInfo.environment
-    if environment["XCTestConfigurationFilePath"] != nil || environment["XCTestBundlePath"] != nil {
-      return true
-    }
-    if NSClassFromString("XCTestCase") != nil { return true }
-    return Bundle.main.bundleIdentifier?.hasSuffix(".Testing") == true
-  }
-
-  nonisolated static func sceneID(arguments: [String] = ProcessInfo.processInfo.arguments) -> String? {
-    guard let index = arguments.firstIndex(of: sceneLaunchArgument) else { return nil }
-    let valueIndex = arguments.index(after: index)
-    guard arguments.indices.contains(valueIndex) else { return nil }
-    let value = arguments[valueIndex]
-    return value.hasPrefix("-") ? nil : value
-  }
-}
 #endif
