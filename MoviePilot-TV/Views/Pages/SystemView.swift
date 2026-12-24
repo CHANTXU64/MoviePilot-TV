@@ -97,6 +97,10 @@ struct SystemView: View {
 
   private var canConfigureExplore: Bool { apiService.accessPolicy.canExplore }
 
+  private var canConfigureLibraryRecognition: Bool {
+    apiService.playbackAvailability.canReadMediaRows && apiService.accessPolicy.canViewDetails
+      && apiService.accountData.hasPreferenceAccount
+  }
   private var canConfigureMediaLibraries: Bool { apiService.playbackAvailability.canBrowseLibraries }
 
   private var canConfigureRecommendations: Bool {
@@ -562,14 +566,21 @@ struct SystemView: View {
         }
       }
 
-      if canConfigureMediaLibraries {
+      if canConfigureMediaLibraries || canConfigureLibraryRecognition {
         section("媒体库页") {
-          Button {
-            openMediaLibrariesPage()
-          } label: {
-            row("媒体库与顺序", showsDisclosure: true)
+          if canConfigureMediaLibraries {
+            Button {
+              openMediaLibrariesPage()
+            } label: {
+              row("媒体库与顺序", showsDisclosure: true)
+            }
+            .focused($focusedItem, equals: .mediaLibraries)
           }
-          .focused($focusedItem, equals: .mediaLibraries)
+          if canConfigureLibraryRecognition {
+            Toggle("自动识别未刮削媒体", isOn: $viewModel.autoRecognizeLibraryItems)
+              .font(.body.bold())
+              .focused($focusedItem, equals: .autoRecognizeLibraryItems)
+          }
         }
       }
 
@@ -2088,6 +2099,8 @@ struct SystemView: View {
     switch (page, focusedItem) {
     case (.root, .accounts):
       return "每个账号有自己的搜索记录和大部分设置。"
+    case (.root, .autoRecognizeLibraryItems):
+      return "聚焦停留或点开时，按标题搜索 TMDB。添加满 30 天仍未匹配就停止自动识别。长按卡片可手动识别。含私人视频时可关闭。"
     case (.root, .autoSearch):
       return "只影响在 TV 端新增的订阅。"
     case (.root, .episodeTrialRule):
@@ -2345,6 +2358,7 @@ enum SystemSettingsFocus: Hashable {
   case subtitleSite(Int)
   case appInfo
   case autoSearch
+  case autoRecognizeLibraryItems
   case episodeTrialRule
   case playbackSettings
   case inAppPlayback

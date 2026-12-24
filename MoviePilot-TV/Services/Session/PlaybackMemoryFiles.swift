@@ -5,6 +5,8 @@ import Foundation
 @MainActor
 struct PlaybackMemoryFiles {
   static let kinds: [AccountPreferenceID] = [.trackMemory, .playbackVersionMemory]
+  /// 识别历史也按账号存文件、随账号清理，无需迁移旧偏好或在播放设置显示丢失日期。
+  static let fileKinds = kinds + [.libraryRecognitionHistory]
   private let defaults: UserDefaults
   let directory: URL
 
@@ -45,7 +47,7 @@ struct PlaybackMemoryFiles {
   }
 
   func clear(profile: String) throws {
-    for kind in Self.kinds {
+    for kind in Self.fileKinds {
       try clearFile(file(kind, profile: profile), key: kind.storageKey(profileKey: profile), clearHistory: true)
     }
     try remove(folder(for: profile))

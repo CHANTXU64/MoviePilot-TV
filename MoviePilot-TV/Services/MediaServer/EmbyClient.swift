@@ -195,7 +195,7 @@ struct EmbyClient {
   /// 一次读多个条目（首页「最近添加」看哪些刮到了外部编号）。不在这台服务器上的不返回。
   func items(ids: [String], userID: String, timeout: TimeInterval? = nil) async throws -> [EmbyItem] {
     let data = try await send(
-      url(["Users", userID, "Items"], query: ["Ids": ids.joined(separator: ","), "Fields": "ProviderIds"]),
+      url(["Users", userID, "Items"], query: ["Ids": ids.joined(separator: ","), "Fields": "ProviderIds,DateCreated"]),
       timeout: timeout)
     return try await Self.decode(EmbyItemsPage.self, from: data).items
   }

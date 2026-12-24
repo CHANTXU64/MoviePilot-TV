@@ -372,8 +372,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   private var versionFailureTask: Task<Void, Never>?
   private let serverPool: PlaybackServerPool
   private let episodeResolver: EpisodeResolver
-  /// 首页「继续观看」聚焦预热：会话级缓存和还没到点的计时都在这里。
+  /// 起播缓存由播放流程持有，卡片停留时间由同一会话的焦点任务管理。
   private let prewarm: PlaybackPrewarmStore
+  private let cardFocus: LibraryCardFocusScheduler
   /// 播放写回、集索引刷新后作废预热；换账号随协调器一起拆除。
   private var prewarmCancellables: [AnyCancellable] = []
 
@@ -420,6 +421,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     let prewarmStore = PlaybackPrewarmStore(
       scope: pool.scope, serverPool: pool, timing: prewarmTiming, now: now)
     prewarm = prewarmStore
+    cardFocus = LibraryCardFocusScheduler(timing: prewarmTiming)
     pool.activeConnection = { [weak self] in self?.session?.playback.connection }
     pool.reporter = reporter
     pool.onAccessChange = { [weak self] in
@@ -484,7 +486,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       prewarm.request(for: target, requested: .now).state
     }
     /// 聚焦任务尚未结束（包括计时和等待加载）。
-    var hasPendingPrewarmFocusForTesting: Bool { prewarm.hasPendingFocusForTesting }
+    var hasPendingPrewarmFocusForTesting: Bool { cardFocus.hasPendingFocus }
     /// 按下播放后是否已经在等预热的共享加载：测试用来确认起播进入了等待，而不是靠固定等待。
     var isWaitingForPrewarmForTesting: Bool { prewarm.resolvingWaitersForTesting > 0 }
   #endif
@@ -536,6 +538,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     try await serverPool.catalog(forceRefresh: forceRefresh, waitForConnections: waitForConnections)
   }
 
+  func recognitionNamespace(for server: MediaLibraryServer) -> String? {
+    serverPool.recognitionNamespace(for: server)
+  }
+
   func isCurrentDestination(_ destination: PlaybackServer.Destination) -> Bool {
     serverPool.isCurrent(destination)
   }
@@ -570,7 +576,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   ) {
     // 按下播放后取消聚焦任务。已在途的加载由缓存持有，起播可以独立等待它。
     // 放在可用性检查之前：播放被拒绝时也不该留着一个到点就会发请求的计时。
-    prewarm.cancelFocus()
+    cardFocus.cancel()
     guard scope.canContinue, !isBusy else { return }
     do {
       try checkPlaybackAccess()
@@ -651,19 +657,33 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     phase = .idle
   }
 
-  /// 首页「继续观看」聚焦停留后预热这一张；传 nil 取消本轮聚焦任务（焦点移走、页面消失）。
-  /// 只有动作是 `.play(...)` 的单集、电影卡片会调到这里；`.detail`、`.openInServerApp` 不预热。
-  func focusPrewarm(_ target: PlaybackTarget?) {
-    guard scope.canContinue, allowsPlayback, let target, let key = target.serverFile else {
-      prewarm.cancelFocus()
-      return
+  /// 只有直接起播的「继续观看」卡片需要预热。其他卡片可单独登记停留后的操作。
+  @discardableResult
+  func focusCard(
+    _ target: PlaybackTarget?, onDwell: LibraryCardFocusScheduler.OnDwell? = nil
+  ) -> Task<Void, Never>? {
+    guard scope.isActive else {
+      cardFocus.cancel()
+      return nil
     }
-    prewarm.focus(key, destination: target.destination) { [weak self] in
-      guard let self, case .idle = self.phase, self.allowsPlayback, self.scope.canContinue else {
-        return false
+    var warm: LibraryCardFocusScheduler.Prewarm?
+    if allowsPlayback, let target, let key = target.serverFile {
+      warm = { [weak self] in
+        guard let self, case .idle = self.phase, self.allowsPlayback, self.scope.canContinue
+        else { throw CancellationError() }
+        do {
+          return try await self.prewarm.load(key, destination: target.destination)
+        } catch is CancellationError {
+          throw CancellationError()
+        } catch {
+          // 媒体服务器不可达时仍可按标题补图，不重复读取同一文件。
+          try self.scope.check()
+          try self.serverPool.checkDestination(target.destination)
+          return .work(nil)
+        }
       }
-      return true
     }
+    return cardFocus.start(prewarm: warm, onDwell: onDwell)
   }
 
   /// 播放界面关闭后收尾。只结束给定的会话：界面的关闭回调可能晚于下一次播放开始。
@@ -741,7 +761,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 下面停播补的结束上报在上报队列入队时就被拦下。实例仍有效时单独调用不会作废作用域。
   func tearDown() {
     // 预热先拆：停掉还没到点的计时、作废缓存，之后不再为旧账号发请求。
-    prewarm.tearDown()
+    cardFocus.cancel()
+    prewarm.invalidate()
     prewarmCancellables.forEach { $0.cancel() }
     prewarmCancellables = []
     serverPool.tearDown()
@@ -985,6 +1006,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   }
 
   func libraryItemLinks(server: PlaybackServer, itemIDs: [String]) async -> [String: LibraryItemLink]? {
+    await libraryCardItems(server: server, itemIDs: itemIDs)?.compactMapValues { LibraryItemLink(item: $0) }
+  }
+
+  func libraryCardItems(server: PlaybackServer, itemIDs: [String]) async -> [String: ServerMediaItem]? {
     guard scope.canContinue, allowsPlayback, !itemIDs.isEmpty else { return nil }
     let items = try? await serverPool.withNamedConnection(to: server) {
       connection -> [ServerMediaItem]? in
@@ -993,15 +1018,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       return try await connection.items(ids: itemIDs)
     }
     guard let items = items ?? nil, scope.canContinue else { return nil }
-    var links: [String: LibraryItemLink] = [:]
-    for item in items {
-      if let link = LibraryItemLink(item: item) { links[item.id] = link }
-    }
-    return links
+    return Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
   }
 
-  /// 按下「最近添加」时才允许单条读取，列表里即使只有一张卡也不逐条请求详情。
-  func libraryItemLink(server: PlaybackServer, itemID: String) async -> LibraryItemLink? {
+  /// 仅聚焦停留和用户操作允许单条读取，列表里即使只有一张卡也不逐条请求详情。
+  func libraryCardItem(server: PlaybackServer, itemID: String) async -> ServerMediaItem? {
     try? await withPlaybackAccess {
       try await serverPool.withNamedConnection(to: server) { connection in
         let item: ServerMediaItem?
@@ -1011,8 +1032,21 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           item = try await connection.item(id: itemID, timeout: MediaServerHTTP.quickTimeout)
         }
         guard let item, item.id == itemID else { return nil }
-        return LibraryItemLink(item: item)
+        return item
       }
+    }
+  }
+
+  /// 补图只消费预热读到的条目。未预热的卡片不会因此读取播放详情。
+  func focusedWorkTMDBID(
+    _ media: FocusedMedia, serverName: String, destination: PlaybackServer.Destination
+  ) async -> Int? {
+    switch media {
+    case .work(let id): return id
+    case .item(let file):
+      let info = await resumeItemIdentity(
+        serverName: serverName, itemID: file.id, destination: destination, focusedItem: file)
+      return MediaIdentifier.validNumericIdentifier(info?.tmdb_id)
     }
   }
 
@@ -1022,7 +1056,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 不要求应用内播放可用——这条路正是应用内播放不可用、服务器又不支持深链时才走的，所以不能用 `libraryItemLinks`。
   /// 读不到、认不出或超时返回 nil，调用方退回按标题识别。
   func resumeItemIdentity(
-    serverName: String, itemID: String, destination: PlaybackServer.Destination? = nil
+    serverName: String, itemID: String, destination: PlaybackServer.Destination? = nil,
+    focusedItem: ServerMediaItem? = nil
   ) async -> MediaInfo? {
     guard scope.canContinue,
       let catalog = try? await serverPool.catalog(),
@@ -1032,9 +1067,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     return await PlaybackMetadataLookup.withinTimeout {
       try? await self.serverPool.withNamedConnection(to: server) {
         connection -> MediaInfo? in
-        guard let item = try await connection.item(id: itemID, timeout: MediaServerHTTP.quickTimeout),
-          item.id == server.playbackItemID(itemID)
-        else { return nil }
+        let item: ServerMediaItem?
+        if let focusedItem { item = focusedItem }
+        else { item = try await connection.item(id: itemID, timeout: MediaServerHTTP.quickTimeout) }
+        guard let item, item.id == server.playbackItemID(itemID) else { return nil }
         switch item.kind {
         case .episode:
           // 单集自己的编号不是剧的编号，详情页要的是整剧。

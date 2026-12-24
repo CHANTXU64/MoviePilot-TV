@@ -596,35 +596,7 @@ private struct MediaSectionView: View {
       {
         focusedItemId = target
       }
-      // 条目或服务器变了以后重新判断当前聚焦卡（统一走这一个入口，不再另挂 `selectedServer` 的取消，
-      // 免得两个 onChange 的执行顺序不确定、刚装上的新计时被随后到的取消清掉）：切服务器时哪怕条目 ID 没变，
-      // 也会按新服务器重新预热；焦点卡不在这一行时这里只负责取消。
-      updatePrewarmFocus(focusedItemId)
     }
-    // 「继续观看」的卡聚焦停留后预热起播要等的数据；其他行不预热。
-    .onChange(of: focusedItemId, initial: true) { _, newId in
-      updatePrewarmFocus(newId)
-    }
-    .onChange(of: isPageActive) { _, active in
-      updatePrewarmFocus(active ? focusedItemId : nil)
-    }
-    .onDisappear {
-      guard content == .continueWatching else { return }
-      viewModel.cancelContinueWatchingPrewarm()
-    }
-  }
-
-  /// 聚焦的卡停下后预热它起播要等的上下文和显示信息；页面不可见、焦点移走或卡不在时停掉计时。
-  /// 只有「继续观看」里按下会走应用内播放的卡交给协调器，其余（`.detail`、`.openInServerApp`）不预热。
-  /// 上下文菜单没有公开的呈现状态：菜单打开时系统通常会清空这张卡的焦点（见上方 `focusedItemId` 的 onChange），
-  /// 计时随之取消；焦点没被清空时计时会照常到点。这是已登记的已知限制，不为此另维护菜单状态。
-  private func updatePrewarmFocus(_ id: String?) {
-    guard content == .continueWatching else { return }
-    guard isPageActive, let id, let item = items.first(where: { $0.id == id }) else {
-      viewModel.cancelContinueWatchingPrewarm()
-      return
-    }
-    viewModel.focusContinueWatchingPrewarm(item, server: selectedServer)
   }
 
   /// 这一行的图片加载窗口：以当前聚焦的卡为中心。剧照卡较宽，一屏只放 4 张。
@@ -663,7 +635,8 @@ private struct MediaSectionView: View {
       onPlay: { play($0, from: item) },
       onOpenCollection: library.map { library in
         { navigationCoordinator.push(MediaLibraryBrowseRequest(library: library, collection: item)) }
-      }
+      },
+      isPageActive: isPageActive
     )
   }
 
@@ -675,6 +648,8 @@ private struct MediaSectionView: View {
     let origin = viewModel.mediaServerDestination(named: server)
     let action = viewModel.continueWatchingAction(for: item, server: server)
     let images = cardImageURLs(for: item, server: server)
+    let focus = isPageActive && navigationCoordinator.isStackInteractive && focusedItemId == item.id
+      ? LibraryCardFocus(item: item, server: server, origin: origin) : nil
     ContinueWatchingCard(
       title: item.title,
       stillURL: images.primary,
@@ -698,6 +673,10 @@ private struct MediaSectionView: View {
         viewModel.loadContinueWatchingPosterFallback(for: item, server: server)
       }
     )
+    .task(id: focus) {
+      guard let focus else { return }
+      await viewModel.focusCard(focus.item, server: focus.server, origin: focus.origin, resume: true)
+    }
     .accessibilityHint(action.accessibilityHint)
     .compositingGroup()
     .contextMenu {
@@ -715,6 +694,9 @@ private struct MediaSectionView: View {
         } label: {
           Label("跳转媒体库", systemImage: AppSymbol.openInLibrary)
         }
+      }
+      if navigationCoordinator.canViewDetails {
+        LibraryRecognitionButton(viewModel: viewModel, item: item, server: server, origin: origin, resume: true)
       }
       // 剧集的副标题是季集和集名，不是年份；有服务器条目 ID 时按下再按外部编号认出是哪部片。
       MediaServerSearchMenuItems(

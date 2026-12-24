@@ -1772,7 +1772,8 @@ class APIService: ObservableObject {
     type: String?,
     originalTitle: String? = nil,
     season: Int? = nil,
-    origin: MediaRecognitionOrigin? = nil
+    origin: MediaRecognitionOrigin? = nil,
+    refreshRecognition: Bool = false
   ) async throws -> Int? {
     // 空白的年份、类型和“没给”是一个意思：识别对 nil 不设限，对空串却会拒掉所有带年份的候选。
     // 先统一成 nil，缓存键和实际识别用同一份输入，nil 与空串不会共用一条错误的结论。
@@ -1791,7 +1792,10 @@ class APIService: ObservableObject {
     ]
     .map { $0.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? $0 }
     .joined(separator: "|")
-    let recognized = try await sessionCachedValue(sessionScope.libraryRecognitionCache, key: key) {
+    // 手动重查和到期复查跳过已完成的结果，仍与同名的在途识别共用请求。
+    let recognized = try await sessionCachedValue(
+      sessionScope.libraryRecognitionCache, key: key, acceptsCachedValue: { _ in !refreshRecognition }
+    ) {
       try await self.recognizeTmdbId(
         title: title, year: year, type: type, originalTitle: originalTitle, season: season,
         excluding: excluded)
@@ -1810,7 +1814,8 @@ class APIService: ObservableObject {
       return recognized
     }
     return try await cachedRecognizedTmdbId(
-      title: title, year: year, type: type, originalTitle: originalTitle, season: season, origin: origin)
+      title: title, year: year, type: type, originalTitle: originalTitle, season: season, origin: origin,
+      refreshRecognition: refreshRecognition)
   }
 
   /// 反向缓存里这个来源已经排除的 TMDB 条目；没有来源时为空。不给服务器键时按当前会话的服务器。

@@ -148,6 +148,10 @@ class MediaActionHandler: ObservableObject {
     (attempt?.canPublish ?? true) && (source?.isCurrent ?? true)
   }
 
+  func reportRecognitionFailure(_ attempt: MediaActionAttempt) {
+    if attempt.canPublish, !Task.isCancelled { tmdbRecognitionFailureCount &+= 1 }
+  }
+
   func endRecognition(_ attempt: MediaActionAttempt) {
     guard activeAttempts.removeValue(forKey: attempt.id) != nil else { return }
     attempt.isFinished = true

@@ -179,6 +179,75 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertEqual(try library(type: "合集").itemTypes, "BoxSet")
   }
 
+  func testLegacyRecognitionHistoryKeepsOnlyCheckedTitlesOnNextWrite() throws {
+    let api = makeService()
+    let account = api.accountData
+    defer { account.setData(nil, for: .libraryRecognitionHistory) }
+    typealias Entry = LibraryRecognitionHistory.Entry
+    let now = Date()
+    let added = now.addingTimeInterval(-40 * 86400)
+    let old = [
+      "listed": Entry(addedAt: added),
+      "matched": Entry(addedAt: added, checkedAt: now, tmdbID: 123),
+      "stopped": Entry(addedAt: added, checkedAt: now),
+    ]
+    let original = try JSONEncoder().encode(old)
+    account.setData(original, for: .libraryRecognitionHistory)
+    let history = api.sessionScope.libraryRecognition
+    XCTAssertEqual(history.match("matched", account: account), 123)
+    XCTAssertFalse(history.shouldCheck("stopped"))
+    XCTAssertTrue(history.shouldCheck("listed"))
+    XCTAssertEqual(account.data(for: .libraryRecognitionHistory), original, "只读历史不改写文件")
+    history.record(nil, key: "new", account: account)
+    let data = try XCTUnwrap(account.data(for: .libraryRecognitionHistory))
+    let saved = try JSONDecoder().decode([String: Entry].self, from: data)
+    XCTAssertEqual(Set(saved.keys), ["matched", "stopped", "new"])
+    XCTAssertEqual(saved["matched"]?.tmdbID, 123)
+    XCTAssertEqual(saved["stopped"]?.shouldCheck(at: now.addingTimeInterval(86400)), false)
+  }
+
+  func testRecognitionUsesFirstResultAndBacksOffWithoutStoppingOnTransportFailure() throws {
+    let api = makeService()
+    let account = api.accountData
+    account.setData(nil, for: .libraryRecognitionHistory)
+    defer { account.setData(nil, for: .libraryRecognitionHistory) }
+    let history = api.sessionScope.libraryRecognition
+    let start = Date(timeIntervalSince1970: 1_700_000_000)
+    let day: TimeInterval = 86400
+    func advance(_ seconds: TimeInterval) { history.now = { start.addingTimeInterval(seconds) } }
+    advance(0)
+    XCTAssertTrue(history.shouldCheck("first"))
+    history.record(nil, key: "first", account: account)
+    advance(3599)
+    XCTAssertFalse(history.shouldCheck("first"))
+    advance(3600)
+    XCTAssertTrue(history.shouldCheck("first"))
+    advance(2 * day)
+    history.record(nil, key: "first", account: account)
+    advance(3 * day - 1)
+    XCTAssertFalse(history.shouldCheck("first"))
+    advance(3 * day)
+    XCTAssertTrue(history.shouldCheck("first"))
+    advance(8 * day)
+    history.record(nil, key: "first", account: account)
+    advance(15 * day - 1)
+    XCTAssertFalse(history.shouldCheck("first"))
+    advance(15 * day)
+    XCTAssertTrue(history.shouldCheck("first"))
+    advance(30 * day)
+    history.failed("first")
+    XCTAssertFalse(history.shouldCheck("first"))
+    advance(30 * day + 300)
+    XCTAssertTrue(history.shouldCheck("first"))
+    history.record(nil, key: "first", account: account)
+    advance(90 * day)
+    XCTAssertFalse(history.shouldCheck("first"))
+    XCTAssertTrue(history.shouldCheck("old"), "首次发现的老视频仍允许一次识别")
+    history.record(nil, key: "old", addedAt: start, account: account)
+    XCTAssertFalse(history.shouldCheck("old"))
+    XCTAssertTrue(history.shouldCheck("renamed"))
+  }
+
   // MARK: - 浏览页
 
   func testReplacingServerStopsOldPageAndDoesNotMixLibraries() async throws {
@@ -208,6 +277,31 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     await model.paginator.loadMore()
     XCTAssertEqual(stub.queries("/browse").count, 2)
     XCTAssertEqual(stub.queries("/filters").count, 1)
+  }
+
+  func testPagingDoesNotRefreshCatalogOrDisplaceRecognitionHistory() async throws {
+    let api = makeService()
+    let account = api.accountData
+    defer { account.setData(nil, for: .libraryRecognitionHistory) }
+    let history = LibraryRecognitionHistory.Entry(addedAt: .distantPast, checkedAt: Date(timeIntervalSince1970: 123), tmdbID: 123)
+    let stored = try JSONEncoder().encode(Dictionary(uniqueKeysWithValues: (0..<4096).map { ("old-\($0)", history) }))
+    account.setData(stored, for: .libraryRecognitionHistory)
+    let model = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: try library()), apiService: api)
+    let path = "/api/v1/system/setting/MediaServers"
+    stub.respond("/filters", #"{"success":true,"data":{"genres":["动作"]}}"#)
+    stub.respond("/browse", Self.page(0..<48, hasMore: true, next: 48))
+    await model.loadInitialData()
+    try await waitUntil { model.paginator.items.count == 48 }
+    let first = stub.queries(path).count
+    XCTAssertGreaterThan(first, 0)
+    stub.respond("/browse", Self.page(48..<96, hasMore: false))
+    await model.paginator.loadMore()
+    XCTAssertEqual(model.paginator.items.count, 96)
+    XCTAssertEqual(stub.queries(path).count, first, "翻页只读内容")
+    XCTAssertTrue(account.data(for: .libraryRecognitionHistory) == stored, "浏览不改写已识别记录")
+    model.paginator.startRefresh()
+    try await waitUntil { self.stub.queries("/browse").count == 3 }
+    XCTAssertEqual(stub.queries(path).count, first + 1, "主动刷新重新核对目录")
   }
 
   func testSearchRechecksServerEvenWhileHomePollingIsPaused() async throws {

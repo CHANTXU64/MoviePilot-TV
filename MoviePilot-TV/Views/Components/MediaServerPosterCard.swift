@@ -11,6 +11,8 @@ struct MediaServerPosterCard: View {
   @EnvironmentObject private var notificationManager: NotificationManager
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
   @Environment(\.openURL) private var openURL
+  @Environment(\.scenePhase) private var scenePhase
+  @State private var isFocused = false
   @ObservedObject var viewModel: HomeViewModel
   let item: MediaServerPlayItem
   /// 卡片所在的服务器（建卡片时取）：条目 ID 只在它自己的服务器上有意义。
@@ -22,6 +24,7 @@ struct MediaServerPosterCard: View {
   /// 打开这个合集；不会出现合集的地方不传。
   var onOpenCollection: (() -> Void)? = nil
   var onFocus: ((Bool) -> Void)? = nil
+  var isPageActive = true
 
   private var opensCollection: Bool { item.isCollection && onOpenCollection != nil }
 
@@ -29,6 +32,8 @@ struct MediaServerPosterCard: View {
     let opensApp = !opensCollection && viewModel.opensMediaServerApp(item, server: server)
     let playsDirectly = !opensCollection && !opensApp && viewModel.playsDirectly(item, server: server)
     let sources = posterSources
+    let focus = isFocused && isPageActive && scenePhase == .active && navigationCoordinator.isStackInteractive
+      ? LibraryCardFocus(item: item, server: server, origin: origin) : nil
     MediaCard(
       title: item.title,
       posterUrl: sources.primary?.resolveURLs(using: apiService).first,
@@ -51,13 +56,20 @@ struct MediaServerPosterCard: View {
           openDetail()
         }
       },
-      onFocus: onFocus,
+      onFocus: { focused in
+        isFocused = focused
+        onFocus?(focused)
+      },
       // 媒体服务器上没有封面或读不到时，改用 TMDB 海报。合集不是影片，按名称找只会找错。
       onPosterUnavailable: {
         guard !item.isCollection else { return }
         viewModel.loadPosterFallback(for: item, server: server)
       }
     )
+    .task(id: focus) {
+      guard let focus else { return }
+      await viewModel.focusCard(focus.item, server: focus.server, origin: focus.origin)
+    }
     .accessibilityValue(item.watchText ?? "")
     .accessibilityHint(
       opensCollection
@@ -76,6 +88,9 @@ struct MediaServerPosterCard: View {
         }
       }
       if !item.isCollection {
+        if navigationCoordinator.canViewDetails {
+          LibraryRecognitionButton(viewModel: viewModel, item: item, server: server, origin: origin)
+        }
         MediaServerSearchMenuItems(
           info: MediaInfo(title: item.title, type: item.type, year: item.subtitle))
       }
@@ -125,6 +140,42 @@ struct MediaServerPosterCard: View {
   private func openInServerApp() {
     viewModel.openMediaItem(item, using: openURL) { message in
       notificationManager.show(message: message, type: .error)
+    }
+  }
+}
+
+struct LibraryRecognitionButton: View {
+  @EnvironmentObject private var handler: MediaActionHandler
+  @EnvironmentObject private var navigation: ImageNavigationCoordinator
+  @EnvironmentObject private var notifications: NotificationManager
+  let viewModel: HomeViewModel
+  let item: MediaServerPlayItem
+  let server: String
+  let origin: PlaybackServer.Destination?
+  var resume = false
+
+  var body: some View {
+    if !viewModel.hasConfirmedLink(for: item, server: server) {
+      Button {
+        let source = MediaActionSource(coordinator: navigation, token: navigation.sourceToken())
+        Task {
+          let attempt = handler.beginRecognition(source: source)
+          defer { handler.endRecognition(attempt) }
+          guard attempt.canPublish else { return }
+          do {
+            let matched = try await viewModel.recognizeManually(
+              item, server: server, origin: origin, resume: resume, attempt: attempt)
+            guard attempt.canPublish else { return }
+            notifications.show(message: matched ? "已匹配到影视信息" : "未找到匹配的影视信息", type: .info)
+          } catch is CancellationError {
+            return
+          } catch {
+            handler.reportRecognitionFailure(attempt)
+          }
+        }
+      } label: {
+        Label("识别影视信息", systemImage: AppSymbol.search)
+      }
     }
   }
 }

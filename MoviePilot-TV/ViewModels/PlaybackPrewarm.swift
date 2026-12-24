@@ -4,7 +4,17 @@ import Foundation
 nonisolated enum PlaybackPrewarmValue: Sendable {
   case episode(PlaybackMetadataLookup.EpisodeContext)
   case movie(MediaIdentity, PlaybackMetadataLookup.Resolution)
-  case unavailable
+  /// 没有可供起播复用的上下文时，仍可能已经确认了电影或整剧编号。
+  case unavailable(workTMDBID: Int?)
+
+  var workTMDBID: Int? {
+    switch self {
+    case .episode(let context): context.queued.context.tmdbID
+    case .movie(let identity, let resolution):
+      identity.source == "themoviedb" ? Int(identity.mediaId) : resolution.workTMDBID
+    case .unavailable(let id): id
+    }
+  }
 
   var isEmpty: Bool {
     if case .unavailable = self { return true }
@@ -51,6 +61,8 @@ nonisolated struct PlaybackPrewarmRequest: Sendable {
 nonisolated struct PlaybackPrewarmTiming: Sendable {
   /// 聚焦停留多久后开始预热。
   var focusDelay: Duration = .milliseconds(300)
+  /// 同一次聚焦起算，自动识别的最早时间。
+  var recognitionDelay: Duration = .milliseconds(500)
   /// 单集起播最多等剧集上下文这么久，与冷起播的 `serverEpisodeContextTimeout` 同一来源。
   var contextTimeout: Duration = PlaybackPreparation.serverEpisodeContextTimeout
   /// 电影起播最多等 MoviePilot 显示信息这么久，与 `PlaybackMetadataLookup.timeout` 同一来源。
@@ -78,8 +90,6 @@ final class PlaybackPrewarmStore {
   private let serverPool: PlaybackServerPool
   private let timing: PlaybackPrewarmTiming
   private let cache: CoalescingCache<Key, PlaybackPrewarmValue>
-  /// 每轮聚焦拥有自己的计时和缓存等待者。共享加载由缓存独立持有。
-  private var focusTask: Task<Void, Never>?
 
   init(
     scope: PlaybackScope, serverPool: PlaybackServerPool, timing: PlaybackPrewarmTiming,
@@ -92,27 +102,6 @@ final class PlaybackPrewarmStore {
       ttl: Self.cacheTTL, capacity: Self.cacheCapacity, renewsTTLOnAccess: false,
       cancelsAbandonedLoads: false,
       ttlForValue: { $0.isEmpty ? nil : Self.cacheTTL }, now: now)
-  }
-
-  func focus(
-    _ key: ServerFileRef, destination: PlaybackServer.Destination?, canStart: @escaping @MainActor () -> Bool
-  ) {
-    cancelFocus()
-    focusTask = Task { [weak self] in
-      guard let self else { return }
-      // 旧任务取消后不能清掉新焦点刚装上的任务。
-      defer { if !Task.isCancelled { self.focusTask = nil } }
-      guard (try? await Task.sleep(for: timing.focusDelay)) != nil, !Task.isCancelled, canStart() else { return }
-      await SessionOperation.$isBackground.withValue(true) {
-        try? await load(key, destination: destination)
-      }
-    }
-  }
-
-  /// 移走焦点后即使再次聚焦同一张卡，作废时旧等待者也不能再重读。已发出的加载仍会写缓存。
-  func cancelFocus() {
-    focusTask?.cancel()
-    focusTask = nil
   }
 
   func request(
@@ -161,53 +150,48 @@ final class PlaybackPrewarmStore {
     cache.invalidateAll()
   }
 
-  /// 会话拆除：停掉计时并作废缓存，不再为旧账号发请求。
-  func tearDown() {
-    cancelFocus()
-    invalidate()
-  }
-
   #if TESTING
-    /// 当前焦点还在计时或者等待结果。
-    var hasPendingFocusForTesting: Bool { focusTask != nil }
     /// 已按下播放并在等待共享加载的调用方数。
     private(set) var resolvingWaitersForTesting = 0
   #endif
 
   /// 先从目录取得身份，再合并同一服务器上的同一条目。连接池在加载返回时也会复核身份。
-  private func load(_ file: ServerFileRef, destination: PlaybackServer.Destination?) async throws {
+  func load(_ file: ServerFileRef, destination: PlaybackServer.Destination?) async throws -> FocusedMedia {
     let catalog = try await serverPool.catalog()
     let server = try catalog.serverForDirectItem(named: file.server, destination: destination)
     let key = Key(server: server, itemID: file.itemID)
-    guard cache.cachedValue(for: key) == nil else { return }
-    try await serverPool.withConnection(to: server) { connection in
+    if let warmed = cache.cachedValue(for: key) { return .work(warmed.workTMDBID) }
+    return try await serverPool.withConnection(to: server) { connection in
       let read: @MainActor () async throws -> ServerMediaItem? = {
         try await connection.item(id: key.itemID, timeout: MediaServerHTTP.quickTimeout)
       }
-      // 必需详情由连接的缓存合并。再套一层共享加载会让焦点离开后仍有等待者在强刷时重读。
+      // MP 连接只预热必需详情。聚焦达到识别时限且缺图时，才可能需要补读所属剧。
       if case .itemOnly = connection.filePreparation {
-        _ = try await read()
-        return
+        guard let item = try await read(), item.id == key.itemID else { return .work(nil) }
+        return .item(item)
       }
-      _ = try await cache.value(for: key, validate: self.scope.check) { [scope = self.scope] in
-        guard let item = try await read(), item.id == key.itemID else { return .unavailable }
+      let value = try await cache.value(for: key, validate: self.scope.check) { [scope = self.scope] in
+        guard let item = try await read(), item.id == key.itemID else { return .unavailable(workTMDBID: nil) }
         try scope.check()
         switch item.kind {
         case .episode:
-          guard let episode = await PlaybackMetadataLookup.episodeLookup(
-            for: item, media: nil, on: connection, scope: scope),
-            let context = episode.context(for: item, server: connection.serverName)
-          else { return .unavailable }
+          var seriesID: Int?
+          let episode = await PlaybackMetadataLookup.episodeLookup(
+            for: item, media: nil, on: connection, scope: scope, foundTMDBID: { seriesID = $0 })
+          guard let context = episode?.context(for: item, server: connection.serverName)
+          else { return .unavailable(workTMDBID: seriesID) }
           return .episode(context)
         case .movie:
-          guard let identity = PlaybackMetadataLookup.lookupMedia(externalIDs: item.externalIDs, type: "电影")?.identity,
+          let media = PlaybackMetadataLookup.lookupMedia(externalIDs: item.externalIDs, type: "电影")
+          guard let identity = media?.identity,
             let result = await PlaybackMetadataLookup.movieResolution(for: item, scope: scope)
-          else { return .unavailable }
+          else { return .unavailable(workTMDBID: media?.tmdb_id) }
           return .movie(identity, result)
         case .series, .other:
-          return .unavailable
+          return .unavailable(workTMDBID: nil)
         }
       }
+      return .work(value.workTMDBID)
     }
   }
 }

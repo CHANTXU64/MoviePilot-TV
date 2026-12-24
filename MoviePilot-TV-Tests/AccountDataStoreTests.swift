@@ -1146,6 +1146,24 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertNil(try shelfStore.loadState()?.snapshot, "移除账号 A 应同步清除其主屏货架快照")
   }
 
+  func testLibraryRecognitionSettingsAndHistoryAreRemovedWithTheirAccount() async throws {
+    await configureAdmin(owner: ownerA)
+    let manager = launch()
+    _ = try await manager.login(username: "admin", password: "secret", serverURL: server)
+    let row = try XCTUnwrap(manager.store.index.account(manager.recordID))
+    let account = manager.current.accountData
+    account.setBool(false, for: .autoRecognizeLibraryItems)
+    let history = manager.current.sessionScope.libraryRecognition
+    history.record(123, key: "test", account: account)
+    let file = manager.accountData.playbackMemory.file(.libraryRecognitionHistory, profile: row.profileKey)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    let key = AccountPreferenceID.autoRecognizeLibraryItems.storageKey(profileKey: row.profileKey)
+    XCTAssertEqual(defaults.object(forKey: key) as? Bool, false)
+    XCTAssertTrue(manager.removeAccount(row))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    XCTAssertNil(defaults.object(forKey: key))
+  }
+
   func testPreferenceChangesPublishOnlyMatchingKeysAndTriggerSystemViewModelRefresh() async throws {
     await configureAdmin(owner: ownerA)
     let manager = launch()

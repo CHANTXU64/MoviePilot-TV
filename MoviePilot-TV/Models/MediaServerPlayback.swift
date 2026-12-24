@@ -362,6 +362,8 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
 
   /// 服务器自己的条目 ID
   let id: String
+  /// 媒体服务器上的添加日期，不采用影片首映日期。
+  var addedAt: Date?
   var partCount: Int?
   /// 分卷列表明确指定的该段媒体源；不参与整部作品的选版记忆。
   var partMediaSourceID: String?

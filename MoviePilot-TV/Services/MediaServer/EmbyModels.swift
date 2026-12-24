@@ -171,6 +171,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
   /// 服务器上的文件路径。列表接口要在 `Fields` 里点名才给。
   let path: String?
   let premiereDate: String?
+  let dateCreated: String?
   /// 单集所属的剧。
   let seriesID: String?
   /// 以下是播放界面的展示信息，MoviePilot 没有时才用（见 `PlaybackMetadata`）。简介在列表接口里要点名才给。
@@ -198,6 +199,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     case providerIDs = "ProviderIds"
     case path = "Path"
     case premiereDate = "PremiereDate"
+    case dateCreated = "DateCreated"
     case seriesID = "SeriesId"
     case overview = "Overview"
     case communityRating = "CommunityRating"
@@ -228,6 +230,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     locationType = try? container.decodeIfPresent(String.self, forKey: .locationType)
     providerIDs = try? container.decodeIfPresent([String: String].self, forKey: .providerIDs)
     path = try? container.decodeIfPresent(String.self, forKey: .path)
+    dateCreated = try? container.decodeIfPresent(String.self, forKey: .dateCreated)
     premiereDate = try? container.decodeIfPresent(String.self, forKey: .premiereDate)
     seriesID = try? container.decodeIfPresent(String.self, forKey: .seriesID)
     overview = try? container.decodeIfPresent(String.self, forKey: .overview)
@@ -294,6 +297,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
       officialRating: officialRating,
       posterURL: posterURL(kind: kind, image: image),
       thumbnailURL: thumbnailURL(kind: kind, image: image))
+    item.addedAt = dateCreated.flatMap(EmbyDate.parse)
     item.partCount = partCount
     return item
   }

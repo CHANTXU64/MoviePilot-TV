@@ -39,6 +39,7 @@ final class SessionScope {
   let mediaPreloader: MediaPreloader
   let imageWarmer: MPImageWarmer
   let playbackCoordinator: PlaybackCoordinator
+  let libraryRecognition = LibraryRecognitionHistory()
   private(set) var episodeTrial: EpisodeTrialService
 
   // MARK: - 短暂内存缓存 (提升二级页面和分季组件流畅度)

@@ -206,6 +206,48 @@ final class AccountSwitchingTests: XCTestCase {
     PlaybackServerPool(apiService: manager.current, mediaServerSession: await familySession(status: status))
   }
 
+  func testLibraryCardUsesCurrentFamilyConnectionBeforeHomePoll() async throws {
+    let manager = launch()
+    try login(manager, id: 1)
+    try login(manager, id: 2)
+    let session = await familySession()
+    let api = manager.current
+    defer { api.invalidate() }
+    api.makePlaybackCoordinatorForTesting = {
+      PlaybackCoordinator(apiService: $0, mediaServerSession: session, isEnabledInSettings: { true })
+    }
+    await stub.respond("/mediaserver/latest", json: "[]")
+    await stub.respond("/mediaserver/playing", json: "[]")
+    await stub.respond("/Users/personal/Items", json:
+      #"{"Items":[{"Id":"42","Type":"Movie","Name":"新片","ProviderIds":{"Tmdb":"123"}}],"TotalRecordCount":1}"#)
+    let home = HomeViewModel(apiService: api)
+    await home.refreshData()
+    let original = try XCTUnwrap(home.mediaServerDestination(named: "Living"))
+    let library = MediaLibraryServer(name: "Living", destination: original)
+    let before = try XCTUnwrap(home.playableServer(for: library))
+    let catalog = try await api.sessionScope.playbackCoordinator.playbackServerCatalog()
+    let direct = try XCTUnwrap(catalog.playableServer(named: "Living"))
+    XCTAssertEqual(direct.access, .embyDirect)
+    XCTAssertEqual(direct.destination, before.destination)
+    XCTAssertNotEqual(direct.identity, before.identity)
+    let card = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(
+      #"{"id":"42","item_id":"42","title":"新片","type":"电影","server_type":"emby"}"#.utf8))
+    let handler = MediaActionHandler(apiService: api)
+    guard case .detail(let target) = await home.cardDestination(
+      for: card, server: "Living", origin: original, using: handler, source: nil)
+    else { return XCTFail("切换到个人直连后，不等首页轮询也能打开卡片") }
+    XCTAssertEqual(target.tmdb_id, 123)
+    XCTAssertNil(target.nameRecognitionCheck)
+    await home.loadLibraryLinks(for: [card], on: before)
+    XCTAssertTrue(home.hasConfirmedLink(for: card, server: "Living"))
+    let reads = await stub.calls(under: "/Users/personal/Items")
+    XCTAssertEqual(reads.count, 2)
+    await stub.respond("/mediaserver/clients", json: #"[{"name":"Living","type":"jellyfin"}]"#)
+    _ = try await api.sessionScope.playbackCoordinator.playbackServerCatalog(forceRefresh: true)
+    let old = await home.cardDestination(for: card, server: "Living", origin: original, using: handler, source: nil)
+    XCTAssertNil(old, "同名服务器真的换了，旧编号不能复用")
+  }
+
   func testHomeKeepsBothRowsWhenSwitchingToDirectUntilTheDestinationChanges() async throws {
     let manager = launch()
     try login(manager, id: 1)

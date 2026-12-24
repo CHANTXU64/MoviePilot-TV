@@ -14168,7 +14168,8 @@ extension PlaybackCoordinatorTests {
     let card = try XCTUnwrap(home.latestMedia.first)
     XCTAssertEqual(card.playbackKind, .series)
     XCTAssertFalse(home.opensMediaServerApp(card, server: "emby"))
-    try await waitUntil { home.playsDirectly(card, server: "emby") }
+    await home.focusCard(card, server: "emby", origin: nil)
+    XCTAssertTrue(home.playsDirectly(card, server: "emby"))
     let destination = await home.cardDestination(
       for: card, server: "emby", origin: home.mediaServerDestination(named: "emby"),
       using: MediaActionHandler(apiService: service), source: nil)
@@ -14216,9 +14217,9 @@ extension PlaybackCoordinatorTests {
   func testPreloadedLatestLinksKeepConfirmation() async throws {
     let (home, own, guessed) = try await makeLatestCardHome(listsLatestItems: true)
     let handler = MediaActionHandler(apiService: try XCTUnwrap(services.last))
-    try await waitUntil {
-      home.libraryLink(for: own, server: "a") != nil && home.libraryLink(for: guessed, server: "a") != nil
-    }
+    try await waitUntil { home.libraryLink(for: own, server: "a") != nil }
+    XCTAssertNil(home.libraryLink(for: guessed, server: "a"))
+    XCTAssertEqual(titleSearchCount(), 0, "预读只取外部编号")
     let itemReads = embyItemReadCount()
 
     let ownTarget = try await detailTarget(
@@ -14256,6 +14257,9 @@ extension PlaybackCoordinatorTests {
     let itemReads = embyItemReadCount()
     await page.loadLibraryLinks(using: home, on: server)
     XCTAssertEqual(home.libraryLink(for: own, server: "a"), .detail(tmdbID: 222, mediaType: "电影"))
+    XCTAssertNil(home.libraryLink(for: guessed, server: "a"))
+    XCTAssertEqual(titleSearchCount(), 0)
+    await home.focusCard(guessed, server: "a", origin: destination)
     XCTAssertEqual(home.libraryLink(for: guessed, server: "a"), .detail(tmdbID: 444, mediaType: "电影"))
     XCTAssertEqual(embyItemReadCount(), itemReads + 1, "一页只读一次")
     await page.loadLibraryLinks(using: home, on: server)
@@ -14279,7 +14283,8 @@ extension PlaybackCoordinatorTests {
     let gate = DispatchSemaphore(value: 0)
     defer { gate.signal() }
     PlaybackURLProtocol.stub.configure { $0.mediaDetailGates["/api/v1/media/search"] = gate }
-    let row = Task { await home.loadLibraryLinks(for: [guessed, own], on: server) }
+    await home.loadLibraryLinks(for: [guessed, own], on: server)
+    let row = Task { await home.focusCard(guessed, server: "a", origin: destination) }
     try await waitUntil {
       PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/media/search" }
     }
@@ -14342,10 +14347,9 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(again.libraryJumpSnapshot?.isConfirmedByNavigation, true)
   }
 
-  /// 读列表那批链接还在识别时，详情页核对出按片名识别的编号认错：这批结果不能再把它写回卡片。
+  /// 聚焦识别尚未结束时，详情页排除的编号不能再写回卡片。
   func testRejectionDuringLinkBatchKeepsRejectedLinkOut() async throws {
     let (home, _, guessed) = try await makeLatestCardHome(listsLatestItems: false)
-    let handler = MediaActionHandler(apiService: try XCTUnwrap(services.last))
     let service = try XCTUnwrap(services.last)
     let gate = DispatchSemaphore(value: 0)
     let host = "lan.playback-tests.local"
@@ -14358,9 +14362,8 @@ extension PlaybackCoordinatorTests {
     defer { gate.signal() }
 
     await home.refreshData(includeContinueWatching: false)
-    try await waitUntil {
-      PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/media/search" }
-    }
+    let recognition = Task { await home.focusCard(guessed, server: "a", origin: nil) }
+    try await waitUntil { self.titleSearchCount() == 1 }
 
     let origin = MediaRecognitionOrigin(identity: nil, title: guessed.title, year: guessed.subtitle, type: guessed.type)
     let check = try XCTUnwrap(
@@ -14370,15 +14373,14 @@ extension PlaybackCoordinatorTests {
     try await Task.sleep(for: .milliseconds(50))
 
     gate.signal()
-    try await Task.sleep(for: .milliseconds(300))
+    await recognition.value
     XCTAssertNotEqual(
       home.libraryLink(for: guessed, server: "a"), .detail(tmdbID: 444, mediaType: "电影"),
       "认错的编号不能被那批识别写回")
   }
 
-  /// 「最近添加」已有补图后，若 TMDB 对应关系暂时不可用且按片名重新查回空路径，
-  /// 必须把旧路径和旧 URL 一起保留，不能写进空路径导致卡片和详情占位都取不到图。
-  func testLatestPosterFallbackKeepsPreviousPathAndURLWhenUnlinkedLookupReturnsEmptyPath() async throws {
+  /// 关闭应用内播放后，已有的有效海报和原路径保留，缺图不触发片名重查。
+  func testLatestPosterFallbackKeepsPreviousPathAndURLWithoutNewRecognition() async throws {
     let (home, own, _) = try await makeLatestCardHome(listsLatestItems: true)
     try await waitUntil {
       home.libraryLink(for: own, server: "a") == .detail(tmdbID: 222, mediaType: "电影")
@@ -14395,19 +14397,9 @@ extension PlaybackCoordinatorTests {
     let initialURL = try XCTUnwrap(home.posterFallbackURL(for: own, server: "a"))
     XCTAssertTrue(initialURL.absoluteString.contains("own-poster.jpg"))
 
-    // 令条目暂时处于 link == nil，按片名重查返回空 poster_path。
     UserDefaults.standard.set(false, forKey: PlaybackPreferences.inAppPlaybackKey)
-    PlaybackURLProtocol.stub.configure {
-      $0.mediaDetails["/api/v1/media/search"] =
-        #"[{"tmdb_id":999,"source":"themoviedb","media_id":"999","title":"测试电影","type":"电影"}]"#
-      $0.mediaDetails["/api/v1/media/999"] =
-        #"{"tmdb_id":999,"source":"themoviedb","media_id":"999","title":"测试电影","type":"电影","poster_path":""}"#
-    }
-    let fallbackReload = try XCTUnwrap(home.loadPosterFallback(for: own, server: "a"))
-    await fallbackReload.value
-    XCTAssertTrue(
-      PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/media/999" },
-      "应实际完成一次按片名重查详情的补图请求")
+    await home.loadPosterFallback(for: own, server: "a")?.value
+    XCTAssertEqual(titleSearchCount(), 0)
 
     XCTAssertEqual(
       home.posterFallbackSource(for: own, server: "a"), .mediaPoster(originalPath),
@@ -14445,6 +14437,8 @@ extension PlaybackCoordinatorTests {
       }
     }
     let service = makeService()
+    service.accountData.setData(nil, for: .libraryRecognitionHistory)
+    service.accountData.setData(nil, for: .autoRecognizeLibraryItems)
     services.append(service)
     service.makePlaybackCoordinatorForTesting = {
       PlaybackCoordinator(
@@ -14465,6 +14459,255 @@ extension PlaybackCoordinatorTests {
   private func detailTarget(_ destination: HomeViewModel.CardDestination?) throws -> MediaInfo {
     if case .detail(let target) = destination { return target }
     return try XCTUnwrap(nil as MediaInfo?, "应打开详情页，实际为 \(String(describing: destination))")
+  }
+
+  func testLargeLibraryDoesNotSearchOnLoadMissingPosterOrQuickFocus() async throws {
+    backendVersion = "v3.2.10"
+    let (home, _, _) = try await makeLatestCardHome(listsLatestItems: false)
+    let api = try XCTUnwrap(services.last)
+    let origin = try XCTUnwrap(home.mediaServerDestination(named: "a"))
+    let libraryServer = MediaLibraryServer(name: "a", destination: origin)
+    let target = try XCTUnwrap(home.playableServer(for: libraryServer))
+    let cards = (1...48).map { #"{"item_id":"\#($0)","item_type":"Movie","title":"IMG_\#($0)","media_type":"电影"}"# }
+    PlaybackURLProtocol.stub.configure { stub in
+      for id in 1...48 { stub.items["lan.playback-tests.local|\(id)"] = Self.movie(id: String(id), tmdb: nil) }
+      stub.mediaDetails["/api/v1/mediaserver/browse"] =
+        #"{"success":true,"data":{"items":[\#(cards.joined(separator: ","))],"total_count":1000,"has_more":true,"next_start_index":48}}"#
+      stub.mediaDetails["/api/v1/mediaserver/filters"] = #"{"success":true,"data":{}}"#
+      stub.mediaDetails["/api/v1/media/search"] = "[]"
+      stub.mediaDetails["/api/v1/media/recognize"] = #"{"media_info":null}"#
+    }
+    let info = try JSONDecoder().decode(
+      MediaServerLibrary.self, from: Data(#"{"id":"1","name":"私人视频","type":"电影","server_type":"emby"}"#.utf8))
+    let page = MediaLibraryBrowseViewModel(
+      request: MediaLibraryBrowseRequest(library: MediaLibrary(server: libraryServer, info: info)), apiService: api)
+    await page.loadInitialData()
+    try await waitUntil { page.paginator.items.count == 48 }
+    let reads = embyItemReadCount()
+    await page.loadLibraryLinks(using: home, on: target)
+    XCTAssertEqual(embyItemReadCount(), reads + 1)
+    XCTAssertTrue(page.paginator.hasMore)
+    XCTAssertNil(api.accountData.data(for: .libraryRecognitionHistory), "列表和预读编号都不写识别记录")
+    for item in page.paginator.items { await home.loadPosterFallback(for: item, server: "a")?.value }
+    let first = try XCTUnwrap(page.paginator.items.first)
+    let focus = Task { await home.focusCard(first, server: "a", origin: origin) }
+    try await Task.sleep(for: .milliseconds(60))
+    focus.cancel()
+    await focus.value
+    XCTAssertEqual(titleSearchCount(), 0)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/media/recognize" })
+    XCTAssertFalse(home.playsDirectly(first, server: "a"))
+    await home.focusCard(first, server: "a", origin: origin)
+    XCTAssertTrue(home.playsDirectly(first, server: "a"))
+    XCTAssertEqual(titleSearchCount(), 1)
+    XCTAssertEqual(embyItemReadCount(), reads + 1)
+  }
+
+  func testExplicitDetailsRetryAfterFailureAndWorkWithAutomaticRecognitionOff() async throws {
+    let (home, _, _) = try await makeLatestCardHome(listsLatestItems: false)
+    let api = try XCTUnwrap(services.last)
+    let handler = MediaActionHandler(apiService: api)
+    let settings = SystemViewModel(apiService: api)
+    defer { settings.autoRecognizeLibraryItems = true }
+    let item = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(
+      #"{"id":"800","title":"同名电影","type":"电影","server_type":"emby"}"#.utf8))
+    let origin = try XCTUnwrap(home.mediaServerDestination(named: "a"))
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/media/search"] = nil
+      $0.mediaDetails["/api/v1/media/recognize"] = nil
+    }
+    let first = await home.continueWatchingDetailTarget(
+      for: item, server: "a", origin: origin, using: handler, source: nil)
+    XCTAssertNil(first)
+    XCTAssertEqual(handler.tmdbRecognitionFailureCount, 1)
+    XCTAssertFalse(handler.showTMDBNotFoundAlert)
+    XCTAssertNil(api.accountData.data(for: .libraryRecognitionHistory), "网络错误不能持久化成未匹配")
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/media/search"] = "[]"
+      $0.mediaDetails["/api/v1/media/recognize"] = #"{"media_info":null}"#
+    }
+    let retry = await home.continueWatchingDetailTarget(
+      for: item, server: "a", origin: origin, using: handler, source: nil)
+    XCTAssertNil(retry)
+    XCTAssertEqual(titleSearchCount(), 2, "用户选择详情不受网络退避限制")
+    XCTAssertTrue(handler.showTMDBNotFoundAlert)
+    handler.showTMDBNotFoundAlert = false
+    settings.autoRecognizeLibraryItems = false
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/media/search"] = #"[{"tmdb_id":444,"title":"同名电影","type":"电影"}]"#
+    }
+    let target = try detailTarget(await home.cardDestination(
+      for: item, server: "a", origin: origin, using: handler, source: nil))
+    XCTAssertEqual(target.tmdb_id, 444)
+    XCTAssertEqual(titleSearchCount(), 3, "明确要求详情时跳过自动开关和未命中缓存")
+    let repeated = await home.continueWatchingDetailTarget(
+      for: item, server: "a", origin: origin, using: handler, source: nil)
+    XCTAssertEqual(repeated?.tmdb_id, 444)
+    XCTAssertEqual(titleSearchCount(), 3, "已匹配的编号可复用")
+    XCTAssertFalse(handler.showTMDBNotFoundAlert)
+  }
+
+  func testMissingArtReusesRecognitionAcrossLaunchWithoutTitleSearchOrFileRead() async throws {
+    let (home, _, item) = try await makeLatestCardHome(listsLatestItems: false)
+    let matched = try await home.recognizeManually(item, server: "a", origin: nil)
+    XCTAssertTrue(matched)
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/media/444"] =
+        #"{"tmdb_id":444,"title":"同名电影","type":"电影","poster_path":"/movie.jpg","backdrop_path":"/still.jpg"}"#
+    }
+    let next = makeSessionOwnedPlaybackService()
+    services.append(next)
+    let reopened = HomeViewModel(apiService: next)
+    await reopened.refreshData(includeContinueWatching: false)
+    let files = embyItemReadCount()
+    await reopened.loadPosterFallback(for: item, server: "a")?.value
+    reopened.loadContinueWatchingPosterFallback(for: item, server: "a")
+    try await waitUntil { reopened.continueWatchingPosterFallbackSource(for: item, server: "a") == .backdrop("/still.jpg") }
+    XCTAssertEqual(reopened.posterFallbackSource(for: item, server: "a"), .mediaPoster("/movie.jpg"))
+    XCTAssertEqual(titleSearchCount(), 1)
+    XCTAssertEqual(embyItemReadCount(), files)
+    XCTAssertTrue(playbackTokens("/Items/800").isEmpty)
+  }
+
+  func testMissingResumeArtworkFollowsBatchedServerIdentityWithoutFocus() async throws {
+    let (home, own, _) = try await makeLatestCardHome(listsLatestItems: false)
+    let api = try XCTUnwrap(services.last)
+    let library = MediaLibraryServer(name: "a", destination: try XCTUnwrap(home.mediaServerDestination(named: "a")))
+    PlaybackURLProtocol.stub.configure { $0.mediaDetails["/api/v1/media/222"] = Self.mpMovieDetail }
+    home.loadContinueWatchingPosterFallback(for: own, server: "a")
+    await home.loadLibraryLinks(for: [own], on: try XCTUnwrap(home.playableServer(for: library)))
+    try await waitUntil { home.continueWatchingPosterFallbackURL(for: own, server: "a") != nil }
+    XCTAssertEqual(titleSearchCount(), 0)
+    XCTAssertNil(api.accountData.data(for: .libraryRecognitionHistory), "已有服务器编号无需建立识别记录")
+  }
+
+  func testFocusAndPressJoinOneRecognition() async throws {
+    let (home, own, guessed) = try await makeLatestCardHome(listsLatestItems: true)
+    let handler = MediaActionHandler(apiService: try XCTUnwrap(services.last))
+    try await waitUntil { home.hasConfirmedLink(for: own, server: "a") }
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.mediaDetailGates["/api/v1/media/search"] = gate }
+    let focus = Task { await home.focusCard(guessed, server: "a", origin: nil) }
+    try await waitUntil { self.titleSearchCount() == 1 }
+    let press = Task { await home.cardDestination(for: guessed, server: "a", using: handler, source: nil) }
+    try await waitUntil { handler.isRecognizingTmdb }
+    gate.signal()
+    let target = try detailTarget(await press.value)
+    await focus.value
+    XCTAssertEqual(target.tmdb_id, 444)
+    XCTAssertEqual(titleSearchCount(), 1)
+    XCTAssertEqual(home.libraryLink(for: guessed, server: "a")?.tmdbID, 444)
+  }
+
+  func testRecognitionCutoffSurvivesRelaunchAndManualLookupBypassesMiss() async throws {
+    let (home, _, guessed) = try await makeLatestCardHome(listsLatestItems: false)
+    let api = try XCTUnwrap(services.last)
+    let handler = MediaActionHandler(apiService: api)
+    let day: TimeInterval = 86400
+    let added = try XCTUnwrap(EmbyDate.parse("2025-01-01T00:00:00Z"))
+    let history = api.sessionScope.libraryRecognition
+    history.now = { added.addingTimeInterval(day * 29) }
+    PlaybackURLProtocol.stub.configure {
+      $0.items["lan.playback-tests.local|800"] =
+        #"{"Id":"800","Type":"Movie","DateCreated":"2025-01-01T00:00:00.0000000Z"}"#
+      $0.mediaDetails["/api/v1/media/search"] = "[]"
+      $0.mediaDetails["/api/v1/media/recognize"] = #"{"media_info":null}"#
+    }
+    let library = MediaLibraryServer(name: "a", destination: try XCTUnwrap(home.mediaServerDestination(named: "a")))
+    await home.loadLibraryLinks(for: [guessed], on: try XCTUnwrap(home.playableServer(for: library)))
+    let request = try XCTUnwrap(PlaybackURLProtocol.stub.requests().first { $0.url.path.hasSuffix("/Items") })
+    XCTAssertTrue(request.url.absoluteString.contains("DateCreated"))
+    for age in [29, 29, 30, 40] {
+      history.now = { added.addingTimeInterval(day * Double(age)) }
+      guard case .play = await home.cardDestination(for: guessed, server: "a", using: handler, source: nil)
+      else { return XCTFail("未识别的文件应能播放") }
+      XCTAssertEqual(titleSearchCount(), age < 30 ? 1 : 2)
+    }
+    let stored = try XCTUnwrap(api.accountData.data(for: .libraryRecognitionHistory))
+    XCTAssertFalse(String(decoding: stored, as: UTF8.self).contains(guessed.title))
+    let next = makeSessionOwnedPlaybackService()
+    let reopened = HomeViewModel(apiService: next)
+    await reopened.refreshData(includeContinueWatching: false)
+    guard case .play = await reopened.cardDestination(
+      for: guessed, server: "a", using: MediaActionHandler(apiService: next), source: nil)
+    else { return XCTFail("重启后仍可播放") }
+    XCTAssertEqual(titleSearchCount(), 2)
+    let miss = try await home.recognizeManually(guessed, server: "a", origin: library.destination)
+    XCTAssertFalse(miss)
+    _ = await home.cardDestination(for: guessed, server: "a", using: handler, source: nil)
+    XCTAssertEqual(titleSearchCount(), 3, "手动未匹配不能重启自动周期")
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/media/search"] = #"[{"tmdb_id":555,"title":"同名电影","type":"电影"}]"#
+    }
+    let hit = try await home.recognizeManually(guessed, server: "a", origin: library.destination)
+    XCTAssertTrue(hit)
+    XCTAssertEqual(titleSearchCount(), 4)
+    let target = try detailTarget(await home.cardDestination(for: guessed, server: "a", using: handler, source: nil))
+    XCTAssertEqual(target.tmdb_id, 555)
+    XCTAssertEqual(titleSearchCount(), 4)
+  }
+
+  func testRecognitionDisabledStillAllowsManualSearchAndServerCorrection() async throws {
+    let (home, own, guessed) = try await makeLatestCardHome(listsLatestItems: true)
+    let api = try XCTUnwrap(services.last)
+    let settings = SystemViewModel(apiService: api)
+    XCTAssertTrue(settings.autoRecognizeLibraryItems)
+    settings.autoRecognizeLibraryItems = false
+    defer { settings.autoRecognizeLibraryItems = true }
+    XCTAssertFalse(SystemViewModel(apiService: api).autoRecognizeLibraryItems)
+    try await waitUntil { home.hasConfirmedLink(for: own, server: "a") }
+    await home.focusCard(guessed, server: "a", origin: nil)
+    guard case .play = await home.cardDestination(
+      for: guessed, server: "a", using: MediaActionHandler(apiService: api), source: nil)
+    else { return XCTFail("关闭自动识别后应播放原文件") }
+    XCTAssertEqual(titleSearchCount(), 0)
+    let hit = try await home.recognizeManually(guessed, server: "a", origin: nil)
+    XCTAssertTrue(hit)
+    XCTAssertEqual(home.libraryLink(for: guessed, server: "a")?.tmdbID, 444)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["lan.playback-tests.local|800"] = Self.movie(id: "800", tmdb: "555")
+    }
+    await home.refreshData(includeContinueWatching: false)
+    try await waitUntil { home.hasConfirmedLink(for: guessed, server: "a") }
+    XCTAssertEqual(home.libraryLink(for: guessed, server: "a")?.tmdbID, 555)
+    XCTAssertEqual(titleSearchCount(), 1)
+  }
+
+  func testOldMediaRecognitionFailureIsRetriedAndRenamingRestartsLookup() async throws {
+    let (home, _, guessed) = try await makeLatestCardHome(listsLatestItems: false)
+    let api = try XCTUnwrap(services.last)
+    let history = api.sessionScope.libraryRecognition
+    let date = Date()
+    history.now = { date }
+    let handler = MediaActionHandler(apiService: api)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["lan.playback-tests.local|800"] = #"{"Id":"800","Type":"Movie","DateCreated":"2000-01-01T00:00:00Z"}"#
+      $0.mediaDetails["/api/v1/media/search"] = nil
+      $0.mediaDetails["/api/v1/media/recognize"] = nil
+    }
+    _ = await home.cardDestination(for: guessed, server: "a", using: handler, source: nil)
+    XCTAssertEqual(titleSearchCount(), 1)
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/media/search"] = "[]"
+      $0.mediaDetails["/api/v1/media/recognize"] = #"{"media_info":null}"#
+    }
+    _ = await home.cardDestination(for: guessed, server: "a", using: handler, source: nil)
+    XCTAssertEqual(titleSearchCount(), 1, "暂时失败应退避")
+    history.now = { date.addingTimeInterval(301) }
+    _ = await home.cardDestination(for: guessed, server: "a", using: handler, source: nil)
+    XCTAssertEqual(titleSearchCount(), 2, "网络错误不能当成最后一次无匹配")
+    history.now = { date.addingTimeInterval(31 * 86400) }
+    _ = await home.cardDestination(for: guessed, server: "a", using: handler, source: nil)
+    XCTAssertEqual(titleSearchCount(), 2)
+    let renamed = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(
+      #"{"id":"800","item_id":"800","title":"已改名","type":"电影","server_type":"emby"}"#.utf8))
+    _ = await home.cardDestination(for: renamed, server: "a", using: handler, source: nil)
+    XCTAssertEqual(titleSearchCount(), 3, "同一条目改名后按新输入再试")
+  }
+
+  private func titleSearchCount() -> Int {
+    PlaybackURLProtocol.stub.requests().filter { $0.url.path == "/api/v1/media/search" }.count
   }
 
   private func embyItemReadCount() -> Int {
@@ -16718,18 +16961,100 @@ extension PlaybackCoordinatorTests {
     try await waitUntil { coordinator.prewarmStateForTesting(target) == state }
   }
 
+  private func makeResumeHomeForArtwork(matchingEpisode: Bool) async throws -> (HomeViewModel, MediaServerPlayItem) {
+    enableInAppPlaybackPreferenceForTest()
+    configureResumableEpisode()
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/mediaserver/playing"] =
+        #"[{"id":"card","item_id":"e1","title":"原剧","type":"电视剧","server_type":"emby","percent":22}]"#
+      $0.mediaDetails["/api/v1/media/100"] =
+        #"{"tmdb_id":100,"source":"themoviedb","type":"电视剧","title":"MP 剧名","backdrop_path":"/series-100.jpg"}"#
+      if !matchingEpisode { $0.tmdbEpisodes["/api/v1/tmdb/100/1"] = "[]" }
+    }
+    let service = makeSessionOwnedPlaybackService()
+    services.append(service)
+    service.accountData.setData(nil, for: .autoRecognizeLibraryItems)
+    let home = HomeViewModel(apiService: service)
+    await home.refreshContinueWatching()
+    let card = try XCTUnwrap(home.continueWatching.first)
+    home.loadContinueWatchingPosterFallback(for: card, server: "emby")
+    return (home, card)
+  }
+
+  func testLibraryFocusSharesSlowEpisodePrewarmAndCachedResultWithArtwork() async throws {
+    let (home, card) = try await makeResumeHomeForArtwork(matchingEpisode: true)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.mediaDetailGates["/api/v1/media/100"] = gate }
+    let origin = try XCTUnwrap(home.mediaServerDestination(named: "emby"))
+    let focus = Task { await home.focusCard(card, server: "emby", origin: origin, resume: true) }
+    try await waitUntil { self.mediaDetailReads() == 1 }
+    // 让预热跨过识别时限，补图应等待同一次查询。
+    try await Task.sleep(for: .milliseconds(300))
+    PlaybackURLProtocol.stub.configure { $0.mediaDetailGates["/api/v1/media/100"] = nil }
+    gate.signal()
+    await focus.value
+    try await waitUntil {
+      home.continueWatchingPosterFallbackSource(for: card, server: "emby") == .backdrop("/series-100.jpg")
+    }
+    await home.focusCard(card, server: "emby", origin: origin, resume: true)
+    XCTAssertEqual(playbackTokens("/Items/e1").count, 1)
+    XCTAssertEqual(seriesItemReads(), 1)
+    XCTAssertEqual(mediaDetailReads(), 1)
+    XCTAssertEqual(titleSearchCount(), 0)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/PlaybackInfo") })
+  }
+
+  func testLibraryFocusUsesSeriesForArtworkEvenWhenEpisodeHasNoQueue() async throws {
+    let (home, card) = try await makeResumeHomeForArtwork(matchingEpisode: false)
+    await home.focusCard(card, server: "emby", origin: nil, resume: true)
+    try await waitUntil {
+      home.continueWatchingPosterFallbackSource(for: card, server: "emby") == .backdrop("/series-100.jpg")
+    }
+    XCTAssertEqual(playbackTokens("/Items/e1").count, 1)
+    XCTAssertEqual(seriesItemReads(), 1)
+    XCTAssertEqual(titleSearchCount(), 0)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/media/12" })
+  }
+
+  func testLibraryFocusPrewarmsWhenRecognitionIsTurnedOff() async throws {
+    let (home, _, card) = try await makeLatestCardHome(listsLatestItems: false)
+    let settings = SystemViewModel(apiService: try XCTUnwrap(services.last))
+    settings.autoRecognizeLibraryItems = false
+    defer { settings.autoRecognizeLibraryItems = true }
+    await home.focusCard(card, server: "a", origin: nil, resume: true)
+    XCTAssertEqual(playbackTokens("/Items/800").count, 1)
+    XCTAssertEqual(titleSearchCount(), 0)
+  }
+
+  func testLibraryFocusCancellationAfterPrewarmStopsOnlyThatCardsRecognition() async throws {
+    let (home, _, card) = try await makeLatestCardHome(listsLatestItems: false)
+    func fileReads() -> Int {
+      PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/Items/800") }.count
+    }
+    let old = Task { await home.focusCard(card, server: "a", origin: nil, resume: true) }
+    try await waitUntil { fileReads() == 1 }
+    old.cancel()
+    await old.value
+    try await Task.sleep(for: .milliseconds(250))
+    XCTAssertEqual(titleSearchCount(), 0, "离开后不再按标题识别")
+    await home.focusCard(card, server: "a", origin: nil, resume: true)
+    XCTAssertEqual(titleSearchCount(), 1)
+    XCTAssertEqual(fileReads(), 2, "两次聚焦各读一次文件，没有编号时直接退回按标题识别")
+  }
+
   /// 聚焦停留后预热剧集上下文；同卡再聚焦不重复；起播命中后不再查 MoviePilot，也不提前请求播放信息或上报开始。
   func testFocusPrewarmLoadsEpisodeContextAndStartReusesIt() async throws {
     configureResumableEpisode()
     let coordinator = makeCoordinator(
       makeService(), prewarmTiming: PlaybackPrewarmTiming(focusDelay: .milliseconds(20)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitForPrewarm(coordinator, target, .hit)
     XCTAssertEqual(mediaDetailReads(), 1)
     XCTAssertEqual(seriesItemReads(), 1)
 
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { !coordinator.hasPendingPrewarmFocusForTesting }
     XCTAssertEqual(coordinator.prewarmStateForTesting(target), .hit, "同一张卡不重复预热")
     XCTAssertEqual(mediaDetailReads(), 1, "同一张卡不重复预热")
@@ -16757,8 +17082,8 @@ extension PlaybackCoordinatorTests {
     let coordinator = makeCoordinator(
       makeService(), prewarmTiming: PlaybackPrewarmTiming(focusDelay: .milliseconds(300)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
-    coordinator.focusPrewarm(nil)
+    coordinator.focusCard(target)
+    coordinator.focusCard(nil)
     XCTAssertFalse(coordinator.hasPendingPrewarmFocusForTesting, "移走焦点要停掉计时")
     try await Task.sleep(for: .milliseconds(600))
     XCTAssertTrue(PlaybackURLProtocol.stub.requests().isEmpty, "\(PlaybackURLProtocol.stub.requests())")
@@ -16773,10 +17098,10 @@ extension PlaybackCoordinatorTests {
     let coordinator = makeCoordinator(
       makeService(), prewarmTiming: PlaybackPrewarmTiming(focusDelay: .milliseconds(20)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { mediaDetailReads() == 1 }
 
-    coordinator.focusPrewarm(nil)
+    coordinator.focusCard(nil)
     XCTAssertFalse(coordinator.hasPendingPrewarmFocusForTesting)
     gate.signal()
     try await waitForPrewarm(coordinator, target, .hit)
@@ -16792,7 +17117,7 @@ extension PlaybackCoordinatorTests {
     let coordinator = makeCoordinator(
       makeService(), prewarmTiming: PlaybackPrewarmTiming(focusDelay: .milliseconds(20)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { mediaDetailReads() == 1 }
     XCTAssertEqual(coordinator.prewarmStateForTesting(target), .inFlight, "预热还在等 MoviePilot 详情")
 
@@ -16821,7 +17146,7 @@ extension PlaybackCoordinatorTests {
       makeService(),
       prewarmTiming: PlaybackPrewarmTiming(focusDelay: .milliseconds(20), contextTimeout: .milliseconds(200)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { mediaDetailReads() == 1 }
 
     let requested = ContinuousClock.now
@@ -16852,7 +17177,7 @@ extension PlaybackCoordinatorTests {
     let coordinator = makeCoordinator(
       makeService(), prewarmTiming: PlaybackPrewarmTiming(focusDelay: .milliseconds(20)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { mediaDetailReads() == 1 }
 
     coordinator.play(target, prewarm: true)
@@ -16875,7 +17200,7 @@ extension PlaybackCoordinatorTests {
     let coordinator = makeCoordinator(
       makeService(), prewarmTiming: PlaybackPrewarmTiming(focusDelay: .milliseconds(20)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { mediaDetailReads() == 1 }
     try await waitForPrewarm(coordinator, target, .cold)
 
@@ -16894,12 +17219,12 @@ extension PlaybackCoordinatorTests {
     let coordinator = makeCoordinator(
       makeService(), prewarmTiming: PlaybackPrewarmTiming(focusDelay: .milliseconds(20)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { mediaDetailReads() == 1 }
     try await waitForPrewarm(coordinator, target, .cold)
     XCTAssertEqual(mediaDetailReads(), 1, "查不到不算命中，也不写缓存")
 
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { mediaDetailReads() == 2 }
   }
 
@@ -16909,7 +17234,7 @@ extension PlaybackCoordinatorTests {
     let coordinator = makeCoordinator(
       makeService(), prewarmTiming: PlaybackPrewarmTiming(focusDelay: .milliseconds(20)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitForPrewarm(coordinator, target, .hit)
     XCTAssertEqual(mediaDetailReads(), 1)
 
@@ -16922,7 +17247,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(changes.count, 1, "回前台要发一次观看进度可能变了")
     XCTAssertEqual(coordinator.prewarmStateForTesting(target), .cold)
 
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { seriesItemReads() == 2 }
   }
 
@@ -16932,7 +17257,7 @@ extension PlaybackCoordinatorTests {
     let coordinator = makeCoordinator(
       makeService(), prewarmTiming: PlaybackPrewarmTiming(focusDelay: .milliseconds(500)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     XCTAssertTrue(coordinator.hasPendingPrewarmFocusForTesting)
 
     var changes = [WatchStateChange]()
@@ -16955,10 +17280,10 @@ extension PlaybackCoordinatorTests {
     let coordinator = makeCoordinator(
       makeService(), prewarmTiming: PlaybackPrewarmTiming(focusDelay: .milliseconds(20)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { mediaDetailReads() == 1 }
 
-    coordinator.focusPrewarm(nil)
+    coordinator.focusCard(nil)
     coordinator.episodeIndexRefreshes.send(100)
     gate.signal()
     // 等这一次加载真的跑完（它最后会读 TMDB 集列表），再看有没有因为作废又重读一遍。
@@ -16977,12 +17302,12 @@ extension PlaybackCoordinatorTests {
     let coordinator = makeCoordinator(
       makeService(), prewarmTiming: PlaybackPrewarmTiming(focusDelay: .milliseconds(20)), now: { clock })
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitForPrewarm(coordinator, target, .hit)
     XCTAssertEqual(seriesItemReads(), 1)
 
     clock += 601
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { seriesItemReads() == 2 }
   }
 
@@ -16991,7 +17316,7 @@ extension PlaybackCoordinatorTests {
     configureResumableEpisode()
     let coordinator = makeCoordinator(
       makeService(), prewarmTiming: PlaybackPrewarmTiming(focusDelay: .milliseconds(300)))
-    coordinator.focusPrewarm(.serverEpisode(serverName: "emby", itemID: "e1"))
+    coordinator.focusCard(.serverEpisode(serverName: "emby", itemID: "e1"))
     XCTAssertTrue(coordinator.hasPendingPrewarmFocusForTesting)
     coordinator.tearDown()
     XCTAssertFalse(coordinator.hasPendingPrewarmFocusForTesting)
@@ -17009,7 +17334,7 @@ extension PlaybackCoordinatorTests {
     let coordinator = makeCoordinator(
       service, prewarmTiming: PlaybackPrewarmTiming(focusDelay: .milliseconds(20)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { mediaDetailReads() == 1 }
     let sent = PlaybackURLProtocol.stub.requests().count
     service.invalidate()
@@ -17027,7 +17352,7 @@ extension PlaybackCoordinatorTests {
     let coordinator = makeCoordinator(
       service, prewarmTiming: PlaybackPrewarmTiming(focusDelay: .milliseconds(300)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     XCTAssertTrue(coordinator.hasPendingPrewarmFocusForTesting)
 
     // 同一会话里确认的版本低于应用内播放要求：可用性拒绝也要先停掉预热计时。
@@ -17044,7 +17369,7 @@ extension PlaybackCoordinatorTests {
     let coordinator = makeCoordinator(
       service, prewarmTiming: PlaybackPrewarmTiming(focusDelay: .milliseconds(20)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     XCTAssertTrue(coordinator.hasPendingPrewarmFocusForTesting, "预热计时已经排上")
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.5")
     XCTAssertTrue(coordinator.reporterForTesting.scope.canContinue, "同一会话改设置不该作废作用域")
@@ -17076,7 +17401,7 @@ extension PlaybackCoordinatorTests {
       makeService(),
       prewarmTiming: PlaybackPrewarmTiming(focusDelay: .milliseconds(20), metadataTimeout: .milliseconds(200)))
     let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/media/777" } }
 
     coordinator.play(target, prewarm: true)
@@ -17098,7 +17423,7 @@ extension PlaybackCoordinatorTests {
     let coordinator = makeCoordinator(
       makeService(), prewarmTiming: PlaybackPrewarmTiming(focusDelay: .milliseconds(20)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitForPrewarm(coordinator, target, .hit)
 
     PlaybackURLProtocol.stub.configure {
@@ -17127,7 +17452,7 @@ extension PlaybackCoordinatorTests {
     let coordinator = makeCoordinator(
       makeService(), prewarmTiming: PlaybackPrewarmTiming(focusDelay: .milliseconds(20)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitForPrewarm(coordinator, target, .hit)
 
     // 10 分钟缓存期内条目变回单集：预热拿到的是电影信息，不能交给这个入口。
@@ -17161,7 +17486,7 @@ extension PlaybackCoordinatorTests {
     let coordinator = makeCoordinator(
       service, prewarmTiming: PlaybackPrewarmTiming(focusDelay: .milliseconds(20)))
     let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitForPrewarm(coordinator, target, .hit)
     // 预热之后让 MoviePilot 详情读不到：起播只能用预热的结果，现查会退回服务器的片名。
     service.sessionScope.mediaDetailCache.invalidateAll()
@@ -17187,7 +17512,7 @@ extension PlaybackCoordinatorTests {
     configurePrewarmMovie()
     let coordinator = makeCoordinator(makeService(), prewarmTiming: .init(focusDelay: .milliseconds(5)))
     let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitForPrewarm(coordinator, target, .hit)
     configureResumableEpisode()
     await run(coordinator, target, prewarm: true)
@@ -17203,7 +17528,7 @@ extension PlaybackCoordinatorTests {
     configurePrewarmMovie()
     let coordinator = makeCoordinator(makeService(), prewarmTiming: .init(focusDelay: .milliseconds(5)))
     let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitForPrewarm(coordinator, target, .hit)
     PlaybackURLProtocol.stub.configure {
       $0.items["\(Self.lan)|e1"] = #"{"Id":"e1","Type":"Movie","Name":"Emby 新电影","ProviderIds":{"Tmdb":"888"}}"#
@@ -17222,7 +17547,7 @@ extension PlaybackCoordinatorTests {
     configurePrewarmMovie()
     let coordinator = makeCoordinator(makeService(), prewarmTiming: .init(focusDelay: .milliseconds(5)))
     let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitForPrewarm(coordinator, target, .hit)
     PlaybackURLProtocol.stub.configure { $0.items["\(Self.lan)|e1"] = Self.movie(id: "other") }
     await run(coordinator, target, prewarm: true)
@@ -17240,7 +17565,7 @@ extension PlaybackCoordinatorTests {
     let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "e1")
     func reading() -> Bool { PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/media/777" } }
     if warm {
-      coordinator.focusPrewarm(target)
+      coordinator.focusCard(target)
       try await waitUntil { reading() }
     }
     coordinator.play(target, prewarm: true)
@@ -17269,19 +17594,19 @@ extension PlaybackCoordinatorTests {
     PlaybackURLProtocol.stub.configure { $0.mediaDetailGate = gate }
     let coordinator = makeCoordinator(makeService(), prewarmTiming: .init(focusDelay: .milliseconds(500)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { mediaDetailReads() == 1 }
-    coordinator.focusPrewarm(nil)
+    coordinator.focusCard(nil)
     coordinator.episodeIndexRefreshes.send(100)
     XCTAssertEqual(coordinator.prewarmStateForTesting(target), .cold)
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     gate.signal()
     try await waitUntil {
       PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/tmdb/100/1" }
     }
     try await waitUntilStubRequestsSettle()
     XCTAssertTrue(coordinator.hasPendingPrewarmFocusForTesting)
-    coordinator.focusPrewarm(nil)
+    coordinator.focusCard(nil)
     XCTAssertEqual(seriesItemReads(), 1, "新焦点在计时到点前移走，作废的旧任务不应再发起整剧请求")
     XCTAssertEqual(coordinator.prewarmStateForTesting(target), .cold)
   }
@@ -17294,7 +17619,7 @@ extension PlaybackCoordinatorTests {
     let service = makeSessionOwnedPlaybackService()
     let coordinator = service.sessionScope.playbackCoordinator
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { mediaDetailReads() == 1 }
     let before = PlaybackURLProtocol.stub.requests().count
     replacePlaybackAccount(on: service, switchingUser: true)
@@ -17312,7 +17637,7 @@ extension PlaybackCoordinatorTests {
     configureResumableEpisode()
     let coordinator = makeCoordinator(makeService(), prewarmTiming: .init(focusDelay: .milliseconds(5)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitForPrewarm(coordinator, target, .hit)
     PlaybackURLProtocol.stub.configure {
       $0.items["\(Self.lan)|e1"] = #"{"Id":"e1","Type":"Episode","Name":"Emby 集名","SeriesId":"s1","SeriesName":"Emby 剧名","ParentIndexNumber":1,"IndexNumber":2,"ProviderIds":{"Tmdb":"12"},"RunTimeTicks":72000000000,"UserData":{"PlaybackPositionTicks":4200000000,"IsFavorite":true}}"#
@@ -17328,7 +17653,7 @@ extension PlaybackCoordinatorTests {
     try await waitForPrewarm(coordinator, target, .cold)
     XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains { "\($0.method) \($0.url.path)" == "POST /Users/u-admin/Items/e1/UserData" })
     let previousReads = seriesItemReads()
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitForPrewarm(coordinator, target, .hit)
     XCTAssertEqual(seriesItemReads(), previousReads + 1)
   }
@@ -17339,7 +17664,7 @@ extension PlaybackCoordinatorTests {
     let coordinator = makeCoordinator(makeService(), prewarmTiming: .init(focusDelay: .milliseconds(5)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
     if warm {
-      coordinator.focusPrewarm(target)
+      coordinator.focusCard(target)
       try await waitForPrewarm(coordinator, target, .hit)
     }
     PlaybackURLProtocol.stub.configure {
@@ -17380,7 +17705,7 @@ extension PlaybackCoordinatorTests {
       let coordinator = makeCoordinator(makeService(), prewarmTiming: .init(focusDelay: .milliseconds(5)))
       defer { coordinator.endCurrentSession() }
       let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-      coordinator.focusPrewarm(target)
+      coordinator.focusCard(target)
       try await waitForPrewarm(coordinator, target, .hit)
       PlaybackURLProtocol.stub.configure {
         $0.items["\(Self.lan)|e1"] =
@@ -17397,7 +17722,7 @@ extension PlaybackCoordinatorTests {
     configureResumableEpisode()
     let coordinator = makeCoordinator(makeService(), prewarmTiming: .init(focusDelay: .milliseconds(5)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitForPrewarm(coordinator, target, .hit)
     PlaybackURLProtocol.stub.configure {
       $0.items["\(Self.lan)|e1"] = #"{"Id":"e1","Type":"Episode","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":2,"ProviderIds":{"Tmdb":"11"}}"#
@@ -17425,7 +17750,7 @@ extension PlaybackCoordinatorTests {
     let service = makeService()
     let coordinator = makeCoordinator(service, prewarmTiming: .init(focusDelay: .milliseconds(5), contextTimeout: .milliseconds(150)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { mediaDetailReads() == 1 }
     service.mediaServerConfigCache.invalidateAll()
     PlaybackURLProtocol.stub.configure { $0.mediaServersGate = config }
@@ -17476,7 +17801,7 @@ extension PlaybackCoordinatorTests {
     PlaybackURLProtocol.stub.configure { $0.mediaDetailGate = gate }
     let coordinator = makeCoordinator(makeService(), prewarmTiming: .init(focusDelay: .milliseconds(5)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { mediaDetailReads() == 1 }
     coordinator.play(target, prewarm: true)
     let task = try XCTUnwrap(coordinator.resolveTaskForTesting)
@@ -17516,7 +17841,7 @@ extension PlaybackCoordinatorTests {
     let service = makeService()
     let coordinator = makeCoordinator(service, prewarmTiming: .init(focusDelay: .milliseconds(5)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitForPrewarm(coordinator, target, .hit)
     try await rotateCachedServerKey(service)
     configureReplacementSeries()
@@ -17542,7 +17867,7 @@ extension PlaybackCoordinatorTests {
     let service = makeService()
     let coordinator = makeCoordinator(service, prewarmTiming: .init(focusDelay: .milliseconds(5)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { mediaDetailReads() == 1 }
     try await rotateCachedServerKey(service)
     configureReplacementSeries()
@@ -17566,13 +17891,13 @@ extension PlaybackCoordinatorTests {
     let service = makeService()
     let coordinator = makeCoordinator(service, prewarmTiming: .init(focusDelay: .milliseconds(5)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { mediaDetailReads() == 1 }
     try await rotateCachedServerKey(service)
     configureReplacementSeries()
     _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
     XCTAssertEqual(coordinator.prewarmStateForTesting(target), .cold)
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitForPrewarm(coordinator, target, .hit)
     gate.signal()
     try await waitUntilStubRequestsSettle()
@@ -17589,7 +17914,7 @@ extension PlaybackCoordinatorTests {
     let service = makeService()
     let coordinator = makeCoordinator(service, prewarmTiming: .init(focusDelay: .milliseconds(5)))
     let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitForPrewarm(coordinator, target, .hit)
     PlaybackURLProtocol.stub.configure { $0.mediaServers = "[]" }
     _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
@@ -17740,7 +18065,7 @@ extension PlaybackCoordinatorTests {
       ? .serverItem(serverName: "emby", itemID: "e1", fileOnly: true)
       : .serverEpisode(serverName: "emby", itemID: "e1")
     if warm {
-      coordinator.focusPrewarm(target)
+      coordinator.focusCard(target)
       try await waitForPrewarm(coordinator, target, .hit)
     }
     PlaybackURLProtocol.stub.configure {
@@ -17879,12 +18204,12 @@ extension PlaybackCoordinatorTests {
       }
     }
     if focus {
-      home.focusContinueWatchingPrewarm(card, server: "emby")
+      await home.focusCard(card, server: "emby", origin: nil, resume: true)
       try await waitUntil { !coordinator.hasPendingPrewarmFocusForTesting }
       XCTAssertEqual(playbackTokens("/Items/e1"), ["emby-key"])
       XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/MediaServers") }.count, 2)
       if replaced {
-        home.focusContinueWatchingPrewarm(card, server: "emby")
+        await home.focusCard(card, server: "emby", origin: nil, resume: true)
         try await waitUntil { !coordinator.hasPendingPrewarmFocusForTesting }
         XCTAssertEqual(playbackTokens("/Items/e1"), ["emby-key"], "再次聚焦旧卡同样不能向新服发出旧 ID")
         let info = await home.continueWatchingMediaInfo(for: card, server: "emby")
@@ -18731,7 +19056,7 @@ extension PlaybackCoordinatorTests {
     connection.filePreparation = .itemOnly
     coordinator.serverPoolForTesting.connectionOverrideForTesting = { _ in connection }
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { !coordinator.hasPendingPrewarmFocusForTesting }
     XCTAssertEqual(connection.itemLookupCalls, 1)
     XCTAssertEqual(mediaDetailReads(), 0)
@@ -23292,7 +23617,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(home.continueWatchingAction(for: resume, server: "mp"), .play(target))
     XCTAssertEqual(target, .serverItem(
       serverName: "mp", itemID: "42", destination: try XCTUnwrap(home.mediaServerDestination(named: "mp")), fileOnly: true))
-    home.focusContinueWatchingPrewarm(resume, server: "mp")
+    await home.focusCard(resume, server: "mp", origin: nil, resume: true)
     try await waitUntil { !coordinator.hasPendingPrewarmFocusForTesting }
     XCTAssertTrue(bindingRequests.isEmpty)
     await run(coordinator, target, prewarm: true)
@@ -23475,7 +23800,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(home.opensMediaServerApp(recent, server: "mp"))
     XCTAssertFalse(home.playsDirectly(recent, server: "mp"))
     XCTAssertEqual(home.continueWatchingAction(for: resume, server: "mp"), .openInServerApp)
-    home.focusContinueWatchingPrewarm(resume, server: "mp")
+    await home.focusCard(resume, server: "mp", origin: nil, resume: true)
     XCTAssertFalse(coordinator.hasPendingPrewarmFocusForTesting)
     let detail = MediaInfo(tmdb_id: 100, source: "themoviedb", title: "电影", type: "电影")
     let model = MediaDetailViewModel(detail: detail, apiService: api, libraryItemHint: .init(itemID: "42", server: "mp"))
@@ -23782,7 +24107,7 @@ extension PlaybackCoordinatorTests {
     var now = Date()
     let (coordinator, _, streams) = mpPlayback(now: { now })
     let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { !coordinator.hasPendingPrewarmFocusForTesting }
     XCTAssertEqual(mpReads.count, 1)
     XCTAssertTrue(streams.selected.isEmpty)
@@ -23816,9 +24141,9 @@ extension PlaybackCoordinatorTests {
     defer { gate.signal() }
     PlaybackURLProtocol.stub.configure { $0.browseGates["mp|detail|42"] = gate }
     let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { !self.mpReads.isEmpty }
-    coordinator.focusPrewarm(nil)
+    coordinator.focusCard(nil)
     coordinator.play(target, prewarm: true)
     XCTAssertEqual(coordinator.prewarmStateForTesting(target), .inFlight)
     XCTAssertTrue(coordinator.isResolving)
@@ -23838,16 +24163,16 @@ extension PlaybackCoordinatorTests {
     defer { gate.signal() }
     let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
     PlaybackURLProtocol.stub.configure { $0.browseGates["mp|detail|42"] = gate }
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { self.mpReads.count == 1 }
-    coordinator.focusPrewarm(nil)
+    coordinator.focusCard(nil)
     coordinator.invalidateItemDetails()
     PlaybackURLProtocol.stub.configure { $0.browseGates = [:] }
     gate.signal()
     try await waitUntilStubRequestsSettle()
     XCTAssertEqual(mpReads.count, 1)
     XCTAssertEqual(coordinator.prewarmStateForTesting(target), .cold)
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitForPrewarm(coordinator, target, .hit)
     XCTAssertEqual(mpReads.count, 2)
   }
@@ -23856,7 +24181,7 @@ extension PlaybackCoordinatorTests {
     let (coordinator, _, streams) = mpPlayback()
     let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
     PlaybackURLProtocol.stub.configure { $0.browseStatus["mp|detail|42"] = 500 }
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { !coordinator.hasPendingPrewarmFocusForTesting }
     XCTAssertNil(coordinator.failure)
     XCTAssertTrue(streams.selected.isEmpty)
@@ -24087,7 +24412,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(ref.itemID, "/library/metadata/42", "原始跳转记录仍用 Plex 的路径")
     let target = try await coordinator.locateLibraryItem(ref, expected: expectation(tmdb: "100"), catalog: catalog)
     let home = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
-    coordinator.focusPrewarm(home)
+    coordinator.focusCard(home)
     try await waitUntil { !coordinator.hasPendingPrewarmFocusForTesting }
     await run(coordinator, try XCTUnwrap(target))
     XCTAssertEqual(coordinator.session?.item.id, "42")
@@ -24635,11 +24960,35 @@ extension PlaybackCoordinatorTests {
     try await checkMPServerItemMetadataWithoutQueue(itemID: "s1", fileOnly: false)
   }
 
+  func testLibraryFocusUsesPrewarmedMPFileAndReadsOnlyItsSeriesForMissingArt() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (_, api, streams) = mpPlayback(admin: false, canExplore: true)
+    api.accountData.setData(nil, for: .autoRecognizeLibraryItems)
+    _ = try mpSeriesFixture(detail: #""tmdb_id":"12""#)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|playing"] =
+        #"[{"id":"e1","title":"长风渡","type":"电视剧","server_type":"jellyfin","percent":20}]"#
+      $0.mediaDetails["/api/v1/media/100"] =
+        #"{"tmdb_id":100,"source":"themoviedb","title":"长风渡","type":"电视剧","backdrop_path":"/series-100.jpg"}"#
+    }
+    let home = HomeViewModel(apiService: api)
+    await home.refreshContinueWatching()
+    let card = try XCTUnwrap(home.continueWatching.first)
+    await home.focusCard(card, server: "mp", origin: home.mediaServerDestination(named: "mp"), resume: true)
+    try await waitUntil {
+      home.continueWatchingPosterFallbackSource(for: card, server: "mp") == .backdrop("/series-100.jpg")
+    }
+    XCTAssertEqual(mpReads.map { mpQuery($0)["itemid"] }, ["e1", "s1"])
+    XCTAssertEqual(titleSearchCount(), 0)
+    XCTAssertTrue(streams.selected.isEmpty)
+    assertNoAdministrativePlaybackRequests()
+  }
+
   func testMPPrewarmingEpisodeDoesNotReadSeasonOrStartPlayback() async throws {
     let (coordinator, _, streams) = mpPlayback()
     _ = try mpSeriesFixture()
     let target = PlaybackTarget.serverEpisode(serverName: "mp", itemID: "e1")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { !coordinator.hasPendingPrewarmFocusForTesting }
     XCTAssertEqual(mpReads.map { mpQuery($0)["itemid"] }, ["e1"])
     XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.contains("/tmdb/") })
@@ -24946,7 +25295,7 @@ extension PlaybackCoordinatorTests {
         #"{"tmdb_id":888,"source":"themoviedb","title":"MP 片名","type":"电影","overview":"简介"}"#
     }
     let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42", fileOnly: true)
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { !coordinator.hasPendingPrewarmFocusForTesting }
     XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/media/777" })
     await run(coordinator, target, prewarm: true)
@@ -25158,7 +25507,7 @@ extension PlaybackCoordinatorTests {
       $0.browseGates["mp|detail|42"] = gate
     }
     let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { !self.mpReads.isEmpty }
     coordinator.play(target, prewarm: true)
     try await waitUntil { coordinator.failure != nil }
@@ -25305,7 +25654,7 @@ extension PlaybackCoordinatorTests {
       $0.browse["mp|stream-info|43|partB"] = Self.manifest("43", source: "partB")
     }
     let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { !coordinator.hasPendingPrewarmFocusForTesting }
     XCTAssertTrue(mpManifests.isEmpty)
     for count in 1...2 {
@@ -26659,7 +27008,7 @@ extension PlaybackCoordinatorTests {
     coordinator.endCurrentSession()
     try await waitUntil { self.mpEventNames.last == "Stop" }
     PlaybackURLProtocol.stub.configure { $0.browseGates["mp|detail|42"] = detail }
-    coordinator.focusPrewarm(target)
+    coordinator.focusCard(target)
     try await waitUntil { self.mpReads.count == 2 }
     stop.signal()
     await coordinator.reporterForTesting.waitForQueued()

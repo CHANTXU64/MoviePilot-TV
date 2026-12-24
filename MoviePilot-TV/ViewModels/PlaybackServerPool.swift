@@ -362,6 +362,14 @@ final class PlaybackServerPool {
     try? scope.catalog?.serverForDirectItem(named: name, destination: destination)
   }
 
+  /// 同一配置改指别的地址或账号时，不复用旧服务器的识别记录。
+  func recognitionNamespace(for server: MediaLibraryServer) -> String? {
+    guard let target = targets[server.name], target.server.destination == server.destination else { return nil }
+    let config = target.configuration.config
+    return LibraryRecognitionHistory.digest(
+      [server.name, target.server.type, config?.username ?? ""] + (config?.candidateBaseURLs.map(\.absoluteString) ?? []))
+  }
+
   func isCurrent(_ destination: PlaybackServer.Destination) -> Bool {
     scope.catalog?.servers.contains { $0.destination == destination } == true
   }
@@ -828,14 +836,14 @@ final class PlaybackServerPool {
   func withNamedConnection<T>(
     to server: PlaybackServer, _ body: (any MediaServerConnection) async throws -> T
   ) async throws -> T {
-    if scope.apiService?.canRequestSuperUserEndpoints == true {
-      _ = try target(for: server)
-    } else {
+    if scope.apiService?.canRequestSuperUserEndpoints != true {
       _ = try? await checkingConnections[server.name]?.value()
-      try checkDestination(server.destination)
     }
+    // 卡片持有的是目标归属。等待直连或重读配置后，每次都从当前目录取得连接。
+    try checkDestination(server.destination)
     return try await withCatalog(startingAt: scope.catalog) { catalog in
-      try await self.withConnection(to: catalog.serverForDirectItem(named: server.name), body)
+      let current = try catalog.serverForDirectItem(named: server.name, destination: server.destination)
+      return try await self.withConnection(to: current, body)
     }
   }
 

@@ -323,7 +323,7 @@ private final class PageReader {
     pageStarts = [:]
   }
 
-  /// 浏览页盖住首页后，首页的服务器目录轮询会暂停。每批开始时核对配置，筛选和首批共用在途读取。
+  /// 首次进入、搜索或刷新列表时核对目录。翻页沿用当前目标，由请求层在发出和接收时核对归属。
   func checkServer(using api: APIService) async throws {
     let server = library.server
     guard api.canBrowseLibrary(on: server) else { throw CancellationError() }
@@ -340,7 +340,6 @@ private final class PageReader {
     guard let start = pageStarts[id] else { return nil }
     var query = query
     query.startIndex = start
-    try await checkServer(using: api)
     return try await api.browseMediaServer(query)
   }
 
@@ -353,7 +352,7 @@ private final class PageReader {
 
   /// `loadedCount` 是此前各批返回的条数，用来告诉分页器这一批之后已经到底。
   func nextBatch(after loadedCount: Int, using api: APIService) async throws -> PaginatedBatch<MediaServerPlayItem> {
-    try await checkServer(using: api)
+    if query.startIndex == 0 { try await checkServer(using: api) }
     for _ in 0...Self.maxSkippedPages {
       let start = query.startIndex
       let page = try await api.browseMediaServer(query)
