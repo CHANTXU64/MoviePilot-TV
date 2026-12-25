@@ -145,9 +145,11 @@ extension APIService {
   /// - 对应前端: MoviePilot-Frontend/src/views/dashboard/MediaServerLibrary.vue（`mediaserver/library`）
   /// - 应用场景: 媒体库页「我的媒体库」、下面每个库的行，以及设置里的「媒体库与顺序」
   /// - 备注: 后端每次都逐个库统计数量，比较慢，所以在会话里记住一会儿，不跟着首页轮询。
-  func fetchMediaServerLibraries(server: MediaLibraryServer) async throws -> [MediaServerLibrary] {
+  func fetchMediaServerLibraries(server: MediaLibraryServer, forceRefresh: Bool = false) async throws -> [MediaServerLibrary] {
     guard canBrowseLibrary(on: server) else { throw CancellationError() }
-    return try await sessionCachedValue(sessionScope.mediaServerLibrariesCache, key: server) { [weak self] in
+    return try await sessionCachedValue(
+      sessionScope.mediaServerLibrariesCache, key: server, forceRefresh: forceRefresh
+    ) { [weak self] in
       guard let self else { throw CancellationError() }
       let data = try await self.libraryData(
         on: server, path: "/mediaserver/library", params: ["server": server.name, "hidden": "true"])

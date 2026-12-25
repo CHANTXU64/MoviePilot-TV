@@ -12,12 +12,17 @@ final class LibraryCardResolver: ObservableObject {
     case detail(MediaActionAttempt)
     case manual(MediaActionAttempt?)
 
-    /// 详情可以沿用已匹配的编号，手动识别还会重查上次的标题匹配。
+    /// 详情可以沿用已匹配的编号，手动识别还会重查服务器条目与上次的标题匹配。
     var isExplicit: Bool {
       switch self {
       case .detail, .manual: true
       case .focus, .press: false
       }
+    }
+
+    var refreshesServerItem: Bool {
+      if case .manual = self { return true }
+      return false
     }
   }
 
@@ -182,14 +187,19 @@ final class LibraryCardResolver: ObservableObject {
       try validate()
       if let result = confirmed() { return result }
       if let work { return publish(Result(link: work, isConfirmedByItem: true)) }
-    } else if let itemID, batchItems[key] == nil {
+    } else if let itemID, batchItems[key] == nil || trigger.refreshesServerItem {
       let raw = await coordinator.libraryCardItem(server: server, itemID: itemID)
       try validate()
       if let result = confirmed() { return result }
-      if let raw, let link = LibraryItemLink(item: raw), link.tmdbID != nil {
-        return publish(Result(link: link, isConfirmedByItem: true))
+      if let raw, let link = LibraryItemLink(item: raw) {
+        if batchItems[key] != nil {
+          batchItems[key] = BatchItem(link: link, addedAt: raw.addedAt)
+        }
+        if link.tmdbID != nil {
+          return publish(Result(link: link, isConfirmedByItem: true))
+        }
       }
-      addedAt = raw?.addedAt
+      addedAt = raw?.addedAt ?? addedAt
     }
     let history = api.sessionScope.libraryRecognition
     let historyKey = input.key(namespace)

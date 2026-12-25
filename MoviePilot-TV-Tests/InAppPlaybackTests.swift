@@ -14890,6 +14890,20 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(titleSearchCount(), 1)
   }
 
+  func testManualRecognitionRefreshesServerItemAfterLibraryOnlyPreload() async throws {
+    let (home, own, guessed) = try await makeLatestCardHome(listsLatestItems: true)
+    try await waitUntil { home.hasConfirmedLink(for: own, server: "a") }
+    XCTAssertNil(home.libraryLink(for: guessed, server: "a"))
+    PlaybackURLProtocol.stub.configure {
+      $0.items["lan.playback-tests.local|800"] = Self.movie(id: "800", tmdb: "555")
+    }
+    let matched = try await home.recognizeManually(guessed, server: "a", origin: nil)
+    XCTAssertTrue(matched)
+    XCTAssertTrue(home.hasConfirmedLink(for: guessed, server: "a"))
+    XCTAssertEqual(home.libraryLink(for: guessed, server: "a"), .detail(tmdbID: 555, mediaType: "电影"))
+    XCTAssertEqual(titleSearchCount(), 0, "手动识别应先向媒体服务器重读最新外部编号")
+  }
+
   func testOldMediaRecognitionFailureIsRetriedAndRenamingRestartsLookup() async throws {
     let (home, _, guessed) = try await makeLatestCardHome(listsLatestItems: false)
     let api = try XCTUnwrap(services.last)
@@ -25004,6 +25018,22 @@ extension PlaybackCoordinatorTests {
     let connection = try await mpConnection(coordinator)
     let ambiguous = try await connection.additionalParts(itemID: "42", sourceID: "a")
     XCTAssertTrue(ambiguous.isEmpty, "分卷列表没有指定版本且后续段有多份片源时不能猜")
+  }
+
+  func testTrimemediaStandaloneVideoIsPlayableViaMoviePilot() async throws {
+    PlaybackURLProtocol.stub.configure { $0.bindings = "[\(Self.mpBound("trimemedia"))]" }
+    let (coordinator, _, streams) = mpPlayback(servers: [#"{"name":"mp","type":"trimemedia","enabled":true}"#])
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|v1"] = """
+        {"item_id":"v1","server_type":"trimemedia","item_type":"Video","can_play":true,"title":"家庭录像",
+         "duration_ms":1200000,"media_sources":[{"id":"src1","duration_ms":1200000}]}
+        """
+    }
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "v1"))
+    XCTAssertNil(coordinator.failure)
+    XCTAssertNotNil(coordinator.session)
+    XCTAssertEqual(streams.selected, ["mp|v1|src1"])
+    coordinator.endCurrentSession()
   }
 
   func testMPInvalidPartsAndUnconfirmedVersionsCannotBorrowFirstFile() throws {

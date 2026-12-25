@@ -218,6 +218,11 @@ final class HomeViewModelMediaServerLinkTests: XCTestCase {
     XCTAssertFalse(HomeViewModel.supportsMediaLibraryDeepLink(serverType: .trimemedia))
     XCTAssertFalse(HomeViewModel.supportsMediaLibraryDeepLink(serverType: .ugreen))
     XCTAssertFalse(HomeViewModel.supportsMediaLibraryDeepLink(serverType: .zspace))
+    XCTAssertFalse(HomeViewModel.supportsMediaLibraryDeepLink(serverType: .vyo))
+    XCTAssertEqual(
+      MediaLibraryAppLink.resolve(
+        serverType: .vyo, link: "http://vyo.local/items/1", itemID: "1", serverID: nil, rawID: "1"),
+      .failure("Vyo 暂不支持在 tvOS 打开媒体"))
   }
 
   func testRecentCardsNeverPlayDirectlyAndOnlyJumpWhenTheServerAppCanOpen() {

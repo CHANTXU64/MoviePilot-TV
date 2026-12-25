@@ -242,6 +242,11 @@ struct SystemView: View {
       didLoadSystemInfo = true
       await viewModel.loadSites()
     }
+    .onChange(of: canConfigureMediaLibraries) { _, available in
+      guard !available, route.last == .mediaLibraries else { return }
+      if orderResetPage == .mediaLibraries { orderResetPage = nil }
+      pop()
+    }
     .onChange(of: apiService.accessPolicy.searchSiteSource) { _, source in
       if didLoadSystemInfo, source != .unavailable { Task { await viewModel.loadSites() } }
     }
@@ -1299,7 +1304,7 @@ struct SystemView: View {
   private var mediaLibrariesPage: some View {
     section("媒体库页") {
       catalogStatusRow("媒体库列表", state: mediaLibraries.settingsState) {
-        mediaLibraries.restartEditingSession()
+        mediaLibraries.restartEditingSession(forceRefresh: true)
       }
       if mediaLibraries.settingsState == .loaded, mediaLibraries.orderedLibraries.isEmpty {
         row("没有媒体库")

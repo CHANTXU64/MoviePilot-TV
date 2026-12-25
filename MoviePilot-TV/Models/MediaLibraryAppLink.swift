@@ -16,7 +16,7 @@ enum MediaLibraryAppLink {
   static func isSupported(serverType: MediaServerType?) -> Bool {
     guard let serverType else { return true }
     switch serverType {
-    case .jellyfin, .trimemedia, .ugreen, .zspace:
+    case .jellyfin, .trimemedia, .ugreen, .zspace, .vyo:
       return false
     default:
       return true
@@ -103,6 +103,8 @@ enum MediaLibraryAppLink {
       return .failure("绿联 NAS 暂不支持在 tvOS 打开媒体")
     case .zspace:
       return .failure("极空间 NAS 暂不支持在 tvOS 打开媒体")
+    case .vyo:
+      return .failure("Vyo 暂不支持在 tvOS 打开媒体")
     default:
       // 处理未来未知的服务器类型（serverType.rawValue）
       return .failure("未知的媒体服务器类型\(serverType.map { "（\($0.rawValue)）" } ?? "")暂不支持在 tvOS 打开媒体")

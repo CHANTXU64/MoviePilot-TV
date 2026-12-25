@@ -134,8 +134,17 @@ final class MediaLibraryBrowsingTests: XCTestCase {
       #"{"item_id":"5","item_type":"Season","title":"第 3 季","series_name":"剧","year":2024,"media_type":"电视剧"}"#))
     XCTAssertEqual(season.title, "剧")
     XCTAssertNil(season.subtitle, "这一季的年份不是剧的首播年份")
-    let video = try XCTUnwrap(item(#"{"item_id":"6","item_type":"Video","title":"家庭录像","media_type":"电影"}"#))
-    XCTAssertEqual(video.playbackKind, .movie, "没归类的视频按影片处理")
+    let plexShow = try XCTUnwrap(item(#"{"item_id":"10","item_type":"Show","title":"旧剧"}"#))
+    XCTAssertEqual(plexShow.type, "电视剧")
+    XCTAssertEqual(plexShow.playbackKind, .series)
+    XCTAssertNil(try item(#"{"item_id":"6","item_type":"Video","title":"分段","media_type":"电影"}"#), "非飞牛的 Video 不能当成独立正片")
+
+    let fn = try self.library(serverType: "trimemedia")
+    let fnVideo = try XCTUnwrap(MediaServerPlayItem(
+      try decode(MediaServerBrowseItem.self, #"{"item_id":"6","item_type":"Video","title":"家庭录像","media_type":"未知"}"#),
+      in: fn.info))
+    XCTAssertEqual(fnVideo.type, "电影")
+    XCTAssertEqual(fnVideo.playbackKind, .movie, "飞牛没归类的视频按影片处理，缺或未知媒体类型时兜底电影")
   }
 
   func testVersionGateOpensFromBrowseRelease() {
@@ -380,6 +389,24 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertEqual(model.paginator.items.map(\.title), (0..<60).map { "片\($0)" })
   }
 
+  func testReadsWholePagesAdvancesPastShortNextStartIndex() async throws {
+    stub.handler = { path, query in
+      guard path == "/browse" else { return #"{"success":true,"data":{}}"# }
+      let start = Int(query["start_index"] ?? "") ?? 0
+      let limit = Int(query["limit"] ?? "") ?? 48
+      if start / limit == 0 { return Self.page(0..<30, hasMore: true, next: 30) }
+      return Self.page(48..<60, hasMore: false)
+    }
+    let model = MediaLibraryBrowseViewModel(
+      request: MediaLibraryBrowseRequest(library: try library(serverType: "mediavault")), apiService: makeService())
+    await model.loadInitialData()
+    try await waitUntil { model.paginator.items.count == 30 }
+    await model.paginator.loadMore()
+    XCTAssertEqual(stub.queries("/browse").map { $0["start_index"] }, ["0", "48"])
+    XCTAssertEqual(model.paginator.items.count, 42)
+    XCTAssertFalse(model.paginator.hasMore)
+  }
+
   func testDirectoryPagesDoNotHideFollowingMovies() async throws {
     stub.handler = { _, query in
       let start = Int(query["start_index"] ?? "") ?? 0
@@ -506,6 +533,74 @@ final class MediaLibraryBrowsingTests: XCTestCase {
 
     while model.paginator.hasMore { await model.paginator.loadMore() }
     XCTAssertEqual(model.paginator.items.map(\.title), (0..<240).map { "片\($0)" }, "接着往下翻不漏")
+  }
+
+  func testPageNumberedServerNarrowMarginReadsAdjacentPageBeforeMarkingPlayed() async throws {
+    let service = makeService()
+    let model = MediaLibraryBrowseViewModel(
+      request: MediaLibraryBrowseRequest(library: try library(serverType: "mediavault")), apiService: service)
+    let inserted = StubNumbers()
+    stub.handler = { path, query in
+      guard path == "/browse" else { return #"{"success":true,"data":{}}"# }
+      let extra = inserted.contains(1) ? Array(1000..<1010) : []
+      let all = extra + Array(0..<200)
+      let start = Int(query["start_index"] ?? "") ?? 0, limit = min(Int(query["limit"] ?? "") ?? 0, 100)
+      let offset = start / limit * limit
+      let items = all.dropFirst(offset).prefix(limit)
+      return Self.page(items, hasMore: offset + items.count < all.count)
+    }
+    model.select(watchState: .unplayed)
+    await model.loadInitialData()
+    try await waitUntil { model.paginator.items.count == 48 }
+    await model.paginator.loadMore()
+    XCTAssertEqual(model.paginator.items.count, 96)
+
+    // 第 2 页末尾那部在前面新入库 10 部后被挤到下标 105，单页 [0, 100) 盖不住，需补读相邻一页。
+    inserted.insert(1)
+    let count = stub.queries("/browse").count
+    model.lastFocusedItemID = model.paginator.items[95].id
+    service.sessionScope.playbackCoordinator.watchStateUpdates.send(.unknown)
+    try await waitUntil { self.stub.queries("/browse").count >= count + 2 }
+    try await Task.sleep(for: .milliseconds(80))
+    XCTAssertNil(model.paginator.items[95].watchText, "被新入库挤到相邻页的未看片不能误标已看")
+  }
+
+  func testNextPageReturningBeforeWatchStateCheckDoesNotSkipBoundaryTitle() async throws {
+    let service = makeService()
+    let model = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: try library()), apiService: service)
+    let finished = StubNumbers()
+    stub.handler = { path, query in
+      guard path == "/browse" else { return #"{"success":true,"data":{}}"# }
+      let remaining = (0..<100).filter { !finished.contains($0) }
+      let start = Int(query["start_index"] ?? "") ?? 0, limit = Int(query["limit"] ?? "") ?? 0
+      return Self.page(remaining.dropFirst(start).prefix(limit), hasMore: start + limit < remaining.count)
+    }
+    model.select(watchState: .unplayed)
+    await model.loadInitialData()
+    try await waitUntil { model.paginator.items.count == 48 }
+
+    // 5 号已在服务器移出未看列表；先发出第二页请求（49…96），再启动观看状态核对并卡住它，
+    // 让第二页先返回，核对后完成；翻页必须等核对调完游标后重读，不漏 48 号。
+    finished.insert(5)
+    let pageGate = stub.holdNextBrowse()
+    let watchGate = stub.holdNextBrowse()
+    defer {
+      pageGate.signal()
+      watchGate.signal()
+    }
+    let next = Task { await model.paginator.loadMore() }
+    try await waitUntil { self.stub.queries("/browse").count == 2 }
+    service.sessionScope.playbackCoordinator.watchStateUpdates.send(
+      WatchStateChange(tmdbID: 100, itemIDs: ["5"], serverName: "家里"))
+    try await waitUntil { self.stub.queries("/browse").count == 3 }
+    // 第二页先返回，观看状态核对尚未完成。
+    pageGate.signal()
+    try await Task.sleep(for: .milliseconds(60))
+    XCTAssertEqual(model.paginator.items.count, 48, "观看状态核对未结束前不能先接受旧偏移的下一页")
+    watchGate.signal()
+    await next.value
+    await model.paginator.loadMore()
+    XCTAssertEqual(model.paginator.items.map(\.title), (0..<100).map { "片\($0)" }, "第 48 号不能漏掉")
   }
 
   func testTitleFinishedWhileTheNextPageLoadsDoesNotSkipAnother() async throws {
@@ -685,6 +780,13 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertNil(query["item_type"])
     XCTAssertEqual(query["sort_by"], "premiere_date")
     XCTAssertEqual(query["sort_order"], "asc")
+    let beforeCollectionOps = stub.queries("/browse").count
+    collection.select(genre: "喜剧")
+    collection.search("星")
+    collection.reset()
+    XCTAssertEqual(stub.queries("/browse").count, beforeCollectionOps, "合集不响应筛选和重置")
+    let reopened = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: plex), apiService: service)
+    XCTAssertEqual(reopened.options.watchState, .unplayed, "合集调用不会覆盖库的筛选偏好")
   }
 
   // MARK: - 首页的行
@@ -711,18 +813,98 @@ final class MediaLibraryBrowsingTests: XCTestCase {
 
   func testLateFailureDoesNotReplaceARowAlreadyLoadedInTheSameRound() async throws {
     let model = MediaLibraryRowsModel(apiService: makeService())
-    let library = try library()
+    let unknown = try library(count: nil), known = try library(count: 3)
     stub.respond("/browse", nil)
     let gate = stub.holdNextBrowse()
     defer { gate.signal() }
-    let prefetch = Task { await model.prefetch(library) }
+    let prefetch = Task { await model.prefetch(unknown) }
     try await waitUntil { self.stub.queries("/browse").count == 1 }
     stub.respond("/browse", Self.page(0..<3, hasMore: false))
-    await model.load(library)
+    await model.load(known)
     gate.signal()
     await prefetch.value
-    XCTAssertNil(model.row(for: library).failure)
-    XCTAssertEqual(model.row(for: library).items.count, 3)
+    XCTAssertNil(model.row(for: known).failure)
+    XCTAssertEqual(model.row(for: known).items.count, 3)
+  }
+
+  func testRowCoalescesConcurrentPrefetchAndLoadAndDropsStaleSuccess() async throws {
+    let model = MediaLibraryRowsModel(apiService: makeService())
+    let library = try library()
+    stub.respond("/browse", Self.page(0..<2, hasMore: false))
+    let gate = stub.holdNextBrowse()
+    defer { gate.signal() }
+    let first = Task { await model.prefetch(library) }
+    try await waitUntil { self.stub.queries("/browse").count == 1 }
+    let second = Task { await model.load(library) }
+    try await Task.sleep(for: .milliseconds(50))
+    XCTAssertEqual(stub.queries("/browse").count, 1, "同库同轮同数量应合并在途请求")
+    gate.signal()
+    await first.value
+    await second.value
+    XCTAssertEqual(model.row(for: library).items.map(\.title), ["片0", "片1"])
+
+    // 被较新的数量更新或重试取代后，较早的慢成功回包不能覆盖较新的成功结果。
+    stub.respond("/browse", Self.page(0..<1, hasMore: false))
+    let staleGate = stub.holdNextBrowse()
+    defer { staleGate.signal() }
+    let stale = Task { await model.load(try self.library(count: 101)) }
+    try await waitUntil { self.stub.queries("/browse").count == 2 }
+    stub.respond("/browse", Self.page(10..<12, hasMore: false))
+    await model.load(try self.library(count: 102))
+    XCTAssertEqual(model.row(for: library).items.map(\.title), ["片10", "片11"])
+    staleGate.signal()
+    try await stale.value
+    XCTAssertEqual(model.row(for: library).items.map(\.title), ["片10", "片11"], "慢返回的旧成功不能覆盖较新结果")
+  }
+
+  func testRowsScanPastDirectoryPagesAndReprobeUnknownCountOnNewRound() async throws {
+    let rows = MediaLibraryRowsModel(apiService: makeService())
+    let fn = try library(serverType: "trimemedia", count: nil)
+    stub.handler = { _, query in
+      let start = Int(query["start_index"] ?? "") ?? 0
+      return start == 0
+        ? Self.page(0..<20, type: "Directory", hasMore: true)
+        : Self.page(20..<23, hasMore: false)
+    }
+    await rows.load(fn)
+    XCTAssertFalse(rows.isHidden(fn), "前 20 条全是目录但后面有影片时不能隐藏")
+    XCTAssertEqual(rows.row(for: fn).items.map(\.title), ["片20", "片21", "片22"])
+
+    // 连续多页全是非影片但服务端仍 hasMore 时，也不能当成空库藏掉。
+    let another = try library("8", serverType: "trimemedia", count: nil)
+    stub.handler = { _, _ in Self.page(0..<20, type: "Directory", hasMore: true) }
+    await rows.load(another)
+    XCTAssertFalse(rows.isHidden(another))
+    XCTAssertTrue(rows.row(for: another).showsMore)
+
+    // 没有 item_count 的空库在当前轮隐藏，新一轮 reload 时应恢复可探测。
+    let empty = try library("9", count: nil)
+    stub.handler = { _, _ in Self.page(0..<0, hasMore: false) }
+    await rows.load(empty)
+    XCTAssertTrue(rows.isHidden(empty))
+    rows.setNeedsReload()
+    XCTAssertFalse(rows.isHidden(empty))
+  }
+
+  func testSettingsRetryForceRefreshesServerCatalogAndLibraryCache() async throws {
+    let api = makeService()
+    stub.respond("/library", #"{"success":true,"data":[{"id":"1","name":"电影","type":"电影"}]}"#)
+    let list = MediaLibraryListModel(apiService: api)
+    await list.loadForSettings()
+    let initialLibraryQueries = stub.queries("/library").count
+    XCTAssertEqual(list.settingsState, .loaded)
+
+    // 普通再次打开复用缓存。
+    list.restartEditingSession()
+    await list.loadForSettings()
+    XCTAssertEqual(stub.queries("/library").count, initialLibraryQueries)
+
+    // 点击重试强制刷新服务器目录与库缓存。
+    stub.respond("/library", #"{"success":true,"data":[{"id":"1","name":"电影","type":"电影"},{"id":"2","name":"剧集","type":"电视剧"}]}"#)
+    list.restartEditingSession(forceRefresh: true)
+    await list.loadForSettings()
+    XCTAssertGreaterThan(stub.queries("/library").count, initialLibraryQueries)
+    XCTAssertEqual(Set(list.libraries.map(\.info.id)), ["1", "2"])
   }
 
   func testEmptyRowIsReadAgainOnceTheLibraryCountIsKnown() async throws {
@@ -912,7 +1094,7 @@ private final class LibraryStub: @unchecked Sendable {
   private var recorded: [(path: String, query: [String: String])] = []
   private var fixed: [String: String?] = [:]
   private var custom: Handler?
-  private var nextGate: DispatchSemaphore?
+  private var browseGates: [DispatchSemaphore] = []
   private var libraryGate: DispatchSemaphore?
 
   func holdNextLibrary() -> DispatchSemaphore {
@@ -930,14 +1112,14 @@ private final class LibraryStub: @unchecked Sendable {
 
   func holdNextBrowse() -> DispatchSemaphore {
     let gate = DispatchSemaphore(value: 0)
-    lock.withLock { nextGate = gate }
+    lock.withLock { browseGates.append(gate) }
     return gate
   }
 
   func takeGate() -> DispatchSemaphore? {
     lock.withLock {
-      defer { nextGate = nil }
-      return nextGate
+      guard !browseGates.isEmpty else { return nil }
+      return browseGates.removeFirst()
     }
   }
 
@@ -954,7 +1136,7 @@ private final class LibraryStub: @unchecked Sendable {
       recorded = []
       fixed = [:]
       custom = nil
-      nextGate = nil
+      browseGates = []
       libraryGate = nil
     }
   }

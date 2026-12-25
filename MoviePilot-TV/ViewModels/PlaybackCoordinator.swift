@@ -392,6 +392,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 这段时间按「播放」时等新结论，不按旧的播。
   let watchStateChanging = PassthroughSubject<WatchStateChange, Never>()
   private var watchStateRefreshTask: Task<Void, Never>?
+  /// 当前这轮进度写回尚未发完 `watchStateUpdates` 时，供浏览分页等调用方等待。
+  private var watchStateSettle: SharedResult<Void>?
   /// 结束了、还没发出 `watchStateUpdates` 的播放（见 `refreshWatchStateAfterReports`）。
   private var pendingWatchStateChanges: [WatchStateChange] = []
   /// App 进过后台、还没重读观看进度（见 `refreshWatchStateAfterReturningToForeground`）。
@@ -702,25 +704,47 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     }
   }
 
+  /// 等当前正在排队的进度写回发出 `watchStateUpdates`；调用方被取消时立刻返回，不影响写回任务本身。
+  func waitForPendingWatchState() async {
+    guard let settle = watchStateSettle, !Task.isCancelled else { return }
+    _ = try? await settle.wait()
+  }
+
+  private func finishWatchStateSettle(_ settle: SharedResult<Void>) {
+    if watchStateSettle === settle { watchStateSettle = nil }
+    settle.complete(with: .success(()))
+  }
+
   /// 停止上报和进度写回由 `session.stop()` 排进上报队列；发完后作废集索引（里面记的续播点、已看完是旧的），再通知详情页重读。
   /// 上一次的还没发出时新的一次又结束了：两次都要发（播的可能是不同的片），等后一次的写回发完一起发。
   private func refreshWatchStateAfterReports(_ change: WatchStateChange) {
     watchStateChanging.send(change)
     watchStateRefreshTask?.cancel()
     if !pendingWatchStateChanges.contains(change) { pendingWatchStateChanges.append(change) }
+    let settle = watchStateSettle ?? SharedResult<Void>()
+    watchStateSettle = settle
     watchStateRefreshTask = Task { [weak self] in
-      guard let self else { return }
+      guard let self else {
+        settle.complete(with: .success(()))
+        return
+      }
       await self.reporter.waitForQueued(atMost: Self.pendingReportWait)
-      guard self.scope.canContinue else { return }
+      guard !Task.isCancelled else { return }
+      guard self.scope.canContinue else {
+        self.finishWatchStateSettle(settle)
+        return
+      }
       // 等待超时先发布队列里的本地进度，写入真正结束后再以服务器结果为准。
       if self.reporter.hasPendingProgress {
         self.publishWatchStateChanges(self.pendingWatchStateChanges)
+        self.finishWatchStateSettle(settle)
         await self.reporter.waitForQueued()
-        guard self.scope.canContinue else { return }
+        guard !Task.isCancelled, self.scope.canContinue else { return }
       }
       let changes = self.pendingWatchStateChanges
       self.pendingWatchStateChanges = []
       self.publishWatchStateChanges(changes)
+      self.finishWatchStateSettle(settle)
     }
   }
 
@@ -771,6 +795,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     versionFailureTask = nil
     watchStateRefreshTask?.cancel()
     watchStateRefreshTask = nil
+    if let settle = watchStateSettle { finishWatchStateSettle(settle) }
     pendingWatchStateChanges = []
     switch phase {
     case .resolving(let task): task.cancel()

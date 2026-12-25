@@ -197,7 +197,7 @@ struct MediaLibraryBrowseControls: View {
         }
         .focused(focusedControl, equals: .direction)
 
-        if genreOptions.count > 1 {
+        if genreOptions.count > 1 || focusedControl.wrappedValue == .genre {
           ShelfMenuPicker(
             title: "风格",
             selection: Binding(get: { viewModel.options.genre }, set: { viewModel.select(genre: $0) }),
@@ -206,7 +206,7 @@ struct MediaLibraryBrowseControls: View {
           .focused(focusedControl, equals: .genre)
         }
 
-        if yearOptions.count > 1 {
+        if yearOptions.count > 1 || focusedControl.wrappedValue == .year {
           ShelfMenuPicker(
             title: "年份",
             selection: Binding(get: { viewModel.options.year }, set: { viewModel.select(year: $0) }),

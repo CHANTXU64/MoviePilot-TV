@@ -130,6 +130,7 @@ nonisolated struct MediaServerBrowseItem: Decodable, Equatable, Sendable {
     itemType = try container.decodeIfPresent(String.self, forKey: .item_type)
     mediaType = try container.decodeIfPresent(String.self, forKey: .media_type)
     serverType = try container.decodeIfPresent(MediaServerType.self, forKey: .server_type)
+      .map { MediaServerType(rawValue: $0.rawValue.lowercased()) }
     title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
     seriesName = try? container.decodeIfPresent(String.self, forKey: .series_name)
     year = try container.decodeIfPresent(FlexibleString.self, forKey: .year)?.value.nilIfBlank
@@ -276,21 +277,30 @@ extension MediaServerPlayItem {
     var title = item.title
     var year = item.year
     var itemType = item.itemType
+    let serverType = item.serverType ?? library.serverType
+    let mediaType: String
     switch item.itemType?.lowercased() {
-    case "movie", "series", "boxset": break
-    // 飞牛没归类的单个视频，按影片处理。
-    case "video": itemType = "Movie"
+    case "movie":
+      mediaType = "电影"
+    case "series", "show":
+      mediaType = "电视剧"
+    case "boxset":
+      mediaType = "合集"
+    // 飞牛没归类的单个视频按影片处理；其他服务器（如 Emby 分卷后续段）的 Video 不能当成独立正片。
+    case "video" where serverType == .trimemedia:
+      itemType = "Movie"
+      mediaType = "电影"
     case "season", "episode":
       title = item.seriesName?.nilIfBlank ?? item.title
       // 给的是这一季、这一集的年份，不能当成剧的首播年份去识别。
       year = nil
+      mediaType = "电视剧"
     default: return nil
     }
-    let isCollection = itemType?.lowercased() == "boxset"
     self.init(
       id: item.itemID, title: title, subtitle: year,
-      type: isCollection ? "合集" : item.mediaType, image: item.poster, link: library.link,
-      use_cookies: FlexibleBool(item.useCookies), server_type: item.serverType ?? library.serverType,
+      type: mediaType, image: item.poster, link: library.link,
+      use_cookies: FlexibleBool(item.useCookies), server_type: serverType,
       item_id: FlexibleString(item.itemID), item_type: itemType,
       server_id: library.serverID.map { FlexibleString($0) }, watchText: item.watchText)
   }
