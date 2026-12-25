@@ -837,7 +837,7 @@ final class ImageLoadWindowTests: XCTestCase {
     let lifecycle = coordinator.lifecycle(for: coordinator.push(resourceRequest("detail")))
     let request = MediaDetailBackgroundRequest(
       configuration: "current", backdropURL: URL(string: "https://example.invalid/detail.jpg"), posterURLs: [],
-      allowsRequests: true, hasResolvedDetail: true, detailFailed: false, hasLocalBackground: false)
+      allowsRequests: true, hasResolvedDetail: true, detailFailed: false)
     lifecycle.updateDetailBackground(request)
     let backdrop = makeSlot(key: "detail", lifecycle: lifecycle, role: .detailBackdrop)
     let surface = PageManagedImageView(apiService: fixtureClient)
@@ -867,7 +867,7 @@ final class ImageLoadWindowTests: XCTestCase {
 
     let refreshedRequest = MediaDetailBackgroundRequest(
       configuration: "refreshed", backdropURL: request.backdrop.url, posterURLs: [],
-      allowsRequests: true, hasResolvedDetail: true, detailFailed: false, hasLocalBackground: false)
+      allowsRequests: true, hasResolvedDetail: true, detailFailed: false)
     lifecycle.updateDetailBackground(refreshedRequest)
     XCTAssertEqual(lifecycle.detailBackdropPresentation, .restoring, "第二页换图时继续等新大图")
 
@@ -891,7 +891,7 @@ final class ImageLoadWindowTests: XCTestCase {
     let lifecycle = coordinator.lifecycle(for: coordinator.push(resourceRequest("detail")))
     let request = MediaDetailBackgroundRequest(
       configuration: "current", backdropURL: URL(string: "https://example.invalid/restore.jpg"), posterURLs: [],
-      allowsRequests: true, hasResolvedDetail: true, detailFailed: false, hasLocalBackground: false)
+      allowsRequests: true, hasResolvedDetail: true, detailFailed: false)
     lifecycle.updateDetailBackground(request)
     let backdrop = makeSlot(
       key: "restore", lifecycle: lifecycle, role: .detailBackdrop,
@@ -925,7 +925,7 @@ final class ImageLoadWindowTests: XCTestCase {
     let processor = DownsamplingImageProcessor(size: CGSize(width: 100, height: 150))
     let request = MediaDetailBackgroundRequest(
       configuration: "current", backdropURL: url, posterURLs: [],
-      allowsRequests: true, hasResolvedDetail: true, detailFailed: false, hasLocalBackground: false)
+      allowsRequests: true, hasResolvedDetail: true, detailFailed: false)
     lifecycle.updateDetailBackground(request)
     lifecycle.setDetailBackdropVisible(true)
 

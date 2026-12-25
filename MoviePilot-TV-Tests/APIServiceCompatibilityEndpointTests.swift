@@ -5387,9 +5387,7 @@ final class MediaMappingTests: XCTestCase {
     XCTAssertTrue(model.recommendNavigation.isResolvingDetailTarget(entryID: slowEntry.id))
 
     let payload = TopShelfRoutePayload(
-      sessionID: service.session.imageNamespace,
       entryOrigin: .explore,
-      accountKey: try XCTUnwrap(service.session.account?.shelfKey),
       source: "themoviedb",
       mediaID: nil,
       mediaIDPrefix: nil,

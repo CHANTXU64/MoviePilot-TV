@@ -283,19 +283,12 @@ nonisolated enum TopShelfImageLoader {
     return TopShelfImageResource(data: data, fileExtension: fileExtension)
   }
 
-  /// 两份图片分别从下载数据直接降采样，不展开原图或把原图写入缓存。
+  /// 从下载数据直接降采样到卡片尺寸，不展开原图或把原图写入缓存。
   @concurrent
-  static func prepareImages(from data: Data) async throws -> (
-    card: TopShelfImageResource, background: TopShelfImageResource
-  ) {
+  static func cardImage(from data: Data) async throws -> TopShelfImageResource {
     try Task.checkCancellation()
     _ = try originalImage(from: data)
-    let card = try downsampleImage(from: data, size: cardSize, scale: 2, quality: 0.86)
-    try Task.checkCancellation()
-    let edge = MediaDetailImageSizing.longEdgePixels
-    let background = try downsampleImage(
-      from: data, size: CGSize(width: edge, height: edge), scale: 1, quality: 0.9)
-    return (card, background)
+    return try downsampleImage(from: data, size: cardSize, scale: 2, quality: 0.86)
   }
 
   private static func downsampleImage(

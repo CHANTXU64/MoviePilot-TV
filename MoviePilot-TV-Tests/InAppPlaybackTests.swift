@@ -3808,6 +3808,27 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(saved["Played"] as? Bool, false)
   }
 
+  /// 播放中点了主屏上另一部片：退出播放、照常存进度，画面让给新的详情页。
+  func testOpeningCardFromHomeScreenEndsPlaybackAndSavesProgress() async throws {
+    configureMovieWithCredits(resumeAt: 1800)
+    let coordinator = makeCoordinator(makeService())
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
+    let session = try XCTUnwrap(coordinator.session)
+    session.start()
+    let generation = try XCTUnwrap(session.player).generation
+    session.handle(.positionConfirmed(2400, isPlaying: true), generation: generation)
+    coordinator.stopForExternalNavigation()
+    guard case .idle = coordinator.phase else { return XCTFail("主屏卡片要结束正在播放的片") }
+    await coordinator.reporterForTesting.waitForQueued()
+    let saved = try lastPlaybackRequestBody(path: "/Users/u-admin/Items/m1/UserData")
+    XCTAssertEqual(saved["PlaybackPositionTicks"] as? Int64, 24_000_000_000)
+
+    coordinator.play(.serverItem(serverName: "emby", itemID: "m1"))
+    XCTAssertNotNil(coordinator.resolveTaskForTesting)
+    coordinator.stopForExternalNavigation()
+    guard case .idle = coordinator.phase else { return XCTFail("还在准备的播放也一并取消") }
+  }
+
   func testPreviewingCreditsKeepsTheLastWatchedPositionWhenBackgroundingAndExiting() async throws {
     configureMovieWithCredits(resumeAt: 1800)
     let coordinator = makeCoordinator(makeService())

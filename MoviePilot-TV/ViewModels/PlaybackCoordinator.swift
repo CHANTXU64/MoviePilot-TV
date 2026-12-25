@@ -715,6 +715,20 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     settle.complete(with: .success(()))
   }
 
+  /// 用户从主屏另点了一部片：结束手上的播放和播放提示，把画面让给要打开的详情页。观看进度照常保存。
+  func stopForExternalNavigation() {
+    switch phase {
+    case .idle: break
+    case .resolving: cancelResolving()
+    case .awaitingBindingConfirmation: phase = .idle
+    case .playing(let session): endSession(session)
+    }
+    versionFailureTask?.cancel()
+    versionFailureTask = nil
+    failure = nil
+    notice = nil
+  }
+
   /// 停止上报和进度写回由 `session.stop()` 排进上报队列；发完后作废集索引（里面记的续播点、已看完是旧的），再通知详情页重读。
   /// 上一次的还没发出时新的一次又结束了：两次都要发（播的可能是不同的片），等后一次的写回发完一起发。
   private func refreshWatchStateAfterReports(_ change: WatchStateChange) {

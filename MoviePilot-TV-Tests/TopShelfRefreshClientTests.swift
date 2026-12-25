@@ -1,5 +1,4 @@
 import Combine
-import Kingfisher
 import SwiftUI
 import XCTest
 
@@ -46,7 +45,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
     ).refresh()
   }
 
-  func testExtensionPreparesSixCardsAndAppReadsTheirDetailsWithoutManager() async throws {
+  func testExtensionPreparesSixCardsWithBackdropsFromDetail() async throws {
     try await refresh()
     let state = try XCTUnwrap(store.loadState())
     XCTAssertEqual(state.selection, selection)
@@ -54,18 +53,15 @@ final class TopShelfRefreshClientTests: XCTestCase {
     XCTAssertEqual(items.count, 6)
     for item in items {
       let payload = try XCTUnwrap(TopShelfDeepLink.payload(from: item.displayURL))
-      let content = try XCTUnwrap(store.cachedContent(for: payload, at: Date()))
-      XCTAssertEqual(payload.accountKey, "0011223344556677", "扩展自己刷新也要写进账号标识")
-      XCTAssertEqual(content.detail.source, "custom")
-      XCTAssertEqual(content.detail.title, "完整详情")
-      XCTAssertFalse(content.backgroundIsPoster)
-      // 扩展内存上限约 25 MB，不缩放：卡片图和详情背景图是同一份下载原文件。
-      XCTAssertEqual(item.backgroundRelativePath, item.imageRelativePath)
-      XCTAssertEqual(try Data(contentsOf: content.backgroundURL), originalImageData)
-      let thumbnailURL = try XCTUnwrap(store.imageURL(relativePath: item.imageRelativePath))
-      XCTAssertEqual(try Data(contentsOf: thumbnailURL), originalImageData)
-      XCTAssertTrue(FileManager.default.fileExists(atPath: content.backgroundURL.path))
+      XCTAssertEqual(payload.source, "custom")
+      XCTAssertEqual(payload.title, item.title)
+      XCTAssertNil(item.needsImageRetry)
+      // 扩展内存上限约 25 MB，不缩放，直接存下载的原文件。
+      let imageURL = try XCTUnwrap(store.cardImageURL(for: payload))
+      XCTAssertEqual(try Data(contentsOf: imageURL), originalImageData)
     }
+    XCTAssertTrue(
+      imageRequestPaths().allSatisfy { $0.hasPrefix("/mp/api/v1/media/") }, "横图来自详情，不取列表里的海报")
     let imageDirectory = directory.appendingPathComponent("Library/Caches/TopShelf/images")
     let cachedFiles = try FileManager.default.contentsOfDirectory(
       at: imageDirectory, includingPropertiesForKeys: nil)
@@ -128,7 +124,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
       for item in items {
         let url = try XCTUnwrap(store.imageURL(relativePath: item.imageRelativePath))
         XCTAssertEqual(try Data(contentsOf: url), atLimit)
-        XCTAssertEqual(item.backgroundIsPoster, false)
+        XCTAssertNil(item.needsImageRetry)
       }
       XCTAssertTrue(imageRequestPaths().contains("/0.jpg"), "超限背景图之后确实尝试过海报")
     }
@@ -142,7 +138,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
 
     TopShelfRefreshURLProtocol.configure(
       image: try validImage(byteCount: TopShelfRefreshClient.maximumImageBytes + 1))
-    TopShelfRefreshURLProtocol.detailTitle = "新详情"
+    TopShelfRefreshURLProtocol.offset = 100
     try await refresh()
 
     XCTAssertFalse(imageRequestPaths().isEmpty, "新一轮刷新确实下载过图片")
@@ -160,10 +156,9 @@ final class TopShelfRefreshClientTests: XCTestCase {
     let items = try XCTUnwrap(store.loadState()?.snapshot?.items)
     XCTAssertEqual(items.count, 6)
     for item in items {
-      let payload = try XCTUnwrap(TopShelfDeepLink.payload(from: item.displayURL))
-      let content = try XCTUnwrap(store.cachedContent(for: payload, at: Date()))
-      XCTAssertFalse(content.backgroundIsPoster)
-      XCTAssertEqual(try Data(contentsOf: content.backgroundURL), originalImageData)
+      XCTAssertNil(item.needsImageRetry)
+      let url = try XCTUnwrap(store.imageURL(relativePath: item.imageRelativePath))
+      XCTAssertEqual(try Data(contentsOf: url), originalImageData)
     }
     let paths = imageRequestPaths()
     XCTAssertEqual(paths.filter { $0.hasPrefix("/t/p/w1280/mp/api/v1/media/") }.count, 6)
@@ -179,10 +174,9 @@ final class TopShelfRefreshClientTests: XCTestCase {
     let items = try XCTUnwrap(store.loadState()?.snapshot?.items)
     XCTAssertEqual(items.count, 6)
     for item in items {
-      let payload = try XCTUnwrap(TopShelfDeepLink.payload(from: item.displayURL))
-      let content = try XCTUnwrap(store.cachedContent(for: payload, at: Date()))
-      XCTAssertTrue(content.backgroundIsPoster)
-      XCTAssertEqual(try Data(contentsOf: content.backgroundURL), originalImageData)
+      XCTAssertEqual(item.needsImageRetry, true, "先用海报顶上，下次再取横图")
+      let url = try XCTUnwrap(store.imageURL(relativePath: item.imageRelativePath))
+      XCTAssertEqual(try Data(contentsOf: url), originalImageData)
     }
     XCTAssertFalse(imageRequestPaths().contains { $0.contains("/t/p/w1280/") })
   }
@@ -232,7 +226,10 @@ final class TopShelfRefreshClientTests: XCTestCase {
     let previous = try XCTUnwrap(store.loadState())
     XCTAssertEqual(previous.snapshot?.items.count, 6)
     TopShelfRefreshURLProtocol.configure(image: originalImageData)
+    TopShelfRefreshURLProtocol.offset = 100
     try await refresh()
+    XCTAssertTrue(
+      TopShelfRefreshURLProtocol.requests.contains { $0.url?.path.hasSuffix("/system/cache/image") == true })
     XCTAssertEqual(try store.loadState(), previous)
     XCTAssertTrue(
       TopShelfRefreshURLProtocol.requests.allSatisfy {
@@ -250,6 +247,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
     TopShelfRefreshURLProtocol.configure(image: originalImageData)
     TopShelfRefreshURLProtocol.resourceCookie = "resource_cookie=owner; Path=/"
     TopShelfRefreshURLProtocol.rejectSecondImage = true
+    TopShelfRefreshURLProtocol.offset = 100
     try await refresh()
     let requests = TopShelfRefreshURLProtocol.requests
     XCTAssertEqual(requests.filter { $0.url?.path.hasSuffix("/system/cache/image") == true }.count, 2)
@@ -304,9 +302,11 @@ final class TopShelfRefreshClientTests: XCTestCase {
     let cached = try XCTUnwrap(store.presentation(at: Date()))
     for stall in [TopShelfRefreshURLProtocol.Stall.recommendation, .imageHeaders, .imageBody] {
       TopShelfRefreshURLProtocol.configure(image: originalImageData)
+      TopShelfRefreshURLProtocol.offset = 100
       TopShelfRefreshURLProtocol.stall = stall
       let start = ContinuousClock.now
-      let presentation = await refreshClient().loadPresentation(refreshTimeout: .milliseconds(150))
+      let presentation = await refreshClient().loadPresentation(
+        refreshTimeout: .milliseconds(150), at: expired)
       XCTAssertLessThan(start.duration(to: .now), .seconds(1))
       XCTAssertEqual(presentation, cached)
       XCTAssertEqual(try store.loadState(), previous)
@@ -326,12 +326,13 @@ final class TopShelfRefreshClientTests: XCTestCase {
     let files = try TopShelfTestArtwork.resourceFiles(in: directory)
     for round in 1...3 {
       TopShelfRefreshURLProtocol.configure(image: TopShelfTestArtwork.data)
-      TopShelfRefreshURLProtocol.detailTitle = "新详情\(round)"
+      TopShelfRefreshURLProtocol.offset = 100 * round
       TopShelfRefreshURLProtocol.stall = .secondDetail
       let prepared = expectation(description: "第一张已落盘，第二张详情阻塞")
       TopShelfRefreshURLProtocol.onStall = { prepared.fulfill() }
       let client = refreshClient()
-      let task = Task { await client.loadPresentation(refreshTimeout: .seconds(2)) }
+      let expired = expired
+      let task = Task { await client.loadPresentation(refreshTimeout: .seconds(2), at: expired) }
       await fulfillment(of: [prepared], timeout: 3)
       let result = await task.value
       XCTAssertEqual(result?.items.count, 6)
@@ -342,7 +343,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
       }
       try TopShelfTestArtwork.ageResources(in: directory, by: 3 * 86400)
       TopShelfRefreshURLProtocol.failRequests = true
-      _ = await client.loadPresentation()
+      _ = await client.loadPresentation(at: expired)
       XCTAssertEqual(
         Set(try TopShelfTestArtwork.resourceFiles(in: directory).keys), Set(files.keys),
         "超过宽限期的孤立文件必须在失败刷新中回收，不能等待成功发布")
@@ -357,7 +358,8 @@ final class TopShelfRefreshClientTests: XCTestCase {
     TopShelfRefreshURLProtocol.offset = 100
     TopShelfRefreshURLProtocol.responseDelay = 0.04
     let start = ContinuousClock.now
-    let presentation = await refreshClient().loadPresentation(refreshTimeout: .milliseconds(150))
+    let presentation = await refreshClient().loadPresentation(
+      refreshTimeout: .milliseconds(150), at: expired)
     XCTAssertLessThan(start.duration(to: .now), .seconds(1))
     XCTAssertGreaterThanOrEqual(TopShelfRefreshURLProtocol.requests.count, 2)
     XCTAssertLessThan(TopShelfRefreshURLProtocol.requests.count, 13)
@@ -368,7 +370,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
   func testPresentationReturnsRefreshedCardsWhenBatchFinishesWithinBudget() async throws {
     try await refresh()
     TopShelfRefreshURLProtocol.offset = 100
-    let presentation = await refreshClient().loadPresentation()
+    let presentation = await refreshClient().loadPresentation(at: expired)
     XCTAssertEqual(presentation?.items.count, 6)
     XCTAssertEqual(presentation?.items.first?.title, "卡片100")
     XCTAssertEqual(store.presentation(at: Date()), presentation)
@@ -390,7 +392,8 @@ final class TopShelfRefreshClientTests: XCTestCase {
     TopShelfRefreshURLProtocol.stall = .recommendation
     TopShelfRefreshURLProtocol.onStall = { stalled.fulfill() }
     let client = refreshClient()
-    let task = Task { await client.loadPresentation(refreshTimeout: .seconds(5)) }
+    let expired = expired
+    let task = Task { await client.loadPresentation(refreshTimeout: .seconds(5), at: expired) }
     await fulfillment(of: [stalled], timeout: 1)
     let start = ContinuousClock.now
     task.cancel()
@@ -407,10 +410,66 @@ final class TopShelfRefreshClientTests: XCTestCase {
     TopShelfRefreshURLProtocol.onStall = {
       try? store.invalidatePublishedState(.disabled(selection: nil))
     }
-    let presentation = await refreshClient().loadPresentation(refreshTimeout: .milliseconds(150))
+    let presentation = await refreshClient().loadPresentation(
+      refreshTimeout: .milliseconds(150), at: expired)
     XCTAssertNil(presentation)
     XCTAssertNil(try store.loadState()?.activeSessionID)
   }
+
+  func testBatchWithinSixHoursIsShownWithoutAnyRequest() async throws {
+    try await refresh()
+    let published = try XCTUnwrap(store.loadState())
+    let generatedAt = try XCTUnwrap(published.snapshot?.generatedAt)
+    TopShelfRefreshURLProtocol.configure(image: originalImageData)
+    TopShelfRefreshURLProtocol.offset = 100
+    let presentation = await refreshClient().loadPresentation(
+      at: generatedAt.addingTimeInterval(TopShelfSnapshot.freshness - 1))
+    XCTAssertEqual(presentation?.items.first?.title, "卡片0")
+    XCTAssertTrue(TopShelfRefreshURLProtocol.requests.isEmpty)
+    XCTAssertEqual(try store.loadState(), published)
+  }
+
+  func testExpiredBatchDownloadsOnlyCardsThatAreNew() async throws {
+    try await refresh()
+    let published = try XCTUnwrap(store.loadState()?.snapshot)
+    TopShelfRefreshURLProtocol.configure(image: originalImageData)
+    TopShelfRefreshURLProtocol.offset = 2
+    _ = await refreshClient().loadPresentation(at: expired)
+    let current = try XCTUnwrap(store.loadState()?.snapshot)
+    XCTAssertEqual(current.items.map(\.title), (2...7).map { "卡片\($0)" })
+    XCTAssertEqual(
+      current.items.prefix(4).map(\.imageRelativePath), published.items.suffix(4).map(\.imageRelativePath))
+    let details = TopShelfRefreshURLProtocol.requests.compactMap { request -> String? in
+      guard request.url?.host == "shelf.local", let path = request.url?.path, path.contains("/media/")
+      else { return nil }
+      return path
+    }
+    XCTAssertEqual(details, ["/mp/api/v1/media/id+6/中文", "/mp/api/v1/media/id+7/中文"])
+    XCTAssertEqual(imageRequestPaths().count, 2)
+  }
+
+  func testDetailFailureShowsListImageAndFetchesBackdropAfterHalfAnHour() async throws {
+    TopShelfRefreshURLProtocol.failDetails = true
+    try await refresh()
+    let published = try XCTUnwrap(store.loadState()?.snapshot)
+    XCTAssertEqual(published.items.count, 6, "取不到详情也要出卡片")
+    XCTAssertTrue(published.items.allSatisfy { $0.needsImageRetry == true })
+    XCTAssertEqual(imageRequestPaths(), (0...5).map { "/\($0).jpg" })
+
+    TopShelfRefreshURLProtocol.configure(image: originalImageData)
+    _ = await refreshClient().loadPresentation(
+      at: published.generatedAt.addingTimeInterval(TopShelfSnapshot.incompleteFreshness - 1))
+    XCTAssertTrue(TopShelfRefreshURLProtocol.requests.isEmpty)
+    _ = await refreshClient().loadPresentation(
+      at: published.generatedAt.addingTimeInterval(TopShelfSnapshot.incompleteFreshness + 1))
+    let recovered = try XCTUnwrap(store.loadState()?.snapshot)
+    XCTAssertEqual(recovered.items.count, 6)
+    XCTAssertTrue(recovered.items.allSatisfy { $0.needsImageRetry == nil })
+    XCTAssertTrue(imageRequestPaths().allSatisfy { $0.hasPrefix("/mp/api/v1/media/") })
+  }
+
+  /// 上一批已经过期的时刻。
+  private var expired: Date { Date().addingTimeInterval(TopShelfSnapshot.freshness + 60) }
 
   private func refreshClient() -> TopShelfRefreshClient {
     TopShelfRefreshClient(store: store, transport: transport, readToken: { _ in "test-token" })
@@ -579,27 +638,19 @@ final class TopShelfRefreshClientTests: XCTestCase {
     XCTAssertEqual(store.presentation(at: Date().addingTimeInterval(40 * 86400))?.items.count, 6)
   }
 
-  func testCardsStillOnHomeScreenUsePreparedDataAfterNewBatchAndSkipMissingPoster() async throws {
+  func testCardFromReplacedBatchStillFindsItsImageAndMissingImageIsSkipped() async throws {
     try await refresh()
     let first = try XCTUnwrap(store.loadState()?.snapshot?.items.first)
     let payload = try XCTUnwrap(TopShelfDeepLink.payload(from: first.displayURL))
-    let cards = directory.appendingPathComponent("Library/Caches/TopShelf/cards")
-    for file in try FileManager.default.contentsOfDirectory(
-      at: cards, includingPropertiesForKeys: nil)
-    {
-      try FileManager.default.setAttributes(
-        [.modificationDate: Date().addingTimeInterval(-2 * 86400)], ofItemAtPath: file.path)
-    }
     TopShelfRefreshURLProtocol.offset = 100
     try await refresh()
-    XCTAssertNotNil(store.cachedContent(for: payload, at: Date()))
-    XCTAssertNotNil(store.previewImageURL(for: payload, at: Date()))
+    XCTAssertNotNil(store.cardImageURL(for: payload), "系统可能还显示着上一批")
     let current = try XCTUnwrap(store.loadState()?.snapshot?.items.first)
     try FileManager.default.removeItem(
       at: XCTUnwrap(store.imageURL(relativePath: current.imageRelativePath)))
     XCTAssertEqual(store.presentation(at: Date())?.items.count, 5)
     try store.invalidatePublishedState(.disabled(selection: selection))
-    XCTAssertNil(store.cachedContent(for: payload, at: Date()))
+    XCTAssertNil(store.cardImageURL(for: payload))
   }
 
   func testExtensionCannotPublishAfterLogoutDuringRequest() async throws {
@@ -659,54 +710,6 @@ final class TopShelfRefreshClientTests: XCTestCase {
     XCTAssertNotNil(host.presentedViewController, "更换 owner 后正常复用订阅入口仍可用")
     owner.handler.forkSheetRequest = nil
     try await Task.sleep(for: .milliseconds(700))
-  }
-
-  func testColdCollectionShowsPreparedMembersButDefersRemoteImagesUntilRequestsAllowed()
-    async throws
-  {
-    let oldConfiguration = ImageDownloader.default.sessionConfiguration
-    let apiService = APIService.detailTestingInstance()
-    let oldCacheSetting = apiService.useImageCache
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.protocolClasses = [TopShelfMemberImageURLProtocol.self]
-    ImageDownloader.default.sessionConfiguration = configuration
-    apiService.useImageCache = false
-    defer {
-      ImageDownloader.default.sessionConfiguration = oldConfiguration
-      apiService.useImageCache = oldCacheSetting
-      TopShelfMemberImageURLProtocol.onRequest = nil
-    }
-    let gate = TopShelfCollectionGate()
-    let coordinator = ImageNavigationCoordinator(apiService: apiService)
-    coordinator.setStackForeground(true)
-    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
-    let previous = scene.windows.first(where: \.isKeyWindow)
-    let window = UIWindow(windowScene: scene)
-    let media = MediaInfo(
-      tmdb_id: 42, title: "已缓存的合集成员", type: "电影",
-      poster_path: "https://shelf-member.local/\(UUID()).gif")
-    let host = UIHostingController(
-      rootView:
-        TopShelfCollectionHost(gate: gate, coordinator: coordinator, media: media)
-        .environmentObject(apiService)
-        .environmentObject(coordinator).environmentObject(NotificationManager(manager: apiService.fixtureManager))
-        .environmentObject(MediaActionHandler(apiService: apiService)))
-    window.rootViewController = host
-    let premature = expectation(description: "认证前不能请求成员海报")
-    premature.isInverted = true
-    TopShelfMemberImageURLProtocol.onRequest = { premature.fulfill() }
-    window.makeKeyAndVisible()
-    defer {
-      window.isHidden = true
-      window.rootViewController = nil
-      previous?.makeKey()
-      coordinator.retire()
-    }
-    await fulfillment(of: [premature], timeout: 0.3)
-    let loaded = expectation(description: "认证后开始请求成员海报")
-    TopShelfMemberImageURLProtocol.onRequest = { loaded.fulfill() }
-    gate.allowsRequests = true
-    await fulfillment(of: [loaded], timeout: 3)
   }
 
   func testRetainedSeasonDetailDismissesItsSubscriptionSheetOnExternalOpen() async throws {
@@ -853,8 +856,8 @@ private final class TopShelfRefreshURLProtocol: URLProtocol, @unchecked Sendable
   nonisolated(unsafe) private static var image = Data()
   nonisolated(unsafe) private static var recorded: [URLRequest] = []
   nonisolated(unsafe) static var failRequests = false
+  nonisolated(unsafe) static var failDetails = false
   nonisolated(unsafe) static var redirectTarget: URL?
-  nonisolated(unsafe) static var detailTitle = "完整详情"
   nonisolated(unsafe) static var imageHost = "http://image.local"
   nonisolated(unsafe) static var resourceCookie: String?
   nonisolated(unsafe) static var imageRedirectTarget: URL?
@@ -875,7 +878,7 @@ private final class TopShelfRefreshURLProtocol: URLProtocol, @unchecked Sendable
       stall = nil
       onStall = nil
       failRequests = false
-      detailTitle = "完整详情"
+      failDetails = false
       imageHost = "http://image.local"
       resourceCookie = nil
       imageRedirectTarget = nil
@@ -891,14 +894,14 @@ private final class TopShelfRefreshURLProtocol: URLProtocol, @unchecked Sendable
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
   override func startLoading() {
-    let (delay, stall, onStall, image) = Self.lock.withLock {
+    let (delay, stall, onStall, image, offset) = Self.lock.withLock {
       Self.recorded.append(request)
-      return (Self.responseDelay, Self.stall, Self.onStall, Self.image)
+      return (Self.responseDelay, Self.stall, Self.onStall, Self.image, Self.offset)
     }
     let isImage = request.url?.host == "image.local"
     if (stall == .recommendation && request.url!.path.contains("/recommend/"))
       || (isImage && (stall == .imageHeaders || stall == .imageBody))
-      || (stall == .secondDetail && !isImage && request.url!.path.contains("/media/id+1/"))
+      || (stall == .secondDetail && !isImage && request.url!.path.contains("/media/id+\(offset + 1)/"))
     {
       if stall == .imageBody {
         client?.urlProtocol(
@@ -925,8 +928,8 @@ private final class TopShelfRefreshURLProtocol: URLProtocol, @unchecked Sendable
           Self.imageHost, Self.resourceCookie, Self.imageRedirectTarget
       )
     }
-    let (imageOverride, sendsImageContentLength) = Self.lock.withLock {
-      (Self.imageOverride, Self.sendsImageContentLength)
+    let (imageOverride, sendsImageContentLength, failDetails) = Self.lock.withLock {
+      (Self.imageOverride, Self.sendsImageContentLength, Self.failDetails)
     }
     let path = request.url!.path
     if URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.path
@@ -983,7 +986,7 @@ private final class TopShelfRefreshURLProtocol: URLProtocol, @unchecked Sendable
       data = try! JSONSerialization.data(withJSONObject: [
         "success": true,
         "data": [
-          "title": Self.lock.withLock { Self.detailTitle }, "media_source": "custom",
+          "title": "完整详情", "media_source": "custom",
           "media_id": "详情",
           "backdrop_path": imageHost + imagePath + ".jpg",
         ],
@@ -995,7 +998,7 @@ private final class TopShelfRefreshURLProtocol: URLProtocol, @unchecked Sendable
       self,
       didReceive: HTTPURLResponse(
         url: request.url!,
-        statusCode: failure ? 503 : (protectedImage && !authenticatedImage ? 401 : 200),
+        statusCode: failure || (failDetails && !isImage && path.contains("/media/")) ? 503 : (protectedImage && !authenticatedImage ? 401 : 200),
         httpVersion: nil,
         headerFields: !protectedImage && path.contains("/recommend/")
           ? cookie.map { ["Set-Cookie": $0] }
@@ -1018,52 +1021,6 @@ private final class TopShelfSheetOwner: ObservableObject {
 private struct TopShelfSheetHost: View {
   @ObservedObject var owner: TopShelfSheetOwner
   var body: some View { Text("根页保持不变").mediaSubscriptionAlerts(using: owner.handler) }
-}
-
-@MainActor
-private final class TopShelfCollectionGate: ObservableObject {
-  @Published var allowsRequests = false
-}
-
-private struct TopShelfCollectionHost: View {
-  @EnvironmentObject private var apiService: APIService
-  @ObservedObject var gate: TopShelfCollectionGate
-  let coordinator: ImageNavigationCoordinator
-  let media: MediaInfo
-  var body: some View {
-    CollectionDetailView(
-      apiService: apiService,
-      title: "缓存合集", collectionId: 7,
-      imageLifecycle: coordinator.rootLifecycle, allowsRequests: gate.allowsRequests,
-      preparedItems: [media]
-    )
-    .disabled(true)
-  }
-}
-
-private final class TopShelfMemberImageURLProtocol: URLProtocol, @unchecked Sendable {
-  private static let lock = NSLock()
-  nonisolated(unsafe) private static var callback: (@Sendable () -> Void)?
-  static var onRequest: (@Sendable () -> Void)? {
-    get { lock.withLock { callback } }
-    set { lock.withLock { callback = newValue } }
-  }
-  override class func canInit(with request: URLRequest) -> Bool {
-    request.url?.host == "shelf-member.local"
-  }
-  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-  override func startLoading() {
-    Self.onRequest?()
-    client?.urlProtocol(
-      self,
-      didReceive: HTTPURLResponse(
-        url: request.url!, statusCode: 200,
-        httpVersion: nil, headerFields: ["Content-Type": "image/gif"])!,
-      cacheStoragePolicy: .notAllowed)
-    client?.urlProtocol(self, didLoad: TopShelfTestArtwork.data)
-    client?.urlProtocolDidFinishLoading(self)
-  }
-  override func stopLoading() {}
 }
 
 @MainActor

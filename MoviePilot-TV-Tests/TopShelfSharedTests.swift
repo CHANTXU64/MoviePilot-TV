@@ -253,9 +253,9 @@ final class TopShelfSharedTests: XCTestCase {
     try store.saveState(
       TopShelfSharedState(
         schemaVersion: TopShelfSharedState.currentSchemaVersion,
-        activeSessionID: payload.sessionID, selection: selection,
+        activeSessionID: "session-a", selection: selection,
         snapshot: TopShelfSnapshot(
-          sessionID: payload.sessionID, selection: selection, generatedAt: Date(),
+          sessionID: "session-a", selection: selection, generatedAt: Date(),
           items: try (1...12).map {
             TopShelfSnapshotItem(
               identifier: "card-\($0)", title: "卡片\($0)", imageRelativePath: image,
@@ -290,15 +290,11 @@ final class TopShelfSharedTests: XCTestCase {
     func publish(_ value: UInt8) throws {
       let card = try store.writeImage(
         TopShelfImageResource(data: Data([value]), fileExtension: "jpg"), cacheKey: "card")
-      let background = try store.writeImage(
-        TopShelfImageResource(data: Data([value, value]), fileExtension: "jpg"), cacheKey: "background")
-      let detail = try store.writeDetailData(Data([value]), cacheKey: "detail")
       let snapshot = TopShelfSnapshot(
         sessionID: "session-a", selection: try XCTUnwrap(base.selection), generatedAt: Date(),
         items: [TopShelfSnapshotItem(
           identifier: "\(value)", title: "批次\(value)", imageRelativePath: card,
-          displayURL: try TopShelfDeepLink.url(for: routePayload(sessionID: "session-a", mediaID: "\(value)")),
-          detailRelativePath: detail, backgroundRelativePath: background)])
+          displayURL: try TopShelfDeepLink.url(for: routePayload(mediaID: "\(value)")))])
       try store.publish(snapshot, replacing: XCTUnwrap(store.loadState()))
     }
     try publish(1)
@@ -311,7 +307,7 @@ final class TopShelfSharedTests: XCTestCase {
       keepingRelativePaths: [], now: retiredAt.addingTimeInterval(12 * 3600), gracePeriod: 86400)
     let retained = try TopShelfTestArtwork.resourceFiles(in: fixture.containerURL)
     for (path, bytes) in original {
-      XCTAssertTrue(retained[path] == bytes, "刚退出保护的图片、背景、详情和卡片索引应完整保留：\(path)")
+      XCTAssertTrue(retained[path] == bytes, "刚退出保护的图片应完整保留：\(path)")
     }
     try store.pruneResources(
       keepingRelativePaths: [], now: retiredAt.addingTimeInterval(26 * 3600), gracePeriod: 86400)
@@ -348,10 +344,12 @@ final class TopShelfSharedTests: XCTestCase {
     XCTAssertEqual(first, second)
     let privateImage = try loser.writeImage(
       TopShelfImageResource(data: Data([2]), fileExtension: "jpg"), cacheKey: "loser")
-    let activeDetail = try winner.writeDetailData(Data("active".utf8), cacheKey: "detail")
+    let activeImage = try winner.writeImage(
+      TopShelfImageResource(data: Data([3]), fileExtension: "jpg"), cacheKey: "winner")
+    let activeURL = try XCTUnwrap(store.imageURL(relativePath: activeImage))
     try TopShelfTestArtwork.ageResources(in: fixture.containerURL, by: 3 * 86400)
     try loser.finish()
-    XCTAssertNotNil(try store.detailData(relativePath: activeDetail))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: activeURL.path))
     XCTAssertTrue(
       FileManager.default.fileExists(
         atPath: try XCTUnwrap(store.imageURL(relativePath: first)).path))
@@ -360,7 +358,8 @@ final class TopShelfSharedTests: XCTestCase {
         atPath: try XCTUnwrap(store.imageURL(relativePath: privateImage)).path))
     let anotherStore = TopShelfSharedStore(containerURL: fixture.containerURL)
     try anotherStore.pruneResources(keepingRelativePaths: [], now: Date(), gracePeriod: 0)
-    XCTAssertNotNil(try store.detailData(relativePath: activeDetail), "另一个存储实例也必须识别尚未过期的准备清单")
+    XCTAssertTrue(
+      FileManager.default.fileExists(atPath: activeURL.path), "另一个存储实例也必须识别尚未过期的准备清单")
     try winner.finish()
     XCTAssertTrue(try TopShelfTestArtwork.resourceFiles(in: fixture.containerURL).isEmpty)
   }
@@ -404,7 +403,15 @@ final class TopShelfSharedTests: XCTestCase {
     let published = try store.writeImage(
       TopShelfImageResource(data: Data([1]), fileExtension: "jpg"), cacheKey: "published")
     try store.saveState(sharedState(imagePath: published))
-    let orphan = try store.writeDetailData(Data("abandoned".utf8), cacheKey: "orphan")
+    let orphan = try store.writeImage(
+      TopShelfImageResource(data: Data([2]), fileExtension: "jpg"), cacheKey: "orphan")
+    // 旧版本还存过详情和卡片索引，现在没有代码读取。
+    let root = fixture.containerURL.appendingPathComponent("Library/Caches/TopShelf")
+    for name in ["details", "cards"] {
+      let folder = root.appendingPathComponent(name)
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+      try Data("old".utf8).write(to: folder.appendingPathComponent("old.json"))
+    }
     let directory = fixture.containerURL.appendingPathComponent(
       "Library/Caches/TopShelf/preparations/abandoned")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -417,7 +424,7 @@ final class TopShelfSharedTests: XCTestCase {
     try TopShelfTestArtwork.ageResources(in: fixture.containerURL, by: 3 * 86400)
     let resources = try store.beginResourcePreparation()
     defer { try? resources.finish() }
-    XCTAssertNil(try store.detailData(relativePath: orphan))
+    XCTAssertEqual(Set(try TopShelfTestArtwork.resourceFiles(in: fixture.containerURL).keys), [published])
     XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
     XCTAssertEqual(
       try Data(contentsOf: XCTUnwrap(store.imageURL(relativePath: published))), Data([1]))
@@ -488,22 +495,6 @@ final class TopShelfSharedTests: XCTestCase {
       try Data(contentsOf: XCTUnwrap(store.imageURL(relativePath: original))), Data([1]))
   }
 
-  func testPreparedDataUsesImmutableFilesAndIsPrunedWithItsImages() throws {
-    let fixture = try StoreFixture()
-    defer { fixture.cleanup() }
-    let store = TopShelfSharedStore(containerURL: fixture.containerURL)
-    let old = try store.writeDetailData(Data("old".utf8), cacheKey: "same-owner-media")
-    let new = try store.writeDetailData(Data("new".utf8), cacheKey: "same-owner-media")
-    XCTAssertNotEqual(old, new, "新一轮准备不能覆写仍被旧快照引用的数据")
-    XCTAssertEqual(try store.detailData(relativePath: old), Data("old".utf8))
-    XCTAssertNil(try store.detailData(relativePath: "details/../../outside.json"))
-    try store.pruneResources(
-      keepingRelativePaths: [new], now: Date().addingTimeInterval(10), gracePeriod: 0
-    )
-    XCTAssertNil(try store.detailData(relativePath: old))
-    XCTAssertEqual(try store.detailData(relativePath: new), Data("new".utf8))
-  }
-
   func testExpiredPreparationCannotResumeWritingOrPublishAfterCleanup() throws {
     let fixture = try StoreFixture()
     defer { fixture.cleanup() }
@@ -522,7 +513,10 @@ final class TopShelfSharedTests: XCTestCase {
     try FileManager.default.setAttributes(
       [.modificationDate: Date().addingTimeInterval(-3 * 86400)],
       ofItemAtPath: directory.appendingPathComponent("resources.json").path)
-    XCTAssertThrowsError(try preparation.writeDetailData(Data([3]), cacheKey: "late")) {
+    XCTAssertThrowsError(
+      try preparation.writeImage(
+        TopShelfImageResource(data: Data([3]), fileExtension: "jpg"), cacheKey: "late")
+    ) {
       XCTAssertTrue($0 is CancellationError)
     }
     XCTAssertThrowsError(try preparation.publish(snapshot, replacing: expected)) {
@@ -779,9 +773,7 @@ final class TopShelfSharedTests: XCTestCase {
       TopShelfImageResource(data: Data([1, 2, 3]), fileExtension: "jpg"),
       cacheKey: "presentation"
     )
-    let displayURL = try TopShelfDeepLink.url(
-      for: routePayload(sessionID: "session-a")
-    )
+    let displayURL = try TopShelfDeepLink.url(for: routePayload())
     try store.saveState(
       TopShelfSharedState(
         schemaVersion: TopShelfSharedState.currentSchemaVersion,
@@ -867,18 +859,19 @@ final class TopShelfSharedTests: XCTestCase {
     XCTAssertNil(store.presentation(at: now))
   }
 
-  func testPresentationRejectsMissingImageAndForeignDeepLinkSession() throws {
+  func testPresentationSkipsMissingImageButKeepsCardFromOlderVersion() throws {
     let fixture = try StoreFixture()
     defer { fixture.cleanup() }
     let store = TopShelfSharedStore(containerURL: fixture.containerURL)
     let now = Date(timeIntervalSince1970: 1_700_000_000)
     let selection = TopShelfSelection(shelfID: "recommend/tmdb_trending", title: "流行趋势")
-    let foreignURL = try TopShelfDeepLink.url(for: routePayload(sessionID: "session-b"))
+    let olderURL = try TopShelfTestArtwork.olderVersionLink(
+      for: routePayload(), sessionID: "session-b", accountKey: "8899001122334455")
     let missingImageItem = TopShelfSnapshotItem(
       identifier: "themoviedb:550",
       title: "Fight Club",
       imageRelativePath: "images/missing.jpg",
-      displayURL: foreignURL
+      displayURL: olderURL
     )
     try store.saveState(
       TopShelfSharedState(
@@ -898,7 +891,7 @@ final class TopShelfSharedTests: XCTestCase {
 
     let imagePath = try store.writeImage(
       TopShelfImageResource(data: Data([1]), fileExtension: "jpg"),
-      cacheKey: "foreign-session"
+      cacheKey: "older-version"
     )
     try store.saveState(
       TopShelfSharedState(
@@ -914,16 +907,16 @@ final class TopShelfSharedTests: XCTestCase {
               identifier: missingImageItem.identifier,
               title: missingImageItem.title,
               imageRelativePath: imagePath,
-              displayURL: foreignURL
+              displayURL: olderURL
             )
           ]
         )
       )
     )
-    XCTAssertNil(store.presentation(at: now))
+    XCTAssertEqual(store.presentation(at: now)?.items.first?.displayURL, olderURL)
   }
 
-  func testSharedStateAndImagesLiveUnderSharedCachesAndPreviewChecksOwner() throws {
+  func testSharedStateAndImagesLiveUnderSharedCachesAndCardFindsItsImage() throws {
     let fixture = try StoreFixture()
     defer { fixture.cleanup() }
     let store = TopShelfSharedStore(containerURL: fixture.containerURL)
@@ -936,23 +929,101 @@ final class TopShelfSharedTests: XCTestCase {
     XCTAssertEqual(
       store.stateFileURL,
       fixture.containerURL.appendingPathComponent("Library/Caches/TopShelf/state.json"))
-    XCTAssertEqual(
-      store.previewImageURL(for: payload, at: Date()), store.imageURL(relativePath: path))
-    XCTAssertNil(store.previewImageURL(for: routePayload(sessionID: "session-b"), at: Date()))
-    XCTAssertNotNil(
-      store.previewImageURL(for: payload, at: Date().addingTimeInterval(30 * 24 * 60 * 60)))
+    XCTAssertEqual(store.cardImageURL(for: payload), store.imageURL(relativePath: path))
+    XCTAssertNil(store.cardImageURL(for: routePayload(mediaID: "551")), "只认已发布的卡片")
     try FileManager.default.removeItem(at: store.imageURL(relativePath: path)!)
-    XCTAssertNil(store.previewImageURL(for: payload, at: Date()))
+    XCTAssertNil(store.cardImageURL(for: payload))
+  }
+
+  /// 旧版本用海报顶替的卡片，升级后要重新取横图，不能一直沿用。
+  func testPosterCardFromOlderVersionIsFetchedAgain() throws {
+    let fixture = try StoreFixture()
+    defer { fixture.cleanup() }
+    let store = TopShelfSharedStore(containerURL: fixture.containerURL)
+    let image = try store.writeImage(
+      TopShelfImageResource(data: Data([1]), fileExtension: "jpg"), cacheKey: "card")
+    func olderItem(_ id: String, isPoster: Bool) throws -> TopShelfSnapshotItem {
+      try JSONDecoder().decode(
+        TopShelfSnapshotItem.self,
+        from: JSONSerialization.data(withJSONObject: [
+          "identifier": id, "title": "旧卡片", "imageRelativePath": image,
+          "displayURL": "moviepilot-tv://top-shelf/media", "detailRelativePath": "details/a.json",
+          "backgroundRelativePath": image, "backgroundIsPoster": isPoster,
+        ]))
+    }
+    let snapshot = TopShelfSnapshot(
+      sessionID: "session-a", selection: TopShelfSelection(shelfID: "recommend/tmdb_trending", title: "流行趋势"),
+      generatedAt: Date(),
+      items: [try olderItem("poster", isPoster: true), try olderItem("backdrop", isPoster: false)])
+    let resources = try store.beginResourcePreparation()
+    defer { try? resources.finish() }
+    XCTAssertNil(try resources.reuseImage(for: "poster", from: snapshot))
+    XCTAssertEqual(try resources.reuseImage(for: "backdrop", from: snapshot), image)
+    let retrying = TopShelfSnapshotItem(
+      identifier: "new", title: "新卡片", imageRelativePath: image,
+      displayURL: try TopShelfDeepLink.url(for: routePayload()), needsImageRetry: true)
+    let restored = try JSONDecoder().decode(
+      TopShelfSnapshotItem.self, from: JSONEncoder().encode(retrying))
+    XCTAssertEqual(restored, retrying)
+  }
+
+  func testFreshnessDependsOnCompletenessAndExactInputs() throws {
+    let fixture = try StoreFixture()
+    defer { fixture.cleanup() }
+    let store = TopShelfSharedStore(containerURL: fixture.containerURL)
+    let image = try store.writeImage(
+      TopShelfImageResource(data: Data([1]), fileExtension: "jpg"), cacheKey: "card")
+    let selection = TopShelfSelection(shelfID: "recommend/tmdb_trending", title: "流行趋势")
+    let generatedAt = Date(timeIntervalSince1970: 1_700_000_000)
+    func configuration(cache: Bool = false) -> TopShelfRefreshConfiguration {
+      TopShelfRefreshConfiguration(
+        sessionID: "session-a", accountKey: "0011223344556677", baseURL: "https://mp.local",
+        useImageCache: cache, bangumiProxyEnabled: false, bangumiImageDomain: nil)
+    }
+    func state(count: Int = 6, retrying: Int? = nil) throws -> TopShelfSharedState {
+      TopShelfSharedState(
+        schemaVersion: TopShelfSharedState.currentSchemaVersion, activeSessionID: "session-a",
+        selection: selection,
+        snapshot: TopShelfSnapshot(
+          sessionID: "session-a", selection: selection, generatedAt: generatedAt,
+          items: try (0..<count).map {
+            TopShelfSnapshotItem(
+              identifier: "card-\($0)", title: "卡片\($0)", imageRelativePath: image,
+              displayURL: try TopShelfDeepLink.url(for: routePayload()),
+              needsImageRetry: $0 == retrying ? true : nil)
+          }, refreshConfiguration: configuration()))
+    }
+    func isFresh(
+      _ state: TopShelfSharedState?, after age: TimeInterval, cache: Bool = false
+    ) -> Bool {
+      store.isFresh(
+        state, configuration: configuration(cache: cache), at: generatedAt.addingTimeInterval(age))
+    }
+    let complete = try state()
+    XCTAssertTrue(isFresh(complete, after: 0))
+    XCTAssertTrue(isFresh(complete, after: 6 * 3600 - 1))
+    XCTAssertFalse(isFresh(complete, after: 6 * 3600))
+    XCTAssertFalse(isFresh(complete, after: -60), "时钟往回调过时重新取")
+    XCTAssertFalse(isFresh(complete, after: 60, cache: true), "图片设置变了")
+    for incomplete in [try state(count: 5), try state(retrying: 3)] {
+      XCTAssertTrue(isFresh(incomplete, after: 1799))
+      XCTAssertFalse(isFresh(incomplete, after: 1800))
+    }
+    var other = complete
+    other.activeSessionID = "session-b"
+    XCTAssertFalse(isFresh(other, after: 60))
+    XCTAssertFalse(isFresh(nil, after: 60))
+    try FileManager.default.removeItem(at: XCTUnwrap(store.imageURL(relativePath: image)))
+    XCTAssertFalse(isFresh(complete, after: 60), "图片被系统清掉后要重新取")
   }
 
   private func routePayload(
-    sessionID: String = "session-一号/+&=%",
     source: String? = "themoviedb",
     mediaID: String? = "550",
     title: String? = "Fight Club"
   ) -> TopShelfRoutePayload {
     TopShelfRoutePayload(
-      sessionID: sessionID, entryOrigin: .recommend,
+      entryOrigin: .recommend,
       source: source,
       mediaID: mediaID,
       mediaIDPrefix: "tmdb",
@@ -975,11 +1046,12 @@ final class TopShelfSharedTests: XCTestCase {
     sessionID: String = "session-a", imagePath: String = "images/session-a/poster.jpg"
   ) -> TopShelfSharedState {
     let selection = TopShelfSelection(shelfID: "recommend/tmdb_trending", title: "流行趋势")
+    let payload = routePayload()
     let item = TopShelfSnapshotItem(
-      identifier: "themoviedb:550",
+      identifier: payload.cardIdentifier!,
       title: "Fight Club",
       imageRelativePath: imagePath,
-      displayURL: try! TopShelfDeepLink.url(for: routePayload(sessionID: sessionID))
+      displayURL: try! TopShelfDeepLink.url(for: payload)
     )
     return TopShelfSharedState(
       schemaVersion: TopShelfSharedState.currentSchemaVersion,

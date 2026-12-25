@@ -217,7 +217,6 @@ class MediaActionHandler: ObservableObject {
     sourcePosterSources: [MediaDetailEntryPosterSource] = []
   ) async -> ImageNavigationEntry? {
     guard !Task.isCancelled, coordinator.isCurrent(sourceToken), apiService.requireDetailAccess() else { return nil }
-    let sessionSnapshot = apiService.sessionSnapshot()
     let images = item.imageURLs(using: apiService)
     let posterURL = loadingPosterURL ?? images.poster
     // 卡片的主图加载失败时会改显示原图，且 TMDB 目标会清空图片路径；保留可重算的来源输入，
@@ -226,61 +225,51 @@ class MediaActionHandler: ObservableObject {
       ? MediaDetailPlaceholderImage.posterSources(
         for: item, explicitPosterURL: loadingPosterURL, using: apiService)
       : sourcePosterSources
-    let isTV = MediaIdentifier.normalizedTMDBType(item.type) == "tv"
 
-    switch TMDBDetailOpenPolicy.decision(
-      for: item,
-      isEnabled: SystemViewModel.shouldDefaultOpenTMDBDetail,
-      hasRecognitionReporting: apiService.supportsTMDBRecognitionReporting
-    ) {
-    case .openSource:
-      return pushIfCurrent(item, posterURL: posterURL, sourcePosterSources: resolvedPosterSources,
-          sourceToken: sourceToken, in: coordinator)
-
-    case .openTMDB(let tmdbId):
-      // 焦点预载已经拿到后端确认的目标：直接入栈并复用同一个预载任务。
-      if let target = apiService.mediaPreloader.confirmedTMDBTarget(for: item),
-        TMDBDetailOpenPolicy.targetKeepsConfirmedSeason(target, for: item)
-      {
-        return pushIfCurrent(target, posterURL: posterURL, sourcePosterSources: resolvedPosterSources,
-          sourceToken: sourceToken, in: coordinator)
-      }
-      // 来源季号不能直接当成 TMDB 季：先推入来源页，由后端确认后再切换。
-      if isTV, let season = item.season, season >= 0 {
-        return pushPendingDetail(
-          item,
-          in: coordinator,
-          sourceToken: sourceToken,
-          posterURL: posterURL,
-          sourcePosterSources: resolvedPosterSources,
-          sessionSnapshot: sessionSnapshot
-        )
-      }
-      // 电影没有 TMDB 季；条目上残留的季号不能带进 TMDB 目标。编号直接来自卡片，视为已确认。
-      var target = Self.tmdbJumpTarget(
-        for: item, tmdbId: tmdbId,
-        season: isTV ? nil : .some(nil))
-      target.tmdbRouteOrigin = Self.routeOrigin(for: item, tmdbId: tmdbId)
+    switch Self.detailOpening(for: item, using: apiService) {
+    case .ready(let target):
       return pushIfCurrent(target, posterURL: posterURL, sourcePosterSources: resolvedPosterSources,
-          sourceToken: sourceToken, in: coordinator)
-
-    case .recognize:
-      // 焦点预载已经拿到后端确认的目标（含没有 tmdb_id 的豆瓣条目）：直接入栈并复用任务。
-      if let target = apiService.mediaPreloader.confirmedTMDBTarget(for: item),
-        TMDBDetailOpenPolicy.targetKeepsConfirmedSeason(target, for: item)
-      {
-        return pushIfCurrent(target, posterURL: posterURL, sourcePosterSources: resolvedPosterSources,
-          sourceToken: sourceToken, in: coordinator)
-      }
+        sourceToken: sourceToken, in: coordinator)
+    case .needsConfirmation:
       return pushPendingDetail(
         item,
         in: coordinator,
         sourceToken: sourceToken,
         posterURL: posterURL,
-        sourcePosterSources: resolvedPosterSources,
-        sessionSnapshot: sessionSnapshot
+        sourcePosterSources: resolvedPosterSources
       )
     }
+  }
+
+  enum DetailOpening {
+    /// 直接打开这个条目：原条目，或已经确认的 TMDB 目标。
+    case ready(MediaInfo)
+    /// 先打开原条目，由后端确认后再原位换成 TMDB 详情。
+    case needsConfirmation
+  }
+
+  /// 点开一张媒体卡片该打开哪个详情。App 里的卡片和主屏卡片共用。
+  static func detailOpening(for item: MediaInfo, using apiService: APIService) -> DetailOpening {
+    let decision = TMDBDetailOpenPolicy.decision(
+      for: item,
+      isEnabled: SystemViewModel.shouldDefaultOpenTMDBDetail,
+      hasRecognitionReporting: apiService.supportsTMDBRecognitionReporting
+    )
+    guard decision != .openSource else { return .ready(item) }
+    // 焦点预载已经拿到后端确认的目标（含没有 tmdb_id 的豆瓣条目）：直接打开并复用同一个预载任务。
+    if let target = apiService.mediaPreloader.confirmedTMDBTarget(for: item),
+      TMDBDetailOpenPolicy.targetKeepsConfirmedSeason(target, for: item)
+    {
+      return .ready(target)
+    }
+    guard case .openTMDB(let tmdbId) = decision else { return .needsConfirmation }
+    let isTV = MediaIdentifier.normalizedTMDBType(item.type) == "tv"
+    // 来源季号不能直接当成 TMDB 季：先打开来源页，由后端确认后再切换。
+    if isTV, let season = item.season, season >= 0 { return .needsConfirmation }
+    // 电影没有 TMDB 季；条目上残留的季号不能带进 TMDB 目标。编号直接来自卡片，视为已确认。
+    var target = tmdbJumpTarget(for: item, tmdbId: tmdbId, season: isTV ? nil : .some(nil))
+    target.tmdbRouteOrigin = routeOrigin(for: item, tmdbId: tmdbId)
+    return .ready(target)
   }
 
   private func pushPendingDetail(
@@ -288,8 +277,7 @@ class MediaActionHandler: ObservableObject {
     in coordinator: ImageNavigationCoordinator,
     sourceToken: ImageNavigationSourceToken,
     posterURL: URL?,
-    sourcePosterSources: [MediaDetailEntryPosterSource],
-    sessionSnapshot: APIServiceSessionSnapshot
+    sourcePosterSources: [MediaDetailEntryPosterSource]
   ) -> ImageNavigationEntry? {
     guard
       let entry = coordinator.push(
@@ -301,9 +289,19 @@ class MediaActionHandler: ObservableObject {
       )
     else { return nil }
 
-    let apiService = self.apiService
-    let timeout = self.openRecognitionTimeout
-    coordinator.startDetailTargetResolution(entryID: entry.id) {
+    coordinator.startDetailTargetResolution(
+      entryID: entry.id,
+      resolve: Self.targetConfirmation(for: item, using: apiService, timeout: openRecognitionTimeout))
+    return entry
+  }
+
+  /// 向后端确认 TMDB 目标的动作。确认不到、超时或会话已换时返回 nil，页面留在原来源。
+  static func targetConfirmation(
+    for item: MediaInfo, using apiService: APIService,
+    timeout: Duration = MediaActionHandler.defaultOpenRecognitionTimeout
+  ) -> @MainActor () async -> MediaInfo? {
+    let sessionSnapshot = apiService.sessionSnapshot()
+    return {
       // 点击时的会话已失效时不要再发第一段映射查询；任务可能排队到刷新之后才开始。
       guard apiService.isSessionUnchanged(from: sessionSnapshot), !Task.isCancelled else {
         return nil
@@ -319,7 +317,6 @@ class MediaActionHandler: ObservableObject {
       else { return nil }
       return target
     }
-    return entry
   }
 
   /// 所有默认入口的入栈都经过这里：任务已被后一次点击取消时直接放弃。

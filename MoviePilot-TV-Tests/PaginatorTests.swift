@@ -120,35 +120,6 @@ final class PaginatorTests: XCTestCase {
   @MainActor private lazy var fixtureClient = APIService.isolatedTestingInstance()
 
   @MainActor
-  func testPreparedFirstPageIsImmediateAndContinuesAtSecondPageUntilRefresh() async {
-    var requestedPages: [Int] = []
-    var seen = Set<Int>()
-    let paginator = Paginator<TestItem>(
-      apiService: fixtureClient,
-      threshold: 1,
-      fetcher: { page in
-        requestedPages.append(page)
-        return page == 2 ? [TestItem(id: 1), TestItem(id: 2)] : [TestItem(id: 3)]
-      },
-      processor: { items, incoming in
-        let unique = incoming.filter { seen.insert($0.id).inserted }
-        items.append(contentsOf: unique)
-        return !unique.isEmpty
-      },
-      preparedFirstPage: [TestItem(id: 1)],
-      onReset: { seen.removeAll() })
-
-    XCTAssertEqual(paginator.items.map(\.id), [1])
-    XCTAssertTrue(requestedPages.isEmpty)
-    await paginator.loadMore(1)
-    XCTAssertEqual(requestedPages, [2])
-    XCTAssertEqual(paginator.items.map(\.id), [1, 2])
-    await paginator.refresh()
-    XCTAssertEqual(requestedPages, [2, 1])
-    XCTAssertEqual(paginator.items.map(\.id), [3])
-  }
-
-  @MainActor
   func testListIDStaysStableButContentGenerationAdvancesAcrossRefresh() async {
     let first = Paginator<TestItem>(
       apiService: fixtureClient,
@@ -1758,27 +1729,6 @@ final class PaginatorTests: XCTestCase {
 
     XCTAssertTrue(loadedBatches.isEmpty, "被取代的加载不得回调")
     XCTAssertTrue(paginator.items.isEmpty)
-  }
-
-  /// `preparedFirstPage` 直接走 `processor`、不经过 `loadNextPage`，这条路径不触发回调。
-  /// 用它的调用方（目前是合集详情页）要自己把预备好的第一页交给收集器。
-  @MainActor
-  func testPreparedFirstPageDoesNotFireOnPageLoaded() async {
-    var loadedBatches: [[TestItem]] = []
-    let paginator = Paginator<TestItem>(
-      apiService: fixtureClient,
-      threshold: 1,
-      fetcher: { _ in [TestItem(id: 2)] },
-      processor: { items, newItems in
-        items.append(contentsOf: newItems)
-        return !newItems.isEmpty
-      },
-      preparedFirstPage: [TestItem(id: 1)],
-      onPageLoaded: { loadedBatches.append($0) }
-    )
-
-    XCTAssertEqual(paginator.items, [TestItem(id: 1)])
-    XCTAssertTrue(loadedBatches.isEmpty, "预置首页不触发回调")
   }
 
   /// 退役后所有加载与重试入口都不能再发请求，包括错误终态下的那几条。

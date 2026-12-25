@@ -1,13 +1,8 @@
 import CryptoKit
 import Foundation
 
-/// 深链的账号边界。
-///
-/// `imageNamespace` 是每个会话新生成的随机 UUID，只能用来分区缓存和刷新凭据。用它判断
-/// "这张卡片还能不能打开"，会让改权限、重登、切服后所有旧卡片一起失效，而主屏上的卡片
-/// 生命周期比会话长得多，用户看到的就是"卡片点不动、App 只打开不跳详情"。
-/// 这里用账号归属键派生的短哈希做账号标识：同一账号的旧卡片
-/// 仍然可以打开，换账号才失效。派生值本身不含服务地址和用户 ID。
+/// 一批卡片是哪个账号发布的，用账号归属键的短哈希表示，不含服务地址和用户 ID。
+/// 只决定主屏该显示哪一批、能不能清掉它；点卡片打开详情不看它。
 nonisolated enum TopShelfAccountKey {
   static func make(from profileKey: String?) -> String? {
     guard let profileKey else { return nil }
@@ -16,14 +11,6 @@ nonisolated enum TopShelfAccountKey {
     return SHA256.hash(data: Data(value.utf8)).prefix(8)
       .map { String(format: "%02x", $0) }
       .joined()
-  }
-
-  /// 卡片和当前会话是否属于同一账号。无账号标识的旧卡片不再允许交接。
-  static func matches(card: String?, current: String?, sessionID: String, currentSessionID: String)
-    -> Bool
-  {
-    guard let card, let current else { return false }
-    return card == current
   }
 }
 
@@ -57,11 +44,10 @@ nonisolated struct TopShelfSelection: Codable, Equatable, Hashable, Identifiable
   var id: String { exploration == nil ? shelfID : "explore:\(shelfID)" }
 }
 
+/// 卡片只说明要看哪部片，不带账号：谁在电视前点，就用谁的账号和权限打开。
+/// 旧版本发布的卡片里还有账号和会话号，解码时忽略。
 nonisolated struct TopShelfRoutePayload: Codable, Equatable, Sendable {
-  let sessionID: String
   let entryOrigin: TopShelfEntryOrigin
-  /// 卡片所属账号的稳定标识。旧卡片缺少这个字段时无法核实归属，即使 `sessionID` 相同也不可打开。
-  var accountKey: String? = nil
   let source: String?
   let mediaID: String?
   let mediaIDPrefix: String?
@@ -164,12 +150,13 @@ nonisolated struct TopShelfSnapshotItem: Codable, Equatable, Sendable {
   let title: String
   let imageRelativePath: String
   let displayURL: URL
-  var detailRelativePath: String? = nil
-  var backgroundRelativePath: String? = nil
-  var backgroundIsPoster: Bool? = nil
+  /// 详情或横图这次没取到，先用列表里的图或海报顶上，下次刷新要重新取。
+  var needsImageRetry: Bool? = nil
 
-  var resourcePaths: [String] {
-    [imageRelativePath, detailRelativePath, backgroundRelativePath].compactMap { $0 }
+  private enum CodingKeys: String, CodingKey {
+    case identifier, title, imageRelativePath, displayURL
+    /// 沿用旧版本的键名：旧版本用它标记“用的是海报”，升级后这些卡片会重新取横图。
+    case needsImageRetry = "backgroundIsPoster"
   }
 }
 
@@ -177,6 +164,10 @@ nonisolated struct TopShelfSnapshot: Codable, Equatable, Sendable {
   static let maximumItems = 6
   /// 系统可能在读取 state 后才异步取图，旧文件至少保留一天再回收。
   static let imageCleanupGracePeriod: TimeInterval = 24 * 60 * 60
+  /// 榜单在 MoviePilot 上缓存 24 小时，刷新得更勤也没有新内容，还容易在用户按下卡片时换掉它。
+  static let freshness: TimeInterval = 6 * 60 * 60
+  /// 有卡片缺图、用的是临时图或不满一排时，早点补齐。
+  static let incompleteFreshness: TimeInterval = 30 * 60
 
   let sessionID: String
   let selection: TopShelfSelection
@@ -184,6 +175,11 @@ nonisolated struct TopShelfSnapshot: Codable, Equatable, Sendable {
   let items: [TopShelfSnapshotItem]
   var refreshConfiguration: TopShelfRefreshConfiguration? = nil
 
+  func isFresh(at date: Date) -> Bool {
+    let isComplete = items.count == Self.maximumItems && !items.contains { $0.needsImageRetry == true }
+    let age = date.timeIntervalSince(generatedAt)
+    return age >= 0 && age < (isComplete ? Self.freshness : Self.incompleteFreshness)
+  }
 }
 
 nonisolated struct TopShelfSharedState: Codable, Equatable, Sendable {

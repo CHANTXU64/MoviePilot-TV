@@ -928,18 +928,17 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(accounts.accounts.first?.username, "renamed")
   }
 
-  private func link(_ account: StoredAccount, key: String?) throws -> URL {
+  private func cardLink() throws -> URL {
     try TopShelfDeepLink.url(for: TopShelfRoutePayload(
-      sessionID: account.imageNamespace, entryOrigin: .recommend, accountKey: key, source: "themoviedb",
-      mediaID: nil, mediaIDPrefix: nil, tmdbID: 42, doubanID: nil, bangumiID: nil,
+      entryOrigin: .recommend, source: "themoviedb", mediaID: nil, mediaIDPrefix: nil, tmdbID: 42, doubanID: nil, bangumiID: nil,
       anilistID: nil, imdbID: nil, tvdbID: nil, title: "电影", type: "电影", year: "2026",
       season: nil, posterPath: nil, collectionID: nil, overview: nil, voteAverage: nil))
   }
 
-  private func seedPicker() throws -> (StoredAccount, StoredAccount) {
+  private func seedPicker(base: String? = nil) throws -> (StoredAccount, StoredAccount) {
     let manager = launch()
-    let a = try login(manager, id: 1)
-    let b = try login(manager, id: 2)
+    let a = try login(manager, id: 1, base: base)
+    let b = try login(manager, id: 2, base: base)
     book(manager).selectsAccountAtLaunch = true
     try shelf.saveState(TopShelfSharedState(schemaVersion: TopShelfSharedState.currentSchemaVersion,
       activeSessionID: b.imageNamespace, selection: TopShelfSelection(shelfID: "plugin/test", title: "榜单"),
@@ -947,39 +946,127 @@ final class AccountSwitchingTests: XCTestCase {
     return (a, b)
   }
 
-  func testLaunchWaitHasNoClientWorkAndOnlyTheRestorableRowCanOpenACard() async throws {
-    await stub.reset()
-    let (a, b) = try seedPicker()
+  /// 卡片不说明该用谁的账号：先等电视前的人选好，再用他的账号打开那部片。
+  func testCardWaitsForAccountChoiceAndOpensWithWhoeverIsChosen() async throws {
+    for choosesLast in [true, false] {
+      // 桩由各用例共用，别处晚到的请求也会记进来；用专属路径只看这一轮的。
+      let path = "/picker-\(choosesLast)"
+      let (a, b) = try seedPicker(base: server + path)
+      let manager = launch()
+      let accounts = book(manager)
+      let content = ContentViewModel(manager: manager)
+      content.scenePhaseDidChange(.active)
+      let top = TopShelfManager(manager: manager, store: shelf)
+      top.start()
+      await content.prepareStartupIfNeeded()
+      XCTAssertTrue(accounts.awaitsLaunchSelection)
+      XCTAssertEqual(
+        content.handleTopShelfURL(try cardLink(), router: TopShelfNavigationRouter(store: shelf)), .accepted)
+      XCTAssertTrue(accounts.awaitsLaunchSelection, "收到卡片也不替用户选账号")
+      XCTAssertNil(manager.session.token)
+      XCTAssertEqual(try shelf.loadState()?.activeSessionID, b.imageNamespace)
+      try await Task.sleep(for: .milliseconds(200))
+      let paths = await stub.requestPaths().filter { $0.hasPrefix(path) }
+      XCTAssertEqual(paths, [], "选好账号之前不发请求")
+      XCTAssertTrue(content.isOpeningTopShelf)
+
+      let chosen = choosesLast ? b : a
+      XCTAssertNil(accounts.switchAccount(to: chosen.id))
+      XCTAssertEqual(manager.recordID, chosen.id)
+      try await waitFor {
+        content.topShelfRoute.map { content.recommendNavigation.topEntryID == $0.id } == true
+      }
+      XCTAssertEqual(content.topShelfRoute?.media.tmdb_id, 42)
+      XCTAssertEqual(content.selectedTab, .recommend)
+      content.cancelTopShelfOpening()
+    }
+  }
+
+  /// 选中的账号要重新登录：那部片一直等到登录成功。
+  func testCardWaitsThroughSignInWhenChosenAccountNeedsIt() async throws {
+    let (_, b) = try seedPicker()
+    let manager = launch()
+    let accounts = book(manager)
+    let content = ContentViewModel(manager: manager)
+    content.scenePhaseDidChange(.active)
+    XCTAssertEqual(
+      content.handleTopShelfURL(try cardLink(), router: TopShelfNavigationRouter(store: shelf)), .accepted)
+    keychain.canRead = false
+    XCTAssertEqual(accounts.switchAccount(to: b.id)?.id, b.id)
+    XCTAssertNil(manager.session.token)
+    XCTAssertTrue(content.isOpeningTopShelf)
+    keychain.canRead = true
+    try login(manager, id: 2)
+    try await waitFor {
+      content.topShelfRoute.map { content.recommendNavigation.topEntryID == $0.id } == true
+    }
+    XCTAssertEqual(content.topShelfRoute?.media.tmdb_id, 42)
+    content.cancelTopShelfOpening()
+  }
+
+  /// 服务器不认保存的登录：详情页不论有没有先显示出来，都等重新登录后接着打开，登录花多久都不算打不开。
+  func testCardWaitsThroughSignInWhenServerRejectsSavedLogin() async throws {
+    for wasPresented in [false, true] {
+      await stub.reset()
+      try login(launch(), id: 2)
+      await stub.respond("/user/current", status: 401, headers: ["WWW-Authenticate": "Bearer"])
+      await stub.setLoginFailure(statusCode: 401)
+      await stub.holdNext("/user/current")
+      let manager = launch()
+      let content = ContentViewModel(manager: manager)
+      content.scenePhaseDidChange(.active)
+      XCTAssertEqual(
+        content.handleTopShelfURL(try cardLink(), router: TopShelfNavigationRouter(store: shelf)), .accepted)
+      let opened = try XCTUnwrap(content.topShelfRoute?.id)
+      XCTAssertEqual(content.recommendNavigation.topEntryID, opened)
+      let startup = Task { await content.prepareStartupIfNeeded() }
+      await stub.waitForRequest(path: "/api/v1/user/current")
+      if wasPresented { content.finishTopShelfOpening(id: opened) }
+      await stub.resumeHeld()
+      await startup.value
+
+      XCTAssertNil(manager.session.token)
+      XCTAssertFalse(content.canPresentContent)
+      try await Task.sleep(for: ContentViewModel.topShelfOpeningTimeout + .milliseconds(300))
+      XCTAssertTrue(content.isOpeningTopShelf, "详情页先显示过：\(wasPresented)")
+      XCTAssertNil(content.topShelfRejection)
+
+      await stub.reset()
+      try login(manager, id: 2)
+      try await waitFor {
+        content.topShelfRoute.map { content.recommendNavigation.topEntryID == $0.id } == true
+      }
+      XCTAssertEqual(content.topShelfRoute?.media.tmdb_id, 42)
+      XCTAssertEqual(content.selectedTab, .recommend)
+      content.cancelTopShelfOpening()
+    }
+  }
+
+  /// 停在选账号页时离开 App，等着打开的片作废。冷启动最初的后台阶段不算离开，卡片可能刚送到。
+  func testLeavingAccountPickerForgetsTheCardButColdLaunchPhaseDoesNot() throws {
+    let (_, b) = try seedPicker()
     let manager = launch()
     let accounts = book(manager)
     let content = ContentViewModel(manager: manager)
     let router = TopShelfNavigationRouter(store: shelf)
-    let top = TopShelfManager(manager: manager, store: shelf)
-    top.start()
-    await content.prepareStartupIfNeeded()
-    XCTAssertTrue(accounts.awaitsLaunchSelection)
-    XCTAssertNil(manager.session.token)
-    let paths = await stub.requestPaths()
-    XCTAssertTrue(paths.isEmpty)
-    for key in [a.cleanupIdentity?.shelfKey, nil] {
-      XCTAssertEqual(content.handleTopShelfURL(try link(b, key: key), router: router), .interrupted)
-      XCTAssertNil(content.topShelfRoute)
-      XCTAssertNil(content.staleTopShelfSignal)
-      XCTAssertNil(manager.recordID)
-      XCTAssertEqual(try shelf.loadState()?.activeSessionID, b.imageNamespace)
-    }
-    let valid = try link(b, key: b.cleanupIdentity?.shelfKey)
-    XCTAssertEqual(content.handleTopShelfURL(valid, router: router), .accepted)
-    XCTAssertEqual(manager.recordID, b.id)
-    XCTAssertEqual(manager.session.imageNamespace, b.imageNamespace)
-    XCTAssertFalse(accounts.awaitsLaunchSelection)
-    XCTAssertTrue(content.isPreparingStartupSession)
-    XCTAssertNil(router.pendingRoute)
-    XCTAssertNotNil(content.topShelfRoute)
-    content.cancelTopShelfOpening()
+    XCTAssertEqual(content.handleTopShelfURL(try cardLink(), router: router), .accepted)
+    content.scenePhaseDidChange(.background)
+    content.scenePhaseDidChange(.inactive)
+    content.scenePhaseDidChange(.active)
+    XCTAssertTrue(content.isOpeningTopShelf)
+    content.scenePhaseDidChange(.inactive)
+    XCTAssertTrue(content.isOpeningTopShelf, "只是失去焦点还没离开")
+    content.scenePhaseDidChange(.background)
+    XCTAssertFalse(content.isOpeningTopShelf)
+    XCTAssertNil(content.topShelfRoute)
+    content.scenePhaseDidChange(.active)
+    XCTAssertNil(accounts.switchAccount(to: b.id))
+    XCTAssertNil(content.topShelfRoute)
+    XCTAssertEqual(content.selectedTab, .home)
+    XCTAssertNil(content.topShelfRejection)
   }
 
-  func testChoosingLastAccountOfflineKeepsSnapshotButRejectsLateLink() async throws {
+  func testChoosingLastAccountOfflineKeepsSnapshotAndOpensCard() async throws {
     await stub.reset()
     for path in ["/user/current", "/system/global", "/widget/context"] {
       await stub.respond(path, status: -1)
@@ -991,7 +1078,7 @@ final class AccountSwitchingTests: XCTestCase {
     let top = TopShelfManager(manager: manager, store: shelf)
     let selection = try XCTUnwrap(top.selection)
     let key = try XCTUnwrap(last.cleanupIdentity?.shelfKey)
-    let link = try link(last, key: key)
+    let link = try cardLink()
     let configuration = TopShelfRefreshConfiguration(
       sessionID: last.imageNamespace, accountKey: key, baseURL: server,
       useImageCache: false, bangumiProxyEnabled: false, bangumiImageDomain: nil)
@@ -1007,8 +1094,8 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertNil(accounts.switchAccount(to: last.id))
     XCTAssertEqual(manager.session.imageNamespace, last.imageNamespace)
     XCTAssertEqual(try shelf.loadState()?.snapshot, snapshot)
-    XCTAssertEqual(content.handleTopShelfURL(link, router: TopShelfNavigationRouter(store: shelf)), .interrupted)
-    XCTAssertNil(content.topShelfRoute)
+    XCTAssertEqual(content.handleTopShelfURL(link, router: TopShelfNavigationRouter(store: shelf)), .accepted)
+    XCTAssertEqual(content.recommendNavigation.topEntryID, content.topShelfRoute?.id)
     top.start()
     XCTAssertNil(try shelf.loadState()?.refreshConfiguration)
     await content.prepareStartupIfNeeded()
@@ -1018,39 +1105,20 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertNil(try shelf.loadState()?.refreshConfiguration)
   }
 
-  func testFirstInteractionRejectsLateLinkAndChoosingOtherAccountWithdrawsOldShelf() throws {
-    let (a, b) = try seedPicker()
+  func testChoosingOtherAccountWithdrawsOldShelfButItsCardStillOpens() throws {
+    let (a, _) = try seedPicker()
     let manager = launch()
     let accounts = book(manager)
     let content = ContentViewModel(manager: manager)
-    let valid = try link(b, key: b.cleanupIdentity?.shelfKey)
-    let router = TopShelfNavigationRouter(store: shelf)
-    accounts.beganChoosingAccount()
-    XCTAssertEqual(content.handleTopShelfURL(valid, router: router), .interrupted)
-    XCTAssertTrue(manager.awaitsLaunchSelection)
     XCTAssertNil(accounts.switchAccount(to: a.id))
     XCTAssertEqual(manager.recordID, a.id)
     XCTAssertNotEqual(manager.session.imageNamespace, a.imageNamespace)
     XCTAssertNil(try shelf.loadState()?.activeSessionID)
     XCTAssertTrue(content.isPreparingStartupSession)
-    XCTAssertEqual(content.handleTopShelfURL(valid, router: router), .interrupted)
-    XCTAssertNil(content.topShelfRoute)
-  }
-
-  func testMissingOwnerOrUnreadableRestorableAccountNeverStartsFromCard() throws {
-    let (_, b) = try seedPicker()
-    let manager = launch()
-    keychain.canRead = false
-    XCTAssertFalse(manager.openLaunchAccount(for: b.cleanupIdentity?.shelfKey))
-    XCTAssertTrue(manager.awaitsLaunchSelection)
-    XCTAssertEqual(try shelf.loadState()?.activeSessionID, b.imageNamespace)
-    keychain.canRead = true
-    let c = try login(manager, id: 3, owner: nil)
-    let waiting = launch()
-    XCTAssertNil(c.cleanupIdentity)
-    XCTAssertFalse(waiting.openLaunchAccount(for: b.cleanupIdentity?.shelfKey))
-    XCTAssertTrue(waiting.awaitsLaunchSelection)
-    XCTAssertNil(waiting.session.token)
+    XCTAssertEqual(
+      content.handleTopShelfURL(try cardLink(), router: TopShelfNavigationRouter(store: shelf)), .accepted)
+    XCTAssertEqual(content.recommendNavigation.topEntryID, content.topShelfRoute?.id)
+    content.cancelTopShelfOpening()
   }
 
   func testRemoveLastUsedRowWhileWaitingClearsFocusButDoesNotEnterRemainingAccount() throws {
@@ -1079,25 +1147,6 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(remaining.account(a.id)?.credential, .keychain)
     XCTAssertNil(remaining.switchAccount(to: a.id))
     XCTAssertEqual(restarted.session.token, "token-1")
-  }
-
-  func testCardWithOnlyHistoricalOwnerDoesNotInvalidateReadableLogin() throws {
-    let (a, _) = try seedPicker()
-    let manager = launch()
-    let latest = try login(manager, id: 1, owner: nil)
-    XCTAssertEqual(latest.cleanupIdentity, a.cleanupIdentity)
-    let restarted = launch()
-    let accounts = book(restarted)
-    let content = ContentViewModel(manager: restarted)
-    let url = try link(a, key: a.cleanupIdentity?.shelfKey)
-    XCTAssertEqual(content.handleTopShelfURL(url, router: TopShelfNavigationRouter(store: shelf)), .interrupted)
-    XCTAssertTrue(accounts.awaitsLaunchSelection)
-    XCTAssertNil(restarted.session.token)
-    XCTAssertNil(content.topShelfRoute)
-    XCTAssertEqual(accounts.account(a.id)?.credential, .keychain)
-    XCTAssertNil(accounts.switchAccount(to: a.id))
-    XCTAssertEqual(restarted.session.token, "token-1")
-    XCTAssertNil(restarted.session.account)
   }
 
   func testRemovalMustRevokePlaintextBeforeForgettingAnAccount() throws {
@@ -2144,9 +2193,9 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(scope.recentSearches, ["重新添加后的搜索"])
   }
 
-  func testMountedSingleAccountSignInConsumesRouteAndRejectsCardDuringEditing() async throws {
+  func testCardOpenedOnSignInPageOpensAfterSigningIn() async throws {
     let manager = launch()
-    let a = try login(manager, id: 1)
+    try login(manager, id: 1)
     manager.logout()
     let accounts = book(manager)
     let model = ContentViewModel(manager: manager)
@@ -2168,10 +2217,18 @@ final class AccountSwitchingTests: XCTestCase {
       window.rootViewController = nil
       previous?.makeKey()
     }
-    try await waitFor { host.appeared && accounts.signInTarget == nil && CostlyModalPresentation.isPresenting }
-    XCTAssertEqual(model.handleTopShelfURL(try link(a, key: a.cleanupIdentity?.shelfKey), router: router), .interrupted)
-    XCTAssertNil(model.topShelfRoute)
-    XCTAssertNil(model.staleTopShelfSignal)
+    try await waitFor { host.appeared && accounts.signInTarget == nil }
+    XCTAssertFalse(CostlyModalPresentation.isPresenting, "登录页没有盖住正在编辑的内容")
+    XCTAssertEqual(model.handleTopShelfURL(try cardLink(), router: router), .accepted)
+    XCTAssertNil(router.pendingRoute)
+    XCTAssertTrue(model.isOpeningTopShelf)
+    try login(manager, id: 1)
+    try await waitFor {
+      model.topShelfRoute.map { model.recommendNavigation.topEntryID == $0.id } == true
+    }
+    XCTAssertEqual(model.topShelfRoute?.media.tmdb_id, 42)
+    XCTAssertEqual(model.selectedTab, .recommend)
+    XCTAssertNil(model.topShelfRejection)
   }
 
   /// 核对账号时转圈在按下的头像上。留住的画面不能妨碍新的主界面拿到焦点，否则遥控器会没有反应。

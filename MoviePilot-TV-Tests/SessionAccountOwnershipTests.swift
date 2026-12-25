@@ -525,9 +525,11 @@ final class SessionAccountOwnershipTests: XCTestCase {
         manager: manager, store: store, fetchSources: { [] },
         fetchRecommendations: { _ in try await api.fetchRecommend(path: "/recommend/movie") },
         fetchDetail: { $0 },
-        fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
-        fetchBackgroundImage: { _ in
-          try await api.fetchTopShelfImageResource(at: URL(string: "https://session-refresh-tests.local/api/v1/art")!)
+        fetchImage: { url in
+          guard url.path.hasSuffix("/art") else {
+            return TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
+          }
+          return try await api.fetchTopShelfImageResource(at: url)
         },
         storeToken: { _, _ in true }, notifyChange: {})
       publisher.start()
@@ -540,7 +542,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
       let deadline = ContinuousClock.now + .seconds(3)
       while publisher.status == .syncing && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
       XCTAssertEqual(publisher.status, .ready)
-      XCTAssertEqual(try store.loadState()?.snapshot?.items.first?.backgroundIsPoster, true)
+      XCTAssertEqual(try store.loadState()?.snapshot?.items.first?.needsImageRetry, true)
       let loads = await count("/recommend/movie")
       XCTAssertEqual(loads, missingArtwork ? 1 : 2)
       let imageLoads = await count("/art")
@@ -3994,9 +3996,9 @@ final class SessionAccountOwnershipTests: XCTestCase {
     let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload))
     XCTAssertEqual(root.acceptTopShelfRoute(route), .preview)
     await root.prepareStartupIfNeeded()
-    XCTAssertNil(root.staleTopShelfSignal)
-    XCTAssertEqual(root.topShelfDecision(for: route).disposition, .open)
-    XCTAssertNotNil(store.cachedItem(for: payload, at: Date()))
+    XCTAssertNil(root.topShelfRejection)
+    XCTAssertEqual(root.disposition(for: route), .open)
+    XCTAssertNotNil(store.cardImageURL(for: payload))
     XCTAssertFalse(shared.contains("pending"))
     let client = cold.current
     await owner(a)
@@ -4006,8 +4008,8 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertThrowsError(try store.publish(snapshot, replacing: before))
     await owner(b)
     await client.refreshCurrentUserForStartup()
-    XCTAssertNil(store.cachedItem(for: payload, at: Date()))
-    XCTAssertEqual(root.topShelfDecision(for: route).disposition, .discard)
+    XCTAssertNil(store.cardImageURL(for: payload), "换了归属，旧货架撤下")
+    XCTAssertEqual(root.disposition(for: route), .open, "卡片只说明要看哪部片，现在的账号能看就能打开")
   }
 
   func testLegacyShelfIsReplacedOnlyAfterPreparingTheNewBatch() async throws {
@@ -4448,38 +4450,43 @@ extension SessionAccountOwnershipTests {
     XCTAssertEqual(probes, 0)
   }
 
-  func testShelfDetailRecoveryFailurePreservesBatchButOrdinaryDetailFailureSkipsOneCard() async throws {
+  /// 取新片详情时登录失效，整批不换；只是没取到详情，就先用列表里的图。
+  func testShelfDetailRecoveryFailurePreservesBatchButOrdinaryDetailFailureUsesListImage() async throws {
     let manager = try await login()
     let api = manager.current
     api.authenticationRetryDelaysForTesting = [60]
     let store = try shelfStore()
-    let cards = [10, 20].map { (id: Int) in
+    var cards = [10, 20].map { (id: Int) in
       MediaInfo(tmdb_id: id, source: "themoviedb", title: "卡片\(id)", type: "电影",
         poster_path: "https://images.local/\(id).jpg")
     }
     for id in [10, 20] {
       await stub.respond("/media/\(id)", json: #"{"tmdb_id":\#(id),"type":"电影","title":"卡片"}"#)
     }
+    var now = Date()
     let publisher = TopShelfManager(
       manager: manager, store: store, fetchSources: { [] },
       fetchRecommendations: { _ in cards },
       fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
-      storeToken: { _, _ in true }, notifyChange: {})
+      storeToken: { _, _ in true }, notifyChange: {}, now: { now })
     await publisher.refreshNow()
     let published = try XCTUnwrap(store.loadState()?.snapshot)
     XCTAssertEqual(published.items.count, 2)
-    api.sessionScope.mediaDetailCache.invalidateAll()
-    await stub.respond("/media/20", status: 401)
+    cards.append(MediaInfo(tmdb_id: 30, source: "themoviedb", title: "新片", type: "电影",
+      poster_path: "https://images.local/30.jpg"))
+    now += TopShelfSnapshot.freshness
+    await stub.respond("/media/30", status: 401)
     await stub.respond("/user/current", status: 503)
     await publisher.refreshNow()
     XCTAssertEqual(publisher.status, .failed("顶层推荐更新失败"))
     XCTAssertEqual(try store.loadState()?.snapshot, published)
     let probes = await count("/user/current")
     XCTAssertEqual(probes, 1)
-    await stub.respond("/media/20", status: 503)
+    await stub.respond("/media/30", status: 503)
     await publisher.refreshNow()
     XCTAssertEqual(publisher.status, .ready)
-    XCTAssertEqual(try store.loadState()?.snapshot?.items.count, 1)
+    let items = try XCTUnwrap(store.loadState()?.snapshot?.items)
+    XCTAssertEqual(items.map(\.needsImageRetry), [nil, nil, true])
   }
 
   func testStreamCannotReplayForUnchangedOrUnrelatedCookie() async throws {

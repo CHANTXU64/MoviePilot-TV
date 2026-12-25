@@ -13,17 +13,12 @@ enum TopShelfSyncStatus: Equatable {
   case failed(String)
 }
 
-private enum TopShelfPreparationError: Error {
-  case emptyDetail
-}
-
 @MainActor
 final class TopShelfManager: ObservableObject {
   typealias RecommendationFetcher = @MainActor (String) async throws -> [MediaInfo]
   typealias ImageFetcher = @MainActor (URL) async throws -> TopShelfImageResource
   typealias SourceFetcher = @MainActor () async throws -> [RecommendSourceDescriptor]
   typealias DetailFetcher = @MainActor (MediaInfo) async throws -> MediaInfo
-  typealias CollectionFetcher = @MainActor (MediaInfo) async throws -> [MediaInfo]
 
   static let maximumItems = TopShelfSnapshot.maximumItems
 
@@ -51,8 +46,6 @@ final class TopShelfManager: ObservableObject {
   private let fetchImage: ImageFetcher?
   private let fetchSources: SourceFetcher?
   private let fetchDetail: DetailFetcher?
-  private let fetchCollection: CollectionFetcher?
-  private let fetchBackgroundImage: ImageFetcher?
   private let storeToken: @MainActor (String, String) -> Bool
   private let notifyChange: @MainActor () -> Void
   private let now: @MainActor () -> Date
@@ -75,9 +68,7 @@ final class TopShelfManager: ObservableObject {
     fetchRecommendations: RecommendationFetcher? = nil,
     fetchSubscriptionShares: RecommendationFetcher? = nil,
     fetchDetail: DetailFetcher? = nil,
-    fetchCollection: CollectionFetcher? = nil,
     fetchImage: ImageFetcher? = nil,
-    fetchBackgroundImage: ImageFetcher? = nil,
     storeToken: @escaping @MainActor (String, String) -> Bool = { token, sessionID in
       TopShelfCredentials.save(token, sessionID: sessionID)
     },
@@ -92,9 +83,7 @@ final class TopShelfManager: ObservableObject {
     self.fetchRecommendations = fetchRecommendations
     self.fetchSubscriptionShares = fetchSubscriptionShares
     self.fetchDetail = fetchDetail
-    self.fetchCollection = fetchCollection
     self.fetchImage = fetchImage
-    self.fetchBackgroundImage = fetchBackgroundImage
     self.storeToken = storeToken
     self.notifyChange = notifyChange
     self.now = now
@@ -243,16 +232,7 @@ final class TopShelfManager: ObservableObject {
     let fetchDetail = self.fetchDetail ?? { [apiService] media in
         try await apiService.fetchMediaDetail(media: media)
       }
-    let fetchCollection = self.fetchCollection ?? { [apiService] media in
-        guard let id = media.collection_id else { return [] }
-        return try await apiService.fetchCollection(
-          collectionId: id, page: 1, title: media.title ?? ""
-        )
-      }
     let fetchImage = self.fetchImage ?? { [apiService] url in
-        try await apiService.fetchTopShelfImageResource(at: url)
-      }
-    let fetchBackgroundImage = self.fetchBackgroundImage ?? { [apiService] url in
         try await apiService.fetchTopShelfImageResource(at: url)
       }
     guard apiService.token != nil, isSelectionPermitted(in: apiService.session) else {
@@ -307,6 +287,10 @@ final class TopShelfManager: ObservableObject {
     }
 
     let expectedPublication = try? store.loadState()
+    if store.isFresh(expectedPublication, configuration: preparationConfiguration, at: now()) {
+      status = .ready
+      return
+    }
     status = .syncing
     do {
       let resources = try store.beginResourcePreparation()
@@ -325,82 +309,41 @@ final class TopShelfManager: ObservableObject {
       var seenIdentifiers = Set<String>()
       for media in mediaItems {
         if snapshotItems.count >= Self.maximumItems { break }
-        let payload = Self.routePayload(
-          for: media, sessionID: sessionID, entryOrigin: selection.entryOrigin,
-          accountKey: apiService.session.account?.shelfKey)
+        let payload = Self.routePayload(for: media, entryOrigin: selection.entryOrigin)
         guard let identifier = payload.cardIdentifier, seenIdentifiers.insert(identifier).inserted,
-          media.identity != nil || media.collection_id != nil,
           let title = media.title?.trimmingCharacters(in: .whitespacesAndNewlines),
           !title.isEmpty
         else { continue }
 
         do {
-          let detail: MediaInfo
-          var collectionItems: [MediaInfo]?
-          if media.collection_id != nil {
-            detail = media
-            collectionItems = try await fetchCollection(media)
+          var needsImageRetry = false
+          let imagePath: String
+          if let reused = try resources.reuseImage(for: identifier, from: expectedPublication?.snapshot) {
+            imagePath = reused
           } else {
-            detail = try await fetchDetail(media)
-            guard detail.hasDisplayableDetail else {
-              throw TopShelfPreparationError.emptyDetail
-            }
+            let detail = try await detailForImage(of: media, fetch: fetchDetail)
+            try validateRefresh(
+              sessionSnapshot, sessionID: sessionID, selection: selection, revision: revision)
+            let backdropURL =
+              detail.flatMap { apiService.getBackdropImageUrl($0) } ?? apiService.getBackdropImageUrl(media)
+            let posterURL = apiService.getPosterImageUrlOriginal(
+              posterPath: detail?.poster_path ?? media.poster_path)
+            guard let picked = try await firstCard(of: [backdropURL, posterURL], fetch: fetchImage)
+            else { continue }
+            try validateRefresh(
+              sessionSnapshot, sessionID: sessionID, selection: selection, revision: revision)
+            imagePath = try resources.writeImage(
+              picked.card, cacheKey: "\(sessionID)|hdtv-card|\(picked.url.absoluteString)")
+            needsImageRetry = (detail == nil && media.collection_id == nil)
+              || (backdropURL != nil && picked.url != backdropURL)
           }
-          try validateRefresh(
-            sessionSnapshot, sessionID: sessionID, selection: selection, revision: revision)
-
-          let posterURL = apiService.getPosterImageUrlOriginal(
-            posterPath: detail.poster_path ?? media.poster_path)
-          let backdropURL =
-            apiService.getBackdropImageUrl(detail) ?? apiService.getBackdropImageUrl(media)
-          let images: (card: TopShelfImageResource, background: TopShelfImageResource)
-          let backgroundURL: URL
-          let backgroundIsPoster: Bool
-          if let backdropURL {
-            do {
-              let original = try await fetchBackgroundImage(backdropURL)
-              images = try await TopShelfImageLoader.prepareImages(from: original.data)
-              backgroundURL = backdropURL
-              backgroundIsPoster = false
-            } catch is CancellationError { throw CancellationError() } catch {
-              if Self.authenticationFailed(error) { throw error }
-              guard let posterURL else { throw error }
-              let original = try await fetchImage(posterURL)
-              images = try await TopShelfImageLoader.prepareImages(from: original.data)
-              backgroundURL = posterURL
-              backgroundIsPoster = true
-            }
-          } else {
-            guard let posterURL else { continue }
-            let original = try await fetchImage(posterURL)
-            images = try await TopShelfImageLoader.prepareImages(from: original.data)
-            backgroundURL = posterURL
-            backgroundIsPoster = true
-          }
-          try validateRefresh(
-            sessionSnapshot, sessionID: sessionID, selection: selection, revision: revision)
-          let relativePath = try resources.writeImage(
-            images.card, cacheKey: "\(sessionID)|hdtv-card|\(backgroundURL.absoluteString)")
-          let backgroundPath = try resources.writeImage(
-            images.background,
-            cacheKey:
-              "\(sessionID)|detail-\(Int(MediaDetailImageSizing.longEdgePixels))|\(backgroundURL.absoluteString)"
-          )
-          let detailPath = try resources.writeDetailData(
-            JSONEncoder().encode(
-              TopShelfPreparedContent(detail: detail, collectionItems: collectionItems)),
-            cacheKey: "\(sessionID)|\(media.id)"
-          )
-          let displayURL = try TopShelfDeepLink.url(for: payload)
           snapshotItems.append(
             TopShelfSnapshotItem(
               identifier: identifier,
               title: title,
-              imageRelativePath: relativePath,
-              displayURL: displayURL,
-              detailRelativePath: detailPath,
-              backgroundRelativePath: backgroundPath,
-              backgroundIsPoster: backgroundIsPoster
+              imageRelativePath: imagePath,
+              displayURL: try TopShelfDeepLink.url(for: payload),
+              needsImageRetry: needsImageRetry ? true : nil
             ))
         } catch is CancellationError {
           throw CancellationError()
@@ -430,7 +373,9 @@ final class TopShelfManager: ObservableObject {
       guard let expectedPublication else { throw CancellationError() }
       try resources.publish(snapshot, replacing: expectedPublication)
       if expectedPublication.schemaVersion == 1 { updateRefreshConfiguration(for: apiService.session) }
-      notifyChange()
+      // 内容没变就不打扰系统，免得用户正要按下时整排卡片又换一遍。
+      let previous = expectedPublication.snapshot
+      if previous?.items != snapshotItems || previous?.selection != selection { notifyChange() }
       status = .ready
       Logger.info(
         "[TopShelf] 主屏推荐已更新：来源「\(selection.title)」"
@@ -448,28 +393,49 @@ final class TopShelfManager: ObservableObject {
     }
   }
 
-  /// 深链被判为过期或跨账号时调用：让系统重新取一次货架，必要时作废已发布快照。
-  /// 主屏卡片的生命周期比会话长，用户点到旧卡片时至少要换掉这排旧卡片，
-  /// 否则他会反复点到一个只打开 App、不跳详情的入口。
-  /// 返回是否会重新获取主屏内容；主屏设为不显示或当前账号无权显示时只撤下旧卡片，返回 false。
-  @discardableResult
-  func reloadShelfAfterStaleLink() -> Bool {
-    Logger.warning("[TopShelf] 外部入口已过期，重建货架")
+  /// 当前账号打不开这张卡片时调用。已经不该显示的货架要真正撤下，否则用户会反复点到打不开的卡片；
+  /// 仍然有效的货架只让系统重读，不能清空——之后刷新若被延后或失败，主屏会直接没有卡片。
+  func reloadShelfAfterDeniedLink() {
+    Logger.warning("[TopShelf] 当前账号无权打开主屏卡片，重新检查货架")
     let state = apiService.session
-    let willResync = isAvailableForCurrentBackend && state.token != nil
-      && selection != nil && isSelectionPermitted(in: state)
-    // 已发布批次必须同时属于当前会话和当前来源、并且仍可显示，才能让系统重读一次。
-    // 主屏设为不显示、撤权或 v2 后端时这里为 false：旧卡片必须真正撤下，
-    // 否则系统会继续读到一份已经不该发布的快照，用户看到的还是旧卡片。
-    // 也不能为此清空一版有效货架——清空后刷新若被延后或失败，首页会直接没有卡片。
     if publishedScopeMatches(state, requiresSnapshot: true) {
       notifyChange()
-      scheduleRefresh()
-      return willResync
+    } else if !stronglyInvalidate(for: state) {
+      return
     }
-    guard stronglyInvalidate(for: state) else { return false }
     scheduleRefresh()
-    return willResync
+  }
+
+  /// 横图只有详情里才全。取不到详情时返回 nil，先用列表里的图；合集没有媒体详情。
+  private func detailForImage(of media: MediaInfo, fetch: DetailFetcher) async throws -> MediaInfo? {
+    guard media.collection_id == nil else { return nil }
+    do {
+      let detail = try await fetch(media)
+      return detail.hasDisplayableDetail ? detail : nil
+    } catch {
+      try Task.checkCancellation()
+      if error is CancellationError || Self.authenticationFailed(error) { throw error }
+      Logger.warning("[TopShelf] 没取到详情，先用列表里的图：\(media.id)，\(error)")
+      return nil
+    }
+  }
+
+  /// 按顺序取第一张能用的图，缩到卡片尺寸。全部失败时抛出最后一个错误，一张都没有时返回 nil。
+  private func firstCard(
+    of candidates: [URL?], fetch: ImageFetcher
+  ) async throws -> (url: URL, card: TopShelfImageResource)? {
+    var lastError: (any Error)?
+    for url in candidates.compactMap({ $0 }) {
+      do {
+        return (url, try await TopShelfImageLoader.cardImage(from: fetch(url).data))
+      } catch {
+        try Task.checkCancellation()
+        if error is CancellationError || Self.authenticationFailed(error) { throw error }
+        lastError = error
+      }
+    }
+    if let lastError { throw lastError }
+    return nil
   }
 
   /// 凭据不可用或业务 403 时保留上次发布的整批内容。单条 403 不能证明账号已撤权，
@@ -553,7 +519,7 @@ final class TopShelfManager: ObservableObject {
       && published.selection == selection
   }
 
-  /// 只有直接恢复的原会话可以等新批次准备好再替换。旧深链和扩展刷新始终禁用。
+  /// 只有直接恢复的原会话可以等新批次准备好再替换。扩展刷新始终禁用。
   private func isUpgrading(_ published: TopShelfSharedState?, for state: APIServiceSessionState) -> Bool {
     guard let published, published.schemaVersion == 1, let original = state.upgradingShelfFrom else { return false }
     return published.activeSessionID == original && published.selection == selection
@@ -639,11 +605,9 @@ final class TopShelfManager: ObservableObject {
     }
     let configuration = refreshConfiguration(for: apiService.session, settings: settings)
     let state = try? store?.loadState()
-    let preparedMatches =
-      state?.snapshot?.selection == selection
-      && state?.snapshot?.refreshConfiguration == configuration
-      && state?.snapshot.map { store?.hasPreparedResources(for: $0) == true } == true
-    if state?.refreshConfiguration != configuration || (refreshTask == nil && !preparedMatches) {
+    let isFresh = state?.selection == selection
+      && store?.isFresh(state, configuration: configuration, at: now()) == true
+    if state?.refreshConfiguration != configuration || (refreshTask == nil && !isFresh) {
       scheduleRefresh()
     }
   }
@@ -779,15 +743,10 @@ final class TopShelfManager: ObservableObject {
   }
 
   private static func routePayload(
-    for media: MediaInfo,
-    sessionID: String,
-    entryOrigin: TopShelfEntryOrigin,
-    accountKey: String?
+    for media: MediaInfo, entryOrigin: TopShelfEntryOrigin
   ) -> TopShelfRoutePayload {
     TopShelfRoutePayload(
-      sessionID: sessionID,
       entryOrigin: entryOrigin,
-      accountKey: accountKey,
       source: media.source,
       mediaID: media.media_id,
       mediaIDPrefix: media.mediaid_prefix,

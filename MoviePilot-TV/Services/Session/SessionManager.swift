@@ -160,7 +160,6 @@ final class SessionManager: ObservableObject {
   let accountOperationFailed = PassthroughSubject<AccountOperationFailure, Never>()
   let receivedAvatar = PassthroughSubject<String?, Never>()
   private(set) var awaitsLaunchSelection = false
-  private(set) var acceptsLaunchLink = false
   private(set) var signInTarget: UUID?
   private(set) var restorationRequest: UUID?
   private(set) var manualSwitch = false
@@ -210,7 +209,6 @@ final class SessionManager: ObservableObject {
     let waits = retainsAccounts && store.index.accounts.count > 1
       && store.defaults.bool(forKey: Self.selectAtLaunchKey)
     awaitsLaunchSelection = waits
-    acceptsLaunchLink = waits
     let initial = store.loadInitialSession(waitForSelection: waits)
     accountData.migrateGlobalPreferences(to: initial.state.profileKey)
     current = serviceType.init(
@@ -583,7 +581,6 @@ final class SessionManager: ObservableObject {
         if let deferredShelf { withdrawShelf(for: deferredShelf) }
       }
       awaitsLaunchSelection = false
-      acceptsLaunchLink = false
       manualSwitch = false
     }
     defer {
@@ -891,8 +888,6 @@ final class SessionManager: ObservableObject {
 }
 
 extension SessionManager {
-  func beganChoosingAccount() { acceptsLaunchLink = false }
-
   func consumeSignInTarget() {
     signInTarget = nil
     accountUpdates.send()
@@ -903,20 +898,11 @@ extension SessionManager {
     accountUpdates.send()
   }
 
-  /// 只有尚未操作的冷启动选择页能使用上次账号的卡片，不能根据卡片搜索其他账号。
-  func openLaunchAccount(for key: String?) -> Bool {
-    guard awaitsLaunchSelection, acceptsLaunchLink, let key,
-      let row = store.index.account(store.index.restoreID), row.id == store.index.lastUsedID,
-      row.cleanupIdentity?.shelfKey == key else { return false }
-    return activateAccount(row.id, fromLaunchCard: true)
-  }
-
   @discardableResult
-  func activateAccount(_ id: UUID, fromLaunchCard: Bool = false) -> Bool {
+  func activateAccount(_ id: UUID) -> Bool {
     if id == recordID, session.token != nil { return true }
     guard !Task.isCancelled, !unreadableAccounts.contains(id), let row = store.index.account(id) else { return false }
-    if !fromLaunchCard { beganChoosingAccount() }
-    // 选回上次登录等同于延迟冷启动恢复。手动选择仍需挡住核对期间迟到的卡片。
+    // 选回上次登录等同于延迟冷启动恢复。
     let resumingLastLogin = awaitsLaunchSelection && recordID == nil
       && store.index.restoreID == id && store.index.lastUsedID == id
     guard let initial = store.restoreAccount(id, switching: !resumingLastLogin) else {
@@ -924,8 +910,6 @@ extension SessionManager {
       accountUpdates.send()
       return false
     }
-    // 索引可能还保留上一次登录的清理归属。卡片无法交接时，仍可手动进入这份登录。
-    if fromLaunchCard, initial.state.account?.shelfKey != row.cleanupIdentity?.shelfKey { return false }
     var next = store.index
     next.restoreID = id
     next.lastUsedID = id
@@ -938,8 +922,7 @@ extension SessionManager {
     if !resumingLastLogin, let old { withdrawShelf(for: old) }
     candidate = nil
     awaitsLaunchSelection = false
-    acceptsLaunchLink = false
-    manualSwitch = !fromLaunchCard
+    manualSwitch = true
     restorationRequest = initial.state.instanceID
     signInTarget = nil
     unreadableAccounts.remove(id)
@@ -999,7 +982,6 @@ extension SessionManager {
     guard let row = confirmedRow(id: target.id, login: target.loginID, owner: target.lastOwner) else { return false }
     let isCurrent = recordID == row.id
     let id = row.id
-    beganChoosingAccount()
     guard withdrawShelf(for: row) else {
       accountOperationFailed.send(.removal)
       return false

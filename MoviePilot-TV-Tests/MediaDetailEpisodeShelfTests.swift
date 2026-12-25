@@ -55,7 +55,7 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
   /// 主屏推荐卡片的深链只带 season、没有提示：完整详情到了以后仍停在卡片那一季。
   func testTopShelfSeasonCardKeepsSeasonAfterFullDetail() throws {
     let payload = TopShelfRoutePayload(
-      sessionID: "session", entryOrigin: .recommend, source: "themoviedb",
+      entryOrigin: .recommend, source: "themoviedb",
       mediaID: nil, mediaIDPrefix: nil, tmdbID: 456, doubanID: nil, bangumiID: nil,
       anilistID: nil, imdbID: nil, tvdbID: nil, title: "测试剧", type: "电视剧",
       year: "2026", season: 3, posterPath: nil, collectionID: nil)

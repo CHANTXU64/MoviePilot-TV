@@ -14,14 +14,13 @@ protocol AccountBook: AnyObject, Observable {
   var lastUsedAccountID: AccountSummary.ID? { get }
   /// 「启动时选择账号」开关。
   var selectsAccountAtLaunch: Bool { get set }
-  /// 冷启动正在等待选择账号。只有匹配上次可恢复账号的主屏卡片才能跳过选择。
+  /// 冷启动正在等待选择账号。从主屏卡片进来也要先选，选好后接着打开那部片。
   var awaitsLaunchSelection: Bool { get }
 
   /// 尝试恢复已保存的登录信息。需要重新登录时返回目标账号供界面填写表单。
   func switchAccount(to id: AccountSummary.ID) -> AccountSummary?
   var signInTarget: AccountSummary? { get }
   func consumeSignInTarget()
-  func beganChoosingAccount()
   /// 登录一个账号并切换过去。登录成功前当前账号不受影响；列表里已有同一账号时只更新它的登录信息。
   func addAccount(serverURL: String, username: String, password: String) async throws
   /// 登录名可以更正，服务器和目标用户编号固定。

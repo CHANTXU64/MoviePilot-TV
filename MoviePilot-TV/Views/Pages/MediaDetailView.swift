@@ -88,93 +88,7 @@ private struct MediaDetailBlurredBackdrop: View {
   }
 }
 
-private struct MediaDetailBackgroundLayer: View {
-  @EnvironmentObject private var apiService: APIService
-  let url: URL?
-  let usingPosterAsBackdrop: Bool
-  let showingContentPage: Bool
-  let hidesBackgroundImage: Bool
-  /// 第二页显示模糊背景（内存优化关闭时）；开启时第二页淡成纯色。
-  let providesBlurredContentPage: Bool
-  /// 这一页背景的模糊缩略图（`PageImageLifecycle.currentBackdropPreview`）。
-  /// 只有属于当前背景图片 slot 的才用作第二页模糊背景。
-  let backdropPreview: PageImageLifecycle.BackdropPreview?
-  var role: PageImageRole = .detailBackdrop
-  var onFailure: ((URL) -> Void)? = nil
-
-  var body: some View {
-    // 海报当背景时主背景本身就是模糊图，不用再叠一张。
-    let usesBlurredLayer = providesBlurredContentPage && !usingPosterAsBackdrop && url != nil
-    let showsBlurredLayer = MediaDetailBackgroundPresentation.usesBlurredBackdrop(
-      showingContentPage: showingContentPage, providesBlurredBackdrop: usesBlurredLayer)
-    let blurredBackdrop = usesBlurredLayer ? currentBlurredBackdrop : nil
-    MediaDetailBackdropLayers(
-      showsBlurredBackdrop: showsBlurredLayer, hasBlurredBackdrop: blurredBackdrop != nil
-    ) {
-      image
-    } blurredBackdrop: {
-      MediaDetailBlurredBackdrop(image: blurredBackdrop)
-    }
-    .opacity(hidesBackgroundImage ? 0 : 1)
-    .animation(.easeInOut(duration: MediaDetailView.contentPageBackgroundFadeDuration), value: showingContentPage)
-    .animation(.easeInOut(duration: MediaDetailView.contentPageBackgroundFadeDuration), value: hidesBackgroundImage)
-    .ignoresSafeArea()
-    .accessibilityHidden(true)
-  }
-
-  private var heroProcessor: any ImageProcessor {
-    MediaDetailBackgroundImage.heroProcessor(
-      for: UIScreen.main.bounds.size,
-      usingPosterAsBackdrop: usingPosterAsBackdrop,
-      screenScale: UIScreen.main.scale
-    )
-  }
-
-  private var heroScaleFactor: CGFloat {
-    MediaDetailBackgroundImage.downsampleScale(for: UIScreen.main.bounds.size, screenScale: UIScreen.main.scale)
-  }
-
-  /// 当前背景图片 slot 的 key，和下面 `PageManagedImage` 的参数一致。
-  private var currentSlotKey: String? {
-    guard let url else { return nil }
-    return PageManagedImageView.slotKey(
-      url: url, processor: heroProcessor, role: role,
-      skipsMemoryCache: true, fadeDuration: 0, scaleFactor: heroScaleFactor, apiService: apiService
-    )
-  }
-
-  /// 属于当前背景图片 slot 的模糊缩略图。
-  private var currentBlurredBackdrop: UIImage? {
-    guard let backdropPreview, backdropPreview.key == currentSlotKey else { return nil }
-    return backdropPreview.image
-  }
-
-  @ViewBuilder
-  private var image: some View {
-    if let url {
-      let size = UIScreen.main.bounds.size
-      PageManagedImage(
-        url: url,
-        processor: heroProcessor,
-        isEnabled: true,
-        role: role,
-        participatesInPageLifecycle: true,
-        skipsMemoryCache: true,
-        scaleFactor: heroScaleFactor,
-        alignsImageAtTop: usingPosterAsBackdrop,
-        fadeDuration: 0,
-        onFailure: { onFailure?(url) }
-      )
-      .frame(width: size.width, height: size.height)
-      .ignoresSafeArea()
-    } else {
-      Color.clear
-        .ignoresSafeArea()
-    }
-  }
-}
-
-/// 详情首屏的冷加载背景：入口海报的固定占位 + 完整详情应用后解码好的 backdrop 大图。
+/// 详情首屏的背景：入口海报的固定占位 + 完整详情应用后解码好的 backdrop 大图。
 ///
 /// 占位图来自条目生命周期（跨 `.id(media.id)` 重建不变），首帧同步读；
 /// 大图只在完整详情已应用、不在等 TMDB 目标时挂载，解码后从占位淡入一次，并同时撤掉入口压暗。
@@ -189,7 +103,7 @@ private struct MediaDetailStableBackgroundLayer: View {
   let providesBlurredContentPage: Bool
   let backdropPreview: PageImageLifecycle.BackdropPreview?
   let backdropPresentation: MediaDetailBackdropPresentation
-  /// 首屏大图真正显示出来时调用。只由这一层的大图触发，Top Shelf 缓存层和换图后的旧图都不算。
+  /// 首屏大图真正显示出来时调用。换图后的旧图不算。
   var onBackdropDisplayed: (() -> Void)? = nil
   var onBackdropFailure: (() -> Void)? = nil
 
@@ -349,18 +263,6 @@ struct MediaDetailView: View {
   @ObservedObject var imageLifecycle: PageImageLifecycle
   let presentationStyle: MediaDetailPresentationStyle
   let initialEpisodeSeason: Int?
-  @State private var cachedBackgroundFailed = false
-  private var cachedContent: TopShelfCachedContent? {
-    cachedBackgroundFailed ? nil : preloadTask.preparedContent
-  }
-  /// Top Shelf 缓存背景（本地文件）：只有确认有缓存背景时才用它独占首屏。
-  /// 直接进入但没有缓存的本地海报不再当本地大图，统一交给冷加载层的固定占位。
-  private var localBackgroundURL: URL? {
-    guard let cachedContent else { return nil }
-    let localBackground = cachedContent.backgroundURL
-    guard localBackground.isFileURL else { return nil }
-    return localBackground
-  }
 
   private var hasResolvedBackground: Bool {
     pageRequestsAllowed && (viewModel.hasAppliedFullDetail || viewModel.isBuiltFromFullDetail)
@@ -368,7 +270,7 @@ struct MediaDetailView: View {
 
   /// 首屏大图：完整详情已应用、不在等 TMDB 目标、且最终背景是 backdrop 时才画。
   /// 地址始终取当前已应用详情的 `backgroundUrl`：默认 TMDB 详情回退来源时自然用来源的大图。
-  private var coldBackdropURL: URL? {
+  private var heroBackdropURL: URL? {
     guard hasResolvedBackground, !viewModel.isUsingPosterAsBackdrop else { return nil }
     return viewModel.backgroundUrl
   }
@@ -381,12 +283,11 @@ struct MediaDetailView: View {
   private var backgroundRequest: MediaDetailBackgroundRequest {
     MediaDetailBackgroundRequest(
       configuration: apiService.imageConfigurationIdentity,
-      backdropURL: localBackgroundURL == nil ? coldBackdropURL : nil,
+      backdropURL: heroBackdropURL,
       posterURLs: finalPosterURLs,
       allowsRequests: pageRequestsAllowed,
       hasResolvedDetail: hasResolvedBackground,
-      detailFailed: preloadTask.isDetailFailed,
-      hasLocalBackground: localBackgroundURL != nil
+      detailFailed: preloadTask.isDetailFailed
     )
   }
 
@@ -830,34 +731,20 @@ struct MediaDetailView: View {
           value: showsContentPageBase
         )
 
-      if let localBackground = localBackgroundURL {
-        MediaDetailBackgroundLayer(
-          url: localBackground, usingPosterAsBackdrop: cachedContent?.backgroundIsPoster ?? true,
-          showingContentPage: showContentPage,
-          hidesBackgroundImage: hidesBackgroundImage,
-          providesBlurredContentPage: !memoryOptimization.isEnabled(using: apiService),
-          backdropPreview: imageLifecycle.currentBackdropPreview,
-          role: .detailBackdrop,
-          onFailure: { _ in cachedBackgroundFailed = true }
-        )
-      }
-
-      if localBackgroundURL == nil {
-        // 首屏只有两层：入口海报的固定 320 模糊占位，和完整详情应用后解码好的 backdrop 大图。
-        // 占位存在条目生命周期上，目标交接重建详情子树也不换；大图只在这里升级一次。
-        MediaDetailStableBackgroundLayer(
-          placeholderImage: imageLifecycle.detailPlaceholder,
-          backdropURL: background.backdrop.url,
-          showingContentPage: showContentPage,
-          hidesBackgroundImage: hidesBackgroundImage,
-          providesBlurredContentPage: !memoryOptimization.isEnabled(using: apiService),
-          backdropPreview: imageLifecycle.currentBackdropPreview,
-          backdropPresentation: imageLifecycle.detailBackdropPresentation,
-          onBackdropDisplayed: { imageLifecycle.detailBackdropDidDisplay(for: background.backdrop) },
-          onBackdropFailure: { imageLifecycle.detailBackdropDidFail(for: background.backdrop) }
-        )
-        .transition(.opacity)
-      }
+      // 首屏只有两层：入口海报的固定 320 模糊占位，和完整详情应用后解码好的 backdrop 大图。
+      // 占位存在条目生命周期上，目标交接重建详情子树也不换；大图只在这里升级一次。
+      MediaDetailStableBackgroundLayer(
+        placeholderImage: imageLifecycle.detailPlaceholder,
+        backdropURL: background.backdrop.url,
+        showingContentPage: showContentPage,
+        hidesBackgroundImage: hidesBackgroundImage,
+        providesBlurredContentPage: !memoryOptimization.isEnabled(using: apiService),
+        backdropPreview: imageLifecycle.currentBackdropPreview,
+        backdropPresentation: imageLifecycle.detailBackdropPresentation,
+        onBackdropDisplayed: { imageLifecycle.detailBackdropDidDisplay(for: background.backdrop) },
+        onBackdropFailure: { imageLifecycle.detailBackdropDidFail(for: background.backdrop) }
+      )
+      .transition(.opacity)
 
       backgroundColor
         .opacity(showContentPage && !hidesBackgroundImage ? 0.5 : 0)
@@ -1183,7 +1070,7 @@ struct MediaDetailView: View {
       }
     }
     .onChange(of: preloadTask.fullDetail) { _, detail in
-      guard allowsRequests, presentationStyle == .direct, let detail else { return }
+      guard pageRequestsAllowed, presentationStyle == .direct, let detail else { return }
       viewModel.applyFullDetail(detail)
       isContentReady = true
       guard !hasRefreshedSubscriptionAfterFullDetail else { return }

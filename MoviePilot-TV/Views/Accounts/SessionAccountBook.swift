@@ -59,12 +59,10 @@ final class SessionAccountBook: AccountBook {
     return storage == .keychain ? .keychain : .plaintext
   }
 
-  func beganChoosingAccount() { manager.beganChoosingAccount() }
   func consumeSignInTarget() { manager.consumeSignInTarget() }
 
   func switchAccount(to id: UUID) -> AccountSummary? {
     guard id != currentAccountID, let row = account(id) else { return nil }
-    manager.beganChoosingAccount()
     if row.needsSignIn { return row }
     guard !manager.activateAccount(id), let updated = account(id), updated.needsSignIn else { return nil }
     return updated

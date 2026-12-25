@@ -4,7 +4,7 @@ import TVServices
 
 nonisolated struct TopShelfRefreshConfiguration: Codable, Equatable, Sendable {
   let sessionID: String
-  /// 扩展自己刷新时写进卡片深链的账号标识，必须和主 App 用同一份 profile key 派生。
+  /// 这批卡片属于哪个账号，换账号或移除账号时据此撤下。
   var accountKey: String? = nil
   let baseURL: String
   let useImageCache: Bool
@@ -94,11 +94,9 @@ nonisolated private struct TopShelfMediaRecord: Decodable {
       anilistId: anilist_id)
   }
 
-  func payload(
-    sessionID: String, entryOrigin: TopShelfEntryOrigin, accountKey: String?
-  ) -> TopShelfRoutePayload {
+  func payload(entryOrigin: TopShelfEntryOrigin) -> TopShelfRoutePayload {
     TopShelfRoutePayload(
-      sessionID: sessionID, entryOrigin: entryOrigin, accountKey: accountKey,
+      entryOrigin: entryOrigin,
       source: media_source ?? source,
       mediaID: media_id, mediaIDPrefix: mediaid_prefix, tmdbID: tmdb_id, doubanID: douban_id,
       bangumiID: bangumi_id, anilistID: anilist_id, imdbID: imdb_id, tvdbID: tvdb_id,
@@ -128,8 +126,17 @@ nonisolated struct TopShelfRefreshClient: Sendable {
     self.readToken = readToken
   }
 
-  /// 在扩展请求的生命周期内完成有界刷新，网络过慢时保留当前会话的本地内容。
-  func loadPresentation(refreshTimeout: Duration = .seconds(10)) async -> TopShelfPresentation? {
+  /// 上一批没过期就直接给出，不联网。过期后在扩展请求的生命周期内完成有界刷新，网络过慢时保留本地内容。
+  func loadPresentation(
+    refreshTimeout: Duration = .seconds(10), at date: Date = Date()
+  ) async -> TopShelfPresentation? {
+    let state = try? store.loadState()
+    if let configuration = state?.refreshConfiguration,
+      store.isFresh(state, configuration: configuration, at: date),
+      let presentation = store.presentation(at: date)
+    {
+      return presentation
+    }
     await withTaskGroup(of: Void.self) { group in
       group.addTask { try? await refresh() }
       group.addTask { try? await Task.sleep(for: refreshTimeout) }
@@ -174,72 +181,43 @@ nonisolated struct TopShelfRefreshClient: Sendable {
           ? Self.subscriptionShareMedia(rawObject) : rawObject
         let media = try JSONDecoder().decode(
           TopShelfMediaRecord.self, from: JSONSerialization.data(withJSONObject: object))
+        let payload = media.payload(entryOrigin: selection.entryOrigin)
         guard let title = media.title?.trimmingCharacters(in: .whitespacesAndNewlines),
-          !title.isEmpty,
-          let identifier = media.payload(
-            sessionID: configuration.sessionID, entryOrigin: selection.entryOrigin,
-            accountKey: configuration.accountKey
-          ).cardIdentifier
+          !title.isEmpty, let identifier = payload.cardIdentifier,
+          seen.insert(identifier).inserted
         else { continue }
-        guard seen.insert(identifier).inserted else { continue }
-        var prepared: [String: Any]
-        let detail: TopShelfMediaRecord
-        if let collectionID = media.collection_id {
-          let children = try await context.json(
-            path: "tmdb/collection/\(collectionID)", params: ["page": "1", "title": title])
-          guard children is [[String: Any]] else { throw TopShelfRefreshError.invalidResponse }
-          detail = media
-          prepared = ["detail": object, "collectionItems": children]
-        } else if let identity = media.identity {
-          let allowed = CharacterSet(
-            charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:")
-          guard let id = identity.mediaId.addingPercentEncoding(withAllowedCharacters: allowed)
-          else { continue }
-          let response = try await context.json(
-            path: "media/\(id)", params: ["media_source": identity.source, "type_name": media.type])
-          guard let object = response as? [String: Any] else {
-            throw TopShelfRefreshError.invalidResponse
-          }
-          detail = try JSONDecoder().decode(
-            TopShelfMediaRecord.self, from: JSONSerialization.data(withJSONObject: object))
-          guard detail.title != nil || detail.tmdb_id != nil || detail.douban_id != nil else {
-            continue
-          }
-          prepared = ["detail": object]
+        var needsImageRetry = false
+        let imagePath: String
+        if let reused = try resources.reuseImage(for: identifier, from: expected.snapshot) {
+          imagePath = reused
         } else {
-          continue
+          let detail = try await context.detail(of: media)
+          let backdropPath = detail?.backdrop_path ?? media.backdrop_path
+          let candidates: [ImageCandidate] = [
+            configuration.imageURL(backdropPath).map {
+              ImageCandidate(url: $0, isPoster: false, onlyAfterTooLarge: false)
+            },
+            configuration.imageURL(Self.reducedTMDBBackdropPath(backdropPath)).map {
+              ImageCandidate(url: $0, isPoster: false, onlyAfterTooLarge: true)
+            },
+            configuration.imageURL(detail?.poster_path ?? media.poster_path).map {
+              ImageCandidate(url: $0, isPoster: true, onlyAfterTooLarge: false)
+            },
+          ].compactMap { $0 }
+          guard let (image, chosen) = try await context.firstImage(of: candidates) else { continue }
+          try Task.checkCancellation()
+          imagePath = try resources.writeImage(
+            image, cacheKey: "\(configuration.sessionID)|original|\(chosen.url.absoluteString)")
+          needsImageRetry = (detail == nil && media.collection_id == nil)
+            || (chosen.isPoster && configuration.imageURL(backdropPath) != nil)
         }
-        let backdropPath = detail.backdrop_path ?? media.backdrop_path
-        let candidates: [ImageCandidate] = [
-          configuration.imageURL(backdropPath).map {
-            ImageCandidate(url: $0, isPoster: false, onlyAfterTooLarge: false)
-          },
-          configuration.imageURL(Self.reducedTMDBBackdropPath(backdropPath)).map {
-            ImageCandidate(url: $0, isPoster: false, onlyAfterTooLarge: true)
-          },
-          configuration.imageURL(detail.poster_path ?? media.poster_path).map {
-            ImageCandidate(url: $0, isPoster: true, onlyAfterTooLarge: false)
-          },
-        ].compactMap { $0 }
-        guard let picked = try await context.firstImage(of: candidates) else { continue }
-        let (image, chosen) = picked
         try Task.checkCancellation()
         guard try store.loadState() == expected else { throw CancellationError() }
-        // 扩展不缩放，卡片图与详情背景图是同一份原文件，只写一次。
-        let imagePath = try resources.writeImage(
-          image, cacheKey: "\(configuration.sessionID)|original|\(chosen.url.absoluteString)")
-        let detailPath = try resources.writeDetailData(
-          JSONSerialization.data(withJSONObject: prepared),
-          cacheKey: "\(configuration.sessionID)|\(identifier)")
         items.append(
           TopShelfSnapshotItem(
             identifier: identifier, title: title, imageRelativePath: imagePath,
-            displayURL: try TopShelfDeepLink.url(
-              for: media.payload(
-                sessionID: configuration.sessionID, entryOrigin: selection.entryOrigin,
-                accountKey: configuration.accountKey)),
-            detailRelativePath: detailPath, backgroundRelativePath: imagePath,
-            backgroundIsPoster: chosen.isPoster))
+            displayURL: try TopShelfDeepLink.url(for: payload),
+            needsImageRetry: needsImageRetry ? true : nil))
       } catch is CancellationError { throw CancellationError() } catch {
         try Task.checkCancellation()
         // 扩展只持有这批共享凭据，任一受保护请求被拒都保留上一批快照。
@@ -305,6 +283,30 @@ nonisolated struct TopShelfRefreshClient: Sendable {
     let token: String
     let transport: URLSession
     let cookieVault = ResourceCookieVault()
+
+    /// 横图只有详情里才全。取不到详情时返回 nil，先用列表里的图；合集没有媒体详情。
+    func detail(of media: TopShelfMediaRecord) async throws -> TopShelfMediaRecord? {
+      let allowed = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:")
+      guard media.collection_id == nil, let identity = media.identity,
+        let id = identity.mediaId.addingPercentEncoding(withAllowedCharacters: allowed)
+      else { return nil }
+      do {
+        let response = try await json(
+          path: "media/\(id)", params: ["media_source": identity.source, "type_name": media.type])
+        guard let object = response as? [String: Any] else { return nil }
+        let detail = try JSONDecoder().decode(
+          TopShelfMediaRecord.self, from: JSONSerialization.data(withJSONObject: object))
+        return detail.title != nil || detail.tmdb_id != nil || detail.douban_id != nil ? detail : nil
+      } catch is CancellationError {
+        throw CancellationError()
+      } catch TopShelfRefreshError.authenticationRejected {
+        throw TopShelfRefreshError.authenticationRejected
+      } catch {
+        try Task.checkCancellation()
+        return nil
+      }
+    }
 
     func json(path: String, params: [String: String?]) async throws -> Any {
       guard var relative = URLComponents(string: path), relative.scheme == nil,

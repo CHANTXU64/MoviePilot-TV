@@ -99,8 +99,7 @@ final class SessionPlaintextConsentTests: XCTestCase {
     // 外部入口要能等到弹窗关闭，交接期间保留问题，既不代答也不阻断导航。
     let prompt = try XCTUnwrap(service.fixtureManager.pendingPlaintextConsent)
     let payload = TopShelfRoutePayload(
-      sessionID: service.session.imageNamespace, entryOrigin: .recommend,
-      accountKey: service.session.account?.shelfKey, source: "themoviedb", mediaID: nil, mediaIDPrefix: nil, tmdbID: 42,
+      entryOrigin: .recommend, source: "themoviedb", mediaID: nil, mediaIDPrefix: nil, tmdbID: 42,
       doubanID: nil, bangumiID: nil, anilistID: nil, imdbID: nil, tvdbID: nil,
       title: "测试影片", type: "电影", year: nil, season: nil, posterPath: nil,
       collectionID: nil, overview: nil, voteAverage: nil)

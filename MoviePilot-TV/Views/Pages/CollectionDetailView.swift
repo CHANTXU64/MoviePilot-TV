@@ -19,7 +19,6 @@ struct CollectionDetailView: View {
     title: String, collectionId: Int, imageLifecycle: PageImageLifecycle,
     suggestionName: SuggestionName? = nil,
     allowsRequests: Bool = true, previewPosterURL: URL? = nil,
-    preparedItems: [MediaInfo]? = nil,
     onInitialContentReady: @escaping () -> Void = {}
   ) {
     self.apiService = apiService
@@ -33,7 +32,7 @@ struct CollectionDetailView: View {
     self._viewModel = StateObject(
       wrappedValue: CollectionDetailViewModel(
         collectionId: collectionId, title: title, apiService: apiService,
-        suggestionName: suggestionName, preparedItems: preparedItems
+        suggestionName: suggestionName
       ))
   }
 

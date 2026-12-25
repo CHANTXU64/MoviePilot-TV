@@ -18,7 +18,6 @@ struct PageManagedImage: View {
   let participatesInPageLifecycle: Bool
   let skipsMemoryCache: Bool
   var scaleFactor: CGFloat? = nil
-  var alignsImageAtTop = false
   var loadsDiskFileSynchronously = false
   var fadeDuration: TimeInterval = 0.25
   /// 按比例完整显示（留空的地方透明）；默认按比例填满、裁掉多出的部分。
@@ -35,7 +34,6 @@ struct PageManagedImage: View {
       participatesInPageLifecycle: participatesInPageLifecycle,
       skipsMemoryCache: skipsMemoryCache,
       scaleFactor: scaleFactor,
-      alignsImageAtTop: alignsImageAtTop,
       loadsDiskFileSynchronously: loadsDiskFileSynchronously,
       fadeDuration: fadeDuration,
       fitsWholeImage: fitsWholeImage,
@@ -59,7 +57,6 @@ private struct PageManagedImageSurface: UIViewRepresentable {
   let participatesInPageLifecycle: Bool
   let skipsMemoryCache: Bool
   let scaleFactor: CGFloat?
-  let alignsImageAtTop: Bool
   let loadsDiskFileSynchronously: Bool
   let fadeDuration: TimeInterval
   let fitsWholeImage: Bool
@@ -73,9 +70,6 @@ private struct PageManagedImageSurface: UIViewRepresentable {
     let imageView = PageManagedImageView(apiService: apiService)
     imageView.contentMode = .scaleAspectFill
     imageView.clipsToBounds = true
-    if role.isDetailBackdrop {
-      return PageBackdropImageContainer(imageView: imageView)
-    }
     return imageView
   }
 
@@ -83,9 +77,7 @@ private struct PageManagedImageSurface: UIViewRepresentable {
     _ uiView: UIView,
     context _: UIViewRepresentableContext<PageManagedImageSurface>
   ) {
-    let backdrop = uiView as? PageBackdropImageContainer
-    backdrop?.alignsImageAtTop = alignsImageAtTop
-    guard let imageView = backdrop?.imageView ?? (uiView as? PageManagedImageView) else { return }
+    guard let imageView = uiView as? PageManagedImageView else { return }
     imageView.contentMode = fitsWholeImage ? .scaleAspectFit : .scaleAspectFill
     imageView.configure(
       url: url,
@@ -119,36 +111,7 @@ private struct PageManagedImageSurface: UIViewRepresentable {
   }
 
   static func dismantleUIView(_ uiView: UIView, coordinator _: Void) {
-    let imageView = (uiView as? PageBackdropImageContainer)?.imageView ?? (uiView as? PageManagedImageView)
-    imageView?.detach()
-  }
-}
-
-/// 海报作为背景时，从画面顶端开始裁切。
-private final class PageBackdropImageContainer: UIView {
-  let imageView: PageManagedImageView
-  var alignsImageAtTop = false {
-    didSet { if alignsImageAtTop != oldValue { setNeedsLayout() } }
-  }
-
-  init(imageView: PageManagedImageView) {
-    self.imageView = imageView
-    super.init(frame: .zero)
-    clipsToBounds = true
-    addSubview(imageView)
-  }
-
-  nonisolated deinit {}
-
-  @available(*, unavailable)
-  required init?(coder: NSCoder) { nil }
-
-  override func layoutSubviews() {
-    super.layoutSubviews()
-    imageView.frame = bounds
-    if alignsImageAtTop, let size = imageView.image?.size, size.width > 0 {
-      imageView.frame.size.height = max(bounds.height, size.height * bounds.width / size.width)
-    }
+    (uiView as? PageManagedImageView)?.detach()
   }
 }
 
@@ -722,7 +685,6 @@ final class PageManagedImageView: UIImageView {
     lastInstallFadeDuration = fadeDuration
     guard fadeDuration > 0, self.image == nil || replacesCurrentImage else {
       self.image = image
-      (superview as? PageBackdropImageContainer)?.setNeedsLayout()
       return
     }
     UIView.transition(
@@ -731,8 +693,6 @@ final class PageManagedImageView: UIImageView {
       options: .transitionCrossDissolve,
       animations: { self.image = image }
     )
-    // 顶对齐的海报背景按图片比例算高度，换图后要重新布局。
-    (superview as? PageBackdropImageContainer)?.setNeedsLayout()
   }
 
   fileprivate func clearRenderedImage() {

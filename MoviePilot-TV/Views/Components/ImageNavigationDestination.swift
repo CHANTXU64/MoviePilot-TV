@@ -32,7 +32,6 @@ struct ImageNavigationDestination: View {
             suggestionName: routeMedia.suggestionName,
             allowsRequests: allowsRequests,
             previewPosterURL: entry.loadingPosterURL,
-            preparedItems: entry.cachedContent?.collectionItems,
             onInitialContentReady: onInitialContentReady
           )
         } else if let preloadTask = navigationCoordinator.preloadTask(for: entry) {

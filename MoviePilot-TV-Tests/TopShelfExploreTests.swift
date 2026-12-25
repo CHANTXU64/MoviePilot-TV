@@ -278,8 +278,7 @@ final class TopShelfExploreTests: XCTestCase {
       XCTAssertEqual(payload.tmdbID, 42)
       XCTAssertEqual(payload.title, "影片名称")
       XCTAssertTrue([1, 2].contains(payload.season))
-      let cached = try XCTUnwrap(store.cachedContent(for: payload, at: Date()))
-      XCTAssertNil(cached.detail.subscribeShare)
+      XCTAssertNotNil(store.cardImageURL(for: payload))
     }
     try await TopShelfRefreshClient(store: store, transport: transport, readToken: { _ in "test" })
       .refresh()
