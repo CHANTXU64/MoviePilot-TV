@@ -1282,7 +1282,7 @@ struct SystemView: View {
         staticRow("版本", viewModel.appVersion)
         staticRow("最新兼容 MoviePilot 版本", viewModel.latestCompatibleMoviePilotVersion)
         staticRow("GitHub", "CHANTXU64/MoviePilot-TV")
-        staticRow("分发协议", "CC0 1.0 Universal")
+        staticRow("分发协议", "GPL-3.0")
       }
       .padding(.horizontal, 46)
       .padding(.top, 20)

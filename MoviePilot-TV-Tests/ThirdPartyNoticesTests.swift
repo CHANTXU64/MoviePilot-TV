@@ -19,6 +19,7 @@ final class ThirdPartyNoticesTests: XCTestCase {
     "libzvbi-ure-MIT": ["Computing Research Labs", "v0.2.47"],
     "LibDovi-LICENSE": ["Copyright (c) quietvoid and contributors"],
     "Anime4K-MIT": ["Copyright (c) 2019-2021 bloc97"],
+    "Sodalite-LICENSE": ["Sodalite License", "Copyright (C) 2026 Vincent Herbst", "APP STORE / DRM EXCEPTION"],
     "Kingfisher-LICENSE": ["Copyright (c) 2019 Wei Wang"],
     "MediaAccessibilityKit-LICENSE": ["Copyright (c) 2026 Ethan Pippin"],
     "libass-ISC": ["ISC License", "Permission to use, copy, modify, and/or distribute this software"],

@@ -106,6 +106,20 @@ nonisolated enum ThirdPartyNotices {
       ],
       texts: []),
     ThirdPartyNotice(
+      name: "Sodalite",
+      license: "GPL-3.0 + 例外",
+      details: [
+        "电视直播的节目单和换台改自 Sodalite。",
+        "许可例外：可经第三方应用商店/测试分发平台分发，覆盖平台签名、DRM 和重链接限制；原文见 APP STORE / DRM EXCEPTION。",
+        "Copyright (C) 2026 Vincent Herbst",
+        "改动后的源码：https://github.com/CHANTXU64/MoviePilot-TV",
+        "项目主页：https://github.com/superuser404notfound/Sodalite",
+      ],
+      texts: [
+        .init(title: "Sodalite 许可", resource: "Sodalite-LICENSE"),
+        .init(title: "GNU GPL v3", resource: "GPL-3.0"),
+      ]),
+    ThirdPartyNotice(
       name: "Kingfisher",
       license: "MIT",
       details: ["加载和缓存海报图片。", "项目主页：https://github.com/onevcat/Kingfisher"],
