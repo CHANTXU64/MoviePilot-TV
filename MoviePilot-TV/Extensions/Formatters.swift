@@ -28,10 +28,11 @@ extension String {
     options: .caseInsensitive)
 
   /// 将季集字符串 (如 "S01", "S01E01", "S01 E28-E32", "E01-E05", "S01 E01-E03、E05")
-  /// 格式化为中文 (如 "1季", "1季 1集", "1季 28-32集", "1-5集", "1季 1-3、5集")。
+  /// 格式化为中文 (如 "第 1 季", "第 1 季第 1 集", "第 1 季第 28-32 集", "第 1-5 集", "第 1 季第 1-3、5 集")。
   /// 集号支持后端并列多区间（顿号或逗号分隔，见 MoviePilot `episode.format_ranges`）；
   /// 任一段认不出时整串原样返回，不改写后端原文。
-  func formattedSeasonEpisode() -> String {
+  /// `compact` 写成 "1季 2集"，给和片名挤在一行的卡片角标用，免得片名被多截几个字。
+  func formattedSeasonEpisode(compact: Bool = false) -> String {
     guard let seasonRegex = String.seasonPrefixRegex,
       let episodeRegex = String.episodeRangeRegex
     else {
@@ -51,7 +52,7 @@ extension String {
         guard let end = Int(nsString.substring(with: endRange)) else { return self }
         text += "-\(end)"
       }
-      seasonPart = text + "季"
+      seasonPart = compact ? "\(text)季" : "第 \(text) 季"
       episodeText = nsString.substring(from: match.range.length)
     }
 
@@ -78,9 +79,10 @@ extension String {
       segments.append(text)
     }
 
-    let episodePart = segments.joined(separator: "、") + "集"
+    let episodes = segments.joined(separator: "、")
+    let episodePart = compact ? "\(episodes)集" : "第 \(episodes) 集"
     guard let seasonPart else { return episodePart }
-    return seasonPart + " " + episodePart
+    return seasonPart + (compact ? " " : "") + episodePart
   }
 
   private static let relativeDateFormatter: RelativeDateTimeFormatter = {

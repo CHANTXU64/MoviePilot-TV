@@ -215,7 +215,7 @@ private struct SubtitleResultCard: View {
           .multilineTextAlignment(.leading)
         Spacer(minLength: 0)
         if let season = MediaIdentifier.normalizedString(subtitle.season_episode) {
-          Text(season.formattedSeasonEpisode())
+          Text(season.formattedSeasonEpisode(compact: true))
             .font(.caption2)
             .bold()
             .padding(.horizontal, 8)

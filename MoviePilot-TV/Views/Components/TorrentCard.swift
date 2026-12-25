@@ -83,7 +83,7 @@ struct TorrentCard: View {
           }
           Spacer(minLength: 0)
           if let seasonEpisode = MediaIdentifier.normalizedString(meta?.season_episode) {
-            Text(seasonEpisode.formattedSeasonEpisode())
+            Text(seasonEpisode.formattedSeasonEpisode(compact: true))
               .font(.caption2)
               .bold()
               .padding(.horizontal, 8)

@@ -1274,7 +1274,7 @@ class DownloadingInfo: Codable, Identifiable, ObservableObject, Equatable {
     if left_time != other.left_time { left_time = other.left_time }
   }
 
-  /// 卡片上的季集显示，如「1季 2集」。取值顺序与 Web 一致：先用 media 的季、集，
+  /// 卡片上的季集显示，如「第 1 季第 2 集」。取值顺序与 Web 一致：先用 media 的季、集，
   /// 两项都缺时退回 season_episode；电影或读不出季集时为 nil，调用方据此整段不显示。
   var seasonEpisodeDisplay: String? {
     let fromMedia = [media?.season, media?.episode]
@@ -2903,7 +2903,7 @@ extension TransferHistory {
       && date == other.date
   }
 
-  /// 列表卡片、详情标题与重新整理面板共用的季集显示，如「1季 2集」「1季 2-5集」。
+  /// 列表卡片、详情标题与重新整理面板共用的季集显示，如「第 1 季第 2 集」「第 1 季第 2-5 集」。
   /// 非电视剧、或季集都读不出时为 nil，调用方据此整段不显示。
   var seasonEpisodeDisplay: String? {
     guard type == "电视剧" else { return nil }

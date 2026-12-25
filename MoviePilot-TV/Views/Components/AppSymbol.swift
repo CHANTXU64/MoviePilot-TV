@@ -17,7 +17,7 @@ nonisolated enum AppSymbol {
   // MARK: 媒体类型与分类
 
   static let movie = "film"
-  /// 电视剧；季（含「1季 3集」这类季集合写）也用它。
+  /// 电视剧；季（含「第 1 季第 3 集」这类季集合写）也用它。
   static let tv = "tv"
   static let collection = "rectangle.stack"
   static let person = "person.fill"
