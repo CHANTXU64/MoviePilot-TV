@@ -215,6 +215,11 @@ nonisolated enum SubscriptionStatus: Equatable, Sendable {
     }
   }
 
+  /// 播出过却没下载到的集。
+  var missingEpisodes: SubscriptionMissingEpisodes? {
+    if case .noResource(let missing) = self { missing } else { nil }
+  }
+
   /// 需要用户留意，用橙色。
   var needsAttention: Bool { group == .noResource }
 
@@ -268,26 +273,26 @@ nonisolated enum SubscriptionStatus: Equatable, Sendable {
     // 刚建好、还没轮到第一次搜索。
     let isUntouched = subscribe.state == "N" && search == nil
 
-    var hasAirings = false
+    var mayLackAired = false
     switch airings {
     case .loading: return .checking
     case .unavailable, .failed: break
     case .loaded(let all):
       // 列表比更新日期新：这条还没查过。
       guard let own = subscribe.id.flatMap({ all[$0] }) else { return .checking }
-      hasAirings = true
       let schedule = SubscriptionSchedule(
         airings: own, progress: isMovie ? nil : progress, today: SubscriptionCalendarClock.key(for: now))
       if schedule.hasOverdue, !hasVersion, !isUntouched { return .noResource(missing: schedule.missing) }
       if downloads == nil, case .finished(let submitted?)? = search, submitted > 0 { return .submitted }
       if let next = schedule.next { return .upcoming(day: next.day, episodes: next.episodes) }
+      mayLackAired = !schedule.hasAllAired
     }
 
     switch search {
     case .failed(let reason): return .searchFailed(reason: reason)
     case .finished(let submitted?) where submitted > 0: return downloads == nil ? .submitted : .waiting(hasVersion: false)
-    // 没有更新日期可对照时，「没搜到」也可能只是还没播，不报成问题。
-    case .finished(0?) where hasAirings && !hasVersion: return .noResource(missing: nil)
+    // 读不到更新日期时，「没搜到」也可能只是还没播，不报成问题。
+    case .finished(0?) where mayLackAired && !hasVersion: return .noResource(missing: nil)
     default: return .waiting(hasVersion: hasVersion)
     }
   }
@@ -297,6 +302,8 @@ nonisolated enum SubscriptionStatus: Equatable, Sendable {
 private nonisolated struct SubscriptionSchedule {
   /// 昨天或更早就该有、现在还没有。
   let hasOverdue: Bool
+  /// 查到了播出日期，播出过的也都有了，剩下的还没定档。一个日期都没查到时为 false：可能早就播完了。
+  let hasAllAired: Bool
   let missing: SubscriptionMissingEpisodes?
   let next: (day: String, episodes: [Int])?
 
@@ -306,6 +313,7 @@ private nonisolated struct SubscriptionSchedule {
       let upcoming = airings.first { $0.date >= today }
       next = upcoming.map { (SubscriptionCalendarClock.upcomingText($0.date, today: today), []) }
       hasOverdue = upcoming == nil && !airings.isEmpty
+      hasAllAired = false
       missing = nil
       return
     }
@@ -318,6 +326,7 @@ private nonisolated struct SubscriptionSchedule {
     let missingNumbers = progress.start <= lastAired
       ? (progress.start...lastAired).filter { !progress.has($0) } : []
     hasOverdue = !missingNumbers.isEmpty
+    hasAllAired = missingNumbers.isEmpty && covered.contains { !$0.episodes.isEmpty }
     missing = missingNumbers.isEmpty
       ? nil : SubscriptionMissingEpisodes(numbers: missingNumbers, isExact: progress.isExact)
     next = upcoming.lazy.compactMap { airing -> (String, [Int])? in

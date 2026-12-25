@@ -103,6 +103,22 @@ final class SubscriptionStatusTests: XCTestCase {
     XCTAssertFalse(missing.isExact)
   }
 
+  /// 播出过的都有了、后面还没定档：搜不到是正常的，不能报成没有资源。
+  func testNothingFoundIsFineWhenEverythingAiredHasArrived() throws {
+    let search: [String: Any] = ["state": "completed", "submitted_count": 0]
+    let airings = loaded([("2026-12-17", [6])])
+    XCTAssertEqual(
+      status(try show(["note": Array(1...6), "lack_episode": 6, "execution_status": search]), airings: airings),
+      .waiting(hasVersion: false))
+    XCTAssertEqual(
+      status(try show(["note": Array(1...5), "lack_episode": 7, "execution_status": search]), airings: airings),
+      .noResource(missing: SubscriptionMissingEpisodes(numbers: [6], isExact: true)))
+    // 一个日期都没查到的可能早就播完了，照样提醒。
+    XCTAssertEqual(
+      status(try show(["note": Array(1...5), "lack_episode": 7, "execution_status": search]), airings: loaded([])),
+      .noResource(missing: nil))
+  }
+
   func testBestVersionCountsAsDownloaded() throws {
     let airings = loaded([("2026-12-17", [2])])
     let subscribe = try show([
@@ -372,6 +388,12 @@ final class SubscriptionStatusTests: XCTestCase {
     XCTAssertEqual(
       SubscriptionEpisodeGrid(inLibrary, airDates: dates, obtained: [1, 2], today: today)?.cells.prefix(2).map(\.state),
       [.obtained, .obtained])
+
+    // 查不到播出日期时，左栏说缺的集也要画成缺的。
+    let undated = SubscriptionEpisodeGrid(
+      try show(["total_episode": 5, "lack_episode": 3, "note": [1, 2]]), airDates: [:], obtained: nil,
+      missing: SubscriptionMissingEpisodes(numbers: [3, 4], isExact: true), today: today)
+    XCTAssertEqual(undated?.cells.map(\.state), [.obtained, .obtained, .overdue, .overdue, .upcoming])
   }
 
   /// 几百集的长剧只列当前一段，要包含最近播出的集。

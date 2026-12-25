@@ -89,8 +89,12 @@ final class SubscriptionHistoryViewModel: ObservableObject {
   func select(_ type: SubscriptionHistoryType) {
     guard type != self.type else { return }
     selectedType = type
+    renewListIdentity()
     publishCards(list.paginator.items)
   }
+
+  /// 从订阅或日历切过来时调用，原因见 `Paginator.renewListIdentity()`。
+  func renewListIdentity() { list.paginator.renewListIdentity() }
 
   func updateDownloads(_ value: [SubscriptionDownloadTask]?) {
     guard downloads != value else { return }
@@ -109,10 +113,15 @@ final class SubscriptionHistoryViewModel: ObservableObject {
     }
     // 过了零点「今天」要变成「昨天」。
     publishCards(list.paginator.items)
-    // 出错时由分页器自己重试。
-    guard !list.paginator.isLoading, !list.paginator.hasError else { return }
+    guard !list.paginator.isLoading else { return }
     do {
-      switch try await list.reader.newest() {
+      let newest = try await list.reader.newest()
+      // 第一页没读到过，现在读得到了才重新读：还读不到时「重试」一直留在原处，焦点不丢。
+      if list.paginator.hasError, list.paginator.items.isEmpty {
+        list.paginator.startRefresh()
+        return
+      }
+      switch newest {
       case .unchanged: break
       case .added(let records): list.paginator.editItems { $0.insert(contentsOf: records, at: 0) }
       case .replaced: list.paginator.startRefresh()
@@ -129,11 +138,9 @@ final class SubscriptionHistoryViewModel: ObservableObject {
 
   func retry() { list.paginator.startRefresh() }
 
-  /// 不在历史里时停掉出错后的定时重试。
-  func setActive(_ active: Bool) {
-    for type in SubscriptionHistoryType.allCases {
-      list(for: type).paginator.isAutoRetryWakeUpAllowed = active && type == self.type
-    }
+  /// 没在看这一类时停掉它出错后的定时重试。
+  func setActive(_ active: Bool, for type: SubscriptionHistoryType) {
+    list(for: type).paginator.isAutoRetryWakeUpAllowed = active
   }
 
   private func publishCards(_ records: [SubscriptionHistoryRecord]) {

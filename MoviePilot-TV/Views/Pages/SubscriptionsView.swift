@@ -62,8 +62,10 @@ struct SubscriptionsView: View {
         // 停在历史里时读，之后每 10 秒看一次有没有新完成的。
         .task(id: isSelected && mode == .history ? history.type : nil) {
           guard isSelected, mode == .history else { return }
-          history.setActive(true)
-          defer { history.setActive(false) }
+          // 换类型时旧任务可能在新任务之后才收尾，只停自己那一类。
+          let type = history.type
+          history.setActive(true, for: type)
+          defer { history.setActive(false, for: type) }
           await history.load()
           while !Task.isCancelled {
             try? await Task.sleep(for: .seconds(10))
@@ -120,6 +122,12 @@ struct SubscriptionsView: View {
     viewModel.supportsCalendar ? [.list, .calendar, .history] : [.list, .history]
   }
   private var mode: SubscriptionsPageMode { modes.contains(selectedMode) ? selectedMode : .list }
+
+  private func select(mode newMode: SubscriptionsPageMode) {
+    if newMode == .history, mode != .history { history.renewListIdentity() }
+    if newMode != .history, mode == .history { viewModel.renewListIdentity() }
+    selectedMode = newMode
+  }
 
   /// 三个分段共用一个海报墙，日历放在它的页头里：分段控件始终是同一个，切换时焦点不丢。
   private var grid: some View {
@@ -207,7 +215,7 @@ struct SubscriptionsView: View {
 
   private var header: some View {
     VStack(alignment: .leading, spacing: 20) {
-      Picker("订阅视图", selection: $selectedMode) {
+      Picker("订阅视图", selection: Binding(get: { mode }, set: select(mode:))) {
         ForEach(modes, id: \.self) { mode in
           Text(mode.title).tag(mode)
         }

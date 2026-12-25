@@ -408,6 +408,10 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     }
   }
 
+  /// 换成最新的代际，内容和加载状态不变。海报墙只接受更新的列表：几份列表轮流用同一个海报墙时，
+  /// 换回来的那份要先调用，否则图片不加载，也只显示前几排。
+  func renewListIdentity() { listIdentity = listIdentity.advanced() }
+
   /// 就地换掉已加载的条目，不改变顺序、页游标和加载状态。
   func reviseItems(_ revise: (ItemType) -> ItemType) {
     guard !isRetired else { return }

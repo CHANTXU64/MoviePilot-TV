@@ -18,7 +18,7 @@ class SubscriptionsViewModel: ObservableObject {
   /// 只看摘要里的哪一格；空表示全部。
   @Published private(set) var group: SubscriptionStatus.Group?
   @Published private(set) var typeFilter = SubscriptionTypeFilter.all
-  /// 换筛选时换新的，刷新时不变。
+  /// 换筛选、从历史切回来时换新的，刷新时不变。
   @Published private(set) var listIdentity = GridListIdentity.make()
   /// 不受筛选影响的全部卡片，状态面板从这里取最新的。
   @Published private var allCards: [SubscriptionCardItem] = []
@@ -129,7 +129,8 @@ class SubscriptionsViewModel: ObservableObject {
     rebuildCards()
   }
 
-  /// 读下载进度。没有权限时不请求；读失败时按读不到进度显示，不影响列表，也不留着旧的百分比。
+  /// 读下载进度。没有权限时不请求；读失败时留着上一次的，等下一轮再读：清掉会让「下载中」变成别的状态，
+  /// 正在看的那一格还会因此收起。
   func refreshDownloads() async {
     guard apiService.accessPolicy.downloads != .unavailable else {
       setDownloads(nil)
@@ -143,8 +144,6 @@ class SubscriptionsViewModel: ObservableObject {
     } catch {
       guard !(error is CancellationError), !Task.isCancelled else { return }
       Logger.debug("读取订阅的下载进度失败: \(error)")
-      guard apiService.isSessionUnchanged(from: session) else { return }
-      setDownloads(nil)
     }
   }
 
@@ -174,6 +173,9 @@ class SubscriptionsViewModel: ObservableObject {
     listIdentity = .make()
     publishCards()
   }
+
+  /// 从历史切回来时调用，原因见 `Paginator.renewListIdentity()`。
+  func renewListIdentity() { listIdentity = listIdentity.advanced() }
 
   /// 状态面板打开期间跟着刷新；订阅完成或被取消后返回空。
   func card(id: String) -> SubscriptionCardItem? { allCards.first { $0.id == id } }

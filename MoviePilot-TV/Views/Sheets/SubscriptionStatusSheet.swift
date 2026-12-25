@@ -266,7 +266,7 @@ struct SubscriptionStatusSheet: View {
     if !shown.isMovie {
       let progress = SubscriptionEpisodeProgress(subscribe)
       let grid = SubscriptionEpisodeGrid(
-        subscribe, airDates: model.airDates, obtained: model.obtainedEpisodes,
+        subscribe, airDates: model.airDates, obtained: model.obtainedEpisodes, missing: shown.status.missingEpisodes,
         today: SubscriptionCalendarClock.key(for: Date()))
       if let completed = progress.completed, let total = progress.total {
         VStack(alignment: .leading, spacing: 20) {
@@ -399,7 +399,10 @@ private struct SubscriptionEpisodeCells: View {
 
   private var accessibilityText: String {
     let overdue = grid.cells.filter { $0.state == .overdue }.map(\.id)
-    return overdue.isEmpty ? "播出过的集都已下载" : SubscriptionEpisodeText.list(overdue) + "还没有下载到"
+    if !overdue.isEmpty { return SubscriptionEpisodeText.list(overdue) + "还没有下载到" }
+    // 不知道播出日期时，没有橙色的格子不等于播出过的都有了，只说已下载的。
+    let obtained = grid.cells.filter { $0.state == .obtained }.map(\.id)
+    return obtained.isEmpty ? "都还没有下载" : SubscriptionEpisodeText.list(obtained) + "已下载"
   }
 }
 

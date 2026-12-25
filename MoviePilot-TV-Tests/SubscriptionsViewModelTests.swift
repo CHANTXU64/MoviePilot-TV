@@ -90,11 +90,19 @@ final class SubscriptionsViewModelTests: XCTestCase {
     XCTAssertEqual(viewModel.card(id: "1")?.status.text(isMovie: false), "下载中 42%")
     XCTAssertEqual(stub.queries("/download").last?["name"], nil, "不传名称才是全部下载器")
 
-    // 下载列表读不到时不留旧进度，也不影响列表。
+    // 偶尔一次读不到时留着上次的进度，正在看的这一格不能收起。
+    viewModel.select(group: .active)
+    let filtered = viewModel.listIdentity
     stub.respond("/download", nil)
     await viewModel.refreshDownloads()
-    XCTAssertEqual(viewModel.card(id: "1")?.status.group, .noResource)
+    XCTAssertEqual(viewModel.card(id: "1")?.status.text(isMovie: false), "下载中 42%")
+    XCTAssertEqual(viewModel.group, .active)
+    XCTAssertEqual(viewModel.listIdentity, filtered)
     XCTAssertFalse(viewModel.subscriptionsLoadFailed)
+
+    stub.respond("/download", #"{"success":true,"data":[]}"#)
+    await viewModel.refreshDownloads()
+    XCTAssertEqual(viewModel.card(id: "1")?.status.group, .noResource, "读到了没有任务才算下载结束")
   }
 
   func testCalendarFailureKeepsCardsUsable() async {
@@ -351,6 +359,74 @@ final class SubscriptionsViewModelTests: XCTestCase {
     try await waitUntil { !history.isLoading }
     XCTAssertEqual(ids(history), Array((71...100).reversed()))
     XCTAssertNotEqual(history.listIdentity, identity)
+  }
+
+  /// 第一页没读到时，回来或轮询再看都要能自己恢复；还读不到时失败提示一直在，「重试」上的焦点不丢。
+  func testHistoryRecoversAfterTheFirstPageFails() async throws {
+    for recovered in [[2, 1], []] {
+      stub.handler = nil
+      let history = makeHistory(makeService())
+      history.select(.movie)
+      await history.load()
+      XCTAssertTrue(history.hasError)
+      var sawLoading = false
+      let observation = history.objectWillChange.sink { sawLoading = sawLoading || history.isLoading }
+      await history.load()
+      XCTAssertTrue(history.hasError)
+      XCTAssertFalse(sawLoading)
+      observation.cancel()
+
+      serveMovieHistory(recovered)
+      await history.load()
+      try await waitUntil { !history.isLoading }
+      XCTAssertFalse(history.hasError)
+      XCTAssertEqual(ids(history), recovered)
+    }
+  }
+
+  /// 往下翻失败时，新完成的照样出现在最前面。
+  func testHistoryPicksUpNewlyFinishedAfterPagingFails() async throws {
+    serveMovieHistory(Array((1...40).reversed()))
+    let history = makeHistory(makeService())
+    history.select(.movie)
+    await history.load()
+    stub.handler = nil
+    try await loadNextPage(history)
+    XCTAssertTrue(history.hasError)
+    serveMovieHistory(Array((1...41).reversed()))
+    await history.load()
+    XCTAssertEqual(ids(history).first, 41)
+    try await loadNextPage(history)
+    XCTAssertEqual(ids(history), Array((1...41).reversed()))
+  }
+
+  /// 订阅和历史的两类轮流用同一个海报墙，换回哪一份都要能接管，否则图片不加载、只显示前几排。
+  func testEveryListCanTakeThePosterWallBack() async {
+    respondWithLists()
+    let service = makeService()
+    let viewModel = makeViewModel(service)
+    let history = makeHistory(service)
+    await viewModel.loadData()
+    let lifecycle = PageImageLifecycle()
+    let nodes = GridDOMRetentionController(listIdentity: viewModel.listIdentity, itemIDs: ["a"], columnCount: 6)
+    let images = GridImageLifecycleController(
+      listIdentity: viewModel.listIdentity, itemIDs: ["a"], columnCount: 6, imageLifecycle: lifecycle)
+    func assertTakesOver(_ identity: GridListIdentity, _ name: String) {
+      XCTAssertTrue(nodes.reconcile(listIdentity: identity, itemIDs: ["b"]), name)
+      XCTAssertTrue(images.reconcile(listIdentity: identity, itemIDs: ["b"]), name)
+    }
+    history.renewListIdentity()
+    await history.load()
+    assertTakesOver(history.listIdentity, "进历史")
+    history.select(.movie)
+    await history.load()
+    assertTakesOver(history.listIdentity, "电影")
+    history.select(.tv)
+    assertTakesOver(history.listIdentity, "换回电视剧")
+    viewModel.renewListIdentity()
+    assertTakesOver(viewModel.listIdentity, "回订阅")
+    history.renewListIdentity()
+    assertTakesOver(history.listIdentity, "再进历史")
   }
 
   func testHistoryDeletionFailureKeepsTheRecord() async throws {
