@@ -463,6 +463,51 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertEqual(model.paginator.items.map(\.title), (0..<100).map { "片\($0)" })
   }
 
+  /// Vyo 只认页码，后端用「起点 ÷ 每页条数」换算，不管零头。
+  func testPageNumberedServersReadTheRightPageAfterPlayback() async throws {
+    let service = makeService()
+    let model = MediaLibraryBrowseViewModel(
+      request: MediaLibraryBrowseRequest(library: try library(serverType: "mediavault")), apiService: service)
+    let finished = StubNumbers()
+    stub.handler = { path, query in
+      guard path == "/browse" else { return #"{"success":true,"data":{}}"# }
+      let remaining = (0..<240).filter { !finished.contains($0) }
+      let start = Int(query["start_index"] ?? "") ?? 0, limit = min(Int(query["limit"] ?? "") ?? 0, 100)
+      let items = remaining.dropFirst(start / limit * limit).prefix(limit)
+      return Self.page(items, hasMore: start + items.count < remaining.count)
+    }
+    model.select(watchState: .unplayed)
+    await model.loadInitialData()
+    try await waitUntil { model.paginator.items.count == 48 }
+    for _ in 0..<3 { await model.paginator.loadMore() }
+    XCTAssertEqual(model.paginator.items.count, 192)
+
+    /// 重读完才返回。
+    func returnFromPlayback(at index: Int) async throws {
+      let count = stub.queries("/browse").count
+      model.lastFocusedItemID = model.paginator.items[index].id
+      service.sessionScope.playbackCoordinator.watchStateUpdates.send(.unknown)
+      try await waitUntil { self.stub.queries("/browse").count == count + 1 }
+      try await Task.sleep(for: .milliseconds(80))
+    }
+    // 只看了一会儿的不能标成已看，每一页的头尾都算。
+    for index in [0, 47, 48, 95, 96, 143, 144, 191] {
+      try await returnFromPlayback(at: index)
+      XCTAssertNil(model.paginator.items[index].watchText, "第 \(index + 1) 部")
+    }
+    finished.insert(100)
+    try await returnFromPlayback(at: 100)
+    XCTAssertEqual(model.paginator.items[100].watchText, "已看")
+    // 少了一部，后面几页的位置都错开一位。
+    for index in [96, 143, 144, 191] {
+      try await returnFromPlayback(at: index)
+      XCTAssertNil(model.paginator.items[index].watchText, "看完一部后的第 \(index + 1) 部")
+    }
+
+    while model.paginator.hasMore { await model.paginator.loadMore() }
+    XCTAssertEqual(model.paginator.items.map(\.title), (0..<240).map { "片\($0)" }, "接着往下翻不漏")
+  }
+
   func testTitleFinishedWhileTheNextPageLoadsDoesNotSkipAnother() async throws {
     let service = makeService()
     let model = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: try library()), apiService: service)

@@ -83,6 +83,9 @@ nonisolated struct MediaLibrary: Identifiable, Hashable, Sendable {
   /// 飞牛的浏览接口不支持搜索、排序和筛选。
   var supportsFiltering: Bool { info.serverType != .trimemedia }
 
+  /// 飞牛和 Vyo 只能按页码读，后端用「起点 ÷ 每页条数」算页码：起点不是每页条数的整数倍时，读到的是另一段。
+  var readsWholePages: Bool { info.serverType == .trimemedia || info.serverType == .vyo }
+
   func countText(_ count: Int) -> String {
     "\(count.formatted()) \(info.kind == .collection ? "个合集" : "部")"
   }

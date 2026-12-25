@@ -1583,6 +1583,8 @@ nonisolated struct MediaServerType: RawRepresentable, Codable, Hashable, Equatab
   static let trimemedia = MediaServerType(rawValue: "trimemedia")
   static let ugreen = MediaServerType(rawValue: "ugreen")
   static let zspace = MediaServerType(rawValue: "zspace")
+  /// 后端在 Vyo 的库和条目里写的是这个名字。
+  static let vyo = MediaServerType(rawValue: "mediavault")
 
   /// 入库记录和浏览接口可能用两种形式表示同一条目。其他服务器的原生编号不转换。
   func playbackItemID(_ id: String) -> String {

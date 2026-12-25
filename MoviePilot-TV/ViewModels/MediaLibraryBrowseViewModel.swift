@@ -7,7 +7,7 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
-  /// 飞牛按「起点 ÷ 每页条数」算页码，每页条数固定，起点才总是它的整数倍。
+  /// 每页条数固定，只能按页码读的服务器（见 `MediaLibrary.readsWholePages`）才翻得对。
   static let pageSize = 48
 
   let request: MediaLibraryBrowseRequest
@@ -268,6 +268,8 @@ private final class PageReader {
 
   /// 连续这么多页都没有影片就当作到底。
   private static let maxPagesPerBatch = 6
+  /// 后端一次最多给这么多条。
+  private static let maxLimit = 100
 
   var query: MediaServerBrowseQuery
   private let library: MediaLibrary
@@ -297,11 +299,26 @@ private final class PageReader {
     var query = query
     query.startIndex = start
     if query.options.watchState == .unplayed {
-      // 找不到就算看完。服务器增减过别的条目时它会挪到邻页，前后各多读半页（一次最多 100 条）。
-      query.startIndex = max(0, start - query.limit / 2)
-      query.limit *= 2
+      // 找不到就算看完。服务器增减过别的条目时它会挪到邻页，前后都多读一些。
+      if library.readsWholePages {
+        query.limit = wholePageLimit(covering: start)
+        query.startIndex = start / query.limit * query.limit
+      } else {
+        query.startIndex = max(0, start - query.limit / 2)
+        query.limit *= 2
+      }
     }
     return try await api.browseMediaServer(query)
+  }
+
+  /// 挑一个每页条数，让从 `start` 开始的这一页整个落在同一页里，前后多出来的尽量多。
+  private func wholePageLimit(covering start: Int) -> Int {
+    func margin(_ limit: Int) -> Int {
+      let before = start % limit
+      let after = limit - before - query.limit
+      return before == start ? after : min(before, after)
+    }
+    return (query.limit...Self.maxLimit).max { margin($0) < margin($1) } ?? query.limit
   }
 
   /// 服务器的列表里少了一个条目，后面的整体前移一位；不跟着退，下一页会漏掉一个。
@@ -325,12 +342,16 @@ private final class PageReader {
 
   private func readBatch(after loadedCount: Int, using api: APIService) async throws -> PaginatedBatch<MediaServerPlayItem> {
     for _ in 0..<Self.maxPagesPerBatch {
-      let start = query.startIndex
-      let page = try await api.browseMediaServer(query)
+      let position = query.startIndex
+      var request = query
+      // 看完的条目移出列表后，接着读的位置会落在一页中间，要从这一页的开头读；重复的由分页器去掉。
+      if library.readsWholePages { request.startIndex -= position % query.limit }
+      let start = request.startIndex
+      let page = try await api.browseMediaServer(request)
       // 条件变了以后，旧请求的结果不能推进新列表的位置。
       try Task.checkCancellation()
       // 读这一页期间看完的条目移出了列表，后面的都往前挪了，从调整后的位置重读。
-      guard start == query.startIndex else { continue }
+      guard position == query.startIndex else { continue }
       if let next = page.nextStartIndex, next > start {
         query.startIndex = next
       } else if page.hasMore {
