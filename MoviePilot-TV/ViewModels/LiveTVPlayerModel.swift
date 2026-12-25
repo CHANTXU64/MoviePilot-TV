@@ -81,6 +81,11 @@ final class LiveTVPlayerModel: Identifiable {
   @ObservationIgnored private var lastPress = Date()
   @ObservationIgnored private var isSuspended = false
   @ObservationIgnored private var startupTask: Task<Void, Never>?
+  /// 正在播的这一路，换台或退出时要还给服务器。
+  @ObservationIgnored private var lease: LiveTVLease?
+  @ObservationIgnored private var opening: Task<Void, Never>?
+  /// 打开和归还排成一队：有的服务器只能同时开一路，要等上一路还掉。
+  @ObservationIgnored private var streamQueue: Task<Void, Never>?
   @ObservationIgnored private var settleTask: Task<Void, Never>?
   @ObservationIgnored private var hideTask: Task<Void, Never>?
 
@@ -147,8 +152,42 @@ final class LiveTVPlayerModel: Identifiable {
       audioTracks = []
       selectedAudioID = nil
     }
-    playback.load(channel.streams[index], audioTrackID: audioTrackID)
     startupTask?.cancel()
+    playback.clear()
+    release()
+    let previous = streamQueue
+    let channel = channel
+    let opening = Task {
+      await previous?.value
+      guard !Task.isCancelled else { return }
+      do {
+        let next = try await guide.store.open(channel, streamAt: index)
+        guard !Task.isCancelled else { return await next.close() }
+        lease = next
+        playback.load(next, audioTrackID: audioTrackID)
+        watchStartup()
+      } catch {
+        guard !Task.isCancelled else { return }
+        Logger.warning("[直播] 频道没有打开：\(PlaybackLog.redacted(String(describing: error)))")
+        streamDidStop(message: LiveTVSourceError.message(for: error))
+      }
+    }
+    self.opening = opening
+    streamQueue = opening
+  }
+
+  private func release() {
+    opening?.cancel()
+    opening = nil
+    let previous = streamQueue, closing = lease
+    lease = nil
+    streamQueue = Task {
+      await previous?.value
+      await closing?.close()
+    }
+  }
+
+  private func watchStartup() {
     startupTask = Task { [timing] in
       for delay in [timing.audioOnly, timing.startup - timing.audioOnly] {
         try? await Task.sleep(for: delay)
@@ -206,6 +245,7 @@ final class LiveTVPlayerModel: Identifiable {
       return
     }
     playback.stop()
+    release()
     notice = nil
     if overlay == .banner || overlay == .controls { show(.none) }
     phase = .failed(message)
@@ -227,6 +267,7 @@ final class LiveTVPlayerModel: Identifiable {
     pendingChannel = nil
     startupTask?.cancel()
     playback.stop()
+    release()
     if case .failed = phase { return }
     phase = .loading
   }
@@ -244,6 +285,7 @@ final class LiveTVPlayerModel: Identifiable {
     hideTask?.cancel()
     playback.onEvent = nil
     playback.stop()
+    release()
   }
 
   // MARK: 换台

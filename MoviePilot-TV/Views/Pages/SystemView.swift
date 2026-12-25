@@ -373,7 +373,7 @@ struct SystemView: View {
       EpisodeTrialRuleSheet(service: apiService.sessionScope.episodeTrial, apiService: apiService)
     }
     .sheet(isPresented: $showsLiveTVSource) {
-      LiveTVSourceSheet(store: liveTV)
+      LiveTVSourceSheet(store: liveTV, apiService: apiService)
     }
     .accountConfirmationAlert($accountConfirmation, book: accountBook) { _ in
       // 移除的是其他账号时，那一行消失，焦点交给当前账号。移除当前账号后整个设置页会换掉。
@@ -2650,7 +2650,7 @@ struct SystemView: View {
     case .trialStreaming:
       return streamDetection.detail
     case .liveTVSource:
-      return "填写 M3U 播放列表的地址，就能在「直播」页看电视频道。"
+      return "填写 M3U 播放列表，或者连接 Emby、Dispatcharr，就能在「直播」页看电视频道。"
     case .mediaSourceSelection:
       return pageDescription(for: .mediaSourceSelection)
     case .siteSelection:

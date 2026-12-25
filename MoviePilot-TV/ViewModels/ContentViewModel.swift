@@ -102,14 +102,14 @@ class ContentViewModel: ObservableObject {
 
   init(
     manager: SessionManager,
-    liveTV: LiveTVStore = LiveTVStore(),
+    liveTV: LiveTVStore? = nil,
     warningDefaults: UserDefaults = .standard,
     appVersion: String = AppVersionInfo.currentAppVersion(),
     compatibilityRegistry: BackendCompatibilityRegistry = .current,
     appUpdateService: AppUpdateService = .shared
   ) {
     self.sessionManager = manager
-    self.liveTV = liveTV
+    self.liveTV = liveTV ?? LiveTVStore(manager: manager)
     let apiService = manager.current
     self.warningDefaults = warningDefaults
     self.compatibilityRegistry = compatibilityRegistry
@@ -189,6 +189,7 @@ class ContentViewModel: ObservableObject {
         // 已完成的交接随旧导航栈一起结束：先清理再判有效性，
         // 否则换账号会为一个早已结束的入口报过期、触发货架重建和提示。
         if sessionChanged {
+          self.liveTV.accountDidChange()
           self.trialTrackingStopped = false
           self.bindingReminderTask?.cancel()
           self.remindsServerBinding = false

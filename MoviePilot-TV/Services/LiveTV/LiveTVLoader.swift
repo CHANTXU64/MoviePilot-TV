@@ -45,9 +45,8 @@ nonisolated struct LiveTVLoader: Sendable {
     in file: URL, for channels: [LiveTVChannel], now: Date
   ) throws -> [String: [LiveTVProgram]] {
     let matcher = LiveTVGuideMatcher(channels: channels)
-    // 节目单页面能看到两天后。多留几个小时，到下次更新之前往后翻不会缺一截。
-    let window = now.addingTimeInterval(-2 * 3600)..<now.addingTimeInterval(LiveGuideAxis.span + 8 * 3600)
-    let guide = try XMLTVGuideParser.parse(contentsOf: file, window: window, wants: matcher.wants)
+    let guide = try XMLTVGuideParser.parse(
+      contentsOf: file, window: LiveTVGuideWindow.range(at: now), wants: matcher.wants)
     return matcher.matches(in: guide.channels).compactMapValues { guide.programs[$0] }
   }
 }

@@ -32,7 +32,7 @@
 - **找片和订阅**。在电视上浏览推荐、搜索资源、管理订阅和查看下载进度。也可以从 Apple TV 主屏推荐直接打开影片详情。
 - **整理历史**。按片名或路径搜索，再选「成功」或「失败」筛选结果。使用 MoviePilot v2.15.6 时，单独搜索「成功」或「失败」会切换到对应状态。
 - **播放媒体库**。在 App 内播放 Emby 和 Plex 媒体库中的电影和剧集，从「继续观看」接着播。
-- **看电视直播**。在设置里填写自己的 M3U 播放列表地址，就能看节目单、收藏频道，播放时按上、下键换台。App 不提供直播源。
+- **看电视直播**。在设置里填写自己的 M3U 播放列表，或者连接 Emby、[Dispatcharr](https://github.com/Dispatcharr/Dispatcharr)，就能看节目单、收藏频道，播放时按上、下键换台。App 不提供直播源。
 - **流畅浏览**。针对页面浏览优化了响应速度与内存占用。
 
 ## ⚠️ 兼容性与已知问题
@@ -212,7 +212,7 @@ UI 预览测试请切到 `ai/ui-preview-mode` 分支，该分支不计划合并�
 
 本项目按 **[GPL-3.0](LICENSE)** 发布，并附带应用商店例外条款。你可以自由使用、修改和分发；分发修改版时，需要同样按 GPL-3.0 公开源码。
 
-- 电视直播的节目单和换台功能改自 [Sodalite](https://github.com/superuser404notfound/Sodalite)，按 GPL-3.0 提供。
+- 电视直播的节目单和换台功能改自 [Sodalite](https://github.com/superuser404notfound/Sodalite)，连接直播服务器的部分改自 [Plozz](https://github.com/brandomoore/Plozz)，都按 GPL-3.0 提供。
 - 播放界面的部分代码改自 [Swiftfin](https://github.com/jellyfin/Swiftfin)，这些文件头部标注了 MPL-2.0，仍按 MPL-2.0 提供。
 - 改用 GPL-3.0 之前发布的版本，仍按当时的 CC0 1.0 Universal 提供。
 

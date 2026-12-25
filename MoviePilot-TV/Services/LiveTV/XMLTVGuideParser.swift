@@ -146,6 +146,12 @@ nonisolated final class XMLTVGuideParser: NSObject, XMLParserDelegate {
     return isWanted
   }
 
+  /// 媒体服务器给的 `2026-12-18T00:00:00.0000000Z`、`2026-12-18T00:00:00+08:00`。
+  static func isoDate(_ text: String) -> Date? {
+    let zone = text.dropFirst(19).drop { $0 == "." || $0.isNumber }
+    return date(text.prefix(19).filter(\.isNumber) + " " + zone)
+  }
+
   /// `20261218000000 +0800`；时区没写时按 XMLTV 规定算 UTC。几十万条时间用 DateFormatter 太慢，直接算。
   static func date(_ text: String) -> Date? {
     let bytes = Array(text.utf8)

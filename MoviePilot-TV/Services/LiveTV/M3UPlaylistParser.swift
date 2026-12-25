@@ -24,7 +24,7 @@ nonisolated enum M3UPlaylistParser {
       if let rest = line.removingTag("#EXTM3U") {
         let values = attributes(in: rest).values
         let addresses = ["x-tvg-url", "url-tvg", "tvg-url"].compactMap { values[$0] }.first ?? ""
-        guideURLs += addresses.split(separator: ",").compactMap { LiveTVSource.url(from: String($0)) }
+        guideURLs += addresses.split(separator: ",").compactMap { LiveTVPlaylistAddress.url(from: String($0)) }
       } else if let rest = line.removingTag("#EXTINF:") {
         let (values, name) = attributes(in: rest)
         entry = Entry(values: values, name: name)

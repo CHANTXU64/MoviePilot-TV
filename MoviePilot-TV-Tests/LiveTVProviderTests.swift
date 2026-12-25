@@ -1,0 +1,404 @@
+import Foundation
+import XCTest
+
+@testable import MoviePilot_TV
+
+/// 按「方法 路径」回固定内容，并记下发出的请求。
+private final class LiveTVServerStub: URLProtocol {
+  nonisolated struct Call: Sendable {
+    let line: String
+    let query: [String: String]
+    let headers: [String: String]
+    let body: JSONValue?
+  }
+
+  nonisolated struct Reply: Sendable {
+    var status = 200
+    var body = "{}"
+    var delay: TimeInterval = 0
+    var error: URLError.Code?
+  }
+
+  nonisolated(unsafe) static var replies: [String: Reply] = [:]
+  nonisolated(unsafe) private static var recorded: [Call] = []
+  private nonisolated static let lock = NSLock()
+
+  static var calls: [Call] { lock.withLock { recorded } }
+  static func reset() { lock.withLock { recorded = []; replies = [:] } }
+  static func calls(to line: String) -> [Call] { calls.filter { $0.line == line } }
+
+  static let session: URLSession = {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [LiveTVServerStub.self]
+    return URLSession(configuration: configuration)
+  }()
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+  override func stopLoading() {}
+
+  override func startLoading() {
+    let url = request.url!
+    // 保留结尾的斜杠：Dispatcharr 少了它会跳转。
+    let line = "\(request.httpMethod ?? "GET") \(url.path(percentEncoded: false))"
+    let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+    let call = Call(
+      line: line, query: Dictionary(items.map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { $1 }),
+      headers: request.allHTTPHeaderFields ?? [:], body: Self.body(of: request))
+    let reply = Self.lock.withLock {
+      Self.recorded.append(call)
+      return Self.replies[line] ?? Reply(status: 404)
+    }
+    if reply.delay > 0 { Thread.sleep(forTimeInterval: reply.delay) }
+    if let error = reply.error {
+      client?.urlProtocol(self, didFailWithError: URLError(error))
+      return
+    }
+    let response = HTTPURLResponse(url: url, statusCode: reply.status, httpVersion: nil, headerFields: nil)!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: Data(reply.body.utf8))
+    client?.urlProtocolDidFinishLoading(self)
+  }
+
+  private static func body(of request: URLRequest) -> JSONValue? {
+    guard let stream = request.httpBodyStream else { return nil }
+    stream.open()
+    defer { stream.close() }
+    var data = Data()
+    var buffer = [UInt8](repeating: 0, count: 4096)
+    while case let count = stream.read(&buffer, maxLength: buffer.count), count > 0 { data.append(buffer, count: count) }
+    return try? JSONDecoder().decode(JSONValue.self, from: data)
+  }
+}
+
+private extension JSONValue {
+  subscript(key: String) -> JSONValue? {
+    if case .object(let fields) = self { return fields[key] }
+    return nil
+  }
+}
+
+/// 三种来源各自怎么读频道、节目单、开流和录制。返回内容取自真实的 Dispatcharr v0.35.1 和 Jellyfin 10.10.7（与 Emby 同一套接口）。
+@MainActor
+final class LiveTVProviderTests: XCTestCase {
+  nonisolated deinit {}
+
+  private struct DirectAccess: EmbyLiveTVAccess {
+    let connection: EmbyServerConnection
+    func withConnection<T>(_ body: (EmbyServerConnection) async throws -> T) async throws -> T {
+      try await body(connection)
+    }
+  }
+
+  private let emby = EmbyLiveTVProvider(access: DirectAccess(connection: EmbyServerConnection(
+    serverName: "家里",
+    client: EmbyClient(
+      baseURL: URL(string: "http://emby.test/proxy")!, apiKey: "emby-key", deviceID: "tv",
+      session: LiveTVServerStub.session),
+    userID: "u1")))
+  private let dispatcharr = DispatcharrLiveTVProvider(
+    server: DispatcharrServer(address: "dvr.test:9191/", apiKey: "dvr-key"), session: LiveTVServerStub.session)
+  private let now = XMLTVGuideParser.isoDate("2026-12-25T07:40:00Z")!
+
+  override func setUp() async throws {
+    LiveTVServerStub.reset()
+    reply("GET /proxy/Users/u1", #"{"Id":"u1","Policy":{"EnableLiveTvAccess":true,"EnableLiveTvManagement":true}}"#)
+  }
+
+  private func reply(_ line: String, _ body: String = "{}", status: Int = 200) {
+    LiveTVServerStub.replies[line] = .init(status: status, body: body)
+  }
+
+  private func failure<T>(_ work: () async throws -> T) async -> LiveTVSourceError? {
+    do { _ = try await work(); return nil } catch { return error as? LiveTVSourceError }
+  }
+
+  private func channel(_ id: String, guideID: String? = nil, url: String? = nil) -> LiveTVChannel {
+    LiveTVChannel(
+      id: id, name: "频道", groups: [], logo: nil, guideID: guideID, guideName: nil,
+      streams: [LiveTVStream(url: url.flatMap(URL.init(string:)), label: nil, headers: [:])])
+  }
+
+  private func program(_ title: String, id: String? = "86", start: String = "2026-12-25T08:00:00Z") -> LiveTVProgram {
+    let start = XMLTVGuideParser.isoDate(start)!
+    return LiveTVProgram(
+      id: id, title: title, subtitle: nil, overview: nil, category: nil, start: start,
+      end: start.addingTimeInterval(1800))
+  }
+
+  // MARK: 公用
+
+  func testSeriesNameInDomesticGuide() {
+    for (title, name) in [
+      ("狂飙(9)", "狂飙"), ("黄金剧场:毛泽东(43)", "毛泽东"), ("小城大事34/40", "小城大事"),
+      ("神奇阿呦之最强流星人[46]", "神奇阿呦之最强流星人"), ("经典剧场46集：苍狼(2)", "苍狼"),
+      ("综艺喜乐汇-2026-1354 大河之水13/36", "大河之水"), ("奔跑吧第12期", "奔跑吧"), ("新闻联播", "新闻联播"),
+      ("庆余年第二季（5）", "庆余年第二季"), ("(9)", "(9)"),
+    ] { XCTAssertEqual(LiveTVSeriesTitle.name(in: title), name, title) }
+  }
+
+  func testServerDates() {
+    let expected = XMLTVGuideParser.date("20261225080000 +0000")
+    for text in [
+      "2026-12-25T08:00:00Z", "2026-12-25T08:00:00.0000000Z", "2026-12-25T16:00:00+08:00", "2026-12-25T08:00:00.5+00:00",
+    ] { XCTAssertEqual(XMLTVGuideParser.isoDate(text), expected, text) }
+    XCTAssertNil(XMLTVGuideParser.isoDate("明天"))
+  }
+
+  func testRecordingCoversOnlyItsOwnProgram() {
+    let program = program("新闻")
+    func recording(_ offset: TimeInterval, status: LiveTVRecording.Status = .scheduled) -> LiveTVRecording {
+      LiveTVRecording(
+        id: "1", status: status, title: "", subtitle: nil, overview: nil, channelID: "10", channelName: nil,
+        start: program.start.addingTimeInterval(offset - 120), end: program.end.addingTimeInterval(offset + 300))
+    }
+    XCTAssertTrue(recording(0).covers(program, on: channel("10")), "提前开始、推迟结束也算")
+    XCTAssertFalse(recording(0).covers(program, on: channel("11")))
+    XCTAssertFalse(recording(-1800).covers(program, on: channel("10")), "前一个节目推迟结束，不算录了这个")
+    XCTAssertFalse(recording(0, status: .completed).covers(program, on: channel("10")))
+  }
+
+  // MARK: Emby
+
+  func testEmbyChannelsAndGuide() async throws {
+    reply("GET /proxy/LiveTv/Channels", """
+      {"Items":[{"Name":"CCTV-1综合","Id":"301","TagItems":[{"Name":"央视","Id":9}],"ImageTags":{"Primary":"t1"}},
+      {"Name":"没有编号"},{"Name":"湖北卫视","Id":"302","ImageTags":{}}],"TotalRecordCount":3}
+      """)
+    reply("GET /proxy/LiveTv/Programs", """
+      {"Items":[
+      {"Name":"晚间","Id":"2","ChannelId":"301","StartDate":"2026-12-25T08:00:00.0000000Z","EndDate":"2026-12-25T09:00:00.0000000Z"},
+      {"Name":"焦点访谈","Id":"1","ChannelId":"301","Overview":"简介","Genres":["新闻"],"StartDate":"2026-12-25T05:00:00.0000000Z","EndDate":"2026-12-25T08:00:00.0000000Z"},
+      {"Name":"没有时间","Id":"3","ChannelId":"301"}],"TotalRecordCount":3}
+      """)
+    let playlist = try await emby.channels()
+    XCTAssertEqual(playlist.channels.map(\.id), ["301", "302"])
+    XCTAssertEqual(playlist.channels[0].groups, ["央视"])
+    XCTAssertEqual(playlist.channels[0].logo?.path(), "/proxy/Items/301/Images/Primary")
+    let guide = try await emby.guide(for: playlist, now: now)
+    XCTAssertEqual(guide?["301"]?.map(\.title), ["焦点访谈", "晚间"])
+    XCTAssertEqual(guide?["301"]?.first?.category, "新闻")
+    let query = try XCTUnwrap(LiveTVServerStub.calls(to: "GET /proxy/LiveTv/Programs").first?.query)
+    XCTAssertEqual(query["ChannelIds"], "301,302")
+    XCTAssertEqual(query["MinEndDate"], "2026-12-25T05:40:00Z")
+  }
+
+  func testEmbyExplainsMissingChannelsAndPermission() async {
+    reply("GET /proxy/LiveTv/Channels", #"{"Items":[],"TotalRecordCount":0}"#)
+    let empty = await failure { try await self.emby.channels() }
+    XCTAssertEqual(empty?.message.contains("Emby Premiere"), true)
+    reply("GET /proxy/Users/u1", #"{"Id":"u1","Policy":{"EnableLiveTvAccess":false}}"#)
+    let refused = await failure { try await self.emby.channels() }
+    XCTAssertEqual(refused, .server("当前 Emby 用户没有观看直播的权限"))
+  }
+
+  private func replyOpenedStream(container: String, path: String, delay: TimeInterval = 0) {
+    reply("POST /proxy/Items/301/PlaybackInfo", """
+      {"MediaSources":[{"Id":"s1","RequiresOpening":true,"OpenToken":"token","SupportsDirectStream":false}],"PlaySessionId":"p1"}
+      """)
+    LiveTVServerStub.replies["POST /proxy/LiveStreams/Open"] = .init(
+      body: """
+        {"MediaSource":{"Id":"s1","Container":"\(container)","Protocol":"Http","Path":"\(path)","LiveStreamId":"live1",
+        "SupportsDirectPlay":true,"SupportsDirectStream":true,"RequiredHttpHeaders":{"User-Agent":"UA"},"MediaStreams":[{"Type":"Video"}]}}
+        """, delay: delay)
+    reply("POST /proxy/LiveStreams/Close", status: 204)
+  }
+
+  func testEmbyOpensAndReturnsStream() async throws {
+    replyOpenedStream(container: "ts", path: "http://up.test/1.ts")
+    let lease = try await emby.open(channel("301"), streamAt: 0)
+    XCTAssertEqual(lease.url.path(), "/proxy/Videos/301/stream.ts")
+    let query = URLComponents(url: lease.url, resolvingAgainstBaseURL: false)?.queryItems?.map { "\($0.name)=\($0.value ?? "")" }
+    XCTAssertEqual(query, ["DeviceId=tv", "LiveStreamId=live1", "MediaSourceId=s1", "Static=true"])
+    XCTAssertEqual(lease.headers, ["X-Emby-Token": "emby-key"], "密钥放请求头，不进地址")
+    let opened = LiveTVServerStub.calls(to: "POST /proxy/LiveStreams/Open").first?.body
+    XCTAssertEqual(opened?["ItemId"], .int(301), "Emby 这里只认数字")
+    XCTAssertEqual(opened?["OpenToken"], .string("token"))
+    await lease.close()
+    XCTAssertEqual(LiveTVServerStub.calls(to: "POST /proxy/LiveStreams/Close").map { $0.query["LiveStreamId"] }, ["live1"])
+  }
+
+  func testEmbyPlaylistSourcePlaysFromItsOwnAddress() async throws {
+    replyOpenedStream(container: "hls", path: "http://up.test/live/1.m3u8?ch=1")
+    let lease = try await emby.open(channel("301"), streamAt: 0)
+    XCTAssertEqual(lease.url.absoluteString, "http://up.test/live/1.m3u8?ch=1")
+    XCTAssertEqual(lease.headers, ["User-Agent": "UA"], "Emby 的密钥不能交给直播源")
+  }
+
+  func testEmbyReturnsStreamOpenedAfterCancellation() async throws {
+    replyOpenedStream(container: "ts", path: "http://up.test/1.ts", delay: 0.3)
+    let opening = Task { try await emby.open(channel("301"), streamAt: 0) }
+    for _ in 0..<200 where LiveTVServerStub.calls(to: "POST /proxy/LiveStreams/Open").isEmpty {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    opening.cancel()
+    do { _ = try await opening.value; XCTFail("应当取消") } catch { XCTAssertTrue(error is CancellationError) }
+    XCTAssertEqual(LiveTVServerStub.calls(to: "POST /proxy/LiveStreams/Close").count, 1)
+  }
+
+  private func replyTimers(_ timers: String = "", series: String = "") {
+    reply("GET /proxy/LiveTv/Timers", "{\"Items\":[\(timers)]}")
+    reply("GET /proxy/LiveTv/SeriesTimers", "{\"Items\":[\(series)]}")
+    reply("GET /proxy/LiveTv/Recordings", """
+      {"Items":[{"Name":"录好的","Id":"r1","ChannelName":"央视","DateCreated":"2026-12-24T08:00:00.0000000Z"},
+      {"Name":"正在录","Id":"r2","Status":"InProgress"}]}
+      """)
+    reply("GET /proxy/LiveTv/Timers/Defaults", """
+      {"Type":"SeriesTimer","ProgramId":"86","ChannelId":"301","Name":"狂飙(9)","PrePaddingSeconds":60,"RecordNewOnly":true,"SkipEpisodesInLibrary":true}
+      """)
+  }
+
+  func testEmbyRecordings() async throws {
+    func timer(_ id: String, _ status: String) -> String {
+      #"{"Id":"\#(id)","Name":"节目","Status":"\#(status)","ChannelId":"301","StartDate":"2026-12-25T08:00:00.0000000Z","EndDate":"2026-12-25T08:30:00.0000000Z"}"#
+    }
+    replyTimers([timer("a", "New"), timer("b", "InProgress"), timer("c", "Completed"), timer("d", "Error")].joined(separator: ","))
+    let recorder = try XCTUnwrap(emby.recorder)
+    let recordings = try await recorder.recordings()
+    XCTAssertEqual(recordings.map(\.id), ["a", "b", "d", "r1"])
+    XCTAssertEqual(recordings.map(\.status), [.scheduled, .recording, .failed, .completed])
+
+    // 已经约过的不再约。
+    try await recorder.record(program("节目"), on: channel("301"))
+    XCTAssertTrue(LiveTVServerStub.calls(to: "POST /proxy/LiveTv/Timers").isEmpty)
+    reply("POST /proxy/LiveTv/Timers", status: 204)
+    try await recorder.record(program("狂飙(9)", start: "2026-12-26T08:00:00Z"), on: channel("301"))
+    XCTAssertEqual(LiveTVServerStub.calls(to: "POST /proxy/LiveTv/Timers").first?.body?["PrePaddingSeconds"], .int(60))
+
+    reply("DELETE /proxy/LiveTv/Recordings/r1", status: 204)
+    try await recorder.delete(recordings[3])
+    XCTAssertEqual(LiveTVServerStub.calls(to: "DELETE /proxy/LiveTv/Recordings/r1").count, 1)
+    try await recorder.delete(recordings[2])
+    XCTAssertEqual(LiveTVServerStub.calls(to: "DELETE /proxy/LiveTv/Timers/d").count, 1, "已经不在了也算删掉")
+  }
+
+  func testEmbyRecordsSeriesByName() async throws {
+    replyTimers()
+    reply("POST /proxy/LiveTv/SeriesTimers", status: 204)
+    try await XCTUnwrap(emby.recorder).recordSeries(program("黄金剧场:狂飙(9)"), on: channel("301"))
+    let body = LiveTVServerStub.calls(to: "POST /proxy/LiveTv/SeriesTimers").first?.body
+    XCTAssertEqual(body?["TimerType"], .string("Keyword"))
+    XCTAssertEqual(body?["Keywords"], .array([.object(["KeywordType": .string("Name"), "Keyword": .string("狂飙")])]))
+    XCTAssertEqual(body?["ChannelIds"], .array([.string("301")]))
+    XCTAssertEqual(body?["RecordNewOnly"], .bool(false))
+    XCTAssertEqual(body?["PrePaddingSeconds"], .int(60), "其余按服务器的设置")
+  }
+
+  func testEmbyRecordingNeedsPermissionAndReportsUnknownResult() async throws {
+    replyTimers()
+    LiveTVServerStub.replies["POST /proxy/LiveTv/Timers"] = .init(error: .timedOut)
+    let recorder = try XCTUnwrap(emby.recorder)
+    let unknown = await failure { try await recorder.record(self.program("节目"), on: self.channel("301")) }
+    XCTAssertEqual(unknown, .unconfirmed)
+    XCTAssertEqual(LiveTVServerStub.calls(to: "POST /proxy/LiveTv/Timers").count, 1, "不能自动再发一次")
+
+    reply("GET /proxy/Users/u1", #"{"Id":"u1","Policy":{"EnableLiveTvAccess":true,"EnableLiveTvManagement":false}}"#)
+    let refused = await failure { try await recorder.record(self.program("节目"), on: self.channel("301")) }
+    XCTAssertEqual(refused, .server("当前 Emby 用户没有管理录制的权限"))
+    XCTAssertEqual(LiveTVServerStub.calls(to: "POST /proxy/LiveTv/Timers").count, 1)
+  }
+
+  // MARK: Dispatcharr
+
+  func testDispatcharrChannelsAndGuide() async throws {
+    reply("GET /api/channels/channels/summary/", """
+      [{"id":55,"uuid":"uuid-55","name":"没有节目单","logo_id":null,"channel_number":406.0,"epg_data_id":null,"channel_group_id":null},
+      {"id":10,"uuid":"uuid-10","name":"CCTV-3综艺","logo_id":3,"channel_number":104.0,"epg_data_id":3,"channel_group_id":2}]
+      """)
+    reply("GET /api/channels/groups/", #"[{"id":2,"name":"央视频道","m3u_accounts":[]}]"#)
+    reply("GET /api/epg/epgdata/", #"[{"id":3,"tvg_id":"2","name":"CCTV3","icon_url":null,"epg_source":1}]"#)
+    reply("GET /api/epg/grid/", """
+      {"data":[{"id":87,"start_time":"2026-12-25T07:55:00Z","end_time":"2026-12-25T08:15:00Z","title":"狂飙(9)","sub_title":null,"description":"","tvg_id":"2"},
+      {"id":86,"start_time":"2026-12-25T07:35:00Z","end_time":"2026-12-25T07:55:00Z","title":"动物世界","sub_title":null,"description":"简介","tvg_id":"2"},
+      {"id":"dummy-standard-55-20261225T070000","start_time":"2026-12-25T07:00:00+00:00","end_time":"2026-12-25T11:00:00+00:00","title":"没有节目单","description":"x","tvg_id":"uuid-55","sub_title":null}]}
+      """)
+    let playlist = try await dispatcharr.channels()
+    XCTAssertEqual(playlist.channels.map(\.id), ["10", "55"], "按频道号排")
+    XCTAssertEqual(playlist.channels.map(\.groups), [["央视频道"], []])
+    XCTAssertEqual(playlist.channels[0].logo?.absoluteString, "http://dvr.test:9191/api/channels/logos/3/cache/")
+    let guide = try await dispatcharr.guide(for: playlist, now: now)
+    XCTAssertEqual(guide?["10"]?.map(\.title), ["动物世界", "狂飙(9)"])
+    XCTAssertEqual(guide?["10"]?.first?.id, "86")
+    XCTAssertNil(guide?["55"], "服务器编出来的节目不要")
+
+    let lease = try await dispatcharr.open(playlist.channels[0], streamAt: 0)
+    XCTAssertEqual(lease.url.absoluteString, "http://dvr.test:9191/proxy/ts/stream/uuid-10")
+    XCTAssertEqual(lease.headers, [:], "可能跳转到直播源，不能带上密钥")
+    XCTAssertTrue(LiveTVServerStub.calls.allSatisfy { $0.headers["X-API-Key"] == "dvr-key" })
+  }
+
+  func testDispatcharrExplainsFailures() async {
+    let summary = "GET /api/channels/channels/summary/"
+    for (status, body, message) in [
+      (401, "{}", "API Key 不正确或已失效"), (404, "<html>", "这个地址不是 Dispatcharr，或者版本太旧"),
+      (200, "<html>", "这个地址返回的不是 Dispatcharr 的数据，请检查地址和端口"),
+      (200, "[]", "Dispatcharr 里还没有频道，请先在它的网页上添加"),
+    ] {
+      reply(summary, body, status: status)
+      let error = await failure { try await self.dispatcharr.channels() }
+      XCTAssertEqual(error, .server(message))
+    }
+  }
+
+  func testDispatcharrRecordings() async throws {
+    reply("GET /api/channels/recordings/", """
+      [{"id":3,"start_time":"2026-12-25T07:35:00Z","end_time":"2026-12-25T07:55:00Z","channel":10,"custom_properties":{"status":"recording","program":{"id":86,"title":"动物世界","sub_title":null,"description":"简介"}}},
+      {"id":6,"start_time":"2099-12-26T12:15:00Z","end_time":"2099-12-26T12:35:00Z","channel":10,"custom_properties":{"program":{"id":114,"title":"狂飙(33)"}}},
+      {"id":7,"start_time":"2020-12-26T12:15:00Z","end_time":"2020-12-26T12:35:00Z","channel":10,"custom_properties":{}},
+      {"id":8,"start_time":"2020-12-26T12:15:00Z","end_time":"2020-12-26T12:35:00Z","channel":null,"custom_properties":{"status":"stopped"}},
+      {"id":9,"start_time":"2020-12-26T12:15:00Z","end_time":"2020-12-26T12:35:00Z","channel":10,"custom_properties":{"status":"interrupted"}}]
+      """)
+    let recorder = try XCTUnwrap(dispatcharr.recorder)
+    let recordings = try await recorder.recordings()
+    XCTAssertEqual(recordings.map(\.status), [.recording, .scheduled, .failed, .completed, .failed])
+    XCTAssertEqual(recordings[0].title, "动物世界")
+
+    let line = "POST /api/channels/recordings/"
+    try await recorder.record(program("动物世界", start: "2026-12-25T07:30:00Z"), on: channel("10"))
+    XCTAssertTrue(LiveTVServerStub.calls(to: line).isEmpty, "已经在录，再提交会录两份")
+    reply(line, status: 201)
+    try await recorder.record(program("狂飙(9)"), on: channel("10"))
+    let body = LiveTVServerStub.calls(to: line).first?.body
+    XCTAssertEqual(body?["channel"], .int(10))
+    XCTAssertEqual(body?["start_time"], .string("2026-12-25T08:00:00Z"))
+    XCTAssertEqual(body?["custom_properties"]?["program"]?["id"], .int(86))
+
+    reply("POST /api/channels/recordings/3/stop/")
+    try await recorder.cancel(recordings[0])
+    XCTAssertEqual(LiveTVServerStub.calls(to: "POST /api/channels/recordings/3/stop/").count, 1, "停止录制保留已录的部分")
+    XCTAssertTrue(LiveTVServerStub.calls(to: "DELETE /api/channels/recordings/3/").isEmpty)
+    try await recorder.cancel(recordings[1])
+    XCTAssertEqual(LiveTVServerStub.calls(to: "DELETE /api/channels/recordings/6/").count, 1)
+  }
+
+  func testDispatcharrSeriesRules() async throws {
+    reply("GET /api/epg/epgdata/3/", #"{"id":3,"tvg_id":"2","name":"CCTV3"}"#)
+    reply("POST /api/channels/series-rules/")
+    let recorder = try XCTUnwrap(dispatcharr.recorder)
+    // 规则保存了，马上安排失败（这里是 404）不算失败。
+    try await recorder.recordSeries(program("黄金剧场:狂飙(9)"), on: channel("10", guideID: "3"))
+    let body = LiveTVServerStub.calls(to: "POST /api/channels/series-rules/").first?.body
+    XCTAssertEqual(body, .object([
+      "tvg_id": .string("2"), "mode": .string("all"), "title": .string("狂飙"), "title_mode": .string("contains"),
+      "channel_id": .int(10),
+    ]))
+    XCTAssertEqual(LiveTVServerStub.calls(to: "POST /api/channels/series-rules/evaluate/").count, 1)
+
+    reply("GET /api/channels/series-rules/", #"{"rules":[{"mode":"all","title":"狂飙","tvg_id":"2","channel_id":10,"title_mode":"contains"}]}"#)
+    let rules = try await recorder.seriesRules()
+    XCTAssertEqual(rules.map(\.channelID), ["10"])
+    reply("DELETE /api/channels/series-rules/")
+    func scheduled(_ id: Int, _ title: String, channel: Int = 10) -> String {
+      #"{"id":\#(id),"start_time":"2099-12-26T12:15:00Z","end_time":"2099-12-26T12:35:00Z","channel":\#(channel),"custom_properties":{"program":{"title":"\#(title)"}}}"#
+    }
+    reply("GET /api/channels/recordings/", "[\([scheduled(1, "黄金剧场:狂飙(9)"), scheduled(2, "新闻"), scheduled(3, "狂飙(9)", channel: 11)].joined(separator: ","))]")
+    try await recorder.cancelSeries(rules[0])
+    XCTAssertEqual(LiveTVServerStub.calls(to: "DELETE /api/channels/series-rules/").first?.query, ["tvg_id": "2", "title": "狂飙"])
+    XCTAssertEqual(
+      LiveTVServerStub.calls.map(\.line).filter { $0.hasPrefix("DELETE /api/channels/recordings/") },
+      ["DELETE /api/channels/recordings/1/"], "这个频道上已经排好的各集一起撤掉")
+
+    let noGuide = await failure { try await recorder.recordSeries(self.program("x"), on: self.channel("55")) }
+    XCTAssertEqual(noGuide, .server("这个频道没有节目单，不能录制整部剧"))
+  }
+}

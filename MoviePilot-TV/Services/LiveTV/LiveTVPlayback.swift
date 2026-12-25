@@ -22,7 +22,9 @@ protocol LiveTVPlayback: AnyObject {
   var onEvent: ((LiveTVPlaybackEvent) -> Void)? { get set }
   /// 正在出声但没有画面，比如广播频道。
   var isPlayingWithoutPicture: Bool { get }
-  func load(_ stream: LiveTVStream, audioTrackID: Int?)
+  /// 停掉正在播的画面和声音，等下一次 `load`。
+  func clear()
+  func load(_ lease: LiveTVLease, audioTrackID: Int?)
   func play()
   func pause()
   func stop()
@@ -118,21 +120,25 @@ final class LiveTVEnginePlayback: LiveTVPlayback {
       && !engine.audioTracks.isEmpty && engine.sourceVideoWidth == 0
   }
 
-  func load(_ stream: LiveTVStream, audioTrackID: Int?) {
+  func clear() {
     generation += 1
     isHandedToEngine = false
     loadTask?.cancel()
+    // 新频道接上之前引擎还留着旧的，不先暂停会一直有声音。
+    engine?.pause()
+    engine?.prepareForItemReplacement()
+  }
+
+  func load(_ lease: LiveTVLease, audioTrackID: Int?) {
+    clear()
     guard let engine else {
       let failure = PlaybackFailure(
         kind: PlaybackFailureMessage.initializationKind, message: "AetherEngine init failed")
       DispatchQueue.main.async { self.post(.stopped(failure)) }
       return
     }
-    // 新频道接上之前引擎还留着旧的，不先暂停会一直有声音。
-    engine.pause()
-    engine.prepareForItemReplacement()
     let options = LoadOptions(
-      httpHeaders: stream.headers,
+      httpHeaders: lease.headers,
       matchContentEnabled: DisplayModeGate.currentDisplay?.isDisplayCriteriaMatchingEnabled ?? true,
       audioBridgeMode: PlaybackPreferences.losslessSurroundAudio ? .lossless : .surroundCompat,
       isLive: true)
@@ -141,7 +147,7 @@ final class LiveTVEnginePlayback: LiveTVPlayback {
       guard !Task.isCancelled else { return }
       isHandedToEngine = true
       do {
-        try await engine.load(url: stream.url, options: options, audioSourceStreamIndex: audioTrackID.map(Int32.init))
+        try await engine.load(url: lease.url, options: options, audioSourceStreamIndex: audioTrackID.map(Int32.init))
       } catch is CancellationError {
         // 被新的载入取代，不是失败。
       } catch {

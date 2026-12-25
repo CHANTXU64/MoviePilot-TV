@@ -190,6 +190,9 @@ struct EmbyClient {
     return pairs.joined(separator: "&")
   }
 
+  /// 直接请求视频流时要带的密钥，不拼进地址。
+  var streamHeaders: [String: String] { ["X-Emby-Token": apiKey] }
+
   // MARK: - 接口
 
   static let quickTimeout: TimeInterval = MediaServerHTTP.quickTimeout
@@ -332,6 +335,36 @@ struct EmbyClient {
     return try await Self.decode(EmbyItemsPage.self, from: data).items
   }
 
+  /// 声明这些类型的内容都可以直接播放。直播和点播共用。
+  static func deviceProfile(directPlay types: [String] = ["Video"]) -> JSONValue {
+    .object([
+      "Name": .string("MoviePilot-TV"),
+      "MaxStreamingBitrate": .int(200_000_000),
+      "MaxStaticBitrate": .int(200_000_000),
+      "DirectPlayProfiles": .array(types.map { .object(["Type": .string($0)]) }),
+      "TranscodingProfiles": .array([]),
+      "ContainerProfiles": .array([]),
+      "CodecProfiles": .array([]),
+      "SubtitleProfiles": .array([
+        .object(["Format": .string("srt"), "Method": .string("Embed")]),
+        // Emby 把内嵌 SRT 的 Codec 报成 subrip；只声明 srt 时它会把内嵌流按外挂交付。
+        .object(["Format": .string("subrip"), "Method": .string("Embed")]),
+        .object(["Format": .string("ass"), "Method": .string("Embed")]),
+        .object(["Format": .string("ssa"), "Method": .string("Embed")]),
+        .object(["Format": .string("pgssub"), "Method": .string("Embed")]),
+        .object(["Format": .string("mov_text"), "Method": .string("Embed")]),
+        // 外挂字幕文件按播放器能读的原格式交付，Emby 才会在 `MediaStreams` 里给 `DeliveryUrl`。
+        // 只声明引擎能播的格式；VobSub（`.idx` + `.sub`）引擎只支持本地文件，不声明。
+        .object(["Format": .string("srt"), "Method": .string("External")]),
+        .object(["Format": .string("subrip"), "Method": .string("External")]),
+        .object(["Format": .string("ass"), "Method": .string("External")]),
+        .object(["Format": .string("ssa"), "Method": .string("External")]),
+        .object(["Format": .string("vtt"), "Method": .string("External")]),
+        .object(["Format": .string("pgssub"), "Method": .string("External")]),
+      ]),
+    ])
+  }
+
   /// 声明任何视频都可以直接播放（播放器直连原文件），并关闭重新封装和转码，
   /// Emby 不会为此启动转码任务。
   func playbackInfo(itemID: String, userID: String, isPlayback: Bool = true) async throws -> EmbyPlaybackInfo {
@@ -347,35 +380,9 @@ struct EmbyClient {
         "EnableDirectStream": "false",
         "EnableTranscoding": "false",
       ])
-    let profile: JSONValue = .object([
-      "DeviceProfile": .object([
-        "Name": .string("MoviePilot-TV"),
-        "MaxStreamingBitrate": .int(200_000_000),
-        "MaxStaticBitrate": .int(200_000_000),
-        "DirectPlayProfiles": .array([.object(["Type": .string("Video")])]),
-        "TranscodingProfiles": .array([]),
-        "ContainerProfiles": .array([]),
-        "CodecProfiles": .array([]),
-        "SubtitleProfiles": .array([
-          .object(["Format": .string("srt"), "Method": .string("Embed")]),
-          // Emby 把内嵌 SRT 的 Codec 报成 subrip；只声明 srt 时它会把内嵌流按外挂交付。
-          .object(["Format": .string("subrip"), "Method": .string("Embed")]),
-          .object(["Format": .string("ass"), "Method": .string("Embed")]),
-          .object(["Format": .string("ssa"), "Method": .string("Embed")]),
-          .object(["Format": .string("pgssub"), "Method": .string("Embed")]),
-          .object(["Format": .string("mov_text"), "Method": .string("Embed")]),
-          // 外挂字幕文件按播放器能读的原格式交付，Emby 才会在 `MediaStreams` 里给 `DeliveryUrl`。
-          // 只声明引擎能播的格式；VobSub（`.idx` + `.sub`）引擎只支持本地文件，不声明。
-          .object(["Format": .string("srt"), "Method": .string("External")]),
-          .object(["Format": .string("subrip"), "Method": .string("External")]),
-          .object(["Format": .string("ass"), "Method": .string("External")]),
-          .object(["Format": .string("ssa"), "Method": .string("External")]),
-          .object(["Format": .string("vtt"), "Method": .string("External")]),
-          .object(["Format": .string("pgssub"), "Method": .string("External")]),
-        ]),
-      ])
-    ])
-    let data = try await send(target, semantics: .queryPost, body: profile, timeout: panelRead?.requestTimeout)
+    let data = try await send(
+      target, semantics: .queryPost, body: .object(["DeviceProfile": Self.deviceProfile()]),
+      timeout: panelRead?.requestTimeout)
     return try await Self.decode(EmbyPlaybackInfo.self, from: data)
   }
 
@@ -442,7 +449,7 @@ struct EmbyClient {
     "MediaBrowser Client=\"MoviePilot-TV\", Device=\"Apple TV\", DeviceId=\"\(deviceID)\", Version=\"\(Self.clientVersion)\", Token=\"\(apiKey)\""
   }
 
-  private func send(
+  func send(
     _ url: URL, semantics: RequestSemantics = .read, body: JSONValue? = nil, timeout: TimeInterval? = nil,
     forProgress: Bool = false
   ) async throws -> Data {
@@ -490,7 +497,7 @@ struct EmbyClient {
 
   /// 解码放到后台：一部长篇剧的全部集可能有上千条，播完每一集都要重读一次，在主线程解析会卡界面。
   @concurrent
-  nonisolated private static func decode<T: Decodable & Sendable>(_ type: T.Type, from data: Data) async throws -> T {
+  nonisolated static func decode<T: Decodable & Sendable>(_ type: T.Type, from data: Data) async throws -> T {
     do {
       return try JSONDecoder().decode(type, from: data)
     } catch {

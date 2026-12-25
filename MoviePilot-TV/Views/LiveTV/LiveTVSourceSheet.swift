@@ -1,20 +1,59 @@
 import SwiftUI
 
-/// 设置页「直播源」：填播放列表和节目单的地址。
+/// 设置页「直播源」：选直播从哪里来，填地址或选服务器。
 struct LiveTVSourceSheet: View {
   let store: LiveTVStore
+  let apiService: APIService
 
   @Environment(\.dismiss) private var dismiss
   @EnvironmentObject private var notifications: NotificationManager
-  @State private var draft: LiveTVSource
+  @State private var kind: LiveTVSource.Kind
+  // 每种来源各留一份，来回切换不会丢掉填好的。
+  @State private var playlist = LiveTVPlaylistAddress()
+  @State private var embyServer = ""
+  @State private var dispatcharr = DispatcharrServer()
+  /// MoviePilot 里的 Emby。nil 表示还没读到。
+  @State private var embyServers: [String]?
+  @State private var embyError: String?
   @State private var saveError: String?
   @State private var saving: Task<Void, Never>?
   @State private var confirmsRemoval = false
   @FocusState private var isPrimaryFocused: Bool
 
-  init(store: LiveTVStore) {
+  init(store: LiveTVStore, apiService: APIService) {
     self.store = store
-    _draft = State(initialValue: store.source ?? LiveTVSource(playlist: "", guide: ""))
+    self.apiService = apiService
+    _kind = State(initialValue: store.source?.kind ?? .playlist)
+    switch store.source {
+    case .playlist(let address): _playlist = State(initialValue: address)
+    case .emby(let server): _embyServer = State(initialValue: server)
+    case .dispatcharr(let server): _dispatcharr = State(initialValue: server)
+    case nil: break
+    }
+  }
+
+  private var draft: LiveTVSource {
+    switch kind {
+    case .playlist: .playlist(playlist)
+    case .emby: .emby(server: embyServer)
+    case .dispatcharr: .dispatcharr(dispatcharr)
+    }
+  }
+
+  private var isFilled: Bool {
+    switch kind {
+    case .playlist: playlist.playlist.nilIfBlank != nil
+    case .emby: !embyServer.isEmpty
+    case .dispatcharr: dispatcharr.address.nilIfBlank != nil && dispatcharr.apiKey.nilIfBlank != nil
+    }
+  }
+
+  private var explanation: String {
+    switch kind {
+    case .playlist: "填写包含频道列表的 M3U 地址。播放列表自带节目单时，节目单地址可以不填。"
+    case .emby: "观看 Emby 里的直播频道，服务器需要开通 Emby Premiere。"
+    case .dispatcharr: "填写 Dispatcharr 的地址，比如 192.168.1.2:9191。API Key 在 Dispatcharr 网页的用户设置里生成。"
+    }
   }
 
   private var isChanged: Bool { draft != store.source }
@@ -24,7 +63,7 @@ struct LiveTVSourceSheet: View {
     SheetCompactPanel {
       VStack(alignment: .leading, spacing: 8) {
         Text("直播源").font(.headline.bold())
-        Text("填写包含频道列表的 M3U 地址。播放列表自带节目单时，节目单地址可以不填。")
+        Text(explanation)
           .font(.caption)
           .foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)
@@ -32,8 +71,22 @@ struct LiveTVSourceSheet: View {
       .padding(.bottom, 32)
 
       VStack(spacing: 20) {
-        SheetInlineTextField(title: "播放列表地址", text: $draft.playlist, keyboardType: .URL)
-        SheetInlineTextField(title: "节目单地址（可不填）", text: $draft.guide, keyboardType: .URL)
+        SheetPicker(
+          title: "来源", selection: $kind,
+          options: LiveTVSource.Kind.allCases.map { PickerOption(title: $0.title, value: $0) })
+        switch kind {
+        case .playlist:
+          SheetInlineTextField(title: "播放列表地址", text: $playlist.playlist, keyboardType: .URL)
+          SheetInlineTextField(title: "节目单地址（可不填）", text: $playlist.guide, keyboardType: .URL)
+        case .emby:
+          SheetPicker(
+            title: "服务器", selection: $embyServer,
+            options: (embyServers ?? []).map { PickerOption(title: $0, value: $0) },
+            unavailableMessage: embyServersMessage)
+        case .dispatcharr:
+          SheetInlineTextField(title: "地址", text: $dispatcharr.address, keyboardType: .URL)
+          SheetInlineTextField(title: "API Key", text: $dispatcharr.apiKey)
+        }
       }
       .padding(.bottom, 32)
 
@@ -50,7 +103,7 @@ struct LiveTVSourceSheet: View {
         SheetActionButton(
           title: isChanged ? "保存" : "立即更新", systemImage: isChanged ? AppSymbol.save : AppSymbol.retry,
           loadingTitle: "载入中", isLoading: isBusy,
-          isDisabled: draft.playlist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+          isDisabled: !isFilled,
           focus: $isPrimaryFocused
         ) {
           if isChanged { save() } else { Task { await store.refresh() } }
@@ -63,6 +116,7 @@ struct LiveTVSourceSheet: View {
       }
     }
     .task { await store.refreshIfNeeded() }
+    .task(id: kind) { if kind == .emby { await loadEmbyServers() } }
     .onChange(of: draft) { saveError = nil }
     .onDisappear { saving?.cancel() }
     .alert("移除直播源？", isPresented: $confirmsRemoval) {
@@ -87,8 +141,33 @@ struct LiveTVSourceSheet: View {
     return store.playlistError ?? store.guideError.map { "节目单没有载入：\($0)" }
   }
 
+  private var embyServersMessage: String? {
+    if let embyError { return embyError }
+    guard let embyServers else { return "正在载入…" }
+    return embyServers.isEmpty ? "MoviePilot 中没有启用的 Emby" : nil
+  }
+
+  private func loadEmbyServers() async {
+    embyError = nil
+    do {
+      let catalog = try await apiService.sessionScope.playbackCoordinator.playbackServerCatalog(
+        waitForConnections: false)
+      let names = catalog.servers.filter { $0.isEnabled && $0.type.lowercased() == "emby" }.map(\.name)
+      embyServers = names
+      if embyServer.isEmpty, let first = names.first { embyServer = first }
+    } catch {
+      if !Task.isCancelled { embyError = LiveTVSourceError.message(for: error) }
+    }
+  }
+
   private func save() {
     saveError = nil
+    var draft = draft
+    // 从网页复制的密钥常带着空格。
+    if case .dispatcharr(var server) = draft {
+      server.apiKey = server.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+      draft = .dispatcharr(server)
+    }
     saving = Task {
       do {
         let count = try await store.connect(draft)
@@ -96,7 +175,7 @@ struct LiveTVSourceSheet: View {
         dismiss()
       } catch {
         if !Task.isCancelled {
-          saveError = (error as? LiveTVSourceError)?.message ?? "载入失败，请稍后再试"
+          saveError = LiveTVSourceError.message(for: error)
         }
       }
       saving = nil

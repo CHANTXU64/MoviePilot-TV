@@ -120,6 +120,20 @@ nonisolated enum ThirdPartyNotices {
         .init(title: "GNU GPL v3", resource: "GPL-3.0"),
       ]),
     ThirdPartyNotice(
+      name: "Plozz",
+      license: "GPL-3.0 + 例外",
+      details: [
+        "连接直播服务器的部分改自 Plozz。",
+        "许可例外：可经 App Store 等平台分发，保留平台要求的签名和 DRM。",
+        "Copyright (c) 2026 Brandon Moore",
+        "改动后的源码：https://github.com/CHANTXU64/MoviePilot-TV",
+        "项目主页：https://github.com/brandomoore/Plozz",
+      ],
+      texts: [
+        .init(title: "Plozz 许可", resource: "Plozz-LICENSE"),
+        .init(title: "GNU GPL v3", resource: "GPL-3.0"),
+      ]),
+    ThirdPartyNotice(
       name: "Kingfisher",
       license: "MIT",
       details: ["加载和缓存海报图片。", "项目主页：https://github.com/onevcat/Kingfisher"],

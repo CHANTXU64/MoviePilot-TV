@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-/// 直播源和它的频道、节目单。所有账号共用一份，由 App 根视图持有。
+/// 直播源和它的频道、节目单。直播源所有账号共用一份，由 App 根视图持有。
 @MainActor
 @Observable
 final class LiveTVStore {
@@ -9,7 +9,7 @@ final class LiveTVStore {
 
   private(set) var source: LiveTVSource?
   private(set) var channels: [LiveTVChannel] = []
-  /// 按播放列表里第一次出现的先后。
+  /// 按频道列表里第一次出现的先后。
   private(set) var groups: [String] = []
   private(set) var programs: [String: [LiveTVProgram]] = [:]
   private(set) var updatedAt: Date?
@@ -23,46 +23,87 @@ final class LiveTVStore {
   /// 播放列表里的地址常带会过期的令牌，节目单也只有几天，进直播页时超过这个时间就重新下载。
   private static let refreshInterval: TimeInterval = 4 * 3600
   private static let sourceKey = "liveTV.source"
+  private static let apiKeyAccount = "dispatcharrAPIKey"
 
   @ObservationIgnored private let defaults: UserDefaults
-  @ObservationIgnored private let loader: LiveTVLoader
+  @ObservationIgnored private let keychainService: String
   @ObservationIgnored private let cacheURL: URL?
+  @ObservationIgnored private let makeProvider: @MainActor (LiveTVSource) -> any LiveTVProvider
+  @ObservationIgnored private var provider: (any LiveTVProvider)?
   @ObservationIgnored private var refreshTask: Task<Void, Never>?
   @ObservationIgnored private var restoreTask: Task<Void, Never>?
 
   init(
-    defaults: UserDefaults = .standard, loader: LiveTVLoader = .live, cacheURL: URL? = LiveTVStore.defaultCacheURL
+    defaults: UserDefaults = .standard, keychainService: String = "MoviePilot-TV.LiveTV",
+    cacheURL: URL? = LiveTVStore.defaultCacheURL,
+    makeProvider: @escaping @MainActor (LiveTVSource) -> any LiveTVProvider
   ) {
     self.defaults = defaults
-    self.loader = loader
+    self.keychainService = keychainService
     self.cacheURL = cacheURL
+    self.makeProvider = makeProvider
     source = defaults.data(forKey: Self.sourceKey)
       .flatMap { try? JSONDecoder().decode(LiveTVSource.self, from: $0) }
+    if case .dispatcharr(var server) = source {
+      server.apiKey = KeychainHelper.shared.read(service: keychainService, account: Self.apiKeyAccount) ?? ""
+      source = .dispatcharr(server)
+    }
+    provider = source.map(makeProvider)
+  }
+
+  convenience init(manager: SessionManager) {
+    self.init { source in
+      switch source {
+      case .playlist(let address): M3ULiveTVProvider(address: address)
+      case .emby(let server): EmbyLiveTVProvider(access: AccountEmbyLiveTVAccess(manager: manager, serverName: server))
+      case .dispatcharr(let server): DispatcharrLiveTVProvider(server: server)
+      }
+    }
   }
 
   // MARK: 直播源
 
-  /// 先把播放列表读一遍，读得出频道才保存。返回频道数。
+  /// 先把频道读一遍，读得出才保存。返回频道数。
   func connect(_ newSource: LiveTVSource) async throws -> Int {
-    guard let url = newSource.playlistURL else { throw LiveTVSourceError.invalidAddress }
-    if !newSource.guide.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, newSource.guideURL == nil {
-      throw LiveTVSourceError.invalidAddress
-    }
-    let playlist = try await loader.playlist(url)
+    let newProvider = makeProvider(newSource)
+    let playlist = try await newProvider.channels()
     try Task.checkCancellation()
-    cancelWork()
-    defaults.set(try JSONEncoder().encode(newSource), forKey: Self.sourceKey)
+    let data = try JSONEncoder().encode(newSource)
+    if case .dispatcharr(let server) = newSource {
+      guard KeychainHelper.shared.save(server.apiKey, service: keychainService, account: Self.apiKeyAccount) else {
+        throw LiveTVSourceError.server("没有保存成功，请重试")
+      }
+    } else {
+      removeAPIKey()
+    }
+    clear()
+    defaults.set(data, forKey: Self.sourceKey)
     source = newSource
-    programs = [:]
+    provider = newProvider
     apply(playlist)
     startRefresh(with: playlist)
     return playlist.channels.count
   }
 
   func removeSource() {
-    cancelWork()
+    clear()
     defaults.removeObject(forKey: Self.sourceKey)
+    removeAPIKey()
     source = nil
+    provider = nil
+  }
+
+  /// 频道跟着账号走的来源，换账号后要重新读，不能把上一个人的留在画面上。
+  func accountDidChange() {
+    if provider?.isAccountBound == true { clear() }
+  }
+
+  private func clear() {
+    refreshTask?.cancel()
+    refreshTask = nil
+    restoreTask?.cancel()
+    restoreTask = nil
+    isRefreshing = false
     channels = []
     groups = []
     programs = [:]
@@ -71,6 +112,21 @@ final class LiveTVStore {
     guideError = nil
     if let cacheURL { try? FileManager.default.removeItem(at: cacheURL) }
   }
+
+  private func removeAPIKey() {
+    if !KeychainHelper.shared.delete(service: keychainService, account: Self.apiKeyAccount) {
+      Logger.warning("[直播] 旧的 API Key 没有删除")
+    }
+  }
+
+  // MARK: 播放和录制
+
+  func open(_ channel: LiveTVChannel, streamAt index: Int) async throws -> LiveTVLease {
+    guard let provider else { throw CancellationError() }
+    return try await provider.open(channel, streamAt: index)
+  }
+
+  var recorder: (any LiveTVRecorder)? { provider?.recorder }
 
   // MARK: 更新
 
@@ -88,12 +144,12 @@ final class LiveTVStore {
     await refreshTask?.value
   }
 
-  /// `playlist` 不为 nil 时刚下载过，只需要再取节目单。
+  /// `playlist` 不为 nil 时刚读过，只需要再取节目单。
   private func startRefresh(with playlist: LiveTVPlaylist?) {
-    guard let source, let url = source.playlistURL else { return }
+    guard let source, let provider else { return }
     isRefreshing = true
     refreshTask = Task {
-      await performRefresh(source, url: url, playlist: playlist)
+      await performRefresh(source, from: provider, playlist: playlist)
       if !Task.isCancelled {
         isRefreshing = false
         refreshTask = nil
@@ -101,42 +157,39 @@ final class LiveTVStore {
     }
   }
 
-  private func performRefresh(_ source: LiveTVSource, url: URL, playlist: LiveTVPlaylist?) async {
+  private func performRefresh(
+    _ source: LiveTVSource, from provider: any LiveTVProvider, playlist: LiveTVPlaylist?
+  ) async {
     let current: LiveTVPlaylist
     if let playlist {
       current = playlist
     } else {
       do {
-        current = try await loader.playlist(url)
+        current = try await provider.channels()
         guard !Task.isCancelled else { return }
         apply(current)
       } catch {
         guard !Task.isCancelled else { return }
-        Logger.warning("[直播] 播放列表更新失败：\(url.host() ?? "未知主机") \(error)")
-        playlistError = Self.message(for: error)
+        Logger.warning("[直播] 频道更新失败：\(PlaybackLog.redacted(String(describing: error)))")
+        playlistError = LiveTVSourceError.message(for: error)
         return
       }
     }
 
-    let guideURLs = source.guideURL.map { [$0] } ?? current.guideURLs
-    if guideURLs.isEmpty {
-      programs = [:]
-      guideError = nil
-    } else {
-      do {
-        let loaded = try await loader.guide(guideURLs, current.channels, Date())
-        guard !Task.isCancelled else { return }
-        programs = loaded
-        guideError = loaded.isEmpty ? "节目单里没有这些频道" : nil
-      } catch {
-        guard !Task.isCancelled else { return }
-        guideError = Self.message(for: error)
-      }
+    let now = Date()
+    do {
+      let loaded = try await provider.guide(for: current, now: now)
+      guard !Task.isCancelled else { return }
+      programs = loaded ?? [:]
+      guideError = loaded?.isEmpty == true ? "节目单里没有这些频道" : nil
+    } catch {
+      guard !Task.isCancelled else { return }
+      Logger.warning("[直播] 节目单更新失败：\(PlaybackLog.redacted(String(describing: error)))")
+      guideError = LiveTVSourceError.message(for: error)
     }
     Logger.info("[直播] 已更新：\(channels.count) 个频道，\(programs.count) 个有节目单")
-    let now = Date()
     updatedAt = now
-    if let cacheURL {
+    if let cacheURL, !provider.isAccountBound {
       await Self.write(
         Snapshot(source: source, channels: channels, programs: programs, updatedAt: now), to: cacheURL)
     }
@@ -152,17 +205,6 @@ final class LiveTVStore {
     channels = next
     var seen: Set<String> = []
     groups = next.flatMap(\.groups).filter { seen.insert($0).inserted }
-  }
-
-  private func cancelWork() {
-    refreshTask?.cancel()
-    refreshTask = nil
-    restoreTask?.cancel()
-    isRefreshing = false
-  }
-
-  private static func message(for error: Error) -> String {
-    (error as? LiveTVSourceError)?.message ?? "载入失败，请稍后再试"
   }
 
   // MARK: 节目
@@ -194,7 +236,7 @@ final class LiveTVStore {
     guard channels.isEmpty, updatedAt == nil, let cacheURL, let source else { return }
     if restoreTask == nil {
       restoreTask = Task {
-        guard let snapshot = await Self.read(cacheURL), !Task.isCancelled, snapshot.source == source,
+        guard let snapshot = await Self.read(cacheURL), !Task.isCancelled, snapshot.source == source.withoutSecrets,
           channels.isEmpty
         else { return }
         setChannels(snapshot.channels)

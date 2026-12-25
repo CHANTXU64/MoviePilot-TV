@@ -32,7 +32,7 @@ final class LiveTVSourceParsingTests: XCTestCase {
     let channel = playlist.channels[0]
     XCTAssertEqual(channel.name, "CCTV-1综合")
     XCTAssertEqual(channel.logo?.absoluteString, "https://logo.test/1.png")
-    XCTAssertEqual(channel.streams.map(\.url.absoluteString), ["http://[2409:8087:8:21::18]:6610/1.m3u8?", "http://b.test/1.m3u8"])
+    XCTAssertEqual(channel.streams.map(\.url?.absoluteString), ["http://[2409:8087:8:21::18]:6610/1.m3u8?", "http://b.test/1.m3u8"])
     XCTAssertEqual([channel.streamTitle(at: 0), channel.streamTitle(at: 1)], ["线路 1", "备用"])
   }
 
@@ -52,14 +52,14 @@ final class LiveTVSourceParsingTests: XCTestCase {
     XCTAssertEqual(
       channels[1].streams[0].headers,
       ["Referer": "http://ref.test/", "User-Agent": "My TV", "Origin": "http://o.test"])
-    XCTAssertEqual(channels[1].streams[0].url.absoluteString, "http://a.test/2.m3u8")
+    XCTAssertEqual(channels[1].streams[0].url?.absoluteString, "http://a.test/2.m3u8")
     XCTAssertEqual(channels[1].groups, ["新闻"])
   }
 
   func testHandlesRelativeAddressesCommasAndWindowsLineEndings() throws {
     let channels = try channels("#EXTM3U\r\n#EXTINF:-1 tvg-id=\"a\",体育, 高清\r\nlive/1.ts?a=1$2&b=3\r\n")
     XCTAssertEqual(channels[0].name, "体育, 高清")
-    XCTAssertEqual(channels[0].streams[0].url.absoluteString, "http://example.test/list/live/1.ts?a=1$2&b=3")
+    XCTAssertEqual(channels[0].streams[0].url?.absoluteString, "http://example.test/list/live/1.ts?a=1$2&b=3")
     XCTAssertNil(channels[0].streams[0].label, "参数里的 $ 不是线路名")
   }
 
@@ -80,9 +80,9 @@ final class LiveTVSourceParsingTests: XCTestCase {
   }
 
   func testSourceAddressFillsInMissingScheme() {
-    XCTAssertEqual(LiveTVSource.url(from: " 192.168.1.2:8080/tv.m3u ")?.absoluteString, "http://192.168.1.2:8080/tv.m3u")
-    XCTAssertNil(LiveTVSource.url(from: "ftp://a.test/tv.m3u"))
-    XCTAssertNil(LiveTVSource.url(from: "  "))
+    XCTAssertEqual(LiveTVPlaylistAddress.url(from: " 192.168.1.2:8080/tv.m3u ")?.absoluteString, "http://192.168.1.2:8080/tv.m3u")
+    XCTAssertNil(LiveTVPlaylistAddress.url(from: "ftp://a.test/tv.m3u"))
+    XCTAssertNil(LiveTVPlaylistAddress.url(from: "  "))
   }
 
   // MARK: 频道对应

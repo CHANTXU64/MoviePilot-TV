@@ -982,6 +982,20 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     try await serverPool.catalog(forceRefresh: forceRefresh, waitForConnections: waitForConnections)
   }
 
+  /// 直播只能直接连 Emby：经 MoviePilot 转发的连接没有直播接口。`body` 只能是读取。
+  func withLiveTVConnection<T>(
+    named name: String, _ body: (EmbyServerConnection) async throws -> T
+  ) async throws -> T {
+    try await serverPool.withCatalog { catalog in
+      try await self.serverPool.withConnection(to: catalog.serverForDirectItem(named: name)) { connection in
+        guard let emby = connection as? EmbyServerConnection else {
+          throw LiveTVSourceError.server("当前账号不能直接连接媒体服务器“\(name)”，看不了它的直播")
+        }
+        return try await body(emby)
+      }
+    }
+  }
+
   func recognitionNamespace(for server: MediaLibraryServer) -> String? {
     serverPool.recognitionNamespace(for: server)
   }

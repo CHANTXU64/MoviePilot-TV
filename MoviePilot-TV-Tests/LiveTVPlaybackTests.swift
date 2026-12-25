@@ -13,14 +13,43 @@ private final class FakeLivePlayback: LiveTVPlayback {
   private(set) var isStopped = false
   private(set) var isPaused = false
 
-  func load(_ stream: LiveTVStream, audioTrackID: Int?) {
-    loads.append(stream.url.lastPathComponent)
+  func clear() { isStopped = true }
+  func load(_ lease: LiveTVLease, audioTrackID: Int?) {
+    loads.append(lease.url.lastPathComponent)
     audioLoads.append(audioTrackID)
     isStopped = false
   }
   func play() { isPaused = false; onEvent?(.paused(false)) }
   func pause() { isPaused = true; onEvent?(.paused(true)) }
   func stop() { isStopped = true }
+}
+
+/// 像 Emby 一样要打开、归还的来源，频道跟着账号走。
+@MainActor
+private final class FakeLeasedProvider: LiveTVProvider {
+  nonisolated deinit {}
+  let isAccountBound = true
+  let lineup: [LiveTVChannel]
+  var openDelay: Duration = .zero
+  private(set) var events: [String] = []
+
+  init(lineup: [LiveTVChannel]) { self.lineup = lineup }
+
+  func channels() async throws -> LiveTVPlaylist { LiveTVPlaylist(channels: lineup, guideURLs: []) }
+  func guide(for playlist: LiveTVPlaylist, now: Date) async throws -> [String: [LiveTVProgram]]? { nil }
+  func open(_ channel: LiveTVChannel, streamAt index: Int) async throws -> LiveTVLease {
+    events.append("开\(channel.name)")
+    // 取消了也要等到服务器打开。
+    let delay = openDelay
+    await Task { try? await Task.sleep(for: delay) }.value
+    return LiveTVLease(url: channel.streams[index].url!, onClose: { await self.close(channel.name) })
+  }
+  private func close(_ name: String) async {
+    // 请求在已经取消的任务里发不出去。
+    if Task.isCancelled { return }
+    try? await Task.sleep(for: .milliseconds(20))
+    events.append("还\(name)")
+  }
 }
 
 /// 直播源的保存和更新、「直播」页什么时候出现，以及播放时换台、换线路、重连。
@@ -30,6 +59,7 @@ final class LiveTVPlaybackTests: XCTestCase {
 
   private var defaults: UserDefaults!
   private var suiteName = ""
+  private var keychainService = ""
   private var cacheURL: URL!
   private var manager: SessionManager!
 
@@ -38,10 +68,12 @@ final class LiveTVPlaybackTests: XCTestCase {
     defaults = UserDefaults(suiteName: suiteName)
     cacheURL = FileManager.default.temporaryDirectory.appending(path: "\(suiteName)/snapshot.plist")
     manager = APIService.isolatedManager()
+    keychainService = suiteName
   }
 
   override func tearDown() async throws {
     defaults.removePersistentDomain(forName: suiteName)
+    _ = KeychainHelper.shared.delete(service: keychainService, account: "dispatcharrAPIKey")
     try? FileManager.default.removeItem(at: cacheURL.deletingLastPathComponent())
     manager = nil
   }
@@ -69,10 +101,17 @@ final class LiveTVPlaybackTests: XCTestCase {
         end: now.addingTimeInterval(600))]]
     }
   ) -> LiveTVStore {
-    LiveTVStore(defaults: defaults, loader: LiveTVLoader(playlist: playlist, guide: guide), cacheURL: cacheURL)
+    self.store { source in
+      guard case .playlist(let address) = source else { return FakeLeasedProvider(lineup: Self.lineup) }
+      return M3ULiveTVProvider(address: address, loader: LiveTVLoader(playlist: playlist, guide: guide))
+    }
   }
 
-  private let source = LiveTVSource(playlist: "list.test/tv.m3u", guide: "")
+  private func store(provider: @escaping @MainActor (LiveTVSource) -> any LiveTVProvider) -> LiveTVStore {
+    LiveTVStore(defaults: defaults, keychainService: keychainService, cacheURL: cacheURL, makeProvider: provider)
+  }
+
+  private let source = LiveTVSource.playlist(LiveTVPlaylistAddress(playlist: "list.test/tv.m3u"))
 
   private func wait(_ reason: String, _ condition: () -> Bool) async {
     for _ in 0..<300 where !condition() { try? await Task.sleep(for: .milliseconds(10)) }
@@ -99,8 +138,9 @@ final class LiveTVPlaybackTests: XCTestCase {
   func testUnusableAddressIsNotSaved() async {
     let store = store(playlist: { _ in throw LiveTVSourceError.notPlaylist })
     for (source, expected) in [
-      (source, LiveTVSourceError.notPlaylist), (LiveTVSource(playlist: "ftp://x", guide: ""), .invalidAddress),
-      (LiveTVSource(playlist: "a.test", guide: "ftp://x"), .invalidAddress),
+      (source, LiveTVSourceError.notPlaylist),
+      (.playlist(LiveTVPlaylistAddress(playlist: "ftp://x")), .invalidAddress),
+      (.playlist(LiveTVPlaylistAddress(playlist: "a.test", guide: "ftp://x")), .invalidAddress),
     ] {
       do {
         _ = try await store.connect(source)
@@ -128,6 +168,45 @@ final class LiveTVPlaybackTests: XCTestCase {
     XCTAssertFalse(store.isConfigured)
     XCTAssertTrue(store.channels.isEmpty)
     XCTAssertFalse(FileManager.default.fileExists(atPath: cacheURL.path(percentEncoded: false)))
+  }
+
+  func testAPIKeyStaysOutOfDefaultsAndCache() async throws {
+    let source = LiveTVSource.dispatcharr(DispatcharrServer(address: "192.168.1.2:9191", apiKey: "secret-key"))
+    let makeProvider: @MainActor (LiveTVSource) -> any LiveTVProvider = { _ in
+      M3ULiveTVProvider(
+        address: LiveTVPlaylistAddress(playlist: "list.test"),
+        loader: LiveTVLoader(
+          playlist: { _ in LiveTVPlaylist(channels: Self.lineup, guideURLs: []) }, guide: { _, _, _ in [:] }))
+    }
+    let store = self.store(provider: makeProvider)
+    _ = try await store.connect(source)
+    await store.refresh()
+    let saved = try [XCTUnwrap(defaults.data(forKey: "liveTV.source")), Data(contentsOf: cacheURL)]
+    for data in saved { XCTAssertNil(data.range(of: Data("secret-key".utf8))) }
+
+    let restored = self.store(provider: makeProvider)
+    XCTAssertEqual(restored.source, source, "重新打开后密钥还在")
+    await restored.refreshIfNeeded()
+    XCTAssertEqual(restored.updatedAt, store.updatedAt, "本地保存的仍然能用")
+    restored.removeSource()
+    XCTAssertNil(KeychainHelper.shared.read(service: keychainService, account: "dispatcharrAPIKey"))
+  }
+
+  func testAccountBoundChannelsAreNotKeptForNextAccount() async throws {
+    let store = store()
+    _ = try await store.connect(.emby(server: "家里"))
+    await store.refresh()
+    XCTAssertEqual(store.channels.count, 4)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: cacheURL.path(percentEncoded: false)))
+    store.accountDidChange()
+    XCTAssertTrue(store.channels.isEmpty)
+    XCTAssertTrue(store.isConfigured)
+    await store.refreshIfNeeded()
+    XCTAssertEqual(store.channels.count, 4, "换账号后重新读")
+
+    _ = try await store.connect(source)
+    store.accountDidChange()
+    XCTAssertEqual(store.channels.count, 4, "自己填的播放列表和账号无关")
   }
 
   func testTabAppearsOnlyWithSource() async throws {
@@ -178,7 +257,55 @@ final class LiveTVPlaybackTests: XCTestCase {
     let model = LiveTVPlayerModel(
       guide: guide, channel: Self.lineup[index], playback: playback, timing: timing, onExit: { exits += 1 })
     model.start()
+    await wait("开始播放") { !playback.loads.isEmpty }
     return Player(model: model, playback: playback, exits: { exits })
+  }
+
+  func testPreviousStreamIsReturnedBeforeOpeningNext() async throws {
+    let provider = FakeLeasedProvider(lineup: Self.lineup)
+    let store = self.store(provider: { _ in provider })
+    _ = try await store.connect(.emby(server: "家里"))
+    let guide = LiveGuideModel(store: store, favorites: LiveTVFavorites(apiService: manager.current))
+    let playback = FakeLivePlayback()
+    let model = LiveTVPlayerModel(guide: guide, channel: Self.lineup[0], playback: playback, onExit: {})
+    model.start()
+    await wait("打开甲") { playback.loads == ["甲-1"] }
+
+    // 乙还没打开就又换了台：乙打开后也要还掉，不能播出来。
+    provider.openDelay = .milliseconds(60)
+    model.tune(to: Self.lineup[1])
+    XCTAssertTrue(playback.isStopped, "换台时马上停掉原来的画面和声音")
+    await wait("正在打开乙") { provider.events.last == "开乙" }
+    model.tune(to: Self.lineup[2])
+    await wait("打开丙") { playback.loads.last == "丙-1" }
+    XCTAssertEqual(provider.events, ["开甲", "还甲", "开乙", "还乙", "开丙"])
+    XCTAssertEqual(playback.loads, ["甲-1", "丙-1"])
+
+    // 进后台后马上回来，前一次归还不能被打断。
+    model.suspend()
+    model.resume()
+    await wait("重新打开丙") { playback.loads.count == 3 }
+    model.close()
+    await wait("退出后还掉") { provider.events.count == 8 }
+    XCTAssertEqual(provider.events.suffix(4), ["开丙", "还丙", "开丙", "还丙"])
+  }
+
+  func testOpeningFailureShowsServersReason() async throws {
+    struct Failing: LiveTVProvider {
+      func channels() async throws -> LiveTVPlaylist { LiveTVPlaylist(channels: LiveTVPlaybackTests.lineup, guideURLs: []) }
+      func guide(for playlist: LiveTVPlaylist, now: Date) async throws -> [String: [LiveTVProgram]]? { nil }
+      func open(_ channel: LiveTVChannel, streamAt index: Int) async throws -> LiveTVLease {
+        throw LiveTVSourceError.server("没有空闲的调谐器")
+      }
+    }
+    let store = self.store(provider: { _ in Failing() })
+    _ = try await store.connect(source)
+    let model = LiveTVPlayerModel(
+      guide: LiveGuideModel(store: store, favorites: LiveTVFavorites(apiService: manager.current)),
+      channel: Self.lineup[0], playback: FakeLivePlayback(), onExit: {})
+    model.start()
+    await wait("提示原因") { model.phase == .failed("没有空闲的调谐器") }
+    model.close()
   }
 
   func testRepeatedPressesTuneOnlyToLastChannel() async throws {
@@ -189,7 +316,7 @@ final class LiveTVPlaybackTests: XCTestCase {
     XCTAssertEqual(player.model.displayedChannel.name, "丙")
     XCTAssertEqual(player.model.channel.name, "甲", "停下来之前还在看原来的频道")
     await wait("停下后换台") { player.model.channel.name == "丙" }
-    XCTAssertEqual(player.playback.loads, ["甲-1", "丙-1"])
+    await wait("载入新频道") { player.playback.loads == ["甲-1", "丙-1"] }
     XCTAssertTrue(player.model.handle(.down))
     XCTAssertTrue(player.model.handle(.down))
     XCTAssertTrue(player.model.handle(.down))
@@ -293,7 +420,7 @@ final class LiveTVPlaybackTests: XCTestCase {
     player.model.suspend()
     XCTAssertTrue(player.playback.isStopped)
     player.model.resume()
-    XCTAssertEqual(player.playback.loads, ["甲-1", "甲-1"])
+    await wait("回来后重新连接") { player.playback.loads == ["甲-1", "甲-1"] }
     player.model.close()
   }
 
@@ -334,7 +461,7 @@ final class LiveTVPlaybackTests: XCTestCase {
     let tracks = [LiveTVAudioTrack(id: 1, title: "一"), LiveTVAudioTrack(id: 2, title: "二")]
     player.playback.onEvent?(.audioTracks(tracks, selected: 1))
     player.model.selectAudio(2)
-    XCTAssertEqual(player.playback.loads, ["乙-1", "乙-1"])
+    await wait("换音轨要重新连接") { player.playback.loads == ["乙-1", "乙-1"] }
     XCTAssertEqual(player.playback.audioLoads, [nil, 2])
     player.playback.onEvent?(.audioTracks([], selected: nil))
     XCTAssertEqual(player.model.audioTracks, tracks)
