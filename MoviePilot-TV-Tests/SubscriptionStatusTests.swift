@@ -228,6 +228,30 @@ final class SubscriptionStatusTests: XCTestCase {
     XCTAssertEqual(status(try show(), airings: .failed), .waiting(hasVersion: false))
   }
 
+  /// 试看的订阅一直是暂停的（`S`），要写它搜到、下到哪一步。
+  func testTrialStatusIgnoresThePausedState() throws {
+    func trial(_ execution: [String: Any]? = nil, downloads: [SubscriptionDownloadTask]? = []) throws -> SubscriptionStatus {
+      let subscribe = try show([
+        "state": "S", "season": 2, "start_episode": 5, "total_episode": 5, "lack_episode": 1,
+        "filter": EpisodeTrialTemporarySubscription.markerPrefix + "abc",
+      ].merging(execution.map { ["execution_status": $0] } ?? [:]) { $1 })
+      return .resolve(trial: subscribe, downloads: downloads, now: now)
+    }
+    func download(_ episode: String) throws -> SubscriptionDownloadTask {
+      try task(["type": "电视剧", "tmdbid": 100, "season": "S02", "episode": episode], ["progress": 45])
+    }
+    XCTAssertEqual(try trial(), .searching, "刚建好马上就会搜索")
+    XCTAssertEqual(try trial(["state": "running", "phase": "searching"]), .searching)
+    XCTAssertEqual(try trial(["state": "running", "phase": "queued"]), .queued(resumesAt: nil))
+    XCTAssertEqual(try trial(["state": "completed", "submitted_count": 1]), .submitted)
+    XCTAssertEqual(try trial(["state": "completed", "submitted_count": 0]), .noResource(missing: nil))
+    XCTAssertEqual(try trial(["state": "failed", "error": "站点登录失效"]), .searchFailed(reason: "站点登录失效"))
+    XCTAssertEqual(
+      try trial(["state": "completed", "submitted_count": 1], downloads: [try download("E05")]).text(isMovie: false),
+      "下载中 45%")
+    XCTAssertEqual(try trial(downloads: [try download("E06")]), .searching, "同一季别的集在下载不算")
+  }
+
   // MARK: - 下载
 
   func testDownloadsMatchTheirSubscription() throws {
@@ -239,6 +263,15 @@ final class SubscriptionStatusTests: XCTestCase {
     XCTAssertFalse(try task(["type": "电影", "tmdbid": 100]).belongs(to: target))
     XCTAssertFalse(try task(["type": "电视剧", "tmdbid": 101, "title": "某剧"]).belongs(to: target), "编号不同，片名相同也不算")
     XCTAssertThrowsError(try decode(SubscriptionDownloadTask.self, ["title": "手动添加的种子"]))
+
+    // 试看只看自己那一集；整季的任务没写集号，照样算。
+    let trial = try show(["start_episode": 5, "filter": EpisodeTrialTemporarySubscription.markerPrefix + "abc"])
+    let media: [String: Any] = ["type": "电视剧", "tmdbid": 100, "season": "S01"]
+    for (episode, belongs) in [("E05", true), ("E01-E08", true), ("E06", false), ("", true)] {
+      let task = try task(media.merging(["episode": episode]) { $1 })
+      XCTAssertEqual(task.belongs(to: trial), belongs, episode)
+      XCTAssertTrue(task.belongs(to: target), "普通订阅不看集号")
+    }
   }
 
   func testDownloadProgressIsWeightedBySize() throws {
@@ -265,11 +298,13 @@ final class SubscriptionStatusTests: XCTestCase {
       card(try show(["id": 4]), .noResource(missing: nil), trial: .active),
       card(try movie(), .waiting(hasVersion: false)),
     ]
-    let summary = SubscriptionSummary(cards: cards, type: .all)
+    let summary = SubscriptionListSummary(cards: cards, type: .all)
     XCTAssertEqual(summary.tiles.map(\.title), ["全部", "没有合适资源", "搜索和下载", "等待中"])
     XCTAssertEqual(summary.tiles.map(\.count), [4, 1, 1, 2])
     XCTAssertTrue(summary.hasBothTypes)
-    XCTAssertEqual(SubscriptionSummary(cards: cards, type: .movie).tiles.map(\.count), [1, 1])
+    XCTAssertEqual(summary.tiles.map(\.needsAttention), [false, true, false, false])
+    XCTAssertEqual(cards.map(\.typeText), ["电视剧", "电视剧", "试看", "电影"])
+    XCTAssertEqual(SubscriptionListSummary(cards: cards, type: .movie).tiles.map(\.count), [1, 1])
     XCTAssertEqual(cards[0].subtitle, "第 1 季 · 0/12 集")
     XCTAssertEqual(cards[3].subtitle, "2025")
   }
@@ -438,6 +473,10 @@ final class SubscriptionStatusTests: XCTestCase {
       SubscriptionStatusSheet.actions(
         for: .completed(knowsDownloads: true), isHistory: true, canViewDetails: true, canSubscribe: true),
       [.detail, .resubscribe, .deleteRecord])
+    XCTAssertEqual(
+      SubscriptionStatusSheet.actions(
+        for: .completed(knowsDownloads: true), isHistory: true, isTrial: true, canViewDetails: true, canSubscribe: true),
+      [.detail, .deleteRecord], "试看的记录只有一集，不能照它重新订阅")
   }
 
   func testEpisodeGridStates() throws {

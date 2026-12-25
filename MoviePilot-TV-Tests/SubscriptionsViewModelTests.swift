@@ -313,6 +313,27 @@ final class SubscriptionsViewModelTests: XCTestCase {
     XCTAssertEqual(viewModel.cards.map(\.id), ["1"])
   }
 
+  /// 正在试看的卡片：左下角写状态，标题下写哪一集，不写整季的进度。别的设备留下的按普通订阅显示。
+  func testTrialCardsShowStatusAndEpisode() async {
+    let marker = EpisodeTrialTemporarySubscription.markerPrefix + "abc"
+    stub.respond("/subscribe", #"""
+      {"success":true,"data":[
+        {"id":3,"name":"某剧","type":"电视剧","season":2,"media_source":"tmdb","media_id":"100","state":"S",
+         "start_episode":5,"total_episode":5,"lack_episode":1,"filter":"\#(marker)"}
+      ]}
+      """#)
+    let viewModel = makeViewModel(makeService(version: "v3.2.0"))
+    await viewModel.loadData()
+    XCTAssertEqual(viewModel.cards[0].status, .paused)
+    XCTAssertEqual(viewModel.cards[0].subtitle, "第 2 季 · 4/5 集")
+
+    viewModel.updateTrialHolds([EpisodeTrialHold(subscriptionID: 3, marker: marker, state: .active)])
+    XCTAssertEqual(viewModel.cards[0].typeText, "试看")
+    XCTAssertEqual(viewModel.cards[0].status, .searching)
+    XCTAssertEqual(viewModel.cards[0].subtitle, "第 2 季第 5 集")
+    XCTAssertEqual(viewModel.summary.tiles.map(\.title), ["全部", "搜索和下载"])
+  }
+
   // MARK: - 状态面板
 
   nonisolated private static func activity(_ ids: ClosedRange<Int>, next: String?) -> String {
@@ -478,23 +499,35 @@ final class SubscriptionsViewModelTests: XCTestCase {
 
   // MARK: - 历史
 
-  /// 编号越大越新，都是 12 月 23 日完成的。
-  nonisolated private static func record(_ id: Int, type: String = "电影") -> String {
+  /// 编号越大越新，默认都是 12 月 23 日完成的。
+  nonisolated private static func record(
+    _ id: Int, type: String = "电影", date: String = "2026-12-23 10:00:00", more: String = ""
+  ) -> String {
     #"""
     {"id":\#(id),"name":"片\#(id)","type":"\#(type)","year":"2025","media_source":"tmdb","media_id":"\#(id)",
-     "date":"2026-12-23 10:00:00","username":"me","total_episode":0,"unknown_setting":{"keep":[1,2.5,null]}}
+     "date":"\#(date)","username":"me","total_episode":0,"unknown_setting":{"keep":[1,2.5,null]}\#(more)}
     """#
   }
 
-  /// 按服务器上现有的编号分页，和后端一样每次按页码切。
-  private func serveMovieHistory(_ ids: [Int]) {
+  /// 试看第 2 季某一集的记录。
+  nonisolated private static func trial(_ id: Int, episode: Int, date: String = "2026-12-23 10:00:00") -> String {
+    record(
+      id, type: "电视剧", date: date,
+      more: #","season":2,"start_episode":\#(episode),"filter":"\#(EpisodeTrialTemporarySubscription.markerPrefix)abc""#)
+  }
+
+  /// 和后端一样，每种类型按页码切。
+  private func serveHistory(movies: [String] = [], shows: [String] = []) {
     stub.handler = { path, query in
-      guard path == "/subscribe/history/电影", let page = Int(query["page"] ?? ""), let count = Int(query["count"] ?? "")
+      let all = ["/subscribe/history/电影": movies, "/subscribe/history/电视剧": shows]
+      guard let records = all[path], let page = Int(query["page"] ?? ""), let count = Int(query["count"] ?? "")
       else { return nil }
-      let records = ids.dropFirst((page - 1) * count).prefix(count).map { Self.record($0) }
-      return #"{"success":true,"data":[\#(records.joined(separator: ","))]}"#
+      let slice = records.dropFirst((page - 1) * count).prefix(count)
+      return #"{"success":true,"data":[\#(slice.joined(separator: ","))]}"#
     }
   }
+
+  private func serveMovieHistory(_ ids: [Int]) { serveHistory(movies: ids.map { Self.record($0) }) }
 
   private func makeHistory(_ service: APIService) -> SubscriptionHistoryViewModel {
     let now = now
@@ -503,19 +536,13 @@ final class SubscriptionsViewModelTests: XCTestCase {
 
   private func ids(_ history: SubscriptionHistoryViewModel) -> [Int] { history.cards.compactMap { $0.history?.id } }
 
-  /// 往下翻一页：聚焦最后一张。
-  private func loadNextPage(_ history: SubscriptionHistoryViewModel) async throws {
-    let requests = stub.queries("/subscribe/history/电影").count
-    history.loadMore(history.cards.last?.id)
-    try await waitUntil { self.stub.queries("/subscribe/history/电影").count > requests && !history.isLoadingMore }
-  }
-
   private func waitUntil(_ condition: @MainActor () -> Bool) async throws {
     for _ in 0..<500 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
     XCTAssertTrue(condition())
   }
 
   func testHistoryShowsDownloadsUntilTheyFinish() async throws {
+    stub.respond("/subscribe/history/电影", #"{"success":true,"data":[]}"#)
     stub.respond("/subscribe/history/电视剧", #"""
       {"success":true,"data":[
         {"id":1,"name":"某剧","type":"电视剧","season":2,"media_source":"tmdb","media_id":"100","total_episode":0,
@@ -542,145 +569,164 @@ final class SubscriptionsViewModelTests: XCTestCase {
     XCTAssertEqual(history.cards.map { $0.status.text(isMovie: false) }, ["已完成", "已完成"])
   }
 
+  /// 电影和电视剧按完成时间混排；试看不混在里面，单独一栏。
+  func testHistoryMergesTypesAndKeepsTrialsApart() async throws {
+    serveHistory(
+      movies: [Self.record(9, date: "2026-12-22 10:00:00"), Self.record(3, date: "2026-12-01 10:00:00")],
+      shows: [
+        Self.trial(12, episode: 6, date: "2026-12-24 09:00:00"),
+        Self.record(8, type: "电视剧", date: "2026-12-23 10:00:00", more: #","season":1"#),
+        Self.trial(7, episode: 5, date: "2026-12-10 10:00:00"),
+      ])
+    let history = makeHistory(makeService())
+    await history.load()
+    XCTAssertEqual(ids(history), [8, 9, 3])
+    XCTAssertEqual(history.cards.map(\.typeText), ["电视剧", "电影", "电影"])
+    XCTAssertEqual(history.summary.tiles.map(\.title), ["订阅", "试看"])
+    XCTAssertEqual(history.summary.tiles.map(\.count), [3, 2])
+    XCTAssertTrue(history.summary.hasBothTypes)
+
+    let identity = history.listIdentity
+    history.select(group: .trial)
+    XCTAssertEqual(ids(history), [12, 7])
+    XCTAssertEqual(history.cards.map(\.typeText), ["试看", "试看"])
+    XCTAssertEqual(history.cards[0].subtitle, "第 2 季第 6 集 · 今天")
+    XCTAssertNotEqual(history.listIdentity, identity)
+    XCTAssertNotNil(history.card(id: "history-8"), "面板从全部记录里找")
+
+    // 试看都是剧集，选了电影就没有这一栏，回到订阅。
+    history.select(type: .movie)
+    XCTAssertEqual(history.group, .subscription)
+    XCTAssertEqual(ids(history), [9, 3])
+    XCTAssertEqual(history.summary.tiles.map(\.count), [2])
+  }
+
+  /// 只试看过的，默认那一栏是空的，但还是能切到试看。
+  func testHistoryWithOnlyTrialsStillOffersThem() async throws {
+    serveHistory(shows: [Self.trial(1, episode: 5)])
+    let history = makeHistory(makeService())
+    await history.load()
+    XCTAssertTrue(history.cards.isEmpty)
+    XCTAssertTrue(history.hasRecords)
+    XCTAssertEqual(history.summary.tiles.map(\.count), [0, 1])
+    history.select(group: .trial)
+    let record = try XCTUnwrap(history.cards.first?.history)
+    stub.respond("/subscribe/history/1", #"{"success":true}"#)
+    _ = try await history.delete(record)
+    XCTAssertEqual(history.group, .subscription, "试看删完后这一栏收起")
+    XCTAssertFalse(history.hasRecords)
+  }
+
   func testHistoryFollowsTheAccountsTypes() async {
-    let service = makeService(permissions: ["subscribe": true])
-    XCTAssertEqual(makeHistory(service).types, [.tv, .movie])
     let none = makeHistory(makeService(permissions: ["subscribe": false]))
-    XCTAssertTrue(none.types.isEmpty)
     await none.load()
     XCTAssertTrue(stub.queries("/subscribe/history/电视剧").isEmpty, "没有权限时不请求")
+    XCTAssertTrue(stub.queries("/subscribe/history/电影").isEmpty)
+    XCTAssertFalse(none.isLoading)
   }
 
-  func testHistoryPagesStayCompleteAfterDeleting() async throws {
-    let all = Array((1...70).reversed())
+  /// 数量要写在筛选栏上，所以每次都读到底；服务器不按页给时也要停得下来。
+  func testHistoryReadsEveryPage() async throws {
+    let all = Array((1...450).reversed())
     serveMovieHistory(all)
-    stub.respond("/subscribe/history/70", #"{"success":true,"data":{"status":"deleted"}}"#)
-    stub.respond("/subscribe/history/69", #"{"success":true}"#)
     let history = makeHistory(makeService())
-    history.select(.movie)
     await history.load()
-    XCTAssertEqual(ids(history), Array(all.prefix(30)))
+    XCTAssertEqual(ids(history), all)
+    XCTAssertEqual(stub.queries("/subscribe/history/电影").map { $0["page"] }, ["1", "2", "3"])
+
+    // 又完成了一部，在别处删了两部。
+    let identity = history.listIdentity
+    let changed = [451] + all.filter { ![449, 10].contains($0) }
+    serveMovieHistory(changed)
+    await history.load()
+    XCTAssertEqual(ids(history), changed)
+    XCTAssertEqual(history.listIdentity, identity, "重读不换列表，位置不变")
+
+    let repeated = (1...200).reversed().map { Self.record($0) }.joined(separator: ",")
+    stub.handler = nil
+    stub.respond("/subscribe/history/电影", #"{"success":true,"data":[\#(repeated)]}"#)
+    stub.respond("/subscribe/history/电视剧", #"{"success":true,"data":[]}"#)
+    let before = stub.queries("/subscribe/history/电影").count
+    await history.load()
+    XCTAssertEqual(ids(history).count, 200)
+    XCTAssertEqual(stub.queries("/subscribe/history/电影").count, before + 2)
+  }
+
+  func testHistoryDeletionMovesFocusAndSurvivesAnOlderRead() async throws {
+    serveMovieHistory([3, 2, 1])
+    for id in 1...3 { stub.respond("/subscribe/history/\(id)", #"{"success":true,"data":{"status":"deleted"}}"#) }
+    let history = makeHistory(makeService())
+    await history.load()
     XCTAssertEqual(history.cards[0].subtitle, "2025 · 昨天")
+    history.cardFocused("history-3")
 
-    // 删掉两条，后面的整体前移，接着翻不能漏。
-    history.cardFocused("history-70")
-    for id in [70, 69] {
-      serveMovieHistory(all.filter { $0 < id })
-      let record = try XCTUnwrap(history.card(id: "history-\(id)")?.history)
-      let result = try await history.delete(record)
-      XCTAssertTrue(result.success)
-      XCTAssertEqual(history.focusTarget, "history-\(id - 1)", "焦点落到补上来的那张")
-      history.cardFocused("history-\(id - 1)")
-      XCTAssertNil(history.focusTarget)
+    // 重读在途时删掉一条，读回来的还是删除前的，不能又冒出来。
+    let gate = SubscriptionPageGate()
+    stub.beforeRespond = { request in
+      guard request.path == "/subscribe/history/电影", gate.claimOnce() else { return nil }
+      return { gate.wait() }
     }
-    XCTAssertEqual(stub.requests("/subscribe/history/70").map(\.method), ["DELETE"])
+    defer { gate.release() }
+    let reading = Task { await history.load() }
+    try await waitUntil { gate.isHeld }
+    let first = try await history.delete(try XCTUnwrap(history.card(id: "history-3")?.history))
+    XCTAssertTrue(first.success)
+    XCTAssertEqual(stub.requests("/subscribe/history/3").map(\.method), ["DELETE"])
+    XCTAssertEqual(history.focusTarget, "history-2", "焦点落到补上来的那张")
+    gate.release()
+    await reading.value
+    XCTAssertFalse(gate.didTimeout)
+    XCTAssertEqual(ids(history), [2, 1])
 
-    // 第一页末尾补进来的旧记录接在后面，不能当成新完成的插到前面。
-    await history.load()
-    XCTAssertEqual(ids(history), Array(all[2..<32]))
-
-    try await loadNextPage(history)
-    try await loadNextPage(history)
-    XCTAssertEqual(ids(history), Array(all[2...]))
-    let requests = stub.queries("/subscribe/history/电影").count
-    history.loadMore(history.cards.last?.id)
-    try await Task.sleep(for: .milliseconds(50))
-    XCTAssertEqual(stub.queries("/subscribe/history/电影").count, requests, "到底后不再请求")
+    history.cardFocused("history-1")
+    XCTAssertNil(history.focusTarget)
+    _ = try await history.delete(try XCTUnwrap(history.card(id: "history-1")?.history))
+    XCTAssertEqual(history.focusTarget, "history-2", "删的是最后一张就往前一张")
   }
 
-  func testHistoryPicksUpNewlyFinishedWithoutLosingItsPlace() async throws {
-    serveMovieHistory(Array((1...40).reversed()))
+  /// 第一次没读到时失败提示一直在，「重试」上的焦点不丢；读到过以后再失败，旧的照常显示。
+  func testHistoryRecoversAfterFailures() async throws {
     let history = makeHistory(makeService())
-    history.select(.movie)
+    let first = await history.load()
+    XCTAssertFalse(first)
+    XCTAssertNotNil(history.loadError)
+    XCTAssertFalse(history.isLoading)
+    var sawLoading = false
+    let observation = history.objectWillChange.sink { sawLoading = sawLoading || history.isLoading }
     await history.load()
-    let identity = history.listIdentity
-    serveMovieHistory(Array((1...42).reversed()))
-    await history.load()
-    XCTAssertEqual(ids(history), Array((11...42).reversed()))
-    XCTAssertEqual(history.listIdentity, identity)
-    try await loadNextPage(history)
-    XCTAssertEqual(ids(history), Array((1...42).reversed()))
+    XCTAssertFalse(sawLoading)
+    observation.cancel()
 
-    // 新的超过一页，和已读的接不上，重新读。
-    serveMovieHistory(Array((1...100).reversed()))
-    await history.load()
-    try await waitUntil { !history.isLoading }
-    XCTAssertEqual(ids(history), Array((71...100).reversed()))
-    XCTAssertNotEqual(history.listIdentity, identity)
-  }
+    // 有一种类型读不到就算没读到，不能只显示一半。
+    stub.respond("/subscribe/history/电影", #"{"success":true,"data":[\#(Self.record(1))]}"#)
+    let half = await history.load()
+    XCTAssertFalse(half)
+    XCTAssertFalse(history.hasRecords)
 
-  /// 在别处删掉的（网页、MoviePilot 自动清理），再进来时也要消失；往下翻不能因此漏掉。
-  func testHistoryDropsRecordsRemovedElsewhere() async throws {
-    let all = Array((1...100).reversed())
-    serveMovieHistory(all)
-    let history = makeHistory(makeService())
-    history.select(.movie)
-    await history.load()
-    try await loadNextPage(history)
-    XCTAssertEqual(ids(history), Array(all[0..<60]))
-    let identity = history.listIdentity
+    stub.respond("/subscribe/history/电影", nil)
+    serveMovieHistory([2, 1])
+    let recovered = await history.load()
+    XCTAssertTrue(recovered)
+    XCTAssertNil(history.loadError)
+    XCTAssertEqual(ids(history), [2, 1])
 
-    let kept = all.filter { ![99, 90].contains($0) }
-    serveMovieHistory([101] + kept)
+    stub.handler = nil
     await history.load()
-    XCTAssertEqual(ids(history).prefix(30), ([101] + kept).prefix(30))
-    XCTAssertEqual(history.listIdentity, identity, "对得上就不重新加载")
-    while history.cards.count < 99 { try await loadNextPage(history) }
-    XCTAssertEqual(ids(history), [101] + kept)
+    XCTAssertNotNil(history.loadError)
+    XCTAssertEqual(ids(history), [2, 1])
 
     serveMovieHistory([])
     await history.load()
-    XCTAssertTrue(history.cards.isEmpty)
-    XCTAssertFalse(history.isLoading)
+    XCTAssertNil(history.loadError)
+    XCTAssertFalse(history.hasRecords)
   }
 
-  /// 第一页没读到时，再进来要能自己恢复；还读不到时失败提示一直在，「重试」上的焦点不丢。
-  func testHistoryRecoversAfterTheFirstPageFails() async throws {
-    for recovered in [[2, 1], []] {
-      stub.handler = nil
-      let history = makeHistory(makeService())
-      history.select(.movie)
-      await history.load()
-      XCTAssertTrue(history.hasError)
-      var sawLoading = false
-      let observation = history.objectWillChange.sink { sawLoading = sawLoading || history.isLoading }
-      await history.load()
-      XCTAssertTrue(history.hasError)
-      XCTAssertFalse(sawLoading)
-      XCTAssertFalse(history.isLoading)
-      observation.cancel()
-
-      serveMovieHistory(recovered)
-      await history.load()
-      try await waitUntil { !history.isLoading }
-      XCTAssertFalse(history.hasError)
-      XCTAssertEqual(ids(history), recovered)
-    }
-  }
-
-  /// 往下翻失败时，新完成的照样出现在最前面。
-  func testHistoryPicksUpNewlyFinishedAfterPagingFails() async throws {
-    serveMovieHistory(Array((1...40).reversed()))
-    let history = makeHistory(makeService())
-    history.select(.movie)
-    await history.load()
-    stub.handler = nil
-    try await loadNextPage(history)
-    XCTAssertTrue(history.hasError)
-    serveMovieHistory(Array((1...41).reversed()))
-    await history.load()
-    XCTAssertEqual(ids(history).first, 41)
-    try await loadNextPage(history)
-    XCTAssertEqual(ids(history), Array((1...41).reversed()))
-  }
-
-  /// 订阅和历史的两类轮流用同一个海报墙，换回哪一份都要能接管，否则图片不加载、只显示前几排。
+  /// 订阅和历史轮流用同一个海报墙，换回哪一份都要能接管，否则图片不加载、只显示前几排。
   func testEveryListCanTakeThePosterWallBack() async {
-    respondWithLists()
+    serveHistory(movies: [Self.record(1)], shows: [Self.trial(2, episode: 5)])
     let service = makeService()
     let viewModel = makeViewModel(service)
     let history = makeHistory(service)
-    await viewModel.loadData()
     let lifecycle = PageImageLifecycle()
     let nodes = GridDOMRetentionController(listIdentity: viewModel.listIdentity, itemIDs: ["a"], columnCount: 6)
     let images = GridImageLifecycleController(
@@ -692,13 +738,12 @@ final class SubscriptionsViewModelTests: XCTestCase {
     history.renewListIdentity()
     await history.load()
     assertTakesOver(history.listIdentity, "进历史")
-    history.select(.movie)
-    await history.load()
-    assertTakesOver(history.listIdentity, "电影")
-    history.select(.tv)
-    assertTakesOver(history.listIdentity, "换回电视剧")
+    history.select(group: .trial)
+    assertTakesOver(history.listIdentity, "试看")
+    history.select(group: .subscription)
+    assertTakesOver(history.listIdentity, "换回订阅")
     viewModel.renewListIdentity()
-    assertTakesOver(viewModel.listIdentity, "回订阅")
+    assertTakesOver(viewModel.listIdentity, "回订阅页")
     history.renewListIdentity()
     assertTakesOver(history.listIdentity, "再进历史")
   }
@@ -706,7 +751,6 @@ final class SubscriptionsViewModelTests: XCTestCase {
   func testHistoryDeletionFailureKeepsTheRecord() async throws {
     serveMovieHistory([1])
     let history = makeHistory(makeService())
-    history.select(.movie)
     await history.load()
     let record = try XCTUnwrap(history.cards.first?.history)
     stub.respond("/subscribe/history/1", #"{"success":false,"message":"无权删除该订阅历史"}"#)
@@ -722,15 +766,13 @@ final class SubscriptionsViewModelTests: XCTestCase {
       _ = try await history.delete(record)
       XCTFail("没有回执应报错")
     } catch {}
-    try await waitUntil { !history.isLoading }
-    XCTAssertTrue(history.cards.isEmpty)
+    try await waitUntil { history.cards.isEmpty }
   }
 
   /// 在别处已经删掉的记录，MoviePilot 会回 404：重新读一遍，卡片才会消失。
   func testDeletingARecordRemovedElsewhereRefreshesTheList() async throws {
     serveMovieHistory([2, 1])
     let history = makeHistory(makeService())
-    history.select(.movie)
     await history.load()
     let record = try XCTUnwrap(history.cards.first?.history)
     serveMovieHistory([1])
@@ -739,8 +781,7 @@ final class SubscriptionsViewModelTests: XCTestCase {
       _ = try await history.delete(record)
       XCTFail("没有这条记录应报错")
     } catch {}
-    try await waitUntil { !history.isLoading }
-    XCTAssertEqual(ids(history), [1])
+    try await waitUntil { self.ids(history) == [1] }
   }
 
   /// 和 Web 一样把整条记录原样交回去，TV 不认识的设置也在。
@@ -749,7 +790,6 @@ final class SubscriptionsViewModelTests: XCTestCase {
     stub.respond("/subscribe", #"{"success":true,"data":{"id":12}}"#)
     let service = makeService()
     let history = makeHistory(service)
-    history.select(.movie)
     await history.load()
     var notices = 0
     let observer = NotificationCenter.default.publisher(for: .subscriptionSaveDidComplete, object: service).sink { _ in notices += 1 }
@@ -764,13 +804,12 @@ final class SubscriptionsViewModelTests: XCTestCase {
     XCTAssertEqual(ids(history), [7], "记录还在")
   }
 
-  /// 正在重新订阅时不能吞掉同条记录的删除；无法定位列表的未知类型记录也不能静默报删除成功。
-  func testHistoryResubscribeDoesNotBlockDeletionAndUnknownTypeFailsClosed() async throws {
+  /// 正在重新订阅时不能吞掉同条记录的删除。
+  func testHistoryResubscribeDoesNotBlockDeletion() async throws {
     serveMovieHistory([7])
     stub.respond("/subscribe", #"{"success":true,"data":{"id":12}}"#)
     stub.respond("/subscribe/history/7", #"{"success":true,"data":{"status":"deleted"}}"#)
     let history = makeHistory(makeService())
-    history.select(.movie)
     await history.load()
     let record = try XCTUnwrap(history.cards.first?.history)
 
@@ -793,48 +832,30 @@ final class SubscriptionsViewModelTests: XCTestCase {
     let resubscribed = try await resubscribeTask.value
     XCTAssertTrue(resubscribed)
     XCTAssertFalse(gate.didTimeout, "删除应在重新订阅仍在途时完成")
-
-    let unknown = try JSONDecoder().decode(SubscriptionHistoryRecord.self, from: Data(Self.record(99, type: "音乐").utf8))
-    let rejected = try await history.delete(unknown)
-    XCTAssertFalse(rejected.success)
-    XCTAssertTrue(stub.requests("/subscribe/history/99").isEmpty)
   }
 
-  /// 切回历史重读第一页在途时，若并发刷新已完成或会话已失效，迟到的旧响应不能覆写新列表。
-  func testHistoryFirstPageIgnoresStaleResponseAfterRefreshAndSessionInvalidation() async throws {
+  /// 后来又读了一遍，或者会话已经失效，迟到的旧响应不能覆盖。
+  func testHistoryIgnoresLateResponses() async throws {
     serveMovieHistory([2, 1])
-    let history = makeHistory(makeService())
-    history.select(.movie)
+    let service = makeService()
+    let history = makeHistory(service)
     await history.load()
-    XCTAssertEqual(ids(history), [2, 1])
 
-    let refreshGate = SubscriptionPageGate()
+    let gate = SubscriptionPageGate()
     stub.beforeRespond = { request in
-      guard request.path == "/subscribe/history/电影", refreshGate.claimOnce() else { return nil }
-      return { refreshGate.wait() }
+      guard request.path == "/subscribe/history/电影", gate.claimOnce() else { return nil }
+      return { gate.wait() }
     }
-    defer { refreshGate.release() }
-
-    let staleLoad = Task { await history.load() }
-    try await waitUntil { refreshGate.isHeld }
-
+    defer { gate.release() }
+    let stale = Task { await history.load() }
+    try await waitUntil { gate.isHeld }
     serveMovieHistory([3, 2, 1])
-    history.retry()
-    try await waitUntil { !history.isLoading && self.ids(history) == [3, 2, 1] }
-
-    refreshGate.release()
-    await staleLoad.value
-    XCTAssertFalse(refreshGate.didTimeout, "并发刷新应在旧请求释放前完成")
-    XCTAssertEqual(ids(history), [3, 2, 1], "旧第一页不能覆盖已完成的重新刷新")
-
-    // 会话失效后迟到的第一页也不能写回。
-    stub.beforeRespond = nil
-    serveMovieHistory([2, 1])
-    let invalidatedService = makeService()
-    let invalidatedHistory = makeHistory(invalidatedService)
-    invalidatedHistory.select(.movie)
-    await invalidatedHistory.load()
-    XCTAssertEqual(ids(invalidatedHistory), [2, 1])
+    await history.load()
+    XCTAssertEqual(ids(history), [3, 2, 1])
+    gate.release()
+    await stale.value
+    XCTAssertFalse(gate.didTimeout, "后一次应在旧请求释放前完成")
+    XCTAssertEqual(ids(history), [3, 2, 1])
 
     let sessionGate = SubscriptionPageGate()
     serveMovieHistory([4, 3, 2, 1])
@@ -843,14 +864,14 @@ final class SubscriptionsViewModelTests: XCTestCase {
       return { sessionGate.wait() }
     }
     defer { sessionGate.release() }
-
-    let staleSessionLoad = Task { await invalidatedHistory.load() }
+    let staleSession = Task { await history.load() }
     try await waitUntil { sessionGate.isHeld }
-    invalidatedService.invalidate()
+    service.invalidate()
     sessionGate.release()
-    await staleSessionLoad.value
+    await staleSession.value
     XCTAssertFalse(sessionGate.didTimeout)
-    XCTAssertEqual(ids(invalidatedHistory), [2, 1], "会话失效后旧响应不能写入")
+    XCTAssertEqual(ids(history), [3, 2, 1], "会话失效后旧响应不能写入")
+    XCTAssertNil(history.loadError)
   }
 
   func testHistoryPanelReadsActivityByHistoryID() async throws {
@@ -863,74 +884,6 @@ final class SubscriptionsViewModelTests: XCTestCase {
     await panel.loadMore(subscribe)
     XCTAssertEqual(stub.queries("/subscribe/1/activity").map { $0["history"] }, ["true", "true"])
     XCTAssertTrue(stub.queries("/subscribe/files/1").isEmpty)
-  }
-
-  /// 翻页出错后，若外部把历史删成不足一页或全部删空，对账应清除错误态并停止多余翻页；
-  /// 本地把残余条目删空时，若此前翻页出错未确认到底，应重新刷新。
-  func testHistoryReconcileToShortOrEmptyPageClearsPagingErrorAndStopsLoadingMore() async throws {
-    serveMovieHistory(Array((1...40).reversed()))
-    let history = makeHistory(makeService())
-    history.select(.movie)
-    await history.load()
-
-    stub.handler = nil
-    try await loadNextPage(history)
-    XCTAssertTrue(history.hasError)
-
-    // 外部删成 20 条（不足一页）：清掉旧翻页错误且已到底，聚焦末尾不再多发 page=1。
-    serveMovieHistory(Array((1...20).reversed()))
-    await history.load()
-    XCTAssertEqual(ids(history), Array((1...20).reversed()))
-    XCTAssertFalse(history.hasError)
-    let requestsAfterShort = stub.queries("/subscribe/history/电影").count
-    history.loadMore(history.cards.last?.id)
-    try await Task.sleep(for: .milliseconds(50))
-    XCTAssertEqual(stub.queries("/subscribe/history/电影").count, requestsAfterShort, "不足一页对账后不应再请求")
-
-    // 翻页失败后外部删空：不能把合法空态显示成加载失败。
-    serveMovieHistory(Array((1...40).reversed()))
-    history.retry()
-    try await waitUntil { !history.isLoading && self.ids(history).count == 30 }
-    stub.handler = nil
-    try await loadNextPage(history)
-    XCTAssertTrue(history.hasError)
-    serveMovieHistory([])
-    await history.load()
-    XCTAssertTrue(history.cards.isEmpty)
-    XCTAssertFalse(history.hasError)
-
-    // 翻页连续失败到终态后在本地删光当前页，应重新刷新确认服务端状态。
-    let single = makeHistory(makeService())
-    single.select(.movie)
-    serveMovieHistory(Array((1...31).reversed()))
-    await single.load()
-    stub.handler = nil
-    for _ in 0..<3 { try await loadNextPage(single) }
-    XCTAssertTrue(single.hasError)
-    serveMovieHistory([1])
-    for id in ids(single) {
-      stub.respond("/subscribe/history/\(id)", #"{"success":true}"#)
-      let record = try XCTUnwrap(single.card(id: "history-\(id)")?.history)
-      _ = try await single.delete(record)
-    }
-    try await waitUntil { !single.isLoading && !single.hasError && self.ids(single) == [1] }
-  }
-
-  /// 异常服务端反复返回同一批已知记录时，历史翻页应在上限处停止，不陷入死循环。
-  func testHistoryPagingStopsWhenServerRepeatsKnownPages() async throws {
-    let repeated = Array((1...30).reversed()).map { Self.record($0) }.joined(separator: ",")
-    stub.respond("/subscribe/history/电影", #"{"success":true,"data":[\#(repeated)]}"#)
-    let history = makeHistory(makeService())
-    history.select(.movie)
-    await history.load()
-    XCTAssertEqual(ids(history).count, 30)
-
-    try await loadNextPage(history)
-    let totalRequests = stub.queries("/subscribe/history/电影").count
-    XCTAssertEqual(totalRequests, 21, "首次 1 次加最多连续跳过 20 页重复后应停止")
-    history.loadMore(history.cards.last?.id)
-    try await Task.sleep(for: .milliseconds(50))
-    XCTAssertEqual(stub.queries("/subscribe/history/电影").count, totalRequests, "达到上限判到底后不再请求")
   }
 }
 

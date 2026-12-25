@@ -12,6 +12,8 @@ struct SubscriptionHistoryCard: View, Equatable {
   let sourceDetailTitle: String?
   /// 前一张被删掉后，焦点要落到这张上。
   let takesFocus: Bool
+  /// 正在问要不要删这一条。
+  let isConfirmingDeletion: Bool
   let onOpen: () -> Void
   let onViewDetail: () -> Void
   let onViewSourceDetail: () -> Void
@@ -31,12 +33,14 @@ struct SubscriptionHistoryCard: View, Equatable {
       && lhs.canSubscribe == rhs.canSubscribe
       && lhs.sourceDetailTitle == rhs.sourceDetailTitle
       && lhs.takesFocus == rhs.takesFocus
+      && lhs.isConfirmingDeletion == rhs.isConfirmingDeletion
   }
 
   var body: some View {
     MediaCard(
       title: card.subscribe.name,
       posterUrl: card.subscribe.imageURLs(using: apiService).poster,
+      typeText: card.typeText,
       bottomLeftText: card.status.text(isMovie: card.isMovie),
       bottomLeftIcon: card.status.symbol,
       subTitleBelow: card.subtitle,
@@ -44,14 +48,18 @@ struct SubscriptionHistoryCard: View, Equatable {
       onFocus: onFocus
     )
     .focused($isFocused)
+    .returnsFocus(afterAlert: isConfirmingDeletion)
     .compositingGroup()
     .contextMenu {
       SubscriptionDetailActions(
         canViewDetails: canViewDetails, sourceDetailTitle: sourceDetailTitle,
         onViewDetail: onViewDetail, onViewSourceDetail: onViewSourceDetail)
       if canSubscribe {
-        Button(action: onResubscribe) {
-          Label("重新订阅", systemImage: AppSymbol.subscribe)
+        // 试看的记录只有一集，照它重新订阅只会订到这一集。
+        if !card.isTrial {
+          Button(action: onResubscribe) {
+            Label("重新订阅", systemImage: AppSymbol.subscribe)
+          }
         }
         Divider()
         Button(role: .destructive, action: onDelete) {
@@ -78,7 +86,7 @@ extension View {
       Button("取消", role: .cancel) {}
       Button(SubscriptionHistoryDeletion.title, role: .destructive) { onConfirm(card) }
     } message: { card in
-      Text(SubscriptionHistoryDeletion.message(for: card.subscribe))
+      Text(SubscriptionHistoryDeletion.message(for: card))
     }
   }
 }

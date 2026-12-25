@@ -2,7 +2,7 @@ import Combine
 import SwiftUI
 
 /// 「订阅」Tab：顶部切换订阅、日历和历史。订阅是一行摘要加六列海报墙，每张卡的左下角写这部现在怎么样；
-/// 日历按播出日期排；历史是已完成的订阅，左下角写还在下载还是已完成。
+/// 日历按播出日期排；历史是已完成的订阅，左下角写还在下载还是已完成，试看单独一栏。
 /// 三处的卡片都一样：按下打开订阅状态面板，长按给详情和其他操作。
 @MainActor
 struct SubscriptionsView: View {
@@ -71,15 +71,15 @@ struct SubscriptionsView: View {
             }
           }
         }
-        // 每次进来读一遍最新的：切到历史、换类型、从别的 Tab 或后台回来。
+        // 每次进来读一遍最新的：切到历史、从别的 Tab 或后台回来。
         // 在订阅里找不到了才会来历史找，没人停在这里等它完成，所以不轮询。
-        .task(id: visibleHistoryType) {
-          guard visibleHistoryType != nil else { return }
-          await history.load()
-        }
-        .onChange(of: visibleHistoryType, initial: true) { old, new in
-          if let old { history.setActive(false, for: old) }
-          if let new { history.setActive(true, for: new) }
+        .task(id: showsHistory) {
+          guard showsHistory else { return }
+          // 没读到就隔一会儿再读，几次都不行就等「重试」或下次进来。
+          for delay in [0, 10, 30, 60] {
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, await !history.load() else { return }
+          }
         }
         .onReceive(viewModel.$downloads, perform: history.updateDownloads)
         .onReceive(
@@ -136,11 +136,10 @@ struct SubscriptionsView: View {
     isSelected ? mode != .calendar || statusCard != nil : nil
   }
 
-  /// 正在看的那一类历史；没在看历史时为空。
-  private var visibleHistoryType: SubscriptionHistoryType? {
-    isSelected && scenePhase == .active && mode == .history ? history.type : nil
-  }
+  private var showsHistory: Bool { isSelected && scenePhase == .active && mode == .history }
 
+  /// 海报墙只接受更新的列表。订阅和历史轮流用同一个海报墙，换回来的那份要先换新代际，
+  /// 否则图片不加载，也只显示前几排。
   private func select(mode newMode: SubscriptionsPageMode) {
     if newMode == .history, mode != .history { history.renewListIdentity() }
     if newMode != .history, mode == .history { viewModel.renewListIdentity() }
@@ -156,14 +155,15 @@ struct SubscriptionsView: View {
       listIdentity: isHistory ? history.listIdentity : viewModel.listIdentity,
       items: items,
       isLoading: isHistory ? history.isLoading : viewModel.showsLoadingPlaceholder,
-      isLoadingMore: isHistory && history.isLoadingMore,
-      hasError: isHistory ? history.hasError : viewModel.subscriptionsLoadFailed,
-      failureReason: isHistory ? history.failureReason : viewModel.subscriptionsLoadError,
+      isLoadingMore: false,
+      // 有记录时由筛选栏下面的提示和重试处理。
+      hasError: isHistory ? history.loadError != nil && !history.hasRecords : viewModel.subscriptionsLoadFailed,
+      failureReason: isHistory ? history.loadError : viewModel.subscriptionsLoadError,
       emptyText: isHistory
-        ? "还没有完成的\(history.type.rawValue)订阅。完成后会移到这里，没下载完的也能看到进度。"
+        ? "还没有完成的订阅。完成后会移到这里，没下载完的也能看到进度。"
         : "还没有订阅。在影片详情页订阅后，可以在这里看到它现在怎么样。",
-      onRetry: isHistory ? history.retry : retry,
-      onLoadMore: { if isHistory { history.loadMore($0) } },
+      onRetry: isHistory ? retryHistory : retry,
+      onLoadMore: { _ in },
       showsItems: mode != .calendar,
       header: { header },
       card: { item, index, onFocus in
@@ -189,6 +189,7 @@ struct SubscriptionsView: View {
       canSubscribe: apiService.accessPolicy.canSubscribe,
       sourceDetailTitle: sourceDetailTitle(for: item.subscribe),
       takesFocus: history.focusTarget == item.id,
+      isConfirmingDeletion: deletingCard?.id == item.id,
       onOpen: { statusCard = item },
       onViewDetail: { navigateToDetail(for: item.subscribe) },
       onViewSourceDetail: { navigateToSourceDetail(for: item.subscribe) },
@@ -248,18 +249,17 @@ struct SubscriptionsView: View {
           SubscriptionSummaryBar(
             summary: viewModel.summary, selection: viewModel.group, type: viewModel.typeFilter,
             onSelect: viewModel.select(group:), onSelectType: viewModel.select(type:))
-          staleNotice
+          staleNotice(viewModel.subscriptionsLoadError, onRetry: retry)
         }
       case .calendar:
-        staleNotice
+        if hasSubscriptions { staleNotice(viewModel.subscriptionsLoadError, onRetry: retry) }
         calendar
       case .history:
-        if history.types.count > 1 {
-          ShelfPicker(
-            items: history.types,
-            selection: Binding(get: { history.type }, set: { if let type = $0 { history.select(type) } }),
-            title: \.rawValue
-          )
+        if history.hasRecords {
+          SubscriptionSummaryBar(
+            summary: history.summary, selection: history.group, type: history.typeFilter,
+            onSelect: history.select(group:), onSelectType: history.select(type:))
+          staleNotice(history.loadError, onRetry: retryHistory)
         }
       }
     }
@@ -287,13 +287,13 @@ struct SubscriptionsView: View {
 
   /// 刷新失败：保留旧列表并提示。一条都没读到时由海报墙的失败提示和重试处理。
   @ViewBuilder
-  private var staleNotice: some View {
-    if hasSubscriptions, let error = viewModel.subscriptionsLoadError {
+  private func staleNotice(_ error: String?, onRetry: @escaping () -> Void) -> some View {
+    if let error {
       HStack {
         Text("当前显示的是旧数据。\(error)")
           .font(.body)
           .foregroundColor(.secondary)
-        Button("重试", action: retry)
+        Button("重试", action: onRetry)
       }
       .focusSection()
     }
@@ -345,6 +345,10 @@ struct SubscriptionsView: View {
 
   private func retry() {
     Task { await viewModel.refreshSubscriptions(forceRefresh: true) }
+  }
+
+  private func retryHistory() {
+    Task { await history.load() }
   }
 
   private func sourceDetailTitle(for subscribe: Subscribe) -> String? {
@@ -537,7 +541,7 @@ private struct SubscriptionGridCard: View, Equatable {
 
   private var apiService: APIService { viewModel.apiService }
   private var item: Subscribe { card.subscribe }
-  private var isEpisodeTrial: Bool { card.trial != nil }
+  private var isEpisodeTrial: Bool { card.isTrial }
   private var isCancellingTrial: Bool { card.trial == .cancelling }
 
   @ViewBuilder
@@ -546,13 +550,14 @@ private struct SubscriptionGridCard: View, Equatable {
       MediaCard(
         title: item.name,
         posterUrl: item.imageURLs(using: apiService).poster,
+        typeText: card.typeText,
         bottomLeftText: airing.episodeText,
         bottomLeftCompactText: airing.compactEpisodeText,
         bottomLeftSecondaryText: airing.statusText,
         bottomLeftIcon: airing.state == .obtained ? AppSymbol.subscriptionObtained : nil,
         emphasizesStatus: airing.state == .missing,
         loadsImage: loadsImage,
-        subTitleBelow: card.isMovie ? "电影" : airing.episodeTitle,
+        subTitleBelow: card.isMovie ? card.subtitle : airing.episodeTitle,
         action: { onOpen(card) },
         onFocus: onFocus
       )
@@ -560,11 +565,10 @@ private struct SubscriptionGridCard: View, Equatable {
       MediaCard(
         title: item.name,
         posterUrl: item.imageURLs(using: apiService).poster,
-        typeText: isEpisodeTrial ? "试看" : nil,
-        bottomLeftText: isCancellingTrial
-          ? "取消试看中"
-          : isEpisodeTrial ? item.episodeTrialTargetText : card.status.text(isMovie: card.isMovie),
-        bottomLeftIcon: isEpisodeTrial ? nil : card.status.symbol,
+        typeText: card.typeText,
+        bottomLeftText: isCancellingTrial ? "取消试看中" : card.status.text(isMovie: card.isMovie),
+        bottomLeftIcon: isCancellingTrial ? nil : card.status.symbol,
+        // 试看没找到资源会自己结束，不用留意。
         emphasizesStatus: !isEpisodeTrial && card.status.needsAttention,
         subTitleBelow: card.subtitle,
         action: {
@@ -581,6 +585,7 @@ private struct SubscriptionGridCard: View, Equatable {
 
   var body: some View {
     poster
+    .returnsFocus(afterAlert: unsubscribeTarget != nil || showsEpisodeTrialNotice)
     .compositingGroup()
     .contextMenu {
       if isEpisodeTrial {

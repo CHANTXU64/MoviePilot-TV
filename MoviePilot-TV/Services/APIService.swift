@@ -3870,20 +3870,27 @@ class APIService: ObservableObject {
     return id
   }
 
-  /// 已完成的订阅，按完成时间从新到旧。普通账号只会拿到自己的。
+  /// 某一类型已完成的全部订阅。普通账号只会拿到自己的。
   /// - 对应前端: `MoviePilot-Frontend/src/components/dialog/SubscribeHistoryDialog.vue`
   /// - 应用场景: 订阅页的「历史」。
-  /// - 备注: 接口只按完成时间排序，同一秒完成的几条在页与页之间可能换位置。
-  func fetchSubscriptionHistory(
-    type: SubscriptionHistoryType, page: Int, count: Int
-  ) async throws -> SubscriptionHistoryPage {
+  /// - 备注: 接口只按完成时间排序，同一秒完成的几条在页与页之间可能换位置，重复的只留一条。
+  func fetchSubscriptionHistory(type: SubscriptionHistoryType) async throws -> [SubscriptionHistoryRecord] {
     guard let path = encodeMediaIDPathSegment(type.rawValue) else { throw APIError.invalidURL }
-    let endpoint = try buildEndpoint(
-      path: "/subscribe/history/\(path)", params: ["page": String(page), "count": String(count)])
-    let data = try await bearerRequest(endpoint: endpoint)
-    let entries = try await decodeOrUnwrap([LossyDecodable<SubscriptionHistoryRecord>].self, from: data)
-    return SubscriptionHistoryPage(
-      records: try LossyDecodable.validValues(entries), receivedCount: entries.count)
+    let pageSize = 200
+    var records: [SubscriptionHistoryRecord] = []
+    var ids = Set<Int>()
+    var page = 1
+    while true {
+      let endpoint = try buildEndpoint(
+        path: "/subscribe/history/\(path)", params: ["page": String(page), "count": String(pageSize)])
+      let data = try await bearerRequest(endpoint: endpoint)
+      let entries = try await decodeOrUnwrap([LossyDecodable<SubscriptionHistoryRecord>].self, from: data)
+      let fresh = try LossyDecodable.validValues(entries).filter { ids.insert($0.id).inserted }
+      records += fresh
+      // 不满一页就是到底了；整页都读过说明服务器没按页给，再读也是这些。
+      if entries.count < pageSize || fresh.isEmpty { return records }
+      page += 1
+    }
   }
 
   /// 按历史记录里的设置再订阅一次，和 Web 一样把整条记录原样交回去，由后端去掉系统字段。

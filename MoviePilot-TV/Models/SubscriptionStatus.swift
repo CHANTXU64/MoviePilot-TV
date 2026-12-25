@@ -77,6 +77,8 @@ nonisolated struct SubscriptionDownloadTask: Decodable, Equatable, Sendable {
   let identity: MediaIdentity?
   /// 任务里的季；认不出时为空。
   let seasons: Set<Int>
+  /// 任务里的集；整季或认不出时为空。
+  let episodes: [ClosedRange<Int>]
   let progress: Double?
   let size: Double?
   let isPaused: Bool
@@ -85,7 +87,7 @@ nonisolated struct SubscriptionDownloadTask: Decodable, Equatable, Sendable {
   private enum CodingKeys: String, CodingKey {
     case media, progress, size, state, selected_size, left_time
   }
-  private enum MediaKeys: String, CodingKey { case type, title, season, media_source, media_id, tmdbid }
+  private enum MediaKeys: String, CodingKey { case type, title, season, episode, media_source, media_id, tmdbid }
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -98,6 +100,8 @@ nonisolated struct SubscriptionDownloadTask: Decodable, Equatable, Sendable {
       mediaId: try? media.decodeIfPresent(String.self, forKey: .media_id),
       tmdbId: try? media.decodeIfPresent(Int.self, forKey: .tmdbid))
     seasons = Self.seasons(in: try? media.decodeIfPresent(JSONValue.self, forKey: .season))
+    episodes = (try? media.decodeIfPresent(String.self, forKey: .episode))
+      .flatMap { EpisodeNumberText.ranges(in: $0, prefix: "E", single: false) } ?? []
     progress = try? container.decodeIfPresent(Double.self, forKey: .progress)
     size = (try? container.decodeIfPresent(Double.self, forKey: .selected_size))
       ?? (try? container.decodeIfPresent(Double.self, forKey: .size))
@@ -134,6 +138,7 @@ nonisolated struct SubscriptionDownloadTask: Decodable, Equatable, Sendable {
   }
 
   /// 不看是谁下的：媒体库是共用的，家里别人手动补下的集同样算这条订阅在下载。
+  /// 试看只要一集，同一季别的集在下载不算它的。
   func belongs(to subscribe: Subscribe) -> Bool {
     if let mediaType, mediaType != subscribe.type { return false }
     if let identity, let target = subscribe.identity, identity.source == target.source {
@@ -141,8 +146,10 @@ nonisolated struct SubscriptionDownloadTask: Decodable, Equatable, Sendable {
     } else {
       guard let title, title == subscribe.name else { return false }
     }
-    guard subscribe.type == "电视剧", let season = subscribe.season, !seasons.isEmpty else { return true }
-    return seasons.contains(season)
+    guard subscribe.type == "电视剧" else { return true }
+    if let season = subscribe.season, !seasons.isEmpty, !seasons.contains(season) { return false }
+    guard subscribe.hasEpisodeTrialMarker, let episode = subscribe.start_episode, !episodes.isEmpty else { return true }
+    return episodes.contains { $0.contains(episode) }
   }
 }
 
@@ -273,6 +280,27 @@ nonisolated enum SubscriptionStatus: Equatable, Sendable {
       ?? .completed(knowsDownloads: true)
   }
 
+  /// 本机正在试看的订阅由 TV 一直暂停着，只搜索一次，搜完就结束：不能写成「已暂停」，也不看更新日期。
+  static func resolve(trial subscribe: Subscribe, downloads: [SubscriptionDownloadTask]?, now: Date) -> SubscriptionStatus {
+    if let progress = SubscriptionDownloadProgress(downloads?.filter { $0.belongs(to: subscribe) } ?? []) {
+      return .downloading(progress)
+    }
+    let search = subscribe.execution_status?.outcome
+    if let running = running(search, now: now) { return running }
+    switch search {
+    case .failed(let reason): return .searchFailed(reason: reason)
+    case .finished(let submitted?): return submitted > 0 ? .submitted : .noResource(missing: nil)
+    // 刚建好，马上就会开始搜索；旧版没有添加数，也不下结论。
+    default: return .searching
+    }
+  }
+
+  private static func running(_ search: SubscribeExecutionStatus.Outcome?, now: Date) -> SubscriptionStatus? {
+    guard case .running(let resumesAt, let isQueued)? = search else { return nil }
+    let waitsForSite = resumesAt.map { $0.timeIntervalSince(now) > 120 } ?? false
+    return isQueued || waitsForSite ? .queued(resumesAt: waitsForSite ? resumesAt : nil) : .searching
+  }
+
   /// 从上到下，先符合的先用。`downloads` 为空表示读不到下载列表。
   /// `movieDateIsDigitalRelease` 仅在后端 `>= v3.3.6` 时为 true；更低版本的电影日历是院线首映日，不据此判没有合适资源。
   static func resolve(
@@ -286,10 +314,7 @@ nonisolated enum SubscriptionStatus: Equatable, Sendable {
     if subscribe.state == "P" { return .pending }
 
     let search = subscribe.execution_status?.outcome
-    if case .running(let resumesAt, let isQueued)? = search {
-      let waitsForSite = resumesAt.map { $0.timeIntervalSince(now) > 120 } ?? false
-      return isQueued || waitsForSite ? .queued(resumesAt: waitsForSite ? resumesAt : nil) : .searching
-    }
+    if let running = running(search, now: now) { return running }
 
     let isMovie = subscribe.type != "电视剧"
     let progress = SubscriptionEpisodeProgress(subscribe)
@@ -442,11 +467,22 @@ nonisolated struct SubscriptionCardItem: Identifiable, Equatable, Sendable {
 
   var isMovie: Bool { subscribe.type != "电视剧" }
 
-  /// 标题下的一行：剧集写季和进度，电影写年份；历史里的再写哪天完成的。
+  /// 历史里的只看标记，不管是哪台设备试看的；还在订阅里的只有本机的算，别的设备留下的按普通订阅显示。
+  var isTrial: Bool { history == nil ? trial != nil : subscribe.hasEpisodeTrialMarker }
+
+  /// 海报左上角：试看写字，其余用图标标电影还是电视剧。
+  var typeText: String { isTrial ? "试看" : subscribe.type }
+
+  /// 「第 1 季」；试看写到哪一集：「第 2 季第 5 集」。
+  var seasonText: String? {
+    (isTrial ? subscribe.episodeTrialTargetText : nil) ?? subscribe.season.map { "第 \($0) 季" }
+  }
+
+  /// 标题下的一行：剧集写季和进度，试看只写哪一集，电影写年份；历史里的再写哪天完成的。
   var subtitle: String? {
     let parts = (isMovie
       ? [trimmedNonEmpty([subscribe.year]), completedText]
-      : [subscribe.season.map { "第 \($0) 季" }, SubscriptionEpisodeProgress(subscribe).text, completedText])
+      : [seasonText, isTrial ? nil : SubscriptionEpisodeProgress(subscribe).text, completedText])
       .compactMap { $0 }
     return parts.isEmpty ? nil : parts.joined(separator: " · ")
   }
@@ -458,35 +494,74 @@ nonisolated extension SubscriptionCardItem {
       subscribe: record.subscribe, status: .resolve(history: record.subscribe, downloads: downloads), trial: nil,
       history: record, completedText: record.completedDay.map { SubscriptionCalendarClock.agoText($0, today: today) })
   }
+
+  var historyGroup: SubscriptionHistoryGroup { isTrial ? .trial : .subscription }
 }
 
-/// 页面顶部的一行摘要。
-nonisolated struct SubscriptionSummary: Equatable, Sendable {
-  struct Tile: Identifiable, Equatable, Sendable {
-    /// 空表示「全部」。
-    let group: SubscriptionStatus.Group?
-    let count: Int
+/// 历史的两栏。试看下完就算完成，每试看一集都会留下一条，混在一起会把真正的订阅淹没。
+nonisolated enum SubscriptionHistoryGroup: CaseIterable, Hashable, Sendable {
+  case subscription, trial
 
-    var id: SubscriptionStatus.Group? { group }
-    var title: String { group?.title ?? "全部" }
+  var title: String {
+    switch self {
+    case .subscription: "订阅"
+    case .trial: "试看"
+    }
+  }
+}
+
+/// 页面顶部的一行摘要，也是筛选：每一格写一类有几部。
+nonisolated struct SubscriptionSummary<Group: Hashable & Sendable>: Equatable, Sendable {
+  struct Tile: Identifiable, Equatable, Sendable {
+    let group: Group
+    let title: String
+    let count: Int
+    var needsAttention = false
+
+    var id: Group { group }
   }
 
-  /// 「全部」加上数量不为 0 的格子。
+  /// 第一格一直在，其余的有内容才有。
   let tiles: [Tile]
   /// 两种类型都有才需要类型菜单。
   let hasBothTypes: Bool
 
-  static let empty = SubscriptionSummary(cards: [], type: .all)
+  fileprivate init(cards: [SubscriptionCardItem], tiles: [Tile]) {
+    let movieCount = cards.count(where: \.isMovie)
+    hasBothTypes = movieCount > 0 && movieCount < cards.count
+    self.tiles = tiles.prefix(1) + tiles.dropFirst().filter { $0.count > 0 }
+  }
+}
+
+/// 空表示「全部」。
+typealias SubscriptionListSummary = SubscriptionSummary<SubscriptionStatus.Group?>
+typealias SubscriptionHistorySummary = SubscriptionSummary<SubscriptionHistoryGroup>
+
+nonisolated extension SubscriptionListSummary {
+  static var empty: Self { Self(cards: [], type: .all) }
 
   init(cards all: [SubscriptionCardItem], type: SubscriptionTypeFilter) {
-    let movieCount = all.count(where: \.isMovie)
-    let tvCount = all.count - movieCount
-    hasBothTypes = movieCount > 0 && tvCount > 0
     let cards = all.filter { type.matches($0.subscribe) }
-    tiles = [Tile(group: nil, count: cards.count)]
-      + SubscriptionStatus.Group.allCases.compactMap { group in
-        let count = cards.count { $0.group == group }
-        return count > 0 ? Tile(group: group, count: count) : nil
-      }
+    self.init(
+      cards: all,
+      tiles: [Tile(group: nil, title: "全部", count: cards.count)]
+        + SubscriptionStatus.Group.allCases.map { group in
+          Tile(
+            group: group, title: group.title, count: cards.count { $0.group == group },
+            needsAttention: group == .noResource)
+        })
+  }
+}
+
+nonisolated extension SubscriptionHistorySummary {
+  static var empty: Self { Self(history: [], type: .all) }
+
+  init(history all: [SubscriptionCardItem], type: SubscriptionTypeFilter) {
+    let cards = all.filter { type.matches($0.subscribe) }
+    self.init(
+      cards: all,
+      tiles: SubscriptionHistoryGroup.allCases.map { group in
+        Tile(group: group, title: group.title, count: cards.count { $0.historyGroup == group })
+      })
   }
 }

@@ -49,16 +49,18 @@ struct SubscriptionStatusSheet: View {
         apiService: apiService, subscriber: subscriber, isHistory: card.history != nil))
     let policy = apiService.accessPolicy
     _actions = State(initialValue: Self.actions(
-      for: card.status, isHistory: card.history != nil,
+      for: card.status, isHistory: card.history != nil, isTrial: card.isTrial,
       canViewDetails: policy.canViewDetails, canSubscribe: policy.canSubscribe))
   }
 
   /// 有问题时先给「搜索订阅」，没问题时先给「详情」。
+  /// 历史里的试看不给「重新订阅」：记录里只有一集，照它订阅只会订到这一集。
   static func actions(
-    for status: SubscriptionStatus, isHistory: Bool = false, canViewDetails: Bool, canSubscribe: Bool
+    for status: SubscriptionStatus, isHistory: Bool = false, isTrial: Bool = false,
+    canViewDetails: Bool, canSubscribe: Bool
   ) -> [Action] {
     let order: [Action] = if isHistory {
-      [.detail, .resubscribe, .deleteRecord]
+      isTrial ? [.detail, .deleteRecord] : [.detail, .resubscribe, .deleteRecord]
     } else if status.needsAttention {
       [.search, .detail, .edit, .toggle]
     } else {
@@ -161,13 +163,13 @@ struct SubscriptionStatusSheet: View {
     }
   }
 
-  /// 「第 1 季 · 2024 · 共 12 集」或「电影 · 2025」。
+  /// 「第 1 季 · 2024 · 共 12 集」「电影 · 2025」或「试看 · 第 2 季第 5 集 · 2024」。
   private var mediaText: String {
     let year = trimmedNonEmpty([subscribe.year])
     let parts = shown.isMovie
       ? ["电影", year]
       : [
-        subscribe.season.map { "第 \($0) 季" }, year,
+        shown.isTrial ? "试看" : nil, shown.seasonText, year,
         SubscriptionEpisodeProgress(subscribe).total.map { "共 \($0) 集" },
       ]
     return parts.compactMap { $0 }.joined(separator: " · ")

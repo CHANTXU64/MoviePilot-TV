@@ -19,7 +19,7 @@ class SubscriptionsViewModel: ObservableObject {
 
   /// 网格显示的卡片：电影和电视剧混排，新订阅的在前，只含当前筛选的。
   @Published private(set) var cards: [SubscriptionCardItem] = []
-  @Published private(set) var summary = SubscriptionSummary.empty
+  @Published private(set) var summary = SubscriptionListSummary.empty
   /// 上次停在哪个分段，每个账号各记各的。版本太旧没有「日历」时页面显示「订阅」，这里不改。
   @Published private(set) var pageMode: SubscriptionsPageMode
   /// 只看摘要里的哪一格；空表示全部。
@@ -202,7 +202,7 @@ class SubscriptionsViewModel: ObservableObject {
     publishCards()
   }
 
-  /// 从历史切回来时调用，原因见 `Paginator.renewListIdentity()`。
+  /// 从历史切回来时调用，原因见 `SubscriptionsView.select(mode:)`。
   func renewListIdentity() { listIdentity = listIdentity.advanced() }
 
   /// 状态面板打开期间跟着刷新；订阅完成或被取消后返回空。
@@ -220,12 +220,15 @@ class SubscriptionsViewModel: ObservableObject {
     let newCards = (movieSubscriptions + tvSubscriptions)
       .sorted { ($0.id ?? 0) > ($1.id ?? 0) }
       .map { subscribe in
-        SubscriptionCardItem(
+        let trial = EpisodeTrialHold.state(of: subscribe, in: trialHolds)
+        return SubscriptionCardItem(
           subscribe: subscribe,
-          status: .resolve(
-            subscribe, downloads: downloads, airings: airings, now: date,
-            movieDateIsDigitalRelease: movieDateIsDigitalRelease),
-          trial: EpisodeTrialHold.state(of: subscribe, in: trialHolds))
+          status: trial != nil
+            ? .resolve(trial: subscribe, downloads: downloads, now: date)
+            : .resolve(
+              subscribe, downloads: downloads, airings: airings, now: date,
+              movieDateIsDigitalRelease: movieDateIsDigitalRelease),
+          trial: trial)
       }
     if allCards != newCards { allCards = newCards }
     let newCalendar: SubscriptionCalendarContent = switch airings {
@@ -242,12 +245,12 @@ class SubscriptionsViewModel: ObservableObject {
   }
 
   private func publishCards() {
-    var newSummary = SubscriptionSummary(cards: allCards, type: typeFilter)
+    var newSummary = SubscriptionListSummary(cards: allCards, type: typeFilter)
     // 只剩一种类型时菜单会收起，不能停在已经没有内容的类型上。
     if typeFilter != .all, !newSummary.hasBothTypes {
       typeFilter = .all
       listIdentity = .make()
-      newSummary = SubscriptionSummary(cards: allCards, type: .all)
+      newSummary = SubscriptionListSummary(cards: allCards, type: .all)
     }
     // 正在看的这一格空了，格子会收起，回到全部。
     if let group, !newSummary.tiles.contains(where: { $0.group == group }) {

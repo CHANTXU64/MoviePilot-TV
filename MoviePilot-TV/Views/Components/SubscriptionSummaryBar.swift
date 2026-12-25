@@ -1,23 +1,25 @@
 import SwiftUI
 
-/// 「订阅」页顶部的摘要，也是筛选：每颗胶囊写一种状态有几部，按下就只看这些。最右边是类型菜单。
-struct SubscriptionSummaryBar: View {
-  let summary: SubscriptionSummary
-  let selection: SubscriptionStatus.Group?
+/// 「订阅」和「历史」顶部的摘要，也是筛选：每颗胶囊写一类有几部，按下就只看这些。最右边是类型菜单。
+struct SubscriptionSummaryBar<Group: Hashable & Sendable>: View {
+  let summary: SubscriptionSummary<Group>
+  let selection: Group
   let type: SubscriptionTypeFilter
-  let onSelect: (SubscriptionStatus.Group?) -> Void
+  let onSelect: (Group) -> Void
   let onSelectType: (SubscriptionTypeFilter) -> Void
 
   private enum Target: Hashable {
-    case tile(SubscriptionStatus.Group?)
+    case tile(Group)
     case type
   }
 
   @FocusState private var focused: Target?
 
   /// 和下面六列海报一样宽，类型菜单与最后一列右边对齐。
-  private static let rowWidth = DetailExpansionGridLayout.width(
-    columnWidth: MediaCard.defaultPosterSize.width, columnCount: MediaCard.defaultGridColumns.count)
+  private var rowWidth: CGFloat {
+    DetailExpansionGridLayout.width(
+      columnWidth: MediaCard.defaultPosterSize.width, columnCount: MediaCard.defaultGridColumns.count)
+  }
 
   var body: some View {
     VStack(spacing: 0) {
@@ -27,7 +29,7 @@ struct SubscriptionSummaryBar: View {
           ShelfChip(
             title: tile.title,
             count: tile.count,
-            needsAttention: tile.group == .noResource,
+            needsAttention: tile.needsAttention,
             isSelected: tile.group == selection,
             isFocused: focused == .tile(tile.group)
           ) {
@@ -45,7 +47,7 @@ struct SubscriptionSummaryBar: View {
           .focused($focused, equals: .type)
         }
       }
-      .frame(width: Self.rowWidth)
+      .frame(width: rowWidth)
       FocusRedirector(isEnabled: focused == nil, redirect: focusSelection)
     }
     .focusSection()

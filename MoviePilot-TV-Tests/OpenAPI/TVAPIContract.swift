@@ -1348,7 +1348,11 @@ enum TVAPIContractCatalog {
         ],
         pathParams: [TVAPIParam.path("mtype")],
         requiredResponse: TVAPIFields.subscribeRequired,
-        dependedResponse: [TVAPIFields.field("date", .string)],
+        dependedResponse: [
+          TVAPIFields.field("date", .string),
+          TVAPIFields.field("filter", .string),
+          TVAPIFields.field("start_episode", .integer),
+        ],
         coverage: [.urlProtocol, .unitDecoding]
       ),
       TVAPIOperationBuilder.mutation(
