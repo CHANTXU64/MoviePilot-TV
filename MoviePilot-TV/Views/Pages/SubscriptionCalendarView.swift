@@ -2,7 +2,7 @@ import SwiftUI
 
 /// 订阅页的「日历」：上面一条日期，下面是按天排开的海报，两边互相跟随。
 ///
-/// - 在日期条上换天：海报淡出，停稳后直接换到那天的第一部，不从中间的海报上滑过去。
+/// - 在日期条上换天：海报跟着日期条一起滑到那天的第一部。
 /// - 在海报里左右移动：正常滚动，走到头接着进前一天或后一天，日期条跟着变。
 /// - 上下移动总是落在选中的那一天，不按几何位置落到别的日期。
 struct SubscriptionCalendarView<Card: View>: View {
@@ -18,10 +18,10 @@ struct SubscriptionCalendarView<Card: View>: View {
   @State private var region = Region.strip
   /// 海报里最后停过的位置（`SubscriptionCalendarDay.focusIDs`）；在日期条上换了天就清掉。
   @State private var lastCard: String?
+  /// 上次换天之前停在第几张海报；滑过去的路上它们还看得见，先留着。
+  @State private var slideOrigin: Int?
   @State private var stripPosition: ScrollPosition
   @State private var shelfPosition: ScrollPosition
-  @State private var isShelfHidden = false
-  @State private var jump: Task<Void, Never>?
   @FocusState private var focusedDate: String?
   @FocusState private var focusedCard: String?
   @EnvironmentObject private var apiService: APIService
@@ -55,9 +55,8 @@ struct SubscriptionCalendarView<Card: View>: View {
       guard let date else { return }
       region = .strip
       guard date != selection else { return }
-      selection = date
-      lastCard = nil
-      scheduleJump(to: date)
+      select(date)
+      withAnimation(Self.scrollAnimation) { scrollShelfToSelection() }
     }
     .onChange(of: focusedCard) { _, id in
       guard let id, let day = schedule.days.first(where: { $0.focusIDs.contains(id) }) else { return }
@@ -66,59 +65,56 @@ struct SubscriptionCalendarView<Card: View>: View {
       selection = day.date
     }
     .onChange(of: selection) { _, date in
-      withAnimation(.easeOut(duration: 0.3)) {
+      withAnimation(Self.scrollAnimation) {
         stripPosition.scrollTo(x: SubscriptionCalendarLayout.stripOffset(of: date, in: schedule))
       }
     }
     .onChange(of: schedule) { old, new in scheduleChanged(from: old, to: new) }
-    .onDisappear { jump?.cancel() }
   }
+
+  /// 日期条和海报用同一个，两边一起动。
+  private static var scrollAnimation: Animation { .easeOut(duration: 0.3) }
 
   // MARK: - 焦点和滚动
 
   private func focusStrip() { focusedDate = selection }
+
+  private func select(_ date: String) {
+    slideOrigin = anchorIndex
+    selection = date
+    lastCard = nil
+  }
+
+  /// 海报现在以第几张为准（所有日期连着数）：选中那天停过的那张，没停过就是第一张。
+  private var anchorIndex: Int {
+    guard let day = schedule.index(of: selection) else { return 0 }
+    return schedule.days[..<day].reduce(0) { $0 + $1.items.count }
+      + (schedule.days[day].items.firstIndex { $0.id == lastCard } ?? 0)
+  }
 
   /// 没换过天就回到刚才那张，否则是选中那天的第一张。只进选中的那天：别的日子可能在屏幕外，跳过去看不到焦点。
   private func focusShelf() {
     guard let ids = schedule.index(of: selection).map({ schedule.days[$0].focusIDs }),
       let target = ids.first(where: { $0 == lastCard }) ?? ids.first
     else { return }
-    if jump != nil { settle(on: selection) }
-    // 等海报换到位、卡片挂上之后才能接焦点。
+    // 还在滑的话直接停到位，不等它滑完。
+    if lastCard == nil { scrollShelfToSelection() }
     Task { @MainActor in focusedCard = target }
   }
 
-  private func scheduleJump(to date: String) {
-    jump?.cancel()
-    withAnimation(.easeOut(duration: 0.1)) { isShelfHidden = true }
-    jump = Task {
-      try? await Task.sleep(for: .milliseconds(170))
-      guard !Task.isCancelled else { return }
-      settle(on: date)
-    }
+  private func scrollShelfToSelection() {
+    shelfPosition.scrollTo(x: SubscriptionCalendarLayout.shelfOffset(of: selection, in: schedule))
   }
 
-  private func settle(on date: String) {
-    jump?.cancel()
-    jump = nil
-    shelfPosition.scrollTo(x: SubscriptionCalendarLayout.shelfOffset(of: date, in: schedule))
-    withAnimation(.easeOut(duration: 0.2)) { isShelfHidden = false }
-  }
-
-  /// 焦点先到日期条上的今天，那一格一直都在；原来在海报里的，海报换到今天后再进去。
+  /// 可能隔着好几周，海报直接换到今天，不一路滑过去。
+  /// 焦点先到日期条上的今天，那一格一直都在；原来在海报里的，再进到海报里。
   private func returnToToday() {
     let wasInShelf = region == .shelf
-    selection = schedule.today
-    lastCard = nil
+    select(schedule.today)
     focusedDate = schedule.today
-    scheduleJump(to: schedule.today)
+    scrollShelfToSelection()
     guard wasInShelf else { return }
-    let settling = jump
-    Task {
-      await settling?.value
-      guard selection == schedule.today, focusedDate == schedule.today else { return }
-      focusShelf()
-    }
+    Task { @MainActor in focusShelf() }
   }
 
   /// 订阅有增减时前面几天会变宽变窄，两边都重新对齐；选中那天的位置没变就不动。
@@ -182,24 +178,34 @@ struct SubscriptionCalendarView<Card: View>: View {
   // MARK: - 海报
 
   private var shelf: some View {
-    let cardIDs = schedule.days.flatMap(\.items).map(\.id)
     let usesFocusWindow = memoryOptimization.isEnabled(using: apiService)
+    let itemCount = schedule.days.reduce(0) { $0 + $1.items.count }
+    let anchors = [anchorIndex, slideOrigin].compactMap(\.self)
     var firstIndex = 0
     let days = schedule.days.map { day in
       defer { firstIndex += day.items.count }
       return (day: day, firstIndex: firstIndex)
     }
-    let anchorIndex = lastCard.flatMap(cardIDs.firstIndex) ?? days.first { $0.day.date == selection }?.firstIndex
     return ScrollView(.horizontal, showsIndicators: false) {
-      // 每天一组、宽度固定，滚到哪天都能直接算出位置；组里的海报到了附近才加载。
+      // 每天一组、宽度固定，滚到哪天都能直接算出位置。
       HStack(alignment: .top, spacing: SubscriptionCalendarLayout.daySpacing) {
         ForEach(days, id: \.day.id) { entry in
           daySection(entry.day) { offset, item in
-            card(
-              item,
-              ImageLoadWindow.containsHorizontalItem(
-                at: entry.firstIndex + offset, itemCount: cardIDs.count, anchorIndex: anchorIndex, cardKind: .media,
-                usesFocusWindow: usesFocusWindow))
+            let index = entry.firstIndex + offset
+            // 不用 LazyHStack：tvOS 27 上它会在滑动途中自己改滚动位置，要接焦点的海报跟着被卸掉。
+            if anchors.contains(where: { abs(index - $0) <= SubscriptionCalendarLayout.mountedCards }) {
+              card(
+                item,
+                anchors.contains {
+                  ImageLoadWindow.containsHorizontalItem(
+                    at: index, itemCount: itemCount, anchorIndex: $0, cardKind: .media, usesFocusWindow: usesFocusWindow)
+                })
+                .focused($focusedCard, equals: item.id)
+                // 每张卡先合成一层，否则变暗时占位图标会从海报下面透出来。
+                .compositingGroup()
+            } else {
+              Color.clear.frame(width: SubscriptionCalendarLayout.cardWidth, height: 1)
+            }
           }
         }
       }
@@ -209,12 +215,10 @@ struct SubscriptionCalendarView<Card: View>: View {
     .scrollTargetBehavior(SubscriptionCalendarScrollLimit())
     .scrollClipDisabled()
     .focusSection()
-    // 不能淡到 0：完全透明的卡片接不住焦点，换天后马上往下按、连按回今天都会停在原地。
-    .opacity(isShelfHidden ? 0.05 : 1)
   }
 
   private func daySection(
-    _ day: SubscriptionCalendarDay, @ViewBuilder card: @escaping (Int, SubscriptionCalendarItem) -> some View
+    _ day: SubscriptionCalendarDay, @ViewBuilder slot: @escaping (Int, SubscriptionCalendarItem) -> some View
   ) -> some View {
     let width = SubscriptionCalendarLayout.dayWidth(itemCount: day.items.count)
     let isSelected = selection == day.date
@@ -228,13 +232,8 @@ struct SubscriptionCalendarView<Card: View>: View {
           .focused($focusedCard, equals: day.id)
           .compositingGroup()
       } else {
-        LazyHStack(alignment: .top, spacing: SubscriptionCalendarLayout.cardSpacing) {
-          ForEach(Array(day.items.enumerated()), id: \.element.id) { offset, item in
-            card(offset, item)
-              .focused($focusedCard, equals: item.id)
-              // 每张卡先合成一层，否则变暗时占位图标会从海报下面透出来。
-              .compositingGroup()
-          }
+        HStack(alignment: .top, spacing: SubscriptionCalendarLayout.cardSpacing) {
+          ForEach(Array(day.items.enumerated()), id: \.element.id) { offset, item in slot(offset, item) }
         }
       }
     }
@@ -266,6 +265,8 @@ nonisolated enum SubscriptionCalendarLayout {
   static let cardWidth: CGFloat = 256
   /// 一屏放得下几张海报。
   static let visibleCards = 6
+  /// 前后各建出多少张海报，约两屏；更远的只留空位。
+  static let mountedCards = 13
   /// 选中的日期左边留两天。
   static let stripLeadingDays: CGFloat = 2
 

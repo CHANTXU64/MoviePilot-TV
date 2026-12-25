@@ -107,29 +107,34 @@ class SubscriptionsViewModel: ObservableObject {
   private static let calendarDaysAfter = 90
 
   /// 读各订阅的更新日期。第一次可能要等一两分钟，和列表分开读；没读到时卡片照常显示。
-  func loadCalendar() async {
+  /// 返回 false 表示这次没读到、显示的还是上一次的，过一会儿要再读。
+  @discardableResult
+  func loadCalendar() async -> Bool {
     guard let key = calendarKey else {
       if !Self.supportsCalendar(apiService) { setAirings(.unavailable) }
-      return
+      return true
     }
     let session = apiService.sessionSnapshot()
     let ids = (movieSubscriptions + tvSubscriptions).compactMap(\.id)
     let today = SubscriptionCalendarClock.key(for: now())
     guard let start = SubscriptionCalendarClock.key(byAdding: -Self.calendarDaysBefore, to: today),
       let end = SubscriptionCalendarClock.key(byAdding: Self.calendarDaysAfter, to: today)
-    else { return }
+    else { return true }
     if case .loaded = airings {} else { setAirings(.loading) }
     do {
       let events = try await apiService.fetchSubscriptionCalendar(start: start, end: end, cacheKey: key)
-      guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
+      guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return true }
       setAirings(SubscriptionAirings(events: events, for: ids))
     } catch {
-      guard !(error is CancellationError), !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
+      guard !(error is CancellationError), !Task.isCancelled, apiService.isSessionUnchanged(from: session) else {
+        return true
+      }
       Logger.warning("读取订阅的更新日期失败: \(error)")
-      // 已有的日期还能用，只有从没读到过才算失败。
-      if case .loaded = airings { return }
+      // 已有的日期还能用，只有从没读到过才算失败，由「重试」再读。
+      if case .loaded = airings { return false }
       setAirings(.failed)
     }
+    return true
   }
 
   private func setAirings(_ value: SubscriptionAirings) {

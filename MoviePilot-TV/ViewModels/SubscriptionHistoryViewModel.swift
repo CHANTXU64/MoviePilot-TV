@@ -102,7 +102,7 @@ final class SubscriptionHistoryViewModel: ObservableObject {
     publishCards(list.paginator.items)
   }
 
-  /// 停在历史里时调用。第一次从头读；之后只看有没有新完成的，已经翻出来的和位置都留着。
+  /// 每次进来时调用。第一次从头读；之后第一页以服务器为准，再往后翻出来的和位置都留着。
   func load() async {
     guard apiService.accessPolicy.canViewSubscriptionList(for: type.rawValue) else { return }
     let list = list
@@ -115,20 +115,20 @@ final class SubscriptionHistoryViewModel: ObservableObject {
     publishCards(list.paginator.items)
     guard !list.paginator.isLoading else { return }
     do {
-      let newest = try await list.reader.newest()
+      guard let page = try await list.reader.firstPage(), !list.paginator.isLoading else { return }
       // 第一页没读到过，现在读得到了才重新读：还读不到时「重试」一直留在原处，焦点不丢。
       if list.paginator.hasError, list.paginator.items.isEmpty {
         list.paginator.startRefresh()
         return
       }
-      switch newest {
-      case .unchanged: break
-      case .added(let records): list.paginator.editItems { $0.insert(contentsOf: records, at: 0) }
-      case .replaced: list.paginator.startRefresh()
+      guard let records = list.reader.merge(page, into: list.paginator.items) else {
+        list.paginator.startRefresh()
+        return
       }
+      if records.map(\.id) != list.paginator.items.map(\.id) { list.paginator.editItems { $0 = records } }
     } catch {
       guard !(error is CancellationError) else { return }
-      Logger.debug("检查新完成的订阅失败: \(error)")
+      Logger.debug("更新订阅历史失败: \(error)")
     }
   }
 
@@ -203,13 +203,6 @@ private final class SubscriptionHistoryReader {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
-  enum Newest {
-    case unchanged
-    case added([SubscriptionHistoryRecord])
-    /// 第一页和已读的接不上，要重新读。
-    case replaced
-  }
-
   private static let pageSize = 30
 
   var hasStarted = false
@@ -268,15 +261,27 @@ private final class SubscriptionHistoryReader {
     }
   }
 
-  /// 读第一页，看有没有新完成的。
-  func newest() async throws -> Newest {
-    let result = try await apiService.fetchSubscriptionHistory(type: type, page: 1, count: Self.pageSize)
+  /// 重读第一页。等待期间删过记录时返回空：这一页可能还带着它，下次进来再读。
+  func firstPage() async throws -> SubscriptionHistoryPage? {
+    let removedBefore = removedCount
+    let page = try await apiService.fetchSubscriptionHistory(type: type, page: 1, count: Self.pageSize)
     try Task.checkCancellation()
-    // 只取排在已读记录前面的：删过记录后第一页末尾也会补进没读过的，那些留给往下翻时读。
-    let fresh = Array(result.records.prefix { !knownIDs.contains($0.id) })
-    guard !fresh.isEmpty else { return .unchanged }
-    guard fresh.count < result.records.count else { return .replaced }
-    fresh.forEach { knownIDs.insert($0.id) }
-    return .added(fresh)
+    return removedCount == removedBefore ? page : nil
+  }
+
+  /// 第一页换成服务器上的：新完成的排到最前，在别处删掉的去掉；再往后的接着用。
+  /// 返回空表示和已读的接不上，要从头读。
+  func merge(_ page: SubscriptionHistoryPage, into items: [SubscriptionHistoryRecord]) -> [SubscriptionHistoryRecord]? {
+    let ids = Set(page.records.map(\.id))
+    var older: ArraySlice<SubscriptionHistoryRecord> = []
+    // 不满一页就是全部，后面不会再有。
+    if page.receivedCount == Self.pageSize {
+      guard let last = items.lastIndex(where: { ids.contains($0.id) }) else { return nil }
+      older = items[(last + 1)...]
+      guard older.isEmpty || page.records.last?.id == items[last].id else { return nil }
+    }
+    readCount = page.receivedCount + older.count
+    knownIDs.formUnion(ids)
+    return page.records + older
   }
 }

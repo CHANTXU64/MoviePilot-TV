@@ -55,22 +55,21 @@ struct SubscriptionsView: View {
         .task(id: isSelected ? viewModel.calendarKey : nil) {
           guard isSelected else { return }
           await SessionOperation.$isBackground.withValue(true) {
-            await viewModel.loadCalendar()
+            // 刚加的订阅还没有日期，这时读失败要隔一会儿再读，不然它的状态一直空着。
+            while await !viewModel.loadCalendar(), !Task.isCancelled {
+              try? await Task.sleep(for: .seconds(60))
+            }
           }
         }
-        // 停在历史里时读，之后每 10 秒看一次有没有新完成的。
-        .task(id: isSelected && mode == .history ? history.type : nil) {
-          guard isSelected, mode == .history else { return }
-          // 换类型时旧任务可能在新任务之后才收尾，只停自己那一类。
-          let type = history.type
-          history.setActive(true, for: type)
-          defer { history.setActive(false, for: type) }
+        // 每次进来读一遍最新的：切到历史、换类型、从别的 Tab 或后台回来。
+        // 在订阅里找不到了才会来历史找，没人停在这里等它完成，所以不轮询。
+        .task(id: visibleHistoryType) {
+          guard visibleHistoryType != nil else { return }
           await history.load()
-          while !Task.isCancelled {
-            try? await Task.sleep(for: .seconds(10))
-            guard !Task.isCancelled else { break }
-            await SessionOperation.$isBackground.withValue(true) { await history.load() }
-          }
+        }
+        .onChange(of: visibleHistoryType, initial: true) { old, new in
+          if let old { history.setActive(false, for: old) }
+          if let new { history.setActive(true, for: new) }
         }
         .onReceive(viewModel.$downloads, perform: history.updateDownloads)
         .onReceive(
@@ -121,6 +120,11 @@ struct SubscriptionsView: View {
     viewModel.supportsCalendar ? [.list, .calendar, .history] : [.list, .history]
   }
   private var mode: SubscriptionsPageMode { modes.contains(viewModel.pageMode) ? viewModel.pageMode : .list }
+
+  /// 正在看的那一类历史；没在看历史时为空。
+  private var visibleHistoryType: SubscriptionHistoryType? {
+    isSelected && scenePhase == .active && mode == .history ? history.type : nil
+  }
 
   private func select(mode newMode: SubscriptionsPageMode) {
     if newMode == .history, mode != .history { history.renewListIdentity() }

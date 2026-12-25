@@ -117,6 +117,29 @@ final class SubscriptionsViewModelTests: XCTestCase {
     XCTAssertFalse(viewModel.subscriptionsLoadFailed)
   }
 
+  /// 刚加的订阅要重读更新日期。这时读失败，旧的还显示着，但要再读，不然新的一直没有状态。
+  func testCalendarFailureAfterSubscribingAsksForAnotherTry() async {
+    respondWithLists()
+    let viewModel = makeViewModel(makeService())
+    await viewModel.loadData()
+    let first = await viewModel.loadCalendar()
+    XCTAssertTrue(first)
+
+    let added = #"{"id":3,"name":"新剧","type":"电视剧","season":1,"media_source":"tmdb","media_id":"300","state":"R","total_episode":8,"lack_episode":8}"#
+    stub.respond("/subscribe", #"{"success":true,"data":[\#(Self.show),\#(added)]}"#)
+    stub.handler = nil
+    await viewModel.refreshSubscriptions(forceRefresh: true)
+    let failed = await viewModel.loadCalendar()
+    XCTAssertFalse(failed)
+    XCTAssertEqual(viewModel.card(id: "3")?.status, .checking)
+    XCTAssertEqual(viewModel.card(id: "1")?.status.group, .noResource)
+
+    stub.respond("/subscribe/calendar", #"{"success":true,"data":{"total":0,"items":[]}}"#)
+    let retried = await viewModel.loadCalendar()
+    XCTAssertTrue(retried)
+    XCTAssertEqual(viewModel.card(id: "3")?.status, .waiting(hasVersion: false))
+  }
+
   func testPageModeIsRememberedPerAccount() {
     let service = makeService()
     let viewModel = makeViewModel(service)
@@ -364,12 +387,10 @@ final class SubscriptionsViewModelTests: XCTestCase {
     }
     XCTAssertEqual(stub.requests("/subscribe/history/70").map(\.method), ["DELETE"])
 
-    // 第一页末尾补进来的旧记录不能当成新完成的插到前面。
+    // 第一页末尾补进来的旧记录接在后面，不能当成新完成的插到前面。
     await history.load()
-    XCTAssertEqual(ids(history), Array(all[2..<30]))
-
-    try await loadNextPage(history)
     XCTAssertEqual(ids(history), Array(all[2..<32]))
+
     try await loadNextPage(history)
     try await loadNextPage(history)
     XCTAssertEqual(ids(history), Array(all[2...]))
@@ -400,7 +421,32 @@ final class SubscriptionsViewModelTests: XCTestCase {
     XCTAssertNotEqual(history.listIdentity, identity)
   }
 
-  /// 第一页没读到时，回来或轮询再看都要能自己恢复；还读不到时失败提示一直在，「重试」上的焦点不丢。
+  /// 在别处删掉的（网页、MoviePilot 自动清理），再进来时也要消失；往下翻不能因此漏掉。
+  func testHistoryDropsRecordsRemovedElsewhere() async throws {
+    let all = Array((1...100).reversed())
+    serveMovieHistory(all)
+    let history = makeHistory(makeService())
+    history.select(.movie)
+    await history.load()
+    try await loadNextPage(history)
+    XCTAssertEqual(ids(history), Array(all[0..<60]))
+    let identity = history.listIdentity
+
+    let kept = all.filter { ![99, 90].contains($0) }
+    serveMovieHistory([101] + kept)
+    await history.load()
+    XCTAssertEqual(ids(history).prefix(30), ([101] + kept).prefix(30))
+    XCTAssertEqual(history.listIdentity, identity, "对得上就不重新加载")
+    while history.cards.count < 99 { try await loadNextPage(history) }
+    XCTAssertEqual(ids(history), [101] + kept)
+
+    serveMovieHistory([])
+    await history.load()
+    XCTAssertTrue(history.cards.isEmpty)
+    XCTAssertFalse(history.isLoading)
+  }
+
+  /// 第一页没读到时，再进来要能自己恢复；还读不到时失败提示一直在，「重试」上的焦点不丢。
   func testHistoryRecoversAfterTheFirstPageFails() async throws {
     for recovered in [[2, 1], []] {
       stub.handler = nil
