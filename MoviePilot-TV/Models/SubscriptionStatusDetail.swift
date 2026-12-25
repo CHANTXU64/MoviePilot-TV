@@ -174,15 +174,17 @@ nonisolated struct SubscriptionEpisodeGrid: Equatable, Sendable {
   /// 不超过这么多集就全部列出，一屏看得完。
   private static let limit = 60
 
-  /// `obtained` 是后端按文件核对出的集；订阅记录对不上号又没有它时返回空，不画猜的格子。
+  /// `obtained` 是后端按文件核对出的集；订阅记录对不上号又没核对出额外的已下载集时返回空，不画猜的格子。
   /// `missing` 按订阅的更新日期算出：查不到播出日期的集按它判断播没播，和左栏说的缺集一致。
   init?(
     _ subscribe: Subscribe, airDates: [Int: String], obtained: Set<Int>?, missing: SubscriptionMissingEpisodes? = nil,
     today: String
   ) {
     let progress = SubscriptionEpisodeProgress(subscribe)
+    let hasVerifiedLibraryEpisodes =
+      obtained?.contains { progress.covers($0) && !progress.recorded.contains($0) } == true
     guard subscribe.type == "电视剧", let total = progress.total, progress.start <= total,
-      progress.isExact || obtained != nil
+      progress.isExact || hasVerifiedLibraryEpisodes
     else { return nil }
     let lastAired = missing?.numbers.max() ?? 0
     let all = (progress.start...total).map { episode -> Cell in

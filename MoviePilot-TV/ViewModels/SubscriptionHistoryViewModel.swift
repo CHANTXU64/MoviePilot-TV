@@ -30,7 +30,8 @@ final class SubscriptionHistoryViewModel: ObservableObject {
   private let movieList: List
   /// 空表示读不到，不能当成「没有任务」。
   private var downloads: [SubscriptionDownloadTask]?
-  private var busyRecords: Set<Int> = []
+  private var resubscribingRecords: Set<Int> = []
+  private var deletingRecords: Set<Int> = []
   private var cancellables = Set<AnyCancellable>()
 
   init(apiService: APIService, now: @escaping () -> Date = Date.init) {
@@ -114,8 +115,11 @@ final class SubscriptionHistoryViewModel: ObservableObject {
     // 过了零点「今天」要变成「昨天」。
     publishCards(list.paginator.items)
     guard !list.paginator.isLoading else { return }
+    let session = apiService.sessionSnapshot()
     do {
-      guard let page = try await list.reader.firstPage(), !list.paginator.isLoading else { return }
+      guard let page = try await list.reader.firstPage(),
+        apiService.isSessionUnchanged(from: session), !list.paginator.isLoading
+      else { return }
       // 第一页没读到过，现在读得到了才重新读：还读不到时「重试」一直留在原处，焦点不丢。
       if list.paginator.hasError, list.paginator.items.isEmpty {
         list.paginator.startRefresh()
@@ -125,7 +129,14 @@ final class SubscriptionHistoryViewModel: ObservableObject {
         list.paginator.startRefresh()
         return
       }
-      if records.map(\.id) != list.paginator.items.map(\.id) { list.paginator.editItems { $0 = records } }
+      // 不满一页即服务端全部记录，同步收口 `hasMore` 与此前翻页遗留的错误态。
+      let isEnd = page.receivedCount < SubscriptionHistoryReader.pageSize
+      let itemsChanged = records.map(\.id) != list.paginator.items.map(\.id)
+      if itemsChanged || (isEnd && (list.paginator.hasMore || list.paginator.hasError)) {
+        list.paginator.editItems(hasMore: isEnd ? false : nil, clearsError: isEnd) {
+          if itemsChanged { $0 = records }
+        }
+      }
     } catch {
       guard !(error is CancellationError) else { return }
       Logger.debug("更新订阅历史失败: \(error)")
@@ -153,8 +164,8 @@ final class SubscriptionHistoryViewModel: ObservableObject {
 
   /// 按记录里的设置重新订阅，历史记录还在。同一条正在提交时返回 false。
   func resubscribe(_ record: SubscriptionHistoryRecord) async throws -> Bool {
-    guard busyRecords.insert(record.id).inserted else { return false }
-    defer { busyRecords.remove(record.id) }
+    guard resubscribingRecords.insert(record.id).inserted else { return false }
+    defer { resubscribingRecords.remove(record.id) }
     let session = apiService.sessionSnapshot()
     _ = try await apiService.resubscribe(record)
     try apiService.validateSessionSnapshot(session)
@@ -165,11 +176,12 @@ final class SubscriptionHistoryViewModel: ObservableObject {
 
   /// 只删记录，不影响下载任务和已下载的文件。同一条正在删时什么都不做。
   func delete(_ record: SubscriptionHistoryRecord) async throws -> (success: Bool, message: String?) {
-    guard let type = SubscriptionHistoryType(rawValue: record.subscribe.type),
-      busyRecords.insert(record.id).inserted
-    else { return (true, nil) }
-    defer { busyRecords.remove(record.id) }
-    let list = list(for: type)
+    let targetList =
+      [tvList, movieList].first { $0.paginator.items.contains { $0.id == record.id } }
+      ?? SubscriptionHistoryType(rawValue: record.subscribe.type).map(list(for:))
+    guard let list = targetList else { return (false, nil) }
+    guard deletingRecords.insert(record.id).inserted else { return (true, nil) }
+    defer { deletingRecords.remove(record.id) }
     let session = apiService.sessionSnapshot()
     do {
       let result = try await apiService.deleteSubscriptionHistory(id: record.id)
@@ -192,8 +204,10 @@ final class SubscriptionHistoryViewModel: ObservableObject {
     }
     list.reader.recordRemoved()
     list.paginator.editItems { $0.removeAll { $0.id == record.id } }
-    // 读到的都删完了，后面还有就接着读。
-    if list.paginator.items.isEmpty, list.paginator.hasMore { list.paginator.startRefresh() }
+    // 读到的都删完了，后面还有记录或此前翻页出错未确认到底时重新读一遍。
+    if list.paginator.items.isEmpty, list.paginator.hasMore || list.paginator.hasError {
+      list.paginator.startRefresh()
+    }
   }
 }
 
@@ -203,7 +217,9 @@ private final class SubscriptionHistoryReader {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
-  private static let pageSize = 30
+  static let pageSize = 30
+  /// 异常反代或损坏分页持续返回已知页时的兜底上限，同时留足空间跳过服务端批量新增的几十页。
+  private static let maxDuplicatePages = 20
 
   var hasStarted = false
   private let type: SubscriptionHistoryType
@@ -211,6 +227,7 @@ private final class SubscriptionHistoryReader {
   /// 服务器上已经读过的条数。
   private var readCount = 0
   private var removedCount = 0
+  private var resetCount = 0
   /// 删掉的也留着：删除前就发出的请求还可能把它带回来。
   private var knownIDs = Set<Int>()
 
@@ -231,6 +248,7 @@ private final class SubscriptionHistoryReader {
       },
       onReset: { @MainActor in
         self.readCount = 0
+        self.resetCount += 1
         self.knownIDs.removeAll()
       }
     )
@@ -246,6 +264,7 @@ private final class SubscriptionHistoryReader {
 
   /// `loadedCount` 是此前各批返回的条数，用来告诉分页器这一批之后已经到底。
   private func nextBatch(after loadedCount: Int) async throws -> PaginatedBatch<SubscriptionHistoryRecord> {
+    var duplicatePages = 0
     while true {
       let page = readCount / Self.pageSize + 1
       let removedBefore = removedCount
@@ -258,15 +277,21 @@ private final class SubscriptionHistoryReader {
       if isLast || !fresh.isEmpty {
         return PaginatedBatch(items: fresh, total: isLast ? loadedCount + fresh.count : nil)
       }
+      duplicatePages += 1
+      if duplicatePages >= Self.maxDuplicatePages {
+        Logger.warning("[SubscriptionHistory] 连续 \(duplicatePages) 页都是已加载的记录，停止继续翻页")
+        return PaginatedBatch(items: [], total: loadedCount)
+      }
     }
   }
 
-  /// 重读第一页。等待期间删过记录时返回空：这一页可能还带着它，下次进来再读。
+  /// 重读第一页。等待期间删过记录或重新刷新过时返回空：这一页可能已过期，下次进来再读。
   func firstPage() async throws -> SubscriptionHistoryPage? {
     let removedBefore = removedCount
+    let resetBefore = resetCount
     let page = try await apiService.fetchSubscriptionHistory(type: type, page: 1, count: Self.pageSize)
     try Task.checkCancellation()
-    return removedCount == removedBefore ? page : nil
+    return removedCount == removedBefore && resetCount == resetBefore ? page : nil
   }
 
   /// 第一页换成服务器上的：新完成的排到最前，在别处删掉的去掉；再往后的接着用。

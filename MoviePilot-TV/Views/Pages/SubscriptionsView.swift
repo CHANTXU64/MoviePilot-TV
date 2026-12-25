@@ -35,19 +35,28 @@ struct SubscriptionsView: View {
     NavigationStack(path: $navigationCoordinator.path) {
       grid
         .task(id: isSelected) {
-          // 成为当前 Tab 时加载，之后每 10 秒刷新一次，跟上下载进度和状态变化。切走时任务取消，轮询不再在后台空转。
+          // 成为当前 Tab 时加载，之后每 10 秒刷新一次，跟上状态变化。切走时任务取消，轮询不再在后台空转。
           guard isSelected else { return }
-          async let downloads: Void = viewModel.refreshDownloads()
           await viewModel.loadData()
-          await downloads
 
           while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 10 * 1_000_000_000)
             guard !Task.isCancelled else { break }
             await SessionOperation.$isBackground.withValue(true) {
-              async let downloads: Void = viewModel.refreshDownloads()
               await viewModel.refreshSubscriptions(forceRefresh: true)
-              await downloads
+            }
+          }
+        }
+        .task(id: pollsDownloads) {
+          guard let pollsDownloads else { return }
+          // 看日历时也要先读一次：从没读到过就点开正在下载的那部，面板会先写成「没有合适资源」。
+          await viewModel.refreshDownloads()
+
+          while pollsDownloads, !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 10 * 1_000_000_000)
+            guard !Task.isCancelled else { break }
+            await SessionOperation.$isBackground.withValue(true) {
+              await viewModel.refreshDownloads()
             }
           }
         }
@@ -55,9 +64,10 @@ struct SubscriptionsView: View {
         .task(id: isSelected ? viewModel.calendarKey : nil) {
           guard isSelected else { return }
           await SessionOperation.$isBackground.withValue(true) {
-            // 刚加的订阅还没有日期，这时读失败要隔一会儿再读，不然它的状态一直空着。
-            while await !viewModel.loadCalendar(), !Task.isCancelled {
-              try? await Task.sleep(for: .seconds(60))
+            // 刚加的订阅还没有日期，这时读失败要隔一会儿再读，不然它的状态一直空着；几次都不行就等下次进来。
+            for delay in [0, 60, 120, 240] {
+              try? await Task.sleep(for: .seconds(delay))
+              guard !Task.isCancelled, await !viewModel.loadCalendar() else { return }
             }
           }
         }
@@ -120,6 +130,11 @@ struct SubscriptionsView: View {
     viewModel.supportsCalendar ? [.list, .calendar, .history] : [.list, .history]
   }
   private var mode: SubscriptionsPageMode { modes.contains(viewModel.pageMode) ? viewModel.pageMode : .list }
+
+  /// 要不要每 10 秒读一次下载进度；不在这个 Tab 时为空。日历的卡片不写下载进度，打开状态面板才用得到。
+  private var pollsDownloads: Bool? {
+    isSelected ? mode != .calendar || statusCard != nil : nil
+  }
 
   /// 正在看的那一类历史；没在看历史时为空。
   private var visibleHistoryType: SubscriptionHistoryType? {
@@ -260,6 +275,7 @@ struct SubscriptionsView: View {
           Spacer()
           PlayPauseDoublePressHint(text: "回到今天")
             .opacity(title.showsHint ? 1 : 0)
+            .accessibilityHidden(!title.showsHint)
         }
         .alignmentGuide(.subscriptionsPageMode) { $0[VerticalAlignment.center] }
         .animation(.default, value: title)

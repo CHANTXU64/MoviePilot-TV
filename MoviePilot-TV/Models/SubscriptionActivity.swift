@@ -94,13 +94,14 @@ nonisolated struct SubscriptionActivityDay: Identifiable, Equatable, Sendable {
 
   /// 按天分组，新的在前。自动检查一天有很多次，没有添加下载的按结果合成一行，时间用最近一次的。
   static func days(
-    from events: [SubscriptionActivityEvent], subscribedBy subscriber: String?, now: Date
+    from events: [SubscriptionActivityEvent], subscribedBy subscriber: String?, now: Date,
+    timeZone: TimeZone = .autoupdatingCurrent
   ) -> [SubscriptionActivityDay] {
-    let today = SubscriptionCalendarClock.key(for: now)
+    let today = SubscriptionCalendarClock.key(for: now, timeZone: timeZone)
     var order: [String] = []
     var entries: [String: [Entry]] = [:]
     for event in events.sorted(by: { $0.startedAt > $1.startedAt }) {
-      let day = SubscriptionCalendarClock.key(for: event.startedAt)
+      let day = SubscriptionCalendarClock.key(for: event.startedAt, timeZone: timeZone)
       if entries[day] == nil { order.append(day) }
       let check = QuietCheck(event)
       if let check, let index = entries[day]?.firstIndex(where: { $0.check == check }) {
@@ -110,7 +111,7 @@ nonisolated struct SubscriptionActivityDay: Identifiable, Equatable, Sendable {
       }
     }
     return order.compactMap { day in
-      let rows = (entries[day] ?? []).compactMap { $0.row(subscribedBy: subscriber) }
+      let rows = (entries[day] ?? []).compactMap { $0.row(subscribedBy: subscriber, timeZone: timeZone) }
       guard !rows.isEmpty else { return nil }
       return SubscriptionActivityDay(
         id: day, title: SubscriptionCalendarClock.pastDayTitle(day, today: today), rows: rows)
@@ -136,13 +137,14 @@ nonisolated struct SubscriptionActivityDay: Identifiable, Equatable, Sendable {
     let check: QuietCheck?
     var count: Int
 
-    func row(subscribedBy subscriber: String?) -> SubscriptionActivityRow? {
-      guard let (text, notes) = content(subscribedBy: subscriber) else { return nil }
+    func row(subscribedBy subscriber: String?, timeZone: TimeZone) -> SubscriptionActivityRow? {
+      guard let (text, notes) = content(subscribedBy: subscriber, timeZone: timeZone) else { return nil }
       return SubscriptionActivityRow(
-        id: event.id, time: SubscriptionCalendarClock.timeText(event.startedAt), text: text, notes: notes)
+        id: event.id, time: SubscriptionCalendarClock.timeText(event.startedAt, timeZone: timeZone), text: text,
+        notes: notes)
     }
 
-    private func content(subscribedBy subscriber: String?) -> (String, [String])? {
+    private func content(subscribedBy subscriber: String?, timeZone: TimeZone) -> (String, [String])? {
       if let check {
         let checked = count > 1 ? "检查了 \(count) 次新资源" : "检查了新资源"
         switch check {
@@ -159,7 +161,7 @@ nonisolated struct SubscriptionActivityDay: Identifiable, Equatable, Sendable {
       case "refresh":
         guard event.count("submitted") > 0 else { return nil }
         return ("检查新资源，添加了 \(event.count("submitted")) 个下载", [])
-      case "search": return event.searchContent
+      case "search": return event.searchContent(timeZone: timeZone)
       default: return nil
       }
     }
@@ -177,14 +179,14 @@ nonisolated extension SubscriptionActivityEvent {
     }
   }
 
-  fileprivate var searchContent: (String, [String])? {
+  fileprivate func searchContent(timeZone: TimeZone) -> (String, [String])? {
     let sites = max(count("requested_sites"), count("sites"))
     let searched = sites > 0 ? "搜索了 \(sites) 个站点" : "搜索"
     switch status {
     case "running": return ("正在搜索", [])
     case "waiting":
       guard let retryAt else { return ("等待搜索", reasonNotes) }
-      return ("等待搜索，\(SubscriptionCalendarClock.timeText(retryAt)) 后继续", reasonNotes)
+      return ("等待搜索，\(SubscriptionCalendarClock.timeText(retryAt, timeZone: timeZone)) 后继续", reasonNotes)
     case "failed": return ("搜索失败", reasonNotes)
     case "cancelled": return ("搜索已停止", [])
     default: break

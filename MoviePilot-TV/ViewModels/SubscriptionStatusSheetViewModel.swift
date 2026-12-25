@@ -26,11 +26,26 @@ final class SubscriptionStatusSheetViewModel: ObservableObject {
   @Published private(set) var airDates: [Int: String] = [:]
   @Published private(set) var obtainedEpisodes: Set<Int>?
 
+  private struct EpisodeFilesTarget: Equatable {
+    let id: Int
+    let identity: MediaIdentity?
+    let season: Int?
+    let episodeGroup: String?
+  }
+
+  private struct AirDatesTarget: Equatable {
+    let tmdbID: Int
+    let season: Int
+    let episodeGroup: String?
+  }
+
   private let apiService: APIService
   private let subscriber: String?
   private let isHistory: Bool
   private let now: () -> Date
   private var events: [SubscriptionActivityEvent] = []
+  private var episodeFilesTarget: EpisodeFilesTarget?
+  private var airDatesTarget: AirDatesTarget?
 
   private static let pageSize = 100
 
@@ -56,13 +71,29 @@ final class SubscriptionStatusSheetViewModel: ObservableObject {
 
   private func loadActivity(_ subscribe: Subscribe) async {
     guard activityState != .unsupported, let id = subscribe.id else { return }
+    if case .failed = activityState { activityState = .loading }
     let session = apiService.sessionSnapshot()
-    async let search = isHistory ? nil : try? apiService.fetchSubscriptionActivity(id: id, kind: "search", limit: 1)
+    async let searchResult: Result<SubscriptionActivityEvent?, Error>? = isHistory ? nil : {
+      do {
+        return .success(try await apiService.fetchSubscriptionActivity(id: id, kind: "search", limit: 1).items.first)
+      } catch {
+        return .failure(error)
+      }
+    }()
     do {
       let page = try await apiService.fetchSubscriptionActivity(id: id, isHistory: isHistory, limit: Self.pageSize)
-      let recentSearch = await search?.items.first
+      let recentSearch = await searchResult
       guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
-      latestSearch = recentSearch ?? page.items.first { $0.kind == "search" }
+      let pageSearch = page.items.first { $0.kind == "search" }
+      switch recentSearch {
+      case .success(let event):
+        latestSearch = event ?? pageSearch
+      case .failure:
+        // 单独查最近搜索临时失败时保留上次读到的，避免左栏原因突然消失。
+        if let pageSearch { latestSearch = pageSearch }
+      case nil:
+        latestSearch = pageSearch
+      }
       merge(page)
       activityState = .loaded
     } catch {
@@ -105,7 +136,7 @@ final class SubscriptionStatusSheetViewModel: ObservableObject {
       cursor = page.items.isEmpty ? nil : page.nextCursor
       publishDays()
     } catch {
-      guard !(error is CancellationError), !Task.isCancelled else { return }
+      guard !(error is CancellationError), !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
       Logger.warning("读取更早的订阅活动失败: \(error)")
       // 收起页脚；重新打开面板会再读。
       cursor = nil
@@ -113,18 +144,47 @@ final class SubscriptionStatusSheetViewModel: ObservableObject {
   }
 
   private func loadEpisodes(_ subscribe: Subscribe) async {
-    guard subscribe.type == "电视剧", let id = subscribe.id else { return }
-    let session = apiService.sessionSnapshot()
-    if !SubscriptionEpisodeProgress(subscribe).isExact,
-      let obtained = try? await apiService.fetchSubscriptionObtainedEpisodes(id: id),
-      !Task.isCancelled, apiService.isSessionUnchanged(from: session), obtainedEpisodes != obtained {
-      obtainedEpisodes = obtained
+    guard subscribe.type == "电视剧", let id = subscribe.id else {
+      episodeFilesTarget = nil
+      airDatesTarget = nil
+      if obtainedEpisodes != nil { obtainedEpisodes = nil }
+      if !airDates.isEmpty { airDates = [:] }
+      return
     }
-    guard let identity = subscribe.identity, identity.source == MediaSource.tmdb.rawValue,
-      let tmdbID = Int(identity.mediaId), let season = subscribe.season,
+    let session = apiService.sessionSnapshot()
+    let filesTarget = EpisodeFilesTarget(
+      id: id, identity: subscribe.identity, season: subscribe.season, episodeGroup: subscribe.episode_group)
+    if SubscriptionEpisodeProgress(subscribe).isExact {
+      episodeFilesTarget = nil
+      if obtainedEpisodes != nil { obtainedEpisodes = nil }
+    } else {
+      if episodeFilesTarget != filesTarget {
+        episodeFilesTarget = filesTarget
+        if obtainedEpisodes != nil { obtainedEpisodes = nil }
+      }
+      if let obtained = try? await apiService.fetchSubscriptionObtainedEpisodes(id: id),
+        !Task.isCancelled, apiService.isSessionUnchanged(from: session),
+        episodeFilesTarget == filesTarget, obtainedEpisodes != obtained {
+        obtainedEpisodes = obtained
+      }
+    }
+
+    let target: AirDatesTarget? = if let identity = subscribe.identity,
+      identity.source == MediaSource.tmdb.rawValue,
+      let tmdbID = Int(identity.mediaId),
+      let season = subscribe.season {
+      AirDatesTarget(tmdbID: tmdbID, season: season, episodeGroup: subscribe.episode_group)
+    } else {
+      nil
+    }
+    if airDatesTarget != target {
+      airDatesTarget = target
+      if !airDates.isEmpty { airDates = [:] }
+    }
+    guard let target,
       let episodes = try? await apiService.fetchTmdbEpisodes(
-        tmdbID: tmdbID, season: season, episodeGroup: subscribe.episode_group),
-      !Task.isCancelled, apiService.isSessionUnchanged(from: session)
+        tmdbID: target.tmdbID, season: target.season, episodeGroup: target.episodeGroup),
+      !Task.isCancelled, apiService.isSessionUnchanged(from: session), airDatesTarget == target
     else { return }
     let dates = Dictionary(
       episodes.compactMap { episode in episode.episodeNumber.flatMap { number in episode.airDate.map { (number, $0) } } },

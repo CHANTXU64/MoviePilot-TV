@@ -410,7 +410,10 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
 
   /// 换成最新的代际，内容和加载状态不变。海报墙只接受更新的列表：几份列表轮流用同一个海报墙时，
   /// 换回来的那份要先调用，否则图片不加载，也只显示前几排。
-  func renewListIdentity() { listIdentity = listIdentity.advanced() }
+  func renewListIdentity() {
+    guard !isRetired else { return }
+    listIdentity = listIdentity.advanced()
+  }
 
   /// 就地换掉已加载的条目，不改变顺序、页游标和加载状态。
   func reviseItems(_ revise: (ItemType) -> ItemType) {
@@ -420,9 +423,28 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
 
   /// 就地增删已加载的条目，不改变页游标和加载状态。
   /// 服务端列表因此错开的位置由取数器自己处理，只用于忽略页游标的分页器。
-  func editItems(_ edit: (inout [ItemType]) -> Void) {
+  /// 调用方已确认是否到底或已拿到权威空结果时，可同步更新 `hasMore` 与错误态。
+  func editItems(
+    hasMore newHasMore: Bool? = nil,
+    clearsError: Bool = false,
+    _ edit: (inout [ItemType]) -> Void
+  ) {
     guard !isRetired else { return }
     edit(&items)
+    if let newHasMore {
+      hasMore = newHasMore
+      if !newHasMore {
+        pendingAutoRetryTask?.cancel()
+        pendingAutoRetryTask = nil
+      }
+    }
+    if clearsError {
+      consecutiveErrorCount = 0
+      lastAutoRetryAt = nil
+      clearErrorState()
+      pendingAutoRetryTask?.cancel()
+      pendingAutoRetryTask = nil
+    }
   }
 
   /// 将下一次加载的页游标向后推进指定页数。

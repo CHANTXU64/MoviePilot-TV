@@ -18,8 +18,9 @@ struct SubscriptionCalendarView<Card: View>: View {
   @State private var region = Region.strip
   /// 海报里最后停过的位置（`SubscriptionCalendarDay.focusIDs`）；在日期条上换了天就清掉。
   @State private var lastCard: String?
-  /// 上次换天之前停在第几张海报；滑过去的路上它们还看得见，先留着。
+  /// 上次换天之前停在第几张海报；滑过去的路上它们还看得见，滑完或进海报后清空。
   @State private var slideOrigin: Int?
+  @State private var slideCleanup: Task<Void, Never>?
   @State private var stripPosition: ScrollPosition
   @State private var shelfPosition: ScrollPosition
   @FocusState private var focusedDate: String?
@@ -55,11 +56,12 @@ struct SubscriptionCalendarView<Card: View>: View {
       guard let date else { return }
       region = .strip
       guard date != selection else { return }
-      select(date)
+      select(date, keepsSlideOrigin: true)
       withAnimation(Self.scrollAnimation) { scrollShelfToSelection() }
     }
     .onChange(of: focusedCard) { _, id in
       guard let id, let day = schedule.days.first(where: { $0.focusIDs.contains(id) }) else { return }
+      clearSlideOrigin()
       region = .shelf
       lastCard = id
       selection = day.date
@@ -70,6 +72,7 @@ struct SubscriptionCalendarView<Card: View>: View {
       }
     }
     .onChange(of: schedule) { old, new in scheduleChanged(from: old, to: new) }
+    .onDisappear { clearSlideOrigin() }
   }
 
   /// 日期条和海报用同一个，两边一起动。
@@ -79,8 +82,26 @@ struct SubscriptionCalendarView<Card: View>: View {
 
   private func focusStrip() { focusedDate = selection }
 
-  private func select(_ date: String) {
-    slideOrigin = anchorIndex
+  private func clearSlideOrigin() {
+    slideCleanup?.cancel()
+    slideCleanup = nil
+    slideOrigin = nil
+  }
+
+  private func select(_ date: String, keepsSlideOrigin: Bool) {
+    slideCleanup?.cancel()
+    slideCleanup = nil
+    if keepsSlideOrigin {
+      slideOrigin = anchorIndex
+      slideCleanup = Task {
+        try? await Task.sleep(for: .milliseconds(350))
+        guard !Task.isCancelled else { return }
+        slideOrigin = nil
+        slideCleanup = nil
+      }
+    } else {
+      slideOrigin = nil
+    }
     selection = date
     lastCard = nil
   }
@@ -110,7 +131,7 @@ struct SubscriptionCalendarView<Card: View>: View {
   /// 焦点先到日期条上的今天，那一格一直都在；原来在海报里的，再进到海报里。
   private func returnToToday() {
     let wasInShelf = region == .shelf
-    select(schedule.today)
+    select(schedule.today, keepsSlideOrigin: false)
     focusedDate = schedule.today
     scrollShelfToSelection()
     guard wasInShelf else { return }
@@ -119,6 +140,7 @@ struct SubscriptionCalendarView<Card: View>: View {
 
   /// 订阅有增减时前面几天会变宽变窄，两边都重新对齐；选中那天的位置没变就不动。
   private func scheduleChanged(from old: SubscriptionCalendarSchedule, to new: SubscriptionCalendarSchedule) {
+    clearSlideOrigin()
     let (oldSelection, oldCard) = (selection, lastCard)
     // 过了零点，或选中的那天已经没有更新：回到今天。
     if old.today != new.today || new.index(of: selection) == nil { selection = new.today }

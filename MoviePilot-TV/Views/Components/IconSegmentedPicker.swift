@@ -44,7 +44,8 @@ private struct IconSegmentedControl: UIViewRepresentable {
 
   func updateUIView(_ control: TintedSegmentedControl, context: UIViewRepresentableContext<IconSegmentedControl>) {
     control.onSelect = onSelect
-    control.show(items, scale: context.environment.displayScale)
+    control.show(
+      items, scale: context.environment.displayScale, dynamicTypeSize: context.environment.dynamicTypeSize)
     let index = selectedIndex ?? UISegmentedControl.noSegment
     if control.selectedSegmentIndex != index { control.selectedSegmentIndex = index }
     control.updateTints()
@@ -55,36 +56,51 @@ private struct IconSegmentedControl: UIViewRepresentable {
   final class TintedSegmentedControl: UISegmentedControl {
     var onSelect: ((Int) -> Void)?
     private var items: [Item] = []
+    private var renderedScale: CGFloat?
+    private var renderedDynamicTypeSize: DynamicTypeSize?
 
     init() {
       super.init(frame: .zero)
       // 弹窗盖上来时系统会把着色变灰。
       tintAdjustmentMode = .normal
       addTarget(self, action: #selector(selectionChanged), for: .valueChanged)
-      // `didUpdateFocus` 只在焦点进出整个控件时调用，格与格之间移动要靠这个通知。
-      NotificationCenter.default.addObserver(
-        self, selector: #selector(updateTints), name: UIFocusSystem.didUpdateNotification, object: nil)
     }
 
     @available(*, unavailable)
     required init?(coder _: NSCoder) { fatalError() }
 
     // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
-    nonisolated deinit {}
+    nonisolated deinit { NotificationCenter.default.removeObserver(self) }
 
-    func show(_ newItems: [Item], scale: CGFloat) {
-      guard newItems != items else { return }
+    override func didMoveToWindow() {
+      super.didMoveToWindow()
+      let center = NotificationCenter.default
+      center.removeObserver(self, name: UIFocusSystem.didUpdateNotification, object: nil)
+      guard window != nil else { return }
+      // `didUpdateFocus` 只在焦点进出整个控件时调用，格与格之间移动要靠这个通知。
+      center.addObserver(
+        self, selector: #selector(focusDidUpdate(_:)), name: UIFocusSystem.didUpdateNotification, object: nil)
+      updateTints()
+    }
+
+    func show(_ newItems: [Item], scale: CGFloat, dynamicTypeSize: DynamicTypeSize) {
+      func image(_ item: Item) -> UIImage {
+        IconSegmentImage.image(title: item.title, symbol: item.symbol, scale: scale, dynamicTypeSize: dynamicTypeSize)
+      }
       // 只增删变了的，焦点所在的那一格不动。
       for change in newItems.difference(from: items) {
         switch change {
-        case .remove(let index, _, _):
-          removeSegment(at: index, animated: false)
-        case .insert(let index, let item, _):
-          insertSegment(
-            with: IconSegmentImage.image(title: item.title, symbol: item.symbol, scale: scale), at: index, animated: false)
+        case .remove(let index, _, _): removeSegment(at: index, animated: false)
+        case .insert(let index, let item, _): insertSegment(with: image(item), at: index, animated: false)
         }
       }
       items = newItems
+      // 字号变了才整排重画，平时不换图。
+      if renderedScale != nil, renderedScale != scale || renderedDynamicTypeSize != dynamicTypeSize {
+        for (index, item) in items.enumerated() { setImage(image(item), forSegmentAt: index) }
+      }
+      renderedScale = scale
+      renderedDynamicTypeSize = dynamicTypeSize
     }
 
     @objc private func selectionChanged() {
@@ -97,9 +113,20 @@ private struct IconSegmentedControl: UIViewRepresentable {
       updateTints()
     }
 
-    @objc func updateTints() {
+    @objc private func focusDidUpdate(_ notification: Notification) {
+      if let context = notification.userInfo?[UIFocusSystem.focusUpdateContextUserInfoKey] as? UIFocusUpdateContext {
+        let affectsSelf =
+          context.previouslyFocusedView?.isDescendant(of: self) == true
+          || context.nextFocusedView?.isDescendant(of: self) == true
+        guard affectsSelf else { return }
+      }
+      updateTints()
+    }
+
+    func updateTints() {
       let segments = focusableDescendants(of: self)
         .sorted { $0.convert($0.bounds, to: self).minX < $1.convert($1.bounds, to: self).minX }
+      guard segments.count == numberOfSegments else { return }
       for (index, segment) in segments.enumerated() {
         let color = Self.color(isSelected: index == selectedSegmentIndex, isFocused: segment.isFocused)
         if segment.tintColor != color { segment.tintColor = color }
@@ -126,12 +153,13 @@ private enum IconSegmentImage {
     let title: String
     let symbol: String
     let scale: CGFloat
+    let dynamicTypeSize: DynamicTypeSize
   }
 
   private static var cache: [Key: UIImage] = [:]
 
-  static func image(title: String, symbol: String, scale: CGFloat) -> UIImage {
-    let key = Key(title: title, symbol: symbol, scale: scale)
+  static func image(title: String, symbol: String, scale: CGFloat, dynamicTypeSize: DynamicTypeSize) -> UIImage {
+    let key = Key(title: title, symbol: symbol, scale: scale, dynamicTypeSize: dynamicTypeSize)
     if let image = cache[key] { return image }
     let label = HStack(spacing: 12) {
       Image(systemName: symbol)
@@ -140,6 +168,7 @@ private enum IconSegmentImage {
     .font(.body.weight(.medium))
     .foregroundStyle(.white)
     .padding(.horizontal, 30)
+    .environment(\.dynamicTypeSize, dynamicTypeSize)
     // 类型擦除的原因见 `AppBackground.renderedImage`。
     let renderer = ImageRenderer(content: AnyView(label))
     renderer.scale = scale

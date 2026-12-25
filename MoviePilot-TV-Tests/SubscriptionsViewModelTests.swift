@@ -105,6 +105,44 @@ final class SubscriptionsViewModelTests: XCTestCase {
     XCTAssertEqual(viewModel.card(id: "1")?.status.group, .noResource, "读到了没有任务才算下载结束")
   }
 
+  /// 全部损坏的下载回包不能当成「没有任务」清掉已有进度；全是无媒体的手动种子才是合法空结果。
+  func testDownloadsKeepPreviousProgressOnCorruptPayloadAndAcceptManualOnly() async {
+    respondWithLists()
+    let viewModel = makeViewModel(makeService())
+    await viewModel.loadData()
+    await viewModel.loadCalendar()
+
+    stub.respond(
+      "/download", #"{"success":true,"data":[{"media":{"type":"电视剧","tmdbid":100,"season":"S01"},"progress":42.0}]}"#)
+    await viewModel.refreshDownloads()
+    XCTAssertEqual(viewModel.card(id: "1")?.status.text(isMovie: false), "下载中 42%")
+
+    for broken in [#"{"success":true,"data":[{"media":"broken"}]}"#, #"{"success":true,"data":[123]}"#] {
+      stub.respond("/download", broken)
+      await viewModel.refreshDownloads()
+      XCTAssertEqual(viewModel.card(id: "1")?.status.text(isMovie: false), "下载中 42%", broken)
+    }
+
+    stub.respond("/download", #"{"success":true,"data":[{"title":"手动添加"},{"media":null}]}"#)
+    await viewModel.refreshDownloads()
+    XCTAssertEqual(viewModel.card(id: "1")?.status.group, .noResource)
+  }
+
+  /// 缺少季号与第 0 季（特别篇）不能折叠成同一个日历键。
+  func testCalendarKeyDistinguishesMissingSeasonFromSeasonZero() async {
+    let withoutSeason = #"{"id":1,"name":"某剧","type":"电视剧","media_source":"tmdb","media_id":"100","state":"R"}"#
+    let seasonZero = #"{"id":1,"name":"某剧","type":"电视剧","season":0,"media_source":"tmdb","media_id":"100","state":"R"}"#
+    stub.respond("/subscribe", #"{"success":true,"data":[\#(withoutSeason)]}"#)
+    let viewModel = makeViewModel(makeService())
+    await viewModel.loadData()
+    let keyWithoutSeason = viewModel.calendarKey
+
+    stub.respond("/subscribe", #"{"success":true,"data":[\#(seasonZero)]}"#)
+    await viewModel.refreshSubscriptions(forceRefresh: true)
+    XCTAssertNotNil(keyWithoutSeason)
+    XCTAssertNotEqual(viewModel.calendarKey, keyWithoutSeason)
+  }
+
   func testCalendarFailureKeepsCardsUsable() async {
     respondWithLists()
     stub.handler = nil
@@ -140,6 +178,41 @@ final class SubscriptionsViewModelTests: XCTestCase {
     XCTAssertEqual(viewModel.card(id: "3")?.status, .waiting(hasVersion: false))
   }
 
+  /// 旧的日历请求在订阅列表变化后才返回，不能覆盖新订阅的日历结果，也不能误把新状态打回失败。
+  func testStaleCalendarLoadDoesNotOverwriteNewerCalendarKey() async throws {
+    stub.respond("/subscribe", #"{"success":true,"data":[\#(Self.show)]}"#)
+    stub.respond(
+      "/subscribe/calendar",
+      #"{"success":true,"data":{"total":1,"items":[{"date":"2026-12-17","episodes":[{"episode_number":5}],"subscribe":{"id":1}}]}}"#
+    )
+    let viewModel = makeViewModel(makeService())
+    await viewModel.loadData()
+
+    let gate = SubscriptionPageGate()
+    stub.beforeRespond = { request in
+      guard request.path == "/subscribe/calendar", gate.claimOnce() else { return nil }
+      return { gate.wait() }
+    }
+    defer { gate.release() }
+
+    let staleLoad = Task { await viewModel.loadCalendar() }
+    try await waitUntil { gate.isHeld }
+
+    let added =
+      #"{"id":3,"name":"新剧","type":"电视剧","season":1,"media_source":"tmdb","media_id":"300","state":"R","total_episode":8,"lack_episode":8}"#
+    stub.respond("/subscribe", #"{"success":true,"data":[\#(Self.show),\#(added)]}"#)
+    await viewModel.refreshSubscriptions(forceRefresh: true)
+    await viewModel.loadCalendar()
+    XCTAssertEqual(viewModel.card(id: "3")?.status, .waiting(hasVersion: false))
+
+    gate.release()
+    _ = await staleLoad.value
+    XCTAssertFalse(gate.didTimeout)
+    XCTAssertEqual(viewModel.card(id: "3")?.status, .waiting(hasVersion: false), "旧日历不能把新订阅打回检查中")
+    XCTAssertEqual(
+      viewModel.card(id: "1")?.status, .noResource(missing: SubscriptionMissingEpisodes(numbers: [5], isExact: true)))
+  }
+
   func testPageModeIsRememberedPerAccount() {
     let service = makeService()
     let viewModel = makeViewModel(service)
@@ -154,8 +227,11 @@ final class SubscriptionsViewModelTests: XCTestCase {
   }
 
   func testOldBackendsAreNotAskedForTheCalendar() async {
-    respondWithLists()
-    for (version, supported) in [("v2.15.6", false), ("v3.2.0", false), ("v3.2.1", true)] {
+    for (version, supported) in [
+      ("", false), ("dev", false), ("v2.15.6", false), ("v3.2.0", false), ("v3.2.1", true), ("v3.2.1-1", true),
+    ] {
+      stub.reset()
+      respondWithLists()
       let viewModel = makeViewModel(makeService(version: version))
       await viewModel.loadData()
       XCTAssertEqual(viewModel.calendarKey != nil, supported, version)
@@ -163,6 +239,52 @@ final class SubscriptionsViewModelTests: XCTestCase {
       await viewModel.loadCalendar()
       XCTAssertEqual(stub.queries("/subscribe/calendar").isEmpty, !supported, version)
     }
+  }
+
+  /// 电影日历日期从 v3.3.6 起才是数字发行日；更低版本是院线首映日，过去日期在卡片和日历上都不应报缺资源。
+  func testMovieCalendarPastDateRequiresDigitalReleaseVersion() async {
+    let activeMovie =
+      #"{"id":2,"name":"某片","type":"电影","year":"2026","media_source":"tmdb","media_id":"200","state":"R","execution_status":{"state":"completed","submitted_count":0}}"#
+    for (version, treatsAsOverdue) in [
+      ("v3.2.1", false), ("v3.3.5", false), ("v3.3.6", true), ("v3.3.6-1", true), ("v3.3.7", true),
+    ] {
+      stub.reset()
+      stub.respond("/subscribe", #"{"success":true,"data":[\#(activeMovie)]}"#)
+      stub.handler = { path, query in
+        guard path == "/subscribe/calendar" else { return nil }
+        return query["start"] == "2026-11-24"
+          ? #"{"success":true,"data":{"total":1,"items":[{"date":"2026-12-20","subscribe":{"id":2}}]}}"#
+          : #"{"success":true,"data":{"total":0,"items":[]}}"#
+      }
+      let viewModel = makeViewModel(makeService(version: version))
+      await viewModel.loadData()
+      await viewModel.loadCalendar()
+      XCTAssertEqual(
+        viewModel.card(id: "2")?.status,
+        treatsAsOverdue ? .noResource(missing: nil) : .waiting(hasVersion: false),
+        version)
+      guard case .loaded(let schedule) = viewModel.calendar else {
+        XCTFail("应加载日历: \(version)")
+        continue
+      }
+      let calendarItem = schedule.days.first { $0.date == "2026-12-20" }?.items.first
+      XCTAssertEqual(calendarItem?.state, treatsAsOverdue ? .missing : .upcoming, version)
+    }
+  }
+
+  /// 媒体库是共用的：妈妈订的剧由别人手动补下，卡片也写「下载中」。
+  func testDownloadsStartedByOthersCountForTheSubscription() async {
+    let momsShow =
+      #"{"id":1,"name":"某剧","type":"电视剧","season":1,"media_source":"tmdb","media_id":"100","state":"R","username":"mom","total_episode":12,"lack_episode":12}"#
+    stub.respond("/subscribe", #"{"success":true,"data":[\#(momsShow)]}"#)
+    stub.respond(
+      "/download",
+      #"{"success":true,"data":[{"media":{"type":"电视剧","media_source":"tmdb","media_id":"100","season":"S01"},"progress":40.0,"username":"me","userid":"31"}]}"#
+    )
+    let viewModel = makeViewModel(makeService(version: "v3.2.0"))
+    await viewModel.loadData()
+    await viewModel.refreshDownloads()
+    XCTAssertEqual(viewModel.card(id: "1")?.status.text(isMovie: false), "下载中 40%")
   }
 
   func testSelectionReturnsToAllWhenItsTileDisappears() async {
@@ -264,15 +386,21 @@ final class SubscriptionsViewModelTests: XCTestCase {
 
   func testPanelReportsActivityFailureAndSkipsOldBackends() async throws {
     let subscribe = try subscribe()
-    let panel = makePanel(makeService())
-    await panel.load(subscribe)
-    guard case .failed = panel.activityState else { return XCTFail("读不到应写明失败") }
+    for version in ["v3.1.5", "v3.1.5-1", "v3.3.7"] {
+      stub.reset()
+      let panel = makePanel(makeService(version: version))
+      await panel.load(subscribe)
+      guard case .failed = panel.activityState else { return XCTFail("读不到应写明失败: \(version)") }
+      XCTAssertFalse(stub.queries("/subscribe/1/activity").isEmpty, version)
+    }
 
-    stub.reset()
-    let old = makePanel(makeService(version: "v3.1.4"))
-    await old.load(subscribe)
-    XCTAssertEqual(old.activityState, .unsupported)
-    XCTAssertTrue(stub.queries("/subscribe/1/activity").isEmpty)
+    for version in ["", "dev", "v3.1.4"] {
+      stub.reset()
+      let old = makePanel(makeService(version: version))
+      await old.load(subscribe)
+      XCTAssertEqual(old.activityState, .unsupported, version)
+      XCTAssertTrue(stub.queries("/subscribe/1/activity").isEmpty, version)
+    }
   }
 
   /// 订阅记录和缺失集数对得上时不用再核对文件；对不上才查。
@@ -286,6 +414,66 @@ final class SubscriptionsViewModelTests: XCTestCase {
     XCTAssertTrue(stub.queries("/subscribe/files/1").isEmpty)
     await panel.load(try subscribe(Self.show.replacingOccurrences(of: "[1,2,3,4]", with: "[2]")))
     XCTAssertEqual(panel.obtainedEpisodes, [1])
+  }
+
+  /// 面板开着期间订阅被重置、换季或换来源时，旧的文件核对结果和 TMDB 播出日期必须清空。
+  func testPanelClearsStaleEpisodesAndAirDatesWhenSubscriptionResetsOrChangesSource() async throws {
+    stub.respond("/subscribe/files/1", #"""
+      {"success":true,"data":{"episodes":{"1":{"download":[],"library":[{"path":"/a"}]}}}}
+      """#)
+    stub.respond("/tmdb/100/1", #"""
+      {"success":true,"data":[{"episode_number":1,"air_date":"2026-12-10"},{"episode_number":2,"air_date":"2026-12-17"}]}
+      """#)
+    let panel = makePanel(makeService(version: "v3.1.4"))
+    let inLibrary = try subscribe(Self.show.replacingOccurrences(of: "[1,2,3,4]", with: "[2]"))
+    await panel.load(inLibrary)
+    XCTAssertEqual(panel.obtainedEpisodes, [1])
+    XCTAssertEqual(panel.airDates, [1: "2026-12-10", 2: "2026-12-17"])
+
+    // 重置后记录和缺集数对得上，不能残留重置前的已下载集号。
+    let resetShow = try subscribe(#"""
+      {"id":1,"name":"某剧","type":"电视剧","season":1,"media_source":"tmdb","media_id":"100","state":"R",
+       "total_episode":12,"lack_episode":12,"note":[]}
+      """#)
+    await panel.load(resetShow)
+    XCTAssertNil(panel.obtainedEpisodes)
+    XCTAssertEqual(panel.airDates, [1: "2026-12-10", 2: "2026-12-17"])
+
+    // 换来源为豆瓣后没有 TMDB 播出日期，旧的日期必须清空。
+    let doubanShow = try subscribe(#"""
+      {"id":1,"name":"某剧","type":"电视剧","season":1,"media_source":"douban","media_id":"999","state":"R",
+       "total_episode":12,"lack_episode":12,"note":[]}
+      """#)
+    await panel.load(doubanShow)
+    XCTAssertTrue(panel.airDates.isEmpty)
+  }
+
+  /// 活动加载失败后重读能恢复；刷新时单独查最近搜索临时失败，不能清掉已展示的搜索原因。
+  func testPanelKeepsLatestSearchWhenSearchSubrequestFailsOnRefreshAndRecoversFromError() async throws {
+    let subscribe = try subscribe()
+    let panel = makePanel(makeService())
+    await panel.load(subscribe)
+    guard case .failed = panel.activityState else { return XCTFail("首次失败应进入失败态") }
+
+    stub.handler = { path, query in
+      guard path == "/subscribe/1/activity" else { return nil }
+      if query["kind"] == "search" {
+        return #"{"success":true,"data":{"items":[{"event_id":"s","kind":"search","status":"empty","started_at":"2026-12-01T10:00:00Z","counts":{"related":12}}]}}"#
+      }
+      return Self.activity(1...2, next: nil)
+    }
+
+    await panel.load(subscribe)
+    XCTAssertEqual(panel.activityState, .loaded)
+    XCTAssertEqual(panel.latestSearch?.unsuitableCount, 12)
+
+    stub.handler = { path, query in
+      guard path == "/subscribe/1/activity" else { return nil }
+      return query["kind"] == "search" ? nil : Self.activity(1...2, next: nil)
+    }
+    await panel.load(subscribe)
+    XCTAssertEqual(panel.activityState, .loaded)
+    XCTAssertEqual(panel.latestSearch?.unsuitableCount, 12, "子请求临时失败不能抹掉已有的搜索原因")
   }
 
   // MARK: - 历史
@@ -459,6 +647,7 @@ final class SubscriptionsViewModelTests: XCTestCase {
       await history.load()
       XCTAssertTrue(history.hasError)
       XCTAssertFalse(sawLoading)
+      XCTAssertFalse(history.isLoading)
       observation.cancel()
 
       serveMovieHistory(recovered)
@@ -575,6 +764,95 @@ final class SubscriptionsViewModelTests: XCTestCase {
     XCTAssertEqual(ids(history), [7], "记录还在")
   }
 
+  /// 正在重新订阅时不能吞掉同条记录的删除；无法定位列表的未知类型记录也不能静默报删除成功。
+  func testHistoryResubscribeDoesNotBlockDeletionAndUnknownTypeFailsClosed() async throws {
+    serveMovieHistory([7])
+    stub.respond("/subscribe", #"{"success":true,"data":{"id":12}}"#)
+    stub.respond("/subscribe/history/7", #"{"success":true,"data":{"status":"deleted"}}"#)
+    let history = makeHistory(makeService())
+    history.select(.movie)
+    await history.load()
+    let record = try XCTUnwrap(history.cards.first?.history)
+
+    let gate = SubscriptionPageGate()
+    stub.beforeRespond = { request in
+      guard request.method == "POST", request.path == "/subscribe" else { return nil }
+      return { gate.holdOnce() }
+    }
+    defer { gate.release() }
+
+    let resubscribeTask = Task { try await history.resubscribe(record) }
+    try await waitUntil { gate.isHeld }
+
+    let deleted = try await history.delete(record)
+    XCTAssertTrue(deleted.success)
+    XCTAssertEqual(stub.requests("/subscribe/history/7").map(\.method), ["DELETE"])
+    XCTAssertTrue(history.cards.isEmpty)
+
+    gate.release()
+    let resubscribed = try await resubscribeTask.value
+    XCTAssertTrue(resubscribed)
+    XCTAssertFalse(gate.didTimeout, "删除应在重新订阅仍在途时完成")
+
+    let unknown = try JSONDecoder().decode(SubscriptionHistoryRecord.self, from: Data(Self.record(99, type: "音乐").utf8))
+    let rejected = try await history.delete(unknown)
+    XCTAssertFalse(rejected.success)
+    XCTAssertTrue(stub.requests("/subscribe/history/99").isEmpty)
+  }
+
+  /// 切回历史重读第一页在途时，若并发刷新已完成或会话已失效，迟到的旧响应不能覆写新列表。
+  func testHistoryFirstPageIgnoresStaleResponseAfterRefreshAndSessionInvalidation() async throws {
+    serveMovieHistory([2, 1])
+    let history = makeHistory(makeService())
+    history.select(.movie)
+    await history.load()
+    XCTAssertEqual(ids(history), [2, 1])
+
+    let refreshGate = SubscriptionPageGate()
+    stub.beforeRespond = { request in
+      guard request.path == "/subscribe/history/电影", refreshGate.claimOnce() else { return nil }
+      return { refreshGate.wait() }
+    }
+    defer { refreshGate.release() }
+
+    let staleLoad = Task { await history.load() }
+    try await waitUntil { refreshGate.isHeld }
+
+    serveMovieHistory([3, 2, 1])
+    history.retry()
+    try await waitUntil { !history.isLoading && self.ids(history) == [3, 2, 1] }
+
+    refreshGate.release()
+    await staleLoad.value
+    XCTAssertFalse(refreshGate.didTimeout, "并发刷新应在旧请求释放前完成")
+    XCTAssertEqual(ids(history), [3, 2, 1], "旧第一页不能覆盖已完成的重新刷新")
+
+    // 会话失效后迟到的第一页也不能写回。
+    stub.beforeRespond = nil
+    serveMovieHistory([2, 1])
+    let invalidatedService = makeService()
+    let invalidatedHistory = makeHistory(invalidatedService)
+    invalidatedHistory.select(.movie)
+    await invalidatedHistory.load()
+    XCTAssertEqual(ids(invalidatedHistory), [2, 1])
+
+    let sessionGate = SubscriptionPageGate()
+    serveMovieHistory([4, 3, 2, 1])
+    stub.beforeRespond = { request in
+      guard request.path == "/subscribe/history/电影", sessionGate.claimOnce() else { return nil }
+      return { sessionGate.wait() }
+    }
+    defer { sessionGate.release() }
+
+    let staleSessionLoad = Task { await invalidatedHistory.load() }
+    try await waitUntil { sessionGate.isHeld }
+    invalidatedService.invalidate()
+    sessionGate.release()
+    await staleSessionLoad.value
+    XCTAssertFalse(sessionGate.didTimeout)
+    XCTAssertEqual(ids(invalidatedHistory), [2, 1], "会话失效后旧响应不能写入")
+  }
+
   func testHistoryPanelReadsActivityByHistoryID() async throws {
     stub.respond("/subscribe/1/activity", Self.activity(1...3, next: "older"))
     let now = now
@@ -586,6 +864,107 @@ final class SubscriptionsViewModelTests: XCTestCase {
     XCTAssertEqual(stub.queries("/subscribe/1/activity").map { $0["history"] }, ["true", "true"])
     XCTAssertTrue(stub.queries("/subscribe/files/1").isEmpty)
   }
+
+  /// 翻页出错后，若外部把历史删成不足一页或全部删空，对账应清除错误态并停止多余翻页；
+  /// 本地把残余条目删空时，若此前翻页出错未确认到底，应重新刷新。
+  func testHistoryReconcileToShortOrEmptyPageClearsPagingErrorAndStopsLoadingMore() async throws {
+    serveMovieHistory(Array((1...40).reversed()))
+    let history = makeHistory(makeService())
+    history.select(.movie)
+    await history.load()
+
+    stub.handler = nil
+    try await loadNextPage(history)
+    XCTAssertTrue(history.hasError)
+
+    // 外部删成 20 条（不足一页）：清掉旧翻页错误且已到底，聚焦末尾不再多发 page=1。
+    serveMovieHistory(Array((1...20).reversed()))
+    await history.load()
+    XCTAssertEqual(ids(history), Array((1...20).reversed()))
+    XCTAssertFalse(history.hasError)
+    let requestsAfterShort = stub.queries("/subscribe/history/电影").count
+    history.loadMore(history.cards.last?.id)
+    try await Task.sleep(for: .milliseconds(50))
+    XCTAssertEqual(stub.queries("/subscribe/history/电影").count, requestsAfterShort, "不足一页对账后不应再请求")
+
+    // 翻页失败后外部删空：不能把合法空态显示成加载失败。
+    serveMovieHistory(Array((1...40).reversed()))
+    history.retry()
+    try await waitUntil { !history.isLoading && self.ids(history).count == 30 }
+    stub.handler = nil
+    try await loadNextPage(history)
+    XCTAssertTrue(history.hasError)
+    serveMovieHistory([])
+    await history.load()
+    XCTAssertTrue(history.cards.isEmpty)
+    XCTAssertFalse(history.hasError)
+
+    // 翻页连续失败到终态后在本地删光当前页，应重新刷新确认服务端状态。
+    let single = makeHistory(makeService())
+    single.select(.movie)
+    serveMovieHistory(Array((1...31).reversed()))
+    await single.load()
+    stub.handler = nil
+    for _ in 0..<3 { try await loadNextPage(single) }
+    XCTAssertTrue(single.hasError)
+    serveMovieHistory([1])
+    for id in ids(single) {
+      stub.respond("/subscribe/history/\(id)", #"{"success":true}"#)
+      let record = try XCTUnwrap(single.card(id: "history-\(id)")?.history)
+      _ = try await single.delete(record)
+    }
+    try await waitUntil { !single.isLoading && !single.hasError && self.ids(single) == [1] }
+  }
+
+  /// 异常服务端反复返回同一批已知记录时，历史翻页应在上限处停止，不陷入死循环。
+  func testHistoryPagingStopsWhenServerRepeatsKnownPages() async throws {
+    let repeated = Array((1...30).reversed()).map { Self.record($0) }.joined(separator: ",")
+    stub.respond("/subscribe/history/电影", #"{"success":true,"data":[\#(repeated)]}"#)
+    let history = makeHistory(makeService())
+    history.select(.movie)
+    await history.load()
+    XCTAssertEqual(ids(history).count, 30)
+
+    try await loadNextPage(history)
+    let totalRequests = stub.queries("/subscribe/history/电影").count
+    XCTAssertEqual(totalRequests, 21, "首次 1 次加最多连续跳过 20 页重复后应停止")
+    history.loadMore(history.cards.last?.id)
+    try await Task.sleep(for: .milliseconds(50))
+    XCTAssertEqual(stub.queries("/subscribe/history/电影").count, totalRequests, "达到上限判到底后不再请求")
+  }
+}
+
+private final class SubscriptionPageGate: @unchecked Sendable {
+  private let lock = NSLock()
+  private let semaphore = DispatchSemaphore(value: 0)
+  private var claimed = false
+  private var held = false
+  private var timedOut = false
+
+  var isHeld: Bool { lock.withLock { held } }
+  var didTimeout: Bool { lock.withLock { timedOut } }
+
+  func claimOnce() -> Bool {
+    lock.withLock {
+      guard !claimed else { return false }
+      claimed = true
+      return true
+    }
+  }
+
+  func holdOnce() {
+    guard claimOnce() else { return }
+    wait()
+  }
+
+  func wait() {
+    lock.withLock { held = true }
+    if semaphore.wait(timeout: .now() + 5) == .timedOut {
+      lock.withLock { timedOut = true }
+    }
+  }
+
+  func release() { semaphore.signal() }
 }
 
 private final class SubscriptionPageStub: @unchecked Sendable {
@@ -602,6 +981,13 @@ private final class SubscriptionPageStub: @unchecked Sendable {
   private var fixed: [String: String] = [:]
   private var custom: Handler?
   private var missing: String?
+  private var hook: (@Sendable (Request) -> (@Sendable () -> Void)?)?
+
+  /// 返回延迟闭包时，响应会在独立线程等待后再写回，不阻塞其他并发请求。
+  var beforeRespond: (@Sendable (Request) -> (@Sendable () -> Void)?)? {
+    get { lock.withLock { hook } }
+    set { lock.withLock { hook = newValue } }
+  }
 
   /// 这个路径返回 404。
   var missingPath: String? {
@@ -620,19 +1006,49 @@ private final class SubscriptionPageStub: @unchecked Sendable {
     requests(path).map(\.query)
   }
   func requests(_ path: String) -> [Request] { lock.withLock { recorded.filter { $0.path == path } } }
-  func reset() { lock.withLock { (recorded, fixed, custom, missing) = ([], [:], nil, nil) } }
+  func reset() { lock.withLock { (recorded, fixed, custom, missing, hook) = ([], [:], nil, nil, nil) } }
 
-  func respond(to request: Request) -> String? {
-    let handler = lock.withLock {
+  func prepare(_ request: Request) -> (body: String?, statusCode: Int, wait: (@Sendable () -> Void)?) {
+    let (handler, hook, missing) = lock.withLock {
       recorded.append(request)
-      return custom
+      return (custom, self.hook, self.missing)
     }
-    return handler?(request.path, request.query) ?? lock.withLock { fixed[request.path] }
+    let body = handler?(request.path, request.query) ?? lock.withLock { fixed[request.path] }
+    let statusCode = request.path == missing ? 404 : body == nil ? 502 : 200
+    return (body, statusCode, hook?(request))
+  }
+}
+
+private final class SubscriptionPageDeliveryBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var stopped = false
+  private let protocolInstance: URLProtocol
+  private let client: URLProtocolClient?
+
+  init(protocolInstance: URLProtocol, client: URLProtocolClient?) {
+    self.protocolInstance = protocolInstance
+    self.client = client
+  }
+
+  func stop() {
+    lock.withLock { stopped = true }
+  }
+
+  func deliver(url: URL, statusCode: Int, body: String?) {
+    guard !lock.withLock({ stopped }) else { return }
+    let response = HTTPURLResponse(
+      url: url, statusCode: statusCode, httpVersion: nil,
+      headerFields: ["Content-Type": "application/json"])!
+    client?.urlProtocol(protocolInstance, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(protocolInstance, didLoad: Data((body ?? #"{"message":"读取失败"}"#).utf8))
+    client?.urlProtocolDidFinishLoading(protocolInstance)
   }
 }
 
 private final class SubscriptionPageURLProtocol: URLProtocol {
   static let stub = SubscriptionPageStub()
+  private let boxLock = NSLock()
+  private var deliveryBox: SubscriptionPageDeliveryBox?
 
   override class func canInit(with request: URLRequest) -> Bool {
     request.url?.host == "subscription-page-tests.local"
@@ -644,17 +1060,23 @@ private final class SubscriptionPageURLProtocol: URLProtocol {
     let path = url.path.replacingOccurrences(of: "/api/v1", with: "")
     let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
     let query = Dictionary(items.map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { first, _ in first })
-    let body = Self.stub.respond(to: .init(
+    let (body, statusCode, wait) = Self.stub.prepare(.init(
       method: request.httpMethod ?? "GET", path: path, query: query, body: Self.bodyData(request)))
-    let response = HTTPURLResponse(
-      url: url, statusCode: path == Self.stub.missingPath ? 404 : body == nil ? 502 : 200, httpVersion: nil,
-      headerFields: ["Content-Type": "application/json"])!
-    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-    client?.urlProtocol(self, didLoad: Data((body ?? #"{"message":"读取失败"}"#).utf8))
-    client?.urlProtocolDidFinishLoading(self)
+    let box = SubscriptionPageDeliveryBox(protocolInstance: self, client: client)
+    boxLock.withLock { deliveryBox = box }
+    if let wait {
+      DispatchQueue.global().async {
+        wait()
+        box.deliver(url: url, statusCode: statusCode, body: body)
+      }
+    } else {
+      box.deliver(url: url, statusCode: statusCode, body: body)
+    }
   }
 
-  override func stopLoading() {}
+  override func stopLoading() {
+    boxLock.withLock { deliveryBox }?.stop()
+  }
 
   private static func bodyData(_ request: URLRequest) -> Data {
     guard let stream = request.httpBodyStream else { return request.httpBody ?? Data() }

@@ -41,8 +41,17 @@ final class SubscriptionStatusTests: XCTestCase {
     .resolve(subscribe, downloads: downloads, airings: airings, now: now)
   }
 
-  func testClockUsesShanghaiDays() {
-    XCTAssertEqual(SubscriptionCalendarClock.key(for: now), today)
+  func testClockFollowsGivenTimeZone() {
+    let shanghai = TimeZone(secondsFromGMT: 8 * 3600)!
+    let losAngeles = TimeZone(secondsFromGMT: -8 * 3600)!
+    XCTAssertEqual(SubscriptionCalendarClock.key(for: now, timeZone: shanghai), today)
+    XCTAssertEqual(SubscriptionCalendarClock.timeText(now, timeZone: shanghai), "20:00")
+    // 同一时刻在不同时区落到对应本地日期与时分：2026-12-23T16:30:00Z 在东八区是 24 日 00:30，在西八区仍是 23 日 08:30。
+    let midnightEdge = SubscriptionActivityEvent.date(from: "2026-12-23T16:30:00Z")!
+    XCTAssertEqual(SubscriptionCalendarClock.key(for: midnightEdge, timeZone: shanghai), "2026-12-24")
+    XCTAssertEqual(SubscriptionCalendarClock.timeText(midnightEdge, timeZone: shanghai), "00:30")
+    XCTAssertEqual(SubscriptionCalendarClock.key(for: midnightEdge, timeZone: losAngeles), "2026-12-23")
+    XCTAssertEqual(SubscriptionCalendarClock.timeText(midnightEdge, timeZone: losAngeles), "08:30")
     let texts = [0, 1, 2, 3, 4, 6, 7].map {
       SubscriptionCalendarClock.upcomingText(SubscriptionCalendarClock.key(byAdding: $0, to: today)!, today: today)
     }
@@ -132,6 +141,30 @@ final class SubscriptionStatusTests: XCTestCase {
       status(try movie(), airings: loaded([("2026-12-26", [])], id: 2)), .upcoming(day: "后天", episodes: []))
     XCTAssertEqual(status(try movie(), airings: loaded([("2026-12-20", [])], id: 2)), .noResource(missing: nil))
     XCTAssertEqual(status(try movie(), airings: loaded([], id: 2)), .waiting(hasVersion: false))
+
+    // 低于 v3.3.6 的电影日期是院线首映日：未来日期照常显示上映，过去日期不判没有合适资源（即便最近一次搜索添加数为 0）。
+    let zeroSearch = try movie(["execution_status": ["state": "completed", "submitted_count": 0]])
+    XCTAssertEqual(
+      SubscriptionStatus.resolve(
+        zeroSearch, downloads: [], airings: loaded([("2026-12-20", [])], id: 2), now: now,
+        movieDateIsDigitalRelease: false),
+      .waiting(hasVersion: false))
+    XCTAssertEqual(
+      SubscriptionStatus.resolve(
+        try movie(), downloads: [], airings: loaded([("2026-12-26", [])], id: 2), now: now,
+        movieDateIsDigitalRelease: false),
+      .upcoming(day: "后天", episodes: []))
+    // 窗口内无日期的老片搜到 0 个仍提醒。
+    XCTAssertEqual(
+      SubscriptionStatus.resolve(
+        zeroSearch, downloads: [], airings: loaded([], id: 2), now: now, movieDateIsDigitalRelease: false),
+      .noResource(missing: nil))
+    // 日历里低版本的过去院线电影不标成未下载。
+    let calendarMovie = SubscriptionCalendarItem(
+      card: card(try movie(), .waiting(hasVersion: false)), airing: airing("2026-12-20"), today: today,
+      movieDateIsDigitalRelease: false)
+    XCTAssertEqual(calendarMovie?.state, .upcoming)
+    XCTAssertNil(calendarMovie?.statusText)
   }
 
   func testSearchStates() throws {
@@ -362,7 +395,8 @@ final class SubscriptionStatusTests: XCTestCase {
       try event("created", "completed", at: "2026-12-21T10:00:00Z"),
       try event("unknown", "completed", at: "2026-12-21T09:00:00Z"),
     ]
-    let days = SubscriptionActivityDay.days(from: events, subscribedBy: "妈妈", now: now)
+    let days = SubscriptionActivityDay.days(
+      from: events, subscribedBy: "妈妈", now: now, timeZone: TimeZone(secondsFromGMT: 8 * 3600)!)
     XCTAssertEqual(days.map(\.title), ["今天", "昨天", "12月21日 周一"])
     XCTAssertEqual(days[0].rows.map(\.time), ["19:00", "18:00", "00:30"])
     XCTAssertEqual(days[0].rows.map(\.text), [
@@ -412,9 +446,10 @@ final class SubscriptionStatusTests: XCTestCase {
       try show(["total_episode": 5, "lack_episode": 4, "note": [1]]), airDates: dates, obtained: nil, today: today))
     XCTAssertEqual(grid.cells.map(\.state), [.obtained, .overdue, .airingToday, .upcoming, .upcoming])
 
-    // 库里原有的集只知道数量：没核对文件前不画，核对后按实际的集画。
+    // 库里原有的集只知道数量：没核对文件前或文件接口没返回任何额外集时不画，核对后按实际的集画。
     let inLibrary = try show(["total_episode": 5, "lack_episode": 3])
     XCTAssertNil(SubscriptionEpisodeGrid(inLibrary, airDates: dates, obtained: nil, today: today))
+    XCTAssertNil(SubscriptionEpisodeGrid(inLibrary, airDates: dates, obtained: [], today: today), "空文件列表不能画成全缺")
     XCTAssertEqual(
       SubscriptionEpisodeGrid(inLibrary, airDates: dates, obtained: [1, 2], today: today)?.cells.prefix(2).map(\.state),
       [.obtained, .obtained])

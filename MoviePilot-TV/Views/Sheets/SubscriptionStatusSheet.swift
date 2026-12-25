@@ -22,6 +22,7 @@ struct SubscriptionStatusSheet: View {
   @State private var runningAction: Action?
   @State private var failure: String?
   @State private var deletingCard: SubscriptionCardItem?
+  @State private var activityRetryCount = 0
   @FocusState private var focusedAction: Action?
 
   static let sidebarWidth: CGFloat = 380
@@ -95,7 +96,19 @@ struct SubscriptionStatusSheet: View {
   private var refreshKey: [String] {
     let search = subscribe.execution_status
     return [
-      subscribe.state, subscribe.last_update, subscribe.lack_episode.map(String.init), search?.updated_at, search?.state,
+      subscribe.type,
+      subscribe.media_source,
+      subscribe.media_id,
+      subscribe.season.map(String.init),
+      subscribe.episode_group,
+      subscribe.total_episode.map(String.init),
+      subscribe.start_episode.map(String.init),
+      subscribe.state,
+      subscribe.last_update,
+      subscribe.lack_episode.map(String.init),
+      search?.updated_at,
+      search?.state,
+      String(activityRetryCount),
     ].map { $0 ?? "" }
   }
 
@@ -197,7 +210,7 @@ struct SubscriptionStatusSheet: View {
     }
     return SheetActionButton(
       title: title, systemImage: symbol, loadingTitle: title, isLoading: runningAction == action,
-      isDisabled: current == nil && action != .detail
+      isDisabled: (current == nil && action != .detail) || (runningAction != nil && runningAction != action)
     ) {
       perform(action)
     }
@@ -314,11 +327,14 @@ struct SubscriptionStatusSheet: View {
     case .loading:
       section("最近活动") { ProgressView() }
     case .failed(let message):
-      section("最近活动") {
+      VStack(alignment: .leading, spacing: 20) {
+        Text("最近活动").font(.headline)
         Text(message)
           .font(.callout)
           .foregroundStyle(.secondary)
+        Button("重试") { activityRetryCount += 1 }
       }
+      .frame(maxWidth: .infinity, alignment: .leading)
     case .loaded:
       if model.days.isEmpty, !model.hasMore, card.history != nil, trimmedNonEmpty([subscribe.description]) != nil {
         overview

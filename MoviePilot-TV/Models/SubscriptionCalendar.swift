@@ -1,20 +1,25 @@
 import Foundation
 
-/// 订阅页的日期都用后端的日期键 `YYYY-MM-DD`，按 Asia/Shanghai 算哪天是今天，和 App 其他日期一致。
-/// 日期键可以直接按字符串比较先后。
+/// 订阅页的日期都用后端的日期键 `YYYY-MM-DD`。
+/// 日期键之间的加减与星期按无夏令时的公历计算；`Date` 换算「今天」和时分跟随设备当前时区，与 `EpisodeEntry.todayString` 一致。
 nonisolated enum SubscriptionCalendarClock {
-  static let timeZone = TimeZone(identifier: "Asia/Shanghai") ?? TimeZone(secondsFromGMT: 8 * 3600)!
-
-  static let calendar: Calendar = {
+  /// 无夏令时的公历，只用于纯 `YYYY-MM-DD` 日期键的解析、加减与星期计算。
+  private static let dateKeyCalendar: Calendar = {
     var calendar = Calendar(identifier: .gregorian)
-    calendar.timeZone = timeZone
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
     return calendar
   }()
 
+  private static func calendar(in timeZone: TimeZone) -> Calendar {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = timeZone
+    return calendar
+  }
+
   private static let weekdays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
 
-  static func key(for date: Date) -> String {
-    let parts = calendar.dateComponents([.year, .month, .day], from: date)
+  static func key(for date: Date, timeZone: TimeZone = .autoupdatingCurrent) -> String {
+    let parts = calendar(in: timeZone).dateComponents([.year, .month, .day], from: date)
     return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
   }
 
@@ -22,16 +27,17 @@ nonisolated enum SubscriptionCalendarClock {
     let parts = key.split(separator: "-")
     guard parts.count == 3, let year = Int(parts[0]), let month = Int(parts[1]), let day = Int(parts[2])
     else { return nil }
-    return calendar.date(from: DateComponents(year: year, month: month, day: day))
+    return dateKeyCalendar.date(from: DateComponents(year: year, month: month, day: day))
   }
 
   static func key(byAdding days: Int, to key: String) -> String? {
-    date(fromKey: key).flatMap { calendar.date(byAdding: .day, value: days, to: $0) }.map(self.key(for:))
+    date(fromKey: key).flatMap { dateKeyCalendar.date(byAdding: .day, value: days, to: $0) }
+      .map { self.key(for: $0, timeZone: dateKeyCalendar.timeZone) }
   }
 
   static func days(from start: String, to end: String) -> Int? {
     guard let start = date(fromKey: start), let end = date(fromKey: end) else { return nil }
-    return calendar.dateComponents([.day], from: start, to: end).day
+    return dateKeyCalendar.dateComponents([.day], from: start, to: end).day
   }
 
   /// 今天及以后的叫法：四天内写今天到大后天，一周内写周几，再远写日期。
@@ -97,8 +103,8 @@ nonisolated enum SubscriptionCalendarClock {
     else { return key }
     if days <= 2 { return nearText(-days) ?? key }
     if days < 7 { return "\(days) 天前" }
-    let then = calendar.dateComponents([.year, .month], from: date)
-    let current = calendar.dateComponents([.year, .month], from: now)
+    let then = dateKeyCalendar.dateComponents([.year, .month], from: date)
+    let current = dateKeyCalendar.dateComponents([.year, .month], from: now)
     let months = ((current.year ?? 0) - (then.year ?? 0)) * 12 + (current.month ?? 0) - (then.month ?? 0)
     if days < 30 || months == 0 {
       // 按周一开始的自然周数，满七天至少是上周。
@@ -109,20 +115,20 @@ nonisolated enum SubscriptionCalendarClock {
     return "\(months / 12) 年前"
   }
 
-  private static func daysAfterMonday(_ date: Date) -> Int { (calendar.component(.weekday, from: date) + 5) % 7 }
+  private static func daysAfterMonday(_ date: Date) -> Int { (dateKeyCalendar.component(.weekday, from: date) + 5) % 7 }
 
-  static func timeText(_ date: Date) -> String {
-    let parts = calendar.dateComponents([.hour, .minute], from: date)
+  static func timeText(_ date: Date, timeZone: TimeZone = .autoupdatingCurrent) -> String {
+    let parts = calendar(in: timeZone).dateComponents([.hour, .minute], from: date)
     return String(format: "%02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
   }
 
   static func monthDayText(_ date: Date) -> String {
-    let parts = calendar.dateComponents([.month, .day], from: date)
+    let parts = dateKeyCalendar.dateComponents([.month, .day], from: date)
     return "\(parts.month ?? 1)月\(parts.day ?? 1)日"
   }
 
   private static func weekdayText(_ date: Date) -> String {
-    weekdays[(calendar.component(.weekday, from: date) - 1) % 7]
+    weekdays[(dateKeyCalendar.component(.weekday, from: date) - 1) % 7]
   }
 }
 
@@ -217,21 +223,26 @@ nonisolated struct SubscriptionCalendarItem: Identifiable, Equatable, Sendable {
   var id: String { "\(date)|\(card.id)" }
 
   /// 起始集之前的集不要，过滤后没有集的返回空。
-  init?(card: SubscriptionCardItem, airing: SubscriptionAiring, today: String) {
+  /// 低于 v3.3.6 的后端电影日期是院线首映日，过去日期不标「未下载」。
+  init?(
+    card: SubscriptionCardItem, airing: SubscriptionAiring, today: String,
+    movieDateIsDigitalRelease: Bool = true
+  ) {
     self.card = card
     date = airing.date
     if card.isMovie {
       episodes = []
       episodeTitle = nil
       missingCount = card.subscribe.hasMovieVersion ? 0 : 1
+      state = missingCount == 0 ? .obtained : (movieDateIsDigitalRelease && date < today) ? .missing : .upcoming
     } else {
       let progress = SubscriptionEpisodeProgress(card.subscribe)
       episodes = Set(airing.episodes.filter(progress.covers)).sorted()
       guard !episodes.isEmpty else { return nil }
       episodeTitle = episodes.count == 1 ? airing.titles[episodes[0]] : nil
       missingCount = episodes.count { !progress.has($0) }
+      state = missingCount == 0 ? .obtained : date < today ? .missing : .upcoming
     }
-    state = missingCount == 0 ? .obtained : date < today ? .missing : .upcoming
   }
 
   /// 「1季 5集」；电影写「上映」。
@@ -294,13 +305,17 @@ nonisolated struct SubscriptionCalendarSchedule: Equatable, Sendable {
 
   var isEmpty: Bool { days.allSatisfy(\.items.isEmpty) }
 
-  init(cards: [SubscriptionCardItem], airings: [Int: [SubscriptionAiring]], today: String) {
+  init(
+    cards: [SubscriptionCardItem], airings: [Int: [SubscriptionAiring]], today: String,
+    movieDateIsDigitalRelease: Bool = true
+  ) {
     var items: [String: [SubscriptionCalendarItem]] = [today: []]
     // 试看用的临时订阅不算订阅的更新。
     for card in cards where card.trial == nil {
       for airing in card.subscribe.id.flatMap({ airings[$0] }) ?? [] {
         guard SubscriptionCalendarClock.date(fromKey: airing.date) != nil,
-          let item = SubscriptionCalendarItem(card: card, airing: airing, today: today)
+          let item = SubscriptionCalendarItem(
+            card: card, airing: airing, today: today, movieDateIsDigitalRelease: movieDateIsDigitalRelease)
         else { continue }
         items[airing.date, default: []].append(item)
       }

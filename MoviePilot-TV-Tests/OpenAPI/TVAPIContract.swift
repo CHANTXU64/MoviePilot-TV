@@ -1299,7 +1299,9 @@ enum TVAPIContractCatalog {
 
   private static func subscribeOperations(backendVersion: String?) -> [TVAPIOperation] {
     var items = baseSubscribeOperations
-    if BackendVersionGate.isAvailableForReading(since: "v3.1.5", version: BackendVersion(backendVersion)) {
+    if BackendVersionGate.isAvailableForReading(
+      since: APIService.subscriptionActivityMinimumVersion, version: BackendVersion(backendVersion)
+    ) {
       items.append(
         TVAPIOperationBuilder.get(
           "/subscribe/{subscription_id}/activity",
@@ -1313,7 +1315,9 @@ enum TVAPIContractCatalog {
           coverage: [.urlProtocol, .unitDecoding]
         ))
     }
-    if BackendVersionGate.isAvailableForReading(since: "v3.2.1", version: BackendVersion(backendVersion)) {
+    if BackendVersionGate.isAvailableForReading(
+      since: APIService.subscriptionCalendarMinimumVersion, version: BackendVersion(backendVersion)
+    ) {
       items.append(
         TVAPIOperationBuilder.get(
           "/subscribe/calendar",

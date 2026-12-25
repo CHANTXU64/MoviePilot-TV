@@ -105,6 +105,20 @@ nonisolated struct SubscriptionDownloadTask: Decodable, Equatable, Sendable {
     timeLeft = trimmedNonEmpty([try? container.decodeIfPresent(String.self, forKey: .left_time)])
   }
 
+  /// 下载列表里的一条：无媒体信息的手动种子合法跳过，非对象或损坏的媒体字段才算解码失败。
+  nonisolated struct Entry: Decodable, Sendable {
+    let task: SubscriptionDownloadTask?
+
+    init(from decoder: Decoder) throws {
+      let container = try decoder.container(keyedBy: CodingKeys.self)
+      if try !container.contains(.media) || container.decodeNil(forKey: .media) {
+        task = nil
+      } else {
+        task = try SubscriptionDownloadTask(from: decoder)
+      }
+    }
+  }
+
   /// `"S01"`、`"S01-S03"`、`1`、`[1, 2]` 都出现过。
   static func seasons(in value: JSONValue?) -> Set<Int> {
     switch value {
@@ -119,6 +133,7 @@ nonisolated struct SubscriptionDownloadTask: Decodable, Equatable, Sendable {
     }
   }
 
+  /// 不看是谁下的：媒体库是共用的，家里别人手动补下的集同样算这条订阅在下载。
   func belongs(to subscribe: Subscribe) -> Bool {
     if let mediaType, mediaType != subscribe.type { return false }
     if let identity, let target = subscribe.identity, identity.source == target.source {
@@ -259,8 +274,10 @@ nonisolated enum SubscriptionStatus: Equatable, Sendable {
   }
 
   /// 从上到下，先符合的先用。`downloads` 为空表示读不到下载列表。
+  /// `movieDateIsDigitalRelease` 仅在后端 `>= v3.3.6` 时为 true；更低版本的电影日历是院线首映日，不据此判没有合适资源。
   static func resolve(
-    _ subscribe: Subscribe, downloads: [SubscriptionDownloadTask]?, airings: SubscriptionAirings, now: Date
+    _ subscribe: Subscribe, downloads: [SubscriptionDownloadTask]?, airings: SubscriptionAirings, now: Date,
+    movieDateIsDigitalRelease: Bool = true
   ) -> SubscriptionStatus {
     if subscribe.state == "S" { return .paused }
     if let progress = SubscriptionDownloadProgress(downloads?.filter { $0.belongs(to: subscribe) } ?? []) {
@@ -288,7 +305,8 @@ nonisolated enum SubscriptionStatus: Equatable, Sendable {
       // 列表比更新日期新：这条还没查过。
       guard let own = subscribe.id.flatMap({ all[$0] }) else { return .checking }
       let schedule = SubscriptionSchedule(
-        airings: own, progress: isMovie ? nil : progress, today: SubscriptionCalendarClock.key(for: now))
+        airings: own, progress: isMovie ? nil : progress, today: SubscriptionCalendarClock.key(for: now),
+        movieDateIsDigitalRelease: movieDateIsDigitalRelease)
       if schedule.hasOverdue, !hasVersion, !isUntouched {
         // 站点都连不上时不能说成没有资源。
         if case .failed(let reason)? = search { return .searchFailed(reason: reason) }
@@ -319,12 +337,16 @@ private nonisolated struct SubscriptionSchedule {
   let next: (day: String, episodes: [Int])?
 
   /// `progress` 为空表示电影：订阅还在就是没下到。
-  init(airings: [SubscriptionAiring], progress: SubscriptionEpisodeProgress?, today: String) {
+  init(
+    airings: [SubscriptionAiring], progress: SubscriptionEpisodeProgress?, today: String,
+    movieDateIsDigitalRelease: Bool = true
+  ) {
     guard let progress else {
       let upcoming = airings.first { $0.date >= today }
       next = upcoming.map { (SubscriptionCalendarClock.upcomingText($0.date, today: today), []) }
-      hasOverdue = upcoming == nil && !airings.isEmpty
-      hasAllAired = false
+      // 低于 v3.3.6 的电影日期是院线首映日：刚上映还没有数字片源，不按逾期也不因搜到 0 个误报没有合适资源。
+      hasOverdue = movieDateIsDigitalRelease && upcoming == nil && !airings.isEmpty
+      hasAllAired = !movieDateIsDigitalRelease && upcoming == nil && !airings.isEmpty
       missing = nil
       return
     }
