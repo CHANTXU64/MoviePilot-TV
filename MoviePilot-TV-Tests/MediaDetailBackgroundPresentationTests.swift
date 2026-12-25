@@ -216,7 +216,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
   }
 
   func testDefaultTMDBDetailReusesTheCardsDisplayedOriginalPoster() async throws {
-    let settingKey = AccountPreferenceID.defaultOpenTMDBDetail.storageKey(profileKey: "https://detail-tests.local|user:42")
+    let settingKey = SystemViewModel.defaultOpenTMDBDetailKey
     let originalSetting = UserDefaults.standard.object(forKey: settingKey)
     UserDefaults.standard.set(true, forKey: settingKey)
     defer {

@@ -230,7 +230,7 @@ class MediaActionHandler: ObservableObject {
 
     switch TMDBDetailOpenPolicy.decision(
       for: item,
-      isEnabled: apiService.accountData.bool(for: .defaultOpenTMDBDetail),
+      isEnabled: SystemViewModel.shouldDefaultOpenTMDBDetail,
       hasRecognitionReporting: apiService.supportsTMDBRecognitionReporting
     ) {
     case .openSource:

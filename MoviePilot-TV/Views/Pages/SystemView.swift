@@ -651,12 +651,13 @@ struct SystemView: View {
         section("详情页") {
           if apiService.supportsTMDBRecognitionReporting {
             Toggle(
-              "默认打开 TMDB 详情",
               isOn: Binding(
                 get: { viewModel.defaultOpenTMDBDetail },
                 set: { viewModel.defaultOpenTMDBDetail = $0 }
               )
-            )
+            ) {
+              SettingTitle("默认打开 TMDB 详情", isShared: isShared(.defaultOpenTMDBDetail))
+            }
             .font(.body.bold())
             .focused($focusedItem, equals: .defaultOpenTMDBDetail)
           } else {
@@ -2158,6 +2159,7 @@ struct SystemView: View {
   private func isShared(_ item: SystemSettingsFocus) -> Bool {
     item.showsSharedIndicator(
       accountCount: accountBook?.accounts.count ?? 0,
+      tmdbDetailSupported: apiService.supportsTMDBRecognitionReporting,
       playbackSupported: viewModel.backendSupportsInAppPlayback,
       upscaleSupported: UpscaleAvailability.isSupported)
   }
@@ -2413,7 +2415,9 @@ struct SettingTitle: View {
 }
 
 enum SystemSettingsFocus: Hashable {
-  func showsSharedIndicator(accountCount: Int, playbackSupported: Bool, upscaleSupported: Bool) -> Bool {
+  func showsSharedIndicator(
+    accountCount: Int, tmdbDetailSupported: Bool, playbackSupported: Bool, upscaleSupported: Bool
+  ) -> Bool {
     guard accountCount > 1 else { return false }
     switch self {
     case .selectAccountAtLaunch, .preloadTMDBDetails, .memoryOptimization, .logRecording, .losslessSurroundAudio,
@@ -2423,6 +2427,8 @@ enum SystemSettingsFocus: Hashable {
     case .discScanDiagnostics:
       return true
     #endif
+    case .defaultOpenTMDBDetail:
+      return tmdbDetailSupported
     case .inAppPlayback:
       return playbackSupported
     case .upscalesFullHDVideo, .anime4K, .preferAtmos:

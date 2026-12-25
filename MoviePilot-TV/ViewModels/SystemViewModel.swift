@@ -137,6 +137,7 @@ class SystemViewModel: ObservableObject {
   // MARK: - 详情页设置
 
   private static let preloadTMDBDetailsKey = "preloadTMDBDetails"
+  static let defaultOpenTMDBDetailKey = "defaultOpenTMDBDetail"
 
   var focusEmphasisEnabled: Bool {
     get { apiService.accountData.focusEmphasisEnabled }
@@ -150,9 +151,10 @@ class SystemViewModel: ObservableObject {
 
   /// 打开豆瓣/Bangumi/AniList 条目时是否先识别 TMDB 并打开 TMDB 详情页；识别不到或超过等待时间再打开原来源详情页。
   /// 只在后端共享映射与按需识别/上报 API 可用（v3.2.9 起且版本可解析）时显示和生效。默认开启。
-  var defaultOpenTMDBDetail: Bool {
-    get { apiService.accountData.bool(for: .defaultOpenTMDBDetail) }
-    set { apiService.accountData.setBool(newValue, for: .defaultOpenTMDBDetail) }
+  @Published var defaultOpenTMDBDetail: Bool = true {
+    didSet {
+      UserDefaults.standard.set(defaultOpenTMDBDetail, forKey: Self.defaultOpenTMDBDetailKey)
+    }
   }
 
   /// 是否在豆瓣/Bangumi 详情识别完成后预加载对应 TMDB 详情。默认开启。
@@ -432,6 +434,7 @@ class SystemViewModel: ObservableObject {
     remoteCompatibleMoviePilotVersions = manifestService.cachedVersions(
       appVersion: AppVersionInfo.currentAppVersion())
     preloadTMDBDetails = Self.shouldPreloadTMDBDetails
+    defaultOpenTMDBDetail = Self.shouldDefaultOpenTMDBDetail
     inAppPlaybackEnabled = PlaybackPreferences.isInAppPlaybackEnabled
     reloadTrackSettings()
     siteFilter.objectWillChange
@@ -445,7 +448,7 @@ class SystemViewModel: ObservableObject {
     // 账号偏好通过仓库更新时同步刷新设置页展示。
     apiService.accountData.changes(for: [
       .defaultSearchSites, .defaultSubtitleSearchSites, .defaultMediaSearchSource,
-      .hardFilterRuleID, .softFilterRuleID, .trackSettings, .focusEmphasis, .defaultOpenTMDBDetail,
+      .hardFilterRuleID, .softFilterRuleID, .trackSettings, .focusEmphasis,
       .doubanComments, .doubanRecommendations, .autoSearchNewSubscriptions, .autoRecognizeLibraryItems,
     ])
     .sink { [weak self] ids in
@@ -654,6 +657,10 @@ class SystemViewModel: ObservableObject {
       Logger.error("[SystemViewModel] 加载默认搜索站点失败: \(error)")
       return SearchSiteScope.unavailable.query(for: selection)
     }
+  }
+
+  static var shouldDefaultOpenTMDBDetail: Bool {
+    UserDefaults.standard.object(forKey: defaultOpenTMDBDetailKey) as? Bool ?? true
   }
 
   static var shouldPreloadTMDBDetails: Bool {

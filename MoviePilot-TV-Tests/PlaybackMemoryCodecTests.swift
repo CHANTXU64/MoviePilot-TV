@@ -167,7 +167,7 @@ final class PlaybackMemoryCodecTests: XCTestCase {
       scope.save(ExploreConfiguration(), for: .exploreDefault)
       scope.saveTopShelf(TopShelfSelection(exploration: ExploreConfiguration()), disabled: false, policy: .userIntent)
       for key in [AccountPreferenceID.doubanComments, .doubanRecommendations, .focusEmphasis,
-        .autoSearchNewSubscriptions, .defaultOpenTMDBDetail] {
+        .autoSearchNewSubscriptions] {
         scope.setBool(false, for: key)
       }
       tracks.settings = TrackSettings()
