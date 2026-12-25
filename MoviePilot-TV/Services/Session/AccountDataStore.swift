@@ -62,6 +62,8 @@ nonisolated enum AccountPreferenceID: String, Hashable, CaseIterable {
   case showLatestMedia
   case autoRecognizeLibraryItems
   case libraryRecognitionHistory
+  /// 电视直播收藏的频道。
+  case liveTVFavorites
   case topShelfSelection
   case topShelfDisabled
   case topShelfExploration

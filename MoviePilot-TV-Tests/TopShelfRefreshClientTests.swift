@@ -950,7 +950,7 @@ private struct SettingsInTabBar: View {
         Tab(title, systemImage: AppSymbol.tabHome, value: title) { Color.clear }
       }
       Tab("设置", systemImage: AppSymbol.tabSettings, value: "设置") {
-        SystemView(isSelected: false, apiService: service, initialPage: page)
+        SystemView(isSelected: false, apiService: service, liveTV: LiveTVStore(), initialPage: page)
       }
     }
   }

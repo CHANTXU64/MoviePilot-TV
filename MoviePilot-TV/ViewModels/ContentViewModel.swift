@@ -37,6 +37,7 @@ class ContentViewModel: ObservableObject {
     case status = 4
     case system = 5
     case subscriptions = 6
+    case liveTV = 7
   }
 
   @Published var isLoggedIn = false
@@ -68,6 +69,8 @@ class ContentViewModel: ObservableObject {
   private var apiService: APIService { sessionManager.current }
   var focusEmphasisEnabled: Bool { sessionManager.focusEmphasisEnabled }
   let sessionManager: SessionManager
+  /// 直播源所有账号共用，换账号时不重建。
+  let liveTV: LiveTVStore
   private let warningDefaults: UserDefaults
   let versionChecks: AppVersionChecks
   private var appVersion: String { versionChecks.appVersion }
@@ -99,12 +102,14 @@ class ContentViewModel: ObservableObject {
 
   init(
     manager: SessionManager,
+    liveTV: LiveTVStore = LiveTVStore(),
     warningDefaults: UserDefaults = .standard,
     appVersion: String = AppVersionInfo.currentAppVersion(),
     compatibilityRegistry: BackendCompatibilityRegistry = .current,
     appUpdateService: AppUpdateService = .shared
   ) {
     self.sessionManager = manager
+    self.liveTV = liveTV
     let apiService = manager.current
     self.warningDefaults = warningDefaults
     self.compatibilityRegistry = compatibilityRegistry
@@ -722,8 +727,11 @@ class ContentViewModel: ObservableObject {
     lastTopShelfHandoffLog = nil
   }
 
+  /// 填了直播源才有「直播」页，和账号权限无关。
   var visibleTabs: [Tab] {
-    Self.visibleTabs(for: currentUser, backendVersion: apiService.backendVersion)
+    var tabs = Self.visibleTabs(for: currentUser, backendVersion: apiService.backendVersion)
+    if liveTV.isConfigured { tabs.insert(.liveTV, at: 1) }
+    return tabs
   }
 
   static func visibleTabs(for token: Token?, backendVersion: BackendVersion = .unknown) -> [Tab] {

@@ -9,6 +9,7 @@ nonisolated enum AppSymbol {
   static let tabHome = "play.tv"
   /// 「订阅」页，也是页内分段的「订阅」。
   static let tabSubscriptions = "bookmark"
+  static let tabLiveTV = "antenna.radiowaves.left.and.right"
   static let tabRecommend = "sparkles.tv"
   static let tabExplore = "safari"
   static let tabStatus = "slider.horizontal.3"
@@ -171,6 +172,18 @@ nonisolated enum AppSymbol {
   static let empty = "tray"
   static let noComments = "text.bubble"
   static let noResults = "doc.text.magnifyingglass"
+
+  // MARK: 电视直播
+
+  /// 频道没有台标时的占位。
+  static let liveTV = tv
+  /// 收藏频道；影片没有收藏，只有订阅。
+  static let favorite = "star"
+  static let favorited = rating
+  static let removeFavorite = "star.slash"
+  static let channelList = "list.bullet"
+  /// 同一个频道的另一个播放地址：和切换版本同一个图标。
+  static let liveStream = switchVersion
 
   // MARK: 播放器（沿用 Swiftfin 播放界面的图标）
 

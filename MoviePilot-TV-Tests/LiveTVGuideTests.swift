@@ -1,0 +1,101 @@
+import Foundation
+import XCTest
+
+@testable import MoviePilot_TV
+
+/// 节目单的时间轴、每行怎么切格子，以及上下左右移动时瞄准哪个时间。
+@MainActor
+final class LiveTVGuideTests: XCTestCase {
+  nonisolated deinit {}
+
+  private let calendar: Calendar = {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+    return calendar
+  }()
+
+  private func time(_ hour: Int, _ minute: Int = 0) -> Date {
+    calendar.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: hour, minute: minute))!
+  }
+
+  private func program(_ title: String, _ start: Date, _ end: Date) -> LiveTVProgram {
+    LiveTVProgram(title: title, subtitle: nil, overview: nil, category: nil, start: start, end: end)
+  }
+
+  private func axis(now: Date, until end: Date? = nil) -> LiveGuideAxis {
+    LiveGuideAxis(now: now, guideEnd: end, calendar: calendar)
+  }
+
+  func testAxisStartsAtCurrentHalfHourAndFollowsGuideLength() {
+    let short = axis(now: time(19, 47))
+    XCTAssertEqual(short.start, time(19, 30))
+    XCTAssertEqual(short.end, time(22, 30), "没有节目单时占满一屏就够")
+    XCTAssertEqual(axis(now: time(10, 10), until: time(20, 5)).end, time(20, 30))
+    let long = axis(now: time(10), until: time(10).addingTimeInterval(7 * 86400))
+    XCTAssertEqual(long.end.timeIntervalSince(long.start), LiveGuideAxis.span)
+    XCTAssertEqual(CGFloat(long.slots.count) * LiveGuideMetrics.slotWidth, long.totalWidth)
+    XCTAssertEqual(long.date(atX: long.x(for: time(12, 15))), time(12, 15))
+  }
+
+  func testRowWithoutGuideIsSplitIntoSteps() {
+    let axis = axis(now: time(19, 40))
+    let cells = LiveGuideRowMath.cells(for: [], axis: axis)
+    XCTAssertGreaterThan(cells.count, 1)
+    XCTAssertEqual(cells.first?.range.start, axis.start)
+    XCTAssertEqual(cells.last?.range.end, axis.end)
+    XCTAssertTrue(zip(cells, cells.dropFirst()).allSatisfy { $0.range.end == $1.range.start })
+  }
+
+  func testRowFillsGapsAndDropsCoveredPrograms() {
+    let axis = axis(now: time(19), until: time(23))
+    let cells = LiveGuideRowMath.cells(
+      for: [
+        program("早就开始", time(18), time(20)), program("被盖住", time(19), time(19, 30)),
+        program("后一个", time(21), time(22)),
+      ], axis: axis)
+    XCTAssertEqual(cells.compactMap(\.program?.title), ["早就开始", "后一个"])
+    let spans = LiveGuideRowMath.spans(cells, axis: axis)
+    XCTAssertEqual(spans.first?.x, 0, "已经开始的节目从左边缘画起")
+    XCTAssertEqual(spans.last?.maxX, axis.totalWidth)
+    XCTAssertTrue(zip(spans, spans.dropFirst()).allSatisfy { abs($0.maxX - $1.x) < 0.5 }, "空档都补上了")
+  }
+
+  func testVerticalMoveLandsOnSameTime() {
+    let axis = axis(now: time(19), until: time(23))
+    let cells = LiveGuideRowMath.cells(
+      for: [program("甲", time(19), time(20)), program("乙", time(20), time(23))], axis: axis)
+    XCTAssertEqual(LiveGuideRowMath.index(coveringOrNearest: time(19, 59), in: cells), 0)
+    XCTAssertEqual(LiveGuideRowMath.index(coveringOrNearest: time(20), in: cells), 1)
+    XCTAssertEqual(LiveGuideRowMath.index(coveringOrNearest: time(20).addingTimeInterval(-0.4), in: cells), 0)
+    XCTAssertNil(LiveGuideRowMath.index(coveringOrNearest: time(20), in: []))
+  }
+
+  func testAnchorStaysLiveUntilUserPicksLaterTime() {
+    let now = time(19, 40)
+    XCTAssertEqual(LiveGuideAnchor.focused(start: time(19), visibleStart: time(19, 30), now: now), .live)
+    XCTAssertEqual(LiveGuideAnchor.focused(start: time(21), visibleStart: time(19, 30), now: now), .at(time(21)))
+    XCTAssertEqual(
+      LiveGuideAnchor.focused(start: time(20), visibleStart: time(22), now: now), .at(time(22)), "只露出后半截的节目取屏幕左边缘")
+    XCTAssertEqual(LiveGuideAnchor.at(time(19)).resolved(now: now), now, "选的时间过去了就回到现在")
+  }
+
+  func testOnlyHorizontalMovesInGridChangeAnchor() {
+    func sets(_ heading: UIFocusHeading, isRedirect: Bool = false, cameFromGrid: Bool = true) -> Bool {
+      LiveGuideViewController.moveSetsAnchor(heading: heading, isRedirect: isRedirect, cameFromGrid: cameFromGrid)
+    }
+    XCTAssertTrue(sets(.right))
+    XCTAssertTrue(sets(.left))
+    XCTAssertFalse(sets(.down))
+    XCTAssertFalse(sets([]))
+    XCTAssertFalse(sets(.right, isRedirect: true))
+    XCTAssertFalse(sets(.right, cameFromGrid: false))
+  }
+
+  func testRevealsProgramShowingOnlyItsEdge() throws {
+    let long = LiveGuideSpan(x: 0, width: 1000)
+    XCTAssertNil(LiveGuideRowMath.offsetToReveal(long, offset: 200, viewport: 800, minimumVisible: 200, maxOffset: 5000))
+    let offset = try XCTUnwrap(
+      LiveGuideRowMath.offsetToReveal(long, offset: 950, viewport: 800, minimumVisible: 200, maxOffset: 5000))
+    XCTAssertLessThan(offset, 950)
+  }
+}

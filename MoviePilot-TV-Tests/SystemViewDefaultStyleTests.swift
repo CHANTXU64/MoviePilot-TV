@@ -399,7 +399,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     narrowed.canConfigureTopShelf = false
     narrowed.canViewDetails = false
     narrowed.canSearchMedia = false
-    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .displayAndPages, availability: narrowed), .focusEmphasis)
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .displayAndPages, availability: narrowed), .liveTVSource)
     XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .search, availability: narrowed), .siteSelection)
     narrowed.canConfigureSearch = false
     narrowed.canConfigureCustomFilters = false
@@ -523,7 +523,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
     XCTAssertEqual(
       SystemSettingsNavigation.rootCategorySummary(for: .displayAndPages, availability: full),
-      "推荐、探索和聚焦增强显示。")
+      "推荐、探索、直播和聚焦增强显示。")
     XCTAssertEqual(SystemSettingsNavigation.rootCategorySummary(for: .librarySettings, availability: full),
       "页面内容、媒体服务器、媒体库与顺序和详情与识别。")
     XCTAssertEqual(
@@ -556,7 +556,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertNil(SystemSettingsNavigation.pendingRoute(for: .exploreContent, availability: minimal))
     XCTAssertEqual(
       SystemSettingsNavigation.rootCategorySummary(for: .displayAndPages, availability: minimal),
-      "聚焦增强显示。")
+      "直播和聚焦增强显示。")
     XCTAssertEqual(
       SystemSettingsNavigation.rootCategorySummary(for: .about, availability: minimal),
       "APP 信息、首次使用引导、版本更新历史、第三方软件许可、日志和高级选项。")

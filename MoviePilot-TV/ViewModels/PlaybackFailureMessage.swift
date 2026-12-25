@@ -109,6 +109,36 @@ nonisolated enum PlaybackFailureMessage {
     }
   }
 
+  /// 电视直播的失败原因。地址来自用户填的直播源，和媒体服务器无关。
+  static func liveMessage(for failure: PlaybackFailure) -> String {
+    let kind = failure.kind.map(PlaybackErrorKind.init(rawValue:))
+    switch kind {
+    case .sourceRefused?:
+      return failure.underlyingCode == 404 || failure.underlyingCode == 410
+        ? "这个频道的播放地址已失效" : "直播源拒绝播放这个频道"
+    case .sourceRateLimited?:
+      return "直播源限制访问，请稍后重试"
+    case .sourceCertificateRejected?:
+      return "直播源的证书不受信任，无法播放"
+    case .sourceOpenFailed? where failure.ffmpegErrorCode == invalidDataCode, .noPlayableTrackWithinBudget?,
+      .masterPlaylistRejected?:
+      return liveFormatUnsupported
+    case .sourceOpenFailed?, .customSourceProbeFailed?:
+      return liveSourceUnavailable
+    case .nativeItemFailed?:
+      return isNetworkFailure(failure) ? liveStreamFailed : liveFormatUnsupported
+    case .encryptedWithoutKey?, .decryptionFailed?:
+      return "这个频道受加密保护，无法播放"
+    case .dolbyVisionRequiresHardware?, .softwarePipelineFailed?, .audioBridgeProducedNoOutput?:
+      return "这台设备无法播放这个频道的格式"
+    case .hlsFormatUnsupported?, .hlsPlaylistOnRawLivePath?, .liveSourceUnavailable?, .liveReloadNeverReady?,
+      .demuxedAudioLiveUnsupported?, .audioSessionFailed?, .storageExhausted?:
+      return message(for: failure)
+    default:
+      return failure.kind == initializationKind ? playerInitializationFailed : liveStreamFailed
+    }
+  }
+
   /// 已记住的手动版本在首帧前失败时怎么处理这份记忆。
   enum RememberedVersionAction: Equatable {
     /// 能确定片源本身永久不可播：遗忘，下次恢复自动选版。
