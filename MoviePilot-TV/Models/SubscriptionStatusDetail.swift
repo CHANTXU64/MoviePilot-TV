@@ -29,7 +29,7 @@ nonisolated struct SubscriptionStatusExplanation: Equatable, Sendable {
     }
     detail = switch status {
     case .noResource(let missing): Self.noResource(missing, latestSearch: latestSearch)
-    case .searchFailed(let reason): [reason, "可以再搜索一次。"].compactMap { $0 }.joined(separator: "\n")
+    case .searchFailed(let reason): reason ?? "可以再搜索一次。"
     case .searching: "MoviePilot 正在搜索站点。"
     case .queued(let resumesAt?):
       "站点暂时不能搜索，\(SubscriptionCalendarClock.timeText(resumesAt)) 后会自动继续。"

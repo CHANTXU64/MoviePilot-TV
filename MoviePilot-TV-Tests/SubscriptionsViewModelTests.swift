@@ -720,10 +720,10 @@ final class SubscriptionsViewModelTests: XCTestCase {
     XCTAssertFalse(first)
     XCTAssertNotNil(history.loadError)
     XCTAssertFalse(history.isLoading)
-    var sawLoading = false
-    let observation = history.objectWillChange.sink { sawLoading = sawLoading || history.isLoading }
+    var changes: [Bool] = []
+    let observation = history.$isLoading.sink { changes.append($0) }
     await history.load()
-    XCTAssertFalse(sawLoading)
+    XCTAssertFalse(changes.contains(true), "再读时不回到整页转圈")
     observation.cancel()
 
     // 有一种类型读不到就算没读到，不能只显示一半。

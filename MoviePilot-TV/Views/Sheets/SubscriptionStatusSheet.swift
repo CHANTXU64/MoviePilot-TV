@@ -24,6 +24,9 @@ struct SubscriptionStatusSheet: View {
   @State private var deletingCard: SubscriptionCardItem?
   @State private var activityRetryCount = 0
   @FocusState private var focusedAction: Action?
+  /// 右栏一屏放不下。
+  @State private var evidenceOverflows = false
+  @Environment(\.accessibilityVoiceOverEnabled) private var isVoiceOverOn
 
   static let sidebarWidth: CGFloat = 380
   static let detailLineLimit = 5
@@ -175,9 +178,10 @@ struct SubscriptionStatusSheet: View {
     return parts.compactMap { $0 }.joined(separator: " · ")
   }
 
-  /// 「妈妈订阅于 12月21日」；自己订的写「我」。历史里只有完成时间：「妈妈的订阅 · 12月21日完成」。
+  /// 「妈妈订阅于 12月21日」；自己订的写「我」。历史里只有完成时间：「妈妈的订阅 · 12月21日完成」，还在下载时不写。
   private var ownerText: String? {
     let owned = subscriber.map { "\($0)的订阅" }
+    if card.history != nil, case .downloading = shown.status { return owned }
     guard let date = trimmedNonEmpty([subscribe.date]), date.count >= 10 else { return owned }
     let day = SubscriptionCalendarClock.pastDayText(
       String(date.prefix(10)), today: SubscriptionCalendarClock.key(for: Date()))
@@ -277,6 +281,11 @@ struct SubscriptionStatusSheet: View {
       .padding(.trailing, ReadingSheetLayout.scrollTrailingPadding)
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    .onScrollGeometryChange(for: Bool.self) {
+      $0.contentSize.height > $0.containerSize.height
+    } action: { _, overflows in
+      evidenceOverflows = overflows
+    }
   }
 
   @ViewBuilder
@@ -308,11 +317,14 @@ struct SubscriptionStatusSheet: View {
             SubscriptionEpisodeCells(grid: grid)
           }
         }
-        .readingStop()
+        .readingStop(stopsReading)
         .padding(.bottom, 44)
       }
     }
   }
+
+  /// 右栏的每一段要不要接焦点：一屏放得下时没有可滚的，接了只会让按钮上的高亮消失。旁白要靠焦点才读得到。
+  private var stopsReading: Bool { evidenceOverflows || isVoiceOverOn }
 
   private func episodesCaption(_ text: String) -> some View {
     Text(text)
@@ -352,7 +364,7 @@ struct SubscriptionStatusSheet: View {
           .padding(.bottom, 8)
         ForEach(model.days) { day in
           SubscriptionActivityDayView(day: day)
-            .readingStop()
+            .readingStop(stopsReading)
         }
         if model.hasMore {
           ProgressView()
@@ -379,7 +391,7 @@ struct SubscriptionStatusSheet: View {
       Text(title).font(.headline)
       content()
     }
-    .readingStop()
+    .readingStop(stopsReading)
   }
 }
 
@@ -518,10 +530,10 @@ private struct SubscriptionActivityDayView: View {
 
 private extension View {
   /// 右栏没有按钮，每一段接一次焦点才能往下滚；不画焦点样式，和阅读型 Sheet 的正文一样。
-  func readingStop() -> some View {
+  func readingStop(_ isEnabled: Bool) -> some View {
     frame(maxWidth: .infinity, alignment: .leading)
       .contentShape(Rectangle())
-      .focusable()
+      .focusable(isEnabled)
       .focusEffectDisabled()
       .accessibilityElement(children: .combine)
   }

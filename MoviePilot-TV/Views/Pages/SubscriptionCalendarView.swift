@@ -26,6 +26,7 @@ struct SubscriptionCalendarView<Card: View>: View {
   @FocusState private var focusedDate: String?
   @FocusState private var focusedCard: String?
   @EnvironmentObject private var apiService: APIService
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   private var memoryOptimization = MemoryOptimizationSettings()
 
   init(
@@ -57,7 +58,7 @@ struct SubscriptionCalendarView<Card: View>: View {
       region = .strip
       guard date != selection else { return }
       select(date, keepsSlideOrigin: true)
-      withAnimation(Self.scrollAnimation) { scrollShelfToSelection() }
+      withAnimation(scrollAnimation) { scrollShelfToSelection() }
     }
     .onChange(of: focusedCard) { _, id in
       guard let id, let day = schedule.days.first(where: { $0.focusIDs.contains(id) }) else { return }
@@ -67,7 +68,7 @@ struct SubscriptionCalendarView<Card: View>: View {
       selection = day.date
     }
     .onChange(of: selection) { _, date in
-      withAnimation(Self.scrollAnimation) {
+      withAnimation(scrollAnimation) {
         stripPosition.scrollTo(x: SubscriptionCalendarLayout.stripOffset(of: date, in: schedule))
       }
     }
@@ -76,7 +77,7 @@ struct SubscriptionCalendarView<Card: View>: View {
   }
 
   /// 日期条和海报用同一个，两边一起动。
-  private static var scrollAnimation: Animation { .easeOut(duration: 0.3) }
+  private var scrollAnimation: Animation? { reduceMotion ? nil : .easeOut(duration: 0.3) }
 
   // MARK: - 焦点和滚动
 
@@ -286,19 +287,26 @@ nonisolated enum SubscriptionCalendarLayout {
   static let mountedCards = 13
   /// 选中的日期左边留两天。
   static let stripLeadingDays: CGFloat = 2
+  /// 日期条和海报那一排露出来的宽度：tvOS 画面固定宽 1920，两边各留 80。
+  static let visibleWidth: CGFloat = 1760
 
   static func stripOffset(of date: String, in schedule: SubscriptionCalendarSchedule) -> CGFloat {
-    var x: CGFloat = 0
-    for element in schedule.strip {
-      if element.id == date { break }
-      let width = switch element {
-      case .day: chipSize.width
-      case .month: monthWidth
-      case .gap: gapWidth
-      }
-      x += width + stripSpacing
+    let before = schedule.strip.prefix { $0.id != date }.reduce(0) { $0 + stripWidth($1) + stripSpacing }
+    let content = schedule.strip.reduce(-stripSpacing) { $0 + stripWidth($1) + stripSpacing }
+    return limited(before - stripLeadingDays * (chipSize.width + stripSpacing), contentWidth: content)
+  }
+
+  private static func stripWidth(_ element: SubscriptionCalendarSchedule.StripElement) -> CGFloat {
+    switch element {
+    case .day: chipSize.width
+    case .month: monthWidth
+    case .gap: gapWidth
     }
-    return max(0, x - stripLeadingDays * (chipSize.width + stripSpacing))
+  }
+
+  /// 两头都不滚过头。`ScrollPosition` 在 tvOS 18 上不管内容有多长，给多少滚多少。
+  private static func limited(_ x: CGFloat, contentWidth: CGFloat) -> CGFloat {
+    max(0, min(x, contentWidth - visibleWidth))
   }
 
   /// 那天贴在左边；给了 `card` 而它排在一屏以外时，再往右到刚好看得见它。
@@ -306,7 +314,9 @@ nonisolated enum SubscriptionCalendarLayout {
     let start = schedule.days.prefix { $0.date != date }
       .reduce(0) { $0 + dayWidth(itemCount: $1.items.count) + daySpacing }
     let index = schedule.index(of: date).flatMap { day in schedule.days[day].items.firstIndex { $0.id == card } } ?? 0
-    return start + CGFloat(max(0, index - (visibleCards - 1))) * (cardWidth + cardSpacing)
+    let content = schedule.days.reduce(-daySpacing) { $0 + dayWidth(itemCount: $1.items.count) + daySpacing }
+    return limited(
+      start + CGFloat(max(0, index - (visibleCards - 1))) * (cardWidth + cardSpacing), contentWidth: content)
   }
 
   static func dayWidth(itemCount: Int) -> CGFloat {

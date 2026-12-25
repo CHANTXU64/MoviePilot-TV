@@ -246,17 +246,20 @@ nonisolated struct SubscriptionCalendarItem: Identifiable, Equatable, Sendable {
     }
   }
 
-  /// 「1季 5集」；电影写「上映」。
+  /// 「第 1 季第 5 集」；电影写「上映」。
   var episodeText: String {
     guard !card.isMovie else { return "上映" }
-    let season = card.subscribe.season.map { "\($0)季 " } ?? ""
-    return season + SubscriptionEpisodeText.ranges(episodes, separator: "-", shortest: 2).joined(separator: "、") + "集"
+    return (card.subscribe.season.map { "第 \($0) 季" } ?? "") + numbersText
   }
 
-  /// 集号太长，和「已下载」「缺 2 集」一起放不下时改用的短句：只有一集的去掉季号，几集的只写数量。
-  var compactEpisodeText: String? {
-    guard !card.isMovie else { return nil }
-    return episodes.count == 1 ? "\(episodes[0])集" : "更新 \(episodes.count) 集"
+  /// 和「已下载」「缺 2 集」一起放不下时依次改用的短句：先去掉季号，几集的再只写数量。
+  var shorterEpisodeTexts: [String] {
+    guard !card.isMovie else { return [] }
+    return episodes.count == 1 ? [numbersText] : [numbersText, "更新 \(episodes.count) 集"]
+  }
+
+  private var numbersText: String {
+    "第 \(SubscriptionEpisodeText.ranges(episodes, separator: "-", shortest: 2).joined(separator: "、")) 集"
   }
 
   var statusText: String? {

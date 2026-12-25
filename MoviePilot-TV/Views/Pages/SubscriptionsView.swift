@@ -20,6 +20,7 @@ struct SubscriptionsView: View {
   @State private var afterStatusDismiss: (() -> Void)?
   /// 正在确认要不要删的历史记录。
   @State private var deletingCard: SubscriptionCardItem?
+  @State private var historyRetryCount = 0
   @StateObject private var navigationCoordinator: ImageNavigationCoordinator
   @EnvironmentObject private var mediaActionHandler: MediaActionHandler
   @EnvironmentObject private var notificationManager: NotificationManager
@@ -75,12 +76,14 @@ struct SubscriptionsView: View {
         }
         // 每次进来读一遍最新的：切到历史、从别的 Tab 或后台回来。
         // 在订阅里找不到了才会来历史找，没人停在这里等它完成，所以不轮询。
-        .task(id: showsHistory) {
+        .task(id: showsHistory ? historyRetryCount : nil) {
           guard showsHistory else { return }
-          // 没读到就隔一会儿再读，几次都不行就等「重试」或下次进来。
+          // 没读到就隔一会儿再读，几次都不行就等「重试」或下次进来。按「重试」从头再来，不和这里的重读撞上。
           for delay in [0, 10, 30, 60] {
             try? await Task.sleep(for: .seconds(delay))
-            guard !Task.isCancelled, await !history.load() else { return }
+            guard !Task.isCancelled else { return }
+            guard await !SessionOperation.$isBackground.withValue(delay > 0, operation: { await history.load() })
+            else { return }
           }
         }
         .task(id: subscriberNames) {
@@ -365,9 +368,7 @@ struct SubscriptionsView: View {
     Task { await viewModel.refreshSubscriptions(forceRefresh: true) }
   }
 
-  private func retryHistory() {
-    Task { await history.load() }
-  }
+  private func retryHistory() { historyRetryCount += 1 }
 
   private func sourceDetailTitle(for subscribe: Subscribe) -> String? {
     guard apiService.accountData.bool(for: .defaultOpenTMDBDetail),
@@ -518,6 +519,7 @@ private struct SubscriptionGridCard: View, Equatable {
 
   @EnvironmentObject private var notificationManager: NotificationManager
   @State private var unsubscribeTarget: Subscribe?
+  @State private var resetTarget: Subscribe?
   @State private var showsEpisodeTrialNotice = false
 
   init(
@@ -578,7 +580,7 @@ private struct SubscriptionGridCard: View, Equatable {
         posterUrl: item.imageURLs(using: apiService).poster,
         typeText: card.typeText,
         bottomLeftText: airing.episodeText,
-        bottomLeftCompactText: airing.compactEpisodeText,
+        bottomLeftShorterTexts: airing.shorterEpisodeTexts,
         bottomLeftSecondaryText: airing.statusText,
         bottomLeftIcon: airing.state == .obtained ? AppSymbol.subscriptionObtained : nil,
         emphasizesStatus: airing.state == .missing,
@@ -614,7 +616,7 @@ private struct SubscriptionGridCard: View, Equatable {
 
   var body: some View {
     poster
-    .returnsFocus(afterAlert: unsubscribeTarget != nil || showsEpisodeTrialNotice)
+    .returnsFocus(afterAlert: unsubscribeTarget != nil || resetTarget != nil || showsEpisodeTrialNotice)
     .compositingGroup()
     .contextMenu {
       if isEpisodeTrial {
@@ -632,9 +634,11 @@ private struct SubscriptionGridCard: View, Equatable {
     }
     .onReceive(apiService.navigationResets) { _ in
       unsubscribeTarget = nil
+      resetTarget = nil
       showsEpisodeTrialNotice = false
     }
     .onChange(of: isEpisodeTrial) { _, isTrial in
+      if isTrial { resetTarget = nil }
       if isTrial, unsubscribeTarget != nil {
         unsubscribeTarget = nil
         showsEpisodeTrialNotice = true
@@ -651,6 +655,16 @@ private struct SubscriptionGridCard: View, Equatable {
       }
     } message: { target in
       Text(SubscriptionCancelConfirmation.message(for: target))
+    }
+    .alert(
+      SubscriptionResetConfirmation.title,
+      isPresented: Binding(get: { resetTarget != nil }, set: { if !$0 { resetTarget = nil } }),
+      presenting: resetTarget
+    ) { target in
+      Button("取消", role: .cancel) {}
+      Button("确认重置", role: .destructive) { resetSubscribe(target) }
+    } message: { target in
+      Text(SubscriptionResetConfirmation.message(for: target))
     }
     .episodeTrialNotice(
       isPresented: $showsEpisodeTrialNotice, context: .manage, isCancelling: isCancellingTrial,
@@ -708,7 +722,7 @@ private struct SubscriptionGridCard: View, Equatable {
 
     // 5. 重置订阅
     Button {
-      resetSubscribe()
+      resetTarget = item
     } label: {
       Label("重置订阅", systemImage: AppSymbol.resetSubscription)
     }
@@ -753,7 +767,7 @@ private struct SubscriptionGridCard: View, Equatable {
     }
   }
 
-  private func resetSubscribe() {
+  private func resetSubscribe(_ item: Subscribe) {
     Task {
       do {
         let result = try await viewModel.resetSubscribe(subscribe: item)

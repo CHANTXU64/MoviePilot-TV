@@ -331,11 +331,11 @@ final class SubscriptionStatusTests: XCTestCase {
     // 起始集之前的集不要，整天都在起始集之前就没有这张卡。
     XCTAssertNil(item(subscribe, airing("2026-12-10", [1, 2])))
     let cases: [(SubscriptionAiring, episodes: String, status: String?, state: SubscriptionCalendarItem.State)] = [
-      (airing("2026-12-11", [2, 3]), "1季 3集", "已下载", .obtained),
-      (airing("2026-12-18", [4, 5]), "1季 4-5集", "缺 1 集", .missing),
-      (airing("2026-12-23", [6]), "1季 6集", "未下载", .missing),
-      (airing(today, [7, 8, 10]), "1季 7-8、10集", nil, .upcoming),
-      (airing(today, [9]), "1季 9集", "已下载", .obtained),
+      (airing("2026-12-11", [2, 3]), "第 1 季第 3 集", "已下载", .obtained),
+      (airing("2026-12-18", [4, 5]), "第 1 季第 4-5 集", "缺 1 集", .missing),
+      (airing("2026-12-23", [6]), "第 1 季第 6 集", "未下载", .missing),
+      (airing(today, [7, 8, 10]), "第 1 季第 7-8、10 集", nil, .upcoming),
+      (airing(today, [9]), "第 1 季第 9 集", "已下载", .obtained),
     ]
     for (airing, episodes, status, state) in cases {
       let item = try XCTUnwrap(item(subscribe, airing))
@@ -347,10 +347,10 @@ final class SubscriptionStatusTests: XCTestCase {
     XCTAssertEqual(item(subscribe, airing(today, [7], titles: [7: "归途"]))?.episodeTitle, "归途")
     XCTAssertNil(item(subscribe, airing(today, [7, 8], titles: [7: "归途"]))?.episodeTitle)
 
-    // 放不下时改用的短句：一集的去掉季号，几集的只写数量。
-    XCTAssertEqual(item(subscribe, airing(today, [7]))?.compactEpisodeText, "7集")
-    XCTAssertEqual(item(subscribe, airing(today, [7, 8, 10]))?.compactEpisodeText, "更新 3 集")
-    XCTAssertNil(item(try movie(), airing("2026-12-26"))?.compactEpisodeText)
+    // 放不下时依次改用的短句：先去掉季号，几集的再只写数量。
+    XCTAssertEqual(item(subscribe, airing(today, [7]))?.shorterEpisodeTexts, ["第 7 集"])
+    XCTAssertEqual(item(subscribe, airing(today, [7, 8, 10]))?.shorterEpisodeTexts, ["第 7-8、10 集", "更新 3 集"])
+    XCTAssertEqual(item(try movie(), airing("2026-12-26"))?.shorterEpisodeTexts, [])
 
     XCTAssertEqual(item(try movie(), airing("2026-12-26"))?.episodeText, "上映")
     XCTAssertEqual(item(try movie(), airing("2026-12-20"))?.statusText, "未下载")
@@ -390,7 +390,9 @@ final class SubscriptionStatusTests: XCTestCase {
   /// 位置是算出来的，和实际排版用同一组尺寸。
   func testCalendarPositionsFollowDaysAndCards() throws {
     let cards = try (1...8).map { card(try show(["id": $0]), .checking) }
-    var airings = Dictionary(uniqueKeysWithValues: (1...8).map { ($0, [airing(today, [7])]) })
+    // 后面还有很多天，两排都不会滚到头。
+    let later = (1...20).compactMap { SubscriptionCalendarClock.key(byAdding: $0, to: today) }.map { airing($0, [8]) }
+    var airings = Dictionary(uniqueKeysWithValues: (1...8).map { ($0, [airing(today, [7])] + later) })
     airings[1]?.insert(airing("2026-12-17", [6]), at: 0)
     airings[2]?.insert(airing("2026-12-17", [6]), at: 0)
     let schedule = schedule(cards, airings)
@@ -410,6 +412,18 @@ final class SubscriptionStatusTests: XCTestCase {
     XCTAssertEqual(
       Layout.stripOffset(of: today, in: schedule),
       Layout.gapWidth + Layout.stripSpacing - (Layout.chipSize.width + Layout.stripSpacing))
+
+    // 后面没几天时停在尽头，不露出空白；放得下就不滚。
+    let last = try XCTUnwrap(schedule.days.last)
+    let shelfWidth = CGFloat(schedule.days.count - 1) * Layout.daySpacing
+      + schedule.days.map { Layout.dayWidth(itemCount: $0.items.count) }.reduce(0, +)
+    XCTAssertEqual(
+      Layout.shelfOffset(of: last.date, showing: last.items[7].id, in: schedule), shelfWidth - Layout.visibleWidth)
+    let end = Layout.stripOffset(of: last.date, in: schedule)
+    XCTAssertEqual(end, Layout.stripOffset(of: schedule.days[schedule.days.count - 2].date, in: schedule))
+    let short = self.schedule([cards[0]], [1: [airing("2026-12-17", [6]), airing(today, [7])]])
+    XCTAssertEqual(Layout.stripOffset(of: today, in: short), 0)
+    XCTAssertEqual(Layout.shelfOffset(of: today, in: short), 0)
     XCTAssertEqual(SubscriptionCalendarTitle(month: "2027-01-31", showsHint: true).monthText, "2027年1月")
   }
 
@@ -462,6 +476,9 @@ final class SubscriptionStatusTests: XCTestCase {
     XCTAssertEqual(
       SubscriptionStatusExplanation(card(try movie(), .waiting(hasVersion: false)), latestSearch: search).detail,
       "最近一次搜索找到 12 个资源，都不符合订阅条件。有合适的资源后会自动下载。")
+    XCTAssertEqual(
+      SubscriptionStatusExplanation(card(try show(), .searchFailed(reason: "站点登录失效")), latestSearch: nil).detail,
+      "站点登录失效")
     XCTAssertEqual(SubscriptionEpisodeText.list([1, 2, 3, 5, 7, 9]), "第 1–3、5、7 集等 6 集")
   }
 

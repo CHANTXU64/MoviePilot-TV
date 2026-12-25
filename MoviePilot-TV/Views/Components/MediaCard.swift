@@ -108,8 +108,8 @@ private struct BadgeOverlay: View, Equatable {
   var bottomLeftIcon: String? = nil
   /// 左下角的状态用提醒色：有次要状态时只给次要状态上色。
   var emphasizesStatus = false
-  /// 主要状态太长、会把次要状态挤出卡片时改用的短写法。
-  var bottomLeftCompactText: String? = nil
+  /// 主要状态太长、会把次要状态挤出卡片时依次改用的短写法，都放不下就用最后一个。
+  var bottomLeftShorterTexts: [String] = []
   /// 右上角：订阅是谁加的。订阅卡没有评分，两者不会同时出现。
   var subscriber: SubscriberBadge? = nil
 
@@ -136,11 +136,11 @@ private struct BadgeOverlay: View, Equatable {
       let subscriberMark = context.resolveSymbol(id: "subscriber")
       let iconSpacing: CGFloat = 10
       let textSpacing: CGFloat = 12
-      if let compactLabel = context.resolveSymbol(id: "compactStatusText") {
-        let width =
-          (leadingIcon.map { $0.size.width + iconSpacing } ?? 0) + (statusLabel?.size.width ?? 0)
-          + (secondaryLabel.map { $0.size.width + textSpacing } ?? 0)
-        if width > size.width - inset * 2 { statusLabel = compactLabel }
+      let statusWidth =
+        size.width - inset * 2 - (leadingIcon.map { $0.size.width + iconSpacing } ?? 0)
+        - (secondaryLabel.map { $0.size.width + textSpacing } ?? 0)
+      for text in bottomLeftShorterTexts where (statusLabel?.size.width ?? 0) > statusWidth {
+        statusLabel = context.resolveSymbol(id: text)
       }
 
       let hasTop = typeSymbol != nil || (starSymbol != nil && ratingLabel != nil) || subscriberMark != nil
@@ -253,12 +253,12 @@ private struct BadgeOverlay: View, Equatable {
           .tag("statusText")
       }
 
-      if let bottomLeftCompactText {
-        Text(bottomLeftCompactText)
+      ForEach(bottomLeftShorterTexts, id: \.self) { text in
+        Text(text)
           .font(.caption2.bold())
           .foregroundStyle(statusColor)
           .lineLimit(1)
-          .tag("compactStatusText")
+          .tag(text)
       }
 
       if let secondary = bottomLeftSecondaryText, !secondary.isEmpty {
@@ -299,7 +299,7 @@ private struct BadgeOverlay: View, Equatable {
       && lhs.bottomLeftSecondaryText == rhs.bottomLeftSecondaryText
       && lhs.source == rhs.source && lhs.bottomLeftIcon == rhs.bottomLeftIcon
       && lhs.emphasizesStatus == rhs.emphasizesStatus
-      && lhs.bottomLeftCompactText == rhs.bottomLeftCompactText
+      && lhs.bottomLeftShorterTexts == rhs.bottomLeftShorterTexts
       && lhs.subscriber == rhs.subscriber
   }
 }
@@ -329,8 +329,8 @@ struct MediaCard: View {
   let typeText: String?  // 左上角 (例如 "电影", "电视剧")
   let ratingText: String?  // 右上角 (例如 "8.5")
   let bottomLeftText: String?  // 左下角：主要状态 (例如 "已订阅")
-  /// 主要状态和次要状态一起放不下时，主要状态改用的短写法。
-  let bottomLeftCompactText: String?
+  /// 主要状态和次要状态一起放不下时，主要状态依次改用的短写法。
+  let bottomLeftShorterTexts: [String]
   let bottomLeftSecondaryText: String?  // 左下角：次要状态 (例如 "更新至 10 集")
   let source: MediaSource?  // 右下角：数据源图标
   /// 左下角最前面的图标：按下会离开本 App（跳到媒体服务器 App）时显示跳转图标，订阅卡显示状态图标。
@@ -371,7 +371,7 @@ struct MediaCard: View {
     typeText: String? = nil,
     ratingText: String? = nil,
     bottomLeftText: String? = nil,
-    bottomLeftCompactText: String? = nil,
+    bottomLeftShorterTexts: [String] = [],
     bottomLeftSecondaryText: String? = nil,
     source: MediaSource? = nil,
     bottomLeftIcon: String? = nil,
@@ -394,7 +394,7 @@ struct MediaCard: View {
     self.typeText = typeText
     self.ratingText = ratingText
     self.bottomLeftText = bottomLeftText
-    self.bottomLeftCompactText = bottomLeftCompactText
+    self.bottomLeftShorterTexts = bottomLeftShorterTexts
     self.bottomLeftSecondaryText = bottomLeftSecondaryText
     self.source = source
     self.bottomLeftIcon = bottomLeftIcon
@@ -512,7 +512,7 @@ struct MediaCard: View {
           source: source,
           bottomLeftIcon: bottomLeftIcon,
           emphasizesStatus: emphasizesStatus,
-          bottomLeftCompactText: bottomLeftCompactText,
+          bottomLeftShorterTexts: bottomLeftShorterTexts,
           subscriber: subscriber
         )
         .equatable()

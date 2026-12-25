@@ -71,14 +71,45 @@ final class SubscriberBadgesTests: XCTestCase {
     XCTAssertEqual(badges.badges.mapValues(\.kind), ["me": .user, "榜单订阅": .other], "插件列表读不到时按外部名字标")
   }
 
-  func testUserListFailureLeavesCardsUnmarkedAndIsRetried() async {
+  func testUserListFailureStillTellsSeveralSourcesApartAndIsRetried() async {
+    stub.json["/plugin/"] = #"[{"plugin_name":"榜单订阅","plugin_icon":"rank a.png"}]"#
+    stub.images["/mp/plugin_icon/rank a.png"] = Self.png
     let badges = SubscriberBadges(apiService: makeService())
-    await badges.load(names: ["me", "妈妈"])
-    XCTAssertTrue(badges.badges.isEmpty)
+    await badges.load(names: ["me"])
+    XCTAssertTrue(badges.badges.isEmpty, "只有一个来源时，不知道服务器上有没有别人")
 
-    stub.json["/user/"] = #"[{"name":"me"},{"name":"妈妈"}]"#
-    await badges.load(names: ["me", "妈妈"])
-    XCTAssertEqual(Set(badges.badges.keys), ["me", "妈妈"])
+    await badges.load(names: ["me", "妈妈", "榜单订阅"])
+    XCTAssertEqual(badges.badges.mapValues(\.kind), ["me": .other, "妈妈": .other, "榜单订阅": .plugin])
+    XCTAssertEqual(badges.badges(for: ["me", "妈妈"]).count, 2, "筛选菜单照常能用")
+
+    stub.json["/user/"] = """
+      [{"name":"me","avatar":"data:image/png;base64,\(Self.png.base64EncodedString())"},{"name":"妈妈"}]
+      """
+    await badges.load(names: ["me", "妈妈", "榜单订阅"])
+    XCTAssertEqual(badges.badges.mapValues(\.kind), ["me": .user, "妈妈": .user, "榜单订阅": .plugin])
+    XCTAssertNotNil(badges.badges["me"]?.image, "读到以后换成头像")
+  }
+
+  func testFailedRereadKeepsMarkedAvatarsAndIcons() async {
+    stub.json["/user/"] = """
+      [{"name":"me","avatar":"data:image/png;base64,\(Self.png.base64EncodedString())"},{"name":"妈妈"}]
+      """
+    stub.json["/plugin/"] = #"[{"plugin_name":"榜单订阅","plugin_icon":"rank a.png"}]"#
+    stub.images["/mp/plugin_icon/rank a.png"] = Self.png
+    let service = makeService()
+    let badges = SubscriberBadges(apiService: service)
+    await badges.load(names: ["me", "榜单订阅"])
+    let marked = badges.badges
+    XCTAssertEqual(marked.values.filter { $0.image != nil }.count, 2)
+
+    stub.json = [:]
+    service.sessionScope.serverUsersCache.invalidateAll()
+    service.sessionScope.installedPluginsCache.invalidateAll()
+    await badges.load(names: ["me", "榜单订阅", "Seerr"])
+    XCTAssertEqual(stub.queries["/user/"]?.count, 2)
+    XCTAssertEqual(badges.badges["me"], marked["me"])
+    XCTAssertEqual(badges.badges["榜单订阅"], marked["榜单订阅"])
+    XCTAssertEqual(badges.badges["Seerr"]?.kind, .other)
   }
 
   func testOrdinaryUserSendsNoRequests() async {

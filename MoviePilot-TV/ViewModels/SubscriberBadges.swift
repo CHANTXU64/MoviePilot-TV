@@ -71,30 +71,34 @@ final class SubscriberBadges: ObservableObject {
     MediaIdentifier.normalizedString(subscribe.username)
   }
 
-  /// 读不到用户列表就先不标，下次进来或订阅者有变化时再读。
+  /// 读不到用户列表时，有几个来源就先画首字；只有一个来源分不出要不要标，保持原样。
+  /// 下次进来或订阅者有变化时再读。
   func load(names: Set<String>) async {
     guard apiService.canRequestSuperUserEndpoints, !names.isEmpty else { return publish([:]) }
     let session = apiService.sessionSnapshot()
     var isCurrent: Bool { !Task.isCancelled && apiService.isSessionUnchanged(from: session) }
 
-    let users: [ServerUser]
+    var users: [ServerUser]?
     do {
       users = try await apiService.fetchUsers()
     } catch {
-      if !(error is CancellationError) { Logger.debug("读取用户列表失败，不标订阅者: \(error)") }
-      return
+      if !(error is CancellationError) { Logger.debug("读取用户列表失败，订阅者先画首字: \(error)") }
     }
     guard isCurrent else { return }
-    guard users.count > 1 || names.count > 1 else { return publish([:]) }
+    guard names.count > 1 || (users?.count ?? 0) > 1 else {
+      if users != nil { publish([:]) }
+      return
+    }
 
-    let avatars = Dictionary(users.map { ($0.name, $0.avatar) }, uniquingKeysWith: { first, _ in first })
+    let avatars = Dictionary((users ?? []).map { ($0.name, $0.avatar) }, uniquingKeysWith: { first, _ in first })
     var plugins: [String: String?] = [:]
+    var isComplete = users != nil
     if !names.subtracting(avatars.keys).isEmpty {
-      // 读不到插件时按外部名字画首字。
-      let installed = (try? await apiService.fetchInstalledPlugins()) ?? []
+      let installed = try? await apiService.fetchInstalledPlugins()
       guard isCurrent else { return }
+      if installed == nil { isComplete = false }
       plugins = Dictionary(
-        installed.compactMap { plugin in plugin.plugin_name.map { ($0, plugin.plugin_icon) } },
+        (installed ?? []).compactMap { plugin in plugin.plugin_name.map { ($0, plugin.plugin_icon) } },
         uniquingKeysWith: { first, _ in first })
     }
 
@@ -102,6 +106,11 @@ final class SubscriberBadges: ObservableObject {
     var pending: [(kind: SubscriberBadge.Kind, name: String, source: String)] = []
     for name in names {
       let kind: SubscriberBadge.Kind = avatars[name] != nil ? .user : plugins[name] != nil ? .plugin : .other
+      // 名单没读全，认不出来的可能是用户或插件：标好的不改成首字。
+      if kind == .other, !isComplete, let marked = badges[name] {
+        ready[name] = marked
+        continue
+      }
       let source = switch kind {
       case .user: MediaIdentifier.normalizedString(avatars[name] ?? nil)
       case .plugin: apiService.pluginIconURL(plugins[name] ?? nil)?.absoluteString

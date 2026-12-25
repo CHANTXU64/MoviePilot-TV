@@ -66,7 +66,16 @@ enum SubscriptionCancelConfirmation {
     return trimmed.isEmpty ? nil : trimmed
   }
 
-  private static func seasonDisplayText(_ season: Int) -> String {
+  fileprivate static func seasonDisplayText(_ season: Int) -> String {
     season == 0 ? "特别篇" : "第 \(season) 季"
+  }
+}
+
+enum SubscriptionResetConfirmation {
+  static let title = "重置订阅"
+
+  static func message(for subscribe: Subscribe) -> String {
+    let season = subscribe.season.map(SubscriptionCancelConfirmation.seasonDisplayText) ?? ""
+    return "《\(subscribe.name)》\(season)的下载记录会清空，媒体库里没有的内容会重新下载。"
   }
 }
