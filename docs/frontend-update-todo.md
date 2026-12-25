@@ -170,6 +170,26 @@
   - 入口可见性以后端 `campaign.entry_visible` 和 `expires_at` 为准（Web `visibility.ts` 的 `ANNUAL_REPORT_EXPIRES_AT` 截至本地时间 2027-02-28 23:59:59），过期后不再展示，不要在 TV 端另算截止时间。
   - 数据来自新增的只读超管接口 `GET /api/v1/annual-report` 在服务端聚合后的脱敏结果（含整理/下载历史、订阅、媒体服务器、消息、插件、站点用户数据等，全部只读 `select`）；TV 只消费该接口返回的聚合，不需要直读底层数据或新增写接口，也不应写回订阅或触发任何搜索。站点用户数据仅在服务端经该接口读取，TV 自己的站点调用仍只有 `/site/`、`/site/rss`。
 
+### 媒体库条目收藏
+
+- 来源：MoviePilot Backend `v3.3.10`（`863dfcf1d` 新增 `POST /api/v1/mediaserver/favorite`、`GET /api/v1/mediaserver/favorites`、`GET /api/v1/mediaserver/favorites/status` 与 `MediaServerFavoriteRequest`，并在 `MediaServerItemDetail` 增加可选 `favorite`；`6f120b7ec`/`2233aa3a4`/`99a0f051a`/`557086d30` 为同批模块整理）。收藏存于独立表，按 MoviePilot 登录用户归属，`favorites` 返回与 `/mediaserver/latest` 同结构的 `MediaServerPlayItem` 卡片（带 `X-Result-Count`/`X-Page`/`X-Page-Size`），实时补齐海报与未看集数。配套 Web `v3.3.10` 的 `src/` 里还没有收藏入口，只有后端接口。
+- 当前判断：不属于兼容必修。TV 全仓无 `favorite` 调用，`/mediaserver/detail` 也未使用；新增路径不进入 TV 请求面。
+- 可评估方向：
+  - 入口放在媒体库条目卡片与播放器退出菜单，做“收藏/取消收藏”和“我的收藏”一行；收藏是跨服务器、跨条目的个人列表，和大屏“我的片单”场景契合。
+  - 必须按 `>= v3.3.10` 门禁：低版本没有这三条路径，版本读不出或无法解析时不显示收藏入口，也不能把 404/405 当成“未收藏”。
+  - 收藏身份是 MoviePilot 登录用户（`userinfo.sub`），不是媒体服务器账号；换账号或换服务器后列表必须重新读取，不能跨账号复用缓存。
+  - `/mediaserver/favorites` 的 `count` 上限 100、`page` 从 1 起，且响应头带真实分页信息；不要照搬 `/mediaserver/latest` 的 200 条上限假设。
+  - 请求体 `extra="forbid"`，`favorite` 为严格布尔；元数据快照字段（`title`/`year`/`item_type` 等）可省略，省略时后端会自己回查条目详情，TV 不应自行拼造。
+
+### 媒体服务器顺序按绑定账号优先
+
+- 来源：MoviePilot Web `v3.3.10`（`0ddf8095`）在首页“继续观看 / 媒体库 / 最近入库”三块里先读 `/mediaserver/account-bindings`，把当前用户已绑定个人账号的服务器稳定排到前面，其余保持原配置顺序；后端侧 `63f273e90` 同时给 Jellyfin/Plex 的查询用户回退链补了“媒体服务器配置指定用户名”一级。
+- 当前判断：不属于兼容必修。TV 媒体库页按 `/system/setting/MediaServers` 的配置顺序逐台串行拉取，顺序不影响正确性。
+- 可评估方向：
+  - TV 若跟进，可复用 `/mediaserver/account-bindings` 判断绑定状态并稳定排序（已绑定优先），让首页先出现能看到个人观看进度的服务器。该接口自 `v3.2.14` 起存在，不需要新增版本门禁；低于该版本或请求失败时退回配置顺序。
+  - 只在排序层生效：不改变每台服务器的请求参数、条数上限和行内卡片语义，也不因绑定状态隐藏未绑定的服务器。
+  - 绑定状态属于账号维度，随登录用户变化；切换账号后必须重新读取，不能沿用上一个账号的顺序缓存。
+
 ## 暂不作为 TV 功能待办
 
 以下能力目前默认不进入 TV 功能 TODO；除非用户明确要求或后续发现明确的大屏使用场景：

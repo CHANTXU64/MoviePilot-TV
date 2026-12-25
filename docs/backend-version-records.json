@@ -721,6 +721,33 @@
           "- **`compatibility.json`**：追加 v3.3.9 到 `0.100.2` 段。已发布版本审批单独核对 `v0.100.2`（`ef09d17d`）：发布以来 TV 业务代码只多一行登记表里的 v3.3.8，TV 的 41 条 `endpoint:` 字面路径（去重 35 条）与 `main` 完全一致，TV 已用路径在 v3.3.9 快照里逐操作比对无改动（v3.3.8→v3.3.9 无移除路径、操作或 schema），反查发布以来删改调用为零，A01 与行为项在已发布版本同样成立。",
           "- **验证边界**：契约检查用登记前的 v3.3.8 基线对照 v3.3.9 快照，在登记前 `main`（`ec8ce31e`）上运行；行为审查、OpenAPI 审批与已发布版本审批均由独立只读子代理完成。未运行真实后端兼容测试，未做 UI 视觉验收。"
         ]
+      },
+      "notes": "上游在 v3.3.10 发布时把 v3.3.9 标签前移：登记时的 33267bc0cd3421e0a30314f1a405af8253092a67 → e17fbc14a0406ae5c0848a1f644bd232ba4f56b2，多 2 个提交（9009f92f7 绿联登录预检改为只读取响应头公钥，e17fbc14a 只改默认插件市场快照），FRONTEND_VERSION 仍为 v3.3.9 未变。本条目 commit 保留登记时的提交，v3.3.10 的核对起点仍从这里算；前移区间里的新能力（绿联登录预检响应头兼容）日后若需要版本门禁，从 v3.3.10 起算。"
+    },
+    {
+      "tag": "v3.3.10",
+      "commit": "8c5ded6522ed1560c263c2b915235832d46db9df",
+      "web": "v3.3.10",
+      "webCommit": "9df37417e54a9ae185aace342cf6be7153620c49",
+      "summary": "新增媒体库条目收藏三条接口（favorites、favorites/status、favorite）与 MediaServerItemDetail.favorite，智能助手拆出独立 agent 权限并收紧 /agent 与 AI 整理入口，渠道能力扩展 agent_chat/library，绿联媒体库与播放修复。TV 已登记路径的请求、返回字段和写回未变",
+      "review": {
+        "range": "v3.3.9 → v3.3.10",
+        "body": [
+          "对照官方后端 [33267bc0...v3.3.10](https://github.com/jxxghp/MoviePilot/compare/33267bc0cd3421e0a30314f1a405af8253092a67...8c5ded6522ed1560c263c2b915235832d46db9df)（`33267bc0c..8c5ded652` 为 28 个提交、无合并、170 个文件）及 Web [c162b0a7...9df37417](https://github.com/jxxghp/MoviePilot-Frontend/compare/c162b0a71bfc38ba40ea12ae18cf9a659c01ee52...9df37417e54a9ae185aace342cf6be7153620c49)（10 个提交、含 1 个合并、30 个文件）。两仓均为完整克隆，`git log`/`git diff --stat` 直接覆盖两区间全部提交。登记起点 `33267bc0cd3421e0a30314f1a405af8253092a67` 是 v3.3.9 末尾只改 `app/runtime/config.py` 的 `build(plugin-market)` 快照；本轮期间上游把 v3.3.9 标签前移到 `e17fbc14a0406ae5c0848a1f644bd232ba4f56b2`，三个反向区间 `e17fbc14a..33267bc0c`、`8c5ded652..33267bc0c`、`8c5ded652..e17fbc14a` 各只有一个 `build(plugin-market):` 快照提交，核对仍从登记时的 `33267bc0c` 起算。后端目标 `8c5ded6522ed1560c263c2b915235832d46db9df`，Web 起点 `c162b0a71bfc38ba40ea12ae18cf9a659c01ee52`、目标 `9df37417e54a9ae185aace342cf6be7153620c49`。核对时点 2026-12-25。",
+          "- **OpenAPI（A01）**：`v3.3.9` 基线 → `v3.3.10` 新增 `GET /api/v1/mediaserver/favorites`、`GET /api/v1/mediaserver/favorites/status`、`POST /api/v1/mediaserver/favorite` 三条媒体库收藏路径，以及 `ChannelScope`、`MediaServerFavoriteRequest` 两个 schema；路径 480→483、schema 850→852，无移除路径、操作或 schema，`securitySchemes` 与顶层 `security` 无变化。TV 全仓 `favorite` 零命中，`TVAPIContract.swift` 接口目录与 `dynamicFamilies` 都没有这几条路径，三条新路径不进入 TV 请求面，PASS。",
+          "- **OpenAPI（A02）**：12 个 schema 结构变化，全部落在 TV 不调用的端点上：`InteractionScope`/`ChannelScope` 能力枚举 4→6（新增 `agent_chat`、`library`），`ChannelAuthorizationData` 新增 `scopes` 目录，`ChannelSettingsView` 新增 `interaction_scopes`，`InteractionPolicy-Input`/`-Output`/`InteractionPolicyEdit` 新增 `allow_public_agent`，`ChannelMemberCreate`/`Update`/`Batch` 的 `scopes` 改引用新枚举，`AdmissionRule.scopes` 上限 4→6；`MediaServerItemDetail` 新增可选 `favorite`（`/mediaserver/detail` TV 未调用）。TV 对 `/channel`、`/authorization` 零命中，存量 480 个已用操作的参数、请求体、响应和 security 签名 0 处变化，PASS。",
+          "- **OpenAPI（A03 顺延）**：契约日志两条 `newWritableField`——`POST /login/access-token` 与 `GET /user/current` 的 `response.permissions.agent`。TV 的 `PermissionFlags.init(from:)` 用 `[String: JSONValue]` 收全部布尔键、只按已登记的 discovery/search/subscribe/manage 授权，新键不进 `fingerprint`，`Token` 用 `decodeIfPresent` 解 `permissions`，解码与缓存分区都不受影响，PASS。",
+          "- **B01 智能助手独立权限（PASS）**：`e04e61903`、`859660a1c` 新增 Web 权限分类 `agent`、`require_agent_access` 系列依赖与 `database/versions/9b7c4d2e1f60_agent_permission_migration.py`；`/system/global/user` 对无 `agent` 权限账号把 `AI_AGENT_ENABLE`、`AI_RECOMMEND_ENABLED`、`LLM_SUPPORT_AUDIO_*` 强制 false，`/history/transfer/{id}/ai-redo`、`/history/transfer/ai-redo` 与 `/agent/*` 叠加权限校验。TV 只在 `AI_AGENT_ENABLE` 为真时挂出 AI 整理入口，与 Web 同源同判据，不会出现「菜单可见但必 403」；迁移给存量 local 账号补 `agent: true`，升级后入口不消失。",
+          "- **B02 Jellyfin/Plex 查询用户回退链（PASS）**：`63f273e90` 在「登录用户名 → 管理员」之间插入「媒体服务器配置 `username`」。TV 始终以自身登录名作为 `username` 传入，绑定账号与同名账号路径不变；只有「登录名匹配不到且管理员在配置里填了 username」这一档的可见集合会从管理员全库变为该指定用户，Web 走同一后端同一参数，表现一致。",
+          "- **B03 同名文件重试不再删除已有媒体文件（PASS）**：`d342e6516` 新增 `refused_existing_target`，整理重试时不再把「同名文件已存在」失败记录里的目标当作本任务旧产物清理，`app/chain/transfer/retry.py`、`workflow.py`、`app/api/endpoints/transfer.py` 三处调用。TV 的整理重做走 `/transfer/manual` 与整理历史重做，与 Web 同接口，结果由「删掉已有文件并可能成功」变为「保留已有文件、多半仍以同名冲突失败」，属上游有意修复的数据安全问题。",
+          "- **B04 绿联媒体库与播放修复（PASS）**：`a3cc3f2e9`、`44b7589c2`、`9009f92f7` 修媒体库服务模式浏览/季列表/最新入库海报、改用 POST `PlaybackInfo`+`DirectStreamUrl`、登录预检只读响应头公钥；`app/modules/_base/embybrowse.py` 给 `Name` 为空的季条目用「第 N 季」兜底。TV 支持 `ugreen` 类型并只消费 `/mediaserver/latest|playing|play` 的返回字段，旧版 404 的路径恢复，对 TV 只有失败变成功。",
+          "- **B05 AVIF 编解码器来源变化（PASS）**：`46568e388` 移除 `pillow-avif-plugin`，改用 Pillow 13 内置 `PIL._avif`，`app/doctor/dependencies.py` 由查 `pillow_avif` 改为查 `PIL._avif`，官方 Docker 构建期会执行该检查。`/system/img`、`/system/cache/image` 的读取路径、`Image.open`+`verify` 逻辑与返回 MIME 契约均未变，残缺镜像会在构建阶段失败而不是静默上线。",
+          "- **其余后端排除**：通知模板按质量版本分列与成功通知静默窗（`d5d2820cc`、`e8ec07861`、`1f6701e33`）只影响外部通知；刮削条目刷新合并与运行中跳过整库扫描（`f61b09d57`）TV 不触发；cron 数字星期换算（`b90c24e16`）只影响渠道定时任务；NexusPHP 翻页（`80e7090f9`）、站点图标补抓（`b4a9aca37`，TV 不渲染站点图标）、证书校验（`0ea65a5c7`）、ClawBot 轮询（`82b5c1a3e`）、Windows `os.sysconf`（`8f790fed9`）、OpenList 同名覆盖（`dff19fa28`）、qBittorrent priority 回读（`45af71dc1`）、Docker 体积优化（`8197eb557`、`46568e388`）均为模块内部实现；插件市场默认仓库列表只改新装默认值，TV 不读该配置。",
+          "- **配套 Web（10 提交）排除**：`74d2923d` 用户管理新增「智能助手」分类与渠道能力设置、`1f25728b`/`58e05096`/`9df37417` 渠道 library 文案与类型、`af0f6963` 节日雪花限流、`671bf14d`/`1b2352a1`/`e451c4fe` 顶栏与主题令牌、`bc77e776` 语言包合并均为 Web 专属；`0ddf8095` 让首页三块按绑定账号优先排序服务器，TV 仍按配置顺序拉取，已列为功能候选。",
+          "- **功能候选**：`docs/frontend-update-todo.md` 新增「媒体库条目收藏」（需 `>= v3.3.10` 门禁）与「媒体服务器顺序按绑定账号优先」（复用 `v3.2.14` 起的 `/mediaserver/account-bindings`，无需新门禁）。AI 整理入口在无 `agent` 权限账号上整条消失、非 local 账号不参与迁移、同名冲突重试提示三条上游自身行为只记在 PR 备注，不写入 TODO。",
+          "- **`compatibility.json`**：追加 v3.3.10 到 `0.100.2` 段。已发布版本审批单独核对 `v0.100.2`（`ef09d17d87d58a04d6efc0c1dc91742423a2ff26`）：发布以来 TV 业务代码只追加登记表里的 v3.3.8、v3.3.9 两行（`BackendCompatibility.swift:194`），TV 路径字面量全集逐条对照上游改动，`/mediaserver/latest|playing|play|exists|notexists`、`/system/setting/*`、`/site/`、`/site/rss`、`/system/img/*` 的函数签名与响应契约均未变，反向检查 `/plugin`、`/agent`、`/authorization`、`/channel`、`/mediaserver/favorite*`、`/mediaserver/detail` 在发布版零命中，发布以来删改调用为零；A01–A03、B01–B05 在已发布版本同样成立，逐项 `APPROVAL: PASS`。追加后只影响设置页「最新兼容版本」展示，不改变发布版内置的功能门禁（最高 v3.2.9）。",
+          "- **验证边界**：契约检查用登记前的 v3.3.9 基线对照 v3.3.10 快照，在登记前 `main`（`a3ecfde6`）上运行；行为审查、OpenAPI 审批与已发布版本审批均由独立只读子代理完成（`APPROVAL: PASS`）。未运行真实后端兼容测试，未做 UI 视觉验收。"
+        ]
       }
     }
   ]
