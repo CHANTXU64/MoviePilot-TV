@@ -40,6 +40,7 @@ jobs:
 
       - name: Build unsigned app
         run: |
+          # Command-line overrides also reach SwiftPM packages (which do not read Release.xcconfig).
           xcodebuild clean build \
             -project "MoviePilot-TV.xcodeproj" \
             -scheme "MoviePilot-TV" \
@@ -49,6 +50,11 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
+            ENABLE_CODE_COVERAGE=NO \
+            CLANG_COVERAGE_MAPPING=NO \
+            DEPLOYMENT_POSTPROCESSING=YES \
+            SWIFT_LTO=YES_THIN \
+            LLVM_LTO=YES_THIN \
             -skipPackagePluginValidation
 
       - name: Package unsigned IPA
