@@ -629,7 +629,7 @@ private struct MediaSectionView: View {
         FirstLoadIndicator(minHeight: cardImageSize.height + ShelfTailMetrics.titleFooterHeight)
           .padding(.top, 25)
           .padding(.bottom, 30)
-      } else if items.isEmpty {
+      } else if items.isEmpty, onMore == nil {
         Text(emptyText)
           .font(.body)
           .foregroundStyle(.secondary)
