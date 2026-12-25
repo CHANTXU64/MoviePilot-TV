@@ -12,7 +12,6 @@ struct SubscriptionsView: View {
   @StateObject private var history: SubscriptionHistoryViewModel
   @Environment(\.scenePhase) private var scenePhase
 
-  @State private var selectedMode = SubscriptionsPageMode.list
   @State private var selectedSubscribe: SubscriptionEditorRequest?
   /// 正在看状态的订阅。
   @State private var statusCard: SubscriptionCardItem?
@@ -121,12 +120,12 @@ struct SubscriptionsView: View {
   private var modes: [SubscriptionsPageMode] {
     viewModel.supportsCalendar ? [.list, .calendar, .history] : [.list, .history]
   }
-  private var mode: SubscriptionsPageMode { modes.contains(selectedMode) ? selectedMode : .list }
+  private var mode: SubscriptionsPageMode { modes.contains(viewModel.pageMode) ? viewModel.pageMode : .list }
 
   private func select(mode newMode: SubscriptionsPageMode) {
     if newMode == .history, mode != .history { history.renewListIdentity() }
     if newMode != .history, mode == .history { viewModel.renewListIdentity() }
-    selectedMode = newMode
+    viewModel.select(pageMode: newMode)
   }
 
   /// 三个分段共用一个海报墙，日历放在它的页头里：分段控件始终是同一个，切换时焦点不丢。
@@ -215,15 +214,14 @@ struct SubscriptionsView: View {
 
   private var header: some View {
     VStack(alignment: .leading, spacing: 20) {
-      Picker("订阅视图", selection: Binding(get: { mode }, set: select(mode:))) {
-        ForEach(modes, id: \.self) { mode in
-          Text(mode.title).tag(mode)
-        }
-      }
-      .pickerStyle(.segmented)
-      .fixedSize()
+      IconSegmentedPicker(
+        title: "订阅视图",
+        options: modes.map { .init(value: $0, title: $0.title, symbol: $0.symbol) },
+        selection: Binding(get: { mode }, set: select(mode:))
+      )
       // 整行当作焦点区域：分段只占中间一段，从左右两边的标签或卡片过来也要能进。
       .frame(maxWidth: .infinity)
+      .alignmentGuide(.subscriptionsPageMode) { $0[VerticalAlignment.center] }
       .focusSection()
       switch mode {
       case .list:
@@ -247,7 +245,9 @@ struct SubscriptionsView: View {
       }
     }
     // 画在分段后面：左边是日历选中的月份，右边是连按播放键的提示，都不能聚焦。
-    .backgroundPreferenceValue(SubscriptionCalendarTitleKey.self, alignment: .top) { title in
+    .backgroundPreferenceValue(
+      SubscriptionCalendarTitleKey.self, alignment: Alignment(horizontal: .center, vertical: .subscriptionsPageMode)
+    ) { title in
       if let title {
         HStack {
           Text(title.monthText)
@@ -257,6 +257,7 @@ struct SubscriptionsView: View {
           PlayPauseDoublePressHint(text: "回到今天")
             .opacity(title.showsHint ? 1 : 0)
         }
+        .alignmentGuide(.subscriptionsPageMode) { $0[VerticalAlignment.center] }
         .animation(.default, value: title)
       }
     }
@@ -422,14 +423,29 @@ nonisolated enum SubscribeFocusID {
 
 // MARK: - 子视图
 
-private enum SubscriptionsPageMode {
-  case list, calendar, history
+private extension VerticalAlignment {
+  private enum SubscriptionsPageMode: AlignmentID {
+    static func defaultValue(in context: ViewDimensions) -> CGFloat { context[.top] }
+  }
 
+  /// 分段那一行的中线，两侧的月份和提示跟它对齐。
+  static let subscriptionsPageMode = VerticalAlignment(SubscriptionsPageMode.self)
+}
+
+private extension SubscriptionsPageMode {
   var title: String {
     switch self {
     case .list: "订阅"
     case .calendar: "日历"
     case .history: "历史"
+    }
+  }
+
+  var symbol: String {
+    switch self {
+    case .list: AppSymbol.tabSubscriptions
+    case .calendar: AppSymbol.subscriptionCalendar
+    case .history: AppSymbol.subscriptionHistory
     }
   }
 }
@@ -511,6 +527,7 @@ private struct SubscriptionGridCard: View, Equatable {
         title: item.name,
         posterUrl: item.imageURLs(using: apiService).poster,
         bottomLeftText: airing.episodeText,
+        bottomLeftCompactText: airing.compactEpisodeText,
         bottomLeftSecondaryText: airing.statusText,
         bottomLeftIcon: airing.state == .obtained ? AppSymbol.subscriptionObtained : nil,
         emphasizesStatus: airing.state == .missing,

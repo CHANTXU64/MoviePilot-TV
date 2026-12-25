@@ -192,7 +192,7 @@ nonisolated enum SubscriptionStatus: Equatable, Sendable {
   /// 已移到历史，下载器里也没有它的任务。`knowsDownloads` 为 false 是读不到下载列表，可能还没下完。
   case completed(knowsDownloads: Bool)
 
-  /// 摘要里除「全部订阅」外的四格，每个状态只归一格。
+  /// 摘要里除「全部」外的四格，每个状态只归一格。
   enum Group: CaseIterable, Hashable, Sendable {
     case noResource, active, waiting, paused
 
@@ -430,16 +430,15 @@ nonisolated extension SubscriptionCardItem {
 /// 页面顶部的一行摘要。
 nonisolated struct SubscriptionSummary: Equatable, Sendable {
   struct Tile: Identifiable, Equatable, Sendable {
-    /// 空表示「全部订阅」。
+    /// 空表示「全部」。
     let group: SubscriptionStatus.Group?
     let count: Int
-    let detail: String
 
     var id: SubscriptionStatus.Group? { group }
-    var title: String { group?.title ?? "全部订阅" }
+    var title: String { group?.title ?? "全部" }
   }
 
-  /// 「全部订阅」加上数量不为 0 的格子。
+  /// 「全部」加上数量不为 0 的格子。
   let tiles: [Tile]
   /// 两种类型都有才需要类型菜单。
   let hasBothTypes: Bool
@@ -451,34 +450,10 @@ nonisolated struct SubscriptionSummary: Equatable, Sendable {
     let tvCount = all.count - movieCount
     hasBothTypes = movieCount > 0 && tvCount > 0
     let cards = all.filter { type.matches($0.subscribe) }
-    let totals = [
-      type != .movie && tvCount > 0 ? "剧 \(tvCount)" : nil, type != .tv && movieCount > 0 ? "电影 \(movieCount)" : nil,
-    ].compactMap { $0 }.joined(separator: "，")
-    tiles = [Tile(group: nil, count: cards.count, detail: totals)]
+    tiles = [Tile(group: nil, count: cards.count)]
       + SubscriptionStatus.Group.allCases.compactMap { group in
-        let members = cards.filter { $0.group == group }
-        guard !members.isEmpty else { return nil }
-        return Tile(group: group, count: members.count, detail: Self.detail(for: members, in: group))
+        let count = cards.count { $0.group == group }
+        return count > 0 ? Tile(group: group, count: count) : nil
       }
-  }
-
-  private static func detail(for members: [SubscriptionCardItem], in group: SubscriptionStatus.Group) -> String {
-    if group == .waiting, let next = nextUpdate(in: members) { return next }
-    return members[0].subscribe.name + (members.count > 1 ? "等" : "")
-  }
-
-  /// 等待中的一格写最近两天更新几集，没有就写片名。
-  private static func nextUpdate(in members: [SubscriptionCardItem]) -> String? {
-    for day in ["今天", "明天"] {
-      var episodes = 0
-      var movies = 0
-      for member in members {
-        guard case .upcoming(day: day, episodes: let numbers) = member.status else { continue }
-        if member.isMovie { movies += 1 } else { episodes += numbers.count }
-      }
-      if episodes > 0 { return "\(day)更新 \(episodes) 集" }
-      if movies > 0 { return "\(day)上映 \(movies) 部" }
-    }
-    return nil
   }
 }

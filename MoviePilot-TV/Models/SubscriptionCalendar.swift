@@ -241,6 +241,12 @@ nonisolated struct SubscriptionCalendarItem: Identifiable, Equatable, Sendable {
     return season + SubscriptionEpisodeText.ranges(episodes, separator: "-", shortest: 2).joined(separator: "、") + "集"
   }
 
+  /// 集号太长，和「已下载」「缺 2 集」一起放不下时改用的短句：只有一集的去掉季号，几集的只写数量。
+  var compactEpisodeText: String? {
+    guard !card.isMovie else { return nil }
+    return episodes.count == 1 ? "\(episodes[0])集" : "更新 \(episodes.count) 集"
+  }
+
   var statusText: String? {
     switch state {
     case .obtained: "已下载"

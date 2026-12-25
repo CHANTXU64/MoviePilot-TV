@@ -117,6 +117,19 @@ final class SubscriptionsViewModelTests: XCTestCase {
     XCTAssertFalse(viewModel.subscriptionsLoadFailed)
   }
 
+  func testPageModeIsRememberedPerAccount() {
+    let service = makeService()
+    let viewModel = makeViewModel(service)
+    XCTAssertEqual(viewModel.pageMode, .list)
+    viewModel.select(pageMode: .history)
+    XCTAssertEqual(makeViewModel(service).pageMode, .history, "重新打开页面停在上次的分段")
+
+    service.currentUserForTesting = Token(
+      access_token: "token", token_type: "bearer", super_user: FlexibleBool(false),
+      permissions: ["subscribe": true], user_id: 32, user_name: "mom", avatar: nil)
+    XCTAssertEqual(makeViewModel(service).pageMode, .list, "别的账号不受影响")
+  }
+
   func testOldBackendsAreNotAskedForTheCalendar() async {
     respondWithLists()
     for (version, supported) in [("v2.15.6", false), ("v3.2.0", false), ("v3.2.1", true)] {

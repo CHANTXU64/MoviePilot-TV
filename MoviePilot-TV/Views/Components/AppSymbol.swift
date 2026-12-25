@@ -7,8 +7,8 @@ nonisolated enum AppSymbol {
   // MARK: 底部标签页
 
   static let tabHome = "play.tv"
-  /// 「订阅」页放的是正在追的订阅，与订阅状态里的「订阅中」同一个意思。
-  static let tabSubscriptions = subscriptionActive
+  /// 「订阅」页，也是页内分段的「订阅」。
+  static let tabSubscriptions = "bookmark"
   static let tabRecommend = "sparkles.tv"
   static let tabExplore = "safari"
   static let tabStatus = "slider.horizontal.3"
@@ -127,6 +127,10 @@ nonisolated enum AppSymbol {
   static let subscriptionQueued = time
   /// 知道哪天更新或上映。
   static let subscriptionUpcoming = "calendar"
+  /// 订阅页分段的「日历」：按更新日期排，和「知道哪天更新」同一个图标。
+  static let subscriptionCalendar = subscriptionUpcoming
+  /// 订阅页分段的「历史」。
+  static let subscriptionHistory = "clock.arrow.circlepath"
   /// 日历卡片上「已下载」、历史卡片上「已完成」的对勾。
   static let subscriptionObtained = save
   /// 还在等资源：订阅生效中，和「订阅中」同一个意思。

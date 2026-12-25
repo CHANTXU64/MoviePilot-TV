@@ -28,6 +28,8 @@ enum AccountTrialWritePolicy {
 nonisolated enum AccountPreferenceID: String, Hashable, CaseIterable {
   case homeLatestMediaServer
   case homeContinueWatchingServer
+  /// 订阅页停在「订阅」「日历」还是「历史」。
+  case subscriptionsPageMode
   case defaultSearchSites
   case defaultSubtitleSearchSites
   case defaultMediaSearchSource

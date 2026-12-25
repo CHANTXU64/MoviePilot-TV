@@ -1,6 +1,11 @@
 import Combine
 import Foundation
 
+/// 订阅页顶部的分段。原始值会存进账号偏好，不能改。
+nonisolated enum SubscriptionsPageMode: String, Sendable {
+  case list, calendar, history
+}
+
 /// 「订阅」页：读订阅列表，配上下载进度和更新日期算出每条订阅现在怎么样，以及订阅卡片和状态面板里的操作。
 @MainActor
 class SubscriptionsViewModel: ObservableObject {
@@ -15,6 +20,8 @@ class SubscriptionsViewModel: ObservableObject {
   /// 网格显示的卡片：电影和电视剧混排，新订阅的在前，只含当前筛选的。
   @Published private(set) var cards: [SubscriptionCardItem] = []
   @Published private(set) var summary = SubscriptionSummary.empty
+  /// 上次停在哪个分段，每个账号各记各的。版本太旧没有「日历」时页面显示「订阅」，这里不改。
+  @Published private(set) var pageMode: SubscriptionsPageMode
   /// 只看摘要里的哪一格；空表示全部。
   @Published private(set) var group: SubscriptionStatus.Group?
   @Published private(set) var typeFilter = SubscriptionTypeFilter.all
@@ -49,6 +56,8 @@ class SubscriptionsViewModel: ObservableObject {
   init(apiService: APIService, now: @escaping () -> Date = Date.init) {
     self.apiService = apiService
     self.now = now
+    pageMode = apiService.accountData.string(for: .subscriptionsPageMode)
+      .flatMap(SubscriptionsPageMode.init(rawValue:)) ?? .list
     subscriptionOrigin = apiService.subscriptionOrigin
     airings = Self.supportsCalendar(apiService) ? .loading : .unavailable
 
@@ -158,6 +167,12 @@ class SubscriptionsViewModel: ObservableObject {
     guard downloads != value else { return }
     downloads = value
     rebuildCards()
+  }
+
+  func select(pageMode mode: SubscriptionsPageMode) {
+    guard pageMode != mode else { return }
+    pageMode = mode
+    apiService.accountData.setString(mode.rawValue, for: .subscriptionsPageMode, policy: .userIntent)
   }
 
   func select(group newGroup: SubscriptionStatus.Group?) {

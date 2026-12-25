@@ -108,6 +108,8 @@ private struct BadgeOverlay: View, Equatable {
   var bottomLeftIcon: String? = nil
   /// 左下角的状态用提醒色：有次要状态时只给次要状态上色。
   var emphasizesStatus = false
+  /// 主要状态太长、会把次要状态挤出卡片时改用的短写法。
+  var bottomLeftCompactText: String? = nil
 
   private var hasSecondary: Bool { bottomLeftSecondaryText?.isEmpty == false }
   private var statusColor: Color { emphasizesStatus && !hasSecondary ? .orange : .white }
@@ -125,10 +127,18 @@ private struct BadgeOverlay: View, Equatable {
       let typeSymbol = context.resolveSymbol(id: "typeIcon")
       let starSymbol = context.resolveSymbol(id: "ratingStar")
       let ratingLabel = context.resolveSymbol(id: "ratingText")
-      let statusLabel = context.resolveSymbol(id: "statusText")
+      var statusLabel = context.resolveSymbol(id: "statusText")
       let secondaryLabel = context.resolveSymbol(id: "secondaryText")
       let sourceIcon = context.resolveSymbol(id: "sourceIcon")
       let leadingIcon = context.resolveSymbol(id: "bottomLeftIcon")
+      let iconSpacing: CGFloat = 10
+      let textSpacing: CGFloat = 12
+      if let compactLabel = context.resolveSymbol(id: "compactStatusText") {
+        let width =
+          (leadingIcon.map { $0.size.width + iconSpacing } ?? 0) + (statusLabel?.size.width ?? 0)
+          + (secondaryLabel.map { $0.size.width + textSpacing } ?? 0)
+        if width > size.width - inset * 2 { statusLabel = compactLabel }
+      }
 
       let hasTop = typeSymbol != nil || (starSymbol != nil && ratingLabel != nil)
       let hasBottom = statusLabel != nil || secondaryLabel != nil || sourceIcon != nil || leadingIcon != nil
@@ -179,22 +189,19 @@ private struct BadgeOverlay: View, Equatable {
 
       // 底部一行：左边主要、次要状态，右边来源图标，按同一条中线对齐。
       if hasBottom {
-        let rowHeight = max(
-          statusLabel?.size.height ?? 0,
-          secondaryLabel?.size.height ?? 0,
-          sourceIcon?.size.height ?? 0,
-          leadingIcon?.size.height ?? 0
-        )
+        // 状态图标有高有矮，不算进行高：否则同一排卡片的状态文字高低不齐。
+        let rowHeight =
+          [statusLabel, secondaryLabel, sourceIcon].compactMap { $0?.size.height }.max() ?? leadingIcon?.size.height ?? 0
         let midY = size.height - inset - rowHeight / 2
         var x = inset
 
         if let leadingIcon {
           context.draw(leadingIcon, at: CGPoint(x: x, y: midY), anchor: .leading)
-          x += leadingIcon.size.width + 10
+          x += leadingIcon.size.width + iconSpacing
         }
         if let statusLabel {
           context.draw(statusLabel, at: CGPoint(x: x, y: midY), anchor: .leading)
-          x += statusLabel.size.width + 12
+          x += statusLabel.size.width + textSpacing
         }
         if let secondaryLabel {
           context.draw(secondaryLabel, at: CGPoint(x: x, y: midY), anchor: .leading)
@@ -238,6 +245,14 @@ private struct BadgeOverlay: View, Equatable {
           .tag("statusText")
       }
 
+      if let bottomLeftCompactText {
+        Text(bottomLeftCompactText)
+          .font(.caption2.bold())
+          .foregroundStyle(statusColor)
+          .lineLimit(1)
+          .tag("compactStatusText")
+      }
+
       if let secondary = bottomLeftSecondaryText, !secondary.isEmpty {
         Text(secondary)
           .font(.caption2.weight(.semibold))
@@ -271,6 +286,7 @@ private struct BadgeOverlay: View, Equatable {
       && lhs.bottomLeftSecondaryText == rhs.bottomLeftSecondaryText
       && lhs.source == rhs.source && lhs.bottomLeftIcon == rhs.bottomLeftIcon
       && lhs.emphasizesStatus == rhs.emphasizesStatus
+      && lhs.bottomLeftCompactText == rhs.bottomLeftCompactText
   }
 }
 
@@ -299,6 +315,8 @@ struct MediaCard: View {
   let typeText: String?  // 左上角 (例如 "电影", "电视剧")
   let ratingText: String?  // 右上角 (例如 "8.5")
   let bottomLeftText: String?  // 左下角：主要状态 (例如 "已订阅")
+  /// 主要状态和次要状态一起放不下时，主要状态改用的短写法。
+  let bottomLeftCompactText: String?
   let bottomLeftSecondaryText: String?  // 左下角：次要状态 (例如 "更新至 10 集")
   let source: MediaSource?  // 右下角：数据源图标
   /// 左下角最前面的图标：按下会离开本 App（跳到媒体服务器 App）时显示跳转图标，订阅卡显示状态图标。
@@ -335,6 +353,7 @@ struct MediaCard: View {
     typeText: String? = nil,
     ratingText: String? = nil,
     bottomLeftText: String? = nil,
+    bottomLeftCompactText: String? = nil,
     bottomLeftSecondaryText: String? = nil,
     source: MediaSource? = nil,
     bottomLeftIcon: String? = nil,
@@ -355,6 +374,7 @@ struct MediaCard: View {
     self.typeText = typeText
     self.ratingText = ratingText
     self.bottomLeftText = bottomLeftText
+    self.bottomLeftCompactText = bottomLeftCompactText
     self.bottomLeftSecondaryText = bottomLeftSecondaryText
     self.source = source
     self.bottomLeftIcon = bottomLeftIcon
@@ -463,7 +483,8 @@ struct MediaCard: View {
           bottomLeftSecondaryText: bottomLeftSecondaryText,
           source: source,
           bottomLeftIcon: bottomLeftIcon,
-          emphasizesStatus: emphasizesStatus
+          emphasizesStatus: emphasizesStatus,
+          bottomLeftCompactText: bottomLeftCompactText
         )
         .equatable()
       }

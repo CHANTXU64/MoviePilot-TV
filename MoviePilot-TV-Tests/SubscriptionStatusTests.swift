@@ -207,9 +207,8 @@ final class SubscriptionStatusTests: XCTestCase {
       card(try movie(), .waiting(hasVersion: false)),
     ]
     let summary = SubscriptionSummary(cards: cards, type: .all)
-    XCTAssertEqual(summary.tiles.map(\.title), ["全部订阅", "没有合适资源", "搜索和下载", "等待中"])
+    XCTAssertEqual(summary.tiles.map(\.title), ["全部", "没有合适资源", "搜索和下载", "等待中"])
     XCTAssertEqual(summary.tiles.map(\.count), [4, 1, 1, 2])
-    XCTAssertEqual(summary.tiles.map(\.detail), ["剧 3，电影 1", "另一部", "某剧", "今天更新 2 集"])
     XCTAssertTrue(summary.hasBothTypes)
     XCTAssertEqual(SubscriptionSummary(cards: cards, type: .movie).tiles.map(\.count), [1, 1])
     XCTAssertEqual(cards[0].subtitle, "第 1 季 · 0/12 集")
@@ -249,6 +248,11 @@ final class SubscriptionStatusTests: XCTestCase {
     // 只有一集时才写集名。
     XCTAssertEqual(item(subscribe, airing(today, [7], titles: [7: "归途"]))?.episodeTitle, "归途")
     XCTAssertNil(item(subscribe, airing(today, [7, 8], titles: [7: "归途"]))?.episodeTitle)
+
+    // 放不下时改用的短句：一集的去掉季号，几集的只写数量。
+    XCTAssertEqual(item(subscribe, airing(today, [7]))?.compactEpisodeText, "7集")
+    XCTAssertEqual(item(subscribe, airing(today, [7, 8, 10]))?.compactEpisodeText, "更新 3 集")
+    XCTAssertNil(item(try movie(), airing("2026-12-26"))?.compactEpisodeText)
 
     XCTAssertEqual(item(try movie(), airing("2026-12-26"))?.episodeText, "上映")
     XCTAssertEqual(item(try movie(), airing("2026-12-20"))?.statusText, "未下载")
@@ -396,15 +400,53 @@ final class SubscriptionStatusTests: XCTestCase {
     XCTAssertEqual(undated?.cells.map(\.state), [.obtained, .obtained, .overdue, .overdue, .upcoming])
   }
 
-  /// 几百集的长剧只列当前一段，要包含最近播出的集。
-  func testLongShowsOnlyListCurrentEpisodes() throws {
-    let recorded = Array(1...300)
-    let grid = try XCTUnwrap(SubscriptionEpisodeGrid(
-      try show(["total_episode": 400, "lack_episode": 100, "note": recorded]), airDates: [301: "2026-12-20"],
+  private func grid(total: Int, missing: Set<Int>, aired: Int, airingToday: Int? = nil) throws -> SubscriptionEpisodeGrid {
+    let recorded = (1...aired).filter { !missing.contains($0) }
+    var dates = Dictionary(uniqueKeysWithValues: (1...aired).map { ($0, "2026-12-01") })
+    airingToday.map { dates[$0] = today }
+    return try XCTUnwrap(SubscriptionEpisodeGrid(
+      try show(["total_episode": total, "lack_episode": total - recorded.count, "note": recorded]), airDates: dates,
       obtained: nil, today: today))
-    XCTAssertEqual(grid.cells.count, 60)
-    XCTAssertEqual(grid.cells.first { $0.state == .overdue }?.id, 301)
-    XCTAssertEqual(grid.rangeText, "只列出第 254–313 集")
+  }
+
+  /// 60 集以内每集一格；再多的格子只列最近两行，早先缺的集另外列出来，不会看不到。
+  func testLongShowsListMissingEpisodesApart() throws {
+    let short = try grid(total: 60, missing: [2], aired: 50)
+    XCTAssertEqual(short.cells.count, 60)
+    XCTAssertFalse(short.isPartial)
+    XCTAssertNil(short.missing)
+
+    let conan = try grid(
+      total: 1200, missing: [35, 220, 520, 700, 701, 702, 703, 911, 1040], aired: 1186, airingToday: 1187)
+    XCTAssertTrue(conan.isPartial)
+    XCTAssertEqual(conan.cells.map(\.id), Array(1181...1200))
+    XCTAssertEqual(conan.missing?.episodes.count, 9)
+    XCTAssertEqual(conan.missing?.rows, [[35...35, 220...220, 520...520, 700...703, 911...911, 1040...1040]])
+    XCTAssertEqual(conan.missing?.hiddenCount, 0)
+
+    // 缺得太散时只列两行，第二行末尾留出「还有 N 集」的位置。
+    let naruto = try grid(
+      total: 1000, missing: Set((1...990).filter { $0 % 9 == 0 }), aired: 990, airingToday: 991)
+    XCTAssertEqual(naruto.missing?.rows.map(\.count), [10, 8])
+    XCTAssertEqual(naruto.missing?.hiddenCount, 92)
+
+    // 正好放满两行时不用留位置。
+    let full = try grid(total: 100, missing: Set((1...20).map { $0 * 2 }), aired: 100)
+    XCTAssertEqual(full.missing?.rows.map(\.count), [10, 10])
+    XCTAssertEqual(full.missing?.hiddenCount, 0)
+
+    XCTAssertNil(try grid(total: 1000, missing: [], aired: 990).missing)
+  }
+
+  /// 最近两行从整行开始，最近播出的一集前面有已播的集，都播完了就是最后两行。
+  func testLongShowsListRowsAroundLatestEpisode() throws {
+    let cases: [(total: Int, aired: Int, cells: ClosedRange<Int>)] = [
+      (1200, 1, 1...20), (1200, 14, 1...20), (1200, 1184, 1171...1190), (1200, 1185, 1181...1200),
+      (1200, 1200, 1181...1200), (1195, 1195, 1181...1195), (61, 61, 51...61),
+    ]
+    for (total, aired, cells) in cases {
+      XCTAssertEqual(try grid(total: total, missing: [], aired: aired).cells.map(\.id), Array(cells), "\(aired)/\(total)")
+    }
   }
 
   /// 左栏按最长的内容排也要放得进面板：片名两行、结论两行、原因最长，再加四个按钮。

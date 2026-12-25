@@ -85,6 +85,14 @@ nonisolated enum SubscriptionEpisodeText {
 
   /// 连着 `shortest` 集以上写成一段：「1–3」「5」，不够的分开写。
   static func ranges(_ episodes: [Int], separator: String, shortest: Int) -> [String] {
+    segments(episodes, shortest: shortest).map { text($0, separator: separator) }
+  }
+
+  static func text(_ segment: ClosedRange<Int>, separator: String) -> String {
+    segment.count == 1 ? "\(segment.lowerBound)" : "\(segment.lowerBound)\(separator)\(segment.upperBound)"
+  }
+
+  static func segments(_ episodes: [Int], shortest: Int) -> [ClosedRange<Int>] {
     var ranges: [ClosedRange<Int>] = []
     for episode in episodes.sorted() {
       if let last = ranges.last, episode <= last.upperBound + 1 {
@@ -94,14 +102,14 @@ nonisolated enum SubscriptionEpisodeText {
       }
     }
     return ranges.flatMap { range in
-      range.count >= shortest ? ["\(range.lowerBound)\(separator)\(range.upperBound)"] : range.map(String.init)
+      range.count >= shortest ? [range] : range.map { $0...$0 }
     }
   }
 }
 
 // MARK: - 剧集格子
 
-/// 状态面板里每集一格：下了没有、播了没有。
+/// 状态面板里每集一格：下了没有、播了没有。集数太多时格子只列最近两行，缺的集另外列出来。
 nonisolated struct SubscriptionEpisodeGrid: Equatable, Sendable {
   enum State: Equatable, Sendable {
     case obtained
@@ -117,12 +125,53 @@ nonisolated struct SubscriptionEpisodeGrid: Equatable, Sendable {
     let state: State
   }
 
-  let cells: [Cell]
-  /// 集数太多时只列当前一段。
-  let isPartial: Bool
+  /// 集数太多时单独列出的缺集，连着的合成一段，最多两行。
+  struct Missing: Equatable, Sendable {
+    let episodes: [Int]
+    let rows: [[ClosedRange<Int>]]
+    /// 两行放不下的集数。
+    let hiddenCount: Int
 
-  /// 一屏内看得完的格子数，12 个一行。
-  static let columns = 12
+    /// 最后一行放不下时，留给「还有 N 集」的格数。
+    static let moreSpan = 2
+    private static let maxRows = 2
+
+    /// 一段占几格：单独一集一格，「700–703」两格。
+    static func span(_ segment: ClosedRange<Int>) -> Int { segment.count == 1 ? 1 : 2 }
+
+    init(_ episodes: [Int], columns: Int) {
+      var rows: [[ClosedRange<Int>]] = []
+      var used = columns
+      for segment in SubscriptionEpisodeText.segments(episodes, shortest: 3) {
+        let span = Self.span(segment)
+        if used + span > columns {
+          rows.append([])
+          used = 0
+        }
+        rows[rows.count - 1].append(segment)
+        used += span
+      }
+      if rows.count > Self.maxRows {
+        rows.removeSubrange(Self.maxRows...)
+        while rows[rows.count - 1].map(Self.span).reduce(0, +) > columns - Self.moreSpan {
+          rows[rows.count - 1].removeLast()
+        }
+      }
+      self.episodes = episodes
+      self.rows = rows
+      hiddenCount = episodes.count - rows.joined().map(\.count).reduce(0, +)
+    }
+  }
+
+  let cells: [Cell]
+  /// 一行几格。集数多的剧集号有四位数，少放两格才不挤。
+  let columns: Int
+  /// 集数太多，格子只列最近两行。
+  let isPartial: Bool
+  /// 只在格子列不全、又有缺集时才有。
+  let missing: Missing?
+
+  /// 不超过这么多集就全部列出，一屏看得完。
   private static let limit = 60
 
   /// `obtained` 是后端按文件核对出的集；订阅记录对不上号又没有它时返回空，不画猜的格子。
@@ -147,18 +196,20 @@ nonisolated struct SubscriptionEpisodeGrid: Equatable, Sendable {
     }
     guard all.count > Self.limit else {
       cells = all
+      columns = 12
       isPartial = false
+      self.missing = nil
       return
     }
-    // 停在第一个还没播的附近，前面多留、后面少留；都播完了就是最后一段。
-    let anchor = all.lastIndex { $0.state != .upcoming } ?? 0
-    let end = min(all.count, max(Self.limit, anchor + 1 + Self.columns))
-    cells = Array(all[(end - Self.limit)..<end])
+    let columns = 10
+    // 从整行开始列：最近播出的一集落在两行中间，它前面至少还有四集；都播完了就是最后两行。
+    let latest = all.lastIndex { $0.state != .upcoming } ?? 0
+    let lastRow = (all.count - 1) / columns
+    let firstRow = min(max(0, latest - 4) / columns, lastRow - 1)
+    cells = Array(all[(firstRow * columns)..<min(all.count, (firstRow + 2) * columns)])
+    self.columns = columns
     isPartial = true
-  }
-
-  var rangeText: String? {
-    guard isPartial, let first = cells.first, let last = cells.last else { return nil }
-    return "只列出第 \(first.id)–\(last.id) 集"
+    let overdue = all.filter { $0.state == .overdue }.map(\.id)
+    self.missing = overdue.isEmpty ? nil : Missing(overdue, columns: columns)
   }
 }

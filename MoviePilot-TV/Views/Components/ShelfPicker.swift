@@ -70,6 +70,10 @@ struct ShelfChipAppearance: Equatable {
 /// 单个 Shelf Chip - 胶囊样式
 struct ShelfChip: View {
   let title: String
+  /// 写在名称后面的数量。
+  var count: Int? = nil
+  /// 这一项需要留意（如「没有合适资源」），没聚焦时用橙色。
+  var needsAttention = false
   let isSelected: Bool
   let isFocused: Bool
   let action: () -> Void
@@ -90,13 +94,30 @@ struct ShelfChip: View {
   var body: some View {
     let appearance = ShelfChipAppearance.resolve(isSelected: isSelected, isFocused: isFocused)
     Button(action: action) {
-      Text(title)
-        .foregroundStyle(appearance.foreground)
+      label
+        .foregroundStyle(needsAttention && !isFocused ? .orange : appearance.foreground)
     }
     .buttonStyle(.borderedProminent)
     .buttonBorderShape(.capsule)
     .tint(appearance.tint)
     // 放在链尾：样式会再包一层，此处确保 trait 落在最终的可访问元素上。
     .accessibilityAddTraits(accessibilityTraits)
+  }
+
+  @ViewBuilder
+  private var label: some View {
+    if let count {
+      HStack(spacing: 12) {
+        Text(title)
+        Text(count, format: .number.grouping(.never))
+          .monospacedDigit()
+          .opacity(0.6)
+      }
+      // 带数量的几颗要排在一行里。tvOS 18 的按钮默认字号更大，放不下会折行。
+      .font(.body)
+      .lineLimit(1)
+    } else {
+      Text(title)
+    }
   }
 }

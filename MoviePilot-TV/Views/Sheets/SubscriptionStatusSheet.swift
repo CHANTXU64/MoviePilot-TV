@@ -273,24 +273,32 @@ struct SubscriptionStatusSheet: View {
           HStack(alignment: .firstTextBaseline) {
             Text("剧集").font(.headline)
             Spacer()
-            Text("已下载 \(completed) / \(total) 集")
+            // 按原样显示，不然上千集会写成「1,177」。
+            Text(verbatim: "已下载 \(completed) / \(total) 集")
               .font(.caption)
               .foregroundStyle(.secondary)
               .monospacedDigit()
           }
           if let grid {
-            SubscriptionEpisodeCells(grid: grid)
-            if let rangeText = grid.rangeText {
-              Text(rangeText)
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
+            if let missing = grid.missing {
+              episodesCaption("缺 \(missing.episodes.count) 集")
+              SubscriptionMissingEpisodeCells(missing: missing, columns: grid.columns)
+                .padding(.bottom, 12)
             }
+            if grid.isPartial { episodesCaption("最近的集") }
+            SubscriptionEpisodeCells(grid: grid)
           }
         }
         .readingStop()
         .padding(.bottom, 44)
       }
     }
+  }
+
+  private func episodesCaption(_ text: String) -> some View {
+    Text(text)
+      .font(.caption)
+      .foregroundStyle(.secondary)
   }
 
   @ViewBuilder
@@ -353,34 +361,30 @@ struct SubscriptionStatusSheet: View {
   }
 }
 
-/// 每集一格，12 个一行：白色已下载，橙色播了还没下到，灰色还没播，描边是今天播。
-private struct SubscriptionEpisodeCells: View {
-  let grid: SubscriptionEpisodeGrid
+/// 一格：白色已下载，橙色播了还没下到，灰色还没播，描边是今天播。
+private struct SubscriptionEpisodeCell: View {
+  let text: String
+  let state: SubscriptionEpisodeGrid.State
+
+  static let height: CGFloat = 54
+  static let spacing: CGFloat = 10
 
   var body: some View {
-    LazyVGrid(
-      columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: SubscriptionEpisodeGrid.columns), spacing: 10
-    ) {
-      ForEach(grid.cells) { cell in
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        Text(cell.id, format: .number.grouping(.never))
-          .font(.caption2.bold())
-          .monospacedDigit()
-          .lineLimit(1)
-          .minimumScaleFactor(0.6)
-          .foregroundStyle(foreground(cell.state))
-          .frame(maxWidth: .infinity, minHeight: 54)
-          .background(shape.fill(background(cell.state)))
-          .overlay {
-            if cell.state == .airingToday { shape.strokeBorder(.white.opacity(0.7), lineWidth: 3) }
-          }
+    let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+    Text(text)
+      .font(.caption2.bold())
+      .monospacedDigit()
+      .lineLimit(1)
+      .minimumScaleFactor(0.6)
+      .foregroundStyle(foreground)
+      .frame(maxWidth: .infinity, minHeight: Self.height)
+      .background(shape.fill(background))
+      .overlay {
+        if state == .airingToday { shape.strokeBorder(.white.opacity(0.7), lineWidth: 3) }
       }
-    }
-    .accessibilityElement(children: .ignore)
-    .accessibilityLabel(accessibilityText)
   }
 
-  private func foreground(_ state: SubscriptionEpisodeGrid.State) -> Color {
+  private var foreground: Color {
     switch state {
     case .obtained: .black
     case .overdue: .orange
@@ -389,12 +393,27 @@ private struct SubscriptionEpisodeCells: View {
     }
   }
 
-  private func background(_ state: SubscriptionEpisodeGrid.State) -> Color {
+  private var background: Color {
     switch state {
     case .obtained: .white.opacity(0.86)
     case .overdue: .orange.opacity(0.18)
     case .airingToday, .upcoming: .white.opacity(0.08)
     }
+  }
+}
+
+private struct SubscriptionEpisodeCells: View {
+  let grid: SubscriptionEpisodeGrid
+
+  var body: some View {
+    let spacing = SubscriptionEpisodeCell.spacing
+    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: spacing), count: grid.columns), spacing: spacing) {
+      ForEach(grid.cells) { cell in
+        SubscriptionEpisodeCell(text: String(cell.id), state: cell.state)
+      }
+    }
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(accessibilityText)
   }
 
   private var accessibilityText: String {
@@ -403,6 +422,43 @@ private struct SubscriptionEpisodeCells: View {
     // 不知道播出日期时，没有橙色的格子不等于播出过的都有了，只说已下载的。
     let obtained = grid.cells.filter { $0.state == .obtained }.map(\.id)
     return obtained.isEmpty ? "都还没有下载" : SubscriptionEpisodeText.list(obtained) + "已下载"
+  }
+}
+
+/// 长剧缺的集，和下面「最近的集」用同样大小的格子，一段连着的集占两格。
+private struct SubscriptionMissingEpisodeCells: View {
+  let missing: SubscriptionEpisodeGrid.Missing
+  let columns: Int
+
+  var body: some View {
+    let spacing = SubscriptionEpisodeCell.spacing
+    let rowHeight = SubscriptionEpisodeCell.height + spacing
+    GeometryReader { proxy in
+      let column = (proxy.size.width + spacing) / CGFloat(columns)
+      VStack(alignment: .leading, spacing: spacing) {
+        ForEach(Array(missing.rows.enumerated()), id: \.offset) { index, row in
+          HStack(spacing: spacing) {
+            ForEach(row, id: \.lowerBound) { segment in
+              SubscriptionEpisodeCell(text: SubscriptionEpisodeText.text(segment, separator: "–"), state: .overdue)
+                .frame(width: column * CGFloat(SubscriptionEpisodeGrid.Missing.span(segment)) - spacing)
+            }
+            if index == missing.rows.count - 1, missing.hiddenCount > 0 {
+              Text(verbatim: "还有 \(missing.hiddenCount) 集")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .padding(.leading, 8)
+                .frame(
+                  width: column * CGFloat(SubscriptionEpisodeGrid.Missing.moreSpan) - spacing, alignment: .leading)
+            }
+          }
+        }
+      }
+    }
+    .frame(height: rowHeight * CGFloat(missing.rows.count) - spacing)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(SubscriptionEpisodeText.list(missing.episodes) + "还没有下载到")
   }
 }
 
