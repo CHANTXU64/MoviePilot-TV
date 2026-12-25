@@ -7,8 +7,8 @@ import SwiftUI
 /// - 上下移动总是落在选中的那一天，不按几何位置落到别的日期。
 struct SubscriptionCalendarView<Card: View>: View {
   let schedule: SubscriptionCalendarSchedule
-  /// 参数：条目、要不要加载海报。
-  @ViewBuilder let card: (SubscriptionCalendarItem, Bool) -> Card
+  /// 参数：条目、要不要加载海报、是不是选中的那天。
+  @ViewBuilder let card: (SubscriptionCalendarItem, Bool, Bool) -> Card
 
   private enum Region { case strip, shelf }
 
@@ -30,7 +30,7 @@ struct SubscriptionCalendarView<Card: View>: View {
 
   init(
     schedule: SubscriptionCalendarSchedule,
-    @ViewBuilder card: @escaping (SubscriptionCalendarItem, Bool) -> Card
+    @ViewBuilder card: @escaping (SubscriptionCalendarItem, Bool, Bool) -> Card
   ) {
     self.schedule = schedule
     self.card = card
@@ -221,10 +221,9 @@ struct SubscriptionCalendarView<Card: View>: View {
                 anchors.contains {
                   ImageLoadWindow.containsHorizontalItem(
                     at: index, itemCount: itemCount, anchorIndex: $0, cardKind: .media, usesFocusWindow: usesFocusWindow)
-                })
+                },
+                selection == entry.day.date)
                 .focused($focusedCard, equals: item.id)
-                // 每张卡先合成一层，否则变暗时占位图标会从海报下面透出来。
-                .compositingGroup()
             } else {
               Color.clear.frame(width: SubscriptionCalendarLayout.cardWidth, height: 1)
             }
@@ -243,7 +242,6 @@ struct SubscriptionCalendarView<Card: View>: View {
     _ day: SubscriptionCalendarDay, @ViewBuilder slot: @escaping (Int, SubscriptionCalendarItem) -> some View
   ) -> some View {
     let width = SubscriptionCalendarLayout.dayWidth(itemCount: day.items.count)
-    let isSelected = selection == day.date
     return VStack(alignment: .leading, spacing: 0) {
       SubscriptionCalendarDayTitle(date: day.date, today: schedule.today, count: day.items.count, dayWidth: width)
         .frame(width: width, alignment: .topLeading)
@@ -252,7 +250,6 @@ struct SubscriptionCalendarView<Card: View>: View {
       if day.items.isEmpty {
         SubscriptionCalendarEmptyCard(isFocused: focusedCard == day.id)
           .focused($focusedCard, equals: day.id)
-          .compositingGroup()
       } else {
         HStack(alignment: .top, spacing: SubscriptionCalendarLayout.cardSpacing) {
           ForEach(Array(day.items.enumerated()), id: \.element.id) { offset, item in slot(offset, item) }
@@ -269,8 +266,6 @@ struct SubscriptionCalendarView<Card: View>: View {
           .accessibilityHidden(true)
       }
     }
-    .opacity(isSelected ? 1 : 0.45)
-    .animation(.easeOut(duration: 0.25), value: isSelected)
   }
 }
 
@@ -281,7 +276,7 @@ nonisolated enum SubscriptionCalendarLayout {
   static let stripSpacing: CGFloat = 8
   static let chipSize = CGSize(width: 118, height: 150)
   static let monthWidth: CGFloat = 74
-  static let gapWidth: CGFloat = 330
+  static let gapWidth: CGFloat = 190
   static let cardSpacing: CGFloat = 40
   static let daySpacing: CGFloat = 76
   static let cardWidth: CGFloat = 256
@@ -374,7 +369,7 @@ private struct SubscriptionCalendarDayButton: View {
 
   private var accessibilityText: String {
     let title = SubscriptionCalendarClock.dayTitle(date, today: today)
-    return "\(title.relative)，\(title.date)，\(items.isEmpty ? "没有更新" : "\(items.count) 部更新")"
+    return "\(title.main)，\(title.detail)，\(items.isEmpty ? "没有更新" : "\(items.count) 部更新")"
   }
 
   private struct DayButtonStyle: ButtonStyle {
@@ -425,16 +420,42 @@ private struct SubscriptionCalendarDayLabel: View {
         .font(.title3.weight(isToday ? .heavy : .semibold))
         .monospacedDigit()
       progress
-        .frame(width: Self.progressWidth, height: 5)
+        // 一行两行占一样高，日期数字不会上下跳。
+        .frame(height: Self.dotSize * 2 + Self.dotSpacing, alignment: .top)
         .padding(.top, 8)
     }
     .frame(width: SubscriptionCalendarLayout.chipSize.width, height: SubscriptionCalendarLayout.chipSize.height)
   }
 
-  private static let progressWidth: CGFloat = 46
+  private static let dotSize: CGFloat = 8
+  private static let dotSpacing: CGFloat = 5
+  private static let dotsPerRow = 5
+  private static let progressWidth = CGFloat(dotsPerRow) * (dotSize + dotSpacing) - dotSpacing
 
-  /// 当天的进度：白色已下载，橙色播了还没下到，灰色还没播。一部和十几部一样长。
+  /// 当天的进度：白色已下载，橙色播了还没下到，灰色还没播。
+  /// 一部一个点，每行五个、最多两行；再多就数不过来了，改成一条，按数量分段。
+  @ViewBuilder
   private var progress: some View {
+    let states = [SubscriptionCalendarItem.State.obtained, .missing, .upcoming]
+      .flatMap { state in items.filter { $0.state == state }.map(\.state) }
+    if states.count <= Self.dotsPerRow * 2 {
+      VStack(spacing: Self.dotSpacing) {
+        ForEach(Array(stride(from: 0, to: states.count, by: Self.dotsPerRow)), id: \.self) { start in
+          HStack(spacing: Self.dotSpacing) {
+            ForEach(start..<min(start + Self.dotsPerRow, states.count), id: \.self) { index in
+              Circle()
+                .fill(color(states[index]))
+                .frame(width: Self.dotSize, height: Self.dotSize)
+            }
+          }
+        }
+      }
+    } else {
+      bar
+    }
+  }
+
+  private var bar: some View {
     let states: [SubscriptionCalendarItem.State] = [.obtained, .missing, .upcoming]
     let segments = states.map { state in (state: state, count: items.count { $0.state == state }) }.filter { $0.count > 0 }
     let spacing: CGFloat = 3
@@ -443,7 +464,7 @@ private struct SubscriptionCalendarDayLabel: View {
       ForEach(segments, id: \.state) { segment in
         Capsule()
           .fill(color(segment.state))
-          .frame(width: unit * CGFloat(segment.count))
+          .frame(width: unit * CGFloat(segment.count), height: Self.dotSize)
       }
     }
   }
@@ -453,7 +474,7 @@ private struct SubscriptionCalendarDayLabel: View {
     return switch state {
     case .obtained: base.opacity(0.9)
     case .missing: .orange
-    case .upcoming: base.opacity(0.25)
+    case .upcoming: base.opacity(0.35)
     }
   }
 }
@@ -477,12 +498,15 @@ private struct SubscriptionCalendarGapLabel: View {
   let days: Int
 
   var body: some View {
-    HStack(spacing: 16) {
+    HStack(spacing: 12) {
       line
-      Text("\(days) 天没有更新")
-        .font(.caption2)
-        .foregroundStyle(.tertiary)
-        .fixedSize()
+      VStack(spacing: 2) {
+        Text("\(days) 天")
+        Text("没有更新")
+      }
+      .font(.caption2)
+      .foregroundStyle(.secondary)
+      .fixedSize()
       line
     }
     .frame(width: SubscriptionCalendarLayout.gapWidth, height: SubscriptionCalendarLayout.chipSize.height)
@@ -490,7 +514,7 @@ private struct SubscriptionCalendarGapLabel: View {
   }
 
   private var line: some View {
-    Rectangle().fill(.white.opacity(0.16)).frame(height: 2)
+    Rectangle().fill(.white.opacity(0.2)).frame(height: 2)
   }
 }
 
@@ -506,7 +530,7 @@ private struct SubscriptionCalendarEmptyCard: View {
         .font(.callout)
         .foregroundStyle(isFocused ? .primary : .secondary)
         .frame(width: size.width, height: size.height)
-        .background(Color(white: 0.12))
+        .playerGlass(in: .rect(cornerRadius: PosterCardFocus.cornerRadius, style: .continuous))
         .posterCardFocusLift(isFocused: isFocused, width: size.width)
     }
     .buttonStyle(PosterCardButtonStyle())
@@ -526,10 +550,10 @@ private struct SubscriptionCalendarDayTitle: View {
   var body: some View {
     let title = SubscriptionCalendarClock.dayTitle(date, today: today)
     HStack(alignment: .firstTextBaseline, spacing: 12) {
-      Text(title.relative)
+      Text(title.main)
         .font(.callout.bold())
       // 一屏放不下时才写部数。
-      Text(title.date + (count > SubscriptionCalendarLayout.visibleCards ? " · \(count) 部" : ""))
+      Text(title.detail + (count > SubscriptionCalendarLayout.visibleCards ? " · \(count) 部" : ""))
         .font(.caption.weight(.semibold))
         .foregroundStyle(.secondary)
     }

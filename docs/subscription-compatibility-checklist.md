@@ -30,6 +30,7 @@
 - 最近活动：`GET /subscribe/{id}/activity`（v3.1.5 起，低版本不请求）。TV 依赖 `kind`、`status`、`started_at`、`counts`（`related`、`qualified`、`submitted`、`requested_sites`、`sites`）和 `details` 的 `reason`、`retry_at`、`changes`。都不合适时的具体原因从 v3.3.0 起写在 `reason` 里，TV 按「过滤条件：A（8）；B（4）」拆行，格式变了就原样显示。
 - 下载进度：`GET /download/` 不传 `name`，后端返回全部下载器的任务；TV 按 `media` 的来源编号（旧版 `tmdbid`）和季对到订阅，没有编号时按片名，试看再对 `episode`（`E05`、`E01-E03`）；不看任务的 `username`，管理员能看到的下载不管是谁加的都算。
 - 历史：`GET /subscribe/history/{电影|电视剧}`（全部支持版本都有），按完成时间从新到旧，每次进来按每页 200 条把两种类型都读完（不足一页即到底），合在一起排。TV 依赖 `id`（历史编号，和订阅编号不通用）、`date`（完成时间，不是订阅时间）、`filter` 和 `start_episode`（`filter` 以 `tv-episode-trial-` 开头的是 TV 的试看，单独一栏，写成「第 2 季第 5 集」，不给重新订阅）；剧集的 `total_episode`、`lack_episode` 固定为 0。交给下载器就算完成，所以是否下完仍看 `GET /download/`，读不到时不写「已完成」。历史的活动用 `GET /subscribe/{历史编号}/activity?history=true`。接口只按完成时间排序，同一秒完成的几条跨页时可能换位置，这是上游共有的问题，TV 只去掉重复的。
+- 订阅是谁加的：订阅和历史的 `username` 只是一个名字，可能是账号、插件的显示名或外部名字。管理员登录时，TV 用 `GET /user/` 的 `name`、`avatar` 和 `GET /plugin/?state=installed` 的 `plugin_name`、`plugin_icon` 归类，规则同 Web 的 `subscribeSource.ts`；不同的是服务器有两个以上用户就标，不必等列表里出现两个来源。普通用户不请求这两个接口。
 - 历史里的写操作：重新订阅和 Web 一样，把接口给的整条记录原样 `POST /subscribe/`，依赖后端去掉系统字段（`to_public_write_payload`）、把订阅人换成当前账号，已有同一订阅时返回那条的编号。`DELETE /subscribe/history/{id}` 只删记录，不动下载任务和文件。
 
 ## 媒体身份与季号

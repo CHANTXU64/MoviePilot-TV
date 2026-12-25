@@ -431,7 +431,7 @@ nonisolated enum SubscriptionTypeFilter: CaseIterable, Hashable, Sendable {
 
   var title: String {
     switch self {
-    case .all: "电视剧和电影"
+    case .all: "全部类型"
     case .tv: "电视剧"
     case .movie: "电影"
     }
@@ -442,6 +442,35 @@ nonisolated enum SubscriptionTypeFilter: CaseIterable, Hashable, Sendable {
     case .all: true
     case .tv: subscribe.type == "电视剧"
     case .movie: subscribe.type == "电影"
+    }
+  }
+}
+
+/// 筛选栏右边两个菜单选了什么，「订阅」和「历史」各有一份。
+nonisolated struct SubscriptionFilter: Equatable, Sendable {
+  var type = SubscriptionTypeFilter.all
+  /// 只看这个人加的；空表示所有人。
+  var subscriber: String?
+
+  func matches(_ subscribe: Subscribe) -> Bool { type.matches(subscribe) && isBySubscriber(subscribe) }
+
+  private func isBySubscriber(_ subscribe: Subscribe) -> Bool {
+    subscriber == nil || SubscriberBadges.name(of: subscribe) == subscriber
+  }
+
+  /// 选的人或类型没有内容了就回到全部：菜单会跟着收起，不能停在空列表上。
+  func resolved(in cards: [SubscriptionCardItem], hasBothTypes: Bool) -> Self {
+    var filter = self
+    let names = Set(cards.compactMap { SubscriberBadges.name(of: $0.subscribe) })
+    if let subscriber, names.count < 2 || !names.contains(subscriber) { filter.subscriber = nil }
+    if !hasBothTypes || !cards.contains(where: { filter.matches($0.subscribe) }) { filter.type = .all }
+    return filter
+  }
+
+  /// 选中的人有的类型，类型菜单只列这些。
+  func types(in cards: [SubscriptionCardItem]) -> [SubscriptionTypeFilter] {
+    SubscriptionTypeFilter.allCases.filter { type in
+      type == .all || cards.contains { type.matches($0.subscribe) && isBySubscriber($0.subscribe) }
     }
   }
 }
@@ -523,12 +552,21 @@ nonisolated struct SubscriptionSummary<Group: Hashable & Sendable>: Equatable, S
 
   /// 第一格一直在，其余的有内容才有。
   let tiles: [Tile]
-  /// 两种类型都有才需要类型菜单。
-  let hasBothTypes: Bool
+  /// 右边两个菜单选中的，已经去掉没有内容的。
+  let filter: SubscriptionFilter
+  /// 类型菜单的选项；两种类型都有才需要这个菜单，否则为空。
+  let types: [SubscriptionTypeFilter]
 
-  fileprivate init(cards: [SubscriptionCardItem], tiles: [Tile]) {
+  /// `tiles` 按筛选后的卡片数出每一格。
+  fileprivate init(
+    cards: [SubscriptionCardItem], filter: SubscriptionFilter, tiles: ([SubscriptionCardItem]) -> [Tile]
+  ) {
     let movieCount = cards.count(where: \.isMovie)
-    hasBothTypes = movieCount > 0 && movieCount < cards.count
+    let hasBothTypes = movieCount > 0 && movieCount < cards.count
+    let filter = filter.resolved(in: cards, hasBothTypes: hasBothTypes)
+    self.filter = filter
+    types = hasBothTypes ? filter.types(in: cards) : []
+    let tiles = tiles(cards.filter { filter.matches($0.subscribe) })
     self.tiles = tiles.prefix(1) + tiles.dropFirst().filter { $0.count > 0 }
   }
 }
@@ -538,30 +576,28 @@ typealias SubscriptionListSummary = SubscriptionSummary<SubscriptionStatus.Group
 typealias SubscriptionHistorySummary = SubscriptionSummary<SubscriptionHistoryGroup>
 
 nonisolated extension SubscriptionListSummary {
-  static var empty: Self { Self(cards: [], type: .all) }
+  static var empty: Self { Self(cards: [], filter: .init()) }
 
-  init(cards all: [SubscriptionCardItem], type: SubscriptionTypeFilter) {
-    let cards = all.filter { type.matches($0.subscribe) }
-    self.init(
-      cards: all,
-      tiles: [Tile(group: nil, title: "全部", count: cards.count)]
+  init(cards: [SubscriptionCardItem], filter: SubscriptionFilter) {
+    self.init(cards: cards, filter: filter) { cards in
+      [Tile(group: nil, title: "全部", count: cards.count)]
         + SubscriptionStatus.Group.allCases.map { group in
           Tile(
             group: group, title: group.title, count: cards.count { $0.group == group },
             needsAttention: group == .noResource)
-        })
+        }
+    }
   }
 }
 
 nonisolated extension SubscriptionHistorySummary {
-  static var empty: Self { Self(history: [], type: .all) }
+  static var empty: Self { Self(history: [], filter: .init()) }
 
-  init(history all: [SubscriptionCardItem], type: SubscriptionTypeFilter) {
-    let cards = all.filter { type.matches($0.subscribe) }
-    self.init(
-      cards: all,
-      tiles: SubscriptionHistoryGroup.allCases.map { group in
+  init(history: [SubscriptionCardItem], filter: SubscriptionFilter) {
+    self.init(cards: history, filter: filter) { cards in
+      SubscriptionHistoryGroup.allCases.map { group in
         Tile(group: group, title: group.title, count: cards.count { $0.historyGroup == group })
-      })
+      }
+    }
   }
 }

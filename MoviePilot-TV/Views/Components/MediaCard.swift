@@ -110,6 +110,8 @@ private struct BadgeOverlay: View, Equatable {
   var emphasizesStatus = false
   /// 主要状态太长、会把次要状态挤出卡片时改用的短写法。
   var bottomLeftCompactText: String? = nil
+  /// 右上角：订阅是谁加的。订阅卡没有评分，两者不会同时出现。
+  var subscriber: SubscriberBadge? = nil
 
   private var hasSecondary: Bool { bottomLeftSecondaryText?.isEmpty == false }
   private var statusColor: Color { emphasizesStatus && !hasSecondary ? .orange : .white }
@@ -131,6 +133,7 @@ private struct BadgeOverlay: View, Equatable {
       let secondaryLabel = context.resolveSymbol(id: "secondaryText")
       let sourceIcon = context.resolveSymbol(id: "sourceIcon")
       let leadingIcon = context.resolveSymbol(id: "bottomLeftIcon")
+      let subscriberMark = context.resolveSymbol(id: "subscriber")
       let iconSpacing: CGFloat = 10
       let textSpacing: CGFloat = 12
       if let compactLabel = context.resolveSymbol(id: "compactStatusText") {
@@ -140,7 +143,7 @@ private struct BadgeOverlay: View, Equatable {
         if width > size.width - inset * 2 { statusLabel = compactLabel }
       }
 
-      let hasTop = typeSymbol != nil || (starSymbol != nil && ratingLabel != nil)
+      let hasTop = typeSymbol != nil || (starSymbol != nil && ratingLabel != nil) || subscriberMark != nil
       let hasBottom = statusLabel != nil || secondaryLabel != nil || sourceIcon != nil || leadingIcon != nil
 
       // 渐变托底：只画有徽标的那一边。
@@ -185,6 +188,11 @@ private struct BadgeOverlay: View, Equatable {
           at: CGPoint(x: labelMaxX - ratingLabel.size.width - spacing, y: midY),
           anchor: .trailing
         )
+      }
+
+      // 右上：订阅者。比左边的类型图标大，离边近一些，两边中线差不多齐。
+      if let subscriberMark {
+        context.draw(subscriberMark, at: CGPoint(x: size.width - 10, y: 10), anchor: .topTrailing)
       }
 
       // 底部一行：左边主要、次要状态，右边来源图标，按同一条中线对齐。
@@ -275,6 +283,11 @@ private struct BadgeOverlay: View, Equatable {
           .frame(width: 36, height: 36)
           .tag("sourceIcon")
       }
+
+      if let subscriber {
+        Image(uiImage: subscriber.mark)
+          .tag("subscriber")
+      }
     }
     .allowsHitTesting(false)
     .accessibilityHidden(true)
@@ -287,6 +300,7 @@ private struct BadgeOverlay: View, Equatable {
       && lhs.source == rhs.source && lhs.bottomLeftIcon == rhs.bottomLeftIcon
       && lhs.emphasizesStatus == rhs.emphasizesStatus
       && lhs.bottomLeftCompactText == rhs.bottomLeftCompactText
+      && lhs.subscriber == rhs.subscriber
   }
 }
 
@@ -323,6 +337,10 @@ struct MediaCard: View {
   var bottomLeftIcon: String? = nil
   /// 左下角的状态需要留意（如「没有合适资源」），用橙色。
   var emphasizesStatus = false
+  /// 右上角：订阅是谁加的。
+  var subscriber: SubscriberBadge? = nil
+  /// 海报压暗一点，角标和下面的字不变（日历里没选中的日子）。
+  var dimsPoster = false
 
   var showBadges: Bool = true
   var loadsImage: Bool = true
@@ -358,6 +376,8 @@ struct MediaCard: View {
     source: MediaSource? = nil,
     bottomLeftIcon: String? = nil,
     emphasizesStatus: Bool = false,
+    subscriber: SubscriberBadge? = nil,
+    dimsPoster: Bool = false,
     showBadges: Bool = true,
     loadsImage: Bool = true,
     width: CGFloat = defaultPosterSize.width,
@@ -379,6 +399,8 @@ struct MediaCard: View {
     self.source = source
     self.bottomLeftIcon = bottomLeftIcon
     self.emphasizesStatus = emphasizesStatus
+    self.subscriber = subscriber
+    self.dimsPoster = dimsPoster
     self.showBadges = showBadges
     self.loadsImage = loadsImage
     self.width = width
@@ -403,7 +425,9 @@ struct MediaCard: View {
       .focusEffectDisabled()
       .focused($isFocused)
       .accessibilityLabel(title)
-      .accessibilityValue([bottomLeftText, bottomLeftSecondaryText].compactMap { $0 }.joined(separator: "，"))
+      .accessibilityValue(
+        [bottomLeftText, bottomLeftSecondaryText, subscriber?.accessibilityText].compactMap { $0 }
+          .joined(separator: "，"))
 
       // 标题和副标题 - 在按钮外部，清晰分离
       textInfoView
@@ -474,6 +498,10 @@ struct MediaCard: View {
       if posterUrl == nil, loads { onPosterUnavailable?() }
     }
     .overlay {
+      if dimsPoster { Color.black.opacity(0.25).transition(.opacity) }
+    }
+    .animation(.easeOut(duration: 0.25), value: dimsPoster)
+    .overlay {
       if showBadges {
         // 四角徽标：渐变托底，不垫底座
         BadgeOverlay(
@@ -484,7 +512,8 @@ struct MediaCard: View {
           source: source,
           bottomLeftIcon: bottomLeftIcon,
           emphasizesStatus: emphasizesStatus,
-          bottomLeftCompactText: bottomLeftCompactText
+          bottomLeftCompactText: bottomLeftCompactText,
+          subscriber: subscriber
         )
         .equatable()
       }

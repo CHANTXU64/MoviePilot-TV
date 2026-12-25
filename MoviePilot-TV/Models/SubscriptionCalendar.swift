@@ -56,9 +56,10 @@ nonisolated enum SubscriptionCalendarClock {
     return nearText(days) ?? weekdayText(date)
   }
 
-  /// 日历里一天的标题：「今天」「5 天后」和「12月29日 周二」。
-  static func dayTitle(_ key: String, today: String) -> (relative: String, date: String) {
+  /// 日历里一天的标题：「5 天后」和「12月29日 周二」；离今天超过 20 天时是「3月1日」和「周一」。
+  static func dayTitle(_ key: String, today: String) -> (main: String, detail: String) {
     guard let days = days(from: today, to: key), let date = date(fromKey: key) else { return (key, "") }
+    guard abs(days) <= 20 else { return (monthDayText(date), weekdayText(date)) }
     return (
       nearText(days) ?? (days < 0 ? "\(-days) 天前" : "\(days) 天后"), "\(monthDayText(date)) \(weekdayText(date))"
     )

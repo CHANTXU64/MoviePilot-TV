@@ -105,6 +105,10 @@ nonisolated enum AppSymbol {
   static let progress = "checklist"
   static let transferMode = "arrow.right.doc.on.clipboard"
   static let account = "person.crop.circle"
+  /// 不限订阅者。
+  static let everyone = "person.2.fill"
+  /// 没有图标的插件。
+  static let plugin = "puzzlepiece.extension"
   /// 所有账号共用的设置。
   static let sharedByAccounts = "person.2.badge.gearshape.fill"
   static let addAccount = "person.crop.circle.badge.plus"

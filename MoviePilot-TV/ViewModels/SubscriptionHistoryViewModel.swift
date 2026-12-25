@@ -11,7 +11,7 @@ final class SubscriptionHistoryViewModel: ObservableObject {
   @Published private(set) var cards: [SubscriptionCardItem] = []
   @Published private(set) var summary = SubscriptionHistorySummary.empty
   @Published private(set) var group = SubscriptionHistoryGroup.subscription
-  @Published private(set) var typeFilter = SubscriptionTypeFilter.all
+  @Published private(set) var filter = SubscriptionFilter()
   /// 换筛选、从订阅或日历切过来时换新的，重读时不变。
   @Published private(set) var listIdentity = GridListIdentity.make()
   /// 一次都还没读完。之后再进来是在后台重读，旧的照常显示。
@@ -21,6 +21,8 @@ final class SubscriptionHistoryViewModel: ObservableObject {
   @Published private(set) var focusTarget: String?
   /// 不受筛选影响的全部卡片，状态面板从这里取最新的。
   @Published private var allCards: [SubscriptionCardItem] = []
+  /// 历史里出现的订阅者，跟着 `allCards` 变。
+  private(set) var subscriberNames: Set<String> = []
 
   private let apiService: APIService
   private let now: () -> Date
@@ -102,11 +104,13 @@ final class SubscriptionHistoryViewModel: ObservableObject {
     publishCards()
   }
 
-  func select(type: SubscriptionTypeFilter) {
-    guard typeFilter != type else { return }
-    typeFilter = type
+  func select(filter newFilter: SubscriptionFilter) {
+    guard filter != newFilter else { return }
+    filter = newFilter
     listIdentity = .make()
     publishCards()
+    // 选的人只有试看记录时直接显示试看，不停在空的「订阅」上。
+    if cards.isEmpty, let tile = summary.tiles.first(where: { $0.count > 0 }) { select(group: tile.group) }
   }
 
   /// 从订阅或日历切过来时调用，原因见 `SubscriptionsView.select(mode:)`。
@@ -115,17 +119,18 @@ final class SubscriptionHistoryViewModel: ObservableObject {
   private func rebuildCards() {
     let today = SubscriptionCalendarClock.key(for: now())
     let newCards = records.map { SubscriptionCardItem(history: $0, downloads: downloads, today: today) }
-    if allCards != newCards { allCards = newCards }
+    if allCards != newCards {
+      subscriberNames = Set(newCards.compactMap { SubscriberBadges.name(of: $0.subscribe) })
+      allCards = newCards
+    }
     publishCards()
   }
 
   private func publishCards() {
-    var newSummary = SubscriptionHistorySummary(history: allCards, type: typeFilter)
-    // 只剩一种类型时菜单会收起，不能停在已经没有内容的类型上。
-    if typeFilter != .all, !newSummary.hasBothTypes {
-      typeFilter = .all
+    let newSummary = SubscriptionHistorySummary(history: allCards, filter: filter)
+    if filter != newSummary.filter {
+      filter = newSummary.filter
       listIdentity = .make()
-      newSummary = SubscriptionHistorySummary(history: allCards, type: .all)
     }
     // 试看都删完了，格子会收起，回到订阅。
     if !newSummary.tiles.contains(where: { $0.group == group }) {
@@ -133,7 +138,7 @@ final class SubscriptionHistoryViewModel: ObservableObject {
       listIdentity = .make()
     }
     if summary != newSummary { summary = newSummary }
-    let visible = allCards.filter { typeFilter.matches($0.subscribe) && $0.historyGroup == group }
+    let visible = allCards.filter { filter.matches($0.subscribe) && $0.historyGroup == group }
     if cards != visible { cards = visible }
   }
 

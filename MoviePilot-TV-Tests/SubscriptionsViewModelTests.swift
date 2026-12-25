@@ -305,12 +305,41 @@ final class SubscriptionsViewModelTests: XCTestCase {
     // 只剩电视剧后不能停在电影上。
     respondWithLists()
     await viewModel.refreshSubscriptions(forceRefresh: true)
-    viewModel.select(type: .movie)
+    viewModel.select(filter: .init(type: .movie))
     XCTAssertEqual(viewModel.cards.map(\.id), ["2"])
     stub.respond("/subscribe", #"{"success":true,"data":[\#(Self.show)]}"#)
     await viewModel.refreshSubscriptions(forceRefresh: true)
-    XCTAssertEqual(viewModel.typeFilter, .all)
+    XCTAssertEqual(viewModel.filter, .init())
+    XCTAssertTrue(viewModel.summary.types.isEmpty)
     XCTAssertEqual(viewModel.cards.map(\.id), ["1"])
+  }
+
+  /// 按订阅者筛选：数量跟着变，选的人没有这种类型就回到全部类型，人没了就回到所有人。
+  func testSubscriberFilterNeverLeavesAnEmptyList() async {
+    let mine = #"{"id":1,"name":"某剧","type":"电视剧","season":1,"state":"R","username":"me"}"#
+    let film = #"{"id":2,"name":"某片","type":"电影","state":"S","username":"me"}"#
+    let mothers = #"{"id":3,"name":"别的剧","type":"电视剧","season":1,"state":"S","username":" 妈妈 "}"#
+    stub.respond("/subscribe", #"{"success":true,"data":[\#(mine),\#(film),\#(mothers)]}"#)
+    let viewModel = makeViewModel(makeService(version: "v3.2.0"))
+    await viewModel.loadData()
+    XCTAssertEqual(viewModel.subscriberNames, ["me", "妈妈"])
+
+    viewModel.select(filter: .init(type: .movie, subscriber: "妈妈"))
+    XCTAssertEqual(viewModel.filter, .init(subscriber: "妈妈"), "妈妈没有电影")
+    XCTAssertEqual(viewModel.cards.map(\.id), ["3"])
+    XCTAssertEqual(viewModel.summary.tiles.map(\.count), [1, 1])
+    XCTAssertEqual(viewModel.summary.types, [.all, .tv], "类型菜单不收起，只列有的")
+
+    viewModel.select(filter: .init(type: .movie, subscriber: "me"))
+    XCTAssertEqual(viewModel.cards.map(\.id), ["2"])
+
+    viewModel.select(filter: .init(subscriber: "妈妈"))
+    let filtered = viewModel.listIdentity
+    stub.respond("/subscribe", #"{"success":true,"data":[\#(mine),\#(film)]}"#)
+    await viewModel.refreshSubscriptions(forceRefresh: true)
+    XCTAssertNil(viewModel.filter.subscriber)
+    XCTAssertEqual(viewModel.cards.map(\.id), ["2", "1"])
+    XCTAssertNotEqual(viewModel.listIdentity, filtered)
   }
 
   /// 正在试看的卡片：左下角写状态，标题下写哪一集，不写整季的进度。别的设备留下的按普通订阅显示。
@@ -584,7 +613,7 @@ final class SubscriptionsViewModelTests: XCTestCase {
     XCTAssertEqual(history.cards.map(\.typeText), ["电视剧", "电影", "电影"])
     XCTAssertEqual(history.summary.tiles.map(\.title), ["订阅", "试看"])
     XCTAssertEqual(history.summary.tiles.map(\.count), [3, 2])
-    XCTAssertTrue(history.summary.hasBothTypes)
+    XCTAssertEqual(history.summary.types, [.all, .tv, .movie])
 
     let identity = history.listIdentity
     history.select(group: .trial)
@@ -595,7 +624,7 @@ final class SubscriptionsViewModelTests: XCTestCase {
     XCTAssertNotNil(history.card(id: "history-8"), "面板从全部记录里找")
 
     // 试看都是剧集，选了电影就没有这一栏，回到订阅。
-    history.select(type: .movie)
+    history.select(filter: .init(type: .movie))
     XCTAssertEqual(history.group, .subscription)
     XCTAssertEqual(ids(history), [9, 3])
     XCTAssertEqual(history.summary.tiles.map(\.count), [2])

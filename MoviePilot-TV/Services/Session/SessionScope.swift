@@ -135,6 +135,10 @@ final class SessionScope {
   /// 订阅的更新日期。后端第一次要逐部查，存 10 分钟；订阅增减或换了季、剧集组时键会变，直接重读。
   let subscriptionCalendarCache = CoalescingCache<String, [SubscriptionCalendarEvent]>(
     ttl: 600, capacity: 2, renewsTTLOnAccess: false)
+  /// 用户列表和已安装的插件，用来标出订阅是谁加的，存 10 分钟。
+  let serverUsersCache = CoalescingCache<String, [ServerUser]>(ttl: 600, capacity: 1, renewsTTLOnAccess: false)
+  let installedPluginsCache = CoalescingCache<String, [InstalledPlugin]>(
+    ttl: 600, capacity: 1, renewsTTLOnAccess: false)
   /// 非 TMDB 来源到 TMDB 的共享映射未命中缓存：只记「查过、没查到」，避免每次打开详情都走后端查询。
   /// 确认到的关系存在 `APIService` 持有的 `MediaMappingStore` 里（30 天、按服务器隔离、写盘），不放这里。
   let mediaMappingCache = CoalescingCache<String, MediaMappingCacheEntry>(
@@ -248,6 +252,8 @@ final class SessionScope {
     doubanRecognitionCache.invalidateAll()
     tmdbArtworkCache.invalidateAll()
     subscriptionCalendarCache.invalidateAll()
+    serverUsersCache.invalidateAll()
+    installedPluginsCache.invalidateAll()
     mediaMappingCache.invalidateAll()
     mediaDetailCache.invalidateAll()
   }

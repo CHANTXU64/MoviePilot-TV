@@ -62,9 +62,13 @@ final class SubscriptionStatusTests: XCTestCase {
       SubscriptionCalendarClock.stripText(SubscriptionCalendarClock.key(byAdding: $0, to: today)!, today: today)
     }
     XCTAssertEqual(strip, ["周日", "大前天", "前天", "昨天", "今天", "明天", "后天", "大后天", "周一"])
-    XCTAssertEqual(SubscriptionCalendarClock.dayTitle("2026-12-29", today: today).relative, "5 天后")
-    XCTAssertEqual(SubscriptionCalendarClock.dayTitle("2026-12-17", today: today).relative, "7 天前")
-    XCTAssertEqual(SubscriptionCalendarClock.dayTitle("2026-12-29", today: today).date, "12月29日 周二")
+    XCTAssertEqual(SubscriptionCalendarClock.dayTitle("2026-12-29", today: today).main, "5 天后")
+    XCTAssertEqual(SubscriptionCalendarClock.dayTitle("2026-12-17", today: today).main, "7 天前")
+    XCTAssertEqual(SubscriptionCalendarClock.dayTitle("2026-12-04", today: today).main, "20 天前")
+    let far = ["2026-12-03", "2027-01-14"].map { SubscriptionCalendarClock.dayTitle($0, today: today) }
+    XCTAssertEqual(far.map(\.main), ["12月3日", "1月14日"], "超过 20 天不写离今天多久")
+    XCTAssertEqual(far.map(\.detail), ["周四", "周四"])
+    XCTAssertEqual(SubscriptionCalendarClock.dayTitle("2026-12-29", today: today).detail, "12月29日 周二")
     // 12 月 24 日是周四：12 月 14 日到 20 日是上周。
     let past = [
       "2026-12-24", "2026-12-23", "2026-12-22", "2026-12-21", "2026-12-18", "2026-12-17", "2026-12-14", "2026-12-13",
@@ -298,13 +302,13 @@ final class SubscriptionStatusTests: XCTestCase {
       card(try show(["id": 4]), .noResource(missing: nil), trial: .active),
       card(try movie(), .waiting(hasVersion: false)),
     ]
-    let summary = SubscriptionListSummary(cards: cards, type: .all)
+    let summary = SubscriptionListSummary(cards: cards, filter: .init())
     XCTAssertEqual(summary.tiles.map(\.title), ["全部", "没有合适资源", "搜索和下载", "等待中"])
     XCTAssertEqual(summary.tiles.map(\.count), [4, 1, 1, 2])
-    XCTAssertTrue(summary.hasBothTypes)
+    XCTAssertEqual(summary.types, [.all, .tv, .movie])
     XCTAssertEqual(summary.tiles.map(\.needsAttention), [false, true, false, false])
     XCTAssertEqual(cards.map(\.typeText), ["电视剧", "电视剧", "试看", "电影"])
-    XCTAssertEqual(SubscriptionListSummary(cards: cards, type: .movie).tiles.map(\.count), [1, 1])
+    XCTAssertEqual(SubscriptionListSummary(cards: cards, filter: .init(type: .movie)).tiles.map(\.count), [1, 1])
     XCTAssertEqual(cards[0].subtitle, "第 1 季 · 0/12 集")
     XCTAssertEqual(cards[3].subtitle, "2025")
   }

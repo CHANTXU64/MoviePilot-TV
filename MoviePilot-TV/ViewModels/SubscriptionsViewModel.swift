@@ -24,11 +24,13 @@ class SubscriptionsViewModel: ObservableObject {
   @Published private(set) var pageMode: SubscriptionsPageMode
   /// 只看摘要里的哪一格；空表示全部。
   @Published private(set) var group: SubscriptionStatus.Group?
-  @Published private(set) var typeFilter = SubscriptionTypeFilter.all
+  @Published private(set) var filter = SubscriptionFilter()
   /// 换筛选、从历史切回来时换新的，刷新时不变。
   @Published private(set) var listIdentity = GridListIdentity.make()
   /// 不受筛选影响的全部卡片，状态面板从这里取最新的。
   @Published private var allCards: [SubscriptionCardItem] = []
+  /// 列表里出现的订阅者，跟着 `allCards` 变。
+  private(set) var subscriberNames: Set<String> = []
   @Published private(set) var calendar = SubscriptionCalendarContent.loading
   /// 空表示没有权限读或还没读到，不能当成「没有任务」。
   @Published private(set) var downloads: [SubscriptionDownloadTask]?
@@ -195,9 +197,9 @@ class SubscriptionsViewModel: ObservableObject {
     publishCards()
   }
 
-  func select(type: SubscriptionTypeFilter) {
-    guard typeFilter != type else { return }
-    typeFilter = type
+  func select(filter newFilter: SubscriptionFilter) {
+    guard filter != newFilter else { return }
+    filter = newFilter
     listIdentity = .make()
     publishCards()
   }
@@ -230,7 +232,10 @@ class SubscriptionsViewModel: ObservableObject {
               movieDateIsDigitalRelease: movieDateIsDigitalRelease),
           trial: trial)
       }
-    if allCards != newCards { allCards = newCards }
+    if allCards != newCards {
+      subscriberNames = Set(newCards.compactMap { SubscriberBadges.name(of: $0.subscribe) })
+      allCards = newCards
+    }
     let newCalendar: SubscriptionCalendarContent = switch airings {
     case .unavailable, .loading: .loading
     case .failed: .failed
@@ -245,12 +250,10 @@ class SubscriptionsViewModel: ObservableObject {
   }
 
   private func publishCards() {
-    var newSummary = SubscriptionListSummary(cards: allCards, type: typeFilter)
-    // 只剩一种类型时菜单会收起，不能停在已经没有内容的类型上。
-    if typeFilter != .all, !newSummary.hasBothTypes {
-      typeFilter = .all
+    let newSummary = SubscriptionListSummary(cards: allCards, filter: filter)
+    if filter != newSummary.filter {
+      filter = newSummary.filter
       listIdentity = .make()
-      newSummary = SubscriptionListSummary(cards: allCards, type: .all)
     }
     // 正在看的这一格空了，格子会收起，回到全部。
     if let group, !newSummary.tiles.contains(where: { $0.group == group }) {
@@ -258,7 +261,7 @@ class SubscriptionsViewModel: ObservableObject {
       listIdentity = .make()
     }
     if summary != newSummary { summary = newSummary }
-    let visible = allCards.filter { typeFilter.matches($0.subscribe) && (group == nil || $0.group == group) }
+    let visible = allCards.filter { filter.matches($0.subscribe) && (group == nil || $0.group == group) }
     if cards != visible { cards = visible }
   }
 

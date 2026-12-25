@@ -3,6 +3,8 @@ import SwiftUI
 /// 「历史」里的一张卡：样子和订阅卡一样，左下角写还在下载还是已完成。内容没变时直接跳过。
 struct SubscriptionHistoryCard: View, Equatable {
   let card: SubscriptionCardItem
+  /// 右上角标出是谁订的；空表示不标。
+  let subscriber: SubscriberBadge?
   let itemIndex: Int
   let itemCount: Int
   let imageConfigurationIdentity: String
@@ -26,6 +28,7 @@ struct SubscriptionHistoryCard: View, Equatable {
 
   static func == (lhs: Self, rhs: Self) -> Bool {
     lhs.card == rhs.card
+      && lhs.subscriber == rhs.subscriber
       && lhs.itemIndex == rhs.itemIndex
       && lhs.itemCount == rhs.itemCount
       && lhs.imageConfigurationIdentity == rhs.imageConfigurationIdentity
@@ -43,6 +46,7 @@ struct SubscriptionHistoryCard: View, Equatable {
       typeText: card.typeText,
       bottomLeftText: card.status.text(isMovie: card.isMovie),
       bottomLeftIcon: card.status.symbol,
+      subscriber: subscriber,
       subTitleBelow: card.subtitle,
       action: onOpen,
       onFocus: onFocus

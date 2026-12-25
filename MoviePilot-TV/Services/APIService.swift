@@ -4338,6 +4338,26 @@ class APIService: ObservableObject {
     return try LossyDecodable.validValues(entries).compactMap(\.task)
   }
 
+  /// 服务器上的所有用户，仅管理员可读。
+  /// - 对应前端: MoviePilot-Frontend/src/views/subscribe/SubscribeListView.vue
+  func fetchUsers() async throws -> [ServerUser] {
+    try await sessionCachedValue(sessionScope.serverUsersCache, key: "users") { [weak self] in
+      guard let self else { throw CancellationError() }
+      let data = try await bearerRequest(endpoint: "/user/")
+      return try LossyDecodable.validValues(await decodeOrUnwrap([LossyDecodable<ServerUser>].self, from: data))
+    }
+  }
+
+  /// 已安装的插件，仅管理员可读。
+  func fetchInstalledPlugins() async throws -> [InstalledPlugin] {
+    try await sessionCachedValue(sessionScope.installedPluginsCache, key: "installed") { [weak self] in
+      guard let self else { throw CancellationError() }
+      let endpoint = try buildEndpoint(path: "/plugin/", params: ["state": "installed"])
+      let data = try await bearerRequest(endpoint: endpoint)
+      return try LossyDecodable.validValues(await decodeOrUnwrap([LossyDecodable<InstalledPlugin>].self, from: data))
+    }
+  }
+
   /// 添加下载任务
   /// - 对应前端: MoviePilot-Frontend/src/components/dialog/AddDownloadDialog.vue
   /// - 应用场景: 在资源搜索结果中选择特定条目后，将其推送到后端下载器执行下载。
@@ -4420,6 +4440,17 @@ class APIService: ObservableObject {
   func getDoubanCommentAvatarImageUrl(_ avatar: String?) -> URL? {
     guard let avatar = DoubanDiscussionIdentity.normalized(avatar) else { return nil }
     return configuredDisplayImageURL(avatar)
+  }
+
+  /// 插件图标，与 Web 相同：网络图片经后端代理，其余是 Web 前端自带的文件。
+  func pluginIconURL(_ icon: String?) -> URL? {
+    guard let icon = MediaIdentifier.normalizedString(icon) else { return nil }
+    if icon.hasPrefix("http") {
+      guard let encoded = encodeURIComponent(icon) else { return nil }
+      return URL(string: "\(baseURL)/api/v1/system/img/1?imgurl=\(encoded)\(useImageCache ? "&cache=true" : "")")
+    }
+    guard let path = icon.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return nil }
+    return URL(string: "\(baseURL)/plugin_icon/\(path)")
   }
 
   /// 获取订阅分享的海报图片 URL

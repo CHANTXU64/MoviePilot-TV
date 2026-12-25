@@ -1340,6 +1340,22 @@ enum TVAPIContractCatalog {
         pathParams: [TVAPIParam.path("subscribe_id", type: .integer)],
         coverage: [.urlProtocol, .unitDecoding]
       ),
+      // 标出订阅是谁加的，仅管理员。
+      TVAPIOperationBuilder.get(
+        "/user/",
+        requiredResponse: [TVAPIFields.field("name", .string, required: true)],
+        dependedResponse: [TVAPIFields.field("avatar", .string)],
+        coverage: [.urlProtocol, .unitDecoding]
+      ),
+      TVAPIOperationBuilder.get(
+        "/plugin/",
+        query: [TVAPIParam.query("state", alwaysSent: true)],
+        dependedResponse: [
+          TVAPIFields.field("plugin_name", .string),
+          TVAPIFields.field("plugin_icon", .string),
+        ],
+        coverage: [.urlProtocol, .unitDecoding]
+      ),
       TVAPIOperationBuilder.get(
         "/subscribe/history/{mtype}",
         query: [

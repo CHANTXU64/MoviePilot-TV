@@ -10,6 +10,7 @@ struct SubscriptionsView: View {
   private let isSelected: Bool
   @StateObject private var viewModel: SubscriptionsViewModel
   @StateObject private var history: SubscriptionHistoryViewModel
+  @StateObject private var subscribers: SubscriberBadges
   @Environment(\.scenePhase) private var scenePhase
 
   @State private var selectedSubscribe: SubscriptionEditorRequest?
@@ -29,6 +30,7 @@ struct SubscriptionsView: View {
     self.isSelected = isSelected
     _viewModel = StateObject(wrappedValue: SubscriptionsViewModel(apiService: apiService))
     _history = StateObject(wrappedValue: SubscriptionHistoryViewModel(apiService: apiService))
+    _subscribers = StateObject(wrappedValue: SubscriberBadges(apiService: apiService))
   }
 
   var body: some View {
@@ -79,6 +81,12 @@ struct SubscriptionsView: View {
           for delay in [0, 10, 30, 60] {
             try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled, await !history.load() else { return }
+          }
+        }
+        .task(id: subscriberNames) {
+          guard let subscriberNames else { return }
+          await SessionOperation.$isBackground.withValue(true) {
+            await subscribers.load(names: subscriberNames)
           }
         }
         .onReceive(viewModel.$downloads, perform: history.updateDownloads)
@@ -136,6 +144,11 @@ struct SubscriptionsView: View {
     isSelected ? mode != .calendar || statusCard != nil : nil
   }
 
+  /// 要标出来的订阅者；不在这个 Tab 时为空。
+  private var subscriberNames: Set<String>? {
+    isSelected ? viewModel.subscriberNames.union(history.subscriberNames) : nil
+  }
+
   private var showsHistory: Bool { isSelected && scenePhase == .active && mode == .history }
 
   /// 海报墙只接受更新的列表。订阅和历史轮流用同一个海报墙，换回来的那份要先换新代际，
@@ -182,6 +195,7 @@ struct SubscriptionsView: View {
   ) -> some View {
     SubscriptionHistoryCard(
       card: item,
+      subscriber: subscribers.badge(for: item.subscribe),
       itemIndex: itemIndex,
       itemCount: itemCount,
       imageConfigurationIdentity: apiService.imageConfigurationIdentity,
@@ -205,12 +219,14 @@ struct SubscriptionsView: View {
 
   private func card(
     _ item: SubscriptionCardItem, airing: SubscriptionCalendarItem? = nil, loadsImage: Bool = true,
-    itemIndex: Int = 0, itemCount: Int = 0, onFocus: @escaping (Bool) -> Void = { _ in }
+    dimsPoster: Bool = false, itemIndex: Int = 0, itemCount: Int = 0, onFocus: @escaping (Bool) -> Void = { _ in }
   ) -> some View {
     SubscriptionGridCard(
       item: item,
       airing: airing,
+      subscriber: subscribers.badge(for: item.subscribe),
       loadsImage: loadsImage,
+      dimsPoster: dimsPoster,
       viewModel: viewModel,
       listIdentity: viewModel.listIdentity,
       itemIndex: itemIndex,
@@ -247,8 +263,9 @@ struct SubscriptionsView: View {
       case .list:
         if hasSubscriptions {
           SubscriptionSummaryBar(
-            summary: viewModel.summary, selection: viewModel.group, type: viewModel.typeFilter,
-            onSelect: viewModel.select(group:), onSelectType: viewModel.select(type:))
+            summary: viewModel.summary, selection: viewModel.group,
+            subscribers: subscribers.badges(for: viewModel.subscriberNames),
+            onSelect: viewModel.select(group:), onSelectFilter: viewModel.select(filter:))
           staleNotice(viewModel.subscriptionsLoadError, onRetry: retry)
         }
       case .calendar:
@@ -257,8 +274,9 @@ struct SubscriptionsView: View {
       case .history:
         if history.hasRecords {
           SubscriptionSummaryBar(
-            summary: history.summary, selection: history.group, type: history.typeFilter,
-            onSelect: history.select(group:), onSelectType: history.select(type:))
+            summary: history.summary, selection: history.group,
+            subscribers: subscribers.badges(for: history.subscriberNames),
+            onSelect: history.select(group:), onSelectFilter: history.select(filter:))
           staleNotice(history.loadError, onRetry: retryHistory)
         }
       }
@@ -327,8 +345,8 @@ struct SubscriptionsView: View {
       case .loaded(let schedule) where schedule.isEmpty:
         calendarMessage { Text("最近一个月和接下来三个月都没有更新") }
       case .loaded(let schedule):
-        SubscriptionCalendarView(schedule: schedule) { item, loadsImage in
-          card(item.card, airing: item, loadsImage: loadsImage)
+        SubscriptionCalendarView(schedule: schedule) { item, loadsImage, isSelectedDay in
+          card(item.card, airing: item, loadsImage: loadsImage, dimsPoster: !isSelectedDay)
         }
       }
     }
@@ -479,7 +497,10 @@ private struct SubscriptionGridCard: View, Equatable {
   let card: SubscriptionCardItem
   /// 在日历里时是哪天的哪几集：左下角写集数和有没有下载，不写订阅的状态。
   let airing: SubscriptionCalendarItem?
+  /// 右上角标出是谁订的；空表示不标。
+  let subscriber: SubscriberBadge?
   let loadsImage: Bool
+  let dimsPoster: Bool
   let viewModel: SubscriptionsViewModel
   let listIdentity: GridListIdentity
   let itemIndex: Int
@@ -500,7 +521,8 @@ private struct SubscriptionGridCard: View, Equatable {
   @State private var showsEpisodeTrialNotice = false
 
   init(
-    item: SubscriptionCardItem, airing: SubscriptionCalendarItem?, loadsImage: Bool,
+    item: SubscriptionCardItem, airing: SubscriptionCalendarItem?, subscriber: SubscriberBadge?,
+    loadsImage: Bool, dimsPoster: Bool,
     viewModel: SubscriptionsViewModel, listIdentity: GridListIdentity,
     itemIndex: Int, itemCount: Int, imageConfigurationIdentity: String,
     canViewDetails: Bool, canCancelTrial: Bool, sourceDetailTitle: String?,
@@ -510,7 +532,9 @@ private struct SubscriptionGridCard: View, Equatable {
   ) {
     card = item
     self.airing = airing
+    self.subscriber = subscriber
     self.loadsImage = loadsImage
+    self.dimsPoster = dimsPoster
     self.viewModel = viewModel
     self.listIdentity = listIdentity
     self.itemIndex = itemIndex
@@ -530,7 +554,9 @@ private struct SubscriptionGridCard: View, Equatable {
     lhs.listIdentity == rhs.listIdentity
       && lhs.card == rhs.card
       && lhs.airing == rhs.airing
+      && lhs.subscriber == rhs.subscriber
       && lhs.loadsImage == rhs.loadsImage
+      && lhs.dimsPoster == rhs.dimsPoster
       && lhs.itemIndex == rhs.itemIndex
       && lhs.itemCount == rhs.itemCount
       && lhs.imageConfigurationIdentity == rhs.imageConfigurationIdentity
@@ -556,6 +582,8 @@ private struct SubscriptionGridCard: View, Equatable {
         bottomLeftSecondaryText: airing.statusText,
         bottomLeftIcon: airing.state == .obtained ? AppSymbol.subscriptionObtained : nil,
         emphasizesStatus: airing.state == .missing,
+        subscriber: subscriber,
+        dimsPoster: dimsPoster,
         loadsImage: loadsImage,
         subTitleBelow: card.isMovie ? card.subtitle : airing.episodeTitle,
         action: { onOpen(card) },
@@ -570,6 +598,7 @@ private struct SubscriptionGridCard: View, Equatable {
         bottomLeftIcon: isCancellingTrial ? nil : card.status.symbol,
         // 试看没找到资源会自己结束，不用留意。
         emphasizesStatus: !isEpisodeTrial && card.status.needsAttention,
+        subscriber: subscriber,
         subTitleBelow: card.subtitle,
         action: {
           if isEpisodeTrial {
