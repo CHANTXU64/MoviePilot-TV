@@ -505,7 +505,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
   func testHomeMediaHeaderPickerRowIsFocusSection() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/HomeView.swift")
     let start = try XCTUnwrap(source.range(of: "private struct MediaSectionView"))
-    let end = try XCTUnwrap(source.range(of: "private struct MediaServerSearchMenuItems", range: start.upperBound..<source.endIndex))
+    let end = try XCTUnwrap(source.range(of: "struct MediaServerSearchMenuItems", range: start.upperBound..<source.endIndex))
     let mediaSection = String(source[start.lowerBound..<end.lowerBound])
 
     XCTAssertTrue(mediaSection.contains("Picker(\"服务器\", selection: $selectedServer)"))
@@ -904,7 +904,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(
       containsTokensInOrder(
         source,
-        ["onFocus: { isFocused in", "handleFocus("]
+        ["card(item, index) { isFocused in", "handleFocus("]
       )
     )
     XCTAssertFalse(source.contains("@FocusState private var focusedGridItemID"))

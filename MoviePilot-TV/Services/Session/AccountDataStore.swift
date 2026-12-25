@@ -41,6 +41,12 @@ nonisolated enum AccountPreferenceID: String, Hashable, CaseIterable {
   case exploreVisibility
   case exploreOrder
   case exploreDefault
+  case mediaLibraryVisibility
+  case mediaLibraryOrder
+  /// 每个库各自的排序和筛选，按库编号存。
+  case mediaLibraryBrowse
+  case autoRecognizeLibraryItems
+  case libraryRecognitionHistory
   case topShelfSelection
   case topShelfDisabled
   case topShelfExploration
@@ -647,7 +653,7 @@ final class AccountDataScope {
   /// 修改已有数据时必须能区分尚无记录和文件读取失败。
   func readData(for id: AccountPreferenceID) throws -> Data? {
     guard let profile = preferencePartitionID else { return nil }
-    if PlaybackMemoryFiles.kinds.contains(id) { return try store.playbackMemory.read(id, profile: profile) }
+    if PlaybackMemoryFiles.fileKinds.contains(id) { return try store.playbackMemory.read(id, profile: profile) }
     return store.preferenceValue(for: id, profile: profile) as? Data
   }
 
@@ -661,7 +667,7 @@ final class AccountDataScope {
     guard let (service, key) = resolvedPreferenceKey(for: id),
       allowsPreferenceWrite(policy, service: service)
     else { return false }
-    if PlaybackMemoryFiles.kinds.contains(id) {
+    if PlaybackMemoryFiles.fileKinds.contains(id) {
       guard let profile = service.profileKey, store.playbackMemory.save(data, for: id, profile: profile, policy: policy)
       else { return false }
     } else if let data {

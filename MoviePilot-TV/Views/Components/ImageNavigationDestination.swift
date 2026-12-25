@@ -92,6 +92,9 @@ struct ImageNavigationDestination: View {
 
       case .mediaEpisodes(let request):
         MediaEpisodeGridView(request: request, imageLifecycle: lifecycle, allowsRequests: allowsRequests)
+
+      case .mediaLibrary(let request):
+        MediaLibraryBrowseView(apiService: apiService, request: request, imageLifecycle: lifecycle)
       }
     }
     .environment(\.pageImageLifecycle, lifecycle)

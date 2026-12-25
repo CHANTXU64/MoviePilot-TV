@@ -27,6 +27,7 @@ struct SystemView: View {
   @StateObject private var exploreContentSources: ExploreViewModel
   @StateObject private var logViewerViewModel: LogViewerViewModel
   @StateObject private var mediaSources: MediaSourceOptionsModel
+  @StateObject private var mediaLibraries: MediaLibraryListModel
   @ObservedObject private var apiService: APIService
   @ObservedObject private var searchHistory: SearchHistoryStore
   private var memoryOptimization: MemoryOptimizationSettings
@@ -76,6 +77,7 @@ struct SystemView: View {
     _topShelfExplore = StateObject(wrappedValue: ExploreViewModel(apiService: apiService, sourcePolicy: .topShelf))
     _exploreContentSources = StateObject(wrappedValue: ExploreViewModel(apiService: apiService, sourcePolicy: .contentSettings))
     _mediaSources = StateObject(wrappedValue: MediaSourceOptionsModel(apiService: apiService))
+    _mediaLibraries = StateObject(wrappedValue: MediaLibraryListModel(apiService: apiService))
     _viewModel = StateObject(wrappedValue: SystemViewModel(apiService: apiService))
     _recommendViewModel = StateObject(wrappedValue: RecommendViewModel(selectShelf: false, apiService: apiService))
     _logViewerViewModel = StateObject(wrappedValue: LogViewerViewModel())
@@ -94,6 +96,12 @@ struct SystemView: View {
   }
 
   private var canConfigureExplore: Bool { apiService.accessPolicy.canExplore }
+
+  private var canConfigureLibraryRecognition: Bool {
+    apiService.playbackAvailability.canReadMediaRows && apiService.accessPolicy.canViewDetails
+      && apiService.accountData.hasPreferenceAccount
+  }
+  private var canConfigureMediaLibraries: Bool { apiService.playbackAvailability.canBrowseLibraries }
 
   private var canConfigureRecommendations: Bool {
     apiService.accessPolicy.canRecommend
@@ -233,6 +241,11 @@ struct SystemView: View {
       guard !Task.isCancelled else { return }
       didLoadSystemInfo = true
       await viewModel.loadSites()
+    }
+    .onChange(of: canConfigureMediaLibraries) { _, available in
+      guard !available, route.last == .mediaLibraries else { return }
+      if orderResetPage == .mediaLibraries { orderResetPage = nil }
+      pop()
     }
     .onChange(of: apiService.accessPolicy.searchSiteSource) { _, source in
       if didLoadSystemInfo, source != .unavailable { Task { await viewModel.loadSites() } }
@@ -475,6 +488,8 @@ struct SystemView: View {
                 }
               case .exploreContent:
                 if canConfigureExplore { exploreContentPage }
+              case .mediaLibraries:
+                if canConfigureMediaLibraries { mediaLibrariesPage }
               case .playback:
                 playbackPage
               case .changelog:
@@ -552,6 +567,24 @@ struct SystemView: View {
               }
             }
             .focused($focusedItem, equals: .episodeTrialRule)
+          }
+        }
+      }
+
+      if canConfigureMediaLibraries || canConfigureLibraryRecognition {
+        section("媒体库页") {
+          if canConfigureMediaLibraries {
+            Button {
+              openMediaLibrariesPage()
+            } label: {
+              row("媒体库与顺序", showsDisclosure: true)
+            }
+            .focused($focusedItem, equals: .mediaLibraries)
+          }
+          if canConfigureLibraryRecognition {
+            Toggle("自动识别未刮削媒体", isOn: $viewModel.autoRecognizeLibraryItems)
+              .font(.body.bold())
+              .focused($focusedItem, equals: .autoRecognizeLibraryItems)
           }
         }
       }
@@ -1268,6 +1301,37 @@ struct SystemView: View {
     }
   }
 
+  private var mediaLibrariesPage: some View {
+    section("媒体库页") {
+      catalogStatusRow("媒体库列表", state: mediaLibraries.settingsState) {
+        mediaLibraries.restartEditingSession(forceRefresh: true)
+      }
+      if mediaLibraries.settingsState == .loaded, mediaLibraries.orderedLibraries.isEmpty {
+        row("没有媒体库")
+          .foregroundStyle(.secondary)
+      }
+      orderingToggle(focus: .mediaLibrariesOrdering)
+      OrderableContentList(
+        items: mediaLibraries.orderedLibraries,
+        title: { mediaLibraries.hasMultipleServers ? "\($0.name) · \($0.server.name)" : $0.name },
+        isEnabled: { mediaLibraries.isEnabled($0.id) },
+        isOrdering: isOrderingContent,
+        movingID: $movingContentID,
+        onToggle: { library, enabled in mediaLibraries.setEnabled(enabled, for: library.id) },
+        onReorder: { mediaLibraries.saveOrder($0) },
+        focus: { .mediaLibrary($0.id) },
+        focusedItem: $focusedItem
+      )
+      resetOrderButton(
+        page: .mediaLibraries,
+        isDefault: mediaLibraries.isDefaultOrder,
+        focus: .mediaLibrariesResetOrder)
+    }
+    .task(id: mediaLibraries.editingSessionID) {
+      await mediaLibraries.loadForSettings()
+    }
+  }
+
   // MARK: - 排序页公共按钮
   // 拿起一行时这些按钮都要禁用：上下滑动只负责移动那一行，焦点不能跳过来（见 `OrderableContentList`）。
 
@@ -1341,6 +1405,12 @@ struct SystemView: View {
     push(.exploreContent)
   }
 
+  private func openMediaLibrariesPage() {
+    isOrderingContent = false
+    mediaLibraries.restartEditingSession()
+    push(.mediaLibraries)
+  }
+
   /// 确认后恢复默认顺序；按钮随即变为不可按，焦点移到列表第一行看结果。
   private func resetOrder(on page: SystemSettingsPage) {
     movingContentID = nil
@@ -1354,6 +1424,10 @@ struct SystemView: View {
       exploreContentSources.resetSourceOrder()
       guard let first = exploreContentSources.availableSources.first else { return }
       target = .exploreSource(first.id)
+    case .mediaLibraries:
+      mediaLibraries.resetOrder()
+      guard let first = mediaLibraries.orderedLibraries.first else { return }
+      target = .mediaLibrary(first.id)
     default:
       return
     }
@@ -1859,6 +1933,8 @@ struct SystemView: View {
       target = .recommendation
     case .exploreContent:
       target = .exploreContent
+    case .mediaLibraries:
+      target = .mediaLibraries
     case .playback:
       target = .playbackSettings
     case .logs:
@@ -1912,6 +1988,8 @@ struct SystemView: View {
       target = .recommendationOrdering
     case .exploreContent:
       target = .exploreContentOrdering
+    case .mediaLibraries:
+      target = .mediaLibrariesOrdering
     case .playback:
       target = .inAppPlayback
     case .logs:
@@ -1927,7 +2005,7 @@ struct SystemView: View {
       return .softFilterNone
     case .root, .connection, .accounts, .changelog, .licenses, .logs, .mediaSourceSelection, .memoryOptimization,
       .siteSelection, .subtitleSiteSelection, .hardFilter, .playback,
-      .recommendation, .exploreContent,
+      .recommendation, .exploreContent, .mediaLibraries,
       .topShelfSelection, .topShelfRecommendations, .topShelfExplore,
       .topShelfExploreSources, .topShelfExploreField, .none:
       return .hardFilterNone
@@ -1940,7 +2018,7 @@ struct SystemView: View {
       return .softFilterRule(ruleId)
     case .root, .connection, .accounts, .changelog, .licenses, .logs, .mediaSourceSelection, .memoryOptimization,
       .siteSelection, .subtitleSiteSelection, .hardFilter, .playback,
-      .recommendation, .exploreContent,
+      .recommendation, .exploreContent, .mediaLibraries,
       .topShelfSelection, .topShelfRecommendations, .topShelfExplore,
       .topShelfExploreSources, .topShelfExploreField, .none:
       return .hardFilterRule(ruleId)
@@ -2026,6 +2104,8 @@ struct SystemView: View {
     switch (page, focusedItem) {
     case (.root, .accounts):
       return "每个账号有自己的搜索记录和大部分设置。"
+    case (.root, .autoRecognizeLibraryItems):
+      return "聚焦停留或点开时，按标题搜索 TMDB。添加满 30 天仍未匹配就停止自动识别。长按卡片可手动识别。含私人视频时可关闭。"
     case (.root, .autoSearch):
       return "只影响在 TV 端新增的订阅。"
     case (.root, .episodeTrialRule):
@@ -2104,7 +2184,7 @@ struct SystemView: View {
       return "减少内存占用，往回翻时图片可能要重新加载。"
     case .logs:
       return "最长保留 7 天。"
-    case .recommendation, .exploreContent:
+    case .recommendation, .exploreContent, .mediaLibraries:
       return isOrderingContent ? "按一下拿起一行，上下滑动移动，再按一下放下。" : nil
     case .root, .accounts, .connection, .playback, .changelog, .licenses,
       .topShelfSelection, .topShelfRecommendations, .topShelfExplore, .topShelfExploreSources, .topShelfExploreField:
@@ -2192,6 +2272,7 @@ enum SystemSettingsPage: Hashable {
   case softFilter
   case recommendation
   case exploreContent
+  case mediaLibraries
   case topShelfSelection
   case topShelfRecommendations
   case topShelfExplore
@@ -2282,6 +2363,7 @@ enum SystemSettingsFocus: Hashable {
   case subtitleSite(Int)
   case appInfo
   case autoSearch
+  case autoRecognizeLibraryItems
   case episodeTrialRule
   case playbackSettings
   case inAppPlayback
@@ -2309,6 +2391,10 @@ enum SystemSettingsFocus: Hashable {
   case exploreContent
   case exploreContentOrdering
   case exploreContentResetOrder
+  case mediaLibraries
+  case mediaLibrariesOrdering
+  case mediaLibrariesResetOrder
+  case mediaLibrary(MediaLibrary.ID)
   case exploreSource(String)
   case topShelfRecommendation
   case topShelfDisabled

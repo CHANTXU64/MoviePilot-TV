@@ -213,7 +213,7 @@ final class AccountPreferenceMigrationTests: XCTestCase {
     defaults.blocked = nil
     login(manager, id: 2)
     let second = try XCTUnwrap(manager.session.profileKey)
-    XCTAssertEqual(AccountPreferenceID.allCases.count, 24)
+    XCTAssertEqual(AccountPreferenceID.allCases.count, 29)
     for id in AccountPreferenceID.allCases {
       defaults.set("A", forKey: id.storageKey(profileKey: first))
       defaults.set("B", forKey: id.storageKey(profileKey: second))

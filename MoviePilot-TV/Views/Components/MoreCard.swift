@@ -4,6 +4,8 @@ import SwiftUI
 /// 专门用于列表末尾“查看全部”或“更多”操作的卡片组件，去除了 MediaCard 复杂的徽章层级，仅保留背景毛玻璃和居中文字。
 struct MoreCard: View {
   let titleText: String
+  /// 写在标题下面的小字，比如一共有多少部。
+  var detailText: String? = nil
   let posterUrl: URL?
   var loadsImage: Bool = true
   let action: () -> Void
@@ -62,11 +64,17 @@ struct MoreCard: View {
       Color.black.opacity(0.3)
 
       // 中间文字
-      Text(titleText)
-        .font(.headline.bold())
-        .foregroundStyle(isFocused ? .white : .secondary)
-        .multilineTextAlignment(.center)
-        .padding()
+      VStack(spacing: 4) {
+        Text(titleText)
+          .font(.headline.bold())
+        if let detailText {
+          Text(detailText)
+            .font(.caption)
+        }
+      }
+      .foregroundStyle(isFocused ? .white : .secondary)
+      .multilineTextAlignment(.center)
+      .padding()
     }
     .frame(width: width, height: height)
     .posterCardFocusLift(isFocused: isFocused, width: width)

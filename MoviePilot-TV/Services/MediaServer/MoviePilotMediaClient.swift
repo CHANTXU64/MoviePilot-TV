@@ -150,10 +150,16 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
     seriesID: String? = nil, season: Int? = nil, partSourceID: String? = nil, partSeconds: Double? = nil
   ) -> ServerMediaItem? {
     guard let id = item_id?.nilIfBlank else { return nil }
+    // 飞牛未归类的单个视频在详情接口返回 Video 且允许直接播放；
+    // Emby 的后续分卷段也可能是 Video，不能作为独立正片，只能由分卷列表点名（partSourceID != nil）。
+    let isStandaloneTrimemediaVideo =
+      partSourceID == nil && item_type.lowercased() == "video"
+      && server_type?.lowercased() == MediaServerType.trimemedia.rawValue
     let kind: ServerMediaItem.Kind = switch item_type.lowercased() {
     case "movie": .movie
     case "series": .series
     case "episode": .episode
+    case "video" where isStandaloneTrimemediaVideo: .movie
     default: .other
     }
     // 预览、取流和原位重试都要核对同一片源，避免按另一剪辑的片长判断这段已完成。

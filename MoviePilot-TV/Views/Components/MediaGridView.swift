@@ -141,51 +141,55 @@ private struct GridCardViewWithMenu<MenuContent: View>: View, Equatable {
   }
 }
 
-// MARK: - MediaGridView
+// MARK: - PosterGrid
 
-/// 通用媒体网格视图组件
-/// 用于展示媒体海报卡片的网格布局，支持分页加载
-struct MediaGridView<Header: View, ContextMenu: View>: View {
+/// 六列海报墙的骨架：页头、首屏失败与空态、只挂载焦点附近的卡片和图片、触底加载更多。
+/// 卡片的样子、按下和聚焦后做什么由使用方给。`card` 最外层要用 `.equatable()`，网格重新求值时才能跳过没变的卡片。
+struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item.ID == String {
   @EnvironmentObject private var apiService: APIService
   @ObservedObject var imageLifecycle: PageImageLifecycle
   private var memoryOptimization = MemoryOptimizationSettings()
   let listIdentity: GridListIdentity
-  let items: [MediaInfo]
+  let items: [Item]
   let isLoading: Bool
   let isLoadingMore: Bool
   /// 首屏加载失败：空网格没有卡片可触底，只能给一个可聚焦的恢复入口。
   let hasError: Bool
   let failureReason: String?
+  let emptyText: String
   let onRetry: () -> Void
-  let onLoadMore: (MediaInfo.ID?) -> Void
-  let header: Header
-  let contextMenu: ((MediaInfo) -> ContextMenu)?
-  let onShareTapped: ((SubscribeShare) -> Void)?
+  let onLoadMore: (Item.ID?) -> Void
   let loadMoreThreshold: Int
-  let loadsImages: Bool
+  /// 关掉时聚焦卡片不触发预读和加载更多。
+  let allowsRequests: Bool
+  /// 卡片获焦、失焦都会调用，不管页面是否还在前台。
+  let onFocusChange: (Item, GridListIdentity, Bool) -> Void
+  /// 页面在前台时卡片获焦。
+  let onFocused: (Item, GridListIdentity) -> Void
+  let header: Header
+  let card: (Item, Int, @escaping (Bool) -> Void) -> Card
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
-  @EnvironmentObject private var mediaActionHandler: MediaActionHandler
 
-  /// 预加载防抖器：引用类型，内部状态变化不会触发 View 刷新
-  @State private var preloadDebouncer = GridPreloadDebouncer()
   @StateObject private var domRetention: GridDOMRetentionController
   @StateObject private var imageRetention: GridImageLifecycleController
 
   init(
     imageLifecycle: PageImageLifecycle,
     listIdentity: GridListIdentity,
-    items: [MediaInfo],
+    items: [Item],
     isLoading: Bool,
     isLoadingMore: Bool,
-    hasError: Bool = false,
-    failureReason: String? = nil,
-    onRetry: @escaping () -> Void = {},
-    onLoadMore: @escaping (MediaInfo.ID?) -> Void,
+    hasError: Bool,
+    failureReason: String?,
+    emptyText: String = "暂无数据",
+    onRetry: @escaping () -> Void,
+    onLoadMore: @escaping (Item.ID?) -> Void,
     loadMoreThreshold: Int = 24,
-    loadsImages: Bool = true,
+    allowsRequests: Bool = true,
+    onFocusChange: @escaping (Item, GridListIdentity, Bool) -> Void = { _, _, _ in },
+    onFocused: @escaping (Item, GridListIdentity) -> Void = { _, _ in },
     @ViewBuilder header: () -> Header,
-    @ViewBuilder contextMenu: @escaping (MediaInfo) -> ContextMenu,
-    onShareTapped: ((SubscribeShare) -> Void)? = nil
+    @ViewBuilder card: @escaping (Item, Int, @escaping (Bool) -> Void) -> Card
   ) {
     self.imageLifecycle = imageLifecycle
     self.listIdentity = listIdentity
@@ -194,60 +198,15 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
     self.isLoadingMore = isLoadingMore
     self.hasError = hasError
     self.failureReason = failureReason
+    self.emptyText = emptyText
     self.onRetry = onRetry
     self.onLoadMore = onLoadMore
     self.loadMoreThreshold = loadMoreThreshold
-    self.loadsImages = loadsImages
+    self.allowsRequests = allowsRequests
+    self.onFocusChange = onFocusChange
+    self.onFocused = onFocused
     self.header = header()
-    self.contextMenu = contextMenu
-    self.onShareTapped = onShareTapped
-    _domRetention = StateObject(
-      wrappedValue: GridDOMRetentionController(
-        listIdentity: listIdentity,
-        itemIDs: items.map(\.id),
-        columnCount: MediaCard.defaultGridColumns.count
-      )
-    )
-    _imageRetention = StateObject(
-      wrappedValue: GridImageLifecycleController(
-        listIdentity: listIdentity,
-        itemIDs: items.map(\.id),
-        columnCount: MediaCard.defaultGridColumns.count,
-        imageLifecycle: imageLifecycle
-      )
-    )
-  }
-
-  // 无上下文菜单的初始化方法
-  init(
-    imageLifecycle: PageImageLifecycle,
-    listIdentity: GridListIdentity,
-    items: [MediaInfo],
-    isLoading: Bool,
-    isLoadingMore: Bool,
-    hasError: Bool = false,
-    failureReason: String? = nil,
-    onRetry: @escaping () -> Void = {},
-    onLoadMore: @escaping (MediaInfo.ID?) -> Void,
-    loadMoreThreshold: Int = 24,
-    loadsImages: Bool = true,
-    @ViewBuilder header: () -> Header,
-    onShareTapped: ((SubscribeShare) -> Void)? = nil
-  ) where ContextMenu == EmptyView {
-    self.imageLifecycle = imageLifecycle
-    self.listIdentity = listIdentity
-    self.items = items
-    self.isLoading = isLoading
-    self.isLoadingMore = isLoadingMore
-    self.hasError = hasError
-    self.failureReason = failureReason
-    self.onRetry = onRetry
-    self.onLoadMore = onLoadMore
-    self.loadMoreThreshold = loadMoreThreshold
-    self.loadsImages = loadsImages
-    self.header = header()
-    self.contextMenu = nil
-    self.onShareTapped = onShareTapped
+    self.card = card
     _domRetention = StateObject(
       wrappedValue: GridDOMRetentionController(
         listIdentity: listIdentity,
@@ -300,7 +259,7 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
           } else {
             HStack {
               Spacer()
-              Text("暂无数据")
+              Text(emptyText)
                 .foregroundColor(.secondary)
                 .padding()
                 .focusable()
@@ -314,73 +273,31 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
               entry in
               let index = entry.offset
               let item = entry.element
-              if let contextMenu = contextMenu {
-                GridCardViewWithMenu(
+              card(item, index) { isFocused in
+                handleFocus(
                   listIdentity: listIdentity,
+                  itemIDs: currentItemIDs,
                   item: item,
-                  itemIndex: index,
+                  index: index,
                   itemCount: items.count,
-                  imageConfigurationIdentity: apiService.imageConfigurationIdentity,
-                  loadsImages: loadsImages,
-                  onTap: { handleItemTap(item) },
-                  onFocus: { isFocused in
-                    handleFocus(
-                      listIdentity: listIdentity,
-                      itemIDs: currentItemIDs,
-                      item: item,
-                      index: index,
-                      itemCount: items.count,
-                      isFocused: isFocused
-                    )
-                  },
-                  menuBuilder: contextMenu
-                )
-                .equatable()
-                .environment(
-                  \.gridImageDemandContext,
-                  GridImageDemandContext(
-                    controller: imageRetention,
-                    listIdentity: listIdentity,
-                    itemIDs: currentItemIDs,
-                    itemID: item.id,
-                    itemIndex: index
-                  )
-                )
-              } else {
-                GridCardView(
-                  listIdentity: listIdentity,
-                  item: item,
-                  itemIndex: index,
-                  itemCount: items.count,
-                  imageConfigurationIdentity: apiService.imageConfigurationIdentity,
-                  loadsImages: loadsImages,
-                  onTap: { handleItemTap(item) },
-                  onFocus: { isFocused in
-                    handleFocus(
-                      listIdentity: listIdentity,
-                      itemIDs: currentItemIDs,
-                      item: item,
-                      index: index,
-                      itemCount: items.count,
-                      isFocused: isFocused
-                    )
-                  }
-                )
-                .equatable()
-                .environment(
-                  \.gridImageDemandContext,
-                  GridImageDemandContext(
-                    controller: imageRetention,
-                    listIdentity: listIdentity,
-                    itemIDs: currentItemIDs,
-                    itemID: item.id,
-                    itemIndex: index
-                  )
+                  isFocused: isFocused
                 )
               }
+              .environment(
+                \.gridImageDemandContext,
+                GridImageDemandContext(
+                  controller: imageRetention,
+                  listIdentity: listIdentity,
+                  itemIDs: currentItemIDs,
+                  itemID: item.id,
+                  itemIndex: index
+                )
+              )
             }
           }
+          // `focusSection`：只有几个结果时，从页头右侧的控件往下按也能进到海报，不必正好在海报正上方。
           .id(listIdentity.id)
+          .focusSection()
           .padding(.horizontal, -12)
           // 页头画在网格上面；第一排聚焦长高后不能钻到页头下面。
           .padding(.top, Self.gridTopInset)
@@ -421,7 +338,6 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
       imageRetention.reconcile(listIdentity: listIdentity, itemIDs: newItemIDs)
     }
     .onChange(of: listIdentity) { _, newIdentity in
-      preloadDebouncer.cancelTasks(olderThan: newIdentity)
       let itemIDs = items.map(\.id)
       domRetention.reconcile(listIdentity: newIdentity, itemIDs: itemIDs)
       imageRetention.reconcile(listIdentity: newIdentity, itemIDs: itemIDs)
@@ -430,42 +346,20 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
       domRetention.setStackInteractive(isInteractive)
     }
     .onDisappear {
-      preloadDebouncer.cancelAll()
       domRetention.setViewActive(false)
-    }
-  }
-
-  /// 集中处理卡片点击逻辑
-  private func handleItemTap(_ item: MediaInfo) {
-    if let share = item.subscribeShare {
-      onShareTapped?(share)
-    } else {
-      preloadDebouncer.cancel(itemID: item.id, listIdentity: listIdentity)
-      let sourceToken = navigationCoordinator.sourceToken()
-      Task { @MainActor in
-        await mediaActionHandler.openMediaDetail(
-          item,
-          in: navigationCoordinator,
-          sourceToken: sourceToken,
-          loadingPosterURL: item.imageURLs(using: apiService).poster
-        )
-      }
     }
   }
 
   /// 集中处理焦点变化逻辑（由 per-card @FocusState 驱动，不触发 grid body 重新求值）
   private func handleFocus(
     listIdentity eventIdentity: GridListIdentity,
-    itemIDs eventItemIDs: [MediaInfo.ID],
-    item: MediaInfo,
+    itemIDs eventItemIDs: [Item.ID],
+    item: Item,
     index: Int,
     itemCount: Int,
     isFocused: Bool
   ) {
-    preloadDebouncer.cancelTasks(olderThan: eventIdentity)
-    if !isFocused {
-      preloadDebouncer.cancel(itemID: item.id, listIdentity: eventIdentity)
-    }
+    onFocusChange(item, eventIdentity, isFocused)
 
     // 新列表卡片可能早于 View.onChange 获焦；先同步接管新代际，旧代际会被控制器拒绝。
     imageRetention.reconcileEventSnapshot(
@@ -498,10 +392,187 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
       return
     }
 
-    guard isFocused, loadsImages else {
+    guard isFocused, allowsRequests else {
       return
     }
 
+    onFocused(item, eventIdentity)
+
+    if index >= itemCount - loadMoreThreshold {
+      onLoadMore(item.id)
+    }
+  }
+}
+
+// MARK: - MediaGridView
+
+/// 通用媒体网格视图组件
+/// 用于展示媒体海报卡片的网格布局，支持分页加载
+struct MediaGridView<Header: View, ContextMenu: View>: View {
+  @EnvironmentObject private var apiService: APIService
+  let imageLifecycle: PageImageLifecycle
+  let listIdentity: GridListIdentity
+  let items: [MediaInfo]
+  let isLoading: Bool
+  let isLoadingMore: Bool
+  /// 首屏加载失败：空网格没有卡片可触底，只能给一个可聚焦的恢复入口。
+  let hasError: Bool
+  let failureReason: String?
+  let onRetry: () -> Void
+  let onLoadMore: (MediaInfo.ID?) -> Void
+  let header: Header
+  let contextMenu: ((MediaInfo) -> ContextMenu)?
+  let onShareTapped: ((SubscribeShare) -> Void)?
+  let loadMoreThreshold: Int
+  let loadsImages: Bool
+  @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
+  @EnvironmentObject private var mediaActionHandler: MediaActionHandler
+
+  /// 预加载防抖器：引用类型，内部状态变化不会触发 View 刷新
+  @State private var preloadDebouncer = GridPreloadDebouncer()
+
+  init(
+    imageLifecycle: PageImageLifecycle,
+    listIdentity: GridListIdentity,
+    items: [MediaInfo],
+    isLoading: Bool,
+    isLoadingMore: Bool,
+    hasError: Bool = false,
+    failureReason: String? = nil,
+    onRetry: @escaping () -> Void = {},
+    onLoadMore: @escaping (MediaInfo.ID?) -> Void,
+    loadMoreThreshold: Int = 24,
+    loadsImages: Bool = true,
+    @ViewBuilder header: () -> Header,
+    @ViewBuilder contextMenu: @escaping (MediaInfo) -> ContextMenu,
+    onShareTapped: ((SubscribeShare) -> Void)? = nil
+  ) {
+    self.imageLifecycle = imageLifecycle
+    self.listIdentity = listIdentity
+    self.items = items
+    self.isLoading = isLoading
+    self.isLoadingMore = isLoadingMore
+    self.hasError = hasError
+    self.failureReason = failureReason
+    self.onRetry = onRetry
+    self.onLoadMore = onLoadMore
+    self.loadMoreThreshold = loadMoreThreshold
+    self.loadsImages = loadsImages
+    self.header = header()
+    self.contextMenu = contextMenu
+    self.onShareTapped = onShareTapped
+  }
+
+  // 无上下文菜单的初始化方法
+  init(
+    imageLifecycle: PageImageLifecycle,
+    listIdentity: GridListIdentity,
+    items: [MediaInfo],
+    isLoading: Bool,
+    isLoadingMore: Bool,
+    hasError: Bool = false,
+    failureReason: String? = nil,
+    onRetry: @escaping () -> Void = {},
+    onLoadMore: @escaping (MediaInfo.ID?) -> Void,
+    loadMoreThreshold: Int = 24,
+    loadsImages: Bool = true,
+    @ViewBuilder header: () -> Header,
+    onShareTapped: ((SubscribeShare) -> Void)? = nil
+  ) where ContextMenu == EmptyView {
+    self.imageLifecycle = imageLifecycle
+    self.listIdentity = listIdentity
+    self.items = items
+    self.isLoading = isLoading
+    self.isLoadingMore = isLoadingMore
+    self.hasError = hasError
+    self.failureReason = failureReason
+    self.onRetry = onRetry
+    self.onLoadMore = onLoadMore
+    self.loadMoreThreshold = loadMoreThreshold
+    self.loadsImages = loadsImages
+    self.header = header()
+    self.contextMenu = nil
+    self.onShareTapped = onShareTapped
+  }
+
+  var body: some View {
+    PosterGrid(
+      imageLifecycle: imageLifecycle,
+      listIdentity: listIdentity,
+      items: items,
+      isLoading: isLoading,
+      isLoadingMore: isLoadingMore,
+      hasError: hasError,
+      failureReason: failureReason,
+      onRetry: onRetry,
+      onLoadMore: onLoadMore,
+      loadMoreThreshold: loadMoreThreshold,
+      allowsRequests: loadsImages,
+      onFocusChange: { item, identity, isFocused in
+        preloadDebouncer.cancelTasks(olderThan: identity)
+        if !isFocused {
+          preloadDebouncer.cancel(itemID: item.id, listIdentity: identity)
+        }
+      },
+      onFocused: preloadDetail,
+      header: { header },
+      card: { item, index, onFocus in
+        if let contextMenu = contextMenu {
+          GridCardViewWithMenu(
+            listIdentity: listIdentity,
+            item: item,
+            itemIndex: index,
+            itemCount: items.count,
+            imageConfigurationIdentity: apiService.imageConfigurationIdentity,
+            loadsImages: loadsImages,
+            onTap: { handleItemTap(item) },
+            onFocus: onFocus,
+            menuBuilder: contextMenu
+          )
+          .equatable()
+        } else {
+          GridCardView(
+            listIdentity: listIdentity,
+            item: item,
+            itemIndex: index,
+            itemCount: items.count,
+            imageConfigurationIdentity: apiService.imageConfigurationIdentity,
+            loadsImages: loadsImages,
+            onTap: { handleItemTap(item) },
+            onFocus: onFocus
+          )
+          .equatable()
+        }
+      }
+    )
+    .onChange(of: listIdentity) { _, newIdentity in
+      preloadDebouncer.cancelTasks(olderThan: newIdentity)
+    }
+    .onDisappear {
+      preloadDebouncer.cancelAll()
+    }
+  }
+
+  /// 集中处理卡片点击逻辑
+  private func handleItemTap(_ item: MediaInfo) {
+    if let share = item.subscribeShare {
+      onShareTapped?(share)
+    } else {
+      preloadDebouncer.cancel(itemID: item.id, listIdentity: listIdentity)
+      let sourceToken = navigationCoordinator.sourceToken()
+      Task { @MainActor in
+        await mediaActionHandler.openMediaDetail(
+          item,
+          in: navigationCoordinator,
+          sourceToken: sourceToken,
+          loadingPosterURL: item.imageURLs(using: apiService).poster
+        )
+      }
+    }
+  }
+
+  /// 聚焦停留后预载这张卡的详情。
+  private func preloadDetail(_ item: MediaInfo, listIdentity eventIdentity: GridListIdentity) {
     apiService.mediaPreloader.focusDidMove(to: item.id, stackID: navigationCoordinator.id)
     preloadDebouncer.cancel(itemID: item.id, listIdentity: eventIdentity)
     if item.shouldPreloadDetail {
@@ -511,10 +582,6 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
         stackID: navigationCoordinator.id,
         apiService: apiService
       )
-    }
-
-    if index >= itemCount - loadMoreThreshold {
-      onLoadMore(item.id)
     }
   }
 }

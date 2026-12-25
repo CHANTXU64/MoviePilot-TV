@@ -10,10 +10,13 @@ final class PlaybackScope {
   private let snapshot: APIServiceSessionSnapshot
 
   let items: PlaybackItemCache
+  let removedDestinations = PassthroughSubject<Set<PlaybackServer.Destination>, Never>()
   fileprivate var catalog: PlaybackServerCatalog? {
     didSet {
       let current = Set(catalog?.servers.map(\.destination) ?? [])
       bindings = bindings.filter { current.contains($0.key) }
+      let removed = Set(oldValue?.servers.map(\.destination) ?? []).subtracting(current)
+      if !removed.isEmpty { removedDestinations.send(removed) }
     }
   }
 
@@ -357,6 +360,14 @@ final class PlaybackServerPool {
   /// 按下播放时同步定位已有的预热，不发起读取。服务器的正式选择仍由本轮目录决定。
   func currentServer(named name: String, destination: PlaybackServer.Destination? = nil) -> PlaybackServer? {
     try? scope.catalog?.serverForDirectItem(named: name, destination: destination)
+  }
+
+  /// 同一配置改指别的地址或账号时，不复用旧服务器的识别记录。
+  func recognitionNamespace(for server: MediaLibraryServer) -> String? {
+    guard let target = targets[server.name], target.server.destination == server.destination else { return nil }
+    let config = target.configuration.config
+    return LibraryRecognitionHistory.digest(
+      [server.name, target.server.type, config?.username ?? ""] + (config?.candidateBaseURLs.map(\.absoluteString) ?? []))
   }
 
   func isCurrent(_ destination: PlaybackServer.Destination) -> Bool {
@@ -825,14 +836,14 @@ final class PlaybackServerPool {
   func withNamedConnection<T>(
     to server: PlaybackServer, _ body: (any MediaServerConnection) async throws -> T
   ) async throws -> T {
-    if scope.apiService?.canRequestSuperUserEndpoints == true {
-      _ = try target(for: server)
-    } else {
+    if scope.apiService?.canRequestSuperUserEndpoints != true {
       _ = try? await checkingConnections[server.name]?.value()
-      try checkDestination(server.destination)
     }
+    // 卡片持有的是目标归属。等待直连或重读配置后，每次都从当前目录取得连接。
+    try checkDestination(server.destination)
     return try await withCatalog(startingAt: scope.catalog) { catalog in
-      try await self.withConnection(to: catalog.serverForDirectItem(named: server.name), body)
+      let current = try catalog.serverForDirectItem(named: server.name, destination: server.destination)
+      return try await self.withConnection(to: current, body)
     }
   }
 
@@ -1041,6 +1052,13 @@ nonisolated struct PlaybackServerCatalog: Equatable, Sendable {
     servers.filter {
       $0.isEnabled && !$0.type.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }.map(\.name)
+  }
+
+  /// 媒体库页能浏览的服务器，和首页读取集合一致。
+  var browsableServers: [MediaLibraryServer] {
+    readableServerNames.compactMap { name in
+      server(named: name).map { MediaLibraryServer(name: name, destination: $0.destination) }
+    }
   }
 
   /// 只在一次读取中途换目录时使用，不写回连接池当前目录。

@@ -139,6 +139,10 @@ final class HomeContinueWatchingRowTests: XCTestCase {
       avatar: nil
     )
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: backendVersion)
+    service.makePlaybackCoordinatorForTesting = {
+      PlaybackCoordinator(apiService: $0, mediaServerSession: HomeContinueWatchingURLProtocol.session)
+    }
+    service.accountData.setData(nil, for: .libraryRecognitionHistory)
     latestSelectionKey = service.profileKey.map { "home.latestMedia.selectedServer.v2_\($0)" }
     persistedSelectionKey = service.profileKey.map { "home.continueWatching.selectedServer.v1_\($0)" }
     if let latestSelectionKey { UserDefaults.standard.removeObject(forKey: latestSelectionKey) }
@@ -1329,6 +1333,8 @@ final class HomeContinueWatchingRowTests: XCTestCase {
       #"{"tmdb_id":209867,"source":"themoviedb","media_id":"209867","title":"某剧","type":"电视剧","backdrop_path":"https://image.tmdb.org/t/p/original/cw-backdrop.jpg"}"#)
 
     viewModel.loadContinueWatchingPosterFallback(for: item, server: "emby")
+    XCTAssertEqual(requestCount(path: "/api/v1/media/search"), 0, "缺图不得单独触发标题识别")
+    await viewModel.focusCard(item, server: "emby", origin: nil, resume: true)
     try await waitUntil {
       viewModel.continueWatchingPosterFallbackURL(for: item, server: "emby") != nil
     }
@@ -1363,6 +1369,8 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertNil(item.imageURLs(using: service).image)
 
     viewModel.loadContinueWatchingPosterFallback(for: item, server: "emby")
+    XCTAssertEqual(requestCount(path: "/api/v1/media/search"), 0, "缺图不得单独触发标题识别")
+    await viewModel.focusCard(item, server: "emby", origin: nil, resume: true)
     try await waitUntil { requestCount(path: "/api/v1/media/recognize") > 0 }
     try await Task.sleep(for: .milliseconds(50))
 
@@ -1391,6 +1399,8 @@ final class HomeContinueWatchingRowTests: XCTestCase {
       #"{"tmdb_id":123,"source":"themoviedb","media_id":"123","title":"Emby Latest","type":"电影","poster_path":"https://image.tmdb.org/t/p/original/latest-poster.jpg"}"#)
 
     viewModel.loadPosterFallback(for: item, server: "emby")
+    XCTAssertEqual(requestCount(path: "/api/v1/media/search"), 0, "缺图不得单独触发标题识别")
+    await viewModel.focusCard(item, server: "emby", origin: nil, resume: false)
     try await waitUntil { viewModel.posterFallbackURL(for: item, server: "emby") != nil }
 
     let url = try XCTUnwrap(viewModel.posterFallbackURL(for: item, server: "emby"))
@@ -1427,6 +1437,8 @@ final class HomeContinueWatchingRowTests: XCTestCase {
       #"{"tmdb_id":123,"source":"themoviedb","media_id":"123","title":"Emby Latest","type":"电影","poster_path":"https://image.tmdb.org/t/p/original/latest-poster.jpg"}"#)
 
     viewModel.loadPosterFallback(for: item, server: "emby")
+    XCTAssertEqual(requestCount(path: "/api/v1/media/search"), 0, "缺图不得单独触发标题识别")
+    await viewModel.focusCard(item, server: "emby", origin: nil, resume: false)
     try await waitUntil { viewModel.posterFallbackURL(for: item, server: "emby") != nil }
     let searchesBeforeReject = requestCount(path: "/api/v1/media/search")
 
@@ -1446,6 +1458,8 @@ final class HomeContinueWatchingRowTests: XCTestCase {
 
     try await waitUntil { viewModel.posterFallbackURL(for: item, server: "emby") == nil }
     // 排除这部后重新识别，没有别的结果：不能把那张错图补回来。
+    XCTAssertEqual(requestCount(path: "/api/v1/media/search"), searchesBeforeReject)
+    await viewModel.focusCard(item, server: "emby", origin: nil)
     try await waitUntil { requestCount(path: "/api/v1/media/search") > searchesBeforeReject }
     try await Task.sleep(for: .milliseconds(100))
     XCTAssertNil(viewModel.posterFallbackURL(for: item, server: "emby"))
@@ -1465,6 +1479,8 @@ final class HomeContinueWatchingRowTests: XCTestCase {
       #"{"tmdb_id":209867,"source":"themoviedb","media_id":"209867","title":"某剧","type":"电视剧","backdrop_path":"https://image.tmdb.org/t/p/original/cw-backdrop.jpg"}"#)
 
     viewModel.loadContinueWatchingPosterFallback(for: item, server: "emby")
+    XCTAssertEqual(requestCount(path: "/api/v1/media/search"), 0, "缺图不得单独触发标题识别")
+    await viewModel.focusCard(item, server: "emby", origin: nil, resume: true)
     try await waitUntil {
       viewModel.continueWatchingPosterFallbackSource(for: item, server: "emby") != nil
     }
@@ -1501,6 +1517,8 @@ final class HomeContinueWatchingRowTests: XCTestCase {
       #"{"tmdb_id":123,"source":"themoviedb","media_id":"123","title":"Emby Latest","type":"电影","poster_path":"https://image.tmdb.org/t/p/original/latest-poster.jpg"}"#)
 
     viewModel.loadPosterFallback(for: item, server: "emby")
+    XCTAssertEqual(requestCount(path: "/api/v1/media/search"), 0, "缺图不得单独触发标题识别")
+    await viewModel.focusCard(item, server: "emby", origin: nil, resume: false)
     try await waitUntil { viewModel.posterFallbackURL(for: item, server: "emby") != nil }
 
     // 切为非超管权限后刷新：两行都应清空各自的补图缓存。
@@ -1544,6 +1562,8 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     defer { cancellable.cancel() }
 
     viewModel.loadContinueWatchingPosterFallback(for: item, server: "emby")
+    XCTAssertEqual(requestCount(path: "/api/v1/media/search"), 0, "缺图不得单独触发标题识别")
+    await viewModel.focusCard(item, server: "emby", origin: nil, resume: true)
     try await waitUntil {
       viewModel.continueWatchingPosterFallbackURL(for: item, server: "emby") != nil
     }
@@ -1761,9 +1781,14 @@ private final class HomeContinueWatchingURLProtocolStub: @unchecked Sendable {
 
 private final class HomeContinueWatchingURLProtocol: URLProtocol {
   static let stub = HomeContinueWatchingURLProtocolStub()
+  static let session: URLSession = {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [HomeContinueWatchingURLProtocol.self]
+    return URLSession(configuration: configuration)
+  }()
 
   override class func canInit(with request: URLRequest) -> Bool {
-    request.url?.host == "home-continue-watching-tests.local"
+    request.url?.host == "home-continue-watching-tests.local" || request.url?.host == "emby.local"
   }
 
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -1771,6 +1796,11 @@ private final class HomeContinueWatchingURLProtocol: URLProtocol {
   override func startLoading() {
     guard let url = request.url else {
       client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+      return
+    }
+    // 直连媒体服务器不可用，继续观看仍能按标题识别。避免向局域网发出真实请求。
+    if url.host == "emby.local" {
+      client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
       return
     }
     let server = queryItem(named: "server", in: url)

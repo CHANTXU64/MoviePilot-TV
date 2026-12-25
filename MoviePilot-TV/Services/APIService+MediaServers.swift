@@ -124,6 +124,58 @@ extension APIService {
     return try await decodeOrUnwrap([MediaServerPlayItem].self, from: data)
   }
 
+  func canBrowseLibrary(on server: MediaLibraryServer) -> Bool {
+    isValid && playbackAvailability.canBrowseLibraries
+      && sessionScope.playbackCoordinator.isCurrentDestination(server.destination)
+  }
+
+  /// MP 只用配置名寻址。重登重发和接收结果时，配置名仍须指向原来的服务器和用户。
+  private func libraryData(
+    on server: MediaLibraryServer, path: String, params: [String: String?]
+  ) async throws -> Data {
+    let data = try await bearerRequest {
+      guard self.canBrowseLibrary(on: server) else { throw CancellationError() }
+      return try self.buildEndpoint(path: path, params: params)
+    }
+    guard canBrowseLibrary(on: server) else { throw CancellationError() }
+    return data
+  }
+
+  /// 一台媒体服务器上的库，只取 MoviePilot 里设为同步的，不含音乐库和不能单独浏览的库。
+  /// - 对应前端: MoviePilot-Frontend/src/views/dashboard/MediaServerLibrary.vue（`mediaserver/library`）
+  /// - 应用场景: 媒体库页「我的媒体库」、下面每个库的行，以及设置里的「媒体库与顺序」
+  /// - 备注: 后端每次都逐个库统计数量，比较慢，所以在会话里记住一会儿，不跟着首页轮询。
+  func fetchMediaServerLibraries(server: MediaLibraryServer, forceRefresh: Bool = false) async throws -> [MediaServerLibrary] {
+    guard canBrowseLibrary(on: server) else { throw CancellationError() }
+    return try await sessionCachedValue(
+      sessionScope.mediaServerLibrariesCache, key: server, forceRefresh: forceRefresh
+    ) { [weak self] in
+      guard let self else { throw CancellationError() }
+      let data = try await self.libraryData(
+        on: server, path: "/mediaserver/library", params: ["server": server.name, "hidden": "true"])
+      let entries = try await self.decodeOrUnwrap([LossyDecodable<MediaServerLibrary>].self, from: data)
+      return try LossyDecodable.validValues(entries).filter { $0.kind != nil && $0.canBrowse }
+    }
+  }
+
+  /// 按排序、筛选和搜索词分页读取一个库（或库里的一个合集）的内容。
+  /// - 对应前端: MoviePilot-App 的媒体库浏览页（`mediaserver/browse`），Web 没有这个页面
+  /// - 应用场景: 媒体库页每个库的行、库和合集的浏览页
+  /// - 备注: v3.2.10 起才有，入口由 `InAppPlaybackAvailability.canBrowseLibraries` 控制。
+  func browseMediaServer(_ query: MediaServerBrowseQuery) async throws -> MediaServerBrowsePage {
+    let data = try await libraryData(on: query.server, path: "/mediaserver/browse", params: query.params)
+    return try await decodeOrUnwrap(MediaServerBrowsePage.self, from: data)
+  }
+
+  /// 一个库能筛选的风格和年份。
+  /// - 对应前端: 同 `browseMediaServer`（`mediaserver/filters`）
+  /// - 备注: v3.2.10 起才有；后端读不到媒体服务器时也回空列表。
+  func fetchMediaServerFilters(server: MediaLibraryServer, libraryID: String) async throws -> MediaServerFilterOptions {
+    let data = try await libraryData(
+      on: server, path: "/mediaserver/filters", params: ["server": server.name, "library_id": libraryID])
+    return try await decodeOrUnwrap(MediaServerFilterOptions.self, from: data)
+  }
+
   /// 查询媒体是否已入库，返回媒体服务器中的条目（MoviePilot 媒体库同步表），未入库为 nil。
   /// - 对应前端: MoviePilot-Frontend/src/components/cards/MediaCard.vue (handleCheckExists)、
   ///   MoviePilot-Frontend/src/views/discover/MediaDetailView.vue（`existsItemId`，用于“播放”按钮）

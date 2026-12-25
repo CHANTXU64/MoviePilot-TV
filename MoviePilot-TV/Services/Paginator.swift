@@ -408,6 +408,12 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     }
   }
 
+  /// 就地换掉已加载的条目，不改变顺序、页游标和加载状态。
+  func reviseItems(_ revise: (ItemType) -> ItemType) {
+    guard !isRetired else { return }
+    items = items.map(revise)
+  }
+
   /// 将下一次加载的页游标向后推进指定页数。
   /// 适用于外部已通过其它方式消费了最新若干页的场景（如增量轮询）。
   /// 仅调整游标，不触发实际请求。

@@ -143,6 +143,11 @@ class SystemViewModel: ObservableObject {
     set { apiService.accountData.setBool(newValue, for: .focusEmphasis) }
   }
 
+  var autoRecognizeLibraryItems: Bool {
+    get { apiService.accountData.bool(for: .autoRecognizeLibraryItems) }
+    set { apiService.accountData.setBool(newValue, for: .autoRecognizeLibraryItems) }
+  }
+
   /// 打开豆瓣/Bangumi/AniList 条目时是否先识别 TMDB 并打开 TMDB 详情页；识别不到或超过等待时间再打开原来源详情页。
   /// 只在后端共享映射与按需识别/上报 API 可用（v3.2.9 起且版本可解析）时显示和生效。默认开启。
   var defaultOpenTMDBDetail: Bool {
@@ -430,7 +435,7 @@ class SystemViewModel: ObservableObject {
     apiService.accountData.changes(for: [
       .defaultSearchSites, .defaultSubtitleSearchSites, .defaultMediaSearchSource,
       .hardFilterRuleID, .softFilterRuleID, .trackSettings, .focusEmphasis, .defaultOpenTMDBDetail,
-      .doubanComments, .doubanRecommendations, .autoSearchNewSubscriptions,
+      .doubanComments, .doubanRecommendations, .autoSearchNewSubscriptions, .autoRecognizeLibraryItems,
     ])
     .sink { [weak self] ids in
       guard let self else { return }

@@ -654,6 +654,47 @@ enum TVAPIContractCatalog {
         ],
         coverage: [.urlProtocol, .unitDecoding]))
     }
+    if version.supportsReading(InAppPlaybackAvailability.libraryBrowseMinimumVersion) {
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/library",
+        query: [
+          TVAPIParam.query("server", alwaysSent: true), TVAPIParam.query("hidden", alwaysSent: true, type: .boolean),
+        ],
+        requiredResponse: [TVAPIFields.field("id", .flexibleString)],
+        dependedResponse: [
+          TVAPIFields.field("name", .string), TVAPIFields.field("type", .string),
+          TVAPIFields.field("item_count", .integer), TVAPIFields.field("server_type", .string),
+          TVAPIFields.field("server_id", .string), TVAPIFields.field("item_id", .flexibleString),
+          TVAPIFields.field("link", .string), TVAPIFields.field("image", .string),
+          TVAPIFields.field("image_list", .array, itemType: .string),
+          TVAPIFields.field("use_cookies", .boolean),
+        ],
+        coverage: [.urlProtocol, .unitDecoding]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/browse",
+        query: [
+          TVAPIParam.query("server", alwaysSent: true), TVAPIParam.query("library_id", alwaysSent: true),
+          TVAPIParam.query("parent_id"), TVAPIParam.query("item_type"), TVAPIParam.query("genre"),
+          TVAPIParam.query("year", type: .integer), TVAPIParam.query("played_filter"),
+          TVAPIParam.query("sort_by", alwaysSent: true), TVAPIParam.query("sort_order", alwaysSent: true),
+          TVAPIParam.query("keyword"),
+          TVAPIParam.query("start_index", alwaysSent: true, type: .integer),
+          TVAPIParam.query("limit", alwaysSent: true, type: .integer),
+        ],
+        dependedResponse: [
+          TVAPIFields.field("items", .array, itemType: .object), TVAPIFields.field("total_count", .integer),
+          TVAPIFields.field("has_more", .boolean),
+        ],
+        coverage: [.urlProtocol, .unitDecoding],
+        notes: ">= v3.2.10；next_start_index 从 v3.3.6 起才有，缺失时按 start_index + limit 推进"))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/filters",
+        query: [TVAPIParam.query("server", alwaysSent: true), TVAPIParam.query("library_id", alwaysSent: true)],
+        dependedResponse: [
+          TVAPIFields.field("genres", .array, itemType: .string), TVAPIFields.field("years", .array, itemType: .integer),
+        ],
+        coverage: [.urlProtocol, .unitDecoding]))
+    }
     if version.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
       let target = [TVAPIParam.query("itemid", alwaysSent: true), TVAPIParam.query("server", alwaysSent: true)]
       let required = [TVAPIFields.field("title", .string, required: true)]

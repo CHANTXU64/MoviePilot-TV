@@ -64,6 +64,8 @@ nonisolated enum AppSymbol {
   static let filterActive = "line.3.horizontal.decrease.circle.fill"
   static let sortAscending = "chevron.up"
   static let sortDescending = "chevron.down"
+  /// 排序、筛选和搜索恢复成默认：和订阅的「重置」同一个图标。
+  static let resetFilters = resetSubscription
 
   // MARK: 信息
 
