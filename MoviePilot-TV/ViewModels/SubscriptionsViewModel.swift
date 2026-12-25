@@ -195,6 +195,11 @@ class SubscriptionsViewModel: ObservableObject {
   /// 状态面板打开期间跟着刷新；订阅完成或被取消后返回空。
   func card(id: String) -> SubscriptionCardItem? { allCards.first { $0.id == id } }
 
+  /// 播出过却没下载到的集。只看更新日期，和现在是暂停还是搜索中无关。
+  func missingEpisodes(of subscribe: Subscribe) -> SubscriptionMissingEpisodes? {
+    SubscriptionMissingEpisodes(of: subscribe, airings: airings, now: now())
+  }
+
   /// 用手上的订阅、下载和更新日期重算每张卡。
   private func rebuildCards() {
     let date = now()

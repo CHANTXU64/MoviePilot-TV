@@ -169,6 +169,18 @@ nonisolated struct SubscriptionMissingEpisodes: Equatable, Sendable {
   let isExact: Bool
 }
 
+nonisolated extension SubscriptionMissingEpisodes {
+  /// 电影、没有缺集和读不到更新日期时为空。
+  init?(of subscribe: Subscribe, airings: SubscriptionAirings, now: Date) {
+    guard subscribe.type == "电视剧", case .loaded(let all) = airings, let own = subscribe.id.flatMap({ all[$0] }),
+      let missing = SubscriptionSchedule(
+        airings: own, progress: SubscriptionEpisodeProgress(subscribe), today: SubscriptionCalendarClock.key(for: now)
+      ).missing
+    else { return nil }
+    self = missing
+  }
+}
+
 /// 一条订阅现在怎么样，卡片左下角、摘要和状态面板共用。
 nonisolated enum SubscriptionStatus: Equatable, Sendable {
   /// 播出过的集没下到（`missing`），或最近一次搜索没有下载到东西。
@@ -213,11 +225,6 @@ nonisolated enum SubscriptionStatus: Equatable, Sendable {
     case .upcoming, .waiting, .checking, .completed: .waiting
     case .paused, .pending: .paused
     }
-  }
-
-  /// 播出过却没下载到的集。
-  var missingEpisodes: SubscriptionMissingEpisodes? {
-    if case .noResource(let missing) = self { missing } else { nil }
   }
 
   /// 需要用户留意，用橙色。
@@ -282,7 +289,11 @@ nonisolated enum SubscriptionStatus: Equatable, Sendable {
       guard let own = subscribe.id.flatMap({ all[$0] }) else { return .checking }
       let schedule = SubscriptionSchedule(
         airings: own, progress: isMovie ? nil : progress, today: SubscriptionCalendarClock.key(for: now))
-      if schedule.hasOverdue, !hasVersion, !isUntouched { return .noResource(missing: schedule.missing) }
+      if schedule.hasOverdue, !hasVersion, !isUntouched {
+        // 站点都连不上时不能说成没有资源。
+        if case .failed(let reason)? = search { return .searchFailed(reason: reason) }
+        return .noResource(missing: schedule.missing)
+      }
       if downloads == nil, case .finished(let submitted?)? = search, submitted > 0 { return .submitted }
       if let next = schedule.next { return .upcoming(day: next.day, episodes: next.episodes) }
       mayLackAired = !schedule.hasAllAired
@@ -290,7 +301,7 @@ nonisolated enum SubscriptionStatus: Equatable, Sendable {
 
     switch search {
     case .failed(let reason): return .searchFailed(reason: reason)
-    case .finished(let submitted?) where submitted > 0: return downloads == nil ? .submitted : .waiting(hasVersion: false)
+    case .finished(let submitted?) where submitted > 0: return downloads == nil ? .submitted : .waiting(hasVersion: hasVersion)
     // 读不到更新日期时，「没搜到」也可能只是还没播，不报成问题。
     case .finished(0?) where mayLackAired && !hasVersion: return .noResource(missing: nil)
     default: return .waiting(hasVersion: hasVersion)

@@ -175,7 +175,7 @@ nonisolated struct SubscriptionEpisodeGrid: Equatable, Sendable {
   private static let limit = 60
 
   /// `obtained` 是后端按文件核对出的集；订阅记录对不上号又没有它时返回空，不画猜的格子。
-  /// `missing` 是左栏说的缺集：查不到播出日期的集按它判断播没播，两边才一致。
+  /// `missing` 按订阅的更新日期算出：查不到播出日期的集按它判断播没播，和左栏说的缺集一致。
   init?(
     _ subscribe: Subscribe, airDates: [Int: String], obtained: Set<Int>?, missing: SubscriptionMissingEpisodes? = nil,
     today: String

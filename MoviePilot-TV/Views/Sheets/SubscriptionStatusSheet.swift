@@ -25,6 +25,7 @@ struct SubscriptionStatusSheet: View {
   @FocusState private var focusedAction: Action?
 
   static let sidebarWidth: CGFloat = 380
+  static let detailLineLimit = 5
 
   private let subscriber: String?
 
@@ -125,8 +126,10 @@ struct SubscriptionStatusSheet: View {
           }
           .font(.body.bold())
           // 操作失败时先说失败：两段都写会把下面的按钮挤出面板。
+          // 几个站点都失败时原因会很长，也不能挤掉按钮。
           Text(failure ?? explanation.detail)
             .font(.caption)
+            .lineLimit(Self.detailLineLimit)
             .foregroundStyle(failure == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
         }
         .fixedSize(horizontal: false, vertical: true)
@@ -266,7 +269,8 @@ struct SubscriptionStatusSheet: View {
     if !shown.isMovie {
       let progress = SubscriptionEpisodeProgress(subscribe)
       let grid = SubscriptionEpisodeGrid(
-        subscribe, airDates: model.airDates, obtained: model.obtainedEpisodes, missing: shown.status.missingEpisodes,
+        subscribe, airDates: model.airDates, obtained: model.obtainedEpisodes,
+        missing: card.history == nil ? viewModel.missingEpisodes(of: subscribe) : nil,
         today: SubscriptionCalendarClock.key(for: Date()))
       if let completed = progress.completed, let total = progress.total {
         VStack(alignment: .leading, spacing: 20) {
@@ -337,7 +341,7 @@ struct SubscriptionStatusSheet: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 24)
             // 读完一页页脚还在屏幕上就接着读。
-            .task(id: model.loadedCount) { await model.loadMore(subscribe) }
+            .task(id: model.cursor) { await model.loadMore(subscribe) }
         }
       }
     }

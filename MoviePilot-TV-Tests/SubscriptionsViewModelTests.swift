@@ -200,16 +200,42 @@ final class SubscriptionsViewModelTests: XCTestCase {
     await panel.load(subscribe)
     XCTAssertEqual(panel.activityState, .loaded)
     XCTAssertEqual(panel.latestSearch?.unsuitableCount, 12)
-    XCTAssertEqual(panel.loadedCount, 3)
+    XCTAssertEqual(rowCount(panel), 3)
     XCTAssertTrue(panel.hasMore)
 
     await panel.loadMore(subscribe)
-    XCTAssertEqual(panel.loadedCount, 5, "两页重合的只算一次")
+    XCTAssertEqual(rowCount(panel), 5, "两页重合的只算一次")
     XCTAssertFalse(panel.hasMore)
 
     // 面板开着时重读第一页，已经翻出来的更早活动留着。
     await panel.load(subscribe)
-    XCTAssertEqual(panel.loadedCount, 5)
+    XCTAssertEqual(rowCount(panel), 5)
+    XCTAssertFalse(panel.hasMore)
+  }
+
+  private func rowCount(_ panel: SubscriptionStatusSheetViewModel) -> Int { panel.days.map(\.rows.count).reduce(0, +) }
+
+  /// 页脚换任务时旧的还没退出，新的要照常往下读；整页都读过时也要接着往下，不然一直转圈。
+  func testPanelKeepsPagingAfterItsTaskIsReplaced() async throws {
+    stub.handler = { path, query in
+      guard path == "/subscribe/1/activity" else { return nil }
+      return switch query["before"] {
+      case nil: Self.activity(1...3, next: "older")
+      case "older": Self.activity(1...3, next: "oldest")
+      default: Self.activity(4...5, next: nil)
+      }
+    }
+    let panel = makePanel(makeService())
+    let subscribe = try subscribe()
+    await panel.load(subscribe)
+    let replaced = Task { await panel.loadMore(subscribe) }
+    await Task.yield()
+    replaced.cancel()
+    await panel.loadMore(subscribe)
+    await replaced.value
+    XCTAssertEqual(panel.cursor, "oldest")
+    await panel.loadMore(subscribe)
+    XCTAssertEqual(rowCount(panel), 5)
     XCTAssertFalse(panel.hasMore)
   }
 
@@ -465,6 +491,23 @@ final class SubscriptionsViewModelTests: XCTestCase {
     XCTAssertTrue(history.cards.isEmpty)
   }
 
+  /// 在别处已经删掉的记录，MoviePilot 会回 404：重新读一遍，卡片才会消失。
+  func testDeletingARecordRemovedElsewhereRefreshesTheList() async throws {
+    serveMovieHistory([2, 1])
+    let history = makeHistory(makeService())
+    history.select(.movie)
+    await history.load()
+    let record = try XCTUnwrap(history.cards.first?.history)
+    serveMovieHistory([1])
+    stub.missingPath = "/subscribe/history/2"
+    do {
+      _ = try await history.delete(record)
+      XCTFail("没有这条记录应报错")
+    } catch {}
+    try await waitUntil { !history.isLoading }
+    XCTAssertEqual(ids(history), [1])
+  }
+
   /// 和 Web 一样把整条记录原样交回去，TV 不认识的设置也在。
   func testResubscribeSendsTheWholeRecord() async throws {
     serveMovieHistory([7])
@@ -512,6 +555,13 @@ private final class SubscriptionPageStub: @unchecked Sendable {
   private var recorded: [Request] = []
   private var fixed: [String: String] = [:]
   private var custom: Handler?
+  private var missing: String?
+
+  /// 这个路径返回 404。
+  var missingPath: String? {
+    get { lock.withLock { missing } }
+    set { lock.withLock { missing = newValue } }
+  }
 
   /// 按路径（`/api/v1` 之后）和参数给回包；没有设置的路径返回 502。
   var handler: Handler? {
@@ -524,7 +574,7 @@ private final class SubscriptionPageStub: @unchecked Sendable {
     requests(path).map(\.query)
   }
   func requests(_ path: String) -> [Request] { lock.withLock { recorded.filter { $0.path == path } } }
-  func reset() { lock.withLock { (recorded, fixed, custom) = ([], [:], nil) } }
+  func reset() { lock.withLock { (recorded, fixed, custom, missing) = ([], [:], nil, nil) } }
 
   func respond(to request: Request) -> String? {
     let handler = lock.withLock {
@@ -551,7 +601,7 @@ private final class SubscriptionPageURLProtocol: URLProtocol {
     let body = Self.stub.respond(to: .init(
       method: request.httpMethod ?? "GET", path: path, query: query, body: Self.bodyData(request)))
     let response = HTTPURLResponse(
-      url: url, statusCode: body == nil ? 502 : 200, httpVersion: nil,
+      url: url, statusCode: path == Self.stub.missingPath ? 404 : body == nil ? 502 : 200, httpVersion: nil,
       headerFields: ["Content-Type": "application/json"])!
     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
     client?.urlProtocol(self, didLoad: Data((body ?? #"{"message":"读取失败"}"#).utf8))

@@ -20,20 +20,17 @@ final class SubscriptionStatusSheetViewModel: ObservableObject {
   @Published private(set) var days: [SubscriptionActivityDay] = []
   /// 最近一次搜索，左栏的结论要用。自动检查多的时候它不在第一页里，单独读。
   @Published private(set) var latestSearch: SubscriptionActivityEvent?
-  /// 还有更早的活动没读。
-  @Published private(set) var hasMore = false
+  /// 更早的活动从哪里接着读，页脚跟着它往下翻；空表示已经到底。
+  @Published private(set) var cursor: String?
+  var hasMore: Bool { cursor != nil }
   @Published private(set) var airDates: [Int: String] = [:]
   @Published private(set) var obtainedEpisodes: Set<Int>?
-  /// 已读到的活动条数，页脚据此接着读下一页。
-  var loadedCount: Int { events.count }
 
   private let apiService: APIService
   private let subscriber: String?
   private let isHistory: Bool
   private let now: () -> Date
   private var events: [SubscriptionActivityEvent] = []
-  private var cursor: String?
-  private var isLoadingMore = false
 
   private static let pageSize = 100
 
@@ -91,13 +88,12 @@ final class SubscriptionStatusSheetViewModel: ObservableObject {
   private func publishDays() {
     let newDays = SubscriptionActivityDay.days(from: events, subscribedBy: subscriber, now: now())
     if days != newDays { days = newDays }
-    if hasMore != (cursor != nil) { hasMore = cursor != nil }
   }
 
+  /// 由页脚的 `.task(id: cursor)` 调用，同时最多一个没取消的。不能另加「正在读」的开关：
+  /// 换任务时旧的还没退出，新的会被挡掉，页脚就一直转圈。
   func loadMore(_ subscribe: Subscribe) async {
-    guard let id = subscribe.id, let before = cursor, !isLoadingMore else { return }
-    isLoadingMore = true
-    defer { isLoadingMore = false }
+    guard let id = subscribe.id, let before = cursor else { return }
     let session = apiService.sessionSnapshot()
     do {
       let page = try await apiService.fetchSubscriptionActivity(
@@ -113,7 +109,6 @@ final class SubscriptionStatusSheetViewModel: ObservableObject {
       Logger.warning("读取更早的订阅活动失败: \(error)")
       // 收起页脚；重新打开面板会再读。
       cursor = nil
-      publishDays()
     }
   }
 

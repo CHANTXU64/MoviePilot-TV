@@ -156,6 +156,32 @@ final class SubscriptionStatusTests: XCTestCase {
     XCTAssertEqual(
       try search(["state": "completed", "submitted_count": 0], airings: loaded([])), .noResource(missing: nil))
     XCTAssertEqual(try search(["state": "completed", "submitted_count": 2], downloads: nil), .submitted)
+    // 播过的没下到，又是因为搜索出错：要说出错的原因。播过的都有了就不用提。
+    let aired = loaded([("2026-12-17", [6]), ("2026-12-31", [7])])
+    let failed: [String: Any] = ["state": "failed", "error": "站点登录失效"]
+    XCTAssertEqual(try search(failed, airings: aired), .searchFailed(reason: "站点登录失效"))
+    XCTAssertEqual(
+      status(try show(["note": Array(1...6), "lack_episode": 6, "execution_status": failed]), airings: aired),
+      .upcoming(day: "12月31日", episodes: [7]))
+    // 洗版的电影下好了一个版本，搜索记录还是「添加过下载」。
+    let washing = try movie([
+      "best_version": 1, "current_priority": 90, "execution_status": ["state": "completed", "submitted_count": 1],
+    ])
+    XCTAssertEqual(status(washing, airings: loaded([("2026-12-01", [])], id: 2)), .waiting(hasVersion: true))
+  }
+
+  /// 缺哪些集只看更新日期：暂停和搜索中也一样，不然面板里的缺集会跟着状态消失。
+  func testMissingEpisodesDoNotDependOnStatus() throws {
+    let airings = loaded([("2026-12-17", [6]), ("2026-12-31", [7])])
+    let expected = SubscriptionMissingEpisodes(numbers: [5, 6], isExact: true)
+    for fields in [[:], ["state": "S"], ["execution_status": ["state": "running"]]] as [[String: Any]] {
+      let subscribe = try show(["note": [1, 2, 3, 4], "lack_episode": 8].merging(fields) { $1 })
+      XCTAssertEqual(SubscriptionMissingEpisodes(of: subscribe, airings: airings, now: now), expected)
+    }
+    XCTAssertNil(SubscriptionMissingEpisodes(of: try show(), airings: .failed, now: now))
+    XCTAssertNil(SubscriptionMissingEpisodes(
+      of: try show(["note": Array(1...6), "lack_episode": 6]), airings: airings, now: now))
+    XCTAssertNil(SubscriptionMissingEpisodes(of: try movie(), airings: loaded([("2026-12-17", [])], id: 2), now: now))
   }
 
   func testStatusPriority() throws {
@@ -461,9 +487,12 @@ final class SubscriptionStatusTests: XCTestCase {
     let title = height(Text("很长很长很长很长很长很长很长很长很长的片名").font(.headline).lineLimit(2))
     let caption = height(Text("第 1 季").font(.caption))
     let headline = height(Text("没有合适资源").font(.body.bold()))
-    let detail = height(
-      Text("第 1–3、5、7 集等 12 集已经播出，还没有下载到。最近一次搜索找到 12 个资源，都不符合订阅条件。MoviePilot 会继续自动检查。")
-        .font(.caption))
+    let explanation = Text(
+      "第 1–3、5、7 集等 12 集已经播出，还没有下载到。最近一次搜索找到 12 个资源，都不符合订阅条件。MoviePilot 会继续自动检查。"
+    ).font(.caption)
+    let detail = height(Text(String(repeating: "站点请求超时；", count: 50)).font(.caption)
+      .lineLimit(SubscriptionStatusSheet.detailLineLimit))
+    XCTAssertLessThanOrEqual(height(explanation), detail, "平时的说明不能被截断")
     let text = title + 16 + caption * 2 + 8 + 32 + headline + 12 + detail
     let available = ReadingSheetLayout.sheetHeight - ReadingSheetLayout.verticalPadding * 2
     XCTAssertLessThanOrEqual(text + 24 + button * 4 + 20 * 3, available)

@@ -177,8 +177,9 @@ final class SubscriptionHistoryViewModel: ObservableObject {
       if result.success { remove(record, from: list) }
       return result
     } catch {
-      // 不知道删没删掉，重新读一遍。
-      if APIError.WriteFailure(error) == .unknown, !(error is CancellationError),
+      // 不知道删没删掉，或者在别处已经删了，重新读一遍。
+      let isGone = (error as? APIError)?.isNotFound == true
+      if isGone || APIError.WriteFailure(error) == .unknown, !(error is CancellationError),
         apiService.isSessionUnchanged(from: session) { list.paginator.startRefresh() }
       throw error
     }
