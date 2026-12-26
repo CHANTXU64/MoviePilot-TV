@@ -178,12 +178,13 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   }
 
   /// 这一份剧已经删了（HTTP 404）时当作没有集；其他错误照常抛出。
-  func episodes(seriesID: String) async throws -> [ServerMediaItem] {
+  func episodes(seriesID: String) async throws -> ServerEpisodeRead {
     do {
-      return try await perform(.readEpisodes) { try await client.episodes(seriesID: seriesID, userID: userID) }
+      let items = try await perform(.readEpisodes) { try await client.episodes(seriesID: seriesID, userID: userID) }
         .map { $0.serverItem(defaultKind: .episode, usesUserData: usesUserData, image: imageURL) }
+      return ServerEpisodeRead(items: items)
     } catch let error as MediaServerError where error.reason == .notFound {
-      return []
+      return ServerEpisodeRead(items: [])
     }
   }
 

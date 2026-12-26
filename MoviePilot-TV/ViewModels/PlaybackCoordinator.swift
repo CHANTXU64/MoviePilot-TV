@@ -701,6 +701,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       phase = .idle
       return
     }
+    if case .seriesFile(_, _, let tmdbID, _, _) = target, case PlaybackError.notFound = error {
+      episodeIndexRefreshes.send(tmdbID)
+      fail(PlaybackError.episodeUnavailable(Self.seriesFileChangedMessage))
+      return
+    }
     fail(error)
     if error is PlaybackServerPool.CatalogChange {
       switch target {
@@ -974,7 +979,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     return await withLocatedLibraryItem(target) { server, connection, found, read -> EpisodeResolver.SeriesProgress? in
       guard found.kind == .series else { return nil }
       let episodes = try await read.includingParts(
-        connection.episodes(seriesID: found.id), on: connection, workTMDBID: found.externalIDs["tmdb"].flatMap(Int.init),
+        connection.episodes(seriesID: found.id).completeItems(), on: connection, workTMDBID: found.externalIDs["tmdb"].flatMap(Int.init),
         checkingContinuation: true)
       return EpisodeResolver.seriesProgress(server: server, episodes: episodes, connection: connection)
     }
@@ -1323,7 +1328,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           }
           guard let item = found else { return nil }
           return try await PlaybackPreparation.prepare(
-            item, on: connection, media: media, read: read, target: target,
+            item.admitted(as: judged?.judgement), on: connection, media: media, read: read, target: target,
             server: server, prewarm: request)
         }
         if let prepared { return prepared }

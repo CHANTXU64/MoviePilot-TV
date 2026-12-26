@@ -47,7 +47,7 @@ struct MoviePilotServerConnection: MediaServerConnection {
     matching expected: LibraryItemExpectation, includingMediaSources: Bool
   ) async throws -> [ServerMediaItem] { [] }
 
-  func episodes(seriesID: String) async throws -> [ServerMediaItem] {
+  func episodes(seriesID: String) async throws -> ServerEpisodeRead {
     try await client.episodes(seriesID: seriesID)
   }
 
@@ -88,9 +88,9 @@ struct MoviePilotServerConnection: MediaServerConnection {
     for item: ServerMediaItem, excluding: Set<String>, refreshing: Bool = false
   ) async throws -> PlaybackVersions {
     guard let detail = try await client.detail(item.id, forceRefresh: refreshing),
-      let fresh = detail.item(partSourceID: item.partMediaSourceID, partSeconds: item.runtimeSeconds), fresh.hasFile,
-      item.kind == .other || item.kind == fresh.kind else { throw PlaybackError.notFound }
-    if item.isEpisodeSummary, !ServerEpisodeIndex.matchesSummary(item, fresh) { throw PlaybackError.notFound }
+      let rawItem = detail.item(partSourceID: item.partMediaSourceID, partSeconds: item.runtimeSeconds), rawItem.hasFile,
+      item.kind == .other || item.kind == rawItem.kind else { throw PlaybackError.notFound }
+    let fresh = try await client.verifiedDetail(rawItem, for: item, refreshing: refreshing)
     let raw = detail.media_sources ?? []
     let candidates = detail.candidates
     let sources = detail.sources(for: fresh, candidates: candidates)
@@ -129,7 +129,7 @@ struct MoviePilotServerConnection: MediaServerConnection {
           return try await loadStream(version)
         } catch let stale as StaleSource {
           guard !refreshing else { throw PlaybackError.server(stale.message) }
-          let refreshed = try await versions(for: item, excluding: excluding, refreshing: true)
+          let refreshed = try await versions(for: fresh, excluding: excluding, refreshing: true)
           let replacement = try refreshed.select(version.preference)
           // 旧片源仍在时，顺序变化不能消除清单里的身份冲突。手选、重开仍须命中原文件。
           switch version.preference {

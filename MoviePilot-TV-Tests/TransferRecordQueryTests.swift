@@ -55,6 +55,68 @@ final class TransferRecordQueryTests: XCTestCase {
     XCTAssertEqual(updated.records, [record(1, episode: 2)])
   }
 
+  func testSharedPageBudgetRotatesAndTruncationCannotStopAnIncrementalRead() async throws {
+    let terms = ["A*", "B*", "A", "B"]
+    var reads: [String] = []
+    let result = try await TransferRecordQuery.readBatch(
+      queries: terms + ["A"], tmdbID: 100, targets: [], previous: [:], pageSize: 1, budget: .init(10)
+    ) { query, page in
+      reads.append(query)
+      return ([self.record(page)], 4)
+    }
+    XCTAssertEqual(reads, terms + terms + ["A*", "B*"])
+    let partial = try XCTUnwrap(result.queries["A*"])
+    XCTAssertFalse(partial.complete)
+    let pages = Pages([[record(1)], [record(2)], [record(3)], [record(4)]], total: 4)
+    let complete = try await read(pages, after: partial, pageSize: 1)
+    XCTAssertEqual(pages.reads, [1, 2, 3, 4])
+    XCTAssertTrue(complete.complete)
+    let changed = Pages([[record(1)], [record(4)]], total: 2)
+    let limited = try await read(changed, after: complete, pageSize: 1, pageLimit: 1)
+    XCTAssertEqual(changed.reads, [1])
+    XCTAssertFalse(limited.complete)
+  }
+
+  func testOneRecordCannotCoverTwoCopiesWithTheSameSuffix() async throws {
+    let a = "/a/show/S01/E01.mkv"
+    let b = "/b/show/S01/E01.mkv"
+    let targets: Set<TransferRecordQuery.Target> = [
+      .init(server: "first", itemID: "e1", path: a), .init(server: "second", itemID: "e1", path: b),
+    ]
+    var reads = [String]()
+    let batch = try await TransferRecordQuery.readBatch(
+      queries: ["A*", "B*", "A", "B"], tmdbID: 100, targets: targets, previous: [:], pageSize: 100, budget: .init(10)
+    ) { query, _ in
+      reads.append(query)
+      let first = query == "A*"
+      return ([EpisodeTransferRecord(
+        id: first ? 1 : 2, mediaID: "100", seasons: "S01", episodes: "E01",
+        episodeGroup: first ? "g1" : "g2", path: first ? a : b)], 1)
+    }
+    XCTAssertEqual(reads, ["A*", "B*"])
+    XCTAssertEqual(batch.records.map(\.episodeGroup), ["g1", "g2"])
+    let file = ServerMediaItem(id: "e1", kind: .episode, seasonNumber: 1, episodeNumber: 1, path: b)
+    let index = ServerEpisodeIndex(
+      serverName: "second", hasSeries: true, episodes: [file],
+      lists: [EpisodeListKey(episodeGroup: "g1", season: 1): [TmdbEpisode(id: 104, episodeNumber: 1)]],
+      history: .init(records: Array(batch.records.prefix(1)), paths: [a, b]))
+    XCTAssertTrue(index.confirmedEpisodes(tmdbEpisodeID: 104).isEmpty)
+    XCTAssertNotNil(index.incompleteReason)
+  }
+
+  func testSeveralServersShareTheRemainingBudget() async throws {
+    let budget = TransferRecordQuery.Budget(3)
+    let pages = Pages([[record(1)], [record(2)]], total: 2)
+    for call in 1...2 {
+      let batch = try await TransferRecordQuery.readBatch(
+        queries: ["A"], tmdbID: 100, targets: [], previous: [:], pageSize: 1, budget: budget,
+        fetch: { pages.fetch($0, $1) })
+      XCTAssertEqual(batch.exhausted, call == 2)
+      XCTAssertEqual(batch.queries["A"]?.complete, call == 1)
+    }
+    XCTAssertEqual(pages.reads, [1, 2, 1])
+  }
+
   func testRecordsWithoutIDsAreAlwaysReadFromTheStart() async throws {
     let pages = Pages([[record(nil), record(nil, episode: 2)], [record(nil, episode: 3)]], total: 3)
     let initial = try await read(pages, after: nil)

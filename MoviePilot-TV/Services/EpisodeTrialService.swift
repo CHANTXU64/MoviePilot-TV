@@ -1072,7 +1072,7 @@ final class EpisodeTrialService: ObservableObject {
   private static func ready(_ library: EpisodeAvailability?) -> EpisodeTrialProgress? {
     switch library {
     case .playable(let server): .ready(server: server)
-    case .uncertain(let server, let match): .ready(server: server, uncertain: match)
+    case .uncertain(let server, let match) where match.hasNoContraryEvidence: .ready(server: server, uncertain: match)
     default: nil
     }
   }

@@ -154,7 +154,10 @@ final class PlaybackScope {
     return entries
   }
 
+  let now: () -> Date
+
   init(apiService: APIService, now: @escaping () -> Date = Date.init) {
+    self.now = now
     items = PlaybackItemCache(now: now)
     owningService = apiService
     snapshot = apiService.sessionSnapshot()

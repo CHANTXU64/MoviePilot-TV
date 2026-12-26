@@ -44,11 +44,11 @@ final class SeriesContinuationTests: XCTestCase {
 
   private func file(
     _ id: String, season: Int? = 1, episode: Int?, end: Int? = nil, tmdb: Int? = nil, path: String? = nil,
-    premiere: String? = nil
+    premiere: String? = nil, seriesID: String? = nil
   ) -> ServerMediaItem {
     ServerMediaItem(
       id: id, kind: .episode, seasonNumber: season, episodeNumber: episode, episodeNumberEnd: end,
-      externalIDs: tmdb.map { ["tmdb": String($0)] } ?? [:], path: path, premiereDate: premiere)
+      externalIDs: tmdb.map { ["tmdb": String($0)] } ?? [:], path: path, premiereDate: premiere, seriesID: seriesID)
   }
 
   private func index(
@@ -415,12 +415,16 @@ final class SeriesContinuationTests: XCTestCase {
   func testContradictedFileFindsItsEpisodeByTheNumberingTheIndexUses() {
     // 按剧集组 g1 整理：服务器上标着第 1 季第 2 集的文件，在 g1 里是默认顺序的第 1 季第 5 集（105）。
     // 它的外部编号指向别的剧：能从别的副本播的是第 5 集，不是默认顺序的第 2 集。
-    let doubtful = file("f", episode: 2)
+    let doubtful = file("f", episode: 2, path: "/media/tv/某剧/E02.mkv", seriesID: "series")
+    let anchor = file("a", episode: 1, path: "/media/tv/某剧/其他.mkv", seriesID: "series")
     let e2 = file("e2", episode: 2, tmdb: 102)
     let e5 = file("e5", episode: 5, tmdb: 105)
     let record = EpisodeTransferRecord(
       mediaID: "100", seasons: "S01", episodes: "E01", episodeGroup: "g1", path: "/media/tv/某剧/其他.mkv", date: nil)
-    let lookup = index([doubtful, e2, e5], records: [record], evidence: pointingElsewhere("f"))
+    let unrelated = index([doubtful, e2, e5], records: [record], evidence: pointingElsewhere("f"))
+    XCTAssertEqual(
+      choose([], resuming: doubtful, lookups: [unrelated]), .play(episode(1, 2), season: seasonList(1), resumeFile: nil))
+    let lookup = index([anchor, doubtful, e2, e5], records: [record], evidence: pointingElsewhere("f"))
     XCTAssertEqual(
       choose([], resuming: doubtful, lookups: [lookup]), .play(episode(1, 5), season: seasonList(1), resumeFile: nil))
   }

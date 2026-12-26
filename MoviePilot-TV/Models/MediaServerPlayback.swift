@@ -374,6 +374,16 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   var partMediaSourceID: String?
   /// 季集摘要可能省略外部编号和分段数，起播详情可以补齐。
   var isEpisodeSummary = false
+  var episodeSeasonID: String?
+  var episodeListingReadAt: Date?
+  var hasEpisodeListing: Bool { episodeListingReadAt != nil }
+
+  /// 起播时核对的目标随播放副本进入选版和换源，不写入共享详情。
+  struct EpisodeTarget: Equatable, Sendable {
+    let id: Int
+    let airDateReference: String??
+  }
+  var episodeTarget: EpisodeTarget?
   /// 分段数量是服务器声明的事实，列表不可用时仍保留，不能据首段推断整部已看完。
   var partList: PlaybackPartList = .unresolved
   /// 选中独立首段时保留该文件的记录，不改写主条目的 UserData。
@@ -416,7 +426,7 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   /// 首播日期，服务器给的原样（如 `2025-01-05T00:00:00.0000000Z`）；单集对应按季号集号对上时用来核对。
   private(set) var premiereDate: String?
   /// 单集所属剧在这台服务器上的条目 ID；按剧的外部编号去 MoviePilot 取信息时用。
-  let seriesID: String?
+  private(set) var seriesID: String?
   /// 以下是服务器自己的展示信息。播放界面以 MoviePilot 的为准，MoviePilot 没有这个条目（如手动下载、认不出的资源）
   /// 或缺某一项时才用这里的（见 `PlaybackMetadata`）。
   let overview: String?
@@ -458,6 +468,40 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
     self.officialRating = trimmedNonEmpty([officialRating])
     self.posterURL = posterURL
     self.thumbnailURL = thumbnailURL
+  }
+
+  func admitted(as judgement: EpisodeFileJudgement?) -> Self {
+    guard let judgement else { return self }
+    var result = usingListing(judgement.file)
+    if let id = judgement.tmdbEpisodeID, result.hasEpisodeListing || judgement.file == nil {
+      result.episodeTarget = EpisodeTarget(id: id, airDateReference: judgement.airDateReference)
+    }
+    return result
+  }
+
+  /// 在选版、换源时沿用初次起播的单集判断，防止同条目重刮削后换到另一集。
+  func admitsDetail(_ detail: Self) -> Bool {
+    if isEpisodeSummary || hasEpisodeListing {
+      guard ServerEpisodeIndex.matchesSummary(self, detail) else { return false }
+    }
+    guard let episodeTarget else { return true }
+    var recorded = self
+    recorded.isEpisodeSummary = hasEpisodeListing
+    return ServerEpisodeIndex.admit(detail, as: EpisodeFileJudgement(
+      file: hasEpisodeListing ? recorded : nil, tmdbEpisodeID: episodeTarget.id,
+      airDateReference: episodeTarget.airDateReference)) == .same
+  }
+
+  /// 只在当前播放副本上传递已核实的季列表归属，详情缓存保持原样。
+  func usingListing(_ listed: ServerMediaItem?) -> Self {
+    guard let listed else { return self }
+    var result = self
+    result.episodeTarget = listed.episodeTarget
+    guard listed.hasEpisodeListing, ServerEpisodeIndex.matchesSummary(listed, self) else { return result }
+    result.seriesID = listed.seriesID
+    result.episodeSeasonID = listed.episodeSeasonID ?? episodeSeasonID
+    result.episodeListingReadAt = listed.episodeListingReadAt
+    return result
   }
 
   /// 只补齐同一集的判断依据，保留本轮读取和本机待写合并后的观看记录。

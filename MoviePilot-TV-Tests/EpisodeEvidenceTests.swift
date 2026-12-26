@@ -307,7 +307,7 @@ final class EpisodeEvidenceTests: XCTestCase {
         serverName: "emby", hasSeries: true,
         episodes: [file("e1", episode: 1, ids: ["tvdb": "9001"], path: "/tv/a.mkv")], incompleteReason: nil,
         sources: EpisodeMatchingSources(
-          seasonList: { _ in self.chineseSeason }, seasons: { _ in [1] }, transferRecords: { _ in [] },
+          seasonList: { _ in self.chineseSeason }, seasons: { _ in [1] }, transferRecords: { _ in .init() },
           evidence: { episodes, local in
             asked.append(episodes.map(\.id))
             XCTAssertTrue(local.confirmed.isEmpty, "给提供方的是只用本地数据建的表")
@@ -327,7 +327,7 @@ final class EpisodeEvidenceTests: XCTestCase {
       serverName: "emby", hasSeries: true, episodes: [file("n", episode: 1, ids: ["tmdb": "101"])],
       incompleteReason: nil,
       sources: EpisodeMatchingSources(
-        seasonList: { _ in [] }, seasons: { _ in [] }, transferRecords: { _ in [] },
+        seasonList: { _ in [] }, seasons: { _ in [] }, transferRecords: { _ in .init() },
         evidence: { episodes, _ in
           asked.append(episodes.map(\.id))
           return EpisodeEvidence()

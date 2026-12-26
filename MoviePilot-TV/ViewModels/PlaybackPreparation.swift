@@ -185,7 +185,7 @@ enum PlaybackPreparation {
     case .series:
       // 接着服务器上的观看记录播（见 `PlaybackEpisodeProgress.upNext`）；没看过或已看完时从第一集。
       let episodes = try await read.includingParts(
-        connection.episodes(seriesID: requested.id), on: connection, workTMDBID: workTMDBID,
+        connection.episodes(seriesID: requested.id).completeItems(), on: connection, workTMDBID: workTMDBID,
         checkingContinuation: true)
       guard let first = PlaybackEpisodeProgress.upNext(in: episodes)?.episode ?? PlaybackEpisodeOrder.firstEpisode(in: episodes)
       else { throw PlaybackError.noEpisodes }

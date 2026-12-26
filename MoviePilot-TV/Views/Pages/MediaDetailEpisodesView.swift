@@ -318,6 +318,7 @@ private struct EpisodeBrowser: View {
   }
 
   private struct AvailabilityRequest: Equatable {
+    let transferNames: [String]
     let groupID: String?
     let season: Int
     let episodeCount: Int
@@ -1192,6 +1193,7 @@ private struct EpisodeBrowser: View {
       !episodes.isEmpty
     else { return nil }
     return AvailabilityRequest(
+      transferNames: EpisodePlaybackContext.transferNames(for: media),
       groupID: groupID, season: seasonNumber, episodeCount: episodes.count,
       episodeRetry: group.episodeRetries[seasonNumber, default: 0],
       retry: group.availabilityRetries[seasonNumber, default: 0], update: group.availabilityUpdates, source: playback,

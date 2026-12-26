@@ -11,6 +11,7 @@ nonisolated struct TransferRecordQuery: Equatable, Sendable {
   let seenIDs: Set<Int>?
   /// MoviePilot 按这种查法数的总条数，增量读完用它核对中间有没有删掉或改掉的记录。读不到时为 nil，下次只能从头读。
   let total: Int?
+  private(set) var complete = true
 
   init(records: [EpisodeTransferRecord], seenIDs: Set<Int>?, total: Int?) {
     self.records = records
@@ -27,37 +28,142 @@ nonisolated struct TransferRecordQuery: Equatable, Sendable {
       seenIDs: ids.count == rows.count ? Set(ids) : nil, total: total)
   }
 
-  /// 按一种查法读最多 `pageLimit` 页。有上次的结果时增量读：从第 1 页往后读到出现读过的记录为止，新读到的放在前面，
-  /// 同编号的换成新读到的（重新整理过的记录可能排到前面）。读完核对总条数等于上次的总数加新出现的条数；
-  /// 对不上（中间删过、改过或整理失败的记录不再算进来）时从头重读，不留可能已经删掉的旧记录。
+  /// 缺页、截断或总数不符时，不能拿已读的编号当下一轮的停止条件。
+  private struct Cursor {
+    var previous: TransferRecordQuery?
+    var rows: [EpisodeTransferRecord] = []
+    var page = 1
+    var total: Int?
+    var completed = false
+
+    mutating func consume(_ batch: Page, pageSize: Int, tmdbID: Int) -> TransferRecordQuery {
+      if page == 1 { total = batch.total }
+      rows += batch.records
+      let fresh = TransferRecordQuery(rows: rows, tmdbID: tmdbID, total: total)
+      if let old = previous, old.complete, let seen = old.seenIDs, let oldTotal = old.total,
+        batch.records.contains(where: { $0.id.map(seen.contains) == true }) {
+        if let total, let ids = fresh.seenIDs, total >= oldTotal,
+          total - oldTotal == ids.subtracting(seen).count {
+          completed = true
+          let kept = old.records.filter { $0.id.map(ids.contains) == false }
+          return TransferRecordQuery(records: fresh.records + kept, seenIDs: seen.union(ids), total: total)
+        }
+        // 中间发生了删除、替换或总数丢失，重读第一页也计入本轮预算。
+        self = Cursor(previous: nil)
+        return fresh.partial
+      }
+      let last = batch.records.count < pageSize || total.map { rows.count >= $0 } == true
+      page += 1
+      completed = last
+      if last, total == nil || total == (fresh.seenIDs?.count ?? rows.count) { return fresh }
+      return fresh.partial
+    }
+  }
+
+  private var partial: Self {
+    var copy = self
+    copy.complete = false
+    return copy
+  }
+
+  struct Target: Hashable, Sendable {
+    let server: String
+    let itemID: String
+    let path: String
+    var needsRecord = true
+  }
+
+  /// 同一轮的多个服务器、关键词和对账重读共用。
+  actor Budget {
+    private var remaining: Int
+
+    init(_ limit: Int) { remaining = limit }
+
+    func take() -> Bool {
+      guard remaining > 0 else { return false }
+      remaining -= 1
+      return true
+    }
+  }
+
+  struct Batch: Sendable {
+    var queries: [String: TransferRecordQuery] = [:]
+    var order: [String] = []
+    var exhausted = false
+    var failed = false
+    var complete: Bool { !failed && !exhausted && queries.values.allSatisfy(\.complete) }
+
+    var records: [EpisodeTransferRecord] {
+      var seen = Set<Int>()
+      return order.flatMap { queries[$0]?.records ?? [] }.filter { row in
+        row.id.map { seen.insert($0).inserted } ?? true
+      }
+    }
+  }
+
+  /// 每个查询各自从第一页增量对账。目录未覆盖时轮流读下一页，所有词共用同一预算。
+  static func readBatch(
+    queries: [String], tmdbID: Int, targets: Set<Target>, previous: [String: Self],
+    pageSize: Int, budget: Budget, fetch: (String, Int) async throws -> Page
+  ) async throws -> Batch {
+    var batch = Batch()
+    var queue: [String] = []
+    for query in queries where !queue.contains(query) { queue.append(query) }
+    var cursors = Dictionary(uniqueKeysWithValues: queue.map { ($0, Cursor(previous: previous[$0])) })
+    let paths = targets.compactMap { EpisodeFilePath(path: $0.path) }
+    let wanted = targets.filter(\.needsRecord).compactMap { EpisodeFilePath(path: $0.path) }
+    while !queue.isEmpty {
+      try Task.checkCancellation()
+      let query = queue.removeFirst()
+      guard var cursor = cursors[query] else { continue }
+      guard await budget.take() else {
+        batch.exhausted = true
+        break
+      }
+      let page: Page
+      do {
+        page = try await fetch(query, cursor.page)
+      } catch {
+        try Task.checkCancellation()
+        guard !batch.queries.isEmpty else { throw error }
+        switch error {
+        case is CancellationError, URLError.cancelled, APIError.authenticationChallenge, APIError.confirmedForbidden,
+          APIError.credentialsRejected, APIError.unauthorized, APIError.credentialsUnavailable,
+          APIError.httpStatus(401, _, _), APIError.httpStatus(403, _, _), is AuthenticationRecoveryFailure:
+          throw error
+        default:
+          batch.failed = true
+        }
+        break
+      }
+      try Task.checkCancellation()
+      if batch.queries[query] == nil { batch.order.append(query) }
+      let result = cursor.consume(page, pageSize: pageSize, tmdbID: tmdbID)
+      batch.queries[query] = result
+      cursors[query] = cursor
+      if !cursor.completed {
+        if cursor.page == 1 { queue.insert(query, at: 0) } else { queue.append(query) }
+      }
+      if !wanted.isEmpty, batch.complete {
+        let matches = EpisodeFilePath.matches(batch.records, paths: paths)
+        // 仅凭尾部命中时，原名下仍可能有另一挂载目录的精确记录。
+        let hasUntriedPrefix = queue.contains { $0.hasSuffix("*") && batch.queries[$0] == nil }
+        if wanted.allSatisfy({ path in
+          guard let match = matches[path.stemPath], match.placement != nil else { return false }
+          return match.rank == .max || !hasUntriedPrefix
+        }) { break }
+      }
+    }
+    return batch
+  }
+
   static func read(
     query: String, tmdbID: Int, previous: Self?, pageSize: Int, pageLimit: Int,
     fetch: (String, Int) async throws -> Page
   ) async throws -> Self {
-    let seen = previous?.total == nil ? nil : previous?.seenIDs
-    var rows: [EpisodeTransferRecord] = []
-    var total: Int?
-    var reachedSeen = false
-    for page in 1...pageLimit {
-      let batch = try await fetch(query, page)
-      if page == 1 { total = batch.total }
-      rows += batch.records
-      if let seen, batch.records.contains(where: { $0.id.map(seen.contains) == true }) {
-        reachedSeen = true
-        break
-      }
-      // 按整页数量判断结尾：筛掉别的剧后变少不算读完。
-      if batch.records.count < pageSize { break }
-      if let total = batch.total, page * pageSize >= total { break }
-    }
-    let fresh = Self(rows: rows, tmdbID: tmdbID, total: total)
-    // 没遇到读过的：已经从头读到了结尾或页数上限，和从头读一样。
-    guard reachedSeen, let previous, let seen, let previousTotal = previous.total else { return fresh }
-    let fetchedIDs = Set(rows.compactMap(\.id))
-    guard let total, let freshSeen = fresh.seenIDs, previousTotal + fetchedIDs.subtracting(seen).count == total else {
-      return try await read(query: query, tmdbID: tmdbID, previous: nil, pageSize: pageSize, pageLimit: pageLimit, fetch: fetch)
-    }
-    let kept = previous.records.filter { record in record.id.map { !fetchedIDs.contains($0) } ?? false }
-    return Self(records: fresh.records + kept, seenIDs: seen.union(freshSeen), total: total)
+    let batch = try await readBatch(
+      queries: [query], tmdbID: tmdbID, targets: [], previous: previous.map { [query: $0] } ?? [:],
+      pageSize: pageSize, budget: Budget(pageLimit), fetch: fetch)
+    return batch.queries[query] ?? Self(records: [], seenIDs: nil, total: nil).partial
   }
 }

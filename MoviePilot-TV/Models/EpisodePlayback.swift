@@ -164,6 +164,20 @@ nonisolated struct EpisodePlaybackContext: Equatable, Sendable {
   let libraryItem: MediaServerItemRef?
   var origin: LibraryItemOrigin { libraryItem?.origin ?? .unconfirmed }
   let seriesName: String?
+  let transferNames: [String]
+
+  static func transferNames(for media: MediaInfo) -> [String] {
+    var names: [String] = []
+    for name in [media.title, media.original_name, media.original_title] {
+      if let value = trimmedNonEmpty([name]), !names.contains(value) { names.append(value) }
+      if names.count == 2 { break }
+    }
+    return names
+  }
+
+  var transferKey: String {
+    String(tmdbID) + transferNames.map { "|\($0.utf8.count):\($0)" }.joined()
+  }
   /// MoviePilot 详情里剧的海报（原样的路径或地址），播放界面的信息面板用。
   let seriesPosterPath: String?
 
@@ -178,6 +192,7 @@ nonisolated struct EpisodePlaybackContext: Equatable, Sendable {
     expected = LibraryItemExpectation(media: media)
     self.libraryItem = libraryItem
     seriesName = trimmedNonEmpty([media.title])
+    transferNames = Self.transferNames(for: media)
     seriesPosterPath = trimmedNonEmpty([media.poster_path])
   }
 
@@ -424,10 +439,10 @@ nonisolated enum EpisodeAvailability: Equatable, Sendable {
     for index in indexes {
       if let item = index.confirmedEpisodes(tmdbEpisodeID: tmdbEpisodeID).first { return (index.serverName, item) }
     }
-    // 没有确定的：各台服务器上按季号集号对上、编号不冲突的文件里取最可信的（同档按服务器顺序），
+    // 没有确定的：各台服务器上按季号集号对上、没有矛盾依据的文件里取最可信的（同档按服务器顺序），
     // 和 `resolve` 选面板代表、起播时先试的一致。
     let candidates = indexes.enumerated().flatMap { server, index in
-      index.uncertainEpisodes(tmdbEpisodeID: tmdbEpisodeID).filter { !$0.match.identityConflict }.map { (server, $0) }
+      index.uncertainEpisodes(tmdbEpisodeID: tmdbEpisodeID).filter { $0.match.hasNoContraryEvidence }.map { (server, $0) }
     }
     return candidates.min { lhs, rhs in
       (lhs.1.match.credibilityRank, lhs.0) < (rhs.1.match.credibilityRank, rhs.0)
@@ -478,9 +493,8 @@ nonisolated enum EpisodeQueueStatus: Equatable, Sendable {
   ) -> EpisodeQueueStatus {
     if let status = onCurrentServer(episode, lookup: current) { return status }
     switch EpisodeAvailability.resolve(episode, lookups: [current] + others) {
-    case .uncertain(let server, let match) where match.identityConflict:
-      // 只找到编号指向别的剧的文件：不当作没有跳过，也不自动播它，停下来说明。
-      return .unknown(EpisodeAvailability.identityConflictMessage(server: server))
+    case .uncertain(let server, let match) where !match.hasNoContraryEvidence:
+      return .unknown(match.queueConflictMessage(server: server))
     case .playable(let server), .uncertain(let server, _): return .elsewhere(server: server)
     case .notOnServer: return .absent
     case .unmatched(let server): return .unmatched(server: server)
@@ -843,7 +857,7 @@ nonisolated enum SeriesContinuation {
         /// 它标着的那一集，按集索引认定的那套编号找（和起播、集卡片一样）：按剧集组整理的用组内编号对到的那一集，
         /// 否则在默认顺序的集列表里按季号集号找。
         func sameNumber(_ file: ServerMediaItem) -> Int? {
-          if index.numberingGroup != nil {
+          if index.numberingGroups[file.id] != nil {
             guard let id = index.numberedEpisodeIDs[file.id] else { return nil }
             if positions[id] == nil { needAny() }
             return positions[id]

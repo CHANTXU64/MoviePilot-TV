@@ -1,6 +1,22 @@
 import Combine
 import Foundation
 
+/// 按集点播可用已核实的条目。整剧进度、自动选择首集需要完整读取。
+nonisolated struct ServerEpisodeRead: Sendable {
+  struct Gap: Sendable {
+    let season: Int?
+    let reason: String
+  }
+
+  let items: [ServerMediaItem]
+  var gaps: [Gap] = []
+
+  func completeItems() throws -> [ServerMediaItem] {
+    if let gap = gaps.first { throw PlaybackError.episodeUnavailable(gap.reason) }
+    return items
+  }
+}
+
 /// 一台媒体服务器上的播放连接。目录选择访问方式，连接负责数据转换、准备策略和上报身份。
 /// 能管理媒体库的连接另实现 `MediaLibraryManaging`，播放本身不需要这个能力。
 protocol MediaServerConnection: Sendable {
@@ -37,8 +53,8 @@ protocol MediaServerConnection: Sendable {
   /// 服务器报错、连不上等照常抛出，不能当作搜不到：调用方据此区分“这台上没有”和“无法确认”。
   /// `includingMediaSources`：详情页进度分母修正要读每个版本的片长；起播、查找条目只需要编号和展示信息。
   func items(matching expected: LibraryItemExpectation, includingMediaSources: Bool) async throws -> [ServerMediaItem]
-  /// 剧集的全部集（服务器顺序，带外部编号），不含缺失的集。
-  func episodes(seriesID: String) async throws -> [ServerMediaItem]
+  /// 服务器顺序的单集及本次未读全的范围。
+  func episodes(seriesID: String) async throws -> ServerEpisodeRead
   /// 分卷观看记录只需预览选版（isPlayback 为 false），真正起播时重新获取本次播放会话。
   func playbackVersions(for item: ServerMediaItem, isPlayback: Bool) async throws -> PlaybackVersions
   /// 首帧前失败后按自动选版顺序准备下一个可播正片版本；没有剩余版本时返回 nil。
