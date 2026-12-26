@@ -83,7 +83,7 @@ nonisolated enum AppSymbol {
   static let site = "globe"
   /// 搜索来源、媒体数据源。
   static let mediaSource = "server.rack"
-  /// 播放中断时说明的版本、分段和所在服务器；版本也用作播放界面工具栏的「版本」按钮。
+  /// 播放中断时说明的版本、分段和所在服务器；版本和分段也用于播放界面的「版本」按钮和「…」菜单里的「分段」。
   static let playbackVersion = movie
   static let playbackPart = collection
   static let playbackServer = mediaSource
@@ -183,8 +183,6 @@ nonisolated enum AppSymbol {
   static let pictureInPicture = "pip.enter"
   static let exitPictureInPicture = "pip.exit"
   static let playbackSpeed = "speedometer"
-  /// 播放设置：和设置页同一个齿轮。
-  static let playbackSettings = tabSettings
   /// 更多播放操作；带圈的省略号已是 `loading`，这里用不带圈的。
   static let playerMenu = "ellipsis"
   static let closePlayer = "xmark"

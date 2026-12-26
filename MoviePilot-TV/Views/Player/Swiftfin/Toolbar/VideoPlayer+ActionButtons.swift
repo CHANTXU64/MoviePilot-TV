@@ -61,8 +61,8 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                 filteredButtons.removeAll { $0 == .audioOffset || $0 == .subtitleOffset }
             }
 
-            if !PlaybackSettings.isAvailable(for: mediaSession.playbackItem) {
-                filteredButtons.removeAll(equalTo: .playbackSettings)
+            if !Parts.isAvailable(for: mediaSession.playbackItem) {
+                filteredButtons.removeAll(equalTo: .parts)
             }
 
             if !Versions.isAvailable(for: mediaSession.playbackItem) {
@@ -87,7 +87,7 @@ extension VideoPlayer.PlaybackControls.Toolbar {
 
             if mediaSession.item.isLiveStream {
                 filteredButtons.removeAll { $0 == .playbackSpeed }
-                filteredButtons.removeAll { $0 == .playbackSettings }
+                filteredButtons.removeAll { $0 == .parts }
             }
 
             return filteredButtons
@@ -116,8 +116,8 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                 PictureInPicture()
             case .playbackSpeed:
                 PlaybackRateMenu()
-            case .playbackSettings:
-                PlaybackSettings()
+            case .parts:
+                Parts()
             case .playNextItem:
                 PlayNextItem()
             case .playPreviousItem:

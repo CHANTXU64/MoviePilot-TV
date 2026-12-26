@@ -105,12 +105,11 @@ enum VideoPlayerDefaults {
   static let playbackRates: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
   /// 控制条收起后再按 Menu 是否先确认再退出。
   static let confirmClose = false
-  static let appMaximumBitrate: PlaybackBitrate = .auto
   static let supplements: [VideoPlayerSupplementType] = VideoPlayerSupplementType.supportedCases
   /// 工具栏按钮：字幕、音轨和版本看片中途常换，和系统播放器的字幕、音频一样直接放工具栏，不进「…」菜单。
   static let barActionButtons: [VideoPlayerActionButton] = [.playPreviousItem, .playNextItem, .subtitles, .audio, .versions]
   static let menuActionButtons: [VideoPlayerActionButton] = [
-    .audioOffset, .subtitleOffset, .playbackSpeed, .pictureInPicture, .playbackSettings,
+    .audioOffset, .subtitleOffset, .playbackSpeed, .pictureInPicture, .parts,
   ].filter { VideoPlayerActionButton.supportedCases.contains($0) }
 }
 
@@ -402,8 +401,6 @@ final class MediaSession {
   }
 
   var videoSize: CGSize { playerAdapter.videoState.videoSize }
-
-  var playbackBitrate: PlaybackBitrate { VideoPlayerDefaults.appMaximumBitrate }
 
   // MARK: 生命周期
 
@@ -902,11 +899,6 @@ final class MediaSession {
       }
     }
   }
-
-  /// 转码码率与分辨率：MoviePilot-TV 只直连原文件，界面不会提供这两项（见 PlaybackSettingsActionButton.swift）。
-  func setBitrate(bitrate: PlaybackBitrate) {}
-
-  func setResolution(resolution: PlaybackResolution) {}
 
   /// 画中画：tvOS 播放不提供（Swiftfin tvOS 也去掉了画中画按钮）。
   func startPictureInPicture() {}

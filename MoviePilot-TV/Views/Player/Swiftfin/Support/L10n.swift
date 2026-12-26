@@ -21,7 +21,6 @@ nonisolated enum L10n {
     static let subtitleLoadFailed = "字幕加载失败。请在「字幕」菜单中重试或选择其他轨道。"
     static let audioDropped = "此片源的音频无法播放，可尝试其他版本或媒体服务器 App。"
     static let audioDroppedWithTracks = "当前音频无法播放，可在「音频」菜单切换音轨。"
-    static let auto = "自动"
     static let bitsPerSecond = "bps"
     static let cancel = "取消"
     static let captionStyleSettings = "打开系统字幕样式设置"
@@ -46,7 +45,6 @@ nonisolated enum L10n {
     static let kilobitsPerSecond = "kbps"
     static let landscape = "剧照"
     static let live = "现场直播"
-    static let maximum = "最大限度"
     static let megabitsPerSecond = "Mbps"
     static let menu = "菜单"
     static let nextChapter = "下一章节"
@@ -58,8 +56,7 @@ nonisolated enum L10n {
     static let pictureInPicture = "画中画"
     static let playNextItem = "下一集"
     static let playPreviousItem = "上一集"
-    static let playback = "播放"
-    static let playbackQuality = "播放质量"
+    static let part = "分段"
     static let playbackSpeed = "播放速度"
     static let portrait = "海报"
     static func posterAccessibilityStartTime(_ p1: Any) -> String {
@@ -69,7 +66,6 @@ nonisolated enum L10n {
     static let primarySubtitles = "首选字幕"
     static let queue = "选集"
     static let reset = "重置"
-    static let resolution = "分辨率"
     static let retry = "重试"
     static func seasonAndEpisode(_ p1: Any, _ p2: Any) -> String {
         String(format: "第 %1$@ 季第 %2$@ 集", String(describing: p1), String(describing: p2))

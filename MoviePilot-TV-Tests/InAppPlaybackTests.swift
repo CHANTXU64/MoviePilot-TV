@@ -5822,7 +5822,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
   }
 
   func testDiscTitlesTabStaysShownOnSingleSourceDiscAcrossReloads() async throws {
-    typealias PlaybackSettingsButton = VideoPlayer.PlaybackControls.Toolbar.ActionButtons.PlaybackSettings
+    typealias PartsButton = VideoPlayer.PlaybackControls.Toolbar.ActionButtons.Parts
     let coordinator = makeCoordinator(makeService())
     let session = try await startEpisodeSession(coordinator, playbackInfo: #"""
       {"MediaSources":[{"Id":"disc","Container":"iso","RunTimeTicks":72000000000}]}
@@ -5842,7 +5842,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(tab.titles.map(\.displayTitle), ["正片", "标题 2"])
     XCTAssertEqual(tab.selectedID, 0)
     XCTAssertFalse(
-      PlaybackSettingsButton.isAvailable(for: screen.playbackItem), "唯一版本 ISO 的「播放」菜单只剩标题时已移到页签，不留空菜单")
+      PartsButton.isAvailable(for: screen.playbackItem), "光盘标题在页签里选，没有分段的 ISO 不出现「分段」")
 
     // 唯一版本 ISO 上切标题或引擎内部重建（换音轨、回前台）清空 discTitles 时，「标题」页签不消失，仍标着目标标题。
     screen.selectDiscTitle(try XCTUnwrap(tab.titles.last).id)
@@ -23164,7 +23164,7 @@ extension PlaybackCoordinatorTests {
     let key = try XCTUnwrap(session.trackKey)
     XCTAssertEqual(session.startSeconds, 64)
     XCTAssertEqual(screen.playbackItem?.selectedPartID, "e-s2e3")
-    XCTAssertTrue(VideoPlayer.PlaybackControls.Toolbar.ActionButtons.PlaybackSettings.isAvailable(for: screen.playbackItem))
+    XCTAssertTrue(VideoPlayer.PlaybackControls.Toolbar.ActionButtons.Parts.isAvailable(for: screen.playbackItem))
     for (id, position, start) in [("cd2", 78.0, 82.0), ("e-s2e3", 95.0, 78.0), ("cd2", 80.0, 95.0)] {
       try await engine.waitUntilEngineTakesOver(player)
       engine.finishReading(chapters: [])
