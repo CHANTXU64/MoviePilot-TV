@@ -299,11 +299,10 @@ final class InAppPlaybackModelTests: XCTestCase {
     let secondarySubtitle = PlaybackAdjustmentSupplement.secondarySubtitleOffset
     let audio = PlaybackAdjustmentSupplement.audioOffset
 
-    XCTAssertGreaterThan(PlayerPanelLayout.subtitleOffsetExtraHeight, 0)
     XCTAssertTrue(subtitle.avoidsBottomSubtitles)
     // 第二字幕面板不可达（`supportsSecondarySubtitles` 恒 false），保持默认不避让。
     XCTAssertFalse(secondarySubtitle.avoidsBottomSubtitles)
-    XCTAssertFalse(audio.avoidsBottomSubtitles)
+    XCTAssertTrue(audio.avoidsBottomSubtitles)
 
     XCTAssertEqual(subtitle.displayTitle, L10n.subtitleDelay)
     XCTAssertEqual(secondarySubtitle.displayTitle, L10n.secondarySubtitleDelay)
@@ -312,22 +311,21 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(VideoPlayerActionButton.audioOffset.displayTitle, L10n.audioDelay)
 
     let viewport = CGSize(width: 1920, height: 1080)
-    let base = PlayerPanelLayout.subtitleOffsetExtraHeight
 
     XCTAssertEqual(
       PlayerPanelLayout.subtitleAvoidanceExtraHeight(in: viewport, videoSize: CGSize(width: 1920, height: 1080)),
-      base, accuracy: 0.01, "16:9 全幅沿用基准额外高度")
+      0, accuracy: 0.01, "16:9 全幅不额外抬高")
     XCTAssertEqual(
       PlayerPanelLayout.subtitleAvoidanceExtraHeight(in: viewport, videoSize: CGSize(width: 1440, height: 1080)),
-      base, accuracy: 0.01, "4:3 画面底边与屏幕齐平，不额外多抬")
+      0, accuracy: 0.01, "4:3 画面底边与屏幕齐平，不额外多抬")
     XCTAssertEqual(
       PlayerPanelLayout.subtitleAvoidanceExtraHeight(in: viewport, videoSize: .zero),
-      base, accuracy: 0.01, "还没读到视频尺寸时回退基准值")
+      0, accuracy: 0.01, "还没读到视频尺寸时按全幅显示")
 
     // 2.39:1（1920×803）在适应画面下有效画面落在 y=138.5..941.5，字幕底边上移 124.65pt。
     let scopeExtra = PlayerPanelLayout.subtitleAvoidanceExtraHeight(
       in: viewport, videoSize: CGSize(width: 1920, height: 803))
-    XCTAssertEqual(scopeExtra, base + 124.65, accuracy: 0.2, "2.39:1 宽银幕叠加字幕底边相对全屏的上移量")
+    XCTAssertEqual(scopeExtra, 124.65, accuracy: 0.2, "2.39:1 宽银幕只跟随字幕底边上移")
     XCTAssertLessThan(
       PlayerPanelLayout.expandedHeight(bottomInset: ViewLayout.platformDefault.edgePadding) + scopeExtra,
       viewport.height - ViewLayout.platformDefault.edgePadding,
@@ -336,7 +334,7 @@ final class InAppPlaybackModelTests: XCTestCase {
     // 1.85:1（1920×1038）只按实际黑边略微抬高。
     let flatExtra = PlayerPanelLayout.subtitleAvoidanceExtraHeight(
       in: viewport, videoSize: CGSize(width: 1920, height: 1038))
-    XCTAssertEqual(flatExtra, base + 18.9, accuracy: 0.2)
+    XCTAssertEqual(flatExtra, 18.9, accuracy: 0.2)
 
   }
 
@@ -18741,7 +18739,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(observed, true)
   }
 
-  /// 字幕延迟面板打开时按实际视频尺寸抬高；起播后刚读出宽银幕尺寸时容器自动跟着更新，切回其他面板时回落。
+  /// 两个延迟面板都随有效画面底边移动，宽银幕切回全幅后恢复常规高度。
   func testSubtitleDelayContainerUpdatesHeightWithVideoSize() async throws {
     PlaybackURLProtocol.stub.configure {
       $0.mediaServers = "[\(Self.embyServer(name: "emby", host: "lan.playback-tests.local"))]"
@@ -18785,7 +18783,6 @@ extension PlaybackCoordinatorTests {
     try await Task.sleep(for: .milliseconds(50))
 
     let baseExpanded = PlayerPanelLayout.expandedHeight(bottomInset: ViewLayout.platformDefault.edgePadding)
-    let baseSubtitleHeight = baseExpanded + PlayerPanelLayout.subtitleOffsetExtraHeight
     let scopeSubtitleHeight =
       baseExpanded
       + PlayerPanelLayout.subtitleAvoidanceExtraHeight(
@@ -18793,9 +18790,9 @@ extension PlaybackCoordinatorTests {
         videoSize: CGSize(width: 1920, height: 803))
 
     viewState.presentGuestSupplement(PlaybackAdjustmentSupplement.subtitleOffset)
-    XCTAssertEqual(container.supplementHeightForTesting, baseSubtitleHeight, accuracy: 0.5, "尺寸未就绪先按 16:9 基准抬高")
+    XCTAssertEqual(container.supplementHeightForTesting, baseExpanded, accuracy: 0.5, "尺寸未就绪先用常规高度")
 
-    XCTAssertEqual(scopeSubtitleHeight - baseExpanded, 239.15, accuracy: 0.2, "2.39:1 额外高度 = 基准 114.5 + 黑边上移 124.65")
+    XCTAssertEqual(scopeSubtitleHeight - baseExpanded, 124.65, accuracy: 0.2, "2.39:1 只补偿黑边")
 
     // ObservationToken 在下一轮主线程才送达变化，轮询到目标高度或超时。
     func waitForHeight(_ target: CGFloat) async throws {
@@ -18809,7 +18806,10 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(container.supplementHeightForTesting, scopeSubtitleHeight, accuracy: 0.5, "读出 2.39:1 宽银幕尺寸后自动抬高")
 
     viewState.presentGuestSupplement(PlaybackAdjustmentSupplement.audioOffset)
-    XCTAssertEqual(container.supplementHeightForTesting, baseExpanded, accuracy: 0.5, "切到音频延迟后回落到常规面板高度")
+    XCTAssertEqual(container.supplementHeightForTesting, scopeSubtitleHeight, accuracy: 0.5, "音频延迟也避开双行字幕")
+    box.size = CGSize(width: 1920, height: 1080)
+    try await waitForHeight(baseExpanded)
+    XCTAssertEqual(container.supplementHeightForTesting, baseExpanded, accuracy: 0.5, "全幅视频恢复常规高度")
   }
 
   /// 播放界面上的「标题」页签；不显示时为 nil。

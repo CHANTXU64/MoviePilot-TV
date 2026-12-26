@@ -212,6 +212,10 @@ class SystemViewModel: ObservableObject {
   @Published private(set) var trackSettings = TrackSettings()
   private var trackPartitionID: String?
 
+  var trackSettingUnavailableHint: String? {
+    apiService.accountData.hasPreferenceAccount ? nil : "账号信息恢复后才能修改"
+  }
+
   func setTrackSetting<Value>(_ path: WritableKeyPath<TrackSettings, Value>, to value: Value) {
     guard let trackPartitionID, trackPartitionID == apiService.accountData.preferencePartitionID else { return }
     let store = TrackMemoryStore(accountData: apiService.accountData)

@@ -270,7 +270,7 @@ extension VideoPlayer {
 
             if !isCompact {
                 // 大屏按标签和面板的实际尺寸定高（见 `PlayerPanelLayout`）。
-                // 字幕延迟面板按实际视频画面动态抬高，把有效画面底部的字幕让出来（见 `avoidsBottomSubtitles`）。
+                // 音频和字幕延迟面板都随有效画面底边的字幕上移。
                 let extra: CGFloat = if viewState.selectedSupplement?.avoidsBottomSubtitles == true {
                     PlayerPanelLayout.subtitleAvoidanceExtraHeight(
                         in: view.bounds.size,
@@ -893,7 +893,7 @@ extension VideoPlayer {
             }
         }
 
-        /// 打开字幕延迟面板期间，如果视频尺寸刚读出，同步更新避让高度。
+        /// 打开延迟面板期间，如果视频尺寸刚读出，同步更新避让高度。
         private func observeSubtitleAvoidanceLayout() {
             subtitleAvoidanceObservation = ObservationToken { [weak self] in
                 guard let self else { return CGSize.zero }
