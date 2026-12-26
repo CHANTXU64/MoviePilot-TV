@@ -905,7 +905,7 @@ final class PlaybackSession: Identifiable {
   /// 可以自动换上的版本：明确标为花絮的和短片长被判成花絮的都不算，菜单里仍可手选。
   /// 只有片源确定不在了或 FFmpeg 认不出数据才遗忘；其它失败保留记忆，下次仍先试它。
   private func forgetRememberedVersionIfNeeded(_ failure: PlaybackFailure) {
-    guard PlaybackFailureMessage.rememberedVersionAction(for: failure) == .forget,
+    guard !prepared.isTemporary, PlaybackFailureMessage.rememberedVersionAction(for: failure) == .forget,
       case .remembered(let id) = versionStore.preference(for: currentFile),
       id == prepared.version.uniqueSourceID
     else { return }
