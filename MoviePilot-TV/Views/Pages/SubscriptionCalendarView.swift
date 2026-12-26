@@ -47,6 +47,7 @@ struct SubscriptionCalendarView<Card: View>: View {
       strip
       FocusRedirector(redirect: { region == .strip ? focusShelf() : focusStrip() })
       shelf
+        .padding(.top, 8)
     }
     .onPlayPauseDoublePress(isEnabled: selection != schedule.today, perform: returnToToday)
     .preference(
@@ -159,20 +160,17 @@ struct SubscriptionCalendarView<Card: View>: View {
 
   private var strip: some View {
     ScrollView(.horizontal, showsIndicators: false) {
-      // 不用 LazyHStack：焦点要能走到屏幕外隔着一段空档的日期，那一格得先在。
-      HStack(spacing: SubscriptionCalendarLayout.stripSpacing) {
+      // 不用 LazyHStack：焦点要能走到屏幕外隔着十几天的日期，那一格得先在。
+      HStack(spacing: SubscriptionCalendarLayout.weekSpacing) {
         ForEach(schedule.strip) { element in
           switch element {
-          case .day(let date, let hasUpdates):
-            dayCell(date, hasUpdates: hasUpdates)
-          case .month(let month, _):
-            SubscriptionCalendarMonthLabel(month: month)
-          case .gap(let days, _):
-            SubscriptionCalendarGapLabel(days: days)
+          case .week(let days):
+            week(days)
+          case .gap(let weeks, _):
+            SubscriptionCalendarGapLabel(weeks: weeks)
           }
         }
       }
-      .padding(.vertical, 20)
     }
     .scrollPosition($stripPosition)
     // 停在哪里由选中的日期决定，不跟焦点系统自己的滚动抢。
@@ -183,17 +181,31 @@ struct SubscriptionCalendarView<Card: View>: View {
     .zIndex(1)
   }
 
+  private func week(_ days: [SubscriptionCalendarSchedule.StripDay]) -> some View {
+    let isCurrent = days.contains { $0.date == schedule.today }
+    return VStack(alignment: .leading, spacing: 0) {
+      SubscriptionCalendarWeekTitle(
+        text: SubscriptionCalendarClock.weekText(days.first?.date ?? "", today: schedule.today), isCurrent: isCurrent)
+      HStack(spacing: SubscriptionCalendarLayout.chipSpacing) {
+        ForEach(days) { dayCell($0) }
+      }
+    }
+    .padding(.horizontal, SubscriptionCalendarLayout.weekPadding)
+    .padding(.vertical, 8)
+    .background(.white.opacity(isCurrent ? 0.09 : 0.035), in: .rect(cornerRadius: 32, style: .continuous))
+  }
+
   @ViewBuilder
-  private func dayCell(_ date: String, hasUpdates: Bool) -> some View {
-    if hasUpdates {
+  private func dayCell(_ day: SubscriptionCalendarSchedule.StripDay) -> some View {
+    if day.hasUpdates {
       SubscriptionCalendarDayButton(
-        date: date, today: schedule.today, items: schedule.index(of: date).map { schedule.days[$0].items } ?? [],
-        isSelected: selection == date, action: focusShelf
+        day: day, today: schedule.today, items: schedule.index(of: day.date).map { schedule.days[$0].items } ?? [],
+        isSelected: selection == day.date, action: focusShelf
       )
-      .focused($focusedDate, equals: date)
+      .focused($focusedDate, equals: day.date)
     } else {
-      SubscriptionCalendarDayLabel(date: date, today: schedule.today, items: [])
-        .foregroundStyle(.white.opacity(0.24))
+      SubscriptionCalendarDayLabel(day: day, today: schedule.today, items: [])
+        .foregroundStyle(.white.opacity(0.3))
         .accessibilityHidden(true)
     }
   }
@@ -231,7 +243,7 @@ struct SubscriptionCalendarView<Card: View>: View {
           }
         }
       }
-      .padding(.bottom, 30)
+      .padding(.bottom, 16)
     }
     .scrollPosition($shelfPosition)
     .scrollTargetBehavior(SubscriptionCalendarScrollLimit())
@@ -243,8 +255,16 @@ struct SubscriptionCalendarView<Card: View>: View {
     _ day: SubscriptionCalendarDay, @ViewBuilder slot: @escaping (Int, SubscriptionCalendarItem) -> some View
   ) -> some View {
     let width = SubscriptionCalendarLayout.dayWidth(itemCount: day.items.count)
+    let isSelected = selection == day.date
     return VStack(alignment: .leading, spacing: 0) {
-      SubscriptionCalendarDayTitle(date: day.date, today: schedule.today, count: day.items.count, dayWidth: width)
+      // 一天一条线，盖住当天的所有海报。
+      Capsule()
+        .fill(.white.opacity(isSelected ? 1 : 0.2))
+        .frame(width: width, height: 4)
+        .padding(.bottom, 12)
+        .accessibilityHidden(true)
+      SubscriptionCalendarDayTitle(
+        date: day.date, today: schedule.today, count: day.items.count, dayWidth: width, isSelected: isSelected)
         .frame(width: width, alignment: .topLeading)
         // 标题不动，留够海报聚焦后往上长高的距离。
         .padding(.bottom, PosterCardFocus.topClearance(forImageSize: MediaCard.defaultPosterSize))
@@ -258,15 +278,6 @@ struct SubscriptionCalendarView<Card: View>: View {
       }
     }
     .frame(width: width, alignment: .topLeading)
-    .overlay(alignment: .topLeading) {
-      if day.id != schedule.days.first?.id {
-        Rectangle()
-          .fill(.white.opacity(0.2))
-          .frame(width: 2, height: 460)
-          .offset(x: -SubscriptionCalendarLayout.daySpacing / 2 - 1)
-          .accessibilityHidden(true)
-      }
-    }
   }
 }
 
@@ -274,9 +285,11 @@ struct SubscriptionCalendarView<Card: View>: View {
 
 /// 日期条和海报的尺寸，以及某一天要滚到的位置。每一块宽度都固定，位置直接算出来，不用等视图挂上。
 nonisolated enum SubscriptionCalendarLayout {
-  static let stripSpacing: CGFloat = 8
-  static let chipSize = CGSize(width: 118, height: 150)
-  static let monthWidth: CGFloat = 74
+  static let chipSize = CGSize(width: 140, height: 136)
+  static let chipSpacing: CGFloat = 8
+  static let weekPadding: CGFloat = 10
+  static let weekSpacing: CGFloat = 14
+  static let weekWidth = chipSize.width * 7 + chipSpacing * 6 + weekPadding * 2
   static let gapWidth: CGFloat = 190
   static let cardSpacing: CGFloat = 40
   static let daySpacing: CGFloat = 76
@@ -291,15 +304,20 @@ nonisolated enum SubscriptionCalendarLayout {
   static let visibleWidth: CGFloat = 1760
 
   static func stripOffset(of date: String, in schedule: SubscriptionCalendarSchedule) -> CGFloat {
-    let before = schedule.strip.prefix { $0.id != date }.reduce(0) { $0 + stripWidth($1) + stripSpacing }
-    let content = schedule.strip.reduce(-stripSpacing) { $0 + stripWidth($1) + stripSpacing }
-    return limited(before - stripLeadingDays * (chipSize.width + stripSpacing), contentWidth: content)
+    var start: CGFloat = 0
+    var content = -weekSpacing
+    for element in schedule.strip {
+      if case .week(let days) = element, let index = days.firstIndex(where: { $0.date == date }) {
+        start = content + weekSpacing + weekPadding + CGFloat(index) * (chipSize.width + chipSpacing)
+      }
+      content += weekSpacing + stripWidth(element)
+    }
+    return limited(start - stripLeadingDays * (chipSize.width + chipSpacing), contentWidth: content)
   }
 
   private static func stripWidth(_ element: SubscriptionCalendarSchedule.StripElement) -> CGFloat {
     switch element {
-    case .day: chipSize.width
-    case .month: monthWidth
+    case .week: weekWidth
     case .gap: gapWidth
     }
   }
@@ -362,7 +380,7 @@ nonisolated struct SubscriptionCalendarTitleKey: PreferenceKey {
 
 /// 有更新的一天。只有选中的那天有底色，亮白留给焦点。
 private struct SubscriptionCalendarDayButton: View {
-  let date: String
+  let day: SubscriptionCalendarSchedule.StripDay
   let today: String
   let items: [SubscriptionCalendarItem]
   let isSelected: Bool
@@ -370,7 +388,7 @@ private struct SubscriptionCalendarDayButton: View {
 
   var body: some View {
     Button(action: action) {
-      SubscriptionCalendarDayLabel(date: date, today: today, items: items)
+      SubscriptionCalendarDayLabel(day: day, today: today, items: items)
     }
     .buttonStyle(DayButtonStyle(isSelected: isSelected))
     .accessibilityLabel(accessibilityText)
@@ -378,7 +396,7 @@ private struct SubscriptionCalendarDayButton: View {
   }
 
   private var accessibilityText: String {
-    let title = SubscriptionCalendarClock.dayTitle(date, today: today)
+    let title = SubscriptionCalendarClock.dayTitle(day.date, today: today)
     return "\(title.main)，\(title.detail)，\(items.isEmpty ? "没有更新" : "\(items.count) 部更新")"
   }
 
@@ -401,7 +419,7 @@ private struct SubscriptionCalendarDayButton: View {
           .background(
             .white.opacity(isFocused ? 1 : isSelected ? 0.15 : 0),
             in: .rect(cornerRadius: 24, style: .continuous))
-          .scaleEffect(isFocused && !configuration.isPressed ? 1.1 : 1)
+          .scaleEffect(isFocused && !configuration.isPressed ? 1.08 : 1)
           .shadow(color: .black.opacity(isFocused ? 0.45 : 0), radius: 24, y: 14)
           .animation(.easeOut(duration: 0.18), value: isFocused)
           .animation(.easeInOut(duration: 0.1), value: configuration.isPressed)
@@ -415,41 +433,43 @@ private extension EnvironmentValues {
 }
 
 private struct SubscriptionCalendarDayLabel: View {
-  let date: String
+  let day: SubscriptionCalendarSchedule.StripDay
   let today: String
   let items: [SubscriptionCalendarItem]
   @Environment(\.subscriptionCalendarDayIsFocused) private var isFocused
 
   var body: some View {
-    let isToday = date == today
-    VStack(spacing: 2) {
-      Text(SubscriptionCalendarClock.stripText(date, today: today))
+    let isToday = day.date == today
+    VStack(spacing: 0) {
+      Text(SubscriptionCalendarClock.dayText(day.date, today: today, showsMonth: day.startsMonth))
         .font(.caption2.weight(isToday ? .bold : .medium))
-        .opacity(isToday ? 1 : 0.6)
-      Text(date.suffix(2).drop { $0 == "0" })
+        .opacity(isToday ? 1 : 0.7)
+        .fixedSize()
+      Text(day.date.suffix(2).drop { $0 == "0" })
         .font(.title3.weight(isToday ? .heavy : .semibold))
         .monospacedDigit()
       progress
         // 一行两行占一样高，日期数字不会上下跳。
-        .frame(height: Self.dotSize * 2 + Self.dotSpacing, alignment: .top)
-        .padding(.top, 8)
+        .frame(height: Self.dotSize * 2 + Self.rowSpacing, alignment: .top)
+        .padding(.top, 4)
     }
     .frame(width: SubscriptionCalendarLayout.chipSize.width, height: SubscriptionCalendarLayout.chipSize.height)
   }
 
-  private static let dotSize: CGFloat = 8
-  private static let dotSpacing: CGFloat = 5
-  private static let dotsPerRow = 5
-  private static let progressWidth = CGFloat(dotsPerRow) * (dotSize + dotSpacing) - dotSpacing
+  private static let dotSize: CGFloat = 11
+  private static let dotSpacing: CGFloat = 7
+  private static let rowSpacing: CGFloat = 5
+  private static let dotsPerRow = 3
+  private static let barWidth: CGFloat = 84
 
-  /// 当天的进度：白色已下载，橙色播了还没下到，灰色还没播。
-  /// 一部一个点，每行五个、最多两行；再多就数不过来了，改成一条，按数量分段。
+  /// 当天的进度：绿色已下载，橙色播了还没下到，灰色还没播。
+  /// 一部一个点，每行三个、最多两行；再多就数不过来了，改成一条，按数量分段。
   @ViewBuilder
   private var progress: some View {
     let states = SubscriptionCalendarItem.State.allCases
       .flatMap { state in items.filter { $0.state == state }.map(\.state) }
     if states.count <= Self.dotsPerRow * 2 {
-      VStack(spacing: Self.dotSpacing) {
+      VStack(spacing: Self.rowSpacing) {
         ForEach(Array(stride(from: 0, to: states.count, by: Self.dotsPerRow)), id: \.self) { start in
           HStack(spacing: Self.dotSpacing) {
             ForEach(start..<min(start + Self.dotsPerRow, states.count), id: \.self) { index in
@@ -466,52 +486,58 @@ private struct SubscriptionCalendarDayLabel: View {
   }
 
   private var bar: some View {
-    let states = SubscriptionCalendarItem.State.allCases
-    let segments = states.map { state in (state: state, count: items.count { $0.state == state }) }.filter { $0.count > 0 }
+    let segments = SubscriptionCalendarItem.State.allCases
+      .map { state in (state: state, count: items.count { $0.state == state }) }.filter { $0.count > 0 }
     let spacing: CGFloat = 3
-    let unit = (Self.progressWidth - spacing * CGFloat(max(0, segments.count - 1))) / CGFloat(max(1, items.count))
+    // 每段至少有一个点那么宽，只缺一部时也看得见。
+    let shared = Self.barWidth - spacing * CGFloat(segments.count - 1) - Self.dotSize * CGFloat(segments.count)
     return HStack(spacing: spacing) {
       ForEach(segments, id: \.state) { segment in
         Capsule()
           .fill(color(segment.state))
-          .frame(width: unit * CGFloat(segment.count), height: Self.dotSize)
+          .frame(width: Self.dotSize + shared * CGFloat(segment.count) / CGFloat(items.count), height: Self.dotSize)
       }
     }
   }
 
+  /// 聚焦时底色是白的，颜色都要加深才看得清。
   private func color(_ state: SubscriptionCalendarItem.State) -> Color {
-    let base: Color = isFocused ? .black : .white
-    return switch state {
-    case .obtained: base.opacity(0.9)
-    case .missing: .orange
-    case .upcoming: base.opacity(0.35)
+    switch state {
+    case .obtained: isFocused ? Color(red: 0.06, green: 0.54, blue: 0.29) : .green
+    case .missing: isFocused ? Color(red: 0.8, green: 0.39, blue: 0) : .orange
+    case .upcoming: isFocused ? .black.opacity(0.45) : .white.opacity(0.4)
     }
   }
 }
 
-private struct SubscriptionCalendarMonthLabel: View {
-  let month: Int
+/// 「上周」「本周」。横向滚动时贴在左边，选到周日也看得到是哪一周。
+private struct SubscriptionCalendarWeekTitle: View {
+  let text: String
+  let isCurrent: Bool
 
   var body: some View {
-    Text("\(month)月")
-      .font(.caption.bold())
-      .foregroundStyle(.secondary)
-      .frame(width: SubscriptionCalendarLayout.monthWidth, height: SubscriptionCalendarLayout.chipSize.height)
-      .overlay(alignment: .leading) {
-        Rectangle().fill(.white.opacity(0.2)).frame(width: 2, height: 82)
+    Text(text)
+      .font(.caption2.bold())
+      .foregroundStyle(.white.opacity(isCurrent ? 1 : 0.65))
+      .fixedSize()
+      .frame(height: 40, alignment: .top)
+      .padding(.horizontal, 14)
+      .visualEffect { content, proxy in
+        let hidden = -proxy.frame(in: .scrollView(axis: .horizontal)).minX
+        let limit = SubscriptionCalendarLayout.weekWidth - SubscriptionCalendarLayout.weekPadding * 2 - proxy.size.width
+        return content.offset(x: min(max(0, hidden), max(0, limit)))
       }
-      .accessibilityHidden(true)
   }
 }
 
 private struct SubscriptionCalendarGapLabel: View {
-  let days: Int
+  let weeks: Int
 
   var body: some View {
     HStack(spacing: 12) {
       line
       VStack(spacing: 2) {
-        Text("\(days) 天")
+        Text("\(weeks) 周")
         Text("没有更新")
       }
       .font(.caption2)
@@ -519,7 +545,7 @@ private struct SubscriptionCalendarGapLabel: View {
       .fixedSize()
       line
     }
-    .frame(width: SubscriptionCalendarLayout.gapWidth, height: SubscriptionCalendarLayout.chipSize.height)
+    .frame(width: SubscriptionCalendarLayout.gapWidth)
     .accessibilityHidden(true)
   }
 
@@ -556,12 +582,14 @@ private struct SubscriptionCalendarDayTitle: View {
   let today: String
   let count: Int
   let dayWidth: CGFloat
+  let isSelected: Bool
 
   var body: some View {
     let title = SubscriptionCalendarClock.dayTitle(date, today: today)
     HStack(alignment: .firstTextBaseline, spacing: 12) {
       Text(title.main)
         .font(.callout.bold())
+        .foregroundStyle(.white.opacity(isSelected ? 1 : 0.7))
       // 一屏放不下时才写部数。
       Text(title.detail + (count > SubscriptionCalendarLayout.visibleCards ? " · \(count) 部" : ""))
         .font(.caption.weight(.semibold))

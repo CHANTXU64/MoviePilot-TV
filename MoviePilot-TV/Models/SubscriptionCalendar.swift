@@ -50,19 +50,36 @@ nonisolated enum SubscriptionCalendarClock {
     }
   }
 
-  /// 日期条上的叫法：大前天到大后天写全，其他写周几。
-  static func stripText(_ key: String, today: String) -> String {
+  /// 日历上一天的叫法：「周三」，前天到后天是「前天 周四」。
+  /// 日期条上每个月的第一天带上月份：「1月 周五」；已经写了前天到后天的不带，放不下。
+  static func dayText(_ key: String, today: String, showsMonth: Bool = false) -> String {
     guard let days = days(from: today, to: key), let date = date(fromKey: key) else { return key }
-    return nearText(days) ?? weekdayText(date)
+    if abs(days) <= 2, let near = nearText(days) { return "\(near) \(weekdayText(date))" }
+    return (showsMonth ? "\(dateKeyCalendar.component(.month, from: date))月 " : "") + weekdayText(date)
   }
 
-  /// 日历里一天的标题：「5 天后」和「12月29日 周二」；离今天超过 20 天时是「3月1日」和「周一」。
+  /// 那一周的叫法：「本周」「上周」「3 周后」。
+  static func weekText(_ key: String, today: String) -> String {
+    guard let day = date(fromKey: key), let now = date(fromKey: today), let days = days(from: today, to: key)
+    else { return key }
+    let weeks = (days - daysAfterMonday(day) + daysAfterMonday(now)) / 7
+    return switch weeks {
+    case -1: "上周"
+    case 0: "本周"
+    case 1: "下周"
+    default: weeks < 0 ? "\(-weeks) 周前" : "\(weeks) 周后"
+    }
+  }
+
+  /// 那一周的周一；每周从周一开始。
+  static func monday(of key: String) -> String? {
+    date(fromKey: key).flatMap { self.key(byAdding: -daysAfterMonday($0), to: key) }
+  }
+
+  /// 日历里一天的标题：「12月24日」和「前天 周四」。
   static func dayTitle(_ key: String, today: String) -> (main: String, detail: String) {
-    guard let days = days(from: today, to: key), let date = date(fromKey: key) else { return (key, "") }
-    guard abs(days) <= 20 else { return (monthDayText(date), weekdayText(date)) }
-    return (
-      nearText(days) ?? (days < 0 ? "\(-days) 天前" : "\(days) 天后"), "\(monthDayText(date)) \(weekdayText(date))"
-    )
+    guard let date = date(fromKey: key) else { return (key, "") }
+    return (monthDayText(date), dayText(key, today: today))
   }
 
   private static func nearText(_ days: Int) -> String? {
@@ -200,7 +217,10 @@ nonisolated extension Subscribe {
 }
 
 nonisolated struct SubscriptionCalendarQuery: Hashable, Sendable {
+  /// 同一周里起止日期不变，过了一天也要重读。
+  let today: String
   let start: String
+  /// 不包含这一天。
   let end: String
   let targets: [Int: SubscriptionCalendarTarget]
   let movieDateIsDigitalRelease: Bool
@@ -311,27 +331,32 @@ nonisolated struct SubscriptionCalendarDay: Identifiable, Equatable, Sendable {
   var focusIDs: [String] { items.isEmpty ? [id] : items.map(\.id) }
 }
 
-/// 日历的全部内容：有更新的日子（今天没有更新也算一天），以及日期条怎么排。
+/// 日历的全部内容：有更新的日子（今天没有更新也算一天），以及日期条怎么按周排。
 nonisolated struct SubscriptionCalendarSchedule: Equatable, Sendable {
+  /// 日期条上的一天。
+  struct StripDay: Identifiable, Equatable, Sendable {
+    let date: String
+    /// 没有更新的日子只显示，焦点跳过。
+    let hasUpdates: Bool
+    /// 进入新的一个月，要写出月份。
+    let startsMonth: Bool
+
+    var id: String { date }
+  }
+
   enum StripElement: Identifiable, Equatable, Sendable {
-    /// `hasUpdates` 为 false 的日子只显示，焦点跳过。
-    case day(String, hasUpdates: Bool)
-    /// 进入新的一个月。
-    case month(Int, id: String)
-    /// 连着好多天没有更新，收成一段。
-    case gap(days: Int, id: String)
+    /// 有更新的一周，从周一到周日七天都在。
+    case week([StripDay])
+    /// 连着几周都没有更新，收成一段。
+    case gap(weeks: Int, id: String)
 
     var id: String {
       switch self {
-      case .day(let date, _): date
-      case .month(_, let id): "month-\(id)"
+      case .week(let days): days.first?.id ?? ""
       case .gap(_, let id): "gap-\(id)"
       }
     }
   }
-
-  /// 空这么多天就收成一段，再少的照样列出日期。
-  private static let shortestGap = 4
 
   let today: String
   let days: [SubscriptionCalendarDay]
@@ -362,30 +387,22 @@ nonisolated struct SubscriptionCalendarSchedule: Equatable, Sendable {
   func index(of date: String) -> Int? { days.firstIndex { $0.date == date } }
 
   private static func strip(days: [SubscriptionCalendarDay]) -> [StripElement] {
+    let updates = Set(days.map(\.date))
+    let mondays = Set(updates.compactMap(SubscriptionCalendarClock.monday(of:))).sorted()
     var elements: [StripElement] = []
     var month: Substring?
-    func append(_ date: String, hasUpdates: Bool) {
-      let ownMonth = date.dropLast(3)
-      if let month, month != ownMonth, let number = Int(ownMonth.suffix(2)) {
-        elements.append(.month(number, id: date))
-      }
-      month = ownMonth
-      elements.append(.day(date, hasUpdates: hasUpdates))
-    }
     var previous: String?
-    for day in days {
-      if let previous {
-        let empty = (SubscriptionCalendarClock.days(from: previous, to: day.date) ?? 1) - 1
-        if empty >= shortestGap {
-          elements.append(.gap(days: empty, id: day.date))
-        } else if empty > 0 {
-          for offset in 1...empty {
-            SubscriptionCalendarClock.key(byAdding: offset, to: previous).map { append($0, hasUpdates: false) }
-          }
-        }
+    for monday in mondays {
+      if let previous, let distance = SubscriptionCalendarClock.days(from: previous, to: monday), distance > 7 {
+        elements.append(.gap(weeks: distance / 7 - 1, id: monday))
       }
-      append(day.date, hasUpdates: true)
-      previous = day.date
+      previous = monday
+      elements.append(.week((0..<7).compactMap { offset in
+        guard let date = SubscriptionCalendarClock.key(byAdding: offset, to: monday) else { return nil }
+        defer { month = date.dropLast(3) }
+        return StripDay(
+          date: date, hasUpdates: updates.contains(date), startsMonth: month != nil && month != date.dropLast(3))
+      }))
     }
     return elements
   }

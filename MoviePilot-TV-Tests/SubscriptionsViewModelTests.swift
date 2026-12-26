@@ -57,7 +57,7 @@ final class SubscriptionsViewModelTests: XCTestCase {
     // 分两段读，第二段只有电影的上映日。
     stub.handler = { path, query in
       guard path == "/subscribe/calendar" else { return nil }
-      return query["start"] == "2026-11-24"
+      return query["start"] == "2026-11-23"
         ? #"""
         {"success":true,"data":{"total":3,"items":[
           {"date":"2026-12-17","episodes":[{"episode_number":5}],"subscribe":{"id":1}},
@@ -81,7 +81,7 @@ final class SubscriptionsViewModelTests: XCTestCase {
     XCTAssertEqual(
       viewModel.card(id: "1")?.status, .noResource(missing: SubscriptionMissingEpisodes.exact([5])))
     let windows = stub.queries("/subscribe/calendar").map { [$0["start"], $0["end"]] }
-    XCTAssertEqual(windows, [["2026-11-24", "2027-02-25"], ["2027-02-25", "2027-03-24"]], "接口一次最多给 93 天")
+    XCTAssertEqual(windows, [["2026-11-23", "2027-02-24"], ["2027-02-24", "2027-03-29"]], "从周一查到周日，接口一次最多给 93 天")
     await viewModel.loadCalendar()
     XCTAssertEqual(stub.queries("/subscribe/calendar").count, 2, "订阅没变就用缓存")
     guard case .loaded(let schedule) = viewModel.calendar else { return XCTFail("日历应已读到") }
@@ -146,6 +146,26 @@ final class SubscriptionsViewModelTests: XCTestCase {
     await viewModel.refreshSubscriptions(forceRefresh: true)
     XCTAssertNotNil(keyWithoutSeason)
     XCTAssertNotEqual(viewModel.calendarKey, keyWithoutSeason)
+  }
+
+  /// 日历按整周显示，露出来的每一天都要查过；同一周里换了一天也要重读。
+  func testCalendarQueryCoversWholeWeeksAndChangesDaily() async throws {
+    respondWithLists()
+    var date = now
+    let viewModel = SubscriptionsViewModel(apiService: makeService(), now: { date })
+    await viewModel.loadData()
+    var queries: Set<SubscriptionCalendarQuery> = []
+    for _ in 0..<7 {
+      let query = try XCTUnwrap(viewModel.calendarKey)
+      queries.insert(query)
+      typealias Clock = SubscriptionCalendarClock
+      let first = try XCTUnwrap(Clock.key(byAdding: -30, to: query.today).flatMap(Clock.monday(of:)))
+      let last = try XCTUnwrap(Clock.key(byAdding: 90, to: query.today).flatMap(Clock.monday(of:)))
+      XCTAssertEqual(query.start, first)
+      XCTAssertEqual(Clock.days(from: last, to: query.end), 7, "结束日期不含当天")
+      date += 24 * 3600
+    }
+    XCTAssertEqual(queries.count, 7)
   }
 
   func testCalendarFailureKeepsCardsUsable() async {
@@ -277,7 +297,7 @@ final class SubscriptionsViewModelTests: XCTestCase {
     }
     stub.handler = { path, query in
       guard path == "/subscribe/calendar" else { return nil }
-      return query["start"] == "2026-11-24"
+      return query["start"] == "2026-11-23"
         ? #"{"total":\#(items.count),"items":[\#(items.joined(separator: ","))]}"#
         : #"{"total":0,"items":[]}"#
     }
@@ -463,7 +483,7 @@ final class SubscriptionsViewModelTests: XCTestCase {
       stub.respond("/subscribe", #"{"success":true,"data":[\#(activeMovie)]}"#)
       stub.handler = { path, query in
         guard path == "/subscribe/calendar" else { return nil }
-        return query["start"] == "2026-11-24"
+        return query["start"] == "2026-11-23"
           ? #"{"success":true,"data":{"total":1,"items":[{"date":"2026-12-20","subscribe":{"id":2}}]}}"#
           : #"{"success":true,"data":{"total":0,"items":[]}}"#
       }

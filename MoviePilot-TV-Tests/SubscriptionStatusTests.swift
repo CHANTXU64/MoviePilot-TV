@@ -62,17 +62,20 @@ final class SubscriptionStatusTests: XCTestCase {
     XCTAssertEqual(texts, ["今天", "明天", "后天", "大后天", "周一", "周三", "12月31日"])
     XCTAssertEqual(SubscriptionCalendarClock.pastDayText("2025-12-23", today: today), "2025年12月23日")
     XCTAssertEqual(SubscriptionCalendarClock.pastDayTitle("2026-12-21", today: today), "12月21日 周一")
-    let strip = [-4, -3, -2, -1, 0, 1, 2, 3, 4].map {
-      SubscriptionCalendarClock.stripText(SubscriptionCalendarClock.key(byAdding: $0, to: today)!, today: today)
+    let days = [-3, -2, -1, 0, 1, 2, 3].map {
+      SubscriptionCalendarClock.dayText(SubscriptionCalendarClock.key(byAdding: $0, to: today)!, today: today)
     }
-    XCTAssertEqual(strip, ["周日", "大前天", "前天", "昨天", "今天", "明天", "后天", "大后天", "周一"])
-    XCTAssertEqual(SubscriptionCalendarClock.dayTitle("2026-12-29", today: today).main, "5 天后")
-    XCTAssertEqual(SubscriptionCalendarClock.dayTitle("2026-12-17", today: today).main, "7 天前")
-    XCTAssertEqual(SubscriptionCalendarClock.dayTitle("2026-12-04", today: today).main, "20 天前")
-    let far = ["2026-12-03", "2027-01-14"].map { SubscriptionCalendarClock.dayTitle($0, today: today) }
-    XCTAssertEqual(far.map(\.main), ["12月3日", "1月14日"], "超过 20 天不写离今天多久")
-    XCTAssertEqual(far.map(\.detail), ["周四", "周四"])
-    XCTAssertEqual(SubscriptionCalendarClock.dayTitle("2026-12-29", today: today).detail, "12月29日 周二")
+    XCTAssertEqual(days, ["周一", "前天 周二", "昨天 周三", "今天 周四", "明天 周五", "后天 周六", "周日"])
+    XCTAssertEqual(SubscriptionCalendarClock.dayText("2027-01-01", today: today, showsMonth: true), "1月 周五")
+    XCTAssertEqual(
+      SubscriptionCalendarClock.dayText("2027-01-01", today: "2026-12-30", showsMonth: true), "后天 周五", "放不下就不写月份")
+    let title = SubscriptionCalendarClock.dayTitle("2026-12-22", today: today)
+    XCTAssertEqual([title.main, title.detail], ["12月22日", "前天 周二"])
+    // 每周从周一开始：12 月 21 日到 27 日是本周。
+    let weeks = ["2026-12-07", "2026-12-20", "2026-12-21", "2026-12-27", "2026-12-28", "2027-01-10"].map {
+      SubscriptionCalendarClock.weekText($0, today: today)
+    }
+    XCTAssertEqual(weeks, ["2 周前", "上周", "本周", "本周", "下周", "2 周后"])
     // 12 月 24 日是周四：12 月 14 日到 20 日是上周。
     let past = [
       "2026-12-24", "2026-12-23", "2026-12-22", "2026-12-21", "2026-12-18", "2026-12-17", "2026-12-14", "2026-12-13",
@@ -460,8 +463,8 @@ final class SubscriptionStatusTests: XCTestCase {
       item(try movie(["best_version": 1, "current_priority": 90]), airing("2026-12-20"))?.state, .obtained)
   }
 
-  /// 空三天以内照样列出日期，四天以上收成一段；跨月标出月份；今天没有更新也有一格。
-  func testCalendarStripCollapsesLongGaps() throws {
+  /// 有更新的一周七天都在，整周没有更新的收成一段；每月第一天标出月份；今天没有更新也有一格。
+  func testCalendarStripShowsWholeWeeks() throws {
     let cards = [card(try show(), .checking), card(try movie(), .checking)]
     let schedule = schedule(
       cards, [1: [airing("2026-12-20", [1]), airing("2026-12-29", [2])], 2: [airing("2027-01-31")]])
@@ -470,16 +473,15 @@ final class SubscriptionStatusTests: XCTestCase {
     XCTAssertEqual(schedule.days[1].focusIDs, [today], "没有更新的今天也要能停焦点")
     XCTAssertEqual(schedule.days[2].focusIDs, schedule.days[2].items.map(\.id))
     XCTAssertEqual(
-      schedule.strip,
-      [
-        .day("2026-12-20", hasUpdates: true),
-        .day("2026-12-21", hasUpdates: false), .day("2026-12-22", hasUpdates: false),
-        .day("2026-12-23", hasUpdates: false),
-        .day(today, hasUpdates: true),
-        .gap(days: 4, id: "2026-12-29"), .day("2026-12-29", hasUpdates: true),
-        .gap(days: 32, id: "2027-01-31"), .month(1, id: "2027-01-31"), .day("2027-01-31", hasUpdates: true),
-      ])
-    XCTAssertEqual(Set(schedule.strip.map(\.id)).count, schedule.strip.count)
+      schedule.strip.map(\.id),
+      ["2026-12-14", "2026-12-21", "2026-12-28", "gap-2027-01-25", "2027-01-25"])
+    XCTAssertEqual(schedule.strip[3], .gap(weeks: 3, id: "2027-01-25"))
+    let weeks = schedule.strip.compactMap { element -> [SubscriptionCalendarSchedule.StripDay]? in
+      if case .week(let days) = element { days } else { nil }
+    }
+    XCTAssertEqual(weeks.map(\.count), [7, 7, 7, 7])
+    XCTAssertEqual(weeks.joined().filter(\.hasUpdates).map(\.date), schedule.days.map(\.date))
+    XCTAssertEqual(weeks.joined().filter(\.startsMonth).map(\.date), ["2027-01-01"])
   }
 
   func testCalendarLeavesOutTrialsAndKnowsWhenItIsEmpty() throws {
@@ -509,11 +511,11 @@ final class SubscriptionStatusTests: XCTestCase {
     XCTAssertEqual(
       Layout.shelfOffset(of: today, showing: items[7].id, in: schedule),
       Layout.shelfOffset(of: today, in: schedule) + 2 * (Layout.cardWidth + Layout.cardSpacing))
-    // 第一格不能滚出左边。
-    XCTAssertEqual(Layout.stripOffset(of: "2026-12-17", in: schedule), 0)
+    // 选中的日期左边留两天：上周四在那一周的第四格，本周四再往右一整周。
+    let day = Layout.chipSize.width + Layout.chipSpacing
+    XCTAssertEqual(Layout.stripOffset(of: "2026-12-17", in: schedule), Layout.weekPadding + day)
     XCTAssertEqual(
-      Layout.stripOffset(of: today, in: schedule),
-      Layout.gapWidth + Layout.stripSpacing - (Layout.chipSize.width + Layout.stripSpacing))
+      Layout.stripOffset(of: today, in: schedule), Layout.weekWidth + Layout.weekSpacing + Layout.weekPadding + day)
 
     // 后面没几天时停在尽头，不露出空白；放得下就不滚。
     let last = try XCTUnwrap(schedule.days.last)
@@ -523,7 +525,7 @@ final class SubscriptionStatusTests: XCTestCase {
       Layout.shelfOffset(of: last.date, showing: last.items[7].id, in: schedule), shelfWidth - Layout.visibleWidth)
     let end = Layout.stripOffset(of: last.date, in: schedule)
     XCTAssertEqual(end, Layout.stripOffset(of: schedule.days[schedule.days.count - 2].date, in: schedule))
-    let short = self.schedule([cards[0]], [1: [airing("2026-12-17", [6]), airing(today, [7])]])
+    let short = self.schedule([cards[0]], [1: [airing("2026-12-22", [6]), airing(today, [7])]])
     XCTAssertEqual(Layout.stripOffset(of: today, in: short), 0)
     XCTAssertEqual(Layout.shelfOffset(of: today, in: short), 0)
     XCTAssertEqual(SubscriptionCalendarTitle(month: "2027-01-31", showsHint: true).monthText, "2027年1月")

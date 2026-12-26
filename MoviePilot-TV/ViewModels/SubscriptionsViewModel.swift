@@ -114,17 +114,22 @@ class SubscriptionsViewModel: ObservableObject {
     let subscriptions = movieSubscriptions + tvSubscriptions
     guard !subscriptions.isEmpty, Self.supportsCalendar(apiService) else { return nil }
     let today = SubscriptionCalendarClock.key(for: now())
-    guard let start = SubscriptionCalendarClock.key(byAdding: -Self.calendarDaysBefore, to: today),
-      let end = SubscriptionCalendarClock.key(byAdding: Self.calendarDaysAfter, to: today)
+    guard let start = Self.monday(daysFromToday: -Self.calendarDaysBefore, today: today),
+      let end = Self.monday(daysFromToday: Self.calendarDaysAfter + 7, today: today)
     else { return nil }
     let targets = Dictionary(subscriptions.compactMap(\.calendarTarget).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
     return SubscriptionCalendarQuery(
-      start: start, end: end, targets: targets, movieDateIsDigitalRelease: movieCalendarDateIsDigitalRelease)
+      today: today, start: start, end: end, targets: targets, movieDateIsDigitalRelease: movieCalendarDateIsDigitalRelease)
   }
 
   /// 往前看一个月、往后看三个月：只订了电影时，上映日往往在一个月以后。
+  /// 日历按整周显示，两头都补满那一周，不能把没查过的日子显示成没有更新。
   private static let calendarDaysBefore = 30
   private static let calendarDaysAfter = 90
+
+  private static func monday(daysFromToday days: Int, today: String) -> String? {
+    SubscriptionCalendarClock.key(byAdding: days, to: today).flatMap(SubscriptionCalendarClock.monday(of:))
+  }
 
   /// 读各订阅的更新日期。第一次可能要等一两分钟，和列表分开读；没读到时卡片照常显示。
   /// 返回 false 表示这次没读到、显示的还是上一次的，过一会儿要再读。
