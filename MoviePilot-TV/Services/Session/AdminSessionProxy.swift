@@ -177,6 +177,11 @@ final class AdminSessionProxy {
 
   var isReady: Bool { availability == .ready }
 
+  var isRenewingAdminCredential: Bool {
+    guard active, status == .unavailable, let client = login?.client else { return false }
+    return client.isValid && client.session.ownership.credentialRejected == true && client.authRecovery.isRecovering
+  }
+
   /// 断线时保留跟踪，等正常登录核实。管理员已被移除或要求重新登录时直接结束。
   var canKeepTrackingDownloads: Bool {
     switch availability {
@@ -265,12 +270,16 @@ final class AdminSessionProxy {
     await prepare()
     try target.scope.check()
     guard isReady, let login else { throw DiscLookupMiss(reason: .unavailable) }
-    return try await use { api in
-      try await MoviePilotDiscLocator.prepare(target, using: api, proxy: self) { [weak self, weak login] in
-        guard let self, let login, self.isReady, self.login === login,
-          self.currentMember === target.scope.apiService else { throw DiscError.scope }
+    func locate() async throws -> BluRayDisc {
+      try await use { api in
+        try await MoviePilotDiscLocator.prepare(target, using: api, proxy: self) { [weak self, weak login] in
+          guard let self, let login, self.isReady, self.login === login,
+            self.currentMember === target.scope.apiService else { throw DiscError.scope }
+        }
       }
     }
+    guard let access = target.connection.delegatedAuthorization else { return try await locate() }
+    return try await access.duringDiscPreparation(locate)
   }
 
   func transferRecords(

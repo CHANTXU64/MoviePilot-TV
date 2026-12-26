@@ -2876,6 +2876,32 @@ extension AccountSwitchingTests {
     XCTAssertEqual(writes.count, 2)
   }
 
+  func testDiscPreparationPausesDelegatedReadsDuringAdminRenewal() async throws {
+    let manager = launch()
+    defer { manager.current.invalidate() }
+    let (coordinator, server, connection) = try await memberPlayback(manager)
+    let proxy = try XCTUnwrap(manager.current.adminSessionProxy)
+    let authorization = try XCTUnwrap(connection.delegatedAuthorization)
+    try await authorization.duringDiscPreparation {
+      await stub.respond("/user/current", status: 401, headers: ["WWW-Authenticate": "Bearer"])
+      await stub.setHoldLoginResponses(true)
+      proxy.resume()
+      await stub.waitForLoginRequest()
+      XCTAssertFalse(authorization.permitsNewPlayback)
+      XCTAssertThrowsError(try connection.validateForReading())
+      await stub.releaseLoginResponses()
+      await proxy.prepare()
+      XCTAssertTrue(proxy.isReady)
+      try connection.validateForReading()
+      XCTAssertEqual(coordinator.serverPoolForTesting.currentServer(named: server.name), server)
+    }
+    try connection.validateForReading()
+    await stub.respond("/user/current", json: #"{"id":1,"name":"same","is_superuser":false}"#)
+    proxy.resume()
+    await proxy.prepare()
+    XCTAssertThrowsError(try connection.validateForReading())
+  }
+
   func testPlaybackPreparationDuringAdminRenewalOnlyRetriesSameDestination() async throws {
     for replaced in [false, true] {
       let manager = launch()
