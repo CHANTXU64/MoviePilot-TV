@@ -28149,6 +28149,8 @@ private final class PlaybackURLProtocol: URLProtocol {
         ?? scenario.tmdbEpisodes[url.path]
       {
         respond(200, episodes, after: scenario.tmdbEpisodesGates[url.path])
+      } else if url.path == "/api/v1/storage/directories" {
+        respond(200, #"{"success":true,"data":[]}"#)
       } else if url.path == "/api/v1/storage/list" || url.path == "/api/v1/storage/agent/list" {
         let file = try? JSONDecoder().decode(DiscFileItem.self, from: recorded.body)
         let result = scenario.discListings[file?.path ?? ""] ?? (404, "[]")
@@ -34112,7 +34114,9 @@ extension PlaybackCoordinatorTests {
     await coordinator.resolveTaskForTesting?.value
     let requests = PlaybackURLProtocol.stub.requests()
     XCTAssertTrue(requests.contains { $0.url.path.hasSuffix("/history/transfer") && mpQuery($0)["title"] == "Original" })
-    XCTAssertFalse(requests.contains { $0.url.path.contains("/storage/") || $0.url.path.hasSuffix("/stream-info") })
+    XCTAssertFalse(requests.contains {
+      ($0.url.path.contains("/storage/") && !$0.url.path.hasSuffix("/directories")) || $0.url.path.hasSuffix("/stream-info")
+    })
     XCTAssertEqual(coordinator.failure?.message, DiscError.missing.localizedDescription)
     XCTAssertTrue(streams.selected.isEmpty)
     XCTAssertNil(coordinator.session)
@@ -34127,7 +34131,9 @@ extension PlaybackCoordinatorTests {
     }
     await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
     XCTAssertEqual(streams.selected, ["mp|42|two"])
-    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.contains("/storage/") })
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.path.contains("/storage/") && !$0.url.path.hasSuffix("/directories")
+    })
     XCTAssertTrue(coordinator.session?.playback.isTemporary == true)
     coordinator.endCurrentSession()
   }

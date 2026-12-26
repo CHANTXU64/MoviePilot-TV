@@ -230,7 +230,7 @@ nonisolated enum DiscError: LocalizedError, Equatable, Sendable {
   var errorDescription: String? {
     switch self {
     case .unavailable: "当前账号没有可用的 MoviePilot 本地读盘权限"
-    case .missing: "未找到对应的完整蓝光原盘，请检查整理记录和本地媒体库挂载"
+    case .missing: "未找到对应的完整蓝光原盘，请检查本地媒体库挂载、整理记录或电影 NFO"
     case .scope: "蓝光播放授权已失效，请重新进入电影详情"
     case .mapping: "蓝光目录或路径映射无效"
     case .memory: "无法记住原盘，请重新选择仅本次播放"

@@ -88,6 +88,67 @@ extension BluRayPlaybackTests {
     XCTAssertThrowsError(try config.mapped(folder, server: "A"))
   }
 
+  func testNFOMovieIdentityExcludesActorsConflictingIDsAndUnsafeXML() throws {
+    let xml = #"<movie><title><![CDATA[电影 A]]></title><year>2021</year><uniqueid type="tmdb">42</uniqueid><imdbid>tt123</imdbid><actor><tmdbid>43</tmdbid></actor></movie>"#
+    let movie = try XCTUnwrap(DiscNFO.parse(Data(xml.utf8)))
+    XCTAssertEqual(movie.ids, ["tmdb": "42", "imdb": "tt123"])
+    let titles: Set<String> = ["电影 A"]
+    XCTAssertTrue(DiscNFOQuery(ids: ["tmdb": "42"], titles: [], year: "2021", delegated: true).matches(movie))
+    XCTAssertFalse(DiscNFOQuery(ids: ["tmdb": "42", "imdb": "tt99"], titles: titles, year: nil, delegated: false).matches(movie))
+    XCTAssertFalse(DiscNFOQuery(ids: [:], titles: titles, year: "2021", delegated: true).matches(movie))
+    XCTAssertTrue(DiscNFOQuery(ids: [:], titles: titles, year: "2021", delegated: false).matches(movie))
+    for invalid in [
+      "<tvshow><tmdbid>42</tmdbid></tvshow>",
+      "<movie><tmdbid>42</tmdbid><tmdbid>7</tmdbid></movie>",
+      "<movie><title>",
+      "<!DOCTYPE movie [<!ENTITY x SYSTEM 'file:///example'>]><movie><title>&x;</title></movie>",
+    ] { XCTAssertNil(DiscNFO.parse(Data(invalid.utf8))) }
+    XCTAssertNil(DiscNFO.parse(Data(repeating: 65, count: DiscNFO.limit + 1)))
+  }
+
+  func testNFOFindsTwoDiscsThroughMovieParentAndRechecksTheSharedRoot() async throws {
+    let library = try XCTUnwrap(DiscPath("/authorized"))
+    let film = try XCTUnwrap(library.child("A.Movie.2021"))
+    let bytes = Data("<movie><tmdbid>42</tmdbid></movie>".utf8)
+    let nfo = DiscFileItem(storage: "local", path: film.value + "/movie.nfo", type: "file", name: "movie.nfo",
+      size: Int64(bytes.count))
+    var tree = [DiscPath: [String: DiscFileItem]]()
+    tree[library] = ["a.movie.2021": .directory(film)]
+    tree[film] = ["movie.nfo": nfo]
+    for number in 1...2 {
+      let root = try XCTUnwrap(film.child("DISC\(number)"))
+      let bdmv = try XCTUnwrap(root.child("BDMV"))
+      tree[film]?["disc\(number)"] = .directory(root)
+      tree[root] = ["bdmv": .directory(bdmv)]
+      tree[bdmv] = [:]
+    }
+    for number in 0..<3000 {
+      let other = try XCTUnwrap(library.child("Other\(number)"))
+      tree[library]?["other\(number)"] = .directory(other)
+    }
+    let query = DiscNFOQuery(ids: ["tmdb": "42"], titles: ["A Movie"], year: nil, delegated: true)
+    var opened = [DiscPath]()
+    var reads = [DiscFileItem]()
+    let finder = DiscNFOFinder(query: query, children: { path in
+      opened.append(path)
+      return try XCTUnwrap(tree[path])
+    }, read: { file in reads.append(file); return bytes })
+    let hits = try await finder.search(libraries: [library], explicit: true)
+    XCTAssertEqual(hits.map(\.root.name), ["DISC1", "DISC2"])
+    XCTAssertTrue(hits.allSatisfy { $0.anchor == .parent })
+    XCTAssertEqual(reads, [nfo])
+    XCTAssertEqual(opened.count, 6)
+    let hit = try XCTUnwrap(hits.first)
+    let outside = try await finder.confirm(hit.root, anchor: hit.anchor, libraries: [])
+    XCTAssertFalse(outside)
+    XCTAssertEqual(reads.count, 1)
+    let changed = DiscNFOFinder(query: query, children: { tree[$0] ?? [:] }, read: { _ in
+      Data("<movie><tmdbid>43</tmdbid></movie>".utf8)
+    })
+    let stillMatches = try await changed.confirm(hit.root, anchor: hit.anchor, libraries: [library])
+    XCTAssertFalse(stillMatches)
+  }
+
   func testMovieHistoryDoesNotAuthorizeRemoteOrWrongIdentity() throws {
     func record(_ fields: String) throws -> DiscHistory {
       let bytes = Data((#"{"status":true,"type":"电影","media_source":"themoviedb","media_id":42,"title":"Movie","year":2021,"# + fields + "}").utf8)

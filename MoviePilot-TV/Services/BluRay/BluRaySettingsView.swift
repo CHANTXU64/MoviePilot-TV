@@ -24,6 +24,8 @@ struct BluRaySettingsView: View {
         Section {
           Text("支持 MoviePilot 本地存储中的完整、未加密蓝光文件夹。若没有自动识别，可从电影详情查找原盘。")
             .fixedSize(horizontal: false, vertical: true)
+          Text("没有整理记录时，可在本地电影目录放置 movie.nfo、与目录同名的 NFO 或 BDMV/index.nfo。建议保留 TMDB 或 IMDb 编号。主动查找会额外检查一级分类目录。")
+            .fixedSize(horizontal: false, vertical: true)
           Button("清除我的选盘记忆") {
             if api.accountData.save([DiscMemory](), for: .bluRayMemory) {
               hasMemory = false

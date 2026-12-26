@@ -49,7 +49,7 @@ extension APIService {
   }
 
   func discLibraries() async throws -> [DiscLibrary] {
-    guard canRequestSuperUserEndpoints, canReadLocalDisc else { throw DiscError.unavailable }
+    guard canReadLocalDisc else { throw DiscError.unavailable }
     let path = try buildEndpoint(path: "/storage/directories", params: ["directory_type": "library", "storage_type": "local"])
     let data = try await bearerRequest(endpoint: path)
     let libraries = try await decodeOrUnwrap([DiscLibrary].self, from: data)
@@ -124,26 +124,32 @@ final class DiscAccess {
     !delegated || shared.contains(where: { root.inside($0) })
   }
 
-  private func checked(_ path: String) throws -> APIService {
+  private func checked(_ path: String, listingRoot: Bool = false) throws -> APIService {
     try checkOwner()
-    guard lifetime.valid, let api, api.isValid, api.canReadLocalDisc, let value = DiscPath(path), allows(value)
+    guard lifetime.valid, let api, api.isValid, api.canReadLocalDisc, let value = DiscPath(path),
+      allows(value) || (listingRoot && shared.contains(value))
     else { throw DiscError.scope }
     return api
   }
 
   private func list(_ file: DiscFileItem) async throws -> [DiscFileItem] {
     await renewal?.value
-    let service = try checked(file.path)
+    let service = try checked(file.path, listingRoot: file.type == "dir")
     let data = try await service.bearerRequest(
       endpoint: delegated ? "/storage/agent/list" : "/storage/list", semantics: .queryPost, body: JSONEncoder().encode(file))
     let result = try await service.decodeOrUnwrap([DiscFileItem].self, from: data)
-    _ = try checked(file.path)
+    _ = try checked(file.path, listingRoot: file.type == "dir")
     return result
   }
 
   func children(_ path: DiscPath) async throws -> [String: DiscFileItem] {
     let files = try await list(.directory(path))
-    return try Self.children(files, in: path)
+    return try await Self.validatedListing(files, in: path)
+  }
+
+  @concurrent private static func validatedListing(_ files: [DiscFileItem], in path: DiscPath) async throws -> [String: DiscFileItem] {
+    try Task.checkCancellation()
+    return try children(files, in: path)
   }
 
   nonisolated static func children(_ files: [DiscFileItem], in path: DiscPath) throws -> [String: DiscFileItem] {
@@ -154,6 +160,33 @@ final class DiscAccess {
         DiscPath(file.path) == expected, result.updateValue(file, forKey: key) == nil else { throw DiscError.malformed }
     }
     return result
+  }
+
+  func nfoLibraries() async throws -> [DiscPath] {
+    try checkOwner()
+    guard lifetime.valid, let api else { throw DiscError.scope }
+    let roots = try await api.discLibraries().compactMap(\.root)
+    try checkOwner()
+    guard lifetime.valid else { throw DiscError.scope }
+    return roots.filter { !delegated || shared.contains($0) }
+  }
+
+  func nfoFinder(for target: VerifiedPlaybackTarget) -> DiscNFOFinder {
+    let item = target.item
+    let query = DiscNFOQuery(ids: target.ids, titles: Set([item.name, item.discMetadata.originalTitle].compactMap { $0?.nilIfBlank }),
+      year: item.discMetadata.year ?? item.premiereDate.map { String($0.prefix(4)) }, delegated: delegated)
+    return DiscNFOFinder(query: query, children: { try await self.children($0) }) { file in
+      guard file.isReadable, file.name.lowercased().hasSuffix(".nfo"), let size = file.size,
+        size <= DiscNFO.limit, let path = DiscPath(file.path) else { throw DiscError.malformed }
+      try await self.confirmLibrary(path)
+      return try await self.download(file)
+    }
+  }
+
+  func confirmNFO(_ anchor: DiscNFOAnchor?, root: DiscPath, target: VerifiedPlaybackTarget) async throws {
+    guard let anchor else { return }
+    let roots = try await nfoLibraries()
+    guard try await nfoFinder(for: target).confirm(root, anchor: anchor, libraries: roots) else { throw DiscError.changed }
   }
 
   func confirmLibrary(_ path: DiscPath) async throws {
@@ -187,7 +220,7 @@ final class DiscAccess {
       let result = try await service.readDiscFile(file, video: video) { renewed in
         if renewed || video != nil { try await self.confirmLibrary(path) }
         // 每次开流对比快照，避免具有旧 ETag 的同路径文件被替换。
-        if renewed || self.delegated || video != nil { try await self.confirmFile(file) }
+        if renewed || self.delegated || video != nil || file.name.lowercased().hasSuffix(".nfo") { try await self.confirmFile(file) }
         _ = try self.checked(file.path)
       }
       await renewal?.value
