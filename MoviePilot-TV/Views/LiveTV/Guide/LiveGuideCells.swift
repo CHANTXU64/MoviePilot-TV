@@ -5,7 +5,7 @@
 //
 // 修改（CHANTXU64，2026-12）：
 // - 格子改用 UIKit 直接画：短节目多的时候一屏有两百多个格子，每个都托管一份 SwiftUI 太重。
-// - 聚焦统一为白底黑字；去掉录制标记；加上分类格子；台标用 Kingfisher 加载。
+// - 聚焦统一为白底黑字；加上分类格子；台标用 Kingfisher 加载。
 
 import Kingfisher
 import UIKit
@@ -21,9 +21,21 @@ enum LiveTVTimeText {
 
   private static let clockFormatter = formatter("HH:mm")
   private static let dayAndClockFormatter = formatter("EEE HH:mm")
+  private static let dateFormatter = formatter("M月d日 EEE")
 
   static func clock(_ date: Date) -> String { clockFormatter.string(from: date) }
   static func dayAndClock(_ date: Date) -> String { dayAndClockFormatter.string(from: date) }
+
+  /// 录像可能是很久以前的，写出日期。
+  static func date(_ start: Date, to end: Date?) -> String {
+    let calendar = Calendar.current
+    let day =
+      if calendar.isDateInToday(start) { "今天" }
+      else if calendar.isDateInYesterday(start) { "昨天" }
+      else if calendar.isDateInTomorrow(start) { "明天" }
+      else { dateFormatter.string(from: start) }
+    return "\(day) \(clock(start))" + (end.map { "–\(clock($0))" } ?? "")
+  }
 
   /// 不是今天的节目带上星期。
   static func range(_ program: LiveTVProgram, now: Date = Date()) -> String {
@@ -82,15 +94,31 @@ final class LiveGuideProgramCell: LiveGuideFocusCell {
   static let reuseID = "LiveGuideProgramCell"
   /// 短节目的格子放不下字，留空，看上面的信息条。
   private static let minimumTitleWidth: CGFloat = 44
+  private static let markSize: CGFloat = 14
   private var isGap = false
+  /// 会录或正在录的节目，名字前有个红点。
+  private let recordMark = UIView()
   /// 左边滚出屏幕的宽度。
   var hiddenWidth: CGFloat = 0 { didSet { if hiddenWidth != oldValue { setNeedsLayout() } } }
 
-  func configure(_ entry: LiveGuideCell, isAiring: Bool) {
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    recordMark.backgroundColor = .systemRed
+    recordMark.layer.cornerRadius = Self.markSize / 2
+    recordMark.isHidden = true
+    contentView.addSubview(recordMark)
+  }
+
+  func configure(_ entry: LiveGuideCell, isAiring: Bool, isRecording: Bool) {
     isGap = entry.program == nil
+    if recordMark.isHidden == isRecording {
+      recordMark.isHidden = !isRecording
+      setNeedsLayout()
+    }
     titleLabel.text = entry.program?.title ?? "暂无节目信息"
     restingFill = .white.withAlphaComponent(isGap ? 0.04 : isAiring ? 0.2 : 0.08)
-    accessibilityLabel = entry.program.map { "\($0.title)，\(LiveTVTimeText.range($0))" } ?? "暂无节目信息"
+    accessibilityLabel = entry.program.map { "\($0.title)，\(LiveTVTimeText.range($0))\(isRecording ? "，录制" : "")" }
+      ?? "暂无节目信息"
   }
 
   override func layoutSubviews() {
@@ -99,8 +127,15 @@ final class LiveGuideProgramCell: LiveGuideFocusCell {
     let hidden = min(area.width, max(0, hiddenWidth - area.minX))
     area.origin.x += hidden
     area.size.width -= hidden
-    let isWideEnough = area.width >= Self.minimumTitleWidth + 28
-    titleLabel.frame = isWideEnough ? area.insetBy(dx: 14, dy: 6) : .zero
+    let markWidth = recordMark.isHidden ? 0 : Self.markSize + 10
+    let isWideEnough = area.width >= Self.minimumTitleWidth + 28 + markWidth
+    recordMark.frame = CGRect(
+      x: isWideEnough ? area.minX + 14 : area.midX - Self.markSize / 2, y: area.midY - Self.markSize / 2,
+      width: Self.markSize, height: Self.markSize)
+    var title = area.insetBy(dx: 14, dy: 6)
+    title.origin.x += markWidth
+    title.size.width -= markWidth
+    titleLabel.frame = isWideEnough ? title : .zero
     titleLabel.isHidden = !isWideEnough
   }
 
@@ -174,14 +209,20 @@ final class LiveGuideCategoryCell: LiveGuideFocusCell {
   nonisolated deinit {}
 
   static let reuseID = "LiveGuideCategoryCell"
+  private let iconView = UIImageView()
 
   override init(frame: CGRect) {
     super.init(frame: frame)
     titleLabel.numberOfLines = 1
+    iconView.contentMode = .scaleAspectFit
+    contentView.addSubview(iconView)
   }
 
-  func configure(_ title: String, isCurrent: Bool) {
+  /// `icon` 用来和分类区分：它不筛选频道，按下打开另一页。
+  func configure(_ title: String, icon: String? = nil, isCurrent: Bool) {
     titleLabel.text = title
+    iconView.image = icon.flatMap(UIImage.init(systemName:))
+    setNeedsLayout()
     restingFill = isCurrent ? .white.withAlphaComponent(0.2) : .clear
     accessibilityLabel = title
     accessibilityTraits = isCurrent ? [.button, .selected] : .button
@@ -189,7 +230,18 @@ final class LiveGuideCategoryCell: LiveGuideFocusCell {
 
   override func layoutSubviews() {
     super.layoutSubviews()
-    titleLabel.frame = plate.frame.insetBy(dx: 18, dy: 0)
+    var area = plate.frame.insetBy(dx: 18, dy: 0)
+    if iconView.image != nil {
+      iconView.frame = CGRect(x: area.minX, y: area.midY - 16, width: 36, height: 32)
+      area.origin.x += 48
+      area.size.width -= 48
+    }
+    titleLabel.frame = area
+  }
+
+  override func updateColors() {
+    super.updateColors()
+    iconView.tintColor = titleLabel.textColor
   }
 }
 

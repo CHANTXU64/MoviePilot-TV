@@ -54,7 +54,7 @@ nonisolated struct LiveTVLease: Sendable {
 
 /// 能录制的直播服务器。录制在服务器上进行，Apple TV 只负责预约和查看。
 @MainActor
-protocol LiveTVRecorder {
+protocol LiveTVRecorder: Sendable {
   /// 预约的、正在录的和录好的，不分先后。
   func recordings() async throws -> [LiveTVRecording]
   /// 正在生效的「录整部剧」。
@@ -64,6 +64,9 @@ protocol LiveTVRecorder {
   func record(_ program: LiveTVProgram, on channel: LiveTVChannel) async throws
   /// 录这部剧以后在这个频道播出的每一集。
   func recordSeries(_ program: LiveTVProgram, on channel: LiveTVChannel) async throws
+
+  /// 打开录好的节目，交给点播播放器。
+  func open(_ recording: LiveTVRecording) async throws -> LiveTVRecordingFile
 
   /// 取消预约，或停止正在录的。已经录下的部分保留。
   func cancel(_ recording: LiveTVRecording) async throws
@@ -98,6 +101,11 @@ nonisolated struct LiveTVRecording: Hashable, Identifiable, Sendable {
     let middle = program.start.addingTimeInterval(program.end.timeIntervalSince(program.start) / 2)
     return start <= middle && middle < end
   }
+}
+
+struct LiveTVRecordingFile {
+  let connection: any MediaServerConnection
+  let item: ServerMediaItem
 }
 
 nonisolated struct LiveTVSeriesRule: Hashable, Identifiable, Sendable {

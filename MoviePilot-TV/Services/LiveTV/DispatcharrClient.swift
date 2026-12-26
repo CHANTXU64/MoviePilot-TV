@@ -7,6 +7,8 @@ struct DispatcharrClient {
   let apiKey: String
   var session: URLSession = MediaServerHTTP.sharedSession
 
+  var authorizationHeaders: [String: String] { ["X-API-Key": apiKey] }
+
   /// Dispatcharr 的路径都以斜杠结尾，少了会跳转，写入请求跳转后会丢掉内容。
   func url(_ path: String, query: [String: String?] = [:]) throws -> URL {
     guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
@@ -38,14 +40,14 @@ struct DispatcharrClient {
     var request = URLRequest(url: try url(path, query: query))
     request.httpMethod = semantics.httpMethod
     request.setValue("application/json", forHTTPHeaderField: "Accept")
-    request.setValue(apiKey, forHTTPHeaderField: "X-API-Key")
+    for (name, value) in authorizationHeaders { request.setValue(value, forHTTPHeaderField: name) }
     if let body {
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")
       request.httpBody = try JSONEncoder().encode(body)
     }
     let redirect = RequestRedirectDelegate(
       template: request, semantics: semantics, boundary: .mediaServer(baseURL: baseURL),
-      credentials: { [apiKey] _ in ["X-API-Key": apiKey] })
+      credentials: { [authorizationHeaders] _ in authorizationHeaders })
     let response: URLResponse
     let data: Data
     do {
@@ -146,7 +148,11 @@ nonisolated struct DispatcharrProgram: Decodable, Sendable {
 nonisolated struct DispatcharrRecording: Decodable, Sendable {
   struct Details: Decodable, Sendable {
     let status: String?
+    /// 录下的内容已经整理成能播放的文件。
+    let hasFile: Bool?
     let program: DispatcharrProgram?
+
+    private enum CodingKeys: String, CodingKey { case status, hasFile = "remux_success", program }
   }
 
   let id: Int

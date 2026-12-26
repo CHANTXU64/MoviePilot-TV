@@ -265,6 +265,13 @@ final class LiveTVProviderTests: XCTestCase {
     try await recorder.record(program("狂飙(9)", start: "2026-12-26T08:00:00Z"), on: channel("301"))
     XCTAssertEqual(LiveTVServerStub.calls(to: "POST /proxy/LiveTv/Timers").first?.body?["PrePaddingSeconds"], .int(60))
 
+    // 没有分类的录像在 Emby 里是普通视频，也要能播，并接着上次的位置。
+    reply("GET /proxy/Users/u1/Items/r1", #"{"Id":"r1","Name":"录好的","Type":"Video","UserData":{"PlaybackPositionTicks":600000000}}"#)
+    let file = try await recorder.open(recordings[3])
+    XCTAssertEqual(file.item.kind, .movie)
+    XCTAssertEqual(file.item.name, "录好的")
+    XCTAssertEqual(file.item.resumePositionSeconds, 60)
+
     reply("DELETE /proxy/LiveTv/Recordings/r1", status: 204)
     try await recorder.delete(recordings[3])
     XCTAssertEqual(LiveTVServerStub.calls(to: "DELETE /proxy/LiveTv/Recordings/r1").count, 1)
@@ -346,12 +353,19 @@ final class LiveTVProviderTests: XCTestCase {
       {"id":6,"start_time":"2099-12-26T12:15:00Z","end_time":"2099-12-26T12:35:00Z","channel":10,"custom_properties":{"program":{"id":114,"title":"狂飙(33)"}}},
       {"id":7,"start_time":"2020-12-26T12:15:00Z","end_time":"2020-12-26T12:35:00Z","channel":10,"custom_properties":{}},
       {"id":8,"start_time":"2020-12-26T12:15:00Z","end_time":"2020-12-26T12:35:00Z","channel":null,"custom_properties":{"status":"stopped"}},
-      {"id":9,"start_time":"2020-12-26T12:15:00Z","end_time":"2020-12-26T12:35:00Z","channel":10,"custom_properties":{"status":"interrupted"}}]
+      {"id":9,"start_time":"2020-12-26T12:15:00Z","end_time":"2020-12-26T12:35:00Z","channel":10,"custom_properties":{"status":"interrupted"}},
+      {"id":10,"start_time":"2020-12-26T12:15:00Z","end_time":"2020-12-26T12:35:00Z","channel":10,"custom_properties":{"status":"interrupted","remux_success":true,"program":{"title":"断过的","sub_title":"第2集"}}}]
       """)
     let recorder = try XCTUnwrap(dispatcharr.recorder)
     let recordings = try await recorder.recordings()
-    XCTAssertEqual(recordings.map(\.status), [.recording, .scheduled, .failed, .completed, .failed])
+    XCTAssertEqual(recordings.map(\.status), [.recording, .scheduled, .failed, .completed, .failed, .completed])
     XCTAssertEqual(recordings[0].title, "动物世界")
+
+    let file = try await recorder.open(recordings[5])
+    XCTAssertEqual(file.item.name, "断过的 第2集")
+    let stream = try await file.connection.prepareStream(for: file.item, version: .automatic)
+    XCTAssertEqual(stream.primary.payload.url?.absoluteString, "http://dvr.test:9191/api/channels/recordings/10/file/")
+    XCTAssertEqual(stream.primary.payload.headers, ["X-API-Key": "dvr-key"], "录像要登录才能读，密钥不进地址")
 
     let line = "POST /api/channels/recordings/"
     try await recorder.record(program("动物世界", start: "2026-12-25T07:30:00Z"), on: channel("10"))

@@ -1412,9 +1412,30 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     play(media: media, prewarmRequest: nil, requested: ContinuousClock.now, deciding: decide)
   }
 
+  /// 播录好的电视节目。文件由直播来源给出，不经过 MoviePilot 的媒体库：不受应用内播放的开关和版本限制，不查详情，
+  /// 也没有上一集、下一集。
+  func play(_ recording: LiveTVRecording, open: @escaping @MainActor () async throws -> LiveTVRecordingFile) {
+    let target = PlaybackTarget.serverItem(serverName: "", itemID: recording.id, fileOnly: true)
+    play(
+      media: nil, prewarmRequest: nil, requested: ContinuousClock.now,
+      preparing: { [reporter] in
+        await reporter.waitForQueued(atMost: Self.pendingReportWait)
+        let read = reporter.progressRead
+        do {
+          let file = try await open()
+          return try await PlaybackPreparation.prepare(file.item, on: file.connection, read: read)
+            .prepareStream(using: read)
+        } catch let error as LiveTVSourceError {
+          throw PlaybackError.server(error.message)
+        }
+      }
+    ) { target }
+  }
+
   private func play(
     media: MediaInfo?, prewarmRequest: PlaybackPrewarmRequest?, requested: ContinuousClock.Instant,
     discRequest: DiscRequest? = nil, localDisc: LocalWatchPositions.Context? = nil,
+    preparing prepareFile: (@MainActor () async throws -> PreparedPlayback)? = nil,
     deciding decide: @escaping @MainActor () async throws -> PlaybackTarget?
   ) {
     // 按下播放后取消聚焦任务。已在途的加载由缓存持有，起播可以独立等待它。
@@ -1423,11 +1444,13 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     guard scope.canContinue, !isBusy else { return }
     // 新请求取代仍在查询媒体库链接、尚未呈现的旧提示。同步拒绝时留在原页面。
     dismissPlayback()
-    do {
-      try checkPlaybackAccess()
-    } catch {
-      fail(error)
-      return
+    if prepareFile == nil {
+      do {
+        try checkPlaybackAccess()
+      } catch {
+        fail(error)
+        return
+      }
     }
     presentation = Presentation()
     presentation?.log("接受播放请求")
@@ -1463,11 +1486,16 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       let outcome: Result<(playback: PreparedPlayback, prewarm: PlaybackPrewarmState?), Error>
       do {
         guard let self else { return }
-        outcome = .success(try await self.withPlaybackAccess {
-          let request = (pendingMark == nil ? prewarmRequest : nil)
-            ?? self.prewarm.request(for: target, requested: requested, enabled: false)
-          return try await self.prepare(target, media: media, prewarm: request, discRequest: discRequest, localDisc: localDisc)
-        })
+        if let prepareFile {
+          outcome = .success((try await self.scope.run { try await prepareFile() }, nil))
+        } else {
+          outcome = .success(try await self.withPlaybackAccess {
+            let request = (pendingMark == nil ? prewarmRequest : nil)
+              ?? self.prewarm.request(for: target, requested: requested, enabled: false)
+            return try await self.prepare(
+              target, media: media, prewarm: request, discRequest: discRequest, localDisc: localDisc)
+          })
+        }
       } catch {
         outcome = .failure(error)
       }

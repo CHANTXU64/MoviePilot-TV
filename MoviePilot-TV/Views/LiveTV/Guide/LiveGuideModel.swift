@@ -5,7 +5,7 @@
 //
 // 修改（CHANTXU64，2026-12）：
 // - 频道和节目来自用户填的播放列表和节目单，不再向 Jellyfin 分页读取。
-// - 筛选换成左侧的分类（收藏、全部、各分组）；去掉录制、类型筛选和搜索。
+// - 筛选换成左侧的分类（收藏、全部、各分组）；去掉类型筛选和搜索；录制移到 `LiveTVRecordings`。
 
 import Foundation
 import Observation

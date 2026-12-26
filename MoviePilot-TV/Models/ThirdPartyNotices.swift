@@ -109,7 +109,7 @@ nonisolated enum ThirdPartyNotices {
       name: "Sodalite",
       license: "GPL-3.0 + 例外",
       details: [
-        "电视直播的节目单和换台改自 Sodalite。",
+        "电视直播的节目单、换台和录制改自 Sodalite。",
         "许可例外：可经第三方应用商店/测试分发平台分发，覆盖平台签名、DRM 和重链接限制；原文见 APP STORE / DRM EXCEPTION。",
         "Copyright (C) 2026 Vincent Herbst",
         "改动后的源码：https://github.com/CHANTXU64/MoviePilot-TV",

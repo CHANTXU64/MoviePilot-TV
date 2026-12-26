@@ -182,6 +182,12 @@ nonisolated enum AppSymbol {
   static let favorited = rating
   static let removeFavorite = "star.slash"
   static let channelList = "list.bullet"
+  /// 直播页的「录像」。
+  static let recordings = "recordingtape"
+  static let record = "record.circle"
+  static let recordSeries = "record.circle.fill"
+  static let stopRecording = "stop.circle"
+  static let stopRecordingSeries = "stop.circle.fill"
   /// 同一个频道的另一个播放地址：和切换版本同一个图标。
   static let liveStream = switchVersion
 

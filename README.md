@@ -212,7 +212,7 @@ UI 预览测试请切到 `ai/ui-preview-mode` 分支，该分支不计划合并�
 
 本项目按 **[GPL-3.0](LICENSE)** 发布，并附带应用商店例外条款。你可以自由使用、修改和分发；分发修改版时，需要同样按 GPL-3.0 公开源码。
 
-- 电视直播的节目单和换台功能改自 [Sodalite](https://github.com/superuser404notfound/Sodalite)，连接直播服务器的部分改自 [Plozz](https://github.com/brandomoore/Plozz)，都按 GPL-3.0 提供。
+- 电视直播的节目单、换台和录制功能改自 [Sodalite](https://github.com/superuser404notfound/Sodalite)，连接直播服务器的部分改自 [Plozz](https://github.com/brandomoore/Plozz)，都按 GPL-3.0 提供。
 - 播放界面的部分代码改自 [Swiftfin](https://github.com/jellyfin/Swiftfin)，这些文件头部标注了 MPL-2.0，仍按 MPL-2.0 提供。
 - 改用 GPL-3.0 之前发布的版本，仍按当时的 CC0 1.0 Universal 提供。
 

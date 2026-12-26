@@ -17,6 +17,8 @@ final class LiveTVStore {
   /// 最近一次更新失败的原因。原来的频道和节目单还留着。
   private(set) var playlistError: String?
   private(set) var guideError: String?
+  /// 来源不能录制时为 nil。换来源或换账号时换成新的一份，旧请求的结果写不进来。
+  private(set) var recordings: LiveTVRecordings?
 
   var isConfigured: Bool { source != nil }
 
@@ -49,6 +51,7 @@ final class LiveTVStore {
       source = .dispatcharr(server)
     }
     provider = source.map(makeProvider)
+    resetRecordings()
   }
 
   convenience init(manager: SessionManager) {
@@ -80,6 +83,7 @@ final class LiveTVStore {
     defaults.set(data, forKey: Self.sourceKey)
     source = newSource
     provider = newProvider
+    resetRecordings()
     apply(playlist)
     startRefresh(with: playlist)
     return playlist.channels.count
@@ -91,12 +95,17 @@ final class LiveTVStore {
     removeAPIKey()
     source = nil
     provider = nil
+    resetRecordings()
   }
 
   /// 频道跟着账号走的来源，换账号后要重新读，不能把上一个人的留在画面上。
   func accountDidChange() {
-    if provider?.isAccountBound == true { clear() }
+    guard provider?.isAccountBound == true else { return }
+    clear()
+    resetRecordings()
   }
+
+  private func resetRecordings() { recordings = provider?.recorder.map(LiveTVRecordings.init) }
 
   private func clear() {
     refreshTask?.cancel()
@@ -119,14 +128,12 @@ final class LiveTVStore {
     }
   }
 
-  // MARK: 播放和录制
+  // MARK: 播放
 
   func open(_ channel: LiveTVChannel, streamAt index: Int) async throws -> LiveTVLease {
     guard let provider else { throw CancellationError() }
     return try await provider.open(channel, streamAt: index)
   }
-
-  var recorder: (any LiveTVRecorder)? { provider?.recorder }
 
   // MARK: 更新
 

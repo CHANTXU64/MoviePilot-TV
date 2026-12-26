@@ -5,7 +5,7 @@
 //
 // 修改（CHANTXU64，2026-12）：
 // - 左侧加了一列分类；频道长按弹出系统菜单，不再直接收藏。
-// - 去掉录制、类型筛选、触屏的处理和诊断日志。
+// - 去掉类型筛选、触屏的处理和诊断日志；录制标记改为从 `LiveTVRecordings` 读取。
 
 import Observation
 import SwiftUI
@@ -28,6 +28,13 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
   struct Actions {
     var play: (LiveTVChannel) -> Void
     var showDetails: (LiveTVChannel, LiveTVProgram?) -> Void
+    var showRecordings: () -> Void
+  }
+
+  /// 左边一列的一项。能录制时「录像」排在分类上面。
+  enum SideItem: Hashable {
+    case recordings
+    case category(LiveTVCategory)
   }
 
   let model: LiveGuideModel
@@ -55,7 +62,7 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
     size: CGSize(width: LiveGuideMetrics.slotWidth, height: LiveGuideMetrics.rulerHeight), .horizontal)
 
   private(set) var rows: [Row] = []
-  private(set) var categories: [LiveTVCategory] = []
+  private(set) var sideItems: [SideItem] = []
   private var slots: [Date] = []
   private var shownCategory: LiveTVCategory?
 
@@ -129,14 +136,14 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
 
     model.refreshAxis()
     applyAxis()
-    categories = model.categories
+    sideItems = currentSideItems
     shownCategory = model.category
     rebuildRows()
     showFirstChannelIfNeeded()
 
     observeContent()
     observeFavorites()
-    installLongPress()
+    observeRecordings()
 
     // 挂起期间计时器不走，回到前台时时间轴可能停在几小时前。
     NotificationCenter.default.addObserver(
@@ -299,9 +306,13 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
 
   // MARK: 数据
 
+  private var currentSideItems: [SideItem] {
+    (model.store.recordings == nil ? [] : [.recordings]) + model.categories.map(SideItem.category)
+  }
+
   private func observeContent() {
     withObservationTracking {
-      _ = model.categories
+      _ = currentSideItems
       _ = model.channels
       _ = model.store.programs
     } onChange: { [weak self] in
@@ -324,9 +335,22 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
     }
   }
 
+  /// 预约变了只改格子上的红点。
+  private func observeRecordings() {
+    withObservationTracking {
+      model.store.recordings?.trackMarks()
+    } onChange: { [weak self] in
+      Task { @MainActor in
+        guard let self else { return }
+        self.reconfigureVisibleCells(in: self.gridView)
+        self.observeRecordings()
+      }
+    }
+  }
+
   private func applyContentChange() {
-    if categories != model.categories {
-      categories = model.categories
+    if sideItems != currentSideItems {
+      sideItems = currentSideItems
       categoryView.reloadData()
     }
     let isNewCategory = shownCategory != model.category
@@ -448,7 +472,7 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
   func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {
     if collectionView === gridView { return rows[section].cells.count }
     if collectionView === channelView { return rows.count }
-    return collectionView === categoryView ? categories.count : slots.count
+    return collectionView === categoryView ? sideItems.count : slots.count
   }
 
   func collectionView(
@@ -486,16 +510,20 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
     switch cell {
     case let cell as LiveGuideProgramCell:
       guard indexPath.section < rows.count, indexPath.item < rows[indexPath.section].cells.count else { return }
-      let entry = rows[indexPath.section].cells[indexPath.item]
-      cell.configure(entry, isAiring: entry.program?.isAiring(at: Date()) == true)
+      let row = rows[indexPath.section]
+      let entry = row.cells[indexPath.item]
+      let isRecording = entry.program.flatMap { model.store.recordings?.isRecording($0, on: row.channel) } == true
+      cell.configure(entry, isAiring: entry.program?.isAiring(at: Date()) == true, isRecording: isRecording)
     case let cell as LiveGuideChannelCell:
       guard indexPath.item < rows.count else { return }
       let channel = rows[indexPath.item].channel
       cell.configure(channel, isFavorite: model.favorites.contains(channel))
     case let cell as LiveGuideCategoryCell:
-      guard indexPath.item < categories.count else { return }
-      let category = categories[indexPath.item]
-      cell.configure(category.title, isCurrent: category == model.category)
+      guard indexPath.item < sideItems.count else { return }
+      switch sideItems[indexPath.item] {
+      case .recordings: cell.configure("录像", icon: AppSymbol.recordings, isCurrent: false)
+      case .category(let category): cell.configure(category.title, isCurrent: category == model.category)
+      }
     case let cell as LiveGuideRulerCell:
       guard indexPath.item < slots.count else { return }
       let slot = slots[indexPath.item]
@@ -527,11 +555,13 @@ struct LiveGuideContainer: UIViewControllerRepresentable {
   let returnCount: Int
   let onPlay: (LiveTVChannel) -> Void
   let onShowDetails: (LiveTVChannel, LiveTVProgram?) -> Void
+  let onShowRecordings: () -> Void
 
   final class Coordinator {
     nonisolated deinit {}
     var onPlay: (LiveTVChannel) -> Void = { _ in }
     var onShowDetails: (LiveTVChannel, LiveTVProgram?) -> Void = { _, _ in }
+    var onShowRecordings: () -> Void = {}
     var returnCount = 0
   }
 
@@ -543,7 +573,8 @@ struct LiveGuideContainer: UIViewControllerRepresentable {
     return LiveGuideViewController(
       model: model,
       actions: .init(
-        play: { coordinator.onPlay($0) }, showDetails: { coordinator.onShowDetails($0, $1) }))
+        play: { coordinator.onPlay($0) }, showDetails: { coordinator.onShowDetails($0, $1) },
+        showRecordings: { coordinator.onShowRecordings() }))
   }
 
   func updateUIViewController(
@@ -552,6 +583,7 @@ struct LiveGuideContainer: UIViewControllerRepresentable {
     let coordinator = context.coordinator
     coordinator.onPlay = onPlay
     coordinator.onShowDetails = onShowDetails
+    coordinator.onShowRecordings = onShowRecordings
     controller.runsClock = isActive
     if coordinator.returnCount != returnCount {
       coordinator.returnCount = returnCount

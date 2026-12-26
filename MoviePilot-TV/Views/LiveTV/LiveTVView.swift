@@ -6,6 +6,7 @@ struct LiveTVView: View {
   let store: LiveTVStore
 
   @EnvironmentObject private var apiService: APIService
+  @EnvironmentObject private var notifications: NotificationManager
   @Environment(\.scenePhase) private var scenePhase
   @State private var guide: LiveGuideModel
   @State private var player: LiveTVPlayerModel?
@@ -13,6 +14,7 @@ struct LiveTVView: View {
   /// 详情里按了观看，等详情收起再打开播放器。
   @State private var channelAfterDetails: LiveTVChannel?
   @State private var playerReturnCount = 0
+  @State private var showsRecordings = false
 
   private struct ProgramSelection: Identifiable {
     let id = UUID()
@@ -26,40 +28,69 @@ struct LiveTVView: View {
     _guide = State(initialValue: LiveGuideModel(store: store, favorites: LiveTVFavorites(apiService: apiService)))
   }
 
-  private var isShowing: Bool { isSelected && scenePhase == .active && player == nil }
+  private var isActive: Bool { isSelected && scenePhase == .active && player == nil }
+  private var isShowing: Bool { isActive && !showsRecordings }
+
+  private struct RecordingsLoad: Equatable {
+    let isShowing: Bool
+    let recordings: ObjectIdentifier?
+  }
 
   var body: some View {
-    content
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-      .background(AppBackground())
-      .task(id: isShowing) {
-        while isShowing, !Task.isCancelled {
-          await store.refreshIfNeeded()
-          // 节目单页常常一直开着，隔一会儿看看要不要更新。
-          try? await Task.sleep(for: .seconds(600))
+    NavigationStack {
+      content
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(AppBackground())
+        .navigationDestination(isPresented: $showsRecordings) {
+          LiveTVRecordingsView(store: store, isActive: isActive)
         }
+    }
+    .task(id: RecordingsLoad(isShowing: isShowing, recordings: store.recordings.map(ObjectIdentifier.init))) {
+      while isShowing, let recordings = store.recordings, !Task.isCancelled {
+        await recordings.load()
+        try? await Task.sleep(for: .seconds(600))
       }
-      .sheet(item: $details, onDismiss: playAfterDetails) { selection in
-        LiveTVProgramSheet(
-          channel: selection.channel, program: selection.program, favorites: guide.favorites,
-          onPlay: {
-            channelAfterDetails = selection.channel
-            details = nil
-          })
+    }
+    .onChange(of: store.recordings?.changeError) { _, message in
+      // 详情开着时由它自己提示，这里的提示会被它挡住。
+      guard details == nil, let message else { return }
+      notifications.show(message: message, type: .error)
+      store.recordings?.changeError = nil
+    }
+    .task(id: isShowing) {
+      while isShowing, !Task.isCancelled {
+        await store.refreshIfNeeded()
+        // 节目单页常常一直开着，隔一会儿看看要不要更新。
+        try? await Task.sleep(for: .seconds(600))
       }
-      .fullScreenCover(item: $player) { model in
-        LiveTVPlayerScreen(model: model)
-          .ignoresSafeArea()
-          .onChange(of: scenePhase) { _, phase in
-            if phase == .background { model.suspend() }
-            if phase == .active { model.resume() }
-          }
-      }
-      .onReceive(apiService.navigationResets) { _ in
-        channelAfterDetails = nil
-        details = nil
-        closePlayer()
-      }
+    }
+    .sheet(item: $details, onDismiss: playAfterDetails) { selection in
+      LiveTVProgramSheet(
+        channel: selection.channel, program: selection.program, favorites: guide.favorites,
+        recordings: store.recordings,
+        onPlay: {
+          channelAfterDetails = selection.channel
+          details = nil
+        })
+    }
+    .fullScreenCover(item: $player) { model in
+      LiveTVPlayerScreen(model: model)
+        .ignoresSafeArea()
+        .onChange(of: scenePhase) { _, phase in
+          if phase == .background { model.suspend() }
+          if phase == .active { model.resume() }
+        }
+    }
+    .onChange(of: store.recordings == nil) { _, isUnavailable in
+      // 在设置里换成了不能录制的来源。
+      if isUnavailable { showsRecordings = false }
+    }
+    .onReceive(apiService.navigationResets) { _ in
+      channelAfterDetails = nil
+      details = nil
+      showsRecordings = false
+      closePlayer()
+    }
   }
 
   @ViewBuilder
@@ -69,7 +100,8 @@ struct LiveTVView: View {
         LiveGuideHero(channel: guide.heroChannel, program: guide.heroProgram, guideError: store.guideError)
         LiveGuideContainer(
           model: guide, isActive: isShowing, returnCount: playerReturnCount, onPlay: play,
-          onShowDetails: { details = ProgramSelection(channel: $0, program: $1) }
+          onShowDetails: { details = ProgramSelection(channel: $0, program: $1) },
+          onShowRecordings: { showsRecordings = true }
         )
         .ignoresSafeArea(edges: [.bottom, .trailing])
       }
@@ -163,9 +195,12 @@ private struct LiveTVProgramSheet: View {
   let channel: LiveTVChannel
   let program: LiveTVProgram?
   let favorites: LiveTVFavorites
+  let recordings: LiveTVRecordings?
   let onPlay: () -> Void
 
   @FocusState private var isPlayFocused: Bool
+  @FocusState private var isRecordFocused: Bool
+  @State private var confirmsStop = false
 
   var body: some View {
     ReadingSheet(
@@ -191,6 +226,7 @@ private struct LiveTVProgramSheet: View {
           SheetActionButton(
             title: "观看此频道", systemImage: AppSymbol.play, loadingTitle: "", isLoading: false,
             focus: $isPlayFocused, action: onPlay)
+          if let recordings, let recordable { recordButtons(recordings, recordable) }
           let isFavorite = favorites.contains(channel)
           SheetActionButton(
             title: isFavorite ? "取消收藏" : "收藏频道",
@@ -200,7 +236,45 @@ private struct LiveTVProgramSheet: View {
         }
       }
     }
-    .defaultFocus($isPlayFocused, true)
+    // 还没开播的节目，打开详情多半是要录。
+    .defaultFocus(recordings != nil && recordable.map { $0.start > Date() } == true ? $isRecordFocused : $isPlayFocused, true)
+    .alert("停止录制？", isPresented: $confirmsStop) {
+      Button("停止", role: .destructive) { if let program { recordings?.toggle(program, on: channel) } }
+      Button("继续录制", role: .cancel) {}
+    } message: {
+      Text("已经录下的部分会保留在「录像」里。")
+    }
+    .alert(
+      "操作没有成功",
+      isPresented: Binding(get: { recordings?.changeError != nil }, set: { if !$0 { recordings?.changeError = nil } })
+    ) {
+      Button("好", role: .cancel) {}
+    } message: {
+      Text(recordings?.changeError ?? "")
+    }
+  }
+
+  /// 已经播完的节目录不了。
+  private var recordable: LiveTVProgram? { program.flatMap { $0.end > Date() ? $0 : nil } }
+
+  @ViewBuilder
+  private func recordButtons(_ recordings: LiveTVRecordings, _ program: LiveTVProgram) -> some View {
+    let isOn = recordings.isRecording(program, on: channel)
+    let isInProgress = isOn && recordings.recording(of: program, on: channel)?.status == .recording
+    SheetActionButton(
+      title: isInProgress ? "停止录制" : isOn ? "取消录制" : "录制",
+      systemImage: isOn ? AppSymbol.stopRecording : AppSymbol.record, loadingTitle: "", isLoading: false,
+      focus: $isRecordFocused
+    ) {
+      if isInProgress { confirmsStop = true } else { recordings.toggle(program, on: channel) }
+    }
+    if LiveTVSeriesTitle.isEpisode(program) {
+      let isOn = recordings.isRecordingSeries(program, on: channel)
+      SheetActionButton(
+        title: isOn ? "取消录制整部剧" : "录制整部剧",
+        systemImage: isOn ? AppSymbol.stopRecordingSeries : AppSymbol.recordSeries, loadingTitle: "", isLoading: false
+      ) { recordings.toggleSeries(program, on: channel) }
+    }
   }
 
   private var blocks: [ReadingBlock] {

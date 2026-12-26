@@ -70,7 +70,7 @@ extension LiveGuideViewController {
 
   func indexPathForPreferredFocusedView(in collectionView: UICollectionView) -> IndexPath? {
     if collectionView === categoryView {
-      return categories.firstIndex(of: model.category).map { IndexPath(item: $0, section: 0) }
+      return sideItems.firstIndex(of: .category(model.category)).map { IndexPath(item: $0, section: 0) }
     }
     if collectionView === gridView, let pendingFocusRedirect { return pendingFocusRedirect }
     guard let row = anchorRow else { return nil }
@@ -96,7 +96,9 @@ extension LiveGuideViewController {
   ) {
     guard let indexPath = context.nextFocusedIndexPath else { return }
     if collectionView === categoryView {
-      if indexPath.item < categories.count { select(category: categories[indexPath.item]) }
+      if indexPath.item < sideItems.count, case .category(let category) = sideItems[indexPath.item] {
+        select(category: category)
+      }
       return
     }
     model.hasEnteredGuide = true
@@ -199,7 +201,11 @@ extension LiveGuideViewController {
 
   func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
     if collectionView === categoryView {
-      if indexPath.item < categories.count { select(category: categories[indexPath.item]) }
+      guard indexPath.item < sideItems.count else { return }
+      switch sideItems[indexPath.item] {
+      case .recordings: actions.showRecordings()
+      case .category(let category): select(category: category)
+      }
     } else if collectionView === channelView {
       if indexPath.item < rows.count { actions.play(rows[indexPath.item].channel) }
     } else if collectionView === gridView, indexPath.section < rows.count {
@@ -217,6 +223,12 @@ extension LiveGuideViewController {
   func collectionView(
     _ collectionView: UICollectionView, contextMenuConfigurationForItemsAt indexPaths: [IndexPath], point: CGPoint
   ) -> UIContextMenuConfiguration? {
+    // 正在播的节目点一下就播了，想看简介和录制只能长按。自己加长按手势会被系统的菜单手势抢走，所以借用这个回调。
+    if collectionView === gridView, let indexPath = indexPaths.first, indexPath.section < rows.count {
+      let row = rows[indexPath.section]
+      actions.showDetails(row.channel, indexPath.item < row.cells.count ? row.cells[indexPath.item].program : nil)
+      return nil
+    }
     guard collectionView === channelView, let row = indexPaths.first?.item, row < rows.count else { return nil }
     let channel = rows[row].channel
     let favorites = model.favorites
@@ -229,20 +241,5 @@ extension LiveGuideViewController {
         ) { _ in favorites.toggle(channel) },
       ])
     }
-  }
-
-  /// 长按节目打开详情：正在播的节目点一下就播了，想看简介只能长按。
-  func installLongPress() {
-    let recognizer = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
-    recognizer.allowedPressTypes = [NSNumber(value: UIPress.PressType.select.rawValue)]
-    gridView.addGestureRecognizer(recognizer)
-  }
-
-  @objc private func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
-    guard recognizer.state == .began, let indexPath = focusedIndexPath(in: gridView),
-      indexPath.section < rows.count
-    else { return }
-    let row = rows[indexPath.section]
-    actions.showDetails(row.channel, indexPath.item < row.cells.count ? row.cells[indexPath.item].program : nil)
   }
 }

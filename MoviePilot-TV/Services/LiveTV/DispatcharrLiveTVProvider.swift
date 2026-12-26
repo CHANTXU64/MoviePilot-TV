@@ -98,6 +98,8 @@ struct DispatcharrLiveTVRecorder: LiveTVRecorder {
       let status: LiveTVRecording.Status = switch item.details?.status {
       case "recording": .recording
       case "completed", "stopped": .completed
+      // 中途断了，录下的部分还能看。
+      case "interrupted" where item.details?.hasFile == true: .completed
       // 还没开始的没有状态。时间已经过了还没有，就是没录成。
       case nil: end.map { $0 > now } == true ? .scheduled : .failed
       default: .failed
@@ -160,6 +162,13 @@ struct DispatcharrLiveTVRecorder: LiveTVRecorder {
       // 规则已经保存。没能马上排上，服务器下次更新节目单时也会排。
       Logger.warning("[直播] Dispatcharr 没有立即按新规则安排录制：\(error)")
     }
+  }
+
+  func open(_ recording: LiveTVRecording) async throws -> LiveTVRecordingFile {
+    let item = ServerMediaItem(
+      id: recording.id, kind: .movie, name: [recording.title, recording.subtitle].compactMap { $0 }.joined(separator: " "),
+      overview: recording.overview)
+    return LiveTVRecordingFile(connection: DispatcharrRecordingConnection(client: client, file: item), item: item)
   }
 
   func cancel(_ recording: LiveTVRecording) async throws {

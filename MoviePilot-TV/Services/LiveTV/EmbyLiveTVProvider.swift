@@ -223,6 +223,21 @@ struct EmbyLiveTVRecorder: LiveTVRecorder {
     }
   }
 
+  func open(_ recording: LiveTVRecording) async throws -> LiveTVRecordingFile {
+    try await access.read(.readItem) { connection in
+      guard let item = try await connection.item(id: recording.id, timeout: nil) else { throw LiveTVSourceError.notFound }
+      return LiveTVRecordingFile(connection: connection, item: item.kind == .other ? Self.video(item) : item)
+    }
+  }
+
+  /// 节目单没写明是电影还是剧集的录像，在 Emby 里是没有分类的普通视频，当作一部单独的影片播放。
+  private static func video(_ item: ServerMediaItem) -> ServerMediaItem {
+    ServerMediaItem(
+      id: item.id, kind: .movie, name: item.name, runtimeSeconds: item.runtimeSeconds,
+      resumePositionSeconds: item.resumePositionSeconds, played: item.played, lastPlayedAt: item.lastPlayedAt,
+      overview: item.overview, posterURL: item.posterURL, thumbnailURL: item.thumbnailURL)
+  }
+
   func cancel(_ recording: LiveTVRecording) async throws {
     try await remove { try await $0.deleteTimer(id: recording.id, series: false) }
   }

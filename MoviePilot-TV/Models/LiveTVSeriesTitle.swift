@@ -2,6 +2,11 @@ import Foundation
 
 /// 从节目名里取出剧名。国内的节目单把集数写在节目名里，每一集的名字都不同，要按剧名才能录到整部剧。
 nonisolated enum LiveTVSeriesTitle {
+  /// 节目名带集数，或者另有单集名。
+  static func isEpisode(_ program: LiveTVProgram) -> Bool {
+    program.subtitle != nil || name(in: program.title) != program.title
+  }
+
   static func name(in title: String) -> String {
     var rest = title.trimmingCharacters(in: .whitespacesAndNewlines)[...]
     // 「黄金剧场:」「经典剧场46集：」「综艺喜乐汇-2026-1354 」是栏目，后面才是剧名。
