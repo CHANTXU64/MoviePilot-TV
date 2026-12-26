@@ -63,11 +63,46 @@ jobs:
             --app "build/DerivedData/Build/Products/Release-appletvos/MoviePilot-TV.app" \
             --output "build/MoviePilot-TV-unsigned.ipa"
 
+      - name: Collect and verify dSYMs
+        run: |
+          set -euo pipefail
+          products="build/DerivedData/Build/Products/Release-appletvos"
+          out="build/dSYMs"
+          rm -rf "$out"
+          mkdir -p "$out"
+
+          verify_dsym() {
+            local binary="$1"
+            local dsym="$2"
+            test -d "$dsym"
+            local bin_uuid dsym_uuid
+            bin_uuid="$(dwarfdump --uuid "$binary" | awk '{print $2}' | sort)"
+            dsym_uuid="$(dwarfdump --uuid "$dsym" | awk '{print $2}' | sort)"
+            test -n "$bin_uuid"
+            test "$bin_uuid" = "$dsym_uuid"
+          }
+
+          verify_dsym \
+            "$products/MoviePilot-TV.app/MoviePilot-TV" \
+            "$products/MoviePilot-TV.app.dSYM"
+          verify_dsym \
+            "$products/MoviePilot-TV.app/PlugIns/MoviePilot-TV-TopShelf.appex/MoviePilot-TV-TopShelf" \
+            "$products/MoviePilot-TV-TopShelf.appex.dSYM"
+
+          cp -R "$products"/*.dSYM "$out/"
+
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v6
         with:
           name: MoviePilot-TV-unsigned-ipa
           path: build/MoviePilot-TV-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Upload dSYM artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: MoviePilot-TV-dSYMs
+          path: build/dSYMs
           if-no-files-found: error
 
       - name: Upload IPA to GitHub Release
