@@ -7,7 +7,7 @@
   <a href="#协议声明"><img src="https://img.shields.io/badge/license-CC0--1.0_%2B_MPL--2.0-blue.svg?style=flat-square" alt="License: CC0-1.0 + MPL-2.0"></a>
 </p>
 
-**MoviePilot-TV** 是独立开发的 [MoviePilot](https://github.com/jxxghp/MoviePilot) Apple TV 原生客户端。你可以在电视上找片、管理订阅，也可以播放 Emby 媒体库中的电影和剧集。
+**MoviePilot-TV** 是独立开发的 [MoviePilot](https://github.com/jxxghp/MoviePilot) Apple TV 原生客户端。你可以在电视上找片、管理订阅，也可以播放 Emby 和 Plex 媒体库中的电影和剧集。
 
 ## 界面预览
 
@@ -30,14 +30,15 @@
 
 - **tvOS 原生设计与 Siri Remote**。大屏布局、焦点反馈和播放操作参考 Apple TV App，按 tvOS 人机界面指南（HIG）打磨。
 - **找片和订阅**。在电视上浏览推荐、搜索资源、管理订阅和查看下载进度。也可以从 Apple TV 主屏推荐直接打开影片详情。
-- **播放媒体库**。在 App 内播放 Emby 媒体库中的电影和剧集，从「继续观看」接着播。
+- **播放媒体库**。在 App 内播放 Emby 和 Plex 媒体库中的电影和剧集，从「继续观看」接着播。
 - **流畅浏览**。针对页面浏览优化了响应速度与内存占用。
 
 ## ⚠️ 兼容性与已知问题
 
 - **tvOS 版本**: 支持 **tvOS 18.4+**。本项目主要在 **tvOS 26.0+** 环境下开发，建议使用最新的 tvOS 系统获得最佳体验。
 - **MoviePilot 版本**: 最低兼容 MoviePilot **v2.15.6**，具体见[已验证的兼容版本](docs/backend-version-records.json)。
-- **Emby 应用内播放**需要 MoviePilot **v3.2.6 或更高版本**和 MoviePilot 管理员账号，并在 MoviePilot 中配置 Apple TV 能访问的 Emby 服务器。
+- **应用内播放**: 需要先在 MoviePilot 中配置好媒体服务器，其中 Emby 服务器要能被 Apple TV 访问到。管理员账号播放 Emby 需要 MoviePilot **v3.2.6 或更高版本**，播放 Plex 或使用普通账号播放需要 **v3.3.2 或更高版本**。
+- **Plex 观看进度**: 要保存 Plex 的观看进度，请在 MoviePilot 网页「个人信息 → 账号绑定」里点「绑定媒体服务器账号」。在 MoviePilot 里配置服务器时填的 X-Plex-Token 不算绑定。
 - **兼容原则**: TV 端以 MoviePilot Web 前端和 MoviePilot 后端当前行为为准，通常不会额外兜底修复。
 - **账号登录**: **不支持**已开启双因素认证 (MFA/2FA) 的账号，请在关闭双因素认证后再登录。
 

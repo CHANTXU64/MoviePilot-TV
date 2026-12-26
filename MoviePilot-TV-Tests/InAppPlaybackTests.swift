@@ -28530,7 +28530,7 @@ extension PlaybackCoordinatorTests {
         engine.hasFirstFrame = true
         try await waitUntil { player.firstFrameAt != nil && !screen.isPlayerCovered }
         session.handleCurrent(.updated)
-        XCTAssertEqual(screen.consumePlaybackNotice(), "本次不保存观看进度，请绑定媒体服务器账号")
+        XCTAssertEqual(screen.consumePlaybackNotice(), "本次不保存观看进度，请在 MoviePilot 网页的「个人信息」里绑定媒体服务器账号")
         session.handleCurrent(.positionConfirmed(7000, isPlaying: true))
         session.handleCurrent(.statusChanged(.paused))
         session.handleCurrent(.tracksConfirmed(nil))
