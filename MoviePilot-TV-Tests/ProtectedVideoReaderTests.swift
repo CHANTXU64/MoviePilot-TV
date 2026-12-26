@@ -13,6 +13,11 @@ final class ProtectedVideoReaderTests: XCTestCase {
     private let lock = NSLock()
     private var values = [String]()
     var all: [String] { lock.withLock { values } }
+    var ranges: [String] {
+      all.map { request in
+        request.split(whereSeparator: \.isNewline).first { $0.hasPrefix("range:") }.map(String.init) ?? ""
+      }
+    }
     func record(_ request: String) { lock.withLock { values.append(request.lowercased()) } }
   }
 
@@ -25,17 +30,118 @@ final class ProtectedVideoReaderTests: XCTestCase {
     _ request: String, data: Data, limit: Int = .max, disconnectAfter: Int? = nil
   ) -> Data {
     let range = request.split(whereSeparator: \.isNewline).first { $0.lowercased().hasPrefix("range:") }
-    guard let bounds = range?.split(separator: "=").last, let start = Int(bounds.dropLast()),
-      data.indices.contains(start) else {
+    guard let bounds = range?.split(separator: "=").last?.split(separator: "-", omittingEmptySubsequences: false),
+      bounds.count == 2, let start = Int(bounds[0]), data.indices.contains(start),
+      let last = bounds[1].isEmpty ? data.count - 1 : Int(bounds[1]), last >= start else {
       return Data("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
     }
-    let count = min(limit, data.count - start)
+    let count = min(limit, min(last, data.count - 1) - start + 1)
     let end = start + count - 1
     // 断线样本声明媒体类型，避免 URLSession 在判断类型时扣住首批字节。
     let type = disconnectAfter == nil ? "" : "Content-Type: video/x-matroska\r\n"
     let fields = "HTTP/1.1 206 Partial Content\r\n\(type)Content-Range: bytes \(start)-\(end)/\(data.count)\r\n"
       + "Content-Length: \(count)\r\nConnection: close\r\n\r\n"
     return Data(fields.utf8) + data[start...end].prefix(disconnectAfter ?? count)
+  }
+
+  func testOnlyCurrentCredentialsCanReuseDownloadedRanges() async throws {
+    for limit in [0, 32] {
+      let requests = Requests()
+      let server = try await PlaybackHTTPFixture.start { request in
+        requests.record(request)
+        let rotated = request.lowercased().contains("cookie: second")
+        return Self.range(request, data: rotated ? Data(20..<40) : Data(0..<20))
+      }
+      defer { server.cancel() }
+      let reader = ProtectedVideoReader(url: try url(server), headers: ["Cookie": "first"],
+        probeDisc: false, sharedByteLimit: limit)
+      let side = try XCTUnwrap(reader.makeIndependentReader())
+      await Task.detached {
+        var byte: UInt8 = 0
+        for i in 0..<20 {
+          XCTAssertEqual(reader.read(&byte, size: 1), 1)
+          XCTAssertEqual(byte, UInt8(i))
+        }
+        XCTAssertEqual(side.seek(offset: 5, whence: SEEK_SET), 5)
+        XCTAssertEqual(side.read(&byte, size: 1), 1)
+        XCTAssertEqual(byte, 5)
+        XCTAssertEqual(requests.all.count, limit == 0 ? 2 : 1)
+        reader.update(headers: ["Cookie": "second"])
+        XCTAssertEqual(reader.seek(offset: 4, whence: SEEK_SET), 4)
+        XCTAssertEqual(reader.read(&byte, size: 1), 1)
+        XCTAssertEqual(byte, 24)
+        XCTAssertEqual(requests.all.count, limit == 0 ? 3 : 2)
+        reader.retire()
+        XCTAssertEqual(side.read(&byte, size: 1), -1)
+      }.value
+    }
+  }
+
+  func testSharedWindowWrapsAndRequestsEvictedBytesAgain() async throws {
+    let requests = Requests()
+    let server = try await PlaybackHTTPFixture.start { request in
+      requests.record(request)
+      return Self.range(request, data: Data(0..<19), limit: 7)
+    }
+    defer { server.cancel() }
+    let reader = ProtectedVideoReader(url: try url(server), headers: ["Cookie": "ok"],
+      probeDisc: false, sharedByteLimit: 6)
+    defer { reader.retire() }
+    let side = try XCTUnwrap(reader.makeIndependentReader())
+    await Task.detached {
+      var byte: UInt8 = 0
+      for i in 0..<19 {
+        XCTAssertEqual(reader.read(&byte, size: 1), 1)
+        XCTAssertEqual(byte, UInt8(i))
+      }
+      XCTAssertEqual(side.seek(offset: 13, whence: SEEK_SET), 13)
+      for i in 13..<19 {
+        XCTAssertEqual(side.read(&byte, size: 1), 1)
+        XCTAssertEqual(byte, UInt8(i))
+      }
+      XCTAssertEqual(side.read(&byte, size: 1), 0)
+      XCTAssertEqual(requests.all.count, 3)
+      XCTAssertEqual(side.seek(offset: 12, whence: SEEK_SET), 12)
+      XCTAssertEqual(side.read(&byte, size: 1), 1)
+      XCTAssertEqual(byte, 12)
+      XCTAssertEqual(requests.all.count, 4)
+    }.value
+  }
+
+  func testChangedETagDisablesSharingEvenAtSameLength() async throws {
+    try await checkChangedETag(from: "\"v1\"", to: "\"v2\"")
+    try await checkChangedETag(from: "W/\"v1\"", to: "W/\"v2\"")
+    try await checkChangedETag(from: "W/\"v1\"", to: nil)
+    try await checkChangedETag(from: nil, to: "W/\"v1\"")
+  }
+
+  private func checkChangedETag(from first: String?, to next: String?) async throws {
+    let requests = Requests()
+    let server = try await PlaybackHTTPFixture.start { request in
+      requests.record(request)
+      let index = requests.all.count
+      let offset = request.lowercased().contains("range: bytes=0-") ? 0 : 1
+      let tag = (index == 1 ? first : next).map { "ETag: \($0)\r\n" } ?? ""
+      let fields = "HTTP/1.1 206 Partial Content\r\n\(tag)"
+        + "Content-Range: bytes \(offset)-\(offset)/2\r\nContent-Length: 1\r\nConnection: close\r\n\r\n"
+      return Data(fields.utf8) + Data([UInt8(index)])
+    }
+    defer { server.cancel() }
+    let reader = ProtectedVideoReader(url: try url(server), headers: ["Cookie": "ok"],
+      probeDisc: false, sharedByteLimit: 8)
+    defer { reader.retire() }
+    let side = try XCTUnwrap(reader.makeIndependentReader())
+    await Task.detached {
+      var byte: UInt8 = 0
+      for expected in [1, 2] {
+        XCTAssertEqual(reader.read(&byte, size: 1), 1)
+        XCTAssertEqual(byte, UInt8(expected))
+      }
+      XCTAssertEqual(side.seek(offset: 1, whence: SEEK_SET), 1)
+      XCTAssertEqual(side.read(&byte, size: 1), 1)
+      XCTAssertEqual(byte, 3)
+      XCTAssertEqual(requests.all.count, 3)
+    }.value
   }
 
   func testRotationSeekingCappedRangesAndRetiringAllReaders() async throws {
@@ -94,7 +200,7 @@ final class ProtectedVideoReaderTests: XCTestCase {
     try install(resource)
     try install("proxy=old")
     let reader = ProtectedVideoReader(url: url, headers: ["Cookie": try XCTUnwrap(vault.cookieHeader(for: url))],
-      cookieVault: vault, probeDisc: false) { _ in XCTFail("代理 Cookie 不能触发资源续期") }
+      cookieVault: vault, probeDisc: false, sharedByteLimit: 64) { _ in XCTFail("代理 Cookie 不能触发资源续期") }
     defer { reader.retire() }
     func read(_ expected: UInt8) async {
       await Task.detached {
@@ -107,13 +213,21 @@ final class ProtectedVideoReaderTests: XCTestCase {
     try install("proxy=new")
     await read(1)
     XCTAssertEqual(requests.all.count, 1)
+    let side = try XCTUnwrap(reader.makeIndependentReader())
+    await Task.detached {
+      var byte: UInt8 = 0
+      XCTAssertEqual(side.read(&byte, size: 1), 1)
+      XCTAssertEqual(byte, 0)
+      side.close()
+    }.value
+    XCTAssertEqual(requests.all.count, 2)
     await read(2)
     try install("proxy=; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
     await read(3)
-    XCTAssertEqual(requests.all.count, 2)
+    XCTAssertEqual(requests.all.count, 3)
     await read(4)
     let logged = requests.all
-    XCTAssertEqual(logged.count, 3)
+    XCTAssertEqual(logged.count, 4)
     XCTAssertTrue(logged.allSatisfy { $0.contains(resource.lowercased()) })
     XCTAssertTrue(logged.first?.contains("proxy=old") == true)
     XCTAssertTrue(logged.dropFirst().first?.contains("proxy=new") == true)
@@ -203,6 +317,72 @@ final class ProtectedVideoReaderTests: XCTestCase {
     XCTAssertEqual(cancelled, -1)
     let next = await Task.detached { reader.seek(offset: 0, whence: 65536) }.value
     XCTAssertEqual(next, 20)
+  }
+
+  func testFastResumeBoundsOnlyTheInitialProtectedRequest() async throws {
+    let original = UserDefaults.standard.object(forKey: "playbackTuning")
+    defer { UserDefaults.standard.set(original, forKey: "playbackTuning") }
+    let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "track-selection", withExtension: "mkv"))
+    let video = try Data(contentsOf: fixture)
+    let cases: [(enabled: Bool, start: Double?, range: String)] = [
+      (true, nil, "range: bytes=0-"), (true, 0, "range: bytes=0-"),
+      (false, 2, "range: bytes=0-"), (true, 2, "range: bytes=0-4194303"),
+    ]
+    for sample in cases {
+      PlaybackTuning(fastStart: sample.enabled).save()
+      let log = Requests()
+      let server = try await PlaybackHTTPFixture.start { request in
+        log.record(request)
+        XCTAssertTrue(request.lowercased().contains("cookie: fixture"))
+        return Self.range(request, data: video)
+      }
+      defer { server.cancel() }
+      let player = AetherPlayer()
+      defer { player.stop() }
+      player.load(.init(media: .url(try url(server)), headers: ["Cookie": "fixture"]),
+        startTime: sample.start, selection: TrackSelectionPolicy())
+      for _ in 0..<500 where !player.isPlaybackReady { try await Task.sleep(for: .milliseconds(20)) }
+      XCTAssertTrue(player.isPlaybackReady)
+      XCTAssertEqual(log.ranges.first, sample.range, "\(sample)")
+    }
+  }
+
+  func testBoundedHeadContinuesAtNextByteAndDoesNotLimitRewindsOrOtherReaders() async throws {
+    let head = 4 << 20
+    let video = Data(repeating: 1, count: head) + Data([2, 3])
+    let log = Requests()
+    let server = try await PlaybackHTTPFixture.start { request in
+      log.record(request)
+      return Self.range(request, data: video, limit: log.all.count > 2 ? 1 : .max)
+    }
+    defer { server.cancel() }
+    let reader = ProtectedVideoReader(url: try url(server), headers: ["Cookie": "fixture"],
+      probeDisc: false, boundsInitialFetch: true)
+    defer { reader.retire() }
+    let preview = try XCTUnwrap(reader.makeIndependentReader())
+    await Task.detached {
+      XCTAssertEqual(reader.seek(offset: 0, whence: 65536), Int64(video.count))
+      var chunk = [UInt8](repeating: 0, count: 65536)
+      var total = 0
+      while total < head {
+        let count = reader.read(&chunk, size: 65536)
+        guard count > 0 else { return XCTFail("首段在 \(total) 字节处中断") }
+        total += Int(count)
+      }
+      XCTAssertEqual(total, head)
+      var byte: UInt8 = 0
+      for expected: UInt8 in [2, 3] {
+        XCTAssertEqual(reader.read(&byte, size: 1), 1)
+        XCTAssertEqual(byte, expected)
+      }
+      XCTAssertEqual(reader.read(&byte, size: 1), 0)
+      XCTAssertEqual(reader.seek(offset: 0, whence: SEEK_SET), 0)
+      XCTAssertEqual(reader.read(&byte, size: 1), 1)
+      XCTAssertEqual(byte, 1)
+      XCTAssertEqual(preview.read(&byte, size: 1), 1)
+      XCTAssertEqual(byte, 1)
+    }.value
+    XCTAssertEqual(log.ranges, ["range: bytes=0-4194303", "range: bytes=4194304-", "range: bytes=0-", "range: bytes=0-"])
   }
 
   func testPlayerOpensAndSeeksProtectedVideo() async throws {
@@ -709,6 +889,37 @@ extension ProtectedVideoReaderTests {
     }
   }
 
+  func testCachedBytesEnableGatewayRecoveryAtFirstUncachedOffset() async throws {
+    for code in [502, 503, 504] {
+      let log = Requests()
+      let server = try await PlaybackHTTPFixture.start { request in
+        log.record(request)
+        if log.all.count == 2 {
+          return Data("HTTP/1.1 \(code) Gateway Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+        }
+        return Self.range(request, data: Data(0..<8), limit: 4)
+      }
+      defer { server.cancel() }
+      let reader = ProtectedVideoReader(url: try url(server), headers: ["Cookie": "fixture"],
+        probeDisc: false, sharedByteLimit: 8)
+      defer { reader.retire() }
+      let side = try XCTUnwrap(reader.makeIndependentReader() as? ProtectedVideoReader)
+      await Task.detached {
+        var byte: UInt8 = 0
+        for _ in 0..<4 { XCTAssertEqual(reader.read(&byte, size: 1), 1) }
+        var bytes = [UInt8]()
+        while side.read(&byte, size: 1) == 1 {
+          bytes.append(byte)
+          if bytes.count == 4 { XCTAssertEqual(log.all.count, 1, "辅助指针应命中缓存") }
+        }
+        XCTAssertEqual(bytes, Array(0..<8), "应从 \(code) 恢复，不丢失或重复字节")
+        XCTAssertNil(side.failure)
+        XCTAssertNil(reader.failure)
+      }.value
+      XCTAssertEqual(log.ranges, ["range: bytes=0-", "range: bytes=4-", "range: bytes=4-"])
+    }
+  }
+
   func testKnownLengthAloneDoesNotEnableReconnect() async throws {
     let log = Requests()
     let server = try await PlaybackHTTPFixture.start { request in
@@ -845,7 +1056,8 @@ extension ProtectedVideoReaderTests {
         return Data("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
       }
       defer { server.cancel() }
-      let reader = ProtectedVideoReader(url: try url(server), headers: ["Cookie": "first"], probeDisc: false) { _ in
+      let reader = ProtectedVideoReader(url: try url(server), headers: ["Cookie": "first"], probeDisc: false,
+        boundsInitialFetch: true) { _ in
         target.withLock { $0 }?.update(headers: ["Cookie": "second"])
       }
       target.withLock { $0 = reader }
@@ -855,7 +1067,7 @@ extension ProtectedVideoReaderTests {
       }
       let result = await Task.detached { reader.seek(offset: 0, whence: 65536) }.value
       XCTAssertEqual(result, 12)
-      XCTAssertEqual(log.all.count, 3)
+      XCTAssertEqual(log.ranges, Array(repeating: "range: bytes=0-4194303", count: 3))
       XCTAssertTrue(try XCTUnwrap(log.all.last).contains(rotated ? "cookie: third" : "cookie: second"))
     }
   }

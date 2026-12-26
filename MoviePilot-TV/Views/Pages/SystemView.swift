@@ -39,6 +39,10 @@ struct SystemView: View {
   @State private var updateNotice: AppChangelogEntry?
   @State private var showLogoutConfirmation = false
   @State private var revokingPlaintext: APIServiceSessionSnapshot?
+  @State private var confirmingTrueHD = false
+  #if DEBUG || TESTING
+  @AppStorage(PlaybackPreferences.discScanDiagnosticsKey) private var discScanDiagnostics = false
+  #endif
   @State private var clearingMemory: (kind: SystemViewModel.PlaybackMemory, snapshot: APIServiceSessionSnapshot)?
   @State private var showsEpisodeTrialRule = false
   /// 等待确认的退出登录或移除账号。
@@ -197,6 +201,7 @@ struct SystemView: View {
       updateNotice = nil
       showLogoutConfirmation = false
       revokingPlaintext = nil
+      confirmingTrueHD = false
       clearingMemory = nil
       showsEpisodeTrialRule = false
       accountConfirmation = nil
@@ -303,6 +308,16 @@ struct SystemView: View {
     } message: { _ in
       Text("调整过的顺序会被清除，显示和隐藏的设置不受影响。")
     }
+    .alert("开启 TrueHD 直通？", isPresented: $confirmingTrueHD) {
+      Button("取消", role: .cancel) {}
+      Button("开启", role: .destructive) {
+        if viewModel.playbackSettingRows.contains(.trueHD) {
+          viewModel.playbackTuning.trueHD = true
+        }
+      }
+    } message: {
+      Text("仅供 HDMI 直连支持 TrueHD 的功放试用。请先调低音量，关闭 Apple TV 的连续音频连接和导航音效。不兼容时可能出现强烈噪声或无声。更换音响前请关闭直通。直通时画面也会切换播放路径，换集可能短暂黑屏。")
+    }
     .alert(
       Text(clearingMemory.map { "\($0.kind.rawValue)？" } ?? "清除记忆？"),
       isPresented: Binding(get: { clearingMemory != nil }, set: { if !$0 { clearingMemory = nil } }),
@@ -405,7 +420,7 @@ struct SystemView: View {
 
   /// 子页的返回键。弹窗开着或正在关闭时不处理，避免关弹窗的同时退出本页。
   private func handleExit() {
-    guard clearingMemory == nil, accountConfirmation == nil, accountForm == nil, revokingPlaintext == nil,
+    guard !confirmingTrueHD && clearingMemory == nil, accountConfirmation == nil, accountForm == nil, revokingPlaintext == nil,
       !PresentationReadyAction.isModalPresenting else { return }
     // 排序时拿起了一行：返回键先放下，留在本页。
     if movingContentID != nil {
@@ -512,7 +527,7 @@ struct SystemView: View {
           // 会同时触发 scrollTo(top)，随后焦点恢复又滚回原行，形成"先上滑再下滑"。
           isEnabled: !topShelfPresentation.blocksInteraction && isSelected && isActive && page == .root
             && !showAppInfo && updateNotice == nil && selectedDetail == nil
-            && !showLogoutConfirmation && clearingMemory == nil && !showsEpisodeTrialRule
+            && !showLogoutConfirmation && !confirmingTrueHD && clearingMemory == nil && !showsEpisodeTrialRule
             && accountConfirmation == nil && accountForm == nil,
           onExitPress: {
             focusedItem = nil
@@ -1443,6 +1458,7 @@ struct SystemView: View {
     if !route.isEmpty {
       navigationRevision += 1
       movingContentID = nil
+      confirmingTrueHD = false
       clearingMemory = nil
       updateRoute([], displayedRoute: [])
       pageOffsetDepth = 0
@@ -1611,7 +1627,43 @@ struct SystemView: View {
     .focused($focusedItem, equals: focus)
   }
 
-  /// 「播放」设置页，显示哪些行见 `SystemViewModel.playbackSettingRows`。
+  private func unavailableUpscaleRow(_ title: String, focus: SystemSettingsFocus) -> some View {
+    readOnlySettingRow(title, value: upscaleUnavailableShort, focus: focus,
+      accessibilityHint: focus.upscaleDescription(unavailableHint: upscaleUnavailableHint))
+  }
+
+  private func playbackToggle(_ title: String, isOn: Binding<Bool>, focus: SystemSettingsFocus) -> some View {
+    Toggle(isOn: isOn) { SettingTitle(title, isShared: isShared(focus)) }
+      .font(.body.bold())
+      .focused($focusedItem, equals: focus)
+  }
+
+  private var animationMenu: some View {
+    let tuning = viewModel.playbackTuning
+    return Menu {
+      Picker("处理方式", selection: $viewModel.playbackTuning.animeMode) {
+        ForEach(PlaybackTuning.Animation.allCases, id: \.self) { mode in
+          Text(mode.title).tag(mode)
+        }
+      }
+      .pickerStyle(.inline)
+      if tuning.animeMode != .off {
+        Picker("模型大小", selection: $viewModel.playbackTuning.modelSize) {
+          ForEach(PlaybackTuning.ModelSize.allCases, id: \.self) { size in
+            Text(size.title).tag(size)
+          }
+        }
+        .pickerStyle(.menu)
+      }
+    } label: {
+      let value = tuning.animeMode == .off ? "关闭" : "\(tuning.animeMode.title) · \(tuning.modelSize.title)"
+      row("Anime4K 动画超分", value: value, isShared: isShared(.anime4K))
+    }
+    .menuOrder(.fixed)
+    .focused($focusedItem, equals: .anime4K)
+  }
+
+  @ViewBuilder
   private var playbackPage: some View {
     section("播放") {
       ForEach(viewModel.playbackSettingRows, id: \.self) { item in
@@ -1648,10 +1700,30 @@ struct SystemView: View {
             .font(.body.bold())
             .focused($focusedItem, equals: .upscalesFullHDVideo)
           } else {
-            readOnlySettingRow(
-              "1080P 超分", value: upscaleUnavailableShort, focus: .upscalesFullHDVideo,
-              accessibilityHint: upscaleUnavailableHint)
+            unavailableUpscaleRow("1080P 超分", focus: .upscalesFullHDVideo)
           }
+        case .anime4K:
+          if UpscaleAvailability.isSupported {
+            animationMenu
+          } else {
+            unavailableUpscaleRow("Anime4K 动画超分", focus: .anime4K)
+          }
+        case .preferAtmos:
+          if UpscaleAvailability.isSupported {
+            playbackToggle("超分时优先保留全景声", isOn: $viewModel.playbackTuning.preferAtmos, focus: .preferAtmos)
+          } else {
+            unavailableUpscaleRow("超分时优先保留全景声", focus: .preferAtmos)
+          }
+        case .fastStart:
+          playbackToggle("快速起播和续播", isOn: $viewModel.playbackTuning.fastStart, focus: .fastStart)
+        case .trueHD:
+          playbackToggle("TrueHD 直通（实验）", isOn: Binding(
+            get: { viewModel.playbackTuning.trueHD },
+            set: { enabled in
+              if enabled { confirmingTrueHD = true }
+              else { viewModel.playbackTuning.trueHD = false }
+            }
+          ), focus: .trueHD)
         case .losslessSurroundAudio:
           Toggle(
             isOn: Binding(
@@ -1712,6 +1784,13 @@ struct SystemView: View {
         }
       }
     }
+    #if DEBUG || TESTING
+    if viewModel.backendSupportsInAppPlayback && viewModel.inAppPlaybackEnabled {
+      section("开发者选项") {
+        playbackToggle("显示蓝光扫描", isOn: $discScanDiagnostics, focus: .discScanDiagnostics)
+      }
+    }
+    #endif
   }
 
   private var memoryOptimizationPage: some View {
@@ -1871,6 +1950,7 @@ struct SystemView: View {
     guard !route.isEmpty else { return }
     isOrderingContent = false
     movingContentID = nil
+    confirmingTrueHD = false
     clearingMemory = nil
 
     navigationRevision += 1
@@ -2076,18 +2156,10 @@ struct SystemView: View {
   /// 所有账号共用一份的设置，名称后加图标，左侧说明最后再写一句；其余设置都是当前账号自己的。
   /// 只有一个账号，或现在不能改时不标。
   private func isShared(_ item: SystemSettingsFocus) -> Bool {
-    guard (accountBook?.accounts.count ?? 0) > 1 else { return false }
-    switch item {
-    case .selectAccountAtLaunch, .preloadTMDBDetails, .memoryOptimization, .losslessSurroundAudio, .moviePilotOnly,
-      .logRecording:
-      return true
-    case .inAppPlayback:
-      return viewModel.backendSupportsInAppPlayback
-    case .upscalesFullHDVideo:
-      return UpscaleAvailability.isSupported
-    default:
-      return false
-    }
+    item.showsSharedIndicator(
+      accountCount: accountBook?.accounts.count ?? 0,
+      playbackSupported: viewModel.backendSupportsInAppPlayback,
+      upscaleSupported: UpscaleAvailability.isSupported)
   }
 
   private func previewText(for page: SystemSettingsPage, focusedItem: SystemSettingsFocus?) -> String? {
@@ -2141,9 +2213,16 @@ struct SystemView: View {
         return playbackVersionRequirement.detail + "按一下重新检查。"
       }
       return viewModel.inAppPlaybackDescription
-    case (.playback, .upscalesFullHDVideo):
-      return UpscaleAvailability.isSupported
-        ? "画面更清晰，但更耗电，杜比全景声会变成普通环绕声。" : upscaleUnavailableHint
+    case (.playback, .upscalesFullHDVideo), (.playback, .anime4K), (.playback, .preferAtmos):
+      return focusedItem?.upscaleDescription(unavailableHint: UpscaleAvailability.isSupported ? nil : upscaleUnavailableHint)
+    case (.playback, .fastStart):
+      return "尝试缩短网络点播起播和跳转后的等待。部分服务器会多一次请求，变慢或出现卡顿时可关闭。"
+    #if DEBUG || TESTING
+    case (.playback, .discScanDiagnostics):
+      return "下次打开播放器时，若有蓝光扫描结果，在下方面板显示跳过的播放列表和扫描中止原因。"
+    #endif
+    case (.playback, .trueHD):
+      return "下次载入时把 TrueHD 音轨交给直连功放解码。设备不兼容可能产生强烈噪声。直通时换集可能短暂黑屏，杜比视界画面尚未在支持它的电视上验证。"
     case (.playback, .losslessSurroundAudio):
       return "需要功放或支持 eARC 的回音壁。只支持 ARC 时会变成双声道。"
     case (.playback, .audioLanguage), (.playback, .subtitleLanguage):
@@ -2334,6 +2413,40 @@ struct SettingTitle: View {
 }
 
 enum SystemSettingsFocus: Hashable {
+  func showsSharedIndicator(accountCount: Int, playbackSupported: Bool, upscaleSupported: Bool) -> Bool {
+    guard accountCount > 1 else { return false }
+    switch self {
+    case .selectAccountAtLaunch, .preloadTMDBDetails, .memoryOptimization, .logRecording, .losslessSurroundAudio,
+      .moviePilotOnly, .fastStart, .trueHD:
+      return true
+    #if DEBUG || TESTING
+    case .discScanDiagnostics:
+      return true
+    #endif
+    case .inAppPlayback:
+      return playbackSupported
+    case .upscalesFullHDVideo, .anime4K, .preferAtmos:
+      return upscaleSupported
+    default:
+      return false
+    }
+  }
+
+  func upscaleDescription(unavailableHint: String?) -> String? {
+    let summary: String
+    switch self {
+    case .upscalesFullHDVideo:
+      summary = "把 1080P SDR 影片放大到电视分辨率。开启 Anime4K 时优先用动画算法。超分会增加功耗，也可能影响全景声。"
+    case .anime4K:
+      summary = "用动画算法放大 1080P 及以下的 SDR 影片，真人影片也会受影响。模型越大越耗电，处理不及时会自动降低档位。"
+    case .preferAtmos:
+      summary = "起播音轨含杜比数字增强版全景声时，若超分会损失全景声，就跳过超分。中途换轨不重新判断。"
+    default:
+      return nil
+    }
+    return summary + (unavailableHint ?? "")
+  }
+
   case connection
   case accounts
   case account(AccountSummary.ID)
@@ -2368,6 +2481,10 @@ enum SystemSettingsFocus: Hashable {
   case playbackSettings
   case inAppPlayback
   case upscalesFullHDVideo
+  case anime4K, preferAtmos, fastStart, trueHD
+  #if DEBUG || TESTING
+  case discScanDiagnostics
+  #endif
   case losslessSurroundAudio
   case audioLanguage, subtitleLanguage, subtitleMode, defaultTextStyle, clearTrackMemory,
     clearVersionMemory

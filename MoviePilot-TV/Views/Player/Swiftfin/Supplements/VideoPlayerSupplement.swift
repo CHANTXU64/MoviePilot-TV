@@ -77,6 +77,12 @@ extension VideoPlayerSupplementType {
                 selectedID: item.selectedDiscTitleID
             )
 
+        #if DEBUG || TESTING
+        case .discScan:
+            guard let report = item.discScan else { return nil }
+            return DiscPlaylistSupplement(id: "DiscScan-\(item.baseItem.id ?? "any")", report: report)
+        #endif
+
         case .queue:
             guard let queue else { return nil }
 

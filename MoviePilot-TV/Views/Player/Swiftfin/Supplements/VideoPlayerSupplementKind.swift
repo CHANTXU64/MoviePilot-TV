@@ -18,6 +18,9 @@ enum VideoPlayerSupplementType: String, CaseIterable, Displayable, Equatable, Id
     case info
     case chapters
     case discTitles
+    #if DEBUG || TESTING
+    case discScan
+    #endif
     case queue
     case mediaDetails
     case people
@@ -30,6 +33,10 @@ enum VideoPlayerSupplementType: String, CaseIterable, Displayable, Equatable, Id
             L10n.chapters
         case .discTitles:
             "标题"
+        #if DEBUG || TESTING
+        case .discScan:
+            "蓝光扫描"
+        #endif
         case .queue:
             L10n.queue
         case .people:
@@ -43,5 +50,5 @@ enum VideoPlayerSupplementType: String, CaseIterable, Displayable, Equatable, Id
         rawValue
     }
 
-    static let supportedCases: [VideoPlayerSupplementType] = [.info, .chapters, .discTitles, .queue, .mediaDetails]
+    static let supportedCases = allCases.filter { $0 != .people }
 }

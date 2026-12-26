@@ -1,11 +1,17 @@
 import XCTest
 import AetherEngine
 import CoreText
+import SwiftLibass
 
 @testable import MoviePilot_TV
 
 /// 验证 libass 字幕自带样式的读屏文字提取、载入参数、账号设置兼容和实际渲染。
 final class ASSSubtitleTests: XCTestCase {
+
+  func testLinkedLibassVersionMatchesNotice() {
+    XCTAssertEqual(ass_library_version(), 0x01705000)
+    XCTAssertEqual(ThirdPartyNotices.libassVersion, "0.17.5")
+  }
 
   // MARK: - 读屏文字
 

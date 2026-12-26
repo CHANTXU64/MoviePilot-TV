@@ -255,6 +255,10 @@ nonisolated enum PlaybackPreferences {
     NotificationCenter.default.post(name: inAppPlaybackDidChangeNotification, object: nil)
   }
 
+  #if DEBUG || TESTING
+  static let discScanDiagnosticsKey = "playback.discScanDiagnostics"
+  #endif
+
   static let upscalesFullHDVideoKey = "upscalesFullHDVideo"
   /// 1080p 上采样默认关：引擎为此把会话切到软件解码路径，GPU 每帧多几毫秒，让用户自己权衡。
   static let defaultUpscalesFullHDVideo = false

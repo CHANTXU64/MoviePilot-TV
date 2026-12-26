@@ -27,6 +27,7 @@ final class EngineSignalsStandIn {
   @Published var activeAudioTrackIndex: Int?
   @Published private(set) var mediaChapters: [ServerChapter] = []
   @Published var discChapters: [ServerChapter] = []
+  @Published var discScan: DiscScanReport?
   @Published var discTitles: [PlayerDiscTitle] = []
   @Published var selectedDiscTitleID: Int?
   /// 缓冲百分比。缓冲中 `isBuffering` 和时钟都不变，控制条的圆环只靠这个发布值刷新。
@@ -55,6 +56,7 @@ final class EngineSignalsStandIn {
       activeAudioTrackIndex: $activeAudioTrackIndex.eraseToAnyPublisher(),
       mediaChapters: $mediaChapters.eraseToAnyPublisher(),
       discChapters: $discChapters.eraseToAnyPublisher(), discTitles: $discTitles.eraseToAnyPublisher(),
+      discScan: $discScan.eraseToAnyPublisher(),
       selectedDiscTitleID: $selectedDiscTitleID.eraseToAnyPublisher(), rebufferProgress: $rebufferProgress.eraseToAnyPublisher(),
       subtitleTracks: $subtitleTracks.eraseToAnyPublisher(), subtitleCues: $subtitleCues.eraseToAnyPublisher(),
       sidecarASSHeader: $sidecarASSHeader.eraseToAnyPublisher(), fontAttachments: $fontAttachments.eraseToAnyPublisher(),

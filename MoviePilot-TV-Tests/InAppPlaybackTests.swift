@@ -2195,7 +2195,7 @@ final class InAppPlaybackModelTests: XCTestCase {
     }
   }
 
-  /// 引擎 7.82.0 的全部失败类别都有专门提示：只有 `sourceOpenFailed` 的通用分支和
+  /// 引擎 7.86.0 的全部失败类别都有专门提示：只有 `sourceOpenFailed` 的通用分支和
   /// `customSourceProbeFailed`（本应用不产生）复用「读取片源失败」。
   func testEveryEngineErrorKindHasItsOwnMessage() {
     typealias M = PlaybackFailureMessage
@@ -5881,6 +5881,119 @@ final class PlaybackCoordinatorTests: XCTestCase {
     DiscTitlesSupplement.selectTitle(0, in: screen, viewState: viewState)
     XCTAssertEqual(viewState.presentation, .supplement(tab.id))
     XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, 1)
+  }
+
+  func testDiscScanSurvivesOnlySameDiscReload() async throws {
+    let key = PlaybackPreferences.discScanDiagnosticsKey
+    let defaults = UserDefaults.standard
+    let original = defaults.object(forKey: key)
+    defer { defaults.set(original, forKey: key) }
+    defaults.set(true, forKey: key)
+
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator, playbackInfo: #"""
+      {"MediaSources":[{"Id":"disc","Container":"iso","RunTimeTicks":72000000000}]}
+      """#)
+    let (screen, signals) = try await startScreenWithEngineStandIn(session)
+    let viewState = VideoPlayer.ViewState()
+    viewState.connect(mediaSession: screen)
+    defer {
+      viewState.disconnect()
+      screen.stop()
+      coordinator.endCurrentSession()
+    }
+
+    let titles: [PlayerDiscTitle] = [.init(id: 0, durationSeconds: 7200), .init(id: 1, durationSeconds: 300)]
+    let first = DiscScanReport(stopReason: "目录未读完", excluded: [])
+    let second = DiscScanReport(stopReason: nil, excluded: [.init(name: "00002.mpls", reason: "无法读取")])
+    func publishDisc(_ title: Int?, report: DiscScanReport?) {
+      signals.discTitles = title == nil ? [] : titles
+      signals.discScan = report
+      signals.selectedDiscTitleID = title
+    }
+    func selectedReport() -> DiscScanReport? {
+      (viewState.selectedSupplement as? DiscPlaylistSupplement)?.report
+    }
+
+    publishDisc(0, report: first)
+    signals.finishReading(chapters: [])
+    try await waitUntil { screen.canControlPlayback }
+    let panel = try XCTUnwrap(viewState.supplements.compactMap { $0 as? DiscPlaylistSupplement }.first)
+    viewState.selectedSupplementID = panel.id
+    XCTAssertEqual(selectedReport(), first)
+
+    screen.selectDiscTitle(1)
+    try await signals.waitUntilEngineTakesOver(screen.enginePlayer)
+    signals.beginReloadAfterBackgroundTeardown()
+    publishDisc(nil, report: nil)
+    await Task.yield()
+    XCTAssertEqual(selectedReport(), first, "切标题时先保留打开的扫描面板")
+    publishDisc(1, report: second)
+    signals.finishReading(chapters: [])
+    try await waitUntil { screen.canControlPlayback }
+    XCTAssertEqual(selectedReport(), second)
+
+    // 换音轨时，暂停态可以先于解码路径和盘内清单到达。
+    signals.beginAudioReload()
+    publishDisc(nil, report: nil)
+    signals.becomeReadyPaused()
+    await Task.yield()
+    XCTAssertEqual(selectedReport(), second)
+    signals.settleRoute(chapters: [])
+    publishDisc(1, report: first)
+    await Task.yield()
+    XCTAssertEqual(selectedReport(), first)
+
+    signals.beginReloadAfterBackgroundTeardown()
+    publishDisc(nil, report: nil)
+    XCTAssertEqual(selectedReport(), first)
+    signals.finishReopen(chapters: [])
+    try await waitUntil { screen.canControlPlayback && screen.playbackItem?.discScan == nil }
+    try await waitUntil { viewState.selectedSupplementID == nil }
+
+    publishDisc(0, report: second)
+    XCTAssertEqual(screen.playbackItem?.discScan, second)
+    screen.enginePlayer.handOverForItemReplacement()
+    XCTAssertNil(screen.playbackItem?.discScan)
+  }
+
+  func testDiscScanPanelRequiresDeveloperOptInAndCurrentScanResults() async throws {
+    let key = PlaybackPreferences.discScanDiagnosticsKey
+    let defaults = UserDefaults.standard
+    let original = defaults.object(forKey: key)
+    defer { defaults.set(original, forKey: key) }
+    defaults.removeObject(forKey: key)
+    try await checkDiscScanPanel(enabled: false)
+    defaults.set(true, forKey: key)
+    try await checkDiscScanPanel(enabled: true)
+    defaults.set(false, forKey: key)
+    try await checkDiscScanPanel(enabled: false)
+  }
+
+  private func checkDiscScanPanel(enabled: Bool) async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator, playbackInfo: #"""
+      {"MediaSources":[{"Id":"disc","Container":"iso","RunTimeTicks":72000000000}]}
+      """#)
+    let (screen, signals) = try await startScreenWithEngineStandIn(session)
+    defer {
+      screen.stop()
+      coordinator.endCurrentSession()
+    }
+    let item = try XCTUnwrap(screen.playbackItem)
+    func panel() -> DiscPlaylistSupplement? {
+      VideoPlayerSupplementType.discScan.makeSupplement(for: item, queue: nil, chapters: screen.chapters)
+        as? DiscPlaylistSupplement
+    }
+    XCTAssertTrue(VideoPlayerSupplementType.supportedCases.contains(.discScan))
+    XCTAssertNil(panel())
+    let report = DiscScanReport(stopReason: "目录未读完", excluded: [.init(name: "00001.mpls", reason: "无法读取")])
+    signals.discScan = report
+    signals.finishReading(chapters: [])
+    try await waitUntil { screen.canControlPlayback }
+    XCTAssertEqual(panel()?.report, enabled ? report : nil)
+    signals.discScan = nil
+    XCTAssertNil(panel())
   }
 
   func testDiscSwitchBeforeFirstFrameOfShorterISODoesNotLeakLongerCutPosition() async throws {
