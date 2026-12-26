@@ -517,7 +517,7 @@ enum PlaybackSwitch {
       var stream = try await read.scope.run {
         try await selection.prepareStream(reopening: original.stream.version.identity)
       }
-      stream.discAttempt = original.stream.discAttempt
+      if let attempt = original.stream.discAttempt { stream.applyDiscFallback(attempt, on: connection) }
       var version = original.isAdditionalPart ? original.version : selected
       version.preference = original.version.preference
       return PreparedPlayback(

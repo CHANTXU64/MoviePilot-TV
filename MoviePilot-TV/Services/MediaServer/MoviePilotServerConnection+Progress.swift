@@ -11,6 +11,7 @@ extension MoviePilotServerConnection {
     private let binding: PlaybackScope.Binding
     private var resumedAt: ContinuousClock.Instant?
     let sessionID: String
+    let hasServerSession: Bool
     private var sequence = 0
     private var authorization = UUID()
     private var writeConditions: AnyCancellable?
@@ -32,7 +33,9 @@ extension MoviePilotServerConnection {
       self.client = client
       itemID = version.firstFileID
       sourceID = version.uniqueSourceID ?? info.media_source_id?.nilIfBlank
-      sessionID = info.play_session_id?.nilIfBlank ?? UUID().uuidString
+      let serverSession = info.play_session_id?.nilIfBlank
+      hasServerSession = serverSession != nil
+      sessionID = serverSession ?? UUID().uuidString
       binding = client.scope.binding(for: client.server)
       writeConditions = client.scope.apiService?.automaticWriteConditionsChanged.sink { [weak self] in
         guard let self, !self.hasWriteAccess else { return }

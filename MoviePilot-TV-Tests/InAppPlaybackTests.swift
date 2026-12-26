@@ -34103,6 +34103,32 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(streams.selected.count, 1)
   }
 
+  func testBluRayFallbackRequiresOriginalWritableSessionForResume() async throws {
+    let (coordinator, _, _) = mpPlayback(version: "v3.3.9")
+    coordinator.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
+    let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
+    let session = Self.manifest()
+    for (response, independent) in [
+      (session.replacingOccurrences(of: #""play_session_id":"p42","#, with: ""), true),
+      (session.replacingOccurrences(of: #""session""#, with: #""userdata""#), true),
+      (session, false),
+    ] {
+      PlaybackURLProtocol.stub.configure {
+        $0.browse["mp|detail|42"] =
+          #"{"item_id":"42","item_type":"Movie","title":"电影","tmdb_id":"99","duration_ms":3600000,"resume_position_ms":61000,"media_sources":[{"id":"v42","name":"电影/Bluray","container":"bluray","duration_ms":3600000}]}"#
+        $0.transferHistory = #"[{"id":1,"status":true,"type":"电影","media_source":"themoviedb","media_id":"99","dest_storage":"local","dest_fileitem":{"type":"dir","path":"/library/Movie/"}}]"#
+        $0.discListings["/library/Movie/"] = (403, #"{"detail":"denied"}"#)
+        $0.browse["mp|stream-info|42|v42"] = response
+      }
+      await run(coordinator, target)
+      let playback = try XCTUnwrap(coordinator.session)
+      XCTAssertEqual(playback.playback.stream.discAttempt?.independent, independent)
+      XCTAssertEqual(playback.playback.stream.playSessionID, independent ? nil : "p42")
+      XCTAssertEqual(playback.startSeconds, independent ? 0 : 61)
+      coordinator.endCurrentSession()
+    }
+  }
+
   func testBluRayExplicitLookupBeforeVersionsAndNoStorageForDifferentMovie() async throws {
     let (coordinator, _, streams) = mpPlayback(version: "v3.3.9")
     PlaybackURLProtocol.stub.configure {

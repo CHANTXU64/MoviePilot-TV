@@ -27,6 +27,27 @@ extension PlaybackVersion {
   }
 }
 
+extension PlaybackVersion {
+  /// 直连使用 Emby 原始会话。MP 允许普通流自建会话号，不能据此认领原盘进度。
+  @MainActor func canReportDisc(using reporting: PlaybackReporting) -> Bool {
+    guard uniqueSourceID != nil, source.isBluRayFolder, !isSeparateDisc,
+      reporting.sessionID?.nilIfBlank != nil, reporting.capabilities.contains(.writesProgress) else { return false }
+    switch reporting {
+    case .independent: return true
+    case .withProgress(let reports):
+      return sources.count == 1 && (reports as? MoviePilotServerConnection.ProgressReports)?.hasServerSession == true
+        && reports.writeAuthorization != nil
+    }
+  }
+}
+
+extension PreparedStream {
+  @MainActor mutating func applyDiscFallback(_ attempt: DiscAttempt, on connection: any MediaServerConnection) {
+    let independent = attempt.independent || !connection.usesUserData || !version.canReportDisc(using: reporting)
+    discAttempt = DiscAttempt(independent: independent, fallbackReason: attempt.fallbackReason)
+  }
+}
+
 extension PlaybackPlan {
   static func discOnly(_ item: ServerMediaItem, on connection: any MediaServerConnection) -> Self {
     let version = PlaybackVersion(discOnly: item)
@@ -54,7 +75,7 @@ extension PlaybackPlan {
         return nil
       }
     }
-    guard let reporting = selection.discReporting, reporting.sessionID?.nilIfBlank != nil else { return nil }
+    guard let reporting = selection.discReporting, version.canReportDisc(using: reporting) else { return nil }
     return reporting
   }
 
@@ -66,7 +87,7 @@ extension PlaybackPlan {
         // 原来播的是普通文件或已回退的同版流，不能趁回切重新找盘。
         guard let attempt = previous.discAttempt else { return nil }
         var stream = try await selection.openFile(reopening: previous.file)
-        stream.discAttempt = attempt
+        stream.applyDiscFallback(attempt, on: connection)
         return discPlayback(stream, read: read, transition: transition)
       }
       try await disc.recheck()
@@ -93,7 +114,7 @@ extension PlaybackPlan {
         let original = try await selection.openFile(reopening: version.identity)
         guard original.version.identity == version.identity else { throw DiscError.changed }
         var stream = original
-        stream.discAttempt = DiscAttempt(independent: version.isSeparateDisc, fallbackReason: miss.reason)
+        stream.applyDiscFallback(DiscAttempt(independent: false, fallbackReason: miss.reason), on: connection)
         return discPlayback(stream, read: read, transition: transition)
       } catch is CancellationError { throw CancellationError() }
       catch {

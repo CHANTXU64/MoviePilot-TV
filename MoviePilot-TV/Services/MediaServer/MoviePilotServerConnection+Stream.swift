@@ -242,8 +242,7 @@ extension MoviePilotServerConnection {
       guard info.play_session_id?.nilIfBlank != nil, info.progress_sync_mode == "session",
         version.uniqueSourceID != nil, version.sources.count == 1 else { return nil }
       let (reporting, _) = try await reportingForPlayback(version)
-      guard case .withProgress = reporting else { return nil }
-      return reporting
+      return version.canReportDisc(using: reporting) ? reporting : nil
     }
 
     func prepare() async throws -> PreparedStream {
