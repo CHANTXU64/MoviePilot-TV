@@ -136,6 +136,10 @@ extension BluRayPlaybackTests {
       let bdmv = try XCTUnwrap(root.child("BDMV"))
       tree[film]?["disc\(number)"] = .directory(root)
       tree[root] = ["bdmv": .directory(bdmv)]
+      if number == 1 {
+        tree[root]?["movie.nfo"] = DiscFileItem(storage: "local", path: root.value + "/movie.nfo", type: "file",
+          name: "movie.nfo", size: Int64(bytes.count))
+      }
       tree[bdmv] = [:]
     }
     for number in 0..<3000 {
@@ -154,14 +158,14 @@ extension BluRayPlaybackTests {
     XCTAssertTrue(finder.partial)
     XCTAssertEqual(hits.map(\.root.name), ["DISC1", "DISC2"])
     XCTAssertTrue(hits.allSatisfy { $0.anchor == .parent })
-    XCTAssertEqual(reads, [nfo])
+    XCTAssertEqual(reads.first, nfo)
     XCTAssertEqual(opened.count, 7)
     let hit = try XCTUnwrap(hits.first)
     let outside = try await finder.confirm(hit.root, anchor: hit.anchor, libraries: [])
     XCTAssertFalse(outside)
-    XCTAssertEqual(reads.count, 1)
-    let changed = DiscNFOFinder(query: query, children: { tree[$0] ?? [:] }, read: { _ in
-      Data("<movie><tmdbid>43</tmdbid></movie>".utf8)
+    XCTAssertEqual(reads.count, 2)
+    let changed = DiscNFOFinder(query: query, children: { tree[$0] ?? [:] }, read: { file in
+      file == nfo ? Data("<movie><tmdbid>43</tmdbid></movie>".utf8) : bytes
     })
     let stillMatches = try await changed.confirm(hit.root, anchor: hit.anchor, libraries: [library])
     XCTAssertFalse(stillMatches)

@@ -131,7 +131,7 @@ nonisolated struct DiscNFOQuery: Sendable {
 
 /// 书签只记录相对位置，文件名来自重新枚举的清单。
 nonisolated enum DiscNFOAnchor: String, Sendable, Codable {
-  case root, parent, bdmv
+  case root, parent, bdmv, nestedRoot, nestedBDMV
 }
 
 @MainActor
@@ -219,19 +219,20 @@ final class DiscNFOFinder {
     guard local != false else { return nil }
     let index = try await verify(in: path)
     guard index != false, listings[path] != nil else { return nil }
-    if local == true { return Match(root: root, anchor: .root) }
-    if index == true { return Match(root: root, anchor: .bdmv) }
     if parent != nil && inherited == true { return Match(root: root, anchor: .parent) }
+    if local == true { return Match(root: root, anchor: parent == nil ? .root : .nestedRoot) }
+    if index == true { return Match(root: root, anchor: parent == nil ? .bdmv : .nestedBDMV) }
     return nil
   }
 
   func confirm(_ root: DiscPath, anchor: DiscNFOAnchor, libraries: [DiscPath]) async throws -> Bool {
     guard libraries.contains(where: { root.inside($0) }) else { return false }
-    if anchor == .parent {
+    if anchor == .parent || anchor == .nestedRoot || anchor == .nestedBDMV {
       guard let parent = DiscPath((root.value as NSString).deletingLastPathComponent),
-        libraries.contains(where: { parent.inside($0) }), DiscEdition(root.name).number != nil,
-        try await verify(in: parent) == true else { return false }
-      return try await match(root, parent: parent, inherited: true)?.anchor == anchor
+        libraries.contains(where: { parent.inside($0) }), DiscEdition(root.name).number != nil else { return false }
+      let inherited = try await verify(in: parent)
+      guard inherited != false else { return false }
+      return try await match(root, parent: parent, inherited: inherited)?.anchor == anchor
     }
     return try await match(root)?.anchor == anchor
   }
