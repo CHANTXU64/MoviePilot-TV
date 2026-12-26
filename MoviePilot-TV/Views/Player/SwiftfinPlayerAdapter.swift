@@ -1074,7 +1074,7 @@ final class MediaSession {
       self.isSwitchingItem = false
       if let interruption = self.session.interruption {
         let reason = message ?? interruption.message
-        self.presentInterruption(request.isRestart ? .restartFailed(reason) : .interrupted(reason))
+        self.presentInterruption(request.isRestart && message != nil ? .restartFailed(reason) : .interrupted(reason))
         return
       }
       if case .part = self.pendingSeek {

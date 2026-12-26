@@ -34034,6 +34034,40 @@ extension PlaybackCoordinatorTests {
     }
   }
 
+  func testBluRayCancelDuringRestartKeepsInterruptionAndClearsVersionChoice() async throws {
+    let (coordinator, _, streams) = mpPlayback(version: "v3.3.9")
+    try stubDiscTwoWithDeniedContents()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = """
+        {"item_id":"42","item_type":"Movie","title":"电影","tmdb_id":"42","duration_ms":7100000,
+         "media_sources":[{"id":"main","container":"mkv","duration_ms":7100000},
+                          {"id":"disc","name":"电影/Bluray","container":"bluray","duration_ms":7100000}]}
+        """
+    }
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
+    let session = try XCTUnwrap(coordinator.session)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    let player = screen.enginePlayer
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.finishReading(chapters: [])
+    engine.hasFirstFrame = true
+    try await waitUntil { player.loadReturnedAt != nil }
+    player.clockDidChange(95, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+    session.handleCurrent(.failed(.init(kind: "vodSourceFailed", message: "")))
+    let reason = try XCTUnwrap(screen.interruptionMessage)
+    screen.retryPlayback(versionID: "disc")
+    try await waitUntil { coordinator.discPicker.request != nil }
+    let request = try XCTUnwrap(coordinator.discPicker.request)
+    XCTAssertEqual(request.host, .interruption)
+    coordinator.discPicker.finish(request.id)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(screen.interruptionMessage, reason)
+    XCTAssertNil(screen.interruptionAction)
+    XCTAssertEqual(session.interruption?.position, 95)
+    XCTAssertEqual(streams.selected, ["mp|42|main"])
+  }
+
   func testBluRayDenialAfterDiscSelectionDoesNotOpenOriginalStream() async throws {
     let (coordinator, _, streams) = mpPlayback(version: "v3.3.9")
     try stubDiscTwoWithDeniedContents()

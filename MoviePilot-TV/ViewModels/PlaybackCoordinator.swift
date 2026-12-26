@@ -1947,7 +1947,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       } catch {
         outcome = .failure(error)
       }
-      // 取消只来自新的切换、结束会话或登出：`switchTask` 已归新任务或已清空。
+      // 切换任务被取代时由新任务接管。用户关闭选盘只取消本次选择，仍需通知界面。
       guard let self, let session, !Task.isCancelled else { return }
       session.switchTask = nil
       let result: SwitchResult
@@ -1958,6 +1958,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         case .success(let prepared):
           session.replaceItem(with: prepared, startup: PlaybackStartup(requested: requested))
           result = .switched
+        case .failure(is CancellationError) where request.isRestart:
+          result = .discarded
         case .failure(let error) where session.interruption != nil:
           // 旧文件在准备换集时中断，换集又失败，仍然可以重试旧文件。
           let message = PlaybackError.message(for: error)
