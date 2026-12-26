@@ -24,6 +24,30 @@ nonisolated struct DiscMemory: Codable, Equatable, Sendable {
   let ids: [String: String]
   let location: Data
   let fingerprint: Data
+  var bookmark: Data?
+
+  private func context(profile: String, edition: String) -> Data {
+    var fields = [profile, key.server, key.type, key.item, key.source, key.instance ?? "", key.owner ?? "",
+      location.base64EncodedString(), fingerprint.base64EncodedString(), edition]
+    for id in ids.keys.sorted() { fields += [id, ids[id] ?? ""] }
+    return Self.digest(fields)
+  }
+
+  mutating func seal(_ root: DiscPath, secret: Data, profile: String, edition: String) throws {
+    guard secret.count == 32, !profile.isEmpty, location == Self.digest([root.value]) else { throw DiscError.memory }
+    bookmark = try AES.GCM.seal(Data(root.value.utf8), using: SymmetricKey(data: secret),
+      authenticating: context(profile: profile, edition: edition)).combined
+    guard bookmark != nil else { throw DiscError.memory }
+  }
+
+  func root(secret: Data, profile: String, edition: String, mapped: DiscPath?) -> DiscPath? {
+    guard let bookmark, secret.count == 32, !profile.isEmpty, let box = try? AES.GCM.SealedBox(combined: bookmark),
+      let bytes = try? AES.GCM.open(box, using: SymmetricKey(data: secret),
+        authenticating: context(profile: profile, edition: edition)),
+      let path = DiscPath(String(data: bytes, encoding: .utf8)), Self.digest([path.value]) == location,
+      mapped == nil || mapped == path else { return nil }
+    return path
+  }
 
   static func digest(_ fields: [String]) -> Data {
     var hash = SHA256()
@@ -193,6 +217,7 @@ struct MoviePilotDiscLocator {
     let loader: MoviePilotDiscDirectoryLoader
     let edition: DiscEdition
     let exact: Bool
+    var remembered = false
     var location: Data { DiscMemory.digest([loader.root.value]) }
   }
 
@@ -200,6 +225,7 @@ struct MoviePilotDiscLocator {
   private let access: DiscAccess
   private let owner: APIService
   private let history: APIService?
+  private let readerData: AccountDataScope
   private let delegated: Bool
 
   static func prepare(_ target: VerifiedPlaybackTarget, using api: APIService, proxy: AdminSessionProxy? = nil,
@@ -222,7 +248,8 @@ struct MoviePilotDiscLocator {
     let access = DiscAccess(api: api, owner: owner, scope: target.scope, connection: target.connection, proxy: proxy,
       shared: shared, settings: settings, verify: verify)
     let history = owner.accessPolicy.canViewHistory ? owner : (delegated && api.accessPolicy.canViewHistory ? api : nil)
-    let locator = Self(target: target, access: access, owner: owner, history: history, delegated: delegated)
+    let locator = Self(target: target, access: access, owner: owner, history: history,
+      readerData: api.accountData, delegated: delegated)
     return try await locator.prepare()
   }
 
@@ -260,20 +287,52 @@ struct MoviePilotDiscLocator {
     return (paths, partial || !queue.isEmpty)
   }
 
-  private func locate() async throws -> (candidates: [Candidate], partial: Bool) {
+  private var editionKey: String {
+    let source = target.version.source
+    return DiscMemory.digest([source.discHint.rawName ?? source.name ?? "", source.itemID ?? "",
+      source.container ?? "", source.fileSize.map(String.init) ?? "", source.discHint.path ?? ""]).base64EncodedString()
+  }
+
+  // 代读密钥只进入读盘方的账号分区。切换管理员后不能解开另一位管理员确认的路径。
+  private func sealedMemory(for candidate: Candidate, key: DiscMemory.Key, fingerprint: Data) throws -> DiscMemory {
+    guard let profile = owner.profileKey else { throw DiscError.memory }
+    var record = DiscMemory(key: key, ids: target.ids, location: candidate.location, fingerprint: fingerprint)
+    let secret: Data
+    if let existing = readerData.decoded(Data.self, for: .bluRayBookmarkKey) {
+      secret = existing
+    } else {
+      secret = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+      guard readerData.save(secret, for: .bluRayBookmarkKey) else { throw DiscError.memory }
+    }
+    do { try record.seal(candidate.loader.root, secret: secret, profile: profile, edition: editionKey) }
+    catch { throw DiscError.memory }
+    return record
+  }
+
+  private func locate(saved: DiscMemory?) async throws -> (candidates: [Candidate], partial: Bool) {
     let version = target.version
+    let mapped: DiscPath?
+    if !version.sources.isEmpty, version.source.isBluRayFolder,
+      let path = DiscPath.root(version.source.discHint.path, directory: true) {
+      mapped = try access.settings.mapped(path, server: target.connection.serverName)
+    } else { mapped = nil }
     var candidates: [Candidate] = []
     var seen = Set<DiscPath>()
-    func add(_ root: DiscPath, exact: Bool) async throws {
+    func add(_ root: DiscPath, exact: Bool, remembered: Bool = false) async throws {
       guard seen.insert(root).inserted else { return }
       let edition = DiscEdition(root.name)
       guard !target.edition.conflicts(with: edition),
         let loader = try await MoviePilotDiscDirectoryLoader.locate(root, access: access) else { return }
-      candidates.append(Candidate(loader: loader, edition: edition, exact: exact))
+      candidates.append(Candidate(loader: loader, edition: edition, exact: exact, remembered: remembered))
     }
-    if !version.sources.isEmpty, version.source.isBluRayFolder,
-      let path = DiscPath.root(version.source.discHint.path, directory: true) {
-      let mapped = try access.settings.mapped(path, server: target.connection.serverName)
+    if let saved, let profile = owner.profileKey,
+      let secret = readerData.decoded(Data.self, for: .bluRayBookmarkKey),
+      let root = saved.root(secret: secret, profile: profile, edition: editionKey, mapped: mapped),
+      access.allows(root) {
+      try await add(root, exact: mapped == root, remembered: true)
+      if !candidates.isEmpty { return (candidates, false) }
+    }
+    if let mapped {
       try await add(mapped, exact: true)
       if !candidates.isEmpty && !target.explicit { return (candidates, false) }
     }
@@ -283,14 +342,14 @@ struct MoviePilotDiscLocator {
   }
 
   private func prepare() async throws -> BluRayDisc {
+    let memory = owner.accountData.decoded([DiscMemory].self, for: .bluRayMemory) ?? []
+    let saved = target.explicit ? nil : memory.first { $0.key == target.memoryKey && $0.ids == target.ids }
     let candidates: [Candidate]
     let partial: Bool
     do {
-      (candidates, partial) = try await locate()
+      (candidates, partial) = try await locate(saved: saved)
     } catch { throw try DiscLookupMiss.classify(error) }
     guard !candidates.isEmpty else { throw DiscLookupMiss(reason: .missing) }
-    let memory = owner.accountData.decoded([DiscMemory].self, for: .bluRayMemory) ?? []
-    let saved = memory.first { $0.key == target.memoryKey && $0.ids == target.ids }
     if !target.explicit, !target.version.source.isBluRayFolder, saved == nil {
       throw DiscLookupMiss(reason: .missing)
     }
@@ -299,13 +358,20 @@ struct MoviePilotDiscLocator {
     var remember = false
     var preloaded: DiscSnapshot?
     var confirmed = false
-    if !target.explicit, let saved, let match = candidates.first(where: { $0.location == saved.location }) {
+    if !target.explicit, let saved, let match = candidates.first(where: \.remembered) {
       let snapshot = try await match.loader.load()
-      if await DiscMemory.fingerprint(snapshot) == saved.fingerprint {
+      let fingerprint = await DiscMemory.fingerprint(snapshot)
+      try target.scope.check()
+      guard access.lifetime.valid else { throw DiscError.scope }
+      var current = owner.accountData.decoded([DiscMemory].self, for: .bluRayMemory) ?? []
+      guard current.contains(saved) else { throw CancellationError() }
+      if fingerprint == saved.fingerprint {
         selected = match
         confirmed = true
         preloaded = snapshot
       } else {
+        current.removeAll { $0 == saved }
+        owner.accountData.save(current, for: .bluRayMemory, policy: .maintenance)
         (selected, remember) = try await prompt(candidates, partial: partial)
       }
     } else if !target.explicit, saved == nil, !partial, let only = certain.first, certain.count == 1,
@@ -333,7 +399,7 @@ struct MoviePilotDiscLocator {
       guard access.lifetime.valid else { throw DiscError.scope }
       var current = owner.accountData.decoded([DiscMemory].self, for: .bluRayMemory) ?? []
       current.removeAll { $0.key == key }
-      current.append(DiscMemory(key: key, ids: target.ids, location: selected.location, fingerprint: fingerprint))
+      current.append(try sealedMemory(for: selected, key: key, fingerprint: fingerprint))
       guard owner.accountData.save(Array(current.suffix(128)), for: .bluRayMemory) else {
         throw DiscError.memory
       }
@@ -343,7 +409,7 @@ struct MoviePilotDiscLocator {
 
   private func prompt(_ candidates: [Candidate], partial: Bool) async throws -> (Candidate, Bool) {
     let options = candidates.enumerated().map { index, entry in
-      let source = entry.exact ? "当前版本" : "整理记录"
+      let source = entry.exact ? "当前版本" : (entry.remembered ? "已记忆的位置" : "整理记录")
       let label = entry.edition.displayLabel(for: entry.loader.root.name) + " · \(source) \(index + 1)"
       return DiscPicker.Option(id: entry.id, label: label, canRemember: target.memoryKey != nil && !target.ids.isEmpty)
     }

@@ -33,6 +33,22 @@ extension BluRayPlaybackTests {
       "DISC 2 · 4K · HDR10 · BD66")
   }
 
+  func testRememberedRootIsBoundToMemberReaderAndCurrentVersion() throws {
+    let root = try XCTUnwrap(DiscPath("/private/电影/DISC2"))
+    let secret = Data(repeating: 61, count: 32)
+    var record = DiscMemory(key: .init(server: "S", type: "emby", item: "i", source: "s", instance: "A", owner: "U"),
+      ids: ["tmdb": "42"], location: DiscMemory.digest([root.value]), fingerprint: Data([1]))
+    try record.seal(root, secret: secret, profile: "member", edition: "disc2")
+    let bytes = try JSONEncoder().encode(record)
+    XCTAssertNil(bytes.range(of: Data("DISC2".utf8)))
+    let decoded = try JSONDecoder().decode(DiscMemory.self, from: bytes)
+    XCTAssertEqual(decoded.root(secret: secret, profile: "member", edition: "disc2", mapped: nil), root)
+    XCTAssertNil(decoded.root(secret: secret, profile: "member", edition: "disc2", mapped: DiscPath("/other")))
+    XCTAssertNil(decoded.root(secret: secret, profile: "member", edition: "disc1", mapped: nil))
+    XCTAssertNil(decoded.root(secret: secret, profile: "other", edition: "disc2", mapped: nil))
+    XCTAssertNil(decoded.root(secret: Data(repeating: 1, count: 32), profile: "member", edition: "disc2", mapped: nil))
+  }
+
   func testStorageReferencesCannotEscapeThroughPathsOrAmbiguousEntries() throws {
     let root = try XCTUnwrap(DiscPath("/library/电影"))
     for invalid in ["/", "remote:/library", "local:/library", "/a/../b", "/a/./b", "//host", "/a//b", "/a\\b"] {
