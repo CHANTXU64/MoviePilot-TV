@@ -223,7 +223,6 @@ nonisolated struct SubscriptionCalendarQuery: Hashable, Sendable {
   /// 不包含这一天。
   let end: String
   let targets: [Int: SubscriptionCalendarTarget]
-  let movieDateIsDigitalRelease: Bool
 }
 
 /// 订阅页手上的更新日期。读不到和「没有更新」是两回事，分开记。
@@ -252,7 +251,7 @@ nonisolated struct SubscriptionCalendarItem: Identifiable, Equatable, Sendable {
     case obtained
     /// 昨天或更早播出，还没下载到。
     case missing
-    /// 今天或以后播出，还没下载到。
+    /// 今天或以后播出，还没下载到。没下到的电影过了上映日也算这种。
     case upcoming
   }
 
@@ -269,11 +268,7 @@ nonisolated struct SubscriptionCalendarItem: Identifiable, Equatable, Sendable {
   var id: String { "\(date)|\(card.id)" }
 
   /// 起始集之前的集不要，过滤后没有集的返回空。
-  /// 低于 v3.3.6 的后端电影日期是院线首映日，过去日期不标「未下载」。
-  init?(
-    card: SubscriptionCardItem, airing: SubscriptionAiring, today: String,
-    movieDateIsDigitalRelease: Bool = true
-  ) {
+  init?(card: SubscriptionCardItem, airing: SubscriptionAiring, today: String) {
     self.card = card
     date = airing.date
     if card.isMovie {
@@ -281,7 +276,8 @@ nonisolated struct SubscriptionCalendarItem: Identifiable, Equatable, Sendable {
       episodes = []
       episodeTitle = nil
       missingCount = card.subscribe.hasMovieVersion ? 0 : 1
-      state = missingCount == 0 ? .obtained : (movieDateIsDigitalRelease && date < today) ? .missing : .upcoming
+      // 日期可能是院线首映日，接口不说明是哪一种；刚上映还没有资源，不标「未下载」。
+      state = missingCount == 0 ? .obtained : .upcoming
     } else {
       let progress = SubscriptionEpisodeProgress(card.subscribe, obtained: card.obtainedEpisodes)
       episodes = Set(airing.episodes.filter(progress.covers)).sorted()
@@ -364,17 +360,13 @@ nonisolated struct SubscriptionCalendarSchedule: Equatable, Sendable {
 
   var isEmpty: Bool { days.allSatisfy(\.items.isEmpty) }
 
-  init(
-    cards: [SubscriptionCardItem], airings: [SubscriptionCalendarTarget: [SubscriptionAiring]], today: String,
-    movieDateIsDigitalRelease: Bool = true
-  ) {
+  init(cards: [SubscriptionCardItem], airings: [SubscriptionCalendarTarget: [SubscriptionAiring]], today: String) {
     var items: [String: [SubscriptionCalendarItem]] = [today: []]
     // 试看用的临时订阅不算订阅的更新。
     for card in cards where card.trial == nil {
       for airing in card.subscribe.calendarTarget.flatMap({ airings[$0] }) ?? [] {
         guard SubscriptionCalendarClock.date(fromKey: airing.date) != nil,
-          let item = SubscriptionCalendarItem(
-            card: card, airing: airing, today: today, movieDateIsDigitalRelease: movieDateIsDigitalRelease)
+          let item = SubscriptionCalendarItem(card: card, airing: airing, today: today)
         else { continue }
         items[airing.date, default: []].append(item)
       }

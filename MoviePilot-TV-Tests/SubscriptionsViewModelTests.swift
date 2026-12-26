@@ -472,13 +472,11 @@ final class SubscriptionsViewModelTests: XCTestCase {
     }
   }
 
-  /// 电影日历日期从 v3.3.6 起才是数字发行日；更低版本是院线首映日，过去日期在卡片和日历上都不应报缺资源。
-  func testMovieCalendarPastDateRequiresDigitalReleaseVersion() async {
+  /// 电影日期可能是院线首映日，哪个版本都一样：刚上映的电影在卡片和日历上都不报缺资源。
+  func testRecentlyReleasedMovieIsNotReportedAsMissing() async {
     let activeMovie =
       #"{"id":2,"name":"某片","type":"电影","year":"2026","media_source":"tmdb","media_id":"200","state":"R","execution_status":{"state":"completed","submitted_count":0}}"#
-    for (version, treatsAsOverdue) in [
-      ("v3.2.1", false), ("v3.3.5", false), ("v3.3.6", true), ("v3.3.6-1", true), ("v3.3.7", true),
-    ] {
+    for version in ["v3.2.1", "v3.3.5", "v3.3.6", "v3.3.7"] {
       stub.reset()
       stub.respond("/subscribe", #"{"success":true,"data":[\#(activeMovie)]}"#)
       stub.handler = { path, query in
@@ -490,16 +488,13 @@ final class SubscriptionsViewModelTests: XCTestCase {
       let viewModel = makeViewModel(makeService(version: version))
       await viewModel.loadData()
       await viewModel.loadCalendar()
-      XCTAssertEqual(
-        viewModel.card(id: "2")?.status,
-        treatsAsOverdue ? .noResource(missing: nil) : .waiting(hasVersion: false),
-        version)
+      XCTAssertEqual(viewModel.card(id: "2")?.status, .waiting(hasVersion: false), version)
       guard case .loaded(let schedule) = viewModel.calendar else {
         XCTFail("应加载日历: \(version)")
         continue
       }
       let calendarItem = schedule.days.first { $0.date == "2026-12-20" }?.items.first
-      XCTAssertEqual(calendarItem?.state, treatsAsOverdue ? .missing : .upcoming, version)
+      XCTAssertEqual(calendarItem?.state, .upcoming, version)
     }
   }
 

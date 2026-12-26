@@ -196,32 +196,25 @@ final class SubscriptionStatusTests: XCTestCase {
   func testMovieStatusFollowsReleaseDate() throws {
     XCTAssertEqual(
       status(try movie(), airings: loaded([("2026-12-26", [])], id: 2)), .upcoming(day: "后天", episodes: []))
-    XCTAssertEqual(status(try movie(), airings: loaded([("2026-12-20", [])], id: 2)), .noResource(missing: nil))
-    XCTAssertEqual(status(try movie(), airings: loaded([], id: 2)), .waiting(hasVersion: false))
-
-    // 低于 v3.3.6 的电影日期是院线首映日：未来日期照常显示上映，过去日期不判没有合适资源（即便最近一次搜索添加数为 0）。
+    // 过去的日期可能是院线首映日，搜到 0 个也不判没有合适资源。
     let zeroSearch = try movie(["execution_status": ["state": "completed", "submitted_count": 0]])
-    XCTAssertEqual(
-      SubscriptionStatus.resolve(
-        zeroSearch, downloads: [], airings: loaded([("2026-12-20", [])], id: 2), now: now,
-        movieDateIsDigitalRelease: false),
-      .waiting(hasVersion: false))
-    XCTAssertEqual(
-      SubscriptionStatus.resolve(
-        try movie(), downloads: [], airings: loaded([("2026-12-26", [])], id: 2), now: now,
-        movieDateIsDigitalRelease: false),
-      .upcoming(day: "后天", episodes: []))
-    // 窗口内无日期的老片搜到 0 个仍提醒。
-    XCTAssertEqual(
-      SubscriptionStatus.resolve(
-        zeroSearch, downloads: [], airings: loaded([], id: 2), now: now, movieDateIsDigitalRelease: false),
-      .noResource(missing: nil))
-    // 日历里低版本的过去院线电影不标成未下载。
-    let calendarMovie = SubscriptionCalendarItem(
-      card: card(try movie(), .waiting(hasVersion: false)), airing: airing("2026-12-20"), today: today,
-      movieDateIsDigitalRelease: false)
-    XCTAssertEqual(calendarMovie?.state, .upcoming)
-    XCTAssertNil(calendarMovie?.statusText)
+    for subscribe in [try movie(), zeroSearch] {
+      XCTAssertEqual(status(subscribe, airings: loaded([("2026-12-20", [])], id: 2)), .waiting(hasVersion: false))
+    }
+    // 上映超过一个月，日期已不在查询范围里：搜到 0 个要提醒。
+    XCTAssertEqual(status(try movie(), airings: loaded([], id: 2)), .waiting(hasVersion: false))
+    XCTAssertEqual(status(zeroSearch, airings: loaded([], id: 2)), .noResource(missing: nil))
+  }
+
+  /// 从第 6 集开始订、还没下载：面板只算要下的 7 集，卡片和 Web 一样写 5/12。
+  func testWantedProgressSkipsEpisodesBeforeStart() throws {
+    let late = SubscriptionEpisodeProgress(try show(["total_episode": 12, "start_episode": 6, "lack_episode": 7]))
+    XCTAssertEqual(late.wanted?.completed, 0)
+    XCTAssertEqual(late.wanted?.total, 7)
+    XCTAssertEqual(late.text, "5/12 集")
+    let full = SubscriptionEpisodeProgress(try show(["total_episode": 12, "start_episode": 1, "lack_episode": 5]))
+    XCTAssertEqual(full.wanted?.completed, 7)
+    XCTAssertEqual(full.wanted?.total, 12)
   }
 
   func testSearchStates() throws {
@@ -458,7 +451,8 @@ final class SubscriptionStatusTests: XCTestCase {
     XCTAssertEqual(item(try movie(), airing("2026-12-26"))?.shorterEpisodeTexts, [])
 
     XCTAssertEqual(item(try movie(), airing("2026-12-26"))?.episodeText, "上映")
-    XCTAssertEqual(item(try movie(), airing("2026-12-20"))?.statusText, "未下载")
+    XCTAssertEqual(item(try movie(), airing("2026-12-20"))?.state, .upcoming)
+    XCTAssertNil(item(try movie(), airing("2026-12-20"))?.statusText)
     XCTAssertEqual(
       item(try movie(["best_version": 1, "current_priority": 90]), airing("2026-12-20"))?.state, .obtained)
   }

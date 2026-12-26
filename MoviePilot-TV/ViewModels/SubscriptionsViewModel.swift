@@ -103,12 +103,6 @@ class SubscriptionsViewModel: ObservableObject {
       since: APIService.subscriptionCalendarMinimumVersion, version: apiService.backendVersion)
   }
 
-  /// 日历里的电影日期是否为数字发行日（v3.3.6 起）；更低版本为院线首映日，不据此判没有合适资源。
-  private var movieCalendarDateIsDigitalRelease: Bool {
-    BackendVersionGate.isAvailableForReading(
-      since: APIService.subscriptionMovieDigitalDateMinimumVersion, version: apiService.backendVersion)
-  }
-
   /// 更新日期要重读的时机：订阅有增减、换了季或剧集组，或者过了一天。空表示不用读。
   var calendarKey: SubscriptionCalendarQuery? {
     let subscriptions = movieSubscriptions + tvSubscriptions
@@ -118,8 +112,7 @@ class SubscriptionsViewModel: ObservableObject {
       let end = Self.monday(daysFromToday: Self.calendarDaysAfter + 7, today: today)
     else { return nil }
     let targets = Dictionary(subscriptions.compactMap(\.calendarTarget).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-    return SubscriptionCalendarQuery(
-      today: today, start: start, end: end, targets: targets, movieDateIsDigitalRelease: movieCalendarDateIsDigitalRelease)
+    return SubscriptionCalendarQuery(today: today, start: start, end: end, targets: targets)
   }
 
   /// 往前看一个月、往后看三个月：只订了电影时，上映日往往在一个月以后。
@@ -283,7 +276,6 @@ class SubscriptionsViewModel: ObservableObject {
   /// 用手上的订阅、下载和更新日期重算每张卡。
   private func rebuildCards() {
     let date = now()
-    let movieDateIsDigitalRelease = self.movieCalendarDateIsDigitalRelease
     let newCards = (movieSubscriptions + tvSubscriptions)
       .sorted { ($0.id ?? 0) > ($1.id ?? 0) }
       .map { subscribe in
@@ -293,9 +285,7 @@ class SubscriptionsViewModel: ObservableObject {
           subscribe: subscribe,
           status: trial != nil
             ? .resolve(trial: subscribe, downloads: downloads, now: date)
-            : .resolve(
-              subscribe, downloads: downloads, airings: airings, now: date,
-              movieDateIsDigitalRelease: movieDateIsDigitalRelease, obtained: obtained),
+            : .resolve(subscribe, downloads: downloads, airings: airings, now: date, obtained: obtained),
           trial: trial, obtainedEpisodes: obtained)
       }
     if allCards != newCards {
@@ -308,8 +298,7 @@ class SubscriptionsViewModel: ObservableObject {
     case .loaded(let all):
       .loaded(
         SubscriptionCalendarSchedule(
-          cards: newCards, airings: all, today: SubscriptionCalendarClock.key(for: date),
-          movieDateIsDigitalRelease: movieDateIsDigitalRelease))
+          cards: newCards, airings: all, today: SubscriptionCalendarClock.key(for: date)))
     }
     if calendar != newCalendar { calendar = newCalendar }
     publishCards()

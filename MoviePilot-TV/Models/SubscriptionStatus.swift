@@ -66,6 +66,12 @@ nonisolated struct SubscriptionEpisodeProgress: Hashable, Sendable {
     return "\(completed)/\(total) 集"
   }
 
+  /// 只算起始集之后的，「已下载 0 / 7 集」；和 `text` 不同，跳过的集两边都不计。总集数未知时为空。
+  var wanted: (completed: Int, total: Int)? {
+    guard let total, let completed else { return nil }
+    return (max(0, completed - (start - 1)), max(0, total - (start - 1)))
+  }
+
   /// 要的集都已有任意版本。总集数未知时不下结论。
   var isComplete: Bool {
     guard let total, let completed else { return false }
@@ -418,10 +424,9 @@ nonisolated enum SubscriptionStatus: Equatable, Sendable {
   }
 
   /// 从上到下，先符合的先用。`downloads` 为空表示读不到下载列表。
-  /// `movieDateIsDigitalRelease` 仅在后端 `>= v3.3.6` 时为 true；更低版本的电影日历是院线首映日，不据此判没有合适资源。
   static func resolve(
     _ subscribe: Subscribe, downloads: [SubscriptionDownloadTask]?, airings: SubscriptionAirings, now: Date,
-    movieDateIsDigitalRelease: Bool = true, obtained: Set<Int>? = nil
+    obtained: Set<Int>? = nil
   ) -> SubscriptionStatus {
     if subscribe.state == "S" { return .paused }
     if let progress = SubscriptionDownloadProgress(downloads?.filter { $0.belongs(to: subscribe) } ?? []) {
@@ -446,8 +451,7 @@ nonisolated enum SubscriptionStatus: Equatable, Sendable {
       // 列表比更新日期新：这条还没查过。
       guard let own = subscribe.calendarTarget.flatMap({ all[$0] }) else { return .checking }
       let schedule = SubscriptionSchedule(
-        airings: own, progress: isMovie ? nil : progress, today: SubscriptionCalendarClock.key(for: now),
-        movieDateIsDigitalRelease: movieDateIsDigitalRelease)
+        airings: own, progress: isMovie ? nil : progress, today: SubscriptionCalendarClock.key(for: now))
       if schedule.hasOverdue, !hasVersion, !isUntouched {
         // 站点都连不上时不能说成没有资源。
         if case .failed(let reason)? = search { return .searchFailed(reason: reason) }
@@ -478,16 +482,13 @@ private nonisolated struct SubscriptionSchedule {
   let next: (day: String, episodes: [Int])?
 
   /// `progress` 为空表示电影：订阅还在就是没下到。
-  init(
-    airings: [SubscriptionAiring], progress: SubscriptionEpisodeProgress?, today: String,
-    movieDateIsDigitalRelease: Bool = true
-  ) {
+  init(airings: [SubscriptionAiring], progress: SubscriptionEpisodeProgress?, today: String) {
     guard let progress else {
       let upcoming = airings.first { $0.date >= today }
       next = upcoming.map { (SubscriptionCalendarClock.upcomingText($0.date, today: today), []) }
-      // 低于 v3.3.6 的电影日期是院线首映日：刚上映还没有数字片源，不按逾期也不因搜到 0 个误报没有合适资源。
-      hasOverdue = movieDateIsDigitalRelease && upcoming == nil && !airings.isEmpty
-      hasAllAired = !movieDateIsDigitalRelease && upcoming == nil && !airings.isEmpty
+      // 日期可能是院线首映日，接口不说明是哪一种。上映不到一个月没有资源很正常，不算逾期，搜到 0 个也不提醒。
+      hasOverdue = false
+      hasAllAired = upcoming == nil && !airings.isEmpty
       missing = nil
       return
     }

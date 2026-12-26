@@ -4268,8 +4268,6 @@ class APIService: ObservableObject {
 
   /// 订阅日历的起始版本。
   nonisolated static let subscriptionCalendarMinimumVersion = "v3.2.1"
-  /// 日历里电影日期改为优先取数字发行日的起始版本；更低版本给的是院线首映日。
-  nonisolated static let subscriptionMovieDigitalDateMinimumVersion = "v3.3.6"
   /// 订阅活动的起始版本。
   nonisolated static let subscriptionActivityMinimumVersion = "v3.1.5"
 

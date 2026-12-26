@@ -282,15 +282,14 @@ struct SubscriptionStatusSheet: View {
   @ViewBuilder
   private var episodes: some View {
     if !shown.isMovie {
-      let progress = SubscriptionEpisodeProgress(subscribe)
       let display = model.episodeDisplay(for: shown)
-      if let completed = progress.completed, let total = progress.total {
+      if let wanted = SubscriptionEpisodeProgress(subscribe).wanted {
         VStack(alignment: .leading, spacing: 20) {
           HStack(alignment: .firstTextBaseline) {
             Text("剧集").font(.headline)
             Spacer()
             // 按原样显示，不然上千集会写成「1,177」。
-            Text(verbatim: "已下载 \(completed) / \(total) 集")
+            Text(verbatim: "已下载 \(wanted.completed) / \(wanted.total) 集")
               .font(.caption)
               .foregroundStyle(.secondary)
               .monospacedDigit()
