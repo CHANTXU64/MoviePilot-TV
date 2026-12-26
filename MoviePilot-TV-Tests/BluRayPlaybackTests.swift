@@ -94,16 +94,44 @@ extension BluRayPlaybackTests {
     ] { XCTAssertNil(try record(input).root) }
   }
 
-  private func snapshot(ids: [String], omitInfo: String? = nil, revision: String = "1") -> DiscSnapshot {
+  private func clipInfo(end: Int = 45000) -> Data {
+    // 单个 STC，主视频的四个访问点位于第 0、1、2、3 个包。
+    var data = Data(repeating: 0, count: 120)
+    func word(_ at: Int, _ value: Int) {
+      for i in 0..<4 { data[at + i] = UInt8(truncatingIfNeeded: value >> (24 - 8 * i)) }
+    }
+    data.replaceSubrange(0..<8, with: "HDMV0200".utf8)
+    word(8, 32)
+    word(16, 64)
+    word(32, 22)
+    data[37] = 1
+    data[42] = 1
+    word(54, end)
+    word(64, 52)
+    data[71] = 1
+    data[72] = 0x10
+    data[73] = 0x11
+    word(74, 4)
+    data[79] = 4
+    word(80, 14)
+    word(84, 12)
+    for (index, time) in [0, 22500, 45000, 67500].enumerated() {
+      word(96 + index * 4, (time >> 8) << 17 | index)
+    }
+    return data
+  }
+
+  private func snapshot(ids: [String], omitInfo: String? = nil, revision: String = "1", end: Int = 45000) -> DiscSnapshot {
     var files = [String: DiscEntry]()
     for id in Set(ids) {
       let clip = "\(id).m2ts"
       let info = "\(id).clpi"
       files["bdmv/stream/\(clip)"] = .init(file: .init(storage: "local", path: "/movie/BDMV/STREAM/\(clip)",
-        type: "file", name: clip, size: 24, fileid: revision))
+        type: "file", name: clip, size: 192 * 4, fileid: revision))
       if id != omitInfo {
+        let bytes = clipInfo(end: end)
         files["bdmv/clipinf/\(info)"] = .init(file: .init(storage: "local", path: "/movie/BDMV/CLIPINF/\(info)",
-          type: "file", name: info, size: 4), bytes: Data("HDMV".utf8))
+          type: "file", name: info, size: Int64(bytes.count)), bytes: bytes, evidence: DiscClipEvidence(bytes, size: 192 * 4))
       }
     }
     return .init(files: files, lifetime: DiscLifetime()) { _, _ in throw DiscError.interrupted }
@@ -124,9 +152,19 @@ extension BluRayPlaybackTests {
       DiscClipInfo(clipID: "00001", inTicks: 45000, outTicks: 90000, stcID: 0, connectionCondition: 1),
     ])
     XCTAssertThrowsError(try disc.validate(repeated)) { XCTAssertEqual($0 as? DiscError, .cuts) }
-    XCTAssertThrowsError(try snapshot(ids: ["00001"], omitInfo: "00001").validate(title(["00001"])))
+    XCTAssertNoThrow(try snapshot(ids: ["00001"], end: 90000).validate(repeated))
+    XCTAssertNil(DiscClipEvidence(Data("HDMV".utf8), size: 24))
+    let missing = snapshot(ids: ["00001"], omitInfo: "00001")
+    XCTAssertThrowsError(try missing.validate(title(["00001"])))
+    try missing.measurements.record("00001", start: 2000, seconds: 1)
+    XCTAssertThrowsError(try missing.validate(title(["00001"])))
+    try missing.measurements.record("00001", start: 0, seconds: 1)
+    XCTAssertNoThrow(try missing.validate(title(["00001"])))
+    XCTAssertThrowsError(try missing.validate(repeated))
     let ids = (1...257).map { String(format: "%05d", $0) }
-    XCTAssertThrowsError(try snapshot(ids: ids).validate(title(ids)))
+    XCTAssertNoThrow(try snapshot(ids: ids).validate(title(ids)))
+    XCTAssertThrowsError(try snapshot(ids: ids, end: 90000).validate(title(ids)))
+    XCTAssertNoThrow(try snapshot(ids: Array(ids.prefix(256)), end: 90000).validate(title(Array(ids.prefix(256)))))
     XCTAssertNoThrow(try disc.validate(title(Array(repeating: "00001", count: 257))))
     let first = await DiscMemory.fingerprint(disc)
     let changed = await DiscMemory.fingerprint(snapshot(ids: ["00001", "00003"], revision: "2"))

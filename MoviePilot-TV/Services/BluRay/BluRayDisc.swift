@@ -47,12 +47,22 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
         main.durationSeconds.isFinite, main.durationSeconds > 0 else {
         throw DiscError.invalidTitle
       }
-      try snapshot.validate(main)
+      try await snapshot.prepareTitle(main)
       return BluRayDisc(snapshot: snapshot, titles: probe.discTitles, main: main, independent: independent, recheck: recheck)
     } onCancel: {
       cancellation.cancel()
       reader.close()
     }
+  }
+
+  func needsMeasurement(_ id: Int) throws -> Bool {
+    guard let title = titles.first(where: { $0.id == id }) else { throw DiscError.invalidTitle }
+    return try !snapshot.unresolved(title).isEmpty
+  }
+
+  func prepareTitle(_ id: Int) async throws {
+    guard let title = titles.first(where: { $0.id == id }) else { throw DiscError.invalidTitle }
+    try await snapshot.prepareTitle(title)
   }
 
   func title(id: Int?) throws -> TitleInfo {

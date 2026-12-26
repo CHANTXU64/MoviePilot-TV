@@ -168,6 +168,7 @@ nonisolated struct DiscEntry: Sendable {
   let file: DiscFileItem
   let revision = DiscRevision()
   var bytes: Data?
+  var evidence: DiscClipEvidence?
 }
 
 nonisolated struct DiscSnapshot: Sendable {
@@ -175,21 +176,7 @@ nonisolated struct DiscSnapshot: Sendable {
   let lifetime: DiscLifetime
   let open: @MainActor @Sendable (DiscFileItem, MPStorageTransfer.Video) async throws -> Void
 
-  func validate(_ title: TitleInfo) throws {
-    guard !title.clips.isEmpty else { throw DiscError.invalidTitle }
-    var intervals = [String: (UInt64, UInt64, Int)]()
-    for clip in title.clips {
-      let id = clip.clipID.lowercased()
-      guard let segment = files["bdmv/stream/\(id).m2ts"], segment.file.isReadable,
-        clip.outTicks > clip.inTicks else { throw DiscError.invalidTitle }
-      guard files["bdmv/clipinf/\(id).clpi"]?.bytes?.starts(with: "HDMV".utf8) == true else { throw DiscError.cuts }
-      // 公开的标题信息没有逐段裁剪结果。同一片段用不同区间时，整段回放会重复内容。
-      let interval = (clip.inTicks, clip.outTicks, clip.stcID)
-      if let previous = intervals.updateValue(interval, forKey: id), previous != interval { throw DiscError.cuts }
-    }
-    // 引擎超出不同片段上限后不裁剪。没有足够信息证明裁剪正确时不发布该时间轴。
-    guard intervals.count <= 256 else { throw DiscError.cuts }
-  }
+  let measurements = DiscClipMeasurements()
 }
 
 struct MoviePilotDiscDirectoryLoader {
@@ -214,7 +201,18 @@ struct MoviePilotDiscDirectoryLoader {
     for (key, file) in try await access.children(path) where file.type == "file" && key.hasSuffix(suffix) {
       entries["bdmv/\(folder)/\(key)"] = DiscEntry(file: file)
     }
-    guard !entries.isEmpty else { throw DiscError.malformed }
+    guard folder == "clipinf" || !entries.isEmpty else { throw DiscError.malformed }
+    return entries
+  }
+
+  @concurrent private static func index(_ metadata: [String: DiscEntry], streams: [String: DiscEntry]) async -> [String: DiscEntry] {
+    var entries = metadata.merging(streams) { first, _ in first }
+    for (key, entry) in metadata where key.hasSuffix(".clpi") {
+      if Task.isCancelled { break }
+      let clip = entry.file.name.dropLast(5).lowercased()
+      guard let size = streams["bdmv/stream/\(clip).m2ts"]?.file.size, let data = entry.bytes else { continue }
+      entries[key]?.evidence = DiscClipEvidence(data, size: size)
+    }
     return entries
   }
 
@@ -254,7 +252,9 @@ struct MoviePilotDiscDirectoryLoader {
       entries["bdmv/movieobject.bdmv"]?.bytes?.starts(with: "MOBJ".utf8) == true,
       videos.values.contains(where: { $0.file.isReadable }) else { throw DiscError.malformed }
     try Task.checkCancellation()
-    return DiscSnapshot(files: entries.merging(videos) { first, _ in first }, lifetime: access.lifetime) { file, video in
+    let prepared = await Self.index(entries, streams: videos)
+    try Task.checkCancellation()
+    return DiscSnapshot(files: prepared, lifetime: access.lifetime) { file, video in
       guard let listed = videos["bdmv/stream/" + file.name.lowercased()], listed.file.sameFile(as: file)
       else { throw DiscError.scope }
       _ = try await access.download(file, video: video)

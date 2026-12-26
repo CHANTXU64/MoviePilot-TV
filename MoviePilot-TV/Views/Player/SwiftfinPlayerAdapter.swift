@@ -763,7 +763,31 @@ final class MediaSession {
 
   @discardableResult
   func selectDiscTitle(_ id: Int) -> Bool {
-    guard canControlPlayback, !isSeeking, session.selectDiscTitle(id) else { return false }
+    guard canControlPlayback, !isSeeking else { return false }
+    if let disc = session.playback.stream.primary.payload.disc {
+      do {
+        if try disc.needsMeasurement(id) {
+          isSwitchingItem = true
+          nextLookupTask?.cancel()
+          nextLookupTask = Task { [weak self] in
+            var message: String?
+            do { try await disc.prepareTitle(id) }
+            catch { message = error.localizedDescription }
+            guard let self, !Task.isCancelled else { return }
+            self.nextLookupTask = nil
+            self.isSwitchingItem = false
+            guard self.session.playback.stream.primary.payload.disc === disc, !self.isStopped else { return }
+            if let message { self.commandError = message }
+            else { self.selectDiscTitle(id) }
+          }
+          return true
+        }
+      } catch {
+        commandError = error.localizedDescription
+        return false
+      }
+    }
+    guard session.selectDiscTitle(id) else { return false }
     playbackItem?.resetSubtitleSelection()
     // 副标题里改的比例只在当时有效，回到正片恢复这部片的选择。
     videoScale = session.rememberedVideoScale ?? .original
