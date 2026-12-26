@@ -37,11 +37,8 @@ nonisolated struct SubscriptionStatusExplanation: Equatable, Sendable {
     case .downloading(let progress) where progress.isPaused: "下载器里的任务已暂停，继续下载后才会入库。"
     case .downloading(let progress): (progress.timeLeft.map { "还剩 \($0)。" } ?? "") + "下载完成后会自动整理入库。"
     case .submitted: "资源已经交给下载器，现在看不到下载进度。"
-    case .upcoming:
-      // 刚建好还没搜过的订阅（`N`）不查缺集，不能说都下好了。
-      !card.isMovie && card.subscribe.state != "N" && (SubscriptionEpisodeProgress(card.subscribe).completed ?? 0) > 0
-        ? "已播出的集都已下载。有资源后会自动下载。" : "有资源后会自动下载。"
-    case .paused: "暂停期间不会搜索和下载。"
+    case .upcoming: Self.upcoming(card)
+    case .paused: "已暂停自动搜索。手动搜索仍可下载，已有下载不受影响。"
     case .pending: "剧集信息还不完整，暂时不会算作完成。有资源仍会下载。"
     case .waiting(hasVersion: true):
       (card.subscribe.best_version ?? 0) > 0
@@ -53,13 +50,21 @@ nonisolated struct SubscriptionStatusExplanation: Equatable, Sendable {
     }
   }
 
+  private static func upcoming(_ card: SubscriptionCardItem) -> String {
+    let progress = SubscriptionEpisodeProgress(card.subscribe, obtained: card.obtainedEpisodes)
+    let ready = !card.isMovie && card.subscribe.state != "N" && progress.isExact && (progress.completed ?? 0) > 0
+    return ready ? "已播出的集都已下载。有资源后会自动下载。" : "有资源后会自动下载。"
+  }
+
   private static func noResource(
     _ missing: SubscriptionMissingEpisodes?, latestSearch: SubscriptionActivityEvent?
   ) -> String {
     var sentences: [String] = []
     if let missing {
-      let episodes = missing.isExact
-        ? SubscriptionEpisodeText.list(missing.numbers) : "有 \(missing.numbers.count) 集"
+      let episodes = switch missing {
+      case .exact(let numbers): SubscriptionEpisodeText.list(numbers)
+      case .atLeast(let count, _): "至少有 \(count) 集"
+      }
       sentences.append("\(episodes)已经播出，还没有下载到。")
     }
     if let unsuitable = unsuitable(latestSearch) {
@@ -180,15 +185,13 @@ nonisolated struct SubscriptionEpisodeGrid: Equatable, Sendable {
     _ subscribe: Subscribe, airDates: [Int: String], obtained: Set<Int>?, missing: SubscriptionMissingEpisodes? = nil,
     today: String
   ) {
-    let progress = SubscriptionEpisodeProgress(subscribe)
-    let hasVerifiedLibraryEpisodes =
-      obtained?.contains { progress.covers($0) && !progress.recorded.contains($0) } == true
+    let progress = SubscriptionEpisodeProgress(subscribe, obtained: obtained)
     guard subscribe.type == "电视剧", let total = progress.total, progress.start <= total,
-      progress.isExact || hasVerifiedLibraryEpisodes
+      progress.isExact || progress.isComplete
     else { return nil }
-    let lastAired = missing?.numbers.max() ?? 0
+    let lastAired = missing?.lastAired ?? 0
     let all = (progress.start...total).map { episode -> Cell in
-      if progress.recorded.contains(episode) || obtained?.contains(episode) == true {
+      if progress.has(episode) {
         return Cell(id: episode, state: .obtained)
       }
       guard let date = airDates[episode], !date.isEmpty else {

@@ -3874,7 +3874,10 @@ class APIService: ObservableObject {
   /// - 对应前端: `MoviePilot-Frontend/src/components/dialog/SubscribeHistoryDialog.vue`
   /// - 应用场景: 订阅页的「历史」。
   /// - 备注: 接口只按完成时间排序，同一秒完成的几条在页与页之间可能换位置，重复的只留一条。
-  func fetchSubscriptionHistory(type: SubscriptionHistoryType) async throws -> [SubscriptionHistoryRecord] {
+  /// 删除前核对单条记录时，按原类型读到该编号所在页即可。历史没有按编号查询的接口。
+  func fetchSubscriptionHistory(
+    type: SubscriptionHistoryType, matchingID id: Int? = nil
+  ) async throws -> [SubscriptionHistoryRecord] {
     guard let path = encodeMediaIDPathSegment(type.rawValue) else { throw APIError.invalidURL }
     let pageSize = 200
     var records: [SubscriptionHistoryRecord] = []
@@ -3883,10 +3886,14 @@ class APIService: ObservableObject {
     while true {
       let endpoint = try buildEndpoint(
         path: "/subscribe/history/\(path)", params: ["page": String(page), "count": String(pageSize)])
-      let data = try await bearerRequest(endpoint: endpoint)
+      let data = try await bearerRequest(endpoint: endpoint, semantics: id == nil ? .read : .freshRead)
       let entries = try await decodeOrUnwrap([LossyDecodable<SubscriptionHistoryRecord>].self, from: data)
       let fresh = try LossyDecodable.validValues(entries).filter { ids.insert($0.id).inserted }
-      records += fresh
+      if let id {
+        if let record = fresh.first(where: { $0.id == id }) { return [record] }
+      } else {
+        records += fresh
+      }
       // 不满一页就是到底了；整页都读过说明服务器没按页给，再读也是这些。
       if entries.count < pageSize || fresh.isEmpty { return records }
       page += 1
@@ -4270,12 +4277,11 @@ class APIService: ObservableObject {
   /// - 对应前端: `MoviePilot-Frontend/src/views/subscribe/FullCalendarView.vue`
   /// - 应用场景: 订阅日历、订阅卡片上的「今天更新」，以及判断播出过的集有没有下到。
   /// - 备注: 后端第一次要逐部查元数据，很慢，等待时间和 Web 一样放到 120 秒。
-  func fetchSubscriptionCalendar(start: String, end: String, cacheKey: String) async throws -> [SubscriptionCalendarEvent] {
-    try await sessionCachedValue(
-      sessionScope.subscriptionCalendarCache, key: "\(start)|\(end)|\(cacheKey)"
-    ) { [weak self] in
+  func fetchSubscriptionCalendar(_ query: SubscriptionCalendarQuery) async throws -> [SubscriptionCalendarEvent] {
+    try await sessionCachedValue(sessionScope.subscriptionCalendarCache, key: query) { [weak self] in
       var events: [SubscriptionCalendarEvent] = []
-      var windowStart = start
+      var windowStart = query.start
+      let end = query.end
       while windowStart < end {
         let windowEnd = min(end, SubscriptionCalendarClock.key(byAdding: 93, to: windowStart) ?? end)
         var received = 0
@@ -4285,7 +4291,8 @@ class APIService: ObservableObject {
           let endpoint = try self.buildEndpoint(
             path: "/subscribe/calendar",
             params: ["start": windowStart, "end": windowEnd, "page": String(page), "count": "200"])
-          let data = try await self.bearerRequest(endpoint: endpoint, timeoutInterval: 120)
+          // HTTP 地址不含季号和剧集组；只复用上面按订阅目标隔离的会话缓存。
+          let data = try await self.bearerRequest(endpoint: endpoint, semantics: .freshRead, timeoutInterval: 120)
           let result = try await self.decodeOrUnwrap(SubscriptionCalendarPage.self, from: data)
           events += result.items
           received += result.receivedCount
@@ -4314,8 +4321,8 @@ class APIService: ObservableObject {
 
   /// 一条剧集订阅里已经有下载文件或媒体库文件的集。
   /// - 对应前端: `MoviePilot-Frontend/src/components/dialog/SubscribeFilesDialog.vue`
-  /// - 应用场景: 订阅之前就在媒体库里的集不在订阅记录里，状态面板要靠它才知道是哪几集。
-  func fetchSubscriptionObtainedEpisodes(id: Int) async throws -> Set<Int> {
+  /// - 应用场景: 日历和状态面板补查订阅前就在媒体库里的集。
+  func fetchSubscriptionObtainedEpisodes(_ target: SubscriptionEpisodeFilesTarget) async throws -> Set<Int> {
     struct Files: Decodable {
       struct Episode: Decodable {
         let download: [JSONValue]?
@@ -4323,11 +4330,19 @@ class APIService: ObservableObject {
       }
       let episodes: [String: Episode]
     }
-    let data = try await bearerRequest(endpoint: "/subscribe/files/\(id)")
-    let files = try await decodeOrUnwrap(Files.self, from: data)
-    return Set(files.episodes.compactMap { key, episode in
-      (episode.download ?? []).isEmpty && (episode.library ?? []).isEmpty ? nil : Int(key)
-    })
+    let scope = sessionScope
+    let session = sessionSnapshot()
+    return try await sessionCachedValue(scope.subscriptionFilesCache, key: target) { [weak self] in
+      guard let self else { throw CancellationError() }
+      return try await scope.withSubscriptionFileScan {
+        try self.validateSessionSnapshot(session)
+        let data = try await self.bearerRequest(endpoint: "/subscribe/files/\(target.subscription.id)", semantics: .freshRead)
+        let files = try await self.decodeOrUnwrap(Files.self, from: data)
+        return Set(files.episodes.compactMap { key, episode in
+          (episode.download ?? []).isEmpty && (episode.library ?? []).isEmpty ? nil : Int(key)
+        })
+      }
+    }
   }
 
   /// 全部下载器里正在下载的任务。

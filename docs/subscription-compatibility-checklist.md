@@ -22,16 +22,17 @@
 
 ## 订阅状态与更新日期
 
-订阅页的卡片状态、摘要、日历、历史和状态面板由以下数据得出，都只读。上游改变含义时，TV 会把正常的订阅误报成「没有合适资源」，或者反过来漏报。
+订阅页的卡片状态、摘要、日历、历史和状态面板都依赖下面的接口。上游改变含义时，TV 会把正常的订阅误报成「没有合适资源」，或者反过来漏报。
 
-- 已下载的集：`note` 和 `episode_priority` 只记订阅自己下载的集；订阅之前就在媒体库里的、手动下载的只体现在 `lack_episode`。两边对不上时 TV 不按集号下结论，状态面板改读 `GET /subscribe/files/{id}` 的 `episodes.{集号}.download|library`。
+- 已下载的集以 `note` 和正值 `episode_priority` 为明细。订阅前已有的集可能只体现在 `lack_episode`。扣除起始集前跳过的集后，若总进度仍多于明细，日历和状态面板会用 `GET /subscribe/files/{id}` 的 `episodes.{集号}.download|library` 核对。日历可按最早的空缺分配未定位的集数，必须标明“推测”。卡片和面板只用核实的集号，证据不足时只报至少缺多少集。
 - 最近一次搜索：`execution_status`（v3.0.0 起）结束后以 `state` 为准，进行中以 `phase` 为准，与 Web `subscriptionExecution.ts` 相同；`submitted_count` 从 v3.2.4 起才有，缺失不等于 0。上游新增阶段名时，TV 按「搜索中」显示。
 - 更新日期：`GET /subscribe/calendar`（v3.2.1 起，低版本不请求）。日历和卡片共用这份数据，低版本不显示日历。TV 依赖 `items[].date`、`items[].episodes[].episode_number`、`items[].subscribe.id` 和 `total`，集名 `items[].episodes[].name` 可以没有；读今天前 30 天到后 90 天，接口一次最多给 93 天，所以分两段、每页 200 条读取；起始集之前的集由 TV 用订阅记录的 `start_episode` 去掉。电影日期 v3.3.6 起是数字发行日，更低版本是院线首映日；低于 v3.3.6（或版本未知）时 TV 仍显示未来上映日，但不按过去的院线日期判「没有合适资源」或「未下载」。
 - 最近活动：`GET /subscribe/{id}/activity`（v3.1.5 起，低版本不请求）。TV 依赖 `kind`、`status`、`started_at`、`counts`（`related`、`qualified`、`submitted`、`requested_sites`、`sites`）和 `details` 的 `reason`、`retry_at`、`changes`。都不合适时的具体原因从 v3.3.0 起写在 `reason` 里，TV 按「过滤条件：A（8）；B（4）」拆行，格式变了就原样显示。
-- 下载进度：`GET /download/` 不传 `name`，后端返回全部下载器的任务；TV 按 `media` 的来源编号（旧版 `tmdbid`）和季对到订阅，没有编号时按片名，试看再对 `episode`（`E05`、`E01-E03`）；不看任务的 `username`，管理员能看到的下载不管是谁加的都算。
+- 下载进度取自不带 `name` 的 `GET /download/`，沿用下载管理的可见范围。限本人时只计入 `userid` 或 `username` 与当前用户名一致的任务，全局范围才计入他人的下载。同来源按 `media` 的编号（旧版 `tmdbid`）匹配。跨来源优先核对本机已有的确认映射，冲突或有歧义就排除。无映射时仅在片名、类型和剧集季号都一致时显示进度。缺少编号的旧任务可沿用片名匹配。试看还要对 `episode`（`E05`、`E01-E03`）。展示结果不能用于跳转或写入。
 - 历史：`GET /subscribe/history/{电影|电视剧}`（全部支持版本都有），按完成时间从新到旧，每次进来按每页 200 条把两种类型都读完（不足一页即到底），合在一起排。TV 依赖 `id`（历史编号，和订阅编号不通用）、`date`（完成时间，不是订阅时间）、`filter` 和 `start_episode`（`filter` 以 `tv-episode-trial-` 开头的是 TV 的试看，单独一栏，写成「第 2 季第 5 集」，不给重新订阅）；剧集的 `total_episode`、`lack_episode` 固定为 0。交给下载器就算完成，所以是否下完仍看 `GET /download/`，读不到时不写「已完成」。历史的活动用 `GET /subscribe/{历史编号}/activity?history=true`。接口只按完成时间排序，同一秒完成的几条跨页时可能换位置，这是上游共有的问题，TV 只去掉重复的。
 - 订阅是谁加的：订阅和历史的 `username` 只是一个名字，可能是账号、插件的显示名或外部名字。管理员登录时，TV 用 `GET /user/` 的 `name`、`avatar` 和 `GET /plugin/?state=installed` 的 `plugin_name`、`plugin_icon` 归类，规则同 Web 的 `subscribeSource.ts`；不同的是服务器有两个以上用户就标，不必等列表里出现两个来源。普通用户不请求这两个接口。
-- 历史里的写操作：重新订阅和 Web 一样，把接口给的整条记录原样 `POST /subscribe/`，依赖后端去掉系统字段（`to_public_write_payload`）、把订阅人换成当前账号，已有同一订阅时返回那条的编号。`DELETE /subscribe/history/{id}` 只删记录，不动下载任务和文件。
+- 历史里的写操作：重新订阅和 Web 一样，把接口给的整条记录原样 `POST /subscribe/`，依赖后端去掉系统字段（`to_public_write_payload`）、把订阅人换成当前账号，已有同一订阅时返回那条的编号。历史编号可能被复用，删除前按原类型重新读取历史，确认仍是同一条归档。`DELETE /subscribe/history/{id}` 只接受编号，只删记录，不动下载任务和文件。核对后至删除前的并发替换仍需后端提供条件删除才能完全避免。
+- 重置订阅会将状态改为 `R`，清空订阅的下载记录和洗版进度，解除手动总集数限制。暂停中的订阅重置后也会重新启用。
 
 ## 媒体身份与季号
 

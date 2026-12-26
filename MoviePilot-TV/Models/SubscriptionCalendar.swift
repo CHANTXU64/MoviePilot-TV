@@ -184,6 +184,28 @@ nonisolated struct SubscriptionCalendarPage: Decodable, Sendable {
   }
 }
 
+/// 同一订阅可以改季、剧集组和媒体身份，日期和分集文件都属于修改时的那一版。
+nonisolated struct SubscriptionCalendarTarget: Hashable, Sendable {
+  let id: Int
+  let type: String
+  let identity: MediaIdentity?
+  let season: Int?
+  let episodeGroup: String?
+}
+
+nonisolated extension Subscribe {
+  var calendarTarget: SubscriptionCalendarTarget? {
+    id.map { SubscriptionCalendarTarget(id: $0, type: type, identity: identity, season: season, episodeGroup: episode_group) }
+  }
+}
+
+nonisolated struct SubscriptionCalendarQuery: Hashable, Sendable {
+  let start: String
+  let end: String
+  let targets: [Int: SubscriptionCalendarTarget]
+  let movieDateIsDigitalRelease: Bool
+}
+
 /// 订阅页手上的更新日期。读不到和「没有更新」是两回事，分开记。
 nonisolated enum SubscriptionAirings: Equatable, Sendable {
   /// MoviePilot 版本较旧，没有这个接口。
@@ -191,11 +213,13 @@ nonisolated enum SubscriptionAirings: Equatable, Sendable {
   case loading
   case failed
   /// 查过的订阅都有一项，没有更新日期的是空数组。
-  case loaded([Int: [SubscriptionAiring]])
+  case loaded([SubscriptionCalendarTarget: [SubscriptionAiring]])
 
-  init(events: [SubscriptionCalendarEvent], for subscriptionIDs: some Sequence<Int>) {
-    var airings = Dictionary(subscriptionIDs.map { ($0, [SubscriptionAiring]()) }, uniquingKeysWith: { first, _ in first })
-    for event in events { airings[event.subscriptionID]?.append(event.airing) }
+  init(events: [SubscriptionCalendarEvent], for targets: [Int: SubscriptionCalendarTarget]) {
+    var airings = Dictionary(uniqueKeysWithValues: targets.values.map { ($0, [SubscriptionAiring]()) })
+    for event in events {
+      if let target = targets[event.subscriptionID] { airings[target]?.append(event.airing) }
+    }
     self = .loaded(airings.mapValues { $0.sorted { $0.date < $1.date } })
   }
 }
@@ -204,7 +228,7 @@ nonisolated enum SubscriptionAirings: Equatable, Sendable {
 
 /// 日历里的一张卡：一条订阅在某一天的更新。
 nonisolated struct SubscriptionCalendarItem: Identifiable, Equatable, Sendable {
-  enum State: Hashable, Sendable {
+  enum State: Hashable, Sendable, CaseIterable {
     case obtained
     /// 昨天或更早播出，还没下载到。
     case missing
@@ -216,8 +240,9 @@ nonisolated struct SubscriptionCalendarItem: Identifiable, Equatable, Sendable {
   let date: String
   /// 升序；电影为空。
   let episodes: [Int]
-  /// 没下载到的集数，电影按 1 算。
+  /// 当天还缺几集。只用于日历显示，推测值不参与订阅缺集判定。
   let missingCount: Int
+  let isEstimated: Bool
   let episodeTitle: String?
   let state: State
 
@@ -232,16 +257,20 @@ nonisolated struct SubscriptionCalendarItem: Identifiable, Equatable, Sendable {
     self.card = card
     date = airing.date
     if card.isMovie {
+      isEstimated = false
       episodes = []
       episodeTitle = nil
       missingCount = card.subscribe.hasMovieVersion ? 0 : 1
       state = missingCount == 0 ? .obtained : (movieDateIsDigitalRelease && date < today) ? .missing : .upcoming
     } else {
-      let progress = SubscriptionEpisodeProgress(card.subscribe)
+      let progress = SubscriptionEpisodeProgress(card.subscribe, obtained: card.obtainedEpisodes)
       episodes = Set(airing.episodes.filter(progress.covers)).sorted()
       guard !episodes.isEmpty else { return nil }
       episodeTitle = episodes.count == 1 ? airing.titles[episodes[0]] : nil
-      missingCount = episodes.count { !progress.has($0) }
+      let unconfirmed = episodes.filter { !progress.has($0) }
+      isEstimated = !unconfirmed.isEmpty && !progress.isExact
+      let end = isEstimated ? progress.estimatedThrough : 0
+      missingCount = unconfirmed.count { $0 > end }
       state = missingCount == 0 ? .obtained : date < today ? .missing : .upcoming
     }
   }
@@ -263,10 +292,11 @@ nonisolated struct SubscriptionCalendarItem: Identifiable, Equatable, Sendable {
   }
 
   var statusText: String? {
+    let prefix = isEstimated ? "推测" : ""
     switch state {
-    case .obtained: "已下载"
-    case .missing: missingCount < episodes.count ? "缺 \(missingCount) 集" : "未下载"
-    case .upcoming: nil
+    case .obtained: return prefix + "已下载"
+    case .missing: return prefix + (missingCount < episodes.count ? "缺 \(missingCount) 集" : "未下载")
+    case .upcoming: return nil
     }
   }
 }
@@ -310,13 +340,13 @@ nonisolated struct SubscriptionCalendarSchedule: Equatable, Sendable {
   var isEmpty: Bool { days.allSatisfy(\.items.isEmpty) }
 
   init(
-    cards: [SubscriptionCardItem], airings: [Int: [SubscriptionAiring]], today: String,
+    cards: [SubscriptionCardItem], airings: [SubscriptionCalendarTarget: [SubscriptionAiring]], today: String,
     movieDateIsDigitalRelease: Bool = true
   ) {
     var items: [String: [SubscriptionCalendarItem]] = [today: []]
     // 试看用的临时订阅不算订阅的更新。
     for card in cards where card.trial == nil {
-      for airing in card.subscribe.id.flatMap({ airings[$0] }) ?? [] {
+      for airing in card.subscribe.calendarTarget.flatMap({ airings[$0] }) ?? [] {
         guard SubscriptionCalendarClock.date(fromKey: airing.date) != nil,
           let item = SubscriptionCalendarItem(
             card: card, airing: airing, today: today, movieDateIsDigitalRelease: movieDateIsDigitalRelease)

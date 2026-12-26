@@ -35,6 +35,7 @@ class SubscriptionsViewModel: ObservableObject {
   /// 空表示没有权限读或还没读到，不能当成「没有任务」。
   @Published private(set) var downloads: [SubscriptionDownloadTask]?
   private var airings: SubscriptionAirings
+  private var checkedEpisodes: [SubscriptionEpisodeFilesTarget: Set<Int>] = [:]
   private var trialHolds: Set<EpisodeTrialHold> = []
   /// 订阅加载失败标记（成功空视为有效结果；失败保留旧数组并置位）
   @Published private(set) var subscriptionsLoadError: String?
@@ -62,6 +63,14 @@ class SubscriptionsViewModel: ObservableObject {
       .flatMap(SubscriptionsPageMode.init(rawValue:)) ?? .list
     subscriptionOrigin = apiService.subscriptionOrigin
     airings = Self.supportsCalendar(apiService) ? .loading : .unavailable
+
+    apiService.backendVersionChanges
+      .compactMap { [weak apiService] _ in apiService?.accessPolicy.downloads }
+      .prepend(apiService.accessPolicy.downloads)
+      .removeDuplicates()
+      .dropFirst()
+      .sink { [weak self] _ in self?.setDownloads(nil) }
+      .store(in: &cancellables)
 
     // 在其他页面订阅、编辑或取消订阅后立即刷新
     NotificationCenter.default.publisher(for: .subscriptionDidUpdate)
@@ -101,13 +110,16 @@ class SubscriptionsViewModel: ObservableObject {
   }
 
   /// 更新日期要重读的时机：订阅有增减、换了季或剧集组，或者过了一天。空表示不用读。
-  var calendarKey: String? {
+  var calendarKey: SubscriptionCalendarQuery? {
     let subscriptions = movieSubscriptions + tvSubscriptions
     guard !subscriptions.isEmpty, Self.supportsCalendar(apiService) else { return nil }
-    let entries = subscriptions.map {
-      "\($0.id ?? 0):\($0.apiMediaId ?? ""):\($0.season.map(String.init) ?? ""):\($0.episode_group ?? "")"
-    }
-    return ([SubscriptionCalendarClock.key(for: now())] + entries).joined(separator: "|")
+    let today = SubscriptionCalendarClock.key(for: now())
+    guard let start = SubscriptionCalendarClock.key(byAdding: -Self.calendarDaysBefore, to: today),
+      let end = SubscriptionCalendarClock.key(byAdding: Self.calendarDaysAfter, to: today)
+    else { return nil }
+    let targets = Dictionary(subscriptions.compactMap(\.calendarTarget).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+    return SubscriptionCalendarQuery(
+      start: start, end: end, targets: targets, movieDateIsDigitalRelease: movieCalendarDateIsDigitalRelease)
   }
 
   /// 往前看一个月、往后看三个月：只订了电影时，上映日往往在一个月以后。
@@ -123,16 +135,17 @@ class SubscriptionsViewModel: ObservableObject {
       return true
     }
     let session = apiService.sessionSnapshot()
-    let ids = (movieSubscriptions + tvSubscriptions).compactMap(\.id)
-    let today = SubscriptionCalendarClock.key(for: now())
-    guard let start = SubscriptionCalendarClock.key(byAdding: -Self.calendarDaysBefore, to: today),
-      let end = SubscriptionCalendarClock.key(byAdding: Self.calendarDaysAfter, to: today)
-    else { return true }
-    if case .loaded = airings {} else { setAirings(.loading) }
+    let hasUsableDates: Bool
+    if case .loaded(let all) = airings {
+      hasUsableDates = key.targets.values.contains { all[$0] != nil }
+    } else {
+      hasUsableDates = false
+    }
+    if !hasUsableDates { setAirings(.loading) }
     do {
-      let events = try await apiService.fetchSubscriptionCalendar(start: start, end: end, cacheKey: key)
+      let events = try await apiService.fetchSubscriptionCalendar(key)
       guard !Task.isCancelled, apiService.isSessionUnchanged(from: session), calendarKey == key else { return true }
-      setAirings(SubscriptionAirings(events: events, for: ids))
+      setAirings(SubscriptionAirings(events: events, for: key.targets))
     } catch {
       guard !(error is CancellationError), !Task.isCancelled,
         apiService.isSessionUnchanged(from: session), calendarKey == key
@@ -153,18 +166,63 @@ class SubscriptionsViewModel: ObservableObject {
     rebuildCards()
   }
 
+  /// 只查日历里有更新、且订阅进度多于集号明细的剧。核对结果不改变任务的键。
+  var calendarFileTargets: [SubscriptionEpisodeFilesTarget] {
+    guard pageMode == .calendar, case .loaded(let dates) = airings else { return [] }
+    return allCards.compactMap { card in
+      guard card.trial == nil, let target = SubscriptionEpisodeFilesTarget(card.subscribe),
+        dates[target.subscription]?.contains(where: { $0.episodes.contains(where: target.progress.covers) }) == true
+      else { return nil }
+      return target
+    }
+  }
+
+  /// 文件详情会扫描媒体库，和 Web 一样最多同时补查两部，每部读完即可显示。
+  func loadCalendarFiles(_ targets: [SubscriptionEpisodeFilesTarget]) async {
+    guard !targets.isEmpty else { return }
+    await withTaskGroup(of: Void.self) { group in
+      for (index, target) in targets.enumerated() {
+        if index >= SessionScope.subscriptionFileLimit { await group.next() }
+        guard !Task.isCancelled, pageMode == .calendar else { return }
+        group.addTask { [weak self] in _ = await self?.loadEpisodeFiles(target) }
+      }
+    }
+  }
+
+  /// 面板单独核对时也同步卡片、缺集说明和日历。
+  func loadEpisodeFiles(_ target: SubscriptionEpisodeFilesTarget) async -> Set<Int>? {
+    let session = apiService.sessionSnapshot()
+    guard let files = try? await apiService.fetchSubscriptionObtainedEpisodes(target),
+      !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return nil }
+    if let latest = tvSubscriptions.first(where: { $0.id == target.subscription.id }),
+      SubscriptionEpisodeFilesTarget(latest) == target, checkedEpisodes[target] != files {
+      checkedEpisodes[target] = files
+      rebuildCards()
+    }
+    return files
+  }
+
   /// 读下载进度。没有权限时不请求；读失败时留着上一次的，等下一轮再读：清掉会让「下载中」变成别的状态，
   /// 正在看的那一格还会因此收起。
   func refreshDownloads() async {
-    guard apiService.accessPolicy.downloads != .unavailable else {
+    let scope = apiService.accessPolicy.downloads
+    guard scope != .unavailable else {
       setDownloads(nil)
       return
     }
     let session = apiService.sessionSnapshot()
     do {
       let tasks = try await apiService.fetchSubscriptionDownloads()
-      guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
-      setDownloads(tasks)
+      try apiService.validateSessionSnapshot(session)
+      let policy = apiService.accessPolicy
+      guard policy.downloads == scope else { return }
+      let visible = tasks.filter { policy.canViewDownload(userid: $0.userid, username: $0.username) }
+      let matched = apiService.supportsSharedMediaMapping && !visible.isEmpty
+        ? await apiService.mediaMappingStore.matchingSubscriptionDownloads(visible, serverKey: apiService.baseURL)
+        : visible
+      guard !Task.isCancelled, apiService.isSessionUnchanged(from: session),
+        apiService.accessPolicy.downloads == scope else { return }
+      setDownloads(matched)
     } catch {
       guard !(error is CancellationError), !Task.isCancelled else { return }
       Logger.debug("读取订阅的下载进度失败: \(error)")
@@ -212,7 +270,9 @@ class SubscriptionsViewModel: ObservableObject {
 
   /// 播出过却没下载到的集。只看更新日期，和现在是暂停还是搜索中无关。
   func missingEpisodes(of subscribe: Subscribe) -> SubscriptionMissingEpisodes? {
-    SubscriptionMissingEpisodes(of: subscribe, airings: airings, now: now())
+    SubscriptionMissingEpisodes(
+      of: subscribe, airings: airings, now: now(),
+      obtained: SubscriptionEpisodeFilesTarget(subscribe).flatMap { checkedEpisodes[$0] })
   }
 
   /// 用手上的订阅、下载和更新日期重算每张卡。
@@ -223,14 +283,15 @@ class SubscriptionsViewModel: ObservableObject {
       .sorted { ($0.id ?? 0) > ($1.id ?? 0) }
       .map { subscribe in
         let trial = EpisodeTrialHold.state(of: subscribe, in: trialHolds)
+        let obtained = SubscriptionEpisodeFilesTarget(subscribe).flatMap { checkedEpisodes[$0] }
         return SubscriptionCardItem(
           subscribe: subscribe,
           status: trial != nil
             ? .resolve(trial: subscribe, downloads: downloads, now: date)
             : .resolve(
               subscribe, downloads: downloads, airings: airings, now: date,
-              movieDateIsDigitalRelease: movieDateIsDigitalRelease),
-          trial: trial)
+              movieDateIsDigitalRelease: movieDateIsDigitalRelease, obtained: obtained),
+          trial: trial, obtainedEpisodes: obtained)
       }
     if allCards != newCards {
       subscriberNames = Set(newCards.compactMap { SubscriberBadges.name(of: $0.subscribe) })
@@ -271,6 +332,7 @@ class SubscriptionsViewModel: ObservableObject {
   @discardableResult
   func refreshSubscriptions(forceRefresh: Bool = false) async -> Bool {
     guard apiService.accessPolicy.canViewSubscriptions else {
+      checkedEpisodes.removeAll()
       if !movieSubscriptions.isEmpty { movieSubscriptions = [] }
       if !tvSubscriptions.isEmpty { tvSubscriptions = [] }
       rebuildCards()
@@ -296,6 +358,8 @@ class SubscriptionsViewModel: ObservableObject {
       // 订阅名也进搜索补全，但只记这个账号真正看得到的类型：无权查看的订阅名不能进补全库。
       apiService.accountData.collectSearchNames((newMovies + newTVs).map(\.name), tier: .personal)
       if self.tvSubscriptions != newTVs {
+        let targets = Set(newTVs.compactMap(SubscriptionEpisodeFilesTarget.init))
+        checkedEpisodes = checkedEpisodes.filter { targets.contains($0.key) }
         self.tvSubscriptions = newTVs
       }
       // 列表没变也重算：过了零点「明天更新」要变成「今天更新」。

@@ -35,6 +35,7 @@ struct SubscriptionsView: View {
   }
 
   var body: some View {
+    let fileTargets = calendarFileTargets
     NavigationStack(path: $navigationCoordinator.path) {
       grid
         .task(id: isSelected) {
@@ -72,6 +73,11 @@ struct SubscriptionsView: View {
               try? await Task.sleep(for: .seconds(delay))
               guard !Task.isCancelled, await !viewModel.loadCalendar() else { return }
             }
+          }
+        }
+        .task(id: fileTargets) {
+          await SessionOperation.$isBackground.withValue(true) {
+            await viewModel.loadCalendarFiles(fileTargets)
           }
         }
         // 每次进来读一遍最新的：切到历史、从别的 Tab 或后台回来。
@@ -153,6 +159,10 @@ struct SubscriptionsView: View {
   }
 
   private var showsHistory: Bool { isSelected && scenePhase == .active && mode == .history }
+
+  private var calendarFileTargets: [SubscriptionEpisodeFilesTarget] {
+    isSelected && scenePhase == .active && mode == .calendar ? viewModel.calendarFileTargets : []
+  }
 
   /// 海报墙只接受更新的列表。订阅和历史轮流用同一个海报墙，换回来的那份要先换新代际，
   /// 否则图片不加载，也只显示前几排。
@@ -582,7 +592,7 @@ private struct SubscriptionGridCard: View, Equatable {
         bottomLeftText: airing.episodeText,
         bottomLeftShorterTexts: airing.shorterEpisodeTexts,
         bottomLeftSecondaryText: airing.statusText,
-        bottomLeftIcon: airing.state == .obtained ? AppSymbol.subscriptionObtained : nil,
+        bottomLeftIcon: airing.state == .obtained && !airing.isEstimated ? AppSymbol.subscriptionObtained : nil,
         emphasizesStatus: airing.state == .missing,
         subscriber: subscriber,
         dimsPoster: dimsPoster,

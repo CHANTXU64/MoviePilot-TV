@@ -25,39 +25,55 @@ final class SubscriptionStatusSheetViewModel: ObservableObject {
   var hasMore: Bool { cursor != nil }
   @Published private(set) var airDates: [Int: String] = [:]
   @Published private(set) var obtainedEpisodes: Set<Int>?
+  /// 只有能画出整份格子时才替换。旧集号只作展示，不能拼接新进度。
+  private struct EpisodeSnapshot {
+    let subscribe: Subscribe
+    let obtained: Set<Int>?
+    let missing: SubscriptionMissingEpisodes?
 
-  private struct EpisodeFilesTarget: Equatable {
-    let id: Int
-    let identity: MediaIdentity?
-    let season: Int?
-    let episodeGroup: String?
+    func covers(_ target: SubscriptionEpisodeFilesTarget) -> Bool {
+      subscribe.calendarTarget == target.subscription
+        && max(1, subscribe.start_episode ?? 1) == target.progress.start
+        && subscribe.total_episode == target.progress.total
+    }
   }
+  private var episodeSnapshot: EpisodeSnapshot?
 
   private struct AirDatesTarget: Equatable {
     let tmdbID: Int
     let season: Int
     let episodeGroup: String?
+
+    init?(_ subscribe: Subscribe) {
+      guard let identity = subscribe.identity, identity.source == MediaSource.tmdb.rawValue,
+        let id = Int(identity.mediaId), let season = MediaIdentifier.validSeason(subscribe.season)
+      else { return nil }
+      tmdbID = id
+      self.season = season
+      episodeGroup = subscribe.episode_group
+    }
   }
 
-  private let apiService: APIService
+  private let subscriptions: SubscriptionsViewModel
+  private var apiService: APIService { subscriptions.apiService }
   private let subscriber: String?
   private let isHistory: Bool
   private let now: () -> Date
   private var events: [SubscriptionActivityEvent] = []
-  private var episodeFilesTarget: EpisodeFilesTarget?
+  private var episodeFilesTarget: SubscriptionEpisodeFilesTarget?
   private var airDatesTarget: AirDatesTarget?
 
   private static let pageSize = 100
 
   init(
-    apiService: APIService, subscriber: String?, isHistory: Bool = false, now: @escaping () -> Date = Date.init
+    subscriptions: SubscriptionsViewModel, subscriber: String?, isHistory: Bool = false, now: @escaping () -> Date = Date.init
   ) {
-    self.apiService = apiService
+    self.subscriptions = subscriptions
     self.subscriber = subscriber
     self.isHistory = isHistory
     self.now = now
     activityState = BackendVersionGate.isAvailableForReading(
-      since: APIService.subscriptionActivityMinimumVersion, version: apiService.backendVersion)
+      since: APIService.subscriptionActivityMinimumVersion, version: subscriptions.apiService.backendVersion)
       ? .loading : .unsupported
   }
 
@@ -143,45 +159,70 @@ final class SubscriptionStatusSheetViewModel: ObservableObject {
     }
   }
 
+  /// 优先用最新进度。重置、切换订阅目标或修改集数范围都不能沿用旧格子。
+  func episodeDisplay(for card: SubscriptionCardItem) -> (grid: SubscriptionEpisodeGrid, isPrevious: Bool)? {
+    guard !isHistory, card.subscribe.calendarTarget != nil else { return nil }
+    let subscribe = card.subscribe
+    let target = SubscriptionEpisodeFilesTarget(subscribe)
+    let files = card.obtainedEpisodes ?? (target == episodeFilesTarget ? obtainedEpisodes : nil)
+    let dates = AirDatesTarget(subscribe) == airDatesTarget ? airDates : [:]
+    let today = SubscriptionCalendarClock.key(for: now())
+    if let current = SubscriptionEpisodeGrid(
+      subscribe, airDates: dates, obtained: files, missing: subscriptions.missingEpisodes(of: subscribe), today: today)
+    {
+      return (current, false)
+    }
+    guard let target, let snapshot = episodeSnapshot, snapshot.covers(target),
+      let previous = SubscriptionEpisodeGrid(
+        snapshot.subscribe, airDates: dates, obtained: snapshot.obtained, missing: snapshot.missing, today: today)
+    else { return nil }
+    return (previous, true)
+  }
+
   private func loadEpisodes(_ subscribe: Subscribe) async {
-    guard subscribe.type == "电视剧", let id = subscribe.id else {
+    guard !Task.isCancelled else { return }
+    guard subscribe.type == "电视剧", subscribe.calendarTarget != nil else {
       episodeFilesTarget = nil
+      obtainedEpisodes = nil
       airDatesTarget = nil
-      if obtainedEpisodes != nil { obtainedEpisodes = nil }
+      episodeSnapshot = nil
       if !airDates.isEmpty { airDates = [:] }
       return
     }
-    let session = apiService.sessionSnapshot()
-    let filesTarget = EpisodeFilesTarget(
-      id: id, identity: subscribe.identity, season: subscribe.season, episodeGroup: subscribe.episode_group)
-    if SubscriptionEpisodeProgress(subscribe).isExact {
-      episodeFilesTarget = nil
-      if obtainedEpisodes != nil { obtainedEpisodes = nil }
+    let filesTarget = SubscriptionEpisodeFilesTarget(subscribe)
+    if episodeFilesTarget != filesTarget { obtainedEpisodes = nil }
+    episodeFilesTarget = filesTarget
+    if let filesTarget {
+      if episodeSnapshot?.covers(filesTarget) == false { episodeSnapshot = nil }
     } else {
-      if episodeFilesTarget != filesTarget {
-        episodeFilesTarget = filesTarget
-        if obtainedEpisodes != nil { obtainedEpisodes = nil }
-      }
-      if let obtained = try? await apiService.fetchSubscriptionObtainedEpisodes(id: id),
-        !Task.isCancelled, apiService.isSessionUnchanged(from: session),
-        episodeFilesTarget == filesTarget, obtainedEpisodes != obtained {
-        obtainedEpisodes = obtained
-      }
+      episodeSnapshot = EpisodeSnapshot(
+        subscribe: subscribe, obtained: nil, missing: subscriptions.missingEpisodes(of: subscribe))
     }
 
-    let target: AirDatesTarget? = if let identity = subscribe.identity,
-      identity.source == MediaSource.tmdb.rawValue,
-      let tmdbID = Int(identity.mediaId),
-      let season = subscribe.season {
-      AirDatesTarget(tmdbID: tmdbID, season: season, episodeGroup: subscribe.episode_group)
-    } else {
-      nil
-    }
+    let target = AirDatesTarget(subscribe)
     if airDatesTarget != target {
       airDatesTarget = target
       if !airDates.isEmpty { airDates = [:] }
     }
-    guard let target,
+    async let files: Void = loadFiles(filesTarget, subscribe: subscribe)
+    await loadAirDates(target)
+    await files
+  }
+
+  private func loadFiles(_ target: SubscriptionEpisodeFilesTarget?, subscribe: Subscribe) async {
+    let session = apiService.sessionSnapshot()
+    guard let target, !Task.isCancelled else { return }
+    guard let obtained = await subscriptions.loadEpisodeFiles(target),
+      !Task.isCancelled, apiService.isSessionUnchanged(from: session), episodeFilesTarget == target else { return }
+    obtainedEpisodes = obtained
+    guard SubscriptionEpisodeProgress(subscribe, obtained: obtained).isExact else { return }
+    episodeSnapshot = EpisodeSnapshot(
+      subscribe: subscribe, obtained: obtained, missing: subscriptions.missingEpisodes(of: subscribe))
+  }
+
+  private func loadAirDates(_ target: AirDatesTarget?) async {
+    let session = apiService.sessionSnapshot()
+    guard let target, !Task.isCancelled,
       let episodes = try? await apiService.fetchTmdbEpisodes(
         tmdbID: target.tmdbID, season: target.season, episodeGroup: target.episodeGroup),
       !Task.isCancelled, apiService.isSessionUnchanged(from: session), airDatesTarget == target

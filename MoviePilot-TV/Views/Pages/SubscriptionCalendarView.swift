@@ -446,7 +446,7 @@ private struct SubscriptionCalendarDayLabel: View {
   /// 一部一个点，每行五个、最多两行；再多就数不过来了，改成一条，按数量分段。
   @ViewBuilder
   private var progress: some View {
-    let states = [SubscriptionCalendarItem.State.obtained, .missing, .upcoming]
+    let states = SubscriptionCalendarItem.State.allCases
       .flatMap { state in items.filter { $0.state == state }.map(\.state) }
     if states.count <= Self.dotsPerRow * 2 {
       VStack(spacing: Self.dotSpacing) {
@@ -466,7 +466,7 @@ private struct SubscriptionCalendarDayLabel: View {
   }
 
   private var bar: some View {
-    let states: [SubscriptionCalendarItem.State] = [.obtained, .missing, .upcoming]
+    let states = SubscriptionCalendarItem.State.allCases
     let segments = states.map { state in (state: state, count: items.count { $0.state == state }) }.filter { $0.count > 0 }
     let spacing: CGFloat = 3
     let unit = (Self.progressWidth - spacing * CGFloat(max(0, segments.count - 1))) / CGFloat(max(1, items.count))

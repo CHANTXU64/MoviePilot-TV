@@ -76,6 +76,10 @@ enum SubscriptionResetConfirmation {
 
   static func message(for subscribe: Subscribe) -> String {
     let season = subscribe.season.map(SubscriptionCancelConfirmation.seasonDisplayText) ?? ""
-    return "《\(subscribe.name)》\(season)的下载记录会清空，媒体库里没有的内容会重新下载。"
+    var message = "《\(subscribe.name)》\(season)的下载记录会清空，未入库的内容可能会重新下载。"
+    if subscribe.state == "S" { message += "订阅会同时启用。" }
+    if (subscribe.best_version ?? 0) > 0 { message += "洗版进度也会清空，已入库的内容可能会重新下载。" }
+    if subscribe.type == "电视剧" { message += "总集数将恢复自动更新。" }
+    return message
   }
 }

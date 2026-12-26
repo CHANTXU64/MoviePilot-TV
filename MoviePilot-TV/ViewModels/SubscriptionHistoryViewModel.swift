@@ -32,7 +32,7 @@ final class SubscriptionHistoryViewModel: ObservableObject {
   /// 只有最后一次读到的才算。
   private var loadID = 0
   /// 这次开始读以后删掉的：读到的可能还是删除前的。
-  private var removedDuringLoad: Set<Int> = []
+  private var removedDuringLoad: [Int: SubscriptionHistoryRecord]?
   private var lastFocusedID: String?
   private var resubscribingRecords: Set<Int> = []
   private var deletingRecords: Set<Int> = []
@@ -61,7 +61,8 @@ final class SubscriptionHistoryViewModel: ObservableObject {
     rebuildCards()
     loadID += 1
     let id = loadID
-    removedDuringLoad = []
+    removedDuringLoad = [:]
+    defer { if id == loadID { removedDuringLoad = nil } }
     let session = apiService.sessionSnapshot()
     do {
       async let shows = fetch(.tv)
@@ -69,7 +70,7 @@ final class SubscriptionHistoryViewModel: ObservableObject {
       let all = try await shows + movies
       guard id == loadID, !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return true }
       records = all
-        .filter { !removedDuringLoad.contains($0.id) }
+        .filter { removedDuringLoad?[$0.id] != $0 }
         .sorted { ($0.subscribe.date ?? "", $0.id) > ($1.subscribe.date ?? "", $1.id) }
       loadError = nil
       rebuildCards()
@@ -144,6 +145,12 @@ final class SubscriptionHistoryViewModel: ObservableObject {
 
   // MARK: - 操作
 
+  /// 历史编号可以复用。确认框和面板只对打开时那份归档有效。
+  func currentCard(for record: SubscriptionHistoryRecord) -> SubscriptionCardItem? {
+    guard let card = allCards.first(where: { $0.history?.id == record.id }), card.history == record else { return nil }
+    return card
+  }
+
   /// 按记录里的设置重新订阅，历史记录还在。同一条正在提交时返回 false。
   func resubscribe(_ record: SubscriptionHistoryRecord) async throws -> Bool {
     guard resubscribingRecords.insert(record.id).inserted else { return false }
@@ -162,7 +169,27 @@ final class SubscriptionHistoryViewModel: ObservableObject {
     defer { deletingRecords.remove(record.id) }
     let session = apiService.sessionSnapshot()
     do {
-      let result = try await apiService.deleteSubscriptionHistory(id: record.id)
+      let result = try await apiService.withVerifiedMutation {
+        guard let type = SubscriptionHistoryType(rawValue: record.subscribe.type),
+          apiService.accessPolicy.canViewSubscriptionList(for: type.rawValue),
+          currentCard(for: record) != nil
+        else { throw APIError.requestRejected("这条历史记录已变化，未执行删除。") }
+        let latest: SubscriptionHistoryRecord?
+        do {
+          latest = try await apiService.fetchSubscriptionHistory(type: type, matchingID: record.id).first
+        } catch {
+          try apiService.validateSessionSnapshot(session)
+          if error is CancellationError { throw error }
+          throw APIError.requestRejected(APIError.readFailureText(
+            error, fallback: "无法核对历史记录，未执行删除。", prefix: "未执行删除。"))
+        }
+        try apiService.validateSessionSnapshot(session)
+        guard latest == record, currentCard(for: record) != nil else {
+          Task { await load() }
+          throw APIError.requestRejected("这条历史记录已删除或已变化，未执行删除。")
+        }
+        return try await apiService.deleteSubscriptionHistory(id: record.id)
+      }
       try apiService.validateSessionSnapshot(session)
       if result.success { remove(record) }
       return result
@@ -176,12 +203,12 @@ final class SubscriptionHistoryViewModel: ObservableObject {
   }
 
   private func remove(_ record: SubscriptionHistoryRecord) {
-    if let index = cards.firstIndex(where: { $0.history?.id == record.id }), lastFocusedID == cards[index].id {
+    if let index = cards.firstIndex(where: { $0.history == record }), lastFocusedID == cards[index].id {
       // 焦点落在补上来的那张；删的是最后一张就往前一张。
       focusTarget = (index + 1 < cards.count ? cards[index + 1] : index > 0 ? cards[index - 1] : nil)?.id
     }
-    removedDuringLoad.insert(record.id)
-    records.removeAll { $0.id == record.id }
+    removedDuringLoad?[record.id] = record
+    records.removeAll { $0 == record }
     rebuildCards()
   }
 }

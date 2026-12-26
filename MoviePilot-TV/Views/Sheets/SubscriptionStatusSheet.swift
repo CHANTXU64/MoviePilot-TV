@@ -49,7 +49,7 @@ struct SubscriptionStatusSheet: View {
     self.subscriber = subscriber
     _model = StateObject(
       wrappedValue: SubscriptionStatusSheetViewModel(
-        apiService: apiService, subscriber: subscriber, isHistory: card.history != nil))
+        subscriptions: viewModel, subscriber: subscriber, isHistory: card.history != nil))
     let policy = apiService.accessPolicy
     _actions = State(initialValue: Self.actions(
       for: card.status, isHistory: card.history != nil, isTrial: card.isTrial,
@@ -72,14 +72,22 @@ struct SubscriptionStatusSheet: View {
     return order.filter { $0 == .detail ? canViewDetails : canSubscribe }
   }
 
-  /// 空表示已经不在订阅里。历史记录不会自己消失，列表重读时用打开时的。
+  /// 历史重读期间保留原列表。编号被另一条记录复用时不能切换到新记录。
   private var current: SubscriptionCardItem? {
-    card.history == nil ? viewModel.card(id: card.id) : history.card(id: card.id) ?? card
+    if let record = card.history { return history.currentCard(for: record) }
+    return viewModel.card(id: card.id)
   }
   private var shown: SubscriptionCardItem { current ?? card }
   private var subscribe: Subscribe { shown.subscribe }
 
+  /// 下载明细和洗版优先级可能变化，即使缺集数和更新时间都没变。
+  private struct RefreshKey: Equatable {
+    let subscription: Subscribe
+    let retry: Int
+  }
+
   var body: some View {
+    let refresh = RefreshKey(subscription: subscribe, retry: activityRetryCount)
     HStack(alignment: .top, spacing: ReadingSheetLayout.columnSpacing) {
       sidebar
         .frame(width: Self.sidebarWidth, alignment: .topLeading)
@@ -93,28 +101,11 @@ struct SubscriptionStatusSheet: View {
     .frame(
       width: ReadingSheetLayout.sheetWidth, height: ReadingSheetLayout.sheetHeight, alignment: .topLeading)
     .defaultFocus($focusedAction, actions.first)
-    .task(id: refreshKey) { await model.load(subscribe) }
+    .onChange(of: card.history != nil && current == nil, initial: true) { _, gone in
+      if gone { dismiss() }
+    }
+    .task(id: refresh) { await model.load(refresh.subscription) }
     .subscriptionHistoryDeletionAlert($deletingCard) { _ in onDeleteRecord() }
-  }
-
-  /// 订阅或最近一次搜索有变化时重读右栏。
-  private var refreshKey: [String] {
-    let search = subscribe.execution_status
-    return [
-      subscribe.type,
-      subscribe.media_source,
-      subscribe.media_id,
-      subscribe.season.map(String.init),
-      subscribe.episode_group,
-      subscribe.total_episode.map(String.init),
-      subscribe.start_episode.map(String.init),
-      subscribe.state,
-      subscribe.last_update,
-      subscribe.lack_episode.map(String.init),
-      search?.updated_at,
-      search?.state,
-      String(activityRetryCount),
-    ].map { $0 ?? "" }
   }
 
   // MARK: - 左栏
@@ -292,10 +283,7 @@ struct SubscriptionStatusSheet: View {
   private var episodes: some View {
     if !shown.isMovie {
       let progress = SubscriptionEpisodeProgress(subscribe)
-      let grid = SubscriptionEpisodeGrid(
-        subscribe, airDates: model.airDates, obtained: model.obtainedEpisodes,
-        missing: card.history == nil ? viewModel.missingEpisodes(of: subscribe) : nil,
-        today: SubscriptionCalendarClock.key(for: Date()))
+      let display = model.episodeDisplay(for: shown)
       if let completed = progress.completed, let total = progress.total {
         VStack(alignment: .leading, spacing: 20) {
           HStack(alignment: .firstTextBaseline) {
@@ -307,7 +295,9 @@ struct SubscriptionStatusSheet: View {
               .foregroundStyle(.secondary)
               .monospacedDigit()
           }
-          if let grid {
+          if let display {
+            let grid = display.grid
+            if display.isPrevious { episodesCaption("以下为上次核对结果") }
             if let missing = grid.missing {
               episodesCaption("缺 \(missing.episodes.count) 集")
               SubscriptionMissingEpisodeCells(missing: missing, columns: grid.columns)

@@ -32,7 +32,11 @@ final class SubscriptionStatusTests: XCTestCase {
   }
 
   private func loaded(_ days: [(String, [Int])], id: Int = 1) -> SubscriptionAirings {
-    .loaded([id: days.map { SubscriptionAiring(date: $0.0, episodes: $0.1) }])
+    let target = SubscriptionCalendarTarget(
+      id: id, type: id == 2 ? "电影" : "电视剧",
+      identity: MediaIdentity(source: "themoviedb", mediaId: id == 2 ? "200" : "100"),
+      season: id == 2 ? nil : 1, episodeGroup: nil)
+    return .loaded([target: days.map { SubscriptionAiring(date: $0.0, episodes: $0.1) }])
   }
 
   private func status(
@@ -88,7 +92,7 @@ final class SubscriptionStatusTests: XCTestCase {
     // 1–4 已下载，5、6 播过了没有；7 今天播，不算缺。
     XCTAssertEqual(
       status(try show(["note": [1, 2, 3, 4], "lack_episode": 8]), airings: airings),
-      .noResource(missing: SubscriptionMissingEpisodes(numbers: [5, 6], isExact: true)))
+      .noResource(missing: SubscriptionMissingEpisodes.exact([5, 6])))
     // 播过的都有了，等今天这集。
     XCTAssertEqual(
       status(try show(["note": Array(1...6), "lack_episode": 6]), airings: airings), .upcoming(day: "今天", episodes: [7]))
@@ -112,8 +116,54 @@ final class SubscriptionStatusTests: XCTestCase {
     guard case .noResource(let missing?) = status(try show(["note": [Int](), "lack_episode": 8]), airings: airings) else {
       return XCTFail("播出 6 集只有 4 集，应提示没有合适资源")
     }
-    XCTAssertEqual(missing.numbers.count, 2)
-    XCTAssertFalse(missing.isExact)
+    XCTAssertEqual(missing, .atLeast(2, through: 6))
+  }
+
+  func testUnidentifiedEpisodesCannotFillAContinuousPrefixInAdditionToKnownEpisodes() throws {
+    let partial = try show(["note": [5], "lack_episode": 8])
+    let dates = loaded([("2026-12-17", [5]), ("2026-12-31", [6])])
+    XCTAssertEqual(status(partial, airings: dates), .noResource(missing: .atLeast(1, through: 5)))
+    let item = card(partial, .checking)
+    let day = try XCTUnwrap(SubscriptionCalendarItem(
+      card: item, airing: airing("2026-12-16", [1]), today: today))
+    XCTAssertTrue(day.isEstimated)
+    XCTAssertEqual(day.statusText, "推测已下载")
+    XCTAssertEqual(day.missingCount, 0)
+    let gap = try XCTUnwrap(SubscriptionCalendarItem(
+      card: item, airing: airing("2026-12-16", [4]), today: today))
+    XCTAssertEqual(gap.statusText, "推测未下载")
+    XCTAssertEqual(gap.state, .missing)
+    XCTAssertEqual(SubscriptionCalendarItem(
+      card: item, airing: airing("2026-12-17", [5]), today: today)?.state, .obtained)
+    XCTAssertNil(SubscriptionEpisodeGrid(partial, airDates: [:], obtained: [1], today: today))
+    let grid = try XCTUnwrap(SubscriptionEpisodeGrid(
+      partial, airDates: [:], obtained: [1, 3, 4], missing: .atLeast(1, through: 5), today: today))
+    XCTAssertEqual(grid.cells.prefix(5).map(\.state), [.obtained, .overdue, .obtained, .obtained, .obtained])
+
+    let laterStart = try show(["start_episode": 3, "note": [5, 8], "lack_episode": 7])
+    XCTAssertEqual(status(laterStart, airings: dates), .noResource(missing: .atLeast(1, through: 5)))
+    let estimate = try XCTUnwrap(SubscriptionCalendarItem(
+      card: card(laterStart, .checking), airing: airing("2026-12-16", [2, 3, 4, 5]), today: today))
+    XCTAssertEqual(estimate.episodes, [3, 4, 5])
+    XCTAssertEqual(estimate.statusText, "推测缺 1 集")
+    let complete = try show(["lack_episode": 0])
+    XCTAssertEqual(status(complete, airings: dates), .waiting(hasVersion: true))
+  }
+
+  func testPausedExplanationAndResetConfirmationDescribeSideEffects() throws {
+    let paused = try show(["state": "S", "best_version": 1])
+    let explanation = SubscriptionStatusExplanation(card(paused, .paused), latestSearch: nil)
+    XCTAssertTrue(explanation.detail.contains("手动搜索"))
+    XCTAssertTrue(explanation.detail.contains("已有下载不受影响"))
+    let reset = SubscriptionResetConfirmation.message(for: paused)
+    XCTAssertTrue(reset.contains("《某剧》第 1 季"))
+    XCTAssertTrue(reset.contains("订阅会同时启用"))
+    XCTAssertTrue(reset.contains("总集数将恢复自动更新"))
+    XCTAssertTrue(reset.contains("洗版进度"))
+    XCTAssertFalse(SubscriptionResetConfirmation.message(for: try movie()).contains("总集数"))
+    let active = SubscriptionResetConfirmation.message(for: try show())
+    XCTAssertFalse(active.contains("启用"))
+    XCTAssertFalse(active.contains("洗版"))
   }
 
   /// 播出过的都有了、后面还没定档：搜不到是正常的，不能报成没有资源。
@@ -125,7 +175,7 @@ final class SubscriptionStatusTests: XCTestCase {
       .waiting(hasVersion: false))
     XCTAssertEqual(
       status(try show(["note": Array(1...5), "lack_episode": 7, "execution_status": search]), airings: airings),
-      .noResource(missing: SubscriptionMissingEpisodes(numbers: [6], isExact: true)))
+      .noResource(missing: SubscriptionMissingEpisodes.exact([6])))
     // 一个日期都没查到的可能早就播完了，照样提醒。
     XCTAssertEqual(
       status(try show(["note": Array(1...5), "lack_episode": 7, "execution_status": search]), airings: loaded([])),
@@ -210,7 +260,7 @@ final class SubscriptionStatusTests: XCTestCase {
   /// 缺哪些集只看更新日期：暂停和搜索中也一样，不然面板里的缺集会跟着状态消失。
   func testMissingEpisodesDoNotDependOnStatus() throws {
     let airings = loaded([("2026-12-17", [6]), ("2026-12-31", [7])])
-    let expected = SubscriptionMissingEpisodes(numbers: [5, 6], isExact: true)
+    let expected = SubscriptionMissingEpisodes.exact([5, 6])
     for fields in [[:], ["state": "S"], ["execution_status": ["state": "running"]]] as [[String: Any]] {
       let subscribe = try show(["note": [1, 2, 3, 4], "lack_episode": 8].merging(fields) { $1 })
       XCTAssertEqual(SubscriptionMissingEpisodes(of: subscribe, airings: airings, now: now), expected)
@@ -266,6 +316,16 @@ final class SubscriptionStatusTests: XCTestCase {
     XCTAssertFalse(try task(["type": "电视剧", "tmdbid": 100, "season": 2]).belongs(to: target))
     XCTAssertFalse(try task(["type": "电影", "tmdbid": 100]).belongs(to: target))
     XCTAssertFalse(try task(["type": "电视剧", "tmdbid": 101, "title": "某剧"]).belongs(to: target), "编号不同，片名相同也不算")
+    XCTAssertTrue(try task([
+      "type": "电视剧", "title": "某剧", "media_source": "douban", "media_id": "100", "season": "S01",
+    ]).belongs(to: target), "跨来源未查到映射时可以按片名、类型和季号显示进度")
+    let other: [String: Any] = ["type": "电视剧", "title": "某剧", "media_source": "douban", "media_id": "900"]
+    XCTAssertFalse(try task(other).belongs(to: target), "剧集跨来源按片名匹配须有明确季号")
+    XCTAssertFalse(try task(other.merging(["season": 2]) { $1 }).belongs(to: target))
+    XCTAssertFalse(try task(["title": "某剧", "season": 1, "media_source": "douban", "media_id": "900"])
+      .belongs(to: target), "类型缺失时不能跨来源按片名匹配")
+    XCTAssertTrue(try task(["title": "某片", "type": "电影", "media_source": "douban", "media_id": "900"])
+      .belongs(to: movie()))
     XCTAssertThrowsError(try decode(SubscriptionDownloadTask.self, ["title": "手动添加的种子"]))
 
     // 试看只看自己那一集；整季的任务没写集号，照样算。
@@ -276,6 +336,46 @@ final class SubscriptionStatusTests: XCTestCase {
       XCTAssertEqual(task.belongs(to: trial), belongs, episode)
       XCTAssertTrue(task.belongs(to: target), "普通订阅不看集号")
     }
+  }
+
+  func testCrossSourceDownloadNeverFallsBackToTitleWhenMappingsDisagree() throws {
+    let target = try show(["media_source": "douban", "media_id": "321"])
+    var download = try task(["type": "电视剧", "title": "某剧", "tmdbid": 100, "season": 1])
+    XCTAssertTrue(download.belongs(to: target))
+    func mapping(_ id: String, _ tmdb: Int) -> MediaMapping {
+      MediaMapping(media_source: "douban", media_id: id, type: "tv", season: 1,
+        tmdb_id: tmdb, tmdb_type: "tv", tmdb_season: 1)
+    }
+    download.mappings = SubscriptionDownloadMappings([mapping("321", 200)])
+    XCTAssertFalse(download.belongs(to: target), "订阅明确对应另一部 TMDB 剧")
+    download.mappings = SubscriptionDownloadMappings([mapping("654", 100)])
+    XCTAssertFalse(download.belongs(to: target), "下载反查明确对应另一个豆瓣条目")
+    download.mappings = SubscriptionDownloadMappings([mapping("321", 100), mapping("654", 100)])
+    XCTAssertFalse(download.belongs(to: target), "反查有歧义")
+    var reverse = try task(["type": "电视剧", "title": "某剧", "media_source": "douban", "media_id": "321", "season": 1])
+    reverse.mappings = SubscriptionDownloadMappings([mapping("321", 200)])
+    XCTAssertFalse(reverse.belongs(to: try show()))
+  }
+
+  func testSeriesMappingsCanExcludeConflictsButCannotConfirmASeason() throws {
+    let target = try show()
+    var download = try task(["type": "电视剧", "title": "某剧", "media_source": "douban", "media_id": "321", "season": 1])
+    func mapping(_ tmdb: Int, sourceSeason: Int? = nil, tmdbSeason: Int? = nil) -> MediaMapping {
+      MediaMapping(media_source: "douban", media_id: "321", type: "tv", season: sourceSeason,
+        tmdb_id: tmdb, tmdb_type: "tv", tmdb_season: tmdbSeason)
+    }
+    for conflict in [mapping(999), mapping(999, sourceSeason: 1), mapping(999, tmdbSeason: 1)] {
+      download.mappings = SubscriptionDownloadMappings([conflict])
+      XCTAssertFalse(download.belongs(to: target))
+    }
+    download.mappings = SubscriptionDownloadMappings([mapping(999, sourceSeason: 2)])
+    XCTAssertTrue(download.belongs(to: target), "其他季的映射不影响当前季")
+    download.mappings = SubscriptionDownloadMappings([mapping(100, tmdbSeason: 2)])
+    XCTAssertTrue(download.belongs(to: target), "仍可按片名和季号匹配")
+    XCTAssertFalse(download.belongs(to: try show(["season": 2])), "缺来源季时不能跨季认领")
+    XCTAssertFalse(download.belongs(to: try show(["name": "别名"])), "整剧关系不足以按别名认领")
+    download.mappings = SubscriptionDownloadMappings([mapping(999), mapping(100, sourceSeason: 1, tmdbSeason: 2)])
+    XCTAssertTrue(download.belongs(to: try show(["season": 2, "name": "别名"])), "优先使用已确认的分季关系")
   }
 
   func testDownloadProgressIsWeightedBySize() throws {
@@ -316,7 +416,9 @@ final class SubscriptionStatusTests: XCTestCase {
   // MARK: - 日历
 
   private func schedule(_ cards: [SubscriptionCardItem], _ airings: [Int: [SubscriptionAiring]]) -> SubscriptionCalendarSchedule {
-    SubscriptionCalendarSchedule(cards: cards, airings: airings, today: today)
+    let targets = cards.compactMap { $0.subscribe.calendarTarget }
+    return SubscriptionCalendarSchedule(
+      cards: cards, airings: Dictionary(uniqueKeysWithValues: targets.map { ($0, airings[$0.id] ?? []) }), today: today)
   }
 
   private func airing(_ date: String, _ episodes: [Int] = [], titles: [Int: String] = [:]) -> SubscriptionAiring {
@@ -462,14 +564,14 @@ final class SubscriptionStatusTests: XCTestCase {
 
   func testExplanationSaysWhatIsMissingAndWhy() throws {
     let search = try event("search", "empty", at: "2026-12-24T10:00:00Z", counts: ["related": 12])
-    let exact = SubscriptionStatus.noResource(missing: SubscriptionMissingEpisodes(numbers: [23, 24], isExact: true))
+    let exact = SubscriptionStatus.noResource(missing: SubscriptionMissingEpisodes.exact([23, 24]))
     XCTAssertEqual(
       SubscriptionStatusExplanation(card(try show(), exact), latestSearch: search).detail,
       "第 23、24 集已经播出，还没有下载到。最近一次搜索找到 12 个资源，都不符合订阅条件。MoviePilot 会继续自动检查。")
-    let counted = SubscriptionStatus.noResource(missing: SubscriptionMissingEpisodes(numbers: [5, 6], isExact: false))
+    let counted = SubscriptionStatus.noResource(missing: .atLeast(2, through: 6))
     XCTAssertEqual(
       SubscriptionStatusExplanation(card(try show(), counted), latestSearch: nil).detail,
-      "有 2 集已经播出，还没有下载到。MoviePilot 会继续自动检查。")
+      "至少有 2 集已经播出，还没有下载到。MoviePilot 会继续自动检查。")
     XCTAssertEqual(
       SubscriptionStatusExplanation(card(try show(), .upcoming(day: "今天", episodes: [6])), latestSearch: nil).headline,
       "今天更新第 6 集")
@@ -517,7 +619,7 @@ final class SubscriptionStatusTests: XCTestCase {
     // 查不到播出日期时，左栏说缺的集也要画成缺的。
     let undated = SubscriptionEpisodeGrid(
       try show(["total_episode": 5, "lack_episode": 3, "note": [1, 2]]), airDates: [:], obtained: nil,
-      missing: SubscriptionMissingEpisodes(numbers: [3, 4], isExact: true), today: today)
+      missing: SubscriptionMissingEpisodes.exact([3, 4]), today: today)
     XCTAssertEqual(undated?.cells.map(\.state), [.obtained, .obtained, .overdue, .overdue, .upcoming])
   }
 

@@ -6,18 +6,20 @@ import Foundation
 ///
 /// 后端按集记下的只有这条订阅自己下载的集（`note`、洗版的 `episode_priority`）；订阅之前媒体库里就有的、手动下载的
 /// 只体现在缺失集数上。两边对不上时 `isExact` 为 false，不能再按集号下结论。
-nonisolated struct SubscriptionEpisodeProgress: Equatable, Sendable {
+nonisolated struct SubscriptionEpisodeProgress: Hashable, Sendable {
   let start: Int
   let total: Int?
   /// 已完成集数，起始集之前的也算在内，和 Web 的进度相同。
   let completed: Int?
   let recorded: Set<Int>
-  let isExact: Bool
+  /// 总进度里还没找到具体集号的集数。
+  let unidentifiedCount: Int
+  var isExact: Bool { unidentifiedCount == 0 }
 
-  init(_ subscribe: Subscribe) {
+  init(_ subscribe: Subscribe, obtained: Set<Int>? = nil) {
     let start = max(1, subscribe.start_episode ?? 1)
     let total = subscribe.total_episode.flatMap { $0 > 0 ? $0 : nil }
-    var recorded = Set<Int>()
+    var recorded = obtained ?? []
     if case .array(let values)? = subscribe.note {
       for value in values {
         switch value {
@@ -38,17 +40,25 @@ nonisolated struct SubscriptionEpisodeProgress: Equatable, Sendable {
     self.total = total
     self.recorded = recorded
     self.completed = completed
-    isExact = completed.map { $0 <= recorded.count + min(start - 1, total ?? 0) } ?? true
+    let inScope = max(0, (completed ?? 0) - (start - 1))
+    unidentifiedCount = max(0, inScope - recorded.count)
   }
 
-  /// 对不上号时，已完成集数以内的也按有了算：宁可少报一次，也不把库里有的集说成没下到。
   func has(_ episode: Int) -> Bool {
-    if recorded.contains(episode) { return true }
-    guard !isExact, let completed else { return false }
-    return episode <= completed
+    recorded.contains(episode) || (isComplete && covers(episode))
   }
 
   func covers(_ episode: Int) -> Bool { episode >= start && episode <= total ?? .max }
+
+  /// 仅供日历的推测标签使用。按集号从小到大分配未定位集数，跳过已经核实的集。
+  var estimatedThrough: Int {
+    var end = start - 1 + unidentifiedCount
+    for episode in recorded.sorted() {
+      guard episode <= end else { break }
+      end += 1
+    }
+    return end
+  }
 
   /// 「7/12 集」；总集数未知时为空。
   var text: String? {
@@ -63,6 +73,22 @@ nonisolated struct SubscriptionEpisodeProgress: Equatable, Sendable {
   }
 }
 
+/// 同一季的进度变动需要重查文件，但不影响播出日期。
+nonisolated struct SubscriptionEpisodeFilesTarget: Hashable, Sendable {
+  let subscription: SubscriptionCalendarTarget
+  let progress: SubscriptionEpisodeProgress
+  let lastUpdate: String?
+
+  init?(_ subscribe: Subscribe) {
+    guard subscribe.type == "电视剧", let target = subscribe.calendarTarget else { return nil }
+    let progress = SubscriptionEpisodeProgress(subscribe)
+    guard !progress.isExact, !progress.isComplete else { return nil }
+    self.subscription = target
+    self.progress = progress
+    lastUpdate = subscribe.last_update
+  }
+}
+
 nonisolated extension Subscribe {
   /// 洗版的电影已经下载过一个版本。普通电影下载后订阅就完成了，不会还在列表里。
   var hasMovieVersion: Bool { (current_priority ?? 0) > 0 && (best_version ?? 0) > 0 }
@@ -72,6 +98,8 @@ nonisolated extension Subscribe {
 
 /// 下载器里的一个任务，只解码用来对订阅的字段。
 nonisolated struct SubscriptionDownloadTask: Decodable, Equatable, Sendable {
+  let userid: String?
+  let username: String?
   let title: String?
   let mediaType: String?
   let identity: MediaIdentity?
@@ -83,14 +111,17 @@ nonisolated struct SubscriptionDownloadTask: Decodable, Equatable, Sendable {
   let size: Double?
   let isPaused: Bool
   let timeLeft: String?
+  var mappings = SubscriptionDownloadMappings()
 
   private enum CodingKeys: String, CodingKey {
-    case media, progress, size, state, selected_size, left_time
+    case media, progress, size, state, selected_size, left_time, userid, username
   }
   private enum MediaKeys: String, CodingKey { case type, title, season, episode, media_source, media_id, tmdbid }
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
+    userid = try? container.decodeIfPresent(String.self, forKey: .userid)
+    username = try? container.decodeIfPresent(String.self, forKey: .username)
     // 没有媒体信息的任务对不上任何订阅。
     let media = try container.nestedContainer(keyedBy: MediaKeys.self, forKey: .media)
     title = try? media.decodeIfPresent(String.self, forKey: .title)
@@ -137,19 +168,96 @@ nonisolated struct SubscriptionDownloadTask: Decodable, Equatable, Sendable {
     }
   }
 
-  /// 不看是谁下的：媒体库是共用的，家里别人手动补下的集同样算这条订阅在下载。
+  /// 只在当前账号可见的任务里匹配，管理员可以看到家里其他人补下的集。
   /// 试看只要一集，同一季别的集在下载不算它的。
   func belongs(to subscribe: Subscribe) -> Bool {
     if let mediaType, mediaType != subscribe.type { return false }
-    if let identity, let target = subscribe.identity, identity.source == target.source {
-      guard identity.mediaId == target.mediaId else { return false }
+    if let identity, let target = subscribe.identity {
+      if identity.source == target.source {
+        guard identity == target else { return false }
+      } else {
+        guard let type = MediaIdentifier.normalizedTMDBType(mediaType), matchesTrialEpisode(subscribe) else { return false }
+        let season = type == "tv" ? MediaIdentifier.validSeason(subscribe.season) : nil
+        guard type != "tv" || season != nil else { return false }
+        let wanted = SubscriptionDownloadMappings.Key(identity: target, type: type, season: season)
+        let candidates: [Int?] = type == "movie" ? [nil] : seasons.filter { $0 >= 0 }.map { $0 }
+        return candidates.contains { candidate in
+          let task = SubscriptionDownloadMappings.Key(identity: identity, type: type, season: candidate)
+          if let match = mappings.match(task, wanted) { return match }
+          // 仅用于下载状态展示，不改变跳转、订阅或删除目标。
+          return candidate == season && title == subscribe.name && !subscribe.name.isEmpty
+        }
+      }
     } else {
-      guard let title, title == subscribe.name else { return false }
+      guard let title, !title.isEmpty, title == subscribe.name else { return false }
     }
     guard subscribe.type == "电视剧" else { return true }
     if let season = subscribe.season, !seasons.isEmpty, !seasons.contains(season) { return false }
+    return matchesTrialEpisode(subscribe)
+  }
+
+  private func matchesTrialEpisode(_ subscribe: Subscribe) -> Bool {
     guard subscribe.hasEpisodeTrialMarker, let episode = subscribe.start_episode, !episodes.isEmpty else { return true }
     return episodes.contains { $0.contains(episode) }
+  }
+}
+
+/// 同一批下载共享一份索引。双向核对才能发现「订阅已映射到另一部，但当前下载没有反查结果」的冲突。
+nonisolated struct SubscriptionDownloadMappings: Equatable, Sendable {
+  struct Key: Hashable, Sendable {
+    let identity: MediaIdentity
+    let type: String
+    let season: Int?
+
+    var withoutSeason: Key { Key(identity: identity, type: type, season: nil) }
+  }
+  private var links: [Key: Set<Key>] = [:]
+  /// 整剧关系只能排除不同作品，不能证明两边季号对应，也不参与分季反查。
+  private var unseasonedDestinations: [Key: Set<Key>] = [:]
+
+  init(_ mappings: [MediaMapping] = []) {
+    for mapping in mappings {
+      if let season = mapping.season, season < 0 { continue }
+      let source = Key(
+        identity: .init(source: mapping.media_source, mediaId: mapping.media_id),
+        type: mapping.type, season: mapping.season)
+      let tmdb = Key(
+        identity: .init(source: "themoviedb", mediaId: String(mapping.tmdb_id)),
+        type: mapping.tmdb_type, season: mapping.confirmedTMDBSeason)
+      if (mapping.type == "tv" && mapping.season == nil)
+        || (mapping.tmdb_type == "tv" && !MediaMapping.hasSeasonEvidence(mapping)) {
+        unseasonedDestinations[source, default: []].insert(tmdb.withoutSeason)
+        continue
+      }
+      links[source, default: []].insert(tmdb)
+      links[tmdb, default: []].insert(source)
+    }
+  }
+
+  /// nil 表示双方没有可核对的关系；冲突或同一来源有多个候选都不能退回片名。
+  func match(_ lhs: Key, _ rhs: Key) -> Bool? {
+    func destinations(_ key: Key) -> Set<Key> {
+      key.identity.source == "themoviedb" ? [key] : links[key] ?? []
+    }
+    let left = destinations(lhs)
+    let right = destinations(rhs)
+    guard left.count <= 1, right.count <= 1 else { return false }
+    if let a = left.first, let b = right.first, a != b { return false }
+    if left.isEmpty || right.isEmpty {
+      func seriesIdentities(_ key: Key, _ exact: Key?) -> Set<Key> {
+        if let exact { return [exact.withoutSeason] }
+        return unseasonedDestinations[key] ?? unseasonedDestinations[key.withoutSeason] ?? []
+      }
+      let a = seriesIdentities(lhs, left.first)
+      let b = seriesIdentities(rhs, right.first)
+      if a.count > 1 || b.count > 1 || (!a.isEmpty && !b.isEmpty && a != b) { return false }
+    }
+    guard let tmdb = left.first ?? right.first else { return nil }
+    for key in [lhs, rhs] where key.identity.source != "themoviedb" {
+      let candidates = links[tmdb]?.filter { $0.identity.source == key.identity.source } ?? []
+      if !candidates.isEmpty && candidates != [key] { return false }
+    }
+    return left.isEmpty || right.isEmpty ? nil : true
   }
 }
 
@@ -186,17 +294,25 @@ nonisolated struct SubscriptionDownloadProgress: Equatable, Sendable {
 // MARK: - 状态
 
 /// 播出过却没下载到的集。集号对不上时只有数量，不列集号。
-nonisolated struct SubscriptionMissingEpisodes: Equatable, Sendable {
-  let numbers: [Int]
-  let isExact: Bool
+nonisolated enum SubscriptionMissingEpisodes: Equatable, Sendable {
+  case exact([Int])
+  case atLeast(Int, through: Int)
+
+  var lastAired: Int {
+    switch self {
+    case .exact(let numbers): numbers.max() ?? 0
+    case .atLeast(_, let episode): episode
+    }
+  }
 }
 
 nonisolated extension SubscriptionMissingEpisodes {
   /// 电影、没有缺集和读不到更新日期时为空。
-  init?(of subscribe: Subscribe, airings: SubscriptionAirings, now: Date) {
-    guard subscribe.type == "电视剧", case .loaded(let all) = airings, let own = subscribe.id.flatMap({ all[$0] }),
+  init?(of subscribe: Subscribe, airings: SubscriptionAirings, now: Date, obtained: Set<Int>? = nil) {
+    guard subscribe.type == "电视剧", case .loaded(let all) = airings, let own = subscribe.calendarTarget.flatMap({ all[$0] }),
       let missing = SubscriptionSchedule(
-        airings: own, progress: SubscriptionEpisodeProgress(subscribe), today: SubscriptionCalendarClock.key(for: now)
+        airings: own, progress: SubscriptionEpisodeProgress(subscribe, obtained: obtained),
+        today: SubscriptionCalendarClock.key(for: now)
       ).missing
     else { return nil }
     self = missing
@@ -305,7 +421,7 @@ nonisolated enum SubscriptionStatus: Equatable, Sendable {
   /// `movieDateIsDigitalRelease` 仅在后端 `>= v3.3.6` 时为 true；更低版本的电影日历是院线首映日，不据此判没有合适资源。
   static func resolve(
     _ subscribe: Subscribe, downloads: [SubscriptionDownloadTask]?, airings: SubscriptionAirings, now: Date,
-    movieDateIsDigitalRelease: Bool = true
+    movieDateIsDigitalRelease: Bool = true, obtained: Set<Int>? = nil
   ) -> SubscriptionStatus {
     if subscribe.state == "S" { return .paused }
     if let progress = SubscriptionDownloadProgress(downloads?.filter { $0.belongs(to: subscribe) } ?? []) {
@@ -317,7 +433,7 @@ nonisolated enum SubscriptionStatus: Equatable, Sendable {
     if let running = running(search, now: now) { return running }
 
     let isMovie = subscribe.type != "电视剧"
-    let progress = SubscriptionEpisodeProgress(subscribe)
+    let progress = SubscriptionEpisodeProgress(subscribe, obtained: obtained)
     let hasVersion = isMovie ? subscribe.hasMovieVersion : progress.isComplete
     // 刚建好、还没轮到第一次搜索。
     let isUntouched = subscribe.state == "N" && search == nil
@@ -328,7 +444,7 @@ nonisolated enum SubscriptionStatus: Equatable, Sendable {
     case .unavailable, .failed: break
     case .loaded(let all):
       // 列表比更新日期新：这条还没查过。
-      guard let own = subscribe.id.flatMap({ all[$0] }) else { return .checking }
+      guard let own = subscribe.calendarTarget.flatMap({ all[$0] }) else { return .checking }
       let schedule = SubscriptionSchedule(
         airings: own, progress: isMovie ? nil : progress, today: SubscriptionCalendarClock.key(for: now),
         movieDateIsDigitalRelease: movieDateIsDigitalRelease)
@@ -381,12 +497,19 @@ private nonisolated struct SubscriptionSchedule {
     let aired = covered.filter { $0.date < today }.flatMap(\.episodes)
     // 接口只给一段日期内的集。下一次更新之前的都播过了，所以更早的缺集也算得出来。
     let lastAired = upcoming.flatMap(\.episodes).min().map { $0 - 1 } ?? aired.max() ?? 0
-    let missingNumbers = progress.start <= lastAired
-      ? (progress.start...lastAired).filter { !progress.has($0) } : []
-    hasOverdue = !missingNumbers.isEmpty
-    hasAllAired = missingNumbers.isEmpty && covered.contains { !$0.episodes.isEmpty }
-    missing = missingNumbers.isEmpty
-      ? nil : SubscriptionMissingEpisodes(numbers: missingNumbers, isExact: progress.isExact)
+    if lastAired < progress.start || progress.isComplete {
+      missing = nil
+    } else if progress.isExact {
+      let numbers = (progress.start...lastAired).filter { !progress.has($0) }
+      missing = numbers.isEmpty ? nil : .exact(numbers)
+    } else {
+      // 最多只有这些未定位的集能补上已播出的空缺，不能把它们当作从第一集开始的连续下载。
+      let recorded = progress.recorded.count { $0 <= lastAired }
+      let minimum = lastAired - progress.start + 1 - recorded - progress.unidentifiedCount
+      missing = minimum > 0 ? .atLeast(minimum, through: lastAired) : nil
+    }
+    hasOverdue = missing != nil
+    hasAllAired = missing == nil && covered.contains { !$0.episodes.isEmpty }
     next = upcoming.lazy.compactMap { airing -> (String, [Int])? in
       let wanted = airing.episodes.filter { !progress.has($0) }
       guard !wanted.isEmpty else { return nil }
@@ -481,6 +604,8 @@ nonisolated struct SubscriptionCardItem: Identifiable, Equatable, Sendable {
   let status: SubscriptionStatus
   /// 本机正在试看的订阅。
   let trial: EpisodeTrialState?
+  /// 文件核对的结果，不包括按总进度推测的集号。
+  var obtainedEpisodes: Set<Int>? = nil
   /// 历史里的才有。
   var history: SubscriptionHistoryRecord? = nil
   /// 历史里的是哪天完成的：「昨天」「3 天前」。

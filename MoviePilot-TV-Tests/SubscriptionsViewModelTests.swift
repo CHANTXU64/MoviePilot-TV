@@ -9,27 +9,32 @@ final class SubscriptionsViewModelTests: XCTestCase {
   /// 2026-12-24 20:00（上海时间）。
   private let now = Date(timeIntervalSince1970: 1_798_113_600)
 
-  override func setUp() {
-    super.setUp()
+  private let suite = "SubscriptionsViewModelTests-\(UUID())"
+  private var defaults: UserDefaults!
+
+  override func setUp() async throws {
+    defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
     XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionPageURLProtocol.self))
     stub.reset()
   }
 
-  override func tearDown() {
+  override func tearDown() async throws {
     APIService.removeURLProtocolForTesting(SubscriptionPageURLProtocol.self)
     stub.reset()
-    super.tearDown()
+    defaults?.removePersistentDomain(forName: suite)
   }
 
   private var stub: SubscriptionPageStub { SubscriptionPageURLProtocol.stub }
 
-  private func makeService(version: String = "v3.3.7", permissions: [String: Bool] = ["subscribe": true, "manage": true])
-    -> APIService {
-    let service = APIService.isolatedTestingInstance()
+  private func makeService(
+    version: String = "v3.3.7", permissions: [String: Bool] = ["subscribe": true, "manage": true],
+    administrator: Bool? = nil
+  ) -> APIService {
+    let service = APIService.testingInstance(defaults: defaults)
     service.baseURLForTesting = "https://subscription-page-tests.local"
     service.tokenForTesting = "token"
     service.currentUserForTesting = Token(
-      access_token: "token", token_type: "bearer", super_user: FlexibleBool(permissions["manage"] == true),
+      access_token: "token", token_type: "bearer", super_user: FlexibleBool(administrator ?? (permissions["manage"] == true)),
       permissions: permissions, user_id: 31, user_name: "me", avatar: nil)
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: version)
     return service
@@ -74,7 +79,7 @@ final class SubscriptionsViewModelTests: XCTestCase {
 
     await viewModel.loadCalendar()
     XCTAssertEqual(
-      viewModel.card(id: "1")?.status, .noResource(missing: SubscriptionMissingEpisodes(numbers: [5], isExact: true)))
+      viewModel.card(id: "1")?.status, .noResource(missing: SubscriptionMissingEpisodes.exact([5])))
     let windows = stub.queries("/subscribe/calendar").map { [$0["start"], $0["end"]] }
     XCTAssertEqual(windows, [["2026-11-24", "2027-02-25"], ["2027-02-25", "2027-03-24"]], "接口一次最多给 93 天")
     await viewModel.loadCalendar()
@@ -155,6 +160,29 @@ final class SubscriptionsViewModelTests: XCTestCase {
     XCTAssertFalse(viewModel.subscriptionsLoadFailed)
   }
 
+  func testChangingSeasonOrSourceNeverBorrowsTheOldCalendarOnFailure() async throws {
+    for replacement in [
+      Self.show.replacingOccurrences(of: #""season":1"#, with: #""season":2"#),
+      Self.show.replacingOccurrences(of: #""media_source":"tmdb""#, with: #""media_source":"douban""#),
+      Self.show.replacingOccurrences(of: #""season":1"#, with: #""season":1,"episode_group":"alternate""#),
+    ] {
+      respondWithLists()
+      let model = makeViewModel(makeService())
+      await model.loadData()
+      await model.loadCalendar()
+      XCTAssertEqual(model.card(id: "1")?.status.group, .noResource)
+      stub.respond("/subscribe", #"{"success":true,"data":[\#(replacement),\#(Self.movie)]}"#)
+      stub.handler = nil
+      await model.refreshSubscriptions(forceRefresh: true)
+      XCTAssertEqual(model.card(id: "1")?.status, .checking)
+      let loaded = await model.loadCalendar()
+      XCTAssertFalse(loaded)
+      XCTAssertNil(model.missingEpisodes(of: try XCTUnwrap(model.card(id: "1")?.subscribe)))
+      guard case .loaded(let calendar) = model.calendar else { return XCTFail("未变化的电影日期应保留") }
+      XCTAssertEqual(calendar.days.flatMap(\.items).map(\.card.id), ["2"])
+    }
+  }
+
   /// 刚加的订阅要重读更新日期。这时读失败，旧的还显示着，但要再读，不然新的一直没有状态。
   func testCalendarFailureAfterSubscribingAsksForAnotherTry() async {
     respondWithLists()
@@ -210,7 +238,190 @@ final class SubscriptionsViewModelTests: XCTestCase {
     XCTAssertFalse(gate.didTimeout)
     XCTAssertEqual(viewModel.card(id: "3")?.status, .waiting(hasVersion: false), "旧日历不能把新订阅打回检查中")
     XCTAssertEqual(
-      viewModel.card(id: "1")?.status, .noResource(missing: SubscriptionMissingEpisodes(numbers: [5], isExact: true)))
+      viewModel.card(id: "1")?.status, .noResource(missing: SubscriptionMissingEpisodes.exact([5])))
+  }
+
+  func testLeavingSubscriptionsLetsTheCalendarFinishForTheNextVisit() async throws {
+    respondWithLists()
+    let model = makeViewModel(makeService())
+    await model.loadData()
+    let gate = SubscriptionPageGate()
+    stub.beforeRespond = { request in
+      guard request.path == "/subscribe/calendar", gate.claimOnce() else { return nil }
+      return { gate.wait() }
+    }
+    defer { gate.release() }
+    let first = Task { await model.loadCalendar() }
+    try await waitUntil { gate.isHeld }
+    first.cancel()
+    _ = await first.value
+    gate.release()
+    try await waitUntil { self.stub.queries("/subscribe/calendar").count == 2 }
+    XCTAssertEqual(model.calendar, .loading, "离开的页面不发布迟到结果")
+    await model.loadCalendar()
+    XCTAssertEqual(stub.queries("/subscribe/calendar").count, 2, "再次进入时接着用同一次日期读取")
+    XCTAssertEqual(model.card(id: "1")?.status, .noResource(missing: .exact([5])))
+    XCTAssertFalse(gate.didTimeout)
+  }
+
+  private func serveIncompleteShows(_ ids: [Int]) {
+    let shows = ids.map { id in
+      Self.show.replacingOccurrences(of: #""id":1"#, with: #""id":\#(id)"#)
+        .replacingOccurrences(of: "[1,2,3,4]", with: "[]")
+    }
+    stub.respond("/subscribe", "[\(shows.joined(separator: ","))]")
+    let items = ids.flatMap { id in
+      [4, 5].map { episode in
+        #"{"date":"2026-12-1\#(episode)","episodes":[{"episode_number":\#(episode)}],"subscribe":{"id":\#(id)}}"#
+      }
+    }
+    stub.handler = { path, query in
+      guard path == "/subscribe/calendar" else { return nil }
+      return query["start"] == "2026-11-24"
+        ? #"{"total":\#(items.count),"items":[\#(items.joined(separator: ","))]}"#
+        : #"{"total":0,"items":[]}"#
+    }
+  }
+
+  func testCalendarCorrectsEstimatedGapAndSharesVerifiedFilesWithPanel() async throws {
+    serveIncompleteShows([1])
+    let model = makeViewModel(makeService(version: "v3.2.1"))
+    model.select(pageMode: .list)
+    await model.loadData()
+    await model.loadCalendar()
+    XCTAssertTrue(model.calendarFileTargets.isEmpty)
+    XCTAssertTrue(stub.queries("/subscribe/files/1").isEmpty)
+    model.select(pageMode: .calendar)
+    func labels() -> [String] {
+      guard case .loaded(let schedule) = model.calendar else { return [] }
+      return schedule.days.flatMap(\.items).compactMap(\.statusText)
+    }
+    XCTAssertEqual(labels(), ["推测已下载", "推测未下载"])
+    await model.loadCalendarFiles(model.calendarFileTargets)
+    XCTAssertEqual(labels(), ["推测已下载", "推测未下载"], "补查失败仍可看日历")
+    XCTAssertEqual(model.card(id: "1")?.status, .noResource(missing: .atLeast(1, through: 5)))
+    stub.respond("/subscribe/files/1", #"""
+      {"episodes":{"1":{"library":[{}]},"2":{"library":[{}]},"3":{"download":[{}]},"5":{"library":[{"server":"Emby"}]}}}
+      """#)
+    await model.loadCalendarFiles(model.calendarFileTargets)
+    XCTAssertEqual(labels(), ["未下载", "已下载"])
+    let card = try XCTUnwrap(model.card(id: "1"))
+    XCTAssertEqual(card.status, .noResource(missing: .exact([4])))
+    let now = now
+    let panel = SubscriptionStatusSheetViewModel(subscriptions: model, subscriber: nil, now: { now })
+    await panel.load(card.subscribe)
+    XCTAssertEqual(panel.obtainedEpisodes, [1, 2, 3, 5])
+    XCTAssertEqual(panel.episodeDisplay(for: card)?.grid.cells[3].state, .overdue)
+    XCTAssertEqual(stub.queries("/subscribe/files/1").count, 2, "失败后补查一次，打开面板不重复扫描")
+  }
+
+  func testCalendarScansTwoShowsAtOnceAndPublishesEachAsItFinishes() async throws {
+    serveIncompleteShows([1, 2, 3])
+    let model = makeViewModel(makeService())
+    model.select(pageMode: .calendar)
+    await model.loadData()
+    await model.loadCalendar()
+    let first = SubscriptionPageGate()
+    let second = SubscriptionPageGate()
+    for id in 1...3 {
+      stub.respond("/subscribe/files/\(id)", #"{"episodes":{"5":{"library":[{}]}}}"#)
+    }
+    stub.beforeRespond = { request in
+      if request.path == "/subscribe/files/3" { return { first.wait() } }
+      if request.path == "/subscribe/files/2" { return { second.wait() } }
+      return nil
+    }
+    defer { first.release(); second.release() }
+    let batch = Task { await model.loadCalendarFiles(model.calendarFileTargets) }
+    try await waitUntil { first.isHeld && second.isHeld }
+    XCTAssertTrue(stub.queries("/subscribe/files/1").isEmpty)
+    second.release()
+    try await waitUntil { model.card(id: "1")?.obtainedEpisodes == [5] }
+    XCTAssertNil(model.card(id: "3")?.obtainedEpisodes)
+    XCTAssertEqual(model.card(id: "2")?.obtainedEpisodes, [5])
+    first.release()
+    await batch.value
+    XCTAssertEqual(model.card(id: "3")?.obtainedEpisodes, [5])
+    XCTAssertFalse(first.didTimeout || second.didTimeout)
+  }
+
+  func testCalendarAndPanelShareTwoFileScansAndCancelQueuedRequests() async throws {
+    serveIncompleteShows([1, 2, 3, 4])
+    let service = makeService()
+    let model = makeViewModel(service)
+    model.select(pageMode: .calendar)
+    await model.loadData()
+    await model.loadCalendar()
+    let first = SubscriptionPageGate()
+    let second = SubscriptionPageGate()
+    let panelScan = SubscriptionPageGate()
+    for id in 1...4 {
+      stub.respond("/subscribe/files/\(id)", #"{"episodes":{"5":{"library":[{}]}}}"#)
+    }
+    stub.beforeRespond = { request in
+      switch request.path {
+      case "/subscribe/files/4": return { first.wait() }
+      case "/subscribe/files/3": return { second.wait() }
+      case "/subscribe/files/1": return { panelScan.wait() }
+      default: return nil
+      }
+    }
+    defer { first.release(); second.release(); panelScan.release() }
+    let calendar = Task {
+      await SessionOperation.$isBackground.withValue(true) {
+        await model.loadCalendarFiles(model.calendarFileTargets)
+      }
+    }
+    try await waitUntil { first.isHeld && second.isHeld }
+    let panel = SubscriptionStatusSheetViewModel(subscriptions: model, subscriber: nil)
+    let show = try XCTUnwrap(model.card(id: "1")?.subscribe)
+    let cancelled = Task { await panel.load(show) }
+    try await waitUntil { service.sessionScope.queuedSubscriptionFileScans == 1 }
+    cancelled.cancel()
+    await cancelled.value
+    try await waitUntil { service.sessionScope.queuedSubscriptionFileScans == 0 }
+    let reopened = Task { await panel.load(show) }
+    try await waitUntil { service.sessionScope.queuedSubscriptionFileScans == 1 }
+    XCTAssertTrue(stub.queries("/subscribe/files/1").isEmpty)
+    first.release()
+    try await waitUntil { panelScan.isHeld }
+    XCTAssertTrue(stub.queries("/subscribe/files/2").isEmpty, "先核对已打开的面板")
+    second.release()
+    try await waitUntil { model.card(id: "2")?.obtainedEpisodes == [5] }
+    panelScan.release()
+    await reopened.value
+    await calendar.value
+    XCTAssertEqual(panel.obtainedEpisodes, [5])
+    XCTAssertEqual(stub.queries("/subscribe/files/1").count, 1, "日历与面板共享同一次核对")
+    XCTAssertFalse(first.didTimeout || second.didTimeout || panelScan.didTimeout)
+  }
+
+  func testLateCalendarFileScanCannotRestoreEpisodesAfterReset() async throws {
+    serveIncompleteShows([1])
+    let model = makeViewModel(makeService())
+    model.select(pageMode: .calendar)
+    await model.loadData()
+    await model.loadCalendar()
+    let gate = SubscriptionPageGate()
+    stub.respond("/subscribe/files/1", #"{"episodes":{"5":{"library":[{}]}}}"#)
+    stub.beforeRespond = { request in
+      guard request.path == "/subscribe/files/1", gate.claimOnce() else { return nil }
+      return { gate.wait() }
+    }
+    defer { gate.release() }
+    let scan = Task { await model.loadCalendarFiles(model.calendarFileTargets) }
+    try await waitUntil { gate.isHeld }
+    let reset = Self.show.replacingOccurrences(of: "[1,2,3,4]", with: "[]")
+      .replacingOccurrences(of: #""lack_episode":8"#, with: #""lack_episode":12"#)
+    stub.respond("/subscribe", "[\(reset)]")
+    await model.refreshSubscriptions(forceRefresh: true)
+    gate.release()
+    await scan.value
+    XCTAssertTrue(model.calendarFileTargets.isEmpty)
+    XCTAssertNil(model.card(id: "1")?.obtainedEpisodes)
+    guard case .loaded(let schedule) = model.calendar else { return XCTFail("应保留播出日期") }
+    XCTAssertEqual(schedule.days.flatMap(\.items).compactMap(\.statusText), ["未下载", "未下载"])
+    XCTAssertFalse(gate.didTimeout)
   }
 
   func testPageModeIsRememberedPerAccount() {
@@ -285,6 +496,90 @@ final class SubscriptionsViewModelTests: XCTestCase {
     await viewModel.loadData()
     await viewModel.refreshDownloads()
     XCTAssertEqual(viewModel.card(id: "1")?.status.text(isMovie: false), "下载中 40%")
+  }
+
+  func testDownloadScopeFiltersSubscriptionsAndHistoryAndDiscardsLateGlobalResults() async throws {
+    let service = makeService(administrator: false)
+    let model = makeViewModel(service)
+    let history = makeHistory(service)
+    let observation = model.$downloads.sink { history.updateDownloads($0) }
+    defer { observation.cancel() }
+    stub.respond("/subscribe", #"{"success":true,"data":[\#(Self.show)]}"#)
+    serveHistory(shows: [Self.show])
+    await model.loadData()
+    await history.load()
+    let foreign = #"{"username":"other","media":{"tmdbid":100,"season":"S01"},"progress":40}"#
+    stub.respond("/download", "[\(foreign)]")
+    await model.refreshDownloads()
+    XCTAssertEqual(model.cards.first?.status.text(isMovie: false), "下载中 40%")
+    XCTAssertEqual(history.cards.first?.status.text(isMovie: false), "下载中 40%")
+    let gate = SubscriptionPageGate()
+    stub.beforeRespond = { request in
+      guard request.path == "/download", gate.claimOnce() else { return nil }
+      return { gate.wait() }
+    }
+    defer { gate.release() }
+    let late = Task { await model.refreshDownloads() }
+    try await waitUntil { gate.isHeld }
+    service.settingsForTesting = nil
+    XCTAssertNil(model.downloads)
+    XCTAssertEqual(history.cards.first?.status, .completed(knowsDownloads: false))
+    gate.release()
+    await late.value
+    XCTAssertNil(model.downloads)
+    for version in ["unknown", "v3.2.10", "v3.2.11"] {
+      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: version)
+      let own = #"{"userid":"me","media":{"tmdbid":100,"season":"S01"},"progress":20}"#
+      let byName = #"{"username":"me","media":{"tmdbid":100,"season":"S01"},"progress":30}"#
+      stub.respond("/download", "[\(foreign),\(own),\(byName)]")
+      await model.refreshDownloads()
+      let expected = version == "v3.2.11" ? "下载中 30%" : "下载中 25%"
+      XCTAssertEqual(model.cards.first?.status.text(isMovie: false), expected, version)
+      XCTAssertEqual(history.cards.first?.status.text(isMovie: false), expected, version)
+    }
+  }
+
+  func testSubscriptionDownloadsUseConfirmedMappingsInBothDirectionsWithExactSeasons() async {
+    let service = makeService()
+    let model = makeViewModel(service)
+    let source = #"{"id":3,"name":"某剧","type":"电视剧","season":2,"media_source":"douban","media_id":"123"}"#
+    stub.respond("/subscribe", "[\(Self.show),\(source)]")
+    stub.respond("/download", #"[{"media":{"type":"电视剧","title":"某剧","tmdbid":100,"season":"S01"},"progress":50}]"#)
+    await model.loadData()
+    await model.refreshDownloads()
+    XCTAssertEqual(model.card(id: "3")?.status, .checking)
+    for season in [nil, 2] as [Int?] {
+      let mapping = MediaMapping(media_source: "douban", media_id: "123", type: "tv", season: season,
+        tmdb_id: 100, tmdb_type: "tv", tmdb_season: 1)
+      await service.mediaMappingStore.record(mapping, source: "douban", mediaID: "123", mediaType: "tv",
+        requestedSeason: 2, serverKey: service.baseURL)
+      await model.refreshDownloads()
+      XCTAssertEqual(model.card(id: "3")?.status.text(isMovie: false), season == nil ? nil : "下载中 50%")
+    }
+    stub.respond("/download", #"[{"media":{"type":"电视剧","media_source":"douban","media_id":"123","season":"S02"},"progress":55}]"#)
+    await model.refreshDownloads()
+    XCTAssertEqual(model.card(id: "1")?.status.text(isMovie: false), "下载中 55%")
+    stub.respond("/download", #"[{"media":{"type":"电视剧","title":"某剧","tmdbid":100,"season":"S02"},"progress":55}]"#)
+    await model.refreshDownloads()
+    XCTAssertEqual(model.card(id: "3")?.status, .checking)
+    XCTAssertTrue(stub.requests("/media/mapping").isEmpty)
+  }
+
+  func testWholeSeriesMappingExcludesAnotherDownloadWithTheSameTitleAndSeason() async {
+    let service = makeService()
+    let model = makeViewModel(service)
+    stub.respond("/subscribe", #"[{"id":3,"name":"某剧","type":"电视剧","season":1,"media_source":"douban","media_id":"321"}]"#)
+    stub.respond("/download", #"[{"media":{"type":"电视剧","title":"某剧","tmdbid":100,"season":"S01"},"progress":55}]"#)
+    await model.loadData()
+    await model.refreshDownloads()
+    XCTAssertEqual(model.card(id: "3")?.status.text(isMovie: false), "下载中 55%")
+    let mapping = MediaMapping(media_source: "douban", media_id: "321", type: "tv", season: nil,
+      tmdb_id: 999, tmdb_type: "tv", tmdb_season: nil)
+    await service.mediaMappingStore.record(mapping, source: "douban", mediaID: "321", mediaType: "tv",
+      requestedSeason: 1, serverKey: service.baseURL)
+    await model.refreshDownloads()
+    XCTAssertEqual(model.card(id: "3")?.status, .checking)
+    XCTAssertTrue(stub.requests("/media/mapping").isEmpty)
   }
 
   func testSelectionReturnsToAllWhenItsTileDisappears() async {
@@ -374,7 +669,7 @@ final class SubscriptionsViewModelTests: XCTestCase {
 
   private func makePanel(_ service: APIService) -> SubscriptionStatusSheetViewModel {
     let now = now
-    return SubscriptionStatusSheetViewModel(apiService: service, subscriber: nil, now: { now })
+    return SubscriptionStatusSheetViewModel(subscriptions: makeViewModel(service), subscriber: nil, now: { now })
   }
 
   private func subscribe(_ json: String = SubscriptionsViewModelTests.show) throws -> Subscribe {
@@ -496,6 +791,163 @@ final class SubscriptionsViewModelTests: XCTestCase {
       """#)
     await panel.load(doubanShow)
     XCTAssertTrue(panel.airDates.isEmpty)
+  }
+
+  func testChangedEpisodeDetailsInvalidateFilesEvenWhenProgressCountStaysTheSame() async throws {
+    let panel = makePanel(makeService(version: "v3.1.4"))
+    let original = try subscribe(Self.show.replacingOccurrences(of: "[1,2,3,4]", with: "[2]"))
+    stub.respond("/subscribe/files/1", #"{"episodes":{"1":{"library":[{}]}}}"#)
+    await panel.load(original)
+    XCTAssertEqual(panel.obtainedEpisodes, [1])
+
+    var changed = original
+    changed.note = .array([.int(5)])
+    stub.respond("/subscribe/files/1", nil)
+    await panel.load(changed)
+    XCTAssertNil(panel.obtainedEpisodes)
+    XCTAssertEqual(stub.queries("/subscribe/files/1").count, 2)
+  }
+
+  func testPanelKeepsWholeGridDuringSameSeasonRefreshButNeverAcrossTargets() async throws {
+    let service = makeService(version: "v3.1.4")
+    let panel = makePanel(service)
+    let show = try subscribe(Self.show.replacingOccurrences(of: "[1,2,3,4]", with: "[]"))
+    stub.respond("/subscribe/files/1", #"{"episodes":{"1":{"library":[{}]},"2":{"library":[{}]},"3":{"library":[{}]},"4":{"library":[{}]}}}"#)
+    await panel.load(show)
+    let old = SubscriptionCardItem(subscribe: show, status: .checking, trial: nil)
+    let original = try XCTUnwrap(panel.episodeDisplay(for: old)?.grid)
+    var more = show
+    more.lack_episode = 7
+    let card = SubscriptionCardItem(subscribe: more, status: .checking, trial: nil)
+    let gate = SubscriptionPageGate()
+    stub.respond("/subscribe/files/1", #"{"episodes":{"1":{"library":[{}]},"2":{"library":[{}]},"3":{"library":[{}]},"4":{"library":[{}]},"5":{"library":[{}]}}}"#)
+    stub.beforeRespond = { request in
+      guard request.path == "/subscribe/files/1", gate.claimOnce() else { return nil }
+      return { gate.wait() }
+    }
+    defer { gate.release() }
+    let refresh = Task { await panel.load(card.subscribe) }
+    try await waitUntil { gate.isHeld }
+    XCTAssertEqual(panel.episodeDisplay(for: card)?.grid, original, "总进度增加但文件还没读完时整份保留")
+    XCTAssertEqual(panel.episodeDisplay(for: card)?.isPrevious, true)
+    var changed = more
+    changed.episode_group = "other"
+    XCTAssertNil(panel.episodeDisplay(for: .init(subscribe: changed, status: .checking, trial: nil)))
+    gate.release()
+    await refresh.value
+    XCTAssertEqual(panel.episodeDisplay(for: card)?.grid.cells[4].state, .obtained)
+    XCTAssertFalse(gate.didTimeout)
+  }
+
+  func testPanelKeepsPreviousGridOnFailureAndReplacesItAfterRecovery() async throws {
+    serveIncompleteShows([1])
+    let model = makeViewModel(makeService())
+    await model.loadData()
+    await model.loadCalendar()
+    let now = now
+    let panel = SubscriptionStatusSheetViewModel(subscriptions: model, subscriber: nil, now: { now })
+    stub.respond("/subscribe/files/1", #"{"episodes":{"1":{"library":[{}]},"2":{"library":[{}]},"3":{"library":[{}]},"4":{"library":[{}]}}}"#)
+    await panel.load(try XCTUnwrap(model.card(id: "1")?.subscribe))
+    let first = try XCTUnwrap(model.card(id: "1"))
+    let original = try XCTUnwrap(panel.episodeDisplay(for: first)?.grid)
+    XCTAssertNotEqual(original.cells[4].state, .obtained)
+
+    let update = Self.show.replacingOccurrences(of: "[1,2,3,4]", with: "[]")
+      .replacingOccurrences(of: #""lack_episode":8"#, with: #""lack_episode":7"#)
+    stub.respond("/subscribe", "[\(update)]")
+    stub.respond("/subscribe/files/1", nil)
+    await model.refreshSubscriptions(forceRefresh: true)
+    let card = try XCTUnwrap(model.card(id: "1"))
+    await panel.load(card.subscribe)
+    let previous = try XCTUnwrap(panel.episodeDisplay(for: card))
+    XCTAssertEqual(previous.grid, original)
+    XCTAssertTrue(previous.isPrevious)
+    XCTAssertNil(panel.obtainedEpisodes)
+    XCTAssertNil(model.card(id: "1")?.obtainedEpisodes)
+    var reset = card.subscribe
+    reset.lack_episode = 12
+    let resetCard = SubscriptionCardItem(subscribe: reset, status: .checking, trial: nil)
+    let cleared = try XCTUnwrap(panel.episodeDisplay(for: resetCard))
+    XCTAssertFalse(cleared.isPrevious)
+    XCTAssertNotEqual(cleared.grid.cells[3].state, .obtained)
+
+    stub.respond("/subscribe/files/1", #"{"episodes":{"1":{"library":[{}]},"2":{"library":[{}]},"3":{"library":[{}]},"4":{"library":[{}]},"5":{"library":[{}]}}}"#)
+    await panel.load(card.subscribe)
+    let refreshed = try XCTUnwrap(model.card(id: "1"))
+    let current = try XCTUnwrap(panel.episodeDisplay(for: refreshed))
+    XCTAssertEqual(current.grid.cells[4].state, .obtained)
+    XCTAssertFalse(current.isPrevious)
+    XCTAssertEqual(refreshed.obtainedEpisodes, [1, 2, 3, 4, 5])
+  }
+
+  func testPanelKeepsLastCompleteGridWhenNewFilesOnlyExplainPartOfTheProgress() async throws {
+    let model = makeViewModel(makeService())
+    let panel = SubscriptionStatusSheetViewModel(subscriptions: model, subscriber: nil)
+    let original = try subscribe()
+    await panel.load(original)
+    let before = try XCTUnwrap(panel.episodeDisplay(for: .init(subscribe: original, status: .checking, trial: nil)))
+    let update = Self.show.replacingOccurrences(of: "[1,2,3,4]", with: "[]")
+      .replacingOccurrences(of: #""lack_episode":8"#, with: #""lack_episode":7"#)
+    stub.respond("/subscribe", "[\(update)]")
+    stub.respond("/subscribe/files/1", #"{"episodes":{"5":{"library":[{}]}}}"#)
+    await model.loadData()
+    await panel.load(try XCTUnwrap(model.card(id: "1")?.subscribe))
+    let card = try XCTUnwrap(model.card(id: "1"))
+    let display = try XCTUnwrap(panel.episodeDisplay(for: card))
+    XCTAssertEqual(card.obtainedEpisodes, [5])
+    XCTAssertEqual(display.grid, before.grid)
+    XCTAssertTrue(display.isPrevious)
+    var changed = card.subscribe
+    changed.start_episode = 2
+    XCTAssertNil(panel.episodeDisplay(for: .init(subscribe: changed, status: .checking, trial: nil)))
+  }
+
+  func testPanelScanUpdatesCalendarAndRejectsResultsForThePreviousSeason() async throws {
+    serveIncompleteShows([1])
+    let model = makeViewModel(makeService())
+    await model.loadData()
+    await model.loadCalendar()
+    let card = try XCTUnwrap(model.card(id: "1"))
+    let panel = SubscriptionStatusSheetViewModel(subscriptions: model, subscriber: nil)
+    stub.respond("/subscribe/files/1", #"{"episodes":{"5":{"library":[{}]}}}"#)
+    await panel.load(card.subscribe)
+    guard case .loaded(let calendar) = model.calendar else { return XCTFail("应已读到日历") }
+    XCTAssertEqual(calendar.days.flatMap(\.items).last?.statusText, "已下载")
+    let second = Self.show.replacingOccurrences(of: #""season":1"#, with: #""season":2"#)
+      .replacingOccurrences(of: "[1,2,3,4]", with: "[]")
+    stub.respond("/subscribe", "[\(second)]")
+    await model.refreshSubscriptions(forceRefresh: true)
+    let next = try XCTUnwrap(model.card(id: "1"))
+    XCTAssertNil(next.obtainedEpisodes)
+    stub.respond("/subscribe/files/1", nil)
+    await panel.load(next.subscribe)
+    XCTAssertNil(panel.obtainedEpisodes)
+    XCTAssertEqual(stub.queries("/subscribe/files/1").count, 2)
+  }
+
+  func testOldFilesRequestCannotClearTheNewSeasonsAirDates() async throws {
+    stub.respond("/subscribe/files/1", #"{"episodes":{"1":{"library":[{}]}}}"#)
+    stub.respond("/tmdb/100/1", #"[{"episode_number":1,"air_date":"2026-12-01"}]"#)
+    stub.respond("/tmdb/100/2", #"[{"episode_number":4,"air_date":"2026-12-20"}]"#)
+    let panel = makePanel(makeService(version: "v3.1.4"))
+    let firstSeason = try subscribe(Self.show.replacingOccurrences(of: "[1,2,3,4]", with: "[2]"))
+    let secondSeason = try subscribe(Self.show.replacingOccurrences(of: #""season":1"#, with: #""season":2"#))
+    let gate = SubscriptionPageGate()
+    stub.beforeRespond = { request in
+      guard request.path == "/subscribe/files/1", gate.claimOnce() else { return nil }
+      return { gate.wait() }
+    }
+    defer { gate.release() }
+    let previous = Task { await panel.load(firstSeason) }
+    try await waitUntil { gate.isHeld }
+    await panel.load(secondSeason)
+    XCTAssertEqual(panel.airDates, [4: "2026-12-20"])
+    previous.cancel()
+    gate.release()
+    await previous.value
+    XCTAssertFalse(gate.didTimeout)
+    XCTAssertEqual(panel.airDates, [4: "2026-12-20"])
+    XCTAssertNil(panel.obtainedEpisodes)
   }
 
   /// 活动加载失败后重读能恢复；刷新时单独查最近搜索临时失败，不能清掉已展示的搜索原因。
@@ -790,12 +1242,90 @@ final class SubscriptionsViewModelTests: XCTestCase {
 
     // 不知道删没删掉时重新读。
     stub.respond("/subscribe/history/1", nil)
-    serveMovieHistory([])
+    removeFromServerDuringDelete()
     do {
       _ = try await history.delete(record)
       XCTFail("没有回执应报错")
-    } catch {}
+    } catch { XCTAssertEqual(APIError.WriteFailure(error), .unknown) }
+    XCTAssertEqual(stub.requests("/subscribe/history/1").map(\.method), ["DELETE", "DELETE"])
     try await waitUntil { history.cards.isEmpty }
+  }
+
+  /// 核对通过后，模拟服务器在处理 DELETE 时移除记录，下一次读才看得到变更。
+  private func removeFromServerDuringDelete(keeping movies: [String] = []) {
+    let backend = stub
+    backend.beforeRespond = { [weak backend] request in
+      guard request.method == "DELETE" else { return nil }
+      backend?.handler = { path, _ in
+        switch path {
+        case "/subscribe/history/电影": "[\(movies.joined(separator: ","))]"
+        case "/subscribe/history/电视剧": "[]"
+        default: nil
+        }
+      }
+      return nil
+    }
+  }
+
+  func testHistoryDeleteRechecksTheExactArchiveAndStopsOnReadFailure() async throws {
+    serveMovieHistory([2, 1])
+    let history = makeHistory(makeService())
+    await history.load()
+    let original = try XCTUnwrap(history.cards.first?.history)
+    stub.handler = nil
+    do {
+      _ = try await history.delete(original)
+      XCTFail("核对失败不能删除")
+    } catch { XCTAssertEqual(APIError.WriteFailure(error), .notSent) }
+    XCTAssertNotNil(history.currentCard(for: original))
+
+    let reused = Self.record(2, date: "2026-12-24 10:00:00")
+    serveHistory(movies: [reused, Self.record(1)])
+    do {
+      _ = try await history.delete(original)
+      XCTFail("同媒体、同编号但完成时间不同也不能删除")
+    } catch { XCTAssertEqual(APIError.WriteFailure(error), .notSent) }
+    try await waitUntil { history.currentCard(for: original) == nil }
+    XCTAssertEqual(history.cards.first?.history?.completedDay, "2026-12-24")
+    XCTAssertTrue(stub.requests("/subscribe/history/2").isEmpty)
+  }
+
+  func testHistoryDeleteStopsWhenLocalRecordChangesDuringVerification() async throws {
+    serveMovieHistory([2, 1])
+    let history = makeHistory(makeService())
+    await history.load()
+    let original = try XCTUnwrap(history.cards.first?.history)
+    let gate = SubscriptionPageGate()
+    stub.beforeRespond = { request in
+      guard request.path == "/subscribe/history/电影", gate.claimOnce() else { return nil }
+      return { gate.wait() }
+    }
+    defer { gate.release() }
+    let deleting = Task { try await history.delete(original) }
+    try await waitUntil { gate.isHeld }
+    serveHistory(movies: [Self.record(2).replacingOccurrences(of: #""media_id":"2""#, with: #""media_id":"7""#)])
+    await history.load()
+    gate.release()
+    do {
+      _ = try await deleting.value
+      XCTFail("迟到的原记录不能授权删除新记录")
+    } catch { XCTAssertEqual(APIError.WriteFailure(error), .notSent) }
+    XCTAssertFalse(gate.didTimeout)
+    XCTAssertTrue(stub.requests("/subscribe/history/2").isEmpty)
+    XCTAssertEqual(history.cards.first?.subscribe.media_id, "7")
+  }
+
+  func testHistoryDeleteFindsArchiveOnSecondPage() async throws {
+    serveMovieHistory(Array((1...201).reversed()))
+    stub.respond("/subscribe/history/1", #"{"success":true}"#)
+    let history = makeHistory(makeService())
+    await history.load()
+    let record = try XCTUnwrap(history.card(id: "history-1")?.history)
+    let deleted = try await history.delete(record)
+    XCTAssertTrue(deleted.success)
+    XCTAssertEqual(stub.queries("/subscribe/history/电影").map { $0["page"] }, ["1", "2", "1", "2"])
+    XCTAssertEqual(stub.requests("/subscribe/history/1").map(\.method), ["DELETE"])
+    XCTAssertNil(history.currentCard(for: record))
   }
 
   /// 在别处已经删掉的记录，MoviePilot 会回 404：重新读一遍，卡片才会消失。
@@ -804,12 +1334,13 @@ final class SubscriptionsViewModelTests: XCTestCase {
     let history = makeHistory(makeService())
     await history.load()
     let record = try XCTUnwrap(history.cards.first?.history)
-    serveMovieHistory([1])
+    removeFromServerDuringDelete(keeping: [Self.record(1)])
     stub.missingPath = "/subscribe/history/2"
     do {
       _ = try await history.delete(record)
       XCTFail("没有这条记录应报错")
-    } catch {}
+    } catch { XCTAssertTrue((error as? APIError)?.isNotFound == true) }
+    XCTAssertEqual(stub.requests("/subscribe/history/2").map(\.method), ["DELETE"])
     try await waitUntil { self.ids(history) == [1] }
   }
 
@@ -907,7 +1438,7 @@ final class SubscriptionsViewModelTests: XCTestCase {
     stub.respond("/subscribe/1/activity", Self.activity(1...3, next: "older"))
     let now = now
     let panel = SubscriptionStatusSheetViewModel(
-      apiService: makeService(), subscriber: nil, isHistory: true, now: { now })
+      subscriptions: makeViewModel(makeService()), subscriber: nil, isHistory: true, now: { now })
     let subscribe = try subscribe()
     await panel.load(subscribe)
     await panel.loadMore(subscribe)
