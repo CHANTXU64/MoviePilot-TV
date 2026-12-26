@@ -582,8 +582,7 @@ final class ImageNavigationCoordinator: ObservableObject {
     let sessionSnapshot: APIServiceSessionSnapshot
     var target: MediaInfo?
     var task: Task<Void, Never>?
-    /// 主屏卡片打开的页面才有。它入栈时 App 常常还没到前台、账号还没核对完，要等能确认时再开始；
-    /// 冷启动时系统还会短暂切走 Tab，中断后也从头再确认，不直接退回来源。
+    /// 主屏入口确认中断后，回到前台可以重启。冷启动预览要等允许加载时才确定这项动作。
     var resumableResolve: (@MainActor () async -> MediaInfo?)?
   }
   private struct DetailEntryState {
@@ -750,7 +749,7 @@ final class ImageNavigationCoordinator: ObservableObject {
     releaseDetailHistory()
     prepareEntry(
       entry, startsMediaLoad: startsMediaLoad, sourcePosterSources: sourcePosterSources,
-      awaitsTargetResolution: resolveTarget != nil)
+      awaitsTargetResolution: !startsMediaLoad || resolveTarget != nil)
     detailStates[entry.id]?.resolution?.resumableResolve = resolveTarget
     var replacement = NavigationPath()
     replacement.append(entry)
@@ -760,9 +759,25 @@ final class ImageNavigationCoordinator: ObservableObject {
 
   func startDeferredMediaLoads() {
     for entry in entries {
-      detailStates[entry.id]?.allowsMediaLoad = true
-      guard let state = detailStates[entry.id] else { continue }
       lifecycles[entry.id]?.startEntryPosterLoad()
+      guard var state = detailStates[entry.id], !state.allowsMediaLoad else { continue }
+      state.allowsMediaLoad = true
+      if let resolution = state.resolution, resolution.resumableResolve == nil {
+        let opening = MediaActionHandler.detailOpening(for: state.source, using: apiService)
+        if opening.media.id != state.source.id {
+          // 预览可能已获焦。沿用同一条目的焦点交接，不启动原来源的详情请求。
+          state.resolution?.resumableResolve = { opening.media }
+          detailStates[entry.id] = state
+          continue
+        }
+        if let resolve = opening.resolveTarget {
+          state.resolution?.resumableResolve = resolve
+        } else {
+          state.resolution = nil
+          state.startMode = .full
+        }
+      }
+      detailStates[entry.id] = state
       state.preloadTask?.start(mode: state.startMode)
     }
     resumeTargetResolutions()
@@ -846,7 +861,7 @@ final class ImageNavigationCoordinator: ObservableObject {
       guard var state = detailStates[entryID] else { continue }
       if let resolution = state.resolution {
         resolution.task?.cancel()
-        if resolution.resumableResolve != nil {
+        if !state.allowsMediaLoad || resolution.resumableResolve != nil {
           state.cancelHandoffFallback()
           state.handoffPhase = .none
           state.resolution?.task = nil

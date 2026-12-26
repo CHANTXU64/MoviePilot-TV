@@ -497,6 +497,38 @@ final class TopShelfManagerTests: XCTestCase {
     }
   }
 
+  func testRepairDuringRecommendationRequestNotifiesAfterPublication() async throws {
+    let fixture = try ManagerFixture()
+    defer { fixture.cleanup() }
+    let service = makeService(userID: 828, defaults: fixture.defaults)
+    let movies = (1...6).map { self.media(id: $0, title: "卡片\($0)", poster: "https://images.local/\($0).jpg") }
+    let gate = AsyncRecommendationGate()
+    let start = Date()
+    var time = start
+    var notifications: [Date?] = []
+    let manager = TopShelfManager(
+      manager: service.fixtureManager, store: fixture.store, fetchSources: { [] },
+      fetchRecommendations: { _ in time == start ? movies : await gate.wait() },
+      fetchDetail: { $0 },
+      fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
+      storeToken: { _, _ in true },
+      notifyChange: { notifications.append(try? fixture.store.loadState()?.snapshot?.generatedAt) },
+      now: { time })
+    await manager.refreshNow()
+    let original = try XCTUnwrap(fixture.store.presentation(at: time))
+    let image = try XCTUnwrap(original.items.first?.imageURL)
+    time += TopShelfSnapshot.freshness
+    let refresh = Task { await manager.refreshNow() }
+    await gate.waitUntilStarted()
+    try FileManager.default.removeItem(at: image)
+    XCTAssertEqual(fixture.store.presentation(at: time)?.items.count, 5)
+    XCTAssertEqual(notifications, [start])
+    await gate.release(movies)
+    await refresh.value
+    XCTAssertEqual(fixture.store.presentation(at: time), original)
+    XCTAssertEqual(notifications, [start, time], "补回同名图片后，系统应读到新发布的快照")
+  }
+
   func testShelfIsLeftAloneForSixHoursAndUnchangedListDoesNotReloadSystem() async throws {
     let fixture = try ManagerFixture()
     defer { fixture.cleanup() }

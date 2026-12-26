@@ -401,22 +401,18 @@ class ContentViewModel: ObservableObject {
   /// 幂等：任何入口重复推进都不能重建已经建好的详情生命周期（`openExternal` 会释放旧栈再 prepare）。
   private func pushTopShelfEntry(_ route: PendingTopShelfRoute) {
     guard !navigation(for: route.targetTab).containsEntry(id: route.id) else { return }
-    // 和点 App 里的媒体卡片打开同一个页面：跟随“默认打开 TMDB 详情”，需要识别的先垫着原条目。
-    var media = route.media
-    var resolveTarget: (@MainActor () async -> MediaInfo?)?
-    switch MediaActionHandler.detailOpening(for: media, using: apiService) {
-    case .ready(let target): media = target
-    case .needsConfirmation:
-      resolveTarget = MediaActionHandler.targetConfirmation(for: media, using: apiService)
-    }
+    // 冷启动只用原卡片预览，允许加载时才按核对后的账号和版本选择详情。
+    let opening = isPreparingStartupSession
+      ? MediaActionHandler.DetailOpening(media: route.media)
+      : MediaActionHandler.detailOpening(for: route.media, using: apiService)
     var transaction = Transaction()
     transaction.disablesAnimations = true
     withTransaction(transaction) {
       navigation(for: route.targetTab).openExternal(
-        route.navigationEntry(for: media), startsMediaLoad: !isPreparingStartupSession,
+        route.navigationEntry(for: opening.media), startsMediaLoad: !isPreparingStartupSession,
         sourcePosterSources: MediaDetailPlaceholderImage.posterSources(
           for: route.media, explicitPosterURL: route.localPosterURL, using: apiService),
-        resolveTarget: resolveTarget)
+        resolveTarget: opening.resolveTarget)
       selectedTab = route.targetTab
     }
     // .wait 期间看门狗可能已过期；真正入栈后重新计时，兜底首次建栈不触发 appear 的情况。

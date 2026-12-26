@@ -419,6 +419,7 @@ nonisolated final class TopShelfResourcePreparation: @unchecked Sendable {
   private let lock = NSLock()
   private var finished = false
   private var paths: Set<String> = []
+  private var missingImagePaths: Set<String> = []
 
   private var manifestURL: URL { directory.appendingPathComponent("resources.json") }
 
@@ -452,7 +453,10 @@ nonisolated final class TopShelfResourcePreparation: @unchecked Sendable {
   func retainImage(_ item: TopShelfSnapshotItem) throws -> Bool {
     guard let url = store.imageURL(relativePath: item.imageRelativePath) else { return false }
     return try withCurrentPreparation {
-      guard FileManager.default.fileExists(atPath: url.path) else { return false }
+      guard FileManager.default.fileExists(atPath: url.path) else {
+        missingImagePaths.insert(item.imageRelativePath)
+        return false
+      }
       paths.insert(item.imageRelativePath)
       try JSONEncoder().encode(paths).write(to: manifestURL, options: .atomic)
       return true
@@ -468,13 +472,16 @@ nonisolated final class TopShelfResourcePreparation: @unchecked Sendable {
     }
   }
 
-  func publish(_ snapshot: TopShelfSnapshot, replacing expected: TopShelfSharedState) throws {
+  /// 返回新发布的卡片是否补回了准备期间发现缺失的同名图片。
+  @discardableResult
+  func publish(_ snapshot: TopShelfSnapshot, replacing expected: TopShelfSharedState) throws -> Bool {
     try withCurrentPreparation {
       let referenced = Set(snapshot.items.map(\.imageRelativePath))
       guard referenced.isSubset(of: paths), referenced.allSatisfy({
         FileManager.default.fileExists(atPath: store.storageRootURL.appendingPathComponent($0).path)
       }) else { throw CancellationError() }
       try store.publishLocked(snapshot, replacing: expected)
+      return !missingImagePaths.isDisjoint(with: referenced)
     }
   }
 

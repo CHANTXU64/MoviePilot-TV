@@ -1880,6 +1880,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
       let service = makeService(backendVersion: "v3.3.5")
       let model = ContentViewModel(
         manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+      model.isPreparingStartupSession = false
       XCTAssertEqual(
         model.handleTopShelfURL(
           try TopShelfDeepLink.url(for: card), router: TopShelfNavigationRouter(store: nil)), .accepted)

@@ -152,7 +152,7 @@ nonisolated struct TopShelfSnapshotItem: Codable, Equatable, Sendable {
   let displayURL: URL
   /// 因详情或横图请求失败而暂用海报，半小时后重试。
   var needsImageRetry: Bool? = nil
-  /// 详情正常但没有横图。其他卡片触发的提前刷新不能推迟或提前这张海报的复查。
+  /// 没有横图或横图超限。其他卡片触发的提前刷新不能推迟或提前这张海报的复查。
   var nextBackdropCheck: Date? = nil
 
   func isBackdropCheckDue(at date: Date) -> Bool {

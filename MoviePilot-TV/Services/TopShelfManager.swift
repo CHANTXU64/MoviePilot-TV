@@ -289,10 +289,7 @@ final class TopShelfManager: ObservableObject {
       status = .ready
       return
     }
-    // 补回的图片可能沿用原文件名，写入前先确认上一批能否完整显示。
     let previous = expectedPublication?.snapshot
-    let wasDisplayable = expectedPublication?.schemaVersion == TopShelfSharedState.currentSchemaVersion
-      && previous.map(store.hasPreparedResources(for:)) == true
     status = .syncing
     do {
       let resources = try store.beginResourcePreparation()
@@ -366,10 +363,11 @@ final class TopShelfManager: ObservableObject {
         refreshConfiguration: preparationConfiguration
       )
       guard let expectedPublication else { throw CancellationError() }
-      try resources.publish(snapshot, replacing: expectedPublication)
+      let restoredImages = try resources.publish(snapshot, replacing: expectedPublication)
       if expectedPublication.schemaVersion == 1 { updateRefreshConfiguration(for: apiService.session) }
       // 内容没变就不打扰系统，免得用户正要按下时整排卡片又换一遍。
-      if !wasDisplayable || previous?.selection != selection
+      if restoredImages || expectedPublication.schemaVersion != TopShelfSharedState.currentSchemaVersion
+        || previous?.selection != selection
         || previous?.items.elementsEqual(snapshotItems, by: { $0.hasSamePresentation(as: $1) }) != true
       {
         notifyChange()

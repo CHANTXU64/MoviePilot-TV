@@ -257,6 +257,7 @@ extension TopShelfResourcePreparation {
     let images = try await sources(rechecking)
     var attempted = Set<URL>()
     var lastError: Error?
+    var hadTransientFailure = false
     nonisolated(nonsending) func download(_ url: URL) async throws -> String? {
       try Task.checkCancellation()
       guard attempted.insert(url).inserted else { return nil }
@@ -267,6 +268,7 @@ extension TopShelfResourcePreparation {
         try Task.checkCancellation()
         if error is CancellationError || authenticationFailed(error) { throw error }
         lastError = error
+        if error as? TopShelfImageError != .tooLarge { hadTransientFailure = true }
         return nil
       }
       try Task.checkCancellation()
@@ -283,8 +285,8 @@ extension TopShelfResourcePreparation {
       }
     }
 
-    // 只有真实请求失败才缩短整排的刷新周期。正常没有横图的片留到六小时后再查。
-    let retry = images.detailFailed || lastError != nil
+    // 只有海报可用时，缺横图和横图超限都等六小时复查，临时失败才提早补图。
+    let retry = images.detailFailed || hadTransientFailure
     let nextCheck = retry ? nil : date.addingTimeInterval(TopShelfSnapshot.freshness)
     if let existingPoster { return item(existingPoster, retry: retry, nextCheck: nextCheck) }
     for poster in images.posters.compactMap({ $0 }) {

@@ -226,77 +226,55 @@ class MediaActionHandler: ObservableObject {
         for: item, explicitPosterURL: loadingPosterURL, using: apiService)
       : sourcePosterSources
 
-    switch Self.detailOpening(for: item, using: apiService) {
-    case .ready(let target):
-      return pushIfCurrent(target, posterURL: posterURL, sourcePosterSources: resolvedPosterSources,
+    let opening = Self.detailOpening(for: item, using: apiService, timeout: openRecognitionTimeout)
+    guard let resolve = opening.resolveTarget else {
+      return pushIfCurrent(opening.media, posterURL: posterURL, sourcePosterSources: resolvedPosterSources,
         sourceToken: sourceToken, in: coordinator)
-    case .needsConfirmation:
-      return pushPendingDetail(
-        item,
-        in: coordinator,
-        sourceToken: sourceToken,
-        posterURL: posterURL,
-        sourcePosterSources: resolvedPosterSources
-      )
     }
+    guard let entry = coordinator.push(
+      opening.media, loadingPosterURL: posterURL, sourcePosterSources: resolvedPosterSources,
+      ifCurrent: sourceToken, awaitsTargetResolution: true)
+    else { return nil }
+    coordinator.startDetailTargetResolution(entryID: entry.id, resolve: resolve)
+    return entry
   }
 
-  enum DetailOpening {
-    /// 直接打开这个条目：原条目，或已经确认的 TMDB 目标。
-    case ready(MediaInfo)
-    /// 先打开原条目，由后端确认后再原位换成 TMDB 详情。
-    case needsConfirmation
+  struct DetailOpening {
+    let media: MediaInfo
+    /// 目标尚未确定时，先展示原条目，入栈后再向后端确认。
+    var resolveTarget: (@MainActor () async -> MediaInfo?)?
   }
 
   /// 点开一张媒体卡片该打开哪个详情。App 里的卡片和主屏卡片共用。
-  static func detailOpening(for item: MediaInfo, using apiService: APIService) -> DetailOpening {
+  static func detailOpening(
+    for item: MediaInfo, using apiService: APIService, timeout: Duration = defaultOpenRecognitionTimeout
+  ) -> DetailOpening {
     let decision = TMDBDetailOpenPolicy.decision(
       for: item,
       isEnabled: SystemViewModel.shouldDefaultOpenTMDBDetail,
       hasRecognitionReporting: apiService.supportsTMDBRecognitionReporting
     )
-    guard decision != .openSource else { return .ready(item) }
+    guard decision != .openSource else { return DetailOpening(media: item) }
     // 焦点预载已经拿到后端确认的目标（含没有 tmdb_id 的豆瓣条目）：直接打开并复用同一个预载任务。
     if let target = apiService.mediaPreloader.confirmedTMDBTarget(for: item),
       TMDBDetailOpenPolicy.targetKeepsConfirmedSeason(target, for: item)
     {
-      return .ready(target)
+      return DetailOpening(media: target)
     }
-    guard case .openTMDB(let tmdbId) = decision else { return .needsConfirmation }
     let isTV = MediaIdentifier.normalizedTMDBType(item.type) == "tv"
     // 来源季号不能直接当成 TMDB 季：先打开来源页，由后端确认后再切换。
-    if isTV, let season = item.season, season >= 0 { return .needsConfirmation }
+    let needsSeason = isTV && (item.season ?? -1) >= 0
+    guard case .openTMDB(let tmdbId) = decision, !needsSeason else {
+      return DetailOpening(media: item, resolveTarget: targetConfirmation(for: item, using: apiService, timeout: timeout))
+    }
     // 电影没有 TMDB 季；条目上残留的季号不能带进 TMDB 目标。编号直接来自卡片，视为已确认。
     var target = tmdbJumpTarget(for: item, tmdbId: tmdbId, season: isTV ? nil : .some(nil))
     target.tmdbRouteOrigin = routeOrigin(for: item, tmdbId: tmdbId)
-    return .ready(target)
-  }
-
-  private func pushPendingDetail(
-    _ item: MediaInfo,
-    in coordinator: ImageNavigationCoordinator,
-    sourceToken: ImageNavigationSourceToken,
-    posterURL: URL?,
-    sourcePosterSources: [MediaDetailEntryPosterSource]
-  ) -> ImageNavigationEntry? {
-    guard
-      let entry = coordinator.push(
-        item,
-        loadingPosterURL: posterURL,
-        sourcePosterSources: sourcePosterSources,
-        ifCurrent: sourceToken,
-        awaitsTargetResolution: true
-      )
-    else { return nil }
-
-    coordinator.startDetailTargetResolution(
-      entryID: entry.id,
-      resolve: Self.targetConfirmation(for: item, using: apiService, timeout: openRecognitionTimeout))
-    return entry
+    return DetailOpening(media: target)
   }
 
   /// 向后端确认 TMDB 目标的动作。确认不到、超时或会话已换时返回 nil，页面留在原来源。
-  static func targetConfirmation(
+  private static func targetConfirmation(
     for item: MediaInfo, using apiService: APIService,
     timeout: Duration = MediaActionHandler.defaultOpenRecognitionTimeout
   ) -> @MainActor () async -> MediaInfo? {

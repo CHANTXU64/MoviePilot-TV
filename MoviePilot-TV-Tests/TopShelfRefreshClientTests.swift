@@ -171,14 +171,42 @@ final class TopShelfRefreshClientTests: XCTestCase {
       url.path.hasPrefix("/mp/api/v1/media/") ? oversized : nil
     }
     try await refresh()
-    let items = try XCTUnwrap(store.loadState()?.snapshot?.items)
-    XCTAssertEqual(items.count, 6)
-    for item in items {
-      XCTAssertEqual(item.needsImageRetry, true, "先用海报顶上，下次再取横图")
+    let snapshot = try XCTUnwrap(store.loadState()?.snapshot)
+    let deadline = snapshot.generatedAt.addingTimeInterval(TopShelfSnapshot.freshness)
+    XCTAssertEqual(snapshot.items.count, 6)
+    for item in snapshot.items {
+      XCTAssertNil(item.needsImageRetry)
+      XCTAssertEqual(item.nextBackdropCheck, deadline)
       let url = try XCTUnwrap(store.imageURL(relativePath: item.imageRelativePath))
       XCTAssertEqual(try Data(contentsOf: url), originalImageData)
     }
     XCTAssertFalse(imageRequestPaths().contains { $0.contains("/t/p/w1280/") })
+    TopShelfRefreshURLProtocol.configure(image: originalImageData)
+    _ = await refreshClient().loadPresentation(at: deadline.addingTimeInterval(-1))
+    XCTAssertTrue(TopShelfRefreshURLProtocol.requests.isEmpty)
+    _ = await refreshClient().loadPresentation(at: deadline)
+    XCTAssertEqual(imageRequestPaths().count, 6)
+    XCTAssertTrue(imageRequestPaths().allSatisfy { $0.contains("/media/") })
+    let renewed = try XCTUnwrap(store.loadState()?.snapshot)
+    XCTAssertTrue(renewed.items.allSatisfy { $0.needsImageRetry == nil && $0.nextBackdropCheck == nil })
+  }
+
+  func testOversizedListBackdropDoesNotHideTransientDetailImageFailure() async throws {
+    let oversized = try validImage(byteCount: TopShelfRefreshClient.maximumImageBytes + 1)
+    TopShelfRefreshURLProtocol.listBackdrop = "http://image.local/list.jpg"
+    TopShelfRefreshURLProtocol.imageOverride = { url in
+      if url.path.contains("/media/") { return Data([0]) }
+      return url.path == "/list.jpg" ? oversized : nil
+    }
+    try await refresh()
+    let snapshot = try XCTUnwrap(store.loadState()?.snapshot)
+    XCTAssertEqual(snapshot.items.count, 6)
+    XCTAssertTrue(snapshot.items.allSatisfy { $0.needsImageRetry == true && $0.nextBackdropCheck == nil })
+    TopShelfRefreshURLProtocol.configure(image: originalImageData)
+    _ = await refreshClient().loadPresentation(
+      at: snapshot.generatedAt.addingTimeInterval(TopShelfSnapshot.incompleteFreshness))
+    XCTAssertEqual(imageRequestPaths().count, 6)
+    XCTAssertTrue(imageRequestPaths().allSatisfy { $0.contains("/media/") })
   }
 
   func testReducedTMDBBackdropPathOnlyRewritesOriginalSizeSegment() {

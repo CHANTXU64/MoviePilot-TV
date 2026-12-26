@@ -65,14 +65,15 @@ final class AccountSwitchingTests: XCTestCase {
   @discardableResult
   private func login(_ manager: SessionManager, id: Int, base: String? = nil,
     owner: String? = "a", name: String = "same", avatar: String? = nil,
-    source: SessionManager.SessionUpdate = .login, administrator: Bool = false) throws -> StoredAccount {
+    source: SessionManager.SessionUpdate = .login, administrator: Bool = false,
+    backendVersion: String = "v3.3.5") throws -> StoredAccount {
     let token = "token-\(id)"
     let user = Token(access_token: token, token_type: "bearer", super_user: FlexibleBool(id == 1 || administrator),
       permissions: ["discovery": true, "search": true], user_id: id, user_name: name, avatar: avatar)
     manager.replaceSession(baseURL: base ?? server, token: token, currentUser: user, username: name,
       password: "pw-\(id)", persist: true, verifiedPermissions: true, source: source,
       check: AccountCheck(owner: owner.map { .owner(String(repeating: $0, count: 32)) } ?? .unavailable,
-        settings: GlobalSettings(BACKEND_VERSION: "v3.3.5")))
+        settings: GlobalSettings(BACKEND_VERSION: backendVersion)))
     return try XCTUnwrap(manager.store.index.account(manager.recordID))
   }
 
@@ -1064,6 +1065,74 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertNil(content.topShelfRoute)
     XCTAssertEqual(content.selectedTab, .home)
     XCTAssertNil(content.topShelfRejection)
+  }
+
+  func testColdShelfUsesNewlySupportedTMDBTargetWithoutLoadingDoubanFirst() async throws {
+    try await checkColdShelfDetail(previous: "v3.2.8", current: "v3.2.9", tmdbID: 456)
+  }
+
+  func testColdShelfKeepsDoubanWhenTMDBDefaultIsNoLongerSupported() async throws {
+    try await checkColdShelfDetail(previous: "v3.2.9", current: "v3.2.8", tmdbID: 456)
+  }
+
+  func testColdShelfCanConfirmMissingTMDBIDAfterUpgrade() async throws {
+    try await checkColdShelfDetail(previous: "v3.2.8", current: "v3.2.9", tmdbID: nil)
+  }
+
+  private func checkColdShelfDetail(previous: String, current: String, tmdbID: Int?) async throws {
+    let key = SystemViewModel.defaultOpenTMDBDetailKey
+    let oldValue = UserDefaults.standard.object(forKey: key)
+    UserDefaults.standard.set(true, forKey: key)
+    defer { UserDefaults.standard.set(oldValue, forKey: key) }
+    try login(launch(), id: 1, backendVersion: previous)
+    await configureLogin(id: 1, name: "same")
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"\#(current)"}"#)
+    await stub.respond("/system/global/user", json: "{}")
+    await stub.respond("/media/123", json: #"{"title":"电影","douban_id":"123","type":"电影","source":"douban"}"#)
+    await stub.respond("/media/456", json: #"{"title":"电影","tmdb_id":456,"type":"电影","source":"themoviedb"}"#)
+    await stub.respond("/media/mapping", json:
+      #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"movie","tmdb_id":456,"tmdb_type":"movie"}}"#)
+    let manager = launch()
+    let model = ContentViewModel(manager: manager)
+    let stack = model.recommendNavigation
+    defer { stack.retire() }
+    stack.setStackForeground(true)
+    let url = try TopShelfDeepLink.url(for: TopShelfRoutePayload(
+      entryOrigin: .recommend, source: "douban", mediaID: nil, mediaIDPrefix: nil, tmdbID: tmdbID,
+      doubanID: "123", bangumiID: nil, anilistID: nil, imdbID: nil, tvdbID: nil,
+      title: "电影", type: "电影", year: "2026", season: nil, posterPath: nil, collectionID: nil))
+    XCTAssertEqual(manager.session.backendVersion, BackendVersion(previous).pending)
+    XCTAssertTrue(model.isPreparingStartupSession)
+    XCTAssertEqual(model.handleTopShelfURL(url, router: TopShelfNavigationRouter(store: shelf)), .accepted)
+    let entry = try XCTUnwrap(model.topShelfRoute?.navigationEntry)
+    let lifecycle = stack.lifecycle(for: entry)
+    XCTAssertEqual(stack.detailTarget(for: entry)?.identity?.source, "douban")
+    model.finishTopShelfOpening(id: entry.id)
+    // 冷启动转场可能短暂切走 Tab，不能因此提前开始加载来源页或丢掉待确认的目标。
+    stack.setStackForeground(false)
+    await model.prepareStartupIfNeeded()
+    XCTAssertTrue(model.recommendNavigation === stack)
+    XCTAssertEqual(manager.session.backendVersion, BackendVersion(current))
+    let beforeLoad = await stub.requestPaths()
+    XCTAssertFalse(beforeLoad.contains { $0.hasPrefix("/api/v1/media/") })
+
+    stack.startDeferredMediaLoads()
+    stack.startDeferredMediaLoads()
+    stack.setStackForeground(true)
+    let opensTMDB = current == "v3.2.9"
+    try await waitFor { !stack.isResolvingDetailTarget(entryID: entry.id) }
+    XCTAssertEqual(stack.detailTarget(for: entry)?.identity?.source, opensTMDB ? "themoviedb" : "douban")
+    XCTAssertEqual(stack.path.count, 1)
+    XCTAssertEqual(stack.topEntryID, entry.id)
+    XCTAssertTrue(stack.lifecycle(for: entry) === lifecycle)
+    try await waitFor { stack.preloadTask(for: entry)?.fullDetail != nil }
+    let paths = await stub.requestPaths()
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/media/456" }.count, opensTMDB ? 1 : 0)
+    if tmdbID != nil {
+      XCTAssertEqual(paths.filter { $0 == "/api/v1/media/123" }.count, opensTMDB ? 0 : 1)
+    }
+    stack.path.removeLast()
+    XCTAssertEqual(stack.path.count, 0)
   }
 
   func testColdLaunchRenewsShelfTokenWithoutRebuildingFreshCards() async throws {
