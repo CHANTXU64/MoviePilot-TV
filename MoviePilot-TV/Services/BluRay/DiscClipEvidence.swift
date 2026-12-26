@@ -66,12 +66,20 @@ nonisolated struct DiscClipEvidence: Sendable {
     // EP 精度为 256 个 45 kHz tick。切点两侧都要有帧，避免引擎退化为整段。
     if clip.inTicks > start && first + 256 > clip.inTicks { return false }
     if clip.outTicks < end && last < clip.outTicks { return false }
-    var low = 0, high = keyframes.count
-    while low < high {
-      let mid = (low + high) / 2
-      if keyframes[mid] + 256 <= clip.inTicks { low = mid + 1 } else { high = mid }
+    func boundary(at time: UInt64) -> Int {
+      var low = 0, high = keyframes.count
+      while low < high {
+        let mid = (low + high) / 2
+        if keyframes[mid] + 256 <= time { low = mid + 1 } else { high = mid }
+      }
+      return low
     }
-    return low < keyframes.count && keyframes[low] < clip.outTicks
+    let lower = boundary(at: clip.inTicks)
+    guard lower < keyframes.count, keyframes[lower] < clip.outTicks else { return false }
+    if clip.outTicks == end { return true }
+    // 两端量化到同一访问点时引擎没有结束字节，会一直读到物理文件结尾。
+    let upper = boundary(at: clip.outTicks)
+    return upper < keyframes.count && upper > lower
   }
 }
 

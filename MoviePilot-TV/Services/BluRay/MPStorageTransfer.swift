@@ -83,14 +83,18 @@ nonisolated final class MPStorageTransfer: NSObject, URLSessionDataDelegate, @un
       completionHandler: completionHandler)
   }
 
-  static func length(of response: HTTPURLResponse, start: Int64?, size: Int64) throws -> Int64 {
+  static func length(of response: HTTPURLResponse, start: Int64?, size: Int64, ifRange: Bool = false) throws -> Int64 {
     let status = response.statusCode
+    if (200...299).contains(status), response.mimeType?.lowercased().contains("json") == true {
+      throw DiscError.downloadRejected
+    }
+    if status == 200, ifRange { throw DiscError.changed }
     guard status == (start == nil ? 200 : 206) else {
       if status == 200 || status == 206 { throw DiscError.range }
       throw DiscError.http(status)
     }
-    guard size > 0, response.value(forHTTPHeaderField: "Content-Encoding").map({ $0.lowercased() == "identity" }) ?? true,
-      response.mimeType?.contains("json") != true else { throw DiscError.range }
+    guard size > 0, response.value(forHTTPHeaderField: "Content-Encoding").map({ $0.lowercased() == "identity" }) ?? true
+    else { throw DiscError.range }
     var length = size
     if let start {
       guard let value = response.value(forHTTPHeaderField: "Content-Range"),
@@ -111,10 +115,8 @@ nonisolated final class MPStorageTransfer: NSObject, URLSessionDataDelegate, @un
   ) {
     do {
       guard let http = response as? HTTPURLResponse, redirect.failure(for: response) == nil else { throw DiscError.range }
-      if http.statusCode == 200, dataTask.currentRequest?.value(forHTTPHeaderField: "If-Range") != nil {
-        throw DiscError.changed
-      }
-      expected = try Self.length(of: http, start: video?.start, size: size)
+      expected = try Self.length(of: http, start: video?.start, size: size,
+        ifRange: dataTask.currentRequest?.value(forHTTPHeaderField: "If-Range") != nil)
       try video?.revision.accept(http)
       completionHandler(.allow)
     } catch {

@@ -246,6 +246,12 @@ extension BluRayPlaybackTests {
     ])
     XCTAssertThrowsError(try disc.validate(repeated)) { XCTAssertEqual($0 as? DiscError, .cuts) }
     XCTAssertNoThrow(try snapshot(ids: ["00001"], end: 90000).validate(repeated))
+    let short = TitleInfo(id: 2, name: "Short", durationSeconds: 0.49, chapterCount: 0, clips: [
+      DiscClipInfo(clipID: "00001", inTicks: 23000, outTicks: 45000, stcID: 0, connectionCondition: 1)
+    ])
+    XCTAssertThrowsError(try snapshot(ids: ["00001"], end: 90000).validate(short)) {
+      XCTAssertEqual($0 as? DiscError, .cuts)
+    }
     XCTAssertNil(DiscClipEvidence(Data("HDMV".utf8), size: 24))
     let missing = snapshot(ids: ["00001"], omitInfo: "00001")
     XCTAssertThrowsError(try missing.validate(title(["00001"])))
@@ -286,6 +292,14 @@ extension BluRayPlaybackTests {
       ]))
     }
     let valid = try response(206, "bytes 4-9/10")
+    let rejected = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+      headerFields: ["Content-Type": "application/json; charset=utf-8"]))
+    XCTAssertThrowsError(try MPStorageTransfer.length(of: rejected, start: 4, size: 10, ifRange: true)) {
+      XCTAssertEqual($0 as? DiscError, .downloadRejected)
+    }
+    XCTAssertThrowsError(try MPStorageTransfer.length(of: response(200, ""), start: 4, size: 10, ifRange: true)) {
+      XCTAssertEqual($0 as? DiscError, .changed)
+    }
     XCTAssertEqual(try MPStorageTransfer.length(of: valid, start: 4, size: 10), 6)
     for status in [200, 401, 403, 416, 429, 500] {
       XCTAssertThrowsError(try MPStorageTransfer.length(of: response(status, "bytes 4-9/10"), start: 4, size: 10))

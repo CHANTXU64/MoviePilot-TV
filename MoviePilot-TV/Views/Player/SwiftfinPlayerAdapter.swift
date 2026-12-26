@@ -777,8 +777,8 @@ final class MediaSession {
             self.nextLookupTask = nil
             self.isSwitchingItem = false
             guard self.session.playback.stream.primary.payload.disc === disc, !self.isStopped else { return }
-            if let message { self.commandError = message }
-            else { self.selectDiscTitle(id) }
+            if message == nil, self.selectDiscTitle(id) { return }
+            self.finishFailedSwitch(message)
           }
           return true
         }
@@ -788,6 +788,7 @@ final class MediaSession {
       }
     }
     guard session.selectDiscTitle(id) else { return false }
+    currentItemEnded = false
     playbackItem?.resetSubtitleSelection()
     // 副标题里改的比例只在当时有效，回到正片恢复这部片的选择。
     videoScale = session.rememberedVideoScale ?? .original
@@ -1079,10 +1080,14 @@ final class MediaSession {
         self.pendingSeek = nil
         self.resumeAfterSeek(landed: false)
       }
-      switch Self.afterFailedSwitch(message: message, currentItemEnded: self.currentItemEnded) {
-      case .stay(let error): if let error { self.commandError = error }
-      case .exit(let notice): self.finish(notice: notice)
-      }
+      self.finishFailedSwitch(message)
+    }
+  }
+
+  private func finishFailedSwitch(_ message: String?) {
+    switch Self.afterFailedSwitch(message: message, currentItemEnded: currentItemEnded) {
+    case .stay(let error): if let error { commandError = error }
+    case .exit(let notice): finish(notice: notice)
     }
   }
 
