@@ -142,9 +142,7 @@ extension VideoPlayer {
         }
 
         func updateOverlayActionFocus(previousIDs: [OverlayAction.ID] = []) {
-            guard !isPresentingCloseConfirmation,
-                  containerView?.presentedViewController == nil
-            else { return }
+            guard !isPresentingModal else { return }
 
             if presentation == .hidden, isPresentingOverlayActions {
                 if !isOverlayActionFocused, let first = overlayActions.first {
@@ -167,7 +165,7 @@ extension VideoPlayer {
             didSet {
                 if isGestureLocked {
                     discardScrub()
-                    hideControls()
+                    hideControls(autoHideAt: nil)
                 }
             }
         }
@@ -367,6 +365,12 @@ extension VideoPlayer {
         private let timer: PokeIntervalTimer
         private let activityIndicatorDelay: Duration
         private var interactions: Set<Interaction> = []
+        /// 最近一次自动收起开始的时刻；用户主动收起会清空。保护期由 `shouldConsumeMenuAfterAutoHide` 定义。
+        @ObservationIgnored
+        private var lastAutoHideAt: ContinuousClock.Instant?
+        /// 最近一次已处理的返回键时刻：同一次按下的重复回调用它去重。
+        @ObservationIgnored
+        private var lastMenuPressAt: ContinuousClock.Instant?
         @ObservationIgnored
         private var cancellables: Set<AnyCancellable> = []
         @ObservationIgnored
@@ -383,6 +387,10 @@ extension VideoPlayer {
             }
         }
 
+        /// Sheet 的绑定可能先于关闭动画清空。只查播放器及其子控制器，避免把播放器自身的全屏呈现算进去。
+        var isPresentingModal: Bool {
+            isPresentingCloseConfirmation || PresentationReadyAction.firstPresentedController(in: containerView) != nil
+        }
 
         private(set) var scrubOriginSeconds: Duration?
         // 一次手势内固定时间坐标。后台刚补齐分段、引擎修正片长时，已选的位置仍指向原来的文件。
@@ -557,13 +565,13 @@ extension VideoPlayer {
                     guard let self, canAutoDismiss else { return }
 
                     // UIKit presentations do not all participate in SwiftUI focus.
-                    if containerView?.presentedViewController != nil {
+                    if isPresentingModal {
                         refreshAutoDismiss()
                         return
                     }
 
-                    withAnimation(.linear(duration: 0.25)) {
-                        self.hideControls()
+                    withAnimation(.linear(duration: VideoPlayerDefaults.controlsFadeDuration)) {
+                        self.hideControls(autoHideAt: ContinuousClock.now)
                     }
                 }
                 .store(in: &cancellables)
@@ -639,10 +647,10 @@ extension VideoPlayer {
                 ObservationToken { [weak mediaSession] in
                     mediaSession?.interruptionMessage != nil
                 } onChange: { [weak self] interrupted in
-                    guard let self, interrupted, presentation != .hidden else { return }
+                    guard let self, interrupted else { return }
 
                     discardScrub()
-                    hideControls()
+                    hideControls(autoHideAt: nil)
                 },
                 ObservationToken { [weak mediaSession] in
                     mediaSession?.playbackRequestStatus
@@ -705,7 +713,8 @@ extension VideoPlayer {
             discardScrub()
             timer.stop()
 
-
+            lastAutoHideAt = nil
+            lastMenuPressAt = nil
             mediaSession = nil
             hiddenPlaybackSeconds = .zero
         }
@@ -777,13 +786,41 @@ extension VideoPlayer {
             }
         }
 
-        func hideControls() {
-            transition(to: .hidden)
+        /// `autoHideAt` 非空表示这次是自动收起，返回键保护期从该时刻开始；用户主动收起传 nil，同时清掉上一次的保护期。
+        func hideControls(autoHideAt: ContinuousClock.Instant?) {
+            transition(to: .hidden, autoHideAt: autoHideAt)
+        }
+
+        /// 按下时还看得见进度条，或仍在自动收起的保护期内，即便松开时已经过期也只消费这一次。
+        func shouldConsumeMenuAfterAutoHide(pressedAt: ContinuousClock.Instant) -> Bool {
+            guard let lastAutoHideAt else { return false }
+
+            let guardDuration: Duration = VideoPlayerDefaults.menuExitGuard
+                + .seconds(VideoPlayerDefaults.controlsFadeDuration)
+            return pressedAt < lastAutoHideAt + guardDuration
+        }
+
+        /// 保护期内的返回已判定为消费：清掉保护期，之后立即恢复正常退出语义。
+        func consumeMenuPressAfterAutoHide() {
+            lastAutoHideAt = nil
+        }
+
+        /// 同一次物理按键可能经多条入口各到一次；第一次接受并记下时刻，
+        /// 短窗口内的后续回调丢弃，窗口外的下一次按键照常处理。
+        func acceptMenuPress(now: ContinuousClock.Instant = ContinuousClock.now) -> Bool {
+            if let lastMenuPressAt,
+               lastMenuPressAt.duration(to: now) < VideoPlayerDefaults.menuDuplicateWindow
+            {
+                return false
+            }
+
+            lastMenuPressAt = now
+            return true
         }
 
         func toggleControls() {
             if isPresentingControls {
-                hideControls()
+                hideControls(autoHideAt: nil)
             } else {
                 showControls()
             }
@@ -837,14 +874,20 @@ extension VideoPlayer {
             }
         }
 
-        private func transition(to presentation: Presentation, focusesProgress: Bool = true) {
+        private func transition(
+            to presentation: Presentation,
+            focusesProgress: Bool = true,
+            autoHideAt: ContinuousClock.Instant? = nil
+        ) {
             // 中断期间暂停、重试加载和缓冲都会要求露出控制层，一律保持收起，直到中断解除。
-            let presentation = mediaSession?.interruptionMessage == nil ? presentation : .hidden
+            let interrupted = mediaSession?.interruptionMessage != nil
+            let presentation = interrupted ? .hidden : presentation
 
             let wasPresentingSupplement = isPresentingSupplement
             let wasPresentingProgress = isPresentingProgress
             let previousSupplementID = selectedSupplementID
 
+            lastAutoHideAt = interrupted ? nil : autoHideAt
             self.presentation = presentation
             if presentation != .hidden {
                 bufferingRevealTask?.cancel()

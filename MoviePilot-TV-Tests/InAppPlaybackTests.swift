@@ -9674,7 +9674,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     try await signals.waitUntilEngineTakesOver(player)
     signals.finishReading(chapters: [])
     try await waitUntil { screen.state == .playback && screen.activity == nil }
-    viewState.hideControls()
+    viewState.hideControls(autoHideAt: nil)
     XCTAssertEqual(viewState.presentation, .hidden)
 
     // 短暂缓冲抖动（小于延迟阈值）：不闪烁露出进度条。
@@ -9693,7 +9693,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     try await waitUntil { viewState.presentation == .progress }
 
     // 同一轮缓冲中用户按返回键收起进度条：不再反复弹出对抗用户。
-    viewState.hideControls()
+    viewState.hideControls(autoHideAt: nil)
     XCTAssertEqual(viewState.presentation, .hidden)
     try await Task.sleep(for: .milliseconds(90))
     XCTAssertEqual(viewState.presentation, .hidden)
@@ -9773,11 +9773,173 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(viewState.focusCoordinator.requestedFocusID, VideoPlayer.ViewState.Focus.progress)
 
     // 首次展示只生效一次：用户收起后再次调用不再自动弹回控制条。
-    viewState.hideControls()
+    viewState.hideControls(autoHideAt: nil)
     XCTAssertEqual(viewState.presentation, .hidden)
     viewState.revealInitialControlsIfNeeded()
     XCTAssertEqual(viewState.presentation, .hidden)
     await reporter.waitForQueued()
+  }
+
+  private final class MenuPress: UIPress {
+    override var type: UIPress.PressType { .menu }
+  }
+
+  private func makeMenuPlayer() async throws -> (VideoPlayer.UIContainerViewController, MediaSession) {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator)
+    let (screen, signals) = try await startScreenWithEngineStandIn(session)
+    let container = VideoPlayer.UIContainerViewController(
+      apiService: try XCTUnwrap(session.scope.apiService), viewState: .init(), mediaSession: screen,
+      videoSize: { .zero }, player: { _ in Color.black.eraseToAnyView() },
+      playbackControls: Color.clear.eraseToAnyView())
+    addTeardownBlock { @MainActor in
+      container.detachSurface()
+      screen.stop()
+      coordinator.endCurrentSession()
+      await coordinator.reporterForTesting.waitForQueued()
+    }
+    signals.finishReading(chapters: [])
+    signals.hasFirstFrame = true
+    try await waitUntil { screen.state == .playback && !screen.isPlayerCovered }
+    container.loadViewIfNeeded()
+    return (container, screen)
+  }
+
+  private func menuGesture(in container: VideoPlayer.UIContainerViewController) throws -> UIGestureRecognizer {
+    try XCTUnwrap(container.view.gestureRecognizers?.first {
+      $0.delegate === container && $0.allowedPressTypes == [NSNumber(value: UIPress.PressType.menu.rawValue)]
+    })
+  }
+
+  func testMenuPressInsideAutoHideGuardCanEndAfterDeadline() async throws {
+    let (container, screen) = try await makeMenuPlayer()
+    let state = container.viewState
+    let firstHide = ContinuousClock.now
+    let sources: [VideoPlayer.UIContainerViewController.MenuSource] = [.gesture, .responder]
+    for (index, source) in sources.enumerated() {
+      let hiddenAt = firstHide + .seconds(index * 2)
+      state.showProgress(keepingControls: false)
+      state.hideControls(autoHideAt: hiddenAt)
+      container.handleMenuBegan(from: source, at: hiddenAt + .milliseconds(1_200))
+      container.handleMenuEnded(from: source, at: hiddenAt + .milliseconds(1_300))
+      XCTAssertFalse(screen.isStopped, "\(source) 在保护期内按下，松开时已过期也不能退出")
+      XCTAssertFalse(
+        state.shouldConsumeMenuAfterAutoHide(pressedAt: hiddenAt + .milliseconds(1_200)),
+        "松开时应消耗本次保护，不能只是忽略返回")
+    }
+
+    // 在保护期结束时才按下的下一次返回应正常退出。
+    let lastHide = firstHide + .seconds(4)
+    state.showControls()
+    state.hideControls(autoHideAt: lastHide)
+    container.handleMenuBegan(from: .responder, at: lastHide + .milliseconds(1_250))
+    container.handleMenuEnded(from: .responder, at: lastHide + .milliseconds(1_350))
+    XCTAssertTrue(screen.isStopped)
+  }
+
+  func testMenuGestureRetainsPressTimeWhenResponderIsCancelled() async throws {
+    let (container, screen) = try await makeMenuPlayer()
+    let gesture = try menuGesture(in: container)
+    let press = MenuPress()
+    let state = container.viewState
+    state.showProgress()
+    let hiddenAt = ContinuousClock.now
+    state.hideControls(autoHideAt: hiddenAt)
+
+    XCTAssertTrue(container.gestureRecognizer(gesture, shouldReceive: press))
+    container.pressesBegan([press], with: nil)
+    container.pressesCancelled([press], with: nil)
+    container.handleMenuEnded(from: .gesture, at: hiddenAt + .milliseconds(1_300))
+    XCTAssertFalse(screen.isStopped)
+    XCTAssertFalse(state.shouldConsumeMenuAfterAutoHide(pressedAt: hiddenAt), "响应链取消不能丢掉手势的按下时刻")
+  }
+
+  func testDuplicateMenuCallbacksHideOrConsumeOnceThenNextPressStops() async throws {
+    let (container, screen) = try await makeMenuPlayer()
+    let state = container.viewState
+    let start = ContinuousClock.now
+    state.showControls()
+    container.handleMenuBegan(from: .responder, at: start)
+    container.handleMenuBegan(from: .gesture, at: start)
+    container.handleMenuEnded(from: .responder, at: start + .milliseconds(50))
+    // 另一路的松开即使晚于 80ms 回调去重窗口，也已经没有对应的按下。
+    container.handleMenuEnded(from: .gesture, at: start + .milliseconds(160))
+    XCTAssertEqual(state.presentation, .hidden)
+    XCTAssertFalse(screen.isStopped, "同一次返回只收起控制条")
+
+    let hiddenAt = start + .seconds(3)
+    state.showProgress()
+    state.hideControls(autoHideAt: hiddenAt)
+    container.handleMenuBegan(from: .gesture, at: hiddenAt)
+    container.handleMenuBegan(from: .responder, at: hiddenAt)
+    container.handleMenuEnded(from: .gesture, at: hiddenAt + .milliseconds(50))
+    container.handleMenuEnded(from: .responder, at: hiddenAt + .milliseconds(90))
+    // 即使另一路连按下和松开都是单独送达，同一窗口仍只处理一次。
+    container.handleMenuBegan(from: .responder, at: hiddenAt + .milliseconds(95))
+    container.handleMenuEnded(from: .responder, at: hiddenAt + .milliseconds(110))
+    XCTAssertFalse(state.shouldConsumeMenuAfterAutoHide(pressedAt: hiddenAt))
+    XCTAssertFalse(screen.isStopped, "重复回调不能将消费保护变成退出")
+
+    container.handleMenuBegan(from: .responder, at: hiddenAt + .milliseconds(150))
+    container.handleMenuEnded(from: .responder, at: hiddenAt + .milliseconds(200))
+    XCTAssertTrue(screen.isStopped, "保护期内第二次独立按键应立即退出")
+  }
+
+  func testInterruptionWhileHiddenClearsMenuProtection() async throws {
+    let (container, screen) = try await makeMenuPlayer()
+    let state = container.viewState
+    let hiddenAt = ContinuousClock.now
+    state.showControls()
+    state.hideControls(autoHideAt: hiddenAt)
+    XCTAssertTrue(state.shouldConsumeMenuAfterAutoHide(pressedAt: hiddenAt))
+    screen.session.onInterruption?(.interrupted("模拟中断"))
+    XCTAssertTrue(screen.isPlayerCovered)
+    container.syncCoveredState()
+    try await waitUntil { !state.shouldConsumeMenuAfterAutoHide(pressedAt: hiddenAt) }
+    XCTAssertEqual(state.presentation, .hidden)
+    XCTAssertFalse(container.gestureRecognizer(try menuGesture(in: container), shouldReceive: MenuPress()))
+  }
+
+  func testMenuDoesNotPassThroughPresentedController() async throws {
+    let (container, screen) = try await makeMenuPlayer()
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first { $0.isKeyWindow }
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = container
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    // 等 viewDidAppear 完成首次展示，再从「返回会直接退出」的隐藏态验证弹窗。
+    try await waitUntil { container.viewState.presentation == .controls }
+    let gesture = try menuGesture(in: container)
+    let press = MenuPress()
+    container.viewState.hideControls(autoHideAt: nil)
+    XCTAssertEqual(container.viewState.presentation, .hidden)
+    container.pressesBegan([press], with: nil)
+    let alert = UIAlertController(title: "播放提示", message: nil, preferredStyle: .alert)
+    alert.addAction(UIAlertAction(title: "关闭", style: .cancel))
+    container.present(alert, animated: false)
+    XCTAssertTrue(container.presentedViewController === alert)
+    XCTAssertFalse(screen.isPlayerCovered, "单独验证 UIKit 呈现，不能靠起播或中断标记拦截")
+    container.pressesEnded([press], with: nil)
+    XCTAssertFalse(screen.isStopped, "按下后才出现的弹窗也能阻止退出")
+
+    let second = MenuPress()
+    XCTAssertFalse(container.gestureRecognizer(gesture, shouldReceive: second))
+    container.pressesBegan([second], with: nil)
+    container.dismiss(animated: false)
+    try await waitUntil { container.presentedViewController == nil }
+    container.pressesEnded([second], with: nil)
+    XCTAssertFalse(screen.isStopped, "弹窗期间的按下不能在关闭后触发退出")
+    XCTAssertFalse(container.viewState.isPresentingModal)
+    XCTAssertEqual(container.viewState.presentation, .hidden)
+    let next = MenuPress()
+    container.pressesBegan([next], with: nil)
+    container.pressesEnded([next], with: nil)
+    XCTAssertTrue(screen.isStopped, "弹窗消失后新按键可以正常退出")
   }
 
   /// 起播遮挡超时（仍在加载）或起播期被中断时，首次展示逻辑不得把 `.progress` 或 `.hidden` 改写成完整控制条。

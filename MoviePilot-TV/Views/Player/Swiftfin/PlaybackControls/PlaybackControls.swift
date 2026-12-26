@@ -69,7 +69,7 @@ extension VideoPlayer {
             .focusSection()
             .coordinatedFocus(ViewState.Focus.controls)
             .animation(.easeInOut(duration: 0.25), value: viewState.isPresentingSupplement)
-            .animation(.easeInOut(duration: 0.25), value: viewState.presentation)
+            .animation(.easeInOut(duration: VideoPlayerDefaults.controlsFadeDuration), value: viewState.presentation)
             .animation(.linear(duration: 0.1), value: viewState.isScrubbing)
             .alert(L10n.closePlayer, isPresented: $viewState.isPresentingCloseConfirmation) {
                 Button(L10n.cancel, role: .cancel) {}

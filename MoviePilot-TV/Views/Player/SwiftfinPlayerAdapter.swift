@@ -91,6 +91,14 @@ enum VideoPlayerDefaults {
   /// 控制条显示多久后自动收起；只显示进度条（跳转、轻触触控板）时更短。
   static let controlsAutoHideInterval: TimeInterval = 5
   static let progressAutoHideInterval: TimeInterval = 2
+  /// 控制条、进度条收起时的淡出时长。
+  static let controlsFadeDuration: TimeInterval = 0.25
+  /// 自动收起后的第一次返回只消费、不退出播放：覆盖人从看见进度条到按下返回键的反应与动作时间。
+  /// 从进度条淡出结束开始算，实际保护期还要加上 `controlsFadeDuration`。
+  static let menuExitGuard: Duration = .seconds(1)
+  /// 同一次物理按键可能经手势和 `pressesEnded` 各到一次；这段时间内的重复回调按同一次按键处理。
+  /// 同一次按下的回调在同一轮事件里，相隔几毫秒；80ms 也低于人有意的连按间隔。
+  static let menuDuplicateWindow: Duration = .milliseconds(80)
   /// 播中缓冲自动露出进度条与慢跳转显示加载转圈前的延迟，避免短暂抖动或本地短跳转闪烁。
   static let activityIndicatorDelay: Duration = .milliseconds(500)
   static let playbackRates: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
