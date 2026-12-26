@@ -4,6 +4,33 @@ import XCTest
 
 @MainActor
 final class FormattersTests: XCTestCase {
+  func testFormattedBytesUsesEnglishByteUnitBelowOneKilobyte() {
+    let cases: [(Int64, String)] = [
+      (0, "0 B"),
+      (1, "1 B"),
+      (512, "512 B"),
+      (1023, "1023 B"),
+      (-1, "-1 B"),
+      (-1023, "-1023 B"),
+    ]
+
+    for (input, expected) in cases {
+      XCTAssertEqual(input.formattedBytes(), expected, "\(input)")
+    }
+  }
+
+  func testFormattedBytesDelegatesKilobyteAndAboveToBinaryFormatter() {
+    let cases: [(Int64, String)] = [
+      (1024, "1 KB"),
+      (1_048_576, "1 MB"),
+      (-1024, "-1 KB"),
+    ]
+
+    for (input, expected) in cases {
+      XCTAssertEqual(input.formattedBytes(), expected, "\(input)")
+    }
+  }
+
   func testFormattedSeasonEpisodePreservesSupportedOutputAndFallback() {
     let cases = [
       ("S01", "第 1 季"),

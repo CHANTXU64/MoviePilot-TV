@@ -15,6 +15,8 @@ extension Int64 {
   /// 将字节数 (Bytes) 格式化为易读的字符串（如 KB, MB, GB, TB）
   /// 默认优先显示大单位，适用于文件大小展示。此方法已针对 SwiftUI 列表高频刷新优化。
   func formattedBytes() -> String {
+    // 系统的中文格式把不足 1 KB 的写成「0字节」，和其他大小的英文单位混在一起，这一档自己写。
+    if (-1023..<1024).contains(self) { return "\(self) B" }
     return Int64.byteFormatter.string(fromByteCount: self)
   }
 }

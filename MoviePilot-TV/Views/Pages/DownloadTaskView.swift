@@ -37,12 +37,11 @@ struct DownloadTaskView: View {
 
         HStack(spacing: 20) {
           if !viewModel.downloadsPermissionDenied && viewModel.clients.count > 1 {
-            Picker("下载器", selection: $viewModel.selectedClient) {
-              ForEach(viewModel.clients, id: \.name) { client in
-                Text("下载器：" + client.name).tag(client.name)
-              }
-            }
-            .pickerStyle(.menu)
+            ShelfMenuPicker(
+              title: "下载器",
+              selection: $viewModel.selectedClient,
+              options: viewModel.clients.map { PickerOption(title: $0.name, value: $0.name) }
+            ) { "下载器：\($0)" }
             .focused($focusedHeaderControl, equals: .clientPicker)
             .onChange(of: viewModel.selectedClient) { _, _ in
               Task { await viewModel.loadDownloads() }
