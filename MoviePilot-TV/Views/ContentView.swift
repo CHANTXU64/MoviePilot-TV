@@ -66,18 +66,17 @@ struct ContentView: View {
       viewModel.handleTopShelfURL(url, router: topShelfNavigationRouter)
       updateTopShelfPriority()
     }
-    .onChange(of: viewModel.staleTopShelfSignal) { _, signal in
-      guard let signal, case .stale(let reason) = signal.opening else { return }
-      if reason == .detailAccessDenied {
-        // 系统可能仍展示撤权前的卡片。再次通知它撤下，普通 Tab 不可用时保留有效货架。
-        topShelfManager.reloadShelfAfterStaleLink()
+    .onChange(of: viewModel.topShelfRejection) { _, signal in
+      switch signal?.rejection {
+      case .detailAccessDenied:
+        // 系统可能仍展示撤权前的卡片，再次通知它撤下。
+        topShelfManager.reloadShelfAfterDeniedLink()
         notificationManager.showDetailAccessDenied()
-        return
-      }
-      guard reason == .staleSession || reason == .foreignAccount else { return }
-      // 主屏设为不显示或当前账号无权显示时只撤下旧卡片，不说"正在更新"。
-      if topShelfManager.reloadShelfAfterStaleLink() {
-        notificationManager.show(message: "主屏推荐已过期，正在更新", type: .warning)
+      case .accountUnavailable:
+        notificationManager.show(message: "暂时读不到账号信息，请检查 MoviePilot 连接后重试", type: .warning)
+      case .timedOut:
+        notificationManager.show(message: "暂时无法打开，请重新选择主屏卡片", type: .warning)
+      case .costlyModal, nil: break
       }
     }
     .onChange(of: viewModel.isPreparingStartupSession) { _, newValue in

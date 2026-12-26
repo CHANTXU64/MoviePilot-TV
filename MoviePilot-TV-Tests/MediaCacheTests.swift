@@ -141,6 +141,61 @@ final class MediaCacheTests: XCTestCase {
     XCTAssertEqual(stub.requestCount("/api/v1/media/215"), 1, "补图复用详情页已读的详情")
   }
 
+  func testTopShelfRechecksPostersBeforeTheSharedDetailCacheExpires() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = TopShelfSharedStore(containerURL: directory)
+    let movies = (1...6).map { (id: Int) in
+      MediaInfo(tmdb_id: id, source: "themoviedb", title: "电影\(id)", type: "电影",
+        poster_path: "https://images.local/poster\(id).jpg")
+    }
+    for id in 1...6 {
+      stubResponse("/api/v1/media/\(id)", #"{"tmdb_id":\#(id),"title":"电影","type":"电影"}"#)
+    }
+    var time = Date()
+    var images: [String] = []
+    var notifications = 0
+    let manager = TopShelfManager(
+      manager: service.fixtureManager, store: store, fetchSources: { [] },
+      fetchRecommendations: { _ in movies },
+      fetchImage: { url in
+        images.append(url.lastPathComponent)
+        return TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
+      },
+      storeToken: { _, _ in true }, notifyChange: { notifications += 1 }, now: { time })
+
+    await manager.refreshNow()
+    let original = try XCTUnwrap(store.loadState()?.snapshot)
+    XCTAssertEqual(original.items.count, 6)
+    XCTAssertTrue(original.items.allSatisfy { $0.needsImageRetry == nil })
+    XCTAssertEqual(images.count, 6)
+    images = []
+    time += TopShelfSnapshot.freshness - 1
+    await manager.refreshNow()
+    XCTAssertEqual(stub.requestCount("/api/v1/media/1"), 1)
+    XCTAssertEqual(try store.loadState()?.snapshot, original)
+
+    time += 1
+    await manager.refreshNow()
+    XCTAssertEqual(stub.requestCount("/api/v1/media/1"), 2, "重新确认有没有横图")
+    XCTAssertEqual(images, [], "仍然只有海报时不重下同一张图")
+    XCTAssertEqual(notifications, 1, "只更新复查时间不打扰主屏")
+
+    stubResponse("/api/v1/media/1",
+      #"{"tmdb_id":1,"title":"电影","type":"电影","backdrop_path":"https://images.local/new.jpg"}"#)
+    time += TopShelfSnapshot.freshness
+    await manager.refreshNow()
+    let updated = try XCTUnwrap(store.loadState()?.snapshot)
+    XCTAssertEqual(images, ["new.jpg"])
+    XCTAssertNotEqual(original.items.first?.imageRelativePath, updated.items.first?.imageRelativePath)
+    XCTAssertEqual(notifications, 2)
+    time += TopShelfSnapshot.freshness
+    await manager.refreshNow()
+    XCTAssertEqual(stub.requestCount("/api/v1/media/1"), 3, "已经换成横图就不再重查")
+    XCTAssertEqual(stub.requestCount("/api/v1/media/2"), 4)
+    XCTAssertEqual(notifications, 2)
+  }
+
   func testDetailCacheIsClearedWhenTheAccountChanges() async throws {
     let media = MediaInfo(
       tmdb_id: 212, source: "themoviedb", media_id: "212", title: "测试电影", type: "电影")

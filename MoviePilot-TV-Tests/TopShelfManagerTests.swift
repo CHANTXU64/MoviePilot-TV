@@ -28,21 +28,19 @@ final class TopShelfManagerTests: XCTestCase {
     let snapshot = try XCTUnwrap(try fixture.store.loadState()?.snapshot)
     XCTAssertEqual(snapshot.items.count, 6)
     XCTAssertEqual(preparedIDs, Array(1...6))
-    // 卡片深链必须带上稳定的账号标识：扩展自己刷新和主 App 写快照用的是同一份派生值。
-    let accountKey = try XCTUnwrap(service.session.account?.shelfKey)
+    // 账号标识只用来判断这一批该不该显示，不写进卡片链接。
+    XCTAssertEqual(snapshot.refreshConfiguration?.accountKey, try XCTUnwrap(service.session.account?.shelfKey))
     for item in snapshot.items {
       let payload = try XCTUnwrap(TopShelfDeepLink.payload(from: item.displayURL))
-      XCTAssertEqual(payload.accountKey, accountKey)
-      let cache = try XCTUnwrap(fixture.store.cachedContent(for: payload, at: Date()))
-      XCTAssertEqual(cache.detail.title, item.title)
-      XCTAssertTrue(cache.backgroundURL.isFileURL)
+      XCTAssertEqual(payload.title, item.title)
+      XCTAssertNotNil(fixture.store.cardImageURL(for: payload))
     }
     XCTAssertEqual(fixture.store.presentation(at: Date())?.items.count, 6)
   }
 
-  /// 过期卡片触发的重建不能把当前会话的有效批次清掉：清掉之后刷新若被延后或失败，
+  /// 打不开的卡片触发的重建不能把当前会话的有效批次清掉：清掉之后刷新若被延后或失败，
   /// 首页就只剩空货架。已发布的批次属于当前会话时，只让系统重读一次。
-  func testStaleLinkReloadKeepsCurrentPublishedBatch() async throws {
+  func testDeniedLinkReloadKeepsCurrentPublishedBatch() async throws {
     let fixture = try ManagerFixture()
     defer { fixture.cleanup() }
     let service = makeService(userID: 861, defaults: fixture.defaults)
@@ -64,15 +62,11 @@ final class TopShelfManagerTests: XCTestCase {
     XCTAssertEqual(published.sessionID, service.session.imageNamespace)
     let notificationsAfterPublish = notifications
 
-    XCTAssertTrue(manager.reloadShelfAfterStaleLink(), "主屏有内容时会重新获取，可以提示用户")
+    manager.reloadShelfAfterDeniedLink()
 
     let after = try XCTUnwrap(try fixture.store.loadState()?.snapshot)
     XCTAssertEqual(after.items.count, published.items.count)
     XCTAssertGreaterThan(notifications, notificationsAfterPublish, "仍要让系统重读一次货架")
-
-    manager.select(nil, from: service)
-    XCTAssertFalse(
-      manager.reloadShelfAfterStaleLink(), "主屏设为不显示时只撤下旧卡片，不提示正在更新")
   }
 
   /// 主屏被关掉后，磁盘上仍残留着上一次的批次（例如关屏时清除失败、或扩展又把状态写了回去）。
@@ -81,7 +75,7 @@ final class TopShelfManagerTests: XCTestCase {
   ///
   /// 注意不能让同一个 manager 先 `select(nil)` 再回写快照：`select(nil)` 自己就会走
   /// `stronglyInvalidate` 清空磁盘，之后的回写会让用例在修复前也通过（假回归）。
-  func testStaleLinkInvalidatesPublishedBatchWhenDisplayIsNoLongerPermitted() async throws {
+  func testDeniedLinkInvalidatesPublishedBatchWhenDisplayIsNoLongerPermitted() async throws {
     let fixture = try ManagerFixture()
     defer { fixture.cleanup() }
     let service = makeService(userID: 862, defaults: fixture.defaults)
@@ -129,7 +123,7 @@ final class TopShelfManagerTests: XCTestCase {
     XCTAssertNil(closedManager.selection, "主屏关闭时 manager 不该选出展示来源")
     let notificationsBeforeInvalidate = notifications
 
-    XCTAssertFalse(closedManager.reloadShelfAfterStaleLink(), "主屏已关闭时不应声称会重新获取")
+    closedManager.reloadShelfAfterDeniedLink()
 
     XCTAssertNil(
       try fixture.store.loadState()?.snapshot,
@@ -140,7 +134,7 @@ final class TopShelfManagerTests: XCTestCase {
 
   /// 撤权后同样不能走快速分支：`isSelectionPermitted` 为 false 时系统继续读旧快照，
   /// 会把无权显示的卡片留在主屏上。
-  func testStaleLinkInvalidatesPublishedBatchAfterPermissionRevoked() async throws {
+  func testDeniedLinkInvalidatesPublishedBatchAfterPermissionRevoked() async throws {
     let fixture = try ManagerFixture()
     defer { fixture.cleanup() }
     let service = makeService(userID: 863, defaults: fixture.defaults)
@@ -182,7 +176,7 @@ final class TopShelfManagerTests: XCTestCase {
       ))
     let notificationsBeforeInvalidate = notifications
 
-    XCTAssertFalse(manager.reloadShelfAfterStaleLink(), "无权显示时不应声称会重新获取")
+    manager.reloadShelfAfterDeniedLink()
 
     XCTAssertNil(
       try fixture.store.loadState()?.snapshot,
@@ -196,41 +190,44 @@ final class TopShelfManagerTests: XCTestCase {
     let fixture = try ManagerFixture()
     defer { fixture.cleanup() }
     let service = makeService(userID: 850, defaults: fixture.defaults)
-    let items = (1...2).map {
-      media(id: $0, title: "原卡片\($0)", poster: "https://images.local/\($0).jpg")
-    }
     let original = TopShelfTestArtwork.landscapeData()
     var round = 0
     var failList = false
+    var time = Date()
     var gate = AsyncRecommendationGate()
     let manager = TopShelfManager(
       manager: service.fixtureManager, store: fixture.store,
       fetchSources: { [] },
       fetchRecommendations: { _ in
         if failList { throw TestManagerError.imageFailed }
-        return items
+        // 每一轮都是新片，才会重新取图。
+        return (1...2).map { index in
+          let id = round * 10 + index
+          return self.media(id: id, title: "卡片\(id)", poster: "https://images.local/\(id).jpg")
+        }
       },
       fetchDetail: { item in
-        if round > 0 && item.tmdb_id == 2 {
+        if round > 1 && item.tmdb_id == round * 10 + 2 {
           _ = await gate.wait()
           try Task.checkCancellation()
         }
-        return MediaInfo(
-          tmdb_id: item.tmdb_id, source: item.source, title: item.title, type: item.type,
-          poster_path: item.poster_path, overview: "详情轮次\(round)")
+        return item
       },
       fetchImage: { _ in
         try TopShelfImageLoader.originalImage(
           from: round == 0 ? original : TopShelfTestArtwork.data)
-      }, storeToken: { _, _ in true }, notifyChange: {})
+      }, storeToken: { _, _ in true }, notifyChange: {}, now: { time })
     await manager.refreshNow()
-    round = -1
+    round = 1
+    time += TopShelfSnapshot.freshness
     await manager.refreshNow()
     let published = try XCTUnwrap(fixture.store.loadState())
     XCTAssertNotNil(published.previousSnapshot)
     let files = try TopShelfTestArtwork.resourceFiles(in: fixture.containerURL)
+    XCTAssertEqual(files.count, 4)
     try TopShelfTestArtwork.ageResources(in: fixture.containerURL, by: 3 * 86400)
-    for value in 1...3 {
+    time += TopShelfSnapshot.freshness
+    for value in 2...4 {
       round = value
       gate = AsyncRecommendationGate()
       let task = Task { await manager.refreshNow() }
@@ -276,86 +273,326 @@ final class TopShelfManagerTests: XCTestCase {
     XCTAssertNotEqual(recommendation.displayURL, explore.displayURL)
   }
 
-  func testBackdropOnlyMediaCachesCardAndTwoKBackgroundWithoutOriginal() async throws {
+  func testCardUsesDetailBackdropDownsampledToCardSize() async throws {
     let fixture = try ManagerFixture()
     defer { fixture.cleanup() }
     let service = makeService(userID: 830, defaults: fixture.defaults)
     let image = TopShelfTestArtwork.landscapeData()
-    let media = MediaInfo(
-      tmdb_id: 830, title: "横图", type: "电影",
-      backdrop_path: "https://images.local/original/backdrop.jpg")
     var requested: [URL] = []
     let manager = TopShelfManager(
       manager: service.fixtureManager, store: fixture.store,
-      fetchSources: { [] }, fetchRecommendations: { _ in [media] }, fetchDetail: { $0 },
-      fetchImage: { _ in
-        XCTFail("已有横图不下载竖版海报")
-        throw TestManagerError.imageFailed
+      fetchSources: { [] },
+      fetchRecommendations: { _ in
+        [self.media(id: 830, title: "横图", poster: "https://images.local/poster.jpg")]
       },
-      fetchBackgroundImage: { url in
+      fetchDetail: { item in
+        MediaInfo(
+          tmdb_id: item.tmdb_id, source: item.source, title: item.title, type: item.type,
+          backdrop_path: "https://images.local/original/backdrop.jpg")
+      },
+      fetchImage: { url in
         requested.append(url)
         return try TopShelfImageLoader.originalImage(from: image)
       }, notifyChange: {})
     await manager.refreshNow()
     let item = try XCTUnwrap(fixture.store.loadState()?.snapshot?.items.first)
-    let payload = try XCTUnwrap(TopShelfDeepLink.payload(from: item.displayURL))
-    let cache = try XCTUnwrap(fixture.store.cachedContent(for: payload, at: Date()))
     XCTAssertEqual(requested.map(\.absoluteString), ["https://images.local/original/backdrop.jpg"])
-    XCTAssertFalse(cache.backgroundIsPoster)
-    let background = try XCTUnwrap(UIImage(contentsOfFile: cache.backgroundURL.path)?.cgImage)
-    XCTAssertEqual(background.width, 2560)
-    XCTAssertEqual(background.height, 1440)
-    let cachedFiles = try FileManager.default.contentsOfDirectory(
-      at: cache.backgroundURL.deletingLastPathComponent(), includingPropertiesForKeys: nil)
-    XCTAssertEqual(cachedFiles.count, 2, "只保存背景与横卡两份处理结果")
-    for file in cachedFiles {
-      XCTAssertNotEqual(try Data(contentsOf: file), image, "不额外保存下载的原图")
-    }
+    XCTAssertNil(item.needsImageRetry)
+    let files = try TopShelfTestArtwork.resourceFiles(in: fixture.containerURL)
+    XCTAssertEqual(Array(files.keys), [item.imageRelativePath], "只保存一张横卡")
+    XCTAssertNotEqual(files[item.imageRelativePath], image, "不保存下载的原图")
     let card = try XCTUnwrap(
       UIImage(
         contentsOfFile: XCTUnwrap(fixture.store.imageURL(relativePath: item.imageRelativePath)).path
       )?.cgImage)
-    XCTAssertLessThan(card.width, background.width)
+    XCTAssertLessThanOrEqual(card.width, Int(ceil(TopShelfImageLoader.cardSize.width * 2)))
     XCTAssertGreaterThan(card.width, card.height)
   }
 
-  func testDetailFailureDoesNotPublishUnpreparedCard() async throws {
+  /// 详情或横图没取到时先出卡片，半小时后只补缺图的那几张。
+  func testMissingDetailOrBackdropShowsPosterAndRetriesOnlyThoseCards() async throws {
     let fixture = try ManagerFixture()
     defer { fixture.cleanup() }
     let service = makeService(userID: 821, defaults: fixture.defaults)
+    var time = Date()
+    var broken = true
+    var details: [Int] = []
+    var images: [String] = []
+    var notifications = 0
     let manager = TopShelfManager(
       manager: service.fixtureManager, store: fixture.store,
       fetchSources: { [] },
       fetchRecommendations: { _ in
-        [self.media(id: 1, title: "未就绪", poster: "https://images.local/a.jpg")]
+        (1...6).map { self.media(id: $0, title: "卡片\($0)", poster: "https://images.local/poster\($0).jpg") }
       },
-      fetchDetail: { _ in throw TestManagerError.imageFailed },
-      fetchImage: { _ in
-        XCTFail("基础详情失败后不继续准备该卡片")
-        throw TestManagerError.imageFailed
+      fetchDetail: { item in
+        let id = item.tmdb_id!
+        details.append(id)
+        if broken, id == 1 { throw TestManagerError.imageFailed }
+        return MediaInfo(
+          tmdb_id: id, source: item.source, title: item.title, type: item.type,
+          poster_path: item.poster_path, backdrop_path: "https://images.local/backdrop\(id).jpg")
       },
-      notifyChange: {}
-    )
+      fetchImage: { url in
+        images.append(url.lastPathComponent)
+        if broken, url.lastPathComponent == "backdrop2.jpg" { throw TestManagerError.imageFailed }
+        return TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
+      },
+      storeToken: { _, _ in true }, notifyChange: { notifications += 1 }, now: { time })
     await manager.refreshNow()
-    XCTAssertNil(try fixture.store.loadState()?.snapshot)
+    let published = try XCTUnwrap(fixture.store.loadState()?.snapshot)
+    XCTAssertEqual(published.items.map { $0.needsImageRetry == true }, [true, true, false, false, false, false])
+    XCTAssertEqual(images.prefix(3), ["poster1.jpg", "backdrop2.jpg", "poster2.jpg"])
+    XCTAssertEqual(manager.status, .ready)
+
+    broken = false
+    details = []
+    images = []
+    time += TopShelfSnapshot.incompleteFreshness - 1
+    await manager.refreshNow()
+    XCTAssertEqual(details, [])
+    time += 1
+    await manager.refreshNow()
+    XCTAssertEqual(details, [1, 2])
+    XCTAssertEqual(images, ["backdrop1.jpg", "backdrop2.jpg"])
+    let repaired = try XCTUnwrap(fixture.store.loadState()?.snapshot)
+    XCTAssertTrue(repaired.items.allSatisfy { $0.needsImageRetry == nil })
+    XCTAssertEqual(
+      repaired.items.dropFirst(2).map(\.imageRelativePath), published.items.dropFirst(2).map(\.imageRelativePath))
+    XCTAssertEqual(notifications, 2)
   }
 
-  func testSessionChangeDuringBackgroundPreparationCannotPublish() async throws {
+  func testDistinctListBackdropPrecedesPosterAndMixedRetryKeepsEachDeadline() async throws {
+    let fixture = try ManagerFixture()
+    defer { fixture.cleanup() }
+    let service = makeService(userID: 825, defaults: fixture.defaults)
+    var time = Date()
+    var details: [Int] = []
+    var images: [String] = []
+    var recovered = false
+    let listBackdrops = [1: "list.jpg", 2: "2.jpg", 4: "list4.jpg"]
+    let manager = TopShelfManager(
+      manager: service.fixtureManager, store: fixture.store,
+      fetchSources: { [] },
+      fetchRecommendations: { _ in
+        (1...6).map { (id: Int) in
+          MediaInfo(tmdb_id: id, source: "themoviedb", title: "电影\(id)", type: "电影",
+            poster_path: "https://images.local/p\(id).jpg",
+            backdrop_path: listBackdrops[id].map { "https://images.local/\($0)" })
+        }
+      },
+      fetchDetail: { item in
+        let id = item.tmdb_id!
+        details.append(id)
+        if id == 4 && !recovered { throw TestManagerError.imageFailed }
+        return MediaInfo(tmdb_id: id, source: item.source, title: item.title, type: item.type,
+          poster_path: item.poster_path,
+          backdrop_path: id == 3 && !recovered ? nil : "https://images.local/\(id).jpg")
+      },
+      fetchImage: { url in
+        let name = url.lastPathComponent
+        images.append(name)
+        if !recovered && ["1.jpg", "2.jpg"].contains(name) { throw TestManagerError.imageFailed }
+        return TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
+      }, storeToken: { _, _ in true }, notifyChange: {}, now: { time })
+
+    await manager.refreshNow()
+    XCTAssertEqual(images, ["1.jpg", "list.jpg", "2.jpg", "p2.jpg", "p3.jpg", "list4.jpg", "5.jpg", "6.jpg"])
+    let initial = try XCTUnwrap(fixture.store.loadState()?.snapshot)
+    XCTAssertEqual(initial.items.map { $0.needsImageRetry == true }, [false, true, false, false, false, false])
+    details = []
+    images = []
+    recovered = true
+    time += TopShelfSnapshot.incompleteFreshness
+    await manager.refreshNow()
+    XCTAssertEqual(details, [2], "有可用列表横图的片和正常无横图的片不跟着重试")
+    XCTAssertEqual(images, ["2.jpg"])
+    time = initial.generatedAt.addingTimeInterval(TopShelfSnapshot.freshness - 1)
+    await manager.refreshNow()
+    XCTAssertEqual(details, [2])
+    time += 1
+    await manager.refreshNow()
+    XCTAssertEqual(details, [2, 3], "其他卡片的补图不能推迟这张海报的六小时复查")
+    XCTAssertEqual(images, ["2.jpg", "3.jpg"])
+  }
+
+  func testRepeatedBackdropFailuresKeepThePosterUntilRecovery() async throws {
+    let fixture = try ManagerFixture()
+    defer { fixture.cleanup() }
+    let service = makeService(userID: 826, defaults: fixture.defaults)
+    var time = Date()
+    let firstCheck = time.addingTimeInterval(TopShelfSnapshot.freshness)
+    let imageOutage = firstCheck..<firstCheck.addingTimeInterval(2 * TopShelfSnapshot.incompleteFreshness)
+    var images: [String] = []
+    var notifications = 0
+    let manager = TopShelfManager(
+      manager: service.fixtureManager, store: fixture.store, fetchSources: { [] },
+      fetchRecommendations: { _ in
+        (1...6).map { self.media(id: $0, title: "卡片\($0)", poster: "https://images.local/p\($0).jpg") }
+      },
+      fetchDetail: { item in
+        if item.tmdb_id == 1 && time < firstCheck { return item }
+        return MediaInfo(tmdb_id: item.tmdb_id, source: item.source, title: item.title, type: item.type,
+          backdrop_path: "https://images.local/b\(item.tmdb_id!).jpg")
+      },
+      fetchImage: { url in
+        images.append(url.lastPathComponent)
+        if imageOutage.contains(time) { throw TestManagerError.imageFailed }
+        return TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
+      }, storeToken: { _, _ in true }, notifyChange: { notifications += 1 }, now: { time })
+    await manager.refreshNow()
+    let original = try XCTUnwrap(fixture.store.loadState()?.snapshot)
+    let presentation = try XCTUnwrap(fixture.store.presentation(at: time))
+    XCTAssertEqual(presentation.items.count, 6)
+    XCTAssertEqual(images.first, "p1.jpg")
+    XCTAssertEqual(original.items.first?.nextBackdropCheck, firstCheck)
+    time += TopShelfSnapshot.freshness
+    for _ in 0..<2 {
+      images = []
+      await manager.refreshNow()
+      let retry = try XCTUnwrap(fixture.store.loadState()?.snapshot)
+      XCTAssertEqual(retry.generatedAt, time)
+      XCTAssertEqual(retry.items.first?.needsImageRetry, true)
+      XCTAssertEqual(images, ["b1.jpg"], "只补横图，不重新下载已有的海报")
+      XCTAssertEqual(fixture.store.presentation(at: time), presentation)
+      XCTAssertEqual(notifications, 1)
+      time += TopShelfSnapshot.incompleteFreshness
+    }
+    images = []
+    await manager.refreshNow()
+    let recovered = try XCTUnwrap(fixture.store.loadState()?.snapshot)
+    XCTAssertEqual(images, ["b1.jpg"])
+    XCTAssertEqual(recovered.items.count, 6)
+    XCTAssertNil(recovered.items.first?.needsImageRetry)
+    XCTAssertNotEqual(recovered.items.first?.imageRelativePath, original.items.first?.imageRelativePath)
+    XCTAssertEqual(notifications, 2)
+  }
+
+  func testRestoringMissingImagesAtSamePathsNotifiesOnce() async throws {
+    let fixture = try ManagerFixture()
+    defer { fixture.cleanup() }
+    let service = makeService(userID: 827, defaults: fixture.defaults)
+    var notifications = 0
+    let manager = TopShelfManager(
+      manager: service.fixtureManager, store: fixture.store, fetchSources: { [] },
+      fetchRecommendations: { _ in
+        (1...6).map { self.media(id: $0, title: "卡片\($0)", poster: "https://images.local/\($0).jpg") }
+      }, fetchDetail: { $0 },
+      fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
+      storeToken: { _, _ in true }, notifyChange: { notifications += 1 })
+    await manager.refreshNow()
+    let original = try XCTUnwrap(fixture.store.presentation(at: Date()))
+    XCTAssertEqual(original.items.count, 6)
+    for missing in [1, 6] {
+      for card in original.items.prefix(missing) {
+        try FileManager.default.removeItem(at: card.imageURL)
+      }
+      XCTAssertEqual(fixture.store.presentation(at: Date())?.items.count ?? 0, 6 - missing)
+      notifications = 0
+      await manager.refreshNow()
+      XCTAssertEqual(fixture.store.presentation(at: Date()), original)
+      XCTAssertEqual(notifications, 1, "补回同名图片后也要通知系统重新读卡片")
+      await manager.refreshNow()
+      XCTAssertEqual(notifications, 1)
+    }
+  }
+
+  func testRepairDuringRecommendationRequestNotifiesAfterPublication() async throws {
+    let fixture = try ManagerFixture()
+    defer { fixture.cleanup() }
+    let service = makeService(userID: 828, defaults: fixture.defaults)
+    let movies = (1...6).map { self.media(id: $0, title: "卡片\($0)", poster: "https://images.local/\($0).jpg") }
+    let gate = AsyncRecommendationGate()
+    let start = Date()
+    var time = start
+    var notifications: [Date?] = []
+    let manager = TopShelfManager(
+      manager: service.fixtureManager, store: fixture.store, fetchSources: { [] },
+      fetchRecommendations: { _ in time == start ? movies : await gate.wait() },
+      fetchDetail: { $0 },
+      fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
+      storeToken: { _, _ in true },
+      notifyChange: { notifications.append(try? fixture.store.loadState()?.snapshot?.generatedAt) },
+      now: { time })
+    await manager.refreshNow()
+    let original = try XCTUnwrap(fixture.store.presentation(at: time))
+    let image = try XCTUnwrap(original.items.first?.imageURL)
+    time += TopShelfSnapshot.freshness
+    let refresh = Task { await manager.refreshNow() }
+    await gate.waitUntilStarted()
+    try FileManager.default.removeItem(at: image)
+    XCTAssertEqual(fixture.store.presentation(at: time)?.items.count, 5)
+    XCTAssertEqual(notifications, [start])
+    await gate.release(movies)
+    await refresh.value
+    XCTAssertEqual(fixture.store.presentation(at: time), original)
+    XCTAssertEqual(notifications, [start, time], "补回同名图片后，系统应读到新发布的快照")
+  }
+
+  func testShelfIsLeftAloneForSixHoursAndUnchangedListDoesNotReloadSystem() async throws {
+    let fixture = try ManagerFixture()
+    defer { fixture.cleanup() }
+    let service = makeService(userID: 823, defaults: fixture.defaults)
+    var time = Date()
+    var first = 1
+    var lists = 0
+    var details: [Int] = []
+    var notifications = 0
+    let manager = TopShelfManager(
+      manager: service.fixtureManager, store: fixture.store,
+      fetchSources: { [] },
+      fetchRecommendations: { _ in
+        lists += 1
+        return (first..<(first + 6)).map {
+          self.media(id: $0, title: "卡片\($0)", poster: "https://images.local/\($0).jpg")
+        }
+      },
+      fetchDetail: { item in
+        details.append(item.tmdb_id!)
+        return MediaInfo(
+          tmdb_id: item.tmdb_id, source: item.source, title: item.title, type: item.type,
+          backdrop_path: "https://images.local/backdrop-\(item.tmdb_id!).jpg")
+      },
+      fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
+      storeToken: { _, _ in true }, notifyChange: { notifications += 1 }, now: { time })
+    await manager.refreshNow()
+    let published = try XCTUnwrap(fixture.store.loadState()?.snapshot)
+    XCTAssertEqual(details, Array(1...6))
+
+    time += TopShelfSnapshot.freshness - 1
+    await manager.refreshNow()
+    XCTAssertEqual(lists, 1, "6 小时内不重新取")
+    XCTAssertEqual(manager.status, .ready)
+
+    time += 1
+    await manager.refreshNow()
+    XCTAssertEqual(lists, 2)
+    XCTAssertEqual(details, Array(1...6), "还在榜的片沿用旧图")
+    XCTAssertEqual(notifications, 1, "内容没变不让系统重读")
+    let renewed = try XCTUnwrap(fixture.store.loadState()?.snapshot)
+    XCTAssertEqual(renewed.items, published.items)
+    XCTAssertEqual(renewed.generatedAt, time)
+
+    first = 3
+    time += TopShelfSnapshot.freshness
+    await manager.refreshNow()
+    XCTAssertEqual(details, Array(1...8), "只为新上榜的两部取图")
+    XCTAssertEqual(notifications, 2)
+  }
+
+  func testSessionChangeDuringImagePreparationCannotPublish() async throws {
     let fixture = try ManagerFixture()
     defer { fixture.cleanup() }
     let service = makeService(userID: 822, defaults: fixture.defaults)
     let gate = AsyncRecommendationGate()
-    let item = MediaInfo(
-      tmdb_id: 1, title: "第一会话", type: "电影", poster_path: "https://images.local/p.jpg",
-      backdrop_path: "https://images.local/b.jpg"
-    )
     let manager = TopShelfManager(
       manager: service.fixtureManager, store: fixture.store,
-      fetchSources: { [] }, fetchRecommendations: { _ in [item] },
-      fetchDetail: { $0 },
-      fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
+      fetchSources: { [] },
+      fetchRecommendations: { _ in
+        [self.media(id: 1, title: "第一会话", poster: "https://images.local/p.jpg")]
       },
-      fetchBackgroundImage: { _ in
+      fetchDetail: { $0 },
+      fetchImage: { _ in
         _ = await gate.wait()
         return TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
       }, notifyChange: {}
@@ -389,20 +626,26 @@ final class TopShelfManagerTests: XCTestCase {
     let fixture = try ManagerFixture()
     defer { fixture.cleanup() }
     let service = makeService(userID: 801, defaults: fixture.defaults)
-    let first = media(id: 1, title: "第一部", poster: "https://images.local/1.jpg")
-    let second = media(id: 2, title: "第二部", poster: "https://images.local/2.jpg")
+    var time = Date()
+    var firstID = 1
     var downloads = 0
     let manager = TopShelfManager(
       manager: service.fixtureManager, store: fixture.store,
-      fetchSources: { [] }, fetchRecommendations: { _ in [first, second] }, fetchDetail: { $0 },
+      fetchSources: { [] }, fetchRecommendations: { _ in
+        [firstID, firstID + 1].map {
+          self.media(id: $0, title: "第\($0)部", poster: "https://images.local/\($0).jpg")
+        }
+      }, fetchDetail: { $0 },
       fetchImage: { _ in
         downloads += 1
         if downloads == 4 { throw TopShelfImageError.authenticationRejected(401) }
         return TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
-      }, notifyChange: {})
+      }, notifyChange: {}, now: { time })
     await manager.refreshNow()
     let published = try XCTUnwrap(fixture.store.loadState()?.snapshot)
     XCTAssertEqual(published.items.count, 2)
+    firstID = 3
+    time += TopShelfSnapshot.freshness
     await manager.refreshNow()
     XCTAssertEqual(downloads, 4)
     XCTAssertEqual(manager.status, .failed("顶层推荐更新失败"))
@@ -414,22 +657,28 @@ final class TopShelfManagerTests: XCTestCase {
     let fixture = try ManagerFixture()
     defer { fixture.cleanup() }
     let service = makeService(userID: 801, defaults: fixture.defaults)
-    let first = media(id: 1, title: "第一部", poster: "https://images.local/1.jpg")
-    let second = media(id: 2, title: "第二部", poster: "https://images.local/2.jpg")
+    var time = Date()
+    var firstID = 1
     var details = 0
     let manager = TopShelfManager(
       manager: service.fixtureManager, store: fixture.store,
-      fetchSources: { [] }, fetchRecommendations: { _ in [first, second] },
+      fetchSources: { [] }, fetchRecommendations: { _ in
+        [firstID, firstID + 1].map {
+          self.media(id: $0, title: "第\($0)部", poster: "https://images.local/\($0).jpg")
+        }
+      },
       fetchDetail: { media in
         details += 1
         if details == 4 { throw APIError.confirmedForbidden(statusCode: 403, message: "用户权限不足") }
         return media
       },
       fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
-      notifyChange: {})
+      notifyChange: {}, now: { time })
     await manager.refreshNow()
     let published = try XCTUnwrap(fixture.store.loadState()?.snapshot)
     XCTAssertEqual(published.items.count, 2)
+    firstID = 3
+    time += TopShelfSnapshot.freshness
     await manager.refreshNow()
     XCTAssertEqual(details, 4)
     XCTAssertEqual(manager.status, .failed("顶层推荐更新失败"))
@@ -509,7 +758,7 @@ final class TopShelfManagerTests: XCTestCase {
       imageRelativePath: "images/old.jpg",
       displayURL: try TopShelfDeepLink.url(
         for: TopShelfRoutePayload(
-          sessionID: service.session.imageNamespace, entryOrigin: .recommend,
+          entryOrigin: .recommend,
           source: "themoviedb",
           mediaID: "9",
           mediaIDPrefix: nil,
@@ -686,7 +935,7 @@ final class TopShelfManagerTests: XCTestCase {
           imageRelativePath: "images/existing.jpg",
           displayURL: try TopShelfDeepLink.url(
             for: TopShelfRoutePayload(
-              sessionID: service.session.imageNamespace, entryOrigin: .recommend, accountKey: service.session.account?.shelfKey,
+              entryOrigin: .recommend,
               source: "themoviedb",
               mediaID: "808",
               mediaIDPrefix: nil,
@@ -1081,7 +1330,6 @@ final class TopShelfManagerTests: XCTestCase {
     let service = makeService(userID: 841, defaults: fixture.defaults)
     let gate = AsyncRecommendationGate()
     let ready = expectation(description: "首批准备完成")
-    var repaired: XCTestExpectation?
     let duplicate = expectation(description: "无变化不能再请求")
     duplicate.isInverted = true
     var requests = 0
@@ -1101,7 +1349,7 @@ final class TopShelfManagerTests: XCTestCase {
       storeToken: { _, _ in true },
       notifyChange: {
         guard (try? fixture.store.loadState()?.snapshot) != nil else { return }
-        if expectRepair { repaired?.fulfill() } else { ready.fulfill() }
+        if !expectRepair { ready.fulfill() }
       })
     manager.start()
     await gate.waitUntilStarted()
@@ -1115,22 +1363,19 @@ final class TopShelfManagerTests: XCTestCase {
     await fulfillment(of: [duplicate], timeout: 0.15)
     XCTAssertEqual(try fixture.store.loadState(), previous)
     expectRepair = true
-    for resource in 0..<3 {
-      let entry = try XCTUnwrap(fixture.store.loadState()?.snapshot?.items.first)
-      let path = [
-        entry.imageRelativePath, try XCTUnwrap(entry.detailRelativePath),
-        try XCTUnwrap(entry.backgroundRelativePath),
-      ][resource]
-      repaired = expectation(description: "缺失资源重新准备：\(path)")
-      let file = fixture.store.stateFileURL.deletingLastPathComponent().appendingPathComponent(path)
-      try FileManager.default.removeItem(at: file)
-      XCTAssertNotNil(fixture.store.presentation(at: Date()), "仍有可展示卡片也必须修复缺失资源")
-      service.settingsForTesting = try JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
-      await fulfillment(of: [try XCTUnwrap(repaired)], timeout: 3)
-      let snapshot = try XCTUnwrap(fixture.store.loadState()?.snapshot)
-      XCTAssertTrue(fixture.store.hasPreparedResources(for: snapshot))
-    }
-    XCTAssertEqual(requests, 4)
+    let entry = try XCTUnwrap(previous?.snapshot?.items.first)
+    let repaired = XCTNSPredicateExpectation(
+      predicate: NSPredicate { _, _ in
+        MainActor.assumeIsolated {
+          guard let state = try? fixture.store.loadState(), let snapshot = state.snapshot else { return false }
+          return fixture.store.hasPreparedResources(for: snapshot)
+        }
+      }, object: nil)
+    try FileManager.default.removeItem(at: XCTUnwrap(fixture.store.imageURL(relativePath: entry.imageRelativePath)))
+    XCTAssertNotNil(fixture.store.presentation(at: Date()), "仍有可展示卡片也必须补上缺失的图片")
+    service.settingsForTesting = try JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
+    await fulfillment(of: [repaired], timeout: 3)
+    XCTAssertEqual(requests, 2)
     XCTAssertEqual(fixture.store.presentation(at: Date())?.items.count, 2)
   }
 
@@ -1139,8 +1384,6 @@ final class TopShelfManagerTests: XCTestCase {
     defer { fixture.cleanup() }
     let service = makeService(userID: 842, defaults: fixture.defaults)
     var fail = false
-    let ready = expectation(description: "重建后重新准备新配置")
-    var restored = false
     func makeManager() -> TopShelfManager {
       TopShelfManager(
         manager: service.fixtureManager, store: fixture.store,
@@ -1150,14 +1393,7 @@ final class TopShelfManagerTests: XCTestCase {
           return [self.media(id: 1, title: "配置", poster: "http://image.local/a.jpg")]
         }, fetchDetail: { $0 },
         fetchImage: { _ in try TopShelfImageLoader.originalImage(from: TopShelfTestArtwork.data) },
-        storeToken: { _, _ in true },
-        notifyChange: {
-          if restored,
-            (try? fixture.store.loadState()?.snapshot?.refreshConfiguration?.useImageCache) == true
-          {
-            ready.fulfill()
-          }
-        })
+        storeToken: { _, _ in true }, notifyChange: {})
     }
     var manager: TopShelfManager? = makeManager()
     await manager?.refreshNow()
@@ -1171,13 +1407,14 @@ final class TopShelfManagerTests: XCTestCase {
       try fixture.store.loadState()?.snapshot?.refreshConfiguration?.useImageCache, false)
     manager = nil
     fail = false
-    restored = true
     manager = makeManager()
     manager?.start(refreshImmediately: false)
     service.settingsForTesting = settings
+    let ready = XCTNSPredicateExpectation(
+      predicate: NSPredicate { _, _ in
+        (try? fixture.store.loadState()?.snapshot?.refreshConfiguration?.useImageCache) == true
+      }, object: nil)
     await fulfillment(of: [ready], timeout: 3)
-    XCTAssertEqual(
-      try fixture.store.loadState()?.snapshot?.refreshConfiguration?.useImageCache, true)
   }
 
   func testLegacyBackendDisablesTopShelfAndSkipsRefresh() async throws {

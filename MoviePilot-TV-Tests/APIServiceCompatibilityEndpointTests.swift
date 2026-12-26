@@ -2955,7 +2955,7 @@ final class MediaMappingTests: XCTestCase {
     let item = MediaInfo(
       douban_id: "123", source: "douban", media_id: "123", title: "测试剧", type: "电视剧",
       season: 2)
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let preloader = service.mediaPreloader
     defer { preloader.tearDown() }
@@ -4702,7 +4702,7 @@ final class MediaMappingTests: XCTestCase {
       Data(
         #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"movie","tmdb_id":456,"tmdb_type":"movie"}}"#
           .utf8))
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let item = MediaInfo(douban_id: "123", source: "douban", title: "测试电影", type: "电影")
     let coordinator = ImageNavigationCoordinator(apiService: service)
@@ -4737,7 +4737,7 @@ final class MediaMappingTests: XCTestCase {
 
     let service = APIService.isolatedTestingInstance()
     try configureSearcher(service, backendVersion: "v3.2.9")
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let item = MediaInfo(douban_id: "123", source: "douban", title: "测试剧", type: "电视剧")
     let coordinator = ImageNavigationCoordinator(apiService: service)
@@ -4777,7 +4777,7 @@ final class MediaMappingTests: XCTestCase {
         #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","tmdb_id":456,"tmdb_type":"tv"}}"#
           .utf8),
       waitFor: matchGate)
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let item = MediaInfo(douban_id: "123", source: "douban", title: "测试剧", type: "电视剧")
     let coordinator = ImageNavigationCoordinator(apiService: service)
@@ -4816,7 +4816,7 @@ final class MediaMappingTests: XCTestCase {
 
     let service = APIService.isolatedTestingInstance()
     try configure(service, backendVersion: "v3.2.8")
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     // 不带标题：源页预载即使启动也不会走名称识别，便于断言这次打开没有识别请求。
     let item = MediaInfo(douban_id: "123", source: "douban", type: "电视剧")
@@ -4853,7 +4853,7 @@ final class MediaMappingTests: XCTestCase {
       await CompatibilityEndpointURLProtocol.stub.reset()
       let service = APIService.isolatedTestingInstance()
       try configure(service, backendVersion: backendVersion)
-      let restoreSetting = overrideDefaultOpenTMDBDetail(enabled, for: service)
+      let restoreSetting = overrideDefaultOpenTMDBDetail(enabled)
       defer { restoreSetting() }
       let item = MediaInfo(
         tmdb_id: 456, source: "themoviedb", title: "测试剧", type: "电视剧", season: 2)
@@ -4917,7 +4917,7 @@ final class MediaMappingTests: XCTestCase {
       Data(
         #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","season":2,"tmdb_id":456,"tmdb_type":"tv","tmdb_season":3}}"#
           .utf8))
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let item = MediaInfo(
       tmdb_id: 456, douban_id: "123", source: "douban", media_id: "123",
@@ -4952,7 +4952,7 @@ final class MediaMappingTests: XCTestCase {
       Data(
         #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"movie","tmdb_id":456,"tmdb_type":"movie"}}"#
           .utf8))
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let item = MediaInfo(
       douban_id: "123", source: "douban", media_id: "123",
@@ -4981,7 +4981,7 @@ final class MediaMappingTests: XCTestCase {
 
     let service = APIService.isolatedTestingInstance()
     try configureSearcher(service, backendVersion: "v3.2.9")
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let item = MediaInfo(
       tmdb_id: 456, douban_id: "123", source: "douban", media_id: "123",
@@ -5014,7 +5014,7 @@ final class MediaMappingTests: XCTestCase {
       Data(
         #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","season":2,"tmdb_id":456,"tmdb_type":"tv"}}"#
           .utf8))
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let item = MediaInfo(
       tmdb_id: 456, douban_id: "123", source: "douban", media_id: "123",
@@ -5047,7 +5047,7 @@ final class MediaMappingTests: XCTestCase {
       Data(
         #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","season":2,"tmdb_id":456,"tmdb_type":"tv"}}"#
           .utf8))
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let item = MediaInfo(
       douban_id: "123", source: "douban", media_id: "123",
@@ -5088,7 +5088,7 @@ final class MediaMappingTests: XCTestCase {
       // 每个反例独立会话，避免上一轮映射命中写进会话缓存，第二轮读到旧响应。
       let service = APIService.isolatedTestingInstance()
       try configureSearcher(service, backendVersion: "v3.2.9")
-      let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+      let restoreSetting = overrideDefaultOpenTMDBDetail(true)
       defer { restoreSetting() }
       let coordinator = ImageNavigationCoordinator(apiService: service)
       coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
@@ -5159,7 +5159,7 @@ final class MediaMappingTests: XCTestCase {
 
     let service = APIService.isolatedTestingInstance()
     try configure(service, backendVersion: "v3.2.9")
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let itemA = MediaInfo(
       tmdb_id: 111, douban_id: "111", source: "douban", media_id: "111",
@@ -5197,7 +5197,7 @@ final class MediaMappingTests: XCTestCase {
     try configureSearcher(service, backendVersion: "v3.2.9")
     let matchGate = CompatibilityEndpointAsyncGate()
     await stub.setMediaMappingMatchResponse(nil, waitFor: matchGate)
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let slowItem = MediaInfo(douban_id: "123", source: "douban", title: "测试剧", type: "电视剧")
     let fastItem = MediaInfo(
@@ -5249,7 +5249,7 @@ final class MediaMappingTests: XCTestCase {
     try configureSearcher(service, backendVersion: "v3.2.9")
     let matchGate = CompatibilityEndpointAsyncGate()
     await stub.setMediaMappingMatchResponse(nil, waitFor: matchGate)
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let item = MediaInfo(douban_id: "123", source: "douban", title: "测试剧", type: "电视剧")
     let coordinator = ImageNavigationCoordinator(apiService: service)
@@ -5300,7 +5300,7 @@ final class MediaMappingTests: XCTestCase {
       Data(
         #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"movie","tmdb_id":456,"tmdb_type":"movie"}}"#
           .utf8))
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let item = MediaInfo(douban_id: "123", source: "douban", title: "测试电影", type: "电影")
     let coordinator = ImageNavigationCoordinator(
@@ -5366,7 +5366,7 @@ final class MediaMappingTests: XCTestCase {
         #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","tmdb_id":456,"tmdb_type":"tv"}}"#
           .utf8),
       waitFor: matchGate)
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let slowItem = MediaInfo(douban_id: "123", source: "douban", title: "测试剧", type: "电视剧")
     let model = ContentViewModel(
@@ -5387,9 +5387,7 @@ final class MediaMappingTests: XCTestCase {
     XCTAssertTrue(model.recommendNavigation.isResolvingDetailTarget(entryID: slowEntry.id))
 
     let payload = TopShelfRoutePayload(
-      sessionID: service.session.imageNamespace,
       entryOrigin: .explore,
-      accountKey: try XCTUnwrap(service.session.account?.shelfKey),
       source: "themoviedb",
       mediaID: nil,
       mediaIDPrefix: nil,
@@ -5437,7 +5435,7 @@ final class MediaMappingTests: XCTestCase {
       Data(
         #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"movie","tmdb_id":456,"tmdb_type":"movie"}}"#
           .utf8))
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let item = MediaInfo(douban_id: "123", source: "douban", title: "测试电影", type: "电影")
     let coordinator = ImageNavigationCoordinator(apiService: service)
@@ -5471,7 +5469,7 @@ final class MediaMappingTests: XCTestCase {
     try configureSearcher(service, backendVersion: "v3.2.9")
     let matchGate = CompatibilityEndpointAsyncGate()
     await stub.setMediaMappingMatchResponse(nil, waitFor: matchGate)
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let slowItem = MediaInfo(douban_id: "123", source: "douban", title: "测试剧", type: "电视剧")
     let shelfItem = MediaInfo(
@@ -5531,7 +5529,7 @@ final class MediaMappingTests: XCTestCase {
     try configureSearcher(service, backendVersion: "v3.2.9")
     let matchGate = CompatibilityEndpointAsyncGate()
     await stub.setMediaMappingMatchResponse(nil, waitFor: matchGate)
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let slowItem = MediaInfo(douban_id: "123", source: "douban", title: "测试剧", type: "电视剧")
     let shelfItem = MediaInfo(
@@ -5581,7 +5579,7 @@ final class MediaMappingTests: XCTestCase {
         #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","tmdb_id":456,"tmdb_type":"tv"}}"#
           .utf8),
       waitFor: matchGate)
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let item = MediaInfo(douban_id: "123", source: "douban", title: "测试剧", type: "电视剧")
     let coordinator = ImageNavigationCoordinator(
@@ -5625,7 +5623,7 @@ final class MediaMappingTests: XCTestCase {
     try configureSearcher(service, backendVersion: "v3.2.9")
     let matchGate = CompatibilityEndpointAsyncGate()
     await stub.setMediaMappingMatchResponse(nil, waitFor: matchGate)
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let item = MediaInfo(douban_id: "123", source: "douban", title: "测试剧", type: "电视剧")
     let coordinator = ImageNavigationCoordinator(apiService: service)
@@ -5661,7 +5659,7 @@ final class MediaMappingTests: XCTestCase {
 
     let service = APIService.isolatedTestingInstance()
     try configure(service, backendVersion: "v3.2.9")
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let item = MediaInfo(
       tmdb_id: 456, douban_id: "123", source: "douban", media_id: "123",
@@ -5696,7 +5694,7 @@ final class MediaMappingTests: XCTestCase {
     await stub.setDetailLoadResponse(
       Data(#"{"tmdb_id":456,"source":"themoviedb","title":"目标电影","type":"电影"}"#.utf8),
       path: "/api/v1/media/456")
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let source = MediaInfo(
       douban_id: "123", source: "douban", title: "来源电影", type: "电影")
@@ -5731,7 +5729,7 @@ final class MediaMappingTests: XCTestCase {
       Data(
         #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"movie","tmdb_id":456,"tmdb_type":"movie"}}"#
           .utf8))
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let source = MediaInfo(
       douban_id: "123", source: "douban", title: "来源电影", type: "电影")
@@ -5766,7 +5764,7 @@ final class MediaMappingTests: XCTestCase {
       Data(
         #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"movie","tmdb_id":456,"tmdb_type":"movie"}}"#
           .utf8))
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let source = MediaInfo(
       douban_id: "123", source: "douban", title: "来源电影", type: "电影")
@@ -5810,7 +5808,7 @@ final class MediaMappingTests: XCTestCase {
       Data(
         #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","season":2,"tmdb_id":456,"tmdb_type":"tv"}}"#
           .utf8))
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let source = MediaInfo(
       douban_id: "123", source: "douban", title: "测试剧", type: "电视剧", season: 2)
@@ -5841,7 +5839,7 @@ final class MediaMappingTests: XCTestCase {
       Data(
         #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"movie","tmdb_id":456,"tmdb_type":"movie"}}"#
           .utf8))
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let source = MediaInfo(
       douban_id: "123", source: "douban", title: "来源电影", type: "电影")
@@ -5882,7 +5880,7 @@ final class MediaMappingTests: XCTestCase {
       Data(
         #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"movie","tmdb_id":456,"tmdb_type":"movie"}}"#
           .utf8))
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let source = MediaInfo(
       douban_id: "123", source: "douban", title: "来源电影", type: "电影")
@@ -5921,7 +5919,7 @@ final class MediaMappingTests: XCTestCase {
           .utf8))
     await stub.setSubscriptionLookupResponse(
       Data(#"{"id":701,"type":"电影","media_source":"douban","media_id":"123"}"#.utf8))
-    let restoreSetting = overrideDefaultOpenTMDBDetail(false, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(false)
     defer { restoreSetting() }
     let source = MediaInfo(
       douban_id: "123", source: "douban", title: "来源电影", type: "电影")
@@ -6011,7 +6009,7 @@ final class MediaMappingTests: XCTestCase {
       Data(
         #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"movie","tmdb_id":456,"tmdb_type":"movie"}}"#
           .utf8))
-    let restoreSetting = overrideDefaultOpenTMDBDetail(true, for: service)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let source = MediaInfo(
       douban_id: "123", source: "douban", title: "来源电影", type: "电影")
@@ -6038,12 +6036,8 @@ final class MediaMappingTests: XCTestCase {
   }
 
   /// 只改本用例的目标设置，结束后恢复，避免影响同一进程里的其他用例。
-  private func overrideDefaultOpenTMDBDetail(_ enabled: Bool, for service: APIService) -> () -> Void {
-    guard let profile = service.profileKey else {
-      XCTFail("需要可读的账号偏好分区")
-      return {}
-    }
-    let key = AccountPreferenceID.defaultOpenTMDBDetail.storageKey(profileKey: profile)
+  private func overrideDefaultOpenTMDBDetail(_ enabled: Bool) -> () -> Void {
+    let key = SystemViewModel.defaultOpenTMDBDetailKey
     let original = UserDefaults.standard.object(forKey: key)
     UserDefaults.standard.set(enabled, forKey: key)
     return {

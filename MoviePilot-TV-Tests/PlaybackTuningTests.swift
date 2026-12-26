@@ -80,9 +80,12 @@ final class PlaybackTuningTests: XCTestCase {
 
   func testSharedIndicatorsRespectAccountCountAndEditablePlaybackSettings() {
     func marked(
-      _ focus: SystemSettingsFocus, accounts: Int = 2, playback: Bool = true, upscale: Bool = true
+      _ focus: SystemSettingsFocus, accounts: Int = 2, tmdbDetail: Bool = true, playback: Bool = true,
+      upscale: Bool = true
     ) -> Bool {
-      focus.showsSharedIndicator(accountCount: accounts, playbackSupported: playback, upscaleSupported: upscale)
+      focus.showsSharedIndicator(
+        accountCount: accounts, tmdbDetailSupported: tmdbDetail, playbackSupported: playback,
+        upscaleSupported: upscale)
     }
 
     for item: SystemSettingsFocus in [.anime4K, .preferAtmos, .fastStart, .trueHD] {
@@ -94,6 +97,8 @@ final class PlaybackTuningTests: XCTestCase {
     }
     XCTAssertTrue(marked(.fastStart, upscale: false))
     XCTAssertTrue(marked(.trueHD, upscale: false))
+    XCTAssertTrue(marked(.defaultOpenTMDBDetail))
+    XCTAssertFalse(marked(.defaultOpenTMDBDetail, tmdbDetail: false), "服务器不支持时只显示版本说明")
     XCTAssertFalse(marked(.inAppPlayback, playback: false))
     XCTAssertTrue(marked(.inAppPlayback))
     XCTAssertFalse(marked(.subtitleMode))

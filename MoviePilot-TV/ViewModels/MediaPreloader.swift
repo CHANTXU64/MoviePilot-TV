@@ -294,33 +294,11 @@ class MediaPreloadTask: ObservableObject {
   private var activeImageWarmHandle: MPImageWarmer.Handle?
   private var allowsImageWarm = true
 
-  init(
-    partialMedia: MediaInfo, apiService: APIService?,
-    preparedContent: TopShelfCachedContent? = nil
-  ) {
+  init(partialMedia: MediaInfo, apiService: APIService?) {
     self.partialMedia = partialMedia
     self.apiService = apiService
     // 任务创建于所属会话内，此处解析的预热器即该会话的实例。
     imageWarmer = apiService?.imageWarmer
-    installPreparedContentIfNeeded(preparedContent)
-  }
-
-  private(set) var preparedContent: TopShelfCachedContent?
-
-  func installPreparedContentIfNeeded(_ content: TopShelfCachedContent?) {
-    guard fullDetail == nil, let content, content.detail.hasDisplayableDetail else { return }
-    // 本地完整详情可接管其他导航栈的在途请求，保留共享任务及其辅助数据。
-    detailTask?.cancel()
-    detailTask = nil
-    preparedContent = content
-    fullDetail = content.detail
-    if isStarted, startMode == .full {
-      startEpisodePreviewIfNeeded(for: content.detail)
-    }
-    isDetailReady = true
-    isDetailFailed = false
-    detailRetryNumber = nil
-    detailFailureReason = nil
   }
 
   /// 启动所有预加载任务（幂等，多次调用不会重复启动）。
@@ -865,7 +843,7 @@ class MediaPreloadTask: ObservableObject {
         let candidate = self.partialMedia
         if TMDBDetailOpenPolicy.decision(
           for: candidate,
-          isEnabled: apiService.accountData.bool(for: .defaultOpenTMDBDetail),
+          isEnabled: SystemViewModel.shouldDefaultOpenTMDBDetail,
           hasRecognitionReporting: apiService.supportsTMDBRecognitionReporting
         ) != .openSource,
           TMDBDetailOpenPolicy.targetKeepsConfirmedSeason(target.target, for: candidate)
@@ -1199,7 +1177,6 @@ class MediaPreloader: ObservableObject {
   @discardableResult
   func preload(
     for media: MediaInfo, startImmediately: Bool = true,
-    preparedContent: TopShelfCachedContent? = nil,
     mode: MediaPreloadStartMode = .full
   ) -> MediaPreloadTask {
     guard apiService?.accessPolicy.canViewDetails == true else {
@@ -1212,16 +1189,13 @@ class MediaPreloader: ObservableObject {
         existing.cancel()
         cache.removeValue(forKey: key)
       } else {
-        existing.installPreparedContentIfNeeded(preparedContent)
         if startImmediately { existing.start(mode: mode) }
         return existing
       }
     }
 
     // 创建新任务
-    let task = MediaPreloadTask(
-      partialMedia: media, apiService: apiService, preparedContent: preparedContent
-    )
+    let task = MediaPreloadTask(partialMedia: media, apiService: apiService)
     task.isNavigationOwned = { [weak self] in self?.navigationOwners[key] != nil }
     cache[key] = task
     if startImmediately { task.start(mode: mode) }
@@ -1348,15 +1322,11 @@ class MediaPreloader: ObservableObject {
   @discardableResult
   func acquireNavigation(
     for media: MediaInfo, owner: UUID, startImmediately: Bool = true,
-    preparedContent: TopShelfCachedContent? = nil,
     mode: MediaPreloadStartMode = .full
   ) -> MediaPreloadTask? {
     guard canPreload(media) else { return nil }
     replaceCandidate(with: media.id)
-    let task = preload(
-      for: media, startImmediately: startImmediately, preparedContent: preparedContent,
-      mode: mode
-    )
+    let task = preload(for: media, startImmediately: startImmediately, mode: mode)
     pin(key: media.id, owner: owner)
     return task
   }

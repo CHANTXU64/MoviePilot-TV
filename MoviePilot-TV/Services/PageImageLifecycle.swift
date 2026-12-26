@@ -534,20 +534,17 @@ struct ImageNavigationEntry: Identifiable, Hashable {
   let route: ImageNavigationRoute
   let loadingPosterURL: URL?
   let presentationStyle: MediaDetailPresentationStyle
-  let cachedContent: TopShelfCachedContent?
 
   init(
     id: UUID = UUID(),
     route: ImageNavigationRoute,
     loadingPosterURL: URL? = nil,
-    presentationStyle: MediaDetailPresentationStyle = .standard,
-    cachedContent: TopShelfCachedContent? = nil
+    presentationStyle: MediaDetailPresentationStyle = .standard
   ) {
     self.id = id
     self.route = route
     self.loadingPosterURL = loadingPosterURL
     self.presentationStyle = presentationStyle
-    self.cachedContent = cachedContent
   }
 }
 
@@ -581,10 +578,12 @@ final class ImageNavigationCoordinator: ObservableObject {
   /// 目标切换只在这里改，页面释放、预载释放和 Top Shelf 交接都读同一份状态。
   private struct DetailResolution {
     let id: UUID
-    let token: ImageNavigationSourceToken
+    var token: ImageNavigationSourceToken
     let sessionSnapshot: APIServiceSessionSnapshot
     var target: MediaInfo?
     var task: Task<Void, Never>?
+    /// 主屏入口确认中断后，回到前台可以重启。冷启动预览要等允许加载时才确定这项动作。
+    var resumableResolve: (@MainActor () async -> MediaInfo?)?
   }
   private struct DetailEntryState {
     let source: MediaInfo
@@ -592,6 +591,8 @@ final class ImageNavigationCoordinator: ObservableObject {
     var resolution: DetailResolution?
     var preloadTask: MediaPreloadTask?
     var startMode: MediaPreloadStartMode
+    /// 账号核对完之前不能发请求。
+    var allowsMediaLoad: Bool
 
     enum HandoffPhase {
       case none
@@ -738,20 +739,60 @@ final class ImageNavigationCoordinator: ObservableObject {
     }
   }
 
-  func openExternal(_ entry: ImageNavigationEntry, startsMediaLoad: Bool) {
+  /// `resolveTarget` 用来确认 TMDB 目标，页面可以操作、也允许发请求时才执行。
+  func openExternal(
+    _ entry: ImageNavigationEntry, startsMediaLoad: Bool,
+    sourcePosterSources: [MediaDetailEntryPosterSource] = [],
+    resolveTarget: (@MainActor () async -> MediaInfo?)? = nil
+  ) {
     guard !isRetired, permits(entry) else { return }
     releaseDetailHistory()
-    prepareEntry(entry, startsMediaLoad: startsMediaLoad)
+    prepareEntry(
+      entry, startsMediaLoad: startsMediaLoad, sourcePosterSources: sourcePosterSources,
+      awaitsTargetResolution: !startsMediaLoad || resolveTarget != nil)
+    detailStates[entry.id]?.resolution?.resumableResolve = resolveTarget
     var replacement = NavigationPath()
     replacement.append(entry)
     path = replacement
+    resumeTargetResolutions()
   }
 
   func startDeferredMediaLoads() {
     for entry in entries {
-      guard let state = detailStates[entry.id] else { continue }
       lifecycles[entry.id]?.startEntryPosterLoad()
+      guard var state = detailStates[entry.id], !state.allowsMediaLoad else { continue }
+      state.allowsMediaLoad = true
+      if let resolution = state.resolution, resolution.resumableResolve == nil {
+        let opening = MediaActionHandler.detailOpening(for: state.source, using: apiService)
+        if opening.media.id != state.source.id {
+          // 预览可能已获焦。沿用同一条目的焦点交接，不启动原来源的详情请求。
+          state.resolution?.resumableResolve = { opening.media }
+          detailStates[entry.id] = state
+          continue
+        }
+        if let resolve = opening.resolveTarget {
+          state.resolution?.resumableResolve = resolve
+        } else {
+          state.resolution = nil
+          state.startMode = .full
+        }
+      }
+      detailStates[entry.id] = state
       state.preloadTask?.start(mode: state.startMode)
+    }
+    resumeTargetResolutions()
+  }
+
+  private func resumeTargetResolutions() {
+    guard isStackInteractive else { return }
+    for (entryID, state) in detailStates {
+      guard state.allowsMediaLoad, let resolution = state.resolution, resolution.task == nil,
+        let resolve = resolution.resumableResolve
+      else { continue }
+      // 栈每次变为可操作都会换代，确认结果按这一次核对。
+      detailStates[entryID]?.resolution?.token = ImageNavigationSourceToken(
+        stackID: id, revision: navigationRevision, topEntryID: entryID)
+      startDetailTargetResolution(entryID: entryID, resolve: resolve)
     }
   }
 
@@ -803,7 +844,9 @@ final class ImageNavigationCoordinator: ObservableObject {
     guard isStackInteractive != isInteractive else { return }
     isStackInteractive = isInteractive
     navigationRevision &+= 1
-    if !isInteractive {
+    if isInteractive {
+      resumeTargetResolutions()
+    } else {
       // 失去交互后待确认的任务已无法提交；立即结算到来源，别让用户切回来还看骨架等超时。
       settlePendingDetailResolutions()
     }
@@ -818,6 +861,14 @@ final class ImageNavigationCoordinator: ObservableObject {
       guard var state = detailStates[entryID] else { continue }
       if let resolution = state.resolution {
         resolution.task?.cancel()
+        if !state.allowsMediaLoad || resolution.resumableResolve != nil {
+          state.cancelHandoffFallback()
+          state.handoffPhase = .none
+          state.resolution?.task = nil
+          state.resolution?.target = nil
+          detailStates[entryID] = state
+          continue
+        }
         settleDetailTargetToSource(entryID: entryID, state: &state)
       } else if state.handoffPhase != .none {
         state.cancelHandoffFallback()
@@ -1227,7 +1278,6 @@ final class ImageNavigationCoordinator: ObservableObject {
         for: media,
         owner: entry.id,
         startImmediately: startsMediaLoad,
-        preparedContent: entry.cachedContent,
         mode: mode
       )
       detailStates[entry.id] = DetailEntryState(
@@ -1238,7 +1288,8 @@ final class ImageNavigationCoordinator: ObservableObject {
             id: UUID(), token: $0, sessionSnapshot: apiService.sessionSnapshot())
         },
         preloadTask: preloadTask,
-        startMode: mode
+        startMode: mode,
+        allowsMediaLoad: startsMediaLoad
       )
     }
   }

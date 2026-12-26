@@ -151,7 +151,6 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     processor: @escaping @MainActor (inout [ItemType], [ItemType]) -> Bool,
     imageWarmURLsProvider: (@MainActor (ItemType) -> [URL])? = nil,
     imageWarmThreshold: Int? = nil,
-    preparedFirstPage: [ItemType]? = nil,
     onReset: (() -> Void)? = nil,
     onPageLoaded: (@MainActor ([ItemType]) -> Void)? = nil
   ) {
@@ -163,7 +162,6 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
       processor: processor,
       imageWarmURLsProvider: imageWarmURLsProvider,
       imageWarmThreshold: imageWarmThreshold,
-      preparedFirstPage: preparedFirstPage,
       onReset: onReset,
       onPageLoaded: onPageLoaded
     )
@@ -181,7 +179,6 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     processor: @escaping @MainActor (inout [ItemType], [ItemType]) -> Bool,
     imageWarmURLsProvider: (@MainActor (ItemType) -> [URL])? = nil,
     imageWarmThreshold: Int? = nil,
-    preparedFirstPage: [ItemType]? = nil,
     onReset: (() -> Void)? = nil,
     onPageLoaded: (@MainActor ([ItemType]) -> Void)? = nil
   ) {
@@ -194,12 +191,6 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     self.imageWarmThreshold = imageWarmThreshold ?? ((threshold + 1) / 2)
     self.onReset = onReset
     self.onPageLoaded = onPageLoaded
-    if let preparedFirstPage {
-      _ = processor(&items, preparedFirstPage)
-      page = 2
-      sourceOffset = preparedFirstPage.count
-      hasMore = !preparedFirstPage.isEmpty
-    }
   }
 
   // MARK: - 公开接口

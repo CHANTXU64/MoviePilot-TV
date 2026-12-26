@@ -1206,19 +1206,20 @@ final class SearchRecordStoreTests: XCTestCase {
     XCTAssertEqual(scope.suggestionSnapshot.matches("丙"), ["丙豆瓣", "丙插件"])
   }
 
-  func testPreparedCollectionReentryKeepsExistingFlush() async throws {
+  func testCollectionReentryKeepsExistingFlush() async throws {
     let manager = await makeManager()
     _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
     let scope = manager.current.accountData
     let key = try XCTUnwrap(scope.searchAccount?.key)
     let store = scope.store.searchSuggestions
     await store.prepare(accountKey: key)
-    let member = MediaInfo(tmdb_id: 42, title: "合集成员", type: "电影")
-    let model = CollectionDetailViewModel(
-      collectionId: 7, title: "合集", apiService: manager.current, preparedItems: [member])
+    await SessionRefreshURLProtocol.stub.respond(
+      "/tmdb/collection/7", json: #"[{"tmdb_id":42,"title":"合集成员","type":"电影"}]"#)
+    let model = CollectionDetailViewModel(collectionId: 7, title: "合集", apiService: manager.current)
     defer { model.paginator.cancel() }
+    await model.loadInitialData()
     await store.persistNow()
-    XCTAssertEqual(model.paginator.items.first?.title, member.title)
+    XCTAssertEqual(model.paginator.items.first?.title, "合集成员")
     store.flushDelayNanoseconds = 50_000_000
     scope.collectSearchNames(["等待保存的电影"])
     // 已排队的任务仍用原来的延迟；只有重置计时才会等 30 秒。
@@ -1242,7 +1243,7 @@ final class SearchRecordStoreTests: XCTestCase {
     ] {
       let model = CollectionDetailViewModel(
         collectionId: try XCTUnwrap(media.collection_id), title: media.title ?? "合集详情",
-        apiService: manager.current, suggestionName: media.suggestionName, preparedItems: [])
+        apiService: manager.current, suggestionName: media.suggestionName)
       model.paginator.cancel()
     }
     XCTAssertEqual(scope.suggestionSnapshot.matches("银"), ["银河"])

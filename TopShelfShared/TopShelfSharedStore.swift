@@ -60,10 +60,6 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
     storageRootURL.appendingPathComponent("images", isDirectory: true)
   }
 
-  private var detailRootURL: URL {
-    storageRootURL.appendingPathComponent("details", isDirectory: true)
-  }
-
   func loadState() throws -> TopShelfSharedState? {
     guard FileManager.default.fileExists(atPath: stateFileURL.path) else { return try recoveryState() }
     return try decodeState(Data(contentsOf: stateFileURL))
@@ -94,24 +90,7 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
       recovery.previousSnapshot = nil
       persistentDefaults.set(try JSONEncoder().encode(recovery), forKey: Self.recoveryKey)
     }
-    if let snapshot = state.snapshot {
-      try FileManager.default.createDirectory(at: cardRootURL, withIntermediateDirectories: true)
-      for item in snapshot.items {
-        try writeData(JSONEncoder().encode(item), cardURL(for: item.displayURL))
-      }
-    }
     try writeData(JSONEncoder().encode(state), stateFileURL)
-  }
-
-  private var cardRootURL: URL { storageRootURL.appendingPathComponent("cards", isDirectory: true) }
-
-  private func cardURL(for url: URL) -> URL {
-    let canonicalURL =
-      TopShelfDeepLink.payload(from: url).flatMap { try? TopShelfDeepLink.url(for: $0) } ?? url
-    let digest = SHA256.hash(data: Data(canonicalURL.absoluteString.utf8)).map {
-      String(format: "%02x", $0)
-    }.joined()
-    return cardRootURL.appendingPathComponent(digest + ".json")
   }
 
   fileprivate func withPublicationLock<T>(_ body: () throws -> T) throws -> T {
@@ -268,18 +247,18 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
     return candidate
   }
 
+  /// 图片都还在，才算能展示的一批。
   func hasPreparedResources(for snapshot: TopShelfSnapshot) -> Bool {
-    !snapshot.items.isEmpty
-      && snapshot.items.allSatisfy { item in
-        guard let poster = imageURL(relativePath: item.imageRelativePath),
-          let backgroundPath = item.backgroundRelativePath,
-          let background = imageURL(relativePath: backgroundPath),
-          let detailPath = item.detailRelativePath
-        else { return false }
-        return FileManager.default.fileExists(atPath: poster.path)
-          && FileManager.default.fileExists(atPath: background.path)
-          && (try? detailData(relativePath: detailPath)) != nil
-      }
+    !snapshot.items.isEmpty && snapshot.items.allSatisfy { cardImageURL(for: $0) != nil }
+  }
+
+  /// 没过期、设置和账号都没变、图片齐全时不必再联网取一遍。
+  func isFresh(_ state: TopShelfSharedState?, configuration: TopShelfRefreshConfiguration, at date: Date) -> Bool {
+    guard let state, state.schemaVersion == TopShelfSharedState.currentSchemaVersion,
+      let snapshot = state.snapshot, snapshot.sessionID == state.activeSessionID,
+      snapshot.selection == state.selection, snapshot.refreshConfiguration == configuration
+    else { return false }
+    return snapshot.isFresh(at: date) && hasPreparedResources(for: snapshot)
   }
 
   func presentation(at date: Date) -> TopShelfPresentation? {
@@ -291,18 +270,14 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
       !snapshot.items.isEmpty
     else { return nil }
 
-    let fileManager = FileManager.default
     var items: [TopShelfPresentationItem] = []
     items.reserveCapacity(snapshot.items.count)
     for item in snapshot.items.prefix(TopShelfSnapshot.maximumItems) {
       let identifier = item.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
       let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !identifier.isEmpty, !title.isEmpty,
-        let imageURL = imageURL(relativePath: item.imageRelativePath),
-        fileManager.fileExists(atPath: imageURL.path),
-        let payload = TopShelfDeepLink.payload(from: item.displayURL),
-        payload.sessionID == activeSessionID,
-        snapshot.refreshConfiguration?.accountKey.map({ $0 == payload.accountKey }) ?? true
+        let imageURL = cardImageURL(for: item),
+        TopShelfDeepLink.payload(from: item.displayURL) != nil
       else { continue }
       items.append(
         TopShelfPresentationItem(
@@ -316,50 +291,19 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
     return items.isEmpty ? nil : TopShelfPresentation(title: snapshot.selection.title, items: items)
   }
 
-  /// 只从当前会话的共享快照解析本地图片，深链不能自行指定文件路径。
-  func previewImageURL(for payload: TopShelfRoutePayload, at date: Date) -> URL? {
-    guard let item = cachedItem(for: payload, at: date),
-      let url = imageURL(relativePath: item.imageRelativePath),
+  private func cardImageURL(for item: TopShelfSnapshotItem) -> URL? {
+    guard let url = imageURL(relativePath: item.imageRelativePath),
       FileManager.default.fileExists(atPath: url.path)
     else { return nil }
     return url
   }
 
-  func cachedItem(for payload: TopShelfRoutePayload, at date: Date) -> TopShelfSnapshotItem? {
-    guard let state = try? loadState(), state.schemaVersion == TopShelfSharedState.currentSchemaVersion,
-      state.activeSessionID == payload.sessionID,
-      state.snapshot?.refreshConfiguration?.accountKey.map({ $0 == payload.accountKey }) ?? true,
-      state.selection != nil
-    else { return nil }
-    if let item = state.snapshot?.items.first(where: {
-      TopShelfDeepLink.payload(from: $0.displayURL) == payload
-    }) {
-      return item
-    }
-    guard let url = try? TopShelfDeepLink.url(for: payload),
-      let data = try? Data(contentsOf: cardURL(for: url)),
-      let item = try? JSONDecoder().decode(TopShelfSnapshotItem.self, from: data),
-      TopShelfDeepLink.payload(from: item.displayURL) == payload
-    else { return nil }
-    return item
-  }
-
-  func writeDetailData(_ data: Data, cacheKey: String) throws -> String {
-    try FileManager.default.createDirectory(at: detailRootURL, withIntermediateDirectories: true)
-    let digest = SHA256.hash(data: Data(cacheKey.utf8) + data)
-      .map { String(format: "%02x", $0) }.joined()
-    let path = "details/\(digest).json"
-    try writeData(data, storageRootURL.appendingPathComponent(path))
-    return path
-  }
-
-  func detailData(relativePath: String) throws -> Data? {
-    guard relativePath.hasPrefix("details/"), !relativePath.hasPrefix("/") else { return nil }
-    let url = storageRootURL.appendingPathComponent(relativePath).standardizedFileURL
-    guard url.path.hasPrefix(detailRootURL.path + "/"),
-      FileManager.default.fileExists(atPath: url.path)
-    else { return nil }
-    return try Data(contentsOf: url)
+  /// 打开卡片时先用它在主屏上的那张图垫着。只在已发布的批次里找，深链不能自行指定文件。
+  func cardImageURL(for payload: TopShelfRoutePayload) -> URL? {
+    guard let identifier = payload.cardIdentifier, let state = try? loadState() else { return nil }
+    return [state.snapshot, state.previousSnapshot].compactMap { $0 }
+      .flatMap(\.items).first { $0.identifier == identifier }
+      .flatMap { cardImageURL(for: $0) }
   }
 
   func writeImage(_ resource: TopShelfImageResource, cacheKey: String) throws -> String {
@@ -381,13 +325,8 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
     return "images/\(fileName)"
   }
 
-  func resourcePaths(for items: [TopShelfSnapshotItem]) -> [String] {
-    items.flatMap { $0.resourcePaths + ["cards/" + cardURL(for: $0.displayURL).lastPathComponent] }
-  }
-
   private func protectedResourcePaths(in state: TopShelfSharedState) -> Set<String> {
-    Set(resourcePaths(for: state.snapshot?.items ?? [])
-      + resourcePaths(for: state.previousSnapshot?.items ?? []))
+    Set([state.snapshot, state.previousSnapshot].compactMap { $0 }.flatMap(\.items).map(\.imageRelativePath))
   }
 
   fileprivate var preparationRootURL: URL {
@@ -439,7 +378,9 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
     }
 
     var resources: [(url: URL, path: String, modifiedAt: Date)] = []
-    for root in [imageRootURL, detailRootURL, cardRootURL] {
+    // 旧版本留下的 details 和 cards 已没有代码读取，随图片一起过期清理。
+    let roots = ["images", "details", "cards"].map { storageRootURL.appendingPathComponent($0, isDirectory: true) }
+    for root in roots {
       guard fileManager.fileExists(atPath: root.path) else { continue }
       for file in try fileManager.contentsOfDirectory(
         at: root, includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
@@ -453,15 +394,6 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
         let path = "\(root.lastPathComponent)/\(file.lastPathComponent)"
         let modifiedAt = values.contentModificationDate ?? .distantPast
         resources.append((file, path, modifiedAt))
-        // 系统可能仍在使用最近展示过的旧卡片，宽限期内连同图片和详情一起保留。
-        if root == cardRootURL,
-          retained.contains(path) || now.timeIntervalSince(modifiedAt) < gracePeriod
-        {
-          let data = try Data(contentsOf: file)
-          if let item = try? JSONDecoder().decode(TopShelfSnapshotItem.self, from: data) {
-            retained.formUnion(item.resourcePaths)
-          }
-        }
       }
     }
     for resource in resources where !retained.contains(resource.path) {
@@ -487,6 +419,7 @@ nonisolated final class TopShelfResourcePreparation: @unchecked Sendable {
   private let lock = NSLock()
   private var finished = false
   private var paths: Set<String> = []
+  private var missingImagePaths: Set<String> = []
 
   private var manifestURL: URL { directory.appendingPathComponent("resources.json") }
 
@@ -516,8 +449,18 @@ nonisolated final class TopShelfResourcePreparation: @unchecked Sendable {
     try record { try store.writeImage(resource, cacheKey: cacheKey) }
   }
 
-  func writeDetailData(_ data: Data, cacheKey: String) throws -> String {
-    try record { try store.writeDetailData(data, cacheKey: cacheKey) }
+  /// 在本次准备期间保留图片，复查横图时也能继续用已有海报。
+  func retainImage(_ item: TopShelfSnapshotItem) throws -> Bool {
+    guard let url = store.imageURL(relativePath: item.imageRelativePath) else { return false }
+    return try withCurrentPreparation {
+      guard FileManager.default.fileExists(atPath: url.path) else {
+        missingImagePaths.insert(item.imageRelativePath)
+        return false
+      }
+      paths.insert(item.imageRelativePath)
+      try JSONEncoder().encode(paths).write(to: manifestURL, options: .atomic)
+      return true
+    }
   }
 
   private func record(_ write: () throws -> String) throws -> String {
@@ -529,13 +472,16 @@ nonisolated final class TopShelfResourcePreparation: @unchecked Sendable {
     }
   }
 
-  func publish(_ snapshot: TopShelfSnapshot, replacing expected: TopShelfSharedState) throws {
+  /// 返回新发布的卡片是否补回了准备期间发现缺失的同名图片。
+  @discardableResult
+  func publish(_ snapshot: TopShelfSnapshot, replacing expected: TopShelfSharedState) throws -> Bool {
     try withCurrentPreparation {
-      let referenced = Set(snapshot.items.flatMap(\.resourcePaths))
+      let referenced = Set(snapshot.items.map(\.imageRelativePath))
       guard referenced.isSubset(of: paths), referenced.allSatisfy({
         FileManager.default.fileExists(atPath: store.storageRootURL.appendingPathComponent($0).path)
       }) else { throw CancellationError() }
       try store.publishLocked(snapshot, replacing: expected)
+      return !missingImagePaths.isDisjoint(with: referenced)
     }
   }
 

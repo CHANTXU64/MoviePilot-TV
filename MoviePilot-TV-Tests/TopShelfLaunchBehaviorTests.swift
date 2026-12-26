@@ -44,7 +44,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     await fulfillment(of: [currentUserRequested], timeout: 3)
 
     let router = TopShelfNavigationRouter(store: nil)
-    XCTAssertTrue(router.handle(try TopShelfDeepLink.url(for: payload(service: service))))
+    XCTAssertTrue(router.handle(try TopShelfDeepLink.url(for: payload())))
     let route = try XCTUnwrap(router.pendingRoute)
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
     router.consume(id: route.id)
@@ -112,13 +112,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     defer { try? FileManager.default.removeItem(at: imageURL) }
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
-        payload: payload(service: service), localPosterURL: imageURL,
-        cachedContent: TopShelfCachedContent(
-          detail: MediaInfo(
-            tmdb_id: 42, title: "提前缓存的完整详情", type: "电影", year: "2026",
-            overview: "首屏直接使用已准备的详情和背景", vote_average: 8.5
-          ), backgroundURL: imageURL, backgroundIsPoster: false
-        )
+        payload: payload(), localPosterURL: imageURL
       ))
     let presentation = TabView(selection: .constant(1)) {
       Text("媒体库根页").tabItem { Text("媒体库") }.tag(0)
@@ -171,7 +165,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let model = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     model.selectedTab = .home
     for origin in [TopShelfEntryOrigin.recommend, .explore] {
-      let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service, origin: origin)))
+      let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload(origin: origin)))
       let target = model.navigation(for: route.targetTab)
       let other = model.navigation(for: route.targetTab == .explore ? .recommend : .explore)
       let otherPathCount = other.path.count
@@ -252,7 +246,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertTrue(focusTarget.isFocused, "外部入口前焦点必须位于内容内：\(UIFocusDebugger.checkFocusability(for: focusTarget))")
     host.rootView = MainContentView(viewModel: model, apiService: model.sessionManager.current).environmentObject(model.sessionManager.current).environment(\.scenePhase, .background)
     try await Task.sleep(for: .milliseconds(100))
-    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service)))
+    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload()))
     var transaction = Transaction()
     transaction.disablesAnimations = true
     withTransaction(transaction) { _ = model.acceptTopShelfRoute(route) }
@@ -318,6 +312,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let backgroundApplied = expectation(description: "视图已进入后台")
     let cancelledRequestReturned = expectation(description: "后台取消传递至原任务")
     let foregroundRefresh = expectation(description: "返回前台后恢复刷新")
+    var time = Date()
     var shouldWait = false
     var observeResume = false
     var requests = 0
@@ -338,10 +333,11 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
         return result
       }, fetchDetail: { $0 },
       fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
-      storeToken: { _, _ in true }, notifyChange: {})
+      storeToken: { _, _ in true }, notifyChange: {}, now: { time })
     await manager.refreshNow()
     let original = try XCTUnwrap(store.loadState())
     let originalFiles = try TopShelfTestArtwork.resourceFiles(in: directory)
+    time += TopShelfSnapshot.freshness
     shouldWait = true
     let notifications = NotificationManager(manager: service.fixtureManager)
     let router = TopShelfNavigationRouter(store: nil)
@@ -449,7 +445,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
         .environmentObject(topShelfManager)
         .environmentObject(router)
       try await Task.sleep(for: .milliseconds(100))
-      let url = try TopShelfDeepLink.url(for: payload(service: service, type: "电视剧", origin: origin))
+      let url = try TopShelfDeepLink.url(for: payload(type: "电视剧", origin: origin))
       // 走与 onOpenURL 相同的真实入口：深链未激活时立即交接，让 TabView 首次挂载即停在目标 Tab。
       model.handleTopShelfURL(url, router: router)
       let eventID = try XCTUnwrap(model.topShelfRoute?.id)
@@ -559,211 +555,89 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     }
   }
 
-  func testPublishedCardRestoresDetailAndBackdropFromDiskWithoutDownloadingOnOpen() async throws {
+  /// 主屏卡片和 App 里的媒体卡片走同一套流程：卡片那张图先垫着，详情照常请求。
+  func testPublishedCardOpensWithItsShelfImageAndLoadsDetailLikeAnyOtherCard() async throws {
     let service = makeService()
     service.settingsForTesting = try JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    defer {
-      try? FileManager.default.removeItem(at: directory)
-    }
+    defer { try? FileManager.default.removeItem(at: directory) }
     let store = TopShelfSharedStore(containerURL: directory)
     let summary = MediaInfo(
-      tmdb_id: 42, title: "摘要标题", type: "电影", poster_path: "https://images.local/poster.jpg"
-    )
-    let detail = MediaInfo(
-      tmdb_id: 42, title: "完整标题", type: "电影", poster_path: summary.poster_path,
-      backdrop_path: "https://images.local/backdrop.jpg", overview: "完整简介", runtime: 123
-    )
-    let imageData = TopShelfTestArtwork.landscapeData()
-    var downloads: [URL] = []
-    var manager: TopShelfManager? = TopShelfManager(
+      tmdb_id: 42, title: "摘要标题", type: "电影", poster_path: "https://images.local/poster.jpg")
+    let manager = TopShelfManager(
       manager: service.fixtureManager, store: store,
-      fetchSources: { [] }, fetchRecommendations: { _ in [summary] }, fetchDetail: { _ in detail },
-      fetchImage: { url in
-        downloads.append(url)
-        return TopShelfImageResource(data: imageData, fileExtension: "jpg")
+      fetchSources: { [] }, fetchRecommendations: { _ in [summary] },
+      fetchDetail: { _ in
+        MediaInfo(
+          tmdb_id: 42, title: "完整标题", type: "电影", backdrop_path: "https://images.local/backdrop.jpg")
       },
-      fetchBackgroundImage: { url in
-        downloads.append(url)
-        return TopShelfImageResource(data: imageData, fileExtension: "jpg")
-      }, notifyChange: {}
-    )
-    await manager?.refreshNow()
+      fetchImage: { _ in
+        TopShelfImageResource(data: TopShelfTestArtwork.landscapeData(), fileExtension: "jpg")
+      }, storeToken: { _, _ in true }, notifyChange: {})
+    await manager.refreshNow()
     let item = try XCTUnwrap(try store.loadState()?.snapshot?.items.first)
-    manager = nil
     service.mediaPreloader.clearAll()
 
-    let coldRouter = TopShelfNavigationRouter(store: TopShelfSharedStore(containerURL: directory))
-    XCTAssertTrue(coldRouter.handle(item.displayURL, currentSessionID: service.session.imageNamespace))
-    let route = try XCTUnwrap(coldRouter.pendingRoute)
-    XCTAssertEqual(route.cachedContent?.detail.overview, "完整简介")
-    XCTAssertEqual(route.cachedContent?.detail.runtime, 123)
-    let backgroundURL = try XCTUnwrap(route.cachedContent?.backgroundURL)
-    let background = try XCTUnwrap(UIImage(contentsOfFile: backgroundURL.path)?.cgImage)
-    XCTAssertEqual(background.width, 2560)
-    XCTAssertEqual(background.height, 1440)
-    XCTAssertEqual(route.cachedContent?.backgroundIsPoster, false)
-    // 同账号但换了会话：卡片仍可打开，但不能把旧会话写下的完整详情/背景图带进新会话。
-    XCTAssertTrue(coldRouter.handle(item.displayURL, currentSessionID: "another-session"))
-    XCTAssertNil(coldRouter.pendingRoute?.cachedContent, "跨会话不复用旧详情缓存")
-    XCTAssertNil(coldRouter.pendingRoute?.localPosterURL, "跨会话不复用旧海报缓存")
-    let coordinator = ImageNavigationCoordinator(
-      apiService: service, initialEntry: route.navigationEntry, startsInitialMediaLoad: false
-    )
+    let router = TopShelfNavigationRouter(store: TopShelfSharedStore(containerURL: directory))
+    XCTAssertTrue(router.handle(item.displayURL))
+    let route = try XCTUnwrap(router.pendingRoute)
+    let poster = try XCTUnwrap(route.localPosterURL)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: poster.path))
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.openExternal(route.navigationEntry, startsMediaLoad: false)
     let task = try XCTUnwrap(coordinator.preloadTask(for: route.navigationEntry))
-    XCTAssertEqual(task.fullDetail?.title, "完整标题")
-    XCTAssertTrue(task.isDetailReady, "认证等待期间基础详情已从磁盘准备好")
-    let unexpectedRequest = expectation(description: "打开已准备卡片不再次请求基础详情")
-    unexpectedRequest.isInverted = true
-    TopShelfLaunchURLProtocol.observe(currentUser: {}, detail: { unexpectedRequest.fulfill() })
+    XCTAssertNil(task.fullDetail, "主屏不替详情页存详情")
+    XCTAssertNotNil(coordinator.lifecycle(for: route.navigationEntry).detailPlaceholder)
+    let requested = expectation(description: "打开后照常请求详情")
+    TopShelfLaunchURLProtocol.observe(currentUser: {}, detail: { requested.fulfill() })
     coordinator.startDeferredMediaLoads()
-    await fulfillment(of: [unexpectedRequest], timeout: 0.15)
-    XCTAssertEqual(downloads.count, 1)
+    await fulfillment(of: [requested], timeout: 3)
     coordinator.path.removeLast()
 
-    let foreign = payload(service: makeService())
-    XCTAssertNil(store.cachedContent(for: foreign, at: Date()))
-    let storedPayload = try XCTUnwrap(TopShelfDeepLink.payload(from: item.displayURL))
-    XCTAssertNotNil(
-      store.cachedContent(
-        for: storedPayload, at: Date().addingTimeInterval(30 * 24 * 60 * 60)
-      ))
-    try FileManager.default.removeItem(at: XCTUnwrap(route.cachedContent?.backgroundURL))
-    XCTAssertNil(store.cachedContent(for: storedPayload, at: Date()))
-    XCTAssertTrue(coldRouter.handle(item.displayURL, currentSessionID: service.session.imageNamespace))
-    XCTAssertNil(coldRouter.pendingRoute?.cachedContent, "被系统清理后正常降级，不使用失效的图片路径")
+    try FileManager.default.removeItem(at: poster)
+    XCTAssertTrue(router.handle(item.displayURL))
+    XCTAssertNil(router.pendingRoute?.localPosterURL, "图片被系统清理后仍能打开，只是没有垫图")
   }
 
-  func testPreparedCollectionFirstPageDoesNotFetchAgainOnEntry() async throws {
-    let service = makeService()
-    let cached = MediaInfo(tmdb_id: 42, title: "已准备的合集成员", type: "电影")
-    let viewModel = CollectionDetailViewModel(
-      collectionId: 7, title: "合集", apiService: service, preparedItems: [cached]
-    )
-    let unexpected = expectation(description: "合集第一页已在 Top Shelf 发布前加载")
-    unexpected.isInverted = true
-    TopShelfLaunchURLProtocol.observe(currentUser: {}, detail: { unexpected.fulfill() })
-    XCTAssertEqual(viewModel.paginator.items.first?.title, cached.title, "认证及加载任务之前已显示第一页")
-    await viewModel.loadInitialData()
-    XCTAssertEqual(viewModel.paginator.items.first?.title, cached.title)
-    await fulfillment(of: [unexpected], timeout: 0.1)
-    viewModel.paginator.cancel()
-  }
-
-  func testExternalPreparedOpenCancelsOldFocusPreloadBeforeLateResponse() async throws {
+  /// 点开的正好是焦点正在预载的那部片：旧任务随旧页面释放，新页面接着用那次请求。
+  func testExternalOpenOfFocusedCandidateStillLoadsDetail() async throws {
     let service = makeService()
     let viewModel = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
-    let root = viewModel.recommendNavigation
-    root.setStackForeground(true)
-    let summary = try XCTUnwrap(TopShelfNavigationRouter.media(from: payload(service: service)))
+    let stack = viewModel.recommendNavigation
+    stack.setStackForeground(true)
+    let summary = try XCTUnwrap(TopShelfNavigationRouter.media(from: payload()))
     TopShelfLaunchURLProtocol.holdDetailResponses()
-    let requested = expectation(description: "旧推荐页焦点详情请求挂起")
+    let requested = expectation(description: "焦点详情请求挂起")
     TopShelfLaunchURLProtocol.observe(currentUser: {}, detail: { requested.fulfill() })
-    let oldTask = try XCTUnwrap(
-      service.mediaPreloader.preloadFocusedCandidateIfNeeded(
-        for: summary, stackID: root.id
-      ))
+    let focused = try XCTUnwrap(
+      service.mediaPreloader.preloadFocusedCandidateIfNeeded(for: summary, stackID: stack.id))
     await fulfillment(of: [requested], timeout: 3)
-    let prepared = TopShelfCachedContent(
-      detail: MediaInfo(tmdb_id: 42, title: "磁盘完整详情", type: "电影"),
-      backgroundURL: URL(fileURLWithPath: "/fixture/background.jpg"), backgroundIsPoster: false
-    )
-    let route = try XCTUnwrap(
-      PendingTopShelfRoute(
-        payload: payload(service: service), cachedContent: prepared
-      ))
+    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload()))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
-    let next = root
-    let task = try XCTUnwrap(next.preloadTask(for: route.navigationEntry))
-    XCTAssertFalse(task === oldTask)
-    next.startDeferredMediaLoads()
-    TopShelfLaunchURLProtocol.releaseDetailResponse()
+    let opened = try XCTUnwrap(stack.preloadTask(for: route.navigationEntry))
+    XCTAssertFalse(opened === focused)
+    TopShelfLaunchURLProtocol.observe(currentUser: {}, detail: {})
+    stack.startDeferredMediaLoads()
     try await Task.sleep(for: .milliseconds(100))
-    XCTAssertEqual(task.fullDetail?.title, "磁盘完整详情")
-    XCTAssertEqual(task.preparedContent?.backgroundURL, prepared.backgroundURL)
-    XCTAssertEqual(TopShelfLaunchURLProtocol.detailRequestCount, 1)
-    XCTAssertEqual(TopShelfLaunchURLProtocol.imageRequestCount, 0, "旧响应不得再启动背景下载")
-    next.path.removeLast()
-  }
-
-  func testOrdinaryPushOfSamePreparedMediaSharesItsLocalBackground() throws {
-    let service = makeService()
-    let prepared = TopShelfCachedContent(
-      detail: MediaInfo(tmdb_id: 42, title: "磁盘完整详情", type: "电影"),
-      backgroundURL: URL(fileURLWithPath: "/fixture/background.jpg"), backgroundIsPoster: false
-    )
-    let route = try XCTUnwrap(
-      PendingTopShelfRoute(
-        payload: payload(service: service), cachedContent: prepared
-      ))
-    let stack = ImageNavigationCoordinator(
-      apiService: service, initialEntry: route.navigationEntry, startsInitialMediaLoad: false
-    )
-    let firstTask = try XCTUnwrap(stack.preloadTask(for: route.navigationEntry))
-    let child = stack.push(route.media)
-    let childTask = try XCTUnwrap(stack.preloadTask(for: child))
-    XCTAssertEqual(child.presentationStyle, .standard)
-    XCTAssertNil(child.cachedContent, "普通 entry 无需重复携带磁盘结果")
-    XCTAssertTrue(firstTask === childTask)
-    XCTAssertEqual(childTask.preparedContent?.backgroundURL, prepared.backgroundURL)
-    XCTAssertTrue(childTask.isDetailReady)
-    stack.path.removeLast()
-    XCTAssertNotNil(firstTask.preparedContent)
-    stack.path.removeLast()
-  }
-
-  func testPreparedOpenTakesOverOtherTabsInFlightDetailWithoutRemovingItsOwner() async throws {
-    let service = makeService()
-    let viewModel = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
-    let explore = ImageNavigationCoordinator(apiService: service)
-    let recommend = ImageNavigationCoordinator(apiService: service)
-    let media = try XCTUnwrap(TopShelfNavigationRouter.media(from: payload(service: service)))
-    TopShelfLaunchURLProtocol.holdDetailResponses()
-    let requested = expectation(description: "探索详情请求挂起")
-    let cancelled = expectation(description: "缓存接管后取消旧详情请求")
-    TopShelfLaunchURLProtocol.observe(currentUser: {}, detail: { requested.fulfill() })
-    TopShelfLaunchURLProtocol.observeDetailCancellation { cancelled.fulfill() }
-    let exploreEntry = explore.push(media)
-    let explorePath = explore.path
-    let existing = try XCTUnwrap(explore.preloadTask(for: exploreEntry))
-    await fulfillment(of: [requested], timeout: 3)
-    let prepared = TopShelfCachedContent(
-      detail: MediaInfo(tmdb_id: 42, title: "可立即展示的完整详情", type: "电影", overview: "磁盘简介"),
-      backgroundURL: URL(fileURLWithPath: "/fixture/background.jpg"), backgroundIsPoster: false
-    )
-    let route = try XCTUnwrap(PendingTopShelfRoute(
-      payload: payload(service: service), cachedContent: prepared
-    ))
-    _ = viewModel.acceptTopShelfRoute(route)
-    recommend.openExternal(route.navigationEntry, startsMediaLoad: false)
-    let task = try XCTUnwrap(recommend.preloadTask(for: route.navigationEntry))
-    XCTAssertTrue(task === existing, "其他 Tab 的 owner 继续使用同一个数据源")
-    XCTAssertTrue(task.isDetailReady)
-    XCTAssertEqual(task.fullDetail?.overview, "磁盘简介")
-    XCTAssertEqual(task.preparedContent?.backgroundURL, prepared.backgroundURL)
-    await fulfillment(of: [cancelled], timeout: 3)
     TopShelfLaunchURLProtocol.releaseDetailResponse()
-    XCTAssertFalse(task.isDetailFailed)
+    await waitUntil(timeout: 3) { opened.fullDetail != nil }
+    XCTAssertEqual(opened.fullDetail?.tmdb_id, 42)
+    XCTAssertNil(focused.fullDetail)
     XCTAssertEqual(TopShelfLaunchURLProtocol.detailRequestCount, 1)
-    XCTAssertEqual(TopShelfLaunchURLProtocol.imageRequestCount, 0)
-    recommend.path.removeLast()
-    XCTAssertEqual(explore.path, explorePath)
-    XCTAssertTrue(service.mediaPreloader.peekTask(for: media) === existing)
-    explore.path.removeLast()
-    XCTAssertNil(service.mediaPreloader.peekTask(for: media))
+    stack.path.removeLast()
   }
 
   func testExternalOpenClearsDeepStackButSubsequentDetailPushKeepsNormalBackOrder() throws {
     let service = makeService()
     let viewModel = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
-    let first = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service)))
+    let first = try XCTUnwrap(PendingTopShelfRoute(payload: payload()))
     let oldStack = ImageNavigationCoordinator(
       apiService: service, initialEntry: first.navigationEntry, startsInitialMediaLoad: false
     )
     oldStack.push(MediaInfo(tmdb_id: 43, title: "旧第二层", type: "电影"))
     oldStack.push(MediaInfo(tmdb_id: 44, title: "旧第三层", type: "电影"))
     XCTAssertEqual(oldStack.path.count, 3)
-    let latest = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service)))
+    let latest = try XCTUnwrap(PendingTopShelfRoute(payload: payload()))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(latest), .preview)
     XCTAssertEqual(oldStack.path.count, 3)
     let root = oldStack.rootLifecycle
@@ -774,7 +648,6 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertEqual(stack.path.count, 1)
     let child = stack.push(MediaInfo(tmdb_id: 45, title: "新第二层", type: "电影"))
     XCTAssertEqual(child.presentationStyle, .standard)
-    XCTAssertNil(child.cachedContent)
     XCTAssertEqual(stack.path.count, 2)
     stack.path.removeLast()
     XCTAssertEqual(stack.path.count, 1)
@@ -783,57 +656,10 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertEqual(stack.path.count, 0, "Top Shelf 目标只需再返回一次即到推荐根页")
   }
 
-  func testPreparedTakeoverStillCancelsDetailAfterRecognitionLosesItsSessionLease() async throws {
-    let service = makeService()
-    let explore = ImageNavigationCoordinator(apiService: service)
-    let recommend = ImageNavigationCoordinator(apiService: service)
-    let routePayload = payload(service: service, tmdbID: nil, doubanID: "42")
-    let media = try XCTUnwrap(TopShelfNavigationRouter.media(from: routePayload))
-    let detailRequested = expectation(description: "基础详情挂起")
-    let recognitionRequested = expectation(description: "识别挂起")
-    TopShelfLaunchURLProtocol.holdDetailResponses()
-    TopShelfLaunchURLProtocol.holdRecognitionResponse { recognitionRequested.fulfill() }
-    TopShelfLaunchURLProtocol.observe(currentUser: {}, detail: { detailRequested.fulfill() })
-    let entry = explore.push(media)
-    let task = try XCTUnwrap(explore.preloadTask(for: entry))
-    await fulfillment(of: [detailRequested, recognitionRequested], timeout: 3)
-    let recognitionFinished = expectation(description: "旧会话识别已取消")
-    let observer = task.$isTmdbRecognitionFinished.filter { $0 }.prefix(1).sink { _ in
-      recognitionFinished.fulfill()
-    }
-    defer { observer.cancel() }
-    service.replaceSessionForTesting(
-      baseURL: service.baseURL, token: "renewed", currentUser: service.currentUser
-    )
-    TopShelfLaunchURLProtocol.interruptRecognition()
-    await fulfillment(of: [recognitionFinished], timeout: 3)
-    // 让识别取消返回编排任务；基础详情此时仍处于 1.5 秒重试窗口。
-    try await Task.sleep(for: .milliseconds(100))
-    XCTAssertTrue(service.mediaPreloader.peekTask(for: media) === task)
-    XCTAssertNil(task.fullDetail)
-    let prepared = TopShelfCachedContent(
-      detail: MediaInfo(douban_id: "42", title: "接管后的缓存详情", type: "电影"),
-      backgroundURL: URL(fileURLWithPath: "/fixture/background.jpg"), backgroundIsPoster: false
-    )
-    let route = try XCTUnwrap(PendingTopShelfRoute(payload: routePayload, cachedContent: prepared))
-    recommend.openExternal(route.navigationEntry, startsMediaLoad: true)
-    let unexpectedRetry = expectation(description: "缓存接管后旧详情不得重试")
-    unexpectedRetry.isInverted = true
-    TopShelfLaunchURLProtocol.observe(currentUser: {}, detail: { unexpectedRetry.fulfill() })
-    TopShelfLaunchURLProtocol.releaseDetailResponse()
-    await fulfillment(of: [unexpectedRetry], timeout: 2)
-    XCTAssertTrue(task.isDetailReady)
-    XCTAssertFalse(task.isDetailFailed)
-    XCTAssertEqual(task.fullDetail?.title, "接管后的缓存详情")
-    XCTAssertEqual(TopShelfLaunchURLProtocol.detailRequestCount, 1)
-    recommend.path.removeLast()
-    explore.path.removeLast()
-  }
-
   func testExternalOpenPreservesOtherTabStackAndReplacesRecommendationWithoutEmptyPath() throws {
     let service = makeService()
     let viewModel = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
-    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service)))
+    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload()))
     let recommend = ImageNavigationCoordinator(
       apiService: service, initialEntry: route.navigationEntry, startsInitialMediaLoad: false)
     let search = ImageNavigationCoordinator(
@@ -844,7 +670,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     var observed: [Int] = []
     let subscription = recommend.$path.dropFirst().sink { observed.append($0.count) }
     defer { subscription.cancel() }
-    let next = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service)))
+    let next = try XCTUnwrap(PendingTopShelfRoute(payload: payload()))
     _ = viewModel.acceptTopShelfRoute(next)
     XCTAssertEqual(search.path.count, searchCount)
     XCTAssertEqual(recommend.path.count, 2)
@@ -858,8 +684,8 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
   func testNewExternalEventReplacesPresentationAndLogoutRevokesCachedPreview() throws {
     let service = makeService()
     let viewModel = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
-    let first = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service)))
-    let second = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service)))
+    let first = try XCTUnwrap(PendingTopShelfRoute(payload: payload()))
+    let second = try XCTUnwrap(PendingTopShelfRoute(payload: payload()))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(first), .preview)
     XCTAssertEqual(viewModel.acceptTopShelfRoute(second), .preview)
     XCTAssertEqual(viewModel.topShelfRoute?.id, second.id)
@@ -868,19 +694,21 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     viewModel.finishTopShelfOpening(id: second.id)
     XCTAssertFalse(viewModel.isOpeningTopShelf)
 
+    // 退出登录在设置里操作，那时启动核对早已结束。
+    viewModel.isPreparingStartupSession = false
     service.fixtureManager.logout()
     XCTAssertNil(viewModel.topShelfRoute)
     XCTAssertFalse(viewModel.canPresentContent)
-    XCTAssertEqual(viewModel.acceptTopShelfRoute(second), .discard)
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(second), .wait, "没登录时先等用户选好账号")
+    XCTAssertTrue(viewModel.recommendNavigation.path.isEmpty)
   }
 
-  func testDeniedStaleCardRequestsAnotherWithdrawalAndOnlyShowsPermissionNotice() async throws {
+  func testDeniedCardRequestsAnotherWithdrawalAndShowsPermissionNotice() async throws {
     let service = makeService()
     TopShelfLaunchURLProtocol.automaticallyRespondToCurrentUser()
     let model = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     await model.prepareStartupIfNeeded()
-    let card = try TopShelfDeepLink.url(for: payload(
-      service: service, accountKey: service.session.account?.shelfKey))
+    let card = try TopShelfDeepLink.url(for: payload())
     service.replaceSessionForTesting(
       baseURL: service.baseURL, token: "launch-token",
       currentUser: Token(
@@ -919,7 +747,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     await waitUntil { reloads > 0 }
     XCTAssertGreaterThan(reloads, 0)
     let afterWithdrawal = reloads
-    XCTAssertEqual(model.handleTopShelfURL(card, router: router), .stale(.detailAccessDenied))
+    XCTAssertEqual(model.handleTopShelfURL(card, router: router), .rejected(.detailAccessDenied))
     await waitUntil { notices.isShowing }
     XCTAssertEqual(notices.message, "当前账号没有查看详情的权限")
     XCTAssertGreaterThan(reloads, afterWithdrawal)
@@ -932,7 +760,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let model = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     model.isPreparingStartupSession = false
     let route = try XCTUnwrap(PendingTopShelfRoute(
-      payload: payload(service: service, accountKey: service.session.account?.shelfKey)))
+      payload: payload()))
     XCTAssertEqual(model.acceptTopShelfRoute(route), .open)
     let retired = model.recommendNavigation
     XCTAssertEqual(retired.topEntryID, route.id)
@@ -947,14 +775,14 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertTrue(model.recommendNavigation.path.isEmpty)
     XCTAssertNil(model.topShelfRoute)
     XCTAssertFalse(model.isOpeningTopShelf)
-    XCTAssertEqual(model.staleTopShelfSignal?.opening, .stale(.detailAccessDenied))
-    XCTAssertEqual(model.topShelfDecision(for: route).rejection, .detailAccessDenied)
+    XCTAssertEqual(model.topShelfRejection?.rejection, .detailAccessDenied)
+    XCTAssertEqual(model.disposition(for: route), .discard)
   }
 
   func testPermissionRefreshRevokesOpeningAndRetiresItsOldStack() throws {
     let service = makeService()
     let model = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
-    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service, origin: .explore)))
+    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload(origin: .explore)))
     XCTAssertEqual(model.acceptTopShelfRoute(route), .preview)
     model.isPreparingStartupSession = false
     let retired = model.exploreNavigation
@@ -966,7 +794,6 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
         user_id: 901, user_name: "launch-user", avatar: nil))
     XCTAssertFalse(retired === model.exploreNavigation)
     XCTAssertEqual(retired.path.count, 0)
-    XCTAssertNotEqual(service.session.imageNamespace, route.payload.sessionID)
     XCTAssertNil(model.exploreNavigation.topEntryID)
     XCTAssertNil(model.topShelfRoute)
     XCTAssertFalse(model.isOpeningTopShelf)
@@ -979,7 +806,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
   func testCancellingOpeningReleasesTargetAndRejectsLateCompletion() throws {
     let service = makeService()
     let model = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
-    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service, origin: .explore)))
+    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload(origin: .explore)))
     model.prepareTopShelfRoute(route)
     XCTAssertTrue(model.isOpeningTopShelf)
     XCTAssertEqual(model.selectedTab, .home)
@@ -1001,7 +828,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let service = makeService()
     let model = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     let router = TopShelfNavigationRouter(store: nil)
-    let opened = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service)))
+    let opened = try XCTUnwrap(PendingTopShelfRoute(payload: payload()))
     XCTAssertEqual(model.acceptTopShelfRoute(opened), .preview)
     model.finishTopShelfOpening(id: opened.id)
     XCTAssertEqual(model.recommendNavigation.topEntryID, opened.id)
@@ -1010,7 +837,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     CostlyModalPresentation.register(token)
     defer { CostlyModalPresentation.unregister(token) }
     let opening = model.handleTopShelfURL(
-      try TopShelfDeepLink.url(for: payload(service: service, tmdbID: 43)), router: router)
+      try TopShelfDeepLink.url(for: payload(tmdbID: 43)), router: router)
 
     XCTAssertEqual(opening, .interrupted, "贵弹窗开着时放弃新入口")
     XCTAssertNil(router.pendingRoute)
@@ -1030,7 +857,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertTrue(model.isPreparingStartupSession)
     XCTAssertFalse(model.visibleTabs.contains(.recommend))
     model.scenePhaseDidChange(.active)
-    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service)))
+    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload()))
     model.prepareTopShelfRoute(route)
     XCTAssertTrue(model.isOpeningTopShelf)
     XCTAssertEqual(model.acceptTopShelfRoute(route), .wait)
@@ -1050,7 +877,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
   func testTabWriteBackDuringOpeningIsCorrectedImmediately() throws {
     let service = makeService()
     let model = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
-    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service)))
+    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload()))
     XCTAssertEqual(model.acceptTopShelfRoute(route), .preview)
     XCTAssertTrue(model.isOpeningTopShelf)
 
@@ -1077,7 +904,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let model = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     XCTAssertTrue(model.isPreparingStartupSession)
     // 启动准备期间目标 Tab 还不可见：入口等待，不入栈。
-    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service)))
+    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload()))
     model.prepareTopShelfRoute(route)
     XCTAssertEqual(model.acceptTopShelfRoute(route), .wait)
     XCTAssertTrue(model.needsTopShelfResume)
@@ -1095,7 +922,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let service = makeService()
     let model = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     model.scenePhaseDidChange(.background)
-    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service)))
+    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload()))
     XCTAssertEqual(model.acceptTopShelfRoute(route), .preview)
     try await Task.sleep(for: ContentViewModel.topShelfOpeningTimeout + .milliseconds(200))
     XCTAssertTrue(model.isOpeningTopShelf, "后台停留超过超时也不能结束交接")
@@ -1112,7 +939,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let service = makeService()
     let model = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     model.scenePhaseDidChange(.active)
-    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service)))
+    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload()))
     XCTAssertEqual(model.acceptTopShelfRoute(route), .preview)
     XCTAssertEqual(model.selectedTab, .recommend)
     XCTAssertTrue(model.isOpeningTopShelf)
@@ -1142,7 +969,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
       previousKeyWindow?.makeKey()
     }
     try await Task.sleep(for: .milliseconds(300))
-    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service)))
+    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload()))
     var transaction = Transaction()
     transaction.disablesAnimations = true
     withTransaction(transaction) { _ = model.acceptTopShelfRoute(route) }
@@ -1187,7 +1014,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     try await Task.sleep(for: .milliseconds(300))
     XCTAssertNotNil(host.presentedViewController)
     // 走真实深链入口：安全弹窗（版本提示）被取消，但交接须等关闭转场结束，不得提前入栈。
-    model.handleTopShelfURL(try TopShelfDeepLink.url(for: payload(service: service, origin: .explore)), router: router)
+    model.handleTopShelfURL(try TopShelfDeepLink.url(for: payload(origin: .explore)), router: router)
     // 入口交给 ViewModel 后就消费了路由事件，待办只剩 `topShelfRoute` 一份。
     let id = try XCTUnwrap(model.topShelfRoute?.id)
     XCTAssertNil(router.pendingRoute)
@@ -1210,6 +1037,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertEqual(model.selectedTab, .explore)
     XCTAssertEqual(model.exploreNavigation.path.count, 1)
     XCTAssertFalse(model.isOpeningTopShelf)
+    model.isPreparingStartupSession = false
     service.fixtureManager.logout()
     XCTAssertNil(model.topShelfRoute)
   }
@@ -1244,7 +1072,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     host.present(UIViewController(), animated: false)
     try await Task.sleep(for: .milliseconds(100))
     model.handleTopShelfURL(
-      try TopShelfDeepLink.url(for: payload(service: service)), router: router)
+      try TopShelfDeepLink.url(for: payload()), router: router)
     try await Task.sleep(for: .milliseconds(200))
     XCTAssertNotNil(model.topShelfRoute)
     XCTAssertTrue(model.needsTopShelfResume, "入口应当停在等弹窗关闭")
@@ -1292,7 +1120,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     CostlyModalPresentation.register(costlyToken)
     try await Task.sleep(for: .milliseconds(100))
     XCTAssertNotNil(host.presentedViewController)
-    model.handleTopShelfURL(try TopShelfDeepLink.url(for: payload(service: service)), router: router)
+    model.handleTopShelfURL(try TopShelfDeepLink.url(for: payload()), router: router)
     try await Task.sleep(for: .milliseconds(300))
     XCTAssertNotNil(host.presentedViewController, "贵弹窗不得被深链强制关闭")
     XCTAssertNil(router.pendingRoute, "贵弹窗开着时取消跳转，不留 pending 监听")
@@ -1337,7 +1165,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     try await Task.sleep(for: .milliseconds(400))
     XCTAssertTrue(CostlyModalPresentation.isPresenting, "真实订阅面板应注册贵弹窗标记")
     XCTAssertNotNil(host.presentedViewController)
-    model.handleTopShelfURL(try TopShelfDeepLink.url(for: payload(service: service)), router: router)
+    model.handleTopShelfURL(try TopShelfDeepLink.url(for: payload()), router: router)
     try await Task.sleep(for: .milliseconds(400))
     XCTAssertNotNil(host.presentedViewController, "订阅面板不得被 Top Shelf 强制关闭")
     XCTAssertNil(router.pendingRoute, "贵弹窗开着时取消跳转，不留 pending 监听")
@@ -1373,7 +1201,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     host.dismiss(animated: false)
     try await Task.sleep(for: .milliseconds(400))
     XCTAssertFalse(CostlyModalPresentation.isPresenting, "面板关闭后登记须释放，不得残留卡死 Top Shelf")
-    model.handleTopShelfURL(try TopShelfDeepLink.url(for: payload(service: service)), router: router)
+    model.handleTopShelfURL(try TopShelfDeepLink.url(for: payload()), router: router)
     try await Task.sleep(for: .milliseconds(200))
     XCTAssertNil(router.pendingRoute, "登记释放后 Top Shelf 须正常交接")
     XCTAssertEqual(model.recommendNavigation.path.count, 1)
@@ -1390,47 +1218,15 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertFalse(CostlyModalPresentation.isPresenting, "令牌释放后登记须自动失效，不得卡死 Top Shelf")
   }
 
-  func testForeignOwnerDoesNotCreateAColdPreview() throws {
-    let service = makeService()
-    let viewModel = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
-    let other = makeService()
-    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload(
-      service: other, accountKey: AccountIdentity(
-        profileKey: try XCTUnwrap(other.session.profileKey), owner: .verified(String(repeating: "b", count: 32))).shelfKey)))
-    XCTAssertNotEqual(service.session.imageNamespace, other.session.imageNamespace)
-    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .discard)
-    XCTAssertNil(viewModel.topShelfRoute)
-    XCTAssertFalse(viewModel.canPresentContent)
-  }
-
-  /// 实机问题回归：主屏那排卡片是旧会话写的（会话号已经轮换），但账号没变。
-  /// 以前按会话号判断会整排点不动，现在按账号判断，仍然要打开详情。
-  func testSameAccountCardStillOpensAfterSessionRotation() throws {
-    let service = makeService()
-    let viewModel = ContentViewModel(
-      manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
-    let route = try XCTUnwrap(
-      PendingTopShelfRoute(
-        payload: payload(
-          service: service,
-          sessionID: "session-written-before-the-refresh",
-          accountKey: service.session.account?.shelfKey)))
-
-    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
-    XCTAssertEqual(viewModel.topShelfRoute?.id, route.id)
-    XCTAssertEqual(viewModel.recommendNavigation.path.count, 1)
-  }
-
   /// 同一账号的有效权限变化会重建导航栈。目标 Tab 仍可访问时要在新栈里续接用户的点击，
   /// 否则路由还在等待旧页面呈现，用户既看不到目标页，也退不出等待状态。
-  func testPermissionRefreshRehandsOffAccountScopedCardIntoNewStack() async throws {
+  func testPermissionRefreshRehandsOffCardIntoNewStack() async throws {
     let service = makeService()
     let viewModel = ContentViewModel(
       manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
-        payload: payload(
-          service: service, accountKey: service.session.account?.shelfKey)))
+        payload: payload()))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
     let retired = viewModel.recommendNavigation
     XCTAssertEqual(retired.path.count, 1)
@@ -1452,7 +1248,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertEqual(rehanded.payload, route.payload, "续接的是同一次点击")
     XCTAssertEqual(viewModel.recommendNavigation.topEntryID, rehanded.id)
     XCTAssertTrue(viewModel.isOpeningTopShelf)
-    XCTAssertNil(viewModel.staleTopShelfSignal, "账号没变，不应该提示卡片过期")
+    XCTAssertNil(viewModel.topShelfRejection, "能继续打开就不该提示失败")
   }
 
   /// 续接主屏入口要用新 `SessionScope` 的预载器。若沿用旧预载器，任务会随旧作用域取消，
@@ -1463,8 +1259,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
       manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
-        payload: payload(
-          service: service, accountKey: service.session.account?.shelfKey)))
+        payload: payload()))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
 
     service.replaceSessionForTesting(
@@ -1485,6 +1280,29 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
       "续接后的预载任务必须挂在当前会话的预载器上，不能留在随旧作用域被取消的那一份")
   }
 
+  /// 启动核对期间已经显示出来的详情，核对后权限变了、主界面要重建，也接着打开。
+  func testDetailShownDuringStartupCheckReopensAfterPermissionRefresh() async throws {
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload()))
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+    viewModel.finishTopShelfOpening(id: route.id)
+
+    service.replaceSessionForTesting(
+      baseURL: service.baseURL, token: "launch-token",
+      currentUser: Token(
+        access_token: "launch-token", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: ["discovery": true, "search": true, "subscribe": true, "manage": true],
+        user_id: 901, user_name: "launch-user", avatar: nil))
+    await waitUntil { viewModel.recommendNavigation.path.count == 1 }
+
+    XCTAssertEqual(viewModel.topShelfRoute?.payload, route.payload)
+    XCTAssertEqual(viewModel.recommendNavigation.topEntryID, viewModel.topShelfRoute?.id)
+    XCTAssertEqual(viewModel.selectedTab, .recommend)
+    viewModel.cancelTopShelfOpening()
+  }
+
   /// 已呈现过的交接不能被权限刷新重放。
   func testCompletedHandoffIsNotReplayedOnPermissionRefresh() async throws {
     let service = makeService()
@@ -1492,9 +1310,9 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
       manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
-        payload: payload(
-          service: service, accountKey: service.session.account?.shelfKey)))
-    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+        payload: payload()))
+    viewModel.isPreparingStartupSession = false
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .open)
     viewModel.finishTopShelfOpening(id: route.id)
     XCTAssertFalse(viewModel.isOpeningTopShelf)
     viewModel.selectedTab = .home
@@ -1522,8 +1340,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let viewModel = ContentViewModel(
       manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     let router = TopShelfNavigationRouter(store: nil)
-    let cardPayload = payload(
-      service: service, accountKey: service.session.account?.shelfKey)
+    let cardPayload = payload()
 
     XCTAssertEqual(
       viewModel.handleTopShelfURL(try TopShelfDeepLink.url(for: cardPayload), router: router),
@@ -1552,8 +1369,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
       manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
-        payload: payload(
-          service: service, accountKey: service.session.account?.shelfKey)))
+        payload: payload()))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
 
     let coordinator = viewModel.recommendNavigation
@@ -1578,8 +1394,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
       manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
-        payload: payload(
-          service: service, accountKey: service.session.account?.shelfKey)))
+        payload: payload()))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
 
     service.replaceSessionForTesting(
@@ -1613,16 +1428,16 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
       "异步续接不能重建已经入栈的详情生命周期")
   }
 
-  /// 已完成交接的旧入口在换账号时不该报过期：它已经不代表任何在途交接。
-  func testCompletedHandoffDoesNotReportStaleWhenTheAccountChanges() throws {
+  /// 已完成的入口不代表任何在途交接，换账号时不能重新打开。
+  func testCompletedHandoffIsNotReopenedWhenTheAccountChanges() throws {
     let service = makeService()
     let viewModel = ContentViewModel(
       manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
-        payload: payload(
-          service: service, accountKey: service.session.account?.shelfKey)))
-    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+        payload: payload()))
+    viewModel.isPreparingStartupSession = false
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .open)
     viewModel.finishTopShelfOpening(id: route.id)
 
     service.replaceSessionForTesting(
@@ -1632,7 +1447,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
         permissions: ["discovery": true], user_id: 902, user_name: "other-user", avatar: nil))
 
     XCTAssertNil(viewModel.topShelfRoute)
-    XCTAssertNil(viewModel.staleTopShelfSignal, "已完成交接的旧入口不该在换账号时报过期")
+    XCTAssertNil(viewModel.topShelfRejection, "已完成的入口不该在换账号时提示失败")
   }
 
   /// 入口已被子页面覆盖、但看门狗还没到时换栈：交接在语义上已经结束，
@@ -1643,8 +1458,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
       manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
-        payload: payload(
-          service: service, accountKey: service.session.account?.shelfKey)))
+        payload: payload()))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
     XCTAssertTrue(viewModel.isOpeningTopShelf)
 
@@ -1666,19 +1480,18 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertFalse(viewModel.isOpeningTopShelf)
     XCTAssertEqual(viewModel.recommendNavigation.path.count, 0, "不能在新栈重放已离开的入口")
     XCTAssertFalse(viewModel.needsTopShelfResume)
-    XCTAssertNil(viewModel.staleTopShelfSignal, "用户自己走开的入口不该报过期")
+    XCTAssertNil(viewModel.topShelfRejection, "用户自己走开的入口不该提示失败")
     XCTAssertEqual(viewModel.selectedTab, .home, "旧栈整棵换掉，和已完成的交接一样回到首页")
   }
 
-  /// 入口已被子页面覆盖时换账号：同样不能报过期、触发货架重建。
-  func testForeignAccountChangeDoesNotReportStaleForCoveredHandoff() throws {
+  /// 入口已被子页面覆盖时换账号：同样不能重新打开。
+  func testAccountChangeDoesNotReopenCoveredHandoff() throws {
     let service = makeService()
     let viewModel = ContentViewModel(
       manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
-        payload: payload(
-          service: service, accountKey: service.session.account?.shelfKey)))
+        payload: payload()))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
     viewModel.recommendNavigation.push(MediaInfo(tmdb_id: 99, title: "子页面", type: "电影"))
 
@@ -1691,8 +1504,8 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertNil(viewModel.topShelfRoute)
     XCTAssertFalse(viewModel.isOpeningTopShelf)
     XCTAssertNil(
-      viewModel.staleTopShelfSignal,
-      "用户已经离开的入口在换账号时不该报过期，否则会白白重建货架")
+      viewModel.topShelfRejection,
+      "用户已经离开的入口在换账号时不该提示失败")
     XCTAssertEqual(viewModel.selectedTab, .home, "换账号不能停在旧账号入口所属的 Tab")
   }
 
@@ -1781,8 +1594,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
       manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
-        payload: payload(
-          service: service, accountKey: service.session.account?.shelfKey)))
+        payload: payload()))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
     XCTAssertEqual(viewModel.selectedTab, .recommend)
 
@@ -1819,8 +1631,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
       manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
-        payload: payload(
-          service: service, accountKey: service.session.account?.shelfKey)))
+        payload: payload()))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
 
     // 换到看不到目标 Tab 的会话：入口挂起等启动校验，而不是继续播放在旧栈里。
@@ -1850,8 +1661,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
       manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
-        payload: payload(
-          service: service, accountKey: service.session.account?.shelfKey)))
+        payload: payload()))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
     XCTAssertEqual(viewModel.recommendNavigation.topEntryID, route.id)
 
@@ -1870,8 +1680,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
       manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
-        payload: payload(
-          service: service, accountKey: service.session.account?.shelfKey)))
+        payload: payload()))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
 
     service.replaceSessionForTesting(
@@ -1887,55 +1696,9 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertTrue(viewModel.isOpeningTopShelf)
   }
 
-  /// 弹窗延迟的入口可能在换会话之后才入栈：旧会话的本地详情不能带进新会话。
-  func testDelayedRouteDropsCacheFromAnotherSession() throws {
-    let service = makeService()
-    let viewModel = ContentViewModel(
-      manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
-    let payload = payload(
-      service: service, sessionID: "session-written-before-the-switch",
-      accountKey: service.session.account?.shelfKey)
-    let route = try XCTUnwrap(
-      PendingTopShelfRoute(
-        payload: payload,
-        localPosterURL: URL(fileURLWithPath: "/tmp/stale-poster.jpg"),
-        cachedContent: TopShelfCachedContent(
-          detail: MediaInfo(tmdb_id: 42, title: "旧会话的详情", type: "电影"),
-          backgroundURL: URL(fileURLWithPath: "/tmp/stale-background.jpg"),
-          backgroundIsPoster: false
-        )))
-
-    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
-
-    XCTAssertNil(viewModel.topShelfRoute?.cachedContent, "旧会话的详情缓存不能带进新会话")
-    XCTAssertNil(viewModel.topShelfRoute?.localPosterURL, "旧会话的海报缓存不能带进新会话")
-  }
-
-  /// 跨账号卡片必须丢弃，但不能安静地丢掉：调用方要拿到 stale 才能重建货架。
-  func testForeignAccountCardReportsStaleInsteadOfSilentlyDropping() throws {
-    let service = makeService()
-    let viewModel = ContentViewModel(
-      manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
-    let router = TopShelfNavigationRouter(store: nil)
-    let card = payload(
-      service: service,
-      accountKey: TopShelfAccountKey.make(from: "https://another-server.local|user:9"))
-    let route = try XCTUnwrap(PendingTopShelfRoute(payload: card))
-
-    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .discard)
-    XCTAssertNil(viewModel.topShelfRoute)
-    XCTAssertTrue(viewModel.recommendNavigation.path.isEmpty)
-    XCTAssertEqual(viewModel.staleTopShelfSignal?.opening, .stale(.foreignAccount))
-
-    XCTAssertEqual(
-      viewModel.handleTopShelfURL(try TopShelfDeepLink.url(for: card), router: router),
-      .stale(.foreignAccount)
-    )
-  }
-
   func testRootNavigationPopRetiresDeferredTaskAndKeepsOrdinaryPushStyle() throws {
     let service = makeService()
-    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service)))
+    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload()))
     let coordinator = ImageNavigationCoordinator(
       apiService: service,
       initialEntry: route.navigationEntry,
@@ -1958,8 +1721,8 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
 
   func testReplacingWholeNavigationTreeReleasesOldOwnersWithoutCancellingNewOwner() throws {
     let service = makeService()
-    let oldRoute = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service)))
-    let newRoute = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service)))
+    let oldRoute = try XCTUnwrap(PendingTopShelfRoute(payload: payload()))
+    let newRoute = try XCTUnwrap(PendingTopShelfRoute(payload: payload()))
     var oldStack: ImageNavigationCoordinator? = ImageNavigationCoordinator(
       apiService: service, initialEntry: oldRoute.navigationEntry, startsInitialMediaLoad: false
     )
@@ -1987,14 +1750,14 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
   func testAcceptedExternalEventImmediatelyRejectsLateActionsFromRetainedOldStack() throws {
     let service = makeService()
     let viewModel = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
-    let oldRoute = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service)))
+    let oldRoute = try XCTUnwrap(PendingTopShelfRoute(payload: payload()))
     let oldStack = ImageNavigationCoordinator(
       apiService: service, initialEntry: oldRoute.navigationEntry, startsInitialMediaLoad: false
     )
     oldStack.setStackForeground(true)
     let source = oldStack.sourceToken()
     let lifecycle = oldStack.lifecycle(for: oldRoute.navigationEntry)
-    let nextRoute = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service)))
+    let nextRoute = try XCTUnwrap(PendingTopShelfRoute(payload: payload()))
 
     XCTAssertEqual(viewModel.acceptTopShelfRoute(nextRoute), .preview)
     XCTAssertEqual(oldStack.path.count, 1, "广播不清除其他 Tab 的导航路径")
@@ -2019,6 +1782,225 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertNotNil(service.mediaPreloader.peekTask(for: nextRoute.media))
   }
 
+  /// 卡片只看现在是谁在用，跟当初是谁的推荐无关。
+  func testCardOpensAccordingToCurrentViewersAccess() throws {
+    let rows: [(permissions: [String: Bool], features: [String: Bool], tab: ContentViewModel.Tab?)] = [
+      (["discovery": true], [:], .recommend),
+      (["discovery": true], ["discovery.recommend": false], .explore),
+      (["discovery": true], ["discovery.explore": false], nil),
+      (["discovery": false, "search": true], [:], nil),
+    ]
+    for row in rows {
+      let service = makeService(permissions: row.permissions, features: row.features)
+      let model = ContentViewModel(
+        manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+      model.isPreparingStartupSession = false
+      let url = try TopShelfTestArtwork.olderVersionLink(
+        for: payload(), sessionID: "someone-else", accountKey: "8899001122334455")
+      let opening = model.handleTopShelfURL(url, router: TopShelfNavigationRouter(store: nil))
+      guard let tab = row.tab else {
+        XCTAssertEqual(opening, .rejected(.detailAccessDenied), "\(row)")
+        XCTAssertEqual(model.topShelfRejection?.rejection, .detailAccessDenied)
+        XCTAssertNil(model.topShelfRoute)
+        continue
+      }
+      XCTAssertEqual(opening, .accepted, "\(row)")
+      XCTAssertEqual(model.selectedTab, tab, "\(row)")
+      XCTAssertEqual(model.navigation(for: tab).topEntryID, model.topShelfRoute?.id)
+      model.cancelTopShelfOpening()
+    }
+  }
+
+  /// 已登录但账号资料没读到：是没连上服务器，不能说成没有权限，也不能因此撤下货架。
+  func testCardReportsMissingAccountInsteadOfDeniedAccess() throws {
+    let service = APIService.isolatedTestingInstance()
+    service.replaceSessionForTesting(
+      baseURL: "https://top-shelf-launch.local", token: "launch-token", currentUser: nil)
+    let model = ContentViewModel(
+      manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    model.isPreparingStartupSession = false
+    XCTAssertEqual(
+      model.handleTopShelfURL(
+        try TopShelfDeepLink.url(for: payload()), router: TopShelfNavigationRouter(store: nil)),
+      .rejected(.accountUnavailable))
+    XCTAssertEqual(model.topShelfRejection?.rejection, .accountUnavailable)
+    XCTAssertNil(model.topShelfRoute)
+  }
+
+  /// 还在确认 TMDB 条目时，来源详情先返回也不套用：不为马上要换掉的页面发请求，内容也不会连换两次。
+  func testSourceDetailIsNotAppliedWhileTMDBTargetIsPending() async throws {
+    let service = makeService(permissions: ["discovery": true, "search": true, "subscribe": true, "manage": false])
+    let stack = ImageNavigationCoordinator(apiService: service)
+    defer { stack.retire() }
+    let source = MediaInfo(
+      douban_id: "123", source: "douban", media_id: "123", title: "测试电影", type: "电影")
+    let entry = ImageNavigationEntry(route: .media(source), presentationStyle: .direct)
+    var pending: CheckedContinuation<Void, Never>?
+    stack.openExternal(entry, startsMediaLoad: true) {
+      await withCheckedContinuation { pending = $0 }
+      return nil
+    }
+    let host = UIHostingController(rootView: TabView {
+      RecommendView(isSelected: true, navigationCoordinator: stack)
+    }
+    .environmentObject(service)
+    .environmentObject(MediaActionHandler(apiService: service))
+    .environment(\.scenePhase, .active))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previousKeyWindow = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      pending?.resume()
+      window.isHidden = true
+      window.rootViewController = nil
+      previousKeyWindow?.makeKey()
+    }
+    await waitUntil(timeout: 5) { pending != nil && stack.preloadTask(for: entry)?.fullDetail != nil }
+    XCTAssertNotNil(stack.preloadTask(for: entry)?.fullDetail)
+    XCTAssertTrue(stack.isResolvingDetailTarget(entryID: entry.id))
+    try await Task.sleep(for: .milliseconds(500))
+    XCTAssertEqual(TopShelfLaunchURLProtocol.paths(containing: "subscribe/media"), [])
+
+    // 确认不出 TMDB 条目，留在来源页：这时才套用来源详情。
+    pending?.resume()
+    pending = nil
+    await waitUntil(timeout: 3) { !TopShelfLaunchURLProtocol.paths(containing: "subscribe/media").isEmpty }
+    XCTAssertFalse(TopShelfLaunchURLProtocol.paths(containing: "subscribe/media").isEmpty)
+  }
+
+  func testCardFollowsDefaultTMDBDetailSettingLikeCardsInTheApp() async throws {
+    let key = "defaultOpenTMDBDetail"
+    let previous = UserDefaults.standard.object(forKey: key)
+    defer { UserDefaults.standard.set(previous, forKey: key) }
+    let card = payload(tmdbID: 42, doubanID: "123")
+    for enabled in [true, false] {
+      UserDefaults.standard.set(enabled, forKey: key)
+      let service = makeService(backendVersion: "v3.3.5")
+      let model = ContentViewModel(
+        manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+      model.isPreparingStartupSession = false
+      XCTAssertEqual(
+        model.handleTopShelfURL(
+          try TopShelfDeepLink.url(for: card), router: TopShelfNavigationRouter(store: nil)), .accepted)
+      let route = try XCTUnwrap(model.topShelfRoute)
+      let opened = try XCTUnwrap(model.recommendNavigation.detailTarget(for: route.navigationEntry))
+      XCTAssertEqual(opened.identity?.source, enabled ? "themoviedb" : "douban")
+      model.cancelTopShelfOpening()
+    }
+  }
+
+  /// 确认 TMDB 条目要等页面真正到前台才做；中途页面被切走，回来重新确认，不留在原来源。
+  func testTMDBConfirmationWaitsForForegroundAndRestartsAfterInterruption() async throws {
+    let service = APIService.detailTestingInstance()
+    let stack = ImageNavigationCoordinator(apiService: service)
+    defer { stack.retire() }
+    let source = MediaInfo(
+      douban_id: "123", source: "douban", media_id: "123", title: "测试电影", type: "电影")
+    let target = MediaInfo(tmdb_id: 42, source: "themoviedb", title: "测试电影", type: "电影")
+    let entry = ImageNavigationEntry(route: .media(source), presentationStyle: .direct)
+    var attempts = 0
+    var pending: CheckedContinuation<Void, Never>?
+    stack.openExternal(entry, startsMediaLoad: true) {
+      attempts += 1
+      if attempts == 1 { await withCheckedContinuation { pending = $0 } }
+      return Task.isCancelled ? nil : target
+    }
+    await settleMainQueue()
+    XCTAssertEqual(attempts, 0, "还在后台时不确认")
+    XCTAssertTrue(stack.isResolvingDetailTarget(entryID: entry.id))
+
+    stack.setStackPresentation(isSelected: true, scenePhase: .active)
+    await waitUntil { pending != nil }
+    XCTAssertEqual(attempts, 1)
+    stack.setStackPresentation(isSelected: false, scenePhase: .active)
+    pending?.resume()
+    await settleMainQueue()
+    XCTAssertEqual(stack.detailTarget(for: entry)?.douban_id, "123")
+    XCTAssertTrue(stack.isResolvingDetailTarget(entryID: entry.id), "被切走不算确认失败")
+
+    stack.setStackPresentation(isSelected: true, scenePhase: .active)
+    await waitUntil { stack.detailTarget(for: entry)?.tmdb_id == 42 }
+    XCTAssertEqual(attempts, 2)
+    XCTAssertEqual(stack.detailTarget(for: entry)?.tmdb_id, 42)
+  }
+
+  func testPlaybackFailureAlertGivesWayToTopShelfCard() async throws {
+    TopShelfLaunchURLProtocol.automaticallyRespondToCurrentUser()
+    let service = makeService(permissions: ["discovery": true, "search": true, "subscribe": true, "manage": true])
+    let manager = service.fixtureManager
+    let model = ContentViewModel(manager: manager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let router = TopShelfNavigationRouter(store: nil)
+    let host = UIHostingController(rootView: ContentView(viewModel: model)
+      .environment(\.scenePhase, .active)
+      .environmentObject(router)
+      .environmentObject(TopShelfManager(manager: manager, store: nil))
+      .environmentObject(NotificationManager(manager: manager)))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+      manager.logout()
+    }
+    await waitUntil(timeout: 3) { !model.isPreparingStartupSession && host.view.window != nil }
+    XCTAssertFalse(model.isPreparingStartupSession)
+    XCTAssertNil(PresentationReadyAction.firstPresentedModal())
+    let coordinator = manager.current.sessionScope.playbackCoordinator
+    coordinator.failure = .init(message: "播放失败", libraryAppURL: URL(string: "https://library.local/"))
+    await waitUntil(timeout: 3) { coordinator.failure == nil && PresentationReadyAction.isModalPresenting }
+    XCTAssertNil(coordinator.failure, "界面已经接收失败提示")
+    XCTAssertTrue(PresentationReadyAction.isModalPresenting)
+    XCTAssertEqual(
+      model.handleTopShelfURL(try TopShelfDeepLink.url(for: payload(origin: .explore)), router: router), .accepted)
+    await waitUntil(timeout: 4) { model.exploreNavigation.path.count == 1 && !model.isOpeningTopShelf }
+    XCTAssertFalse(PresentationReadyAction.isModalPresenting)
+    XCTAssertEqual(model.exploreNavigation.path.count, 1)
+    XCTAssertEqual(model.exploreNavigation.topEntryID, model.topShelfRoute?.id)
+    XCTAssertNil(model.topShelfRejection)
+  }
+
+  func testUnclosableAlertGivesUpAfterFiveSecondsAndNextCardStillOpens() async throws {
+    let service = makeService()
+    let model = ContentViewModel(
+      manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    model.isPreparingStartupSession = false
+    model.scenePhaseDidChange(.active)
+    let host = UIViewController()
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    host.present(UIViewController(), animated: false)
+    await waitUntil { host.presentedViewController != nil }
+    let router = TopShelfNavigationRouter(store: nil)
+    XCTAssertEqual(model.handleTopShelfURL(try TopShelfDeepLink.url(for: payload()), router: router), .accepted)
+    XCTAssertNil(model.recommendNavigation.topEntryID)
+    try await Task.sleep(for: ContentViewModel.topShelfOpeningTimeout + .milliseconds(300))
+    XCTAssertTrue(model.isOpeningTopShelf, "弹窗关得慢也继续等")
+    await waitUntil(timeout: 4) { !model.isOpeningTopShelf }
+    XCTAssertEqual(model.topShelfRejection?.rejection, .timedOut)
+    XCTAssertNil(model.topShelfRoute)
+
+    host.dismiss(animated: false)
+    await waitUntil { host.presentedViewController == nil }
+    XCTAssertEqual(
+      model.handleTopShelfURL(try TopShelfDeepLink.url(for: payload(tmdbID: 43)), router: router), .accepted)
+    XCTAssertEqual(model.recommendNavigation.topEntryID, model.topShelfRoute?.id)
+    model.cancelTopShelfOpening()
+  }
+
   /// 让排到主线程的续接收尾任务（`Task { @MainActor }`）有机会执行。
   private func settleMainQueue() async {
     for _ in 0..<20 { await Task.yield() }
@@ -2033,29 +2015,31 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     }
   }
 
-  private func makeService() -> APIService {
+  private func makeService(
+    permissions: [String: Bool] = ["discovery": true, "search": false, "subscribe": false, "manage": false],
+    features: [String: Bool] = [:], backendVersion: String? = nil
+  ) -> APIService {
     let service = APIService.isolatedTestingInstance()
     let user = Token(
       access_token: "launch-token", token_type: "bearer", super_user: FlexibleBool(false),
-      permissions: ["discovery": true, "search": false, "subscribe": false, "manage": false],
-      user_id: 901, user_name: "launch-user", avatar: nil
+      permissions: permissions, features: features, user_id: 901, user_name: "launch-user", avatar: nil
     )
     service.replaceSessionForTesting(
       baseURL: "https://top-shelf-launch.local", token: user.access_token, currentUser: user
     )
+    if let backendVersion { service.settingsForTesting = GlobalSettings(BACKEND_VERSION: backendVersion) }
     return service
   }
 
   private func payload(
-    service: APIService, tmdbID: Int? = 42, doubanID: String? = nil, type: String = "电影",
-    origin: TopShelfEntryOrigin = .recommend, sessionID: String? = nil, accountKey: String? = nil
+    tmdbID: Int? = 42, doubanID: String? = nil, type: String = "电影", season: Int? = nil,
+    origin: TopShelfEntryOrigin = .recommend
   ) -> TopShelfRoutePayload {
     TopShelfRoutePayload(
-      sessionID: sessionID ?? service.session.imageNamespace, entryOrigin: origin,
-      accountKey: accountKey ?? (sessionID == nil ? service.session.account?.shelfKey : nil), source: doubanID == nil ? "themoviedb" : "douban",
+      entryOrigin: origin, source: doubanID == nil ? "themoviedb" : "douban",
       mediaID: nil, mediaIDPrefix: nil, tmdbID: tmdbID, doubanID: doubanID, bangumiID: nil,
       anilistID: nil, imdbID: nil, tvdbID: nil, title: "本地标题", type: type,
-      year: "2026", season: nil, posterPath: nil, collectionID: nil,
+      year: "2026", season: season, posterPath: nil, collectionID: nil,
       overview: "本地简介", voteAverage: 8.5
     )
   }
@@ -2082,6 +2066,11 @@ private final class TopShelfLaunchURLProtocol: URLProtocol, @unchecked Sendable 
   nonisolated(unsafe) private static var holdsDetails = false
   nonisolated(unsafe) private static var automaticCurrentUser = false
   nonisolated(unsafe) private static var imageCount = 0
+  nonisolated(unsafe) private static var requestedPaths: [String] = []
+
+  static func paths(containing text: String) -> [String] {
+    lock.withLock { requestedPaths.filter { $0.contains(text) } }
+  }
 
   static var imageRequestCount: Int {
     lock.lock()
@@ -2127,6 +2116,7 @@ private final class TopShelfLaunchURLProtocol: URLProtocol, @unchecked Sendable 
     holdsDetails = false
     automaticCurrentUser = false
     imageCount = 0
+    requestedPaths = []
   }
 
   static func observe(
@@ -2184,6 +2174,7 @@ private final class TopShelfLaunchURLProtocol: URLProtocol, @unchecked Sendable 
   override func startLoading() {
     let path = request.url!.path
     Self.lock.lock()
+    Self.requestedPaths.append(path)
     if path == "/api/v1/user/current", Self.automaticCurrentUser {
       Self.lock.unlock()
       respond("""

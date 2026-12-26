@@ -2,6 +2,8 @@ import Darwin
 import Foundation
 import UIKit
 
+@testable import MoviePilot_TV
+
 /// 有效编码图片，覆盖真实降采样过程；不使用无法解码的占位字节。
 enum TopShelfTestArtwork {
   static let data = Data(base64Encoded: "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")!
@@ -53,6 +55,25 @@ enum TopShelfTestArtwork {
     return held
   }
 
+  /// 旧版本发布的卡片链接：内容相同，多带会话号和账号。
+  static func olderVersionLink(
+    for payload: TopShelfRoutePayload, sessionID: String, accountKey: String
+  ) throws -> URL {
+    let encoded = try JSONEncoder().encode(payload)
+    guard var object = try JSONSerialization.jsonObject(with: encoded) as? [String: Any],
+      var components = URLComponents(
+        url: try TopShelfDeepLink.url(for: payload), resolvingAgainstBaseURL: false)
+    else { throw CocoaError(.coderInvalidValue) }
+    object["sessionID"] = sessionID
+    object["accountKey"] = accountKey
+    let value = try JSONSerialization.data(withJSONObject: object).base64EncodedString()
+      .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+      .replacingOccurrences(of: "=", with: "")
+    components.queryItems = [URLQueryItem(name: "payload", value: value)]
+    guard let url = components.url else { throw CocoaError(.coderInvalidValue) }
+    return url
+  }
+
   @MainActor
   static func landscapeData() -> Data {
     autoreleasepool {
@@ -65,4 +86,9 @@ enum TopShelfTestArtwork {
       }.jpegData(compressionQuality: 0.9)!
     }
   }
+}
+
+extension PendingTopShelfRoute {
+  /// 不跟随“默认打开 TMDB 详情”时的入口，用来直接建栈。
+  @MainActor var navigationEntry: ImageNavigationEntry { navigationEntry(for: media) }
 }

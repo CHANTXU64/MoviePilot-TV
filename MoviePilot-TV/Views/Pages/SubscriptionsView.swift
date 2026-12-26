@@ -384,7 +384,7 @@ struct SubscriptionsView: View {
   private func retryHistory() { historyRetryCount += 1 }
 
   private func sourceDetailTitle(for subscribe: Subscribe) -> String? {
-    guard apiService.accountData.bool(for: .defaultOpenTMDBDetail),
+    guard SystemViewModel.shouldDefaultOpenTMDBDetail,
       apiService.supportsTMDBRecognitionReporting
     else { return nil }
     return MediaDetailMenuPolicy.alternateDetailSourceTitle(

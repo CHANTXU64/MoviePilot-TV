@@ -216,26 +216,19 @@ final class TopShelfImageRequestTests: XCTestCase {
     }
   }
 
-  func testLandscapePreparesCardAndTwoKBackgroundFromEncodedData() async throws {
-    let data = TopShelfTestArtwork.landscapeData()
-    let images = try await TopShelfImageLoader.prepareImages(from: data)
+  func testLandscapeIsDownsampledToCardSize() async throws {
+    let card = try await TopShelfImageLoader.cardImage(from: TopShelfTestArtwork.landscapeData())
     XCTAssertEqual(TopShelfImageLoader.cardShape, .hdtv)
-    let background = try XCTUnwrap(UIImage(data: images.background.data)?.cgImage)
-    XCTAssertEqual(background.width, 2560)
-    XCTAssertEqual(background.height, 1440)
-    let thumbnail = try XCTUnwrap(UIImage(data: images.card.data)?.cgImage)
-    XCTAssertLessThanOrEqual(thumbnail.width, Int(ceil(TopShelfImageLoader.cardSize.width * 2)))
-    XCTAssertLessThan(thumbnail.width, background.width)
-    XCTAssertEqual(Double(thumbnail.width) / Double(thumbnail.height), 16.0 / 9.0, accuracy: 0.01)
+    let image = try XCTUnwrap(UIImage(data: card.data)?.cgImage)
+    XCTAssertLessThanOrEqual(image.width, Int(ceil(TopShelfImageLoader.cardSize.width * 2)))
+    XCTAssertEqual(Double(image.width) / Double(image.height), 16.0 / 9.0, accuracy: 0.01)
   }
 
-  func testPreparedImagesDoNotUpscaleSmallSources() async throws {
-    let images = try await TopShelfImageLoader.prepareImages(from: TopShelfTestArtwork.data)
-    for data in [images.card.data, images.background.data] {
-      let image = try XCTUnwrap(UIImage(data: data)?.cgImage)
-      XCTAssertEqual(image.width, 1)
-      XCTAssertEqual(image.height, 1)
-    }
+  func testCardImageDoesNotUpscaleSmallSources() async throws {
+    let card = try await TopShelfImageLoader.cardImage(from: TopShelfTestArtwork.data)
+    let image = try XCTUnwrap(UIImage(data: card.data)?.cgImage)
+    XCTAssertEqual(image.width, 1)
+    XCTAssertEqual(image.height, 1)
   }
 
   private func makeService() -> APIService {

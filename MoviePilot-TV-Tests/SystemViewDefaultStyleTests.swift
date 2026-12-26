@@ -977,7 +977,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(view.contains("if viewModel.hasAppliedFullDetail {"))
     XCTAssertTrue(view.contains(".disabled(isEntryLoading || locksContentPage)"))
     XCTAssertTrue(view.contains(".accessibilityHidden(isEntryLoading || locksContentPage)"))
-    XCTAssertTrue(view.contains("guard allowsRequests, presentationStyle == .direct, let detail else { return }"))
+    XCTAssertTrue(view.contains("guard pageRequestsAllowed, presentationStyle == .direct, let detail else { return }"))
     XCTAssertTrue(view.contains("viewModel.applyFullDetail(detail)"))
     // 可变槽位就地占位，行高对齐真实 caption；加载感用占位上的斜向高光扫过，不用加载图标。
     XCTAssertTrue(view.contains("placeholderLine(width:"))

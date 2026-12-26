@@ -80,15 +80,15 @@ final class AccountPreferenceMigrationTests: XCTestCase {
     try manager.acceptProbe(from: manager.current, credential: manager.session.credentialID, user: user(1))
     XCTAssertNil(manager.session.account)
     XCTAssertTrue(manager.current.accountData.hasPreferenceAccount)
-    XCTAssertEqual(batches.map(\.count), [13])
+    XCTAssertEqual(batches.map(\.count), [12])
     let profile = try XCTUnwrap(manager.session.profileKey)
     for (id, oldKey) in AccountPreferenceID.globalKeys {
       XCTAssertNil(defaults.object(forKey: oldKey))
       XCTAssertNotNil(defaults.object(forKey: id.storageKey(profileKey: profile)))
     }
     XCTAssertEqual(defaults.object(forKey: "preloadTMDBDetails") as? Bool, false)
+    XCTAssertEqual(defaults.object(forKey: "defaultOpenTMDBDetail") as? Bool, false, "所有账号共用的设置留在原处")
     let system = SystemViewModel(apiService: manager.current)
-    XCTAssertFalse(system.defaultOpenTMDBDetail)
     XCTAssertFalse(system.doubanCommentsInDetail)
     XCTAssertFalse(system.doubanRecommendationsInDetail)
     XCTAssertFalse(system.autoSearchNewSubscriptions)
@@ -118,7 +118,7 @@ final class AccountPreferenceMigrationTests: XCTestCase {
     XCTAssertTrue(root.focusEmphasisEnabled)
     XCTAssertNil(shelf.selection)
     login(manager, id: 1, owner: ownerB)
-    XCTAssertFalse(manager.current.accountData.bool(for: .defaultOpenTMDBDetail))
+    XCTAssertFalse(manager.current.accountData.bool(for: .autoSearchNewSubscriptions))
     XCTAssertNil(shelf.selection)
   }
 
@@ -213,7 +213,7 @@ final class AccountPreferenceMigrationTests: XCTestCase {
     defaults.blocked = nil
     login(manager, id: 2)
     let second = try XCTUnwrap(manager.session.profileKey)
-    XCTAssertEqual(AccountPreferenceID.allCases.count, 29)
+    XCTAssertEqual(AccountPreferenceID.allCases.count, 28)
     for id in AccountPreferenceID.allCases {
       defaults.set("A", forKey: id.storageKey(profileKey: first))
       defaults.set("B", forKey: id.storageKey(profileKey: second))

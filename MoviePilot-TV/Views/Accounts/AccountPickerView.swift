@@ -30,9 +30,6 @@ struct AccountPickerView: View {
       .onAppear {
         if book.signInTarget != nil { book.consumeSignInTarget() }
       }
-      .onChange(of: focus) { previous, next in
-        if previous != nil, next != nil { book.beganChoosingAccount() }
-      }
   }
 
   @ViewBuilder
@@ -44,6 +41,7 @@ struct AccountPickerView: View {
     case .add:
       AccountSignInView(
         book: book,
+        coversContent: false,
         mode: .add(defaultServerURL: (book.lastUsedAccount ?? book.accounts.first)?.serverURL ?? ""),
         onCancel: { route = .choose },
         // 登录成功后由账号簿切换，根视图随即换掉这一页；留在表单上，不先闪回列表。
@@ -52,6 +50,7 @@ struct AccountPickerView: View {
     case .relogin(let account):
       AccountSignInView(
         book: book,
+        coversContent: false,
         mode: .relogin(account),
         secondaryAction: book.accounts.count > 1
           ? .init(title: "选择其他账号") { route = .choose }
@@ -98,10 +97,7 @@ struct AccountPickerView: View {
           focus: $focus,
           value: .account(account.id),
           action: { select(account) },
-          onRemove: {
-            book.beganChoosingAccount()
-            confirmation = .remove(account)
-          }
+          onRemove: { confirmation = .remove(account) }
         ) {
           AccountAvatar(account: account, size: accountPickerArtworkSize)
             .accountSpinnerSpot(account.id)
@@ -114,10 +110,7 @@ struct AccountPickerView: View {
         highlightsSubtitle: false,
         focus: $focus,
         value: .add,
-        action: {
-          book.beganChoosingAccount()
-          route = .add
-        }
+        action: { route = .add }
       ) {
         Circle()
           .fill(Color.white.opacity(0.12))

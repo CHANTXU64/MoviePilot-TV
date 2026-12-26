@@ -232,13 +232,13 @@ extension APIService {
   }
 
   /// 生命周期与图片测试需要真实的详情访问权限，不能依赖测试宿主残留的账号。
-  static func detailTestingInstance() -> APIService {
+  static func detailTestingInstance(userID: Int = 42) -> APIService {
     let service = isolatedTestingInstance()
     service.replaceSessionForTesting(
       baseURL: "https://detail-tests.local", token: "test-token",
       currentUser: Token(
         access_token: "test-token", token_type: "bearer", super_user: FlexibleBool(false),
-        permissions: ["discovery": true], user_id: 42, user_name: "viewer", avatar: nil))
+        permissions: ["discovery": true], user_id: userID, user_name: "viewer", avatar: nil))
     return service
   }
 

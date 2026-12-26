@@ -22,6 +22,8 @@ struct AccountSignInView: View {
   }
 
   let book: any AccountBook
+  /// 盖在主界面上时，填到一半不让主屏卡片打断。选择账号页里登录完正要接着打开那张卡片，不能算打断。
+  var coversContent = true
   let mode: Mode
   /// 选择账号页重新登录时的「选择其他账号」「添加账号」；没有时显示「取消」。
   var secondaryAction: SecondaryAction?
@@ -92,8 +94,7 @@ struct AccountSignInView: View {
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .defaultFocus($focusedField, initialField)
     .onAppear {
-      CostlyModalPresentation.register(costlyToken)
-      book.beganChoosingAccount()
+      if coversContent { CostlyModalPresentation.register(costlyToken) }
       prefill()
     }
     .onDisappear {

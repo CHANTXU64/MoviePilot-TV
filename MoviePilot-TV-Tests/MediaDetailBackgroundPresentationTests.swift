@@ -216,7 +216,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
   }
 
   func testDefaultTMDBDetailReusesTheCardsDisplayedOriginalPoster() async throws {
-    let settingKey = AccountPreferenceID.defaultOpenTMDBDetail.storageKey(profileKey: "https://detail-tests.local|user:42")
+    let settingKey = SystemViewModel.defaultOpenTMDBDetailKey
     let originalSetting = UserDefaults.standard.object(forKey: settingKey)
     UserDefaults.standard.set(true, forKey: settingKey)
     defer {
@@ -507,7 +507,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
 
     lifecycle.updateDetailBackground(MediaDetailBackgroundRequest(
       configuration: service.imageConfigurationIdentity, backdropURL: nil, posterURLs: [],
-      allowsRequests: true, hasResolvedDetail: false, detailFailed: task.isDetailFailed, hasLocalBackground: false))
+      allowsRequests: true, hasResolvedDetail: false, detailFailed: task.isDetailFailed))
     XCTAssertTrue(lifecycle.detailPlaceholder === poster, "详情失败后本地入口海报就是最终画面")
   }
 
@@ -553,7 +553,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
     let lifecycle = coordinator.lifecycle(for: entry)
     lifecycle.updateDetailBackground(MediaDetailBackgroundRequest(
       configuration: initialConfiguration, backdropURL: nil, posterURLs: [],
-      allowsRequests: true, hasResolvedDetail: false, detailFailed: false, hasLocalBackground: false))
+      allowsRequests: true, hasResolvedDetail: false, detailFailed: false))
 
     await fulfillment(of: [firstRequest], timeout: 5)
 
@@ -563,14 +563,14 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
     XCTAssertNotEqual(updatedConfiguration, initialConfiguration)
     lifecycle.updateDetailBackground(MediaDetailBackgroundRequest(
       configuration: updatedConfiguration, backdropURL: nil, posterURLs: [],
-      allowsRequests: true, hasResolvedDetail: false, detailFailed: false, hasLocalBackground: false))
+      allowsRequests: true, hasResolvedDetail: false, detailFailed: false))
 
     // 随后目标详情失败且无自己的图片，页面应继续等待并显示仍在读取的 AniList 入口海报。
     let posterShown = expectation(description: "配置刷新后地址不变的入口海报继续完成并显示")
     let observer = lifecycle.$detailPlaceholder.compactMap { $0 }.first().sink { _ in posterShown.fulfill() }
     lifecycle.updateDetailBackground(MediaDetailBackgroundRequest(
       configuration: updatedConfiguration, backdropURL: nil, posterURLs: [],
-      allowsRequests: true, hasResolvedDetail: false, detailFailed: true, hasLocalBackground: false))
+      allowsRequests: true, hasResolvedDetail: false, detailFailed: true))
     gate.release()
     await fulfillment(of: [posterShown], timeout: 5)
     withExtendedLifetime(observer) {}
@@ -755,7 +755,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
     let observer = lifecycle.$detailPlaceholder.compactMap { $0 }.first().sink { _ in posterShown.fulfill() }
     lifecycle.updateDetailBackground(MediaDetailBackgroundRequest(
       configuration: service.imageConfigurationIdentity, backdropURL: nil, posterURLs: [],
-      allowsRequests: true, hasResolvedDetail: false, detailFailed: true, hasLocalBackground: false))
+      allowsRequests: true, hasResolvedDetail: false, detailFailed: true))
     gate.release()
     await fulfillment(of: [posterShown], timeout: 5)
     withExtendedLifetime(observer) {}
@@ -820,7 +820,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
 
     lifecycle.updateDetailBackground(MediaDetailBackgroundRequest(
       configuration: service.imageConfigurationIdentity, backdropURL: nil, posterURLs: [],
-      allowsRequests: true, hasResolvedDetail: false, detailFailed: false, hasLocalBackground: false))
+      allowsRequests: true, hasResolvedDetail: false, detailFailed: false))
     await fulfillment(of: [firstCancel, secondRequest], timeout: 5)
     XCTAssertEqual(gate.cancelCount, 1)
     XCTAssertEqual(gate.requestedURLs.last, newProxiedURL, "入口地址更新后无需等大图失败就应立即按新地址预读")
@@ -941,7 +941,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
   ) -> MediaDetailBackgroundRequest {
     MediaDetailBackgroundRequest(
       configuration: configuration, backdropURL: backdropURL, posterURLs: posterURLs,
-      allowsRequests: true, hasResolvedDetail: true, detailFailed: false, hasLocalBackground: false)
+      allowsRequests: true, hasResolvedDetail: true, detailFailed: false)
   }
 
   private func decodedCard(

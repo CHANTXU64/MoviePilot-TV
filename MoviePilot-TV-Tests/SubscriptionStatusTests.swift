@@ -193,6 +193,19 @@ final class SubscriptionStatusTests: XCTestCase {
     XCTAssertEqual(status(subscribe, airings: airings), .waiting(hasVersion: true))
   }
 
+  /// 洗版刚下好一个版本，下载器里已没有任务：搜索记录还在，也要说明已经有一个版本。
+  func testBestVersionStaysDownloadedAfterItsDownloadFinishes() throws {
+    let search: [String: Any] = ["state": "completed", "submitted_count": 1]
+    let film = try movie(["best_version": 1, "current_priority": 90, "execution_status": search])
+    XCTAssertEqual(status(film), .waiting(hasVersion: true))
+    let series = try show([
+      "total_episode": 2, "lack_episode": 0, "best_version": 1, "episode_priority": ["1": 90, "2": 80],
+      "execution_status": search,
+    ])
+    XCTAssertEqual(status(series), .waiting(hasVersion: true))
+    XCTAssertEqual(status(try movie(["execution_status": search])), .waiting(hasVersion: false))
+  }
+
   func testMovieStatusFollowsReleaseDate() throws {
     XCTAssertEqual(
       status(try movie(), airings: loaded([("2026-12-26", [])], id: 2)), .upcoming(day: "后天", episodes: []))

@@ -54,7 +54,6 @@ nonisolated enum AccountPreferenceID: String, Hashable, CaseIterable {
   case topShelfExploration
   case autoSearchNewSubscriptions
   case focusEmphasis
-  case defaultOpenTMDBDetail
   case doubanComments
   case doubanRecommendations
   /// 用户点过“继续使用”的账号权限提示，保存当时缺少的权限。
@@ -66,8 +65,7 @@ nonisolated enum AccountPreferenceID: String, Hashable, CaseIterable {
     .exploreDefault: "MP_EXPLORE_DEFAULT", .topShelfSelection: "MP_TOP_SHELF_SELECTION",
     .topShelfDisabled: "MP_TOP_SHELF_DISABLED", .topShelfExploration: "MP_TOP_SHELF_EXPLORATION",
     .autoSearchNewSubscriptions: "autoSearchNewSubscriptions", .focusEmphasis: "focusEmphasisEnabled",
-    .defaultOpenTMDBDetail: "defaultOpenTMDBDetail", .doubanComments: "detailDoubanComments",
-    .doubanRecommendations: "detailDoubanRecommendations",
+    .doubanComments: "detailDoubanComments", .doubanRecommendations: "detailDoubanRecommendations",
   ]
 
   func storageKey(profileKey: String) -> String {
