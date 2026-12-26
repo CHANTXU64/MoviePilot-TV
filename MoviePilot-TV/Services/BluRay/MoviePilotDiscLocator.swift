@@ -383,7 +383,14 @@ struct MoviePilotDiscLocator {
     }
     if target.explicit || !confirmed { try await target.revalidate() }
     let snapshot: DiscSnapshot
-    if let preloaded { snapshot = preloaded } else { snapshot = try await selected.loader.load() }
+    if let preloaded {
+      snapshot = preloaded
+    } else if target.explicit || !confirmed {
+      try await access.confirmLibrary(selected.loader.root)
+      guard let fresh = try await MoviePilotDiscDirectoryLoader.locate(selected.loader.root, access: access)
+      else { throw DiscError.changed }
+      snapshot = try await fresh.load()
+    } else { snapshot = try await selected.loader.load() }
     let independent = !confirmed && !selected.exact || target.version.isSeparateDisc || target.version.sources.isEmpty
     let disc = try await BluRayDisc.prepare(snapshot, independent: independent) { [target, access, root = selected.loader.root] in
       try await target.revalidate()

@@ -86,7 +86,7 @@ nonisolated final class MPStorageTransfer: NSObject, URLSessionDataDelegate, @un
   static func length(of response: HTTPURLResponse, start: Int64?, size: Int64) throws -> Int64 {
     let status = response.statusCode
     guard status == (start == nil ? 200 : 206) else {
-      if status == 200 || status == 206 || status == 416 { throw DiscError.range }
+      if status == 200 || status == 206 { throw DiscError.range }
       throw DiscError.http(status)
     }
     guard size > 0, response.value(forHTTPHeaderField: "Content-Encoding").map({ $0.lowercased() == "identity" }) ?? true,
@@ -111,6 +111,9 @@ nonisolated final class MPStorageTransfer: NSObject, URLSessionDataDelegate, @un
   ) {
     do {
       guard let http = response as? HTTPURLResponse, redirect.failure(for: response) == nil else { throw DiscError.range }
+      if http.statusCode == 200, dataTask.currentRequest?.value(forHTTPHeaderField: "If-Range") != nil {
+        throw DiscError.changed
+      }
       expected = try Self.length(of: http, start: video?.start, size: size)
       try video?.revision.accept(http)
       completionHandler(.allow)

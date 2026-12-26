@@ -978,11 +978,15 @@ class APIService: ObservableObject {
   }
 
   /// 只对已核实的本地文件开放。认证重发仅发生在收到任何文件字节之前。
-  func readDiscFile(_ file: DiscFileItem, video: MPStorageTransfer.Video? = nil) async throws -> Data {
+  func readDiscFile(_ file: DiscFileItem, video: MPStorageTransfer.Video? = nil,
+    authorize: @MainActor (_ renewed: Bool) async throws -> Void = { _ in }) async throws -> Data {
     guard file.isReadable, let size = file.size, video != nil || size <= DiscFileItem.metadataLimit,
       video == nil || file.name.lowercased().hasSuffix(".m2ts") else { throw DiscError.malformed }
     let body = try JSONEncoder().encode(file)
+    let credential = session.credentialID
     return try await performMPRequest(authentication: .bearer, semantics: .queryPost, preserveRecoveryFailure: true) {
+      try Task.checkCancellation()
+      try await authorize(credential != session.credentialID)
       try Task.checkCancellation()
       let lease = currentLease()
       try validate(lease)

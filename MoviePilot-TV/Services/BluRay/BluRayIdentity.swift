@@ -212,7 +212,7 @@ nonisolated struct DiscHistory: Decodable, Sendable {
 }
 
 nonisolated enum DiscError: LocalizedError, Equatable, Sendable {
-  case unavailable, missing, scope, mapping, memory, changed, malformed, budget, invalidTitle, cuts, range, interrupted, http(Int)
+  case unavailable, missing, scope, mapping, memory, changed, malformed, budget, invalidTitle, cuts, range, interrupted, http(Int), fileMismatch(Int)
   var errorDescription: String? {
     switch self {
     case .unavailable: "当前账号没有可用的 MoviePilot 本地读盘权限"
@@ -227,6 +227,8 @@ nonisolated enum DiscError: LocalizedError, Equatable, Sendable {
     case .cuts: "无法确认这个蓝光标题的片段裁剪和定位信息"
     case .range: "MoviePilot 未正确返回视频分段，请检查反向代理的 Range 支持"
     case .interrupted: "蓝光读取中断，请重试"
+    case .fileMismatch(let code): "原盘文件已变化或无法核实，请重新查找（HTTP \(code)）"
+    case .http(416): "视频范围请求被拒绝，请检查反向代理和文件长度（416）"
     case .http(403): "无法核实蓝光目录或没有读取权限（403）"
     case .http(let code): "MoviePilot 读盘失败（HTTP \(code)）"
     }

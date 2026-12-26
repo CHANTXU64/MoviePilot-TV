@@ -200,10 +200,40 @@ extension BluRayPlaybackTests {
     for range in ["bytes 0-5/10", "bytes 4-9/11", "bytes 4-11/10", "bytes 4-7/10", "bytes */10"] {
       XCTAssertThrowsError(try MPStorageTransfer.length(of: response(206, range), start: 4, size: 10))
     }
+    XCTAssertThrowsError(try MPStorageTransfer.length(of: response(416, "bytes */10"), start: 4, size: 10)) {
+      XCTAssertEqual($0 as? DiscError, .http(416))
+    }
     let revision = DiscRevision()
     try revision.accept(valid)
     XCTAssertEqual(revision.ifRange, "\"a\"")
     XCTAssertThrowsError(try revision.accept(response(206, "bytes 4-9/10", "\"b\"")))
+  }
+
+  func testAsyncFailureStopsJoinedSegmentsBeforeNextSeekButNotPreview() async throws {
+    let lifetime = DiscLifetime()
+    let failure = DiscReadFailure()
+    let other = MPStorageRangeReader(size: 32, revision: DiscRevision(), lifetime: lifetime, failure: failure) { _ in
+      XCTFail("另一段不能继续取流")
+    }
+    let preview = try XCTUnwrap(other.makeIndependentReader())
+    let reader = MPStorageRangeReader(size: 32, revision: DiscRevision(), lifetime: lifetime, failure: failure) { video in
+      let task = URLSession.shared.dataTask(with: URL(string: "https://mp.invalid")!)
+      defer { task.cancel() }
+      XCTAssertTrue(video.receive(Data([1, 2]), task))
+      try await Task.sleep(for: .milliseconds(50))
+      throw DiscError.http(403)
+    }
+    let result = await Task.detached {
+      var byte: UInt8 = 0
+      return reader.read(&byte, size: 1)
+    }.value
+    XCTAssertEqual(result, 1)
+    for _ in 0..<100 where failure.error == nil { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertEqual(failure.error, .http(403))
+    XCTAssertEqual(reader.seek(offset: 1, whence: SEEK_SET), -1)
+    XCTAssertEqual(other.seek(offset: 0, whence: SEEK_SET), -1)
+    XCTAssertEqual(preview.seek(offset: 0, whence: SEEK_SET), 0)
+    lifetime.revoke()
   }
 
   func testRealPOSTRangeConsecutiveClipSeeksDoNotRestartOrLeakCookies() async throws {

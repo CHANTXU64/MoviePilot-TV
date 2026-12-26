@@ -5,6 +5,16 @@ import Foundation
 nonisolated final class DiscLifetime: @unchecked Sendable {
   private let lock = NSLock()
   private var stopped = false
+  private var paused = false
+  var awaitingAuthorization: Bool { lock.withLock { paused } }
+
+  func suspendDelivery(_ value: Bool) {
+    let current = lock.withLock {
+      paused = value
+      return readers.allObjects
+    }
+    for reader in current { reader.authorizationChanged() }
+  }
   private let readers = NSHashTable<MPStorageRangeReader>.weakObjects()
   var valid: Bool { lock.withLock { !stopped } }
 
@@ -23,6 +33,7 @@ nonisolated final class DiscLifetime: @unchecked Sendable {
 
 nonisolated final class DiscReadFailure: @unchecked Sendable {
   private let lock = NSLock()
+  fileprivate let condition = NSCondition()
   private var reason: DiscError?
   var error: DiscError? { lock.withLock { reason } }
   func record(_ error: DiscError) { lock.withLock { if reason == nil { reason = error } } }
@@ -51,7 +62,8 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
   private let lifetime: DiscLifetime
   private let failure: DiscReadFailure
   private let load: Load
-  private let condition = NSCondition()
+  // 同一个拼接流的片段共享唤醒信号。下一段异步失败时，前一段也必须停止交付。
+  private var condition: NSCondition { failure.condition }
   private var closed = false
   private var position: Int64 = 0
   private var window = Data()
@@ -60,7 +72,6 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
   private var generation: UInt64 = 0
   private var worker: Task<Void, Never>?
   private var suspended: URLSessionDataTask?
-  private var terminal: DiscError?
   private var retries = 0
 
   init(size: Int64, revision: DiscRevision, lifetime: DiscLifetime, failure: DiscReadFailure, load: @escaping Load) {
@@ -93,6 +104,8 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
   func cancel() { condition.withLock { reset() } }
   func close() { condition.withLock { closed = true; reset() } }
 
+  fileprivate func authorizationChanged() { condition.withLock { condition.broadcast() } }
+
   fileprivate func revoke() {
     condition.withLock {
       guard !closed else { return }
@@ -122,9 +135,9 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
 
   private func append(_ bytes: Data, task: URLSessionDataTask, id: UInt64) -> Bool {
     condition.withLock {
-      guard generation == id, !closed, lifetime.valid else { return false }
+      guard generation == id, !closed, lifetime.valid, failure.error == nil else { return false }
       guard Int64(bytes.count) <= size - end, end - position + Int64(bytes.count) <= 8 * 1024 * 1024 else {
-        terminal = .range
+        failure.record(.range)
         condition.broadcast()
         return false
       }
@@ -144,13 +157,13 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
       worker = nil
       suspended = nil
       if let error {
-        let cause = error as? DiscError
-        let retryable = cause == .interrupted || [502, 503, 504].contains(where: { cause == .http($0) })
+        let cause = DiscError.sanitized(error)
+        let retryable = error as? DiscError == .interrupted || [502, 503, 504].contains(where: { cause == .http($0) })
           || (error as? URLError).map { [.networkConnectionLost, .timedOut, .cannotConnectToHost].contains($0.code) } == true
-        if retryable && retries < 4 && end < size {
+        if retryable && retries < 4 && end < size && failure.error == nil {
           retries += 1
-        } else if terminal == nil {
-          terminal = cause ?? (error is CancellationError ? .scope : .interrupted)
+        } else {
+          failure.record(error is CancellationError ? .scope : cause)
         }
       }
       condition.broadcast()
@@ -159,7 +172,7 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
 
   func seek(offset delta: Int64, whence: Int32) -> Int64 {
     condition.withLock {
-      guard !closed, lifetime.valid, terminal == nil else { return -1 }
+      guard !closed, lifetime.valid, failure.error == nil else { return -1 }
       if whence & ~0x20000 == 0x10000 { return size }
       guard let next = DiscSeek.target(delta, whence, position: position, size: size) else { return -1 }
       guard next != position else { return position }
@@ -189,10 +202,18 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
     let id = generation
     while id == generation, !closed {
       guard lifetime.valid else { failure.record(.scope); return -1 }
-      if let terminal { failure.record(terminal); return -1 }
+      guard failure.error == nil else { return -1 }
+      if lifetime.awaitingAuthorization { condition.wait(); continue }
       if position == size { return 0 }
       if position < end {
         let amount = min(Int64(count), end - position)
+        // 末批数据在响应完成且长度核对通过后再交付，避免引擎先宣布正常片尾。
+        if position + amount == size, worker != nil {
+          suspended?.resume()
+          suspended = nil
+          condition.wait()
+          continue
+        }
         let begin = Int(position - offset)
         window.copyBytes(to: pointer, from: begin..<(begin + Int(amount)))
         position += amount

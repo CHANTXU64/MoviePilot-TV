@@ -64,6 +64,7 @@ final class DiscAccess {
   private weak var api: APIService?
   private let checkOwner: @MainActor () throws -> Void
   private var subscriptions = Set<AnyCancellable>()
+  private var renewal: Task<Void, Never>?
   private let delegated: Bool
   private let shared: Set<DiscPath>
   let settings: DiscSettings
@@ -88,8 +89,24 @@ final class DiscAccess {
     api.accountData.changes(for: [.bluRaySettings]).sink { [weak lifetime] _ in
       lifetime?.revoke()
     }.store(in: &subscriptions)
-    proxy?.changes.sink { [weak lifetime] status in
-      if status != .ready { lifetime?.revoke() }
+    proxy?.changes.sink { [weak self, weak proxy, weak api, weak owner] status in
+      guard let self else { return }
+      if status == .ready {
+        lifetime.suspendDelivery(false)
+      } else if status == .unavailable, let service = [api, owner].compactMap({ $0 }).first(where: {
+        $0.authRecovery.isRecovering && $0.session.ownership.credentialRejected == true
+      }) {
+        lifetime.suspendDelivery(true)
+        guard renewal == nil else { return }
+        renewal = Task { [weak self, weak proxy, weak service] in
+          if let service, service.authRecovery.isRecovering {
+            _ = try? await service.authRecovery.run(SessionOperation.challengeTrigger)
+          }
+          guard let self else { return }
+          renewal = nil
+          if proxy?.isReady == true { lifetime.suspendDelivery(false) } else { lifetime.revoke() }
+        }
+      } else { lifetime.revoke() }
     }.store(in: &subscriptions)
     if let mp = connection as? MoviePilotServerConnection {
       scope.removedDestinations.sink { [weak lifetime, destination = mp.client.server.destination] removed in
@@ -101,7 +118,7 @@ final class DiscAccess {
     }
   }
 
-  nonisolated deinit { lifetime.revoke() }
+  nonisolated deinit { renewal?.cancel(); lifetime.revoke() }
 
   func allows(_ root: DiscPath) -> Bool {
     !delegated || shared.contains(where: { root.inside($0) })
@@ -115,6 +132,7 @@ final class DiscAccess {
   }
 
   private func list(_ file: DiscFileItem) async throws -> [DiscFileItem] {
+    await renewal?.value
     let service = try checked(file.path)
     let data = try await service.bearerRequest(
       endpoint: delegated ? "/storage/agent/list" : "/storage/list", semantics: .queryPost, body: JSONEncoder().encode(file))
@@ -138,29 +156,50 @@ final class DiscAccess {
     return result
   }
 
+  func confirmLibrary(_ path: DiscPath) async throws {
+    await renewal?.value
+    let service = try checked(path.value)
+    guard delegated else { return }
+    let roots = try await service.discLibraries().compactMap(\.root)
+    guard roots.contains(where: { shared.contains($0) && (path == $0 || path.inside($0)) }) else {
+      lifetime.revoke()
+      throw DiscError.scope
+    }
+    _ = try checked(path.value)
+  }
+
+  private func confirmFile(_ file: DiscFileItem) async throws {
+    let fresh = try await list(file)
+    guard fresh.count == 1, fresh[0].sameFile(as: file) else { throw DiscError.changed }
+  }
+
   func download(_ file: DiscFileItem, video: MPStorageTransfer.Video? = nil) async throws -> Data {
-    guard file.isReadable else { throw DiscError.malformed }
-    if delegated, video != nil {
-      // 下载目录也能通过 agent/list。库根移除后，重开和跨段不能借下载目录继续代读。
-      let service = try checked(file.path)
-      let roots = try await service.discLibraries().compactMap(\.root)
-      guard let path = DiscPath(file.path), roots.contains(where: { shared.contains($0) && path.inside($0) })
-      else {
-        lifetime.revoke()
-        throw DiscError.scope
+    guard file.isReadable, let path = DiscPath(file.path) else { throw DiscError.malformed }
+    if let video {
+      guard let size = file.size, (0..<size).contains(video.start) else { throw DiscError.range }
+      if video.start > 0, video.revision.ifRange == nil, file.modify_time_ns == nil && file.modify_time == nil {
+        throw DiscError.changed
       }
     }
-    // agent/list 校验的是请求对象本身。目录的校验不能代替实际打开的叶子。
-    if delegated || (video != nil && video?.revision.ifRange == nil) {
-      let fresh = try await list(file)
-      guard fresh.count == 1, fresh[0].sameFile(as: file) else { throw DiscError.changed }
-      if let video, video.start > 0, video.revision.ifRange == nil,
-        file.modify_time_ns == nil && file.modify_time == nil { throw DiscError.changed }
+    await renewal?.value
+    let service = try checked(file.path)
+    do {
+      let result = try await service.readDiscFile(file, video: video) { renewed in
+        if renewed || video != nil { try await self.confirmLibrary(path) }
+        // 每次开流对比快照，避免具有旧 ETag 的同路径文件被替换。
+        if renewed || self.delegated || video != nil { try await self.confirmFile(file) }
+        _ = try self.checked(file.path)
+      }
+      await renewal?.value
+      _ = try checked(file.path)
+      return result
+    } catch let DiscError.http(code) where [404, 416, 500].contains(code) {
+      // 仅复核，不按另一个偏移重发或换版。原来的 HTTP 状态留给播放器。
+      do { try await confirmFile(file) }
+      catch is CancellationError { throw CancellationError() }
+      catch { throw DiscError.fileMismatch(code) }
+      throw DiscError.http(code)
     }
-    let api = try checked(file.path)
-    let result = try await api.readDiscFile(file, video: video)
-    _ = try checked(file.path)
-    return result
   }
 }
 
@@ -217,6 +256,7 @@ struct MoviePilotDiscDirectoryLoader {
   }
 
   func load() async throws -> DiscSnapshot {
+    try await access.confirmLibrary(root)
     async let playlists = contents("playlist", suffix: ".mpls")
     async let clips = contents("clipinf", suffix: ".clpi")
     async let streams = contents("stream", suffix: ".m2ts")
@@ -281,7 +321,7 @@ nonisolated final class MoviePilotDiscDirectoryReader: DiscDirectoryReader, @unc
 
   func openDiscFile(_ path: String) -> IOReader? {
     lock.withLock {
-      guard !closed, snapshot.lifetime.valid, let entry = snapshot.files[path.lowercased()], entry.file.isReadable,
+      guard !closed, snapshot.lifetime.valid, failure.error == nil, let entry = snapshot.files[path.lowercased()], entry.file.isReadable,
         let size = entry.file.size else { return nil }
       if let bytes = entry.bytes { return DiscMetadataReader(bytes) }
       guard path.lowercased().hasPrefix("bdmv/stream/") else { return nil }
