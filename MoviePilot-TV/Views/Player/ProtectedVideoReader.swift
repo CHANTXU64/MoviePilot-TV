@@ -27,8 +27,8 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     }
 
     func accepts(_ response: HTTPURLResponse, length: Int64) -> Bool {
-      let tag = response.value(forHTTPHeaderField: "ETag")
-      let current = Representation(length: length, etag: tag?.hasPrefix("W/") == true ? nil : tag,
+      // 弱 ETag 不能证明字节相同，但值变化或消失时也要停止复用。
+      let current = Representation(length: length, etag: response.value(forHTTPHeaderField: "ETag"),
         modified: response.value(forHTTPHeaderField: "Last-Modified"))
       if let representation { return representation == current }
       representation = current
@@ -114,6 +114,9 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   private let source: Source
   private var condition: NSCondition { source.condition }
   let discImageProbeEnabled: Bool
+  private let boundsInitialFetch: Bool
+  // 与 AetherEngine 的 resumedHeadFetchBytes 一致。自定义 IOReader 自行发送 Range。
+  private static let resumedHeadBytes = 4 << 20
   private var closed = false
   private var state = State.idle
   private var task: URLSessionDataTask? {
@@ -138,9 +141,10 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
 
   init(
     url: URL, headers: [String: String], cookieVault: ResourceCookieVault? = nil,
-    probeDisc: Bool, sharedByteLimit: Int = 0, refused: Renewal? = nil
+    probeDisc: Bool, sharedByteLimit: Int = 0, boundsInitialFetch: Bool = false, refused: Renewal? = nil
   ) {
     source = Source(url: url, headers: headers, cookieVault: cookieVault, refused: refused)
+    self.boundsInitialFetch = boundsInitialFetch
     if sharedByteLimit > 0, !headers.isEmpty {
       source.window = ByteWindow(limit: sharedByteLimit, cookie: cookieVault?.cookieHeader(for: url))
     }
@@ -152,6 +156,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   private init(copying reader: ProtectedVideoReader) {
     source = reader.source
     discImageProbeEnabled = reader.discImageProbeEnabled
+    boundsInitialFetch = false
     length = reader.length
     super.init()
     source.readers.add(self)
@@ -215,7 +220,10 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     } else {
       sentHeaders = nil
     }
-    request.setValue("bytes=\(position)-", forHTTPHeaderField: "Range")
+    // 首次探测的重定向和凭据续期沿用同一范围。拿到文件长度后，回到开头也按正常播放读取。
+    let range = boundsInitialFetch && position == 0 && length == nil
+      ? "bytes=0-\(Self.resumedHeadBytes - 1)" : "bytes=\(position)-"
+    request.setValue(range, forHTTPHeaderField: "Range")
     request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
     return request
   }
@@ -281,6 +289,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     if case .idle = state, !closed, error == nil, buffer.isEmpty, let window = source.readableWindow,
       let count = window.read(at: position, into: pointer, size: Int(size)) {
       length = window.length
+      receivedData = true
       position += Int64(count)
       return Int32(count)
     }

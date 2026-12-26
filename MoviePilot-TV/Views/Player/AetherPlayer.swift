@@ -900,6 +900,8 @@ final class AetherPlayer {
               self?.active.videoReader = ProtectedVideoReader(
                 url: url, headers: options.httpHeaders, cookieVault: self?.routeCredentials?.requestCookieVault,
                 probeDisc: probeDisc, sharedByteLimit: options.sharesSourceBytes ? (options.sourceByteStoreMemoryBytes ?? 0) : 0,
+                boundsInitialFetch: options.boundsResumedHeadFetch && (startTime ?? 0) > 0
+                  && !options.isLive && !options.heldSourceConnection,
                 refused: self?.videoRenewal(for: loadGeneration))
               options.httpHeaders = [:]
             }
