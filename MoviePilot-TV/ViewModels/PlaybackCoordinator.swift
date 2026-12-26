@@ -81,7 +81,7 @@ enum PlaybackTarget: Equatable {
     switch self {
     case .serverEpisode(_, _, let destination), .serverItem(_, _, let destination, _): destination
     case .seriesFile(_, _, _, let destination, _): destination
-    case .episode(let queued, _): queued.continuationDestination
+    case .episode(let queued, _): queued.chosenFile?.destination ?? queued.continuationDestination
     case .libraryItem: nil
     }
   }
@@ -220,8 +220,15 @@ struct PreparedPlayback {
     read: PlaybackProgressRead? = nil
   ) {
     self.connection = connection
-    self.stream = stream
-    self.transition = transition
+    let temporary = (original?.episode ?? episode)?.isTemporary == true
+    self.stream = temporary ? PreparedStream(
+      version: stream.version, reporting: .independent(sessionID: nil, capabilities: []),
+      primary: stream.primary, fallbacks: stream.fallbacks) : stream
+    if temporary, case .resume = transition.start {
+      self.transition = .init(operation: transition.operation, start: .fixed(.carryOver(requested: 0)))
+    } else {
+      self.transition = transition
+    }
     self.partIndex = partIndex
     version = mainVersion ?? original?.version ?? stream.version
     // 后续段只重取本段的流。首段重新选源后，分卷列表必须按这次响应核对归属。
@@ -233,7 +240,14 @@ struct PreparedPlayback {
     workTMDBID = original?.workTMDBID
     self.episode = original?.episode ?? episode
     self.moviePilot = original?.moviePilot ?? moviePilot
-    pendingUpdate = read?.pendingUpdate(for: self)
+    pendingUpdate = temporary ? nil : read?.pendingUpdate(for: self)
+  }
+
+  /// 单集面板里为现在这个文件指定的音轨和字幕。
+  var requestedTracks: RequestedTracks {
+    guard let id = stream.version.uniqueSourceID else { return .init() }
+    return episode?.pick?.tracks(
+      for: ServerFileRef(server: connection.serverName, itemID: item.id), sourceID: id) ?? .init()
   }
 
   /// 当前文件的片源在取流后固定。界面和定时上报共用解析结果，实测片长变化时重新判定。
@@ -264,8 +278,11 @@ struct PreparedPlayback {
 
   var title: String { PlaybackTitles.singleLine(titles) }
 
+  var isTemporary: Bool { episode?.isTemporary == true }
+
   var savedPosition: Double {
-    currentPartIndex.map { item.parts[$0].position } ?? firstPart?.position
+    if isTemporary { return 0 }
+    return currentPartIndex.map { item.parts[$0].position } ?? firstPart?.position
       ?? item.independentFirstPart?.position ?? item.resumePositionSeconds
   }
 
@@ -1016,6 +1033,21 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       for: episodes, context: context, forceRefresh: forceRefresh, checking: target)
   }
 
+  /// 单集面板显示的文件信息，见 `EpisodeResolver.episodeFileDetails`。
+  func episodeFileDetails(
+    for episode: MoviePilotEpisode, context: EpisodePlaybackContext, candidate: EpisodeFileCandidate? = nil
+  ) async -> EpisodeFileDetails? {
+    guard scope.canContinue, allowsPlayback else { return nil }
+    return await episodeResolver.episodeFileDetails(for: episode, context: context, candidate: candidate)
+  }
+
+  func setRemembered(
+    _ candidate: EpisodeFileCandidate, context: EpisodePlaybackContext, episode: MoviePilotEpisode, remember: Bool
+  ) async throws {
+    guard scope.canContinue, allowsPlayback else { throw CancellationError() }
+    try await episodeResolver.setRemembered(candidate, context: context, episode: episode, remember: remember)
+  }
+
   /// 详情页「继续播放」一次判断：读这部剧的观看记录，观看记录那台的集索引按这一次读到的集建。
   /// 先等上一次播放的进度写回发完（最多 `pendingReportWait`），读到的才是刚看到的位置。
   func seriesContinuation(
@@ -1041,11 +1073,13 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   func adjacentEpisode(
     _ direction: EpisodeNavigator.Direction, from playback: PreparedPlayback, refresh: Bool = false
   ) async throws -> EpisodeNavigator.Outcome {
-    try await withPlaybackAccess { try await episodeResolver.adjacentEpisode(direction, from: playback, refresh: refresh) }
+    guard !playback.isTemporary else { return .end }
+    return try await withPlaybackAccess { try await episodeResolver.adjacentEpisode(direction, from: playback, refresh: refresh) }
   }
 
   func playableEpisodes(inSeason season: Int, from playback: PreparedPlayback) async throws -> [EpisodeQueueEntry] {
-    try await withPlaybackAccess { try await episodeResolver.playableEpisodes(inSeason: season, from: playback) }
+    guard !playback.isTemporary else { return [] }
+    return try await withPlaybackAccess { try await episodeResolver.playableEpisodes(inSeason: season, from: playback) }
   }
 
   /// 缺少分段时长时仍可继续观看，只省略进度条。
@@ -1359,7 +1393,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       trackStore: apiService.map { TrackMemoryStore(accountData: $0.accountData) } ?? .disabled,
       versionStore: scope.versionStore,
       startup: PlaybackStartup(requested: requested, prewarm: prewarm), progressExplained: progressExplained)
-    session.episodeQueue = self
+    if !prepared.isTemporary { session.episodeQueue = self }
     session.onFailure = { [weak self, weak session] failure in
       // 已有切换时由它的结果决定去向，旧文件不能再取消切换，也不能在新请求失败后继续播放。
       guard let self, let session, self.isPlaying(session), session.switchTask == nil else { return }

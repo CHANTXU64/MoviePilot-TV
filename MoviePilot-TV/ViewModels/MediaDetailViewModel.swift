@@ -2522,10 +2522,13 @@ class MediaDetailViewModel: ObservableObject {
     func queued(
       _ episode: MoviePilotEpisode, _ season: [MoviePilotEpisode], resumeFile: ServerMediaItem?, previouslyCovered: Set<Int> = []
     ) -> PlaybackTarget {
+      // 记忆可能来自另一台服务器。起播再按当前身份核实，不把它当成旧进度所属服务器上的文件。
+      let remembered = episode.tmdbEpisodeID.flatMap { EpisodeAvailability.rememberedFile($0, lookups: loaded) }
       let queued = QueuedEpisode(
         context: queueContext, episode: episode, seasonEpisodes: season,
-        preferredFile: resumeFile.map { ServerFileRef(server: progress.serverName, itemID: $0.id) },
-        continuationDestination: progress.destination, previouslyCovered: previouslyCovered)
+        preferredFile: remembered == nil ? resumeFile.map { ServerFileRef(server: progress.serverName, itemID: $0.id) } : nil,
+        continuationDestination: remembered.flatMap { continuation?.destinations[$0.server] } ?? progress.destination,
+        previouslyCovered: previouslyCovered)
       return .episode(queued, accepting: .consistentNumberMatches)
     }
     switch choice {

@@ -295,12 +295,15 @@ nonisolated struct ReadingSheetSize: Equatable, Sendable {
 /// 单栏是「标题 + 正文」；传入左栏时变成两栏，标题与正文在右栏。正文按
 /// `ReadingSheetLayout.chunks` 分成焦点停靠块（关闭焦点高亮），默认焦点在第一块；左栏有主操作按钮时
 /// 传 `focusesBodyByDefault: false`，由左栏自己指定默认焦点。遥控器返回键关闭。
-struct ReadingSheet<Sidebar: View>: View {
+///
+/// `footer` 固定在右栏底部，不跟正文滚动：正文很短或很长时都看得到。
+struct ReadingSheet<Sidebar: View, Footer: View>: View {
   let title: String?
   var titleColor: Color = .primary
   /// 正文焦点块。只在初始化时拆一次：焦点在块之间移动会重算 body，不能每次都对全文重新拆块。
   private let chunks: [[ReadingBlock]]
   let sidebar: Sidebar?
+  let footer: Footer
   private var focusesBodyByDefault = true
   private var size = ReadingSheetSize.standard
 
@@ -312,7 +315,8 @@ struct ReadingSheet<Sidebar: View>: View {
     blocks: [ReadingBlock],
     focusesBodyByDefault: Bool = true,
     size: ReadingSheetSize = .standard,
-    @ViewBuilder sidebar: () -> Sidebar
+    @ViewBuilder sidebar: () -> Sidebar,
+    @ViewBuilder footer: () -> Footer
   ) {
     self.title = title
     self.titleColor = titleColor
@@ -320,6 +324,7 @@ struct ReadingSheet<Sidebar: View>: View {
     self.focusesBodyByDefault = focusesBodyByDefault
     self.size = size
     self.sidebar = sidebar()
+    self.footer = footer()
   }
 
   var body: some View {
@@ -332,8 +337,11 @@ struct ReadingSheet<Sidebar: View>: View {
           .focusSection()
       }
 
-      reading
-        .focusSection()
+      VStack(alignment: .leading, spacing: 0) {
+        reading
+        footer
+      }
+      .focusSection()
     }
     .padding(.horizontal, ReadingSheetLayout.horizontalPadding)
     .padding(.vertical, ReadingSheetLayout.verticalPadding)
@@ -438,13 +446,29 @@ struct ReadingSheet<Sidebar: View>: View {
   }
 }
 
-extension ReadingSheet where Sidebar == EmptyView {
+extension ReadingSheet where Footer == EmptyView {
+  init(
+    title: String?,
+    titleColor: Color = .primary,
+    blocks: [ReadingBlock],
+    focusesBodyByDefault: Bool = true,
+    size: ReadingSheetSize = .standard,
+    @ViewBuilder sidebar: () -> Sidebar
+  ) {
+    self.init(
+      title: title, titleColor: titleColor, blocks: blocks, focusesBodyByDefault: focusesBodyByDefault, size: size,
+      sidebar: sidebar, footer: { EmptyView() })
+  }
+}
+
+extension ReadingSheet where Sidebar == EmptyView, Footer == EmptyView {
   /// 单栏：标题 + 正文。
   init(title: String?, titleColor: Color = .primary, blocks: [ReadingBlock]) {
     self.title = title
     self.titleColor = titleColor
     self.chunks = Self.chunks(for: blocks, hasSidebar: false)
     self.sidebar = nil
+    self.footer = EmptyView()
   }
 }
 

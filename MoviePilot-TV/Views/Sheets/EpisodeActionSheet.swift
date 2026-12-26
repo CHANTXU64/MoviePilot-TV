@@ -1,8 +1,38 @@
 import SwiftUI
 
+/// 面板每次选文件都有独立的版本和轨道。切走后，即使旧菜单或请求仍在运行，也只能更改旧的选择。
+@MainActor @Observable
+final class EpisodePanelFile {
+  struct Request: Equatable {
+    let episode: Int?
+    let candidate: EpisodeFileCandidate?
+    let availability: EpisodeAvailability?
+  }
+
+  let request: Request
+  private(set) var selection: EpisodeFileSelection?
+  private(set) var failed = false
+
+  init(_ request: Request) { self.request = request }
+
+  func load(using read: (EpisodeFileCandidate?) async -> EpisodeFileDetails?) async {
+    let details = await read(request.candidate)
+    guard !Task.isCancelled else { return }
+    if let selected = request.candidate, details?.file != selected.id {
+      failed = true
+      return
+    }
+    selection = details.map(EpisodeFileSelection.init)
+  }
+
+  func update(_ value: EpisodeFileSelection) {
+    if value.details == selection?.details { selection = value }
+  }
+}
+
 /// 单集面板：统一阅读 Sheet 的两栏形式。左栏是剧名、时长和播出日期，下面先用一句醒目的结论说这一集能不能播、
-/// 试看到了哪一步，再用一两行小字说原因或下一步，最下面是能做的操作；右栏是简介。
-/// 没有应用内播放时左栏只有信息，和原来的单集详情一样。
+/// 试看到了哪一步，再用一两行小字说原因或下一步，最下面是能做的操作；右栏是简介，能播时下面是这份文件的
+/// 视频、音频和字幕，可以改选（见 `EpisodeFileSection`）。没有应用内播放时左栏只有信息，和原来的单集详情一样。
 ///
 /// 内容随集列表的状态实时变化（打开期间刷新试看进度），操作交给集列表执行：播放要先关掉面板再起播，
 /// 按「试看」后面板也关掉，进度看卡片正中。
@@ -14,20 +44,140 @@ struct EpisodeActionSheet: View {
   let isCancellingTrial: Bool
   /// 正在重新检查能不能播。
   let isRechecking: Bool
-  let onAction: (EpisodeEntry.PanelButton) -> Void
+  let candidates: [EpisodeFileCandidate]
+  let loadFile: (EpisodeFileCandidate?) async -> EpisodeFileDetails?
+  let onRemember: (EpisodeFileCandidate) async throws -> Void
+  let onAction: (EpisodeEntry.PanelButton, EpisodeFilePick?, EpisodeFileCandidate?) -> Void
 
   @FocusState private var focusedButton: Int?
+  @State private var file: EpisodePanelFile?
+  @State private var chosen: EpisodeFileCandidate?
+  @State private var pending: EpisodeFileCandidate?
+  @State private var saving: EpisodeFileCandidate?
+  @State private var problem: String?
+
+  private var current: EpisodeFileCandidate? {
+    guard let chosen else { return candidates.first }
+    return candidates.first(where: chosen.stillMatches)
+  }
+
+  private var fileRequest: EpisodePanelFile.Request? {
+    guard entry.offersPlayback, !isRechecking, chosen == nil || current != nil else { return nil }
+    return .init(episode: episode.tmdbEpisodeID, candidate: current, availability: entry.availability)
+  }
+
+  private var activeFile: EpisodeFileSelection? {
+    file?.request == fileRequest ? file?.selection : nil
+  }
+
+  private var fileProblem: String? {
+    if chosen != nil && current == nil { return "选中的文件已不可用，请重新选择" }
+    if file?.request == fileRequest && file?.failed == true { return "未能读取文件，请重新核对或选择其他文件" }
+    return problem
+  }
+
+  private var selectedPanel: EpisodeEntry.Panel {
+    guard chosen != nil, let current else { return entry.panel }
+    if !current.confirmed, let match = current.match {
+      return EpisodeEntry(
+        availability: .uncertain(server: current.id.server, match: match),
+        allowsSeasonDateOffset: entry.allowsSeasonDateOffset).panel
+    }
+    return EpisodeEntry(availability: .playable(server: current.id.server)).panel
+  }
 
   var body: some View {
-    let panel = entry.panel
+    let panel = selectedPanel
     ReadingSheet(
       title: episode.cardTitle, blocks: Self.blocks(for: episode),
-      focusesBodyByDefault: panel.defaultButtonIndex == nil, size: .compact
+      // 能播时一打开就用大一号的，文件信息读到后面板不再变大。
+      focusesBodyByDefault: panel.defaultButtonIndex == nil, size: entry.offersPlayback ? .standard : .compact
     ) {
       sidebar(panel)
+    } footer: {
+      if entry.offersPlayback {
+        VStack(alignment: .leading, spacing: 16) {
+          if !candidates.isEmpty { fileMenu }
+          if let problem = fileProblem {
+            Text(problem).font(.caption).foregroundStyle(.secondary)
+          }
+          if let file, let visible = activeFile {
+            EpisodeFileSection(selection: Binding { file.selection ?? visible } set: { file.update($0) })
+          }
+        }
+        .padding(.top, 24)
+      }
+    }
+    .task(id: fileRequest) {
+      guard !Task.isCancelled else { return }
+      problem = nil
+      guard let request = fileRequest else { file = nil; return }
+      let next = EpisodePanelFile(request)
+      file = next
+      await next.load(using: loadFile)
+    }
+    .alert(pending?.remembered == true ? "忘记对应关系？" : "记住对应关系？",
+           isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
+           presenting: pending) { candidate in
+      Button(candidate.remembered ? "忘记" : "记住") { saving = candidate }
+      Button("取消", role: .cancel) {}
+    } message: { candidate in
+      Text(candidate.remembered ? "下次按媒体库信息自动匹配。" : "确认这份文件对应当前集，以后在本账号下优先使用。")
+    }
+    .task(id: saving) {
+      guard let requested = saving else { return }
+      guard requested == current else { saving = nil; return }
+      defer { saving = nil }
+      do {
+        try await onRemember(requested)
+        if !Task.isCancelled { chosen = nil }
+      } catch {
+        if !Task.isCancelled { problem = PlaybackError.message(for: error) }
+      }
     }
     // 挂在整个面板上：只挂在左栏时，打开面板的默认焦点仍会落到右上的正文。
     .defaultFocus($focusedButton, panel.defaultButtonIndex)
+  }
+
+  private var fileMenu: some View {
+    let options = candidates.enumerated().map { offset, item in
+      PickerOption(title: item.label, value: item.id, detail: "文件 \(offset + 1) · \(item.evidence)")
+    }
+    return VStack(alignment: .leading, spacing: 12) {
+      if candidates.count > 1 || chosen != nil && current == nil {
+        Menu {
+          ForEach(options) { option in
+            Button {
+              guard let next = candidates.first(where: { $0.id == option.value }) else { return }
+              if next != current { file = nil; problem = nil }
+              chosen = next
+            } label: { option.menuLabel(truncatesTitle: false) }
+          }
+        } label: {
+          HStack {
+            Text("选择对应文件")
+            Spacer()
+            Text(current?.label ?? "重新选择").lineLimit(1)
+            Image(systemName: AppSymbol.menuDisclosure)
+          }
+        }
+        .disabled(saving != nil || isRechecking)
+      }
+      if let candidate = current {
+        HStack {
+          Text(candidate.evidence).font(.caption).foregroundStyle(.secondary)
+          Spacer()
+          if candidate.remembered || candidate.canRemember && (candidates.count > 1 || !candidate.confirmed) {
+            Button(candidate.remembered ? "忘记对应关系" : "记住对应关系") { pending = candidate }
+              .disabled(isRechecking || saving != nil || (!candidate.remembered && activeFile == nil))
+          }
+        }
+        if !candidate.confirmed {
+          Text("本次从头播放，不保存进度，不自动播放下一集。").font(.caption)
+        }
+      }
+    }
+    .applySheetStyles()
   }
 
   static func blocks(for episode: MoviePilotEpisode) -> [ReadingBlock] {
@@ -57,7 +207,8 @@ struct EpisodeActionSheet: View {
 
       VStack(spacing: 20) {
         // 按位置标识按钮：状态变化时（试看 → 取消试看）第一个按钮还是同一个位置，焦点不跳走。
-        ForEach(Array(panel.buttons.enumerated()), id: \.offset) { index, button in
+        let buttons = entry.offersPlayback && !panel.buttons.contains(.recheck) ? panel.buttons + [.recheck] : panel.buttons
+        ForEach(Array(buttons.enumerated()), id: \.offset) { index, button in
           actionButton(button, index: index)
           if case .trialUnavailable = button, let note = panel.trialNote {
             Text(note)
@@ -120,10 +271,10 @@ struct EpisodeActionSheet: View {
     let systemImage: String
     var loadingTitle = ""
     var isLoading = false
-    let cautious = entry.panel.proceedsDespiteWarning
+    let cautious = selectedPanel.proceedsDespiteWarning
     switch button {
     case .play:
-      title = cautious ? "仍要播放" : "播放"
+      title = current?.confirmed == false ? "仅本次播放" : cautious && current == nil ? "仍要播放" : "播放"
       systemImage = AppSymbol.play
     case .startTrial(let isRetry):
       title = cautious ? "仍要试看" : isRetry ? "重新试看" : "试看"
@@ -139,16 +290,20 @@ struct EpisodeActionSheet: View {
       loadingTitle = "取消试看中"
       isLoading = isCancellingTrial
     case .recheck:
-      title = "重新检查"
+      title = "重新核对"
       systemImage = AppSymbol.retry
       loadingTitle = "检查中"
       isLoading = isRechecking
     }
     return SheetActionButton(
       title: title, systemImage: systemImage, loadingTitle: loadingTitle, isLoading: isLoading,
-      isDisabled: !button.isEnabled
+      isDisabled: !button.isEnabled || saving != nil || (button == .play && (
+        isRechecking || (chosen != nil || current?.confirmed == false) && activeFile == nil
+          || entry.uncertainMatch?.match.identityConflict == true && current == nil))
     ) {
-      onAction(button)
+      let pick = activeFile?.pick
+      let explicit = chosen != nil || pick != nil || current?.confirmed == false
+      onAction(button, pick, explicit ? current : nil)
     }
     .focused($focusedButton, equals: index)
   }

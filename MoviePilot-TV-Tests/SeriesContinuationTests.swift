@@ -129,6 +129,25 @@ final class SeriesContinuationTests: XCTestCase {
 
   // MARK: 接着看到一半的那份是哪一集
 
+  func testRememberedFileReplacesOldResumeOnlyForTheSameEpisode() throws {
+    let b = ServerMediaItem(
+      id: "b", kind: .episode, seasonNumber: 1, episodeNumber: 2, runtimeSeconds: 3600,
+      resumePositionSeconds: 300, externalIDs: ["tmdb": "102"])
+    for tmdb in [102, nil] {
+      let a = file("a", episode: 2, tmdb: tmdb)
+      guard case .loaded(var same) = index([a, b]) else { return XCTFail() }
+      let untouched = same
+      same.preferVerified(b, for: 102, order: 1)
+      var other = ServerEpisodeIndex(serverName: "other", hasSeries: true, episodes: [b])
+      other.preferVerified(b, for: 102, order: 1)
+      for lookups in [[ServerEpisodeLookup.loaded(same)], [index([a]), .loaded(other)]] {
+        XCTAssertEqual(choose([], resuming: a, lookups: lookups), .play(episode(1, 2), season: seasonList(1), resumeFile: b))
+      }
+      let original = choose([], resuming: a, lookups: [.loaded(untouched)])
+      XCTAssertEqual(original, choose([a, b], resuming: a))
+    }
+  }
+
   func testResumedFileWithTheEpisodeIDResumesThatEpisode() {
     let half = file("f", episode: 2, tmdb: 102)
     XCTAssertEqual(choose([half], resuming: half), .play(episode(1, 2), season: seasonList(1), resumeFile: half))

@@ -1,0 +1,367 @@
+import Combine
+import SwiftUI
+import XCTest
+
+@testable import MoviePilot_TV
+
+/// 单集面板里的视频、音频、字幕：显示什么、默认选中哪条，以及改选后交给起播的内容。
+@MainActor
+final class EpisodeFileSelectionTests: XCTestCase {
+  private typealias Info = PlaybackMediaInfo
+
+  private func source(_ json: String) throws -> ServerMediaSource {
+    try JSONDecoder().decode(EmbyMediaSource.self, from: Data(json.utf8)).serverSource()
+  }
+
+  /// 内嵌两条音轨、三条字幕，外加一条外挂字幕；轨道信息取自 Emby 的真实回包。
+  private func remux(id: String = "a", name: String = "剧名 - REMUX") throws -> ServerMediaSource {
+    try source(#"""
+      {"Id":"\#(id)","Name":"\#(name)","Container":"mkv","Size":8409906852,"DefaultAudioStreamIndex":1,"MediaStreams":[
+        {"Type":"Video","Index":0,"Codec":"hevc","Profile":"Main 10","BitRate":25300000,"BitDepth":10,
+         "RealFrameRate":23.976025,"AverageFrameRate":23.976025,"Width":3840,"Height":2160,"IsInterlaced":false,
+         "ExtendedVideoType":"Hdr10"},
+        {"Type":"Audio","Index":1,"Codec":"truehd","Profile":"Dolby TrueHD + Dolby Atmos","Language":"eng",
+         "Title":"Surround 7.1","ChannelLayout":"7.1","Channels":8,"BitRate":4600000,"IsDefault":true},
+        {"Type":"Audio","Index":2,"Codec":"aac","Profile":"LC","Language":"chi","Title":"国语","ChannelLayout":"stereo",
+         "Channels":2,"BitRate":192000},
+        {"Type":"Subtitle","Index":3,"Codec":"ass","Language":"chi","Title":"简体中字","IsDefault":true},
+        {"Type":"Subtitle","Index":4,"Codec":"PGSSUB","Language":"chi"},
+        {"Type":"Subtitle","Index":5,"Codec":"subrip","Language":"eng","Title":"SDH","IsHearingImpaired":true},
+        {"Type":"Subtitle","Index":6,"Codec":"srt","Language":"jpn","IsExternal":true,"IsForced":true,"DeliveryUrl":"/ja.srt"}]}
+      """#)
+  }
+
+  private func selection(
+    _ sources: [ServerMediaSource], settings: TrackSettings = .init(), memory: TrackMemory = .init()
+  ) -> EpisodeFileSelection {
+    EpisodeFileSelection(EpisodeFileDetails(
+      file: ServerFileRef(server: "emby", itemID: "e1"), sources: sources, defaultChoice: .init(index: 0, role: .regular, reason: .serverOrder),
+      settings: settings, memory: memory))
+  }
+
+  // MARK: 文字
+
+  func testDetailsReadVideoAudioAndSubtitleParametersFromTheServer() throws {
+    let source = try remux()
+    XCTAssertEqual(
+      Info.versionDetail(source), "HDR10 · HEVC 10 bit · 3840 × 2160 · 23.976 帧/秒 · 25.3 Mbps · 7.83 GB")
+    XCTAssertEqual(Info.versionDetail(source, isBrief: true), "HDR10 · HEVC 10 bit · 7.83 GB")
+    XCTAssertEqual(source.tracks.map(Info.trackDetail), [
+      "英语 · TrueHD 全景声 · 7.1 声道 · 4.6 Mbps", "中文 · AAC · 立体声 · 192 kbps",
+      "中文 · ASS", "PGS", "英语 · SRT · 听障", "SRT · 强制 · 外挂",
+    ])
+    XCTAssertEqual(EpisodeFileSection.options(for: selection([source]).subtitleTracks).map(\.title), [
+      "简体中字", "中文", "SDH", "日语",
+    ])
+  }
+
+  func testMissingParametersAreLeftOut() throws {
+    let unanalyzed = try source(#"{"Id":"a","Container":"strm","MediaStreams":[]}"#)
+    XCTAssertNil(unanalyzed.video)
+    XCTAssertNil(Info.versionDetail(unanalyzed))
+    let sparse = try source(#"""
+      {"Id":"a","Container":"mkv","MediaStreams":[
+        {"Type":"Video","Codec":"h264","Width":1920,"IsInterlaced":true,"BitRate":"坏的"},{"Type":"Audio","Index":1}]}
+      """#)
+    XCTAssertEqual(Info.versionDetail(sparse), "H.264 · 隔行扫描", "只有宽度时不写尺寸")
+    XCTAssertNil(Info.trackDetail(sparse.tracks[0]))
+  }
+
+  // MARK: 默认选中
+
+  func testCurrentTracksFollowSettingsAndMemory() throws {
+    let source = try remux()
+    let automatic = selection([source])
+    XCTAssertEqual(automatic.audio?.serverStreamIndex, 1, "没有语言要求时用服务器的默认音轨")
+    XCTAssertEqual(automatic.subtitle, .track("subtitle:3"))
+    XCTAssertNil(automatic.pick, "没改过就不交给起播")
+
+    XCTAssertEqual(selection([source], settings: .init(audio: .mandarin, mode: .off)).audio?.serverStreamIndex, 2)
+    XCTAssertEqual(selection([source], settings: .init(mode: .off)).subtitle, .off)
+
+    let memory = TrackMemory(audio: TrackFeatures(source.tracks[1]), subtitle: .track(TrackFeatures(source.tracks[4])))
+    let remembered = selection([source], settings: .init(audio: .english), memory: memory)
+    XCTAssertEqual(remembered.audio?.serverStreamIndex, 2)
+    XCTAssertEqual(remembered.subtitle, .track("subtitle:5"))
+  }
+
+  func testForcedCuesOfAFullPictureTrackAreNotShownAsThatTrack() throws {
+    let source = try source(#"""
+      {"Id":"a","Container":"mkv","MediaStreams":[
+        {"Type":"Subtitle","Index":1,"Codec":"PGSSUB","Language":"chi","Title":"简体中字"}]}
+      """#)
+    var file = selection([source], settings: .init(mode: .forcedOnly))
+    XCTAssertEqual(file.subtitle, .forcedCues("subtitle:1"))
+    let options = EpisodeFileSection.subtitleOptions(
+      EpisodeFileSection.options(for: file.subtitleTracks), automatic: file.automaticSubtitle)
+    XCTAssertEqual(options.map(\.title), ["关闭", "仅强制", "简体中字"])
+    file.selectSubtitle(.track("subtitle:1"))
+    XCTAssertEqual(file.pick?.tracks.subtitle, .track(source.tracks[0]))
+    file.selectSubtitle(.forcedCues("subtitle:1"))
+    XCTAssertNil(file.pick, "选回「仅强制」就是恢复自动")
+  }
+
+  func testSidecarsAreListedAfterEmbeddedSubtitlesLikeInThePlayer() throws {
+    let source = try source(#"""
+      {"Id":"a","Container":"mkv","MediaStreams":[
+        {"Type":"Subtitle","Index":0,"Codec":"srt","Language":"chi","IsExternal":true,"DeliveryUrl":"/zh.srt"},
+        {"Type":"Video","Index":1},{"Type":"Subtitle","Index":2,"Codec":"subrip","Language":"chi"}]}
+      """#)
+    let file = selection([source])
+    XCTAssertEqual(file.subtitleTracks.map(\.serverStreamIndex), [2, 0])
+    XCTAssertEqual(file.subtitle, .track("subtitle:2"), "同样合适时播放器取排在前面的内嵌那条")
+  }
+
+  // MARK: 改选
+
+  func testDuplicateIDsKeepChosenFeatureAndUniqueAlternativeSeparate() throws {
+    let trailer = try source(#"{"Id":"same","Name":"预告片","Container":"mp4","RunTimeTicks":600000000}"#)
+    let main = try remux(id: "same", name: "正片")
+    let alt = try remux(id: "alt", name: "备选")
+    let details = EpisodeFileDetails(
+      file: .init(server: "emby", itemID: "e1"), sources: [trailer, main, alt],
+      defaultChoice: .init(index: 1, role: .regular, reason: .serverOrder), settings: .init(), memory: .init())
+    var file = EpisodeFileSelection(details)
+    XCTAssertEqual(file.source, main)
+    XCTAssertEqual(file.versionSource("same"), main)
+    XCTAssertFalse(file.canPickTracks)
+    XCTAssertEqual(file.audioTracks.count, 2)
+    file.selectAudio("audio:2")
+    XCTAssertNil(file.pick)
+    file.selectVersion("alt")
+    XCTAssertTrue(file.canPickTracks)
+    XCTAssertEqual(file.pick?.versionID(for: details.file), "alt")
+    file.selectVersion("same")
+    XCTAssertEqual(file.source, main)
+    XCTAssertNil(file.pick)
+  }
+
+  func testPickCarriesOnlyWhatChangedAndResetsTracksWithTheVersion() throws {
+    let other = try remux(id: "b", name: "剧名 - WEB")
+    var file = selection([try remux(), other])
+    file.selectAudio("audio:2")
+    XCTAssertEqual(file.audio?.serverStreamIndex, 2)
+    let ref = ServerFileRef(server: "emby", itemID: "e1")
+    XCTAssertNil(try XCTUnwrap(file.pick).versionID(for: ref), "只改音轨时版本仍自动选")
+    XCTAssertNil(file.pick?.tracks.subtitle)
+
+    file.selectSubtitle(.off)
+    file.selectVersion("b")
+    XCTAssertEqual(file.audio?.serverStreamIndex, 1, "换版本后按新版本重新选")
+    file.selectSubtitle(.track("subtitle:5"))
+    let pick = try XCTUnwrap(file.pick)
+    XCTAssertEqual(pick.versionID(for: ref), "b")
+    XCTAssertEqual(pick.tracks(for: ref, sourceID: "b"), RequestedTracks(subtitle: .track(other.tracks[4])))
+    XCTAssertEqual(pick.tracks(for: ref, sourceID: "a"), RequestedTracks(), "不用到别的版本上")
+    let copy = ServerFileRef(server: "emby", itemID: "e2")
+    XCTAssertNil(pick.versionID(for: copy), "不用到别的文件上")
+    XCTAssertEqual(pick.tracks(for: copy, sourceID: "b"), RequestedTracks())
+  }
+
+  // MARK: 起播选轨
+
+  func testRequestedTracksComeBeforeMemoryAndSettings() throws {
+    let source = try remux()
+    let audio = [
+      PlayerTrack(id: 1, title: "Surround 7.1", language: "eng", codec: "truehd", isDefault: true, channels: 8),
+      PlayerTrack(id: 2, title: "国语", language: "chi", codec: "aac", channels: 2),
+    ]
+    let external = PlayerTrack.externalSubtitleID(at: 0)
+    let subtitles = [
+      PlayerTrack(id: 3, title: "简体中字", language: "chi", codec: "ass"),
+      PlayerTrack(id: 4, language: "chi", codec: "pgssub"),
+      PlayerTrack(id: 5, title: "SDH", language: "eng", codec: "subrip", isHearingImpaired: true),
+      PlayerTrack(id: external, language: "jpn", codec: "subrip", isForced: true, isExternal: true),
+    ]
+    let map = PlaybackTrackIndexMap(
+      source: source, external: [ExternalSubtitle(url: URL(fileURLWithPath: "/ja.srt"), serverStreamIndex: 6)],
+      audio: audio, subtitles: subtitles)
+    var policy = TrackSelectionPolicy(
+      source: source, settings: .init(audio: .english, mode: .off),
+      memory: TrackMemory(audio: TrackFeatures(audio[0]), subtitle: .off),
+      requested: RequestedTracks(audio: source.tracks[1], subtitle: .track(source.tracks[5])))
+    XCTAssertEqual(policy.loadPreferences().audioSourceStreamIndex, 2, "载入时就用指定的音轨，不必换一次")
+    XCTAssertEqual(policy.audioDecision(tracks: audio, map: map, selected: 1), 2)
+    XCTAssertEqual(
+      policy.subtitleDecision(tracks: subtitles, map: map), .init(id: external, mode: .on), "设置和记忆都关了字幕也照指定的开")
+    XCTAssertEqual(
+      policy.subtitleDecision(tracks: subtitles, map: map, excluding: [external]), .off, "指定的加载失败后照常往下选")
+
+    policy.requested.subtitle = .off
+    policy.memory.subtitle = nil
+    policy.settings.mode = .on
+    XCTAssertEqual(policy.subtitleDecision(tracks: subtitles, map: map), .off)
+
+    policy.requested = RequestedTracks(audio: source.tracks[1])
+    XCTAssertEqual(
+      policy.audioDecision(tracks: [audio[0]], map: .init(), selected: 1), 1, "文件里没有指定的那条时按记忆和设置选")
+  }
+
+  func testRequestedTrackWithoutAStreamIndexIsFoundByItsFeatures() throws {
+    let track = ServerTrack(
+      kind: .subtitle, serverStreamIndex: nil, position: 0, codec: "srt", language: "chi", title: "简体", isExternal: true)
+    let policy = TrackSelectionPolicy(
+      source: ServerMediaSource(id: "a", tracks: [track]), requested: RequestedTracks(subtitle: .track(track)))
+    let external = PlayerTrack(id: 9, title: "简体", language: "chi", codec: "subrip", isExternal: true)
+    let embedded = PlayerTrack(id: 3, title: "简体", language: "chi", codec: "subrip")
+    XCTAssertEqual(policy.requestedSubtitle(tracks: [embedded, external], map: .init())?.id, 9)
+    XCTAssertNil(policy.requestedSubtitle(tracks: [external, PlayerTrack(
+      id: 10, title: "简体", language: "chi", codec: "subrip", isExternal: true)], map: .init()), "分不清时不猜")
+  }
+
+  func testPlexSidecarWithoutIndexOrTitleIsFoundByItsDownloadID() {
+    // MoviePilot 给 Plex 外挂字幕的流序号和标题都是空的，取流清单里的标题是另外拼的。
+    let sidecars = [1, 2].map { number in
+      var track = ServerTrack(
+        kind: .subtitle, serverStreamIndex: nil, position: number, codec: "srt", language: "chi", isExternal: true)
+      track.subtitleID = "ms:plex:\(number).srt"
+      return track
+    }
+    let source = ServerMediaSource(id: "a", tracks: sidecars)
+    let external = [1, 2].map { number in
+      ExternalSubtitle(
+        url: URL(fileURLWithPath: "/\(number).srt"), title: "中文 (SRT External)", language: "chi", formatHint: "srt",
+        delivery: .download(id: "ms:plex:\(number).srt"))
+    }
+    let tracks = external.enumerated().map { $0.element.menuTrack(at: $0.offset) }
+    let map = PlaybackTrackIndexMap(source: source, external: external, audio: [], subtitles: tracks)
+    for (sidecar, track) in zip(sidecars, tracks) {
+      let policy = TrackSelectionPolicy(source: source, requested: RequestedTracks(subtitle: .track(sidecar)))
+      XCTAssertEqual(policy.requestedSubtitle(tracks: tracks, map: map)?.id, track.id)
+    }
+  }
+
+  func testFlagsTheServerDoesNotReportAreNotCompared() {
+    let tracks = [3, 4].map {
+      ServerTrack(kind: .subtitle, serverStreamIndex: $0, position: $0, codec: "subrip", language: "eng", isForced: false)
+    }
+    let source = ServerMediaSource(id: "a", tracks: tracks)
+    let subtitles = [
+      PlayerTrack(id: 3, language: "eng", codec: "subrip"),
+      PlayerTrack(id: 4, language: "eng", codec: "subrip", isHearingImpaired: true),
+    ]
+    let map = PlaybackTrackIndexMap(source: source, external: [], audio: [], subtitles: subtitles)
+    for track in tracks {
+      let policy = TrackSelectionPolicy(source: source, requested: RequestedTracks(subtitle: .track(track)))
+      XCTAssertEqual(policy.requestedSubtitle(tracks: subtitles, map: map)?.id, track.serverStreamIndex)
+    }
+  }
+
+  func testRequestedTrackIsNotTakenByNumberAfterTheListChanged() {
+    func sidecar(_ index: Int, _ language: String) -> ServerTrack {
+      ServerTrack(kind: .subtitle, serverStreamIndex: index, position: index, codec: "srt", language: language, isExternal: true)
+    }
+    // 打开面板后多了一条外挂字幕：原来的 6 号变成 7 号。
+    let source = ServerMediaSource(id: "a", tracks: [sidecar(6, "eng"), sidecar(7, "chi")])
+    let external = source.tracks.map {
+      ExternalSubtitle(
+        url: URL(fileURLWithPath: "/a.srt"), language: $0.language, formatHint: "srt", serverStreamIndex: $0.serverStreamIndex)
+    }
+    let tracks = external.enumerated().map { $0.element.menuTrack(at: $0.offset) }
+    let map = PlaybackTrackIndexMap(source: source, external: external, audio: [], subtitles: tracks)
+    let policy = TrackSelectionPolicy(source: source, requested: RequestedTracks(subtitle: .track(sidecar(6, "chi"))))
+    XCTAssertEqual(policy.requestedSubtitle(tracks: tracks, map: map)?.id, tracks[1].id)
+
+    let audio = ServerMediaSource(id: "a", tracks: [
+      ServerTrack(kind: .audio, serverStreamIndex: 1, position: 1, codec: "aac", language: "eng")
+    ])
+    let japanese = ServerTrack(kind: .audio, serverStreamIndex: 1, position: 1, codec: "aac", language: "jpn")
+    let preferences = TrackSelectionPolicy(source: audio, requested: RequestedTracks(audio: japanese)).loadPreferences()
+    XCTAssertEqual(preferences.audioLanguages, ["ja"])
+    XCTAssertNil(preferences.audioSourceStreamIndex)
+  }
+
+  func testMP3TracksMatchTheEnginesDecoderName() throws {
+    let source = try source(#"""
+      {"Id":"a","Container":"avi","DefaultAudioStreamIndex":1,"MediaStreams":[{"Type":"Video","Index":0},
+        {"Type":"Audio","Index":1,"Codec":"mp3","Language":"eng"},{"Type":"Audio","Index":2,"Codec":"mp3","Language":"jpn"}]}
+      """#)
+    let audio = [(1, "eng"), (2, "jpn")].map { PlayerTrack(id: $0.0, language: $0.1, codec: "mp3float") }
+    let map = PlaybackTrackIndexMap(source: source, external: [], audio: audio, subtitles: [])
+    let policy = TrackSelectionPolicy(source: source, requested: RequestedTracks(audio: source.tracks[1]))
+    XCTAssertEqual(policy.audioDecision(tracks: audio, map: map, selected: 2), 2)
+  }
+
+  func testIdenticalTracksUseTheCandidateIndex() throws {
+    // 蓝光常见两条完全相同的 PCM 音轨，流序号核对不出来。
+    let source = try source(#"""
+      {"Id":"a","Container":"mkv","MediaStreams":[{"Type":"Video","Index":0},
+        {"Type":"Audio","Index":1,"Codec":"aac","Channels":2},{"Type":"Audio","Index":2,"Codec":"aac","Channels":2}]}
+      """#)
+    let audio = [1, 2].map { PlayerTrack(id: $0, codec: "aac", channels: 2) }
+    let map = PlaybackTrackIndexMap(source: source, external: [], audio: audio, subtitles: [])
+    XCTAssertNil(map.playerID(2, kind: .audio))
+    let policy = TrackSelectionPolicy(source: source, requested: RequestedTracks(audio: source.tracks[1]))
+    XCTAssertEqual(policy.audioDecision(tracks: audio, map: map, selected: 1), 2)
+  }
+
+  // MARK: 面板
+
+  func testChangingPanelFileIsolatesLateDetailsAndOldTrackMenus() async throws {
+    let (gate, signal) = AsyncStream<Void>.makeStream()
+    let (started, ready) = AsyncStream<Void>.makeStream()
+    let details = selection([try remux()]).details
+    let other = EpisodeFileDetails(
+      file: ServerFileRef(server: "emby", itemID: "e2"), sources: [try remux(id: "b")],
+      defaultChoice: .init(index: 0, role: .regular, reason: .serverOrder), settings: .init(), memory: .init())
+    func request(for file: ServerFileRef) -> EpisodePanelFile.Request {
+      let candidate = EpisodeFileCandidate(
+        id: file, destination: .init(), series: 100, episode: 101,
+        item: ServerMediaItem(id: file.itemID, kind: .episode), coverage: [], match: nil, remembered: false)
+      return .init(episode: 101, candidate: candidate, availability: .playable(server: file.server))
+    }
+    let first = EpisodePanelFile(request(for: details.file))
+    let late = Task {
+      await first.load { _ in
+        ready.yield()
+        for await _ in gate { break }
+        return details
+      }
+    }
+    for await _ in started { break }
+    let second = EpisodePanelFile(request(for: other.file))
+    XCTAssertNil(second.selection)
+    await second.load { _ in other }
+    signal.yield()
+    await late.value
+    var old = try XCTUnwrap(first.selection)
+    old.selectSubtitle(.off)
+    first.update(old)
+    XCTAssertNotNil(first.selection?.pick)
+    XCTAssertEqual(second.selection?.sourceID, "b")
+    XCTAssertNil(second.selection?.pick)
+    let back = EpisodePanelFile(first.request)
+    await back.load { _ in other }
+    XCTAssertTrue(back.failed)
+    XCTAssertNil(back.selection, "不能拿另一份文件的版本和轨道起播")
+  }
+
+  func testPanelSurvivesLosingTheFileWhileOpen() async throws {
+    @MainActor final class Model: ObservableObject {
+      @Published var availability = EpisodeAvailability.playable(server: "emby")
+    }
+    struct Host: View {
+      @ObservedObject var model: Model
+      let details: EpisodeFileDetails
+
+      var body: some View {
+        EpisodeActionSheet(
+          episode: MoviePilotEpisode(TmdbEpisode(id: 101, episodeNumber: 1), season: 1, index: 0), seriesTitle: "剧名",
+          entry: EpisodeEntry(availability: model.availability, trialBlock: nil),
+          isCancellingTrial: false, isRechecking: false, candidates: [], loadFile: { _ in details },
+          onRemember: { _ in }, onAction: { _, _, _ in })
+      }
+    }
+    let model = Model()
+    let details = selection([try remux()]).details
+    let window = UIWindow(frame: UIScreen.main.bounds)
+    window.rootViewController = UIHostingController(rootView: Host(model: model, details: details))
+    window.makeKeyAndVisible()
+    defer { window.isHidden = true }
+    try await Task.sleep(for: .seconds(1))
+    // 重新检查后变成不能播：文件信息淡出期间还会读一次选择。
+    model.availability = .notOnServer
+    try await Task.sleep(for: .seconds(1))
+    XCTAssertNotNil(window.rootViewController?.view)
+  }
+}

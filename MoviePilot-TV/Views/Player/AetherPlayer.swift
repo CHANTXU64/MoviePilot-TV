@@ -1403,7 +1403,26 @@ final class AetherPlayer {
   private func confirmInitialTracksIfReady() {
     guard canConfirmInitialTracks else { return }
     active.didConfirmInitialTracks = true
-    events.send((.tracksConfirmed(nil), generation))
+    let requested = confirmedRequests
+    if requested.isEmpty { events.send((.tracksConfirmed(nil), generation)) }
+    for choice in requested { events.send((.tracksConfirmed(choice), generation)) }
+  }
+
+  /// 起播前指定、现在确实在用的轨道。和播放中手动选的一样交给会话记下，自动选中的不算。
+  private var confirmedRequests: [ManualTrackChoice] {
+    let selection = active.selection
+    var choices: [ManualTrackChoice] = []
+    if let id = selection.requestedAudioID(tracks: audioTracks, map: active.trackMap), id == selectedAudioTrackID,
+      let track = audioTracks.first(where: { $0.id == id })
+    {
+      choices.append(.audio(track))
+    }
+    if case .settled(let choice) = active.subtitleIntent,
+      let requested = selection.requestedSubtitle(tracks: subtitleTracks, map: active.trackMap), requested.id == choice.id
+    {
+      choices.append(.subtitle(subtitleTracks.first { $0.id == requested.id }))
+    }
+    return choices
   }
 
   /// 重建期间引擎会暂时清空激活轨。已确认关闭、尚未决策和无法映射分别处理。
@@ -1429,6 +1448,7 @@ final class AetherPlayer {
     var full = active.selection
     full.settings.mode = .on
     full.memory.subtitle = nil
+    full.requested.subtitle = nil
     return full.subtitleDecision(tracks: subtitleTracks, map: active.trackMap).id ?? fallback
   }
 
@@ -1710,6 +1730,10 @@ final class AetherPlayer {
     }
     switch active.subtitleIntent {
     case .automatic(var excluding):
+      // 指定的字幕加载不出来要说一声，再照常换别的；自动选的那条换了不用说。
+      if active.selection.requestedSubtitle(tracks: subtitleTracks, map: active.trackMap)?.id == id {
+        presentation.subtitleSelectionFailure = UUID()
+      }
       excluding.insert(id)
       applySubtitle(.automatic(excluding: excluding), on: engine)
       return

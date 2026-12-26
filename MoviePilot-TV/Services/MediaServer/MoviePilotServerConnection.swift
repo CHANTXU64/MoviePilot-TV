@@ -219,6 +219,8 @@ nonisolated extension MoviePilotMediaItem {
       // 默认流没有可记忆的版本编号，也不能据此认领分卷。
       return [ServerMediaSource(id: "", itemID: item.id, chapters: Self.serverChapters(chapters))]
     }
+    // MoviePilot 原样转发 Plex 的码率，单位是千比特，和接口写明的比特不符，不拿来显示。
+    let hasBitrate = server_type?.lowercased() != "plex"
     return zip(media_sources ?? [], candidates).enumerated().map { offset, pair in
       let (source, candidate) = pair
       // MP 不提供每个版本自己的条目 ID。只使用能由首段明确指认的版本，绝不把媒体源 ID 当成条目 ID。
@@ -228,6 +230,7 @@ nonisolated extension MoviePilotMediaItem {
       let version = PlaybackVersionPolicy.versionName(
         name: name, container: source.container, width: candidate.width, range: candidate.range)
       let chapterList = source.chapters?.isEmpty == false ? source.chapters : (offset == 0 ? chapters : nil)
+      let video = source.streams.lazy.compactMap { $0 }.first { $0.type == "video" }
       return ServerMediaSource(
         id: source.id, itemID: belongs && (!item.hasMultipleParts || first != nil) ? item.id : nil,
         name: version.name, container: source.container,
@@ -239,9 +242,12 @@ nonisolated extension MoviePilotMediaItem {
           guard let stream else { return ServerStream(index: nil, type: nil, isExternal: true) }
           return ServerStream(index: stream.index, type: stream.type, isExternal: stream.is_external == true)
         },
-        tracks: source.streams.enumerated().compactMap { $0.element?.track(position: $0.offset) },
+        tracks: source.streams.enumerated().compactMap { $0.element?.track(position: $0.offset, hasBitrate: hasBitrate) },
         versionHint: candidate.hint, versionLabel: version.label,
-        videoWidth: candidate.width, dynamicRange: candidate.range)
+        videoWidth: candidate.width, dynamicRange: candidate.range,
+        video: video.map {
+          .init(codec: $0.codec, width: $0.width, height: $0.height, bitrate: hasBitrate ? $0.bitrate : nil)
+        })
     }
   }
 }
@@ -259,13 +265,17 @@ private nonisolated extension MoviePilotMediaItem.Stream {
     }
   }
 
-  func track(position: Int) -> ServerTrack? {
+  func track(position: Int, hasBitrate: Bool) -> ServerTrack? {
     guard (type == "audio" && is_external != true) || type == "subtitle" else { return nil }
-    if is_external == true, subtitle_id?.nilIfBlank == nil { return nil }
+    if is_external == true {
+      guard let id = subtitle_id?.nilIfBlank, MoviePilotServerConnection.canPlaySidecar(id: id, codec: codec)
+      else { return nil }
+    }
     var track = ServerTrack(
       kind: type == "audio" ? .audio : .subtitle, serverStreamIndex: index, position: position,
       codec: codec, language: language, title: title?.nilIfBlank, channels: channels,
-      isDefault: is_default == true, isForced: is_forced, isExternal: is_external == true)
+      isDefault: is_default == true, isForced: is_forced, isExternal: is_external == true,
+      channelLayout: channel_layout, bitrate: hasBitrate ? bitrate : nil)
     track.subtitleID = subtitle_id?.nilIfBlank
     return track
   }

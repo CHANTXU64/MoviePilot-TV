@@ -1163,6 +1163,21 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertEqual(reloaded.match("new", account: account), 456)
   }
 
+  func testEpisodeFileMemoryUsesAccountPreferencePolicyAndIsRemovedWithTheOwner() async throws {
+    let manager = try await makePendingVerifiedSession()
+    let row = try XCTUnwrap(manager.store.index.account(manager.recordID))
+    let scope = manager.current.accountData
+    let key = AccountPreferenceID.episodeFileMemory.storageKey(profileKey: row.profileKey)
+    XCTAssertTrue(scope.save(["chosen"], for: .episodeFileMemory, policy: .userIntent))
+    let stored = try XCTUnwrap(defaults.data(forKey: key))
+    XCTAssertFalse(scope.save(["other"], for: .episodeFileMemory, policy: .maintenance))
+    XCTAssertEqual(defaults.data(forKey: key), stored)
+    XCTAssertTrue(manager.removeAccount(row))
+    XCTAssertNil(defaults.object(forKey: key))
+    XCTAssertFalse(scope.save(["stale"], for: .episodeFileMemory, policy: .userIntent))
+    XCTAssertNil(scope.data(for: .episodeFileMemory))
+  }
+
   func testLibraryRecognitionSettingsAndHistoryAreRemovedWithTheirAccount() async throws {
     await configureAdmin(owner: ownerA)
     let manager = launch()

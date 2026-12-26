@@ -444,7 +444,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
   /// 「这份文件是哪一集」（详情页的「继续播放」）要知道它对上过哪一集、有没有反证。多集文件对上几集。
   private(set) var numberMatches: [String: [Int: UncertainEpisodeMatch]]
   /// 外部编号在 TMDB 指向别的剧的文件（服务器条目 ID）：不管对没对上集，都是它不是这部剧这一集的反证。
-  let conflictingFileIDs: Set<String>
+  private(set) var conflictingFileIDs: Set<String>
   /// 按原生整剧副本与目录推断的文件编号，未使用剧集组的文件不在此表。
   let numberingGroups: [String: String]
   /// 按剧集组编号时，每个文件按它自己的季号集号在组内对到的那一集（服务器条目 ID → TMDB 单集 ID），不管有没有别的依据、
@@ -464,6 +464,34 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
   /// 或按外部编号查找、按 ID 补查、读 MoviePilot 集列表有一步失败。读到的照常用，找不到某一集时不能说这台上没有。
   private(set) var incompleteReason: String?
   var supplementalSeasons: [ServerEpisodeRead.Season] = []
+  private(set) var additionalCandidates: [Int: [UncertainFile]] = [:]
+  /// 值是这条记忆在当前账号整剧记录中的顺序，跨服时采用最近确认且复核通过的那份。
+  private(set) var rememberedOrder: [Int: Int] = [:]
+
+  /// 当前整剧副本已经换成另一部剧。仅隔离这份的文件，保留其他库中已核实的集，
+  /// 本轮没有替代文件时也不能据此开放试看。
+  mutating func excludeSeriesCopy(_ copy: String) {
+    for id in episodeIDs {
+      let certain = confirmed[id] ?? []
+      let possible = additionalCandidates[id] ?? uncertain[id] ?? []
+      let removed = (certain + possible.map(\.item)).filter { $0.seriesID == copy }
+      guard !removed.isEmpty else { continue }
+      conflictingFileIDs.formUnion(removed.map(\.id))
+      let kept = certain.filter { $0.seriesID != copy }
+      let others = possible.filter { $0.item.seriesID != copy }
+      confirmed[id] = kept.isEmpty ? nil : kept
+      uncertain[id] = kept.isEmpty && !others.isEmpty ? others : nil
+      additionalCandidates[id] = !kept.isEmpty && !others.isEmpty ? others : nil
+      if certain.first?.seriesID == copy { rememberedOrder[id] = nil }
+    }
+    incompleteReason = "整剧编号已变化，请重新核对媒体库"
+  }
+
+  mutating func preferVerified(_ item: ServerMediaItem, for episodeID: Int, order: Int) {
+    confirmed[episodeID] = [item] + (confirmed[episodeID] ?? []).filter { $0.id != item.id }
+    rememberedOrder[episodeID] = order
+    if let files = uncertain.removeValue(forKey: episodeID) { additionalCandidates[episodeID] = files }
+  }
   let summary: Summary
   private let comparedPaths: Set<String>
   private let suffixNames: Set<String>
@@ -678,6 +706,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
     }
     self.numberedEpisodeIDs = numberedEpisodeIDs
     // 同一集有几份时，编号指向别的剧的排在后面：面板说明、起播和接着播都先用没有冲突的那份（保持服务器原来的顺序）。
+    additionalCandidates = uncertain.filter { confirmed[$0.key] != nil }
     self.uncertain = uncertain.filter { confirmed[$0.key] == nil }.mapValues { files in
       files.filter { !$0.match.identityConflict } + files.filter(\.match.identityConflict)
     }

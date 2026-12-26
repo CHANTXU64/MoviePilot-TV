@@ -130,7 +130,7 @@ nonisolated struct BaseItemDto: Identifiable {
   /// 起播后播放器读出的时长由 `MediaSession.runtime` 给出。
   @MainActor
   static func playback(_ prepared: PreparedPlayback) -> BaseItemDto {
-    var dto = BaseItemDto(item: prepared.item, metadata: prepared.metadata, episode: prepared.episode)
+    var dto = BaseItemDto(item: prepared.item, metadata: prepared.metadata, episode: prepared.isTemporary ? nil : prepared.episode)
     dto.runTimeTicks = prepared.durationSeconds(playerSeconds: nil).map(Self.ticks(seconds:))
     return dto
   }

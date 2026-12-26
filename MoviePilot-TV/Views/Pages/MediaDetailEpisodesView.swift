@@ -290,6 +290,7 @@ private struct EpisodeBrowser: View {
     /// 能播的集在服务器上的文件时长（秒），TMDB 没给时长时用来补上。
     var serverRuntimes: [MoviePilotEpisode.ID: Double] = [:]
     var combinedLabels: [MoviePilotEpisode.ID: String] = [:]
+    var candidates: [Int: [EpisodeFileCandidate]] = [:]
     /// 看过一部分的集看到了哪里（0…1），卡片上画已播放进度条。
     var watchProgress: [MoviePilotEpisode.ID: Double] = [:]
     /// 应用内播放不可用（版本不支持、设置里关了、没有能播放的服务器）：不显示播放和试看。
@@ -1064,19 +1065,27 @@ private struct EpisodeBrowser: View {
     }
   }
 
-  private func performPanelAction(_ button: EpisodeEntry.PanelButton, on episode: MoviePilotEpisode) {
+  private func performPanelAction(
+    _ button: EpisodeEntry.PanelButton, on episode: MoviePilotEpisode, pick: EpisodeFilePick?, file: EpisodeFileCandidate?
+  ) {
     switch button {
     case .play:
       // 按此刻面板上的说明给许可，关掉面板后原样交给起播。
       let acceptance = entry(for: episode)?.panelPlaybackAcceptance ?? .confirmedOnly
-      afterPanelDismiss = { play(episode, accepting: acceptance) }
+      let snapshot = apiService.sessionSnapshot()
+      afterPanelDismiss = {
+        guard apiService.isSessionUnchanged(from: snapshot) else { return }
+        play(episode, accepting: acceptance, pick: pick, file: file)
+      }
       panelEpisode = nil
     case .startTrial:
       // 进度显示在卡片正中，不用开着面板等：关掉面板，焦点回到这张卡。
       panelEpisode = nil
       startTrial(episode)
     case .cancelTrial(let id): cancelTrial(id)
-    case .recheck: retryAvailability(season: episode.seasonNumber)
+    case .recheck:
+      group.checkedEpisode = episode
+      retryAvailability(season: episode.seasonNumber)
     case .trialUnavailable: break
     }
   }
@@ -1088,7 +1097,11 @@ private struct EpisodeBrowser: View {
   }
 
   /// 按集起播：带上这一集所在那一季的集列表，播放器里能接着播上一集、下一集。
-  private func play(_ episode: MoviePilotEpisode, accepting acceptance: EpisodeMatchAcceptance) {
+  /// 明确改选文件或轨道时，冻结媒体服务器目标与面板里选中的那一份。
+  private func play(
+    _ episode: MoviePilotEpisode, accepting acceptance: EpisodeMatchAcceptance, pick: EpisodeFilePick? = nil,
+    file: EpisodeFileCandidate? = nil
+  ) {
     guard let playback, let context = playbackContext(playback),
       case .loaded(let list) = group.episodeStates[episode.seasonNumber]
     else { return }
@@ -1098,7 +1111,11 @@ private struct EpisodeBrowser: View {
       returningTo: .episode(ownerID: focusOwnerID, seriesID: tmdbID, id: episode.id), on: coordinator
     ) {
       coordinator.play(
-        .episode(QueuedEpisode(context: context, episode: episode, seasonEpisodes: list), accepting: acceptance))
+        .episode(
+          QueuedEpisode(
+            context: context, episode: episode, seasonEpisodes: list, preferredFile: file?.id ?? pick?.file,
+            pick: pick, chosenFile: file),
+          accepting: acceptance))
     }
   }
 
@@ -1155,8 +1172,20 @@ private struct EpisodeBrowser: View {
       entry: entry,
       isCancellingTrial: entry.trial.subscriptionID.map(cancellingTrials.contains) ?? false,
       isRechecking: currentAvailability(season: episode.seasonNumber)?.isRefreshing == true,
-      onAction: { performPanelAction($0, on: episode) }
+      candidates: episode.tmdbEpisodeID.flatMap { currentAvailability(season: episode.seasonNumber)?.candidates[$0] } ?? [],
+      loadFile: { file in
+        guard let playback, let context = playbackContext(playback) else { return nil }
+        return await apiService.sessionScope.playbackCoordinator.episodeFileDetails(
+          for: episode, context: context, candidate: file)
+      },
+      onRemember: { file in
+        guard let playback, let context = playbackContext(playback) else { throw PlaybackError.notFound }
+        try await apiService.sessionScope.playbackCoordinator.setRemembered(
+          file, context: context, episode: episode, remember: !file.remembered)
+      },
+      onAction: { performPanelAction($0, on: episode, pick: $1, file: $2) }
     )
+    .id(apiService.sessionSnapshot())
     .task(id: pollsTrial ? request?.key : nil) {
       guard pollsTrial, let request else { return }
       await trial.poll(request)
@@ -1232,6 +1261,7 @@ private struct EpisodeBrowser: View {
       let results = lookup.availability
       state.results = Dictionary(zip(episodes.map(\.id), results), uniquingKeysWith: { first, _ in first })
       state.combinedLabels = lookup.combinedLabels
+      state.candidates = lookup.candidates
       state.serverRuntimes = Dictionary(
         zip(episodes.map(\.id), lookup.serverRuntimeSeconds).compactMap { id, seconds in seconds.map { (id, $0) } },
         uniquingKeysWith: { first, _ in first })

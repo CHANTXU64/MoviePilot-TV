@@ -154,14 +154,19 @@ nonisolated extension PlaybackMediaInfo {
 
   /// 编码是解码器的名字（DTS 是 `dca`，MP3 是 `mp3float`），DTS-HD、TrueHD 全景声只写在档次里。
   static func audioFormat(_ track: TrackInfo) -> String? {
-    switch track.codec.lowercased() {
+    audioFormat(
+      codec: track.codec, profile: track.profile, isObjectAudio: isObjectAudio(track), isDTSX: track.isDTSX)
+  }
+
+  private static func audioFormat(codec: String, profile: String?, isObjectAudio: Bool, isDTSX: Bool) -> String? {
+    switch codec.lowercased() {
     case "", "unknown": return nil
-    case "truehd": return isObjectAudio(track) ? "TrueHD 全景声" : "TrueHD"
-    case "eac3": return isObjectAudio(track) ? "E-AC-3 全景声" : "E-AC-3"
+    case "truehd": return isObjectAudio ? "TrueHD 全景声" : "TrueHD"
+    case "eac3": return isObjectAudio ? "E-AC-3 全景声" : "E-AC-3"
     case "ac3": return "AC-3"
     case "dca", "dts":
-      if track.isDTSX { return "DTS:X" }
-      return track.profile.flatMap { $0.hasPrefix("DTS") ? $0 : nil } ?? "DTS"
+      if isDTSX { return "DTS:X" }
+      return profile.flatMap { $0.hasPrefix("DTS") ? $0 : nil } ?? "DTS"
     case "aac_latm": return "AAC"
     case let codec where codec.hasPrefix("pcm_"): return "PCM"
     case let codec where codec.hasSuffix("float"): return codec.dropLast("float".count).uppercased()
@@ -179,21 +184,23 @@ nonisolated extension PlaybackMediaInfo {
     track.isAtmos || track.isDTSX || track.profile?.localizedCaseInsensitiveContains("atmos") == true
   }
 
-  static func channels(_ track: TrackInfo) -> String? {
-    switch track.channels {
+  static func channels(_ track: TrackInfo) -> String? { channels(track.channels, layout: track.channelLayout) }
+
+  private static func channels(_ count: Int, layout: String?) -> String? {
+    switch count {
     case ...0: return nil
     case 1: return "单声道"
     case 2: return "立体声"
     default: break
     }
     // 布局可能带后缀，如「5.1(side)」。
-    if let layout = track.channelLayout?.prefix(while: { $0.isNumber || $0 == "." }), layout.contains(".") {
+    if let layout = layout?.prefix(while: { $0.isNumber || $0 == "." }), layout.contains(".") {
       return "\(layout) 声道"
     }
-    return switch track.channels {
+    return switch count {
     case 6: "5.1 声道"
     case 8: "7.1 声道"
-    default: "\(track.channels) 声道"
+    default: "\(count) 声道"
     }
   }
 
@@ -222,8 +229,8 @@ nonisolated extension PlaybackMediaInfo {
       case "subrip", "srt": "SRT"
       case "ass", "ssa": "ASS"
       case "pgssub", "hdmv_pgs_subtitle": "PGS"
-      case "dvdsub", "dvd_subtitle": "VobSub"
-      case "webvtt": "WebVTT"
+      case "dvdsub", "dvd_subtitle", "vobsub": "VobSub"
+      case "webvtt", "vtt": "WebVTT"
       case "mov_text": "MP4 字幕"
       case "dvbsub", "dvb_subtitle": "DVB 字幕"
       case let codec where codec.contains("teletext"): "图文电视字幕"
@@ -272,6 +279,70 @@ nonisolated extension PlaybackMediaInfo {
       }
     }
     return result == KERN_SUCCESS ? info.phys_footprint : nil
+  }
+}
+
+// MARK: - 起播前
+
+/// 单集面板里的说明，只有服务器给的参数，缺的项不写。
+@MainActor
+extension PlaybackMediaInfo {
+  /// `isBrief`：菜单里一行放不下全部，只留区分版本最有用的几项。
+  static func versionDetail(_ source: ServerMediaSource, isBrief: Bool = false) -> String? {
+    let video = source.video
+    // 版本名里已经写了「杜比视界」时不重复。
+    let range = source.dynamicRange.map(rangeName).flatMap { source.name?.contains($0) == true ? nil : $0 }
+    let codec = videoCodec(video?.codec, bitDepth: video?.bitDepth)
+    let size = fileSize(source.fileSize)
+    if isBrief { return joined([range, codec, size]) }
+    return joined([
+      range, codec, Self.size(width: video?.width ?? 0, height: video?.height ?? 0),
+      video?.isInterlaced == true ? "隔行扫描" : nil, frameRate(video?.frameRate),
+      bitrate(video?.bitrate.map(Double.init)), size,
+    ])
+  }
+
+  static func trackDetail(_ track: ServerTrack) -> String? {
+    switch track.kind {
+    case .audio:
+      let profile = track.profile
+      let isDTSX = profile?.contains("DTS:X") == true
+      let format = audioFormat(
+        codec: track.codec ?? "", profile: profile,
+        isObjectAudio: isDTSX || profile?.localizedCaseInsensitiveContains("atmos") == true, isDTSX: isDTSX)
+      return joined([
+        language(of: track), format, channels(track.channels ?? 0, layout: track.channelLayout),
+        bitrate(track.bitrate.map(Double.init)),
+      ])
+    case .subtitle:
+      return joined([
+        language(of: track), subtitleFormat(PlayerTrack(track, id: 0)), track.isHearingImpaired == true ? "听障" : nil,
+      ])
+    }
+  }
+
+  /// 轨道名用了片源写的标题时补上语言；标题里已经有的不重复。
+  private static func language(of track: ServerTrack) -> String? {
+    guard let title = track.title, track.language != "und",
+      let language = PlayerTrackLabel.languageName(track.language), !title.contains(language)
+    else { return nil }
+    return language
+  }
+
+  private static func rangeName(_ range: PlaybackVersionPolicy.DynamicRange) -> String {
+    switch range {
+    case .sdr: "SDR"
+    case .hdr: "HDR"
+    case .hdr10: "HDR10"
+    case .hdr10Plus: "HDR10+"
+    case .hlg: "HLG"
+    case .dolbyVision: "杜比视界"
+    }
+  }
+
+  private static func joined(_ parts: [String?]) -> String? {
+    let parts = parts.compactMap { $0 }
+    return parts.isEmpty ? nil : parts.joined(separator: " · ")
   }
 }
 

@@ -705,6 +705,12 @@ nonisolated struct ServerTrack: Equatable, Sendable, Identifiable {
   /// 轨道标题：只用片源写的 `Title`；服务器拼的 `DisplayTitle` 不当标题，没写时为 nil。
   let title: String?
   let channels: Int?
+  /// 以下三项只供起播前显示，服务器没给时为 nil。编码档次如 `DTS-HD MA`，全景声也只写在这里。
+  let profile: String?
+  /// 声道布局，如 `5.1(side)`。
+  let channelLayout: String?
+  /// 码率（比特每秒）。
+  let bitrate: Int?
   /// 文件里的默认标记（Emby `MediaStream.IsDefault`）。服务器按用户算出的默认轨另存
   /// （`ServerMediaSource.defaultAudioStreamIndex` / `defaultSubtitleStreamIndex`），两者不是一回事。
   let isDefault: Bool
@@ -718,7 +724,8 @@ nonisolated struct ServerTrack: Equatable, Sendable, Identifiable {
   init(
     kind: Kind, serverStreamIndex: Int?, position: Int, codec: String? = nil, language: String? = nil,
     title: String? = nil, channels: Int? = nil, isDefault: Bool = false, isForced: Bool? = nil,
-    isHearingImpaired: Bool? = nil, isExternal: Bool = false
+    isHearingImpaired: Bool? = nil, isExternal: Bool = false, profile: String? = nil,
+    channelLayout: String? = nil, bitrate: Int? = nil
   ) {
     self.id =
       serverStreamIndex.map { "\(kind.identifier):\($0)" } ?? "\(kind.identifier):pos\(position)"
@@ -728,6 +735,9 @@ nonisolated struct ServerTrack: Equatable, Sendable, Identifiable {
     self.language = language
     self.title = title
     self.channels = channels
+    self.profile = profile
+    self.channelLayout = channelLayout
+    self.bitrate = bitrate
     self.isDefault = isDefault
     self.isForced = isForced
     self.isHearingImpaired = isHearingImpaired
@@ -762,6 +772,17 @@ nonisolated struct ServerStream: Equatable, Sendable {
 
 /// 条目的一个版本（片源）。
 nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
+  /// 主视频流的参数，只供起播前显示。服务器没给的项为 nil。
+  struct Video: Equatable, Sendable {
+    var codec: String?
+    var width: Int?
+    var height: Int?
+    var bitDepth: Int?
+    var frameRate: Double?
+    var bitrate: Int?
+    var isInterlaced: Bool?
+  }
+
   let id: String
   /// 该版本所属条目，用于读取其分段。与媒体源 ID 各自独立。
   let itemID: String?
@@ -772,6 +793,8 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   let versionLabel: String?
   let videoWidth: Int?
   let dynamicRange: PlaybackVersionPolicy.DynamicRange?
+  /// 片源没有视频流（未分析的文件）时为 nil。
+  let video: Video?
   /// 不能直连原文件的原因；nil 表示可以直连。
   let unsupportedReason: PlaybackUnsupported?
   /// 服务器是否从远端取源、是否声明可以直放。只用于取流失败时区分提示。
@@ -806,7 +829,8 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
     streams: [ServerStream] = [], droppedMediaStreams: Bool = false, tracks: [ServerTrack] = [],
     defaultAudioStreamIndex: Int? = nil,
     defaultSubtitleStreamIndex: Int? = nil, versionHint: PlaybackVersionPolicy.Hint? = nil,
-    versionLabel: String? = nil, videoWidth: Int? = nil, dynamicRange: PlaybackVersionPolicy.DynamicRange? = nil
+    versionLabel: String? = nil, videoWidth: Int? = nil, dynamicRange: PlaybackVersionPolicy.DynamicRange? = nil,
+    video: Video? = nil
   ) {
     self.id = id
     self.name = name
@@ -815,6 +839,7 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
     self.versionLabel = versionLabel
     self.videoWidth = videoWidth
     self.dynamicRange = dynamicRange
+    self.video = video
     self.unsupportedReason = unsupportedReason
     self.isRemote = isRemote
     self.supportsDirectPlay = supportsDirectPlay

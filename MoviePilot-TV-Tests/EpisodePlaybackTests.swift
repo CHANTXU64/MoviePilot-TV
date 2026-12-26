@@ -217,6 +217,21 @@ final class EpisodePlaybackModelTests: XCTestCase {
     [EpisodeListKey(episodeGroup: nil, season: 1): defaultSeason(count: 12, firstID: 101)]
   }
 
+  func testMostRecentVerifiedFileWinsAcrossServersRegardlessOfCatalogOrder() {
+    let first = serverEpisode("a", tmdb: 101)
+    let second = serverEpisode("b", tmdb: 101)
+    var a = ServerEpisodeIndex(serverName: "A", hasSeries: true, episodes: [first])
+    var b = ServerEpisodeIndex(serverName: "B", hasSeries: true, episodes: [second])
+    a.preferVerified(first, for: 101, order: 0)
+    b.preferVerified(second, for: 101, order: 1)
+    let choices: [ServerEpisodeLookup] = [.loaded(a), .loaded(b)]
+    for list in [choices, Array(choices.reversed())] {
+      XCTAssertEqual(EpisodeAvailability.resolve(episode(101), lookups: list), .playable(server: "B"))
+      XCTAssertEqual(EpisodeAvailability.serverFile(episode(101), lookups: list)?.item.id, "b")
+    }
+    XCTAssertEqual(EpisodeAvailability.serverFile(episode(101), lookups: [.loaded(a)])?.item.id, "a")
+  }
+
   func testMultiEpisodeFileCoversTheLaterEpisodesWhenNumberingMatches() {
     // S01E09-E10 只记了 E09 的 TMDB 单集 ID（109）；按默认顺序列表核对后，E10（110）也在这个文件里。
     let file = multiFile("e9-10", tmdb: 109, from: 9, to: 10)

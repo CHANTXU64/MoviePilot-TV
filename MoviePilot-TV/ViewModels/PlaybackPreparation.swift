@@ -154,7 +154,7 @@ enum PlaybackPreparation {
     let versions = try await connection.playbackVersions(for: item, isPlayback: true)
     let selection = try selectVersion(
       from: versions, item: item, server: connection.serverName, scope: scope,
-      workTMDBID: episode?.context.tmdbID, preferredSourceID: preferredSourceID)
+      workTMDBID: episode?.context.tmdbID, preferredSourceID: preferredSourceID, useMemory: episode?.isTemporary != true)
     guard let api = scope.apiService else { throw CancellationError() }
     return PlaybackPlan(
       connection: connection, selection: selection, episode: episode,
@@ -164,14 +164,14 @@ enum PlaybackPreparation {
   /// 整剧已解析到实际单集，多个媒体库副本也已选定本次要试的条目。
   static func selectVersion(
     from versions: PlaybackVersions, item: ServerMediaItem, server: String, scope: PlaybackScope,
-    workTMDBID: Int?, preferredSourceID: String? = nil
+    workTMDBID: Int?, preferredSourceID: String? = nil, useMemory: Bool = true
   ) throws -> PlaybackSelection {
     try scope.check()
     let file = ServerFileRef(server: server, itemID: item.id)
     let series = item.kind == .episode
       ? TrackMemoryStore.Identity(item: item, server: server, workTMDBID: workTMDBID) : nil
     let preference = preferredSourceID.map(PlaybackVersionPolicy.Preference.manual)
-      ?? scope.versionStore.preference(for: file, series: series, in: versions.sources)
+      ?? (useMemory ? scope.versionStore.preference(for: file, series: series, in: versions.sources) : .automatic)
     return try versions.select(preference)
   }
 
@@ -396,6 +396,7 @@ enum PlaybackSwitch {
     from origin: Origin, read: PlaybackProgressRead, resolver: EpisodeResolver, connection: any MediaServerConnection
   ) async throws -> PreparedPlayback {
     let original = origin.playback
+    if original.isTemporary, !continues(original) { throw PlaybackError.notFound }
     switch self {
     case .restart(let versionID):
       if let versionID {

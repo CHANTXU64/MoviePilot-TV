@@ -96,12 +96,13 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
   }
 
   struct Stream: Decodable, Sendable {
-    let index, channels, width: Int?
-    let type, codec, language, title, display_title, subtitle_id, video_range: String?
+    let index, channels, width, height, bitrate: Int?
+    let type, codec, language, title, display_title, subtitle_id, video_range, channel_layout: String?
     let is_external, is_default, is_forced: Bool?
 
     private enum CodingKeys: String, CodingKey {
-      case index, channels, width, type, codec, language, title, display_title, subtitle_id, video_range
+      case index, channels, width, height, bitrate, type, codec, language, title, display_title, subtitle_id
+      case video_range, channel_layout
       case is_external, is_default, is_forced
     }
 
@@ -112,6 +113,9 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
       index = ServerStream.normalizedIndex(try fields.decodeIfPresent(Int.self, forKey: .index))
       channels = try? fields.decode(Int.self, forKey: .channels)
       width = try? fields.decode(Int.self, forKey: .width)
+      height = try? fields.decode(Int.self, forKey: .height)
+      bitrate = try? fields.decode(Int.self, forKey: .bitrate)
+      channel_layout = try? fields.decode(String.self, forKey: .channel_layout)
       codec = try? fields.decode(String.self, forKey: .codec)
       language = try? fields.decode(String.self, forKey: .language)
       title = try? fields.decode(String.self, forKey: .title)

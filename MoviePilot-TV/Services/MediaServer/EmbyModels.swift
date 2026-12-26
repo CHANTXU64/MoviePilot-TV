@@ -336,6 +336,15 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
   let isInterlaced: Bool?
   /// 画面宽度，选版本时比较分辨率用。
   let width: Int?
+  /// 以下几项只供起播前显示。`averageFrameRate` 是全片平均值，`realFrameRate` 是流里标的。
+  let height: Int?
+  let bitDepth: Int?
+  let averageFrameRate: Double?
+  let realFrameRate: Double?
+  /// 码率（比特每秒）。
+  let bitRate: Int?
+  /// 声道布局，如 `5.1(side)`。
+  let channelLayout: String?
   /// HDR 类型：`None`、`Hdr10`、`Hdr10Plus`、`HyperLogGamma`、`DolbyVision`，选版本时不让 HDR 被换掉。
   let extendedVideoType: String?
   /// 流在文件里的序号（`Index`），选轨和上报选轨序号用。
@@ -360,7 +369,8 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
     width: Int? = nil, extendedVideoType: String? = nil, index: Int? = nil, language: String? = nil,
     title: String? = nil, channels: Int? = nil, isForced: Bool? = nil,
     isHearingImpaired: Bool? = nil, isExternal: Bool? = nil, deliveryMethod: String? = nil,
-    deliveryURL: String? = nil
+    deliveryURL: String? = nil, height: Int? = nil, bitDepth: Int? = nil, averageFrameRate: Double? = nil,
+    realFrameRate: Double? = nil, bitRate: Int? = nil, channelLayout: String? = nil
   ) {
     self.type = type
     self.codec = codec
@@ -368,6 +378,12 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
     self.profile = profile
     self.isInterlaced = isInterlaced
     self.width = width
+    self.height = height
+    self.bitDepth = bitDepth
+    self.averageFrameRate = averageFrameRate
+    self.realFrameRate = realFrameRate
+    self.bitRate = bitRate
+    self.channelLayout = channelLayout
     self.extendedVideoType = extendedVideoType
     self.index = index
     self.language = language
@@ -387,6 +403,12 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
     case profile = "Profile"
     case isInterlaced = "IsInterlaced"
     case width = "Width"
+    case height = "Height"
+    case bitDepth = "BitDepth"
+    case averageFrameRate = "AverageFrameRate"
+    case realFrameRate = "RealFrameRate"
+    case bitRate = "BitRate"
+    case channelLayout = "ChannelLayout"
     case extendedVideoType = "ExtendedVideoType"
     case index = "Index"
     case language = "Language"
@@ -407,6 +429,12 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
     profile = try? container.decodeIfPresent(String.self, forKey: .profile)
     isInterlaced = try? container.decodeIfPresent(Bool.self, forKey: .isInterlaced)
     width = try? container.decodeIfPresent(Int.self, forKey: .width)
+    height = try? container.decodeIfPresent(Int.self, forKey: .height)
+    bitDepth = try? container.decodeIfPresent(Int.self, forKey: .bitDepth)
+    averageFrameRate = try? container.decodeIfPresent(Double.self, forKey: .averageFrameRate)
+    realFrameRate = try? container.decodeIfPresent(Double.self, forKey: .realFrameRate)
+    bitRate = try? container.decodeIfPresent(Int.self, forKey: .bitRate)
+    channelLayout = try? container.decodeIfPresent(String.self, forKey: .channelLayout)
     extendedVideoType = try? container.decodeIfPresent(String.self, forKey: .extendedVideoType)
     index = ServerStream.normalizedIndex(try? container.decodeIfPresent(Int.self, forKey: .index))
     language = try? container.decodeIfPresent(String.self, forKey: .language)
@@ -561,7 +589,12 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
       tracks: tracks(playableExternalSubtitlePositions: playableExternalSubtitlePositions),
       defaultAudioStreamIndex: usesUserData ? defaultAudioStreamIndex : nil,
       defaultSubtitleStreamIndex: usesUserData ? defaultSubtitleStreamIndex : nil, versionHint: versionHint,
-      versionLabel: version.label, videoWidth: video?.width, dynamicRange: video?.dynamicRange)
+      versionLabel: version.label, videoWidth: video?.width, dynamicRange: video?.dynamicRange,
+      video: video.map {
+        .init(
+          codec: $0.codec, width: $0.width, height: $0.height, bitDepth: $0.bitDepth,
+          frameRate: $0.averageFrameRate ?? $0.realFrameRate, bitrate: $0.bitRate, isInterlaced: $0.isInterlaced)
+      })
   }
 
   /// 片头、片尾标记：`IntroStart` 与它后面最近的 `IntroEnd` 配成片头区间，只有起点时终点为空；
@@ -612,7 +645,8 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
           kind: .audio, serverStreamIndex: stream.index, position: position, codec: stream.codec,
           language: stream.language, title: title, channels: stream.channels,
           isDefault: stream.isDefault ?? false, isForced: stream.isForced,
-          isHearingImpaired: stream.isHearingImpaired, isExternal: false)
+          isHearingImpaired: stream.isHearingImpaired, isExternal: false, profile: stream.profile,
+          channelLayout: stream.channelLayout, bitrate: stream.bitRate)
       case "subtitle":
         if stream.isExternal == true {
           guard stream.isPlayableExternalSubtitle,

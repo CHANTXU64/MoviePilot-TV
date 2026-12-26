@@ -317,7 +317,7 @@ extension PlaybackPlan {
         throw PlaybackError.notFound
       }
     }
-    if case .resume(let scope) = transition.start, !version.isExtra {
+    if case .resume(let scope) = transition.start, !version.isExtra, episode?.isTemporary != true {
       let merged = read.mergingProgress(into: item, on: connection, versionItemID: version.source.itemID)
       item = merged.item
       if item.hasMultipleParts {
