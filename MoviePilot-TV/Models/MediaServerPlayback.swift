@@ -473,7 +473,7 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   func admitted(as judgement: EpisodeFileJudgement?) -> Self {
     guard let judgement else { return self }
     var result = usingListing(judgement.file)
-    if let id = judgement.tmdbEpisodeID, result.hasEpisodeListing || judgement.file == nil {
+    if let id = judgement.tmdbEpisodeID, judgement.file?.isEpisodeSummary == true || judgement.file == nil {
       result.episodeTarget = EpisodeTarget(id: id, airDateReference: judgement.airDateReference)
     }
     return result
@@ -486,9 +486,9 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
     }
     guard let episodeTarget else { return true }
     var recorded = self
-    recorded.isEpisodeSummary = hasEpisodeListing
+    recorded.isEpisodeSummary = seriesID != nil
     return ServerEpisodeIndex.admit(detail, as: EpisodeFileJudgement(
-      file: hasEpisodeListing ? recorded : nil, tmdbEpisodeID: episodeTarget.id,
+      file: recorded.isEpisodeSummary ? recorded : nil, tmdbEpisodeID: episodeTarget.id,
       airDateReference: episodeTarget.airDateReference)) == .same
   }
 

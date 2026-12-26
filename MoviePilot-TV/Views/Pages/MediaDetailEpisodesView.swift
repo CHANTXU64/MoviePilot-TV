@@ -279,6 +279,7 @@ private struct EpisodeBrowser: View {
     var availabilityRetries: [Int: Int] = [:]
     /// 后台补查查到新结果的次数：变了就重读播放状态，不强制重读服务器。
     var availabilityUpdates = 0
+    var checkedEpisode: MoviePilotEpisode?
   }
 
   /// 一季每集能不能播。`source` 变了（入库条目、应用内播放开关）就作废重查。
@@ -288,6 +289,7 @@ private struct EpisodeBrowser: View {
     var results: [MoviePilotEpisode.ID: EpisodeAvailability]?
     /// 能播的集在服务器上的文件时长（秒），TMDB 没给时长时用来补上。
     var serverRuntimes: [MoviePilotEpisode.ID: Double] = [:]
+    var combinedLabels: [MoviePilotEpisode.ID: String] = [:]
     /// 看过一部分的集看到了哪里（0…1），卡片上画已播放进度条。
     var watchProgress: [MoviePilotEpisode.ID: Double] = [:]
     /// 应用内播放不可用（版本不支持、设置里关了、没有能播放的服务器）：不显示播放和试看。
@@ -318,6 +320,7 @@ private struct EpisodeBrowser: View {
   }
 
   private struct AvailabilityRequest: Equatable {
+    let target: MoviePilotEpisode?
     let transferNames: [String]
     let groupID: String?
     let season: Int
@@ -597,6 +600,10 @@ private struct EpisodeBrowser: View {
     }
     .onChange(of: cannotReportSeason, initial: true) { _, cannotReport in
       onCannotReportSeasonChange?(cannotReport)
+    }
+    .onChange(of: panelEpisode) { _, episode in
+      guard let episode, entry(for: episode)?.offersPlayback != true else { return }
+      group.checkedEpisode = episode
     }
     .sheet(item: $panelEpisode, onDismiss: runAfterPanelDismiss) { episode in
       panel(for: episode)
@@ -955,7 +962,10 @@ private struct EpisodeBrowser: View {
   /// 显示用的这一集：TMDB 没给时长时，用服务器上这一集文件的时长补上。只用于卡片和单集面板的显示，
   /// 播放、试看等操作仍用原来的这一集。
   private func displayed(_ episode: MoviePilotEpisode) -> MoviePilotEpisode {
-    episode.fillingRuntime(serverSeconds: currentAvailability(season: episode.seasonNumber)?.serverRuntimes[episode.id])
+    let state = currentAvailability(season: episode.seasonNumber)
+    var display = episode.fillingRuntime(serverSeconds: state?.serverRuntimes[episode.id])
+    display.combinedLabel = state?.combinedLabels[episode.id]
+    return display
   }
 
   private func currentAvailability(season: Int) -> SeasonAvailability? {
@@ -1193,6 +1203,7 @@ private struct EpisodeBrowser: View {
       !episodes.isEmpty
     else { return nil }
     return AvailabilityRequest(
+      target: group.checkedEpisode.flatMap { episodes.contains($0) ? $0 : nil },
       transferNames: EpisodePlaybackContext.transferNames(for: media),
       groupID: groupID, season: seasonNumber, episodeCount: episodes.count,
       episodeRetry: group.episodeRetries[seasonNumber, default: 0],
@@ -1214,12 +1225,13 @@ private struct EpisodeBrowser: View {
     group.availability[request.season] = pending
     let readyBeforeCheck = trial.readyEpisodes(among: episodes.compactMap(trialKey(for:)))
     let lookup = await apiService.sessionScope.playbackCoordinator.episodePlaybackLookup(
-      for: episodes, context: context, forceRefresh: forceRefresh)
+      for: episodes, context: context, forceRefresh: forceRefresh, checking: request.target)
     guard canPublish(request.session) else { return }
     var state = SeasonAvailability(source: request.source, retry: request.retry)
     if let lookup {
       let results = lookup.availability
       state.results = Dictionary(zip(episodes.map(\.id), results), uniquingKeysWith: { first, _ in first })
+      state.combinedLabels = lookup.combinedLabels
       state.serverRuntimes = Dictionary(
         zip(episodes.map(\.id), lookup.serverRuntimeSeconds).compactMap { id, seconds in seconds.map { (id, $0) } },
         uniquingKeysWith: { first, _ in first })
@@ -1683,7 +1695,7 @@ private struct EpisodeShelfStatusRow: View {
 
 extension MoviePilotEpisode {
   var episodeLabel: String? {
-    episodeNumber.flatMap { $0 >= 0 ? "第 \($0) 集" : nil }
+    combinedLabel ?? episodeNumber.flatMap { $0 >= 0 ? "第 \($0) 集" : nil }
   }
 
   /// 详情 Sheet 标题：「第 N 集 · 标题」。

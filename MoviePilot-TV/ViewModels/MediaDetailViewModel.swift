@@ -2379,6 +2379,15 @@ class MediaDetailViewModel: ObservableObject {
       }
       .store(in: &playbackEndObservations)
     // 集索引重建了（起播后台核对出新的整理记录、集列表行强制重查）：集卡片会跟着变，「继续播放」也按新的集索引重算。
+    coordinator.continuationInvalidations
+      .sink { [weak self] tmdbID in
+        guard let self, self.inAppPlaybackTarget == target, self.detail.type == "电视剧",
+          self.detail.tmdb_id == tmdbID else { return }
+        self.seriesPlayAction = nil
+        self.episodeRowHint = nil
+        self.startWatchProgressLoad(target)
+      }
+      .store(in: &playbackEndObservations)
     coordinator.evidenceUpdates.merge(with: coordinator.episodeIndexRefreshes)
       .sink { [weak self] tmdbID in
         guard let self, self.inAppPlaybackTarget == target,
@@ -2510,18 +2519,20 @@ class MediaDetailViewModel: ObservableObject {
       lists.catalog.flatMap {
         episodePlayback?.context(media: detail, episodeGroup: nil, seasons: $0.compactMap(\.season_number))
       } ?? context
-    func queued(_ episode: MoviePilotEpisode, _ season: [MoviePilotEpisode], resumeFile: ServerMediaItem?) -> PlaybackTarget {
+    func queued(
+      _ episode: MoviePilotEpisode, _ season: [MoviePilotEpisode], resumeFile: ServerMediaItem?, previouslyCovered: Set<Int> = []
+    ) -> PlaybackTarget {
       let queued = QueuedEpisode(
         context: queueContext, episode: episode, seasonEpisodes: season,
         preferredFile: resumeFile.map { ServerFileRef(server: progress.serverName, itemID: $0.id) },
-        continuationDestination: progress.destination)
+        continuationDestination: progress.destination, previouslyCovered: previouslyCovered)
       return .episode(queued, accepting: .consistentNumberMatches)
     }
     switch choice {
-    case .play(let episode, let season, let resumeFile):
+    case .play(let episode, let season, let resumeFile, let covered):
       publish(
         SeriesPlayAction.labeled(
-          .play(queued(episode, season, resumeFile: resumeFile)), resumeFile: resumeFile,
+          .play(queued(episode, season, resumeFile: resumeFile, previouslyCovered: covered)), resumeFile: resumeFile,
           season: episode.seasonNumber, episode: episode.episodeNumber),
         hint(episode))
     case .start(let episode, let season):

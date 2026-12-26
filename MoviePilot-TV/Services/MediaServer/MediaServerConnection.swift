@@ -8,8 +8,17 @@ nonisolated struct ServerEpisodeRead: Sendable {
     let reason: String
   }
 
+  struct Season: Hashable, Sendable {
+    let seriesID: String
+    let id: String?
+    /// 无法安全地按原生编号核对时仍保留季，避免将未能核对当成确认缺集。
+    let number: Int?
+    let listed: [String: Int]
+  }
+
   let items: [ServerMediaItem]
   var gaps: [Gap] = []
+  var supplementalSeasons: [Season] = []
 
   func completeItems() throws -> [ServerMediaItem] {
     if let gap = gaps.first { throw PlaybackError.episodeUnavailable(gap.reason) }

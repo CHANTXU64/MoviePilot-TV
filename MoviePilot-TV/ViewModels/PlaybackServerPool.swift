@@ -28,6 +28,10 @@ final class PlaybackScope {
     fileprivate var account: EmbyAccountBinding?
     fileprivate var observedAt: ContinuousClock.Instant?
     fileprivate var accountReadAt: ContinuousClock.Instant?
+    /// Vyo 只使用配置账号。MP 在全服绑定列表中用 unsupported 表示它不提供个人绑定。
+    var allowsVyoSeasonMap: Bool {
+      loss == nil && (account == nil || account?.status == .unsupported || account?.status == .builtin || account?.status == .unbound)
+    }
     var hasPersonalBinding: Bool { account?.status == .bound && account?.isReadable == true && loss == nil }
 
     func needsCheck(after cutoff: ContinuousClock.Instant?, now: ContinuousClock.Instant = .now) -> Bool {

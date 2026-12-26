@@ -262,6 +262,23 @@ final class SeriesContinuationTests: XCTestCase {
       "最后一集特别篇看完，服务器上也没有接着看的正片：从头")
   }
 
+  func testContinueAfterADiscreteCombinedFilePreservesTheUnwatchedGap() {
+    let watched = ServerMediaItem(id: "combined", kind: .episode, seasonNumber: 1, episodeNumber: 1,
+                                  played: true, path: "/Show/S01.mkv")
+    let record = EpisodeTransferRecord(mediaID: "100", seasons: "S01", episodes: "E01,E03", path: watched.path)
+    let second = file("second", episode: 2, tmdb: 102)
+    let fourth = file("fourth", episode: 4, tmdb: 104)
+    XCTAssertEqual(
+      choose([watched, second, fourth], next: fourth, watched: watched, records: [record]),
+      .play(episode(1, 2), season: seasonList(1), resumeFile: nil, previouslyCovered: [103]))
+    XCTAssertEqual(
+      choose([watched, second, fourth], resuming: second, records: [record]),
+      .play(episode(1, 2), season: seasonList(1), resumeFile: second, previouslyCovered: [103]))
+    XCTAssertEqual(
+      choose([watched, second, fourth], watched: second, records: [record]),
+      .play(episode(1, 4), season: seasonList(1), resumeFile: nil))
+  }
+
   func testNextEpisodeAfterAMultiEpisodeFileSkipsTheEpisodesItContains() {
     let watched = file("w", episode: 1, end: 2, tmdb: 101)
     let next = file("n", episode: 3, tmdb: 103)

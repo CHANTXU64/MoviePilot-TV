@@ -149,7 +149,7 @@ nonisolated struct TransferRecordQuery: Equatable, Sendable {
         // 仅凭尾部命中时，原名下仍可能有另一挂载目录的精确记录。
         let hasUntriedPrefix = queue.contains { $0.hasSuffix("*") && batch.queries[$0] == nil }
         if wanted.allSatisfy({ path in
-          guard let match = matches[path.stemPath], match.placement != nil else { return false }
+          guard let match = matches[path.fullPath], match.placement != nil else { return false }
           return match.rank == .max || !hasUntriedPrefix
         }) { break }
       }

@@ -172,6 +172,46 @@ final class EpisodeMatchingTests: XCTestCase {
     XCTAssertEqual(ambiguous.uncertainEpisodes(tmdbEpisodeID: 101).map(\.item.id), ["a", "b"])
   }
 
+  func testMultipleEpisodeRecordDoesNotAuthorizeADifferentExtension() {
+    let files = [
+      file("single", episode: 3, path: "/Show/E03.mkv"),
+      file("pair", episode: 3, path: "/Show/E03.mp4"),
+    ]
+    let result = index(files, records: [record("/Show/E03.mp4", episodes: "E03-E04")])
+    XCTAssertEqual(result.confirmedEpisodes(tmdbEpisodeID: 104).map(\.id), ["pair"])
+    XCTAssertNil(result.coverageByFile["single"])
+    XCTAssertEqual(result.coverageByFile["pair"], [103, 104])
+  }
+
+  func testExactCombinedRecordNeedsConsistentFirstEpisodeEvenWhenNumbered() {
+    let pair = file("pair", episode: 3, tmdb: 103, path: "/Show/E03.mkv")
+    let exact = record("/Show/E03.mkv", episodes: "E03-E04")
+    let result = index([pair], records: [exact])
+    XCTAssertEqual(result.coverageByFile["pair"], [103, 104])
+    XCTAssertEqual(result.confirmedEpisodes(tmdbEpisodeID: 104).map(\.id), ["pair"])
+    let judgement = result.judgement(of: pair, as: 104)
+    XCTAssertEqual(ServerEpisodeIndex.admit(pair, as: judgement), .same)
+    let other = file("pair", episode: 3, tmdb: 104, path: "/Show/E03.mkv")
+    XCTAssertNil(index([other], records: [exact]).coverageByFile["pair"])
+    XCTAssertEqual(ServerEpisodeIndex.admit(other, as: judgement), .changed)
+    let range = file("range", episode: 3, end: 4, tmdb: 103)
+    let changed = file("range", episode: 3, end: 4, tmdb: 104)
+    XCTAssertEqual(ServerEpisodeIndex.admit(changed, as: index([range]).judgement(of: range, as: 104)), .changed)
+  }
+
+  func testWeakMultiEpisodePrefixStillSearchesForExactRecord() async throws {
+    let batch = try await TransferRecordQuery.readBatch(
+      queries: ["Show*", "Show"], tmdbID: 100,
+      targets: [.init(server: "s", itemID: "pair", path: "/actual/Show/E03.mkv")],
+      previous: [:], pageSize: 100, budget: .init(10)
+    ) { query, _ in
+      let path = query == "Show*" ? "/other/Show/E03.mkv" : "/actual/Show/E03.mkv"
+      return ([self.record(path, episodes: "E03-E04")], 1)
+    }
+    let result = index([file("pair", episode: 3, path: "/actual/Show/E03.mkv")], records: batch.records)
+    XCTAssertEqual(result.coverageByFile["pair"], [103, 104])
+  }
+
   func testExactPathConfirmsAliasesAndSameDirectoryVersionsButNotAnotherCopy() {
     let files = [
       file("a", episode: 1, path: "/emby/Show/Season 1/E01.mp4"),
@@ -363,6 +403,19 @@ final class EpisodeMatchingTests: XCTestCase {
       index.summary.logText,
       "按 TMDB 单集编号对上 0 个文件，按整理记录对上 0 个，按季号集号对上 3 个（播出日期对上 1 个、对不上 1 个），"
         + "有季号集号但集列表里没有那一集 0 个，认不出是哪一集 0 个")
+  }
+
+  func testExactTransferRecordWithSeparateEpisodeNumbersDoesNotFillTheGap() {
+    let path = "/tv/show/S01E01E03.mkv"
+    let result = index([file("merged", episode: 1, path: path)], records: [record(path, episodes: "E01,E03")])
+    XCTAssertEqual(result.coverageByFile["merged"], [101, 103])
+    XCTAssertNil(result.playableEpisode(tmdbEpisodeID: 102))
+    let episodes = MoviePilotEpisode.list(defaultSeason1, season: 1)
+    let lookups = [ServerEpisodeLookup.loaded(result)]
+    let labels = EpisodePlaybackLookup.combinedLabels(
+      episodes: episodes, files: episodes.map { EpisodeAvailability.serverFile($0, lookups: lookups) }, lookups: lookups)
+    XCTAssertEqual(labels[episodes[0].id], "第 1、3 集合并")
+    XCTAssertNil(labels[episodes[1].id])
   }
 
   func testMultiEpisodeFileWithoutIDsCoversItsRange() {

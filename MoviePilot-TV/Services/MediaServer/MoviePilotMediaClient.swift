@@ -395,6 +395,138 @@ struct MoviePilotMediaClient: Sendable {
     }
   }
 
+  // Vyo v3.2.10 起季集浏览与分页映射均使用同一配置实例，不接受个人凭据。
+  // 经 MP 的其他媒体库尚不能由浏览身份推导映射身份。
+  private var usesConfiguredSeasonMap: Bool {
+    server.access == .moviePilot && MediaServerType(rawValue: server.type.lowercased()) == .vyo
+      && !requiresPersonalBinding && scope.binding(for: server).allowsVyoSeasonMap
+      && scope.apiService?.backendVersion.confirmedSupports(InAppPlaybackAvailability.moviePilotMinimumVersion) == true
+  }
+
+  private func checkSeasonMapAccess() throws {
+    try check()
+    guard usesConfiguredSeasonMap else { throw invalidEpisodes }
+  }
+
+  private func mapKey(_ season: ServerEpisodeRead.Season) -> PlaybackItemCache.SeasonKey {
+    .init(series: .init(server: server, itemID: season.seriesID), season: season)
+  }
+
+  func invalidateMaps(seriesID: String) {
+    let series = PlaybackItemCache.Key(server: server, itemID: seriesID)
+    scope.items.episodeMaps.invalidate { $0.series == series }
+  }
+
+  private func episodeIDs(in season: ServerEpisodeRead.Season, forceRefresh: Bool) async throws -> PlaybackItemCache.SeasonMap {
+    let key = mapKey(season)
+    return try await scope.items.episodeMaps.value(
+      for: key, forceRefresh: forceRefresh, validate: checkSeasonMapAccess
+    ) {
+      let id = key.series.itemID
+      guard !id.isEmpty, id != ".", id != "..", let segment = encodeMediaIDPathSegment(id),
+        let number = season.number, number >= 0,
+        server.name.nilIfBlank == server.name else { throw invalidEpisodes }
+      let base = try relativeBackendEndpoint(path: "/mediaserver/episodes", params: ["server": server.name])
+      guard var parts = URLComponents(string: base) else { throw APIError.invalidURL }
+      parts.percentEncodedPath += "/\(segment)/\(number)"
+      guard let endpoint = parts.string else { throw APIError.invalidURL }
+      return try await scope.withAPI { api in
+        let data = try await api.bearerRequest(semantics: .freshRead) {
+          try checkSeasonMapAccess()
+          return endpoint
+        }
+        try checkSeasonMapAccess()
+        let raw = try await api.decodeOrUnwrap([String: String].self, from: data)
+        try checkSeasonMapAccess()
+        var entries: [Int: String] = [:]
+        for (key, value) in raw {
+          guard let number = Int(key), number >= 0, String(number) == key, value.nilIfBlank == value else {
+            throw invalidEpisodes
+          }
+          entries[number] = server.playbackItemID(value)
+        }
+        return PlaybackItemCache.SeasonMap(entries)
+      }
+    }
+  }
+
+  private func hasListingGap(_ seasons: [ServerEpisodeRead.Season]) -> Bool {
+    guard !seasons.isEmpty, usesConfiguredSeasonMap else { return false }
+    return seasons.contains { season in
+      scope.items.episodeMaps.cachedValue(for: mapKey(season))?.agreesWithListing(season) == false
+    }
+  }
+
+  /// 补查不写回原生列表。普通读只合入本次配置、原生季和首页清单一致的已核实条目。
+  func supplemented(
+    _ index: ServerEpisodeIndex, checking target: MoviePilotEpisode?, context: EpisodePlaybackContext,
+    forceRefresh: Bool, onGap: () -> Void
+  ) async throws -> ServerEpisodeIndex {
+    let seasons = index.supplementalSeasons
+    guard !seasons.isEmpty else { return index }
+    var result = index
+    if let target, let id = target.tmdbEpisodeID, !index.episodeIDs.contains(id) {
+      do {
+        try checkSeasonMapAccess()
+        guard context.episodeGroup == nil else { throw invalidEpisodes }
+        try await verify(target, series: context.tmdbID, in: seasons, forceRefresh: forceRefresh, onGap: onGap)
+      } catch {
+        try PlaybackServerPool.rethrowIfInterrupted(error)
+        try check()
+        result = result.unableToVerifySeason()
+      }
+    }
+    guard usesConfiguredSeasonMap else { return result }
+    for season in seasons {
+      guard let map = scope.items.episodeMaps.cachedValue(for: mapKey(season)) else { continue }
+      if !map.agreesWithListing(season) { result = result.unableToVerifySeason() }
+      for entry in map.verified.values where entry.series == context.tmdbID {
+        if context.episodeGroup == nil || entry.file.tmdbEpisodeID != nil {
+          result = result.supplementing(entry.target, with: entry.file)
+        }
+      }
+    }
+    return result
+  }
+
+  private func verify(
+    _ target: MoviePilotEpisode, series: Int, in seasons: [ServerEpisodeRead.Season], forceRefresh: Bool, onGap: () -> Void
+  ) async throws {
+    guard let number = target.episodeNumber, number >= 0, let id = target.tmdbEpisodeID else { throw invalidEpisodes }
+    let candidates = seasons.filter { $0.number == target.seasonNumber }
+    guard candidates.count <= 3, Set(candidates.map(\.seriesID)).count == candidates.count else { throw invalidEpisodes }
+    // 其他季的缺口只能阻止判缺，不能否定在目标季查到的文件。
+    var unresolved = seasons.contains { $0.number == nil }
+    for season in candidates {
+      let snapshot = try await episodeIDs(in: season, forceRefresh: forceRefresh)
+      // 清单缺口已确定，不能等单集详情返回后才撤销依赖完整清单的续播动作。
+      if !snapshot.agreesWithListing(season), snapshot.notifiedSeries.insert(series).inserted { onGap() }
+      let map = snapshot.entries
+      let known = season.listed
+      guard !map.isEmpty, known.allSatisfy({ map[$0.value] == $0.key }) else { throw invalidEpisodes }
+      guard let itemID = map[number] else {
+        unresolved = unresolved || capped(map.count) || map.count != known.count
+        continue
+      }
+      // 详情比季映射更早过期。新核对失败时不能再用旧的文件归属。
+      snapshot.verified[number] = nil
+      // 同一 ID 映射到多集时，不能只凭一份起始集详情推断其余内容。
+      guard !seasons.contains(where: { $0.listed[itemID] != nil }),
+        map.values.filter({ $0 == itemID }).count == 1,
+        let detail = try await detail(itemID, forceRefresh: forceRefresh), detail.can_play == true,
+        var file = detail.item(), file.kind == .episode, file.hasFile, file.id == itemID,
+        file.seriesID == season.seriesID, file.seasonNumber == season.number, file.episodeNumber == number,
+        file.episodeSeasonID == nil || season.id == nil || file.episodeSeasonID == season.id,
+        file.tmdbEpisodeID == nil || file.tmdbEpisodeID == id else { throw invalidEpisodes }
+      try checkSeasonMapAccess()
+      guard scope.items.episodeMaps.cachedValue(for: mapKey(season)) === snapshot else { throw invalidEpisodes }
+      file.isEpisodeSummary = true
+      snapshot.verified[number] = (series, target, file)
+      return
+    }
+    if unresolved { throw invalidEpisodes }
+  }
+
   // Vyo 只返回第一页。行数可能因过滤而减少，不能从 TMDB 最大集号推断库存。
   private func capped(_ count: Int) -> Bool {
     MediaServerType(rawValue: server.type.lowercased()) == .vyo && count >= 100
@@ -431,6 +563,24 @@ struct MoviePilotMediaClient: Sendable {
         unique[index].supplementEpisode(from: detail)
       }
     }
-    return ServerEpisodeRead(items: unique, gaps: gaps)
+    var result = ServerEpisodeRead(items: unique, gaps: gaps)
+    if MediaServerType(rawValue: server.type.lowercased()) == .vyo, duplicates.isEmpty {
+      result.supplementalSeasons = zip(seasons, lists).compactMap { raw, read in
+        let season = raw.normalized(for: server)
+        guard season.belongs(to: server), season.item_type.lowercased() == "season",
+          season.series_id == nil || season.series_id == seriesID,
+          !read.items.isEmpty || read.gaps.isEmpty else { return nil }
+        let listed = Dictionary(uniqueKeysWithValues: read.items.compactMap { item in
+          item.episodeNumber.map { (item.id, $0) }
+        })
+        let number = listed.count == read.items.count ? season.season_number.flatMap { $0 >= 0 ? $0 : nil } : nil
+        return .init(seriesID: seriesID, id: season.item_id ?? season.season_id, number: number, listed: listed)
+      }
+      // 整剧续播和直接播放整剧不会经过单集索引，也必须看见已核实的缺口。
+      if hasListingGap(result.supplementalSeasons) {
+        result.gaps.append(gap(nil, "分集清单与按季查询结果不一致"))
+      }
+    }
+    return result
   }
 }

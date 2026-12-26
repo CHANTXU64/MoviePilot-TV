@@ -550,7 +550,7 @@ final class UserSession {
     else { return [] }
     return try await session.scope.withAPI { api in
       try await queue.playableEpisodes(inSeason: season, from: session.playback).map {
-        let episode = QueuedEpisode(context: context, episode: $0.episode, seasonEpisodes: $0.seasonEpisodes)
+        let episode = $0.queued(in: context)
         return BaseItemDto.playback($0.item, episode: episode, api: api)
       }
     }
@@ -567,7 +567,7 @@ final class UserSession {
     switch try await queue.adjacentEpisode(direction, from: session.playback, refresh: refresh) {
     case .play(let entry, let skippedMissing):
       return try await session.scope.withAPI { api in
-        let episode = QueuedEpisode(context: context, episode: entry.episode, seasonEpisodes: entry.seasonEpisodes)
+        let episode = entry.queued(in: context)
         return .episode(BaseItemDto.playback(entry.item, episode: episode, api: api), skippedMissing: skippedMissing)
       }
     case .stop(let reason):

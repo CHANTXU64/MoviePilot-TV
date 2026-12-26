@@ -235,8 +235,17 @@ final class EpisodePlaybackModelTests: XCTestCase {
     // 文件的 TMDB 单集 ID 在默认顺序里是第 8 集，和文件名的 E09 对不上：不知道文件按哪套编号，不推算。
     let file = multiFile("e9-10", tmdb: 108, from: 9, to: 10)
     let index = ServerEpisodeIndex(serverName: "emby", hasSeries: true, episodes: [file], lists: defaultLists)
-    XCTAssertEqual(index.availability(of: 110), .notOnServer)
-    XCTAssertEqual(index.availability(of: 109), .notOnServer)
+    XCTAssertEqual(index.availability(of: 108), .playable(server: "emby"))
+    for id in [109, 110] {
+      guard case .failed = index.availability(of: id) else { return XCTFail("合并范围未核实不能判缺") }
+      XCTAssertNil(index.playableEpisode(tmdbEpisodeID: id))
+      XCTAssertFalse(index.availability(of: id).allowsTrial)
+    }
+    XCTAssertEqual(index.availability(of: 111), .notOnServer)
+    let episode = MoviePilotEpisode(TmdbEpisode(id: 110, episodeNumber: 10), season: 1, index: 9)
+    guard case .unknown = EpisodeQueueStatus.resolve(episode, current: .loaded(index), others: []) else {
+      return XCTFail("不能静默跳过可能在合并文件里的集")
+    }
     let unread = ServerEpisodeIndex(serverName: "emby", hasSeries: true, episodes: [multiFile("f", tmdb: 109, from: 9, to: 10)])
     XCTAssertEqual(unread.availability(of: 110), .notOnServer, "没给默认顺序列表时不推算")
   }
@@ -732,6 +741,21 @@ final class EpisodeNavigatorTests: XCTestCase {
 
   private func entry(_ episode: MoviePilotEpisode, _ itemID: String, in list: [MoviePilotEpisode]) -> EpisodeQueueEntry {
     EpisodeQueueEntry(episode: episode, item: item(itemID), seasonEpisodes: list)
+  }
+
+  func testDiscreteCombinedEpisodesSkipOnlyCoveredContentAcrossTwoTransitions() async throws {
+    let list = list(season: 1, ids: [101, 102, 103, 104])
+    var start = queued(list[0], seasons: [1], known: list)
+    start.coveredEpisodeIDs = [101, 103]
+    let second = try await EpisodeNavigator.adjacent(
+      .next, from: start, currentItemID: "combined", loadSeason: { _ in list },
+      status: { _ in .playable(self.item("second")) })
+    guard case .play(let next, false) = second else { return XCTFail("应接播第 2 集") }
+    XCTAssertEqual(next.episode.tmdbEpisodeID, 102)
+    let fourth = try await EpisodeNavigator.adjacent(
+      .next, from: next.queued(in: start.context), currentItemID: next.item.id, loadSeason: { _ in list },
+      status: { episode in .playable(self.item(episode.tmdbEpisodeID == 103 ? "combined" : "fourth")) })
+    XCTAssertEqual(fourth, .play(entry(list[3], "fourth", in: list), skippedMissing: false))
   }
 
   func testNextSkipsMissingEpisodesAndTheSameFile() async throws {

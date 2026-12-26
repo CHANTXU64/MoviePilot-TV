@@ -163,6 +163,7 @@ enum PlaybackMetadataLookup {
   struct EpisodeContext: Sendable {
     let queued: QueuedEpisode
     let detail: MediaInfo
+    let fileAtLookup: ServerMediaItem
 
     @MainActor func resolution(api: APIService) -> Resolution {
       Resolution(
@@ -175,6 +176,11 @@ enum PlaybackMetadataLookup {
         queued.context.libraryItem == MediaServerItemRef(itemID: seriesID, server: file.server)
       else { return false }
       let episode = queued.episode
+      if item.episodeNumberEnd != nil || fileAtLookup.episodeNumberEnd != nil {
+        guard item.episodeNumberEnd == fileAtLookup.episodeNumberEnd,
+          item.episodeNumber == fileAtLookup.episodeNumber, item.seasonNumber == fileAtLookup.seasonNumber,
+          item.tmdbEpisodeID == fileAtLookup.tmdbEpisodeID, item.path == fileAtLookup.path else { return false }
+      }
       if let freshID = item.tmdbEpisodeID { return freshID == episode.tmdbEpisodeID }
       // 没有单集编号时，与冷读一样按当前季集和播出日期判断。
       guard item.seasonNumber == episode.seasonNumber, let number = item.episodeNumber,
@@ -214,7 +220,12 @@ enum PlaybackMetadataLookup {
       var queued = QueuedEpisode(context: context, episode: episodes[found.index], seasonEpisodes: episodes)
       // 起播的就是这份文件（续播点在它上面）；起播时按它核对是不是同一条，再挂上下文。
       queued.preferredFile = ServerFileRef(server: server, itemID: item.id)
-      return EpisodeContext(queued: queued, detail: detail)
+      if item.episodeNumberEnd != nil {
+        let key = EpisodeListKey(episodeGroup: nil, season: found.season)
+        let index = ServerEpisodeIndex(serverName: server, hasSeries: true, episodes: [item], lists: [key: found.list])
+        queued.coveredEpisodeIDs = index.coverageByFile[item.id] ?? []
+      }
+      return EpisodeContext(queued: queued, detail: detail, fileAtLookup: item)
     }
 
     @MainActor func metadata(api: APIService) -> PlaybackMetadata {

@@ -17,6 +17,28 @@ final class PlaybackItemCache {
     }
   }
 
+  nonisolated struct SeasonKey: Hashable, Sendable {
+    let series: Key
+    let season: ServerEpisodeRead.Season
+  }
+
+  /// 同一次按季读取的映射和经本人详情核实的文件一起过期。强刷替换整份结果。
+  @MainActor final class SeasonMap {
+    let entries: [Int: String]
+    var notifiedSeries: Set<Int> = []
+    var verified: [Int: (series: Int, target: MoviePilotEpisode, file: ServerMediaItem)] = [:]
+
+    init(_ entries: [Int: String]) { self.entries = entries }
+
+    func agreesWithListing(_ season: ServerEpisodeRead.Season) -> Bool {
+      !entries.isEmpty && entries.count == season.listed.count && season.listed.allSatisfy { entries[$0.value] == $0.key }
+    }
+
+    nonisolated deinit {}
+  }
+
+  let episodeMaps: CoalescingCache<SeasonKey, SeasonMap>
+
   private struct PartList: Sendable {
     let files: [PlaybackPart]
     let policy: AdditionalPartsCachePolicy
@@ -29,6 +51,8 @@ final class PlaybackItemCache {
     moviePilotDetails = CoalescingCache(
       ttl: MoviePilotMediaClient.detailTTL, capacity: 32, renewsTTLOnAccess: false, now: now)
     let ttl = EpisodeResolver.episodeIndexTTL
+    episodeMaps = CoalescingCache(
+      ttl: ttl, capacity: 32, renewsTTLOnAccess: false, cancelsAbandonedLoads: true, now: now)
     parts = CoalescingCache(
       ttl: ttl, capacity: 128, renewsTTLOnAccess: false, cancelsAbandonedLoads: true,
       ttlForValue: { $0.policy == .independent && !$0.files.isEmpty ? ttl : nil }, now: now)
@@ -64,11 +88,13 @@ final class PlaybackItemCache {
 
   func invalidate(server: UUID) {
     moviePilotDetails.invalidate { $0.server == server }
+    episodeMaps.invalidate { $0.series.server == server }
     parts.invalidate { $0.connection == server }
   }
 
   func invalidateDetails() {
     moviePilotDetails.invalidateAll()
+    episodeMaps.invalidateAll()
     parts.invalidate { $0.policy == .derivedFromItem }
   }
 
@@ -76,6 +102,7 @@ final class PlaybackItemCache {
 
   func invalidateAll() {
     moviePilotDetails.invalidateAll()
+    episodeMaps.invalidateAll()
     invalidateParts()
   }
 }

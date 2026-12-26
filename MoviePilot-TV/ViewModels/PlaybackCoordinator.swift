@@ -426,6 +426,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 这部剧（TMDB 编号）的集索引刚强制重读完（集列表行按了重试、试看提交前复查）：详情页的「继续播放」按新的集索引重算。
   /// 和 `evidenceUpdates`（补查一轮结束）分开：等补查结束的地方不会被它提前叫醒。
   var episodeIndexRefreshes: PassthroughSubject<Int, Never> { episodeResolver.episodeIndexRefreshes }
+  var continuationInvalidations: PassthroughSubject<Int, Never> { episodeResolver.continuationInvalidations }
   /// 一次播放结束、观看进度写回发完（最多等 `pendingReportWait`）后发出刚播的是哪部（见 `WatchStateChange`）：
   /// 集索引已作废，这部片的详情页据此重读每集的已播放进度和「继续播放」，别的详情页不动。
   /// 从后台回到前台时也发一次 `WatchStateChange.unknown`，每个详情页都重读。
@@ -1007,11 +1008,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   /// 同 `episodeAvailability`，另外带回能播的集在服务器上的文件时长和观看进度。
   func episodePlaybackLookup(
-    for episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, forceRefresh: Bool = false
+    for episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, forceRefresh: Bool = false,
+    checking target: MoviePilotEpisode? = nil
   ) async -> EpisodePlaybackLookup? {
     guard scope.canContinue, allowsPlayback else { return nil }
     return await episodeResolver.episodePlaybackLookup(
-      for: episodes, context: context, forceRefresh: forceRefresh)
+      for: episodes, context: context, forceRefresh: forceRefresh, checking: target)
   }
 
   /// 详情页「继续播放」一次判断：读这部剧的观看记录，观看记录那台的集索引按这一次读到的集建。

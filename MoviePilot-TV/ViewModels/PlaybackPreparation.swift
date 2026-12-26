@@ -431,9 +431,10 @@ enum PlaybackSwitch {
     case .part(let id, let start):
       return try await original.switchingPart(to: id, start: start, using: read)
     case .item(let id, let sourceID, let position, let episode):
-      let queued = episode.flatMap { requested in
+      var queued = episode.flatMap { requested in
         original.episode.map {
-          QueuedEpisode(context: $0.context, episode: requested.episode, seasonEpisodes: requested.seasonEpisodes)
+          QueuedEpisode(context: $0.context, episode: requested.episode, seasonEpisodes: requested.seasonEpisodes,
+                        previouslyCovered: requested.previouslyCovered)
         }
       }
       let plan: PlaybackPlan
@@ -441,6 +442,16 @@ enum PlaybackSwitch {
         plan = try await resolver.prepareSwitchedEpisode(id, queued, on: connection)
       } else {
         guard let item = try await connection.item(id: id, timeout: nil) else { throw PlaybackError.notFound }
+        if sourceID != nil, id == original.item.id, let current = original.episode {
+          if !current.coveredEpisodeIDs.isEmpty {
+            let judgement = EpisodeFileJudgement(
+              file: original.item, tmdbEpisodeID: current.episode.tmdbEpisodeID, coveredEpisodeIDs: current.coveredEpisodeIDs)
+            guard ServerEpisodeIndex.admit(item, as: judgement) == .same else {
+              throw PlaybackError.episodeUnavailable("合并文件的季集信息已变化，请回到详情页重新核对")
+            }
+          }
+          queued = current
+        }
         plan = try await PlaybackPreparation.prepare(
           item, on: connection, read: read, preferredSourceID: sourceID, episode: queued)
       }
