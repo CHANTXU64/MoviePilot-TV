@@ -561,6 +561,8 @@ final class AetherPlayer {
     var sourceStall: SourceStall?
     var videoReader: ProtectedVideoReader?
     var readerReconnecting = false
+    var discReader: MoviePilotDiscDirectoryReader?
+    var validatingDisc = false
     var startTime: Double?
     /// 同片重载延续最近的播放意图，载入中、跳转和出错都不改变它。
     var autoplay = true
@@ -983,6 +985,7 @@ final class AetherPlayer {
     var next = ActiveLoad(generation: active.generation &+ 1)
     next.payload = payload
     next.diagnostics = PlaybackDiagnostics(playbackID: playbackID, log: diagnosticLog)
+    next.validatingDisc = payload.disc != nil
     for (offset, track) in payload.externalSubtitles.enumerated() where track.delivery != .engine {
       next.deferredSubtitles[track.menuID(at: offset)] = track
     }
@@ -1054,6 +1057,19 @@ final class AetherPlayer {
           try await openStream(options)
         } else {
           switch payload.media {
+          case .discDirectory(let disc):
+            let title = try disc.title(id: discTitleID)
+            let reader = disc.makeReader()
+            self?.active.discReader = reader
+            options.httpHeaders = [:]
+            options.autoplay = false
+            try await engine.load(source: .custom(reader), startPosition: startTime, options: options,
+              audioSourceStreamIndex: preferences.audioSourceStreamIndex, discTitleID: title.id)
+            guard !Task.isCancelled, self?.generation == loadGeneration else { reader.close(); return }
+            try disc.verify(engine.selectedDiscTitle, expected: title)
+            if let failure = reader.failure.error { throw failure }
+            self?.active.validatingDisc = false
+            if self?.active.autoplay == true { engine.play() } else { self?.setStatus(.paused) }
           case .url(let url, _):
             if !url.isFileURL, payload.checksSTRMRedirects || self?.routeCredentials != nil
               || !options.httpHeaders.isEmpty || !payload.otherVersionSizes.isEmpty {
@@ -1130,6 +1146,7 @@ final class AetherPlayer {
   private func begin(_ next: ActiveLoad, presentation nextPresentation: LoadPresentation) {
     if active.isHandedToEngine, !active.isFailureReported { active.diagnostics?.finishLoad("中止") }
     active.startupWait?.cancel()
+    active.discReader?.close()
     active.videoReader?.retire()
     loadTask?.cancel()
     loadTask = nil
@@ -1185,6 +1202,7 @@ final class AetherPlayer {
 
   func play() {
     active.autoplay = true
+    guard !active.validatingDisc else { return }
     guard needsVideoRestore || resumeTask != nil || routeCredentials?.needsRenewal == true else {
       engine?.play()
       return
@@ -1807,6 +1825,7 @@ final class AetherPlayer {
 
   /// 交接只会暂停旧引擎。下一次 load 接管或 stop 完成前，引擎仍可能重新打开旧字幕。
   func endFileRequests() {
+    active.discReader?.close()
     active.videoReader?.retire()
     resumeTask?.cancel()
     resumeTask = nil
@@ -2163,6 +2182,7 @@ final class AetherPlayer {
 
   /// 跳转目标照常给进度条。引擎可能先发布 deferred 目标再发「开始」，观看记录从请求发出时就开始等。
   func clockDidChange(_ time: Double, status: Status, hasFirstFrame: Bool, isSeeking: Bool, isBuffering: Bool) {
+    guard !active.validatingDisc else { return }
     positions.send(time)
     guard time.isFinite, hasFirstFrame, !isSeeking, seekWaiter == nil else { return }
     // 切标题重载返回前拦截旧标题残留的时钟采样；返回后以引擎实际选中的标题为准，避免引擎夹取标题编号时永久阻塞进度确认。
@@ -2177,6 +2197,7 @@ final class AetherPlayer {
   }
 
   private func setStatus(_ next: Status) {
+    if active.validatingDisc && (next == .playing || next == .paused || next == .ended) { return }
     if next == .playing || next == .paused { active.autoplay = next == .playing }
     guard status != next else { return }
     status = next
@@ -2193,7 +2214,14 @@ final class AetherPlayer {
     case .playing: next = .playing
     case .paused: next = .paused
     case .seeking: next = .seeking
-    case .ended: next = .ended
+    case .ended:
+      let revoked = active.payload?.disc?.revoked == true
+      if let failure = active.discReader?.failure.error ?? (revoked ? DiscError.scope : nil) {
+        reportFailure(PlaybackFailure(kind: "bdmv", message: failure.localizedDescription), generation: generation)
+        next = .failed
+      } else {
+        next = .ended
+      }
     case .error(let message):
       next = .failed
       // `errorInfo` 先于 `state` 赋值，这里读到的就是这次失败的。
@@ -2322,6 +2350,11 @@ final class AetherPlayer {
   }
 
   private func loadDidFail(_ error: any Error, generation loadGeneration: UInt64) {
+    if let error = error as? DiscError, generation == loadGeneration {
+      active.discReader?.close()
+      reportFailure(PlaybackFailure(kind: "bdmv", message: error.localizedDescription), generation: loadGeneration)
+      return
+    }
     guard loadGeneration == generation else { return }
     releaseRetiredFiles()
     let info = engine?.errorInfo
@@ -2333,7 +2366,11 @@ final class AetherPlayer {
     cancelStartupWait()
     active.isFailureReported = true
     active.diagnostics?.finishLoad("失败")
-    post(.failed(active.videoReader?.failure ?? failure), generation: failedGeneration)
+    if let error = active.discReader?.failure.error {
+      post(.failed(PlaybackFailure(kind: "bdmv", message: error.localizedDescription)), generation: failedGeneration)
+    } else {
+      post(.failed(active.videoReader?.failure ?? failure), generation: failedGeneration)
+    }
   }
 
   private static func failure(_ info: PlaybackErrorInfo?, message: String) -> PlaybackFailure {
@@ -2744,6 +2781,7 @@ enum PlaybackEngineLog {
     }
     // 按读取方式逐种登记；加新的读取方式时编译器会要求在这里决定遮盖哪些值，不能静默漏掉主机名。
     switch payload.media {
+    case .discDirectory: break
     case .url(let url, _):
       switch routeKind {
       case .strmDirect:

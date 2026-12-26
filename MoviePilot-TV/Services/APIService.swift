@@ -977,6 +977,37 @@ class APIService: ObservableObject {
     return .body(data)
   }
 
+  /// 只对已核实的本地文件开放。认证重发仅发生在收到任何文件字节之前。
+  func readDiscFile(_ file: DiscFileItem, video: MPStorageTransfer.Video? = nil) async throws -> Data {
+    guard file.isReadable, let size = file.size, video != nil || size <= DiscFileItem.metadataLimit,
+      video == nil || file.name.lowercased().hasSuffix(".m2ts") else { throw DiscError.malformed }
+    let body = try JSONEncoder().encode(file)
+    return try await performMPRequest(authentication: .bearer, semantics: .queryPost, preserveRecoveryFailure: true) {
+      try Task.checkCancellation()
+      let lease = currentLease()
+      try validate(lease)
+      guard lease.token != nil else { throw DiscError.scope }
+      var request = try buildRequest(endpoint: "/storage/download", semantics: .queryPost, body: body,
+        timeoutInterval: 20, lease: lease)
+      request.httpShouldHandleCookies = false
+      request.cachePolicy = .reloadIgnoringLocalCacheData
+      request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+      if let video {
+        request.setValue("bytes=\(video.start)-", forHTTPHeaderField: "Range")
+        request.setValue(video.revision.ifRange, forHTTPHeaderField: "If-Range")
+      }
+      let transfer = MPStorageTransfer(size: size, video: video,
+        redirect: redirectDelegate(for: request, lease: lease, semantics: .queryPost))
+      do {
+        let data = try await transfer.run(request)
+        try validate(lease, receiving: .queryPost)
+        return data
+      } catch DiscError.http(401) {
+        throw MPRequestRejection(status: 401, failure: DiscError.http(401), vault: lease.runtime.cookieVault)
+      }
+    }
+  }
+
   private func buildRequest(
     endpoint: String,
     semantics: RequestSemantics,
@@ -2514,7 +2545,7 @@ class APIService: ObservableObject {
   }
 
   /// 整理历史的一页，按调用方给的类型解码。`status` 为 nil 时成功和失败的都要。
-  private func transferHistoryPage<Page: Decodable>(
+  func transferHistoryPage<Page: Decodable>(
     _ type: Page.Type, page: Int, count: Int, title: String?, status: Bool? = nil
   ) async throws -> Page {
     let endpoint = try buildEndpoint(

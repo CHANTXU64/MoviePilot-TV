@@ -263,7 +263,7 @@ nonisolated extension MoviePilotMediaItem {
       let version = PlaybackVersionPolicy.versionName(
         name: name, container: source.container, width: candidate.width, range: candidate.range)
       let video = source.streams.lazy.compactMap { $0 }.first { $0.type == "video" }
-      return ServerMediaSource(
+      var result = ServerMediaSource(
         id: source.id, itemID: belongs && (!item.hasMultipleParts || first != nil) ? item.id : nil,
         name: version.name, container: source.container,
         unsupportedReason: candidate.unsupported, isRemote: candidate.isRemote, runtimeSeconds: candidate.seconds,
@@ -280,6 +280,8 @@ nonisolated extension MoviePilotMediaItem {
         video: video.map {
           .init(codec: $0.codec, width: $0.width, height: $0.height, bitrate: hasBitrate ? $0.bitrate : nil)
         })
+      result.discHint.rawName = source.name
+      return result
     }
   }
 }

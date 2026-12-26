@@ -1,0 +1,207 @@
+import AetherEngine
+import Foundation
+
+/// 一次授权下的所有读指针。撤销时先关门，再唤醒正在等网络的解封装线程。
+nonisolated final class DiscLifetime: @unchecked Sendable {
+  private let lock = NSLock()
+  private var stopped = false
+  private let readers = NSHashTable<MPStorageRangeReader>.weakObjects()
+  var valid: Bool { lock.withLock { !stopped } }
+
+  func attach(_ reader: MPStorageRangeReader) {
+    lock.withLock { if !stopped { readers.add(reader) } }
+  }
+
+  func revoke() {
+    let current = lock.withLock {
+      stopped = true
+      return readers.allObjects
+    }
+    for reader in current { reader.revoke() }
+  }
+}
+
+nonisolated final class DiscReadFailure: @unchecked Sendable {
+  private let lock = NSLock()
+  private var reason: DiscError?
+  var error: DiscError? { lock.withLock { reason } }
+  func record(_ error: DiscError) { lock.withLock { if reason == nil { reason = error } } }
+}
+
+nonisolated enum DiscSeek {
+  static func target(_ offset: Int64, _ whence: Int32, position: Int64, size: Int64) -> Int64? {
+    let base: Int64
+    switch whence & ~0x20000 {
+    case SEEK_SET: base = 0
+    case SEEK_CUR: base = position
+    case SEEK_END: base = size
+    default: return nil
+    }
+    let (target, overflow) = base.addingReportingOverflow(offset)
+    guard !overflow, target >= 0, target <= size else { return nil }
+    return target
+  }
+}
+
+/// 一个实例只持有一个片段的游标，绝不在引擎的 openDiscFile 或 seek 中等待主线程。
+nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
+  typealias Load = @MainActor @Sendable (MPStorageTransfer.Video) async throws -> Void
+  private let size: Int64
+  private let revision: DiscRevision
+  private let lifetime: DiscLifetime
+  private let failure: DiscReadFailure
+  private let load: Load
+  private let condition = NSCondition()
+  private var closed = false
+  private var position: Int64 = 0
+  private var window = Data()
+  private var offset: Int64 = 0
+  private var end: Int64 { offset + Int64(window.count) }
+  private var generation: UInt64 = 0
+  private var worker: Task<Void, Never>?
+  private var suspended: URLSessionDataTask?
+  private var terminal: DiscError?
+  private var retries = 0
+
+  init(size: Int64, revision: DiscRevision, lifetime: DiscLifetime, failure: DiscReadFailure, load: @escaping Load) {
+    self.size = size
+    self.revision = revision
+    self.lifetime = lifetime
+    self.failure = failure
+    self.load = load
+    lifetime.attach(self)
+  }
+
+  deinit { worker?.cancel() }
+  var discImageProbeEnabled: Bool { false }
+  func makeIndependentReader() -> IOReader? {
+    guard condition.withLock({ !closed && lifetime.valid }) else { return nil }
+    return MPStorageRangeReader(size: size, revision: revision, lifetime: lifetime, failure: DiscReadFailure(), load: load)
+  }
+
+  private func reset() {
+    generation &+= 1
+    worker?.cancel()
+    worker = nil
+    suspended = nil
+    window = Data()
+    offset = position
+    retries = 0
+    condition.broadcast()
+  }
+
+  func cancel() { condition.withLock { reset() } }
+  func close() { condition.withLock { closed = true; reset() } }
+
+  fileprivate func revoke() {
+    condition.withLock {
+      guard !closed else { return }
+      failure.record(.scope)
+      closed = true
+      reset()
+    }
+  }
+
+  private func start() {
+    let id = generation
+    let retry = retries
+    let video = MPStorageTransfer.Video(start: end, revision: revision) { [weak self] bytes, task in
+      self?.append(bytes, task: task, id: id) == true
+    }
+    worker = Task { @MainActor [weak self, load] in
+      do {
+        if retry > 0 { try await Task.sleep(for: .milliseconds(250 << (retry - 1))) }
+        try Task.checkCancellation()
+        try await load(video)
+        self?.complete(id, error: nil)
+      } catch {
+        self?.complete(id, error: error)
+      }
+    }
+  }
+
+  private func append(_ bytes: Data, task: URLSessionDataTask, id: UInt64) -> Bool {
+    condition.withLock {
+      guard generation == id, !closed, lifetime.valid else { return false }
+      guard Int64(bytes.count) <= size - end, end - position + Int64(bytes.count) <= 8 * 1024 * 1024 else {
+        terminal = .range
+        condition.broadcast()
+        return false
+      }
+      window.append(bytes)
+      if end - position >= 2 * 1024 * 1024, suspended == nil {
+        task.suspend()
+        suspended = task
+      }
+      condition.broadcast()
+      return true
+    }
+  }
+
+  private func complete(_ id: UInt64, error: Error?) {
+    condition.withLock {
+      guard generation == id else { return }
+      worker = nil
+      suspended = nil
+      if let error {
+        let cause = error as? DiscError
+        let retryable = cause == .interrupted || [502, 503, 504].contains(where: { cause == .http($0) })
+          || (error as? URLError).map { [.networkConnectionLost, .timedOut, .cannotConnectToHost].contains($0.code) } == true
+        if retryable && retries < 4 && end < size {
+          retries += 1
+        } else if terminal == nil {
+          terminal = cause ?? (error is CancellationError ? .scope : .interrupted)
+        }
+      }
+      condition.broadcast()
+    }
+  }
+
+  func seek(offset delta: Int64, whence: Int32) -> Int64 {
+    condition.withLock {
+      guard !closed, lifetime.valid, terminal == nil else { return -1 }
+      if whence & ~0x20000 == 0x10000 { return size }
+      guard let next = DiscSeek.target(delta, whence, position: position, size: size) else { return -1 }
+      guard next != position else { return position }
+      position = next
+      if next < offset || next > end { reset() }
+      else { trim() }
+      return next
+    }
+  }
+
+  private func trim() {
+    if position - offset > 512 * 1024 {
+      let drop = Int(position - offset) - 128 * 1024
+      window = Data(window.dropFirst(drop))
+      offset += Int64(drop)
+    }
+    if let task = suspended, end - position < 512 * 1024 {
+      suspended = nil
+      task.resume()
+    }
+  }
+
+  func read(_ pointer: UnsafeMutablePointer<UInt8>?, size count: Int32) -> Int32 {
+    guard let pointer, count > 0 else { return -1 }
+    condition.lock()
+    defer { condition.unlock() }
+    let id = generation
+    while id == generation, !closed {
+      guard lifetime.valid else { failure.record(.scope); return -1 }
+      if let terminal { failure.record(terminal); return -1 }
+      if position == size { return 0 }
+      if position < end {
+        let amount = min(Int64(count), end - position)
+        let begin = Int(position - offset)
+        window.copyBytes(to: pointer, from: begin..<(begin + Int(amount)))
+        position += amount
+        trim()
+        return Int32(amount)
+      }
+      if worker == nil { start() }
+      condition.wait()
+    }
+    return -1
+  }
+}

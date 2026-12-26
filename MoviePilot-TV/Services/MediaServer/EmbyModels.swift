@@ -149,6 +149,7 @@ nonisolated struct EmbyPlaybackAccount: Equatable, Sendable {
 }
 
 nonisolated struct EmbyItem: Decodable, Sendable {
+  private let discMetadata: BluRayMetadata
   let id: String
   let name: String?
   let type: String?
@@ -199,6 +200,9 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     case parentIndexNumber = "ParentIndexNumber"
     case seriesName = "SeriesName"
     case locationType = "LocationType"
+    case playAccess = "PlayAccess"
+    case originalTitle = "OriginalTitle"
+    case productionYear = "ProductionYear"
     case providerIDs = "ProviderIds"
     case path = "Path"
     case premiereDate = "PremiereDate"
@@ -218,6 +222,11 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     name = try? container.decodeIfPresent(String.self, forKey: .name)
     type = try? container.decodeIfPresent(String.self, forKey: .type)
     partCount = try? container.decodeIfPresent(Int.self, forKey: .partCount)
+    let access = try? container.decode(String.self, forKey: .playAccess)
+    discMetadata = BluRayMetadata(
+      originalTitle: try? container.decode(String.self, forKey: .originalTitle),
+      year: (try? container.decode(FlexibleString.self, forKey: .productionYear))?.value,
+      denied: access.map { $0.lowercased() != "full" } ?? false)
     runTimeTicks = try? container.decodeIfPresent(Int64.self, forKey: .runTimeTicks)
     let sources = try? LossyDecodable<EmbyMediaSource>.decodeArray(in: container, forKey: .mediaSources)
     linkedItemIDs = Set((sources ?? []).compactMap { $0.itemID?.nilIfBlank }).subtracting([id])
@@ -310,6 +319,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     item.addedAt = dateCreated.flatMap(EmbyDate.parse)
     if kind == .movie { item.linkedMovieIDs = linkedItemIDs }
     item.movieResolution = movieResolution
+    if kind == .movie { item.discMetadata = discMetadata }
     item.partCount = partCount
     return item
   }
@@ -461,6 +471,7 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
 }
 
 nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
+  private var discHint = BluRayHint()
   let id: String
   /// 版本名（如「4K HDR」「1080p」），播放设置里的版本选择用它。
   let name: String?
@@ -541,6 +552,9 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
       ?? (["bluray", "dvd"].contains(isoType?.lowercased() ?? "") ? "iso" : nil)
     // 文件夹保持原类型，STRM 的 Path 只是链接目标。镜像保留取流所需的格式后缀。
     self.container = isDiscFolder || normalizedFormat == "strm" ? format : image ?? format
+    let link = path?.contains("://") == true || path?.lowercased().hasSuffix(".strm") == true
+    discHint = BluRayHint(rawName: name, videoType: videoType, image: image != nil, link: link)
+    if discHint.matches(container: self.container, remote: false) { discHint.path = DiscPath(path)?.value }
     versionHint = .init(name: name, container: self.container, path: path)
     supportsDirectPlay = try? container.decode(Bool.self, forKey: .supportsDirectPlay)
     self.protocol = try? container.decodeIfPresent(String.self, forKey: .protocol)
@@ -597,7 +611,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     let version = PlaybackVersionPolicy.versionName(
       name: name, container: container, width: video?.width, range: video?.dynamicRange)
     let ownerID = trimmedNonEmpty([itemID, fallbackItemID])
-    return ServerMediaSource(
+    var result = ServerMediaSource(
       id: id, itemID: ownerID, name: version.name,
       container: container, unsupportedReason: unsupported,
       isRemote: isRemote,
@@ -619,6 +633,8 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
           frameRate: [$0.averageFrameRate, $0.realFrameRate].compactMap { $0 }.first { $0.isFinite && $0 > 0 },
           bitrate: $0.bitRate, isInterlaced: $0.isInterlaced)
       })
+    result.discHint = discHint
+    return result
   }
 
   /// 片头、片尾标记：`IntroStart` 与它后面最近的 `IntroEnd` 配成片头区间，只有起点时终点为空；

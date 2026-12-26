@@ -1,0 +1,202 @@
+import AetherEngine
+import Foundation
+import Network
+import XCTest
+
+@testable import MoviePilot_TV
+
+nonisolated final class BluRayPlaybackTests: XCTestCase {}
+
+@MainActor
+extension BluRayPlaybackTests {
+  func testOnlySelectedSourceSuppliesFolderEvidence() throws {
+    let bytes = Data(#"""
+      [
+        {"Id":"1","Name":"DISC1","VideoType":"BluRay","Path":"/media/film/DISC1","Container":"mpegts"},
+        {"Id":"2","Name":"DISC2/Bluray","Path":"/media/film/DISC2","Container":"mpegts"},
+        {"Id":"3","Name":"BluRay REMUX","Container":"mkv"},
+        {"Id":"4","Name":"Film/Bluray","Container":"bluray","Path":"/media/file.iso"},
+        {"Id":"5","Name":"Movie/Bluray","Container":"strm"},
+        {"Id":"6","Name":"Film/Bluray","Path":"https://server/video"},
+        {"Id":"7","Container":"mpegts","Path":"/film/BDMV/STREAM/00001.m2ts"}
+      ]
+      """#.utf8)
+    let list = try JSONDecoder().decode([EmbyMediaSource].self, from: bytes).map { $0.serverSource() }
+    XCTAssertEqual(list.map(\.isBluRayFolder), [true, true, false, false, false, false, false])
+    XCTAssertEqual(list[0].discHint.path, "/media/film/DISC1")
+    XCTAssertEqual(list[1].discHint.path, "/media/film/DISC2")
+    XCTAssertNil(list[5].discHint.path)
+    XCTAssertTrue(DiscEdition("DISC 02 / Bluray").conflicts(with: DiscEdition("movie.DISC1")))
+    XCTAssertTrue(DiscEdition("DISC 02").identifies(DiscEdition("movie DISC2 BD50")))
+    XCTAssertFalse(DiscEdition("电影").identifies(DiscEdition("电影")))
+    XCTAssertEqual(DiscEdition("DISC2").displayLabel(for: "隐私名称.SECRET.DISC2.UHD.HDR10.BD66"),
+      "DISC 2 · 4K · HDR10 · BD66")
+  }
+
+  func testStorageReferencesCannotEscapeThroughPathsOrAmbiguousEntries() throws {
+    let root = try XCTUnwrap(DiscPath("/library/电影"))
+    for invalid in ["/", "remote:/library", "local:/library", "/a/../b", "/a/./b", "//host", "/a//b", "/a\\b"] {
+      XCTAssertNil(DiscPath(invalid), invalid)
+    }
+    XCTAssertFalse(try XCTUnwrap(DiscPath("/library/电影2")).inside(root))
+    XCTAssertNil(DiscPath.root("/library/film.mkv", directory: false))
+    XCTAssertEqual(DiscPath.root("/library/电影/BDMV/STREAM/00123.m2ts", directory: false), root)
+    let folder = try XCTUnwrap(root.child("BDMV"))
+    let child = DiscFileItem.directory(folder)
+    XCTAssertEqual(try DiscAccess.children([child], in: root)["bdmv"], child)
+    XCTAssertThrowsError(try DiscAccess.children([child, .directory(XCTUnwrap(root.child("bdmv")))], in: root))
+    XCTAssertThrowsError(try DiscAccess.children([.directory(XCTUnwrap(folder.child("STREAM")))], in: root))
+    let remote = DiscFileItem(storage: "remote", path: child.path, type: "dir", name: child.name)
+    XCTAssertThrowsError(try DiscAccess.children([remote], in: root))
+    var config = DiscSettings(mappings: [
+      .init(server: "A", source: "/library", destination: "/mp"),
+      .init(server: "A", source: root.value, destination: "/films"),
+    ])
+    XCTAssertEqual(try config.mapped(folder, server: "A").value, "/films/BDMV")
+    XCTAssertEqual(try config.mapped(folder, server: "B"), folder)
+    config.mappings.append(.init(server: "A", source: root.value, destination: "/alt"))
+    XCTAssertThrowsError(try config.mapped(folder, server: "A"))
+  }
+
+  func testMovieHistoryDoesNotAuthorizeRemoteOrWrongIdentity() throws {
+    func record(_ fields: String) throws -> DiscHistory {
+      let bytes = Data((#"{"status":true,"type":"电影","media_source":"themoviedb","media_id":42,"title":"Movie","year":2021,"# + fields + "}").utf8)
+      return try JSONDecoder().decode(DiscHistory.self, from: bytes)
+    }
+    let good = try record(#""dest_storage":"local","dest":"/library/movie","dest_fileitem":{"type":"dir","path":"/library/movie/"}"#)
+    XCTAssertTrue(good.matches(ids: ["tmdb": "42"], title: nil, year: nil, allowTitle: false))
+    XCTAssertFalse(good.matches(ids: ["douban": "42"], title: "Movie", year: "2021", allowTitle: true))
+    XCTAssertFalse(good.matches(ids: [:], title: "Movie", year: "2021", allowTitle: false))
+    XCTAssertTrue(good.matches(ids: [:], title: "Movie", year: "2021", allowTitle: true))
+    for input in [
+      #""dest":"/movie/""#,
+      #""dest_storage":"local","dest":"remote:/movie/""#,
+      #""dest_storage":"local","dest":"/film/","dest_fileitem":{"storage":"cloud","path":"/film/"}"#,
+      #""dest_storage":"local","dest":"/film/","dest_fileitem":{"type":"dir","path":"/other/"}"#,
+      #""dest_storage":"local","dest_fileitem":{"type":"file","path":"/film/film.iso"}"#,
+      #""dest_storage":"local","dest":"/film/","dest_fileitem":17"#,
+    ] { XCTAssertNil(try record(input).root) }
+  }
+
+  private func snapshot(ids: [String], omitInfo: String? = nil, revision: String = "1") -> DiscSnapshot {
+    var files = [String: DiscEntry]()
+    for id in Set(ids) {
+      let clip = "\(id).m2ts"
+      let info = "\(id).clpi"
+      files["bdmv/stream/\(clip)"] = .init(file: .init(storage: "local", path: "/movie/BDMV/STREAM/\(clip)",
+        type: "file", name: clip, size: 24, fileid: revision))
+      if id != omitInfo {
+        files["bdmv/clipinf/\(info)"] = .init(file: .init(storage: "local", path: "/movie/BDMV/CLIPINF/\(info)",
+          type: "file", name: info, size: 4), bytes: Data("HDMV".utf8))
+      }
+    }
+    return .init(files: files, lifetime: DiscLifetime()) { _, _ in throw DiscError.interrupted }
+  }
+
+  private func title(_ ids: [String]) -> TitleInfo {
+    TitleInfo(id: 0, name: "Feature", durationSeconds: Double(ids.count), chapterCount: 0, clips:
+      ids.map { DiscClipInfo(clipID: $0, inTicks: 0, outTicks: 45000, stcID: 0, connectionCondition: 1) })
+  }
+
+  func testOnlySelectedTitleMustBeCompleteAndEachReaderHasItsOwnCursor() async throws {
+    let disc = snapshot(ids: ["00001", "00003"])
+    XCTAssertThrowsError(try disc.validate(title(["00001", "00002", "00003"])))
+    XCTAssertThrowsError(try disc.validate(title([])))
+    XCTAssertNoThrow(try disc.validate(title(["00001", "00003", "00001"])))
+    let repeated = TitleInfo(id: 0, name: "Feature", durationSeconds: 2, chapterCount: 0, clips: [
+      DiscClipInfo(clipID: "00001", inTicks: 0, outTicks: 45000, stcID: 0, connectionCondition: 1),
+      DiscClipInfo(clipID: "00001", inTicks: 45000, outTicks: 90000, stcID: 0, connectionCondition: 1),
+    ])
+    XCTAssertThrowsError(try disc.validate(repeated)) { XCTAssertEqual($0 as? DiscError, .cuts) }
+    XCTAssertThrowsError(try snapshot(ids: ["00001"], omitInfo: "00001").validate(title(["00001"])))
+    let ids = (1...257).map { String(format: "%05d", $0) }
+    XCTAssertThrowsError(try snapshot(ids: ids).validate(title(ids)))
+    XCTAssertNoThrow(try disc.validate(title(Array(repeating: "00001", count: 257))))
+    let first = await DiscMemory.fingerprint(disc)
+    let changed = await DiscMemory.fingerprint(snapshot(ids: ["00001", "00003"], revision: "2"))
+    XCTAssertNotEqual(first, changed)
+    let folder = MoviePilotDiscDirectoryReader(disc)
+    let copy = try XCTUnwrap(folder.makeIndependentReader() as? DiscDirectoryReader)
+    let a = try XCTUnwrap(folder.openDiscFile("BDMV/CLIPINF/00001.CLPI"))
+    let b = try XCTUnwrap(copy.openDiscFile("bdmv/clipinf/00001.clpi"))
+    XCTAssertEqual(a.seek(offset: 2, whence: SEEK_SET), 2)
+    var byte: UInt8 = 0
+    XCTAssertEqual(a.read(&byte, size: 1), 1)
+    XCTAssertEqual(byte, 77)
+    folder.close()
+    XCTAssertEqual(b.read(&byte, size: 1), 1)
+    XCTAssertEqual(byte, 72)
+    XCTAssertNil(copy.openDiscFile("/movie/BDMV/STREAM/00001.m2ts"))
+    disc.lifetime.revoke()
+    XCTAssertNil(copy.openDiscFile("BDMV/STREAM/00001.m2ts"))
+  }
+
+  func testRangeRequiresExactRepresentationAndDoesNotAcceptWholeFile() throws {
+    let url = try XCTUnwrap(URL(string: "https://mp.invalid/api/v1/storage/download"))
+    func response(_ status: Int, _ range: String, _ tag: String = "\"a\"") throws -> HTTPURLResponse {
+      try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: [
+        "Content-Range": range, "ETag": tag, "Content-Length": "6",
+      ]))
+    }
+    let valid = try response(206, "bytes 4-9/10")
+    XCTAssertEqual(try MPStorageTransfer.length(of: valid, start: 4, size: 10), 6)
+    for status in [200, 401, 403, 416, 429, 500] {
+      XCTAssertThrowsError(try MPStorageTransfer.length(of: response(status, "bytes 4-9/10"), start: 4, size: 10))
+    }
+    for range in ["bytes 0-5/10", "bytes 4-9/11", "bytes 4-11/10", "bytes 4-7/10", "bytes */10"] {
+      XCTAssertThrowsError(try MPStorageTransfer.length(of: response(206, range), start: 4, size: 10))
+    }
+    let revision = DiscRevision()
+    try revision.accept(valid)
+    XCTAssertEqual(revision.ifRange, "\"a\"")
+    XCTAssertThrowsError(try revision.accept(response(206, "bytes 4-9/10", "\"b\"")))
+  }
+
+  func testRealPOSTRangeConsecutiveClipSeeksDoNotRestartOrLeakCookies() async throws {
+    let server = try await PlaybackHTTPFixture.start { request in
+      let lower = request.lowercased()
+      guard lower.hasPrefix("post /prefix/api/v1/storage/download "),
+        lower.contains("authorization: bearer disc-test"), lower.contains("range: bytes=0-"),
+        lower.contains("accept-encoding: identity"), !lower.contains("cookie:") else {
+        return Data("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".utf8)
+      }
+      return Data("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-63/64\r\nContent-Length: 64\r\nConnection: close\r\n\r\n".utf8)
+        + Data(0..<64)
+    }
+    defer { server.cancel() }
+    let port = try XCTUnwrap(server.port)
+    let api = APIService.isolatedTestingInstance()
+    api.baseURLForTesting = "http://127.0.0.1:\(port.rawValue)/prefix"
+    api.tokenForTesting = "disc-test"
+    api.currentUserForTesting = Token(access_token: "disc-test", token_type: "bearer", super_user: FlexibleBool(true),
+      permissions: nil, user_id: 1, user_name: "fixture", avatar: nil)
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.9")
+    defer { api.invalidate() }
+    let file = DiscFileItem(storage: "local", path: "/library/BDMV/STREAM/00001.m2ts", type: "file", name: "00001.m2ts", size: 64)
+    let lifetime = DiscLifetime()
+    var starts = [Int64]()
+    let failure = DiscReadFailure()
+    let reader = MPStorageRangeReader(size: 64, revision: DiscRevision(), lifetime: lifetime, failure: failure) { video in
+      starts.append(video.start)
+      _ = try await api.readDiscFile(file, video: video)
+    }
+    await Task.detached {
+      var byte: UInt8 = 0
+      for i in 0..<64 {
+        XCTAssertEqual(reader.seek(offset: Int64(i), whence: SEEK_SET), Int64(i))
+        XCTAssertEqual(reader.read(&byte, size: 1), 1)
+        XCTAssertEqual(byte, UInt8(i))
+      }
+      XCTAssertEqual(reader.read(&byte, size: 1), 0)
+      XCTAssertEqual(reader.seek(offset: 6, whence: SEEK_SET), 6)
+      XCTAssertEqual(reader.read(&byte, size: 1), 1)
+      XCTAssertEqual(byte, 6)
+      XCTAssertEqual(reader.seek(offset: .max, whence: SEEK_CUR), -1)
+    }.value
+    XCTAssertEqual(starts, [0])
+    XCTAssertNil(failure.error)
+    lifetime.revoke()
+    XCTAssertEqual(failure.error, .scope)
+    XCTAssertEqual(reader.seek(offset: 0, whence: SEEK_SET), -1)
+  }
+}

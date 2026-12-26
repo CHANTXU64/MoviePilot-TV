@@ -4,6 +4,7 @@ import Foundation
 struct PlaybackPlan: Sendable {
   let connection: any MediaServerConnection
   let selection: PlaybackSelection
+  var findDisc = false
   var episode: QueuedEpisode?
   var moviePilot: PlaybackMetadata?
   var workTMDBID: Int?
@@ -329,6 +330,7 @@ struct PlaybackTransition {
 }
 
 enum PlaybackSwitch {
+  case findDisc
   case item(String, sourceID: String?, position: Double, episode: QueuedEpisode?)
   case part(String, PartStart)
   case recovery(Recovery, reason: String)
@@ -364,7 +366,7 @@ enum PlaybackSwitch {
 
     /// 后续段禁止自动试其他版本。手动换版失败后恢复原文件由 previous 独立决定。
     static func automatic(for playback: PreparedPlayback, attempted: Set<String> = []) -> Self {
-      guard !playback.isAdditionalPart else { return .stop }
+      guard !playback.isAdditionalPart, playback.stream.discAttempt == nil else { return .stop }
       // 首段章节也只属于选定的剪辑，不能把章节起点带到备用版本。
       if case .part(.chapter) = playback.transition.operation { return .stop }
       return .next(attempted: attempted.union([playback.versionSource.id]))
@@ -380,6 +382,9 @@ enum PlaybackSwitch {
     let interruptedAt: Double
 
     func manualStart(for version: PlaybackVersion, requested: Double) -> PlaybackStart {
+      if playback.stream.discAttempt?.independent == true || version.isSeparateDisc && version.source.isBluRayFolder {
+        return .fixed(.carryOver(requested: 0))
+      }
       if playback.isAdditionalPart { return .resume(.item) }
       return .fixed(.carryOver(requested: retained ?? (version.isExtra ? position : requested)))
     }
@@ -428,7 +433,7 @@ enum PlaybackSwitch {
     switch self {
     case .item(let id, let sourceID, _, _): sourceID != nil && id == original.item.id
     case .recovery(.previous(let target), _): target.item.id == original.item.id
-    case .part, .restart, .recovery: true
+    case .part, .restart, .recovery, .findDisc: true
     }
   }
 
@@ -460,6 +465,19 @@ enum PlaybackSwitch {
     let original = origin.playback
     if original.isManualOnly, !continues(original) { throw PlaybackError.notFound }
     switch self {
+    case .findDisc:
+      guard original.item.kind == .movie, !original.isExtraVersion else { throw PlaybackError.notFound }
+      var plan: PlaybackPlan
+      if original.version.sources.isEmpty {
+        plan = .discOnly(original.item, on: connection)
+      } else {
+        let versions = try await connection.playbackVersions(for: original.item, isPlayback: true)
+        let selection = try versions.reopen(original.version.identity)
+        plan = PlaybackPlan(connection: connection, selection: selection, findDisc: true)
+      }
+      plan.moviePilot = original.moviePilot
+      plan.workTMDBID = original.workTMDBID
+      return try await plan.prepareStream(using: read, for: .init(operation: .version, start: .resume(.item)))
     case .restart(let versionID):
       if let versionID {
         guard Self.alternatives(to: original).contains(where: { $0.id == versionID }) else {
@@ -478,15 +496,22 @@ enum PlaybackSwitch {
         return next
       }
       // 重新请求 PlaybackInfo，使用新的播放会话和地址。后续段必须按自己的文件和流编号取流。
+      if let disc = original.stream.primary.payload.disc {
+        try await disc.recheck()
+        try read.scope.check()
+        return PreparedPlayback(connection: connection, stream: original.stream, continuing: original,
+          transition: .reopen(origin.restartPosition), read: read)
+      }
       let previous = original.isAdditionalPart ? original.stream.version : original.version
       let item = original.isAdditionalPart ? original.stream.item : original.item
       let versions = try await connection.playbackVersions(for: item, isPlayback: true)
       let selection = try versions.reopen(previous.identity)
       let selected = selection.version
       let transition = PlaybackTransition.reopen(origin.restartPosition)
-      let stream = try await read.scope.run {
+      var stream = try await read.scope.run {
         try await selection.prepareStream(reopening: original.stream.version.identity)
       }
+      stream.discAttempt = original.stream.discAttempt
       var version = original.isAdditionalPart ? original.version : selected
       version.preference = original.version.preference
       return PreparedPlayback(

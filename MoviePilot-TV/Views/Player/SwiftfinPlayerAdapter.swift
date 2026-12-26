@@ -34,7 +34,7 @@ struct InAppPlaybackScreen: View {
           .focused($isLoadingFocused)
           .onAppear { isLoadingFocused = true }
           .onExitCommand {
-            guard coordinator.failure == nil else { return }
+            guard coordinator.discPicker.request == nil, coordinator.failure == nil else { return }
             if let mediaSession, coordinator.session === mediaSession.session {
               mediaSession.stop()
             } else {
@@ -1005,6 +1005,15 @@ final class MediaSession {
     switchPlayback(.item(
       itemID, sourceID: intent.configuration.mediaSourceID,
       position: intent.configuration.startSeconds?.seconds ?? 0, episode: intent.item.queuedEpisode))
+  }
+
+  var canLookForDisc: Bool {
+    session.canLookForDisc && !isStopped && !isSwitchingItem && interruptionMessage == nil
+  }
+
+  func lookForDisc() {
+    guard canLookForDisc else { return }
+    switchPlayback(.findDisc)
   }
 
   private func switchPlayback(_ request: PlaybackSwitch) {

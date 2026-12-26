@@ -7,6 +7,7 @@ nonisolated struct PlaybackPayload: Sendable, Equatable {
     /// 按地址读取：本地文件、HTTP 地址。
     /// 仅当直连地址指向服务器明确声明的本地文件时携带媒体源编号。换线路时重新确认。
     case url(URL, verifiedMediaSourceID: String? = nil)
+    case discDirectory(BluRayDisc)
   }
 
   var media: Media
@@ -29,7 +30,13 @@ nonisolated struct PlaybackPayload: Sendable, Equatable {
   var url: URL? {
     switch media {
     case .url(let url, _): url
+    case .discDirectory: nil
     }
+  }
+
+  var disc: BluRayDisc? {
+    if case .discDirectory(let value) = media { return value }
+    return nil
   }
 }
 

@@ -5,6 +5,15 @@ import Foundation
 /// 只认创建时的所属 `APIService`：实例失效（换人、登出或有效权限变化）后作用域随之作废，同账号换票继续沿用。
 @MainActor
 final class PlaybackScope {
+  let discPicker = DiscPicker()
+
+  /// 实例号只取本会话已见过的媒体库证据。不能把配置名、随机目录目标当成服务器实例号。
+  func cachedLibraryInstances(for key: MediaLibraryServer) -> Set<String> {
+    let libraries = apiService?.sessionScope.mediaServerLibrariesCache.cachedValue(for: key, allowExpired: true) ?? []
+    let ids = Set(libraries.compactMap { $0.serverID?.nilIfBlank })
+    return Set(ids.map { LibraryRecognitionHistory.digest([$0]) })
+  }
+
   private weak var owningService: APIService?
   /// 创建时所属实例的快照。同一个客户端对象后来被装成新实例时，旧作用域也不能复活。
   private let snapshot: APIServiceSessionSnapshot
@@ -382,9 +391,7 @@ final class PlaybackServerPool {
   // MARK: 电影和单集的首选文件归属
 
   private func cachedLibraryInstances(for key: MediaLibraryServer) -> Set<String> {
-    let libraries = scope.apiService?.sessionScope.mediaServerLibrariesCache.cachedValue(for: key, allowExpired: true) ?? []
-    let ids = Set(libraries.compactMap { $0.serverID?.nilIfBlank })
-    return Set(ids.map { LibraryRecognitionHistory.digest([$0]) })
+    scope.cachedLibraryInstances(for: key)
   }
 
   func presentedInstance(for server: PlaybackServer) -> String? {

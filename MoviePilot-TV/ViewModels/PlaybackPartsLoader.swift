@@ -306,6 +306,7 @@ extension PlaybackPlan {
   private func openSelectedFile(
     using read: PlaybackProgressRead, for transition: PlaybackTransition
   ) async throws -> PreparedPlayback {
+    if let disc = try await prepareDiscIfNeeded(using: read, for: transition) { return disc }
     var version = selection.version
     // 自动换版时主条目的估算片长可能属于失败版本，选段和计算起点都只用目标文件自己的片长。
     if case .retry = transition.operation { version.fallbackDuration = nil }

@@ -267,7 +267,21 @@ struct PlaybackVersion: Sendable {
     fallbackDuration = Self.fallbackDuration(for: item, source: sources[choice.index], sources: sources)
   }
 
-  var source: ServerMediaSource { sources[choice.index] }
+  /// 电影级找盘没有媒体服务器版本。仅为现有播放器提供展示信息，空 ID 不参加请求、记忆或上报。
+  init(discOnly item: ServerMediaItem) {
+    self.item = item
+    firstFile = .primary
+    hasSingleSource = false
+    sources = []
+    choice = .init(index: 0, role: .regular, reason: .disc)
+    uniqueSourceID = nil
+    preference = .automatic
+    fallbackDuration = nil
+  }
+
+  var source: ServerMediaSource {
+    sources.isEmpty ? ServerMediaSource(id: "", name: "蓝光原盘", container: "bluray") : sources[choice.index]
+  }
   var firstFileID: String {
     switch firstFile {
     case .primary: item.id
@@ -296,10 +310,13 @@ struct PlaybackVersion: Sendable {
 struct PlaybackSelection: Sendable {
   struct Changed: Error { let selection: PlaybackSelection }
   let version: PlaybackVersion
+  let discReporting: PlaybackReporting?
   private let makeStream: @MainActor @Sendable () async throws -> PreparedStream
 
-  init(version: PlaybackVersion, makeStream: @escaping @MainActor @Sendable () async throws -> PreparedStream) {
+  init(version: PlaybackVersion, discReporting: PlaybackReporting? = nil,
+    makeStream: @escaping @MainActor @Sendable () async throws -> PreparedStream) {
     self.version = version
+    self.discReporting = discReporting
     self.makeStream = makeStream
   }
 
@@ -589,6 +606,7 @@ struct PreparedStream: Sendable {
   /// 服务器下发的线路顺序固定。只有适配器明确配对的 STRM 直链与服务器流可按网络情况调整顺序。
   enum RoutePolicy: Sendable { case ordered, directSTRMWithServerFallback }
 
+  var discAttempt: DiscAttempt? = nil
   let version: PlaybackVersion
   var item: ServerMediaItem { version.item }
   var source: ServerMediaSource { version.source }

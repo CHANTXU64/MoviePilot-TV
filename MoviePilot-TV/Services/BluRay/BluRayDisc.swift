@@ -1,0 +1,71 @@
+import AetherEngine
+import Foundation
+
+/// 探测和播放必须使用同一份目录及字节快照。标题号只在这一次扫描内有意义。
+nonisolated final class BluRayDisc: Sendable, Equatable {
+  private let snapshot: DiscSnapshot
+  let titles: [TitleInfo]
+  let main: TitleInfo
+  let independent: Bool
+  let recheck: @MainActor @Sendable () async throws -> Void
+
+  static func == (lhs: BluRayDisc, rhs: BluRayDisc) -> Bool { lhs === rhs }
+
+  func makeReader() -> MoviePilotDiscDirectoryReader { MoviePilotDiscDirectoryReader(snapshot) }
+  var durationSeconds: Double { main.durationSeconds }
+  var revoked: Bool { !snapshot.lifetime.valid }
+  func revoke() { snapshot.lifetime.revoke() }
+
+  private init(snapshot: DiscSnapshot, titles: [TitleInfo], main: TitleInfo, independent: Bool,
+    recheck: @escaping @MainActor @Sendable () async throws -> Void) {
+    self.snapshot = snapshot
+    self.titles = titles
+    self.main = main
+    self.independent = independent
+    self.recheck = recheck
+  }
+
+  @concurrent static func prepare(_ snapshot: DiscSnapshot, independent: Bool,
+    recheck: @escaping @MainActor @Sendable () async throws -> Void) async throws -> BluRayDisc {
+    let cancellation = ProbeCancellation()
+    let reader = MoviePilotDiscDirectoryReader(snapshot)
+    return try await withTaskCancellationHandler {
+      defer { reader.close() }
+      try Task.checkCancellation()
+      let probe: SourceProbe
+      do {
+        probe = try AetherEngine.probe(source: .custom(reader),
+          limits: ProbeLimits(maxInputBytes: 64 * 1024 * 1024, timeBudget: 35), cancellation: cancellation)
+      } catch {
+        try Task.checkCancellation()
+        throw reader.failure.error ?? DiscError.invalidTitle
+      }
+      try Task.checkCancellation()
+      guard snapshot.lifetime.valid else { throw DiscError.scope }
+      if let failure = reader.failure.error { throw failure }
+      guard let id = probe.selectedDiscTitleID, let main = probe.discTitles.first(where: { $0.id == id }),
+        main.durationSeconds.isFinite, main.durationSeconds > 0 else {
+        throw DiscError.invalidTitle
+      }
+      try snapshot.validate(main)
+      return BluRayDisc(snapshot: snapshot, titles: probe.discTitles, main: main, independent: independent, recheck: recheck)
+    } onCancel: {
+      cancellation.cancel()
+      reader.close()
+    }
+  }
+
+  func title(id: Int?) throws -> TitleInfo {
+    guard snapshot.lifetime.valid else { throw DiscError.scope }
+    guard let title = titles.first(where: { $0.id == (id ?? main.id) }) else { throw DiscError.invalidTitle }
+    try snapshot.validate(title)
+    return title
+  }
+
+  func verify(_ actual: TitleInfo?, expected: TitleInfo) throws {
+    guard snapshot.lifetime.valid else { throw DiscError.scope }
+    guard let actual, expected.id == actual.id, expected.playlist == actual.playlist, actual.clips == expected.clips
+    else { throw DiscError.changed }
+    try snapshot.validate(actual)
+  }
+}

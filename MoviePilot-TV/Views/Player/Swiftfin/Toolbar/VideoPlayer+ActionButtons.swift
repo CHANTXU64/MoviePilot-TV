@@ -104,6 +104,17 @@ extension VideoPlayer.PlaybackControls.Toolbar {
             Label(L10n.menu, systemImage: AppSymbol.playerMenu)
         }
 
+        private var showDiscSearch: Bool {
+            !Versions.isAvailable(for: mediaSession.playbackItem) && mediaSession.canLookForDisc
+        }
+
+        @ViewBuilder
+        private var discSearch: some View {
+            if showDiscSearch {
+                Button("查找该片蓝光原盘", systemImage: "opticaldisc") { mediaSession.lookForDisc() }
+            }
+        }
+
         @ViewBuilder
         private func view(for button: VideoPlayerActionButton) -> some View {
             switch button {
@@ -184,6 +195,7 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                     menuButtons,
                     content: view(for:)
                 )
+                discSearch
             } label: {
                 menuLabel
             }
@@ -199,7 +211,7 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                         .coordinatedFocus(ViewState.Focus.action(button.rawValue), selection: $focusedButton)
                 }
 
-                if menuActionButtons.isNotEmpty || mediaSession.segments.hasMenuItems {
+                if menuActionButtons.isNotEmpty || mediaSession.segments.hasMenuItems || showDiscSearch {
                     Menu {
                         VideoScaleMenu()
                         segmentMenuItems
@@ -208,6 +220,7 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                             content: view(for:)
                         )
                         .withViewContext(.isInMenu)
+                        discSearch
                     } label: {
                         menuLabel
                     }

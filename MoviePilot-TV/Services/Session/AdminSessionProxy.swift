@@ -259,6 +259,20 @@ final class AdminSessionProxy {
     return LibraryRecognitionHistory.digest([account.key])
   }
 
+  /// 代理仅接受由本人媒体连接核实的电影。调用方无法指定路径、文件名或管理员凭据。
+  func prepareBluRayPlayback(for target: VerifiedPlaybackTarget) async throws -> BluRayDisc {
+    guard let member = currentMember, member === target.scope.apiService else { throw DiscError.scope }
+    await prepare()
+    try target.scope.check()
+    guard isReady, let login else { throw DiscLookupMiss(reason: .unavailable) }
+    return try await use { api in
+      try await MoviePilotDiscLocator.prepare(target, using: api, proxy: self) { [weak self, weak login] in
+        guard let self, let login, self.isReady, self.login === login,
+          self.currentMember === target.scope.apiService else { throw DiscError.scope }
+      }
+    }
+  }
+
   func transferRecords(
     queries: [String], tmdbID: Int, previous: [String: TransferRecordQuery],
     pageSize: Int, budget: TransferRecordQuery.Budget, targets: Set<TransferRecordQuery.Target>, checkedCoverage: Set<String>

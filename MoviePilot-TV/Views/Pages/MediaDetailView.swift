@@ -416,7 +416,7 @@ struct MediaDetailView: View {
   /// 第二页当前含焦点的行，取值与 `firstVisibleRow` 相同。
   @FocusState private var focusedContentRow: String?
   enum ButtonField {
-    case play, subscribe, search, otherInfo
+    case play, discSearch, subscribe, search, otherInfo
   }
   @FocusState private var focusedButton: ButtonField?
   @State private var singleSeasonAction: Task<Void, Never>?
@@ -1342,7 +1342,10 @@ struct MediaDetailView: View {
       canRestore: { _ in
         navigationCoordinator.topEntryID == routeID && !isEntryLoading && viewModel.inAppPlaybackTarget != nil
       },
-      match: { $0 == .detailHeader(routeID: routeID) ? .play : nil }
+      match: {
+        if $0 == .discSearch(routeID: routeID) { return .discSearch }
+        return $0 == .detailHeader(routeID: routeID) ? .play : nil
+      }
     )
     // 设置为晚到（例如启动后才拿到 BACKEND_VERSION）或详情后到时补发首屏请求；
     // 请求成功后 `loadDoubanDiscussionIfNeeded` 自己不会再重发。
@@ -1985,6 +1988,21 @@ struct MediaDetailView: View {
               .font(.caption).foregroundStyle(.secondary)
           }
           heroActionRow {
+          if let playbackTarget = viewModel.inAppPlaybackTarget, detail.type == "电影", apiService.canOfferDiscSearch {
+            Button {
+              guard allowsRequests, !isEntryLoading, viewModel.inAppPlaybackTarget == playbackTarget else { return }
+              let coordinator = apiService.sessionScope.playbackCoordinator
+              playbackFocusHandoff.play(returningTo: .discSearch(routeID: routeID), on: coordinator) {
+                coordinator.play(playbackTarget, media: detail, findDisc: true)
+              }
+            } label: {
+              Label("查找该片蓝光原盘", systemImage: "opticaldisc")
+                .labelStyle(.iconOnly)
+            }
+            .disabled(isEntryLoading || !allowsRequests)
+            .focused($focusedButton, equals: .discSearch)
+            .accessibilityLabel("查找该片蓝光原盘")
+          }
             // TMDB Jump Button：完整详情有编号用完整详情，没有时卡片有编号才用卡片，
             // 两边都没有则按完整详情的片名识别；选季通过 mappingMedia 借卡片的季。
             if canJumpToTMDB {

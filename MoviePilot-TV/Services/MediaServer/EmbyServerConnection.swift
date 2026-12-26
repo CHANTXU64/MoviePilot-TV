@@ -263,7 +263,8 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       item: item, sources: sources, choice: selection.choice, preference: preference, firstFile: .primary,
       hasSingleSource: info.hasSingleSource)
     let playSessionID = info.playSessionID
-    return PlaybackSelection(version: version) {
+    let reporting = PlaybackReporting.independent(sessionID: playSessionID, capabilities: usesUserData ? .all : [])
+    return PlaybackSelection(version: version, discReporting: reporting) {
       let streamURL = try await perform(.readPlaybackInfo) {
         try client.directStreamURL(itemID: item.id, selection: selection, playSessionID: playSessionID)
       }
@@ -286,7 +287,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
           sourceDescription: "STRM 直链")
       }
       return PreparedStream(
-        version: version, reporting: .independent(sessionID: playSessionID, capabilities: usesUserData ? .all : []),
+        version: version, reporting: reporting,
         primary: direct ?? server, fallbacks: direct == nil ? [] : [server],
         routePolicy: direct == nil ? .ordered : .directSTRMWithServerFallback, progressNotice: progressNotice)
     }

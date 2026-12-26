@@ -1,0 +1,111 @@
+import AetherEngine
+import Foundation
+
+nonisolated struct DiscAttempt: Sendable {
+  let independent: Bool
+  var fallbackReason: DiscError?
+}
+
+extension PlaybackVersion {
+  /// 不同盘和不同剪辑可能共享服务器的主条目进度，不能把它当成所选盘的时间轴。
+  var isSeparateDisc: Bool {
+    guard item.kind == .movie else { return false }
+    if sources.isEmpty || item.hasMultipleParts { return true }
+    let labels = sources.map { source in
+      DiscEdition(source.discHint.rawName ?? source.name, DiscPath.root(source.discHint.path, directory: true)?.name)
+    }
+    if labels.contains(where: { $0.number != nil || $0.conflict }) { return true }
+    if sources.count == 1 { return false }
+    if Set(labels.map(\.cut)).count > 1 { return true }
+    let seconds = sources.compactMap(\.runtimeSeconds)
+    if let min = seconds.min(), let max = seconds.max(), min > 0, max > min * 1.05 { return true }
+    return sources.contains(where: \.isBluRayFolder) && (seconds.count != sources.count || sources.contains { !$0.isBluRayFolder })
+  }
+}
+
+extension PlaybackPlan {
+  static func discOnly(_ item: ServerMediaItem, on connection: any MediaServerConnection) -> Self {
+    let version = PlaybackVersion(discOnly: item)
+    let selection = PlaybackSelection(version: version) { throw DiscError.missing }
+    return Self(connection: connection, selection: selection, findDisc: true)
+  }
+
+  private func reports(for disc: BluRayDisc, version: PlaybackVersion) async throws -> PlaybackReporting? {
+    guard !disc.independent, connection.usesUserData, version.uniqueSourceID != nil,
+      version.source.isBluRayFolder, !version.isSeparateDisc else { return nil }
+    if let seconds = version.source.runtimeSeconds, seconds > 0,
+      abs(seconds - disc.main.durationSeconds) > max(10, seconds * 0.02) { return nil }
+    if let mp = connection as? MoviePilotServerConnection {
+      guard version.sources.count == 1, let api = mp.client.scope.apiService else { return nil }
+      do {
+        let info = try await mp.client.streamInfo(for: version)
+        try mp.client.check()
+        return try await MoviePilotServerConnection.Stream(info: info, version: version, client: mp.client, base: api.baseURL)
+          .discReporting()
+      } catch APIError.httpStatus(501, _, _) {
+        return nil
+      } catch APIError.httpStatus(404, _, _) {
+        // 单流不可用与版本消失都可能是 404，复核本人条目和版本后才允许独立观看。
+        try await disc.recheck()
+        return nil
+      }
+    }
+    guard let reporting = selection.discReporting, reporting.sessionID?.nilIfBlank != nil else { return nil }
+    return reporting
+  }
+
+  func prepareDiscIfNeeded(using read: PlaybackProgressRead, for transition: PlaybackTransition) async throws -> PreparedPlayback? {
+    let version = selection.version
+    guard version.item.kind == .movie else { return nil }
+    let switching: Bool
+    if case .item = transition.operation { switching = false } else { switching = true }
+    let disc: BluRayDisc
+    do {
+      guard let found = try await VerifiedPlaybackTarget.resolve(
+        version, connection: connection, scope: read.scope, explicit: findDisc, duringPlayback: switching)
+      else {
+        if findDisc { throw DiscError.unavailable }
+        return nil
+      }
+      disc = found
+    } catch let miss as DiscLookupMiss {
+      try read.scope.check()
+      try connection.validateForReading()
+      guard !findDisc, version.uniqueSourceID != nil else { throw miss.reason }
+      do {
+        let original = try await selection.openFile(reopening: version.identity)
+        guard original.version.identity == version.identity else { throw DiscError.changed }
+        var stream = original
+        stream.discAttempt = DiscAttempt(independent: version.isSeparateDisc, fallbackReason: miss.reason)
+        return discPlayback(stream, read: read, transition: transition)
+      } catch is CancellationError { throw CancellationError() }
+      catch {
+        throw PlaybackError.server(miss.reason.localizedDescription + "。原版本也无法播放，请检查媒体服务器。")
+      }
+    }
+    let reporting = try await reports(for: disc, version: version)
+    try read.scope.check()
+    try connection.validateForReading()
+    let stream = PreparedStream(
+      discAttempt: DiscAttempt(independent: reporting == nil), version: version,
+      reporting: reporting ?? .independent(sessionID: nil, capabilities: []),
+      primary: PlaybackRoute(payload: PlaybackPayload(media: .discDirectory(disc)), sourceDescription: "MoviePilot 蓝光原盘"),
+      fallbacks: [], progressNotice: reporting == nil ? "本次不保存观看进度" : nil)
+    return discPlayback(stream, read: read, transition: transition)
+  }
+
+  private func discPlayback(_ stream: PreparedStream, read: PlaybackProgressRead, transition: PlaybackTransition) -> PreparedPlayback {
+    var result = PreparedPlayback(connection: connection, stream: stream, moviePilot: moviePilot,
+      transition: transition, read: read)
+    result.workTMDBID = workTMDBID
+    if !result.isTemporary, case .resume = transition.start {
+      result.item = read.applying(to: result.item, on: connection, versionItemID: stream.source.itemID)
+    }
+    if stream.primary.payload.disc != nil {
+      result.item.partCount = nil
+      result.item.partList = .unresolved
+      result.item.independentFirstPart = nil
+    }
+    return result
+  }
+}

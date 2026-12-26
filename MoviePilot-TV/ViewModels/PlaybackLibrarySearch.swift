@@ -19,11 +19,11 @@ extension PlaybackServerPool {
   func libraryCopies(
     matching expected: LibraryItemExpectation, on connection: any MediaServerConnection,
     originalID: String?, strictness: Bool?, includeOriginal: Bool = false,
-    includingMediaSources: Bool = false, knownIDs: () -> Set<String> = { [] },
+    includingMediaSources: Bool = false, findDisc: Bool = false, knownIDs: () -> Set<String> = { [] },
     verifyCopy: ((ServerMediaItem) -> Bool)? = nil
   ) async throws -> ServerItemSearch {
     func accepts(_ item: ServerMediaItem, strict: Bool) -> Bool {
-      expected.accepts(item, strict: strict) && (expected.kind != .movie || (item.hasFile && item.id.nilIfBlank != nil))
+      expected.accepts(item, strict: strict) && (expected.kind != .movie || ((item.hasFile || findDisc) && item.id.nilIfBlank != nil))
     }
     var result = ServerItemSearch()
     if connection.capabilities.contains(.externalIDSearch) {

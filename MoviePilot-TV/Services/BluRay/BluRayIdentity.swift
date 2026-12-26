@@ -1,0 +1,234 @@
+import Foundation
+
+nonisolated struct BluRayMetadata: Equatable, Sendable {
+  var originalTitle: String?
+  var year: String?
+  var source: String?
+  var mediaID: String?
+  var denied = false
+
+  func identities(_ ids: [String: String]) -> [String: String]? {
+    var result = ExternalMediaID.normalizedTable(ids)
+    if let source = source?.nilIfBlank {
+      let key = ExternalMediaID.normalizedSource(source)
+      if let value = ExternalMediaID.valid(mediaID, source: key) {
+        if let existing = result[key], existing != value { return nil }
+        result[key] = value
+      }
+    }
+    return result
+  }
+}
+
+/// 路径只属于返回它的那个源。不能把主条目的目录补给其他版本。
+nonisolated struct BluRayHint: Equatable, Sendable {
+  var rawName: String?
+  var path: String?
+  var videoType: String?
+  var image = false
+  var link = false
+
+  func permitsFolder(container: String?, remote: Bool) -> Bool {
+    let name = rawName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+    let fileLabel = name.hasSuffix("/bluray") ? String(name.dropLast(7)) : name
+    guard !remote, !image, !link, !["dvd", "strm"].contains(container?.lowercased() ?? ""),
+      ServerMediaSource.discImageFormat(container) == nil,
+      ServerMediaSource.discImageFormat(inPath: fileLabel) == nil,
+      !name.contains("://"), !fileLabel.hasSuffix(".strm")
+    else { return false }
+    if let path {
+      guard !path.contains("://"), ServerMediaSource.discImageFormat(inPath: path) == nil,
+        !path.lowercased().hasSuffix(".strm") else { return false }
+    }
+    return true
+  }
+
+  func matches(container: String?, remote: Bool) -> Bool {
+    guard permitsFolder(container: container, remote: remote) else { return false }
+    return container?.lowercased() == "bluray" || videoType?.lowercased() == "bluray"
+      || rawName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasSuffix("/bluray") == true
+  }
+}
+
+extension ServerMediaSource {
+  nonisolated var isBluRayFolder: Bool {
+    var hint = discHint
+    hint.rawName = hint.rawName ?? name
+    return hint.matches(container: container, remote: isRemote)
+  }
+}
+
+/// MP 本地路径保持原有大小写和字节，不按 URL 解码，不使用 TV 本机的符号链接解析。
+nonisolated struct DiscPath: Hashable, Sendable {
+  let value: String
+  var name: String { String(value.split(separator: "/").last ?? "") }
+
+  init?(_ raw: String?) {
+    guard let raw, raw.hasPrefix("/"), !raw.contains("//"), !raw.contains("\\"),
+      !raw.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+    else { return nil }
+    let parts = raw.split(separator: "/")
+    guard !parts.isEmpty, !parts.contains(".."), !parts.contains(".") else { return nil }
+    value = raw.hasSuffix("/") ? String(raw.dropLast()) : raw
+  }
+
+  static func == (lhs: Self, rhs: Self) -> Bool { lhs.value.utf8.elementsEqual(rhs.value.utf8) }
+  func hash(into hasher: inout Hasher) { hasher.combine(Data(value.utf8)) }
+  func inside(_ parent: Self) -> Bool { value.utf8.starts(with: (parent.value + "/").utf8) }
+
+  func child(_ leaf: String) -> Self? {
+    guard !leaf.isEmpty, !leaf.contains("/") else { return nil }
+    return Self(value + "/" + leaf)
+  }
+
+  /// 历史里普通文件的父目录不推定为盘根。
+  static func root(_ path: String?, directory: Bool) -> Self? {
+    guard let path = Self(path) else { return nil }
+    let parts = path.value.split(separator: "/")
+    if let index = parts.lastIndex(where: { $0.lowercased() == "bdmv" }) {
+      return Self("/" + parts[..<index].joined(separator: "/"))
+    }
+    return directory ? path : nil
+  }
+}
+
+nonisolated struct DiscMapping: Codable, Hashable, Sendable {
+  let server: String
+  let source: String
+  let destination: String
+}
+
+nonisolated struct DiscSettings: Codable, Equatable, Sendable {
+  var trustedRoots: Set<String> = []
+  var mappings: [DiscMapping] = []
+
+  func mapped(_ path: DiscPath, server: String) throws -> DiscPath {
+    var match: (source: DiscPath, target: DiscPath)?
+    for rule in mappings where rule.server == server {
+      guard let source = DiscPath(rule.source), let target = DiscPath(rule.destination) else { throw DiscError.mapping }
+      guard path == source || path.inside(source) else { continue }
+      if match?.source == source { throw DiscError.mapping }
+      if source.value.utf8.count > (match?.source.value.utf8.count ?? 0) { match = (source, target) }
+    }
+    guard let match else { return path }
+    let suffix = String(decoding: path.value.utf8.dropFirst(match.source.value.utf8.count), as: UTF8.self)
+    guard let result = DiscPath(match.target.value + suffix) else { throw DiscError.mapping }
+    return result
+  }
+}
+
+nonisolated struct DiscEdition: Equatable, Sendable {
+  let number: Int?
+  let cut: String?
+  let conflict: Bool
+
+  init(_ labels: String?...) {
+    let input = labels.compactMap { $0 }.joined(separator: " ").lowercased()
+    let numbers = Set(input.matches(of: /(?:^|[^a-z0-9])(?:disc|disk|cd)[ ._\-]*0*([1-9][0-9]?)(?![a-z0-9])/)
+      .compactMap { Int($0.output.1) })
+    let cuts = ["director", "theatrical", "extended", "unrated", "导演剪辑", "剧场版", "加长版"].filter(input.contains)
+    number = numbers.first
+    cut = cuts.first
+    conflict = numbers.count > 1 || cuts.count > 1
+  }
+
+  func conflicts(with other: Self) -> Bool {
+    if conflict || other.conflict { return true }
+    if let number, let rhs = other.number, number != rhs { return true }
+    if let cut, let rhs = other.cut, cut != rhs { return true }
+    return false
+  }
+
+  func identifies(_ other: Self) -> Bool {
+    !conflicts(with: other) && (number != nil || cut != nil) && number == other.number && cut == other.cut
+  }
+
+  var label: String? {
+    let parts = [number.map { "DISC \($0)" }, cut].compactMap { $0 }
+    return parts.isEmpty ? nil : parts.joined(separator: " · ")
+  }
+
+  /// 仅把已识别的格式词带到选盘面板，不把路径、发布组或原始文件名交给界面。
+  func displayLabel(for name: String) -> String {
+    let tokens = Set(name.uppercased().split(whereSeparator: { !$0.isASCII || !$0.isLetter && !$0.isNumber }).map(String.init))
+    var parts = [label ?? "蓝光原盘"]
+    if !tokens.isDisjoint(with: ["2160P", "4K", "UHD"]) { parts.append("4K") }
+    else if tokens.contains("1080P") { parts.append("1080p") }
+    for format in ["HDR", "HDR10", "DV", "3D", "BD25", "BD50", "BD66", "BD100"] where tokens.contains(format) {
+      parts.append(format)
+    }
+    return parts.joined(separator: " · ")
+  }
+}
+
+nonisolated struct DiscHistory: Decodable, Sendable {
+  struct Destination: Decodable, Sendable {
+    let storage, type, path: String?
+  }
+  struct Page: Decodable, Sendable {
+    let list: [DiscHistory]
+    let total: Int?
+  }
+
+  let id: Int?
+  let title, type, year, mediaSource, mediaID: String?
+  let root: DiscPath?
+
+  enum CodingKeys: String, CodingKey { case id, title, type, year, media_source, media_id, status, dest, dest_storage, dest_fileitem }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    id = try? c.decode(Int.self, forKey: .id)
+    title = try? c.decode(String.self, forKey: .title)
+    type = try? c.decode(String.self, forKey: .type)
+    year = (try? c.decode(FlexibleString.self, forKey: .year))?.value
+    mediaSource = try? c.decode(String.self, forKey: .media_source)
+    mediaID = (try? c.decode(FlexibleString.self, forKey: .media_id))?.value
+    let file = try? c.decode(Destination.self, forKey: .dest_fileitem)
+    let storage = try? c.decode(String.self, forKey: .dest_storage)
+    let dest = try? c.decode(String.self, forKey: .dest)
+    let stores = [storage, file?.storage].compactMap { $0 }
+    let paths = [dest, file?.path].compactMap { $0 }
+    let roots = paths.compactMap { DiscPath.root($0, directory: file?.type == "dir" || $0.hasSuffix("/")) }
+    let invalidFields = [(CodingKeys.dest_fileitem, file == nil), (.dest_storage, storage == nil), (.dest, dest == nil)]
+      .contains { key, missing in missing && c.contains(key) && (try? c.decodeNil(forKey: key)) != true }
+    guard !invalidFields, type == "电影", (try? c.decode(FlexibleBool.self, forKey: .status))?.value == true,
+      Set(stores) == ["local"], !paths.isEmpty, paths.count == roots.count, Set(roots).count == 1,
+      file?.type != "file" || paths.allSatisfy({ DiscPath.root($0, directory: false) != nil })
+    else { root = nil; return }
+    root = roots.first
+  }
+
+  func matches(ids: [String: String], title: String?, year: String?, allowTitle: Bool) -> Bool {
+    guard root != nil else { return false }
+    if !ids.isEmpty {
+      guard let source = mediaSource?.nilIfBlank else { return false }
+      let key = ExternalMediaID.normalizedSource(source)
+      guard let value = ExternalMediaID.valid(mediaID, source: key) else { return false }
+      return ids[key] == value
+    }
+    return allowTitle && title?.nilIfBlank != nil && title == self.title && year?.count == 4 && year == self.year
+  }
+}
+
+nonisolated enum DiscError: LocalizedError, Equatable, Sendable {
+  case unavailable, missing, scope, mapping, memory, changed, malformed, budget, invalidTitle, cuts, range, interrupted, http(Int)
+  var errorDescription: String? {
+    switch self {
+    case .unavailable: "当前账号没有可用的 MoviePilot 本地读盘权限"
+    case .missing: "未找到对应的完整蓝光原盘，请检查整理记录和本地媒体库挂载"
+    case .scope: "蓝光播放授权已失效，请重新进入电影详情"
+    case .mapping: "蓝光目录或路径映射无效"
+    case .memory: "无法记住原盘，请重新选择仅本次播放"
+    case .changed: "原盘文件已变化，请重新查找"
+    case .malformed: "蓝光目录不完整或元数据无效"
+    case .budget: "蓝光播放列表或元数据超出读取上限"
+    case .invalidTitle: "所选蓝光标题缺少视频片段或无法读取"
+    case .cuts: "无法确认这个蓝光标题的片段裁剪和定位信息"
+    case .range: "MoviePilot 未正确返回视频分段，请检查反向代理的 Range 支持"
+    case .interrupted: "蓝光读取中断，请重试"
+    case .http(403): "无法核实蓝光目录或没有读取权限（403）"
+    case .http(let code): "MoviePilot 读盘失败（HTTP \(code)）"
+    }
+  }
+}

@@ -10,6 +10,7 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
   let season_number, episode_number, part_count, child_count: Int?
   let rating, duration_ms, resume_position_ms: Double?
   let played, can_play: Bool?
+  let discMetadata: BluRayMetadata
   let tmdb_id, tvdb_id, imdb_id, douban_id: String?
   let media_sources: [Source]?
   let chapters: [Chapter]?
@@ -17,6 +18,7 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
 
   private enum CodingKeys: String, CodingKey {
     case item_id, series_id, season_id, server, server_type, item_type, title, series_name, overview
+    case original_title, year, media_source, media_id
     case premiere_date, official_rating, season_number, episode_number, part_count, child_count, rating
     case duration_ms, resume_position_ms, played, can_play, tmdb_id, tvdb_id, imdb_id, douban_id
     case media_sources, chapters, parts
@@ -44,6 +46,11 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
     resume_position_ms = try fields.decodeIfPresent(Double.self, forKey: .resume_position_ms)
     played = try fields.decodeIfPresent(Bool.self, forKey: .played)
     can_play = try fields.decodeIfPresent(Bool.self, forKey: .can_play)
+    discMetadata = BluRayMetadata(
+      originalTitle: try? fields.decode(String.self, forKey: .original_title),
+      year: (try? fields.decode(FlexibleString.self, forKey: .year))?.value,
+      source: try? fields.decode(String.self, forKey: .media_source),
+      mediaID: (try? fields.decode(FlexibleString.self, forKey: .media_id))?.value)
     tmdb_id = try fields.decodeIfPresent(String.self, forKey: .tmdb_id)
     tvdb_id = try fields.decodeIfPresent(String.self, forKey: .tvdb_id)
     imdb_id = try fields.decodeIfPresent(String.self, forKey: .imdb_id)
@@ -200,6 +207,7 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
       item.partCount = part_count
     }
     item.partMediaSourceID = partSourceID
+    if kind == .movie { item.discMetadata = discMetadata }
     item.isEpisodeSummary = seriesID != nil
     item.episodeSeasonID = season_id
     return item

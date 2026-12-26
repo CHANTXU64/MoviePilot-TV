@@ -398,6 +398,7 @@ nonisolated enum ExternalMediaID {
 
 /// 媒体服务器上的一个条目。各类服务器的接口数据都转换成它，协调器和播放界面只认这个类型。
 nonisolated struct ServerMediaItem: Equatable, Sendable {
+  var discMetadata = BluRayMetadata()
   enum Kind: Equatable, Sendable {
     case movie, series, episode, other
   }
@@ -851,6 +852,7 @@ nonisolated struct ServerStream: Equatable, Sendable {
 
 /// 条目的一个版本（片源）。
 nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
+  var discHint = BluRayHint()
   /// 主视频流的参数，只供起播前显示。服务器没给的项为 nil。
   struct Video: Equatable, Sendable {
     var codec: String?
@@ -883,7 +885,7 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   let runtimeSeconds: Double?
   /// 文件大小（字节）；服务器没给时为 nil。只供播放界面的「媒体信息」显示。
   let fileSize: Int64?
-  /// 用版本名和文件名识别明确标注的附加内容。路径本身不进入播放模型。
+  /// 用版本名和文件名识别明确标注的附加内容。菜单只展示版本标签。
   let versionHint: PlaybackVersionPolicy.Hint
   /// 这个版本的章节，服务器没有时为空。播放界面怎么用见 `PlaybackChapters`。
   var chapters: [ServerChapter]

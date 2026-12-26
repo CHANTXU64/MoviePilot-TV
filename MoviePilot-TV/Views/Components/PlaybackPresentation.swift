@@ -48,6 +48,8 @@ struct PlaybackPresentationModifier: ViewModifier {
         }
       ) { request in
         InAppPlaybackScreen(coordinator: coordinator, request: request)
+          .modifier(DiscPickerHost(picker: coordinator.discPicker, duringPlayback: false))
+          .modifier(DiscPickerHost(picker: coordinator.discPicker, duringPlayback: true))
           .presentationBackground(.clear)
       }
       .transaction(value: presented?.id) { $0.disablesAnimations = true }
@@ -233,6 +235,7 @@ extension EnvironmentValues {
 enum PlaybackFocusTarget: Hashable {
   /// 详情页头部的「播放」。
   case detailHeader(routeID: UUID)
+  case discSearch(routeID: UUID)
   /// 详情页的某一集。集 ID 只是本季列表里的位置，别的剧、同一部剧的另一行都会重复，所以带上行实例和剧。
   case episode(ownerID: UUID, seriesID: Int, id: MoviePilotEpisode.ID)
   /// 首页「最近添加」「继续观看」里直接起播的媒体卡（不经过详情页）。带上行实例身份，焦点只交回起播的那一个。
