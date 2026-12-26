@@ -6,8 +6,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/superuser404notfound/AetherEngine",
       "state" : {
-        "revision" : "422784f7f1309129537f307decddb29acb093062",
-        "version" : "7.82.0"
+        "revision" : "f32055fa42e52ef42a200e04e7e0351bac3c1141",
+        "version" : "7.86.0"
       }
     },
     {
@@ -15,8 +15,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/superuser404notfound/FFmpegBuild",
       "state" : {
-        "revision" : "fa2e1f0a0eacce8aec2cfcf10d3977e83a72e338",
-        "version" : "4.1.1"
+        "revision" : "d893893cbb4959c7478f143337d7682cb679fe08",
+        "version" : "4.2.3"
       }
     },
     {
@@ -24,8 +24,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/onevcat/Kingfisher.git",
       "state" : {
-        "revision" : "46e639b1ad2e1ae04ed546aded9193994bc33eae",
-        "version" : "8.17.1"
+        "revision" : "a1be68c1aea946fb6f95f12f6726fadc45a26c50",
+        "version" : "8.17.2"
       }
     },
     {
@@ -42,8 +42,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/LePips/MediaAccessibilityKit",
       "state" : {
-        "revision" : "6c2b50d3f2b6ccfa0105cf5fc6315f1d431ca92a",
-        "version" : "0.3.0"
+        "revision" : "afb0f472fa98b5abf5861bed243c5cda7909b927",
+        "version" : "0.4.0"
       }
     },
     {
@@ -60,8 +60,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/CHANTXU64/swift-libass",
       "state" : {
-        "revision" : "ffba4177c09f0c3e496db6a147e3abc780761b1d",
-        "version" : "1.5.3"
+        "revision" : "f27f5d2aa2acaaac0531ac0592d29e45d69cc7d1",
+        "version" : "1.5.4"
       }
     },
     {
@@ -78,8 +78,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/tevelee/SwiftUI-Flow",
       "state" : {
-        "revision" : "9f6f66d1c93ed8292318dd9d50d1b5e1e77dc3bc",
-        "version" : "3.5.3"
+        "revision" : "196e7256758333914eb2313e349032fcd057ba6e",
+        "version" : "3.5.5"
       }
     }
   ],

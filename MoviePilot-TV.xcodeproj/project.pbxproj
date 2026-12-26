@@ -159,6 +159,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = 7EEC86242F23C6C5001AD31C /* Build configuration list for PBXNativeTarget "MoviePilot-TV" */;
 			buildPhases = (
+				60CA1D9176264565A9D4D380 /* Check Apple distribution */,
 				7EEC86152F23C6C4001AD31C /* Sources */,
 				7EEC86162F23C6C4001AD31C /* Frameworks */,
 				7EEC86172F23C6C4001AD31C /* Resources */,
@@ -309,6 +310,26 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		60CA1D9176264565A9D4D380 /* Check Apple distribution */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/scripts/check-apple-distribution.py",
+				"$(PROJECT_FILE_PATH)/project.pbxproj",
+			);
+			name = "Check Apple distribution";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 1;
+			shellPath = /bin/sh;
+			shellScript = "/usr/bin/python3 -I -B \"$SCRIPT_INPUT_FILE_0\" --project-file \"$SCRIPT_INPUT_FILE_1\" --archive-warning\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		7EEC86152F23C6C4001AD31C /* Sources */ = {
@@ -484,7 +505,7 @@
 			repositoryURL = "https://github.com/onevcat/Kingfisher.git";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 8.17.1;
+				minimumVersion = 8.17.2;
 			};
 		};
 		7EEC865C2F27CB99001AD31C /* XCRemoteSwiftPackageReference "SwiftDate" */ = {
@@ -500,15 +521,18 @@
 			repositoryURL = "https://github.com/tevelee/SwiftUI-Flow";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 3.1.1;
+				minimumVersion = 3.5.5;
 			};
 		};
 		D1A0B0C02FB0000100000001 /* XCRemoteSwiftPackageReference "AetherEngine" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/superuser404notfound/AetherEngine";
+			traits = (
+				BitstreamMediaClock,
+			);
 			requirement = {
 				kind = exactVersion;
-				version = 7.82.0;
+				version = 7.86.0;
 			};
 		};
 		D1A0B0C02FB0000100000004 /* XCRemoteSwiftPackageReference "MediaAccessibilityKit" */ = {
@@ -516,7 +540,7 @@
 			repositoryURL = "https://github.com/LePips/MediaAccessibilityKit";
 			requirement = {
 				kind = exactVersion;
-				version = 0.3.0;
+				version = 0.4.0;
 			};
 		};
 		D1A0B0C02FB0000100000007 /* XCRemoteSwiftPackageReference "swift-libass" */ = {
@@ -524,7 +548,7 @@
 			repositoryURL = "https://github.com/CHANTXU64/swift-libass";
 			requirement = {
 				kind = exactVersion;
-				version = 1.5.3;
+				version = 1.5.4;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */

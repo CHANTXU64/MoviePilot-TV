@@ -21,7 +21,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Show Xcode version
         run: |
@@ -92,14 +92,14 @@ jobs:
           cp -R "$products"/*.dSYM "$out/"
 
       - name: Upload IPA artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: MoviePilot-TV-unsigned-ipa
           path: build/MoviePilot-TV-unsigned.ipa
           if-no-files-found: error
 
       - name: Upload dSYM artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: MoviePilot-TV-dSYMs
           path: build/dSYMs

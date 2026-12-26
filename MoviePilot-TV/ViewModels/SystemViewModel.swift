@@ -203,6 +203,10 @@ class SystemViewModel: ObservableObject {
     }
   }
 
+  @Published var playbackTuning = PlaybackTuning.read() {
+    didSet { if playbackTuning != oldValue { playbackTuning.save() } }
+  }
+
   @Published private(set) var trackSettings = TrackSettings()
   private var trackPartitionID: String?
 
@@ -276,6 +280,7 @@ class SystemViewModel: ObservableObject {
     case inAppPlayback
     /// 1080p 上采样到显示尺寸。只在应用内播放可用时才列出：它只作用于应用内播放器。
     case upscalesFullHDVideo
+    case anime4K, preferAtmos, fastStart, trueHD
     /// 无损环绕声。同样只作用于应用内播放器。
     case losslessSurroundAudio
     case audioLanguage, subtitleLanguage, subtitleMode, defaultTextStyle, clearTrackMemory,
@@ -292,13 +297,17 @@ class SystemViewModel: ObservableObject {
   /// 当前账号的后端版本不满足要求时只有版本说明，开关打不开；开关关着时，「1080p 上采样」「无损环绕声」都不显示
   /// ——它们都只作用于应用内播放器，功能没启用时摆出来没有意义。
   static func playbackSettingRows(
-    availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool
+    availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool,
+    supportsTrueHD: Bool = AetherPlayer.supportsTrueHD
   ) -> [PlaybackSettingRow] {
     guard availability.isSupported else { return [.versionRequirement] }
     guard inAppPlaybackEnabled else { return [.inAppPlayback] }
     var rows: [PlaybackSettingRow] = [
-      .inAppPlayback, .upscalesFullHDVideo, .losslessSurroundAudio,
-      .audioLanguage, .subtitleLanguage, .subtitleMode, .defaultTextStyle, .clearTrackMemory,
+      .inAppPlayback, .upscalesFullHDVideo, .anime4K, .preferAtmos, .losslessSurroundAudio,
+    ]
+    if supportsTrueHD { rows.append(.trueHD) }
+    rows += [
+      .fastStart, .audioLanguage, .subtitleLanguage, .subtitleMode, .defaultTextStyle, .clearTrackMemory,
       .clearVersionMemory,
     ]
     if availability.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
@@ -332,6 +341,8 @@ class SystemViewModel: ObservableObject {
 
   /// 进入「播放」设置页时重读。
   func reloadPlaybackSettings() {
+    let tuning = PlaybackTuning.read()
+    if playbackTuning != tuning { playbackTuning = tuning }
     reloadTrackSettings()
     reloadPlaybackMemoryStatus()
     let enabled = PlaybackPreferences.isInAppPlaybackEnabled

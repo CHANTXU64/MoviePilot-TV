@@ -6,6 +6,56 @@ import Foundation
 nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionDataDelegate, @unchecked Sendable {
   typealias Renewal = @Sendable ([String: String]) -> Void
 
+  /// 自定义 IOReader 不走引擎的 HTTP 缓存。只保存本次载入最近一段连续字节，
+  /// 所有访问都在 Source.condition 下进行。读指针未命中时照常请求，不相互等待。
+  private final class ByteWindow {
+    private struct Representation: Equatable {
+      let length: Int64
+      let etag: String?
+      let modified: String?
+    }
+
+    private var representation: Representation?
+    var length: Int64? { representation?.length }
+    private var bytes: Data
+    private var range: Range<Int64> = 0..<0
+    let cookie: String?
+
+    init(limit: Int, cookie: String?) {
+      bytes = Data(count: limit)
+      self.cookie = cookie
+    }
+
+    func accepts(_ response: HTTPURLResponse, length: Int64) -> Bool {
+      let tag = response.value(forHTTPHeaderField: "ETag")
+      let current = Representation(length: length, etag: tag?.hasPrefix("W/") == true ? nil : tag,
+        modified: response.value(forHTTPHeaderField: "Last-Modified"))
+      if let representation { return representation == current }
+      representation = current
+      return true
+    }
+
+    func append(_ data: Data, at offset: Int64) {
+      let end = offset + Int64(data.count)
+      let start = max(offset, end - Int64(bytes.count))
+      let index = Int(start % Int64(bytes.count))
+      let count = min(data.count, bytes.count)
+      let first = min(count, bytes.count - index)
+      bytes.replaceSubrange(index..<(index + first), with: data.suffix(count).prefix(first))
+      if first < count { bytes.replaceSubrange(0..<(count - first), with: data.suffix(count - first)) }
+      let previous = range.upperBound == offset ? range.lowerBound : offset
+      range = max(previous, end - Int64(bytes.count))..<end
+    }
+
+    func read(at offset: Int64, into pointer: UnsafeMutablePointer<UInt8>, size: Int) -> Int? {
+      guard range.contains(offset) else { return nil }
+      let index = Int(offset % Int64(bytes.count))
+      let count = min(size, bytes.count - index, Int(range.upperBound - offset))
+      bytes.copyBytes(to: pointer, from: index..<(index + count))
+      return count
+    }
+  }
+
   private final class Source {
     let url: URL
     let condition = NSCondition()
@@ -14,6 +64,17 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     var headers: [String: String]?
     var cookieVault: ResourceCookieVault?
     var isReady = true
+    var window: ByteWindow?
+
+    // 代理 Cookie 可以独立更新，不一定经过 update(headers:)。
+    var readableWindow: ByteWindow? {
+      guard let window else { return nil }
+      if let cookieVault, cookieVault.isRevoked || cookieVault.cookieHeader(for: url) != window.cookie {
+        self.window = nil
+        return nil
+      }
+      return window
+    }
     // 同一份凭据只发起一次续期。主播放和辅助读指针等同一轮结果，各自处理失败。
     var renewalDeadline: Date?
 
@@ -75,8 +136,14 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   private var error: PlaybackFailure?
   var failure: PlaybackFailure? { condition.withLock { error } }
 
-  init(url: URL, headers: [String: String], cookieVault: ResourceCookieVault? = nil, probeDisc: Bool, refused: Renewal? = nil) {
+  init(
+    url: URL, headers: [String: String], cookieVault: ResourceCookieVault? = nil,
+    probeDisc: Bool, sharedByteLimit: Int = 0, refused: Renewal? = nil
+  ) {
     source = Source(url: url, headers: headers, cookieVault: cookieVault, refused: refused)
+    if sharedByteLimit > 0, !headers.isEmpty {
+      source.window = ByteWindow(limit: sharedByteLimit, cookie: cookieVault?.cookieHeader(for: url))
+    }
     discImageProbeEnabled = probeDisc
     super.init()
     source.readers.add(self)
@@ -101,6 +168,9 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     condition.withLock {
       guard source.headers != nil else { return }
       if source.headers != headers { source.renewalDeadline = nil }
+      if !isReady || source.headers != headers || source.cookieVault !== cookieVault {
+        source.window = nil
+      }
       source.headers = headers
       source.cookieVault = cookieVault
       source.isReady = isReady && !headers.isEmpty
@@ -110,6 +180,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
 
   func retire() {
     condition.withLock {
+      source.window = nil
       source.headers = nil
       source.cookieVault = nil
       for reader in source.readers.allObjects { reader.stop() }
@@ -206,6 +277,13 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     guard let pointer, size > 0 else { return -1 }
     condition.lock()
     defer { condition.unlock() }
+    if case .cancelled = state { state = .idle }
+    if case .idle = state, !closed, error == nil, buffer.isEmpty, let window = source.readableWindow,
+      let count = window.read(at: position, into: pointer, size: Int(size)) {
+      length = window.length
+      position += Int64(count)
+      return Int32(count)
+    }
     guard waitForInput(probing: false) else { return -1 }
     if buffer.isEmpty { return 0 }
     let count = min(Int(size), buffer.count)
@@ -229,6 +307,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     condition.lock()
     defer { condition.unlock() }
     guard !closed, source.headers != nil, error == nil else { return -1 }
+    if length == nil { length = source.readableWindow?.length }
     let mode = whence & ~0x20000 // AVSEEK_FORCE
     // 引擎在第一次读之前用 SEEK_SET(0) 探测能否拖动。服务端忽略 Range 时只能顺序读取。
     if length == nil, seekable, mode == 0x10000 || mode == SEEK_END || (mode == SEEK_SET && offset == 0) {
@@ -263,6 +342,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
         let url = proposed.url, MediaServerBaseURL.httpURL(url.absoluteString) != nil,
         url.user == nil, url.password == nil,
         response.url?.scheme?.lowercased() != "https" || url.scheme?.lowercased() == "https" else { return nil }
+      source.window = nil
       redirects += 1
       return request(to: url)
     }
@@ -278,6 +358,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
       guard dataTask === task else { return false }
       defer { condition.broadcast() }
       guard let http = response as? HTTPURLResponse else { fail(.sourceOpenFailed); return false }
+      if http.statusCode != 206 { source.window = nil }
       switch http.statusCode {
       case 206:
         guard let range = http.value(forHTTPHeaderField: "Content-Range"),
@@ -286,6 +367,13 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
           last >= position, last < total, length == nil || length == total,
           http.expectedContentLength < 0 || http.expectedContentLength == last - position + 1
         else { fail(.sourceFabricatesRanges); return false }
+        // 响应表示或授权发生变化后，本次载入不再填充，避免迟到的旧请求重新写入。
+        let encoding = http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "identity"
+        if let window = source.window,
+          encoding != "identity" || !window.accepts(http, length: total)
+            || (source.cookieVault != nil && dataTask.originalRequest?.value(forHTTPHeaderField: "Cookie") != window.cookie) {
+          source.window = nil
+        }
         length = total
         responseEnd = last + 1
       case 200 where position == 0:
@@ -328,6 +416,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
         return
       }
       if !data.isEmpty {
+        source.window?.append(data, at: position + Int64(buffer.count))
         receivedData = true
         retriedAuthorization = false
       }
@@ -367,6 +456,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   }
 
   private func fail(_ kind: PlaybackErrorKind, domain: String? = nil, code: Int? = nil) {
+    source.window = nil
     error = PlaybackFailure(kind: kind.rawValue, underlyingDomain: domain, underlyingCode: code, message: kind.rawValue)
     stop()
   }

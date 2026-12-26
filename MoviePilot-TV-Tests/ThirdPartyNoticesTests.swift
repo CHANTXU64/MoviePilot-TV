@@ -16,7 +16,7 @@ final class ThirdPartyNoticesTests: XCTestCase {
       "Niklas Haas", "VideoLAN and dav1d authors", "Two Orioles, LLC",
     ],
     "zimg-WTFPL": ["DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE"],
-    "libzvbi-ure-MIT": ["Computing Research Labs", "v0.2.46"],
+    "libzvbi-ure-MIT": ["Computing Research Labs", "v0.2.47"],
     "LibDovi-LICENSE": ["Copyright (c) quietvoid and contributors"],
     "Anime4K-MIT": ["Copyright (c) 2019-2021 bloc97"],
     "Kingfisher-LICENSE": ["Copyright (c) 2019 Wei Wang"],
@@ -60,6 +60,8 @@ final class ThirdPartyNoticesTests: XCTestCase {
     let pins = try Self.resolvedPins()
     XCTAssertEqual(pins["aetherengine"], ThirdPartyNotices.aetherEngineVersion)
     XCTAssertEqual(pins["ffmpegbuild"], ThirdPartyNotices.ffmpegBuildVersion)
+    let zvbi = try XCTUnwrap(ThirdPartyNotices.all.first { $0.name == "libzvbi" })
+    XCTAssertTrue(zvbi.details.contains { $0.contains("CHANTXU64/FFmpegBuild/tree/\(ThirdPartyNotices.ffmpegBuildVersion)") })
     XCTAssertEqual(pins["swift-libass"], ThirdPartyNotices.swiftLibassVersion)
     let locations = try Self.resolvedLocations()
     let swiftLibassLocation = try XCTUnwrap(locations["swift-libass"])

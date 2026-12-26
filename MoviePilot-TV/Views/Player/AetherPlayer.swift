@@ -12,6 +12,33 @@ import UIKit
 
 // MARK: - 与引擎无关的值
 
+extension DiscScanReport {
+  nonisolated init(_ inventory: DiscPlaylistInventory) {
+    stopReason = switch inventory.scanStop {
+    case .fileLimit: "播放列表数量超限"
+    case .byteLimit: "播放列表总大小超限"
+    case .playItemLimit: "片段数量超限"
+    case .unreadableRun: "连续读取失败"
+    case .directoryIncomplete: "目录未读完"
+    case .preferredPlaylistOnly: "只扫描了指定列表"
+    case nil: nil
+    }
+    excluded = inventory.excluded.map { entry in
+      let reason = switch entry.reason {
+      case .tooShort: "时长不足 10 秒"
+      case .repeatedClipDecoy: "大量重复片段"
+      case .unreadable: "无法读取"
+      case .unparsable: "格式无效"
+      case .tooLarge: "列表文件过大"
+      case .notScanned: "未完成扫描"
+      }
+      // 光盘清单来自片源，只展示标准的蓝光文件名。
+      let name = entry.playlist.wholeMatch(of: /[0-9]{5}\.(?i:mpls)/) == nil ? "非标准列表名" : entry.playlist
+      return Entry(name: name, reason: reason)
+    }
+  }
+}
+
 /// 标题编号由引擎提供，和服务器的片源编号、章节编号各自独立。
 nonisolated struct PlayerDiscTitle: Identifiable, Hashable, Sendable {
   let id: Int
@@ -231,6 +258,7 @@ final class AetherPlayer {
     /// 引擎的 `mediaChapters`，逐条经 `AetherPlayer.fileChapter` 换好。
     var mediaChapters: AnyPublisher<[ServerChapter], Never>
     var discChapters: AnyPublisher<[ServerChapter], Never>
+    var discScan: AnyPublisher<DiscScanReport?, Never>
     var discTitles: AnyPublisher<[PlayerDiscTitle], Never>
     var selectedDiscTitleID: AnyPublisher<Int?, Never>
     /// 缓冲百分比。缓冲中 `isBuffering` 和时钟都不变，控制条的圆环只靠这个发布值刷新。
@@ -249,6 +277,7 @@ final class AetherPlayer {
       activeAudioTrackIndex: AnyPublisher<Int?, Never>,
       mediaChapters: AnyPublisher<[ServerChapter], Never>,
       discChapters: AnyPublisher<[ServerChapter], Never>, discTitles: AnyPublisher<[PlayerDiscTitle], Never>,
+      discScan: AnyPublisher<DiscScanReport?, Never>,
       selectedDiscTitleID: AnyPublisher<Int?, Never>, rebufferProgress: AnyPublisher<RebufferProgress?, Never>,
       subtitleTracks: AnyPublisher<[TrackInfo], Never>, subtitleCues: AnyPublisher<[SubtitleCue], Never>,
       sidecarASSHeader: AnyPublisher<String?, Never>, fontAttachments: AnyPublisher<[FontAttachment], Never>,
@@ -264,6 +293,7 @@ final class AetherPlayer {
       self.mediaChapters = mediaChapters
       self.discChapters = discChapters
       self.discTitles = discTitles
+      self.discScan = discScan
       self.selectedDiscTitleID = selectedDiscTitleID
       self.rebufferProgress = rebufferProgress
       self.subtitleTracks = subtitleTracks
@@ -290,6 +320,7 @@ final class AetherPlayer {
         discTitles: engine.$discTitles
           .map { $0.map { PlayerDiscTitle(id: $0.id, durationSeconds: $0.durationSeconds) } }
           .eraseToAnyPublisher(),
+        discScan: engine.$discPlaylistInventory.map { $0.map(DiscScanReport.init) }.eraseToAnyPublisher(),
         selectedDiscTitleID: engine.$selectedDiscTitle.map { $0?.id }.eraseToAnyPublisher(),
         rebufferProgress: engine.$rebufferProgress.eraseToAnyPublisher(),
         subtitleTracks: engine.$subtitleTracks.eraseToAnyPublisher(),
@@ -310,6 +341,14 @@ final class AetherPlayer {
   /// 音频偏移能调到的最大幅度（秒）：引擎把音频延迟限制在 ±2 秒。
   static let audioOffsetLimit: Double = 2
 
+  static var supportsTrueHD: Bool {
+    #if targetEnvironment(simulator)
+    false
+    #else
+    AetherEngine.OptionalComponent.bitstreamMediaClock.isBuiltIn
+    #endif
+  }
+
   /// 一次载入的选项。抽成生产方法，测试直接断言最终传给引擎的值，而不是只测一句布尔判断。
   /// `recognizesBitmapSubtitleText`：让引擎把 PGS 等图片字幕识别成文字，供读屏和系统字幕上报使用；
   /// 由调用方按读屏状态决定，识别在本机跑，不开读屏时不付这份开销。
@@ -321,7 +360,9 @@ final class AetherPlayer {
     recognizesBitmapSubtitleText: Bool = false,
     upscalePreference: Bool = PlaybackPreferences.upscalesFullHDVideo,
     upscaleSupported: Bool = UpscaleAvailability.isSupported,
-    losslessAudioPreference: Bool = PlaybackPreferences.losslessSurroundAudio
+    losslessAudioPreference: Bool = PlaybackPreferences.losslessSurroundAudio,
+    tuning: PlaybackTuning = .read(),
+    trueHDSupported: Bool = AetherPlayer.supportsTrueHD
   ) -> LoadOptions {
     var options = LoadOptions()
     options.httpHeaders = payload.headers
@@ -344,10 +385,39 @@ final class AetherPlayer {
     // 当前设备用不了时不传：存量偏好可能是 true，而引擎在这样的平台上仍会把它算成「要放大」并切到软件解码。
     options.upscalesFullHDVideo = UpscaleAvailability.resolved(
       preference: upscalePreference, isSupported: upscaleSupported)
-    // 放大时换成 libplacebo 的 EWA Lanczos：缩放比能重复时（1080p 到 4K 的 2x）替掉可分离 Lanczos-3，
-    // 其他比例照旧，持续超帧预算时引擎自己回落。只在放大真的传下去时设，让载入选项只带生效的意图
-    // （没走放大时引擎并不看这个字段）。
-    if options.upscalesFullHDVideo { options.ewaLanczos = EWALanczosSettings() }
+    // Anime4K 覆盖普通的 1080P 放大。只有普通模式使用 EWA Lanczos。
+    if upscaleSupported, tuning.animeMode != .off {
+      options.upscalesLowResolutionVideo = true
+      options.upscaleScaler = .lineArt
+      options.lineArt.mode = switch tuning.animeMode {
+      case .restore: .restore
+      case .soft: .restoreSoft
+      case .denoise: .denoise
+      case .upscaleOnly: .upscaleOnly
+      case .off: .restore
+      }
+      options.lineArt.size = switch tuning.modelSize {
+      case .small: .small
+      case .medium: .medium
+      case .large: .large
+      }
+    } else if options.upscalesFullHDVideo {
+      options.ewaLanczos = EWALanczosSettings()
+    }
+    options.upscaleYieldsToAtmos = tuning.preferAtmos
+      && (options.upscalesFullHDVideo || options.upscalesLowResolutionVideo)
+    if let url = payload.url, let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme) {
+      options.boundsResumedHeadFetch = tuning.fastStart
+      options.vodStartsPromptly = tuning.fastStart
+      options.sharesSourceBytes = true
+      options.sourceByteStoreMemoryBytes = 32 << 20
+    }
+    if trueHDSupported, tuning.trueHD {
+      options.audioBitstreamPassthroughCodecs = [.trueHD]
+      options.audioBitstreamMediaClock = true
+      // 直通会让画面走软件播放路径。H.264 和 HEVC 优先交给 VideoToolbox，不支持时由引擎回退。
+      options.softwarePathHardwareDecode = true
+    }
     options.audioBridgeMode = losslessAudioPreference ? .lossless : .surroundCompat
     return options
   }
@@ -500,6 +570,10 @@ final class AetherPlayer {
     var isUpscaleDisabled = false
     var fileChapters: [ServerChapter] = []
     var discChapters: [ServerChapter] = []
+    #if DEBUG || TESTING
+    /// 引擎当前读数。展示中的清单可在同盘重建时暂时沿用，直到这次探测完成。
+    var discScan: DiscScanReport?
+    #endif
     /// 最近一次发布的缓冲读数。百分比从这里算，界面和测试走同一个来源，不再另读引擎。
     var rebufferProgress: RebufferProgress?
 
@@ -517,6 +591,9 @@ final class AetherPlayer {
     var subtitleSelectionFailure: UUID?
     var hasDroppedAudio = false
     var discTitles: [PlayerDiscTitle] = []
+    #if DEBUG || TESTING
+    var discScan: DiscScanReport?
+    #endif
     var selectedDiscTitleID: Int?
     var displayedDiscTitleID: Int?
   }
@@ -547,6 +624,9 @@ final class AetherPlayer {
     return active.discChapters.isEmpty ? active.fileChapters : active.discChapters
   }
   var discTitles: [PlayerDiscTitle] { presentation.discTitles }
+  #if DEBUG || TESTING
+  var discScan: DiscScanReport? { presentation.discScan }
+  #endif
   /// 引擎已确认的当前光盘标题编号；同盘重载期间会先变 nil 再由探测回填。
   var selectedDiscTitleID: Int? { presentation.selectedDiscTitleID }
   /// 界面菜单展示用的标题编号：同盘重载（切标题、换音轨、回前台）期间保留目标或当前标题，避免菜单闪烁或变空。
@@ -760,6 +840,9 @@ final class AetherPlayer {
     }
     // 同盘换标题与同片重载都延续本次起播。换条目才清除首帧记录和音频偏移。
     if payload.discTitle != nil || reload != nil {
+      #if DEBUG || TESTING
+      if payload.media == active.payload?.media { nextPresentation.discScan = presentation.discScan }
+      #endif
       next.returnedAt = active.returnedAt
       next.firstFrameAt = active.firstFrameAt
       next.audioDelay = audioDelay ?? active.audioDelay
@@ -816,7 +899,8 @@ final class AetherPlayer {
                 || ServerMediaSource.discImageFormat(url.pathExtension) != nil
               self?.active.videoReader = ProtectedVideoReader(
                 url: url, headers: options.httpHeaders, cookieVault: self?.routeCredentials?.requestCookieVault,
-                probeDisc: probeDisc, refused: self?.videoRenewal(for: loadGeneration))
+                probeDisc: probeDisc, sharedByteLimit: options.sharesSourceBytes ? (options.sourceByteStoreMemoryBytes ?? 0) : 0,
+                refused: self?.videoRenewal(for: loadGeneration))
               options.httpHeaders = [:]
             }
             try await engine.load(
@@ -1670,6 +1754,17 @@ final class AetherPlayer {
         player.presentation.discTitles = []
       }
     }
+    #if DEBUG || TESTING
+    if UserDefaults.standard.bool(forKey: PlaybackPreferences.discScanDiagnosticsKey) {
+      receive(signals.discScan) { player, report in
+        player.active.discScan = report
+        // stopInternal 先撤销就绪再发布 nil。播放中单独撤回的报告则立即移除。
+        if report != nil || player.isPlaybackReady {
+          player.presentation.discScan = report
+        }
+      }
+    }
+    #endif
     receive(signals.selectedDiscTitleID) { player, id in
       player.presentation.selectedDiscTitleID = id
       if let id { player.presentation.displayedDiscTitleID = id }
@@ -1843,6 +1938,13 @@ final class AetherPlayer {
       active.needsHeaderReload = false
     }
     setStatus(next)
+    #if DEBUG || TESTING
+    if next == .failed || next == .idle {
+      presentation.discScan = nil
+    } else if presentation.discScan != nil {
+      scheduleUpdate()
+    }
+    #endif
     if active.pendingAudio != nil || !active.didConfirmInitialTracks || active.downloadedSubtitle != nil { scheduleUpdate() }
   }
 
@@ -1865,6 +1967,9 @@ final class AetherPlayer {
       presentation.discTitles = []
       presentation.displayedDiscTitleID = nil
     }
+    #if DEBUG || TESTING
+    presentation.discScan = active.discScan
+    #endif
     if rate != 1 { engine.setRate(Float(rate)) }
     if !active.deferredSubtitles.isEmpty { installSubtitleMenu(engine.subtitleTracks) }
     if let source = active.selection.source {
@@ -1917,6 +2022,13 @@ final class AetherPlayer {
       MainActor.assumeIsolated {
         guard let self else { return }
         self.isUpdateScheduled = false
+        #if DEBUG || TESTING
+        // 引擎内部换轨或回前台不走 loadDidReturn。合并同一轮的回填后再确认清单是否已撤回。
+        if self.presentation.discScan != nil, self.active.discScan == nil,
+          self.isPlaybackReady, self.active.hasVideoRoute {
+          self.presentation.discScan = nil
+        }
+        #endif
         self.refreshVideoSize()
         self.confirmAudioIfReady()
         self.resumeIfNeeded()

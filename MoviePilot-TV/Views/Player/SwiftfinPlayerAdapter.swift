@@ -1124,6 +1124,9 @@ final class MediaPlayerItem {
   }
 
   var discTitles: [PlayerDiscTitle] { player.discTitles }
+  #if DEBUG || TESTING
+  var discScan: DiscScanReport? { player.discScan }
+  #endif
   var selectedDiscTitleID: Int? { player.displayedDiscTitleID ?? player.selectedDiscTitleID }
   /// 有不止一个标题、且知道正在播哪个时，播放界面才给「标题」页签。
   var showsDiscTitles: Bool { discTitles.count > 1 && selectedDiscTitleID != nil }

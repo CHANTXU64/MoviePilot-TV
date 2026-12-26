@@ -41,6 +41,15 @@
 - **兼容原则**: TV 端以 MoviePilot Web 前端和 MoviePilot 后端当前行为为准，通常不会额外兜底修复。
 - **账号登录**: **不支持**已开启双因素认证 (MFA/2FA) 的账号，请在关闭双因素认证后再登录。
 
+### 应用内播放选项
+
+在「设置 → 播放设置」中调整，下一次载入影片时生效。
+
+- **快速起播和续播**默认开启。播放器会尝试提前结束缓冲，并缩小续播时的首次视频请求。部分服务器会因此多一次请求，感觉变慢或容易卡顿时可以关掉。
+- **Anime4K 动画超分**默认关闭。支持超分的设备可选修复线条、柔和修复、降噪或仅放大，再选小、中、大模型。开启后会优先用于符合条件的 1080P 及以下 SDR 视频，真人影片也会受影响。
+- **超分时优先保留全景声**默认关闭。开启后，若超分会损失起播音轨中的杜比数字增强版全景声，播放器会为这次播放跳过超分。中途换轨不会重新判断。
+- **TrueHD 直通（实验）**默认关闭，仅供 Apple TV 通过 HDMI 直连支持 TrueHD 的功放试用。请先调低音量，关闭 Apple TV 的连续音频连接和导航音效。不兼容的设备可能产生强烈噪声或无声，切换音响前请关闭直通。直通时画面也会切换播放路径，换集可能短暂黑屏。该路径的杜比视界画面尚未在杜比视界电视上实测。
+
 ## 安装指南
 
 ### 方式一：下载 IPA 并自签侧载
@@ -75,9 +84,11 @@ https://testflight.apple.com/join/UK3qEnVU
 
 ### 方式三：通过 Xcode 源码构建
 
+> 默认配置供侧载使用。准备 TestFlight 或 App Store 版本时，请按[苹果渠道构建检查](docs/signing-and-packaging.md#苹果渠道构建检查)移除 TrueHD 直通所需的非公开系统属性并重新归档。仅关闭应用内开关仍会编入该代码。
+
 #### 准备工作
-- macOS 26.0+
-- Xcode 26.0+
+
+推荐使用 Xcode 27 系列（Swift 6.4）和 macOS Tahoe 26.6 或更高版本。其他组合请查看 [Apple 的 Xcode 系统要求](https://developer.apple.com/xcode/system-requirements)和 [AetherEngine 支持的工具链](https://github.com/superuser404notfound/AetherEngine/blob/7.86.0/docs/installation.md#requirements)。
 
 #### 构建步骤
 1. 克隆项目代码：
