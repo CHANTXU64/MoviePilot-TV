@@ -240,10 +240,7 @@ final class DelegatedPlaybackAuthorization {
 
   func duringDiscPreparation<T>(_ operation: @MainActor () async throws -> T) async throws -> T {
     discPreparations += 1
-    defer {
-      discPreparations -= 1
-      if !preparingDisc { pool?.finishDiscPreparation(self) }
-    }
+    defer { discPreparations -= 1 }
     return try await operation()
   }
 
@@ -527,8 +524,20 @@ final class PlaybackServerPool {
     if adminProxyChanges == nil {
       adminProxyChanges = proxy.changes.sink { [weak self, weak proxy] status in
         guard let self else { return }
-        if status == .ready { resetDelegatedConnectionChecks() }
-        else { withdrawConnections(renewing: status == .unavailable && proxy?.isRenewingAdminCredential == true) }
+        if status == .ready {
+          resetDelegatedConnectionChecks()
+        } else if status == .unavailable, let proxy, proxy.isRenewingAdminCredential,
+          targets.values.contains(where: { $0.delegatedConnection?.delegatedAuthorization?.preparingDisc == true }) {
+          // 准备操作按整个目录核对结果。此时撤下其他服务器也会丢掉已经选好的盘。
+          cancelConnectionChecks()
+          Task { [weak self, weak proxy] in
+            guard let proxy else { return }
+            await proxy.waitForCurrentAdminRenewal()
+            guard let self, scope.apiService?.adminSessionProxy === proxy,
+              !proxy.isReady, !proxy.isRenewingAdminCredential else { return }
+            withdrawConnections()
+          }
+        } else { withdrawConnections() }
       }
     }
     let checks = catalog.playable.compactMap { server -> SharedAttempt<Void>? in
@@ -568,16 +577,9 @@ final class PlaybackServerPool {
       && targets.values.contains { $0.delegatedConnection?.delegatedAuthorization === access }
   }
 
-  fileprivate func finishDiscPreparation(_ access: DelegatedPlaybackAuthorization) {
-    guard scope.apiService?.adminSessionProxy?.isReady != true,
-      let target = targets.values.first(where: { $0.delegatedConnection?.delegatedAuthorization === access }) else { return }
-    changeAccess(for: target.server, to: nil, binding: target.account?.binding)
-  }
-
-  private func withdrawConnections(renewing: Bool) {
+  private func withdrawConnections() {
     cancelConnectionChecks()
     for target in targets.values where target.delegatedConnection != nil {
-      if renewing, target.delegatedConnection?.delegatedAuthorization?.preparingDisc == true { continue }
       changeAccess(for: target.server, to: nil, binding: target.account?.binding)
     }
     resetDelegatedConnectionChecks()

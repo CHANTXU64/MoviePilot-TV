@@ -186,14 +186,18 @@ final class AccountSwitchingTests: XCTestCase {
     await stub.respond("/system/global", json: #"{"success":true,"data":{"BACKEND_VERSION":"v3.3.5"}}"#)
   }
 
-  private func familySession(status: String = "bound") async -> URLSession {
+  private func familySession(status: String = "bound", secondServer: Bool = false) async -> URLSession {
     await configureLogin(id: 1, name: "same")
-    await stub.respond("/mediaserver/clients", json: #"[{"name":"Living","type":"emby"}]"#)
+    let names = secondServer ? ["Living", "Bedroom"] : ["Living"]
+    let clients = names.map { #"{"name":"\#($0)","type":"emby"}"# }.joined(separator: ",")
+    await stub.respond("/mediaserver/clients", json: "[\(clients)]")
     let config = #"{"host":"\#(server)/api/v1","apikey":"test-key","username":"Admin"}"#
-    await stub.respond("/system/setting/MediaServers",
-      json: #"{"data":{"value":[{"name":"Living","type":"emby","enabled":true,"config":\#(config)}]}}"#)
-    await stub.respond("/mediaserver/account-bindings",
-      json: #"[{"server":"Living","server_type":"emby","status":"\#(status)","remote_username":"same"}]"#)
+    let settings = names.map { #"{"name":"\#($0)","type":"emby","enabled":true,"config":\#(config)}"# }.joined(separator: ",")
+    await stub.respond("/system/setting/MediaServers", json: #"{"data":{"value":[\#(settings)]}}"#)
+    let bindings = names.map {
+      #"{"server":"\#($0)","server_type":"emby","status":"\#(status)","remote_username":"same"}"#
+    }.joined(separator: ",")
+    await stub.respond("/mediaserver/account-bindings", json: "[\(bindings)]")
     await stub.respond("/System/Info/Public", json: #"{"Id":"living-room"}"#)
     await stub.respond("/Users", json: #"[{"Id":"admin","Name":"Admin"},{"Id":"personal","Name":"same"}]"#)
     let configuration = URLSessionConfiguration.ephemeral
@@ -2698,11 +2702,11 @@ extension AccountSwitchingTests {
   }
 
   private func memberPlayback(
-    _ manager: SessionManager
+    _ manager: SessionManager, secondServer: Bool = false
   ) async throws -> (PlaybackCoordinator, PlaybackServer, EmbyServerConnection) {
     try login(manager, id: 1)
     try login(manager, id: 2, name: "viewer")
-    let session = await familySession()
+    let session = await familySession(secondServer: secondServer)
     let api = manager.current
     api.makePlaybackCoordinatorForTesting = { PlaybackCoordinator(apiService: $0, mediaServerSession: session) }
     let coordinator = api.sessionScope.playbackCoordinator
@@ -2879,7 +2883,11 @@ extension AccountSwitchingTests {
   func testDiscPreparationPausesDelegatedReadsDuringAdminRenewal() async throws {
     let manager = launch()
     defer { manager.current.invalidate() }
-    let (coordinator, server, connection) = try await memberPlayback(manager)
+    let (coordinator, server, connection) = try await memberPlayback(manager, secondServer: true)
+    let pool = coordinator.serverPoolForTesting
+    let other = try XCTUnwrap(pool.currentServer(named: server.name == "Living" ? "Bedroom" : "Living"))
+    XCTAssertEqual(other.access, .embyDirect)
+    let second = try await pool.withConnection(to: other) { try XCTUnwrap($0 as? EmbyServerConnection) }
     let proxy = try XCTUnwrap(manager.current.adminSessionProxy)
     let authorization = try XCTUnwrap(connection.delegatedAuthorization)
     try await authorization.duringDiscPreparation {
@@ -2889,11 +2897,14 @@ extension AccountSwitchingTests {
       await stub.waitForLoginRequest()
       XCTAssertFalse(authorization.permitsNewPlayback)
       XCTAssertThrowsError(try connection.validateForReading())
+      XCTAssertThrowsError(try second.validateForReading())
       await stub.releaseLoginResponses()
       await proxy.prepare()
       XCTAssertTrue(proxy.isReady)
       try connection.validateForReading()
-      XCTAssertEqual(coordinator.serverPoolForTesting.currentServer(named: server.name), server)
+      XCTAssertEqual(pool.currentServer(named: server.name), server)
+      XCTAssertEqual(pool.currentServer(named: other.name), other)
+      try second.validateForReading()
     }
     try connection.validateForReading()
     await stub.respond("/user/current", json: #"{"id":1,"name":"same","is_superuser":false}"#)

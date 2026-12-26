@@ -182,6 +182,11 @@ final class AdminSessionProxy {
     return client.isValid && client.session.ownership.credentialRejected == true && client.authRecovery.isRecovering
   }
 
+  func waitForCurrentAdminRenewal() async {
+    guard isRenewingAdminCredential, let client = login?.client else { return }
+    _ = try? await client.authRecovery.run(SessionOperation.challengeTrigger)
+  }
+
   /// 断线时保留跟踪，等正常登录核实。管理员已被移除或要求重新登录时直接结束。
   var canKeepTrackingDownloads: Bool {
     switch availability {
