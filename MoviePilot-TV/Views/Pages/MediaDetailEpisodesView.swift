@@ -618,9 +618,9 @@ private struct EpisodeBrowser: View {
         EpisodeTrialFilterProvisioning.Notice.deletedAlert(
           hasOtherGroups: trial.rule.filterGroups?.contains { $0 != EpisodeTrialFilterProvisioning.groupName } == true))
     }
-    // 试看的集入库时整季重读一次：同一个资源包可能把邻集也一起入了库，服务器上的时长也要补上。
-    // 试看刚确认入库时已经强制重读过集索引，这里读缓存即可；重读后试看的进度交给 `libraryRechecked` 处理。
-    .onChange(of: readyTrials) { old, new in
+    // 试看确认入库或发现持续冲突时，按刚更新的索引重读整季，补齐同一资源包里的邻集和时长。
+    // 重读后试看的进度交给 `libraryRechecked` 处理。
+    .onChange(of: libraryUpdates) { old, new in
       // 换季、换剧集组或集列表刚加载完时，这一季的读取本来就会开始，不另外重读。
       guard new.season == old.season, new.groupID == old.groupID, let oldKeys = old.keys, let newKeys = new.keys,
         !newKeys.isSubset(of: oldKeys)
@@ -991,16 +991,17 @@ private struct EpisodeBrowser: View {
       .filter { keys.insert($0.key).inserted }
   }
 
-  /// 当前这一季里试看已经入库的集。集列表还没加载好时 `keys` 为 nil。
-  private var readyTrials: ReadyTrials {
+  /// 当前这一季里试看已入库或需要重新核对的集。集列表还没加载好时 `keys` 为 nil。
+  private var libraryUpdates: LibraryUpdates {
     guard let seasonNumber, case .loaded(let episodes) = group.episodeStates[seasonNumber] else {
-      return ReadyTrials(season: seasonNumber, groupID: groupID, keys: nil)
+      return LibraryUpdates(season: seasonNumber, groupID: groupID, keys: nil)
     }
-    return ReadyTrials(
-      season: seasonNumber, groupID: groupID, keys: trial.readyEpisodes(among: episodes.compactMap(trialKey(for:))))
+    let keys = episodes.compactMap(trialKey(for:))
+    let updates = trial.readyEpisodes(among: keys).union(keys.filter { trial.progress[$0] == .concluded(.libraryConflict) })
+    return LibraryUpdates(season: seasonNumber, groupID: groupID, keys: updates)
   }
 
-  private struct ReadyTrials: Equatable {
+  private struct LibraryUpdates: Equatable {
     let season: Int?
     let groupID: String?
     let keys: Set<String>?

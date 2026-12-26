@@ -6,6 +6,7 @@ nonisolated struct ServerEpisodeRead: Sendable {
   struct Gap: Sendable {
     let season: Int?
     let reason: String
+    var isReadFailure = false
   }
 
   struct Season: Hashable, Sendable {

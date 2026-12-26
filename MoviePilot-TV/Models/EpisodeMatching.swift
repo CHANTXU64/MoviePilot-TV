@@ -463,6 +463,8 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
   /// 没有读全时的失败说明（已写明服务器和操作）：这部剧在这台服务器上有几份（不同媒体库），有的读取失败；
   /// 或按外部编号查找、按 ID 补查、读 MoviePilot 集列表有一步失败。读到的照常用，找不到某一集时不能说这台上没有。
   private(set) var incompleteReason: String?
+  /// 原生清单本身存在缺口，旧的整剧选集结论不能沿用。临时请求失败仍按原策略重试。
+  var hasListingGap = false
   var supplementalSeasons: [ServerEpisodeRead.Season] = []
   private(set) var additionalCandidates: [Int: [UncertainFile]] = [:]
   /// 值是这条记忆在当前账号整剧记录中的顺序，跨服时采用最近确认且复核通过的那份。

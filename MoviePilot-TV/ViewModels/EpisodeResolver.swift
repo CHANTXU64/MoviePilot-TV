@@ -73,8 +73,12 @@ final class EpisodeResolver {
   /// 这部剧（TMDB 编号）的集索引刚强制重读完（集列表行按了重试、试看提交前复查）：详情页的「继续播放」按新的集索引重算。
   /// 和 `evidenceUpdates`（补查一轮结束）分开：等补查结束的地方不会被它提前叫醒。
   let episodeIndexRefreshes = PassthroughSubject<Int, Never>()
-  /// 已确认整剧清单不完整，不能在重读期间继续使用先前按首页选出的集。
-  let continuationInvalidations = PassthroughSubject<Int, Never>()
+  /// 文件选择改变时整剧重算。清单缺口只影响用该服务器的观看记录选出的集。
+  struct ContinuationInvalidation {
+    let series: Int
+    var incompleteSources: Set<PlaybackServer.Destination> = []
+  }
+  let continuationInvalidations = PassthroughSubject<ContinuationInvalidation, Never>()
   /// 正在播的这部剧在这次会话里读到过的非空集列表，按季。
   private struct KnownSeasons {
     let series: String
@@ -230,6 +234,7 @@ final class EpisodeResolver {
     guard scope.canContinue else { return nil }
     let progressRead = reporter.progressRead
     let result: EpisodePlaybackLookup?
+    var incompleteSources: Set<PlaybackServer.Destination> = []
     do {
       result = try await serverPool.withCatalog { catalog in
         guard catalog.hasPlayableServer else { return nil }
@@ -237,6 +242,10 @@ final class EpisodeResolver {
           context, catalog: catalog, forceRefresh: forceRefresh, checking: target,
           remembering: Set(episodes.compactMap(\.tmdbEpisodeID)))
         guard !lookups.isEmpty else { return nil }
+        incompleteSources = Set(lookups.compactMap { lookup in
+          guard case .loaded(let index) = lookup, index.hasListingGap else { return nil }
+          return catalog.playableServer(named: index.serverName)?.destination
+        })
         let availability = episodes.map { EpisodeAvailability.resolve($0, lookups: lookups) }
         guard includingWatchState else {
           return EpisodePlaybackLookup(availability: availability, serverRuntimeSeconds: episodes.map { _ in nil })
@@ -302,7 +311,11 @@ final class EpisodeResolver {
     }
     guard scope.canContinue, let result else { return nil }
     // 集列表行强制重查（用户按了重试、试看提交前复查）：集索引重建了，通知详情页按新的重算「继续播放」。
-    if forceRefresh { episodeIndexRefreshes.send(context.tmdbID) }
+    if !incompleteSources.isEmpty {
+      continuationInvalidations.send(.init(series: context.tmdbID, incompleteSources: incompleteSources))
+    } else if forceRefresh {
+      episodeIndexRefreshes.send(context.tmdbID)
+    }
     return result
   }
 
@@ -340,7 +353,8 @@ final class EpisodeResolver {
           return EpisodeFileDetails(
             file: ServerFileRef(server: name, itemID: item.id), sources: versions.sources, defaultChoice: selection.version.choice,
             settings: store.settings, memory: candidate?.isTemporary == true
-              ? TrackMemory() : store.memory(for: identity?.key, serverKey: identity?.serverKey))
+              ? TrackMemory() : store.memory(for: identity?.key, serverKey: identity?.serverKey),
+            supportsFileMemory: self.memoryUser(on: connection) != nil)
         }
       }
     } catch {
@@ -363,12 +377,17 @@ final class EpisodeResolver {
     return Set(ids.map { LibraryRecognitionHistory.digest([$0]) })
   }
 
+  private func memoryUser(on connection: any MediaServerConnection) -> String? {
+    guard connection.delegatedAuthorization == nil, connection.usesUserData else { return nil }
+    return connection.userID.nilIfBlank
+  }
+
   private func memoryOwner(
     for server: PlaybackServer, on connection: any MediaServerConnection,
     restoring records: [EpisodeFileMemory.Record] = [], presentedInstance: String? = nil
   ) async throws -> EpisodeFileMemory.Owner? {
     guard let namespace = serverPool.recognitionNamespace(for: .init(name: server.name, destination: server.destination)),
-      connection.delegatedAuthorization == nil, connection.usesUserData, let user = connection.userID.nilIfBlank else { return nil }
+      let user = memoryUser(on: connection) else { return nil }
     var identity = [namespace, server.type, user, connection.serverID ?? ""]
     var instance: String?
     if let mp = connection as? MoviePilotServerConnection {
@@ -414,7 +433,7 @@ final class EpisodeResolver {
   /// 主动改变文件选择或发现整剧身份冲突后，旧的头部动作在重算期间也不能使用。
   private func fileChoiceChanged(_ series: Int) {
     evidenceChanged(series)
-    continuationInvalidations.send(series)
+    continuationInvalidations.send(.init(series: series))
   }
 
   private func rejectCopy(_ copy: String, series: Int, on destination: PlaybackServer.Destination) {
@@ -852,7 +871,7 @@ final class EpisodeResolver {
   ) async throws -> ServerEpisodeIndex {
     guard let mp = connection as? MoviePilotServerConnection else { return index }
     let result = try await mp.client.supplemented(index, checking: target, context: context, forceRefresh: forceRefresh) {
-      continuationInvalidations.send(context.tmdbID)
+      continuationInvalidations.send(.init(series: context.tmdbID, incompleteSources: [mp.client.server.destination]))
     }
     try scope.check()
     return result
@@ -1411,6 +1430,7 @@ final class EpisodeResolver {
     var index = try await EpisodeMatchLoader.index(
       serverName: connection.serverName, hasSeries: !series.copies.isEmpty, episodes: series.episodes,
       incompleteReason: incomplete, sources: sources, describe: PlaybackError.message(for:))
+    index.hasListingGap = series.gaps.contains { !$0.isReadFailure }
     index.supplementalSeasons = series.supplementalSeasons
     return index
   }
@@ -1477,6 +1497,7 @@ final class EpisodeResolver {
     }
     // 换人后，原观看记录挑出的集也失效。目录重试时先复核，再按外部编号跨服找文件。
     try serverPool.checkDestination(queued.continuationDestination)
+    try serverPool.checkDestination(queued.rememberedDestination)
     if let file = queued.chosenFile?.id ?? queued.pick?.file {
       let server = try catalog.serverForDirectItem(named: file.server, destination: queued.chosenFile?.destination)
       return try await serverPool.withPreparationConnection(to: server, certificateFailures: &certificateFailures) { connection in
@@ -1520,6 +1541,16 @@ final class EpisodeResolver {
       if let choice = EpisodeAvailability.rememberedFile(tmdbEpisodeID, lookups: loaded) {
         preferred = ServerFileRef(server: choice.server, itemID: choice.item.id)
       }
+    }
+    // 头部按整剧观看记录选集。起播时才发现来源清单不完整，也不能沿用旧集号去试其他服务器。
+    struct IncompleteProgressSource: Error {}
+    let progressServer = catalog.playable.first { $0.destination == queued.continuationDestination }
+    func invalidContinuation(on server: PlaybackServer) -> PlaybackError {
+      continuationInvalidations.send(.init(series: queued.context.tmdbID, incompleteSources: [server.destination]))
+      return .episodeUnavailable("媒体服务器的剧集列表不完整，请重新核对或手动选集")
+    }
+    if let progressServer, verified[progressServer.name]?.hasListingGap == true {
+      throw invalidContinuation(on: progressServer)
     }
     let candidates = catalog.playable(preferring: preferred?.server ?? queued.context.libraryItem?.server)
     guard !candidates.isEmpty else { throw PlaybackError.noPlayableServer }
@@ -1567,6 +1598,7 @@ final class EpisodeResolver {
                   to: rebuilt, for: [tmdbEpisodeID], context: queued.context, on: connection)
                 verified[server.name] = index
               }
+              if server == progressServer, index.hasListingGap { throw IncompleteProgressSource() }
               let uncertainFiles = index.uncertainEpisodes(tmdbEpisodeID: tmdbEpisodeID)
               // 重建后的索引里，这份文件可能已按新编号确定，或者换成了另一档：确定的先试，明确属于别剧的文件始终排除。
               let confirmed = pass == .cached || pass == .refreshed || reread
@@ -1630,6 +1662,8 @@ final class EpisodeResolver {
           if pass == .cached, index.hasSeries, isMissing || attempt.foundStale || index.incompleteReason != nil {
             outdated.append(server)
           }
+        } catch is IncompleteProgressSource {
+          throw invalidContinuation(on: server)
         } catch {
           try PlaybackServerPool.rethrowIfInterrupted(error)
           // 本轮重建失败后，后续尝试不能再选刷新前的同一份文件。

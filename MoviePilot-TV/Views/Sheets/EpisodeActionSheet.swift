@@ -205,9 +205,10 @@ struct EpisodeActionSheet: View {
         HStack {
           Text(candidate.evidence).font(.caption).foregroundStyle(.secondary)
           Spacer()
-          if candidate.remembered || candidate.canRemember && (candidates.count > 1 || !candidate.confirmed) {
+          if candidate.remembered || activeFile?.details.supportsFileMemory == true
+            && candidate.canRemember && (candidates.count > 1 || !candidate.confirmed) {
             Button(candidate.remembered ? "忘记对应关系" : "记住对应关系") { pending = candidate }
-              .disabled(isRechecking || saving != nil || (!candidate.remembered && activeFile == nil))
+              .disabled(isRechecking || saving != nil)
           }
         }
         if candidate.isTemporary {

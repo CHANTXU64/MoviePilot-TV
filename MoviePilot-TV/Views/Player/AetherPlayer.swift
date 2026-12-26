@@ -1377,8 +1377,7 @@ final class AetherPlayer {
       {
         active.pendingAudio = nil
         if pending.manual {
-          if canConfirmInitialTracks { active.didConfirmInitialTracks = true }
-          events.send((.tracksConfirmed(.audio(track)), generation))
+          confirmTracks(manual: .audio(track))
           return
         }
       } else if pending.sawLoading, active.hasVideoRoute {
@@ -1390,7 +1389,7 @@ final class AetherPlayer {
         return
       }
     }
-    confirmInitialTracksIfReady()
+    confirmTracks()
   }
 
   private var canConfirmInitialTracks: Bool {
@@ -1400,12 +1399,21 @@ final class AetherPlayer {
     return true
   }
 
-  private func confirmInitialTracksIfReady() {
-    guard canConfirmInitialTracks else { return }
-    active.didConfirmInitialTracks = true
-    let requested = confirmedRequests
-    if requested.isEmpty { events.send((.tracksConfirmed(nil), generation)) }
-    for choice in requested { events.send((.tracksConfirmed(choice), generation)) }
+  /// 播放中改选只替换同类的面板选择。另一类仍在加载时，等它稳定后单独确认。
+  private func confirmTracks(manual: ManualTrackChoice? = nil) {
+    if let manual {
+      switch manual {
+      case .audio: active.selection.requested.audio = nil
+      case .subtitle: active.selection.requested.subtitle = nil
+      }
+    }
+    if canConfirmInitialTracks {
+      active.didConfirmInitialTracks = true
+      let requested = confirmedRequests
+      if manual == nil && requested.isEmpty { events.send((.tracksConfirmed(nil), generation)) }
+      for choice in requested { events.send((.tracksConfirmed(choice), generation)) }
+    }
+    if let manual { events.send((.tracksConfirmed(manual), generation)) }
   }
 
   /// 起播前指定、现在确实在用的轨道。和播放中手动选的一样交给会话记下，自动选中的不算。
@@ -1461,8 +1469,7 @@ final class AetherPlayer {
       applySubtitle(.manual(id: id, restore: active.subtitleIntent.confirmed ?? .off), on: engine)
     } else {
       closeSubtitles(on: engine, confirmInitial: false)
-      if canConfirmInitialTracks { active.didConfirmInitialTracks = true }
-      events.send((.tracksConfirmed(.subtitle(nil)), generation))
+      confirmTracks(manual: .subtitle(nil))
     }
   }
 
@@ -1479,7 +1486,7 @@ final class AetherPlayer {
     sidecarASSHeader = nil
     hasOverlaySubtitleDelivery = false
     subtitles.forcedOnly = false
-    if confirmInitial { confirmInitialTracksIfReady() }
+    if confirmInitial { confirmTracks() }
     refreshASSSubtitleRendering()
   }
 
@@ -1691,10 +1698,9 @@ final class AetherPlayer {
     if case .manual(let requested, _) = intent, requested == id,
       let track = subtitleTracks.first(where: { $0.id == id })
     {
-      if canConfirmInitialTracks { active.didConfirmInitialTracks = true }
-      events.send((.tracksConfirmed(.subtitle(track)), generation))
+      confirmTracks(manual: .subtitle(track))
     } else {
-      confirmInitialTracksIfReady()
+      confirmTracks()
     }
     refreshASSSubtitleRendering()
   }

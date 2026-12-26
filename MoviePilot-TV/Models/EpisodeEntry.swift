@@ -386,7 +386,8 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
       if uncertain.match.identityConflict { return Panel(.caution, text, buttons: [.recheck]) }
       let detail = trial.progress?.isReady == true ? "试看的这一集已经入库。" + (text.detail ?? "") : text.detail
       // 服务器上没有资料的，刷新元数据后要能在这里重新检查。
-      let buttons: [PanelButton] = uncertain.match.serverHasNoMetadata ? [.play, .recheck] : [.play]
+      let recheck = uncertain.match.serverHasNoMetadata || trial.progress == .concluded(.libraryConflict)
+      let buttons: [PanelButton] = recheck ? [.play, .recheck] : [.play]
       return Panel(.caution, text.headline, detail, buttons: buttons, proceedsDespiteWarning: true)
     }
     if trial.isStarting {

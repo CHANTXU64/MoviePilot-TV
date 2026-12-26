@@ -216,6 +216,8 @@ nonisolated struct QueuedEpisode: Equatable, Sendable {
   var preferredFile: ServerFileRef? = nil
   /// 详情页头部按这台服务器的观看记录选集，包括看完后播下一集和从头播放。手选集不依赖这份记录。
   var continuationDestination: PlaybackServer.Destination? = nil
+  /// 续播选用的记忆文件可以来自另一台服务器。该文件的归属和决定集号的观看记录分别核对。
+  var rememberedDestination: PlaybackServer.Destination? = nil
   /// 开流前按实际选中文件核实，换到另一份文件时重新计算。
   var coveredEpisodeIDs: Set<Int> = []
   /// 前面播过的离散合并集，只有沿下一集前进时传递，手选一集时清空。

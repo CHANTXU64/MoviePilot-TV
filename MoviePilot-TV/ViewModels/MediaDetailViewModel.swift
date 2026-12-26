@@ -155,6 +155,8 @@ class MediaDetailViewModel: ObservableObject {
   private var seriesProgressLoadID: UUID?
   /// 集索引在读取途中又变了：这次读完再按新的集索引重算一次（见 `reloadProgressAfterIndexChange`）。
   private var seriesProgressReloadPending = false
+  /// 本轮读取尚未发布时，集列表可能已证实某台服务器的清单不完整。
+  private var incompleteProgressSources = Set<PlaybackServer.Destination>()
   #if TESTING
     /// 测试用：开始过几次观看进度读取。
     private(set) var seriesProgressLoadCountForTesting = 0
@@ -2304,6 +2306,7 @@ class MediaDetailViewModel: ObservableObject {
     if seriesProgressLoadID != nil { seriesProgressTask?.cancel() }
     // 这次读取在现在开始，读的就是最新的集索引：之前攒下的补读不用再做。
     seriesProgressReloadPending = false
+    incompleteProgressSources.removeAll()
     // 重读期间上次的结论可能已经过时（刚播完、从别的 App 回来）：按钮照常显示上次的，头部「播放」等这次读完（见 `playFromHeader`）。
     if !keepsDecision { seriesProgressDecided = false }
     let id = UUID()
@@ -2380,9 +2383,17 @@ class MediaDetailViewModel: ObservableObject {
       .store(in: &playbackEndObservations)
     // 集索引重建了（起播后台核对出新的整理记录、集列表行强制重查）：集卡片会跟着变，「继续播放」也按新的集索引重算。
     coordinator.continuationInvalidations
-      .sink { [weak self] tmdbID in
+      .sink { [weak self] change in
         guard let self, self.inAppPlaybackTarget == target, self.detail.type == "电视剧",
-          self.detail.tmdb_id == tmdbID else { return }
+          self.detail.tmdb_id == change.series else { return }
+        if !change.incompleteSources.isEmpty {
+          if self.seriesProgressLoadID != nil { self.incompleteProgressSources.formUnion(change.incompleteSources) }
+          guard case .play(let action)? = self.seriesPlayAction?.action, let source = action.destination,
+            change.incompleteSources.contains(source) else {
+            self.reloadProgressAfterIndexChange(target)
+            return
+          }
+        }
         self.seriesPlayAction = nil
         self.episodeRowHint = nil
         self.startWatchProgressLoad(target)
@@ -2459,7 +2470,7 @@ class MediaDetailViewModel: ObservableObject {
       }
     }
     let read = tmdbContext == nil ? await coordinator.seriesProgress(for: target, context: context) : continuation?.progress
-    guard let progress = read, isCurrent() else { return }
+    guard let progress = read, isCurrent(), !incompleteProgressSources.contains(progress.destination) else { return }
     let latestSeason = progress.latestSeason.map { EpisodeRowHint(season: $0) }
 
     /// 写下结论：按钮做什么、集列表停在哪。之后头部的「播放」按它做（见 `playFromHeader`）。
@@ -2531,7 +2542,8 @@ class MediaDetailViewModel: ObservableObject {
       let queued = QueuedEpisode(
         context: queueContext, episode: episode, seasonEpisodes: season,
         preferredFile: remembered == nil ? resumeFile.map { ServerFileRef(server: progress.serverName, itemID: $0.id) } : nil,
-        continuationDestination: remembered.flatMap { continuation.destinations[$0.server] } ?? progress.destination,
+        continuationDestination: progress.destination,
+        rememberedDestination: remembered.flatMap { continuation.destinations[$0.server] },
         previouslyCovered: previouslyCovered)
       return .episode(queued, accepting: .consistentNumberMatches)
     }

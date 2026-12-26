@@ -395,7 +395,9 @@ struct MoviePilotMediaClient: Sendable {
       default:
         guard let failure = error as? MediaServerError, failure.reason == .invalidResponse else { throw error }
       }
-      return ServerEpisodeRead(items: [], gaps: [gap(season.season_number, PlaybackError.message(for: error))])
+      var failure = gap(season.season_number, PlaybackError.message(for: error))
+      failure.isReadFailure = true
+      return ServerEpisodeRead(items: [], gaps: [failure])
     }
   }
 

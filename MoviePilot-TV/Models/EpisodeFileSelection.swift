@@ -103,6 +103,7 @@ nonisolated struct EpisodeFileDetails: Equatable, Sendable {
   var defaultSourceID: String { sources[defaultChoice.index].id }
   let settings: TrackSettings
   let memory: TrackMemory
+  var supportsFileMemory = true
 }
 
 /// 单集面板里的视频、音频、字幕选择。没改选的项显示起播时会自动选中的那条，也不交给起播。
