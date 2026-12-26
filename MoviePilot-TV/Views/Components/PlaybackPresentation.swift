@@ -190,7 +190,7 @@ struct PlaybackPrompts: ViewModifier {
 /// 阶段提示放在转圈下方，不改变转圈的居中位置。
 struct PlaybackLoadingScreen: View {
   let showsIndicator: Bool
-  let message: String?
+  let message: String
   let failureMessage: String?
   #if TESTING
     var didChangeMessageForTesting: ((String?) -> Void)?
@@ -214,15 +214,11 @@ struct PlaybackLoadingScreen: View {
     @State private var visibleStage: String?
 
     // 已经确定的失败原因立即可见，只有进度文字需要等待和防抖。
-    private var stage: String? {
-      if screen.failureMessage != nil { return "正在检查媒体库链接" }
-      return screen.message
+    private var stage: String {
+      screen.failureMessage == nil ? screen.message : "正在检查媒体库链接"
     }
 
-    private var title: String? {
-      guard stage != nil else { return nil }
-      return screen.failureMessage ?? visibleStage
-    }
+    private var title: String? { screen.failureMessage ?? visibleStage }
 
     private var detail: String? {
       guard screen.failureMessage != nil, visibleStage == stage else { return nil }
@@ -250,10 +246,6 @@ struct PlaybackLoadingScreen: View {
           }
         }
         .task(id: stage) {
-          guard let stage else {
-            visibleStage = nil
-            return
-          }
           let deadline = visibleStage == nil
             ? startedAt.advanced(by: .seconds(2))
             : ContinuousClock.now.advanced(by: .milliseconds(200))

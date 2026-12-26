@@ -15,11 +15,6 @@ struct InAppPlaybackScreen: View {
   @State private var mediaSession: MediaSession?
   @FocusState private var isLoadingFocused: Bool
 
-  private var startupMessage: String? {
-    guard let mediaSession else { return AetherPlayer.preparingMessage }
-    return mediaSession.enginePlayer.startupMessage
-  }
-
   var body: some View {
     ZStack {
       if let mediaSession, coordinator.session === mediaSession.session {
@@ -32,7 +27,7 @@ struct InAppPlaybackScreen: View {
       {
         PlaybackLoadingScreen(
           showsIndicator: coordinator.bindingConfirmation == nil && coordinator.failure == nil,
-          message: startupMessage,
+          message: mediaSession?.enginePlayer.startupMessage ?? AetherPlayer.preparingMessage,
           failureMessage: coordinator.resolvingFailureMessage)
           .focusable()
           .focusEffectDisabled()

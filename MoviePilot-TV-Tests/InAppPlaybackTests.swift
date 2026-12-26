@@ -2,6 +2,7 @@ import enum AetherEngine.AudioDelivery
 import enum AetherEngine.PlaybackState
 import struct AetherEngine.RebufferProgress
 import struct AetherEngine.SeekEvent
+import enum AetherEngine.StartupCheckpoint
 import struct AetherEngine.StartupProgress
 import struct AetherEngine.TrackInfo
 import Combine
@@ -9724,7 +9725,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     defer { coordinator.endCurrentSession() }
     let signals = EngineSignalsStandIn()
     let player = AetherPlayer(
-      signalsForTesting: signals.signals, firstFrameTimeout: .milliseconds(150), openStream: signals.openStream)
+      signalsForTesting: signals.signals, startupTimeout: .milliseconds(150), openStream: signals.openStream)
     session.usePlayerForTesting(player)
     session.start()
     try await signals.waitUntilEngineTakesOver(player)
@@ -9749,7 +9750,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let session = try await startEpisodeSession(coordinator)
     let signals = EngineSignalsStandIn()
     let player = AetherPlayer(
-      signalsForTesting: signals.signals, firstFrameTimeout: .milliseconds(100), openStream: signals.openStream)
+      signalsForTesting: signals.signals, startupTimeout: .milliseconds(100), openStream: signals.openStream)
     session.usePlayerForTesting(player)
     session.start()
     try await signals.waitUntilEngineTakesOver(player)
@@ -9767,7 +9768,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     defer { coordinator.endCurrentSession() }
     let signals = EngineSignalsStandIn()
     let player = AetherPlayer(
-      signalsForTesting: signals.signals, firstFrameTimeout: .milliseconds(150), openStream: { _ in })
+      signalsForTesting: signals.signals, startupTimeout: .milliseconds(150), openStream: { _ in })
     session.usePlayerForTesting(player)
     session.start()
     try await waitUntil { player.loadReturnedAt != nil }
@@ -9781,13 +9782,69 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertTrue(session.isStopped)
   }
 
+  func testRemoteHLSWithPictureStillLoadingOffersRetryAndCanRecover() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator)
+    let (screen, signals) = partScreen(coordinator, session, startupTimeout: .milliseconds(250))
+    defer { screen.stop() }
+    let player = screen.enginePlayer
+    try await signals.waitUntilEngineTakesOver(player)
+    signals.settleRoute(chapters: [], route: .remoteBypass)
+    signals.becomeReadyWhileLoading()
+    try await waitUntil { player.loadReturnedAt != nil }
+    signals.hasFirstFrame = true
+    signals.startupProgress = .init(generation: 1, checkpoint: .presenting)
+    XCTAssertTrue(player.hasFirstFrame)
+    XCTAssertEqual(player.status, .loading)
+    XCTAssertTrue(screen.isWaitingForFirstFrame)
+
+    try await waitUntil { screen.interruptionMessage != nil }
+    let reason = try XCTUnwrap(screen.interruptionMessage)
+    XCTAssertEqual(reason, "视频未能及时开始播放")
+    XCTAssertFalse(screen.isWaitingForFirstFrame)
+    XCTAssertEqual(screen.state, .error)
+    XCTAssertTrue(coordinator.session === session)
+    XCTAssertNil(coordinator.failure)
+
+    let previous = player.generation
+    screen.retryPlayback()
+    await coordinator.switchTaskForTesting?.value
+    try await signals.waitUntilEngineTakesOver(player)
+    XCTAssertNotEqual(player.generation, previous)
+    signals.finishReading(chapters: [])
+    signals.hasFirstFrame = true
+    try await waitUntil { screen.canControlPlayback }
+    XCTAssertNil(screen.interruptionMessage)
+    XCTAssertNil(session.interruption)
+  }
+
+  func testRemoteHLSWithEarlyPictureStopsWaitingWhenPlaybackStarts() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator)
+    let (screen, signals) = partScreen(coordinator, session, startupTimeout: .milliseconds(200))
+    defer { screen.stop() }
+    let player = screen.enginePlayer
+    try await signals.waitUntilEngineTakesOver(player)
+    signals.settleRoute(chapters: [], route: .remoteBypass)
+    signals.hasFirstFrame = true
+    signals.becomeReadyWhileLoading()
+    try await waitUntil { player.loadReturnedAt != nil }
+    XCTAssertTrue(screen.isWaitingForFirstFrame)
+    signals.publishTransport(.playing)
+    try await waitUntil { !screen.isWaitingForFirstFrame }
+    try await Task.sleep(for: .milliseconds(350))
+    XCTAssertTrue(screen.canControlPlayback)
+    XCTAssertNil(screen.interruptionMessage)
+    XCTAssertNil(coordinator.failure)
+  }
+
   func testLoadingRouteChangeDoesNotApplyRemoteHLSDeadlineToLoopback() async throws {
     let coordinator = makeCoordinator(makeService())
     let session = try await startEpisodeSession(coordinator)
     defer { coordinator.endCurrentSession() }
     let signals = EngineSignalsStandIn()
     let player = AetherPlayer(
-      signalsForTesting: signals.signals, firstFrameTimeout: .milliseconds(200), openStream: signals.openStream)
+      signalsForTesting: signals.signals, startupTimeout: .milliseconds(200), openStream: signals.openStream)
     session.usePlayerForTesting(player)
     session.start()
     try await signals.waitUntilEngineTakesOver(player)
@@ -9809,7 +9866,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     defer { coordinator.endCurrentSession() }
     let signals = EngineSignalsStandIn()
     let player = AetherPlayer(
-      signalsForTesting: signals.signals, firstFrameTimeout: .milliseconds(150), openStream: signals.openStream)
+      signalsForTesting: signals.signals, startupTimeout: .milliseconds(150), openStream: signals.openStream)
     session.usePlayerForTesting(player)
     session.start()
     try await signals.waitUntilEngineTakesOver(player)
@@ -10154,8 +10211,10 @@ final class PlaybackCoordinatorTests: XCTestCase {
     container.view.layoutIfNeeded()
     try await Task.sleep(for: .milliseconds(50))
 
-    signals.startupProgress = StartupProgress(generation: 1, checkpoint: .ready)
-    XCTAssertEqual(screen.enginePlayer.startupMessage, "正在等待首帧")
+    for checkpoint in [StartupCheckpoint.routed, .sessionConstructed, .ready] {
+      signals.startupProgress = StartupProgress(generation: 1, checkpoint: checkpoint)
+      XCTAssertEqual(screen.enginePlayer.startupMessage, "正在准备播放")
+    }
     XCTAssertTrue(screen.isWaitingForFirstFrame)
     XCTAssertEqual(viewState.presentation, .hidden, "起播遮挡未撤前不应提前进入控制条")
     XCTAssertFalse(container.view.isUserInteractionEnabled, "起播遮挡期间底层容器不得接收焦点或交互")
@@ -10165,10 +10224,10 @@ final class PlaybackCoordinatorTests: XCTestCase {
     viewState.revealInitialControlsIfNeeded()
     XCTAssertEqual(viewState.presentation, .hidden)
 
-    // 首帧可以先于播放放行到达。这时只留转圈，控制条仍不可见。
+    // 首帧可以先于播放放行到达。保留相同的文字，控制条仍不可见。
     signals.hasFirstFrame = true
     signals.startupProgress = StartupProgress(generation: 1, checkpoint: .presenting)
-    XCTAssertNil(screen.enginePlayer.startupMessage, "首帧就绪后不再显示阶段文字")
+    XCTAssertEqual(screen.enginePlayer.startupMessage, "正在准备播放", "首帧就绪后到出画前不换字、不留白")
     XCTAssertTrue(screen.isWaitingForFirstFrame)
     XCTAssertEqual(viewState.presentation, .hidden)
 
@@ -21266,10 +21325,12 @@ extension PlaybackCoordinatorTests {
     PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/AdditionalParts") }
   }
 
-  private func partScreen(_ coordinator: PlaybackCoordinator, _ session: PlaybackSession) -> (MediaSession, EngineSignalsStandIn) {
+  private func partScreen(
+    _ coordinator: PlaybackCoordinator, _ session: PlaybackSession, startupTimeout: Duration? = nil
+  ) -> (MediaSession, EngineSignalsStandIn) {
     let engine = EngineSignalsStandIn()
     session.usePlayerForTesting(AetherPlayer(
-      signalsForTesting: engine.signals, canSeek: true, openStream: engine.openStream))
+      signalsForTesting: engine.signals, canSeek: true, startupTimeout: startupTimeout, openStream: engine.openStream))
     let screen = MediaSession(
       session: session, onExit: { coordinator.endSession(session, notice: $0) },
       onSwitchItem: { coordinator.switchItem($0, in: session, completion: $1) })
@@ -26970,7 +27031,7 @@ extension PlaybackCoordinatorTests {
     defer { coordinator.endCurrentSession() }
     let signals = EngineSignalsStandIn()
     let player = AetherPlayer(
-      signalsForTesting: signals.signals, firstFrameTimeout: .milliseconds(150), openStream: signals.openStream)
+      signalsForTesting: signals.signals, startupTimeout: .milliseconds(150), openStream: signals.openStream)
     session.usePlayerForTesting(player)
     session.start()
     try await signals.waitUntilEngineTakesOver(player)

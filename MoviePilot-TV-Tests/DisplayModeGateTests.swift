@@ -1,3 +1,4 @@
+import enum AetherEngine.StartupCheckpoint
 import Combine
 import SwiftUI
 import XCTest
@@ -53,7 +54,6 @@ final class DisplayModeGateTests: XCTestCase {
 
   private final class Stages: ObservableObject {
     @Published var showsIndicator = true
-    @Published var message: String? = "正在连接片源"
     @Published var failure: String?
     var current: String?
     var visible: [String] = []
@@ -61,10 +61,11 @@ final class DisplayModeGateTests: XCTestCase {
 
   private struct LoadingHost: View {
     @ObservedObject var stages: Stages
+    let player: AetherPlayer
 
     var body: some View {
       PlaybackLoadingScreen(
-        showsIndicator: stages.showsIndicator, message: stages.message, failureMessage: stages.failure
+        showsIndicator: stages.showsIndicator, message: player.startupMessage, failureMessage: stages.failure
       ) { title in
         stages.current = title
         if let title { stages.visible.append(title) }
@@ -77,7 +78,14 @@ final class DisplayModeGateTests: XCTestCase {
     let previous = scene.windows.first(where: \.isKeyWindow)
     let window = UIWindow(windowScene: scene)
     let stages = Stages()
-    let host = UIHostingController(rootView: LoadingHost(stages: stages))
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals, openStream: { _ in })
+    defer { player.stop() }
+    let url = try XCTUnwrap(URL(string: "https://lan.playback-tests.local/movie.iso"))
+    player.load(PlaybackPayload(media: .url(url)), startTime: nil, selection: TrackSelectionPolicy())
+    try await signals.waitUntilEngineTakesOver(player)
+    signals.startupProgress = .init(generation: 1, checkpoint: .dispatched)
+    let host = UIHostingController(rootView: LoadingHost(stages: stages, player: player))
     window.rootViewController = host
     window.makeKeyAndVisible()
     defer {
@@ -91,24 +99,22 @@ final class DisplayModeGateTests: XCTestCase {
     XCTAssertTrue(stages.visible.isEmpty)
     stages.showsIndicator = true
     try await Task.sleep(for: .milliseconds(1200))
-    stages.message = "正在准备播放"
+    signals.startupProgress = .init(generation: 1, checkpoint: .containerOpened)
     try await Task.sleep(for: .milliseconds(550))
     XCTAssertTrue(stages.visible.isEmpty, "确认弹窗停留的时间不能算进本次转圈")
     try await Task.sleep(for: .milliseconds(650))
-    XCTAssertEqual(stages.visible, ["正在准备播放"], "中途阶段变化不重新等两秒")
-    stages.message = "正在匹配显示模式"
+    XCTAssertEqual(stages.visible, ["正在分析音视频流"], "中途阶段变化不重新等两秒")
+    signals.startupProgress = .init(generation: 1, checkpoint: .streamsProbed)
     try await Task.sleep(for: .milliseconds(70))
-    stages.message = "正在等待首帧"
+    signals.startupProgress = .init(generation: 1, checkpoint: .routed)
     try await Task.sleep(for: .milliseconds(410))
-    XCTAssertEqual(stages.visible, ["正在准备播放", "正在等待首帧"])
-    stages.message = "正在准备播放"
-    try await Task.sleep(for: .milliseconds(70))
-    stages.message = nil
-    try await Task.sleep(for: .milliseconds(100))
-    XCTAssertNil(stages.current, "只留转圈时立即清掉旧文字，不等 200 毫秒")
-    try await Task.sleep(for: .milliseconds(310))
-    XCTAssertNil(stages.current)
-    XCTAssertEqual(stages.visible, ["正在准备播放", "正在等待首帧"], "不能补显延迟中的提示或默认文字")
+    XCTAssertEqual(stages.visible, ["正在分析音视频流", "正在准备播放"], "跳过短暂的显示模式匹配")
+    for checkpoint in [StartupCheckpoint.sessionConstructed, .ready, .presenting] {
+      signals.startupProgress = .init(generation: 1, checkpoint: checkpoint)
+      try await Task.sleep(for: .milliseconds(300))
+      XCTAssertEqual(stages.current, "正在准备播放")
+    }
+    XCTAssertEqual(stages.visible, ["正在分析音视频流", "正在准备播放"], "末段文字应连续显示到出画")
     stages.showsIndicator = false
     try await Task.sleep(for: .milliseconds(100))
     stages.failure = "等待视频首帧超时"

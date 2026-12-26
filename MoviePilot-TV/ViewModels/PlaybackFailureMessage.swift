@@ -5,10 +5,11 @@ import Foundation
 /// 完整错误照旧写日志；这里只给出用户能理解、和真实原因一致的一句话。不按引擎的错误原文分类：
 /// 原生路径上那段文字是系统按设备语言翻译过的。
 nonisolated enum PlaybackFailureMessage {
-  /// 应用在创建播放器和等待首帧时检测到的失败。
+  /// 应用在创建播放器和等待起播时检测到的失败。
   static let initializationKind = "playerInitializationFailed"
   static let missingVideoKind = "playerMissingVideo"
   static let firstFrameTimeoutKind = "playerFirstFrameTimeout"
+  static let playbackStartTimeoutKind = "playerPlaybackStartTimeout"
 
   /// 引擎的每个已知类别都对应一句话；`default` 只接引擎下一个版本新加的类别。
   static func message(
@@ -17,6 +18,7 @@ nonisolated enum PlaybackFailureMessage {
     if failure.kind == initializationKind { return playerInitializationFailed }
     if failure.kind == missingVideoKind { return "片源只有音频，没有视频轨道" }
     if failure.kind == firstFrameTimeoutKind { return "等待视频首帧超时" }
+    if failure.kind == playbackStartTimeoutKind { return "视频未能及时开始播放" }
     let kind = failure.kind.map(PlaybackErrorKind.init(rawValue:))
     if beforeFirstFrame, source?.container?.lowercased() == "bluray",
       kind == .sourceRefused || kind == .sourceOpenFailed || kind == .noPlayableTrackWithinBudget,
