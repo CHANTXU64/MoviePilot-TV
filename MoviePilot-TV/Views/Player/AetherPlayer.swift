@@ -248,6 +248,7 @@ final class AetherPlayer {
   /// 测试换成自己的 `@Published` 替身（同样在赋值前发出新值），经同一套订阅进入播放器。
   struct EngineSignals {
     var state: AnyPublisher<PlaybackState, Never>
+    var startupProgress: AnyPublisher<StartupProgress?, Never>
     var sourceAuthorizationRefused: AnyPublisher<Int, Never>?
     var isSessionReady: AnyPublisher<Bool, Never>
     var duration: AnyPublisher<Double, Never>
@@ -272,6 +273,7 @@ final class AetherPlayer {
 
     init(
       state: AnyPublisher<PlaybackState, Never>, isSessionReady: AnyPublisher<Bool, Never>,
+      startupProgress: AnyPublisher<StartupProgress?, Never>,
       duration: AnyPublisher<Double, Never>, hasFirstFrame: AnyPublisher<Bool, Never>,
       isSeeking: AnyPublisher<Bool, Never>, videoRoute: AnyPublisher<VideoRoute, Never>,
       activeAudioTrackIndex: AnyPublisher<Int?, Never>,
@@ -285,6 +287,7 @@ final class AetherPlayer {
     ) {
       self.state = state
       self.isSessionReady = isSessionReady
+      self.startupProgress = startupProgress
       self.duration = duration
       self.hasFirstFrame = hasFirstFrame
       self.isSeeking = isSeeking
@@ -307,6 +310,7 @@ final class AetherPlayer {
       // 引擎的章节类型与 Swiftfin 的 `ChapterInfo` 同名，引擎模块又与引擎类同名，写不出它的类型，就地换掉。
       self.init(
         state: engine.$state.eraseToAnyPublisher(), isSessionReady: engine.$isSessionReady.eraseToAnyPublisher(),
+        startupProgress: engine.$startupProgress.eraseToAnyPublisher(),
         duration: engine.$duration.eraseToAnyPublisher(),
         hasFirstFrame: engine.$hasFirstFrameReadyForDisplay.eraseToAnyPublisher(),
         isSeeking: engine.$isSeeking.eraseToAnyPublisher(), videoRoute: engine.$videoRoute.eraseToAnyPublisher(),
@@ -543,6 +547,7 @@ final class AetherPlayer {
     /// 起播耗时与首帧记录。换光盘标题沿用：首帧属于这次起播。
     var returnedAt: ContinuousClock.Instant?
     var firstFrameAt: ContinuousClock.Instant?
+    var startupWait: Task<Void, Never>?
     /// 音频偏移随条目回到 0，换光盘标题沿用。
     var audioDelay: Double = 0
 
@@ -567,8 +572,9 @@ final class AetherPlayer {
     /// 首帧已经可以显示（`AetherEngine.hasFirstFrameReadyForDisplay`），引擎与会话就绪同时复位。
     var hasFirstFrame = false
     var isSeeking = false
-    /// 引擎已定下解码方式（`videoRoute` 不是 `.none`）。
-    var hasVideoRoute = false
+    /// 载入中也可能从本地转封装切到原生 HLS，或反向切回。
+    var videoRoute: VideoRoute = .none
+    var hasVideoRoute: Bool { videoRoute != .none }
     /// 引擎放大跟不上帧率，自己关掉了超分。它关掉后会重载一次并清空 `activeUpscale`，所以记在这里。
     var isUpscaleDisabled = false
     var fileChapters: [ServerChapter] = []
@@ -587,6 +593,7 @@ final class AetherPlayer {
 
   /// 一次载入里界面要跟着变的状态（字幕选择、丢音频、光盘标题），与 `ActiveLoad` 同时换新。
   private struct LoadPresentation {
+    var startupStage: StartupStage?
     var subtitleMode: TrackSettings.Mode = .off
     var selectedSubtitleTrackID: Int?
     var disabledSubtitleTrackID: Int?
@@ -603,6 +610,21 @@ final class AetherPlayer {
 
   @ObservationIgnored private var active = ActiveLoad(generation: 0)
   private var presentation = LoadPresentation()
+
+  static let preparingMessage = "正在准备播放"
+
+  /// 建立播放会话后保持同一句提示，直到 DisplayModeGate 允许出画。
+  var startupMessage: String {
+    switch presentation.startupStage {
+    case .connecting: "正在连接片源"
+    case .openingContainer: "正在打开媒体文件"
+    case .analyzingStreams: "正在分析音视频流"
+    case .preparingDisplay: "正在匹配显示模式"
+    case .selectingRoute: "正在选择解码方式"
+    case nil, .buildingSession, .preparingPlayback, .awaitingFirstFrame, .presenting: Self.preparingMessage
+    }
+  }
+
   var hasDroppedAudio: Bool { presentation.hasDroppedAudio }
   /// 正在显示的字幕轨；字幕关闭时为 nil。
   var selectedSubtitleTrackID: Int? { presentation.selectedSubtitleTrackID }
@@ -658,6 +680,7 @@ final class AetherPlayer {
   @ObservationIgnored private let positions = PassthroughSubject<Double, Never>()
   @ObservationIgnored private var subscriptions: [AnyCancellable] = []
   @ObservationIgnored private var loadTask: Task<Void, Never>?
+  @ObservationIgnored private var startupTimeout: Duration = .seconds(30)
   @ObservationIgnored private var isUpdateScheduled = false
   @ObservationIgnored private var rate: Double = 1
   private struct SeekWaiter {
@@ -681,10 +704,11 @@ final class AetherPlayer {
 
   /// 测试用：状态、会话就绪、片长、首帧、跳转、解码方式、章节和缓冲读数改由 `signals` 发出，引擎的这几项不再跟随；其余照常读引擎。
   convenience init(
-    signalsForTesting signals: EngineSignals, canSeek: Bool? = nil,
+    signalsForTesting signals: EngineSignals, canSeek: Bool? = nil, startupTimeout: Duration? = nil,
     openStream: ((LoadOptions) async throws -> Void)? = nil
   ) {
     self.init(signals: signals)
+    if let startupTimeout { self.startupTimeout = startupTimeout }
     isSeekableForTesting = canSeek
     openStreamForTesting = openStream
   }
@@ -876,7 +900,7 @@ final class AetherPlayer {
     // 回前台重建会按当时的系统状态同步（见 `reloadVideo`）。
     var options = Self.makeLoadOptions(
       payload: payload, preferences: preferences,
-      matchContentEnabled: DisplayModeGate.currentDisplay?.isDisplayCriteriaMatchingEnabled ?? true,
+      matchContentEnabled: DisplayModeGate.matchContentEnabled,
       usesEmbeddedSubtitleStyle: subtitleStyle.prefersEmbedded,
       recognizesBitmapSubtitleText: UIAccessibility.isVoiceOverRunning)
     options.audioDelaySeconds = next.audioDelay
@@ -940,7 +964,7 @@ final class AetherPlayer {
   }
 
   /// 换条目：停住当前画面，交给下一次载入原位替换。原生解码（`VideoRoute.loopback`/`.remoteBypass`）旧画面保留到新条目就绪、不出黑帧；
-  /// 软件解码（`.software`）不支持原位交接，仍会露黑帧（见 `MediaSession.coverUntilStartupSettles` 的边界说明）。
+  /// 软件解码（`.software`）不支持原位交接，新条目就绪前可能短暂黑屏。
   /// 引擎的原位交接不暂停播放，旧条目会一直播到新条目替换，这里先停住。
   func handOverForItemReplacement() {
     // 与 stop 一致：还在途的旧载入不再返回发布，避免它抢在新条目载入前写回旧状态。
@@ -960,6 +984,7 @@ final class AetherPlayer {
 
   /// 换下当前载入：在途的载入不再返回发布，等待中的跳转按失败结束，单次载入的状态整份换成 `next`。
   private func begin(_ next: ActiveLoad, presentation nextPresentation: LoadPresentation) {
+    active.startupWait?.cancel()
     active.videoReader?.retire()
     loadTask?.cancel()
     loadTask = nil
@@ -1733,8 +1758,13 @@ final class AetherPlayer {
     }
     // `@Published` 在赋值前发出新值：这里只用传进来的值，或合并到下一轮主线程再读引擎。
     receive(signals.state) { $0.engineStateWillChange(to: $1) }
+    receive(signals.startupProgress) { player, progress in
+      player.presentation.startupStage = progress?.stage
+    }
     receive(signals.isSessionReady) { player, ready in
       player.active.isSessionReady = ready
+      // 引擎可以在同一轮内拆除并重建会话，新画面不能沿用旧会话的截止时间。
+      if !ready { player.cancelStartupWait() }
       player.scheduleUpdate()
     }
     receive(signals.duration) { player, duration in
@@ -1852,10 +1882,16 @@ final class AetherPlayer {
       guard let engine else { return }
       player.subtitleLoadingDidChange(isLoading, on: engine)
     }
+    NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] _ in self?.cancelStartupWait() }
+      .store(in: &subscriptions)
     NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in
-        guard let self, !self.active.isFailureReported, self.needsVideoRestore else { return }
+        guard let self, !self.active.isFailureReported else { return }
+        self.scheduleUpdate()
+        guard self.needsVideoRestore else { return }
         if self.active.resumeIntent == nil { self.active.resumeIntent = false }
         self.resumeIfNeeded()
       }
@@ -1882,9 +1918,8 @@ final class AetherPlayer {
 
   /// 引擎在同一次赋值里先改解码方式、再发换算好的章节；合并到下一轮主线程再发事件，界面读到的是两样都更新后的值。
   private func videoRouteDidChange(_ route: VideoRoute) {
-    let next = route != .none
-    guard next != active.hasVideoRoute else { return }
-    active.hasVideoRoute = next
+    guard route != active.videoRoute else { return }
+    active.videoRoute = route
     scheduleUpdate()
   }
 
@@ -1920,6 +1955,7 @@ final class AetherPlayer {
     status = next
     isPlaying = next == .playing
     emit(.statusChanged(next))
+    if !active.hasFirstFrame || active.videoRoute == .remoteBypass { scheduleUpdate() }
   }
 
   private func engineStateWillChange(to state: PlaybackState) {
@@ -1959,6 +1995,11 @@ final class AetherPlayer {
     if active.returnedAt == nil { active.returnedAt = .now }
     if case .error(let message) = engine.state {
       reportFailure(Self.failure(engine.errorInfo, message: message), generation: loadGeneration)
+      return
+    }
+    // 即使没有请求纯音频，探测不到视频轨时引擎也会自动走音频路线。
+    if engine.playbackBackend == .audio {
+      failStartup(kind: PlaybackFailureMessage.missingVideoKind)
       return
     }
     if case .id(let requested) = active.payload?.discTitle, presentation.selectedDiscTitleID != requested {
@@ -2001,6 +2042,47 @@ final class AetherPlayer {
     scheduleUpdate()
   }
 
+  /// 当前管线就绪后才开始计时。同片重载可以保留首次起播时间，但需要重新等待播放。
+  private var isWaitingForPlaybackStart: Bool {
+    guard active.isReturned, active.isSessionReady, !active.isFailureReported,
+      !isSeeking, !isAwaitingDisplaySwitch, UIApplication.shared.applicationState == .active
+    else { return false }
+    switch status {
+    case .playing, .paused: return !active.hasFirstFrame
+    // 远端 HLS 可以已有画面但仍在等待 AVPlayer 开始播放，首帧到达不重置这段等待。
+    case .loading: return active.videoRoute == .remoteBypass
+    case .idle, .seeking, .ended, .failed: return false
+    }
+  }
+
+  private func updateStartupWait() {
+    guard isWaitingForPlaybackStart else {
+      cancelStartupWait()
+      return
+    }
+    guard active.startupWait == nil else { return }
+    active.startupWait = Task { [weak self, generation, startupTimeout] in
+      guard (try? await Task.sleep(for: startupTimeout)) != nil, !Task.isCancelled,
+        let self, self.generation == generation else { return }
+      self.active.startupWait = nil
+      guard self.isWaitingForPlaybackStart else { return }
+      self.failStartup(kind: self.active.hasFirstFrame
+        ? PlaybackFailureMessage.playbackStartTimeoutKind : PlaybackFailureMessage.firstFrameTimeoutKind)
+    }
+  }
+
+  private func cancelStartupWait() {
+    active.startupWait?.cancel()
+    active.startupWait = nil
+  }
+
+  private func failStartup(kind: String) {
+    // 自动换版还要重新解析地址。先停掉仍在出声的引擎，保留本次载入的编号交给会话处理失败。
+    reportFailure(PlaybackFailure(kind: kind, message: kind), generation: generation)
+    engine?.stop(resetDisplayCriteria: false)
+    setStatus(.failed)
+  }
+
   private func loadDidFail(_ error: any Error, generation loadGeneration: UInt64) {
     guard loadGeneration == generation else { return }
     releaseRetiredFiles()
@@ -2010,6 +2092,7 @@ final class AetherPlayer {
 
   private func reportFailure(_ failure: PlaybackFailure, generation failedGeneration: UInt64) {
     guard failedGeneration == generation, !active.isFailureReported else { return }
+    cancelStartupWait()
     active.isFailureReported = true
     post(.failed(active.videoReader?.failure ?? failure), generation: failedGeneration)
   }
@@ -2034,6 +2117,7 @@ final class AetherPlayer {
           self.presentation.discScan = nil
         }
         #endif
+        self.updateStartupWait()
         self.refreshVideoSize()
         self.confirmAudioIfReady()
         self.resumeIfNeeded()

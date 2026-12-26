@@ -6,61 +6,66 @@ import UIKit
 // Swiftfin 界面读写的是它自己的 `MediaSession`（依赖 Jellyfin），这里按同名提供只实现界面用到成员的适配对象，
 // 底层是 `PlaybackSession` 与它创建的 `AetherPlayer`；条目、章节等数据类型见 SwiftfinPlayerModels.swift。
 
-/// 应用内的全屏播放界面。播放中换集、换版本只替换会话里的条目，界面不重建。
-/// `MediaSession` 在界面出现时创建一次：外层状态变化会让 SwiftUI 反复执行本视图的 init，
-/// 在 init 里创建会每次多建一套再丢掉。
+/// 从播放请求被接受到结束都由同一个全屏界面呈现。会话准备好后在转圈下方挂载视频。
 struct InAppPlaybackScreen: View {
-  let session: PlaybackSession
-  let onExit: MediaSession.Exit
-  let onSwitchItem: MediaSession.SwitchItem
+  @ObservedObject var coordinator: PlaybackCoordinator
+  let request: PlaybackCoordinator.Presentation
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var hasAppeared = false
   @State private var mediaSession: MediaSession?
-  @FocusState private var isStartupCoverFocused: Bool
-
-  init(
-    session: PlaybackSession,
-    onExit: @escaping MediaSession.Exit,
-    onSwitchItem: @escaping MediaSession.SwitchItem
-  ) {
-    self.session = session
-    self.onExit = onExit
-    self.onSwitchItem = onSwitchItem
-  }
-
-  /// 起播遮挡；会话建好前也算在准备。
-  private var startupCover: StartupCover? {
-    guard let mediaSession else { return .loading }
-    return mediaSession.startupCover
-  }
-
-  /// 播放器正被起播黑屏或中断弹窗遮住，底层退出焦点与无障碍树，避免黑屏等待期间误触。
-  private var isPlayerCovered: Bool {
-    mediaSession?.isPlayerCovered ?? true
-  }
+  @FocusState private var isLoadingFocused: Bool
 
   var body: some View {
     ZStack {
-      if let mediaSession {
+      if let mediaSession, coordinator.session === mediaSession.session {
         VideoPlayer(mediaSession: mediaSession)
-          .disabled(isPlayerCovered)
-          .accessibilityHidden(isPlayerCovered)
+          .disabled(mediaSession.isPlayerCovered)
+          .accessibilityHidden(mediaSession.isPlayerCovered)
       }
-      // 和外层起播前的黑屏是同一个样子，播放器盖上来时看不出换了一层；从第一帧起就在，中途不换视图。
-      // 揭开不带过渡，直接出画面。遮挡期间焦点停在这里接返回键，按一次直接退出。
-      if let startupCover {
-        PlaybackLoadingScreen(showsIndicator: startupCover == .loading)
-          .focusable(true)
+      if coordinator.presentation?.id == request.id,
+        coordinator.session == nil || mediaSession?.isWaitingForFirstFrame != false
+      {
+        PlaybackLoadingScreen(
+          showsIndicator: coordinator.bindingConfirmation == nil && coordinator.failure == nil,
+          message: mediaSession?.enginePlayer.startupMessage ?? AetherPlayer.preparingMessage,
+          failureMessage: coordinator.resolvingFailureMessage)
+          .focusable()
           .focusEffectDisabled()
-          .focused($isStartupCoverFocused)
-          .onAppear { isStartupCoverFocused = true }
+          .focused($isLoadingFocused)
+          .onAppear { isLoadingFocused = true }
           .onExitCommand {
-            if let mediaSession {
+            guard coordinator.bindingConfirmation == nil, coordinator.failure == nil else { return }
+            if let mediaSession, coordinator.session === mediaSession.session {
               mediaSession.stop()
             } else {
-              onExit(nil)
+              coordinator.dismissPresentation(request)
             }
           }
-          .transition(.asymmetric(insertion: .opacity, removal: .identity))
       }
+    }
+    // 只在首次进全屏时淡入，解析和挂载播放器不等动画结束。
+    .opacity(hasAppeared || reduceMotion ? 1 : 0)
+    .onAppear {
+      withAnimation(.easeInOut(duration: 0.35)) { hasAppeared = true }
+    }
+    .modifier(PlaybackPrompts(coordinator: coordinator, request: request))
+    .onChange(of: mediaSession?.isWaitingForFirstFrame) { _, waiting in
+      if waiting == false, mediaSession?.interruptionMessage == nil {
+        request.log("首帧就绪，撤下加载界面")
+      }
+    }
+    .onDisappear { request.log("全屏界面退出") }
+    .onChange(of: coordinator.session?.id, initial: true) {
+      guard coordinator.presentation?.id == request.id else { return }
+      guard let session = coordinator.session else {
+        mediaSession = nil
+        return
+      }
+      let coordinator = coordinator
+      mediaSession = MediaSession(
+        session: session,
+        onExit: { coordinator.endSession(session, notice: $0) },
+        onSwitchItem: { coordinator.switchItem($0, in: session, completion: $1) })
     }
     // 和 App 里其他面板一样用 Sheet，底下停着的播放器由系统压暗。返回键关闭 Sheet 就是退出播放；
     // 重试成功时会话清掉中断，Sheet 随之收起，不经过这里的 set。
@@ -74,10 +79,6 @@ struct InAppPlaybackScreen: View {
       if let mediaSession {
         PlaybackInterruptionView(mediaSession: mediaSession)
       }
-    }
-    .onAppear {
-      guard mediaSession == nil else { return }
-      mediaSession = MediaSession(session: session, onExit: onExit, onSwitchItem: onSwitchItem)
     }
   }
 }
@@ -260,17 +261,16 @@ final class MediaSession {
   private(set) var interruptedItem: MediaPlayerItem?
   /// 中断面板收起期间播放条目可能已经替换，显示时间沿用发生中断时的累计时间轴。
   private(set) var interruptionElapsed: Duration = .zero
-  /// 起播遮挡：从起播到首帧备好整屏盖住（见 `coverUntilStartupSettles`），nil 是已揭开。只是遮挡，不影响播放。
-  private(set) var startupCover: StartupCover? = .loading
+  /// 只在首次起播时盖住播放界面。揭开后换集、换版本保留当前画面和控制条。
+  private(set) var isWaitingForFirstFrame = true
   /// 起播遮挡或中断面板盖在播放器上：底层播放界面不接焦点、按键和无障碍，提示也等揭开后再出。
   var isPlayerCovered: Bool {
-    startupCover != nil || interruptionMessage != nil
+    isWaitingForFirstFrame || interruptionMessage != nil
   }
   /// 当前文件的提示。起播遮挡揭开前，换版和分段提示可能先后到达。
   private(set) var playbackNotice: String?
 
   @ObservationIgnored private let playerAdapter: AetherPlayerAdapter
-  @ObservationIgnored private let startupTiming: DisplayModeGate.Timing
   @ObservationIgnored private let onExit: Exit
   @ObservationIgnored private let onSwitchItem: SwitchItem
   @ObservationIgnored private var pendingPlaybackStatus: PlaybackRequestStatus?
@@ -281,7 +281,6 @@ final class MediaSession {
   @ObservationIgnored private var positionObservation: AnyCancellable?
   @ObservationIgnored private var itemObservations: [AnyCancellable] = []
   @ObservationIgnored private var queueObservation: AnyCancellable?
-  @ObservationIgnored private var displayTask: Task<Void, Never>?
   /// 播完时重新查下一集。
   @ObservationIgnored private var nextLookupTask: Task<Void, Never>?
   /// 当前条目已经播完（之后要么接着播下一集，要么退出）。这时换集失败，就没有画面可以留在原处。
@@ -289,12 +288,10 @@ final class MediaSession {
 
   init(
     session: PlaybackSession,
-    startupTiming: DisplayModeGate.Timing = DisplayModeGate.Timing(),
     onExit: @escaping Exit,
     onSwitchItem: @escaping SwitchItem
   ) {
     self.session = session
-    self.startupTiming = startupTiming
     self.onExit = onExit
     self.onSwitchItem = onSwitchItem
     let player = session.makePlayer()
@@ -439,38 +436,7 @@ final class MediaSession {
     session.start(autoplay: playbackRequestStatus == .playing) { [weak playbackItem] parts in
       playbackItem?.parts = parts
     }
-    coverUntilStartupSettles()
     refreshPlaybackState()
-  }
-
-  /// 从起播到首帧备好整屏盖住（Apple TV App 的做法）：准备期间黑底转圈；开了「匹配内容」时电视切换显示模式期间纯黑。
-  /// 引擎切完才开播，开播且首帧备好就揭开。原生解码的首帧通常在开播前就已备好，声音和画面几乎同时出来；
-  /// 首帧晚于开播时，声音最多领先解码出首帧的这点时间。只是遮挡，播放照常进行。
-  /// 播放中换集、换版本不盖：保留当前画面和控制条，加载状态由控制条上的转圈表示。
-  /// 边界：原位交接保留旧画面只对原生解码（`VideoRoute.loopback`/`.remoteBypass`）成立；软件解码（`.software`）
-  /// 不支持原位交接，引擎会释放软件播放器露出黑帧。换到不同格式（如 SDR↔HDR）时显示模式切换的约 1 秒 HDMI 黑屏也会露出。
-  /// 这两种黑帧因这里不盖遮挡而直接可见（已知取舍，暂不处理）。
-  private func coverUntilStartupSettles() {
-    displayTask?.cancel()
-    // 遮挡揭开后换集：不再整屏盖住，否则控制条和进度条会一起被盖没。
-    guard startupCover != nil else { return }
-    startupCover = .loading
-    let display = DisplayModeGate.currentDisplay
-    let timing = startupTiming
-    displayTask = Task { [weak self] in
-      await DisplayModeGate.wait(
-        for: display,
-        timing: timing,
-        show: { [weak self] cover in self?.startupCover = cover },
-        isPlayerSettled: { [weak self] in
-          guard let self else { return true }
-          return DisplayModeGate.isSettled(
-            status: self.enginePlayer.status, hasFirstFrame: self.enginePlayer.hasFirstFrame,
-            isAwaitingDisplaySwitch: self.enginePlayer.isAwaitingDisplaySwitch)
-        })
-      guard let self, !Task.isCancelled else { return }
-      self.startupCover = nil
-    }
   }
 
   /// 退出播放。可重复调用；实际停止、显示模式还原和进度上报由外部的退出闭包（结束 `PlaybackSession`）完成。
@@ -485,15 +451,11 @@ final class MediaSession {
     interruptedItem = nil
     nextLookupTask?.cancel()
     nextLookupTask = nil
-    displayTask?.cancel()
-    displayTask = nil
     cancelPendingSeek()
     eventObservation = nil
     positionObservation = nil
     itemObservations.removeAll()
     queueObservation = nil
-    // 起播遮挡还在时退出：播放器收起期间只留纯黑，不再转圈。
-    if startupCover != nil { startupCover = .blank }
     onExit(notice)
   }
 
@@ -831,9 +793,7 @@ final class MediaSession {
     interruptionAction = nil
     nextLookupTask?.cancel()
     nextLookupTask = nil
-    displayTask?.cancel()
-    displayTask = nil
-    startupCover = nil
+    isWaitingForFirstFrame = false
     cancelPendingSeek()
     pendingPlaybackStatus = nil
     isSwitchingItem = false
@@ -1015,6 +975,13 @@ final class MediaSession {
 
   /// 从播放器读一次就绪、可跳转、缓冲与时长；没变就不写，避免界面重建。
   private func refreshPlaybackState() {
+    // 首帧、播放状态和显示模式等待结束都会发来播放器事件，无需轮询或另设超时。
+    if isWaitingForFirstFrame, DisplayModeGate.canRevealVideo(
+      status: enginePlayer.status, hasFirstFrame: enginePlayer.hasFirstFrame,
+      isAwaitingDisplaySwitch: enginePlayer.isAwaitingDisplaySwitch)
+    {
+      isWaitingForFirstFrame = false
+    }
     let duration = enginePlayer.duration
     let next = PlaybackState(
       isReady: hasStarted && enginePlayer.isPlaybackReady,

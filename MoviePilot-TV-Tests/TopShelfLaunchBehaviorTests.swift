@@ -1952,9 +1952,11 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertFalse(model.isPreparingStartupSession)
     XCTAssertNil(PresentationReadyAction.firstPresentedModal())
     let coordinator = manager.current.sessionScope.playbackCoordinator
-    coordinator.failure = .init(message: "播放失败", libraryAppURL: URL(string: "https://library.local/"))
-    await waitUntil(timeout: 3) { coordinator.failure == nil && PresentationReadyAction.isModalPresenting }
-    XCTAssertNil(coordinator.failure, "界面已经接收失败提示")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.2")
+    coordinator.play(media: nil) { throw PlaybackError.disabledInSettings }
+    await waitUntil(timeout: 3) { host.presentedViewController?.presentedViewController != nil }
+    XCTAssertNotNil(coordinator.failure, "全屏界面确认错误之前不能提前退出")
+    XCTAssertNotNil(host.presentedViewController?.presentedViewController, "错误弹窗在本次起播界面中显示")
     XCTAssertTrue(PresentationReadyAction.isModalPresenting)
     XCTAssertEqual(
       model.handleTopShelfURL(try TopShelfDeepLink.url(for: payload(origin: .explore)), router: router), .accepted)

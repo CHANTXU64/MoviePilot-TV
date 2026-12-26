@@ -668,7 +668,7 @@ private struct EpisodeBrowser: View {
       else { return }
       appliedHint = hint
     }
-    // 起播的那一集：盖播放器前交回焦点，准备期取消时补写回来。
+    // 播放结束或取消后回到起播的那一集。
     .playbackFocusReturn(
       $focusRestore, focused: focus, focus: $focus, isEnabled: allowsRequests,
       match: { target in

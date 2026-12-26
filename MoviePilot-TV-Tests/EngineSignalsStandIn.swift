@@ -18,6 +18,7 @@ final class EngineSignalsStandIn {
 
   @Published private(set) var state: PlaybackState = .idle
   @Published private(set) var isSessionReady = false
+  @Published var startupProgress: StartupProgress?
   /// 片长（秒）。引擎每次载入先归零，读到文件后再报。
   @Published var duration: Double = 0
   /// 首帧已经可以显示。引擎每次载入与会话就绪一起复位。
@@ -51,6 +52,7 @@ final class EngineSignalsStandIn {
   var signals: AetherPlayer.EngineSignals {
     AetherPlayer.EngineSignals(
       state: $state.eraseToAnyPublisher(), isSessionReady: $isSessionReady.eraseToAnyPublisher(),
+      startupProgress: $startupProgress.eraseToAnyPublisher(),
       duration: $duration.eraseToAnyPublisher(), hasFirstFrame: $hasFirstFrame.eraseToAnyPublisher(),
       isSeeking: $isSeeking.eraseToAnyPublisher(), videoRoute: $videoRoute.eraseToAnyPublisher(),
       activeAudioTrackIndex: $activeAudioTrackIndex.eraseToAnyPublisher(),
@@ -103,6 +105,12 @@ final class EngineSignalsStandIn {
     videoRoute = .none
     state = .loading
     mediaChapters = []
+  }
+
+  /// AVPlayer 已经就绪，仍在等首段，尚未发布 playing。
+  func becomeReadyWhileLoading() {
+    state = .loading
+    isSessionReady = true
   }
 
   /// 暂停方式载入（回前台时原本暂停着）：会话就绪时状态直接落到 `.paused`，这时解码方式还没定下，

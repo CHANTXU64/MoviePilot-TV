@@ -667,7 +667,7 @@ private struct MediaSectionView: View {
       }
     }
     .focusLiftRow(cardImageSize: cardImageSize)
-    // 起播的卡：盖播放器前交回焦点，准备期取消时补写回来（卡被刷掉就交给系统）。
+    // 播放结束或取消后回到起播的卡，卡被刷掉就交给系统。
     .playbackFocusReturn(
       $focusRestore, focused: focusedItemId, focus: $focusedItemId,
       canRestore: { id in items.contains(where: { $0.id == id }) },

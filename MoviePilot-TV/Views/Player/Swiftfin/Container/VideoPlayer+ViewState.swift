@@ -657,14 +657,14 @@ extension VideoPlayer {
                 } onChange: { [weak self] status in
                     guard let self else { return }
 
-                    if status == .paused, presentation == .hidden, self.mediaSession?.startupCover == nil {
+                    if status == .paused, presentation == .hidden, self.mediaSession?.isWaitingForFirstFrame != true {
                         showControls()
                     }
 
                     refreshAutoDismiss()
                 },
                 ObservationToken { [weak mediaSession] in
-                    (mediaSession?.activity, mediaSession?.canSeek == true, mediaSession?.startupCover != nil)
+                    (mediaSession?.activity, mediaSession?.canSeek == true, mediaSession?.isWaitingForFirstFrame == true)
                 } onChange: { [weak self] state in
                     guard let self else { return }
 
@@ -720,11 +720,11 @@ extension VideoPlayer {
         }
 
         /// 起播遮挡撤下后执行一次初始控制条展示：遮挡仍在时等待；遮挡撤下时若已中断、已停止，
-        /// 或仍在加载中（如遮挡超时，由 `progressReveal` 接管露出进度条）则不改写当前形态。
+        /// 或仍在加载中（由 `progressReveal` 接管露出进度条）则不改写当前形态。
         func revealInitialControlsIfNeeded() {
             guard !hasCompletedInitialReveal,
                   let mediaSession,
-                  mediaSession.startupCover == nil
+                  !mediaSession.isWaitingForFirstFrame
             else { return }
 
             hasCompletedInitialReveal = true
@@ -759,7 +759,7 @@ extension VideoPlayer {
         }
 
         /// 起播遮挡撤下后、控制条隐藏期间遇到加载或缓冲时，是否自动露出进度条显示转圈/缓冲环：
-        /// `.loading`（如起播遮挡超时或回前台重建）立刻露出；`.buffering` 延迟片刻仍未恢复再露出，避免瞬时抖动闪烁。
+        /// `.loading`（如回前台重建）立刻露出；`.buffering` 延迟片刻仍未恢复再露出，避免瞬时抖动闪烁。
         /// 已经显示进度条、控制条，或用户正在浏览补充面板时不动，不强行打断面板。
         static func progressReveal(
             for activity: MediaSession.Activity?,
@@ -933,7 +933,7 @@ extension VideoPlayer {
                           Self.progressReveal(
                               for: self.mediaSession?.activity,
                               from: self.presentation,
-                              isStartupCovered: self.mediaSession?.startupCover != nil
+                              isStartupCovered: self.mediaSession?.isWaitingForFirstFrame == true
                           ) == .delayed
                     else { return }
 
@@ -944,7 +944,7 @@ extension VideoPlayer {
         }
 
         private func syncSeekingIndicator() {
-            guard mediaSession?.activity == .seeking, !isScrubbing, mediaSession?.startupCover == nil else {
+            guard mediaSession?.activity == .seeking, !isScrubbing, mediaSession?.isWaitingForFirstFrame != true else {
                 seekIndicatorTask?.cancel()
                 seekIndicatorTask = nil
                 if showsSeekingIndicator {
@@ -961,7 +961,7 @@ extension VideoPlayer {
                 guard !Task.isCancelled, let self,
                       self.mediaSession?.activity == .seeking,
                       !self.isScrubbing,
-                      self.mediaSession?.startupCover == nil
+                      self.mediaSession?.isWaitingForFirstFrame != true
                 else { return }
 
                 self.seekIndicatorTask = nil
