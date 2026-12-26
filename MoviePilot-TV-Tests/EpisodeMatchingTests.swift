@@ -172,6 +172,33 @@ final class EpisodeMatchingTests: XCTestCase {
     XCTAssertEqual(ambiguous.uncertainEpisodes(tmdbEpisodeID: 101).map(\.item.id), ["a", "b"])
   }
 
+  func testSharedMountSuffixCorroboratesOnlyTheSameNativeSingleEpisode() throws {
+    let files = (1...2).map { (number: Int) in
+      file("f\(number)", episode: number, path: "/emby/Show/Season 1/E0\(number).mkv", seriesID: "s")
+    }
+    let paths = Set((1...2).map { "/data/Show/Season 1/E0\($0).mkv" })
+    func matched(_ records: [EpisodeTransferRecord]) -> ServerEpisodeIndex {
+      ServerEpisodeIndex(serverName: "emby", hasSeries: true, episodes: files, lists: lists,
+        history: .init(records: records, paths: paths))
+    }
+    let records = (1...2).map { record("/mp/Show/Season 1/E0\($0).mkv", episodes: "E0\($0)") }
+    let result = matched(records)
+    for id in [101, 102] {
+      let entry = EpisodeEntry(availability: result.availability(of: id))
+      XCTAssertEqual(entry.primaryAction, .play)
+      XCTAssertTrue(result.confirmedEpisodes(tmdbEpisodeID: id).isEmpty)
+      XCTAssertNotNil(result.playableEpisode(tmdbEpisodeID: id))
+      XCTAssertEqual(EpisodeEntry(availability: result.forDisplay(group: "g").availability(of: id)).primaryAction, .openPanel)
+    }
+    let path = "/mp/Show/Season 1/E01.mkv"
+    for conflict in [record(path, episodes: "E02"), record(path, episodes: "E01-E02"),
+      record(path, episodes: "E01", group: "g1")] {
+      let tied = matched(records + [conflict])
+      XCTAssertEqual(EpisodeEntry(availability: tied.availability(of: 101)).primaryAction, .openPanel)
+      XCTAssertNil(tied.coverageByFile["f1"])
+    }
+  }
+
   func testCombinedEpisodeUsesOnlyUniqueMatchingFilenameAcrossMounts() {
     let pair = file("pair", episode: 3, path: "/media/Show/E03.mkv")
     let record = record("/mp/Show/E03.mkv", episodes: "E03-E04")
@@ -336,6 +363,16 @@ final class EpisodeMatchingTests: XCTestCase {
 
   @MainActor
   func testSeasonWithoutHistoryUsesItsOwnSeriesGroupAndQueuesTheNextFile() async throws {
+    try await checkSeasonWithoutHistory(budget: 2)
+  }
+
+  @MainActor
+  func testSeasonWithoutHistoryKeepsCompletePrefixGroupWhenBroaderSearchIsTruncated() async throws {
+    try await checkSeasonWithoutHistory(budget: 1)
+  }
+
+  @MainActor
+  private func checkSeasonWithoutHistory(budget: Int) async throws {
     let files = [
       file("anchor", episode: 1, path: "/show/S01/E01.mkv", seriesID: "A"),
       file("next", season: 2, episode: 1, path: "/show/S02/E01.mkv", seriesID: "A"),
@@ -349,7 +386,13 @@ final class EpisodeMatchingTests: XCTestCase {
           return key.episodeGroup == "g1" ? group : [TmdbEpisode(id: 201, episodeNumber: 1, seasonNumber: 2)]
         }
         return self.lists[key] ?? []
-      }, seasons: { _ in [1, 2] }, transferRecords: { _ in .init(records: [record]) })
+      }, seasons: { _ in [1, 2] }, transferRecords: { _ in
+        let batch = try await TransferRecordQuery.readBatch(
+          queries: ["show*", "show"], tmdbID: 100, previous: [:], pageSize: 50, budget: .init(budget)
+        ) { query, _ in query == "show*" ? ([record], 1) : ([], 0) }
+        XCTAssertEqual(batch.complete, budget == 2)
+        return EpisodeTransferEvidence(batch: batch, prefixes: ["show*"], paths: [])
+      })
     let index = try await EpisodeMatchLoader.index(
       serverName: "emby", hasSeries: true, episodes: files, incompleteReason: nil, sources: sources, describe: { _ in "失败" })
     XCTAssertEqual(index.uncertainEpisodes(tmdbEpisodeID: 106).map(\.item.id), ["next"])
@@ -463,9 +506,11 @@ final class EpisodeMatchingTests: XCTestCase {
       serverName: "emby", hasSeries: true, episodes: files, incompleteReason: nil, sources: sources, describe: { _ in "502" })
     XCTAssertEqual(result.confirmedEpisodes(tmdbEpisodeID: 104).map(\.id), ["a"])
     XCTAssertNil(result.playableEpisode(tmdbEpisodeID: 101))
-    XCTAssertEqual(result.playableEpisode(tmdbEpisodeID: 102)?.id, "b", "记录未读全，邻集仍按原生季集号对应")
-    XCTAssertNil(result.playableEpisode(tmdbEpisodeID: 105))
-    XCTAssertTrue(result.availability(of: 105).allowsTrial)
+    XCTAssertNil(result.playableEpisode(tmdbEpisodeID: 102), "同一文件不能同时分配给两套顺序的不同单集")
+    XCTAssertTrue(result.confirmedEpisodes(tmdbEpisodeID: 105).isEmpty)
+    XCTAssertEqual(result.uncertainEpisodes(tmdbEpisodeID: 105).map(\.item.id), ["b"])
+    XCTAssertEqual(result.playableEpisode(tmdbEpisodeID: 105)?.id, "b")
+    XCTAssertFalse(result.availability(of: 105).allowsTrial)
   }
 
   @MainActor
@@ -504,6 +549,31 @@ final class EpisodeMatchingTests: XCTestCase {
       XCTAssertEqual(result.playableEpisode(tmdbEpisodeID: 102)?.id, "f2")
       XCTAssertEqual(result.availability(of: 151).allowsTrial, gap == nil)
     }
+  }
+
+  @MainActor
+  func testPartialHistoryUsesConsistentDirectoryNumberingWithoutClaimingTheFile() async throws {
+    let files = (1...3).map { (number: Int) in
+      file("part\(number)", season: 2, episode: number, path: "/show/S02/E0\(number).mkv", seriesID: "show")
+    }
+    let records = (1...2).map {
+      record("/show/S02/E0\($0).mkv", season: "S02", episodes: "E0\($0)", group: "g1")
+    }
+    let group = (1...3).map { TmdbEpisode(id: 103 + $0, episodeNumber: $0, seasonNumber: 1) }
+    let result = try await EpisodeMatchLoader.index(
+      serverName: "emby", hasSeries: true, episodes: files, incompleteReason: nil,
+      sources: .init(
+        seasonList: { key in key == EpisodeListKey(episodeGroup: "g1", season: 2) ? group : [] },
+        seasons: { _ in [1] }, transferRecords: { _ in .init(records: records, complete: false) }),
+      describe: { _ in "失败" })
+    let target = MoviePilotEpisode.list(group, season: 2)[2]
+    XCTAssertEqual(result.uncertainEpisodes(tmdbEpisodeID: 106).map(\.item.id), ["part3"])
+    XCTAssertFalse(result.availability(of: 106).allowsTrial)
+    guard case .playable(let next) = EpisodeQueueStatus.resolve(target, current: .loaded(result), others: []) else {
+      return XCTFail("同目录有一致的编号依据，应能接着播")
+    }
+    XCTAssertEqual(next.id, "part3")
+    XCTAssertEqual(EpisodeEntry(availability: result.availability(of: 106)).primaryAction, .openPanel)
   }
 
   func testPartialHistoryContradictionsFallBackToNativeNumbers() throws {

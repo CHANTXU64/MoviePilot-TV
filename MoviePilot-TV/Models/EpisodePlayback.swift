@@ -1045,7 +1045,7 @@ nonisolated enum SeriesContinuation {
         }
         return playOrPanel(position)
       }
-      /// 没看过或全看完：从最早能播的一集开始。只略过确定不在服务器上的集，其他还不能播的停在那一集；不跨过没读到的季。
+      /// 没看过或全看完时寻找最早能播的文件。媒体库只列出部分文件时仍可开始，不跨过未读取的 TMDB 季。
       func start() -> Choice {
         let regular = entries.indices.filter { entries[$0].episode.seasonNumber > 0 }
         // 正片季一季都没读到（只读到特别篇）：不当成只有特别篇的剧。
@@ -1062,7 +1062,14 @@ nonisolated enum SeriesContinuation {
           }
           previousSeason = season
           if plays(position) { return .start(entries[position].episode, season: entries[position].season) }
-          if availability(position) != .notOnServer { return .openPanel(entries[position].episode) }
+          let entry = entries[position].episode
+          switch availability(position) {
+          case .notOnServer: continue
+          case .failed:
+            if let id = entry.tmdbEpisodeID, index?.canStartPastGap(id) == true { continue }
+            return .openPanel(entry)
+          default: return .openPanel(entry)
+          }
         }
         if !regular.isEmpty, skipsUnreadSeason(after: previousSeason, before: nil) { return .explain(.seasonListUnreadable) }
         return .openPanel(entries[pool[0]].episode)

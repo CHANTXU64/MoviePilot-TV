@@ -27,24 +27,9 @@ nonisolated struct ServerEpisodeRead: Sendable {
     gaps.contains { $0.kind == .conflictingIDs } || (!gaps.isEmpty && !items.contains { $0.hasFile })
   }
 
-  /// 先合入本机待写进度与分卷。列表不全时仍可播放已知首集、续播文件或紧邻的下一集。
-  /// 详情页有 TMDB 集表时还可以定位页外下一集，再按目标核对。直接播放整剧不能回绕到首集。
-  static func checkContinuation(
-    _ items: [ServerMediaItem], gaps: [Gap], canLocateNext: Bool = false
-  ) throws {
-    guard let gap = gaps.first else { return }
-    guard !blocksKnownFile(items, gaps: gaps) else { throw PlaybackError.episodeUnavailable(gap.reason) }
-    let next = PlaybackEpisodeProgress.upNext(in: items)
-    if next?.resumes == true { return }
-    if let watched = PlaybackEpisodeProgress.lastWatched(in: items) {
-      if canLocateNext, gaps.allSatisfy({ $0.kind == .possibleNextPage }) { return }
-      if let file = next?.episode, let season = watched.seasonNumber, file.seasonNumber == season,
-        let last = watched.episodeNumberEnd ?? watched.episodeNumber, last < Int.max,
-        file.episodeNumber == last + 1 { return }
-    } else if let first = PlaybackEpisodeOrder.firstEpisode(in: items),
-      first.seasonNumber == 1, first.episodeNumber == 1 {
-      return
-    }
+  /// 缺页或部分季未读全只影响判缺。已读到的文件仍按观看记录和集列表决定起点。
+  static func checkContinuation(_ items: [ServerMediaItem], gaps: [Gap]) throws {
+    guard blocksKnownFile(items, gaps: gaps), let gap = gaps.first else { return }
     throw PlaybackError.episodeUnavailable(gap.reason)
   }
 

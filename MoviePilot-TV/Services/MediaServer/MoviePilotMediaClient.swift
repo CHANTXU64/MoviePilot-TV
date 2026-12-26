@@ -464,10 +464,10 @@ struct MoviePilotMediaClient: Sendable {
     let seasons = index.supplementalSeasons
     guard !seasons.isEmpty else { return index }
     var result = index
-    if let target, let id = target.tmdbEpisodeID, !index.episodeIDs.contains(id) {
+    // 剧集组的季集号不能拿去查原生映射，已有清单的完整度仍由实际读取结果决定。
+    if context.episodeGroup == nil, let target, let id = target.tmdbEpisodeID, !index.episodeIDs.contains(id) {
       do {
         try checkSeasonMapAccess()
-        guard context.episodeGroup == nil else { throw invalidEpisodes }
         try await verify(target, series: context.tmdbID, in: seasons, forceRefresh: forceRefresh, onGap: onGap)
       } catch {
         try PlaybackServerPool.rethrowIfInterrupted(error)
@@ -478,7 +478,7 @@ struct MoviePilotMediaClient: Sendable {
     guard usesConfiguredSeasonMap else { return result }
     for season in seasons {
       guard let map = scope.items.episodeMaps.cachedValue(for: mapKey(season)) else { continue }
-      if !map.agreesWithListing(season) { result = result.unableToVerifySeason() }
+      if map.compare(to: season) != .same { result = result.unableToVerifySeason() }
       for entry in map.verified.values where entry.series == context.tmdbID {
         if context.episodeGroup == nil || entry.file.tmdbEpisodeID != nil {
           result = result.supplementing(entry.target, with: entry.file)
@@ -499,15 +499,18 @@ struct MoviePilotMediaClient: Sendable {
     for season in candidates {
       let snapshot = try await episodeIDs(in: season, forceRefresh: forceRefresh)
       // 增量映射不会推翻已列出的文件。已有条目发生冲突才撤销旧的整剧动作。
-      guard snapshot.includesListing(season) else {
+      let comparison = snapshot.compare(to: season)
+      switch comparison {
+      case .conflictingIDs:
         if snapshot.notifiedSeries.insert(series).inserted { onGap() }
         throw invalidEpisodes
+      case .incomplete: throw invalidEpisodes
+      case .same, .additional: break
       }
       let map = snapshot.entries
-      let known = season.listed
       guard !map.isEmpty else { throw invalidEpisodes }
       guard let itemID = map[number] else {
-        unresolved = unresolved || capped(map.count) || map.count != known.count
+        unresolved = unresolved || capped(map.count) || comparison == .additional
         continue
       }
       // 详情比季映射更早过期。新核对失败时不能再用旧的文件归属。
@@ -581,9 +584,13 @@ struct MoviePilotMediaClient: Sendable {
       // 整剧续播和直接播放整剧不会经过单集索引，也必须看见已核实的缺口。
       if usesConfiguredSeasonMap {
         for season in result.supplementalSeasons {
-          guard let map = scope.items.episodeMaps.cachedValue(for: mapKey(season)),
-            !map.agreesWithListing(season) else { continue }
-          let kind: ServerEpisodeRead.Gap.Kind = map.includesListing(season) ? .possibleNextPage : .conflictingIDs
+          guard let map = scope.items.episodeMaps.cachedValue(for: mapKey(season)) else { continue }
+          let kind: ServerEpisodeRead.Gap.Kind
+          switch map.compare(to: season) {
+          case .same, .incomplete: continue
+          case .additional: kind = .possibleNextPage
+          case .conflictingIDs: kind = .conflictingIDs
+          }
           result.gaps.append(gap(season.number, "分集清单与按季查询结果不一致", kind: kind))
         }
       }

@@ -30,13 +30,16 @@ final class PlaybackItemCache {
 
     init(_ entries: [Int: String]) { self.entries = entries }
 
-    func includesListing(_ season: ServerEpisodeRead.Season) -> Bool {
-      season.listed.allSatisfy { entries[$0.value] == $0.key }
-    }
+    enum Comparison { case same, additional, incomplete, conflictingIDs }
 
-    func agreesWithListing(_ season: ServerEpisodeRead.Season) -> Bool {
-      // 两边都空只能说明未发现清单矛盾。目标能否判缺仍由 verify 单独核实。
-      entries.count == season.listed.count && includesListing(season)
+    func compare(to season: ServerEpisodeRead.Season) -> Comparison {
+      // 映射每集只返回一份，列表则可能含同集多个版本。
+      let numbers = Set(season.listed.values)
+      for number in numbers {
+        if let mapped = entries[number], season.listed[mapped] != number { return .conflictingIDs }
+      }
+      guard numbers.isSubset(of: entries.keys) else { return .incomplete }
+      return entries.count == numbers.count ? .same : .additional
     }
 
     nonisolated deinit {}

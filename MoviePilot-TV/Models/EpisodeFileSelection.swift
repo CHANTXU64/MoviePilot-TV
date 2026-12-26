@@ -12,6 +12,8 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
   let remembered: Bool
   /// 仅用于确认记忆变更，防止面板打开后同名服务器已更换。
   var presentedInstance: String?
+  var listedSeriesID: String?
+  var ownerID: String? { item.seriesID ?? listedSeriesID }
 
   var confirmed: Bool { match == nil || remembered }
   /// 卡片快捷起播只影响面板提示和启动时复核。是否记录进度由文件本身的冲突决定。
@@ -81,7 +83,7 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
   func stillMatches(_ other: Self) -> Bool {
     if let presentedInstance, let updated = other.presentedInstance, updated != presentedInstance { return false }
     guard id == other.id, destination == other.destination, series == other.series, episode == other.episode,
-      item.seriesID == other.item.seriesID, item.episodeSeasonID == other.item.episodeSeasonID,
+      ownerID == other.ownerID, item.episodeSeasonID == other.item.episodeSeasonID,
       item.seasonNumber == other.item.seasonNumber, item.episodeNumber == other.item.episodeNumber,
       item.episodeNumberEnd == other.item.episodeNumberEnd, item.path == other.item.path,
       coverage == other.coverage, item.externalIDs.allSatisfy({ other.item.externalIDs[$0.key] == $0.value })
@@ -109,7 +111,7 @@ extension ServerEpisodeIndex {
         id: ServerFileRef(server: server.name, itemID: item.id), destination: server.destination, series: series,
         episode: id, item: item, coverage: coverageByFile[item.id] ?? [], match: match,
         remembered: rememberedOrder[id] != nil && confirmedEpisodes(tmdbEpisodeID: id).first?.id == item.id,
-        presentedInstance: presentedInstance))
+        presentedInstance: presentedInstance, listedSeriesID: item.seriesID == nil ? listedSeriesIDs[item.id] : nil))
     }
     for item in confirmedEpisodes(tmdbEpisodeID: id) { append(item, match: numberMatches[item.id]?[id]) }
     for file in additionalCandidates[id].map(orderedCandidates) ?? uncertainEpisodes(tmdbEpisodeID: id) { append(file.item, match: file.match) }
