@@ -150,11 +150,24 @@ nonisolated struct TopShelfSnapshotItem: Codable, Equatable, Sendable {
   let title: String
   let imageRelativePath: String
   let displayURL: URL
-  /// 详情或横图这次没取到，先用列表里的图或海报顶上，下次刷新要重新取。
+  /// 因详情或横图请求失败而暂用海报，半小时后重试。
   var needsImageRetry: Bool? = nil
+  /// 详情正常但没有横图。其他卡片触发的提前刷新不能推迟或提前这张海报的复查。
+  var nextBackdropCheck: Date? = nil
+
+  func isBackdropCheckDue(at date: Date) -> Bool {
+    guard let nextBackdropCheck else { return false }
+    let remaining = nextBackdropCheck.timeIntervalSince(date)
+    return remaining <= 0 || remaining > TopShelfSnapshot.freshness
+  }
+
+  func hasSamePresentation(as other: Self) -> Bool {
+    identifier == other.identifier && title == other.title
+      && imageRelativePath == other.imageRelativePath && displayURL == other.displayURL
+  }
 
   private enum CodingKeys: String, CodingKey {
-    case identifier, title, imageRelativePath, displayURL
+    case identifier, title, imageRelativePath, displayURL, nextBackdropCheck
     /// 沿用旧版本的键名：旧版本用它标记“用的是海报”，升级后这些卡片会重新取横图。
     case needsImageRetry = "backgroundIsPoster"
   }
@@ -176,6 +189,7 @@ nonisolated struct TopShelfSnapshot: Codable, Equatable, Sendable {
   var refreshConfiguration: TopShelfRefreshConfiguration? = nil
 
   func isFresh(at date: Date) -> Bool {
+    guard !items.contains(where: { $0.isBackdropCheckDue(at: date) }) else { return false }
     let isComplete = items.count == Self.maximumItems && !items.contains { $0.needsImageRetry == true }
     let age = date.timeIntervalSince(generatedAt)
     return age >= 0 && age < (isComplete ? Self.freshness : Self.incompleteFreshness)

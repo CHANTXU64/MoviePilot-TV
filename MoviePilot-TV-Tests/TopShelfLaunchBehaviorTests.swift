@@ -1925,6 +1925,45 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertEqual(stack.detailTarget(for: entry)?.tmdb_id, 42)
   }
 
+  func testPlaybackFailureAlertGivesWayToTopShelfCard() async throws {
+    TopShelfLaunchURLProtocol.automaticallyRespondToCurrentUser()
+    let service = makeService(permissions: ["discovery": true, "search": true, "subscribe": true, "manage": true])
+    let manager = service.fixtureManager
+    let model = ContentViewModel(manager: manager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let router = TopShelfNavigationRouter(store: nil)
+    let host = UIHostingController(rootView: ContentView(viewModel: model)
+      .environment(\.scenePhase, .active)
+      .environmentObject(router)
+      .environmentObject(TopShelfManager(manager: manager, store: nil))
+      .environmentObject(NotificationManager(manager: manager)))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+      manager.logout()
+    }
+    await waitUntil(timeout: 3) { !model.isPreparingStartupSession && host.view.window != nil }
+    XCTAssertFalse(model.isPreparingStartupSession)
+    XCTAssertNil(PresentationReadyAction.firstPresentedModal())
+    let coordinator = manager.current.sessionScope.playbackCoordinator
+    coordinator.failure = .init(message: "播放失败", libraryAppURL: URL(string: "https://library.local/"))
+    await waitUntil(timeout: 3) { coordinator.failure == nil && PresentationReadyAction.isModalPresenting }
+    XCTAssertNil(coordinator.failure, "界面已经接收失败提示")
+    XCTAssertTrue(PresentationReadyAction.isModalPresenting)
+    XCTAssertEqual(
+      model.handleTopShelfURL(try TopShelfDeepLink.url(for: payload(origin: .explore)), router: router), .accepted)
+    await waitUntil(timeout: 4) { model.exploreNavigation.path.count == 1 && !model.isOpeningTopShelf }
+    XCTAssertFalse(PresentationReadyAction.isModalPresenting)
+    XCTAssertEqual(model.exploreNavigation.path.count, 1)
+    XCTAssertEqual(model.exploreNavigation.topEntryID, model.topShelfRoute?.id)
+    XCTAssertNil(model.topShelfRejection)
+  }
+
   func testUnclosableAlertGivesUpAfterFiveSecondsAndNextCardStillOpens() async throws {
     let service = makeService()
     let model = ContentViewModel(

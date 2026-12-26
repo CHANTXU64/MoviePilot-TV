@@ -220,6 +220,81 @@ nonisolated func encodeURIComponent(_ value: String) -> String? {
   return value.addingPercentEncoding(withAllowedCharacters: allowed)
 }
 
+/// App 和扩展分别解析各自的图片地址，按同一顺序选图。
+nonisolated struct TopShelfImageSources {
+  struct Backdrop {
+    let url: URL
+    var reduced: URL? = nil
+  }
+
+  let backdrops: [Backdrop]
+  let posters: [URL?]
+  let detailFailed: Bool
+}
+
+extension TopShelfResourcePreparation {
+  nonisolated(nonsending) func prepareCard(
+    identifier: String, title: String, displayURL: URL,
+    previous: TopShelfSnapshot?, at date: Date, cacheKeyPrefix: String,
+    sources: (_ rechecking: Bool) async throws -> TopShelfImageSources,
+    authenticationFailed: (Error) -> Bool,
+    fetch: (URL) async throws -> TopShelfImageResource
+  ) async throws -> TopShelfSnapshotItem? {
+    func item(_ path: String, retry: Bool = false, nextCheck: Date? = nil) -> TopShelfSnapshotItem {
+      TopShelfSnapshotItem(
+        identifier: identifier, title: title, imageRelativePath: path, displayURL: displayURL,
+        needsImageRetry: retry ? true : nil, nextBackdropCheck: nextCheck)
+    }
+
+    let prior = previous?.items.first { $0.identifier == identifier }
+    let rechecking = prior?.needsImageRetry == true || prior?.isBackdropCheckDue(at: date) == true
+    var existingPoster: String?
+    if let prior, try retainImage(prior) {
+      if !rechecking { return item(prior.imageRelativePath, nextCheck: prior.nextBackdropCheck) }
+      existingPoster = prior.imageRelativePath
+    }
+
+    let images = try await sources(rechecking)
+    var attempted = Set<URL>()
+    var lastError: Error?
+    nonisolated(nonsending) func download(_ url: URL) async throws -> String? {
+      try Task.checkCancellation()
+      guard attempted.insert(url).inserted else { return nil }
+      let image: TopShelfImageResource
+      do {
+        image = try await fetch(url)
+      } catch {
+        try Task.checkCancellation()
+        if error is CancellationError || authenticationFailed(error) { throw error }
+        lastError = error
+        return nil
+      }
+      try Task.checkCancellation()
+      return try writeImage(image, cacheKey: cacheKeyPrefix + url.absoluteString)
+    }
+
+    for backdrop in images.backdrops {
+      guard !attempted.contains(backdrop.url) else { continue }
+      if let path = try await download(backdrop.url) { return item(path) }
+      if lastError as? TopShelfImageError == .tooLarge, let reduced = backdrop.reduced,
+        let path = try await download(reduced)
+      {
+        return item(path)
+      }
+    }
+
+    // 只有真实请求失败才缩短整排的刷新周期。正常没有横图的片留到六小时后再查。
+    let retry = images.detailFailed || lastError != nil
+    let nextCheck = retry ? nil : date.addingTimeInterval(TopShelfSnapshot.freshness)
+    if let existingPoster { return item(existingPoster, retry: retry, nextCheck: nextCheck) }
+    for poster in images.posters.compactMap({ $0 }) {
+      if let path = try await download(poster) { return item(path, retry: retry, nextCheck: nextCheck) }
+    }
+    if let lastError { throw lastError }
+    return nil
+  }
+}
+
 nonisolated enum TopShelfImageLoader {
   /// 字节消费和 ImageIO 工作离开 MainActor，避免更新主屏推荐占住详情页交互。
   @concurrent

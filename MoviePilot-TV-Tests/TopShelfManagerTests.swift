@@ -362,6 +362,141 @@ final class TopShelfManagerTests: XCTestCase {
     XCTAssertEqual(notifications, 2)
   }
 
+  func testDistinctListBackdropPrecedesPosterAndMixedRetryKeepsEachDeadline() async throws {
+    let fixture = try ManagerFixture()
+    defer { fixture.cleanup() }
+    let service = makeService(userID: 825, defaults: fixture.defaults)
+    var time = Date()
+    var details: [Int] = []
+    var images: [String] = []
+    var recovered = false
+    let listBackdrops = [1: "list.jpg", 2: "2.jpg", 4: "list4.jpg"]
+    let manager = TopShelfManager(
+      manager: service.fixtureManager, store: fixture.store,
+      fetchSources: { [] },
+      fetchRecommendations: { _ in
+        (1...6).map { (id: Int) in
+          MediaInfo(tmdb_id: id, source: "themoviedb", title: "电影\(id)", type: "电影",
+            poster_path: "https://images.local/p\(id).jpg",
+            backdrop_path: listBackdrops[id].map { "https://images.local/\($0)" })
+        }
+      },
+      fetchDetail: { item in
+        let id = item.tmdb_id!
+        details.append(id)
+        if id == 4 && !recovered { throw TestManagerError.imageFailed }
+        return MediaInfo(tmdb_id: id, source: item.source, title: item.title, type: item.type,
+          poster_path: item.poster_path,
+          backdrop_path: id == 3 && !recovered ? nil : "https://images.local/\(id).jpg")
+      },
+      fetchImage: { url in
+        let name = url.lastPathComponent
+        images.append(name)
+        if !recovered && ["1.jpg", "2.jpg"].contains(name) { throw TestManagerError.imageFailed }
+        return TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
+      }, storeToken: { _, _ in true }, notifyChange: {}, now: { time })
+
+    await manager.refreshNow()
+    XCTAssertEqual(images, ["1.jpg", "list.jpg", "2.jpg", "p2.jpg", "p3.jpg", "list4.jpg", "5.jpg", "6.jpg"])
+    let initial = try XCTUnwrap(fixture.store.loadState()?.snapshot)
+    XCTAssertEqual(initial.items.map { $0.needsImageRetry == true }, [false, true, false, false, false, false])
+    details = []
+    images = []
+    recovered = true
+    time += TopShelfSnapshot.incompleteFreshness
+    await manager.refreshNow()
+    XCTAssertEqual(details, [2], "有可用列表横图的片和正常无横图的片不跟着重试")
+    XCTAssertEqual(images, ["2.jpg"])
+    time = initial.generatedAt.addingTimeInterval(TopShelfSnapshot.freshness - 1)
+    await manager.refreshNow()
+    XCTAssertEqual(details, [2])
+    time += 1
+    await manager.refreshNow()
+    XCTAssertEqual(details, [2, 3], "其他卡片的补图不能推迟这张海报的六小时复查")
+    XCTAssertEqual(images, ["2.jpg", "3.jpg"])
+  }
+
+  func testRepeatedBackdropFailuresKeepThePosterUntilRecovery() async throws {
+    let fixture = try ManagerFixture()
+    defer { fixture.cleanup() }
+    let service = makeService(userID: 826, defaults: fixture.defaults)
+    var time = Date()
+    let firstCheck = time.addingTimeInterval(TopShelfSnapshot.freshness)
+    let imageOutage = firstCheck..<firstCheck.addingTimeInterval(2 * TopShelfSnapshot.incompleteFreshness)
+    var images: [String] = []
+    var notifications = 0
+    let manager = TopShelfManager(
+      manager: service.fixtureManager, store: fixture.store, fetchSources: { [] },
+      fetchRecommendations: { _ in
+        (1...6).map { self.media(id: $0, title: "卡片\($0)", poster: "https://images.local/p\($0).jpg") }
+      },
+      fetchDetail: { item in
+        if item.tmdb_id == 1 && time < firstCheck { return item }
+        return MediaInfo(tmdb_id: item.tmdb_id, source: item.source, title: item.title, type: item.type,
+          backdrop_path: "https://images.local/b\(item.tmdb_id!).jpg")
+      },
+      fetchImage: { url in
+        images.append(url.lastPathComponent)
+        if imageOutage.contains(time) { throw TestManagerError.imageFailed }
+        return TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
+      }, storeToken: { _, _ in true }, notifyChange: { notifications += 1 }, now: { time })
+    await manager.refreshNow()
+    let original = try XCTUnwrap(fixture.store.loadState()?.snapshot)
+    let presentation = try XCTUnwrap(fixture.store.presentation(at: time))
+    XCTAssertEqual(presentation.items.count, 6)
+    XCTAssertEqual(images.first, "p1.jpg")
+    XCTAssertEqual(original.items.first?.nextBackdropCheck, firstCheck)
+    time += TopShelfSnapshot.freshness
+    for _ in 0..<2 {
+      images = []
+      await manager.refreshNow()
+      let retry = try XCTUnwrap(fixture.store.loadState()?.snapshot)
+      XCTAssertEqual(retry.generatedAt, time)
+      XCTAssertEqual(retry.items.first?.needsImageRetry, true)
+      XCTAssertEqual(images, ["b1.jpg"], "只补横图，不重新下载已有的海报")
+      XCTAssertEqual(fixture.store.presentation(at: time), presentation)
+      XCTAssertEqual(notifications, 1)
+      time += TopShelfSnapshot.incompleteFreshness
+    }
+    images = []
+    await manager.refreshNow()
+    let recovered = try XCTUnwrap(fixture.store.loadState()?.snapshot)
+    XCTAssertEqual(images, ["b1.jpg"])
+    XCTAssertEqual(recovered.items.count, 6)
+    XCTAssertNil(recovered.items.first?.needsImageRetry)
+    XCTAssertNotEqual(recovered.items.first?.imageRelativePath, original.items.first?.imageRelativePath)
+    XCTAssertEqual(notifications, 2)
+  }
+
+  func testRestoringMissingImagesAtSamePathsNotifiesOnce() async throws {
+    let fixture = try ManagerFixture()
+    defer { fixture.cleanup() }
+    let service = makeService(userID: 827, defaults: fixture.defaults)
+    var notifications = 0
+    let manager = TopShelfManager(
+      manager: service.fixtureManager, store: fixture.store, fetchSources: { [] },
+      fetchRecommendations: { _ in
+        (1...6).map { self.media(id: $0, title: "卡片\($0)", poster: "https://images.local/\($0).jpg") }
+      }, fetchDetail: { $0 },
+      fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
+      storeToken: { _, _ in true }, notifyChange: { notifications += 1 })
+    await manager.refreshNow()
+    let original = try XCTUnwrap(fixture.store.presentation(at: Date()))
+    XCTAssertEqual(original.items.count, 6)
+    for missing in [1, 6] {
+      for card in original.items.prefix(missing) {
+        try FileManager.default.removeItem(at: card.imageURL)
+      }
+      XCTAssertEqual(fixture.store.presentation(at: Date())?.items.count ?? 0, 6 - missing)
+      notifications = 0
+      await manager.refreshNow()
+      XCTAssertEqual(fixture.store.presentation(at: Date()), original)
+      XCTAssertEqual(notifications, 1, "补回同名图片后也要通知系统重新读卡片")
+      await manager.refreshNow()
+      XCTAssertEqual(notifications, 1)
+    }
+  }
+
   func testShelfIsLeftAloneForSixHoursAndUnchangedListDoesNotReloadSystem() async throws {
     let fixture = try ManagerFixture()
     defer { fixture.cleanup() }
@@ -382,7 +517,9 @@ final class TopShelfManagerTests: XCTestCase {
       },
       fetchDetail: { item in
         details.append(item.tmdb_id!)
-        return item
+        return MediaInfo(
+          tmdb_id: item.tmdb_id, source: item.source, title: item.title, type: item.type,
+          backdrop_path: "https://images.local/backdrop-\(item.tmdb_id!).jpg")
       },
       fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
       storeToken: { _, _ in true }, notifyChange: { notifications += 1 }, now: { time })

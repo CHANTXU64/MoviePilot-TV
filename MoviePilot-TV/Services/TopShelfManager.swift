@@ -229,9 +229,6 @@ final class TopShelfManager: ObservableObject {
         share.toMediaInfo(includeShareMetadata: false)
       }
     }
-    let fetchDetail = self.fetchDetail ?? { [apiService] media in
-        try await apiService.fetchMediaDetail(media: media)
-      }
     let fetchImage = self.fetchImage ?? { [apiService] url in
         try await apiService.fetchTopShelfImageResource(at: url)
       }
@@ -287,10 +284,15 @@ final class TopShelfManager: ObservableObject {
     }
 
     let expectedPublication = try? store.loadState()
-    if store.isFresh(expectedPublication, configuration: preparationConfiguration, at: now()) {
+    let refreshDate = now()
+    if store.isFresh(expectedPublication, configuration: preparationConfiguration, at: refreshDate) {
       status = .ready
       return
     }
+    // 补回的图片可能沿用原文件名，写入前先确认上一批能否完整显示。
+    let previous = expectedPublication?.snapshot
+    let wasDisplayable = expectedPublication?.schemaVersion == TopShelfSharedState.currentSchemaVersion
+      && previous.map(store.hasPreparedResources(for:)) == true
     status = .syncing
     do {
       let resources = try store.beginResourcePreparation()
@@ -316,35 +318,28 @@ final class TopShelfManager: ObservableObject {
         else { continue }
 
         do {
-          var needsImageRetry = false
-          let imagePath: String
-          if let reused = try resources.reuseImage(for: identifier, from: expectedPublication?.snapshot) {
-            imagePath = reused
-          } else {
-            let detail = try await detailForImage(of: media, fetch: fetchDetail)
-            try validateRefresh(
-              sessionSnapshot, sessionID: sessionID, selection: selection, revision: revision)
-            let backdropURL =
-              detail.flatMap { apiService.getBackdropImageUrl($0) } ?? apiService.getBackdropImageUrl(media)
-            let posterURL = apiService.getPosterImageUrlOriginal(
-              posterPath: detail?.poster_path ?? media.poster_path)
-            guard let picked = try await firstCard(of: [backdropURL, posterURL], fetch: fetchImage)
-            else { continue }
-            try validateRefresh(
-              sessionSnapshot, sessionID: sessionID, selection: selection, revision: revision)
-            imagePath = try resources.writeImage(
-              picked.card, cacheKey: "\(sessionID)|hdtv-card|\(picked.url.absoluteString)")
-            needsImageRetry = (detail == nil && media.collection_id == nil)
-              || (backdropURL != nil && picked.url != backdropURL)
-          }
-          snapshotItems.append(
-            TopShelfSnapshotItem(
-              identifier: identifier,
-              title: title,
-              imageRelativePath: imagePath,
-              displayURL: try TopShelfDeepLink.url(for: payload),
-              needsImageRetry: needsImageRetry ? true : nil
-            ))
+          let card = try await resources.prepareCard(
+            identifier: identifier, title: title, displayURL: TopShelfDeepLink.url(for: payload),
+            previous: previous, at: refreshDate, cacheKeyPrefix: "\(sessionID)|hdtv-card|",
+            sources: { rechecking in
+              let detail = try await self.detailForImage(of: media, rechecking: rechecking, using: apiService)
+              try self.validateRefresh(
+                sessionSnapshot, sessionID: sessionID, selection: selection, revision: revision)
+              let backdrops = [detail?.backdrop_path, media.backdrop_path].compactMap {
+                apiService.getBackdropImageUrl(backdropPath: $0)
+              }
+              return TopShelfImageSources(
+                backdrops: backdrops.map { .init(url: $0) },
+                posters: [detail?.poster_path, media.poster_path].map {
+                  apiService.getPosterImageUrlOriginal(posterPath: $0)
+                },
+                detailFailed: detail == nil && media.collection_id == nil)
+            },
+            authenticationFailed: Self.authenticationFailed,
+            fetch: { url in try await TopShelfImageLoader.cardImage(from: fetchImage(url).data) })
+          try validateRefresh(
+            sessionSnapshot, sessionID: sessionID, selection: selection, revision: revision)
+          if let card { snapshotItems.append(card) }
         } catch is CancellationError {
           throw CancellationError()
         } catch {
@@ -374,8 +369,11 @@ final class TopShelfManager: ObservableObject {
       try resources.publish(snapshot, replacing: expectedPublication)
       if expectedPublication.schemaVersion == 1 { updateRefreshConfiguration(for: apiService.session) }
       // 内容没变就不打扰系统，免得用户正要按下时整排卡片又换一遍。
-      let previous = expectedPublication.snapshot
-      if previous?.items != snapshotItems || previous?.selection != selection { notifyChange() }
+      if !wasDisplayable || previous?.selection != selection
+        || previous?.items.elementsEqual(snapshotItems, by: { $0.hasSamePresentation(as: $1) }) != true
+      {
+        notifyChange()
+      }
       status = .ready
       Logger.info(
         "[TopShelf] 主屏推荐已更新：来源「\(selection.title)」"
@@ -407,10 +405,18 @@ final class TopShelfManager: ObservableObject {
   }
 
   /// 横图只有详情里才全。取不到详情时返回 nil，先用列表里的图；合集没有媒体详情。
-  private func detailForImage(of media: MediaInfo, fetch: DetailFetcher) async throws -> MediaInfo? {
+  private func detailForImage(
+    of media: MediaInfo, rechecking: Bool, using apiService: APIService
+  ) async throws -> MediaInfo? {
     guard media.collection_id == nil else { return nil }
     do {
-      let detail = try await fetch(media)
+      let detail: MediaInfo
+      if let fetchDetail {
+        detail = try await fetchDetail(media)
+      } else {
+        // 海报复查早于普通详情缓存到期，不能再次读到上次缺横图的详情。
+        detail = try await apiService.fetchMediaDetail(media: media, forceRefresh: rechecking)
+      }
       return detail.hasDisplayableDetail ? detail : nil
     } catch {
       try Task.checkCancellation()
@@ -418,24 +424,6 @@ final class TopShelfManager: ObservableObject {
       Logger.warning("[TopShelf] 没取到详情，先用列表里的图：\(media.id)，\(error)")
       return nil
     }
-  }
-
-  /// 按顺序取第一张能用的图，缩到卡片尺寸。全部失败时抛出最后一个错误，一张都没有时返回 nil。
-  private func firstCard(
-    of candidates: [URL?], fetch: ImageFetcher
-  ) async throws -> (url: URL, card: TopShelfImageResource)? {
-    var lastError: (any Error)?
-    for url in candidates.compactMap({ $0 }) {
-      do {
-        return (url, try await TopShelfImageLoader.cardImage(from: fetch(url).data))
-      } catch {
-        try Task.checkCancellation()
-        if error is CancellationError || Self.authenticationFailed(error) { throw error }
-        lastError = error
-      }
-    }
-    if let lastError { throw lastError }
-    return nil
   }
 
   /// 凭据不可用或业务 403 时保留上次发布的整批内容。单条 403 不能证明账号已撤权，

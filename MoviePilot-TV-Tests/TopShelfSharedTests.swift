@@ -936,7 +936,7 @@ final class TopShelfSharedTests: XCTestCase {
   }
 
   /// 旧版本用海报顶替的卡片，升级后要重新取横图，不能一直沿用。
-  func testPosterCardFromOlderVersionIsFetchedAgain() throws {
+  func testPosterCardFromOlderVersionIsFetchedAgain() async throws {
     let fixture = try StoreFixture()
     defer { fixture.cleanup() }
     let store = TopShelfSharedStore(containerURL: fixture.containerURL)
@@ -957,8 +957,27 @@ final class TopShelfSharedTests: XCTestCase {
       items: [try olderItem("poster", isPoster: true), try olderItem("backdrop", isPoster: false)])
     let resources = try store.beginResourcePreparation()
     defer { try? resources.finish() }
-    XCTAssertNil(try resources.reuseImage(for: "poster", from: snapshot))
-    XCTAssertEqual(try resources.reuseImage(for: "backdrop", from: snapshot), image)
+    var downloads = 0
+    for prior in snapshot.items {
+      let card = try await resources.prepareCard(
+        identifier: prior.identifier, title: prior.title, displayURL: prior.displayURL,
+        previous: snapshot, at: Date(), cacheKeyPrefix: "test|",
+        sources: { _ in
+          TopShelfImageSources(
+            backdrops: [.init(url: URL(string: "https://images.local/new.jpg")!)], posters: [], detailFailed: false)
+        },
+        authenticationFailed: { _ in false },
+        fetch: { _ in
+          downloads += 1
+          return TopShelfImageResource(data: Data([2]), fileExtension: "jpg")
+        })
+      if prior.identifier == "poster" {
+        XCTAssertNotEqual(try XCTUnwrap(card).imageRelativePath, image)
+      } else {
+        XCTAssertEqual(card?.imageRelativePath, image)
+      }
+    }
+    XCTAssertEqual(downloads, 1)
     let retrying = TopShelfSnapshotItem(
       identifier: "new", title: "新卡片", imageRelativePath: image,
       displayURL: try TopShelfDeepLink.url(for: routePayload()), needsImageRetry: true)

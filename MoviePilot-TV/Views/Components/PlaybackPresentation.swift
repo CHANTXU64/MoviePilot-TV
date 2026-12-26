@@ -25,6 +25,7 @@ final class PlaybackBindingPrompt {
 /// 挂在主界面上的播放呈现：起播前的黑屏、全屏播放器和失败提示。有续播点时直接接着播，不询问。
 struct PlaybackPresentationModifier: ViewModifier {
   @ObservedObject var coordinator: PlaybackCoordinator
+  @EnvironmentObject private var apiService: APIService
   @EnvironmentObject private var notificationManager: NotificationManager
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.openURL) private var openURL
@@ -160,6 +161,11 @@ struct PlaybackPresentationModifier: ViewModifier {
         case .active: coordinator.refreshWatchStateAfterReturningToForeground()
         default: break
         }
+      }
+      .onReceive(apiService.navigationResets) { _ in
+        // 失败提示可能已被界面接走，也可能还在等播放器的 onDismiss。
+        pendingLibraryFailure = nil
+        if case .failure = alert { alert = nil }
       }
       .onChange(of: coordinator.failure) { _, failure in
         guard let failure else { return }

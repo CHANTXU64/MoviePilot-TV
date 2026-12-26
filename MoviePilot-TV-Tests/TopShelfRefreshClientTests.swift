@@ -448,7 +448,60 @@ final class TopShelfRefreshClientTests: XCTestCase {
     XCTAssertEqual(imageRequestPaths().count, 2)
   }
 
-  func testDetailFailureShowsListImageAndFetchesBackdropAfterHalfAnHour() async throws {
+  func testDifferentListBackdropRescuesFailedDetailImageBeforePoster() async throws {
+    TopShelfRefreshURLProtocol.listBackdrop = "http://image.local/list.jpg"
+    TopShelfRefreshURLProtocol.imageOverride = { url in
+      url.path.contains("/media/") ? Data([0]) : nil
+    }
+    try await refresh()
+    let paths = imageRequestPaths()
+    XCTAssertEqual(paths.count, 12)
+    XCTAssertTrue(paths.enumerated().allSatisfy { index, path in
+      index.isMultiple(of: 2) ? path.contains("/media/") : path == "/list.jpg"
+    })
+    let items = try XCTUnwrap(store.loadState()?.snapshot?.items)
+    XCTAssertEqual(items.count, 6)
+    XCTAssertTrue(items.allSatisfy { $0.needsImageRetry == nil && $0.nextBackdropCheck == nil })
+  }
+
+  func testReducedListBackdropCompletesCardEvenWhenDetailFails() async throws {
+    let oversized = try validImage(byteCount: TopShelfRefreshClient.maximumImageBytes + 1)
+    TopShelfRefreshURLProtocol.failDetails = true
+    TopShelfRefreshURLProtocol.listBackdrop = "http://image.local/t/p/original/list.jpg"
+    TopShelfRefreshURLProtocol.imageOverride = { url in
+      url.path == "/t/p/original/list.jpg" ? oversized : nil
+    }
+    try await refresh()
+    let published = try XCTUnwrap(store.loadState()?.snapshot)
+    XCTAssertEqual(published.items.count, 6)
+    XCTAssertEqual(imageRequestPaths().filter { $0 == "/t/p/w1280/list.jpg" }.count, 6)
+    XCTAssertTrue(published.items.allSatisfy { $0.needsImageRetry == nil && $0.nextBackdropCheck == nil })
+
+    TopShelfRefreshURLProtocol.configure(image: originalImageData)
+    _ = await refreshClient().loadPresentation(
+      at: published.generatedAt.addingTimeInterval(TopShelfSnapshot.freshness - 1))
+    XCTAssertTrue(TopShelfRefreshURLProtocol.requests.isEmpty)
+  }
+
+  func testPosterOnlyShelfChecksAgainAtSixHoursAndReusesPosterUntilThen() async throws {
+    TopShelfRefreshURLProtocol.omitBackdrop = true
+    try await refresh()
+    let published = try XCTUnwrap(store.loadState()?.snapshot)
+    XCTAssertEqual(imageRequestPaths(), (0...5).map { "/\($0).jpg" })
+    let deadline = published.generatedAt.addingTimeInterval(TopShelfSnapshot.freshness)
+    TopShelfRefreshURLProtocol.configure(image: originalImageData)
+    _ = await refreshClient().loadPresentation(at: deadline.addingTimeInterval(-1))
+    XCTAssertTrue(TopShelfRefreshURLProtocol.requests.isEmpty)
+    _ = await refreshClient().loadPresentation(at: deadline)
+    let renewed = try XCTUnwrap(store.loadState()?.snapshot)
+    XCTAssertEqual(renewed.items.count, 6)
+    XCTAssertEqual(imageRequestPaths().count, 6)
+    XCTAssertTrue(imageRequestPaths().allSatisfy { $0.contains("/media/") })
+    XCTAssertTrue(renewed.items.allSatisfy { $0.needsImageRetry == nil && $0.nextBackdropCheck == nil })
+    XCTAssertNotEqual(renewed.items.map(\.imageRelativePath), published.items.map(\.imageRelativePath))
+  }
+
+  func testDetailFailureKeepsListPosterAcrossRetriesUntilBackdropArrives() async throws {
     TopShelfRefreshURLProtocol.failDetails = true
     try await refresh()
     let published = try XCTUnwrap(store.loadState()?.snapshot)
@@ -460,11 +513,21 @@ final class TopShelfRefreshClientTests: XCTestCase {
     _ = await refreshClient().loadPresentation(
       at: published.generatedAt.addingTimeInterval(TopShelfSnapshot.incompleteFreshness - 1))
     XCTAssertTrue(TopShelfRefreshURLProtocol.requests.isEmpty)
+    TopShelfRefreshURLProtocol.failDetails = true
+    let retryDate = published.generatedAt.addingTimeInterval(TopShelfSnapshot.incompleteFreshness)
+    _ = await refreshClient().loadPresentation(at: retryDate)
+    let retried = try XCTUnwrap(store.loadState()?.snapshot)
+    XCTAssertEqual(retried.generatedAt, retryDate)
+    XCTAssertEqual(retried.items, published.items)
+    XCTAssertTrue(imageRequestPaths().isEmpty, "详情仍失败时不重下列表海报")
+
+    TopShelfRefreshURLProtocol.configure(image: originalImageData)
     _ = await refreshClient().loadPresentation(
-      at: published.generatedAt.addingTimeInterval(TopShelfSnapshot.incompleteFreshness + 1))
+      at: retryDate.addingTimeInterval(TopShelfSnapshot.incompleteFreshness))
     let recovered = try XCTUnwrap(store.loadState()?.snapshot)
     XCTAssertEqual(recovered.items.count, 6)
     XCTAssertTrue(recovered.items.allSatisfy { $0.needsImageRetry == nil })
+    XCTAssertEqual(imageRequestPaths().count, 6)
     XCTAssertTrue(imageRequestPaths().allSatisfy { $0.hasPrefix("/mp/api/v1/media/") })
   }
 
@@ -857,6 +920,8 @@ private final class TopShelfRefreshURLProtocol: URLProtocol, @unchecked Sendable
   nonisolated(unsafe) private static var recorded: [URLRequest] = []
   nonisolated(unsafe) static var failRequests = false
   nonisolated(unsafe) static var failDetails = false
+  nonisolated(unsafe) static var omitBackdrop = false
+  nonisolated(unsafe) static var listBackdrop: String?
   nonisolated(unsafe) static var redirectTarget: URL?
   nonisolated(unsafe) static var imageHost = "http://image.local"
   nonisolated(unsafe) static var resourceCookie: String?
@@ -879,6 +944,8 @@ private final class TopShelfRefreshURLProtocol: URLProtocol, @unchecked Sendable
       onStall = nil
       failRequests = false
       failDetails = false
+      omitBackdrop = false
+      listBackdrop = nil
       imageHost = "http://image.local"
       resourceCookie = nil
       imageRedirectTarget = nil
@@ -928,8 +995,8 @@ private final class TopShelfRefreshURLProtocol: URLProtocol, @unchecked Sendable
           Self.imageHost, Self.resourceCookie, Self.imageRedirectTarget
       )
     }
-    let (imageOverride, sendsImageContentLength, failDetails) = Self.lock.withLock {
-      (Self.imageOverride, Self.sendsImageContentLength, Self.failDetails)
+    let (imageOverride, sendsImageContentLength, failDetails, omitBackdrop, listBackdrop) = Self.lock.withLock {
+      (Self.imageOverride, Self.sendsImageContentLength, Self.failDetails, Self.omitBackdrop, Self.listBackdrop)
     }
     let path = request.url!.path
     if URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.path
@@ -973,24 +1040,21 @@ private final class TopShelfRefreshURLProtocol: URLProtocol, @unchecked Sendable
     } else if path.contains("/recommend/custom") || path.contains("/discover/tmdb_tvs") {
       callback?()
       let items: [[String: Any]] = (offset..<(offset + 10)).map { index in
-        [
+        var item: [String: Any] = [
           "tmdb_id": index + 1, "media_source": "custom", "media_id": "id+\(index)/中文",
           "title": "卡片\(index)",
           "type": "电影+原声", "poster_path": "\(imageHost)/\(index).jpg",
         ]
+        item["backdrop_path"] = listBackdrop
+        return item
       }
       data = try! JSONSerialization.data(withJSONObject: ["success": true, "data": items])
     } else if path.contains("/media/") {
       let imagePath = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
         .percentEncodedPath
-      data = try! JSONSerialization.data(withJSONObject: [
-        "success": true,
-        "data": [
-          "title": "完整详情", "media_source": "custom",
-          "media_id": "详情",
-          "backdrop_path": imageHost + imagePath + ".jpg",
-        ],
-      ])
+      var detail = ["title": "完整详情", "media_source": "custom", "media_id": "详情"]
+      if !omitBackdrop { detail["backdrop_path"] = imageHost + imagePath + ".jpg" }
+      data = try! JSONSerialization.data(withJSONObject: ["success": true, "data": detail])
     } else {
       data = Data("{}".utf8)
     }

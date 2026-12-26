@@ -138,7 +138,7 @@ nonisolated struct TopShelfRefreshClient: Sendable {
       return presentation
     }
     await withTaskGroup(of: Void.self) { group in
-      group.addTask { try? await refresh() }
+      group.addTask { try? await refresh(at: date) }
       group.addTask { try? await Task.sleep(for: refreshTimeout) }
       await group.next()
       group.cancelAll()
@@ -147,7 +147,7 @@ nonisolated struct TopShelfRefreshClient: Sendable {
   }
 
   @concurrent
-  func refresh() async throws {
+  func refresh(at date: Date = Date()) async throws {
     guard let expected = try store.loadState(), expected.schemaVersion == TopShelfSharedState.currentSchemaVersion,
       let configuration = expected.refreshConfiguration,
       let selection = expected.selection, expected.activeSessionID == configuration.sessionID,
@@ -186,38 +186,28 @@ nonisolated struct TopShelfRefreshClient: Sendable {
           !title.isEmpty, let identifier = payload.cardIdentifier,
           seen.insert(identifier).inserted
         else { continue }
-        var needsImageRetry = false
-        let imagePath: String
-        if let reused = try resources.reuseImage(for: identifier, from: expected.snapshot) {
-          imagePath = reused
-        } else {
-          let detail = try await context.detail(of: media)
-          let backdropPath = detail?.backdrop_path ?? media.backdrop_path
-          let candidates: [ImageCandidate] = [
-            configuration.imageURL(backdropPath).map {
-              ImageCandidate(url: $0, isPoster: false, onlyAfterTooLarge: false)
-            },
-            configuration.imageURL(Self.reducedTMDBBackdropPath(backdropPath)).map {
-              ImageCandidate(url: $0, isPoster: false, onlyAfterTooLarge: true)
-            },
-            configuration.imageURL(detail?.poster_path ?? media.poster_path).map {
-              ImageCandidate(url: $0, isPoster: true, onlyAfterTooLarge: false)
-            },
-          ].compactMap { $0 }
-          guard let (image, chosen) = try await context.firstImage(of: candidates) else { continue }
-          try Task.checkCancellation()
-          imagePath = try resources.writeImage(
-            image, cacheKey: "\(configuration.sessionID)|original|\(chosen.url.absoluteString)")
-          needsImageRetry = (detail == nil && media.collection_id == nil)
-            || (chosen.isPoster && configuration.imageURL(backdropPath) != nil)
-        }
+        let card = try await resources.prepareCard(
+          identifier: identifier, title: title, displayURL: TopShelfDeepLink.url(for: payload),
+          previous: expected.snapshot, at: date, cacheKeyPrefix: "\(configuration.sessionID)|original|",
+          sources: { _ in
+            let detail = try await context.detail(of: media)
+            let backdrops: [TopShelfImageSources.Backdrop] = [detail?.backdrop_path, media.backdrop_path].compactMap { path in
+              guard let url = configuration.imageURL(path) else { return nil }
+              return .init(url: url, reduced: configuration.imageURL(Self.reducedTMDBBackdropPath(path)))
+            }
+            return TopShelfImageSources(
+              backdrops: backdrops,
+              posters: [detail?.poster_path, media.poster_path].map(configuration.imageURL),
+              detailFailed: detail == nil && media.collection_id == nil)
+          },
+          authenticationFailed: { error in
+            if case TopShelfImageError.authenticationRejected = error { return true }
+            return false
+          },
+          fetch: context.image)
         try Task.checkCancellation()
         guard try store.loadState() == expected else { throw CancellationError() }
-        items.append(
-          TopShelfSnapshotItem(
-            identifier: identifier, title: title, imageRelativePath: imagePath,
-            displayURL: try TopShelfDeepLink.url(for: payload),
-            needsImageRetry: needsImageRetry ? true : nil))
+        if let card { items.append(card) }
       } catch is CancellationError { throw CancellationError() } catch {
         try Task.checkCancellation()
         // 扩展只持有这批共享凭据，任一受保护请求被拒都保留上一批快照。
@@ -231,7 +221,7 @@ nonisolated struct TopShelfRefreshClient: Sendable {
     try resources.publish(
       TopShelfSnapshot(
         sessionID: configuration.sessionID, selection: selection,
-        generatedAt: Date(), items: items, refreshConfiguration: configuration), replacing: expected
+        generatedAt: date, items: items, refreshConfiguration: configuration), replacing: expected
     )
   }
 
@@ -269,13 +259,6 @@ nonisolated struct TopShelfRefreshClient: Sendable {
     else { return nil }
     components.percentEncodedPath.replaceSubrange(range, with: "/t/p/w1280/")
     return components.string
-  }
-
-  nonisolated fileprivate struct ImageCandidate {
-    let url: URL
-    let isPoster: Bool
-    /// 只在前一张图片因超过字节上限失败时才尝试，其它失败不多发请求。
-    let onlyAfterTooLarge: Bool
   }
 
   nonisolated private struct RequestContext {
@@ -359,27 +342,6 @@ nonisolated struct TopShelfRefreshClient: Sendable {
         request: request, transport: transport,
         redirectDelegate: delegate, maximumBytes: TopShelfRefreshClient.maximumImageBytes,
         maximumPixels: 40_000_000)
-    }
-
-    /// 按顺序返回第一张可用图片；全部失败时抛出最后一个错误，没有候选时返回 nil。
-    func firstImage(of candidates: [ImageCandidate]) async throws
-      -> (TopShelfImageResource, ImageCandidate)?
-    {
-      var lastError: (any Error)?
-      for candidate in candidates {
-        if candidate.onlyAfterTooLarge,
-          (lastError as? TopShelfImageError) != .tooLarge
-        { continue }
-        do {
-          return (try await image(candidate.url), candidate)
-        } catch is CancellationError { throw CancellationError() } catch {
-          try Task.checkCancellation()
-          if case TopShelfImageError.authenticationRejected = error { throw error }
-          lastError = error
-        }
-      }
-      if let lastError { throw lastError }
-      return nil
     }
   }
 }

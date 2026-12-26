@@ -1066,6 +1066,87 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertNil(content.topShelfRejection)
   }
 
+  func testColdLaunchRenewsShelfTokenWithoutRebuildingFreshCards() async throws {
+    try await checkFreshShelfOnStartup(chooseLastAccount: false, expired: true)
+  }
+
+  func testChoosingLastAccountRenewsShelfTokenWithoutRebuildingFreshCards() async throws {
+    try await checkFreshShelfOnStartup(chooseLastAccount: true, expired: true)
+  }
+
+  func testColdLaunchReturnsFreshShelfToReadyWithoutTokenRenewal() async throws {
+    try await checkFreshShelfOnStartup(chooseLastAccount: false, expired: false)
+  }
+
+  private func checkFreshShelfOnStartup(chooseLastAccount: Bool, expired: Bool) async throws {
+    let seed = launch()
+    if chooseLastAccount { try login(seed, id: 2) }
+    let last = try login(seed, id: 1)
+    book(seed).selectsAccountAtLaunch = chooseLastAccount
+    let namespace = last.imageNamespace
+    defer { TopShelfCredentials.delete(namespace) }
+    let publisher = TopShelfManager(
+      manager: seed, store: shelf, fetchSources: { [] },
+      fetchRecommendations: { _ in
+        (1...6).map { (id: Int) in
+          MediaInfo(tmdb_id: id, source: "themoviedb", title: "卡片\(id)", type: "电影",
+            backdrop_path: "https://images.local/\(id).jpg")
+        }
+      }, fetchDetail: { $0 },
+      fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
+      notifyChange: {})
+    await publisher.refreshNow()
+    let published = try XCTUnwrap(shelf.loadState())
+    let configuration = try XCTUnwrap(published.refreshConfiguration)
+    XCTAssertTrue(shelf.isFresh(published, configuration: configuration, at: Date()))
+    XCTAssertEqual(TopShelfCredentials.read(namespace), "token-1")
+
+    await configureLogin(id: 1, name: "same")
+    await stub.respond("/system/global/user", json: "{}")
+    let manager = launch()
+    let content = ContentViewModel(manager: manager)
+    let top = TopShelfManager(
+      manager: manager, store: shelf, fetchSources: { [] },
+      fetchRecommendations: { _ in XCTFail("启动时不应重取仍有效的榜单"); return [] },
+      notifyChange: {})
+    if chooseLastAccount {
+      await content.prepareStartupIfNeeded()
+      let accounts = book(manager)
+      XCTAssertTrue(accounts.awaitsLaunchSelection)
+      XCTAssertNil(accounts.switchAccount(to: last.id))
+    }
+    // 与前台启动时的 ContentView 一样，账号校验结束就允许同步，不手动触发刷新。
+    let priority = content.$isPreparingStartupSession.sink { top.setSynchronizationDeferred($0) }
+    defer { priority.cancel() }
+    top.start()
+    XCTAssertTrue(manager.session.ownership.pending)
+    XCTAssertNil(manager.current.loadedSettings)
+    XCTAssertEqual(top.status, .waitingForSession)
+    XCTAssertNil(try shelf.loadState()?.refreshConfiguration)
+    XCTAssertNil(TopShelfCredentials.read(namespace))
+    XCTAssertEqual(try shelf.loadState()?.snapshot, published.snapshot)
+
+    if expired {
+      await stub.respond("/user/current", status: 401, headers: ["WWW-Authenticate": "Bearer"])
+      await stub.holdNext("/user/current")
+      let startup = Task { await content.prepareStartupIfNeeded() }
+      await stub.waitForRequest(path: "/api/v1/user/current")
+      await stub.respond("/user/current", json: #"{"id":1,"name":"same","is_superuser":true}"#)
+      await stub.resumeHeld()
+      await startup.value
+    } else {
+      await content.prepareStartupIfNeeded()
+    }
+    let expectedToken = expired ? "fresh" : "token-1"
+    XCTAssertEqual(manager.session.token, expectedToken)
+    XCTAssertEqual(manager.session.imageNamespace, namespace)
+    try await waitFor { top.status == .ready }
+    XCTAssertEqual(TopShelfCredentials.read(namespace), expectedToken)
+    let restored = try XCTUnwrap(shelf.loadState())
+    XCTAssertEqual(restored.refreshConfiguration, configuration)
+    XCTAssertEqual(restored.snapshot, published.snapshot)
+  }
+
   func testChoosingLastAccountOfflineKeepsSnapshotAndOpensCard() async throws {
     await stub.reset()
     for path in ["/user/current", "/system/global", "/widget/context"] {

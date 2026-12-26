@@ -448,16 +448,14 @@ nonisolated final class TopShelfResourcePreparation: @unchecked Sendable {
     try record { try store.writeImage(resource, cacheKey: cacheKey) }
   }
 
-  /// 还在货架上的片沿用上一批的图：不重复下载，App 和扩展也不会轮流换掉同一张卡片的图片。
-  func reuseImage(for identifier: String, from snapshot: TopShelfSnapshot?) throws -> String? {
-    guard let item = snapshot?.items.first(where: { $0.identifier == identifier }),
-      item.needsImageRetry != true, let url = store.imageURL(relativePath: item.imageRelativePath)
-    else { return nil }
+  /// 在本次准备期间保留图片，复查横图时也能继续用已有海报。
+  func retainImage(_ item: TopShelfSnapshotItem) throws -> Bool {
+    guard let url = store.imageURL(relativePath: item.imageRelativePath) else { return false }
     return try withCurrentPreparation {
-      guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+      guard FileManager.default.fileExists(atPath: url.path) else { return false }
       paths.insert(item.imageRelativePath)
       try JSONEncoder().encode(paths).write(to: manifestURL, options: .atomic)
-      return item.imageRelativePath
+      return true
     }
   }
 
