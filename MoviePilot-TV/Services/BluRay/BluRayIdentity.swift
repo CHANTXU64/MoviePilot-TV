@@ -62,6 +62,7 @@ extension ServerMediaSource {
 nonisolated struct DiscPath: Hashable, Sendable {
   let value: String
   var name: String { String(value.split(separator: "/").last ?? "") }
+  var editionLabel: String { value.split(separator: "/").suffix(2).joined(separator: " ") }
 
   init?(_ raw: String?) {
     guard let raw, raw.hasPrefix("/"), !raw.contains("//"), !raw.contains("\\"),
@@ -120,20 +121,32 @@ nonisolated struct DiscSettings: Codable, Equatable, Sendable {
 nonisolated struct DiscEdition: Equatable, Sendable {
   let number: Int?
   let cut: String?
+  let resolution: Int?
   let conflict: Bool
 
   init(_ labels: String?...) {
     let input = labels.compactMap { $0 }.joined(separator: " ").lowercased()
-    let numbers = Set(input.matches(of: /(?:^|[^a-z0-9])(?:disc|disk|cd)[ ._\-]*0*([1-9][0-9]?)(?![a-z0-9])/)
+    var numbers = Set(input.matches(of: /(?:^|[^a-z0-9])(?:disc|disk|cd)[ ._\-]*0*([1-9][0-9]?)(?![a-z0-9])/)
       .compactMap { Int($0.output.1) })
-    let cuts = ["director", "theatrical", "extended", "unrated", "导演剪辑", "剧场版", "加长版"].filter(input.contains)
+    let chinese = ["一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10]
+    for m in input.matches(of: /第\s*([0-9]{1,2}|[一二三四五六七八九十])\s*[碟盘盤]/) {
+      if let number = Int(m.output.1) ?? chinese[String(m.output.1)] { numbers.insert(number) }
+    }
+    let cuts = ["director", "theatrical", "extended", "unrated"].filter(
+      input.replacingOccurrences(of: "导演剪辑", with: "director")
+        .replacingOccurrences(of: "剧场版", with: "theatrical").replacingOccurrences(of: "加长版", with: "extended").contains)
+    let labels = Set(input.split(whereSeparator: { !$0.isASCII || !$0.isLetter && !$0.isNumber }).map(String.init))
+    let uhd = !labels.isDisjoint(with: ["4k", "uhd", "2160p"])
+    let hd = labels.contains("1080p")
+    resolution = uhd ? 2160 : (hd ? 1080 : nil)
     number = numbers.first
     cut = cuts.first
-    conflict = numbers.count > 1 || cuts.count > 1
+    conflict = numbers.count > 1 || cuts.count > 1 || (uhd && hd)
   }
 
   func conflicts(with other: Self) -> Bool {
     if conflict || other.conflict { return true }
+    if let resolution, let rhs = other.resolution, resolution != rhs { return true }
     if let number, let rhs = other.number, number != rhs { return true }
     if let cut, let rhs = other.cut, cut != rhs { return true }
     return false
@@ -141,6 +154,7 @@ nonisolated struct DiscEdition: Equatable, Sendable {
 
   func identifies(_ other: Self) -> Bool {
     !conflicts(with: other) && (number != nil || cut != nil) && number == other.number && cut == other.cut
+      && (resolution == nil || resolution == other.resolution)
   }
 
   var label: String? {

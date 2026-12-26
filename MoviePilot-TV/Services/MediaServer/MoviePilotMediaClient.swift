@@ -193,12 +193,14 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
     // Emby 的后续段可能是 Video。只有分卷列表点名的文件才可用它取流，不能作为独立正片。
     let partVideo = partSourceID != nil && item_type.lowercased() == "video"
     let ids = ["tmdb": tmdb_id, "tvdb": tvdb_id, "imdb": imdb_id, "douban": douban_id]
+    let normalizedIDs = ExternalMediaID.normalizedTable(ids.compactMapValues { $0 })
+    let movieIDs = kind == .movie ? discMetadata.identities(normalizedIDs) : nil
     var item = ServerMediaItem(
       id: id, kind: kind, name: title, seriesName: series_name, seasonNumber: season_number ?? season,
       episodeNumber: episode_number, runtimeSeconds: seconds,
       resumePositionSeconds: max(0, resume_position_ms ?? 0) / 1000, played: played == true,
       hasFile: (kind == .movie || kind == .episode || partVideo) && can_play != false,
-      externalIDs: ExternalMediaID.normalizedTable(ids.compactMapValues { $0 }),
+      externalIDs: movieIDs ?? normalizedIDs,
       premiereDate: premiere_date, seriesID: series_id ?? seriesID, overview: overview,
       communityRating: rating, officialRating: official_rating)
     if let parts, parts.count > 1 {

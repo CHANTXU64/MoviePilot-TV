@@ -12,7 +12,7 @@ extension PlaybackVersion {
     guard item.kind == .movie else { return false }
     if sources.isEmpty || item.hasMultipleParts { return true }
     let labels = sources.map { source in
-      DiscEdition(source.discHint.rawName ?? source.name, DiscPath.root(source.discHint.path, directory: true)?.name)
+      DiscEdition(source.discHint.rawName ?? source.name, DiscPath.root(source.discHint.path, directory: true)?.editionLabel)
     }
     if labels.contains(where: { $0.number != nil || $0.conflict }) { return true }
     if sources.count == 1 { return false }

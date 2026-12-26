@@ -33,6 +33,16 @@ extension BluRayPlaybackTests {
       "DISC 2 · 4K · HDR10 · BD66")
   }
 
+  func testSourcePairAndNestedDiscIdentity() throws {
+    let item = try JSONDecoder().decode(MoviePilotMediaItem.self, from:
+      Data(#"{"item_id":"m","title":"电影","media_source":"themoviedb","media_id":42}"#.utf8)).item()
+    XCTAssertEqual(item?.externalIDs["tmdb"], "42")
+    let nested = try XCTUnwrap(DiscPath("/library/电影 第1碟/Bluray"))
+    XCTAssertTrue(DiscEdition("DISC2").conflicts(with: DiscEdition(nested.editionLabel)))
+    XCTAssertTrue(DiscEdition("第一碟 UHD").conflicts(with: DiscEdition("DISC 1 1080p")))
+    XCTAssertTrue(DiscEdition("DISC 01 导演剪辑").identifies(DiscEdition("第1碟 director")))
+  }
+
   func testRememberedRootIsBoundToMemberReaderAndCurrentVersion() throws {
     let root = try XCTUnwrap(DiscPath("/private/电影/DISC2"))
     let secret = Data(repeating: 61, count: 32)
@@ -47,6 +57,10 @@ extension BluRayPlaybackTests {
     XCTAssertNil(decoded.root(secret: secret, profile: "member", edition: "disc1", mapped: nil))
     XCTAssertNil(decoded.root(secret: secret, profile: "other", edition: "disc2", mapped: nil))
     XCTAssertNil(decoded.root(secret: Data(repeating: 1, count: 32), profile: "member", edition: "disc2", mapped: nil))
+    let original = DiscPath("/emby/电影/DISC2")
+    try record.seal(root, secret: secret, profile: "member", edition: "disc2", mapped: original)
+    XCTAssertEqual(record.root(secret: secret, profile: "member", edition: "disc2", mapped: original), root)
+    XCTAssertNil(record.root(secret: secret, profile: "member", edition: "disc2", mapped: DiscPath("/new")))
   }
 
   func testStorageReferencesCannotEscapeThroughPathsOrAmbiguousEntries() throws {

@@ -25,15 +25,17 @@ nonisolated struct DiscMemory: Codable, Equatable, Sendable {
   let location: Data
   let fingerprint: Data
   var bookmark: Data?
+  var originalMapping: Data?
 
   private func context(profile: String, edition: String) -> Data {
     var fields = [profile, key.server, key.type, key.item, key.source, key.instance ?? "", key.owner ?? "",
-      location.base64EncodedString(), fingerprint.base64EncodedString(), edition]
+      location.base64EncodedString(), fingerprint.base64EncodedString(), edition, originalMapping?.base64EncodedString() ?? ""]
     for id in ids.keys.sorted() { fields += [id, ids[id] ?? ""] }
     return Self.digest(fields)
   }
 
-  mutating func seal(_ root: DiscPath, secret: Data, profile: String, edition: String) throws {
+  mutating func seal(_ root: DiscPath, secret: Data, profile: String, edition: String, mapped: DiscPath? = nil) throws {
+    originalMapping = mapped.map { Self.digest([$0.value]) }
     guard secret.count == 32, !profile.isEmpty, location == Self.digest([root.value]) else { throw DiscError.memory }
     bookmark = try AES.GCM.seal(Data(root.value.utf8), using: SymmetricKey(data: secret),
       authenticating: context(profile: profile, edition: edition)).combined
@@ -45,7 +47,7 @@ nonisolated struct DiscMemory: Codable, Equatable, Sendable {
       let bytes = try? AES.GCM.open(box, using: SymmetricKey(data: secret),
         authenticating: context(profile: profile, edition: edition)),
       let path = DiscPath(String(data: bytes, encoding: .utf8)), Self.digest([path.value]) == location,
-      mapped == nil || mapped == path else { return nil }
+      mapped.map({ Self.digest([$0.value]) }) == originalMapping else { return nil }
     return path
   }
 
@@ -97,7 +99,7 @@ struct VerifiedPlaybackTarget {
   var edition: DiscEdition {
     guard !version.sources.isEmpty else { return DiscEdition(nil) }
     let hint = version.source.discHint
-    return DiscEdition(hint.rawName ?? version.source.name, DiscPath.root(hint.path, directory: true)?.name)
+    return DiscEdition(hint.rawName ?? version.source.name, DiscPath.root(hint.path, directory: true)?.editionLabel)
   }
 
   private static func key(_ version: PlaybackVersion, on connection: any MediaServerConnection,
@@ -304,23 +306,28 @@ struct MoviePilotDiscLocator {
       secret = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
       guard readerData.save(secret, for: .bluRayBookmarkKey) else { throw DiscError.memory }
     }
-    do { try record.seal(candidate.loader.root, secret: secret, profile: profile, edition: editionKey) }
+    do { try record.seal(candidate.loader.root, secret: secret, profile: profile, edition: editionKey, mapped: mappedSource()) }
     catch { throw DiscError.memory }
     return record
   }
 
-  private func locate(saved: DiscMemory?) async throws -> (candidates: [Candidate], partial: Bool) {
+  private func mappedSource() throws -> DiscPath? {
     let version = target.version
     let mapped: DiscPath?
     if !version.sources.isEmpty, version.source.isBluRayFolder,
       let path = DiscPath.root(version.source.discHint.path, directory: true) {
       mapped = try access.settings.mapped(path, server: target.connection.serverName)
     } else { mapped = nil }
+    return mapped
+  }
+
+  private func locate(saved: DiscMemory?) async throws -> (candidates: [Candidate], partial: Bool) {
+    let mapped = try mappedSource()
     var candidates: [Candidate] = []
     var seen = Set<DiscPath>()
     func add(_ root: DiscPath, exact: Bool, remembered: Bool = false) async throws {
       guard seen.insert(root).inserted else { return }
-      let edition = DiscEdition(root.name)
+      let edition = DiscEdition(root.editionLabel)
       guard !target.edition.conflicts(with: edition),
         let loader = try await MoviePilotDiscDirectoryLoader.locate(root, access: access) else { return }
       candidates.append(Candidate(loader: loader, edition: edition, exact: exact, remembered: remembered))
@@ -391,7 +398,9 @@ struct MoviePilotDiscLocator {
       else { throw DiscError.changed }
       snapshot = try await fresh.load()
     } else { snapshot = try await selected.loader.load() }
-    let independent = !confirmed && !selected.exact || target.version.isSeparateDisc || target.version.sources.isEmpty
+    // 记住的是选盘意图，不能因此把单流的进度升级成整盘进度。
+    let independent = target.version.isSeparateDisc || selected.edition.number != nil
+      || (!selected.exact && (!confirmed || selected.remembered || selected.edition.cut != target.edition.cut))
     let disc = try await BluRayDisc.prepare(snapshot, independent: independent) { [target, access, root = selected.loader.root] in
       try await target.revalidate()
       guard let loader = try await MoviePilotDiscDirectoryLoader.locate(root, access: access) else { throw DiscError.changed }
@@ -417,7 +426,7 @@ struct MoviePilotDiscLocator {
   private func prompt(_ candidates: [Candidate], partial: Bool) async throws -> (Candidate, Bool) {
     let options = candidates.enumerated().map { index, entry in
       let source = entry.exact ? "当前版本" : (entry.remembered ? "已记忆的位置" : "整理记录")
-      let label = entry.edition.displayLabel(for: entry.loader.root.name) + " · \(source) \(index + 1)"
+      let label = entry.edition.displayLabel(for: entry.loader.root.editionLabel) + " · \(source) \(index + 1)"
       return DiscPicker.Option(id: entry.id, label: label, canRemember: target.memoryKey != nil && !target.ids.isEmpty)
     }
     let decision = try await target.scope.discPicker.choose(options, partial: partial, duringPlayback: target.duringPlayback)
