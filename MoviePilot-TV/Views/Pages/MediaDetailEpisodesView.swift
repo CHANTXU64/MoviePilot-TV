@@ -321,7 +321,6 @@ private struct EpisodeBrowser: View {
   }
 
   private struct AvailabilityRequest: Equatable {
-    let target: MoviePilotEpisode?
     let transferNames: [String]
     let groupID: String?
     let season: Int
@@ -603,8 +602,10 @@ private struct EpisodeBrowser: View {
       onCannotReportSeasonChange?(cannotReport)
     }
     .onChange(of: panelEpisode) { _, episode in
+      group.checkedEpisode = nil
       guard let episode, entry(for: episode)?.offersPlayback != true else { return }
       group.checkedEpisode = episode
+      group.availabilityUpdates += 1
     }
     .sheet(item: $panelEpisode, onDismiss: runAfterPanelDismiss) { episode in
       panel(for: episode)
@@ -1172,6 +1173,7 @@ private struct EpisodeBrowser: View {
       entry: entry,
       isCancellingTrial: entry.trial.subscriptionID.map(cancellingTrials.contains) ?? false,
       isRechecking: currentAvailability(season: episode.seasonNumber)?.isRefreshing == true,
+      retry: currentAvailability(season: episode.seasonNumber)?.retry ?? 0,
       candidates: episode.tmdbEpisodeID.flatMap { currentAvailability(season: episode.seasonNumber)?.candidates[$0] } ?? [],
       loadFile: { file in
         guard let playback, let context = playbackContext(playback) else { return nil }
@@ -1232,7 +1234,6 @@ private struct EpisodeBrowser: View {
       !episodes.isEmpty
     else { return nil }
     return AvailabilityRequest(
-      target: group.checkedEpisode.flatMap { episodes.contains($0) ? $0 : nil },
       transferNames: EpisodePlaybackContext.transferNames(for: media),
       groupID: groupID, season: seasonNumber, episodeCount: episodes.count,
       episodeRetry: group.episodeRetries[seasonNumber, default: 0],
@@ -1254,7 +1255,8 @@ private struct EpisodeBrowser: View {
     group.availability[request.season] = pending
     let readyBeforeCheck = trial.readyEpisodes(among: episodes.compactMap(trialKey(for:)))
     let lookup = await apiService.sessionScope.playbackCoordinator.episodePlaybackLookup(
-      for: episodes, context: context, forceRefresh: forceRefresh, checking: request.target)
+      for: episodes, context: context, forceRefresh: forceRefresh,
+      checking: group.checkedEpisode.flatMap { episodes.contains($0) ? $0 : nil })
     guard canPublish(request.session) else { return }
     var state = SeasonAvailability(source: request.source, retry: request.retry)
     if let lookup {

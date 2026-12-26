@@ -41,7 +41,9 @@ struct EpisodeFileSection: View {
   @ViewBuilder
   private var audioRow: some View {
     let options = Self.options(for: selection.audioTracks)
-    if let current = selection.audio, let option = options.first(where: { $0.value == current.id }) {
+    if options.isEmpty && !selection.audioTracks.isEmpty {
+      Text("音轨编号重复，请在播放时选择音轨。").font(.caption).foregroundStyle(.secondary)
+    } else if let current = selection.audio, let option = options.first(where: { $0.value == current.id }) {
       EpisodeFileRow(
         title: "音频", value: option.title, detail: option.detail, options: options,
         selection: Binding { selection.audio?.id ?? "" } set: { selection.selectAudio($0) })
@@ -57,6 +59,8 @@ struct EpisodeFileSection: View {
       EpisodeFileRow(
         title: "字幕", value: current?.title ?? "关闭", detail: current?.detail, options: options,
         selection: Binding { selection.subtitle } set: { selection.selectSubtitle($0) })
+    } else if !selection.subtitleTracks.isEmpty {
+      Text("字幕编号重复，请在播放时选择字幕。").font(.caption).foregroundStyle(.secondary)
     } else if selection.source?.streams.isEmpty == false {
       // 服务器还没分析过的文件没有任何轨道信息，不能说它没有字幕。
       EpisodeFileRow(
@@ -66,7 +70,9 @@ struct EpisodeFileSection: View {
   }
 
   static func options(for tracks: [ServerTrack]) -> [PickerOption<ServerTrack.ID>] {
-    tracks.enumerated().map { index, track in
+    // 上报和起播都要按服务器序号选轨，不能只给菜单临时补一个不同的 ID。
+    guard Set(tracks.map(\.id)).count == tracks.count else { return [] }
+    return tracks.enumerated().map { index, track in
       PickerOption(
         title: PlayerTrackLabel.name(for: PlayerTrack(track, id: index), index: index), value: track.id,
         detail: PlaybackMediaInfo.trackDetail(track))

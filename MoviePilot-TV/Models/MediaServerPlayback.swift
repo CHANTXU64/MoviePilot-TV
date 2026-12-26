@@ -404,9 +404,9 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   let seriesName: String?
   /// 服务器上的季号、集号（来自文件名或 NFO，不一定是 MoviePilot 详情页显示的编号）。
   /// 一个文件包含多集时，`episodeNumberEnd` 是其中最后一集。
-  let seasonNumber: Int?
-  let episodeNumber: Int?
-  let episodeNumberEnd: Int?
+  private(set) var seasonNumber: Int?
+  private(set) var episodeNumber: Int?
+  private(set) var episodeNumberEnd: Int?
   /// 片长（秒）；服务器还没分析出时为 nil。
   private(set) var runtimeSeconds: Double?
   /// 服务器记录的续播位置（秒），没有时为 0。
@@ -422,7 +422,7 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   /// 剧集的单集条目上，`tmdb` 是 TMDB 单集 ID，不是剧的 ID。
   private(set) var externalIDs: [String: String]
   /// 服务器看到的文件路径；服务器没给（或这个用户看不到）时为 nil。单集对应拿它和 MoviePilot 的整理记录比。
-  let path: String?
+  private(set) var path: String?
   /// 首播日期，服务器给的原样（如 `2025-01-05T00:00:00.0000000Z`）；单集对应按季号集号对上时用来核对。
   private(set) var premiereDate: String?
   /// 单集所属剧在这台服务器上的条目 ID；按剧的外部编号去 MoviePilot 取信息时用。
@@ -502,6 +502,18 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
     result.episodeSeasonID = listed.episodeSeasonID ?? episodeSeasonID
     result.episodeListingReadAt = listed.episodeListingReadAt
     return result
+  }
+
+  /// 同条目换版可能只返回观看数据。已复核的归属仅保留在播放副本上，供下一次换版使用。
+  mutating func keepEpisodeIdentity(from previous: Self) {
+    guard kind == .episode, previous.kind == .episode, id == previous.id else { return }
+    seriesID = seriesID ?? previous.seriesID
+    episodeSeasonID = episodeSeasonID ?? previous.episodeSeasonID
+    seasonNumber = seasonNumber ?? previous.seasonNumber
+    episodeNumber = episodeNumber ?? previous.episodeNumber
+    episodeNumberEnd = episodeNumberEnd ?? previous.episodeNumberEnd
+    path = path ?? previous.path
+    externalIDs.merge(previous.externalIDs) { current, _ in current }
   }
 
   /// 只补齐同一集的判断依据，保留本轮读取和本机待写合并后的观看记录。

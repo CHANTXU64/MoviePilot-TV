@@ -31,7 +31,8 @@ final class PlaybackItemCache {
     init(_ entries: [Int: String]) { self.entries = entries }
 
     func agreesWithListing(_ season: ServerEpisodeRead.Season) -> Bool {
-      !entries.isEmpty && entries.count == season.listed.count && season.listed.allSatisfy { entries[$0.value] == $0.key }
+      // 两边都空只能说明未发现清单矛盾。目标能否判缺仍由 verify 单独核实。
+      entries.count == season.listed.count && season.listed.allSatisfy { entries[$0.value] == $0.key }
     }
 
     nonisolated deinit {}

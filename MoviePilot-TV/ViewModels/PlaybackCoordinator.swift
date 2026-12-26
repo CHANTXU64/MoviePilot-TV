@@ -124,8 +124,6 @@ nonisolated enum EpisodeMatchAcceptance: Comparable, Sendable {
   case consistentNumberMatches
   /// 面板说明了“可能不是这一集”：也试只按季号集号对上、编号没有冲突的文件。
   case numberMatches
-  /// 面板说明了“编号属于另一部剧”：编号指向别的剧的文件也试（仍先试没有冲突的）。
-  case identityConflicts
 }
 
 enum PlaybackError: LocalizedError, Equatable {
@@ -1052,11 +1050,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 先等上一次播放的进度写回发完（最多 `pendingReportWait`），读到的才是刚看到的位置。
   func seriesContinuation(
     _ context: EpisodePlaybackContext, forceRefresh: Bool = false,
+    choose: (EpisodeResolver.SeriesProgress, [ServerEpisodeLookup]) async throws -> SeriesContinuation.Choice? = { _, _ in nil },
     prefetch: (EpisodeResolver.SeriesProgress, MoviePilotReads) async -> Void = { _, _ in }
   ) async -> EpisodeResolver.SeriesContinuationRead? {
     guard scope.canContinue, allowsPlayback else { return nil }
     await reporter.waitForQueued(atMost: Self.pendingReportWait)
-    return await episodeResolver.seriesContinuation(context, forceRefresh: forceRefresh, prefetch: prefetch)
+    return await episodeResolver.seriesContinuation(context, forceRefresh: forceRefresh, choose: choose, prefetch: prefetch)
   }
 
   /// 试看的这一集整理好了：叫媒体服务器马上入库，不等它自己发现新文件（规则见 `EpisodeResolver.requestLibraryScan`）。

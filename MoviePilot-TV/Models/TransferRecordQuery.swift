@@ -70,7 +70,6 @@ nonisolated struct TransferRecordQuery: Equatable, Sendable {
     let server: String
     let itemID: String
     let path: String
-    var needsRecord = true
   }
 
   /// 同一轮的多个服务器、关键词和对账重读共用。
@@ -101,17 +100,16 @@ nonisolated struct TransferRecordQuery: Equatable, Sendable {
     }
   }
 
-  /// 每个查询各自从第一页增量对账。目录未覆盖时轮流读下一页，所有词共用同一预算。
+  /// 同一目标路径可能以另一标题或来源重新整理，前缀精确命中也要核对包含查询。
+  /// 每个词各自从第一页增量对账，轮流读下一页，预算耗尽时保留未读全状态。
   static func readBatch(
-    queries: [String], tmdbID: Int, targets: Set<Target>, previous: [String: Self],
+    queries: [String], tmdbID: Int, previous: [String: Self],
     pageSize: Int, budget: Budget, fetch: (String, Int) async throws -> Page
   ) async throws -> Batch {
     var batch = Batch()
     var queue: [String] = []
     for query in queries where !queue.contains(query) { queue.append(query) }
     var cursors = Dictionary(uniqueKeysWithValues: queue.map { ($0, Cursor(previous: previous[$0])) })
-    let paths = targets.compactMap { EpisodeFilePath(path: $0.path) }
-    let wanted = targets.filter(\.needsRecord).compactMap { EpisodeFilePath(path: $0.path) }
     while !queue.isEmpty {
       try Task.checkCancellation()
       let query = queue.removeFirst()
@@ -144,15 +142,6 @@ nonisolated struct TransferRecordQuery: Equatable, Sendable {
       if !cursor.completed {
         if cursor.page == 1 { queue.insert(query, at: 0) } else { queue.append(query) }
       }
-      if !wanted.isEmpty, batch.complete {
-        let matches = EpisodeFilePath.matches(batch.records, paths: paths)
-        // 仅凭尾部命中时，原名下仍可能有另一挂载目录的精确记录。
-        let hasUntriedPrefix = queue.contains { $0.hasSuffix("*") && batch.queries[$0] == nil }
-        if wanted.allSatisfy({ path in
-          guard let match = matches[path.fullPath], match.placement != nil else { return false }
-          return match.rank == .max || !hasUntriedPrefix
-        }) { break }
-      }
     }
     return batch
   }
@@ -162,7 +151,7 @@ nonisolated struct TransferRecordQuery: Equatable, Sendable {
     fetch: (String, Int) async throws -> Page
   ) async throws -> Self {
     let batch = try await readBatch(
-      queries: [query], tmdbID: tmdbID, targets: [], previous: previous.map { [query: $0] } ?? [:],
+      queries: [query], tmdbID: tmdbID, previous: previous.map { [query: $0] } ?? [:],
       pageSize: pageSize, budget: Budget(pageLimit), fetch: fetch)
     return batch.queries[query] ?? Self(records: [], seenIDs: nil, total: nil).partial
   }

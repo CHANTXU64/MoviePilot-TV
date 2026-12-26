@@ -189,7 +189,7 @@ nonisolated struct EpisodeFilePath: Sendable {
     let placement: EpisodePlacement?
   }
 
-  /// 读历史时判断哪些路径还要补查，建表时判断记录归属，两处使用同一组竞争路径和排序。
+  /// 所有候选副本一起比较，同一路径下集号或剧集组互相矛盾时不采信。
   static func matches(_ records: [EpisodeTransferRecord], paths: [Self]) -> [String: Match] {
     let byName = Dictionary(grouping: paths, by: \.filename).mapValues { Dictionary(grouping: $0, by: \.stemPath) }
     var best: [String: Match] = [:]
@@ -313,7 +313,7 @@ nonisolated struct UncertainEpisodeMatch: Equatable, Sendable {
   var hasConsistentSeasonOffset = false
   /// 服务器上这个文件没有资料：没有任何外部编号，也没有首播日期。多半没刮削到，标题就是文件名。
   var serverHasNoMetadata = false
-  /// 这个文件的外部编号在 TMDB 指向别的剧：很可能不是这一集，上一集、下一集不自动接着播它（面板里仍可选择播放）。
+  /// 这个文件的外部编号在 TMDB 指向别的剧：不能用于播放或手动指定。
   var identityConflict = false
   var numberingConflict = false
   /// 核对日期用的 MoviePilot 日期：这个文件第一集在所用编号（默认顺序，或 `episodeGroup` 那套）里的播出日期。
@@ -1032,12 +1032,28 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
       guard fresh.hasFile, fresh.seriesID == recorded.seriesID, fresh.externalIDs[source] == value else { return .changed }
     case nil:
       // 按整理记录或季号集号对应的：能反查的外部编号也不能变。补查按这些编号判断过它是不是这部剧的这一集
-      // （编号指向别的剧的文件起播要单独许可），重新刮削换了编号要按新编号重建对应表。
+      // ，重新刮削换了编号要按新编号重建对应表。
       guard ExternalEvidenceRequest.lookupIDs(of: fresh) == ExternalEvidenceRequest.lookupIDs(of: recorded) else {
         return .changed
       }
     }
     return unnumberedFileUnchanged(fresh, recorded) ? .same : .changed
+  }
+
+  /// 详情直接打开的无编号文件，换版时可能只读到 UserData。已知归属不能冲突，缺字段不补造单集身份。
+  static func matchesDirectFile(_ recorded: ServerMediaItem, _ fresh: ServerMediaItem, matchedEpisode: Bool) -> Bool {
+    guard fresh.kind == .episode, fresh.hasFile, fresh.id == recorded.id else { return false }
+    if matchedEpisode || recorded.tmdbEpisodeID != nil {
+      return admit(fresh, as: EpisodeFileJudgement(file: recorded, tmdbEpisodeID: nil)) == .same
+    }
+    func agrees<T: Equatable>(_ old: T?, _ new: T?) -> Bool {
+      guard let old, let new else { return true }
+      return old == new
+    }
+    return sameSeries(fresh, recorded) && agrees(recorded.episodeSeasonID, fresh.episodeSeasonID)
+      && agrees(recorded.seasonNumber, fresh.seasonNumber) && agrees(recorded.episodeNumber, fresh.episodeNumber)
+      && agrees(recorded.episodeNumberEnd, fresh.episodeNumberEnd) && agrees(recorded.path, fresh.path)
+      && recorded.externalIDs.allSatisfy { agrees($0.value, fresh.externalIDs[$0.key]) }
   }
 
   /// 还在同一部剧的条目下（两次都读到所属剧时要一致）：同一个条目被归到别的剧，之前的对应就不算数。

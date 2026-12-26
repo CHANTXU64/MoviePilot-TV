@@ -364,6 +364,22 @@ final class SeriesContinuationTests: XCTestCase {
     XCTAssertEqual(choose([watched, confirmed, later], next: later, watched: watched), .openPanel(episode(1, 4)))
   }
 
+  func testRememberingFirstEpisodeDoesNotShortenACompletedPair() {
+    let pair = ServerMediaItem(
+      id: "pair", kind: .episode, seasonNumber: 1, episodeNumber: 1, episodeNumberEnd: 2, played: true, seriesID: "s")
+    let list = Array(season1.prefix(2))
+    let episodes = MoviePilotEpisode.list(list, season: 1)
+    var index = ServerEpisodeIndex(
+      serverName: "emby", hasSeries: true, episodes: [pair],
+      lists: [EpisodeListKey(episodeGroup: nil, season: 1): list])
+    XCTAssertEqual(index.coverageByFile[pair.id], [101, 102])
+    index.preferVerified(pair, for: 101, order: 0)
+    let choice = checkedChoose(
+      upNext: nil, lastWatched: pair, serverName: "emby", lookups: [.loaded(index)],
+      seasons: [.init(number: 1, episodes: episodes)], knownSeasons: [1], catalogComplete: true)
+    XCTAssertEqual(choice, .start(episodes[0], season: episodes))
+  }
+
   func testMultiEpisodeFileMatchedByNumberIsPlacedByAllItsEpisodes() {
     // 没有编号的 E05–E06：接着看从第 5 集，看完后下一集是第 2 季第 1 集（不随遍历顺序变，也不混用剧集组编号）。
     let half = file("x", episode: 5, end: 6)

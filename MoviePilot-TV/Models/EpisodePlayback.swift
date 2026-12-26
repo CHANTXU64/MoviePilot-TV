@@ -224,7 +224,7 @@ nonisolated struct QueuedEpisode: Equatable, Sendable {
   var pick: EpisodeFilePick? = nil
   /// 和整剧续播的首选不同，明选文件不可静默替换。
   var chosenFile: EpisodeFileCandidate? = nil
-  var isTemporary: Bool { chosenFile?.confirmed == false }
+  var isTemporary: Bool { chosenFile?.isTemporary == true }
 }
 
 /// 单集面板里的选择，只对那一份文件的那个版本有效：起播时换了别的文件或版本，就照常自动选。
@@ -797,6 +797,14 @@ nonisolated enum SeriesContinuation {
     case playServerFile(ServerMediaItem, resumes: Bool, episode: MoviePilotEpisode?)
     /// 没法确定播哪一集，说明原因。
     case explain(Reason)
+
+    var targetEpisodeID: Int? {
+      switch self {
+      case .play(let episode, _, _, _), .start(let episode, _), .openPanel(let episode): episode.tmdbEpisodeID
+      case .playServerFile(_, _, let episode): episode?.tmdbEpisodeID
+      case .explain: nil
+      }
+    }
   }
 
   enum Reason: Equatable, Sendable {
@@ -965,7 +973,9 @@ nonisolated enum SeriesContinuation {
           need([season])
           return entries.firstIndex { $0.episode.seasonNumber == season && $0.episode.episodeNumber == number }
         }
-        let confirmedIDs = index.confirmed.compactMap { id, files in files.contains { $0.id == file.id } ? id : nil }
+        var confirmedIDs = Set(index.confirmed.compactMap { id, files in files.contains { $0.id == file.id } ? id : nil })
+        // 记住其中一集只会提升那一集的优先级，文件仍覆盖本轮清单核实的全部集。
+        if !confirmedIDs.isEmpty, let covered = index.coverageByFile[file.id] { confirmedIDs.formUnion(covered) }
         let confirmed = confirmedIDs.compactMap { positions[$0] }
         // 编号对到的集可能在还没读的季里（服务器按别的顺序分季）；集列表读全没有也要读完才知道。
         if confirmed.count < confirmedIDs.count { needAny() }

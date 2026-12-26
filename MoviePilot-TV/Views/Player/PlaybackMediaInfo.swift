@@ -130,7 +130,7 @@ nonisolated extension PlaybackMediaInfo {
       case "vc1": "VC-1"
       default: codec.uppercased()
       }
-    return [name, bitDepth.map { "\($0) bit" }].compactMap { $0 }.joined(separator: " ")
+    return [name, bitDepth.flatMap { $0 > 0 ? "\($0) bit" : nil }].compactMap { $0 }.joined(separator: " ")
   }
 
   static func frameRate(_ value: Double?) -> String? {
@@ -306,7 +306,7 @@ extension PlaybackMediaInfo {
     switch track.kind {
     case .audio:
       let profile = track.profile
-      let isDTSX = profile?.contains("DTS:X") == true
+      let isDTSX = profile?.localizedCaseInsensitiveContains("DTS:X") == true
       let format = audioFormat(
         codec: track.codec ?? "", profile: profile,
         isObjectAudio: isDTSX || profile?.localizedCaseInsensitiveContains("atmos") == true, isDTSX: isDTSX)

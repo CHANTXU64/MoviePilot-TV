@@ -202,7 +202,6 @@ final class EpisodeMatchingTests: XCTestCase {
   func testWeakMultiEpisodePrefixStillSearchesForExactRecord() async throws {
     let batch = try await TransferRecordQuery.readBatch(
       queries: ["Show*", "Show"], tmdbID: 100,
-      targets: [.init(server: "s", itemID: "pair", path: "/actual/Show/E03.mkv")],
       previous: [:], pageSize: 100, budget: .init(10)
     ) { query, _ in
       let path = query == "Show*" ? "/other/Show/E03.mkv" : "/actual/Show/E03.mkv"
@@ -341,7 +340,6 @@ final class EpisodeMatchingTests: XCTestCase {
       transferRecords: { _ in
         let batch = try await TransferRecordQuery.readBatch(
           queries: ["展示名*", "原名*"], tmdbID: 100,
-          targets: Set(files.map { .init(server: "emby", itemID: $0.id, path: $0.path!) }),
           previous: [:], pageSize: 100, budget: .init(10)
         ) { query, _ in
           guard query == "展示名*" else { throw APIError.httpStatus(statusCode: 502, message: nil) }

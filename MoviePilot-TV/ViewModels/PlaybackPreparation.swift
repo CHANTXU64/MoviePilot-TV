@@ -442,16 +442,21 @@ enum PlaybackSwitch {
       if let queued, sourceID == nil {
         plan = try await resolver.prepareSwitchedEpisode(id, queued, on: connection)
       } else {
-        guard let item = try await connection.item(id: id, timeout: nil) else { throw PlaybackError.notFound }
-        if sourceID != nil, id == original.item.id, let current = original.episode {
-          if !current.coveredEpisodeIDs.isEmpty {
+        guard var item = try await connection.item(id: id, timeout: nil) else { throw PlaybackError.notFound }
+        if sourceID != nil, id == original.item.id {
+          guard original.item.admitsDetail(item) else { throw PlaybackError.notFound }
+          item = item.usingListing(original.item)
+          if let current = original.episode, !current.coveredEpisodeIDs.isEmpty {
             let judgement = EpisodeFileJudgement(
               file: original.item, tmdbEpisodeID: current.episode.tmdbEpisodeID, coveredEpisodeIDs: current.coveredEpisodeIDs)
             guard ServerEpisodeIndex.admit(item, as: judgement) == .same else {
               throw PlaybackError.episodeUnavailable("合并文件的季集信息已变化，请回到详情页重新核对")
             }
+          } else if original.item.kind == .episode, original.item.episodeTarget == nil, !original.item.hasEpisodeListing {
+            guard ServerEpisodeIndex.matchesDirectFile(original.item, item, matchedEpisode: original.episode != nil)
+            else { throw PlaybackError.notFound }
           }
-          queued = current
+          queued = original.episode
         }
         plan = try await PlaybackPreparation.prepare(
           item, on: connection, read: read, preferredSourceID: sourceID, episode: queued)
@@ -463,7 +468,11 @@ enum PlaybackSwitch {
       } else {
         transition = version.item.hasMultipleParts ? .resume : .item(position)
       }
-      return try await plan.prepareStream(using: read, for: transition)
+      var next = try await plan.prepareStream(using: read, for: transition)
+      if case .version = transition.operation {
+        next.item.keepEpisodeIdentity(from: original.item)
+      }
+      return next
     }
   }
 }

@@ -306,6 +306,7 @@ struct ReadingSheet<Sidebar: View, Footer: View>: View {
   let footer: Footer
   private var focusesBodyByDefault = true
   private var size = ReadingSheetSize.standard
+  private var minimumReadingHeight: CGFloat?
 
   @FocusState private var focusedChunkIndex: Int?
 
@@ -315,6 +316,7 @@ struct ReadingSheet<Sidebar: View, Footer: View>: View {
     blocks: [ReadingBlock],
     focusesBodyByDefault: Bool = true,
     size: ReadingSheetSize = .standard,
+    minimumReadingHeight: CGFloat? = nil,
     @ViewBuilder sidebar: () -> Sidebar,
     @ViewBuilder footer: () -> Footer
   ) {
@@ -324,6 +326,7 @@ struct ReadingSheet<Sidebar: View, Footer: View>: View {
     self.focusesBodyByDefault = focusesBodyByDefault
     self.size = size
     self.sidebar = sidebar()
+    self.minimumReadingHeight = minimumReadingHeight
     self.footer = footer()
   }
 
@@ -338,8 +341,16 @@ struct ReadingSheet<Sidebar: View, Footer: View>: View {
       }
 
       VStack(alignment: .leading, spacing: 0) {
-        reading
-        footer
+        // 先为正文保留空间，再让可切换滚动布局的底栏按剩余高度选择呈现方式。
+        reading.frame(minHeight: minimumReadingHeight)
+        if minimumReadingHeight != nil {
+          ViewThatFits(in: .vertical) {
+            footer.fixedSize(horizontal: false, vertical: true)
+            ScrollView(.vertical) { footer }
+          }
+        } else {
+          footer
+        }
       }
       .focusSection()
     }

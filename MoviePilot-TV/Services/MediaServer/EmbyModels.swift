@@ -593,7 +593,8 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
       video: video.map {
         .init(
           codec: $0.codec, width: $0.width, height: $0.height, bitDepth: $0.bitDepth,
-          frameRate: $0.averageFrameRate ?? $0.realFrameRate, bitrate: $0.bitRate, isInterlaced: $0.isInterlaced)
+          frameRate: [$0.averageFrameRate, $0.realFrameRate].compactMap { $0 }.first { $0.isFinite && $0 > 0 },
+          bitrate: $0.bitRate, isInterlaced: $0.isInterlaced)
       })
   }
 

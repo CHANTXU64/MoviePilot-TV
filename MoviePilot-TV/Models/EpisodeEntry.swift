@@ -104,7 +104,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   /// 确定能播的服务器：查到确定能播，或试看的这一集已经入库、而且确定是这一集。
   var playableServer: String? {
     if case .playable(let server) = availability { return server }
-    if case .ready(let server, nil) = trial.progress { return server }
+    if availability?.hasIdentityConflict != true, case .ready(let server, nil) = trial.progress { return server }
     return nil
   }
 
@@ -119,13 +119,13 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     return nil
   }
 
-  /// 卡片上显示播放角标、面板里有「播放」：确定能播，或按季号集号找到了文件。
-  var offersPlayback: Bool { isPlayable || uncertainMatch != nil }
+  /// 文件已明确属于别剧时只提供重新核对，不能用之前的试看入库状态放行。
+  var offersPlayback: Bool { isPlayable || uncertainMatch?.match.identityConflict == false }
 
   /// 在单集面板按「播放」「仍要播放」时给起播的许可：按此刻面板显示的说明。
   var panelPlaybackAcceptance: EpisodeMatchAcceptance {
     guard let uncertain = uncertainMatch else { return .confirmedOnly }
-    return uncertain.match.identityConflict ? .identityConflicts : .numberMatches
+    return uncertain.match.identityConflict || uncertain.match.acceptsCardPlayback ? .confirmedOnly : .numberMatches
   }
 
   /// 遥控器播放键在不能播的集上提示的原因；能播（含按季号集号找到了文件）时为 nil。
@@ -209,6 +209,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   }
 
   var cardStatus: CardStatus? {
+    if uncertainMatch?.match.identityConflict == true { return .attention }
     if offersPlayback { return .playable }
     if trial.isInProgress, let indicator = Self.trialIndicator(trial) { return .trialInProgress(indicator) }
     if let stoppedEnding { return .trialStopped(stoppedEnding) }
@@ -382,6 +383,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     }
     if let uncertain = uncertainMatch {
       let text = uncertain.match.statusText(server: uncertain.server, allowsSeasonDateOffset: allowsSeasonDateOffset)
+      if uncertain.match.identityConflict { return Panel(.caution, text, buttons: [.recheck]) }
       let detail = trial.progress?.isReady == true ? "试看的这一集已经入库。" + (text.detail ?? "") : text.detail
       // 服务器上没有资料的，刷新元数据后要能在这里重新检查。
       let buttons: [PanelButton] = uncertain.match.serverHasNoMetadata ? [.play, .recheck] : [.play]

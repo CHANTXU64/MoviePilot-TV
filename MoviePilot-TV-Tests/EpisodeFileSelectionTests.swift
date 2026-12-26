@@ -41,6 +41,40 @@ final class EpisodeFileSelectionTests: XCTestCase {
 
   // MARK: 文字
 
+  func testInvalidFrameRateAndBitDepthAndDuplicateTracks() throws {
+    let media = try source(#"""
+      {"Id":"a","Container":"mkv","MediaStreams":[
+        {"Type":"Video","Codec":"hevc","AverageFrameRate":0,"RealFrameRate":24,"BitDepth":0},
+        {"Type":"Audio","Index":1,"Codec":"dca","Profile":"dts:x"},
+        {"Type":"Audio","Index":1,"Codec":"aac"}]}
+      """#)
+    let detail = try XCTUnwrap(Info.versionDetail(media))
+    XCTAssertTrue(detail.contains("24 帧/秒"))
+    XCTAssertFalse(detail.contains("0 bit"))
+    XCTAssertTrue(Info.trackDetail(try XCTUnwrap(media.tracks.first))?.contains("DTS:X") == true)
+    XCTAssertTrue(EpisodeFileSection.options(for: media.tracks).isEmpty)
+  }
+
+  func testPanelRequestKeepsTrackChoiceAcrossProgressRefresh() {
+    let destination = PlaybackServer.Destination()
+    func request(_ time: Double, episode: Int = 1, instance: String? = nil) -> EpisodePanelFile.Request {
+      var item = ServerMediaItem(id: "e1", kind: .episode, seasonNumber: 1, episodeNumber: episode, seriesID: "s1")
+      item.episodeListingReadAt = Date(timeIntervalSince1970: time)
+      let file = EpisodeFileCandidate(id: .init(server: "mp", itemID: item.id), destination: destination, series: 100,
+                                      episode: 11, item: item, coverage: [], match: nil, remembered: false,
+                                      presentedInstance: instance)
+      return .init(episode: 11, candidate: file, availability: .playable(server: "mp"))
+    }
+    XCTAssertEqual(request(1), request(2))
+    XCTAssertEqual(request(1, instance: "old"), request(2, instance: "old"))
+    XCTAssertNotEqual(request(1, instance: "old"), request(2))
+    XCTAssertNotEqual(request(1), request(2, instance: "new"))
+    var retry = request(1)
+    retry.retry = 1
+    XCTAssertNotEqual(request(1), retry, "主动重新核对后文件读取失败也能重试")
+    XCTAssertNotEqual(request(1), request(2, episode: 2))
+  }
+
   func testDetailsReadVideoAudioAndSubtitleParametersFromTheServer() throws {
     let source = try remux()
     XCTAssertEqual(
@@ -334,6 +368,34 @@ final class EpisodeFileSelectionTests: XCTestCase {
     await back.load { _ in other }
     XCTAssertTrue(back.failed)
     XCTAssertNil(back.selection, "不能拿另一份文件的版本和轨道起播")
+  }
+
+  func testTallFileControlsScrollWithoutCrowdingOutEpisodeText() async throws {
+    @MainActor final class Measurement {
+      var viewport: CGFloat?
+    }
+    let measurement = Measurement()
+    let sheet = ReadingSheet(
+      title: "单集标题", blocks: [ReadingBlock("简介")], minimumReadingHeight: 160
+    ) {
+      Text("播放")
+    } footer: {
+      // 高于给正文留出 160pt 后的余量，但单独放得进整个右栏。
+      Color.clear.frame(height: 680)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+          proxy.bounds(of: .scrollView(axis: .vertical))?.height ?? 0
+        } action: { measurement.viewport = $0 }
+    }
+    let window = UIWindow(frame: UIScreen.main.bounds)
+    window.rootViewController = UIHostingController(rootView: sheet)
+    window.makeKeyAndVisible()
+    defer { window.isHidden = true }
+    for _ in 0..<50 where measurement.viewport == nil {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    let viewport = try XCTUnwrap(measurement.viewport)
+    XCTAssertGreaterThan(viewport, 0, "文件控件应切换到独立的滚动区域")
+    XCTAssertLessThanOrEqual(viewport, ReadingSheetSize.standard.height - 2 * ReadingSheetLayout.verticalPadding - 160)
   }
 
   func testPanelSurvivesLosingTheFileWhileOpen() async throws {

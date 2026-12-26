@@ -59,7 +59,7 @@ final class TransferRecordQueryTests: XCTestCase {
     let terms = ["A*", "B*", "A", "B"]
     var reads: [String] = []
     let result = try await TransferRecordQuery.readBatch(
-      queries: terms + ["A"], tmdbID: 100, targets: [], previous: [:], pageSize: 1, budget: .init(10)
+      queries: terms + ["A"], tmdbID: 100, previous: [:], pageSize: 1, budget: .init(10)
     ) { query, page in
       reads.append(query)
       return ([self.record(page)], 4)
@@ -77,15 +77,31 @@ final class TransferRecordQueryTests: XCTestCase {
     XCTAssertFalse(limited.complete)
   }
 
+  func testSuffixRequiresContainingQueryAndExactPathChecksOtherTitle() async throws {
+    let path = "/movie/show/E01.mkv"
+    let suffix = EpisodeTransferRecord(id: 1, mediaID: "100", seasons: "S01", episodes: "E01", path: "/tv/show/E01.mkv")
+    let exact = EpisodeTransferRecord(id: 2, mediaID: "100", seasons: "S01", episodes: "E02", path: path)
+    let other = EpisodeTransferRecord(id: 3, mediaID: "100", seasons: "S01", episodes: "E03", path: path)
+    let file = try XCTUnwrap(EpisodeFilePath(path: path))
+    for (queries, needsExact) in [(["A*", "A"], true), (["A*", "B*"], false), (["A*", "A"], false)] {
+      let batch = try await TransferRecordQuery.readBatch(
+        queries: queries, tmdbID: 100, previous: [:], pageSize: 100, budget: .init(10)
+      ) { query, _ in
+        if needsExact { return ([query == "A*" ? suffix : exact], 1) }
+        return ([query == "A*" ? exact : other], 1)
+      }
+      XCTAssertEqual(batch.order, queries)
+      let result = try XCTUnwrap(EpisodeFilePath.matches(batch.records, paths: [file])[file.fullPath])
+      XCTAssertEqual(result.placement?.episodes, needsExact ? [2] : nil)
+    }
+  }
+
   func testOneRecordCannotCoverTwoCopiesWithTheSameSuffix() async throws {
     let a = "/a/show/S01/E01.mkv"
     let b = "/b/show/S01/E01.mkv"
-    let targets: Set<TransferRecordQuery.Target> = [
-      .init(server: "first", itemID: "e1", path: a), .init(server: "second", itemID: "e1", path: b),
-    ]
     var reads = [String]()
     let batch = try await TransferRecordQuery.readBatch(
-      queries: ["A*", "B*", "A", "B"], tmdbID: 100, targets: targets, previous: [:], pageSize: 100, budget: .init(10)
+      queries: ["A*", "B*", "A", "B"], tmdbID: 100, previous: [:], pageSize: 100, budget: .init(10)
     ) { query, _ in
       reads.append(query)
       let first = query == "A*"
@@ -93,7 +109,7 @@ final class TransferRecordQueryTests: XCTestCase {
         id: first ? 1 : 2, mediaID: "100", seasons: "S01", episodes: "E01",
         episodeGroup: first ? "g1" : "g2", path: first ? a : b)], 1)
     }
-    XCTAssertEqual(reads, ["A*", "B*"])
+    XCTAssertEqual(reads, ["A*", "B*", "A", "B"])
     XCTAssertEqual(batch.records.map(\.episodeGroup), ["g1", "g2"])
     let file = ServerMediaItem(id: "e1", kind: .episode, seasonNumber: 1, episodeNumber: 1, path: b)
     let index = ServerEpisodeIndex(
@@ -109,7 +125,7 @@ final class TransferRecordQueryTests: XCTestCase {
     let pages = Pages([[record(1)], [record(2)]], total: 2)
     for call in 1...2 {
       let batch = try await TransferRecordQuery.readBatch(
-        queries: ["A"], tmdbID: 100, targets: [], previous: [:], pageSize: 1, budget: budget,
+        queries: ["A"], tmdbID: 100, previous: [:], pageSize: 1, budget: budget,
         fetch: { pages.fetch($0, $1) })
       XCTAssertEqual(batch.exhausted, call == 2)
       XCTAssertEqual(batch.queries["A"]?.complete, call == 1)
