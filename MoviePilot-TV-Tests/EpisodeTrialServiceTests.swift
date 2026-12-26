@@ -807,7 +807,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
   func testEpisodeFoundOnlyByNumbersCountsAsInTheLibrary() async throws {
     // 入库后服务器上的文件没有 TMDB 单集编号，只按季号集号对上：入库这一步只看服务器上有没有文件，也算入库，但要标明。
     let library = LibraryBox()
-    let match = UncertainEpisodeMatch(season: 1, episode: 5, episodeGroup: nil, airDate: .unknown)
+    let match = UncertainEpisodeMatch(season: 1, episode: 5, episodeGroup: nil, airDate: .differs(server: "2025-01-01", moviePilot: "2025-01-04"))
     try await withService(availability: { _, _ in library.value }) { _, service, _, request in
       _ = await service.start(request)
       backend.finishSearch(submitted: true)
@@ -1118,7 +1118,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       try await waitUntil { scans.scopes.count == 1 }
       library.value = .uncertain(
         server: "测试媒体库", match: UncertainEpisodeMatch(
-          season: 1, episode: 5, episodeGroup: nil, airDate: .compare(server: "2025-01-01", moviePilot: "2025-01-20")))
+          season: 1, episode: 5, episodeGroup: nil, airDate: .unknown, identityConflict: true))
       let verifying = await service.refresh(request)
       XCTAssertEqual(verifying, .waitingForLibrary)
       clock.advance(by: EpisodeTrialService.libraryScanFallbackDelay + 1)

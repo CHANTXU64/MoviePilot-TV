@@ -119,8 +119,7 @@ enum PlaybackTarget: Equatable {
 nonisolated enum EpisodeMatchAcceptance: Comparable, Sendable {
   /// 卡片、播放键和长按菜单。默认只播确定的文件，缺少可靠单集编号时逐份核对能否按季集号起播。
   case confirmedOnly
-  /// 详情页「继续播放」：确定的文件之外，也播只按季号集号对上、没有迹象表明是别的集的文件
-  /// （`UncertainEpisodeMatch.hasNoContraryEvidence`）。以 MoviePilot 的 TMDB 集列表为准，不弹面板打断观看。
+  /// 详情页「继续播放」也允许按季集号匹配，日期有偏差的副本排在后面。
   case consistentNumberMatches
   /// 面板说明了“可能不是这一集”：也试只按季号集号对上、编号没有冲突的文件。
   case numberMatches
@@ -997,9 +996,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     if let context { return await seriesProgress(context) }
     return await withLocatedLibraryItem(target) { server, connection, found, read -> EpisodeResolver.SeriesProgress? in
       guard found.kind == .series else { return nil }
-      let episodes = try await read.includingParts(
-        connection.episodes(seriesID: found.id).completeItems(), on: connection, workTMDBID: found.externalIDs["tmdb"].flatMap(Int.init),
-        checkingContinuation: true)
+      let episodes = try await connection.episodes(seriesID: found.id)
+        .continuationItems(using: read, on: connection, workTMDBID: found.externalIDs["tmdb"].flatMap(Int.init))
       return EpisodeResolver.seriesProgress(server: server, episodes: episodes, connection: connection)
     }
   }

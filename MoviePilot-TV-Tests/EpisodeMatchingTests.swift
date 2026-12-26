@@ -124,8 +124,8 @@ final class EpisodeMatchingTests: XCTestCase {
     XCTAssertEqual(index.confirmedEpisodes(tmdbEpisodeID: 105).map(\.id), ["e1"])
     XCTAssertEqual(index.summary.byTransferRecord, 1)
     XCTAssertEqual(
-      ServerEpisodeIndex.requiredLists(
-        for: [unnumbered], records: [record("/media/长风渡/Season 1/长风渡 - S01E02.mkv", episodes: "E02", group: "g1")]),
+      ServerEpisodeIndex.listRequest(
+        for: [unnumbered], records: [record("/media/长风渡/Season 1/长风渡 - S01E02.mkv", episodes: "E02", group: "g1")]).all,
       [EpisodeListKey(episodeGroup: "g1", season: 1)], "只读记录用的那份集列表")
   }
 
@@ -137,8 +137,8 @@ final class EpisodeMatchingTests: XCTestCase {
       records: [record(path, episodes: "E02"), record(path, episodes: "E03")])
     XCTAssertEqual(index.confirmedEpisodes(tmdbEpisodeID: 102), [])
     XCTAssertEqual(index.uncertainEpisodes(tmdbEpisodeID: 102).map(\.item.id), ["e1"])
-    XCTAssertNil(index.playableEpisode(tmdbEpisodeID: 102))
-    XCTAssertFalse(index.availability(of: 103).allowsTrial)
+    XCTAssertEqual(index.playableEpisode(tmdbEpisodeID: 102)?.id, "e1")
+    XCTAssertTrue(index.availability(of: 103).allowsTrial)
   }
 
   func testLongerPathSuffixSeparatesCopiesWithTheSameFilenameAndSeasonFolder() {
@@ -172,6 +172,18 @@ final class EpisodeMatchingTests: XCTestCase {
     XCTAssertEqual(ambiguous.uncertainEpisodes(tmdbEpisodeID: 101).map(\.item.id), ["a", "b"])
   }
 
+  func testCombinedEpisodeUsesOnlyUniqueMatchingFilenameAcrossMounts() {
+    let pair = file("pair", episode: 3, path: "/media/Show/E03.mkv")
+    let record = record("/mp/Show/E03.mkv", episodes: "E03-E04")
+    XCTAssertEqual(index([pair], records: [record]).coverageByFile["pair"], [103, 104])
+    let copy = file("copy", episode: 3, path: "/other/Show/E03.mkv")
+    let tied = index([pair, copy], records: [record])
+    XCTAssertNil(tied.coverageByFile["pair"])
+    XCTAssertNil(tied.coverageByFile["copy"])
+    XCTAssertNotNil(tied.playableEpisode(tmdbEpisodeID: 103))
+    XCTAssertTrue(tied.availability(of: 104).allowsTrial)
+  }
+
   func testMultipleEpisodeRecordDoesNotAuthorizeADifferentExtension() {
     let files = [
       file("single", episode: 3, path: "/Show/E03.mkv"),
@@ -199,14 +211,31 @@ final class EpisodeMatchingTests: XCTestCase {
     XCTAssertEqual(ServerEpisodeIndex.admit(changed, as: index([range]).judgement(of: range, as: 104)), .changed)
   }
 
+  func testPrefixStopsForCoveredTargetsButChecksAlreadyIdentifiedCopiesForTies() async throws {
+    for tied in [false, true] {
+      let batch = try await TransferRecordQuery.readBatch(
+        queries: ["Show*", "Original*", "Show", "Original"], tmdbID: 100,
+        previous: [:], pageSize: 100, budget: .init(10),
+        targets: [
+          .init(server: "a", itemID: "target", path: "/media/Show/E03.mkv"),
+          .init(server: "b", itemID: "identified", path: tied ? "/other/Show/E03.mkv" : "/other/Show/E04.mkv",
+            needsRecord: false),
+        ]
+      ) { _, _ in ([self.record("/mp/Show/E03.mkv", episodes: "E03")], 1) }
+      XCTAssertEqual(batch.order, tied ? ["Show*", "Original*", "Show", "Original"] : ["Show*"])
+    }
+  }
+
   func testWeakMultiEpisodePrefixStillSearchesForExactRecord() async throws {
     let batch = try await TransferRecordQuery.readBatch(
       queries: ["Show*", "Show"], tmdbID: 100,
-      previous: [:], pageSize: 100, budget: .init(10)
+      previous: [:], pageSize: 100, budget: .init(10),
+      targets: [.init(server: "a", itemID: "pair", path: "/actual/Show/E03.mkv")]
     ) { query, _ in
       let path = query == "Show*" ? "/other/Show/E03.mkv" : "/actual/Show/E03.mkv"
       return ([self.record(path, episodes: "E03-E04")], 1)
     }
+    XCTAssertEqual(batch.order, ["Show*", "Show"])
     let result = index([file("pair", episode: 3, path: "/actual/Show/E03.mkv")], records: batch.records)
     XCTAssertEqual(result.coverageByFile["pair"], [103, 104])
   }
@@ -266,6 +295,9 @@ final class EpisodeMatchingTests: XCTestCase {
     }
     let matched = try match(files)
     XCTAssertTrue(matched.hasConsistentSeasonOffset)
+    let playable = ServerEpisodeIndex(
+      serverName: "emby", hasSeries: true, episodes: files, lists: [EpisodeListKey(episodeGroup: nil, season: 1): season])
+    XCTAssertEqual([101, 102, 103].compactMap { playable.playableEpisode(tmdbEpisodeID: $0)?.id }, ["e0", "e1", "e2"])
     let availability = EpisodeAvailability.uncertain(server: "emby", match: matched)
     let entry = EpisodeEntry(availability: availability, allowsSeasonDateOffset: true)
     XCTAssertEqual(entry.primaryAction, .openPanel)
@@ -302,22 +334,101 @@ final class EpisodeMatchingTests: XCTestCase {
     XCTAssertEqual(unrelated.uncertainEpisodes(tmdbEpisodeID: 101).map(\.item.id), ["e1"])
   }
 
-  func testContradictedGroupCannotAssignItsNeighborsOrSupplyProgress() throws {
+  @MainActor
+  func testSeasonWithoutHistoryUsesItsOwnSeriesGroupAndQueuesTheNextFile() async throws {
+    let files = [
+      file("anchor", episode: 1, path: "/show/S01/E01.mkv", seriesID: "A"),
+      file("next", season: 2, episode: 1, path: "/show/S02/E01.mkv", seriesID: "A"),
+      file("other", season: 2, episode: 1, path: "/other/S02/E01.mkv", seriesID: "B"),
+    ]
+    let record = record("/show/S01/E01.mkv", episodes: "E01", group: "g1")
+    let group = [TmdbEpisode(id: 106, episodeNumber: 1, seasonNumber: 1)]
+    let sources = EpisodeMatchingSources(
+      seasonList: { key in
+        if key.season == 2 {
+          return key.episodeGroup == "g1" ? group : [TmdbEpisode(id: 201, episodeNumber: 1, seasonNumber: 2)]
+        }
+        return self.lists[key] ?? []
+      }, seasons: { _ in [1, 2] }, transferRecords: { _ in .init(records: [record]) })
+    let index = try await EpisodeMatchLoader.index(
+      serverName: "emby", hasSeries: true, episodes: files, incompleteReason: nil, sources: sources, describe: { _ in "失败" })
+    XCTAssertEqual(index.uncertainEpisodes(tmdbEpisodeID: 106).map(\.item.id), ["next"])
+    XCTAssertEqual(index.uncertainEpisodes(tmdbEpisodeID: 201).map(\.item.id), ["other"])
+    XCTAssertFalse(index.availability(of: 106).allowsTrial)
+    XCTAssertNil(index.incompleteReason)
+    let target = MoviePilotEpisode.list(group, season: 2)[0]
+    guard case .playable(let chosen) = EpisodeQueueStatus.resolve(target, current: .loaded(index), others: []) else {
+      return XCTFail("跨季推断应能接播实际文件")
+    }
+    XCTAssertEqual(chosen.id, "next")
+  }
+
+  @MainActor
+  func testComparisonLookupFailureKeepsNativeEpisodeAndDoesNotDisableTrial() async throws {
+    let anchor = file("s1", episode: 1, path: "/show/S01/E01.mkv", seriesID: "A")
+    let other = file("s2", season: 2, episode: 1, path: "/show/S02/E01.mkv", seriesID: "A")
+    let record = record("/show/S01/E01.mkv", episodes: "E01", group: "g1")
+    var checked = false
+    let sources = EpisodeMatchingSources(
+      seasonList: { key in
+        if key.season == 2, key.episodeGroup == "g1" {
+          checked = true
+          throw APIError.httpStatus(statusCode: 502, message: nil)
+        }
+        if key.season == 2 { return [TmdbEpisode(id: 201, episodeNumber: 1)] }
+        return self.lists[key] ?? []
+      }, seasons: { _ in [1, 2] }, transferRecords: { _ in .init(records: [record]) })
+    let index = try await EpisodeMatchLoader.index(
+      serverName: "emby", hasSeries: true, episodes: [anchor, other], incompleteReason: nil, sources: sources, describe: { _ in "失败" })
+    XCTAssertTrue(checked)
+    XCTAssertEqual(index.playableEpisode(tmdbEpisodeID: 201)?.id, "s2")
+    XCTAssertNil(index.incompleteReason)
+    XCTAssertTrue(index.availability(of: 202).allowsTrial)
+  }
+
+  func testMixedSeasonOrdersAndContraryEpisodeIDDoNotOverrideNativeNumbers() {
+    let first = file("first", episode: 1, path: "/show/S01/E01.mkv", seriesID: "A")
+    let second = file("second", season: 2, episode: 1, path: "/show/S02/E01.mkv", seriesID: "A")
+    let third = file("third", season: 3, episode: 1, path: "/show/S03/E01.mkv", seriesID: "A")
+    let anchor = record("/show/S01/E01.mkv", episodes: "E01", group: "g1")
+    let native = record("/show/S03/E01.mkv", season: "S03", episodes: "E01")
+    var lists = self.lists
+    lists[.init(episodeGroup: nil, season: 2)] = [TmdbEpisode(id: 201, episodeNumber: 1), TmdbEpisode(id: 202, episodeNumber: 2)]
+    lists[.init(episodeGroup: "g1", season: 2)] = [TmdbEpisode(id: 106, episodeNumber: 1), TmdbEpisode(id: 107, episodeNumber: 2)]
+    lists[.init(episodeGroup: nil, season: 3)] = [TmdbEpisode(id: 301, episodeNumber: 1)]
+    let numbered = file("numbered", season: 2, episode: 2, tmdb: 202, seriesID: "A")
+    for result in [
+      ServerEpisodeIndex(serverName: "emby", hasSeries: true, episodes: [first, second, third], lists: lists, records: [anchor, native]),
+      ServerEpisodeIndex(serverName: "emby", hasSeries: true, episodes: [first, second, numbered], lists: lists, records: [anchor]),
+    ] {
+      XCTAssertEqual(result.playableEpisode(tmdbEpisodeID: 201)?.id, "second")
+      XCTAssertNil(result.playableEpisode(tmdbEpisodeID: 106))
+      XCTAssertFalse(result.availability(of: 106).allowsTrial, "同一文件仍有其他合理的编号解释")
+      XCTAssertTrue(result.availability(of: 108).allowsTrial, "歧义不能连坐无关集")
+    }
+    let partial = ServerEpisodeIndex(serverName: "emby", hasSeries: true, episodes: [first, second],
+      lists: lists, history: .init(records: [anchor], complete: false))
+    XCTAssertEqual(partial.playableEpisode(tmdbEpisodeID: 201)?.id, "second")
+    XCTAssertNil(partial.playableEpisode(tmdbEpisodeID: 106))
+  }
+
+  func testContradictedGroupKeepsItsNeighborsNativeNumberAndProgress() throws {
     let result = index([
       file("anchor", episode: 1, tmdb: 101, path: "/a/show/E01.mkv", seriesID: "A"),
       file("neighbor", episode: 2, path: "/a/show/E02.mkv", seriesID: "A"),
     ], records: [record("/a/show/E01.mkv", episodes: "E01", group: "g1")])
     XCTAssertEqual(result.confirmedEpisodes(tmdbEpisodeID: 101).map(\.id), ["anchor"])
     XCTAssertTrue(result.uncertainEpisodes(tmdbEpisodeID: 105).isEmpty)
-    XCTAssertTrue(try XCTUnwrap(result.uncertainEpisodes(tmdbEpisodeID: 102).first).match.numberingConflict)
-    XCTAssertNil(result.playableEpisode(tmdbEpisodeID: 102))
-    XCTAssertNotNil(result.incompleteReason)
+    XCTAssertFalse(try XCTUnwrap(result.uncertainEpisodes(tmdbEpisodeID: 102).first).match.numberingConflict)
+    XCTAssertEqual(result.playableEpisode(tmdbEpisodeID: 102)?.id, "neighbor")
+    XCTAssertNil(result.incompleteReason)
     let target = MoviePilotEpisode.list(defaultSeason1, season: 1)[1]
-    XCTAssertNil(EpisodeAvailability.serverFile(target, lookups: [.loaded(result)]))
+    XCTAssertEqual(EpisodeAvailability.serverFile(target, lookups: [.loaded(result)])?.item.id, "neighbor")
+    XCTAssertTrue(result.availability(of: 103).allowsTrial)
   }
 
   @MainActor
-  func testInitialHistoryFailureCannotAuthorizeDefaultNumberOrTrial() async throws {
+  func testHistoryFailureKeepsNumberMatchAndTrialWhenTheLibraryIsComplete() async throws {
     let files = [file("a", episode: 1, path: "/show/E01.mkv", seriesID: "a")]
     let result = try await EpisodeMatchLoader.index(
       serverName: "emby", hasSeries: true, episodes: files, incompleteReason: nil,
@@ -325,9 +436,10 @@ final class EpisodeMatchingTests: XCTestCase {
         seasonList: { self.lists[$0] ?? [] }, seasons: { _ in [1] }, permitsNumberPlayback: true,
         transferRecords: { _ in throw APIError.httpStatus(statusCode: 502, message: nil) }),
       describe: { _ in "502" })
-    XCTAssertNil(result.playableEpisode(tmdbEpisodeID: 101))
-    XCTAssertFalse(try XCTUnwrap(result.uncertainEpisodes(tmdbEpisodeID: 101).first).match.acceptsCardPlayback)
-    guard case .failed = result.availability(of: 104) else { return XCTFail("请求失败无法判缺") }
+    XCTAssertEqual(result.playableEpisode(tmdbEpisodeID: 101)?.id, "a")
+    XCTAssertTrue(try XCTUnwrap(result.uncertainEpisodes(tmdbEpisodeID: 101).first).match.acceptsCardPlayback)
+    XCTAssertEqual(result.availability(of: 104), .notOnServer)
+    XCTAssertTrue(result.availability(of: 104).allowsTrial)
   }
 
   @MainActor
@@ -351,9 +463,58 @@ final class EpisodeMatchingTests: XCTestCase {
       serverName: "emby", hasSeries: true, episodes: files, incompleteReason: nil, sources: sources, describe: { _ in "502" })
     XCTAssertEqual(result.confirmedEpisodes(tmdbEpisodeID: 104).map(\.id), ["a"])
     XCTAssertNil(result.playableEpisode(tmdbEpisodeID: 101))
-    XCTAssertNil(result.playableEpisode(tmdbEpisodeID: 102))
+    XCTAssertEqual(result.playableEpisode(tmdbEpisodeID: 102)?.id, "b", "记录未读全，邻集仍按原生季集号对应")
     XCTAssertNil(result.playableEpisode(tmdbEpisodeID: 105))
-    guard case .failed = result.availability(of: 105) else { return XCTFail("未读全不能开放试看") }
+    XCTAssertTrue(result.availability(of: 105).allowsTrial)
+  }
+
+  @MainActor
+  func testBroadTitleHistoryExhaustionDoesNotBlockQueueOrTrial() async throws {
+    let files = (1...50).map { (number: Int) in
+      file("f\(number)", episode: number, path: "/emby/剧/\(number).mkv", seriesID: "s")
+    }
+    let season = (1...51).map { TmdbEpisode(id: 100 + $0, episodeNumber: $0, seasonNumber: 1) }
+    let rows = (1...1050).map { number in
+      EpisodeTransferRecord(
+        id: number, mediaID: number <= 50 ? "100" : "200", seasons: "S01", episodes: "E\(number)",
+        path: "/mp/剧/\(number).mkv")
+    }
+    let sources = EpisodeMatchingSources(
+      seasonList: { _ in season }, seasons: { _ in [1] },
+      transferRecords: { _ in
+        let batch = try await TransferRecordQuery.readBatch(
+          queries: ["剧*", "剧"], tmdbID: 100, previous: [:], pageSize: 100, budget: .init(10)
+        ) { query, page in
+          if query == "剧*" { return (Array(rows.prefix(50)), 50) }
+          return (Array(rows.dropFirst((page - 1) * 100).prefix(100)), rows.count)
+        }
+        XCTAssertTrue(batch.exhausted)
+        XCTAssertEqual(batch.records.count, 50)
+        return .init(records: batch.records, complete: batch.complete)
+      })
+    let complete = ServerEpisodeIndex(
+      serverName: "emby", hasSeries: true, episodes: files,
+      lists: [EpisodeListKey(episodeGroup: nil, season: 1): season], records: Array(rows.prefix(50)))
+    XCTAssertEqual(complete.confirmedEpisodes(tmdbEpisodeID: 102).first?.id, "f2", "同一后缀在记录完整时可以确认")
+    for gap in [nil, "季列表不完整"] {
+      let result = try await EpisodeMatchLoader.index(
+        serverName: "emby", hasSeries: true, episodes: files, incompleteReason: gap,
+        sources: sources, describe: { _ in "读取失败" })
+      XCTAssertEqual(result.confirmedEpisodes(tmdbEpisodeID: 102).first?.id, "f2", "未读全不丢失已有的单集匹配")
+      XCTAssertEqual(result.playableEpisode(tmdbEpisodeID: 102)?.id, "f2")
+      XCTAssertEqual(result.availability(of: 151).allowsTrial, gap == nil)
+    }
+  }
+
+  func testPartialHistoryContradictionsFallBackToNativeNumbers() throws {
+    let path = "/show/1.mkv"
+    let result = ServerEpisodeIndex(
+      serverName: "emby", hasSeries: true, episodes: [file("a", episode: 1, path: path, seriesID: "show")],
+      lists: lists, history: .init(records: [record(path, episodes: "E01"), record(path, episodes: "E02")], complete: false))
+    let match = try XCTUnwrap(result.uncertainEpisodes(tmdbEpisodeID: 101).first?.match)
+    XCTAssertTrue(match.numberingConflict)
+    XCTAssertEqual(result.playableEpisode(tmdbEpisodeID: 101)?.id, "a")
+    XCTAssertTrue(result.availability(of: 102).allowsTrial)
   }
 
   func testDisplayOrderOnlyChangesTheCardPermission() throws {
@@ -366,16 +527,17 @@ final class EpisodeMatchingTests: XCTestCase {
     XCTAssertEqual(grouped.playableEpisode(tmdbEpisodeID: 101), index.playableEpisode(tmdbEpisodeID: 101))
   }
 
-  func testDateContradictionStopsTheQueueUnlessAnotherCopyMatches() {
+  func testDateDifferenceAllowsQueueButPrefersAMatchingCopy() {
     let conflict = file("wrong-day", episode: 1, premiere: "2025-05-01")
     let only = index([conflict])
     let target = MoviePilotEpisode.list(defaultSeason1, season: 1)[0]
-    XCTAssertNil(only.playableEpisode(tmdbEpisodeID: 101))
-    XCTAssertNil(EpisodeAvailability.serverFile(target, lookups: [.loaded(only)]))
-    guard case .unknown(let reason) = EpisodeQueueStatus.resolve(target, current: .loaded(only), others: []) else {
-      return XCTFail("日期冲突不能静默跳过")
+    XCTAssertEqual(only.playableEpisode(tmdbEpisodeID: 101)?.id, "wrong-day")
+    XCTAssertEqual(EpisodeAvailability.serverFile(target, lookups: [.loaded(only)])?.item.id, "wrong-day")
+    guard case .playable(let fileInQueue) = EpisodeQueueStatus.resolve(target, current: .loaded(only), others: []) else {
+      return XCTFail("单独的日期偏差不能中断连播")
     }
-    XCTAssertTrue(reason.contains("播出日期"))
+    XCTAssertEqual(fileInQueue.id, "wrong-day")
+    XCTAssertTrue(only.availability(of: 101).message?.contains("播出日期不同") == true)
     XCTAssertEqual(index([conflict, file("other", episode: 1)]).playableEpisode(tmdbEpisodeID: 101)?.id, "other")
     XCTAssertEqual(index([file("id", episode: 1, tmdb: 101, premiere: "2025-05-01")])
       .playableEpisode(tmdbEpisodeID: 101)?.id, "id")
@@ -671,8 +833,8 @@ extension EpisodeMatchingTests {
     for id in [101, 102, 103, 104, 105] {
       let result = index.availability(of: id)
       guard case .uncertain(_, var match) = result else { return XCTFail("季集号不升级为确定") }
-      XCTAssertEqual(EpisodeEntry(availability: result).primaryAction, id == 101 ? .play : .openPanel)
-      XCTAssertEqual(EpisodeResolver.accepts(match, .confirmedOnly), id == 101)
+      XCTAssertEqual(EpisodeEntry(availability: result).primaryAction, id <= 102 ? .play : .openPanel)
+      XCTAssertEqual(EpisodeResolver.accepts(match, .confirmedOnly), id <= 102)
       match.identityConflict = true
       XCTAssertFalse(match.acceptsCardPlayback)
       XCTAssertFalse(EpisodeResolver.accepts(match, .confirmedOnly))

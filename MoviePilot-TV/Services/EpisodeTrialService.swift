@@ -1026,7 +1026,7 @@ final class EpisodeTrialService: ObservableObject {
       if mayCreate { clearEnding(key) }
     }
 
-    // 只按季集号匹配且没有反证时也算入库，具体依据在单集面板说明。
+    // 按季集号匹配且外部编号没有指向别剧时也算入库，具体依据在单集面板说明。
     if let ready = Self.ready(library) {
       clearObservation(key)
       clearEnding(key)
@@ -1035,7 +1035,7 @@ final class EpisodeTrialService: ObservableObject {
     // 先给后台编号核对留出按位置扫描的等待时间。仍然冲突时结束跟踪，不能用整库扫描解决编号矛盾。
     if fresh, progress[key] == .waitingForLibrary, observations[key] != nil {
       let conflict: Bool
-      if case .uncertain(_, let match) = library { conflict = !match.hasNoContraryEvidence }
+      if case .uncertain(_, let match) = library { conflict = match.requiresManualConfirmation }
       else { conflict = false }
       if library == .notOnServer || conflict {
         let checkedAt = now()
@@ -1078,7 +1078,7 @@ final class EpisodeTrialService: ObservableObject {
   private static func ready(_ library: EpisodeAvailability?) -> EpisodeTrialProgress? {
     switch library {
     case .playable(let server): .ready(server: server)
-    case .uncertain(let server, let match) where match.hasNoContraryEvidence: .ready(server: server, uncertain: match)
+    case .uncertain(let server, let match) where !match.requiresManualConfirmation: .ready(server: server, uncertain: match)
     default: nil
     }
   }

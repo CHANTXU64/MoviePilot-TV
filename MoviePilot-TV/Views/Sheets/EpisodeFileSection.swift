@@ -108,19 +108,26 @@ struct EpisodeFileRow<Value: Hashable>: View {
         }
         .pickerStyle(.inline)
       } label: {
-        content(isMenu: true)
+        EpisodeFileRowLabel(title: title, value: value, detail: detail, isMenu: true)
       }
       .menuStyle(.button)
     } else {
-      content(isMenu: false)
+      EpisodeFileRowLabel(title: title, value: value, detail: detail, isMenu: false)
         // 和菜单按钮自带的边距一致，两种行的文字才能对齐。
         .padding(.horizontal, 30)
         .padding(.vertical, 12)
         .accessibilityElement(children: .combine)
     }
   }
+}
 
-  private func content(isMenu: Bool) -> some View {
+struct EpisodeFileRowLabel: View {
+  let title: String
+  let value: String
+  let detail: String?
+  let isMenu: Bool
+
+  var body: some View {
     HStack(spacing: 24) {
       Text(title)
         .foregroundStyle(.secondary)

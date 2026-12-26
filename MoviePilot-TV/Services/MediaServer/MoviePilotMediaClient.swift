@@ -325,7 +325,7 @@ struct MoviePilotMediaClient: Sendable {
     var result = detail.usingListing(item)
     guard let readAt = item.episodeListingReadAt, let series = item.seriesID,
       detail.seriesID == nil || (detail.episodeSeasonID == nil && item.episodeSeasonID != nil),
-      refreshing || scope.now().timeIntervalSince(readAt) >= EpisodeResolver.episodeIndexTTL
+      refreshing || (!item.isActivePlaybackItem && scope.now().timeIntervalSince(readAt) >= EpisodeResolver.episodeIndexTTL)
     else { return result }
 
     let seasons: [MoviePilotMediaItem] = try await browse {
@@ -368,19 +368,20 @@ struct MoviePilotMediaClient: Sendable {
     }
   }
 
-  private func gap(_ season: Int?, _ reason: String) -> ServerEpisodeRead.Gap {
+  private func gap(_ season: Int?, _ reason: String, kind: ServerEpisodeRead.Gap.Kind = .incomplete) -> ServerEpisodeRead.Gap {
     let region = season.map { "第\($0)季" } ?? "剧集"
-    return .init(season: season, reason: "“\(server.name)”的\(region)未读全，\(reason)。请重新核对或手动选集")
+    return .init(season: season, reason: "“\(server.name)”的\(region)未读全，\(reason)。请重新核对或手动选集", kind: kind)
   }
 
   private func readSeason(_ season: MoviePilotMediaItem, seriesID: String, hasOtherSeasons: Bool) async throws -> ServerEpisodeRead {
     do {
       let files = try await episodes(season, seriesID: seriesID)
       var result = ServerEpisodeRead(items: files)
-      if let count = season.child_count, count >= 0, count != files.count {
-        result.gaps = [gap(season.season_number, "季统计与集列表不一致")]
+      // 季统计可能包含缺失集、合并集或特别篇，不能和返回条目数作等值比较。
+      if files.isEmpty, let count = season.child_count, count > 0 {
+        result.gaps = [gap(season.season_number, "有季统计但集列表为空")]
       } else if capped(files.count), season.child_count == nil {
-        result.gaps = [gap(season.season_number, "集列表可能还有下一页")]
+        result.gaps = [gap(season.season_number, "集列表可能还有下一页", kind: .possibleNextPage)]
       }
       return result
     } catch {
@@ -395,8 +396,7 @@ struct MoviePilotMediaClient: Sendable {
       default:
         guard let failure = error as? MediaServerError, failure.reason == .invalidResponse else { throw error }
       }
-      var failure = gap(season.season_number, PlaybackError.message(for: error))
-      failure.isReadFailure = true
+      let failure = gap(season.season_number, PlaybackError.message(for: error))
       return ServerEpisodeRead(items: [], gaps: [failure])
     }
   }
@@ -456,13 +456,6 @@ struct MoviePilotMediaClient: Sendable {
     }
   }
 
-  private func hasListingGap(_ seasons: [ServerEpisodeRead.Season]) -> Bool {
-    guard !seasons.isEmpty, usesConfiguredSeasonMap else { return false }
-    return seasons.contains { season in
-      scope.items.episodeMaps.cachedValue(for: mapKey(season))?.agreesWithListing(season) == false
-    }
-  }
-
   /// 补查不写回原生列表。普通读只合入本次配置、原生季和首页清单一致的已核实条目。
   func supplemented(
     _ index: ServerEpisodeIndex, checking target: MoviePilotEpisode?, context: EpisodePlaybackContext,
@@ -505,11 +498,14 @@ struct MoviePilotMediaClient: Sendable {
     var unresolved = seasons.contains { $0.number == nil }
     for season in candidates {
       let snapshot = try await episodeIDs(in: season, forceRefresh: forceRefresh)
-      // 清单缺口已确定，不能等单集详情返回后才撤销依赖完整清单的续播动作。
-      if !snapshot.agreesWithListing(season), snapshot.notifiedSeries.insert(series).inserted { onGap() }
+      // 增量映射不会推翻已列出的文件。已有条目发生冲突才撤销旧的整剧动作。
+      guard snapshot.includesListing(season) else {
+        if snapshot.notifiedSeries.insert(series).inserted { onGap() }
+        throw invalidEpisodes
+      }
       let map = snapshot.entries
       let known = season.listed
-      guard !map.isEmpty, known.allSatisfy({ map[$0.value] == $0.key }) else { throw invalidEpisodes }
+      guard !map.isEmpty else { throw invalidEpisodes }
       guard let itemID = map[number] else {
         unresolved = unresolved || capped(map.count) || map.count != known.count
         continue
@@ -558,7 +554,7 @@ struct MoviePilotMediaClient: Sendable {
     try check()
     let files = lists.flatMap(\.items)
     var gaps = lists.flatMap(\.gaps)
-    if capped(seasons.count) { gaps.append(gap(nil, "季列表可能还有下一页")) }
+    if capped(seasons.count) { gaps.append(gap(nil, "季列表可能还有下一页", kind: .possibleNextPage)) }
     var seen = Set<String>()
     let duplicates = Set(files.compactMap { seen.insert($0.id).inserted ? nil : $0.id })
     if !duplicates.isEmpty { gaps.append(gap(nil, "单集编号重复")) }
@@ -583,8 +579,13 @@ struct MoviePilotMediaClient: Sendable {
         return .init(seriesID: seriesID, id: season.item_id ?? season.season_id, number: number, listed: listed)
       }
       // 整剧续播和直接播放整剧不会经过单集索引，也必须看见已核实的缺口。
-      if hasListingGap(result.supplementalSeasons) {
-        result.gaps.append(gap(nil, "分集清单与按季查询结果不一致"))
+      if usesConfiguredSeasonMap {
+        for season in result.supplementalSeasons {
+          guard let map = scope.items.episodeMaps.cachedValue(for: mapKey(season)),
+            !map.agreesWithListing(season) else { continue }
+          let kind: ServerEpisodeRead.Gap.Kind = map.includesListing(season) ? .possibleNextPage : .conflictingIDs
+          result.gaps.append(gap(season.number, "分集清单与按季查询结果不一致", kind: kind))
+        }
       }
     }
     return result

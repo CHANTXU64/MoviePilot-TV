@@ -117,7 +117,7 @@ final class TransferRecordQueryTests: XCTestCase {
       lists: [EpisodeListKey(episodeGroup: "g1", season: 1): [TmdbEpisode(id: 104, episodeNumber: 1)]],
       history: .init(records: Array(batch.records.prefix(1)), paths: [a, b]))
     XCTAssertTrue(index.confirmedEpisodes(tmdbEpisodeID: 104).isEmpty)
-    XCTAssertNotNil(index.incompleteReason)
+    XCTAssertNil(index.incompleteReason)
   }
 
   func testSeveralServersShareTheRemainingBudget() async throws {

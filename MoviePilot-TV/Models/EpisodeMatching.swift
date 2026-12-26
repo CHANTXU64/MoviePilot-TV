@@ -161,6 +161,7 @@ nonisolated struct EpisodeFilePath: Sendable {
   let stemPath: String
 
   var filename: String { tail[tail.count - 1] }
+  private var basename: Substring? { fullPath.split(separator: "/").last }
 
   init?(path: String?) {
     guard let path else { return nil }
@@ -203,11 +204,11 @@ nonisolated struct EpisodeFilePath: Sendable {
       guard let strongest = ranks.values.max() else { continue }
       let unique = ranks.values.filter { $0 == strongest }.count == 1
       for (stem, rank) in ranks {
-        // 单集允许 STRM 等同名别名。多集范围只属于整理记录明确指向的那份文件。
+        // 多集不能借用同名 STRM 或其他版本。只有文件名含扩展名相同、目录尾部唯一对应时才允许换挂载前缀。
         let multi = placement.episodes.count > 1
         for file in copies[stem] ?? [] {
-          if multi, strongest == .max, file.fullPath != path.fullPath { continue }
-          let proposed = rank == strongest && unique && (!multi || rank == .max) ? placement : nil
+          if multi, file.basename != path.basename || (strongest == .max && file.fullPath != path.fullPath) { continue }
+          let proposed = rank == strongest && unique ? placement : nil
           if let current = best[file.fullPath], current.rank >= rank {
             if current.rank == rank, current.placement != proposed {
               best[file.fullPath] = Match(rank: rank, placement: nil)
@@ -313,12 +314,9 @@ nonisolated struct UncertainEpisodeMatch: Equatable, Sendable {
   var hasConsistentSeasonOffset = false
   /// 服务器上这个文件没有资料：没有任何外部编号，也没有首播日期。多半没刮削到，标题就是文件名。
   var serverHasNoMetadata = false
-  /// 这个文件的外部编号在 TMDB 指向别的剧：不能用于播放或手动指定。
+  /// 外部编号在 TMDB 指向别的剧。仅允许用户在面板中确认后临时播放这份文件。
   var identityConflict = false
   var numberingConflict = false
-  /// 核对日期用的 MoviePilot 日期：这个文件第一集在所用编号（默认顺序，或 `episodeGroup` 那套）里的播出日期。
-  /// 起播前重新读到条目、日期变了时按它再核对（见 `EpisodeResolver.prepareFirstPlayable`），和建集索引时同一个依据。
-  var referenceAirDate: String? = nil
   /// 服务器上的集名和这一集同季唯一的具体标题相同，但不够确认（集名来源不清楚，或编号还没在 TMDB 查空）。只作参考，面板里不写，免得说明太长。
   var titleMatches = false
 
@@ -326,30 +324,28 @@ nonisolated struct UncertainEpisodeMatch: Equatable, Sendable {
 
   /// 仅对当前候选适用，不能把同一集的其他副本一起放宽。
   var acceptsCardPlayback: Bool {
-    permitsNumberPlayback && episodeGroup == nil && hasNoContraryEvidence
+    permitsNumberPlayback && episodeGroup == nil && !requiresManualConfirmation
   }
 
-  /// 没有迹象表明这个文件是别的集：编号不指向别的集，播出日期也没有对不上。「继续播放」以 MoviePilot 的 TMDB 集列表为准，
-  /// 这样的文件不问就播（`EpisodeMatchAcceptance.consistentNumberMatches`），有迹象的打开面板说明、由用户决定。
-  /// 整季日期都差两三天（`hasConsistentSeasonOffset`）也算对不上：面板只在没有别的编号顺序时才放宽它（见
-  /// `statusText(allowsSeasonDateOffset:)`），这里拿不到这个条件，交给面板说明。
+  /// 只有外部编号明确指向别剧才需要临时播放。日期仅用于提示和候选排序。
+  var requiresManualConfirmation: Bool { identityConflict }
+
   var hasNoContraryEvidence: Bool {
-    if identityConflict || numberingConflict { return false }
+    if requiresManualConfirmation { return false }
     if case .differs = airDate { return false }
     return true
   }
 
-  /// 可信程度，越小越可信：没有反证、播出日期对不上、编号指向别的剧。同一集有几份时据此选代表、排起播顺序。
+  /// 同一集有几份时优先正常文件，再按日期、快捷播放资格和服务器顺序选择。
   var credibilityRank: Int {
-    if acceptsCardPlayback { return -1 }
     if identityConflict { return 2 }
-    return hasNoContraryEvidence ? 0 : 1
+    if case .differs = airDate { return 1 }
+    return acceptsCardPlayback ? -1 : 0
   }
 
   /// 给用户的说明，`server` 是这个文件所在的服务器。先说结论（可能不是这一集），再用一句话说按什么找到的、哪里对不上；
   /// 具体日期、集名这些细节写日志，不放进面板。
   func statusText(server: String, allowsSeasonDateOffset: Bool = false) -> StatusText {
-    if numberingConflict && !identityConflict { return StatusText(headline: "可能不是这一集", detail: "整理记录无法确认这份文件的集号") }
     let found = "按第 \(season) 季第 \(episode) 集找到"
     if identityConflict {
       return StatusText(headline: "很可能不是这一集", detail: "这个文件的编号在 TMDB 属于另一部剧")
@@ -367,9 +363,7 @@ nonisolated struct UncertainEpisodeMatch: Equatable, Sendable {
   }
 
   func queueConflictMessage(server: String) -> String {
-    if identityConflict { return EpisodeAvailability.identityConflictMessage(server: server) }
-    if numberingConflict { return "整理记录无法确认这份文件的集号，请在集列表里确认后再播" }
-    return "“\(server)”上的文件播出日期和这一集对不上，请在集列表里确认后再播"
+    EpisodeAvailability.identityConflictMessage(server: server)
   }
 
   func message(server: String, allowsSeasonDateOffset: Bool = false) -> String {
@@ -388,8 +382,6 @@ nonisolated struct EpisodeFileJudgement: Equatable, Sendable {
   let tmdbEpisodeID: Int?
   /// 对应表按外部编号反查或按标题核实它时的依据（见 `ServerEpisodeIndex.confirmedBy`）。
   var basis: EpisodeConfirmationBasis? = nil
-  /// 按季号集号对上、起播前要再核对播出日期时，那一集在 MoviePilot 里的日期（可能没有）；不核对日期时为 nil。
-  var airDateReference: String?? = nil
   var coveredEpisodeIDs: Set<Int> = []
 }
 
@@ -437,6 +429,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
   /// 仅存放能逐一确认的单集 ID，按文件归属，不因另有独立副本而丢掉后半集。
   let coverageByFile: [String: Set<Int>]
   private let disputedCoverage: Set<Int>
+  private let uncertainGroupEpisodes: Set<Int>
   /// 按季号集号的对应，只留没有确定文件的集。
   private(set) var uncertain: [Int: [UncertainFile]]
   private var usesDisplayGroup = false
@@ -463,8 +456,8 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
   /// 没有读全时的失败说明（已写明服务器和操作）：这部剧在这台服务器上有几份（不同媒体库），有的读取失败；
   /// 或按外部编号查找、按 ID 补查、读 MoviePilot 集列表有一步失败。读到的照常用，找不到某一集时不能说这台上没有。
   private(set) var incompleteReason: String?
-  /// 原生清单本身存在缺口，旧的整剧选集结论不能沿用。临时请求失败仍按原策略重试。
-  var hasListingGap = false
+  /// 清单已无可用文件或同一条目指向不同身份，旧的整剧动作不能沿用。
+  var blocksContinuation = false
   var supplementalSeasons: [ServerEpisodeRead.Season] = []
   private(set) var additionalCandidates: [Int: [UncertainFile]] = [:]
   /// 值是这条记忆在当前账号整剧记录中的顺序，跨服时采用最近确认且复核通过的那份。
@@ -528,7 +521,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
     comparedPaths = history?.paths ?? []
     suffixNames = plan.suffixNames
     suffixFiles = plan.suffixFiles
-    self.incompleteReason = incompleteReason ?? (plan.conflicts.isEmpty ? nil : "整理记录中的文件归属不一致，请重新核对")
+    self.incompleteReason = incompleteReason
     var confirmed: [Int: [ServerMediaItem]] = [:]
     var uncertain: [Int: [UncertainFile]] = [:]
     var lateMatches: [(file: ServerMediaItem, id: Int, basis: EpisodeConfirmationBasis)] = []
@@ -580,6 +573,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
       for id in ids.dropFirst() { confirm(file, as: id) }
     }
     disputedCoverage = disputed
+    uncertainGroupEpisodes = plan.uncertainGroupEpisodes
     let seasonEvidence = lists.mapValues(SeasonEvidence.init)
     let translated = evidence.translatedSeasons.mapValues { $0.map(SeasonEvidence.init) }
     let filesBySeason = Dictionary(grouping: plan.files, by: SeasonCopy.init)
@@ -630,7 +624,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
             guard let candidate = list.episodes[range.lowerBound], candidate.id == id else { return false }
             return list.uniqueTitle(of: candidate) == title
           }
-          if titleMatches, !plan.conflicts.contains(file.id), evidence.titleCanVerify(file) {
+          if titleMatches, evidence.titleCanVerify(file) {
             lateMatches.append((file, id, .title(externalIDs: ExternalEvidenceRequest.lookupIDs(of: file))))
             summary.byTitle += 1
             continue
@@ -652,7 +646,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
             season: key.season, episode: number, episodeGroup: key.episodeGroup, airDate: airDate,
             hasConsistentSeasonOffset: hasOffset, serverHasNoMetadata: hasNoMetadata,
             identityConflict: evidence.conflicts(file), numberingConflict: plan.conflicts.contains(file.id),
-            referenceAirDate: first?.airDate, titleMatches: titleMatches,
+            titleMatches: titleMatches,
             permitsNumberPlayback: permitsNumberPlayback && range.count == 1 && file.seriesID != nil
               && (file.episodeNumberEnd == nil || file.episodeNumberEnd == file.episodeNumber))
           uncertain[id, default: []].append(UncertainFile(item: file, match: match))
@@ -691,7 +685,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
         coverage[file.id, default: []].insert(id)
       }
     }
-    for (file, matches) in numberMatches where matches.count > 1 && matches.values.allSatisfy(\.hasNoContraryEvidence) {
+    for (file, matches) in numberMatches where matches.count > 1 && !matches.values.contains(where: \.requiresManualConfirmation) {
       coverage[file] = Set(matches.keys)
     }
     coverageByFile = coverage.filter { $0.value.count > 1 }
@@ -738,7 +732,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
         season: target.seasonNumber, episode: number, episodeGroup: nil,
         airDate: AirDateCheck.compare(server: file.premiereDate, moviePilot: target.airDate),
         serverHasNoMetadata: file.externalIDs.isEmpty && AirDateCheck.day(file.premiereDate) == nil,
-        referenceAirDate: target.airDate, permitsNumberPlayback: true)
+        permitsNumberPlayback: true)
       result.uncertain[id] = [UncertainFile(item: file, match: match)]
       result.numberMatches[file.id] = [id: match]
     }
@@ -758,10 +752,16 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
     return result
   }
 
-  /// 建对应表要读的 MoviePilot 集列表。
-  static func requiredLists(
+  struct ListRequest: Sendable {
+    let required: Set<EpisodeListKey>
+    let comparisons: Set<EpisodeListKey>
+    var all: Set<EpisodeListKey> { required.union(comparisons) }
+  }
+
+  /// 跨季推断的对照表读不到时仍可按原生编号匹配。
+  static func listRequest(
     for episodes: [ServerMediaItem], records: [EpisodeTransferRecord] = [], history: EpisodeTransferEvidence? = nil
-  ) -> Set<EpisodeListKey> {
+  ) -> ListRequest {
     let plan = Plan(episodes: episodes, history: history ?? .init(records: records))
     var keys = Set(
       plan.files.filter { coveredRange(of: $0) != nil }.compactMap(\.seasonNumber).map {
@@ -783,7 +783,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
       case .unidentified: break
       }
     }
-    return keys
+    return ListRequest(required: keys, comparisons: plan.comparisonLists.subtracting(keys))
   }
 
   private enum Step {
@@ -829,6 +829,8 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
     /// 服务器条目 ID → 整理记录里的位置。
     let placements: [String: EpisodePlacement]
     let groups: [String: String]
+    var comparisonLists = Set<EpisodeListKey>()
+    var uncertainGroupEpisodes = Set<Int>()
     let conflicts: Set<String>
     let suffixNames: Set<String>
     let suffixFiles: Set<String>
@@ -849,7 +851,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
 
     init(episodes: [ServerMediaItem], history: EpisodeTransferEvidence, lists: [EpisodeListKey: [TmdbEpisode]]? = nil) {
       files = episodes.filter(\.hasFile)
-      if history.records.isEmpty && history.complete {
+      if history.records.isEmpty {
         placements = [:]
         groups = [:]
         conflicts = []
@@ -871,14 +873,16 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
       var resolved: [String: EpisodePlacement] = [:]
       var conflicts = Set<String>()
       for file in paths {
-        let match = matches[file.path.fullPath]
-        if let placement = match?.placement, match?.rank == .max || history.complete {
+        guard let match = matches[file.path.fullPath] else { continue }
+        if let placement = match.placement {
+          // 单集保留已找到的唯一后缀命中。多集覆盖会影响跳集，历史不完整时只认精确路径。
+          guard match.rank == .max || history.complete || placement.episodes.count == 1 else { continue }
           resolved[file.item.id] = placement
-          if match?.rank != .max {
-            if file.item.tmdbEpisodeID == nil { borrowed.insert(file.item.id) }
+          if match.rank != .max {
+            if file.item.tmdbEpisodeID == nil || placement.episodes.count > 1 { borrowed.insert(file.item.id) }
             if let directory = Directory(file) { borrowedDirectories.insert(directory) }
           }
-        } else if match?.rank == .max || (file.item.tmdbEpisodeID == nil && (match != nil || !history.complete)) {
+        } else if match.rank == .max || file.item.tmdbEpisodeID == nil {
           conflicts.insert(file.item.id)
         }
       }
@@ -904,11 +908,45 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
       var groups = resolved.compactMapValues(\.list.episodeGroup)
       for file in paths where resolved[file.item.id] == nil && file.item.tmdbEpisodeID == nil {
         guard let directory = Directory(file), let keys = scopes[directory] else { continue }
-        if keys.count == 1, !disputed.contains(directory) {
-          groups[file.item.id] = keys.first?.episodeGroup
-          if borrowedDirectories.contains(directory) { borrowed.insert(file.item.id) }
-        } else {
-          conflicts.insert(file.item.id)
+        guard history.complete, keys.count == 1, !disputed.contains(directory) else { continue }
+        groups[file.item.id] = keys.first?.episodeGroup
+        if borrowedDirectories.contains(directory) { borrowed.insert(file.item.id) }
+      }
+      // 整季没有记录时，只参考同一整剧条目确实命中的其他正片季。默认顺序也参与比较。
+      if history.complete {
+        let byCopy = Dictionary(grouping: scopes.keys.filter { $0.season > 0 }, by: \.seriesID)
+        let ambiguous = Set(disputed.map(\.seriesID))
+        let borrowedCopies = Set(borrowedDirectories.map(\.seriesID))
+        let seasons = Dictionary(grouping: files, by: SeasonCopy.init)
+        for (copy, entries) in seasons {
+          guard let series = copy.seriesID, let season = copy.season, season > 0,
+            let directories = byCopy[series], !directories.contains(where: { $0.season == season }),
+            entries.contains(where: { $0.tmdbEpisodeID == nil }),
+            !entries.contains(where: { resolved[$0.id] != nil || conflicts.contains($0.id) }) else { continue }
+          let anchors = Set(directories.flatMap { scopes[$0] ?? [] })
+          let orders = Set(anchors.map(\.episodeGroup))
+          let candidates = orders.compactMap { $0.map { EpisodeListKey(episodeGroup: $0, season: season) } }
+          guard let candidate = candidates.first else { continue }
+          comparisonLists.formUnion(candidates)
+          comparisonLists.formUnion(anchors)
+          guard let lists else { continue }
+          // 有一集带可靠编号时，先核对目标季的集号确实符合这套顺序。
+          let consistent = orders.count == 1 && !ambiguous.contains(series)
+            && anchors.allSatisfy { lists[$0] != nil }
+            && entries.allSatisfy { item in
+              guard let id = item.tmdbEpisodeID, let number = item.episodeNumber else { return true }
+              return ServerEpisodeIndex.episodeID(number: number, in: lists[candidate]) == id
+            }
+          for item in entries where item.tmdbEpisodeID == nil {
+            guard let number = item.episodeNumber else { continue }
+            let ids = candidates.compactMap { ServerEpisodeIndex.episodeID(number: number, in: lists[$0]) }
+            if consistent, !ids.isEmpty {
+              groups[item.id] = candidate.episodeGroup
+              if borrowedCopies.contains(series) { borrowed.insert(item.id) }
+            } else {
+              uncertainGroupEpisodes.formUnion(ids)
+            }
+          }
         }
       }
       self.groups = groups
@@ -934,7 +972,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
     ) -> Set<SeasonCopy> {
       return Set(filesBySeason.compactMap { copy, entries in
         guard copy.seriesID != nil, let season = copy.season, season > 0,
-          !entries.contains(where: { groups[$0.id] != nil || conflicts.contains($0.id) }) else { return nil }
+          !entries.contains(where: { groups[$0.id] != nil }) else { return nil }
         let key = EpisodeListKey(episodeGroup: nil, season: season)
         guard let evidence = seasons[key], let gap = evidence.minimumDateGap, gap > 4 else { return nil }
         var datedEpisodes: Set<Int> = []
@@ -1072,10 +1110,9 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
 
   /// 起播前现读的条目还能不能按之前的判断播。按集起播（`EpisodeResolver.prepareFirstPlayable`）和详情页
   /// 「继续播放」按服务器上这份续播（`PlaybackTarget.seriesFile`）都按这一处：
-  /// - 当成某一集播的（`judgement.tmdbEpisodeID`）：条目还是对应表里记的那一集（`recheck`）；按季号集号对上、
-  ///   要核对日期的（`airDateReference`），重新读到的播出日期也不能和那一集对不上（日期可能刚补上或改了）。
+  /// - 当成某一集播时复核条目仍对应目标单集，日期仅用于排序。
   /// - 对不到集列表的：按原文件播，复核同剧、季集范围和已有编号。摘要补出的编号没有指定的目标集要比对。
-  static func admit(_ fresh: ServerMediaItem, as judgement: EpisodeFileJudgement) -> Admission {
+  static func admit(_ fresh: ServerMediaItem, as judgement: EpisodeFileJudgement) -> Recheck {
     if !judgement.coveredEpisodeIDs.isEmpty {
       guard let recorded = judgement.file, fresh.kind == .episode, fresh.hasFile, fresh.id == recorded.id,
         fresh.seriesID == recorded.seriesID, fresh.seasonNumber == recorded.seasonNumber,
@@ -1108,37 +1145,13 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
       else { return .changed }
       return .same
     }
-    switch recheck(fresh, recorded: judgement.file, tmdbEpisodeID: tmdbEpisodeID, basis: judgement.basis) {
-    case .same:
-      if let reference = judgement.airDateReference, let recorded = judgement.file,
-        fresh.tmdbEpisodeID != tmdbEpisodeID, fresh.premiereDate != recorded.premiereDate,
-        case .differs = AirDateCheck.compare(server: fresh.premiereDate, moviePilot: reference)
-      {
-        return .airDateDiffers
-      }
-      return .same
-    case .changed: return .changed
-    case .lostEpisodeID: return .lostEpisodeID
-    case .needsIndex: return .needsIndex
-    }
-  }
-
-  /// `admit` 的结果。
-  enum Admission: Equatable, Sendable {
-    case same
-    /// 条目变了，对应表要重读（或判断要重做）
-    case changed
-    case lostEpisodeID
-    case needsIndex
-    /// 按季号集号对上的文件，重新读到的播出日期和这一集对不上
-    case airDateDiffers
+    return recheck(fresh, recorded: judgement.file, tmdbEpisodeID: tmdbEpisodeID, basis: judgement.basis)
   }
 
   /// 判断「这份文件按哪一集播」时，起播前复核要用的依据（见 `admit`）。`tmdbEpisodeID` 为 nil：对不到集列表。
   func judgement(of file: ServerMediaItem, as tmdbEpisodeID: Int?) -> EpisodeFileJudgement {
     EpisodeFileJudgement(
       file: file, tmdbEpisodeID: tmdbEpisodeID, basis: confirmedBy[file.id],
-      airDateReference: tmdbEpisodeID.flatMap { numberMatches[file.id]?[$0] }.map { .some($0.referenceAirDate) } ?? nil,
       coveredEpisodeIDs: coverageByFile[file.id] ?? [])
   }
 
@@ -1153,7 +1166,10 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
   /// 按可信程度排（`UncertainEpisodeMatch.credibilityRank`：没有反证的在前，日期对不上的其次，编号冲突的最后），
   /// 同一档保持原顺序。面板说明的代表、集卡片的进度和时长、起播先试的文件都按这个顺序取，几处一致。
   func uncertainEpisodes(tmdbEpisodeID: Int) -> [UncertainFile] {
-    let files = uncertain[tmdbEpisodeID] ?? []
+    orderedCandidates(uncertain[tmdbEpisodeID] ?? [])
+  }
+
+  func orderedCandidates(_ files: [UncertainFile]) -> [UncertainFile] {
     let candidates = usesDisplayGroup ? files.map { file in
       var match = file.match
       match.permitsNumberPlayback = false
@@ -1165,14 +1181,14 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
   }
 
   /// 起播时逐个试的条目（第一条不能直连就换下一条）：有确定的文件只用确定的，否则用按季号集号对上的。
-  /// 上一集、下一集（`forQueue`）只接着播没有反证的候选。
+  /// 上一集、下一集按可信度排序。日期不同的副本排在后面，编号冲突的文件不自动接播。
   func playableEpisodes(tmdbEpisodeID: Int, forQueue: Bool = false) -> [ServerMediaItem] {
     let confirmed = confirmedEpisodes(tmdbEpisodeID: tmdbEpisodeID)
     guard confirmed.isEmpty else { return confirmed }
-    return uncertainEpisodes(tmdbEpisodeID: tmdbEpisodeID).filter { !forQueue || $0.match.hasNoContraryEvidence }.map(\.item)
+    return uncertainEpisodes(tmdbEpisodeID: tmdbEpisodeID).filter { !forQueue || !$0.match.requiresManualConfirmation }.map(\.item)
   }
 
-  /// 上一集、下一集用的代表条目：也用按季号集号对上的，不打断连续播放；编号指向别的剧的不用。
+  /// 上一集、下一集使用排序靠前且允许连播的文件。
   func playableEpisode(tmdbEpisodeID: Int) -> ServerMediaItem? {
     playableEpisodes(tmdbEpisodeID: tmdbEpisodeID, forQueue: true).first
   }
@@ -1194,6 +1210,9 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
     }
     if disputedCoverage.contains(tmdbEpisodeID) {
       return .failed("合并文件的首集编号与集列表不一致，无法确认是否包含这一集，请重新核对")
+    }
+    if uncertainGroupEpisodes.contains(tmdbEpisodeID) {
+      return .failed("同一部剧使用了不同的编号顺序，无法确认这一集是否已入库，请重新核对")
     }
     if let incompleteReason { return .failed(incompleteReason) }
     if unresolvedFileCount > 0 {
@@ -1276,10 +1295,13 @@ enum EpisodeMatchLoader {
     var absentSeasons: [EpisodeListKey] = []
     /// 每套编号的季列表只读一次（键是剧集组，默认顺序为空串）；读不到记为空集合。
     var seasonCatalogs: [String: Set<Int>] = [:]
-    let required = await requiredLists(episodes: episodes, history: history).sorted()
-    let reads = try await readLists(required, using: sources.seasonList)
+    let request = await listRequest(episodes: episodes, history: history)
+    let reads = try await readLists(request.all.sorted(), using: sources.seasonList)
+    for key in request.comparisons {
+      if case .success(let list)? = reads[key], !list.isEmpty { lists[key] = list }
+    }
     // 按季的顺序处理读到的结果：没读全的说明取最前面那一季的，空列表时每套编号的季列表只读一次。
-    for key in required {
+    for key in request.required.sorted() {
       let list: [TmdbEpisode]
       switch reads[key] {
       case .success(let read)?:
@@ -1314,7 +1336,6 @@ enum EpisodeMatchLoader {
         "[Playback] “\(serverName)”上有文件所在的季在 MoviePilot 的编号里没有（\(absentSeasons.map(\.title).joined(separator: "、"))），"
           + "这些文件按集列表里没有那一集处理")
     }
-    if !history.complete, listFailure == nil { listFailure = "整理记录未读全，无法确认剩余剧集" }
     if let listFailure {
       Logger.warning("[Playback] “\(serverName)”上这部剧没有读全: \(listFailure)")
     }
@@ -1373,8 +1394,10 @@ enum EpisodeMatchLoader {
   }
 
   @concurrent
-  private static func requiredLists(episodes: [ServerMediaItem], history: EpisodeTransferEvidence) async -> Set<EpisodeListKey> {
-    ServerEpisodeIndex.requiredLists(for: episodes, history: history)
+  private static func listRequest(
+    episodes: [ServerMediaItem], history: EpisodeTransferEvidence
+  ) async -> ServerEpisodeIndex.ListRequest {
+    ServerEpisodeIndex.listRequest(for: episodes, history: history)
   }
 
   @concurrent

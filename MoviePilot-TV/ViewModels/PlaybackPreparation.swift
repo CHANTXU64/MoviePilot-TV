@@ -184,9 +184,8 @@ enum PlaybackPreparation {
       return requested
     case .series:
       // 接着服务器上的观看记录播（见 `PlaybackEpisodeProgress.upNext`）；没看过或已看完时从第一集。
-      let episodes = try await read.includingParts(
-        connection.episodes(seriesID: requested.id).completeItems(), on: connection, workTMDBID: workTMDBID,
-        checkingContinuation: true)
+      let episodes = try await connection.episodes(seriesID: requested.id)
+        .continuationItems(using: read, on: connection, workTMDBID: workTMDBID)
       guard let first = PlaybackEpisodeProgress.upNext(in: episodes)?.episode ?? PlaybackEpisodeOrder.firstEpisode(in: episodes)
       else { throw PlaybackError.noEpisodes }
       return first
@@ -446,6 +445,8 @@ enum PlaybackSwitch {
         if sourceID != nil, id == original.item.id {
           guard original.item.admitsDetail(item) else { throw PlaybackError.notFound }
           item = item.usingListing(original.item)
+          // 同一会话的同一文件已经核对过季归属。换版仍检查最新详情，不重扫原生季。
+          item.isActivePlaybackItem = true
           if let current = original.episode, !current.coveredEpisodeIDs.isEmpty {
             let judgement = EpisodeFileJudgement(
               file: original.item, tmdbEpisodeID: current.episode.tmdbEpisodeID, coveredEpisodeIDs: current.coveredEpisodeIDs)

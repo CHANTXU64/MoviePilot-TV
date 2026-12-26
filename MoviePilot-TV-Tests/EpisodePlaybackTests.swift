@@ -242,7 +242,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
     XCTAssertEqual(index.availability(of: 111), .notOnServer, "文件之外的集照常按没有")
     XCTAssertEqual(index.summary.byEpisodeID, 2, "一个文件只算一次")
     XCTAssertEqual(
-      ServerEpisodeIndex.requiredLists(for: [serverEpisode("e8", tmdb: 108), file], records: []),
+      ServerEpisodeIndex.listRequest(for: [serverEpisode("e8", tmdb: 108), file], records: []).all,
       [EpisodeListKey(episodeGroup: nil, season: 1)])
   }
 

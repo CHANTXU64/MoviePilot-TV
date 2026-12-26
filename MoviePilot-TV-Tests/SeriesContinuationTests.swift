@@ -180,16 +180,17 @@ final class SeriesContinuationTests: XCTestCase {
     XCTAssertEqual(choose([half], resuming: half), .play(episode(1, 3), season: seasonList(1), resumeFile: half))
   }
 
-  func testResumedFileWithAnotherAirDateOpensThePanel() {
+  func testResumedFileWithAnotherAirDateStillResumesWhenItIsTheOnlyCopy() {
     let half = file("f", episode: 3, premiere: "2024-06-01")
-    XCTAssertEqual(choose([half], resuming: half), .openPanel(episode(1, 3)))
+    XCTAssertEqual(choose([half], resuming: half), .play(episode(1, 3), season: seasonList(1), resumeFile: half))
+    let other = file("g", episode: 3, premiere: "2024-06-02")
+    XCTAssertEqual(choose([other, half], resuming: half), .play(episode(1, 3), season: seasonList(1), resumeFile: half))
   }
 
-  func testResumedFileWithAnotherAirDatePlaysTheEpisodeFromACredibleCopyInstead() {
-    // 同一集另有一份没有反证的：播这一集（那份），不从日期对不上的这份接着看。
+  func testResumePointOutranksAnotherCopyWithABetterAirDate() {
     let half = file("f", episode: 3, premiere: "2024-06-01")
-    let other = file("g", episode: 3)
-    XCTAssertEqual(choose([half, other], resuming: half), .play(episode(1, 3), season: seasonList(1), resumeFile: nil))
+    let other = file("g", episode: 3, premiere: "2025-01-03")
+    XCTAssertEqual(choose([other, half], resuming: half), .play(episode(1, 3), season: seasonList(1), resumeFile: half))
   }
 
   func testResumedFileWhoseIDMatchesNoEpisodePlaysTheSameNumberFromItsOwnCopy() {
@@ -349,11 +350,13 @@ final class SeriesContinuationTests: XCTestCase {
     XCTAssertEqual(choose([half, confirmed], resuming: half), .playServerFile(half, resumes: true, episode: episode(1, 3)))
   }
 
-  func testResumedFileWithContraryEvidenceIsNotPlayedWhenAnotherCopyIsConfirmed() {
-    // 同上，但这份播出日期对不上：播第 3 集确定的那份，不原样播这份。
+  func testResumePointSurvivesAnAirDateDifferenceEvenWhenAnotherCopyIsConfirmed() {
     let half = file("x", episode: 3, premiere: "2024-06-01")
     let confirmed = file("y", episode: 3, tmdb: 103)
-    XCTAssertEqual(choose([half, confirmed], resuming: half), .play(episode(1, 3), season: seasonList(1), resumeFile: nil))
+    XCTAssertEqual(choose([half, confirmed], resuming: half), .playServerFile(half, resumes: true, episode: episode(1, 3)))
+    let otherShow = index([half, confirmed], evidence: pointingElsewhere("x"))
+    XCTAssertEqual(choose([half, confirmed], resuming: half, lookups: [otherShow]),
+      .play(episode(1, 3), season: seasonList(1), resumeFile: nil))
   }
 
   func testWatchedFileMatchedByNumberIsPlacedEvenWhenAnotherCopyIsConfirmed() {
@@ -482,18 +485,19 @@ final class SeriesContinuationTests: XCTestCase {
   }
 
   func testWatchedFileWithContraryEvidenceFollowsACleanNextFileWithoutSkipping() {
-    // 看完的那份播出日期对不上（不确定是哪一集）：服务器上接着看的那份没有反证就按它走。
+    // 仅日期有偏差仍按集号确定下一集。编号指向其他剧时再按服务器给出的下一集判断。
     let watched = file("w", episode: 2, premiere: "2024-06-01")
     let previous = file("p", episode: 3, tmdb: 103)
     let next = file("n", episode: 4, tmdb: 104)
+    let files = [watched, previous, next]
+    XCTAssertEqual(choose(files, next: next, watched: watched), .play(episode(1, 3), season: seasonList(1), resumeFile: nil))
     XCTAssertEqual(
-      choose([watched, previous, next], next: next, watched: watched),
+      choose(files, next: next, watched: watched, lookups: [index(files, evidence: pointingElsewhere("w"))]),
       .play(episode(1, 4), season: seasonList(1), resumeFile: nil))
     // 服务器缺第 3 集、有第 4 集：打开第 3 集的面板，不跳去第 4 集。
     XCTAssertEqual(choose([watched, next], next: next, watched: watched), .openPanel(episode(1, 3)))
-    // 没有接着看的那份：说明原因。
-    XCTAssertEqual(choose([watched], watched: watched), .explain(.fileContradicted(watched)))
-    // 外部编号指向别的剧、没有接着看的那份：同样说明原因。
+    XCTAssertEqual(choose([watched], watched: watched), .openPanel(episode(1, 3)))
+    // 外部编号指向别的剧、没有接着看的那份：说明原因。
     let elsewhere = file("w", episode: 2)
     XCTAssertEqual(
       choose([elsewhere], watched: elsewhere, lookups: [index([elsewhere], evidence: pointingElsewhere("w"))]),
@@ -525,10 +529,12 @@ final class SeriesContinuationTests: XCTestCase {
   }
 
   func testUnwatchedSeriesStopsAtAnEpisodeThatIsNotKnownToBeAbsent() {
-    // 第 1 集只有日期对不上的文件，第 2 集确定能播：停在第 1 集打开面板，不跳到第 2 集。
+    // 第 1 集仅日期不同可以播，编号指向其他剧时停在面板，不跳到第 2 集。
     let doubtful = file("x", episode: 1, premiere: "2020-01-01")
     let second = file("y", episode: 2, tmdb: 102)
-    XCTAssertEqual(choose([doubtful, second]), .openPanel(episode(1, 1)))
+    XCTAssertEqual(choose([doubtful, second]), .start(episode(1, 1), season: seasonList(1)))
+    XCTAssertEqual(choose([doubtful, second], lookups: [index([doubtful, second], evidence: pointingElsewhere("x"))]),
+      .openPanel(episode(1, 1)))
     // 读不到集索引：同样停在第 1 集（面板里说明读取失败）。
     XCTAssertEqual(choose([], lookups: [.failed(server: "emby", message: "读取失败")]), .openPanel(episode(1, 1)))
   }
@@ -543,8 +549,8 @@ final class SeriesContinuationTests: XCTestCase {
 
   func testUnwatchedSeriesWithNothingPlayableOpensTheFirstEpisode() {
     XCTAssertEqual(choose([]), .openPanel(episode(1, 1)))
-    // 只有日期对不上的文件：不当作能播。
-    XCTAssertEqual(choose([file("x", episode: 1, premiere: "2020-01-01")]), .openPanel(episode(1, 1)))
+    let wrong = file("x", episode: 1)
+    XCTAssertEqual(choose([wrong], lookups: [index([wrong], evidence: pointingElsewhere("x"))]), .openPanel(episode(1, 1)))
   }
 
   func testFinishedSeriesStartsOverFromTheEarliestPlayableEpisode() {
@@ -585,7 +591,7 @@ final class SeriesContinuationTests: XCTestCase {
     let e2 = file("e2", episode: 2, tmdb: 102)
     let e3 = file("e3", episode: 3, tmdb: 103)
     let unplaced = file("u", season: 3, episode: 1)
-    let doubtful = file("c", episode: 3, premiere: "2024-06-01")
+    let doubtful = file("c", episode: 3)
     let play3 = SeriesContinuation.Choice.play(episode(1, 3), season: seasonList(1), resumeFile: nil)
     let fromStart = SeriesContinuation.Choice.start(episode(1, 1), season: seasonList(1))
     let playUnplaced = SeriesContinuation.Choice.playServerFile(unplaced, resumes: false, episode: nil)
@@ -663,7 +669,8 @@ final class SeriesContinuationTests: XCTestCase {
     XCTAssertEqual(cells.count, all.count, "每一格只写一次")
     for cell in cells {
       XCTAssertEqual(
-        choose(cell.files, next: cell.next, watched: cell.watched, unread: cell.unread), cell.expected,
+        choose(cell.files, next: cell.next, watched: cell.watched,
+          lookups: [index(cell.files, evidence: pointingElsewhere("c"))], unread: cell.unread), cell.expected,
         "\(cell.row)｜\(cell.column)")
     }
   }

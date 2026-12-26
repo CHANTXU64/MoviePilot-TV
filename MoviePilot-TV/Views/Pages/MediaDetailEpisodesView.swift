@@ -291,6 +291,7 @@ private struct EpisodeBrowser: View {
     var serverRuntimes: [MoviePilotEpisode.ID: Double] = [:]
     var combinedLabels: [MoviePilotEpisode.ID: String] = [:]
     var candidates: [Int: [EpisodeFileCandidate]] = [:]
+    var canSupplementEpisodes = false
     /// 看过一部分的集看到了哪里（0…1），卡片上画已播放进度条。
     var watchProgress: [MoviePilotEpisode.ID: Double] = [:]
     /// 应用内播放不可用（版本不支持、设置里关了、没有能播放的服务器）：不显示播放和试看。
@@ -603,7 +604,8 @@ private struct EpisodeBrowser: View {
     }
     .onChange(of: panelEpisode) { _, episode in
       group.checkedEpisode = nil
-      guard let episode, entry(for: episode)?.offersPlayback != true else { return }
+      guard let episode, entry(for: episode)?.offersPlayback != true,
+        currentAvailability(season: episode.seasonNumber)?.canSupplementEpisodes == true else { return }
       group.checkedEpisode = episode
       group.availabilityUpdates += 1
     }
@@ -1168,14 +1170,20 @@ private struct EpisodeBrowser: View {
     // 只在可能有试看要跟的时候刷新进度：已经能播、或不能试看时不请求后端。
     let pollsTrial = request != nil && !entry.offersPlayback
       && (entry.availability?.allowsTrial == true || entry.trial.isTracked || entry.trial.progress != nil)
+    let availability = currentAvailability(season: episode.seasonNumber)
+    let candidates = episode.tmdbEpisodeID.flatMap { availability?.candidates[$0] } ?? []
+    let numbers: [Int: Int] = if candidates.count > 1, candidates.contains(where: { $0.coverage.count > 1 }),
+      case .loaded(let episodes) = group.episodeStates[episode.seasonNumber] {
+      EpisodePlaybackLookup.episodeNumbers(in: episodes)
+    } else { [:] }
     EpisodeActionSheet(
       episode: displayed(episode),
       seriesTitle: media.cleanedTitle ?? media.title,
       entry: entry,
       isCancellingTrial: entry.trial.subscriptionID.map(cancellingTrials.contains) ?? false,
-      isRechecking: currentAvailability(season: episode.seasonNumber)?.isRefreshing == true,
-      retry: currentAvailability(season: episode.seasonNumber)?.retry ?? 0,
-      candidates: episode.tmdbEpisodeID.flatMap { currentAvailability(season: episode.seasonNumber)?.candidates[$0] } ?? [],
+      isRechecking: availability?.isRefreshing == true,
+      retry: availability?.retry ?? 0,
+      candidates: candidates, episodeNumbers: numbers,
       loadFile: { file in
         guard let playback, let context = playbackContext(playback) else { return nil }
         return await apiService.sessionScope.playbackCoordinator.episodeFileDetails(
@@ -1265,6 +1273,7 @@ private struct EpisodeBrowser: View {
       state.results = Dictionary(zip(episodes.map(\.id), results), uniquingKeysWith: { first, _ in first })
       state.combinedLabels = lookup.combinedLabels
       state.candidates = lookup.candidates
+      state.canSupplementEpisodes = lookup.canSupplementEpisodes
       state.serverRuntimes = Dictionary(
         zip(episodes.map(\.id), lookup.serverRuntimeSeconds).compactMap { id, seconds in seconds.map { (id, $0) } },
         uniquingKeysWith: { first, _ in first })

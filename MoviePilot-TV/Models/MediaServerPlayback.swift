@@ -376,14 +376,11 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   var isEpisodeSummary = false
   var episodeSeasonID: String?
   var episodeListingReadAt: Date?
+  var isActivePlaybackItem = false
   var hasEpisodeListing: Bool { episodeListingReadAt != nil }
 
   /// 起播时核对的目标随播放副本进入选版和换源，不写入共享详情。
-  struct EpisodeTarget: Equatable, Sendable {
-    let id: Int
-    let airDateReference: String??
-  }
-  var episodeTarget: EpisodeTarget?
+  var episodeTarget: Int?
   /// 分段数量是服务器声明的事实，列表不可用时仍保留，不能据首段推断整部已看完。
   var partList: PlaybackPartList = .unresolved
   /// 选中独立首段时保留该文件的记录，不改写主条目的 UserData。
@@ -474,7 +471,7 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
     guard let judgement else { return self }
     var result = usingListing(judgement.file)
     if let id = judgement.tmdbEpisodeID, judgement.file?.isEpisodeSummary == true || judgement.file == nil {
-      result.episodeTarget = EpisodeTarget(id: id, airDateReference: judgement.airDateReference)
+      result.episodeTarget = id
     }
     return result
   }
@@ -488,8 +485,7 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
     var recorded = self
     recorded.isEpisodeSummary = seriesID != nil
     return ServerEpisodeIndex.admit(detail, as: EpisodeFileJudgement(
-      file: recorded.isEpisodeSummary ? recorded : nil, tmdbEpisodeID: episodeTarget.id,
-      airDateReference: episodeTarget.airDateReference)) == .same
+      file: recorded.isEpisodeSummary ? recorded : nil, tmdbEpisodeID: episodeTarget)) == .same
   }
 
   /// 只在当前播放副本上传递已核实的季列表归属，详情缓存保持原样。

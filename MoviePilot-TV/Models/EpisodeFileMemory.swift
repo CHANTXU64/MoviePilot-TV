@@ -47,7 +47,6 @@ struct EpisodeFileMemory {
       ])
       var checks = Set(fresh.externalIDs.map { LibraryRecognitionHistory.digest(["id", $0.key, $0.value]) })
       if let id = fresh.episodeSeasonID { checks.insert(LibraryRecognitionHistory.digest(["season", id])) }
-      if let date = fresh.premiereDate { checks.insert(LibraryRecognitionHistory.digest(["date", date])) }
       if fresh.path == nil, let name = fresh.name {
         checks.insert(LibraryRecognitionHistory.digest(["name", name]))
       }

@@ -70,6 +70,8 @@ nonisolated struct TransferRecordQuery: Equatable, Sendable {
     let server: String
     let itemID: String
     let path: String
+    /// 已有单集编号的副本参与路径消歧，通常无需为它补查历史。
+    var needsRecord = true
   }
 
   /// 同一轮的多个服务器、关键词和对账重读共用。
@@ -100,13 +102,16 @@ nonisolated struct TransferRecordQuery: Equatable, Sendable {
     }
   }
 
-  /// 同一目标路径可能以另一标题或来源重新整理，前缀精确命中也要核对包含查询。
+  /// 日常查询的前缀结果足以定位所有单集时停止。主动核对或有多集、歧义时继续查其他标题。
   /// 每个词各自从第一页增量对账，轮流读下一页，预算耗尽时保留未读全状态。
   static func readBatch(
     queries: [String], tmdbID: Int, previous: [String: Self],
-    pageSize: Int, budget: Budget, fetch: (String, Int) async throws -> Page
+    pageSize: Int, budget: Budget, targets: Set<Target> = [],
+    fetch: (String, Int) async throws -> Page
   ) async throws -> Batch {
     var batch = Batch()
+    let paths = targets.compactMap { EpisodeFilePath(path: $0.path) }
+    let required = targets.filter(\.needsRecord).compactMap { EpisodeFilePath(path: $0.path) }
     var queue: [String] = []
     for query in queries where !queue.contains(query) { queue.append(query) }
     var cursors = Dictionary(uniqueKeysWithValues: queue.map { ($0, Cursor(previous: previous[$0])) })
@@ -139,6 +144,10 @@ nonisolated struct TransferRecordQuery: Equatable, Sendable {
       let result = cursor.consume(page, pageSize: pageSize, tmdbID: tmdbID)
       batch.queries[query] = result
       cursors[query] = cursor
+      if cursor.completed, query.hasSuffix("*"), batch.complete, !required.isEmpty, paths.count == targets.count {
+        let matches = EpisodeFilePath.matches(batch.records, paths: paths)
+        if required.allSatisfy({ matches[$0.fullPath]?.placement?.episodes.count == 1 }) { break }
+      }
       if !cursor.completed {
         if cursor.page == 1 { queue.insert(query, at: 0) } else { queue.append(query) }
       }

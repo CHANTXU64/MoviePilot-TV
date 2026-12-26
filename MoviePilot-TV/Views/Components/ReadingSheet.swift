@@ -341,13 +341,14 @@ struct ReadingSheet<Sidebar: View, Footer: View>: View {
       }
 
       VStack(alignment: .leading, spacing: 0) {
-        // 先为正文保留空间，再让可切换滚动布局的底栏按剩余高度选择呈现方式。
+        // 底栏优先取内容所需的高度，避免两块可滚动区域平分空间。正文至少保留指定的阅读高度。
         reading.frame(minHeight: minimumReadingHeight)
         if minimumReadingHeight != nil {
           ViewThatFits(in: .vertical) {
             footer.fixedSize(horizontal: false, vertical: true)
             ScrollView(.vertical) { footer }
           }
+          .layoutPriority(1)
         } else {
           footer
         }

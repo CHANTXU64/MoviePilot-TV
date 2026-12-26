@@ -331,6 +331,59 @@ final class EpisodeFileSelectionTests: XCTestCase {
 
   // MARK: 面板
 
+  func testFileMenuShowsEpisodeDetailsAndOnlyRelevantNotes() {
+    func file(_ match: UncertainEpisodeMatch? = nil, preferred: Bool = false) -> EpisodeFileCandidate {
+      EpisodeFileCandidate(
+        id: .init(server: "emby", itemID: "e1"), destination: .init(), series: 11, episode: 101,
+        item: .init(id: "e1", kind: .episode, name: "雾里的灯塔", seasonNumber: 1, episodeNumber: 3,
+                    runtimeSeconds: 2880, seriesID: "s1"),
+        coverage: [], match: match, remembered: preferred)
+    }
+    let confirmed = file()
+    let title = "第 1 季第 3 集 · 雾里的灯塔"
+    XCTAssertEqual(confirmed.fileDetail(position: 1, count: 2), "48 分钟 · 文件 1（共 2 份）")
+    XCTAssertEqual(confirmed.menuDetail(episodeNumbers: [:]), title)
+    XCTAssertEqual(file(preferred: true).menuDetail(episodeNumbers: [:]), "本集首选 · " + title)
+
+    var match = UncertainEpisodeMatch(season: 1, episode: 3, episodeGroup: nil, airDate: .matches)
+    match.permitsNumberPlayback = true
+    XCTAssertEqual(file(match).forPanel(isDefault: true).menuDetail(episodeNumbers: [:]), title)
+    XCTAssertEqual(file(match).forPanel(isDefault: false).menuDetail(episodeNumbers: [:]), "可能不是这一集 · " + title)
+    match.numberingConflict = true
+    XCTAssertEqual(file(match).menuDetail(episodeNumbers: [:]), "整理记录有歧义 · " + title)
+    let mismatch = UncertainEpisodeMatch(
+      season: 1, episode: 3, episodeGroup: nil, airDate: .differs(server: "2025-09-19", moviePilot: "2025-09-12"))
+    XCTAssertEqual(file(mismatch).menuDetail(episodeNumbers: [:]), "播出日期不符 · " + title)
+    XCTAssertTrue(file(mismatch).canRemember)
+    XCTAssertFalse(file(mismatch).isTemporary)
+    XCTAssertTrue(file(match).canRemember)
+    match.identityConflict = true
+    XCTAssertFalse(file(match).canRemember)
+    XCTAssertTrue(file(match).isTemporary)
+  }
+
+  func testPlaybackWithoutPreviewStillRequiresAValidChoiceForConflictingFiles() {
+    let selected = EpisodeFileCandidate(
+      id: .init(server: "mp", itemID: "e1"), destination: .init(), series: 100, episode: 101,
+      item: .init(id: "e1", kind: .episode), coverage: [],
+      match: .init(season: 1, episode: 1, episodeGroup: nil, airDate: .unknown, identityConflict: true), remembered: false)
+    XCTAssertTrue(EpisodeActionSheet.canStartPlayback(chosen: selected, current: selected, needsConfirmation: true))
+    XCTAssertTrue(EpisodeActionSheet.canStartPlayback(chosen: nil, current: nil, needsConfirmation: false))
+    XCTAssertFalse(EpisodeActionSheet.canStartPlayback(chosen: selected, current: nil, needsConfirmation: false))
+    XCTAssertFalse(EpisodeActionSheet.canStartPlayback(chosen: nil, current: nil, needsConfirmation: true))
+  }
+
+  func testFileMenuUsesDisplayNumbersForCombinedFilesAndHidesPaths() {
+    let file = EpisodeFileCandidate(
+      id: .init(server: "emby", itemID: "e1"), destination: .init(), series: 11, episode: 101,
+      item: .init(id: "e1", kind: .episode, name: "/storage/episode.mkv", seasonNumber: 1, episodeNumber: 1,
+                  episodeNumberEnd: 2), coverage: [101, 102], match: nil, remembered: false)
+    XCTAssertEqual(file.fileDetail(position: 2, count: 3), "文件 2（共 3 份）")
+    XCTAssertEqual(file.menuDetail(episodeNumbers: [101: 3, 102: 4]), "第 3–4 集合并")
+    XCTAssertEqual(file.menuDetail(episodeNumbers: [101: 1, 102: 3]), "第 1、3 集合并")
+    XCTAssertEqual(file.menuDetail(episodeNumbers: [101: 1]), "多集合并")
+  }
+
   func testChangingPanelFileIsolatesLateDetailsAndOldTrackMenus() async throws {
     let (gate, signal) = AsyncStream<Void>.makeStream()
     let (started, ready) = AsyncStream<Void>.makeStream()
@@ -370,7 +423,63 @@ final class EpisodeFileSelectionTests: XCTestCase {
     XCTAssertNil(back.selection, "不能拿另一份文件的版本和轨道起播")
   }
 
+  func testRecheckingOnlyRestoresTheDraftForTheSameFileAndTracks() async throws {
+    let firstSource = try remux()
+    let details = selection([firstSource, try remux(id: "b")]).details
+    let candidate = EpisodeFileCandidate(
+      id: details.file, destination: .init(), series: 100, episode: 101,
+      item: ServerMediaItem(id: details.file.itemID, kind: .episode), coverage: [], match: nil, remembered: false)
+    let original = EpisodePanelFile(.init(episode: 101, candidate: candidate, availability: .playable(server: "emby")))
+    await original.load { _ in details }
+    var edited = try XCTUnwrap(original.selection)
+    edited.selectVersion("b")
+    edited.selectAudio(try XCTUnwrap(edited.audioTracks.last).id)
+    edited.selectSubtitle(.off)
+    original.update(edited)
+    let pick = try XCTUnwrap(edited.pick)
+
+    var request = original.request
+    request.retry += 1
+    let refreshed = EpisodePanelFile(request)
+    var reads = 0
+    await refreshed.load(preserving: original) { _ in
+      reads += 1
+      return details
+    }
+    XCTAssertEqual(reads, 1)
+    XCTAssertEqual(refreshed.selection?.pick, pick)
+
+    let changed = EpisodePanelFile(request)
+    let available = selection([firstSource]).details
+    await changed.load(preserving: original) { _ in available }
+    XCTAssertEqual(changed.selection?.sourceID, firstSource.id)
+    XCTAssertNil(changed.selection?.pick)
+
+    let failed = EpisodePanelFile(request)
+    await failed.load(preserving: original) { _ in nil }
+    XCTAssertTrue(failed.failed)
+    XCTAssertNil(failed.selection)
+
+    var different = candidate
+    different.presentedInstance = "other"
+    let replaced = EpisodePanelFile(.init(episode: 101, candidate: different, availability: request.availability))
+    await replaced.load(preserving: original) { _ in details }
+    XCTAssertNil(replaced.selection?.pick)
+  }
+
+  func testFileControlsUseRemainingRoomBeforeScrolling() async throws {
+    // 比右栏的一半高，但正文留出 160pt 后仍然放得下。
+    let viewport = try await fileControlScrollHeight(contentHeight: 520)
+    XCTAssertEqual(viewport, 0, "文件和选轨都能显示时，不应提前进入滚动布局")
+  }
+
   func testTallFileControlsScrollWithoutCrowdingOutEpisodeText() async throws {
+    let viewport = try await fileControlScrollHeight(contentHeight: 680)
+    XCTAssertGreaterThan(viewport, 0, "文件控件应切换到独立的滚动区域")
+    XCTAssertLessThanOrEqual(viewport, ReadingSheetSize.standard.height - 2 * ReadingSheetLayout.verticalPadding - 160)
+  }
+
+  private func fileControlScrollHeight(contentHeight: CGFloat) async throws -> CGFloat {
     @MainActor final class Measurement {
       var viewport: CGFloat?
     }
@@ -380,8 +489,7 @@ final class EpisodeFileSelectionTests: XCTestCase {
     ) {
       Text("播放")
     } footer: {
-      // 高于给正文留出 160pt 后的余量，但单独放得进整个右栏。
-      Color.clear.frame(height: 680)
+      Color.clear.frame(height: contentHeight)
         .onGeometryChange(for: CGFloat.self) { proxy in
           proxy.bounds(of: .scrollView(axis: .vertical))?.height ?? 0
         } action: { measurement.viewport = $0 }
@@ -393,9 +501,7 @@ final class EpisodeFileSelectionTests: XCTestCase {
     for _ in 0..<50 where measurement.viewport == nil {
       try await Task.sleep(for: .milliseconds(20))
     }
-    let viewport = try XCTUnwrap(measurement.viewport)
-    XCTAssertGreaterThan(viewport, 0, "文件控件应切换到独立的滚动区域")
-    XCTAssertLessThanOrEqual(viewport, ReadingSheetSize.standard.height - 2 * ReadingSheetLayout.verticalPadding - 160)
+    return try XCTUnwrap(measurement.viewport)
   }
 
   func testPanelSurvivesLosingTheFileWhileOpen() async throws {

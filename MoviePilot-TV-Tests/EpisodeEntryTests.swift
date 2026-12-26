@@ -411,23 +411,24 @@ final class EpisodeEntryTests: XCTestCase {
 
   private let numberMatch = UncertainEpisodeMatch(season: 1, episode: 5, episodeGroup: nil, airDate: .matches)
 
-  func testConflictingIDOnlyOffersRecheckEvenWithAnEarlierTrialResult() {
+  func testConflictingIDRequiresPanelEvenWithAnEarlierTrialResult() {
     var conflict = numberMatch
     conflict.identityConflict = true
     conflict.permitsNumberPlayback = true
     let availability = EpisodeAvailability.uncertain(server: "客厅", match: conflict)
     for snapshot in [trial(), trial(.ready(server: "客厅"))] {
       let item = entry(availability, trial: snapshot)
-      XCTAssertFalse(item.offersPlayback)
+      XCTAssertTrue(item.offersPlayback)
       XCTAssertFalse(item.canStartTrial)
       XCTAssertEqual(item.cardStatus, .attention)
       XCTAssertEqual(item.accessibilityStatus, availability.message)
       XCTAssertTrue(item.accessibilityStatus?.contains("另一部剧") == true)
-      XCTAssertEqual(item.notPlayableMessage, availability.message)
+      XCTAssertNil(item.notPlayableMessage)
       XCTAssertEqual(item.primaryAction, .openPanel)
       XCTAssertEqual(item.playPauseAction, .openPanel)
       XCTAssertEqual(item.menuActions, [.details])
-      XCTAssertEqual(item.panel.buttons, [.recheck])
+      XCTAssertEqual(item.panel.buttons, [.recheck, .play])
+      XCTAssertTrue(item.panel.proceedsDespiteWarning)
       XCTAssertEqual(item.panel.defaultButtonIndex, 0)
       XCTAssertEqual(item.panel.message, availability.message)
     }

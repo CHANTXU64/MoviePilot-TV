@@ -14,9 +14,9 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
   var presentedInstance: String?
 
   var confirmed: Bool { match == nil || remembered }
-  /// 卡片本来可播的默认文件，打开详情或只改轨道不改变用途。手选其他未核实文件始终只播一次。
+  /// 卡片快捷起播只影响面板提示和启动时复核。是否记录进度由文件本身的冲突决定。
   private(set) var usesCardPermission = false
-  var isTemporary: Bool { !confirmed && !usesCardPermission }
+  var isTemporary: Bool { match?.requiresManualConfirmation == true }
 
   func forPanel(isDefault: Bool) -> Self {
     var file = self
@@ -24,33 +24,58 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
     return file
   }
   var canRemember: Bool {
-    (match?.hasNoContraryEvidence ?? true) && item.seriesID != nil && item.seasonNumber != nil && item.episodeNumber != nil
+    !isTemporary && item.seriesID != nil && item.seasonNumber != nil && item.episodeNumber != nil
   }
 
-  var label: String {
-    var parts = [id.server]
+  private var durationLabel: String? {
+    guard let seconds = item.runtimeSeconds, seconds.isFinite, seconds >= 60 else { return nil }
+    return "\(Int(min(seconds / 60, 99999))) 分钟"
+  }
+
+  var sourceLabel: String {
+    [id.server, durationLabel].compactMap { $0 }.joined(separator: " · ")
+  }
+
+  func fileDetail(position: Int, count: Int) -> String {
+    [durationLabel, "文件 \(position)（共 \(count) 份）"].compactMap { $0 }.joined(separator: " · ")
+  }
+
+  private var safeTitle: String? {
+    guard let title = item.name?.nilIfBlank, !title.contains("/"), !title.contains("\\") else { return nil }
+    return title
+  }
+
+  private var episodeLabel: String? {
+    var parts: [String] = []
     if let season = item.seasonNumber, let number = item.episodeNumber {
       let end = item.episodeNumberEnd.flatMap { $0 > number ? "–\($0)" : nil } ?? ""
       parts.append("第 \(season) 季第 \(number)\(end) 集")
     }
-    if let title = item.name?.nilIfBlank, !title.contains("/"), !title.contains("\\") {
-      parts.append(title)
-    }
-    if let seconds = item.runtimeSeconds, seconds.isFinite, seconds >= 60 {
-      parts.append("\(Int(min(seconds / 60, 99999))) 分钟")
-    }
-    return parts.joined(separator: " · ")
+    if let safeTitle { parts.append(safeTitle) }
+    return parts.isEmpty ? nil : parts.joined(separator: " · ")
   }
 
-  var evidence: String {
-    if remembered { return "已记住" }
-    if let match {
-      if match.numberingConflict { return "编号有冲突" }
-      if case .differs = match.airDate { return "播出日期不符" }
-      return "按季集号匹配"
+  var label: String {
+    [sourceLabel, episodeLabel].compactMap { $0 }.joined(separator: " · ")
+  }
+
+  func menuDetail(episodeNumbers: [Int: Int]) -> String? {
+    var parts: [String] = []
+    if remembered {
+      parts.append("本集首选")
+    } else if let match {
+      if match.identityConflict { parts.append("编号属于另一部剧") }
+      else if match.numberingConflict { parts.append("整理记录有歧义") }
+      else if case .differs = match.airDate { parts.append("播出日期不符") }
+      else if !usesCardPermission { parts.append("可能不是这一集") }
     }
-    if coverage.count > 1 { return "合并文件" }
-    return item.tmdbEpisodeID == episode ? "单集编号一致" : "已核实"
+    if let combined = EpisodePlaybackLookup.combinedLabel(for: coverage, numbers: episodeNumbers) {
+      parts.append(combined)
+      if let safeTitle { parts.append(safeTitle) }
+    } else if let episodeLabel {
+      parts.append(episodeLabel)
+    }
+    return parts.isEmpty ? nil : parts.joined(separator: " · ")
   }
 
   func stillMatches(_ other: Self) -> Bool {
@@ -59,20 +84,18 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
       item.seriesID == other.item.seriesID, item.episodeSeasonID == other.item.episodeSeasonID,
       item.seasonNumber == other.item.seasonNumber, item.episodeNumber == other.item.episodeNumber,
       item.episodeNumberEnd == other.item.episodeNumberEnd, item.path == other.item.path,
-      coverage == other.coverage, item.externalIDs.allSatisfy({ other.item.externalIDs[$0.key] == $0.value }),
-      item.premiereDate == nil || item.premiereDate == other.item.premiereDate
+      coverage == other.coverage, item.externalIDs.allSatisfy({ other.item.externalIDs[$0.key] == $0.value })
     else { return false }
     // MP 可能只在单集详情中带回 TMDB ID。允许同一文件从按号匹配升级为已核实，
     // 不让新增的记忆或消失的依据改变原选择的用途。
-    guard remembered == other.remembered,
+    guard remembered == other.remembered, isTemporary == other.isTemporary,
       !usesCardPermission || other.confirmed || other.match?.acceptsCardPlayback == true else { return false }
     if item.tmdbEpisodeID == nil, other.item.tmdbEpisodeID == episode, other.confirmed { return true }
     return confirmed == other.confirmed
-      && match?.hasNoContraryEvidence == other.match?.hasNoContraryEvidence
   }
 }
 
-/// 列表中已明确对应其他剧的文件不能作为手选候选。保留被另一份已确认文件遮住的同号候选。
+/// 编号冲突只以带有警告的同号候选展示。被排除的整剧副本不可恢复。
 extension ServerEpisodeIndex {
   func candidates(
     for id: Int, series: Int, on server: PlaybackServer, presentedInstance: String? = nil
@@ -80,7 +103,7 @@ extension ServerEpisodeIndex {
     var files: [EpisodeFileCandidate] = []
     var seen = Set<String>()
     func append(_ item: ServerMediaItem, match: UncertainEpisodeMatch?) {
-      guard item.kind == .episode, item.hasFile, match?.identityConflict != true, !conflictingFileIDs.contains(item.id),
+      guard item.kind == .episode, item.hasFile, !conflictingFileIDs.contains(item.id) || match?.identityConflict == true,
         seen.insert(item.id).inserted else { return }
       files.append(EpisodeFileCandidate(
         id: ServerFileRef(server: server.name, itemID: item.id), destination: server.destination, series: series,
@@ -89,7 +112,7 @@ extension ServerEpisodeIndex {
         presentedInstance: presentedInstance))
     }
     for item in confirmedEpisodes(tmdbEpisodeID: id) { append(item, match: numberMatches[item.id]?[id]) }
-    for file in additionalCandidates[id] ?? uncertainEpisodes(tmdbEpisodeID: id) { append(file.item, match: file.match) }
+    for file in additionalCandidates[id].map(orderedCandidates) ?? uncertainEpisodes(tmdbEpisodeID: id) { append(file.item, match: file.match) }
     return files
   }
 }
@@ -104,6 +127,7 @@ nonisolated struct EpisodeFileDetails: Equatable, Sendable {
   let settings: TrackSettings
   let memory: TrackMemory
   var supportsFileMemory = true
+  var candidate: EpisodeFileCandidate? = nil
 }
 
 /// 单集面板里的视频、音频、字幕选择。没改选的项显示起播时会自动选中的那条，也不交给起播。
@@ -131,7 +155,7 @@ nonisolated struct EpisodeFileSelection: Equatable, Sendable {
   var pick: EpisodeFilePick? {
     guard canPickTracks, isVersionChosen || requested != RequestedTracks() else { return nil }
     return EpisodeFilePick(
-      file: details.file, sourceID: sourceID, isVersionChosen: isVersionChosen, tracks: requested)
+      file: details.file, sourceID: sourceID, isVersionChosen: isVersionChosen, tracks: requested, candidate: details.candidate)
   }
 
   var source: ServerMediaSource? { details.sources[choice.index] }
