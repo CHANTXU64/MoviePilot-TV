@@ -233,7 +233,7 @@ struct TransferHistoryView: View {
         Button("删除记录和目标文件", role: .destructive) {
           startDelete(deleteSource: false, deleteDest: true)
         }
-        Button("全部删除", role: .destructive) {
+        Button("删除记录、源文件和目标文件", role: .destructive) {
           startDelete(deleteSource: true, deleteDest: true)
         }
         Button("取消", role: .cancel) {
@@ -265,7 +265,7 @@ struct TransferHistoryView: View {
         Button("删除记录和目标文件", role: .destructive) {
           startBatchDelete(deleteSource: false, deleteDest: true)
         }
-        Button("全部删除", role: .destructive) {
+        Button("删除记录、源文件和目标文件", role: .destructive) {
           startBatchDelete(deleteSource: true, deleteDest: true)
         }
         Button("取消", role: .cancel) {
