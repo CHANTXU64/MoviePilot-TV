@@ -47,7 +47,7 @@ struct SubscriptionCalendarView<Card: View>: View {
       strip
       FocusRedirector(redirect: { region == .strip ? focusShelf() : focusStrip() })
       shelf
-        .padding(.top, 8)
+        .padding(.top, 16)
     }
     .onPlayPauseDoublePress(isEnabled: selection != schedule.today, perform: returnToToday)
     .preference(
@@ -191,8 +191,9 @@ struct SubscriptionCalendarView<Card: View>: View {
       }
     }
     .padding(.horizontal, SubscriptionCalendarLayout.weekPadding)
-    .padding(.vertical, 8)
-    .background(.white.opacity(isCurrent ? 0.09 : 0.035), in: .rect(cornerRadius: 32, style: .continuous))
+    .padding(.top, 8)
+    .padding(.bottom, 10)
+    .background(.white.opacity(isCurrent ? 0.07 : 0.04), in: .rect(cornerRadius: 32, style: .continuous))
   }
 
   @ViewBuilder
@@ -205,7 +206,7 @@ struct SubscriptionCalendarView<Card: View>: View {
       .focused($focusedDate, equals: day.date)
     } else {
       SubscriptionCalendarDayLabel(day: day, today: schedule.today, items: [])
-        .foregroundStyle(.white.opacity(0.3))
+        .foregroundStyle(.white.opacity(0.4))
         .accessibilityHidden(true)
     }
   }
@@ -243,7 +244,7 @@ struct SubscriptionCalendarView<Card: View>: View {
           }
         }
       }
-      .padding(.bottom, 16)
+      .padding(.bottom, 12)
     }
     .scrollPosition($shelfPosition)
     .scrollTargetBehavior(SubscriptionCalendarScrollLimit())
@@ -285,9 +286,10 @@ struct SubscriptionCalendarView<Card: View>: View {
 
 /// 日期条和海报的尺寸，以及某一天要滚到的位置。每一块宽度都固定，位置直接算出来，不用等视图挂上。
 nonisolated enum SubscriptionCalendarLayout {
-  static let chipSize = CGSize(width: 140, height: 136)
+  static let chipSize = CGSize(width: 140, height: 124)
   static let chipSpacing: CGFloat = 8
   static let weekPadding: CGFloat = 10
+  static let weekTitleHeight: CGFloat = 46
   static let weekSpacing: CGFloat = 14
   static let weekWidth = chipSize.width * 7 + chipSpacing * 6 + weekPadding * 2
   static let gapWidth: CGFloat = 190
@@ -417,10 +419,12 @@ private struct SubscriptionCalendarDayButton: View {
           .environment(\.subscriptionCalendarDayIsFocused, isFocused)
           .foregroundStyle(isFocused ? .black : .white)
           .background(
-            .white.opacity(isFocused ? 1 : isSelected ? 0.15 : 0),
-            in: .rect(cornerRadius: 24, style: .continuous))
+            .white.opacity(isFocused ? 1 : isSelected ? 0.18 : 0),
+            in: .rect(cornerRadius: 22, style: .continuous))
+          // 合成一层再投影，不然文字也各投一份，白底会发灰。
+          .compositingGroup()
           .scaleEffect(isFocused && !configuration.isPressed ? 1.08 : 1)
-          .shadow(color: .black.opacity(isFocused ? 0.45 : 0), radius: 24, y: 14)
+          .shadow(color: .black.opacity(isFocused ? 0.35 : 0), radius: 16, y: 8)
           .animation(.easeOut(duration: 0.18), value: isFocused)
           .animation(.easeInOut(duration: 0.1), value: configuration.isPressed)
       }
@@ -443,15 +447,15 @@ private struct SubscriptionCalendarDayLabel: View {
     VStack(spacing: 0) {
       Text(SubscriptionCalendarClock.dayText(day.date, today: today, showsMonth: day.startsMonth))
         .font(.caption2.weight(isToday ? .bold : .medium))
-        .opacity(isToday ? 1 : 0.7)
+        .opacity(isToday || !day.hasUpdates ? 1 : 0.7)
         .fixedSize()
       Text(day.date.suffix(2).drop { $0 == "0" })
-        .font(.title3.weight(isToday ? .heavy : .semibold))
+        .font(.headline.weight(isToday ? .bold : .medium))
         .monospacedDigit()
       progress
-        // 一行两行占一样高，日期数字不会上下跳。
-        .frame(height: Self.dotSize * 2 + Self.rowSpacing, alignment: .top)
-        .padding(.top, 4)
+        // 一行两行占一样高，日期数字不会上下跳；只有一行时放在中间，下面不多空一截。
+        .frame(height: Self.dotSize * 2 + Self.rowSpacing)
+        .padding(.top, 2)
     }
     .frame(width: SubscriptionCalendarLayout.chipSize.width, height: SubscriptionCalendarLayout.chipSize.height)
   }
@@ -460,7 +464,7 @@ private struct SubscriptionCalendarDayLabel: View {
   private static let dotSpacing: CGFloat = 7
   private static let rowSpacing: CGFloat = 5
   private static let dotsPerRow = 3
-  private static let barWidth: CGFloat = 84
+  private static let barSize = CGSize(width: 72, height: 8)
 
   /// 当天的进度：绿色已下载，橙色播了还没下到，灰色还没播。
   /// 一部一个点，每行三个、最多两行；再多就数不过来了，改成一条，按数量分段。
@@ -490,12 +494,12 @@ private struct SubscriptionCalendarDayLabel: View {
       .map { state in (state: state, count: items.count { $0.state == state }) }.filter { $0.count > 0 }
     let spacing: CGFloat = 3
     // 每段至少有一个点那么宽，只缺一部时也看得见。
-    let shared = Self.barWidth - spacing * CGFloat(segments.count - 1) - Self.dotSize * CGFloat(segments.count)
+    let shared = Self.barSize.width - spacing * CGFloat(segments.count - 1) - Self.dotSize * CGFloat(segments.count)
     return HStack(spacing: spacing) {
       ForEach(segments, id: \.state) { segment in
         Capsule()
           .fill(color(segment.state))
-          .frame(width: Self.dotSize + shared * CGFloat(segment.count) / CGFloat(items.count), height: Self.dotSize)
+          .frame(width: Self.dotSize + shared * CGFloat(segment.count) / CGFloat(items.count), height: Self.barSize.height)
       }
     }
   }
@@ -515,18 +519,22 @@ private struct SubscriptionCalendarWeekTitle: View {
   let text: String
   let isCurrent: Bool
 
+  private nonisolated static let inset: CGFloat = 14
+
   var body: some View {
     Text(text)
-      .font(.caption2.bold())
-      .foregroundStyle(.white.opacity(isCurrent ? 1 : 0.65))
+      .font(.body.bold())
+      .foregroundStyle(.white.opacity(isCurrent ? 1 : 0.6))
       .fixedSize()
-      .frame(height: 40, alignment: .top)
-      .padding(.horizontal, 14)
+      .frame(height: SubscriptionCalendarLayout.weekTitleHeight, alignment: .top)
       .visualEffect { content, proxy in
         let hidden = -proxy.frame(in: .scrollView(axis: .horizontal)).minX
-        let limit = SubscriptionCalendarLayout.weekWidth - SubscriptionCalendarLayout.weekPadding * 2 - proxy.size.width
+        let inset = SubscriptionCalendarLayout.weekPadding + Self.inset
+        let limit = SubscriptionCalendarLayout.weekWidth - inset * 2 - proxy.size.width
         return content.offset(x: min(max(0, hidden), max(0, limit)))
       }
+      // 留白在外面：贴左时文字和上面的月份、下面的日期对齐。
+      .padding(.horizontal, Self.inset)
   }
 }
 
@@ -546,6 +554,8 @@ private struct SubscriptionCalendarGapLabel: View {
       line
     }
     .frame(width: SubscriptionCalendarLayout.gapWidth)
+    // 和日期按钮对齐，不和周标题一起居中。
+    .padding(.top, SubscriptionCalendarLayout.weekTitleHeight)
     .accessibilityHidden(true)
   }
 
