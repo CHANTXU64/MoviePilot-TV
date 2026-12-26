@@ -72,17 +72,19 @@ final class PlaybackAdjustmentTests: XCTestCase {
     XCTAssertEqual(audio.valueText(for: playing), Duration.zero.formatted(.playbackOffset))
   }
 
-  func testInitialFocusIsReachableAtBothLimits() async throws {
+  func testInitialFocusPrefersPlus50MillisecondsUnlessAtUpperLimit() async throws {
     let player = AetherPlayer()
     defer { player.stop() }
     let playing = item(player)
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first { $0.isKeyWindow }
+    defer { previous?.makeKey() }
     for panel in [PlaybackAdjustmentSupplement.subtitleOffset, .audioOffset] {
       let focus = FocusCoordinator()
-      playing[keyPath: panel.offset] = panel.range.lowerBound
       let view = PlaybackAdjustmentButtons(supplement: panel, item: playing)
         .environmentObject(focus)
         .environment(\.colorScheme, .dark)
+        .environment(\.layoutDirection, .leftToRight)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(white: 0.18))
       let window = UIWindow(windowScene: scene)
@@ -102,12 +104,24 @@ final class PlaybackAdjustmentTests: XCTestCase {
         XCTAssertTrue(focus.focusedIDs.contains(id), "焦点应进入 \(id)")
         return try XCTUnwrap(focusSystem.focusedItem)
       }
-      for limit in [panel.range.lowerBound, panel.range.upperBound] {
-        playing[keyPath: panel.offset] = limit
+      for value in [Duration.zero, panel.range.lowerBound, panel.range.upperBound, .milliseconds(50)] {
+        playing[keyPath: panel.offset] = value
         let reset = try await focusControl(panel.resetFocusID)
         let fine = try await focusControl(panel.preferredFocusID)
         XCTAssertFalse(fine === reset)
         XCTAssertTrue(fine.canBecomeFocused)
+        // 微调组只有左右两个按钮，直接检查 Focus Engine 选中的一侧。
+        var environment: (any UIFocusEnvironment)? = fine
+        while environment != nil && environment?.focusItemContainer == nil {
+          environment = environment?.parentFocusEnvironment
+        }
+        let coordinates = try XCTUnwrap(environment?.focusItemContainer?.coordinateSpace)
+        let centerX = coordinates.convert(fine.frame, to: window).midX
+        if value == panel.range.upperBound {
+          XCTAssertLessThan(centerX, window.bounds.midX, "\(panel.displayTitle) 已达上限时应聚焦 −0.05")
+        } else {
+          XCTAssertGreaterThan(centerX, window.bounds.midX, "\(panel.displayTitle) 当前为 \(value) 时应聚焦 +0.05")
+        }
       }
     }
   }

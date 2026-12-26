@@ -17,6 +17,8 @@ struct PlaybackAdjustmentButtons: View {
     let supplement: PlaybackAdjustmentSupplement
     let item: MediaPlayerItem
 
+    @FocusState private var focusedStep: Int?
+
     private var value: Duration { item[keyPath: supplement.offset] }
     private var valueText: String { supplement.valueText(for: item) }
 
@@ -32,6 +34,7 @@ struct PlaybackAdjustmentButtons: View {
                 .monospacedDigit()
         }
         .disabled(decrease ? value <= supplement.range.lowerBound : value >= supplement.range.upperBound)
+        .focused($focusedStep, equals: milliseconds)
         .accessibilityLabel("\(supplement.displayTitle)\(action) \(seconds) 秒")
         .accessibilityValue(valueText)
         .accessibilityHint(decrease ? supplement.advanceWarning ?? "" : "")
@@ -53,12 +56,13 @@ struct PlaybackAdjustmentButtons: View {
             HStack(spacing: 16) {
                 stepButton(-1000)
                 stepButton(-500)
-                // 调到头时有一侧不可用，初始焦点落在另一侧。
+                // 默认聚焦 +0.05，已达上限时改用仍可操作的 −0.05。
                 HStack(spacing: 16) {
                     stepButton(-50)
                     currentValue
                     stepButton(50)
                 }
+                .defaultFocus($focusedStep, value >= supplement.range.upperBound ? -50 : 50, priority: .userInitiated)
                 .coordinatedFocus(supplement.preferredFocusID)
                 stepButton(500)
                 stepButton(1000)
