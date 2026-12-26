@@ -5099,6 +5099,32 @@ final class PlaybackCoordinatorTests: XCTestCase {
     await task?.value
   }
 
+  func testLateCoverDismissalDoesNotEndNewSessionOfSameMovie() async throws {
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: "lan.playback-tests.local"))]"
+      $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
+      $0.items = ["lan.playback-tests.local|m1": Self.movie()]
+      $0.playbackInfo = Self.playbackInfo()
+    }
+    let coordinator = makeCoordinator(makeService())
+    defer { coordinator.endCurrentSession() }
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
+    await run(coordinator, target)
+    let first = try XCTUnwrap(coordinator.session)
+    let oldCover = try XCTUnwrap(coordinator.presentation)
+    coordinator.endSession(first)
+    await run(coordinator, target)
+    let second = try XCTUnwrap(coordinator.session)
+    let newCover = try XCTUnwrap(coordinator.presentation)
+    XCTAssertNotEqual(oldCover.id, newCover.id)
+    coordinator.dismissPresentation(oldCover)
+    XCTAssertTrue(coordinator.session === second)
+    XCTAssertFalse(second.isStopped)
+    coordinator.dismissPresentation(newCover)
+    XCTAssertNil(coordinator.session)
+    XCTAssertTrue(second.isStopped)
+  }
+
   func testSessionChangeDuringResolveDropsResult() async throws {
     let coordinator = try await resolveDuringAccountUpdate(switchingUser: true)
     // Emby 请求可以跑完，旧账号的准备结果不能接管播放器。
@@ -10312,9 +10338,12 @@ final class PlaybackCoordinatorTests: XCTestCase {
     viewState.revealInitialControlsIfNeeded()
     XCTAssertEqual(viewState.presentation, .controls)
     XCTAssertEqual(viewState.focusCoordinator.requestedFocusID, VideoPlayer.ViewState.Focus.progress)
+    XCTAssertTrue(viewState.focusCoordinator.isInitialFocusPending, "这个容器没有滑块，请求发出还不能视为已聚焦")
 
     // 首次展示只生效一次：用户收起后再次调用不再自动弹回控制条。
     viewState.hideControls(autoHideAt: nil)
+    XCTAssertFalse(viewState.focusCoordinator.isInitialFocusPending)
+    XCTAssertNil(viewState.focusCoordinator.requestedFocusID)
     XCTAssertEqual(viewState.presentation, .hidden)
     viewState.revealInitialControlsIfNeeded()
     XCTAssertEqual(viewState.presentation, .hidden)
@@ -10553,19 +10582,19 @@ final class PlaybackCoordinatorTests: XCTestCase {
       previous?.makeKey()
     }
 
-    func findSlider(in view: UIView) -> UISliderContainer<Double>? {
-      if let slider = view as? UISliderContainer<Double> { return slider }
-      for subview in view.subviews {
-        if let found = findSlider(in: subview) { return found }
-      }
-      return nil
-    }
-
     host.view.layoutIfNeeded()
     try await waitUntil { findSlider(in: window) != nil }
     let slider = try XCTUnwrap(findSlider(in: window))
     XCTAssertTrue(slider.canBecomeFocused, "控制条显示期间即使 canSeek 为假，滑块也应保持可聚焦")
     await reporter.waitForQueued()
+  }
+
+  private func findSlider(in view: UIView) -> UISliderContainer<Double>? {
+    if let slider = view as? UISliderContainer<Double> { return slider }
+    for subview in view.subviews {
+      if let found = findSlider(in: subview) { return found }
+    }
+    return nil
   }
 
   /// 起播遮挡揭开时已可跳转：真实焦点系统把焦点交给进度条，不落到工具栏或标签行。
@@ -10578,15 +10607,42 @@ final class PlaybackCoordinatorTests: XCTestCase {
     try await assertStartupRevealFocusesProgressBar(canSeek: false)
   }
 
+  func testEpisodeStartupAndManualSwitchFocusProgressWithNextButtonAvailable() async throws {
+    try await assertStartupRevealFocusesProgressBar(canSeek: true, scenario: .episode)
+  }
+
+  func testEpisodeStartupWaitsForLateSliderWithoutFocusingNext() async throws {
+    try await assertStartupRevealFocusesProgressBar(canSeek: true, scenario: .episodeWithLateSlider)
+  }
+
+  func testSecondNextCommandDuringLoadingReturnsToProgressAgain() async throws {
+    try await assertStartupRevealFocusesProgressBar(canSeek: true, scenario: .repeatedSwitch)
+  }
+
+  private enum StartupFocusScenario { case movie, episode, episodeWithLateSlider, repeatedSwitch }
+
   /// 用真实 `.fullScreenCover` + `InAppPlaybackScreen`（含字幕轨）走起播遮挡揭开全链路，检查真实焦点落点。
-  private func assertStartupRevealFocusesProgressBar(canSeek: Bool) async throws {
-    configureMovie(
-      playbackInfo:
-        #"{"PlaySessionId":"ps1","MediaSources":[{"Id":"src1","ItemId":"m1","Container":"mkv","Protocol":"File","MediaStreams":[],"Chapters":[]}]}"#
-    )
+  private func assertStartupRevealFocusesProgressBar(canSeek: Bool, scenario: StartupFocusScenario = .movie) async throws {
     let coordinator = makeCoordinator(makeService())
     let reporter = coordinator.reporterForTesting
-    await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
+    if scenario != .movie {
+      // 三集连续可播，换到中间一集后「下一集」依然可用，不能靠按钮消失让焦点自行离开。
+      configureDefaultOrderLibrary()
+      PlaybackURLProtocol.stub.configure {
+        let next = Self.embyEpisode("e-next", season: 2, episode: 4, tmdb: 556)
+        $0.items["\(Self.lan)|e-next"] = next
+        $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(
+          Self.embyEpisode("e-s2e3", season: 2, episode: 3, tmdb: 555), next,
+          Self.embyEpisode("e-s2e5", season: 2, episode: 5, tmdb: 557))
+      }
+      await run(coordinator, .episode(try queued(0), accepting: .confirmedOnly))
+    } else {
+      configureMovie(
+        playbackInfo:
+          #"{"PlaySessionId":"ps1","MediaSources":[{"Id":"src1","ItemId":"m1","Container":"mkv","Protocol":"File","MediaStreams":[],"Chapters":[]}]}"#
+      )
+      await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
+    }
     let session = try XCTUnwrap(coordinator.session)
     session.onFailure = { _ in }
     let signals = EngineSignalsStandIn()
@@ -10639,6 +10695,18 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(viewState.presentation, .hidden)
     XCTAssertFalse(container.view.isUserInteractionEnabled)
 
+    if scenario != .movie {
+      try await waitUntil { screen.queue?.nextItem?.item.id == "e-next" }
+      XCTAssertNil(screen.queue?.previousItem)
+    }
+    let slider = try XCTUnwrap(findSlider(in: container.view))
+    if scenario == .episodeWithLateSlider { slider.isHidden = true }
+    let focus = viewState.focusCoordinator
+    let nextButton = VideoPlayer.ViewState.Focus.action(VideoPlayerActionButton.playNextItem.rawValue)
+    var visitedNext = false
+    let observation = focus.$focusedIDs.sink { if $0.contains(nextButton) { visitedNext = true } }
+    defer { observation.cancel() }
+
     signals.subtitleTracks = [
       TrackInfo(id: 2, name: "简体中文", codec: "subrip", language: "zho", isDefault: true)
     ]
@@ -10647,12 +10715,64 @@ final class PlaybackCoordinatorTests: XCTestCase {
     try await waitUntil { screen.state == .playback && !screen.isWaitingForFirstFrame }
     XCTAssertEqual(screen.canSeek, canSeek)
 
-    try await waitUntil { viewState.isProgressBarFocused }
+    if scenario == .episodeWithLateSlider {
+      // 模拟控制层已出现、滑块还不能接收焦点。恢复可见后不发按键，也不替播放器请求焦点。
+      try await Task.sleep(for: .milliseconds(165))
+      XCTAssertFalse(slider.canBecomeFocused)
+      XCTAssertTrue(focus.isInitialFocusPending)
+      slider.isHidden = false
+      XCTAssertTrue(slider.canBecomeFocused)
+    }
+    func sliderHasFocus() -> Bool {
+      viewState.isProgressBarFocused && UIFocusSystem.focusSystem(for: window)?.focusedItem === slider
+    }
+
+    try await waitUntil { sliderHasFocus() }
+    XCTAssertFalse(visitedNext, "首焦点不应经过下一集")
+    XCTAssertFalse(focus.isInitialFocusPending, "滑块获焦即放开工具栏")
     XCTAssertTrue(viewState.isProgressBarFocused, "起播遮挡揭开后焦点应落在进度条，实际 \(focusDescription())")
     XCTAssertEqual(viewState.presentation, .controls)
     XCTAssertNil(viewState.selectedSupplementID, "起播时不得自己打开补充面板")
     XCTAssertTrue(container.view.isUserInteractionEnabled, "遮挡揭开后容器恢复交互")
     XCTAssertFalse(container.view.accessibilityElementsHidden)
+    if scenario == .episode || scenario == .repeatedSwitch {
+      focus.focus(nextButton)
+      try await waitUntil { focus.focusedIDs.contains(nextButton) }
+      XCTAssertFalse(sliderHasFocus())
+      if scenario == .repeatedSwitch {
+        let gate = DispatchSemaphore(value: 0)
+        let before = PlaybackURLProtocol.stub.requests().count
+        PlaybackURLProtocol.stub.configure { $0.playbackInfoGate = gate }
+        defer {
+          PlaybackURLProtocol.stub.configure { $0.playbackInfoGate = nil }
+          gate.signal()
+          gate.signal()
+        }
+        func requests() -> Int {
+          self.requestPaths(after: before).filter { $0.hasSuffix("/e-next/PlaybackInfo") }.count
+        }
+        viewState.playAdjacentItem(try XCTUnwrap(screen.queue?.nextItem))
+        let first = try XCTUnwrap(coordinator.switchTaskForTesting)
+        try await waitUntil { requests() == 1 && sliderHasFocus() }
+        focus.focus(nextButton)
+        try await waitUntil { focus.focusedIDs.contains(nextButton) && !sliderHasFocus() }
+        XCTAssertEqual(screen.state, .loadingItem)
+        viewState.playAdjacentItem(try XCTUnwrap(screen.queue?.nextItem))
+        try await waitUntil { requests() == 2 && sliderHasFocus() }
+        XCTAssertTrue(first.isCancelled)
+        XCTAssertEqual(screen.state, .loadingItem)
+      } else {
+        viewState.playAdjacentItem(try XCTUnwrap(screen.queue?.nextItem))
+      }
+      await coordinator.switchTaskForTesting?.value
+      try await signals.waitUntilEngineTakesOver(player)
+      signals.finishReading(chapters: [])
+      signals.hasFirstFrame = true
+      try await waitUntil { screen.item.id == "e-next" && screen.queue?.nextItem?.item.id == "e-s2e5" }
+      try await waitUntil { sliderHasFocus() }
+      XCTAssertFalse(focus.isInitialFocusPending)
+      XCTAssertEqual(viewState.presentation, .controls)
+    }
     await reporter.waitForQueued()
   }
 

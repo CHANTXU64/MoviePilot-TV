@@ -6,7 +6,11 @@ struct EpisodeGroupMenu {
 
   var groups: [EpisodeGroup] { catalog.groups }
   /// 有剧集组可选，或读取失败需要显示重试入口。
-  var isVisible: Bool { !groups.isEmpty || catalog.hasLoadFailed }
+  var isVisible: Bool { Self.isVisible(in: catalog) }
+
+  static func isVisible(in catalog: EpisodeGroupCatalog) -> Bool {
+    !catalog.groups.isEmpty || catalog.hasLoadFailed
+  }
 
   @ViewBuilder
   func control(defaultSeasons: [TmdbSeason]?) -> some View {

@@ -26,8 +26,8 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
 
     private struct _PlayPreviousItem: View {
 
-        @Environment(MediaSession.self)
-        private var mediaSession
+        @Environment(VideoPlayer.ViewState.self)
+        private var viewState
 
         let queue: any MediaPlayerQueue
 
@@ -38,7 +38,7 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
             ) {
                 guard let previousItem = queue.previousItem else { return }
 
-                mediaSession.playNewItem(intent: previousItem)
+                viewState.playAdjacentItem(previousItem)
             }
             .disabled(queue.previousItem == nil)
         }

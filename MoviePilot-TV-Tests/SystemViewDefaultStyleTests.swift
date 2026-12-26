@@ -215,9 +215,9 @@ final class SystemViewDefaultStyleTests: XCTestCase {
   func testSystemViewExitHandlersOnlyRunWhenSettingsTabIsActiveInSource() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/SystemView.swift")
 
-    XCTAssertTrue(
-      source.contains("isEnabled: !topShelfPresentation.blocksInteraction && isSelected && isActive && page == .root")
-    )
+    XCTAssertTrue(source.contains("!topShelfPresentation.blocksInteraction && isSelected"))
+    XCTAssertTrue(source.contains("isEnabled: settingsCanHandleExit && isActive && page == .root"))
+    XCTAssertTrue(source.contains("let handlesExit = settingsCanHandleExit && isActive && page != .root"))
     XCTAssertTrue(
       source.contains(
         "&& !showAppInfo && updateNotice == nil && selectedDetail == nil"

@@ -656,9 +656,12 @@ private struct MediaSectionView: View {
           }
           .padding(.top, 25)
           .padding(.bottom, 30)
+          .keepingFocusedCardVisible()
           .onChange(of: focusedItemId) { _, newId in
             // Push 或上下文菜单可能暂时清空焦点；保留当前图片窗口锚点。
             guard let newId else { return }
+            // 首次从下方进入时，下一次上移应能离开这一行。
+            if isFirstRow { hasRedirectedFocus = true }
             imageAnchorId = newId
           }
         }

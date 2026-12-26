@@ -67,6 +67,7 @@ extension VideoPlayer {
                 }
 
                 Toolbar()
+                    .coordinatedFocus(.secondary)
                     .isVisible(showsToolbar)
                     .enabled(showsToolbar)
                     .overlay(alignment: .bottomLeading) {
@@ -85,8 +86,19 @@ extension VideoPlayer {
             .defaultFocus(
                 $focusedProgress,
                 mediaSession.item.isLiveStream ? nil : ViewState.Focus.progress,
-                priority: .automatic
+                priority: focusCoordinator.isInitialFocusPending ? .userInitiated : .automatic
             )
+            .task(id: focusCoordinator.deferredFocusToken) {
+                // 滑块晚于控制层进入焦点树时，UIKit 不一定自己重新选焦点。获焦立即结束，最多等一秒。
+                guard let token = focusCoordinator.deferredFocusToken else { return }
+                for attempt in 1...10 {
+                    guard (try? await Task.sleep(for: .milliseconds(100))) != nil,
+                          focusCoordinator.deferredFocusToken == token
+                    else { return }
+                    if attempt < 10 { viewState.containerView?.retryProgressFocus() }
+                }
+                focusCoordinator.finishDeferredFocus()
+            }
             .focusSection()
             .coordinatedFocus(ViewState.Focus.controls)
             .animation(.easeInOut(duration: 0.25), value: viewState.isPresentingSupplement)

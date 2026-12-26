@@ -33,6 +33,18 @@ enum SeasonLayout {
   case grid(PageImageLifecycle)
 }
 
+extension SubscribeSeasonViewModel {
+  var seasonShelfHasHeaderControls: Bool {
+    EpisodeGroupMenu.isVisible(in: episodeGroupCatalog) || seasonInfos.count > 10
+  }
+
+  /// Hero 预览没有行头。进入内容页后，即使分季数据为空，剧集组菜单仍能接住焦点。
+  func seasonShelfHasFocusTarget(showsHeader: Bool) -> Bool {
+    if showsHeader && seasonShelfHasHeaderControls { return true }
+    return !showsLoadingState && (hasSeasonLoadError || !seasonInfos.isEmpty)
+  }
+}
+
 struct SubscribeSeasonContentView: View {
   private static let seasonPageSize = 100
 
@@ -299,14 +311,9 @@ struct SubscribeSeasonContentView: View {
       }
   }
 
-  /// 行头右边有没有控件：剧集组菜单（含读取失败的重试）或超过 10 季的「展开」。
-  private var shelfHeaderHasControls: Bool {
-    episodeGroupMenu.isVisible || viewModel.seasonInfos.count > 10
-  }
-
   /// 控件不上移，聚焦的海报长高后靠这段留白隔开；只有文字标题时标题自己上移，不用补。
   private var headerControlClearance: CGFloat {
-    guard shelfHeaderHasControls else { return 0 }
+    guard viewModel.seasonShelfHasHeaderControls else { return 0 }
     return PosterCardFocus.extraTopClearance(forImageSize: MediaCard.defaultPosterSize, existingInset: 25)
   }
 
@@ -332,7 +339,7 @@ struct SubscribeSeasonContentView: View {
       .padding(.horizontal, 89)
       .padding(.bottom, headerControlClearance)
 
-      if shelfHeaderHasControls {
+      if viewModel.seasonShelfHasHeaderControls {
         content.focusSection()
       } else {
         content
@@ -390,6 +397,7 @@ struct SubscribeSeasonContentView: View {
       .padding(.horizontal, 81)
       .padding(.top, 25)
       .padding(.bottom, 30)
+      .keepingFocusedCardVisible(inset: 81)
     }
     .scrollClipDisabled()
     .focusSection()

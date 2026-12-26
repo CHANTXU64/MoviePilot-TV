@@ -871,6 +871,7 @@ private struct ResultRow: View {
         }
         .padding(.top, 25)
         .padding(.bottom, 30)
+        .keepingFocusedCardVisible()
         .onChange(of: focusedItemId) { _, newId in
           // 预加载触发：聚焦后延迟 ~300ms，防止快速滚动时浪费请求
           preloadDebounceTask?.cancel()
@@ -984,6 +985,7 @@ private struct PersonResultRow: View {
         }
         .padding(.top, 25)
         .padding(.bottom, 30)
+        .keepingFocusedCardVisible()
         .onChange(of: focusedItemId) { _, newId in
           if let newId = newId {
             imageAnchorId = newId
@@ -1121,6 +1123,7 @@ private struct BestResultRow: View {
         }
         .padding(.top, 25)
         .padding(.bottom, 30)
+        .keepingFocusedCardVisible()
       }
       .scrollClipDisabled()
       .focusSection()

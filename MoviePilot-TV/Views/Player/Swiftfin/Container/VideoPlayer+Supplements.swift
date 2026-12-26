@@ -95,6 +95,7 @@ extension VideoPlayer.UIContainerViewController {
                 // Menu dismissal can restore a tab before the content finishes appearing.
                 // Keep tabs out of the focus engine until the requested control receives focus.
                 .disabled(viewState.isSupplementFocusPending)
+                .coordinatedFocus(.secondary)
                 .defaultFocus(
                     $focusedElement,
                     defaultTabFocus,

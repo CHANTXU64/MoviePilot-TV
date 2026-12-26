@@ -174,7 +174,9 @@ struct SubtitleResultsBody<Header: View>: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .focusSection()
-        TorrentResultsGrid(items: search.rows, alignment: .top) { row in
+        TorrentResultsGrid(
+          items: search.rows, alignment: .top, claimsFirstResult: !search.canRestart && search.canDownload
+        ) { row in
           SubtitleResultCard(
             subtitle: row.subtitle,
             downloaded: row.subtitle.enclosure.map {

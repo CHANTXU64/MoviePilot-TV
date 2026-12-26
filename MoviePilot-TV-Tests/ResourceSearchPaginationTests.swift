@@ -343,6 +343,36 @@ final class ResourceSearchPaginationTests: XCTestCase {
     XCTAssertTrue(requests.allSatisfy { $0.source == nil && $0.page == 0 })
   }
 
+  func testEmptyPageHasOneFocusTargetWhenMoreResultsCanBeRequested() async throws {
+    let api = try service()
+    PaginationURLProtocol.enqueue(source: nil, page: 0, body: frame("replace", items: [], sources: [fact("a", page: 0)]))
+    let session = ResourceSearchSession(query: .init(keyword: "test"), apiService: api)
+    session.start()
+    try await settled(session)
+    XCTAssertTrue(session.canContinue)
+    XCTAssertTrue(session.rows.isEmpty)
+
+    let claim = InitialFocusClaimState()
+    let host = UIHostingController(rootView: NavigationStack {
+      PagedResourceResultsView(search: session, onCancel: {}) { Text("资源搜索") }
+        .environment(\.initialFocusClaimState, claim)
+    }.environmentObject(api).environment(\.scenePhase, .active))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer { session.cancel(); window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+    try await until { claim.hasClaimed }
+    let button = try XCTUnwrap(UIFocusSystem(for: window)?.focusedItem)
+    XCTAssertTrue(resourceNavigationControllers(in: host).contains { $0.topViewController?.contains(button) == true })
+    func claimCount(in controller: UIViewController) -> Int {
+      if controller is PresentationReadyAction.Controller { return 1 }
+      return controller.children.reduce(0) { $0 + claimCount(in: $1) }
+    }
+    XCTAssertEqual(claimCount(in: host), 1, "继续搜索可用时空态不应另设一个焦点")
+  }
+
   func testLoadingButtonKeepsNativeFocusWhileSearchBecomesProcessing() async throws {
     let api = try service()
     PaginationURLProtocol.enqueue(source: nil, page: 0, body: stageFrame("searching"), finish: false)

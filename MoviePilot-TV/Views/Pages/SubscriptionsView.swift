@@ -361,7 +361,11 @@ struct SubscriptionsView: View {
       case .loaded(let schedule) where schedule.isEmpty:
         calendarMessage { Text("最近一个月和接下来三个月都没有更新") }
       case .loaded(let schedule):
-        SubscriptionCalendarView(schedule: schedule) { item, loadsImage, isSelectedDay in
+        SubscriptionCalendarView(
+          schedule: schedule,
+          isActive: isSelected && navigationCoordinator.path.isEmpty,
+          isCovered: statusCard != nil || selectedSubscribe != nil || afterStatusDismiss != nil
+        ) { item, loadsImage, isSelectedDay in
           card(item.card, airing: item, loadsImage: loadsImage, dimsPoster: !isSelectedDay)
         }
       }

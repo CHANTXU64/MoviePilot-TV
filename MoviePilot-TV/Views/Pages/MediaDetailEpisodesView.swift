@@ -671,6 +671,10 @@ private struct EpisodeBrowser: View {
     // 播放结束或取消后回到起播的那一集。
     .playbackFocusReturn(
       $focusRestore, focused: focus, focus: $focus, isEnabled: allowsRequests,
+      canRestore: { target in
+        guard case .episode(let id) = target, case .episodes(let episodes) = rowContent else { return false }
+        return visibleEpisodes(episodes).contains { $0.id == id }
+      },
       match: { target in
         guard case .episode(let owner, let series, let id) = target, owner == focusOwnerID, series == tmdbID
         else { return nil }
@@ -1410,6 +1414,7 @@ private struct EpisodeShelfRow<Card: View>: View {
       .padding(.horizontal, 81)
       .padding(.top, 25)
       .padding(.bottom, 30)
+      .keepingFocusedCardVisible(inset: 81)
     }
     .scrollClipDisabled()
     .focusSection()

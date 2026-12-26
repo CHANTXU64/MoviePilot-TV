@@ -14,8 +14,30 @@ extension View {
 
   /// 本页还没接管过焦点时，这个控件认领首个焦点（见 `providesInitialFocusClaim()`）。
   /// 不在提供方页面里（如搜索页内嵌的结果）时不做任何事。同一时刻一页只标一个显示中的控件。
-  func claimsInitialFocus() -> some View {
-    modifier(InitialFocusClaim())
+  func claimsInitialFocus(when enabled: Bool = true) -> some View {
+    modifier(InitialFocusClaim(enabled: enabled))
+  }
+}
+
+/// 只给首焦点设置上限。成功、离开页面或目标长期无法聚焦时停止逐帧检查。
+struct InitialFocusAction: View {
+  let isEnabled: Bool
+  var contentFocusMatches = true
+  let onContentFocus: () -> Void
+  let action: () -> Void
+  @State private var visible = false
+
+  var body: some View {
+    PresentationReadyAction(
+      isEnabled: isEnabled && visible,
+      requiresNavigationTop: true,
+      contentFocusMatches: contentFocusMatches,
+      onContentFocus: onContentFocus,
+      maximumAttempts: 90, // 正常 30 帧/秒下约 3 秒，转场和遮挡期间不占用次数。
+      action: action
+    )
+    .onAppear { visible = true }
+    .onDisappear { visible = false }
   }
 }
 
@@ -38,6 +60,7 @@ private struct InitialFocusClaimProvider: ViewModifier {
 }
 
 private struct InitialFocusClaim: ViewModifier {
+  let enabled: Bool
   @Environment(\.initialFocusClaimState) private var state
   @Environment(\.scenePhase) private var scenePhase
   @FocusState private var isFocused: Bool
@@ -46,10 +69,8 @@ private struct InitialFocusClaim: ViewModifier {
     if let state {
       content
         .focused($isFocused)
-        .background(PresentationReadyAction(
-          isEnabled: !state.hasClaimed && scenePhase == .active,
-          requiresNavigationTop: true,
-          contentFocusMatches: true,
+        .background(InitialFocusAction(
+          isEnabled: enabled && !state.hasClaimed && scenePhase == .active,
           onContentFocus: { state.hasClaimed = true },
           action: { isFocused = true }
         ))
