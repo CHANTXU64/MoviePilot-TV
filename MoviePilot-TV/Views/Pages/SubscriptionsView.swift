@@ -116,9 +116,12 @@ struct SubscriptionsView: View {
             viewModel: viewModel,
             history: history,
             card: card,
-            onDetail: { closeStatus { navigateToDetail(for: $0) } },
-            onEdit: { closeStatus { presentEditSheet(for: $0) } },
-            onDeleteRecord: { closeStatus { _ in deleteRecord(card) } }
+            onDetail: { subscribe in closeStatus { navigateToDetail(for: subscribe) } },
+            onEdit: { subscribe in
+              let request = editorRequest(for: subscribe)
+              closeStatus { selectedSubscribe = request }
+            },
+            onDeleteRecord: { closeStatus { deleteRecord(card) } }
           )
         }
         // 编辑订阅 Sheet
@@ -390,14 +393,19 @@ struct SubscriptionsView: View {
 
   // MARK: - 动作
 
-  private func presentEditSheet(for subscribe: Subscribe) {
-    selectedSubscribe = SubscriptionEditorRequest(subscribe: subscribe, origin: viewModel.subscriptionOrigin)
+  /// 订阅和读到它时的凭据要一起取，不能隔着面板收起的动画。
+  private func editorRequest(for subscribe: Subscribe) -> SubscriptionEditorRequest {
+    SubscriptionEditorRequest(subscribe: subscribe, origin: viewModel.subscriptionOrigin)
   }
 
-  /// 先关状态面板，收完再用最新的订阅记录执行。
-  private func closeStatus(then action: @escaping (Subscribe) -> Void) {
-    guard let card = statusCard else { return }
-    afterStatusDismiss = { action((viewModel.card(id: card.id) ?? card).subscribe) }
+  private func presentEditSheet(for subscribe: Subscribe) {
+    selectedSubscribe = editorRequest(for: subscribe)
+  }
+
+  /// 先关状态面板，收完再执行。对哪条订阅执行，按下时就定好。
+  private func closeStatus(then action: @escaping () -> Void) {
+    guard statusCard != nil else { return }
+    afterStatusDismiss = action
     statusCard = nil
   }
 

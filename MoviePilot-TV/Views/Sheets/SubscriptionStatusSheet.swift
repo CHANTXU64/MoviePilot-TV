@@ -11,8 +11,9 @@ struct SubscriptionStatusSheet: View {
   @ObservedObject var history: SubscriptionHistoryViewModel
   /// 打开时的卡片；之后以列表里最新的为准。
   let card: SubscriptionCardItem
-  let onDetail: () -> Void
-  let onEdit: () -> Void
+  /// 带上按下时面板显示的订阅。
+  let onDetail: (Subscribe) -> Void
+  let onEdit: (Subscribe) -> Void
   let onDeleteRecord: () -> Void
 
   @Environment(\.dismiss) private var dismiss
@@ -36,7 +37,8 @@ struct SubscriptionStatusSheet: View {
   init(
     apiService: APIService, viewModel: SubscriptionsViewModel, history: SubscriptionHistoryViewModel,
     card: SubscriptionCardItem,
-    onDetail: @escaping () -> Void, onEdit: @escaping () -> Void, onDeleteRecord: @escaping () -> Void
+    onDetail: @escaping (Subscribe) -> Void, onEdit: @escaping (Subscribe) -> Void,
+    onDeleteRecord: @escaping () -> Void
   ) {
     self.viewModel = viewModel
     self.history = history
@@ -216,8 +218,8 @@ struct SubscriptionStatusSheet: View {
 
   private func perform(_ action: Action) {
     switch action {
-    case .detail: onDetail()
-    case .edit: onEdit()
+    case .detail: onDetail(subscribe)
+    case .edit: onEdit(subscribe)
     case .search:
       submit(action, failureText: "搜索订阅失败，请稍后重试。") { subscribe in
         (try await viewModel.searchSubscribe(subscribe: subscribe), nil)
