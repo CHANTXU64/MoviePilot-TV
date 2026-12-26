@@ -164,6 +164,31 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(service.settings?.BACKEND_VERSION, "v9.9.9")
   }
 
+  func testTrackSettingsBecomeEditableWhenAccountIsRestored() throws {
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SystemSessionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "https://\(UUID().uuidString).local"
+    service.tokenForTesting = "restoring"
+    service.currentUserForTesting = nil
+    let viewModel = SystemViewModel(apiService: service)
+    XCTAssertEqual(viewModel.trackSettingUnavailableHint, "账号信息恢复后才能修改")
+    viewModel.setTrackSetting(\.mode, to: .off)
+    XCTAssertEqual(viewModel.trackSettings.mode, .on)
+
+    service.currentUserForTesting = Token(
+      access_token: "restoring", token_type: "bearer", super_user: FlexibleBool(true), permissions: nil,
+      user_id: 1, user_name: "test", avatar: nil)
+    let profile = try XCTUnwrap(service.profileKey)
+    defer { UserDefaults.standard.removeObject(forKey: "playback.trackSettings.\(profile)") }
+    XCTAssertNil(viewModel.trackSettingUnavailableHint)
+    viewModel.setTrackSetting(\.audio, to: .japanese)
+    viewModel.setTrackSetting(\.subtitle, to: .traditional)
+    viewModel.setTrackSetting(\.mode, to: .forcedOnly)
+    XCTAssertEqual(TrackMemoryStore(profile: profile).settings,
+      TrackSettings(audio: .japanese, subtitle: .traditional, mode: .forcedOnly))
+  }
+
   func testTrackSettingsAndClearRemainBoundToTheActiveProfile() throws {
     let service = APIService.isolatedTestingInstance()
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)

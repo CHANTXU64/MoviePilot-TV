@@ -299,11 +299,10 @@ final class InAppPlaybackModelTests: XCTestCase {
     let secondarySubtitle = PlaybackAdjustmentSupplement.secondarySubtitleOffset
     let audio = PlaybackAdjustmentSupplement.audioOffset
 
-    XCTAssertGreaterThan(PlayerPanelLayout.subtitleOffsetExtraHeight, 0)
     XCTAssertTrue(subtitle.avoidsBottomSubtitles)
     // 第二字幕面板不可达（`supportsSecondarySubtitles` 恒 false），保持默认不避让。
     XCTAssertFalse(secondarySubtitle.avoidsBottomSubtitles)
-    XCTAssertFalse(audio.avoidsBottomSubtitles)
+    XCTAssertTrue(audio.avoidsBottomSubtitles)
 
     XCTAssertEqual(subtitle.displayTitle, L10n.subtitleDelay)
     XCTAssertEqual(secondarySubtitle.displayTitle, L10n.secondarySubtitleDelay)
@@ -312,22 +311,21 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(VideoPlayerActionButton.audioOffset.displayTitle, L10n.audioDelay)
 
     let viewport = CGSize(width: 1920, height: 1080)
-    let base = PlayerPanelLayout.subtitleOffsetExtraHeight
 
     XCTAssertEqual(
       PlayerPanelLayout.subtitleAvoidanceExtraHeight(in: viewport, videoSize: CGSize(width: 1920, height: 1080)),
-      base, accuracy: 0.01, "16:9 全幅沿用基准额外高度")
+      0, accuracy: 0.01, "16:9 全幅不额外抬高")
     XCTAssertEqual(
       PlayerPanelLayout.subtitleAvoidanceExtraHeight(in: viewport, videoSize: CGSize(width: 1440, height: 1080)),
-      base, accuracy: 0.01, "4:3 画面底边与屏幕齐平，不额外多抬")
+      0, accuracy: 0.01, "4:3 画面底边与屏幕齐平，不额外多抬")
     XCTAssertEqual(
       PlayerPanelLayout.subtitleAvoidanceExtraHeight(in: viewport, videoSize: .zero),
-      base, accuracy: 0.01, "还没读到视频尺寸时回退基准值")
+      0, accuracy: 0.01, "还没读到视频尺寸时按全幅显示")
 
     // 2.39:1（1920×803）在适应画面下有效画面落在 y=138.5..941.5，字幕底边上移 124.65pt。
     let scopeExtra = PlayerPanelLayout.subtitleAvoidanceExtraHeight(
       in: viewport, videoSize: CGSize(width: 1920, height: 803))
-    XCTAssertEqual(scopeExtra, base + 124.65, accuracy: 0.2, "2.39:1 宽银幕叠加字幕底边相对全屏的上移量")
+    XCTAssertEqual(scopeExtra, 124.65, accuracy: 0.2, "2.39:1 宽银幕只跟随字幕底边上移")
     XCTAssertLessThan(
       PlayerPanelLayout.expandedHeight(bottomInset: ViewLayout.platformDefault.edgePadding) + scopeExtra,
       viewport.height - ViewLayout.platformDefault.edgePadding,
@@ -336,7 +334,7 @@ final class InAppPlaybackModelTests: XCTestCase {
     // 1.85:1（1920×1038）只按实际黑边略微抬高。
     let flatExtra = PlayerPanelLayout.subtitleAvoidanceExtraHeight(
       in: viewport, videoSize: CGSize(width: 1920, height: 1038))
-    XCTAssertEqual(flatExtra, base + 18.9, accuracy: 0.2)
+    XCTAssertEqual(flatExtra, 18.9, accuracy: 0.2)
 
   }
 
@@ -4102,7 +4100,11 @@ final class PlaybackCoordinatorTests: XCTestCase {
       let query = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
       XCTAssertTrue(query.contains(.init(name: "Static", value: "true")))
       XCTAssertTrue(query.contains(.init(name: "MediaSourceId", value: "source")))
-      XCTAssertTrue(session.playback.stream.primary.payload.headers.isEmpty)
+      let payload = session.playback.stream.primary.payload
+      XCTAssertTrue(payload.headers.isEmpty)
+      let options = AetherPlayer.makeLoadOptions(payload: payload, preferences: .init(), matchContentEnabled: false)
+      XCTAssertEqual(options.sourceOpenPolicy.firstByteTimeout, proto == "Http" ? 10 : 15, path)
+      XCTAssertEqual(options.sourceOpenPolicy.sizeProbeTimeout, 25, path)
       session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "private")))
       XCTAssertEqual(coordinator.failure?.message, expected)
       XCTAssertNil(coordinator.session)
@@ -9672,7 +9674,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     try await signals.waitUntilEngineTakesOver(player)
     signals.finishReading(chapters: [])
     try await waitUntil { screen.state == .playback && screen.activity == nil }
-    viewState.hideControls()
+    viewState.hideControls(autoHideAt: nil)
     XCTAssertEqual(viewState.presentation, .hidden)
 
     // 短暂缓冲抖动（小于延迟阈值）：不闪烁露出进度条。
@@ -9691,7 +9693,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     try await waitUntil { viewState.presentation == .progress }
 
     // 同一轮缓冲中用户按返回键收起进度条：不再反复弹出对抗用户。
-    viewState.hideControls()
+    viewState.hideControls(autoHideAt: nil)
     XCTAssertEqual(viewState.presentation, .hidden)
     try await Task.sleep(for: .milliseconds(90))
     XCTAssertEqual(viewState.presentation, .hidden)
@@ -9771,11 +9773,173 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(viewState.focusCoordinator.requestedFocusID, VideoPlayer.ViewState.Focus.progress)
 
     // 首次展示只生效一次：用户收起后再次调用不再自动弹回控制条。
-    viewState.hideControls()
+    viewState.hideControls(autoHideAt: nil)
     XCTAssertEqual(viewState.presentation, .hidden)
     viewState.revealInitialControlsIfNeeded()
     XCTAssertEqual(viewState.presentation, .hidden)
     await reporter.waitForQueued()
+  }
+
+  private final class MenuPress: UIPress {
+    override var type: UIPress.PressType { .menu }
+  }
+
+  private func makeMenuPlayer() async throws -> (VideoPlayer.UIContainerViewController, MediaSession) {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator)
+    let (screen, signals) = try await startScreenWithEngineStandIn(session)
+    let container = VideoPlayer.UIContainerViewController(
+      apiService: try XCTUnwrap(session.scope.apiService), viewState: .init(), mediaSession: screen,
+      videoSize: { .zero }, player: { _ in Color.black.eraseToAnyView() },
+      playbackControls: Color.clear.eraseToAnyView())
+    addTeardownBlock { @MainActor in
+      container.detachSurface()
+      screen.stop()
+      coordinator.endCurrentSession()
+      await coordinator.reporterForTesting.waitForQueued()
+    }
+    signals.finishReading(chapters: [])
+    signals.hasFirstFrame = true
+    try await waitUntil { screen.state == .playback && !screen.isPlayerCovered }
+    container.loadViewIfNeeded()
+    return (container, screen)
+  }
+
+  private func menuGesture(in container: VideoPlayer.UIContainerViewController) throws -> UIGestureRecognizer {
+    try XCTUnwrap(container.view.gestureRecognizers?.first {
+      $0.delegate === container && $0.allowedPressTypes == [NSNumber(value: UIPress.PressType.menu.rawValue)]
+    })
+  }
+
+  func testMenuPressInsideAutoHideGuardCanEndAfterDeadline() async throws {
+    let (container, screen) = try await makeMenuPlayer()
+    let state = container.viewState
+    let firstHide = ContinuousClock.now
+    let sources: [VideoPlayer.UIContainerViewController.MenuSource] = [.gesture, .responder]
+    for (index, source) in sources.enumerated() {
+      let hiddenAt = firstHide + .seconds(index * 2)
+      state.showProgress(keepingControls: false)
+      state.hideControls(autoHideAt: hiddenAt)
+      container.handleMenuBegan(from: source, at: hiddenAt + .milliseconds(1_200))
+      container.handleMenuEnded(from: source, at: hiddenAt + .milliseconds(1_300))
+      XCTAssertFalse(screen.isStopped, "\(source) 在保护期内按下，松开时已过期也不能退出")
+      XCTAssertFalse(
+        state.shouldConsumeMenuAfterAutoHide(pressedAt: hiddenAt + .milliseconds(1_200)),
+        "松开时应消耗本次保护，不能只是忽略返回")
+    }
+
+    // 在保护期结束时才按下的下一次返回应正常退出。
+    let lastHide = firstHide + .seconds(4)
+    state.showControls()
+    state.hideControls(autoHideAt: lastHide)
+    container.handleMenuBegan(from: .responder, at: lastHide + .milliseconds(1_250))
+    container.handleMenuEnded(from: .responder, at: lastHide + .milliseconds(1_350))
+    XCTAssertTrue(screen.isStopped)
+  }
+
+  func testMenuGestureRetainsPressTimeWhenResponderIsCancelled() async throws {
+    let (container, screen) = try await makeMenuPlayer()
+    let gesture = try menuGesture(in: container)
+    let press = MenuPress()
+    let state = container.viewState
+    state.showProgress()
+    let hiddenAt = ContinuousClock.now
+    state.hideControls(autoHideAt: hiddenAt)
+
+    XCTAssertTrue(container.gestureRecognizer(gesture, shouldReceive: press))
+    container.pressesBegan([press], with: nil)
+    container.pressesCancelled([press], with: nil)
+    container.handleMenuEnded(from: .gesture, at: hiddenAt + .milliseconds(1_300))
+    XCTAssertFalse(screen.isStopped)
+    XCTAssertFalse(state.shouldConsumeMenuAfterAutoHide(pressedAt: hiddenAt), "响应链取消不能丢掉手势的按下时刻")
+  }
+
+  func testDuplicateMenuCallbacksHideOrConsumeOnceThenNextPressStops() async throws {
+    let (container, screen) = try await makeMenuPlayer()
+    let state = container.viewState
+    let start = ContinuousClock.now
+    state.showControls()
+    container.handleMenuBegan(from: .responder, at: start)
+    container.handleMenuBegan(from: .gesture, at: start)
+    container.handleMenuEnded(from: .responder, at: start + .milliseconds(50))
+    // 另一路的松开即使晚于 80ms 回调去重窗口，也已经没有对应的按下。
+    container.handleMenuEnded(from: .gesture, at: start + .milliseconds(160))
+    XCTAssertEqual(state.presentation, .hidden)
+    XCTAssertFalse(screen.isStopped, "同一次返回只收起控制条")
+
+    let hiddenAt = start + .seconds(3)
+    state.showProgress()
+    state.hideControls(autoHideAt: hiddenAt)
+    container.handleMenuBegan(from: .gesture, at: hiddenAt)
+    container.handleMenuBegan(from: .responder, at: hiddenAt)
+    container.handleMenuEnded(from: .gesture, at: hiddenAt + .milliseconds(50))
+    container.handleMenuEnded(from: .responder, at: hiddenAt + .milliseconds(90))
+    // 即使另一路连按下和松开都是单独送达，同一窗口仍只处理一次。
+    container.handleMenuBegan(from: .responder, at: hiddenAt + .milliseconds(95))
+    container.handleMenuEnded(from: .responder, at: hiddenAt + .milliseconds(110))
+    XCTAssertFalse(state.shouldConsumeMenuAfterAutoHide(pressedAt: hiddenAt))
+    XCTAssertFalse(screen.isStopped, "重复回调不能将消费保护变成退出")
+
+    container.handleMenuBegan(from: .responder, at: hiddenAt + .milliseconds(150))
+    container.handleMenuEnded(from: .responder, at: hiddenAt + .milliseconds(200))
+    XCTAssertTrue(screen.isStopped, "保护期内第二次独立按键应立即退出")
+  }
+
+  func testInterruptionWhileHiddenClearsMenuProtection() async throws {
+    let (container, screen) = try await makeMenuPlayer()
+    let state = container.viewState
+    let hiddenAt = ContinuousClock.now
+    state.showControls()
+    state.hideControls(autoHideAt: hiddenAt)
+    XCTAssertTrue(state.shouldConsumeMenuAfterAutoHide(pressedAt: hiddenAt))
+    screen.session.onInterruption?(.interrupted("模拟中断"))
+    XCTAssertTrue(screen.isPlayerCovered)
+    container.syncCoveredState()
+    try await waitUntil { !state.shouldConsumeMenuAfterAutoHide(pressedAt: hiddenAt) }
+    XCTAssertEqual(state.presentation, .hidden)
+    XCTAssertFalse(container.gestureRecognizer(try menuGesture(in: container), shouldReceive: MenuPress()))
+  }
+
+  func testMenuDoesNotPassThroughPresentedController() async throws {
+    let (container, screen) = try await makeMenuPlayer()
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first { $0.isKeyWindow }
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = container
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    // 等 viewDidAppear 完成首次展示，再从「返回会直接退出」的隐藏态验证弹窗。
+    try await waitUntil { container.viewState.presentation == .controls }
+    let gesture = try menuGesture(in: container)
+    let press = MenuPress()
+    container.viewState.hideControls(autoHideAt: nil)
+    XCTAssertEqual(container.viewState.presentation, .hidden)
+    container.pressesBegan([press], with: nil)
+    let alert = UIAlertController(title: "播放提示", message: nil, preferredStyle: .alert)
+    alert.addAction(UIAlertAction(title: "关闭", style: .cancel))
+    container.present(alert, animated: false)
+    XCTAssertTrue(container.presentedViewController === alert)
+    XCTAssertFalse(screen.isPlayerCovered, "单独验证 UIKit 呈现，不能靠起播或中断标记拦截")
+    container.pressesEnded([press], with: nil)
+    XCTAssertFalse(screen.isStopped, "按下后才出现的弹窗也能阻止退出")
+
+    let second = MenuPress()
+    XCTAssertFalse(container.gestureRecognizer(gesture, shouldReceive: second))
+    container.pressesBegan([second], with: nil)
+    container.dismiss(animated: false)
+    try await waitUntil { container.presentedViewController == nil }
+    container.pressesEnded([second], with: nil)
+    XCTAssertFalse(screen.isStopped, "弹窗期间的按下不能在关闭后触发退出")
+    XCTAssertFalse(container.viewState.isPresentingModal)
+    XCTAssertEqual(container.viewState.presentation, .hidden)
+    let next = MenuPress()
+    container.pressesBegan([next], with: nil)
+    container.pressesEnded([next], with: nil)
+    XCTAssertTrue(screen.isStopped, "弹窗消失后新按键可以正常退出")
   }
 
   /// 起播遮挡超时（仍在加载）或起播期被中断时，首次展示逻辑不得把 `.progress` 或 `.hidden` 改写成完整控制条。
@@ -18741,7 +18905,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(observed, true)
   }
 
-  /// 字幕延迟面板打开时按实际视频尺寸抬高；起播后刚读出宽银幕尺寸时容器自动跟着更新，切回其他面板时回落。
+  /// 两个延迟面板都随有效画面底边移动，宽银幕切回全幅后恢复常规高度。
   func testSubtitleDelayContainerUpdatesHeightWithVideoSize() async throws {
     PlaybackURLProtocol.stub.configure {
       $0.mediaServers = "[\(Self.embyServer(name: "emby", host: "lan.playback-tests.local"))]"
@@ -18785,7 +18949,6 @@ extension PlaybackCoordinatorTests {
     try await Task.sleep(for: .milliseconds(50))
 
     let baseExpanded = PlayerPanelLayout.expandedHeight(bottomInset: ViewLayout.platformDefault.edgePadding)
-    let baseSubtitleHeight = baseExpanded + PlayerPanelLayout.subtitleOffsetExtraHeight
     let scopeSubtitleHeight =
       baseExpanded
       + PlayerPanelLayout.subtitleAvoidanceExtraHeight(
@@ -18793,9 +18956,9 @@ extension PlaybackCoordinatorTests {
         videoSize: CGSize(width: 1920, height: 803))
 
     viewState.presentGuestSupplement(PlaybackAdjustmentSupplement.subtitleOffset)
-    XCTAssertEqual(container.supplementHeightForTesting, baseSubtitleHeight, accuracy: 0.5, "尺寸未就绪先按 16:9 基准抬高")
+    XCTAssertEqual(container.supplementHeightForTesting, baseExpanded, accuracy: 0.5, "尺寸未就绪先用常规高度")
 
-    XCTAssertEqual(scopeSubtitleHeight - baseExpanded, 239.15, accuracy: 0.2, "2.39:1 额外高度 = 基准 114.5 + 黑边上移 124.65")
+    XCTAssertEqual(scopeSubtitleHeight - baseExpanded, 124.65, accuracy: 0.2, "2.39:1 只补偿黑边")
 
     // ObservationToken 在下一轮主线程才送达变化，轮询到目标高度或超时。
     func waitForHeight(_ target: CGFloat) async throws {
@@ -18809,7 +18972,10 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(container.supplementHeightForTesting, scopeSubtitleHeight, accuracy: 0.5, "读出 2.39:1 宽银幕尺寸后自动抬高")
 
     viewState.presentGuestSupplement(PlaybackAdjustmentSupplement.audioOffset)
-    XCTAssertEqual(container.supplementHeightForTesting, baseExpanded, accuracy: 0.5, "切到音频延迟后回落到常规面板高度")
+    XCTAssertEqual(container.supplementHeightForTesting, scopeSubtitleHeight, accuracy: 0.5, "音频延迟也避开双行字幕")
+    box.size = CGSize(width: 1920, height: 1080)
+    try await waitForHeight(baseExpanded)
+    XCTAssertEqual(container.supplementHeightForTesting, baseExpanded, accuracy: 0.5, "全幅视频恢复常规高度")
   }
 
   /// 播放界面上的「标题」页签；不显示时为 nil。
@@ -26135,6 +26301,10 @@ extension PlaybackCoordinatorTests {
       stream.allRoutes.map(\.sourceDescription), ["STRM 直链", "直连 Jellyfin", "经 MoviePilot 中转"],
       "媒体信息按实际取流的路由写来源")
     XCTAssertEqual(stream.primary.payload.url?.absoluteString, "https://files/film?sig=one%2Btwo")
+    for route in stream.allRoutes {
+      let options = AetherPlayer.makeLoadOptions(payload: route.payload, preferences: .init(), matchContentEnabled: false)
+      XCTAssertEqual(options.sourceOpenPolicy, .init(), "MP 的 STRM 直链、服务器直连和中转沿用引擎默认值")
+    }
     XCTAssertEqual(stream.primary.payload.headers, [:])
     XCTAssertEqual(stream.fallbacks.first?.payload.headers, ["X-Emby-Token": "local"])
     let proxy = try XCTUnwrap(stream.fallbacks.last?.payload.url)

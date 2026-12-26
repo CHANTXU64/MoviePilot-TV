@@ -141,7 +141,7 @@ extension VideoPlayer.UIContainerViewController {
                 .isVisible(viewState.visibleElements.contains(.supplements))
                 .enabled(viewState.visibleElements.contains(.supplements))
                 .padding(.top, viewLayout.isLarge ? PlayerPanelLayout.tabTopInset : viewLayout.edgePadding)
-                .animation(.linear(duration: 0.25), value: viewState.presentation)
+                .animation(.linear(duration: VideoPlayerDefaults.controlsFadeDuration), value: viewState.presentation)
                 .animation(.linear(duration: 0.1), value: viewState.isScrubbing)
                 .animation(.bouncy(duration: 0.25, extraBounce: 0.1), value: viewState.supplements.map(\.id))
             }

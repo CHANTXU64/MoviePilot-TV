@@ -33,11 +33,6 @@ nonisolated func copy<P, Value>(_ p: P, modifying keyPath: WritableKeyPath<P, Va
 }
 
 @inlinable
-nonisolated func round<T: BinaryFloatingPoint>(_ value: T, toNearest: T) -> T {
-    round(value / toNearest) * toNearest
-}
-
-@inlinable
 nonisolated func with<V>(_ value: V, modify: @escaping (inout V) throws -> Void) rethrows -> V {
     var value = value
     try modify(&value)

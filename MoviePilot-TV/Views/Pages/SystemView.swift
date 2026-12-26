@@ -1604,13 +1604,14 @@ struct SystemView: View {
     #endif
   }
 
+  @ViewBuilder
   private func trackMenu<Value: Hashable & RawRepresentable>(
     _ title: String, _ path: WritableKeyPath<TrackSettings, Value>, values: [Value], focus: SystemSettingsFocus
   ) -> some View where Value.RawValue == String {
-    Menu {
-      if !apiService.accountData.hasPreferenceAccount {
-        Text("账号信息恢复后才能修改")
-      } else {
+    if let hint = viewModel.trackSettingUnavailableHint {
+      readOnlySettingRow(title, value: "暂不可用", focus: focus, accessibilityHint: hint)
+    } else {
+      Menu {
         Picker(title, selection: Binding(
           get: { viewModel.trackSettings[keyPath: path] },
           set: { viewModel.setTrackSetting(path, to: $0) }
@@ -1620,12 +1621,12 @@ struct SystemView: View {
           }
         }
         .pickerStyle(.inline)
+      } label: {
+        row(title, value: viewModel.trackSettings[keyPath: path].rawValue)
       }
-    } label: {
-      row(title, value: viewModel.trackSettings[keyPath: path].rawValue)
+      .menuOrder(.fixed)
+      .focused($focusedItem, equals: focus)
     }
-    .menuOrder(.fixed)
-    .focused($focusedItem, equals: focus)
   }
 
   private func unavailableUpscaleRow(_ title: String, focus: SystemSettingsFocus) -> some View {
@@ -2210,6 +2211,10 @@ struct SystemView: View {
       return filterRulePreviewDescription(for: ruleId)
     case (.licenses, .license(let id)):
       return ThirdPartyNotices.all.first { $0.id == id }?.details.first
+    case (.playback, let row) where
+      (row == .audioLanguage || row == .subtitleLanguage || row == .subtitleMode)
+        && viewModel.trackSettingUnavailableHint != nil:
+      return viewModel.trackSettingUnavailableHint
     case (.playback, .inAppPlayback):
       guard viewModel.backendSupportsInAppPlayback else {
         return playbackVersionRequirement.detail + "按一下重新检查。"
