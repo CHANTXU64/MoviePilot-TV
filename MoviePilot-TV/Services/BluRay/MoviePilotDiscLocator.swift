@@ -87,18 +87,18 @@ final class VerifiedPlaybackTarget {
   let item: ServerMediaItem
   let ids: [String: String]
   let explicit: Bool
-  let duringPlayback: Bool
+  let pickerHost: DiscPicker.Host
   let memoryKey: DiscMemory.Key?
 
   private init(scope: PlaybackScope, connection: any MediaServerConnection, version: PlaybackVersion,
-    item: ServerMediaItem, ids: [String: String], explicit: Bool, duringPlayback: Bool, memoryKey: DiscMemory.Key?) {
+    item: ServerMediaItem, ids: [String: String], explicit: Bool, pickerHost: DiscPicker.Host, memoryKey: DiscMemory.Key?) {
     self.scope = scope
     self.connection = connection
     self.version = version
     self.item = item
     self.ids = ids
     self.explicit = explicit
-    self.duringPlayback = duringPlayback
+    self.pickerHost = pickerHost
     self.memoryKey = memoryKey
   }
 
@@ -152,7 +152,7 @@ final class VerifiedPlaybackTarget {
   }
 
   static func resolve(_ version: PlaybackVersion, connection: any MediaServerConnection,
-    scope: PlaybackScope, explicit: Bool, duringPlayback: Bool) async throws -> BluRayDisc? {
+    scope: PlaybackScope, explicit: Bool, pickerHost: DiscPicker.Host) async throws -> BluRayDisc? {
     guard version.item.kind == .movie, !version.isExtra, let owner = scope.apiService else { return nil }
     if !explicit && !version.source.isBluRayFolder {
       guard let id = version.uniqueSourceID,
@@ -170,7 +170,7 @@ final class VerifiedPlaybackTarget {
     try scope.check()
     guard let ids = item.discMetadata.identities(item.externalIDs) else { throw DiscError.scope }
     let target = Self(scope: scope, connection: connection, version: version, item: item,
-      ids: ids, explicit: explicit, duringPlayback: duringPlayback, memoryKey: key)
+      ids: ids, explicit: explicit, pickerHost: pickerHost, memoryKey: key)
     do {
       if owner.canOfferDiscSearch, !version.sources.isEmpty {
         try await target.verifySelection(on: item)
@@ -501,7 +501,7 @@ struct MoviePilotDiscLocator {
         return DiscPicker.Option(id: entry.id, label: label,
           canRemember: target.memoryKey != nil && bookmarkScope != nil && !target.ids.isEmpty)
       }
-      let decision = try await target.scope.discPicker.choose(options, partial: incomplete, duringPlayback: target.duringPlayback,
+      let decision = try await target.scope.discPicker.choose(options, partial: incomplete, host: target.pickerHost,
         canSearchMore: canSearchMore, searchedMore: emptySearch)
       if let chosen = available.first(where: { $0.id == decision.id }) { return (chosen, decision.remember) }
       guard decision.id == nil, canSearchMore else { throw CancellationError() }

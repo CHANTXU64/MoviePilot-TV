@@ -72,12 +72,14 @@ extension PlaybackPlan {
       try await disc.recheck()
       return try await open(disc, read: read, transition: transition, forceIndependent: previous.discAttempt?.independent == true)
     }
-    let switching: Bool
-    if case .item = transition.operation { switching = false } else { switching = true }
+    let host: DiscPicker.Host = switch transition.operation {
+    case .restart: .interruption
+    default: .player
+    }
     let disc: BluRayDisc
     do {
       guard let found = try await VerifiedPlaybackTarget.resolve(
-        version, connection: connection, scope: read.scope, explicit: findDisc, duringPlayback: switching)
+        version, connection: connection, scope: read.scope, explicit: findDisc, pickerHost: host)
       else {
         if findDisc { throw DiscError.unavailable }
         return nil

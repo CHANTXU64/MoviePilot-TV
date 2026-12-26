@@ -167,6 +167,24 @@ extension BluRayPlaybackTests {
     XCTAssertFalse(stillMatches)
   }
 
+  func testDiscChooserReusesInterruptionSheetAndKeepsDecisionsSeparate() async throws {
+    let picker = DiscPicker()
+    let option = DiscPicker.Option(id: UUID(), label: "DISC 1", canRemember: false)
+    let lookup = Task { try await picker.choose([option], partial: false, host: .interruption) }
+    defer { lookup.cancel() }
+    for _ in 0..<100 where picker.request == nil { await Task.yield() }
+    let pending = try XCTUnwrap(picker.request)
+    XCTAssertEqual(pending.host, .interruption)
+    picker.finish(UUID(), cancelled: true)
+    XCTAssertEqual(picker.request?.id, pending.id)
+    picker.pick(option, remember: true, for: pending.id)
+    picker.finish(pending.id)
+    let decision = try await lookup.value
+    XCTAssertEqual(decision.id, option.id)
+    XCTAssertFalse(decision.remember)
+    XCTAssertNil(picker.request)
+  }
+
   func testMovieHistoryDoesNotAuthorizeRemoteOrWrongIdentity() throws {
     func record(_ fields: String) throws -> DiscHistory {
       let bytes = Data((#"{"status":true,"type":"电影","media_source":"themoviedb","media_id":42,"title":"Movie","year":2021,"# + fields + "}").utf8)
@@ -323,11 +341,13 @@ extension BluRayPlaybackTests {
       XCTFail("另一段不能继续取流")
     }
     let preview = try XCTUnwrap(other.makeIndependentReader())
+    let (release, gate) = AsyncStream<Void>.makeStream()
+    defer { gate.finish() }
     let reader = MPStorageRangeReader(size: 32, revision: DiscRevision(), lifetime: lifetime, failure: failure) { video in
       let task = URLSession.shared.dataTask(with: URL(string: "https://mp.invalid")!)
       defer { task.cancel() }
       XCTAssertTrue(video.receive(Data([1, 2]), task))
-      try await Task.sleep(for: .milliseconds(50))
+      for await _ in release { break }
       throw DiscError.http(403)
     }
     let result = await Task.detached {
@@ -335,6 +355,7 @@ extension BluRayPlaybackTests {
       return reader.read(&byte, size: 1)
     }.value
     XCTAssertEqual(result, 1)
+    gate.yield()
     for _ in 0..<100 where failure.error == nil { try await Task.sleep(for: .milliseconds(10)) }
     XCTAssertEqual(failure.error, .http(403))
     XCTAssertEqual(reader.seek(offset: 1, whence: SEEK_SET), -1)

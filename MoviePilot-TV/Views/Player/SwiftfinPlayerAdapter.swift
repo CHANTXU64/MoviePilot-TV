@@ -78,6 +78,7 @@ struct InAppPlaybackScreen: View {
     )) {
       if let mediaSession {
         PlaybackInterruptionView(mediaSession: mediaSession)
+          .modifier(DiscPickerHost(picker: coordinator.discPicker, host: .interruption))
       }
     }
     // 试看到一半连按两下播放键打开。面板开着时暂停，关掉后接着播。

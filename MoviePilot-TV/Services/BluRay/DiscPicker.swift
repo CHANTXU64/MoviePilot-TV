@@ -5,6 +5,8 @@ import SwiftUI
 final class DiscPicker: ObservableObject {
   nonisolated deinit {}
 
+  enum Host { case player, interruption }
+
   struct Option: Identifiable {
     let id: UUID
     let label: String
@@ -14,7 +16,7 @@ final class DiscPicker: ObservableObject {
     let id: UUID
     let options: [Option]
     let partial: Bool
-    let duringPlayback: Bool
+    let host: DiscPicker.Host
     let canSearchMore: Bool
     let searchedMore: Bool
   }
@@ -26,7 +28,7 @@ final class DiscPicker: ObservableObject {
   private var reply: CheckedContinuation<Decision, Error>?
   private var decision: Decision?
 
-  func choose(_ options: [Option], partial: Bool, duringPlayback: Bool,
+  func choose(_ options: [Option], partial: Bool, host: DiscPicker.Host,
     canSearchMore: Bool = false, searchedMore: Bool = false) async throws -> Decision {
     try Task.checkCancellation()
     guard request == nil, !options.isEmpty else { throw DiscError.missing }
@@ -35,7 +37,7 @@ final class DiscPicker: ObservableObject {
       try await withCheckedThrowingContinuation { reply in
         self.reply = reply
         decision = nil
-        request = Request(id: id, options: options, partial: partial, duringPlayback: duringPlayback,
+        request = Request(id: id, options: options, partial: partial, host: host,
           canSearchMore: canSearchMore, searchedMore: searchedMore)
       }
     } onCancel: {
@@ -67,14 +69,26 @@ final class DiscPicker: ObservableObject {
 
 struct DiscPickerHost: ViewModifier {
   @ObservedObject var picker: DiscPicker
-  let duringPlayback: Bool
+  let host: DiscPicker.Host
   @State private var presented: DiscPicker.Request?
   @State private var presentingID: UUID?
 
   func body(content: Content) -> some View {
+    if host == .interruption {
+      if let request = picker.request, request.host == host {
+        choices(request) { picker.finish(request.id) }
+      } else {
+        content
+      }
+    } else {
+      modal(content)
+    }
+  }
+
+  private func modal(_ content: Content) -> some View {
     content
       .onChange(of: picker.request?.id, initial: true) {
-        guard let next = picker.request, next.duringPlayback == duringPlayback else {
+        guard let next = picker.request, next.host == host else {
           presented = nil
           return
         }
@@ -85,39 +99,43 @@ struct DiscPickerHost: ViewModifier {
         if let id = presentingID { picker.finish(id) }
         presentingID = nil
       }) { request in
-        VStack(spacing: 24) {
-          Text("选择蓝光原盘").font(.title2.bold())
-          Text("仅播放本次选择的原盘。无法确认进度归属时，将从头播放并且不保存进度。")
-            .foregroundStyle(.secondary)
-          if request.partial { Text("仅列出已核实的部分原盘").foregroundStyle(.secondary) }
-          if request.searchedMore { Text("未找到其他符合条件的原盘").foregroundStyle(.secondary) }
-          ScrollView {
-            VStack(spacing: 24) {
-              ForEach(request.options) { option in
-                Button(option.label) {
-                  picker.pick(option, remember: false, for: request.id)
-                  presented = nil
-                }
-                if option.canRemember {
-                  Button("播放并记住「\(option.label)」对应当前版本") {
-                    picker.pick(option, remember: true, for: request.id)
-                    presented = nil
-                  }
-                }
-              }
-              if request.canSearchMore {
-                Button("通过 NFO 查找更多原盘", systemImage: "magnifyingglass") {
-                  picker.searchMore(request.id)
-                  presented = nil
-                }
-              }
-              Button("取消", role: .cancel) { presented = nil }
-            }
-            .padding(44)
-          }
-        }
-        .padding(60)
-        .onExitCommand { presented = nil }
+        choices(request) { presented = nil }
       }
+  }
+
+  private func choices(_ request: DiscPicker.Request, close: @escaping () -> Void) -> some View {
+    VStack(spacing: 24) {
+      Text("选择蓝光原盘").font(.title2.bold())
+      Text("仅播放本次选择的原盘。无法确认进度归属时，将从头播放并且不保存进度。")
+        .foregroundStyle(.secondary)
+      if request.partial { Text("仅列出已核实的部分原盘").foregroundStyle(.secondary) }
+      if request.searchedMore { Text("未找到其他符合条件的原盘").foregroundStyle(.secondary) }
+      ScrollView {
+        VStack(spacing: 24) {
+          ForEach(request.options) { option in
+            Button(option.label) {
+              picker.pick(option, remember: false, for: request.id)
+              close()
+            }
+            if option.canRemember {
+              Button("播放并记住「\(option.label)」对应当前版本") {
+                picker.pick(option, remember: true, for: request.id)
+                close()
+              }
+            }
+          }
+          if request.canSearchMore {
+            Button("通过 NFO 查找更多原盘", systemImage: "magnifyingglass") {
+              picker.searchMore(request.id)
+              close()
+            }
+          }
+          Button("取消", role: .cancel) { close() }
+        }
+        .padding(44)
+      }
+    }
+    .padding(60)
+    .onExitCommand { close() }
   }
 }
