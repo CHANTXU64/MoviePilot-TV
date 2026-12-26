@@ -100,8 +100,14 @@ nonisolated struct DiscMapping: Codable, Hashable, Sendable {
 }
 
 nonisolated struct DiscSettings: Codable, Equatable, Sendable {
+  var account: String?
   var trustedRoots: Set<String> = []
   var mappings: [DiscMapping] = []
+
+  func verified(for identity: String?) -> Self {
+    guard let identity, account == identity else { return DiscSettings(account: identity) }
+    return self
+  }
 
   func mapped(_ path: DiscPath, server: String) throws -> DiscPath {
     var match: (source: DiscPath, target: DiscPath)?

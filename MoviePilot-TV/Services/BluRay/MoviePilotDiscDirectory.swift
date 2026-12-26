@@ -36,6 +36,16 @@ nonisolated struct DiscLibrary: Decodable, Hashable, Sendable {
 }
 
 extension APIService {
+  var discAccount: String? {
+    guard isValid, session.canMaintainAccount, let account = session.account else { return nil }
+    return LibraryRecognitionHistory.digest([account.key])
+  }
+
+  var verifiedDiscSettings: DiscSettings {
+    let stored = accountData.decoded(DiscSettings.self, for: .bluRaySettings) ?? DiscSettings()
+    return stored.verified(for: discAccount)
+  }
+
   var canOfferDiscSearch: Bool {
     if canReadLocalDisc { return true }
     guard backendVersion.confirmedSupports(InAppPlaybackAvailability.moviePilotMinimumVersion),
@@ -69,17 +79,23 @@ final class DiscAccess {
   private let shared: Set<DiscPath>
   let settings: DiscSettings
 
-  init(api: APIService, owner: APIService, scope: PlaybackScope, connection: any MediaServerConnection,
+  init(api: APIService, owner: APIService, target: VerifiedPlaybackTarget,
     proxy: AdminSessionProxy?, shared: Set<DiscPath>, settings: DiscSettings,
     verify: @escaping @MainActor () throws -> Void) {
     self.api = api
     self.shared = shared
     self.settings = settings
     delegated = proxy != nil
-    checkOwner = { [weak scope] in
-      guard let scope else { throw DiscError.scope }
-      try scope.check()
-      try connection.validateForReading()
+    let scope = target.scope
+    let connection = target.connection
+    let playbackProxy = proxy ?? (connection.delegatedAuthorization != nil ? owner.adminSessionProxy : nil)
+    let requiresProxy = playbackProxy != nil
+    let reader = api.discAccount
+    checkOwner = { [weak api, weak playbackProxy] in
+      try target.scope.check()
+      if requiresProxy, playbackProxy?.isReady != true { throw DiscError.scope }
+      if let reader, reader != api?.discAccount { throw DiscError.scope }
+      try target.connection.validateForReading()
       try verify()
     }
     for service in [api, owner] {
@@ -89,7 +105,7 @@ final class DiscAccess {
     api.accountData.changes(for: [.bluRaySettings]).sink { [weak lifetime] _ in
       lifetime?.revoke()
     }.store(in: &subscriptions)
-    proxy?.changes.sink { [weak self, weak proxy, weak api, weak owner] status in
+    playbackProxy?.changes.sink { [weak self, weak proxy = playbackProxy, weak api, weak owner] status in
       guard let self else { return }
       if status == .ready {
         lifetime.suspendDelivery(false)

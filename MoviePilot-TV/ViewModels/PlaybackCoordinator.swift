@@ -199,6 +199,7 @@ struct PreparedPlayback {
 
   /// 仅交给播放器的这一份保留当前条目的读取和写回能力。目录、预热和待确认的条目仍须使用有效连接。
   func forPlayback() -> Self {
+    stream.primary.payload.disc?.beginPlayback()
     guard let emby = connection as? EmbyServerConnection, emby.delegatedAuthorization != nil else { return self }
     var copy = self
     copy.connection = emby.forPlayback()

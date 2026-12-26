@@ -121,7 +121,8 @@ struct BluRaySettingsView: View {
   private func update(_ apply: (inout DiscSettings) -> Void) -> Bool {
     var next = settings
     apply(&next)
-    guard admin, api.isValid, api.accountData.save(next, for: .bluRaySettings) else {
+    guard admin, api.isValid, let identity = api.discAccount, next.account == identity,
+      api.accountData.save(next, for: .bluRaySettings) else {
       message = "设置保存失败，请核实当前账号"
       return false
     }
@@ -133,7 +134,7 @@ struct BluRaySettingsView: View {
   private func load() async {
     hasMemory = api.accountData.decoded([DiscMemory].self, for: .bluRayMemory)?.isEmpty == false
     guard admin else { return }
-    settings = api.accountData.decoded(DiscSettings.self, for: .bluRaySettings) ?? DiscSettings()
+    settings = api.verifiedDiscSettings
     let snapshot = api.sessionSnapshot()
     message = nil
     do {

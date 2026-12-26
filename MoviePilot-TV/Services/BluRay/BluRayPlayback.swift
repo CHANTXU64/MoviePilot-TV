@@ -9,6 +9,10 @@ nonisolated struct DiscAttempt: Sendable {
 extension PlaybackVersion {
   /// 不同盘和不同剪辑可能共享服务器的主条目进度，不能把它当成所选盘的时间轴。
   var isSeparateDisc: Bool {
+    Self.separateDisc(item: item, sources: sources)
+  }
+
+  static func separateDisc(item: ServerMediaItem, sources: [ServerMediaSource]) -> Bool {
     guard item.kind == .movie else { return false }
     if sources.isEmpty || item.hasMultipleParts { return true }
     let labels = sources.map { source in

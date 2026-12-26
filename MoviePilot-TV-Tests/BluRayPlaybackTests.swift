@@ -33,6 +33,22 @@ extension BluRayPlaybackTests {
       "DISC 2 · 4K · HDR10 · BD66")
   }
 
+  func testSharedRootsRequireTheSameVerifiedAccountOwner() {
+    let profile = "https://mp.invalid|user:1"
+    let a = AccountIdentity(profileKey: profile, owner: .verified(String(repeating: "a", count: 32)))
+    let b = AccountIdentity(profileKey: profile, owner: .verified(String(repeating: "b", count: 32)))
+    let original = LibraryRecognitionHistory.digest([a.key])
+    let config = DiscSettings(account: original, trustedRoots: ["/library"])
+    XCTAssertTrue(config.verified(for: LibraryRecognitionHistory.digest([b.key])).trustedRoots.isEmpty)
+    XCTAssertTrue(config.verified(for: nil).trustedRoots.isEmpty)
+    XCTAssertEqual(config.verified(for: original).trustedRoots, ["/library"])
+    let item = ServerMediaItem(id: "movie", kind: .movie)
+    let first = ServerMediaSource(id: "a", name: "电影", container: "bluray")
+    XCTAssertFalse(PlaybackVersion.separateDisc(item: item, sources: [first]))
+    XCTAssertTrue(PlaybackVersion.separateDisc(item: item, sources: [first,
+      ServerMediaSource(id: "b", name: "DISC2", container: "bluray")]))
+  }
+
   func testSourcePairAndNestedDiscIdentity() throws {
     let item = try JSONDecoder().decode(MoviePilotMediaItem.self, from:
       Data(#"{"item_id":"m","title":"电影","media_source":"themoviedb","media_id":42}"#.utf8)).item()

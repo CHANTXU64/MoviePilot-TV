@@ -4,6 +4,8 @@ import Foundation
 /// 探测和播放必须使用同一份目录及字节快照。标题号只在这一次扫描内有意义。
 nonisolated final class BluRayDisc: Sendable, Equatable {
   private let snapshot: DiscSnapshot
+  private let target: VerifiedPlaybackTarget
+  @MainActor func beginPlayback() { target.beginPlayback() }
   let titles: [TitleInfo]
   let main: TitleInfo
   let independent: Bool
@@ -18,16 +20,17 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
   func revoke() { snapshot.lifetime.revoke() }
   deinit { revoke() }
 
-  private init(snapshot: DiscSnapshot, titles: [TitleInfo], main: TitleInfo, independent: Bool,
+  private init(snapshot: DiscSnapshot, titles: [TitleInfo], main: TitleInfo, independent: Bool, target: VerifiedPlaybackTarget,
     recheck: @escaping @MainActor @Sendable () async throws -> Void) {
     self.snapshot = snapshot
+    self.target = target
     self.titles = titles
     self.main = main
     self.independent = independent
     self.recheck = recheck
   }
 
-  @concurrent static func prepare(_ snapshot: DiscSnapshot, independent: Bool,
+  @concurrent static func prepare(_ snapshot: DiscSnapshot, independent: Bool, target: VerifiedPlaybackTarget,
     recheck: @escaping @MainActor @Sendable () async throws -> Void) async throws -> BluRayDisc {
     let cancellation = ProbeCancellation()
     let reader = MoviePilotDiscDirectoryReader(snapshot)
@@ -50,7 +53,8 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
         throw DiscError.invalidTitle
       }
       try await snapshot.prepareTitle(main)
-      return BluRayDisc(snapshot: snapshot, titles: probe.discTitles, main: main, independent: independent, recheck: recheck)
+      return BluRayDisc(snapshot: snapshot, titles: probe.discTitles, main: main, independent: independent,
+        target: target, recheck: recheck)
     } onCancel: {
       cancellation.cancel()
       reader.close()

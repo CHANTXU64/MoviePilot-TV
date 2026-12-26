@@ -75,9 +75,14 @@ nonisolated struct DiscMemory: Codable, Equatable, Sendable {
 }
 
 @MainActor
-struct VerifiedPlaybackTarget {
+final class VerifiedPlaybackTarget {
+  nonisolated deinit {}
   let scope: PlaybackScope
-  let connection: any MediaServerConnection
+  private(set) var connection: any MediaServerConnection
+
+  func beginPlayback() {
+    if let emby = connection as? EmbyServerConnection { connection = emby.forPlayback() }
+  }
   let version: PlaybackVersion
   let item: ServerMediaItem
   let ids: [String: String]
@@ -155,7 +160,7 @@ struct VerifiedPlaybackTarget {
           $0.key.server == connection.serverName && $0.key.item == version.item.id && $0.key.source == id
         }) == true else { return nil }
     }
-    let key = await key(version, on: connection, scope: scope)
+    let key = owner.discAccount != nil ? await key(version, on: connection, scope: scope) : nil
     if !explicit && !version.source.isBluRayFolder {
       guard let key, owner.accountData.decoded([DiscMemory].self, for: .bluRayMemory)?.contains(where: {
         $0.key == key
@@ -194,7 +199,10 @@ struct VerifiedPlaybackTarget {
 
   private func verifySelection(on current: ServerMediaItem) async throws {
     let list = try await connection.playbackVersions(for: current, isPlayback: false)
-    guard let id = version.uniqueSourceID, let index = PlaybackVersionPolicy.UniqueIDs(list.sources)[id],
+    guard current.hasMultipleParts == version.item.hasMultipleParts, list.sources.count == version.sources.count,
+      PlaybackVersion.separateDisc(item: current, sources: list.sources) == version.isSeparateDisc,
+      let id = version.uniqueSourceID, let index = PlaybackVersionPolicy.UniqueIDs(list.sources)[id],
+      list.sources[index].runtimeSeconds == version.source.runtimeSeconds,
       list.sources[index].discHint == version.source.discHint, list.sources[index].container == version.source.container,
       list.sources[index].isRemote == version.source.isRemote, list.sources[index].itemID == version.source.itemID,
       list.sources[index].fileSize == version.source.fileSize else { throw DiscError.changed }
@@ -231,14 +239,14 @@ struct MoviePilotDiscLocator {
   private let owner: APIService
   private let history: APIService?
   private let readerData: AccountDataScope
+  private let bookmarkScope: String?
   private let delegated: Bool
 
   static func prepare(_ target: VerifiedPlaybackTarget, using api: APIService, proxy: AdminSessionProxy? = nil,
     verify: @escaping @MainActor () throws -> Void = {}) async throws -> BluRayDisc {
     guard let owner = target.scope.apiService else { throw CancellationError() }
     let delegated = proxy != nil
-    let settings = api.canRequestSuperUserEndpoints
-      ? api.accountData.decoded(DiscSettings.self, for: .bluRaySettings) ?? DiscSettings() : DiscSettings()
+    let settings = api.canRequestSuperUserEndpoints ? api.verifiedDiscSettings : DiscSettings()
     var shared = Set<DiscPath>()
     if delegated {
       guard api.canRequestSuperUserEndpoints, !settings.trustedRoots.isEmpty, !target.ids.isEmpty,
@@ -250,11 +258,14 @@ struct MoviePilotDiscLocator {
       shared = trusted.intersection(current.compactMap(\.root))
       guard !shared.isEmpty else { throw DiscLookupMiss(reason: .unavailable) }
     }
-    let access = DiscAccess(api: api, owner: owner, scope: target.scope, connection: target.connection, proxy: proxy,
+    let access = DiscAccess(api: api, owner: owner, target: target, proxy: proxy,
       shared: shared, settings: settings, verify: verify)
     let history = owner.accessPolicy.canViewHistory ? owner : (delegated && api.accessPolicy.canViewHistory ? api : nil)
+    let identity = owner.discAccount.flatMap { member in
+      api.discAccount.map { reader in LibraryRecognitionHistory.digest([member, reader]) }
+    }
     let locator = Self(target: target, access: access, owner: owner, history: history,
-      readerData: api.accountData, delegated: delegated)
+      readerData: api.accountData, bookmarkScope: identity, delegated: delegated)
     return try await locator.prepare()
   }
 
@@ -300,7 +311,7 @@ struct MoviePilotDiscLocator {
 
   // 代读密钥只进入读盘方的账号分区。切换管理员后不能解开另一位管理员确认的路径。
   private func sealedMemory(for candidate: Candidate, key: DiscMemory.Key, fingerprint: Data) throws -> DiscMemory {
-    guard let profile = owner.profileKey else { throw DiscError.memory }
+    guard let profile = bookmarkScope else { throw DiscError.memory }
     var record = DiscMemory(key: key, ids: target.ids, location: candidate.location, fingerprint: fingerprint)
     record.nfo = candidate.nfo
     let secret: Data
@@ -342,7 +353,7 @@ struct MoviePilotDiscLocator {
         let loader = try await MoviePilotDiscDirectoryLoader.locate(root, access: access) else { return }
       candidates.append(Candidate(loader: loader, edition: edition, exact: exact, remembered: remembered, nfo: nfo))
     }
-    if let saved, let profile = owner.profileKey,
+    if let saved, let profile = bookmarkScope,
       let secret = readerData.decoded(Data.self, for: .bluRayBookmarkKey),
       let root = saved.root(secret: secret, profile: profile, edition: editionKey, mapped: mapped),
       access.allows(root) {
@@ -452,7 +463,8 @@ struct MoviePilotDiscLocator {
     // 记住的是选盘意图，不能因此把单流的进度升级成整盘进度。
     let independent = target.version.isSeparateDisc || selected.edition.number != nil
       || selected.nfo != nil || (!selected.exact && (!confirmed || selected.remembered || selected.edition.cut != target.edition.cut))
-    let disc = try await BluRayDisc.prepare(snapshot, independent: independent) { [target, access, root = selected.loader.root, nfo = selected.nfo] in
+    let disc = try await BluRayDisc.prepare(snapshot, independent: independent, target: target) {
+      [target, access, root = selected.loader.root, nfo = selected.nfo] in
       try await target.revalidate()
       try await access.confirmNFO(nfo, root: root, target: target)
       guard let loader = try await MoviePilotDiscDirectoryLoader.locate(root, access: access) else { throw DiscError.changed }
@@ -486,7 +498,8 @@ struct MoviePilotDiscLocator {
       let options = available.enumerated().map { index, entry in
         let source = entry.nfo != nil ? "NFO" : (entry.exact ? "当前版本" : (entry.remembered ? "已记忆的位置" : "整理记录"))
         let label = entry.edition.displayLabel(for: entry.loader.root.editionLabel) + " · \(source) \(index + 1)"
-        return DiscPicker.Option(id: entry.id, label: label, canRemember: target.memoryKey != nil && !target.ids.isEmpty)
+        return DiscPicker.Option(id: entry.id, label: label,
+          canRemember: target.memoryKey != nil && bookmarkScope != nil && !target.ids.isEmpty)
       }
       let decision = try await target.scope.discPicker.choose(options, partial: incomplete, duringPlayback: target.duringPlayback,
         canSearchMore: canSearchMore, searchedMore: emptySearch)
