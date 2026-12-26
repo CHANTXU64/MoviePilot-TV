@@ -249,6 +249,9 @@ final class AetherPlayer {
   struct EngineSignals {
     var state: AnyPublisher<PlaybackState, Never>
     var startupProgress: AnyPublisher<StartupProgress?, Never>
+    var playbackPhase: AnyPublisher<PlaybackPhase, Never>
+    var softwarePathEscalations: AnyPublisher<SoftwarePathEscalationEvent, Never>
+    var attachmentReadState: AnyPublisher<AttachmentReadState, Never>
     var sourceAuthorizationRefused: AnyPublisher<Int, Never>?
     var isSessionReady: AnyPublisher<Bool, Never>
     var duration: AnyPublisher<Double, Never>
@@ -274,6 +277,9 @@ final class AetherPlayer {
     init(
       state: AnyPublisher<PlaybackState, Never>, isSessionReady: AnyPublisher<Bool, Never>,
       startupProgress: AnyPublisher<StartupProgress?, Never>,
+      playbackPhase: AnyPublisher<PlaybackPhase, Never>,
+      softwarePathEscalations: AnyPublisher<SoftwarePathEscalationEvent, Never>,
+      attachmentReadState: AnyPublisher<AttachmentReadState, Never>,
       duration: AnyPublisher<Double, Never>, hasFirstFrame: AnyPublisher<Bool, Never>,
       isSeeking: AnyPublisher<Bool, Never>, videoRoute: AnyPublisher<VideoRoute, Never>,
       activeAudioTrackIndex: AnyPublisher<Int?, Never>,
@@ -288,6 +294,9 @@ final class AetherPlayer {
       self.state = state
       self.isSessionReady = isSessionReady
       self.startupProgress = startupProgress
+      self.playbackPhase = playbackPhase
+      self.softwarePathEscalations = softwarePathEscalations
+      self.attachmentReadState = attachmentReadState
       self.duration = duration
       self.hasFirstFrame = hasFirstFrame
       self.isSeeking = isSeeking
@@ -311,6 +320,9 @@ final class AetherPlayer {
       self.init(
         state: engine.$state.eraseToAnyPublisher(), isSessionReady: engine.$isSessionReady.eraseToAnyPublisher(),
         startupProgress: engine.$startupProgress.eraseToAnyPublisher(),
+        playbackPhase: engine.$playbackPhase.eraseToAnyPublisher(),
+        softwarePathEscalations: engine.softwarePathEscalations.eraseToAnyPublisher(),
+        attachmentReadState: engine.$attachmentReadState.eraseToAnyPublisher(),
         duration: engine.$duration.eraseToAnyPublisher(),
         hasFirstFrame: engine.$hasFirstFrameReadyForDisplay.eraseToAnyPublisher(),
         isSeeking: engine.$isSeeking.eraseToAnyPublisher(), videoRoute: engine.$videoRoute.eraseToAnyPublisher(),
@@ -384,6 +396,8 @@ final class AetherPlayer {
     options.preserveASSMarkup = true
     options.skipsContainerAttachments = false
     options.readsContainerAttachmentsAtFirstFrame = usesEmbeddedSubtitleStyle
+    // 自绘进度条不显示缩略图，避免引擎空闲时另开一路读取生成预览。
+    options.generatesBackgroundScrubPreviews = false
     options.matchContentEnabled = matchContentEnabled
     options.recognizesBitmapSubtitleText = recognizesBitmapSubtitleText
     // 当前设备用不了时不传：存量偏好可能是 true，而引擎在这样的平台上仍会把它算成「要放大」并切到软件解码。
@@ -529,6 +543,7 @@ final class AetherPlayer {
     let generation: UInt64
     /// 交给引擎的内容，可能含密钥，不得写入日志。
     var payload: PlaybackPayload?
+    var diagnostics: PlaybackDiagnostics?
     var videoReader: ProtectedVideoReader?
     var startTime: Double?
     /// 同片重载延续最近的播放意图，载入中、跳转和出错都不改变它。
@@ -610,6 +625,15 @@ final class AetherPlayer {
 
   @ObservationIgnored private var active = ActiveLoad(generation: 0)
   private var presentation = LoadPresentation()
+
+  private let playbackID = UUID()
+  @ObservationIgnored var diagnosticLog: PlaybackDiagnostics.Log = { level, line in
+    if level == .warning { Logger.warning(line) } else { Logger.info(line) }
+  }
+
+  func recordSource(_ sample: PlaybackSourceSample) {
+    active.diagnostics?.record(sample)
+  }
 
   static let preparingMessage = "正在准备播放"
 
@@ -849,6 +873,7 @@ final class AetherPlayer {
     let preferences = selection.loadPreferences()
     var next = ActiveLoad(generation: active.generation &+ 1)
     next.payload = payload
+    next.diagnostics = PlaybackDiagnostics(playbackID: playbackID, log: diagnosticLog)
     for (offset, track) in payload.externalSubtitles.enumerated() where track.delivery != .engine {
       next.deferredSubtitles[track.menuID(at: offset)] = track
     }
@@ -904,6 +929,7 @@ final class AetherPlayer {
       usesEmbeddedSubtitleStyle: subtitleStyle.prefersEmbedded,
       recognizesBitmapSubtitleText: UIAccessibility.isVoiceOverRunning)
     options.audioDelaySeconds = next.audioDelay
+    options.sourceDiagnosticsContext = next.diagnostics?.context
     options.autoplay = autoplay
     let (discTitleID, discPlaylist): (Int?, String?) =
       switch payload.discTitle {
@@ -984,6 +1010,7 @@ final class AetherPlayer {
 
   /// 换下当前载入：在途的载入不再返回发布，等待中的跳转按失败结束，单次载入的状态整份换成 `next`。
   private func begin(_ next: ActiveLoad, presentation nextPresentation: LoadPresentation) {
+    if active.isHandedToEngine, !active.isFailureReported { active.diagnostics?.finishLoad("中止") }
     active.startupWait?.cancel()
     active.videoReader?.retire()
     loadTask?.cancel()
@@ -1760,7 +1787,11 @@ final class AetherPlayer {
     receive(signals.state) { $0.engineStateWillChange(to: $1) }
     receive(signals.startupProgress) { player, progress in
       player.presentation.startupStage = progress?.stage
+      player.active.diagnostics?.record(progress)
     }
+    receive(signals.playbackPhase) { $0.active.diagnostics?.record($1) }
+    receive(signals.softwarePathEscalations) { $0.active.diagnostics?.record($1) }
+    receive(signals.attachmentReadState) { $0.active.diagnostics?.record($1) }
     receive(signals.isSessionReady) { player, ready in
       player.active.isSessionReady = ready
       // 引擎可以在同一轮内拆除并重建会话，新画面不能沿用旧会话的截止时间。
@@ -2094,6 +2125,7 @@ final class AetherPlayer {
     guard failedGeneration == generation, !active.isFailureReported else { return }
     cancelStartupWait()
     active.isFailureReported = true
+    active.diagnostics?.finishLoad("失败")
     post(.failed(active.videoReader?.failure ?? failure), generation: failedGeneration)
   }
 
@@ -2438,6 +2470,10 @@ enum PlaybackEngineLog {
     sink = session
     guard !isInstalled else { return }
     isInstalled = true
+    SourceNetworkDiagnostics.handler = { event in
+      guard let sample = PlaybackSourceSample(event) else { return }
+      DispatchQueue.main.async { sink?.player?.recordSource(sample) }
+    }
     EngineLog.structuredHandler = { @Sendable line, category, _ in
       guard category == .ffmpeg else { return }
       DispatchQueue.main.async {

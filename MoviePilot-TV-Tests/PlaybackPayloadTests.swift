@@ -72,6 +72,7 @@ final class PlaybackPayloadTests: XCTestCase {
     XCTAssertEqual(options.preferredAudioLanguages, [])
     XCTAssertEqual(options.preferredSubtitleLanguages, [], "起播后统一决定字幕，避免闪出错误轨道")
     XCTAssertFalse(options.skipsContainerAttachments)
+    XCTAssertFalse(options.generatesBackgroundScrubPreviews)
     XCTAssertFalse(options.matchContentEnabled)
     XCTAssertFalse(options.upscalesFullHDVideo)
     XCTAssertEqual(options.audioBridgeMode, .surroundCompat)

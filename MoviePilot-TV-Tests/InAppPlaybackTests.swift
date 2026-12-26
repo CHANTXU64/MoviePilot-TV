@@ -6076,6 +6076,37 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(userBody["PlaybackPositionTicks"] as? Int, 54_000_000_000, "仍保留切入短原盘前的正片续播点")
   }
 
+  func testSourceDiagnosticsReceiveEngineHTTPFailureWithoutRecordingAddress() async throws {
+    let server = try await PlaybackHTTPFixture.start()
+    defer { server.cancel() }
+    let port = try XCTUnwrap(server.port)
+    // 首次请求不回响应头，等引擎取消它再让重试读到 404。仅缩短本用例的等待。
+    let path = "private-path/stream.mkv?api_key=fixture-key"
+    server.hold(path)
+    let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port.rawValue)/\(path)"))
+    let stream = PreparedStream(
+      item: ServerMediaItem(id: "e1", kind: .episode), source: ServerMediaSource(id: "v1", container: "mkv"),
+      playSessionID: "fixture-session", primary: .init(payload: PlaybackPayload(media: .url(url), firstByteTimeout: 0.25)),
+      fallbacks: [], capabilities: [])
+    let session = PlaybackSession(
+      prepared: PreparedPlayback(connection: stubEmbyConnection, stream: stream), startPosition: 0,
+      reporter: PlaybackReporter(scope: makePlaybackScope()), trackStore: .init(profile: nil), startup: .init(requested: .now))
+    defer { session.stop() }
+    var diagnostics: [String] = []
+    session.makePlayer().diagnosticLog = { _, line in diagnostics.append(line) }
+    session.start()
+    try await waitUntil { diagnostics.contains { $0.contains("无响应") && $0.contains("-999") } }
+    server.release(path)
+    for _ in 0..<500 where !diagnostics.contains(where: { $0.contains("起播 失败") }) {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    XCTAssertTrue(diagnostics.contains { $0.contains("片源网络") && $0.contains("HTTP 404") }, "\(diagnostics)")
+    XCTAssertTrue(diagnostics.contains { $0.contains("起播 失败") && $0.contains("dispatched=") }, "\(diagnostics)")
+    for secret in ["127.0.0.1", "private-path", "api_key", "fixture-key", "fixture-session"] {
+      XCTAssertFalse(diagnostics.joined().contains(secret))
+    }
+  }
+
   func testEngineReportsHTTP500ForBothEmbyStreamPaths() async throws {
     let server = try await PlaybackHTTPFixture.start { _ in
       Data("HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
