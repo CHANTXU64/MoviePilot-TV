@@ -261,7 +261,9 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       return PreparedStream(
         version: version, reporting: .independent(sessionID: playSessionID, capabilities: usesUserData ? .all : []),
         primary: PlaybackRoute(
-          payload: PlaybackPayload(media: .url(streamURL), externalSubtitles: externalSubtitles(subtitles)),
+          payload: PlaybackPayload(
+            media: .url(streamURL), firstByteTimeout: selection.source.isRemote ? 10 : nil,
+            externalSubtitles: externalSubtitles(subtitles)),
           sourceDescription: "直连 Emby"),
         fallbacks: [], progressNotice: progressNotice)
     }

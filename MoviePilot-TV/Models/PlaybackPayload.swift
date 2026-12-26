@@ -9,6 +9,8 @@ nonisolated struct PlaybackPayload: Sendable, Equatable {
   }
 
   var media: Media
+  /// HTTP 点播打开片源时等待首字节的秒数，nil 沿用引擎默认值。
+  var firstByteTimeout: TimeInterval? = nil
   /// 视频请求头。Emby 为空（密钥在地址 query 里）；需要同源凭据的路由在这里放认证头。
   var headers: [String: String] = [:]
   /// 光盘标题，nil = 主正片。

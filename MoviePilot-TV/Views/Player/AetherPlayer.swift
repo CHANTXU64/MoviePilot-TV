@@ -407,6 +407,9 @@ final class AetherPlayer {
     options.upscaleYieldsToAtmos = tuning.preferAtmos
       && (options.upscalesFullHDVideo || options.upscalesLowResolutionVideo)
     if let url = payload.url, let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme) {
+      if let timeout = payload.firstByteTimeout {
+        options.sourceOpenPolicy = .init(firstByteTimeout: timeout)
+      }
       options.boundsResumedHeadFetch = tuning.fastStart
       options.vodStartsPromptly = tuning.fastStart
       options.sharesSourceBytes = true

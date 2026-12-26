@@ -4100,7 +4100,11 @@ final class PlaybackCoordinatorTests: XCTestCase {
       let query = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
       XCTAssertTrue(query.contains(.init(name: "Static", value: "true")))
       XCTAssertTrue(query.contains(.init(name: "MediaSourceId", value: "source")))
-      XCTAssertTrue(session.playback.stream.primary.payload.headers.isEmpty)
+      let payload = session.playback.stream.primary.payload
+      XCTAssertTrue(payload.headers.isEmpty)
+      let options = AetherPlayer.makeLoadOptions(payload: payload, preferences: .init(), matchContentEnabled: false)
+      XCTAssertEqual(options.sourceOpenPolicy.firstByteTimeout, proto == "Http" ? 10 : 15, path)
+      XCTAssertEqual(options.sourceOpenPolicy.sizeProbeTimeout, 25, path)
       session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "private")))
       XCTAssertEqual(coordinator.failure?.message, expected)
       XCTAssertNil(coordinator.session)
@@ -26135,6 +26139,10 @@ extension PlaybackCoordinatorTests {
       stream.allRoutes.map(\.sourceDescription), ["STRM 直链", "直连 Jellyfin", "经 MoviePilot 中转"],
       "媒体信息按实际取流的路由写来源")
     XCTAssertEqual(stream.primary.payload.url?.absoluteString, "https://files/film?sig=one%2Btwo")
+    for route in stream.allRoutes {
+      let options = AetherPlayer.makeLoadOptions(payload: route.payload, preferences: .init(), matchContentEnabled: false)
+      XCTAssertEqual(options.sourceOpenPolicy, .init(), "MP 的 STRM 直链、服务器直连和中转沿用引擎默认值")
+    }
     XCTAssertEqual(stream.primary.payload.headers, [:])
     XCTAssertEqual(stream.fallbacks.first?.payload.headers, ["X-Emby-Token": "local"])
     let proxy = try XCTUnwrap(stream.fallbacks.last?.payload.url)
