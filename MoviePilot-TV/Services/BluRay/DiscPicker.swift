@@ -15,16 +15,19 @@ final class DiscPicker: ObservableObject {
     let options: [Option]
     let partial: Bool
     let duringPlayback: Bool
+    let canSearchMore: Bool
+    let searchedMore: Bool
   }
   struct Decision {
-    let id: UUID
+    let id: UUID?
     let remember: Bool
   }
   @Published private(set) var request: Request?
   private var reply: CheckedContinuation<Decision, Error>?
   private var decision: Decision?
 
-  func choose(_ options: [Option], partial: Bool, duringPlayback: Bool) async throws -> Decision {
+  func choose(_ options: [Option], partial: Bool, duringPlayback: Bool,
+    canSearchMore: Bool = false, searchedMore: Bool = false) async throws -> Decision {
     try Task.checkCancellation()
     guard request == nil, !options.isEmpty else { throw DiscError.missing }
     let id = UUID()
@@ -32,7 +35,8 @@ final class DiscPicker: ObservableObject {
       try await withCheckedThrowingContinuation { reply in
         self.reply = reply
         decision = nil
-        request = Request(id: id, options: options, partial: partial, duringPlayback: duringPlayback)
+        request = Request(id: id, options: options, partial: partial, duringPlayback: duringPlayback,
+          canSearchMore: canSearchMore, searchedMore: searchedMore)
       }
     } onCancel: {
       Task { @MainActor [weak self] in self?.finish(id, cancelled: true) }
@@ -42,6 +46,11 @@ final class DiscPicker: ObservableObject {
   func pick(_ option: Option, remember: Bool, for id: UUID) {
     guard let request, request.id == id, request.options.contains(where: { $0.id == option.id }) else { return }
     decision = Decision(id: option.id, remember: remember && option.canRemember)
+  }
+
+  func searchMore(_ id: UUID) {
+    guard request?.id == id, request?.canSearchMore == true else { return }
+    decision = Decision(id: nil, remember: false)
   }
 
   func finish(_ id: UUID, cancelled: Bool = false) {
@@ -81,6 +90,7 @@ struct DiscPickerHost: ViewModifier {
           Text("仅播放本次选择的原盘。无法确认进度归属时，将从头播放并且不保存进度。")
             .foregroundStyle(.secondary)
           if request.partial { Text("仅列出已核实的部分原盘").foregroundStyle(.secondary) }
+          if request.searchedMore { Text("未找到其他符合条件的原盘").foregroundStyle(.secondary) }
           ScrollView {
             VStack(spacing: 24) {
               ForEach(request.options) { option in
@@ -93,6 +103,12 @@ struct DiscPickerHost: ViewModifier {
                     picker.pick(option, remember: true, for: request.id)
                     presented = nil
                   }
+                }
+              }
+              if request.canSearchMore {
+                Button("通过 NFO 查找更多原盘", systemImage: "magnifyingglass") {
+                  picker.searchMore(request.id)
+                  presented = nil
                 }
               }
               Button("取消", role: .cancel) { presented = nil }

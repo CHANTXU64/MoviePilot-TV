@@ -178,6 +178,7 @@ struct VerifiedPlaybackTarget {
       return try await proxy.prepareBluRayPlayback(for: target)
     } catch let miss as DiscLookupMiss {
       if explicit { throw miss.reason }
+      if !version.source.isBluRayFolder { return nil }
       throw miss
     } catch is CancellationError { throw CancellationError() }
     catch let error as DiscError { throw error }
@@ -324,6 +325,12 @@ struct MoviePilotDiscLocator {
     return mapped
   }
 
+  private func forget(_ invalid: DiscMemory) {
+    guard access.lifetime.valid,
+      let current = owner.accountData.decoded([DiscMemory].self, for: .bluRayMemory), current.contains(invalid) else { return }
+    owner.accountData.save(current.filter { $0 != invalid }, for: .bluRayMemory, policy: .maintenance)
+  }
+
   private func locate(saved: DiscMemory?) async throws -> (candidates: [Candidate], partial: Bool) {
     let mapped = try mappedSource()
     var candidates: [Candidate] = []
@@ -339,28 +346,57 @@ struct MoviePilotDiscLocator {
       let secret = readerData.decoded(Data.self, for: .bluRayBookmarkKey),
       let root = saved.root(secret: secret, profile: profile, edition: editionKey, mapped: mapped),
       access.allows(root) {
-      try await access.confirmNFO(saved.nfo, root: root, target: target)
-      try await add(root, exact: mapped == root, remembered: true, nfo: saved.nfo)
-      if !candidates.isEmpty { return (candidates, false) }
+      var eligible = true
+      if let anchor = saved.nfo {
+        let finder = access.nfoFinder(for: target)
+        let roots = try await access.nfoLibraries()
+        eligible = try await finder.confirm(root, anchor: anchor, libraries: roots)
+        if !eligible, !finder.partial, roots.contains(where: { root.inside($0) }) {
+          try target.scope.check()
+          forget(saved)
+        }
+      }
+      if eligible {
+        try await add(root, exact: mapped == root, remembered: true, nfo: saved.nfo)
+        if !candidates.isEmpty { return (candidates, false) }
+      }
     }
+    if !target.explicit, !target.version.source.isBluRayFolder { return ([], false) }
     if let mapped {
       try await add(mapped, exact: true)
       if !candidates.isEmpty && !target.explicit { return (candidates, false) }
     }
     let found = try await roots()
     for root in found.paths { try await add(root, exact: false) }
-    // 普通流和预热永不扫描。正常点播只在已有依据无法定位时浅查，主动入口还允许检查一级分类。
-    if candidates.isEmpty || target.explicit {
-      let libraries = try await access.nfoLibraries()
-      let finder = access.nfoFinder(for: target)
-      let matches = try await finder.search(libraries: libraries, explicit: target.explicit)
-      for hit in matches {
-        guard candidates.count < 16 else { return (candidates, true) }
-        try await add(hit.root, exact: false, nfo: hit.anchor)
+    if !candidates.isEmpty { return (candidates, found.partial) }
+    let extra = try await fromNFO(excluding: [])
+    return (extra.candidates, found.partial || extra.partial)
+  }
+
+  private func fromNFO(excluding existing: [Candidate]) async throws -> (candidates: [Candidate], partial: Bool) {
+    try target.scope.check()
+    let libraries = try await access.nfoLibraries()
+    let finder = access.nfoFinder(for: target)
+    let matches = try await finder.search(libraries: libraries, explicit: target.explicit)
+    var results = [Candidate]()
+    let known = Set(existing.map { $0.loader.root })
+    var partial = finder.partial
+    for hit in matches where !known.contains(hit.root) {
+      let edition = DiscEdition(hit.root.editionLabel)
+      guard !target.edition.conflicts(with: edition) else { continue }
+      do {
+        if let loader = try await MoviePilotDiscDirectoryLoader.locate(hit.root, access: access) {
+          results.append(Candidate(loader: loader, edition: edition, exact: false, nfo: hit.anchor))
+        }
+      } catch {
+        try Task.checkCancellation()
+        switch DiscError.sanitized(error) {
+        case .malformed, .http(404): partial = true
+        default: throw error
+        }
       }
-      return (candidates, found.partial || finder.partial)
     }
-    return (candidates, found.partial)
+    return (results, partial)
   }
 
   private func prepare() async throws -> BluRayDisc {
@@ -371,7 +407,7 @@ struct MoviePilotDiscLocator {
     do {
       (candidates, partial) = try await locate(saved: saved)
     } catch { throw try DiscLookupMiss.classify(error) }
-    guard !candidates.isEmpty else { throw DiscLookupMiss(reason: .missing) }
+    guard !candidates.isEmpty else { throw DiscLookupMiss(reason: partial ? .incompleteSearch : .missing) }
     if !target.explicit, !target.version.source.isBluRayFolder, saved == nil {
       throw DiscLookupMiss(reason: .missing)
     }
@@ -385,15 +421,14 @@ struct MoviePilotDiscLocator {
       let fingerprint = await DiscMemory.fingerprint(snapshot)
       try target.scope.check()
       guard access.lifetime.valid else { throw DiscError.scope }
-      var current = owner.accountData.decoded([DiscMemory].self, for: .bluRayMemory) ?? []
+      let current = owner.accountData.decoded([DiscMemory].self, for: .bluRayMemory) ?? []
       guard current.contains(saved) else { throw CancellationError() }
       if fingerprint == saved.fingerprint {
         selected = match
         confirmed = true
         preloaded = snapshot
       } else {
-        current.removeAll { $0 == saved }
-        owner.accountData.save(current, for: .bluRayMemory, policy: .maintenance)
+        forget(saved)
         (selected, remember) = try await prompt(candidates, partial: partial)
       }
     } else if !target.explicit, saved == nil, !partial, let only = certain.first, certain.count == 1,
@@ -441,13 +476,28 @@ struct MoviePilotDiscLocator {
   }
 
   private func prompt(_ candidates: [Candidate], partial: Bool) async throws -> (Candidate, Bool) {
-    let options = candidates.enumerated().map { index, entry in
-      let source = entry.nfo != nil ? "NFO" : (entry.exact ? "当前版本" : (entry.remembered ? "已记忆的位置" : "整理记录"))
-      let label = entry.edition.displayLabel(for: entry.loader.root.editionLabel) + " · \(source) \(index + 1)"
-      return DiscPicker.Option(id: entry.id, label: label, canRemember: target.memoryKey != nil && !target.ids.isEmpty)
+    var available = candidates
+    var incomplete = partial
+    var canSearchMore = target.explicit && candidates.allSatisfy { $0.nfo == nil }
+    var emptySearch = false
+    while true {
+      try target.scope.check()
+      guard access.lifetime.valid else { throw DiscError.scope }
+      let options = available.enumerated().map { index, entry in
+        let source = entry.nfo != nil ? "NFO" : (entry.exact ? "当前版本" : (entry.remembered ? "已记忆的位置" : "整理记录"))
+        let label = entry.edition.displayLabel(for: entry.loader.root.editionLabel) + " · \(source) \(index + 1)"
+        return DiscPicker.Option(id: entry.id, label: label, canRemember: target.memoryKey != nil && !target.ids.isEmpty)
+      }
+      let decision = try await target.scope.discPicker.choose(options, partial: incomplete, duringPlayback: target.duringPlayback,
+        canSearchMore: canSearchMore, searchedMore: emptySearch)
+      if let chosen = available.first(where: { $0.id == decision.id }) { return (chosen, decision.remember) }
+      guard decision.id == nil, canSearchMore else { throw CancellationError() }
+      try await target.revalidate()
+      canSearchMore = false
+      let extra = try await fromNFO(excluding: available)
+      emptySearch = extra.candidates.isEmpty
+      incomplete = incomplete || extra.partial
+      available += extra.candidates
     }
-    let decision = try await target.scope.discPicker.choose(options, partial: partial, duringPlayback: target.duringPlayback)
-    guard let chosen = candidates.first(where: { $0.id == decision.id }) else { throw CancellationError() }
-    return (chosen, decision.remember)
   }
 }

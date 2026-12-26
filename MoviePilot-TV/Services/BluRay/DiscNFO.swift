@@ -161,9 +161,19 @@ final class DiscNFOFinder {
     if let known = listings[path] { return known }
     guard remaining > 0 else { partial = true; return [:] }
     remaining -= 1
-    let result = try await children(path)
-    listings[path] = result
-    return result
+    do {
+      let result = try await children(path)
+      listings[path] = result
+      return result
+    } catch {
+      try Task.checkCancellation()
+      switch DiscError.sanitized(error) {
+      case .malformed, .http(404):
+        partial = true
+        return [:]
+      default: throw error
+      }
+    }
   }
 
   private func folders(_ path: DiscPath) async throws -> [DiscPath] {
@@ -174,6 +184,7 @@ final class DiscNFOFinder {
   /// nil 表示没有标准旁车文件。多个标准文件中任一个矛盾都不能继续认领。
   private func verify(in folder: DiscPath) async throws -> Bool? {
     let entries = try await list(folder)
+    guard listings[folder] != nil else { return false }
     let names: Set<String> = ["movie.nfo", "index.nfo", folder.name.lowercased() + ".nfo"]
     let files = entries.filter { names.contains($0.key) }.values
     guard !files.isEmpty else { return nil }
@@ -185,7 +196,17 @@ final class DiscNFOFinder {
       }
       bytes -= Int(size)
       remaining -= 1
-      let data = try await read(file)
+      let data: Data
+      do { data = try await read(file) }
+      catch {
+        try Task.checkCancellation()
+        switch DiscError.sanitized(error) {
+        case .malformed, .changed, .http(404), .fileMismatch(404):
+          partial = true
+          return false
+        default: throw error
+        }
+      }
       guard data.count == size, let nfo = await DiscNFO.decode(data), query.matches(nfo) else { return false }
     }
     return true

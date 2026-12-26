@@ -59,7 +59,7 @@ struct BluRaySettingsView: View {
         }
         Button("取消", role: .cancel) {}
       } message: { root in
-        Text("\(root)\n只允许访问本人可见电影对应的原盘。请确认挂载和链接均指向共享范围，其他用户无法替换这些文件。")
+        Text("\(root)\n允许本机其他账号为本人可见的电影查找 NFO 并读取对应的原盘。请确认挂载和链接均指向共享范围，其他用户无法替换这些文件。")
       }
     }
   }

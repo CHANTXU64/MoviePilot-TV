@@ -131,13 +131,15 @@ extension BluRayPlaybackTests {
     var reads = [DiscFileItem]()
     let finder = DiscNFOFinder(query: query, children: { path in
       opened.append(path)
+      if path.value == "/bad" { throw DiscError.malformed }
       return try XCTUnwrap(tree[path])
     }, read: { file in reads.append(file); return bytes })
-    let hits = try await finder.search(libraries: [library], explicit: true)
+    let hits = try await finder.search(libraries: [library, XCTUnwrap(DiscPath("/bad"))], explicit: true)
+    XCTAssertTrue(finder.partial)
     XCTAssertEqual(hits.map(\.root.name), ["DISC1", "DISC2"])
     XCTAssertTrue(hits.allSatisfy { $0.anchor == .parent })
     XCTAssertEqual(reads, [nfo])
-    XCTAssertEqual(opened.count, 6)
+    XCTAssertEqual(opened.count, 7)
     let hit = try XCTUnwrap(hits.first)
     let outside = try await finder.confirm(hit.root, anchor: hit.anchor, libraries: [])
     XCTAssertFalse(outside)
