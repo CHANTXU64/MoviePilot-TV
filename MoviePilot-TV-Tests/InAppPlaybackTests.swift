@@ -2,6 +2,7 @@ import enum AetherEngine.AudioDelivery
 import enum AetherEngine.PlaybackState
 import struct AetherEngine.RebufferProgress
 import struct AetherEngine.SeekEvent
+import struct AetherEngine.StartupProgress
 import struct AetherEngine.TrackInfo
 import Combine
 import CoreGraphics
@@ -3194,6 +3195,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let current = try await coordinator.playbackServerCatalog().serverForDirectItem(named: "emby")
     XCTAssertNotEqual(first.destination, current.destination)
     XCTAssertNotEqual(first.identity, current.identity)
+    coordinator.dismissFailure(try XCTUnwrap(coordinator.failure).id)
     await run(coordinator, .serverItem(serverName: "emby", itemID: "m1", destination: current.destination))
     let alert = try XCTUnwrap(coordinator.bindingConfirmation)
     XCTAssertTrue(alert.message.contains("本次不保存观看进度"))
@@ -3638,7 +3640,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
     coordinator.respondToBindingWarning(alert.id, continuePlaying: true)
     XCTAssertNil(coordinator.session)
-    XCTAssertFalse(coordinator.isBusy)
+    XCTAssertTrue(coordinator.isBusy, "失败提示未关闭前仍保留这次全屏请求")
     XCTAssertNotNil(coordinator.failure)
   }
 
@@ -6938,6 +6940,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
         try await waitUntil { retriable.mediaSource.id != "mkv" }
       } else {
         try await waitUntil { coordinator.failure != nil }
+        coordinator.dismissFailure(try XCTUnwrap(coordinator.failure).id)
       }
       await close()
       XCTAssertEqual(
@@ -6981,7 +6984,6 @@ final class PlaybackCoordinatorTests: XCTestCase {
     await coordinator.reporterForTesting.waitForQueued()
 
     // 设备空间不足这类问题换版本也没用：不换版，记忆照常保留。
-    coordinator.failure = nil
     let device = try await startEpisodeSession(coordinator, playbackInfo: info)
     device.itemDidLoadForTesting()
     let storage = PlaybackFailure(kind: "storageExhausted", message: "disk full")
@@ -6993,7 +6995,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(store.preference(for: file), .remembered("main"))
 
     // 只剩一个版本：不再尝试换版，直接按失败原因提示；记忆照常保留。
-    coordinator.failure = nil
+    coordinator.dismissFailure(try XCTUnwrap(coordinator.failure).id)
     let single = try await startEpisodeSession(
       coordinator, playbackInfo: #"{"MediaSources":[{"Id":"main","Container":"mkv","RunTimeTicks":72000000000}]}"#)
     XCTAssertEqual(single.playback.version.preference, .remembered("main"), "仍按记忆起播")
@@ -7042,7 +7044,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(finalWriteBack.last?["Played"] as? Bool, false)
   }
 
-  /// 三个版本逐个失败：每个只试一次，最后按总数报告，没有跳转深链时仍用失败提示胶囊。
+  /// 三个版本逐个失败：每个只试一次，最后按总数报告，没有跳转深链时不提供跳转。
   func testVersionFallbackTriesEachVersionOnceAndReportsAllFailed() async throws {
     PlaybackURLProtocol.stub.configure { $0.mediaServerPlay = nil }
     let coordinator = makeCoordinator(makeService())
@@ -7065,7 +7067,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     try await waitUntil { coordinator.failure != nil }
 
     XCTAssertEqual(coordinator.failure?.message, "已尝试全部 3 个版本，都无法播放")
-    XCTAssertNil(coordinator.failure?.libraryAppURL, "没有可用的跳转深链时仍用提示胶囊")
+    XCTAssertNil(coordinator.failure?.libraryAppURL, "没有可用的跳转深链时不提供跳转")
     XCTAssertNil(coordinator.session)
     XCTAssertEqual(
       PlaybackURLProtocol.stub.requests().filter {
@@ -7510,8 +7512,8 @@ final class PlaybackCoordinatorTests: XCTestCase {
     }
   }
 
-  /// 管理员但服务器类型不支持跳转：和详情页一样给不出深链，播放失败只能走提示胶囊。
-  func testAdminOnUnsupportedServerUsesFailureToast() async {
+  /// 服务器类型不支持跳转时，管理员的失败提示也不提供深链。
+  func testAdminOnUnsupportedServerHasNoFailureLink() async {
     PlaybackURLProtocol.stub.configure {
       $0.mediaServers =
         #"[{"name":"Jellyfin","type":"jellyfin","enabled":true,"config":{"host":"http://127.0.0.1:1","apikey":"key"}}]"#
@@ -7519,20 +7521,43 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let service = makeService()
     let result = await service.resolveMediaServerAppURL(serverName: "Jellyfin", itemID: "e1")
     XCTAssertEqual(result, .unsupportedServer)
-    let presentation = PlaybackFailureMessage.versionFailurePresentation(
-      reason: "媒体服务器拒绝提供片源，请检查服务器状态",
-      attemptedCount: 2, libraryAppURL: result.url)
-    XCTAssertNil(presentation.libraryAppURL)
-    XCTAssertEqual(presentation.message, "已尝试全部 2 个版本，都无法播放")
+    XCTAssertNil(result.url)
+    XCTAssertEqual(
+      PlaybackFailureMessage.versionFailureMessage(reason: PlaybackFailureMessage.sourceRefused, attemptedCount: 2),
+      "已尝试全部 2 个版本，都无法播放")
 
     let nonAdmin = makeService(superUser: false)
     let nonAdminResult = await nonAdmin.resolveMediaServerAppURL(serverName: "Jellyfin", itemID: "e1")
     XCTAssertEqual(nonAdminResult, .unavailable, "旧版后端普通账号不可跳转")
-    let nonAdminPresentation = PlaybackFailureMessage.versionFailurePresentation(
-      reason: "媒体服务器拒绝提供片源，请检查服务器状态",
-      attemptedCount: 1, libraryAppURL: nonAdminResult.url)
-    XCTAssertNil(nonAdminPresentation.libraryAppURL)
-    XCTAssertEqual(nonAdminPresentation.message, "媒体服务器拒绝提供片源，请检查服务器状态")
+    XCTAssertNil(nonAdminResult.url)
+    XCTAssertEqual(
+      PlaybackFailureMessage.versionFailureMessage(reason: PlaybackFailureMessage.sourceRefused, attemptedCount: 1),
+      "媒体服务器拒绝提供片源，请检查服务器状态")
+  }
+
+  func testBackWhileResolvingLibraryLinkKeepsFailureDismissed() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator)
+    let link = DispatchSemaphore(value: 0)
+    defer { link.signal() }
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServerPlayGate = link
+      $0.mediaServerPlay = #"{"success":true,"data":{"item_id":"e1","server_id":"srv","server_type":"emby"}}"#
+    }
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.failed(.init(kind: PlaybackFailureMessage.firstFrameTimeoutKind, message: "")))
+    try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/mediaserver/play/e1") } }
+    let lookup = try XCTUnwrap(coordinator.versionFailureTaskForTesting)
+    XCTAssertEqual(coordinator.resolvingFailureMessage, "等待视频首帧超时")
+    XCTAssertNil(coordinator.failure)
+    coordinator.dismissPresentation(try XCTUnwrap(coordinator.presentation))
+    XCTAssertNil(coordinator.presentation)
+    XCTAssertNil(coordinator.resolvingFailureMessage)
+    link.signal()
+    await lookup.value
+    XCTAssertNil(coordinator.failure)
+    XCTAssertNil(coordinator.takeLibraryURLAfterDismissal())
+    XCTAssertFalse(coordinator.isBusy)
   }
 
   func testNewPlayCancelsPreviousLibraryFailureWhileResolving() async throws {
@@ -7550,11 +7575,14 @@ final class PlaybackCoordinatorTests: XCTestCase {
     session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "")))
     try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/mediaserver/play/e1") } }
     let old = try XCTUnwrap(coordinator.versionFailureTaskForTesting)
+    let pending = try XCTUnwrap(coordinator.presentation, "查询跳转链接时全屏界面仍须保留")
     PlaybackURLProtocol.stub.configure { $0.itemGate = item }
     coordinator.play(.serverItem(serverName: "emby", itemID: "e2"))
     XCTAssertTrue(coordinator.isResolving)
     link.signal()
     await old.value
+    XCTAssertNotEqual(coordinator.presentation?.id, pending.id)
+    coordinator.dismissPresentation(pending)
     XCTAssertTrue(coordinator.isResolving)
     XCTAssertNil(coordinator.failure)
     item.signal()
@@ -7824,7 +7852,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     try await waitUntil { screen.state == .error }
     XCTAssertFalse(screen.canSeek)
     XCTAssertTrue(screen.alternativeVersions.isEmpty)
-    XCTAssertNil(screen.startupCover)
+    XCTAssertFalse(screen.isWaitingForFirstFrame)
     XCTAssertNotNil(screen.interruptionMessage)
     session.saveProgress()
     screen.handlePlayerEvent(.statusChanged(.ended), generation: generation)
@@ -8494,10 +8522,9 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let engine = EngineSignalsStandIn()
     let player = AetherPlayer(signalsForTesting: engine.signals, canSeek: true, openStream: engine.openStream)
     session.usePlayerForTesting(player)
-    let view = InAppPlaybackScreen(
-      session: session, onExit: { coordinator.endSession(session, notice: $0) },
-      onSwitchItem: { coordinator.switchItem($0, in: session, completion: $1) })
+    let view = InAppPlaybackScreen(coordinator: coordinator, request: try XCTUnwrap(coordinator.presentation))
       .environmentObject(service)
+      .environmentObject(NotificationManager(manager: service.fixtureManager))
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first { $0.isKeyWindow }
     let window = UIWindow(windowScene: scene)
@@ -9163,7 +9190,6 @@ final class PlaybackCoordinatorTests: XCTestCase {
     coordinator.endCurrentSession()
     await coordinator.reporterForTesting.waitForQueued()
 
-    coordinator.failure = nil
     let retried = try await startEpisodeSession(coordinator, playbackInfo: info)
     XCTAssertEqual(retried.mediaSource.id, "main", "重试应跳过刚才 404 的坏版本并切到另一可播版本")
     XCTAssertEqual(
@@ -9433,6 +9459,10 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let chapters = [ServerChapter(name: "序幕", startSeconds: 0), ServerChapter(name: "正片", startSeconds: 600)]
     player.load(PlaybackPayload(media: .url(old)), startTime: nil, selection: TrackSelectionPolicy())
     try await signals.waitUntilEngineTakesOver(player)
+    signals.startupProgress = StartupProgress(generation: 1, checkpoint: .dispatched)
+    XCTAssertEqual(player.startupMessage, "正在连接片源")
+    signals.startupProgress = StartupProgress(generation: 1, checkpoint: .containerOpened)
+    XCTAssertEqual(player.startupMessage, "正在分析音视频流", "提示应说明容器打开后正在做的工作")
     signals.duration = 900
     signals.selectedDiscTitleID = 0
     signals.finishReading(chapters: chapters)
@@ -9449,8 +9479,11 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(player.duration, 0, "上一条目的片长不带进新载入")
     XCTAssertFalse(player.hasFirstFrame, "上一条目的首帧不算新条目的")
     XCTAssertNil(player.chapters, "上一条目的章节不带进新载入")
+    XCTAssertEqual(player.startupMessage, "正在准备播放", "新载入先显示默认提示")
 
     // 上一条目在这一轮又报了一遍：片长、首帧、光盘标题、跳转、解码方式和章节、就绪。
+    signals.startupProgress = StartupProgress(generation: 1, checkpoint: .presenting)
+    XCTAssertEqual(player.startupMessage, "正在准备播放", "上一条目迟到的首帧不能清掉新载入的提示")
     signals.duration = 1800
     signals.hasFirstFrame = true
     signals.selectedDiscTitleID = 3
@@ -9468,6 +9501,8 @@ final class PlaybackCoordinatorTests: XCTestCase {
 
     // 引擎接手后读完文件，先报片长和选中的标题，会话还没就绪、载入也没返回：读数照常显示，但不交给起播核对。
     try await signals.waitUntilEngineTakesOver(player)
+    signals.startupProgress = StartupProgress(generation: 2, checkpoint: .streamsProbed)
+    XCTAssertEqual(player.startupMessage, "正在匹配显示模式")
     signals.duration = 9000
     signals.selectedDiscTitleID = 0
     XCTAssertEqual(player.duration, 9000)
@@ -9637,9 +9672,383 @@ final class PlaybackCoordinatorTests: XCTestCase {
     await reporter.waitForQueued()
   }
 
-  /// 起播遮挡超时撤下、以及播中持续缓冲时，控制条会自动露出进度条展示加载/缓冲指示；
-  /// 短暂缓冲抖动不闪烁，用户主动收起或正在浏览补充面板时也不强行打断。
-  func testBufferingAndStartupTimeoutRevealProgressWithoutFlicker() async throws {
+  func testFailureBlocksReplayBeforePresentationAndReleasesAfterDismissal() async throws {
+    let coordinator = makeCoordinator(makeService())
+    coordinator.play(media: nil) { throw URLError(.timedOut) }
+    let request = try XCTUnwrap(coordinator.presentation)
+    await coordinator.resolveTaskForTesting?.value
+    let failure = try XCTUnwrap(coordinator.failure)
+    XCTAssertTrue(coordinator.isBusy)
+    PlaybackFocusHandoff().play(returningTo: .homeMedia(ownerID: UUID(), itemID: "m1"), on: coordinator) {
+      XCTFail("错误已经确定，尚未挂上 Alert 也要拦住起播")
+    }
+    coordinator.play(media: nil) { nil }
+    XCTAssertEqual(coordinator.presentation?.id, request.id)
+    XCTAssertEqual(coordinator.failure, failure)
+    XCTAssertNil(coordinator.resolveTaskForTesting)
+    coordinator.dismissFailure(failure.id)
+    XCTAssertNil(coordinator.presentation)
+    XCTAssertFalse(coordinator.isBusy)
+
+    coordinator.play(media: nil) { nil }
+    XCTAssertNotNil(coordinator.presentation)
+    await coordinator.resolveTaskForTesting?.value
+    XCTAssertNil(coordinator.presentation, "改为打开单集面板后不残留全屏请求")
+  }
+
+  func testFailureLinkSelectionIsDiscardedOnCancelOrExternalNavigation() async throws {
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServerPlay = #"{"success":true,"data":{"item_id":"e1","server_id":"srv","server_type":"emby"}}"#
+    }
+    for selectsLibrary in [false, true] {
+      let coordinator = makeCoordinator(makeService())
+      let session = try await startEpisodeSession(coordinator)
+      session.itemDidLoadForTesting()
+      session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "")))
+      try await waitUntil { coordinator.failure?.libraryAppURL != nil }
+      let failure = try XCTUnwrap(coordinator.failure)
+      coordinator.play(media: nil) { nil }
+      XCTAssertEqual(coordinator.failure, failure, "链接查完即拦住重播")
+      let prompt = PlaybackFailurePrompt(failure)
+      if selectsLibrary { prompt.selectLibrary() }
+      prompt.finish(on: coordinator)
+      if selectsLibrary { coordinator.stopForExternalNavigation() }
+      XCTAssertNil(coordinator.takeLibraryURLAfterDismissal())
+    }
+  }
+
+  func testMissingFirstFrameSwitchesVersionAndStopsWaitingAfterPicture() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator, playbackInfo:
+      #"{"MediaSources":[{"Id":"main","Container":"mkv"},{"Id":"alt","Container":"mkv"}]}"#)
+    defer { coordinator.endCurrentSession() }
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(
+      signalsForTesting: signals.signals, firstFrameTimeout: .milliseconds(150), openStream: signals.openStream)
+    session.usePlayerForTesting(player)
+    session.start()
+    try await signals.waitUntilEngineTakesOver(player)
+    try await Task.sleep(for: .milliseconds(260))
+    XCTAssertEqual(session.mediaSource.id, "main", "片源尚在载入，不能开始算等待首帧的时间")
+    signals.finishReading(chapters: [])
+    try await waitUntil { session.mediaSource.id == "alt" }
+    XCTAssertTrue(coordinator.session === session)
+    signals.beginReloadAfterBackgroundTeardown()
+    session.start()
+    try await signals.waitUntilEngineTakesOver(player)
+    signals.finishReading(chapters: [])
+    signals.hasFirstFrame = true
+    try await Task.sleep(for: .milliseconds(300))
+    XCTAssertNotNil(player.firstFrameAt)
+    XCTAssertTrue(coordinator.session === session)
+    XCTAssertNil(coordinator.failure)
+  }
+
+  func testMissingFirstFrameOnLastVersionStopsPlaybackAndReportsFailure() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator)
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(
+      signalsForTesting: signals.signals, firstFrameTimeout: .milliseconds(100), openStream: signals.openStream)
+    session.usePlayerForTesting(player)
+    session.start()
+    try await signals.waitUntilEngineTakesOver(player)
+    signals.finishReading(chapters: [])
+    try await waitUntil { coordinator.failure != nil }
+    XCTAssertEqual(coordinator.failure?.message, "等待视频首帧超时")
+    XCTAssertNil(coordinator.session)
+    XCTAssertTrue(session.isStopped)
+    XCTAssertTrue(coordinator.isBusy)
+  }
+
+  func testReadyRemoteHLSWaitingForFirstSegmentTimesOutWhileLoading() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator)
+    defer { coordinator.endCurrentSession() }
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(
+      signalsForTesting: signals.signals, firstFrameTimeout: .milliseconds(150), openStream: { _ in })
+    session.usePlayerForTesting(player)
+    session.start()
+    try await waitUntil { player.loadReturnedAt != nil }
+    signals.settleRoute(chapters: [], route: .remoteBypass)
+    try await Task.sleep(for: .milliseconds(260))
+    XCTAssertTrue(coordinator.session === session, "AVPlayer 尚未就绪，不能按首帧超时处理")
+    signals.becomeReadyWhileLoading()
+    XCTAssertEqual(player.status, .loading)
+    try await waitUntil { coordinator.failure != nil }
+    XCTAssertEqual(coordinator.failure?.message, "等待视频首帧超时")
+    XCTAssertTrue(session.isStopped)
+  }
+
+  func testLoadingRouteChangeDoesNotApplyRemoteHLSDeadlineToLoopback() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator)
+    defer { coordinator.endCurrentSession() }
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(
+      signalsForTesting: signals.signals, firstFrameTimeout: .milliseconds(200), openStream: signals.openStream)
+    session.usePlayerForTesting(player)
+    session.start()
+    try await signals.waitUntilEngineTakesOver(player)
+    signals.settleRoute(chapters: [], route: .remoteBypass)
+    signals.becomeReadyWhileLoading()
+    try await waitUntil { player.loadReturnedAt != nil }
+    signals.settleRoute(chapters: [], route: .loopback)
+    try await Task.sleep(for: .milliseconds(350))
+    XCTAssertTrue(coordinator.session === session)
+    XCTAssertNil(coordinator.failure)
+    signals.publishTransport(.playing)
+    signals.hasFirstFrame = true
+    XCTAssertTrue(player.hasFirstFrame)
+  }
+
+  func testReloadWithoutNewFrameInterruptsPlaybackAndKeepsOriginalFirstFrameTime() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator)
+    defer { coordinator.endCurrentSession() }
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(
+      signalsForTesting: signals.signals, firstFrameTimeout: .milliseconds(150), openStream: signals.openStream)
+    session.usePlayerForTesting(player)
+    session.start()
+    try await signals.waitUntilEngineTakesOver(player)
+    signals.finishReading(chapters: [])
+    signals.hasFirstFrame = true
+    try await waitUntil { player.loadReturnedAt != nil }
+    let firstFrame = try XCTUnwrap(player.firstFrameAt)
+    session.handleCurrent(.positionConfirmed(42, isPlaying: true))
+
+    signals.beginReloadAfterBackgroundTeardown()
+    signals.hasFirstFrame = false
+    signals.finishReopen(chapters: [])
+    XCTAssertFalse(player.hasFirstFrame)
+    XCTAssertEqual(player.firstFrameAt, firstFrame)
+    try await waitUntil { session.interruption != nil }
+    XCTAssertEqual(session.interruption?.message, "等待视频首帧超时")
+    XCTAssertEqual(session.interruption?.position, 42)
+    XCTAssertTrue(coordinator.session === session, "已经播过的条目应留在中断面板，允许用户重试")
+    XCTAssertNil(coordinator.failure)
+  }
+
+  func testStartupFadesFromPresentingPage() async throws {
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    let root = Color.white.ignoresSafeArea()
+      .playbackPresentation(coordinator)
+      .environmentObject(service)
+      .environmentObject(NotificationManager(manager: service.fixtureManager))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let host = UIHostingController(rootView: root)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    let gate = AsyncStream<Void>.makeStream()
+    defer {
+      gate.continuation.finish()
+      coordinator.stopForExternalNavigation()
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    format.preferredRange = .standard
+    // 采样远离转圈的一个点，检查发起页实际从白色过渡到黑色。
+    let renderer = UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1), format: format)
+    func brightness() throws -> Int {
+      let image = renderer.image { _ in
+        window.drawHierarchy(in: window.bounds.offsetBy(dx: -300, dy: -300), afterScreenUpdates: false)
+      }
+      let data = try XCTUnwrap(image.cgImage?.dataProvider?.data)
+      let bytes = try XCTUnwrap(CFDataGetBytePtr(data))
+      return Int(bytes[1])
+    }
+    try await Task.sleep(for: .milliseconds(160))
+    XCTAssertGreaterThan(try brightness(), 240)
+    coordinator.play(media: nil) {
+      for await _ in gate.stream { break }
+      return nil
+    }
+    try await waitUntil { host.presentedViewController?.viewIfLoaded?.window != nil }
+    let start = ContinuousClock.now
+    var samples: [Int] = []
+    repeat {
+      try await Task.sleep(for: .milliseconds(30))
+      samples.append(try brightness())
+    } while start.duration(to: .now) < .milliseconds(525)
+    let faded = samples.contains { (10...245).contains($0) }
+    XCTAssertEqual(faded, !UIAccessibility.isReduceMotionEnabled, "起播应按减弱动态效果设置过渡，亮度采样 \(samples)")
+    XCTAssertLessThan(try brightness(), 10)
+  }
+
+  /// 从等待播放目标开始就全屏。解析完成、播放器接手和最终错误弹窗必须属于同一控制器。
+  func testOnePresentationFromResolutionThroughStartupFailure() async throws {
+    try await checkStartupFailure(status: 403)
+  }
+
+  func testOnePresentationWhileResolvingFailedSTRMLibraryLink() async throws {
+    try await checkStartupFailure(status: 500)
+  }
+
+  private func checkStartupFailure(status: Int) async throws {
+    configureMovie(playbackInfo:
+      #"{"PlaySessionId":"ps","MediaSources":[{"Id":"src","Container":"mkv","Protocol":"Http","MediaStreams":[{"Type":"Video","Width":1920}]}]}"#)
+    let link = DispatchSemaphore(value: 0)
+    defer { link.signal() }
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServerPlayGate = link
+      $0.mediaServerPlay = #"{"success":true,"data":{"item_id":"m1","server_id":"srv","server_type":"emby"}}"#
+    }
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals, canSeek: true, openStream: signals.openStream)
+    let install = coordinator.$phase.sink { phase in
+      if case .playing(let session) = phase { session.usePlayerForTesting(player) }
+    }
+    var opened: [URL] = []
+    let root = Button("播放") {}
+      .playbackPresentation(coordinator)
+      .environment(\.openURL, OpenURLAction { url in
+        XCTAssertNil(coordinator.presentation)
+        XCTAssertFalse(coordinator.isBusy)
+        opened.append(url)
+        return .handled
+      })
+      .environmentObject(service)
+      .environmentObject(NotificationManager(manager: service.fixtureManager))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first { $0.isKeyWindow }
+    let window = UIWindow(windowScene: scene)
+    let host = UIHostingController(rootView: root)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    let gate = AsyncStream<Void>.makeStream()
+    defer {
+      gate.continuation.finish()
+      install.cancel()
+      coordinator.stopForExternalNavigation()
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    try await waitUntil { host.view.window != nil }
+    coordinator.play(media: nil) {
+      for await _ in gate.stream { break }
+      return .serverItem(serverName: "emby", itemID: "m1")
+    }
+    let request = try XCTUnwrap(coordinator.presentation)
+    try await waitUntil { host.presentedViewController?.viewIfLoaded?.window != nil }
+    let fullScreen = try XCTUnwrap(host.presentedViewController)
+    XCTAssertNil(coordinator.session)
+    gate.continuation.finish()
+    try await signals.waitUntilEngineTakesOver(player)
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertTrue(host.presentedViewController === fullScreen)
+    XCTAssertEqual(coordinator.presentation?.id, request.id)
+    signals.startupProgress = .init(generation: 1, checkpoint: .routed)
+    XCTAssertEqual(player.startupMessage, "正在准备播放", "引擎仍可能在原生路线重新取流")
+    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: status, message: "")))
+    let remoteFailure = "媒体服务器暂时读不到这个 STRM 指向的地址，请稍后再试"
+    if status == 500 {
+      try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/mediaserver/play/m1") } }
+      XCTAssertEqual(coordinator.resolvingFailureMessage, remoteFailure)
+      XCTAssertNil(coordinator.session)
+      XCTAssertNil(coordinator.failure)
+      XCTAssertEqual(coordinator.presentation?.id, request.id)
+      XCTAssertTrue(host.presentedViewController === fullScreen)
+      XCTAssertNil(fullScreen.presentedViewController)
+      link.signal()
+    }
+    try await waitUntil { fullScreen.presentedViewController != nil }
+    XCTAssertNil(coordinator.resolvingFailureMessage)
+    if status == 500 {
+      XCTAssertEqual(coordinator.failure?.message, remoteFailure)
+      XCTAssertNotNil(coordinator.failure?.libraryAppURL)
+    }
+    XCTAssertNil(coordinator.session)
+    XCTAssertNotNil(coordinator.failure)
+    XCTAssertTrue(host.presentedViewController === fullScreen, "先在原全屏界面弹错，不能露出发起页")
+    XCTAssertEqual(coordinator.presentation?.id, request.id)
+
+    // 错误弹窗还在，重复起播不得创建另一个会话。通过真实播放入口检查弹窗和播放器归属。
+    let alert = try XCTUnwrap(fullScreen.presentedViewController)
+    try await waitUntil { alert.viewIfLoaded?.window != nil && !alert.isBeingPresented }
+    let failed = try XCTUnwrap(coordinator.failure)
+    let retry = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
+    let nextEngine = EngineSignalsStandIn()
+    let nextPlayer = AetherPlayer(signalsForTesting: nextEngine.signals, canSeek: true, openStream: nextEngine.openStream)
+    install.cancel()
+    let nextInstall = coordinator.$phase.sink { phase in
+      if case .playing(let next) = phase { next.usePlayerForTesting(nextPlayer) }
+    }
+    defer { nextInstall.cancel() }
+    let handoff = PlaybackFocusHandoff()
+    handoff.play(returningTo: .homeMedia(ownerID: UUID(), itemID: "m1"), on: coordinator) {
+      XCTFail("失败弹窗不能让底层起播控件接走焦点")
+    }
+    coordinator.play(retry)
+    XCTAssertNil(coordinator.resolveTaskForTesting, "失败弹窗未收起时不能接受新的播放请求")
+    XCTAssertNil(nextEngine.requestedAutoplay)
+    XCTAssertNil(coordinator.session)
+    XCTAssertEqual(coordinator.failure?.id, failed.id)
+    XCTAssertEqual(coordinator.presentation?.id, request.id)
+    XCTAssertTrue(fullScreen.presentedViewController === alert)
+    let prompt = PlaybackFailurePrompt(failed)
+    XCTAssertTrue(opened.isEmpty)
+    prompt.finish(on: coordinator)
+    // tvOS 可以先收 Alert 再执行按钮。选择仍须传到外层全屏的 onDismiss。
+    if status == 500 { prompt.selectLibrary() }
+    XCTAssertTrue(opened.isEmpty, "弹窗退场时只记录选择，跳转要等全屏收起")
+    try await waitUntil { host.presentedViewController == nil }
+    if status == 500 {
+      try await waitUntil { !opened.isEmpty }
+      XCTAssertEqual(opened, [try XCTUnwrap(failed.libraryAppURL)])
+    } else {
+      XCTAssertTrue(opened.isEmpty)
+    }
+    XCTAssertNil(coordinator.takeLibraryURLAfterDismissal())
+    XCTAssertNil(coordinator.presentation)
+    XCTAssertNil(coordinator.failure)
+
+    coordinator.play(retry)
+    try await nextEngine.waitUntilEngineTakesOver(nextPlayer)
+    XCTAssertNotEqual(coordinator.presentation?.id, request.id)
+    XCTAssertNotNil(coordinator.session)
+    XCTAssertTrue(nextEngine.requestedAutoplay == true)
+    prompt.finish(on: coordinator)
+    XCTAssertNotNil(coordinator.session, "旧弹窗的晚到回调不能收掉新播放")
+    XCTAssertNil(coordinator.takeLibraryURLAfterDismissal())
+    XCTAssertNil(alert.viewIfLoaded?.window)
+    XCTAssertNil(host.presentedViewController?.presentedViewController, "再次起播不应带出旧的失败弹窗")
+  }
+
+  func testCancelDuringResolutionAndLateDismissalDoNotStopNextPlay() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let gate = AsyncStream<Void>.makeStream()
+    defer { gate.continuation.finish(); coordinator.stopForExternalNavigation() }
+    coordinator.play(media: nil) {
+      for await _ in gate.stream { break }
+      return nil
+    }
+    let first = try XCTUnwrap(coordinator.presentation)
+    let task = try XCTUnwrap(coordinator.resolveTaskForTesting)
+    coordinator.dismissPresentation(first)
+    XCTAssertTrue(task.isCancelled)
+    XCTAssertNil(coordinator.presentation)
+    coordinator.play(media: nil) { nil }
+    let next = try XCTUnwrap(coordinator.presentation)
+    coordinator.dismissPresentation(first)
+    XCTAssertNotEqual(first.id, next.id)
+    XCTAssertEqual(coordinator.presentation?.id, next.id)
+    await coordinator.resolveTaskForTesting?.value
+    XCTAssertNil(coordinator.presentation)
+  }
+
+  /// 首帧前保持转圈。出画后只在持续缓冲时露出进度条，短暂抖动不打断操作。
+  func testStartupWaitsForPictureAndBufferingRevealsProgressWithoutFlicker() async throws {
     let coordinator = makeCoordinator(makeService())
     let reporter = coordinator.reporterForTesting
     let session = try await startEpisodeSession(coordinator)
@@ -9647,12 +10056,8 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let signals = EngineSignalsStandIn()
     let player = AetherPlayer(signalsForTesting: signals.signals)
     session.usePlayerForTesting(player)
-    let shortStartup = DisplayModeGate.Timing(
-      loadingResumeDelay: .milliseconds(20), blankLimit: .milliseconds(40),
-      loadingTimeout: .milliseconds(50), poll: .milliseconds(10))
     let screen = MediaSession(
       session: session,
-      startupTiming: shortStartup,
       onExit: { _ in coordinator.endSession(session) },
       onSwitchItem: { _, completion in completion(.discarded) })
     let viewState = VideoPlayer.ViewState(activityIndicatorDelay: .milliseconds(60))
@@ -9664,16 +10069,16 @@ final class PlaybackCoordinatorTests: XCTestCase {
     }
 
     screen.start()
-    XCTAssertNotNil(screen.startupCover)
+    XCTAssertTrue(screen.isWaitingForFirstFrame)
     XCTAssertEqual(viewState.presentation, .hidden, "起播遮挡未撤前不提前露出进度条")
 
-    // 起播遮挡超时撤下但播放器仍在加载：立刻接管并露出进度条转圈。
-    try await waitUntil { screen.startupCover == nil && viewState.presentation == .progress }
-
-    // 起播就绪并收起控制条。
     try await signals.waitUntilEngineTakesOver(player)
     signals.finishReading(chapters: [])
     try await waitUntil { screen.state == .playback && screen.activity == nil }
+    XCTAssertTrue(screen.isWaitingForFirstFrame, "已报告播放但仍无首帧，不能提前撤掉起播界面")
+    XCTAssertEqual(viewState.presentation, .hidden)
+    signals.hasFirstFrame = true
+    try await waitUntil { !screen.isWaitingForFirstFrame }
     viewState.hideControls(autoHideAt: nil)
     XCTAssertEqual(viewState.presentation, .hidden)
 
@@ -9722,9 +10127,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let coordinator = makeCoordinator(makeService())
     let reporter = coordinator.reporterForTesting
     let session = try await startEpisodeSession(coordinator)
-    let (screen, signals) = try await startScreenWithEngineStandIn(
-      session,
-      startupTiming: .init(loadingResumeDelay: .milliseconds(20), blankLimit: .milliseconds(40), loadingTimeout: .seconds(5), poll: .milliseconds(10)))
+    let (screen, signals) = try await startScreenWithEngineStandIn(session)
     let viewState = VideoPlayer.ViewState()
     let container = VideoPlayer.UIContainerViewController(
       apiService: try XCTUnwrap(session.scope.apiService),
@@ -9751,7 +10154,9 @@ final class PlaybackCoordinatorTests: XCTestCase {
     container.view.layoutIfNeeded()
     try await Task.sleep(for: .milliseconds(50))
 
-    XCTAssertNotNil(screen.startupCover)
+    signals.startupProgress = StartupProgress(generation: 1, checkpoint: .ready)
+    XCTAssertEqual(screen.enginePlayer.startupMessage, "正在等待首帧")
+    XCTAssertTrue(screen.isWaitingForFirstFrame)
     XCTAssertEqual(viewState.presentation, .hidden, "起播遮挡未撤前不应提前进入控制条")
     XCTAssertFalse(container.view.isUserInteractionEnabled, "起播遮挡期间底层容器不得接收焦点或交互")
     XCTAssertTrue(container.view.accessibilityElementsHidden, "起播遮挡期间底层容器应退出无障碍树")
@@ -9760,10 +10165,16 @@ final class PlaybackCoordinatorTests: XCTestCase {
     viewState.revealInitialControlsIfNeeded()
     XCTAssertEqual(viewState.presentation, .hidden)
 
-    // 首帧就绪后遮挡撤下：恢复容器交互，首次展示控制条并请求聚焦进度条。
-    signals.finishReading(chapters: [])
+    // 首帧可以先于播放放行到达。这时只留转圈，控制条仍不可见。
     signals.hasFirstFrame = true
-    try await waitUntil { screen.state == .playback && screen.activity == nil && screen.startupCover == nil }
+    signals.startupProgress = StartupProgress(generation: 1, checkpoint: .presenting)
+    XCTAssertNil(screen.enginePlayer.startupMessage, "首帧就绪后不再显示阶段文字")
+    XCTAssertTrue(screen.isWaitingForFirstFrame)
+    XCTAssertEqual(viewState.presentation, .hidden)
+
+    // 播放放行后撤下遮挡，恢复容器交互，首次展示控制条并请求聚焦进度条。
+    signals.finishReading(chapters: [])
+    try await waitUntil { screen.state == .playback && screen.activity == nil && !screen.isWaitingForFirstFrame }
     container.syncCoveredState()
     XCTAssertTrue(container.view.isUserInteractionEnabled)
     XCTAssertFalse(container.view.accessibilityElementsHidden)
@@ -9942,63 +10353,35 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertTrue(screen.isStopped, "弹窗消失后新按键可以正常退出")
   }
 
-  /// 起播遮挡超时（仍在加载）或起播期被中断时，首次展示逻辑不得把 `.progress` 或 `.hidden` 改写成完整控制条。
-  func testInitialControlsRevealRespectsStartupTimeoutAndInterruption() async throws {
-    // 1. 遮挡超时撤下但播放器仍在加载：保持 `progressReveal` 露出的 `.progress`，不改成 `.controls`。
-    do {
-      let coordinator = makeCoordinator(makeService())
-      let reporter = coordinator.reporterForTesting
-      let session = try await startEpisodeSession(coordinator)
-      let (screen, _) = try await startScreenWithEngineStandIn(
-        session,
-        startupTiming: .init(loadingResumeDelay: .milliseconds(20), blankLimit: .milliseconds(40), loadingTimeout: .milliseconds(50), poll: .milliseconds(10)))
-      let viewState = VideoPlayer.ViewState(activityIndicatorDelay: .milliseconds(60))
-      viewState.connect(mediaSession: screen)
-      defer {
-        viewState.disconnect()
-        screen.stop()
-        coordinator.endCurrentSession()
-      }
-
-      try await waitUntil { screen.startupCover == nil && viewState.presentation == .progress }
-      viewState.revealInitialControlsIfNeeded()
-      XCTAssertEqual(viewState.presentation, .progress, "遮挡超时后仍在加载，应保留仅进度条加载态")
-      await reporter.waitForQueued()
+  func testInitialControlsStayHiddenDuringInterruption() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let reporter = coordinator.reporterForTesting
+    let session = try await startEpisodeSession(coordinator)
+    let (screen, _) = try await startScreenWithEngineStandIn(session)
+    let viewState = VideoPlayer.ViewState()
+    let container = VideoPlayer.UIContainerViewController(
+      apiService: try XCTUnwrap(session.scope.apiService),
+      viewState: viewState,
+      mediaSession: screen,
+      videoSize: { .zero },
+      player: { _ in Color.black.eraseToAnyView() },
+      playbackControls: Color.clear.eraseToAnyView()
+    )
+    defer {
+      viewState.disconnect()
+      screen.stop()
+      coordinator.endCurrentSession()
     }
 
-    // 2. 起播遮挡期间触发中断：撤下遮挡但存在中断弹窗，容器继续禁用且控制层保持隐藏。
-    do {
-      let coordinator = makeCoordinator(makeService())
-      let reporter = coordinator.reporterForTesting
-      let session = try await startEpisodeSession(coordinator)
-      let (screen, _) = try await startScreenWithEngineStandIn(
-        session,
-        startupTiming: .init(loadingTimeout: .seconds(5), poll: .milliseconds(10)))
-      let viewState = VideoPlayer.ViewState()
-      let container = VideoPlayer.UIContainerViewController(
-        apiService: try XCTUnwrap(session.scope.apiService),
-        viewState: viewState,
-        mediaSession: screen,
-        videoSize: { .zero },
-        player: { _ in Color.black.eraseToAnyView() },
-        playbackControls: Color.clear.eraseToAnyView()
-      )
-      defer {
-        viewState.disconnect()
-        screen.stop()
-        coordinator.endCurrentSession()
-      }
-
-      session.onInterruption?(.interrupted("模拟中断"))
-      XCTAssertNil(screen.startupCover)
-      XCTAssertNotNil(screen.interruptionMessage)
-      container.syncCoveredState()
-      viewState.revealInitialControlsIfNeeded()
-      XCTAssertEqual(viewState.presentation, .hidden, "中断期间不得弹出控制条")
-      XCTAssertFalse(container.view.isUserInteractionEnabled, "中断期间底层容器保持禁用")
-      XCTAssertTrue(container.view.accessibilityElementsHidden)
-      await reporter.waitForQueued()
-    }
+    session.onInterruption?(.interrupted("模拟中断"))
+    XCTAssertFalse(screen.isWaitingForFirstFrame)
+    XCTAssertNotNil(screen.interruptionMessage)
+    container.syncCoveredState()
+    viewState.revealInitialControlsIfNeeded()
+    XCTAssertEqual(viewState.presentation, .hidden, "中断期间不得弹出控制条")
+    XCTAssertFalse(container.view.isUserInteractionEnabled, "中断期间底层容器保持禁用")
+    XCTAssertTrue(container.view.accessibilityElementsHidden)
+    await reporter.waitForQueued()
   }
 
   /// 播放器尚未可跳转（`canSeek == false`）时，进度条仍保留可聚焦并立即接住焦点请求，同时拖动本身仍被 `canSeek` 拦截。
@@ -10006,9 +10389,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let coordinator = makeCoordinator(makeService())
     let reporter = coordinator.reporterForTesting
     let session = try await startEpisodeSession(coordinator)
-    let (screen, _) = try await startScreenWithEngineStandIn(
-      session,
-      startupTiming: .init(loadingTimeout: .seconds(5), poll: .milliseconds(10)))
+    let (screen, _) = try await startScreenWithEngineStandIn(session)
     let viewState = VideoPlayer.ViewState()
     viewState.connect(mediaSession: screen)
     defer {
@@ -10069,29 +10450,6 @@ final class PlaybackCoordinatorTests: XCTestCase {
 
   /// 用真实 `.fullScreenCover` + `InAppPlaybackScreen`（含字幕轨）走起播遮挡揭开全链路，检查真实焦点落点。
   private func assertStartupRevealFocusesProgressBar(canSeek: Bool) async throws {
-    struct RootHost: View {
-      @State var presented: PlaybackSession?
-      let session: PlaybackSession
-
-      var body: some View {
-        Button("起播") { presented = session }
-          .fullScreenCover(item: $presented) { active in
-            InAppPlaybackScreen(
-              session: active,
-              onExit: { _ in presented = nil },
-              onSwitchItem: { _, completion in completion(.discarded) }
-            )
-          }
-          .onAppear {
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) {
-              presented = session
-            }
-          }
-      }
-    }
-
     configureMovie(
       playbackInfo:
         #"{"PlaySessionId":"ps1","MediaSources":[{"Id":"src1","ItemId":"m1","Container":"mkv","Protocol":"File","MediaStreams":[],"Chapters":[]}]}"#
@@ -10107,9 +10465,12 @@ final class PlaybackCoordinatorTests: XCTestCase {
 
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first { $0.isKeyWindow }
+    let service = try XCTUnwrap(session.scope.apiService)
     let host = UIHostingController(
-      rootView: RootHost(session: session)
-        .environmentObject(try XCTUnwrap(session.scope.apiService)))
+      rootView: Button("起播") {}
+        .playbackPresentation(coordinator)
+        .environmentObject(service)
+        .environmentObject(NotificationManager(manager: service.fixtureManager)))
     let window = UIWindow(windowScene: scene)
     window.frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
     window.rootViewController = host
@@ -10144,7 +10505,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     }
 
     // 起播遮挡期间：控制条尚未展开，容器禁用。
-    XCTAssertNotNil(screen.startupCover)
+    XCTAssertTrue(screen.isWaitingForFirstFrame)
     XCTAssertEqual(viewState.presentation, .hidden)
     XCTAssertFalse(container.view.isUserInteractionEnabled)
 
@@ -10153,7 +10514,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     ]
     signals.finishReading(chapters: [])
     signals.hasFirstFrame = true
-    try await waitUntil { screen.state == .playback && screen.startupCover == nil }
+    try await waitUntil { screen.state == .playback && !screen.isWaitingForFirstFrame }
     XCTAssertEqual(screen.canSeek, canSeek)
 
     try await waitUntil { viewState.isProgressBarFocused }
@@ -10168,11 +10529,12 @@ final class PlaybackCoordinatorTests: XCTestCase {
   func testEngineSeekWithoutPendingUserSeekUpdatesActivity() async throws {
     let coordinator = makeCoordinator(makeService())
     let session = try await startEpisodeSession(coordinator)
-    let (screen, signals) = try await startScreenWithEngineStandIn(session, startupTiming: .init(loadingTimeout: .zero))
+    let (screen, signals) = try await startScreenWithEngineStandIn(session)
     let viewState = VideoPlayer.ViewState(activityIndicatorDelay: .zero)
     viewState.connect(mediaSession: screen)
     signals.finishReading(chapters: [])
-    try await waitUntil { screen.state == .playback && screen.activity == nil && screen.startupCover == nil }
+    signals.hasFirstFrame = true
+    try await waitUntil { screen.state == .playback && screen.activity == nil && !screen.isWaitingForFirstFrame }
     signals.isSeeking = true
     try await waitUntil { viewState.showsSeekingIndicator }
     XCTAssertFalse(screen.isSeeking, "没有用户发起的待处理跳转")
@@ -10223,7 +10585,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     }
 
     screen.start()
-    try await waitUntil { screen.state == .playback && screen.canSeek && screen.startupCover == nil }
+    try await waitUntil { screen.state == .playback && screen.canSeek && !screen.isWaitingForFirstFrame }
     XCTAssertFalse(slowViewState.showsSeekingIndicator)
 
     // 真实跳转经 80ms 合并窗与引擎 seek，在 30ms 延迟阈值后会触发慢跳转转圈，落定后自动清掉。
@@ -11810,7 +12172,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(coordinator.session, "不换成日期对不上的那份")
     XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.contains("/Items/x-date/PlaybackInfo") })
 
-    coordinator.failure = nil
+    coordinator.dismissFailure(try XCTUnwrap(coordinator.failure).id)
     await run(coordinator, .episode(try queued(0), accepting: .numberMatches))
     XCTAssertEqual(coordinator.session?.item.id, "x-date", "用户在面板里看过说明后才试它")
     coordinator.endCurrentSession()
@@ -12012,7 +12374,7 @@ extension PlaybackCoordinatorTests {
       PlaybackURLProtocol.stub.requests().contains { $0.url.path.contains("/Items/c1/PlaybackInfo") },
       "没给编号冲突的许可，冲突的那份一次都不试")
 
-    coordinator.failure = nil
+    coordinator.dismissFailure(try XCTUnwrap(coordinator.failure).id)
     let reshownList = await coordinator.episodeAvailability(
       for: [try groupEpisode(0)], context: context(), forceRefresh: true)
     let reshown = try XCTUnwrap(reshownList?.first)
@@ -12122,7 +12484,7 @@ extension PlaybackCoordinatorTests {
       PlaybackURLProtocol.stub.requests().contains { $0.url.path.contains("/Items/c1/PlaybackInfo") },
       "编号换成冲突的以后，没有冲突许可就不播")
 
-    coordinator.failure = nil
+    coordinator.dismissFailure(try XCTUnwrap(coordinator.failure).id)
     let reshownList = await coordinator.episodeAvailability(for: [try groupEpisode(0)], context: context())
     let reshown = try XCTUnwrap(reshownList?.first)
     let conflictAcceptance = EpisodeEntry(availability: reshown, trialBlock: nil).panelPlaybackAcceptance
@@ -14006,6 +14368,7 @@ extension PlaybackCoordinatorTests {
     await run(coordinator, .episode(try queued(1), accepting: .numberMatches))
     XCTAssertNil(coordinator.session)
     XCTAssertEqual(coordinator.failure?.message, "服务器上没有这一集", "没有这集应有提示")
+    coordinator.dismissFailure(try XCTUnwrap(coordinator.failure).id)
     await run(coordinator, .episode(try queued(1), accepting: .numberMatches))
     XCTAssertNotNil(coordinator.failure, "第二按也应有提示")
   }
@@ -14186,6 +14549,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(
       coordinator.failure?.message, "媒体服务器“emby”连接失败：https 证书不受信任或加密连接失败，请换受信任的证书或改用内网地址")
 
+    coordinator.dismissFailure(try XCTUnwrap(coordinator.failure).id)
     PlaybackURLProtocol.stub.configure {
       $0.certificateErrorHosts = []
       $0.htmlHosts = [Self.lan]
@@ -15715,7 +16079,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(coordinator.bindingConfirmation)
     XCTAssertTrue(playbackTokens("/PlaybackInfo").isEmpty)
     guard coordinator.failure != nil else { return XCTFail("换人后应中止旧的自动选集") }
-    coordinator.failure = nil
+    coordinator.dismissFailure(try XCTUnwrap(coordinator.failure).id)
     try await waitUntil {
       guard case .play(.episode(let fresh, _))? = model.seriesPlayAction?.action else { return false }
       return fresh.episode.tmdbEpisodeID == 11
@@ -15764,7 +16128,7 @@ extension PlaybackCoordinatorTests {
     _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
     coordinator.respondToBindingWarning(alert.id, continuePlaying: true)
     XCTAssertNil(coordinator.session)
-    XCTAssertFalse(coordinator.isBusy)
+    XCTAssertTrue(coordinator.isBusy, "失败提示未关闭前仍保留这次全屏请求")
     XCTAssertNotNil(coordinator.failure)
     XCTAssertGreaterThan(model.seriesProgressLoadCountForTesting, reads)
     XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.contains("/Sessions/") })
@@ -15836,7 +16200,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(coordinator.failure?.message, PlaybackServerPool.CatalogChange.superseded.errorDescription)
     XCTAssertTrue(playbackTokens("/PlaybackInfo").isEmpty)
     // 重算完成只更新按钮。用户再按一次才播新服的文件。
-    coordinator.failure = nil
+    coordinator.dismissFailure(try XCTUnwrap(coordinator.failure).id)
     try await waitUntil { Self.judgedServerFileID(model, server: name) == "new-file" }
     XCTAssertNil(coordinator.session)
     model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
@@ -16247,6 +16611,18 @@ extension PlaybackCoordinatorTests {
     viewModel.cancelForPop()
   }
 
+  private struct EpisodeShelfHost: View {
+    @ObservedObject var viewModel: MediaDetailViewModel
+
+    var body: some View {
+      MediaDetailEpisodesView(
+        media: viewModel.detail, tmdbID: 100, subscriptionSeasons: nil, playback: viewModel.episodePlayback,
+        rowHint: viewModel.episodeRowHint, panelRequest: viewModel.episodePanelRequest,
+        defaultSeasons: viewModel.episodeSeasons, allowsRequests: true, isContentVisible: true,
+        showsHeader: true, onExpand: { _ in })
+    }
+  }
+
   func testHeaderPlayPressedBeforeWatchProgressLoadsFollowsTheContinueDecision() async throws {
     // 观看进度还没读完时按头部「播放」：不按服务器的观看记录直接播看到一半的那份（编号 999，不是第 2 集），
     // 先显示正在准备播放，读完按结论打开第 2 集的面板。
@@ -16255,6 +16631,12 @@ extension PlaybackCoordinatorTests {
       Self.watchedEpisode("e1", episode: 1, tmdb: 11, played: true),
       Self.watchedEpisode("e2", episode: 2, tmdb: 999, position: 1800)
     ) {
+      // 只有第 2 集的面板有需要纵向滚动的简介，借此识别窗口里实际呈现的内容。
+      let overview = String(repeating: "第二集的剧情简介。", count: 120)
+      $0.tmdbEpisodes["/api/v1/tmdb/100/1"] = """
+        [{"id":11,"season_number":1,"episode_number":1},
+         {"id":12,"season_number":1,"episode_number":2,"overview":"\(overview)"}]
+        """
       $0.episodesGates[Self.lan] = gate
       $0.items["\(Self.lan)|e2"] = Self.watchedEpisode("e2", episode: 2, tmdb: 999, position: 1800)
       $0.playbackInfo = Self.playbackInfo()
@@ -16262,15 +16644,51 @@ extension PlaybackCoordinatorTests {
     try await waitUntil { viewModel.inAppPlaybackTarget != nil }
     XCTAssertNil(viewModel.seriesPlayAction, "观看进度还没读完")
     let coordinator = service.sessionScope.playbackCoordinator
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let root = EpisodeShelfHost(viewModel: viewModel)
+      .playbackPresentation(coordinator)
+      .environmentObject(service)
+      .environmentObject(NotificationManager(manager: service.fixtureManager))
+    let host = UIHostingController(rootView: root)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      for _ in 0..<20 { gate.signal() }
+      viewModel.cancelForPop()
+      host.dismiss(animated: false)
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    try await waitUntil { host.view.window != nil }
     viewModel.playFromHeader(try XCTUnwrap(viewModel.inAppPlaybackTarget))
     XCTAssertTrue(coordinator.isResolving, "先显示正在准备播放")
 
+    try await waitUntil {
+      guard let cover = host.presentedViewController else { return false }
+      return cover.viewIfLoaded?.window != nil && !cover.isBeingPresented
+    }
+    func showsEpisodeOverview(_ view: UIView) -> Bool {
+      guard view.window === window, !view.isHidden, view.alpha > 0 else { return false }
+      if let scroll = view as? UIScrollView, !scroll.bounds.isEmpty,
+        scroll.contentSize.height > scroll.bounds.height { return true }
+      return view.subviews.contains { showsEpisodeOverview($0) }
+    }
+    XCTAssertFalse(showsEpisodeOverview(try XCTUnwrap(host.presentedViewController?.viewIfLoaded)))
     for _ in 0..<20 { gate.signal() }
     try await waitUntil { viewModel.episodePanelRequest != nil }
     XCTAssertEqual(viewModel.episodePanelRequest?.hint, EpisodeRowHint(season: 1, tmdbEpisodeID: 12, episodeNumber: 2))
     try await waitUntil { !coordinator.isBusy }
     XCTAssertNil(coordinator.session, "不播编号对不上的那份")
-    viewModel.cancelForPop()
+    XCTAssertNil(coordinator.presentation)
+    // tvOS 可以复用呈现控制器。验证第 2 集简介已经出现在窗口内。
+    try await waitUntil {
+      guard let panel = host.presentedViewController, !panel.isBeingPresented, !panel.isBeingDismissed,
+        let view = panel.viewIfLoaded else { return false }
+      return showsEpisodeOverview(view)
+    }
   }
 
   func testHeaderPlayPressedWhileWatchProgressRereadsWaitsForTheNewDecision() async throws {
@@ -16794,7 +17212,7 @@ extension PlaybackCoordinatorTests {
     viewModel.playFromHeader(try XCTUnwrap(viewModel.inAppPlaybackTarget))
     try await waitUntil { coordinator.failure != nil }
     XCTAssertTrue(coordinator.failure?.message.contains("读不到这部剧在媒体服务器上的观看记录") == true)
-    XCTAssertFalse(coordinator.isBusy)
+    XCTAssertTrue(coordinator.isBusy, "失败提示未关闭前仍保留这次全屏请求")
     XCTAssertNil(coordinator.session)
     viewModel.cancelForPop()
   }
@@ -18657,7 +19075,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertNotNil(coordinator.failure)
     XCTAssertTrue(playbackTokens("/PlaybackInfo").isEmpty)
 
-    coordinator.failure = nil
+    coordinator.dismissFailure(try XCTUnwrap(coordinator.failure).id)
     try await replaceLibraryServer(coordinator)
     model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
     await coordinator.resolveTaskForTesting?.value
@@ -19019,7 +19437,7 @@ extension PlaybackCoordinatorTests {
 
   /// 按播放界面的入口起播，播放器的状态、就绪和章节由返回的引擎替身发出。返回时载入已交给引擎。
   private func startScreenWithEngineStandIn(
-    _ session: PlaybackSession, startupTiming: DisplayModeGate.Timing = .init()
+    _ session: PlaybackSession
   ) async throws -> (MediaSession, EngineSignalsStandIn) {
     // 真实引擎打不开测试地址会报失败，与章节无关，接住免得结束会话。
     session.onFailure = { _ in }
@@ -19027,7 +19445,7 @@ extension PlaybackCoordinatorTests {
     let player = AetherPlayer(signalsForTesting: engine.signals)
     session.usePlayerForTesting(player)
     let screen = MediaSession(
-      session: session, startupTiming: startupTiming, onExit: { _ in },
+      session: session, onExit: { _ in },
       onSwitchItem: { _, completion in completion(.discarded) })
     screen.start()
     try await engine.waitUntilEngineTakesOver(player)
@@ -24493,7 +24911,7 @@ extension PlaybackCoordinatorTests {
     failed.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "server")))
     try await waitUntil { coordinator.failure != nil }
     XCTAssertEqual(coordinator.failure?.libraryAppURL, link)
-    coordinator.failure = nil
+    coordinator.dismissFailure(try XCTUnwrap(coordinator.failure).id)
     await run(coordinator, target)
     let session = try XCTUnwrap(coordinator.session)
     let (screen, engine) = partScreen(coordinator, session)
@@ -25006,7 +25424,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(coordinator.session)
     XCTAssertTrue(mpReads.isEmpty)
     XCTAssertTrue(streams.selected.isEmpty)
-    coordinator.failure = nil
+    coordinator.dismissFailure(try XCTUnwrap(coordinator.failure).id)
     let known = await coordinator.locateLibraryItem("42", expected: expected, preferredServer: "mp")
     await run(coordinator, try XCTUnwrap(known))
     XCTAssertEqual(streams.selected, ["mp|42|v42"])
@@ -25142,7 +25560,7 @@ extension PlaybackCoordinatorTests {
       await run(coordinator, target)
       XCTAssertNil(coordinator.session)
       coordinator.endCurrentSession()
-      coordinator.failure = nil
+      coordinator.dismissFailure(try XCTUnwrap(coordinator.failure).id)
     }
     XCTAssertTrue(streams.selected.isEmpty)
     XCTAssertFalse(mpReads.contains { mpQuery($0)["itemid"] == "e2" })
@@ -25288,7 +25706,7 @@ extension PlaybackCoordinatorTests {
     await run(coordinator, .serverItem(serverName: "mp", itemID: "43"))
     XCTAssertNil(coordinator.session)
     XCTAssertTrue(streams.selected.isEmpty)
-    coordinator.failure = nil
+    coordinator.dismissFailure(try XCTUnwrap(coordinator.failure).id)
     await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
     XCTAssertEqual(coordinator.session?.playback.currentPartIndex, 1)
     XCTAssertEqual(coordinator.session?.startSeconds, 76)
@@ -26068,7 +26486,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(coordinator.session)
     XCTAssertTrue(streams.selected.isEmpty)
     gate.signal()
-    coordinator.failure = nil
+    coordinator.dismissFailure(try XCTUnwrap(coordinator.failure).id)
     let connection = try await mpConnection(coordinator)
     _ = try await connection.item(id: "42", timeout: nil)
     await run(coordinator, target, prewarm: true)
@@ -26537,6 +26955,41 @@ extension PlaybackCoordinatorTests {
     session.handleCurrent(failure)
     XCTAssertNotNil(session.interruption)
     XCTAssertEqual(session.streamURL?.host, "backup")
+  }
+
+  func testMPFirstFrameTimeoutRetriesSameVersionOnBackupRoute() async throws {
+    let (coordinator, _) = mpStreaming()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest(routes: """
+        {"kind":"strm_direct","url":"https://files/film.m3u8","priority":10},
+        {"kind":"server_wan","url":"https://wan/Videos/42/stream?MediaSourceId=v42","priority":20}
+        """)
+    }
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
+    let session = try XCTUnwrap(coordinator.session)
+    defer { coordinator.endCurrentSession() }
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(
+      signalsForTesting: signals.signals, firstFrameTimeout: .milliseconds(150), openStream: signals.openStream)
+    session.usePlayerForTesting(player)
+    session.start()
+    try await signals.waitUntilEngineTakesOver(player)
+    let original = player.generation
+    XCTAssertEqual(session.streamURL?.host, "files")
+    signals.settleRoute(chapters: [], route: .remoteBypass)
+    signals.becomeReadyWhileLoading()
+    try await waitUntil { session.streamURL?.host == "wan" || coordinator.session == nil }
+    XCTAssertEqual(session.streamURL?.host, "wan")
+    XCTAssertTrue(coordinator.session === session)
+    try await signals.waitUntilEngineTakesOver(player)
+    XCTAssertNotEqual(player.generation, original)
+    XCTAssertEqual(signals.requestedAutoplay, true)
+    signals.finishReading(chapters: [])
+    signals.hasFirstFrame = true
+    try await waitUntil { player.firstFrameAt != nil }
+    XCTAssertEqual(session.mediaSource.id, "v42")
+    XCTAssertEqual(mpManifests.count, 1)
+    XCTAssertNil(coordinator.failure)
   }
 
   func testMPInterruptionRetriesEachFreshManifestBeforeReturningToPanel() async throws {

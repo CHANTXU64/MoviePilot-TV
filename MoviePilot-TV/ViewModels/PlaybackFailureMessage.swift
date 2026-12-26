@@ -4,16 +4,19 @@ import Foundation
 /// 播放失败时给用户看的提示，按引擎的失败类别（`PlaybackErrorKind`）和底层错误区分。
 /// 完整错误照旧写日志；这里只给出用户能理解、和真实原因一致的一句话。不按引擎的错误原文分类：
 /// 原生路径上那段文字是系统按设备语言翻译过的。
-/// 提示经全局通知胶囊单行显示，保持简短，不要写成多行长句。
 nonisolated enum PlaybackFailureMessage {
-  /// 播放器没能创建时用的类别（不是引擎的类别）。
+  /// 应用在创建播放器和等待首帧时检测到的失败。
   static let initializationKind = "playerInitializationFailed"
+  static let missingVideoKind = "playerMissingVideo"
+  static let firstFrameTimeoutKind = "playerFirstFrameTimeout"
 
   /// 引擎的每个已知类别都对应一句话；`default` 只接引擎下一个版本新加的类别。
   static func message(
     for failure: PlaybackFailure, source: ServerMediaSource? = nil, beforeFirstFrame: Bool = true
   ) -> String {
     if failure.kind == initializationKind { return playerInitializationFailed }
+    if failure.kind == missingVideoKind { return "片源只有音频，没有视频轨道" }
+    if failure.kind == firstFrameTimeoutKind { return "等待视频首帧超时" }
     let kind = failure.kind.map(PlaybackErrorKind.init(rawValue:))
     if beforeFirstFrame, source?.container?.lowercased() == "bluray",
       kind == .sourceRefused || kind == .sourceOpenFailed || kind == .noPlayableTrackWithinBudget,
@@ -130,6 +133,7 @@ nonisolated enum PlaybackFailureMessage {
 
   static func canTryNextRoute(_ failure: PlaybackFailure) -> Bool {
     guard let raw = failure.kind, ![401, 403, 429].contains(failure.underlyingCode ?? 0) else { return false }
+    if raw == firstFrameTimeoutKind { return true }
     switch PlaybackErrorKind(rawValue: raw) {
     case .sourceRefused, .sourceOpenFailed, .sourceFabricatesRanges, .vodSourceFailed, .nativeItemFailed,
       .customSourceProbeFailed, .hlsIngestFailed, .noPlayableTrackWithinBudget:
@@ -140,6 +144,7 @@ nonisolated enum PlaybackFailureMessage {
 
   static func firstFrameRecovery(for failure: PlaybackFailure) -> FirstFrameRecovery {
     if failure.kind == initializationKind { return .fail }
+    if failure.kind == missingVideoKind || failure.kind == firstFrameTimeoutKind { return .switchVersion }
     guard let raw = failure.kind else { return .fail }
     let kind = PlaybackErrorKind(rawValue: raw)
     if kind == .audioBridgeProducedNoOutput { return .retryAudio }
@@ -215,18 +220,9 @@ nonisolated enum PlaybackFailureMessage {
     return "\(versionFailed(failed))，已切回「\(originName)」"
   }
 
-  /// 全部可播版本都失败时的提示和跳转入口。只有一个版本时直接用失败原因；
-  /// 多个版本时只报总数，每个版本的失败原因写日志。
-  struct VersionFailurePresentation: Equatable {
-    let message: String
-    let libraryAppURL: URL?
-  }
-
-  static func versionFailurePresentation(
-    reason: String, attemptedCount: Int, libraryAppURL: URL?
-  ) -> VersionFailurePresentation {
-    let message = attemptedCount > 1 ? "已尝试全部 \(attemptedCount) 个版本，都无法播放" : reason
-    return VersionFailurePresentation(message: message, libraryAppURL: libraryAppURL)
+  /// 单个版本直接提示失败原因，多个版本只报总数，各自的失败原因写日志。
+  static func versionFailureMessage(reason: String, attemptedCount: Int) -> String {
+    attemptedCount > 1 ? "已尝试全部 \(attemptedCount) 个版本，都无法播放" : reason
   }
 
   /// FFmpeg 的 `AVERROR_INVALIDDATA`（`FFERRTAG('I','N','D','A')`）：数据不是认得的格式。

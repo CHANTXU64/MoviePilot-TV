@@ -1144,7 +1144,7 @@ struct MediaDetailView: View {
         avatarURL: apiService.getDoubanCommentAvatarImageUrl(entry.avatar)
       )
     }
-    // 头部「播放」起播：盖播放器前交回焦点，准备期取消时补写回来（详情页已不在栈顶就不写）。
+    // 播放结束或取消后回到头部「播放」，详情页已不在栈顶就不写焦点。
     .playbackFocusReturn(
       $playButtonRestore, focused: focusedButton, focus: $focusedButton, isEnabled: allowsRequests,
       canRestore: { _ in navigationCoordinator.topEntryID == routeID },

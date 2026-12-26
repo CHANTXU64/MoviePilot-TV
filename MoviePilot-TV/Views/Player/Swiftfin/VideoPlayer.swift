@@ -74,7 +74,7 @@ struct VideoPlayer: View {
         .onChange(of: mediaSession.interruptionMessage) { _, _ in
             presentPlaybackNoticeIfPossible()
         }
-        .onChange(of: mediaSession.startupCover) { _, _ in
+        .onChange(of: mediaSession.isWaitingForFirstFrame) { _, _ in
             presentPlaybackNoticeIfPossible()
             viewState.revealInitialControlsIfNeeded()
         }

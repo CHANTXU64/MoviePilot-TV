@@ -319,7 +319,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   struct Failure: Identifiable, Equatable {
     let id = UUID()
     let message: String
-    /// 有值时用系统 alert 提供「跳转媒体库」；nil 仍用提示胶囊。
+    /// 有值时失败弹窗提供「跳转媒体库」。
     var libraryAppURL: URL? = nil
   }
 
@@ -343,6 +343,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     case resolving(Task<Void, Never>)
     case awaitingBindingConfirmation(BindingConfirmation)
     case playing(PlaybackSession)
+    /// 查链接时先显示已知的失败原因，仍可返回或换片。弹窗出现后独占到退场。
+    case resolvingFailureLink(message: String, task: Task<Void, Never>)
+    case failed(Failure)
   }
 
   /// 换集或换版本的结果，交给播放界面提示。
@@ -359,8 +362,35 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 「继续播放」判断之后这份文件的信息变了（编号、季号集号或播出日期），起播前复核不过时提示用户按新数据重新判断。
   static let seriesFileChangedMessage = "媒体服务器上这份文件的信息刚变过（编号、季号集号或播出日期），已重新核对接着看哪一集，请再按一次播放"
 
-  @Published private(set) var phase: Phase = .idle
-  @Published var failure: Failure?
+  /// 一次被接受的播放请求只呈现一次。解析、确认绑定、自动换版和最终报错共享这个身份。
+  struct Presentation: Identifiable {
+    let id = UUID()
+
+    func log(_ event: String) {
+      Logger.info("[Playback] 起播界面 \(id.uuidString.prefix(8)) \(event)")
+    }
+  }
+
+  private(set) var presentation: Presentation?
+  @Published private(set) var phase: Phase = .idle {
+    didSet {
+      if case .idle = phase { presentation = nil }
+    }
+  }
+
+  var resolvingFailureMessage: String? {
+    guard case .resolvingFailureLink(let message, _) = phase else { return nil }
+    return message
+  }
+
+  var failure: Failure? {
+    guard case .failed(let failure) = phase else { return nil }
+    return failure
+  }
+
+  /// 等全屏界面退场再读取弹窗选择，允许按钮回调晚于弹窗关闭。
+  private var pendingLibraryURL: (() -> URL?)?
+
   /// 播放结束时的说明（比如下一集在另一台服务器上），不是错误。
   @Published var notice: Failure?
 
@@ -368,8 +398,6 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   private var apiService: APIService? { scope.apiService }
   /// 所有播放会话共用的上报队列：上一次播放的写回不会晚于下一次播放的上报和写回。
   private let reporter: PlaybackReporter
-  /// 只有版本试尽且播放器已经退出时才查跳转链接，下一次播放请求会取消查询。
-  private var versionFailureTask: Task<Void, Never>?
   private let serverPool: PlaybackServerPool
   private let episodeResolver: EpisodeResolver
   /// 起播缓存由播放流程持有，卡片停留时间由同一会话的焦点任务管理。
@@ -471,15 +499,35 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   }
 
   var isBusy: Bool {
-    guard case .idle = phase else { return true }
-    return false
+    switch phase {
+    case .idle, .resolvingFailureLink: false
+    case .failed: presentation != nil
+    case .resolving, .awaitingBindingConfirmation, .playing: true
+    }
+  }
+
+  func dismissFailure(_ id: UUID, wantsLibrary: @escaping () -> Bool = { false }) {
+    guard let failure, failure.id == id else { return }
+    if let url = failure.libraryAppURL {
+      pendingLibraryURL = { wantsLibrary() ? url : nil }
+    }
+    phase = .idle
+  }
+
+  func takeLibraryURLAfterDismissal() -> URL? {
+    defer { pendingLibraryURL = nil }
+    guard scope.canContinue, canOpenMediaLibrary else { return nil }
+    return pendingLibraryURL?()
   }
 
   #if TESTING
     var isResolving: Bool { resolvingTask != nil }
     var resolveTaskForTesting: Task<Void, Never>? { resolvingTask }
     var switchTaskForTesting: Task<Void, Never>? { session?.switchTask }
-    var versionFailureTaskForTesting: Task<Void, Never>? { versionFailureTask }
+    var versionFailureTaskForTesting: Task<Void, Never>? {
+      guard case .resolvingFailureLink(_, let task) = phase else { return nil }
+      return task
+    }
     var reporterForTesting: PlaybackReporter { reporter }
     var episodeResolverForTesting: EpisodeResolver { episodeResolver }
     var serverPoolForTesting: PlaybackServerPool { serverPool }
@@ -580,6 +628,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     // 放在可用性检查之前：播放被拒绝时也不该留着一个到点就会发请求的计时。
     cardFocus.cancel()
     guard scope.canContinue, !isBusy else { return }
+    // 新请求取代仍在查询媒体库链接、尚未呈现的旧提示。同步拒绝时留在原页面。
+    dismissPlayback()
     do {
       try checkPlaybackAccess()
     } catch {
@@ -592,9 +642,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       do { decided = .success(try await decide()) } catch { decided = .failure(error) }
       guard case .success(let target?) = decided else {
         guard let self, !Task.isCancelled else { return }
-        self.phase = .idle
         if case .failure(let error) = decided, !(error is CancellationError), self.scope.isActive {
           self.fail(error)
+        } else {
+          self.phase = .idle
         }
         return
       }
@@ -626,14 +677,17 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         self.failPreparation(error, for: target)
       }
     }
-    // 接受新一次播放请求就作废还在查跳转深链的旧失败提示。
-    versionFailureTask?.cancel()
-    versionFailureTask = nil
+    presentation = Presentation()
+    presentation?.log("接受播放请求")
     phase = .resolving(task)
   }
 
   private func failPreparation(_ error: Error, for target: PlaybackTarget) {
-    phase = .idle
+    if error is CancellationError {
+      phase = .idle
+      return
+    }
+    fail(error)
     if error is PlaybackServerPool.CatalogChange {
       switch target {
       case .seriesFile(_, _, let tmdbID, _, _):
@@ -644,7 +698,6 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         break
       }
     }
-    if !(error is CancellationError) { fail(error) }
   }
 
   /// 告诉用户一件事（不是播放失败），比如「继续播放」为什么没法直接播。
@@ -691,9 +744,15 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 播放界面关闭后收尾。只结束给定的会话：界面的关闭回调可能晚于下一次播放开始。
   /// `notice` 是播放结束时要告诉用户的说明（比如下一集在另一台服务器上）。
   func endSession(_ session: PlaybackSession, notice: String? = nil) {
+    finishSession(session, next: .idle, notice: notice)
+  }
+
+  private func finishSession(_ session: PlaybackSession, next: Phase, notice: String? = nil) {
     guard isPlaying(session) else { return }
-    phase = .idle
+    let request = presentation
+    phase = next
     session.stop()
+    request?.log("已停止播放器")
     if let notice { self.notice = Failure(message: notice) }
     refreshWatchStateAfterReports(WatchStateChange(
       session.item, episode: session.episode, serverName: session.connection.serverName))
@@ -717,16 +776,27 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   /// 用户从主屏另点了一部片：结束手上的播放和播放提示，把画面让给要打开的详情页。观看进度照常保存。
   func stopForExternalNavigation() {
+    dismissPlayback()
+    notice = nil
+  }
+
+  /// 系统关闭、用户返回和失败确认可能晚于下一次起播，只收起本次请求。
+  func dismissPresentation(_ presented: Presentation) {
+    guard presentation?.id == presented.id else { return }
+    dismissPlayback()
+  }
+
+  private func dismissPlayback() {
+    pendingLibraryURL = nil
     switch phase {
     case .idle: break
     case .resolving: cancelResolving()
-    case .awaitingBindingConfirmation: phase = .idle
+    case .resolvingFailureLink(_, let task):
+      task.cancel()
+      phase = .idle
+    case .awaitingBindingConfirmation, .failed: phase = .idle
     case .playing(let session): endSession(session)
     }
-    versionFailureTask?.cancel()
-    versionFailureTask = nil
-    failure = nil
-    notice = nil
   }
 
   /// 停止上报和进度写回由 `session.stop()` 排进上报队列；发完后作废集索引（里面记的续播点、已看完是旧的），再通知详情页重读。
@@ -805,16 +875,15 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     prewarmCancellables = []
     serverPool.tearDown()
     reporter.tearDown()
-    versionFailureTask?.cancel()
-    versionFailureTask = nil
+    pendingLibraryURL = nil
     watchStateRefreshTask?.cancel()
     watchStateRefreshTask = nil
     if let settle = watchStateSettle { finishWatchStateSettle(settle) }
     pendingWatchStateChanges = []
     switch phase {
-    case .resolving(let task): task.cancel()
+    case .resolving(let task), .resolvingFailureLink(_, let task): task.cancel()
     case .playing(let session): session.stop()
-    case .idle, .awaitingBindingConfirmation: break
+    case .idle, .awaitingBindingConfirmation, .failed: break
     }
     phase = .idle
     episodeResolver.tearDown()
@@ -1268,8 +1337,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         return
       }
       guard let action = failure.recovery else {
-        self.endSession(session)
-        self.failure = Failure(message: failure.message)
+        self.finishSession(session, next: .failed(Failure(message: failure.message)))
         return
       }
       let oldName = session.playback.versionSource.name
@@ -1291,22 +1359,24 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     }
   }
 
-  /// 全部版本失败：只有详情页那套「跳转媒体库」判断也能给出深链时才弹 alert，否则仍用提示胶囊。
+  /// 全部版本失败时保留全屏界面，复用详情页的深链判断决定是否提供「跳转媒体库」。
   private func presentVersionFailure(
-    reason: String, attemptedCount: Int, connection: any MediaServerConnection, itemID: String
+    _ failure: PlaybackSwitch.Exhausted, in session: PlaybackSession
   ) {
-    guard let apiService else { return }
-    versionFailureTask = Task { [weak self] in
-      let result = await apiService.resolveMediaServerAppURL(
+    let connection = session.connection
+    let itemID = session.item.id
+    let message = PlaybackFailureMessage.versionFailureMessage(reason: failure.reason, attemptedCount: failure.count)
+    let task = Task { [weak self, weak apiService] in
+      let result = await apiService?.resolveMediaServerAppURL(
         serverName: connection.serverName, itemID: itemID, serverID: connection.serverID)
-      guard let self, self.scope.canContinue else { return }
-      self.versionFailureTask = nil
-      let presentation = PlaybackFailureMessage.versionFailurePresentation(
-        reason: reason, attemptedCount: attemptedCount,
-        libraryAppURL: result.url)
-      self.failure = Failure(
-        message: presentation.message, libraryAppURL: presentation.libraryAppURL)
+      guard let self, !Task.isCancelled else { return }
+      guard self.scope.canContinue else {
+        self.phase = .idle
+        return
+      }
+      self.phase = .failed(Failure(message: message, libraryAppURL: result?.url))
     }
+    finishSession(session, next: .resolvingFailureLink(message: message, task: task))
   }
 
   // MARK: - 换集、换版本、切段与首帧前恢复
@@ -1354,15 +1424,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           let message = PlaybackError.message(for: error)
           result = .failed(request.isRestart ? message : session.interruption?.message ?? message)
         case .failure(let failure as PlaybackSwitch.Exhausted):
-          self.endSession(session)
-          self.presentVersionFailure(
-            reason: failure.reason, attemptedCount: failure.count,
-            connection: origin.playback.connection, itemID: origin.playback.item.id)
+          self.presentVersionFailure(failure, in: session)
           result = .discarded
         case .failure(let error) where !session.canKeepPlaying:
           // 原文件已失败，无论当前在准备手选版本还是自动恢复，都不能留在原文件。
-          self.endSession(session)
-          self.fail(error)
+          self.finishSession(session, next: self.failurePhase(error))
           result = .discarded
         case .failure(let error) where error is CancellationError:
           result = .discarded
@@ -1377,8 +1443,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   }
 
   private func fail(_ error: Error) {
+    phase = failurePhase(error)
+  }
+
+  private func failurePhase(_ error: Error) -> Phase {
     let message = PlaybackError.message(for: error)
     Logger.error("[Playback] 应用内播放失败: \(message)")
-    failure = Failure(message: message)
+    return .failed(Failure(message: message))
   }
 }
