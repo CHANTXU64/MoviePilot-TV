@@ -419,7 +419,8 @@ final class PlaybackSession: Identifiable {
   private func trackSelection(forMainTitle: Bool) -> TrackSelectionPolicy {
     let identity = forMainTitle ? mainTrackIdentity : nil
     return TrackSelectionPolicy(
-      source: forMainTitle ? mediaSource : nil, settings: trackStore.settings,
+      source: forMainTitle && prepared.stream.discAttempt?.independent != true ? mediaSource : nil,
+      settings: trackStore.settings,
       memory: trackStore.memory(for: identity?.key, serverKey: identity?.serverKey),
       requested: forMainTitle ? requestedTracks : .init())
   }
@@ -547,7 +548,7 @@ final class PlaybackSession: Identifiable {
     interruption = nil
     player?.handOverForItemReplacement()
     if restart == nil, let old = prepared.stream.primary.payload.disc, old !== next.stream.primary.payload.disc {
-      old.revoke()
+      if case .version = operation { old.closeReaders() } else { old.revoke() }
     }
     loggedEngineMessages = 0
     self.startup = startup
@@ -1075,17 +1076,20 @@ extension PlaybackSession {
       switch phase {
       case .playing:
         let source = playback.versionSource
-        guard source.id != next.versionSource.id, playback.version.uniqueSourceID != nil,
-          playback.stream.version.uniqueSourceID != nil
-        else { return .stop }
+        let disc = playback.stream.primary.payload.disc
+        guard disc != nil || (playback.version.uniqueSourceID != nil && playback.stream.version.uniqueSourceID != nil
+          && (source.id != next.versionSource.id || next.stream.primary.payload.disc != nil)) else { return .stop }
         return .previous(.init(
           item: playback.item, identity: playback.version.identity, partIndex: playback.partIndex,
           file: playback.stream.version.identity, name: source.name, position: position,
-          mainPosition: retainedMainPosition ?? position, measurement: playback.measurement(playerSeconds: measured)))
+          mainPosition: retainedMainPosition ?? position, measurement: playback.measurement(playerSeconds: measured),
+          disc: disc, discAttempt: playback.stream.discAttempt))
       case .starting(let policy), .failedBeforeFrame(let policy):
         switch policy {
         case .stop: return .stop
-        case .previous(let target): return target.identity.sourceID == next.versionSource.id ? .stop : policy
+        case .previous(let target):
+          if target.disc != nil || next.stream.primary.payload.disc != nil { return policy }
+          return target.identity.sourceID == next.versionSource.id ? .stop : policy
         case .next(let attempted): return .automatic(for: next, attempted: attempted)
         }
       case .restarting, .failedAfterFrame:

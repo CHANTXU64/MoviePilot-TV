@@ -141,6 +141,9 @@ enum PlaybackPreparation {
       // 保留起播请求。即便共用观看记录，另一版本的首段也可能已看完，需要重新选段。
       transition = .init(operation: .retry(attempted: tried), start: original.transition.start)
     case .previous(let target):
+      if target.disc != nil, target.identity.sourceID.isEmpty {
+        return try await PlaybackPlan.discOnly(target.item, on: connection).prepareStream(using: read, for: .restore(target))
+      }
       let versions = try await connection.playbackVersions(for: target.item, isPlayback: true)
       selection = try versions.reopen(target.identity)
       transition = .restore(target)
@@ -357,6 +360,8 @@ enum PlaybackSwitch {
     let position: Double
     let mainPosition: Double
     let measurement: PlaybackPart.Measurement?
+    var disc: BluRayDisc?
+    var discAttempt: DiscAttempt?
   }
 
   enum Recovery {
@@ -468,10 +473,11 @@ enum PlaybackSwitch {
     case .findDisc:
       guard original.item.kind == .movie, !original.isExtraVersion else { throw PlaybackError.notFound }
       var plan: PlaybackPlan
-      if original.version.sources.isEmpty {
-        plan = .discOnly(original.item, on: connection)
+      let movie = try await VerifiedPlaybackTarget.fresh(original.item, connection: connection)
+      if original.version.uniqueSourceID == nil || !movie.hasFile {
+        plan = .discOnly(movie, on: connection)
       } else {
-        let versions = try await connection.playbackVersions(for: original.item, isPlayback: true)
+        let versions = try await connection.playbackVersions(for: movie, isPlayback: true)
         let selection = try versions.reopen(original.version.identity)
         plan = PlaybackPlan(connection: connection, selection: selection, findDisc: true)
       }

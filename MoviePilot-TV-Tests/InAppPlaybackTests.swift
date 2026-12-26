@@ -34068,7 +34068,7 @@ extension PlaybackCoordinatorTests {
     let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
     PlaybackURLProtocol.stub.configure {
       $0.browse["mp|detail|42"] =
-        #"{"item_id":"42","item_type":"Movie","title":"电影","media_source":"themoviedb","media_id":99,"resume_position_ms":61000,"media_sources":[{"id":"v2","name":"DISC2/Bluray","container":"mpegts"}]}"#
+        #"{"item_id":"42","item_type":"Movie","title":"电影","media_source":"themoviedb","media_id":99,"part_count":2,"resume_position_ms":61000,"media_sources":[{"id":"v2","name":"DISC2/Bluray","container":"mpegts"}]}"#
       $0.transferHistory = #"[{"id":1,"status":true,"type":"电影","media_source":"themoviedb","media_id":"99","dest_storage":"local","dest_fileitem":{"type":"dir","path":"/library/DISC2/"}}]"#
       $0.discListings["/library/DISC2/"] = (403, #"{"detail":"denied"}"#)
     }
@@ -34078,6 +34078,14 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(session.mediaSource.id, "v2")
     XCTAssertEqual(session.startSeconds, 0)
     XCTAssertEqual(session.playback.stream.discAttempt?.fallbackReason, .http(403))
+    let playback = session.playback
+    let previous = PlaybackSwitch.ReturnTarget(item: playback.item, identity: playback.version.identity,
+      partIndex: 0, file: playback.stream.version.identity, name: nil, position: 120, mainPosition: 120,
+      measurement: nil, discAttempt: playback.stream.discAttempt)
+    let restored = PreparedPlayback(connection: playback.connection, stream: playback.stream, transition: .restore(previous))
+    XCTAssertEqual(restored.transition.resolve(in: restored).seconds, 120)
+    XCTAssertFalse(restored.item.hasMultipleParts)
+    XCTAssertTrue(restored.isTemporary)
     XCTAssertTrue(session.playback.stream.capabilities.isEmpty)
     let switchStart = session.switchOrigin.manualStart(for: session.playback.version, requested: 180)
     guard case .fixed(.carryOver(requested: 0)) = switchStart else {

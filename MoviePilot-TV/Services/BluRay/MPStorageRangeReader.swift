@@ -22,6 +22,10 @@ nonisolated final class DiscLifetime: @unchecked Sendable {
     lock.withLock { if !stopped { readers.add(reader) } }
   }
 
+  func closeReaders() {
+    for reader in lock.withLock({ readers.allObjects }) { reader.close() }
+  }
+
   func revoke() {
     let current = lock.withLock {
       stopped = true

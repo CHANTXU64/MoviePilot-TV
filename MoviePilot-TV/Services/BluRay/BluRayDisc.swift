@@ -14,7 +14,9 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
   func makeReader() -> MoviePilotDiscDirectoryReader { MoviePilotDiscDirectoryReader(snapshot) }
   var durationSeconds: Double { main.durationSeconds }
   var revoked: Bool { !snapshot.lifetime.valid }
+  func closeReaders() { snapshot.lifetime.closeReaders() }
   func revoke() { snapshot.lifetime.revoke() }
+  deinit { revoke() }
 
   private init(snapshot: DiscSnapshot, titles: [TitleInfo], main: TitleInfo, independent: Bool,
     recheck: @escaping @MainActor @Sendable () async throws -> Void) {

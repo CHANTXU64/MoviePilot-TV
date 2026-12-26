@@ -239,7 +239,9 @@ struct PreparedPlayback {
     self.stream = discOnly ? PreparedStream(
       discAttempt: stream.discAttempt, version: stream.version, reporting: .independent(sessionID: nil, capabilities: []),
       primary: stream.primary, fallbacks: stream.fallbacks, progressNotice: "本次不保存观看进度") : stream
-    if discOnly, case .restart(.sameFile) = transition.operation {
+    if discOnly, case .restore = transition.operation {
+      self.transition = transition
+    } else if discOnly, case .restart(.sameFile) = transition.operation {
       self.transition = transition
     } else if discOnly {
       self.transition = .init(operation: transition.operation, start: .fixed(.carryOver(requested: 0)))
@@ -253,6 +255,11 @@ struct PreparedPlayback {
       item = original.item
     } else {
       item = version.resolvedItem
+    }
+    if stream.discAttempt != nil {
+      item.partCount = nil
+      item.partList = .unresolved
+      item.independentFirstPart = nil
     }
     workTMDBID = original?.workTMDBID
     pick = original?.pick

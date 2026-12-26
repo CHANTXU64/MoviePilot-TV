@@ -57,6 +57,17 @@ extension PlaybackPlan {
   func prepareDiscIfNeeded(using read: PlaybackProgressRead, for transition: PlaybackTransition) async throws -> PreparedPlayback? {
     let version = selection.version
     guard version.item.kind == .movie else { return nil }
+    if case .restore(let previous) = transition.operation {
+      guard let disc = previous.disc else {
+        // 原来播的是普通文件或已回退的同版流，不能趁回切重新找盘。
+        guard let attempt = previous.discAttempt else { return nil }
+        var stream = try await selection.openFile(reopening: previous.file)
+        stream.discAttempt = attempt
+        return discPlayback(stream, read: read, transition: transition)
+      }
+      try await disc.recheck()
+      return try await open(disc, read: read, transition: transition, forceIndependent: previous.discAttempt?.independent == true)
+    }
     let switching: Bool
     if case .item = transition.operation { switching = false } else { switching = true }
     let disc: BluRayDisc
@@ -83,7 +94,13 @@ extension PlaybackPlan {
         throw PlaybackError.server(miss.reason.localizedDescription + "。原版本也无法播放，请检查媒体服务器。")
       }
     }
-    let reporting = try await reports(for: disc, version: version)
+    return try await open(disc, read: read, transition: transition)
+  }
+
+  private func open(_ disc: BluRayDisc, read: PlaybackProgressRead, transition: PlaybackTransition,
+    forceIndependent: Bool = false) async throws -> PreparedPlayback {
+    let version = selection.version
+    let reporting = forceIndependent ? nil : try await reports(for: disc, version: version)
     try read.scope.check()
     try connection.validateForReading()
     let stream = PreparedStream(
@@ -100,11 +117,6 @@ extension PlaybackPlan {
     result.workTMDBID = workTMDBID
     if !result.isTemporary, case .resume = transition.start {
       result.item = read.applying(to: result.item, on: connection, versionItemID: stream.source.itemID)
-    }
-    if stream.primary.payload.disc != nil {
-      result.item.partCount = nil
-      result.item.partList = .unresolved
-      result.item.independentFirstPart = nil
     }
     return result
   }
