@@ -92,6 +92,32 @@ final class MediaMappingStoreTests: XCTestCase {
     XCTAssertNil(onServerB)
   }
 
+  func testSubscriptionDownloadsFollowMappingReplacementAndExpiry() async throws {
+    let store = makeStore()
+    let download = try JSONDecoder().decode(SubscriptionDownloadTask.self, from: Data(
+      #"{"media":{"type":"电视剧","title":"另一个译名","tmdbid":456,"season":"S03"}}"#.utf8))
+    let subscribe = try JSONDecoder().decode(Subscribe.self, from: Data(
+      #"{"type":"电视剧","name":"某剧","media_source":"douban","media_id":"123","season":2}"#.utf8))
+    func matches(_ server: String) async -> Bool {
+      let tasks = await store.matchingSubscriptionDownloads([download], serverKey: server)
+      return tasks[0].belongs(to: subscribe)
+    }
+    await record(store, mapping())
+    let first = await matches(mappingServerA)
+    let otherServer = await matches(mappingServerB)
+    XCTAssertTrue(first)
+    XCTAssertFalse(otherServer)
+    await record(store, mapping(tmdbID: 789))
+    let replaced = await matches(mappingServerA)
+    XCTAssertFalse(replaced)
+    await record(store, mapping())
+    let restored = await matches(mappingServerA)
+    XCTAssertTrue(restored)
+    clock.now = clock.now.addingTimeInterval(MediaMappingStore.lifetime + 1)
+    let expired = await matches(mappingServerA)
+    XCTAssertFalse(expired)
+  }
+
   func testRelationExpiresAfterThirtyDays() async {
     let store = makeStore()
     await record(store, mapping())

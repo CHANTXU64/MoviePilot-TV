@@ -132,6 +132,44 @@ final class SessionScope {
   /// TMDB 条目的海报和背景图路径（没有的记为 nil），「最近添加」海报和「继续观看」剧照读不出来时替用。
   let tmdbArtworkCache = CoalescingCache<String, TmdbArtwork>(
     ttl: 12 * 3600, capacity: 4096, renewsTTLOnAccess: false)
+  /// 订阅的更新日期。后端第一次要逐部查，存 10 分钟；订阅增减或换了季、剧集组时键会变，直接重读。
+  let subscriptionCalendarCache = CoalescingCache<SubscriptionCalendarQuery, [SubscriptionCalendarEvent]>(
+    ttl: 600, capacity: 2, renewsTTLOnAccess: false)
+  /// 扫描媒体库较慢，日历和状态面板共享在途请求和最近的核对结果。
+  let subscriptionFilesCache = CoalescingCache<SubscriptionEpisodeFilesTarget, Set<Int>>(
+    ttl: 60, capacity: 128, renewsTTLOnAccess: false, cancelsAbandonedLoads: true)
+
+  /// 同一会话的日历和面板共用两个扫描名额。缓存命中和跟随同一请求的调用者不排队。
+  static let subscriptionFileLimit = 2
+  private var subscriptionFileScans: [SharedResult<Void>] = []
+
+  #if TESTING
+    var queuedSubscriptionFileScans: Int { max(0, subscriptionFileScans.count - Self.subscriptionFileLimit) }
+  #endif
+
+  func withSubscriptionFileScan(_ scan: () async throws -> Set<Int>) async throws -> Set<Int> {
+    let limit = Self.subscriptionFileLimit
+    let turn = SharedResult<Void>()
+    // 前两个位置持有名额。用户打开的面板排在后台补查之前，不打断已经开始的扫描。
+    let position = SessionOperation.isBackground ? subscriptionFileScans.count : min(limit, subscriptionFileScans.count)
+    subscriptionFileScans.insert(turn, at: position)
+    defer {
+      if let index = subscriptionFileScans.firstIndex(where: { $0 === turn }) {
+        subscriptionFileScans.remove(at: index)
+        if index < limit && subscriptionFileScans.count >= limit {
+          subscriptionFileScans[limit - 1].complete(with: .success(()))
+        }
+      }
+    }
+    if position >= limit { try await turn.wait().get() }
+    try Task.checkCancellation()
+    return try await scan()
+  }
+
+  /// 用户列表和已安装的插件，用来标出订阅是谁加的，存 10 分钟。
+  let serverUsersCache = CoalescingCache<String, [ServerUser]>(ttl: 600, capacity: 1, renewsTTLOnAccess: false)
+  let installedPluginsCache = CoalescingCache<String, [InstalledPlugin]>(
+    ttl: 600, capacity: 1, renewsTTLOnAccess: false)
   /// 非 TMDB 来源到 TMDB 的共享映射未命中缓存：只记「查过、没查到」，避免每次打开详情都走后端查询。
   /// 确认到的关系存在 `APIService` 持有的 `MediaMappingStore` 里（30 天、按服务器隔离、写盘），不放这里。
   let mediaMappingCache = CoalescingCache<String, MediaMappingCacheEntry>(
@@ -195,6 +233,7 @@ final class SessionScope {
       if kept.count != confirmedMenuSubscriptions.count { confirmedMenuSubscriptions = kept }
     }
     subscriptionStatusCache.invalidateAll()
+    subscriptionFilesCache.invalidateAll()
   }
 
   /// 订阅和映射决定操作目标，站点范围取决于当前凭据。换票后只重建未完成的读取。
@@ -244,6 +283,9 @@ final class SessionScope {
     libraryRecognitionCache.invalidateAll()
     doubanRecognitionCache.invalidateAll()
     tmdbArtworkCache.invalidateAll()
+    subscriptionCalendarCache.invalidateAll()
+    serverUsersCache.invalidateAll()
+    installedPluginsCache.invalidateAll()
     mediaMappingCache.invalidateAll()
     mediaDetailCache.invalidateAll()
   }

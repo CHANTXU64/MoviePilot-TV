@@ -39,6 +39,8 @@ actor MediaMappingStore {
   /// serverKey → reverseKey → 候选正向键。只用来筛候选，命中时仍逐条核对当前记录，
   /// 所以记录被替换或过期留下的候选不会给出错误结果。
   private var reverseIndex: [String: [String: Set<String>]] = [:]
+  /// 当前订阅页轮询时只读，映射变更或第一条记录过期后再重建。
+  private var downloadIndex: (server: String, expires: Date, mappings: SubscriptionDownloadMappings)?
   private var saveTask: Task<Void, Never>?
 
   init(
@@ -115,6 +117,32 @@ actor MediaMappingStore {
       if !sources.contains(candidate) { sources.append(candidate) }
     }
     return sources.count == 1 ? sources.first : nil
+  }
+
+  /// 订阅及历史页共用本轮轮询的映射，下载列表无须额外联网。
+  func matchingSubscriptionDownloads(
+    _ tasks: [SubscriptionDownloadTask], serverKey: String
+  ) -> [SubscriptionDownloadTask] {
+    loadIfNeeded()
+    guard let records = servers?[serverKey], !records.isEmpty else { return tasks }
+    let current = now()
+    let mappings: SubscriptionDownloadMappings
+    if let index = downloadIndex, index.server == serverKey, current < index.expires {
+      mappings = index.mappings
+    } else {
+      var expires = Date.distantFuture
+      mappings = SubscriptionDownloadMappings(records.values.compactMap { record in
+        guard isLive(record, at: current) else { return nil }
+        expires = min(expires, record.savedAt.addingTimeInterval(record.lifetime))
+        return record.mapping
+      })
+      downloadIndex = (serverKey, expires, mappings)
+    }
+    return tasks.map { original in
+      var task = original
+      task.mappings = mappings
+      return task
+    }
   }
 
   // MARK: - 写入
@@ -235,6 +263,7 @@ actor MediaMappingStore {
   }
 
   private func rebuildReverseIndex(forServer serverKey: String) {
+    if downloadIndex?.server == serverKey { downloadIndex = nil }
     var index: [String: Set<String>] = [:]
     for (forwardKey, record) in servers?[serverKey] ?? [:] {
       guard isLive(record),

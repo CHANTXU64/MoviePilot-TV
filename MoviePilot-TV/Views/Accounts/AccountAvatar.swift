@@ -67,16 +67,21 @@ struct AccountAvatar: View {
   }
 
   /// 底色按账号身份取，每次启动都一样（不用 `hashValue`，它每次运行都会变）。
-  nonisolated static func colorIndex(for id: AccountSummary.ID) -> Int {
+  nonisolated static func colorIndex(for id: AccountSummary.ID) -> Int { colorIndex(for: id.uuidString) }
+
+  nonisolated private static func colorIndex(for key: String) -> Int {
     var hash: UInt32 = 2_166_136_261
-    for byte in id.uuidString.utf8 {
+    for byte in key.utf8 {
       hash = (hash ^ UInt32(byte)) &* 16_777_619
     }
     return Int(hash % UInt32(palette.count))
   }
 
-  static func color(for id: AccountSummary.ID) -> Color {
-    let (red, green, blue) = palette[colorIndex(for: id)]
+  static func color(for id: AccountSummary.ID) -> Color { color(for: id.uuidString) }
+
+  /// 不是本机账号时按名字取底色。
+  static func color(for name: String) -> Color {
+    let (red, green, blue) = palette[colorIndex(for: name)]
     return Color(red: red, green: green, blue: blue)
   }
 

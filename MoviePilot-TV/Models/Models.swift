@@ -1274,7 +1274,7 @@ class DownloadingInfo: Codable, Identifiable, ObservableObject, Equatable {
     if left_time != other.left_time { left_time = other.left_time }
   }
 
-  /// 卡片上的季集显示，如「1季 2集」。取值顺序与 Web 一致：先用 media 的季、集，
+  /// 卡片上的季集显示，如「第 1 季第 2 集」。取值顺序与 Web 一致：先用 media 的季、集，
   /// 两项都缺时退回 season_episode；电影或读不出季集时为 nil，调用方据此整段不显示。
   var seasonEpisodeDisplay: String? {
     let fromMedia = [media?.season, media?.episode]
@@ -1901,11 +1901,19 @@ struct SubscribeRequest: Codable {
   }
 }
 
-/// 订阅详细配置数据
-/// 订阅最近一次搜索的执行状态：来源（新增、手动等）和搜索批次。只解码 TV 用到的字段。
+/// 订阅最近一次搜索的执行状态，v3.0.0 起随订阅列表返回，搜完后一直保留到下一次搜索。只解码 TV 用到的字段。
+/// 到了哪一步见 `outcome`。
 nonisolated struct SubscribeExecutionStatus: Decodable, Hashable {
   let source: String?
   let batch_id: String?
+  var state: String? = nil
+  var phase: String? = nil
+  var updated_at: String? = nil
+  /// 排队或等站点时，下一次开始的时间。
+  var next_run_at: String? = nil
+  var error: String? = nil
+  /// 这次搜索添加的下载数。旧版 MoviePilot 没有这个字段，缺失不等于 0。
+  var submitted_count: Int? = nil
 }
 
 nonisolated struct Subscribe: Decodable, Identifiable, Hashable {
@@ -2895,7 +2903,7 @@ extension TransferHistory {
       && date == other.date
   }
 
-  /// 列表卡片、详情标题与重新整理面板共用的季集显示，如「1季 2集」「1季 2-5集」。
+  /// 列表卡片、详情标题与重新整理面板共用的季集显示，如「第 1 季第 2 集」「第 1 季第 2-5 集」。
   /// 非电视剧、或季集都读不出时为 nil，调用方据此整段不显示。
   var seasonEpisodeDisplay: String? {
     guard type == "电视剧" else { return nil }

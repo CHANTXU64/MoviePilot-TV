@@ -3870,6 +3870,48 @@ class APIService: ObservableObject {
     return id
   }
 
+  /// 某一类型已完成的全部订阅。普通账号只会拿到自己的。
+  /// - 对应前端: `MoviePilot-Frontend/src/components/dialog/SubscribeHistoryDialog.vue`
+  /// - 应用场景: 订阅页的「历史」。
+  /// - 备注: 接口只按完成时间排序，同一秒完成的几条在页与页之间可能换位置，重复的只留一条。
+  /// 删除前核对单条记录时，按原类型读到该编号所在页即可。历史没有按编号查询的接口。
+  func fetchSubscriptionHistory(
+    type: SubscriptionHistoryType, matchingID id: Int? = nil
+  ) async throws -> [SubscriptionHistoryRecord] {
+    guard let path = encodeMediaIDPathSegment(type.rawValue) else { throw APIError.invalidURL }
+    let pageSize = 200
+    var records: [SubscriptionHistoryRecord] = []
+    var ids = Set<Int>()
+    var page = 1
+    while true {
+      let endpoint = try buildEndpoint(
+        path: "/subscribe/history/\(path)", params: ["page": String(page), "count": String(pageSize)])
+      let data = try await bearerRequest(endpoint: endpoint, semantics: id == nil ? .read : .freshRead)
+      let entries = try await decodeOrUnwrap([LossyDecodable<SubscriptionHistoryRecord>].self, from: data)
+      let fresh = try LossyDecodable.validValues(entries).filter { ids.insert($0.id).inserted }
+      if let id {
+        if let record = fresh.first(where: { $0.id == id }) { return [record] }
+      } else {
+        records += fresh
+      }
+      // 不满一页就是到底了；整页都读过说明服务器没按页给，再读也是这些。
+      if entries.count < pageSize || fresh.isEmpty { return records }
+      page += 1
+    }
+  }
+
+  /// 按历史记录里的设置再订阅一次，和 Web 一样把整条记录原样交回去，由后端去掉系统字段。
+  /// 这部已经在订阅里时返回那条订阅的编号。
+  func resubscribe(_ record: SubscriptionHistoryRecord) async throws -> Int {
+    try await createSubscription(
+      endpoint: "/subscribe/", body: JSONEncoder().encode(record.raw), requiring: .fixed, action: "重新订阅")
+  }
+
+  /// 删除一条历史记录，不影响下载任务和已下载的文件。
+  func deleteSubscriptionHistory(id: Int) async throws -> (success: Bool, message: String?) {
+    try await performSubscriptionEdit(endpoint: "/subscribe/history/\(id)", method: "DELETE", removing: nil)
+  }
+
   func createEpisodeTrialSubscription(
     _ request: EpisodeTrialCreateSubscription
   ) async throws -> EpisodeTrialCreateReceipt {
@@ -4224,6 +4266,111 @@ class APIService: ObservableObject {
     }
   }
 
+  /// 订阅日历的起始版本。
+  nonisolated static let subscriptionCalendarMinimumVersion = "v3.2.1"
+  /// 订阅活动的起始版本。
+  nonisolated static let subscriptionActivityMinimumVersion = "v3.1.5"
+
+  /// 一段日期内各订阅的更新日期，包含 `start`、不包含 `end`。接口一次最多给 93 天，更长的分段读。
+  /// - 对应前端: `MoviePilot-Frontend/src/views/subscribe/FullCalendarView.vue`
+  /// - 应用场景: 订阅日历、订阅卡片上的「今天更新」，以及判断播出过的集有没有下到。
+  /// - 备注: 后端第一次要逐部查元数据，很慢，等待时间和 Web 一样放到 120 秒。
+  func fetchSubscriptionCalendar(_ query: SubscriptionCalendarQuery) async throws -> [SubscriptionCalendarEvent] {
+    try await sessionCachedValue(sessionScope.subscriptionCalendarCache, key: query) { [weak self] in
+      var events: [SubscriptionCalendarEvent] = []
+      var windowStart = query.start
+      let end = query.end
+      while windowStart < end {
+        let windowEnd = min(end, SubscriptionCalendarClock.key(byAdding: 93, to: windowStart) ?? end)
+        var received = 0
+        var page = 1
+        while true {
+          guard let self else { throw CancellationError() }
+          let endpoint = try self.buildEndpoint(
+            path: "/subscribe/calendar",
+            params: ["start": windowStart, "end": windowEnd, "page": String(page), "count": "200"])
+          // HTTP 地址不含季号和剧集组；只复用上面按订阅目标隔离的会话缓存。
+          let data = try await self.bearerRequest(endpoint: endpoint, semantics: .freshRead, timeoutInterval: 120)
+          let result = try await self.decodeOrUnwrap(SubscriptionCalendarPage.self, from: data)
+          events += result.items
+          received += result.receivedCount
+          guard result.receivedCount > 0, received < result.total else { break }
+          page += 1
+        }
+        windowStart = windowEnd
+      }
+      return events
+    }
+  }
+
+  /// 一条订阅的活动记录，新的在前。
+  /// - 对应前端: `MoviePilot-Frontend/src/components/dialog/SubscribeActivityDialog.vue`
+  /// - 应用场景: 订阅状态面板的「最近活动」和没有下载的原因。
+  /// - 备注: 已移到历史的要传 `isHistory`，这时 `id` 是历史编号。
+  func fetchSubscriptionActivity(
+    id: Int, isHistory: Bool = false, kind: String? = nil, before cursor: String? = nil, limit: Int
+  ) async throws -> SubscriptionActivityPage {
+    let endpoint = try buildEndpoint(
+      path: "/subscribe/\(id)/activity",
+      params: ["history": isHistory ? "true" : nil, "kind": kind, "before": cursor, "limit": String(limit)])
+    let data = try await bearerRequest(endpoint: endpoint)
+    return try await decodeOrUnwrap(SubscriptionActivityPage.self, from: data)
+  }
+
+  /// 一条剧集订阅里已经有下载文件或媒体库文件的集。
+  /// - 对应前端: `MoviePilot-Frontend/src/components/dialog/SubscribeFilesDialog.vue`
+  /// - 应用场景: 日历和状态面板补查订阅前就在媒体库里的集。
+  func fetchSubscriptionObtainedEpisodes(_ target: SubscriptionEpisodeFilesTarget) async throws -> Set<Int> {
+    struct Files: Decodable {
+      struct Episode: Decodable {
+        let download: [JSONValue]?
+        let library: [JSONValue]?
+      }
+      let episodes: [String: Episode]
+    }
+    let scope = sessionScope
+    let session = sessionSnapshot()
+    return try await sessionCachedValue(scope.subscriptionFilesCache, key: target) { [weak self] in
+      guard let self else { throw CancellationError() }
+      return try await scope.withSubscriptionFileScan {
+        try self.validateSessionSnapshot(session)
+        let data = try await self.bearerRequest(endpoint: "/subscribe/files/\(target.subscription.id)", semantics: .freshRead)
+        let files = try await self.decodeOrUnwrap(Files.self, from: data)
+        return Set(files.episodes.compactMap { key, episode in
+          (episode.download ?? []).isEmpty && (episode.library ?? []).isEmpty ? nil : Int(key)
+        })
+      }
+    }
+  }
+
+  /// 全部下载器里正在下载的任务。
+  /// - 应用场景: 订阅卡片上的下载进度。不传下载器名称时后端合并返回全部下载器的任务。
+  func fetchSubscriptionDownloads() async throws -> [SubscriptionDownloadTask] {
+    let data = try await bearerRequest(endpoint: "/download/")
+    let entries = try await decodeOrUnwrap([LossyDecodable<SubscriptionDownloadTask.Entry>].self, from: data)
+    return try LossyDecodable.validValues(entries).compactMap(\.task)
+  }
+
+  /// 服务器上的所有用户，仅管理员可读。
+  /// - 对应前端: MoviePilot-Frontend/src/views/subscribe/SubscribeListView.vue
+  func fetchUsers() async throws -> [ServerUser] {
+    try await sessionCachedValue(sessionScope.serverUsersCache, key: "users") { [weak self] in
+      guard let self else { throw CancellationError() }
+      let data = try await bearerRequest(endpoint: "/user/")
+      return try LossyDecodable.validValues(await decodeOrUnwrap([LossyDecodable<ServerUser>].self, from: data))
+    }
+  }
+
+  /// 已安装的插件，仅管理员可读。
+  func fetchInstalledPlugins() async throws -> [InstalledPlugin] {
+    try await sessionCachedValue(sessionScope.installedPluginsCache, key: "installed") { [weak self] in
+      guard let self else { throw CancellationError() }
+      let endpoint = try buildEndpoint(path: "/plugin/", params: ["state": "installed"])
+      let data = try await bearerRequest(endpoint: endpoint)
+      return try LossyDecodable.validValues(await decodeOrUnwrap([LossyDecodable<InstalledPlugin>].self, from: data))
+    }
+  }
+
   /// 添加下载任务
   /// - 对应前端: MoviePilot-Frontend/src/components/dialog/AddDownloadDialog.vue
   /// - 应用场景: 在资源搜索结果中选择特定条目后，将其推送到后端下载器执行下载。
@@ -4306,6 +4453,17 @@ class APIService: ObservableObject {
   func getDoubanCommentAvatarImageUrl(_ avatar: String?) -> URL? {
     guard let avatar = DoubanDiscussionIdentity.normalized(avatar) else { return nil }
     return configuredDisplayImageURL(avatar)
+  }
+
+  /// 插件图标，与 Web 相同：网络图片经后端代理，其余是 Web 前端自带的文件。
+  func pluginIconURL(_ icon: String?) -> URL? {
+    guard let icon = MediaIdentifier.normalizedString(icon) else { return nil }
+    if icon.hasPrefix("http") {
+      guard let encoded = encodeURIComponent(icon) else { return nil }
+      return URL(string: "\(baseURL)/api/v1/system/img/1?imgurl=\(encoded)\(useImageCache ? "&cache=true" : "")")
+    }
+    guard let path = icon.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return nil }
+    return URL(string: "\(baseURL)/plugin_icon/\(path)")
   }
 
   /// 获取订阅分享的海报图片 URL

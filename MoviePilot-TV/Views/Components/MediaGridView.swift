@@ -162,6 +162,8 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
   let loadMoreThreshold: Int
   /// 关掉时聚焦卡片不触发预读和加载更多。
   let allowsRequests: Bool
+  /// 关掉时只有页头：页头里换成了别的内容（订阅页的日历），下面的海报墙、转圈和空态都不显示。
+  let showsItems: Bool
   /// 卡片获焦、失焦都会调用，不管页面是否还在前台。
   let onFocusChange: (Item, GridListIdentity, Bool) -> Void
   /// 页面在前台时卡片获焦。
@@ -186,6 +188,7 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
     onLoadMore: @escaping (Item.ID?) -> Void,
     loadMoreThreshold: Int = 24,
     allowsRequests: Bool = true,
+    showsItems: Bool = true,
     onFocusChange: @escaping (Item, GridListIdentity, Bool) -> Void = { _, _, _ in },
     onFocused: @escaping (Item, GridListIdentity) -> Void = { _, _ in },
     @ViewBuilder header: () -> Header,
@@ -203,6 +206,7 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
     self.onLoadMore = onLoadMore
     self.loadMoreThreshold = loadMoreThreshold
     self.allowsRequests = allowsRequests
+    self.showsItems = showsItems
     self.onFocusChange = onFocusChange
     self.onFocused = onFocused
     self.header = header()
@@ -240,7 +244,7 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
       VStack(spacing: 20) {
         header
 
-        if isLoading {
+        if isLoading || !showsItems {
           // 整页加载的转圈由 ScrollView 外层的 pageLoadingOverlay 居中显示。
           EmptyView()
         } else if items.isEmpty {
@@ -310,7 +314,7 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
         }
       }
     }
-    .pageLoadingOverlay(isLoading)
+    .pageLoadingOverlay(isLoading && showsItems)
     .focusSection()
     .onScrollGeometryChange(
       for: CGFloat.self,

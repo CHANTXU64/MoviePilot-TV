@@ -104,10 +104,12 @@ private struct PosterCardFocusLift: ViewModifier {
   let width: CGFloat
   let cornerRadius: CGFloat
   @Environment(\.posterCardIsPressed) private var environmentPressed
+  /// 按着的时候焦点离开了（长按弹出菜单），这次按下作废。
+  @State private var ignoresPress = false
 
   func body(content: Content) -> some View {
-    // 长按弹出菜单后按钮可能不复位，只在聚焦时显示按下态。
-    let isPressed = isFocused && environmentPressed
+    // 菜单关掉、焦点回来后，系统按钮仍报告按着，要到下次松手才复位。
+    let isPressed = isFocused && environmentPressed && !ignoresPress
     content
       .overlay {
         // 高光每张卡都挂着、只改透明度，焦点移动时不插入或删除视图。
@@ -135,6 +137,12 @@ private struct PosterCardFocusLift: ViewModifier {
           ? (isPressed ? PosterCardFocus.pressedScale(forWidth: width) : PosterCardFocus.focusedScale(forWidth: width))
           : 1
       )
+      .onChange(of: isFocused) { _, isFocused in
+        if !isFocused, environmentPressed { ignoresPress = true }
+      }
+      .onChange(of: environmentPressed) {
+        ignoresPress = false
+      }
   }
 }
 

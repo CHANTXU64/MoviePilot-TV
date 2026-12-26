@@ -106,6 +106,15 @@ private struct BadgeOverlay: View, Equatable {
   let source: MediaSource?
   /// 左下角最前面的图标（如按下会跳到媒体服务器 App 的跳转图标）。
   var bottomLeftIcon: String? = nil
+  /// 左下角的状态用提醒色：有次要状态时只给次要状态上色。
+  var emphasizesStatus = false
+  /// 主要状态太长、会把次要状态挤出卡片时依次改用的短写法，都放不下就用最后一个。
+  var bottomLeftShorterTexts: [String] = []
+  /// 右上角：订阅是谁加的。订阅卡没有评分，两者不会同时出现。
+  var subscriber: SubscriberBadge? = nil
+
+  private var hasSecondary: Bool { bottomLeftSecondaryText?.isEmpty == false }
+  private var statusColor: Color { emphasizesStatus && !hasSecondary ? .orange : .white }
 
   private var hasRating: Bool {
     guard let ratingText, !ratingText.isEmpty, let score = Double(ratingText) else { return false }
@@ -120,12 +129,21 @@ private struct BadgeOverlay: View, Equatable {
       let typeSymbol = context.resolveSymbol(id: "typeIcon")
       let starSymbol = context.resolveSymbol(id: "ratingStar")
       let ratingLabel = context.resolveSymbol(id: "ratingText")
-      let statusLabel = context.resolveSymbol(id: "statusText")
+      var statusLabel = context.resolveSymbol(id: "statusText")
       let secondaryLabel = context.resolveSymbol(id: "secondaryText")
       let sourceIcon = context.resolveSymbol(id: "sourceIcon")
       let leadingIcon = context.resolveSymbol(id: "bottomLeftIcon")
+      let subscriberMark = context.resolveSymbol(id: "subscriber")
+      let iconSpacing: CGFloat = 10
+      let textSpacing: CGFloat = 12
+      let statusWidth =
+        size.width - inset * 2 - (leadingIcon.map { $0.size.width + iconSpacing } ?? 0)
+        - (secondaryLabel.map { $0.size.width + textSpacing } ?? 0)
+      for text in bottomLeftShorterTexts where (statusLabel?.size.width ?? 0) > statusWidth {
+        statusLabel = context.resolveSymbol(id: text)
+      }
 
-      let hasTop = typeSymbol != nil || (starSymbol != nil && ratingLabel != nil)
+      let hasTop = typeSymbol != nil || (starSymbol != nil && ratingLabel != nil) || subscriberMark != nil
       let hasBottom = statusLabel != nil || secondaryLabel != nil || sourceIcon != nil || leadingIcon != nil
 
       // 渐变托底：只画有徽标的那一边。
@@ -172,24 +190,26 @@ private struct BadgeOverlay: View, Equatable {
         )
       }
 
+      // 右上：订阅者。比左边的类型图标大，离边近一些，两边中线差不多齐。
+      if let subscriberMark {
+        context.draw(subscriberMark, at: CGPoint(x: size.width - 10, y: 10), anchor: .topTrailing)
+      }
+
       // 底部一行：左边主要、次要状态，右边来源图标，按同一条中线对齐。
       if hasBottom {
-        let rowHeight = max(
-          statusLabel?.size.height ?? 0,
-          secondaryLabel?.size.height ?? 0,
-          sourceIcon?.size.height ?? 0,
-          leadingIcon?.size.height ?? 0
-        )
+        // 状态图标有高有矮，不算进行高：否则同一排卡片的状态文字高低不齐。
+        let rowHeight =
+          [statusLabel, secondaryLabel, sourceIcon].compactMap { $0?.size.height }.max() ?? leadingIcon?.size.height ?? 0
         let midY = size.height - inset - rowHeight / 2
         var x = inset
 
         if let leadingIcon {
           context.draw(leadingIcon, at: CGPoint(x: x, y: midY), anchor: .leading)
-          x += leadingIcon.size.width + 10
+          x += leadingIcon.size.width + iconSpacing
         }
         if let statusLabel {
           context.draw(statusLabel, at: CGPoint(x: x, y: midY), anchor: .leading)
-          x += statusLabel.size.width + 12
+          x += statusLabel.size.width + textSpacing
         }
         if let secondaryLabel {
           context.draw(secondaryLabel, at: CGPoint(x: x, y: midY), anchor: .leading)
@@ -228,15 +248,23 @@ private struct BadgeOverlay: View, Equatable {
       if let status = bottomLeftText, !status.isEmpty {
         Text(status)
           .font(.caption2.bold())
-          .foregroundStyle(.white)
+          .foregroundStyle(statusColor)
           .lineLimit(1)
           .tag("statusText")
+      }
+
+      ForEach(bottomLeftShorterTexts, id: \.self) { text in
+        Text(text)
+          .font(.caption2.bold())
+          .foregroundStyle(statusColor)
+          .lineLimit(1)
+          .tag(text)
       }
 
       if let secondary = bottomLeftSecondaryText, !secondary.isEmpty {
         Text(secondary)
           .font(.caption2.weight(.semibold))
-          .foregroundStyle(.white.opacity(0.8))
+          .foregroundStyle(emphasizesStatus ? .orange : .white.opacity(0.8))
           .lineLimit(1)
           .tag("secondaryText")
       }
@@ -244,7 +272,7 @@ private struct BadgeOverlay: View, Equatable {
       if let bottomLeftIcon {
         Image(systemName: bottomLeftIcon)
           .font(.caption.bold())
-          .foregroundStyle(.white)
+          .foregroundStyle(statusColor)
           .tag("bottomLeftIcon")
       }
 
@@ -254,6 +282,11 @@ private struct BadgeOverlay: View, Equatable {
           .aspectRatio(contentMode: .fit)
           .frame(width: 36, height: 36)
           .tag("sourceIcon")
+      }
+
+      if let subscriber {
+        Image(uiImage: subscriber.mark)
+          .tag("subscriber")
       }
     }
     .allowsHitTesting(false)
@@ -265,6 +298,9 @@ private struct BadgeOverlay: View, Equatable {
       && lhs.bottomLeftText == rhs.bottomLeftText
       && lhs.bottomLeftSecondaryText == rhs.bottomLeftSecondaryText
       && lhs.source == rhs.source && lhs.bottomLeftIcon == rhs.bottomLeftIcon
+      && lhs.emphasizesStatus == rhs.emphasizesStatus
+      && lhs.bottomLeftShorterTexts == rhs.bottomLeftShorterTexts
+      && lhs.subscriber == rhs.subscriber
   }
 }
 
@@ -293,10 +329,18 @@ struct MediaCard: View {
   let typeText: String?  // 左上角 (例如 "电影", "电视剧")
   let ratingText: String?  // 右上角 (例如 "8.5")
   let bottomLeftText: String?  // 左下角：主要状态 (例如 "已订阅")
+  /// 主要状态和次要状态一起放不下时，主要状态依次改用的短写法。
+  let bottomLeftShorterTexts: [String]
   let bottomLeftSecondaryText: String?  // 左下角：次要状态 (例如 "更新至 10 集")
   let source: MediaSource?  // 右下角：数据源图标
-  /// 左下角最前面的图标：按下会离开本 App（跳到媒体服务器 App）时显示跳转图标。
+  /// 左下角最前面的图标：按下会离开本 App（跳到媒体服务器 App）时显示跳转图标，订阅卡显示状态图标。
   var bottomLeftIcon: String? = nil
+  /// 左下角的状态需要留意（如「没有合适资源」），用橙色。
+  var emphasizesStatus = false
+  /// 右上角：订阅是谁加的。
+  var subscriber: SubscriberBadge? = nil
+  /// 海报压暗一点，角标和下面的字不变（日历里没选中的日子）。
+  var dimsPoster = false
 
   var showBadges: Bool = true
   var loadsImage: Bool = true
@@ -327,9 +371,13 @@ struct MediaCard: View {
     typeText: String? = nil,
     ratingText: String? = nil,
     bottomLeftText: String? = nil,
+    bottomLeftShorterTexts: [String] = [],
     bottomLeftSecondaryText: String? = nil,
     source: MediaSource? = nil,
     bottomLeftIcon: String? = nil,
+    emphasizesStatus: Bool = false,
+    subscriber: SubscriberBadge? = nil,
+    dimsPoster: Bool = false,
     showBadges: Bool = true,
     loadsImage: Bool = true,
     width: CGFloat = defaultPosterSize.width,
@@ -346,9 +394,13 @@ struct MediaCard: View {
     self.typeText = typeText
     self.ratingText = ratingText
     self.bottomLeftText = bottomLeftText
+    self.bottomLeftShorterTexts = bottomLeftShorterTexts
     self.bottomLeftSecondaryText = bottomLeftSecondaryText
     self.source = source
     self.bottomLeftIcon = bottomLeftIcon
+    self.emphasizesStatus = emphasizesStatus
+    self.subscriber = subscriber
+    self.dimsPoster = dimsPoster
     self.showBadges = showBadges
     self.loadsImage = loadsImage
     self.width = width
@@ -373,6 +425,9 @@ struct MediaCard: View {
       .focusEffectDisabled()
       .focused($isFocused)
       .accessibilityLabel(title)
+      .accessibilityValue(
+        [bottomLeftText, bottomLeftSecondaryText, subscriber?.accessibilityText].compactMap { $0 }
+          .joined(separator: "，"))
 
       // 标题和副标题 - 在按钮外部，清晰分离
       textInfoView
@@ -443,6 +498,10 @@ struct MediaCard: View {
       if posterUrl == nil, loads { onPosterUnavailable?() }
     }
     .overlay {
+      if dimsPoster { Color.black.opacity(0.25).transition(.opacity) }
+    }
+    .animation(.easeOut(duration: 0.25), value: dimsPoster)
+    .overlay {
       if showBadges {
         // 四角徽标：渐变托底，不垫底座
         BadgeOverlay(
@@ -451,7 +510,10 @@ struct MediaCard: View {
           bottomLeftText: bottomLeftText,
           bottomLeftSecondaryText: bottomLeftSecondaryText,
           source: source,
-          bottomLeftIcon: bottomLeftIcon
+          bottomLeftIcon: bottomLeftIcon,
+          emphasizesStatus: emphasizesStatus,
+          bottomLeftShorterTexts: bottomLeftShorterTexts,
+          subscriber: subscriber
         )
         .equatable()
       }

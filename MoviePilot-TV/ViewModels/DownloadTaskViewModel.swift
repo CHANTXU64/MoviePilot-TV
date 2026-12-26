@@ -181,15 +181,8 @@ class DownloadTaskViewModel: ObservableObject {
         return
       }
 
-      if apiService.accessPolicy.downloads != .all {
-        if let userName = apiService.currentUser?.user_name {
-          newDownloads = newDownloads.filter {
-            $0.userid == userName || $0.username == userName
-          }
-        } else {
-          newDownloads = []
-        }
-      }
+      let policy = apiService.accessPolicy
+      newDownloads = newDownloads.filter { policy.canViewDownload(userid: $0.userid, username: $0.username) }
 
       let newDownloadIds = Set(newDownloads.map { $0.id })
       let existingDownloadsById = Dictionary(uniqueKeysWithValues: downloads.map { ($0.id, $0) })
