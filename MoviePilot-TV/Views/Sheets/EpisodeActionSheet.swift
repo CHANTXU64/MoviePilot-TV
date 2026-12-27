@@ -11,14 +11,14 @@ final class EpisodePanelFile {
 
     // 进度或清单时间戳刷新不丢掉已经选好的版本和轨道。身份、依据或用途改变才重新加载。
     static func == (lhs: Self, rhs: Self) -> Bool {
-      lhs.retry == rhs.retry && lhs.candidate?.remembered == rhs.candidate?.remembered && lhs.hasSameFile(as: rhs)
+      lhs.retry == rhs.retry && lhs.candidate?.remembered == rhs.candidate?.remembered
+        && (lhs.candidate?.match == nil) == (rhs.candidate?.match == nil) && lhs.hasSameFile(as: rhs)
     }
 
     func hasSameFile(as other: Self) -> Bool {
       guard episode == other.episode else { return false }
       if let a = candidate, let b = other.candidate {
-        return a.presentedInstance == b.presentedInstance && a.isManualOnly == b.isManualOnly
-          && a.matchesFile(b) && b.matchesFile(a)
+        return a.sharesTrackDraft(with: b)
       }
       return candidate == other.candidate && availability == other.availability
     }
@@ -94,7 +94,7 @@ struct EpisodeActionSheet: View {
     guard let chosen else { return candidates.first.map(panelCandidate) }
     // 首选变化通知可能先于保存回调。此时用重新核实过的同一文件承接草稿，避免中间出现空选择。
     if (saving ?? awaitingUpdate)?.id == chosen.id,
-      let updated = candidates.first(where: { chosen.matchesFile($0) && $0.matchesFile(chosen) }) {
+      let updated = candidates.first(where: chosen.matchesFile) {
       return panelCandidate(updated)
     }
     return candidates.first(where: chosen.stillMatches)?.forPanel(isDefault: chosen.usesCardPermission)
@@ -110,12 +110,20 @@ struct EpisodeActionSheet: View {
   }
 
   private var fileProblem: String? {
-    if chosen != nil && current == nil { return "选中的文件已不可用，请重新选择" }
     if file?.request == fileRequest && file?.failed == true { return "未能读取文件信息，请重新核对" }
     return problem
   }
 
   private var selectedPanel: EpisodeEntry.Panel {
+    Self.panel(for: entry, chosen: chosen, current: current)
+  }
+
+  static func panel(
+    for entry: EpisodeEntry, chosen: EpisodeFileCandidate?, current: EpisodeFileCandidate?
+  ) -> EpisodeEntry.Panel {
+    if chosen != nil, current == nil, entry.offersPlayback {
+      return .init(.caution, "选中的文件已不可用", "请重新选择文件，或重新核对这一集。", buttons: [.recheck])
+    }
     guard let current, chosen != nil || current.isManualOnly else { return entry.panel }
     if !current.confirmed, let match = current.match {
       return EpisodeEntry(

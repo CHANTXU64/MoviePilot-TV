@@ -288,7 +288,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   var playPauseAction: PlayPauseAction? {
     if canPlayFromCard { return .play }
     if uncertainMatch != nil { return .openPanel }
-    if case .cached = availability { return .openPanel }
+    if hasCachedCandidate { return .openPanel }
     return notPlayableMessage.map(PlayPauseAction.explain)
   }
 
@@ -382,6 +382,11 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     var message: String? { headline.map { StatusText(headline: $0, detail: detail).joined } }
   }
 
+  private var hasCachedCandidate: Bool {
+    if case .cached = availability { return true }
+    return false
+  }
+
   var panel: Panel {
     if let server = playableServer {
       return Panel(.ready, "可以播放", "在“\(server)”上", buttons: [.play])
@@ -422,7 +427,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     // 不能重新试看时按钮灰着留在原位，下面写原因。
     let retry: [PanelButton] = [canStartTrial ? .startTrial(isRetry: true) : .trialUnavailable(isRetry: true)]
     let retryNote = canStartTrial ? nil : trialUnavailableReason
-    if case .concluded(let ending) = trial.progress {
+    if case .concluded(let ending) = trial.progress, !hasCachedCandidate {
       // 服务器读取失败时留着「重新检查」：查成了才能重新试看。
       return explained(.info, "试看结束", ending.message, (availabilityFailed ? [.recheck] : []) + retry, note: retryNote)
     }

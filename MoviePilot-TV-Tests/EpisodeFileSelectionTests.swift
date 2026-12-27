@@ -423,6 +423,47 @@ final class EpisodeFileSelectionTests: XCTestCase {
     XCTAssertNil(back.selection, "不能拿另一份文件的版本和轨道起播")
   }
 
+  func testEvidenceUpgradeKeepsTrackDraftButStillVerifiesTheCurrentFile() async throws {
+    var details = selection([try remux(), try remux(id: "b")]).details
+    let destination = PlaybackServer.Destination()
+    let numbered = UncertainEpisodeMatch(season: 1, episode: 1, episodeGroup: nil, airDate: .unknown)
+    func file(_ match: UncertainEpisodeMatch?, remembered: Bool = false, path: String = "/e1.mkv") -> EpisodeFileCandidate {
+      .init(id: details.file, destination: destination, series: 100, episode: 101,
+        item: .init(id: "e1", kind: .episode, seasonNumber: 1, episodeNumber: 1, path: path, seriesID: "s1"),
+        coverage: [], match: match, remembered: remembered)
+    }
+    let old = file(numbered)
+    let updated = file(nil)
+    XCTAssertTrue(old.stillMatches(updated))
+    XCTAssertFalse(updated.stillMatches(old))
+    XCTAssertTrue(file(numbered, remembered: true).stillMatches(file(nil, remembered: true)))
+    XCTAssertFalse(old.stillMatches(file(nil, remembered: true)))
+    var conflict = numbered
+    conflict.identityConflict = true
+    XCTAssertFalse(file(conflict).stillMatches(updated))
+    XCTAssertFalse(file(conflict).sharesTrackDraft(with: updated))
+    XCTAssertFalse(old.stillMatches(file(nil, path: "/other.mkv")))
+    let initial = EpisodePanelFile(.init(episode: 101, candidate: old, availability: nil))
+    details.candidate = old
+    await initial.load { _ in details }
+    var selection = try XCTUnwrap(initial.selection)
+    selection.selectVersion("b")
+    selection.selectSubtitle(.off)
+    initial.update(selection)
+    let next = EpisodePanelFile(.init(episode: 101, candidate: updated, availability: nil))
+    XCTAssertTrue(initial.isRestoringPick(for: next.request))
+    details.candidate = updated
+    await next.load(preserving: initial) { _ in details }
+    XCTAssertEqual(next.selection?.sourceID, "b")
+    XCTAssertEqual(next.selection?.subtitle, .off)
+    XCTAssertEqual(next.selection?.pick?.candidate, updated)
+    let entry = EpisodeEntry(availability: .playable(server: "other"))
+    let lost = EpisodeActionSheet.panel(for: entry, chosen: old, current: nil)
+    XCTAssertEqual(lost.headline, "选中的文件已不可用")
+    XCTAssertEqual(lost.buttons, [.recheck])
+    XCTAssertEqual(EpisodeActionSheet.panel(for: entry, chosen: nil, current: nil), entry.panel)
+  }
+
   func testRecheckingOnlyRestoresTheDraftForTheSameFileAndTracks() async throws {
     let firstSource = try remux()
     let details = selection([firstSource, try remux(id: "b")]).details

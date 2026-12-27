@@ -13,6 +13,14 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
   let total: Int?
   private(set) var complete = true
 
+  // 混有无编号行时，仍能凭本轮见过的编号淘汰旧记录，但不能用它们提前结束下一次分页。
+  private var mixedPageIDs: Set<Int>?
+  private enum CodingKeys: String, CodingKey { case records, seenIDs, total, complete }
+
+  private var observedIDs: Set<Int> {
+    seenIDs ?? mixedPageIDs ?? Set(records.compactMap(\.id))
+  }
+
   init(records: [EpisodeTransferRecord], seenIDs: Set<Int>?, total: Int?) {
     self.records = records
     self.seenIDs = seenIDs
@@ -26,6 +34,7 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
     self.init(
       records: rows.filter { $0.belongs(toSeries: tmdbID) && $0.id.map { kept.insert($0).inserted } ?? true },
       seenIDs: ids.count == rows.count ? Set(ids) : nil, total: total)
+    if seenIDs == nil { mixedPageIDs = Set(ids) }
   }
 
   /// 缺页、截断或总数不符时，不能拿已读的编号当下一轮的停止条件。
@@ -73,6 +82,9 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
     let path: String
     /// 已有单集编号的副本参与路径消歧，通常无需为它补查历史。
     var needsRecord = true
+    var season: Int?
+    var episode: Int?
+    var filePath: EpisodeFilePath? { EpisodeFilePath(path: path, season: season, episode: episode) }
   }
 
   /// 同一轮的多个服务器、关键词和对账重读共用。
@@ -98,7 +110,7 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
     /// 只补未查完的单集。一次完整查询排除的旧编号在别的关键词下也不能复活。
     func retainingSingles(from previous: Batch) -> Batch {
       guard !complete else { return self }
-      var ids = Set(queries.values.flatMap { $0.seenIDs ?? [] })
+      var ids = Set(queries.values.flatMap(\.observedIDs))
       var paths = Set(records.compactMap(\.path))
       for name in previous.order where queries[name]?.complete == true {
         let removed = previous.queries[name]?.records ?? []
@@ -123,11 +135,11 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
       // 同服所有副本参与消歧，只要求需要整理记录的条目命中。不同服务器共用分页预算。
       let groups = Dictionary(grouping: targets, by: \.server).values.filter { $0.contains(where: \.needsRecord) }
       return !groups.isEmpty && groups.allSatisfy { files in
-        let paths = files.compactMap { EpisodeFilePath(path: $0.path) }
+        let paths = files.compactMap(\.filePath)
         guard paths.count == files.count else { return false }
         let matches = EpisodeFilePath.matches(records, paths: paths)
         return zip(files, paths).allSatisfy { file, path in
-          !file.needsRecord || matches[path.fullPath]?.placement?.episodes.count == 1
+          !file.needsRecord || path.match(in: matches)?.placement?.episodes.count == 1
         }
       }
     }

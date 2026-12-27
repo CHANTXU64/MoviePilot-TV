@@ -110,7 +110,11 @@ final class EpisodeResolver {
       ttlForValue: { $0.usesHistoryPreview ? nil : Self.episodeIndexTTL }, now: now)
     transferRecords = CoalescingCache(
       ttl: Self.transferRecordTTL, capacity: Self.transferRecordHistoryCapacity, renewsTTLOnAccess: false,
-      ttlForValue: { $0.verified?.queries.isEmpty == true ? nil : Self.transferRecordTTL }, now: now)
+      ttlForValue: { value in
+        // 本地预览核对失败时，页面接到通知会立刻重读。只在本次集索引的有效期内复用失败状态。
+        if let check = value.verified, check.queries.isEmpty { return check.failed ? Self.episodeIndexTTL : nil }
+        return Self.transferRecordTTL
+      }, now: now)
   }
 
   func tearDown() {
@@ -1047,7 +1051,8 @@ final class EpisodeResolver {
         }
       }
       return .init(server: profile, itemID: file.id, path: path,
-        needsRecord: file.tmdbEpisodeID == nil || checkingPaths.contains(path))
+        needsRecord: file.tmdbEpisodeID == nil || checkingPaths.contains(path),
+        season: file.seasonNumber, episode: file.episodeNumber)
     })
     rememberTransferRecordRequest(
       key, server: connection.serverName, files: targets, complete: series.incompleteReason == nil)
@@ -1347,11 +1352,11 @@ final class EpisodeResolver {
       result.isPreview = fromDisk
       // 历史快照只补展示用集号，不参与剧集组推断、确认文件、进度和试看。
       guard !targets.isEmpty, fromDisk || (!batch.complete && checked.records != batch.records) else { return result }
-      let paths = targets.compactMap { EpisodeFilePath(path: $0.path) }
+      let paths = targets.compactMap(\.filePath)
       let matches = EpisodeFilePath.matches(batch.records, paths: paths)
       result.cachedSingles = targets.compactMap { file in
-        guard file.needsRecord, let path = EpisodeFilePath(path: file.path),
-          let placement = matches[path.fullPath]?.placement, placement.episodes.count == 1 else { return nil }
+        guard file.needsRecord, let path = file.filePath,
+          let placement = path.match(in: matches)?.placement, placement.episodes.count == 1 else { return nil }
         return placement
       }
       return result
@@ -1371,7 +1376,10 @@ final class EpisodeResolver {
   private struct TransferRecordHistory {
     var last: SeriesTransferRecords?
     var byServer: [String: Set<TransferRecordQuery.Target>] = [:]
-    var requestedFiles: Set<TransferRecordQuery.Target> { Set(byServer.values.joined()) }
+    // 同服已编号的文件仍参与路径消歧，整台服务器无需查询时不影响其他服务器的缓存。
+    var requestedFiles: Set<TransferRecordQuery.Target> {
+      Set(byServer.values.lazy.filter { $0.contains(where: \.needsRecord) }.joined())
+    }
     var usedAt: Date
   }
 
@@ -1491,7 +1499,6 @@ final class EpisodeResolver {
             rememberTransferRecords(value, for: key)
             if value.shouldPersist { disk?.store(value.snapshot) }
           } else if last?.fromDisk == true {
-            transferRecords.removeCachedValue(forKey: key)
             rememberTransferRecords(value, for: key)
           }
           // 即使记录相同，展示状态也要从“正在核对”切到本次查询的结论。
@@ -1743,7 +1750,7 @@ final class EpisodeResolver {
           .first(where: { $0.id == file }),
           choice?.stillMatches(current) ?? current.confirmed,
           !current.isManualOnly || queued.chosenFile != nil,
-          choice?.usesCardPermission != true || queued.context.episodeGroup == nil
+          choice?.usesCardPermission != true || current.match == nil || queued.context.episodeGroup == nil
             || current.match?.episodeGroup == queued.context.episodeGroup,
           queued.pick == nil || queued.pick?.file == file
         else { throw PlaybackError.episodeUnavailable("播放文件已变化，请重新选择") }
@@ -1771,7 +1778,7 @@ final class EpisodeResolver {
         }
         let fresh = try await self.verifiedFile(current, in: index, on: connection, detail: detail)
         var selected = queued
-        selected.coveredEpisodeIDs = current.coverage
+        selected.coverage = index.coverage(of: current.item)
         return try await PlaybackPreparation.prepare(
           fresh, on: connection, read: self.reporter.progressRead,
           preferredSourceID: queued.pick?.versionID(for: file), episode: selected)
@@ -1996,7 +2003,7 @@ final class EpisodeResolver {
         switch ServerEpisodeIndex.admit(fresh, as: judgement) {
         case .same:
           var selected = episode
-          selected.coveredEpisodeIDs = judgement.coveredEpisodeIDs
+          selected.coverage = judgement.coverage
           return .prepared(try await PlaybackPreparation.prepare(
             fresh.admitted(as: judgement), on: connection, read: reporter.progressRead, episode: selected))
         case .changed: return .stale
@@ -2104,7 +2111,7 @@ final class EpisodeResolver {
     var navigation = queued
     var episodeIDsOnServer: Set<Int>?
     // 首页和按首集 ID 直接换集时，整理记录里的结束集不在详情中。只采用与正在播的文件一致的索引。
-    let checkHistory = direction == .next && queued.coveredEpisodeIDs.isEmpty && playback.item.path != nil
+    let checkHistory = direction == .next && queued.coverage.ids.isEmpty && playback.item.path != nil
     if direction == .previous || checkHistory {
       let index =
         if let refreshedIndex { refreshedIndex } else {
@@ -2115,8 +2122,8 @@ final class EpisodeResolver {
       } else if let index = index?.index, let id = queued.episode.tmdbEpisodeID,
         let file = index.confirmedEpisodes(tmdbEpisodeID: id).first(where: { $0.id == playback.item.id }) {
         let judgement = index.judgement(of: file, as: id)
-        if !judgement.coveredEpisodeIDs.isEmpty, ServerEpisodeIndex.admit(playback.item, as: judgement) == .same {
-          navigation.coveredEpisodeIDs = judgement.coveredEpisodeIDs
+        if !judgement.coverage.ids.isEmpty, ServerEpisodeIndex.admit(playback.item, as: judgement) == .same {
+          navigation.coverage = judgement.coverage
         }
       }
     }

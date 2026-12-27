@@ -13378,11 +13378,21 @@ extension PlaybackCoordinatorTests {
       PlaybackURLProtocol.stub.configure { $0.transferHistoryGate = nil }
       gate.signal()
       try await waitUntil { notified }
+      let count = transferHistoryQueries().count
       let after = await restarted.episodePlaybackLookup(for: episodes, context: show)
+      XCTAssertEqual(transferHistoryQueries().count, count, "通知页面重读时不应再次请求刚失败的整理记录")
+      XCTAssertEqual(after?.availability.first, .cached(server: "emby", checking: false))
       let entry = EpisodeEntry(availability: after?.availability.first)
       XCTAssertEqual(entry.primaryAction, .openPanel)
       XCTAssertTrue(entry.panel.buttons.contains(.recheck))
       XCTAssertFalse(entry.isPlayable)
+      PlaybackURLProtocol.stub.configure {
+        $0.transferHistoryStatus = 200
+        $0.transferHistoryPages = ["长风渡*|1": Self.transferPage([Self.transferRecord(mediaID: "100")], total: 1)]
+      }
+      let retry = await restarted.episodePlaybackLookup(for: episodes, context: show, forceRefresh: true)
+      XCTAssertGreaterThan(transferHistoryQueries().count, count)
+      XCTAssertEqual(retry?.availability.first, .playable(server: "emby"))
     }
   }
 
@@ -13546,6 +13556,45 @@ extension PlaybackCoordinatorTests {
     #"{"Id":"e-y","Type":"Episode","Name":"Emby 集名","SeriesName":"长风渡","Path":"/data/电视剧/长风渡 (2023)/Season 1/长风渡 - S01E11 - 第 11 集.mkv"}"#
   private static let transferRecordE11 =
     #"{"id":2,"media_source":"themoviedb","media_id":"100","type":"电视剧","seasons":"S01","episodes":"E11","episode_group":"g1","dest":"/media/tv/长风渡 (2023)/Season 1/长风渡 - S01E11 - 第 11 集.mkv","status":true}"#
+
+  func testLateServerWithOnlyIdentifiedFilesDoesNotInvalidateTransferHistory() async throws {
+    nonisolated(unsafe) var now = Date()
+    let coordinator = makeCoordinator(makeService(), now: { now })
+    let second = "other.playback-tests.local"
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    configureLibraryWithoutEpisodeIDs(Self.unnumberedFile, Self.unnumberedFileE11)
+    let known = Self.embyEpisode("known", season: 2, episode: 5, tmdb: 557, withPath: true)
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan)),\(Self.embyServer(name: "emby2", host: second))]"
+      $0.providerSearch["\(second)|tmdb.100"] = Self.series(id: "t1")
+      $0.episodes["\(second)|t1"] = Self.embyEpisodes(known)
+      $0.episodesGates = [second: gate]
+      let page = Self.transferPage([Self.transferRecord(mediaID: "100")], total: 1)
+      $0.transferHistoryPages = ["长风渡*|1": page, "长风渡|1": page]
+    }
+    let show = context()
+    let episodes = try groupSeason1()
+    let initial = Task { await coordinator.episodePlaybackLookup(for: episodes, context: show) }
+    try await waitUntil { self.transferHistoryQueries().count >= 2 }
+    PlaybackURLProtocol.stub.configure { $0.episodesGates = [:] }
+    gate.signal()
+    let first = await initial.value
+    XCTAssertEqual(first?.availability.first, .playable(server: "emby"))
+    let requests = transferHistoryQueries()
+    for step in 1...3 {
+      now.addTimeInterval(EpisodeResolver.episodeIndexTTL + 2)
+      if step == 2 {
+        PlaybackURLProtocol.stub.configure {
+          $0.episodes["\(second)|t1"] = Self.embyEpisodes(
+            known, Self.embyEpisode("new", season: 2, episode: 6, tmdb: 558, withPath: true))
+        }
+      }
+      let refreshed = await coordinator.episodePlaybackLookup(for: episodes, context: show)
+      XCTAssertEqual(refreshed?.availability.first, .playable(server: "emby"))
+      XCTAssertEqual(transferHistoryQueries(), requests)
+    }
+  }
 
   func testTransferRecordsAreReusedUntilANewFileAppearsThenReadIncrementally() async throws {
     configureLibraryWithoutEpisodeIDs(Self.unnumberedFile)
@@ -14094,6 +14143,38 @@ extension PlaybackCoordinatorTests {
     coordinator.endCurrentSession()
   }
 
+  func testAdjacentEpisodeDoesNotReplayTheSamePathUnderAnotherItemID() async throws {
+    let alias = #"{"Id":"alias","Type":"Episode","SeriesId":"s1","ParentIndexNumber":2,"IndexNumber":3,"Path":"/show/S02/E03.mp4"}"#
+    let original = #"{"Id":"original","Type":"Episode","SeriesId":"s1","ParentIndexNumber":2,"IndexNumber":3,"Path":"/show/S02/E03.mkv"}"#
+    let next = #"{"Id":"next","Type":"Episode","SeriesId":"s1","ParentIndexNumber":2,"IndexNumber":4,"Path":"/show/S02/E03.mp4"}"#
+    let separate = #"{"Id":"separate","Type":"Episode","SeriesId":"s1","ParentIndexNumber":2,"IndexNumber":4,"Path":"/show/S02/E04.mp4"}"#
+    configureLibraryWithoutEpisodeIDs(alias, original, next)
+    PlaybackURLProtocol.stub.configure {
+      let record = #"{"id":1,"media_source":"themoviedb","media_id":"100","type":"电视剧","seasons":"S02","episodes":"E03","dest":"/show/S02/E03.mkv","status":true}"#
+      $0.transferHistoryPages = ["长风渡*|1": Self.transferPage([record], total: 1)]
+    }
+    let coordinator = makeCoordinator(makeService())
+    defer { coordinator.endCurrentSession() }
+    let season = try defaultSeason2Episodes()
+    let target = QueuedEpisode(context: context(group: nil), episode: season[1], seasonEpisodes: season)
+    await run(coordinator, .episode(target, accepting: .confirmedOnly))
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.item.id, "alias")
+    let ambiguous = try await coordinator.adjacentEpisode(.next, from: session.playback)
+    guard case .stop(let reason) = ambiguous else { return XCTFail("不能重播同一路径，也不能跳过下一集") }
+    XCTAssertTrue(reason.contains("同一文件"))
+    PlaybackURLProtocol.stub.configure {
+      $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(alias, original, next, separate)
+      $0.items["\(Self.lan)|separate"] = separate
+    }
+    let result = try await coordinator.adjacentEpisode(.next, from: session.playback, refresh: true)
+    guard case .play(let entry, _) = result else { return XCTFail("存在独立文件时应继续播放") }
+    XCTAssertEqual(entry.item.id, "separate")
+    coordinator.switchItem(to: entry.item.id, episode: entry.queued(in: target.context), in: session)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.item.id, "separate", "实际切集重查索引后也不能退回原文件")
+  }
+
   func testSameDirectoryVersionsBothRemainPlaybackCandidates() async throws {
     configureLibraryWithoutEpisodeIDs(
       #"{"Id":"original","Type":"Episode","ParentIndexNumber":2,"IndexNumber":3,"Path":"/emby/长风渡/Season 2/03.mp4"}"#,
@@ -14559,6 +14640,34 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(entry.item.id, "fifth")
   }
 
+  func testMergedFileVersionSwitchAcceptsOnlyTheFirstIDAddedDuringPlayback() async throws {
+    let known = Self.multiEpisodeFile.replacingOccurrences(of: #""Type":"Episode""#, with: #""Type":"Episode","SeriesId":"s1""#)
+    let bare = known.replacingOccurrences(of: #","ProviderIds":{"Tmdb":"555"}"#, with: "")
+    let supplemented = known.replacingOccurrences(of: #""Tmdb":"555""#, with: #""Tmdb":"555","Tvdb":"700""#)
+    let wrong = known.replacingOccurrences(of: "555", with: "556")
+    let season = try defaultSeason2Episodes()
+    for episode in season[1...2] {
+      for (detail, allowed) in [(known, true), (supplemented, true), (wrong, false)] {
+        configureMultiEpisodeFile()
+        PlaybackURLProtocol.stub.configure {
+          $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(bare)
+          $0.items["\(Self.lan)|e-s2e3-4"] = bare
+          $0.playbackInfo = #"{"PlaySessionId":"ps","MediaSources":[{"Id":"src1","Container":"mkv","Protocol":"File"},{"Id":"src2","Container":"mp4","Protocol":"File"}]}"#
+        }
+        let coordinator = makeCoordinator(makeService())
+        defer { coordinator.endCurrentSession() }
+        let target = QueuedEpisode(context: context(group: nil), episode: episode, seasonEpisodes: season)
+        await run(coordinator, .episode(target, accepting: .numberMatches))
+        let session = try XCTUnwrap(coordinator.session)
+        XCTAssertEqual(session.mediaSource.id, "src1")
+        PlaybackURLProtocol.stub.configure { $0.items["\(Self.lan)|e-s2e3-4"] = detail }
+        coordinator.switchItem(to: "e-s2e3-4", mediaSourceID: "src2", startPosition: 30, in: session) { _ in }
+        await coordinator.switchTaskForTesting?.value
+        XCTAssertEqual(session.mediaSource.id, allowed ? "src2" : "src1")
+      }
+    }
+  }
+
   func testMergedEpisodeQueueFromHomeSurvivesManualVersionChange() async throws {
     configureMultiEpisodeFile()
     let pair = Self.multiEpisodeFile.replacingOccurrences(of: #""Type":"Episode""#, with: #""Type":"Episode","SeriesId":"s1""#)
@@ -14576,7 +14685,7 @@ extension PlaybackCoordinatorTests {
     await run(coordinator, .serverEpisode(serverName: "emby", itemID: "e-s2e3-4"))
     let session = try XCTUnwrap(coordinator.session)
     let queued = try XCTUnwrap(session.episode)
-    XCTAssertEqual(queued.coveredEpisodeIDs, [555, 556])
+    XCTAssertEqual(queued.coverage.ids, [555, 556])
     coordinator.switchItem(to: session.item.id, mediaSourceID: "src2", episode: queued, in: session)
     await coordinator.switchTaskForTesting?.value
     XCTAssertEqual(session.playback.version.uniqueSourceID, "src2")
@@ -14791,6 +14900,38 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(coordinator.session?.item.id, "x-uhd", "播有续播点的那一份，不从头播旧索引里的另一份")
     XCTAssertEqual(coordinator.session?.startSeconds, 1800)
     coordinator.endCurrentSession()
+  }
+
+  func testPanelSelectionSurvivesTransferConfirmationOfTheSameFile() async throws {
+    let raw = #"{"Id":"one","Type":"Episode","SeriesId":"s1","ParentIndexNumber":2,"IndexNumber":3,"Path":"/series/Season 2/one.mkv"}"#
+    configureLibraryWithoutEpisodeIDs(raw)
+    PlaybackURLProtocol.stub.configure { $0.items["\(Self.lan)|s1"] = Self.series() }
+    let api = makeService()
+    let coordinator = makeCoordinator(api)
+    defer {
+      coordinator.endCurrentSession()
+      api.accountData.save([EpisodeFileMemory.Record](), for: .episodeFileMemory)
+    }
+    var target = try queued(0)
+    let initial = await coordinator.episodePlaybackLookup(for: target.seasonEpisodes, context: target.context)
+    let chosen = try XCTUnwrap(initial?.candidates[555]?.first)
+    XCTAssertFalse(chosen.confirmed)
+    target.chosenFile = chosen.forPanel(isDefault: true)
+    PlaybackURLProtocol.stub.configure {
+      let record = #"{"id":1,"media_source":"themoviedb","media_id":"100","type":"电视剧","seasons":"S02","episodes":"E03","dest":"/series/Season 2/one.mkv","status":true}"#
+      let page = Self.transferPage([record], total: 1)
+      $0.transferHistoryPages = ["长风渡*|1": page, "长风渡|1": page]
+    }
+    let fresh = await coordinator.episodePlaybackLookup(for: target.seasonEpisodes, context: target.context, forceRefresh: true)
+    let confirmed = try XCTUnwrap(fresh?.candidates[555]?.first)
+    XCTAssertEqual(chosen.item, confirmed.item)
+    XCTAssertTrue(confirmed.confirmed)
+    XCTAssertFalse(confirmed.stillMatches(chosen), "已核实的依据消失时不能静默降级")
+    await run(coordinator, .episode(target, accepting: .numberMatches))
+    XCTAssertEqual(coordinator.session?.item.id, "one")
+    coordinator.endCurrentSession()
+    try await coordinator.setRemembered(chosen, context: target.context, episode: target.episode, remember: true)
+    XCTAssertEqual(EpisodeFileMemory(data: api.accountData).records(for: 100).first?.item, "one")
   }
 
   func testEpisodeExplicitFileNeverFallsBackToAnotherCopy() async throws {

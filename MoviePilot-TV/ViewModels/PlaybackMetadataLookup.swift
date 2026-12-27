@@ -223,7 +223,7 @@ enum PlaybackMetadataLookup {
       if item.episodeNumberEnd != nil {
         let key = EpisodeListKey(episodeGroup: nil, season: found.season)
         let index = ServerEpisodeIndex(serverName: server, hasSeries: true, episodes: [item], lists: [key: found.list])
-        queued.coveredEpisodeIDs = index.coverageByFile[item.id] ?? []
+        queued.coverage = index.coverage(of: item)
       }
       return EpisodeContext(queued: queued, detail: detail, fileAtLookup: item)
     }

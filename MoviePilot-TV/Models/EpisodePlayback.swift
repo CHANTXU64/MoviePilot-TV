@@ -227,7 +227,7 @@ nonisolated struct QueuedEpisode: Equatable, Sendable {
   /// 续播选用的记忆文件可以来自另一台服务器。该文件的归属和决定集号的观看记录分别核对。
   var rememberedDestination: PlaybackServer.Destination? = nil
   /// 开流前按实际选中文件核实，换到另一份文件时重新计算。
-  var coveredEpisodeIDs: Set<Int> = []
+  var coverage = EpisodeCoverage()
   /// 前面播过的离散合并集，只有沿下一集前进时传递，手选一集时清空。
   var previouslyCovered: Set<Int> = []
   /// 单集面板里改选的版本、音轨和字幕；没改过时为 nil。
@@ -703,7 +703,7 @@ nonisolated enum EpisodeNavigator {
       }
     }
     var seenEpisodeIDs = Set(list.compactMap(\.tmdbEpisodeID))
-    var remaining = direction == .next ? queued.coveredEpisodeIDs.union(queued.previouslyCovered) : []
+    var remaining = direction == .next ? queued.coverage.ids.union(queued.previouslyCovered) : []
     remaining.subtract(list.prefix(through: currentIndex).compactMap(\.tmdbEpisodeID))
     var index = currentIndex + direction.step
     var scannedSeasons = 0

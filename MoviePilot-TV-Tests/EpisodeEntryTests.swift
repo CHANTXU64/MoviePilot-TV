@@ -520,6 +520,19 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertEqual(paused.panel.detail, "订阅已暂停，不能单独试看这一集")
   }
 
+  func testConcludedTrialDoesNotHideTheCurrentHistoryCheckOrRetry() {
+    let ended = trial(.concluded(.noEligibleResource))
+    let checking = entry(.cached(server: "emby", checking: true), trial: ended)
+    XCTAssertEqual(checking.panel.headline, "正在核对这一集")
+    XCTAssertEqual(checking.panel.buttons, [.play])
+    XCTAssertEqual(checking.primaryAction, .play)
+    let failed = entry(.cached(server: "emby", checking: false), trial: ended)
+    XCTAssertEqual(failed.panel.headline, "暂时无法确认这一集")
+    XCTAssertEqual(failed.panel.buttons, [.recheck])
+    XCTAssertEqual(failed.primaryAction, .openPanel)
+    XCTAssertFalse(failed.canStartTrial)
+  }
+
   func testConcludedTrialExplainsWhyRetryIsUnavailableWhileCheckingOrAfterReadFailure() {
     let ending = trial(.concluded(.noEligibleResource))
     let loading = entry(nil, trial: ending, checking: true).panel

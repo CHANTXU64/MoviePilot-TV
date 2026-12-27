@@ -761,7 +761,7 @@ final class EpisodeNavigatorTests: XCTestCase {
   func testDiscreteCombinedEpisodesSkipOnlyCoveredContentAcrossTwoTransitions() async throws {
     let list = list(season: 1, ids: [101, 102, 103, 104])
     var start = queued(list[0], seasons: [1], known: list)
-    start.coveredEpisodeIDs = [101, 103]
+    start.coverage = .init(ids: [101, 103], firstID: 101)
     let second = try await EpisodeNavigator.adjacent(
       .next, from: start, currentItemID: "combined", loadSeason: { _ in list },
       status: { _ in .playable(self.item("second")) })

@@ -140,6 +140,46 @@ final class TransferRecordQueryTests: XCTestCase {
     }
   }
 
+  func testMixedIDsInvalidateMovedAndReassignedRecordsBeforeFilteringTheSeries() async throws {
+    let old = [record(1), record(2, episode: 2), record(3, episode: 3), record(4, episode: 4)]
+    let previous = TransferRecordQuery.Batch(
+      queries: ["Show*": .init(records: old, seenIDs: [1, 2, 3, 4], total: 4)], order: ["Show*"])
+    let moved = record(1, episode: 5)
+    let missingPath = EpisodeTransferRecord(id: 3, mediaID: "100", seasons: "S01", episodes: "E03", path: nil)
+    let rows = [moved, record(2, show: "200"), missingPath, record(nil, show: "200")]
+    for limit in [1, 2] {
+      let fresh = try await TransferRecordQuery.readBatch(
+        queries: ["Show*"], tmdbID: 100, previous: [:], pageSize: 4, budget: .init(limit)
+      ) { _, page in
+        if page == 2 { throw APIError.httpStatus(statusCode: 502, message: nil) }
+        return (rows, 8)
+      }
+      XCTAssertNil(fresh.queries["Show*"]?.seenIDs)
+      let result = fresh.retainingSingles(from: previous)
+      XCTAssertFalse(result.complete)
+      XCTAssertEqual(result.queries["Show*"]?.records, [moved, missingPath, old[3]])
+      XCTAssertEqual(result.records, [moved, missingPath, old[3]])
+      XCTAssertNil(result.queries["Show*"]?.seenIDs)
+    }
+  }
+
+  func testMixedIDsInCompletedPrefixRetireReassignedFilesFromAnUnreadKeyword() async throws {
+    let old = TransferRecordQuery.Batch(
+      queries: ["Show": .init(records: [record(1), record(2, episode: 2)], seenIDs: [1, 2], total: 2)],
+      order: ["Show"])
+    let fresh = try await TransferRecordQuery.readBatch(
+      queries: ["Show*", "Show"], tmdbID: 100, previous: [:], pageSize: 2, budget: .init(1)
+    ) { _, _ in ([self.record(1, show: "200"), self.record(nil, show: "200")], 2) }
+    XCTAssertTrue(fresh.exhausted)
+    XCTAssertNil(fresh.queries["Show*"]?.seenIDs)
+    let retained = fresh.retainingSingles(from: old)
+    XCTAssertEqual(retained.records, [record(2, episode: 2)])
+    let saved = try JSONEncoder().encode(retained)
+    let restored = try JSONDecoder().decode(TransferRecordQuery.Batch.self, from: saved)
+    XCTAssertNil(restored.queries["Show*"]?.seenIDs)
+    XCTAssertEqual(restored.records, retained.records)
+  }
+
   func testCompletedPrefixRemovalAlsoRetiresTheDuplicateFromAnUnavailableQuery() {
     let old = TransferRecordQuery(records: [record(1)], seenIDs: [1], total: 1)
     let oldBroad = TransferRecordQuery(records: [record(1), record(2, episode: 2)], seenIDs: [1, 2], total: 2)

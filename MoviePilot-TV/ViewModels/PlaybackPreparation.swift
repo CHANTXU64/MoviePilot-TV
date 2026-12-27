@@ -447,9 +447,9 @@ enum PlaybackSwitch {
           item = item.usingListing(original.item)
           // 同一会话的同一文件已经核对过季归属。换版仍检查最新详情，不重扫原生季。
           item.isActivePlaybackItem = true
-          if let current = original.episode, !current.coveredEpisodeIDs.isEmpty {
+          if let current = original.episode, !current.coverage.ids.isEmpty {
             let judgement = EpisodeFileJudgement(
-              file: original.item, tmdbEpisodeID: current.episode.tmdbEpisodeID, coveredEpisodeIDs: current.coveredEpisodeIDs)
+              file: original.item, tmdbEpisodeID: current.episode.tmdbEpisodeID, coverage: current.coverage)
             guard ServerEpisodeIndex.admit(item, as: judgement) == .same else {
               throw PlaybackError.episodeUnavailable("合并文件的季集信息已变化，请回到详情页重新核对")
             }

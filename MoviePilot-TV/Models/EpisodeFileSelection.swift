@@ -68,6 +68,7 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
       parts.append("本集首选")
     } else if let match {
       if match.identityConflict { parts.append("编号属于另一部剧") }
+      else if match.pathConflict { parts.append("另一集也指向此文件") }
       else if match.possibleCombined { parts.append("可能包含本集") }
       else if match.numberingConflict { parts.append("整理记录有歧义") }
       else if case .differs = match.airDate { parts.append("播出日期不符") }
@@ -86,6 +87,15 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
     remembered == other.remembered && matchesFile(other)
   }
 
+  /// 版本和轨道草稿只绑定实际文件。重新加载会用最新轨道表核对选择，不沿用旧的播放许可。
+  func sharesTrackDraft(with other: Self) -> Bool {
+    guard presentedInstance == other.presentedInstance, coverage == other.coverage,
+      isManualOnly == other.isManualOnly else { return false }
+    if match == nil, other.match != nil { return other.matchesFile(self) }
+    if match != nil, other.match == nil { return matchesFile(other) }
+    return matchesFile(other) && other.matchesFile(self)
+  }
+
   func matchesFile(_ other: Self) -> Bool {
     if let presentedInstance, let updated = other.presentedInstance, updated != presentedInstance { return false }
     guard id == other.id, destination == other.destination, series == other.series, episode == other.episode,
@@ -94,14 +104,13 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
       item.episodeNumberEnd == other.item.episodeNumberEnd, item.path == other.item.path,
       item.externalIDs.allSatisfy({ other.item.externalIDs[$0.key] == $0.value })
     else { return false }
-    // MP 可能只在单集详情中带回 TMDB ID。允许同一文件从按号匹配升级为已核实，
-    // 不让新增的记忆或消失的依据改变原选择的用途。
+    // 按号候选可被详情、整理记录或后台补查核实。首选本身不能替代核实，也不能反向丢失依据。
     if match?.possibleCombined == true, other.confirmed, other.coverage.contains(episode) { return true }
     guard coverage == other.coverage, isManualOnly == other.isManualOnly,
+      (match?.pathConflict == true) == (other.match?.pathConflict == true),
       (match?.possibleCombined == true) == (other.match?.possibleCombined == true),
       !usesCardPermission || other.confirmed || other.match?.acceptsCardPlayback == true else { return false }
-    if item.tmdbEpisodeID == nil, other.item.tmdbEpisodeID == episode, other.confirmed { return true }
-    return (match == nil) == (other.match == nil)
+    return match != nil || other.match == nil
   }
 }
 

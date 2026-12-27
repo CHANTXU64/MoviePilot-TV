@@ -220,6 +220,15 @@ final class SeriesContinuationTests: XCTestCase {
       choose([half, copy], resuming: half, catalogComplete: false), .playServerFile(half, resumes: true, episode: nil))
   }
 
+  func testSamePathWithAnotherEpisodeNumberRequiresConfirmationBeforeContinuing() {
+    let watched = file("watched", episode: 1, tmdb: 101, path: "/tv/show/shared.mkv")
+    let alias = file("alias", episode: 2, path: "/tv/show/shared.mkv")
+    let separate = file("separate", episode: 2, path: "/tv/show/E02.mkv")
+    XCTAssertEqual(choose([watched, alias], next: alias, watched: watched), .openPanel(episode(1, 2)))
+    XCTAssertEqual(choose([watched, alias, separate], next: alias, watched: watched),
+      .play(episode(1, 2), season: seasonList(1), resumeFile: nil))
+  }
+
   func testResumedFileWhoseExternalIDPointsToAnotherSeriesIsNeverPlayed() {
     // 外部编号指向别的剧：同号那一集有别的文件就播那份，没有就打开面板；对不到集列表的说明原因。
     // （Emby 的单集不带 TMDB 编号，按别的外部编号反查。）
