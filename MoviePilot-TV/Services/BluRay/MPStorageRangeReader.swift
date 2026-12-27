@@ -164,7 +164,11 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
         condition.broadcast()
         return false
       }
-      if end - position >= 2 * 1024 * 1024, suspended == nil {
+      if end == size {
+        // 全部文件字节都进了窗口时，只剩响应结束回调。即使播放器已暂停也要允许校验完成。
+        suspended?.resume()
+        suspended = nil
+      } else if end - position >= 2 * 1024 * 1024, suspended == nil {
         task.suspend()
         suspended = task
       }
