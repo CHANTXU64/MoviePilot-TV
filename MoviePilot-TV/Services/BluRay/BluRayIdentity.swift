@@ -234,8 +234,11 @@ nonisolated struct DiscHistory: Decodable, Sendable {
 nonisolated enum DiscError: LocalizedError, Equatable, Sendable {
   case unavailable, missing, incompleteSearch, scope, mapping, memory, changed, malformed, budget, invalidTitle, cuts
   case range, downloadRejected, interrupted, http(Int), fileMismatch(Int)
+  case probeLimit, probeTimeout
   var errorDescription: String? {
     switch self {
+    case .probeLimit: "蓝光标题探测超出读取上限"
+    case .probeTimeout: "蓝光标题探测超时，请检查连接后重试"
     case .unavailable: "当前账号没有可用的 MoviePilot 本地读盘权限"
     case .incompleteSearch: "只完成了部分查找，未找到可核实的原盘，请检查媒体库目录和电影 NFO"
     case .missing: "未找到对应的完整蓝光原盘，请检查本地媒体库挂载、整理记录或电影 NFO"

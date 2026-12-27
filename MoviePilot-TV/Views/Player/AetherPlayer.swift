@@ -2352,6 +2352,11 @@ final class AetherPlayer {
   private func loadDidFail(_ error: any Error, generation loadGeneration: UInt64) {
     if let error = error as? DiscError, generation == loadGeneration {
       active.discReader?.close()
+      engine?.stop(resetDisplayCriteria: false, finalTeardown: false)
+      presentation.discTitles = []
+      presentation.selectedDiscTitleID = nil
+      presentation.displayedDiscTitleID = nil
+      releaseRetiredFiles()
       reportFailure(PlaybackFailure(kind: "bdmv", message: error.localizedDescription), generation: loadGeneration)
       return
     }

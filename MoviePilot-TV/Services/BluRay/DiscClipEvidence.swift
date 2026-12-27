@@ -15,7 +15,7 @@ nonisolated struct DiscClipEvidence: Sendable {
     func value(_ i: Int) -> Int { word(i) << 16 | word(i + 2) }
     let seq = value(8)
     guard seq >= 32, seq + 26 <= data.count, value(seq) >= 22, seq + 4 + value(seq) <= data.count,
-      data[seq + 5] == 1, value(seq + 6) == 0, data[seq + 10] == 1, data[seq + 11] == 0,
+      data[seq + 5] == 1, value(seq + 6) <= value(seq + 14), data[seq + 10] == 1, data[seq + 11] == 0,
       Int64(value(seq + 14)) * 192 < size else { return nil }
     start = UInt64(value(seq + 18))
     end = UInt64(value(seq + 22))
@@ -38,23 +38,23 @@ nonisolated struct DiscClipEvidence: Sendable {
       guard coarse > 0, fine >= coarse, table >= base + 2 + streams * 12, table + 4 + coarse * 8 <= limit else { return [] }
       let entries = table + value(table)
       guard entries >= table + 4 + coarse * 8, entries + 4 * fine <= limit else { return [] }
-      var times: [UInt64] = []
-      var lastPacket = -1
+      var points: [(time: UInt64, packet: Int)] = []
       for i in 0..<coarse {
         let pos = table + 4 + 8 * i
         let first = value(pos) >> 14
         let next = i + 1 == coarse ? fine : value(pos + 8) >> 14
-        guard first == times.count, next > first, next <= fine else { return [] }
+        guard first == points.count, next > first, next <= fine else { return [] }
         for j in first..<next {
           let entry = value(entries + j * 4)
           let packet = (value(pos + 4) & ~0x1ffff) + (entry & 0x1ffff)
           let time = UInt64(((value(pos) & 0x3ffe) << 18) + (((entry >> 17) & 0x7ff) << 8))
-          guard packet > lastPacket, Int64(packet) * 192 < size, time >= (times.last ?? 0) else { return [] }
-          times.append(time)
-          lastPacket = packet
+          guard Int64(packet) * 192 < size else { return [] }
+          points.append((time, packet))
         }
       }
-      return times
+      points.sort { $0.time < $1.time }
+      guard zip(points, points.dropFirst()).allSatisfy({ $0.packet < $1.packet }) else { return [] }
+      return points.map(\.time)
     }
     keyframes = videoTimes()
   }
@@ -62,10 +62,9 @@ nonisolated struct DiscClipEvidence: Sendable {
   func covers(_ clip: DiscClipInfo, allowingCuts: Bool) -> Bool {
     guard clip.stcID == 0, clip.inTicks >= start, clip.outTicks <= end, clip.inTicks < clip.outTicks else { return false }
     if clip.inTicks == start, clip.outTicks == end { return true }
-    guard allowingCuts, let first = keyframes.first, let last = keyframes.last else { return false }
-    // EP 精度为 256 个 45 kHz tick。切点两侧都要有帧，避免引擎退化为整段。
-    if clip.inTicks > start && first + 256 > clip.inTicks { return false }
-    if clip.outTicks < end && last < clip.outTicks { return false }
+    guard allowingCuts, let last = keyframes.last else { return false }
+    // EP 表只记录 GOP 起点。末组内没有后继关键帧，引擎从末帧组起点读至物理片尾。
+    if clip.outTicks >= last { return true }
     func boundary(at time: UInt64) -> Int {
       var low = 0, high = keyframes.count
       while low < high {
@@ -76,7 +75,6 @@ nonisolated struct DiscClipEvidence: Sendable {
     }
     let lower = boundary(at: clip.inTicks)
     guard lower < keyframes.count, keyframes[lower] < clip.outTicks else { return false }
-    if clip.outTicks == end { return true }
     // 两端量化到同一访问点时引擎没有结束字节，会一直读到物理文件结尾。
     let upper = boundary(at: clip.outTicks)
     return upper < keyframes.count && upper > lower
@@ -127,7 +125,9 @@ extension DiscSnapshot {
         guard items.allSatisfy({ $0.stcID == 0 && $0.inTicks == clip.inTicks && $0.outTicks == clip.outTicks })
         else { throw DiscError.cuts }
         if let interval = measurements.interval(id) {
-          guard interval == clip.inTicks..<clip.outTicks else { throw DiscError.cuts }
+          // 裸流首尾只能用于确认近似整段，允许一个 EP 时间单位的舍入误差。
+          func near(_ a: UInt64, _ b: UInt64) -> Bool { max(a, b) - min(a, b) < 256 }
+          guard near(interval.lowerBound, clip.inTicks), near(interval.upperBound, clip.outTicks) else { throw DiscError.cuts }
         } else { missing.append(id) }
       }
     }
@@ -177,7 +177,7 @@ extension DiscSnapshot {
         try measurements.record(id, start: first, seconds: raw.durationSeconds)
       } catch {
         try Task.checkCancellation()
-        throw directory.failure.error ?? (error as? DiscError) ?? .cuts
+        throw directory.failure.error ?? (error as? DiscError) ?? DiscError.probeFailure(error, fallback: .cuts)
       }
     }
     try validate(title)

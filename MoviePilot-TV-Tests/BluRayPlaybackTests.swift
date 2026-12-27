@@ -227,10 +227,11 @@ extension BluRayPlaybackTests {
     data[72] = 0x10
     data[73] = 0x11
     word(74, 4)
-    data[79] = 4
+    let times = [0, 22500, 45000, 67500].filter { $0 < end }
+    data[79] = UInt8(times.count)
     word(80, 14)
     word(84, 12)
-    for (index, time) in [0, 22500, 45000, 67500].enumerated() {
+    for (index, time) in times.enumerated() {
       word(96 + index * 4, (time >> 8) << 17 | index)
     }
     return data
@@ -268,6 +269,12 @@ extension BluRayPlaybackTests {
     ])
     XCTAssertThrowsError(try disc.validate(repeated)) { XCTAssertEqual($0 as? DiscError, .cuts) }
     XCTAssertNoThrow(try snapshot(ids: ["00001"], end: 90000).validate(repeated))
+    let tail = try XCTUnwrap(DiscClipEvidence(clipInfo(end: 90000), size: 192 * 4))
+    for start: UInt64 in [0, 69000] {
+      let part = DiscClipInfo(clipID: "00001", inTicks: start, outTicks: 88125, stcID: 0, connectionCondition: 1)
+      XCTAssertTrue(tail.covers(part, allowingCuts: true))
+      XCTAssertFalse(tail.covers(part, allowingCuts: false))
+    }
     let short = TitleInfo(id: 2, name: "Short", durationSeconds: 0.49, chapterCount: 0, clips: [
       DiscClipInfo(clipID: "00001", inTicks: 23000, outTicks: 45000, stcID: 0, connectionCondition: 1)
     ])

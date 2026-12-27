@@ -1,6 +1,18 @@
 import AetherEngine
 import Foundation
 
+extension DiscError {
+  nonisolated static func probeFailure(_ error: Error, fallback: DiscError) -> DiscError {
+    guard let probe = error as? ProbeError else { return fallback }
+    switch probe {
+    case .inputLimit, .packetLimit, .packetSizeLimit: return .probeLimit
+    case .timedOut: return .probeTimeout
+    case .sourceBusy: return .interrupted
+    default: return fallback
+    }
+  }
+}
+
 /// 探测和播放必须使用同一份目录及字节快照。标题号只在这一次扫描内有意义。
 nonisolated final class BluRayDisc: Sendable, Equatable {
   private let snapshot: DiscSnapshot
@@ -43,7 +55,7 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
           limits: ProbeLimits(maxInputBytes: 64 * 1024 * 1024, timeBudget: 35), cancellation: cancellation)
       } catch {
         try Task.checkCancellation()
-        throw reader.failure.error ?? DiscError.invalidTitle
+        throw reader.failure.error ?? DiscError.probeFailure(error, fallback: .invalidTitle)
       }
       try Task.checkCancellation()
       guard snapshot.lifetime.valid else { throw DiscError.scope }
