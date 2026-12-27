@@ -68,7 +68,8 @@ nonisolated struct DiscNFO: Equatable, Sendable {
       switch key {
       case "title", "originaltitle": result.names.insert(value)
       case "year":
-        guard value.count == 4, Int(value) != nil, result.year == nil || result.year == value
+        guard value.wholeMatch(of: /[0-9]{4}/) != nil, value != "0000" else { return }
+        guard result.year == nil || result.year == value
         else { parser.abortParsing(); return }
         result.year = value
       default:
@@ -119,7 +120,11 @@ nonisolated struct DiscNFOQuery: Sendable {
         if tag.output.1 == tmdb { tagged.append(folder) }
       } else if let imdb = ids["imdb"], name.lowercased().contains(imdb.lowercased()) {
         tagged.append(folder)
-      } else if names.contains(where: { key.contains($0) }) {
+      } else if names.contains(where: { title in
+        guard title.count <= 3 else { return key.contains(title) }
+        let words = name.lowercased().split { !$0.isLetter && !$0.isNumber }
+        return key == title || words.contains(where: { $0 == title })
+      }) {
         named.append(folder)
       } else if tag == nil, name.count <= 32, !name.contains(where: \.isNumber), !name.hasPrefix(".") {
         other.append(folder)
@@ -148,6 +153,7 @@ final class DiscNFOFinder {
   private var bytes = 2 * 1024 * 1024
   private var listings: [DiscPath: [String: DiscFileItem]] = [:]
   private(set) var partial = false
+  private var denied = false
 
   init(query: DiscNFOQuery, children: @escaping (DiscPath) async throws -> [String: DiscFileItem],
     read: @escaping (DiscFileItem) async throws -> Data) {
@@ -168,6 +174,10 @@ final class DiscNFOFinder {
     } catch {
       try Task.checkCancellation()
       switch DiscError.sanitized(error) {
+      case .http(403):
+        denied = true
+        partial = true
+        return [:]
       case .malformed, .http(404):
         partial = true
         return [:]
@@ -201,6 +211,10 @@ final class DiscNFOFinder {
       catch {
         try Task.checkCancellation()
         switch DiscError.sanitized(error) {
+        case .http(403):
+          denied = true
+          partial = true
+          return false
         case .malformed, .changed, .http(404), .fileMismatch(404):
           partial = true
           return false
@@ -270,6 +284,7 @@ final class DiscNFOFinder {
         }
       }
     }
+    if results.isEmpty && denied { throw DiscError.http(403) }
     return results
   }
 }

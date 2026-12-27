@@ -108,6 +108,11 @@ extension BluRayPlaybackTests {
     let xml = #"<movie><title><![CDATA[电影 A]]></title><year>2021</year><uniqueid type="tmdb">42</uniqueid><imdbid>tt123</imdbid><actor><tmdbid>43</tmdbid></actor></movie>"#
     let movie = try XCTUnwrap(DiscNFO.parse(Data(xml.utf8)))
     XCTAssertEqual(movie.ids, ["tmdb": "42", "imdb": "tt123"])
+    for year in ["0", "2021-05-01", "0000"] {
+      let alternate = try XCTUnwrap(DiscNFO.parse(Data("<movie><year>\(year)</year><tmdbid>42</tmdbid></movie>".utf8)))
+      XCTAssertEqual(alternate.ids["tmdb"], "42")
+      XCTAssertNil(alternate.year)
+    }
     let titles: Set<String> = ["电影 A"]
     XCTAssertTrue(DiscNFOQuery(ids: ["tmdb": "42"], titles: [], year: "2021", delegated: true).matches(movie))
     XCTAssertFalse(DiscNFOQuery(ids: ["tmdb": "42", "imdb": "tt99"], titles: titles, year: nil, delegated: false).matches(movie))
@@ -120,6 +125,18 @@ extension BluRayPlaybackTests {
       "<!DOCTYPE movie [<!ENTITY x SYSTEM 'file:///example'>]><movie><title>&x;</title></movie>",
     ] { XCTAssertNil(DiscNFO.parse(Data(invalid.utf8))) }
     XCTAssertNil(DiscNFO.parse(Data(repeating: 65, count: DiscNFO.limit + 1)))
+  }
+
+  func testNFOShortTitlesDoNotStarveLaterMoviesAndAllDeniedIsExplicit() async throws {
+    let query = DiscNFOQuery(ids: ["tmdb": "42"], titles: ["It"], year: nil, delegated: true)
+    let names = (1...100).map { "/library/City \($0)" } + ["/library/It.2017"]
+    let ranked = try await query.ranked(names.compactMap(DiscPath.init))
+    XCTAssertEqual(ranked.movies.map(\.name), ["It.2017"])
+    let finder = DiscNFOFinder(query: query, children: { _ in throw DiscError.http(403) }, read: { _ in Data() })
+    do {
+      _ = try await finder.search(libraries: [XCTUnwrap(DiscPath("/denied"))], explicit: true)
+      XCTFail("没有可用的库时应保留权限错误")
+    } catch { XCTAssertEqual(error as? DiscError, .http(403)) }
   }
 
   func testNFOFindsTwoDiscsThroughMovieParentAndRechecksTheSharedRoot() async throws {
@@ -151,7 +168,7 @@ extension BluRayPlaybackTests {
     var reads = [DiscFileItem]()
     let finder = DiscNFOFinder(query: query, children: { path in
       opened.append(path)
-      if path.value == "/bad" { throw DiscError.malformed }
+      if path.value == "/bad" { throw DiscError.http(403) }
       return try XCTUnwrap(tree[path])
     }, read: { file in reads.append(file); return bytes })
     let hits = try await finder.search(libraries: [library, XCTUnwrap(DiscPath("/bad"))], explicit: true)

@@ -392,6 +392,7 @@ struct MoviePilotDiscLocator {
     var results = [Candidate]()
     let known = Set(existing.map { $0.loader.root })
     var partial = finder.partial
+    var denied = false
     for hit in matches where !known.contains(hit.root) {
       let edition = DiscEdition(hit.root.editionLabel)
       guard !target.edition.conflicts(with: edition) else { continue }
@@ -402,11 +403,13 @@ struct MoviePilotDiscLocator {
       } catch {
         try Task.checkCancellation()
         switch DiscError.sanitized(error) {
+        case .http(403): denied = true; partial = true
         case .malformed, .http(404): partial = true
         default: throw error
         }
       }
     }
+    if results.isEmpty && denied { throw DiscError.http(403) }
     return (results, partial)
   }
 
@@ -507,10 +510,21 @@ struct MoviePilotDiscLocator {
       guard decision.id == nil, canSearchMore else { throw CancellationError() }
       try await target.revalidate()
       canSearchMore = false
-      let extra = try await fromNFO(excluding: available)
-      emptySearch = extra.candidates.isEmpty
-      incomplete = incomplete || extra.partial
-      available += extra.candidates
+      do {
+        let extra = try await fromNFO(excluding: available)
+        emptySearch = extra.candidates.isEmpty && !extra.partial
+        incomplete = incomplete || extra.partial
+        available += extra.candidates
+      } catch is CancellationError { throw CancellationError() }
+      catch {
+        try target.scope.check()
+        try target.connection.validateForReading()
+        guard access.lifetime.valid else { throw DiscError.scope }
+        switch DiscError.sanitized(error) {
+        case .scope, .http(401): throw error
+        default: incomplete = true
+        }
+      }
     }
   }
 }
