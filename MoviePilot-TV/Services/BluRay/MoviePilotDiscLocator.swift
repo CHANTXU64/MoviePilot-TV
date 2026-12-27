@@ -291,10 +291,7 @@ struct MoviePilotDiscLocator {
         if let id = record.id, !ids.insert(id).inserted { continue }
         guard let root = record.root, !paths.contains(root), access.allows(root),
           record.matches(ids: target.ids, title: item.name, year: year, allowTitle: !delegated) else { continue }
-        if delegated {
-          guard let title = record.title?.nilIfBlank, names.contains(title),
-            year == nil || record.year == nil || year == record.year else { continue }
-        }
+        if delegated, let year, let recorded = record.year, year != recorded { continue }
         if paths.count < 16 { paths.append(root) } else { partial = true }
       }
       if let total = batch.total, page * 100 < total, batch.list.count < 100 { partial = true }
@@ -368,8 +365,13 @@ struct MoviePilotDiscLocator {
         }
       }
       if eligible {
-        try await add(root, exact: mapped == root, remembered: true, nfo: saved.nfo)
+        do { try await add(root, exact: mapped == root, remembered: true, nfo: saved.nfo) }
+        catch {
+          try target.scope.check()
+          guard DiscError.sanitized(error) == .http(404) else { throw error }
+        }
         if !candidates.isEmpty { return (candidates, false) }
+        forget(saved)
       }
     }
     if !target.explicit, !target.version.source.isBluRayFolder { return ([], false) }

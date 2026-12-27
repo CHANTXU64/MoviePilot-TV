@@ -86,6 +86,9 @@ extension BluRayPlaybackTests {
     }
     XCTAssertFalse(try XCTUnwrap(DiscPath("/library/电影2")).inside(root))
     XCTAssertNil(DiscPath.root("/library/film.mkv", directory: false))
+    XCTAssertEqual(DiscPath.root("/media/BDMV/Concert DISC1", directory: true)?.value, "/media/BDMV/Concert DISC1")
+    XCTAssertNil(DiscPath.root("/media/BDMV/Concert.mkv", directory: false))
+    XCTAssertNil(DiscEdition("Directorate Unlimited").cut)
     XCTAssertEqual(DiscPath.root("/library/电影/BDMV/STREAM/00123.m2ts", directory: false), root)
     let folder = try XCTUnwrap(root.child("BDMV"))
     let child = DiscFileItem.directory(folder)
@@ -100,7 +103,7 @@ extension BluRayPlaybackTests {
     ])
     XCTAssertEqual(try config.mapped(folder, server: "A").value, "/films/BDMV")
     XCTAssertEqual(try config.mapped(folder, server: "B"), folder)
-    config.mappings.append(.init(server: "A", source: root.value, destination: "/alt"))
+    config.mappings.append(.init(server: "A", source: "/library/", destination: "/alt"))
     XCTAssertThrowsError(try config.mapped(folder, server: "A"))
   }
 
@@ -252,6 +255,8 @@ extension BluRayPlaybackTests {
     }
     let good = try record(#""dest_storage":"local","dest":"/library/movie","dest_fileitem":{"type":"dir","path":"/library/movie/"}"#)
     XCTAssertTrue(good.matches(ids: ["tmdb": "42"], title: nil, year: nil, allowTitle: false))
+    XCTAssertEqual(try record(#""dest_storage":"local","dest":"/library/Old.Movie.2021""#).root?.value, "/library/Old.Movie.2021")
+    XCTAssertNil(try record(#""dest_storage":"local","dest":"/library/Old.Movie.mkv""#).root)
     XCTAssertFalse(good.matches(ids: ["douban": "42"], title: "Movie", year: "2021", allowTitle: true))
     XCTAssertFalse(good.matches(ids: [:], title: "Movie", year: "2021", allowTitle: false))
     XCTAssertTrue(good.matches(ids: [:], title: "Movie", year: "2021", allowTitle: true))

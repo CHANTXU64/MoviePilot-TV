@@ -87,7 +87,12 @@ nonisolated struct DiscPath: Hashable, Sendable {
     guard let path = Self(path) else { return nil }
     let parts = path.value.split(separator: "/")
     if let index = parts.lastIndex(where: { $0.lowercased() == "bdmv" }) {
-      return Self("/" + parts[..<index].joined(separator: "/"))
+      let rest = parts.dropFirst(index + 1).map { $0.lowercased() }
+      let marker = rest.count == 1 && ["index.bdmv", "movieobject.bdmv"].contains(rest[0])
+      let section = rest.first.map { ["stream", "playlist", "clipinf", "backup", "auxdata", "bdjo", "jar", "meta"].contains($0) } == true
+      if rest.isEmpty || marker || section {
+        return Self("/" + parts[..<index].joined(separator: "/"))
+      }
     }
     return directory ? path : nil
   }
@@ -111,10 +116,11 @@ nonisolated struct DiscSettings: Codable, Equatable, Sendable {
 
   func mapped(_ path: DiscPath, server: String) throws -> DiscPath {
     var match: (source: DiscPath, target: DiscPath)?
+    var seen = Set<DiscPath>()
     for rule in mappings where rule.server == server {
       guard let source = DiscPath(rule.source), let target = DiscPath(rule.destination) else { throw DiscError.mapping }
       guard path == source || path.inside(source) else { continue }
-      if match?.source == source { throw DiscError.mapping }
+      guard seen.insert(source).inserted else { throw DiscError.mapping }
       if source.value.utf8.count > (match?.source.value.utf8.count ?? 0) { match = (source, target) }
     }
     guard let match else { return path }
@@ -138,10 +144,11 @@ nonisolated struct DiscEdition: Equatable, Sendable {
     for m in input.matches(of: /第\s*([0-9]{1,2}|[一二三四五六七八九十])\s*[碟盘盤]/) {
       if let number = Int(m.output.1) ?? chinese[String(m.output.1)] { numbers.insert(number) }
     }
-    let cuts = ["director", "theatrical", "extended", "unrated"].filter(
-      input.replacingOccurrences(of: "导演剪辑", with: "director")
-        .replacingOccurrences(of: "剧场版", with: "theatrical").replacingOccurrences(of: "加长版", with: "extended").contains)
     let labels = Set(input.split(whereSeparator: { !$0.isASCII || !$0.isLetter && !$0.isNumber }).map(String.init))
+    var cuts = labels.intersection(["director", "theatrical", "extended", "unrated"])
+    if labels.contains("directors") || input.contains("导演剪辑") { cuts.insert("director") }
+    if input.contains("剧场版") { cuts.insert("theatrical") }
+    if input.contains("加长版") { cuts.insert("extended") }
     let uhd = !labels.isDisjoint(with: ["4k", "uhd", "2160p"])
     let hd = labels.contains("1080p")
     resolution = uhd ? 2160 : (hd ? 1080 : nil)
@@ -209,7 +216,12 @@ nonisolated struct DiscHistory: Decodable, Sendable {
     let dest = try? c.decode(String.self, forKey: .dest)
     let stores = [storage, file?.storage].compactMap { $0 }
     let paths = [dest, file?.path].compactMap { $0 }
-    let roots = paths.compactMap { DiscPath.root($0, directory: file?.type == "dir" || $0.hasSuffix("/")) }
+    let roots = paths.compactMap { raw -> DiscPath? in
+      // 早期目录记录只有 dest，允许按原路径核盘，绝不把普通视频的父目录当候选。
+      let ext = (raw as NSString).pathExtension.lowercased()
+      let oldDirectory = file == nil && !["mkv", "mp4", "m4v", "avi", "mov", "ts", "m2ts", "iso", "img", "udf", "strm"].contains(ext)
+      return DiscPath.root(raw, directory: oldDirectory || file?.type == "dir" || raw.hasSuffix("/"))
+    }
     let invalidFields = [(CodingKeys.dest_fileitem, file == nil), (.dest_storage, storage == nil), (.dest, dest == nil)]
       .contains { key, missing in missing && c.contains(key) && (try? c.decodeNil(forKey: key)) != true }
     guard !invalidFields, type == "电影", (try? c.decode(FlexibleBool.self, forKey: .status))?.value == true,
