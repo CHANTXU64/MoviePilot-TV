@@ -2,9 +2,9 @@ import Foundation
 
 /// 只对本人的指定单集核对旁车，不根据片名、整理记录或共享电影库猜测剧集文件。
 enum EpisodeNFO {
-  nonisolated static func eligible(_ item: ServerMediaItem) -> Bool {
+  nonisolated static func eligible(_ item: ServerMediaItem, listedSeriesID: String? = nil) -> Bool {
     item.kind == .episode && item.hasFile && !item.hasMultipleParts && !item.isEpisodeSummary
-      && item.seriesID?.nilIfBlank != nil && item.tmdbEpisodeID == nil
+      && (item.seriesID ?? listedSeriesID)?.nilIfBlank != nil && item.tmdbEpisodeID == nil
       && item.seasonNumber != nil && item.episodeNumber != nil
       && (item.episodeNumberEnd == nil || item.episodeNumberEnd == item.episodeNumber)
       && DiscPath(item.path) != nil
@@ -63,39 +63,53 @@ enum EpisodeNFO {
     return await LocalNFO.decode(bytes, kind: .episode)
   }
 
-  /// 只核对已按本剧集表匹配到的指定集。浏览整季和已有可靠依据的文件不请求旁车。
-  static func supplement(_ index: ServerEpisodeIndex, target: MoviePilotEpisode, series: Int,
-    on connection: any MediaServerConnection, scope: PlaybackScope) async throws -> ServerEpisodeIndex {
-    guard let api = scope.apiService, api.canReadLocalDisc, connection is EmbyServerConnection,
-      let id = target.tmdbEpisodeID else { return index }
-    let candidates = index.uncertainEpisodes(tmdbEpisodeID: id).filter {
-      eligible($0.item) && $0.match.hasNoContraryEvidence && !$0.match.numberingConflict
-        && index.numberMatches[$0.item.id]?.count == 1 && index.coverageByFile[$0.item.id] == nil
-    }
-    guard !candidates.isEmpty else { return index }
-    let updated: ServerEpisodeIndex? = await PlaybackMetadataLookup.withinTimeout {
+  /// 不用整剧编号、合并范围或相邻版本的旁车替另一份文件作证。
+  nonisolated static func canCheck(_ candidate: EpisodeFileCandidate, in index: ServerEpisodeIndex) -> Bool {
+    guard let match = candidate.match, !candidate.remembered, match.hasNoContraryEvidence, !match.numberingConflict,
+      candidate.coverage.isEmpty, index.numberMatches[candidate.item.id]?.count == 1 else { return false }
+    return eligible(candidate.item, listedSeriesID: candidate.listedSeriesID)
+  }
+
+  nonisolated static func stillMatches(_ fresh: ServerMediaItem, candidate: EpisodeFileCandidate) -> Bool {
+    let file = candidate.item
+    guard eligible(fresh), fresh.id == file.id, fresh.seriesID == candidate.ownerID,
+      let path = DiscPath(file.path), DiscPath(fresh.path) == path else { return false }
+    return ServerEpisodeIndex.admit(fresh, as: EpisodeFileJudgement(
+      file: file, tmdbEpisodeID: candidate.episode, listedSeriesID: candidate.listedSeriesID)) == .same
+  }
+
+  /// 只在面板主动核对时读取。所有命中都绑定到本服的具体文件，不改变索引或候选顺序。
+  static func matchingFiles(
+    _ candidates: [EpisodeFileCandidate], target: MoviePilotEpisode,
+    on connection: any MediaServerConnection, scope: PlaybackScope
+  ) async throws -> Set<String> {
+    guard let api = scope.apiService, api.canReadLocalDisc, connection is EmbyServerConnection else { return [] }
+    let result: Set<String>? = await PlaybackMetadataLookup.withinTimeout {
       guard let roots = try? await api.discLibraries().compactMap(\.root), !roots.isEmpty else { return nil }
+      var verifiedCopies = Set<String>()
+      var matched = Set<String>()
       for candidate in candidates.prefix(4) {
-        let file = candidate.item
         do {
           try scope.check()
-          guard let copy = file.seriesID,
-            let show = try await connection.item(id: copy, timeout: MediaServerHTTP.quickTimeout),
-            show.kind == .series, show.id == copy, show.externalIDs["tmdb"] == String(series),
-            let fresh = try await connection.item(id: file.id, timeout: MediaServerHTTP.quickTimeout),
-            eligible(fresh), ServerEpisodeIndex.recheck(fresh, recorded: file, tmdbEpisodeID: id, basis: .sidecar) == .same,
-            let nfo = try await read(file: file, using: api, connection: connection, roots: roots),
-            matches(nfo, file: fresh, series: series, target: target) else { continue }
-          try scope.check()
-          try connection.validateForReading()
-          return index.confirmingSidecar(file, for: id)
+          guard candidate.id.server == connection.serverName, candidate.episode == target.tmdbEpisodeID,
+            let copy = candidate.ownerID else { continue }
+          if !verifiedCopies.contains(copy) {
+            guard let show = try await connection.item(id: copy, timeout: MediaServerHTTP.quickTimeout),
+              show.kind == .series, show.id == copy, show.externalIDs["tmdb"] == String(candidate.series) else { continue }
+            verifiedCopies.insert(copy)
+          }
+          guard let fresh = try await connection.item(id: candidate.id.itemID, timeout: MediaServerHTTP.quickTimeout),
+            stillMatches(fresh, candidate: candidate),
+            let nfo = try await read(file: fresh, using: api, connection: connection, roots: roots),
+            matches(nfo, file: fresh, series: candidate.series, target: target) else { continue }
+          matched.insert(fresh.id)
         } catch is CancellationError { return nil }
         catch { continue }
       }
-      return nil
+      return matched
     }
     try scope.check()
     try connection.validateForReading()
-    return api.canReadLocalDisc ? updated ?? index : index
+    return api.canReadLocalDisc ? result ?? [] : []
   }
 }

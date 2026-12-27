@@ -136,14 +136,16 @@ extension BluRayPlaybackTests {
     XCTAssertFalse(EpisodeNFO.matches(nfo, file: combined, series: 42, target: target))
     let index = ServerEpisodeIndex(serverName: "media", hasSeries: true, episodes: [file],
       lists: [.init(episodeGroup: nil, season: 1): [episode]])
-    let supplemented = index.confirmingSidecar(file, for: 303)
-    XCTAssertTrue(index.confirmedEpisodes(tmdbEpisodeID: 303).isEmpty)
-    XCTAssertEqual(supplemented.confirmedEpisodes(tmdbEpisodeID: 303), [file])
-    let judgement = supplemented.judgement(of: file, as: 303)
-    XCTAssertEqual(judgement.basis, .sidecar)
-    XCTAssertEqual(ServerEpisodeIndex.admit(file, as: judgement), .same)
+    let match = try XCTUnwrap(index.uncertainEpisodes(tmdbEpisodeID: 303).first?.match)
+    let candidate = EpisodeFileCandidate(id: .init(server: "media", itemID: file.id), destination: .init(),
+      series: 42, episode: 303, item: file, coverage: [], match: match, remembered: false)
+    XCTAssertTrue(EpisodeNFO.canCheck(candidate, in: index))
+    XCTAssertTrue(EpisodeNFO.stillMatches(file, candidate: candidate))
     let missing = ServerMediaItem(id: "file", kind: .episode, seasonNumber: 1, episodeNumber: 3, seriesID: "show")
-    XCTAssertEqual(ServerEpisodeIndex.admit(missing, as: judgement), .changed)
+    XCTAssertFalse(EpisodeNFO.stillMatches(missing, candidate: candidate))
+    let otherOwner = ServerMediaItem(id: "file", kind: .episode, seasonNumber: 1, episodeNumber: 3,
+      path: path.value, seriesID: "different")
+    XCTAssertFalse(EpisodeNFO.stillMatches(otherOwner, candidate: candidate))
   }
 
   func testNFOMovieIdentityExcludesActorsConflictingIDsAndUnsafeXML() throws {

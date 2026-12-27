@@ -335,7 +335,7 @@ final class EpisodeResolver {
         })
         return try await self.displayLookup(
           episodes, context: context, lookups: lookups, catalog: catalog, forDisplay: forDisplay,
-          progressRead: progressRead, forceRefresh: forceRefresh, panel: panel)
+          progressRead: progressRead, forceRefresh: forceRefresh, panel: panel, checking: target)
       }
     } catch {
       if error is CancellationError || !scope.canContinue { return nil }
@@ -357,7 +357,8 @@ final class EpisodeResolver {
   private func displayLookup(
     _ episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, lookups: [ServerEpisodeLookup],
     catalog: PlaybackServerCatalog, forDisplay: Bool, progressRead: PlaybackProgressRead, forceRefresh: Bool,
-    panel: PlaybackPanelRead?, pending: Set<String> = [], includeParts: Bool = true
+    panel: PlaybackPanelRead?, checking target: MoviePilotEpisode? = nil,
+    pending: Set<String> = [], includeParts: Bool = true
   ) async throws -> EpisodePlaybackLookup {
     let searching = catalog.playable.first { pending.contains($0.name) }
     // 同服其他副本还在读取时，已核实的首选只需等优先级更高的记录。
@@ -461,13 +462,23 @@ final class EpisodeResolver {
       instances[server.destination] = self.serverPool.presentedInstance(for: server)
     }
     var candidates: [Int: [EpisodeFileCandidate]] = [:]
+    let canCheckNFO = scope.apiService?.canReadLocalDisc == true
     for (offset, episode) in episodes.enumerated() {
       guard let id = episode.tmdbEpisodeID, pending.isEmpty || availability[offset].isPlayable else { continue }
       var options: [EpisodeFileCandidate] = []
       for case .loaded(let index) in lookups {
         guard let server = catalog.playableServer(named: index.serverName) else { continue }
-        options += index.candidates(
+        var local = index.candidates(
           for: id, series: context.tmdbID, on: server, presentedInstance: instances[server.destination])
+        if canCheckNFO, server.access == .embyDirect {
+          for i in local.indices where EpisodeNFO.canCheck(local[i], in: index) {
+            local[i].sidecar = .canCheck
+          }
+          if forceRefresh, target == episode {
+            try await self.checkSidecars(in: &local, for: episode, on: server)
+          }
+        }
+        options += local
       }
       // 编号指向别剧的文件不提供进度，面板仍要先展示与警告对应的那一份。
       let position: Int?
@@ -513,6 +524,25 @@ final class EpisodeResolver {
         if case .loaded(let index) = lookup { return !index.supplementalSeasons.isEmpty }
         return false
       })
+  }
+
+  /// 仅为单集面板补充核对结果，不改变起播、续播、连播和试看共用的索引。
+  private func checkSidecars(
+    in files: inout [EpisodeFileCandidate], for target: MoviePilotEpisode, on server: PlaybackServer
+  ) async throws {
+    let candidates = files.filter { $0.sidecar == .canCheck }
+    guard !candidates.isEmpty else { return }
+    do {
+      let matches = try await serverPool.withConnection(to: server) { connection in
+        try await EpisodeNFO.matchingFiles(candidates, target: target, on: connection, scope: self.scope)
+      }
+      for i in files.indices where matches.contains(files[i].id.itemID) {
+        files[i].sidecar = .matched
+      }
+    } catch {
+      try PlaybackServerPool.rethrowIfInterrupted(error)
+      try scope.check()
+    }
   }
 
   /// 单集面板打开时读一次这一集会先播的那份文件：各版本和它们的音轨、字幕。只读信息，不开始播放。
@@ -1538,9 +1568,6 @@ final class EpisodeResolver {
     _ index: ServerEpisodeIndex, for target: MoviePilotEpisode?, context: EpisodePlaybackContext,
     on connection: any MediaServerConnection, forceRefresh: Bool
   ) async throws -> ServerEpisodeIndex {
-    if let target, connection is EmbyServerConnection {
-      return try await EpisodeNFO.supplement(index, target: target, series: context.tmdbID, on: connection, scope: scope)
-    }
     guard let mp = connection as? MoviePilotServerConnection else { return index }
     let result = try await mp.client.supplemented(index, checking: target, context: context, forceRefresh: forceRefresh) {
       continuationInvalidations.send(.init(series: context.tmdbID, incompleteSources: [mp.client.server.destination]))

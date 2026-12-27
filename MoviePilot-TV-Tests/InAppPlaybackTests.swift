@@ -19133,9 +19133,9 @@ extension PlaybackCoordinatorTests {
     try await checkEpisodePanelVersionAndAudio(accepting: .numberMatches)
   }
 
-  private func checkEpisodePanelVersionAndAudio(accepting acceptance: EpisodeMatchAcceptance) async throws {
+  private func configureEpisodePanelVersions(for item: String) {
     PlaybackURLProtocol.stub.configure {
-      $0.playbackInfoByItem["\(Self.lan)|e-s2e3"] = #"""
+      $0.playbackInfoByItem["\(Self.lan)|\(item)"] = #"""
         {"PlaySessionId":"ps","MediaSources":[
           {"Id":"web","Name":"第3集 - WEB","Container":"mkv","Protocol":"File","MediaStreams":[
             {"Type":"Video","Index":0,"Codec":"hevc","Width":3840,"Height":2160},
@@ -19146,6 +19146,10 @@ extension PlaybackCoordinatorTests {
             {"Type":"Audio","Index":2,"Codec":"ac3","Language":"eng"}]}]}
         """#
     }
+  }
+
+  private func checkEpisodePanelVersionAndAudio(accepting acceptance: EpisodeMatchAcceptance) async throws {
+    configureEpisodePanelVersions(for: "e-s2e3")
     let coordinator = makeCoordinator(makeService())
     let read = await coordinator.episodeFileDetails(for: try groupEpisode(0), context: context())
     let details = try XCTUnwrap(read)
@@ -34041,10 +34045,17 @@ extension PlaybackCoordinatorTests {
     }
   }
 
-  func testEpisodeNFORecheckConfirmsOnlyCurrentFileAndDropsChangedSidecar() async throws {
-    let file = Self.embyEpisode("third", season: 2, episode: 3, tmdb: nil, withPath: true)
-      .replacingOccurrences(of: #""Type":"Episode""#, with: #""Type":"Episode","SeriesId":"s1""#)
-    configureLibraryWithoutEpisodeIDs(file)
+  private static func nfoEpisode(_ id: String, number: Int = 3, resume: Bool = false) -> String {
+    let progress = resume ? #","RunTimeTicks":72000000000,"UserData":{"PlaybackPositionTicks":6000000000}"# : ""
+    return Self.embyEpisode(id, season: 2, episode: number, tmdb: nil, withPath: true)
+      .replacingOccurrences(of: #""Type":"Episode""#, with: #""Type":"Episode","SeriesId":"s1"\#(progress)"#)
+  }
+
+  private var episodeStorageReads: Int {
+    PlaybackURLProtocol.stub.requests().filter { $0.url.path.contains("/storage/") }.count
+  }
+
+  private func configureEpisodeSidecar() throws {
     let path = "/series/Season 2/third.nfo"
     let xml = #"<episodedetails><uniqueid type="tmdb">555</uniqueid><season>2</season><episode>3</episode></episodedetails>"#
     let sidecar = DiscFileItem(storage: "local", path: path, type: "file", name: "third.nfo", size: Int64(xml.utf8.count))
@@ -34058,6 +34069,92 @@ extension PlaybackCoordinatorTests {
       $0.discListings[path] = (200, String(decoding: verified, as: UTF8.self))
       $0.nfoFiles[path] = xml
     }
+  }
+
+  func testEpisodeNFODoesNotReplaceResumeFileOrReorderCandidates() async throws {
+    configureLibraryWithoutEpisodeIDs(Self.nfoEpisode("watching", resume: true), Self.nfoEpisode("third"))
+    try configureEpisodeSidecar()
+    let app = makeCoordinator(makeService())
+    defer { app.endCurrentSession() }
+    let season = try defaultSeason2Episodes()
+    let show = context(group: nil)
+    let before = await app.episodePlaybackLookup(for: season, context: show)
+    let checked = await app.episodePlaybackLookup(for: season, context: show, forceRefresh: true, checking: season[1])
+    let files = try XCTUnwrap(checked?.candidates[555])
+    XCTAssertEqual(files.map(\.id.itemID), ["watching", "third"])
+    XCTAssertEqual(files.map(\.confirmed), [false, true])
+    XCTAssertEqual(checked?.watchProgress, before?.watchProgress)
+    let reads = episodeStorageReads
+    XCTAssertGreaterThan(reads, 0)
+    let target = QueuedEpisode(context: show, episode: season[1], seasonEpisodes: season,
+      preferredFile: ServerFileRef(server: "emby", itemID: "watching"))
+    await run(app, .episode(target, accepting: .consistentNumberMatches))
+    XCTAssertEqual(app.session?.item.id, "watching")
+    XCTAssertEqual(app.session?.startSeconds, 600)
+    XCTAssertEqual(episodeStorageReads, reads)
+  }
+
+  func testEpisodeNFOLossKeepsSelectedVersionAndAudioButNotAReplacedFile() async throws {
+    configureLibraryWithoutEpisodeIDs(Self.nfoEpisode("third", resume: true))
+    try configureEpisodeSidecar()
+    configureEpisodePanelVersions(for: "third")
+    let app = makeCoordinator(makeService())
+    defer { app.endCurrentSession() }
+    let season = try defaultSeason2Episodes()
+    let show = context(group: nil)
+    let checked = await app.episodePlaybackLookup(for: season, context: show, forceRefresh: true, checking: season[1])
+    let choice = try XCTUnwrap(checked?.candidates[555]?.first)
+    XCTAssertTrue(choice.confirmed)
+    let details = await app.episodeFileDetails(for: season[1], context: show, candidate: choice)
+    var selection = EpisodeFileSelection(try XCTUnwrap(details))
+    selection.selectVersion("dvd")
+    selection.selectAudio("audio:2")
+    let pick = try XCTUnwrap(selection.pick)
+    PlaybackURLProtocol.stub.configure { $0.discListings["/series/Season 2/"] = (403, "{}") }
+    let refreshed = await app.episodePlaybackLookup(for: season, context: show, forceRefresh: true, checking: season[1])
+    let same = try XCTUnwrap(refreshed?.candidates[555]?.first)
+    XCTAssertFalse(same.confirmed)
+    XCTAssertTrue(choice.stillMatches(same))
+    XCTAssertTrue(choice.sharesTrackDraft(with: same))
+    let reads = episodeStorageReads
+    let target = QueuedEpisode(context: show, episode: season[1], seasonEpisodes: season, preferredFile: choice.id,
+      pick: pick, chosenFile: choice)
+    await run(app, .episode(target, accepting: .confirmedOnly))
+    let session = try XCTUnwrap(app.session)
+    XCTAssertEqual(session.mediaSource.id, "dvd")
+    XCTAssertEqual(session.playback.requestedTracks.audio?.serverStreamIndex, 2)
+    XCTAssertEqual(session.startSeconds, 600)
+    app.endCurrentSession()
+    let moved = Self.nfoEpisode("third").replacingOccurrences(of: "third.mkv", with: "other.mkv")
+    configureLibraryWithoutEpisodeIDs(moved)
+    await run(app, .episode(target, accepting: .confirmedOnly))
+    XCTAssertNil(app.session)
+    XCTAssertNotNil(app.failure)
+    XCTAssertEqual(episodeStorageReads, reads)
+  }
+
+  func testEpisodeNFOStaysOffPlaybackQueueAndTrialPaths() async throws {
+    configureLibraryWithoutEpisodeIDs(Self.nfoEpisode("third"), Self.nfoEpisode("fourth", number: 4))
+    try configureEpisodeSidecar()
+    let app = makeCoordinator(makeService())
+    defer { app.endCurrentSession() }
+    let season = try defaultSeason2Episodes()
+    let show = context(group: nil)
+    _ = await app.episodeAvailability(for: [season[1]], context: show, forceRefresh: true)
+    let target = QueuedEpisode(context: show, episode: season[1], seasonEpisodes: season)
+    await run(app, .episode(target, accepting: .numberMatches))
+    let session = try XCTUnwrap(app.session)
+    let next = try await app.adjacentEpisode(.next, from: session.playback, refresh: true)
+    guard case .play(let entry, _) = next else { return XCTFail("仍应能按号连播") }
+    app.switchItem(to: entry.item.id, episode: entry.queued(in: show), in: session)
+    await app.switchTaskForTesting?.value
+    XCTAssertEqual(session.item.id, "fourth")
+    XCTAssertEqual(episodeStorageReads, 0)
+  }
+
+  func testEpisodeNFORecheckConfirmsOnlyCurrentFileAndDropsChangedSidecar() async throws {
+    configureLibraryWithoutEpisodeIDs(Self.nfoEpisode("third"))
+    try configureEpisodeSidecar()
     let app = makeCoordinator(makeService())
     defer { app.endCurrentSession() }
     let show = context(group: nil)
@@ -34066,10 +34163,50 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(initial?.candidates[555]?.first?.confirmed, false)
     XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.contains("/storage/") })
     let result = await app.episodePlaybackLookup(for: season, context: show, forceRefresh: true, checking: season[1])
-    XCTAssertEqual(result?.candidates[555]?.first?.confirmed, true)
-    PlaybackURLProtocol.stub.configure { $0.nfoFiles[path] = xml.replacingOccurrences(of: "555", with: "100") }
-    let changed = await app.episodePlaybackLookup(for: season, context: show, forceRefresh: true, checking: season[1])
-    XCTAssertEqual(changed?.candidates[555]?.first?.confirmed, false)
+    let matched = try XCTUnwrap(result?.candidates[555]?.first)
+    XCTAssertTrue(matched.confirmed)
+    XCTAssertEqual(matched.sidecar, .matched)
+    XCTAssertEqual(result?.availability, initial?.availability)
+    let entry = EpisodeEntry(availability: result?.availability[1])
+    let panel = EpisodeActionSheet.panel(for: entry, chosen: nil, current: matched)
+    XCTAssertEqual(panel.tone, .ready)
+    XCTAssertTrue(panel.detail?.contains("NFO") == true)
+    XCTAssertTrue(panel.buttons.contains(.recheck))
+    for id in [100, 556] {
+      PlaybackURLProtocol.stub.configure {
+        $0.nfoFiles["/series/Season 2/third.nfo"] =
+          #"<episodedetails><uniqueid type="tmdb">\#(id)</uniqueid><season>2</season><episode>3</episode></episodedetails>"#
+      }
+      let changed = await app.episodePlaybackLookup(for: season, context: show, forceRefresh: true, checking: season[1])
+      let file = try XCTUnwrap(changed?.candidates[555]?.first)
+      XCTAssertFalse(file.confirmed)
+      XCTAssertEqual(changed?.availability, initial?.availability)
+      XCTAssertFalse(file.isManualOnly)
+      XCTAssertTrue(matched.stillMatches(file))
+    }
+    let target = QueuedEpisode(context: show, episode: season[1], seasonEpisodes: season)
+    await run(app, .episode(target, accepting: .numberMatches))
+    XCTAssertEqual(app.session?.item.id, "third")
+    app.endCurrentSession()
+  }
+
+  func testEpisodeNFOSparseListingMustAgreeWithCurrentSeries() async throws {
+    let listing = Self.embyEpisode("third", season: 2, episode: 3, tmdb: nil, withPath: true)
+    configureLibraryWithoutEpisodeIDs(listing)
+    try configureEpisodeSidecar()
+    let app = makeCoordinator(makeService())
+    let season = try defaultSeason2Episodes()
+    let show = context(group: nil)
+    for owner in ["s1", "other"] {
+      PlaybackURLProtocol.stub.configure {
+        $0.items["\(Self.lan)|third"] = Self.nfoEpisode("third").replacingOccurrences(of: "s1", with: owner)
+      }
+      let checked = await app.episodePlaybackLookup(for: season, context: show, forceRefresh: true, checking: season[1])
+      let file = try XCTUnwrap(checked?.candidates[555]?.first)
+      XCTAssertNil(file.item.seriesID)
+      XCTAssertEqual(file.ownerID, "s1")
+      XCTAssertEqual(file.confirmed, owner == "s1")
+    }
   }
 
   func testBluRayCancelDuringRestartKeepsInterruptionAndClearsVersionChoice() async throws {
