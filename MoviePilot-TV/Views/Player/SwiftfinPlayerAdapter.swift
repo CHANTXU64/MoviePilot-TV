@@ -207,6 +207,10 @@ final class MediaSession {
     var isSeekable = false
     var isSeeking = false
     var isBuffering = false
+    var sourceStall: AetherPlayer.SourceStall?
+    // 只保留工具栏的两个位置。菜单内容、选轨和上报始终用当前文件的轨道。
+    var showsAudioButton = false
+    var showsSubtitleButton = false
     /// 缓冲已走到恢复阈值的百分比（0…1）；引擎量不出目标的路径为 nil。
     var rebufferFraction: Double?
     var duration: Duration?
@@ -396,8 +400,21 @@ final class MediaSession {
     case .error, .stopped: return nil
     case .preparing, .playback: break
     }
-    if pendingSeek != nil || playbackState.isSeeking { return .seeking }
+    // 用户跳转由 pendingSeek 持有。原生管线断流自救也会报告 isSeeking，不能盖住已耗尽缓冲的重连。
+    if pendingSeek != nil { return .seeking }
+    if playbackState.isSeeking, sourceStallMessage == nil { return .seeking }
     return playbackState.isBuffering ? .buffering : nil
+  }
+
+  /// 读源可能在画面仍正常播放时开始重试，等缓冲耗尽再提示。
+  var sourceStallMessage: String? {
+    guard state == .playback, !isWaitingForFirstFrame, playbackRequestStatus == .playing,
+      pendingSeek == nil, playbackState.isBuffering else { return nil }
+    switch playbackState.sourceStall {
+    case .reconnecting: return "正在重新连接…"
+    case .exhausted: return "等待片源恢复…"
+    case nil: return nil
+    }
   }
 
   var videoSize: CGSize { playerAdapter.videoState.videoSize }
@@ -673,18 +690,27 @@ final class MediaSession {
     setPlaybackRequestStatus(status: .playing)
   }
 
-  /// 拖动、连按和长按共用这一处时间换算。扫过其他段时只预览位置，确认后才发起切流。
+  /// 预览只能读当前文件。扫过其他段时仍显示整片时间，确认后才允许切流。
+  func previewPosition(at position: Duration, using timeline: PlaybackTimeline?) -> Duration? {
+    guard canSeek, let runtime else { return nil }
+    let local: Duration
+    if let timeline {
+      let target = timeline.target(at: position)
+      guard target.index == timeline.index else { return nil }
+      local = target.local
+    } else {
+      local = position
+    }
+    guard local >= .zero, local <= VideoPlayer.ViewState.Scan.upperBound(runtime: runtime) else { return nil }
+    return local
+  }
+
   @discardableResult
-  func seekOnTimeline(to position: Duration, using timeline: PlaybackTimeline?, preview: Bool = false) -> Bool {
+  func seekOnTimeline(to position: Duration, using timeline: PlaybackTimeline?) -> Bool {
     guard canSeek else { return false }
     guard let timeline else { return seek(to: position) }
     let target = timeline.target(at: position)
-    if target.index == timeline.index {
-      // 长按快进跨界时，预览不能先把当前文件跳到结尾，触发自动接段。
-      if preview, let runtime, !VideoPlayer.ViewState.Scan.canSeek(to: target.local, runtime: runtime) { return false }
-      return seek(to: target.local)
-    }
-    guard !preview else { return false }
+    if target.index == timeline.index { return seek(to: target.local) }
     let segment = timeline.segments[target.index]
     // 拖到整条进度条的最右端时留出片尾，避免从文件末尾起播。
     let local = position >= timeline.duration
@@ -975,11 +1001,15 @@ final class MediaSession {
       isWaitingForFirstFrame = false
     }
     let duration = enginePlayer.duration
+    let ready = hasStarted && enginePlayer.isPlaybackReady
     let next = PlaybackState(
-      isReady: hasStarted && enginePlayer.isPlaybackReady,
+      isReady: ready,
       isSeekable: enginePlayer.isSeekable || enginePlayer.status == .ended,
       isSeeking: enginePlayer.isSeeking,
       isBuffering: enginePlayer.isBuffering,
+      sourceStall: enginePlayer.sourceStall,
+      showsAudioButton: ready ? enginePlayer.audioTracks.count > 1 : playbackState.showsAudioButton,
+      showsSubtitleButton: ready ? !enginePlayer.subtitleTracks.isEmpty : playbackState.showsSubtitleButton,
       rebufferFraction: enginePlayer.isBuffering ? enginePlayer.rebufferFraction : nil,
       duration: duration.isFinite && duration > 0 ? .milliseconds(Int64(duration * 1000)) : nil)
     if playbackState != next {

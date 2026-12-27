@@ -1,3 +1,4 @@
+import CoreGraphics
 import XCTest
 
 @testable import MoviePilot_TV
@@ -161,7 +162,7 @@ final class PlayerRemoteCommandTests: XCTestCase {
   }
 
   /// 触控板把拖动位置拖进片尾前 2 秒以内，再按住右键：进度条不动，也不跳过去，免得没确认就被当成播完。
-  func testScanFromInsideTheEndMarginNeitherMovesNorSeeks() {
+  func testScanFromInsideTheEndMarginStopsInPlace() {
     let runtime = Duration.seconds(600)
     let forward = Scan(direction: .forward, level: 2)
 
@@ -169,13 +170,32 @@ final class PlayerRemoteCommandTests: XCTestCase {
       let target = forward.position(after: .milliseconds(100), from: dragged, runtime: runtime)
       XCTAssertEqual(target, dragged, "不往前走，也不拉回片尾前 2 秒")
       XCTAssertTrue(forward.hasReachedBound(target, runtime: runtime), "到头了，快进停下等确认或取消")
-      XCTAssertFalse(Scan.canSeek(to: target, runtime: runtime), "不跳到片尾 2 秒以内")
     }
 
-    XCTAssertTrue(Scan.canSeek(to: .seconds(598), runtime: runtime), "快进停下的位置照常跳过去让画面跟上")
     let backward = Scan(direction: .backward)
     let back = backward.position(after: .milliseconds(100), from: .seconds(600), runtime: runtime)
-    XCTAssertTrue(Scan.canSeek(to: back, runtime: runtime), "从片尾往回快退，先回到片尾前 2 秒再退，照常跳转")
+    XCTAssertEqual(back, .milliseconds(597_800), "从片尾快退先回到片尾前 2 秒再退")
+  }
+
+  func testResidentPreviewReadsRealFrameWithoutMovingPausedClock() async throws {
+    let video = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "track-selection", withExtension: "mkv"))
+    let player = AetherPlayer()
+    defer { player.stop() }
+    player.load(PlaybackPayload(media: .url(video)), startTime: nil, selection: .init(), autoplay: false)
+    for _ in 0..<500 where !player.isPlaybackReady { try await Task.sleep(for: .milliseconds(20)) }
+    XCTAssertTrue(player.isPlaybackReady)
+    let origin = player.position
+    var image: CGImage?
+    for _ in 0..<40 {
+      image = await player.scrubPreview(at: .seconds(2))?.image
+      if image != nil { break }
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    player.endScrubPreview()
+    let frame = try XCTUnwrap(image)
+    XCTAssertGreaterThan(frame.width, 0)
+    XCTAssertLessThanOrEqual(frame.width, 360)
+    XCTAssertEqual(player.position, origin, accuracy: 0.1)
   }
 
   // MARK: 自动收起后的返回键

@@ -11,6 +11,29 @@ final class PlaybackDiagnosticsTests: XCTestCase {
     return PlaybackPayload(media: .url(url))
   }
 
+  func testNativeFrameDetailsAreBoundedNumericAndIgnorePeriodicSamples() {
+    var lines: [String] = []
+    let diagnostics = PlaybackDiagnostics(playbackID: UUID()) { _, line in lines.append(line) }
+    func event(_ name: String, age: String = "0.450") -> String {
+      "[NativeVideoFrames] event=\(name) sid=secret clock=41.830 frame=40.000 age=\(age) kind=decoded_output"
+    }
+    for name in ["attached", "sample", "observer_delay", "unavailable"] {
+      diagnostics.recordNativeFrame(event(name))
+    }
+    for age in ["secret", "nan", "-1", "inf"] {
+      diagnostics.recordNativeFrame(event("gap", age: age))
+    }
+    XCTAssertTrue(lines.isEmpty)
+    for _ in 0..<100 {
+      diagnostics.recordNativeFrame(event("gap"))
+      diagnostics.recordNativeFrame(event("resumed"))
+    }
+    XCTAssertEqual(lines.count, 6)
+    XCTAssertEqual(lines.filter { $0.contains("停顿") }.count, 3)
+    XCTAssertEqual(lines.filter { $0.contains("恢复") }.count, 3)
+    XCTAssertTrue(lines.allSatisfy { $0.contains("41.83 s") && $0.contains("0.45 s") && !$0.contains("secret") })
+  }
+
   func testFailureKeepsLastCheckpointAfterEngineClearsProgress() async throws {
     let signals = EngineSignalsStandIn()
     let player = AetherPlayer(signalsForTesting: signals.signals) { _ in

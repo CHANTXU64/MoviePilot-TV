@@ -112,6 +112,32 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   }
 
   private let source: Source
+  // 每个读指针独立计量。仅主播放指针通知界面，辅助指针不继承回调。
+  private var onReconnect: (@MainActor @Sendable (Bool) -> Void)?
+
+  func observeReconnections(_ observer: @escaping @MainActor @Sendable (Bool) -> Void) {
+    condition.withLock { onReconnect = observer }
+  }
+
+  private var reconnecting = false {
+    didSet {
+      guard oldValue != reconnecting, let onReconnect else { return }
+      DispatchQueue.main.async { [reconnecting] in onReconnect(reconnecting) }
+    }
+  }
+  private var bytesReceived: Int64 = 0
+  private var lastSample: (time: ContinuousClock.Instant, bytes: Int64)?
+
+  /// 详细面板打开时每秒采样。只计通过校验的响应正文，缓存命中不重复计入。
+  func transferSample(at time: ContinuousClock.Instant = .now) -> (bytes: Int64, mbps: Double?) {
+    condition.withLock {
+      defer { lastSample = (time, bytesReceived) }
+      guard let lastSample, bytesReceived > lastSample.bytes else { return (bytesReceived, nil) }
+      let elapsed = lastSample.time.duration(to: time).seconds
+      guard elapsed > 0, elapsed < 2 else { return (bytesReceived, nil) }
+      return (bytesReceived, Double(bytesReceived - lastSample.bytes) * 8 / elapsed / 1_000_000)
+    }
+  }
   private var condition: NSCondition { source.condition }
   let discImageProbeEnabled: Bool
   private let boundsInitialFetch: Bool
@@ -198,6 +224,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   private func stop() {
     task?.cancel()
     state = .cancelled
+    reconnecting = false
     sentHeaders = nil
     retriedAuthorization = false
     recovery = Recovery()
@@ -261,6 +288,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
           condition.wait(until: deadline)
         }
       case .reconnecting(let date):
+        reconnecting = true
         // 先耗尽缓冲再开始计时，暂停播放期间无需建立新连接。
         if recovery.deadline == nil { recovery.deadline = Date().addingTimeInterval(Recovery.budget) }
         if date > Date() { condition.wait(until: date) }
@@ -425,6 +453,8 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
         return
       }
       if !data.isEmpty {
+        bytesReceived += Int64(data.count)
+        if reconnecting { reconnecting = false }
         source.window?.append(data, at: position + Int64(buffer.count))
         receivedData = true
         retriedAuthorization = false
@@ -458,6 +488,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
         fail(.sourceOpenFailed)
       } else {
         recovery = Recovery()
+        reconnecting = false
         if length == nil { length = end }
       }
       condition.broadcast()

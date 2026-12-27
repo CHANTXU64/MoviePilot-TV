@@ -400,6 +400,7 @@ final class ProtectedVideoReaderTests: XCTestCase {
     for _ in 0..<500 where !player.isPlaybackReady { try await Task.sleep(for: .milliseconds(20)) }
     XCTAssertTrue(player.isPlaybackReady)
     XCTAssertEqual(player.audioTracks.count, 2)
+    XCTAssertNotNil(player.readMediaInfo()?.sourceBytes, "自定义读取器的源端字节数应传给媒体信息面板")
     let sought = await player.seek(to: 2)
     XCTAssertTrue(sought)
   }
@@ -870,18 +871,28 @@ extension ProtectedVideoReaderTests {
         defer { server.cancel() }
         let reader = ProtectedVideoReader(url: try url(server), headers: ["Cookie": "fixture"], probeDisc: false)
         defer { reader.retire() }
+        var reconnects: [Bool] = []
+        reader.observeReconnections { reconnects.append($0) }
+        let time = ContinuousClock.now
+        XCTAssertNil(reader.transferSample(at: time).mbps)
         let allBytes = await Task.detached {
           var byte: UInt8 = 0
           var bytes = [UInt8]()
           while reader.read(&byte, size: 1) == 1 { bytes.append(byte) }
           return bytes
         }.value
+        let sample = reader.transferSample(at: time.advanced(by: .seconds(1)))
+        XCTAssertEqual(sample.bytes, midstream ? 12 : 0)
+        XCTAssertEqual(sample.mbps, midstream ? 0.000096 : nil)
+        XCTAssertNil(reader.transferSample(at: time.advanced(by: .seconds(2))).mbps)
         if midstream {
+          XCTAssertEqual(reconnects, [true, false])
           XCTAssertEqual(allBytes, Array(0..<12), "应从 \(code) 恢复")
           XCTAssertNil(reader.failure)
           XCTAssertEqual(log.all.count, 3)
           XCTAssertTrue(log.all.suffix(2).allSatisfy { $0.contains("range: bytes=6-") })
         } else {
+          XCTAssertTrue(reconnects.isEmpty)
           XCTAssertEqual(log.all.count, 1)
           XCTAssertEqual(reader.failure?.underlyingCode, code)
         }
@@ -903,6 +914,7 @@ extension ProtectedVideoReaderTests {
       let reader = ProtectedVideoReader(url: try url(server), headers: ["Cookie": "fixture"],
         probeDisc: false, sharedByteLimit: 8)
       defer { reader.retire() }
+      reader.observeReconnections { _ in XCTFail("辅助指针重连不能改变主播放的重连提示") }
       let side = try XCTUnwrap(reader.makeIndependentReader() as? ProtectedVideoReader)
       await Task.detached {
         var byte: UInt8 = 0
@@ -916,6 +928,8 @@ extension ProtectedVideoReaderTests {
         XCTAssertNil(side.failure)
         XCTAssertNil(reader.failure)
       }.value
+      XCTAssertEqual(reader.transferSample().bytes, 4)
+      XCTAssertEqual(side.transferSample().bytes, 4, "命中共享字节的部分不再计入网络读取")
       XCTAssertEqual(log.ranges, ["range: bytes=0-", "range: bytes=4-", "range: bytes=4-"])
     }
   }

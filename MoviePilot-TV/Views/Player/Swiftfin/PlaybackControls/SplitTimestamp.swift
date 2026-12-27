@@ -99,22 +99,22 @@ extension VideoPlayer.PlaybackControls {
                 || mediaSession.playbackState.isBuffering
                 || viewState.showsSeekingIndicator
             {
-                if mediaSession.activity != .loading,
-                    mediaSession.playbackState.isBuffering,
-                    let fraction = mediaSession.playbackState.rebufferFraction
-                {
-                    bufferingRing(fraction)
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("缓冲中")
-                        .accessibilityValue("\(Int((min(1, max(0, fraction)) * 100).rounded()))%")
-                } else {
-                    SizedProgressView(diameter: statusIndicatorSize)
-                        .progressViewStyle(.circular)
-                        .tint(.primary)
-                        .accessibilityLabel(
-                            mediaSession.activity != .loading && mediaSession.playbackState.isBuffering ? "缓冲中" : "加载中"
-                        )
+                let buffering = mediaSession.activity != .loading && mediaSession.playbackState.isBuffering
+                let fraction = buffering ? mediaSession.playbackState.rebufferFraction : nil
+                let message = viewState.progressStallMessage
+                ZStack {
+                    if let fraction {
+                        bufferingRing(fraction)
+                    } else {
+                        SizedProgressView(diameter: statusIndicatorSize)
+                            .progressViewStyle(.circular)
+                            .tint(.primary)
+                    }
                 }
+                .accessibilityElement(children: .ignore)
+                .accessibilityIdentifier(message == nil ? "playbackActivity" : "playbackSourceStall")
+                .accessibilityLabel(message ?? (buffering ? "缓冲中" : "加载中"))
+                .accessibilityValue(fraction.map { "\(Int((min(1, max(0, $0)) * 100).rounded()))%" } ?? "")
             } else if mediaSession.playbackRequestStatus == .paused {
                 Image(systemName: AppSymbol.playbackPaused)
                     .resizable()
@@ -178,7 +178,7 @@ extension VideoPlayer.PlaybackControls {
                         .shadow(color: .black.opacity(0.6), radius: 6, y: 1)
                         .fixedSize()
                         .trackingSize($statusSize)
-                        .alignmentGuide(.leading) { $0[.trailing] + statusSpacing }
+                        .alignmentGuide(.leading) { [statusSpacing] in $0[.trailing] + statusSpacing }
                     }
                     .offset(x: previewXOffset)
             }

@@ -16,6 +16,7 @@ final class PlaybackDiagnostics {
   private var stalls: PlaybackStalls? = .init()
   private var attachments: AttachmentReadState = .notApplicable
   private var network = PlaybackSourceSummary()
+  private var nativeFrameEvents = 0
 
   init(playbackID: UUID, log: @escaping Log) {
     let attempt = UUID()
@@ -83,6 +84,23 @@ final class PlaybackDiagnostics {
     case .pending, .notApplicable:
       break
     }
+  }
+
+  /// 每次载入只摘取前六条停顿或恢复的数值，不转存原文、会话标识或每五秒的采样。
+  func recordNativeFrame(_ line: String) {
+    guard nativeFrameEvents < 6, stalls != nil else { return }
+    let isGap = line.hasPrefix("[NativeVideoFrames] event=gap ")
+    guard isGap || line.hasPrefix("[NativeVideoFrames] event=resumed ") else { return }
+    let fields = line.split(separator: " ")
+    func number(_ prefix: String) -> Double? {
+      guard let field = fields.first(where: { $0.hasPrefix(prefix) }),
+        let value = Double(field.dropFirst(prefix.count)), value.isFinite, value >= 0 else { return nil }
+      return value
+    }
+    guard let clock = number("clock="), let age = number("age=") else { return }
+    nativeFrameEvents += 1
+    let event = isGap ? "停顿" : "恢复"
+    log(isGap ? .warning : .info, "原生解码帧输出\(event)，播放位置 \(clock) s，帧间隔 \(age) s")
   }
 
   func record(_ sample: PlaybackSourceSample) {

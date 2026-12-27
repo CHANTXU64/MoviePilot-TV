@@ -268,6 +268,12 @@ extension VideoPlayer {
             return isScrubbing || presentation == .progress || presentation == .controls
         }
 
+        /// 只随点播进度条显示，拖动或快进时给预览让位。
+        var progressStallMessage: String? {
+            guard isPresentingProgress, !isScrubbing, let mediaSession, !mediaSession.item.isLiveStream else { return nil }
+            return mediaSession.sourceStallMessage
+        }
+
         var isProgressBarFocused: Bool {
             focusCoordinator.focusedIDs.contains(Focus.progress)
         }
@@ -328,6 +334,7 @@ extension VideoPlayer {
 
         private var scrubPosition: Duration? {
             didSet {
+                if oldValue != scrubPosition { updateScrubPreview() }
                 if (oldValue == nil) != (scrubPosition == nil) {
                     isScrubbing = scrubPosition != nil
                     freezePlaybackTimeIfHidden()
@@ -364,6 +371,7 @@ extension VideoPlayer {
 
         private let timer: PokeIntervalTimer
         private let activityIndicatorDelay: Duration
+        private let previewInterval: Duration
         private var interactions: Set<Interaction> = []
         /// 最近一次自动收起开始的时刻；用户主动收起会清空。保护期由 `shouldConsumeMenuAfterAutoHide` 定义。
         @ObservationIgnored
@@ -408,12 +416,58 @@ extension VideoPlayer {
         private(set) var scan: Scan?
         @ObservationIgnored
         private var scanTask: Task<Void, Never>?
-        /// 快退快进期间为了让画面跟上跳转过：取消时要跳回原处。
+        private var previewFrame: AetherPlayer.PreviewFrame?
+        var scrubPreview: CGImage? { previewFrame?.image }
         @ObservationIgnored
-        private var scanHasSeeked = false
+        private var previewTask: Task<Void, Never>?
+
         /// 快退快进开始时正在播放：取消后接着播。
         @ObservationIgnored
         private var scanResumesPlayback = false
+
+        private var localPreviewPosition: Duration? {
+            guard let scrubPosition else { return nil }
+            return mediaSession?.previewPosition(at: scrubPosition, using: scrubTimeline)
+        }
+
+        /// 同时只解一帧。连续滑动时合并到最新位置，移动较远、跨段或未命中就只显示时间。
+        private func updateScrubPreview() {
+            guard let position = localPreviewPosition, let player = mediaSession?.enginePlayer else {
+                previewTask?.cancel()
+                previewTask = nil
+                previewFrame = nil
+                return
+            }
+            // 同一缓存区间共用关键帧，越过边界立刻收图。没有区间的帧只属于本次请求位置。
+            if previewFrame?.validRange?.contains(position.seconds) == true { return }
+            previewFrame = nil
+            guard previewTask == nil else { return }
+            let generation = player.generation
+            previewTask = Task { [weak self, weak player, previewInterval] in
+                defer {
+                    if !Task.isCancelled { self?.previewTask = nil }
+                }
+                while !Task.isCancelled, let target = self?.localPreviewPosition,
+                      let player, player.generation == generation {
+                    let frame = await player.scrubPreview(at: target)
+                    guard !Task.isCancelled, player.generation == generation,
+                          let latest = self?.localPreviewPosition else { return }
+
+                    if let frame {
+                        if frame.validRange?.contains(latest.seconds) ?? (latest == target) {
+                            self?.previewFrame = frame
+                        } else if latest != target {
+                            // 解码期间已滑出这一帧的区间，立即追最新位置。命中和缓存未命中仍节流。
+                            continue
+                        }
+                    }
+                    try? await Task.sleep(for: previewInterval)
+                    if self?.previewFrame != nil { return }
+                    if self?.localPreviewPosition == target,
+                       frame == nil || frame?.validRange?.contains(target.seconds) == false { return }
+                }
+            }
+        }
 
         func beginScrub() {
             guard !isScrubbing, !isGestureLocked, mediaSession?.canSeek == true else { return }
@@ -441,15 +495,8 @@ extension VideoPlayer {
         func cancelScrub() {
             guard isScrubbing else { return }
 
-            let origin = scrubOriginSeconds
-            let timeline = scrubTimeline
-            let seeksBack = scanHasSeeked
             let resumesPlayback = scanResumesPlayback
             discardScrub()
-
-            if seeksBack, let origin {
-                mediaSession?.seekOnTimeline(to: origin, using: timeline)
-            }
             if resumesPlayback {
                 mediaSession?.setPlaybackRequestStatus(status: .playing)
             }
@@ -458,9 +505,9 @@ extension VideoPlayer {
         /// 直接清掉拖动状态，不跳转也不改播放状态：换集、退出、不能再跳转时用，免得把旧位置跳到新条目上。
         func discardScrub() {
             stopScan()
-            scanHasSeeked = false
             scanResumesPlayback = false
             scrubPosition = nil
+            mediaSession?.enginePlayer.endScrubPreview()
             scrubOriginSeconds = nil
             scrubTimeline = nil
         }
@@ -506,15 +553,12 @@ extension VideoPlayer {
             scan = nil
         }
 
-        /// 每 0.1 秒按倍速移动拖动位置；每隔 `Scan.seekInterval` 跳一次，让暂停的画面跟上。跳转沿用 `MediaSession.seek`
-        /// 的合并机制，前一次还没完成时只保留最新目标。到头（片头，或片尾前 `Scan.endMargin`）就停，留在拖动状态等用户确认或取消。
-        /// 拖进片尾前 `Scan.endMargin` 以内再快进，不跳转（见 `Scan.canSeek`）。
+        /// 长按只移动预览位置，到边界后停下，等用户确认或取消。
         private func startScanTask() {
             scanTask?.cancel()
             scanTask = Task { [weak self] in
                 let clock = ContinuousClock()
                 var lastTick = clock.now
-                var lastSeek = lastTick
 
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .milliseconds(100))
@@ -523,7 +567,7 @@ extension VideoPlayer {
                           let self,
                           let scan = self.scan,
                           let position = self.scrubPosition,
-                          let mediaSession = self.mediaSession,
+                          self.mediaSession?.canSeek == true,
                           let runtime = self.progressRuntime
                     else { return }
 
@@ -534,17 +578,7 @@ extension VideoPlayer {
                     lastTick = now
                     self.scrubPosition = target
 
-                    let reachedBound = scan.hasReachedBound(target, runtime: runtime)
-                    if reachedBound || now - lastSeek >= Scan.seekInterval,
-                       Scan.canSeek(to: target, runtime: runtime)
-                    {
-                        if mediaSession.seekOnTimeline(to: target, using: self.scrubTimeline, preview: true) {
-                            self.scanHasSeeked = true
-                        }
-                        lastSeek = now
-                    }
-
-                    if reachedBound {
+                    if scan.hasReachedBound(target, runtime: runtime) {
                         self.scan = nil
                         self.scanTask = nil
                         return
@@ -555,10 +589,12 @@ extension VideoPlayer {
 
         init(
             timer: PokeIntervalTimer? = nil,
-            activityIndicatorDelay: Duration = VideoPlayerDefaults.activityIndicatorDelay
+            activityIndicatorDelay: Duration = VideoPlayerDefaults.activityIndicatorDelay,
+            previewInterval: Duration = .milliseconds(150)
         ) {
             self.timer = timer ?? .init(defaultInterval: VideoPlayerDefaults.controlsAutoHideInterval)
             self.activityIndicatorDelay = activityIndicatorDelay
+            self.previewInterval = previewInterval
 
             self.timer
                 .sink { [weak self] in

@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// 播放界面底部的「媒体信息」：正在播的画面、音轨、字幕和文件。
-/// 面板右边的按钮切换简要和详细，详细多出解码、输出、码率、缓冲、丢帧和内存。
+/// 播放界面底部的「媒体信息」显示当前视频、音轨、字幕和文件信息。
+/// 面板右侧的按钮可切换简要和详细视图。详细视图还显示解码、输出、实时码率、丢帧、缓冲和内存，
+/// 并根据播放路径和可用数据展示传输速率（网络吞吐或本机传输）、片源读取量和缓存情况。
 @MainActor
 struct MediaDetailsSupplement {
   static let title = "媒体信息"
@@ -162,6 +163,7 @@ struct MediaDetailsFullContent: View {
       Row("编码", info.video.codec, info.video.bitrate),
       Row("解码", info.video.decoding),
       Row("画面输出", info.video.output, info.video.upscale),
+      Row("丢帧", info.droppedFrames),
     ].compactMap { $0 }
   }
 
@@ -172,6 +174,7 @@ struct MediaDetailsFullContent: View {
       Row("声音输出", info.audio?.output),
       Row("字幕", info.subtitle?.name, info.subtitle?.format),
       Row("文件", info.container, info.fileSize, info.audioTracks, info.subtitleTracks),
+      Row("缓存", info.cacheSize, info.cacheHits),
     ].compactMap { $0 }
   }
 
@@ -179,8 +182,10 @@ struct MediaDetailsFullContent: View {
     [
       Row("来源", info.source),
       Row("实时码率", info.bitrate),
+      Row("网络吞吐", info.networkThroughput),
+      Row("本机传输", info.localThroughput),
+      Row("片源读取", info.sourceBytes),
       Row("缓冲", info.buffered),
-      Row("丢帧", info.droppedFrames),
       Row("内存", info.memory),
     ].compactMap { $0 }
   }
@@ -198,7 +203,7 @@ struct MediaDetailsFullContent: View {
   }
 
   private func column(_ rows: [Row]) -> some View {
-    Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 20, verticalSpacing: 8) {
+    Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 20, verticalSpacing: 4) {
       ForEach(rows) { row in
         GridRow {
           Text(row.title)

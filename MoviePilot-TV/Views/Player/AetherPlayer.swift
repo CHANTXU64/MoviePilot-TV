@@ -6,6 +6,7 @@ import Foundation
 import Observation
 import SwiftUI
 import UIKit
+import os
 
 // 播放会话和播放界面经 `AetherPlayer` 读写播放器，
 // 引擎的类型在这里换成与引擎无关的值（`PlaybackFailure`、`PlayerTrack`、`SubtitleSnapshot`）。
@@ -365,6 +366,26 @@ final class AetherPlayer {
     #endif
   }
 
+  /// 引擎跳过附件后无法在切换样式时补读。只信任有完整编号、能逐一核对字幕的本地 MKV 流表。
+  /// 远端转引、外挂（含稍后下载的字幕）、未知编码或稀疏流表都保留附件。
+  private static func canSkipSubtitleFonts(_ source: ServerMediaSource?, payload: PlaybackPayload) -> Bool {
+    guard let source, !source.isRemote, !source.droppedMediaStreams, source.container?.lowercased() == "mkv",
+      payload.discTitle == nil, payload.externalSubtitles.isEmpty,
+      source.streams.contains(where: { $0.type == "video" }),
+      source.streams.contains(where: { $0.type == "audio" }),
+      source.streams.allSatisfy({ !$0.isExternal && ["video", "audio", "subtitle", "attachment"].contains($0.type ?? "") }),
+      source.streams.compactMap(\.index).sorted() == Array(source.streams.indices)
+    else { return false }
+    let subtitles = source.tracks.filter { $0.kind == .subtitle }
+    let indices = source.streams.filter { $0.type == "subtitle" }.compactMap(\.index)
+    guard !indices.isEmpty, subtitles.count == indices.count,
+      subtitles.compactMap(\.serverStreamIndex).sorted() == indices.sorted() else { return false }
+    return subtitles.allSatisfy {
+      guard !$0.isExternal, let codec = $0.codec else { return false }
+      return ["srt", "vtt", "pgs", "dvd", "dvb", "xsub"].contains(TrackFeatures.codec(codec))
+    }
+  }
+
   /// 一次载入的选项。抽成生产方法，测试直接断言最终传给引擎的值，而不是只测一句布尔判断。
   /// `recognizesBitmapSubtitleText`：让引擎把 PGS 等图片字幕识别成文字，供读屏和系统字幕上报使用；
   /// 由调用方按读屏状态决定，识别在本机跑，不开读屏时不付这份开销。
@@ -372,6 +393,7 @@ final class AetherPlayer {
   static func makeLoadOptions(
     payload: PlaybackPayload, preferences: LoadPreferences,
     matchContentEnabled: Bool,
+    source: ServerMediaSource? = nil,
     usesEmbeddedSubtitleStyle: Bool = false,
     recognizesBitmapSubtitleText: Bool = false,
     upscalePreference: Bool = PlaybackPreferences.upscalesFullHDVideo,
@@ -394,9 +416,12 @@ final class AetherPlayer {
       ? [] : preferences.subtitleLanguages
     // 样式随时可切换。原始事件只影响 ASS/SSA，字体默认等首帧后缓冲充足再读。
     options.preserveASSMarkup = true
-    options.skipsContainerAttachments = false
-    options.readsContainerAttachmentsAtFirstFrame = usesEmbeddedSubtitleStyle
-    // 自绘进度条不显示缩略图，避免引擎空闲时另开一路读取生成预览。
+    options.skipsContainerAttachments = canSkipSubtitleFonts(source, payload: payload)
+    options.readsContainerAttachmentsAtFirstFrame = usesEmbeddedSubtitleStyle && !options.skipsContainerAttachments
+    #if DEBUG || TESTING
+      options.nativeVideoFrameDiagnostics = UserDefaults.standard.bool(forKey: PlaybackPreferences.nativeVideoFrameDiagnosticsKey)
+    #endif
+    // 只在用户拖动时从缓存取帧，避免空闲时另开一路读取。
     options.generatesBackgroundScrubPreviews = false
     options.matchContentEnabled = matchContentEnabled
     options.recognizesBitmapSubtitleText = recognizesBitmapSubtitleText
@@ -544,7 +569,9 @@ final class AetherPlayer {
     /// 交给引擎的内容，可能含密钥，不得写入日志。
     var payload: PlaybackPayload?
     var diagnostics: PlaybackDiagnostics?
+    var sourceStall: SourceStall?
     var videoReader: ProtectedVideoReader?
+    var readerReconnecting = false
     var startTime: Double?
     /// 同片重载延续最近的播放意图，载入中、跳转和出错都不改变它。
     var autoplay = true
@@ -629,6 +656,11 @@ final class AetherPlayer {
   private let playbackID = UUID()
   @ObservationIgnored var diagnosticLog: PlaybackDiagnostics.Log = { level, line in
     if level == .warning { Logger.warning(line) } else { Logger.info(line) }
+  }
+
+  fileprivate func recordNativeFrame(_ line: String) {
+    guard active.isHandedToEngine, active.videoRoute == .loopback, !active.isFailureReported else { return }
+    active.diagnostics?.recordNativeFrame(line)
   }
 
   func recordSource(_ sample: PlaybackSourceSample) {
@@ -770,7 +802,59 @@ final class AetherPlayer {
   }
 
   var isSeekable: Bool { isSeekableForTesting ?? engine?.canSeek ?? false }
+  enum SourceStall {
+    case reconnecting, exhausted
+  }
+
+  var sourceStall: SourceStall? { active.readerReconnecting ? .reconnecting : active.sourceStall }
   var isBuffering: Bool { isBufferingForTesting ?? engine?.isBuffering ?? false }
+
+  struct PreviewFrame {
+    let image: CGImage
+    let validRange: Range<Double>?
+  }
+  @ObservationIgnored private var previewSource: UUID?
+  @ObservationIgnored private var previewRelease: Task<Void, Never>?
+  #if TESTING
+    @ObservationIgnored var scrubPreviewForTesting: ((Double) async -> PreviewFrame?)?
+    @ObservationIgnored var releasePreviewForTesting: (() async -> Void)?
+  #endif
+
+  /// 只取引擎已有数据里的预览帧。未命中时不另开连接，也不移动播放时钟。
+  func scrubPreview(at position: Duration) async -> PreviewFrame? {
+    // 连续两次拖动间，等上一轮清理结束再让引擎打开新解码器。播放和跳转不等待清理。
+    let load = generation
+    await previewRelease?.value
+    guard !Task.isCancelled, generation == load, active.isHandedToEngine, let engine else { return nil }
+    previewSource = engine.scrubPreviewSourceGeneration
+    #if TESTING
+      if let scrubPreviewForTesting { return await scrubPreviewForTesting(position.seconds) }
+    #endif
+    // 软解取帧在引擎自己的队列执行，那里读不到发起任务的取消状态。
+    let cancelled = OSAllocatedUnfairLock(initialState: false)
+    return await withTaskCancellationHandler {
+      guard let frame = await engine.scrubPreviewFrame(
+        atSeconds: position.seconds, refined: false, maxWidth: 360, isCancelled: { cancelled.withLock { $0 } })
+      else { return nil }
+      return PreviewFrame(image: frame.image, validRange: frame.validRange)
+    } onCancel: {
+      cancelled.withLock { $0 = true }
+    }
+  }
+
+  /// 只在整个手势结束时释放，跨段或本次未命中不反复关闭。换片后旧管线由引擎自行拆除。
+  func endScrubPreview() {
+    guard let source = previewSource else { return }
+    previewSource = nil
+    previewRelease = Task { [weak self] in
+      guard let self, let engine = self.engine, engine.scrubPreviewSourceGeneration == source else { return }
+      #if TESTING
+        if let release = self.releasePreviewForTesting { await release(); return }
+      #endif
+      await engine.releaseScrubPreviewDecoders()
+    }
+  }
+
   /// 缓冲已走到恢复阈值的百分比（0…1）；引擎量不出目标的路径为 nil，界面退回转圈。
   /// 引擎只在软件解码路径和直播的 `liveRebufferResumeSeconds` 下给得出目标，原生点播路径始终是 nil。
   var rebufferFraction: Double? { active.rebufferProgress?.fraction }
@@ -925,7 +1009,7 @@ final class AetherPlayer {
     // 回前台重建会按当时的系统状态同步（见 `reloadVideo`）。
     var options = Self.makeLoadOptions(
       payload: payload, preferences: preferences,
-      matchContentEnabled: DisplayModeGate.matchContentEnabled,
+      matchContentEnabled: DisplayModeGate.matchContentEnabled, source: selection.source,
       usesEmbeddedSubtitleStyle: subtitleStyle.prefersEmbedded,
       recognizesBitmapSubtitleText: UIAccessibility.isVoiceOverRunning)
     options.audioDelaySeconds = next.audioDelay
@@ -956,6 +1040,11 @@ final class AetherPlayer {
                 boundsInitialFetch: options.boundsResumedHeadFetch && (startTime ?? 0) > 0
                   && !options.isLive && !options.heldSourceConnection,
                 refused: self?.videoRenewal(for: loadGeneration))
+              self?.active.videoReader?.observeReconnections { [weak self] reconnecting in
+                guard let self, self.generation == loadGeneration, self.active.videoReader != nil else { return }
+                self.active.readerReconnecting = reconnecting
+                self.scheduleUpdate()
+              }
               options.httpHeaders = [:]
             }
             try await engine.load(
@@ -1265,6 +1354,7 @@ final class AetherPlayer {
       audioTracks = tracks
       selectedAudioTrackID = selected
       active.lastAudio = selected.flatMap(Int32.init(exactly:))
+      scheduleUpdate()
     }
   #endif
 
@@ -1789,7 +1879,18 @@ final class AetherPlayer {
       player.presentation.startupStage = progress?.stage
       player.active.diagnostics?.record(progress)
     }
-    receive(signals.playbackPhase) { $0.active.diagnostics?.record($1) }
+    receive(signals.playbackPhase) { player, phase in
+      player.active.diagnostics?.record(phase)
+      let stall: SourceStall?
+      if case .stalled(let reconnecting) = phase {
+        stall = reconnecting ? .reconnecting : .exhausted
+      } else {
+        stall = nil
+      }
+      guard player.active.sourceStall != stall else { return }
+      player.active.sourceStall = stall
+      player.scheduleUpdate()
+    }
     receive(signals.softwarePathEscalations) { $0.active.diagnostics?.record($1) }
     receive(signals.attachmentReadState) { $0.active.diagnostics?.record($1) }
     receive(signals.isSessionReady) { player, ready in
@@ -1872,10 +1973,14 @@ final class AetherPlayer {
     receive(engine.$activeUpscale) { player, status in
       if status?.disabledReason != nil { player.active.isUpscaleDisabled = true }
     }
-    receive(engine.$audioTracks) { $0.audioTracks = $1.map(PlayerTrack.init) }
+    receive(engine.$audioTracks) { player, tracks in
+      player.audioTracks = tracks.map(PlayerTrack.init)
+      player.scheduleUpdate()
+    }
     receive(signals.subtitleTracks) { player, tracks in
       player.installSubtitleMenu(tracks)
       player.refreshASSSubtitleRendering()
+      player.scheduleUpdate()
     }
     receive(signals.fontAttachments) { player, fonts in
       player.latestFontAttachments = fonts.map { ASSSubtitleFont(name: $0.filename, data: $0.data) }
@@ -2250,6 +2355,13 @@ final class AetherPlayer {
     let telemetry = engine.liveTelemetry
     info.bitrate = Info.bitrate(telemetry?.instantBitrateMbps.map { $0 * 1_000_000 })
     info.buffered = Info.buffered(until: engine.clock.bufferedPosition, from: engine.clock.currentTime)
+    // 自定义读取器的源端字节不进入引擎统计，原生回环仍单独显示 AVPlayer 的本机传输速率。
+    let sample = active.videoReader?.transferSample()
+    let throughput = engine.videoRoute == .software && sample != nil ? sample?.mbps : telemetry?.networkThroughputMbps
+    info.setTransfer(
+      route: engine.videoRoute, throughputMbps: throughput,
+      bytesFetched: sample?.bytes ?? telemetry?.demuxerBytesFetched ?? 0, cachedBytes: telemetry?.cachedBytes,
+      hits: telemetry?.softwareCacheSeekHits, misses: telemetry?.softwareCacheSeekMisses)
     info.droppedFrames = telemetry?.droppedFrameCount.map { "\($0)" }
     info.memory = Info.memory(Info.memoryFootprint())
     return info
@@ -2461,7 +2573,7 @@ extension ASSSubtitleEvent {
 
 /// AetherEngine 里 FFmpeg 报的警告和错误转给当前播放会话写日志（见 `PlaybackSession.recordEngineLog`）。
 /// 引擎的日志回调是全局的，在解封装、本地服务器等线程上调用，不能阻塞，所以转到主线程再交给会话。
-/// 引擎自己的流水日志很多，不转，需要时用 Console.app 按 `de.superuser404.AetherEngine` 看。
+/// 原生帧观察只取停顿和恢复，其余引擎流水日志需要时用 Console.app 按 `de.superuser404.AetherEngine` 看。
 enum PlaybackEngineLog {
   private static weak var sink: PlaybackSession?
   private static var isInstalled = false
@@ -2475,6 +2587,11 @@ enum PlaybackEngineLog {
       DispatchQueue.main.async { sink?.player?.recordSource(sample) }
     }
     EngineLog.structuredHandler = { @Sendable line, category, _ in
+      // 原生帧观察器在主线程同步上报。直接归到当前载入，不让旧回调排队跨过换集。
+      if category == .engine, line.hasPrefix("[NativeVideoFrames] event="), Thread.isMainThread {
+        MainActor.assumeIsolated { sink?.player?.recordNativeFrame(line) }
+        return
+      }
       guard category == .ffmpeg else { return }
       DispatchQueue.main.async {
         MainActor.assumeIsolated { sink?.recordEngineLog(line) }

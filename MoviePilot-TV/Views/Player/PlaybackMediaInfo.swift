@@ -53,6 +53,11 @@ nonisolated struct PlaybackMediaInfo: Equatable {
   var source: String?
   var bitrate: String?
   var buffered: String?
+  var sourceBytes: String?
+  var networkThroughput: String?
+  var localThroughput: String?
+  var cacheSize: String?
+  var cacheHits: String?
   var droppedFrames: String?
   var memory: String?
 
@@ -63,6 +68,23 @@ nonisolated struct PlaybackMediaInfo: Equatable {
 // MARK: - 文字
 
 nonisolated extension PlaybackMediaInfo {
+  /// 原生回环的传输速率来自 AVPlayer 的本机访问记录，片源读取量才来自解封装器。
+  @MainActor mutating func setTransfer(
+    route: VideoRoute, throughputMbps: Double?, bytesFetched: Int64, cachedBytes: Int64?,
+    hits: UInt64?, misses: UInt64?
+  ) {
+    // 按取流路径决定行是否存在。读满后网络会暂时空闲，缺少样本时不沿用上次速度。
+    let rate = Self.bitrate(throughputMbps.map { $0 * 1_000_000 }) ?? "—"
+    networkThroughput = route == .remoteBypass || route == .software ? rate : nil
+    localThroughput = route == .loopback ? rate : nil
+    sourceBytes = bytesFetched > 0 ? bytesFetched.formattedBytes() : nil
+    cacheSize = cachedBytes.flatMap { $0 >= 0 ? $0.formattedBytes() : nil }
+    cacheHits = nil
+    if route == .software, let hits, let misses, hits <= UInt64.max - misses, hits + misses > 0 {
+      cacheHits = "跳转命中 \(hits)/\(hits + misses)"
+    }
+  }
+
   static func videoTitle(
     width: Int, height: Int, range: VideoFormat, dolbyVisionProfile: Int? = nil, isInterlaced: Bool = false
   ) -> String? {

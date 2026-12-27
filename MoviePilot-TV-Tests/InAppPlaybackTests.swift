@@ -1,4 +1,5 @@
 import enum AetherEngine.AudioDelivery
+import enum AetherEngine.EngineLog
 import enum AetherEngine.PlaybackState
 import struct AetherEngine.RebufferProgress
 import struct AetherEngine.SeekEvent
@@ -10170,6 +10171,11 @@ final class PlaybackCoordinatorTests: XCTestCase {
     viewState.hideControls(autoHideAt: nil)
     XCTAssertEqual(viewState.presentation, .hidden)
 
+    signals.playbackPhase = .stalled(reconnecting: true)
+    try await waitUntil { screen.playbackState.sourceStall == .reconnecting }
+    XCTAssertNil(screen.sourceStallMessage, "还有缓冲可播时不提示重连")
+    XCTAssertEqual(viewState.presentation, .hidden)
+
     // 短暂缓冲抖动（小于延迟阈值）：不闪烁露出进度条。
     player.isBufferingForTesting = true
     signals.rebufferProgress = RebufferProgress(bufferedSeconds: 1, targetSeconds: 4)
@@ -10180,10 +10186,23 @@ final class PlaybackCoordinatorTests: XCTestCase {
     try await Task.sleep(for: .milliseconds(90))
     XCTAssertEqual(viewState.presentation, .hidden, "瞬时缓冲恢复后不应闪出进度条")
 
-    // 持续缓冲超过延迟阈值：自动露出进度条。
+    // 原生管线恢复时也会发出内部跳转；断流持续并耗尽缓冲时仍须自动露出进度条。
+    signals.isSeeking = true
+    try await waitUntil { screen.activity == .seeking }
+    XCTAssertNil(screen.sourceStallMessage)
     player.isBufferingForTesting = true
     signals.rebufferProgress = RebufferProgress(bufferedSeconds: 1, targetSeconds: 4)
     try await waitUntil { viewState.presentation == .progress }
+
+    XCTAssertEqual(screen.sourceStallMessage, "正在重新连接…")
+    signals.playbackPhase = .stalled(reconnecting: false)
+    try await waitUntil { screen.sourceStallMessage == "等待片源恢复…" }
+    signals.playbackPhase = .rebuffering
+    try await waitUntil { screen.sourceStallMessage == nil }
+    XCTAssertEqual(screen.activity, .seeking)
+    signals.isSeeking = false
+    try await waitUntil { screen.activity == .buffering }
+    XCTAssertNil(screen.sourceStallMessage, "普通缓冲继续显示原来的圆环")
 
     // 同一轮缓冲中用户按返回键收起进度条：不再反复弹出对抗用户。
     viewState.hideControls(autoHideAt: nil)
@@ -21381,6 +21400,360 @@ extension PlaybackCoordinatorTests {
     return (screen, engine)
   }
 
+  func testNativeFrameLogOnlyFollowsActiveLoopbackLoad() async throws {
+    configureMultipart(secondSeconds: 81)
+    let coordinator = makeCoordinator(makeService())
+    await run(coordinator, multipartMovie)
+    let session = try XCTUnwrap(coordinator.session)
+    let engine = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: engine.signals, canSeek: true, openStream: engine.openStream)
+    var lines: [String] = []
+    player.diagnosticLog = { _, line in lines.append(line) }
+    session.usePlayerForTesting(player)
+    session.start()
+    defer { coordinator.endCurrentSession() }
+    try await engine.waitUntilEngineTakesOver(player)
+    let gap = "[NativeVideoFrames] event=gap sid=1 clock=11.240 frame=10.800 age=0.440 kind=decoded_output"
+    EngineLog.emit(gap)
+    XCTAssertTrue(lines.isEmpty)
+    engine.finishReading(chapters: [])
+    EngineLog.emit(gap)
+    XCTAssertEqual(lines.filter { $0.contains("原生解码帧输出停顿") }.count, 1)
+    engine.settleRoute(chapters: [], route: .software)
+    EngineLog.emit(gap)
+    session.stop()
+    EngineLog.emit(gap)
+    XCTAssertEqual(lines.filter { $0.contains("原生解码帧输出停顿") }.count, 1)
+  }
+
+  func testUserSeekStillTakesPrecedenceOverSourceStall() async throws {
+    configureMultipart(secondSeconds: 81)
+    let coordinator = makeCoordinator(makeService())
+    let (screen, engine) = try await readyPartScreen(coordinator)
+    defer { screen.stop() }
+    engine.hasFirstFrame = true
+    screen.enginePlayer.isBufferingForTesting = true
+    engine.playbackPhase = .stalled(reconnecting: true)
+    try await waitUntil { screen.sourceStallMessage != nil }
+    XCTAssertTrue(screen.seek(to: .seconds(20)))
+    XCTAssertEqual(screen.activity, .seeking)
+    XCTAssertNil(screen.sourceStallMessage)
+  }
+
+  func testStallMessageFollowsProgressAndToolbarWithoutMovingTime() async throws {
+    configureMultipart()
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    let (screen, engine) = try await readyPartScreen(coordinator)
+    let viewState = VideoPlayer.ViewState()
+    viewState.connect(mediaSession: screen)
+    defer { viewState.disconnect(); screen.stop() }
+    engine.hasFirstFrame = true
+    let player = screen.enginePlayer
+    player.clockDidChange(1, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+    try await waitUntil { !screen.isWaitingForFirstFrame }
+    viewState.showProgress(keepingControls: false)
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first { $0.isKeyWindow }
+    let controls = VideoPlayer.PlaybackControls()
+      .environment(viewState).environment(screen)
+      .environmentObject(viewState.focusCoordinator).environmentObject(viewState.toastProxy)
+      .environmentObject(service).colorScheme(.dark)
+      .padding(.bottom, 16)
+      .frame(width: 1600, height: 400)
+      .background(Color(red: 0.07, green: 0.10, blue: 0.15))
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = UIHostingController(rootView: controls)
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+
+    func capture(_ name: String) async throws -> (top: Int, timeRight: Int) {
+      try await Task.sleep(for: .milliseconds(500))
+      let bounds = window.bounds
+      let crop = CGRect(x: bounds.midX - 800, y: bounds.midY - 200, width: 1600, height: 400)
+      let format = UIGraphicsImageRendererFormat()
+      format.scale = 1
+      let image = UIGraphicsImageRenderer(size: crop.size, format: format).image { _ in
+        window.drawHierarchy(in: bounds.offsetBy(dx: -crop.minX, dy: -crop.minY), afterScreenUpdates: true)
+      }
+      let attachment = XCTAttachment(image: image)
+      attachment.name = name
+      attachment.lifetime = .keepAlways
+      add(attachment)
+
+      // 左侧取亮色内容的上边缘，以及底部时间的右边缘，排除右侧按钮和剩余时间。
+      let width = Int(crop.width) / 3, height = Int(crop.height)
+      let bitmap = try XCTUnwrap(image.cgImage)
+      var gray = [UInt8](repeating: 0, count: width * height)
+      try gray.withUnsafeMutableBytes { pixels in
+        let context = try XCTUnwrap(CGContext(
+          data: pixels.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
+          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue))
+        context.draw(bitmap, in: CGRect(origin: .zero, size: crop.size))
+      }
+      let top = try XCTUnwrap(gray.firstIndex { $0 > 170 }) / width
+      let timeRight = try XCTUnwrap((0..<width).last { x in
+        ((height - 36)..<(height - 16)).contains { y in gray[y * width + x] > 170 }
+      })
+      return (top, timeRight)
+    }
+
+    player.isBufferingForTesting = true
+    engine.rebufferProgress = RebufferProgress(bufferedSeconds: 1, targetSeconds: 4)
+    try await waitUntil { screen.activity == .buffering && screen.playbackState.rebufferFraction == 0.25 }
+    XCTAssertNil(viewState.progressStallMessage)
+    let buffering = try await capture("ProgressBuffering")
+    engine.playbackPhase = .stalled(reconnecting: true)
+    try await waitUntil { viewState.progressStallMessage == "正在重新连接…" }
+    XCTAssertEqual(viewState.presentation, .progress)
+    let reconnecting = try await capture("ProgressReconnecting")
+    XCTAssertEqual(reconnecting.timeRight, buffering.timeRight, accuracy: 1, "重连提示不能挤走片头时间")
+    XCTAssertLessThan(reconnecting.top, buffering.top, "提示应在进度条上方")
+    viewState.showControls()
+    engine.rebufferProgress = nil
+    engine.playbackPhase = .stalled(reconnecting: false)
+    try await waitUntil { viewState.progressStallMessage == "等待片源恢复…" }
+    let waiting = try await capture("ControlsWaitingForSource")
+    XCTAssertEqual(waiting.timeRight, buffering.timeRight, accuracy: 1)
+    XCTAssertGreaterThanOrEqual(reconnecting.top - waiting.top, Int(ViewLayout.platformDefault.toolbarButtonSize),
+                                "工具栏展开时，提示应给标题和按钮留出整行")
+    viewState.beginScrub()
+    XCTAssertTrue(viewState.isScrubbing)
+    XCTAssertNil(viewState.progressStallMessage)
+    viewState.cancelScrub()
+    XCTAssertNotNil(viewState.progressStallMessage)
+    viewState.hideControls(autoHideAt: nil)
+    XCTAssertNil(viewState.progressStallMessage)
+  }
+
+  func testToolbarTrackButtonsKeepPositionsDuringPartChangeAndFollowReadyTracks() async throws {
+    configureMultipart(secondSeconds: 81)
+    let coordinator = makeCoordinator(makeService())
+    let (screen, engine) = try await readyPartScreen(coordinator)
+    defer { screen.stop() }
+    let viewState = VideoPlayer.ViewState()
+    viewState.connect(mediaSession: screen)
+    defer { viewState.disconnect() }
+    func toolbarWidth() -> CGFloat {
+      let buttons = VideoPlayer.PlaybackControls.Toolbar.ActionButtons()
+        .menuStyle(VideoPlayer.PlaybackControls.OverlayMenuStyle())
+        .environment(screen)
+        .environment(viewState)
+        .environmentObject(viewState.focusCoordinator)
+        .fixedSize()
+      return UIHostingController(rootView: buttons).sizeThatFits(in: CGSize(width: 1920, height: 200)).width
+    }
+    let player = screen.enginePlayer
+    let audio = [PlayerTrack(id: 1, language: "en", codec: "aac"), PlayerTrack(id: 2, language: "ja", codec: "aac")]
+    let subtitle = TrackInfo(id: 3, name: "中文", codec: "subrip", language: "zho", isDefault: false)
+    player.setAudioTracksForTesting(audio, selected: 1)
+    engine.subtitleTracks = [subtitle]
+    try await waitUntil { screen.playbackState.showsAudioButton && screen.playbackState.showsSubtitleButton }
+    let loadedWidth = toolbarWidth()
+    XCTAssertTrue(screen.seekOnTimeline(to: .seconds(150), using: screen.timeline))
+    try await waitUntil { screen.session.playback.stream.item.id == "cd2" }
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.beginReloadAfterBackgroundTeardown()
+    player.setAudioTracksForTesting([], selected: nil)
+    engine.subtitleTracks = []
+    try await waitUntil { screen.state == .preparing && player.subtitleTracks.isEmpty }
+    XCTAssertFalse(screen.canControlPlayback)
+    XCTAssertEqual(toolbarWidth(), loadedWidth, accuracy: 0.5, "换段清空轨道后，右侧按钮组不能收窄")
+    XCTAssertTrue(screen.playbackState.showsAudioButton)
+    XCTAssertTrue(screen.playbackState.showsSubtitleButton)
+    XCTAssertEqual(screen.playbackItem?.audioStreams.count, 0)
+    XCTAssertEqual(screen.playbackItem?.subtitleStreams.count, 0)
+    player.setAudioTracksForTesting([audio[0]], selected: 1)
+    engine.finishReading(chapters: [])
+    try await waitUntil { screen.canControlPlayback }
+    XCTAssertFalse(screen.playbackState.showsAudioButton)
+    XCTAssertFalse(screen.playbackState.showsSubtitleButton)
+    let slot = ViewLayout.platformDefault.toolbarButtonSize + ViewLayout.platformDefault.toolbarButtonSpacing
+    XCTAssertEqual(toolbarWidth(), loadedWidth - 2 * slot, accuracy: 0.5)
+    engine.subtitleTracks = [subtitle]
+    try await waitUntil { screen.playbackState.showsSubtitleButton }
+    XCTAssertEqual(toolbarWidth(), loadedWidth - slot, accuracy: 0.5)
+    XCTAssertFalse(screen.playbackState.showsAudioButton)
+  }
+
+  func testScanUsesCachedFramesWithoutSeekingAndCancelRestoresPlayIntent() async throws {
+    configureMultipart(secondSeconds: 81)
+    let coordinator = makeCoordinator(makeService())
+    let (screen, engine) = try await readyPartScreen(coordinator)
+    let viewState = VideoPlayer.ViewState()
+    viewState.connect(mediaSession: screen)
+    defer { viewState.disconnect(); screen.stop() }
+    let player = screen.enginePlayer
+    engine.hasFirstFrame = true
+    player.clockDidChange(25, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+    let renderer = UIGraphicsImageRenderer(size: CGSize(width: 16, height: 9))
+    let initial = try XCTUnwrap(renderer.image { _ in }.cgImage)
+    let advanced = try XCTUnwrap(renderer.image { _ in }.cgImage)
+    let checkpoint = 26.2
+    var reads = 0
+    player.scrubPreviewForTesting = { position in
+      reads += 1
+      return .init(image: position > checkpoint ? advanced : initial, validRange: position..<(position + 0.5))
+    }
+    viewState.beginScan(.forward)
+    // 快进越过缓存区间时先撤下旧帧，等新位置对应的画面真正显示再取消。
+    try await waitUntil { viewState.scrubPreview === advanced }
+    XCTAssertGreaterThan(viewState.scrubbedSeconds.seconds, checkpoint)
+    XCTAssertGreaterThan(reads, 1)
+    XCTAssertEqual(screen.playbackRequestStatus, .paused)
+    XCTAssertEqual(screen.timelineSeconds, .seconds(25))
+    XCTAssertFalse(screen.isSeeking, "超过原先的跳转间隔也不能改播放位置")
+    viewState.cancelScrub()
+    XCTAssertEqual(screen.playbackRequestStatus, .playing)
+    XCTAssertNil(viewState.scrubPreview)
+    XCTAssertFalse(screen.isSeeking, "取消时不发起跳回操作")
+    XCTAssertEqual(screen.timelineSeconds, .seconds(25))
+  }
+
+  func testPreviewRejectsLateAdjacentFrameAndReusesOnlyInsideItsRange() async throws {
+    configureMultipart(secondSeconds: 81)
+    let coordinator = makeCoordinator(makeService())
+    let (screen, _) = try await readyPartScreen(coordinator)
+    let viewState = VideoPlayer.ViewState()
+    viewState.connect(mediaSession: screen)
+    defer { viewState.disconnect(); screen.stop() }
+    let renderer = UIGraphicsImageRenderer(size: CGSize(width: 16, height: 9))
+    let first = try XCTUnwrap(renderer.image { _ in }.cgImage)
+    let second = try XCTUnwrap(renderer.image { _ in }.cgImage)
+    var requests = 0
+    var finish: CheckedContinuation<Void, Never>?
+    screen.enginePlayer.scrubPreviewForTesting = { position in
+      requests += 1
+      if requests == 1 {
+        await withCheckedContinuation { finish = $0 }
+        return .init(image: first, validRange: 0..<10)
+      }
+      XCTAssertEqual(position, 10.2, accuracy: 0.001)
+      return .init(image: second, validRange: 10..<15)
+    }
+    viewState.beginScrub()
+    viewState.scrubbedSeconds = .milliseconds(9900)
+    try await waitUntil { finish != nil }
+    viewState.scrubbedSeconds = .milliseconds(10200)
+    finish?.resume()
+    try await waitUntil { viewState.scrubPreview != nil }
+    XCTAssertTrue(viewState.scrubPreview === second, "相差不到一秒也不能使用上个区间的迟到帧")
+    viewState.scrubbedSeconds = .seconds(14)
+    try await Task.sleep(for: .milliseconds(220))
+    XCTAssertTrue(viewState.scrubPreview === second)
+    XCTAssertEqual(requests, 2, "同一区间无需重复解码")
+    viewState.scrubbedSeconds = .seconds(15)
+    XCTAssertNil(viewState.scrubPreview, "区间右边界立即撤图")
+    viewState.cancelScrub()
+  }
+
+  func testPreviewSkipsThrottleForObsoleteFrameButNotCacheMiss() async throws {
+    configureMultipart(secondSeconds: 81)
+    let coordinator = makeCoordinator(makeService())
+    let (screen, _) = try await readyPartScreen(coordinator)
+    // 把节流间隔拉长到远超用例等待上限，避免用机器耗时判断有没有多等 150 毫秒。
+    let viewState = VideoPlayer.ViewState(previewInterval: .seconds(10))
+    viewState.connect(mediaSession: screen)
+    defer { viewState.disconnect(); screen.stop() }
+    let image = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 16, height: 9)).image { _ in }.cgImage)
+    var reads: [Double] = []
+    screen.enginePlayer.scrubPreviewForTesting = { [weak viewState] position in
+      reads.append(position)
+      if reads.count == 1 {
+        viewState?.scrubbedSeconds = .seconds(12)
+        return .init(image: image, validRange: 5..<10)
+      }
+      viewState?.scrubbedSeconds = .seconds(18)
+      return nil
+    }
+    viewState.beginScrub()
+    viewState.scrubbedSeconds = .seconds(7)
+    try await waitUntil { reads.count >= 2 }
+    XCTAssertEqual(reads, [7, 12], "过期帧应立即追到新位置，缓存未命中时仍需节流")
+    XCTAssertNil(viewState.scrubPreview)
+    viewState.cancelScrub()
+  }
+
+  func testPreviewReleaseSerializesWithNextScrubAndRunsOncePerGesture() async throws {
+    configureMultipart(secondSeconds: 81)
+    let coordinator = makeCoordinator(makeService())
+    let (screen, _) = try await readyPartScreen(coordinator)
+    let viewState = VideoPlayer.ViewState()
+    viewState.connect(mediaSession: screen)
+    defer { viewState.disconnect(); screen.stop() }
+    let player = screen.enginePlayer
+    var releases = 0
+    var reads = 0
+    var finishRelease: CheckedContinuation<Void, Never>?
+    player.scrubPreviewForTesting = { _ in
+      reads += 1
+      return nil
+    }
+    player.releasePreviewForTesting = {
+      releases += 1
+      if releases == 1 { await withCheckedContinuation { finishRelease = $0 } }
+    }
+    viewState.beginScrub()
+    viewState.scrubbedSeconds = .seconds(8)
+    try await waitUntil { reads == 1 }
+    viewState.cancelScrub()
+    try await waitUntil { finishRelease != nil }
+    viewState.beginScrub()
+    viewState.scrubbedSeconds = .seconds(9)
+    try await Task.sleep(for: .milliseconds(50))
+    XCTAssertEqual(reads, 1, "新手势不能在旧解码器释放中发起解码")
+    finishRelease?.resume()
+    try await waitUntil { reads == 2 }
+    viewState.commitScrub()
+    XCTAssertTrue(screen.isSeeking)
+    try await waitUntil { releases == 2 }
+    viewState.beginScrub()
+    viewState.scrubbedSeconds = .seconds(10)
+    try await waitUntil { reads == 3 }
+    viewState.disconnect()
+    viewState.discardScrub()
+    try await waitUntil { releases == 3 }
+    XCTAssertEqual(releases, 3, "即使没有命中缓存，取消、确认和退出也都只释放一次")
+  }
+
+  func testScrubMissCrossPartAndLateFrameNeverShowOldPicture() async throws {
+    configureMultipart(secondSeconds: 81)
+    let coordinator = makeCoordinator(makeService())
+    let (screen, _) = try await readyPartScreen(coordinator)
+    let viewState = VideoPlayer.ViewState()
+    viewState.connect(mediaSession: screen)
+    defer { viewState.disconnect(); screen.stop() }
+    let image = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 16, height: 9)).image { _ in }.cgImage)
+    var reads: [Double] = []
+    var pending: CheckedContinuation<Void, Never>?
+    screen.enginePlayer.scrubPreviewForTesting = { position in
+      reads.append(position)
+      if position == 45 { await withCheckedContinuation { pending = $0 } }
+      return position == 30 ? nil : .init(image: image, validRange: nil)
+    }
+    viewState.beginScrub()
+    viewState.scrubbedSeconds = .seconds(15)
+    try await waitUntil { viewState.scrubPreview === image }
+    viewState.scrubbedSeconds = .seconds(30)
+    try await waitUntil { reads.last == 30 }
+    XCTAssertNil(viewState.scrubPreview)
+    XCTAssertEqual(viewState.scrubbedSeconds, .seconds(30))
+    viewState.scrubbedSeconds = .seconds(45)
+    try await waitUntil { pending != nil }
+    viewState.scrubbedSeconds = .seconds(150)
+    pending?.resume()
+    await Task.yield()
+    XCTAssertNil(viewState.scrubPreview)
+    XCTAssertEqual(reads, [15, 30, 45])
+    XCTAssertFalse(screen.isSeeking)
+    XCTAssertEqual(screen.session.playback.stream.item.id, "m1")
+    viewState.cancelScrub()
+  }
+
   func testTimelineScrubAcrossPartsLoadsOnlyOnCommitAndReportsLocalTime() async throws {
     configureMultipart(secondSeconds: 81)
     let coordinator = makeCoordinator(makeService())
@@ -21396,7 +21769,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(screen.timelineSeconds, .seconds(77))
     viewState.beginScrub()
     viewState.scrubbedSeconds = .seconds(150)
-    XCTAssertFalse(screen.seekOnTimeline(to: .seconds(150), using: timeline, preview: true))
+    XCTAssertNil(screen.previewPosition(at: .seconds(150), using: timeline))
     viewState.cancelScrub()
     XCTAssertEqual(session.playback.stream.item.id, "m1")
     XCTAssertFalse(screen.isSeeking)
@@ -21469,7 +21842,7 @@ extension PlaybackCoordinatorTests {
     let (screen, engine) = try await readyPartScreen(coordinator)
     defer { screen.stop() }
     let timeline = try XCTUnwrap(screen.timeline)
-    XCTAssertFalse(screen.seekOnTimeline(to: .seconds(120), using: timeline, preview: true))
+    XCTAssertNil(screen.previewPosition(at: .seconds(120), using: timeline))
     XCTAssertTrue(screen.seekOnTimeline(to: timeline.duration, using: timeline))
     engine.publishTransport(.ended)
     try await waitUntil { screen.session.playback.stream.item.id == "cd2" }
