@@ -129,6 +129,34 @@ final class LiveTVRecordingsTests: XCTestCase {
     try await wait { recorder.calls.last == "cancelSeries rule" }
   }
 
+  func testStopCoalescesAndCannotCreateNewTimerAfterExternalStop() async throws {
+    recorder.items = [Self.recording("a", .recording)]
+    await recordings.load()
+    let active = try XCTUnwrap(recordings.library.first)
+    recorder.holdsChanges = true
+    recordings.cancel(active)
+    recordings.cancel(active)
+    try await wait { recorder.calls.count == 1 }
+    recorder.release()
+    try await wait { recordings.library.isEmpty }
+    recordings.cancel(active)
+    await Task.yield()
+    XCTAssertEqual(recorder.calls, ["cancel a"])
+  }
+
+  func testOldSourceDoesNotStartQueuedWrites() async throws {
+    recordings.toggle(program, on: channel)
+    recordings.invalidate()
+    for _ in 0..<6 { await Task.yield() }
+    XCTAssertTrue(recorder.calls.isEmpty)
+  }
+
+  func testRuleWithoutChannelIsNotASingleChannelRule() async {
+    recorder.rules = [LiveTVSeriesRule(id: "all", title: "狂飙", channelID: nil)]
+    await recordings.load()
+    XCTAssertFalse(recordings.isRecordingSeries(program, on: channel))
+  }
+
   func testListsAreGroupedAndSorted() async throws {
     func at(_ hours: Double) -> Date { Self.start.addingTimeInterval(hours * 3600) }
     recorder.items = [

@@ -26,6 +26,7 @@ final class LiveTVRecordings {
 
   /// 按下之后、服务器答复之前，先按想要的结果显示。
   private var pending: [Target: Bool] = [:]
+  private var stoppingIDs: Set<String> = []
   private var removedIDs: Set<String> = []
   private var removedRuleIDs: Set<String> = []
 
@@ -36,29 +37,35 @@ final class LiveTVRecordings {
 
   @ObservationIgnored private let recorder: any LiveTVRecorder
   @ObservationIgnored private var latestLoad = 0
+  @ObservationIgnored private var changes: [UUID: Task<Void, Never>] = [:]
+  @ObservationIgnored private var isActive = true
+
+  func invalidate() {
+    isActive = false
+    changes.values.forEach { $0.cancel() }
+    changes.removeAll()
+  }
 
   init(recorder: any LiveTVRecorder) { self.recorder = recorder }
 
   // MARK: 读取
 
-  /// 离开页面不取消，否则改动之后的那次读取可能被一起取消。
   func load() async {
-    await Task { await performLoad() }.value
-  }
-
-  private func performLoad() async {
+    guard isActive else { return }
     latestLoad += 1
     let id = latestLoad
     do {
       async let recordings = recorder.recordings()
       async let rules = recorder.seriesRules()
-      let result = try await (recordings, rules)
-      // 后开始的读取才包含最新的改动。
-      guard id == latestLoad else { return }
-      (loaded, loadedRules) = result
+      let items = try await recordings
+      guard id == latestLoad, !Task.isCancelled else { return }
+      loaded = items
+      let currentRules = try await rules
+      guard id == latestLoad, !Task.isCancelled else { return }
+      loadedRules = currentRules
       loadError = nil
     } catch {
-      guard id == latestLoad else { return }
+      guard id == latestLoad, !Task.isCancelled else { return }
       loadError = LiveTVSourceError.message(for: error)
     }
   }
@@ -85,18 +92,23 @@ final class LiveTVRecordings {
 
   /// 取消预约，或停止正在录的。
   func cancel(_ recording: LiveTVRecording) {
-    // 停止后已经录下的部分还在，不从列表里拿掉。
-    if recording.status != .recording { removedIDs.insert(recording.id) }
-    change { try await $0.cancel(recording) } completion: { self.removedIDs.remove(recording.id) }
+    guard loaded?.contains(where: { $0.id == recording.id && $0.status == recording.status }) == true else { return }
+    if recording.status == .recording {
+      guard stoppingIDs.insert(recording.id).inserted else { return }
+      change { try await $0.cancel(recording) } completion: { self.stoppingIDs.remove(recording.id) }
+    } else {
+      guard removedIDs.insert(recording.id).inserted else { return }
+      change { try await $0.cancel(recording) } completion: { self.removedIDs.remove(recording.id) }
+    }
   }
 
   func delete(_ recording: LiveTVRecording) {
-    removedIDs.insert(recording.id)
+    guard recording.canDelete, removedIDs.insert(recording.id).inserted else { return }
     change { try await $0.delete(recording) } completion: { self.removedIDs.remove(recording.id) }
   }
 
   func cancel(_ rule: LiveTVSeriesRule) {
-    removedRuleIDs.insert(rule.id)
+    guard removedRuleIDs.insert(rule.id).inserted else { return }
     change { try await $0.cancelSeries(rule) } completion: { self.removedRuleIDs.remove(rule.id) }
   }
 
@@ -106,7 +118,8 @@ final class LiveTVRecordings {
   func trackMarks() { _ = (loaded, pending, removedIDs) }
 
   func recording(of program: LiveTVProgram, on channel: LiveTVChannel) -> LiveTVRecording? {
-    loaded?.first { $0.covers(program, on: channel) && !removedIDs.contains($0.id) }
+    let matches = items.filter { $0.covers(program, on: channel) }
+    return matches.count == 1 ? matches.first : nil
   }
 
   func isRecording(_ program: LiveTVProgram, on channel: LiveTVChannel) -> Bool {
@@ -120,7 +133,8 @@ final class LiveTVRecordings {
 
   private func rule(for program: LiveTVProgram, on channel: LiveTVChannel) -> LiveTVSeriesRule? {
     let title = LiveTVSeriesTitle.name(in: program.title)
-    return rules.first { $0.title == title && ($0.channelID == nil || $0.channelID == channel.id) }
+    let matches = rules.filter { $0.title == title && $0.channelID == channel.id }
+    return matches.count == 1 ? matches.first : nil
   }
 
   func toggle(_ program: LiveTVProgram, on channel: LiveTVChannel) {
@@ -150,15 +164,22 @@ final class LiveTVRecordings {
   private func change(
     _ work: @escaping (any LiveTVRecorder) async throws -> Void, completion: @escaping () -> Void
   ) {
-    Task {
+    guard isActive else { return }
+    let id = UUID()
+    changes[id] = Task {
+      defer {
+        completion()
+        changes[id] = nil
+      }
       do {
+        try Task.checkCancellation()
         try await work(recorder)
       } catch {
+        guard isActive, !Task.isCancelled else { return }
         Logger.warning("[直播] 录制操作失败：\(PlaybackLog.redacted(String(describing: error)))")
         changeError = LiveTVSourceError.message(for: error)
       }
-      await load()
-      completion()
+      if isActive { await load() }
     }
   }
 }

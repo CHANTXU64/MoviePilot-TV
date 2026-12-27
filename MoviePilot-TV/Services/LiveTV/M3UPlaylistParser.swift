@@ -40,6 +40,9 @@ nonisolated enum M3UPlaylistParser {
         entry = nil
         guard let name = current.name, var stream = stream(from: line, headers: current.headers, baseURL: baseURL)
         else { continue }
+        // 有些列表用第一个频道的地址显示更新时间，不把这条提示当成频道。
+        if current.group?.contains("更新时间") == true,
+          name.wholeMatch(of: #/\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(:\d{2})?/#) != nil { continue }
         stream.replay = current.replay
         let id = "\(current.group ?? "")\u{1F}\(LiveTVNameMatching.keys(for: name).exact)"
         if let position = positions[id] {
@@ -101,7 +104,7 @@ nonisolated enum M3UPlaylistParser {
 
   private static func stream(from line: String, headers: [String: String], baseURL: URL) -> LiveTVStream? {
     var headers = headers
-    let parts = line.split(separator: "|", maxSplits: 1)
+    let parts = line.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
     var address = String(parts[0])
     if parts.count == 2 {
       for pair in parts[1].split(separator: "&") {
@@ -113,14 +116,17 @@ nonisolated enum M3UPlaylistParser {
     }
     // 国内列表常见的写法：地址后面用 `$` 带上线路名。
     var label: String?
-    if let dollar = address.lastIndex(of: "$") {
+    if !address.contains("?"), !address.contains("#"), let dollar = address.lastIndex(of: "$") {
       let suffix = address[address.index(after: dollar)...]
       if !suffix.isEmpty, !suffix.contains(where: { "/?&=".contains($0) }) {
         label = String(suffix)
         address = String(address[..<dollar])
       }
     }
-    guard let url = URL(string: address, relativeTo: baseURL)?.absoluteURL, url.scheme != nil else { return nil }
+    guard !address.isEmpty, let url = URL(string: address, relativeTo: baseURL)?.absoluteURL,
+      let scheme = url.scheme?.lowercased(), ["http", "https", "rtsp", "rtmp", "rtmps", "udp", "rtp", "srt"].contains(scheme),
+      url.host?.isEmpty == false
+    else { return nil }
     return LiveTVStream(url: url, label: label, headers: headers)
   }
 

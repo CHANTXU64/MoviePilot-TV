@@ -22,7 +22,7 @@ nonisolated struct EmbyLiveTVPage: Decodable, Sendable {
   init(from decoder: Decoder) throws {
     let fields = try decoder.container(keyedBy: CodingKeys.self)
     let entries = try fields.decode([LossyDecodable<EmbyLiveTVItem>].self, forKey: .items)
-    items = entries.compactMap(\.value)
+    items = try LossyDecodable<EmbyLiveTVItem>.validValues(entries)
     count = entries.count
     total = try? fields.decodeIfPresent(Int.self, forKey: .total)
   }
@@ -42,9 +42,11 @@ nonisolated struct EmbyLiveTVItem: Decodable, Sendable {
 
   let id: String
   let name: String?
+  let type: String?
   let channelID: String?
   /// 「录整部剧」限定的频道。
   let channelIDs: [String]?
+  let programID: String?
   let recordsAnyChannel: Bool?
   let channelName: String?
   let imageTags: [String: String]?
@@ -63,7 +65,8 @@ nonisolated struct EmbyLiveTVItem: Decodable, Sendable {
   let userData: UserData?
 
   private enum CodingKeys: String, CodingKey {
-    case id = "Id", name = "Name", channelID = "ChannelId", channelIDs = "ChannelIds"
+    case id = "Id", name = "Name", type = "Type", channelID = "ChannelId", channelIDs = "ChannelIds"
+    case programID = "ProgramId"
     case recordsAnyChannel = "RecordAnyChannel", channelName = "ChannelName", imageTags = "ImageTags"
     case tags = "TagItems", startDate = "StartDate", endDate = "EndDate", overview = "Overview"
     case episodeTitle = "EpisodeTitle", genres = "Genres", status = "Status", dateCreated = "DateCreated"
@@ -81,6 +84,7 @@ nonisolated struct EmbyLiveTVSource: Decodable, Sendable {
   let container: String?
   let supportsDirectPlay: Bool?
   let supportsDirectStream: Bool?
+  let supportsTranscoding: Bool?
   /// 直播源自己的地址和要带的请求头。
   let transport: String?
   let path: String?
@@ -92,17 +96,22 @@ nonisolated struct EmbyLiveTVSource: Decodable, Sendable {
 
   private enum CodingKeys: String, CodingKey {
     case id = "Id", container = "Container", supportsDirectPlay = "SupportsDirectPlay"
+    case supportsTranscoding = "SupportsTranscoding"
     case supportsDirectStream = "SupportsDirectStream", transport = "Protocol", path = "Path"
     case headers = "RequiredHttpHeaders", requiresOpening = "RequiresOpening", openToken = "OpenToken"
     case liveStreamID = "LiveStreamId", streams = "MediaStreams"
   }
 
-  /// 直播源是 m3u8 时的原地址。服务器只会原样转发 m3u8 的文字，里面的分片用相对路径，经服务器播放会全部找不到，
-  /// 要直接从直播源播放。
-  var playlistURL: URL? {
-    guard transport?.lowercased() == "http", ["hls", "m3u8"].contains(container?.lowercased()) else { return nil }
-    return path.flatMap(MediaServerBaseURL.httpURL)
+  /// Emby 的直放标记针对服务器的播放端点。打开调谐器后有些 HTTP 源只给转码选项，
+  /// 但仍会返回播放器能读取的上游地址。HLS 里的相对分片也要从原地址解析。
+  var upstreamURL: URL? {
+    guard transport?.lowercased() == "http", let url = path.flatMap(MediaServerBaseURL.httpURL) else { return nil }
+    let playlist = ["hls", "m3u8"].contains(container?.lowercased())
+    let opened = liveStreamID?.nilIfBlank != nil && supportsTranscoding == true
+    return (canDirectPlay ? playlist : opened) ? url : nil
   }
+
+  var canDirectPlay: Bool { supportsDirectPlay == true || supportsDirectStream == true }
 
   var isAudioOnly: Bool {
     let types = (streams ?? []).compactMap { $0.type?.lowercased() }
@@ -128,18 +137,22 @@ nonisolated struct EmbyLiveTVPermissions: Decodable, Sendable {
   private enum CodingKeys: String, CodingKey { case policy = "Policy" }
 
   private struct Policy: Decodable {
+    let disabled: Bool?
     let isAdministrator: Bool?
     let access: Bool?
     let management: Bool?
+    let playback: Bool?
     private enum CodingKeys: String, CodingKey {
+      case disabled = "IsDisabled"
+      case playback = "EnableMediaPlayback"
       case isAdministrator = "IsAdministrator", access = "EnableLiveTvAccess", management = "EnableLiveTvManagement"
     }
   }
 
   init(from decoder: Decoder) throws {
     let policy = try decoder.container(keyedBy: CodingKeys.self).decode(Policy.self, forKey: .policy)
-    canWatch = policy.access ?? true
-    canRecord = policy.isAdministrator == true || policy.management == true
+    canWatch = policy.disabled != true && policy.access == true && policy.playback != false
+    canRecord = canWatch && (policy.management ?? policy.isAdministrator) == true
   }
 }
 
@@ -152,13 +165,33 @@ extension EmbyClient {
 
   /// 读完一个直播列表的所有页。
   func liveTVItems(_ path: String, query: [String: String?] = [:]) async throws -> [EmbyLiveTVItem] {
+    try await liveTVPages(["LiveTv", path], query: query)
+  }
+
+  /// 部分 Emby 将录好的节目归入普通媒体库，直播录像接口始终为空。
+  /// 仅在用户自己的视图中找唯一的录像库。这里的条目没有直播删除凭据。
+  func libraryRecordings(userID: String) async throws -> [EmbyLiveTVItem] {
+    let data = try await send(url(["Users", userID, "Views"]))
+    let views = try await Self.decode(EmbyLiveTVPage.self, from: data).items.filter {
+      $0.type == "CollectionFolder" && $0.name?.lowercased() == "recordings"
+    }
+    guard views.count == 1, let folder = views.first else { return [] }
+    return try await liveTVPages(
+      ["Users", userID, "Items"],
+      query: [
+        "ParentId": folder.id, "Recursive": "true", "IsFolder": "false", "MediaTypes": "Video",
+        "Fields": "Overview,DateCreated", "EnableUserData": "true", "SortBy": "DateCreated", "SortOrder": "Descending",
+      ])
+  }
+
+  private func liveTVPages(_ path: [String], query: [String: String?]) async throws -> [EmbyLiveTVItem] {
     let limit = 1000
     var offset = 0
     var result: [EmbyLiveTVItem] = []
     while true {
       try Task.checkCancellation()
       let page = query.merging(["StartIndex": String(offset), "Limit": String(limit)]) { current, _ in current }
-      let data = try await send(url(["LiveTv", path], query: page))
+      let data = try await send(url(path, query: page))
       let list = try await Self.decode(EmbyLiveTVPage.self, from: data)
       result += list.items
       offset += list.count
@@ -232,16 +265,30 @@ extension EmbyClient {
   }
 
   func createTimer(_ fields: [String: JSONValue], series: Bool) async throws {
-    _ = try await send(
-      url(["LiveTv", series ? "SeriesTimers" : "Timers"]), semantics: .mutation(method: "POST"), body: .object(fields))
+    if series {
+      let response = try await send(
+        url(["LiveTv", "SeriesTimers"]), semantics: .mutation(method: "POST"), body: .object(fields))
+      // 4.10 返回新建的规则，部分版本只返回 204。
+      if response.isEmpty { return }
+      guard let rule = try? JSONDecoder().decode(EmbyLiveTVItem.self, from: response),
+        rule.id.nilIfBlank != nil, let name = rule.name, fields["Name"] == .string(name), rule.type == "SeriesTimer"
+      else { throw LiveTVSourceError.unconfirmed }
+    } else {
+      try await changeDVR(["LiveTv", "Timers"], body: .object(fields))
+    }
   }
 
   func deleteTimer(id: String, series: Bool) async throws {
-    _ = try await send(
-      url(["LiveTv", series ? "SeriesTimers" : "Timers", id]), semantics: .mutation(method: "DELETE"))
+    try await changeDVR(["LiveTv", series ? "SeriesTimers" : "Timers", id])
   }
 
   func deleteLiveRecording(id: String) async throws {
-    _ = try await send(url(["LiveTv", "Recordings", id]), semantics: .mutation(method: "DELETE"))
+    try await changeDVR(["LiveTv", "Recordings", id])
+  }
+
+  private func changeDVR(_ path: [String], body: JSONValue? = nil) async throws {
+    let response = try await send(
+      url(path), semantics: .mutation(method: body == nil ? "DELETE" : "POST"), body: body)
+    guard response.isEmpty else { throw LiveTVSourceError.unconfirmed }
   }
 }

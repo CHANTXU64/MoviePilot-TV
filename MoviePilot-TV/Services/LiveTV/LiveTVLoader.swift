@@ -11,9 +11,9 @@ nonisolated struct LiveTVLoader: Sendable {
 
   @concurrent
   private static func loadPlaylist(from url: URL) async throws -> LiveTVPlaylist {
-    let file = try await LiveTVDownload.file(from: url, limit: LiveTVDownload.playlistLimit)
+    let (file, base) = try await LiveTVDownload.download(from: url, limit: LiveTVDownload.playlistLimit)
     defer { try? FileManager.default.removeItem(at: file) }
-    return try M3UPlaylistParser.parse(Data(contentsOf: file), baseURL: url)
+    return try M3UPlaylistParser.parse(Data(contentsOf: file), baseURL: base)
   }
 
   @concurrent

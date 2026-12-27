@@ -111,7 +111,6 @@ final class LiveTVPlayerModel: Identifiable {
     self.timing = timing
     self.onExit = onExit
     category = guide.category
-    playback.onEvent = { [weak self] in self?.receive($0) }
   }
 
   /// 信息条上显示的频道。
@@ -171,13 +170,14 @@ final class LiveTVPlayerModel: Identifiable {
     release()
     let previous = streamQueue
     let channel = channel
-    let opening = Task {
+    let opening = Task { [self] in
       await previous?.value
       guard !Task.isCancelled else { return }
       do {
         let next = try await guide.store.open(channel, streamAt: index)
         guard !Task.isCancelled else { return await next.close() }
         lease = next
+        playback.onEvent = { [weak self] in self?.receive($0) }
         playback.load(next, audioTrackID: audioTrackID)
         watchStartup()
       } catch {
@@ -191,6 +191,7 @@ final class LiveTVPlayerModel: Identifiable {
   }
 
   private func release() {
+    playback.onEvent = nil
     opening?.cancel()
     opening = nil
     let previous = streamQueue, closing = lease
@@ -269,6 +270,9 @@ final class LiveTVPlayerModel: Identifiable {
   }
 
   private func reopen(_ index: Int, after delay: Duration) {
+    release()
+    cancelSeek()
+    playback.clear()
     phase = .loading
     startupTask = Task {
       if delay > .zero { try? await Task.sleep(for: delay) }
@@ -440,6 +444,15 @@ final class LiveTVPlayerModel: Identifiable {
   func handle(_ key: Key, now: Date = Date()) -> Bool {
     let wasAsleep = now.timeIntervalSince(lastPress) >= timing.remoteSleep
     lastPress = now
+    if let pendingChannel, key == .select || key == .left || key == .playPause {
+      settleTask?.cancel()
+      self.pendingChannel = nil
+      if key == .select {
+        if pendingChannel.id != channel.id { tune(to: pendingChannel) } else { show(.banner) }
+        return true
+      }
+      show(.none)
+    }
     switch key {
     case .menu:
       if pendingChannel != nil {

@@ -27,7 +27,7 @@ struct LiveTVSourceSheet: View {
     switch store.source {
     case .playlist(let address): _playlist = State(initialValue: address)
     case .emby(let server): _embyServer = State(initialValue: server)
-    case .dispatcharr(let server): _dispatcharr = State(initialValue: server)
+    case .dispatcharr(let server): _dispatcharr = State(initialValue: DispatcharrServer(address: server.address))
     case nil: break
     }
   }
@@ -36,7 +36,7 @@ struct LiveTVSourceSheet: View {
     switch kind {
     case .playlist: .playlist(playlist)
     case .emby: .emby(server: embyServer)
-    case .dispatcharr: .dispatcharr(dispatcharr)
+    case .dispatcharr: .dispatcharr(dispatcharr.resolved(using: store.source))
     }
   }
 
@@ -44,7 +44,7 @@ struct LiveTVSourceSheet: View {
     switch kind {
     case .playlist: playlist.playlist.nilIfBlank != nil
     case .emby: !embyServer.isEmpty
-    case .dispatcharr: dispatcharr.address.nilIfBlank != nil && dispatcharr.apiKey.nilIfBlank != nil
+    case .dispatcharr: dispatcharr.baseURL != nil && !dispatcharr.resolved(using: store.source).apiKey.isEmpty
     }
   }
 
@@ -57,6 +57,7 @@ struct LiveTVSourceSheet: View {
   }
 
   private var isChanged: Bool { draft != store.source }
+  private var shouldConnect: Bool { isChanged || kind == .emby }
   private var isBusy: Bool { saving != nil || (!isChanged && store.isRefreshing) }
 
   var body: some View {
@@ -85,9 +86,15 @@ struct LiveTVSourceSheet: View {
             unavailableMessage: embyServersMessage)
         case .dispatcharr:
           SheetInlineTextField(title: "地址", text: $dispatcharr.address, keyboardType: .URL)
-          SheetInlineTextField(title: "API Key", text: $dispatcharr.apiKey)
+          SecureField(
+            dispatcharr.resolved(using: store.source).apiKey.isEmpty ? "API Key" : "API Key（已保存，留空保留）",
+            text: $dispatcharr.apiKey)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .onChange(of: dispatcharr.baseURL) { _, _ in dispatcharr.apiKey = "" }
         }
       }
+      .disabled(saving != nil)
       .padding(.bottom, 32)
 
       if let status {
@@ -106,12 +113,13 @@ struct LiveTVSourceSheet: View {
           isDisabled: !isFilled,
           focus: $isPrimaryFocused
         ) {
-          if isChanged { save() } else { Task { await store.refresh() } }
+          if shouldConnect { save() } else { Task { await store.refresh() } }
         }
         if store.isConfigured {
           SheetActionButton(
             title: "移除直播源", systemImage: AppSymbol.delete, loadingTitle: "", isLoading: false
           ) { confirmsRemoval = true }
+          .disabled(saving != nil)
         }
       }
     }
@@ -161,13 +169,9 @@ struct LiveTVSourceSheet: View {
   }
 
   private func save() {
+    guard saving == nil, isFilled else { return }
     saveError = nil
-    var draft = draft
-    // 从网页复制的密钥常带着空格。
-    if case .dispatcharr(var server) = draft {
-      server.apiKey = server.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-      draft = .dispatcharr(server)
-    }
+    let draft = draft
     saving = Task {
       do {
         let count = try await store.connect(draft)

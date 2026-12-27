@@ -37,6 +37,7 @@ struct DispatcharrClient {
   func send(
     _ path: String, query: [String: String?] = [:], semantics: RequestSemantics, body: JSONValue? = nil
   ) async throws -> Data {
+    try Task.checkCancellation()
     var request = URLRequest(url: try url(path, query: query))
     request.httpMethod = semantics.httpMethod
     request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -111,7 +112,8 @@ nonisolated struct DispatcharrGuideChannel: Decodable, Sendable {
   let id: Int
   let tvgID: String?
 
-  private enum CodingKeys: String, CodingKey { case id, tvgID = "tvg_id" }
+  let sourceID: Int?
+  private enum CodingKeys: String, CodingKey { case id, tvgID = "tvg_id", sourceID = "epg_source" }
 }
 
 nonisolated struct DispatcharrGuide: Decodable, Sendable {
@@ -150,9 +152,10 @@ nonisolated struct DispatcharrRecording: Decodable, Sendable {
     let status: String?
     /// 录下的内容已经整理成能播放的文件。
     let hasFile: Bool?
+    let workingDirectory: String?
     let program: DispatcharrProgram?
 
-    private enum CodingKeys: String, CodingKey { case status, hasFile = "remux_success", program }
+    private enum CodingKeys: String, CodingKey { case status, hasFile = "remux_success", workingDirectory = "_hls_dir", program }
   }
 
   let id: Int
@@ -172,8 +175,10 @@ nonisolated struct DispatcharrSeriesRules: Decodable, Sendable {
     let title: String?
     let titleMode: String?
     let channelID: Int?
+    let guideSourceID: Int?
 
     private enum CodingKeys: String, CodingKey {
+      case guideSourceID = "epg_source_id"
       case tvgID = "tvg_id", title, titleMode = "title_mode", channelID = "channel_id"
     }
   }

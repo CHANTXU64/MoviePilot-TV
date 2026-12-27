@@ -43,7 +43,10 @@ struct LiveTVSearchView: View {
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background(AppBackground())
     .searchable(text: $query, prompt: "频道名称")
-    .task(id: store.channels) { entries = await Self.entries(for: store.channels) }
+    .task(id: store.channels) {
+      let next = await Self.entries(for: store.channels)
+      if !Task.isCancelled { entries = next }
+    }
   }
 
   @concurrent

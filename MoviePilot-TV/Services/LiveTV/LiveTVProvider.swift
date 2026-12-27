@@ -79,7 +79,7 @@ protocol LiveTVRecorder: Sendable {
 
 nonisolated struct LiveTVRecording: Hashable, Identifiable, Sendable {
   enum Status: Hashable, Sendable {
-    case scheduled, recording, completed
+    case scheduled, recording, processing, completed
     /// 没有录成，或只录到一部分。
     case failed
   }
@@ -96,11 +96,16 @@ nonisolated struct LiveTVRecording: Hashable, Identifiable, Sendable {
   let end: Date?
   /// 当前账号看到了哪里（0…1）。没有能接着看的位置时为 nil。
   var watchedFraction: Double? = nil
+  var canDelete = true
+  var programID: String? = nil
 
   /// 正在录或等着录这个节目。
   func covers(_ program: LiveTVProgram, on channel: LiveTVChannel) -> Bool {
     guard status == .scheduled || status == .recording, channelID == channel.id, let start, let end else { return false }
-    // 服务器会按设置提前开始、推迟结束，不能要求时间完全一样。前后两个节目也会因此碰到一点，看节目中间那一刻。
+    if let programID, let id = program.id { return programID == id && start < program.end && end > program.start }
+    // 手工预约可能跨越多个节目。无节目编号时，只允许时间和标题都符合的单节目预约。
+    guard abs(start.timeIntervalSince(program.start)) <= 300, abs(end.timeIntervalSince(program.end)) <= 300,
+      title.nilIfBlank == nil || title == program.title else { return false }
     let middle = program.start.addingTimeInterval(program.end.timeIntervalSince(program.start) / 2)
     return start <= middle && middle < end
   }

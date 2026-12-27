@@ -28,7 +28,7 @@ struct LiveTVView: View {
   init(apiService: APIService, isSelected: Bool, store: LiveTVStore) {
     self.isSelected = isSelected
     self.store = store
-    _guide = State(initialValue: LiveGuideModel(store: store, favorites: LiveTVFavorites(apiService: apiService)))
+    _guide = State(initialValue: LiveGuideModel(store: store, favorites: LiveTVFavorites(apiService: apiService, source: store.source)))
   }
 
   private var isActive: Bool { isSelected && scenePhase == .active && player == nil }
@@ -205,7 +205,7 @@ private struct LiveTVProgramSheet: View {
 
   @FocusState private var isPlayFocused: Bool
   @FocusState private var isRecordFocused: Bool
-  @State private var confirmsStop = false
+  @State private var stopTarget: LiveTVRecording?
 
   var body: some View {
     ReadingSheet(
@@ -243,10 +243,14 @@ private struct LiveTVProgramSheet: View {
     }
     // 还没开播的节目，打开详情多半是要录。
     .defaultFocus(recordings != nil && recordable.map { $0.start > Date() } == true ? $isRecordFocused : $isPlayFocused, true)
-    .alert("停止录制？", isPresented: $confirmsStop) {
-      Button("停止", role: .destructive) { if let program { recordings?.toggle(program, on: channel) } }
+    .alert(
+      "停止录制？",
+      isPresented: Binding(get: { stopTarget != nil }, set: { if !$0 { stopTarget = nil } }),
+      presenting: stopTarget
+    ) { target in
+      Button("停止", role: .destructive) { recordings?.cancel(target) }
       Button("继续录制", role: .cancel) {}
-    } message: {
+    } message: { _ in
       Text("已经录下的部分会保留在「录像」里。")
     }
     .alert(
@@ -265,13 +269,14 @@ private struct LiveTVProgramSheet: View {
   @ViewBuilder
   private func recordButtons(_ recordings: LiveTVRecordings, _ program: LiveTVProgram) -> some View {
     let isOn = recordings.isRecording(program, on: channel)
-    let isInProgress = isOn && recordings.recording(of: program, on: channel)?.status == .recording
+    let current = recordings.recording(of: program, on: channel)
+    let isInProgress = isOn && current?.status == .recording
     SheetActionButton(
       title: isInProgress ? "停止录制" : isOn ? "取消录制" : "录制",
       systemImage: isOn ? AppSymbol.stopRecording : AppSymbol.record, loadingTitle: "", isLoading: false,
       focus: $isRecordFocused
     ) {
-      if isInProgress { confirmsStop = true } else { recordings.toggle(program, on: channel) }
+      if isInProgress { stopTarget = current } else { recordings.toggle(program, on: channel) }
     }
     if LiveTVSeriesTitle.isEpisode(program) {
       let isOn = recordings.isRecordingSeries(program, on: channel)

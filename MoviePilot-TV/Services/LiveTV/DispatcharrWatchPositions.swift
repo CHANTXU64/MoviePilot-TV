@@ -29,11 +29,11 @@ struct DispatcharrWatchPositions {
     save(positions, policy: .userIntent)
   }
 
-  /// 服务器上已经没有的录像不再留着位置。
-  func removeAll(except ids: Set<String>) {
-    let positions = all
-    let kept = positions.filter { ids.contains($0.key) }
-    if kept.count < positions.count { save(kept, policy: .maintenance) }
+  /// 读取可能只得到一部分录像，只清理已确认删除的那一份。
+  func remove(_ id: String) {
+    var positions = all
+    guard positions.removeValue(forKey: id) != nil else { return }
+    save(positions, policy: .maintenance)
   }
 
   private func save(_ positions: [String: Position], policy: AccountPreferenceWritePolicy) {

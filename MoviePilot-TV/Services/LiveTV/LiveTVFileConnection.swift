@@ -55,13 +55,17 @@ struct LiveTVFileConnection: MediaServerConnection {
 extension LiveTVFile {
   /// 地址里有起止时间，每次播放时现拼：正在播的节目能看到的长度一直在变。
   static func replay(of program: LiveTVProgram, on channel: LiveTVChannel, id: String) throws -> LiveTVFile {
-    guard let replay = channel.replay, let url = replay.rule.url(for: program, liveURL: replay.url) else {
+    guard let replay = channel.replay, let url = replay.rule.url(for: program, liveURL: replay.url),
+      MediaServerBaseURL.httpURL(url.absoluteString) != nil
+    else {
       throw LiveTVSourceError.notFound
     }
+    let sameOrigin = MediaServerBaseURL.Origin(url) == MediaServerBaseURL.Origin(replay.url)
+    let headers = sameOrigin ? replay.headers : replay.headers.filter { $0.key.lowercased() == "user-agent" }
     let item = ServerMediaItem(id: id, kind: .movie, name: program.title, overview: program.overview)
     return LiveTVFile(
       connection: LiveTVFileConnection(
-        serverName: channel.name, server: replay.url, file: item, url: url, headers: replay.headers),
+        serverName: channel.name, server: url, file: item, url: url, headers: headers),
       item: item)
   }
 }

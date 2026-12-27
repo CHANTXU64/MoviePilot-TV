@@ -29,15 +29,17 @@ struct DispatcharrLiveTVProvider: LiveTVProvider {
     let groups = try await client.get(DispatcharrList<DispatcharrGroup>.self, "api/channels/groups/").items
     let groupNames = Dictionary(groups.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
 
-    let list = try channels.sorted { ($0.number ?? .infinity, $0.id) < ($1.number ?? .infinity, $1.id) }.map { channel in
-      LiveTVChannel(
+    let list = try channels.sorted { ($0.number ?? .infinity, $0.id) < ($1.number ?? .infinity, $1.id) }.compactMap { channel -> LiveTVChannel? in
+      guard let streamID = encodeMediaIDPathSegment(channel.uuid), !["", ".", ".."].contains(streamID) else { return nil }
+      return LiveTVChannel(
         id: String(channel.id), name: channel.name,
         groups: channel.groupID.flatMap { groupNames[$0]?.nilIfBlank }.map { [$0] } ?? [],
         logo: try channel.logoID.map { try client.url("api/channels/logos/\($0)/cache/") },
         guideID: channel.guideID.map(String.init), guideName: nil,
         // 播放不用登录。按设置它可能跳转到直播源，带着密钥会一起交给对方。
-        streams: [LiveTVStream(url: try client.url("proxy/ts/stream/\(channel.uuid)"), label: nil, headers: [:])])
+        streams: [LiveTVStream(url: try client.url("proxy/ts/stream/\(streamID)"), label: nil, headers: [:])])
     }
+    guard !list.isEmpty else { throw LiveTVSourceError.emptyPlaylist }
     return LiveTVPlaylist(channels: list, guideURLs: [])
   }
 
@@ -102,25 +104,30 @@ struct DispatcharrLiveTVRecorder: LiveTVRecorder {
   func recordings() async throws -> [LiveTVRecording] {
     let items = try await client.get(DispatcharrList<DispatcharrRecording>.self, "api/channels/recordings/").items
     let now = Date()
-    watchPositions.removeAll(except: Set(items.map { String($0.id) }))
     let watched = watchPositions.all
     return items.map { item in
       let program = item.details?.program
       let end = item.end.flatMap(XMLTVGuideParser.isoDate)
       let status: LiveTVRecording.Status = switch item.details?.status {
       case "recording": .recording
-      case "completed", "stopped": .completed
+      case "completed", "stopped":
+        if item.details?.hasFile == false { .failed }
+        else if item.details?.hasFile == nil && item.details?.workingDirectory != nil { .processing }
+        else { .completed }
       // 中途断了，录下的部分还能看。
       case "interrupted" where item.details?.hasFile == true: .completed
       // 还没开始的没有状态。时间已经过了还没有，就是没录成。
-      case nil: end.map { $0 > now } == true ? .scheduled : .failed
+      case nil:
+        if let end, end > now, let start = item.start.flatMap(XMLTVGuideParser.isoDate) {
+          start <= now ? .recording : .scheduled
+        } else { .failed }
       default: .failed
       }
       return LiveTVRecording(
         id: String(item.id), status: status, title: program?.title ?? "", subtitle: program?.subtitle?.nilIfBlank,
         overview: program?.overview?.nilIfBlank, channelID: item.channel.map(String.init), channelName: nil,
         start: item.start.flatMap(XMLTVGuideParser.isoDate), end: end,
-        watchedFraction: watched[String(item.id)]?.fraction)
+        watchedFraction: watched[String(item.id)]?.fraction, programID: program?.id)
     }
   }
 
@@ -131,13 +138,16 @@ struct DispatcharrLiveTVRecorder: LiveTVRecorder {
   func seriesRules() async throws -> [LiveTVSeriesRule] {
     try await rules().map { rule in
       LiveTVSeriesRule(
-        id: Self.ruleID(tvgID: rule.tvgID, title: rule.title), title: rule.title ?? "",
+        id: Self.ruleID(rule), title: rule.title ?? "",
         channelID: rule.channelID.map(String.init))
     }
   }
 
   /// 服务器不给规则编号，用节目单频道和剧名认。
-  private static func ruleID(tvgID: String, title: String?) -> String { "\(tvgID)\u{1F}\(title ?? "")" }
+  private static func ruleID(_ rule: DispatcharrSeriesRules.Rule) -> String {
+    [rule.tvgID, rule.title ?? "", rule.guideSourceID.map(String.init) ?? "", rule.channelID.map(String.init) ?? ""]
+      .joined(separator: "\u{1F}")
+  }
 
   func record(_ program: LiveTVProgram, on channel: LiveTVChannel) async throws {
     guard let channelID = Int(channel.id) else { throw LiveTVSourceError.notFound }
@@ -148,25 +158,40 @@ struct DispatcharrLiveTVRecorder: LiveTVRecorder {
     if let id = program.id { details["id"] = Int(id).map(JSONValue.int) ?? .string(id) }
     if let subtitle = program.subtitle { details["sub_title"] = .string(subtitle) }
     if let overview = program.overview { details["description"] = .string(overview) }
-    try await client.send(
+    let data = try await client.send(
       "api/channels/recordings/", semantics: .mutation(method: "POST"),
       body: .object([
         "channel": .int(channelID), "start_time": start, "end_time": end,
         "custom_properties": .object(["program": .object(details)]),
       ]))
+    guard let created = try? JSONDecoder().decode(DispatcharrRecording.self, from: data),
+      created.id > 0, created.channel == channelID
+    else { throw LiveTVSourceError.unconfirmed }
   }
 
   func recordSeries(_ program: LiveTVProgram, on channel: LiveTVChannel) async throws {
-    guard let channelID = Int(channel.id), let guideID = channel.guideID.flatMap(Int.init),
-      let tvgID = try await client.get(DispatcharrGuideChannel.self, "api/epg/epgdata/\(guideID)/").tvgID
-    else { throw LiveTVSourceError.server("这个频道没有节目单，不能录制整部剧") }
+    let missingGuide = LiveTVSourceError.server("这个频道没有节目单，不能录制整部剧")
+    guard let channelID = Int(channel.id), let guideID = channel.guideID.flatMap(Int.init) else { throw missingGuide }
+    let guide = try await client.get(DispatcharrGuideChannel.self, "api/epg/epgdata/\(guideID)/")
+    guard guide.id == guideID, let tvgID = guide.tvgID?.nilIfBlank else { throw missingGuide }
     let title = LiveTVSeriesTitle.name(in: program.title)
-    try await client.send(
-      "api/channels/series-rules/", semantics: .mutation(method: "POST"),
-      body: .object([
-        "tvg_id": .string(tvgID), "mode": .string("all"), "title": .string(title), "title_mode": .string("contains"),
-        "channel_id": .int(channelID),
-      ]))
+    // Dispatcharr 用节目单来源、tvg_id 和剧名更新已有规则，频道编号不参与判重。
+    let matches = try await rules().filter {
+      $0.tvgID == tvgID && $0.title == title
+        && (guide.sourceID == nil || $0.guideSourceID == nil || $0.guideSourceID == guide.sourceID)
+    }
+    if !matches.isEmpty {
+      guard matches.count == 1, matches.first?.channelID == channelID else {
+        throw LiveTVSourceError.server("相同节目单已有同名规则，请在 Dispatcharr 中查看录制范围")
+      }
+      return
+    }
+    var fields: [String: JSONValue] = [
+      "tvg_id": .string(tvgID), "mode": .string("all"), "title": .string(title), "title_mode": .string("contains"),
+      "channel_id": .int(channelID),
+    ]
+    if let sourceID = guide.sourceID { fields["epg_source_id"] = .int(sourceID) }
+    try await confirm("api/channels/series-rules/", semantics: .mutation(method: "POST"), body: .object(fields))
     do {
       try await client.send(
         "api/channels/series-rules/evaluate/", semantics: .mutation(method: "POST"),
@@ -191,32 +216,57 @@ struct DispatcharrLiveTVRecorder: LiveTVRecorder {
   }
 
   func cancel(_ recording: LiveTVRecording) async throws {
-    guard recording.status == .recording else { return try await delete(recording) }
-    try await remove("api/channels/recordings/\(recording.id)/stop/", method: "POST")
-  }
-
-  func delete(_ recording: LiveTVRecording) async throws {
-    try await remove("api/channels/recordings/\(recording.id)/")
-  }
-
-  func cancelSeries(_ rule: LiveTVSeriesRule) async throws {
-    guard let saved = try await rules().first(where: { Self.ruleID(tvgID: $0.tvgID, title: $0.title) == rule.id })
-    else { return }
-    try await remove("api/channels/series-rules/", query: ["tvg_id": saved.tvgID, "title": saved.title])
-    // 服务器只撤掉名字和剧名完全一样的预约。国内每一集的名字都带集数，要另外撤。
-    guard saved.titleMode == "contains", let title = saved.title?.nilIfBlank else { return }
-    for recording in try await recordings()
-    where recording.status == .scheduled && recording.title.localizedCaseInsensitiveContains(title)
-      && (rule.channelID == nil || recording.channelID == rule.channelID)
-    {
-      try await delete(recording)
+    switch recording.status {
+    case .recording:
+      try await confirm("api/channels/recordings/\(recording.id)/stop/", semantics: .mutation(method: "POST"))
+    case .scheduled:
+      try await cancelSchedule(recording)
+    default: throw LiveTVSourceError.notFound
     }
   }
 
-  /// 已经不在了也算删掉。
-  private func remove(_ path: String, query: [String: String?] = [:], method: String = "DELETE") async throws {
+  func delete(_ recording: LiveTVRecording) async throws {
+    guard recording.status == .completed || recording.status == .failed else { throw LiveTVSourceError.notFound }
+    try await deleteFileOrSchedule(recording)
+    watchPositions.remove(recording.id)
+  }
+
+  func cancelSeries(_ rule: LiveTVSeriesRule) async throws {
+    let current = try await rules()
+    guard let saved = current.first(where: { Self.ruleID($0) == rule.id }) else { return }
+    // 不传来源编号时 Dispatcharr 会删掉所有来源的同名规则。
+    guard saved.title?.nilIfBlank != nil,
+      saved.guideSourceID != nil || current.filter({ $0.tvgID == saved.tvgID && $0.title == saved.title }).count == 1
+    else { throw LiveTVSourceError.server("这条规则需要在 Dispatcharr 中管理") }
+    try await confirm(
+      "api/channels/series-rules/",
+      query: ["tvg_id": saved.tvgID, "title": saved.title, "epg_source_id": saved.guideSourceID.map(String.init)],
+      semantics: .mutation(method: "DELETE"))
+    // 其余同名预约没有规则归属，保留供用户在「已预约」中单独管理。
+  }
+
+  /// 预约与录像共用 DELETE，只有仍未开录的原预约才可以取消。
+  private func cancelSchedule(_ recording: LiveTVRecording) async throws {
+    guard let current = try await recordings().first(where: { $0.id == recording.id }) else { return }
+    guard current.status == .scheduled, current.channelID == recording.channelID, current.start == recording.start,
+      current.end == recording.end, let start = current.start, start.timeIntervalSinceNow > 5
+    else { throw LiveTVSourceError.server("预约已变化或即将开录，请刷新后查看") }
+    try await deleteFileOrSchedule(current)
+  }
+
+  private func deleteFileOrSchedule(_ recording: LiveTVRecording) async throws {
     do {
-      try await client.send(path, query: query, semantics: .mutation(method: method))
+      let data = try await client.send(
+        "api/channels/recordings/\(recording.id)/", semantics: .mutation(method: "DELETE"))
+      guard data.isEmpty else { throw LiveTVSourceError.unconfirmed }
     } catch LiveTVSourceError.notFound {}
+  }
+
+  private func confirm(
+    _ path: String, query: [String: String?] = [:], semantics: RequestSemantics, body: JSONValue? = nil
+  ) async throws {
+    let data = try await client.send(path, query: query, semantics: semantics, body: body)
+    guard let response = try? JSONDecoder().decode([String: JSONValue].self, from: data), response["success"] == .bool(true)
+    else { throw LiveTVSourceError.unconfirmed }
   }
 }

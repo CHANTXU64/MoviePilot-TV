@@ -55,7 +55,8 @@ struct LiveTVRecordingsView: View {
         // 正在录的会录完，预约的会开始。
         while isActive, !Task.isCancelled {
           await store.recordings?.load()
-          try? await Task.sleep(for: .seconds(30))
+          let processing = store.recordings?.library.contains { $0.status == .processing } == true
+          try? await Task.sleep(for: .seconds(processing ? 3 : 30))
         }
       }
       .onReceive(apiService.sessionScope.playbackCoordinator.watchStateUpdates) { _ in
@@ -156,7 +157,9 @@ struct LiveTVRecordingsView: View {
     }
     return switch recording.status {
     case .completed:
-      [ActionDescriptor(id: "play", title: "播放", icon: AppSymbol.play) { play(recording, from: recordings) }, delete]
+      [ActionDescriptor(id: "play", title: "播放", icon: AppSymbol.play) { play(recording, from: recordings) }]
+        + (recording.canDelete ? [delete] : [])
+    case .processing: []
     case .failed: [delete]
     case .recording:
       [ActionDescriptor(id: "stop", title: "停止", icon: AppSymbol.stopRecording, role: .destructive) {
@@ -242,6 +245,8 @@ private struct LiveTVRecordingRow: View {
       switch status {
       case .recording:
         Label("正在录制", systemImage: AppSymbol.record).foregroundStyle(.red)
+      case .processing:
+        Label("正在整理", systemImage: AppSymbol.time).foregroundStyle(.secondary)
       case .failed:
         Label("没有录成", systemImage: AppSymbol.warning).foregroundStyle(.orange)
       case .scheduled, .completed, nil:

@@ -25,6 +25,10 @@ nonisolated enum LiveTVNameMatching {
       let plain = compact(folded.replacing(#/[(\[【{].*?[)\]】}]/#, with: ""))
       add(plain)
       add(trimmingQuality(plain))
+      if let number = plain.wholeMatch(of: #/cetv([1-4])/#)?.1 {
+        add("中国教育\(number)台")
+      }
+      if plain == "海南卫视" { add("旅游卫视") }
     }
     return Keys(exact: exact, loose: loose)
   }

@@ -72,6 +72,16 @@ nonisolated struct DispatcharrServer: Codable, Equatable, Sendable {
     address = try decoder.container(keyedBy: CodingKeys.self).decode(String.self, forKey: .address)
   }
 
+  /// 已存的密钥只对原地址有效，改端口或反代前缀也要重新输入。
+  func resolved(using saved: LiveTVSource?) -> Self {
+    var result = self
+    result.apiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    if result.apiKey.isEmpty, case .dispatcharr(let server) = saved, let baseURL, baseURL == server.baseURL {
+      result.apiKey = server.apiKey
+    }
+    return result
+  }
+
   var baseURL: URL? { MediaServerBaseURL.normalized(address).flatMap { MediaServerBaseURL.httpURL($0.absoluteString) } }
 }
 

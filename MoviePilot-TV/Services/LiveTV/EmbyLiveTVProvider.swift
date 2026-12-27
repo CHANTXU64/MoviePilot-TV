@@ -34,14 +34,42 @@ extension EmbyLiveTVAccess {
   }
 }
 
-/// 应用里实际使用的连接，每次都取当前登录账号的。
+/// 配置名可以复用，已经展示的频道和录像编号只属于原服务器和用户。
 @MainActor
-struct AccountEmbyLiveTVAccess: EmbyLiveTVAccess {
-  let manager: SessionManager
-  let serverName: String
+final class AccountEmbyLiveTVAccess: EmbyLiveTVAccess {
+  nonisolated deinit {}
+  private let service: APIService
+  private let serverName: String
+  private var identity: PlaybackReportingIdentity?
+  private var serverID: String?
+
+  init(service: APIService, serverName: String) {
+    self.service = service
+    self.serverName = serverName
+  }
 
   func withConnection<T>(_ body: (EmbyServerConnection) async throws -> T) async throws -> T {
-    try await manager.current.sessionScope.playbackCoordinator.withLiveTVConnection(named: serverName, body)
+    guard service.isValid else { throw CancellationError() }
+    return try await service.sessionScope.playbackCoordinator.withLiveTVConnection(named: serverName) { connection in
+      guard self.service.isValid else { throw CancellationError() }
+      guard connection.usesUserData else { throw LiveTVSourceError.server("无法确认当前 Emby 用户，请检查账号绑定") }
+      if let identity = self.identity {
+        let sameServer: Bool
+        if let original = self.serverID, let current = connection.serverID?.nilIfBlank {
+          sameServer = original == current
+        } else {
+          sameServer = identity.server == connection.client.baseURL
+        }
+        guard sameServer, identity.userID == connection.userID else {
+          throw LiveTVSourceError.server("Emby 服务器或用户已变化，请在直播源设置中重新连接")
+        }
+      }
+      self.identity = connection.reportingIdentity
+      self.serverID = self.serverID ?? connection.serverID?.nilIfBlank
+      let result = try await body(connection)
+      guard self.service.isValid else { throw CancellationError() }
+      return result
+    }
   }
 }
 
@@ -115,7 +143,10 @@ struct EmbyLiveTVProvider: LiveTVProvider {
 
   func open(_ channel: LiveTVChannel, streamAt index: Int) async throws -> LiveTVLease {
     let (connection, info) = try await access.read(.openLiveTV) { connection in
-      (connection, try await connection.client.liveTVPlaybackInfo(channelID: channel.id, userID: connection.userID))
+      guard try await connection.client.liveTVPermissions(userID: connection.userID).canWatch else {
+        throw LiveTVSourceError.server("当前 Emby 用户没有观看直播的权限")
+      }
+      return (connection, try await connection.client.liveTVPlaybackInfo(channelID: channel.id, userID: connection.userID))
     }
     let client = connection.client
     if info.errorCode == "NotAllowed" { throw LiveTVSourceError.server("当前 Emby 用户没有观看直播的权限") }
@@ -134,21 +165,26 @@ struct EmbyLiveTVProvider: LiveTVProvider {
       source = try await opening.value
     }
 
-    // m3u8 直接从直播源播放，Emby 的密钥不能交给对方。
-    var lease = LiveTVLease(
-      url: try source.playlistURL ?? client.liveStreamURL(channelID: channel.id, source: source),
-      headers: source.playlistURL == nil ? client.streamHeaders : source.headers ?? [:])
-    if let id = source.liveStreamID {
-      lease.onClose = {
+    let close: (@Sendable () async -> Void)? = source.liveStreamID?.nilIfBlank.map { id in
+      { @Sendable in
         do { try await client.closeLiveStream(id: id) } catch { Logger.warning("[直播] Emby 频道没有归还：\(error)") }
       }
     }
     do {
       try Task.checkCancellation()
-      guard source.supportsDirectPlay == true || source.supportsDirectStream == true else { throw Self.unplayable }
-      return lease
+      try connection.validateForReading()
+      if let url = source.upstreamURL {
+        // 第三方只接收直播源指定的请求头，不带媒体服务器的认证信息。
+        let headers = (source.headers ?? [:]).filter { name, _ in
+          !name.lowercased().hasPrefix("x-emby-") && !["x-mediabrowser-token", "x-api-key"].contains(name.lowercased())
+        }
+        return LiveTVLease(url: url, headers: headers, onClose: close)
+      }
+      guard source.canDirectPlay else { throw Self.unplayable }
+      return LiveTVLease(
+        url: try client.liveStreamURL(channelID: channel.id, source: source), headers: client.streamHeaders, onClose: close)
     } catch {
-      await lease.close()
+      if let close { await Task { await close() }.value }
       throw error
     }
   }
@@ -164,16 +200,36 @@ struct EmbyLiveTVRecorder: LiveTVRecorder {
 
   func recordings() async throws -> [LiveTVRecording] {
     try await access.read(.readLiveTV) { connection in
-      let timers = try await connection.client.liveTVItems("Timers")
+      let permissions = try await connection.client.liveTVPermissions(userID: connection.userID)
+      guard permissions.canWatch else { throw LiveTVSourceError.server("当前 Emby 用户没有观看直播的权限") }
+      let timers = permissions.canRecord ? try await connection.client.liveTVItems("Timers") : []
       let files = try await connection.client.liveTVItems(
         "Recordings",
         query: [
           "UserId": connection.userID, "Fields": "Overview,DateCreated",
           "EnableUserData": connection.usesUserData ? "true" : "false",
         ])
-      return timers.compactMap { item in
+      var result = timers.compactMap { item in
         Self.status(ofTimer: item.status).map { Self.recording(item, status: $0) }
-      } + files.filter { $0.status != "InProgress" }.map { Self.recording($0, status: .completed) }
+      }
+      let finished = files.filter { $0.status != "InProgress" }
+      if finished.isEmpty {
+        do {
+          let library = try await connection.client.libraryRecordings(userID: connection.userID)
+          result += library.filter { $0.status != "InProgress" }.map {
+            Self.recording($0, status: .completed, canDelete: false)
+          }
+        } catch EmbyClientError.http(404) {
+          // 不支持用户视图的服务器只使用直播接口。
+        } catch {
+          try Task.checkCancellation()
+          guard !result.isEmpty else { throw error }
+          Logger.warning("[直播] Emby 暂时无法读取录像媒体库")
+        }
+      } else {
+        result += finished.map { Self.recording($0, status: .completed, canDelete: permissions.canRecord) }
+      }
+      return result
     }
   }
 
@@ -187,7 +243,7 @@ struct EmbyLiveTVRecorder: LiveTVRecorder {
     }
   }
 
-  private static func recording(_ item: EmbyLiveTVItem, status: LiveTVRecording.Status) -> LiveTVRecording {
+  private static func recording(_ item: EmbyLiveTVItem, status: LiveTVRecording.Status, canDelete: Bool = true) -> LiveTVRecording {
     LiveTVRecording(
       id: item.id, status: status, title: item.name ?? "", subtitle: item.episodeTitle?.nilIfBlank,
       overview: item.overview?.nilIfBlank, channelID: item.channelID, channelName: item.channelName,
@@ -195,42 +251,59 @@ struct EmbyLiveTVRecorder: LiveTVRecorder {
       end: item.endDate.flatMap(XMLTVGuideParser.isoDate),
       watchedFraction: PlaybackResumePolicy.progressFraction(
         positionSeconds: EmbyTicks.seconds(item.userData?.positionTicks ?? 0),
-        durationSeconds: item.runTimeTicks.map(EmbyTicks.seconds)))
+        durationSeconds: item.runTimeTicks.map(EmbyTicks.seconds)), canDelete: canDelete, programID: item.programID)
   }
 
   func seriesRules() async throws -> [LiveTVSeriesRule] {
-    try await access.read(.readLiveTV) { try await $0.client.liveTVItems("SeriesTimers") }.map { item in
+    let rules: [EmbyLiveTVItem] = try await access.read(.readLiveTV) { connection in
+      guard try await connection.client.liveTVPermissions(userID: connection.userID).canRecord else { return [] }
+      return try await connection.client.liveTVItems("SeriesTimers")
+    }
+    return rules.map { item in
       LiveTVSeriesRule(
         id: item.id, title: item.name ?? "",
-        channelID: item.recordsAnyChannel == true ? nil : item.channelIDs?.first ?? item.channelID)
+        channelID: item.recordsAnyChannel == true || (item.channelIDs?.count ?? 0) > 1
+          ? nil : item.channelIDs?.first ?? item.channelID)
     }
   }
 
   func record(_ program: LiveTVProgram, on channel: LiveTVChannel) async throws {
-    if try await recordings().contains(where: { $0.covers(program, on: channel) }) { return }
-    try await change(preparing: { try await Self.defaults(for: program, $0) }) { connection, defaults in
-      try await connection.client.createTimer(defaults, series: false)
+    try await change(preparing: { connection -> [String: JSONValue]? in
+      let timers = try await connection.client.liveTVItems("Timers")
+      if timers.contains(where: { item in
+        guard let status = Self.status(ofTimer: item.status) else { return false }
+        return Self.recording(item, status: status).covers(program, on: channel)
+      }) { return nil }
+      return try await Self.defaults(for: program, on: channel, connection)
+    }) { connection, defaults in
+      if let defaults { try await connection.client.createTimer(defaults, series: false) }
     }
   }
 
   func recordSeries(_ program: LiveTVProgram, on channel: LiveTVChannel) async throws {
     let title = LiveTVSeriesTitle.name(in: program.title)
     if try await seriesRules().contains(where: { $0.title == title && $0.channelID == channel.id }) { return }
-    try await change(preparing: { try await Self.defaults(for: program, $0) }) { connection, defaults in
+    try await change(preparing: { try await Self.defaults(for: program, on: channel, $0) }) { connection, defaults in
       let rule: [String: JSONValue] = [
         "Name": .string(title), "TimerType": .string("Keyword"),
         "Keywords": .array([.object(["KeywordType": .string("Name"), "Keyword": .string(title)])]),
-        "ChannelId": .null, "ChannelIds": .array([.string(channel.id)]), "RecordAnyChannel": .bool(false),
+        "ChannelIds": .array([.string(channel.id)]), "RecordAnyChannel": .bool(false),
         "RecordAnyTime": .bool(true),
         // 节目单不写是不是首播、第几集，开着这两项会一集都不录。
         "RecordNewOnly": .bool(false), "SkipEpisodesInLibrary": .bool(false),
       ]
-      try await connection.client.createTimer(defaults.merging(rule) { _, new in new }, series: true)
+      // 默认值中的单集标识会让 Emby 将关键词规则改成只匹配原节目。
+      var fields = defaults.merging(rule) { _, new in new }
+      for key in ["ProgramId", "SeriesId", "SeriesTimerId", "Id", "ChannelId", "ChannelName"] { fields[key] = nil }
+      try await connection.client.createTimer(fields, series: true)
     }
   }
 
   func open(_ recording: LiveTVRecording) async throws -> LiveTVFile {
     try await access.read(.readItem) { connection in
+      guard try await connection.client.liveTVPermissions(userID: connection.userID).canWatch else {
+        throw LiveTVSourceError.server("当前 Emby 用户没有观看直播的权限")
+      }
       guard let item = try await connection.item(id: recording.id, timeout: nil) else { throw LiveTVSourceError.notFound }
       return LiveTVFile(connection: connection, item: item.kind == .other ? Self.video(item) : item)
     }
@@ -249,6 +322,7 @@ struct EmbyLiveTVRecorder: LiveTVRecorder {
   }
 
   func delete(_ recording: LiveTVRecording) async throws {
+    guard recording.canDelete else { throw LiveTVSourceError.server("请到 Emby 媒体库管理这份录像") }
     // 没录成的只有预约，没有文件。
     guard recording.status == .completed else { return try await cancel(recording) }
     try await remove { try await $0.deleteLiveRecording(id: recording.id) }
@@ -259,10 +333,14 @@ struct EmbyLiveTVRecorder: LiveTVRecorder {
   }
 
   private static func defaults(
-    for program: LiveTVProgram, _ connection: EmbyServerConnection
+    for program: LiveTVProgram, on channel: LiveTVChannel, _ connection: EmbyServerConnection
   ) async throws -> [String: JSONValue] {
     guard let id = program.id else { throw LiveTVSourceError.server("Emby 里没有这个节目，请更新节目单后重试") }
-    return try await connection.client.timerDefaults(programID: id)
+    let fields = try await connection.client.timerDefaults(programID: id)
+    guard fields["ProgramId"] == .string(id), fields["ChannelId"] == .string(channel.id) else {
+      throw LiveTVSourceError.server("Emby 的节目或频道已变化，请更新节目单")
+    }
+    return fields
   }
 
   /// 已经不在了也算删掉。
@@ -283,6 +361,8 @@ struct EmbyLiveTVRecorder: LiveTVRecorder {
       }
       return (connection, try await prepare(connection))
     }
+    try Task.checkCancellation()
+    try connection.validateForReading()
     do {
       try await EmbyServerConnection.perform(.changeRecording, on: connection.serverName) {
         try await body(connection, prepared)

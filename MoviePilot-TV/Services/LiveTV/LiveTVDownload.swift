@@ -1,5 +1,5 @@
-import Compression
 import Foundation
+import zlib
 
 /// 下载播放列表和节目单。地址是用户自己填的第三方服务，不带 MoviePilot 的登录信息。
 /// 地址里常有账号或令牌，日志只写主机名。
@@ -11,6 +11,24 @@ nonisolated enum LiveTVDownload {
 
   /// 下载到临时文件，用完由调用方删除。
   static func file(from url: URL, limit: Int) async throws -> URL {
+    try await download(from: url, limit: limit).file
+  }
+
+  static func download(from url: URL, limit: Int) async throws -> (file: URL, baseURL: URL) {
+    // 节目单常经重定向分发，临时超时或中途断开只重取一次。
+    do {
+      return try await transfer(from: url, limit: limit)
+    } catch let error as URLError where [.timedOut, .networkConnectionLost].contains(error.code) {
+      try await Task.sleep(for: .milliseconds(500))
+      do { return try await transfer(from: url, limit: limit) }
+      catch is URLError { throw LiveTVSourceError.unreachable }
+    } catch is URLError {
+      throw LiveTVSourceError.unreachable
+    }
+  }
+
+  private static func transfer(from url: URL, limit: Int) async throws -> (file: URL, baseURL: URL) {
+    try Task.checkCancellation()
     let destination = FileManager.default.temporaryDirectory.appending(path: "livetv-\(UUID().uuidString)")
     guard FileManager.default.createFile(atPath: destination.path(percentEncoded: false), contents: nil),
       let handle = try? FileHandle(forWritingTo: destination)
@@ -28,10 +46,10 @@ nonisolated enum LiveTVDownload {
           receiver.start(task, continuation)
         }
       } onCancel: {
-        task.cancel()
+        receiver.cancel()
       }
       try Task.checkCancellation()
-      return destination
+      return (destination, task.response?.url ?? url)
     } catch {
       try? FileManager.default.removeItem(at: destination)
       throw error
@@ -41,19 +59,41 @@ nonisolated enum LiveTVDownload {
   /// 节目单常压缩成 `.gz`；是压缩文件就解开，不是就原样返回。
   static func unpackingIfNeeded(_ file: URL) throws -> URL {
     let input = try FileHandle(forReadingFrom: file)
-    defer { try? input.close() }
-    guard let head = try input.read(upToCount: 64 << 10), let bodyStart = Gzip.bodyStart(in: head) else { return file }
+    let compressed = try input.read(upToCount: 2) == Data([0x1F, 0x8B])
+    try input.close()
+    guard compressed else { return file }
     let destination = file.appendingPathExtension("xml")
     FileManager.default.createFile(atPath: destination.path(percentEncoded: false), contents: nil)
     do {
       let output = try FileHandle(forWritingTo: destination)
       defer { try? output.close() }
-      try input.seek(toOffset: UInt64(bodyStart))
-      try Gzip.inflate(from: input, to: output, limit: unpackedGuideLimit)
+      try inflate(file, to: output, limit: unpackedGuideLimit)
       return destination
     } catch {
       try? FileManager.default.removeItem(at: destination)
-      throw error is LiveTVSourceError ? error : LiveTVSourceError.unreadableGuide
+      try Task.checkCancellation()
+      throw error as? LiveTVSourceError ?? LiveTVSourceError.unreadableGuide
+    }
+  }
+
+  /// 直接流式读取 gzip，让 zlib 处理可选文件头、连续压缩块和结尾校验。
+  private static func inflate(_ file: URL, to output: FileHandle, limit: Int) throws {
+    guard let input = gzopen(file.path(percentEncoded: false), "rb") else { throw LiveTVSourceError.unreadableGuide }
+    defer { gzclose(input) }
+    var buffer = [UInt8](repeating: 0, count: 256 << 10)
+    var written = 0
+    while true {
+      try Task.checkCancellation()
+      let count = buffer.withUnsafeMutableBytes { gzread(input, $0.baseAddress, UInt32($0.count)) }
+      guard count > 0 else {
+        var code: Int32 = Z_OK
+        gzerror(input, &code)
+        guard count == 0, code == Z_OK, gzeof(input) != 0 else { throw LiveTVSourceError.unreadableGuide }
+        return
+      }
+      written += Int(count)
+      guard written <= limit else { throw LiveTVSourceError.tooLarge }
+      try output.write(contentsOf: Data(buffer.prefix(Int(count))))
     }
   }
 
@@ -62,6 +102,8 @@ nonisolated enum LiveTVDownload {
     private let handle: FileHandle
     private let limit: Int
     private var continuation: CheckedContinuation<Void, Error>?
+    private let lock = NSLock()
+    private var pending: URLSessionDataTask?
     private var received = 0
     private var failure: LiveTVSourceError?
 
@@ -73,7 +115,19 @@ nonisolated enum LiveTVDownload {
     /// 在任务启动之前交出续体，之后只有回调队列碰它。
     func start(_ task: URLSessionDataTask, _ continuation: CheckedContinuation<Void, Error>) {
       self.continuation = continuation
-      task.resume()
+      lock.withLock { pending = task }
+      if Task.isCancelled { task.cancel() } else { task.resume() }
+    }
+
+    func cancel() { lock.withLock { pending }?.cancel() }
+
+    func urlSession(
+      _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+      newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+      guard let url = request.url, MediaServerBaseURL.httpURL(url.absoluteString) != nil,
+        url.user == nil, url.password == nil else { return completionHandler(nil) }
+      completionHandler(request)
     }
 
     func urlSession(
@@ -103,74 +157,17 @@ nonisolated enum LiveTVDownload {
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+      lock.withLock { pending = nil }
       try? handle.close()
       if let failure {
         continuation?.resume(throwing: failure)
       } else if let error {
         let isCancelled = (error as? URLError)?.code == .cancelled
-        continuation?.resume(throwing: isCancelled ? CancellationError() : LiveTVSourceError.unreachable)
+        continuation?.resume(throwing: isCancelled ? CancellationError() : error)
       } else {
         continuation?.resume()
       }
       continuation = nil
-    }
-  }
-}
-
-/// 系统的 Compression 只认裸的 deflate 数据，gzip 的文件头要自己跳过。
-nonisolated enum Gzip {
-  /// 压缩数据的起始位置；不是 gzip 时为 nil。
-  static func bodyStart(in data: Data) -> Int? {
-    let bytes = [UInt8](data)
-    guard bytes.count > 10, bytes[0] == 0x1F, bytes[1] == 0x8B, bytes[2] == 8 else { return nil }
-    let flags = bytes[3]
-    var index = 10
-    if flags & 4 != 0 {
-      guard index + 2 <= bytes.count else { return nil }
-      index += 2 + Int(bytes[index]) + Int(bytes[index + 1]) << 8
-    }
-    // 原文件名和注释，各以 0 结尾。
-    for flag in [UInt8(8), 16] where flags & flag != 0 {
-      guard index < bytes.count, let end = bytes[index...].firstIndex(of: 0) else { return nil }
-      index = end + 1
-    }
-    if flags & 2 != 0 { index += 2 }
-    return index < bytes.count ? index : nil
-  }
-
-  static func inflate(from input: FileHandle, to output: FileHandle, limit: Int) throws {
-    let capacity = 256 << 10
-    let destination = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
-    defer { destination.deallocate() }
-    var stream = compression_stream(
-      dst_ptr: destination, dst_size: capacity, src_ptr: UnsafePointer(destination), src_size: 0, state: nil)
-    guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK
-    else { throw LiveTVSourceError.unreadableGuide }
-    defer { compression_stream_destroy(&stream) }
-
-    var written = 0
-    while true {
-      try Task.checkCancellation()
-      let chunk = try input.read(upToCount: capacity) ?? Data()
-      let isLast = chunk.isEmpty
-      let finished = try chunk.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) throws -> Bool in
-        if let base = buffer.bindMemory(to: UInt8.self).baseAddress { stream.src_ptr = base }
-        stream.src_size = buffer.count
-        repeat {
-          stream.dst_ptr = destination
-          stream.dst_size = capacity
-          let status = compression_stream_process(&stream, isLast ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0)
-          guard status != COMPRESSION_STATUS_ERROR else { throw LiveTVSourceError.unreadableGuide }
-          let count = capacity - stream.dst_size
-          written += count
-          guard written <= limit else { throw LiveTVSourceError.tooLarge }
-          if count > 0 { try output.write(contentsOf: Data(bytes: destination, count: count)) }
-          if status == COMPRESSION_STATUS_END { return true }
-        } while stream.src_size > 0 || stream.dst_size == 0
-        return false
-      }
-      if finished { return }
-      if isLast { throw LiveTVSourceError.unreadableGuide }
     }
   }
 }

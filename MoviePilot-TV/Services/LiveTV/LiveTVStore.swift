@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Observation
 
@@ -8,6 +9,7 @@ final class LiveTVStore {
   nonisolated deinit {}
 
   private(set) var source: LiveTVSource?
+  private(set) var sourceID = UUID()
   private(set) var channels: [LiveTVChannel] = []
   /// 按频道列表里第一次出现的先后。
   private(set) var groups: [String] = []
@@ -58,9 +60,9 @@ final class LiveTVStore {
     self.init { source in
       switch source {
       case .playlist(let address): M3ULiveTVProvider(address: address)
-      case .emby(let server): EmbyLiveTVProvider(access: AccountEmbyLiveTVAccess(manager: manager, serverName: server))
+      case .emby(let server): EmbyLiveTVProvider(access: AccountEmbyLiveTVAccess(service: manager.current, serverName: server))
       case .dispatcharr(let server):
-        DispatcharrLiveTVProvider(server: server, accountData: { manager.current.accountData })
+        DispatcharrLiveTVProvider(server: server, accountData: { [service = manager.current] in service.accountData })
       }
     }
   }
@@ -69,9 +71,11 @@ final class LiveTVStore {
 
   /// 先把频道读一遍，读得出才保存。返回频道数。
   func connect(_ newSource: LiveTVSource) async throws -> Int {
+    let previous = sourceID
     let newProvider = makeProvider(newSource)
     let playlist = try await newProvider.channels()
     try Task.checkCancellation()
+    guard previous == sourceID else { throw CancellationError() }
     let data = try JSONEncoder().encode(newSource)
     if case .dispatcharr(let server) = newSource {
       guard KeychainHelper.shared.save(server.apiKey, service: keychainService, account: Self.apiKeyAccount) else {
@@ -101,11 +105,16 @@ final class LiveTVStore {
 
   /// 录像看到哪里，以及有些来源的频道，都跟着账号走。换账号后要重新读，不能把上一个人的留在画面上。
   func accountDidChange() {
+    provider = source.map(makeProvider)
     resetRecordings()
     if provider?.isAccountBound == true { clear() }
   }
 
-  private func resetRecordings() { recordings = provider?.recorder.map(LiveTVRecordings.init) }
+  private func resetRecordings() {
+    sourceID = UUID()
+    recordings?.invalidate()
+    recordings = provider?.recorder.map(LiveTVRecordings.init)
+  }
 
   private func clear() {
     refreshTask?.cancel()
@@ -141,7 +150,7 @@ final class LiveTVStore {
   func refreshIfNeeded(now: Date = Date()) async {
     guard source != nil else { return }
     await restoreCache()
-    if let updatedAt, now.timeIntervalSince(updatedAt) < Self.refreshInterval, !channels.isEmpty { return }
+    if playlistError == nil, guideError == nil, let updatedAt, now.timeIntervalSince(updatedAt) < Self.refreshInterval, !channels.isEmpty { return }
     await refresh()
   }
 
@@ -195,10 +204,11 @@ final class LiveTVStore {
       guideError = LiveTVSourceError.message(for: error)
     }
     Logger.info("[直播] 已更新：\(channels.count) 个频道，\(programs.count) 个有节目单")
-    updatedAt = now
+    // 即使首轮节目单暂时不可用，也保留频道供下次进入。过期时间会触发补读。
+    updatedAt = guideError == nil ? now : nil
     if let cacheURL, !provider.isAccountBound {
       await Self.write(
-        Snapshot(source: source, channels: channels, programs: programs, updatedAt: now), to: cacheURL)
+        Snapshot(source: source, channels: channels, programs: programs, updatedAt: updatedAt ?? .distantPast), to: cacheURL)
     }
   }
 
@@ -248,7 +258,7 @@ final class LiveTVStore {
         else { return }
         setChannels(snapshot.channels)
         programs = snapshot.programs
-        updatedAt = snapshot.updatedAt
+        updatedAt = snapshot.updatedAt == .distantPast ? nil : snapshot.updatedAt
       }
     }
     await restoreTask?.value
@@ -285,23 +295,38 @@ final class LiveTVFavorites {
   @ObservationIgnored private(set) var lastWatchedID: String?
   @ObservationIgnored private let apiService: APIService
 
-  init(apiService: APIService) {
+  @ObservationIgnored private let sourceKey: String
+
+  init(apiService: APIService, source: LiveTVSource? = nil) {
     self.apiService = apiService
-    ids = Set(apiService.accountData.decoded([String].self, for: .liveTVFavorites) ?? [])
-    lastWatchedID = apiService.accountData.decoded(String.self, for: .liveTVLastChannel)
+    // 列表的查询参数可能包含令牌，不将原地址写入账号偏好。
+    let identity: String = switch source {
+    case .playlist(let address): "m3u:" + (address.playlistURL?.absoluteString ?? address.playlist)
+    case .dispatcharr(let server): "dispatcharr:" + (server.baseURL?.absoluteString ?? server.address)
+    case .emby(let name): "emby:" + name
+    case nil: ""
+    }
+    let key = Data(SHA256.hash(data: Data(identity.utf8))).base64EncodedString()
+    sourceKey = key
+    ids = Set(apiService.accountData.decoded([String: [String]].self, for: .liveTVFavorites)?[key] ?? [])
+    lastWatchedID = apiService.accountData.decoded([String: String].self, for: .liveTVLastChannel)?[key]
   }
 
   func contains(_ channel: LiveTVChannel) -> Bool { ids.contains(channel.id) }
 
   func toggle(_ channel: LiveTVChannel) {
     if ids.remove(channel.id) == nil { ids.insert(channel.id) }
-    apiService.accountData.save(ids.sorted(), for: .liveTVFavorites)
+    var saved = apiService.accountData.decoded([String: [String]].self, for: .liveTVFavorites) ?? [:]
+    saved[sourceKey] = ids.isEmpty ? nil : ids.sorted()
+    apiService.accountData.save(saved, for: .liveTVFavorites)
   }
 
   /// 出了画面才记，路过和播不了的频道不算。
   func recordWatched(_ channel: LiveTVChannel) {
     guard channel.id != lastWatchedID else { return }
     lastWatchedID = channel.id
-    apiService.accountData.save(channel.id, for: .liveTVLastChannel)
+    var saved = apiService.accountData.decoded([String: String].self, for: .liveTVLastChannel) ?? [:]
+    saved[sourceKey] = channel.id
+    apiService.accountData.save(saved, for: .liveTVLastChannel)
   }
 }

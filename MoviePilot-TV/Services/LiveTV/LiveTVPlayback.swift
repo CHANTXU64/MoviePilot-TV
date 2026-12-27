@@ -165,12 +165,14 @@ final class LiveTVEnginePlayback: LiveTVPlayback {
       DispatchQueue.main.async { self.post(.stopped(failure)) }
       return
     }
+    // 一些频道提供的是完整的 MP4 文件，索引可能在文件尾，必须允许播放器做 Range 定位。
+    let isLive = lease.url.pathExtension.lowercased() != "mp4"
     let options = LoadOptions(
       httpHeaders: lease.headers,
       matchContentEnabled: DisplayModeGate.currentDisplay?.isDisplayCriteriaMatchingEnabled ?? true,
       audioBridgeMode: PlaybackPreferences.losslessSurroundAudio ? .lossless : .surroundCompat,
-      isLive: true,
-      dvrWindowSeconds: LiveTVRail.window)
+      isLive: isLive,
+      dvrWindowSeconds: isLive ? LiveTVRail.window : 0)
     let generation = generation
     loadTask = Task {
       guard !Task.isCancelled else { return }

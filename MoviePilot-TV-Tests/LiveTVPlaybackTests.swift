@@ -140,6 +140,19 @@ final class LiveTVPlaybackTests: XCTestCase {
     XCTAssertNil(restored.playlistError)
   }
 
+  func testFailedGuideDoesNotBlockChannelsOrDelayRecovery() async throws {
+    let first = store(guide: { _, _, _ in throw LiveTVSourceError.unreachable })
+    _ = try await first.connect(source)
+    await first.refresh()
+    XCTAssertNotNil(first.guideError)
+    XCTAssertNil(first.updatedAt)
+    XCTAssertEqual(first.channels.count, 4)
+    let reopened = store()
+    await reopened.refreshIfNeeded()
+    XCTAssertEqual(reopened.program(on: Self.lineup[0].id)?.title, "新闻")
+    XCTAssertNil(reopened.guideError)
+  }
+
   func testUnusableAddressIsNotSaved() async {
     let store = store(playlist: { _ in throw LiveTVSourceError.notPlaylist })
     for (source, expected) in [
@@ -173,6 +186,14 @@ final class LiveTVPlaybackTests: XCTestCase {
     XCTAssertFalse(store.isConfigured)
     XCTAssertTrue(store.channels.isEmpty)
     XCTAssertFalse(FileManager.default.fileExists(atPath: cacheURL.path(percentEncoded: false)))
+  }
+
+  func testSavedKeyCanOnlyBeReusedAtOriginalBaseURL() {
+    let saved = LiveTVSource.dispatcharr(.init(address: "https://home.test/dvr", apiKey: "secret"))
+    XCTAssertEqual(DispatcharrServer(address: "https://home.test/dvr/").resolved(using: saved).apiKey, "secret")
+    for address in ["https://other.test/dvr", "http://home.test/dvr", "https://home.test/new"] {
+      XCTAssertTrue(DispatcharrServer(address: address).resolved(using: saved).apiKey.isEmpty)
+    }
   }
 
   func testAPIKeyStaysOutOfDefaultsAndCache() async throws {
@@ -257,6 +278,12 @@ final class LiveTVPlaybackTests: XCTestCase {
     XCTAssertNil(first.anchorChannelID, "没看过就从第一个开始")
     first.favorites.toggle(Self.lineup[0])
     first.favorites.recordWatched(Self.lineup[2])
+
+    let other = LiveTVFavorites(apiService: manager.current, source: .emby(server: "B"))
+    XCTAssertFalse(other.contains(Self.lineup[0]))
+    XCTAssertNil(other.lastWatchedID)
+    other.toggle(Self.lineup[2])
+    other.recordWatched(Self.lineup[0])
 
     let reopened = guide()
     XCTAssertEqual(reopened.category, .favorites)
@@ -430,6 +457,33 @@ final class LiveTVPlaybackTests: XCTestCase {
     await wait("换到下一个频道") { player.model.channel.name == "丙" }
     XCTAssertEqual(player.model.phase, .loading)
     player.model.close()
+  }
+
+  func testLateEventsCannotCancelReconnect() async throws {
+    let player = try await player()
+    defer { player.model.close() }
+    player.playback.onEvent?(.ready)
+    player.playback.onEvent?(.stopped(nil))
+    player.playback.onEvent?(.ready)
+    player.playback.onEvent?(.stopped(nil))
+    await wait("只重连当前频道一次") { player.playback.loads.count == 2 }
+    XCTAssertEqual(player.model.phase, .loading)
+    player.playback.onEvent?(.ready)
+    XCTAssertEqual(player.model.phase, .playing)
+  }
+
+  func testSelectTunesPendingChannelAndLeftCancelsPendingTune() async throws {
+    let player = try await player()
+    defer { player.model.close() }
+    XCTAssertTrue(player.model.handle(.up))
+    XCTAssertTrue(player.model.handle(.select))
+    XCTAssertEqual(player.model.channel.name, "乙")
+    XCTAssertNil(player.model.pendingChannel)
+    XCTAssertTrue(player.model.handle(.up))
+    XCTAssertTrue(player.model.handle(.left))
+    try await Task.sleep(for: .milliseconds(130))
+    XCTAssertEqual(player.model.channel.name, "乙")
+    XCTAssertEqual(player.model.overlay, .channels)
   }
 
   func testReconnectsSameStreamAfterInterruption() async throws {

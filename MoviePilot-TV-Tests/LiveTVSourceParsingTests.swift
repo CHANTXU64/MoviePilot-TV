@@ -63,6 +63,45 @@ final class LiveTVSourceParsingTests: XCTestCase {
     XCTAssertNil(channels[0].streams[0].label, "参数里的 $ 不是线路名")
   }
 
+  func testTimestampMarkerAndSignedURL() throws {
+    let list = try channels("""
+      #EXTM3U
+      #EXTINF:-1 group-title="🕘️更新时间",2026-12-27 19:09:27
+      https://a.test/1.m3u8
+      #EXTINF:-1,央视
+      https://a.test/1.m3u8?sign=abc$def
+      #EXTINF:-1,损坏
+      |
+      #EXTINF:-1,无地址
+      |User-Agent=TV
+      #EXTINF:-1,本地
+      file:///etc/test
+      """)
+    XCTAssertEqual(list.map(\.name), ["央视"])
+    XCTAssertEqual(list[0].streams.first?.url?.query, "sign=abc$def")
+  }
+
+  @MainActor
+  func testReplaySendsCookieOnlyToSameOrigin() async throws {
+    let program = LiveTVProgram(
+      title: "新闻", subtitle: nil, overview: nil, category: nil,
+      start: Date().addingTimeInterval(-500), end: Date().addingTimeInterval(-30))
+    func file(_ host: String) throws -> LiveTVFile {
+      let channel = try channels("""
+        #EXTM3U
+        #EXTINF:-1 catchup="default" catchup-source="\(host)/archive/{utc}",央视频道
+        https://live.test/live.m3u8|Cookie=session&User-Agent=TV
+        """)[0]
+      return try LiveTVFile.replay(of: program, on: channel, id: "test")
+    }
+    for host in ["https://live.test", "https://other.test", "http://live.test"] {
+      let connection = try XCTUnwrap(try file(host).connection as? LiveTVFileConnection)
+      XCTAssertEqual(connection.headers["User-Agent"], "TV")
+      XCTAssertEqual(connection.headers["Cookie"], host == "https://live.test" ? "session" : nil)
+    }
+    XCTAssertThrowsError(try file("file://"))
+  }
+
   func testDecodesGBKPlaylist() throws {
     let encoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
       CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
@@ -119,6 +158,11 @@ final class LiveTVSourceParsingTests: XCTestCase {
   func testChannelNumberBeatsWrongGuideName() {
     let guide = [("CCTV5", "CCTV5"), ("CCTV5+", "CCTV5+")]
     XCTAssertEqual(match("CCTV-5+体育赛事", tvgName: "CCTV5", guide: guide), "CCTV5+")
+  }
+
+  func testGuideUnderOtherChannelNames() {
+    XCTAssertEqual(match("CETV-1", guide: [("73", "中国教育1台")]), "73")
+    XCTAssertEqual(match("海南卫视", guide: [("37", "旅游卫视")]), "37")
   }
 
   func testGuideIDIgnoresQualitySuffix() {
@@ -238,6 +282,16 @@ final class LiveTVSourceParsingTests: XCTestCase {
     XCTAssertEqual(guide.programs["CCTV1"]?.count, 1)
     XCTAssertThrowsError(
       try XMLTVGuideParser.parse(contentsOf: write(Data("<html><p></html>".utf8)), window: window) { _ in true })
+  }
+
+  func testLargeGzipGuideAndTruncatedTrailer() throws {
+    let packed = try XCTUnwrap(Data(base64Encoded: "H4sIAAAAAAAA/+3BAQ0AAADCoKzvX8IeDigAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPgxX/JO9OCTBAA="))
+    let file = try write(packed)
+    let xml = try LiveTVDownload.unpackingIfNeeded(file)
+    defer { try? FileManager.default.removeItem(at: xml) }
+    XCTAssertEqual(try Data(contentsOf: xml), Data(repeating: 97, count: 300_000))
+    let truncated = try write(packed.dropLast(6))
+    XCTAssertThrowsError(try LiveTVDownload.unpackingIfNeeded(truncated))
   }
 
   func testUnpacksGzippedGuide() throws {
