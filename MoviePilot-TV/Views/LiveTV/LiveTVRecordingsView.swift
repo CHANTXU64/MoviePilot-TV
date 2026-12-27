@@ -58,6 +58,9 @@ struct LiveTVRecordingsView: View {
           try? await Task.sleep(for: .seconds(30))
         }
       }
+      .onReceive(apiService.sessionScope.playbackCoordinator.watchStateUpdates) { _ in
+        if isActive { Task { await store.recordings?.load() } }
+      }
       .onReceive(apiService.navigationResets) { _ in confirmation = nil }
       .onChange(of: confirmation?.recording.id) { _, id in
         if let id { rowAfterConfirmation = id } else { focus(on: rowAfterConfirmation) }
@@ -135,6 +138,14 @@ struct LiveTVRecordingsView: View {
       LiveTVRecordingRow(
         logo: channel?.logo, title: recording.title, status: recording.status,
         detail: [recording.subtitle, recording.channelName ?? channel?.name, time].compactMap { $0 }.joined(separator: " · "))
+    } progressBar: {
+      if let watched = recording.watchedFraction {
+        ProgressView(value: watched)
+          .progressViewStyle(.linear)
+          .tint(.white)
+          .padding(.bottom, -7)  // 和下载任务一样贴着底边
+          .accessibilityLabel("已播放")
+      }
     }
     .focused($focusedID, equals: recording.id)
   }

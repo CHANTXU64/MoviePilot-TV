@@ -59,7 +59,8 @@ final class LiveTVStore {
       switch source {
       case .playlist(let address): M3ULiveTVProvider(address: address)
       case .emby(let server): EmbyLiveTVProvider(access: AccountEmbyLiveTVAccess(manager: manager, serverName: server))
-      case .dispatcharr(let server): DispatcharrLiveTVProvider(server: server)
+      case .dispatcharr(let server):
+        DispatcharrLiveTVProvider(server: server, accountData: { manager.current.accountData })
       }
     }
   }
@@ -98,11 +99,10 @@ final class LiveTVStore {
     resetRecordings()
   }
 
-  /// 频道跟着账号走的来源，换账号后要重新读，不能把上一个人的留在画面上。
+  /// 录像看到哪里，以及有些来源的频道，都跟着账号走。换账号后要重新读，不能把上一个人的留在画面上。
   func accountDidChange() {
-    guard provider?.isAccountBound == true else { return }
-    clear()
     resetRecordings()
+    if provider?.isAccountBound == true { clear() }
   }
 
   private func resetRecordings() { recordings = provider?.recorder.map(LiveTVRecordings.init) }

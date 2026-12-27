@@ -64,6 +64,8 @@ nonisolated enum AccountPreferenceID: String, Hashable, CaseIterable {
   case libraryRecognitionHistory
   /// 电视直播收藏的频道。
   case liveTVFavorites
+  /// Dispatcharr 的录像看到哪里，见 `DispatcharrWatchPositions`。
+  case liveTVRecordingPositions
   case topShelfSelection
   case topShelfDisabled
   case topShelfExploration

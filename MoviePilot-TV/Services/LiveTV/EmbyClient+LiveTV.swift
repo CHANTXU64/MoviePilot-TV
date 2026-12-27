@@ -30,6 +30,11 @@ nonisolated struct EmbyLiveTVPage: Decodable, Sendable {
 
 /// 频道、节目、预约、录像共用一份，各自只填自己有的字段。
 nonisolated struct EmbyLiveTVItem: Decodable, Sendable {
+  struct UserData: Decodable, Sendable {
+    let positionTicks: Int64?
+    private enum CodingKeys: String, CodingKey { case positionTicks = "PlaybackPositionTicks" }
+  }
+
   struct Tag: Decodable, Sendable {
     let name: String?
     private enum CodingKeys: String, CodingKey { case name = "Name" }
@@ -53,12 +58,16 @@ nonisolated struct EmbyLiveTVItem: Decodable, Sendable {
   /// 预约和录像的状态。
   let status: String?
   let dateCreated: String?
+  /// 录像的片长和当前用户看到的位置。
+  let runTimeTicks: Int64?
+  let userData: UserData?
 
   private enum CodingKeys: String, CodingKey {
     case id = "Id", name = "Name", channelID = "ChannelId", channelIDs = "ChannelIds"
     case recordsAnyChannel = "RecordAnyChannel", channelName = "ChannelName", imageTags = "ImageTags"
     case tags = "TagItems", startDate = "StartDate", endDate = "EndDate", overview = "Overview"
     case episodeTitle = "EpisodeTitle", genres = "Genres", status = "Status", dateCreated = "DateCreated"
+    case runTimeTicks = "RunTimeTicks", userData = "UserData"
   }
 }
 

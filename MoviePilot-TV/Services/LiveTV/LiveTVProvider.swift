@@ -93,6 +93,8 @@ nonisolated struct LiveTVRecording: Hashable, Identifiable, Sendable {
   let channelName: String?
   let start: Date?
   let end: Date?
+  /// 当前账号看到了哪里（0…1）。没有能接着看的位置时为 nil。
+  var watchedFraction: Double? = nil
 
   /// 正在录或等着录这个节目。
   func covers(_ program: LiveTVProgram, on channel: LiveTVChannel) -> Bool {

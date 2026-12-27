@@ -167,7 +167,10 @@ struct EmbyLiveTVRecorder: LiveTVRecorder {
       let timers = try await connection.client.liveTVItems("Timers")
       let files = try await connection.client.liveTVItems(
         "Recordings",
-        query: ["UserId": connection.userID, "Fields": "Overview,DateCreated", "EnableUserData": "false"])
+        query: [
+          "UserId": connection.userID, "Fields": "Overview,DateCreated",
+          "EnableUserData": connection.usesUserData ? "true" : "false",
+        ])
       return timers.compactMap { item in
         Self.status(ofTimer: item.status).map { Self.recording(item, status: $0) }
       } + files.filter { $0.status != "InProgress" }.map { Self.recording($0, status: .completed) }
@@ -189,7 +192,10 @@ struct EmbyLiveTVRecorder: LiveTVRecorder {
       id: item.id, status: status, title: item.name ?? "", subtitle: item.episodeTitle?.nilIfBlank,
       overview: item.overview?.nilIfBlank, channelID: item.channelID, channelName: item.channelName,
       start: (item.startDate ?? item.dateCreated).flatMap(XMLTVGuideParser.isoDate),
-      end: item.endDate.flatMap(XMLTVGuideParser.isoDate))
+      end: item.endDate.flatMap(XMLTVGuideParser.isoDate),
+      watchedFraction: PlaybackResumePolicy.progressFraction(
+        positionSeconds: EmbyTicks.seconds(item.userData?.positionTicks ?? 0),
+        durationSeconds: item.runTimeTicks.map(EmbyTicks.seconds)))
   }
 
   func seriesRules() async throws -> [LiveTVSeriesRule] {

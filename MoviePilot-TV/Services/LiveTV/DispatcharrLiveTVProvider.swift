@@ -4,6 +4,8 @@ import Foundation
 @MainActor
 struct DispatcharrLiveTVProvider: LiveTVProvider {
   let server: DispatcharrServer
+  /// 当前登录账号的本机数据。
+  let accountData: @MainActor () -> AccountDataScope
   var session: URLSession = MediaServerHTTP.sharedSession
 
   private func client() throws -> DispatcharrClient {
@@ -11,7 +13,9 @@ struct DispatcharrLiveTVProvider: LiveTVProvider {
     return DispatcharrClient(baseURL: baseURL, apiKey: server.apiKey, session: session)
   }
 
-  var recorder: (any LiveTVRecorder)? { (try? client()).map(DispatcharrLiveTVRecorder.init) }
+  var recorder: (any LiveTVRecorder)? {
+    (try? client()).map { DispatcharrLiveTVRecorder(client: $0, accountData: accountData) }
+  }
 
   func channels() async throws -> LiveTVPlaylist {
     let client = try client()
@@ -89,10 +93,18 @@ struct DispatcharrLiveTVProvider: LiveTVProvider {
 @MainActor
 struct DispatcharrLiveTVRecorder: LiveTVRecorder {
   let client: DispatcharrClient
+  let accountData: @MainActor () -> AccountDataScope
+
+  private var watchPositions: DispatcharrWatchPositions {
+    DispatcharrWatchPositions(account: accountData(), server: client.baseURL.absoluteString)
+  }
 
   func recordings() async throws -> [LiveTVRecording] {
+    let items = try await client.get(DispatcharrList<DispatcharrRecording>.self, "api/channels/recordings/").items
     let now = Date()
-    return try await client.get(DispatcharrList<DispatcharrRecording>.self, "api/channels/recordings/").items.map { item in
+    watchPositions.removeAll(except: Set(items.map { String($0.id) }))
+    let watched = watchPositions.all
+    return items.map { item in
       let program = item.details?.program
       let end = item.end.flatMap(XMLTVGuideParser.isoDate)
       let status: LiveTVRecording.Status = switch item.details?.status {
@@ -107,7 +119,8 @@ struct DispatcharrLiveTVRecorder: LiveTVRecorder {
       return LiveTVRecording(
         id: String(item.id), status: status, title: program?.title ?? "", subtitle: program?.subtitle?.nilIfBlank,
         overview: program?.overview?.nilIfBlank, channelID: item.channel.map(String.init), channelName: nil,
-        start: item.start.flatMap(XMLTVGuideParser.isoDate), end: end)
+        start: item.start.flatMap(XMLTVGuideParser.isoDate), end: end,
+        watchedFraction: watched[String(item.id)]?.fraction)
     }
   }
 
@@ -165,10 +178,12 @@ struct DispatcharrLiveTVRecorder: LiveTVRecorder {
   }
 
   func open(_ recording: LiveTVRecording) async throws -> LiveTVRecordingFile {
+    let positions = watchPositions
     let item = ServerMediaItem(
       id: recording.id, kind: .movie, name: [recording.title, recording.subtitle].compactMap { $0 }.joined(separator: " "),
-      overview: recording.overview)
-    return LiveTVRecordingFile(connection: DispatcharrRecordingConnection(client: client, file: item), item: item)
+      resumePositionSeconds: positions.all[recording.id]?.seconds ?? 0, overview: recording.overview)
+    return LiveTVRecordingFile(
+      connection: DispatcharrRecordingConnection(client: client, file: item, positions: positions), item: item)
   }
 
   func cancel(_ recording: LiveTVRecording) async throws {

@@ -96,8 +96,13 @@ final class LiveTVProviderTests: XCTestCase {
       baseURL: URL(string: "http://emby.test/proxy")!, apiKey: "emby-key", deviceID: "tv",
       session: LiveTVServerStub.session),
     userID: "u1")))
-  private let dispatcharr = DispatcharrLiveTVProvider(
-    server: DispatcharrServer(address: "dvr.test:9191/", apiKey: "dvr-key"), session: LiveTVServerStub.session)
+  private lazy var service = APIService.isolatedTestingInstance()
+  private lazy var dispatcharr = dispatcharr(at: "dvr.test:9191/")
+  private func dispatcharr(at address: String) -> DispatcharrLiveTVProvider {
+    DispatcharrLiveTVProvider(
+      server: DispatcharrServer(address: address, apiKey: "dvr-key"), accountData: { [service] in service.accountData },
+      session: LiveTVServerStub.session)
+  }
   private let now = XMLTVGuideParser.isoDate("2026-12-25T07:40:00Z")!
 
   override func setUp() async throws {
@@ -253,10 +258,15 @@ final class LiveTVProviderTests: XCTestCase {
       #"{"Id":"\#(id)","Name":"节目","Status":"\#(status)","ChannelId":"301","StartDate":"2026-12-25T08:00:00.0000000Z","EndDate":"2026-12-25T08:30:00.0000000Z"}"#
     }
     replyTimers([timer("a", "New"), timer("b", "InProgress"), timer("c", "Completed"), timer("d", "Error")].joined(separator: ","))
+    reply("GET /proxy/LiveTv/Recordings", """
+      {"Items":[{"Name":"录好的","Id":"r1","RunTimeTicks":18000000000,"UserData":{"PlaybackPositionTicks":4500000000,"Played":false}},
+      {"Name":"正在录","Id":"r2","Status":"InProgress"}]}
+      """)
     let recorder = try XCTUnwrap(emby.recorder)
     let recordings = try await recorder.recordings()
     XCTAssertEqual(recordings.map(\.id), ["a", "b", "d", "r1"])
     XCTAssertEqual(recordings.map(\.status), [.scheduled, .recording, .failed, .completed])
+    XCTAssertEqual(recordings.map(\.watchedFraction), [nil, nil, nil, 0.25])
 
     // 已经约过的不再约。
     try await recorder.record(program("节目"), on: channel("301"))
@@ -383,6 +393,75 @@ final class LiveTVProviderTests: XCTestCase {
     XCTAssertTrue(LiveTVServerStub.calls(to: "DELETE /api/channels/recordings/3/").isEmpty)
     try await recorder.cancel(recordings[1])
     XCTAssertEqual(LiveTVServerStub.calls(to: "DELETE /api/channels/recordings/6/").count, 1)
+  }
+
+  /// 经真正的播放入口看一段再退出，下次从那里接着放；换账号、换服务器互不影响。
+  func testDispatcharrRecordingResumesPerAccount() async throws {
+    func signIn(_ id: Int) {
+      service.currentUserForTesting = Token(
+        access_token: "token", token_type: "bearer", super_user: FlexibleBool(true), permissions: nil, user_id: id,
+        user_name: "user\(id)", avatar: nil)
+      service.accountData.setData(nil, for: .liveTVRecordingPositions)
+    }
+    func replyRecordings(_ ids: [Int]) {
+      let items = ids.map {
+        #"{"id":\#($0),"start_time":"2020-12-26T12:15:00Z","end_time":"2020-12-26T12:45:00Z","channel":10,"custom_properties":{"status":"completed","program":{"title":"动物世界"}}}"#
+      }
+      reply("GET /api/channels/recordings/", "[\(items.joined(separator: ","))]")
+    }
+    service.baseURLForTesting = "https://live-tests.local"
+    service.tokenForTesting = "token"
+    signIn(1)
+    replyRecordings([1, 2])
+    let recorder = try XCTUnwrap(dispatcharr.recorder)
+    let recording = try await recorder.recordings()[0]
+    func resumePosition(on recorder: any LiveTVRecorder) async throws -> Double {
+      try await recorder.open(recording).item.resumePositionSeconds
+    }
+
+    let coordinator = service.sessionScope.playbackCoordinator
+    func watch(to seconds: Double) async throws {
+      coordinator.play(recording) { try await recorder.open(recording) }
+      for _ in 0..<400 where coordinator.session == nil { try await Task.sleep(for: .milliseconds(5)) }
+      let session = try XCTUnwrap(coordinator.session)
+      session.itemDidLoadForTesting()
+      session.handle(.positionConfirmed(seconds, isPlaying: true), generation: session.makePlayer().generation)
+      coordinator.endSession(session)
+      await coordinator.reporterForTesting.waitForQueued()
+    }
+    try await watch(to: 600)
+    var position = try await resumePosition(on: recorder)
+    XCTAssertEqual(position, 600)
+    position = try await resumePosition(on: XCTUnwrap(dispatcharr(at: "other.test").recorder))
+    XCTAssertEqual(position, 0, "编号相同，但不是同一台服务器")
+    try await watch(to: 30)
+    position = try await resumePosition(on: recorder)
+    XCTAssertEqual(position, 0, "只看了开头的从头放")
+
+    // 知道片长时才画得出进度条，看过九成算看完。
+    let file = try await recorder.open(recording)
+    let stream = try await file.connection.prepareStream(for: file.item, version: .automatic)
+    func save(_ seconds: Double) async throws -> Double? {
+      let progress = WatchProgress(
+        itemID: "1", completed: seconds >= 1620, positionSeconds: seconds, durationSeconds: 1800, playedAt: now)
+      await file.connection.saveProgress(stream, progress: progress)
+      return try await recorder.recordings()[0].watchedFraction
+    }
+    var watched = try await save(900)
+    XCTAssertEqual(watched, 0.5)
+    watched = try await save(1700)
+    XCTAssertNil(watched)
+    _ = try await save(900)
+    replyRecordings([2])
+    _ = try await recorder.recordings()
+    replyRecordings([1, 2])
+    watched = try await recorder.recordings()[0].watchedFraction
+    XCTAssertNil(watched, "录像从服务器上删掉后，位置也不留")
+
+    _ = try await save(900)
+    signIn(2)
+    watched = try await recorder.recordings()[0].watchedFraction
+    XCTAssertNil(watched, "别的账号看到哪里不带过来")
   }
 
   func testDispatcharrSeriesRules() async throws {
