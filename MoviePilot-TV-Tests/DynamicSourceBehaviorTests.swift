@@ -179,6 +179,7 @@ final class DynamicSourceBehaviorTests: XCTestCase {
           "navigationCoordinator.push(",
           "target, loadingPosterURL: loadingPosterURL,",
           "ifCurrent: navigationSource)",
+          "struct MediaServerSearchMenuItems: View",
         ]
       )
     )
@@ -206,14 +207,25 @@ final class DynamicSourceBehaviorTests: XCTestCase {
           "Button {",
           "let navigationSource = navigationCoordinator.sourceToken()",
           "Task {",
+          "mediaActionHandler.searchResourcesTargetUsingDefaultSites(",
+          "navigationCoordinator.push(request, ifCurrent: navigationSource)",
           "Label(\"搜索资源\"",
         ]
       )
     )
-    // 打开继续观看的详情、搜索资源（识别成功与退回标题搜索两条）、搜索字幕。
-    XCTAssertEqual(
-      homeSource.components(separatedBy: "ifCurrent: navigationSource").count - 1,
-      4
+    XCTAssertTrue(
+      containsTokensInOrder(
+        homeSource,
+        [
+          "if SubtitleSearchRequest.supportsSubtitleSearch(info) {",
+          "Button {",
+          "let navigationSource = navigationCoordinator.sourceToken()",
+          "Task {",
+          "mediaActionHandler.subtitleSearchRequestUsingDefaultSites(",
+          "navigationCoordinator.push(request, ifCurrent: navigationSource)",
+          "Label(\"搜索字幕\"",
+        ]
+      )
     )
     XCTAssertFalse(homeSource.contains("onTMDBDetail"))
     XCTAssertFalse(homeSource.contains("onSearchResource"))
