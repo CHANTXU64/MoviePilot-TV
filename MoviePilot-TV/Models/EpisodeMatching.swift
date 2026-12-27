@@ -549,7 +549,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
   /// 接着是多集文件覆盖的、按整理记录对上的、按外部编号反查到的和按标题核实的。
   private(set) var confirmed: [Int: [ServerMediaItem]]
   /// 按外部编号反查或按标题核实的文件（服务器条目 ID → 依据），起播前按依据复核。
-  let confirmedBy: [String: EpisodeConfirmationBasis]
+  private(set) var confirmedBy: [String: EpisodeConfirmationBasis]
   /// 仅存放能逐一确认的单集 ID，按文件归属，不因另有独立副本而丢掉后半集。
   let coverageByFile: [String: Set<Int>]
   /// 集表的起始集编号，不能从无序的覆盖集合反推。
@@ -975,6 +975,17 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
     self.summary = summary
   }
 
+  func confirmingSidecar(_ file: ServerMediaItem, for id: Int) -> Self {
+    guard let choices = uncertain[id], choices.contains(where: { $0.item == file }), confirmed[id] == nil else { return self }
+    var result = self
+    result.confirmed[id] = [file]
+    result.confirmedBy[file.id] = .sidecar
+    result.numberMatches[file.id] = nil
+    result.uncertain[id] = nil
+    result.additionalCandidates[id] = choices.filter { $0.item.id != file.id }
+    return result
+  }
+
   /// 在原生索引的副本上合入本人已核实的目标，保留同集其他文件。
   func supplementing(_ target: MoviePilotEpisode, with file: ServerMediaItem) -> Self {
     guard let id = target.tmdbEpisodeID, let number = target.episodeNumber, !episodeIDs.contains(id) else { return self }
@@ -1384,6 +1395,14 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
   static func recheck(
     _ fresh: ServerMediaItem, recorded: ServerMediaItem?, tmdbEpisodeID: Int, basis: EpisodeConfirmationBasis? = nil
   ) -> Recheck {
+    if basis == .sidecar {
+      guard let recorded, fresh.id == recorded.id, fresh.hasFile, fresh.kind == .episode,
+        fresh.seriesID == recorded.seriesID, let path = DiscPath(recorded.path), DiscPath(fresh.path) == path,
+        fresh.episodeNumberEnd == recorded.episodeNumberEnd, fresh.seasonNumber == recorded.seasonNumber,
+        fresh.episodeNumber == recorded.episodeNumber, !fresh.hasMultipleParts,
+        ExternalEvidenceRequest.lookupIDs(of: fresh) == ExternalEvidenceRequest.lookupIDs(of: recorded)
+      else { return .changed }
+    }
     if let recorded, recorded.isEpisodeSummary {
       guard matchesSummary(recorded, fresh) else { return .changed }
       return fresh.tmdbEpisodeID == nil || fresh.tmdbEpisodeID == tmdbEpisodeID ? .same : .changed
@@ -1407,7 +1426,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
       else { return .changed }
     case .externalID(let source, let value):
       guard fresh.hasFile, fresh.seriesID == recorded.seriesID, fresh.externalIDs[source] == value else { return .changed }
-    case nil:
+    case .sidecar, nil:
       // 按整理记录或季号集号对应的：能反查的外部编号也不能变。补查按这些编号判断过它是不是这部剧的这一集
       // ，重新刮削换了编号要按新编号重建对应表。
       guard ExternalEvidenceRequest.lookupIDs(of: fresh) == ExternalEvidenceRequest.lookupIDs(of: recorded) else {

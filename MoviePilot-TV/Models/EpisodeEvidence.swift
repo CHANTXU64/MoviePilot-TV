@@ -145,6 +145,8 @@ nonisolated struct EpisodeEvidence: Equatable, Sendable {
 
 /// 确定对应里不靠文件编号和整理记录的那些，起播前按各自的依据复核（见 `ServerEpisodeIndex.recheck`）。
 nonisolated enum EpisodeConfirmationBasis: Equatable, Sendable {
+  /// 仅存在于本次针对指定集的核对结果。每次点播重新读取同名旁车。
+  case sidecar
   /// 服务器上的标题和 TMDB 同季唯一的标题一致，当时的外部编号（`ExternalEvidenceRequest.lookupSources` 里的）
   /// 在 TMDB 都明确查空：起播前标题和这些编号都不能变（重新刮削换了编号，新编号可能对应别的集）。
   case title(externalIDs: [String: String])

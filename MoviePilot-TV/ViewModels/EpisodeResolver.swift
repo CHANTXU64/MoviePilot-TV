@@ -1538,6 +1538,9 @@ final class EpisodeResolver {
     _ index: ServerEpisodeIndex, for target: MoviePilotEpisode?, context: EpisodePlaybackContext,
     on connection: any MediaServerConnection, forceRefresh: Bool
   ) async throws -> ServerEpisodeIndex {
+    if let target, connection is EmbyServerConnection {
+      return try await EpisodeNFO.supplement(index, target: target, series: context.tmdbID, on: connection, scope: scope)
+    }
     guard let mp = connection as? MoviePilotServerConnection else { return index }
     let result = try await mp.client.supplemented(index, checking: target, context: context, forceRefresh: forceRefresh) {
       continuationInvalidations.send(.init(series: context.tmdbID, incompleteSources: [mp.client.server.destination]))

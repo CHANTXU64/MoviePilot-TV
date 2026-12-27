@@ -104,12 +104,51 @@ extension BluRayPlaybackTests {
     XCTAssertThrowsError(try config.mapped(folder, server: "A"))
   }
 
+  func testEpisodeNFORequiresExactSiblingAndEpisodeIdentity() throws {
+    let path = try XCTUnwrap(DiscPath("/library/Series/S01E03.mkv"))
+    let video = DiscFileItem(storage: "local", path: path.value, type: "file", name: path.name, size: 12345)
+    let sidecar = DiscFileItem(storage: "local", path: "/library/Series/S01E03.nfo", type: "file", name: "S01E03.nfo", size: 100)
+    let other = DiscFileItem(storage: "local", path: "/library/Series/S01E03.mp4", type: "file", name: "S01E03.mp4", size: 56789)
+    let folder = try XCTUnwrap(DiscPath("/library/Series"))
+    let entries = try DiscAccess.children([video, sidecar], in: folder)
+    XCTAssertEqual(EpisodeNFO.sidecar(for: path, in: entries), sidecar)
+    XCTAssertNil(try EpisodeNFO.sidecar(for: path, in: DiscAccess.children([video, other, sidecar], in: folder)))
+    let file = ServerMediaItem(id: "file", kind: .episode, seasonNumber: 1, episodeNumber: 3, path: path.value, seriesID: "show")
+    let episode = TmdbEpisode(id: 303, episodeNumber: 3, seasonNumber: 1)
+    let target = MoviePilotEpisode(episode, season: 1, index: 2)
+    func parsed(_ inner: String) -> LocalNFO? {
+      LocalNFO.parse(Data("<episodedetails>\(inner)</episodedetails>".utf8), kind: .episode)
+    }
+    let nfo = try XCTUnwrap(parsed(#"<uniqueid type="tmdb">303</uniqueid><tmdbid>303</tmdbid><season>1</season><episode>3</episode>"#))
+    XCTAssertTrue(EpisodeNFO.matches(nfo, file: file, series: 42, target: target))
+    XCTAssertFalse(EpisodeNFO.matches(nfo, file: file, series: 303, target: target))
+    XCTAssertNil(parsed("<tmdbid>303</tmdbid><tmdbid>304</tmdbid>"))
+    XCTAssertNil(parsed("<episode>3</episode><episode>4</episode>"))
+    for body in ["<tmdbid>42</tmdbid>", "<id>303</id>", "<actor><tmdbid>303</tmdbid></actor>",
+      "<tmdbid>303</tmdbid><episode>4</episode>"] {
+      XCTAssertFalse(try EpisodeNFO.matches(XCTUnwrap(parsed(body)), file: file, series: 42, target: target))
+    }
+    let combined = ServerMediaItem(id: "file", kind: .episode, seasonNumber: 1, episodeNumber: 3, episodeNumberEnd: 4,
+      path: path.value, seriesID: "show")
+    XCTAssertFalse(EpisodeNFO.matches(nfo, file: combined, series: 42, target: target))
+    let index = ServerEpisodeIndex(serverName: "media", hasSeries: true, episodes: [file],
+      lists: [.init(episodeGroup: nil, season: 1): [episode]])
+    let supplemented = index.confirmingSidecar(file, for: 303)
+    XCTAssertTrue(index.confirmedEpisodes(tmdbEpisodeID: 303).isEmpty)
+    XCTAssertEqual(supplemented.confirmedEpisodes(tmdbEpisodeID: 303), [file])
+    let judgement = supplemented.judgement(of: file, as: 303)
+    XCTAssertEqual(judgement.basis, .sidecar)
+    XCTAssertEqual(ServerEpisodeIndex.admit(file, as: judgement), .same)
+    let missing = ServerMediaItem(id: "file", kind: .episode, seasonNumber: 1, episodeNumber: 3, seriesID: "show")
+    XCTAssertEqual(ServerEpisodeIndex.admit(missing, as: judgement), .changed)
+  }
+
   func testNFOMovieIdentityExcludesActorsConflictingIDsAndUnsafeXML() throws {
     let xml = #"<movie><title><![CDATA[电影 A]]></title><year>2021</year><uniqueid type="tmdb">42</uniqueid><imdbid>tt123</imdbid><actor><tmdbid>43</tmdbid></actor></movie>"#
-    let movie = try XCTUnwrap(DiscNFO.parse(Data(xml.utf8)))
+    let movie = try XCTUnwrap(LocalNFO.parse(Data(xml.utf8)))
     XCTAssertEqual(movie.ids, ["tmdb": "42", "imdb": "tt123"])
     for year in ["0", "2021-05-01", "0000"] {
-      let alternate = try XCTUnwrap(DiscNFO.parse(Data("<movie><year>\(year)</year><tmdbid>42</tmdbid></movie>".utf8)))
+      let alternate = try XCTUnwrap(LocalNFO.parse(Data("<movie><year>\(year)</year><tmdbid>42</tmdbid></movie>".utf8)))
       XCTAssertEqual(alternate.ids["tmdb"], "42")
       XCTAssertNil(alternate.year)
     }
@@ -123,8 +162,8 @@ extension BluRayPlaybackTests {
       "<movie><tmdbid>42</tmdbid><tmdbid>7</tmdbid></movie>",
       "<movie><title>",
       "<!DOCTYPE movie [<!ENTITY x SYSTEM 'file:///example'>]><movie><title>&x;</title></movie>",
-    ] { XCTAssertNil(DiscNFO.parse(Data(invalid.utf8))) }
-    XCTAssertNil(DiscNFO.parse(Data(repeating: 65, count: DiscNFO.limit + 1)))
+    ] { XCTAssertNil(LocalNFO.parse(Data(invalid.utf8))) }
+    XCTAssertNil(LocalNFO.parse(Data(repeating: 65, count: LocalNFO.limit + 1)))
   }
 
   func testNFOShortTitlesDoNotStarveLaterMoviesAndAllDeniedIsExplicit() async throws {

@@ -28001,6 +28001,8 @@ private final class PlaybackStub: @unchecked Sendable {
     /// MoviePilot 整理记录（`/api/v1/history/transfer`）的 `list`，不论查什么都回它；nil 时回 404。
     var transferHistory: String?
     var discListings: [String: (Int, String)] = [:]
+    var localRoots = "[]"
+    var nfoFiles: [String: String] = [:]
     /// 按查询回整理记录：`title|page` → `data`（`{"list":[…],"total":…}`）。不为空时优先，没列出的查询回空的一页。
     var transferHistoryPages: [String: String] = [:]
     /// MoviePilot `/api/v1/media/seasons`（默认顺序的季列表）；nil 时回 404。
@@ -28150,7 +28152,12 @@ private final class PlaybackURLProtocol: URLProtocol {
       {
         respond(200, episodes, after: scenario.tmdbEpisodesGates[url.path])
       } else if url.path == "/api/v1/storage/directories" {
-        respond(200, #"{"success":true,"data":[]}"#)
+        respond(200, #"{"success":true,"data":\#(scenario.localRoots)}"#)
+      } else if url.path == "/api/v1/storage/download" {
+        let file = try? JSONDecoder().decode(DiscFileItem.self, from: recorded.body)
+        if let xml = scenario.nfoFiles[file?.path ?? ""] {
+          respond(200, Data(xml.utf8), contentType: "application/xml")
+        } else { respond(404, "{}") }
       } else if url.path == "/api/v1/storage/list" || url.path == "/api/v1/storage/agent/list" {
         let file = try? JSONDecoder().decode(DiscFileItem.self, from: recorded.body)
         let result = scenario.discListings[file?.path ?? ""] ?? (404, "[]")
@@ -34032,6 +34039,37 @@ extension PlaybackCoordinatorTests {
         $0.discListings["/library/DISC2/BDMV/\(name)/"] = (403, "{}")
       }
     }
+  }
+
+  func testEpisodeNFORecheckConfirmsOnlyCurrentFileAndDropsChangedSidecar() async throws {
+    let file = Self.embyEpisode("third", season: 2, episode: 3, tmdb: nil, withPath: true)
+      .replacingOccurrences(of: #""Type":"Episode""#, with: #""Type":"Episode","SeriesId":"s1""#)
+    configureLibraryWithoutEpisodeIDs(file)
+    let path = "/series/Season 2/third.nfo"
+    let xml = #"<episodedetails><uniqueid type="tmdb">555</uniqueid><season>2</season><episode>3</episode></episodedetails>"#
+    let sidecar = DiscFileItem(storage: "local", path: path, type: "file", name: "third.nfo", size: Int64(xml.utf8.count))
+    let video = DiscFileItem(storage: "local", path: "/series/Season 2/third.mkv", type: "file", name: "third.mkv", size: 45000)
+    let directory = try JSONEncoder().encode([video, sidecar])
+    let verified = try JSONEncoder().encode([sidecar])
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|s1"] = Self.series()
+      $0.localRoots = #"[{"library_storage":"local","library_path":"/series"}]"#
+      $0.discListings["/series/Season 2/"] = (200, String(decoding: directory, as: UTF8.self))
+      $0.discListings[path] = (200, String(decoding: verified, as: UTF8.self))
+      $0.nfoFiles[path] = xml
+    }
+    let app = makeCoordinator(makeService())
+    defer { app.endCurrentSession() }
+    let show = context(group: nil)
+    let season = try defaultSeason2Episodes()
+    let initial = await app.episodePlaybackLookup(for: season, context: show)
+    XCTAssertEqual(initial?.candidates[555]?.first?.confirmed, false)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.contains("/storage/") })
+    let result = await app.episodePlaybackLookup(for: season, context: show, forceRefresh: true, checking: season[1])
+    XCTAssertEqual(result?.candidates[555]?.first?.confirmed, true)
+    PlaybackURLProtocol.stub.configure { $0.nfoFiles[path] = xml.replacingOccurrences(of: "555", with: "100") }
+    let changed = await app.episodePlaybackLookup(for: season, context: show, forceRefresh: true, checking: season[1])
+    XCTAssertEqual(changed?.candidates[555]?.first?.confirmed, false)
   }
 
   func testBluRayCancelDuringRestartKeepsInterruptionAndClearsVersionChoice() async throws {

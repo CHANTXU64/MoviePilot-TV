@@ -1,98 +1,12 @@
 import Foundation
 
-/// 只保留 movie 的直接子字段。演职员、合集、关联影片及其编号都不是本片的身份。
-nonisolated struct DiscNFO: Equatable, Sendable {
-  static let limit = 512 * 1024
-  var ids = [String: String]()
-  var names = Set<String>()
-  var year: String?
-
-  static func parse(_ bytes: Data) -> Self? {
-    guard !bytes.isEmpty, bytes.count <= limit, !bytes.contains(0),
-      let xml = String(data: bytes, encoding: .utf8), !xml.localizedCaseInsensitiveContains("<!DOCTYPE"),
-      !xml.localizedCaseInsensitiveContains("<!ENTITY") else { return nil }
-    let parser = XMLParser(data: bytes)
-    let reader = Reader()
-    parser.delegate = reader
-    parser.shouldResolveExternalEntities = false
-    parser.externalEntityResolvingPolicy = .never
-    guard parser.parse(), parser.parserError == nil, reader.depth == 0, reader.movie else { return nil }
-    return reader.result
-  }
-
-  @concurrent static func decode(_ bytes: Data) async -> Self? { parse(bytes) }
-
-  private final class Reader: NSObject, XMLParserDelegate {
-    var result = DiscNFO()
-    var depth = 0
-    var movie = false
-    private var field: String?
-    private var text = ""
-
-    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
-      qualifiedName qName: String?, attributes: [String: String]) {
-      depth += 1
-      let name = elementName.lowercased()
-      if depth == 1 {
-        guard name == "movie", !movie else { parser.abortParsing(); return }
-        movie = true
-      } else if depth == 2 {
-        text = ""
-        switch name {
-        case "title", "originaltitle", "year", "id": field = name
-        case "uniqueid":
-          let source = ExternalMediaID.normalizedSource(attributes["type"]?.nilIfBlank ?? "")
-          field = ["tmdb", "imdb", "tvdb", "douban"].contains(source) ? source : nil
-        case "tmdbid", "imdbid", "tvdbid", "doubanid": field = String(name.dropLast(2))
-        default: field = nil
-        }
-      } else if depth > 48 || field != nil { parser.abortParsing() }
-    }
-
-    func parser(_ parser: XMLParser, foundCharacters string: String) {
-      guard field != nil else { return }
-      text += string
-      if text.utf8.count > 2048 { parser.abortParsing() }
-    }
-
-    func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
-      if let value = String(data: CDATABlock, encoding: .utf8) { self.parser(parser, foundCharacters: value) }
-    }
-
-    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
-      defer {
-        if depth == 2 { field = nil }
-        depth -= 1
-      }
-      guard depth == 2, var key = field, let value = text.nilIfBlank else { return }
-      switch key {
-      case "title", "originaltitle": result.names.insert(value)
-      case "year":
-        guard value.wholeMatch(of: /[0-9]{4}/) != nil, value != "0000" else { return }
-        guard result.year == nil || result.year == value
-        else { parser.abortParsing(); return }
-        result.year = value
-      default:
-        if key == "id" {
-          guard value.lowercased().hasPrefix("tt") else { return }
-          key = "imdb"
-        }
-        guard let id = ExternalMediaID.valid(value.lowercased(), source: key),
-          key != "imdb" || id.wholeMatch(of: /tt[0-9]+/) != nil,
-          result.ids[key] == nil || result.ids[key] == id else { parser.abortParsing(); return }
-        result.ids[key] = id
-      }
-    }
-  }
-}
-
 nonisolated struct DiscNFOQuery: Sendable {
   let ids: [String: String]
   let titles: Set<String>
   let year: String?
   let delegated: Bool
 
-  func matches(_ movie: DiscNFO) -> Bool {
+  func matches(_ movie: LocalNFO) -> Bool {
     if let year, let recorded = movie.year, recorded != year { return false }
     var same = false
     for (source, id) in ids {
@@ -200,7 +114,7 @@ final class DiscNFOFinder {
     guard !files.isEmpty else { return nil }
     for file in files {
       try Task.checkCancellation()
-      guard file.isReadable, let size = file.size, size <= DiscNFO.limit, size <= bytes, remaining > 0 else {
+      guard file.isReadable, let size = file.size, size <= LocalNFO.limit, size <= bytes, remaining > 0 else {
         partial = true
         return false
       }
@@ -221,7 +135,7 @@ final class DiscNFOFinder {
         default: throw error
         }
       }
-      guard data.count == size, let nfo = await DiscNFO.decode(data), query.matches(nfo) else { return false }
+      guard data.count == size, let nfo = await LocalNFO.decode(data), query.matches(nfo) else { return false }
     }
     return true
   }

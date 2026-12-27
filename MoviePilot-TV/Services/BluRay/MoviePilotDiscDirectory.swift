@@ -65,6 +65,13 @@ extension APIService {
     let libraries = try await decodeOrUnwrap([DiscLibrary].self, from: data)
     return libraries.filter { $0.root != nil }
   }
+
+  func localStorageItems(_ file: DiscFileItem, verified: Bool) async throws -> [DiscFileItem] {
+    guard canReadLocalDisc, file.storage == "local" else { throw DiscError.scope }
+    let data = try await bearerRequest(endpoint: verified ? "/storage/agent/list" : "/storage/list",
+      semantics: .queryPost, body: JSONEncoder().encode(file))
+    return try await decodeOrUnwrap([DiscFileItem].self, from: data)
+  }
 }
 
 /// 生命周期跟随播放目标。用于读盘的服务只能由定位器在核实本人或管理员授权后绑定。
@@ -151,9 +158,7 @@ final class DiscAccess {
   private func list(_ file: DiscFileItem) async throws -> [DiscFileItem] {
     await renewal?.value
     let service = try checked(file.path, listingRoot: file.type == "dir")
-    let data = try await service.bearerRequest(
-      endpoint: delegated ? "/storage/agent/list" : "/storage/list", semantics: .queryPost, body: JSONEncoder().encode(file))
-    let result = try await service.decodeOrUnwrap([DiscFileItem].self, from: data)
+    let result = try await service.localStorageItems(file, verified: delegated)
     _ = try checked(file.path, listingRoot: file.type == "dir")
     return result
   }
@@ -193,7 +198,7 @@ final class DiscAccess {
       year: item.discMetadata.year ?? item.premiereDate.map { String($0.prefix(4)) }, delegated: delegated)
     return DiscNFOFinder(query: query, children: { try await self.children($0) }) { file in
       guard file.isReadable, file.name.lowercased().hasSuffix(".nfo"), let size = file.size,
-        size <= DiscNFO.limit, let path = DiscPath(file.path) else { throw DiscError.malformed }
+        size <= LocalNFO.limit, let path = DiscPath(file.path) else { throw DiscError.malformed }
       try await self.confirmLibrary(path)
       return try await self.download(file)
     }
