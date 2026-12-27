@@ -91,6 +91,34 @@ final class LiveTVGuideTests: XCTestCase {
     XCTAssertFalse(sets(.right, cameFromGrid: false))
   }
 
+  // MARK: 直播进度条
+
+  func testRailSpansProgramOnScreen() {
+    let programs = [
+      program("新闻", time(19), time(19, 30)), program("天气", time(19, 30), time(20)),
+    ]
+    let live = LiveTVRail(programs: programs, position: time(19, 45), depth: 5 * 60, now: time(19, 45))
+    XCTAssertEqual(live.start, time(19, 30))
+    XCTAssertEqual(live.end, time(20))
+    XCTAssertEqual(live.playhead, 0.5)
+    XCTAssertEqual(live.liveEdge, 0.5, "后半段还没播")
+    XCTAssertEqual(live.availableFrom, 1.0 / 3, accuracy: 0.001)
+    XCTAssertEqual(live.date(at: 0.5), time(19, 45))
+
+    let earlier = LiveTVRail(programs: programs, position: time(19, 15), depth: 40 * 60, now: time(19, 45))
+    XCTAssertEqual(earlier.start, time(19), "倒退到上一个节目，进度条换成那个节目")
+    XCTAssertEqual(earlier.playhead, 0.5)
+    XCTAssertEqual(earlier.liveEdge, 1)
+  }
+
+  func testRailWithoutGuideShowsLastHalfHour() {
+    let rail = LiveTVRail(programs: [], position: time(19, 30), depth: 20 * 60, now: time(19, 45))
+    XCTAssertEqual(rail.start, time(19, 15))
+    XCTAssertEqual(rail.playhead, 0.5)
+    XCTAssertEqual(rail.liveEdge, 1)
+    XCTAssertEqual(rail.availableFrom, 1.0 / 3, accuracy: 0.001)
+  }
+
   func testRevealsProgramShowingOnlyItsEdge() throws {
     let long = LiveGuideSpan(x: 0, width: 1000)
     XCTAssertNil(LiveGuideRowMath.offsetToReveal(long, offset: 200, viewport: 800, minimumVisible: 200, maxOffset: 5000))

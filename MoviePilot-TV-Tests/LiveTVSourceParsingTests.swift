@@ -106,6 +106,16 @@ final class LiveTVSourceParsingTests: XCTestCase {
     XCTAssertNil(match("湖南都市", guide: guide))
   }
 
+  func testSearchIgnoresCaseSpacingAndTraditionalCharacters() {
+    func finds(_ query: String, _ name: String) -> Bool {
+      LiveTVNameMatching.searchKey(for: name).contains(LiveTVNameMatching.searchKey(for: query))
+    }
+    XCTAssertTrue(finds("cctv1", "CCTV-1 综合"))
+    XCTAssertTrue(finds("CCTV 5+", "cctv5＋"))
+    XCTAssertTrue(finds("凤凰", "鳳凰中文"))
+    XCTAssertFalse(finds("湖南", "湖北卫视"))
+  }
+
   func testChannelNumberBeatsWrongGuideName() {
     let guide = [("CCTV5", "CCTV5"), ("CCTV5+", "CCTV5+")]
     XCTAssertEqual(match("CCTV-5+体育赛事", tvgName: "CCTV5", guide: guide), "CCTV5+")
@@ -156,6 +166,67 @@ final class LiveTVSourceParsingTests: XCTestCase {
     XCTAssertEqual(programs["x"]?.map(\.title), ["新闻联播", "电视剧"])
     XCTAssertEqual(programs["x"]?.first?.end, try date("20261225200000 +0800"), "没写结束时间的到下一个节目为止")
     XCTAssertEqual(programs["x"]?.last?.overview, "第 & 集")
+  }
+
+  // MARK: 回看
+
+  func testBuildsReplayAddresses() throws {
+    let channels = try channels(
+      """
+      #EXTM3U catchup="append" catchup-days="3" catchup-source="?playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}"
+      #EXTINF:-1,甲
+      http://a.test/1.m3u8
+      #EXTINF:-1,乙
+      http://a.test/2.m3u8?token=x
+      #EXTINF:-1 catchup="default" catchup-days="30" catchup-source="http://b.test/${start}/{utcend}/{duration}?b=${(b)yyyyMMddHHmmss|UTC}",丙
+      http://a.test/3.m3u8
+      #EXTINF:-1 catchup="shift",丁
+      http://a.test/4.m3u8
+      #EXTINF:-1 catchup="disabled",戊
+      http://a.test/5.m3u8
+      #EXTINF:-1 catchup-source="?x={unknown}",己
+      http://a.test/6.m3u8
+      """)
+    let program = LiveTVProgram(
+      title: "新闻联播", subtitle: nil, overview: nil, category: nil,
+      start: try date("20261225190000 +0800"), end: try date("20261225193000 +0800"))
+    func address(_ index: Int, now: String) throws -> String? {
+      try channels[index].replay.flatMap { try $0.rule.url(for: program, liveURL: $0.url, now: date(now)) }?.absoluteString
+    }
+    let later = "20261226190000 +0800"
+    XCTAssertEqual(try address(0, now: later), "http://a.test/1.m3u8?playseek=20261225190000-20261225193000")
+    XCTAssertEqual(try address(1, now: later), "http://a.test/2.m3u8?token=x&playseek=20261225190000-20261225193000")
+    XCTAssertEqual(try address(2, now: later), "http://b.test/1798196400/1798198200/1800?b=20261225110000")
+    XCTAssertEqual(try address(3, now: later), "http://a.test/4.m3u8?utc=1798196400&lutc=1798282800")
+    XCTAssertNil(channels[4].replay)
+    XCTAssertNil(channels[5].replay, "认不出的占位符不能原样发出去")
+
+    XCTAssertEqual(
+      try address(0, now: "20261225191000 +0800"), "http://a.test/1.m3u8?playseek=20261225190000-20261225191000",
+      "正在播的节目只能看到现在")
+    XCTAssertNil(try address(0, now: "20261225185900 +0800"), "还没开始")
+    XCTAssertNil(try address(0, now: "20261229190000 +0800"), "过了保留的天数")
+    XCTAssertEqual(channels[2].replay?.rule.days, 7, "节目单最多往前留 7 天")
+  }
+
+  func testGuideKeepsPastProgramsOnlyForReplayableChannels() throws {
+    let channels = try channels(
+      """
+      #EXTM3U
+      #EXTINF:-1 catchup="append" catchup-days="2" catchup-source="?s={utc}",甲
+      http://a.test/1.m3u8
+      #EXTINF:-1,乙
+      http://a.test/2.m3u8
+      """)
+    let programs = ["甲", "乙"].flatMap { name in
+      ["20261222190000", "20261224190000", "20261225190000"].map {
+        "<programme channel=\"\(name)\" start=\"\($0) +0800\" stop=\"\($0.prefix(8))200000 +0800\"><title>\($0)</title></programme>"
+      }
+    }
+    let file = try write(Data("<tv>\(programs.joined())</tv>".utf8))
+    let guide = try LiveTVLoader.programs(in: file, for: channels, now: date("20261225193000 +0800"))
+    XCTAssertEqual(guide[channels[0].id]?.map(\.title), ["20261224190000", "20261225190000"])
+    XCTAssertEqual(guide[channels[1].id]?.map(\.title), ["20261225190000"])
   }
 
   func testDamagedGuideKeepsWhatWasRead() throws {

@@ -82,6 +82,8 @@ nonisolated struct LiveTVStream: Codable, Hashable, Sendable {
   /// 播放列表给线路起的名字；没有时界面按顺序叫「线路 1」。
   let label: String?
   let headers: [String: String]
+  /// 不能回看时为 nil。
+  var replay: LiveTVReplay? = nil
 }
 
 nonisolated struct LiveTVChannel: Codable, Hashable, Identifiable, Sendable {

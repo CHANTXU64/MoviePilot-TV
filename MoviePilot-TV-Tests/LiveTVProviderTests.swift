@@ -421,7 +421,7 @@ final class LiveTVProviderTests: XCTestCase {
 
     let coordinator = service.sessionScope.playbackCoordinator
     func watch(to seconds: Double) async throws {
-      coordinator.play(recording) { try await recorder.open(recording) }
+      coordinator.play(liveTVFile: recording.id) { try await recorder.open(recording) }
       for _ in 0..<400 where coordinator.session == nil { try await Task.sleep(for: .milliseconds(5)) }
       let session = try XCTUnwrap(coordinator.session)
       session.itemDidLoadForTesting()

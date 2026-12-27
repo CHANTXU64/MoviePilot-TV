@@ -210,7 +210,7 @@ struct LiveTVRecordingsView: View {
     playbackFocusHandoff.play(
       returningTo: .homeMedia(ownerID: focusOwnerID, itemID: recording.id), on: coordinator
     ) {
-      coordinator.play(recording) { try await recordings.open(recording) }
+      coordinator.play(liveTVFile: recording.id) { try await recordings.open(recording) }
     }
   }
 

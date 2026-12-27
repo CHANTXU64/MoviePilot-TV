@@ -177,13 +177,17 @@ struct DispatcharrLiveTVRecorder: LiveTVRecorder {
     }
   }
 
-  func open(_ recording: LiveTVRecording) async throws -> LiveTVRecordingFile {
+  func open(_ recording: LiveTVRecording) async throws -> LiveTVFile {
     let positions = watchPositions
     let item = ServerMediaItem(
       id: recording.id, kind: .movie, name: [recording.title, recording.subtitle].compactMap { $0 }.joined(separator: " "),
       resumePositionSeconds: positions.all[recording.id]?.seconds ?? 0, overview: recording.overview)
-    return LiveTVRecordingFile(
-      connection: DispatcharrRecordingConnection(client: client, file: item, positions: positions), item: item)
+    return LiveTVFile(
+      connection: LiveTVFileConnection(
+        serverName: "Dispatcharr", server: client.baseURL, file: item,
+        url: try client.url("api/channels/recordings/\(recording.id)/file/"), headers: client.authorizationHeaders,
+        container: "mkv", recordProgress: positions.record),
+      item: item)
   }
 
   func cancel(_ recording: LiveTVRecording) async throws {

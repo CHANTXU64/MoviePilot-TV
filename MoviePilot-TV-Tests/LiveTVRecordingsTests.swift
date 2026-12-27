@@ -45,7 +45,7 @@ final class LiveTVRecordingsTests: XCTestCase {
         rules.append(LiveTVSeriesRule(id: "rule", title: LiveTVSeriesTitle.name(in: program.title), channelID: channel.id))
       }
     }
-    func open(_ recording: LiveTVRecording) async throws -> LiveTVRecordingFile { throw LiveTVSourceError.notFound }
+    func open(_ recording: LiveTVRecording) async throws -> LiveTVFile { throw LiveTVSourceError.notFound }
     func cancel(_ recording: LiveTVRecording) async throws {
       try await change("cancel \(recording.id)") { items.removeAll { $0.id == recording.id } }
     }

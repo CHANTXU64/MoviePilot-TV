@@ -1412,10 +1412,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     play(media: media, prewarmRequest: nil, requested: ContinuousClock.now, deciding: decide)
   }
 
-  /// 播录好的电视节目。文件由直播来源给出，不经过 MoviePilot 的媒体库：不受应用内播放的开关和版本限制，不查详情，
+  /// 播录好的或回看的电视节目。文件由直播来源给出，不经过 MoviePilot 的媒体库：不受应用内播放的开关和版本限制，不查详情，
   /// 也没有上一集、下一集。
-  func play(_ recording: LiveTVRecording, open: @escaping @MainActor () async throws -> LiveTVRecordingFile) {
-    let target = PlaybackTarget.serverItem(serverName: "", itemID: recording.id, fileOnly: true)
+  func play(liveTVFile id: String, open: @escaping @MainActor () async throws -> LiveTVFile) {
+    let target = PlaybackTarget.serverItem(serverName: "", itemID: id, fileOnly: true)
     play(
       media: nil, prewarmRequest: nil, requested: ContinuousClock.now,
       preparing: { [reporter] in

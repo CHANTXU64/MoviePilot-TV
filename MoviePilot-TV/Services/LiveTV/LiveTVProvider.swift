@@ -31,8 +31,9 @@ extension LiveTVProvider {
 
 nonisolated enum LiveTVGuideWindow {
   /// 节目单页面能看到两天后。多留几个小时，到下次更新之前往后翻不会缺一截。
-  static func range(at now: Date) -> Range<Date> {
-    now.addingTimeInterval(-2 * 3600)..<now.addingTimeInterval(LiveGuideAxis.span + 8 * 3600)
+  /// 能回看的频道，播过的节目要留够回看的天数。
+  static func range(at now: Date, replayDays: Int = 0) -> Range<Date> {
+    now.addingTimeInterval(replayDays > 0 ? Double(-replayDays) * 86400 : -2 * 3600)..<now.addingTimeInterval(LiveGuideAxis.span + 8 * 3600)
   }
 }
 
@@ -66,7 +67,7 @@ protocol LiveTVRecorder: Sendable {
   func recordSeries(_ program: LiveTVProgram, on channel: LiveTVChannel) async throws
 
   /// 打开录好的节目，交给点播播放器。
-  func open(_ recording: LiveTVRecording) async throws -> LiveTVRecordingFile
+  func open(_ recording: LiveTVRecording) async throws -> LiveTVFile
 
   /// 取消预约，或停止正在录的。已经录下的部分保留。
   func cancel(_ recording: LiveTVRecording) async throws
@@ -105,7 +106,8 @@ nonisolated struct LiveTVRecording: Hashable, Identifiable, Sendable {
   }
 }
 
-struct LiveTVRecordingFile {
+/// 交给点播播放器的一个文件。
+struct LiveTVFile {
   let connection: any MediaServerConnection
   let item: ServerMediaItem
 }

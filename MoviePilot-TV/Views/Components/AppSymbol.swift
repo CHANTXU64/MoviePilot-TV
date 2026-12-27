@@ -184,6 +184,7 @@ nonisolated enum AppSymbol {
   static let channelList = "list.bullet"
   /// 直播页的「录像」。
   static let recordings = "recordingtape"
+  static let replay = subscriptionHistory
   static let record = "record.circle"
   static let recordSeries = "record.circle.fill"
   static let stopRecording = "stop.circle"
@@ -195,6 +196,7 @@ nonisolated enum AppSymbol {
 
   /// 进度条时间旁的暂停标记，同 Apple TV App（圆圈里两道竖线），与「暂停」同一个图标。
   static let playbackPaused = pause
+  static let returnToLive = skipSegment
   /// 跳过片头、片尾等片段；上一集、下一集用 `previousItem` / `nextItem`。
   static let skipSegment = "forward.end.alt.fill"
   static let seriesSkip = "slider.horizontal.3"

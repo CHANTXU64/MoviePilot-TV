@@ -6,6 +6,7 @@
 // 修改（CHANTXU64，2026-12）：
 // - 左侧加了一列分类；频道长按弹出系统菜单，不再直接收藏。
 // - 去掉类型筛选、触屏的处理和诊断日志；录制标记改为从 `LiveTVRecordings` 读取。
+// - 搜索单独一页，从左侧进入，不在节目单上筛选。
 
 import Observation
 import SwiftUI
@@ -28,11 +29,14 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
   struct Actions {
     var play: (LiveTVChannel) -> Void
     var showDetails: (LiveTVChannel, LiveTVProgram?) -> Void
+    var showReplay: (LiveTVChannel) -> Void
+    var showSearch: () -> Void
     var showRecordings: () -> Void
   }
 
-  /// 左边一列的一项。能录制时「录像」排在分类上面。
+  /// 左边一列的一项。「搜索」和「录像」排在分类上面，不能录制时没有「录像」。
   enum SideItem: Hashable {
+    case search
     case recordings
     case category(LiveTVCategory)
   }
@@ -135,11 +139,12 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
     rulerView.isUserInteractionEnabled = false
 
     model.refreshAxis()
+    model.anchorToLastWatched()
     applyAxis()
     sideItems = currentSideItems
     shownCategory = model.category
     rebuildRows()
-    showFirstChannelIfNeeded()
+    showAnchorChannelIfNeeded()
 
     observeContent()
     observeFavorites()
@@ -185,6 +190,7 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
     if !hasScrolledInitially, gridView.bounds.width > 0 {
       hasScrolledInitially = true
       scrollGrid(to: model.anchorTime)
+      scrollToAnchorChannel()
     }
   }
 
@@ -307,7 +313,7 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
   // MARK: 数据
 
   private var currentSideItems: [SideItem] {
-    (model.store.recordings == nil ? [] : [.recordings]) + model.categories.map(SideItem.category)
+    [.search] + (model.store.recordings == nil ? [] : [.recordings]) + model.categories.map(SideItem.category)
   }
 
   private func observeContent() {
@@ -360,7 +366,7 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
     if axisChanged { applyAxis() }
     rebuildRows()
     reconfigureVisibleCells(in: categoryView)
-    showFirstChannelIfNeeded()
+    showAnchorChannelIfNeeded()
 
     let isSameLineup = !isNewCategory && previous.map(\.channel.id) == rows.map(\.channel.id)
     guard isSameLineup, !axisChanged else {
@@ -400,11 +406,12 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
     }
   }
 
-  /// 焦点还没进来，或者换了分类时，信息条先显示第一个频道，进节目单也落在它上面。
-  private func showFirstChannelIfNeeded() {
-    guard !model.hasEnteredGuide || anchorRow == nil, let first = rows.first else { return }
-    model.anchorChannelID = first.channel.id
-    showHero(row: 0, item: nil)
+  /// 焦点还没进来，或者换了分类时，信息条先显示上次看的频道或第一个频道，进节目单也落在它上面。
+  private func showAnchorChannelIfNeeded() {
+    guard !model.hasEnteredGuide || anchorRow == nil, !rows.isEmpty else { return }
+    let row = anchorRow ?? 0
+    model.anchorChannelID = rows[row].channel.id
+    showHero(row: row, item: nil)
   }
 
   /// `item` 为 nil 时显示频道正在播的节目。
@@ -433,6 +440,8 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
   func prepareForReturnFromPlayer() {
     restoreDeadline = Date().addingTimeInterval(3)
     scrollToAnchorChannel()
+    // 从搜索打开的频道，关闭后焦点不回节目单，信息条不会自己更新。
+    if let row = anchorRow { showHero(row: row, item: nil) }
   }
 
   private func scrollToAnchorChannel() {
@@ -521,6 +530,7 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
     case let cell as LiveGuideCategoryCell:
       guard indexPath.item < sideItems.count else { return }
       switch sideItems[indexPath.item] {
+      case .search: cell.configure("搜索", icon: AppSymbol.search, isCurrent: false)
       case .recordings: cell.configure("录像", icon: AppSymbol.recordings, isCurrent: false)
       case .category(let category): cell.configure(category.title, isCurrent: category == model.category)
       }
@@ -555,12 +565,16 @@ struct LiveGuideContainer: UIViewControllerRepresentable {
   let returnCount: Int
   let onPlay: (LiveTVChannel) -> Void
   let onShowDetails: (LiveTVChannel, LiveTVProgram?) -> Void
+  let onShowReplay: (LiveTVChannel) -> Void
+  let onShowSearch: () -> Void
   let onShowRecordings: () -> Void
 
   final class Coordinator {
     nonisolated deinit {}
     var onPlay: (LiveTVChannel) -> Void = { _ in }
     var onShowDetails: (LiveTVChannel, LiveTVProgram?) -> Void = { _, _ in }
+    var onShowReplay: (LiveTVChannel) -> Void = { _ in }
+    var onShowSearch: () -> Void = {}
     var onShowRecordings: () -> Void = {}
     var returnCount = 0
   }
@@ -574,7 +588,7 @@ struct LiveGuideContainer: UIViewControllerRepresentable {
       model: model,
       actions: .init(
         play: { coordinator.onPlay($0) }, showDetails: { coordinator.onShowDetails($0, $1) },
-        showRecordings: { coordinator.onShowRecordings() }))
+        showReplay: { coordinator.onShowReplay($0) }, showSearch: { coordinator.onShowSearch() }, showRecordings: { coordinator.onShowRecordings() }))
   }
 
   func updateUIViewController(
@@ -583,6 +597,8 @@ struct LiveGuideContainer: UIViewControllerRepresentable {
     let coordinator = context.coordinator
     coordinator.onPlay = onPlay
     coordinator.onShowDetails = onShowDetails
+    coordinator.onShowReplay = onShowReplay
+    coordinator.onShowSearch = onShowSearch
     coordinator.onShowRecordings = onShowRecordings
     controller.runsClock = isActive
     if coordinator.returnCount != returnCount {

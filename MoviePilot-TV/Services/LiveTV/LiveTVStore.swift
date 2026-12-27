@@ -275,18 +275,20 @@ final class LiveTVStore {
   }
 }
 
-/// 收藏的频道，按账号保存。
+/// 收藏的频道和上次看的频道，按账号保存。
 @MainActor
 @Observable
 final class LiveTVFavorites {
   nonisolated deinit {}
 
   private(set) var ids: Set<String>
+  @ObservationIgnored private(set) var lastWatchedID: String?
   @ObservationIgnored private let apiService: APIService
 
   init(apiService: APIService) {
     self.apiService = apiService
     ids = Set(apiService.accountData.decoded([String].self, for: .liveTVFavorites) ?? [])
+    lastWatchedID = apiService.accountData.decoded(String.self, for: .liveTVLastChannel)
   }
 
   func contains(_ channel: LiveTVChannel) -> Bool { ids.contains(channel.id) }
@@ -294,5 +296,12 @@ final class LiveTVFavorites {
   func toggle(_ channel: LiveTVChannel) {
     if ids.remove(channel.id) == nil { ids.insert(channel.id) }
     apiService.accountData.save(ids.sorted(), for: .liveTVFavorites)
+  }
+
+  /// 出了画面才记，路过和播不了的频道不算。
+  func recordWatched(_ channel: LiveTVChannel) {
+    guard channel.id != lastWatchedID else { return }
+    lastWatchedID = channel.id
+    apiService.accountData.save(channel.id, for: .liveTVLastChannel)
   }
 }

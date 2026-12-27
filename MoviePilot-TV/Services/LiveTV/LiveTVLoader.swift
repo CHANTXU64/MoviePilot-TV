@@ -45,8 +45,16 @@ nonisolated struct LiveTVLoader: Sendable {
     in file: URL, for channels: [LiveTVChannel], now: Date
   ) throws -> [String: [LiveTVProgram]] {
     let matcher = LiveTVGuideMatcher(channels: channels)
+    let replayDays = channels.reduce(into: [:]) { $0[$1.id] = $1.replay?.rule.days }
     let guide = try XMLTVGuideParser.parse(
-      contentsOf: file, window: LiveTVGuideWindow.range(at: now), wants: matcher.wants)
-    return matcher.matches(in: guide.channels).compactMapValues { guide.programs[$0] }
+      contentsOf: file, window: LiveTVGuideWindow.range(at: now, replayDays: replayDays.values.max() ?? 0),
+      wants: matcher.wants)
+    var result: [String: [LiveTVProgram]] = [:]
+    for (channelID, guideID) in matcher.matches(in: guide.channels) {
+      let start = LiveTVGuideWindow.range(at: now, replayDays: replayDays[channelID] ?? 0).lowerBound
+      let programs = guide.programs[guideID]?.filter { $0.end > start } ?? []
+      if !programs.isEmpty { result[channelID] = programs }
+    }
+    return result
   }
 }

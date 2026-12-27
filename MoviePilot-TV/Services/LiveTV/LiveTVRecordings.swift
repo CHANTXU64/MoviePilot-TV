@@ -81,7 +81,7 @@ final class LiveTVRecordings {
 
   var rules: [LiveTVSeriesRule] { loadedRules.filter { !removedRuleIDs.contains($0.id) } }
 
-  func open(_ recording: LiveTVRecording) async throws -> LiveTVRecordingFile { try await recorder.open(recording) }
+  func open(_ recording: LiveTVRecording) async throws -> LiveTVFile { try await recorder.open(recording) }
 
   /// 取消预约，或停止正在录的。
   func cancel(_ recording: LiveTVRecording) {

@@ -14,7 +14,10 @@ struct LiveTVView: View {
   /// 详情里按了观看，等详情收起再打开播放器。
   @State private var channelAfterDetails: LiveTVChannel?
   @State private var playerReturnCount = 0
-  @State private var showsRecordings = false
+  @State private var page: Page?
+
+  /// 从节目单打开的页面。
+  private enum Page: Hashable { case search, recordings, replay(LiveTVChannel) }
 
   private struct ProgramSelection: Identifiable {
     let id = UUID()
@@ -29,7 +32,7 @@ struct LiveTVView: View {
   }
 
   private var isActive: Bool { isSelected && scenePhase == .active && player == nil }
-  private var isShowing: Bool { isActive && !showsRecordings }
+  private var isShowing: Bool { isActive && page == nil }
 
   private struct RecordingsLoad: Equatable {
     let isShowing: Bool
@@ -41,8 +44,12 @@ struct LiveTVView: View {
       content
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(AppBackground())
-        .navigationDestination(isPresented: $showsRecordings) {
-          LiveTVRecordingsView(store: store, isActive: isActive)
+        .navigationDestination(item: $page) { page in
+          switch page {
+          case .search: LiveTVSearchView(store: store, onPlay: play)
+          case .recordings: LiveTVRecordingsView(store: store, isActive: isActive)
+          case .replay(let channel): LiveTVReplayView(store: store, channel: channel)
+          }
         }
     }
     .task(id: RecordingsLoad(isShowing: isShowing, recordings: store.recordings.map(ObjectIdentifier.init))) {
@@ -83,12 +90,12 @@ struct LiveTVView: View {
     }
     .onChange(of: store.recordings == nil) { _, isUnavailable in
       // 在设置里换成了不能录制的来源。
-      if isUnavailable { showsRecordings = false }
+      if isUnavailable, page == .recordings { page = nil }
     }
     .onReceive(apiService.navigationResets) { _ in
       channelAfterDetails = nil
       details = nil
-      showsRecordings = false
+      page = nil
       closePlayer()
     }
   }
@@ -101,7 +108,7 @@ struct LiveTVView: View {
         LiveGuideContainer(
           model: guide, isActive: isShowing, returnCount: playerReturnCount, onPlay: play,
           onShowDetails: { details = ProgramSelection(channel: $0, program: $1) },
-          onShowRecordings: { showsRecordings = true }
+          onShowReplay: { page = .replay($0) }, onShowSearch: { page = .search }, onShowRecordings: { page = .recordings }
         )
         .ignoresSafeArea(edges: [.bottom, .trailing])
       }
@@ -132,9 +139,7 @@ struct LiveTVView: View {
     guard let model = player else { return }
     model.close()
     // 播放时可能换过台、换过分类，节目单跟着停在正在看的频道上。
-    let isListed = guide.channels(in: model.category).contains { $0.id == model.channel.id }
-    guide.category = isListed ? model.category : .all
-    guide.anchorChannelID = model.channel.id
+    guide.anchor(to: model.channel.id, in: model.category)
     guide.anchor = .live
     playerReturnCount += 1
     player = nil

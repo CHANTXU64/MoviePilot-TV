@@ -229,10 +229,10 @@ struct EmbyLiveTVRecorder: LiveTVRecorder {
     }
   }
 
-  func open(_ recording: LiveTVRecording) async throws -> LiveTVRecordingFile {
+  func open(_ recording: LiveTVRecording) async throws -> LiveTVFile {
     try await access.read(.readItem) { connection in
       guard let item = try await connection.item(id: recording.id, timeout: nil) else { throw LiveTVSourceError.notFound }
-      return LiveTVRecordingFile(connection: connection, item: item.kind == .other ? Self.video(item) : item)
+      return LiveTVFile(connection: connection, item: item.kind == .other ? Self.video(item) : item)
     }
   }
 

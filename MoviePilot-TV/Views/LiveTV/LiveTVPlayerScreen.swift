@@ -99,6 +99,7 @@ final class LiveTVPlayerController: UIViewController {
     case .upArrow: .up
     case .downArrow: .down
     case .leftArrow: .left
+    case .rightArrow: .right
     case .pageUp: .pageUp
     case .pageDown: .pageDown
     case .select: .select
@@ -121,12 +122,14 @@ final class LiveTVPlayerController: UIViewController {
   }
 
   override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+    model.keyDidEnd()
     let remaining = presses.subtracting(handledPresses)
     handledPresses.subtract(presses)
     if !remaining.isEmpty { super.pressesEnded(remaining, with: event) }
   }
 
   override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+    model.keyDidEnd()
     let remaining = presses.subtracting(handledPresses)
     handledPresses.subtract(presses)
     if !remaining.isEmpty { super.pressesCancelled(remaining, with: event) }
@@ -222,30 +225,40 @@ private struct LiveTVFailureView: View {
   }
 }
 
-/// 屏幕底部的频道和节目。换台时只看信息，按确认键呼出时上面多一排按钮。
+/// 屏幕底部的频道和节目。换台时只看信息，按确认键呼出时上面多一排按钮，下面多一条进度条。
 private struct LiveTVInfoBar: View {
   let model: LiveTVPlayerModel
 
-  private enum Control: Hashable { case channels, favorite, stream, audio }
+  private enum Control: Hashable { case channels, favorite, stream, audio, live, timeline }
   @FocusState private var focused: Control?
 
   var body: some View {
     VStack(alignment: .leading, spacing: 28) {
       if model.overlay == .controls {
-        controls.transition(.opacity)
+        controls.focusSection().transition(.opacity)
       }
-      TimelineView(.periodic(from: .now, by: 30)) { context in
-        info(now: context.date)
+      TimelineView(.periodic(from: .now, by: model.overlay == .controls ? 1 : 30)) { context in
+        let position = model.pendingChannel == nil ? model.position(at: context.date) : context.date
+        VStack(spacing: 24) {
+          info(now: context.date, position: position)
+          if model.overlay == .controls { timeline(now: context.date, position: position) }
+        }
+        .padding(28)
+        .playerGlass(in: RoundedRectangle(cornerRadius: 40, style: .continuous))
       }
     }
-    .onChange(of: focused) { _, item in model.controlsFocusDidChange(isOnControls: item != nil) }
+    .defaultFocus($focused, .timeline)
+    .onChange(of: focused) { _, item in
+      model.controlsFocusDidChange(isOnControls: item != nil, isOnTimeline: item == .timeline)
+    }
   }
 
-  private func info(now: Date) -> some View {
+  /// `position` 是画面上的内容播出的时刻，倒退之后显示那时的节目。
+  private func info(now: Date, position: Date) -> some View {
     let channel = model.displayedChannel
     let store = model.guide.store
-    let program = store.program(on: channel.id, at: now)
-    let next = store.nextProgram(on: channel.id, after: now)
+    let program = store.program(on: channel.id, at: position)
+    let next = store.nextProgram(on: channel.id, after: position)
     return HStack(spacing: 32) {
       if model.zapDirection != 0 {
         Image(systemName: model.zapDirection > 0 ? AppSymbol.sortAscending : AppSymbol.sortDescending)
@@ -258,14 +271,16 @@ private struct LiveTVInfoBar: View {
           .font(.body)
           .foregroundStyle(program == nil ? .secondary : .primary)
           .lineLimit(1)
-        if let program {
-          HStack(spacing: 20) {
-            Text(LiveTVTimeText.range(program, now: now)).monospacedDigit()
-            LiveTVProgressBar(program: program, now: now).frame(width: 280)
+        HStack(spacing: 20) {
+          if let program { Text(LiveTVTimeText.range(program, now: now)).monospacedDigit() }
+          if model.overlay == .controls {
+            status(behind: now.timeIntervalSince(position))
+          } else if let program {
+            LiveTVProgressBar(program: program, now: position).frame(width: 280)
           }
-          .font(.caption)
-          .foregroundStyle(.secondary)
         }
+        .font(.caption)
+        .foregroundStyle(.secondary)
       }
       Spacer(minLength: 24)
       if let next {
@@ -277,10 +292,49 @@ private struct LiveTVInfoBar: View {
         .frame(maxWidth: 480, alignment: .trailing)
       }
     }
-    .padding(28)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .playerGlass(in: RoundedRectangle(cornerRadius: 40, style: .continuous))
     .accessibilityElement(children: .combine)
+  }
+
+  private func status(behind: TimeInterval) -> some View {
+    HStack(spacing: 12) {
+      if model.isPaused { Image(systemName: AppSymbol.playbackPaused).accessibilityLabel("已暂停") }
+      if behind >= 1 {
+        Text("比直播晚 \(Duration.seconds(behind).formatted(.time(pattern: .minuteSecond)))").monospacedDigit()
+      } else {
+        Text("直播")
+          .fontWeight(.semibold)
+          .foregroundStyle(.white)
+          .padding(.horizontal, 12)
+          .padding(.vertical, 2)
+          .background(.red, in: Capsule())
+      }
+    }
+  }
+
+  private func timeline(now: Date, position: Date) -> some View {
+    let rail = LiveTVRail(
+      programs: model.guide.store.programs[model.channel.id] ?? [], position: position,
+      depth: model.timeshift?.depth ?? 0, now: now)
+    return VStack(spacing: 8) {
+      // 和点播一样，暂停后才能用手指滑动。
+      SliderContainer(
+        value: Binding(get: { rail.playhead * 100 }, set: { model.seek(to: rail.date(at: $0 / 100)) }), total: 100,
+        isScrollingEnabled: model.isPaused && model.timeshift != nil
+      )
+      .sliderContainerStyle(LiveTVRailStyle(rail: rail))
+      .frame(height: 30)
+      .focused($focused, equals: .timeline)
+      .accessibilityLabel("直播进度")
+      HStack {
+        Text(LiveTVTimeText.clock(rail.start))
+        Spacer()
+        Text(LiveTVTimeText.clock(rail.end))
+      }
+      .font(.caption)
+      .monospacedDigit()
+      .foregroundStyle(.secondary)
+    }
   }
 
   private var controls: some View {
@@ -317,16 +371,17 @@ private struct LiveTVInfoBar: View {
         .focused($focused, equals: .audio)
       }
       Spacer()
-      Text("按上、下键换台")
-        .font(.caption)
-        .padding(.horizontal, 24)
-        .padding(.vertical, 12)
-        .playerGlass(in: Capsule())
-        .accessibilityHidden(true)
+      if model.isBehindLive {
+        Button("回到直播", systemImage: AppSymbol.returnToLive) {
+          // 回到直播后这个按钮就没有了，焦点先回进度条。
+          focused = .timeline
+          model.returnToLive()
+        }
+        .focused($focused, equals: .live)
+      }
     }
     .menuStyle(.button)
     .buttonStyle(.playerGlass)
-    .defaultFocus($focused, .channels)
   }
 }
 

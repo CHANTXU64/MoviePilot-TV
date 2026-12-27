@@ -101,8 +101,9 @@ extension LiveGuideViewController {
       }
       return
     }
+    let isFirstEntry = !model.hasEnteredGuide
     model.hasEnteredGuide = true
-    if correctsReturnLanding(in: collectionView, landed: indexPath) { return }
+    if correctsLanding(in: collectionView, landed: indexPath, isFirstEntry: isFirstEntry) { return }
 
     if collectionView === channelView {
       // 频道列滚动时网格记住的格子已经不在这一行；关掉记忆，往右才会落在旁边这个频道上。
@@ -180,14 +181,14 @@ extension LiveGuideViewController {
     collectionView.indexPathsForVisibleItems.first { collectionView.cellForItem(at: $0)?.isFocused == true }
   }
 
-  // MARK: 从播放器回来
+  // MARK: 第一次进来和从播放器回来
 
-  /// 系统按位置还原焦点，不问 indexPathForPreferredFocusedView，常差几个频道。这时焦点已经在格子上，
+  /// 系统按位置放焦点，不问 indexPathForPreferredFocusedView，常差几个频道。这时焦点已经在格子上，
   /// 再请求一次更新就会按选中的频道重新落。校正期间不记这次错误的落点，返回 true。
-  private func correctsReturnLanding(in collectionView: UICollectionView, landed: IndexPath) -> Bool {
-    guard let deadline = restoreDeadline else { return false }
+  private func correctsLanding(in collectionView: UICollectionView, landed: IndexPath, isFirstEntry: Bool) -> Bool {
+    let isReturning = restoreDeadline.map { Date() < $0 } ?? false
     restoreDeadline = nil
-    guard Date() < deadline, let wanted = indexPathForPreferredFocusedView(in: collectionView), wanted != landed
+    guard isReturning || isFirstEntry, let wanted = indexPathForPreferredFocusedView(in: collectionView), wanted != landed
     else { return false }
     let remembers = collectionView.remembersLastFocusedIndexPath
     collectionView.remembersLastFocusedIndexPath = false
@@ -203,6 +204,7 @@ extension LiveGuideViewController {
     if collectionView === categoryView {
       guard indexPath.item < sideItems.count else { return }
       switch sideItems[indexPath.item] {
+      case .search: actions.showSearch()
       case .recordings: actions.showRecordings()
       case .category(let category): select(category: category)
       }
@@ -233,13 +235,14 @@ extension LiveGuideViewController {
     let channel = rows[row].channel
     let favorites = model.favorites
     let isFavorite = favorites.contains(channel)
+    let showReplay = actions.showReplay
     return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
-      UIMenu(children: [
-        UIAction(
-          title: isFavorite ? "取消收藏" : "收藏",
-          image: UIImage(systemName: isFavorite ? AppSymbol.removeFavorite : AppSymbol.favorite)
-        ) { _ in favorites.toggle(channel) },
-      ])
+      let favorite = UIAction(
+        title: isFavorite ? "取消收藏" : "收藏",
+        image: UIImage(systemName: isFavorite ? AppSymbol.removeFavorite : AppSymbol.favorite)
+      ) { _ in favorites.toggle(channel) }
+      let replay = UIAction(title: "回看", image: UIImage(systemName: AppSymbol.replay)) { _ in showReplay(channel) }
+      return UIMenu(children: channel.replay == nil ? [favorite] : [replay, favorite])
     }
   }
 }

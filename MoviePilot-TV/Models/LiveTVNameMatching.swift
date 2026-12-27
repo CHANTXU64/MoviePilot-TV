@@ -39,6 +39,9 @@ nonisolated enum LiveTVNameMatching {
     return "cctv\(number)\(match.2 ?? "")\(match.3 ?? "")\(region)"
   }
 
+  /// 搜索频道时比较用的写法。不管大小写、空格、横线和繁简体：搜「cctv1」能找到「CCTV-1 综合」。
+  static func searchKey(for text: String) -> String { compact(fold(text)) }
+
   /// 全角转半角、繁体转简体、小写，「plus」写成「+」。
   private static func fold(_ name: String) -> String {
     let half = name.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? name

@@ -17,17 +17,20 @@ nonisolated enum M3UPlaylistParser {
     var channels: [LiveTVChannel] = []
     var positions: [String: Int] = [:]
     var entry: Entry?
+    var replayDefaults: [String: String] = [:]
 
     for rawLine in text.split(whereSeparator: \.isNewline) {
       let line = rawLine.trimmingPrefix("\u{FEFF}").trimmingCharacters(in: .whitespaces)
       if line.isEmpty { continue }
       if let rest = line.removingTag("#EXTM3U") {
         let values = attributes(in: rest).values
+        replayDefaults = values.filter { $0.key.hasPrefix("catchup") }
         let addresses = ["x-tvg-url", "url-tvg", "tvg-url"].compactMap { values[$0] }.first ?? ""
         guideURLs += addresses.split(separator: ",").compactMap { LiveTVPlaylistAddress.url(from: String($0)) }
       } else if let rest = line.removingTag("#EXTINF:") {
         let (values, name) = attributes(in: rest)
         entry = Entry(values: values, name: name)
+        entry?.replay = LiveTVReplay(attributes: replayDefaults.merging(values) { _, own in own })
       } else if let rest = line.removingTag("#EXTGRP:") {
         if entry?.group == nil { entry?.group = nonEmpty(String(rest)) }
       } else if let rest = line.removingTag("#EXTVLCOPT:") {
@@ -35,8 +38,9 @@ nonisolated enum M3UPlaylistParser {
         if parts.count == 2 { entry?.setHeader(String(parts[0]), String(parts[1])) }
       } else if !line.hasPrefix("#"), let current = entry {
         entry = nil
-        guard let name = current.name, let stream = stream(from: line, headers: current.headers, baseURL: baseURL)
+        guard let name = current.name, var stream = stream(from: line, headers: current.headers, baseURL: baseURL)
         else { continue }
+        stream.replay = current.replay
         let id = "\(current.group ?? "")\u{1F}\(LiveTVNameMatching.keys(for: name).exact)"
         if let position = positions[id] {
           if !channels[position].streams.contains(where: { $0.url == stream.url }) {
@@ -61,6 +65,7 @@ nonisolated enum M3UPlaylistParser {
     var guideID: String?
     var guideName: String?
     var headers: [String: String] = [:]
+    var replay: LiveTVReplay?
 
     init(values: [String: String], name: String) {
       guideID = values["tvg-id"].flatMap(nonEmpty)

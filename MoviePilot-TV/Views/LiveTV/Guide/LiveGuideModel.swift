@@ -5,7 +5,7 @@
 //
 // 修改（CHANTXU64，2026-12）：
 // - 频道和节目来自用户填的播放列表和节目单，不再向 Jellyfin 分页读取。
-// - 筛选换成左侧的分类（收藏、全部、各分组）；去掉类型筛选和搜索；录制移到 `LiveTVRecordings`。
+// - 筛选换成左侧的分类（收藏、全部、各分组）；去掉类型筛选；搜索移到 `LiveTVSearchView`，录制移到 `LiveTVRecordings`。
 
 import Foundation
 import Observation
@@ -63,6 +63,20 @@ final class LiveGuideModel {
     case .all: store.channels
     case .group(let name): store.channels.filter { $0.groups.contains(name) }
     }
+  }
+
+  /// 停在这个频道上。它不在 `category` 里（比如刚取消收藏）时改看「全部」。
+  func anchor(to channelID: String, in category: LiveTVCategory) {
+    let isListed = channels(in: category).contains { $0.id == channelID }
+    if !isListed || category != self.category { self.category = isListed ? category : .all }
+    anchorChannelID = channelID
+  }
+
+  /// 打开直播时停在上次看的频道。频道已经没有了就照旧从第一个开始。
+  func anchorToLastWatched() {
+    guard anchorChannelID == nil, let id = favorites.lastWatchedID, store.channels.contains(where: { $0.id == id })
+    else { return }
+    anchor(to: id, in: category)
   }
 
   /// 收藏过的频道可能已经不在播放列表里。

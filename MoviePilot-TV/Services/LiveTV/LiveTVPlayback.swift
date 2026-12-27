@@ -7,11 +7,20 @@ nonisolated struct LiveTVAudioTrack: Identifiable, Equatable, Sendable {
   let title: String
 }
 
+/// 直播能往回倒多少，都按整秒算。
+nonisolated struct LiveTVTimeshift: Equatable, Sendable {
+  /// 画面比直播晚多少秒。
+  let behind: TimeInterval
+  /// 最多能倒回多少秒。
+  let depth: TimeInterval
+}
+
 nonisolated enum LiveTVPlaybackEvent: Equatable, Sendable {
   /// 画面已经可以显示。
   case ready
   case paused(Bool)
   case audioTracks([LiveTVAudioTrack], selected: Int?)
+  case timeshift(LiveTVTimeshift?)
   /// 播不下去了。`failure` 为 nil 时是直播源断开、需要重新连接。
   case stopped(PlaybackFailure?)
 }
@@ -27,6 +36,8 @@ protocol LiveTVPlayback: AnyObject {
   func load(_ lease: LiveTVLease, audioTrackID: Int?)
   func play()
   func pause()
+  /// 跳到比直播晚这么多秒的地方，0 是回到直播。
+  func seek(behindLive seconds: TimeInterval) async
   func stop()
 }
 
@@ -44,6 +55,7 @@ final class LiveTVEnginePlayback: LiveTVPlayback {
   private var generation = 0
   /// 这次载入已经交给引擎。在那之前收到的还是上一个频道的信号。
   private var isHandedToEngine = false
+  private var timeshift: LiveTVTimeshift?
 
   init() {
     do {
@@ -63,6 +75,8 @@ final class LiveTVEnginePlayback: LiveTVPlayback {
     receive(engine.$isAwaitingDisplaySwitch) { $0.stateDidChange() }
     receive(engine.$audioTracks) { $0.audioTracksDidChange() }
     receive(engine.$activeAudioTrackIndex) { $0.audioTracksDidChange() }
+    // 引擎每次先更新能倒回的范围，最后才更新这个。
+    receive(engine.clock.$behindLiveSeconds) { $0.timeshiftDidChange() }
   }
 
   /// 引擎在赋值前发出新值，等到下一轮再读引擎的当前状态。
@@ -88,7 +102,7 @@ final class LiveTVEnginePlayback: LiveTVPlayback {
     guard let engine else { return }
     switch engine.state {
     case .playing, .paused, .seeking:
-      post(.paused(engine.state == .paused))
+      if engine.state != .seeking { post(.paused(engine.state == .paused)) }
       if engine.hasFirstFrameReadyForDisplay, !engine.isAwaitingDisplaySwitch { post(.ready) }
     case .error(let message):
       post(.stopped(Self.failure(engine.errorInfo, message: message)))
@@ -108,6 +122,19 @@ final class LiveTVEnginePlayback: LiveTVPlayback {
     post(.audioTracks(tracks, selected: engine.activeAudioTrackIndex))
   }
 
+  /// 引擎一秒更新好几次，整秒变了才通知。
+  private func timeshiftDidChange() {
+    guard let clock = engine?.clock else { return }
+    let next = clock.seekableLiveRange.map {
+      LiveTVTimeshift(
+        behind: clock.isAtLiveEdge ? 0 : clock.behindLiveSeconds.rounded(),
+        depth: ($0.upperBound - $0.lowerBound).rounded(.down))
+    }
+    guard next != timeshift else { return }
+    timeshift = next
+    post(.timeshift(next))
+  }
+
   private static func failure(_ info: PlaybackErrorInfo?, message: String) -> PlaybackFailure {
     PlaybackFailure(
       kind: info?.kind.rawValue, underlyingDomain: info?.underlyingDomain, underlyingCode: info?.underlyingCode,
@@ -123,6 +150,7 @@ final class LiveTVEnginePlayback: LiveTVPlayback {
   func clear() {
     generation += 1
     isHandedToEngine = false
+    timeshift = nil
     loadTask?.cancel()
     // 新频道接上之前引擎还留着旧的，不先暂停会一直有声音。
     engine?.pause()
@@ -141,7 +169,8 @@ final class LiveTVEnginePlayback: LiveTVPlayback {
       httpHeaders: lease.headers,
       matchContentEnabled: DisplayModeGate.currentDisplay?.isDisplayCriteriaMatchingEnabled ?? true,
       audioBridgeMode: PlaybackPreferences.losslessSurroundAudio ? .lossless : .surroundCompat,
-      isLive: true)
+      isLive: true,
+      dvrWindowSeconds: LiveTVRail.window)
     let generation = generation
     loadTask = Task {
       guard !Task.isCancelled else { return }
@@ -159,6 +188,16 @@ final class LiveTVEnginePlayback: LiveTVPlayback {
 
   func play() { engine?.play() }
   func pause() { engine?.pause() }
+
+  func seek(behindLive seconds: TimeInterval) async {
+    guard let engine, let range = engine.clock.seekableLiveRange else { return }
+    if seconds < 2 {
+      await engine.seekToLiveEdge()
+    } else {
+      await engine.seek(to: max(range.lowerBound, range.upperBound - seconds))
+    }
+    timeshiftDidChange()
+  }
 
   func stop() {
     generation += 1

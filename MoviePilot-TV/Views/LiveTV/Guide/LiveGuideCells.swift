@@ -28,13 +28,15 @@ enum LiveTVTimeText {
 
   /// 录像可能是很久以前的，写出日期。
   static func date(_ start: Date, to end: Date?) -> String {
+    "\(day(start)) \(clock(start))" + (end.map { "–\(clock($0))" } ?? "")
+  }
+
+  static func day(_ date: Date) -> String {
     let calendar = Calendar.current
-    let day =
-      if calendar.isDateInToday(start) { "今天" }
-      else if calendar.isDateInYesterday(start) { "昨天" }
-      else if calendar.isDateInTomorrow(start) { "明天" }
-      else { dateFormatter.string(from: start) }
-    return "\(day) \(clock(start))" + (end.map { "–\(clock($0))" } ?? "")
+    return if calendar.isDateInToday(date) { "今天" }
+      else if calendar.isDateInYesterday(date) { "昨天" }
+      else if calendar.isDateInTomorrow(date) { "明天" }
+      else { dateFormatter.string(from: date) }
   }
 
   /// 不是今天的节目带上星期。
