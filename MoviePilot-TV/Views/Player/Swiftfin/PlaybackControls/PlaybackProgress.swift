@@ -103,7 +103,10 @@ extension VideoPlayer.PlaybackControls {
             }
             .sliderContainerStyle(CapsuleSliderStyle(
                 showsProgressWhenUnfocused: false,
-                partRanges: viewState.progressTimeline?.ranges ?? []
+                partRanges: viewState.progressTimeline?.ranges ?? [],
+                currentPart: viewState.progressTimeline?.index,
+                segments: isScrubbing ? [] : mediaSession.segments.visibleSegments,
+                fileDuration: mediaSession.runtime?.seconds
             ))
             .frame(height: sliderHeight)
             .foregroundStyle(mediaSession.canSeek ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))

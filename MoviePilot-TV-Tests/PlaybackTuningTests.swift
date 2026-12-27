@@ -103,6 +103,8 @@ final class PlaybackTuningTests: XCTestCase {
     XCTAssertTrue(marked(.inAppPlayback))
     XCTAssertFalse(marked(.subtitleMode))
     XCTAssertFalse(marked(.audioLanguage))
+    XCTAssertFalse(marked(.skip(.intro)))
+    XCTAssertFalse(marked(.skip(.credits)))
   }
 
   func testSettingsPersistAndReloadForTheNextLoad() {

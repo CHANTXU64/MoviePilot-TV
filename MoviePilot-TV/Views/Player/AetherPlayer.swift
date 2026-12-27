@@ -238,7 +238,7 @@ final class AetherPlayer {
     case failed(PlaybackFailure)
     /// 包含引擎接到的系统拖动和应用内跳转。
     case seekStarted
-    /// 暂停时落点之后不一定马上有时钟采样。只供故障恢复，不计入连续观看时间。
+    /// 暂停时落点之后不一定马上有时钟采样。供故障恢复与手动片段操作使用，不计入连续观看时间。
     case seekLanded(Double)
     /// 已出画面且未处于跳转中的位置。同步交给进度上报，退出时可以读到最后一次采样。
     case positionConfirmed(Double, isPlaying: Bool)
@@ -731,6 +731,7 @@ final class AetherPlayer {
     @ObservationIgnored var installHeadersForTesting: (([String: String]) -> RequestHeaderUpdateOutcome)?
     @ObservationIgnored var reloadHeadersForTesting: (() async throws -> Void)?
     @ObservationIgnored var restoreVideoForTesting: ((Bool) async throws -> Void)?
+    @ObservationIgnored var seekRequestForTesting: (@MainActor (Double) async -> Void)?
     var hasDownloadedSubtitleForTesting: Bool { active.downloadedSubtitle != nil }
   #endif
   @ObservationIgnored private var resumeTask: Task<Void, Never>?
@@ -1830,6 +1831,9 @@ final class AetherPlayer {
 
   /// 跳到 `seconds`，等跳转落定（或被拒、卡住、被取代）后返回是否成功。一次只等一个跳转。
   func seek(to seconds: Double, discChapterID: Int? = nil) async -> Bool {
+    #if TESTING
+      if let seekRequestForTesting { return await seek(to: seconds, request: seekRequestForTesting) }
+    #endif
     guard let engine else { return false }
     if let discChapterID {
       // 引擎会根据播放管线校正章节起点。无效编号没有跳转事件，不进入等待。

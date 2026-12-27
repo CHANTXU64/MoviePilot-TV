@@ -205,7 +205,7 @@ nonisolated extension MoviePilotMediaItem {
     }
   }
 
-  private static func serverChapters(_ list: [Chapter]?) -> [ServerChapter] {
+  static func serverChapters(_ list: [Chapter]?) -> [ServerChapter] {
     (list ?? []).compactMap { chapter in
       guard chapter.start_ms >= 0 else { return nil }
       return ServerChapter(name: chapter.title, startSeconds: chapter.start_ms / 1000)

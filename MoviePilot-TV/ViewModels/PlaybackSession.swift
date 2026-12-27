@@ -237,14 +237,19 @@ final class PlaybackSession: Identifiable {
 
   private var currentSeconds: Double { mainProgress.position }
 
+  /// 跳转后已落定、尚未计入观看进度的位置。暂停时可能没有下一次时钟采样。
+  var positionAfterSeek: Double? {
+    guard case .afterSeek(_, let latest) = viewingState else { return nil }
+    return latest
+  }
+
   private var recoveryPosition: Double {
     if isPlayingSecondaryTitle, let player {
       // 光盘重开时引擎先把时钟清零，副标题第一次确认位置前沿用请求的落点。
       let time = mainProgress.disc?.secondaryPosition ?? player.loadedStartTime ?? player.position
       return time.isFinite ? max(0, time) : 0
     }
-    if case .afterSeek(_, let latest?) = viewingState { return latest }
-    return currentSeconds
+    return positionAfterSeek ?? currentSeconds
   }
 
   /// 首帧前退出时，继续使用起播位置作为观看进度。
@@ -623,6 +628,13 @@ final class PlaybackSession: Identifiable {
     func watchProgress(at position: Double) -> WatchProgress { watchUpdate(at: position).progress }
   #endif
 
+  /// 用本次播放采样判断，片尾动作和进度上报收到同一采样的先后顺序不影响结果。
+  func canAdoptPlayingPosition(_ position: Double) -> Bool {
+    guard case .afterSeek(let first, _) = viewingState else { return true }
+    guard let first else { return false }
+    return position - first >= Self.minimumPlaybackAfterSeek
+  }
+
   private func confirmViewingPosition(_ position: Double, isPlaying: Bool) {
     let returningToMain = mainProgress.isAwayFromMainTitle
     if returningToMain {
@@ -637,8 +649,8 @@ final class PlaybackSession: Identifiable {
     if case .afterSeek(let firstPlayingPosition, _) = viewingState {
       // 跳转后连续播满一小段才采用新位置，落在片尾里也一样：跳到片尾看几秒就退出、拖到最后几秒直接播完，
       // 都保留跳转前的进度；跳过尾声后接着看下去（含看完片尾）照常算看完。
-      let first = isPlaying ? min(firstPlayingPosition ?? position, position) : firstPlayingPosition
-      guard isPlaying, let first, position - first >= Self.minimumPlaybackAfterSeek else {
+      guard isPlaying, canAdoptPlayingPosition(position) else {
+        let first = isPlaying ? min(firstPlayingPosition ?? position, position) : firstPlayingPosition
         viewingState = .afterSeek(firstPlayingPosition: first, latestPosition: position)
         return
       }

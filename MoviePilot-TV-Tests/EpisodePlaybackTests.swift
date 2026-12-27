@@ -336,7 +336,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
     let commonRows: [SystemViewModel.PlaybackSettingRow] = [
       .inAppPlayback, .upscalesFullHDVideo, .anime4K, .preferAtmos, .losslessSurroundAudio, .trueHD,
         .fastStart, .audioLanguage, .subtitleLanguage,
-      .subtitleMode, .defaultTextStyle, .clearTrackMemory, .clearVersionMemory,
+      .subtitleMode, .defaultTextStyle, .skip(.intro), .skip(.credits), .clearTrackMemory, .clearVersionMemory,
     ]
     for admin in [true, false] {
       let account = playback(BackendVersion("v3.3.2").pending, admin: admin)
@@ -360,7 +360,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
       SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: true, supportsTrueHD: true),
       [.inAppPlayback, .upscalesFullHDVideo, .anime4K, .preferAtmos, .losslessSurroundAudio, .trueHD,
         .fastStart, .audioLanguage, .subtitleLanguage,
-        .subtitleMode, .defaultTextStyle, .clearTrackMemory, .clearVersionMemory])
+        .subtitleMode, .defaultTextStyle, .skip(.intro), .skip(.credits), .clearTrackMemory, .clearVersionMemory])
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: false, supportsTrueHD: true),
       [.inAppPlayback],
@@ -1068,6 +1068,9 @@ final class EpisodeQueueTimingTests: XCTestCase {
     try await waitUntil { host.source.isWaiting(.next("e2")) }
     host.source.answer(.next("e2"), with: .episode(episode("e4"), skippedMissing: true))
     try await waitUntil { queue.nextNeedsRecheck }
+    let playbackQueue: any MediaPlayerQueue = queue
+    XCTAssertEqual(playbackQueue.nextItem?.item.id, "e4")
+    XCTAssertNil(playbackQueue.confirmedNextItem)
 
     // 播完后正在重新查下一集，用户在队列里手动选了第 5 集。
     let lookup = Task { await queue.lookUpNext() }
@@ -1081,6 +1084,7 @@ final class EpisodeQueueTimingTests: XCTestCase {
     guard case .play(let late) = await lookup.value else { return XCTFail("查询本身照常返回第 2 集的下一集") }
     XCTAssertEqual(late.item.id, "e3", "由 MediaSession 发现已换集后丢弃")
     XCTAssertEqual(queue.nextItem?.item.id, "e6", "旧查询不能改第 5 集的下一集")
+    XCTAssertEqual(playbackQueue.confirmedNextItem?.item.id, "e6")
     XCTAssertFalse(queue.nextNeedsRecheck)
     token.cancel()
   }

@@ -308,6 +308,8 @@ struct SubscriptionsView: View {
             .contentTransition(.numericText())
           Spacer()
           PlayPauseDoublePressHint(text: "回到今天")
+            .font(.caption)
+            .foregroundStyle(.secondary)
             .opacity(title.showsHint ? 1 : 0)
             .accessibilityHidden(!title.showsHint)
         }

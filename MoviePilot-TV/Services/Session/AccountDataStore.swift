@@ -36,6 +36,7 @@ nonisolated enum AccountPreferenceID: String, Hashable, CaseIterable {
   case hardFilterRuleID
   case softFilterRuleID
   case trackSettings
+  case skipIntro, playNextAtCredits
   case trackMemory
   case playbackVersionMemory
   case recommendVisibility

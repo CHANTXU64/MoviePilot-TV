@@ -236,6 +236,20 @@ struct PreparedPlayback {
     pendingUpdate = read?.pendingUpdate(for: self)
   }
 
+  /// 当前文件的片源在取流后固定。界面和定时上报共用解析结果，实测片长变化时重新判定。
+  private final class SegmentCache {
+    nonisolated deinit {}
+    var result: (duration: Double, segments: [MediaSegment])?
+  }
+  private let segmentCache = SegmentCache()
+
+  func segments(for duration: Double) -> [MediaSegment] {
+    if let cached = segmentCache.result, cached.duration == duration { return cached.segments }
+    let segments = MediaSegment.resolve(source: stream.source, duration: duration)
+    segmentCache.result = (duration, segments)
+    return segments
+  }
+
   /// 首选路由的地址；按非地址方式读取时为 nil。播放流程读载荷，测试用它核对起播地址。
   var streamURL: URL? { stream.primary.payload.url }
 

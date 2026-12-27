@@ -365,6 +365,14 @@ extension PreparedPlayback {
     item.hasMultipleParts && !isExtraVersion && item.partList == .unresolved
   }
 
+  /// 只有单文件或已核对的末段才能用片尾结束整集。
+  var isFinalFile: Bool {
+    guard item.partList != .unverified else { return false }
+    guard item.hasMultipleParts else { return true }
+    guard let index = currentPartIndex else { return false }
+    return index + 1 == item.parts.count
+  }
+
   /// 首段可能有独立观看记录。片长和后续段都归所选版本。
   var firstPart: PlaybackPart? {
     guard var first = version.firstPart(in: item) else { return nil }

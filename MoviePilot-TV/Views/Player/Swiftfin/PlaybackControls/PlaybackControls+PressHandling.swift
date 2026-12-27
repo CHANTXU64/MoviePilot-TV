@@ -44,6 +44,7 @@ extension VideoPlayer.PlaybackControls {
            viewState.presentation == .hidden || viewState.presentation == .progress || viewState.isProgressBarFocused
         {
             seekingPress = press.type
+            viewState.setInteraction(.seekingPress, active: true)
             viewState.showProgress()
         }
 
@@ -123,6 +124,9 @@ extension VideoPlayer.PlaybackControls {
         scanHoldTask?.cancel()
         scanHoldTask = nil
         didBeginScanByHolding = false
-        seekingPress = nil
+        if seekingPress != nil {
+            seekingPress = nil
+            viewState.setInteraction(.seekingPress, active: false)
+        }
     }
 }
