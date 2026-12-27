@@ -258,11 +258,14 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       }
       let subtitles = resolvedExternalSubtitles(of: selection.source)
       logSkippedExternalSubtitles(in: selection.source, resolvedPositions: Set(subtitles.map { $0.position }))
+      // 选源时可兼容缺少 Protocol 的旧回包，省略附件读取则需要明确的本地文件声明。
+      let localFile = selection.source.protocol?.nilIfBlank?.lowercased() == "file" && !selection.source.isRemote
       return PreparedStream(
         version: version, reporting: .independent(sessionID: playSessionID, capabilities: usesUserData ? .all : []),
         primary: PlaybackRoute(
           payload: PlaybackPayload(
-            media: .url(streamURL), firstByteTimeout: selection.source.isRemote ? 10 : nil,
+            media: .url(streamURL, verifiedMediaSourceID: localFile ? version.uniqueSourceID : nil),
+            firstByteTimeout: selection.source.isRemote ? 10 : nil,
             externalSubtitles: externalSubtitles(subtitles)),
           sourceDescription: "直连 Emby"),
         fallbacks: [], progressNotice: progressNotice)

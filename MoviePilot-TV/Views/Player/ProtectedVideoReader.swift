@@ -61,6 +61,8 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     let condition = NSCondition()
     let readers = NSHashTable<ProtectedVideoReader>.weakObjects()
     let refused: Renewal?
+    // 任务可能在播放器换线路后才结束。只保留原载入的诊断，不回查新播放器。
+    let diagnostics: PlaybackDiagnostics?
     var headers: [String: String]?
     var cookieVault: ResourceCookieVault?
     var isReady = true
@@ -78,7 +80,9 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     // 同一份凭据只发起一次续期。主播放和辅助读指针等同一轮结果，各自处理失败。
     var renewalDeadline: Date?
 
-    init(url: URL, headers: [String: String], cookieVault: ResourceCookieVault?, refused: Renewal?) {
+    init(url: URL, headers: [String: String], cookieVault: ResourceCookieVault?,
+      diagnostics: PlaybackDiagnostics?, refused: Renewal?) {
+      self.diagnostics = diagnostics
       self.url = url
       self.headers = headers
       self.cookieVault = cookieVault
@@ -112,6 +116,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   }
 
   private let source: Source
+  private let readRole: SourceNetworkDiagnostics.Role
   // 每个读指针独立计量。仅主播放指针通知界面，辅助指针不继承回调。
   private var onReconnect: (@MainActor @Sendable (Bool) -> Void)?
 
@@ -144,6 +149,14 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   // 与 AetherEngine 的 resumedHeadFetchBytes 一致。自定义 IOReader 自行发送 Range。
   private static let resumedHeadBytes = 4 << 20
   private var closed = false
+  // 请求耗时在续期、重连或取消后仍会送达。只留计量信息，不延长任务及其认证头的生命周期。
+  private struct RequestTrace {
+    let id = UUID()
+    let started = ContinuousClock.now
+    var status: Int?
+    var timedOut = false
+  }
+  private var traces: [Int: RequestTrace] = [:]
   private var state = State.idle
   private var task: URLSessionDataTask? {
     if case .reading(let task) = state { return task }
@@ -167,9 +180,11 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
 
   init(
     url: URL, headers: [String: String], cookieVault: ResourceCookieVault? = nil,
-    probeDisc: Bool, sharedByteLimit: Int = 0, boundsInitialFetch: Bool = false, refused: Renewal? = nil
+    probeDisc: Bool, sharedByteLimit: Int = 0, boundsInitialFetch: Bool = false,
+    diagnostics: PlaybackDiagnostics? = nil, refused: Renewal? = nil
   ) {
-    source = Source(url: url, headers: headers, cookieVault: cookieVault, refused: refused)
+    source = Source(url: url, headers: headers, cookieVault: cookieVault, diagnostics: diagnostics, refused: refused)
+    readRole = PlaybackSourceSample.protectedRead
     self.boundsInitialFetch = boundsInitialFetch
     if sharedByteLimit > 0, !headers.isEmpty {
       source.window = ByteWindow(limit: sharedByteLimit, cookie: cookieVault?.cookieHeader(for: url))
@@ -181,6 +196,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
 
   private init(copying reader: ProtectedVideoReader) {
     source = reader.source
+    readRole = PlaybackSourceSample.protectedSideRead
     discImageProbeEnabled = reader.discImageProbeEnabled
     boundsInitialFetch = false
     length = reader.length
@@ -271,11 +287,14 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
       switch state {
       case .cancelled:
         return false
-      case .reading:
+      case .reading(let task):
         if let deadline = recovery.deadline, position == requestStart {
           // 仅限制重连到首批数据的时间，不能缩短恢复后整条流的正常读取超时。
-          if deadline <= Date() { fail(.sourceOpenFailed, domain: NSURLErrorDomain, code: NSURLErrorTimedOut) }
-          else { condition.wait(until: deadline) }
+          if deadline <= Date() {
+            traces[task.taskIdentifier]?.timedOut = true
+            record(.completed, task: task, errorCode: NSURLErrorTimedOut)
+            fail(.sourceOpenFailed, domain: NSURLErrorDomain, code: NSURLErrorTimedOut)
+          } else { condition.wait(until: deadline) }
         } else {
           condition.wait()
         }
@@ -302,6 +321,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
         guard let request = request(to: source.url) else { return false }
         let next = MediaServerHTTP.sharedSession.dataTask(with: request)
         state = .reading(next)
+        if source.diagnostics != nil { traces[next.taskIdentifier] = RequestTrace() }
         next.delegate = self
         next.resume()
       }
@@ -370,6 +390,38 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     return position
   }
 
+  /// 在 condition 内从当前请求提取数值。一次跳转链共用请求编号，重试和换 Range 各自重新计时。
+  private func record(
+    _ phase: SourceNetworkDiagnostics.Phase, task: URLSessionTask, status: Int? = nil, errorCode: Int? = nil,
+    metrics: URLSessionTaskTransactionMetrics? = nil
+  ) {
+    guard let trace = traces[task.taskIdentifier], let diagnostics = source.diagnostics else { return }
+    if phase == .completed, errorCode == NSURLErrorCancelled, trace.status != nil || trace.timedOut { return }
+    func milliseconds(_ start: Date?, _ end: Date?) -> Int? {
+      guard let start, let end else { return nil }
+      return Int(max(0, end.timeIntervalSince(start)) * 1_000)
+    }
+    let sample = PlaybackSourceSample(
+      context: diagnostics.context, requestID: trace.id, role: readRole, phase: phase,
+      elapsed: Int(trace.started.duration(to: .now).microseconds / 1_000),
+      status: phase == .metrics ? (metrics?.response as? HTTPURLResponse)?.statusCode : status ?? trace.status,
+      errorCode: errorCode, bytes: task.countOfBytesReceived,
+      dns: milliseconds(metrics?.domainLookupStartDate, metrics?.domainLookupEndDate),
+      connect: milliseconds(metrics?.connectStartDate, metrics?.connectEndDate),
+      tls: milliseconds(metrics?.secureConnectionStartDate, metrics?.secureConnectionEndDate),
+      response: milliseconds(metrics?.requestStartDate, metrics?.responseStartDate),
+      reused: metrics?.isReusedConnection)
+    diagnostics.record(sample)
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+    condition.withLock {
+      for transaction in metrics.transactionMetrics {
+        record(.metrics, task: task, metrics: transaction)
+      }
+    }
+  }
+
   func urlSession(
     _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
     newRequest proposed: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
@@ -381,6 +433,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
         response.url?.scheme?.lowercased() != "https" || url.scheme?.lowercased() == "https" else { return nil }
       source.window = nil
       redirects += 1
+      record(.redirect, task: task, status: response.statusCode)
       return request(to: url)
     }
     completionHandler(next)
@@ -395,6 +448,8 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
       guard dataTask === task else { return false }
       defer { condition.broadcast() }
       guard let http = response as? HTTPURLResponse else { fail(.sourceOpenFailed); return false }
+      traces[dataTask.taskIdentifier]?.status = http.statusCode
+      record(.response, task: dataTask)
       if http.statusCode != 206 { source.window = nil }
       switch http.statusCode {
       case 206:
@@ -470,13 +525,19 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
 
   func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
     condition.withLock {
-      guard task === self.task else { return }
+      defer { traces.removeValue(forKey: task.taskIdentifier) }
+      let code = (error as? URLError)?.errorCode
+      guard task === self.task else {
+        if code == NSURLErrorCancelled { record(.completed, task: task, errorCode: code) }
+        return
+      }
+      let end = position + Int64(buffer.count)
+      let truncated = responseEnd.map { end < $0 } ?? false
+      if error != nil || truncated { record(.completed, task: task, errorCode: code) }
       state = .idle
       suspended = false
-      let end = position + Int64(buffer.count)
       // 短连接只交付几个字节时沿用原预算，避免无限断线重连。
       if end - requestStart >= 1 << 20 { recovery = Recovery() }
-      let truncated = responseEnd.map { end < $0 } ?? false
       let transient: Bool
       if let error { transient = APIError.networkError(error).isTemporary }
       else { transient = truncated }

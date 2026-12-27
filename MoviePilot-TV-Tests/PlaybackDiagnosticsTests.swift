@@ -133,13 +133,58 @@ final class PlaybackDiagnosticsTests: XCTestCase {
     let start = ContinuousClock.now
     for index in 0..<3 {
       let time = start.advanced(by: .seconds(index))
-      diagnostics.record(.stalled(reconnecting: true), at: time)
-      diagnostics.record(.stalled(reconnecting: false), at: time.advanced(by: .milliseconds(100)))
-      diagnostics.record(.playing, at: time.advanced(by: .milliseconds(250)))
+      diagnostics.recordStall(.reconnecting, at: time)
+      diagnostics.recordStall(.exhausted, at: time.advanced(by: .milliseconds(100)))
+      diagnostics.recordStall(nil, at: time.advanced(by: .milliseconds(250)))
     }
-    diagnostics.record(.stalled(reconnecting: true), at: start.advanced(by: .seconds(3)))
+    diagnostics.recordStall(.reconnecting, at: start.advanced(by: .seconds(3)))
     diagnostics.finishLoad("失败", at: start.advanced(by: .seconds(5)))
     XCTAssertTrue(lines.last?.contains("片源中断共 4 次，累计 2750 ms，最长 2000 ms") == true)
+  }
+
+  private func waitForNetworkLog() async {
+    await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+  }
+
+  func testPresentedLoadFlushesPendingNetworkLogBeforeStallSummary() async {
+    var lines: [String] = []
+    let diagnostics = PlaybackDiagnostics(playbackID: UUID()) { _, line in lines.append(line) }
+    diagnostics.record(StartupProgress(generation: 1, checkpoint: .presenting))
+    for _ in 0..<4 {
+      diagnostics.recordStall(.reconnecting)
+      diagnostics.recordStall(nil)
+    }
+    diagnostics.record(.init(context: diagnostics.context, requestID: UUID(), role: .persistentRead,
+      phase: .response, elapsed: 10, status: 503))
+    diagnostics.finishLoad("中止")
+    XCTAssertTrue(lines.dropLast().last?.contains("HTTP 503") == true)
+    XCTAssertTrue(lines.last?.contains("片源中断共 4 次") == true)
+    await waitForNetworkLog()
+    XCTAssertEqual(lines.filter { $0.contains("HTTP 503") }.count, 1)
+  }
+
+  func testFailedLoadKeepsLateNetworkDetailsWithinOriginalBudget() async throws {
+    var lines: [String] = []
+    let diagnostics = PlaybackDiagnostics(playbackID: UUID()) { _, line in lines.append(line) }
+    let context = diagnostics.context
+    let id = UUID()
+    diagnostics.record(.init(context: context, requestID: id, role: .persistentRead, phase: .redirect,
+      elapsed: 5, status: 302))
+    diagnostics.record(.init(context: context, requestID: id, role: .persistentRead, phase: .response,
+      elapsed: 10, status: 403))
+    diagnostics.finishLoad("失败")
+    XCTAssertTrue(lines.contains { $0.contains("起播 失败") && $0.contains("片源响应 1 次，重定向 1 次") })
+    XCTAssertEqual(lines.filter { $0.contains("响应异常") }.count, 1)
+    for _ in 0..<20 {
+      diagnostics.record(.init(context: context, requestID: id, role: .persistentRead, phase: .metrics,
+        elapsed: 20, status: 403, response: 8))
+      diagnostics.record(.init(context: context, requestID: UUID(), role: .probe, phase: .completed,
+        elapsed: 10000, errorCode: NSURLErrorTimedOut))
+    }
+    await waitForNetworkLog()
+    XCTAssertEqual(lines.filter { $0.contains("起播 失败") }.count, 1)
+    XCTAssertEqual(lines.filter { $0.contains("请求至响应=8") }.count, 4)
+    XCTAssertEqual(lines.filter { $0.contains("-1001") && !$0.contains("起播中") }.count, 7)
   }
 
   func testNetworkLimitsAndLateRepliesBelongToLoadNotInternalReload() async throws {
@@ -167,6 +212,7 @@ final class PlaybackDiagnosticsTests: XCTestCase {
     XCTAssertTrue(lines.last?.contains("片源响应 1 次") == true)
     signals.startupProgress = .init(generation: 2, checkpoint: .dispatched)
     slowResponse(oldRequest)
+    await waitForNetworkLog()
     let late = try XCTUnwrap(lines.first { $0.contains(oldRequest.uuidString.prefix(8)) })
     XCTAssertFalse(late.contains("起播中") || late.contains("呈现后"), late)
     for _ in 0..<20 { slowResponse(UUID()) }
@@ -205,6 +251,7 @@ final class PlaybackDiagnosticsTests: XCTestCase {
     signals.startupProgress = .init(generation: 2, checkpoint: .presenting)
     player.recordSource(.init(context: current, requestID: request, role: .persistentRead, phase: .metrics,
       elapsed: 25000, status: 206, dns: 3, connect: 50, tls: 20, response: 5000, reused: false))
+    await waitForNetworkLog()
     XCTAssertFalse(lines.joined().contains("503"))
     XCTAssertFalse(lines.joined().contains("附件"))
     XCTAssertTrue(lines.contains { $0.contains("无响应") && $0.contains("10000 ms") && $0.contains("-999") })

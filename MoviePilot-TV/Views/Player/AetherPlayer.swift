@@ -366,10 +366,11 @@ final class AetherPlayer {
     #endif
   }
 
-  /// 引擎跳过附件后无法在切换样式时补读。只信任有完整编号、能逐一核对字幕的本地 MKV 流表。
-  /// 远端转引、外挂（含稍后下载的字幕）、未知编码或稀疏流表都保留附件。
+  /// 跳过附件后无法在切换样式时补读。直连地址与流表须指向同一份本地 MKV，且每条字幕都不依赖字体。
+  /// MoviePilot 的版本编号不能排除远端 STRM，中转也可能回退到条目路径。
   private static func canSkipSubtitleFonts(_ source: ServerMediaSource?, payload: PlaybackPayload) -> Bool {
-    guard let source, !source.isRemote, !source.droppedMediaStreams, source.container?.lowercased() == "mkv",
+    guard let source, case .url(_, let verifiedID?) = payload.media, verifiedID == source.id,
+      !source.isRemote, !source.droppedMediaStreams, source.container?.lowercased() == "mkv",
       payload.discTitle == nil, payload.externalSubtitles.isEmpty,
       source.streams.contains(where: { $0.type == "video" }),
       source.streams.contains(where: { $0.type == "audio" }),
@@ -663,8 +664,9 @@ final class AetherPlayer {
     active.diagnostics?.recordNativeFrame(line)
   }
 
-  func recordSource(_ sample: PlaybackSourceSample) {
-    active.diagnostics?.record(sample)
+  /// 回调绑定发出请求时的载入，不能在网络线程回查当前播放器。
+  var recordSource: @Sendable (PlaybackSourceSample) -> Void {
+    { [weak diagnostics = active.diagnostics] sample in diagnostics?.record(sample) }
   }
 
   static let preparingMessage = "正在准备播放"
@@ -807,6 +809,13 @@ final class AetherPlayer {
   }
 
   var sourceStall: SourceStall? { active.readerReconnecting ? .reconnecting : active.sourceStall }
+
+  // 引擎在自定义读指针重连期间仍可能报告缓冲或跳转。界面和统计只认合并后的中断状态。
+  private func sourceStallChanged() {
+    active.diagnostics?.recordStall(sourceStall)
+    scheduleUpdate()
+  }
+
   var isBuffering: Bool { isBufferingForTesting ?? engine?.isBuffering ?? false }
 
   struct PreviewFrame {
@@ -1029,7 +1038,7 @@ final class AetherPlayer {
           try await openStream(options)
         } else {
           switch payload.media {
-          case .url(let url):
+          case .url(let url, _):
             if !url.isFileURL, self?.routeCredentials != nil || !options.httpHeaders.isEmpty {
               // 切到副标题会移除正片的选轨来源，盘内重开仍须识别无后缀镜像。
               let probeDisc = payload.discTitle != nil || ServerMediaSource.discImageFormat(selection.source?.container) != nil
@@ -1039,11 +1048,11 @@ final class AetherPlayer {
                 probeDisc: probeDisc, sharedByteLimit: options.sharesSourceBytes ? (options.sourceByteStoreMemoryBytes ?? 0) : 0,
                 boundsInitialFetch: options.boundsResumedHeadFetch && (startTime ?? 0) > 0
                   && !options.isLive && !options.heldSourceConnection,
-                refused: self?.videoRenewal(for: loadGeneration))
+                diagnostics: self?.active.diagnostics, refused: self?.videoRenewal(for: loadGeneration))
               self?.active.videoReader?.observeReconnections { [weak self] reconnecting in
                 guard let self, self.generation == loadGeneration, self.active.videoReader != nil else { return }
                 self.active.readerReconnecting = reconnecting
-                self.scheduleUpdate()
+                self.sourceStallChanged()
               }
               options.httpHeaders = [:]
             }
@@ -1109,6 +1118,7 @@ final class AetherPlayer {
     resumeTask = nil
     resolveSeekWaiter(false)
     active = next
+    PlaybackEngineLog.bindSource(to: self)
     presentation = nextPresentation
   }
 
@@ -1880,7 +1890,6 @@ final class AetherPlayer {
       player.active.diagnostics?.record(progress)
     }
     receive(signals.playbackPhase) { player, phase in
-      player.active.diagnostics?.record(phase)
       let stall: SourceStall?
       if case .stalled(let reconnecting) = phase {
         stall = reconnecting ? .reconnecting : .exhausted
@@ -1889,7 +1898,7 @@ final class AetherPlayer {
       }
       guard player.active.sourceStall != stall else { return }
       player.active.sourceStall = stall
-      player.scheduleUpdate()
+      player.sourceStallChanged()
     }
     receive(signals.softwarePathEscalations) { $0.active.diagnostics?.record($1) }
     receive(signals.attachmentReadState) { $0.active.diagnostics?.record($1) }
@@ -2582,10 +2591,6 @@ enum PlaybackEngineLog {
     sink = session
     guard !isInstalled else { return }
     isInstalled = true
-    SourceNetworkDiagnostics.handler = { event in
-      guard let sample = PlaybackSourceSample(event) else { return }
-      DispatchQueue.main.async { sink?.player?.recordSource(sample) }
-    }
     EngineLog.structuredHandler = { @Sendable line, category, _ in
       // 原生帧观察器在主线程同步上报。直接归到当前载入，不让旧回调排队跨过换集。
       if category == .engine, line.hasPrefix("[NativeVideoFrames] event="), Thread.isMainThread {
@@ -2599,8 +2604,18 @@ enum PlaybackEngineLog {
     }
   }
 
+  static func bindSource(to player: AetherPlayer) {
+    guard sink?.player === player else { return }
+    let record = player.recordSource
+    SourceNetworkDiagnostics.handler = { event in
+      if let sample = PlaybackSourceSample(event) { record(sample) }
+    }
+  }
+
   static func detach(_ session: PlaybackSession) {
-    if sink === session { sink = nil }
+    guard sink === session else { return }
+    sink = nil
+    SourceNetworkDiagnostics.handler = nil
   }
 
   /// 引擎写系统日志时只认得出 `api_key` 这类常见密钥名，服务器主机名、设备标识和请求头里的凭据会原样留下。
@@ -2627,7 +2642,7 @@ enum PlaybackEngineLog {
     }
     // 按读取方式逐种登记；加新的读取方式时编译器会要求在这里决定遮盖哪些值，不能静默漏掉主机名。
     switch payload.media {
-    case .url(let url):
+    case .url(let url, _):
       if url.query != nil { add([url.absoluteString]) }
       add(secrets(in: url))
     }

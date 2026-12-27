@@ -5571,6 +5571,27 @@ final class PlaybackCoordinatorTests: XCTestCase {
       userID: "u-admin")
   }
 
+  func testEmbyDirectStreamCanSkipFontsForVerifiedSubripFile() async throws {
+    for (fields, canSkip) in [
+      (#""Protocol":"File","#, true), (#""Protocol":" file ","#, true),
+      ("", false), (#""IsRemote":false,"#, false), (#""Protocol":"Http","#, false),
+      (#""Protocol":"File","IsRemote":true,"#, false),
+    ] {
+      PlaybackURLProtocol.stub.configure {
+        $0.playbackInfo = """
+          {"PlaySessionId":"ps1","MediaSources":[{"Id":"src1","Container":"mkv",\(fields)
+            "MediaStreams":[{"Type":"Video","Index":0,"Codec":"hevc"},{"Type":"Audio","Index":1,"Codec":"aac"},
+            {"Type":"Subtitle","Index":2,"Codec":"subrip"}]}]}
+          """
+      }
+      let stream = try await stubEmbyConnection.prepareStream(
+        for: ServerMediaItem(id: "m1", kind: .movie), version: .automatic)
+      let options = AetherPlayer.makeLoadOptions(
+        payload: stream.primary.payload, preferences: .init(), matchContentEnabled: false, source: stream.source)
+      XCTAssertEqual(options.skipsContainerAttachments, canSkip, fields)
+    }
+  }
+
   /// 起播准备把所选版本的外挂字幕放进载荷：地址（反代前缀 / 本机密钥）已解析、格式提示正确、
   /// 服务器流序号带上（上报选轨用），引擎播不了的格式不注册。
   func testPrepareStreamAttachesPlayableExternalSubtitles() async throws {
@@ -27221,6 +27242,51 @@ extension PlaybackCoordinatorTests {
       } catch is PlaybackError {}
     }
     XCTAssertEqual(bindingRequests.count, 1, "只核实有效清单的绑定")
+  }
+
+  func testMPKeepsFontsEvenWhenDirectRouteMatchesMediaSourceID() async throws {
+    let (coordinator, _) = mpStreaming()
+    let connection = try await mpConnection(coordinator)
+    let versions = try await mpVersions("""
+      {"id":"v42","container":"mkv","streams":[{"type":"video","index":0,"codec":"hevc"},
+        {"type":"audio","index":1,"codec":"aac"},{"type":"subtitle","index":2,"codec":"subrip"}]}
+      """, on: connection)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest(routes: """
+        {"kind":"server_lan","url":"https://lan/Videos/42/stream?MediaSourceId=v42","priority":1,"headers":{"X-Emby-Token":"fixture"}},
+        {"kind":"mp_proxy","url":"http://internal/api/v1/mediaserver/stream?server=mp&itemid=42&media_source_id=v42&play_session_id=p42","priority":2,"requires_same_origin_auth":true},
+        {"kind":"strm_direct","url":"https://files/movie.mkv","priority":0},
+        {"kind":"server_wan","url":"https://wan/Videos/42/stream","priority":4}
+        """)
+    }
+    let stream = try await versions.select(.automatic).prepareStream()
+    XCTAssertEqual(stream.allRoutes.count, 4)
+    let signals = EngineSignalsStandIn()
+    var skips: [Bool] = []
+    let player = AetherPlayer(signalsForTesting: signals.signals) { options in
+      skips.append(options.skipsContainerAttachments)
+      try await signals.openStream(options)
+    }
+    defer { player.stop() }
+    player.load(stream.primary.payload, startTime: nil, selection: .init(source: stream.source))
+    try await signals.waitUntilEngineTakesOver(player)
+    for route in stream.fallbacks {
+      player.retryRoute(route.payload)
+      try await signals.waitUntilEngineTakesOver(player)
+    }
+    XCTAssertEqual(skips, [false, false, false, false], "STRM 失败后切换到服务器直连也不能跳过字体")
+
+    // 没有公开 STRM 地址也不能证明是本地文件。
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest(routes: """
+        {"kind":"server_wan","url":"https://wan/Videos/42/stream?MediaSourceId=v42","priority":1}
+        """)
+    }
+    let direct = try await versions.select(.automatic).prepareStream()
+    XCTAssertEqual(direct.primary.payload.url?.host, "wan")
+    let options = AetherPlayer.makeLoadOptions(
+      payload: direct.primary.payload, preferences: .init(), matchContentEnabled: false, source: direct.source)
+    XCTAssertFalse(options.skipsContainerAttachments)
   }
 
   func testMPMultiversionSTRMRejectsEchoedIDsAndAmbiguousAttachments() async throws {

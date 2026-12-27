@@ -55,13 +55,15 @@ final class PlaybackPayloadTests: XCTestCase {
       ServerStream(index: $0.offset, type: $0.element, isExternal: false)
     }
     func options(
-      _ codec: String?, remote: Bool = false, extra: [ServerStream] = [], sidecars: [ExternalSubtitle] = []
+      _ codec: String?, verifiedID: String? = "file", remote: Bool = false,
+      extra: [ServerStream] = [], sidecars: [ExternalSubtitle] = []
     ) -> LoadOptions {
       let source = ServerMediaSource(
         id: "file", container: "MKV", isRemote: remote, streams: streams + extra,
         tracks: [ServerTrack(kind: .subtitle, serverStreamIndex: 2, position: 2, codec: codec)])
       return AetherPlayer.makeLoadOptions(
-        payload: PlaybackPayload(media: .url(url), externalSubtitles: sidecars), preferences: .init(),
+        payload: PlaybackPayload(media: .url(url, verifiedMediaSourceID: verifiedID), externalSubtitles: sidecars),
+        preferences: .init(),
         matchContentEnabled: false, source: source, usesEmbeddedSubtitleStyle: true)
     }
     for codec in ["subrip", "PGSSUB", "dvd_subtitle", "webvtt"] {
@@ -74,6 +76,11 @@ final class PlaybackPayloadTests: XCTestCase {
       XCTAssertFalse(value.skipsContainerAttachments)
       XCTAssertTrue(value.readsContainerAttachmentsAtFirstFrame)
     }
+    for id in [nil, "different-file"] {
+      let unknown = options("subrip", verifiedID: id)
+      XCTAssertFalse(unknown.skipsContainerAttachments)
+      XCTAssertTrue(unknown.readsContainerAttachmentsAtFirstFrame)
+    }
     XCTAssertFalse(options("pgs", remote: true).skipsContainerAttachments)
     XCTAssertFalse(options("pgs", extra: [.init(index: 3, type: "subtitle", isExternal: false)]).skipsContainerAttachments)
     XCTAssertFalse(options("pgs", extra: [.init(index: nil, type: nil, isExternal: false)]).skipsContainerAttachments)
@@ -83,7 +90,7 @@ final class PlaybackPayloadTests: XCTestCase {
   }
 
   func testEmbyDroppedTrailingStreamPreservesFontsWithoutMovingTrackIDs() throws {
-    let payload = PlaybackPayload(media: .url(try url("https://example.com/movie.mkv")))
+    let payload = PlaybackPayload(media: .url(try url("https://example.com/movie.mkv"), verifiedMediaSourceID: "main"))
     for tail in ["", ",null", ",42"] {
       let data = Data("""
         {"Id":"main","Container":"mkv","Protocol":"File","MediaStreams":[
