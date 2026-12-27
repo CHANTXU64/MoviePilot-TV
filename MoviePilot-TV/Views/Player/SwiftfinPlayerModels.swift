@@ -4,8 +4,8 @@ import SwiftUI
 
 // 移植自 Swiftfin 的播放界面读取的是 Jellyfin SDK 的数据类型（BaseItemDto、ChapterInfo、BaseItemPerson、MediaStream…）。
 // 这里按同名提供只含界面用到成员的适配类型，移植文件不用改类型名；数据来自与服务器无关的 `ServerMediaItem`、`ServerMediaSource`。
-// 目前只填播放本身已有的数据（标题、季集号、片长、章节、播放器读到的音轨字幕、可选的版本）。演职员、片源详情、
-// 片头片尾等元数据暂不接入，保持为空，界面大多按 Swiftfin 原逻辑自然隐藏。
+// 目前只填播放本身已有的数据（标题、季集号、片长、章节、播放器读到的音轨字幕、可选的版本）。演职员、片源详情
+// 等元数据暂不接入。片头片尾直接读取当前文件的服务器数据。
 // 从详情页按集播放时，标题、季集号用 MoviePilot 集列表的，上一集/下一集和同季列表也按它走（见 `UserSession`）；
 // 其他入口（首页“最近添加”、整剧从第一集播）没有集列表，队列为空。
 
@@ -434,26 +434,6 @@ nonisolated struct PlaybackMediaSourceInfo: Identifiable, Hashable {
   }
 }
 
-// MARK: - 片头/片尾
-
-nonisolated enum MediaSegmentType: String {
-  case unknown = "Unknown"
-  case commercial = "Commercial"
-  case preview = "Preview"
-  case recap = "Recap"
-  case outro = "Outro"
-  case intro = "Intro"
-}
-
-/// 与 Jellyfin `MediaSegmentDto` 同名的片段适配。片头/片尾数据暂不接入（接入点：`UserSession.mediaSegments`）。
-nonisolated struct MediaSegmentDto {
-  var id: String?
-  var itemID: String?
-  var type: MediaSegmentType?
-  var startTicks: Int?
-  var endTicks: Int?
-}
-
 // MARK: - 队列条目与播放意图
 
 /// 与 Swiftfin `ItemEntry` 同名：队列里的一项。
@@ -499,7 +479,7 @@ extension ItemEntry: Poster {
 }
 
 /// 与 Swiftfin `MediaPlaybackConfiguration` 同名的播放配置（只含界面用到的字段）。
-struct MediaPlaybackConfiguration {
+struct MediaPlaybackConfiguration: Equatable {
   var startSeconds: Duration?
   private(set) var mediaSourceID: String?
 
@@ -540,7 +520,7 @@ enum AdjacentEpisode {
 }
 
 /// 与 Swiftfin `UserSession` 同名：当前播放会话的服务器连接与队列数据。
-/// 上一集、下一集和同季列表按 MoviePilot 集列表走，只在当前服务器上找（见 `EpisodeNavigator`）；片头片尾暂不接入。
+/// 上一集、下一集和同季列表按 MoviePilot 集列表走，只在当前服务器上找（见 `EpisodeNavigator`）。
 @MainActor
 @Observable
 final class UserSession {
@@ -562,9 +542,6 @@ final class UserSession {
   init(session: PlaybackSession) {
     self.session = session
   }
-
-  /// 接入点：片头/片尾片段。
-  func mediaSegments(itemID: String) async throws -> [MediaSegmentDto] { [] }
 
   /// 同一季里能在当前服务器上播的集（队列面板）。
   func seasonEpisodes(seriesID: String, seasonID: String) async throws -> [BaseItemDto] {

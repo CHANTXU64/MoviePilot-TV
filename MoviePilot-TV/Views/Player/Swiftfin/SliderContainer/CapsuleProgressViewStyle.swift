@@ -28,6 +28,34 @@ struct CapsuleProgressViewStyle: ProgressViewStyle {
     var tickProgress: Double?
     var showsProgress = true
     var neutralProgress: Double?
+    var segments: [MediaSegment] = []
+    var fileDuration: Double?
+
+    private func segmentDot(at seconds: Double, duration: Double, width: CGFloat) -> some View {
+        let size = min(6, width)
+        let x = clamp(width * (seconds / duration) - size / 2, min: 0, max: width - size)
+        return Circle()
+            .fill(.primary)
+            .frame(width: size, height: size)
+            .offset(x: x)
+    }
+
+    // 此处已经是扣除分段间隙后的单文件轨道，秒数只按该段片长映射。
+    @ViewBuilder
+    private var segmentMarks: some View {
+        if let fileDuration, fileDuration.isFinite, fileDuration > 0, !segments.isEmpty {
+            let width = max(0, contentSize.width)
+            ForEach(segments.indices, id: \.self) { index in
+                let segment = segments[index]
+                if segment.start > 0 {
+                    segmentDot(at: segment.start, duration: fileDuration, width: width)
+                }
+                if case .intro(_, let end) = segment {
+                    segmentDot(at: end, duration: fileDuration, width: width)
+                }
+            }
+        }
+    }
 
     @ViewBuilder
     private func buildCapsule(for progress: Double) -> some View {
@@ -59,6 +87,10 @@ struct CapsuleProgressViewStyle: ProgressViewStyle {
             .fill(.primary.opacity(0.14))
             .overlay(alignment: .leading) {
                 ZStack(alignment: .leading) {
+                    segmentMarks
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+
                     if showsProgress {
                         if let secondaryProgress, secondaryProgress > (configuration.fractionCompleted ?? 0) {
                             buildCapsule(for: secondaryProgress)

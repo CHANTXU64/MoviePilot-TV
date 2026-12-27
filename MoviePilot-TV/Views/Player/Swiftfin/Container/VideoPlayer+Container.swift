@@ -167,6 +167,11 @@ extension VideoPlayer {
             var body: some View {
                 Group {
                     OverlayToastView(proxy: viewState.toastProxy) { playbackControls }
+                        .overlay(alignment: .topTrailing) {
+                            SegmentHint(toast: viewState.toastProxy)
+                                .padding(.top, viewState.supplementInsets.top)
+                                .padding(.trailing, viewState.supplementInsets.trailing)
+                        }
                 }
             }
         }
@@ -584,6 +589,9 @@ extension VideoPlayer {
             observeSubtitleAvoidanceLayout()
 
             view.addGestureRecognizer(menuGesture)
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(cancelPlayPause), name: UIApplication.willResignActiveNotification, object: nil
+            )
         }
 
         // Setup player view separately after view appears to hopefully
@@ -750,6 +758,7 @@ extension VideoPlayer {
 
         override func viewWillDisappear(_ animated: Bool) {
             super.viewWillDisappear(animated)
+            cancelPlayPause()
 
 
             isDismissing = false
@@ -787,6 +796,7 @@ extension VideoPlayer {
         func detachSurface() {
             guard viewState.containerView === self else { return }
 
+            cancelPlayPause()
             viewState.containerView = nil
             viewState.disconnect()
         }
@@ -995,10 +1005,13 @@ extension VideoPlayer {
                     continue
                 }
 
+                if press.type != .playPause { cancelPlayPause() }
                 switch press.type {
                 case .menu:
                     handleMenuBegan(from: .responder)
-                case .playPause, .select:
+                case .playPause:
+                    handlePlayPauseBegan()
+                case .select:
                     continue
                 default:
                     let defaultAction: () -> Void = { [weak self] in
@@ -1057,6 +1070,10 @@ extension VideoPlayer {
                     continue
                 }
 
+                if press.type == .playPause {
+                    cancelPlayPause()
+                    continue
+                }
                 if press.type == .menu {
                     menuBeganAt[.responder] = nil
                 }
@@ -1073,8 +1090,89 @@ extension VideoPlayer {
             super.pressesCancelled(presses, with: event)
         }
 
-        private func handlePlayPauseEnded() {
+        private struct Press {
+            let generation: UInt64
+            let action: MediaSegmentObserver.Action?
+        }
+
+        private var down: Press?
+        private var waiting: (action: MediaSegmentObserver.Action, window: PlayPauseDoublePressWindow)?
+        private var pendingPause: Task<Void, Never>?
+        var isHandlingPlayPause: Bool { down != nil || waiting != nil }
+
+        private var acceptsPlaybackPress: Bool {
+            canHandleMenu && !viewState.isBeingDismissed && !viewState.isGestureLocked
+                && viewState.acceptsPlaybackFocus
+                && UIApplication.shared.applicationState == .active
+        }
+
+        /// 引擎上报跳转开始时，用户可能已按下普通播放键，仍要在松开后处理播放意图。
+        func cancelSkipShortcut() {
+            if waiting != nil || down?.action != nil { cancelPlayPause() }
+        }
+
+        @objc func cancelPlayPause() {
+            pendingPause?.cancel()
+            pendingPause = nil
+            waiting = nil
+            down = nil
+        }
+
+        private func waitForSecondPress(_ action: MediaSegmentObserver.Action, at now: ContinuousClock.Instant, for interval: Duration) {
+            pendingPause?.cancel()
+            let window = PlayPauseDoublePressWindow(first: now, interval: interval)
+            waiting = (action, window)
+            pendingPause = Task { [weak self] in
+                do { try await Task.sleep(until: window.deadline, clock: .continuous) }
+                catch { return }
+                guard !Task.isCancelled else { return }
+                self?.settlePause()
+            }
+        }
+
+        /// 第一下只可能要求暂停。其间已暂停、换片、开始拖动或有弹窗时不反向执行。
+        func settlePause() {
+            guard let waiting else { return }
+            cancelPlayPause()
+            guard acceptsPlaybackPress, mediaSession.enginePlayer.generation == waiting.action.generation,
+                  mediaSession.state == .playback, mediaSession.playbackRequestStatus == .playing, !mediaSession.isSeeking,
+                  !viewState.isScrubbing, !viewState.isPresentingSupplement else { return }
             handlePlaybackButton(.playPause)
+        }
+
+        func handlePlayPauseBegan(at now: ContinuousClock.Instant = .now) {
+            guard acceptsPlaybackPress else { return cancelPlayPause() }
+            guard down == nil else { return }
+            if let waiting {
+                if waiting.window.contains(now) {
+                    // 第二下已经按下。留出松开时间，长按不当作双击。
+                    down = Press(generation: waiting.action.generation, action: waiting.action)
+                    waitForSecondPress(waiting.action, at: now, for: .milliseconds(200))
+                    return
+                }
+                settlePause()
+            }
+            down = Press(
+                generation: mediaSession.enginePlayer.generation,
+                action: viewState.allowsSkipShortcut ? mediaSession.segments.action : nil
+            )
+        }
+
+        func handlePlayPauseEnded(at now: ContinuousClock.Instant = .now) {
+            guard let down, acceptsPlaybackPress,
+                  down.generation == mediaSession.enginePlayer.generation else { return cancelPlayPause() }
+            self.down = nil
+            if let waiting {
+                guard waiting.window.contains(now), viewState.allowsSkipShortcut,
+                      waiting.action == mediaSession.segments.action else { return settlePause() }
+                cancelPlayPause()
+                mediaSession.segments.perform(waiting.action)
+                viewState.refreshAutoDismiss()
+            } else if let action = down.action, viewState.allowsSkipShortcut, action == mediaSession.segments.action {
+                waitForSecondPress(action, at: now, for: .milliseconds(220))
+            } else {
+                handlePlaybackButton(.playPause)
+            }
         }
 
         private func handleSelectEnded(_ press: UIPress, event: UIPressesEvent?) {
@@ -1123,6 +1221,7 @@ extension VideoPlayer {
 
         @discardableResult
         func handleMenuBegan(from source: MenuSource, at now: ContinuousClock.Instant = .now) -> Bool {
+            cancelPlayPause()
             guard canHandleMenu else {
                 menuBeganAt.removeAll()
                 return false

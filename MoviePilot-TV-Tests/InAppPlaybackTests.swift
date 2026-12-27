@@ -21744,14 +21744,15 @@ extension PlaybackCoordinatorTests {
   }
 
   private func partScreen(
-    _ coordinator: PlaybackCoordinator, _ session: PlaybackSession, startupTimeout: Duration? = nil
+    _ coordinator: PlaybackCoordinator, _ session: PlaybackSession, startupTimeout: Duration? = nil,
+    signals: EngineSignalsStandIn? = nil, onSwitchItem: MediaSession.SwitchItem? = nil
   ) -> (MediaSession, EngineSignalsStandIn) {
-    let engine = EngineSignalsStandIn()
+    let engine = signals ?? EngineSignalsStandIn()
     session.usePlayerForTesting(AetherPlayer(
       signalsForTesting: engine.signals, canSeek: true, startupTimeout: startupTimeout, openStream: engine.openStream))
     let screen = MediaSession(
       session: session, onExit: { coordinator.endSession(session, notice: $0) },
-      onSwitchItem: { coordinator.switchItem($0, in: session, completion: $1) })
+      onSwitchItem: onSwitchItem ?? { coordinator.switchItem($0, in: session, completion: $1) })
     screen.start()
     return (screen, engine)
   }
@@ -27509,6 +27510,31 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(mpManifests.count, 1)
   }
 
+  func testSkipMPStreamChaptersFillOnlyVerifiedSingleSource() async throws {
+    let (coordinator, _) = mpStreaming()
+    let connection = try await mpConnection(coordinator)
+    let client = try XCTUnwrap(connection as? MoviePilotServerConnection).client
+    func resolve(_ id: String, sources: String) async throws -> [MediaSegment] {
+      let versions = try await mpVersions(sources, on: connection, id: id)
+      let version = try versions.select(sources.isEmpty ? .automatic : .manual("v42")).version
+      let route = #"{"kind":"server_lan","url":"https://lan/Videos/\#(id)/stream?MediaSourceId=v42"}"#
+      let manifest = Self.manifest(id, source: version.uniqueSourceID, routes: route,
+        chapters: #"{"start_ms":0,"title":"OP"},{"start_ms":92500,"title":"正片"}"#)
+      let info = try JSONDecoder().decode(MoviePilotStreamInfo.self, from: Data(manifest.utf8))
+      let stream = try await MoviePilotServerConnection.Stream(
+        info: info, version: version, client: client, base: "https://host/prefix").prepare()
+      return MediaSegment.resolve(source: stream.source, duration: 1440)
+    }
+    let filled = try await resolve("42", sources: #"{"id":"v42"}"#)
+    XCTAssertEqual(filled, [.intro(start: 0, end: 92.5)])
+    let kept = try await resolve("43", sources: #"{"id":"v42","chapters":[{"start_ms":1320000,"title":"ED"}]}"#)
+    XCTAssertEqual(kept, [.credits(start: 1320)])
+    let multiple = try await resolve("44", sources: #"{"id":"v42"},{"id":"v43"}"#)
+    XCTAssertTrue(multiple.isEmpty)
+    let unidentified = try await resolve("45", sources: "")
+    XCTAssertTrue(unidentified.isEmpty)
+  }
+
   func testMPManifestRebuildsOnlyVerifiedProxyAndMatchedAttachments() async throws {
     let (coordinator, _) = mpStreaming()
     let connection = try await mpConnection(coordinator)
@@ -29879,5 +29905,958 @@ extension PlaybackCoordinator {
   fileprivate func libraryItemLinks(serverName: String, itemIDs: [String]) async -> [String: LibraryItemLink]? {
     guard let server = try? await playbackServerCatalog().playableServer(named: serverName) else { return nil }
     return await libraryCardItems(server: server, itemIDs: itemIDs)?.compactMapValues { LibraryItemLink(item: $0) }
+  }
+}
+
+// MARK: - 服务器片头与片尾
+
+@MainActor
+extension PlaybackCoordinatorTests {
+  private func skipScreen(
+    _ coordinator: PlaybackCoordinator, _ session: PlaybackSession,
+    intro: PlaybackSkipMode = .manual, credits: PlaybackSkipMode = .manual,
+    signals: EngineSignalsStandIn? = nil, waitForParts: Bool = true,
+    onSwitchItem: MediaSession.SwitchItem? = nil
+  ) async throws -> (MediaSession, VideoPlayer.UIContainerViewController) {
+    let service = try XCTUnwrap(session.scope.apiService)
+    let account = service.accountData
+    let oldIntro = account.string(for: .skipIntro)
+    let oldCredits = account.string(for: .playNextAtCredits)
+    XCTAssertTrue(account.setString(intro.rawValue, for: .skipIntro))
+    XCTAssertTrue(account.setString(credits.rawValue, for: .playNextAtCredits))
+    let (screen, engine) = partScreen(coordinator, session, signals: signals, onSwitchItem: onSwitchItem)
+    let container = VideoPlayer.UIContainerViewController(
+      apiService: service, viewState: .init(), mediaSession: screen, videoSize: { .zero },
+      player: { _ in Color.black.eraseToAnyView() }, playbackControls: Color.clear.eraseToAnyView())
+    addTeardownBlock { @MainActor in
+      container.detachSurface()
+      screen.stop()
+      coordinator.endCurrentSession()
+      account.setString(oldIntro, for: .skipIntro)
+      account.setString(oldCredits, for: .playNextAtCredits)
+      await coordinator.reporterForTesting.waitForQueued()
+    }
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    if waitForParts { await session.partLoad?.value }
+    engine.duration = 1440
+    engine.finishReading(chapters: [])
+    engine.hasFirstFrame = true
+    try await waitUntil { screen.canSeek && !screen.isPlayerCovered && screen.enginePlayer.status == .playing }
+    container.loadViewIfNeeded()
+    return (screen, container)
+  }
+
+  private func embySkipScreen(
+    episode: Int = 1, intro: PlaybackSkipMode = .manual, end: Int? = nil, start: Int = 0,
+    owner: PlaybackCoordinator? = nil, signals: EngineSignalsStandIn? = nil
+  ) async throws -> (MediaSession, VideoPlayer.UIContainerViewController) {
+    let coordinator = owner ?? makeCoordinator(makeService())
+    let info = #"""
+      {"PlaySessionId":"ps1","MediaSources":[{"Id":"src1","Container":"mkv","Protocol":"File",
+       "RunTimeTicks":14400000000,"MediaStreams":[{"Type":"Video","Codec":"hevc"}],
+       "Chapters":[{"MarkerType":"IntroEnd","StartPositionTicks":\#((start + 90) * 10000000)},
+                   {"MarkerType":"IntroStart","StartPositionTicks":\#(start * 10000000)},
+                   {"MarkerType":"CreditsStart","StartPositionTicks":13200000000}]}]}
+      """#
+    let item = #"{"Id":"e1","Type":"Episode","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":\#(episode),"IndexNumberEnd":\#(end.map(String.init) ?? "null")}"#
+    let session = try await startEpisodeSession(coordinator, playbackInfo: info, itemJSON: item)
+    return try await skipScreen(coordinator, session, intro: intro, signals: signals)
+  }
+
+  private func skipClock(_ screen: MediaSession, _ seconds: Double) {
+    screen.enginePlayer.clockDidChange(seconds, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+  }
+
+  private func skipBufferingSample(_ screen: MediaSession, at position: Double) {
+    let player = screen.enginePlayer
+    player.isBufferingForTesting = true
+    screen.handlePlayerEvent(.updated, generation: player.generation)
+    player.clockDidChange(position, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: true)
+    XCTAssertNil(screen.segments.action)
+    player.isBufferingForTesting = false
+    screen.handlePlayerEvent(.updated, generation: player.generation)
+  }
+
+  func testSkipOrdinaryPlaybackPressSurvivesSeekBeginningBetweenDownAndUp() async throws {
+    let signals = EngineSignalsStandIn()
+    let (screen, container) = try await embySkipScreen(intro: .off, signals: signals)
+    skipClock(screen, 50)
+    signals.pause()
+    try await waitUntil { screen.playbackRequestStatus == .paused }
+    XCTAssertTrue(screen.seek(by: .seconds(10)))
+    let press = PlaybackPress()
+    container.pressesBegan([press], with: nil)
+    screen.enginePlayer.seekDidChange(.init(id: 1, origin: .programmatic, outcome: .began, target: 60))
+    container.pressesEnded([press], with: nil)
+    XCTAssertEqual(screen.playbackRequestStatus, .playing, "同一文件内的普通播放键应交给原有的跳转后恢复播放逻辑")
+    XCTAssertFalse(container.isHandlingPlayPause)
+  }
+
+  func testSkipSeekStillCancelsPendingDoublePress() async throws {
+    let (screen, container) = try await embySkipScreen()
+    skipClock(screen, 10)
+    container.handlePlayPauseBegan()
+    container.handlePlayPauseEnded()
+    XCTAssertTrue(container.isHandlingPlayPause)
+    XCTAssertTrue(screen.seek(by: .seconds(10)))
+    XCTAssertFalse(container.isHandlingPlayPause)
+    container.settlePause()
+    XCTAssertEqual(screen.playbackRequestStatus, .playing)
+  }
+
+  func testSkipPausedLandingUsesActualPositionWithoutAnotherClock() async throws {
+    let signals = EngineSignalsStandIn()
+    let (screen, _) = try await embySkipScreen(intro: .automatic, start: 92, signals: signals)
+    skipClock(screen, 81)
+    signals.pause()
+    try await waitUntil { screen.playbackRequestStatus == .paused }
+    let player = screen.enginePlayer
+    func land(id: UInt64, target: Double, actual: Double) async {
+      let landed = await player.seek(to: target) { requested in
+        player.seekDidChange(.init(id: id, origin: .programmatic, outcome: .began, target: requested))
+        player.clockDidChange(requested, status: .paused, hasFirstFrame: true, isSeeking: true, isBuffering: false)
+        player.seekDidChange(.init(id: id, origin: .programmatic, outcome: .landed(renderedTime: actual), target: requested))
+      }
+      XCTAssertTrue(landed)
+    }
+    await land(id: 1, target: 91, actual: 92.2)
+    XCTAssertEqual(screen.segments.introMenuAction?.segment, .intro(start: 92, end: 182))
+    XCTAssertNil(screen.segments.action)
+    XCTAssertFalse(screen.isSeeking)
+    XCTAssertEqual(screen.playbackRequestStatus, .paused)
+    await land(id: 2, target: 95, actual: 89.9)
+    XCTAssertNil(screen.segments.introMenuAction)
+  }
+
+  func testSkipPausedCoalescedLocalSeekOnlyUsesFinalSuccessfulLanding() async throws {
+    let signals = EngineSignalsStandIn()
+    let (screen, _) = try await embySkipScreen(intro: .automatic, start: 92, signals: signals)
+    skipClock(screen, 80)
+    signals.pause()
+    try await waitUntil { screen.playbackRequestStatus == .paused }
+    let player = screen.enginePlayer
+    var requests: [Double] = []
+    player.seekRequestForTesting = { [weak screen, weak player] target in
+      guard let screen, let player else { return }
+      requests.append(target)
+      let id = UInt64(requests.count)
+      if id == 2 {
+        XCTAssertNil(screen.segments.introMenuAction, "第一次落点已经被取代")
+        XCTAssertNil(screen.segments.current)
+      }
+      player.seekDidChange(.init(id: id, origin: .programmatic, outcome: .began, target: target))
+      if id == 1 {
+        XCTAssertTrue(screen.seek(to: .seconds(91)))
+      }
+      if id == 3 {
+        player.seekDidChange(.init(id: id, origin: .programmatic, outcome: .stalled, target: target))
+      } else {
+        let actual = id == 1 ? 110.0 : 92.2
+        player.seekDidChange(.init(id: id, origin: .programmatic, outcome: .landed(renderedTime: actual), target: target))
+      }
+    }
+    XCTAssertTrue(screen.seek(to: .seconds(110)))
+    try await waitUntil { !screen.isSeeking }
+    XCTAssertEqual(requests, [110, 91])
+    XCTAssertEqual(screen.segments.introMenuAction?.segment, .intro(start: 92, end: 182))
+    XCTAssertEqual(screen.playbackRequestStatus, .paused)
+    XCTAssertNil(screen.segments.action)
+    XCTAssertTrue(screen.seek(to: .seconds(105)))
+    try await waitUntil { !screen.isSeeking }
+    XCTAssertNil(screen.segments.introMenuAction, "失败的请求不能复用上次落点或显示目标位置的动作")
+    XCTAssertEqual(screen.playbackRequestStatus, .paused)
+  }
+
+  func testSkipBufferingAfterEntryBeforeDispatchRetriesWithinIntro() async throws {
+    let (screen, _) = try await embySkipScreen(intro: .automatic, start: 92)
+    skipClock(screen, 91.9)
+    skipClock(screen, 92)
+    screen.enginePlayer.isBufferingForTesting = true
+    screen.handlePlayerEvent(.updated, generation: screen.enginePlayer.generation)
+    try await Task.sleep(for: .milliseconds(20))
+    XCTAssertFalse(screen.isSeeking)
+    screen.enginePlayer.isBufferingForTesting = false
+    screen.handlePlayerEvent(.updated, generation: screen.enginePlayer.generation)
+    skipClock(screen, 92.2)
+    try await waitUntil { screen.isSeeking }
+    XCTAssertEqual(screen.seconds, .seconds(180))
+  }
+
+  func testSkipBufferingDoesNotFollowReplacedNextEpisode() async throws {
+    let (coordinator, _, _) = mpPlayback(admin: false)
+    let queued = try mpSeriesFixture(detail: #""chapters":[{"start_ms":1320000,"title":"片尾"}]"#)
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    let (screen, _) = try await skipScreen(coordinator, XCTUnwrap(coordinator.session), credits: .automatic) { _, _ in
+      XCTFail("缓冲后不应改播新发现的下一集")
+    }
+    let queue = try XCTUnwrap(screen.queue as? MoviePilotEpisodeQueue)
+    queue.nextItem = PlaybackIntent(item: BaseItemDto(id: "e2"))
+    skipClock(screen, 1319)
+    skipClock(screen, 1320)
+    let player = screen.enginePlayer
+    player.isBufferingForTesting = true
+    screen.handlePlayerEvent(.updated, generation: player.generation)
+    try await Task.sleep(for: .milliseconds(20))
+    queue.nextItem = PlaybackIntent(item: BaseItemDto(id: "e3"))
+    player.isBufferingForTesting = false
+    screen.handlePlayerEvent(.updated, generation: player.generation)
+    skipClock(screen, 1320.1)
+    try await Task.sleep(for: .milliseconds(20))
+    XCTAssertEqual(screen.segments.action?.nextID, "e3")
+  }
+
+  func testSkipUserPauseDuringBufferingRevokesDeferredSkip() async throws {
+    let signals = EngineSignalsStandIn()
+    let (screen, _) = try await embySkipScreen(intro: .automatic, start: 92, signals: signals)
+    skipClock(screen, 91.9)
+    skipClock(screen, 92.1)
+    let player = screen.enginePlayer
+    player.isBufferingForTesting = true
+    screen.handlePlayerEvent(.updated, generation: player.generation)
+    try await Task.sleep(for: .milliseconds(20))
+    signals.pause()
+    try await waitUntil { screen.playbackRequestStatus == .paused }
+    player.isBufferingForTesting = false
+    screen.handlePlayerEvent(.updated, generation: player.generation)
+    XCTAssertNotNil(screen.segments.introMenuAction)
+    signals.publishTransport(.playing)
+    try await waitUntil { screen.playbackRequestStatus == .playing }
+    skipClock(screen, 92.2)
+    try await Task.sleep(for: .milliseconds(20))
+    XCTAssertFalse(screen.isSeeking)
+    XCTAssertNotNil(screen.segments.action)
+  }
+
+  func testSkipBufferingAtOpeningBoundaryKeepsEntry() async throws {
+    let (screen, _) = try await embySkipScreen(intro: .automatic, start: 92)
+    skipClock(screen, 90)
+    skipClock(screen, 91.9)
+    await Task.yield()
+    XCTAssertFalse(screen.isSeeking)
+    XCTAssertNil(screen.segments.action)
+    skipBufferingSample(screen, at: 92)
+    skipClock(screen, 92.1)
+    try await waitUntil { screen.isSeeking }
+    XCTAssertEqual(screen.seconds, .seconds(180))
+  }
+
+  /// 在真实焦点系统上先聚焦再卸下控件，保留焦点历史，让进度条处于尚未获得焦点的一拍。
+  private func leavePreviousPlayerFocus(_ state: VideoPlayer.ViewState) async throws {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first { $0.isKeyWindow }
+    let window = UIWindow(windowScene: scene)
+    let host = UIHostingController(rootView: Button("下一集") {}
+      .coordinatedFocus("next").environmentObject(state.focusCoordinator).eraseToAnyView())
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    state.focusCoordinator.focus("next")
+    try await waitUntil { state.focusCoordinator.focusedIDs.contains("next") }
+    host.rootView = Color.clear.eraseToAnyView()
+    try await waitUntil { state.isFocusOutsidePlayer }
+  }
+
+  func testSkipProgressWithoutSettledFocusKeepsImmediatePause() async throws {
+    let (screen, container) = try await embySkipScreen()
+    let state = container.viewState
+    try await leavePreviousPlayerFocus(state)
+    skipClock(screen, 500)
+    state.showProgress(keepingControls: false)
+    XCTAssertTrue(state.isFocusOutsidePlayer)
+    XCTAssertEqual(state.presentation, .progress)
+    let press = PlaybackPress()
+    container.pressesBegan([press], with: nil)
+    container.pressesEnded([press], with: nil)
+    XCTAssertEqual(screen.playbackRequestStatus, .paused)
+    XCTAssertEqual(state.presentation, .controls)
+  }
+
+  func testSkipSecondEpisodeWhileProgressIsWaitingForFocus() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let signals = EngineSignalsStandIn()
+    let (screen, container) = try await embySkipScreen(intro: .afterFirst, owner: coordinator, signals: signals)
+    let state = container.viewState
+    try await leavePreviousPlayerFocus(state)
+    skipClock(screen, 0.3)
+    XCTAssertNotNil(screen.segments.action)
+    screen.playNewItem(intent: PlaybackIntent(item: BaseItemDto(id: "e2")))
+    await coordinator.switchTaskForTesting?.value
+    try await signals.waitUntilEngineTakesOver(screen.enginePlayer)
+    signals.duration = 1440
+    signals.finishReading(chapters: [])
+    signals.hasFirstFrame = true
+    try await waitUntil { screen.canSeek && screen.enginePlayer.isPlaying }
+    XCTAssertEqual(screen.session.item.id, "e2")
+    XCTAssertEqual(state.presentation, .progress)
+    XCTAssertTrue(state.isFocusOutsidePlayer)
+    skipClock(screen, 0.8)
+    try await waitUntil { screen.isSeeking }
+    XCTAssertEqual(screen.seconds, .seconds(88))
+  }
+
+  func testSkipFirstEpisodeStaysManualAndSecondReleaseCanPassSingleDeadline() async throws {
+    let (screen, container) = try await embySkipScreen(intro: .afterFirst)
+    skipClock(screen, 0.8)
+    await Task.yield()
+    XCTAssertFalse(screen.isSeeking)
+    XCTAssertEqual(screen.segments.action?.segment, .intro(start: 0, end: 90))
+    let now = ContinuousClock.now
+    container.handlePlayPauseBegan(at: now)
+    container.handlePlayPauseEnded(at: now + .milliseconds(50))
+    XCTAssertTrue(container.isHandlingPlayPause)
+    container.handlePlayPauseBegan(at: now + .milliseconds(250))
+    container.handlePlayPauseEnded(at: now + .milliseconds(340))
+    XCTAssertEqual(screen.playbackRequestStatus, .playing)
+    XCTAssertTrue(screen.isSeeking)
+    XCTAssertEqual(screen.seconds, .seconds(88))
+    XCTAssertFalse(container.isHandlingPlayPause)
+    XCTAssertNil(screen.segments.action)
+  }
+
+  func testSkipInitialOpeningRetriesWhileControlsAreCovered() async throws {
+    let (screen, container) = try await embySkipScreen(episode: 2, intro: .afterFirst)
+    container.viewState.isPresentingCloseConfirmation = true
+    skipClock(screen, 0.6)
+    await Task.yield()
+    XCTAssertFalse(screen.isSeeking)
+    container.viewState.isPresentingCloseConfirmation = false
+    skipClock(screen, 1.1)
+    try await waitUntil { screen.isSeeking }
+    XCTAssertEqual(screen.seconds, .seconds(88))
+  }
+
+  func testSkipIntroShortcutStartsTwoSecondsEarlyAndCrossesStartContinuously() async throws {
+    let (screen, container) = try await embySkipScreen(intro: .afterFirst, start: 92)
+    skipClock(screen, 89.9)
+    XCTAssertNil(screen.segments.action)
+    skipClock(screen, 90)
+    let early = try XCTUnwrap(screen.segments.action)
+    XCTAssertEqual(early.segment, .intro(start: 92, end: 182))
+    XCTAssertEqual(screen.segments.introMenuAction, early)
+    skipClock(screen, 91.9)
+    container.handlePlayPauseBegan()
+    container.handlePlayPauseEnded()
+    skipClock(screen, 92)
+    XCTAssertEqual(screen.segments.action, early)
+    container.handlePlayPauseBegan()
+    container.handlePlayPauseEnded()
+    XCTAssertTrue(screen.isSeeking)
+    XCTAssertEqual(screen.seconds, .seconds(180))
+    XCTAssertEqual(screen.playbackRequestStatus, .playing)
+  }
+
+  func testSkipMPMarkerOnlyChaptersFallBackWithoutLosingSkipActions() async throws {
+    let (coordinator, _, _) = mpPlayback(admin: false)
+    let queued = try mpSeriesFixture(detail: #"""
+      "chapters":[{"start_ms":0,"title":"IntroStart#SA"},{"start_ms":90000,"title":"IntroEnd#SA"},
+                  {"start_ms":1260000,"title":"CreditsStart#SA"}]
+      """#)
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    let signals = EngineSignalsStandIn()
+    let (screen, _) = try await skipScreen(coordinator, XCTUnwrap(coordinator.session), signals: signals)
+    let generated = try XCTUnwrap(ShownChapters(screen).panel)
+    XCTAssertEqual(generated.chapters.map(\.startSeconds), [.zero, .seconds(600), .seconds(1200)])
+    skipClock(screen, 20)
+    XCTAssertEqual(screen.segments.action?.segment, .intro(start: 0, end: 90))
+    signals.publishChapters([
+      ServerChapter(name: "序幕", startSeconds: 0), ServerChapter(name: "正文", startSeconds: 100),
+    ])
+    try await waitUntil { screen.chapters.loaded.count == 2 }
+    let embedded = try XCTUnwrap(ShownChapters(screen).panel)
+    XCTAssertEqual(embedded.chapters.map(\.displayTitle), ["序幕", "正文"])
+    XCTAssertEqual(embedded.nextChapter(after: .seconds(20))?.startSeconds, .seconds(100))
+    XCTAssertEqual(screen.segments.visibleSegments, [.intro(start: 0, end: 90), .credits(start: 1260)])
+  }
+
+  func testSkipCreditsShortcutStartsAtCreditsWithMPStrmAssistantChapters() async throws {
+    let (coordinator, _, _) = mpPlayback(admin: false)
+    let queued = try mpSeriesFixture(detail: #"""
+      "chapters":[{"start_ms":0,"title":"IntroStart#SA"},{"start_ms":1500,"title":"OP"},
+                  {"start_ms":30000,"title":"Chapter 1"},{"start_ms":90000,"title":"IntroEnd#SA"},
+                  {"start_ms":91000,"title":"Part A"},{"start_ms":1000000,"title":"Bonus#SA"},
+                  {"start_ms":1240000,"title":"ED"},
+                  {"start_ms":1260000,"title":"CreditsStart#SA"}]
+      """#)
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    var switched: [String] = []
+    let (screen, container) = try await skipScreen(coordinator, XCTUnwrap(coordinator.session)) { request, completion in
+      guard case .item(let id, _, _, _) = request else { return XCTFail("片尾只能切集") }
+      switched.append(id)
+      completion(.discarded)
+    }
+    let panel = try XCTUnwrap(ShownChapters(screen).panel)
+    XCTAssertEqual(panel.chapters.map(\.startSeconds),
+      [.milliseconds(1500), .seconds(30), .seconds(91), .seconds(1000), .seconds(1240)])
+    XCTAssertEqual(panel.chapters.first?.displayTitle, "OP")
+    XCTAssertEqual(panel.chapters.suffix(3).map(\.displayTitle), ["Part A", "Bonus#SA", "ED"])
+    XCTAssertEqual(panel.nextChapter(after: .seconds(30))?.startSeconds, .seconds(91))
+    XCTAssertEqual(panel.previousChapter(before: .seconds(92))?.startSeconds, .seconds(30))
+    let queue = try XCTUnwrap(screen.queue as? MoviePilotEpisodeQueue)
+    queue.nextItem = PlaybackIntent(item: BaseItemDto(id: "e2"))
+    skipClock(screen, 60)
+    XCTAssertEqual(screen.segments.action?.segment, .intro(start: 0, end: 90))
+    skipClock(screen, 1258)
+    XCTAssertNil(screen.segments.action)
+    skipClock(screen, 1259.9)
+    XCTAssertNil(screen.segments.action)
+    container.handlePlayPauseBegan()
+    container.handlePlayPauseEnded()
+    XCTAssertEqual(screen.playbackRequestStatus, .paused, "片尾起点前单按仍应立即暂停")
+    XCTAssertFalse(container.isHandlingPlayPause)
+    screen.setPlaybackRequestStatus(status: .playing)
+    skipClock(screen, 1260)
+    XCTAssertEqual(screen.segments.action?.nextID, "e2")
+    XCTAssertNil(screen.segments.introMenuAction)
+    for _ in 0..<2 {
+      container.handlePlayPauseBegan()
+      container.handlePlayPauseEnded()
+    }
+    XCTAssertEqual(switched, ["e2"])
+    XCTAssertFalse(screen.isSeeking)
+  }
+
+  func testSkipRewindingFromExactStartKeepsIntroManual() async throws {
+    let (screen, container) = try await embySkipScreen(intro: .automatic, start: 92)
+    skipClock(screen, 91)
+    container.viewState.isPresentingCloseConfirmation = true
+    skipClock(screen, 92)
+    XCTAssertFalse(screen.isSeeking)
+    container.viewState.isPresentingCloseConfirmation = false
+    screen.handlePlayerEvent(.seekStarted, generation: screen.enginePlayer.generation)
+    skipClock(screen, 90)
+    XCTAssertNotNil(screen.segments.action, "从片头起点退回预告区间时应恢复手动提示")
+    skipClock(screen, 92.1)
+    await Task.yield()
+    XCTAssertFalse(screen.isSeeking)
+    XCTAssertNotNil(screen.segments.action)
+  }
+
+  func testSkipIntroUsesConfirmedClockEvenWhenSliderAlreadyShowsTarget() async throws {
+    let (screen, _) = try await embySkipScreen()
+    skipClock(screen, 88)
+    skipClock(screen, 87.9)
+    XCTAssertEqual(screen.seconds, .seconds(88))
+    let player = screen.enginePlayer
+    var targets: [Double] = []
+    player.seekRequestForTesting = { [weak player] target in
+      targets.append(target)
+      player?.seekDidChange(.init(id: 1, origin: .programmatic, outcome: .began, target: target))
+      player?.seekDidChange(.init(id: 1, origin: .programmatic, outcome: .landed(renderedTime: target), target: target))
+    }
+    screen.segments.perform(try XCTUnwrap(screen.segments.action))
+    try await waitUntil { !screen.isSeeking }
+    XCTAssertEqual(targets, [88])
+    XCTAssertNil(screen.segments.action)
+  }
+
+  func testSkipRewoundIntroDoesNotReappearAfterDoublePressUntilAnotherSeek() async throws {
+    let (screen, container) = try await embySkipScreen(intro: .automatic, start: 92)
+    let player = screen.enginePlayer
+    var targets: [Double] = []
+    player.seekRequestForTesting = { [weak player] target in
+      targets.append(target)
+      let id = UInt64(targets.count)
+      player?.seekDidChange(.init(id: id, origin: .programmatic, outcome: .began, target: target))
+      let actual = id == 2 ? 179.5 : target
+      player?.seekDidChange(.init(id: id, origin: .programmatic, outcome: .landed(renderedTime: actual), target: target))
+    }
+    skipClock(screen, 230)
+    XCTAssertTrue(screen.seek(to: .seconds(110)))
+    try await waitUntil { !screen.isSeeking }
+    skipClock(screen, 110)
+    XCTAssertNotNil(screen.segments.action)
+    for _ in 0..<2 {
+      container.handlePlayPauseBegan()
+      container.handlePlayPauseEnded()
+    }
+    try await waitUntil { !screen.isSeeking }
+    XCTAssertEqual(targets, [110, 180])
+    // 落点略早、时钟追上请求位置、最后两秒都不能再次激活提示和双击。
+    for position in [179.5, 179.8, 180, 181.2] {
+      skipClock(screen, position)
+      XCTAssertNil(screen.segments.current)
+      XCTAssertNil(screen.segments.action)
+      XCTAssertNil(screen.segments.introMenuAction)
+    }
+    XCTAssertTrue(screen.seek(to: .seconds(100)))
+    try await waitUntil { !screen.isSeeking }
+    skipClock(screen, 100)
+    XCTAssertNotNil(screen.segments.action)
+    await Task.yield()
+    XCTAssertFalse(screen.isSeeking, "用户退回仍可手动跳，不能再自动跳")
+  }
+
+  func testSkipLastTwoSecondsExpireMenuAndKeepImmediatePause() async throws {
+    let (screen, container) = try await embySkipScreen()
+    skipClock(screen, 87.9)
+    let old = try XCTUnwrap(screen.segments.introMenuAction)
+    skipClock(screen, 88)
+    XCTAssertNil(screen.segments.action)
+    XCTAssertNil(screen.segments.introMenuAction)
+    screen.segments.perform(old, fromMenu: true)
+    XCTAssertFalse(screen.isSeeking)
+    container.handlePlayPauseBegan()
+    container.handlePlayPauseEnded()
+    XCTAssertEqual(screen.playbackRequestStatus, .paused)
+    XCTAssertFalse(container.isHandlingPlayPause)
+  }
+
+  func testSkipFailedOrSupersededIntroAllowsManualRetry() async throws {
+    let (screen, _) = try await embySkipScreen()
+    let player = screen.enginePlayer
+    var targets: [Double] = []
+    player.seekRequestForTesting = { [weak player, weak screen] target in
+      targets.append(target)
+      let id = UInt64(targets.count)
+      player?.seekDidChange(.init(id: id, origin: .programmatic, outcome: .began, target: target))
+      if id == 1 {
+        player?.seekDidChange(.init(id: id, origin: .programmatic, outcome: .stalled, target: target))
+      } else {
+        if id == 2 { screen?.seek(to: .seconds(25)) }
+        player?.seekDidChange(.init(id: id, origin: .programmatic, outcome: .landed(renderedTime: target), target: target))
+      }
+    }
+    skipClock(screen, 10)
+    screen.segments.perform(try XCTUnwrap(screen.segments.action))
+    try await waitUntil { !screen.isSeeking }
+    skipClock(screen, 11)
+    screen.segments.perform(try XCTUnwrap(screen.segments.action))
+    try await waitUntil { !screen.isSeeking }
+    skipClock(screen, 25)
+    XCTAssertNotNil(screen.segments.action)
+    XCTAssertEqual(targets, [88, 88, 25])
+  }
+
+  func testSkipPausedMenuOnlySeeksInsideCurrentIntro() async throws {
+    let signals = EngineSignalsStandIn()
+    let (screen, _) = try await embySkipScreen(signals: signals)
+    skipClock(screen, 20)
+    let old = try XCTUnwrap(screen.segments.introMenuAction)
+    skipClock(screen, 91)
+    screen.segments.perform(old, fromMenu: true)
+    XCTAssertFalse(screen.isSeeking)
+    skipClock(screen, 30)
+    signals.pause()
+    try await waitUntil { screen.playbackRequestStatus == .paused }
+    XCTAssertNil(screen.segments.action)
+    let menu = try XCTUnwrap(screen.segments.introMenuAction)
+    screen.segments.perform(menu)
+    XCTAssertFalse(screen.isSeeking, "暂停时不能接受过期自动操作或快捷键")
+    screen.segments.perform(menu, fromMenu: true)
+    XCTAssertEqual(screen.seconds, .seconds(88))
+    XCTAssertEqual(screen.playbackRequestStatus, .paused)
+  }
+
+  func testSkipSecondPressHeldTooLongSettlesOnlyFirstPause() async throws {
+    let (screen, container) = try await embySkipScreen()
+    skipClock(screen, 50)
+    let now = ContinuousClock.now
+    container.handlePlayPauseBegan(at: now)
+    container.handlePlayPauseEnded(at: now + .milliseconds(50))
+    container.handlePlayPauseBegan(at: now + .milliseconds(140))
+    container.handlePlayPauseEnded(at: now + .milliseconds(350))
+    XCTAssertFalse(container.isHandlingPlayPause)
+    XCTAssertEqual(screen.playbackRequestStatus, .paused)
+    XCTAssertFalse(screen.isSeeking)
+  }
+
+  func testSkipLateSecondPressSettlesFirstBeforeTimerRuns() async throws {
+    let (screen, container) = try await embySkipScreen()
+    skipClock(screen, 50)
+    let now = ContinuousClock.now
+    container.handlePlayPauseBegan(at: now)
+    container.handlePlayPauseEnded(at: now + .milliseconds(50))
+    container.handlePlayPauseBegan(at: now + .milliseconds(271))
+    XCTAssertEqual(screen.playbackRequestStatus, .paused)
+    container.handlePlayPauseEnded(at: now + .milliseconds(310))
+    XCTAssertEqual(screen.playbackRequestStatus, .playing)
+    XCTAssertFalse(container.isHandlingPlayPause)
+    XCTAssertFalse(screen.isSeeking)
+  }
+
+  private func configureSkipParts(gate: DispatchSemaphore? = nil) {
+    configureMultipart(episode: true)
+    PlaybackURLProtocol.stub.configure { stub in
+      stub.partsGate = gate
+      for id in ["e-s2e3", "cd2"] {
+        let key = "\(Self.lan)|\(id)"
+        stub.playbackInfoByItem[key] = stub.playbackInfoByItem[key]?.replacingOccurrences(
+          of: #""MediaStreams":"#,
+          with: #""Chapters":[{"Name":"OP","StartPositionTicks":100000000},{"Name":"正片","StartPositionTicks":200000000},{"Name":"ED","StartPositionTicks":1050000000}],"MediaStreams":"#)
+      }
+    }
+  }
+
+  func testSkipHiddenCreditsInFirstPartDoNotSuppressFinalPart() async throws {
+    configureSkipParts()
+    let coordinator = makeCoordinator(makeService())
+    await run(coordinator, .episode(try queued(0), accepting: .confirmedOnly))
+    let session = try XCTUnwrap(coordinator.session)
+    let signals = EngineSignalsStandIn()
+    let (screen, _) = try await skipScreen(coordinator, session, credits: .automatic, signals: signals)
+    signals.duration = 120
+    try await waitUntil { screen.runtime == .seconds(120) }
+    skipClock(screen, 100)
+    screen.enginePlayer.seekDidChange(.init(id: 1, origin: .programmatic, outcome: .began, target: 110))
+    skipClock(screen, 110)
+    XCTAssertNil(screen.segments.action)
+    signals.publishTransport(.ended)
+    try await waitUntil { session.playback.stream.item.id == "cd2" }
+    try await signals.waitUntilEngineTakesOver(screen.enginePlayer)
+    signals.duration = 120
+    signals.finishReading(chapters: [])
+    signals.hasFirstFrame = true
+    try await waitUntil { screen.canSeek && screen.enginePlayer.isPlaying && screen.queue?.nextItem != nil }
+    XCTAssertEqual(screen.segments.visibleSegments, [.credits(start: 105)])
+    skipClock(screen, 104)
+    skipClock(screen, 105)
+    try await waitUntil { session.item.id == "e-next" }
+  }
+
+  func testSkipMarkersFollowEpisodePartsAndRememberReviewOnReturn() async throws {
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    configureSkipParts(gate: gate)
+    let coordinator = makeCoordinator(makeService())
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "e-s2e3"))
+    let session = try XCTUnwrap(coordinator.session)
+    let signals = EngineSignalsStandIn()
+    let (screen, _) = try await skipScreen(coordinator, session, intro: .automatic, signals: signals, waitForParts: false)
+    signals.duration = 120
+    try await waitUntil { screen.runtime == .seconds(120) }
+    XCTAssertNotNil(session.partLoad)
+    let intro = MediaSegment.intro(start: 10, end: 20)
+    XCTAssertEqual(screen.segments.visibleSegments, [intro])
+    gate.signal()
+    await session.partLoad?.value
+    XCTAssertEqual(screen.segments.visibleSegments, [intro])
+    skipClock(screen, 25)
+    screen.handlePlayerEvent(.seekStarted, generation: screen.enginePlayer.generation)
+    skipClock(screen, 11)
+    XCTAssertEqual(screen.segments.action?.segment, intro)
+    func changePart(_ id: String) async throws {
+      screen.selectPart(id)
+      await coordinator.switchTaskForTesting?.value
+      XCTAssertEqual(session.playback.stream.item.id, id)
+      try await signals.waitUntilEngineTakesOver(screen.enginePlayer)
+      signals.duration = 120
+      signals.finishReading(chapters: [])
+      signals.hasFirstFrame = true
+      try await waitUntil { screen.canSeek && screen.enginePlayer.isPlaying }
+    }
+    try await changePart("cd2")
+    XCTAssertEqual(screen.segments.visibleSegments, [.credits(start: 105)])
+    try await changePart("e-s2e3")
+    skipClock(screen, 9)
+    skipClock(screen, 10.1)
+    try await Task.sleep(for: .milliseconds(20))
+    XCTAssertFalse(screen.isSeeking)
+    XCTAssertEqual(screen.segments.action?.segment, intro)
+  }
+
+  func testSkipChangingVersionPreservesManualReview() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let info = #"""
+      {"MediaSources":[
+       {"Id":"a","Container":"mkv","Chapters":[{"Name":"OP","StartPositionTicks":100000000},{"Name":"正文","StartPositionTicks":200000000}]},
+       {"Id":"b","Container":"mkv","Chapters":[{"Name":"OP","StartPositionTicks":120000000},{"Name":"正文","StartPositionTicks":240000000}]}]}
+      """#
+    let session = try await startEpisodeSession(coordinator, playbackInfo: info)
+    let signals = EngineSignalsStandIn()
+    let (screen, _) = try await skipScreen(coordinator, session, intro: .automatic, signals: signals)
+    let firstIsA = session.mediaSource.id == "a"
+    skipClock(screen, 25)
+    screen.handlePlayerEvent(.seekStarted, generation: screen.enginePlayer.generation)
+    skipClock(screen, 15)
+    XCTAssertNotNil(screen.segments.action)
+    var next = try XCTUnwrap(screen.playbackItem).resumingIntent(at: .zero)
+    next.configuration.selectMediaSource(id: firstIsA ? "b" : "a")
+    screen.playNewItem(intent: next)
+    await coordinator.switchTaskForTesting?.value
+    try await signals.waitUntilEngineTakesOver(screen.enginePlayer)
+    signals.duration = 1440
+    signals.finishReading(chapters: [])
+    signals.hasFirstFrame = true
+    try await waitUntil { screen.canSeek && screen.enginePlayer.isPlaying }
+    skipClock(screen, 9)
+    skipClock(screen, 13)
+    try await Task.sleep(for: .milliseconds(20))
+    XCTAssertFalse(screen.isSeeking)
+    XCTAssertEqual(screen.segments.action?.segment, firstIsA ? .intro(start: 12, end: 24) : .intro(start: 10, end: 20))
+  }
+
+  func testSkipSecondaryDiscTitleDoesNotUseMainIntro() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let info = #"""
+      {"MediaSources":[{"Id":"disc","Container":"iso","Protocol":"File",
+       "RunTimeTicks":14400000000,"Chapters":[{"Name":"OP","StartPositionTicks":100000000},
+       {"Name":"正片","StartPositionTicks":300000000}]}]}
+      """#
+    let session = try await startEpisodeSession(coordinator, playbackInfo: info)
+    let signals = EngineSignalsStandIn()
+    let (screen, _) = try await skipScreen(coordinator, session, signals: signals)
+    signals.discTitles = [.init(id: 0, durationSeconds: 1440), .init(id: 1, durationSeconds: 300)]
+    signals.selectedDiscTitleID = 0
+    try await waitUntil { screen.enginePlayer.selectedDiscTitleID == 0 }
+    skipClock(screen, 11)
+    XCTAssertNotNil(screen.segments.action)
+    XCTAssertTrue(screen.selectDiscTitle(1))
+    try await signals.waitUntilEngineTakesOver(screen.enginePlayer)
+    signals.selectedDiscTitleID = 1
+    signals.duration = 300
+    signals.finishReading(chapters: [])
+    signals.hasFirstFrame = true
+    try await waitUntil { screen.canSeek && session.isPlayingSecondaryTitle }
+    skipClock(screen, 11)
+    XCTAssertNil(screen.segments.action)
+    XCTAssertTrue(screen.segments.visibleSegments.isEmpty)
+  }
+
+  func testSkipSecondEpisodeOpensAutomaticallyFromZero() async throws {
+    let (screen, _) = try await embySkipScreen(episode: 2, intro: .afterFirst)
+    skipClock(screen, 0.8)
+    try await waitUntil { screen.isSeeking }
+    XCTAssertEqual(screen.seconds, .seconds(88))
+  }
+
+  func testSkipCombinedFileAndReviewCannotTriggerAutomaticSeek() async throws {
+    let (screen, _) = try await embySkipScreen(episode: 2, intro: .afterFirst, end: 3)
+    skipClock(screen, 0.8)
+    try await Task.sleep(for: .milliseconds(20))
+    XCTAssertFalse(screen.isSeeking)
+    XCTAssertNotNil(screen.segments.action)
+    skipClock(screen, 95)
+    XCTAssertNil(screen.segments.action)
+    screen.session.scope.apiService?.accountData.setString("automatic", for: .skipIntro)
+    screen.handlePlayerEvent(.seekStarted, generation: screen.enginePlayer.generation)
+    skipClock(screen, 0)
+    await Task.yield()
+    XCTAssertFalse(screen.isSeeking)
+    XCTAssertNotNil(screen.segments.action)
+  }
+
+  private final class PlaybackPress: UIPress {
+    override var type: UIPress.PressType { .playPause }
+  }
+
+  func testSkipCancelAndNoNextEpisodeKeepNormalPlayButton() async throws {
+    let (screen, container) = try await embySkipScreen()
+    skipClock(screen, 25)
+    let first = PlaybackPress()
+    let second = PlaybackPress()
+    container.pressesBegan([first], with: nil)
+    container.pressesEnded([first], with: nil)
+    XCTAssertTrue(container.isHandlingPlayPause)
+    container.pressesBegan([second], with: nil)
+    container.pressesCancelled([second], with: nil)
+    container.pressesEnded([second], with: nil)
+    XCTAssertFalse(container.isHandlingPlayPause)
+    container.settlePause()
+    XCTAssertEqual(screen.playbackRequestStatus, .playing)
+    skipClock(screen, 1321)
+    XCTAssertNil(screen.segments.action)
+    container.handlePlayPauseBegan()
+    container.handlePlayPauseEnded()
+    XCTAssertFalse(container.isHandlingPlayPause)
+    XCTAssertEqual(screen.playbackRequestStatus, .paused)
+  }
+
+  func testSkipDisabledAndSinglePressApplyAccountPreferenceImmediately() async throws {
+    let (screen, container) = try await embySkipScreen(intro: .off)
+    skipClock(screen, 5)
+    XCTAssertNil(screen.segments.action)
+    screen.session.scope.apiService?.accountData.setString("manual", for: .skipIntro)
+    XCTAssertNotNil(screen.segments.action)
+    container.handlePlayPauseBegan()
+    container.handlePlayPauseEnded()
+    XCTAssertEqual(screen.playbackRequestStatus, .playing)
+    try await waitUntil { screen.playbackRequestStatus == .paused }
+    XCTAssertFalse(container.isHandlingPlayPause)
+  }
+
+  private func checkMPIntroWhileLoadingQueue(late: Bool) async throws {
+    let (coordinator, _, _) = mpPlayback(admin: false)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    let episode = Self.mpEpisode.replacingOccurrences(of: #""episode_number":1"#, with: #""episode_number":2"#)
+      .replacingOccurrences(of: #""resume_position_ms":60000"#, with: #""resume_position_ms":0"#)
+    _ = try mpSeriesFixture(
+      detail: #""chapters":[{"start_ms":500,"title":"OP"},{"start_ms":90500,"title":"Part A"}]"#, episode: episode)
+    PlaybackURLProtocol.stub.configure {
+      $0.browseGates["mp|detail|s1"] = gate
+      $0.mediaDetails["/api/v1/media/100"] = #"{"tmdb_id":100,"source":"themoviedb","title":"长风渡","type":"电视剧"}"#
+    }
+    await run(coordinator, .serverEpisode(serverName: "mp", itemID: "e1"))
+    let session = try XCTUnwrap(coordinator.session)
+    let (screen, _) = try await skipScreen(coordinator, session, intro: .afterFirst)
+    XCTAssertNil(session.episode)
+    XCTAssertNotNil(session.episodeContextLoad)
+    skipClock(screen, 0.8)
+    XCTAssertNil(screen.segments.action)
+    if late {
+      skipClock(screen, 2.1)
+      XCTAssertNotNil(screen.segments.action)
+    }
+    gate.signal()
+    await session.episodeContextLoad?.value
+    XCTAssertEqual(session.episode?.episode.episodeNumber, 2)
+    skipClock(screen, late ? 2.5 : 1.2)
+    if late {
+      try await Task.sleep(for: .milliseconds(20))
+      XCTAssertFalse(screen.isSeeking, "已经提示可手动跳过时，迟到的队列不能改变决定")
+      XCTAssertNotNil(screen.segments.action)
+    } else {
+      try await waitUntil { screen.isSeeking }
+      XCTAssertEqual(screen.seconds, .seconds(88.5))
+    }
+  }
+
+  func testSkipMPStartAllowsEarlyQueue() async throws {
+    try await checkMPIntroWhileLoadingQueue(late: false)
+  }
+
+  func testSkipMPStartKeepsLateQueueManual() async throws {
+    try await checkMPIntroWhileLoadingQueue(late: true)
+  }
+
+  private final class LeftPress: UIPress {
+    override var type: UIPress.PressType { .leftArrow }
+    override var phase: UIPress.Phase { .began }
+  }
+
+  func testSkipHeldDirectionBlocksAutomaticCreditsBeforeScanStarts() async throws {
+    let (coordinator, service, _) = mpPlayback(admin: false)
+    let queued = try mpSeriesFixture(detail: #""chapters":[{"start_ms":1320000,"title":"片尾"}]"#)
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    let (screen, container) = try await skipScreen(
+      coordinator, XCTUnwrap(coordinator.session), credits: .automatic
+    ) { _, completion in
+      XCTFail("按住左键准备回看时不能自动切集")
+      completion(.discarded)
+    }
+    let state = container.viewState
+    let controls = VideoPlayer.PlaybackControls().environment(state).environment(screen)
+      .environmentObject(state.focusCoordinator).environmentObject(state.toastProxy)
+      .environmentObject(service).colorScheme(.dark)
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first { $0.isKeyWindow }
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = UIHostingController(rootView: controls)
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    state.showProgress(keepingControls: false)
+    try await waitUntil { state.isProgressBarFocused }
+    let queue = try XCTUnwrap(screen.queue as? MoviePilotEpisodeQueue)
+    queue.nextItem = PlaybackIntent(item: BaseItemDto(id: "e2"))
+    skipClock(screen, 1319.8)
+    let press = LeftPress()
+    container.pressesBegan([press], with: nil)
+    XCTAssertFalse(state.allowsAutomaticSkip(atOpening: false))
+    XCTAssertFalse(state.isScrubbing)
+    skipClock(screen, 1320)
+    try await Task.sleep(for: .milliseconds(20))
+    XCTAssertNotNil(screen.segments.action)
+    container.pressesCancelled([press], with: nil)
+    XCTAssertTrue(state.allowsAutomaticSkip(atOpening: false))
+    skipClock(screen, 1320.5)
+    await Task.yield()
+  }
+
+  func testSkipAutomaticCreditsSwitchOnceAndLeaveLateQueueManual() async throws {
+    let (coordinator, _, _) = mpPlayback(admin: false)
+    let queued = try mpSeriesFixture(detail: #""chapters":[{"start_ms":1320000,"title":"片尾"}]"#)
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    let session = try XCTUnwrap(coordinator.session)
+    var switched: [String] = []
+    let (screen, _) = try await skipScreen(coordinator, session, credits: .automatic) { request, completion in
+      guard case .item(let id, _, _, _) = request else { return XCTFail("片尾只能切集") }
+      switched.append(id)
+      completion(.discarded)
+    }
+    let queue = try XCTUnwrap(screen.queue as? MoviePilotEpisodeQueue)
+    queue.nextItem = PlaybackIntent(item: BaseItemDto(id: "e2"))
+    skipClock(screen, 1318)
+    skipClock(screen, 1319)
+    await Task.yield()
+    XCTAssertTrue(switched.isEmpty)
+    XCTAssertNil(screen.segments.action)
+    skipBufferingSample(screen, at: 1320)
+    skipClock(screen, 1320.1)
+    skipClock(screen, 1320.5)
+    try await waitUntil { switched == ["e2"] }
+    skipClock(screen, 1321)
+    queue.nextItem = nil
+    skipClock(screen, 1322)
+    queue.nextItem = PlaybackIntent(item: BaseItemDto(id: "e3"))
+    skipClock(screen, 1323)
+    await Task.yield()
+    XCTAssertEqual(switched, ["e2"])
+    XCTAssertEqual(screen.segments.action?.nextID, "e3")
+    XCTAssertFalse(screen.isSeeking)
+  }
+
+  func testSkipChangedQueueBetweenPressesDoesNotPlayReplacement() async throws {
+    let (coordinator, _, _) = mpPlayback(admin: false)
+    let queued = try mpSeriesFixture(detail: #""chapters":[{"start_ms":1320000,"title":"ED"}]"#)
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    let (screen, container) = try await skipScreen(coordinator, XCTUnwrap(coordinator.session)) { _, _ in
+      XCTFail("两下之间目标已变化，不能切集")
+    }
+    let queue = try XCTUnwrap(screen.queue as? MoviePilotEpisodeQueue)
+    queue.nextItem = PlaybackIntent(item: BaseItemDto(id: "e2"))
+    skipClock(screen, 1330)
+    container.handlePlayPauseBegan()
+    container.handlePlayPauseEnded()
+    XCTAssertTrue(container.isHandlingPlayPause)
+    queue.nextItem = PlaybackIntent(item: BaseItemDto(id: "e3"))
+    container.handlePlayPauseBegan()
+    container.handlePlayPauseEnded()
+    XCTAssertEqual(screen.playbackRequestStatus, .paused)
+    XCTAssertFalse(container.isHandlingPlayPause)
+  }
+
+  func testSkipMPChaptersAndCreditsUseOnlyCurrentNextIntent() async throws {
+    let (coordinator, _, streams) = mpPlayback(admin: false)
+    let queued = try mpSeriesFixture()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|e1"] = String(Self.mpEpisode.dropLast()) +
+        #","media_sources":[{"id":"source1","chapters":[{"start_ms":0,"title":"OP"},{"start_ms":90000,"title":"正片"},{"start_ms":1320000,"title":"ED"}]}]}"#
+    }
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    let session = try XCTUnwrap(coordinator.session)
+    var switched: [String] = []
+    let (screen, container) = try await skipScreen(coordinator, session, intro: .automatic) { request, completion in
+      guard case .item(let id, _, _, _) = request else { return XCTFail("片尾只能切集") }
+      switched.append(id)
+      completion(.discarded)
+    }
+    XCTAssertEqual(streams.selected, ["mp|e1|source1"])
+    skipClock(screen, 60)
+    XCTAssertEqual(screen.segments.action?.segment, .intro(start: 0, end: 90))
+    await Task.yield()
+    XCTAssertFalse(screen.isSeeking, "续播到片头中途保持手动")
+    let queue = try XCTUnwrap(screen.queue as? MoviePilotEpisodeQueue)
+    queue.nextItem = PlaybackIntent(item: BaseItemDto(id: "e2"))
+    skipClock(screen, 1321)
+    let action = try XCTUnwrap(screen.segments.action)
+    XCTAssertEqual(action.nextID, "e2")
+    queue.nextItem = nil
+    screen.segments.perform(action)
+    XCTAssertEqual(screen.state, .playback)
+    queue.nextItem = PlaybackIntent(item: BaseItemDto(id: "e2"))
+    for _ in 0..<2 {
+      container.handlePlayPauseBegan()
+      container.handlePlayPauseEnded()
+    }
+    XCTAssertEqual(switched, ["e2"])
+    XCTAssertFalse(screen.isSeeking)
   }
 }

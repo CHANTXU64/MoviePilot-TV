@@ -1808,6 +1808,30 @@ struct SystemView: View {
             }
             .focused($focusedItem, equals: .defaultTextStyle)
           }
+        case .skip(let kind):
+          if let hint = viewModel.trackSettingUnavailableHint {
+            readOnlySettingRow(kind.settingTitle, value: "暂不可用", focus: .skip(kind), accessibilityHint: hint)
+          } else {
+            Menu {
+              Picker(kind.settingTitle, selection: Binding(
+                get: { viewModel.skipMode(kind) },
+                set: { mode in
+                  if !viewModel.setSkipMode(mode, for: kind) {
+                    notificationManager.show(message: "未能保存播放偏好，请稍后重试", type: .error)
+                  }
+                }
+              )) {
+                ForEach(PlaybackSkipMode.allCases, id: \.self) { mode in
+                  Text(mode.title).tag(mode)
+                }
+              }
+              .pickerStyle(.inline)
+            } label: {
+              row(kind.settingTitle, value: viewModel.skipMode(kind).title)
+            }
+            .menuOrder(.fixed)
+            .focused($focusedItem, equals: .skip(kind))
+          }
         case .clearTrackMemory, .clearVersionMemory:
           let kind: SystemViewModel.PlaybackMemory = item == .clearTrackMemory ? .tracks : .versions
           let focus: SystemSettingsFocus = kind == .tracks ? .clearTrackMemory : .clearVersionMemory
@@ -2300,6 +2324,11 @@ struct SystemView: View {
       return "“仅强制”只在外语对白等片段显示翻译。"
     case (.playback, .defaultTextStyle):
       return "“字幕自带样式”会保留字幕的字体、排版和特效。"
+    case (.playback, .skip(let kind)):
+      if let hint = viewModel.trackSettingUnavailableHint { return hint }
+      return kind == .intro
+        ? "识别到剧集片头时，连按两下播放键跳过。首集按每季第 1 集计算。"
+        : "进入片尾时，连按两下播放键播放下一集。自动切集可能错过彩蛋。关闭后仍可在播完时连播。"
     case (.playback, .clearTrackMemory), (.playback, .clearVersionMemory):
       return apiService.accountData.hasPreferenceAccount ? nil : "账号信息恢复后才能清除。"
     case (.playback, .moviePilotOnly):
@@ -2550,6 +2579,7 @@ enum SystemSettingsFocus: Hashable {
   case discScanDiagnostics, nativeVideoFrameDiagnostics
   #endif
   case losslessSurroundAudio
+  case skip(PlaybackSkipKind)
   case audioLanguage, subtitleLanguage, subtitleMode, defaultTextStyle, clearTrackMemory,
     clearVersionMemory
   case moviePilotOnly

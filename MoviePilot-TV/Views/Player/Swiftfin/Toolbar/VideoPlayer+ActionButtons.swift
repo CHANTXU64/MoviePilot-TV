@@ -135,11 +135,23 @@ extension VideoPlayer.PlaybackControls.Toolbar {
         }
 
         @ViewBuilder
+        private var skipIntroButton: some View {
+            if let action = mediaSession.segments.introMenuAction {
+                Button {
+                    mediaSession.segments.perform(action, fromMenu: true)
+                } label: {
+                    Label(action.segment.kind.actionTitle, systemImage: AppSymbol.skipSegment)
+                }
+            }
+        }
+
+        @ViewBuilder
         private var compactView: some View {
             let barButtons = barActionButtons
             let menuButtons = menuActionButtons.subtracting(barActionButtons)
 
             Menu {
+                skipIntroButton
                 ForEach(
                     barButtons,
                     content: view(for:)
@@ -170,6 +182,7 @@ extension VideoPlayer.PlaybackControls.Toolbar {
 
                 if menuActionButtons.isNotEmpty {
                     Menu {
+                        skipIntroButton
                         ForEach(
                             menuActionButtons,
                             content: view(for:)

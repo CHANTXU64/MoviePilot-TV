@@ -167,9 +167,14 @@ extension MoviePilotServerConnection {
     }
 
     private func illustratedChapters() -> [ServerChapter] {
-      let list = version.source.chapters
+      var list = version.source.chapters
       guard version.choice.index == 0 else { return list }
-      let images = Dictionary(grouping: (info.chapters ?? []).compactMap(\.value), by: \.start_ms)
+      let chapters = (info.chapters ?? []).compactMap(\.value)
+      // 详情没有章节时，仅用已核对条目和片源的单版本取流结果。
+      if list.isEmpty, version.sources.count == 1, version.uniqueSourceID != nil {
+        list = MoviePilotMediaItem.serverChapters(chapters)
+      }
+      let images = Dictionary(grouping: chapters, by: \.start_ms)
       let starts = Dictionary(grouping: list, by: \.startSeconds)
       return list.map { chapter in
         guard starts[chapter.startSeconds]?.count == 1,

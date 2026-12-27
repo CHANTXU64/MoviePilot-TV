@@ -691,7 +691,7 @@ nonisolated struct ServerTrack: Equatable, Sendable, Identifiable {
   }
 }
 
-/// 服务器检测出的片头、片尾位置。现在只建数据，播放界面以后用它做跳过片头和片尾「下一集」。
+/// 服务器检测出的片头、片尾位置。供播放器跳过片头或在片尾播放下一集。
 nonisolated struct PlaybackMarker: Equatable, Sendable {
   enum Kind: Equatable, Sendable {
     case intro, credits

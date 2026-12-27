@@ -4,6 +4,47 @@ import XCTest
 
 @MainActor
 extension SystemSessionBehaviorTests {
+  func testSkipMissingProfileRecoveryInvalidatesOldPlaybackScope() {
+    let manager = APIService.isolatedManager()
+    let user = sessionToken(userId: 98, accessToken: "profile-test", userName: "viewer")
+    let base = "https://skip-profile.local"
+    manager.replaceSession(baseURL: base, token: user.access_token, currentUser: nil,
+      username: nil, password: nil, persist: false)
+    let previous = PlaybackScope(apiService: manager.current)
+    XCTAssertNil(manager.current.accountData.preferencePartitionID)
+    manager.replaceSession(baseURL: base, token: user.access_token, currentUser: user,
+      username: nil, password: nil, persist: false, source: .probe)
+    XCTAssertFalse(previous.isActive)
+    XCTAssertNotNil(manager.current.accountData.preferencePartitionID)
+  }
+
+  func testSkipSettingsAreIndependentAcrossAccountsAndUnknownValuesUseManual() {
+    let service = APIService.isolatedTestingInstance()
+    let base = "https://\(UUID().uuidString).local"
+    let one = sessionToken(userId: 1, accessToken: "first", userName: "user")
+    let two = sessionToken(userId: 2, accessToken: "second", userName: "user")
+    service.replaceSessionForTesting(baseURL: base, token: one.access_token, currentUser: one)
+    let model = SystemViewModel(apiService: service)
+    defer {
+      service.accountData.setString(nil, for: .skipIntro)
+      service.accountData.setString(nil, for: .playNextAtCredits)
+    }
+    XCTAssertEqual(model.skipMode(.intro), .manual)
+    XCTAssertTrue(model.setSkipMode(.afterFirst, for: .intro))
+    XCTAssertTrue(model.setSkipMode(.off, for: .credits))
+    service.replaceSessionForTesting(baseURL: base, token: two.access_token, currentUser: two)
+    model.reloadPlaybackSettings()
+    XCTAssertEqual(model.skipMode(.intro), .manual)
+    XCTAssertEqual(model.skipMode(.credits), .manual)
+    service.replaceSessionForTesting(baseURL: base, token: one.access_token, currentUser: one)
+    model.reloadPlaybackSettings()
+    XCTAssertEqual(model.skipMode(.intro), .afterFirst)
+    XCTAssertEqual(model.skipMode(.credits), .off)
+    service.accountData.setString("future", for: .skipIntro)
+    XCTAssertEqual(model.skipMode(.intro), .manual)
+    XCTAssertEqual(model.skipMode(.credits), .off)
+  }
+
   func testDefaultTextStyleKeepsTheLastSelectedSystemProfile() throws {
     let service = APIService.isolatedTestingInstance()
     let account = sessionToken(userId: 61, accessToken: "style-test", userName: "style-test")

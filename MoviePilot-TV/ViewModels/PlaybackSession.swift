@@ -237,14 +237,19 @@ final class PlaybackSession: Identifiable {
 
   private var currentSeconds: Double { mainProgress.position }
 
+  /// 跳转后已落定、尚未计入观看进度的位置。暂停时可能没有下一次时钟采样。
+  var positionAfterSeek: Double? {
+    guard case .afterSeek(_, let latest) = viewingState else { return nil }
+    return latest
+  }
+
   private var recoveryPosition: Double {
     if isPlayingSecondaryTitle, let player {
       // 光盘重开时引擎先把时钟清零，副标题第一次确认位置前沿用请求的落点。
       let time = mainProgress.disc?.secondaryPosition ?? player.loadedStartTime ?? player.position
       return time.isFinite ? max(0, time) : 0
     }
-    if case .afterSeek(_, let latest?) = viewingState { return latest }
-    return currentSeconds
+    return positionAfterSeek ?? currentSeconds
   }
 
   /// 首帧前退出时，继续使用起播位置作为观看进度。

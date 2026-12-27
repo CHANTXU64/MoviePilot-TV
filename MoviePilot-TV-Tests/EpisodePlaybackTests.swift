@@ -336,7 +336,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
     let commonRows: [SystemViewModel.PlaybackSettingRow] = [
       .inAppPlayback, .upscalesFullHDVideo, .anime4K, .preferAtmos, .losslessSurroundAudio, .trueHD,
         .fastStart, .audioLanguage, .subtitleLanguage,
-      .subtitleMode, .defaultTextStyle, .clearTrackMemory, .clearVersionMemory,
+      .subtitleMode, .defaultTextStyle, .skip(.intro), .skip(.credits), .clearTrackMemory, .clearVersionMemory,
     ]
     for admin in [true, false] {
       let account = playback(BackendVersion("v3.3.2").pending, admin: admin)
@@ -360,7 +360,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
       SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: true, supportsTrueHD: true),
       [.inAppPlayback, .upscalesFullHDVideo, .anime4K, .preferAtmos, .losslessSurroundAudio, .trueHD,
         .fastStart, .audioLanguage, .subtitleLanguage,
-        .subtitleMode, .defaultTextStyle, .clearTrackMemory, .clearVersionMemory])
+        .subtitleMode, .defaultTextStyle, .skip(.intro), .skip(.credits), .clearTrackMemory, .clearVersionMemory])
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: false, supportsTrueHD: true),
       [.inAppPlayback],

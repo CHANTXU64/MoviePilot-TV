@@ -26,6 +26,7 @@ import Combine
 import Foundation
 import Observation
 import SwiftUI
+import UIKit
 
 extension VideoPlayer {
 
@@ -68,6 +69,7 @@ extension VideoPlayer {
         enum Interaction: Hashable {
 
             case pan
+            case seekingPress
             case button(UUID)
             case menu(UUID)
         }
@@ -104,10 +106,7 @@ extension VideoPlayer {
         }
 
         var overlayActions: [OverlayAction] {
-            let providers: [any VideoPlayerOverlayActionProviding] = (mediaSession?.playbackItem?
-                .segments
-                .map { [$0 as any VideoPlayerOverlayActionProviding] } ?? []) +
-                supplements
+            let providers: [any VideoPlayerOverlayActionProviding] = supplements
                 .compactMap { $0 as? any VideoPlayerOverlayActionProviding }
 
             return providers.flatMap { provider in
@@ -293,6 +292,27 @@ extension VideoPlayer {
 
         var isFocusOutsidePlayer: Bool {
             focusCoordinator.focusedIDs.isEmpty && focusCoordinator.lastFocusedIDs.isNotEmpty
+        }
+
+        // 仅露出进度条时，焦点可能仍在从上次的工具栏按钮交接。
+        var acceptsPlaybackFocus: Bool {
+            presentation == .hidden || presentation == .progress || !isFocusOutsidePlayer
+        }
+
+        private var canUseSegment: Bool {
+            !isBeingDismissed && !isGestureLocked && !isScrubbing && !isPresentingSupplement
+                && interactions.isEmpty && !isPresentingModal && acceptsPlaybackFocus
+        }
+
+        var allowsSkipShortcut: Bool {
+            canUseSegment && (presentation != .controls || isProgressBarFocused || focusCoordinator.lastFocusedIDs.isEmpty)
+        }
+
+        func allowsAutomaticSkip(atOpening: Bool) -> Bool {
+            guard let containerView, !containerView.isHandlingPlayPause,
+                  UIApplication.shared.applicationState == .active else { return false }
+            // 从工具栏切到下一集时，「下一集」按钮可以一直持有焦点。
+            return atOpening ? canUseSegment : allowsSkipShortcut
         }
 
         var presentationControllerShouldDismiss: Bool {
@@ -665,6 +685,7 @@ extension VideoPlayer {
             sessionObservations.removeAll()
             cancelActivityIndicatorTasks()
             self.mediaSession = mediaSession
+            mediaSession.segments.controls = self
             freezePlaybackTimeIfHidden()
 
             var previousActivity: (MediaSession.Activity?, Bool, Bool)?
@@ -698,6 +719,7 @@ extension VideoPlayer {
                 } onChange: { [weak self] interrupted in
                     guard let self, interrupted else { return }
 
+                    containerView?.cancelPlayPause()
                     discardScrub()
                     hideControls(autoHideAt: nil)
                 },
@@ -749,6 +771,7 @@ extension VideoPlayer {
                 } onChange: { [weak self] isLoadingItem in
                     guard let self, isLoadingItem else { return }
 
+                    containerView?.cancelPlayPause()
                     if Self.revealsProgressForItemLoading(from: presentation) {
                         showProgress(keepingControls: false)
                     }
@@ -767,6 +790,7 @@ extension VideoPlayer {
 
             lastAutoHideAt = nil
             lastMenuPressAt = nil
+            if mediaSession?.segments.controls === self { mediaSession?.segments.controls = nil }
             mediaSession = nil
             hiddenPlaybackSeconds = .zero
         }

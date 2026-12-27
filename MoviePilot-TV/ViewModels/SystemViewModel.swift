@@ -229,6 +229,17 @@ class SystemViewModel: ObservableObject {
     setTrackSetting(\.defaultTextStyle, to: style)
   }
 
+  func skipMode(_ kind: PlaybackSkipKind) -> PlaybackSkipMode {
+    kind.mode(in: apiService.accountData)
+  }
+
+  func setSkipMode(_ mode: PlaybackSkipMode, for kind: PlaybackSkipKind) -> Bool {
+    let account = apiService.accountData
+    guard let trackPartitionID, trackPartitionID == account.preferencePartitionID,
+      account.setString(mode.rawValue, for: kind.preference, policy: .userIntent) else { return false }
+    return account.string(for: kind.preference) == mode.rawValue
+  }
+
   enum PlaybackMemory: String {
     case tracks = "清除选轨记忆"
     case versions = "清除选版记忆"
@@ -280,7 +291,7 @@ class SystemViewModel: ObservableObject {
   }
 
   /// 「播放」设置页的行。
-  enum PlaybackSettingRow: Equatable {
+  enum PlaybackSettingRow: Hashable {
     /// 后端版本不够：说明版本要求，按下重新读取后端版本（升级后不用重启 App）。
     case versionRequirement
     case inAppPlayback
@@ -289,6 +300,7 @@ class SystemViewModel: ObservableObject {
     case anime4K, preferAtmos, fastStart, trueHD
     /// 无损环绕声。同样只作用于应用内播放器。
     case losslessSurroundAudio
+    case skip(PlaybackSkipKind)
     case audioLanguage, subtitleLanguage, subtitleMode, defaultTextStyle, clearTrackMemory,
       clearVersionMemory
     /// 强制经 MoviePilot 中转。只在后端支持经 MoviePilot 播放时列出，所有账号都能看到。
@@ -313,7 +325,8 @@ class SystemViewModel: ObservableObject {
     ]
     if supportsTrueHD { rows.append(.trueHD) }
     rows += [
-      .fastStart, .audioLanguage, .subtitleLanguage, .subtitleMode, .defaultTextStyle, .clearTrackMemory,
+      .fastStart, .audioLanguage, .subtitleLanguage, .subtitleMode, .defaultTextStyle,
+      .skip(.intro), .skip(.credits), .clearTrackMemory,
       .clearVersionMemory,
     ]
     if availability.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
@@ -465,7 +478,7 @@ class SystemViewModel: ObservableObject {
     // 账号偏好通过仓库更新时同步刷新设置页展示。
     apiService.accountData.changes(for: [
       .defaultSearchSites, .defaultSubtitleSearchSites, .defaultMediaSearchSource,
-      .hardFilterRuleID, .softFilterRuleID, .trackSettings, .focusEmphasis,
+      .hardFilterRuleID, .softFilterRuleID, .trackSettings, .skipIntro, .playNextAtCredits, .focusEmphasis,
       .doubanComments, .doubanRecommendations, .autoSearchNewSubscriptions, .autoRecognizeLibraryItems,
     ])
     .sink { [weak self] ids in
