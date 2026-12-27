@@ -2201,6 +2201,12 @@ struct SystemView: View {
       upscaleSupported: UpscaleAvailability.isSupported)
   }
 
+  // 日志卡片没有绑定设置行焦点，只有导出弹窗可以在按钮失焦后继续显示这条说明。
+  private var showsLogExportHint: Bool {
+    if case .logExport = selectedDetail { return true }
+    return focusedItem == .logExport
+  }
+
   private func previewText(for page: SystemSettingsPage, focusedItem: SystemSettingsFocus?) -> String? {
     let description = previewDescription(for: page, focusedItem: focusedItem)
     guard let focusedItem, isShared(focusedItem) else { return description }
@@ -2245,7 +2251,7 @@ struct SystemView: View {
       return pageDescription(for: .logs)
     case (.hardFilter, .hardFilterRule(let ruleId)), (.softFilter, .softFilterRule(let ruleId)):
       return filterRulePreviewDescription(for: ruleId)
-    case (.logs, .logExport):
+    case (.logs, .logExport) where showsLogExportHint:
       return "导出当前筛选范围内所有可读取的日志，包括列表未显示的记录。请只在可信局域网内共享。"
     case (.licenses, .license(let id)):
       return ThirdPartyNotices.all.first { $0.id == id }?.details.first
