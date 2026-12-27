@@ -37,8 +37,7 @@ struct SubscriptionCalendarView<Card: View>: View {
   @State private var cardAlertPresented = false
   private var isCovered: Bool { panelPresented || cardAlertPresented }
   @State private var pending: Target?
-  @State private var lastMove: ContinuousClock.Instant?
-  @State private var animateStrip = false
+  @State private var dateAnimation: Animation?
   @State private var viewportWidth = SubscriptionCalendarLayout.visibleWidth
 
   /// 选中的日期，日期条和海报都跟着它。
@@ -50,8 +49,8 @@ struct SubscriptionCalendarView<Card: View>: View {
   /// 上次换天之前停在第几张海报；滑过去的路上它们还看得见，滑完或进海报后清空。
   @State private var slideOrigin: Int?
   @State private var slideCleanup: Task<Void, Never>?
-  @State private var stripPosition: ScrollPosition
-  @State private var shelfPosition: ScrollPosition
+  @State private var stripPosition = ScrollPosition(edge: .leading)
+  @State private var shelfPosition = ScrollPosition(edge: .leading)
   @FocusState private var focused: Target?
   @Environment(\.scenePhase) private var scenePhase
   @EnvironmentObject private var apiService: APIService
@@ -66,10 +65,7 @@ struct SubscriptionCalendarView<Card: View>: View {
     self.isActive = isActive
     self.panelPresented = isCovered
     self.card = card
-    let today = schedule.today
-    _selection = State(initialValue: today)
-    _stripPosition = State(initialValue: ScrollPosition(x: SubscriptionCalendarLayout.stripOffset(of: today, in: schedule)))
-    _shelfPosition = State(initialValue: ScrollPosition(x: SubscriptionCalendarLayout.shelfOffset(of: today, in: schedule)))
+    _selection = State(initialValue: schedule.today)
   }
 
   var body: some View {
@@ -80,7 +76,16 @@ struct SubscriptionCalendarView<Card: View>: View {
       shelf
         .padding(.top, 16)
     }
-    .onPreferenceChange(CardAlertPresentedKey.self) { cardAlertPresented = $0 }
+    .onPreferenceChange(CardAlertPresentedKey.self) { presented in
+      cardAlertPresented = presented
+      // 在卡片自己的确认框打开时登记返回目标。退场中删卡仍能换到邻居，
+      // PresentationReadyAction 会等 UIKit 完成退场后才投递。
+      if presented, isActive, region == .shelf, let lastCard, pending == nil {
+        pending = .card(lastCard)
+      } else if !presented, pending == focused {
+        pending = nil
+      }
+    }
     .onPlayPauseDoublePress(isEnabled: canInteract && selection != schedule.today, perform: returnToToday)
     .preference(
       key: SubscriptionCalendarTitleKey.self,
@@ -90,10 +95,11 @@ struct SubscriptionCalendarView<Card: View>: View {
       guard old.schedule != new.schedule else { return }
       scheduleChanged(from: old.schedule, to: new.schedule, wasCovered: old.covered)
     }
-    // 等日期条的 ScrollTargetBehavior 也拿到新日期，避免按上一天的位置限位。
-    .onChange(of: selection) { _, date in
-      withAnimation(animateStrip ? .easeOut(duration: 0.3) : nil) {
+    // 先更新日期条的限位和海报挂载范围，再在同一次动画里对齐两排。海报本身获焦时由系统横滚。
+    .onChange(of: selection, initial: true) { old, date in
+      withAnimation(old == date ? nil : dateAnimation) {
         stripPosition.scrollTo(x: stripX(date))
+        if region == .strip { scrollShelfToSelection() }
       }
     }
     .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
@@ -112,7 +118,7 @@ struct SubscriptionCalendarView<Card: View>: View {
           maximumAttempts: 30,
           onAttemptsExhausted: {
             pending = nil
-            synchronizeFocus(focused)
+            synchronizeFocus(focused, animated: false)
           },
           action: { focused = request }
         )
@@ -141,23 +147,6 @@ struct SubscriptionCalendarView<Card: View>: View {
     return nil
   }
 
-  private func synchronizeFocus(_ target: Target?) {
-    guard let target, pending == nil || pending == target else { return }
-    pending = nil
-    switch target {
-    case .date(let date):
-      guard schedule.index(of: date) != nil else { return }
-      region = .strip
-      move(to: date)
-    case .card(let id):
-      guard let day = schedule.day(containing: id) else { return }
-      clearSlideOrigin()
-      region = .shelf
-      lastCard = id
-      move(to: day.date)
-    }
-  }
-
   // MARK: - 焦点和滚动
 
   private func focusStrip() {
@@ -165,20 +154,28 @@ struct SubscriptionCalendarView<Card: View>: View {
     focused = .date(selection)
   }
 
-  /// 只有相邻的一小步保留动画。连续输入和跨周时直接跟上最新落点。
-  private func move(to date: String) {
+  private func synchronizeFocus(_ target: Target?, animated: Bool = true) {
+    guard let target, pending == nil || pending == target else { return }
+    pending = nil
+    let date: String
+    switch target {
+    case .date(let key):
+      guard schedule.index(of: key) != nil else { return }
+      region = .strip
+      date = key
+    case .card(let id):
+      guard let day = schedule.day(containing: id) else { return }
+      clearSlideOrigin()
+      region = .shelf
+      lastCard = id
+      date = day.date
+    }
     guard date != selection else { return }
-    let now = ContinuousClock.now
-    let animate = !reduceMotion && SubscriptionCalendarLayout.animatesMove(
-      distance: abs(
-        SubscriptionCalendarLayout.stripLocation(of: date, in: schedule).start
-          - SubscriptionCalendarLayout.stripLocation(of: selection, in: schedule).start),
-      elapsed: lastMove?.duration(to: now))
-    lastMove = now
-    animateStrip = animate
+    // 连续换天时两排一起更新滚动终点。恢复超时后直接对齐实际焦点。
+    dateAnimation = animated
+      ? SubscriptionCalendarLayout.dateAnimation(from: selection, to: date, reduceMotion: reduceMotion) : nil
     if region == .strip {
-      select(date, keepsSlideOrigin: animate)
-      withAnimation(animate ? .easeOut(duration: 0.3) : nil) { scrollShelfToSelection() }
+      select(date, keepsSlideOrigin: dateAnimation != nil)
     } else {
       selection = date
     }
@@ -243,13 +240,12 @@ struct SubscriptionCalendarView<Card: View>: View {
   /// 回今天时同时更新两个滚动区；目标卡要等新的挂载窗口生效。
   private func returnToToday() {
     guard canInteract, !PresentationReadyAction.isModalPresenting else { return }
-    animateStrip = false
+    dateAnimation = nil
     pending = nil
     select(schedule.today, keepsSlideOrigin: false)
     if region == .shelf {
       focusShelf()
     } else {
-      scrollShelfToSelection()
       focused = .date(schedule.today)
     }
   }
@@ -258,7 +254,7 @@ struct SubscriptionCalendarView<Card: View>: View {
     from old: SubscriptionCalendarSchedule, to new: SubscriptionCalendarSchedule, wasCovered: Bool
   ) {
     clearSlideOrigin()
-    animateStrip = false
+    dateAnimation = nil
     // 上下换行和回今天时，目标可能还没接到焦点就遇到刷新。
     let before: SubscriptionCalendarSelection
     let destination: Region
@@ -459,9 +455,11 @@ nonisolated enum SubscriptionCalendarLayout {
   /// 日期条和海报那一排露出来的宽度：tvOS 画面固定宽 1920，两边各留 80。
   static let visibleWidth: CGFloat = 1760
 
-  static func animatesMove(distance: CGFloat, elapsed: Duration?) -> Bool {
-    distance <= chipSize.width + chipSpacing + 2 * weekPadding + weekSpacing
-      && (elapsed.map { $0 >= .milliseconds(300) } ?? true)
+  /// 跳过没有更新的日期也能连滑。整周以上直接定位，避免折叠的空周把长跳误算成短移。
+  static func dateAnimation(from start: String, to end: String, reduceMotion: Bool) -> Animation? {
+    guard !reduceMotion, let days = SubscriptionCalendarClock.days(from: start, to: end),
+      abs(days) < 7 else { return nil }
+    return .smooth(duration: 0.25)
   }
 
   static func stripOffset(

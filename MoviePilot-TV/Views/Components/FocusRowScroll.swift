@@ -111,7 +111,9 @@ final class FocusRowScroll {
   func prepareMove(
     from source: AnyHashable, to target: AnyHashable, center: CGFloat?, bottomMarkerHeight: CGFloat? = nil
   ) {
-    if source == target, alignment == .planned(target), behavior.wasConsumed { return }
+    if source == target, alignment == .planned(target),
+      behavior.renewIfConsumed(center: center, bottomMarkerHeight: bottomMarkerHeight)
+    { return }
     guard let center else { return clearTarget() }
     if source == target {
       // 横移也会重算纵向终点。只在这行仍向中间滚动时续用目标，停稳后不再干预。
@@ -124,7 +126,7 @@ final class FocusRowScroll {
 
   private func clearTarget() {
     alignment = nil
-    behavior.cancel()
+    behavior.finish()
   }
 
   func phaseChanged(_ phase: ScrollPhase) {
@@ -170,8 +172,8 @@ final class FocusRowScroll {
   ) {
     // 系统没有提出滚动（例如标题已在屏内）时，仍需把整行带入视口。
     let centersRow = anchor == .center || anchor == .bottom
-    let handled = centersRow && alignment == .planned(AnyHashable(id)) && behavior.wasConsumed
-    behavior.cancel()
+    let wasConsumed = behavior.finish()
+    let handled = centersRow && alignment == .planned(AnyHashable(id)) && wasConsumed
     alignment = centersRow && !reduceMotion ? .moving(AnyHashable(id)) : nil
     if handled {
       #if DEBUG
@@ -203,19 +205,35 @@ extension UIView {
 
 /// tvOS 先公布焦点，再为这次移动计算滚动终点。每次请求只修改一次系统滚动。
 nonisolated struct FocusRowTarget: ScrollTargetBehavior {
-  private enum State: Equatable {
-    case idle
-    case pending(CGFloat, bottomMarkerHeight: CGFloat?)
-    case consumed
+  private struct State {
+    var next: (center: CGFloat, bottomMarkerHeight: CGFloat?)?
+    var wasConsumed = false
   }
 
-  private let state = OSAllocatedUnfairLock<State>(initialState: .idle)
+  private let state = OSAllocatedUnfairLock(initialState: State())
 
   func prepare(center: CGFloat, bottomMarkerHeight: CGFloat? = nil) {
-    state.withLock { $0 = .pending(center, bottomMarkerHeight: bottomMarkerHeight) }
+    state.withLock { $0 = State(next: (center, bottomMarkerHeight)) }
   }
-  func cancel() { state.withLock { $0 = .idle } }
-  var wasConsumed: Bool { state.withLock { $0 == .consumed } }
+
+  /// 同行横移可能触发新一轮终点计算。即使系统不再询问，首次对齐也已生效。
+  func renewIfConsumed(center: CGFloat?, bottomMarkerHeight: CGFloat?) -> Bool {
+    state.withLock { state in
+      guard state.wasConsumed else { return false }
+      state.next = center.map { ($0, bottomMarkerHeight) }
+      return true
+    }
+  }
+
+  var wasConsumed: Bool { state.withLock { $0.wasConsumed } }
+
+  @discardableResult
+  func finish() -> Bool {
+    state.withLock { state in
+      defer { state = State() }
+      return state.wasConsumed
+    }
+  }
 
   func updateTarget(_ target: inout ScrollTarget, context: TargetContext) {
     guard context.axes.contains(.vertical), target.anchor == nil, !context.accessibilityReduceMotion,
@@ -226,8 +244,9 @@ nonisolated struct FocusRowTarget: ScrollTargetBehavior {
 
   func takeOffset(viewportHeight: CGFloat, contentHeight: CGFloat) -> CGFloat? {
     state.withLock { state in
-      guard case .pending(let y, let bottomMarkerHeight) = state else { return nil }
-      state = .consumed
+      guard let (y, bottomMarkerHeight) = state.next else { return nil }
+      state.next = nil
+      state.wasConsumed = true
       let offset = bottomMarkerHeight.map { y + $0 / 2 - viewportHeight } ?? (y - viewportHeight / 2)
       return max(0, min(offset, contentHeight - viewportHeight))
     }

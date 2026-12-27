@@ -87,6 +87,45 @@ final class FocusScrollTests: XCTestCase {
     XCTAssertFalse(target.wasConsumed)
   }
 
+  func testSameRowMoveRenewsOnlyTheAlreadyAppliedTarget() {
+    let scroll = FocusRowScroll()
+    let target = scroll.behavior
+    scroll.prepareMove(from: "a", to: "b", center: 1500)
+    XCTAssertEqual(target.takeOffset(viewportHeight: 960, contentHeight: 4400), 1020)
+
+    // 下一轮主队列执行 move 之前，同行横移触发系统重算。保留搜索页的底边标记。
+    scroll.prepareMove(from: "b", to: "b", center: 1520, bottomMarkerHeight: 720)
+    XCTAssertTrue(target.wasConsumed)
+    XCTAssertEqual(target.takeOffset(viewportHeight: 960, contentHeight: 4400), 920)
+    XCTAssertNil(target.takeOffset(viewportHeight: 960, contentHeight: 4400))
+    scroll.prepareMove(from: "b", to: "b", center: 1550)
+    scroll.prepareMove(from: "b", to: "b", center: 1560)
+    XCTAssertEqual(target.takeOffset(viewportHeight: 960, contentHeight: 4400), 1080)
+    scroll.prepareMove(from: "b", to: "b", center: 1560)
+    scroll.prepareMove(from: "b", to: "c", center: 1900)
+    XCTAssertFalse(target.wasConsumed)
+    XCTAssertEqual(target.takeOffset(viewportHeight: 960, contentHeight: 4400), 1420)
+  }
+
+  func testSameRowMoveWithoutRecalculationDoesNotStartAnotherScroll() async throws {
+    let model = RowMotionFixture()
+    let scroll = FocusRowScroll()
+    try await withWindow(RowMotionHost(model: model, scroll: scroll)) { _ in
+      try await wait { !model.midpoints.isEmpty }
+      let original = try XCTUnwrap(model.midpoints.last)
+      let center = model.center(of: 6)
+      scroll.prepareMove(from: 5, to: 6, center: center)
+      XCTAssertNotNil(scroll.behavior.takeOffset(viewportHeight: 540, contentHeight: 2000))
+      scroll.prepareMove(from: 6, to: 6, center: center)
+      model.row = 6
+      try await wait { model.applied == 6 }
+      XCTAssertNil(scroll.behavior.takeOffset(viewportHeight: 540, contentHeight: 2000))
+      // 未实际执行系统滚动，任何位移都来自多余的 scrollTo。
+      try await Task.sleep(for: .milliseconds(420))
+      XCTAssertEqual(try XCTUnwrap(model.midpoints.last), original, accuracy: 1)
+    }
+  }
+
   func testLeavingDuringDecelerationDoesNotWaitForOldIdleOnReturn() async {
     let scroll = FocusRowScroll()
     var visits: [String] = []
@@ -322,10 +361,14 @@ final class FocusScrollTests: XCTestCase {
     }
   }
 
-  private func horizontalScroll(in view: UIView, minWidth: CGFloat = UIScreen.main.bounds.width) -> UIScrollView? {
-    if let scroll = view as? UIScrollView, scroll.contentSize.width > minWidth { return scroll }
+  private func horizontalScroll(
+    in view: UIView, minWidth: CGFloat = UIScreen.main.bounds.width, maxWidth: CGFloat = .infinity
+  ) -> UIScrollView? {
+    if let scroll = view as? UIScrollView, scroll.contentSize.width > minWidth, scroll.contentSize.width <= maxWidth {
+      return scroll
+    }
     for child in view.subviews {
-      if let scroll = horizontalScroll(in: child, minWidth: minWidth) { return scroll }
+      if let scroll = horizontalScroll(in: child, minWidth: minWidth, maxWidth: maxWidth) { return scroll }
     }
     return nil
   }
@@ -556,11 +599,67 @@ final class FocusScrollTests: XCTestCase {
     XCTAssertNil(loaded.realignment(from: loaded, focusedRow: "episodes"))
   }
 
-  func testRapidMovesAndLongGapsDoNotQueueDateAnimations() {
-    XCTAssertTrue(SubscriptionCalendarLayout.animatesMove(distance: 148, elapsed: nil))
-    XCTAssertTrue(SubscriptionCalendarLayout.animatesMove(distance: 182, elapsed: .milliseconds(310)))
-    XCTAssertFalse(SubscriptionCalendarLayout.animatesMove(distance: 148, elapsed: .milliseconds(80)))
-    XCTAssertFalse(SubscriptionCalendarLayout.animatesMove(distance: 1062, elapsed: .seconds(1)))
+  func testRapidDateChangesAnimateBothRowsAndSettleAfterReversing() async throws {
+    typealias Layout = SubscriptionCalendarLayout
+    let dates = (1...17).map { String(format: "2026-12-%02d", $0) }
+    let model = CalendarFixture(try schedule(today: dates[3], dates: dates))
+    try await withWindow(CalendarHost(model: model), makeWindow: { CardFocusWindow(windowScene: $0) }) { window in
+      try await wait { model.ready && model.selection == dates[3] }
+      let host = try XCTUnwrap(window as? CardFocusWindow)
+      let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+      let stripWidth = Layout.stripLocation(of: dates[3], in: model.schedule).width
+      let strip = try XCTUnwrap(horizontalScroll(in: window, maxWidth: stripWidth + 1))
+      let shelf = try XCTUnwrap(horizontalScroll(in: window, minWidth: stripWidth + 1))
+      @MainActor func stripX(_ index: Int) -> CGFloat { Layout.stripOffset(of: dates[index], in: model.schedule) }
+      @MainActor func shelfX(_ index: Int) -> CGFloat { Layout.shelfOffset(of: dates[index], in: model.schedule) }
+      @MainActor func select(_ index: Int) throws {
+        let start = Layout.stripLocation(of: dates[index], in: model.schedule).start
+        let item = try XCTUnwrap(cardsInScroll(strip).first {
+          guard let frame = HorizontalFocusVisibility.frame(of: $0, in: strip) else { return false }
+          return abs(frame.minX - start) < 1 && frame.size == Layout.chipSize
+        })
+        host.target = item
+        system.requestFocusUpdate(to: host)
+        system.updateFocusIfNeeded()
+        host.target = nil
+      }
+
+      @MainActor func x(_ row: UIScrollView) -> CGFloat { row.contentOffset.x + row.adjustedContentInset.left }
+
+      try select(3)
+      try await wait("初始日期未对齐，\(x(strip))，\(x(shelf))") {
+        abs(x(strip) - stripX(3)) < 1 && abs(x(shelf) - shelfX(3)) < 1
+      }
+      try select(4)
+      try await wait("第一步未滚动，\(x(strip))，\(x(shelf))") {
+        model.selection == dates[4] && x(strip) > stripX(3) + 1 && x(shelf) > shelfX(3) + 1
+      }
+      // 趁上一步还在动再换一天。两排都应经过两个目标之间的位置，不能直接跳到终点。
+      try select(5)
+      var stripMoved = false
+      var shelfMoved = false
+      try await wait("第二步缺少过渡，日期条 \(stripMoved)，海报 \(shelfMoved)，\(model.focusDescription)", timeout: .seconds(1)) {
+        stripMoved = stripMoved || (stripX(4) + 1..<stripX(5) - 1).contains(x(strip))
+        shelfMoved = shelfMoved || (shelfX(4) + 1..<shelfX(5) - 1).contains(x(shelf))
+        return stripMoved && shelfMoved
+      }
+      try select(4)
+      try await wait { model.selection == dates[4] }
+      try await Task.sleep(for: .milliseconds(500))
+      XCTAssertEqual(x(strip), stripX(4), accuracy: 1)
+      XCTAssertEqual(x(shelf), shelfX(4), accuracy: 1)
+      let frame = try XCTUnwrap(focusFrame(in: window))
+      XCTAssertEqual(frame.size, Layout.chipSize)
+      XCTAssertTrue(window.bounds.contains(frame))
+    }
+  }
+
+  func testCalendarAnimatesPastEmptyDaysButRespectsLongJumpsAndReduceMotion() {
+    typealias Layout = SubscriptionCalendarLayout
+    XCTAssertNotNil(Layout.dateAnimation(from: "2026-12-27", to: "2026-12-28", reduceMotion: false))
+    XCTAssertNotNil(Layout.dateAnimation(from: "2027-01-01", to: "2026-12-29", reduceMotion: false))
+    XCTAssertNil(Layout.dateAnimation(from: "2026-12-28", to: "2026-12-27", reduceMotion: true))
+    XCTAssertNil(Layout.dateAnimation(from: "2026-12-27", to: "2027-01-18", reduceMotion: false))
   }
 
   func testCalendarUsesPreviousNeighborThenEmptyTodayWhenDayDisappears() throws {
@@ -626,6 +725,58 @@ final class FocusScrollTests: XCTestCase {
         window.rootViewController?.presentedViewController == nil && model.actual == neighbor
       }
       try await assertSettled(neighbor, model: model, window: window)
+    }
+  }
+
+  func testCalendarRestoresNeighborWhenCardDisappearsDuringAlertDismissal() async throws {
+    let model = CalendarFixture(try schedule())
+    try await withCalendar(model) { window in
+      let original = "2026-12-27|4"
+      try await focus(original, model: model, window: window)
+      model.alert = original
+      try await wait { model.cardAlertPresented && sheetOwnsFocus(in: window) && model.actual == nil }
+      let alert = try XCTUnwrap(window.rootViewController?.presentedViewController)
+      // 模拟确认后先撤销 SwiftUI 绑定，订阅刷新在 UIKit 退场中到达。
+      model.alert = nil
+      try await wait { !model.cardAlertPresented }
+      await nextMainTurn()
+      XCTAssertTrue(alert.isBeingDismissed)
+      XCTAssertNil(model.actual)
+      model.schedule = try schedule(excluding: [4])
+      try await wait(model.focusDescription) {
+        window.rootViewController?.presentedViewController == nil && model.actual == "2026-12-27|5"
+      }
+      try await assertSettled("2026-12-27|5", model: model, window: window)
+    }
+  }
+
+  func testClosingCardAlertDoesNotGiveUnrelatedModalAClaimOnCalendarFocus() async throws {
+    let model = CalendarFixture(try schedule())
+    try await withCalendar(model) { window in
+      let original = "2026-12-27|4"
+      try await focus(original, model: model, window: window)
+      model.alert = original
+      try await wait { model.cardAlertPresented && sheetOwnsFocus(in: window) }
+      model.alert = nil
+      try await wait(model.focusDescription) {
+        window.rootViewController?.presentedViewController == nil && model.actual == original
+      }
+      model.request = "segment"
+      try await wait { model.segmentFocused && model.actual == nil }
+
+      // 用户已经离开日历。另一个弹窗打开时，排期更新只能改变历史选择。
+      let modal = UIHostingController(rootView: Button("其他操作") {})
+      modal.modalPresentationStyle = .overFullScreen
+      window.rootViewController?.present(modal, animated: false)
+      try await wait { sheetOwnsFocus(in: window) }
+      model.schedule = try schedule(excluding: [4, 5])
+      try await wait { model.selection == model.schedule.today }
+      XCTAssertTrue(sheetOwnsFocus(in: window))
+      modal.dismiss(animated: false)
+      try await wait(model.focusDescription) { model.segmentFocused }
+      try await Task.sleep(for: .milliseconds(300))
+      XCTAssertTrue(model.segmentFocused)
+      XCTAssertNil(model.actual)
     }
   }
 
@@ -876,7 +1027,7 @@ final class FocusScrollTests: XCTestCase {
     XCTAssertEqual(Layout.stripOffset(of: first, in: schedule), Layout.stripOffset(of: next, in: schedule))
     let distance = Layout.stripLocation(of: next, in: schedule).start - Layout.stripLocation(of: first, in: schedule).start
     XCTAssertEqual(distance, Layout.weekWidth + Layout.weekSpacing)
-    XCTAssertFalse(Layout.animatesMove(distance: distance, elapsed: nil))
+    XCTAssertNil(Layout.dateAnimation(from: first, to: next, reduceMotion: false))
   }
 
   func testNativeFocusCoordinatesWithNestedOffset() async throws {
@@ -1270,7 +1421,12 @@ private final class RowMotionFixture: ObservableObject {
 
 private struct RowMotionHost: View {
   @ObservedObject var model: RowMotionFixture
-  @State private var scroll = FocusRowScroll()
+  let scroll: FocusRowScroll
+
+  init(model: RowMotionFixture, scroll: FocusRowScroll = FocusRowScroll()) {
+    self.model = model
+    self.scroll = scroll
+  }
 
   var body: some View {
     VStack {
@@ -1376,6 +1532,7 @@ private final class CalendarFixture: ObservableObject {
   @Published var showSheet = false
   @Published var alert: String?
   var alertOwnerRemoved = false
+  var cardAlertPresented = false
   @Published var phase: ScenePhase = .active
   var appliedPhase: ScenePhase?
   @Published var disabledCard: String?
@@ -1422,6 +1579,7 @@ private struct CalendarHost: View {
         .modifier(CalendarCardAlert(requested: model.alert == item.id))
         .onDisappear { if item.id == model.alert { model.alertOwnerRemoved = true } }
       }
+      .onPreferenceChange(CardAlertPresentedKey.self) { model.cardAlertPresented = $0 }
       .environment(\.scenePhase, model.phase)
       .onChange(of: model.phase) { _, phase in model.appliedPhase = phase }
       .backgroundPreferenceValue(SubscriptionCalendarTitleKey.self) { title in
