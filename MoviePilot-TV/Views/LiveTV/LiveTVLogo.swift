@@ -5,21 +5,39 @@ import SwiftUI
 struct LiveTVLogo: View {
   let url: URL?
   let size: CGSize
+  var name: String?
+
+  /// 远端台标缺失时仍能区分频道，保留央视的台号和加号。
+  nonisolated static func initials(_ name: String?) -> String? {
+    guard let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
+    if let match = name.firstMatch(of: #/^(?:CCTV|CETV)[\s-]*([0-9]{1,2}[+K]?)/#) {
+      return String(match.1)
+    }
+    return String(name.prefix(2))
+  }
 
   var body: some View {
     KFImage(url)
       .downsampling(size: CGSize(width: size.width * 2, height: size.height * 2))
       .cacheOriginalImage()
       .placeholder {
-        Image(systemName: AppSymbol.liveTV)
-          .font(.system(size: size.height * 0.4))
-          .foregroundStyle(.white.opacity(0.4))
+        if let initials = Self.initials(name) {
+          Text(initials)
+            .font(.system(size: size.height * 0.43, weight: .semibold, design: .rounded))
+            .foregroundStyle(.white.opacity(0.86))
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+        } else {
+          Image(systemName: AppSymbol.liveTV)
+            .font(.system(size: size.height * 0.4))
+            .foregroundStyle(.white.opacity(0.5))
+        }
       }
       .resizable()
       .scaledToFit()
       .padding(size.height * 0.1)
       .frame(width: size.width, height: size.height)
-      .background(Color(white: 0.16), in: RoundedRectangle(cornerRadius: size.height * 0.14, style: .continuous))
+      .background(Color(red: 0.13, green: 0.17, blue: 0.22), in: RoundedRectangle(cornerRadius: size.height * 0.14, style: .continuous))
       .accessibilityHidden(true)
   }
 }

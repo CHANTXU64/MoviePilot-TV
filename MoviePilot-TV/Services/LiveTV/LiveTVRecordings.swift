@@ -122,6 +122,20 @@ final class LiveTVRecordings {
     return matches.count == 1 ? matches.first : nil
   }
 
+  func isChanging(_ program: LiveTVProgram, on channel: LiveTVChannel) -> Bool {
+    if pending[.program(program, channelID: channel.id)] != nil { return true }
+    return loaded?.contains {
+      $0.covers(program, on: channel) && (stoppingIDs.contains($0.id) || removedIDs.contains($0.id))
+    } == true
+  }
+
+  func isChangingSeries(_ program: LiveTVProgram, on channel: LiveTVChannel) -> Bool {
+    let title = LiveTVSeriesTitle.name(in: program.title)
+    return pending[.series(title, channelID: channel.id)] != nil || loadedRules.contains {
+      $0.title == title && $0.channelID == channel.id && removedRuleIDs.contains($0.id)
+    }
+  }
+
   func isRecording(_ program: LiveTVProgram, on channel: LiveTVChannel) -> Bool {
     pending[.program(program, channelID: channel.id)] ?? (recording(of: program, on: channel) != nil)
   }
@@ -131,13 +145,14 @@ final class LiveTVRecordings {
       ?? (rule(for: program, on: channel) != nil)
   }
 
-  private func rule(for program: LiveTVProgram, on channel: LiveTVChannel) -> LiveTVSeriesRule? {
+  func rule(for program: LiveTVProgram, on channel: LiveTVChannel) -> LiveTVSeriesRule? {
     let title = LiveTVSeriesTitle.name(in: program.title)
     let matches = rules.filter { $0.title == title && $0.channelID == channel.id }
     return matches.count == 1 ? matches.first : nil
   }
 
   func toggle(_ program: LiveTVProgram, on channel: LiveTVChannel) {
+    guard !isChanging(program, on: channel) else { return }
     let current = recording(of: program, on: channel)
     toggle(.program(program, channelID: channel.id), isOn: current != nil) { recorder in
       if let current { try await recorder.cancel(current) } else { try await recorder.record(program, on: channel) }
@@ -145,6 +160,7 @@ final class LiveTVRecordings {
   }
 
   func toggleSeries(_ program: LiveTVProgram, on channel: LiveTVChannel) {
+    guard !isChangingSeries(program, on: channel) else { return }
     let current = rule(for: program, on: channel)
     toggle(.series(LiveTVSeriesTitle.name(in: program.title), channelID: channel.id), isOn: current != nil) { recorder in
       if let current { try await recorder.cancelSeries(current) } else { try await recorder.recordSeries(program, on: channel) }

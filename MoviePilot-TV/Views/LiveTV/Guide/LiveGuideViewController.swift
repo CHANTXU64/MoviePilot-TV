@@ -270,6 +270,9 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
       ofKind: LiveGuideLayout.nowLineKind, at: [IndexPath(item: 0, section: 0)])
     gridLayout.invalidateLayout(with: context)
     reconfigureVisibleCells()
+    if let row = anchorRow, !gridView.visibleCells.contains(where: \.isFocused) {
+      showHero(row: row, item: nil)
+    }
   }
 
   private func refreshAxisIfNeeded(defersWhileFocused: Bool = true) {

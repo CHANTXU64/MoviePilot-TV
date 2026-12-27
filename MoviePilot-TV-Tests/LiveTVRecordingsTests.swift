@@ -124,9 +124,14 @@ final class LiveTVRecordingsTests: XCTestCase {
     XCTAssertTrue(LiveTVSeriesTitle.isEpisode(episode("狂飙(10)")))
     XCTAssertFalse(LiveTVSeriesTitle.isEpisode(episode("新闻联播")), "不是剧集就不给「录制整部剧」")
 
+    recorder.holdsChanges = true
     recordings.cancel(recordings.rules[0])
+    XCTAssertTrue(recordings.isChangingSeries(program, on: channel))
+    recordings.toggleSeries(program, on: channel)
     XCTAssertEqual(recordings.rules, [])
+    recorder.release()
     try await wait { recorder.calls.last == "cancelSeries rule" }
+    XCTAssertEqual(recorder.calls, ["recordSeries", "cancelSeries rule"])
   }
 
   func testStopCoalescesAndCannotCreateNewTimerAfterExternalStop() async throws {

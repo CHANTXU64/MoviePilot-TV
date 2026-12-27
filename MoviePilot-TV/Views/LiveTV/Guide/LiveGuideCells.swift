@@ -95,7 +95,7 @@ final class LiveGuideProgramCell: LiveGuideFocusCell {
 
   static let reuseID = "LiveGuideProgramCell"
   /// 短节目的格子放不下字，留空，看上面的信息条。
-  private static let minimumTitleWidth: CGFloat = 44
+  private static let minimumTitleWidth: CGFloat = 56
   private static let markSize: CGFloat = 14
   private var isGap = false
   /// 会录或正在录的节目，名字前有个红点。
@@ -130,11 +130,12 @@ final class LiveGuideProgramCell: LiveGuideFocusCell {
     area.origin.x += hidden
     area.size.width -= hidden
     let markWidth = recordMark.isHidden ? 0 : Self.markSize + 10
-    let isWideEnough = area.width >= Self.minimumTitleWidth + 28 + markWidth
+    let inset: CGFloat = area.width < 115 ? 7 : 14
+    let isWideEnough = area.width >= Self.minimumTitleWidth + inset * 2 + markWidth
     recordMark.frame = CGRect(
-      x: isWideEnough ? area.minX + 14 : area.midX - Self.markSize / 2, y: area.midY - Self.markSize / 2,
+      x: isWideEnough ? area.minX + inset : area.midX - Self.markSize / 2, y: area.midY - Self.markSize / 2,
       width: Self.markSize, height: Self.markSize)
-    var title = area.insetBy(dx: 14, dy: 6)
+    var title = area.insetBy(dx: inset, dy: 6)
     title.origin.x += markWidth
     title.size.width -= markWidth
     titleLabel.frame = isWideEnough ? title : .zero
@@ -156,12 +157,18 @@ final class LiveGuideChannelCell: LiveGuideFocusCell {
   /// 台标多是给深色背景做的，聚焦后底色变白也一直垫着深色。
   private let logoPlate = UIView()
   private let logoView = UIImageView()
+  private let fallback = UILabel()
   private let starView = UIImageView(image: UIImage(systemName: AppSymbol.favorited))
   private var logoURL: URL?
 
   override init(frame: CGRect) {
     super.init(frame: frame)
-    logoPlate.backgroundColor = UIColor(white: 0.16, alpha: 1)
+    logoPlate.backgroundColor = UIColor(red: 0.13, green: 0.17, blue: 0.22, alpha: 1)
+    fallback.textAlignment = .center
+    fallback.font = .systemFont(ofSize: 25, weight: .semibold)
+    fallback.textColor = .white.withAlphaComponent(0.86)
+    fallback.adjustsFontSizeToFitWidth = true
+    logoPlate.addSubview(fallback)
     logoPlate.layer.cornerRadius = 8
     logoPlate.layer.cornerCurve = .continuous
     logoView.contentMode = .scaleAspectFit
@@ -178,13 +185,20 @@ final class LiveGuideChannelCell: LiveGuideFocusCell {
     starView.isHidden = !isFavorite
     accessibilityLabel = isFavorite ? "\(channel.name)，已收藏" : channel.name
     setNeedsLayout()
-    let placeholder = UIImage(systemName: AppSymbol.liveTV)
-    guard logoURL != channel.logo || logoView.image == nil else { return }
+    fallback.text = LiveTVLogo.initials(channel.name)
+    guard logoURL != channel.logo else { return }
+    logoView.kf.cancelDownloadTask()
+    logoView.image = nil
+    fallback.isHidden = false
     logoURL = channel.logo
+    let url = channel.logo
     let pixels = CGSize(width: Self.logoSize.width * 2, height: Self.logoSize.height * 2)
     logoView.kf.setImage(
-      with: channel.logo, placeholder: placeholder,
-      options: [.processor(DownsamplingImageProcessor(size: pixels)), .cacheOriginalImage])
+      with: url, options: [.processor(DownsamplingImageProcessor(size: pixels)), .cacheOriginalImage]
+    ) { [weak self] result in
+      guard let self, logoURL == url else { return }
+      if case .success = result { fallback.isHidden = true }
+    }
   }
 
   override func layoutSubviews() {
@@ -193,6 +207,7 @@ final class LiveGuideChannelCell: LiveGuideFocusCell {
     logoPlate.frame = CGRect(
       x: area.minX, y: area.midY - Self.logoSize.height / 2, width: Self.logoSize.width, height: Self.logoSize.height)
     logoView.frame = logoPlate.bounds.insetBy(dx: 6, dy: 6)
+    fallback.frame = logoView.frame
     let starWidth: CGFloat = starView.isHidden ? 0 : 24
     starView.frame = CGRect(x: area.maxX - starWidth, y: area.midY - 12, width: starWidth, height: 24)
     let titleX = logoPlate.frame.maxX + 14

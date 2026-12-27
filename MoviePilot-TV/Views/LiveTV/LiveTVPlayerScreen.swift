@@ -264,7 +264,7 @@ private struct LiveTVInfoBar: View {
         Image(systemName: model.zapDirection > 0 ? AppSymbol.sortAscending : AppSymbol.sortDescending)
           .font(.title3.weight(.bold))
       }
-      LiveTVLogo(url: channel.logo, size: CGSize(width: 176, height: 110))
+      LiveTVLogo(url: channel.logo, size: CGSize(width: 176, height: 110), name: channel.name)
       VStack(alignment: .leading, spacing: 8) {
         Text(channel.name).font(.headline).lineLimit(1)
         Text(program?.title ?? "暂无节目信息")
@@ -432,6 +432,7 @@ private struct LiveTVChannelPanel: View {
     .padding(24)
     .frame(width: 980)
     .frame(maxHeight: .infinity)
+    .background(.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 40, style: .continuous))
     .playerGlass(in: RoundedRectangle(cornerRadius: 40, style: .continuous))
     .onChange(of: focused) { _, item in
       if case .category(let item) = item { category = item }
@@ -445,7 +446,9 @@ private struct LiveTVChannelPanel: View {
         LazyVStack(spacing: 4) {
           ForEach(channels) { channel in
             Button { model.tune(to: channel, category: category) } label: {
-              ChannelRow(channel: channel, program: model.guide.store.program(on: channel.id))
+              TimelineView(.everyMinute) { context in
+                ChannelRow(channel: channel, program: model.guide.store.program(on: channel.id, at: context.date))
+              }
             }
             .buttonStyle(LiveTVPanelRowStyle(isCurrent: channel.id == model.channel.id))
             .focused($focused, equals: .channel(channel.id))
@@ -471,7 +474,7 @@ private struct LiveTVChannelPanel: View {
 
     var body: some View {
       HStack(spacing: 20) {
-        LiveTVLogo(url: channel.logo, size: CGSize(width: 96, height: 60))
+        LiveTVLogo(url: channel.logo, size: CGSize(width: 96, height: 60), name: channel.name)
         VStack(alignment: .leading, spacing: 2) {
           Text(channel.name).font(.callout.weight(.medium))
           if let program { Text(program.title).font(.caption).opacity(0.65) }

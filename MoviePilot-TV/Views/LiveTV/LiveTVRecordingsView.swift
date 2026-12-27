@@ -23,47 +23,57 @@ struct LiveTVRecordingsView: View {
   @State private var rowAfterConfirmation: String?
 
   private enum Confirmation {
-    case delete(LiveTVRecording)
-    case stop(LiveTVRecording)
+    case delete(LiveTVRecording, String)
+    case stop(LiveTVRecording, String)
+    case series(LiveTVSeriesRule, String)
 
     var title: String {
       switch self {
-      case .delete(let recording): "删除“\(recording.title)”？"
+      case .delete(let recording, _): recording.status == .failed ? "删除失败记录？" : "删除录像？"
       case .stop: "停止录制？"
+      case .series: "取消整部剧的录制？"
       }
     }
 
-    var recording: LiveTVRecording {
+    var rowID: String {
       switch self {
-      case .delete(let recording), .stop(let recording): recording
+      case .delete(let recording, _), .stop(let recording, _): recording.id
+      case .series(let rule, _): LiveTVRecordingsView.rowID(rule)
       }
     }
 
     var message: String {
       switch self {
-      case .delete: "录像文件会从服务器上删除，无法恢复。"
-      case .stop: "已经录下的部分会保留。"
+      case .delete(let recording, let detail):
+        detail + (recording.status == .failed ? "\n将删除这条失败记录及其残留文件。" : "\n录像文件会从服务器上删除，无法恢复。")
+      case .stop(_, let detail): detail + "\n已经录下的部分会保留。"
+      case .series(_, let detail):
+        detail + "\n已录内容会保留，请在「已预约」中核对尚未开录的节目。"
       }
     }
+  }
+
+  private var refreshInterval: Int {
+    guard isActive else { return 0 }
+    return store.recordings?.library.contains { $0.status == .processing } == true ? 3 : 30
   }
 
   var body: some View {
     content
       .frame(maxWidth: .infinity, maxHeight: .infinity)
       .background(AppBackground())
-      .task(id: isActive) {
-        // 正在录的会录完，预约的会开始。
-        while isActive, !Task.isCancelled {
+      .task(id: refreshInterval) {
+        let interval = refreshInterval
+        while interval > 0, !Task.isCancelled {
           await store.recordings?.load()
-          let processing = store.recordings?.library.contains { $0.status == .processing } == true
-          try? await Task.sleep(for: .seconds(processing ? 3 : 30))
+          try? await Task.sleep(for: .seconds(interval))
         }
       }
       .onReceive(apiService.sessionScope.playbackCoordinator.watchStateUpdates) { _ in
         if isActive { Task { await store.recordings?.load() } }
       }
       .onReceive(apiService.navigationResets) { _ in confirmation = nil }
-      .onChange(of: confirmation?.recording.id) { _, id in
+      .onChange(of: confirmation?.rowID) { _, id in
         if let id { rowAfterConfirmation = id } else { focus(on: rowAfterConfirmation) }
       }
       .alert(
@@ -72,13 +82,18 @@ struct LiveTVRecordingsView: View {
         presenting: confirmation
       ) { confirmation in
         switch confirmation {
-        case .delete(let recording):
+        case .delete(let recording, _):
           Button("删除", role: .destructive) {
             rowAfterConfirmation = neighbor(of: recording.id)
             store.recordings?.delete(recording)
           }
-        case .stop(let recording):
+        case .stop(let recording, _):
           Button("停止", role: .destructive) { store.recordings?.cancel(recording) }
+        case .series(let rule, _):
+          Button("取消整剧录制", role: .destructive) {
+            rowAfterConfirmation = neighbor(of: confirmation.rowID)
+            store.recordings?.cancel(rule)
+          }
         }
         Button("取消", role: .cancel) {}
       } message: { Text($0.message) }
@@ -88,12 +103,19 @@ struct LiveTVRecordingsView: View {
   private var content: some View {
     if let recordings = store.recordings, recordings.hasLoaded {
       let library = recordings.library, scheduled = recordings.scheduled, rules = recordings.rules
-      if library.isEmpty, scheduled.isEmpty, rules.isEmpty {
+      if library.isEmpty, scheduled.isEmpty, rules.isEmpty, let error = recordings.loadError {
+        EmptyDataView(
+          title: "没有载入录像", systemImage: AppSymbol.warning, description: error, actionTitle: "重试",
+          action: { Task { await recordings.load() } })
+      } else if library.isEmpty, scheduled.isEmpty, rules.isEmpty {
         EmptyDataView(
           title: "还没有录像", systemImage: AppSymbol.recordings, description: "在节目单里长按一个节目，打开详情就可以录制")
       } else {
         ScrollView {
           LazyVStack(alignment: .leading, spacing: 15) {
+            if let error = recordings.loadError {
+              SheetRetryingMessage(message: error, isBusy: false, retry: { Task { await recordings.load() } })
+            }
             section("录像", library, id: \.id) { row($0, in: recordings) }
             section("已预约", scheduled, id: \.id) { row($0, in: recordings) }
             section("整部剧", rules, id: \.id) { ruleRow($0, in: recordings) }
@@ -118,11 +140,13 @@ struct LiveTVRecordingsView: View {
     _ title: String, _ items: [Item], id: KeyPath<Item, String>, @ViewBuilder row: @escaping (Item) -> Row
   ) -> some View {
     if !items.isEmpty {
-      Text(title)
-        .font(.body.bold())
-        .foregroundStyle(.secondary)
-        .padding(.leading, 8)
-        .padding(.top, 20)
+      HStack(spacing: 16) {
+        Text(title).font(.headline)
+        Text("\(items.count)").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+      }
+      .accessibilityElement(children: .combine)
+      .padding(.leading, 8)
+      .padding(.top, 20)
       ForEach(items, id: id, content: row)
     }
   }
@@ -132,13 +156,15 @@ struct LiveTVRecordingsView: View {
   private func row(_ recording: LiveTVRecording, in recordings: LiveTVRecordings) -> some View {
     let channel = store.channels.first { $0.id == recording.channelID }
     let time = recording.start.map { LiveTVTimeText.date($0, to: recording.end) }
+    let title = recording.title.nilIfBlank ?? channel?.name ?? "手动录制"
+    let detail = [recording.subtitle, recording.channelName ?? channel?.name, time].compactMap { $0 }.joined(separator: " · ")
     return ActionRow(
-      actions: actions(for: recording, in: recordings),
+      actions: actions(for: recording, in: recordings, detail: [title, detail].joined(separator: "\n")),
       onTap: recording.status == .completed ? { play(recording, from: recordings) } : nil
     ) { _ in
       LiveTVRecordingRow(
-        logo: channel?.logo, title: recording.title, status: recording.status,
-        detail: [recording.subtitle, recording.channelName ?? channel?.name, time].compactMap { $0 }.joined(separator: " · "))
+        logo: channel?.logo, name: channel?.name ?? recording.channelName,
+        title: title, status: recording.status, detail: detail)
     } progressBar: {
       if let watched = recording.watchedFraction {
         ProgressView(value: watched)
@@ -151,9 +177,9 @@ struct LiveTVRecordingsView: View {
     .focused($focusedID, equals: recording.id)
   }
 
-  private func actions(for recording: LiveTVRecording, in recordings: LiveTVRecordings) -> [ActionDescriptor] {
+  private func actions(for recording: LiveTVRecording, in recordings: LiveTVRecordings, detail: String) -> [ActionDescriptor] {
     let delete = ActionDescriptor(id: "delete", title: "删除", icon: AppSymbol.delete, role: .destructive) {
-      confirmation = .delete(recording)
+      confirmation = .delete(recording, detail)
     }
     return switch recording.status {
     case .completed:
@@ -163,7 +189,7 @@ struct LiveTVRecordingsView: View {
     case .failed: [delete]
     case .recording:
       [ActionDescriptor(id: "stop", title: "停止", icon: AppSymbol.stopRecording, role: .destructive) {
-        confirmation = .stop(recording)
+        confirmation = .stop(recording, detail)
       }]
     case .scheduled:
       [ActionDescriptor(id: "cancel", title: "取消录制", icon: AppSymbol.stopRecording) {
@@ -176,23 +202,24 @@ struct LiveTVRecordingsView: View {
 
   private func ruleRow(_ rule: LiveTVSeriesRule, in recordings: LiveTVRecordings) -> some View {
     let channel = store.channels.first { $0.id == rule.channelID }
+    let title = rule.title.nilIfBlank ?? "自定义录制规则"
+    let scope = channel?.name ?? "按服务器设置的频道范围录制"
     return ActionRow(
       actions: [
         ActionDescriptor(id: "cancel", title: "取消录制", icon: AppSymbol.stopRecordingSeries) {
-          let next = neighbor(of: Self.rowID(rule))
-          recordings.cancel(rule)
-          focus(on: next)
+          confirmation = .series(rule, [title, scope].joined(separator: " · "))
         }
       ]
     ) { _ in
-      LiveTVRecordingRow(logo: channel?.logo, title: rule.title, status: nil, detail: channel?.name ?? "所有频道")
+      LiveTVRecordingRow(
+        logo: channel?.logo, name: channel?.name, title: title, status: nil, detail: scope)
     }
     .focused($focusedID, equals: Self.rowID(rule))
   }
 
   // MARK: 焦点
 
-  private static func rowID(_ rule: LiveTVSeriesRule) -> String { "rule-\(rule.id)" }
+  private nonisolated static func rowID(_ rule: LiveTVSeriesRule) -> String { "rule-\(rule.id)" }
 
   private func focus(on row: String?) {
     DispatchQueue.main.async { focusedID = row }
@@ -229,13 +256,14 @@ struct LiveTVRecordingsView: View {
 
 private struct LiveTVRecordingRow: View {
   let logo: URL?
+  let name: String?
   let title: String
   let status: LiveTVRecording.Status?
   let detail: String
 
   var body: some View {
     HStack(spacing: 24) {
-      LiveTVLogo(url: logo, size: CGSize(width: 112, height: 70))
+      LiveTVLogo(url: logo, size: CGSize(width: 112, height: 70), name: name)
       VStack(alignment: .leading, spacing: 8) {
         Text(title).font(.headline)
         Text(detail).font(.caption).foregroundStyle(.secondary)

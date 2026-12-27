@@ -27,7 +27,9 @@ struct LiveTVSearchView: View {
       LazyVGrid(columns: columns, spacing: 40) {
         ForEach(results) { channel in
           Button { onPlay(channel) } label: {
-            LiveTVSearchCard(channel: channel, program: store.program(on: channel.id))
+            TimelineView(.everyMinute) { context in
+              LiveTVSearchCard(channel: channel, program: store.program(on: channel.id, at: context.date))
+            }
           }
           .buttonStyle(.card)
         }
@@ -61,7 +63,7 @@ private struct LiveTVSearchCard: View {
 
   var body: some View {
     HStack(spacing: 24) {
-      LiveTVLogo(url: channel.logo, size: CGSize(width: 136, height: 85))
+      LiveTVLogo(url: channel.logo, size: CGSize(width: 136, height: 85), name: channel.name)
       VStack(alignment: .leading, spacing: 6) {
         Text(channel.name).font(.callout.weight(.medium))
         if let detail = program?.title ?? channel.groups.first {

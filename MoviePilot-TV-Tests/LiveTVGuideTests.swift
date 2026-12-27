@@ -26,6 +26,13 @@ final class LiveTVGuideTests: XCTestCase {
     LiveGuideAxis(now: now, guideEnd: end, calendar: calendar)
   }
 
+  func testLogoFallbackKeepsChannelNumberAndLocalName() {
+    XCTAssertEqual(LiveTVLogo.initials("CCTV-5+ 体育赛事"), "5+")
+    XCTAssertEqual(LiveTVLogo.initials("CCTV4K"), "4K")
+    XCTAssertEqual(LiveTVLogo.initials("广东卫视"), "广东")
+    XCTAssertNil(LiveTVLogo.initials("  "))
+  }
+
   func testAxisStartsAtCurrentHalfHourAndFollowsGuideLength() {
     let short = axis(now: time(19, 47))
     XCTAssertEqual(short.start, time(19, 30))

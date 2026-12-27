@@ -104,7 +104,9 @@ struct LiveTVView: View {
   private var content: some View {
     if !store.channels.isEmpty {
       VStack(spacing: 24) {
-        LiveGuideHero(channel: guide.heroChannel, program: guide.heroProgram, guideError: store.guideError)
+        LiveGuideHero(
+          channel: guide.heroChannel, program: guide.heroProgram, guideError: store.guideError,
+          canRecord: store.recordings != nil)
         LiveGuideContainer(
           model: guide, isActive: isShowing, returnCount: playerReturnCount, onPlay: play,
           onShowDetails: { details = ProgramSelection(channel: $0, program: $1) },
@@ -151,17 +153,19 @@ private struct LiveGuideHero: View {
   let channel: LiveTVChannel?
   let program: LiveTVProgram?
   let guideError: String?
+  let canRecord: Bool
 
   private static let logoSize = CGSize(width: 220, height: 124)
 
   var body: some View {
     HStack(alignment: .top, spacing: 28) {
-      LiveTVLogo(url: channel?.logo, size: Self.logoSize)
+      LiveTVLogo(url: channel?.logo, size: Self.logoSize, name: channel?.name)
       TimelineView(.periodic(from: .now, by: 30)) { context in
         VStack(alignment: .leading, spacing: 8) {
           Text(program?.title ?? channel?.name ?? "")
             .font(.title3.weight(.semibold))
             .lineLimit(1)
+            .minimumScaleFactor(0.78)
           Text(subtitle)
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -169,12 +173,12 @@ private struct LiveGuideHero: View {
           if let program, program.isAiring(at: context.date) {
             HStack(spacing: 16) {
               LiveTVProgressBar(program: program, now: context.date).frame(width: 240)
-              Text("还有 \(max(1, Int(program.end.timeIntervalSince(context.date) / 60))) 分钟")
+              Text("还有 \(max(1, Int(ceil(program.end.timeIntervalSince(context.date) / 60)))) 分钟")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             }
           }
-          if let overview = program?.overview {
+          if let overview = program?.overview, program?.isAiring(at: context.date) != true {
             Text(overview)
               .font(.caption)
               .foregroundStyle(.secondary)
@@ -182,6 +186,16 @@ private struct LiveGuideHero: View {
           }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+      }
+      TimelineView(.everyMinute) { context in
+        VStack(alignment: .trailing, spacing: 12) {
+          Text(LiveTVTimeText.clock(context.date))
+            .font(.title3.monospacedDigit().weight(.medium))
+          Text(canRecord && (program?.end ?? .distantPast) > context.date ? "长按节目查看详情与录制选项" : "长按节目查看详情")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        .fixedSize()
       }
     }
     .frame(height: 150, alignment: .top)
@@ -206,6 +220,7 @@ private struct LiveTVProgramSheet: View {
   @FocusState private var isPlayFocused: Bool
   @FocusState private var isRecordFocused: Bool
   @State private var stopTarget: LiveTVRecording?
+  @State private var cancelRule: LiveTVSeriesRule?
 
   var body: some View {
     ReadingSheet(
@@ -254,6 +269,16 @@ private struct LiveTVProgramSheet: View {
       Text("已经录下的部分会保留在「录像」里。")
     }
     .alert(
+      "取消整部剧的录制？",
+      isPresented: Binding(get: { cancelRule != nil }, set: { if !$0 { cancelRule = nil } }),
+      presenting: cancelRule
+    ) { rule in
+      Button("取消整剧录制", role: .destructive) { recordings?.cancel(rule) }
+      Button("继续录制", role: .cancel) {}
+    } message: { rule in
+      Text("将停止为“\(rule.title)”安排新录像。已录内容会保留，请在「已预约」中核对尚未开录的节目。")
+    }
+    .alert(
       "操作没有成功",
       isPresented: Binding(get: { recordings?.changeError != nil }, set: { if !$0 { recordings?.changeError = nil } })
     ) {
@@ -273,7 +298,8 @@ private struct LiveTVProgramSheet: View {
     let isInProgress = isOn && current?.status == .recording
     SheetActionButton(
       title: isInProgress ? "停止录制" : isOn ? "取消录制" : "录制",
-      systemImage: isOn ? AppSymbol.stopRecording : AppSymbol.record, loadingTitle: "", isLoading: false,
+      systemImage: isOn ? AppSymbol.stopRecording : AppSymbol.record,
+      loadingTitle: "正在更新录制", isLoading: recordings.isChanging(program, on: channel),
       focus: $isRecordFocused
     ) {
       if isInProgress { stopTarget = current } else { recordings.toggle(program, on: channel) }
@@ -282,8 +308,12 @@ private struct LiveTVProgramSheet: View {
       let isOn = recordings.isRecordingSeries(program, on: channel)
       SheetActionButton(
         title: isOn ? "取消录制整部剧" : "录制整部剧",
-        systemImage: isOn ? AppSymbol.stopRecordingSeries : AppSymbol.recordSeries, loadingTitle: "", isLoading: false
-      ) { recordings.toggleSeries(program, on: channel) }
+        systemImage: isOn ? AppSymbol.stopRecordingSeries : AppSymbol.recordSeries,
+        loadingTitle: "正在更新整剧录制", isLoading: recordings.isChangingSeries(program, on: channel)
+      ) {
+        if isOn { cancelRule = recordings.rule(for: program, on: channel) }
+        else { recordings.toggleSeries(program, on: channel) }
+      }
     }
   }
 
