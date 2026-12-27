@@ -33,7 +33,9 @@ struct SubscriptionCalendarView<Card: View>: View {
     let covered: Bool
   }
   let isActive: Bool
-  let isCovered: Bool
+  private let panelPresented: Bool
+  @State private var cardAlertPresented = false
+  private var isCovered: Bool { panelPresented || cardAlertPresented }
   @State private var pending: Target?
   @State private var lastMove: ContinuousClock.Instant?
   @State private var animateStrip = false
@@ -62,7 +64,7 @@ struct SubscriptionCalendarView<Card: View>: View {
   ) {
     self.schedule = schedule
     self.isActive = isActive
-    self.isCovered = isCovered
+    self.panelPresented = isCovered
     self.card = card
     let today = schedule.today
     _selection = State(initialValue: today)
@@ -78,6 +80,7 @@ struct SubscriptionCalendarView<Card: View>: View {
       shelf
         .padding(.top, 16)
     }
+    .onPreferenceChange(CardAlertPresentedKey.self) { cardAlertPresented = $0 }
     .onPlayPauseDoublePress(isEnabled: canInteract && selection != schedule.today, perform: returnToToday)
     .preference(
       key: SubscriptionCalendarTitleKey.self,
@@ -239,7 +242,7 @@ struct SubscriptionCalendarView<Card: View>: View {
 
   /// 回今天时同时更新两个滚动区；目标卡要等新的挂载窗口生效。
   private func returnToToday() {
-    guard canInteract else { return }
+    guard canInteract, !PresentationReadyAction.isModalPresenting else { return }
     animateStrip = false
     pending = nil
     select(schedule.today, keepsSlideOrigin: false)

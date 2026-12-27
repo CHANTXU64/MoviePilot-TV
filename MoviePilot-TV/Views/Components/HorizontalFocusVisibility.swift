@@ -90,6 +90,8 @@ struct FocusedCardScrollView<Content: View>: View {
 private struct HorizontalFocusReader: UIViewRepresentable {
   /// 同一个横排的滚动阶段只供可见性检查读取，不触发卡片重新布局。
   final class Movement {
+    nonisolated deinit {}
+
     weak var reader: Reader?
     var isScrolling = false
   }
@@ -146,7 +148,10 @@ private struct HorizontalFocusReader: UIViewRepresentable {
       #if DEBUG
         center.removeObserver(self, name: UIFocusSystem.movementDidFailNotification, object: nil)
       #endif
-      guard window != nil else { return }
+      guard window != nil else {
+        if movement?.reader === self { movement?.isScrolling = false }
+        return
+      }
       #if DEBUG
         center.addObserver(
           self, selector: #selector(logFailedMove(_:)), name: UIFocusSystem.movementDidFailNotification, object: nil)
@@ -188,9 +193,6 @@ private struct HorizontalFocusReader: UIViewRepresentable {
       #if DEBUG
         logMove("focus", context: context, item: item, scroll: scroll)
       #endif
-      // 连按左右时系统会接续自己的滚动，不在两次按键之间再启动一段程序滚动。
-      let heading = context.focusHeading
-      if heading.contains(.left) || heading.contains(.right) { return }
       // 非方向请求（如从日期跳到远处的海报）可以直接跨几屏，等本轮布局提交后再定位。
       if context.focusHeading.isEmpty {
         DispatchQueue.main.async { [weak self, weak item] in
@@ -199,6 +201,7 @@ private struct HorizontalFocusReader: UIViewRepresentable {
         }
         return
       }
+      // 系统可能只移动焦点而不滚动。等焦点动画完成再检查，仍在滚动时由 idle 接手。
       coordinator.addCoordinatedAnimations(nil) { [weak self, weak item] in
         guard let self, let item else { return }
         self.revealFocus(expected: item)

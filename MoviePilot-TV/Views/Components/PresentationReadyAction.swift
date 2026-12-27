@@ -155,8 +155,8 @@ struct PresentationReadyAction: UIViewControllerRepresentable {
             onAttemptsExhausted?()
             return
           }
+          // 最后一次写入也要等下一次就绪时确认结果，不能在 action 之前停表。
           attempts += 1
-          if attempts == maximumAttempts, onAttemptsExhausted == nil { stopChecking() }
         }
         action()
       }

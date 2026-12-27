@@ -123,7 +123,9 @@ struct HomeView: View {
           .background(rowScroll.trackedContentMarker)
         }
         .scrollTargetBehavior(rowScroll.behavior)
-        .onScrollPhaseChange { _, phase in rowScroll.phaseChanged(phase) }
+        .onScrollPhaseChange { _, phase in
+          if isPageActive { rowScroll.phaseChanged(phase) }
+        }
         #if DEBUG
         .modifier(HomeScrollDiagnostics(active: isPageActive))
         .onChange(of: rowInsertionKey) { _, _ in
@@ -330,7 +332,17 @@ enum HomeRowFocus {
     @State private var trace = Trace()
     let active: Bool
 
+    private static let enabled = ProcessInfo.processInfo.arguments.contains("-TraceHomeScroll")
+
     func body(content: Content) -> some View {
+      if Self.enabled {
+        traced(content)
+      } else {
+        content
+      }
+    }
+
+    private func traced(_ content: Content) -> some View {
       content
         .onScrollGeometryChange(for: ScrollGeometry.self) { $0 } action: { _, geometry in
           trace.sample(geometry)
@@ -346,6 +358,8 @@ enum HomeRowFocus {
     }
 
     private final class Trace {
+      nonisolated deinit {}
+
       private var samples: [(time: TimeInterval, geometry: ScrollGeometry)] = []
 
       func sample(_ geometry: ScrollGeometry) {
@@ -371,7 +385,7 @@ enum HomeRowFocus {
 // MARK: - 换行滚动
 
 /// 首页的一行。「我的媒体库」可能有好几排卡片，按卡片记，同一排的算一行。
-private enum HomeRow: Hashable {
+enum HomeRow: Hashable {
   case continueWatching
   case latest
   case libraryCard(MediaLibrary.ID)
@@ -391,7 +405,7 @@ extension View {
 
 /// 焦点换行时把那一行滚到屏幕中间，和详情页第二页一致。系统只滚到刚好露出焦点，下一行几乎看不见。
 /// 单独成一个视图，焦点每移动一次只重新求值这里。
-private struct HomeRowScroller: View {
+struct HomeRowScroller: View {
   @FocusState.Binding var focusedRow: HomeRow?
   let proxy: ScrollViewProxy
   let firstRow: HomeRow
@@ -421,24 +435,24 @@ private struct HomeRowScroller: View {
       .onChange(of: upcoming(window), initial: true) { _, state in
         if let state { Logger.debug("[HomeScroll] upcoming=\(state)") }
       }
-      #endif
       .onChange(of: focusedRow) { old, row in
-        #if DEBUG
-          Logger.debug("[HomeScroll] focus=\(label(old))->\(label(row)) last=\(label(lastRow))")
-        #endif
+        Logger.debug("[HomeScroll] focus=\(label(old))->\(label(row)) lastAnchor=\(label(lastRow))")
+      }
+      #endif
+      .onChange(of: isPageActive ? scrollRow : nil) { old, row in
         guard let row else {
           rowScroll.cancel()
           return
         }
         // 恢复到原来的行也要替换等待中的首行请求，停稳后才能重新对齐这一行。
-        guard let previous = lastRow, rowScroll.isWaitingForIdle || !isSameLine(previous, row) else {
+        guard let previous = lastRow, rowScroll.isWaitingForIdle || previous != row else {
           rowScroll.cancel()
           lastRow = row
           return
         }
         // 短暂失焦后系统可能先把首行当作默认焦点，不要立刻把还在下滑的页面拉回顶部。
         rowScroll.schedule(waitForIdle: old == nil && row == firstRow) {
-          guard focusedRow == row else { return }
+          guard scrollRow == row else { return }
           lastRow = row
           #if DEBUG
             let anchor = row == firstRow ? "top" : "center"
@@ -447,7 +461,8 @@ private struct HomeRowScroller: View {
           rowScroll.move(proxy, to: row, anchor: row == firstRow ? .top : .center, reduceMotion: reduceMotion)
         }
       }
-      .onDisappear { rowScroll.cancel() }
+      .onChange(of: isPageActive) { _, active in if !active { rowScroll.reset() } }
+      .onDisappear { rowScroll.reset() }
   }
 
   #if DEBUG
@@ -476,13 +491,12 @@ private struct HomeRowScroller: View {
     }
   #endif
 
-  private func isSameLine(_ lhs: HomeRow, _ rhs: HomeRow) -> Bool {
-    if lhs == rhs { return true }
-    guard case .libraryCard(let left) = lhs, case .libraryCard(let right) = rhs,
-      let leftIndex = libraries.firstIndex(where: { $0.id == left }),
-      let rightIndex = libraries.firstIndex(where: { $0.id == right })
-    else { return false }
-    return leftIndex / MediaLibraryCard.columnCount == rightIndex / MediaLibraryCard.columnCount
+  /// 单卡保留各自的焦点，纵向定位只认整排的第一张卡。
+  private var scrollRow: HomeRow? {
+    guard case .libraryCard(let id) = focusedRow,
+      let index = libraries.firstIndex(where: { $0.id == id })
+    else { return focusedRow }
+    return .libraryCard(libraries[index - index % MediaLibraryCard.columnCount].id)
   }
 }
 
@@ -492,6 +506,7 @@ private struct HomeRowScroller: View {
 /// 每排的焦点区域铺满三列，末排缺卡时也不会直接跳过它。
 struct MediaLibraryCardRows<Card: View>: View {
   let libraries: [MediaLibrary]
+  let rowScroll: FocusRowScroll
   @ViewBuilder let card: (MediaLibrary) -> Card
 
   private var groups: [ArraySlice<Range<Int>>] {
@@ -517,6 +532,7 @@ struct MediaLibraryCardRows<Card: View>: View {
               ForEach(libraries[row], content: card)
             }
             .frame(width: width, alignment: .leading)
+            .background { rowScroll.rowMarker(HomeRow.libraryCard(libraries[row.lowerBound].id)) }
             .focusSection()
           }
         }
@@ -545,9 +561,9 @@ private struct MediaLibraryCardsSection: View {
           .accessibilityAddTraits(.isHeader)
 
         if !libraries.isEmpty {
-          MediaLibraryCardRows(libraries: libraries) { library in
+          MediaLibraryCardRows(libraries: libraries, rowScroll: rowScroll) { library in
             MediaLibraryCard(library: library, showsServerName: list.hasMultipleServers) { onOpen(library) }
-              .homeRow(.libraryCard(library.id), focusedRow: focusedRow, scroll: rowScroll)
+              .focused(focusedRow, equals: .libraryCard(library.id))
           }
           .padding(.vertical, 25)
           .focusSection()

@@ -351,7 +351,26 @@ final class ResourceSearchPaginationTests: XCTestCase {
     try await settled(session)
     XCTAssertTrue(session.canContinue)
     XCTAssertTrue(session.rows.isEmpty)
+    try await checkEmptyPageAction(session, api: api)
+  }
 
+  func testFilteredEmptyResultsFocusTheToolbarWithoutAPlaceholder() async throws {
+    let api = try service()
+    let key = "selectedCustomFilterRuleId_\(try XCTUnwrap(api.profileKey))"
+    UserDefaults.standard.set("hard", forKey: key)
+    defer { UserDefaults.standard.removeObject(forKey: key) }
+    PaginationURLProtocol.rulesBody = #"{"rules":[{"id":"hard","name":"h","include":"keep"}]}"#
+    PaginationURLProtocol.enqueue(source: nil, page: 0, body: frame("replace", items: [item("other")], sources: []))
+    let session = ResourceSearchSession(query: .init(keyword: "test"), apiService: api)
+    session.start()
+    try await settled(session)
+    XCTAssertEqual(session.retainedCount, 1)
+    XCTAssertTrue(session.rows.isEmpty)
+    XCTAssertFalse(session.canContinue || session.canRestart)
+    try await checkEmptyPageAction(session, api: api)
+  }
+
+  private func checkEmptyPageAction(_ session: ResourceSearchSession, api: APIService) async throws {
     let claim = InitialFocusClaimState()
     let host = UIHostingController(rootView: NavigationStack {
       PagedResourceResultsView(search: session, onCancel: {}) { Text("资源搜索") }
@@ -364,13 +383,14 @@ final class ResourceSearchPaginationTests: XCTestCase {
     window.makeKeyAndVisible()
     defer { session.cancel(); window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
     try await until { claim.hasClaimed }
-    let button = try XCTUnwrap(UIFocusSystem(for: window)?.focusedItem)
+    let button = try XCTUnwrap(UIFocusSystem.focusSystem(for: window)?.focusedItem)
     XCTAssertTrue(resourceNavigationControllers(in: host).contains { $0.topViewController?.contains(button) == true })
     func claimCount(in controller: UIViewController) -> Int {
       if controller is PresentationReadyAction.Controller { return 1 }
       return controller.children.reduce(0) { $0 + claimCount(in: $1) }
     }
-    XCTAssertEqual(claimCount(in: host), 1, "继续搜索可用时空态不应另设一个焦点")
+    XCTAssertEqual(claimCount(in: host), 1, "操作栏可用时空态不应另设一个焦点")
+    XCTAssertGreaterThan(button.frame.height, 1, "首焦点应在可操作的控件上")
   }
 
   func testLoadingButtonKeepsNativeFocusWhileSearchBecomesProcessing() async throws {

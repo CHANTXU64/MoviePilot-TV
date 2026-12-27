@@ -67,6 +67,42 @@ final class FocusScrollTests: XCTestCase {
     XCTAssertNil(behavior.takeOffset(viewportHeight: 1080, contentHeight: 4100))
   }
 
+  func testSameRowMovePreservesOnlyAnAlreadyAppliedCenter() {
+    let scroll = FocusRowScroll()
+    let target = scroll.behavior
+    scroll.prepareMove(from: "grid", to: "grid", center: 920)
+    XCTAssertNil(target.takeOffset(viewportHeight: 960, contentHeight: 4400))
+    XCTAssertFalse(target.wasConsumed)
+
+    scroll.prepareMove(from: "grid", to: "shelf", center: 1500)
+    scroll.prepareMove(from: "shelf", to: "shelf", center: nil)
+    XCTAssertNil(target.takeOffset(viewportHeight: 960, contentHeight: 4400))
+    XCTAssertFalse(target.wasConsumed, "未执行的对齐仍需由页面补位")
+
+    scroll.prepareMove(from: "grid", to: "shelf", center: 1500)
+    XCTAssertEqual(target.takeOffset(viewportHeight: 960, contentHeight: 4400), 1020)
+    scroll.prepareMove(from: "shelf", to: "shelf", center: nil)
+    XCTAssertTrue(target.wasConsumed, "横向换卡不应再触发纵向补位")
+    scroll.prepareMove(from: "shelf", to: "first", center: nil)
+    XCTAssertFalse(target.wasConsumed)
+  }
+
+  func testLeavingDuringDecelerationDoesNotWaitForOldIdleOnReturn() async {
+    let scroll = FocusRowScroll()
+    var visits: [String] = []
+    scroll.phaseChanged(.decelerating)
+    scroll.cancel()
+    scroll.schedule(waitForIdle: true) { visits.append("before") }
+    XCTAssertTrue(scroll.isWaitingForIdle, "短暂失焦不应中断减速")
+    scroll.reset()
+    scroll.schedule(waitForIdle: true) { visits.append("after") }
+    await nextMainTurn()
+    XCTAssertEqual(visits, ["after"])
+    scroll.phaseChanged(.idle)
+    await nextMainTurn()
+    XCTAssertEqual(visits, ["after"])
+  }
+
   func testRowScrollReplacesPendingMovesAndCancelsOnExit() async {
     let scroll = FocusRowScroll()
     var visited: [Int] = []
@@ -146,12 +182,255 @@ final class FocusScrollTests: XCTestCase {
     }
   }
 
-  func testLibraryGridKeepsPreviousLineAvailableWhenLastLineComesIntoView() async throws {
+  private func gridLibraries(count: Int) throws -> [MediaLibrary] {
     let server = MediaLibraryServer(name: "测试", destination: PlaybackServer.Destination())
-    let libraries = try (1...4).map { index in
-      let data = Data(#"{"id":"\#(index)","name":"库\#(index)"}"#.utf8)
+    return try (1...count).map { index in
+      // 空库仍展示大卡片，不会为测试网格预读下面的海报。
+      let data = Data(#"{"id":"\#(index)","name":"库\#(index)","item_count":0}"#.utf8)
       return MediaLibrary(server: server, info: try JSONDecoder().decode(MediaServerLibrary.self, from: data))
     }
+  }
+
+  func testSearchRowsContinueCenteringAfterImmediateSidewaysMove() async throws {
+    for inset: CGFloat in [0, 360] {
+      let model = SearchMotionFixture()
+      try await withWindow(SearchMotionHost(model: model, inset: inset)) { window in
+        try await wait { model.focus == 0 }
+        let initial = try XCTUnwrap(focusFrame(in: window))
+        model.request = 6
+        try await wait { model.focus == 6 && !model.moving && model.y > 300 }
+        let reference = try XCTUnwrap(focusFrame(in: window))
+        XCTAssertEqual(reference.midY, window.bounds.midY, accuracy: 1, "搜索留白 \(inset)，偏移 \(model.y)")
+        model.request = 0
+        try await wait { model.focus == 0 && !model.moving && model.y <= 1 }
+        model.request = 6
+        try await wait { model.focus == 6 }
+        model.request = 7
+        try await wait("顶部留白 \(inset)，单独换行 \(reference.midY)，横移后 \(focusFrame(in: window)?.midY ?? -1)，初始 \(initial.midY)") {
+          model.focus == 7 && !model.moving &&
+            abs((focusFrame(in: window)?.midY ?? -1) - reference.midY) < 1
+        }
+      }
+    }
+  }
+
+  func testSearchShelvesExposeNextScreenBeforeScrolling() async throws {
+    let api = APIService.isolatedTestingInstance()
+    let coordinator = ImageNavigationCoordinator(apiService: api)
+    let movies = (1...40).map { (index: Int) in MediaInfo(tmdb_id: index, title: "海报\(index)", type: "电影") }
+    let people = try (1...40).map { index in
+      let json = #"{"id":"\#(index)","name":"人物\#(index)"}"#
+      return try JSONDecoder().decode(Person.self, from: Data(json.utf8))
+    }
+    let trending = ResultRow(
+      title: nil, rowId: "trending", items: movies, tail: .none, loadsPageImages: false,
+      onLoadMore: { _ in }, onRetry: {}, onShareTapped: { _ in }
+    )
+    .environmentObject(coordinator)
+    .environmentObject(SubscriptionHandler(apiService: api))
+    .environmentObject(MediaActionHandler(apiService: api))
+    .environmentObject(api)
+    try await withWindow(trending) { window in
+      try await checkMountedCards(window, width: 256, count: movies.count)
+    }
+    let persons = PersonResultRow(
+      title: "演职人员", rowId: "persons", items: people, tail: .retry, loadsPageImages: false,
+      onLoadMore: { _ in }, onRetry: {}
+    )
+    .environmentObject(coordinator)
+    .environmentObject(api)
+    try await withWindow(persons) { window in
+      try await checkMountedCards(window, width: 210, count: people.count)
+    }
+  }
+
+  func testBestResultsKeepColumnOrderAndLastOddCardAtTop() async throws {
+    for count in [3, 11, 12] {
+      let entries = (1...count).map { BestResultItem.media(MediaInfo(tmdb_id: $0, title: "卡\($0)", type: "电影")) }
+      var frames: [Int: CGRect] = [:]
+      let content = FocusedCardScrollView {
+        BestResultColumns(items: entries) { index, _ in
+          Button {} label: { Color.blue.frame(width: 500, height: 190) }
+            .buttonStyle(.plain)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frames[index] = $0 }
+        }
+      }
+      try await withWindow(content) { _ in
+        try await wait { frames.count == count }
+        let first = try XCTUnwrap(frames[0])
+        for i in 0..<count {
+          let frame = try XCTUnwrap(frames[i])
+          let rows = count <= 3 ? 1 : 2
+          XCTAssertEqual(frame.minX - first.minX, CGFloat(i / rows) * 526, accuracy: 1)
+          XCTAssertEqual(frame.minY - first.minY, CGFloat(i % rows) * 216, accuracy: 1)
+        }
+      }
+    }
+  }
+
+  func testPlayerStillRowMountsLateCurrentItemAndBothNeighbors() async throws {
+    let cards = (0..<100).map { DiscTitleCard(title: .init(id: $0, durationSeconds: 120), systemImage: "film") }
+    let coordinator = FocusCoordinator(initial: "cards")
+    let tab = VideoPlayer.ViewState.Focus.supplementTabs
+    let content = VStack {
+      Button("标题") {}
+        .coordinatedFocus(tab)
+      VideoPlayer.PosterCollectionView(
+        data: cards[10..<90], currentElementID: 71, badge: { _ in nil }, title: \.displayTitle, action: { _ in }
+      )
+      .coordinatedFocus("cards")
+    }
+    .environmentObject(coordinator)
+    .ignoresSafeArea(.container, edges: .horizontal)
+    try await withWindow(content, makeWindow: { CardFocusWindow(windowScene: $0) }) { window in
+      let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+      let scroll = try XCTUnwrap(horizontalScroll(in: window))
+      let stride = StillCardLayout.size.width + StillCardLayout.spacing
+      let inset = StillCardLayout.rowInset
+      @MainActor func index(_ item: any UIFocusItem) -> Int? {
+        guard let frame = HorizontalFocusVisibility.frame(of: item, in: scroll),
+          abs(frame.width - StillCardLayout.size.width) <= 1 else { return nil }
+        return 10 + Int(((frame.minX - inset) / stride).rounded())
+      }
+      @MainActor func focused() -> Int? { system.focusedItem.flatMap(index) }
+      @MainActor func mounted() -> [Int] { cardsInScroll(scroll).compactMap(index) }
+      try await wait("打开后实际焦点 \(String(describing: focused()))，挂载 \(mounted())") {
+        focused() == 71 && abs(scroll.contentOffset.x - 61 * stride) < 1
+      }
+      XCTAssertTrue(Set(mounted()).isSuperset(of: [70, 71, 72]))
+      XCTAssertFalse(mounted().contains(10))
+      // 离开在播项超过一屏，回到同一标签再进入，面板不重新挂载。
+      let host = try XCTUnwrap(window as? CardFocusWindow)
+      for next in 72...83 {
+        let item = try XCTUnwrap(
+          cardsInScroll(scroll).first { index($0) == next }, "目标 \(next)，挂载 \(mounted())")
+        host.target = item
+        system.requestFocusUpdate(to: host)
+        system.updateFocusIfNeeded()
+        try await wait("请求 \(next)，实际 \(String(describing: focused()))") { focused() == next }
+        host.target = nil
+        // 模拟连续输入；一次主队列让步可能仍在同一帧里。
+        try await Task.sleep(for: .milliseconds(40))
+      }
+      try await wait { !mounted().contains(71) }
+      coordinator.focus(tab)
+      try await wait { coordinator.focusedIDs.contains(tab) && mounted().contains(71) }
+      coordinator.focus("cards")
+      try await wait("重入后实际焦点 \(String(describing: focused()))") {
+        focused() == 71 && abs(scroll.contentOffset.x - 61 * stride) < 1
+      }
+    }
+  }
+
+  private func horizontalScroll(in view: UIView, minWidth: CGFloat = UIScreen.main.bounds.width) -> UIScrollView? {
+    if let scroll = view as? UIScrollView, scroll.contentSize.width > minWidth { return scroll }
+    for child in view.subviews {
+      if let scroll = horizontalScroll(in: child, minWidth: minWidth) { return scroll }
+    }
+    return nil
+  }
+
+  private func cardsInScroll(_ scroll: UIScrollView) -> [any UIFocusItem] {
+    @MainActor func leaves(_ container: any UIFocusItemContainer, bounds: CGRect) -> [any UIFocusItem] {
+      container.focusItems(in: bounds).flatMap { item -> [any UIFocusItem] in
+        if let nested = item.focusItemContainer {
+          let children = leaves(nested, bounds: nested.coordinateSpace.bounds)
+          if !children.isEmpty { return children }
+        }
+        return [item]
+      }
+    }
+    guard let container = scroll.focusItemContainer else { return [] }
+    return leaves(container, bounds: CGRect(origin: .zero, size: scroll.contentSize))
+  }
+
+  private func checkMountedCards(_ window: UIWindow, width: CGFloat, count: Int) async throws {
+    let scroll = try XCTUnwrap(horizontalScroll(in: window))
+    let items = cardsInScroll(scroll)
+    XCTAssertLessThan(items.count, count)
+    XCTAssertGreaterThan(items.count, Int((window.bounds.width / (width + 40)).rounded(.up)), "预挂载到屏外，\(items.map(\.frame))")
+  }
+
+  func testReplacingSearchPagesResetsFarOffsetForSameSizeResults() async throws {
+    let service = APIService.isolatedTestingInstance {
+      APIService.testingManager(configuration: $0, type: FocusSearchService.self).current
+    }
+    let api = try XCTUnwrap(service as? FocusSearchService)
+    api.replaceSessionForTesting(baseURL: "https://focus-search.invalid", token: "test",
+      currentUser: Token(access_token: "test", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: ["discovery": true], user_id: 302, user_name: "test", avatar: nil))
+    let coordinator = ImageNavigationCoordinator(apiService: api)
+    let search = SearchViewModel(apiService: api)
+    search.mediaSearchSource = .bangumi
+    search.query = "第一批"
+    await search.submitCurrentSearch()
+    let first = try XCTUnwrap(search.moviePaginator)
+    XCTAssertEqual(first.items.count, 40)
+    let results = VStack {
+      Button("搜索框") {}
+      UnifiedSearchResult(viewModel: search, imageLifecycle: coordinator.rootLifecycle, onShareTapped: { _ in })
+    }
+    .environmentObject(coordinator)
+    .environmentObject(SubscriptionHandler(apiService: api))
+    .environmentObject(MediaActionHandler(apiService: api))
+    .environmentObject(api)
+    try await withWindow(results) { window in
+      let original = try XCTUnwrap(horizontalScroll(in: window, minWidth: 8000))
+      original.setContentOffset(CGPoint(x: 5000, y: 0), animated: false)
+      try await wait { original.contentOffset.x > 4000 }
+      search.query = "第二批"
+      await search.submitCurrentSearch()
+      let replacement = try XCTUnwrap(search.moviePaginator)
+      XCTAssertNotEqual(first.listID, replacement.listID)
+      XCTAssertEqual(replacement.items.count, first.items.count)
+      let current = { @MainActor in self.horizontalScroll(in: window, minWidth: 8000) }
+      try await wait("换词后 x=\(current()?.contentOffset.x ?? -1)，留白 \(current()?.adjustedContentInset.left ?? -1)") {
+        guard let scroll = current() else { return false }
+        return abs(scroll.contentOffset.x + scroll.adjustedContentInset.left) < 1
+      }
+    }
+  }
+
+  func testGridKeepsCenterWhenMovingAcrossTheNewRow() async throws {
+    let libraries = try gridLibraries(count: 9)
+    let card = MediaLibraryCard.size.height
+    for height in [card + 20, 840] {
+      let model = LibraryGridFixture()
+      model.height = height
+      try await withWindow(LibraryGridHost(libraries: libraries, model: model)) { window in
+        try await wait { model.actual == "1" }
+        let center = card * 1.5 + DetailExpansionGridLayout.columnSpacing - height / 2
+        @MainActor func check(_ id: String) async throws {
+          try await wait("窗口高 \(height)，卡 \(id)，实际位置 \(model.y)，期望 \(center)") {
+            model.actual == id && !model.scrolling && abs(model.y - center) < 1
+          }
+          let frame = try XCTUnwrap(focusFrame(in: window))
+          XCTAssertEqual(frame.midY, window.bounds.midY, accuracy: 1)
+        }
+        model.request = "4"
+        try await check("4")
+        model.request = "1"
+        try await wait { model.actual == "1" && !model.scrolling && model.y < 1 }
+        model.request = "4"
+        try await wait { model.actual == "4" }
+        model.request = "5"
+        try await check("5")
+        model.request = "6"
+        try await check("6")
+
+        // 向下滚动尚未结束就反向回到中排，随即横移。旧动画的结束不能取消新目标。
+        model.request = "7"
+        try await wait { model.actual == "7" && model.y > center + 2 }
+        model.request = "4"
+        try await wait { model.actual == "4" }
+        model.request = "5"
+        try await check("5")
+      }
+    }
+  }
+
+  func testLibraryGridKeepsPreviousLineAvailableWhenLastLineComesIntoView() async throws {
+    let libraries = try gridLibraries(count: 4)
     let model = LibraryGridFixture()
     try await withWindow(LibraryGridHost(libraries: libraries, model: model)) { window in
       try await wait { model.mounted.contains("4") }
@@ -328,6 +607,25 @@ final class FocusScrollTests: XCTestCase {
       XCTAssertTrue(system.focusedItem === segment)
       XCTAssertTrue(model.segmentFocused)
       XCTAssertNil(model.actual)
+    }
+  }
+
+  func testCalendarRestoresNeighborWhenRefreshRemovesCardWithOpenAlert() async throws {
+    let model = CalendarFixture(try schedule())
+    try await withCalendar(model) { window in
+      let original = "2026-12-27|4"
+      try await focus(original, model: model, window: window)
+      model.alert = original
+      try await wait { sheetOwnsFocus(in: window) && model.actual == nil }
+      model.schedule = try schedule(excluding: [4])
+      try await wait { model.alertOwnerRemoved }
+      // 系统版本决定拆除卡片时是否立即收起它呈现的确认框。
+      window.rootViewController?.presentedViewController?.dismiss(animated: false)
+      let neighbor = "2026-12-27|5"
+      try await wait(model.focusDescription) {
+        window.rootViewController?.presentedViewController == nil && model.actual == neighbor
+      }
+      try await assertSettled(neighbor, model: model, window: window)
     }
   }
 
@@ -537,6 +835,21 @@ final class FocusScrollTests: XCTestCase {
     return nil
   }
 
+  func testLastInitialFocusAttemptStillConfirmsRealFocus() async throws {
+    let model = InitialFocusFixture()
+    try await withWindow(InitialFocusHost(model: model, hasTarget: true, focusOnAttempt: 90)) { window in
+      let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+      let original = try XCTUnwrap(system.focusedItem)
+      model.enabled = true
+      try await wait(timeout: .seconds(6)) { model.claimed }
+      XCTAssertEqual(model.attempts, 90)
+      XCTAssertNotNil(system.focusedItem)
+      XCTAssertFalse(system.focusedItem === original)
+      let probe = try XCTUnwrap(presentationProbe(in: try XCTUnwrap(window.rootViewController)))
+      try await wait { !probe.isCheckingPresentation }
+    }
+  }
+
   func testUnreachableInitialTargetStopsCheckingWhilePageIsStillVisible() async throws {
     let model = InitialFocusFixture()
     try await withWindow(InitialFocusHost(model: model, hasTarget: false)) { window in
@@ -620,22 +933,24 @@ final class FocusScrollTests: XCTestCase {
   }
 
   private func withWindow<Content: View>(
-    _ content: Content, run: (UIWindow) async throws -> Void
+    _ content: Content, makeWindow: (UIWindowScene) -> UIWindow = { UIWindow(windowScene: $0) },
+    run: (UIWindow) async throws -> Void
   ) async throws {
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
     let previous = scene.windows.first(where: \.isKeyWindow)
-    let window = UIWindow(windowScene: scene)
-    window.rootViewController = UIHostingController(rootView:
+    let window = makeWindow(scene)
+    let host = FocusScrollHost(rootView:
       NavigationStack { content }
         .environmentObject(APIService.isolatedTestingInstance())
         .environment(\.scenePhase, .active))
+    window.rootViewController = host
     window.makeKeyAndVisible()
     defer {
       window.isHidden = true
       window.rootViewController = nil
       previous?.makeKey()
     }
-    try await wait { UIFocusSystem.focusSystem(for: window)?.focusedItem != nil }
+    try await wait { host.appeared && UIFocusSystem.focusSystem(for: window)?.focusedItem != nil }
     try await run(window)
   }
 
@@ -705,37 +1020,129 @@ final class FocusScrollTests: XCTestCase {
   }
 }
 
+/// 首次焦点可能早于展示动画结束，短用例也要等宿主就绪后再读几何和拆窗。
+@MainActor
+private final class FocusScrollHost<Content: View>: UIHostingController<Content> {
+  nonisolated deinit {}
+  private(set) var appeared = false
+
+  override func viewDidAppear(_ animated: Bool) {
+    super.viewDidAppear(animated)
+    appeared = true
+  }
+}
+
+private final class CardFocusWindow: UIWindow {
+  nonisolated deinit {}
+
+  weak var target: (any UIFocusItem)?
+  override var preferredFocusEnvironments: [any UIFocusEnvironment] {
+    if let target { return [target] }
+    return super.preferredFocusEnvironments
+  }
+}
+
+@MainActor
+private final class FocusSearchService: APIService {
+  nonisolated deinit {}
+
+  override func searchMedia(query: String, page: Int, source: MediaSearchSource?) async throws -> [MediaInfo] {
+    guard page == 1 else { return [] }
+    let base = query == "第一批" ? 100 : 200
+    return (0..<40).map { index in MediaInfo(tmdb_id: base + index, title: "\(query)\(index)", type: "电影") }
+  }
+}
+
+@MainActor
+private final class SearchMotionFixture: ObservableObject {
+  @Published var request: Int?
+  var focus: Int?
+  var moving = false
+  var y: CGFloat = 0
+}
+
+private struct SearchMotionHost: View {
+  @ObservedObject var model: SearchMotionFixture
+  let inset: CGFloat
+  @FocusState private var focused: Int?
+
+  var body: some View {
+    SearchResultScroll(firstRow: "0") { layout in
+      VStack(spacing: 0) {
+        ForEach(0..<7) { row in
+          HStack {
+            ForEach(0..<2) { column in
+              Button("结果 \(row)-\(column)") {}
+                .focused($focused, equals: row * 2 + column)
+            }
+          }
+          .frame(height: 320)
+          .scrollRow(String(row), layout: layout)
+        }
+      }
+    }
+    .contentMargins(.top, inset, for: .scrollContent)
+    .frame(height: 840)
+    .onScrollPhaseChange { _, phase in model.moving = phase.isScrolling }
+    .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, y in model.y = y }
+    .onChange(of: model.request) { _, request in focused = request }
+    .onChange(of: focused, initial: true) { _, id in model.focus = id }
+  }
+}
+
 @MainActor
 private final class LibraryGridFixture: ObservableObject {
   @Published var request: String?
   var actual: String?
   var mounted: Set<String> = []
+  var height = MediaLibraryCard.size.height + 20
   var y: CGFloat = 0
+  var scrolling = false
 }
 
 private struct LibraryGridHost: View {
   let libraries: [MediaLibrary]
   @ObservedObject var model: LibraryGridFixture
-  @FocusState private var focused: String?
+  @State private var rowScroll = FocusRowScroll()
+  @StateObject private var rows = MediaLibraryRowsModel(apiService: .isolatedTestingInstance())
+  @FocusState private var focused: HomeRow?
 
   var body: some View {
-    ScrollView {
-      MediaLibraryCardRows(libraries: libraries) { library in
-        MediaLibraryCard(library: library, showsServerName: false) {}
-          .focused($focused, equals: library.info.id)
-          .onAppear { model.mounted.insert(library.info.id) }
-          .onDisappear { model.mounted.remove(library.info.id) }
+    ScrollViewReader { proxy in
+      ScrollView {
+        MediaLibraryCardRows(libraries: libraries, rowScroll: rowScroll) { library in
+          MediaLibraryCard(library: library, showsServerName: false) {}
+            .focused($focused, equals: .libraryCard(library.id))
+            .onAppear { model.mounted.insert(library.info.id) }
+            .onDisappear { model.mounted.remove(library.info.id) }
+        }
+        .background(rowScroll.trackedContentMarker)
+      }
+      .scrollTargetBehavior(rowScroll.behavior)
+      .onScrollPhaseChange { _, phase in
+        rowScroll.phaseChanged(phase)
+        model.scrolling = phase.isScrolling
+      }
+      .background {
+        HomeRowScroller(
+          focusedRow: $focused, proxy: proxy, firstRow: .latest, libraries: libraries,
+          libraryRows: rows, isPageActive: true, rowScroll: rowScroll)
       }
     }
-    // 独立测试窗口没有 tvOS 左右安全区，按三列实际宽度居中；高度只露出一排。
+    // 独立测试窗口没有 tvOS 左右安全区，按三列实际宽度居中。
     .frame(
       width: DetailExpansionGridLayout.width(
         columnWidth: MediaLibraryCard.size.width, columnCount: MediaLibraryCard.columnCount),
-      height: MediaLibraryCard.size.height + 20
+      height: model.height
     )
     .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, y in model.y = y }
-    .onChange(of: model.request) { _, id in focused = id }
-    .onChange(of: focused) { _, id in model.actual = id }
+    .onChange(of: model.request) { _, id in
+      if let library = libraries.first(where: { $0.info.id == id }) { focused = .libraryCard(library.id) }
+    }
+    .onChange(of: focused, initial: true) { _, row in
+      if case .libraryCard(let id) = row { model.actual = libraries.first { $0.id == id }?.info.id }
+      else { model.actual = nil }
+    }
   }
 }
 
@@ -907,6 +1314,7 @@ private final class InitialFocusFixture: ObservableObject {
 private struct InitialFocusHost: View {
   @ObservedObject var model: InitialFocusFixture
   let hasTarget: Bool
+  var focusOnAttempt = 1
   @FocusState private var targetFocused: Bool
 
   var body: some View {
@@ -923,7 +1331,7 @@ private struct InitialFocusHost: View {
       onContentFocus: { model.claimed = true },
       action: {
         model.attempts += 1
-        if hasTarget { targetFocused = true }
+        if hasTarget, model.attempts >= focusOnAttempt { targetFocused = true }
       }
     ))
     .onChange(of: model.enabled) { _, enabled in model.applied = enabled }
@@ -966,6 +1374,8 @@ private final class CalendarFixture: ObservableObject {
   @Published var schedule: SubscriptionCalendarSchedule
   @Published var request: String?
   @Published var showSheet = false
+  @Published var alert: String?
+  var alertOwnerRemoved = false
   @Published var phase: ScenePhase = .active
   var appliedPhase: ScenePhase?
   @Published var disabledCard: String?
@@ -980,6 +1390,18 @@ private final class CalendarFixture: ObservableObject {
   var sheetCount = 0
   @Published var ready = false
   init(_ schedule: SubscriptionCalendarSchedule) { self.schedule = schedule }
+}
+
+private struct CalendarCardAlert: ViewModifier {
+  let requested: Bool
+  @State private var presented = false
+
+  func body(content: Content) -> some View {
+    content
+      .returnsFocus(afterAlert: presented)
+      .onChange(of: requested) { _, value in presented = value }
+      .alert("取消订阅", isPresented: $presented) { Button("取消", role: .cancel) {} }
+  }
 }
 
 private struct CalendarHost: View {
@@ -997,6 +1419,8 @@ private struct CalendarHost: View {
         })
         .focused($requested, equals: item.id)
         .disabled(model.disabledCard == item.id)
+        .modifier(CalendarCardAlert(requested: model.alert == item.id))
+        .onDisappear { if item.id == model.alert { model.alertOwnerRemoved = true } }
       }
       .environment(\.scenePhase, model.phase)
       .onChange(of: model.phase) { _, phase in model.appliedPhase = phase }

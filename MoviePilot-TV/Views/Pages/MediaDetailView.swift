@@ -952,6 +952,7 @@ struct MediaDetailView: View {
           holdsHeroAtTop: presentationStyle == .standard && !didReceiveInitialFocus,
           rows: rowScroll.behavior
         ))
+        .onScrollPhaseChange { _, phase in rowScroll.phaseChanged(phase) }
       }
     }
     .disabled(!allowsRequests && presentationStyle == .standard)
@@ -969,7 +970,7 @@ struct MediaDetailView: View {
     .environmentObject(subscriptionHandler)
     .ignoresSafeArea()
     .onDisappear {
-      rowScroll.cancel()
+      rowScroll.reset()
       tmdbJumpTask?.cancel()
       handleRouteRemovalIfNeeded()
     }

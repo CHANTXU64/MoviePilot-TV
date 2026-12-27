@@ -102,7 +102,7 @@ struct PagedResourceResultsView<Header: View>: View {
         if search.rows.isEmpty {
           EmptyDataView(
             title: "未找到相关资源", systemImage: AppSymbol.search, description: search.emptyDescription,
-            providesFocusFallback: !hasSearchAction
+            providesFocusFallback: !hasSearchAction && search.retainedCount == 0
           )
           .padding(.top, 50)
         } else { resourceGrid }
@@ -134,7 +134,7 @@ struct PagedResourceResultsView<Header: View>: View {
       disabledOptions: disabledFilterOptions,
       onFilterChange: { search.updateProjection() },
       onReapplyRules: search.canReapplyRules ? { search.reapplyRules() } : nil,
-      claimsSortFocus: !hasSearchAction && !search.rows.isEmpty
+      claimsSortFocus: !hasSearchAction
     )
     .disabled(downloadPresented)
   }

@@ -10,6 +10,14 @@ extension View {
   }
 }
 
+/// 只向当前视图的祖先报告。卡片被刷新移除时，覆盖状态随视图一起撤下。
+nonisolated struct CardAlertPresentedKey: PreferenceKey {
+  static let defaultValue = false
+  static func reduce(value: inout Bool, nextValue: () -> Bool) {
+    value = value || nextValue()
+  }
+}
+
 private struct AlertFocusReturn: ViewModifier {
   let isPresented: Bool
   @FocusState private var isFocused: Bool
@@ -17,6 +25,7 @@ private struct AlertFocusReturn: ViewModifier {
   func body(content: Content) -> some View {
     content
       .focused($isFocused)
+      .preference(key: CardAlertPresentedKey.self, value: isPresented)
       .onChange(of: isPresented) { _, isPresented in
         if !isPresented { isFocused = true }
       }
