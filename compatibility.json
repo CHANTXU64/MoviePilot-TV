@@ -3,7 +3,9 @@
     {
       "tvVersion": "0.100.2",
       "compatibleMoviePilotVersions": [
-        "v3.3.7"
+        "v3.3.7",
+        "v3.3.8",
+        "v3.3.9"
       ]
     },
     {
