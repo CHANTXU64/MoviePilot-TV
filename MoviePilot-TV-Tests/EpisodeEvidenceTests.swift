@@ -120,6 +120,27 @@ final class EpisodeEvidenceTests: XCTestCase {
     XCTAssertEqual(looked.confirmedBy["e1"], .externalID(source: "tvdb", value: "9009"))
   }
 
+  func testResolvedTransferRecordExcludesLookupAndKeepsItsEpisodeDespiteCachedResults() {
+    let record = EpisodeTransferRecord(id: 1, mediaID: "100", seasons: "S01", episodes: "E01", path: "/mp/Show/E01.mkv")
+    for (source, value) in [("tvdb", "9001"), ("imdb", "tt9001")] {
+      let episode = file("e1", episode: 1, ids: [source: value], path: "/emby/Show/E01.mkv")
+      func build(_ evidence: EpisodeEvidence) -> ServerEpisodeIndex {
+        ServerEpisodeIndex(serverName: "emby", hasSeries: true, episodes: [episode], lists: [key: chineseSeason],
+          records: [record], evidence: evidence)
+      }
+      let local = build(EpisodeEvidence())
+      XCTAssertEqual(local.confirmedEpisodes(tmdbEpisodeID: 101).map(\.id), ["e1"])
+      XCTAssertNil(ExternalEvidenceRequest(tmdbID: 100, episodes: [episode], local: local, independentFiles: nil))
+      XCTAssertNil(ExternalEvidenceRequest(tmdbID: 100, episodes: [episode], local: local, independentFiles: ["e1"]))
+      let shifted = ExternalEpisodeMatch(tmdbEpisodeID: 103, source: source, value: value)
+      let cached = build(EpisodeEvidence(independentFiles: ["e1"], lookups: ["e1": .found(shifted)]))
+      XCTAssertEqual(cached.playableEpisode(tmdbEpisodeID: 101)?.id, "e1", source)
+      XCTAssertNil(cached.playableEpisode(tmdbEpisodeID: 103), source)
+      XCTAssertEqual(cached.summary.byTransferRecord, 1)
+      XCTAssertEqual(cached.summary.byLookup, 0)
+    }
+  }
+
   func testIDThatBelongsToAnotherShowIsNotPlayedAutomatically() {
     // 编号在 TMDB 只指向别的剧：面板里仍可手动播，但上一集、下一集不自动接着播，缺的集按可能已有说明。
     let conflicting = file("e1", episode: 1, ids: ["tvdb": "777"])

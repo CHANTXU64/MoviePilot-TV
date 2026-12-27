@@ -110,8 +110,18 @@ nonisolated struct TransferRecordQuery: Equatable, Sendable {
     fetch: (String, Int) async throws -> Page
   ) async throws -> Batch {
     var batch = Batch()
-    let paths = targets.compactMap { EpisodeFilePath(path: $0.path) }
-    let required = targets.filter(\.needsRecord).compactMap { EpisodeFilePath(path: $0.path) }
+    // 同服所有副本参与消歧，只要求需要整理记录的条目命中。不同服务器共用分页预算。
+    let groups = Dictionary(grouping: targets, by: \.server).values.filter { $0.contains(where: \.needsRecord) }
+    func coveredByPrefix(_ records: [EpisodeTransferRecord]) -> Bool {
+      !groups.isEmpty && groups.allSatisfy { files in
+        let paths = files.compactMap { EpisodeFilePath(path: $0.path) }
+        guard paths.count == files.count else { return false }
+        let matches = EpisodeFilePath.matches(records, paths: paths)
+        return zip(files, paths).allSatisfy { file, path in
+          !file.needsRecord || matches[path.fullPath]?.placement?.episodes.count == 1
+        }
+      }
+    }
     var queue: [String] = []
     for query in queries where !queue.contains(query) { queue.append(query) }
     var cursors = Dictionary(uniqueKeysWithValues: queue.map { ($0, Cursor(previous: previous[$0])) })
@@ -144,10 +154,7 @@ nonisolated struct TransferRecordQuery: Equatable, Sendable {
       let result = cursor.consume(page, pageSize: pageSize, tmdbID: tmdbID)
       batch.queries[query] = result
       cursors[query] = cursor
-      if cursor.completed, query.hasSuffix("*"), batch.complete, !required.isEmpty, paths.count == targets.count {
-        let matches = EpisodeFilePath.matches(batch.records, paths: paths)
-        if required.allSatisfy({ matches[$0.fullPath]?.placement?.episodes.count == 1 }) { break }
-      }
+      if cursor.completed, query.hasSuffix("*"), batch.complete, coveredByPrefix(batch.records) { break }
       if !cursor.completed {
         if cursor.page == 1 { queue.insert(query, at: 0) } else { queue.append(query) }
       }

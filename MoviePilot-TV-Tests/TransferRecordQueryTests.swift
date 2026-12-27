@@ -96,7 +96,7 @@ final class TransferRecordQueryTests: XCTestCase {
     }
   }
 
-  func testOneRecordCannotCoverTwoCopiesWithTheSameSuffix() async throws {
+  func testTwoCopiesWithDifferentGroupRecordsUseTheirOwnExactPaths() async throws {
     let a = "/a/show/S01/E01.mkv"
     let b = "/b/show/S01/E01.mkv"
     var reads = [String]()
@@ -111,12 +111,16 @@ final class TransferRecordQueryTests: XCTestCase {
     }
     XCTAssertEqual(reads, ["A*", "B*", "A", "B"])
     XCTAssertEqual(batch.records.map(\.episodeGroup), ["g1", "g2"])
-    let file = ServerMediaItem(id: "e1", kind: .episode, seasonNumber: 1, episodeNumber: 1, path: b)
-    let index = ServerEpisodeIndex(
-      serverName: "second", hasSeries: true, episodes: [file],
-      lists: [EpisodeListKey(episodeGroup: "g1", season: 1): [TmdbEpisode(id: 104, episodeNumber: 1)]],
-      history: .init(records: Array(batch.records.prefix(1)), paths: [a, b]))
-    XCTAssertTrue(index.confirmedEpisodes(tmdbEpisodeID: 104).isEmpty)
+    let files = [a, b].enumerated().map {
+      ServerMediaItem(id: "e\($0.offset)", kind: .episode, seasonNumber: 1, episodeNumber: 1, path: $0.element)
+    }
+    let index = ServerEpisodeIndex(serverName: "local", hasSeries: true, episodes: files,
+      lists: [
+        EpisodeListKey(episodeGroup: "g1", season: 1): [TmdbEpisode(id: 104, episodeNumber: 1)],
+        EpisodeListKey(episodeGroup: "g2", season: 1): [TmdbEpisode(id: 105, episodeNumber: 1)],
+      ], records: batch.records)
+    XCTAssertEqual(index.confirmedEpisodes(tmdbEpisodeID: 104).map(\.id), ["e0"])
+    XCTAssertEqual(index.confirmedEpisodes(tmdbEpisodeID: 105).map(\.id), ["e1"])
     XCTAssertNil(index.incompleteReason)
   }
 
