@@ -632,6 +632,110 @@ final class FocusScrollTests: XCTestCase {
     }
   }
 
+  func testEpisodeBrowserKeepsBrowsedPageAfterFocusLeavesAndProgressChanges() async throws {
+    try await withEpisodeBrowser { model, host in
+      let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: host))
+      let stride = EpisodeCardLayout.stillSize.width + EpisodeCardLayout.spacing
+      @MainActor func shelf() -> UIScrollView? { self.horizontalScroll(in: host) }
+      let otherRow = try XCTUnwrap(system.focusedItem)
+      // 用户还没进过本行，新的续播位置可以替换旧提示。
+      for episode in [5, 13] {
+        model.hint = EpisodeRowHint(season: 1, episodeNumber: episode)
+        try await wait("第 \(episode) 集没有定位，x=\(shelf()?.contentOffset.x ?? -1)") {
+          guard let scroll = shelf() else { return false }
+          return abs(scroll.contentOffset.x - CGFloat(episode - 1) * stride) < 1
+        }
+      }
+      try await visitEpisode(15, model: model, host: host)
+      let scroll = try XCTUnwrap(shelf())
+      let before = scroll.contentOffset.x
+
+      // 焦点先离开第 15 集，再收到同页、跨页、跨季的进度。
+      for hint in [
+        EpisodeRowHint(season: 1, episodeNumber: 5),
+        EpisodeRowHint(season: 1, episodeNumber: 56),
+        EpisodeRowHint(season: 2, episodeNumber: 7),
+      ] {
+        model.hint = hint
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(system.focusedItem === otherRow)
+        XCTAssertEqual(model.season, 1)
+        XCTAssertTrue(shelf() === scroll, "提示不能换掉正在浏览的页")
+        XCTAssertEqual(shelf()?.contentOffset.x ?? -1, before, accuracy: 1)
+      }
+
+      // 自定义组有独立的集序。切回默认顺序时按最新提示进入第二季第 7 集。
+      model.groups.selectedGroupId = "alternate"
+      try await wait { model.season == nil && shelf() != nil && shelf() !== scroll }
+      model.groups.selectedGroupId = ""
+      try await wait { model.season == 2 && abs((shelf()?.contentOffset.x ?? -1) - 6 * stride) < 1 }
+
+      // 已经停在续播集上时，聚焦它也算浏览。只有重新进入详情才采用下一条提示。
+      try await visitEpisode(7, model: model, host: host)
+      model.hint = EpisodeRowHint(season: 1, episodeNumber: 9)
+      try await Task.sleep(for: .milliseconds(200))
+      XCTAssertEqual(model.season, 2)
+      model.pageID += 1
+      try await wait { model.season == 1 && abs((shelf()?.contentOffset.x ?? -1) - 8 * stride) < 1 }
+    }
+  }
+
+  func testEpisodeBrowserKeepsBrowsedSeasonWhenEarlierSeasonArrives() async throws {
+    try await withEpisodeBrowser(partial: true) { model, host in
+      try await visitEpisode(1, model: model, host: host)
+      // 最初只有第二季。进度查询补齐第一季时，还没有返回具体的续播集。
+      model.seasons = model.groups.mediaInfo.season_info ?? []
+      try await Task.sleep(for: .milliseconds(200))
+      XCTAssertEqual(model.season, 2, "补齐季目录不能跳回第一季")
+      model.pageID += 1
+      try await wait { model.season == 1 }
+    }
+  }
+
+  private func withEpisodeBrowser(
+    partial: Bool = false, run: (EpisodeBrowseFixture, CardFocusWindow) async throws -> Void
+  ) async throws {
+    let api = APIService.isolatedTestingInstance {
+      APIService.testingManager(configuration: $0, type: EpisodeFocusService.self).current
+    }
+    let seasons = try JSONDecoder().decode([TmdbSeason].self, from: Data(
+      #"[{"season_number":1,"episode_count":80},{"season_number":2,"episode_count":80}]"#.utf8))
+    let media = MediaInfo(tmdb_id: 123, title: "剧集定位", type: "电视剧", season_info: seasons)
+    let groups = SubscribeSeasonViewModel(mediaInfo: media, apiService: api)
+    let model = EpisodeBrowseFixture(groups: groups, seasons: seasons, partial: partial)
+    let content = EpisodeBrowseHost(model: model)
+      .environmentObject(NotificationManager(manager: api.fixtureManager))
+      .environmentObject(api)
+    try await withWindow(content, makeWindow: { CardFocusWindow(windowScene: $0) }) { window in
+      let host = try XCTUnwrap(window as? CardFocusWindow)
+      try await wait {
+        model.outside && model.season == (partial ? 2 : 1) && self.horizontalScroll(in: host) != nil
+      }
+      try await run(model, host)
+    }
+  }
+
+  private func visitEpisode(_ number: Int, model: EpisodeBrowseFixture, host: CardFocusWindow) async throws {
+    let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: host))
+    let otherRow = try XCTUnwrap(system.focusedItem)
+    let stride = EpisodeCardLayout.stillSize.width + EpisodeCardLayout.spacing
+    let scroll = try XCTUnwrap(horizontalScroll(in: host))
+    let x = 81 + CGFloat(number - 1) * stride
+    let card = try XCTUnwrap(cardsInScroll(scroll).first {
+      guard let frame = HorizontalFocusVisibility.frame(of: $0, in: scroll) else { return false }
+      return abs(frame.minX - x) < 1 && abs(frame.width - EpisodeCardLayout.stillSize.width) < 1
+    })
+    host.target = card
+    system.requestFocusUpdate(to: host)
+    system.updateFocusIfNeeded()
+    try await wait { system.focusedItem === card && !model.outside }
+    host.target = otherRow
+    system.requestFocusUpdate(to: host)
+    system.updateFocusIfNeeded()
+    try await wait { model.outside && system.focusedItem === otherRow }
+    host.target = nil
+  }
+
   func testEpisodeWindowLandsOnResumeTargetWithinSecondPageAndKeepsBothNeighbors() async throws {
     let model = DetailShelfFixture(end: 100)
     let width = EpisodeCardLayout.stillSize.width
@@ -1678,6 +1782,57 @@ private final class DetailShelfFixture: ObservableObject {
   var offset: CGFloat = 0
 
   init(end: Int) { self.end = end }
+}
+
+@MainActor
+private final class EpisodeFocusService: APIService {
+  nonisolated deinit {}
+
+  override func getGroupSeasons(groupId: String, forceRefresh: Bool) async throws -> [TmdbSeason] {
+    try JSONDecoder().decode([TmdbSeason].self, from: Data(#"[{"season_number":1,"episode_count":80}]"#.utf8))
+  }
+
+  override func fetchTmdbEpisodes(
+    tmdbID: Int, season: Int, episodeGroup: String?, forceRefresh: Bool
+  ) async throws -> [TmdbEpisode] {
+    (1...80).map { TmdbEpisode(id: season * 100 + $0, episodeNumber: $0) }
+  }
+}
+
+@MainActor
+private final class EpisodeBrowseFixture: ObservableObject {
+  nonisolated deinit {}
+  @Published var hint: EpisodeRowHint?
+  @Published var pageID = 0
+  @Published var seasons: [TmdbSeason]
+  let groups: SubscribeSeasonViewModel
+  var outside = false
+  var season: Int?
+
+  init(groups: SubscribeSeasonViewModel, seasons: [TmdbSeason], partial: Bool) {
+    self.groups = groups
+    self.seasons = partial ? Array(seasons.suffix(1)) : seasons
+  }
+}
+
+private struct EpisodeBrowseHost: View {
+  @ObservedObject var model: EpisodeBrowseFixture
+  @FocusState private var outside: Bool
+
+  var body: some View {
+    VStack {
+      Button("演员") {}.focused($outside)
+      MediaDetailEpisodesView(
+        media: model.groups.mediaInfo, tmdbID: 123, subscriptionSeasons: model.groups, playback: nil,
+        rowHint: model.hint, defaultSeasons: model.seasons, allowsRequests: true,
+        isContentVisible: true, showsHeader: true, onExpand: { _ in },
+        onSeasonChange: { model.season = $0 })
+        .id(model.pageID)
+    }
+    .ignoresSafeArea(.container, edges: .horizontal)
+    .defaultFocus($outside, true)
+    .onChange(of: outside, initial: true) { _, value in model.outside = value }
+  }
 }
 
 private struct EpisodeResumeHost: View {
