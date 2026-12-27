@@ -1154,35 +1154,35 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       let server = try? catalog.serverForDirectItem(named: serverName, destination: destination)
     else { return nil }
     guard scope.canContinue else { return nil }
-    return await PlaybackMetadataLookup.withinTimeout {
-      try? await self.serverPool.withNamedConnection(to: server) {
-        connection -> (identity: MediaInfo?, title: String?, type: String)? in
+    var verified: (title: String?, type: String)?
+    let identity = await PlaybackMetadataLookup.withinTimeout { () -> MediaInfo? in
+      let work = try? await self.serverPool.withNamedConnection(to: server) { connection -> ServerMediaItem? in
         let item: ServerMediaItem?
         if let focusedItem { item = focusedItem }
         else { item = try await connection.item(id: itemID, timeout: MediaServerHTTP.quickTimeout) }
         guard let item, item.id == server.playbackItemID(itemID) else { return nil }
-        let work: ServerMediaItem
         switch item.kind {
         case .episode:
-          guard let series = await PlaybackMetadataLookup.seriesItem(for: item, on: connection, scope: self.scope)
-          else { return nil }
-          work = series
-        case .movie, .series: work = item
+          return await PlaybackMetadataLookup.seriesItem(for: item, on: connection, scope: self.scope)
+        case .movie, .series: return item
         case .other: return nil
         }
-        let type = work.kind == .movie ? "电影" : "电视剧"
-        let query = PlaybackMetadataLookup.lookupMedia(externalIDs: work.externalIDs, type: type)
-        let identity: MediaInfo?
-        if let tmdbID = query?.tmdb_id {
-          identity = MediaInfo(tmdb_id: tmdbID, source: "themoviedb", title: work.name, type: type)
-        } else if query?.douban_id != nil {
-          identity = await PlaybackMetadataLookup.mediaDetail(of: work, type: type, scope: self.scope)
-        } else {
-          identity = nil
-        }
-        return (identity, MediaIdentifier.normalizedString(work.name), type)
       }
+      guard let work, self.scope.canContinue else { return nil }
+      // 连接池核对条目归属后即可保留片名，后续豆瓣详情只使用本次反查的剩余时间。
+      let type = work.kind == .movie ? "电影" : "电视剧"
+      verified = (MediaIdentifier.normalizedString(work.name), type)
+      guard let query = PlaybackMetadataLookup.lookupMedia(externalIDs: work.externalIDs, type: type)
+      else { return nil }
+      if let tmdbID = query.tmdb_id {
+        return MediaInfo(tmdb_id: tmdbID, source: "themoviedb", title: work.name, type: type)
+      }
+      return await PlaybackMetadataLookup.mediaDetail(of: work, type: type, scope: self.scope)
     }
+    guard scope.canContinue, let verified,
+      serverPool.currentServer(named: serverName, destination: server.destination) != nil
+    else { return nil }
+    return (identity, verified.title, verified.type)
   }
 
   /// 在一台服务器上找详情页的条目（电影或整部剧），返回这台服务器自己的条目（ID 可能与 MoviePilot 给的不同）。

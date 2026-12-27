@@ -19438,6 +19438,103 @@ extension PlaybackCoordinatorTests {
     }
   }
 
+  private func holdDoubanSearchDetails() -> DispatchSemaphore {
+    configureResumableEpisode(seriesProviderIDs: #"{"Douban":"9102"}"#)
+    let gate = DispatchSemaphore(value: 0)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|m1"] = #"{"Id":"m1","Type":"Movie","Name":"服务器电影","ProviderIds":{"Douban":"9101"}}"#
+      $0.mediaDetails["/api/v1/mediaserver/playing"] = "[]"
+      $0.mediaDetails["/api/v1/site/"] = "[]"
+      $0.mediaDetails["/api/v1/media/search"] = "[]"
+      for id in [9101, 9102] {
+        let path = "/api/v1/media/\(id)"
+        $0.mediaDetails[path] = #"{"tmdb_id":777,"title":"迟到的详情","type":"电影"}"#
+        $0.mediaDetailGates[path] = gate
+      }
+    }
+    return gate
+  }
+
+  func testSearchKeepsVerifiedMovieAndSeriesTitlesWhenDoubanDetailsTimeOut() async throws {
+    let gate = holdDoubanSearchDetails()
+    defer { gate.signal(); gate.signal() }
+    let service = makeSessionOwnedPlaybackService()
+    let home = HomeViewModel(apiService: service)
+    await home.refreshContinueWatching()
+    let origin = try XCTUnwrap(home.mediaServerDestination(named: "emby"))
+    let handler = MediaActionHandler(apiService: service)
+    let feedback = NotificationManager(manager: service.fixtureManager)
+    func menu(_ json: String, resume: Bool) throws -> MediaServerSearchMenuItems {
+      let item = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(json.utf8))
+      return MediaServerSearchMenuItems(
+        viewModel: home, item: item, server: "emby", origin: origin, resume: resume)
+    }
+    let movie = try menu(#"{"item_id":"m1","type":"电影","server_type":"emby"}"#, resume: false)
+    let episode = try menu(
+      #"{"item_id":"e1","item_type":"Episode","type":"电视剧","server_type":"emby"}"#, resume: true)
+    let start = ContinuousClock.now
+    let resource = Task {
+      await handler.searchResourcesTargetUsingDefaultSites(
+        for: movie.info, recognizeIfNeeded: true, resolveIdentity: movie.resolveIdentity, source: nil)
+    }
+    let subtitle = Task {
+      await handler.subtitleSearchRequestUsingDefaultSites(
+        for: episode.info, recognizeIfNeeded: true, resolveIdentity: episode.resolveIdentity, source: nil)
+    }
+    let resourceRequest = await resource.value
+    let subtitleRequest = await subtitle.value
+    let elapsed = start.duration(to: .now)
+    for id in [9101, 9102] {
+      XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path == "/api/v1/media/\(id)" }.count, 1)
+    }
+    XCTAssertGreaterThanOrEqual(elapsed, PlaybackMetadataLookup.timeout)
+    XCTAssertLessThan(elapsed, .seconds(5), "不能给豆瓣详情再加一轮等待")
+    XCTAssertEqual(resourceRequest?.keyword, "服务器电影")
+    XCTAssertNil(resourceRequest?.mediaInfo)
+    XCTAssertEqual(subtitleRequest?.titleKeyword, "Emby 剧名")
+    XCTAssertNil(subtitleRequest?.initialMediaIdentity)
+    XCTAssertFalse(feedback.isShowing)
+  }
+
+  func testInFlightDoubanLookupDiscardsServerTitleWhenCancelledOrReplaced() async throws {
+    let gate = holdDoubanSearchDetails()
+    defer { gate.signal(); gate.signal() }
+    let service = makeSessionOwnedPlaybackService()
+    let coordinator = service.sessionScope.playbackCoordinator
+    let catalog = try await coordinator.playbackServerCatalog()
+    let origin = try XCTUnwrap(catalog.server(named: "emby")?.destination)
+    let movie = Task {
+      await coordinator.lookupServerWork(serverName: "emby", itemID: "m1", destination: origin)
+    }
+    try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/media/9101" } }
+    movie.cancel()
+    let cancelled = await movie.value
+    XCTAssertNil(cancelled)
+    let episode = Task {
+      await coordinator.lookupServerWork(serverName: "emby", itemID: "e1", destination: origin)
+    }
+    try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/media/9102" } }
+    try await replaceLibraryServer(coordinator)
+    XCTAssertFalse(coordinator.isCurrentDestination(origin))
+    let stale = await episode.value
+    XCTAssertNil(stale)
+  }
+
+  func testDoubanSearchCannotReturnVerifiedTitleAfterSessionInvalidation() async throws {
+    let gate = holdDoubanSearchDetails()
+    defer { gate.signal() }
+    let service = makeSessionOwnedPlaybackService()
+    let coordinator = service.sessionScope.playbackCoordinator
+    let pending = Task {
+      await coordinator.lookupServerWork(serverName: "emby", itemID: "m1", destination: nil)
+    }
+    try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/media/9101" } }
+    service.invalidate()
+    gate.signal()
+    let stale = await pending.value
+    XCTAssertNil(stale)
+  }
+
   func testSearchTitleFallbackRejectsMismatchedServerItemsAndBlankNames() async throws {
     configureResumableEpisode()
     PlaybackURLProtocol.stub.configure {
