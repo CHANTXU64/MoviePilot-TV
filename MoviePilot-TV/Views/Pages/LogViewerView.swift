@@ -5,6 +5,7 @@ struct LogViewerView: View {
   @ObservedObject var viewModel: LogViewerViewModel
   var focusedItem: FocusState<SystemSettingsFocus?>.Binding
   @Binding var selectedRecord: LogRecord?
+  let export: () -> Void
 
   var body: some View {
     ScrollView(.vertical) {
@@ -49,6 +50,13 @@ struct LogViewerView: View {
             .focused(focusedItem, equals: .logTimeFilter)
           }
           .focusSection()
+
+          Button(action: export) {
+            Label("扫码导出日志", systemImage: AppSymbol.logExport)
+              .frame(maxWidth: .infinity)
+          }
+          .focused(focusedItem, equals: .logExport)
+          .padding(.top, 28)
         }
 
         if let message = viewModel.storageErrorMessage {
