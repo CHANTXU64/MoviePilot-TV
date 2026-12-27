@@ -488,6 +488,43 @@ private struct HomeRowScroller: View {
 
 // MARK: - 子视图
 
+/// 两排一起挂载，奇数时最后三排在一起。从下方横排快速上移时，末排和上一排都能接住焦点。
+/// 每排的焦点区域铺满三列，末排缺卡时也不会直接跳过它。
+struct MediaLibraryCardRows<Card: View>: View {
+  let libraries: [MediaLibrary]
+  @ViewBuilder let card: (MediaLibrary) -> Card
+
+  private var groups: [ArraySlice<Range<Int>>] {
+    var rows = DetailPageRanges.ranges(count: libraries.count, size: MediaLibraryCard.columnCount)[...]
+    var result: [ArraySlice<Range<Int>>] = []
+    while rows.count > 3 {
+      result.append(rows.prefix(2))
+      rows = rows.dropFirst(2)
+    }
+    if !rows.isEmpty { result.append(rows) }
+    return result
+  }
+
+  var body: some View {
+    let spacing = DetailExpansionGridLayout.columnSpacing
+    let width = DetailExpansionGridLayout.width(
+      columnWidth: MediaLibraryCard.size.width, columnCount: MediaLibraryCard.columnCount)
+    LazyVStack(alignment: .leading, spacing: spacing) {
+      ForEach(groups, id: \.startIndex) { group in
+        VStack(alignment: .leading, spacing: spacing) {
+          ForEach(group, id: \.lowerBound) { row in
+            HStack(alignment: .top, spacing: spacing) {
+              ForEach(libraries[row], content: card)
+            }
+            .frame(width: width, alignment: .leading)
+            .focusSection()
+          }
+        }
+      }
+    }
+  }
+}
+
 /// 「我的媒体库」：各台服务器的库放在一起，一个库一张卡，一行三张。
 private struct MediaLibraryCardsSection: View {
   @ObservedObject var list: MediaLibraryListModel
@@ -508,15 +545,9 @@ private struct MediaLibraryCardsSection: View {
           .accessibilityAddTraits(.isHeader)
 
         if !libraries.isEmpty {
-          LazyVGrid(
-            columns: DetailExpansionGridLayout.columns(
-              width: MediaLibraryCard.size.width, count: MediaLibraryCard.columnCount),
-            alignment: .leading, spacing: DetailExpansionGridLayout.columnSpacing
-          ) {
-            ForEach(libraries) { library in
-              MediaLibraryCard(library: library, showsServerName: list.hasMultipleServers) { onOpen(library) }
-                .homeRow(.libraryCard(library.id), focusedRow: focusedRow, scroll: rowScroll)
-            }
+          MediaLibraryCardRows(libraries: libraries) { library in
+            MediaLibraryCard(library: library, showsServerName: list.hasMultipleServers) { onOpen(library) }
+              .homeRow(.libraryCard(library.id), focusedRow: focusedRow, scroll: rowScroll)
           }
           .padding(.vertical, 25)
           .focusSection()

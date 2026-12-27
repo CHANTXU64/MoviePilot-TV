@@ -146,6 +146,25 @@ final class FocusScrollTests: XCTestCase {
     }
   }
 
+  func testLibraryGridKeepsPreviousLineAvailableWhenLastLineComesIntoView() async throws {
+    let server = MediaLibraryServer(name: "测试", destination: PlaybackServer.Destination())
+    let libraries = try (1...4).map { index in
+      let data = Data(#"{"id":"\#(index)","name":"库\#(index)"}"#.utf8)
+      return MediaLibrary(server: server, info: try JSONDecoder().decode(MediaServerLibrary.self, from: data))
+    }
+    let model = LibraryGridFixture()
+    try await withWindow(LibraryGridHost(libraries: libraries, model: model)) { window in
+      try await wait { model.mounted.contains("4") }
+      model.request = "4"
+      try await wait { model.actual == "4" && model.y > MediaLibraryCard.size.height }
+      try await assertVisible(in: window)
+      XCTAssertEqual(model.mounted, ["1", "2", "3", "4"], "末排只有一张时，上面一排仍能接住快速上移")
+      model.request = "1"
+      try await wait { model.actual == "1" && model.y < 1 }
+      try await assertVisible(in: window)
+    }
+  }
+
   func testMediaLibraryCardCanFocusBeforeImageActivationAndRespectsRetention() async throws {
     let model = LibraryImageFixture()
     try await withWindow(LibraryImageHost(model: model)) { window in
@@ -652,7 +671,9 @@ final class FocusScrollTests: XCTestCase {
   }
 
   private func assertVisible(in window: UIWindow) async throws {
-    try await wait { focusFrame(in: window).map { isVisible($0, in: window) } == true }
+    try await wait("焦点框 \(String(describing: focusFrame(in: window)))，窗口 \(window.bounds)") {
+      focusFrame(in: window).map { isVisible($0, in: window) } == true
+    }
   }
 
   private func assertSettled(
@@ -681,6 +702,40 @@ final class FocusScrollTests: XCTestCase {
       try await Task.sleep(for: .milliseconds(25))
     }
     XCTAssertTrue(condition(), message(), file: file, line: line)
+  }
+}
+
+@MainActor
+private final class LibraryGridFixture: ObservableObject {
+  @Published var request: String?
+  var actual: String?
+  var mounted: Set<String> = []
+  var y: CGFloat = 0
+}
+
+private struct LibraryGridHost: View {
+  let libraries: [MediaLibrary]
+  @ObservedObject var model: LibraryGridFixture
+  @FocusState private var focused: String?
+
+  var body: some View {
+    ScrollView {
+      MediaLibraryCardRows(libraries: libraries) { library in
+        MediaLibraryCard(library: library, showsServerName: false) {}
+          .focused($focused, equals: library.info.id)
+          .onAppear { model.mounted.insert(library.info.id) }
+          .onDisappear { model.mounted.remove(library.info.id) }
+      }
+    }
+    // 独立测试窗口没有 tvOS 左右安全区，按三列实际宽度居中；高度只露出一排。
+    .frame(
+      width: DetailExpansionGridLayout.width(
+        columnWidth: MediaLibraryCard.size.width, columnCount: MediaLibraryCard.columnCount),
+      height: MediaLibraryCard.size.height + 20
+    )
+    .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, y in model.y = y }
+    .onChange(of: model.request) { _, id in focused = id }
+    .onChange(of: focused) { _, id in model.actual = id }
   }
 }
 
