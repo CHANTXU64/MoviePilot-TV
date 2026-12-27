@@ -1133,15 +1133,22 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     }
   }
 
-  /// 首页「继续观看」的详情与搜索入口用：按用户点的条目认出是哪部片，给出带 TMDB 编号的媒体信息。
-  /// 电影用条目自己的外部编号（有 TMDB 编号直接用，只有豆瓣编号时查 MoviePilot 详情）；单集用 `SeriesId` 对应整剧的
-  /// （单集编号不是剧的编号），复用播放界面信息那条链。
-  /// 不要求应用内播放可用——这条路正是应用内播放不可用、服务器又不支持深链时才走的，所以不能用 `libraryCardItems`。
-  /// 读不到、认不出或超时返回 nil，调用方退回按标题识别。
+  /// 详情和预热只使用按外部编号确认的身份。
   func resumeItemIdentity(
     serverName: String, itemID: String, destination: PlaybackServer.Destination? = nil,
     focusedItem: ServerMediaItem? = nil
   ) async -> MediaInfo? {
+    let work = await lookupServerWork(
+      serverName: serverName, itemID: itemID, destination: destination, focusedItem: focusedItem)
+    return work?.identity
+  }
+
+  /// 搜索还可以使用核对过归属的作品名。单集只取所属整剧的编号和标题。
+  /// 详情和搜索在关闭应用内播放时仍可用，不能依赖播放预载。
+  func lookupServerWork(
+    serverName: String, itemID: String, destination: PlaybackServer.Destination?,
+    focusedItem: ServerMediaItem? = nil
+  ) async -> (identity: MediaInfo?, title: String?, type: String)? {
     guard scope.canContinue,
       let catalog = try? await serverPool.catalog(),
       let server = try? catalog.serverForDirectItem(named: serverName, destination: destination)
@@ -1149,7 +1156,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     guard scope.canContinue else { return nil }
     return await PlaybackMetadataLookup.withinTimeout {
       try? await self.serverPool.withNamedConnection(to: server) {
-        connection -> MediaInfo? in
+        connection -> (identity: MediaInfo?, title: String?, type: String)? in
         let item: ServerMediaItem?
         if let focusedItem { item = focusedItem }
         else { item = try await connection.item(id: itemID, timeout: MediaServerHTTP.quickTimeout) }
@@ -1164,13 +1171,16 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         case .other: return nil
         }
         let type = work.kind == .movie ? "电影" : "电视剧"
-        guard let query = PlaybackMetadataLookup.lookupMedia(externalIDs: work.externalIDs, type: type)
-        else { return nil }
-        if let tmdbID = query.tmdb_id {
-          return MediaInfo(tmdb_id: tmdbID, source: "themoviedb", title: work.name, type: type)
+        let query = PlaybackMetadataLookup.lookupMedia(externalIDs: work.externalIDs, type: type)
+        let identity: MediaInfo?
+        if let tmdbID = query?.tmdb_id {
+          identity = MediaInfo(tmdb_id: tmdbID, source: "themoviedb", title: work.name, type: type)
+        } else if query?.douban_id != nil {
+          identity = await PlaybackMetadataLookup.mediaDetail(of: work, type: type, scope: self.scope)
+        } else {
+          identity = nil
         }
-        // 只有豆瓣编号时才需要向 MoviePilot 查询映射。
-        return await PlaybackMetadataLookup.mediaDetail(of: work, type: type, scope: self.scope)
+        return (identity, MediaIdentifier.normalizedString(work.name), type)
       }
     }
   }

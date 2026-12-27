@@ -791,7 +791,7 @@ class HomeViewModel: ObservableObject {
     return canOpenMediaLibrary(item) ? .openInServerApp : .detail
   }
 
-  /// 搜索时优先读取服务器上的作品身份（单集使用所属整剧）。识别不到才退回卡片上的片名。
+  /// 优先使用服务器确认的作品身份，其次是服务器片名，最后才退回卡片片名。
   func mediaServerSearchInfo(
     for item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination? = nil, resume: Bool = true
   ) async -> MediaInfo? {
@@ -801,10 +801,13 @@ class HomeViewModel: ObservableObject {
       let destination = origin ?? mediaServerDestination(named: server)
     else { return byTitle }
     let snapshot = apiService.sessionSnapshot()
-    let identified = await apiService.sessionScope.playbackCoordinator.resumeItemIdentity(
+    let work = await apiService.sessionScope.playbackCoordinator.lookupServerWork(
       serverName: server, itemID: itemID, destination: destination)
     guard apiService.isSessionUnchanged(from: snapshot) else { return nil }
-    return identified ?? byTitle
+    if let identity = work?.identity { return identity }
+    guard let work, let title = work.title else { return byTitle }
+    let year = title == byTitle.resourceSearchTitle && work.type == input.type ? input.year : nil
+    return MediaInfo(title: title, type: work.type, year: year)
   }
 
   /// 「继续观看」条目没有应用内播放、这台服务器也不支持跳转时，打开它的详情页。

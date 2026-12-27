@@ -343,7 +343,7 @@ final class FeaturePermissionTests: XCTestCase {
     settings.defaultSearchSites.insert(1)
     settings.defaultSubtitleSearchSites.insert(1)
     XCTAssertEqual(settings.defaultSearchSites, [1])
-    XCTAssertEqual(settings.defaultSubtitleSearchSites, [1, 9])
+    XCTAssertEqual(settings.defaultSubtitleSearchSites, [1, 2, 9], "RSS 未返回的 9 仍可能可用，普通勾选保留停用的 2")
     let handler = MediaActionHandler(apiService: api)
     let media = MediaInfo(tmdb_id: 17, title: "电影", type: "电影")
     let resource = await handler.searchResourcesTargetUsingDefaultSites(for: media, source: nil)
@@ -370,7 +370,7 @@ final class FeaturePermissionTests: XCTestCase {
     XCTAssertEqual(filter.siteScope.range, .all)
     XCTAssertEqual(filter.selectedSites, [1, 2, 3, 4])
     XCTAssertEqual(filter.submission(for: .resource), .sites("1"))
-    XCTAssertEqual(filter.editedSelection([1, 2, 3, 4, 9]), [1, 2, 3])
+    XCTAssertEqual(filter.editedSelection([1, 2, 3, 4, 9]), [1, 2, 3, 4])
     filter.selectedSites = [2, 3]
     XCTAssertEqual(filter.siteQuery(for: .subtitle), .needsSelection)
   }
@@ -389,11 +389,11 @@ final class FeaturePermissionTests: XCTestCase {
     settings.defaultSearchSites.insert(1)
     settings.defaultSubtitleSearchSites.insert(2)
     XCTAssertEqual(settings.defaultSearchSites, [1])
-    XCTAssertEqual(settings.defaultSubtitleSearchSites, [2, 9])
+    XCTAssertEqual(settings.defaultSubtitleSearchSites, [2, 3, 9])
     let filter = SiteFilterViewModel(apiService: api)
     await filter.loadSites()
     XCTAssertEqual(filter.submission(for: .resource), .sites("1"))
-    XCTAssertEqual(filter.submission(for: .subtitle), .sites("2,9"))
+    XCTAssertEqual(filter.submission(for: .subtitle), .sites("2,3,9"))
   }
 
   func testHiddenSiteChoicesRequireExplicitReplacementWithoutBroadeningToAll() async throws {

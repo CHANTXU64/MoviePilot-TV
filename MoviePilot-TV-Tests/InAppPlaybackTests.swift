@@ -19400,6 +19400,69 @@ extension PlaybackCoordinatorTests {
     }
   }
 
+  func testMenuSearchUsesVerifiedMovieAndSeriesTitlesWithoutExternalIDs() async throws {
+    configureResumableEpisode(seriesProviderIDs: "{}")
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|m1"] = #"{"Id":"m1","Type":"Movie","Name":"服务器电影","ProviderIds":{}}"#
+      $0.mediaDetails["/api/v1/mediaserver/playing"] = "[]"
+      $0.mediaDetails["/api/v1/site/"] = "[]"
+      $0.mediaDetails["/api/v1/media/search"] = "[]"
+    }
+    let service = makeSessionOwnedPlaybackService()
+    let home = HomeViewModel(apiService: service)
+    await home.refreshContinueWatching()
+    let origin = try XCTUnwrap(home.mediaServerDestination(named: "emby"))
+    let handler = MediaActionHandler(apiService: service)
+    let feedback = NotificationManager(manager: service.fixtureManager)
+    for (json, expected, resume) in [
+      (#"{"item_id":"m1","type":"电影","server_type":"emby"}"#, "服务器电影", false),
+      (#"{"item_id":"e1","type":"电视剧","item_type":"Episode","server_type":"emby"}"#, "Emby 剧名", true),
+    ] {
+      let item = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(json.utf8))
+      let menu = MediaServerSearchMenuItems(
+        viewModel: home, item: item, server: "emby", origin: origin, resume: resume)
+      XCTAssertTrue(menu.canAttemptSearch)
+      XCTAssertNil(menu.info.resourceSearchTitle)
+      let resource = await handler.searchResourcesTargetUsingDefaultSites(
+        for: menu.info, recognizeIfNeeded: true, resolveIdentity: menu.resolveIdentity, source: nil)
+      let subtitle = await handler.subtitleSearchRequestUsingDefaultSites(
+        for: menu.info, recognizeIfNeeded: true, resolveIdentity: menu.resolveIdentity, source: nil)
+      XCTAssertEqual(resource?.keyword, expected)
+      XCTAssertNil(resource?.mediaInfo)
+      XCTAssertEqual(subtitle?.titleKeyword, expected)
+      XCTAssertNil(subtitle?.initialMediaIdentity)
+      XCTAssertFalse(feedback.isShowing)
+      let identity = await service.sessionScope.playbackCoordinator.resumeItemIdentity(
+        serverName: "emby", itemID: try XCTUnwrap(item.playbackItemID), destination: origin)
+      XCTAssertNil(identity, "播放和详情仍需有效的外部身份")
+    }
+  }
+
+  func testSearchTitleFallbackRejectsMismatchedServerItemsAndBlankNames() async throws {
+    configureResumableEpisode()
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/mediaserver/playing"] = "[]"
+      $0.items["\(Self.lan)|m1"] = #"{"Id":"m2","Type":"Movie","Name":"另一部电影"}"#
+      $0.items["\(Self.lan)|s1"] = #"{"Id":"s2","Type":"Series","Name":"另一部剧"}"#
+      $0.items["\(Self.lan)|m3"] = #"{"Id":"m3","Type":"Movie","Name":"  "}"#
+      $0.items["\(Self.lan)|m4"] = #"{"Id":"m4","Type":"Movie","Name":"服务器电影","ProviderIds":{"Douban":"999"}}"#
+    }
+    let service = makeSessionOwnedPlaybackService()
+    let home = HomeViewModel(apiService: service)
+    await home.refreshContinueWatching()
+    let origin = try XCTUnwrap(home.mediaServerDestination(named: "emby"))
+    for (id, type, expected) in [
+      ("m1", "电影", "原片名"), ("e1", "电视剧", "原片名"), ("m3", "电影", "原片名"),
+      ("m4", "电影", "服务器电影"),
+    ] {
+      let json = #"{"item_id":"\#(id)","type":"\#(type)","title":"原片名","server_type":"emby"}"#
+      let item = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(json.utf8))
+      let info = await home.mediaServerSearchInfo(for: item, server: "emby", origin: origin)
+      XCTAssertEqual(info?.resourceSearchTitle, expected, id)
+      XCTAssertNil(info?.identity, id)
+    }
+  }
+
   func testConflictingContinueWatchingTypeUsesTitleForDetailAndSearch() async throws {
     enableInAppPlaybackPreferenceForTest()
     configureBinding(Self.validBinding, version: "v3.3.2")

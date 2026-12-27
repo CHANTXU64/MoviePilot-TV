@@ -140,7 +140,7 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
     XCTAssertEqual(filter.siteButtonLabel, "2 个站点")
   }
 
-  func testRSSSelectionKeepsUnknownSitesAndRemovesOnlyExplicitlyInactiveSitesOnEdit() {
+  func testRSSSelectionRemovesDisabledSitesOnlyWhenReplacingUnusableSelection() {
     let filter = makeViewModel(available: [
       makeSite(id: 1, isActive: true), makeSite(id: 2, isActive: false), makeSite(id: 3, isActive: nil),
     ], range: .subscription)
@@ -155,7 +155,9 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
     filter.normalizeSelectedSites()
     XCTAssertEqual(filter.selectedSites, [1, 2, 3, 9])
     XCTAssertEqual(filter.siteQuery(for: .subtitle), .sites("1,3,9"))
-    XCTAssertEqual(filter.editedSelection([1, 2, 3, 9]), [1, 3, 9])
+    XCTAssertEqual(filter.editedSelection([1, 2, 3, 9]), [1, 2, 3, 9])
+    XCTAssertEqual(filter.editedSelection([2, 3, 9]), [2, 3, 9])
+    XCTAssertEqual(filter.editedSelection([1]), [1], "主动清理可以只保留可见站点")
   }
 
   // MARK: - 仅按全量站点配置裁剪已保存的选择

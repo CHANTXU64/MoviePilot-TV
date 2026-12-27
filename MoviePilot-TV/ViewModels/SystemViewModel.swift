@@ -377,7 +377,8 @@ class SystemViewModel: ObservableObject {
     get { apiService.accountData.intSet(for: .defaultSearchSites) }
     set {
       apiService.accountData.setIntSet(
-        siteFilter.editedSelection(newValue), for: .defaultSearchSites, policy: .userIntent)
+        siteChoiceScope.normalized(newValue, replacing: self.defaultSearchSites),
+        for: .defaultSearchSites, policy: .userIntent)
     }
   }
 
@@ -386,7 +387,8 @@ class SystemViewModel: ObservableObject {
     get { apiService.accountData.intSet(for: .defaultSubtitleSearchSites) }
     set {
       apiService.accountData.setIntSet(
-        siteFilter.editedSelection(newValue), for: .defaultSubtitleSearchSites, policy: .userIntent)
+        siteChoiceScope.normalized(newValue, replacing: self.defaultSubtitleSearchSites),
+        for: .defaultSubtitleSearchSites, policy: .userIntent)
     }
   }
 

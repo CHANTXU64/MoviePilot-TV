@@ -110,10 +110,10 @@ class SiteFilterViewModel: ObservableObject {
     return siteQuery(for: preference).forSubmission(using: apiService)
   }
 
-  /// 用户重新勾选时清掉已确认失效的旧项，避免菜单只显示一个勾、摘要却计入两个站点。
+  /// 页面只比较自己的显式选择，跟随默认时不改动账号偏好。
   func editedSelection(_ sites: Set<Int>) -> Set<Int> {
     guard !isLoadingSites, siteLoadError == nil else { return sites }
-    return siteScope.normalized(sites, userEdited: true)
+    return siteScope.normalized(sites, replacing: selectedSites)
   }
 
   func normalizeSelectedSites() {

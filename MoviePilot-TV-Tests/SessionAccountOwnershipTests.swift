@@ -253,6 +253,45 @@ final class SessionAccountOwnershipTests: XCTestCase {
     }
   }
 
+  func testEditingOtherSitesKeepsDisabledDefaultsAndPageChoicesUntilExplicitCleanup() async throws {
+    let manager = try await login()
+    let api = manager.current
+    let settings = SystemViewModel(apiService: api)
+    settings.defaultSearchSites = [1, 2, 3]
+    settings.defaultSubtitleSearchSites = [1, 3]
+    let filter = SiteFilterViewModel(apiService: api)
+    filter.selectedSites = [1, 2, 3]
+
+    func loadSites(thirdActive: Bool) async {
+      await stub.respond("/site", json: #"""
+        [{"id":1,"name":"一","domain":"one.local","is_active":true},
+         {"id":2,"name":"二","domain":"two.local","is_active":true},
+         {"id":3,"name":"三","domain":"three.local","is_active":\#(thirdActive)}]
+        """#)
+      await settings.loadSites()
+      await filter.loadSites()
+    }
+
+    await loadSites(thirdActive: false)
+    settings.defaultSearchSites.remove(2)
+    settings.defaultSubtitleSearchSites.insert(2)
+    filter.selectedSites = filter.editedSelection([1, 3])
+    XCTAssertEqual(settings.defaultSearchSites, [1, 3])
+    XCTAssertEqual(settings.defaultSubtitleSearchSites, [1, 2, 3])
+    XCTAssertEqual(filter.selectedSites, [1, 3])
+    XCTAssertEqual(filter.submission(for: .resource), .sites("1"))
+    XCTAssertEqual(settings.siteChoiceScope.resolve(settings.defaultSubtitleSearchSites), .sites("1,2"))
+
+    // 用户明确清理字幕站点，资源偏好和页面临时选择不受影响。
+    settings.defaultSubtitleSearchSites = try XCTUnwrap(
+      settings.siteChoiceScope.visibleSelection(settings.defaultSubtitleSearchSites))
+    await loadSites(thirdActive: true)
+    XCTAssertEqual(filter.submission(for: .resource), .sites("1,3"))
+    filter.selectedSites = nil
+    XCTAssertEqual(filter.submission(for: .resource), .sites("1,3"))
+    XCTAssertEqual(filter.submission(for: .subtitle), .sites("1,2"))
+  }
+
   func testPendingOwnerKeepsSelectedSitesEvenWithConfirmedVersion() async throws {
     let manager = try await pending()
     let api = manager.current

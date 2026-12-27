@@ -60,12 +60,17 @@ struct SearchSiteScope {
   }
 
   /// 自动整理只移除已核实的完整配置中不存在的站点，保留临时停用和状态未知的站点。
-  func normalized(_ selection: Set<Int>, userEdited: Bool = false) -> Set<Int> {
-    let canRemoveMissing = canFilterSelection && range == .all
-    guard canRemoveMissing || userEdited else { return selection }
-    let known = canRemoveMissing ? selection.intersection(sites.map(\.id)) : selection
-    // 用户主动重选时可以替换明确停用的旧项，即使列表无法证明其他站点是否存在。
-    let retained = userEdited ? known.subtracting(inactiveIDs) : known
+  func normalized(_ selection: Set<Int>, replacing previous: Set<Int>? = nil) -> Set<Int> {
+    var retained = selection
+    if canFilterSelection && range == .all {
+      retained.formIntersection(sites.map(\.id))
+    }
+    // 只有原范围无法搜索、用户重新选到启用站点时，才替换明确停用的旧项。
+    if let previous, resolve(previous) == .needsSelection,
+      selectableSites.contains(where: { retained.contains($0.id) })
+    {
+      retained.subtract(inactiveIDs)
+    }
     // 空集合代表主动选择「全部」，不能从失效的指定范围自动扩大到全部。
     return retained.isEmpty ? selection : retained
   }
