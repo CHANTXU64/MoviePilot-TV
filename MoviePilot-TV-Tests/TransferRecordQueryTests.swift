@@ -55,7 +55,7 @@ final class TransferRecordQueryTests: XCTestCase {
     XCTAssertEqual(updated.records, [record(1, episode: 2)])
   }
 
-  func testSharedPageBudgetRotatesAndTruncationCannotStopAnIncrementalRead() async throws {
+  func testFinishesEachPrefixBeforeWideningAndDoesNotUseTruncatedIDs() async throws {
     let terms = ["A*", "B*", "A", "B"]
     var reads: [String] = []
     let result = try await TransferRecordQuery.readBatch(
@@ -64,8 +64,8 @@ final class TransferRecordQueryTests: XCTestCase {
       reads.append(query)
       return ([self.record(page)], 4)
     }
-    XCTAssertEqual(reads, terms + terms + ["A*", "B*"])
-    let partial = try XCTUnwrap(result.queries["A*"])
+    XCTAssertEqual(reads, ["A*", "A*", "A*", "A*", "B*", "B*", "B*", "B*", "A", "A"])
+    let partial = try XCTUnwrap(result.queries["A"])
     XCTAssertFalse(partial.complete)
     let pages = Pages([[record(1)], [record(2)], [record(3)], [record(4)]], total: 4)
     let complete = try await read(pages, after: partial, pageSize: 1)
@@ -122,6 +122,34 @@ final class TransferRecordQueryTests: XCTestCase {
     XCTAssertEqual(index.confirmedEpisodes(tmdbEpisodeID: 104).map(\.id), ["e0"])
     XCTAssertEqual(index.confirmedEpisodes(tmdbEpisodeID: 105).map(\.id), ["e1"])
     XCTAssertNil(index.incompleteReason)
+  }
+
+  func testExhaustionAndPartialFailureDoNotEraseEarlierPagesOrResurrectReplacements() async throws {
+    let previous = TransferRecordQuery.Batch(
+      queries: ["A*": .init(records: [record(1), record(2)], seenIDs: [1, 2], total: 2)], order: ["A*"])
+    for limit in [0, 1, 2] {
+      let batch = try await TransferRecordQuery.readBatch(
+        queries: ["A*"], tmdbID: 100, previous: [:], pageSize: 1, budget: .init(limit)
+      ) { _, page in
+        if page == 2 { throw APIError.httpStatus(statusCode: 502, message: nil) }
+        return ([self.record(1, episode: 3)], 3)
+      }
+      let result = batch.retainingSingles(from: previous)
+      XCTAssertFalse(result.complete)
+      XCTAssertEqual(result.records, limit == 0 ? previous.records : [record(1, episode: 3), record(2)])
+    }
+  }
+
+  func testCompletedPrefixRemovalAlsoRetiresTheDuplicateFromAnUnavailableQuery() {
+    let old = TransferRecordQuery(records: [record(1)], seenIDs: [1], total: 1)
+    let oldBroad = TransferRecordQuery(records: [record(1), record(2, episode: 2)], seenIDs: [1, 2], total: 2)
+    let prior = TransferRecordQuery.Batch(queries: ["a*": old, "a": oldBroad], order: ["a*", "a"])
+    let partial = TransferRecordQuery.Batch(
+      queries: ["a*": .init(records: [], seenIDs: [], total: 0)], order: ["a*"], failed: true)
+    let current = partial.retainingSingles(from: prior)
+    XCTAssertEqual(current.records, [record(2, episode: 2)])
+    XCTAssertFalse(current.complete)
+    XCTAssertNil(current.queries["a"]?.seenIDs)
   }
 
   func testSeveralServersShareTheRemainingBudget() async throws {

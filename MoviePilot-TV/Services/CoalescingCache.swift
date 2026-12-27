@@ -99,6 +99,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     acceptsCachedValue: (Value) -> Bool = { _ in true },
     validate: () throws -> Void,
     onInvalidatedFailure: (Error) -> Void = { _ in },
+    shouldStore: @escaping @MainActor () -> Bool = { true },
     load: @escaping @MainActor () async throws -> Value
   ) async throws -> Value {
     activeCallers[key, default: 0] += 1
@@ -117,7 +118,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
       if !startsNewLoad, let running = latestFlights[key], !running.isFinished, !running.isAbandoned {
         flight = running
       } else {
-        flight = startFlight(for: key, load: load)
+        flight = startFlight(for: key, shouldStore: shouldStore, load: load)
       }
       firstLookup = false
 
@@ -217,7 +218,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   }
 
   private func startFlight(
-    for key: Key,
+    for key: Key, shouldStore: @escaping @MainActor () -> Bool,
     load: @escaping @MainActor () async throws -> Value
   ) -> Flight {
     let flight = Flight(generation: generation)
@@ -229,7 +230,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
         result = .failure(error)
       }
       flight.completion.complete(with: result)
-      self?.finish(key: key, flight: flight, result: result)
+      self?.finish(key: key, flight: flight, result: result, shouldStore: shouldStore)
     }
     // 普通读取只在链尾已完成时才会新发加载，因此无论是否强刷，都接在链尾之后。
     // 被取代的加载结果不会被用：打开 `cancelsAbandonedLoads` 时直接取消它（它的等待者沿链走到新的这次）。
@@ -239,12 +240,14 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     return flight
   }
 
-  private func finish(key: Key, flight: Flight, result: Result<Value, Error>) {
+  private func finish(key: Key, flight: Flight, result: Result<Value, Error>, shouldStore: () -> Bool) {
     // 调用方可能都已取消退出，完成时同样检查是否可以释放链尾。
     releaseLatestIfSettled(for: key)
     guard !flight.isAbandoned, flight.successor == nil, flight.generation == generation,
       case .success(let value) = result
     else { return }
+    // 读取仍然有效，但分区已变时，只交给本轮调用者，不能留给后来切回原分区的请求。
+    guard shouldStore() else { entries.removeValue(forKey: key); return }
     store(value, for: key)
   }
 

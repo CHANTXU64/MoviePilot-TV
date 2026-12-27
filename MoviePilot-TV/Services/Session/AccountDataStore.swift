@@ -454,6 +454,23 @@ final class AccountDataScope {
     preferencePartitionID != nil
   }
 
+  /// 本人和管理员代查使用不同分区。待核实、权限撤回及管理员不可用时都不能从磁盘取得记录。
+  var transferPartition: String? {
+    guard let service = validService, service.session.canMaintainAccount,
+      let account = service.session.account else { return nil }
+    let source: String
+    if service.accessPolicy.canViewHistory { source = "member" }
+    else if let admin = service.adminSessionProxy?.transferPartition { source = admin }
+    else { return nil }
+    return LibraryRecognitionHistory.digest([account.key, source])
+  }
+
+  func transferRecords(for key: String) -> TransferRecordFiles? {
+    guard let partition = transferPartition, let profile = preferencePartitionID else { return nil }
+    let name = LibraryRecognitionHistory.digest([partition, key]).replacingOccurrences(of: "/", with: "_")
+    return store.playbackMemory.transferRecords(profile: profile, key: name)
+  }
+
   func playbackMemoryLossDates() -> [AccountPreferenceID: Date] {
     guard let profile = preferencePartitionID else { return [:] }
     return store.playbackMemory.lossDates(profile: profile)

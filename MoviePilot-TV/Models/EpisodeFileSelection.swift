@@ -83,12 +83,16 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
   }
 
   func stillMatches(_ other: Self) -> Bool {
+    remembered == other.remembered && matchesFile(other)
+  }
+
+  func matchesFile(_ other: Self) -> Bool {
     if let presentedInstance, let updated = other.presentedInstance, updated != presentedInstance { return false }
     guard id == other.id, destination == other.destination, series == other.series, episode == other.episode,
       ownerID == other.ownerID, item.episodeSeasonID == other.item.episodeSeasonID,
       item.seasonNumber == other.item.seasonNumber, item.episodeNumber == other.item.episodeNumber,
       item.episodeNumberEnd == other.item.episodeNumberEnd, item.path == other.item.path,
-      remembered == other.remembered, item.externalIDs.allSatisfy({ other.item.externalIDs[$0.key] == $0.value })
+      item.externalIDs.allSatisfy({ other.item.externalIDs[$0.key] == $0.value })
     else { return false }
     // MP 可能只在单集详情中带回 TMDB ID。允许同一文件从按号匹配升级为已核实，
     // 不让新增的记忆或消失的依据改变原选择的用途。
@@ -97,7 +101,7 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
       (match?.possibleCombined == true) == (other.match?.possibleCombined == true),
       !usesCardPermission || other.confirmed || other.match?.acceptsCardPlayback == true else { return false }
     if item.tmdbEpisodeID == nil, other.item.tmdbEpisodeID == episode, other.confirmed { return true }
-    return confirmed == other.confirmed
+    return (match == nil) == (other.match == nil)
   }
 }
 
@@ -155,6 +159,17 @@ nonisolated struct EpisodeFileSelection: Equatable, Sendable {
   init(_ details: EpisodeFileDetails) {
     self.details = details
     choice = details.defaultChoice
+  }
+
+  init(_ details: EpisodeFileDetails, preserving draft: Self?) {
+    self.init(details)
+    guard let draft, draft.details.file == details.file, draft.details.sources == details.sources,
+      draft.isVersionChosen || sourceID == draft.sourceID else { return }
+    if draft.isVersionChosen {
+      choice = draft.choice
+      isVersionChosen = true
+    }
+    requested = draft.requested
   }
 
   /// 交给起播的选择，什么都没改时为 nil。

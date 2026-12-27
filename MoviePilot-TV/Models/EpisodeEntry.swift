@@ -214,7 +214,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     if trial.isInProgress, let indicator = Self.trialIndicator(trial) { return .trialInProgress(indicator) }
     if let stoppedEnding { return .trialStopped(stoppedEnding) }
     switch availability {
-    case .unmatched, .unverified, .unidentifiable: return .attention
+    case .cached, .unmatched, .unverified, .unidentifiable: return .attention
     default: return nil
     }
   }
@@ -269,7 +269,11 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   }
 
   /// 默认只直接播放已确认的文件。候选来自缺少可靠单集编号的列表时，沿用该候选的季集号准入判断。
-  private var canPlayFromCard: Bool { isPlayable || uncertainMatch?.match.acceptsCardPlayback == true }
+  private var canPlayFromCard: Bool {
+    // 正在核对时点击会等待当前查询，核对失败则让用户在面板里重试。
+    if case .cached(_, true) = availability { return !trial.isInProgress }
+    return isPlayable || uncertainMatch?.match.acceptsCardPlayback == true
+  }
 
   var primaryAction: PrimaryAction { canPlayFromCard ? .play : .openPanel }
 
@@ -284,6 +288,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   var playPauseAction: PlayPauseAction? {
     if canPlayFromCard { return .play }
     if uncertainMatch != nil { return .openPanel }
+    if case .cached = availability { return .openPanel }
     return notPlayableMessage.map(PlayPauseAction.explain)
   }
 
@@ -438,6 +443,9 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
       return Panel(
         .caution, availability.statusText ?? StatusText(headline: "检查失败"),
         buttons: (availabilityFailed ? [.recheck] : []) + unavailable, trialNote: trialUnavailableReason)
+    case .cached(_, let checking):
+      return Panel(checking ? .working : .caution, availability.statusText ?? StatusText(headline: "待核对"),
+        buttons: checking ? [.play] : [.recheck])
     case .checking:
       // 正在核对：核对完自动更新，不用重试。
       return Panel(.working, availability.statusText ?? StatusText(headline: "正在核对"), buttons: [])

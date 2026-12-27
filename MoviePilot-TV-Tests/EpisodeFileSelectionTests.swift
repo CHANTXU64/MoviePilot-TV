@@ -449,6 +449,28 @@ final class EpisodeFileSelectionTests: XCTestCase {
     XCTAssertEqual(reads, 1)
     XCTAssertEqual(refreshed.selection?.pick, pick)
 
+    let favorite = EpisodeFileCandidate(
+      id: candidate.id, destination: candidate.destination, series: 100, episode: 101, item: candidate.item,
+      coverage: [], match: nil, remembered: true)
+    let saved = EpisodePanelFile(.init(episode: 101, candidate: favorite, availability: request.availability))
+    var latest = details
+    latest.candidate = favorite
+    func canPlay(_ file: EpisodePanelFile) -> Bool {
+      EpisodeActionSheet.canStartPlayback(
+        chosen: nil, current: favorite, needsConfirmation: false, file: file, request: saved.request)
+    }
+    XCTAssertFalse(canPlay(original), "首选变化已通知、刷新任务尚未开始时也不能丢掉手选值")
+    await saved.load(preserving: original) { _ in
+      XCTAssertFalse(canPlay(saved))
+      XCTAssertNil(saved.selection)
+      return latest
+    }
+    XCTAssertTrue(canPlay(saved))
+    XCTAssertEqual(saved.selection?.sourceID, "b")
+    XCTAssertEqual(saved.selection?.subtitle, .off)
+    XCTAssertEqual(saved.selection?.audio, edited.audio)
+    XCTAssertEqual(saved.selection?.pick?.candidate, favorite, "草稿只保留选择，起播使用最新文件身份")
+
     let changed = EpisodePanelFile(request)
     let available = selection([firstSource]).details
     await changed.load(preserving: original) { _ in available }
@@ -458,11 +480,13 @@ final class EpisodeFileSelectionTests: XCTestCase {
     let failed = EpisodePanelFile(request)
     await failed.load(preserving: original) { _ in nil }
     XCTAssertTrue(failed.failed)
+    XCTAssertTrue(canPlay(failed), "预览失败后仍允许默认起播")
     XCTAssertNil(failed.selection)
 
     var different = candidate
     different.presentedInstance = "other"
     let replaced = EpisodePanelFile(.init(episode: 101, candidate: different, availability: request.availability))
+    XCTAssertFalse(original.isRestoringPick(for: replaced.request))
     await replaced.load(preserving: original) { _ in details }
     XCTAssertNil(replaced.selection?.pick)
   }

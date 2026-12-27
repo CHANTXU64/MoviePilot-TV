@@ -41,6 +41,20 @@ struct PlaybackMemoryFiles {
     folder(for: profile).appendingPathComponent(kind.rawValue + ".mpm")
   }
 
+  #if TESTING
+    // 各测试的临时登录常用同一个服务器和用户 ID，各自的管理器不共享标准偏好下的测试数据。
+    private let fixture = UUID().uuidString
+  #endif
+
+  func transferRecords(profile: String, key: String) -> TransferRecordFiles {
+    var root = folder(for: profile)
+    #if TESTING
+      if defaults === UserDefaults.standard { root.appendPathComponent(fixture, isDirectory: true) }
+    #endif
+    let folder = root.appendingPathComponent("TransferRecords", isDirectory: true)
+    return TransferRecordFiles(url: folder.appendingPathComponent(key + ".json"))
+  }
+
   private func remove(_ url: URL) throws {
     do { try FileManager.default.removeItem(at: url) }
     catch CocoaError.fileNoSuchFile {}
@@ -50,6 +64,7 @@ struct PlaybackMemoryFiles {
     for kind in Self.fileKinds {
       try clearFile(file(kind, profile: profile), key: kind.storageKey(profileKey: profile), clearHistory: true)
     }
+    TransferRecordFiles.finishWrites()
     try remove(folder(for: profile))
   }
 

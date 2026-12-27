@@ -253,6 +253,12 @@ final class AdminSessionProxy {
 
   func rejectConfiguration(named name: String) { failedConfigurations[name] = configurations[name] }
 
+  /// 只提供已核实代查账号的分区标识，管理员变更后不沿用原账号的整理记录。
+  var transferPartition: String? {
+    guard isReady, let account = login?.client.session.account else { return nil }
+    return LibraryRecognitionHistory.digest([account.key])
+  }
+
   func transferRecords(
     queries: [String], tmdbID: Int, previous: [String: TransferRecordQuery],
     pageSize: Int, budget: TransferRecordQuery.Budget, targets: Set<TransferRecordQuery.Target> = []

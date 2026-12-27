@@ -304,6 +304,8 @@ nonisolated struct StatusText: Equatable, Sendable {
 nonisolated enum EpisodeAvailability: Equatable, Sendable {
   /// 确定能播（文件带 TMDB 单集编号，或对上了整理记录）；`server` 是第一台有这一集的服务器。
   case playable(server: String)
+  /// 只有详情页可见，本机留有上次的单集匹配，但当前查询尚未确认。
+  case cached(server: String, checking: Bool)
   /// 只按季号集号找到了文件，可能不是这一集：可以播，但播放前要说明。没有服务器确定有这一集时才是这个结果。
   case uncertain(server: String, match: UncertainEpisodeMatch)
   /// 确认服务器上没有这一集：整部剧不在任何可播放的服务器上，或这部剧认得出的文件里没有这一集
@@ -415,6 +417,10 @@ nonisolated enum EpisodeAvailability: Equatable, Sendable {
   var statusText: StatusText? {
     switch self {
     case .playable: return nil
+    case .cached(let server, let checking):
+      return StatusText(
+        headline: checking ? "正在核对这一集" : "暂时无法确认这一集",
+        detail: checking ? "上次在“\(server)”上找到这一集，正在核对整理记录。" : "上次在“\(server)”上找到这一集，请重新核对整理记录。")
     case .uncertain(let server, let match): return match.statusText(server: server)
     case .notOnServer: return StatusText(headline: Self.notOnServerMessage)
     case .unmatched(let server): return Self.unmatchedText(server: server)
@@ -471,7 +477,7 @@ nonisolated enum EpisodeAvailability: Equatable, Sendable {
           uncertain = result
         }
       case .failed: if failure == nil { failure = result }
-      case .checking: if checking == nil { checking = result }
+      case .checking, .cached: if checking == nil { checking = result }
       case .unidentifiable: if unidentifiable == nil { unidentifiable = result }
       case .unmatched, .unverified: if unmatched == nil { unmatched = result }
       case .notOnServer: break
@@ -571,7 +577,7 @@ nonisolated enum EpisodeQueueStatus: Equatable, Sendable {
     }
     switch lookup.availability(of: episode) {
     case .playable, .uncertain, .notOnServer, .unmatched, .unverified: return nil
-    case .checking(let server, _): return .unknown(EpisodeAvailability.checkingQueueMessage(server: server))
+    case .checking(let server, _), .cached(let server, _): return .unknown(EpisodeAvailability.checkingQueueMessage(server: server))
     case .unidentifiable(let reason): return .unknown(reason.message)
     case .failed(let message): return .unknown(message)
     }
@@ -589,7 +595,7 @@ nonisolated enum EpisodeQueueStatus: Equatable, Sendable {
     case .notOnServer: return .absent
     case .unmatched(let server): return .unmatched(server: server)
     case .unverified(let server, let reason): return .unmatched(server: server, unverified: reason)
-    case .checking(let server, _): return .unknown(EpisodeAvailability.checkingQueueMessage(server: server))
+    case .checking(let server, _), .cached(let server, _): return .unknown(EpisodeAvailability.checkingQueueMessage(server: server))
     case .unidentifiable(let reason): return .unknown(reason.message)
     case .failed(let message): return .unknown(message)
     }

@@ -2,7 +2,7 @@ import Foundation
 
 /// 单集对应按一种查法（剧名开头或包含剧名）读到的 MoviePilot 整理记录，下次接着增量读。
 /// MoviePilot 按整理时间从新到旧分页返回，新整理的记录总在最前面。
-nonisolated struct TransferRecordQuery: Equatable, Sendable {
+nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
   typealias Page = (records: [EpisodeTransferRecord], total: Int?)
 
   /// 这部剧的成功整理记录，按整理时间从新到旧。
@@ -52,7 +52,8 @@ nonisolated struct TransferRecordQuery: Equatable, Sendable {
         self = Cursor(previous: nil)
         return fresh.partial
       }
-      let last = batch.records.count < pageSize || total.map { rows.count >= $0 } == true
+      // 有些服务器按更小的每页上限返回。非空短页不能推翻已知总数。
+      let last = batch.records.isEmpty || (total.map { rows.count >= $0 } ?? (batch.records.count < pageSize))
       page += 1
       completed = last
       if last, total == nil || total == (fresh.seenIDs?.count ?? rows.count) { return fresh }
@@ -87,12 +88,49 @@ nonisolated struct TransferRecordQuery: Equatable, Sendable {
     }
   }
 
-  struct Batch: Sendable {
+  struct Batch: Codable, Sendable {
     var queries: [String: TransferRecordQuery] = [:]
     var order: [String] = []
     var exhausted = false
     var failed = false
     var complete: Bool { !failed && !exhausted && queries.values.allSatisfy(\.complete) }
+
+    /// 只补未查完的单集。一次完整查询排除的旧编号在别的关键词下也不能复活。
+    func retainingSingles(from previous: Batch) -> Batch {
+      guard !complete else { return self }
+      var ids = Set(queries.values.flatMap { $0.seenIDs ?? [] })
+      var paths = Set(records.compactMap(\.path))
+      for name in previous.order where queries[name]?.complete == true {
+        let removed = previous.queries[name]?.records ?? []
+        ids.formUnion(removed.compactMap(\.id))
+        paths.formUnion(removed.compactMap(\.path))
+      }
+      var result = self
+      for name in previous.order where queries[name]?.complete != true {
+        let kept = (previous.queries[name]?.records ?? []).filter {
+          $0.placement?.episodes.count == 1 && $0.id.map(ids.contains) != true && $0.path.map(paths.contains) != true
+        }
+        guard !kept.isEmpty else { continue }
+        if result.queries[name] == nil { result.order.append(name) }
+        result.queries[name] = TransferRecordQuery(
+          records: (queries[name]?.records ?? []) + kept, seenIDs: nil, total: nil).partial
+      }
+      return result
+    }
+
+    func covers(_ targets: Set<Target>) -> Bool {
+      let records = records
+      // 同服所有副本参与消歧，只要求需要整理记录的条目命中。不同服务器共用分页预算。
+      let groups = Dictionary(grouping: targets, by: \.server).values.filter { $0.contains(where: \.needsRecord) }
+      return !groups.isEmpty && groups.allSatisfy { files in
+        let paths = files.compactMap { EpisodeFilePath(path: $0.path) }
+        guard paths.count == files.count else { return false }
+        let matches = EpisodeFilePath.matches(records, paths: paths)
+        return zip(files, paths).allSatisfy { file, path in
+          !file.needsRecord || matches[path.fullPath]?.placement?.episodes.count == 1
+        }
+      }
+    }
 
     var records: [EpisodeTransferRecord] {
       var seen = Set<Int>()
@@ -103,61 +141,42 @@ nonisolated struct TransferRecordQuery: Equatable, Sendable {
   }
 
   /// 日常查询的前缀结果足以定位所有单集时停止。主动核对或有多集、歧义时继续查其他标题。
-  /// 每个词各自从第一页增量对账，轮流读下一页，预算耗尽时保留未读全状态。
+  /// 每个词独立对账。优先读完当前前缀，剩余额度再查原名和包含词。
   static func readBatch(
     queries: [String], tmdbID: Int, previous: [String: Self],
     pageSize: Int, budget: Budget, targets: Set<Target> = [],
     fetch: (String, Int) async throws -> Page
   ) async throws -> Batch {
     var batch = Batch()
-    // 同服所有副本参与消歧，只要求需要整理记录的条目命中。不同服务器共用分页预算。
-    let groups = Dictionary(grouping: targets, by: \.server).values.filter { $0.contains(where: \.needsRecord) }
-    func coveredByPrefix(_ records: [EpisodeTransferRecord]) -> Bool {
-      !groups.isEmpty && groups.allSatisfy { files in
-        let paths = files.compactMap { EpisodeFilePath(path: $0.path) }
-        guard paths.count == files.count else { return false }
-        let matches = EpisodeFilePath.matches(records, paths: paths)
-        return zip(files, paths).allSatisfy { file, path in
-          !file.needsRecord || matches[path.fullPath]?.placement?.episodes.count == 1
-        }
-      }
-    }
-    var queue: [String] = []
-    for query in queries where !queue.contains(query) { queue.append(query) }
-    var cursors = Dictionary(uniqueKeysWithValues: queue.map { ($0, Cursor(previous: previous[$0])) })
-    while !queue.isEmpty {
-      try Task.checkCancellation()
-      let query = queue.removeFirst()
-      guard var cursor = cursors[query] else { continue }
-      guard await budget.take() else {
-        batch.exhausted = true
-        break
-      }
-      let page: Page
-      do {
-        page = try await fetch(query, cursor.page)
-      } catch {
+    search: for query in queries where batch.queries[query] == nil {
+      var cursor = Cursor(previous: previous[query])
+      repeat {
         try Task.checkCancellation()
-        guard !batch.queries.isEmpty else { throw error }
-        switch error {
-        case is CancellationError, URLError.cancelled, APIError.authenticationChallenge, APIError.confirmedForbidden,
-          APIError.credentialsRejected, APIError.unauthorized, APIError.credentialsUnavailable,
-          APIError.httpStatus(401, _, _), APIError.httpStatus(403, _, _), is AuthenticationRecoveryFailure:
-          throw error
-        default:
-          batch.failed = true
+        guard await budget.take() else {
+          batch.exhausted = true
+          break search
         }
-        break
-      }
-      try Task.checkCancellation()
-      if batch.queries[query] == nil { batch.order.append(query) }
-      let result = cursor.consume(page, pageSize: pageSize, tmdbID: tmdbID)
-      batch.queries[query] = result
-      cursors[query] = cursor
-      if cursor.completed, query.hasSuffix("*"), batch.complete, coveredByPrefix(batch.records) { break }
-      if !cursor.completed {
-        if cursor.page == 1 { queue.insert(query, at: 0) } else { queue.append(query) }
-      }
+        let page: Page
+        do {
+          page = try await fetch(query, cursor.page)
+        } catch {
+          try Task.checkCancellation()
+          guard !batch.queries.isEmpty else { throw error }
+          switch error {
+          case is CancellationError, URLError.cancelled, APIError.authenticationChallenge, APIError.confirmedForbidden,
+            APIError.credentialsRejected, APIError.unauthorized, APIError.credentialsUnavailable,
+            APIError.httpStatus(401, _, _), APIError.httpStatus(403, _, _), is AuthenticationRecoveryFailure:
+            throw error
+          default:
+            batch.failed = true
+          }
+          break search
+        }
+        try Task.checkCancellation()
+        if batch.queries[query] == nil { batch.order.append(query) }
+        batch.queries[query] = cursor.consume(page, pageSize: pageSize, tmdbID: tmdbID)
+      } while !cursor.completed
+      if query.hasSuffix("*"), batch.complete, batch.covers(targets) { break }
     }
     return batch
   }

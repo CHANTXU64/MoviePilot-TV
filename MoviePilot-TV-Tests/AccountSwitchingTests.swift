@@ -295,6 +295,7 @@ final class AccountSwitchingTests: XCTestCase {
   func testFamilyDirectUsesOnlyMembersInvalidBindingAndRevokesOnRemoval() async throws {
     let manager = launch()
     let admin = try login(manager, id: 1)
+    let adminCache = try XCTUnwrap(manager.current.accountData.transferRecords(for: "100|show"))
     let member = try login(manager, id: 2)
     let index = manager.store.index
     let pool = try await familyPool(manager, status: "invalid")
@@ -321,7 +322,11 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(manager.recordID, member.id)
     let playing = try XCTUnwrap(connection as? EmbyServerConnection).forPlayback()
     pool.activeConnection = { playing }
+    XCTAssertFalse(manager.current.accessPolicy.canViewHistory)
+    let memberCache = try XCTUnwrap(manager.current.accountData.transferRecords(for: "100|show"))
+    XCTAssertNotEqual(memberCache.url, adminCache.url)
     XCTAssertTrue(manager.removeAccount(admin))
+    XCTAssertNil(manager.current.accountData.transferRecords(for: "100|show"))
     XCTAssertFalse(proxy.isReady)
     XCTAssertTrue(manager.current.isValid)
     XCTAssertEqual(manager.current.token, "token-2")

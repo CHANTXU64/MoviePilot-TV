@@ -11,14 +11,14 @@ final class EpisodePanelFile {
 
     // 进度或清单时间戳刷新不丢掉已经选好的版本和轨道。身份、依据或用途改变才重新加载。
     static func == (lhs: Self, rhs: Self) -> Bool {
-      lhs.retry == rhs.retry && lhs.hasSameFile(as: rhs)
+      lhs.retry == rhs.retry && lhs.candidate?.remembered == rhs.candidate?.remembered && lhs.hasSameFile(as: rhs)
     }
 
     func hasSameFile(as other: Self) -> Bool {
       guard episode == other.episode else { return false }
       if let a = candidate, let b = other.candidate {
         return a.presentedInstance == b.presentedInstance && a.isManualOnly == b.isManualOnly
-          && a.stillMatches(b) && b.stillMatches(a)
+          && a.matchesFile(b) && b.matchesFile(a)
       }
       return candidate == other.candidate && availability == other.availability
     }
@@ -27,6 +27,13 @@ final class EpisodePanelFile {
   let request: Request
   private(set) var selection: EpisodeFileSelection?
   private(set) var failed = false
+  private var draft: EpisodeFileSelection?
+
+  /// 刷新同一文件时，保留人工改过的选择直到版本和轨道核对完毕。
+  func isRestoringPick(for next: Request?) -> Bool {
+    guard let next, request.hasSameFile(as: next) else { return false }
+    return draft?.pick != nil || (request != next && selection?.pick != nil)
+  }
 
   init(_ request: Request) { self.request = request }
 
@@ -34,14 +41,15 @@ final class EpisodePanelFile {
     preserving previous: EpisodePanelFile? = nil, using read: (EpisodeFileCandidate?) async -> EpisodeFileDetails?
   ) async {
     // 主动核对需要重新读文件。只在同一文件的版本和轨道也没变时沿用面板里尚未起播的选择。
-    let draft = previous.flatMap { request.hasSameFile(as: $0.request) ? $0.selection : nil }
+    draft = previous.flatMap { request.hasSameFile(as: $0.request) ? $0.selection ?? $0.draft : nil }
+    defer { draft = nil }
     let details = await read(request.candidate)
     guard !Task.isCancelled else { return }
     guard let details, request.candidate == nil || request.candidate?.id == details.file else {
       failed = true
       return
     }
-    selection = draft?.details == details ? draft : EpisodeFileSelection(details)
+    selection = EpisodeFileSelection(details, preserving: draft)
   }
 
   func update(_ value: EpisodeFileSelection) {
@@ -84,6 +92,11 @@ struct EpisodeActionSheet: View {
 
   private var current: EpisodeFileCandidate? {
     guard let chosen else { return candidates.first.map(panelCandidate) }
+    // 首选变化通知可能先于保存回调。此时用重新核实过的同一文件承接草稿，避免中间出现空选择。
+    if (saving ?? awaitingUpdate)?.id == chosen.id,
+      let updated = candidates.first(where: { chosen.matchesFile($0) && $0.matchesFile(chosen) }) {
+      return panelCandidate(updated)
+    }
     return candidates.first(where: chosen.stillMatches)?.forPanel(isDefault: chosen.usesCardPermission)
   }
 
@@ -330,9 +343,19 @@ struct EpisodeActionSheet: View {
     }
   }
 
+  private var canPlay: Bool {
+    !isRechecking && saving == nil && Self.canStartPlayback(
+      chosen: chosen, current: current, needsConfirmation: entry.uncertainMatch?.match.requiresManualConfirmation == true,
+      file: file, request: fileRequest)
+  }
+
   /// 预览只提供版本和轨道，读取失败时仍可按默认设置启动已选文件。
-  static func canStartPlayback(chosen: EpisodeFileCandidate?, current: EpisodeFileCandidate?, needsConfirmation: Bool) -> Bool {
-    current != nil || (chosen == nil && !needsConfirmation)
+  static func canStartPlayback(
+    chosen: EpisodeFileCandidate?, current: EpisodeFileCandidate?, needsConfirmation: Bool,
+    file: EpisodePanelFile? = nil, request: EpisodePanelFile.Request? = nil
+  ) -> Bool {
+    guard file?.isRestoringPick(for: request) != true else { return false }
+    return current != nil || (chosen == nil && !needsConfirmation)
   }
 
   private func actionButton(_ button: EpisodeEntry.PanelButton, index: Int) -> some View {
@@ -366,10 +389,9 @@ struct EpisodeActionSheet: View {
     }
     return SheetActionButton(
       title: title, systemImage: systemImage, loadingTitle: loadingTitle, isLoading: isLoading,
-      isDisabled: !button.isEnabled || saving != nil || (button == .play && (
-        isRechecking || !Self.canStartPlayback(
-          chosen: chosen, current: current, needsConfirmation: entry.uncertainMatch?.match.requiresManualConfirmation == true)))
+      isDisabled: !button.isEnabled || saving != nil || (button == .play && !canPlay)
     ) {
+      guard button != .play || canPlay else { return }
       let pick = activeFile?.pick
       let explicit = chosen != nil || current?.isManualOnly == true
       onAction(button, pick, explicit ? current : nil)
