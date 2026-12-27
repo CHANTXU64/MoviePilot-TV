@@ -201,6 +201,8 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     case seriesName = "SeriesName"
     case locationType = "LocationType"
     case playAccess = "PlayAccess"
+    case videoType = "VideoType"
+    case mediaContainer = "Container"
     case originalTitle = "OriginalTitle"
     case productionYear = "ProductionYear"
     case providerIDs = "ProviderIds"
@@ -223,7 +225,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     type = try? container.decodeIfPresent(String.self, forKey: .type)
     partCount = try? container.decodeIfPresent(Int.self, forKey: .partCount)
     let access = try? container.decode(String.self, forKey: .playAccess)
-    discMetadata = BluRayMetadata(
+    var disc = BluRayMetadata(
       originalTitle: try? container.decode(String.self, forKey: .originalTitle),
       year: (try? container.decode(FlexibleString.self, forKey: .productionYear))?.value,
       denied: access.map { $0.lowercased() != "full" } ?? false)
@@ -249,6 +251,13 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     locationType = try? container.decodeIfPresent(String.self, forKey: .locationType)
     providerIDs = try? container.decodeIfPresent([String: String].self, forKey: .providerIDs)
     path = try? container.decodeIfPresent(String.self, forKey: .path)
+    if type?.lowercased() == "movie" {
+      disc.movieRoots = Set((sources ?? []).compactMap(\.discFolder))
+      let hint = BluRayHint(path: path, videoType: try? container.decode(String.self, forKey: .videoType))
+      if hint.matches(container: try? container.decode(String.self, forKey: .mediaContainer), remote: false),
+        let root = DiscPath.root(path, directory: true) { disc.movieRoots.insert(root) }
+    }
+    discMetadata = disc
     dateCreated = try? container.decodeIfPresent(String.self, forKey: .dateCreated)
     premiereDate = try? container.decodeIfPresent(String.self, forKey: .premiereDate)
     seriesID = try? container.decodeIfPresent(String.self, forKey: .seriesID)
@@ -472,6 +481,10 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
 
 nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
   private var discHint = BluRayHint()
+  fileprivate var discFolder: DiscPath? {
+    guard discHint.matches(container: container, remote: isRemote) else { return nil }
+    return DiscPath.root(discHint.path, directory: true)
+  }
   let id: String
   /// 版本名（如「4K HDR」「1080p」），播放设置里的版本选择用它。
   let name: String?

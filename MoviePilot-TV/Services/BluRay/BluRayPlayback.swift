@@ -109,7 +109,7 @@ extension PlaybackPlan {
     } catch let miss as DiscLookupMiss {
       try read.scope.check()
       try connection.validateForReading()
-      guard !findDisc, version.uniqueSourceID != nil else { throw miss.reason }
+      guard !findDisc, version.uniqueSourceID != nil || version.sources.count == 1 else { throw miss.reason }
       do {
         let original = try await selection.openFile(reopening: version.identity)
         guard original.version.identity == version.identity else { throw DiscError.changed }

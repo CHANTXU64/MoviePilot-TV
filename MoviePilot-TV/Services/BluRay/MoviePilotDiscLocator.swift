@@ -89,6 +89,7 @@ final class VerifiedPlaybackTarget {
   let explicit: Bool
   let pickerHost: DiscPicker.Host
   let memoryKey: DiscMemory.Key?
+  private(set) var movieRoots = Set<DiscPath>()
 
   private init(scope: PlaybackScope, connection: any MediaServerConnection, version: PlaybackVersion,
     item: ServerMediaItem, ids: [String: String], explicit: Bool, pickerHost: DiscPicker.Host, memoryKey: DiscMemory.Key?) {
@@ -154,6 +155,7 @@ final class VerifiedPlaybackTarget {
   static func resolve(_ version: PlaybackVersion, connection: any MediaServerConnection,
     scope: PlaybackScope, explicit: Bool, pickerHost: DiscPicker.Host) async throws -> BluRayDisc? {
     guard version.item.kind == .movie, !version.isExtra, let owner = scope.apiService else { return nil }
+    if !explicit, version.uniqueSourceID == nil, version.sources.count != 1 { return nil }
     if !explicit && !version.source.isBluRayFolder {
       guard let id = version.uniqueSourceID,
         owner.accountData.decoded([DiscMemory].self, for: .bluRayMemory)?.contains(where: {
@@ -172,7 +174,9 @@ final class VerifiedPlaybackTarget {
     let target = Self(scope: scope, connection: connection, version: version, item: item,
       ids: ids, explicit: explicit, pickerHost: pickerHost, memoryKey: key)
     do {
-      if owner.canOfferDiscSearch, !version.sources.isEmpty {
+      if explicit, version.sources.isEmpty, connection is EmbyServerConnection {
+        target.movieRoots = try await target.directRoots(item)
+      } else if owner.canOfferDiscSearch, !version.sources.isEmpty {
         try await target.verifySelection(on: item)
       }
       if owner.canReadLocalDisc {
@@ -190,18 +194,40 @@ final class VerifiedPlaybackTarget {
     catch { throw DiscError.sanitized(error) }
   }
 
-  func revalidate() async throws {
+  private func directRoots(_ movie: ServerMediaItem) async throws -> Set<DiscPath> {
+    if !movie.discMetadata.movieRoots.isEmpty { return movie.discMetadata.movieRoots }
+    do {
+      let versions = try await connection.playbackVersions(for: movie, isPlayback: false)
+      try scope.check()
+      return Set(versions.sources.compactMap {
+        $0.isBluRayFolder ? DiscPath.root($0.discHint.path, directory: true) : nil
+      })
+    } catch is CancellationError { throw CancellationError() }
+    catch let error as MediaServerError where error.reason == .unauthorized || error.reason == .forbidden {
+      throw error
+    } catch {
+      try scope.check()
+      try connection.validateForReading()
+      return []
+    }
+  }
+
+  func revalidate(checkingMovieRoots: Bool = false) async throws {
     try scope.check()
     let current = try await Self.fresh(item, connection: connection)
     guard current.discMetadata.identities(current.externalIDs) == ids else { throw DiscError.changed }
+    if checkingMovieRoots, !movieRoots.isEmpty, try await directRoots(current) != movieRoots { throw DiscError.changed }
     if !version.sources.isEmpty { try await verifySelection(on: current) }
   }
 
   private func verifySelection(on current: ServerMediaItem) async throws {
     let list = try await connection.playbackVersions(for: current, isPlayback: false)
+    let selected: Int?
+    if let id = version.uniqueSourceID { selected = PlaybackVersionPolicy.UniqueIDs(list.sources)[id] }
+    else { selected = list.sources.count == 1 && list.sources[0].id == version.source.id ? 0 : nil }
     guard current.hasMultipleParts == version.item.hasMultipleParts, list.sources.count == version.sources.count,
       PlaybackVersion.separateDisc(item: current, sources: list.sources) == version.isSeparateDisc,
-      let id = version.uniqueSourceID, let index = PlaybackVersionPolicy.UniqueIDs(list.sources)[id],
+      let index = selected,
       list.sources[index].runtimeSeconds == version.source.runtimeSeconds,
       list.sources[index].discHint == version.source.discHint, list.sources[index].container == version.source.container,
       list.sources[index].isRemote == version.source.isRemote, list.sources[index].itemID == version.source.itemID,
@@ -375,6 +401,24 @@ struct MoviePilotDiscLocator {
       }
     }
     if !target.explicit, !target.version.source.isBluRayFolder { return ([], false) }
+    if !target.movieRoots.isEmpty {
+      var denied = false
+      for path in target.movieRoots.sorted(by: { $0.value < $1.value }) {
+        do {
+          let root = try access.settings.mapped(path, server: target.connection.serverName)
+          try await add(root, exact: true)
+        } catch {
+          try target.scope.check()
+          switch DiscError.sanitized(error) {
+          case .http(403): denied = true
+          case .http(404), .malformed: continue
+          default: throw error
+          }
+        }
+      }
+      if !candidates.isEmpty { return (candidates, denied) }
+      if denied { throw DiscError.http(403) }
+    }
     if let mapped {
       try await add(mapped, exact: true)
       if !candidates.isEmpty && !target.explicit { return (candidates, false) }
@@ -454,7 +498,7 @@ struct MoviePilotDiscLocator {
     } else {
       (selected, remember) = try await prompt(candidates, partial: partial)
     }
-    if target.explicit || !confirmed { try await target.revalidate() }
+    if target.explicit || !confirmed { try await target.revalidate(checkingMovieRoots: selected.exact) }
     let snapshot: DiscSnapshot
     if let preloaded {
       snapshot = preloaded
@@ -469,8 +513,8 @@ struct MoviePilotDiscLocator {
     let independent = target.version.isSeparateDisc || selected.edition.number != nil
       || selected.nfo != nil || (!selected.exact && (!confirmed || selected.remembered || selected.edition.cut != target.edition.cut))
     let disc = try await BluRayDisc.prepare(snapshot, independent: independent, target: target) {
-      [target, access, root = selected.loader.root, nfo = selected.nfo] in
-      try await target.revalidate()
+      [target, access, root = selected.loader.root, nfo = selected.nfo, exact = selected.exact] in
+      try await target.revalidate(checkingMovieRoots: exact)
       try await access.confirmNFO(nfo, root: root, target: target)
       guard let loader = try await MoviePilotDiscDirectoryLoader.locate(root, access: access) else { throw DiscError.changed }
       let current = try await loader.load()

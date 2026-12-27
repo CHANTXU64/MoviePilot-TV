@@ -34115,6 +34115,25 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(streams.selected.isEmpty)
   }
 
+  func testBluRayMovieActionOffersEmbyPathWithoutHistoryOrNFO() async throws {
+    configureMovie(playbackInfo: #"{"MediaSources":[{"Id":"disc","VideoType":"BluRay","Container":"mpegts","Path":"/library/DISC2"}]}"#)
+    try stubDiscTwoWithDeniedContents()
+    PlaybackURLProtocol.stub.configure { $0.transferHistory = "[]" }
+    let app = makeCoordinator(makeService())
+    defer { app.cancelResolving() }
+    app.play(.serverItem(serverName: "emby", itemID: "m1"), findDisc: true)
+    try await waitUntil { app.discPicker.request != nil || app.failure != nil }
+    let request = try XCTUnwrap(app.discPicker.request)
+    XCTAssertEqual(request.options.count, 1)
+    XCTAssertTrue(request.options.first?.label.contains("DISC 2") == true)
+    XCTAssertFalse(request.options.first?.canRemember == true)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/history/transfer") })
+    app.discPicker.finish(request.id)
+    await app.resolveTaskForTesting?.value
+    XCTAssertNil(app.session)
+    XCTAssertNil(app.failure)
+  }
+
   func testBluRayExplicitLookupExposesOnlyDiscLabelAndCancelDoesNotPlay() async throws {
     let (coordinator, _, streams) = mpPlayback(version: "v3.3.9")
     try stubDiscTwoWithDeniedContents()

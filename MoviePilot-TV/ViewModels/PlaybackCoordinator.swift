@@ -1760,7 +1760,13 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
               file.server != connection.serverName || server.playbackItemID(file.itemID) != item.id {
               throw PlaybackError.notFound
             }
-            return (.plan(PlaybackPlan.discOnly(item, on: connection)), nil)
+            var plan = PlaybackPlan.discOnly(item, on: connection)
+            if let media, media.type == "电影" {
+              let details = await PlaybackMetadataLookup.metadata(for: item, media: media, on: connection, scope: self.scope)
+              plan.moviePilot = details?.metadata
+              plan.workTMDBID = details?.workTMDBID
+            }
+            return (.plan(plan), nil)
           }
           let result = try await PlaybackPreparation.prepare(
             item.admitted(as: judged?.judgement), on: connection, media: media, read: read, target: target,
