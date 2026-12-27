@@ -155,6 +155,14 @@ final class DiscNFOFinder {
 
   func confirm(_ root: DiscPath, anchor: DiscNFOAnchor, libraries: [DiscPath]) async throws -> Bool {
     guard libraries.contains(where: { root.inside($0) }) else { return false }
+    // 查找时允许跳过其他无权访问的库，确认已选目录时保留这一次的拒绝原因。
+    denied = false
+    let valid = try await recheck(root, anchor: anchor, libraries: libraries)
+    if denied { throw DiscError.http(403) }
+    return valid
+  }
+
+  private func recheck(_ root: DiscPath, anchor: DiscNFOAnchor, libraries: [DiscPath]) async throws -> Bool {
     if anchor == .parent || anchor == .nestedRoot || anchor == .nestedBDMV {
       guard let parent = DiscPath((root.value as NSString).deletingLastPathComponent),
         libraries.contains(where: { parent.inside($0) }), DiscEdition(root.name).number != nil else { return false }

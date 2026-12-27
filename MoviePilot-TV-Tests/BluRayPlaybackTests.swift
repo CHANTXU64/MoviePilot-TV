@@ -179,6 +179,11 @@ extension BluRayPlaybackTests {
       _ = try await finder.search(libraries: [XCTUnwrap(DiscPath("/denied"))], explicit: true)
       XCTFail("没有可用的库时应保留权限错误")
     } catch { XCTAssertEqual(error as? DiscError, .http(403)) }
+    do {
+      _ = try await finder.confirm(XCTUnwrap(DiscPath("/denied/It")), anchor: .root,
+        libraries: [XCTUnwrap(DiscPath("/denied"))])
+      XCTFail("已选盘被拒绝时不能当作 NFO 失效")
+    } catch { XCTAssertEqual(error as? DiscError, .http(403)) }
   }
 
   func testNFOFindsTwoDiscsThroughMovieParentAndRechecksTheSharedRoot() async throws {
