@@ -89,15 +89,13 @@ extension VideoPlayer {
                 priority: focusCoordinator.isInitialFocusPending ? .userInitiated : .automatic
             )
             .task(id: focusCoordinator.deferredFocusToken) {
-                // 滑块晚于控制层进入焦点树时，UIKit 不一定自己重新选焦点。获焦立即结束，最多等一秒。
+                // 滑块可能晚于控制层进入焦点树。只计算能请求焦点的时间，末次请求也留一轮确认。
                 guard let token = focusCoordinator.deferredFocusToken else { return }
-                for attempt in 1...10 {
-                    guard (try? await Task.sleep(for: .milliseconds(100))) != nil,
-                          focusCoordinator.deferredFocusToken == token
-                    else { return }
-                    if attempt < 10 { viewState.containerView?.retryProgressFocus() }
+                var remainingAttempts = 9
+                while (try? await Task.sleep(for: .milliseconds(100))) != nil,
+                      focusCoordinator.deferredFocusToken == token {
+                    viewState.containerView?.retryProgressFocus(remainingAttempts: &remainingAttempts)
                 }
-                focusCoordinator.finishDeferredFocus()
             }
             .focusSection()
             .coordinatedFocus(ViewState.Focus.controls)

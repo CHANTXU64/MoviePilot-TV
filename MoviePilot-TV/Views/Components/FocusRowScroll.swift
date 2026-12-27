@@ -30,17 +30,6 @@ final class FocusRowScroll {
       .onReceive(NotificationCenter.default.publisher(for: UIFocusSystem.didUpdateNotification)) { note in
         self.prepareTarget(note)
       }
-      #if DEBUG
-      .onReceive(NotificationCenter.default.publisher(for: UIFocusSystem.movementDidFailNotification)) { note in
-        guard let context = note.userInfo?[UIFocusSystem.focusUpdateContextUserInfoKey] as? UIFocusUpdateContext,
-          !context.focusHeading.intersection([.up, .down]).isEmpty,
-          let scroll = self.marker?.enclosingScroll, let window = scroll.window, window.isKeyWindow,
-          let item = context.previouslyFocusedItem ?? UIFocusSystem.focusSystem(for: window)?.focusedItem,
-          scroll.contains(item) else { return }
-        let direction = context.focusHeading.contains(.down) ? "down" : "up"
-        Logger.debug("[RowScroll] failed \(direction) offset=\(scroll.contentOffset.y)")
-      }
-      #endif
   }
 
   func rowMarker<ID: Hashable>(_ id: ID, centered: Bool = true) -> some View {
@@ -175,15 +164,7 @@ final class FocusRowScroll {
     let wasConsumed = behavior.finish()
     let handled = centersRow && alignment == .planned(AnyHashable(id)) && wasConsumed
     alignment = centersRow && !reduceMotion ? .moving(AnyHashable(id)) : nil
-    if handled {
-      #if DEBUG
-        Logger.debug("[RowScroll] native")
-      #endif
-      return
-    }
-    #if DEBUG
-      Logger.debug("[RowScroll] programmatic animated=\(!reduceMotion)")
-    #endif
+    if handled { return }
     // 旧的程序动画还在执行时，scrollTo 可能不接受新落点。保留手势、焦点引擎的减速滚动。
     if let scroll = marker?.enclosingScroll, scroll.isScrollAnimating,
       !scroll.isDragging, !scroll.isDecelerating {

@@ -857,7 +857,7 @@ extension VideoPlayer {
             return isProgressSlider(UIFocusSystem.focusSystem(for: window)?.focusedItem)
         }
 
-        func retryProgressFocus() {
+        func retryProgressFocus(remainingAttempts: inout Int) {
             guard viewState.containerView === self, viewState.presentation == .controls,
                   !viewState.isBeingDismissed, !mediaSession.isPlayerCovered, !viewState.isPresentingModal,
                   let window = viewIfLoaded?.window, window.isKeyWindow,
@@ -865,11 +865,12 @@ extension VideoPlayer {
                   let system = UIFocusSystem.focusSystem(for: window)
             else { return }
 
-            if isProgressSlider(system.focusedItem) {
+            guard remainingAttempts > 0, !isProgressSlider(system.focusedItem) else {
                 viewState.focusCoordinator.finishDeferredFocus()
-            } else {
-                system.requestFocusUpdate(to: playbackControlsViewController)
+                return
             }
+            remainingAttempts -= 1
+            system.requestFocusUpdate(to: playbackControlsViewController)
         }
 
         override func didUpdateFocus(in context: UIFocusUpdateContext, with coordinator: UIFocusAnimationCoordinator) {

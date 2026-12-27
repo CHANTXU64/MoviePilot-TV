@@ -55,6 +55,7 @@ struct SubscribeSeasonContentView: View {
   var title: String? = nil
   var showBadges: Bool = true
   var loadsImages: Bool = true
+  var seasonEntry: Binding<Bool>?
   var allowsEpisodeGroupRequests = true
   var onSeasonTap: ((TmdbSeason) -> Void)? = nil
   var onMoreTapped: (() -> Void)? = nil
@@ -67,6 +68,28 @@ struct SubscribeSeasonContentView: View {
   @State private var afterSeasonSheetDismiss: (() -> Void)?
   @State private var seasonPageOffset = 0
   @FocusState private var focusedSeasonId: Int?
+  @FocusState private var focusedStatus: Bool
+  @Environment(\.isEnabled) private var isEnabled
+
+  /// 详情页的「分季订阅」直接请求可聚焦的季卡或状态控件。加载中保留请求，离开按钮即取消。
+  @ViewBuilder
+  private var seasonEntryAction: some View {
+    if let seasonEntry, seasonEntry.wrappedValue, isEnabled, !viewModel.showsLoadingState {
+      PresentationReadyAction(
+        isEnabled: scenePhase == .active,
+        requiresNavigationTop: true,
+        maximumAttempts: 30,
+        onAttemptsExhausted: { seasonEntry.wrappedValue = false }
+      ) {
+        guard seasonEntry.wrappedValue else { return }
+        if !viewModel.hasSeasonLoadError, let first = viewModel.seasonInfos.first {
+          focusedSeasonId = focusedSeasonId == first.id ? nil : first.id
+        } else {
+          focusedStatus.toggle()
+        }
+      }
+    }
+  }
 
   private func performSeasonAction(_ season: TmdbSeason, isSubscribed: Bool) {
     let source = navigationCoordinator.sourceToken()
@@ -154,6 +177,7 @@ struct SubscribeSeasonContentView: View {
           }
         }
         .focusLiftRow(cardImageSize: MediaCard.defaultPosterSize)
+        .background { seasonEntryAction }
       case .grid(let imageLifecycle):
         expandedGrid(imageLifecycle: imageLifecycle)
       }
@@ -366,6 +390,7 @@ struct SubscribeSeasonContentView: View {
             Text("重试")
           }
         }
+        .focused($focusedStatus)
       }
       .frame(maxWidth: .infinity, minHeight: 200)
       .focusSection()
@@ -378,6 +403,8 @@ struct SubscribeSeasonContentView: View {
           .foregroundColor(.secondary)
       }
       .frame(maxWidth: .infinity, minHeight: 200)
+      .focusable(seasonEntry?.wrappedValue == true || focusedStatus)
+      .focused($focusedStatus)
     }
   }
 
@@ -387,7 +414,7 @@ struct SubscribeSeasonContentView: View {
         let displayCount = min(10, viewModel.seasonInfos.count)
         ForEach(viewModel.seasonInfos.prefix(displayCount), id: \.self) { season in
           seasonCard(season)
-            .focused($focusedSeasonId, equals: season.season_number)
+            .focused($focusedSeasonId, equals: season.id)
         }
         if viewModel.seasonInfos.count > 10 {
           viewAllCard(nextSeason: viewModel.seasonInfos[displayCount])

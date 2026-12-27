@@ -875,6 +875,28 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertEqual(model.row(for: known).items.count, 3)
   }
 
+  func testLeavingPrefetchWindowStopsUnneededBrowseAndAllowsFreshLoad() async throws {
+    let model = MediaLibraryRowsModel(apiService: makeService())
+    let library = try library()
+    stub.respond("/browse", Self.page(0..<20, type: "Folder", hasMore: true))
+    let gate = stub.holdNextBrowse()
+    defer { gate.signal() }
+    let window = model.prefetchWindow(in: [library], after: nil)
+    let prefetch = Task { await model.prefetch(window) }
+    try await waitUntil { self.stub.queries("/browse").count == 1 }
+    prefetch.cancel()
+    await prefetch.value
+    try await waitUntil { self.stub.cancelledBrowses == 1 }
+    XCTAssertFalse(model.row(for: library).isLoaded)
+    XCTAssertNil(model.row(for: library).failure)
+
+    stub.respond("/browse", Self.page(6..<8, hasMore: false))
+    gate.signal()
+    await model.load(library)
+    XCTAssertEqual(stub.queries("/browse").map { $0["start_index"] }, ["0", "0"])
+    XCTAssertEqual(model.row(for: library).items.map(\.title), ["片6", "片7"])
+  }
+
   func testRowCoalescesConcurrentPrefetchAndLoadAndDropsStaleSuccess() async throws {
     let model = MediaLibraryRowsModel(apiService: makeService())
     let library = try library()
@@ -884,10 +906,13 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     let first = Task { await model.prefetch(library) }
     try await waitUntil { self.stub.queries("/browse").count == 1 }
     let second = Task { await model.load(library) }
-    try await Task.sleep(for: .milliseconds(50))
+    try await waitUntil { model.waitingForRow(library) == 2 }
+    first.cancel()
+    await first.value
+    XCTAssertEqual(model.waitingForRow(library), 1)
+    XCTAssertEqual(stub.cancelledBrowses, 0, "显示行仍在等待，移出预读窗口不能取消共享请求")
     XCTAssertEqual(stub.queries("/browse").count, 1, "同库同轮同数量应合并在途请求")
     gate.signal()
-    await first.value
     await second.value
     XCTAssertEqual(model.row(for: library).items.map(\.title), ["片0", "片1"])
 
@@ -1143,6 +1168,9 @@ private final class LibraryStub: @unchecked Sendable {
   private var fixed: [String: String?] = [:]
   private var custom: Handler?
   private var browseGates: [DispatchSemaphore] = []
+  private var cancellations = 0
+  var cancelledBrowses: Int { lock.withLock { cancellations } }
+  func recordBrowseCancellation() { lock.withLock { cancellations += 1 } }
   private var libraryGate: DispatchSemaphore?
 
   func holdNextLibrary() -> DispatchSemaphore {
@@ -1185,6 +1213,7 @@ private final class LibraryStub: @unchecked Sendable {
       fixed = [:]
       custom = nil
       browseGates = []
+      cancellations = 0
       libraryGate = nil
     }
   }
@@ -1245,5 +1274,10 @@ private final class LibraryURLProtocol: URLProtocol {
     client?.urlProtocolDidFinishLoading(self)
   }
 
-  override func stopLoading() { delayedResponse?.cancel() }
+  override func stopLoading() {
+    delayedResponse?.cancel()
+    if delayedResponse != nil, request.url?.lastPathComponent == "browse" {
+      Self.stub.recordBrowseCancellation()
+    }
+  }
 }

@@ -234,7 +234,7 @@ private struct PlaceholderShimmer: ViewModifier {
   }
 }
 
-private nonisolated struct MediaDetailEntryScrollTarget: ScrollTargetBehavior {
+nonisolated struct MediaDetailEntryScrollTarget: ScrollTargetBehavior {
   let holdsHeroAtTop: Bool
   let rows: FocusRowTarget
 
@@ -346,6 +346,7 @@ struct MediaDetailView: View {
   @State private var showContentPage = false
   @State private var rowScroll = FocusRowScroll()
   @State private var seasonRowHeight: CGFloat?
+  @State private var requestsSeasonFocus = false
   /// 这一页替换了刚确认完目标的来源页：首帧照来源页摆跳转按钮（来源页有 TMDB 就摆，豆瓣和来源不摆），
   /// 出现后在一次动画里换成本页的，看起来是 TMDB 按钮原位换成豆瓣或来源、或者淡出。
   @State private var showsReplacedSourceButtons: Bool
@@ -602,7 +603,8 @@ struct MediaDetailView: View {
   }
 
   private var seasonIsPlaceholder: Bool {
-    preloadTask.seasonViewModel?.seasonShelfHasFocusTarget(showsHeader: showContentPage) != true
+    if (requestsSeasonFocus || focusedContentRow == "season") && isSeasonInformationUnavailable { return false }
+    return preloadTask.seasonViewModel?.seasonShelfHasFocusTarget(showsHeader: showContentPage) != true
   }
 
   private var firstVisibleRow: String {
@@ -946,10 +948,10 @@ struct MediaDetailView: View {
           }
           .background(rowScroll.trackedContentMarker)
         }
-        // 首次获焦前，系统可能提出离开 Hero 顶部的滚动目标，预载命中时也一样。
-        // 在滚动开始前约束目标，避免 Hero 和 Tab 栏一起上移。焦点进入详情后恢复正常翻页。
+        // 头部按钮之间横移时仍停在页顶。焦点进入内容区后交给原来的翻页和换行逻辑。
         .scrollTargetBehavior(MediaDetailEntryScrollTarget(
-          holdsHeroAtTop: presentationStyle == .standard && !didReceiveInitialFocus,
+          holdsHeroAtTop: (presentationStyle == .standard && !didReceiveInitialFocus)
+            || (!showContentPage && !isContentFocused),
           rows: rowScroll.behavior
         ))
         .onScrollPhaseChange { _, phase in rowScroll.phaseChanged(phase) }
@@ -971,6 +973,7 @@ struct MediaDetailView: View {
     .ignoresSafeArea()
     .onDisappear {
       rowScroll.reset()
+      requestsSeasonFocus = false
       tmdbJumpTask?.cancel()
       handleRouteRemovalIfNeeded()
     }
@@ -1054,6 +1057,7 @@ struct MediaDetailView: View {
       }
     }
     .onChange(of: focusedButton) { _, value in
+      if value != .subscribe { requestsSeasonFocus = false }
       if value != nil {
         onEntryFocusReady()
       }
@@ -1676,16 +1680,18 @@ struct MediaDetailView: View {
               )
               // Primary subscribe button — 使用预加载的订阅状态
               Button(action: {
-                guard allowsRequests, !isEntryLoading else { return }
-                guard
+                guard allowsRequests else { return }
+                if !isDirect {
+                  // 只记住本页的分季导航意图。目标仍在切换时不能沿用来源页的请求。
+                  guard detail.type == "电视剧", !isAwaitingDetailTarget, !preloadTask.isDetailFailed else { return }
+                  requestsSeasonFocus = true
+                  return
+                }
+                guard !isEntryLoading,
                   !Self.blocksHeaderSubscribe(
                     detail: detail, isUnsubscribing: viewModel.isUnsubscribing, preloadTask: preloadTask)
                 else { return }
-                if detail.canDirectlySubscribe {
-                  handleHeaderSubscribe()
-                } else if detail.type == "电视剧" {
-                  isContentFocused = true
-                }
+                handleHeaderSubscribe()
               }) {
                 if detail.canDirectlySubscribe && viewModel.isUnsubscribing {
                   Label {
@@ -2142,6 +2148,7 @@ struct MediaDetailView: View {
           title: showContentPage ? "分季订阅" : nil,
           showBadges: showContentPage,
           loadsImages: true,
+          seasonEntry: $requestsSeasonFocus,
           allowsEpisodeGroupRequests: allowsRequests,
           onSeasonTap: { season in
             let request = SubscribeSeasonRequest(

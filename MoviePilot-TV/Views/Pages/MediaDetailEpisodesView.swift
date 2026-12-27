@@ -1382,7 +1382,7 @@ enum EpisodeCardLayout {
   }
 }
 
-private struct EpisodeShelfRow<Card: View>: View {
+struct EpisodeShelfRow<Card: View>: View {
   @EnvironmentObject private var apiService: APIService
   let episodes: ArraySlice<MoviePilotEpisode>
   let focusedEpisodeID: MoviePilotEpisode.ID?
@@ -1423,16 +1423,15 @@ private struct EpisodeShelfRow<Card: View>: View {
     .onChange(of: focusedEpisodeID, initial: true) { _, id in
       if let id { imageAnchorID = id }
     }
-    // 重建时首次上报的是清空后的值，行容器的副本不会留着上一个横排的位置。
-    .onChange(of: imageAnchorID, initial: true) { _, id in onAnchorChange?(id) }
+    // 在锚点对应的卡片已经挂载后定位。用户已开始选集时，续播提示不能拉走横排。
+    .onChange(of: imageAnchorID, initial: true) { _, id in
+      onAnchorChange?(id)
+      guard let id, id == scrollTargetID, focusedEpisodeID == nil else { return }
+      proxy.scrollTo(id, anchor: EpisodeCardLayout.leadingScrollAnchor(cardWidth: EpisodeCardLayout.stillSize.width))
+    }
     .onChange(of: scrollTargetID, initial: true) { _, id in
-      // 只在要停的那一集变了（观看进度到了、刷新了）时滚一次；用户自己翻过本行、焦点离开后不再拉回去。
-      guard let id, focusedEpisodeID == nil else { return }
+      guard let id, focusedEpisodeID == nil, episodes.contains(where: { $0.id == id }) else { return }
       imageAnchorID = id
-      // 等卡片窗口跟到目标后再滚。不加动画：直接停在那一集，不从第一集滑过去。
-      Task { @MainActor in
-        proxy.scrollTo(id, anchor: EpisodeCardLayout.leadingScrollAnchor(cardWidth: EpisodeCardLayout.stillSize.width))
-      }
     }
     }
   }

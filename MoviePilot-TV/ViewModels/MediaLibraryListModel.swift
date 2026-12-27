@@ -216,6 +216,7 @@ final class MediaLibraryRowsModel: ObservableObject {
   private struct InFlightLoad {
     let generation: Int
     let libraryCount: Int?
+    let startedByPrefetch: Bool
     let attempt: SharedAttempt<Void>
   }
 
@@ -250,12 +251,17 @@ final class MediaLibraryRowsModel: ObservableObject {
   /// 读这个库最近添加的内容；这一轮已经读过、库里的数量也没变就不再读。
   /// 同库同轮同数量的并发读取合并复用在途请求；被新一轮、数量变化或重试取代的旧结果不再写回。
   func load(_ library: MediaLibrary) async {
+    await load(library, isPrefetch: false)
+  }
+
+  private func load(_ library: MediaLibrary, isPrefetch: Bool) async {
+    guard !Task.isCancelled else { return }
     let key = Key(library)
     let generation = generation
     let targetCount = library.info.itemCount
     guard loadedGenerations[key] != generation || row(for: library).libraryCount != targetCount else { return }
     if let existing = inFlight[key], existing.generation == generation, existing.libraryCount == targetCount {
-      _ = try? await existing.attempt.value()
+      await wait(for: existing, key: key)
       return
     }
     inFlight[key]?.attempt.task.cancel()
@@ -314,9 +320,30 @@ final class MediaLibraryRowsModel: ObservableObject {
       }
       if self.rows[key] != row { self.rows[key] = row }
     }
-    inFlight[key] = InFlightLoad(generation: generation, libraryCount: targetCount, attempt: attempt)
-    _ = try? await attempt.value()
+    let entry = InFlightLoad(
+      generation: generation, libraryCount: targetCount, startedByPrefetch: isPrefetch, attempt: attempt)
+    inFlight[key] = entry
+    await wait(for: entry, key: key)
   }
+
+  /// 预读和显示行可以共用请求。最后一个等待者离开才撤销预读，显示或重试发起的加载仍可完成。
+  private func wait(for entry: InFlightLoad, key: Key) async {
+    _ = try? await entry.attempt.value()
+    guard Task.isCancelled, entry.startedByPrefetch, entry.attempt.completion.waiterCount == 0,
+      inFlight[key]?.attempt === entry.attempt
+    else { return }
+    inFlight[key] = nil
+    entry.attempt.task.cancel()
+  }
+
+  #if TESTING
+    func waitingForRow(_ library: MediaLibrary) -> Int {
+      inFlight[Key(library)]?.attempt.completion.waiterCount ?? 0
+    }
+  #endif
+
+  /// 为连续换行同时准备数据和可聚焦的卡片。
+  static let prefetchCount = 2
 
   struct PrefetchWindow: Equatable {
     let generation: Int
@@ -332,7 +359,7 @@ final class MediaLibraryRowsModel: ObservableObject {
     } else {
       start = libraries.startIndex
     }
-    let next = libraries[start...].lazy.filter { !self.isHidden($0) }.prefix(2)
+    let next = libraries[start...].lazy.filter { !self.isHidden($0) }.prefix(Self.prefetchCount)
     return PrefetchWindow(generation: generation, libraries: Array(next))
   }
 
@@ -348,7 +375,7 @@ final class MediaLibraryRowsModel: ObservableObject {
   func prefetch(_ library: MediaLibrary, generation expected: Int? = nil) async {
     guard !Task.isCancelled, expected == nil || expected == generation,
       !isHidden(library), !row(for: library).isLoaded else { return }
-    await load(library)
+    await load(library, isPrefetch: true)
   }
 
   func retry(_ library: MediaLibrary) {

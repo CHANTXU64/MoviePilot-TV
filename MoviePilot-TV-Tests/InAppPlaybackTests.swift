@@ -10615,11 +10615,21 @@ final class PlaybackCoordinatorTests: XCTestCase {
     try await assertStartupRevealFocusesProgressBar(canSeek: true, scenario: .episodeWithLateSlider)
   }
 
+  func testEpisodeStartupPreservesProgressFocusWhileAlertCoversPlayer() async throws {
+    try await assertStartupRevealFocusesProgressBar(canSeek: true, scenario: .coveredSlider)
+  }
+
+  func testEpisodeStartupReleasesToolbarWhenSliderRemainsUnavailable() async throws {
+    try await assertStartupRevealFocusesProgressBar(canSeek: true, scenario: .missingSlider)
+  }
+
   func testSecondNextCommandDuringLoadingReturnsToProgressAgain() async throws {
     try await assertStartupRevealFocusesProgressBar(canSeek: true, scenario: .repeatedSwitch)
   }
 
-  private enum StartupFocusScenario { case movie, episode, episodeWithLateSlider, repeatedSwitch }
+  private enum StartupFocusScenario {
+    case movie, episode, episodeWithLateSlider, coveredSlider, missingSlider, repeatedSwitch
+  }
 
   /// 用真实 `.fullScreenCover` + `InAppPlaybackScreen`（含字幕轨）走起播遮挡揭开全链路，检查真实焦点落点。
   private func assertStartupRevealFocusesProgressBar(canSeek: Bool, scenario: StartupFocusScenario = .movie) async throws {
@@ -10700,7 +10710,8 @@ final class PlaybackCoordinatorTests: XCTestCase {
       XCTAssertNil(screen.queue?.previousItem)
     }
     let slider = try XCTUnwrap(findSlider(in: container.view))
-    if scenario == .episodeWithLateSlider { slider.isHidden = true }
+    let delayedSlider = [.episodeWithLateSlider, .coveredSlider, .missingSlider].contains(scenario)
+    if delayedSlider { slider.isHidden = true }
     let focus = viewState.focusCoordinator
     let nextButton = VideoPlayer.ViewState.Focus.action(VideoPlayerActionButton.playNextItem.rawValue)
     var visitedNext = false
@@ -10715,8 +10726,27 @@ final class PlaybackCoordinatorTests: XCTestCase {
     try await waitUntil { screen.state == .playback && !screen.isWaitingForFirstFrame }
     XCTAssertEqual(screen.canSeek, canSeek)
 
-    if scenario == .episodeWithLateSlider {
-      // 模拟控制层已出现、滑块还不能接收焦点。恢复可见后不发按键，也不替播放器请求焦点。
+    if delayedSlider {
+      try await waitUntil { focus.isInitialFocusPending }
+      if scenario == .missingSlider {
+        try await waitUntil { !focus.isInitialFocusPending }
+        XCTAssertEqual(viewState.presentation, .controls)
+        focus.focus(nextButton)
+        try await waitUntil { focus.focusedIDs.contains(nextButton) }
+        await reporter.waitForQueued()
+        return
+      }
+      if scenario == .coveredSlider {
+        let alert = UIAlertController(title: "暂停焦点交接", message: nil, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "关闭", style: .cancel))
+        container.present(alert, animated: false)
+        try await waitUntil { viewState.isPresentingModal }
+        try await Task.sleep(for: .milliseconds(1200))
+        XCTAssertTrue(focus.isInitialFocusPending, "弹窗遮挡期间不得耗尽进度条的重试次数")
+        alert.dismiss(animated: false)
+        try await waitUntil { !viewState.isPresentingModal }
+      }
+      // 滑块还不能接收焦点。恢复可见后不发按键，也不替播放器请求焦点。
       try await Task.sleep(for: .milliseconds(165))
       XCTAssertFalse(slider.canBecomeFocused)
       XCTAssertTrue(focus.isInitialFocusPending)

@@ -145,42 +145,13 @@ private struct HorizontalFocusReader: UIViewRepresentable {
       super.didMoveToWindow()
       let center = NotificationCenter.default
       center.removeObserver(self, name: UIFocusSystem.didUpdateNotification, object: nil)
-      #if DEBUG
-        center.removeObserver(self, name: UIFocusSystem.movementDidFailNotification, object: nil)
-      #endif
       guard window != nil else {
         if movement?.reader === self { movement?.isScrolling = false }
         return
       }
-      #if DEBUG
-        center.addObserver(
-          self, selector: #selector(logFailedMove(_:)), name: UIFocusSystem.movementDidFailNotification, object: nil)
-      #endif
       center.addObserver(
         self, selector: #selector(focusChanged(_:)), name: UIFocusSystem.didUpdateNotification, object: nil)
     }
-
-    #if DEBUG
-      @objc private func logFailedMove(_ notification: Notification) {
-        guard let context = notification.userInfo?[UIFocusSystem.focusUpdateContextUserInfoKey] as? UIFocusUpdateContext,
-          let window, window.isKeyWindow,
-          let item = context.previouslyFocusedItem ?? UIFocusSystem.focusSystem(for: window)?.focusedItem,
-          let scroll = enclosingScroll, scroll.contains(item) else { return }
-        logMove("failed", context: context, item: item, scroll: scroll)
-      }
-
-      private func logMove(
-        _ event: String, context: UIFocusUpdateContext, item: any UIFocusItem, scroll: UIScrollView
-      ) {
-        let heading = context.focusHeading
-        guard heading.contains(.left) || heading.contains(.right),
-          let frame = HorizontalFocusVisibility.frame(of: item, in: scroll) else { return }
-        let direction = heading.contains(.left) ? "left" : "right"
-        let moving = movement?.isScrolling == true || scroll.isDecelerating || scroll.isScrollAnimating
-        Logger.debug(
-          "[CardScroll] \(event) \(direction) moving=\(moving) cardX=\(frame.minX) offset=\(scroll.contentOffset.x)")
-      }
-    #endif
 
     // SwiftUI 的焦点绑定可晚于 UIKit 通知。直接使用本轮系统目标，包含行末的更多和重试。
     @objc private func focusChanged(_ notification: Notification) {
@@ -190,9 +161,6 @@ private struct HorizontalFocusReader: UIViewRepresentable {
         let scroll = enclosingScroll, scroll.contains(item), window?.isKeyWindow == true,
         let coordinator = info[UIFocusSystem.animationCoordinatorUserInfoKey] as? UIFocusAnimationCoordinator
       else { return }
-      #if DEBUG
-        logMove("focus", context: context, item: item, scroll: scroll)
-      #endif
       // 非方向请求（如从日期跳到远处的海报）可以直接跨几屏，等本轮布局提交后再定位。
       if context.focusHeading.isEmpty {
         DispatchQueue.main.async { [weak self, weak item] in
@@ -225,9 +193,6 @@ private struct HorizontalFocusReader: UIViewRepresentable {
       let idle = movement?.isScrolling == false && !scroll.isDragging
         && !scroll.isDecelerating && !scroll.isScrollAnimating
       guard jump || idle else { return }
-      #if DEBUG
-        Logger.debug("[CardScroll] reveal jump=\(jump) offset=\(scroll.contentOffset.x) to=\(x - insets.left)")
-      #endif
       scroll.setContentOffset(CGPoint(x: x - insets.left, y: scroll.contentOffset.y), animated: false)
     }
   }

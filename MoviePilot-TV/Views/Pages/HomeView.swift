@@ -36,7 +36,7 @@ struct HomeView: View {
     NavigationStack(path: $navigationCoordinator.path) {
       ScrollViewReader { proxy in
         ScrollView {
-          LazyVStack(alignment: .leading, spacing: 30) {
+          HomeScrollRows {
             if viewModel.showsLoadingPlaceholder {
               // 整页加载的转圈由 ScrollView 外层的 pageLoadingOverlay 居中显示。
               EmptyView()
@@ -113,8 +113,8 @@ struct HomeView: View {
                   focusedRow: $focusedRow,
                   onOpen: openLibrary,
                   onRetry: { libraryListRetries += 1 })
-                ForEach(rows) { library in
-                  libraryRow(library)
+                HomeLibraryShelves(libraries: rows, focusedRow: $focusedRow) { library, nearby in
+                  libraryRow(library, nearby: nearby)
                     .homeRow(.library(library.id), focusedRow: $focusedRow, scroll: rowScroll)
                 }
               }
@@ -122,19 +122,13 @@ struct HomeView: View {
           }
           .background(rowScroll.trackedContentMarker)
         }
-        .scrollTargetBehavior(rowScroll.behavior)
+        .homeScrollTarget(.current, scroll: rowScroll)
         .onScrollPhaseChange { _, phase in
           if isPageActive { rowScroll.phaseChanged(phase) }
         }
-        #if DEBUG
-        .modifier(HomeScrollDiagnostics(active: isPageActive))
-        .onChange(of: rowInsertionKey) { _, _ in
-          Logger.debug("[HomeScroll] rows continue=\(showsContinueWatchingRow) latest=\(showsLatestMediaRow)")
-        }
-        #endif
         .background {
           HomeRowScroller(
-            focusedRow: $focusedRow, proxy: proxy,
+            focusedRow: $focusedRow, proxy: proxy, mode: .current,
             firstRow: showsContinueWatchingRow ? .continueWatching : .latest,
             libraries: viewModel.mediaLibraryServers.isEmpty ? [] : libraryList.visibleLibraries,
             libraryRows: libraryRows, isPageActive: isPageActive, rowScroll: rowScroll)
@@ -218,7 +212,7 @@ struct HomeView: View {
   // MARK: - 媒体库
 
   /// 行进入显示范围时复用预读结果，再按需补齐播放信息。
-  private func libraryRow(_ library: MediaLibrary) -> some View {
+  private func libraryRow(_ library: MediaLibrary, nearby: Bool) -> some View {
     let row = libraryRows.row(for: library)
     let server = viewModel.playableServer(for: library.server)
     return MediaSectionView(
@@ -230,7 +224,7 @@ struct HomeView: View {
       failure: row.failure,
       onRetry: { libraryRows.retry(library) },
       isPageActive: isPageActive,
-      loadsPageImages: true,
+      loadsPageImages: nearby,
       serverLabel: libraryList.hasMultipleServers ? library.server.name : nil,
       isLoading: !row.isLoaded,
       moreItem: row.nextItem,
@@ -238,7 +232,8 @@ struct HomeView: View {
       onMore: row.showsMore ? { openLibrary(library) } : nil,
       viewModel: viewModel
     )
-    .task(id: LibraryRowLoad(library: library, generation: libraryRows.generation, server: server)) {
+    .task(id: nearby && isPageActive ? LibraryRowLoad(library: library, generation: libraryRows.generation, server: server) : nil) {
+      guard nearby, isPageActive else { return }
       await libraryRows.load(library)
       guard let server else { return }
       await viewModel.loadLibraryLinks(for: libraryRows.row(for: library).shownItems, on: server)
@@ -326,63 +321,88 @@ enum HomeRowFocus {
   }
 }
 
-#if DEBUG
-  /// 只观察外层纵向滚动。批量记录位置，避免逐帧写日志或更新视图状态。
-  private struct HomeScrollDiagnostics: ViewModifier {
-    @State private var trace = Trace()
-    let active: Bool
+// MARK: - 换行滚动
 
-    private static let enabled = ProcessInfo.processInfo.arguments.contains("-TraceHomeScroll")
+/// 整页用实际行高布局。连续按上下时，焦点可以比屏幕多走几行。
+struct HomeScrollRows<Content: View>: View {
+  @ViewBuilder let content: Content
 
-    func body(content: Content) -> some View {
-      if Self.enabled {
-        traced(content)
+  var body: some View {
+    VStack(alignment: .leading, spacing: 30) { content }
+  }
+}
+
+/// 预读到的相邻行先给焦点引擎提供按钮，图片和播放信息等滚近再读。
+struct HomeLibraryShelves<Shelf: View>: View {
+  let libraries: [MediaLibrary]
+  @FocusState.Binding var focusedRow: HomeRow?
+  @ViewBuilder let shelf: (MediaLibrary, Bool) -> Shelf
+  @State private var lastRow: HomeRow?
+
+  private var anchor: Int {
+    guard case .library(let id) = focusedRow ?? lastRow else { return -1 }
+    return libraries.firstIndex { $0.id == id } ?? -1
+  }
+
+  var body: some View {
+    let index = anchor
+    ForEach(Array(libraries.enumerated()), id: \.element.id) { offset, library in
+      HomeShelfSlot(nearFocus: abs(offset - index) <= MediaLibraryRowsModel.prefetchCount) { nearby in
+        shelf(library, nearby || offset == index)
+      }
+    }
+    .onChange(of: focusedRow, initial: true) { _, row in
+      // 进入详情、播放器或菜单时保留原卡片和焦点恢复的 owner。
+      if let row { lastRow = row }
+    }
+  }
+}
+
+private struct HomeShelfSlot<Content: View>: View {
+  let nearFocus: Bool
+  @ViewBuilder let content: (Bool) -> Content
+  @State private var height: CGFloat?
+
+  var body: some View {
+    HomeRowProximity { nearby in
+      if nearFocus || nearby {
+        content(nearby)
+          .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
       } else {
-        content
-      }
-    }
-
-    private func traced(_ content: Content) -> some View {
-      content
-        .onScrollGeometryChange(for: ScrollGeometry.self) { $0 } action: { _, geometry in
-          trace.sample(geometry)
-        }
-        .onScrollPhaseChange { old, new, context in
-          trace.sample(context.geometry)
-          trace.flush("phase=\(old)->\(new)")
-        }
-        .onChange(of: active, initial: true) { _, active in
-          trace.flush("active=\(active)")
-        }
-        .onDisappear { trace.flush("disappear") }
-    }
-
-    private final class Trace {
-      nonisolated deinit {}
-
-      private var samples: [(time: TimeInterval, geometry: ScrollGeometry)] = []
-
-      func sample(_ geometry: ScrollGeometry) {
-        samples.append((ProcessInfo.processInfo.systemUptime, geometry))
-        if samples.count >= 24 { flush("scroll") }
-      }
-
-      func flush(_ event: String) {
-        let now = ProcessInfo.processInfo.systemUptime
-        let path = samples.map { sample in
-          let g = sample.geometry
-          let ms = Int(((sample.time - now) * 1_000).rounded())
-          return String(
-            format: "%ld:%.0f/%.0f/%.0f", ms, g.contentOffset.y, g.contentSize.height, g.contentInsets.top)
-        }.joined(separator: " ")
-        Logger.debug("[HomeScroll] \(event) ms:y/height/top [\(path)]")
-        samples.removeAll(keepingCapacity: true)
+        // 移除远处的卡片，保留实测行高，防止上面的行收起时下面整页跳动。
+        Color.clear
+          .frame(height: height ?? MediaCard.defaultPosterSize.height + ShelfTailMetrics.titleFooterHeight + 55)
+          .accessibilityHidden(true)
       }
     }
   }
-#endif
+}
 
-// MARK: - 换行滚动
+/// 大卡片和海报在距可见区半屏时开始加载图片。
+private struct HomeRowProximity<Content: View>: View {
+  @ViewBuilder let content: (Bool) -> Content
+  @State private var nearby = false
+
+  var body: some View {
+    content(nearby)
+      .onGeometryChange(for: Bool.self) { geometry in
+        guard let viewport = geometry.bounds(of: .scrollView(axis: .vertical)) else { return false }
+        let margin = viewport.height / 2
+        return viewport.maxY > -margin && viewport.minY < geometry.size.height + margin
+      } action: { nearby = $0 }
+  }
+}
+
+/// 默认换行居中，首行置顶。Debug 可用 -SystemHomeRows 对照系统滚动。
+enum HomeScrollMode {
+  case system, centered
+
+  #if DEBUG && !TESTING
+    static let current: Self = ProcessInfo.processInfo.arguments.contains("-SystemHomeRows") ? .system : .centered
+  #else
+    static let current = Self.centered
+  #endif
+}
 
 /// 首页的一行。「我的媒体库」可能有好几排卡片，按卡片记，同一排的算一行。
 enum HomeRow: Hashable {
@@ -394,6 +414,14 @@ enum HomeRow: Hashable {
 }
 
 extension View {
+  @ViewBuilder
+  func homeScrollTarget(_ mode: HomeScrollMode, scroll: FocusRowScroll) -> some View {
+    switch mode {
+    case .system: self
+    case .centered: scrollTargetBehavior(scroll.behavior)
+    }
+  }
+
   /// 登记焦点所属的行，并放一个和行等大的滚动定位点。
   fileprivate func homeRow(
     _ row: HomeRow, focusedRow: FocusState<HomeRow?>.Binding, scroll: FocusRowScroll, centered: Bool = true
@@ -403,11 +431,12 @@ extension View {
   }
 }
 
-/// 焦点换行时把那一行滚到屏幕中间，和详情页第二页一致。系统只滚到刚好露出焦点，下一行几乎看不见。
+/// 回到首行时连同标题和标签栏一起置顶。其余行由系统滚动，或在居中模式下对齐整行。
 /// 单独成一个视图，焦点每移动一次只重新求值这里。
 struct HomeRowScroller: View {
   @FocusState.Binding var focusedRow: HomeRow?
   let proxy: ScrollViewProxy
+  let mode: HomeScrollMode
   let firstRow: HomeRow
   let libraries: [MediaLibrary]
   @ObservedObject var libraryRows: MediaLibraryRowsModel
@@ -418,7 +447,7 @@ struct HomeRowScroller: View {
   let rowScroll: FocusRowScroll
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-  // 预读跟着焦点走，不依赖下一行何时被 LazyVStack 挂载。
+  // 预读跟着焦点走，图片和播放信息仍由接近视口的行加载。
   private var window: MediaLibraryRowsModel.PrefetchWindow? {
     guard isPageActive, !libraries.isEmpty else { return nil }
     let current: MediaLibrary.ID? = if case .library(let id) = focusedRow ?? lastRow { id } else { nil }
@@ -431,21 +460,15 @@ struct HomeRowScroller: View {
       .task(id: window) {
         if let window { await libraryRows.prefetch(window) }
       }
-      #if DEBUG
-      .onChange(of: upcoming(window), initial: true) { _, state in
-        if let state { Logger.debug("[HomeScroll] upcoming=\(state)") }
-      }
-      .onChange(of: focusedRow) { old, row in
-        Logger.debug("[HomeScroll] focus=\(label(old))->\(label(row)) lastAnchor=\(label(lastRow))")
-      }
-      #endif
       .onChange(of: isPageActive ? scrollRow : nil) { old, row in
         guard let row else {
           rowScroll.cancel()
           return
         }
         // 恢复到原来的行也要替换等待中的首行请求，停稳后才能重新对齐这一行。
-        guard let previous = lastRow, rowScroll.isWaitingForIdle || previous != row else {
+        guard mode == .centered || row == firstRow,
+          let previous = lastRow, rowScroll.isWaitingForIdle || previous != row
+        else {
           rowScroll.cancel()
           lastRow = row
           return
@@ -454,42 +477,12 @@ struct HomeRowScroller: View {
         rowScroll.schedule(waitForIdle: old == nil && row == firstRow) {
           guard scrollRow == row else { return }
           lastRow = row
-          #if DEBUG
-            let anchor = row == firstRow ? "top" : "center"
-            Logger.debug("[HomeScroll] align=\(label(row)) anchor=\(anchor)")
-          #endif
           rowScroll.move(proxy, to: row, anchor: row == firstRow ? .top : .center, reduceMotion: reduceMotion)
         }
       }
       .onChange(of: isPageActive) { _, active in if !active { rowScroll.reset() } }
       .onDisappear { rowScroll.reset() }
   }
-
-  #if DEBUG
-    private func upcoming(_ window: MediaLibraryRowsModel.PrefetchWindow?) -> String? {
-      window?.libraries.map { library in
-        let row = libraryRows.row(for: library)
-        let state = row.failure != nil ? "failed" : (row.isLoaded ? "ready" : "pending")
-        return "\(label(.library(library.id)))=\(state)"
-      }.joined(separator: ",")
-    }
-
-    /// 库 ID 含有服务器信息，日志只用当前列表中的序号。
-    private func label(_ row: HomeRow?) -> String {
-      switch row {
-      case nil: return "none"
-      case .continueWatching: return "continue"
-      case .latest: return "latest"
-      case .libraryFailures: return "retry"
-      case .libraryCard(let id):
-        guard let i = libraries.firstIndex(where: { $0.id == id }) else { return "grid-removed" }
-        return "grid[\(i / MediaLibraryCard.columnCount + 1),\(i % MediaLibraryCard.columnCount + 1)]"
-      case .library(let id):
-        guard let i = libraries.firstIndex(where: { $0.id == id }) else { return "shelf-removed" }
-        return "shelf[\(i + 1)]"
-      }
-    }
-  #endif
 
   /// 单卡保留各自的焦点，纵向定位只认整排的第一张卡。
   private var scrollRow: HomeRow? {
@@ -502,39 +495,26 @@ struct HomeRowScroller: View {
 
 // MARK: - 子视图
 
-/// 两排一起挂载，奇数时最后三排在一起。从下方横排快速上移时，末排和上一排都能接住焦点。
-/// 每排的焦点区域铺满三列，末排缺卡时也不会直接跳过它。
+/// 大卡片始终参与焦点布局，只有封面按距离加载。末排缺卡时焦点区域仍铺满三列。
 struct MediaLibraryCardRows<Card: View>: View {
   let libraries: [MediaLibrary]
   let rowScroll: FocusRowScroll
-  @ViewBuilder let card: (MediaLibrary) -> Card
-
-  private var groups: [ArraySlice<Range<Int>>] {
-    var rows = DetailPageRanges.ranges(count: libraries.count, size: MediaLibraryCard.columnCount)[...]
-    var result: [ArraySlice<Range<Int>>] = []
-    while rows.count > 3 {
-      result.append(rows.prefix(2))
-      rows = rows.dropFirst(2)
-    }
-    if !rows.isEmpty { result.append(rows) }
-    return result
-  }
+  @ViewBuilder let card: (MediaLibrary, Bool) -> Card
 
   var body: some View {
     let spacing = DetailExpansionGridLayout.columnSpacing
     let width = DetailExpansionGridLayout.width(
       columnWidth: MediaLibraryCard.size.width, columnCount: MediaLibraryCard.columnCount)
-    LazyVStack(alignment: .leading, spacing: spacing) {
-      ForEach(groups, id: \.startIndex) { group in
-        VStack(alignment: .leading, spacing: spacing) {
-          ForEach(group, id: \.lowerBound) { row in
-            HStack(alignment: .top, spacing: spacing) {
-              ForEach(libraries[row], content: card)
-            }
-            .frame(width: width, alignment: .leading)
-            .background { rowScroll.rowMarker(HomeRow.libraryCard(libraries[row.lowerBound].id)) }
-            .focusSection()
+    let rows = DetailPageRanges.ranges(count: libraries.count, size: MediaLibraryCard.columnCount)
+    VStack(alignment: .leading, spacing: spacing) {
+      ForEach(rows, id: \.lowerBound) { row in
+        HomeRowProximity { nearby in
+          HStack(alignment: .top, spacing: spacing) {
+            ForEach(libraries[row]) { library in card(library, nearby) }
           }
+          .frame(width: width, alignment: .leading)
+          .background { rowScroll.rowMarker(HomeRow.libraryCard(libraries[row.lowerBound].id)) }
+          .focusSection()
         }
       }
     }
@@ -561,9 +541,11 @@ private struct MediaLibraryCardsSection: View {
           .accessibilityAddTraits(.isHeader)
 
         if !libraries.isEmpty {
-          MediaLibraryCardRows(libraries: libraries, rowScroll: rowScroll) { library in
-            MediaLibraryCard(library: library, showsServerName: list.hasMultipleServers) { onOpen(library) }
-              .focused(focusedRow, equals: .libraryCard(library.id))
+          MediaLibraryCardRows(libraries: libraries, rowScroll: rowScroll) { library, nearby in
+            MediaLibraryCard(library: library, showsServerName: list.hasMultipleServers, loadsImage: nearby) {
+              onOpen(library)
+            }
+            .focused(focusedRow, equals: .libraryCard(library.id))
           }
           .padding(.vertical, 25)
           .focusSection()
@@ -607,9 +589,6 @@ private struct LastLibraryRedirector: View {
 
   var body: some View {
     FocusRedirector(isEnabled: isAboveLastLine) {
-      #if DEBUG
-        Logger.debug("[HomeScroll] redirect=gridLast count=\(libraryIDs.count)")
-      #endif
       if let last = libraryIDs.last { focusedRow = .libraryCard(last) }
     }
   }
@@ -801,9 +780,6 @@ private struct MediaSectionView: View {
       if isFirstRow {
         // 顶部焦点重定向器：确保在首次加载时来自标签栏的焦点进入第一个项目，然后禁用自身。
         FocusRedirector(isEnabled: !hasRedirectedFocus && !items.isEmpty) {
-          #if DEBUG
-            Logger.debug("[HomeScroll] redirect=firstCard")
-          #endif
           focusedItemId = items.first?.id
           hasRedirectedFocus = true
         }
@@ -879,12 +855,6 @@ private struct MediaSectionView: View {
     // 服务器和条目一起看：换了服务器（选择器或原服务器被停用）时，新服务器上的同名剧不算同一张卡。
     // 两个都要换：播放器收起的转场会吞掉立即写入，等着还原的目标也换掉，转场后由 `PresentationReadyAction` 补写。
     .onChange(of: RowContents(server: selectedServer, items: items)) { old, new in
-      #if DEBUG
-        let kind = content == .continueWatching ? "continue" : (content == .latest ? "latest" : "shelf")
-        Logger.debug(
-          "[HomeScroll] reload row=\(kind) items=\(old.items.count)->\(new.items.count)"
-            + " serverChanged=\(old.server != new.server) focused=\(focusedItemId != nil)")
-      #endif
       let followsEpisodes = content == .continueWatching && old.server == new.server
       if let pending = focusRestore.pending, !new.items.contains(where: { $0.id == pending }) {
         focusRestore.pending = HomeRowFocus.target(
