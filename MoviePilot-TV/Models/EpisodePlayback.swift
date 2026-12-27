@@ -234,7 +234,7 @@ nonisolated struct QueuedEpisode: Equatable, Sendable {
   var pick: EpisodeFilePick? = nil
   /// 和整剧续播的首选不同，明选文件不可静默替换。
   var chosenFile: EpisodeFileCandidate? = nil
-  var isTemporary: Bool { chosenFile?.isTemporary == true }
+  var isManualOnly: Bool { chosenFile?.isManualOnly == true }
 }
 
 /// 单集面板里的选择，只对那一份文件的那个版本有效：起播时换了别的文件或版本，就照常自动选。

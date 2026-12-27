@@ -154,7 +154,7 @@ enum PlaybackPreparation {
     let versions = try await connection.playbackVersions(for: item, isPlayback: true)
     let selection = try selectVersion(
       from: versions, item: item, server: connection.serverName, scope: scope,
-      workTMDBID: episode?.context.tmdbID, preferredSourceID: preferredSourceID, useMemory: episode?.isTemporary != true)
+      workTMDBID: episode?.context.tmdbID, preferredSourceID: preferredSourceID, useMemory: episode?.isManualOnly != true)
     guard let api = scope.apiService else { throw CancellationError() }
     return PlaybackPlan(
       connection: connection, selection: selection, episode: episode,
@@ -395,7 +395,7 @@ enum PlaybackSwitch {
     from origin: Origin, read: PlaybackProgressRead, resolver: EpisodeResolver, connection: any MediaServerConnection
   ) async throws -> PreparedPlayback {
     let original = origin.playback
-    if original.isTemporary, !continues(original) { throw PlaybackError.notFound }
+    if original.isManualOnly, !continues(original) { throw PlaybackError.notFound }
     switch self {
     case .restart(let versionID):
       if let versionID {

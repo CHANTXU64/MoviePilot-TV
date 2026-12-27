@@ -217,15 +217,8 @@ struct PreparedPlayback {
     read: PlaybackProgressRead? = nil
   ) {
     self.connection = connection
-    let temporary = (original?.episode ?? episode)?.isTemporary == true
-    self.stream = temporary ? PreparedStream(
-      version: stream.version, reporting: .independent(sessionID: nil, capabilities: []),
-      primary: stream.primary, fallbacks: stream.fallbacks) : stream
-    if temporary, case .resume = transition.start {
-      self.transition = .init(operation: transition.operation, start: .fixed(.carryOver(requested: 0)))
-    } else {
-      self.transition = transition
-    }
+    self.stream = stream
+    self.transition = transition
     self.partIndex = partIndex
     version = mainVersion ?? original?.version ?? stream.version
     // 后续段只重取本段的流。首段重新选源后，分卷列表必须按这次响应核对归属。
@@ -237,14 +230,7 @@ struct PreparedPlayback {
     workTMDBID = original?.workTMDBID
     self.episode = original?.episode ?? episode
     self.moviePilot = original?.moviePilot ?? moviePilot
-    pendingUpdate = temporary ? nil : read?.pendingUpdate(for: self)
-  }
-
-  /// 单集面板里为现在这个文件指定的音轨和字幕。
-  var requestedTracks: RequestedTracks {
-    guard let id = stream.version.uniqueSourceID else { return .init() }
-    return episode?.pick?.tracks(
-      for: ServerFileRef(server: connection.serverName, itemID: item.id), sourceID: id) ?? .init()
+    pendingUpdate = read?.pendingUpdate(for: self)
   }
 
   /// 当前文件的片源在取流后固定。界面和定时上报共用解析结果，实测片长变化时重新判定。
@@ -261,6 +247,13 @@ struct PreparedPlayback {
     return segments
   }
 
+  /// 单集面板里为现在这个文件指定的音轨和字幕。
+  var requestedTracks: RequestedTracks {
+    guard let id = stream.version.uniqueSourceID else { return .init() }
+    return episode?.pick?.tracks(
+      for: ServerFileRef(server: connection.serverName, itemID: item.id), sourceID: id) ?? .init()
+  }
+
   /// 首选路由的地址；按非地址方式读取时为 nil。播放流程读载荷，测试用它核对起播地址。
   var streamURL: URL? { stream.primary.payload.url }
 
@@ -275,10 +268,9 @@ struct PreparedPlayback {
 
   var title: String { PlaybackTitles.singleLine(titles) }
 
-  var isTemporary: Bool { episode?.isTemporary == true }
+  var isManualOnly: Bool { episode?.isManualOnly == true }
 
   var savedPosition: Double {
-    if isTemporary { return 0 }
     return currentPartIndex.map { item.parts[$0].position } ?? firstPart?.position
       ?? item.independentFirstPart?.position ?? item.resumePositionSeconds
   }
@@ -1073,12 +1065,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   func adjacentEpisode(
     _ direction: EpisodeNavigator.Direction, from playback: PreparedPlayback, refresh: Bool = false
   ) async throws -> EpisodeNavigator.Outcome {
-    guard !playback.isTemporary else { return .end }
+    guard !playback.isManualOnly else { return .end }
     return try await withPlaybackAccess { try await episodeResolver.adjacentEpisode(direction, from: playback, refresh: refresh) }
   }
 
   func playableEpisodes(inSeason season: Int, from playback: PreparedPlayback) async throws -> [EpisodeQueueEntry] {
-    guard !playback.isTemporary else { return [] }
+    guard !playback.isManualOnly else { return [] }
     return try await withPlaybackAccess { try await episodeResolver.playableEpisodes(inSeason: season, from: playback) }
   }
 
@@ -1393,7 +1385,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       trackStore: apiService.map { TrackMemoryStore(accountData: $0.accountData) } ?? .disabled,
       versionStore: scope.versionStore,
       startup: PlaybackStartup(requested: requested, prewarm: prewarm), progressExplained: progressExplained)
-    if !prepared.isTemporary { session.episodeQueue = self }
+    if !prepared.isManualOnly { session.episodeQueue = self }
     session.onFailure = { [weak self, weak session] failure in
       // 已有切换时由它的结果决定去向，旧文件不能再取消切换，也不能在新请求失败后继续播放。
       guard let self, let session, self.isPlaying(session), session.switchTask == nil else { return }

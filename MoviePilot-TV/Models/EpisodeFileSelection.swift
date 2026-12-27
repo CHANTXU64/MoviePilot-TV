@@ -16,9 +16,10 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
   var ownerID: String? { item.seriesID ?? listedSeriesID }
 
   var confirmed: Bool { match == nil || remembered }
-  /// 卡片快捷起播只影响面板提示和启动时复核。是否记录进度由文件本身的冲突决定。
+  /// 卡片快捷起播只影响面板提示和启动时复核。
   private(set) var usesCardPermission = false
-  var isTemporary: Bool { match?.requiresManualConfirmation == true }
+  /// 只允许本人手选该文件。按实际文件续播和上报，不建立首选或连播关系。
+  var isManualOnly: Bool { match?.requiresManualConfirmation == true }
 
   func forPanel(isDefault: Bool) -> Self {
     var file = self
@@ -26,7 +27,7 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
     return file
   }
   var canRemember: Bool {
-    !isTemporary && item.seriesID != nil && item.seasonNumber != nil && item.episodeNumber != nil
+    !isManualOnly && item.seriesID != nil && item.seasonNumber != nil && item.episodeNumber != nil
   }
 
   private var durationLabel: String? {
@@ -67,6 +68,7 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
       parts.append("本集首选")
     } else if let match {
       if match.identityConflict { parts.append("编号属于另一部剧") }
+      else if match.possibleCombined { parts.append("可能包含本集") }
       else if match.numberingConflict { parts.append("整理记录有歧义") }
       else if case .differs = match.airDate { parts.append("播出日期不符") }
       else if !usesCardPermission { parts.append("可能不是这一集") }
@@ -86,11 +88,13 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
       ownerID == other.ownerID, item.episodeSeasonID == other.item.episodeSeasonID,
       item.seasonNumber == other.item.seasonNumber, item.episodeNumber == other.item.episodeNumber,
       item.episodeNumberEnd == other.item.episodeNumberEnd, item.path == other.item.path,
-      coverage == other.coverage, item.externalIDs.allSatisfy({ other.item.externalIDs[$0.key] == $0.value })
+      remembered == other.remembered, item.externalIDs.allSatisfy({ other.item.externalIDs[$0.key] == $0.value })
     else { return false }
     // MP 可能只在单集详情中带回 TMDB ID。允许同一文件从按号匹配升级为已核实，
     // 不让新增的记忆或消失的依据改变原选择的用途。
-    guard remembered == other.remembered, isTemporary == other.isTemporary,
+    if match?.possibleCombined == true, other.confirmed, other.coverage.contains(episode) { return true }
+    guard coverage == other.coverage, isManualOnly == other.isManualOnly,
+      (match?.possibleCombined == true) == (other.match?.possibleCombined == true),
       !usesCardPermission || other.confirmed || other.match?.acceptsCardPlayback == true else { return false }
     if item.tmdbEpisodeID == nil, other.item.tmdbEpisodeID == episode, other.confirmed { return true }
     return confirmed == other.confirmed

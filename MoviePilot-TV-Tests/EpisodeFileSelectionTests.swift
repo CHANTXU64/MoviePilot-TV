@@ -355,11 +355,11 @@ final class EpisodeFileSelectionTests: XCTestCase {
       season: 1, episode: 3, episodeGroup: nil, airDate: .differs(server: "2025-09-19", moviePilot: "2025-09-12"))
     XCTAssertEqual(file(mismatch).menuDetail(episodeNumbers: [:]), "播出日期不符 · " + title)
     XCTAssertTrue(file(mismatch).canRemember)
-    XCTAssertFalse(file(mismatch).isTemporary)
+    XCTAssertFalse(file(mismatch).isManualOnly)
     XCTAssertTrue(file(match).canRemember)
     match.identityConflict = true
     XCTAssertFalse(file(match).canRemember)
-    XCTAssertTrue(file(match).isTemporary)
+    XCTAssertTrue(file(match).isManualOnly)
   }
 
   func testPlaybackWithoutPreviewStillRequiresAValidChoiceForConflictingFiles() {

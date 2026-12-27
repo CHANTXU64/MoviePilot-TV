@@ -17,7 +17,7 @@ final class EpisodePanelFile {
     func hasSameFile(as other: Self) -> Bool {
       guard episode == other.episode else { return false }
       if let a = candidate, let b = other.candidate {
-        return a.presentedInstance == b.presentedInstance && a.isTemporary == b.isTemporary
+        return a.presentedInstance == b.presentedInstance && a.isManualOnly == b.isManualOnly
           && a.stillMatches(b) && b.stillMatches(a)
       }
       return candidate == other.candidate && availability == other.availability
@@ -103,7 +103,7 @@ struct EpisodeActionSheet: View {
   }
 
   private var selectedPanel: EpisodeEntry.Panel {
-    guard let current, chosen != nil || current.isTemporary else { return entry.panel }
+    guard let current, chosen != nil || current.isManualOnly else { return entry.panel }
     if !current.confirmed, let match = current.match {
       return EpisodeEntry(
         availability: .uncertain(server: current.id.server, match: match),
@@ -297,8 +297,8 @@ struct EpisodeActionSheet: View {
           .foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)
       }
-      if current?.isTemporary == true {
-        Text("本次从头播放，不保存进度，也不自动连播。")
+      if current?.isManualOnly == true {
+        Text("按所选文件的观看记录播放，不自动连播。")
           .font(.caption)
           .fixedSize(horizontal: false, vertical: true)
       }
@@ -371,7 +371,7 @@ struct EpisodeActionSheet: View {
           chosen: chosen, current: current, needsConfirmation: entry.uncertainMatch?.match.requiresManualConfirmation == true)))
     ) {
       let pick = activeFile?.pick
-      let explicit = chosen != nil || current?.isTemporary == true
+      let explicit = chosen != nil || current?.isManualOnly == true
       onAction(button, pick, explicit ? current : nil)
     }
     .focused($focusedButton, equals: index)

@@ -157,7 +157,7 @@ final class PlaybackSession: Identifiable {
   }
 
   private var mainTrackIdentity: TrackMemoryStore.Identity? {
-    guard !mainProgress.isExtraVersion, !prepared.isTemporary else { return nil }
+    guard !mainProgress.isExtraVersion, !prepared.isManualOnly else { return nil }
     return TrackMemoryStore.Identity(
       item: item, server: connection.serverName,
       workTMDBID: episode?.context.tmdbID ?? prepared.workTMDBID)
@@ -172,7 +172,7 @@ final class PlaybackSession: Identifiable {
       explainedProgress = (prepared.connection.reportingIdentity, message)
     }
     self.trackStore = trackStore
-    self.versionStore = prepared.isTemporary ? .disabled : versionStore
+    self.versionStore = prepared.isManualOnly ? .disabled : versionStore
     self.startup = startup
     #if TESTING
       startupPrewarmForTesting = startup.prewarm
@@ -202,7 +202,7 @@ final class PlaybackSession: Identifiable {
   var connection: any MediaServerConnection { prepared.connection }
   var userID: String { prepared.connection.userID }
   var item: ServerMediaItem { prepared.item }
-  var episode: QueuedEpisode? { prepared.isTemporary ? nil : prepared.episode }
+  var episode: QueuedEpisode? { prepared.isManualOnly ? nil : prepared.episode }
   var mediaSource: ServerMediaSource { prepared.stream.source }
   var mediaSources: [ServerMediaSource] { prepared.versionSources }
   var startSeconds: Double { mainProgress.start }
@@ -570,7 +570,7 @@ final class PlaybackSession: Identifiable {
 
   /// 失败版本仍需结束服务器上的播放会话。后台保存和停止共用同一个写回判断。
   private var progressToSave: PlaybackReporter.Update? {
-    guard !prepared.isTemporary, mainProgress.canWriteProgress(for: prepared.stream.reporting) else { return nil }
+    guard mainProgress.canWriteProgress(for: prepared.stream.reporting) else { return nil }
     return watchUpdate(at: currentSeconds)
   }
 

@@ -366,13 +366,13 @@ final class EpisodeResolver {
           let versions = try await connection.playbackVersions(for: item, isPlayback: false)
           let selection = try PlaybackPreparation.selectVersion(
             from: versions, item: item, server: name, scope: self.scope, workTMDBID: context.tmdbID,
-            useMemory: candidate?.isTemporary != true)
+            useMemory: candidate?.isManualOnly != true)
           guard let api = self.scope.apiService else { return nil }
           let store = TrackMemoryStore(accountData: api.accountData)
           let identity = TrackMemoryStore.Identity(item: item, server: name, workTMDBID: context.tmdbID)
           return EpisodeFileDetails(
             file: ServerFileRef(server: name, itemID: item.id), sources: versions.sources, defaultChoice: selection.version.choice,
-            settings: store.settings, memory: candidate?.isTemporary == true
+            settings: store.settings, memory: candidate?.isManualOnly == true
               ? TrackMemory() : store.memory(for: identity?.key, serverKey: identity?.serverKey),
             supportsFileMemory: self.memoryUser(on: connection) != nil, candidate: preview)
         }
@@ -478,7 +478,8 @@ final class EpisodeResolver {
     guard listed.seasonNumber == fresh.seasonNumber, listed.episodeNumber == fresh.episodeNumber,
       listed.episodeNumberEnd == fresh.episodeNumberEnd, listed.path == nil || listed.path == fresh.path
     else { throw PlaybackError.notFound }
-    let judgement = index.judgement(of: candidate.item, as: candidate.episode)
+    // 未确认的合并集只核实文件本身，不能拿后续集的编号要求首集文件通过核对。
+    let judgement = index.judgement(of: candidate.item, as: candidate.match?.possibleCombined == true ? nil : candidate.episode)
     guard ServerEpisodeIndex.admit(fresh, as: judgement) == .same else { throw PlaybackError.notFound }
     let result = fresh.admitted(as: judgement)
     if !candidate.confirmed, result.seriesID == nil, candidate.ownerID == nil { throw PlaybackError.notFound }
@@ -1564,8 +1565,9 @@ final class EpisodeResolver {
         guard let current = index.candidates(for: tmdbEpisodeID, series: queued.context.tmdbID, on: server)
           .first(where: { $0.id == file }),
           choice?.stillMatches(current) ?? current.confirmed,
-          !current.isTemporary || queued.chosenFile != nil,
-          choice?.usesCardPermission != true || queued.context.episodeGroup == nil,
+          !current.isManualOnly || queued.chosenFile != nil,
+          choice?.usesCardPermission != true || queued.context.episodeGroup == nil
+            || current.match?.episodeGroup == queued.context.episodeGroup,
           queued.pick == nil || queued.pick?.file == file
         else { throw PlaybackError.episodeUnavailable("播放文件已变化，请重新选择") }
         if queued.chosenFile != nil, !current.remembered, let mp = connection as? MoviePilotServerConnection {
@@ -1778,7 +1780,7 @@ final class EpisodeResolver {
     case needsIndex
   }
 
-  /// 通用起播许可不覆盖编号冲突。只有用户明选的文件可以走临时播放。
+  /// 通用起播许可不覆盖编号冲突。只有用户在面板明确选择的文件才能播放。
   static func accepts(_ match: UncertainEpisodeMatch, _ acceptance: EpisodeMatchAcceptance) -> Bool {
     guard !match.requiresManualConfirmation else { return false }
     return match.acceptsCardPlayback || acceptance >= .consistentNumberMatches
