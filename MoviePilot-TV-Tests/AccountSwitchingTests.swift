@@ -1,4 +1,5 @@
 import Combine
+import Observation
 import SwiftUI
 import UIKit
 import XCTest
@@ -2911,6 +2912,22 @@ extension AccountSwitchingTests {
     proxy.resume()
     await proxy.prepare()
     XCTAssertThrowsError(try connection.validateForReading())
+  }
+
+  func testRemovingAdministratorInvalidatesMovieDiscAction() async throws {
+    let manager = launch()
+    let admin = try login(manager, id: 1)
+    try login(manager, id: 2)
+    let member = manager.current
+    defer { member.invalidate() }
+    let removed = expectation(description: "重算蓝光查找入口")
+    let offered = withObservationTracking {
+      member.canOfferDiscSearch
+    } onChange: { removed.fulfill() }
+    XCTAssertTrue(offered)
+    XCTAssertTrue(manager.removeAccount(admin))
+    await fulfillment(of: [removed], timeout: 1)
+    XCTAssertFalse(member.canOfferDiscSearch)
   }
 
   func testPlaybackPreparationDuringAdminRenewalOnlyRetriesSameDestination() async throws {

@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Observation
 
 /// 代当前普通账号执行受限的管理员操作。每次会话至多选定一位同服管理员，登录和客户端只在此文件内使用。
 @MainActor
@@ -27,8 +28,19 @@ final class AdminSessionProxy {
   private var stopped = false
   private var rejected: Set<UUID> = []
   private var checking: SharedAttempt<Void>?
+  /// SwiftUI 在读取 availability 时只跟踪登录状态，无需把凭据和后台请求暴露给视图。
+  @Observable fileprivate final class LoginState {
+    nonisolated deinit {}
+    var status: Status = .absent
+  }
+  private let state = LoginState()
   private(set) var status: Status {
-    didSet { if status != oldValue { changes.send(availability) } }
+    get { state.status }
+    set {
+      guard newValue != state.status else { return }
+      state.status = newValue
+      changes.send(availability)
+    }
   }
   let changes = PassthroughSubject<Status, Never>()
 

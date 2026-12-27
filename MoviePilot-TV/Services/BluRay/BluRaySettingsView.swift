@@ -78,6 +78,16 @@ struct BluRaySettingsView: View {
         }
         .accessibilityValue(selected ? "已共享" : "未共享")
       }
+      if loaded || message != nil {
+        ForEach(settings.trustedRoots.subtracting(roots).sorted(), id: \.self) { root in
+          Button(role: .destructive) {
+            update { $0.trustedRoots.remove(root) }
+          } label: {
+            Label("取消共享（当前无法核实）  \(root)", systemImage: "minus.circle")
+              .lineLimit(nil)
+          }
+        }
+      }
       if !settings.trustedRoots.isEmpty {
         Button("停止全部共享", role: .destructive) { update { $0.trustedRoots.removeAll() } }
       }
