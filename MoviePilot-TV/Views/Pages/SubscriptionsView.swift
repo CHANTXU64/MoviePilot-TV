@@ -417,8 +417,11 @@ struct SubscriptionsView: View {
     Task {
       do {
         _ = try await history.resubscribe(record)
+      } catch is CancellationError {
+        return
       } catch {
-        showFailure(error, fallback: "重新订阅失败，请重试")
+        let message = APIError.subscriptionFailureText(error, fallback: "重新订阅失败，请重试")
+        notificationManager.show(message: message, type: .error)
       }
     }
   }

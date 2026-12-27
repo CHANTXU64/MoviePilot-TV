@@ -13,18 +13,7 @@ struct ResourceResultView: View {
     self.title = request.title ?? "资源搜索"
     self.mediaInfo = request.mediaInfo
     self.imageLifecycle = imageLifecycle
-    _viewModel = StateObject(
-      wrappedValue: ResourceResultViewModel(
-        keyword: request.keyword,
-        type: request.type,
-        area: request.area,
-        title: request.title,
-        year: request.year,
-        season: request.season,
-        sites: request.sites,
-        apiService: apiService
-      )
-    )
+    _viewModel = StateObject(wrappedValue: ResourceResultViewModel(request: request, apiService: apiService))
   }
 
   var body: some View {

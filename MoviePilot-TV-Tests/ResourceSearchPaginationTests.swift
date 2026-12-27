@@ -79,7 +79,7 @@ final class ResourceSearchPaginationTests: XCTestCase {
       status: fallbackSucceeds ? 200 : 500)
     let result: ([Context], String?)
     if media {
-      let vm = ResourceResultViewModel(keyword: "tmdb:123", type: "电影", sites: "1", apiService: api)
+      let vm = ResourceResultViewModel(keyword: "tmdb:123", type: "电影", sites: "1", isMediaSearch: true, apiService: api)
       await vm.search()
       try await until { !vm.isLoading }
       XCTAssertNil(vm.pagedSearch)
@@ -259,7 +259,7 @@ final class ResourceSearchPaginationTests: XCTestCase {
     music["torrent_info"] = torrent
     PaginationURLProtocol.enqueue(source: nil, page: 0,
       body: frame("replace", items: [music]) + "data: {\"type\":\"done\"}\n\n")
-    let media = ResourceResultViewModel(keyword: "douban:123", type: "音乐", sites: "1", apiService: api)
+    let media = ResourceResultViewModel(keyword: "douban:123", type: "音乐", sites: "1", isMediaSearch: true, apiService: api)
     await media.search()
     try await until { !media.isLoading }
     XCTAssertNil(media.pagedSearch)
@@ -330,7 +330,9 @@ final class ResourceSearchPaginationTests: XCTestCase {
     try await settled(titleSession)
     XCTAssertEqual(titleSession.rows.count, 1)
     PaginationURLProtocol.enqueue(source: nil, page: 0, body: frame("replace", items: [item("media")], sources: []))
-    let detail = ResourceResultViewModel(keyword: "tmdb:123", type: "电视剧", season: 0, sites: "1,2", apiService: api)
+    let request = MediaActionHandler(apiService: api).searchResourcesTarget(
+      for: MediaInfo(tmdb_id: 123, title: "原片", type: "电视剧", season: 0), sites: "1,2")
+    let detail = ResourceResultViewModel(request: try XCTUnwrap(request), apiService: api)
     await detail.search()
     let mediaSession = try XCTUnwrap(detail.pagedSearch)
     try await settled(mediaSession)
@@ -445,7 +447,7 @@ final class ResourceSearchPaginationTests: XCTestCase {
     let api = try service()
     PaginationURLProtocol.enqueue(source: nil, page: 0,
       body: frame("append", items: (0..<60).map { item("p\($0)") }), finish: false)
-    let vm = ResourceResultViewModel(keyword: "tmdb:123", apiService: api)
+    let vm = ResourceResultViewModel(keyword: "tmdb:123", isMediaSearch: true, apiService: api)
     await vm.search()
     let session = try XCTUnwrap(vm.pagedSearch)
     try await until { session.retainedCount == 60 }
@@ -869,6 +871,92 @@ final class ResourceSearchPaginationTests: XCTestCase {
     XCTAssertFalse(session.reachedCapacity)
     XCTAssertEqual(session.rows.map { $0.context.torrent_info?.title }, ["base", "final"])
     XCTAssertFalse(session.canContinue)
+  }
+
+  func testIdentifiedShareUsesMovieNameInQueryResultCardAndDownload() async throws {
+    let share = try JSONDecoder().decode(SubscribeShare.self, from: json([
+      "id": 36, "name": " Star:Trek ", "share_title": "分享说明", "type": "电视剧",
+      "media_source": "douban", "media_id": "123", "season": 2, "share_comment": "分享评论",
+    ])).toMediaInfo()
+    let api = try service()
+    let request = try XCTUnwrap(MediaActionHandler(apiService: api).searchResourcesTarget(for: share, sites: "2"))
+    XCTAssertEqual(share.title, "分享说明")
+    XCTAssertEqual(request.title, "Star:Trek")
+    XCTAssertEqual(request.keyword, "douban:123")
+    var resource = item("resource")
+    resource["media_info"] = ["title": "识别结果", "media_source": "douban", "media_id": "123"]
+    PaginationURLProtocol.enqueue(source: nil, page: 0, body: frame("replace", items: [resource], sources: []))
+    let model = ResourceResultViewModel(request: request, apiService: api)
+    await model.search()
+    let session = try XCTUnwrap(model.pagedSearch)
+    try await settled(session)
+    let url = try XCTUnwrap(PaginationURLProtocol.requests.first?.raw.url)
+    XCTAssertEqual(url.path, "/api/v1/search/media/123/stream")
+    let params = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+    XCTAssertEqual(params?.first { $0.name == "title" }?.value, "Star:Trek")
+    XCTAssertEqual(params?.first { $0.name == "season" }?.value, "2")
+    let row = try XCTUnwrap(session.rows.first)
+    let card = TorrentCard(context: row.context, overrideMediaInfo: row.downloadMedia(override: request.mediaInfo))
+    let download = AddDownloadViewModel(torrent: try XCTUnwrap(card.torrent), media: card.media, apiService: api)
+    XCTAssertEqual(download.media?.title, "Star:Trek")
+    XCTAssertEqual(download.media?.apiMediaId, "douban:123")
+    XCTAssertEqual(download.media?.season, 2)
+    XCTAssertNil(download.media?.subscribeShare)
+  }
+
+  func testShareWithoutMediaIDUsesRealTitleForPaginationAndLegacyFallback() async throws {
+    let share = try JSONDecoder().decode(SubscribeShare.self, from: json([
+      "id": 36, "name": " Star:Trek ", "share_title": "分享说明", "type": "电视剧", "season": 2,
+    ])).toMediaInfo()
+    XCTAssertNil(share.apiMediaId)
+    XCTAssertEqual(share.title, "分享说明")
+    for version in ["v3.1.2-1", "v3.1.2"] {
+      PaginationURLProtocol.reset()
+      let api = try service(version: version)
+      let handler = MediaActionHandler(apiService: api)
+      let request = try XCTUnwrap(handler.searchResourcesTarget(for: share, sites: "2"))
+      XCTAssertNil(request.mediaInfo)
+      XCTAssertNil(request.season)
+      XCTAssertNil(handler.searchResourcesTarget(for: MediaInfo(title: "  ")))
+      let paged = version == "v3.1.2-1"
+      if paged {
+        PaginationURLProtocol.enqueue(source: nil, page: 0,
+          body: frame("replace", items: [item("result")], sources: []))
+      } else {
+        PaginationURLProtocol.enqueue(source: nil, page: 0, body: "")
+        PaginationURLProtocol.enqueue(source: nil, page: 0,
+          body: String(decoding: try json([item("result")]), as: UTF8.self))
+      }
+      let model = ResourceResultViewModel(request: request, apiService: api)
+      await model.search()
+      if paged {
+        let session = try XCTUnwrap(model.pagedSearch)
+        try await settled(session)
+        XCTAssertEqual(session.rows.count, 1)
+      } else {
+        try await until { !model.isLoading }
+        XCTAssertEqual(model.results.count, 1)
+      }
+      let requests = PaginationURLProtocol.requests
+      XCTAssertEqual(requests.map(\.path), paged
+        ? ["/api/v1/search/title/stream"] : ["/api/v1/search/title/stream", "/api/v1/search/title"])
+      XCTAssertTrue(requests.allSatisfy { $0.keyword == "Star:Trek" && $0.sites == "2" })
+    }
+  }
+
+  func testLibraryTitleFallbackDoesNotInferAnIdentityFromAColon() async throws {
+    let api = try service()
+    PaginationURLProtocol.enqueue(source: nil, page: 0, body: frame("replace", items: [item("title")], sources: []))
+    let request = ResourceSearchRequest(
+      keyword: "Star:Trek", type: "电影", area: nil, title: nil, year: nil,
+      season: nil, mediaInfo: nil, sites: nil)
+    let model = ResourceResultViewModel(request: request, apiService: api)
+    await model.search()
+    let session = try XCTUnwrap(model.pagedSearch)
+    try await settled(session)
+    XCTAssertEqual(PaginationURLProtocol.requests.first?.path, "/api/v1/search/title/stream")
+    XCTAssertEqual(PaginationURLProtocol.requests.first?.keyword, "Star:Trek")
+    XCTAssertEqual(session.rows.count, 1)
   }
 
   func testKeywordEntryKeepsColonQueryOnTitleEndpoint() async throws {

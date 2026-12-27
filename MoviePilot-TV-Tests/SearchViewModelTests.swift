@@ -809,14 +809,14 @@ final class SearchViewModelTests: XCTestCase {
 
     XCTAssertNil(viewModel.siteFilter.selectedSites)
     XCTAssertEqual(viewModel.siteFilter.siteButtonLabel, "默认")
-    XCTAssertEqual(viewModel.siteFilter.sitesString(for: .resource), "1")
+    XCTAssertEqual(viewModel.siteFilter.siteQuery(for: .resource), .sites("1"))
     XCTAssertEqual(viewModel.mediaSearchSource, .douban)
 
     settings.defaultSearchSites = [2]
     settings.defaultMediaSearchSource = .anilist
     await drainSearchDefaultsNotifications()
 
-    XCTAssertEqual(viewModel.siteFilter.sitesString(for: .resource), "2")
+    XCTAssertEqual(viewModel.siteFilter.siteQuery(for: .resource), .sites("2"))
     XCTAssertEqual(viewModel.mediaSearchSource, .anilist)
 
     NotificationCenter.default.post(
@@ -828,7 +828,7 @@ final class SearchViewModelTests: XCTestCase {
     )
     await drainSearchDefaultsNotifications()
 
-    XCTAssertEqual(viewModel.siteFilter.sitesString(for: .resource), "2")
+    XCTAssertEqual(viewModel.siteFilter.siteQuery(for: .resource), .sites("2"))
     XCTAssertEqual(viewModel.mediaSearchSource, .anilist)
 
     viewModel.siteFilter.selectedSites = [9]
@@ -1008,12 +1008,13 @@ final class SearchViewModelTests: XCTestCase {
     await SearchViewModelURLProtocol.stub.reset()
     service.baseURLForTesting = "http://search-tests.local"
     configureSuperUserSearchSession(service)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.1.2")
     // EOF 无 done = 连接异常；丢弃流中部分结果，改走普通搜索端点。
-    await SearchViewModelURLProtocol.stub.setStreamTermination(.eof, forQuery: "cut")
+    await SearchViewModelURLProtocol.stub.setStreamTermination(.eof, forQuery: "Star:Trek")
 
     let viewModel = SearchViewModel(apiService: service)
     viewModel.searchType = .resource
-    viewModel.query = "cut"
+    viewModel.query = "Star:Trek"
 
     await viewModel.autoSearch()
     let deadline = Date().addingTimeInterval(2)
@@ -4594,6 +4595,8 @@ extension SearchViewModelTests {
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.10")
     let model = SearchViewModel(apiService: service)
     model.searchType = .subtitle
+    // 旧版 RSS 列表不含这些站点时，仍按已提交的 ID 显示摘要。
+    model.siteFilter.siteScope = SearchSiteScope(sites: [], range: .subscription)
     model.siteFilter.selectedSites = [3]
     model.query = "甲片"
     await model.submitCurrentSearch()
@@ -5017,15 +5020,7 @@ private final class CancelledStreamSearchService: APIService {
     AsyncThrowingStream { $0.finish(throwing: CancellationError()) }
   }
 
-  override func searchResources(
-    keyword: String,
-    type: String?,
-    area: String?,
-    title: String?,
-    year: String?,
-    season: Int?,
-    sites: String?
-  ) async throws -> [Context] {
+  override func searchResources(_ query: ResourceSearchQuery) async throws -> [Context] {
     didFallback = true
     throw CancellationError()
   }
@@ -5043,15 +5038,7 @@ private final class FallbackCancelledSearchService: APIService {
     AsyncThrowingStream { $0.finish() }
   }
 
-  override func searchResources(
-    keyword: String,
-    type: String?,
-    area: String?,
-    title: String?,
-    year: String?,
-    season: Int?,
-    sites: String?
-  ) async throws -> [Context] {
+  override func searchResources(_ query: ResourceSearchQuery) async throws -> [Context] {
     didFallback = true
     throw CancellationError()
   }

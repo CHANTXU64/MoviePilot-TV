@@ -91,8 +91,7 @@ struct MediaServerPosterCard: View {
         if navigationCoordinator.canViewDetails {
           LibraryRecognitionButton(viewModel: viewModel, item: item, server: server, origin: origin)
         }
-        let input = LibraryRecognitionInput(item)
-        MediaServerSearchMenuItems(info: MediaInfo(title: input.title, type: input.type, year: input.year))
+        MediaServerSearchMenuItems(viewModel: viewModel, item: item, server: server, origin: origin)
       }
     }
   }

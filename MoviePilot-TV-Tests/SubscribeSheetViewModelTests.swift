@@ -2611,6 +2611,37 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     return withSlash + withoutSlash
   }
 
+  func testNewSubscriptionSurfacesRejectionAndKeepsUnknownReceiptSeparate() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SubscribeSheetServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://subscribe-sheet-tests.local"
+    configureSubscriber(service)
+    for (response, expected) in [
+      (#"{"success":false,"message_i18n":"  站点无权限  ","message":"forbidden"}"#, "站点无权限"),
+      (#"{"success":false,"message_i18n":" ","message":"已存在"}"#, "已存在"),
+      (#"{"success":false,"message":"https://service.local/?token=hidden"}"#, "订阅准备失败，请重试。"),
+      (#"{"message":"已存在"}"#, APIError.unconfirmedWriteText),
+    ] {
+      await stubCreate(tmdbID: 123490, existingList: "[]", returnedID: 830, readBack: "{}")
+      for path in ["/api/v1/subscribe", "/api/v1/subscribe/"] {
+        await SubscribeSheetURLProtocol.stub.respond(method: "POST", path: path, json: response)
+      }
+      let model = SubscribeSheetViewModel(
+        subscribe: Subscribe(name: "测试订阅", type: "电视剧", season: 1, tmdbid: 123490),
+        isNewSubscription: true, apiService: service)
+      let loaded = await model.loadData()
+      XCTAssertFalse(loaded)
+      XCTAssertEqual(model.loadErrorMessage, expected)
+      XCTAssertEqual(model.mustClose, expected == APIError.unconfirmedWriteText)
+      XCTAssertNil(model.subscribe.id)
+      let submitted = await postCount()
+      XCTAssertEqual(submitted, 1)
+    }
+  }
+
   func testCreateReturningAnExistingSubscriptionEditsItWithoutPausingOrRollingBack() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }

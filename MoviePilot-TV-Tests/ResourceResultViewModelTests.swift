@@ -180,23 +180,23 @@ final class ResourceResultViewModelTests: XCTestCase {
       "allow-all", apiService: service)
     defer { filterSnapshot.restore() }
 
-    await ResourceResultViewModelURLProtocol.stub.setStreamFailure(forKeyword: "fallback")
+    await ResourceResultViewModelURLProtocol.stub.setStreamFailure(forKeyword: "Star:Trek")
     await ResourceResultViewModelURLProtocol.stub.setFallbackResults(
       [resourceContextJSON(title: "Fallback Result")],
-      forKeyword: "fallback"
+      forKeyword: "Star:Trek"
     )
     await ResourceResultViewModelURLProtocol.stub.setCustomFilterGate(ResourceResultAsyncGate())
 
-    let viewModel = ResourceResultViewModel(keyword: "fallback", apiService: service)
+    let viewModel = ResourceResultViewModel(keyword: "Star:Trek", apiService: service)
     await viewModel.search()
 
     try await withTimeout("resource stream request to fail into fallback") {
       await ResourceResultViewModelURLProtocol.stub.waitForRequest(
-        path: "/api/v1/search/title/stream", keyword: "fallback")
+        path: "/api/v1/search/title/stream", keyword: "Star:Trek")
     }
     try await withTimeout("fallback resource request to start") {
       await ResourceResultViewModelURLProtocol.stub.waitForRequest(
-        path: "/api/v1/search/title", keyword: "fallback")
+        path: "/api/v1/search/title", keyword: "Star:Trek")
     }
     try await withTimeout("fallback result to enter async filtering") {
       await ResourceResultViewModelURLProtocol.stub.waitForRequest(
@@ -811,15 +811,7 @@ private final class CancelledStreamResourceService: APIService {
     return AsyncThrowingStream { $0.finish(throwing: CancellationError()) }
   }
 
-  override func searchResources(
-    keyword: String,
-    type: String?,
-    area: String?,
-    title: String?,
-    year: String?,
-    season: Int?,
-    sites: String?
-  ) async throws -> [Context] {
+  override func searchResources(_ query: ResourceSearchQuery) async throws -> [Context] {
     didFallback = true
     throw CancellationError()
   }
@@ -839,15 +831,7 @@ private final class FallbackCancelledResourceService: APIService {
     return AsyncThrowingStream { $0.finish() }
   }
 
-  override func searchResources(
-    keyword: String,
-    type: String?,
-    area: String?,
-    title: String?,
-    year: String?,
-    season: Int?,
-    sites: String?
-  ) async throws -> [Context] {
+  override func searchResources(_ query: ResourceSearchQuery) async throws -> [Context] {
     didFallback = true
     throw CancellationError()
   }

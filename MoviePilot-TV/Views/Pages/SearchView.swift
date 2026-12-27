@@ -198,7 +198,8 @@ struct SearchView: View {
       Button {
         Task { await viewModel.submitCurrentSearch() }
       } label: {
-        Label(viewModel.searchType.submitTitle, systemImage: AppSymbol.search)
+        Label(viewModel.isWaitingForSearchSites ? "正在加载站点…" : viewModel.searchType.submitTitle,
+          systemImage: AppSymbol.search)
       }
       .disabled(!viewModel.canSubmitSearch)
 
@@ -417,6 +418,7 @@ struct SearchView: View {
         termChips(terms) { term in
           Task { await viewModel.applyRecentSearch(term) }
         }
+        .disabled(viewModel.isWaitingForSearchSites)
       }
       .frame(maxWidth: .infinity)
       .padding(.top, 24)

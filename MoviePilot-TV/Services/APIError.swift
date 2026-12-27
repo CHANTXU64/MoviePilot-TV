@@ -240,6 +240,40 @@ extension APIError {
     return prefix + VerificationFailure(reason: reason, underlying: cause).localizedDescription
   }
 
+  /// 订阅创建、复用和重新订阅只展示明确的业务拒绝。地址、凭据及技术详情不进入面板或通知。
+  static func subscriptionFailureText(_ error: Error?, fallback: String, forkTitle: String? = nil) -> String {
+    guard case APIError.serverMessage(let message)? = error else {
+      return failureText(error, fallback: fallback, prefix: forkTitle.map { "复用订阅《\($0)》时，" } ?? "")
+    }
+    guard let reason = trimmedNonEmpty([message]),
+      reason.range(of: #"(?i)://|[?&]\S+=|token|cookie|authorization|bearer|pass(word|key)|api[_-]?key|secret|密码|密钥|<html|traceback"#,
+        options: .regularExpression) == nil
+    else { return fallback }
+    return forkTitle.map { "复用订阅《\($0)》失败。\(reason)" } ?? reason
+  }
+
+  /// 只记录错误类别和数值码。底层描述可能包含请求地址、授权信息或服务端正文。
+  static func diagnosticCategory(_ error: Error) -> String {
+    switch error {
+    case let verification as VerificationFailure:
+      return "VerificationFailure / " + diagnosticCategory(verification.underlying)
+    case let recovery as AuthenticationRecoveryFailure:
+      return "AuthenticationRecoveryFailure / " + diagnosticCategory(recovery.underlying)
+    case APIError.httpStatus(let code, _, _), APIError.confirmedForbidden(let code, _),
+      APIError.authenticationChallenge(let code, _):
+      return "HTTP \(code)"
+    case APIError.networkError(let cause):
+      return "network / " + diagnosticCategory(cause)
+    case is DecodingError, APIError.decodingError: return "DecodingError"
+    case APIError.serverMessage: return "serverMessage"
+    case APIError.invalidResponse: return "invalidResponse"
+    case APIError.requestRejected: return "requestRejected"
+    case let urlError as URLError: return "URLError \(urlError.code.rawValue)"
+    case let apiError as APIError: return "APIError / \(WriteFailure(apiError))"
+    default: return String(describing: type(of: error))
+    }
+  }
+
   /// 读取或核对失败的提示。临时失败按原因说明，其余用调用方的说法。
   static func readFailureText(_ error: Error?, fallback: String, prefix: String = "") -> String {
     guard let text = readFailureReason(error) else { return fallback }

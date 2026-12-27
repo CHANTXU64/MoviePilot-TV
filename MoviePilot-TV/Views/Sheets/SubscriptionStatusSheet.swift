@@ -258,7 +258,9 @@ struct SubscriptionStatusSheet: View {
       } catch is CancellationError {
         return
       } catch {
-        failure = APIError.failureText(error, fallback: failureText)
+        failure = action == .resubscribe
+          ? APIError.subscriptionFailureText(error, fallback: failureText)
+          : APIError.failureText(error, fallback: failureText)
       }
     }
   }

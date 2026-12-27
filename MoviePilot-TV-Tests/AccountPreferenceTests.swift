@@ -118,7 +118,7 @@ extension SystemSessionBehaviorTests {
     XCTAssertNil(UserDefaults.standard.object(forKey: legacyKey))
   }
 
-  func testSystemViewModelSiteLoadSuccessEmptyClearsStaleDefaultSites() async throws {
+  func testSystemViewModelSiteLoadSuccessEmptyDoesNotTurnDefaultIntoAllSites() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SiteListURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SiteListURLProtocol.self) }
 
@@ -145,7 +145,8 @@ extension SystemSessionBehaviorTests {
     await viewModel.loadSites()
 
     XCTAssertTrue(viewModel.availableSites.isEmpty)
-    XCTAssertTrue(viewModel.defaultSearchSites.isEmpty)
+    XCTAssertEqual(viewModel.defaultSearchSites, [1])
+    XCTAssertTrue(viewModel.needsSiteSelection([1]))
     XCTAssertNil(viewModel.siteLoadError)
   }
 
@@ -233,7 +234,7 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(SystemViewModel.currentDefaultSubtitleSearchSites(apiService: service), [4])
   }
 
-  func testSiteFilterViewModelSiteLoadSuccessEmptyClearsStaleSelection() async throws {
+  func testSiteFilterViewModelSiteLoadSuccessEmptyDoesNotTurnSelectionIntoAllSites() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SiteListURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SiteListURLProtocol.self) }
 
@@ -255,7 +256,8 @@ extension SystemSessionBehaviorTests {
     await viewModel.loadSites()
 
     XCTAssertTrue(viewModel.availableSites.isEmpty)
-    XCTAssertEqual(viewModel.selectedSites, [])
+    XCTAssertEqual(viewModel.selectedSites, [1])
+    XCTAssertEqual(viewModel.siteQuery(for: .resource), .needsSelection)
   }
 }
 

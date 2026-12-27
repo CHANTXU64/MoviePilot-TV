@@ -2,6 +2,9 @@ import SwiftUI
 import Combine
 
 extension Notification.Name {
+  static let searchTargetUnavailable = Notification.Name("searchTargetUnavailable")
+  static let searchSitesLoading = Notification.Name("searchSitesLoading")
+  static let searchSitesUnavailable = Notification.Name("searchSitesUnavailable")
   static let detailAccessDenied = Notification.Name("detailAccessDenied")
 }
 
@@ -83,6 +86,24 @@ class NotificationManager: ObservableObject {
         case .expiredCredentials: "登录已失效，本机登录信息未能清除。请重新登录或移除账号。"
         }
         self?.show(message: message, type: .error)
+      }
+      .store(in: &cancellables)
+
+    manager.notifications(.searchTargetUnavailable)
+      .sink { [weak self] _ in
+        self?.show(message: "未能识别媒体，也没有可用于搜索的片名。", type: .warning)
+      }
+      .store(in: &cancellables)
+
+    manager.notifications(.searchSitesLoading)
+      .sink { [weak self] _ in
+        self?.show(message: "正在加载站点，请稍后再按一次搜索。", type: .info, duration: 2)
+      }
+      .store(in: &cancellables)
+
+    manager.notifications(.searchSitesUnavailable)
+      .sink { [weak self] _ in
+        self?.show(message: "指定的站点已停用或不可用，请重新选择搜索站点或修改默认站点。", type: .warning)
       }
       .store(in: &cancellables)
 

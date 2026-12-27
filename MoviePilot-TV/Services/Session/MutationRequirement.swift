@@ -46,7 +46,7 @@ nonisolated enum MutationRequirement: Sendable, Equatable {
   case fixed
   case subscription
   case subscriptionIdentity
-  case confirmedDownload
+  case v3Download
   case downloadScope
   case episodeTrial
   case transfer(reflink: Bool, storage: Bool)
@@ -81,8 +81,8 @@ nonisolated enum MutationRequirement: Sendable, Equatable {
         let minimum = SubscribeIdentityResetConfirmation.minimumBackendVersion
         guard original.supportsReading(minimum) == current.confirmedSupports(minimum) else { throw BackendChanged.server }
       }
-    case .confirmedDownload:
-      guard current.confirmedSupports(AddDownloadViewModel.unrecognizedConfirmationMinimumBackendVersion)
+    case .v3Download:
+      guard current.confirmedSupports(AddDownloadViewModel.v3DownloadMinimumVersion)
       else { throw BackendChanged.server }
     case .downloadScope:
       // 首次确认也可能把本人的任务扩大到全部任务，不能沿用原选择。

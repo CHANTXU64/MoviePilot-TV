@@ -188,22 +188,22 @@ final class SessionAccountOwnershipTests: XCTestCase {
       await stub.respond("/system/global", status: 503)
       _ = try? await api.fetchSettings()
       XCTAssertNil(api.backendVersion.confirmed)
-      XCTAssertEqual(filter.sitesString, "9")
+      XCTAssertEqual(filter.siteQuery(for: .resource), .sites("9"))
       filter.selectedSites = [9]
       await filter.loadSites()
       XCTAssertEqual(filter.availableSites.map(\.id), [1])
       XCTAssertEqual(filter.selectedSites, [9])
-      XCTAssertEqual(filter.sitesString(for: .subtitle), "9")
+      XCTAssertEqual(filter.siteQuery(for: .subtitle), .sites("9"))
       filter.selectedSites = []
-      XCTAssertEqual(filter.sitesString, "1")
+      XCTAssertEqual(filter.siteQuery(for: .resource), .sites("1"))
       filter.selectedSites = nil
-      XCTAssertEqual(filter.sitesString(for: .resource), "9")
-      XCTAssertEqual(filter.sitesString(for: .subtitle), "8")
+      XCTAssertEqual(filter.siteQuery(for: .resource), .sites("9"))
+      XCTAssertEqual(filter.siteQuery(for: .subtitle), .sites("8"))
 
       let handler = MediaActionHandler(apiService: api)
       let media = MediaInfo(tmdb_id: 550, title: "A", type: "电影")
-      let resource = await handler.searchResourcesTargetUsingDefaultSites(for: media)
-      let subtitle = await handler.subtitleSearchRequestUsingDefaultSites(for: media)
+      let resource = await handler.searchResourcesTargetUsingDefaultSites(for: media, source: nil)
+      let subtitle = await handler.subtitleSearchRequestUsingDefaultSites(for: media, source: nil)
       XCTAssertEqual(resource?.sites, "9")
       XCTAssertEqual(subtitle?.sites, "8")
       await settings.loadSites()
@@ -213,14 +213,83 @@ final class SessionAccountOwnershipTests: XCTestCase {
       await stub.respond("/system/global", json: basic)
       await api.verifyAccount()
       XCTAssertNotNil(api.backendVersion.confirmed)
-      XCTAssertEqual(filter.sitesString, "9", "补核成功不能让之前的列表变成完整配置")
+      XCTAssertEqual(filter.siteQuery(for: .resource), .sites("9"), "补核成功不能让之前的列表变成完整配置")
       filter.selectedSites = [1, 9]
       await filter.loadSites()
       XCTAssertEqual(filter.selectedSites, [1])
       await settings.loadSites()
-      XCTAssertEqual(settings.defaultSearchSites, [])
-      XCTAssertEqual(settings.defaultSubtitleSearchSites, [])
+      XCTAssertEqual(settings.defaultSearchSites, [9])
+      XCTAssertEqual(settings.defaultSubtitleSearchSites, [8])
+      XCTAssertTrue(settings.needsSiteSelection([9]))
     }
+  }
+
+  func testReenabledSitesRejoinDefaultAndPageSearchesWithoutReselection() async throws {
+    let manager = try await login()
+    let api = manager.current
+    let settings = SystemViewModel(apiService: api)
+    settings.defaultSearchSites = [1, 3, 9]
+    settings.defaultSubtitleSearchSites = [1, 3]
+    let filter = SiteFilterViewModel(apiService: api)
+    filter.selectedSites = [1, 3, 9]
+
+    for active in [false, true] {
+      await stub.respond("/site", json: #"""
+        [{"id":1,"name":"一","domain":"one.local","is_active":true},
+         {"id":3,"name":"三","domain":"three.local","is_active":\#(active)}]
+        """#)
+      await settings.loadSites()
+      await filter.loadSites()
+      XCTAssertEqual(settings.siteChoiceScope.range, .all)
+      XCTAssertEqual(settings.defaultSearchSites, [1, 3])
+      XCTAssertEqual(settings.defaultSubtitleSearchSites, [1, 3])
+      XCTAssertEqual(filter.selectedSites, [1, 3])
+      let expected: SearchSiteScope.Query = .sites(active ? "1,3" : "1")
+      XCTAssertEqual(filter.submission(for: .resource), expected)
+      let defaults = SiteFilterViewModel(apiService: api)
+      await defaults.loadSites()
+      XCTAssertEqual(defaults.submission(for: .resource), expected)
+      XCTAssertEqual(defaults.submission(for: .subtitle), expected)
+    }
+  }
+
+  func testEditingOtherSitesKeepsDisabledDefaultsAndPageChoicesUntilExplicitCleanup() async throws {
+    let manager = try await login()
+    let api = manager.current
+    let settings = SystemViewModel(apiService: api)
+    settings.defaultSearchSites = [1, 2, 3]
+    settings.defaultSubtitleSearchSites = [1, 3]
+    let filter = SiteFilterViewModel(apiService: api)
+    filter.selectedSites = [1, 2, 3]
+
+    func loadSites(thirdActive: Bool) async {
+      await stub.respond("/site", json: #"""
+        [{"id":1,"name":"一","domain":"one.local","is_active":true},
+         {"id":2,"name":"二","domain":"two.local","is_active":true},
+         {"id":3,"name":"三","domain":"three.local","is_active":\#(thirdActive)}]
+        """#)
+      await settings.loadSites()
+      await filter.loadSites()
+    }
+
+    await loadSites(thirdActive: false)
+    settings.defaultSearchSites.remove(2)
+    settings.defaultSubtitleSearchSites.insert(2)
+    filter.selectedSites = filter.editedSelection([1, 3])
+    XCTAssertEqual(settings.defaultSearchSites, [1, 3])
+    XCTAssertEqual(settings.defaultSubtitleSearchSites, [1, 2, 3])
+    XCTAssertEqual(filter.selectedSites, [1, 3])
+    XCTAssertEqual(filter.submission(for: .resource), .sites("1"))
+    XCTAssertEqual(settings.siteChoiceScope.resolve(settings.defaultSubtitleSearchSites), .sites("1,2"))
+
+    // 用户明确清理字幕站点，资源偏好和页面临时选择不受影响。
+    settings.defaultSubtitleSearchSites = try XCTUnwrap(
+      settings.siteChoiceScope.visibleSelection(settings.defaultSubtitleSearchSites))
+    await loadSites(thirdActive: true)
+    XCTAssertEqual(filter.submission(for: .resource), .sites("1,3"))
+    filter.selectedSites = nil
+    XCTAssertEqual(filter.submission(for: .resource), .sites("1,3"))
+    XCTAssertEqual(filter.submission(for: .subtitle), .sites("1,2"))
   }
 
   func testPendingOwnerKeepsSelectedSitesEvenWithConfirmedVersion() async throws {
@@ -233,7 +302,18 @@ final class SessionAccountOwnershipTests: XCTestCase {
     await filter.loadSites()
     XCTAssertEqual(filter.siteScope.range, .enabled)
     XCTAssertEqual(filter.selectedSites, [9])
-    XCTAssertEqual(filter.sitesString, "9")
+    XCTAssertEqual(filter.siteQuery(for: .resource), .sites("9"))
+
+    await stub.respond("/site", json: #"[{"id":1,"name":"启用","is_active":true},{"id":2,"name":"停用","is_active":false}]"#)
+    filter.selectedSites = [2, 9]
+    await filter.loadSites()
+    XCTAssertEqual(filter.selectedSites, [2, 9])
+    XCTAssertEqual(filter.siteQuery(for: .resource), .sites("2,9"))
+    filter.selectedSites = [2]
+    XCTAssertEqual(filter.siteQuery(for: .resource), .needsSelection)
+    filter.selectedSites = filter.editedSelection([1, 2, 9])
+    XCTAssertEqual(filter.selectedSites, [1, 9])
+    XCTAssertEqual(filter.submission(for: .resource), .sites("1,9"))
   }
 
   func testSiteResponseCannotClipSelectionAcrossVersionVerification() async throws {
@@ -286,8 +366,8 @@ final class SessionAccountOwnershipTests: XCTestCase {
       XCTAssertNil(filter.siteLoadError)
       XCTAssertEqual(filter.siteScope.range, .subscription)
       XCTAssertEqual(filter.availableSites.map(\.id), [1])
-      XCTAssertEqual(filter.sitesString, "2")
-      XCTAssertNil(filter.siteScope.query(for: []))
+      XCTAssertEqual(filter.siteQuery(for: .resource), .sites("2"))
+      XCTAssertEqual(filter.siteScope.resolve([]), .sites(nil))
       let paths = await stub.requestPaths().filter { $0.contains("/site") || $0.hasSuffix("/user/current") }
       let probe = status == 403 ? ["/api/v1/user/current"] : []
       XCTAssertEqual(paths, ["/api/v1/site"] + probe + ["/api/v1/site/rss"])
@@ -317,7 +397,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
       await load.value
 
       XCTAssertEqual(manager.current.token, "viewer-renewed", detail)
-      XCTAssertEqual(filter.sitesString, "2", detail)
+      XCTAssertEqual(filter.siteQuery(for: .resource), .sites("2"), detail)
       let siteCalls = await stub.calls(under: "/site")
       if expectsFallback {
         XCTAssertNil(filter.siteLoadError, detail)
@@ -341,7 +421,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
       filter.selectedSites = [2]
       await filter.loadSites()
       XCTAssertEqual(filter.siteScope.range, .unavailable)
-      XCTAssertEqual(filter.sitesString, "2")
+      XCTAssertEqual(filter.siteQuery(for: .resource), .sites("2"))
       XCTAssertNotNil(filter.siteLoadError)
       if status == 503 { XCTAssertEqual(filter.siteLoadError, "服务器暂时不可用，请稍后再试") }
       let probes = await count("/user/current")
@@ -380,7 +460,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
       await filter.loadSites()
       XCTAssertEqual(filter.siteLoadError, message, "status \(status)")
       XCTAssertEqual(filter.siteScope.range, .enabled)
-      XCTAssertEqual(filter.sitesString, "2")
+      XCTAssertEqual(filter.siteQuery(for: .resource), .sites("2"))
     }
     let rss = await count("/site/rss")
     XCTAssertEqual(rss, 0)

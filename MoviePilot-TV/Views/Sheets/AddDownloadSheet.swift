@@ -41,7 +41,7 @@ struct AddDownloadSheet: View {
     .task {
       await viewModel.loadData()
     }
-    .task { await sources.load() }
+    .task { if viewModel.canEditVideoIdentity { await sources.load() } }
     .cancelOnExternalNavigation()
     .alert(
       "无法识别媒体信息",
@@ -104,20 +104,30 @@ struct AddDownloadSheet: View {
           unavailableMessage: settingsUnavailableMessage
         )
 
-        SheetPicker(
-          title: "媒体类型",
-          selection: $viewModel.mediaType,
-          options: [
-            PickerOption(title: "自动", value: ""),
-            PickerOption(title: "电影", value: "电影"),
-            PickerOption(title: "电视剧", value: "电视剧"),
-          ],
-          unavailableMessage: viewModel.isSubmitting ? "正在添加…" : nil
-        )
+        if let media = viewModel.media {
+          LabeledContent("关联媒体", value: media.resourceSearchTitle ?? "未提供片名")
+            .lineLimit(2)
+          if let identity = media.identity {
+            let source = MediaSearchSource(rawValue: identity.source)?.title ?? identity.source
+            LabeledContent("\(source) ID", value: identity.mediaId)
+              .lineLimit(2)
+              .truncationMode(.middle)
+          }
+        } else if viewModel.canEditVideoIdentity {
+          SheetPicker(
+            title: "媒体类型",
+            selection: $viewModel.mediaType,
+            options: [
+              PickerOption(title: "自动", value: ""),
+              PickerOption(title: "电影", value: "电影"),
+              PickerOption(title: "电视剧", value: "电视剧"),
+            ],
+            unavailableMessage: viewModel.isSubmitting ? "正在添加…" : nil
+          )
+        }
 
-        // 平时面板保持短：类型为「自动」时不需要来源和 ID。
-        // 已带入 ID 时照样显示，提交的值不能藏起来。
-        if showsManualMediaFields {
+        // 影视类型为「自动」但已带入 ID 时照样显示，提交的值不能藏起来。
+        if viewModel.showsManualMediaFields {
           SheetPicker(
             title: "媒体来源",
             selection: Binding(get: { viewModel.mediaSource }, set: viewModel.selectMediaSource),
@@ -133,7 +143,7 @@ struct AddDownloadSheet: View {
           ) { mediaId, media in
             viewModel.selectManualMedia(media, mediaId: mediaId)
           }
-          .disabled(viewModel.mediaType.isEmpty || viewModel.isSubmitting)
+          .disabled(viewModel.isSubmitting)
         }
       }
 
@@ -179,10 +189,6 @@ struct AddDownloadSheet: View {
     viewModel.isSubmitting ? "正在添加…" : (viewModel.isLoading ? "正在加载…" : nil)
   }
 
-  private var showsManualMediaFields: Bool {
-    !viewModel.mediaType.isEmpty || !viewModel.mediaId.trimmingCharacters(in: .whitespaces).isEmpty
-  }
-
   // MARK: - 资源信息
 
   /// 标题是种子标题，下面是副标题（取值和资源卡一致：识别副标题 → 种子描述）；比卡片多显示几行。
@@ -200,6 +206,12 @@ struct AddDownloadSheet: View {
       SheetInfoTag(systemImage: AppSymbol.size, text: torrent.size.formattedBytes())
       if let pubdate = MediaIdentifier.normalizedString(torrent.pubdate) {
         SheetInfoTag(systemImage: AppSymbol.time, text: pubdate.toRelativeDateString())
+      }
+      if torrent.hit_and_run == true {
+        SheetInfoTag(systemImage: AppSymbol.uploads, text: "需保种 (H&R)", tint: .orange)
+      }
+      if let remaining = torrent.promotionTimeLabel {
+        SheetInfoTag(systemImage: AppSymbol.time, text: remaining)
       }
       if let seeders = torrent.seeders {
         SheetInfoTag(

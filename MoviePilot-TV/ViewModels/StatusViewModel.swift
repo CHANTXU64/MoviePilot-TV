@@ -65,6 +65,7 @@ class StatusViewModel: ObservableObject {
       else { return }
       hasCompletedInitialLoad = true
       refreshFailureReason = APIError.readFailureReason(error, retry: "正在自动重试")
+        ?? "更新失败，正在自动重试"
       Logger.error("Error fetching dashboard data: \(error)")
     }
   }

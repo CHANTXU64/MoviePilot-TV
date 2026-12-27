@@ -364,19 +364,32 @@ class SystemViewModel: ObservableObject {
   // MARK: - 站点设置
   private let siteFilter: SiteFilterViewModel
   var availableSites: [Site] { siteFilter.availableSites }
+  var siteChoiceScope: SearchSiteScope {
+    isLoadingSites || siteLoadError != nil ? .unavailable : siteFilter.siteScope
+  }
+  func siteChoiceLabel(_ ids: Set<Int>) -> String { siteFilter.siteScope.selectionLabel(ids) }
+  func needsSiteSelection(_ ids: Set<Int>) -> Bool { siteFilter.siteScope.resolve(ids) == .needsSelection }
   var isLoadingSites: Bool { siteFilter.isLoadingSites }
   var siteLoadError: String? { siteFilter.siteLoadError }
 
   /// 资源搜索默认站点（按当前账号分区）
   var defaultSearchSites: Set<Int> {
     get { apiService.accountData.intSet(for: .defaultSearchSites) }
-    set { apiService.accountData.setIntSet(newValue, for: .defaultSearchSites, policy: .userIntent) }
+    set {
+      apiService.accountData.setIntSet(
+        siteChoiceScope.normalized(newValue, replacing: self.defaultSearchSites),
+        for: .defaultSearchSites, policy: .userIntent)
+    }
   }
 
   /// 字幕搜索默认站点。和资源搜索分开保存，避免资源站点把字幕搜索带空。
   var defaultSubtitleSearchSites: Set<Int> {
     get { apiService.accountData.intSet(for: .defaultSubtitleSearchSites) }
-    set { apiService.accountData.setIntSet(newValue, for: .defaultSubtitleSearchSites, policy: .userIntent) }
+    set {
+      apiService.accountData.setIntSet(
+        siteChoiceScope.normalized(newValue, replacing: self.defaultSubtitleSearchSites),
+        for: .defaultSubtitleSearchSites, policy: .userIntent)
+    }
   }
 
   /// 聚合搜索默认来源（按当前账号分区）；nil 表示沿用后端设置。
@@ -630,36 +643,24 @@ class SystemViewModel: ObservableObject {
       .flatMap(MediaSearchSource.init(rawValue:))
   }
 
-  /// 获取已按当前可用站点清理后的资源搜索默认站点字符串。
-  static func normalizedDefaultSearchSitesString(
-    apiService: APIService
-  ) async -> String? {
-    await resolvedDefaultSearchSitesString(preference: .defaultSearchSites, apiService: apiService)
-  }
-
-  /// 获取已按当前可用站点清理后的字幕搜索默认站点字符串。
-  static func normalizedDefaultSubtitleSearchSitesString(
-    apiService: APIService
-  ) async -> String? {
-    await resolvedDefaultSearchSitesString(preference: .defaultSubtitleSearchSites, apiService: apiService)
-  }
-
-  private static func resolvedDefaultSearchSitesString(
-    preference: AccountPreferenceID, apiService: APIService
-  ) async -> String? {
+  /// 快捷入口与搜索页面共享站点解析规则。页面已经离开时不向新页面发送提示。
+  static func defaultSiteQuery(
+    for preference: SiteFilterViewModel.Preference, apiService: APIService
+  ) async -> SearchSiteScope.Query? {
     guard apiService.accessPolicy.canSearchResources else { return nil }
     let snapshot = apiService.sessionSnapshot()
-    let selection = apiService.accountData.intSet(for: preference)
+    let selection = preference == .resource
+      ? currentDefaultSearchSites(apiService: apiService) : currentDefaultSubtitleSearchSites(apiService: apiService)
     do {
       let scope = try await apiService.fetchSearchableSites()
       guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return nil }
-      return scope.query(for: scope.normalized(selection))
+      return scope.resolve(selection)
     } catch is CancellationError {
       return nil
     } catch {
       guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return nil }
       Logger.error("[SystemViewModel] 加载默认搜索站点失败: \(error)")
-      return SearchSiteScope.unavailable.query(for: selection)
+      return SearchSiteScope.unavailable.resolve(selection)
     }
   }
 

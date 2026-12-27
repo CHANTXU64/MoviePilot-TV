@@ -1074,7 +1074,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     let item = try XCTUnwrap(viewModel.continueWatching.first)
 
     // 这台服务器没有配置，读不到条目。
-    let info = await viewModel.continueWatchingMediaInfo(for: item, server: "jellyfin")
+    let info = await viewModel.mediaServerSearchInfo(for: item, server: "jellyfin")
     XCTAssertNil(info?.tmdb_id)
     XCTAssertEqual(info?.title, "某片")
     XCTAssertEqual(info?.year, "2024")
@@ -1138,7 +1138,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     service.mediaServerConfigCache.invalidateAll()
     let gate = DispatchSemaphore(value: 0)
     HomeContinueWatchingURLProtocol.stub.gateNextConfigRead(gate)
-    let pending = Task { await viewModel.continueWatchingMediaInfo(for: item, server: "jellyfin") }
+    let pending = Task { await viewModel.mediaServerSearchInfo(for: item, server: "jellyfin") }
     try await waitUntil { Self.configReads() > configReadsBefore }
     switchAccount(from: service)
     gate.signal()

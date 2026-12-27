@@ -301,14 +301,15 @@ class SubscribeSheetViewModel: ObservableObject {
         return false
       } catch {
         guard canPublishLoadResult(from: sessionSnapshot) else { return false }
-        Logger.error("Failed to prepare a new subscription: \(error)")
+        let cause = (error as? PreparationWriteFailure)?.cause ?? error
+        Logger.error("订阅准备失败（\(APIError.diagnosticCategory(cause))）")
         canRetryLoad = subscribe.id == nil || currentCreatedSubscriptionReceipt() != nil
         let fallback = canRetryLoad ? "订阅准备失败，请重试。" : "订阅没有准备完成，请关闭后重新打开。"
         if let write = error as? PreparationWriteFailure {
           if createdSubscriptionReceipt == nil, APIError.WriteFailure(write.cause) == .unknown {
             canRetryLoad = false
           }
-          loadErrorMessage = APIError.failureText(write.cause, fallback: fallback)
+          loadErrorMessage = APIError.subscriptionFailureText(write.cause, fallback: fallback)
         } else {
           loadErrorMessage = APIError.readFailureText(error, fallback: fallback)
         }

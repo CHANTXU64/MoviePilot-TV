@@ -1517,7 +1517,7 @@ struct SystemView: View {
     siteChoicePage(
       "资源搜索站点",
       selected: viewModel.defaultSearchSites,
-      selectAll: { viewModel.defaultSearchSites = [] },
+      setSelection: { viewModel.defaultSearchSites = $0 },
       toggle: toggleDefaultSearchSite,
       allFocus: .allSites,
       siteFocus: { .site($0) }
@@ -1528,7 +1528,7 @@ struct SystemView: View {
     siteChoicePage(
       "字幕搜索站点",
       selected: viewModel.defaultSubtitleSearchSites,
-      selectAll: { viewModel.defaultSubtitleSearchSites = [] },
+      setSelection: { viewModel.defaultSubtitleSearchSites = $0 },
       toggle: toggleDefaultSubtitleSearchSite,
       allFocus: .allSubtitleSites,
       siteFocus: { .subtitleSite($0) }
@@ -1538,13 +1538,13 @@ struct SystemView: View {
   private func siteChoicePage(
     _ title: String,
     selected: Set<Int>,
-    selectAll: @escaping () -> Void,
+    setSelection: @escaping (Set<Int>) -> Void,
     toggle: @escaping (Int) -> Void,
     allFocus: SystemSettingsFocus,
     siteFocus: @escaping (Int) -> SystemSettingsFocus
   ) -> some View {
     section(title) {
-      Button(action: selectAll) {
+      Button { setSelection([]) } label: {
         row("全部站点", value: selected.isEmpty ? "已选择" : nil)
       }
       .focused($focusedItem, equals: allFocus)
@@ -1561,6 +1561,22 @@ struct SystemView: View {
           .foregroundStyle(.secondary)
       }
 
+      if viewModel.needsSiteSelection(selected) {
+        row("指定站点不可用", value: "请重新选择站点").foregroundStyle(.orange)
+      }
+      let scope = viewModel.siteChoiceScope
+      ForEach(scope.hiddenSelections(selected), id: \.id) { site in
+        row(site.label, value: "已选择").foregroundStyle(.secondary)
+      }
+      if let visible = scope.visibleSelection(selected) {
+        Button {
+          setSelection(visible)
+          let first = viewModel.availableSites.first { visible.contains($0.id) }
+          moveFocus(to: first.map { siteFocus($0.id) } ?? allFocus)
+        } label: {
+          row("仅保留已选的启用站点", value: "\(visible.count) 个")
+        }
+      }
       ForEach(viewModel.availableSites, id: \.id) { site in
         Button {
           toggle(site.id)
@@ -2346,24 +2362,11 @@ struct SystemView: View {
   }
 
   private var siteButtonLabel: String {
-    siteChoiceLabel(viewModel.defaultSearchSites)
+    viewModel.siteChoiceLabel(viewModel.defaultSearchSites)
   }
 
   private var subtitleSiteButtonLabel: String {
-    siteChoiceLabel(viewModel.defaultSubtitleSearchSites)
-  }
-
-  private func siteChoiceLabel(_ sites: Set<Int>) -> String {
-    if sites.isEmpty {
-      return "全部站点"
-    } else if sites.count == 1 {
-      if let site = viewModel.availableSites.first(where: { sites.contains($0.id) }) {
-        return site.name
-      }
-      return "1 个站点"
-    } else {
-      return "\(sites.count) 个站点"
-    }
+    viewModel.siteChoiceLabel(viewModel.defaultSubtitleSearchSites)
   }
 
   private var mediaSourceButtonLabel: String {

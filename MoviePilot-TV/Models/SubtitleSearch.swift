@@ -8,7 +8,7 @@ struct SubtitleSearchRequest: Hashable {
   }
 
   let kind: Kind
-  let sites: String?
+  var sites: String?
   let displayTitle: String?
   let mediaInfo: MediaInfo?
 

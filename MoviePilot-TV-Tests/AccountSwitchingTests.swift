@@ -768,6 +768,24 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(launch().storedUsername, "auth+alias")
   }
 
+  func testAddAccountRejectsQueryAndFragmentWithoutReplacingCurrentAccount() async throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let original = try login(manager, id: 1)
+    let client = manager.current
+    await stub.reset()
+    for suffix in ["/mp?lang=zh", "/mp/#/dashboard", "/mp?lang=%FF", "/mp#%FF"] {
+      do {
+        try await accounts.addAccount(serverURL: server + suffix, username: "other", password: "pw")
+        XCTFail("不应向网页地址发送登录请求")
+      } catch APIError.invalidURL {}
+      XCTAssertTrue(manager.current === client && client.isValid)
+      XCTAssertEqual(accounts.currentAccountID, original.id)
+    }
+    let logins = await stub.calls(under: "/login/")
+    XCTAssertTrue(logins.isEmpty)
+  }
+
   func testFailedAddLeavesCurrentAccountAndItsSaveDecisionInPlace() async throws {
     await configureLogin(id: 2, name: "new")
     let manager = launch()

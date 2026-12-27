@@ -159,10 +159,10 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
 
     XCTAssertNil(viewModel.siteFilter.selectedSites)
     XCTAssertEqual(viewModel.siteFilter.siteButtonLabel, "默认")
-    XCTAssertEqual(viewModel.siteFilter.sitesString(for: .resource), "1")
+    XCTAssertEqual(viewModel.siteFilter.siteQuery(for: .resource), .sites("1"))
     settings.defaultSearchSites = [2]
     await drainDetailSearchDefaultsNotifications()
-    XCTAssertEqual(viewModel.siteFilter.sitesString(for: .resource), "2")
+    XCTAssertEqual(viewModel.siteFilter.siteQuery(for: .resource), .sites("2"))
 
     viewModel.siteFilter.selectedSites = [9]
     settings.defaultSearchSites = [9]

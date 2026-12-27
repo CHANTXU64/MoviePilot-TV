@@ -73,6 +73,24 @@ final class StatusDashboardSnapshotTests: XCTestCase {
     XCTAssertEqual(viewModel.unavailableValueText, "未获取")
   }
 
+  func testBadResponseMarksPreviousSnapshotUntilRecovery() async {
+    let model = StatusViewModel(apiService: makeService())
+    let stub = StatusDashboardURLProtocol.stub
+    await model.refreshAllData()
+    XCTAssertEqual(model.statistic?.movie_count, 2)
+    stub.setBody(for: "/api/v1/dashboard/statistic", #"{"movie_count":9}"#)
+    for body in ["invalid", #"{"success":false,"message":"不可用"}"#] {
+      stub.setBody(for: "/api/v1/dashboard/storage", body)
+      await model.refreshAllData()
+      XCTAssertEqual(model.refreshFailureReason, "更新失败，正在自动重试")
+      XCTAssertEqual(model.statistic?.movie_count, 2)
+      XCTAssertEqual(model.storage?.total_storage, 100)
+    }
+    stub.reset()
+    await model.refreshAllData()
+    XCTAssertNil(model.refreshFailureReason)
+  }
+
   func testFirstLoadPartialFailurePublishesNothing() async throws {
     StatusDashboardURLProtocol.stub.setStatusCode(
       for: "/api/v1/dashboard/storage", 500)

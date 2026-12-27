@@ -980,8 +980,8 @@ final class SubtitleSearchTests: XCTestCase {
     XCTAssertNil(model.siteLoadError)
     XCTAssertTrue(model.hasLoadedSites)
     XCTAssertEqual(model.availableSites.map(\.id), [2])
-    XCTAssertEqual(model.sitesString(for: .resource), "2")
-    XCTAssertEqual(model.sitesString(for: .subtitle), "2")
+    XCTAssertEqual(model.siteQuery(for: .resource), .sites("2"))
+    XCTAssertEqual(model.siteQuery(for: .subtitle), .sites("2"))
     XCTAssertEqual(loading, [false, true, false, true, false])
     withExtendedLifetime(observation) {}
   }
@@ -1343,16 +1343,16 @@ final class SubtitleSearchTests: XCTestCase {
     let settings = try configureSiteDefaults(api: api)
     let filter = SiteFilterViewModel(apiService: api)
     await filter.loadSites()
-    XCTAssertEqual(filter.availableSites.map(\.id), [1, 2, 3])
+    XCTAssertEqual(filter.availableSites.map(\.id), [1, 2])
     XCTAssertEqual(filter.siteScope.range, .all)
     let handler = MediaActionHandler(apiService: api)
     let media = MediaInfo(tmdb_id: 550, title: "A", type: "电影", season: 0)
-    let selections: [Set<Int>] = [[], [2], [1, 2], [2, 99]]
+    let selections: [Set<Int>] = [[], [2], [1, 2], [2, 99], [2, 3]]
     for selected in selections {
       settings.defaultSubtitleSearchSites = selected
-      let resolved = await handler.subtitleSearchRequestUsingDefaultSites(for: media)
+      let resolved = await handler.subtitleSearchRequestUsingDefaultSites(for: media, source: nil)
       let request = try XCTUnwrap(resolved)
-      XCTAssertEqual(request.sites, filter.sitesString(for: .subtitle))
+      XCTAssertEqual(filter.siteQuery(for: .subtitle), .sites(request.sites))
       XCTAssertEqual(request.sites, selected.isEmpty ? "1,2" : selected.intersection([1, 2]).sorted().map(String.init).joined(separator: ","))
       _ = try await api.searchSubtitles(request)
       XCTAssertEqual(SubtitleSearchURLProtocol.requests.last?.query["sites"], request.sites)
@@ -1360,8 +1360,34 @@ final class SubtitleSearchTests: XCTestCase {
       XCTAssertEqual(settings.defaultSubtitleSearchSites, selected)
     }
     settings.defaultSearchSites = []
-    let resource = await handler.searchResourcesTargetUsingDefaultSites(for: media)
-    XCTAssertEqual(resource?.sites, filter.sitesString(for: .resource))
+    let resource = await handler.searchResourcesTargetUsingDefaultSites(for: media, source: nil)
+    XCTAssertEqual(filter.siteQuery(for: .resource), .sites(resource?.sites))
+
+    settings.defaultSearchSites = [3]
+    settings.defaultSubtitleSearchSites = [3]
+    let search = SearchViewModel(apiService: api)
+    await search.siteFilter.loadSites()
+    let before = SubtitleSearchURLProtocol.requests.count
+    let notifications = NotificationManager(manager: api.fixtureManager)
+    let blockedResource = await handler.searchResourcesTargetUsingDefaultSites(for: media, source: nil)
+    let blockedSubtitle = await handler.subtitleSearchRequestUsingDefaultSites(for: media, source: nil)
+    XCTAssertNil(blockedResource)
+    XCTAssertNil(blockedSubtitle)
+    XCTAssertEqual(filter.siteQuery(for: .subtitle), .needsSelection)
+    XCTAssertEqual(filter.siteQuery(for: .resource), .needsSelection)
+    await search.performSubtitleSearch(query: "电影")
+    await search.performResourceSearch(query: "电影")
+    XCTAssertNil(search.subtitleSearch)
+    XCTAssertNil(search.pagedSearch)
+    XCTAssertTrue(notifications.message.contains("指定的站点"))
+    // 两个快捷入口各自核对当前站点，不能把站点读取当成搜索请求。
+    let paths = SubtitleSearchURLProtocol.requests.dropFirst(before).map(\.path)
+    XCTAssertEqual(paths.count, 2)
+    XCTAssertTrue(paths.allSatisfy { $0 == "/api/v1/site" || $0 == "/api/v1/site/" }, "\(paths)")
+    XCTAssertEqual(settings.defaultSearchSites, [3])
+    XCTAssertEqual(settings.defaultSubtitleSearchSites, [3])
+    search.siteFilter.selectedSites = []
+    XCTAssertEqual(search.siteFilter.submission(for: .resource), .sites("1,2"))
   }
 
   func testShortcutTitleFallbackAndRecognitionUseSameAction() async throws {
@@ -1370,15 +1396,16 @@ final class SubtitleSearchTests: XCTestCase {
     settings.defaultSubtitleSearchSites = [2]
     let handler = MediaActionHandler(apiService: api)
     let media = MediaInfo(title: "找不到身份", type: "电影")
-    let menuRequest = await handler.subtitleSearchRequestUsingDefaultSites(for: media)
-    let homeRequest = await handler.subtitleSearchRequestUsingDefaultSites(for: media, recognizeIfNeeded: true)
+    let menuRequest = await handler.subtitleSearchRequestUsingDefaultSites(for: media, source: nil)
+    let homeRequest = await handler.subtitleSearchRequestUsingDefaultSites(for: media, recognizeIfNeeded: true, source: nil)
     XCTAssertEqual(menuRequest?.titleKeyword, "找不到身份")
     XCTAssertEqual(homeRequest?.titleKeyword, "找不到身份")
     XCTAssertEqual(menuRequest?.sites, "2")
     XCTAssertEqual(homeRequest?.sites, "2")
     XCTAssertFalse(handler.showTMDBNotFoundAlert)
     SubtitleSearchURLProtocol.recognitionBody = Data(#"[{"tmdb_id":550,"title":"找到身份","type":"电影"}]"#.utf8)
-    let recognized = await handler.subtitleSearchRequestUsingDefaultSites(for: MediaInfo(title: "找到身份", type: "电影"), recognizeIfNeeded: true)
+    let recognized = await handler.subtitleSearchRequestUsingDefaultSites(
+      for: MediaInfo(title: "找到身份", type: "电影"), recognizeIfNeeded: true, source: nil)
     XCTAssertEqual(recognized?.initialMediaIdentity?.mediaId, "550")
     XCTAssertNil(recognized?.titleKeyword)
   }
@@ -1389,7 +1416,7 @@ final class SubtitleSearchTests: XCTestCase {
     let handler = MediaActionHandler(apiService: api)
     let task = Task {
       await handler.subtitleSearchRequestUsingDefaultSites(
-        for: MediaInfo(title: "取消识别", type: "电影"), recognizeIfNeeded: true
+        for: MediaInfo(title: "取消识别", type: "电影"), recognizeIfNeeded: true, source: nil
       )
     }
     try await until { SubtitleSearchURLProtocol.requests.contains { $0.path.contains("/media/search") } }
@@ -1466,6 +1493,7 @@ final class SubtitleSearchTests: XCTestCase {
       [{"name":"TheMovieDb","media_source":"themoviedb","media_types":["电影","电视剧"]},
        {"name":"IMDb","media_source":"imdb","media_types":["电影","电视剧"]},
        {"name":"MusicBrainz","media_source":"musicbrainz","media_types":["音乐"]},
+       {"name":"错误分类","media_source":"TheAudioDB","media_types":["电影"]},
        {"name":"重复","media_source":"IMDB","media_types":["电影"]},
        {"name":"非法","media_source":"9bad","media_types":["电影"]},
        {"name":"","media_source":"tvdb","media_types":["tv"]},
