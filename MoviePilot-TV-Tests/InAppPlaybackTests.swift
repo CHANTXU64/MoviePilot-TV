@@ -34198,11 +34198,10 @@ extension PlaybackCoordinatorTests {
     let (coordinator, _, _) = mpPlayback(version: "v3.3.9")
     coordinator.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
     let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
-    let session = Self.manifest()
     for (response, independent) in [
-      (session.replacingOccurrences(of: #""play_session_id":"p42","#, with: ""), true),
-      (session.replacingOccurrences(of: #""session""#, with: #""userdata""#), true),
-      (session, false),
+      (Self.manifest(hasSession: false), true),
+      (Self.manifest(progressSyncMode: "userdata"), true),
+      (Self.manifest(), false),
     ] {
       PlaybackURLProtocol.stub.configure {
         $0.browse["mp|detail|42"] =
@@ -39688,14 +39687,17 @@ extension PlaybackCoordinatorTests {
   }
 
   private static func manifest(
-    _ id: String = "42", source: String? = "v42", routes: String = "", subtitles: String = "", chapters: String = ""
+    _ id: String = "42", source: String? = "v42", routes: String = "", subtitles: String = "", chapters: String = "",
+    hasSession: Bool = true, progressSyncMode: String = "session"
   ) -> String {
     let sourceParam = source.map { "&media_source_id=" + $0 } ?? ""
     let field = source.map { #""media_source_id":"\#($0)","# } ?? ""
+    let sessionParam = hasSession ? "&play_session_id=p\(id)" : ""
+    let sessionField = hasSession ? #""play_session_id":"p\#(id)","# : ""
     return """
       {"item_id":"\(id)","server":"mp","server_type":"jellyfin","media_type":"video",\(field)
-       "content_url":"http://internal/api/v1/mediaserver/stream?itemid=\(id)&server=mp\(sourceParam)&play_session_id=p\(id)",
-       "play_session_id":"p\(id)","progress_sync_mode":"session","playback_routes":[\(routes)],
+       "content_url":"http://internal/api/v1/mediaserver/stream?itemid=\(id)&server=mp\(sourceParam)\(sessionParam)",
+       \(sessionField)"progress_sync_mode":"\(progressSyncMode)","playback_routes":[\(routes)],
        "subtitles":[\(subtitles)],"chapters":[\(chapters)]}
       """
   }
@@ -39955,6 +39957,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(isProtectedMoviePilotImageURL(try XCTUnwrap(images.first), baseURL: base))
     for bad in [
       Self.manifest("other"), Self.manifest(source: "other"),
+      Self.manifest(hasSession: false).replacingOccurrences(of: "server=mp", with: "server=mp&play_session_id=p42"),
       Self.manifest().replacingOccurrences(of: "server=mp", with: "server=mp&server=mp"),
       Self.manifest().replacingOccurrences(of: #""server":"mp""#, with: #""server":"unknown""#),
       Self.manifest(routes: #"{"kind":"mp_proxy","url":"https://wrong/stream","requires_same_origin_auth":true}"#),
