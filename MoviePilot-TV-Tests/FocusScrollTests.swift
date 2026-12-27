@@ -673,6 +673,49 @@ final class FocusScrollTests: XCTestCase {
       SubscriptionCalendarSelection(date: emptyToday.today, card: emptyToday.today))
   }
 
+  func testCalendarTodayFollowsMidnightEvenWhenYesterdayStillHasUpdates() throws {
+    let old = try schedule()
+    let new = try schedule(today: "2026-12-25")
+    let strip = SubscriptionCalendarSelection(date: old.today, card: nil)
+    XCTAssertEqual(strip.updated(from: old, to: new), SubscriptionCalendarSelection(date: new.today, card: nil))
+
+    let poster = SubscriptionCalendarSelection(date: old.today, card: "2026-12-24|2")
+    XCTAssertEqual(poster.updated(from: old, to: old), poster)
+    let empty = try schedule(today: "2026-12-26")
+    XCTAssertEqual(poster.updated(from: old, to: empty), SubscriptionCalendarSelection(date: empty.today, card: empty.today))
+  }
+
+  func testCalendarResumesOnFirstPosterOfNewTodayAfterMidnight() async throws {
+    let dates = ["2026-12-24", "2026-12-24", "2026-12-25", "2026-12-25"]
+    let model = CalendarFixture(try schedule(dates: dates))
+    try await withCalendar(model) { window in
+      try await focus("2026-12-24|2", model: model, window: window)
+      model.phase = .inactive
+      try await wait { model.appliedPhase == .inactive }
+      model.schedule = try schedule(today: "2026-12-25", dates: dates)
+      try await wait { model.visibleToday == "2026-12-25" }
+      model.phase = .active
+      try await wait(model.focusDescription) {
+        model.selection == "2026-12-25" && model.actual == "2026-12-25|3"
+      }
+      try await assertVisible(in: window)
+    }
+  }
+
+  func testCalendarMidnightUpdatesSelectionWithoutTakingFocusFromSegment() async throws {
+    let model = CalendarFixture(try schedule())
+    try await withCalendar(model) { window in
+      try await focus("2026-12-24|1", model: model, window: window)
+      model.request = "segment"
+      try await wait { model.segmentFocused && model.actual == nil }
+      model.schedule = try schedule(today: "2026-12-25")
+      try await wait(model.focusDescription) { model.selection == "2026-12-25" }
+      try await Task.sleep(for: .milliseconds(300))
+      XCTAssertTrue(model.segmentFocused)
+      XCTAssertNil(model.actual)
+    }
+  }
+
   func testCalendarKeepsTheFocusedAiringAcrossMidnightThenUsesItsNeighbor() async throws {
     let model = CalendarFixture(try schedule())
     try await withCalendar(model) { window in

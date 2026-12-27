@@ -1,14 +1,16 @@
 import SwiftUI
 
-/// 刷新只改变失效的选择。先在同一天找仍存在的邻居，整天消失才回到今天。
+/// “今天”跟随日历换日。其他日期只在排期中消失时回到今天，同一天内优先保留原卡或邻居。
 struct SubscriptionCalendarSelection: Equatable {
   var date: String
   var card: String?
 
   func updated(from old: SubscriptionCalendarSchedule, to new: SubscriptionCalendarSchedule) -> Self {
-    let day = new.days.first { $0.date == date } ?? new.days.first { $0.date == new.today }
+    let targetDate = date == old.today ? new.today : date
+    let day = new.days.first { $0.date == targetDate } ?? new.days.first { $0.date == new.today }
     guard let day, let card else { return Self(date: day?.date ?? new.today, card: nil) }
     let ids = day.focusIDs
+    if day.date != date { return Self(date: day.date, card: ids.first) }
     if ids.contains(card) { return self }
     let previous = old.days.first { $0.date == date }?.focusIDs ?? []
     let next = HomeRowFocus.neighbor(of: card, from: previous, in: ids)
