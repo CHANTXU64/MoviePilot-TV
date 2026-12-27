@@ -145,6 +145,23 @@ struct SystemView: View {
     )
   }
 
+  private var canShareLogs: Bool {
+    isSelected && scenePhase == .active && route.last == .logs && !topShelfPresentation.blocksInteraction
+  }
+
+  private func exportLogs() {
+    guard canShareLogs, selectedDetail == nil else { return }
+    let server = LogExportServer()
+    selectedDetail = .logExport(server)
+    server.start(logViewerViewModel.makeExportRequest())
+  }
+
+  private func closeLogExport() {
+    guard case .logExport(let server) = selectedDetail else { return }
+    server.stop()
+    selectedDetail = nil
+  }
+
   var body: some View {
     let activePage = route.last ?? .root
     let pages = [.root] + displayedRoute
@@ -197,6 +214,7 @@ struct SystemView: View {
       presentUpdateNoticeIfNeeded()
     }
     .onReceive(apiService.navigationResets) { _ in
+      closeLogExport()
       showAppInfo = false
       orderResetPage = nil
       selectedDetail = nil
@@ -211,6 +229,9 @@ struct SystemView: View {
     }
     .onChange(of: pendingPage) { _, _ in
       consumePendingPage()
+    }
+    .onChange(of: canShareLogs) { _, active in
+      if !active { closeLogExport() }
     }
     .onChange(of: accountBook?.currentAccountID) { _, id in
       guard id != nil else { return }
@@ -280,6 +301,13 @@ struct SystemView: View {
         ThirdPartyLicenseSheet(notice: notice).equatable()
       case .log(let record):
         LogRecordDetailSheet(record: record)
+      case .logExport(let server):
+        LogExportSheet(server: server) {
+          guard canShareLogs, case .logExport(let current) = selectedDetail, current === server else { return }
+          server.start(logViewerViewModel.makeExportRequest())
+        } close: {
+          closeLogExport()
+        }
       }
     }
     .alert(
@@ -448,7 +476,8 @@ struct SystemView: View {
             isRecordingShared: isShared(.logRecording),
             viewModel: logViewerViewModel,
             focusedItem: $focusedItem,
-            selectedRecord: selectedLogRecordBinding
+            selectedRecord: selectedLogRecordBinding,
+            export: exportLogs
           )
           .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         } else {
@@ -2216,6 +2245,8 @@ struct SystemView: View {
       return pageDescription(for: .logs)
     case (.hardFilter, .hardFilterRule(let ruleId)), (.softFilter, .softFilterRule(let ruleId)):
       return filterRulePreviewDescription(for: ruleId)
+    case (.logs, .logExport):
+      return "导出当前筛选范围内所有可读取的日志，包括列表未显示的记录。请只在可信局域网内共享。"
     case (.licenses, .license(let id)):
       return ThirdPartyNotices.all.first { $0.id == id }?.details.first
     case (.playback, let row) where
@@ -2339,6 +2370,7 @@ private enum SystemSettingsDetailItem: Identifiable {
   case changelog(AppChangelogEntry)
   case license(ThirdPartyNotice)
   case log(LogRecord)
+  case logExport(LogExportServer)
 
   var id: String {
     switch self {
@@ -2348,6 +2380,8 @@ private enum SystemSettingsDetailItem: Identifiable {
       return "license-\(notice.id)"
     case .log(let record):
       return "log-\(record.id.uuidString)"
+    case .logExport(let server):
+      return "log-export-\(server.id)"
     }
   }
 }
@@ -2483,6 +2517,7 @@ enum SystemSettingsFocus: Hashable {
   case logDownRedirector
   case logLevelFilter
   case logTimeFilter
+  case logExport
   case mediaSourceSelection
   case memoryOptimization
   case memoryOptimizationMode(MemoryOptimizationMode)

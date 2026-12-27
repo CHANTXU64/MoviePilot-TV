@@ -50,6 +50,7 @@ nonisolated enum AppSymbol {
   static let pause = "pause.circle"
   static let resume = "play.circle"
   static let download = "arrow.down.circle"
+  static let logExport = "qrcode"
   static let delete = "trash"
   static let retry = "arrow.clockwise"
   static let save = "checkmark"
