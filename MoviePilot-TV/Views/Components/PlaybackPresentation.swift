@@ -340,8 +340,6 @@ extension View {
 }
 
 private struct PlaybackFocusReturnModifier<Focus: Hashable>: ViewModifier {
-  static var timeout: Duration { .seconds(3) }
-
   @Environment(\.playbackFocusHandoff) private var handoff
   @Environment(\.playbackEndedGeneration) private var endedGeneration
   @Binding var restore: PlaybackFocusRestore<Focus>
@@ -363,7 +361,7 @@ private struct PlaybackFocusReturnModifier<Focus: Hashable>: ViewModifier {
         guard let value = ownFocus else { return }
         handoff.target = nil
         guard canRestore(value) else { return }
-        beginRestore(value)
+        $restore.requestFocusRestore(to: value)
       }
       .background(PresentationReadyAction(
         isEnabled: restore.pending != nil && isEnabled && handoff.target == nil,
@@ -384,16 +382,19 @@ private struct PlaybackFocusReturnModifier<Focus: Hashable>: ViewModifier {
         }
       ))
   }
+}
 
-  private func beginRestore(_ value: Focus) {
-    restore.generation += 1
-    let generation = restore.generation
-    restore.pending = value
-    let restore = $restore
+extension Binding {
+  /// 同一行可能从播放器、确认框或重试返回，统一等页面就绪和焦点回执。
+  @MainActor
+  func requestFocusRestore<Focus: Hashable>(to value: Focus) where Value == PlaybackFocusRestore<Focus> {
+    wrappedValue.generation += 1
+    let generation = wrappedValue.generation
+    wrappedValue.pending = value
     Task { @MainActor in
-      try? await Task.sleep(for: Self.timeout)
-      guard restore.wrappedValue.generation == generation else { return }
-      restore.wrappedValue.pending = nil
+      try? await Task.sleep(for: .seconds(3))
+      guard wrappedValue.generation == generation else { return }
+      wrappedValue.pending = nil
     }
   }
 }

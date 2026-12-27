@@ -21,7 +21,7 @@ struct LiveTVPlayerScreen: UIViewControllerRepresentable {
   }
 }
 
-final class LiveTVPlayerController: UIViewController {
+final class LiveTVPlayerController: UIViewController, UIGestureRecognizerDelegate {
   nonisolated deinit {}
 
   let model: LiveTVPlayerModel
@@ -65,6 +65,7 @@ final class LiveTVPlayerController: UIViewController {
     // 返回键用手势接：全屏页面自己也有一个返回手势，会直接把播放器关掉，里面的手势优先。
     let menu = UITapGestureRecognizer(target: self, action: #selector(handleMenu))
     menu.allowedPressTypes = [NSNumber(value: UIPress.PressType.menu.rawValue)]
+    menu.delegate = self
     view.addGestureRecognizer(menu)
     observeFocusOwner()
   }
@@ -89,6 +90,13 @@ final class LiveTVPlayerController: UIViewController {
   }
 
   // MARK: 按键
+
+  func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+    // 线路、音轨等系统菜单打开时，返回键留给上层处理。
+    guard presentedViewController == nil, content.presentedViewController == nil else { return false }
+    guard let focused = UIFocusSystem.focusSystem(for: view)?.focusedItem else { return true }
+    return contains(focused)
+  }
 
   @objc private func handleMenu() { _ = model.handle(.menu) }
 
@@ -408,19 +416,24 @@ private struct LiveTVChannelPanel: View {
 
   var body: some View {
     HStack(alignment: .top, spacing: 24) {
-      ScrollView {
-        LazyVStack(spacing: 4) {
-          ForEach(model.guide.categories, id: \.self) { item in
-            Button { category = item } label: {
-              Text(item.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+      ScrollViewReader { proxy in
+        ScrollView {
+          LazyVStack(spacing: 4) {
+            ForEach(model.guide.categories, id: \.self) { item in
+              Button { category = item } label: {
+                Text(item.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+              }
+              .buttonStyle(LiveTVPanelRowStyle(isCurrent: item == category))
+              .focused($focused, equals: .category(item))
+              // 从频道往左要回到当前分类。不拦的话会落在同一高度的分类上，频道列表跟着换掉。
+              .disabled(!isInCategories && item != category)
             }
-            .buttonStyle(LiveTVPanelRowStyle(isCurrent: item == category))
-            .focused($focused, equals: .category(item))
-            // 从频道往左要回到当前分类。不拦的话会落在同一高度的分类上，频道列表跟着换掉。
-            .disabled(!isInCategories && item != category)
           }
+          .padding(8)
         }
-        .padding(8)
+        .onChange(of: category, initial: true) { _, target in
+          if !isInCategories { proxy.scrollTo(target, anchor: .center) }
+        }
       }
       .frame(width: 270)
       .focusSection()
@@ -434,7 +447,11 @@ private struct LiveTVChannelPanel: View {
     .frame(maxHeight: .infinity)
     .background(.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 40, style: .continuous))
     .playerGlass(in: RoundedRectangle(cornerRadius: 40, style: .continuous))
-    .onChange(of: focused) { _, item in
+    .onChange(of: model.guide.categories) { _, items in
+      if !items.contains(category) { category = .all }
+    }
+    .onChange(of: focused) { previous, item in
+      if item == .channel(model.channel.id) || (previous != nil && item != nil) { didFocusCurrentChannel = true }
       if case .category(let item) = item { category = item }
     }
   }
@@ -452,18 +469,18 @@ private struct LiveTVChannelPanel: View {
             }
             .buttonStyle(LiveTVPanelRowStyle(isCurrent: channel.id == model.channel.id))
             .focused($focused, equals: .channel(channel.id))
+            .onAppear {
+              // 长列表滚动后这一行才会创建。用户已经移过焦点时不再把它拉回来。
+              guard !didFocusCurrentChannel, channel.id == model.channel.id, model.overlay == .channels else { return }
+              focused = .channel(channel.id)
+            }
           }
         }
         .padding(8)
       }
       .id(category)
-      .task {
-        // 停在正在看的频道上。列表很长，先滚过去，那一行建好了才能聚焦。
-        proxy.scrollTo(model.channel.id, anchor: .center)
-        guard !didFocusCurrentChannel else { return }
-        didFocusCurrentChannel = true
-        try? await Task.sleep(for: .milliseconds(50))
-        focused = .channel(model.channel.id)
+      .onAppear {
+        if channels.contains(where: { $0.id == model.channel.id }) { proxy.scrollTo(model.channel.id, anchor: .center) }
       }
     }
   }

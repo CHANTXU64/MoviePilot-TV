@@ -77,7 +77,6 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
   var focusMoveIsVertical = false
   /// 上一次拦下的移动。同一个移动再来一次说明改落点没成功，继续拦会让焦点哪个方向都动不了。
   var lastVetoedMove: (previous: IndexPath, next: IndexPath)?
-  var redirectInFlight = false
   /// 焦点所在的行刚刷新，等系统把焦点放回来时再校正。
   var awaitedReloadLanding: (section: Int, deadline: Date)?
   /// 播放器关闭后系统按位置还原焦点，常差几个频道；在这个时间之前的第一次落点要校正。
@@ -161,7 +160,10 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
     refreshNow()
   }
 
-  override var preferredFocusEnvironments: [UIFocusEnvironment] { [gridView] }
+  override var preferredFocusEnvironments: [UIFocusEnvironment] {
+    if let pendingFocusRedirect, let cell = gridView.cellForItem(at: pendingFocusRedirect) { return [cell] }
+    return [gridView]
+  }
 
   override func viewWillAppear(_ animated: Bool) {
     super.viewWillAppear(animated)
@@ -253,7 +255,13 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
   private func syncClock() {
     clockTimer?.invalidate()
     clockTimer = nil
-    guard runsClock, isAppeared else { return }
+    guard runsClock, isAppeared else {
+      cancelCategoryChange()
+      pendingFocusRedirect = nil
+      lastVetoedMove = nil
+      awaitedReloadLanding = nil
+      return
+    }
     refreshNow()
     let timer = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated { self?.refreshNow() }
@@ -284,6 +292,7 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
     // 移动之后左边缘仍是原来的时间，看上去节目没有动，只是时间轴往前走了一格。
     let leading = model.axis.date(atX: gridView.contentOffset.x)
     guard model.refreshAxis() else { return }
+    let restoreGrid = gridView.visibleCells.contains(where: \.isFocused)
     applyAxis()
     rebuildRows()
     UIView.performWithoutAnimation {
@@ -292,6 +301,7 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
       gridView.layoutIfNeeded()
     }
     setGridOffset(x: min(max(0, model.axis.x(for: leading)), maxOffsetX), animated: false)
+    if restoreGrid { restoreGridFocus() }
   }
 
   private func applyAxis() {
@@ -301,7 +311,7 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
     gridLayout.invalidateLayout()
   }
 
-  private var holdsFocus: Bool {
+  var holdsFocus: Bool {
     guard let focused = UIFocusSystem.focusSystem(for: view)?.focusedItem as? UIView else { return false }
     return focused.isDescendant(of: view)
   }
@@ -373,6 +383,7 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
 
     let isSameLineup = !isNewCategory && previous.map(\.channel.id) == rows.map(\.channel.id)
     guard isSameLineup, !axisChanged else {
+      let restoreGrid = gridView.visibleCells.contains(where: \.isFocused)
       UIView.performWithoutAnimation {
         gridView.reloadData()
         channelView.reloadData()
@@ -380,7 +391,13 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
         gridView.layoutIfNeeded()
         if isNewCategory { gridView.setContentOffset(CGPoint(x: gridView.contentOffset.x, y: 0), animated: false) }
       }
-      if restoreDeadline != nil { scrollToAnchorChannel() }
+      if restoreGrid {
+        restoreGridFocus()
+      } else if restoreDeadline != nil {
+        scrollToAnchorChannel()
+      } else if let row = anchorRow {
+        showHero(row: row, item: nil)
+      }
       return
     }
     let changed = IndexSet(rows.indices.filter { previous[$0] != rows[$0] })
@@ -426,25 +443,60 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
     model.setHero(channel: row.channel, program: program)
   }
 
-  func select(category: LiveTVCategory) {
+  func cancelCategoryChange() {
     categoryTask?.cancel()
+    categoryTask = nil
+  }
+
+  func select(category: LiveTVCategory, afterHover: Bool = false) {
+    cancelCategoryChange()
     guard category != model.category else { return }
-    categoryTask = Task { [weak self] in
-      try? await Task.sleep(for: .milliseconds(200))
-      guard !Task.isCancelled else { return }
-      self?.model.anchorChannelID = nil
-      self?.model.category = category
+    if afterHover {
+      categoryTask = Task { [weak self] in
+        try? await Task.sleep(for: .milliseconds(200))
+        guard !Task.isCancelled else { return }
+        self?.select(category: category)
+      }
+    } else {
+      model.anchorChannelID = nil
+      model.category = category
     }
   }
 
   // MARK: 播放器关闭后
 
-  /// 播放时可能换过台。关闭后焦点要回到正在看的频道，先让那一行滚到看得见的地方。
+  /// 播放时可能换了分类、频道，或跨过了原来的时间段。先把当前节目滚进屏幕，再让焦点落下。
   func prepareForReturnFromPlayer() {
+    cancelCategoryChange()
+    pendingFocusRedirect = nil
+    awaitedReloadLanding = nil
+    lastVetoedMove = nil
     restoreDeadline = Date().addingTimeInterval(3)
+    gridView.remembersLastFocusedIndexPath = false
+    if shownCategory != model.category { applyContentChange() }
+    scrollGrid(to: model.anchorTime)
     scrollToAnchorChannel()
-    // 从搜索打开的频道，关闭后焦点不回节目单，信息条不会自己更新。
-    if let row = anchorRow { showHero(row: row, item: nil) }
+    gridView.layoutIfNeeded()
+    guard let row = anchorRow else { return }
+    showHero(row: row, item: nil)
+    // 从搜索打开播放器时，仍把焦点留给搜索页。
+    if runsClock, holdsFocus { restoreGridFocus() }
+  }
+
+  /// 重排后同一个序号可能已是别的节目，按频道和时间重新定位。
+  private func restoreGridFocus() {
+    guard runsClock, let row = anchorRow, let item = anchoredItem(in: row) else { return }
+    let target = IndexPath(item: item, section: row)
+    scrollToAnchorChannel()
+    ensureCellVisible(target)
+    gridView.layoutIfNeeded()
+    showHero(row: row, item: item)
+    if gridView.cellForItem(at: target)?.isFocused == true {
+      restoreDeadline = nil
+      gridView.remembersLastFocusedIndexPath = true
+    } else {
+      redirectFocus(to: target)
+    }
   }
 
   private func scrollToAnchorChannel() {
@@ -553,7 +605,7 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
 
   /// 播放键直接播焦点所在的频道。
   override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-    guard presses.contains(where: { $0.type == .playPause }), let row = anchorRow else {
+    guard presses.contains(where: { $0.type == .playPause }), let row = focusedChannelRow else {
       super.pressesBegan(presses, with: event)
       return
     }

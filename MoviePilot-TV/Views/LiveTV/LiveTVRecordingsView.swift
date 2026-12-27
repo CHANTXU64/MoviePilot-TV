@@ -19,7 +19,6 @@ struct LiveTVRecordingsView: View {
   @State private var focusRestore = PlaybackFocusRestore<String>()
   @FocusState private var focusedID: String?
   @State private var confirmation: Confirmation?
-  /// 确认框关掉后焦点该去的行。不指定会跳到标签栏。
   @State private var rowAfterConfirmation: String?
 
   private enum Confirmation {
@@ -72,10 +71,34 @@ struct LiveTVRecordingsView: View {
       .onReceive(apiService.sessionScope.playbackCoordinator.watchStateUpdates) { _ in
         if isActive { Task { await store.recordings?.load() } }
       }
-      .onReceive(apiService.navigationResets) { _ in confirmation = nil }
-      .onChange(of: confirmation?.rowID) { _, id in
-        if let id { rowAfterConfirmation = id } else { focus(on: rowAfterConfirmation) }
+      .onReceive(apiService.navigationResets) { _ in
+        confirmation = nil
+        rowAfterConfirmation = nil
+        focusRestore.pending = nil
       }
+      .onChange(of: confirmation?.rowID) { _, id in
+        if let id {
+          rowAfterConfirmation = id
+        } else {
+          focus(on: rowAfterConfirmation)
+          rowAfterConfirmation = nil
+        }
+      }
+      .onChange(of: rowIDs) { old, new in
+        guard isActive else { return }
+        if old.isEmpty {
+          focus(on: new.first)
+        } else if let target = rowAfterConfirmation ?? focusRestore.pending,
+          !new.contains(target), let index = old.firstIndex(of: target)
+        {
+          let neighbor = new.isEmpty ? nil : new[min(index, new.count - 1)]
+          if confirmation != nil { rowAfterConfirmation = neighbor } else { focus(on: neighbor) }
+        }
+      }
+      .onChange(of: isActive) { _, active in
+        if !active { focusRestore.pending = nil }
+      }
+      .background(focusReturn(rowIDs))
       .alert(
         confirmation?.title ?? "",
         isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }),
@@ -113,16 +136,15 @@ struct LiveTVRecordingsView: View {
       } else {
         ScrollView {
           LazyVStack(alignment: .leading, spacing: 15) {
-            if let error = recordings.loadError {
-              SheetRetryingMessage(message: error, isBusy: false, retry: { Task { await recordings.load() } })
-            }
+            SheetRetryingMessage(
+              message: recordings.loadError, isBusy: false, retry: { Task { await recordings.load() } },
+              onRecovered: { focus(on: rowIDs.first) })
             section("录像", library, id: \.id) { row($0, in: recordings) }
             section("已预约", scheduled, id: \.id) { row($0, in: recordings) }
             section("整部剧", rules, id: \.id) { ruleRow($0, in: recordings) }
           }
         }
         .scrollClipDisabled()
-        .background(focusReturn(library.map(\.id)))
       }
     } else if let error = store.recordings?.loadError {
       EmptyDataView(
@@ -221,14 +243,19 @@ struct LiveTVRecordingsView: View {
 
   private nonisolated static func rowID(_ rule: LiveTVSeriesRule) -> String { "rule-\(rule.id)" }
 
-  private func focus(on row: String?) {
-    DispatchQueue.main.async { focusedID = row }
+  private func focus(on target: String?) {
+    guard isActive, let target, rowIDs.contains(target) else { return }
+    $focusRestore.requestFocusRestore(to: target)
+  }
+
+  private var rowIDs: [String] {
+    guard let recordings = store.recordings else { return [] }
+    return (recordings.library + recordings.scheduled).map(\.id) + recordings.rules.map(Self.rowID)
   }
 
   /// 去掉一行后焦点落到下一行，最后一行则落到上一行。
   private func neighbor(of row: String) -> String? {
-    guard let recordings = store.recordings else { return nil }
-    let rows = (recordings.library + recordings.scheduled).map(\.id) + recordings.rules.map(Self.rowID)
+    let rows = rowIDs
     guard let index = rows.firstIndex(of: row) else { return nil }
     return index + 1 < rows.count ? rows[index + 1] : rows.prefix(index).last
   }
@@ -246,7 +273,8 @@ struct LiveTVRecordingsView: View {
 
   private func focusReturn(_ ids: [String]) -> some View {
     Color.clear.playbackFocusReturn(
-      $focusRestore, focused: focusedID, focus: $focusedID, canRestore: { ids.contains($0) },
+      $focusRestore, focused: focusedID, focus: $focusedID, isEnabled: isActive && confirmation == nil,
+      canRestore: { ids.contains($0) },
       match: { target in
         guard case .homeMedia(let owner, let id) = target, owner == focusOwnerID else { return nil }
         return id

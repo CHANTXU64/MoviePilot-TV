@@ -35,7 +35,7 @@ extension LiveGuideViewController {
     }
     if let last = lastVetoedMove, last.previous == previous, last.next == next {
       // 改落点还没执行时系统会把同一个移动再问一遍，这不算失败。
-      if redirectInFlight { return false }
+      if pendingFocusRedirect != nil { return false }
       lastVetoedMove = nil
       pendingFocusRedirect = nil
       return true
@@ -52,18 +52,22 @@ extension LiveGuideViewController {
   }
 
   /// 下一轮把焦点放到 `target`。
-  private func redirectFocus(to target: IndexPath) {
-    if gridView.cellForItem(at: target) == nil { gridView.layoutIfNeeded() }
+  func redirectFocus(to target: IndexPath) {
+    guard rows.indices.contains(target.section) else { return }
+    let channelID = rows[target.section].channel.id
     pendingFocusRedirect = target
-    redirectInFlight = true
     DispatchQueue.main.async { [weak self] in
-      guard let self else { return }
-      redirectInFlight = false
-      guard pendingFocusRedirect != nil else { return }
-      // 焦点在网格里时，记住的位置优先于 indexPathForPreferredFocusedView，不关掉的话改落点总被拒绝。
+      guard let self, pendingFocusRedirect == target else { return }
+      defer { if pendingFocusRedirect == target { pendingFocusRedirect = nil } }
+      guard runsClock, holdsFocus, rows.indices.contains(target.section),
+        rows[target.section].channel.id == channelID, anchoredItem(in: target.section) == target.item,
+        let system = UIFocusSystem.focusSystem(for: gridView)
+      else { return }
+      gridView.layoutIfNeeded()
       gridView.remembersLastFocusedIndexPath = false
-      gridView.setNeedsFocusUpdate()
-      gridView.updateFocusIfNeeded()
+      // 更新须从包含当前焦点的环境发起，目标格由 preferredFocusEnvironments 指定。
+      system.requestFocusUpdate(to: self)
+      system.updateFocusIfNeeded()
       gridView.remembersLastFocusedIndexPath = true
     }
   }
@@ -94,16 +98,24 @@ extension LiveGuideViewController {
     _ collectionView: UICollectionView, didUpdateFocusIn context: UICollectionViewFocusUpdateContext,
     with coordinator: UIFocusAnimationCoordinator
   ) {
+    if collectionView === categoryView { cancelCategoryChange() }
     guard let indexPath = context.nextFocusedIndexPath else { return }
+    if collectionView !== gridView {
+      pendingFocusRedirect = nil
+      lastVetoedMove = nil
+    }
     if collectionView === categoryView {
+      restoreDeadline = nil
       if indexPath.item < sideItems.count, case .category(let category) = sideItems[indexPath.item] {
-        select(category: category)
+        select(category: category, afterHover: true)
       }
       return
     }
     let isFirstEntry = !model.hasEnteredGuide
     model.hasEnteredGuide = true
-    if correctsLanding(in: collectionView, landed: indexPath, isFirstEntry: isFirstEntry) { return }
+    if correctsLanding(in: collectionView, landed: indexPath, heading: context.focusHeading, isFirstEntry: isFirstEntry) {
+      return
+    }
 
     if collectionView === channelView {
       // 频道列滚动时网格记住的格子已经不在这一行；关掉记忆，往右才会落在旁边这个频道上。
@@ -178,29 +190,44 @@ extension LiveGuideViewController {
   }
 
   private func focusedIndexPath(in collectionView: UICollectionView) -> IndexPath? {
-    collectionView.indexPathsForVisibleItems.first { collectionView.cellForItem(at: $0)?.isFocused == true }
+    guard let cell = UIFocusSystem.focusSystem(for: collectionView)?.focusedItem as? UICollectionViewCell else { return nil }
+    return collectionView.indexPath(for: cell)
+  }
+
+  /// 播放键只作用于实际聚焦的节目或频道，不能从侧栏或详情背后启动上次选过的台。
+  var focusedChannelRow: Int? {
+    guard runsClock, presentedViewController == nil,
+      let row = focusedIndexPath(in: gridView)?.section ?? focusedIndexPath(in: channelView)?.item,
+      rows.indices.contains(row)
+    else { return nil }
+    return row
   }
 
   // MARK: 第一次进来和从播放器回来
 
-  /// 系统按位置放焦点，不问 indexPathForPreferredFocusedView，常差几个频道。这时焦点已经在格子上，
-  /// 再请求一次更新就会按选中的频道重新落。校正期间不记这次错误的落点，返回 true。
-  private func correctsLanding(in collectionView: UICollectionView, landed: IndexPath, isFirstEntry: Bool) -> Bool {
+  /// 首次从标签栏向下进入也要找回上次观看的台。播放返回只校正系统落点，用户的方向键优先。
+  static func shouldRestoreAnchor(heading: UIFocusHeading, isFirstEntry: Bool, isReturning: Bool) -> Bool {
+    if isFirstEntry, heading.contains(.down) { return true }
+    return (isFirstEntry || isReturning) && heading.isDisjoint(with: [.up, .down, .left, .right])
+  }
+
+  private func correctsLanding(
+    in collectionView: UICollectionView, landed: IndexPath, heading: UIFocusHeading, isFirstEntry: Bool
+  ) -> Bool {
     let isReturning = restoreDeadline.map { Date() < $0 } ?? false
     restoreDeadline = nil
-    guard isReturning || isFirstEntry, let wanted = indexPathForPreferredFocusedView(in: collectionView), wanted != landed
+    guard Self.shouldRestoreAnchor(heading: heading, isFirstEntry: isFirstEntry, isReturning: isReturning),
+      let wanted = indexPathForPreferredFocusedView(in: collectionView), wanted != landed,
+      let target = indexPathForPreferredFocusedView(in: gridView)
     else { return false }
-    let remembers = collectionView.remembersLastFocusedIndexPath
-    collectionView.remembersLastFocusedIndexPath = false
-    collectionView.setNeedsFocusUpdate()
-    collectionView.updateFocusIfNeeded()
-    collectionView.remembersLastFocusedIndexPath = remembers
+    redirectFocus(to: target)
     return true
   }
 
   // MARK: 点击
 
   func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
+    guard runsClock else { return }
     if collectionView === categoryView {
       guard indexPath.item < sideItems.count else { return }
       switch sideItems[indexPath.item] {
@@ -225,6 +252,7 @@ extension LiveGuideViewController {
   func collectionView(
     _ collectionView: UICollectionView, contextMenuConfigurationForItemsAt indexPaths: [IndexPath], point: CGPoint
   ) -> UIContextMenuConfiguration? {
+    guard runsClock else { return nil }
     // 正在播的节目点一下就播了，想看简介和录制只能长按。自己加长按手势会被系统的菜单手势抢走，所以借用这个回调。
     if collectionView === gridView, let indexPath = indexPaths.first, indexPath.section < rows.count {
       let row = rows[indexPath.section]

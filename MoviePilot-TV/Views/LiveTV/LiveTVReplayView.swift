@@ -4,6 +4,7 @@ import SwiftUI
 struct LiveTVReplayView: View {
   let store: LiveTVStore
   let channel: LiveTVChannel
+  let isActive: Bool
 
   @EnvironmentObject private var apiService: APIService
   @Environment(\.playbackFocusHandoff) private var playbackFocusHandoff
@@ -27,7 +28,13 @@ struct LiveTVReplayView: View {
               .pickerStyle(.segmented)
               .padding(.bottom, 20)
             }
-            ForEach(day.programs, id: \.start) { row($0) }
+            ForEach(day.programs, id: \.start) { program in
+              if program.start == day.programs.first?.start {
+                row(program).claimsInitialFocus()
+              } else {
+                row(program)
+              }
+            }
           }
         }
         .scrollClipDisabled()
@@ -39,6 +46,7 @@ struct LiveTVReplayView: View {
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background(AppBackground())
+    .providesInitialFocusClaim()
   }
 
   private struct Day {
@@ -91,7 +99,7 @@ struct LiveTVReplayView: View {
 
   private func focusReturn(_ ids: [String]) -> some View {
     Color.clear.playbackFocusReturn(
-      $focusRestore, focused: focusedID, focus: $focusedID, canRestore: { ids.contains($0) },
+      $focusRestore, focused: focusedID, focus: $focusedID, isEnabled: isActive, canRestore: { ids.contains($0) },
       match: { target in
         guard case .homeMedia(let owner, let id) = target, owner == focusOwnerID else { return nil }
         return id

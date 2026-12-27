@@ -86,6 +86,13 @@ final class LiveTVGuideTests: XCTestCase {
     XCTAssertEqual(LiveGuideAnchor.at(time(19)).resolved(now: now), now, "选的时间过去了就回到现在")
   }
 
+  func testEntryFromTabCorrectsLandingWithoutOverridingDirectionalNavigation() {
+    XCTAssertTrue(LiveGuideViewController.shouldRestoreAnchor(heading: .down, isFirstEntry: true, isReturning: false))
+    XCTAssertFalse(LiveGuideViewController.shouldRestoreAnchor(heading: .right, isFirstEntry: true, isReturning: false))
+    XCTAssertTrue(LiveGuideViewController.shouldRestoreAnchor(heading: [], isFirstEntry: false, isReturning: true))
+    XCTAssertFalse(LiveGuideViewController.shouldRestoreAnchor(heading: .down, isFirstEntry: false, isReturning: true))
+  }
+
   func testOnlyHorizontalMovesInGridChangeAnchor() {
     func sets(_ heading: UIFocusHeading, isRedirect: Bool = false, cameFromGrid: Bool = true) -> Bool {
       LiveGuideViewController.moveSetsAnchor(heading: heading, isRedirect: isRedirect, cameFromGrid: cameFromGrid)

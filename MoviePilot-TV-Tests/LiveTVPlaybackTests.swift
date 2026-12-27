@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import XCTest
 
 @testable import MoviePilot_TV
@@ -256,6 +257,99 @@ final class LiveTVPlaybackTests: XCTestCase {
     XCTAssertEqual(guide.channels.map(\.name), ["丙"])
     guide.favorites.toggle(Self.lineup[2])
     XCTAssertEqual(guide.category, .all, "取消最后一个收藏后回到全部")
+  }
+
+  /// 让焦点引擎实际进到节目格，再从远处的未来时段返回另一个频道。
+  func testGuideReturnsToCurrentProgramAfterChangingChannel() async throws {
+    let lineup = (0..<40).map { Self.channel("频道 \($0)", group: $0 < 20 ? "央视" : "地方") }
+    let (signal, gate) = AsyncStream<Void>.makeStream()
+    defer { gate.finish() }
+    let store = store(
+      playlist: { _ in LiveTVPlaylist(channels: lineup, guideURLs: [URL(string: "https://guide.test/epg")!]) },
+      guide: { _, channels, now in
+        var iterator = signal.makeAsyncIterator()
+        _ = await iterator.next()
+        let start = LiveGuideAxis.floorToSlot(now)
+        let programs = (0..<32).map { index in
+          LiveTVProgram(
+            title: "节目 \(index)", subtitle: nil, overview: nil, category: nil,
+            start: start.addingTimeInterval(Double(index) * 1800),
+            end: start.addingTimeInterval(Double(index + 1) * 1800))
+        }
+        return Dictionary(uniqueKeysWithValues: channels.map { ($0.id, programs) })
+      })
+    _ = try await store.connect(source)
+    let model = LiveGuideModel(store: store, favorites: LiveTVFavorites(apiService: manager.current))
+    let controller = LiveGuideViewController(
+      model: model, actions: .init(
+        play: { _ in }, showDetails: { _, _ in }, showReplay: { _ in }, showSearch: {}, showRecordings: {}))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let previous = scene.keyWindow
+    let window = UIWindow(windowScene: scene)
+    defer {
+      window.isHidden = true
+      previous?.makeKeyAndVisible()
+    }
+    window.rootViewController = controller
+    controller.runsClock = true
+    window.makeKeyAndVisible()
+    let grid = controller.gridView
+    func focused() -> IndexPath? {
+      guard let cell = UIFocusSystem.focusSystem(for: window)?.focusedItem as? LiveGuideProgramCell else { return nil }
+      return grid.indexPath(for: cell)
+    }
+    await wait("焦点进入节目单") { focused() != nil }
+    XCTAssertEqual(focused()?.section, 0)
+    // 频道先出现，随后更长的节目单替换空格，同一时间的节目序号会变化。
+    model.anchor = .at(model.axis.start.addingTimeInterval(3900))
+    gate.yield()
+    await wait("载入节目单后仍在所选时段") {
+      focused()?.item == controller.anchoredItem(in: 0) && model.heroProgram?.title == "节目 2"
+    }
+    grid.setContentOffset(CGPoint(x: LiveGuideMetrics.slotWidth * 12, y: 0), animated: false)
+    grid.layoutIfNeeded()
+    XCTAssertGreaterThan(grid.contentOffset.x, grid.bounds.width)
+    model.anchor(to: lineup[35].id, in: .all)
+    model.anchor = .live
+    controller.prepareForReturnFromPlayer()
+    let target = try XCTUnwrap(controller.anchoredItem(in: 35))
+    let desired = IndexPath(item: target, section: 35)
+    await wait("焦点落到换台后的当前节目") { focused() == desired }
+    XCTAssertEqual(focused(), desired)
+    XCTAssertEqual(controller.focusedChannelRow, 35)
+    controller.runsClock = false
+    XCTAssertNil(controller.focusedChannelRow, "详情盖住节目单后，底层不再响应播放键")
+    XCTAssertNotNil(grid.cellForItem(at: desired))
+    XCTAssertLessThan(grid.contentOffset.x, LiveGuideMetrics.slotWidth)
+    XCTAssertEqual(model.heroProgram, store.program(on: lineup[35].id))
+    XCTAssertEqual(model.heroChannel?.id, lineup[35].id)
+    XCTAssertEqual(controller.channelView.contentOffset.y, grid.contentOffset.y, accuracy: 1)
+
+    // 整页覆盖后换分类，从另一个频道返回。
+    let cover = UIViewController()
+    cover.modalPresentationStyle = .fullScreen
+    await withCheckedContinuation { done in
+      controller.present(cover, animated: false) { done.resume() }
+    }
+    model.anchor(to: lineup[27].id, in: .group("地方"))
+    controller.prepareForReturnFromPlayer()
+    controller.runsClock = true
+    await withCheckedContinuation { done in
+      cover.dismiss(animated: false) { done.resume() }
+    }
+    await wait("返回新分类中对应的频道") {
+      focused()?.section == 7 && controller.focusedChannelRow == 7 && model.heroChannel?.id == lineup[27].id
+    }
+    XCTAssertEqual(controller.focusedChannelRow, 7)
+    XCTAssertEqual(model.category, .group("地方"))
+
+    controller.prepareForReturnFromPlayer()
+    await Task.yield()
+    XCTAssertNil(controller.restoreDeadline, "同一格返回后不要再校正下一次方向键")
+    let sideIndex = try XCTUnwrap(controller.sideItems.firstIndex(of: .category(.all)))
+    controller.collectionView(controller.categoryView, didSelectItemAt: IndexPath(item: sideIndex, section: 0))
+    controller.cancelCategoryChange()
+    XCTAssertEqual(model.category, .all, "点选分类立即生效，不受随后焦点离开的影响")
   }
 
   func testGuideOpensOnLastWatchedChannel() async throws {

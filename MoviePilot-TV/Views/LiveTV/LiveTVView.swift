@@ -48,7 +48,7 @@ struct LiveTVView: View {
           switch page {
           case .search: LiveTVSearchView(store: store, onPlay: play)
           case .recordings: LiveTVRecordingsView(store: store, isActive: isActive)
-          case .replay(let channel): LiveTVReplayView(store: store, channel: channel)
+          case .replay(let channel): LiveTVReplayView(store: store, channel: channel, isActive: isActive)
           }
         }
     }
@@ -108,7 +108,7 @@ struct LiveTVView: View {
           channel: guide.heroChannel, program: guide.heroProgram, guideError: store.guideError,
           canRecord: store.recordings != nil)
         LiveGuideContainer(
-          model: guide, isActive: isShowing, returnCount: playerReturnCount, onPlay: play,
+          model: guide, isActive: isShowing && details == nil, returnCount: playerReturnCount, onPlay: play,
           onShowDetails: { details = ProgramSelection(channel: $0, program: $1) },
           onShowReplay: { page = .replay($0) }, onShowSearch: { page = .search }, onShowRecordings: { page = .recordings }
         )
