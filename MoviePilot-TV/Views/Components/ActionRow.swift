@@ -194,6 +194,8 @@ struct ActionRow<Content: View, ProgressBar: View>: View {
         }
       }
       .opacity(isRowActive ? 1 : 0)  // 非激活状态时完全透明
+      .disabled(!isRowActive)  // 未激活时退出焦点树，避免焦点绕过主内容落入隐藏操作按钮
+      .accessibilityHidden(!isRowActive)  // 看不见时也不让 VoiceOver 读到
 
       // 图层 2: 主内容 (顶层, 可聚焦)
       Button(action: {}) {

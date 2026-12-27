@@ -55,7 +55,7 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
   /// 主屏推荐卡片的深链只带 season、没有提示：完整详情到了以后仍停在卡片那一季。
   func testTopShelfSeasonCardKeepsSeasonAfterFullDetail() throws {
     let payload = TopShelfRoutePayload(
-      sessionID: "session", entryOrigin: .recommend, source: "themoviedb",
+      entryOrigin: .recommend, source: "themoviedb",
       mediaID: nil, mediaIDPrefix: nil, tmdbID: 456, doubanID: nil, bangumiID: nil,
       anilistID: nil, imdbID: nil, tvdbID: nil, title: "测试剧", type: "电视剧",
       year: "2026", season: 3, posterPath: nil, collectionID: nil)
@@ -156,7 +156,7 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
     XCTAssertFalse(EpisodeShelfHeader.showsSeasonControls(seasonNumber: nil, seasonCount: 3))
   }
 
-  /// 跳过行头后停在本行当前看着的那一集（聚焦过、或焦点离开期间被接着看重锚到的）；
+  /// 跳过行头后停在本行当前看着的那一集（聚焦过的单集，或开始浏览前的续播位置）；
   /// 它不在当前页时停当前页第一集，不写一个本页没有的焦点值。
   func testHeaderFocusEntryStopsAtThePreferredEpisodeOrTheFirstOfThePage() {
     let episodes = MoviePilotEpisode.list(
@@ -202,12 +202,12 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
         hasSelectedSeason: selectedSeason)
     }
 
-    XCTAssertTrue(adopts(next), "焦点不在本行时采用新的观看进度")
+    XCTAssertTrue(adopts(next), "尚未浏览的横排可跟随最新观看进度")
     XCTAssertFalse(adopts(applied), "提示没变时不重复采用")
     XCTAssertFalse(adopts(next, card: true))
     XCTAssertFalse(adopts(next, season: true))
     XCTAssertFalse(adopts(next, header: true), "操作行头按钮时横排不跟着观看进度移动")
-    XCTAssertFalse(adopts(next, selectedSeason: true), "用户选过季后不再跟随")
+    XCTAssertFalse(adopts(next, selectedSeason: true), "已有浏览位置，离开横排也不再跟随")
   }
 
   /// 只有行头右边有按钮、左边没有选季控件时，移进这一行才跳过行头。
@@ -256,12 +256,11 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
       episodeRow.contains("else if rowAnchor?.rowID == rowID") && episodeRow.contains("rowAnchor = nil"),
       "横排上报空锚点时只清除同一横排的副本")
 
-    let rowStart = try XCTUnwrap(source.range(of: "private struct EpisodeShelfRow<Card: View>: View {"))
+    let rowStart = try XCTUnwrap(source.range(of: "struct EpisodeShelfRow<Card: View>: View {"))
     let rowEnd = try XCTUnwrap(source.range(of: "var body: some View {", range: rowStart.upperBound..<source.endIndex))
     XCTAssertTrue(
       source[rowStart.upperBound..<rowEnd.lowerBound].contains("@State private var imageAnchorID"),
       "锚点跟着横排的身份走，换页、换剧集组重建时清空")
-    XCTAssertTrue(source.contains(".onChange(of: imageAnchorID, initial: true) { _, id in onAnchorChange?(id) }"))
     XCTAssertFalse(source.contains("$rowAnchor"), "行容器只读副本，不把锚点写回横排")
   }
 

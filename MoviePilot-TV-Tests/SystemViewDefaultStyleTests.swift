@@ -166,16 +166,27 @@ final class SystemViewDefaultStyleTests: XCTestCase {
         ["if canConfigureRecommendations {", "section(\"聚合搜索\")"]
       )
     )
-    XCTAssertTrue(searchSource.contains("ZStack(alignment: .trailing)"))
-    XCTAssertTrue(searchSource.contains("ZStack(alignment: .leading)"))
-    XCTAssertTrue(searchSource.contains(".frame(width: 300, alignment: .trailing)"))
-    XCTAssertTrue(searchSource.contains(".frame(width: 300, alignment: .leading)"))
-    XCTAssertTrue(searchSource.contains("private var visibleFilterSearchType: SearchType"))
-    XCTAssertTrue(searchSource.contains("visibleFilterSearchType == .resource"))
-    XCTAssertTrue(searchSource.contains("visibleFilterSearchType == .unified"))
+    // 搜索页、资源搜索、字幕搜索三个分区在设置页里的先后顺序。
     XCTAssertTrue(
-      searchSource.contains("Text(\"搜索来源：\\(viewModel.mediaSearchSource.map(mediaSources.title(for:)) ?? \"默认\")\")")
+      containsTokensInOrder(
+        systemSource,
+        ["section(\"聚合搜索\")", "section(\"资源搜索\")", "section(\"字幕搜索\")"]
+      )
     )
+    // 搜索类型放进系统范围栏，提示文字与操作行都跟当前标签走；页面不再提供来源选择。
+    XCTAssertTrue(searchSource.contains(".searchScopes($viewModel.searchType)"))
+    XCTAssertTrue(searchSource.contains("prompt: viewModel.searchType.searchPrompt"))
+    // 站点那一行要放进各结果滚动区的 header：放在滚动区外，键盘收起时它不跟着动，上面会空出一大块。
+    for resultView in ["PagedResourceResultsView(", "TorrentsResultView(", "SubtitleResultsBody("] {
+      XCTAssertTrue(
+        containsTokensInOrder(searchSource, [resultView, "actionRow", "}"]),
+        "\(resultView) 的 header 要带上站点那一行")
+    }
+    XCTAssertTrue(searchSource.contains("private var preSearchContent: some View"))
+    XCTAssertTrue(searchSource.contains(".disabled(!viewModel.canSubmitSearch)"))
+    XCTAssertTrue(searchSource.contains("Text(type.scopeTitle).tag(type)"))
+    XCTAssertFalse(searchSource.contains("mediaSources"))
+    XCTAssertFalse(searchSource.contains("visibleFilterSearchType"))
   }
 
   func testSubscriptionCompatibilityChecklistTracksPermissionContractRisk() throws {
@@ -204,9 +215,9 @@ final class SystemViewDefaultStyleTests: XCTestCase {
   func testSystemViewExitHandlersOnlyRunWhenSettingsTabIsActiveInSource() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/SystemView.swift")
 
-    XCTAssertTrue(
-      source.contains("isEnabled: !topShelfPresentation.blocksInteraction && isSelected && isActive && page == .root")
-    )
+    XCTAssertTrue(source.contains("!topShelfPresentation.blocksInteraction && isSelected"))
+    XCTAssertTrue(source.contains("isEnabled: settingsCanHandleExit && isActive && page == .root"))
+    XCTAssertTrue(source.contains("let handlesExit = settingsCanHandleExit && isActive && page != .root"))
     XCTAssertTrue(
       source.contains(
         "&& !showAppInfo && updateNotice == nil && selectedDetail == nil"
@@ -214,14 +225,14 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     )
     XCTAssertTrue(source.contains("&& !showLogoutConfirmation"))
     XCTAssertTrue(source.contains("guard windowHasNoPresentedContent() else { return }"))
-    XCTAssertTrue(source.contains(".systemSettingsExitCommand("))
-    XCTAssertTrue(source.contains("page != .root"))
+    // 返回键处理只切换成空，不按条件拆装修饰符：拆装会让整页重建，弹窗关闭后焦点丢失。
+    XCTAssertTrue(source.contains(".onExitCommand(perform: handlesExit ? { handleExit() } : nil)"))
   }
 
   func testLogViewerPageFiltersLevelAndTimeThenShowsLogCardsInSource() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/LogViewerView.swift")
 
-    XCTAssertTrue(source.contains("Toggle(\"记录日志\", isOn: $viewModel.isRecordingEnabled)"))
+    XCTAssertTrue(source.contains("Toggle(isOn: $viewModel.isRecordingEnabled) {\n            SettingTitle(\"记录日志\""))
     XCTAssertTrue(source.contains("Picker(\"级别\", selection: $viewModel.levelFilter)"))
     XCTAssertTrue(source.contains("Picker(\"时间\", selection: $viewModel.timeFilter)"))
     XCTAssertTrue(source.contains(".pickerStyle(.menu)"))
@@ -269,7 +280,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     let rootPage = source[rootStart.lowerBound..<rootEnd.lowerBound]
 
     XCTAssertFalse(rootPage.contains("section(\"诊断\")"))
-    XCTAssertTrue(rootPage.contains("section(\"连接与APP信息\")"))
+    XCTAssertTrue(rootPage.contains("section(accountBook?.currentAccount == nil ? \"连接与APP信息\" : \"关于\")"))
     XCTAssertTrue(rootPage.contains("\"查看日志\""))
     XCTAssertTrue(rootPage.contains("push(.logs)"))
     XCTAssertTrue(source.contains("if page == .logs"))
@@ -290,7 +301,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertNotNil(source.range(of: "target = .logRecording"))
     XCTAssertTrue(source.contains("case logRecording"))
 
-    let section = try XCTUnwrap(rootPage.range(of: "section(\"连接与APP信息\")"))
+    let section = try XCTUnwrap(rootPage.range(of: "\"连接与APP信息\""))
     let changelog = try XCTUnwrap(rootPage.range(of: "push(.changelog)"))
     let logs = try XCTUnwrap(rootPage.range(of: "push(.logs)"))
     XCTAssertLessThan(section.lowerBound, changelog.lowerBound)
@@ -328,11 +339,34 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertFalse(source.contains("apiService.logout()"))
   }
 
-  func testSettingsPreviewUsesGlassLogoAsset() throws {
-    let source = try Self.source(at: "MoviePilot-TV/Views/Pages/SystemView.swift")
+  @MainActor func testSettingsArtworkFollowsPageAndAccount() {
+    let current = UUID()
+    let other = UUID()
+    func artwork(
+      _ page: SystemSettingsPage, _ item: SystemSettingsFocus?, currentAccountID: UUID?
+    ) -> SystemSettingsArtwork {
+      SystemSettingsArtwork.resolve(
+        page: page, item: item, accountIDs: [current, other], currentAccountID: currentAccountID)
+    }
 
-    XCTAssertTrue(source.contains("Image(\"SettingsLogoGlass\")"))
-    XCTAssertFalse(source.contains("Image(\"App Icon\")"))
+    XCTAssertNotNil(UIImage(named: "SettingsLogoGlass"))
+    XCTAssertEqual(SystemSettingsArtwork.logo, .image("SettingsLogoGlass"))
+
+    // 设置首页：只有账号那一行换成头像。
+    XCTAssertEqual(artwork(.root, .accounts, currentAccountID: current), .account(current))
+    XCTAssertEqual(artwork(.root, .playbackSettings, currentAccountID: current), .logo)
+    XCTAssertEqual(artwork(.root, nil, currentAccountID: current), .logo)
+
+    // 账号页：跟着停留的账号；停在其他按钮上，或那个账号已被移除，显示当前账号。
+    XCTAssertEqual(artwork(.accounts, .account(other), currentAccountID: current), .account(other))
+    for item: SystemSettingsFocus? in [
+      .logout, .removeCurrentAccount, .revokePlaintext, .addAccount, .selectAccountAtLaunch, .account(UUID()), nil,
+    ] {
+      XCTAssertEqual(artwork(.accounts, item, currentAccountID: current), .account(current))
+    }
+    XCTAssertEqual(artwork(.accounts, .addAccount, currentAccountID: nil), .logo)
+
+    XCTAssertEqual(artwork(.playback, .audioLanguage, currentAccountID: current), .logo)
   }
 
   func testPreviewKeepsSettingsListAtOriginalLeadingPosition() throws {
@@ -433,7 +467,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
   func testMediaDetailSeasonInformationButtonStaysEnabled() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/MediaDetailView.swift")
 
-    // 目标分支把直接订阅门禁收口到 blocksHeaderSubscribe（取消中或订阅状态仍在等结论）。
+    // 仅在取消订阅或等待订阅状态时禁用直接订阅，分季信息加载失败不影响按钮。
     XCTAssertTrue(source.contains("!Self.blocksHeaderSubscribe("))
     XCTAssertTrue(source.contains("return isUnsubscribing || preloadTask.isDirectSubscriptionStatusPending"))
     XCTAssertFalse(
@@ -471,7 +505,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
   func testHomeMediaHeaderPickerRowIsFocusSection() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/HomeView.swift")
     let start = try XCTUnwrap(source.range(of: "private struct MediaSectionView"))
-    let end = try XCTUnwrap(source.range(of: "private struct MediaServerSearchMenuItems", range: start.upperBound..<source.endIndex))
+    let end = try XCTUnwrap(source.range(of: "struct MediaServerSearchMenuItems", range: start.upperBound..<source.endIndex))
     let mediaSection = String(source[start.lowerBound..<end.lowerBound])
 
     XCTAssertTrue(mediaSection.contains("Picker(\"服务器\", selection: $selectedServer)"))
@@ -870,7 +904,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(
       containsTokensInOrder(
         source,
-        ["onFocus: { isFocused in", "handleFocus("]
+        ["card(item, index) { isFocused in", "handleFocus("]
       )
     )
     XCTAssertFalse(source.contains("@FocusState private var focusedGridItemID"))
@@ -943,7 +977,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(view.contains("if viewModel.hasAppliedFullDetail {"))
     XCTAssertTrue(view.contains(".disabled(isEntryLoading || locksContentPage)"))
     XCTAssertTrue(view.contains(".accessibilityHidden(isEntryLoading || locksContentPage)"))
-    XCTAssertTrue(view.contains("guard allowsRequests, presentationStyle == .direct, let detail else { return }"))
+    XCTAssertTrue(view.contains("guard pageRequestsAllowed, presentationStyle == .direct, let detail else { return }"))
     XCTAssertTrue(view.contains("viewModel.applyFullDetail(detail)"))
     // 可变槽位就地占位，行高对齐真实 caption；加载感用占位上的斜向高光扫过，不用加载图标。
     XCTAssertTrue(view.contains("placeholderLine(width:"))

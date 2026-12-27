@@ -2,36 +2,46 @@ import Combine
 import Foundation
 
 nonisolated struct PendingTopShelfRoute: Identifiable, Equatable {
-  let id: UUID
+  private(set) var id: UUID
   let payload: TopShelfRoutePayload
   let media: MediaInfo
+  /// 卡片在主屏上的那张图，详情页打开时先垫着。
   let localPosterURL: URL?
-  let cachedContent: TopShelfCachedContent?
+  /// 打开在哪个 Tab。
+  private(set) var targetTab: ContentViewModel.Tab
 
-  var targetTab: ContentViewModel.Tab {
-    payload.entryOrigin == .explore ? .explore : .recommend
-  }
-
-  init?(
-    id: UUID = UUID(), payload: TopShelfRoutePayload, localPosterURL: URL? = nil,
-    cachedContent: TopShelfCachedContent? = nil
-  ) {
+  init?(id: UUID = UUID(), payload: TopShelfRoutePayload, localPosterURL: URL? = nil) {
     guard let media = TopShelfNavigationRouter.media(from: payload) else { return nil }
     self.id = id
     self.payload = payload
     self.media = media
     self.localPosterURL = localPosterURL
-    self.cachedContent = cachedContent
+    targetTab = Self.tab(for: payload)
   }
 
-  @MainActor var navigationEntry: ImageNavigationEntry {
+  private static func tab(for payload: TopShelfRoutePayload) -> ContentViewModel.Tab {
+    payload.entryOrigin == .explore ? .explore : .recommend
+  }
+
+  /// 卡片可能来自别的账号的推荐，现在的账号看不到推荐页时改到探索。能看详情的账号一定有探索页。
+  func targeting(_ visibleTabs: [ContentViewModel.Tab]) -> Self {
+    var route = self
+    route.targetTab = Self.tab(for: payload)
+    if !visibleTabs.contains(route.targetTab) { route.targetTab = .explore }
+    return route
+  }
+
+  /// 换过账号后导航栈是新的，同一次点击换个编号重新入栈，旧页面的回调就不会结束这次打开。
+  func renewed(for visibleTabs: [ContentViewModel.Tab]) -> Self {
+    var route = targeting(visibleTabs)
+    route.id = UUID()
+    return route
+  }
+
+  /// `media` 是要打开的详情，跟随“默认打开 TMDB 详情”时可能已经换成 TMDB 条目。
+  @MainActor func navigationEntry(for media: MediaInfo) -> ImageNavigationEntry {
     ImageNavigationEntry(
-      id: id,
-      route: .media(media),
-      loadingPosterURL: localPosterURL,
-      presentationStyle: .direct,
-      cachedContent: cachedContent
-    )
+      id: id, route: .media(media), loadingPosterURL: localPosterURL, presentationStyle: .direct)
   }
 }
 
@@ -48,17 +58,9 @@ final class TopShelfNavigationRouter: ObservableObject {
   }
 
   @discardableResult
-  func handle(_ url: URL, currentSessionID: String? = nil) -> Bool {
-    guard let payload = TopShelfDeepLink.payload(from: url) else { return false }
-    // 本地海报和详情缓存按会话号分区：同账号的旧卡片仍然可以打开，但不能把旧会话写下的
-    // 完整详情、背景图当成本会话的已准备内容——那样详情页会跳过请求，显示另一个批次的旧数据。
-    let reusesLocalCache = currentSessionID == payload.sessionID
-    guard
-      let route = PendingTopShelfRoute(
-        payload: payload,
-        localPosterURL: reusesLocalCache ? store?.previewImageURL(for: payload, at: Date()) : nil,
-        cachedContent: reusesLocalCache ? store?.cachedContent(for: payload, at: Date()) : nil
-      )
+  func handle(_ url: URL) -> Bool {
+    guard let payload = TopShelfDeepLink.payload(from: url),
+      let route = PendingTopShelfRoute(payload: payload, localPosterURL: store?.cardImageURL(for: payload))
     else { return false }
     pendingRoute = route
     return true
@@ -93,7 +95,7 @@ final class TopShelfNavigationRouter: ObservableObject {
     return media
   }
 
-  /// 深链不接受文件地址；本地海报只能由当前共享快照解析。
+  /// 深链不接受文件地址；本地图片只能由已发布的货架解析。
   nonisolated private static func remotePosterPath(_ path: String?) -> String? {
     guard let path, let url = URL(string: path) else { return nil }
     guard let scheme = url.scheme else { return path }
@@ -108,90 +110,25 @@ nonisolated enum TopShelfNavigationDisposition: Equatable {
   case discard
 }
 
-/// 入口被丢弃的原因。判定集中在 `decision(for:)`，这个值同时决定调用方是否要重建货架，
-/// 不只是日志字段（`tabUnavailable`/`loggedOut` 不应去动货架）。
+/// 这次点击没有打开详情的原因。
 nonisolated enum TopShelfNavigationRejection: String, Equatable, Sendable {
-  case loggedOut
-  case foreignAccount
-  case staleSession
-  case tabUnavailable
   case detailAccessDenied
-  /// 账号没变，但会话身份变了（权限指纹），且无法干净续接时的兜底原因。
-  case sessionReplaced
-  /// 订阅/Fork 这类贵弹窗正在呈现：按深链入口的规则放弃，不打断用户工作，也不提示。
+  /// 已登录，但连不上服务器，账号资料也没有保存过。
+  case accountUnavailable
+  /// 一直等不到弹窗关闭，没能打开。
+  case timedOut
+  /// 订阅/Fork 这类贵弹窗正在呈现：不打断用户工作，也不提示。
   case costlyModal
 }
 
-nonisolated struct TopShelfNavigationDecision: Equatable {
-  let disposition: TopShelfNavigationDisposition
-  let rejection: TopShelfNavigationRejection?
-}
-
 nonisolated enum TopShelfNavigationPolicy {
+  /// 只看现在是谁在用：没登录就等他选好账号，登录后按他的权限打开。卡片当初是谁的推荐不影响。
   static func disposition(
-    for route: PendingTopShelfRoute,
-    isPreparingStartupSession: Bool,
-    isLoggedIn: Bool,
-    currentSessionID: String,
-    currentAccountKey: String? = nil,
-    canViewDetails: Bool,
-    visibleTabs: [ContentViewModel.Tab]
+    isPreparingStartupSession: Bool, isLoggedIn: Bool, canViewDetails: Bool
   ) -> TopShelfNavigationDisposition {
-    decision(
-      for: route,
-      isPreparingStartupSession: isPreparingStartupSession,
-      isLoggedIn: isLoggedIn,
-      currentSessionID: currentSessionID,
-      currentAccountKey: currentAccountKey,
-      canViewDetails: canViewDetails,
-      visibleTabs: visibleTabs
-    ).disposition
-  }
-
-  /// 账号边界用账号归属键派生的 `accountKey`，不是每个会话新生成的 `imageNamespace`：
-  /// 后者一变（改权限、重登、切服）就会让主屏上所有旧卡片都点不动，而卡片通常比会话活得久。
-  /// 旧卡片没有 `accountKey`，无法核实归属时拒绝交接。
-  static func decision(
-    for route: PendingTopShelfRoute,
-    isPreparingStartupSession: Bool,
-    isLoggedIn: Bool,
-    currentSessionID: String,
-    currentAccountKey: String?,
-    canViewDetails: Bool,
-    visibleTabs: [ContentViewModel.Tab]
-  ) -> TopShelfNavigationDecision {
-    guard isLoggedIn else {
-      return TopShelfNavigationDecision(disposition: .discard, rejection: .loggedOut)
-    }
-    guard
-      TopShelfAccountKey.matches(
-        card: route.payload.accountKey,
-        current: currentAccountKey,
-        sessionID: route.payload.sessionID,
-        currentSessionID: currentSessionID
-      )
-    else {
-      // 令牌有效但用户资料还没恢复：此刻没有账号可判定，不能把卡片当过期消费掉，
-      // 否则恢复出同一账号后详情也不会再打开。等启动校验给出账号后再决定。
-      if route.payload.accountKey != nil, currentAccountKey == nil, isPreparingStartupSession {
-        return TopShelfNavigationDecision(disposition: .wait, rejection: nil)
-      }
-      let rejection: TopShelfNavigationRejection =
-        route.payload.accountKey == nil || currentAccountKey == nil
-        ? .staleSession : .foreignAccount
-      return TopShelfNavigationDecision(disposition: .discard, rejection: rejection)
-    }
-    guard canViewDetails, visibleTabs.contains(route.targetTab) else {
-      // `.wait` 不是丢弃：目标 Tab 只是启动校验期间还没出现，等条件成熟会重新判定。
-      // 拒绝原因只属于 `.discard`，等待中的入口不带原因。
-      return TopShelfNavigationDecision(
-        disposition: isPreparingStartupSession ? .wait : .discard,
-        rejection: isPreparingStartupSession ? nil : (canViewDetails ? .tabUnavailable : .detailAccessDenied)
-      )
-    }
-    return TopShelfNavigationDecision(
-      disposition: isPreparingStartupSession ? .preview : .open,
-      rejection: nil
-    )
+    guard isLoggedIn else { return .wait }
+    // 启动核对完之前权限可能是旧的，先不拒绝。
+    guard canViewDetails else { return isPreparingStartupSession ? .wait : .discard }
+    return isPreparingStartupSession ? .preview : .open
   }
 }

@@ -110,8 +110,7 @@ final class LogViewerViewModel: ObservableObject {
   }
 
   var storageErrorMessage: String? {
-    let messages = LogStorageIssue.allCases.filter { storageIssues.contains($0) }.map(\.message)
-    return messages.isEmpty ? nil : messages.joined(separator: "\n")
+    LogDisplayFormatting.storageMessage(storageIssues)
   }
 
   var showsEmptyState: Bool {
@@ -133,6 +132,15 @@ final class LogViewerViewModel: ObservableObject {
     )
   }
 
+  func makeExportRequest() -> LogExportSnapshot.Request {
+    var query = makeQuery()
+    query.limit = .max
+    let level = levelFilter == .error ? levelFilter.title : "\(levelFilter.title) 及以上"
+    return LogExportSnapshot.Request(
+      store: store, query: query, timeZone: calendar.timeZone,
+      filters: "\(timeFilter.title) · \(level)")
+  }
+
   func reloadRecords() async {
     reloadGeneration &+= 1
     let generation = reloadGeneration
@@ -151,6 +159,11 @@ final class LogViewerViewModel: ObservableObject {
 }
 
 enum LogDisplayFormatting {
+  nonisolated static func storageMessage(_ issues: Set<LogStorageIssue>) -> String? {
+    let messages = LogStorageIssue.allCases.filter { issues.contains($0) }.map(\.message)
+    return messages.isEmpty ? nil : messages.joined(separator: "\n")
+  }
+
   static let timestamp: DateFormatter = {
     let formatter = DateFormatter()
     formatter.locale = Locale(identifier: "en_US_POSIX")

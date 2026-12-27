@@ -283,6 +283,13 @@ nonisolated struct UncertainEpisodeMatch: Equatable, Sendable {
   /// 服务器上的集名和这一集同季唯一的具体标题相同，但不够确认（集名来源不清楚，或编号还没在 TMDB 查空）。只作参考，面板里不写，免得说明太长。
   var titleMatches = false
 
+  var permitsNumberPlayback = false
+
+  /// 仅对当前候选适用，不能把同一集的其他副本一起放宽。
+  var acceptsCardPlayback: Bool {
+    permitsNumberPlayback && episodeGroup == nil && hasNoContraryEvidence
+  }
+
   /// 没有迹象表明这个文件是别的集：编号不指向别的集，播出日期也没有对不上。「继续播放」以 MoviePilot 的 TMDB 集列表为准，
   /// 这样的文件不问就播（`EpisodeMatchAcceptance.consistentNumberMatches`），有迹象的打开面板说明、由用户决定。
   /// 整季日期都差两三天（`hasConsistentSeasonOffset`）也算对不上：面板只在没有别的编号顺序时才放宽它（见
@@ -295,6 +302,7 @@ nonisolated struct UncertainEpisodeMatch: Equatable, Sendable {
 
   /// 可信程度，越小越可信：没有反证、播出日期对不上、编号指向别的剧。同一集有几份时据此选代表、排起播顺序。
   var credibilityRank: Int {
+    if acceptsCardPlayback { return -1 }
     if identityConflict { return 2 }
     return hasNoContraryEvidence ? 0 : 1
   }
@@ -410,7 +418,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
   init(
     serverName: String, hasSeries: Bool, episodes: [ServerMediaItem], incompleteReason: String? = nil,
     lists: [EpisodeListKey: [TmdbEpisode]] = [:], records: [EpisodeTransferRecord] = [],
-    evidence: EpisodeEvidence = EpisodeEvidence()
+    evidence: EpisodeEvidence = EpisodeEvidence(), permitsNumberPlayback: Bool = false
   ) {
     self.serverName = serverName
     self.hasSeries = hasSeries
@@ -516,7 +524,9 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
           let match = UncertainEpisodeMatch(
             season: key.season, episode: number, episodeGroup: key.episodeGroup, airDate: airDate,
             hasConsistentSeasonOffset: hasOffset, serverHasNoMetadata: hasNoMetadata,
-            identityConflict: evidence.conflicts(file), referenceAirDate: first?.airDate, titleMatches: titleMatches)
+            identityConflict: evidence.conflicts(file), referenceAirDate: first?.airDate, titleMatches: titleMatches,
+            permitsNumberPlayback: permitsNumberPlayback && range.count == 1 && file.seriesID != nil
+              && (file.episodeNumberEnd == nil || file.episodeNumberEnd == file.episodeNumber))
           uncertain[id, default: []].append(UncertainFile(item: file, match: match))
           matched = true
         }
@@ -777,11 +787,23 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
     case needsIndex
   }
 
+  /// 摘要不能证实新出现的 TVDB / IMDb 编号，仍须由原剧、文件、季集范围和已知编号共同核对。
+  static func matchesSummary(_ file: ServerMediaItem, _ fresh: ServerMediaItem) -> Bool {
+    fresh.hasFile && fresh.kind == .episode && fresh.id == file.id && file.seriesID != nil
+      && fresh.seriesID == file.seriesID && fresh.seasonNumber == file.seasonNumber
+      && fresh.episodeNumber == file.episodeNumber && fresh.episodeNumberEnd == file.episodeNumberEnd
+      && file.externalIDs.allSatisfy { fresh.externalIDs[$0.key] == $0.value }
+  }
+
   /// 起播前重新读到的条目还是不是要播的这一集。`recorded` 是对应表里记的条目，只知道条目 ID 时为 nil。
   /// `basis` 是对应表按外部编号反查或按标题核实时的依据（见 `confirmedBy`），复核时它也不能变。
   static func recheck(
     _ fresh: ServerMediaItem, recorded: ServerMediaItem?, tmdbEpisodeID: Int, basis: EpisodeConfirmationBasis? = nil
   ) -> Recheck {
+    if let recorded, recorded.isEpisodeSummary {
+      guard matchesSummary(recorded, fresh) else { return .changed }
+      return fresh.tmdbEpisodeID == nil || fresh.tmdbEpisodeID == tmdbEpisodeID ? .same : .changed
+    }
     if fresh.tmdbEpisodeID == tmdbEpisodeID { return .same }
     guard let recorded else { return fresh.tmdbEpisodeID == nil ? .needsIndex : .changed }
     if let recordedID = recorded.tmdbEpisodeID {
@@ -826,10 +848,13 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
   /// 「继续播放」按服务器上这份续播（`PlaybackTarget.seriesFile`）都按这一处：
   /// - 当成某一集播的（`judgement.tmdbEpisodeID`）：条目还是对应表里记的那一集（`recheck`）；按季号集号对上、
   ///   要核对日期的（`airDateReference`），重新读到的播出日期也不能和那一集对不上（日期可能刚补上或改了）。
-  /// - 对不到集列表、照常播的：判断它时用到的信息都没变（还在同一部剧下；有编号的编号和季号集号不变，没编号的同 `recheck`）。
+  /// - 对不到集列表的：按原文件播，复核同剧、季集范围和已有编号。摘要补出的编号没有指定的目标集要比对。
   static func admit(_ fresh: ServerMediaItem, as judgement: EpisodeFileJudgement) -> Admission {
     guard let tmdbEpisodeID = judgement.tmdbEpisodeID else {
       guard let recorded = judgement.file else { return .changed }
+      if recorded.isEpisodeSummary {
+        return matchesSummary(recorded, fresh) ? .same : .changed
+      }
       if let recordedID = recorded.tmdbEpisodeID {
         guard let freshID = fresh.tmdbEpisodeID else { return .lostEpisodeID }
         guard freshID == recordedID, sameSeries(fresh, recorded), fresh.seasonNumber == recorded.seasonNumber,
@@ -938,8 +963,8 @@ struct EpisodeMatchingSources {
   /// 一套编号有哪几季：`episodeGroup` 为 nil 是默认顺序（TMDB 季号），否则是那个剧集组（组内季号）。
   /// MoviePilot 读 TMDB 失败时返回空列表。
   let seasons: (_ episodeGroup: String?) async throws -> [Int]
-  /// 这部剧成功的整理记录（已按 TMDB 编号筛过）
-  /// 这部剧的整理记录。参数是要对整理记录的文件（服务器条目 ID）：出现上次读时没有的文件时要重读。
+  let permitsNumberPlayback: Bool
+  /// 这部剧成功的整理记录（已按 TMDB 编号筛过）。出现上次读时没有的文件时要重读。
   let transferRecords: (_ files: [String]) async throws -> [EpisodeTransferRecord]
   /// 文件以外的依据（见 `EpisodeEvidence`）：`local` 是只用本地数据建的对应表。只给本机已有的，马上返回，不等任何外部请求；
   /// 缺的由提供方在后台补，补完自己通知刷新。
@@ -948,11 +973,13 @@ struct EpisodeMatchingSources {
   init(
     seasonList: @escaping @MainActor (EpisodeListKey) async throws -> [TmdbEpisode],
     seasons: @escaping (_ episodeGroup: String?) async throws -> [Int],
+    permitsNumberPlayback: Bool = false,
     transferRecords: @escaping (_ files: [String]) async throws -> [EpisodeTransferRecord],
     evidence: ((_ episodes: [ServerMediaItem], _ local: ServerEpisodeIndex) async -> EpisodeEvidence)? = nil
   ) {
     self.seasonList = seasonList
     self.seasons = seasons
+    self.permitsNumberPlayback = permitsNumberPlayback
     self.transferRecords = transferRecords
     self.evidence = evidence
   }
@@ -971,10 +998,12 @@ enum EpisodeMatchLoader {
     sources: EpisodeMatchingSources, describe: (Error) -> String
   ) async throws -> ServerEpisodeIndex {
     var records: [EpisodeTransferRecord] = []
-    let unnumberedFiles = episodes.filter { $0.hasFile && $0.tmdbEpisodeID == nil }.map(\.id)
-    if !unnumberedFiles.isEmpty {
+    let filesWithPaths = episodes.filter {
+      $0.hasFile && $0.tmdbEpisodeID == nil && EpisodeFilePath(path: $0.path) != nil
+    }.map(\.id)
+    if !filesWithPaths.isEmpty {
       do {
-        records = try await sources.transferRecords(unnumberedFiles)
+        records = try await sources.transferRecords(filesWithPaths)
       } catch let error where !(error is CancellationError) {
         Logger.warning("[Playback] 没能读取 MoviePilot 的整理记录，将尝试其他单集匹配依据: \(describe(error))")
       }
@@ -1028,14 +1057,16 @@ enum EpisodeMatchLoader {
     try Task.checkCancellation()
     var index = await buildIndex(
       serverName: serverName, hasSeries: hasSeries, episodes: episodes,
-      incompleteReason: incompleteReason ?? listFailure, lists: lists, records: records, evidence: EpisodeEvidence())
-    if !unnumberedFiles.isEmpty, let provide = sources.evidence {
+      incompleteReason: incompleteReason ?? listFailure, lists: lists, records: records,
+      permitsNumberPlayback: sources.permitsNumberPlayback, evidence: EpisodeEvidence())
+    if let provide = sources.evidence, episodes.contains(where: { $0.hasFile && $0.tmdbEpisodeID == nil }) {
       let evidence = await provide(episodes, index)
       try Task.checkCancellation()
       if !evidence.isEmpty {
         index = await buildIndex(
           serverName: serverName, hasSeries: hasSeries, episodes: episodes,
-          incompleteReason: incompleteReason ?? listFailure, lists: lists, records: records, evidence: evidence)
+          incompleteReason: incompleteReason ?? listFailure, lists: lists, records: records,
+          permitsNumberPlayback: sources.permitsNumberPlayback, evidence: evidence)
       }
     }
     if let summary = index.summary.logText {
@@ -1085,11 +1116,11 @@ enum EpisodeMatchLoader {
   @concurrent
   private static func buildIndex(
     serverName: String, hasSeries: Bool, episodes: [ServerMediaItem], incompleteReason: String?,
-    lists: [EpisodeListKey: [TmdbEpisode]], records: [EpisodeTransferRecord], evidence: EpisodeEvidence
+    lists: [EpisodeListKey: [TmdbEpisode]], records: [EpisodeTransferRecord], permitsNumberPlayback: Bool, evidence: EpisodeEvidence
   ) async -> ServerEpisodeIndex {
     ServerEpisodeIndex(
       serverName: serverName, hasSeries: hasSeries, episodes: episodes, incompleteReason: incompleteReason,
-      lists: lists, records: records, evidence: evidence)
+      lists: lists, records: records, evidence: evidence, permitsNumberPlayback: permitsNumberPlayback)
   }
 }
 

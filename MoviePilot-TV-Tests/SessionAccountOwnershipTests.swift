@@ -1,3 +1,4 @@
+import AetherEngine
 import Combine
 import Kingfisher
 import UIKit
@@ -46,6 +47,11 @@ final class SessionAccountOwnershipTests: XCTestCase {
     _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
     XCTAssertEqual(manager.session.account?.owner, .verified(a))
     return manager
+  }
+
+  private func removeCurrentAccount(_ manager: SessionManager) throws {
+    XCTAssertTrue(manager.removeAccount(try XCTUnwrap(manager.store.index.account(manager.recordID))))
+    manager.accountData.retryTrialDeletions()
   }
 
   private func count(_ path: String) async -> Int {
@@ -182,22 +188,22 @@ final class SessionAccountOwnershipTests: XCTestCase {
       await stub.respond("/system/global", status: 503)
       _ = try? await api.fetchSettings()
       XCTAssertNil(api.backendVersion.confirmed)
-      XCTAssertEqual(filter.sitesString, "9")
+      XCTAssertEqual(filter.siteQuery(for: .resource), .sites("9"))
       filter.selectedSites = [9]
       await filter.loadSites()
       XCTAssertEqual(filter.availableSites.map(\.id), [1])
       XCTAssertEqual(filter.selectedSites, [9])
-      XCTAssertEqual(filter.sitesString(for: .subtitle), "9")
+      XCTAssertEqual(filter.siteQuery(for: .subtitle), .sites("9"))
       filter.selectedSites = []
-      XCTAssertEqual(filter.sitesString, "1")
+      XCTAssertEqual(filter.siteQuery(for: .resource), .sites("1"))
       filter.selectedSites = nil
-      XCTAssertEqual(filter.sitesString(for: .resource), "9")
-      XCTAssertEqual(filter.sitesString(for: .subtitle), "8")
+      XCTAssertEqual(filter.siteQuery(for: .resource), .sites("9"))
+      XCTAssertEqual(filter.siteQuery(for: .subtitle), .sites("8"))
 
       let handler = MediaActionHandler(apiService: api)
       let media = MediaInfo(tmdb_id: 550, title: "A", type: "电影")
-      let resource = await handler.searchResourcesTargetUsingDefaultSites(for: media)
-      let subtitle = await handler.subtitleSearchRequestUsingDefaultSites(for: media)
+      let resource = await handler.searchResourcesTargetUsingDefaultSites(for: media, source: nil)
+      let subtitle = await handler.subtitleSearchRequestUsingDefaultSites(for: media, source: nil)
       XCTAssertEqual(resource?.sites, "9")
       XCTAssertEqual(subtitle?.sites, "8")
       await settings.loadSites()
@@ -207,14 +213,83 @@ final class SessionAccountOwnershipTests: XCTestCase {
       await stub.respond("/system/global", json: basic)
       await api.verifyAccount()
       XCTAssertNotNil(api.backendVersion.confirmed)
-      XCTAssertEqual(filter.sitesString, "9", "补核成功不能让之前的列表变成完整配置")
+      XCTAssertEqual(filter.siteQuery(for: .resource), .sites("9"), "补核成功不能让之前的列表变成完整配置")
       filter.selectedSites = [1, 9]
       await filter.loadSites()
       XCTAssertEqual(filter.selectedSites, [1])
       await settings.loadSites()
-      XCTAssertEqual(settings.defaultSearchSites, [])
-      XCTAssertEqual(settings.defaultSubtitleSearchSites, [])
+      XCTAssertEqual(settings.defaultSearchSites, [9])
+      XCTAssertEqual(settings.defaultSubtitleSearchSites, [8])
+      XCTAssertTrue(settings.needsSiteSelection([9]))
     }
+  }
+
+  func testReenabledSitesRejoinDefaultAndPageSearchesWithoutReselection() async throws {
+    let manager = try await login()
+    let api = manager.current
+    let settings = SystemViewModel(apiService: api)
+    settings.defaultSearchSites = [1, 3, 9]
+    settings.defaultSubtitleSearchSites = [1, 3]
+    let filter = SiteFilterViewModel(apiService: api)
+    filter.selectedSites = [1, 3, 9]
+
+    for active in [false, true] {
+      await stub.respond("/site", json: #"""
+        [{"id":1,"name":"一","domain":"one.local","is_active":true},
+         {"id":3,"name":"三","domain":"three.local","is_active":\#(active)}]
+        """#)
+      await settings.loadSites()
+      await filter.loadSites()
+      XCTAssertEqual(settings.siteChoiceScope.range, .all)
+      XCTAssertEqual(settings.defaultSearchSites, [1, 3])
+      XCTAssertEqual(settings.defaultSubtitleSearchSites, [1, 3])
+      XCTAssertEqual(filter.selectedSites, [1, 3])
+      let expected: SearchSiteScope.Query = .sites(active ? "1,3" : "1")
+      XCTAssertEqual(filter.submission(for: .resource), expected)
+      let defaults = SiteFilterViewModel(apiService: api)
+      await defaults.loadSites()
+      XCTAssertEqual(defaults.submission(for: .resource), expected)
+      XCTAssertEqual(defaults.submission(for: .subtitle), expected)
+    }
+  }
+
+  func testEditingOtherSitesKeepsDisabledDefaultsAndPageChoicesUntilExplicitCleanup() async throws {
+    let manager = try await login()
+    let api = manager.current
+    let settings = SystemViewModel(apiService: api)
+    settings.defaultSearchSites = [1, 2, 3]
+    settings.defaultSubtitleSearchSites = [1, 3]
+    let filter = SiteFilterViewModel(apiService: api)
+    filter.selectedSites = [1, 2, 3]
+
+    func loadSites(thirdActive: Bool) async {
+      await stub.respond("/site", json: #"""
+        [{"id":1,"name":"一","domain":"one.local","is_active":true},
+         {"id":2,"name":"二","domain":"two.local","is_active":true},
+         {"id":3,"name":"三","domain":"three.local","is_active":\#(thirdActive)}]
+        """#)
+      await settings.loadSites()
+      await filter.loadSites()
+    }
+
+    await loadSites(thirdActive: false)
+    settings.defaultSearchSites.remove(2)
+    settings.defaultSubtitleSearchSites.insert(2)
+    filter.selectedSites = filter.editedSelection([1, 3])
+    XCTAssertEqual(settings.defaultSearchSites, [1, 3])
+    XCTAssertEqual(settings.defaultSubtitleSearchSites, [1, 2, 3])
+    XCTAssertEqual(filter.selectedSites, [1, 3])
+    XCTAssertEqual(filter.submission(for: .resource), .sites("1"))
+    XCTAssertEqual(settings.siteChoiceScope.resolve(settings.defaultSubtitleSearchSites), .sites("1,2"))
+
+    // 用户明确清理字幕站点，资源偏好和页面临时选择不受影响。
+    settings.defaultSubtitleSearchSites = try XCTUnwrap(
+      settings.siteChoiceScope.visibleSelection(settings.defaultSubtitleSearchSites))
+    await loadSites(thirdActive: true)
+    XCTAssertEqual(filter.submission(for: .resource), .sites("1,3"))
+    filter.selectedSites = nil
+    XCTAssertEqual(filter.submission(for: .resource), .sites("1,3"))
+    XCTAssertEqual(filter.submission(for: .subtitle), .sites("1,2"))
   }
 
   func testPendingOwnerKeepsSelectedSitesEvenWithConfirmedVersion() async throws {
@@ -227,7 +302,18 @@ final class SessionAccountOwnershipTests: XCTestCase {
     await filter.loadSites()
     XCTAssertEqual(filter.siteScope.range, .enabled)
     XCTAssertEqual(filter.selectedSites, [9])
-    XCTAssertEqual(filter.sitesString, "9")
+    XCTAssertEqual(filter.siteQuery(for: .resource), .sites("9"))
+
+    await stub.respond("/site", json: #"[{"id":1,"name":"启用","is_active":true},{"id":2,"name":"停用","is_active":false}]"#)
+    filter.selectedSites = [2, 9]
+    await filter.loadSites()
+    XCTAssertEqual(filter.selectedSites, [2, 9])
+    XCTAssertEqual(filter.siteQuery(for: .resource), .sites("2,9"))
+    filter.selectedSites = [2]
+    XCTAssertEqual(filter.siteQuery(for: .resource), .needsSelection)
+    filter.selectedSites = filter.editedSelection([1, 2, 9])
+    XCTAssertEqual(filter.selectedSites, [1, 9])
+    XCTAssertEqual(filter.submission(for: .resource), .sites("1,9"))
   }
 
   func testSiteResponseCannotClipSelectionAcrossVersionVerification() async throws {
@@ -280,8 +366,8 @@ final class SessionAccountOwnershipTests: XCTestCase {
       XCTAssertNil(filter.siteLoadError)
       XCTAssertEqual(filter.siteScope.range, .subscription)
       XCTAssertEqual(filter.availableSites.map(\.id), [1])
-      XCTAssertEqual(filter.sitesString, "2")
-      XCTAssertNil(filter.siteScope.query(for: []))
+      XCTAssertEqual(filter.siteQuery(for: .resource), .sites("2"))
+      XCTAssertEqual(filter.siteScope.resolve([]), .sites(nil))
       let paths = await stub.requestPaths().filter { $0.contains("/site") || $0.hasSuffix("/user/current") }
       let probe = status == 403 ? ["/api/v1/user/current"] : []
       XCTAssertEqual(paths, ["/api/v1/site"] + probe + ["/api/v1/site/rss"])
@@ -311,7 +397,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
       await load.value
 
       XCTAssertEqual(manager.current.token, "viewer-renewed", detail)
-      XCTAssertEqual(filter.sitesString, "2", detail)
+      XCTAssertEqual(filter.siteQuery(for: .resource), .sites("2"), detail)
       let siteCalls = await stub.calls(under: "/site")
       if expectsFallback {
         XCTAssertNil(filter.siteLoadError, detail)
@@ -335,7 +421,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
       filter.selectedSites = [2]
       await filter.loadSites()
       XCTAssertEqual(filter.siteScope.range, .unavailable)
-      XCTAssertEqual(filter.sitesString, "2")
+      XCTAssertEqual(filter.siteQuery(for: .resource), .sites("2"))
       XCTAssertNotNil(filter.siteLoadError)
       if status == 503 { XCTAssertEqual(filter.siteLoadError, "服务器暂时不可用，请稍后再试") }
       let probes = await count("/user/current")
@@ -374,7 +460,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
       await filter.loadSites()
       XCTAssertEqual(filter.siteLoadError, message, "status \(status)")
       XCTAssertEqual(filter.siteScope.range, .enabled)
-      XCTAssertEqual(filter.sitesString, "2")
+      XCTAssertEqual(filter.siteQuery(for: .resource), .sites("2"))
     }
     let rss = await count("/site/rss")
     XCTAssertEqual(rss, 0)
@@ -516,12 +602,14 @@ final class SessionAccountOwnershipTests: XCTestCase {
       await stub.respond(path, status: missingArtwork ? 404 : 401)
       await stub.holdNext(path)
       let publisher = TopShelfManager(
-        manager: manager, store: store, defaults: defaults, fetchSources: { [] },
+        manager: manager, store: store, fetchSources: { [] },
         fetchRecommendations: { _ in try await api.fetchRecommend(path: "/recommend/movie") },
         fetchDetail: { $0 },
-        fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
-        fetchBackgroundImage: { _ in
-          try await api.fetchTopShelfImageResource(at: URL(string: "https://session-refresh-tests.local/api/v1/art")!)
+        fetchImage: { url in
+          guard url.path.hasSuffix("/art") else {
+            return TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
+          }
+          return try await api.fetchTopShelfImageResource(at: url)
         },
         storeToken: { _, _ in true }, notifyChange: {})
       publisher.start()
@@ -534,7 +622,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
       let deadline = ContinuousClock.now + .seconds(3)
       while publisher.status == .syncing && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
       XCTAssertEqual(publisher.status, .ready)
-      XCTAssertEqual(try store.loadState()?.snapshot?.items.first?.backgroundIsPoster, true)
+      XCTAssertEqual(try store.loadState()?.snapshot?.items.first?.needsImageRetry, true)
       let loads = await count("/recommend/movie")
       XCTAssertEqual(loads, missingArtwork ? 1 : 2)
       let imageLoads = await count("/art")
@@ -551,7 +639,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
       json: #"[{"tmdb_id":10,"type":"电影","title":"卡片","poster_path":"https://images.local/1.jpg"}]"#)
     await stub.holdNext("/recommend/movie")
     let publisher = TopShelfManager(
-      manager: manager, store: store, defaults: defaults, fetchSources: { [] },
+      manager: manager, store: store, fetchSources: { [] },
       fetchRecommendations: { _ in try await api.fetchRecommend(path: "/recommend/movie") },
       fetchDetail: { $0 },
       fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
@@ -2069,7 +2157,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
     publisher.start(refreshImmediately: false)
     await publisher.refreshNow()
     let configuration = try XCTUnwrap(try store.loadState()?.refreshConfiguration)
-    let revision = try XCTUnwrap(manager.store.loadMarker()).revision
+    let revision = try XCTUnwrap(manager.store.marker(for: manager.recordID)).revision
     keychain.canWrite = false
 
     for status in [-1, 503, 401, 429] {
@@ -2078,7 +2166,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
       XCTAssertTrue(manager.current === service)
       XCTAssertTrue(manager.session.canMaintainAccount, "上次已核实，探测失败 \(status) 不改变归属")
       XCTAssertEqual(manager.session.account?.owner, .verified(a))
-      XCTAssertEqual(manager.store.loadMarker()?.revision, revision)
+      XCTAssertEqual(manager.store.marker(for: manager.recordID)?.revision, revision)
       XCTAssertNil(manager.pendingPlaintextConsent)
       XCTAssertEqual(try store.loadState()?.refreshConfiguration, configuration)
     }
@@ -2275,6 +2363,8 @@ final class SessionAccountOwnershipTests: XCTestCase {
     let record = StoredSessionRecord(
       formatVersion: nil, revision: 1, baseURL: server, token: "original", currentUser: user,
       username: "original", password: "secret", imageNamespace: "legacy-namespace", ownership: ownership)
+    // 同一用例会多次模拟从旧客户端升级，每轮从尚未接管的旧存储开始。
+    defaults.removeObject(forKey: SessionStore.indexKey)
     XCTAssertTrue(SessionStore(defaults: defaults, keychain: keychain).saveRecordInKeychain(record))
     let target = EpisodeTrialTarget(
       identity: MediaIdentity(source: "themoviedb", mediaId: "101"), season: 1, episodeGroup: nil,
@@ -2386,7 +2476,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
     await stub.respond("/subscribe/830", json: existing)
     await stub.respond("/site/rss", json: "[]")
     await stub.respond("/download/clients", json: "[]")
-    await stub.respond("/system/setting/public/Directories", json: #"{"value":[]}"#)
+    await stub.respond("/download/paths", json: "[]")
     await stub.resumeHeld()
     let ready = await open.value
     XCTAssertTrue(ready)
@@ -2777,7 +2867,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
       let endings = try JSONDecoder().decode([EpisodeTrialStoredEnding].self, from: XCTUnwrap(defaults.data(forKey: key)))
       XCTAssertEqual(endings, [other])
       XCTAssertFalse(EpisodeTrialStorage.hasData(for: fallback, defaults: defaults))
-      try manager.clearAccountData(account)
+      try removeCurrentAccount(manager)
     }
   }
 
@@ -2812,7 +2902,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertNil(defaults.data(forKey: legacy + ".credentials"))
   }
 
-  func testNewerTargetProgressWinsAndClearingOneAccountCannotAffectOther() async throws {
+  func testNewerTargetProgressWinsAndRemovingOneAccountCannotAffectOther() async throws {
     await configure()
     var newer = try seedLegacy()
     newer.batchID = "new"
@@ -2823,7 +2913,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
     let manager = launch()
     await manager.current.refreshCurrentUserForStartup()
     XCTAssertEqual(manager.current.sessionScope.episodeTrial.credentials, [newer])
-    try manager.clearAccountData(target)
+    try removeCurrentAccount(manager)
     XCTAssertNil(defaults.data(forKey: target.trialKey + ".credentials"))
     XCTAssertTrue(defaults.bool(forKey: other.trialKey + ".filterGroupSeen"))
   }
@@ -3427,28 +3517,23 @@ final class SessionAccountOwnershipTests: XCTestCase {
     return (manager, credential)
   }
 
-  func testClearingBoundMigrationCannotRestoreTrialOnNextLaunch() async throws {
+  func testRemovingAccountWithBoundMigrationCannotRestoreTrialOnNextLogin() async throws {
     for beforeJournal in [true, false] {
       let (manager, _) = try await interruptMigration(beforeJournal: beforeJournal)
       let target = try XCTUnwrap(manager.session.account)
       let other = AccountIdentity(profileKey: target.profileKey, owner: .verified(b))
       defaults.set(true, forKey: other.trialKey + ".filterGroupSeen")
-      let client = manager.current
-      let old = client.sessionScope.episodeTrial
       defaults.refused = nil
-      try manager.clearAccountData(target)
+      try removeCurrentAccount(manager)
 
-      XCTAssertTrue(client === manager.current)
-      XCTAssertFalse(client.sessionScope.episodeTrial === old)
-      XCTAssertNil(manager.session.pendingTrialMigration)
-      XCTAssertNil(manager.session.ownership.migrationSource)
       XCTAssertFalse(EpisodeTrialStorage.hasData(for: target, defaults: defaults))
       XCTAssertNil(defaults.object(forKey: legacy + ".outgoing"))
       XCTAssertNil(defaults.object(forKey: legacy + ".credentials"))
       XCTAssertNil(defaults.object(forKey: legacy + ".filterGroupSeen"))
       let cold = launch()
+      XCTAssertNil(cold.session.token)
+      _ = try await cold.login(username: "test-user", password: "secret", serverURL: server)
       XCTAssertNil(cold.session.pendingTrialMigration)
-      await cold.current.refreshCurrentUserForStartup()
       XCTAssertEqual(cold.session.account, target)
       XCTAssertTrue(cold.current.sessionScope.episodeTrial.credentials.isEmpty)
       XCTAssertFalse(cold.current.sessionScope.episodeTrial.hasSeenFilterGroup)
@@ -3461,12 +3546,12 @@ final class SessionAccountOwnershipTests: XCTestCase {
     let target = try XCTUnwrap(manager.session.account)
     let other = AccountIdentity(profileKey: target.profileKey, owner: .verified(b))
     let journal = try XCTUnwrap(defaults.data(forKey: legacy + ".outgoing"))
-    let trial = manager.current.sessionScope.episodeTrial
     defaults.set(true, forKey: other.trialKey + ".filterGroupSeen")
-    try manager.clearAccountData(other)
+    var ownership = manager.session.ownership
+    let affected = try EpisodeTrialStorage.clear(other, ownership: &ownership, defaults: defaults)
+    XCTAssertEqual(affected, [other.trialKey])
+    XCTAssertEqual(ownership, manager.session.ownership)
     XCTAssertFalse(EpisodeTrialStorage.hasData(for: other, defaults: defaults))
-    XCTAssertTrue(manager.current.sessionScope.episodeTrial === trial)
-    XCTAssertEqual(manager.session.pendingTrialMigration, legacy)
     XCTAssertEqual(defaults.data(forKey: legacy + ".outgoing"), journal)
     defaults.refused = nil
     let cold = launch()
@@ -3474,7 +3559,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertEqual(cold.current.sessionScope.episodeTrial.credentials, [credential])
   }
 
-  func testClearingUnsupportedAccountRevokesItsUnboundMigrationSource() async throws {
+  func testRemovingUnsupportedAccountLeavesUnboundLegacyDataUnclaimed() async throws {
     await configure()
     _ = try seedLegacy()
     await stub.respond("/widget/context", status: 403)
@@ -3485,18 +3570,18 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertNil(defaults.object(forKey: legacy + ".credentials"), "迁移成功后原记录已删除")
     // 同一编号下后来出现的旧版数据没有迁移绑定，不能认作这个分区的记录。
     defaults.set(true, forKey: legacy + ".filterGroupSeen")
-    try manager.clearAccountData(fallback)
-    XCTAssertTrue(defaults.bool(forKey: legacy + ".filterGroupSeen"))
-    XCTAssertNil(manager.session.ownership.migrationSource)
+    try removeCurrentAccount(manager)
     XCTAssertFalse(EpisodeTrialStorage.hasData(for: fallback, defaults: defaults))
     let cold = launch()
-    XCTAssertNil(cold.session.ownership.migrationSource)
     await owner(a)
-    await cold.current.refreshCurrentUserForStartup()
+    _ = try await cold.login(username: "test-user", password: "secret", serverURL: server)
+    XCTAssertEqual(cold.session.account?.owner, .verified(a))
     XCTAssertTrue(cold.current.sessionScope.episodeTrial.credentials.isEmpty)
+    XCTAssertFalse(cold.current.sessionScope.episodeTrial.hasSeenFilterGroup)
+    XCTAssertTrue(defaults.bool(forKey: legacy + ".filterGroupSeen"))
   }
 
-  func testClearingOutgoingSourceDoesNotActivatePartiallyCopiedTrials() async throws {
+  func testRemovingOutgoingSourceDoesNotActivatePartiallyCopiedTrials() async throws {
     try await checkInterruptedOutgoingCopy(hasOriginal: false)
     try await checkInterruptedOutgoingCopy(hasOriginal: true)
   }
@@ -3534,33 +3619,38 @@ final class SessionAccountOwnershipTests: XCTestCase {
     let newer = EpisodeTrialStoredEnding(key: "101-1-4", ending: .noEligibleResource, endedAt: Date())
     let updated = try JSONEncoder().encode([newer])
     defaults.set(updated, forKey: endingKey)
+    // 重登后归属接口又被拒绝，这行只剩备用分区。移除它时要回滚未完成的迁出，不能动目标账号自己的记录。
+    manager.logout()
+    await stub.respond("/widget/context", status: 403)
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    XCTAssertEqual(manager.session.account, fallback)
+    let row = try XCTUnwrap(manager.store.index.account(manager.recordID))
+    XCTAssertEqual(row.cleanupPartitions.map(\.owner), [.unsupported])
+    await owner(a)
     if let interrupt {
       defaults.refused = interrupt == .restoreTarget ? credentialsKey : fallback.trialKey + ".credentials"
-      XCTAssertThrowsError(try manager.clearAccountData(fallback))
-      XCTAssertEqual(manager.session.pendingTrialMigration, fallback.trialKey)
+      try removeCurrentAccount(manager)
       XCTAssertNotNil(defaults.data(forKey: fallback.trialKey + ".outgoing"))
       if interrupt == .restoreTarget { XCTAssertEqual(defaults.data(forKey: credentialsKey), copy) }
+      _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+      XCTAssertEqual(manager.session.account, target)
+      XCTAssertFalse(manager.current.sessionScope.episodeTrial.isPartitionOpen, "回滚完成前不能打开目标分区")
       XCTAssertTrue(manager.current.sessionScope.episodeTrial.credentials.isEmpty)
       defaults.refused = nil
-      let resumed = launch()
-      await resumed.current.refreshCurrentUserForStartup()
-      XCTAssertNil(resumed.session.pendingTrialMigration)
-      XCTAssertFalse(EpisodeTrialStorage.hasData(for: fallback, defaults: defaults))
-      XCTAssertEqual(defaults.data(forKey: endingKey), updated)
-      XCTAssertEqual(resumed.current.sessionScope.episodeTrial.credentials, hasOriginal ? [original] : [])
-      return
+    } else {
+      defaults.refused = nil
+      try removeCurrentAccount(manager)
     }
-    defaults.refused = nil
-    try manager.clearAccountData(fallback)
-
-    XCTAssertFalse(EpisodeTrialStorage.hasData(for: fallback, defaults: defaults))
-    XCTAssertNil(manager.session.pendingTrialMigration)
-    XCTAssertEqual(manager.session.account, target)
-    XCTAssertEqual(defaults.data(forKey: endingKey), updated)
-    XCTAssertEqual(manager.current.sessionScope.episodeTrial.credentials, hasOriginal ? [original] : [])
     let cold = launch()
+    if interrupt == nil {
+      _ = try await cold.login(username: "test-user", password: "secret", serverURL: server)
+    } else {
+      await cold.current.refreshCurrentUserForStartup()
+    }
+    XCTAssertEqual(cold.session.account, target)
     XCTAssertNil(cold.session.pendingTrialMigration)
-    await cold.current.refreshCurrentUserForStartup()
+    XCTAssertFalse(EpisodeTrialStorage.hasData(for: fallback, defaults: defaults))
+    XCTAssertEqual(defaults.data(forKey: endingKey), updated)
     XCTAssertEqual(cold.current.sessionScope.episodeTrial.credentials, hasOriginal ? [original] : [])
   }
 
@@ -3824,9 +3914,6 @@ final class SessionAccountOwnershipTests: XCTestCase {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     addTeardownBlock { try? FileManager.default.removeItem(at: url) }
-    defaults.set(try JSONEncoder().encode(
-      Dictionary(uniqueKeysWithValues: RecommendViewModel.allShelves.map { ($0.id, true) })),
-      forKey: RecommendViewModel.localConfigKey)
     return TopShelfSharedStore(containerURL: url)
   }
 
@@ -3835,7 +3922,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
     onShare: @escaping @MainActor (String) -> Void = { _ in }
   ) -> TopShelfManager {
     TopShelfManager(
-      manager: manager, store: store, defaults: defaults,
+      manager: manager, store: store,
       fetchSources: { [] },
       fetchRecommendations: { _ in
         [MediaInfo(tmdb_id: 10, source: "themoviedb", title: "卡片", type: "电影",
@@ -3904,6 +3991,26 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertEqual(requests, 1)
   }
 
+  func testShelfCleanupNamespaceChangesOnlyWhenReplacementBecomesActive() async throws {
+    let manager = try await login()
+    let id = try XCTUnwrap(manager.recordID)
+    let store = try shelfStore()
+    let publisher = shelf(manager, store: store)
+    await publisher.refreshNow()
+    let initial = try XCTUnwrap(try store.loadState()?.activeSessionID)
+
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let updated = manager.session.imageNamespace
+    XCTAssertNotEqual(updated, initial)
+    XCTAssertEqual(manager.store.index.account(id)?.imageNamespace, initial)
+    XCTAssertEqual(try store.loadState()?.activeSessionID, initial)
+
+    await publisher.refreshNow()
+    XCTAssertEqual(try store.loadState()?.activeSessionID, updated)
+    let persisted = SessionStore(defaults: defaults, keychain: keychain)
+    XCTAssertEqual(persisted.index.account(id)?.imageNamespace, updated)
+  }
+
   func testShelfRefreshSurvivesVerifiedRenewalButNotRejectionOrAccountChange() async throws {
     let manager = try await login()
     let store = try shelfStore()
@@ -3969,9 +4076,9 @@ final class SessionAccountOwnershipTests: XCTestCase {
     let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload))
     XCTAssertEqual(root.acceptTopShelfRoute(route), .preview)
     await root.prepareStartupIfNeeded()
-    XCTAssertNil(root.staleTopShelfSignal)
-    XCTAssertEqual(root.topShelfDecision(for: route).disposition, .open)
-    XCTAssertNotNil(store.cachedItem(for: payload, at: Date()))
+    XCTAssertNil(root.topShelfRejection)
+    XCTAssertEqual(root.disposition(for: route), .open)
+    XCTAssertNotNil(store.cardImageURL(for: payload))
     XCTAssertFalse(shared.contains("pending"))
     let client = cold.current
     await owner(a)
@@ -3981,8 +4088,8 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertThrowsError(try store.publish(snapshot, replacing: before))
     await owner(b)
     await client.refreshCurrentUserForStartup()
-    XCTAssertNil(store.cachedItem(for: payload, at: Date()))
-    XCTAssertEqual(root.topShelfDecision(for: route).disposition, .discard)
+    XCTAssertNil(store.cardImageURL(for: payload), "换了归属，旧货架撤下")
+    XCTAssertEqual(root.disposition(for: route), .open, "卡片只说明要看哪部片，现在的账号能看就能打开")
   }
 
   func testLegacyShelfIsReplacedOnlyAfterPreparingTheNewBatch() async throws {
@@ -4286,13 +4393,21 @@ extension SessionAccountOwnershipTests {
     await stub.respond("/search/title/stream", status: 401)
     await stub.respond("/user/current", json: #"{"id":1,"name":"test-user","permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#,
       headers: ["Set-Cookie": resourceCookie("new") + "; Path=/api/v1; HttpOnly"])
+    let video = try XCTUnwrap(URL(string: server + "/api/v1/mediaserver/stream?server=mp&itemid=42"))
+    var videoHeaders: [[String: String]] = []
+    let keeper = try XCTUnwrap(MoviePilotResourceCookieKeeper(scope: PlaybackScope(apiService: api), url: video) {
+      videoHeaders.append($0)
+    })
+    defer { keeper.stop() }
+    XCTAssertEqual(keeper.headers["Cookie"], resourceCookie("old"))
     await stub.holdNext("/user/current")
     let stream = api.searchTitleStream(keyword: "电影", sites: nil)
     await stub.waitForRequest(path: "/api/v1/user/current")
+    keeper.refused(401)
     let page = Task { try await KingfisherManager.shared.retrieveImage(with: source, options: api.imageOptions(for: url)) }
     let shelf = Task { try await api.fetchTopShelfImageResource(at: url) }
     await stub.waitForRequest(path: "/api/v1" + path, count: 2)
-    await waitForRecoveryCallers(3, on: api)
+    await waitForRecoveryCallers(4, on: api)
     await stub.respond(path, data: TopShelfTestArtwork.data, headers: ["Content-Type": "image/gif"])
     await stub.respond("/search/title/stream", json: "data: {\"type\":\"done\",\"text\":\"恢复\"}\n\n",
       headers: ["Content-Type": "text/event-stream"])
@@ -4308,6 +4423,10 @@ extension SessionAccountOwnershipTests {
     XCTAssertGreaterThan(poster.image.size.width, 0)
     let artwork = try await shelf.value
     XCTAssertFalse(artwork.data.isEmpty)
+    try await waitForState { videoHeaders.count == 1 }
+    XCTAssertEqual(videoHeaders, [["Cookie": resourceCookie("new")]])
+    let accept = await stub.header(named: "Accept", forPath: "/api/v1/search/title/stream")
+    XCTAssertEqual(accept, "text/event-stream")
     for endpoint in [path, "/search/title/stream"] {
       let cookie = await stub.header(named: "Cookie", forPath: "/api/v1" + endpoint)
       XCTAssertEqual(cookie, resourceCookie("new"))
@@ -4411,38 +4530,43 @@ extension SessionAccountOwnershipTests {
     XCTAssertEqual(probes, 0)
   }
 
-  func testShelfDetailRecoveryFailurePreservesBatchButOrdinaryDetailFailureSkipsOneCard() async throws {
+  /// 取新片详情时登录失效，整批不换；只是没取到详情，就先用列表里的图。
+  func testShelfDetailRecoveryFailurePreservesBatchButOrdinaryDetailFailureUsesListImage() async throws {
     let manager = try await login()
     let api = manager.current
     api.authenticationRetryDelaysForTesting = [60]
     let store = try shelfStore()
-    let cards = [10, 20].map { (id: Int) in
+    var cards = [10, 20].map { (id: Int) in
       MediaInfo(tmdb_id: id, source: "themoviedb", title: "卡片\(id)", type: "电影",
         poster_path: "https://images.local/\(id).jpg")
     }
     for id in [10, 20] {
       await stub.respond("/media/\(id)", json: #"{"tmdb_id":\#(id),"type":"电影","title":"卡片"}"#)
     }
+    var now = Date()
     let publisher = TopShelfManager(
-      manager: manager, store: store, defaults: defaults, fetchSources: { [] },
+      manager: manager, store: store, fetchSources: { [] },
       fetchRecommendations: { _ in cards },
       fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
-      storeToken: { _, _ in true }, notifyChange: {})
+      storeToken: { _, _ in true }, notifyChange: {}, now: { now })
     await publisher.refreshNow()
     let published = try XCTUnwrap(store.loadState()?.snapshot)
     XCTAssertEqual(published.items.count, 2)
-    api.sessionScope.mediaDetailCache.invalidateAll()
-    await stub.respond("/media/20", status: 401)
+    cards.append(MediaInfo(tmdb_id: 30, source: "themoviedb", title: "新片", type: "电影",
+      poster_path: "https://images.local/30.jpg"))
+    now += TopShelfSnapshot.freshness
+    await stub.respond("/media/30", status: 401)
     await stub.respond("/user/current", status: 503)
     await publisher.refreshNow()
     XCTAssertEqual(publisher.status, .failed("顶层推荐更新失败"))
     XCTAssertEqual(try store.loadState()?.snapshot, published)
     let probes = await count("/user/current")
     XCTAssertEqual(probes, 1)
-    await stub.respond("/media/20", status: 503)
+    await stub.respond("/media/30", status: 503)
     await publisher.refreshNow()
     XCTAssertEqual(publisher.status, .ready)
-    XCTAssertEqual(try store.loadState()?.snapshot?.items.count, 1)
+    let items = try XCTUnwrap(store.loadState()?.snapshot?.items)
+    XCTAssertEqual(items.map(\.needsImageRetry), [nil, nil, true])
   }
 
   func testStreamCannotReplayForUnchangedOrUnrelatedCookie() async throws {
@@ -5298,5 +5422,526 @@ extension SessionAccountOwnershipTests {
     XCTAssertEqual(cached.cacheType, .disk)
     downloads = await count(path)
     XCTAssertEqual(downloads, 1, "权限指纹变化后已下载图片不应重新下载")
+  }
+}
+
+extension SessionAccountOwnershipTests {
+  func testPlaybackCookieKeeperFollowsOnlyCurrentSessionAndMatchingResource() async throws {
+    await configure()
+    await stub.setResourceCookie(resourceCookie("old"))
+    let manager = launch()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let api = manager.current
+    let scope = PlaybackScope(apiService: api)
+    let url = try XCTUnwrap(URL(string: server + "/api/v1/mediaserver/stream?itemid=42&server=mp"))
+    let old = api.requestCookieVault
+    var headers: [[String: String]] = []
+    let keeper = try XCTUnwrap(MoviePilotResourceCookieKeeper(scope: scope, url: url) { headers.append($0) })
+    defer { keeper.stop() }
+    XCTAssertEqual(keeper.headers["Cookie"], resourceCookie("old"))
+    XCTAssertNil(MoviePilotResourceCookieKeeper(scope: scope, url: url.deletingLastPathComponent()) { _ in XCTFail() })
+    let external = try XCTUnwrap(URL(string: "https://other/api/v1/mediaserver/stream"))
+    XCTAssertNil(MoviePilotResourceCookieKeeper(scope: scope, url: external) { _ in XCTFail() })
+    func issue(_ value: String, path: String = "/api/v1", to vault: ResourceCookieVault) throws {
+      let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+        headerFields: ["Set-Cookie": value + "; Path=" + path + "; HttpOnly"]))
+      vault.update(from: response, for: url)
+    }
+    try issue(resourceCookie("other"), path: "/api/v1/another", to: old)
+    try issue("front=proxy", to: old)
+    try await waitForState { keeper.headers["Cookie"]?.contains("front=proxy") == true }
+    XCTAssertTrue(keeper.requestCookieVault === old)
+    XCTAssertFalse(keeper.needsRenewal)
+    XCTAssertTrue(headers.isEmpty)
+    try issue(resourceCookie("same-bearer"), to: old)
+    try await waitForState { headers.count == 1 }
+    XCTAssertTrue(headers.last?["Cookie"]?.contains("front=proxy") == true)
+    XCTAssertTrue(headers.last?["Cookie"]?.contains(self.resourceCookie("same-bearer")) == true)
+    await stub.setResourceCookie(resourceCookie("new"))
+    _ = try await manager.reloginStoredSession()
+    try await waitForState { keeper.headers["Cookie"]?.contains(self.resourceCookie("new")) == true }
+    XCTAssertFalse(old === api.requestCookieVault)
+    let updates = headers.count
+    try issue(resourceCookie("late"), to: old)
+    keeper.stop()
+    try issue(resourceCookie("stopped"), to: api.requestCookieVault)
+    await Task.yield()
+    XCTAssertEqual(headers.count, updates)
+    let requests = await count("/user/current")
+    XCTAssertEqual(requests, 0)
+  }
+
+  func testPlaybackProxy401AfterBackgroundBudgetExhaustionRenewsWithoutLogin() async throws {
+    let manager = try await login()
+    let api = manager.current
+    api.authenticationRetryDelaysForTesting = []
+    var now = Date()
+    api.authRecovery.nowForTesting = { now }
+    await stub.respond("/dashboard/storage", status: 401)
+    await stub.respond("/user/current", status: 503)
+    for _ in 0..<5 { _ = try? await api.fetchStorage() }
+    now.addTimeInterval(11)
+    _ = try? await api.authRecovery.run(.backgroundChallenge)
+    let paused = await count("/user/current")
+    XCTAssertEqual(paused, 5)
+    let url = try XCTUnwrap(URL(string: server + "/api/v1/mediaserver/stream"))
+    let scope = PlaybackScope(apiService: api)
+    var updates = 0
+    let keeper = try XCTUnwrap(MoviePilotResourceCookieKeeper(scope: scope, url: url) { _ in updates += 1 })
+    defer { keeper.stop() }
+    await stub.respond("/user/current", json: #"{"id":1,"name":"test-user","permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#,
+      headers: ["Set-Cookie": resourceCookie("new") + "; Path=/api/v1; HttpOnly"])
+    let engine = EngineSignalsStandIn()
+    let refused = PassthroughSubject<Int, Never>()
+    var signals = engine.signals
+    signals.sourceAuthorizationRefused = refused.eraseToAnyPublisher()
+    let player = AetherPlayer(signalsForTesting: signals, openStream: engine.openStream)
+    defer { player.stop() }
+    player.routeCredentials = keeper
+    player.load(.init(media: .url(url)), startTime: nil, selection: TrackSelectionPolicy())
+    refused.send(401) // 载入尚未交给引擎，仍是旧请求。
+    try await engine.waitUntilEngineTakesOver(player)
+    refused.send(403)
+    await Task.yield()
+    let unchanged = await count("/user/current")
+    XCTAssertEqual(unchanged, paused)
+    refused.send(401)
+    refused.send(401)
+    try await waitForState { updates == 1 }
+    XCTAssertEqual(keeper.headers["Cookie"], resourceCookie("new"))
+    let resumed = await count("/user/current")
+    XCTAssertEqual(resumed, paused + 1)
+  }
+
+  func testPlaybackForegroundAndPlayWaitForFreshHeadersAndHonorLastIntent() async throws {
+    enum Action { case foreground, playDuringRestore, pauseDuringRestore, stop, play }
+    for action in [Action.foreground, .playDuringRestore, .pauseDuringRestore, .stop, .play] {
+      let manager = try await login()
+      let api = manager.current
+      let url = try XCTUnwrap(URL(string: server + "/api/v1/mediaserver/stream"))
+      let engine = EngineSignalsStandIn()
+      let player = AetherPlayer(signalsForTesting: engine.signals, openStream: engine.openStream)
+      let keeper = try XCTUnwrap(MoviePilotResourceCookieKeeper(scope: PlaybackScope(apiService: api), url: url) {
+        [weak player] headers in player?.updateRequestHeaders(headers)
+      })
+      defer { keeper.stop(); player.stop() }
+      player.routeCredentials = keeper
+      player.installHeadersForTesting = { _ in .installedForNextRebuild }
+      var restores: [Bool] = []
+      var headerReloads = 0
+      player.reloadHeadersForTesting = { headerReloads += 1 }
+      player.load(.init(media: .url(url)), startTime: nil, selection: .init())
+      try await engine.waitUntilEngineTakesOver(player)
+      engine.becomeReadyPaused()
+      try await waitForState { player.loadReturnedAt != nil }
+      await stub.waitForRequest(path: "/api/v1/user/current")
+      try await waitForState { !api.authRecovery.hasRecoveryAttempt }
+      XCTAssertTrue(keeper.needsRenewal)
+      let fresh = resourceCookie("fresh")
+      await stub.respond("/user/current", json: #"{"id":1,"name":"test-user","permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#,
+        headers: ["Set-Cookie": fresh + "; Path=/api/v1; HttpOnly"])
+      await stub.holdNext("/user/current")
+      if action == .play {
+        player.play()
+      } else {
+        player.restoreVideoForTesting = { [weak player] playing in
+          XCTAssertEqual(player?.loadedPayload?.headers["Cookie"], fresh)
+          restores.append(playing)
+          player?.restoreVideoForTesting = nil
+        }
+        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+      }
+      await stub.waitForRequest(path: "/api/v1/user/current", count: 2)
+      XCTAssertTrue(restores.isEmpty)
+      if action == .playDuringRestore || action == .pauseDuringRestore { player.play() }
+      if action == .pauseDuringRestore { player.pause() }
+      if action == .stop { player.stop(); keeper.stop() }
+      await stub.resumeHeld()
+      try await waitForState { !api.authRecovery.hasRecoveryAttempt }
+      switch action {
+      case .stop:
+        XCTAssertTrue(restores.isEmpty)
+        XCTAssertNil(player.loadedPayload)
+      case .play:
+        try await waitForState { headerReloads == 1 }
+        XCTAssertEqual(player.loadedPayload?.headers["Cookie"], fresh)
+      default:
+        try await waitForState { !restores.isEmpty }
+        XCTAssertEqual(restores, [action == .playDuringRestore])
+        XCTAssertEqual(headerReloads, 0)
+      }
+      let count = await count("/user/current")
+      XCTAssertEqual(count, 2)
+    }
+  }
+
+  func testPlaybackEmptyReplacementVaultChecksForMissingResourceOnceMore() async throws {
+    await configure()
+    await stub.setResourceCookie(resourceCookie("old"))
+    let manager = launch()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let api = manager.current
+    let url = try XCTUnwrap(URL(string: server + "/api/v1/mediaserver/stream"))
+    var updates: [[String: String]] = []
+    let keeper = try XCTUnwrap(MoviePilotResourceCookieKeeper(scope: PlaybackScope(apiService: api), url: url) { updates.append($0) })
+    defer { keeper.stop() }
+    keeper.missingCookieDelayForTesting = 0
+    XCTAssertEqual(keeper.headers["Cookie"], resourceCookie("old"))
+    await stub.setResourceCookie(nil)
+    await stub.holdNext("/user/current")
+    _ = try await manager.reloginStoredSession()
+    await stub.waitForRequest(path: "/api/v1/user/current")
+    XCTAssertNil(keeper.headers["Cookie"], "新凭据不能沿用已经撤销的保管库")
+    await stub.respond("/user/current", json: #"{"id":1,"name":"test-user","permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#,
+      headers: ["Set-Cookie": resourceCookie("recovered") + "; Path=/api/v1; HttpOnly"])
+    await stub.resumeHeld()
+    try await waitForState { keeper.headers["Cookie"] == self.resourceCookie("recovered") }
+    XCTAssertEqual(updates.last?["Cookie"], resourceCookie("recovered"))
+    let probes = await count("/user/current")
+    XCTAssertEqual(probes, 2)
+  }
+
+  func testPlaybackCookieTimerSharesSessionRetryAfterTemporaryFailure() async throws {
+    let manager = try await login()
+    let api = manager.current
+    var now = Date()
+    api.authRecovery.nowForTesting = { now }
+    api.authenticationRetryDelaysForTesting = [0.12]
+    let url = try XCTUnwrap(URL(string: server + "/api/v1/mediaserver/stream"))
+    await stub.respond("/user/current", status: 503)
+    var updates: [[String: String]] = []
+    let keeper = try XCTUnwrap(MoviePilotResourceCookieKeeper(scope: PlaybackScope(apiService: api), url: url) { updates.append($0) })
+    defer { keeper.stop() }
+    await stub.waitForRequest(path: "/api/v1/user/current")
+    try await waitForState { !api.authRecovery.isRecovering }
+    XCTAssertTrue(api.isAuthenticationRetryScheduledForTesting)
+    await stub.respond("/user/current", json: #"{"id":1,"name":"test-user","permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#,
+      headers: ["Set-Cookie": resourceCookie("retried") + "; Path=/api/v1; HttpOnly"])
+    now.addTimeInterval(1)
+    try await waitForState { keeper.isReady }
+    XCTAssertEqual(updates, [["Cookie": resourceCookie("retried")]])
+    let attempts = await count("/user/current")
+    XCTAssertEqual(attempts, 2)
+  }
+
+  func testPlaybackCookieTimerAndResumeRequireFreshResource() async throws {
+    let manager = try await login()
+    let api = manager.current
+    let url = try XCTUnwrap(URL(string: server + "/api/v1/mediaserver/stream"))
+    let now = Int(Date().timeIntervalSince1970)
+    let claims = Data(#"{"purpose":"resource","iat":\#(now - 80),"exp":\#(now + 10)}"#.utf8)
+      .base64EncodedString().replacingOccurrences(of: "=", with: "")
+    let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+      headerFields: ["Set-Cookie": "MyMP=header.\(claims).sig; Path=/api/v1; HttpOnly"]))
+    api.requestCookieVault.update(from: response, for: url)
+    let due = try XCTUnwrap(api.requestCookieVault.request(for: url).renewalDate)
+    XCTAssertEqual(due.timeIntervalSince1970, Double(now - 20), accuracy: 0.1)
+    let scope = PlaybackScope(apiService: api)
+    var updates = 0
+    let keeper = try XCTUnwrap(MoviePilotResourceCookieKeeper(scope: scope, url: url) { _ in updates += 1 })
+    defer { keeper.stop() }
+    await stub.waitForRequest(path: "/api/v1/user/current")
+    XCTAssertTrue(keeper.needsRenewal)
+    XCTAssertEqual(updates, 0)
+    await stub.respond("/user/current", json: #"{"id":1,"name":"test-user","permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#,
+      headers: ["Set-Cookie": resourceCookie("resumed") + "; Path=/api/v1; HttpOnly"])
+    try await waitForState { !api.authRecovery.hasRecoveryAttempt }
+    await keeper.beforeResume()
+    XCTAssertFalse(keeper.needsRenewal)
+    XCTAssertEqual(keeper.headers["Cookie"], resourceCookie("resumed"))
+    XCTAssertEqual(updates, 1)
+    let probes = await count("/user/current")
+    XCTAssertEqual(probes, 2)
+  }
+}
+
+extension SessionAccountOwnershipTests {
+  private static let subtitlePath = "/mediaserver/stream-subtitle"
+
+  func testSubtitleRejectsOversizedDeclaredLengthAndCancelsHeldBody() async throws {
+    let manager = try await login()
+    let api = manager.current
+    let url = try XCTUnwrap(URL(string: server + "/api/v1" + Self.subtitlePath + "?subtitle_id=film.srt"))
+    await stub.respond(Self.subtitlePath, data: Data([1]), headers: ["Content-Length": "100000000"])
+    do {
+      _ = try await api.playbackSubtitle(limit: 1024, address: { url })
+      XCTFail("超限时不应交付正文")
+    } catch let error as URLError { XCTAssertEqual(error.code, .dataLengthExceedsMaximum) }
+    await stub.respond(Self.subtitlePath, json: "字幕")
+    await stub.holdNext(Self.subtitlePath)
+    let pending = Task { try await api.playbackSubtitle(limit: 1024, address: { url }) }
+    await stub.waitForRequest(path: "/api/v1" + Self.subtitlePath, count: 2)
+    pending.cancel()
+    do {
+      _ = try await pending.value
+      XCTFail("取消下载后不能交付文件")
+    } catch is CancellationError {}
+    await stub.resumeHeld()
+  }
+
+  private var subtitleServer: MediaServerConf { .init(name: "mp", type: "jellyfin", enabled: FlexibleBool(true)) }
+
+  private func playbackProgressFixture(_ api: APIService) async throws
+    -> (PlaybackServerPool, PlaybackReporter, PlaybackSession)
+  {
+    let pool = PlaybackServerPool(apiService: api)
+    let target = try XCTUnwrap(pool.catalog(in: [subtitleServer]).playableServer(named: "mp"))
+    await stub.respond("/mediaserver/account-bindings", json: """
+      {"success":true,"data":[{"server":"mp","server_type":"jellyfin","status":"bound","remote_username":"viewer","updated_at":100}]}
+      """)
+    await stub.respond("/mediaserver/detail", json: """
+      {"success":true,"data":{"item_id":"42","title":"测试","duration_ms":1000000,"media_sources":[{"id":"v42"}]}}
+      """)
+    await stub.respond("/mediaserver/stream-info", json: """
+      {"success":true,"data":{"item_id":"42","server":"mp","media_source_id":"v42",
+       "content_url":"http://internal/api/v1/mediaserver/stream?server=mp&itemid=42&media_source_id=v42&play_session_id=p42",
+       "play_session_id":"p42","progress_sync_mode":"session"}}
+      """)
+    await stub.respond("/mediaserver/progress", json: #"{"success":true,"data":{"reported":true}}"#)
+    let connection = try await pool.withConnection(to: target) { $0 }
+    let stream = try await connection.prepareStream(for: ServerMediaItem(id: "42", kind: .movie), version: .automatic)
+    let reporter = PlaybackReporter(scope: pool.scope)
+    let session = PlaybackSession(
+      prepared: PreparedPlayback(connection: connection, stream: stream), startPosition: 0,
+      reporter: reporter, trackStore: TrackMemoryStore(profile: nil), startup: .init(requested: .now))
+    session.itemDidLoadForTesting()
+    return (pool, reporter, session)
+  }
+
+  func testPlaybackProgressSkipsPendingOwnerAndOnlyContinuesForSameAccount() async throws {
+    for same in [true, false] {
+      let manager = try await login()
+      let api = manager.current
+      api.authenticationRetryDelaysForTesting = []
+      await stub.respond("/widget/context", status: -1)
+      _ = try await manager.reloginStoredSession()
+      XCTAssertTrue(api.session.ownership.pending)
+      let (pool, reporter, session) = try await playbackProgressFixture(api)
+      let generation = session.makePlayer().generation
+      let checks = await count("/widget/context")
+      session.handle(.positionConfirmed(100, isPlaying: true), generation: generation)
+      session.handle(.tracksConfirmed(nil), generation: generation)
+      session.saveProgress()
+      XCTAssertFalse(reporter.hasPendingProgress)
+      await reporter.waitForQueued()
+      let reads = await count("/mediaserver/stream-info")
+      let writes = await count("/mediaserver/progress")
+      let afterWrites = await count("/widget/context")
+      XCTAssertEqual(reads, 1)
+      XCTAssertEqual(writes, 0)
+      XCTAssertEqual(checks, afterWrites)
+
+      await owner(same ? a : b)
+      await api.verifyAccount(.foreground)
+      XCTAssertEqual(pool.scope.isActive, same)
+      session.handle(.positionConfirmed(110, isPlaying: true), generation: generation)
+      session.saveProgress()
+      await reporter.waitForQueued()
+      session.stop()
+      await reporter.waitForQueued()
+      let finalWrites = await count("/mediaserver/progress")
+      XCTAssertEqual(finalWrites, same ? 2 : 0, "补核后只处理后续的暂停和停止，不补发旧事件")
+    }
+  }
+
+  func testPlaybackReverificationDropsQueuedStopButKeepsContinuousAuthorization() async throws {
+    for pending in [true, false] {
+      let manager = try await login()
+      let api = manager.current
+      api.authenticationRetryDelaysForTesting = []
+      let (pool, reporter, session) = try await playbackProgressFixture(api)
+      let path = "/mediaserver/progress"
+      let before = await count(path)
+      let marked = await count("/mediaserver/played")
+      await stub.respond("/mediaserver/played", json: #"{"success":true,"data":true}"#)
+      await stub.holdNext(path)
+      session.handle(.positionConfirmed(950, isPlaying: true), generation: session.makePlayer().generation)
+      await stub.waitForRequest(path: "/api/v1" + path, count: before + 1)
+      session.stop()
+      XCTAssertTrue(reporter.hasPendingProgress)
+      if pending { await stub.respond("/widget/context", status: -1) }
+      _ = try await manager.reloginStoredSession()
+      XCTAssertEqual(api.session.ownership.pending, pending)
+      if pending {
+        XCTAssertFalse(reporter.hasPendingProgress)
+        await owner(a)
+        await api.verifyAccount(.foreground)
+      }
+      XCTAssertTrue(pool.scope.isActive)
+      XCTAssertTrue(api.session.canMaintainAccount)
+      XCTAssertEqual(reporter.hasPendingProgress, !pending)
+      await stub.resumeHeld()
+      await reporter.waitForQueued()
+      let progressCount = await count(path)
+      let playedCount = await count("/mediaserver/played")
+      XCTAssertEqual(progressCount - before, pending ? 1 : 2)
+      XCTAssertEqual(playedCount - marked, pending ? 0 : 1)
+    }
+  }
+
+  func testPlaybackProgressDoesNotReplayStopAfterBearerChallenge() async throws {
+    let manager = try await login()
+    let api = manager.current
+    let (pool, reporter, session) = try await playbackProgressFixture(api)
+    session.handle(.positionConfirmed(950, isPlaying: true), generation: session.makePlayer().generation)
+    await reporter.waitForQueued()
+    await expireBearer()
+    await stub.respond("/mediaserver/progress", status: 401)
+    session.stop()
+    await reporter.waitForQueued()
+    let posts = await count("/mediaserver/progress")
+    let played = await count("/mediaserver/played")
+    XCTAssertTrue(pool.scope.isActive)
+    XCTAssertEqual(posts, 2)
+    XCTAssertEqual(played, 0)
+  }
+
+  /// 沿用实际登录实例、连接池和清单生成的附件。测试可在下载途中替换目录或凭据。
+  private func subtitleFixture(_ api: APIService) async throws -> (PlaybackServerPool, PlaybackSubtitleFiles, ExternalSubtitle) {
+    let pool = PlaybackServerPool(apiService: api)
+    let target = try XCTUnwrap(pool.catalog(in: [subtitleServer]).playableServer(named: "mp"))
+    await stub.respond("/mediaserver/detail", json: """
+      {"success":true,"data":{"item_id":"42","title":"测试","media_sources":[{"id":"v42"}]}}
+      """)
+    await stub.respond("/mediaserver/stream-info", json: """
+      {"success":true,"data":{"item_id":"42","server":"mp","media_source_id":"v42",
+       "content_url":"http://internal/api/v1/mediaserver/stream?server=mp&itemid=42&media_source_id=v42",
+       "subtitles":[{"subtitle_id":"film.srt",
+       "url":"http://internal/api/v1/mediaserver/stream-subtitle?server=mp&itemid=42&subtitle_id=film.srt"}]}}
+      """)
+    let connection = try await pool.withConnection(to: target) { $0 }
+    let stream = try await connection.prepareStream(for: ServerMediaItem(id: "42", kind: .movie), version: .automatic)
+    let tracks = stream.primary.payload.externalSubtitles
+    return (pool, PlaybackSubtitleFiles(connection: connection, tracks: tracks), try XCTUnwrap(tracks.first))
+  }
+
+  func testSubtitleDownloadRejectsForeignFileAndReplacedServerBeforeSending() async throws {
+    let manager = try await login()
+    let api = manager.current
+    let (pool, files, track) = try await subtitleFixture(api)
+    defer { files.close() }
+    await stub.respond(Self.subtitlePath, json: "另一个文件")
+    let other = ExternalSubtitle(
+      url: try XCTUnwrap(URL(string: server + "/api/v1" + Self.subtitlePath + "?itemid=43&server=mp&subtitle_id=film.srt")),
+      delivery: track.delivery)
+    do {
+      _ = try await files.localFile(for: other)
+      XCTFail("不能用另一部片的同名字幕")
+    } catch PlaybackError.notFound {}
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.1")
+    do {
+      _ = try await files.localFile(for: track)
+      XCTFail("旧版本不应发起播放字幕下载")
+    } catch PlaybackError.moviePilotTooOld(let name) { XCTAssertEqual(name, "mp") }
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.7")
+    _ = pool.catalog(in: [])
+    _ = pool.catalog(in: [subtitleServer])
+    do {
+      _ = try await files.localFile(for: track)
+      XCTFail("同名新服务器不能接管旧清单")
+    } catch PlaybackServerPool.CatalogChange.superseded {}
+    let reads = await count(Self.subtitlePath)
+    XCTAssertEqual(reads, 0)
+  }
+
+  func testSubtitleResponseIsDiscardedWhenServerChangesOrFileCloses() async throws {
+    for replace in [true, false] {
+      let manager = try await login()
+      let (pool, files, track) = try await subtitleFixture(manager.current)
+      defer { files.close(); pool.tearDown() }
+      await stub.respond(Self.subtitlePath, json: "旧字幕")
+      await stub.holdNext(Self.subtitlePath)
+      let task = Task { try await files.localFile(for: track) }
+      await stub.waitForRequest(path: "/api/v1" + Self.subtitlePath)
+      if replace {
+        _ = pool.catalog(in: [])
+        _ = pool.catalog(in: [subtitleServer])
+      } else {
+        files.close()
+      }
+      await stub.resumeHeld()
+      do {
+        let file = try await task.value
+        XCTFail("旧文件不应交付 \(file.lastPathComponent)")
+      } catch PlaybackServerPool.CatalogChange.superseded { XCTAssertTrue(replace) }
+      catch is CancellationError { XCTAssertFalse(replace) }
+    }
+  }
+
+  func testSubtitleBearerReplayRechecksServerAndVersionBeforeSending() async throws {
+    enum Change { case same, replace, downgrade }
+    for change in [Change.same, .replace, .downgrade] {
+      let manager = try await login()
+      let api = manager.current
+      let (pool, files, track) = try await subtitleFixture(api)
+      defer { files.close(); pool.tearDown() }
+      await expireBearer()
+      await stub.respond(Self.subtitlePath, status: 401)
+      if change == .downgrade {
+        await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.3.1"}"#)
+      }
+      await stub.holdNext("/user/current")
+      let load = Task { try await files.localFile(for: track) }
+      await stub.waitForRequest(path: "/api/v1/user/current")
+      if change == .replace {
+        _ = pool.catalog(in: [])
+        _ = pool.catalog(in: [subtitleServer])
+      }
+      await stub.respond(Self.subtitlePath, json: "换票后的字幕")
+      await stub.resumeHeld()
+      do {
+        let local = try await load.value
+        XCTAssertTrue(change == .same)
+        XCTAssertEqual(try Data(contentsOf: local), Data("换票后的字幕".utf8))
+        let sent = await stub.header(named: "Authorization", forPath: "/api/v1" + Self.subtitlePath)
+        XCTAssertEqual(sent, "Bearer rotated")
+      } catch PlaybackServerPool.CatalogChange.superseded { XCTAssertTrue(change == .replace) }
+      catch PlaybackError.moviePilotTooOld { XCTAssertTrue(change == .downgrade) }
+      XCTAssertTrue(manager.current === api)
+      XCTAssertEqual(api.token, "rotated")
+      let reads = await count(Self.subtitlePath)
+      XCTAssertEqual(reads, change == .same ? 2 : 1)
+    }
+  }
+
+  func testSubtitleBearerRejectionDoesNotReplayForResourceCookieAlone() async throws {
+    let manager = try await login()
+    let api = manager.current
+    let (pool, files, track) = try await subtitleFixture(api)
+    defer { files.close(); pool.tearDown() }
+    await stub.respond(Self.subtitlePath, status: 401)
+    await stub.respond("/user/current", json: #"{"id":1,"name":"test-user","permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#,
+      headers: ["Set-Cookie": resourceCookie("new") + "; Path=/api/v1; HttpOnly"])
+    do {
+      _ = try await files.localFile(for: track)
+      XCTFail("只有资源 Cookie 变化，不应重发被拒的 Bearer 请求")
+    } catch APIError.unauthorized {}
+    let reads = await count(Self.subtitlePath)
+    XCTAssertEqual(reads, 1)
+    XCTAssertEqual(api.requestCookieVault.cookieHeader(for: track.url), resourceCookie("new"))
+  }
+}
+
+extension SessionAccountOwnershipTests {
+  func testResourceRenewalReusesMatchedCookieAndNeverProbesForRetiredVault() async throws {
+    let manager = try await login()
+    let api = manager.current
+    let vault = api.requestCookieVault
+    let video = try XCTUnwrap(URL(string: server + "/api/v1/mediaserver/stream?itemid=42&server=mp"))
+    let original = vault.request(for: video)
+    let cookie = try XCTUnwrap(HTTPURLResponse(url: video, statusCode: 200, httpVersion: nil,
+      headerFields: ["Set-Cookie": resourceCookie("shared") + "; Path=/api/v1; HttpOnly"]))
+    vault.update(from: cookie, for: video)
+    let renewed = try await api.renewResourceCookie(for: original, in: vault)
+    XCTAssertTrue(renewed, "另一个请求已经为原地址取得新令牌")
+    let sent = vault.request(for: video)
+    await stub.setResourceCookie(resourceCookie("shared"))
+    _ = try await manager.reloginStoredSession()
+    XCTAssertTrue(manager.current === api)
+    XCTAssertFalse(vault === api.requestCookieVault)
+    let stale = try await api.renewResourceCookie(for: sent, in: vault)
+    XCTAssertFalse(stale, "只换保管库，沿用相同资源令牌，不能算续发成功")
+    let probes = await count("/user/current")
+    XCTAssertEqual(probes, 0)
   }
 }

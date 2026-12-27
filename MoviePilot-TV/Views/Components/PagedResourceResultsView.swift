@@ -6,6 +6,8 @@ struct PagedResourceResultsView<Header: View>: View {
   @ObservedObject var search: ResourceSearchSession
   var overrideMediaInfo: MediaInfo? = nil
   var onCancel: () -> Void
+  /// 加载中也把标题放进滚动区，和有结果时同一个位置（搜索页用，见 `SubtitleResultsBody`）。
+  var headerScrollsWithContent = false
   @ViewBuilder var header: () -> Header
   @State private var disabledFilterOptions: [String: Set<String>] = [:]
   @State private var downloadPresented = false
@@ -35,26 +37,45 @@ struct PagedResourceResultsView<Header: View>: View {
     }
   }
 
-  private var loadingContent: some View {
+  private var loadingDetails: some View {
     VStack(spacing: 20) {
-      header()
-      // 焦点区域不含标题，从偏离中线的搜索类型按钮下移也能进入。
-      VStack(spacing: 20) {
-        Spacer()
-        ProgressView(search.progressText)
-        if search.isCollecting && search.progress > 0 {
-          ProgressView(value: search.progress, total: 100)
-            .progressViewStyle(.linear)
-            .frame(width: 360)
-        }
-        Text("已保留 \(search.retainedCount) 条 · 本次新增 \(search.newCount) 条")
-          .font(.caption).foregroundColor(.secondary)
-        Button(loadingAction.title) { loadingAction.perform() }
-          .claimsInitialFocus()
-        Spacer()
+      ProgressView(search.progressText)
+      if search.isCollecting && search.progress > 0 {
+        ProgressView(value: search.progress, total: 100)
+          .progressViewStyle(.linear)
+          .frame(width: 360)
       }
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-      .focusSection()
+      Text("已保留 \(search.retainedCount) 条 · 本次新增 \(search.newCount) 条")
+        .font(.caption).foregroundColor(.secondary)
+      Button(loadingAction.title) { loadingAction.perform() }
+        .claimsInitialFocus()
+    }
+  }
+
+  @ViewBuilder
+  private var loadingContent: some View {
+    if headerScrollsWithContent {
+      ScrollView(.vertical) {
+        VStack(spacing: 20) {
+          header()
+          loadingDetails
+            .padding(.top, 40)
+            .frame(maxWidth: .infinity)
+            .focusSection()
+        }
+      }
+    } else {
+      VStack(spacing: 20) {
+        header()
+        // 焦点区域不含标题，从偏离中线的搜索类型按钮下移也能进入。
+        VStack(spacing: 20) {
+          Spacer()
+          loadingDetails
+          Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .focusSection()
+      }
     }
   }
 
@@ -66,19 +87,24 @@ struct PagedResourceResultsView<Header: View>: View {
     return ("取消", onCancel)
   }
 
+  private var hasSearchAction: Bool { search.canContinue || search.canRestart }
+
   private var resultsContent: some View {
     ScrollView(.vertical) {
       VStack(spacing: 24) {
         header()
-        if search.retainedCount > 0 || search.canContinue || search.canRestart { controls }
+        if search.retainedCount > 0 || hasSearchAction { controls }
         if search.retainedCount > 0 { filterBar }
         if let notice = search.ruleNotice { Text(notice).font(.caption).foregroundColor(.orange) }
         if let error = search.resultErrorMessage, !search.rows.isEmpty {
           Text(error).font(.caption).foregroundColor(.orange)
         }
         if search.rows.isEmpty {
-          EmptyDataView(title: "未找到相关资源", systemImage: AppSymbol.search, description: search.emptyDescription)
-            .padding(.top, 50)
+          EmptyDataView(
+            title: "未找到相关资源", systemImage: AppSymbol.search, description: search.emptyDescription,
+            providesFocusFallback: !hasSearchAction && search.retainedCount == 0
+          )
+          .padding(.top, 50)
         } else { resourceGrid }
       }
     }
@@ -107,7 +133,8 @@ struct PagedResourceResultsView<Header: View>: View {
       sortField: $search.sortField, sortType: $search.sortType,
       disabledOptions: disabledFilterOptions,
       onFilterChange: { search.updateProjection() },
-      onReapplyRules: search.canReapplyRules ? { search.reapplyRules() } : nil
+      onReapplyRules: search.canReapplyRules ? { search.reapplyRules() } : nil,
+      claimsSortFocus: !hasSearchAction
     )
     .disabled(downloadPresented)
   }

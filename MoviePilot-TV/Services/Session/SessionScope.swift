@@ -39,6 +39,7 @@ final class SessionScope {
   let mediaPreloader: MediaPreloader
   let imageWarmer: MPImageWarmer
   let playbackCoordinator: PlaybackCoordinator
+  let libraryRecognition = LibraryRecognitionHistory()
   private(set) var episodeTrial: EpisodeTrialService
 
   // MARK: - 短暂内存缓存 (提升二级页面和分季组件流畅度)
@@ -111,18 +112,10 @@ final class SessionScope {
   let searchableSites = CoalescingCache<String, SearchSiteScope>(
     ttl: 0, capacity: 1, cancelsAbandonedLoads: true, ttlForValue: { _ in nil })
 
-  let subscriptionSnapshotCache = CoalescingCache<String, [Subscribe]>(
-    ttl: 30,
-    capacity: 1,
-    renewsTTLOnAccess: false
-  )
   let mediaSourceCatalogCache = CoalescingCache<String, [MediaSourceInfo]>(ttl: 300, capacity: 1)
-  let episodeTrialDownloadClientsCache: CoalescingCache<String, [DownloaderConf]>
-  /// 媒体服务器配置含密钥，只在内存里保存；读取不续期，到期后重新读取。播放失败时另行强制核对。
-  let mediaServerConfigCache = CoalescingCache<String, [MediaServerConf]>(
-    ttl: 300, capacity: 1, renewsTTLOnAccess: false)
-  /// TMDB 的 key、接口地址和代理（单集对应补查用），同样只在内存里，读取不续期。
-  let tmdbAccessCache = CoalescingCache<String, TmdbAccessSettings>(ttl: 300, capacity: 1, renewsTTLOnAccess: false)
+  /// 各台媒体服务器上的库，存 10 分钟：媒体库页反复进出和设置页不用每次都让后端重新统计。
+  let mediaServerLibrariesCache = CoalescingCache<MediaLibraryServer, [MediaServerLibrary]>(
+    ttl: 600, capacity: 32, renewsTTLOnAccess: false)
   /// 媒体库条目按标题、年份识别出的 TMDB 编号（认不出的记为 nil），首页「最近添加」每次刷新不再重新识别。
   /// 认出存 7 天，认不出存 1 小时；请求失败不写缓存。
   let libraryRecognitionCache = CoalescingCache<String, Int?>(
@@ -139,6 +132,44 @@ final class SessionScope {
   /// TMDB 条目的海报和背景图路径（没有的记为 nil），「最近添加」海报和「继续观看」剧照读不出来时替用。
   let tmdbArtworkCache = CoalescingCache<String, TmdbArtwork>(
     ttl: 12 * 3600, capacity: 4096, renewsTTLOnAccess: false)
+  /// 订阅的更新日期。后端第一次要逐部查，存 10 分钟；订阅增减或换了季、剧集组时键会变，直接重读。
+  let subscriptionCalendarCache = CoalescingCache<SubscriptionCalendarQuery, [SubscriptionCalendarEvent]>(
+    ttl: 600, capacity: 2, renewsTTLOnAccess: false)
+  /// 扫描媒体库较慢，日历和状态面板共享在途请求和最近的核对结果。
+  let subscriptionFilesCache = CoalescingCache<SubscriptionEpisodeFilesTarget, Set<Int>>(
+    ttl: 60, capacity: 128, renewsTTLOnAccess: false, cancelsAbandonedLoads: true)
+
+  /// 同一会话的日历和面板共用两个扫描名额。缓存命中和跟随同一请求的调用者不排队。
+  static let subscriptionFileLimit = 2
+  private var subscriptionFileScans: [SharedResult<Void>] = []
+
+  #if TESTING
+    var queuedSubscriptionFileScans: Int { max(0, subscriptionFileScans.count - Self.subscriptionFileLimit) }
+  #endif
+
+  func withSubscriptionFileScan(_ scan: () async throws -> Set<Int>) async throws -> Set<Int> {
+    let limit = Self.subscriptionFileLimit
+    let turn = SharedResult<Void>()
+    // 前两个位置持有名额。用户打开的面板排在后台补查之前，不打断已经开始的扫描。
+    let position = SessionOperation.isBackground ? subscriptionFileScans.count : min(limit, subscriptionFileScans.count)
+    subscriptionFileScans.insert(turn, at: position)
+    defer {
+      if let index = subscriptionFileScans.firstIndex(where: { $0 === turn }) {
+        subscriptionFileScans.remove(at: index)
+        if index < limit && subscriptionFileScans.count >= limit {
+          subscriptionFileScans[limit - 1].complete(with: .success(()))
+        }
+      }
+    }
+    if position >= limit { try await turn.wait().get() }
+    try Task.checkCancellation()
+    return try await scan()
+  }
+
+  /// 用户列表和已安装的插件，用来标出订阅是谁加的，存 10 分钟。
+  let serverUsersCache = CoalescingCache<String, [ServerUser]>(ttl: 600, capacity: 1, renewsTTLOnAccess: false)
+  let installedPluginsCache = CoalescingCache<String, [InstalledPlugin]>(
+    ttl: 600, capacity: 1, renewsTTLOnAccess: false)
   /// 非 TMDB 来源到 TMDB 的共享映射未命中缓存：只记「查过、没查到」，避免每次打开详情都走后端查询。
   /// 确认到的关系存在 `APIService` 持有的 `MediaMappingStore` 里（30 天、按服务器隔离、写盘），不放这里。
   let mediaMappingCache = CoalescingCache<String, MediaMappingCacheEntry>(
@@ -157,15 +188,6 @@ final class SessionScope {
     ttlForValue: { $0.hasDisplayableDetail ? SessionCacheLifetime.mediaDetail : nil })
 
   init(apiService: APIService) {
-    let downloadClientsCacheClock: () -> Date
-    #if TESTING
-      downloadClientsCacheClock = apiService.episodeTrialDownloadClientsCacheClock
-    #else
-      downloadClientsCacheClock = Date.init
-    #endif
-    episodeTrialDownloadClientsCache = CoalescingCache(
-      ttl: 60, capacity: 1, renewsTTLOnAccess: false, retainsExpiredValues: true,
-      cancelsAbandonedLoads: true, now: downloadClientsCacheClock)
     imageWarmer = MPImageWarmer(apiService: apiService)
     mediaPreloader = MediaPreloader(apiService: apiService)
     #if TESTING
@@ -211,13 +233,12 @@ final class SessionScope {
       if kept.count != confirmedMenuSubscriptions.count { confirmedMenuSubscriptions = kept }
     }
     subscriptionStatusCache.invalidateAll()
-    subscriptionSnapshotCache.invalidateAll()
+    subscriptionFilesCache.invalidateAll()
   }
 
   /// 订阅和映射决定操作目标，站点范围取决于当前凭据。换票后只重建未完成的读取。
   func credentialChanged() {
     searchableSites.invalidateInFlight()
-    subscriptionSnapshotCache.invalidateInFlight()
     subscriptionStatusCache.invalidateInFlight()
     mediaMappingCache.invalidateInFlight()
   }
@@ -225,17 +246,19 @@ final class SessionScope {
   /// 站点来源、协议形状和各项能力分别决定缓存范围。只清受影响的结果，保留仍可复用的读取。
   func backendChanged(from old: BackendVersion, to new: BackendVersion, siteSourceChanged: Bool) {
     if siteSourceChanged { searchableSites.invalidateAll() }
+    playbackCoordinator.backendChanged(from: old, to: new)
     if type(of: old.endpoints) != type(of: new.endpoints) {
       mediaDetailCache.invalidateAll()
       mediaSeasonsCache.invalidateAll()
       mediaSourceCatalogCache.invalidateAll()
+      mediaServerLibrariesCache.invalidateAll()
       subscriptionStatusCache.invalidateAll()
       libraryRecognitionCache.invalidateAll()
       doubanRecognitionCache.invalidateAll()
       tmdbArtworkCache.invalidateAll()
     }
     // 季集列表从支持应用内播放的版本起才返回单集 ID。
-    let episodeIDs = InAppPlaybackAvailability.minimumBackendVersion
+    let episodeIDs = InAppPlaybackAvailability.directMinimumVersion
     if old.supportsReading(episodeIDs) != new.supportsReading(episodeIDs) {
       tmdbEpisodesCache.invalidateAll()
     }
@@ -256,12 +279,13 @@ final class SessionScope {
     groupSeasonsCache.invalidateAll()
     tmdbEpisodesCache.invalidateAll()
     mediaSourceCatalogCache.invalidateAll()
-    episodeTrialDownloadClientsCache.invalidateAll()
-    mediaServerConfigCache.invalidateAll()
-    tmdbAccessCache.invalidateAll()
+    mediaServerLibrariesCache.invalidateAll()
     libraryRecognitionCache.invalidateAll()
     doubanRecognitionCache.invalidateAll()
     tmdbArtworkCache.invalidateAll()
+    subscriptionCalendarCache.invalidateAll()
+    serverUsersCache.invalidateAll()
+    installedPluginsCache.invalidateAll()
     mediaMappingCache.invalidateAll()
     mediaDetailCache.invalidateAll()
   }

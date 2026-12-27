@@ -5,10 +5,13 @@ import Foundation
 nonisolated struct PlaybackPayload: Sendable, Equatable {
   enum Media: Sendable, Equatable {
     /// 按地址读取：本地文件、HTTP 地址。
-    case url(URL)
+    /// 仅当直连地址指向服务器明确声明的本地文件时携带媒体源编号。换线路时重新确认。
+    case url(URL, verifiedMediaSourceID: String? = nil)
   }
 
   var media: Media
+  /// HTTP 点播打开片源时等待首字节的秒数，nil 沿用引擎默认值。
+  var firstByteTimeout: TimeInterval? = nil
   /// 视频请求头。Emby 为空（密钥在地址 query 里）；需要同源凭据的路由在这里放认证头。
   var headers: [String: String] = [:]
   /// 光盘标题，nil = 主正片。
@@ -19,7 +22,7 @@ nonisolated struct PlaybackPayload: Sendable, Equatable {
   /// 按地址播放的地址；不是按地址读取的方式为 nil。
   var url: URL? {
     switch media {
-    case .url(let url): url
+    case .url(let url, _): url
     }
   }
 }
@@ -32,6 +35,12 @@ nonisolated enum DiscTitle: Sendable, Equatable {
 
 /// 一条外挂字幕。
 nonisolated struct ExternalSubtitle: Sendable, Equatable {
+  enum Delivery: Sendable, Equatable {
+    case engine
+    /// 选中后由 TV 下载，只向引擎登记本地文件。编号用于同文件内复用与重开时重识别。
+    case download(id: String)
+  }
+
   let url: URL
   let title: String?
   let language: String?
@@ -42,14 +51,19 @@ nonisolated struct ExternalSubtitle: Sendable, Equatable {
   let headers: [String: String]?
   /// 地址看不出格式时的扩展名提示（srt、ass、vtt、ssa）。
   let formatHint: String?
-  /// 这条字幕在服务器上的流序号（Emby `MediaStream.Index`）。上报选轨时用它把引擎的外挂轨
-  /// （`externalSubtitleTrackIDBase` + 本数组下标）映射回服务器序号；不交给引擎。
+  /// 服务器上的流序号。用于选轨和上报，不交给引擎。
   let serverStreamIndex: Int?
+  let delivery: Delivery
+
+  var downloadID: String? {
+    guard case .download(let id) = delivery else { return nil }
+    return id
+  }
 
   init(
     url: URL, title: String? = nil, language: String? = nil, isForced: Bool = false,
     isHearingImpaired: Bool = false, isDefault: Bool = false, headers: [String: String]? = nil,
-    formatHint: String? = nil, serverStreamIndex: Int? = nil
+    formatHint: String? = nil, serverStreamIndex: Int? = nil, delivery: Delivery = .engine
   ) {
     self.url = url
     self.title = title
@@ -60,5 +74,6 @@ nonisolated struct ExternalSubtitle: Sendable, Equatable {
     self.headers = headers
     self.formatHint = formatHint
     self.serverStreamIndex = serverStreamIndex
+    self.delivery = delivery
   }
 }

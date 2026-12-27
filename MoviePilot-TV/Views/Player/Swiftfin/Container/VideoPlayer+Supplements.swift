@@ -58,7 +58,8 @@ extension VideoPlayer.UIContainerViewController {
             .environmentObject(viewState.focusCoordinator)
             .environment(mediaSession)
             .environmentObject(apiService)
-            // 面板内容由单独的托管控制器显示，不继承外层的深色；玻璃和文字颜色要按深色画。
+            // 选集和章节由独立的托管控制器显示，需要重新注入账号偏好和深色外观。
+            .environment(\.focusEmphasisEnabled, apiService.accountData.focusEmphasisEnabled)
             .environment(\.colorScheme, .dark)
         }
 
@@ -94,6 +95,7 @@ extension VideoPlayer.UIContainerViewController {
                 // Menu dismissal can restore a tab before the content finishes appearing.
                 // Keep tabs out of the focus engine until the requested control receives focus.
                 .disabled(viewState.isSupplementFocusPending)
+                .coordinatedFocus(.secondary)
                 .defaultFocus(
                     $focusedElement,
                     defaultTabFocus,
@@ -140,7 +142,7 @@ extension VideoPlayer.UIContainerViewController {
                 .isVisible(viewState.visibleElements.contains(.supplements))
                 .enabled(viewState.visibleElements.contains(.supplements))
                 .padding(.top, viewLayout.isLarge ? PlayerPanelLayout.tabTopInset : viewLayout.edgePadding)
-                .animation(.linear(duration: 0.25), value: viewState.presentation)
+                .animation(.linear(duration: VideoPlayerDefaults.controlsFadeDuration), value: viewState.presentation)
                 .animation(.linear(duration: 0.1), value: viewState.isScrubbing)
                 .animation(.bouncy(duration: 0.25, extraBounce: 0.1), value: viewState.supplements.map(\.id))
             }

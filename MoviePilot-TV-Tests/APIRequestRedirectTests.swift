@@ -29,6 +29,28 @@ final class APIRequestRedirectTests: XCTestCase {
 
   // MARK: - MoviePilot 主通道
 
+  func testLoginRejectsWebPageURLsBeforeSendingCredentials() async throws {
+    let model = LoginViewModel(manager: makeService().fixtureManager)
+    model.username = "user"
+    model.password = "pass"
+    model.serverURL = "192.0.2.10:3000"
+    let loggedInWithoutScheme = await model.login()
+    XCTAssertFalse(loggedInWithoutScheme)
+    let hint = try XCTUnwrap(model.errorMessage)
+    XCTAssertTrue(hint.contains("http://") && hint.contains("https://"))
+    XCTAssertTrue(APIRequestRedirectURLProtocol.requests(host: "192.0.2.10").isEmpty)
+    for suffix in ["?lang=zh", "/#/dashboard", "#", "?", "?lang=%FF", "#%FF"] {
+      model.serverURL = "https://redirect-tests.local/mp" + suffix
+      let loggedIn = await model.login()
+      XCTAssertFalse(loggedIn)
+      XCTAssertTrue(model.errorMessage?.contains("服务器根地址") == true)
+      XCTAssertTrue(model.errorMessage?.contains("查询参数和 # 片段") == true)
+    }
+    XCTAssertTrue(APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").isEmpty)
+    XCTAssertEqual(SessionStore.normalizedBaseURL(" https://redirect-tests.local/mp%3F%23/sub/ "),
+      "https://redirect-tests.local/mp%3F%23/sub")
+  }
+
   func testLoginFollowsSameBoundaryRedirectAndKeepsPostBody() async throws {
     APIRequestRedirectURLProtocol.setRedirects {
       $0.login = URL(string: "https://redirect-tests.local/api/v1/login/access-token/")
@@ -1042,6 +1064,90 @@ final class APIRequestRedirectTests: XCTestCase {
       boundary: .mediaServer(baseURL: try XCTUnwrap(URL(string: "https://emby.example.com"))))
     XCTAssertTrue(root.allows(try XCTUnwrap(URL(string: "https://emby.example.com/other"))))
     XCTAssertTrue(root.allows(try XCTUnwrap(URL(string: "http://emby.example.com/other"))))
+  }
+
+  func testPlaybackSubtitleRejectsForeignOrWrongEndpointBeforeSending() async throws {
+    let service = makeAuthorizedService()
+    defer { clearSession(service) }
+    for address in [
+      "https://redirect-elsewhere.local/api/v1/mediaserver/stream-subtitle?itemid=42",
+      "http://redirect-tests.local/api/v1/mediaserver/stream-subtitle?itemid=42",
+      "https://redirect-tests.local/api/v1/mediaserver/stream?itemid=42",
+      "https://redirect-tests.local/other/api/v1/mediaserver/stream-subtitle?itemid=42",
+    ] {
+      let url = try XCTUnwrap(URL(string: address))
+      do {
+        _ = try await service.playbackSubtitle(limit: 1024, address: { url })
+        XCTFail("非本实例字幕端点不得收到凭据")
+      } catch APIError.invalidURL {}
+    }
+    XCTAssertTrue(APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").isEmpty)
+    XCTAssertTrue(APIRequestRedirectURLProtocol.requests(host: "redirect-elsewhere.local").isEmpty)
+  }
+
+  func testPlaybackSubtitleRejectsRedirectWithoutWaitingForBody() async throws {
+    let service = makeAuthorizedService(timeout: 5)
+    defer { clearSession(service) }
+    let url = try XCTUnwrap(URL(string: "https://redirect-tests.local/api/v1/mediaserver/stream-subtitle?itemid=42"))
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.finalStatus = 302
+      $0.holdFinalBody = true
+    }
+    let start = ContinuousClock.now
+    do {
+      _ = try await service.playbackSubtitle(limit: 1024, address: { url })
+      XCTFail("缺少 Location 的跳转不能作为字幕交付")
+    } catch APIError.untrustedRedirect(let failure) {
+      XCTAssertEqual(failure.reason, .unknown)
+      XCTAssertLessThan(start.duration(to: .now), .milliseconds(1500), "拒绝跳转无需等两秒的错误正文超时")
+    }
+    XCTAssertEqual(APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").count, 1)
+  }
+
+  func testPlaybackSubtitleKeepsBearerWithoutVideoCookieAndRejectsCrossHost() async throws {
+    let service = makeAuthorizedService()
+    defer { clearSession(service) }
+    let path = "/api/v1/mediaserver/stream-subtitle?server=mp&itemid=42&subtitle_id=film.srt"
+    let url = try XCTUnwrap(URL(string: "https://redirect-tests.local" + path))
+    let cookie = "mp=header.eyJwdXJwb3NlIjoicmVzb3VyY2UifQ.video; Path=/api/v1; Secure"
+    let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Set-Cookie": cookie]))
+    service.requestCookieVault.update(from: response, for: url)
+    let proxy = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+      headerFields: ["Set-Cookie": "front=first; Path=/api/v1; Secure"]))
+    service.requestCookieVault.update(from: proxy, for: url)
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.setCookie = "front=second; Path=/api/v1; Secure"
+      $0.subtitle = URL(string: url.absoluteString.replacingOccurrences(of: "subtitle?", with: "subtitle/?"))
+    }
+    let data = try await service.playbackSubtitle(limit: 1024, address: { url })
+    XCTAssertEqual(data, Data("字幕".utf8))
+    let hops = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
+    XCTAssertEqual(hops.count, 2)
+    XCTAssertEqual(hops.compactMap { $0.value(forHTTPHeaderField: "Cookie") }, ["front=first", "front=second"])
+    XCTAssertEqual(hops.first?.timeoutInterval, 30)
+    XCTAssertEqual(hops.first?.cachePolicy, .reloadIgnoringLocalCacheData)
+    for hop in hops {
+      XCTAssertEqual(hop.value(forHTTPHeaderField: "Accept"), "*/*")
+      XCTAssertEqual(hop.value(forHTTPHeaderField: "Authorization"), "Bearer session-token")
+    }
+    XCTAssertTrue(service.requestCookieVault.request(for: url).hasResource)
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.subtitle = URL(string: url.absoluteString + "&hop=2")
+    }
+    do {
+      _ = try await service.playbackSubtitle(limit: 1024, address: { url })
+      XCTFail("同一地址的字幕参数也不能在重定向时改变")
+    } catch APIError.untrustedRedirect(let failure) {
+      XCTAssertEqual(failure.reason, .endpointChanged)
+    }
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.subtitle = URL(string: "https://redirect-elsewhere.local" + path)
+    }
+    do {
+      _ = try await service.playbackSubtitle(limit: 1024, address: { url })
+      XCTFail("不能把字幕凭据带到另一主机")
+    } catch APIError.untrustedRedirect {}
+    XCTAssertTrue(APIRequestRedirectURLProtocol.requests(host: "redirect-elsewhere.local").isEmpty)
   }
 
   func testSearchStreamRefusesCrossHostRedirect() async throws {
@@ -2146,7 +2252,7 @@ final class APIRequestRedirectTests: XCTestCase {
     try await waitUntil { notificationManager.isShowing }
     XCTAssertEqual(
       notificationManager.message,
-      "服务器要求跳转，登录验证已暂停。请在设置的“连接”中核对地址，修改地址需退出登录后重新填写。修好后下次操作时会自动重试。")
+      "服务器要求跳转，登录验证已暂停。请在设置中核对服务器地址。如需修改地址，请添加账号。修好后下次操作时会自动重试。")
     try await Task.sleep(for: .milliseconds(300))
     XCTAssertEqual(userCurrentRequestCount(), 1, "跳转拒绝后不应安排自动重试")
 
@@ -2264,8 +2370,8 @@ final class APIRequestRedirectTests: XCTestCase {
   }
 
   /// 已登录会话，供需要真实入口的用例使用；用完必须 `clearSession`，避免影响其它用例。
-  private func makeAuthorizedService() -> APIService {
-    let service = makeService()
+  private func makeAuthorizedService(timeout: TimeInterval = 1) -> APIService {
+    let service = makeService(timeout: timeout)
     service.replaceSessionForTesting(
       baseURL: "https://redirect-tests.local",
       token: "session-token",
@@ -2352,10 +2458,12 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
     var login: URL?
     var statistic: URL?
     var searchStream: URL?
+    var subtitle: URL?
     var manualTransfer: URL?
     var currentUser: URL?
     var currentUserStatus: Int?
     var finalStatus: Int?
+    var holdFinalBody = false
     var embyRedirect: URL?
     var embyPlaybackInfo: [String: URL] = [:]
     /// GET 上带副作用的端点：暂停/继续下载、跑整理服务、v2 的订阅搜索与重置。
@@ -2457,7 +2565,7 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
 
   override class func canInit(with request: URLRequest) -> Bool {
     [
-      "redirect-tests.local", "redirect-elsewhere.local", "cdn-redirect-tests.local",
+      "redirect-tests.local", "redirect-elsewhere.local", "cdn-redirect-tests.local", "192.0.2.10",
       "emby-tests.local", "emby-elsewhere.local", "api.github.com", "raw.githubusercontent.com",
     ]
       .contains(request.url?.host ?? "")
@@ -2473,7 +2581,7 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
     record(request)
     let redirects = currentRedirects()
     if let status = redirects.finalStatus {
-      respond(statusCode: status, contentType: "application/json", data: Data())
+      respond(statusCode: status, contentType: "application/json", data: Data(), holdBody: redirects.holdFinalBody)
       return
     }
 
@@ -2503,6 +2611,12 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
           redirect(to: target)
         } else {
           respond(statusCode: 200, contentType: "application/json", data: Data(body.utf8))
+        }
+      case "/api/v1/mediaserver/stream-subtitle":
+        if let target = redirects.subtitle, target != url {
+          redirect(to: target)
+        } else {
+          respond(statusCode: 200, contentType: "text/plain", data: Data("字幕".utf8))
         }
       case "/api/v1/search/title/stream":
         if let target = redirects.searchStream {
@@ -2698,7 +2812,7 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
     client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: target), redirectResponse: response)
   }
 
-  private func respond(statusCode: Int, contentType: String, data: Data) {
+  private func respond(statusCode: Int, contentType: String, data: Data, holdBody: Bool = false) {
     let response = HTTPURLResponse(
       url: request.url!,
       statusCode: statusCode,
@@ -2706,6 +2820,7 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
       headerFields: ["Content-Type": contentType]
     )!
     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    if holdBody { return }
     client?.urlProtocol(self, didLoad: data)
     client?.urlProtocolDidFinishLoading(self)
   }

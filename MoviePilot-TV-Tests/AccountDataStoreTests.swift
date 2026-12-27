@@ -6,6 +6,12 @@ import XCTest
 
 private final class RefusingAccountDefaults: UserDefaults {
   var refusedKey: String?
+  var refusedRemoval: String?
+
+  override func removeObject(forKey defaultName: String) {
+    if defaultName == refusedRemoval { return }
+    super.removeObject(forKey: defaultName)
+  }
 
   override func set(_ value: Any?, forKey defaultName: String) {
     if defaultName == refusedKey { return }
@@ -37,7 +43,7 @@ final class AccountDataStoreTests: XCTestCase {
     return SessionManager(
       store: SessionStore(defaults: defaults, keychain: keychain),
       sessionConfiguration: configuration,
-      shelfStore: shelfStore
+      shelfStore: { shelfStore }
     )
   }
 
@@ -101,6 +107,32 @@ final class AccountDataStoreTests: XCTestCase {
     return credential
   }
 
+  func testFailedOrCancelledLoginCannotClaimGlobalPreferences() async throws {
+    await configureAdmin()
+    defaults.set(false, forKey: "autoSearchNewSubscriptions")
+    let manager = launch()
+    await stub.respond("/login/access-token", status: 401, json: #"{"detail":"用户名或密码错误"}"#)
+    do {
+      _ = try await manager.login(username: "bad", password: "wrong", serverURL: server)
+      XCTFail("无效登录不应成功")
+    } catch {
+      XCTAssertNil(defaults.object(forKey: AccountDataStore.migrationKey))
+    }
+    await configureAdmin()
+    await stub.holdNext("/login/access-token")
+    let cancelled = Task { try await manager.login(username: "cancelled", password: "test", serverURL: server) }
+    await stub.waitForRequest(path: "/api/v1/login/access-token")
+    cancelled.cancel()
+    await stub.resumeHeld()
+    do { _ = try await cancelled.value; XCTFail("已取消登录不应提交") } catch is CancellationError {}
+    XCTAssertNil(defaults.object(forKey: AccountDataStore.migrationKey))
+    XCTAssertEqual(defaults.object(forKey: "autoSearchNewSubscriptions") as? Bool, false)
+    _ = try await manager.login(username: "admin", password: "secret", serverURL: server)
+    XCTAssertNil(manager.session.account)
+    XCTAssertFalse(SystemViewModel(apiService: manager.current).autoSearchNewSubscriptions)
+    XCTAssertNil(defaults.object(forKey: "autoSearchNewSubscriptions"))
+  }
+
   // MARK: - 待核对期间（已打开上次归属分区）
 
   func testPendingAccountProtectsSiteTrimmingAndTrackMergeAndVersionForgetWhileSavingUserRuleAndCleaningMissingRules()
@@ -130,22 +162,22 @@ final class AccountDataStoreTests: XCTestCase {
     let workKey = TrackMemoryStore.Key.tmdb(TMDBRef(type: "tv", id: 100))
     let audio = PlayerTrack(id: 1, language: "chi", codec: "dca", channels: 6)
     trackStore.remember(.audio(audio), for: nativeKey, tracks: [audio])
-    let trackMemoryKey = AccountPreferenceID.trackMemory.storageKey(profileKey: profile)
-    let rawBeforeMergeRead = try XCTUnwrap(defaults.data(forKey: trackMemoryKey))
+    let trackURL = manager.accountData.playbackMemory.file(.trackMemory, profile: profile)
+    let rawBeforeMergeRead = try Data(contentsOf: trackURL)
 
     let mergedWhilePending = trackStore.memory(for: workKey, serverKey: nativeKey)
     XCTAssertEqual(mergedWhilePending.audio, TrackFeatures(audio), "待核对期间读选轨记忆应照常返回合并结果")
-    XCTAssertEqual(defaults.data(forKey: trackMemoryKey), rawBeforeMergeRead, "待核对期间读时合并不得写回磁盘")
+    XCTAssertEqual(try Data(contentsOf: trackURL), rawBeforeMergeRead, "待核对期间读时合并不得写回磁盘")
 
     // 3. 选版记忆：待核对期间自动 forget 不改写磁盘，但在当前实例内存里跳过该坏源；手动重选会解除跳过。
     let versionStore = PlaybackVersionStore(accountData: api.accountData)
-    let versionKey = AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: profile)
+    let versionURL = manager.accountData.playbackMemory.file(.playbackVersionMemory, profile: profile)
     let file = ServerFileRef(server: "emby", itemID: "item-1")
     versionStore.remember("source-a", for: file)
-    let versionDataBeforeForget = try XCTUnwrap(defaults.data(forKey: versionKey))
+    let versionDataBeforeForget = try Data(contentsOf: versionURL)
     XCTAssertEqual(versionStore.preference(for: file), .remembered("source-a"))
     XCTAssertTrue(versionStore.forget("source-a", for: file), "待核对期间应在本实例内临时跳过坏源")
-    XCTAssertEqual(defaults.data(forKey: versionKey), versionDataBeforeForget, "待核对期间 forget 不得改写磁盘")
+    XCTAssertEqual(try Data(contentsOf: versionURL), versionDataBeforeForget, "待核对期间 forget 不得改写磁盘")
     XCTAssertEqual(versionStore.preference(for: file), .automatic, "当前实例应跳过该坏源以允许换版重试")
     XCTAssertEqual(
       PlaybackVersionStore(profile: profile, defaults: defaults).preference(for: file), .remembered("source-a"),
@@ -188,12 +220,163 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertTrue(api.session.canMaintainAccount)
 
     _ = trackStore.memory(for: workKey, serverKey: nativeKey)
-    XCTAssertNotEqual(defaults.data(forKey: trackMemoryKey), rawBeforeMergeRead, "核实后读时合并应写回磁盘")
+    XCTAssertNotEqual(try Data(contentsOf: trackURL), rawBeforeMergeRead, "核实后读时合并应写回磁盘")
     XCTAssertTrue(versionStore.forget("source-a", for: file))
     XCTAssertEqual(versionStore.preference(for: file), .automatic)
     XCTAssertEqual(
       PlaybackVersionStore(profile: profile, defaults: defaults).preference(for: file), .automatic,
       "核实后 forget 应真正写入磁盘")
+  }
+
+  func testPendingAccountDoesNotAdoptLegacyTextStyleUntilVerified() async throws {
+    let manager = try await makePendingVerifiedSession()
+    let api = manager.current
+    let legacyKey = "swiftfin.captionProfileID"
+    defaults.set("large", forKey: legacyKey)
+    let store = TrackMemoryStore(accountData: api.accountData)
+
+    XCTAssertNil(store.settings.subtitleStyle.profileID, "待核对期间不套用设备级旧样式")
+    var updated = store.settings
+    updated.audio = .english
+    XCTAssertTrue(store.saveSettings(updated), "用户主动修改选轨设置在待核对期间仍应保存")
+    XCTAssertNil(store.settings.subtitleStyle.profileID, "保存别的选轨设置不能把旧样式顺带写进未核实的账号")
+    XCTAssertEqual(defaults.string(forKey: legacyKey), "large", "旧样式留给核实后的账号")
+
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
+    await api.verifyAccount()
+    XCTAssertTrue(api.session.canMaintainAccount)
+    XCTAssertEqual(store.settings.subtitleStyle.profileID, "large", "核实后迁入旧样式")
+    XCTAssertEqual(store.settings.audio, .english, "迁移不能覆盖待核对期间保存的设置")
+    XCTAssertNil(defaults.string(forKey: legacyKey), "迁移落盘后删除旧键")
+  }
+
+  func testPendingAccountFollowSystemChoiceSurvivesVerification() async throws {
+    let manager = try await makePendingVerifiedSession()
+    let api = manager.current
+    let legacyKey = "swiftfin.captionProfileID"
+    defaults.set("large", forKey: legacyKey)
+    let model = SystemViewModel(apiService: api)
+    let store = TrackMemoryStore(accountData: api.accountData)
+
+    model.selectDefaultTextStyle(.embedded)
+    XCTAssertEqual(store.settings.defaultTextStyle, .embedded, "待核对期间也要能改成自带样式")
+    model.selectDefaultTextStyle(.system(nil))
+    XCTAssertEqual(store.settings.defaultTextStyle, .system(nil))
+
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
+    await api.verifyAccount()
+    XCTAssertTrue(api.session.canMaintainAccount)
+    XCTAssertEqual(store.settings.defaultTextStyle, .system(nil), "核实后不能被设备级旧样式覆盖")
+    XCTAssertNil(defaults.string(forKey: legacyKey), "旧键仍要消费掉，不能留给下一个账号")
+  }
+
+  func testPendingAccountSelectingEmbeddedKeepsLegacySystemStyle() async throws {
+    let manager = try await makePendingVerifiedSession()
+    let api = manager.current
+    let legacyKey = "swiftfin.captionProfileID"
+    defaults.set("large", forKey: legacyKey)
+    let model = SystemViewModel(apiService: api)
+    let store = TrackMemoryStore(accountData: api.accountData)
+
+    model.selectDefaultTextStyle(.embedded)
+    XCTAssertEqual(store.settings.defaultTextStyle, .embedded)
+
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
+    await api.verifyAccount()
+    XCTAssertEqual(
+      model.trackSettings.subtitleStyle, .init(prefersEmbedded: true, profileID: "large"),
+      "核实完成后要主动迁移并通知已经打开的设置页，不能等谁来读一次 store")
+    XCTAssertEqual(
+      store.settings.subtitleStyle, .init(prefersEmbedded: true, profileID: "large"),
+      "选自带样式不算选过系统样式，核实后仍要补上设备级旧样式")
+    XCTAssertNil(defaults.string(forKey: legacyKey), "迁移落盘后删旧键")
+  }
+
+  func testPendingAudioSkipSurvivesPlayerRecreationAndFlushesOnlyUnchangedAudio() async throws {
+    let manager = try await makePendingVerifiedSession()
+    let api = manager.current
+    let profile = try XCTUnwrap(api.profileKey)
+    let disk = TrackMemoryStore(profile: profile, defaults: defaults)
+    let old = PlayerTrack(id: 1, language: "en", codec: "aac")
+    let new = PlayerTrack(id: 2, language: "ja", codec: "eac3")
+    let server = TrackMemoryStore.Key.server(name: "emby", type: "tv", id: "1")
+    let series = TrackMemoryStore.Key.tmdb(.init(type: "tv", id: 123))
+    let changed = TrackMemoryStore.Key.tmdb(.init(type: "tv", id: 456))
+    let reselected = TrackMemoryStore.Key.tmdb(.init(type: "tv", id: 789))
+    let store = TrackMemoryStore(accountData: api.accountData)
+    for key in [server, changed, reselected] {
+      store.remember(.audio(old), for: key)
+      store.remember(.subtitle(nil), for: key)
+    }
+    XCTAssertTrue(store.forgetAudio(for: series, serverKey: server))
+    XCTAssertTrue(store.forgetAudio(for: changed))
+    XCTAssertTrue(store.forgetAudio(for: reselected))
+    let reopened = TrackMemoryStore(accountData: api.accountData)
+    XCTAssertNil(reopened.memory(for: server).audio)
+    XCTAssertNil(reopened.memory(for: series, serverKey: server).audio)
+    XCTAssertEqual(disk.memory(for: server).audio, TrackFeatures(old))
+    reopened.remember(.audio(old), for: reselected)
+    XCTAssertEqual(reopened.memory(for: reselected).audio, TrackFeatures(old))
+    disk.remember(.audio(new), for: changed)
+    XCTAssertEqual(reopened.memory(for: changed).audio, TrackFeatures(new))
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
+    await api.verifyAccount()
+    XCTAssertTrue(api.session.canMaintainAccount)
+    XCTAssertNil(disk.memory(for: server).audio)
+    XCTAssertEqual(disk.memory(for: server).subtitle, .off)
+    XCTAssertEqual(disk.memory(for: changed).audio, TrackFeatures(new))
+    XCTAssertEqual(disk.memory(for: reselected).audio, TrackFeatures(old))
+  }
+
+  func testSkippedAudioFollowsSubtitleAndStyleMergeUntilVerification() async throws {
+    let manager = try await makePendingVerifiedSession()
+    let api = manager.current
+    let disk = TrackMemoryStore(profile: try XCTUnwrap(api.profileKey), defaults: defaults)
+    let store = TrackMemoryStore(accountData: api.accountData)
+    let track = PlayerTrack(id: 1, language: "en", codec: "aac")
+    let first = TrackMemoryStore.Key.server(name: "A", type: "tv", id: "one")
+    let second = TrackMemoryStore.Key.server(name: "A", type: "tv", id: "two")
+    let show = TrackMemoryStore.Key.tmdb(.init(type: "tv", id: 123))
+    let other = TrackMemoryStore.Key.tmdb(.init(type: "tv", id: 456))
+    for (local, work) in [(first, show), (second, other)] {
+      store.remember(.audio(track), for: local)
+      XCTAssertTrue(store.forgetAudio(for: work, serverKey: local))
+    }
+    store.remember(.subtitle(nil), for: show, serverKey: first)
+    store.rememberTextStyle(.init(prefersEmbedded: true, profileID: "large"), for: other, serverKey: second)
+    let reopened = TrackMemoryStore(accountData: api.accountData)
+    for key in [show, first, other, second] {
+      XCTAssertNil(reopened.memory(for: key).audio)
+      XCTAssertEqual(disk.memory(for: key).audio, TrackFeatures(track), "待核对时不持久化自动淘汰")
+    }
+    // 同一作品在另一台服务器上再次手选相同音轨，原来的淘汰决定也要撤销。
+    reopened.remember(.audio(track), for: other, serverKey: .server(name: "B", type: "tv", id: "two"))
+    XCTAssertEqual(reopened.memory(for: second).audio, TrackFeatures(track))
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
+    await api.verifyAccount()
+    XCTAssertNil(disk.memory(for: show).audio)
+    XCTAssertEqual(disk.memory(for: show).subtitle, .off)
+    XCTAssertEqual(disk.memory(for: other).audio, TrackFeatures(track))
+    XCTAssertEqual(disk.memory(for: other).subtitleStyle, .init(prefersEmbedded: true, profileID: "large"))
+  }
+
+  func testAudioSkipDoesNotFlushAfterOwnerChangeOrFirstVerification() async throws {
+    for first in [false, true] {
+      let manager = try await (first ? makeFirstUnverifiedSession() : makePendingVerifiedSession())
+      let api = manager.current
+      let profile = try XCTUnwrap(api.profileKey)
+      let key = TrackMemoryStore.Key.server(name: "emby", type: "tv", id: "private")
+      let track = PlayerTrack(id: 1, language: "en", codec: "aac")
+      let store = TrackMemoryStore(accountData: api.accountData)
+      store.remember(.audio(track), for: key)
+      XCTAssertTrue(store.forgetAudio(for: key))
+      XCTAssertNil(TrackMemoryStore(accountData: api.accountData).memory(for: key).audio)
+      await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerB)"}}"#)
+      await api.verifyAccount()
+      XCTAssertEqual(api.isValid, first)
+      XCTAssertEqual(TrackMemoryStore(profile: profile, defaults: defaults).memory(for: key).audio, TrackFeatures(track))
+      manager.logout()
+    }
   }
 
   func testPendingSkippedPlaybackVersionFlushesToDiskOnSameOwnerVerificationAndDoesNotTouchDiskOnOwnerSwitch()
@@ -245,6 +428,86 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertEqual(
       PlaybackVersionStore(profile: profile, defaults: defaults).preference(for: fileB), .remembered("source-b"),
       "核实结果切换为另一 owner 时，旧实例不得把待核对跳过项落盘覆盖原记录")
+  }
+
+  func testUnreadablePlaybackFilesPreserveChoicesAndPendingEvictionsUntilRetry() async throws {
+    let manager = try await makePendingVerifiedSession()
+    let api = manager.current
+    let scope = api.accountData
+    let profile = try XCTUnwrap(api.profileKey)
+    let tracks = TrackMemoryStore(accountData: scope)
+    let versions = PlaybackVersionStore(accountData: scope)
+    let audio = PlayerTrack(id: 1, language: "en", codec: "aac")
+    let key = TrackMemoryStore.Key.server(name: "emby", type: "movie", id: "1")
+    let other = TrackMemoryStore.Key.server(name: "emby", type: "movie", id: "2")
+    let file = ServerFileRef(server: "emby", itemID: "1")
+    let otherFile = ServerFileRef(server: "emby", itemID: "2")
+    tracks.remember(.audio(audio), for: key)
+    tracks.remember(.subtitle(nil), for: other)
+    versions.remember("gone", for: file)
+    versions.remember("keep", for: otherFile)
+    XCTAssertTrue(tracks.forgetAudio(for: key))
+    XCTAssertTrue(versions.forget("gone", for: file))
+    let saved = try PlaybackMemoryFiles.kinds.map { kind in
+      let url = scope.store.playbackMemory.file(kind, profile: profile)
+      return (url, try Data(contentsOf: url))
+    }
+    do {
+      // 目录仍能写入，读失败后错误地从空表保存会覆盖原文件。
+      defer {
+        for (url, _) in saved { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path) }
+      }
+      for (url, _) in saved {
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path)
+        XCTAssertThrowsError(try Data(contentsOf: url))
+      }
+      await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
+      await api.verifyAccount()
+      XCTAssertTrue(api.session.canMaintainAccount)
+      XCTAssertTrue(scope.isPlaybackVersionSkipped("gone", for: file))
+      XCTAssertEqual(versions.preference(for: otherFile), .automatic)
+      XCTAssertEqual(tracks.memory(for: other), TrackMemory())
+      versions.remember("replacement", for: otherFile)
+      tracks.remember(.audio(audio), for: other)
+      tracks.remember(.subtitle(nil), for: .tmdb(.init(type: "movie", id: 2)), serverKey: other)
+      XCTAssertTrue(scope.playbackMemoryLossDates().isEmpty)
+    }
+    for (url, original) in saved { XCTAssertEqual(try Data(contentsOf: url), original) }
+    let diskTracks = TrackMemoryStore(profile: profile, defaults: defaults)
+    let diskVersions = PlaybackVersionStore(profile: profile, defaults: defaults)
+    XCTAssertEqual(diskTracks.memory(for: key).audio, TrackFeatures(audio))
+    XCTAssertNil(tracks.memory(for: key).audio)
+    XCTAssertEqual(diskVersions.preference(for: file), .remembered("gone"))
+    XCTAssertEqual(versions.preference(for: file), .automatic)
+    api.resumeAccountWork()
+    XCTAssertNil(diskTracks.memory(for: key).audio)
+    XCTAssertEqual(diskVersions.preference(for: file), .automatic)
+    XCTAssertFalse(scope.isPlaybackVersionSkipped("gone", for: file))
+    XCTAssertEqual(tracks.memory(for: other).subtitle, .off)
+    XCTAssertEqual(versions.preference(for: otherFile), .remembered("keep"))
+  }
+
+  func testFailedVersionFlushKeepsSkippingUntilRemovalSucceeds() async throws {
+    let manager = try await makePendingVerifiedSession()
+    let api = manager.current
+    let profile = try XCTUnwrap(api.profileKey)
+    let legacy = AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: profile)
+    let file = ServerFileRef(server: "emby", itemID: "1")
+    defaults.set(Data(#"[{"file":{"server":"emby","itemID":"1"},"sourceID":"gone"}]"#.utf8), forKey: legacy)
+    defaults.refusedRemoval = legacy
+    let versions = PlaybackVersionStore(accountData: api.accountData)
+    XCTAssertTrue(versions.forget("gone", for: file))
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
+    await api.verifyAccount()
+    XCTAssertTrue(api.session.canMaintainAccount)
+    XCTAssertEqual(versions.preference(for: file), .automatic)
+    XCTAssertTrue(api.accountData.isPlaybackVersionSkipped("gone", for: file))
+    let disk = PlaybackVersionStore(profile: profile, defaults: defaults)
+    XCTAssertEqual(disk.preference(for: file), .remembered("gone"))
+    defaults.refusedRemoval = nil
+    api.resumeAccountWork()
+    XCTAssertFalse(api.accountData.isPlaybackVersionSkipped("gone", for: file))
+    XCTAssertEqual(disk.preference(for: file), .automatic)
   }
 
   func testFirstUnverifiedSkippedPlaybackVersionStaysInMemoryAndDoesNotFlushDiskOnVerification() async throws {
@@ -700,26 +963,19 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertEqual(mergedIDs, [77, 88], "ownerA 自动续期后恢复核实不得丢失第二季试看凭据")
   }
 
-  func testClearingUnsupportedSourceDoesNotBlockRetryingRemainingIncomingJournal() async throws {
+  func testRemovingFallbackAccountKeepsUnfinishedJournalOfVerifiedOwner() async throws {
     let (manager, legacy, targetA, unsupportedTarget) = try await seedLegacyJournalAndUnsupportedSeason2()
+    let row = try XCTUnwrap(manager.store.index.account(manager.recordID))
+    XCTAssertEqual(row.cleanupPartitions.map(\.owner), [.unsupported])
 
-    defaults.refusedKey = EpisodeTrialStorage.key(for: targetA, slot: .credentials)
-    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
-    await manager.current.verifyAccount(.startup)
-    XCTAssertEqual(
-      manager.session.ownership.trialMigration,
-      AccountOwnership.TrialMigration(source: unsupportedTarget.trialKey, destination: targetA.trialKey))
-    XCTAssertFalse(manager.current.sessionScope.episodeTrial.isPartitionOpen)
+    XCTAssertTrue(manager.removeAccount(row))
+    manager.accountData.retryTrialDeletions()
+    XCTAssertFalse(manager.accountData.hasTrialData(for: unsupportedTarget))
+    XCTAssertNotNil(defaults.data(forKey: legacy + ".outgoing"), "移除未核实的登录不能删掉 ownerA 的迁入日志")
 
-    // 清除 .unsupported 后会话里的 pendingTrialMigration 变为 nil，但 legacy.outgoing 仍在磁盘上。
-    try manager.clearAccountData(unsupportedTarget)
-    XCTAssertNil(manager.session.pendingTrialMigration)
-    XCTAssertNotNil(defaults.data(forKey: legacy + ".outgoing"))
-    XCTAssertFalse(manager.current.sessionScope.episodeTrial.isPartitionOpen)
-
-    // 磁盘恢复后在同一会话内再次核对，不得因 pendingTrialMigration == nil 提前返回，应直接恢复第一季并打开分区。
-    defaults.refusedKey = nil
-    await manager.current.verifyAccount(.startup)
+    await configureAdmin(owner: ownerA)
+    _ = try await manager.login(username: "admin", password: "secret", serverURL: server)
+    XCTAssertEqual(manager.session.account, targetA)
     XCTAssertNil(defaults.data(forKey: legacy + ".outgoing"))
     XCTAssertTrue(manager.current.sessionScope.episodeTrial.isPartitionOpen)
     XCTAssertEqual(manager.current.sessionScope.episodeTrial.credentials.compactMap(\.subscriptionID), [77])
@@ -784,13 +1040,13 @@ final class AccountDataStoreTests: XCTestCase {
     let homeKey = AccountPreferenceID.homeLatestMediaServer.storageKey(profileKey: oldProfile)
     let hardKey = AccountPreferenceID.hardFilterRuleID.storageKey(profileKey: oldProfile)
     let trackSettingsKey = AccountPreferenceID.trackSettings.storageKey(profileKey: oldProfile)
-    let trackMemoryKey = AccountPreferenceID.trackMemory.storageKey(profileKey: oldProfile)
-    let versionKey = AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: oldProfile)
+    let trackURL = manager.accountData.playbackMemory.file(.trackMemory, profile: oldProfile)
+    let versionURL = manager.accountData.playbackMemory.file(.playbackVersionMemory, profile: oldProfile)
     let trialRuleKey = EpisodeTrialStorage.key(for: oldAccount, slot: .rule)
 
     let savedTrackSettings = defaults.data(forKey: trackSettingsKey)
-    let savedTrackMemory = defaults.data(forKey: trackMemoryKey)
-    let savedVersionMemory = defaults.data(forKey: versionKey)
+    let savedTrackMemory = try Data(contentsOf: trackURL)
+    let savedVersionMemory = try Data(contentsOf: versionURL)
     let savedTrialRule = defaults.data(forKey: trialRuleKey)
 
     var changeCountAfterInvalidation = 0
@@ -832,14 +1088,14 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertEqual(defaults.array(forKey: sitesKey) as? [Int], [2])
     XCTAssertEqual(defaults.string(forKey: hardKey), "rule-a")
     XCTAssertEqual(defaults.data(forKey: trackSettingsKey), savedTrackSettings)
-    XCTAssertEqual(defaults.data(forKey: trackMemoryKey), savedTrackMemory)
-    XCTAssertEqual(defaults.data(forKey: versionKey), savedVersionMemory)
+    XCTAssertEqual(try Data(contentsOf: trackURL), savedTrackMemory)
+    XCTAssertEqual(try Data(contentsOf: versionURL), savedVersionMemory)
     XCTAssertEqual(defaults.data(forKey: trialRuleKey), savedTrialRule)
   }
 
-  // MARK: - 按账号清除（试看 + 主屏）与变更流
+  // MARK: - 移除账号（试看 + 主屏）与变更流
 
-  func testClearAccountDataClearsTrialAndTopShelfAccountWhileLeavingOtherOwnerIntact() async throws {
+  func testRemovingAccountClearsTrialAndTopShelfWhileLeavingOtherOwnerIntact() async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(
       "AccountDataStoreShelf-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -881,12 +1137,54 @@ final class AccountDataStoreTests: XCTestCase {
       ))
     XCTAssertNotNil(try shelfStore.loadState()?.snapshot)
 
-    try manager.clearAccountData(targetA)
+    let row = try XCTUnwrap(manager.store.index.account(manager.recordID))
+    XCTAssertTrue(manager.removeAccount(row))
+    manager.accountData.retryTrialDeletions()
 
     XCTAssertFalse(manager.accountData.hasTrialData(for: targetA))
-    XCTAssertTrue(manager.accountData.hasTrialData(for: targetB), "清理账号 A 不得影响同编号账号 B 的试看数据")
-    XCTAssertTrue(manager.current.sessionScope.episodeTrial.credentials.isEmpty)
-    XCTAssertNil(try shelfStore.loadState()?.snapshot, "清理账号 A 应同步清除其主屏货架快照")
+    XCTAssertTrue(manager.accountData.hasTrialData(for: targetB), "移除账号 A 不得影响同编号账号 B 的试看数据")
+    XCTAssertNil(try shelfStore.loadState()?.snapshot, "移除账号 A 应同步清除其主屏货架快照")
+  }
+
+  func testRecognitionHistoryWaitsForPreferenceAccountAndLoadsBeforeForgetting() async throws {
+    let manager = launch()
+    let reader = LibraryRecognitionHistory()
+    XCTAssertFalse(manager.current.accountData.hasPreferenceAccount)
+    XCTAssertNil(reader.match("existing", account: manager.current.accountData))
+    await configureAdmin(owner: ownerA)
+    _ = try await manager.login(username: "admin", password: "secret", serverURL: server)
+    let account = manager.current.accountData
+    manager.current.sessionScope.libraryRecognition.record(123, key: "existing", account: account)
+    reader.record(456, key: "new", account: account)
+    XCTAssertEqual(reader.match("existing", account: account), 123)
+    LibraryRecognitionHistory().forgetMatch("existing", account: account)
+    let reloaded = LibraryRecognitionHistory()
+    XCTAssertNil(reloaded.match("existing", account: account))
+    XCTAssertEqual(reloaded.match("new", account: account), 456)
+  }
+
+  func testLibraryRecognitionSettingsAndHistoryAreRemovedWithTheirAccount() async throws {
+    await configureAdmin(owner: ownerA)
+    let manager = launch()
+    _ = try await manager.login(username: "admin", password: "secret", serverURL: server)
+    let row = try XCTUnwrap(manager.store.index.account(manager.recordID))
+    let account = manager.current.accountData
+    account.setBool(false, for: .autoRecognizeLibraryItems)
+    let history = manager.current.sessionScope.libraryRecognition
+    history.record(123, key: "test", account: account)
+    let file = manager.accountData.playbackMemory.file(.libraryRecognitionHistory, profile: row.profileKey)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    let historyKey = AccountPreferenceID.libraryRecognitionHistory.storageKey(profileKey: row.profileKey)
+    XCTAssertNil(defaults.object(forKey: "saved." + historyKey))
+    try FileManager.default.removeItem(at: file)
+    history.record(456, key: "second", account: account)
+    XCTAssertNil(defaults.object(forKey: "missing." + historyKey))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    let key = AccountPreferenceID.autoRecognizeLibraryItems.storageKey(profileKey: row.profileKey)
+    XCTAssertEqual(defaults.object(forKey: key) as? Bool, false)
+    XCTAssertTrue(manager.removeAccount(row))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    XCTAssertNil(defaults.object(forKey: key))
   }
 
   func testPreferenceChangesPublishOnlyMatchingKeysAndTriggerSystemViewModelRefresh() async throws {
@@ -900,7 +1198,7 @@ final class AccountDataStoreTests: XCTestCase {
     var siteEvents: [AccountPreferenceID] = []
     var systemChanges = 0
     var cancellables = Set<AnyCancellable>()
-    api.accountData.changes(for: [.defaultSearchSites]).sink { siteEvents.append($0) }.store(in: &cancellables)
+    api.accountData.changes(for: [.defaultSearchSites]).sink { siteEvents.append(contentsOf: $0) }.store(in: &cancellables)
     system.objectWillChange.sink { systemChanges += 1 }.store(in: &cancellables)
 
     home.selectedLatestMediaServer = "emby"

@@ -15,7 +15,7 @@
 // - Swift 6 下对 `VideoPlayerSupplement` 的一致性标为 `@MainActor`（与原版 MediaQueueView.swift 的写法相同）。
 // - 图标名改从 AppSymbol 取（项目统一图标来源），图标本身不变。
 // - 信息行加上评分（MoviePilot 的 TMDB/豆瓣评分，没有时用媒体服务器的）：MoviePilot 没有分级，原版只显示分级。
-// - 片长和结束时间读 `MediaSession.runtime`（所播文件的片长，起播后以播放器读到的为准），与进度条同一个值；原版读条目的片长。
+// - 片长和结束时间读 `MediaSession.timelineRuntime`（分段时长齐全时按整部计算），与进度条同一个值；原版读条目的片长。
 //   结束时间在播放位置、片长、倍速任一变化时重算（原版只跟播放位置），暂停时播放器读出片长或改了倍速也会更新。
 // - 「从头播放」用播放界面统一的玻璃胶囊按钮，未聚焦时不再常亮白底。
 // - 大屏布局照 Apple TV App 播放界面的简介面板：整块圆角玻璃（`PlayerGlassPanel`），海报贴着面板左边、四周留 20，
@@ -78,7 +78,7 @@ extension MediaInfoSupplement: @MainActor VideoPlayerSupplement {
                         Text(premiereYear)
                     }
 
-                    if let runtime = mediaSession.runtime.flatMap({ BaseItemDto.runTimeLabel(seconds: $0.seconds) }) {
+                    if let runtime = mediaSession.timelineRuntime.flatMap({ BaseItemDto.runTimeLabel(seconds: $0.seconds) }) {
                         Text(runtime)
                     }
 
@@ -95,15 +95,14 @@ extension MediaInfoSupplement: @MainActor VideoPlayerSupplement {
                     }
                 }
             }
-            .onChange(of: mediaSession.seconds, initial: true) { updateEndsAtLabel() }
-            .onChange(of: mediaSession.runtime) { updateEndsAtLabel() }
+            .onChange(of: mediaSession.timelineSeconds, initial: true) { updateEndsAtLabel() }
+            .onChange(of: mediaSession.timelineRuntime) { updateEndsAtLabel() }
             .onChange(of: mediaSession.rate) { updateEndsAtLabel() }
         }
 
         private var fromBeginningButton: some View {
             Button {
-                mediaSession.seek(to: .zero)
-                mediaSession.setPlaybackRequestStatus(status: .playing)
+                mediaSession.playFromBeginning()
                 viewState.selectedSupplementID = nil
             } label: {
                 Label(L10n.fromBeginning, systemImage: AppSymbol.play)
@@ -235,7 +234,7 @@ extension MediaInfoSupplement: @MainActor VideoPlayerSupplement {
         }
 
         private func updateEndsAtLabel() {
-            let newLabel = makeEndsAtLabel(seconds: mediaSession.seconds)
+            let newLabel = makeEndsAtLabel(seconds: mediaSession.timelineSeconds)
 
             if newLabel != endsAtLabel {
                 endsAtLabel = newLabel
@@ -245,7 +244,7 @@ extension MediaInfoSupplement: @MainActor VideoPlayerSupplement {
         private func makeEndsAtLabel(seconds: Duration) -> String? {
             guard !item.isLiveStream,
                   item.type != .recording,
-                  let runtime = mediaSession.runtime,
+                  let runtime = mediaSession.timelineRuntime,
                   runtime > .zero,
                   mediaSession.rate > 0
             else { return nil }

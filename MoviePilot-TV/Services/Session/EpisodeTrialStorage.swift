@@ -57,8 +57,12 @@ enum EpisodeTrialStorage {
   }
 
   static func hasData(for account: AccountIdentity, defaults: UserDefaults) -> Bool {
-    suffixes.contains { defaults.object(forKey: account.trialKey + $0) != nil }
-      || defaults.object(forKey: account.trialKey + ".outgoing") != nil
+    hasData(in: account.trialKey, defaults: defaults)
+  }
+
+  static func hasData(in partition: String, defaults: UserDefaults) -> Bool {
+    suffixes.contains { defaults.object(forKey: partition + $0) != nil }
+      || defaults.object(forKey: partition + ".outgoing") != nil
   }
 
   private static func sources(for account: AccountIdentity) -> [String] {

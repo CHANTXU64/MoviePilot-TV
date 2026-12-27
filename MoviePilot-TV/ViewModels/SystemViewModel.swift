@@ -48,8 +48,9 @@ class SystemViewModel: ObservableObject {
     activeManager?.plaintextPermission ?? .none
   }
 
-  func revokePlaintextConsent(for snapshot: APIServiceSessionSnapshot) {
-    activeManager?.revokePlaintextConsent(for: snapshot)
+  @discardableResult
+  func revokePlaintextConsent(for snapshot: APIServiceSessionSnapshot) -> Bool {
+    activeManager?.revokePlaintextConsent(for: snapshot) ?? true
   }
 
   // MARK: - 系统信息
@@ -71,6 +72,7 @@ class SystemViewModel: ObservableObject {
     return backendVersion
   }
   private let apiService: APIService
+
   private let appUpdateService: AppUpdateService
   private let manifestService: CompatibilityManifestService
   private var cancellables = Set<AnyCancellable>()
@@ -134,11 +136,18 @@ class SystemViewModel: ObservableObject {
 
   // MARK: - 详情页设置
 
-  private static let defaultOpenTMDBDetailKey = "defaultOpenTMDBDetail"
   private static let preloadTMDBDetailsKey = "preloadTMDBDetails"
-  private static let doubanCommentsInDetailKey = "detailDoubanComments"
-  private static let doubanRecommendationsInDetailKey = "detailDoubanRecommendations"
-  private static let autoSearchNewSubscriptionsKey = "autoSearchNewSubscriptions"
+  static let defaultOpenTMDBDetailKey = "defaultOpenTMDBDetail"
+
+  var focusEmphasisEnabled: Bool {
+    get { apiService.accountData.focusEmphasisEnabled }
+    set { apiService.accountData.setBool(newValue, for: .focusEmphasis) }
+  }
+
+  var autoRecognizeLibraryItems: Bool {
+    get { apiService.accountData.bool(for: .autoRecognizeLibraryItems) }
+    set { apiService.accountData.setBool(newValue, for: .autoRecognizeLibraryItems) }
+  }
 
   /// 打开豆瓣/Bangumi/AniList 条目时是否先识别 TMDB 并打开 TMDB 详情页；识别不到或超过等待时间再打开原来源详情页。
   /// 只在后端共享映射与按需识别/上报 API 可用（v3.2.9 起且版本可解析）时显示和生效。默认开启。
@@ -156,30 +165,24 @@ class SystemViewModel: ObservableObject {
   }
 
   /// 详情页是否显示豆瓣短评/影评。默认开启。
-  @Published var doubanCommentsInDetail: Bool = true {
-    didSet {
-      UserDefaults.standard.set(doubanCommentsInDetail, forKey: Self.doubanCommentsInDetailKey)
-      NotificationCenter.default.post(name: .detailDoubanPreferencesDidChange, object: nil)
-    }
+  var doubanCommentsInDetail: Bool {
+    get { apiService.accountData.bool(for: .doubanComments) }
+    set { apiService.accountData.setBool(newValue, for: .doubanComments) }
   }
 
   /// 详情页是否显示豆瓣推荐（放在「TMDB推荐」行上面）。默认开启。
-  @Published var doubanRecommendationsInDetail: Bool = true {
-    didSet {
-      UserDefaults.standard.set(
-        doubanRecommendationsInDetail, forKey: Self.doubanRecommendationsInDetailKey)
-      NotificationCenter.default.post(name: .detailDoubanPreferencesDidChange, object: nil)
-    }
+  var doubanRecommendationsInDetail: Bool {
+    get { apiService.accountData.bool(for: .doubanRecommendations) }
+    set { apiService.accountData.setBool(newValue, for: .doubanRecommendations) }
   }
 
   /// 新增订阅保存后是否立即触发一次手动搜索。默认开启，保持现有 TV 行为。
-  @Published var autoSearchNewSubscriptions: Bool = true {
-    didSet {
-      UserDefaults.standard.set(autoSearchNewSubscriptions, forKey: Self.autoSearchNewSubscriptionsKey)
-    }
+  var autoSearchNewSubscriptions: Bool {
+    get { apiService.accountData.bool(for: .autoSearchNewSubscriptions) }
+    set { apiService.accountData.setBool(newValue, for: .autoSearchNewSubscriptions) }
   }
 
-  /// 应用内播放开关，默认开；后端低于 v3.2.6 时设置页不让打开，入口也不显示（见 `InAppPlaybackAvailability`）。
+  /// 应用内播放开关，默认开；当前账号的后端版本不满足要求时设置页不让打开，入口也不显示（见 `InAppPlaybackAvailability`）。
   @Published var inAppPlaybackEnabled: Bool = true {
     didSet { PlaybackPreferences.setInAppPlaybackEnabled(inAppPlaybackEnabled) }
   }
@@ -194,15 +197,36 @@ class SystemViewModel: ObservableObject {
     didSet { PlaybackPreferences.setLosslessSurroundAudio(losslessSurroundAudio) }
   }
 
+  /// 不直连媒体服务器，全部经 MoviePilot 中转播放（见 `PlaybackPreferences.moviePilotOnly`）。
+  @Published var moviePilotOnly: Bool = PlaybackPreferences.moviePilotOnly {
+    didSet {
+      guard moviePilotOnly != oldValue else { return }
+      PlaybackPreferences.setMoviePilotOnly(moviePilotOnly)
+    }
+  }
+
+  @Published var playbackTuning = PlaybackTuning.read() {
+    didSet { if playbackTuning != oldValue { playbackTuning.save() } }
+  }
+
   @Published private(set) var trackSettings = TrackSettings()
   private var trackPartitionID: String?
 
+  var trackSettingUnavailableHint: String? {
+    apiService.accountData.hasPreferenceAccount ? nil : "账号信息恢复后才能修改"
+  }
+
   func setTrackSetting<Value>(_ path: WritableKeyPath<TrackSettings, Value>, to value: Value) {
     guard let trackPartitionID, trackPartitionID == apiService.accountData.preferencePartitionID else { return }
-    var updated = trackSettings
+    let store = TrackMemoryStore(accountData: apiService.accountData)
+    var updated = store.settings
     updated[keyPath: path] = value
-    guard TrackMemoryStore(accountData: apiService.accountData).saveSettings(updated) else { return }
+    guard store.saveSettings(updated) else { return }
     trackSettings = updated
+  }
+
+  func selectDefaultTextStyle(_ style: SubtitleTextStyle) {
+    setTrackSetting(\.defaultTextStyle, to: style)
   }
 
   enum PlaybackMemory: String {
@@ -210,14 +234,33 @@ class SystemViewModel: ObservableObject {
     case versions = "清除选版记忆"
   }
 
+  @Published private(set) var playbackMemoryStatusLine: String?
+
+  private func reloadPlaybackMemoryStatus() {
+    let dates = apiService.accountData.playbackMemoryLossDates()
+    guard let latest = dates.values.max() else {
+      playbackMemoryStatusLine = nil
+      return
+    }
+    let kinds = dates.filter { Calendar.current.isDate($0.value, inSameDayAs: latest) }
+    let name = kinds.count == 2 ? "选轨和选版" : (kinds[.trackMemory] != nil ? "选轨" : "选版")
+    let date = latest.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh_CN")))
+    playbackMemoryStatusLine = "\(date)发现\(name)记忆丢失"
+  }
+
   func clearPlaybackMemory(_ memory: PlaybackMemory, for snapshot: APIServiceSessionSnapshot) {
     guard apiService.isSessionUnchanged(from: snapshot),
       let trackPartitionID, trackPartitionID == apiService.accountData.preferencePartitionID
     else { return }
-    switch memory {
+    let cleared = switch memory {
     case .tracks: TrackMemoryStore(accountData: apiService.accountData).clear()
     case .versions: PlaybackVersionStore(accountData: apiService.accountData).clear()
     }
+    guard cleared else {
+      playbackMemoryStatusLine = "\(memory.rawValue)未完成，请重试"
+      return
+    }
+    reloadPlaybackMemoryStatus()
   }
 
   private func reloadTrackSettings() {
@@ -225,9 +268,15 @@ class SystemViewModel: ObservableObject {
     trackSettings = TrackMemoryStore(accountData: apiService.accountData).settings
   }
 
-  /// 后端版本是否支持应用内播放。
+  /// 当前账号和后端版本是否支持应用内播放。
   var backendSupportsInAppPlayback: Bool {
-    InAppPlaybackAvailability.supports(backendVersion: apiService.backendVersion)
+    apiService.playbackAvailability.isSupported
+  }
+
+  var inAppPlaybackDescription: String {
+    let description = "直接在 App 里播放媒体库的影片。"
+    guard apiService.backendVersion.confirmedSupports(EmbyAccountBinding.minimumVersion) else { return description }
+    return description + "要保存观看进度，请在 MoviePilot 网页的“个人信息”里绑定媒体服务器账号。"
   }
 
   /// 「播放」设置页的行。
@@ -237,25 +286,40 @@ class SystemViewModel: ObservableObject {
     case inAppPlayback
     /// 1080p 上采样到显示尺寸。只在应用内播放可用时才列出：它只作用于应用内播放器。
     case upscalesFullHDVideo
+    case anime4K, preferAtmos, fastStart, trueHD
     /// 无损环绕声。同样只作用于应用内播放器。
     case losslessSurroundAudio
-    case audioLanguage, subtitleLanguage, subtitleMode, clearTrackMemory, clearVersionMemory
+    case audioLanguage, subtitleLanguage, subtitleMode, defaultTextStyle, clearTrackMemory,
+      clearVersionMemory
+    /// 强制经 MoviePilot 中转。只在后端支持经 MoviePilot 播放时列出，所有账号都能看到。
+    case moviePilotOnly
   }
 
   var playbackSettingRows: [PlaybackSettingRow] {
     Self.playbackSettingRows(
-      backendVersion: apiService.backendVersion, inAppPlaybackEnabled: inAppPlaybackEnabled)
+      availability: apiService.playbackAvailability, inAppPlaybackEnabled: inAppPlaybackEnabled)
   }
 
-  /// 后端低于 v3.2.6 时只有版本说明，开关打不开；开关关着时，「1080p 上采样」「无损环绕声」都不显示
+  /// 当前账号的后端版本不满足要求时只有版本说明，开关打不开；开关关着时，「1080p 上采样」「无损环绕声」都不显示
   /// ——它们都只作用于应用内播放器，功能没启用时摆出来没有意义。
-  static func playbackSettingRows(backendVersion: BackendVersion, inAppPlaybackEnabled: Bool) -> [PlaybackSettingRow] {
-    guard InAppPlaybackAvailability.supports(backendVersion: backendVersion) else { return [.versionRequirement] }
+  static func playbackSettingRows(
+    availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool,
+    supportsTrueHD: Bool = AetherPlayer.supportsTrueHD
+  ) -> [PlaybackSettingRow] {
+    guard availability.isSupported else { return [.versionRequirement] }
     guard inAppPlaybackEnabled else { return [.inAppPlayback] }
-    return [
-      .inAppPlayback, .upscalesFullHDVideo, .losslessSurroundAudio,
-      .audioLanguage, .subtitleLanguage, .subtitleMode, .clearTrackMemory, .clearVersionMemory,
+    var rows: [PlaybackSettingRow] = [
+      .inAppPlayback, .upscalesFullHDVideo, .anime4K, .preferAtmos, .losslessSurroundAudio,
     ]
+    if supportsTrueHD { rows.append(.trueHD) }
+    rows += [
+      .fastStart, .audioLanguage, .subtitleLanguage, .subtitleMode, .defaultTextStyle, .clearTrackMemory,
+      .clearVersionMemory,
+    ]
+    if availability.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
+      rows.append(.moviePilotOnly)
+    }
+    return rows
   }
 
   @Published private(set) var isCheckingBackendVersion = false
@@ -283,31 +347,49 @@ class SystemViewModel: ObservableObject {
 
   /// 进入「播放」设置页时重读。
   func reloadPlaybackSettings() {
+    let tuning = PlaybackTuning.read()
+    if playbackTuning != tuning { playbackTuning = tuning }
     reloadTrackSettings()
+    reloadPlaybackMemoryStatus()
     let enabled = PlaybackPreferences.isInAppPlaybackEnabled
     if inAppPlaybackEnabled != enabled { inAppPlaybackEnabled = enabled }
     let upscales = PlaybackPreferences.upscalesFullHDVideo
     if upscalesFullHDVideo != upscales { upscalesFullHDVideo = upscales }
     let lossless = PlaybackPreferences.losslessSurroundAudio
     if losslessSurroundAudio != lossless { losslessSurroundAudio = lossless }
+    let moviePilotOnly = PlaybackPreferences.moviePilotOnly
+    if self.moviePilotOnly != moviePilotOnly { self.moviePilotOnly = moviePilotOnly }
   }
 
   // MARK: - 站点设置
   private let siteFilter: SiteFilterViewModel
   var availableSites: [Site] { siteFilter.availableSites }
+  var siteChoiceScope: SearchSiteScope {
+    isLoadingSites || siteLoadError != nil ? .unavailable : siteFilter.siteScope
+  }
+  func siteChoiceLabel(_ ids: Set<Int>) -> String { siteFilter.siteScope.selectionLabel(ids) }
+  func needsSiteSelection(_ ids: Set<Int>) -> Bool { siteFilter.siteScope.resolve(ids) == .needsSelection }
   var isLoadingSites: Bool { siteFilter.isLoadingSites }
   var siteLoadError: String? { siteFilter.siteLoadError }
 
   /// 资源搜索默认站点（按当前账号分区）
   var defaultSearchSites: Set<Int> {
     get { apiService.accountData.intSet(for: .defaultSearchSites) }
-    set { apiService.accountData.setIntSet(newValue, for: .defaultSearchSites, policy: .userIntent) }
+    set {
+      apiService.accountData.setIntSet(
+        siteChoiceScope.normalized(newValue, replacing: self.defaultSearchSites),
+        for: .defaultSearchSites, policy: .userIntent)
+    }
   }
 
   /// 字幕搜索默认站点。和资源搜索分开保存，避免资源站点把字幕搜索带空。
   var defaultSubtitleSearchSites: Set<Int> {
     get { apiService.accountData.intSet(for: .defaultSubtitleSearchSites) }
-    set { apiService.accountData.setIntSet(newValue, for: .defaultSubtitleSearchSites, policy: .userIntent) }
+    set {
+      apiService.accountData.setIntSet(
+        siteChoiceScope.normalized(newValue, replacing: self.defaultSubtitleSearchSites),
+        for: .defaultSubtitleSearchSites, policy: .userIntent)
+    }
   }
 
   /// 聚合搜索默认来源（按当前账号分区）；nil 表示沿用后端设置。
@@ -368,11 +450,8 @@ class SystemViewModel: ObservableObject {
     latestAppReleaseTag = appUpdateService.cachedLatestTag
     remoteCompatibleMoviePilotVersions = manifestService.cachedVersions(
       appVersion: AppVersionInfo.currentAppVersion())
-    defaultOpenTMDBDetail = Self.shouldDefaultOpenTMDBDetail
     preloadTMDBDetails = Self.shouldPreloadTMDBDetails
-    doubanCommentsInDetail = Self.shouldShowDoubanCommentsInDetail
-    doubanRecommendationsInDetail = Self.shouldShowDoubanRecommendationsInDetail
-    autoSearchNewSubscriptions = Self.shouldAutoSearchNewSubscriptions
+    defaultOpenTMDBDetail = Self.shouldDefaultOpenTMDBDetail
     inAppPlaybackEnabled = PlaybackPreferences.isInAppPlaybackEnabled
     reloadTrackSettings()
     siteFilter.objectWillChange
@@ -386,9 +465,15 @@ class SystemViewModel: ObservableObject {
     // 账号偏好通过仓库更新时同步刷新设置页展示。
     apiService.accountData.changes(for: [
       .defaultSearchSites, .defaultSubtitleSearchSites, .defaultMediaSearchSource,
-      .hardFilterRuleID, .softFilterRuleID,
+      .hardFilterRuleID, .softFilterRuleID, .trackSettings, .focusEmphasis,
+      .doubanComments, .doubanRecommendations, .autoSearchNewSubscriptions, .autoRecognizeLibraryItems,
     ])
-    .sink { [weak self] _ in self?.objectWillChange.send() }
+    .sink { [weak self] ids in
+      guard let self else { return }
+      // 音轨和字幕偏好缓存在 ViewModel 里，设置页保存或迁移补写文本样式后要重读，只重绘会停在旧值。
+      if ids.contains(.trackSettings) { self.reloadTrackSettings() }
+      self.objectWillChange.send()
+    }
     .store(in: &cancellables)
 
     // 页面因换号退场时不能加载新账号的音轨和字幕偏好。
@@ -398,6 +483,7 @@ class SystemViewModel: ObservableObject {
         let partitionID = self.apiService.accountData.preferencePartitionID
         if self.trackPartitionID != partitionID {
           self.reloadTrackSettings()
+          self.reloadPlaybackMemoryStatus()
         }
       }
       .store(in: &cancellables)
@@ -557,45 +643,29 @@ class SystemViewModel: ObservableObject {
       .flatMap(MediaSearchSource.init(rawValue:))
   }
 
-  /// 获取已按当前可用站点清理后的资源搜索默认站点字符串。
-  static func normalizedDefaultSearchSitesString(
-    apiService: APIService
-  ) async -> String? {
-    await resolvedDefaultSearchSitesString(preference: .defaultSearchSites, apiService: apiService)
-  }
-
-  /// 获取已按当前可用站点清理后的字幕搜索默认站点字符串。
-  static func normalizedDefaultSubtitleSearchSitesString(
-    apiService: APIService
-  ) async -> String? {
-    await resolvedDefaultSearchSitesString(preference: .defaultSubtitleSearchSites, apiService: apiService)
-  }
-
-  private static func resolvedDefaultSearchSitesString(
-    preference: AccountPreferenceID, apiService: APIService
-  ) async -> String? {
+  /// 快捷入口与搜索页面共享站点解析规则。页面已经离开时不向新页面发送提示。
+  static func defaultSiteQuery(
+    for preference: SiteFilterViewModel.Preference, apiService: APIService
+  ) async -> SearchSiteScope.Query? {
     guard apiService.accessPolicy.canSearchResources else { return nil }
     let snapshot = apiService.sessionSnapshot()
-    let selection = apiService.accountData.intSet(for: preference)
+    let selection = preference == .resource
+      ? currentDefaultSearchSites(apiService: apiService) : currentDefaultSubtitleSearchSites(apiService: apiService)
     do {
       let scope = try await apiService.fetchSearchableSites()
       guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return nil }
-      return scope.query(for: scope.normalized(selection))
+      return scope.resolve(selection)
     } catch is CancellationError {
       return nil
     } catch {
       guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return nil }
       Logger.error("[SystemViewModel] 加载默认搜索站点失败: \(error)")
-      return SearchSiteScope.unavailable.query(for: selection)
+      return SearchSiteScope.unavailable.resolve(selection)
     }
   }
 
-  /// 豆瓣/Bangumi/AniList 条目是否默认先识别 TMDB 并打开 TMDB 详情页。
   static var shouldDefaultOpenTMDBDetail: Bool {
-    guard UserDefaults.standard.object(forKey: defaultOpenTMDBDetailKey) != nil else {
-      return true
-    }
-    return UserDefaults.standard.bool(forKey: defaultOpenTMDBDetailKey)
+    UserDefaults.standard.object(forKey: defaultOpenTMDBDetailKey) as? Bool ?? true
   }
 
   static var shouldPreloadTMDBDetails: Bool {
@@ -604,33 +674,4 @@ class SystemViewModel: ObservableObject {
     }
     return UserDefaults.standard.bool(forKey: preloadTMDBDetailsKey)
   }
-
-  /// 详情页是否显示豆瓣短评/影评。默认开启。
-  static var shouldShowDoubanCommentsInDetail: Bool {
-    guard UserDefaults.standard.object(forKey: doubanCommentsInDetailKey) != nil else {
-      return true
-    }
-    return UserDefaults.standard.bool(forKey: doubanCommentsInDetailKey)
-  }
-
-  /// 详情页是否显示豆瓣推荐。默认开启。
-  static var shouldShowDoubanRecommendationsInDetail: Bool {
-    guard UserDefaults.standard.object(forKey: doubanRecommendationsInDetailKey) != nil else {
-      return true
-    }
-    return UserDefaults.standard.bool(forKey: doubanRecommendationsInDetailKey)
-  }
-
-  static var shouldAutoSearchNewSubscriptions: Bool {
-    guard UserDefaults.standard.object(forKey: autoSearchNewSubscriptionsKey) != nil else {
-      return true
-    }
-    return UserDefaults.standard.bool(forKey: autoSearchNewSubscriptionsKey)
-  }
-}
-
-extension Notification.Name {
-  /// 详情页的豆瓣开关变了：已经打开的详情页据此刷新显示。
-  nonisolated static let detailDoubanPreferencesDidChange = Notification.Name(
-    "detailDoubanPreferencesDidChange")
 }

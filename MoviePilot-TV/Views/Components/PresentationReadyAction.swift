@@ -13,6 +13,10 @@ struct PresentationReadyAction: UIViewControllerRepresentable {
   var preflight: (() -> Bool)? = nil
   var contentFocusMatches = false
   var onContentFocus: (() -> Void)? = nil
+  /// 只限制呈现就绪后实际执行的请求。关闭再启用时重新计数。
+  var maximumAttempts: Int? = nil
+  /// 给最后一次请求留出焦点回调的机会，下一次就绪时仍未完成才通知。
+  var onAttemptsExhausted: (() -> Void)? = nil
   let action: () -> Void
 
   func makeUIViewController(context: UIViewControllerRepresentableContext<Self>) -> Controller {
@@ -28,6 +32,8 @@ struct PresentationReadyAction: UIViewControllerRepresentable {
     controller.preflight = preflight
     controller.contentFocusMatches = contentFocusMatches
     controller.onContentFocus = onContentFocus
+    controller.maximumAttempts = maximumAttempts
+    controller.onAttemptsExhausted = onAttemptsExhausted
     controller.action = action
     controller.setEnabled(isEnabled)
   }
@@ -36,6 +42,7 @@ struct PresentationReadyAction: UIViewControllerRepresentable {
     controller.setEnabled(false)
     controller.action = nil
     controller.onContentFocus = nil
+    controller.onAttemptsExhausted = nil
     controller.preflight = nil
     controller.canCancelEditing = nil
   }
@@ -48,6 +55,10 @@ struct PresentationReadyAction: UIViewControllerRepresentable {
     var contentFocusMatches = false
     var action: (() -> Void)?
     var onContentFocus: (() -> Void)?
+    var maximumAttempts: Int?
+    var onAttemptsExhausted: (() -> Void)?
+    private var attempts = 0
+    private var blockedFrames = 0
     private var displayLink: CADisplayLink?
     private var hasAppeared = false
     private weak var presentationWindow: UIWindow?
@@ -71,17 +82,29 @@ struct PresentationReadyAction: UIViewControllerRepresentable {
 
     func setEnabled(_ enabled: Bool) {
       if enabled, displayLink == nil {
+        if let maximumAttempts, attempts >= maximumAttempts { return }
         let link = CADisplayLink(target: FrameObserver(self), selector: #selector(FrameObserver.tick))
         link.preferredFramesPerSecond = 30
         link.add(to: .main, forMode: .common)
         displayLink = link
       } else if !enabled {
-        displayLink?.invalidate()
-        displayLink = nil
+        attempts = 0
+        blockedFrames = 0
+        stopChecking()
       }
     }
 
+    private func stopChecking() {
+      displayLink?.invalidate()
+      displayLink = nil
+    }
+
     func checkPresentation() {
+      // 被模态长时间挡住时低频等待，恢复后再按正常帧率交接。
+      if maximumAttempts != nil, blockedFrames < 30 {
+        blockedFrames += 1
+        if blockedFrames == 30 { displayLink?.preferredFramesPerSecond = 5 }
+      }
       // 预检先于窗口守卫、endEditing 和模态/转场判定：取消交接不需要等弹窗关闭，
       // 也不该被"窗口暂时不是 key"挡住。
       if let preflight, !preflight() { return }
@@ -117,13 +140,25 @@ struct PresentationReadyAction: UIViewControllerRepresentable {
         ancestor = controller.parent
       }
       guard !requiresNavigationTop || navigationTop != nil else { return }
+      if blockedFrames == 30 { displayLink?.preferredFramesPerSecond = 30 }
+      blockedFrames = 0
       if contentFocusMatches, let onContentFocus, let navigationTop,
         let focusedItem = UIFocusSystem.focusSystem(for: window)?.focusedItem,
         navigationTop.contains(focusedItem)
       {
         onContentFocus()
-      } else {
-        action?()
+      } else if let action {
+        if let maximumAttempts {
+          guard attempts < maximumAttempts else {
+            guard isCheckingPresentation else { return }
+            stopChecking()
+            onAttemptsExhausted?()
+            return
+          }
+          // 最后一次写入也要等下一次就绪时确认结果，不能在 action 之前停表。
+          attempts += 1
+        }
+        action()
       }
     }
 
@@ -217,12 +252,17 @@ extension PresentationReadyAction {
 
   /// 控制器树里第一个被 present 的控制器。用访问集合防重复、不按深度截断：
   /// 截断会让「判定说有模态」和「日志写无模态」同时成立。
+  /// 搜索页的 `UISearchController` 由系统一直 present 着，离开搜索页也不收起，它本身不算弹窗；
+  /// 从搜索页弹出的弹窗挂在它上面，所以仍要继续往里找。
   @MainActor static func firstPresentedController(in root: UIViewController?) -> UIViewController? {
     var visited: Set<ObjectIdentifier> = []
     var stack: [UIViewController] = root.map { [$0] } ?? []
     while let controller = stack.popLast() {
       guard visited.insert(ObjectIdentifier(controller)).inserted else { continue }
-      if let presented = controller.presentedViewController { return presented }
+      if let presented = controller.presentedViewController {
+        guard presented is UISearchController else { return presented }
+        stack.append(presented)
+      }
       stack.append(contentsOf: controller.children)
     }
     return nil

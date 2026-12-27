@@ -1,30 +1,106 @@
 import Foundation
 
+/// 条目能否在 tvOS 打开媒体服务器 App 的结论。详情页「跳转媒体库」和播放失败弹窗共用这一份判断。
+nonisolated enum MediaServerAppLinkResult: Equatable {
+  /// 能定位到条目的深链。
+  case ready(URL)
+  /// 当前账号或后端版本不支持跳转。
+  case unavailable
+  /// 条目所在服务器的类型不支持跳转（或类型认不出）。
+  case unsupportedServer
+  /// 能打开 App，但给不出定位到条目的深链（如裸 `plex://`）。
+  case noItemLink
+  /// 读取服务器配置或播放地址失败，没有得出结论。
+  case failed
+
+  var url: URL? {
+    if case .ready(let url) = self { return url }
+    return nil
+  }
+}
+
+/// 先按配置名和类型判断是否唯一。即使绑定内容损坏，这条记录也参与重名判断。
+nonisolated struct MediaServerBindingEntry: Decodable, Sendable {
+  let server: String
+  let serverType: String
+  let binding: EmbyAccountBinding
+
+  /// 只认 MP 的绑定失效回包，普通权限和反代拒绝也可能是 403。
+  static func isInvalidation(_ error: Error) -> Bool {
+    guard case .confirmedForbidden(statusCode: 403, let message)? = error as? APIError else { return false }
+    return message?.trimmingCharacters(in: .whitespacesAndNewlines) == "媒体服务器账号绑定已失效，请重新绑定"
+  }
+
+  private enum CodingKeys: String, CodingKey { case server, server_type }
+
+  init(from decoder: Decoder) throws {
+    let fields = try decoder.container(keyedBy: CodingKeys.self)
+    server = try fields.decode(String.self, forKey: .server)
+    serverType = try fields.decode(String.self, forKey: .server_type).lowercased()
+    binding = (try? EmbyAccountBinding(from: decoder)) ?? .unreadable
+  }
+}
+
 /// 媒体服务器相关的 MoviePilot 接口：服务器配置、最新入库、继续观看、入库查询和跳转播放地址。
 /// 接口方法只描述业务操作和认证方式；凭据选择、跳转、重登和重发由请求通道统一处理。
 extension APIService {
+  var playbackAvailability: InAppPlaybackAvailability {
+    InAppPlaybackAvailability(
+      canRequestSuperUserEndpoints: canRequestSuperUserEndpoints, backendVersion: backendVersion)
+  }
+
   /// 获取媒体服务器配置
   /// - 对应前端: MoviePilot-Frontend/src/views/setting/AccountSettingSystem.vue, src/views/dashboard/MediaServerLatest.vue 等
   /// - 应用场景: 获取已配置的媒体服务器（Emby/Jellyfin/Plex）列表。该接口是首页仪表盘展示“最新入库”、“正在播放”及“媒体库统计”的基础数据源。
   func fetchMediaServers() async throws -> [MediaServerConf] {
-    // API returns { data: { value: [...] } }
-    struct ConfigValue: Decodable {
-      let value: [MediaServerConf]
-    }
+    // API returns { data: { value: [...] } }；上游把 name/type 声明为可选，列表逐条容错。
     let data = try await bearerRequest(endpoint: "/system/setting/MediaServers")
-    let config = try await decodeOrUnwrap(ConfigValue.self, from: data)
+    let config = try await decodeOrUnwrap(MediaServerConfigList.self, from: data)
     return config.value
   }
 
   /// 会话内缓存的媒体服务器配置，供首页、详情页判断能否应用内播放，以及播放时连接 Emby。
   /// 配置里有密钥，只保存在内存。`forceRefresh` 重新读取并写回缓存（首页加载、播放失败后核对配置）。
   func fetchCachedMediaServers(forceRefresh: Bool = false) async throws -> [MediaServerConf] {
-    try await sessionCachedValue(
-      sessionScope.mediaServerConfigCache, key: "MediaServers", forceRefresh: forceRefresh
+    guard canRequestSuperUserEndpoints else { throw CancellationError() }
+    return try await sessionCachedValue(
+      mediaServerConfigCache, key: "MediaServers", forceRefresh: forceRefresh
     ) { [weak self] in
       guard let self else { throw CancellationError() }
       return try await self.fetchMediaServers()
     }
+  }
+
+  /// 普通账号只读启用的服务器名称和类型。跳转和播放目录共用资格和数据来源。
+  func playbackServers(forceRefresh: Bool = false) async throws -> [MediaServerConf] {
+    guard playbackAvailability.canReadMediaRows else { return [] }
+    if canRequestSuperUserEndpoints { return try await fetchCachedMediaServers(forceRefresh: forceRefresh) }
+    return try await fetchMediaServerClients(forceRefresh: forceRefresh)
+  }
+
+  /// /clients 只列启用的服务器。即使回包多给了配置字段，也不把它带入非管理员的目录。
+  func fetchMediaServerClients(forceRefresh: Bool = false) async throws -> [MediaServerConf] {
+    try await sessionCachedValue(
+      mediaServerConfigCache, key: "clients", forceRefresh: forceRefresh
+    ) { [weak self] in
+      guard let self else { throw CancellationError() }
+      let data = try await self.bearerRequest {
+        guard self.playbackAvailability.canReadMediaRows else { throw CancellationError() }
+        return "/mediaserver/clients"
+      }
+      let entries = try await self.decodeOrUnwrap([LossyDecodable<MediaServerConf>].self, from: data)
+      return try LossyDecodable.validValues(entries).map { client in
+        MediaServerConf(name: client.name, type: client.type, enabled: client.enabled ?? FlexibleBool(true))
+      }
+    }
+  }
+
+  /// 保留所有同服记录。连接确认服务器身份后才能判断重名时有没有可沿用的个人绑定。
+  func fetchMediaServerBindings() async throws -> [MediaServerBindingEntry] {
+    let data = try await bearerRequest(
+      endpoint: "/mediaserver/account-bindings", timeoutInterval: MediaServerHTTP.quickTimeout)
+    let entries = try await decodeOrUnwrap([LossyDecodable<MediaServerBindingEntry>].self, from: data)
+    return try LossyDecodable.validValues(entries)
   }
 
   /// 获取媒体服务器最新入库
@@ -48,10 +124,62 @@ extension APIService {
     return try await decodeOrUnwrap([MediaServerPlayItem].self, from: data)
   }
 
+  func canBrowseLibrary(on server: MediaLibraryServer) -> Bool {
+    isValid && playbackAvailability.canBrowseLibraries
+      && sessionScope.playbackCoordinator.isCurrentDestination(server.destination)
+  }
+
+  /// MP 只用配置名寻址。重登重发和接收结果时，配置名仍须指向原来的服务器和用户。
+  private func libraryData(
+    on server: MediaLibraryServer, path: String, params: [String: String?]
+  ) async throws -> Data {
+    let data = try await bearerRequest {
+      guard self.canBrowseLibrary(on: server) else { throw CancellationError() }
+      return try self.buildEndpoint(path: path, params: params)
+    }
+    guard canBrowseLibrary(on: server) else { throw CancellationError() }
+    return data
+  }
+
+  /// 一台媒体服务器上的库，只取 MoviePilot 里设为同步的，不含音乐库和不能单独浏览的库。
+  /// - 对应前端: MoviePilot-Frontend/src/views/dashboard/MediaServerLibrary.vue（`mediaserver/library`）
+  /// - 应用场景: 媒体库页「我的媒体库」、下面每个库的行，以及设置里的「媒体库与顺序」
+  /// - 备注: 后端每次都逐个库统计数量，比较慢，所以在会话里记住一会儿，不跟着首页轮询。
+  func fetchMediaServerLibraries(server: MediaLibraryServer, forceRefresh: Bool = false) async throws -> [MediaServerLibrary] {
+    guard canBrowseLibrary(on: server) else { throw CancellationError() }
+    return try await sessionCachedValue(
+      sessionScope.mediaServerLibrariesCache, key: server, forceRefresh: forceRefresh
+    ) { [weak self] in
+      guard let self else { throw CancellationError() }
+      let data = try await self.libraryData(
+        on: server, path: "/mediaserver/library", params: ["server": server.name, "hidden": "true"])
+      let entries = try await self.decodeOrUnwrap([LossyDecodable<MediaServerLibrary>].self, from: data)
+      return try LossyDecodable.validValues(entries).filter { $0.kind != nil && $0.canBrowse }
+    }
+  }
+
+  /// 按排序、筛选和搜索词分页读取一个库（或库里的一个合集）的内容。
+  /// - 对应前端: MoviePilot-App 的媒体库浏览页（`mediaserver/browse`），Web 没有这个页面
+  /// - 应用场景: 媒体库页每个库的行、库和合集的浏览页
+  /// - 备注: v3.2.10 起才有，入口由 `InAppPlaybackAvailability.canBrowseLibraries` 控制。
+  func browseMediaServer(_ query: MediaServerBrowseQuery) async throws -> MediaServerBrowsePage {
+    let data = try await libraryData(on: query.server, path: "/mediaserver/browse", params: query.params)
+    return try await decodeOrUnwrap(MediaServerBrowsePage.self, from: data)
+  }
+
+  /// 一个库能筛选的风格和年份。
+  /// - 对应前端: 同 `browseMediaServer`（`mediaserver/filters`）
+  /// - 备注: v3.2.10 起才有；后端读不到媒体服务器时也回空列表。
+  func fetchMediaServerFilters(server: MediaLibraryServer, libraryID: String) async throws -> MediaServerFilterOptions {
+    let data = try await libraryData(
+      on: server, path: "/mediaserver/filters", params: ["server": server.name, "library_id": libraryID])
+    return try await decodeOrUnwrap(MediaServerFilterOptions.self, from: data)
+  }
+
   /// 查询媒体是否已入库，返回媒体服务器中的条目（MoviePilot 媒体库同步表），未入库为 nil。
   /// - 对应前端: MoviePilot-Frontend/src/components/cards/MediaCard.vue (handleCheckExists)、
   ///   MoviePilot-Frontend/src/views/discover/MediaDetailView.vue（`existsItemId`，用于“播放”按钮）
-  /// - 应用场景: 电影详情页订阅按钮展示入库状态；管理员的应用内播放入口
+  /// - 应用场景: 电影详情页订阅按钮展示入库状态；应用内播放入口和媒体库跳转
   /// - 备注: v3.0.1 起该接口的 `success` 恒为 `true`，命中与否只体现在 `data.item`
   ///   （Web 读 `result.item?.id`）；v2 才把命中结果放在 `success` 上。两者都以 `data.item.id` 为准。
   ///   v3.2.6 起 `data.item.server` 是条目所属服务器的配置名称，与 ID 取自同一条记录；更早的版本或旧缓存没有这个键，
@@ -92,5 +220,37 @@ extension APIService {
     guard let encoded = encodeMediaIDPathSegment(itemID), !encoded.isEmpty else { throw APIError.invalidURL }
     let data = try await bearerRequest(endpoint: "/mediaserver/play/\(encoded)")
     return try await decodeOrUnwrap(MediaServerPlayLink.self, from: data)
+  }
+
+  /// 条目在 tvOS 上能否打开媒体服务器 App，以及要打开的深链。详情页「跳转媒体库」按钮和播放失败弹窗都走这里：
+  /// 账号可读媒体库、服务器类型支持、`/mediaserver/play` 给出能定位条目的深链，三者同时成立才算能跳。
+  func resolveMediaServerAppURL(
+    serverName: String?, itemID: String, serverID: String? = nil
+  ) async -> MediaServerAppLinkResult {
+    guard playbackAvailability.canReadMediaRows else { return .unavailable }
+    do {
+      let servers = try await playbackServers()
+      guard playbackAvailability.canReadMediaRows else { return .unavailable }
+      guard let serverType = MediaLibraryAppLink.serverType(named: serverName, in: servers),
+        MediaLibraryAppLink.isSupported(serverType: serverType)
+      else { return .unsupportedServer }
+      if serverID != nil, serverType != .emby { return .noItemLink }
+      // MP 逐台查找同号条目。只有一台启用时详情页可以沿用配置归属，多台时须有实际连接的编号。
+      if serverType == .emby, serverID == nil, servers.filter(\.isEnabled).count > 1 { return .noItemLink }
+      guard let url = try await fetchMediaServerPlayLink(itemID: itemID).appURL(serverType: serverType)
+      else { return .noItemLink }
+      // 核对最终传给 App 的目标，包含从网页链接的片段补出的编号。
+      if serverType == .emby {
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+        guard query?.first(where: { $0.name == "itemId" })?.value == itemID else { return .noItemLink }
+        if let serverID, query?.first(where: { $0.name == "serverId" })?.value != serverID { return .noItemLink }
+      }
+      return playbackAvailability.canReadMediaRows ? .ready(url) : .unavailable
+    } catch is CancellationError {
+      return .unavailable
+    } catch {
+      Logger.warning("读取媒体服务器播放地址失败: \(error.localizedDescription)")
+      return .failed
+    }
   }
 }

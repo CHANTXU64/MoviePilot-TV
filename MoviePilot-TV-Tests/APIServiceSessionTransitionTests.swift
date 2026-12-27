@@ -181,6 +181,45 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1)
   }
 
+  func testLibraryDirectoriesDecodeFollowsTheEndpointUsedAfterReloginVersionChange() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
+
+    await SessionRefreshURLProtocol.stub.reset()
+    // 第一次按 v3 发 `/storage/directories` 时凭据已过期；重登拿到的 `/system/global`
+    // 是 v2.15.5，重发必须改走公开目录配置，并按 `{value:[...]}` 解码。
+    await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/storage/directories")
+    // 业务请求的 401 会先触发用户探测，只有探测也确认凭据过期才会重登。
+    await SessionRefreshURLProtocol.stub.setCurrentUserFailure(
+      statusCode: 401, headers: ["WWW-Authenticate": "Bearer"])
+    await SessionRefreshURLProtocol.stub.respond(
+      "/system/setting/public/Directories",
+      json: #"{"success":true,"data":{"value":[{"name":"v2","library_path":"/media/v2"}]}}"#)
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
+    let snapshot = SystemSessionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    let user = sessionToken(userId: 1, accessToken: "expired-token", userName: "account-a")
+    service.replaceSessionForTesting(
+      baseURL: "https://session-refresh-tests.local",
+      token: user.access_token,
+      currentUser: user
+    )
+    service.setStoredCredentialsForTesting(username: "account-a", password: "password")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.4")
+
+    let directories = try await service.fetchLibraryDirectories()
+    XCTAssertEqual(directories.map(\.library_path), ["/media/v2"])
+    XCTAssertTrue(service.backendVersion.supportsReading("v2.15.5"))
+    XCTAssertFalse(service.backendVersion.supportsReading("v3.0.0"))
+
+    let paths = await SessionRefreshURLProtocol.stub.requestPaths()
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/storage/directories" }.count, 1)
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }.count, 1)
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/system/setting/public/Directories" }.count, 1)
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1)
+  }
+
   func testBusinessForbiddenKeepsSessionWhenCurrentUserProbeSucceeds() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
@@ -1432,7 +1471,7 @@ extension SystemSessionBehaviorTests {
       baseURL: "https://session-refresh-tests.local",
       token: "stale-token",
       currentUser: sessionToken(
-        userId: 1,
+        userId: 2,
         accessToken: "stale-token",
         userName: "test-user"
       )
@@ -1741,6 +1780,7 @@ extension SystemSessionBehaviorTests {
     _ = try await manager.login(username: "test-user", password: "password", serverURL: "https://session-refresh-tests.local")
     let api = manager.current
     let model = SystemViewModel(apiService: api)
+    XCTAssertFalse(api.canRequestSuperUserEndpoints)
     XCTAssertFalse(model.backendSupportsInAppPlayback)
 
     // 在同一次基础设置提交中，版本流先同步发出，随后才发布 settings。
@@ -1751,13 +1791,13 @@ extension SystemSessionBehaviorTests {
       availability.append(model.backendSupportsInAppPlayback)
     }
     defer { observation.cancel() }
-    for version in ["v3.2.6", "v3.2.5"] {
+    for version in ["v3.2.6", "v3.3.2", "v3.3.1"] {
       await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"\#(version)"}"#)
       _ = try await api.fetchSettings()
       XCTAssertEqual(api.settings?.BACKEND_VERSION, version)
     }
-    XCTAssertEqual(previousSettings, ["v3.2.5", "v3.2.6"])
-    XCTAssertEqual(availability, [true, false])
+    XCTAssertEqual(previousSettings, ["v3.2.5", "v3.2.6", "v3.3.2"])
+    XCTAssertEqual(availability, [false, true, false])
   }
 
   private func makeProductionSessionManager() -> SessionManager {

@@ -54,6 +54,7 @@ class MediaDetailViewModel: ObservableObject {
   @Published var isUsingPosterAsBackdrop = false
 
   // 分页加载器
+  private let relatedPeople: RelatedSuggestions
   let recommendPaginator: Paginator<MediaInfo>
   let similarPaginator: Paginator<MediaInfo>
   let actorsPaginator: Paginator<Person>
@@ -98,7 +99,7 @@ class MediaDetailViewModel: ObservableObject {
   }
   /// 「跳转媒体库」按钮可点时打开的 App 深链。
   var libraryAppURL: URL? { libraryJumpState.url }
-  /// 管理员且条目在（或无法确认不在）可在应用内播放的服务器上时，应用内播放的目标。
+  /// 条目在（或无法确认不在）可在应用内播放的服务器上时，应用内播放的目标。
   @Published private(set) var inAppPlaybackTarget: PlaybackTarget?
   /// 电视剧集列表的按集播放和试看，应用内播放可用时才有；这部剧不在媒体库里时也有（每集都可以试看）。
   /// 入库查询结束后才给出，集列表据此查每集能不能播，不会在还不知道入库条目时先把每集都当成不在库。
@@ -106,8 +107,9 @@ class MediaDetailViewModel: ObservableObject {
   /// 剧的「继续播放」：按服务器上的观看记录从接着看的那一集开始（见 `PlaybackEpisodeProgress`）。
   /// nil 时详情页显示普通的「播放」（`inAppPlaybackTarget`）。
   @Published private(set) var seriesPlayAction: SeriesPlayAction?
-  /// 电影看到了哪里（0…1）：有值时「播放」按钮显示已播放进度条和「继续播放」。
-  @Published private(set) var movieProgress: Double?
+  /// 电影观看记录决定是否显示「继续播放」。分段时长不全时只显示文字。
+  @Published private(set) var movieWatchState: PlaybackWatchState?
+  var movieProgress: Double? { movieWatchState?.fraction }
   /// 这个播放目标的观看进度第一次读完（读到或读不到都算）。读完前「播放」按钮只有图标：
   /// 进度、集号读完一次写上，不先写「播放」再改成集号、再补进度条。播完后重读不清它，按钮照常显示上次的。
   @Published private(set) var isPlayLabelReady = false
@@ -156,6 +158,7 @@ class MediaDetailViewModel: ObservableObject {
   #if TESTING
     /// 测试用：开始过几次观看进度读取。
     private(set) var seriesProgressLoadCountForTesting = 0
+    func waitForMediaServerCheckForTesting() async { await mediaServerExistsTask?.value }
     /// 测试用：头部「播放」现在能不能直接按已有的结论做。
     var isSeriesProgressDecidedForTesting: Bool { seriesProgressDecided }
   #endif
@@ -305,6 +308,9 @@ class MediaDetailViewModel: ObservableObject {
     self.backgroundUrl = initialBackground.url
     self.isUsingPosterAsBackdrop = initialBackground.isPoster
 
+    let people = RelatedSuggestions(scope: apiService.accountData, people: true)
+    self.relatedPeople = people
+
     // --- Paginator for Recommend ---
     // ⚠️ 闭包 capture box（引用类型），而非 capture init 时的 detail 值。
     // applyFullDetail 会更新 box.value，让闭包读取完整数据。
@@ -328,7 +334,8 @@ class MediaDetailViewModel: ObservableObject {
       },
       onReset: { @MainActor in
         recommendSeenKeys.removeAll()
-      }
+      },
+      onPageLoaded: apiService.accountData.relatedMediaCollector()
     )
 
     // --- Paginator for Similar Media ---
@@ -352,7 +359,8 @@ class MediaDetailViewModel: ObservableObject {
       },
       onReset: { @MainActor in
         similarSeenKeys.removeAll()
-      }
+      },
+      onPageLoaded: apiService.accountData.relatedMediaCollector()
     )
 
     // --- Paginator for Actors ---
@@ -369,7 +377,8 @@ class MediaDetailViewModel: ObservableObject {
       },
       imageWarmURLsProvider: { [apiService] item in
         [item.imageURLs(using: apiService).profile].compactMap(\.self)
-      }
+      },
+      onPageLoaded: { items in people.collectPersons(items, source: box.value.source) }
     )
 
     self.doubanCommentsPaginator = Self.makeDoubanDiscussionPaginator(
@@ -415,13 +424,8 @@ class MediaDetailViewModel: ObservableObject {
       .store(in: &cancellables)
 
     // 设置页关掉豆瓣开关后，已经打开的详情页要立刻跟着隐藏（或打开后补一次解析）。
-    NotificationCenter.default.publisher(for: .detailDoubanPreferencesDidChange)
-      .receive(on: DispatchQueue.main)
-      .sink { [weak self] _ in
-        Task { @MainActor in
-          self?.doubanPreferencesDidChange()
-        }
-      }
+    apiService.accountData.changes(for: [.doubanComments, .doubanRecommendations])
+      .sink { [weak self] _ in self?.doubanPreferencesDidChange() }
       .store(in: &cancellables)
 
     // 详情页可能留在另一个标签页的导航栈里，也可能在读到后端设置之前就打开了（比如从 Top Shelf 冷启动直接进来），
@@ -444,10 +448,8 @@ class MediaDetailViewModel: ObservableObject {
   /// 首页「最近添加」带入库快照时，首帧只决定按钮要不要占位；什么时候能播、能不能跳
   /// 仍由完整详情后的原有入库核对决定。
   private func installHintBasedHeaderState() {
-    guard apiService.canRequestSuperUserEndpoints else { return }
-    // 播放占位只来自原流程认可的 item_id；Plex 的 raw_id 不进入播放。
-    showsPlayButtonPlaceholder = libraryItemHint != nil
-    guard let snapshot = libraryJumpSnapshot, jumpSnapshotSupportsAppLink != false else { return }
+    showsPlayButtonPlaceholder = libraryItemHint != nil && apiService.playbackAvailability.offers(mediaType: detail.type)
+    guard apiService.playbackAvailability.canReadMediaRows, let snapshot = libraryJumpSnapshot, jumpSnapshotSupportsAppLink != false else { return }
     // 只有导航时已确认属于当前作品的精确深链才能首帧可点；按同名识别进来的卡片
     // 还要等详情页核对服务器和条目，避免跳到另一部同名作品。
     if let appLink = snapshot.appLink, snapshot.isConfirmedByNavigation {
@@ -461,14 +463,13 @@ class MediaDetailViewModel: ObservableObject {
   /// 应用内播放开关或后端版本变了：不再提供时立即收起播放入口；再重新查一次入库状态和播放目标，
   /// 可以提供时补回入口。正在进行的上一次查询被取代。
   private func inAppPlaybackAvailabilityDidChange() {
-    let isEnabled = InAppPlaybackAvailability.isEnabled(
-      backendVersion: apiService.backendVersion, userEnabled: PlaybackPreferences.isInAppPlaybackEnabled)
-    if !isEnabled {
+    if !apiService.playbackAvailability.canReadMediaRows { setLibraryJumpState(.hidden) }
+    if !apiService.playbackAvailability.isEnabled() {
       episodePlayback = nil
       inAppPlaybackTarget = nil
       showsPlayButtonPlaceholder = false
       seriesPlayAction = nil
-      movieProgress = nil
+      movieWatchState = nil
       isPlayLabelReady = false
       episodeRowHint = nil
     }
@@ -515,7 +516,7 @@ class MediaDetailViewModel: ObservableObject {
           DoubanDiscussionAvailability.supports(
             backendVersion: apiService.backendVersion),
           let source = sourceBox.value,
-          source.origin == .route || SystemViewModel.shouldShowDoubanCommentsInDetail
+          source.origin == .route || apiService.accountData.bool(for: .doubanComments)
         else { throw CancellationError() }
         let pageSize = DoubanDiscussionAvailability.pageSize
         let start = cursor.offset
@@ -566,7 +567,7 @@ class MediaDetailViewModel: ObservableObject {
         // 固定条目来自来源时不看开关；来自反向识别时才看推荐开关。
         if pinnedSourceBox.value == nil { pinnedSourceBox.value = sourceBox.value }
         guard let source = pinnedSourceBox.value,
-          source.origin == .route || SystemViewModel.shouldShowDoubanRecommendationsInDetail
+          source.origin == .route || apiService.accountData.bool(for: .doubanRecommendations)
         else { throw CancellationError() }
         return try await apiService.fetchDoubanRecommendations(
           doubanID: source.doubanID, typeName: source.mediaType, page: page)
@@ -583,7 +584,8 @@ class MediaDetailViewModel: ObservableObject {
       onReset: { @MainActor in
         seenKeys.removeAll()
         pinnedSourceBox.value = nil
-      }
+      },
+      onPageLoaded: apiService.accountData.relatedMediaCollector()
     )
   }
 
@@ -614,7 +616,8 @@ class MediaDetailViewModel: ObservableObject {
       },
       onReset: { @MainActor in
         seenKeys.removeAll()
-      }
+      },
+      onPageLoaded: apiService.accountData.relatedMediaCollector()
     )
   }
 
@@ -815,10 +818,10 @@ class MediaDetailViewModel: ObservableObject {
   /// 有豆瓣来源的页面看短评开关；普通 TMDB 页两个开关有一个开着就行。
   private var allowsDoubanReverseRecognition: Bool {
     if hasDoubanRouteSource {
-      return SystemViewModel.shouldShowDoubanCommentsInDetail
+      return apiService.accountData.bool(for: .doubanComments)
     }
-    return SystemViewModel.shouldShowDoubanCommentsInDetail
-      || SystemViewModel.shouldShowDoubanRecommendationsInDetail
+    return apiService.accountData.bool(for: .doubanComments)
+      || apiService.accountData.bool(for: .doubanRecommendations)
   }
 
   /// 当前解析结果是否来自来源条目（直接显示，不看豆瓣开关）。
@@ -831,8 +834,8 @@ class MediaDetailViewModel: ObservableObject {
   private var canResolveDoubanSources: Bool {
     canLoadDoubanDiscussion
       && supportsDoubanContent
-      && (hasDoubanRouteSource || SystemViewModel.shouldShowDoubanCommentsInDetail
-        || SystemViewModel.shouldShowDoubanRecommendationsInDetail)
+      && (hasDoubanRouteSource || apiService.accountData.bool(for: .doubanComments)
+        || apiService.accountData.bool(for: .doubanRecommendations))
   }
 
   /// 豆瓣内容只出现在 TMDB 详情页和详情自带豆瓣条目的页面；其他来源的详情页保持原样。
@@ -845,7 +848,7 @@ class MediaDetailViewModel: ObservableObject {
   var hasDoubanComments: Bool {
     guard hasDoubanDiscussionSource || (doubanResolutionFailed && doubanCommentsPaginator.items.isEmpty)
     else { return false }
-    return isCurrentDoubanFromRoute || SystemViewModel.shouldShowDoubanCommentsInDetail
+    return isCurrentDoubanFromRoute || apiService.accountData.bool(for: .doubanComments)
   }
 
   /// 豆瓣推荐行是否显示：固定条目来自来源时不看开关，来自反向识别时看推荐开关。
@@ -853,7 +856,7 @@ class MediaDetailViewModel: ObservableObject {
     guard hasDoubanRecommendationsSource, isTMDBDetailPage,
       let pinned = pinnedDoubanSourceBox.value
     else { return false }
-    return pinned.origin == .route || SystemViewModel.shouldShowDoubanRecommendationsInDetail
+    return pinned.origin == .route || apiService.accountData.bool(for: .doubanRecommendations)
   }
 
   /// 来源推荐行（Bangumi / AniList）：只随导航来源出现，不按季切换、不受豆瓣开关控制。
@@ -958,8 +961,8 @@ class MediaDetailViewModel: ObservableObject {
     }
     guard DoubanDiscussionAvailability.canLoad(
         mediaType: detail.type, backendVersion: apiService.backendVersion),
-      SystemViewModel.shouldShowDoubanCommentsInDetail
-        || SystemViewModel.shouldShowDoubanRecommendationsInDetail
+      apiService.accountData.bool(for: .doubanComments)
+        || apiService.accountData.bool(for: .doubanRecommendations)
     else { return .hidden }
     // 普通 TMDB 页：固定指向第一次识别成功的条目，之后切季不换。
     if fixedDoubanJumpSource != nil { return .ready }
@@ -1012,8 +1015,8 @@ class MediaDetailViewModel: ObservableObject {
     {
       return doubanJumpMediaInfo(doubanID: origin.mediaID, mediaType: mediaType)
     }
-    guard SystemViewModel.shouldShowDoubanCommentsInDetail
-      || SystemViewModel.shouldShowDoubanRecommendationsInDetail,
+    guard apiService.accountData.bool(for: .doubanComments)
+      || apiService.accountData.bool(for: .doubanRecommendations),
       let source = fixedDoubanJumpSource
     else { return nil }
     return doubanJumpMediaInfo(doubanID: source.doubanID, mediaType: source.mediaType)
@@ -1073,7 +1076,7 @@ class MediaDetailViewModel: ObservableObject {
 
   private func startDoubanDiscussionIfNeeded(_ kind: DoubanDiscussionEntry.Kind) {
     guard let source = doubanSourceBox.value,
-      source.origin == .route || SystemViewModel.shouldShowDoubanCommentsInDetail,
+      source.origin == .route || apiService.accountData.bool(for: .doubanComments),
       !requestedDoubanKinds.contains(kind)
     else { return }
     requestedDoubanKinds.insert(kind)
@@ -1094,7 +1097,7 @@ class MediaDetailViewModel: ObservableObject {
     }
     guard !hasRequestedDoubanRecommendations else { return }
     let isRouteSource = source.origin == .route
-    guard isRouteSource || SystemViewModel.shouldShowDoubanRecommendationsInDetail else {
+    guard isRouteSource || apiService.accountData.bool(for: .doubanRecommendations) else {
       return
     }
     hasRequestedDoubanRecommendations = true
@@ -1106,7 +1109,9 @@ class MediaDetailViewModel: ObservableObject {
     }
     // 记下发这次请求时的分页代际：期间又换了一轮（切季、重试）时，旧回调的结论不适用。
     let token = doubanRecommendPaginator.listIdentity
+    let finishBatch = apiService.accountData.beginDetailSuggestionBatch()
     Task { @MainActor [weak self] in
+      defer { finishBatch?() }
       await load.value
       guard let self, !Task.isCancelled else { return }
       let paginator = self.doubanRecommendPaginator
@@ -1198,7 +1203,9 @@ class MediaDetailViewModel: ObservableObject {
     hasSourceRecommendationsSource = true
     let load = sourceRecommendPaginator.startRefresh()
     let token = sourceRecommendPaginator.listIdentity
+    let finishBatch = apiService.accountData.beginDetailSuggestionBatch()
     Task { @MainActor [weak self] in
+      defer { finishBatch?() }
       await load.value
       guard let self, !Task.isCancelled else { return }
       let paginator = self.sourceRecommendPaginator
@@ -1422,8 +1429,8 @@ class MediaDetailViewModel: ObservableObject {
   /// 推荐首屏失败后需要重试时，也不能为了推荐把已经显示或正在加载的来源短评换掉。
   private var detailResolutionHasConsumer: Bool {
     guard isCurrentDoubanFromRoute else { return true }
-    if SystemViewModel.shouldShowDoubanCommentsInDetail { return true }
-    return SystemViewModel.shouldShowDoubanRecommendationsInDetail
+    if apiService.accountData.bool(for: .doubanComments) { return true }
+    return apiService.accountData.bool(for: .doubanRecommendations)
       && !hasRequestedDoubanRecommendations
       && !hasDisplayedRouteDoubanContent
   }
@@ -1889,12 +1896,7 @@ class MediaDetailViewModel: ObservableObject {
     hasAppliedFullDetail = true
     verifyNameRecognizedRoute(against: fullDetail)
     // 完整详情没有可用身份或不提供应用内播放（如媒体类型不支持）：播放占位到此为止，不再等入库核对的结果。
-    if fullDetail.identity == nil
-      || !InAppPlaybackAvailability.offers(
-        mediaType: fullDetail.type,
-        canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
-        backendVersion: apiService.backendVersion)
-    {
+    if fullDetail.identity == nil || !apiService.playbackAvailability.offers(mediaType: fullDetail.type) {
       endPlayButtonPlaceholder()
     }
     // 卡片自带 tmdb_id 的来源季 ≥ 2：后台确认一次，不阻塞首屏。
@@ -1903,6 +1905,11 @@ class MediaDetailViewModel: ObservableObject {
     // 从完整详情中派生演职员数据，作为 API 加载前的快速初始显示
     let directors = fullDetail.resolvedDirectors
     uniqueDirectors = StaffManager.processCrew(persons: directors, apiService: apiService)
+    let finishBatch = apiService.accountData.beginDetailSuggestionBatch()
+    // 从完整演职员里选热门人物，分页返回的其他人共用剩余额度。
+    relatedPeople.collectPersons(uniqueDirectors, actors: fullDetail.actors ?? [], source: fullDetail.source)
+    // 详情本身的片名也收：从主屏货架、链接直接打开的详情，片名没在任何列表里出现过。
+    apiService.accountData.collectSearchMedia([fullDetail], tier: .personal)
     heroTopStaff = StaffManager.getTopGroupedStaff(from: directors, count: 1)
     // F-050：**先去重、再取前四**，不要反过来。
     //
@@ -1959,6 +1966,7 @@ class MediaDetailViewModel: ObservableObject {
 
     // 异步加载网络数据（不阻塞调用方返回，数据到达后渐进显示）
     relatedContentTask = Task { [weak self] in
+      defer { finishBatch?() }
       guard let self else { return }
       defer {
         relatedContentChildTasks.removeAll()
@@ -2098,15 +2106,13 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   private func loadMediaServerExists() async {
-    // 入库状态只用于应用内播放和「跳转媒体库」，两者都只对管理员（能读媒体服务器配置）提供。
-    guard detail.identity != nil, apiService.canRequestSuperUserEndpoints else {
+    // 关闭应用内播放后仍要核对「跳转媒体库」。
+    let offersPlayback = apiService.playbackAvailability.offers(mediaType: detail.type)
+    guard detail.identity != nil, apiService.playbackAvailability.canReadMediaRows else {
       endPendingLibraryJump()
       endPlayButtonPlaceholder()
       return
     }
-    let offersPlayback = InAppPlaybackAvailability.offers(
-      mediaType: detail.type, canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
-      backendVersion: apiService.backendVersion)
     let snapshot = apiService.sessionSnapshot()
     let itemRef: MediaServerItemRef?
     do {
@@ -2211,10 +2217,10 @@ class MediaDetailViewModel: ObservableObject {
     case hidden
   }
 
-  /// 「跳转媒体库」的 App 深链。和媒体库页一样只对管理员（能读媒体服务器配置）提供：服务器类型按入库条目所在服务器的配置定，
+  /// 「跳转媒体库」的 App 深链。按入库条目所属的服务器确定类型，
   /// 服务器编号和播放地址和 Web 一样向 `/mediaserver/play` 要。确定不了类型、类型打不开或读不到时分别返回原因。
   private func resolveLibraryAppURL(for ref: MediaServerItemRef?) async -> LibraryAppURLResult {
-    guard apiService.canRequestSuperUserEndpoints else { return .hidden }
+    guard apiService.playbackAvailability.canReadMediaRows else { return .hidden }
     // 卡片快照和入库条目对得上、又带精确深链时直接复用：不再按条目编号逐台查 `/mediaserver/play`。
     if let ref, let snapshot = libraryJumpSnapshot, snapshot.matches(ref),
       let appLink = snapshot.appLink, jumpSnapshotSupportsAppLink != false
@@ -2231,21 +2237,14 @@ class MediaDetailViewModel: ObservableObject {
       }
       return .unavailable
     }
-    do {
-      let servers = try await apiService.fetchCachedMediaServers()
-      guard let serverType = MediaLibraryAppLink.serverType(named: ref.server, in: servers),
-        MediaLibraryAppLink.isSupported(serverType: serverType)
-      else { return .unsupported }
-      // `appURL` 只返回能定位到条目的深链；只能打开 App 首页时不算。
-      guard let url = try await apiService.fetchMediaServerPlayLink(itemID: ref.itemID)
-        .appURL(serverType: serverType)
-      else { return .noItemLink }
-      return .ready(url, item: ref)
-    } catch is CancellationError {
-      return .hidden
-    } catch {
-      Logger.warning("读取媒体服务器播放地址失败: \(error.localizedDescription)")
-      return .requestFailed
+    // 和播放失败弹窗共用同一个判断，避免两处对“能不能跳”给出不同答案。
+    let result = await apiService.resolveMediaServerAppURL(serverName: ref.server, itemID: ref.itemID)
+    switch result {
+    case .ready(let url): return .ready(url, item: ref)
+    case .unavailable: return .hidden
+    case .unsupportedServer: return .unsupported
+    case .noItemLink: return .noItemLink
+    case .failed: return .requestFailed
     }
   }
 
@@ -2334,8 +2333,8 @@ class MediaDetailViewModel: ObservableObject {
   /// 每次都取消重来的话，通知比一次读取来得勤时「继续播放」一直算不完，头部「播放」也一直等着。
   /// 空闲时马上重算，同样保留刚读完的结论：通知每隔几秒来一次，不能每次都让头部「播放」重新等。
   private func reloadProgressAfterIndexChange(_ target: PlaybackTarget) {
-    if case .play(.seriesFile(let name, _, _, let destination, _))? = seriesPlayAction?.action,
-      !apiService.sessionScope.playbackCoordinator.isCurrentDestination(destination, on: name)
+    if case .play(let decision)? = seriesPlayAction?.action, let destination = decision.destination,
+      !apiService.sessionScope.playbackCoordinator.isCurrentDestination(destination)
     {
       // 换服后旧整剧 ID 也可能撞号。只按作品外部编号重找，重读期间再次按下会等新结论。
       episodePlayback = EpisodePlaybackSource(libraryItem: nil)
@@ -2350,10 +2349,10 @@ class MediaDetailViewModel: ObservableObject {
 
   private func loadMovieProgress(_ target: PlaybackTarget) async {
     let snapshot = apiService.sessionSnapshot()
-    let progress = await apiService.sessionScope.playbackCoordinator.movieProgress(for: target)
+    let progress = await apiService.sessionScope.playbackCoordinator.movieWatchState(for: target)
     guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot), inAppPlaybackTarget == target
     else { return }
-    movieProgress = progress
+    movieWatchState = progress
   }
 
   /// 播放结束、进度写回发完后重读（见 `PlaybackCoordinator.watchStateUpdates`）。播的是别的片时不动。
@@ -2512,11 +2511,10 @@ class MediaDetailViewModel: ObservableObject {
         episodePlayback?.context(media: detail, episodeGroup: nil, seasons: $0.compactMap(\.season_number))
       } ?? context
     func queued(_ episode: MoviePilotEpisode, _ season: [MoviePilotEpisode], resumeFile: ServerMediaItem?) -> PlaybackTarget {
-      var queued = QueuedEpisode(context: queueContext, episode: episode, seasonEpisodes: season)
-      if let resumeFile {
-        queued.preferredFile = ServerFileRef(server: progress.serverName, itemID: resumeFile.id)
-        queued.preferredDestination = progress.destination
-      }
+      let queued = QueuedEpisode(
+        context: queueContext, episode: episode, seasonEpisodes: season,
+        preferredFile: resumeFile.map { ServerFileRef(server: progress.serverName, itemID: $0.id) },
+        continuationDestination: progress.destination)
       return .episode(queued, accepting: .consistentNumberMatches)
     }
     switch choice {
@@ -2693,7 +2691,7 @@ class MediaDetailViewModel: ObservableObject {
   /// 预加载任务引用（由 View 注入，共享识别结果和订阅状态）
   var preloadTask: MediaPreloadTask?
   /// 从首页「最近添加」打开时那张卡在媒体服务器上的条目（见 `MediaInfo.libraryItemHint`）：入库查询查不到时用它播放。
-  /// 只有原流程认可的 `item_id` 才在这里；Plex 的 `raw_id` 只用于跳转快照。
+  /// 只保留能核对归属的服务器条目编号。
   var libraryItemHint: MediaServerItemRef?
   /// 首页「最近添加」卡片带来的跳转快照（只在本机导航时带着）：详情页首帧先按它显示加载态，
   /// 等完整详情后的入库核对确认服务器和条目后才可点。
@@ -2850,9 +2848,7 @@ struct SeriesPlayAction: Equatable {
   /// 按钮的样子：有集号时只写集号「第 X 季第 Y 集」，没有时写「继续播放」「播放」；`resumeFile` 是接着看到一半的那份时
   /// 前面加它的已播放进度条。读屏念完整的「继续播放 第 X 季第 Y 集」「播放 第 X 季第 Y 集」。
   static func labeled(_ action: Action, resumeFile: ServerMediaItem?, season: Int?, episode: Int?) -> SeriesPlayAction {
-    let progress = resumeFile.flatMap {
-      PlaybackResumePolicy.progressFraction(positionSeconds: $0.resumePositionSeconds, durationSeconds: $0.runtimeSeconds)
-    }
+    let progress = resumeFile?.watchState.fraction
     let spoken = title(resumes: resumeFile != nil, season: season, episode: episode)
     return SeriesPlayAction(
       title: episodeText(season: season, episode: episode) ?? spoken,

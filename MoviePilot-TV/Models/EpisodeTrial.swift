@@ -15,23 +15,33 @@ nonisolated enum EpisodeTrialAvailability {
     BackendVersionGate.isAvailableForReading(since: minimumBackendVersion, version: backendVersion)
   }
 
-  /// 试看要读写所有人的订阅、下载器和整理记录，只对管理员开放。
+  static let memberMinimumVersion = InAppPlaybackAvailability.moviePilotMinimumVersion
+
+  /// 设置页只向管理员开放规则编辑。普通账号从单集页使用同服管理员的规则。
   static func isAvailable(canRequestSuperUserEndpoints: Bool, backendVersion: BackendVersion) -> Bool {
     canRequestSuperUserEndpoints && supports(backendVersion: backendVersion)
   }
 
   static var requirementMessage: String {
-    "试看需要 MoviePilot \(minimumBackendVersion) 或更高版本和管理员账号"
+    "试看需要 MoviePilot \(minimumBackendVersion) 或更高版本"
   }
 
-  /// 当前账号、服务器为什么用不了试看，写给用户看；能用时为 nil。
+  /// 版本只决定是否能用当前协议。普通账号还要单独核实订阅权限、播放开关和本机管理员。
   static func unavailableReason(canRequestSuperUserEndpoints: Bool, backendVersion: BackendVersion) -> String? {
-    switch (canRequestSuperUserEndpoints, supports(backendVersion: backendVersion)) {
-    case (true, true): nil
-    case (false, true): "试看需要管理员账号"
-    case (true, false): "试看需要 MoviePilot \(minimumBackendVersion) 或更高版本"
-    case (false, false): requirementMessage
+    if canRequestSuperUserEndpoints { return supports(backendVersion: backendVersion) ? nil : requirementMessage }
+    guard backendVersion.confirmed != nil else { return "正在核实 MoviePilot 版本" }
+    return backendVersion.confirmedSupports(memberMinimumVersion)
+      ? nil : "普通账号试看需要 MoviePilot \(memberMinimumVersion) 或更高版本"
+  }
+
+  @MainActor
+  static func memberRestriction(_ api: APIService) -> String? {
+    if let reason = unavailableReason(canRequestSuperUserEndpoints: false, backendVersion: api.backendVersion) {
+      return reason
     }
+    guard api.accessPolicy.canSubscribe else { return "当前账号没有订阅权限" }
+    guard api.playbackAvailability.isEnabled() else { return "请先开启应用内播放" }
+    return nil
   }
 
   /// 缺少媒体或单集的 TMDB 编号、集号时，确定不了试看的是哪一集。
@@ -750,12 +760,12 @@ nonisolated struct EpisodeTrialTransferJob: Decodable {
   /// 队列里这一集对应的下载器；`among` 不为 nil 时只认其中的下载器。
   /// 整理失败的任务不算：失败已经写进整理记录，不能当成还在整理，也不该挡住重新试看。
   /// 整理完成的任务仍算：刚整理好、还没入库时，重新试看会再下一遍。
-  func downloader(for target: EpisodeTrialTarget, hash: String, among downloaders: [String]?) -> String? {
+  func downloaders(for target: EpisodeTrialTarget, hash: String, among downloaders: [String]?) -> [String] {
     guard let media, let identity = MediaIdentifier.resolve(source: media.media_source, mediaId: media.media_id),
       target.identities.contains(identity), trimmedNonEmpty([media.episode_group]) == target.episodeGroup
-    else { return nil }
+    else { return [] }
 
-    return tasks?.lazy.compactMap { task -> String? in
+    return (tasks ?? []).compactMap { task -> String? in
       guard task.download_hash == hash, task.state != "failed", let downloader = trimmedNonEmpty([task.downloader]),
         downloaders?.contains(downloader) ?? true,
         let meta = task.meta, (meta.begin_season ?? meta.reportedSeason ?? season) == target.season,
@@ -763,7 +773,7 @@ nonisolated struct EpisodeTrialTransferJob: Decodable {
         meta.episode_list?.contains(target.episodeNumber) == true
       else { return nil }
       return downloader
-    }.first
+    }
   }
 }
 
@@ -927,10 +937,10 @@ nonisolated enum EpisodeTrialCancelOutcome: Equatable, Sendable {
 nonisolated enum EpisodeTrialHoldNotice {
   static let title = "这一季正在试看"
   static let subscribeMessage = "要订阅这一季，先取消试看。已经下载的文件不会删除。"
-  /// 不能取消试看的账号（不是管理员）看到的说明。
+  /// 不能取消试看的账号看到的说明。
   static let waitMessage = "试看结束后再订阅这一季。"
   static let manageMessage = "这是试看一集用的临时订阅，试看结束后会自动删除。取消试看后，这一季就能正常订阅；已经下载的文件不会删除。"
-  /// 不能取消试看的账号（不是管理员）在订阅卡片上看到的说明。
+  /// 不能取消试看的账号在订阅卡片上看到的说明。
   static let infoMessage = "这是试看一集用的临时订阅，试看结束后会自动删除。"
   static let cancellingTitle = "正在取消试看"
   static let cancellingMessage = "等这次搜索停下来后会自动删除试看订阅，之后这一季就能正常订阅。"
@@ -955,7 +965,7 @@ nonisolated enum EpisodeTrialHoldNotice {
     }
   }
 
-  /// 已在取消时只说明进度；能取消（管理员）时说明取消的后果，不能取消时说明要等试看结束。
+  /// 已在取消时只说明进度；能取消时说明取消的后果，不能取消时说明要等试看结束。
   static func message(for context: Context, isCancelling: Bool, canCancel: Bool) -> String {
     if isCancelling { return cancellingMessage }
     switch context {

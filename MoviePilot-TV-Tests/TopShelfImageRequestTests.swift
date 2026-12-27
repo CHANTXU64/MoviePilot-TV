@@ -19,6 +19,23 @@ final class TopShelfImageRequestTests: XCTestCase {
     try await super.tearDown()
   }
 
+  func testChapterImagesUseProtectedTransportOnlyOnExactMoviePilotEndpoint() async throws {
+    let service = makeService()
+    _ = try await service.fetchRecommend(path: "seed-cookie")
+    let base = "https://image-test.local"
+    let path = "/api/v1/mediaserver/chapter-image"
+    let url = try XCTUnwrap(URL(string: base + path + "?server=mp&itemid=42&index=3"))
+    let resource = try await service.fetchTopShelfImageResource(at: url)
+    XCTAssertEqual(resource.data, TopShelfTestArtwork.data)
+    let request = try XCTUnwrap(TopShelfImageURLProtocol.receivedRequest(named: "chapter"))
+    XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer image-token")
+    XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "resource_cookie=session-a")
+    for address in [base + path + "/other", "http://image-test.local" + path, "https://other" + path,
+                    base + "/api/v1/mediaserver/stream", base + "/api/v1/mediaserver/stream-subtitle"] {
+      XCTAssertFalse(isProtectedMoviePilotImageURL(try XCTUnwrap(URL(string: address)), baseURL: base))
+    }
+  }
+
   func testProtectedImageUsesFrozenSessionCredentialsAndPreservesOriginalBytes() async throws {
     let service = makeService()
     _ = try await service.fetchRecommend(path: "seed-cookie")
@@ -199,26 +216,19 @@ final class TopShelfImageRequestTests: XCTestCase {
     }
   }
 
-  func testLandscapePreparesCardAndTwoKBackgroundFromEncodedData() async throws {
-    let data = TopShelfTestArtwork.landscapeData()
-    let images = try await TopShelfImageLoader.prepareImages(from: data)
+  func testLandscapeIsDownsampledToCardSize() async throws {
+    let card = try await TopShelfImageLoader.cardImage(from: TopShelfTestArtwork.landscapeData())
     XCTAssertEqual(TopShelfImageLoader.cardShape, .hdtv)
-    let background = try XCTUnwrap(UIImage(data: images.background.data)?.cgImage)
-    XCTAssertEqual(background.width, 2560)
-    XCTAssertEqual(background.height, 1440)
-    let thumbnail = try XCTUnwrap(UIImage(data: images.card.data)?.cgImage)
-    XCTAssertLessThanOrEqual(thumbnail.width, Int(ceil(TopShelfImageLoader.cardSize.width * 2)))
-    XCTAssertLessThan(thumbnail.width, background.width)
-    XCTAssertEqual(Double(thumbnail.width) / Double(thumbnail.height), 16.0 / 9.0, accuracy: 0.01)
+    let image = try XCTUnwrap(UIImage(data: card.data)?.cgImage)
+    XCTAssertLessThanOrEqual(image.width, Int(ceil(TopShelfImageLoader.cardSize.width * 2)))
+    XCTAssertEqual(Double(image.width) / Double(image.height), 16.0 / 9.0, accuracy: 0.01)
   }
 
-  func testPreparedImagesDoNotUpscaleSmallSources() async throws {
-    let images = try await TopShelfImageLoader.prepareImages(from: TopShelfTestArtwork.data)
-    for data in [images.card.data, images.background.data] {
-      let image = try XCTUnwrap(UIImage(data: data)?.cgImage)
-      XCTAssertEqual(image.width, 1)
-      XCTAssertEqual(image.height, 1)
-    }
+  func testCardImageDoesNotUpscaleSmallSources() async throws {
+    let card = try await TopShelfImageLoader.cardImage(from: TopShelfTestArtwork.data)
+    let image = try XCTUnwrap(UIImage(data: card.data)?.cgImage)
+    XCTAssertEqual(image.width, 1)
+    XCTAssertEqual(image.height, 1)
   }
 
   private func makeService() -> APIService {
@@ -356,6 +366,9 @@ private final class TopShelfImageURLProtocol: URLProtocol, @unchecked Sendable {
         imageResponse()
       case ("image-test.local", "/public-final"):
         record("public-final")
+        imageResponse()
+      case ("image-test.local", "/api/v1/mediaserver/chapter-image"):
+        record("chapter")
         imageResponse()
       case ("image-test.local", "/api/v1/system/cache/image"):
         record(item == "public-to-protected-final" ? "public-to-protected-final" : "direct")

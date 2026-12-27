@@ -2,6 +2,24 @@
 
 本文面向源码构建、维护发布流程和排查签名问题的开发者。普通 IPA 安装步骤见 [README](../README.md#方式一下载-ipa-并自签侧载)。
 
+## 苹果渠道构建检查
+
+GitHub Release 发布供重签侧载的 IPA，可保留 TrueHD 直通。社区维护的 TestFlight 和 App Store 分发适用 [Apple 审核指南第 2.2 和 2.5.1 条](https://developer.apple.com/app-store/review/guidelines/)。默认启用的 AetherEngine 包特性 `BitstreamMediaClock` 会编入未公开的 Remote IO 属性。切换 Release 配置或关闭应用内开关都无法移除它。
+
+1. 在用于苹果渠道的工作区打开 Xcode 的 **Package Dependencies → AetherEngine**，取消勾选 `BitstreamMediaClock` 并保存。该设置影响整个工程。侧载版本无需更改。
+2. 在项目根目录执行 `python3 scripts/check-apple-distribution.py`。命令返回非零时，先处理启用的特性或无法识别的包配置。
+3. 确认无误后重新归档，只上传新归档。检查脚本只读取当前工程配置，无法鉴定旧归档，也不能保证审核通过。
+
+Xcode 归档时尚未选择分发渠道，因此检测到上述特性时会给出侧载警告，仍允许完成侧载归档。苹果渠道请使用第二步的严格检查，勿将归档成功视为检查通过。移除该特性后，播放设置会隐藏 TrueHD 直通。
+
+## 升级播放依赖
+
+目前 SwiftPM 通过 [mirrors.json](../MoviePilot-TV.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/configuration/mirrors.json) 将 FFmpegBuild 指向 [包含 libzvbi 0.2.47 的修复包](https://github.com/CHANTXU64/FFmpegBuild/tree/4.2.3)。镜像对之后的依赖解析也有效。
+
+- 升级 AetherEngine 前，核对其 `Package.swift` 允许的 FFmpegBuild 版本范围、默认特性以及目标包的 `BUILD-INFO.txt`。确认仍包含 [libzvbi 安全修复](https://github.com/zapping-vbi/zvbi/security/advisories/GHSA-v8jc-895h-pqxf)。
+- 上游在允许范围内已提供修复时，移除该条镜像并重新解析。否则先确认 fork 提供了兼容的已修复版本，避免仅更新锁文件。
+- 核对 Xcode 解析日志的实际仓库和 `Package.resolved` 中的版本、提交号。镜像生效时锁文件中的原始 URL 可能不变。同步更新 [第三方许可](../MoviePilot-TV/Models/ThirdPartyNotices.swift)、对应许可原文和 [ThirdPartyNoticesTests](../MoviePilot-TV-Tests/ThirdPartyNoticesTests.swift) 的源码链接检查。
+
 ## IPA 打包与重签
 
 主 App 和 Top Shelf 扩展位于同一个 IPA 内。发布包尚未使用 Apple 开发者证书签名，需要用户通过侧载工具重新签名后安装。

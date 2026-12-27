@@ -7,7 +7,6 @@ import SwiftUI
 /// 设置里打开，或系统打开「增强对比度」时生效。
 /// 只管聚焦：播放界面选集、章节里正在播的那一项另有标记（见 `StillCard`），不受这个开关影响。
 enum FocusEmphasis {
-  static let storageKey = "focusEmphasisEnabled"
   static let defaultEnabled = false
 
   /// 白色描边的宽度，画在卡片边缘以内，不占布局。
@@ -21,9 +20,13 @@ enum FocusEmphasis {
   }
 }
 
+extension EnvironmentValues {
+  @Entry var focusEmphasisEnabled = FocusEmphasis.defaultEnabled
+}
+
 /// 读取「聚焦增强显示」是否生效：设置开关或系统「增强对比度」。
 struct FocusEmphasisSetting: DynamicProperty {
-  @AppStorage(FocusEmphasis.storageKey) private var userEnabled = FocusEmphasis.defaultEnabled
+  @Environment(\.focusEmphasisEnabled) private var userEnabled
   @Environment(\.colorSchemeContrast) private var contrast
 
   var isActive: Bool {

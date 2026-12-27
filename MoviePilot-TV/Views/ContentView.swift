@@ -6,6 +6,8 @@ struct ContentView: View {
   @EnvironmentObject private var topShelfNavigationRouter: TopShelfNavigationRouter
   @EnvironmentObject private var topShelfManager: TopShelfManager
   @EnvironmentObject private var notificationManager: NotificationManager
+  @Environment(\.accountBook) private var accountBook
+  @State private var spinnerSpots = AccountSpinnerSpots()
 
   init(viewModel: @autoclosure @escaping () -> ContentViewModel) {
     _viewModel = StateObject(wrappedValue: viewModel())
@@ -13,29 +15,43 @@ struct ContentView: View {
 
   var body: some View {
     ZStack {
-      if viewModel.canPresentContent {
+      if let accountBook, accountBook.awaitsLaunchSelection {
+        AccountPickerView(book: accountBook)
+      } else if viewModel.canPresentContent {
         let client = viewModel.sessionManager.current
         MainContentView(viewModel: viewModel, apiService: client)
           .environmentObject(client)
           .environmentObject(notificationManager.sender(for: client))
           .id(viewModel.sessionInstanceID)
-      } else if viewModel.isPreparingStartupSession {
-        ProgressView("正在准备会话…")
+      } else if viewModel.isAwaitingRoot {
+        StartupWaitView()
+      } else if let accountBook, !accountBook.accounts.isEmpty {
+        // 退出登录、移除当前账号或需要重新登录时，先回到这台 Apple TV 上的账号列表。
+        AccountPickerView(book: accountBook)
       } else {
         LoginView(manager: viewModel.sessionManager)
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background(AppBackground())
+    .background { ScreenHold(viewModel: viewModel, spinnerSpots: spinnerSpots) }
+    .environment(\.accountSpinnerSpots, spinnerSpots)
+    .environment(\.focusEmphasisEnabled, viewModel.focusEmphasisEnabled)
     .environment(\.topShelfPresentation, TopShelfOpeningContext(
       routeID: viewModel.topShelfRoute?.id,
       blocksInteraction: viewModel.isOpeningTopShelf,
       didPresent: { viewModel.finishTopShelfOpening(id: $0) }
     ))
-    .task {
+    .task(id: viewModel.startupRequest) {
       updateTopShelfPriority()
-      topShelfManager.start()
+      if accountBook?.awaitsLaunchSelection != true { topShelfManager.start() }
       await viewModel.prepareStartupIfNeeded()
+    }
+    .onChange(of: accountBook?.awaitsLaunchSelection) { _, waiting in
+      if waiting == false {
+        updateTopShelfPriority()
+        topShelfManager.start()
+      }
     }
     .task(id: scenePhase == .active) {
       guard scenePhase == .active else { return }
@@ -50,18 +66,17 @@ struct ContentView: View {
       viewModel.handleTopShelfURL(url, router: topShelfNavigationRouter)
       updateTopShelfPriority()
     }
-    .onChange(of: viewModel.staleTopShelfSignal) { _, signal in
-      guard let signal, case .stale(let reason) = signal.opening else { return }
-      if reason == .detailAccessDenied {
-        // 系统可能仍展示撤权前的卡片。再次通知它撤下，普通 Tab 不可用时保留有效货架。
-        topShelfManager.reloadShelfAfterStaleLink()
+    .onChange(of: viewModel.topShelfRejection) { _, signal in
+      switch signal?.rejection {
+      case .detailAccessDenied:
+        // 系统可能仍展示撤权前的卡片，再次通知它撤下。
+        topShelfManager.reloadShelfAfterDeniedLink()
         notificationManager.showDetailAccessDenied()
-        return
-      }
-      guard reason == .staleSession || reason == .foreignAccount else { return }
-      // 主屏设为不显示或当前账号无权显示时只撤下旧卡片，不说"正在更新"。
-      if topShelfManager.reloadShelfAfterStaleLink() {
-        notificationManager.show(message: "主屏推荐已过期，正在更新", type: .warning)
+      case .accountUnavailable:
+        notificationManager.show(message: "暂时读不到账号信息，请检查 MoviePilot 连接后重试", type: .warning)
+      case .timedOut:
+        notificationManager.show(message: "暂时无法打开，请重新选择主屏卡片", type: .warning)
+      case .costlyModal, nil: break
       }
     }
     .onChange(of: viewModel.isPreparingStartupSession) { _, newValue in
@@ -97,6 +112,17 @@ struct ContentView: View {
       }
     ))
     .modifier(SessionAlerts(viewModel: viewModel))
+    .fullScreenCover(item: $viewModel.accountForm) { request in
+      if let accountBook {
+        AccountSignInView(
+          book: accountBook,
+          mode: request.mode,
+          onCancel: { viewModel.accountForm = nil },
+          onFinish: { viewModel.accountForm = nil }
+        )
+        .background(AppBackground())
+      }
+    }
     .withNotification()
   }
 
@@ -104,6 +130,21 @@ struct ContentView: View {
     topShelfManager.setSynchronizationDeferred(
       scenePhase != .active || viewModel.isPreparingStartupSession || viewModel.isOpeningTopShelf
     )
+  }
+}
+
+/// 核对账号期间的底层画面。打开 App 直接恢复账号时看得到它，平时很快就过去，等得久了才显示转圈。
+private struct StartupWaitView: View {
+  @State private var isSlow = false
+
+  var body: some View {
+    ProgressView()
+      .accessibilityLabel("正在核对账号")
+      .opacity(isSlow ? 1 : 0)
+      .task {
+        try? await Task.sleep(for: .seconds(1))
+        if !Task.isCancelled { isSlow = true }
+      }
   }
 }
 
@@ -124,35 +165,39 @@ struct SessionAlerts: ViewModifier {
     case consent(PlaintextConsentRequest)
     case permission(AccountPermissionWarning)
     case version(BackendVersionWarningPresentation)
+    case trialTrackingStopped
 
     var title: String {
       switch self {
       case .consent: "允许明文保存登录信息吗？"
       case .permission(let warning): warning.title
       case .version(let presentation): presentation.warning.title
+      case .trialTrackingStopped: "已停止跟踪试看进度"
       }
     }
 
     var message: String {
       switch self {
-      case .consent(let request):
-        let scope = request.isServerWide ? "此服务器上所有账号" : "当前账号"
-        return "钥匙串不可用。\(scope)的密码将以明文保存在本机，有泄露风险。若不保存，下次需重新登录。"
+      case .consent:
+        return "钥匙串不可用。当前账号的密码和登录令牌将以明文保存在这台 Apple TV 上，有泄露风险。若不保存，下次需重新登录。"
       case .permission(let warning): return warning.message
       case .version(let presentation): return presentation.warning.message
+      case .trialTrackingStopped: return "管理员账号不可用，已停止跟踪本次试看进度。已提交的下载不受影响。"
       }
     }
   }
 
   private var prompts: [Prompt] {
     // 主屏入口等待根弹窗关闭才能入栈。只收起弹窗，登录信息的保存决定仍留在管理器中。
-    guard !viewModel.isOpeningTopShelf else { return [] }
-    // 启动校验可能改变账号或管理员身份。只有授权范围需要等这次校验结束。
+    guard !viewModel.isOpeningTopShelf, !manager.awaitsLaunchSelection,
+      !manager.manualSwitch else { return [] }
+    // 先完成启动核对，避免对已经失效的登录询问保存决定。
     let consent = viewModel.isPreparingStartupSession ? nil : manager.pendingPlaintextConsent
     return [
       consent.map(Prompt.consent),
       viewModel.accountPermissionWarning.map(Prompt.permission),
       viewModel.backendVersionWarningPresentation.map(Prompt.version),
+      viewModel.trialTrackingStopped ? Prompt.trialTrackingStopped : nil,
     ].compactMap { $0 }
   }
 
@@ -175,11 +220,11 @@ struct SessionAlerts: ViewModifier {
           Button("不保存", role: .cancel) { manager.respondToPlaintextConsent(request, allow: false) }
           Button("明文保存", role: .destructive) { manager.respondToPlaintextConsent(request, allow: true) }
         case .permission(let warning):
-          Button("继续使用", role: .cancel) {
-            if viewModel.accountPermissionWarning == warning { viewModel.accountPermissionWarning = nil }
-          }
+          Button("继续使用", role: .cancel) { viewModel.acknowledgeAccountPermissionWarning(warning) }
         case .version(let presentation):
           Button("继续使用", role: .cancel) { viewModel.acknowledgeBackendVersionWarning(presentation) }
+        case .trialTrackingStopped:
+          Button("知道了", role: .cancel) { viewModel.trialTrackingStopped = false }
         }
       } message: { prompt in
         Text(prompt.message)
@@ -250,7 +295,9 @@ struct MainContentView: View {
       }
       Tab("设置", systemImage: AppSymbol.tabSettings, value: ContentViewModel.Tab.system) {
         if allowsRequests {
-          SystemView(isSelected: selectedTab == .system, apiService: apiService, pendingPage: $viewModel.pendingSettingsPage)
+          SystemView(
+            isSelected: selectedTab == .system, apiService: apiService,
+            pendingPage: $viewModel.pendingSettingsPage, accountForm: $viewModel.accountForm)
         }
       }
     }

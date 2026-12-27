@@ -21,6 +21,8 @@ nonisolated struct DiskCacheCleanupSchedule {
 /// 防止维护任务被取消、Kingfisher 仍在清理时，下一次前台又发起重复扫盘。
 @MainActor
 final class DiskCacheCleanupGate {
+  nonisolated deinit {}
+
   private(set) var isCleaning = false
 
   /// 已有清理在进行时直接跳过；返回是否真的执行了操作。

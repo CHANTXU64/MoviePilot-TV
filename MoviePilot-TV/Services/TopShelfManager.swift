@@ -13,21 +13,13 @@ enum TopShelfSyncStatus: Equatable {
   case failed(String)
 }
 
-private enum TopShelfPreparationError: Error {
-  case emptyDetail
-}
-
 @MainActor
 final class TopShelfManager: ObservableObject {
   typealias RecommendationFetcher = @MainActor (String) async throws -> [MediaInfo]
   typealias ImageFetcher = @MainActor (URL) async throws -> TopShelfImageResource
   typealias SourceFetcher = @MainActor () async throws -> [RecommendSourceDescriptor]
   typealias DetailFetcher = @MainActor (MediaInfo) async throws -> MediaInfo
-  typealias CollectionFetcher = @MainActor (MediaInfo) async throws -> [MediaInfo]
 
-  static let selectionDefaultsKey = "MP_TOP_SHELF_SELECTION"
-  static let selectionDisabledDefaultsKey = "MP_TOP_SHELF_DISABLED"
-  private static let explorationDefaultsKey = "MP_TOP_SHELF_EXPLORATION"
   static let maximumItems = TopShelfSnapshot.maximumItems
 
   @Published private(set) var selection: TopShelfSelection?
@@ -38,8 +30,7 @@ final class TopShelfManager: ObservableObject {
 
   var savedExploration: ExploreConfiguration? {
     if let exploration = selection?.exploration { return exploration }
-    guard let data = defaults.data(forKey: Self.explorationDefaultsKey) else { return nil }
-    return try? JSONDecoder().decode(ExploreConfiguration.self, from: data)
+    return apiService.accountData.decoded(ExploreConfiguration.self, for: .topShelfExploration)
   }
 
   private let manager: SessionManager
@@ -48,14 +39,13 @@ final class TopShelfManager: ObservableObject {
   private var backendVersionObservation: AnyCancellable?
   private weak var observedService: APIService?
   private let store: TopShelfSharedStore?
-  private let defaults: UserDefaults
+  private var preferenceObservation: AnyCancellable?
+  private var selectionProfile: String?
   private let fetchRecommendations: RecommendationFetcher?
   private let fetchSubscriptionShares: RecommendationFetcher?
   private let fetchImage: ImageFetcher?
   private let fetchSources: SourceFetcher?
   private let fetchDetail: DetailFetcher?
-  private let fetchCollection: CollectionFetcher?
-  private let fetchBackgroundImage: ImageFetcher?
   private let storeToken: @MainActor (String, String) -> Bool
   private let notifyChange: @MainActor () -> Void
   private let now: @MainActor () -> Date
@@ -74,14 +64,11 @@ final class TopShelfManager: ObservableObject {
   init(
     manager: SessionManager,
     store: TopShelfSharedStore? = TopShelfSharedStore.appGroupStore(),
-    defaults: UserDefaults = .standard,
     fetchSources: SourceFetcher? = nil,
     fetchRecommendations: RecommendationFetcher? = nil,
     fetchSubscriptionShares: RecommendationFetcher? = nil,
     fetchDetail: DetailFetcher? = nil,
-    fetchCollection: CollectionFetcher? = nil,
     fetchImage: ImageFetcher? = nil,
-    fetchBackgroundImage: ImageFetcher? = nil,
     storeToken: @escaping @MainActor (String, String) -> Bool = { token, sessionID in
       TopShelfCredentials.save(token, sessionID: sessionID)
     },
@@ -92,28 +79,18 @@ final class TopShelfManager: ObservableObject {
   ) {
     self.manager = manager
     self.store = store
-    self.defaults = defaults
     self.fetchSources = fetchSources
     self.fetchRecommendations = fetchRecommendations
     self.fetchSubscriptionShares = fetchSubscriptionShares
     self.fetchDetail = fetchDetail
-    self.fetchCollection = fetchCollection
     self.fetchImage = fetchImage
-    self.fetchBackgroundImage = fetchBackgroundImage
     self.storeToken = storeToken
     self.notifyChange = notifyChange
     self.now = now
 
-    let saved = Self.loadSelection(defaults: defaults)
-    let isExplicitlyDisabled = defaults.bool(forKey: Self.selectionDisabledDefaultsKey)
-    let initialSelection =
-      isExplicitlyDisabled
-      ? nil
-      : TopShelfSelectionPolicy.resolve(
-        saved: saved,
-        shelves: RecommendViewModel.allShelves
-      )
-    self.isExplicitlyDisabled = isExplicitlyDisabled
+    selectionProfile = manager.current.profileKey
+    let (initialSelection, disabled) = Self.storedSelection(for: manager.current)
+    isExplicitlyDisabled = disabled
     selection = initialSelection
     status =
       store == nil
@@ -124,14 +101,39 @@ final class TopShelfManager: ObservableObject {
     refreshTask?.cancel()
   }
 
+  private static func storedSelection(for service: APIService) -> (TopShelfSelection?, Bool) {
+    let scope = service.accountData
+    guard !scope.bool(for: .topShelfDisabled, default: false) else { return (nil, true) }
+    let saved = scope.decoded(TopShelfSelection.self, for: .topShelfSelection)
+    return (TopShelfSelectionPolicy.resolve(saved: saved, shelves: RecommendViewModel.allShelves), false)
+  }
+
+  @discardableResult
+  private func reloadSelection() -> Bool {
+    let (value, disabled) = Self.storedSelection(for: apiService)
+    selectionProfile = apiService.profileKey
+    guard value != selection || disabled != isExplicitlyDisabled else { return false }
+    selectionRevision &+= 1
+    selection = value
+    isExplicitlyDisabled = disabled
+    return true
+  }
+
   func start(refreshImmediately: Bool = true) {
-    guard !started else { return }
+    guard !started, !manager.awaitsLaunchSelection else { return }
     started = true
     manager.sessions.sink { [weak self] state in
       guard let self else { return }
       let initial = self.observedService == nil
       if self.observedService !== self.apiService {
         self.observedService = self.apiService
+        self.reloadSelection()
+        self.preferenceObservation = self.apiService.accountData.changes(for: [
+          .topShelfSelection, .topShelfDisabled, .topShelfExploration,
+        ]).sink { [weak self] _ in
+          guard let self, self.reloadSelection() else { return }
+          self.handleSessionChange(self.apiService.session, scheduleRefresh: true)
+        }
         // 切换客户端时一并换掉订阅。当前值由下方 `handleSessionChange` 处理。
         self.settingsObservation = self.apiService.$settings.dropFirst().sink { [weak self] settings in
           self?.handleSettingsChange(settings)
@@ -140,6 +142,7 @@ final class TopShelfManager: ObservableObject {
           self?.updateBackendAvailability()
         }
       }
+      if self.selectionProfile != state.profileKey { self.reloadSelection() }
       if !initial, state.canMaintainAccount, self.isAvailableForCurrentBackend,
         let settings = self.currentSessionSettings, let published = try? self.store?.loadState(),
         published.selection == self.selection, self.isSelectionPermitted(in: state),
@@ -153,8 +156,9 @@ final class TopShelfManager: ObservableObject {
     }.store(in: &cancellables)
   }
 
-  func select(_ newSelection: TopShelfSelection?) {
-    applySelection(newSelection, explicitlyDisabled: newSelection == nil)
+  func select(_ newSelection: TopShelfSelection?, from service: APIService) {
+    guard apiService === service, service.accountData.hasPreferenceAccount else { return }
+    applySelection(newSelection, explicitlyDisabled: newSelection == nil, policy: .userIntent)
   }
 
   func setSynchronizationDeferred(_ deferred: Bool) {
@@ -176,6 +180,7 @@ final class TopShelfManager: ObservableObject {
   private func applySelection(
     _ newSelection: TopShelfSelection?,
     explicitlyDisabled: Bool,
+    policy: AccountPreferenceWritePolicy = .maintenance,
     restartRefresh: Bool = true
   ) -> Bool {
     guard selection != newSelection || isExplicitlyDisabled != explicitlyDisabled else {
@@ -184,7 +189,7 @@ final class TopShelfManager: ObservableObject {
     selection = newSelection
     isExplicitlyDisabled = explicitlyDisabled
     selectionRevision &+= 1
-    persistSelection(newSelection, explicitlyDisabled: explicitlyDisabled)
+    apiService.accountData.saveTopShelf(newSelection, disabled: explicitlyDisabled, policy: policy)
     if restartRefresh {
       refreshTask?.cancel()
       refreshTask = nil
@@ -208,18 +213,8 @@ final class TopShelfManager: ObservableObject {
     return true
   }
 
-  func reconcileSelection(
-    shelves: [RecommendShelf]
-  ) {
-    guard !isExplicitlyDisabled else { return }
-    let resolved = TopShelfSelectionPolicy.resolve(
-      saved: selection,
-      shelves: shelves
-    )
-    applySelection(resolved, explicitlyDisabled: false)
-  }
-
   func refreshNow() async {
+    if selectionProfile != apiService.profileKey { reloadSelection() }
     await SessionOperation.$isBackground.withValue(true) { await refresh(using: apiService) }
   }
 
@@ -234,19 +229,7 @@ final class TopShelfManager: ObservableObject {
         share.toMediaInfo(includeShareMetadata: false)
       }
     }
-    let fetchDetail = self.fetchDetail ?? { [apiService] media in
-        try await apiService.fetchMediaDetail(media: media)
-      }
-    let fetchCollection = self.fetchCollection ?? { [apiService] media in
-        guard let id = media.collection_id else { return [] }
-        return try await apiService.fetchCollection(
-          collectionId: id, page: 1, title: media.title ?? ""
-        )
-      }
     let fetchImage = self.fetchImage ?? { [apiService] url in
-        try await apiService.fetchTopShelfImageResource(at: url)
-      }
-    let fetchBackgroundImage = self.fetchBackgroundImage ?? { [apiService] url in
         try await apiService.fetchTopShelfImageResource(at: url)
       }
     guard apiService.token != nil, isSelectionPermitted(in: apiService.session) else {
@@ -293,7 +276,7 @@ final class TopShelfManager: ObservableObject {
         sessionID: sessionID,
         selection: selection
       )
-      updateRefreshConfiguration(for: apiService.session)
+      guard updateRefreshConfiguration(for: apiService.session) else { throw CocoaError(.fileWriteUnknown) }
     } catch {
       status = .failed("无法更新顶层推荐共享状态")
       Logger.error("[TopShelf] Failed to prepare shared state: \(error)")
@@ -301,6 +284,12 @@ final class TopShelfManager: ObservableObject {
     }
 
     let expectedPublication = try? store.loadState()
+    let refreshDate = now()
+    if store.isFresh(expectedPublication, configuration: preparationConfiguration, at: refreshDate) {
+      status = .ready
+      return
+    }
+    let previous = expectedPublication?.snapshot
     status = .syncing
     do {
       let resources = try store.beginResourcePreparation()
@@ -319,83 +308,35 @@ final class TopShelfManager: ObservableObject {
       var seenIdentifiers = Set<String>()
       for media in mediaItems {
         if snapshotItems.count >= Self.maximumItems { break }
-        let payload = Self.routePayload(
-          for: media, sessionID: sessionID, entryOrigin: selection.entryOrigin,
-          accountKey: apiService.session.account?.shelfKey)
+        let payload = Self.routePayload(for: media, entryOrigin: selection.entryOrigin)
         guard let identifier = payload.cardIdentifier, seenIdentifiers.insert(identifier).inserted,
-          media.identity != nil || media.collection_id != nil,
           let title = media.title?.trimmingCharacters(in: .whitespacesAndNewlines),
           !title.isEmpty
         else { continue }
 
         do {
-          let detail: MediaInfo
-          var collectionItems: [MediaInfo]?
-          if media.collection_id != nil {
-            detail = media
-            collectionItems = try await fetchCollection(media)
-          } else {
-            detail = try await fetchDetail(media)
-            guard detail.hasDisplayableDetail else {
-              throw TopShelfPreparationError.emptyDetail
-            }
-          }
+          let card = try await resources.prepareCard(
+            identifier: identifier, title: title, displayURL: TopShelfDeepLink.url(for: payload),
+            previous: previous, at: refreshDate, cacheKeyPrefix: "\(sessionID)|hdtv-card|",
+            sources: { rechecking in
+              let detail = try await self.detailForImage(of: media, rechecking: rechecking, using: apiService)
+              try self.validateRefresh(
+                sessionSnapshot, sessionID: sessionID, selection: selection, revision: revision)
+              let backdrops = [detail?.backdrop_path, media.backdrop_path].compactMap {
+                apiService.getBackdropImageUrl(backdropPath: $0)
+              }
+              return TopShelfImageSources(
+                backdrops: backdrops.map { .init(url: $0) },
+                posters: [detail?.poster_path, media.poster_path].map {
+                  apiService.getPosterImageUrlOriginal(posterPath: $0)
+                },
+                detailFailed: detail == nil && media.collection_id == nil)
+            },
+            authenticationFailed: Self.authenticationFailed,
+            fetch: { url in try await TopShelfImageLoader.cardImage(from: fetchImage(url).data) })
           try validateRefresh(
             sessionSnapshot, sessionID: sessionID, selection: selection, revision: revision)
-
-          let posterURL = apiService.getPosterImageUrlOriginal(
-            posterPath: detail.poster_path ?? media.poster_path)
-          let backdropURL =
-            apiService.getBackdropImageUrl(detail) ?? apiService.getBackdropImageUrl(media)
-          let images: (card: TopShelfImageResource, background: TopShelfImageResource)
-          let backgroundURL: URL
-          let backgroundIsPoster: Bool
-          if let backdropURL {
-            do {
-              let original = try await fetchBackgroundImage(backdropURL)
-              images = try await TopShelfImageLoader.prepareImages(from: original.data)
-              backgroundURL = backdropURL
-              backgroundIsPoster = false
-            } catch is CancellationError { throw CancellationError() } catch {
-              if Self.authenticationFailed(error) { throw error }
-              guard let posterURL else { throw error }
-              let original = try await fetchImage(posterURL)
-              images = try await TopShelfImageLoader.prepareImages(from: original.data)
-              backgroundURL = posterURL
-              backgroundIsPoster = true
-            }
-          } else {
-            guard let posterURL else { continue }
-            let original = try await fetchImage(posterURL)
-            images = try await TopShelfImageLoader.prepareImages(from: original.data)
-            backgroundURL = posterURL
-            backgroundIsPoster = true
-          }
-          try validateRefresh(
-            sessionSnapshot, sessionID: sessionID, selection: selection, revision: revision)
-          let relativePath = try resources.writeImage(
-            images.card, cacheKey: "\(sessionID)|hdtv-card|\(backgroundURL.absoluteString)")
-          let backgroundPath = try resources.writeImage(
-            images.background,
-            cacheKey:
-              "\(sessionID)|detail-\(Int(MediaDetailImageSizing.longEdgePixels))|\(backgroundURL.absoluteString)"
-          )
-          let detailPath = try resources.writeDetailData(
-            JSONEncoder().encode(
-              TopShelfPreparedContent(detail: detail, collectionItems: collectionItems)),
-            cacheKey: "\(sessionID)|\(media.id)"
-          )
-          let displayURL = try TopShelfDeepLink.url(for: payload)
-          snapshotItems.append(
-            TopShelfSnapshotItem(
-              identifier: identifier,
-              title: title,
-              imageRelativePath: relativePath,
-              displayURL: displayURL,
-              detailRelativePath: detailPath,
-              backgroundRelativePath: backgroundPath,
-              backgroundIsPoster: backgroundIsPoster
-            ))
+          if let card { snapshotItems.append(card) }
         } catch is CancellationError {
           throw CancellationError()
         } catch {
@@ -422,9 +363,15 @@ final class TopShelfManager: ObservableObject {
         refreshConfiguration: preparationConfiguration
       )
       guard let expectedPublication else { throw CancellationError() }
-      try resources.publish(snapshot, replacing: expectedPublication)
+      let restoredImages = try resources.publish(snapshot, replacing: expectedPublication)
       if expectedPublication.schemaVersion == 1 { updateRefreshConfiguration(for: apiService.session) }
-      notifyChange()
+      // 内容没变就不打扰系统，免得用户正要按下时整排卡片又换一遍。
+      if restoredImages || expectedPublication.schemaVersion != TopShelfSharedState.currentSchemaVersion
+        || previous?.selection != selection
+        || previous?.items.elementsEqual(snapshotItems, by: { $0.hasSamePresentation(as: $1) }) != true
+      {
+        notifyChange()
+      }
       status = .ready
       Logger.info(
         "[TopShelf] 主屏推荐已更新：来源「\(selection.title)」"
@@ -442,28 +389,39 @@ final class TopShelfManager: ObservableObject {
     }
   }
 
-  /// 深链被判为过期或跨账号时调用：让系统重新取一次货架，必要时作废已发布快照。
-  /// 主屏卡片的生命周期比会话长，用户点到旧卡片时至少要换掉这排旧卡片，
-  /// 否则他会反复点到一个只打开 App、不跳详情的入口。
-  /// 返回是否会重新获取主屏内容；主屏设为不显示或当前账号无权显示时只撤下旧卡片，返回 false。
-  @discardableResult
-  func reloadShelfAfterStaleLink() -> Bool {
-    Logger.warning("[TopShelf] 外部入口已过期，重建货架")
+  /// 当前账号打不开这张卡片时调用。已经不该显示的货架要真正撤下，否则用户会反复点到打不开的卡片；
+  /// 仍然有效的货架只让系统重读，不能清空——之后刷新若被延后或失败，主屏会直接没有卡片。
+  func reloadShelfAfterDeniedLink() {
+    Logger.warning("[TopShelf] 当前账号无权打开主屏卡片，重新检查货架")
     let state = apiService.session
-    let willResync = isAvailableForCurrentBackend && state.token != nil
-      && selection != nil && isSelectionPermitted(in: state)
-    // 已发布批次必须同时属于当前会话和当前来源、并且仍可显示，才能让系统重读一次。
-    // 主屏设为不显示、撤权或 v2 后端时这里为 false：旧卡片必须真正撤下，
-    // 否则系统会继续读到一份已经不该发布的快照，用户看到的还是旧卡片。
-    // 也不能为此清空一版有效货架——清空后刷新若被延后或失败，首页会直接没有卡片。
     if publishedScopeMatches(state, requiresSnapshot: true) {
       notifyChange()
-      scheduleRefresh()
-      return willResync
+    } else if !stronglyInvalidate(for: state) {
+      return
     }
-    guard stronglyInvalidate(for: state) else { return false }
     scheduleRefresh()
-    return willResync
+  }
+
+  /// 横图只有详情里才全。取不到详情时返回 nil，先用列表里的图；合集没有媒体详情。
+  private func detailForImage(
+    of media: MediaInfo, rechecking: Bool, using apiService: APIService
+  ) async throws -> MediaInfo? {
+    guard media.collection_id == nil else { return nil }
+    do {
+      let detail: MediaInfo
+      if let fetchDetail {
+        detail = try await fetchDetail(media)
+      } else {
+        // 海报复查早于普通详情缓存到期，不能再次读到上次缺横图的详情。
+        detail = try await apiService.fetchMediaDetail(media: media, forceRefresh: rechecking)
+      }
+      return detail.hasDisplayableDetail ? detail : nil
+    } catch {
+      try Task.checkCancellation()
+      if error is CancellationError || Self.authenticationFailed(error) { throw error }
+      Logger.warning("[TopShelf] 没取到详情，先用列表里的图：\(media.id)，\(error)")
+      return nil
+    }
   }
 
   /// 凭据不可用或业务 403 时保留上次发布的整批内容。单条 403 不能证明账号已撤权，
@@ -547,7 +505,7 @@ final class TopShelfManager: ObservableObject {
       && published.selection == selection
   }
 
-  /// 只有直接恢复的原会话可以等新批次准备好再替换。旧深链和扩展刷新始终禁用。
+  /// 只有直接恢复的原会话可以等新批次准备好再替换。扩展刷新始终禁用。
   private func isUpgrading(_ published: TopShelfSharedState?, for state: APIServiceSessionState) -> Bool {
     guard let published, published.schemaVersion == 1, let original = state.upgradingShelfFrom else { return false }
     return published.activeSessionID == original && published.selection == selection
@@ -584,6 +542,7 @@ final class TopShelfManager: ObservableObject {
     )
     do {
       try store.invalidatePublishedState(emptyState)
+      if canDisplay { manager.didActivateShelf(for: state) }
       notifyChange()
       status =
         if selection == nil {
@@ -632,11 +591,9 @@ final class TopShelfManager: ObservableObject {
     }
     let configuration = refreshConfiguration(for: apiService.session, settings: settings)
     let state = try? store?.loadState()
-    let preparedMatches =
-      state?.snapshot?.selection == selection
-      && state?.snapshot?.refreshConfiguration == configuration
-      && state?.snapshot.map { store?.hasPreparedResources(for: $0) == true } == true
-    if state?.refreshConfiguration != configuration || (refreshTask == nil && !preparedMatches) {
+    let isFresh = state?.selection == selection
+      && store?.isFresh(state, configuration: configuration, at: now()) == true
+    if state?.refreshConfiguration != configuration || (refreshTask == nil && !isFresh) {
       scheduleRefresh()
     }
   }
@@ -732,20 +689,29 @@ final class TopShelfManager: ObservableObject {
     }
   }
 
-  private func updateRefreshConfiguration(for state: APIServiceSessionState) {
-    guard let store else { return }
+  /// 返回主 App 能否继续发布卡片。仅扩展令牌保存失败时，仍可展示主 App 准备的内容。
+  @discardableResult
+  private func updateRefreshConfiguration(for state: APIServiceSessionState) -> Bool {
+    guard let store else { return false }
     let published = try? store.loadState()
-    guard state.canMaintainAccount, !isUpgrading(published, for: state) else {
+    let upgrading = isUpgrading(published, for: state)
+    guard state.canMaintainAccount, !upgrading else {
       suspendRefresh(for: state)
-      return
+      return upgrading
     }
-    let previous = published?.refreshConfiguration
+    // 账号索引必须能定位已启用的主屏，才能把刷新令牌交给扩展。
+    guard let published, published.activeSessionID == state.imageNamespace else { return false }
+    guard manager.didActivateShelf(for: state) else {
+      suspendRefresh(for: state)
+      return false
+    }
+    let previous = published.refreshConfiguration
     guard isAvailableForCurrentBackend, let token = state.token,
       isSelectionPermitted(in: state), selection != nil, let settings = currentSessionSettings
     else {
       if let previous { TopShelfCredentials.delete(previous.sessionID) }
       try? store.setRefreshConfiguration(nil)
-      return
+      return true
     }
     if let previous, previous.sessionID != state.imageNamespace {
       TopShelfCredentials.delete(previous.sessionID)
@@ -753,50 +719,20 @@ final class TopShelfManager: ObservableObject {
     guard storeToken(token, state.imageNamespace) else {
       try? store.setRefreshConfiguration(nil)
       Logger.warning("[TopShelf] Shared credential unavailable; retaining prepared content")
-      return
+      return true
     }
     do {
       try store.setRefreshConfiguration(
         refreshConfiguration(for: state, settings: settings))
     } catch { Logger.warning("[TopShelf] Unable to configure extension refresh: \(error)") }
-  }
-
-  private func persistSelection(
-    _ selection: TopShelfSelection?,
-    explicitlyDisabled: Bool
-  ) {
-    if explicitlyDisabled {
-      defaults.set(true, forKey: Self.selectionDisabledDefaultsKey)
-    } else {
-      defaults.removeObject(forKey: Self.selectionDisabledDefaultsKey)
-    }
-    if let selection, let data = try? JSONEncoder().encode(selection) {
-      defaults.set(data, forKey: Self.selectionDefaultsKey)
-      if let exploration = selection.exploration,
-        let data = try? JSONEncoder().encode(exploration)
-      {
-        defaults.set(data, forKey: Self.explorationDefaultsKey)
-      }
-    } else {
-      defaults.removeObject(forKey: Self.selectionDefaultsKey)
-    }
-  }
-
-  private static func loadSelection(defaults: UserDefaults) -> TopShelfSelection? {
-    guard let data = defaults.data(forKey: selectionDefaultsKey) else { return nil }
-    return try? JSONDecoder().decode(TopShelfSelection.self, from: data)
+    return true
   }
 
   private static func routePayload(
-    for media: MediaInfo,
-    sessionID: String,
-    entryOrigin: TopShelfEntryOrigin,
-    accountKey: String?
+    for media: MediaInfo, entryOrigin: TopShelfEntryOrigin
   ) -> TopShelfRoutePayload {
     TopShelfRoutePayload(
-      sessionID: sessionID,
       entryOrigin: entryOrigin,
-      accountKey: accountKey,
       source: media.source,
       mediaID: media.media_id,
       mediaIDPrefix: media.mediaid_prefix,

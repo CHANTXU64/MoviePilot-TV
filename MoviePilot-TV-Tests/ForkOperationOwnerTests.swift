@@ -8,6 +8,18 @@ import XCTest
 /// GET 单独失败后同一分享只重试 GET（POST 总数保持 1）、不同分享退休旧收据。
 @MainActor
 final class ForkOperationOwnerTests: XCTestCase {
+  func testSubscriptionFailuresKeepDiagnosticCodesWithoutResponseText() {
+    let sensitive = "https://example.test/?token=private"
+    let verification = VerificationFailure(reason: .server, underlying: APIError.httpStatus(
+      statusCode: 503, message: sensitive))
+    XCTAssertEqual(APIError.diagnosticCategory(verification), "VerificationFailure / HTTP 503")
+    let connection = APIError.networkError(URLError(.timedOut, userInfo: [NSLocalizedDescriptionKey: sensitive]))
+    XCTAssertEqual(APIError.diagnosticCategory(connection), "network / URLError -1001")
+    let message = APIError.serverMessage(sensitive)
+    XCTAssertEqual(APIError.diagnosticCategory(message), "serverMessage")
+    XCTAssertEqual(APIError.subscriptionFailureText(message, fallback: "复用失败", forkTitle: "影片"), "复用失败")
+  }
+
   func testCapabilityChangesPublishToSubscribedViews() {
     let service = APIService.isolatedTestingInstance()
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.0.4")
@@ -103,7 +115,7 @@ final class ForkOperationOwnerTests: XCTestCase {
 
       let result = await handler.fork(share: shareA)
       XCTAssertNil(result)
-      XCTAssertEqual(handler.forkErrorMessage, "暂时无法复用订阅《分享88》，请稍后重试。")
+      XCTAssertEqual(handler.forkErrorMessage, "复用订阅《分享88》失败。数据库约束失败")
 
       // 同一个分享的面板还开着时，提示保留。
       handler.forkSheetRequest = shareA
@@ -125,7 +137,7 @@ final class ForkOperationOwnerTests: XCTestCase {
       XCTAssertEqual(share.displayTitle, "分享77")
 
       _ = await handler.fork(share: share)
-      XCTAssertEqual(handler.forkErrorMessage, "暂时无法复用订阅《分享77》，请稍后重试。")
+      XCTAssertEqual(handler.forkErrorMessage, "复用订阅《分享77》失败。数据库约束失败")
     }
   }
 

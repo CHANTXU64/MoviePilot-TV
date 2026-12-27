@@ -8,141 +8,98 @@
 // 本文件改自 Swiftfin：Shared/Objects/MediaPlayerManager/Supplements/PlaybackAdjustmentSupplement.swift
 // Modifications for MoviePilot-TV are also licensed under MPL-2.0.
 //
-// 修改：Swift 6 下对 `VideoPlayerSupplement` 的一致性标为 `@MainActor`（与原版 MediaQueueView.swift 的写法相同）。
-// 偏移的调节范围按播放器能做到的：音频 ±2 秒（AetherEngine 的上限），字幕 ±5 秒（原版都是 ±5 秒）。
-// 调节面板不垫整块玻璃（`PlayerGlassPanel`）：滑杆、按钮和数值胶囊本身已带玻璃，且调字幕延迟时不能被整块玻璃挡住画面字幕。
+// 修改：用相对步长调整当前条目的延迟。
 //
 
 import SwiftUI
 
 @MainActor
-struct PlaybackAdjustmentSupplement {
-
+struct PlaybackAdjustmentSupplement: @MainActor VideoPlayerSupplement {
     let id: String
     let displayTitle: String
-    let value: (MediaSession) -> Binding<Double>
-    let range: ClosedRange<Double>
-    let step: Double
-    let presets: [Double]
-    let resetValue: Double
-    let formatValue: (Double) -> String
-    /// 打开这个面板时是否抬高容器避让有效画面底部的字幕，见 `VideoPlayerSupplement.avoidsBottomSubtitles`。
-    var avoidsBottomSubtitles: Bool = false
+    let offset: ReferenceWritableKeyPath<MediaPlayerItem, Duration>
+    let range: ClosedRange<Duration>
+    var avoidsBottomSubtitles = false
+    var advanceWarning: String?
 
     var preferredFocusID: String {
-        "\(VideoPlayer.ViewState.Focus.supplementContent(id)).slider"
+        "\(VideoPlayer.ViewState.Focus.supplementContent(id)).fine"
     }
-}
 
-extension PlaybackAdjustmentSupplement: @MainActor VideoPlayerSupplement {
+    var resetFocusID: String {
+        "\(VideoPlayer.ViewState.Focus.supplementContent(id)).reset"
+    }
+
+    /// 面板正中显示的当前值；正负号与步进按钮用同样的写法。
+    func valueText(for item: MediaPlayerItem) -> String {
+        let value = item[keyPath: offset]
+        if value < .zero { return "−\((.zero - value).formatted(.playbackOffset))" }
+        return (value > .zero ? "+" : "") + value.formatted(.playbackOffset)
+    }
+
+    // 每次按下都读当前值，连续点击无需等待下一次界面刷新。
+    func adjust(_ item: MediaPlayerItem, by delta: Duration) {
+        item[keyPath: offset] = (item[keyPath: offset] + delta).clamped(to: range)
+    }
+
+    func reset(_ item: MediaPlayerItem) {
+        item[keyPath: offset] = .zero
+    }
 
     var body: some View {
         AdjustmentView(supplement: self)
     }
 
     private struct AdjustmentView: PresentationView {
-
-        @AdaptiveLayout
-        private var viewLayout
-
-        @Environment(VideoPlayer.ViewState.self)
-        private var viewState
-
-        @Environment(MediaSession.self)
-        private var mediaSession
+        @AdaptiveLayout private var viewLayout
+        @Environment(VideoPlayer.ViewState.self) private var viewState
+        @Environment(MediaSession.self) private var mediaSession
 
         let supplement: PlaybackAdjustmentSupplement
 
+        @ViewBuilder
         private var content: some View {
-            // 调节面板不垫整块玻璃：按钮、滑杆和数值胶囊本身已带玻璃，且调字幕延迟时整块玻璃会压住画面字幕。
-            PlaybackAdjustmentSlider(
-                value: supplement.value(mediaSession),
-                title: supplement.displayTitle,
-                range: supplement.range,
-                step: supplement.step,
-                presets: supplement.presets,
-                resetValue: supplement.resetValue,
-                formatValue: supplement.formatValue,
-                focusID: supplement.preferredFocusID
-            )
-            .frame(maxWidth: viewLayout.isLarge ? 1200 : 700)
-            .frame(maxWidth: .infinity)
-            .edgePadding(.horizontal)
-            .padding(.vertical, viewLayout.isLarge ? 24 : 12)
-            .padding(.leading, viewState.supplementInsets.leading)
-            .padding(.trailing, viewState.supplementInsets.trailing)
-            // 避让字幕的面板（字幕延迟）要贴着标签行下面排，才能整块上移；其余面板保持原来的居中。
-            .scrollIfLargerThanContainer(alignment: supplement.avoidsBottomSubtitles ? .top : .center)
-            .padding(.bottom, viewState.supplementInsets.bottom)
+            if let item = mediaSession.playbackItem {
+                PlaybackAdjustmentButtons(supplement: supplement, item: item)
+                    .frame(maxWidth: .infinity)
+                    // 和简介面板同一高度、同一间距。
+                    .padding(.top, viewLayout.isLarge ? PlayerPanelLayout.tabGap : 12)
+                    .padding(.bottom, 12)
+                    .padding(.leading, max(viewLayout.horizontalEdgePadding, viewState.supplementInsets.leading))
+                    .padding(.trailing, max(viewLayout.horizontalEdgePadding, viewState.supplementInsets.trailing))
+                    .scrollIfLargerThanContainer(alignment: supplement.avoidsBottomSubtitles ? .top : .center)
+                    .padding(.bottom, viewState.supplementInsets.bottom)
+            }
         }
 
-        var standardView: some View {
-            content
-        }
+        var standardView: some View { content }
 
-        var largeView: some View {
-            content
-                .focusSection()
-        }
+        var largeView: some View { content.focusSection() }
     }
 }
 
 extension PlaybackAdjustmentSupplement {
+    static let audioOffset = Self(
+        id: "PlaybackAdjustment-audioOffset",
+        displayTitle: L10n.audioDelay,
+        offset: \.audioOffset,
+        range: .seconds(-AetherPlayer.audioOffsetLimit) ... .seconds(AetherPlayer.audioOffsetLimit),
+        avoidsBottomSubtitles: true
+    )
 
-    static var audioOffset: Self {
-        offset(
-            id: "PlaybackAdjustment-audioOffset",
-            title: L10n.audioDelay,
-            keyPath: \.audioOffset,
-            limit: AetherPlayer.audioOffsetLimit
-        )
-    }
+    static let subtitleOffset = Self(
+        id: "PlaybackAdjustment-subtitleOffset",
+        displayTitle: L10n.subtitleDelay,
+        offset: \.subtitleOffset,
+        range: .seconds(-AetherPlayer.subtitleOffsetLimit) ... .seconds(AetherPlayer.subtitleOffsetLimit),
+        avoidsBottomSubtitles: true,
+        advanceWarning: "字幕提前时，内嵌字幕会多用约一倍流量"
+    )
 
-    static var subtitleOffset: Self {
-        offset(
-            id: "PlaybackAdjustment-subtitleOffset",
-            title: L10n.subtitleDelay,
-            keyPath: \.subtitleOffset,
-            limit: AetherPlayer.subtitleOffsetLimit,
-            // 调字幕延迟要盯着画面上的字幕看，按实际画面比例整体抬高（见 `PlayerPanelLayout.subtitleAvoidanceExtraHeight`）。
-            avoidsBottomSubtitles: true
-        )
-    }
-
-    static var secondarySubtitleOffset: Self {
-        offset(
-            id: "PlaybackAdjustment-secondarySubtitleOffset",
-            title: L10n.secondarySubtitleDelay,
-            keyPath: \.secondarySubtitleOffset,
-            limit: AetherPlayer.subtitleOffsetLimit
-        )
-    }
-
-    private static func offset(
-        id: String,
-        title: String,
-        keyPath: ReferenceWritableKeyPath<MediaPlayerItem, Duration>,
-        limit: Double,
-        avoidsBottomSubtitles: Bool = false
-    ) -> Self {
-        Self(
-            id: id,
-            displayTitle: title,
-            value: { mediaSession in
-                Binding(
-                    get: { Double((mediaSession.playbackItem?[keyPath: keyPath] ?? .zero).microseconds) / 1000 },
-                    set: { mediaSession.playbackItem?[keyPath: keyPath] = .milliseconds(Int64($0.rounded())) }
-                )
-            },
-            range: -limit * 1000 ... limit * 1000,
-            step: 50,
-            presets: [-1000, -500, 0, 500, 1000],
-            resetValue: 0,
-            formatValue: { value in
-                Duration.milliseconds(Int64(value.rounded()))
-                    .formatted(.playbackOffset)
-            },
-            avoidsBottomSubtitles: avoidsBottomSubtitles
-        )
-    }
+    static let secondarySubtitleOffset = Self(
+        id: "PlaybackAdjustment-secondarySubtitleOffset",
+        displayTitle: L10n.secondarySubtitleDelay,
+        offset: \.secondarySubtitleOffset,
+        range: subtitleOffset.range
+    )
 }

@@ -72,6 +72,26 @@ class SharedBuildConfigurationTests(unittest.TestCase):
                         self.assertEqual(targets[name]["MARKETING_VERSION"], "9.8.7")
                     self.assertEqual(targets["MoviePilot-TV-Tests"]["MARKETING_VERSION"], "1.0")
 
+    def test_release_enables_thin_lto_stripping_and_disables_coverage(self):
+        release = current_settings("Release")
+        for name in ("MoviePilot-TV", "MoviePilot-TV-TopShelf"):
+            with self.subTest(target=name):
+                target = release[name]
+                self.assertEqual(target["ENABLE_CODE_COVERAGE"], "NO")
+                self.assertEqual(target["CLANG_COVERAGE_MAPPING"], "NO")
+                self.assertEqual(target["DEPLOYMENT_POSTPROCESSING"], "YES")
+                self.assertEqual(target["SWIFT_LTO"], "YES_THIN")
+                self.assertEqual(target["LLVM_LTO"], "YES_THIN")
+
+        for configuration in ("Debug", "Testing"):
+            targets = current_settings(configuration)
+            for name in ("MoviePilot-TV", "MoviePilot-TV-TopShelf"):
+                with self.subTest(configuration=configuration, target=name):
+                    target = targets[name]
+                    self.assertEqual(target.get("DEPLOYMENT_POSTPROCESSING", "NO"), "NO")
+                    self.assertNotIn(target.get("SWIFT_LTO"), ("YES", "YES_THIN"))
+                    self.assertNotIn(target.get("LLVM_LTO"), ("YES", "YES_THIN"))
+
 
 if __name__ == "__main__":
     unittest.main()

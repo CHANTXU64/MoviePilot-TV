@@ -100,6 +100,15 @@ extension View {
     }
 }
 
+extension View {
+
+    /// 不垫玻璃、直接写在画面上的字：白字加投影，亮画面上也看得清。
+    func playerOverlayText() -> some View {
+        foregroundStyle(.white)
+            .shadow(color: .black.opacity(0.6), radius: 6, y: 1)
+    }
+}
+
 /// 纯占位用的玻璃底（无前景语义内容，如海报缺图占位）。有文字或图标时改用 `.playerGlass(in:)`。
 struct PlayerGlassBackground<S: InsettableShape>: View {
 
@@ -129,26 +138,13 @@ enum PlayerPanelLayout {
     static let tabTopInset: CGFloat = 20
     /// 标签一行的高度（玻璃胶囊按钮：body 字一行，上下各留 12）。
     static let tabHeight: CGFloat = 60
-    /// 16:9 全幅、默认字号下字幕延迟面板额外撑高的基准量，让面板内容整块抬到画面字幕上方。
-    ///
-    /// 内容贴标签行下面排（`scrollIfLargerThanContainer(alignment: .top)`），所以撑高多少就上移多少：
-    /// 容器高 446 + 114.5 = 560.5（顶边 519.5），内容落在 623.5–886；两行字幕顶约 928，中间留 42 点。
-    /// 宽银幕片源（2.39:1 等）在此基础上再叠加字幕底边相对全屏基准的上移量，见 `subtitleAvoidanceExtraHeight`。
-    static let subtitleOffsetExtraHeight: CGFloat = 114.5
 
-    /// 字幕延迟面板按实际视频画面额外撑高的量（点），让面板内容整块抬到有效画面底部的字幕上方。
-    ///
-    /// - 全幅 16:9、4:3 以及还没读到画面尺寸（`.zero`）时，返回基准量 `subtitleOffsetExtraHeight`。
-    /// - 宽银幕片源（如 2.39:1）下有效画面更矮，字幕按 Apple TV 行为留在有效画面底边内侧
-    ///   （`TextSubtitleLayer` 距有效画面底边 `SubtitleAnchor.verticalPaddingFraction`），这里把字幕底边相对
-    ///   全屏基准多抬出的距离一并加上，使面板底边与两行字幕保持同样的留白；最终容器高度由调用方钳位在可用高度内。
+    /// 延迟面板在全幅画面用常规高度。宽银幕字幕留在有效画面内，面板跟随字幕底边等距上移。
     static func subtitleAvoidanceExtraHeight(
         in viewportSize: CGSize,
         videoSize: CGSize
     ) -> CGFloat {
-        guard viewportSize.width > 0, viewportSize.height > 0 else {
-            return subtitleOffsetExtraHeight
-        }
+        guard viewportSize.width > 0, viewportSize.height > 0 else { return 0 }
 
         let bounds = CGRect(origin: .zero, size: viewportSize)
         let videoFrame = VideoPlayer.VideoLayout(
@@ -158,10 +154,9 @@ enum PlayerPanelLayout {
 
         let baselineSubtitleBottom = viewportSize.height * (1 - SubtitleAnchor.verticalPaddingFraction)
         let actualSubtitleBottom = videoFrame.maxY - videoFrame.height * SubtitleAnchor.verticalPaddingFraction
-        let letterboxShift = max(0, baselineSubtitleBottom - actualSubtitleBottom)
-
-        return subtitleOffsetExtraHeight + letterboxShift
+        return max(0, baselineSubtitleBottom - actualSubtitleBottom)
     }
+
     /// 简介面板里海报的高度：标题两行、简介三行加信息行正好放得下，面板高度不随文字变。
     static let infoPosterHeight: CGFloat = 226
     static let infoPanelHeight: CGFloat = infoPosterHeight + padding * 2
@@ -242,8 +237,11 @@ struct PlayerGlassControl<S: InsettableShape, Label: View>: View {
     }
 }
 
-/// 有文字的玻璃胶囊按钮：面板标签、「从头播放」、「跳过片头」、偏移调整的预设值等。
+/// 有文字的玻璃胶囊按钮：面板标签、「从头播放」、「跳过片头」、延迟调节等。
 struct PlayerGlassCapsuleButtonStyle: ButtonStyle {
+
+    /// 一排短标签要等宽时给最小宽度，左右留白随之收窄。
+    var minWidth: CGFloat?
 
     func makeBody(configuration: Configuration) -> some View {
         PlayerGlassControl(shape: Capsule(), isPressed: configuration.isPressed, focusedScale: 1.06) {
@@ -252,25 +250,9 @@ struct PlayerGlassCapsuleButtonStyle: ButtonStyle {
                 .fontWeight(.semibold)
                 .lineLimit(1)
                 .symbolRenderingMode(.monochrome)
-                .padding(.horizontal, 28)
+                .padding(.horizontal, minWidth == nil ? 28 : 10)
                 .padding(.vertical, 12)
-                .frame(minHeight: ViewLayout.platformDefault.controlMinimumSize)
-        }
-    }
-}
-
-/// 只有图标的玻璃圆形按钮，尺寸同工具栏按钮。
-struct PlayerGlassCircleButtonStyle: ButtonStyle {
-
-    func makeBody(configuration: Configuration) -> some View {
-        let size = ViewLayout.platformDefault.toolbarButtonSize
-
-        PlayerGlassControl(shape: Circle(), isPressed: configuration.isPressed) {
-            configuration.label
-                .labelStyle(.iconOnly)
-                .font(.system(size: ViewLayout.platformDefault.toolbarIconSize, weight: .semibold))
-                .symbolRenderingMode(.monochrome)
-                .frame(width: size, height: size)
+                .frame(minWidth: minWidth, minHeight: ViewLayout.platformDefault.controlMinimumSize)
         }
     }
 }
@@ -280,11 +262,8 @@ extension ButtonStyle where Self == PlayerGlassCapsuleButtonStyle {
     static var playerGlass: PlayerGlassCapsuleButtonStyle {
         PlayerGlassCapsuleButtonStyle()
     }
-}
 
-extension ButtonStyle where Self == PlayerGlassCircleButtonStyle {
-
-    static var playerGlassCircle: PlayerGlassCircleButtonStyle {
-        PlayerGlassCircleButtonStyle()
+    static func playerGlass(minWidth: CGFloat) -> PlayerGlassCapsuleButtonStyle {
+        PlayerGlassCapsuleButtonStyle(minWidth: minWidth)
     }
 }

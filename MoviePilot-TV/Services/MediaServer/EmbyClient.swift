@@ -58,24 +58,13 @@ struct EmbyClient {
   private let session: URLSession
 
   init(
-    baseURL: URL, apiKey: String, deviceID: String = EmbyClient.installDeviceID,
+    baseURL: URL, apiKey: String, deviceID: String = PlaybackDevice.id,
     session: URLSession = MediaServerHTTP.sharedSession
   ) {
     self.baseURL = baseURL
     self.apiKey = apiKey
     self.deviceID = deviceID
     self.session = session
-  }
-
-  private static let deviceIDKey = "embyDeviceID"
-
-  /// 每次安装固定的设备 ID，让 Emby 把同一台 Apple TV 识别为同一个设备。
-  static var installDeviceID: String {
-    let defaults = UserDefaults.standard
-    if let existing = defaults.string(forKey: deviceIDKey), !existing.isEmpty { return existing }
-    let created = UUID().uuidString
-    defaults.set(created, forKey: deviceIDKey)
-    return created
   }
 
   // MARK: - 地址
@@ -138,23 +127,8 @@ struct EmbyClient {
 
     // 绝对地址只接受 http(s) 且主机非空，原样使用（不改路径和 query，也不带本机密钥）。
     // `URL(string:)` 对非法字符会编码或返回 nil，不会像 percentEncodedPath 的 setter 那样 trap。
-    if let absolute = URL(string: raw), let scheme = absolute.scheme?.lowercased() {
-      guard scheme == "http" || scheme == "https", let host = absolute.host, !host.isEmpty else {
-        return nil
-      }
-      return absolute
-    }
-
-    // 协议相对地址（`//host/...`）会解析到别的主机；不能把本机密钥带过去。
-    guard !raw.hasPrefix("//") else { return nil }
-    let rootString = baseURL.absoluteString.hasSuffix("/") ? baseURL.absoluteString : baseURL.absoluteString + "/"
-    guard let root = URL(string: rootString) else { return nil }
-    // 去掉开头的 `/`，否则按主机根解析会丢掉配置地址里的反代前缀。
-    let relativeString = raw.hasPrefix("/") ? String(raw.dropFirst()) : raw
-    guard let relative = URL(string: relativeString, relativeTo: root) else { return nil }
-    let resolved = relative.absoluteURL
-    // 相对路径解析结果必须仍在同一台服务器上（例如 `/http://other/...` 去掉 `/` 后会换主机），不能把本机密钥带出去。
-    guard MediaServerBaseURL.Origin(resolved) == MediaServerBaseURL.Origin(baseURL) else { return nil }
+    if URL(string: raw)?.scheme != nil { return MediaServerBaseURL.httpURL(raw) }
+    guard let resolved = MediaServerBaseURL.resolve(raw, under: baseURL) else { return nil }
     guard var components = URLComponents(url: resolved, resolvingAgainstBaseURL: false) else {
       return nil
     }
@@ -206,10 +180,22 @@ struct EmbyClient {
     }
   }
 
+  /// 分段列表必须完整，跳过无法解码的项会改变后续段的位置。
+  func additionalParts(itemID: String, userID: String) async throws -> [EmbyItem] {
+    let data = try await send(
+      url(["Videos", itemID, "AdditionalParts"], query: ["UserId": userID]), timeout: Self.quickTimeout)
+    return try await Self.decode(AdditionalParts.self, from: data).items
+  }
+
+  nonisolated private struct AdditionalParts: Decodable, Sendable {
+    let items: [EmbyItem]
+    enum CodingKeys: String, CodingKey { case items = "Items" }
+  }
+
   /// 一次读多个条目（首页「最近添加」看哪些刮到了外部编号）。不在这台服务器上的不返回。
   func items(ids: [String], userID: String, timeout: TimeInterval? = nil) async throws -> [EmbyItem] {
     let data = try await send(
-      url(["Users", userID, "Items"], query: ["Ids": ids.joined(separator: ","), "Fields": "ProviderIds"]),
+      url(["Users", userID, "Items"], query: ["Ids": ids.joined(separator: ","), "Fields": "ProviderIds,DateCreated"]),
       timeout: timeout)
     return try await Self.decode(EmbyItemsPage.self, from: data).items
   }
@@ -223,8 +209,8 @@ struct EmbyClient {
     withAnyProviderID keys: [String], type: String?, userID: String, includingMediaSources: Bool = false,
     timeout: TimeInterval? = nil
   ) async throws -> [EmbyItem] {
-    let fields =
-      includingMediaSources ? "ProviderIds,Overview,PremiereDate,MediaSources" : "ProviderIds,Overview,PremiereDate"
+    // 列表只返回显式请求的分卷数量，单条目查询则默认带上。
+    let fields = "ProviderIds,Overview,PremiereDate,PartCount" + (includingMediaSources ? ",MediaSources" : "")
     let data = try await send(
       url(
         ["Users", userID, "Items"],
@@ -249,20 +235,20 @@ struct EmbyClient {
         ["Shows", seriesID, "Episodes"],
         query: [
           "UserId": userID, "IsMissing": "false",
-          "Fields": "ProviderIds,Path,PremiereDate,Overview,UserDataLastPlayedDate",
+          "Fields": "ProviderIds,Path,PremiereDate,Overview,UserDataLastPlayedDate,PartCount",
         ]))
     return try await Self.decode(EmbyItemsPage.self, from: data).items
   }
 
   /// 声明任何视频都可以直接播放（播放器直连原文件），并关闭重新封装和转码，
   /// Emby 不会为此启动转码任务。
-  func playbackInfo(itemID: String, userID: String) async throws -> EmbyPlaybackInfo {
+  func playbackInfo(itemID: String, userID: String, isPlayback: Bool = true) async throws -> EmbyPlaybackInfo {
     let bitrate = "200000000"
     let target = try url(
       ["Items", itemID, "PlaybackInfo"],
       query: [
         "UserId": userID,
-        "IsPlayback": "true",
+        "IsPlayback": isPlayback ? "true" : "false",
         "AutoOpenLiveStream": "false",
         "MaxStreamingBitrate": bitrate,
         "EnableDirectPlay": "true",
@@ -356,13 +342,6 @@ struct EmbyClient {
 
   private static let encoder = JSONEncoder()
 
-  /// 证书和加密连接问题：地址是通的，换地址重试不会好，要换证书或改用别的地址。
-  private static let certificateErrors: Set<URLError.Code> = [
-    .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
-    .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid, .clientCertificateRejected,
-    .clientCertificateRequired,
-  ]
-
   private static let clientVersion = AppVersionInfo.currentAppVersion()
     .trimmingCharacters(in: CharacterSet(charactersIn: "v"))
 
@@ -402,7 +381,7 @@ struct EmbyClient {
     } catch let error as URLError {
       if error.code == .cancelled { throw CancellationError() }
       if let failure = redirect.failure(on: error) { throw EmbyClientError.untrustedRedirect(failure) }
-      if Self.certificateErrors.contains(error.code) { throw EmbyClientError.certificate }
+      if MediaServerHTTP.certificateErrors.contains(error.code) { throw EmbyClientError.certificate }
       throw EmbyClientError.unreachable(
         transportSecurity: error.code == .appTransportSecurityRequiresSecureConnection)
     }

@@ -16,7 +16,7 @@ enum MediaLibraryAppLink {
   static func isSupported(serverType: MediaServerType?) -> Bool {
     guard let serverType else { return true }
     switch serverType {
-    case .jellyfin, .trimemedia, .ugreen, .zspace:
+    case .jellyfin, .trimemedia, .ugreen, .zspace, .vyo:
       return false
     default:
       return true
@@ -103,6 +103,8 @@ enum MediaLibraryAppLink {
       return .failure("绿联 NAS 暂不支持在 tvOS 打开媒体")
     case .zspace:
       return .failure("极空间 NAS 暂不支持在 tvOS 打开媒体")
+    case .vyo:
+      return .failure("Vyo 暂不支持在 tvOS 打开媒体")
     default:
       // 处理未来未知的服务器类型（serverType.rawValue）
       return .failure("未知的媒体服务器类型\(serverType.map { "（\($0.rawValue)）" } ?? "")暂不支持在 tvOS 打开媒体")
@@ -151,6 +153,8 @@ extension MediaLibraryAppLink {
   static func serverType(named name: String?, in servers: [MediaServerConf]) -> MediaServerType? {
     let enabled = servers.filter(\.isEnabled)
     let candidates = name.map { name in enabled.filter { $0.name == name } } ?? enabled
+    // 类型是入口身份的一部分：纯空白类型没有可用模块，但仍可能保有旧入库记录。
+    // 没有 item.server 时不能把它过滤掉再猜成另一种类型，否则深链可能落到同号的别的影片。
     let types = Set(candidates.map { $0.type.lowercased() })
     guard types.count == 1, let type = types.first else { return nil }
     return MediaServerType(rawValue: type)

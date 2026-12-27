@@ -8,7 +8,8 @@
 // 本文件改自 Swiftfin：Shared/Extensions/FormatStyle.swift（只保留播放器用到的格式）
 // Modifications for MoviePilot-TV are also licensed under MPL-2.0.
 //
-// 修改：只保留播放器用到的格式；格式类型标为 `nonisolated`（工程默认 MainActor 隔离）。
+// 修改：只保留播放器用到的格式；格式类型标为 `nonisolated`（工程默认 MainActor 隔离）；
+// 码率是整数时不带「.0」。
 //
 
 import Foundation
@@ -94,7 +95,7 @@ nonisolated struct IntBitRateFormatStyle: FormatStyle {
             unitIndex += 1
         }
 
-        let formattedValue = String(format: "%.1f", adjustedValue)
+        let formattedValue = adjustedValue.formatted(.number.precision(.fractionLength(0 ... 1)))
 
         return "\(formattedValue) \(units[unitIndex])"
     }

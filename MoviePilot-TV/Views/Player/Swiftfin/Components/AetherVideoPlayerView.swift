@@ -29,8 +29,30 @@ struct AetherVideoPlayerView: View {
             .scaleEffect(layout.renderScale)
             .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
             .overlay {
-                if let snapshot = player.subtitles.snapshot {
-                    TextSubtitleOverlay(snapshot: snapshot, videoLayout: layout, reportCaptions: nil)
+                if let renderer = player.assRenderer, player.isRenderingASSSubtitle {
+                    GeometryReader { geometry in
+                        let frame = layout.videoFrame(in: CGRect(origin: .zero, size: geometry.size))
+                        let caption = player.subtitles.snapshot?.text ?? ""
+                        ASSSubtitleLayer(
+                            renderer: renderer,
+                            storageSize: player.videoStorageSize,
+                            pixelAspect: player.videoPixelAspect,
+                            time: { player.assSubtitleTime },
+                            isPlaying: player.isPlaying && scenePhase == .active,
+                            isVisible: scenePhase == .active
+                        )
+                        .frame(width: frame.width, height: frame.height)
+                        .position(x: frame.midX, y: frame.midY)
+                        .id(ObjectIdentifier(renderer))
+                        .allowsHitTesting(false)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(caption)
+                        .accessibilityHidden(caption.isEmpty)
+                    }
+                } else if let snapshot = player.subtitles.snapshot {
+                    TextSubtitleOverlay(
+                        snapshot: snapshot, videoLayout: layout, profileID: player.subtitleStyle.profileID, reportCaptions: nil
+                    )
                 }
             }
             .modifier(

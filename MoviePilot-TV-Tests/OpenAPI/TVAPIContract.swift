@@ -42,6 +42,7 @@ enum TVAPIResponseKind: Equatable {
   case moviePilotEnvelope
   case raw
   case sse
+  case binary
   case image
   case opaqueJSON
 }
@@ -374,14 +375,15 @@ enum TVAPIContractCatalog {
     items.append(contentsOf: systemOperations)
     items.append(contentsOf: dashboardOperations)
     items.append(contentsOf: mediaOperations)
+    items.append(contentsOf: playbackOperations(backendVersion: backendVersion))
     items.append(contentsOf: mediaMappingOperations(backendVersion: backendVersion))
     items.append(contentsOf: discoverOperations(backendVersion: backendVersion))
     items.append(contentsOf: personOperations)
     items.append(contentsOf: searchOperations(backendVersion: backendVersion))
     items.append(contentsOf: downloadOperations(backendVersion: backendVersion))
-    items.append(contentsOf: transferOperations)
+    items.append(contentsOf: transferOperations(backendVersion: backendVersion))
     items.append(contentsOf: siteOperations)
-    items.append(contentsOf: subscribeOperations)
+    items.append(contentsOf: subscribeOperations(backendVersion: backendVersion))
     items.append(contentsOf: imageOperations)
     return items
   }
@@ -633,6 +635,138 @@ enum TVAPIContractCatalog {
         coverage: read
       ),
     ]
+  }
+
+  private static func playbackOperations(backendVersion: String?) -> [TVAPIOperation] {
+    let version = BackendVersion(backendVersion)
+    var operations: [TVAPIOperation] = []
+    if version.confirmedSupports(EmbyAccountBinding.minimumVersion) {
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/account-bindings",
+        requiredResponse: [
+          TVAPIFields.field("server", .string, required: true),
+          TVAPIFields.field("server_type", .string, required: true),
+          TVAPIFields.field("status", .string, required: true),
+        ],
+        dependedResponse: [
+          TVAPIFields.field("remote_username", .string),
+          TVAPIFields.field("updated_at", .integer),
+        ],
+        coverage: [.urlProtocol, .unitDecoding]))
+    }
+    if version.supportsReading(InAppPlaybackAvailability.libraryBrowseMinimumVersion) {
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/library",
+        query: [
+          TVAPIParam.query("server", alwaysSent: true), TVAPIParam.query("hidden", alwaysSent: true, type: .boolean),
+        ],
+        requiredResponse: [TVAPIFields.field("id", .flexibleString)],
+        dependedResponse: [
+          TVAPIFields.field("name", .string), TVAPIFields.field("type", .string),
+          TVAPIFields.field("item_count", .integer), TVAPIFields.field("server_type", .string),
+          TVAPIFields.field("server_id", .string), TVAPIFields.field("item_id", .flexibleString),
+          TVAPIFields.field("link", .string), TVAPIFields.field("image", .string),
+          TVAPIFields.field("image_list", .array, itemType: .string),
+          TVAPIFields.field("use_cookies", .boolean),
+        ],
+        coverage: [.urlProtocol, .unitDecoding]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/browse",
+        query: [
+          TVAPIParam.query("server", alwaysSent: true), TVAPIParam.query("library_id", alwaysSent: true),
+          TVAPIParam.query("parent_id"), TVAPIParam.query("item_type"), TVAPIParam.query("genre"),
+          TVAPIParam.query("year", type: .integer), TVAPIParam.query("played_filter"),
+          TVAPIParam.query("sort_by", alwaysSent: true), TVAPIParam.query("sort_order", alwaysSent: true),
+          TVAPIParam.query("keyword"),
+          TVAPIParam.query("start_index", alwaysSent: true, type: .integer),
+          TVAPIParam.query("limit", alwaysSent: true, type: .integer),
+        ],
+        dependedResponse: [
+          TVAPIFields.field("items", .array, itemType: .object), TVAPIFields.field("total_count", .integer),
+          TVAPIFields.field("has_more", .boolean),
+        ],
+        coverage: [.urlProtocol, .unitDecoding],
+        notes: ">= v3.2.10；next_start_index 从 v3.3.6 起才有，缺失时按 start_index + limit 推进"))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/filters",
+        query: [TVAPIParam.query("server", alwaysSent: true), TVAPIParam.query("library_id", alwaysSent: true)],
+        dependedResponse: [
+          TVAPIFields.field("genres", .array, itemType: .string), TVAPIFields.field("years", .array, itemType: .integer),
+        ],
+        coverage: [.urlProtocol, .unitDecoding]))
+    }
+    if version.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
+      let target = [TVAPIParam.query("itemid", alwaysSent: true), TVAPIParam.query("server", alwaysSent: true)]
+      let required = [TVAPIFields.field("title", .string, required: true)]
+      let browse = [
+        TVAPIFields.field("item_id", .string), TVAPIFields.field("item_type", .string),
+        TVAPIFields.field("server", .string), TVAPIFields.field("server_type", .string),
+        TVAPIFields.field("season_id", .string), TVAPIFields.field("series_id", .string),
+        TVAPIFields.field("season_number", .integer), TVAPIFields.field("episode_number", .integer),
+        TVAPIFields.field("premiere_date", .string), TVAPIFields.field("series_name", .string),
+        TVAPIFields.field("overview", .string), TVAPIFields.field("rating", .number),
+        TVAPIFields.field("duration_ms", .integer), TVAPIFields.field("resume_position_ms", .integer),
+        TVAPIFields.field("played", .boolean),
+      ]
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/detail", query: target, requiredResponse: required,
+        dependedResponse: browse + [
+          TVAPIFields.field("tmdb_id", .string), TVAPIFields.field("tvdb_id", .string),
+          TVAPIFields.field("imdb_id", .string), TVAPIFields.field("douban_id", .string),
+          TVAPIFields.field("official_rating", .string), TVAPIFields.field("can_play", .boolean),
+          TVAPIFields.field("part_count", .integer), TVAPIFields.field("parts", .array, itemType: .object),
+          TVAPIFields.field("media_sources", .array, itemType: .object), TVAPIFields.field("chapters", .array, itemType: .object),
+        ], coverage: [.urlProtocol, .unitDecoding]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/stream-info", query: target + [TVAPIParam.query("media_source_id")],
+        requiredResponse: [TVAPIFields.field("item_id", .string, required: true),
+          TVAPIFields.field("content_url", .string, required: true)],
+        dependedResponse: [
+          TVAPIFields.field("server", .string), TVAPIFields.field("server_type", .string),
+          TVAPIFields.field("media_source_id", .string), TVAPIFields.field("media_type", .string),
+          TVAPIFields.field("play_session_id", .string), TVAPIFields.field("progress_sync_mode", .string),
+          TVAPIFields.field("playback_routes", .array, itemType: .object),
+          TVAPIFields.field("subtitles", .array, itemType: .object), TVAPIFields.field("chapters", .array, itemType: .object),
+        ], coverage: [.urlProtocol, .unitDecoding]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/stream", query: target + [TVAPIParam.query("media_source_id"), TVAPIParam.query("play_session_id")],
+        response: .binary, coverage: [.unitDecoding]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/stream-subtitle", query: target + [TVAPIParam.query("subtitle_id", alwaysSent: true)],
+        response: .binary, coverage: [.urlProtocol]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/chapter-image", query: target + [TVAPIParam.query("index", alwaysSent: true, type: .integer)],
+        response: .image, coverage: [.unitDecoding]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/seasons", query: target, requiredResponse: required,
+        dependedResponse: browse, coverage: [.urlProtocol, .unitDecoding]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/season-episodes", query: target + [
+          TVAPIParam.query("season_id"), TVAPIParam.query("season", type: .integer),
+        ], requiredResponse: required, dependedResponse: browse, coverage: [.urlProtocol, .unitDecoding]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/clients",
+        dependedResponse: [TVAPIFields.field("name", .string), TVAPIFields.field("type", .string)],
+        coverage: [.urlProtocol, .unitDecoding]))
+      let file = [TVAPIFields.field("server", .string, required: true), TVAPIFields.field("item_id", .string, required: true)]
+      operations.append(TVAPIOperationBuilder.mutation(
+        "POST", "/mediaserver/progress", body: file + [
+          TVAPIFields.field("media_source_id", .string), TVAPIFields.field("play_session_id", .string, alwaysSent: true),
+          TVAPIFields.field("client_id", .string, alwaysSent: true), TVAPIFields.field("device_name", .string, alwaysSent: true),
+          TVAPIFields.field("app_version", .string, alwaysSent: true), TVAPIFields.field("play_method", .string, alwaysSent: true),
+          TVAPIFields.field("event_name", .string, alwaysSent: true), TVAPIFields.field("state", .string, alwaysSent: true),
+          TVAPIFields.field("seq", .integer, alwaysSent: true), TVAPIFields.field("position_ms", .integer, alwaysSent: true),
+          TVAPIFields.field("duration_ms", .integer), TVAPIFields.field("is_paused", .boolean, alwaysSent: true),
+          TVAPIFields.field("audio_stream_index", .integer), TVAPIFields.field("subtitle_stream_index", .integer),
+        ], dependedResponse: [
+          TVAPIFields.field("reported", .boolean), TVAPIFields.field("needs_account_bind", .boolean),
+          TVAPIFields.field("play_session_id", .string),
+        ], coverage: [.urlProtocol, .unitDecoding]))
+      operations.append(TVAPIOperationBuilder.mutation(
+        "POST", "/mediaserver/played", body: file + [TVAPIFields.field("played", .boolean, required: true)],
+        coverage: [.urlProtocol, .unitDecoding]))
+    }
+    return operations
   }
 
   private static func mediaMappingOperations(backendVersion: String?) -> [TVAPIOperation] {
@@ -976,7 +1110,8 @@ enum TVAPIContractCatalog {
       TVAPIOperationBuilder.get("/download/clients", coverage: read),
       TVAPIOperationBuilder.get(
         "/download/",
-        query: [TVAPIParam.query("name", alwaysSent: true)],
+        // 下载管理页按下载器读；订阅页不传名称，读全部下载器的任务。
+        query: [TVAPIParam.query("name")],
         coverage: read
       ),
       TVAPIOperationBuilder.get(
@@ -1018,6 +1153,10 @@ enum TVAPIContractCatalog {
       ),
       TVAPIOperationBuilder.get(
         "/download/paths",
+        dependedResponse: [
+          TVAPIFields.field("download_path", .string),
+          TVAPIFields.field("save_path", .string),
+        ],
         coverage: [.liveReadOnly, .unitDecoding]
       ),
       TVAPIOperationBuilder.mutation(
@@ -1037,8 +1176,30 @@ enum TVAPIContractCatalog {
     ]
   }
 
-  private static var transferOperations: [TVAPIOperation] {
-    [
+  private static func transferOperations(backendVersion: String?) -> [TVAPIOperation] {
+    var items: [TVAPIOperation] = []
+    // 手动整理的媒体库目录自 v3.0.0 起由 `/storage/directories` 提供，只读 library 用途；
+    // 更早版本和版本读不出时走 `public/Directories`，不为它们登记这个 v3 接口。
+    if BackendVersionGate.isAvailableForReading(
+      since: "v3.0.0", version: BackendVersion(backendVersion))
+    {
+      items.append(
+        TVAPIOperationBuilder.get(
+          "/storage/directories",
+          query: [TVAPIParam.query("directory_type", alwaysSent: true)],
+          dependedResponse: [
+            TVAPIFields.field("storage", .string),
+            TVAPIFields.field("library_path", .string),
+            TVAPIFields.field("library_storage", .string),
+            TVAPIFields.field("transfer_type", .string),
+            TVAPIFields.field("scraping", .flexibleBool),
+            TVAPIFields.field("library_category_folder", .flexibleBool),
+            TVAPIFields.field("library_type_folder", .flexibleBool),
+          ],
+          coverage: [.liveReadOnly, .unitDecoding]
+        ))
+    }
+    items.append(contentsOf: [
       // 发起单集试看要求 v3.2.10。下载历史和整理队列用于跟踪目标集，登记方式同搜索批次。
       TVAPIOperationBuilder.get(
         "/history/download",
@@ -1125,7 +1286,8 @@ enum TVAPIContractCatalog {
         ],
         coverage: [.liveReadOnly, .urlProtocol, .unitDecoding]
       ),
-    ]
+    ])
+    return items
   }
 
   private static var siteOperations: [TVAPIOperation] {
@@ -1135,8 +1297,86 @@ enum TVAPIContractCatalog {
     ]
   }
 
-  private static var subscribeOperations: [TVAPIOperation] {
+  private static func subscribeOperations(backendVersion: String?) -> [TVAPIOperation] {
+    var items = baseSubscribeOperations
+    if BackendVersionGate.isAvailableForReading(
+      since: APIService.subscriptionActivityMinimumVersion, version: BackendVersion(backendVersion)
+    ) {
+      items.append(
+        TVAPIOperationBuilder.get(
+          "/subscribe/{subscription_id}/activity",
+          query: [
+            TVAPIParam.query("history", type: .boolean),
+            TVAPIParam.query("kind"),
+            TVAPIParam.query("before"),
+            TVAPIParam.query("limit", alwaysSent: true, type: .integer),
+          ],
+          pathParams: [TVAPIParam.path("subscription_id", type: .integer)],
+          coverage: [.urlProtocol, .unitDecoding]
+        ))
+    }
+    if BackendVersionGate.isAvailableForReading(
+      since: APIService.subscriptionCalendarMinimumVersion, version: BackendVersion(backendVersion)
+    ) {
+      items.append(
+        TVAPIOperationBuilder.get(
+          "/subscribe/calendar",
+          query: [
+            TVAPIParam.query("start", alwaysSent: true),
+            TVAPIParam.query("end", alwaysSent: true),
+            TVAPIParam.query("page", alwaysSent: true, type: .integer),
+            TVAPIParam.query("count", alwaysSent: true, type: .integer),
+          ],
+          coverage: [.urlProtocol, .unitDecoding]
+        ))
+    }
+    return items
+  }
+
+  private static var baseSubscribeOperations: [TVAPIOperation] {
     [
+      TVAPIOperationBuilder.get(
+        "/subscribe/files/{subscribe_id}",
+        pathParams: [TVAPIParam.path("subscribe_id", type: .integer)],
+        coverage: [.urlProtocol, .unitDecoding]
+      ),
+      // 标出订阅是谁加的，仅管理员。
+      TVAPIOperationBuilder.get(
+        "/user/",
+        requiredResponse: [TVAPIFields.field("name", .string, required: true)],
+        dependedResponse: [TVAPIFields.field("avatar", .string)],
+        coverage: [.urlProtocol, .unitDecoding]
+      ),
+      TVAPIOperationBuilder.get(
+        "/plugin/",
+        query: [TVAPIParam.query("state", alwaysSent: true)],
+        dependedResponse: [
+          TVAPIFields.field("plugin_name", .string),
+          TVAPIFields.field("plugin_icon", .string),
+        ],
+        coverage: [.urlProtocol, .unitDecoding]
+      ),
+      TVAPIOperationBuilder.get(
+        "/subscribe/history/{mtype}",
+        query: [
+          TVAPIParam.query("page", alwaysSent: true, type: .integer),
+          TVAPIParam.query("count", alwaysSent: true, type: .integer),
+        ],
+        pathParams: [TVAPIParam.path("mtype")],
+        requiredResponse: TVAPIFields.subscribeRequired,
+        dependedResponse: [
+          TVAPIFields.field("date", .string),
+          TVAPIFields.field("filter", .string),
+          TVAPIFields.field("start_episode", .integer),
+        ],
+        coverage: [.urlProtocol, .unitDecoding]
+      ),
+      TVAPIOperationBuilder.mutation(
+        "DELETE",
+        "/subscribe/history/{history_id}",
+        pathParams: [TVAPIParam.path("history_id", type: .integer)],
+        coverage: [.urlProtocol]
+      ),
       TVAPIOperationBuilder.get(
         "/subscribe/",
         requiredResponse: TVAPIFields.subscribeRequired,

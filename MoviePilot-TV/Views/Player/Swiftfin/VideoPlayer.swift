@@ -32,7 +32,8 @@ struct VideoPlayer: View {
 
     /// 引擎报告音频无法交付时的提示；起播遮挡期间先不出，揭开后再出（提示条在遮挡下面）。
     private var droppedAudioMessage: String? {
-        guard mediaSession.startupCover == nil, mediaSession.enginePlayer.hasDroppedAudio else { return nil }
+        guard !mediaSession.isPlayerCovered,
+              mediaSession.enginePlayer.hasDroppedAudio else { return nil }
         return mediaSession.enginePlayer.audioTracks.count > 1 ? L10n.audioDroppedWithTracks : L10n.audioDropped
     }
 
@@ -67,9 +68,31 @@ struct VideoPlayer: View {
 
             viewState.toastProxy.present(message, systemName: AppSymbol.playbackError, duration: Self.longToastDuration)
         }
+        .onChange(of: mediaSession.playbackNotice) { _, _ in
+            presentPlaybackNoticeIfPossible()
+        }
+        .onChange(of: mediaSession.interruptionMessage) { _, _ in
+            presentPlaybackNoticeIfPossible()
+        }
+        .onChange(of: mediaSession.isWaitingForFirstFrame) { _, _ in
+            presentPlaybackNoticeIfPossible()
+            viewState.revealInitialControlsIfNeeded()
+        }
+        .onAppear {
+            presentPlaybackNoticeIfPossible()
+        }
         .colorScheme(.dark)
         .ignoresSafeArea()
         .persistentSystemOverlays(.hidden)
         .toolbar(.hidden, for: .navigationBar)
+    }
+
+    /// 起播遮挡揭开后再显示提示，避免被遮挡盖住。
+    private func presentPlaybackNoticeIfPossible() {
+        guard !mediaSession.isPlayerCovered,
+              let message = mediaSession.consumePlaybackNotice()
+        else { return }
+        viewState.toastProxy.present(
+            message, systemName: AppSymbol.info, duration: Self.longToastDuration)
     }
 }

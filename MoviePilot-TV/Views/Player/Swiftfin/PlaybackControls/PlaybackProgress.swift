@@ -10,8 +10,9 @@
 //
 // 修改：
 // - 去掉 `Defaults`、`JellyfinAPI`；进度条不画章节刻度（Swiftfin 的设置项 `chapterSlider` 与章节遮罩一并去掉）。
-// - 去掉拖动进度时的预览图（`PreviewImageView` / `PreviewImageProvider`），只保留时间与进度。
+// - 拖动和快退快进只显示当前文件的缓存预览，未命中时保留时间。
 // - 快退快进中不接手指滑动（见 `ViewState.scan`）。
+// - 未就绪或不可跳转时保留进度条可聚焦（拖动与跳转动作各自守 `canSeek`），避免中间层退出焦点树导致起播或重载时焦点飘移。
 //
 
 import SwiftUI
@@ -33,6 +34,8 @@ extension VideoPlayer.PlaybackControls {
         @Toaster
         private var toaster: ToastProxy
 
+        var focus: FocusState<String?>.Binding?
+
         private var sliderHeight: CGFloat {
             isScrubbing ? 20 : 14
         }
@@ -43,7 +46,7 @@ extension VideoPlayer.PlaybackControls {
 
         private var currentProgress: Double? {
             guard isScrubbing,
-                  let runtime = mediaSession.item.runtime,
+                  let runtime = viewState.progressRuntime,
                   runtime > .zero
             else {
                 return nil
@@ -73,7 +76,7 @@ extension VideoPlayer.PlaybackControls {
             SliderContainer(
                 value: Bindable(viewState).scrubbedSeconds.map(
                     getter: {
-                        guard let runtime = mediaSession.item.runtime, runtime > .zero else { return 0 }
+                        guard let runtime = viewState.progressRuntime, runtime > .zero else { return 0 }
 
                         let seconds = $0.seconds
                         let runtimeSeconds = runtime.seconds
@@ -84,7 +87,7 @@ extension VideoPlayer.PlaybackControls {
                     setter: {
                         guard $0.isFinite else { return .zero }
 
-                        return (mediaSession.item.runtime ?? .zero) * (clamp($0, min: 0, max: 100) / 100)
+                        return (viewState.progressRuntime ?? .zero) * (clamp($0, min: 0, max: 100) / 100)
                     }
                 ),
                 total: 100,
@@ -98,10 +101,12 @@ extension VideoPlayer.PlaybackControls {
                     viewState.beginScrub()
                 }
             }
-            .sliderContainerStyle(.capsule(showsProgressWhenUnfocused: false))
+            .sliderContainerStyle(CapsuleSliderStyle(
+                showsProgressWhenUnfocused: false,
+                partRanges: viewState.progressTimeline?.ranges ?? []
+            ))
             .frame(height: sliderHeight)
             .foregroundStyle(mediaSession.canSeek ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
-            .disabled(!mediaSession.canSeek)
         }
 
         var body: some View {
@@ -111,12 +116,34 @@ extension VideoPlayer.PlaybackControls {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     videoPlayerSlider
+                        .overlay {
+                            if let frame = viewState.scrubPreview,
+                               let runtime = viewState.progressRuntime, runtime > .zero {
+                                GeometryReader { proxy in
+                                    let width = min(288, proxy.size.width)
+                                    let height = width * 9 / 16
+                                    let x = proxy.size.width * (viewState.scrubbedSeconds / runtime)
+                                    Image(decorative: frame, scale: 1)
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(width: width, height: height)
+                                        .background(.black)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(.white.opacity(0.8), lineWidth: 2))
+                                        .shadow(color: .black.opacity(0.55), radius: 10, y: 3)
+                                        .position(x: clamp(x, min: width / 2, max: proxy.size.width - width / 2),
+                                                  y: -height / 2 - 24)
+                                }
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                            }
+                        }
 
                     SplitTimeStamp()
                         .foregroundStyle(.white, Color.lightGray)
                 }
             }
-            .coordinatedFocus(ViewState.Focus.progress)
+            .coordinatedFocus(ViewState.Focus.progress, selection: focus)
         }
     }
 }

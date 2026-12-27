@@ -1,6 +1,12 @@
 import Foundation
 import UIKit
 
+extension PreparedPlayback {
+  var progressKey: PlaybackProgressKey {
+    PlaybackProgressKey(item, on: connection, versionItemID: versionSource.itemID)
+  }
+}
+
 /// 向媒体服务器发送播放状态上报和观看进度写回的队列。由协调器持有，所有播放会话共用，按排队顺序逐条发送：
 /// 同一次播放的开始、进度、停止、写回不会乱序（后发的停止先到，服务器后台就一直显示“正在播放”），
 /// 上一次播放的写回也不会晚于下一次播放的写回，把较新的续播点盖回旧值。
@@ -24,17 +30,24 @@ final class PlaybackReporter {
   }
 
   /// 上报针对的条目：同一台服务器、同一个服务器用户的同一个条目。
-  struct Item: Hashable {
-    let server: URL
-    let userID: String
+  nonisolated struct Item: Hashable, Sendable {
+    let identity: PlaybackReportingIdentity
     let itemID: String
+
+    @MainActor static func file(_ id: String, on connection: any MediaServerConnection) -> Self {
+      Self(identity: connection.reportingIdentity, itemID: id)
+    }
   }
 
   private struct Job {
     let sequence: Int
     let kind: Kind
     let item: Item
+    let update: Update?
+    let canSend: @MainActor () -> Bool
     let work: @MainActor () async -> Void
+
+    @MainActor var pendingUpdate: Update? { canSend() ? update : nil }
   }
 
   private struct Waiter {
@@ -44,7 +57,41 @@ final class PlaybackReporter {
   }
 
   private var pending: [Job] = []
-  private var runningSequence: Int?
+  private var running: Job?
+
+  struct Update {
+    let target: PlaybackProgressKey
+    let progress: WatchProgress
+    let measurement: PlaybackPart.Measurement?
+
+    /// 进度按写入目标共享，片长另由分段按实际片源核对。没有明确分卷归属时不复用片长。
+    @discardableResult
+    func apply(to item: inout ServerMediaItem, for key: PlaybackProgressKey) -> PlaybackPart.Measurement? {
+      guard target.sharesProgress(with: key, fileID: progress.itemID) else { return nil }
+      let matched = target == key && key.versionItemID != nil ? measurement : nil
+      item.record(progress, measurement: matched)
+      return matched
+    }
+  }
+
+  var hasPendingProgress: Bool {
+    running?.pendingUpdate != nil || pending.contains { $0.pendingUpdate != nil }
+  }
+
+  /// 播放器关闭后，停止上报仍可能在排队或等服务器确认。
+  func hasReports(for destination: PlaybackServer.Destination) -> Bool {
+    running?.item.identity.destination == destination || pending.contains { $0.item.identity.destination == destination }
+  }
+
+  var progressRead: PlaybackProgressRead {
+    var read = PlaybackProgressRead(scope: scope)
+    if let update = running?.pendingUpdate { read.include(update) }
+    for job in pending {
+      if let update = job.pendingUpdate { read.include(update) }
+    }
+    return read
+  }
+
   private var nextSequence = 0
   private var drainTask: Task<Void, Never>?
   private var waiters: [Waiter] = []
@@ -55,8 +102,12 @@ final class PlaybackReporter {
     self.scope = scope
   }
 
-  func enqueue(_ kind: Kind, for item: Item, _ work: @escaping @MainActor () async -> Void) {
-    guard scope.canContinue else { return }
+  func enqueue(
+    _ kind: Kind, for item: Item, update: Update? = nil, reports: PlaybackReporting? = nil,
+    _ work: @escaping @MainActor () async -> Void
+  ) {
+    let canSend = reports?.sendCheck() ?? { @MainActor @Sendable in true }
+    guard scope.canContinue, canSend() else { return }
     let superseded: Set<Kind>
     switch kind {
     case .start, .tracks: superseded = []
@@ -66,7 +117,7 @@ final class PlaybackReporter {
     if !superseded.isEmpty {
       pending.removeAll { $0.item == item && superseded.contains($0.kind) }
     }
-    pending.append(Job(sequence: nextSequence, kind: kind, item: item, work: work))
+    pending.append(Job(sequence: nextSequence, kind: kind, item: item, update: update, canSend: canSend, work: work))
     nextSequence += 1
     resumeFinishedWaiters()
     if drainTask == nil {
@@ -99,9 +150,12 @@ final class PlaybackReporter {
         break
       }
       let job = pending.removeFirst()
-      runningSequence = job.sequence
-      await job.work()
-      runningSequence = nil
+      if job.canSend() {
+        running = job
+        await job.work()
+        if scope.canContinue { scope.items.didReport(job.item, update: job.update) }
+      }
+      running = nil
       resumeFinishedWaiters()
     }
     drainTask = nil
@@ -112,13 +166,13 @@ final class PlaybackReporter {
     pending.removeAll()
     drainTask?.cancel()
     drainTask = nil
-    runningSequence = nil
+    running = nil
     resumeFinishedWaiters()
   }
 
   /// 队列先进先出：序号不大于 `sequence` 的都已发完或被丢弃，等价于正在发送的和排在最前的都比它新。
   private func isFinished(through sequence: Int) -> Bool {
-    if let runningSequence, runningSequence <= sequence { return false }
+    if let running, running.sequence <= sequence { return false }
     guard let first = pending.first else { return true }
     return first.sequence > sequence
   }
@@ -149,6 +203,22 @@ final class PlaybackReporter {
   private func resumeWaiter(_ id: UUID) {
     guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
     waiters.remove(at: index).continuation.resume()
+  }
+}
+
+extension PlaybackReporter.Update {
+  /// 条目和片源均取自正在播放的文件。是否允许发往服务器由写回入口检查。
+  init(for playback: PreparedPlayback, position: Double, viewingStart: Double, playerSeconds: Double?) {
+    let duration = playback.durationSeconds(playerSeconds: playerSeconds)
+    let completion = PlaybackResumePolicy.completionSeconds(
+      durationSeconds: duration, creditsStartSeconds: playback.stream.source.creditsStartSeconds)
+    // 从片尾续播时仍按通常的 90% 判断，避免刚打开就清掉续播点。
+    let reachedCredits = completion.map { viewingStart < $0 && position >= $0 } ?? false
+    let progress = WatchProgress(
+      itemID: playback.stream.item.id,
+      completed: reachedCredits || PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: duration),
+      positionSeconds: position, durationSeconds: duration, playedAt: Date())
+    self.init(target: playback.progressKey, progress: progress, measurement: playback.measurement(playerSeconds: playerSeconds))
   }
 }
 

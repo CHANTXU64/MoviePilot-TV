@@ -1,5 +1,14 @@
 import Foundation
 
+/// 已确定条目、版本和剧集上下文，尚未为任何一段构造播放载荷。
+struct PlaybackPlan: Sendable {
+  let connection: any MediaServerConnection
+  let selection: PlaybackSelection
+  var episode: QueuedEpisode?
+  var moviePilot: PlaybackMetadata?
+  var workTMDBID: Int?
+}
+
 /// 从媒体服务器条目准备一次播放：电影、单集直接播，整部剧接着看到的那一集播；按集播放时沿用集列表的 MoviePilot 信息。
 /// 播放协调器和单集对应都要用，放在这里避免两者互相依赖。
 @MainActor
@@ -12,31 +21,49 @@ enum PlaybackPreparation {
     var prewarm: PlaybackPrewarmState?
   }
 
-  /// 正式取流与显示信息并行。两边都用写回完成后现读的条目，在交给播放器前确定有无队列。
+  /// 版本列表和显示信息并行读取。文件入口可能只有后者能确定剧编号，选版时复用查询结果。
   static func prepare(
-    _ requested: ServerMediaItem, on connection: any MediaServerConnection, media: MediaInfo?, scope: PlaybackScope,
+    _ requested: ServerMediaItem, on connection: any MediaServerConnection, media: MediaInfo?, read: PlaybackProgressRead,
     target: PlaybackTarget, server: PlaybackServer, prewarm: PlaybackPrewarmRequest
-  ) async throws -> (playback: PreparedPlayback, prewarm: PlaybackPrewarmState?) {
+  ) async throws -> (playback: PlaybackPlan, prewarm: PlaybackPrewarmState?) {
+    let scope = read.scope
     // 服务器文件入口没有第二个候选。读回另一个 ID 时不能替用户播放那一份。
-    if let file = target.serverFile, file.server != connection.serverName || file.itemID != requested.id {
+    if let file = target.serverFile,
+      file.server != connection.serverName || server.playbackItemID(file.itemID) != requested.id
+    {
       throw PlaybackError.notFound
     }
     // 首页续播保留原 ID。电影与单集互变时按现读类型冷查，变成整剧会另选文件，必须停止。
     if requested.kind == .series, target.requiresFile {
       throw PlaybackError.notFound
     }
-    let item = try await scope.run { try await playableItem(requested, on: connection) }
+    let type = requested.kind == .movie ? "电影" : "电视剧"
+    let known = media?.type == type ? MediaIdentifier.validNumericIdentifier(media?.tmdb_id) : nil
+    // 只预热文件时，电影编号来自已核对的文件详情，独立于后续的展示查询。单集编号不代表所属剧。
+    let fileMovie = requested.kind == .movie && target.prewarmsItemOnly(on: connection)
+    let workID = requested.kind == .series || fileMovie ? requested.externalIDs["tmdb"].flatMap(Int.init) : nil
+    let knownWork = known ?? MediaIdentifier.validNumericIdentifier(workID)
+    let item = try await scope.run {
+      try await playableItem(requested, on: connection, read: read, workTMDBID: knownWork)
+    }
     async let lookup = details(
       for: item, on: connection, media: media, scope: scope, target: target, server: server, prewarm: prewarm)
-    let stream = try await prepareStream(for: item, on: connection, scope: scope)
+    let versions = try await connection.playbackVersions(for: item, isPlayback: true)
     let details = await lookup
     try scope.check()
-    var prepared = PreparedPlayback(
-      connection: connection, stream: stream, episode: details.resolution?.episode, moviePilot: details.resolution?.metadata)
-    let type = item.kind == .movie ? "电影" : "电视剧"
-    let known = media?.type == type ? MediaIdentifier.validNumericIdentifier(media?.tmdb_id) : nil
-    let seriesID = requested.kind == .series ? requested.externalIDs["tmdb"].flatMap(Int.init) : nil
-    prepared.workTMDBID = known ?? MediaIdentifier.validNumericIdentifier(seriesID) ?? details.resolution?.workTMDBID
+    let workTMDBID: Int?
+    if case .seriesFile(_, _, let tmdbID, _, _) = target {
+      workTMDBID = tmdbID
+    } else {
+      workTMDBID = knownWork ?? details.resolution?.workTMDBID
+    }
+    let episode = details.resolution?.episode
+    let selection = try selectVersion(
+      from: versions, item: item, server: connection.serverName, scope: scope,
+      workTMDBID: episode?.context.tmdbID ?? workTMDBID)
+    let prepared = PlaybackPlan(
+      connection: connection, selection: selection, episode: episode, moviePilot: details.resolution?.metadata,
+      workTMDBID: workTMDBID)
     return (prepared, details.prewarm)
   }
 
@@ -47,8 +74,13 @@ enum PlaybackPreparation {
     let file = ServerFileRef(server: connection.serverName, itemID: item.id)
     let isEpisodeEntry = item.kind == .episode && target.isServerEpisode && target.serverFile == file
 
+    // 只预热文件时，单集在起播后补队列，电影仍用剩余时间查作品资料。
+    let itemOnly = target.prewarmsItemOnly(on: connection)
+    let state = prewarm.state.map { itemOnly && prewarm.serverIdentity == server.identity ? $0 : .cold }
+    if itemOnly, item.kind == .episode { return Details(prewarm: state) }
+
     // 每轮目录和连接重试都重新核对。换身份后不再等旧请求，用剩余时间查新条目。
-    if prewarm.serverIdentity == server.identity {
+    if !itemOnly, prewarm.serverIdentity == server.identity {
       let value = await prewarm.value()
       guard scope.canContinue else { return Details() }
       switch value {
@@ -77,48 +109,349 @@ enum PlaybackPreparation {
     let resolved = await PlaybackMetadataLookup.metadata(
       for: item, media: media, on: connection, scope: scope,
       deadline: prewarm.deadline, includingQueue: isEpisodeEntry)
-    return Details(resolution: resolved, prewarm: prewarm.state == nil ? nil : .cold)
+    return Details(resolution: resolved, prewarm: state)
+  }
+
+  /// 沿用已核对的文件和剧集上下文，替代版本仍由连接按自动选版顺序选择。
+  static func prepare(
+    _ origin: PlaybackSwitch.Origin, recovering action: PlaybackSwitch.Recovery, reason: String, read: PlaybackProgressRead
+  ) async throws -> PreparedPlayback {
+    let original = origin.playback
+    let connection = original.connection
+    let selection: PlaybackSelection
+    let transition: PlaybackTransition
+    switch action {
+    case .stop:
+      throw PlaybackError.server(reason)
+    case .next(var tried):
+      let remaining = PlaybackVersionPolicy.playable(original.versionSources).contains {
+        $0.role != .extra && $0.source.versionHint != .extra && !tried.contains($0.source.id)
+      }
+      guard remaining, let next = try await connection.selectFallbackVersion(for: original.item, excluding: tried),
+        tried.insert(next.version.source.id).inserted
+      else { throw PlaybackSwitch.Exhausted(reason: reason, count: tried.count) }
+      selection = next
+      // 保留起播请求。即便共用观看记录，另一版本的首段也可能已看完，需要重新选段。
+      transition = .init(operation: .retry(attempted: tried), start: original.transition.start)
+    case .previous(let target):
+      let versions = try await connection.playbackVersions(for: target.item, isPlayback: true)
+      selection = try versions.reopen(target.identity)
+      transition = .restore(target)
+    }
+    let plan = PlaybackPlan(connection: connection, selection: selection, episode: original.episode)
+    return try await plan.prepareStream(using: read, for: transition)
   }
 
   /// 按集播放（`episode` 不为 nil）时条目信息来自集列表；换版本时由调用方沿用原来的。
   static func prepare(
-    _ requested: ServerMediaItem, on connection: any MediaServerConnection, scope: PlaybackScope,
+    _ requested: ServerMediaItem, on connection: any MediaServerConnection, read: PlaybackProgressRead,
     preferredSourceID: String? = nil, episode: QueuedEpisode? = nil
-  ) async throws -> PreparedPlayback {
-    let item = try await playableItem(requested, on: connection)
-    let stream = try await prepareStream(for: item, on: connection, scope: scope, preferredSourceID: preferredSourceID)
+  ) async throws -> PlaybackPlan {
+    let scope = read.scope
+    let item = try await scope.run {
+      try await playableItem(requested, on: connection, read: read, workTMDBID: episode?.context.tmdbID)
+    }
+    let versions = try await connection.playbackVersions(for: item, isPlayback: true)
+    let selection = try selectVersion(
+      from: versions, item: item, server: connection.serverName, scope: scope,
+      workTMDBID: episode?.context.tmdbID, preferredSourceID: preferredSourceID)
     guard let api = scope.apiService else { throw CancellationError() }
-    return PreparedPlayback(
-      connection: connection, stream: stream, episode: episode,
+    return PlaybackPlan(
+      connection: connection, selection: selection, episode: episode,
       moviePilot: episode.map { PlaybackMetadataLookup.metadata(for: $0, api: api) })
   }
 
   /// 整剧已解析到实际单集，多个媒体库副本也已选定本次要试的条目。
-  private static func prepareStream(
-    for item: ServerMediaItem, on connection: any MediaServerConnection, scope: PlaybackScope,
-    preferredSourceID: String? = nil
-  ) async throws -> PreparedStream {
+  static func selectVersion(
+    from versions: PlaybackVersions, item: ServerMediaItem, server: String, scope: PlaybackScope,
+    workTMDBID: Int?, preferredSourceID: String? = nil
+  ) throws -> PlaybackSelection {
     try scope.check()
-    let file = ServerFileRef(server: connection.serverName, itemID: item.id)
-    let version = preferredSourceID.map(PlaybackVersionPolicy.Preference.manual) ?? scope.versionStore.preference(for: file)
-    return try await connection.prepareStream(for: item, version: version)
+    let file = ServerFileRef(server: server, itemID: item.id)
+    let series = item.kind == .episode
+      ? TrackMemoryStore.Identity(item: item, server: server, workTMDBID: workTMDBID) : nil
+    let preference = preferredSourceID.map(PlaybackVersionPolicy.Preference.manual)
+      ?? scope.versionStore.preference(for: file, series: series, in: versions.sources)
+    return try versions.select(preference)
   }
 
   /// 电影、单集直接播；整部剧接着看到的那一集播（不带集列表上下文，没有上一集、下一集）。
   static func playableItem(
-    _ requested: ServerMediaItem, on connection: any MediaServerConnection
+    _ requested: ServerMediaItem, on connection: any MediaServerConnection, read: PlaybackProgressRead, workTMDBID: Int?
   ) async throws -> ServerMediaItem {
     switch requested.kind {
     case .movie, .episode:
       return requested
     case .series:
       // 接着服务器上的观看记录播（见 `PlaybackEpisodeProgress.upNext`）；没看过或已看完时从第一集。
-      let episodes = try await connection.episodes(seriesID: requested.id)
+      let episodes = try await read.includingParts(
+        connection.episodes(seriesID: requested.id), on: connection, workTMDBID: workTMDBID,
+        checkingContinuation: true)
       guard let first = PlaybackEpisodeProgress.upNext(in: episodes)?.episode ?? PlaybackEpisodeOrder.firstEpisode(in: episodes)
       else { throw PlaybackError.noEpisodes }
       return first
     case .other:
       throw PlaybackError.unsupportedItemType
+    }
+  }
+}
+
+/// 整部续播可以改选未看完的段，手选分段只读目标段自己的位置。
+enum PlaybackStart {
+  enum ResumeScope { case item, part }
+  case resume(ResumeScope)
+  case fixed(PlaybackPosition)
+}
+
+/// 目标段确定后的段内位置。取得实际片长后再裁剪。
+enum PlaybackPosition {
+  case resume(saved: Double)
+  case carryOver(requested: Double)
+  case partSeek(target: Double)
+  case interrupted(at: Double)
+
+  /// 短版可能需要从头播放。只有用户确认了新位置，才能替换原来的正片落点。
+  var requestedMainPosition: Double? {
+    switch self {
+    case .resume(let saved):
+      PlaybackResumePolicy.resumePosition(positionSeconds: saved, durationSeconds: nil)
+    case .carryOver(let time), .partSeek(let time), .interrupted(let time):
+      time
+    }
+  }
+
+  func position(for duration: Double?) -> Double {
+    switch self {
+    case .resume(let saved):
+      return PlaybackResumePolicy.resumePosition(positionSeconds: saved, durationSeconds: duration) ?? 0
+    case .carryOver(let requested), .partSeek(let requested):
+      if let duration, restarts(from: requested, duration: duration) { return 0 }
+      return requested
+    case .interrupted(let position):
+      return position
+    }
+  }
+
+  func restarts(from position: Double, duration: Double) -> Bool {
+    guard position > 0, duration > 0 else { return false }
+    switch self {
+    case .resume: return PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: duration)
+    case .carryOver, .partSeek, .interrupted: return position >= duration
+    }
+  }
+}
+
+/// 起点和操作分别决定选段与失败处理。例如从第二段手动换版时，按目标版本的记录续播，
+/// 首帧前失败仍要按手动换版回切，不能当成一次新的自动起播。
+struct PlaybackTransition {
+  enum Operation {
+    case item
+    case part
+    case version
+    case retry(attempted: Set<String>)
+    case restore(PlaybackSwitch.ReturnTarget)
+    case restart(Restart)
+  }
+
+  enum Restart { case sameFile, version }
+
+  let operation: Operation
+  let start: PlaybackStart
+
+  static let resume = Self(operation: .item, start: .resume(.item))
+
+  static func item(_ position: Double) -> Self {
+    Self(operation: .item, start: .fixed(.carryOver(requested: position)))
+  }
+
+  static func part(_ origin: PlaybackSwitch.PartStart) -> Self {
+    let start: PlaybackStart = switch origin {
+    case .manual: .resume(.part)
+    case .automatic: .fixed(.carryOver(requested: 0))
+    case .seek(let time): .fixed(.partSeek(target: time.seconds))
+    }
+    return Self(operation: .part, start: start)
+  }
+
+  static func reopen(_ position: PlaybackPosition) -> Self {
+    Self(operation: .restart(.sameFile), start: .fixed(position))
+  }
+
+  static func restore(_ target: PlaybackSwitch.ReturnTarget) -> Self {
+    Self(operation: .restore(target), start: .fixed(.carryOver(requested: target.position)))
+  }
+
+  /// 只裁剪交给当前文件的时间。保留原始落点，片长晚到或换回长版时仍能按同一意图决定起点。
+  func resolve(in playback: PreparedPlayback) -> (intent: PlaybackPosition, seconds: Double) {
+    switch start {
+    case .resume:
+      let intent = PlaybackPosition.resume(saved: playback.savedPosition)
+      return (intent, intent.position(for: playback.durationSeconds(playerSeconds: nil)))
+    case .fixed(let intent):
+      if case .restart(.sameFile) = operation { return (intent, intent.position(for: nil)) }
+      return (intent, intent.position(for: playback.sourceDuration))
+    }
+  }
+}
+
+enum PlaybackSwitch {
+  case item(String, sourceID: String?, position: Double, episode: QueuedEpisode?)
+  case part(String, PartStart)
+  case recovery(Recovery, reason: String)
+  /// 中断后由用户发起。nil 重取当前文件，指定版本时按手动选版处理。
+  case restart(versionID: String?)
+
+  /// 顺序连播不能跳过下一段的片头，菜单选段沿用该段的续播点，跨段拖动只采用指定的段内时间。
+  enum PartStart {
+    case automatic
+    case manual
+    case seek(Duration)
+  }
+
+  /// 最后一次出画的版本。连续手选还没出画时，位置和实测片长一起保留。
+  struct ReturnTarget {
+    let item: ServerMediaItem
+    let identity: PlaybackVersion.Identity
+    let partIndex: Int
+    let file: PlaybackVersion.Identity
+    let name: String?
+    /// 回切恢复原文件的画面，离开花絮时另用正片位置。
+    let position: Double
+    let mainPosition: Double
+    let measurement: PlaybackPart.Measurement?
+  }
+
+  enum Recovery {
+    case next(attempted: Set<String>)
+    case previous(ReturnTarget)
+    case stop
+
+    /// 后续段禁止自动试其他版本。手动换版失败后恢复原文件由 previous 独立决定。
+    static func automatic(for playback: PreparedPlayback, attempted: Set<String> = []) -> Self {
+      guard !playback.isAdditionalPart else { return .stop }
+      return .next(attempted: attempted.union([playback.versionSource.id]))
+    }
+  }
+
+  /// 请求发出时冻结起播依据，旧文件最终写回的进度仍在交接时取得。
+  struct Origin {
+    let playback: PreparedPlayback
+    let position: Double
+    let retained: Double?
+    let restartPosition: PlaybackPosition
+    let interruptedAt: Double
+
+    func manualStart(for version: PlaybackVersion, requested: Double) -> PlaybackStart {
+      if playback.isAdditionalPart { return .resume(.item) }
+      return .fixed(.carryOver(requested: retained ?? (version.isExtra ? position : requested)))
+    }
+  }
+
+  struct Exhausted: Error {
+    let reason: String
+    let count: Int
+  }
+
+  var isPartSeek: Bool {
+    if case .part(_, .seek) = self { return true }
+    return false
+  }
+
+  var isRestart: Bool {
+    if case .restart = self { return true }
+    return false
+  }
+
+  /// 当前段可能有独立的流编号。版本菜单和中断换版都以主条目的版本为准。
+  static func alternatives(to playback: PreparedPlayback, excluding versionID: String? = nil) -> [ServerMediaSource] {
+    let unique = PlaybackVersionPolicy.UniqueIDs(playback.versionSources)
+    return playback.versionSources.filter {
+      $0.isDirectlyPlayable && $0.versionHint != .extra && unique[$0.id] != nil
+        && $0.id != (versionID ?? playback.versionSource.id)
+    }
+  }
+
+  func prepare(
+    from origin: Origin, read: PlaybackProgressRead, resolver: EpisodeResolver
+  ) async throws -> PreparedPlayback {
+    let original = origin.playback
+    let connection = original.connection
+    if connection.delegatedAuthorization != nil, !continues(original) {
+      return try await resolver.serverPool.withEpisodeConnection(from: connection, policy: .preparation) { _, current in
+        try await prepare(from: origin, read: read, resolver: resolver, connection: current)
+      }
+    }
+    return try await prepare(from: origin, read: read, resolver: resolver, connection: connection)
+  }
+
+  private func continues(_ original: PreparedPlayback) -> Bool {
+    switch self {
+    case .item(let id, let sourceID, _, _): sourceID != nil && id == original.item.id
+    case .recovery(.previous(let target), _): target.item.id == original.item.id
+    case .part, .restart, .recovery: true
+    }
+  }
+
+  private func prepare(
+    from origin: Origin, read: PlaybackProgressRead, resolver: EpisodeResolver, connection: any MediaServerConnection
+  ) async throws -> PreparedPlayback {
+    let original = origin.playback
+    switch self {
+    case .restart(let versionID):
+      if let versionID {
+        guard Self.alternatives(to: original).contains(where: { $0.id == versionID }) else {
+          throw PlaybackError.notFound
+        }
+        let versions = try await connection.playbackVersions(for: original.item, isPlayback: true)
+        let selection = try versions.select(.manual(versionID))
+        let version = selection.version
+        guard version.source.id == versionID, version.source.versionHint != .extra, !version.isExtra
+        else { throw PlaybackError.notFound }
+        let plan = PlaybackPlan(connection: connection, selection: selection, episode: original.episode)
+        let start = origin.manualStart(for: version, requested: origin.interruptedAt)
+        return try await plan.prepareStream(using: read, for: .init(operation: .restart(.version), start: start))
+      }
+      // 重新请求 PlaybackInfo，使用新的播放会话和地址。后续段必须按自己的文件和流编号取流。
+      let previous = original.isAdditionalPart ? original.stream.version : original.version
+      let item = original.isAdditionalPart ? original.stream.item : original.item
+      let versions = try await connection.playbackVersions(for: item, isPlayback: true)
+      let selection = try versions.reopen(previous.identity)
+      let selected = selection.version
+      let transition = PlaybackTransition.reopen(origin.restartPosition)
+      let stream = try await read.scope.run {
+        try await selection.prepareStream(reopening: original.stream.version.identity)
+      }
+      var version = original.isAdditionalPart ? original.version : selected
+      version.preference = original.version.preference
+      return PreparedPlayback(
+        connection: connection, stream: stream, episode: original.episode,
+        continuing: original, mainVersion: version, partIndex: original.partIndex, transition: transition, read: read)
+    case .recovery(let action, let reason):
+      return try await PlaybackPreparation.prepare(origin, recovering: action, reason: reason, read: read)
+    case .part(let id, let start):
+      return try await original.switchingPart(to: id, start: start, using: read)
+    case .item(let id, let sourceID, let position, let episode):
+      let queued = episode.flatMap { requested in
+        original.episode.map {
+          QueuedEpisode(context: $0.context, episode: requested.episode, seasonEpisodes: requested.seasonEpisodes)
+        }
+      }
+      let plan: PlaybackPlan
+      if let queued, sourceID == nil {
+        plan = try await resolver.prepareSwitchedEpisode(id, queued, on: connection)
+      } else {
+        guard let item = try await connection.item(id: id, timeout: nil) else { throw PlaybackError.notFound }
+        plan = try await PlaybackPreparation.prepare(
+          item, on: connection, read: read, preferredSourceID: sourceID, episode: queued)
+      }
+      let version = plan.selection.version
+      let transition: PlaybackTransition
+      if sourceID != nil, version.item.id == original.item.id {
+        transition = .init(operation: .version, start: origin.manualStart(for: version, requested: position))
+      } else {
+        transition = version.item.hasMultipleParts ? .resume : .item(position)
+      }
+      return try await plan.prepareStream(using: read, for: transition)
     }
   }
 }

@@ -564,6 +564,41 @@ final class CoalescingCacheTests: XCTestCase {
     XCTAssertEqual(probe.loadCount, 2)
   }
 
+  func testInvalidatingOneKeyReloadsItsWaiterOnlyAndRejectsLateValue() async throws {
+    let cache = CoalescingCache<String, String>(ttl: 60, capacity: 10, cancelsAbandonedLoads: true)
+    let first = LoadGate()
+    let second = LoadGate()
+    let probe = LoadProbe()
+    let other = LoadProbe()
+    let read = Task {
+      try await cache.value(for: "a", validate: {}) {
+        probe.loadCount += 1
+        if probe.loadCount > 1 { return "new" }
+        await first.wait()
+        return "stale"
+      }
+    }
+    let unrelated = Task {
+      try await cache.value(for: "b", validate: {}) {
+        other.loadCount += 1
+        await second.wait()
+        return "other"
+      }
+    }
+    await first.waitForArrival()
+    await second.waitForArrival()
+    cache.invalidate("a")
+    first.open()
+    second.open()
+    let fresh = try await read.value
+    let unaffected = try await unrelated.value
+    XCTAssertEqual(fresh, "new")
+    XCTAssertEqual(cache.cachedValue(for: "a"), "new")
+    XCTAssertEqual(unaffected, "other")
+    XCTAssertEqual(other.loadCount, 1)
+    XCTAssertEqual(probe.loadCount, 2)
+  }
+
   func testInvalidateAllDiscardsInFlightSuccessAndWaiterReloads() async throws {
     let cache = CoalescingCache<String, String>(ttl: 60, capacity: 10)
     let gate = LoadGate()

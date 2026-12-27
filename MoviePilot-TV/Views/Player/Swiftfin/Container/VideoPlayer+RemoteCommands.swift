@@ -1,8 +1,9 @@
 //
-// 遥控器播放键、触控板中央和左右键的判断，按 Apple TV 系统播放器的行为：
+// 遥控器播放键、触控板中央、左右键和返回键的判断，按 Apple TV 系统播放器的行为：
 // - 播放/暂停键、按触控板中央：暂停或继续播放；暂停时呼出控制条。拖动或快退快进中按下，从新位置播放。
 // - 左右键点一下跳 10 秒；按住开始快退、快进，再点一下在 2×、3×、4× 之间切换，按播放键或触控板中央从新位置播放，
 //   按返回键回到原处。
+// - 返回键：可见时收起；在自动收起保护期内按下的第一次返回只消费，之后才退出播放。
 // 播放内核不支持倒放和 2 倍以上的速度，快退快进是一次自动移动的拖动（`Scan`），只用 `MediaSession` 现有的跳转和暂停。
 //
 
@@ -20,8 +21,6 @@ extension VideoPlayer.ViewState {
 
         /// 与系统播放器相同的三档。
         static let rates: [Double] = [2, 3, 4]
-        /// 每隔多久跳一次，让暂停的画面跟上进度条。
-        static let seekInterval: Duration = .milliseconds(500)
         /// 快进停在片尾前这么远：跳到最末尾会被当成播完。
         static let endMargin: Duration = .seconds(2)
         /// 每次移动最多按这么长的时间算：App 挂起后回来，不把离开的时间一次补上。
@@ -67,12 +66,6 @@ extension VideoPlayer.ViewState {
         /// 快进和拖动中挪位置的终点：片尾前 `endMargin`。
         static func upperBound(runtime: Duration) -> Duration {
             max(runtime - endMargin, .zero)
-        }
-
-        /// 快退快进中能不能跳到这里让画面跟上：片尾前 `endMargin` 以内不跳，跳过去会被当成播完。
-        /// 触控板能把拖动位置拖进这一段，这时再按住右键，进度条停着不动，也不跳转，等用户确认或取消。
-        static func canSeek(to position: Duration, runtime: Duration) -> Bool {
-            position <= upperBound(runtime: runtime)
         }
     }
 
@@ -138,5 +131,47 @@ extension VideoPlayer.ViewState {
         }
 
         return .pause(showsControls: isHidden || presentation == .progress)
+    }
+
+    /// 返回键（Menu）。
+    enum MenuAction: Equatable {
+        /// 系统菜单或弹窗盖在播放器上：先让它们消费返回。
+        case ignore
+        case cancelScrub
+        case dismissSupplement
+        case hideControls
+        /// 自动收起刚发生：这一下只消费，不退出播放。
+        case consumeAutoHideGuard
+        case confirmClose
+        case stop
+    }
+
+    /// 返回键怎么做。顺序有意义：可见态只收起；自动收起的保护期先于退出确认，但不盖过拖动和面板。
+    static func menuAction(
+        presentation: Presentation,
+        isScrubbing: Bool,
+        isFocusOutsidePlayer: Bool,
+        isAutoHideGuarded: Bool,
+        confirmClose: Bool
+    ) -> MenuAction {
+        guard !isFocusOutsidePlayer || presentation == .hidden else { return .ignore }
+
+        if isScrubbing {
+            return .cancelScrub
+        }
+
+        if case .supplement = presentation {
+            return .dismissSupplement
+        }
+
+        if presentation != .hidden {
+            return .hideControls
+        }
+
+        if isAutoHideGuarded {
+            return .consumeAutoHideGuard
+        }
+
+        return confirmClose ? .confirmClose : .stop
     }
 }

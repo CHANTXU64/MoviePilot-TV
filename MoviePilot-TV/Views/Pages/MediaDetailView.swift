@@ -88,93 +88,7 @@ private struct MediaDetailBlurredBackdrop: View {
   }
 }
 
-private struct MediaDetailBackgroundLayer: View {
-  @EnvironmentObject private var apiService: APIService
-  let url: URL?
-  let usingPosterAsBackdrop: Bool
-  let showingContentPage: Bool
-  let hidesBackgroundImage: Bool
-  /// 第二页显示模糊背景（内存优化关闭时）；开启时第二页淡成纯色。
-  let providesBlurredContentPage: Bool
-  /// 这一页背景的模糊缩略图（`PageImageLifecycle.currentBackdropPreview`）。
-  /// 只有属于当前背景图片 slot 的才用作第二页模糊背景。
-  let backdropPreview: PageImageLifecycle.BackdropPreview?
-  var role: PageImageRole = .detailBackdrop
-  var onFailure: ((URL) -> Void)? = nil
-
-  var body: some View {
-    // 海报当背景时主背景本身就是模糊图，不用再叠一张。
-    let usesBlurredLayer = providesBlurredContentPage && !usingPosterAsBackdrop && url != nil
-    let showsBlurredLayer = MediaDetailBackgroundPresentation.usesBlurredBackdrop(
-      showingContentPage: showingContentPage, providesBlurredBackdrop: usesBlurredLayer)
-    let blurredBackdrop = usesBlurredLayer ? currentBlurredBackdrop : nil
-    MediaDetailBackdropLayers(
-      showsBlurredBackdrop: showsBlurredLayer, hasBlurredBackdrop: blurredBackdrop != nil
-    ) {
-      image
-    } blurredBackdrop: {
-      MediaDetailBlurredBackdrop(image: blurredBackdrop)
-    }
-    .opacity(hidesBackgroundImage ? 0 : 1)
-    .animation(.easeInOut(duration: MediaDetailView.contentPageBackgroundFadeDuration), value: showingContentPage)
-    .animation(.easeInOut(duration: MediaDetailView.contentPageBackgroundFadeDuration), value: hidesBackgroundImage)
-    .ignoresSafeArea()
-    .accessibilityHidden(true)
-  }
-
-  private var heroProcessor: any ImageProcessor {
-    MediaDetailBackgroundImage.heroProcessor(
-      for: UIScreen.main.bounds.size,
-      usingPosterAsBackdrop: usingPosterAsBackdrop,
-      screenScale: UIScreen.main.scale
-    )
-  }
-
-  private var heroScaleFactor: CGFloat {
-    MediaDetailBackgroundImage.downsampleScale(for: UIScreen.main.bounds.size, screenScale: UIScreen.main.scale)
-  }
-
-  /// 当前背景图片 slot 的 key，和下面 `PageManagedImage` 的参数一致。
-  private var currentSlotKey: String? {
-    guard let url else { return nil }
-    return PageManagedImageView.slotKey(
-      url: url, processor: heroProcessor, role: role,
-      skipsMemoryCache: true, fadeDuration: 0, scaleFactor: heroScaleFactor, apiService: apiService
-    )
-  }
-
-  /// 属于当前背景图片 slot 的模糊缩略图。
-  private var currentBlurredBackdrop: UIImage? {
-    guard let backdropPreview, backdropPreview.key == currentSlotKey else { return nil }
-    return backdropPreview.image
-  }
-
-  @ViewBuilder
-  private var image: some View {
-    if let url {
-      let size = UIScreen.main.bounds.size
-      PageManagedImage(
-        url: url,
-        processor: heroProcessor,
-        isEnabled: true,
-        role: role,
-        participatesInPageLifecycle: true,
-        skipsMemoryCache: true,
-        scaleFactor: heroScaleFactor,
-        alignsImageAtTop: usingPosterAsBackdrop,
-        fadeDuration: 0,
-        onFailure: { onFailure?(url) }
-      )
-      .frame(width: size.width, height: size.height)
-      .ignoresSafeArea()
-    } else {
-      Color.clear
-        .ignoresSafeArea()
-    }
-  }
-}
-
-/// 详情首屏的冷加载背景：入口海报的固定占位 + 完整详情应用后解码好的 backdrop 大图。
+/// 详情首屏的背景：入口海报的固定占位 + 完整详情应用后解码好的 backdrop 大图。
 ///
 /// 占位图来自条目生命周期（跨 `.id(media.id)` 重建不变），首帧同步读；
 /// 大图只在完整详情已应用、不在等 TMDB 目标时挂载，解码后从占位淡入一次，并同时撤掉入口压暗。
@@ -189,7 +103,7 @@ private struct MediaDetailStableBackgroundLayer: View {
   let providesBlurredContentPage: Bool
   let backdropPreview: PageImageLifecycle.BackdropPreview?
   let backdropPresentation: MediaDetailBackdropPresentation
-  /// 首屏大图真正显示出来时调用。只由这一层的大图触发，Top Shelf 缓存层和换图后的旧图都不算。
+  /// 首屏大图真正显示出来时调用。换图后的旧图不算。
   var onBackdropDisplayed: (() -> Void)? = nil
   var onBackdropFailure: (() -> Void)? = nil
 
@@ -320,12 +234,46 @@ private struct PlaceholderShimmer: ViewModifier {
   }
 }
 
-private nonisolated struct MediaDetailEntryScrollTarget: ScrollTargetBehavior {
+nonisolated struct MediaDetailEntryScrollTarget: ScrollTargetBehavior {
   let holdsHeroAtTop: Bool
+  let rows: FocusRowTarget
 
   func updateTarget(_ target: inout ScrollTarget, context: TargetContext) {
-    guard holdsHeroAtTop, context.axes.contains(.vertical) else { return }
-    target.rect.origin.y = 0
+    if holdsHeroAtTop, context.axes.contains(.vertical) {
+      target.rect.origin.y = 0
+    } else {
+      rows.updateTarget(&target, context: context)
+    }
+  }
+}
+
+/// 纵向滚动只有一个目的地。行名保留到执行时，再根据最新布局决定对齐方式。
+nonisolated enum DetailScrollDestination: Equatable {
+  case hero
+  case content
+  case row(String)
+}
+
+/// 分季行在加载、空态和海报之间切换时一直存在，但高度和首个可聚焦行可能变化。
+nonisolated struct DetailContentLayout: Equatable {
+  let rows: [String]
+  var seasonHeight: CGFloat?
+  var seasonUnavailable = false
+
+  var firstVisibleRow: String {
+    rows.first { $0 != "season" || !seasonUnavailable } ?? ""
+  }
+
+  func realignment(from old: Self, focusedRow: String?) -> DetailScrollDestination? {
+    guard let row = focusedRow, let before = old.rows.firstIndex(of: row), let after = rows.firstIndex(of: row)
+    else { return nil }
+    let above = rows[..<after]
+    if old.rows[..<before] != above || (old.firstVisibleRow == row) != (firstVisibleRow == row) {
+      return .row(row)
+    }
+    guard above.contains("season"), let previous = old.seasonHeight, let seasonHeight,
+      previous != seasonHeight else { return nil }
+    return .row(row)
   }
 }
 
@@ -349,18 +297,6 @@ struct MediaDetailView: View {
   @ObservedObject var imageLifecycle: PageImageLifecycle
   let presentationStyle: MediaDetailPresentationStyle
   let initialEpisodeSeason: Int?
-  @State private var cachedBackgroundFailed = false
-  private var cachedContent: TopShelfCachedContent? {
-    cachedBackgroundFailed ? nil : preloadTask.preparedContent
-  }
-  /// Top Shelf 缓存背景（本地文件）：只有确认有缓存背景时才用它独占首屏。
-  /// 直接进入但没有缓存的本地海报不再当本地大图，统一交给冷加载层的固定占位。
-  private var localBackgroundURL: URL? {
-    guard let cachedContent else { return nil }
-    let localBackground = cachedContent.backgroundURL
-    guard localBackground.isFileURL else { return nil }
-    return localBackground
-  }
 
   private var hasResolvedBackground: Bool {
     pageRequestsAllowed && (viewModel.hasAppliedFullDetail || viewModel.isBuiltFromFullDetail)
@@ -368,7 +304,7 @@ struct MediaDetailView: View {
 
   /// 首屏大图：完整详情已应用、不在等 TMDB 目标、且最终背景是 backdrop 时才画。
   /// 地址始终取当前已应用详情的 `backgroundUrl`：默认 TMDB 详情回退来源时自然用来源的大图。
-  private var coldBackdropURL: URL? {
+  private var heroBackdropURL: URL? {
     guard hasResolvedBackground, !viewModel.isUsingPosterAsBackdrop else { return nil }
     return viewModel.backgroundUrl
   }
@@ -381,12 +317,11 @@ struct MediaDetailView: View {
   private var backgroundRequest: MediaDetailBackgroundRequest {
     MediaDetailBackgroundRequest(
       configuration: apiService.imageConfigurationIdentity,
-      backdropURL: localBackgroundURL == nil ? coldBackdropURL : nil,
+      backdropURL: heroBackdropURL,
       posterURLs: finalPosterURLs,
       allowsRequests: pageRequestsAllowed,
       hasResolvedDetail: hasResolvedBackground,
-      detailFailed: preloadTask.isDetailFailed,
-      hasLocalBackground: localBackgroundURL != nil
+      detailFailed: preloadTask.isDetailFailed
     )
   }
 
@@ -409,6 +344,9 @@ struct MediaDetailView: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.openURL) private var openURL
   @State private var showContentPage = false
+  @State private var rowScroll = FocusRowScroll()
+  @State private var seasonRowHeight: CGFloat?
+  @State private var requestsSeasonFocus = false
   /// 这一页替换了刚确认完目标的来源页：首帧照来源页摆跳转按钮（来源页有 TMDB 就摆，豆瓣和来源不摆），
   /// 出现后在一次动画里换成本页的，看起来是 TMDB 按钮原位换成豆瓣或来源、或者淡出。
   @State private var showsReplacedSourceButtons: Bool
@@ -449,6 +387,7 @@ struct MediaDetailView: View {
   @FocusState private var focusedActorId: Person.ID?
   /// 豆瓣区块的焦点：条目 ID，或没有条目时的状态卡 `doubanStatusFocusID`。
   @FocusState private var focusedDiscussionId: String?
+  @State private var discussionAnchorId: String?
   @FocusState private var isHeroFocused: Bool
   @FocusState private var isContentFocused: Bool
   /// 第二页当前含焦点的行，取值与 `firstVisibleRow` 相同。
@@ -538,8 +477,6 @@ struct MediaDetailView: View {
 
   /// 第一页 ⇄ 第二页的翻页动画。
   private static let pageTransitionAnimation = Animation.easeInOut(duration: 0.5)
-  /// 第二页内换行的滚动：比翻页短，连续换行时跟得上遥控器。
-  private static let contentRowScrollAnimation = Animation.easeInOut(duration: 0.45)
 
   /// 第一页显示、焦点又不在头部按钮上（例如停在顶部 Tab 栏）时，第二页的行要退出焦点树。
   ///
@@ -553,20 +490,28 @@ struct MediaDetailView: View {
     !showContentPage && focusedButton == nil && focusedAuxiliaryHeader == nil
   }
 
-  /// 第一页 ⇄ 第二页的滚动放到下一轮主线程再开始。
-  ///
-  /// 切页会插入（或移除）第二页大标题、首行标题等内容，这段布局动画要等本轮更新提交后才起步；
-  /// 滚动若在同一轮发起会先跑，先到终点后卡片又被还在长高的标题挤下去，看起来往上弹一下。
-  /// 推迟一轮让两段动画同时起步、按同一条曲线走完。期间焦点已换页时放弃这次滚动。
-  private func scrollAfterPageLayout(
-    _ proxy: ScrollViewProxy,
-    to id: String,
-    whenContentPage expectedContentPage: Bool
-  ) {
-    DispatchQueue.main.async {
-      guard showContentPage == expectedContentPage else { return }
-      withAnimation(Self.pageTransitionAnimation) {
-        proxy.scrollTo(id, anchor: .top)
+  /// 标题插入和分类条的焦点转交会触发系统滚动。等本轮提交后只执行最后一次定位。
+  private func scheduleScroll(_ destination: DetailScrollDestination, proxy: ScrollViewProxy) {
+    rowScroll.schedule {
+      guard !imageLifecycle.isRemoved, scenePhase == .active else { return }
+      switch destination {
+      case .hero:
+        guard !showContentPage, isHeroFocused else { return }
+        withAnimation(reduceMotion ? nil : Self.pageTransitionAnimation) {
+          proxy.scrollTo("top", anchor: .top)
+        }
+      case .content:
+        guard showContentPage, isContentFocused else { return }
+        if let row = focusedContentRow, row != firstVisibleRow {
+          scrollToFocusedContentRow(row, proxy: proxy)
+        } else {
+          withAnimation(reduceMotion ? nil : Self.pageTransitionAnimation) {
+            proxy.scrollTo("contentTop", anchor: .top)
+          }
+        }
+      case .row(let row):
+        guard showContentPage, isContentFocused, focusedContentRow == row else { return }
+        scrollToFocusedContentRow(row, proxy: proxy)
       }
     }
   }
@@ -579,7 +524,7 @@ struct MediaDetailView: View {
     row()
       .focused($focusedContentRow, equals: name)
       .background {
-        Color.clear.id(Self.contentRowAnchorID(name))
+        rowScroll.rowMarker(Self.contentRowAnchorID(name), centered: name != firstVisibleRow)
       }
   }
 
@@ -596,13 +541,10 @@ struct MediaDetailView: View {
   /// 内容不满一屏时，滚动区最远只到第二页顶部，也不会露出 Hero。
   /// 减弱动态效果时照样定位，只是不带动画。
   private func scrollToFocusedContentRow(_ row: String, proxy: ScrollViewProxy) {
-    withAnimation(reduceMotion ? nil : Self.contentRowScrollAnimation) {
-      if row == firstVisibleRow {
-        proxy.scrollTo("contentTop", anchor: .top)
-      } else {
-        proxy.scrollTo(Self.contentRowAnchorID(row), anchor: .center)
-      }
-    }
+    let first = row == firstVisibleRow
+    rowScroll.move(
+      proxy, to: first ? "contentTop" : Self.contentRowAnchorID(row),
+      anchor: first ? .top : .center, reduceMotion: reduceMotion)
   }
 
   private func loadsHorizontalImage<Item: Identifiable>(
@@ -644,50 +586,29 @@ struct MediaDetailView: View {
     DetailMediaShelf.shows(viewModel.similarPaginator)
   }
 
-  /// 第二页行存在性的动画键。只收「哪几行在」：行内追加卡片、图片加载完成都不改变它。
-  private var contentRowKey: RowInsertionKey {
-    var key = RowInsertionKey()
-    key.insert("season", if: showsSeasonRow)
-    key.insert("episodes", if: showsEpisodesRow)
-    key.insert("doubanDiscussion", if: showsDoubanDiscussionRow)
-    key.insert("credits", if: showsCreditsRow)
-    key.insert("doubanRecommendations", if: showsDoubanRecommendationsRow)
-    key.insert("sourceRecommendations", if: showsSourceRecommendationsRow)
-    key.insert("recommendations", if: showsRecommendationsRow)
-    key.insert("similar", if: showsSimilarRow)
-    return key
+  /// 顺序与渲染一致。插入动画只看行的增删，焦点定位还要考虑分季行的实际布局。
+  private var contentLayout: DetailContentLayout {
+    var rows: [String] = []
+    if showsSeasonRow { rows.append("season") }
+    if showsEpisodesRow { rows.append("episodes") }
+    if placesDoubanDiscussionBeforeCredits && showsDoubanDiscussionRow { rows.append("doubanDiscussion") }
+    if showsCreditsRow { rows.append("credits") }
+    if !placesDoubanDiscussionBeforeCredits && showsDoubanDiscussionRow { rows.append("doubanDiscussion") }
+    if showsDoubanRecommendationsRow { rows.append("doubanRecommendations") }
+    if showsSourceRecommendationsRow { rows.append("sourceRecommendations") }
+    if showsRecommendationsRow { rows.append("recommendations") }
+    if showsSimilarRow { rows.append("similar") }
+    return DetailContentLayout(
+      rows: rows, seasonHeight: seasonRowHeight, seasonUnavailable: seasonIsPlaceholder)
   }
 
-  /// 第二页第一个能聚焦的行。没有分季时分季订阅行只有说明、没有可聚焦内容，从它下面一行算起。
+  private var seasonIsPlaceholder: Bool {
+    if (requestsSeasonFocus || focusedContentRow == "season") && isSeasonInformationUnavailable { return false }
+    return preloadTask.seasonViewModel?.seasonShelfHasFocusTarget(showsHeader: showContentPage) != true
+  }
+
   private var firstVisibleRow: String {
-    if showsSeasonRow && !isSeasonInformationUnavailable {
-      return "season"
-    }
-    if showsEpisodesRow {
-      return "episodes"
-    }
-    if placesDoubanDiscussionBeforeCredits && showsDoubanDiscussionRow {
-      return "doubanDiscussion"
-    }
-    if showsCreditsRow {
-      return "credits"
-    }
-    if showsDoubanDiscussionRow {
-      return "doubanDiscussion"
-    }
-    if showsDoubanRecommendationsRow {
-      return "doubanRecommendations"
-    }
-    if showsSourceRecommendationsRow {
-      return "sourceRecommendations"
-    }
-    if showsRecommendationsRow {
-      return "recommendations"
-    }
-    if showsSimilarRow {
-      return "similar"
-    }
-    return ""
+    contentLayout.firstVisibleRow
   }
 
   private var episodeTMDBID: Int? {
@@ -730,7 +651,7 @@ struct MediaDetailView: View {
     Self.heroPlayLabel(
       isReady: viewModel.isPlayLabelReady,
       seriesAction: viewModel.seriesPlayAction,
-      movieProgress: viewModel.movieProgress
+      movieProgress: viewModel.movieProgress, resumesMovie: viewModel.movieWatchState?.resumes == true
     )
   }
 
@@ -830,34 +751,20 @@ struct MediaDetailView: View {
           value: showsContentPageBase
         )
 
-      if let localBackground = localBackgroundURL {
-        MediaDetailBackgroundLayer(
-          url: localBackground, usingPosterAsBackdrop: cachedContent?.backgroundIsPoster ?? true,
-          showingContentPage: showContentPage,
-          hidesBackgroundImage: hidesBackgroundImage,
-          providesBlurredContentPage: !memoryOptimization.isEnabled(using: apiService),
-          backdropPreview: imageLifecycle.currentBackdropPreview,
-          role: .detailBackdrop,
-          onFailure: { _ in cachedBackgroundFailed = true }
-        )
-      }
-
-      if localBackgroundURL == nil {
-        // 首屏只有两层：入口海报的固定 320 模糊占位，和完整详情应用后解码好的 backdrop 大图。
-        // 占位存在条目生命周期上，目标交接重建详情子树也不换；大图只在这里升级一次。
-        MediaDetailStableBackgroundLayer(
-          placeholderImage: imageLifecycle.detailPlaceholder,
-          backdropURL: background.backdrop.url,
-          showingContentPage: showContentPage,
-          hidesBackgroundImage: hidesBackgroundImage,
-          providesBlurredContentPage: !memoryOptimization.isEnabled(using: apiService),
-          backdropPreview: imageLifecycle.currentBackdropPreview,
-          backdropPresentation: imageLifecycle.detailBackdropPresentation,
-          onBackdropDisplayed: { imageLifecycle.detailBackdropDidDisplay(for: background.backdrop) },
-          onBackdropFailure: { imageLifecycle.detailBackdropDidFail(for: background.backdrop) }
-        )
-        .transition(.opacity)
-      }
+      // 首屏只有两层：入口海报的固定 320 模糊占位，和完整详情应用后解码好的 backdrop 大图。
+      // 占位存在条目生命周期上，目标交接重建详情子树也不换；大图只在这里升级一次。
+      MediaDetailStableBackgroundLayer(
+        placeholderImage: imageLifecycle.detailPlaceholder,
+        backdropURL: background.backdrop.url,
+        showingContentPage: showContentPage,
+        hidesBackgroundImage: hidesBackgroundImage,
+        providesBlurredContentPage: !memoryOptimization.isEnabled(using: apiService),
+        backdropPreview: imageLifecycle.currentBackdropPreview,
+        backdropPresentation: imageLifecycle.detailBackdropPresentation,
+        onBackdropDisplayed: { imageLifecycle.detailBackdropDidDisplay(for: background.backdrop) },
+        onBackdropFailure: { imageLifecycle.detailBackdropDidFail(for: background.backdrop) }
+      )
+      .transition(.opacity)
 
       backgroundColor
         .opacity(showContentPage && !hidesBackgroundImage ? 0.5 : 0)
@@ -939,10 +846,19 @@ struct MediaDetailView: View {
               if viewModel.hasAppliedFullDetail {
                 // 至少已有一行时再挂载行容器：第一行到达（例如冷加载电影的演员行）直接显示，
                 // 避免第一页底部露出的那一截先空等前 40%；已有行后再晚到新行才触发让位和延迟淡入。
-                if !contentRowKey.isEmpty {
-                  VStack(alignment: .leading, spacing: 30) {
-                    Group {
-                      contentRow("season") { seasonSubscriptionSection }
+                let layout = contentLayout
+                if !layout.rows.isEmpty {
+                  let collapseSeason = !showContentPage && layout.seasonUnavailable
+                  VStack(alignment: .leading, spacing: collapseSeason ? 0 : 30) {
+                    if showsSeasonRow {
+                      contentRow("season") { seasonSubscriptionSection(collapsed: collapseSeason) }
+                        .onGeometryChange(for: CGFloat?.self) { [showContentPage] geometry in
+                          showContentPage ? geometry.size.height.rounded() : nil
+                        } action: { height in
+                          seasonRowHeight = height
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 30) {
                       if let episodeTMDBID {
                         contentRow("episodes") {
                           MediaDetailEpisodesView(
@@ -982,12 +898,18 @@ struct MediaDetailView: View {
                       contentRow("recommendations") { recommendationsSection }
                       contentRow("similar") { similarSection }
                     }
-                    .disabled(isEntryLoading || locksContentPage)
-                    .accessibilityHidden(isEntryLoading || locksContentPage)
                   }
+                  .disabled(isEntryLoading || locksContentPage)
+                  .accessibilityHidden(isEntryLoading || locksContentPage)
                   // 后到的行（豆瓣评论、演员、推荐等）插进来时让下面的行平滑让位。
                   // 挂在行容器上：插入和让位在同一个子树里，也和外层 0.5s 翻页动画分层。
-                  .rowInsertionAnimation(contentRowKey)
+                  .rowInsertionAnimation(RowInsertionKey(rows: Set(layout.rows)))
+                  .onChange(of: layout) { old, new in
+                    guard showContentPage, isContentFocused,
+                      let target = new.realignment(from: old, focusedRow: focusedContentRow)
+                    else { return }
+                    scheduleScroll(target, proxy: proxy)
+                  }
                 }
               }
             }
@@ -999,37 +921,40 @@ struct MediaDetailView: View {
             // 第二页至少一屏高，保证能滚到第二页顶部；内容更长时末尾就是滚动区末尾，不再多留空白。
             .frame(minHeight: UIScreen.main.bounds.height, alignment: .top)
             .focused($isContentFocused)
-            .animation(Self.pageTransitionAnimation, value: showContentPage)
+            .animation(reduceMotion ? nil : Self.pageTransitionAnimation, value: showContentPage)
             .onChange(of: isHeroFocused) { _, focused in
               guard focused else { return }
               didReceiveInitialFocus = true
               imageLifecycle.setDetailBackdropVisible(true)
-              withAnimation(Self.pageTransitionAnimation) {
+              withAnimation(reduceMotion ? nil : Self.pageTransitionAnimation) {
                 showContentPage = false
               }
-              scrollAfterPageLayout(proxy, to: "top", whenContentPage: false)
+              scheduleScroll(.hero, proxy: proxy)
             }
             .onChange(of: isContentFocused) { _, focused in
               guard focused, !showContentPage else { return }
               didReceiveInitialFocus = true
-              withAnimation(Self.pageTransitionAnimation) {
+              withAnimation(reduceMotion ? nil : Self.pageTransitionAnimation) {
                 showContentPage = true
               }
-              scrollAfterPageLayout(proxy, to: "contentTop", whenContentPage: true)
+              scheduleScroll(.content, proxy: proxy)
             }
             // 只处理焦点在第二页内换行。焦点从页外进来（Hero 下移、返回、关掉弹窗、回到 App）时不滚：
             // 翻页有自己的滚动；其余几种焦点回到原来的位置，页面也该留在原处，不在转场中途另起滚动。
             .onChange(of: focusedContentRow) { oldRow, row in
               guard showContentPage, oldRow != nil, let row else { return }
-              scrollToFocusedContentRow(row, proxy: proxy)
+              scheduleScroll(.row(row), proxy: proxy)
             }
           }
+          .background(rowScroll.trackedContentMarker)
         }
-        // 首次获焦前，系统可能提出离开 Hero 顶部的滚动目标，预载命中时也一样。
-        // 在滚动开始前约束目标，避免 Hero 和 Tab 栏一起上移。焦点进入详情后恢复正常翻页。
+        // 头部按钮之间横移时仍停在页顶。焦点进入内容区后交给原来的翻页和换行逻辑。
         .scrollTargetBehavior(MediaDetailEntryScrollTarget(
-          holdsHeroAtTop: presentationStyle == .standard && !didReceiveInitialFocus
+          holdsHeroAtTop: (presentationStyle == .standard && !didReceiveInitialFocus)
+            || (!showContentPage && !isContentFocused),
+          rows: rowScroll.behavior
         ))
+        .onScrollPhaseChange { _, phase in rowScroll.phaseChanged(phase) }
       }
     }
     .disabled(!allowsRequests && presentationStyle == .standard)
@@ -1047,6 +972,8 @@ struct MediaDetailView: View {
     .environmentObject(subscriptionHandler)
     .ignoresSafeArea()
     .onDisappear {
+      rowScroll.reset()
+      requestsSeasonFocus = false
       tmdbJumpTask?.cancel()
       handleRouteRemovalIfNeeded()
     }
@@ -1058,7 +985,8 @@ struct MediaDetailView: View {
       // 揭示后通知 VoiceOver 内容已更新；standard 模式初始焦点兜底补到首个可用按钮。
       // direct 模式的首个焦点由下方 `PresentationReadyAction` 等转场结束再写，这里不写，避免写入被丢弃或触发滚动。
       UIAccessibility.post(notification: .announcement, argument: "详情已加载")
-      if presentationStyle == .standard, focusedButton == nil, let target = preferredHeaderFocus {
+      if presentationStyle == .standard, !didReceiveInitialFocus, focusedButton == nil,
+        focusedAuxiliaryHeader == nil, !isContentFocused, let target = preferredHeaderFocus {
         focusedButton = target
       }
     }
@@ -1129,6 +1057,7 @@ struct MediaDetailView: View {
       }
     }
     .onChange(of: focusedButton) { _, value in
+      if value != .subscribe { requestsSeasonFocus = false }
       if value != nil {
         onEntryFocusReady()
       }
@@ -1183,7 +1112,7 @@ struct MediaDetailView: View {
       }
     }
     .onChange(of: preloadTask.fullDetail) { _, detail in
-      guard allowsRequests, presentationStyle == .direct, let detail else { return }
+      guard pageRequestsAllowed, presentationStyle == .direct, let detail else { return }
       viewModel.applyFullDetail(detail)
       isContentReady = true
       guard !hasRefreshedSubscriptionAfterFullDetail else { return }
@@ -1257,10 +1186,12 @@ struct MediaDetailView: View {
         avatarURL: apiService.getDoubanCommentAvatarImageUrl(entry.avatar)
       )
     }
-    // 头部「播放」起播：盖播放器前交回焦点，准备期取消时补写回来（详情页已不在栈顶就不写）。
+    // 播放结束或取消后回到头部「播放」，详情页已不在栈顶就不写焦点。
     .playbackFocusReturn(
       $playButtonRestore, focused: focusedButton, focus: $focusedButton, isEnabled: allowsRequests,
-      canRestore: { _ in navigationCoordinator.topEntryID == routeID },
+      canRestore: { _ in
+        navigationCoordinator.topEntryID == routeID && !isEntryLoading && viewModel.inAppPlaybackTarget != nil
+      },
       match: { $0 == .detailHeader(routeID: routeID) ? .play : nil }
     )
     // 设置为晚到（例如启动后才拿到 BACKEND_VERSION）或详情后到时补发首屏请求；
@@ -1269,16 +1200,20 @@ struct MediaDetailView: View {
       guard canLoad, pageRequestsAllowed else { return }
       viewModel.loadDoubanDiscussionIfNeeded()
     }
-    // Top Shelf 直达等转场结束且详情位于栈顶再补写焦点，转场中的写入可能被丢弃并触发滚动。
-    // 焦点首次进入头部或内容区就停止补写，返回同一详情时沿用正常的焦点恢复。
-    // Top Shelf 交接等焦点进入详情才完成（见 `ImageNavigationDestination`），补写需要在交接期间运行。
-    .background(PresentationReadyAction(
-      isEnabled: presentationStyle == .direct && !hasAppeared && scenePhase == .active
+    // 普通推入时先请求一次，转场中没接住才补写。直达时只在转场完成后交接。
+    .background(InitialFocusAction(
+      isEnabled: (presentationStyle == .direct ? !hasAppeared : allowsRequests && !didReceiveInitialFocus)
+        && preferredHeaderFocus != nil && scenePhase == .active
         && navigationCoordinator.isStackInteractive && navigationCoordinator.topEntryID == routeID,
-      requiresNavigationTop: true,
       contentFocusMatches: isHeroFocused || isContentFocused,
-      onContentFocus: { hasAppeared = true },
-      action: { focusedButton = preferredHeaderFocus }
+      onContentFocus: {
+        hasAppeared = true
+        didReceiveInitialFocus = true
+      },
+      action: {
+        guard focusedAuxiliaryHeader == nil, !isContentFocused else { return }
+        focusedButton = preferredHeaderFocus
+      }
     ))
   }
 
@@ -1568,13 +1503,15 @@ struct MediaDetailView: View {
   }
 
   /// 头部「播放」按钮的文字和进度条；进度第一次读完前为 nil，按钮只有播放图标。
-  static func heroPlayLabel(isReady: Bool, seriesAction: SeriesPlayAction?, movieProgress: Double?) -> HeroPlayLabel? {
+  static func heroPlayLabel(
+    isReady: Bool, seriesAction: SeriesPlayAction?, movieProgress: Double?, resumesMovie: Bool = false
+  ) -> HeroPlayLabel? {
     guard isReady else { return nil }
     if let seriesAction {
       return HeroPlayLabel(
         title: seriesAction.title, progress: seriesAction.progress, accessibilityLabel: seriesAction.accessibilityLabel)
     }
-    if let movieProgress {
+    if resumesMovie || movieProgress != nil {
       return HeroPlayLabel(title: "继续播放", progress: movieProgress, accessibilityLabel: "继续播放")
     }
     return HeroPlayLabel(title: "播放", accessibilityLabel: "播放")
@@ -1743,16 +1680,18 @@ struct MediaDetailView: View {
               )
               // Primary subscribe button — 使用预加载的订阅状态
               Button(action: {
-                guard allowsRequests, !isEntryLoading else { return }
-                guard
+                guard allowsRequests else { return }
+                if !isDirect {
+                  // 只记住本页的分季导航意图。目标仍在切换时不能沿用来源页的请求。
+                  guard detail.type == "电视剧", !isAwaitingDetailTarget, !preloadTask.isDetailFailed else { return }
+                  requestsSeasonFocus = true
+                  return
+                }
+                guard !isEntryLoading,
                   !Self.blocksHeaderSubscribe(
                     detail: detail, isUnsubscribing: viewModel.isUnsubscribing, preloadTask: preloadTask)
                 else { return }
-                if detail.canDirectlySubscribe {
-                  handleHeaderSubscribe()
-                } else if detail.type == "电视剧" {
-                  isContentFocused = true
-                }
+                handleHeaderSubscribe()
               }) {
                 if detail.canDirectlySubscribe && viewModel.isUnsubscribing {
                   Label {
@@ -2013,7 +1952,7 @@ struct MediaDetailView: View {
               // 首页带入库快照时首帧先给 pending，深链到了再可点，不在页面就绪后凭空出现。
               let libraryAppURL = libraryJumpState.url
               Button {
-                guard allowsRequests, !isEntryLoading, let libraryAppURL else { return }
+                guard allowsRequests, apiService.playbackAvailability.canReadMediaRows, !isEntryLoading, let libraryAppURL else { return }
                 openURL(libraryAppURL) { accepted in
                   if !accepted {
                     notificationManager.show(message: MediaLibraryAppLink.openFailureMessage, type: .error)
@@ -2040,16 +1979,17 @@ struct MediaDetailView: View {
               Menu {
                 Group {
                   Menu {
+                    let waiting = viewModel.siteFilter.isWaitingForSites(for: .resource)
                     Button {
                       guard allowsRequests, !isEntryLoading else { return }
-                      let request = mediaActionHandler.searchResourcesTarget(
-                        for: viewModel.detail,
-                        sites: viewModel.siteFilter.sitesString(for: .resource)
-                      )
+                      guard case .sites(let sites) = viewModel.siteFilter.submission(for: .resource),
+                        let request = mediaActionHandler.searchResourcesTarget(for: viewModel.detail, sites: sites)
+                      else { return }
                       navigateFromSecondPage(to: request)
                     } label: {
-                      Label("开始搜索", systemImage: AppSymbol.search)
+                      Label(waiting ? "正在加载站点…" : "开始搜索", systemImage: AppSymbol.search)
                     }
+                    .disabled(waiting || !viewModel.detail.hasResourceSearchTarget)
                     // 多选：点站点不收起菜单，勾好再按「开始搜索」。
                     SearchSiteSelectionMenuItems(viewModel: viewModel.siteFilter)
                       .menuActionDismissBehavior(.disabled)
@@ -2063,16 +2003,17 @@ struct MediaDetailView: View {
                   }
                   if canSearchSubtitles {
                     Menu {
+                      let waiting = viewModel.siteFilter.isWaitingForSites(for: .subtitle)
                       Button {
                         guard allowsRequests, !isEntryLoading else { return }
-                        guard let request = mediaActionHandler.subtitleSearchRequest(
-                          for: viewModel.detail,
-                          sites: viewModel.siteFilter.sitesString(for: .subtitle)
-                        ) else { return }
+                        guard case .sites(let sites) = viewModel.siteFilter.submission(for: .subtitle),
+                          let request = mediaActionHandler.subtitleSearchRequest(for: viewModel.detail, sites: sites)
+                        else { return }
                         navigateFromSecondPage(to: request)
                       } label: {
-                        Label("开始搜索", systemImage: AppSymbol.search)
+                        Label(waiting ? "正在加载站点…" : "开始搜索", systemImage: AppSymbol.search)
                       }
+                      .disabled(waiting)
                       SearchSiteSelectionMenuItems(viewModel: viewModel.siteFilter)
                         .menuActionDismissBehavior(.disabled)
                     } label: {
@@ -2198,45 +2139,48 @@ struct MediaDetailView: View {
 
   // MARK: - 分季订阅（使用预加载的 SubscribeSeasonViewModel）
 
-  @ViewBuilder
-  private var seasonSubscriptionSection: some View {
-    if shouldShowSeasonSubscriptionSection {
-      VStack(alignment: .leading, spacing: 0) {
-        if let seasonVM = preloadTask.seasonViewModel {
-          // 使用预加载的 SubscribeSeasonViewModel
-          SubscribeSeasonContentView(
-            viewModel: seasonVM,
-            layout: .shelf,
-            title: showContentPage ? "分季订阅" : nil,
-            showBadges: showContentPage,
-            loadsImages: true,
-            allowsEpisodeGroupRequests: allowsRequests,
-            onSeasonTap: { season in
-              let request = SubscribeSeasonRequest(
-                mediaInfo: viewModel.detail,
-                initialSeason: season.season_number,
-                initialEpisodeGroup: seasonVM.selectedGroupId
-              )
-              navigateFromSecondPage(to: request)
-            },
-            onMoreTapped: {
-              let request = SubscribeSeasonRequest(
-                mediaInfo: viewModel.detail,
-                initialSeason: nil,
-                initialEpisodeGroup: seasonVM.selectedGroupId
-              )
-              navigateFromSecondPage(to: request)
-            }
-          )
-        } else {
-          // 分季信息尚在加载中
-          FirstLoadIndicator(minHeight: nil)
-            .padding()
-        }
+  /// 预览时收起不可聚焦的分季占位及其行距，保留分季视图的加载任务。
+  private func seasonSubscriptionSection(collapsed: Bool) -> some View {
+    VStack(alignment: .leading, spacing: 0) {
+      if let seasonVM = preloadTask.seasonViewModel {
+        // 使用预加载的 SubscribeSeasonViewModel
+        SubscribeSeasonContentView(
+          viewModel: seasonVM,
+          layout: .shelf,
+          title: showContentPage ? "分季订阅" : nil,
+          showBadges: showContentPage,
+          loadsImages: true,
+          seasonEntry: $requestsSeasonFocus,
+          allowsEpisodeGroupRequests: allowsRequests,
+          onSeasonTap: { season in
+            let request = SubscribeSeasonRequest(
+              mediaInfo: viewModel.detail,
+              initialSeason: season.season_number,
+              initialEpisodeGroup: seasonVM.selectedGroupId
+            )
+            navigateFromSecondPage(to: request)
+          },
+          onMoreTapped: {
+            let request = SubscribeSeasonRequest(
+              mediaInfo: viewModel.detail,
+              initialSeason: nil,
+              initialEpisodeGroup: seasonVM.selectedGroupId
+            )
+            navigateFromSecondPage(to: request)
+          }
+        )
+      } else {
+        // 分季信息尚在加载中
+        FirstLoadIndicator(minHeight: nil)
+          .padding()
       }
-      .id("seasonSubscriptionSection")
-      .rowInsertion()
     }
+    .frame(height: collapsed ? 0 : nil)
+    .opacity(collapsed ? 0 : 1)
+    .disabled(collapsed)
+    .accessibilityHidden(collapsed)
+    .id("seasonSubscriptionSection")
+    .rowInsertion()
   }
 
   /// 「演员 / 职员」合并成一行，顶部胶囊切换；只有一类有内容时直接显示标题。
@@ -2282,8 +2226,8 @@ struct MediaDetailView: View {
         }
 
         ScrollViewReader { proxy in
-          ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(spacing: 40) {
+          FocusedCardScrollView(inset: 81) {
+            HStack(spacing: 40) {
               switch kind {
               case .cast:
                 actorCards
@@ -2333,7 +2277,7 @@ struct MediaDetailView: View {
       }
       .focusLiftRow(cardImageSize: PersonCard.imageSize)
       // 出现/移除走统一的行过渡（插入延迟淡入、移除快速淡出并立即退出焦点）；
-      // 切换演员/职员或分页补位不改变 `contentRowKey`，不会重播动画。
+      // 切换演员/职员或分页补位不改变行的顺序，不会重播动画。
       .rowInsertion()
     }
   }
@@ -2341,9 +2285,9 @@ struct MediaDetailView: View {
   @ViewBuilder
   private var actorCards: some View {
     let actors = viewModel.actorsPaginator.items
-    ForEach(Array(actors.enumerated()), id: \.element.id) { entry in
-      let index = entry.offset
-      let actor = entry.element
+    FocusShelfCards(
+      items: actors, anchorID: focusedActorId ?? actorImageAnchorId, width: PersonCard.imageSize.width
+    ) { index, actor in
       PersonCard(
         person: actor,
         loadsImage: loadsHorizontalImage(
@@ -2385,9 +2329,9 @@ struct MediaDetailView: View {
   @ViewBuilder
   private var directorCards: some View {
     let directors = viewModel.uniqueDirectors
-    ForEach(Array(directors.enumerated()), id: \.element.id) { entry in
-      let index = entry.offset
-      let director = entry.element
+    FocusShelfCards(
+      items: directors, anchorID: focusedDirectorId ?? directorImageAnchorId, width: PersonCard.imageSize.width
+    ) { index, director in
       PersonCard(
         person: director,
         staffImageUrl: director.imageURLs(using: apiService).profile,
@@ -2455,8 +2399,8 @@ struct MediaDetailView: View {
         }
 
         ScrollViewReader { proxy in
-          ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(spacing: 40) {
+          FocusedCardScrollView(inset: 81) {
+            HStack(spacing: 40) {
               if paginator.items.isEmpty {
                 // 加载中 / 失败 / 为空共用同一个状态卡，状态变化时焦点不丢。
                 let status = doubanStatus(kind: kind, state: viewModel.doubanRowState(for: kind))
@@ -2477,7 +2421,10 @@ struct MediaDetailView: View {
                   }
                 }
               } else {
-                ForEach(paginator.items) { entry in
+                FocusShelfCards(
+                  items: paginator.items, anchorID: focusedDiscussionId ?? discussionAnchorId,
+                  width: DoubanDiscussionCard.cardWidth
+                ) { _, entry in
                   DoubanDiscussionCard(
                     entry: entry,
                     avatarURL: apiService.getDoubanCommentAvatarImageUrl(entry.avatar),
@@ -2509,6 +2456,7 @@ struct MediaDetailView: View {
           .focusSection()
           // 切换分类后从头展示，避免沿用上一类的横向滚动位置。
           .onChange(of: kind) { _, _ in
+            discussionAnchorId = nil
             proxy.scrollTo(Self.doubanRowStartID, anchor: .leading)
           }
         }
@@ -2516,6 +2464,7 @@ struct MediaDetailView: View {
         .zIndex(2)
         .onChange(of: focusedDiscussionId) { _, newId in
           guard let newId, newId != Self.doubanStatusFocusID else { return }
+          discussionAnchorId = newId
           Task { await viewModel.doubanPaginator(for: kind).loadMore(newId) }
         }
         // 焦点停在状态卡上时内容到了：把焦点交给第一张卡，状态卡被移除时焦点不会跳出本区块。

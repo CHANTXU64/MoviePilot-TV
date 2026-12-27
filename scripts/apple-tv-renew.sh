@@ -312,6 +312,17 @@ DESTINATION=$(find_destination)
 log "xcodebuild destination: $DESTINATION"
 
 build_args=("${build_args_common[@]}" "-destination" "$DESTINATION" "-allowProvisioningUpdates" "ONLY_ACTIVE_ARCH=NO" "CODE_SIGN_STYLE=Automatic")
+if [ "$CONFIGURATION" = "Release" ]; then
+  # Command-line overrides also reach SwiftPM packages (which do not read Release.xcconfig)
+  # and trigger symbol stripping during `clean build`.
+  build_args+=(
+    "ENABLE_CODE_COVERAGE=NO"
+    "CLANG_COVERAGE_MAPPING=NO"
+    "DEPLOYMENT_POSTPROCESSING=YES"
+    "SWIFT_LTO=YES_THIN"
+    "LLVM_LTO=YES_THIN"
+  )
+fi
 if [ -n "$DEVELOPMENT_TEAM" ]; then
   build_args+=("DEVELOPMENT_TEAM=$DEVELOPMENT_TEAM")
 fi

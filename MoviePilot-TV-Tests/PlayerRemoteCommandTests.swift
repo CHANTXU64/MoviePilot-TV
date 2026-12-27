@@ -1,3 +1,4 @@
+import CoreGraphics
 import XCTest
 
 @testable import MoviePilot_TV
@@ -161,7 +162,7 @@ final class PlayerRemoteCommandTests: XCTestCase {
   }
 
   /// 触控板把拖动位置拖进片尾前 2 秒以内，再按住右键：进度条不动，也不跳过去，免得没确认就被当成播完。
-  func testScanFromInsideTheEndMarginNeitherMovesNorSeeks() {
+  func testScanFromInsideTheEndMarginStopsInPlace() {
     let runtime = Duration.seconds(600)
     let forward = Scan(direction: .forward, level: 2)
 
@@ -169,12 +170,177 @@ final class PlayerRemoteCommandTests: XCTestCase {
       let target = forward.position(after: .milliseconds(100), from: dragged, runtime: runtime)
       XCTAssertEqual(target, dragged, "不往前走，也不拉回片尾前 2 秒")
       XCTAssertTrue(forward.hasReachedBound(target, runtime: runtime), "到头了，快进停下等确认或取消")
-      XCTAssertFalse(Scan.canSeek(to: target, runtime: runtime), "不跳到片尾 2 秒以内")
     }
 
-    XCTAssertTrue(Scan.canSeek(to: .seconds(598), runtime: runtime), "快进停下的位置照常跳过去让画面跟上")
     let backward = Scan(direction: .backward)
     let back = backward.position(after: .milliseconds(100), from: .seconds(600), runtime: runtime)
-    XCTAssertTrue(Scan.canSeek(to: back, runtime: runtime), "从片尾往回快退，先回到片尾前 2 秒再退，照常跳转")
+    XCTAssertEqual(back, .milliseconds(597_800), "从片尾快退先回到片尾前 2 秒再退")
+  }
+
+  func testResidentPreviewReadsRealFrameWithoutMovingPausedClock() async throws {
+    let video = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "track-selection", withExtension: "mkv"))
+    let player = AetherPlayer()
+    defer { player.stop() }
+    player.load(PlaybackPayload(media: .url(video)), startTime: nil, selection: .init(), autoplay: false)
+    for _ in 0..<500 where !player.isPlaybackReady { try await Task.sleep(for: .milliseconds(20)) }
+    XCTAssertTrue(player.isPlaybackReady)
+    let origin = player.position
+    var image: CGImage?
+    for _ in 0..<40 {
+      image = await player.scrubPreview(at: .seconds(2))?.image
+      if image != nil { break }
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    player.endScrubPreview()
+    let frame = try XCTUnwrap(image)
+    XCTAssertGreaterThan(frame.width, 0)
+    XCTAssertLessThanOrEqual(frame.width, 360)
+    XCTAssertEqual(player.position, origin, accuracy: 0.1)
+  }
+
+  // MARK: 自动收起后的返回键
+
+  /// 自动收起后，进度条淡出结束的 1 秒内按下的返回只消费、不退出；过了保护期才按隐藏态退出。
+  func testMenuAfterAutoHideIsConsumedWithinGuard() {
+    let state = ViewState()
+    let hiddenAt = ContinuousClock.now
+    state.showProgress()
+    state.hideControls(autoHideAt: hiddenAt)
+
+    XCTAssertTrue(
+      state.shouldConsumeMenuAfterAutoHide(pressedAt: hiddenAt - .milliseconds(50)),
+      "按住返回键时进度条才自动收起，也不能退出")
+    XCTAssertTrue(
+      state.shouldConsumeMenuAfterAutoHide(pressedAt: hiddenAt),
+      "刚自动收起，进度条还在淡出，返回不能退出")
+    XCTAssertTrue(
+      state.shouldConsumeMenuAfterAutoHide(pressedAt: hiddenAt + .milliseconds(1_249)),
+      "淡出结束 + 1 秒内")
+    XCTAssertFalse(
+      state.shouldConsumeMenuAfterAutoHide(pressedAt: hiddenAt + .milliseconds(1_250)),
+      "保护期从淡出结束算 1 秒，1.25 秒后不再吞返回")
+    XCTAssertFalse(
+      state.shouldConsumeMenuAfterAutoHide(pressedAt: hiddenAt + .seconds(5)),
+      "早就过了保护期")
+  }
+
+  /// 保护期只吞第一次返回：消费后立刻恢复隐藏态的退出语义，连按第二下就退出。
+  func testMenuGuardOnlyConsumesTheFirstPress() {
+    let state = ViewState()
+    let hiddenAt = ContinuousClock.now
+    state.hideControls(autoHideAt: hiddenAt)
+
+    XCTAssertTrue(state.shouldConsumeMenuAfterAutoHide(pressedAt: hiddenAt + .milliseconds(100)))
+    state.consumeMenuPressAfterAutoHide()
+    XCTAssertFalse(
+      state.shouldConsumeMenuAfterAutoHide(pressedAt: hiddenAt + .milliseconds(200)),
+      "同一段保护期只消费一次")
+    XCTAssertFalse(state.shouldConsumeMenuAfterAutoHide(pressedAt: hiddenAt + .milliseconds(300)))
+  }
+
+  /// 用户主动收起（先呼出、再收起）不能沿用上一次自动收起的计时。
+  func testUserHideClearsAutoHideGuard() {
+    let state = ViewState()
+    let hiddenAt = ContinuousClock.now
+    state.hideControls(autoHideAt: hiddenAt)
+    state.showControls()
+    state.hideControls(autoHideAt: nil)
+
+    XCTAssertFalse(
+      state.shouldConsumeMenuAfterAutoHide(pressedAt: hiddenAt + .milliseconds(100)),
+      "用户主动收起后，返回应按隐藏态处理")
+  }
+
+  func testRevealingPlayerUIClearsPreviousAutoHideGuard() {
+    let state = ViewState()
+    let hiddenAt = ContinuousClock.now
+    func check(_ presentation: ViewState.Presentation, reveal: () -> Void) {
+      state.hideControls(autoHideAt: hiddenAt)
+      XCTAssertTrue(state.shouldConsumeMenuAfterAutoHide(pressedAt: hiddenAt))
+      reveal()
+      XCTAssertEqual(state.presentation, presentation)
+      XCTAssertFalse(state.shouldConsumeMenuAfterAutoHide(pressedAt: hiddenAt), "\(presentation)")
+    }
+    check(.controls) { state.showControls() }
+    check(.progress) { state.showProgress() }
+    check(.supplement("chapters")) { state.selectedSupplementID = "chapters" }
+  }
+
+  func testDisconnectClearsAutoHideAndDuplicateMenuWindows() {
+    let state = ViewState()
+    let first = ContinuousClock.now
+    XCTAssertTrue(state.acceptMenuPress(now: first))
+    state.hideControls(autoHideAt: first)
+    XCTAssertTrue(state.shouldConsumeMenuAfterAutoHide(pressedAt: first))
+    state.disconnect()
+    XCTAssertFalse(state.shouldConsumeMenuAfterAutoHide(pressedAt: first))
+    XCTAssertTrue(state.acceptMenuPress(now: first + .milliseconds(40)))
+  }
+
+  /// 自动收起由计时器完成：sink 真正走到 hide 并记下保护期，而不只是测 helper。
+  func testAutoHideTimerStartsMenuGuard() async throws {
+    let timer = PokeIntervalTimer(defaultInterval: 5)
+    let state = ViewState(timer: timer)
+    state.showControls()
+    XCTAssertEqual(state.presentation, .controls)
+
+    timer.poke(interval: 0.05)
+    for _ in 0 ..< 100 {
+      guard state.presentation != .hidden else { break }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+
+    XCTAssertEqual(state.presentation, .hidden, "计时器到点应收起控制条")
+    XCTAssertTrue(
+      state.shouldConsumeMenuAfterAutoHide(pressedAt: .now),
+      "自动收起后保护期应已开始；sink 里漏掉记时这里会失败")
+  }
+
+  /// 同一次物理按键可能经多条入口各调一次：80ms 内的重复回调只处理一次，真正的下一次按键照常处理。
+  func testDuplicateMenuPressCallbacksAreMerged() {
+    let state = ViewState()
+    let first = ContinuousClock.now
+    XCTAssertTrue(state.acceptMenuPress(now: first))
+    XCTAssertFalse(
+      state.acceptMenuPress(now: first + .milliseconds(40)),
+      "同一次按键的第二个入口不能再处理一次")
+    XCTAssertTrue(
+      state.acceptMenuPress(now: first + .milliseconds(80)),
+      "真正的下一次按键照常处理")
+  }
+
+  /// 返回键的分支顺序：可见态只收起；保护期先于退出确认，但不会盖过面板、拖动和焦点在系统菜单上的情况。
+  func testMenuActionOrder() {
+    typealias Action = ViewState.MenuAction
+
+    func action(
+      _ presentation: ViewState.Presentation,
+      scrubbing: Bool = false,
+      focusOutside: Bool = false,
+      guarded: Bool = false,
+      confirmClose: Bool = false
+    ) -> Action {
+      ViewState.menuAction(
+        presentation: presentation,
+        isScrubbing: scrubbing,
+        isFocusOutsidePlayer: focusOutside,
+        isAutoHideGuarded: guarded,
+        confirmClose: confirmClose
+      )
+    }
+
+    XCTAssertEqual(action(.controls), .hideControls, "控制条可见时只收起")
+    XCTAssertEqual(action(.controls, guarded: true), .hideControls, "可见时不能被保护期吞")
+    XCTAssertEqual(action(.progress), .hideControls)
+    XCTAssertEqual(action(.progress, scrubbing: true), .cancelScrub, "拖动中先取消")
+    XCTAssertEqual(action(.supplement("chapters"), guarded: true), .dismissSupplement, "面板先关")
+    XCTAssertEqual(action(.hidden, guarded: true), .consumeAutoHideGuard)
+    XCTAssertEqual(
+      action(.hidden, guarded: true, confirmClose: true), .consumeAutoHideGuard,
+      "保护期先于退出确认")
+    XCTAssertEqual(action(.hidden, confirmClose: true), .confirmClose)
+    XCTAssertEqual(action(.hidden), .stop)
+    XCTAssertEqual(action(.controls, focusOutside: true), .ignore, "系统菜单盖在上面时先让它消费")
+    XCTAssertEqual(action(.hidden, focusOutside: true), .stop, "收起状态下焦点不在播放器里也照常退出")
   }
 }

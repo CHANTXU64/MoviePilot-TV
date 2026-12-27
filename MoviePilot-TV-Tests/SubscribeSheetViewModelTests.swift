@@ -6,7 +6,8 @@ import XCTest
 
 @MainActor
 final class SubscribeSheetViewModelTests: XCTestCase {
-  private let autoSearchKey = "autoSearchNewSubscriptions"
+  private let autoSearchKey = AccountPreferenceID.autoSearchNewSubscriptions.storageKey(
+    profileKey: "http://subscribe-sheet-tests.local|user:1")
 
   func testTotalEpisodeTextKeepsZeroAndTreatsNegativeAsNil() {
     let viewModel = SubscribeSheetViewModel(
@@ -142,10 +143,14 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     UserDefaults.standard.removeObject(forKey: autoSearchKey)
     defer { restoreUserDefaultsValue(originalValue, forKey: autoSearchKey) }
 
-    let viewModel = SystemViewModel(apiService: APIService.isolatedTestingInstance())
-
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://subscribe-sheet-tests.local"
+    configureSubscriber(service)
+    let viewModel = SystemViewModel(apiService: service)
     XCTAssertTrue(viewModel.autoSearchNewSubscriptions)
-    XCTAssertTrue(SystemViewModel.shouldAutoSearchNewSubscriptions)
+    XCTAssertNil(UserDefaults.standard.object(forKey: autoSearchKey))
+    viewModel.autoSearchNewSubscriptions = false
+    XCTAssertFalse(service.accountData.bool(for: .autoSearchNewSubscriptions))
   }
 
   func testSubscriptionHandlerDistinguishesNewAndExistingEditors() async throws {
@@ -802,50 +807,18 @@ final class SubscribeSheetViewModelTests: XCTestCase {
       apiService: APIService.isolatedTestingInstance()
     )
     viewModel.directories = [
-      TransferDirectoryConf(
-        name: "目录 A",
-        storage: "local",
-        download_path: "/downloads",
-        library_path: nil,
-        library_storage: nil,
-        transfer_type: "copy",
-        scraping: nil,
-        library_category_folder: nil,
-        library_type_folder: nil
-      ),
-      TransferDirectoryConf(
-        name: "目录 A 重复",
-        storage: "local",
-        download_path: "/downloads",
-        library_path: nil,
-        library_storage: nil,
-        transfer_type: "copy",
-        scraping: nil,
-        library_category_folder: nil,
-        library_type_folder: nil
-      ),
-      TransferDirectoryConf(
-        name: "空目录",
-        storage: "local",
-        download_path: "",
-        library_path: nil,
-        library_storage: nil,
-        transfer_type: "copy",
-        scraping: nil,
-        library_category_folder: nil,
-        library_type_folder: nil
-      ),
-      TransferDirectoryConf(
-        name: "目录 B",
-        storage: "local",
-        download_path: "/media",
-        library_path: nil,
-        library_storage: nil,
-        transfer_type: "copy",
-        scraping: nil,
-        library_category_folder: nil,
-        library_type_folder: nil
-      ),
+      DownloadDirectory(
+        name: "目录 A", storage: "local", download_path: "/downloads", save_path: "/downloads",
+        priority: nil, media_type: nil, media_category: nil),
+      DownloadDirectory(
+        name: "目录 A 重复", storage: "local", download_path: "/downloads", save_path: "/downloads",
+        priority: nil, media_type: nil, media_category: nil),
+      DownloadDirectory(
+        name: "空目录", storage: "local", download_path: "", save_path: "",
+        priority: nil, media_type: nil, media_category: nil),
+      DownloadDirectory(
+        name: "目录 B", storage: "local", download_path: "/media", save_path: "/media",
+        priority: nil, media_type: nil, media_category: nil),
     ]
 
     XCTAssertEqual(viewModel.savePathOptions, ["/downloads", "/media"])
@@ -1111,7 +1084,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     await SubscribeSheetURLProtocol.stub.reset()
     service.baseURLForTesting = "http://subscribe-sheet-tests.local"
     configureSubscriber(service)
-    UserDefaults.standard.set(false, forKey: autoSearchKey)
+    service.accountData.setBool(false, for: .autoSearchNewSubscriptions)
 
     let viewModel = await prepareNewSubscription(
       id: 777,
@@ -1183,7 +1156,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     await SubscribeSheetURLProtocol.stub.reset()
     service.baseURLForTesting = "http://subscribe-sheet-tests.local"
     configureSubscriber(service)
-    UserDefaults.standard.set(false, forKey: autoSearchKey)
+    service.accountData.setBool(false, for: .autoSearchNewSubscriptions)
 
     let viewModel = SubscribeSheetViewModel(
       subscribe: Subscribe(id: 779, name: "已有订阅", type: "电影", tmdbid: 123458),
@@ -1334,7 +1307,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     await SubscribeSheetURLProtocol.stub.reset()
     service.baseURLForTesting = "http://subscribe-sheet-tests.local"
     configureSubscriber(service)
-    UserDefaults.standard.set(false, forKey: autoSearchKey)
+    service.accountData.setBool(false, for: .autoSearchNewSubscriptions)
 
     let notifications = SubscribeSheetNotificationCounter()
     let observer = NotificationCenter.default.addObserver(
@@ -2429,7 +2402,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
       method: "DELETE", path: "/api/v1/subscribe/814")
     XCTAssertFalse(loaded)
     XCTAssertTrue(viewModel.isHeldByEpisodeTrial)
-    XCTAssertFalse(viewModel.canCancelEpisodeTrial, "不是管理员不提供取消")
+    XCTAssertTrue(viewModel.canCancelEpisodeTrial, "普通账号能取消本人在这台设备发起的试看，关闭弹窗不自动取消")
     XCTAssertNil(viewModel.loadErrorMessage)
     XCTAssertTrue(viewModel.isNewSubscription)
     XCTAssertNil(viewModel.subscribe.id)
@@ -2636,6 +2609,37 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     let withSlash = await SubscribeSheetURLProtocol.stub.requestCount(method: "POST", path: "/api/v1/subscribe/")
     let withoutSlash = await SubscribeSheetURLProtocol.stub.requestCount(method: "POST", path: "/api/v1/subscribe")
     return withSlash + withoutSlash
+  }
+
+  func testNewSubscriptionSurfacesRejectionAndKeepsUnknownReceiptSeparate() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SubscribeSheetServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://subscribe-sheet-tests.local"
+    configureSubscriber(service)
+    for (response, expected) in [
+      (#"{"success":false,"message_i18n":"  站点无权限  ","message":"forbidden"}"#, "站点无权限"),
+      (#"{"success":false,"message_i18n":" ","message":"已存在"}"#, "已存在"),
+      (#"{"success":false,"message":"https://service.local/?token=hidden"}"#, "订阅准备失败，请重试。"),
+      (#"{"message":"已存在"}"#, APIError.unconfirmedWriteText),
+    ] {
+      await stubCreate(tmdbID: 123490, existingList: "[]", returnedID: 830, readBack: "{}")
+      for path in ["/api/v1/subscribe", "/api/v1/subscribe/"] {
+        await SubscribeSheetURLProtocol.stub.respond(method: "POST", path: path, json: response)
+      }
+      let model = SubscribeSheetViewModel(
+        subscribe: Subscribe(name: "测试订阅", type: "电视剧", season: 1, tmdbid: 123490),
+        isNewSubscription: true, apiService: service)
+      let loaded = await model.loadData()
+      XCTAssertFalse(loaded)
+      XCTAssertEqual(model.loadErrorMessage, expected)
+      XCTAssertEqual(model.mustClose, expected == APIError.unconfirmedWriteText)
+      XCTAssertNil(model.subscribe.id)
+      let submitted = await postCount()
+      XCTAssertEqual(submitted, 1)
+    }
   }
 
   func testCreateReturningAnExistingSubscriptionEditsItWithoutPausingOrRollingBack() async throws {
@@ -3304,7 +3308,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     await SubscribeSheetURLProtocol.stub.reset()
     service.baseURLForTesting = "http://subscribe-sheet-tests.local"
     configureSubscriber(service)
-    UserDefaults.standard.set(true, forKey: autoSearchKey)
+    service.accountData.setBool(true, for: .autoSearchNewSubscriptions)
 
     let notifications = SubscribeSheetNotificationCounter()
     let observer = NotificationCenter.default.addObserver(
@@ -3359,7 +3363,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     await SubscribeSheetURLProtocol.stub.reset()
     service.baseURLForTesting = "http://subscribe-sheet-tests.local"
     configureSubscriber(service, features: features)
-    UserDefaults.standard.set(true, forKey: autoSearchKey)
+    service.accountData.setBool(true, for: .autoSearchNewSubscriptions)
     let viewModel = await prepareNewSubscription(
       id: id, name: name, tmdbID: tmdbID, apiService: service)
     let cleanup = {
@@ -3700,7 +3704,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
       let activation = path + "/status/832"
       let alreadyActivated = stage == "启用后变更"
       let skipSearch = stage == "已启用且关闭自动搜索"
-      if skipSearch { UserDefaults.standard.set(false, forKey: autoSearchKey) }
+      if skipSearch { service.accountData.setBool(false, for: .autoSearchNewSubscriptions) }
       let matches = stage == "保存后未变" || skipSearch
       let held = alreadyActivated ? activation : path
       await stub.suspend(method: "PUT", path: held)
@@ -4972,8 +4976,8 @@ private actor SubscribeSheetURLProtocolStub {
         data = #"[]"#.data(using: .utf8)!
       case ("GET", "/api/v1/download/clients"):
         data = #"[]"#.data(using: .utf8)!
-      case ("GET", "/api/v1/system/setting/public/Directories"):
-        data = #"{"value":[]}"#.data(using: .utf8)!
+      case ("GET", "/api/v1/download/paths"):
+        data = #"[]"#.data(using: .utf8)!
       case ("GET", "/api/v1/rule/groups"):
         data = Data(#"{"success":true,"data":{"rule_groups":[{"name":"订阅规则"}]}}"#.utf8)
       case ("GET", "/api/v1/system/setting/UserFilterRuleGroups"):

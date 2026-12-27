@@ -11,11 +11,10 @@
 // 修改：删去 iOS 分支（投屏）；按钮列表的 Swiftfin 设置项 `barActionButtons` / `menuActionButtons` 换成
 // `VideoPlayerDefaults` 里的同名常量（取值即 Swiftfin 默认值），过滤规则不变；菜单按钮一律用不带圈的省略号
 // （`AppSymbol.playerMenu`，带圈的已是加载中）。
+// 工具栏不设默认焦点：控制层的初始焦点由 `PlaybackControls` 交给进度条，工具栏内由系统落到可聚焦的按钮，不会指向禁用的「上一集」。
 //
 
 import SwiftUI
-
-// TODO: ensure changes on playback item change
 
 extension VideoPlayer.PlaybackControls.Toolbar {
 
@@ -43,20 +42,30 @@ extension VideoPlayer.PlaybackControls.Toolbar {
 
             filteredButtons.removeAll(equalTo: .pictureInPicture)
 
-            if mediaSession.playbackItem?.audioStreams.isEmpty == true {
-                filteredButtons.removeAll { $0 == .audio || $0 == .audioOffset }
+            // 载入时轨道表会短暂清空，工具栏保留上一份就绪布局，延迟菜单只看当前轨道。
+            if !mediaSession.playbackState.showsAudioButton {
+                filteredButtons.removeAll(equalTo: .audio)
             }
-
-            if mediaSession.playbackItem?.subtitleStreams.isEmpty == true {
-                filteredButtons.removeAll { $0 == .subtitles || $0 == .subtitleOffset }
+            if !mediaSession.playbackState.showsSubtitleButton {
+                filteredButtons.removeAll(equalTo: .subtitles)
+            }
+            if mediaSession.enginePlayer.audioTracks.isEmpty {
+                filteredButtons.removeAll(equalTo: .audioOffset)
+            }
+            if mediaSession.enginePlayer.subtitleTracks.isEmpty {
+                filteredButtons.removeAll(equalTo: .subtitleOffset)
             }
 
             if mediaSession.playbackItem == nil || !(mediaSession.player is MediaPlayerOffsetProviding) {
                 filteredButtons.removeAll { $0 == .audioOffset || $0 == .subtitleOffset }
             }
 
-            if !PlaybackSettings.isAvailable(for: mediaSession.playbackItem) {
-                filteredButtons.removeAll(equalTo: .playbackSettings)
+            if !Parts.isAvailable(for: mediaSession.playbackItem) {
+                filteredButtons.removeAll(equalTo: .parts)
+            }
+
+            if !Versions.isAvailable(for: mediaSession.playbackItem) {
+                filteredButtons.removeAll(equalTo: .versions)
             }
 
             if mediaSession.queue == nil {
@@ -77,7 +86,7 @@ extension VideoPlayer.PlaybackControls.Toolbar {
 
             if mediaSession.item.isLiveStream {
                 filteredButtons.removeAll { $0 == .playbackSpeed }
-                filteredButtons.removeAll { $0 == .playbackSettings }
+                filteredButtons.removeAll { $0 == .parts }
             }
 
             return filteredButtons
@@ -106,8 +115,8 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                 PictureInPicture()
             case .playbackSpeed:
                 PlaybackRateMenu()
-            case .playbackSettings:
-                PlaybackSettings()
+            case .parts:
+                Parts()
             case .playNextItem:
                 PlayNextItem()
             case .playPreviousItem:
@@ -120,6 +129,8 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                 Subtitles()
             case .subtitleOffset:
                 SubtitleOffset()
+            case .versions:
+                Versions()
             }
         }
 
@@ -171,11 +182,6 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                     .coordinatedFocus(ViewState.Focus.action("menu"), selection: $focusedButton)
                 }
             }
-            .defaultFocus(
-                $focusedButton,
-                ViewState.Focus.action(barActionButtons.first?.rawValue ?? "menu"),
-                priority: .userInitiated
-            )
             .focusSection()
         }
 

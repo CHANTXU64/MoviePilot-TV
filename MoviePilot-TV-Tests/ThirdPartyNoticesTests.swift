@@ -16,11 +16,17 @@ final class ThirdPartyNoticesTests: XCTestCase {
       "Niklas Haas", "VideoLAN and dav1d authors", "Two Orioles, LLC",
     ],
     "zimg-WTFPL": ["DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE"],
-    "libzvbi-ure-MIT": ["Computing Research Labs", "v0.2.46"],
+    "libzvbi-ure-MIT": ["Computing Research Labs", "v0.2.47"],
     "LibDovi-LICENSE": ["Copyright (c) quietvoid and contributors"],
     "Anime4K-MIT": ["Copyright (c) 2019-2021 bloc97"],
     "Kingfisher-LICENSE": ["Copyright (c) 2019 Wei Wang"],
     "MediaAccessibilityKit-LICENSE": ["Copyright (c) 2026 Ethan Pippin"],
+    "libass-ISC": ["ISC License", "Permission to use, copy, modify, and/or distribute this software"],
+    "FreeType-FTL": ["The FreeType Project LICENSE", "David Turner, Robert Wilhelm, and Werner Lemberg"],
+    "HarfBuzz-MIT": ["Old MIT", "Copyright © 2010-2022  Google, Inc."],
+    "fontconfig-LICENSE": ["fontconfig/COPYING", "Keith Packard"],
+    "libpng-LICENSE": ["PNG Reference Library License version 2", "Cosmin Truta"],
+    "swift-libass-MIT": ["MIT License", "Mihai Șeremet"],
     "SwiftDate-LICENSE": ["Copyright (c) 2018 Daniele Margutti"],
     "SwiftUI-Flow-LICENSE": ["Copyright (c) 2026 Laszlo Teveli"],
   ]
@@ -32,6 +38,7 @@ final class ThirdPartyNoticesTests: XCTestCase {
     "libdovi": "libdovi",
     "kingfisher": "Kingfisher",
     "mediaaccessibilitykit": "MediaAccessibilityKit",
+    "swift-libass": "swift-libass",
     "swiftdate": "SwiftDate",
     "swiftui-flow": "SwiftUI-Flow",
   ]
@@ -53,6 +60,21 @@ final class ThirdPartyNoticesTests: XCTestCase {
     let pins = try Self.resolvedPins()
     XCTAssertEqual(pins["aetherengine"], ThirdPartyNotices.aetherEngineVersion)
     XCTAssertEqual(pins["ffmpegbuild"], ThirdPartyNotices.ffmpegBuildVersion)
+    let zvbi = try XCTUnwrap(ThirdPartyNotices.all.first { $0.name == "libzvbi" })
+    XCTAssertTrue(zvbi.details.contains { $0.contains("CHANTXU64/FFmpegBuild/tree/\(ThirdPartyNotices.ffmpegBuildVersion)") })
+    XCTAssertEqual(pins["swift-libass"], ThirdPartyNotices.swiftLibassVersion)
+    let locations = try Self.resolvedLocations()
+    let swiftLibassLocation = try XCTUnwrap(locations["swift-libass"])
+    let swiftLibass = try XCTUnwrap(ThirdPartyNotices.all.first { $0.name == "swift-libass" })
+    XCTAssertTrue(
+      swiftLibass.details.contains { $0.contains(swiftLibassLocation) },
+      "源码链接要指向实际解析到的仓库")
+    let libass = try XCTUnwrap(ThirdPartyNotices.all.first { $0.name == "libass" })
+    XCTAssertTrue(
+      libass.details.contains { $0.contains("libass/tree/\(ThirdPartyNotices.libassVersion)") })
+    XCTAssertTrue(
+      libass.details.contains { $0.contains(swiftLibassLocation) },
+      "二进制包链接也要指向实际解析到的仓库")
     let aether = try XCTUnwrap(ThirdPartyNotices.all.first { $0.name == "AetherEngine" })
     XCTAssertTrue(
       aether.details.contains { $0.contains("AetherEngine/tree/\(ThirdPartyNotices.aetherEngineVersion)") })
@@ -101,5 +123,21 @@ final class ThirdPartyNoticesTests: XCTestCase {
     }
     let resolved = try JSONDecoder().decode(Resolved.self, from: Data(contentsOf: url))
     return Dictionary(uniqueKeysWithValues: resolved.pins.map { ($0.identity, $0.state.version ?? "") })
+  }
+
+  /// Package.resolved 里每个包的仓库地址，用来核对许可页的链接指向实际使用的仓库（例如 fork）。
+  private static func resolvedLocations() throws -> [String: String] {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+    let url = root.appendingPathComponent(
+      "MoviePilot-TV.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved")
+    struct Resolved: Decodable {
+      struct Pin: Decodable {
+        let identity: String
+        let location: String
+      }
+      let pins: [Pin]
+    }
+    let resolved = try JSONDecoder().decode(Resolved.self, from: Data(contentsOf: url))
+    return Dictionary(uniqueKeysWithValues: resolved.pins.map { ($0.identity, $0.location) })
   }
 }

@@ -139,6 +139,10 @@ final class HomeContinueWatchingRowTests: XCTestCase {
       avatar: nil
     )
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: backendVersion)
+    service.makePlaybackCoordinatorForTesting = {
+      PlaybackCoordinator(apiService: $0, mediaServerSession: HomeContinueWatchingURLProtocol.session)
+    }
+    service.accountData.setData(nil, for: .libraryRecognitionHistory)
     latestSelectionKey = service.profileKey.map { "home.latestMedia.selectedServer.v2_\($0)" }
     persistedSelectionKey = service.profileKey.map { "home.continueWatching.selectedServer.v1_\($0)" }
     if let latestSelectionKey { UserDefaults.standard.removeObject(forKey: latestSelectionKey) }
@@ -504,6 +508,22 @@ final class HomeContinueWatchingRowTests: XCTestCase {
       .play(.serverEpisode(serverName: "emby", itemID: "e1", destination: try embyDestination(service))))
   }
 
+  func testAmbiguousContinueWatchingCardsKeepDetailInsteadOfPlayingAnUnverifiedFile() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    await viewModel.refreshData()
+    for entry in [
+      #"{"server_type":"emby","type":"电影","id":"raw-only"}"#,
+      #"{"server_type":"emby","type":"电视剧","item_type":"Series","item_id":"s1"}"#,
+      #"{"server_type":"emby","type":"电视剧","item_type":"Season","item_id":"s2"}"#,
+      #"{"server_type":"plex","type":"电影","item_id":"42"}"#,
+    ] {
+      let item = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(entry.utf8))
+      XCTAssertEqual(viewModel.continueWatchingAction(for: item, server: "emby"), .detail)
+      XCTAssertFalse(viewModel.opensMediaServerApp(item, server: "emby"))
+    }
+  }
+
   func testAuditLateConfigurationDoesNotReorderNewerWatchState() async throws {
     let service = makeService()
     let viewModel = HomeViewModel(apiService: service)
@@ -768,6 +788,21 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertEqual(viewModel.continueWatchingAction(for: item, server: "emby"), .openInServerApp)
   }
 
+  func testSeriesUsesServerAppWhenInAppPlaybackIsDisabledOrUnsupported() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    await viewModel.refreshData()
+    let plex = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(
+      #"{"server_type":"Plex","type":"电视剧","item_type":"Show","item_id":"1"}"#.utf8))
+    let emby = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(
+      #"{"server_type":"Emby","type":"电视剧","item_type":"Series","item_id":"s1"}"#.utf8))
+    XCTAssertEqual(viewModel.continueWatchingAction(for: plex, server: "plex"), .openInServerApp)
+    XCTAssertEqual(viewModel.continueWatchingAction(for: emby, server: "emby"), .detail)
+    PlaybackPreferences.setInAppPlaybackEnabled(false)
+    XCTAssertEqual(viewModel.continueWatchingAction(for: emby, server: "emby"), .openInServerApp)
+    XCTAssertTrue(viewModel.opensMediaServerApp(emby, server: "emby"))
+  }
+
   func testPressOpensDetailWhenServerHasNoDeepLink() async throws {
     let service = makeService()
     let viewModel = HomeViewModel(apiService: service)
@@ -778,12 +813,13 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertEqual(viewModel.continueWatchingAction(for: item, server: "jellyfin"), .detail)
   }
 
-  func testNonAdminHidesBothMediaServerRows() async throws {
+  func testNonAdminBefore332HidesBothMediaServerRows() async throws {
     let service = makeService(admin: false)
     let viewModel = HomeViewModel(apiService: service)
     await viewModel.refreshData()
 
-    XCTAssertTrue(viewModel.continueWatchingServers.isEmpty, "读不到服务器配置就不显示这一行")
+    XCTAssertTrue(viewModel.latestMediaServers.isEmpty)
+    XCTAssertTrue(viewModel.continueWatchingServers.isEmpty, "低于 v3.3.2 不展示媒体库行")
     XCTAssertTrue(viewModel.continueWatching.isEmpty)
     XCTAssertFalse(viewModel.continueWatchingLoadFailed)
   }
@@ -1038,7 +1074,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     let item = try XCTUnwrap(viewModel.continueWatching.first)
 
     // 这台服务器没有配置，读不到条目。
-    let info = await viewModel.continueWatchingMediaInfo(for: item, server: "jellyfin")
+    let info = await viewModel.mediaServerSearchInfo(for: item, server: "jellyfin")
     XCTAssertNil(info?.tmdb_id)
     XCTAssertEqual(info?.title, "某片")
     XCTAssertEqual(info?.year, "2024")
@@ -1099,10 +1135,10 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     let configReadsBefore = Self.configReads()
 
     // 让身份读取停在读服务器配置那一步，期间换账号。
-    service.sessionScope.mediaServerConfigCache.invalidateAll()
+    service.mediaServerConfigCache.invalidateAll()
     let gate = DispatchSemaphore(value: 0)
     HomeContinueWatchingURLProtocol.stub.gateNextConfigRead(gate)
-    let pending = Task { await viewModel.continueWatchingMediaInfo(for: item, server: "jellyfin") }
+    let pending = Task { await viewModel.mediaServerSearchInfo(for: item, server: "jellyfin") }
     try await waitUntil { Self.configReads() > configReadsBefore }
     switchAccount(from: service)
     gate.signal()
@@ -1243,7 +1279,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertTrue(viewModel.latestMediaServers.isEmpty && viewModel.continueWatchingServers.isEmpty)
 
     // 让再次进入的那一轮停在读配置那一步。
-    service.sessionScope.mediaServerConfigCache.invalidateAll()
+    service.mediaServerConfigCache.invalidateAll()
     let gate = DispatchSemaphore(value: 0)
     HomeContinueWatchingURLProtocol.stub.gateNextConfigRead(gate)
     let configReadsBefore = Self.configReads()
@@ -1297,6 +1333,8 @@ final class HomeContinueWatchingRowTests: XCTestCase {
       #"{"tmdb_id":209867,"source":"themoviedb","media_id":"209867","title":"某剧","type":"电视剧","backdrop_path":"https://image.tmdb.org/t/p/original/cw-backdrop.jpg"}"#)
 
     viewModel.loadContinueWatchingPosterFallback(for: item, server: "emby")
+    XCTAssertEqual(requestCount(path: "/api/v1/media/search"), 0, "缺图不得单独触发标题识别")
+    await viewModel.focusCard(item, server: "emby", origin: nil, resume: true)
     try await waitUntil {
       viewModel.continueWatchingPosterFallbackURL(for: item, server: "emby") != nil
     }
@@ -1331,6 +1369,8 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertNil(item.imageURLs(using: service).image)
 
     viewModel.loadContinueWatchingPosterFallback(for: item, server: "emby")
+    XCTAssertEqual(requestCount(path: "/api/v1/media/search"), 0, "缺图不得单独触发标题识别")
+    await viewModel.focusCard(item, server: "emby", origin: nil, resume: true)
     try await waitUntil { requestCount(path: "/api/v1/media/recognize") > 0 }
     try await Task.sleep(for: .milliseconds(50))
 
@@ -1359,6 +1399,8 @@ final class HomeContinueWatchingRowTests: XCTestCase {
       #"{"tmdb_id":123,"source":"themoviedb","media_id":"123","title":"Emby Latest","type":"电影","poster_path":"https://image.tmdb.org/t/p/original/latest-poster.jpg"}"#)
 
     viewModel.loadPosterFallback(for: item, server: "emby")
+    XCTAssertEqual(requestCount(path: "/api/v1/media/search"), 0, "缺图不得单独触发标题识别")
+    await viewModel.focusCard(item, server: "emby", origin: nil, resume: false)
     try await waitUntil { viewModel.posterFallbackURL(for: item, server: "emby") != nil }
 
     let url = try XCTUnwrap(viewModel.posterFallbackURL(for: item, server: "emby"))
@@ -1395,6 +1437,8 @@ final class HomeContinueWatchingRowTests: XCTestCase {
       #"{"tmdb_id":123,"source":"themoviedb","media_id":"123","title":"Emby Latest","type":"电影","poster_path":"https://image.tmdb.org/t/p/original/latest-poster.jpg"}"#)
 
     viewModel.loadPosterFallback(for: item, server: "emby")
+    XCTAssertEqual(requestCount(path: "/api/v1/media/search"), 0, "缺图不得单独触发标题识别")
+    await viewModel.focusCard(item, server: "emby", origin: nil, resume: false)
     try await waitUntil { viewModel.posterFallbackURL(for: item, server: "emby") != nil }
     let searchesBeforeReject = requestCount(path: "/api/v1/media/search")
 
@@ -1414,6 +1458,8 @@ final class HomeContinueWatchingRowTests: XCTestCase {
 
     try await waitUntil { viewModel.posterFallbackURL(for: item, server: "emby") == nil }
     // 排除这部后重新识别，没有别的结果：不能把那张错图补回来。
+    XCTAssertEqual(requestCount(path: "/api/v1/media/search"), searchesBeforeReject)
+    await viewModel.focusCard(item, server: "emby", origin: nil)
     try await waitUntil { requestCount(path: "/api/v1/media/search") > searchesBeforeReject }
     try await Task.sleep(for: .milliseconds(100))
     XCTAssertNil(viewModel.posterFallbackURL(for: item, server: "emby"))
@@ -1433,6 +1479,8 @@ final class HomeContinueWatchingRowTests: XCTestCase {
       #"{"tmdb_id":209867,"source":"themoviedb","media_id":"209867","title":"某剧","type":"电视剧","backdrop_path":"https://image.tmdb.org/t/p/original/cw-backdrop.jpg"}"#)
 
     viewModel.loadContinueWatchingPosterFallback(for: item, server: "emby")
+    XCTAssertEqual(requestCount(path: "/api/v1/media/search"), 0, "缺图不得单独触发标题识别")
+    await viewModel.focusCard(item, server: "emby", origin: nil, resume: true)
     try await waitUntil {
       viewModel.continueWatchingPosterFallbackSource(for: item, server: "emby") != nil
     }
@@ -1469,6 +1517,8 @@ final class HomeContinueWatchingRowTests: XCTestCase {
       #"{"tmdb_id":123,"source":"themoviedb","media_id":"123","title":"Emby Latest","type":"电影","poster_path":"https://image.tmdb.org/t/p/original/latest-poster.jpg"}"#)
 
     viewModel.loadPosterFallback(for: item, server: "emby")
+    XCTAssertEqual(requestCount(path: "/api/v1/media/search"), 0, "缺图不得单独触发标题识别")
+    await viewModel.focusCard(item, server: "emby", origin: nil, resume: false)
     try await waitUntil { viewModel.posterFallbackURL(for: item, server: "emby") != nil }
 
     // 切为非超管权限后刷新：两行都应清空各自的补图缓存。
@@ -1512,6 +1562,8 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     defer { cancellable.cancel() }
 
     viewModel.loadContinueWatchingPosterFallback(for: item, server: "emby")
+    XCTAssertEqual(requestCount(path: "/api/v1/media/search"), 0, "缺图不得单独触发标题识别")
+    await viewModel.focusCard(item, server: "emby", origin: nil, resume: true)
     try await waitUntil {
       viewModel.continueWatchingPosterFallbackURL(for: item, server: "emby") != nil
     }
@@ -1536,7 +1588,6 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     let page = String(source[..<rowStart.lowerBound])
     let row = String(source[rowStart.lowerBound...])
 
-    XCTAssertTrue(page.contains(".task(id: isSelected)"), "页面重新激活时要重跑加载，切走时停掉轮询")
     XCTAssertTrue(
       page.contains(".onReceive(apiService.sessionScope.playbackCoordinator.watchStateUpdates)"),
       "数据刷新要等停止上报和进度写回发完")
@@ -1730,9 +1781,14 @@ private final class HomeContinueWatchingURLProtocolStub: @unchecked Sendable {
 
 private final class HomeContinueWatchingURLProtocol: URLProtocol {
   static let stub = HomeContinueWatchingURLProtocolStub()
+  static let session: URLSession = {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [HomeContinueWatchingURLProtocol.self]
+    return URLSession(configuration: configuration)
+  }()
 
   override class func canInit(with request: URLRequest) -> Bool {
-    request.url?.host == "home-continue-watching-tests.local"
+    request.url?.host == "home-continue-watching-tests.local" || request.url?.host == "emby.local"
   }
 
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -1740,6 +1796,11 @@ private final class HomeContinueWatchingURLProtocol: URLProtocol {
   override func startLoading() {
     guard let url = request.url else {
       client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+      return
+    }
+    // 直连媒体服务器不可用，继续观看仍能按标题识别。避免向局域网发出真实请求。
+    if url.host == "emby.local" {
+      client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
       return
     }
     let server = queryItem(named: "server", in: url)

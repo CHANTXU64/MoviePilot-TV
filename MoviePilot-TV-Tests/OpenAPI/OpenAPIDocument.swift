@@ -599,6 +599,7 @@ struct OpenAPIOperation: Equatable {
   let parameters: [OpenAPIParameter]
   let requestBodyRequired: Bool
   let requestBodySchema: OpenAPISchema?
+  let responseCodes: Set<String>
   let successContentType: String?
   let successSchema: OpenAPISchema?
   let innerDataSchema: OpenAPISchema?
@@ -650,6 +651,7 @@ enum OpenAPIOperationLoader {
         parameters: mergedParameters,
         requestBodyRequired: request.required,
         requestBodySchema: request.schema,
+        responseCodes: Set((object["responses"]?.objectValue ?? [:]).keys),
         successContentType: response.contentType,
         successSchema: response.schema,
         innerDataSchema: response.inner,
@@ -681,6 +683,7 @@ enum OpenAPIOperationLoader {
       parameters: [],
       requestBodyRequired: false,
       requestBodySchema: .unsupported(reason),
+      responseCodes: [],
       successContentType: nil,
       successSchema: .unsupported(reason),
       innerDataSchema: nil,

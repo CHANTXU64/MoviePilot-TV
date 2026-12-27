@@ -1,7 +1,7 @@
 import Foundation
 
 // 详情页集列表里一集的入口：能不能播、试看到哪一步，决定卡片上显示什么、按下做什么、长按菜单和单集面板里有哪些操作。
-// 只在应用内播放可用时（管理员、后端版本支持、设置里没关、有能播放的服务器）才有播放和试看；否则只能看单集简介。
+// 只在应用内播放可用时（后端版本支持、设置里没关、有能播放的服务器）才有播放和试看；否则只能看单集简介。
 
 /// 试看服务里和这一集有关的部分，卡片和单集面板据此显示。卡片不刷新进度，只读服务已有的结果。
 nonisolated struct EpisodeTrialSnapshot: Equatable, Sendable {
@@ -81,7 +81,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   let trial: EpisodeTrialSnapshot
   /// 不能发起试看的原因；nil 表示条件都满足。
   let trialBlock: EpisodeTrialBlock?
-  /// 能不能取消试看（管理员）。
+  /// 当前账号能否取消本机发起的试看。
   let canCancelTrial: Bool
   let allowsSeasonDateOffset: Bool
 
@@ -267,8 +267,10 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     case openPanel
   }
 
-  /// 按下卡片：确定能播就直接播，否则打开单集面板（只按季号集号找到的，先在面板里说明再播）。
-  var primaryAction: PrimaryAction { isPlayable ? .play : .openPanel }
+  /// 默认只直接播放已确认的文件。候选来自缺少可靠单集编号的列表时，沿用该候选的季集号准入判断。
+  private var canPlayFromCard: Bool { isPlayable || uncertainMatch?.match.acceptsCardPlayback == true }
+
+  var primaryAction: PrimaryAction { canPlayFromCard ? .play : .openPanel }
 
   enum PlayPauseAction: Equatable, Sendable {
     case play
@@ -277,9 +279,9 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     case explain(String)
   }
 
-  /// 遥控器播放键：确定能播就播；只按季号集号找到的打开面板；不能播时说明原因。
+  /// 遥控器播放键和按下卡片用相同的准入判断，不能播时说明原因。
   var playPauseAction: PlayPauseAction? {
-    if isPlayable { return .play }
+    if canPlayFromCard { return .play }
     if uncertainMatch != nil { return .openPanel }
     return notPlayableMessage.map(PlayPauseAction.explain)
   }
@@ -292,10 +294,10 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   }
 
   /// 长按菜单：只列现在能做的，最后是详情。菜单里的操作单集面板里都有。
-  /// 只按季号集号找到的集不放「播放」、有认不出是哪一集的文件时不放「试看」：要先看面板里的说明，从「详情」进去。
+  /// 需要先看说明的集不放「播放」；有认不出是哪一集的文件时不放「试看」。
   var menuActions: [MenuAction] {
     var actions: [MenuAction] = []
-    if isPlayable {
+    if canPlayFromCard {
       actions.append(.play)
     } else if trial.isInProgress, let id = cancellableSubscriptionID {
       actions.append(.cancelTrial(subscriptionID: id))

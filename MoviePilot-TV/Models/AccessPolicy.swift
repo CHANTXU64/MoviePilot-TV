@@ -4,10 +4,12 @@ import Foundation
 struct AccessPolicy {
   private let permissions: UserPermissions
   private let version: BackendVersion
+  private let userName: String?
 
   init(user: Token?, version: BackendVersion) {
     permissions = user?.userPermissions ?? UserPermissions(isAdministrator: false, flags: nil)
     self.version = version
+    userName = user?.user_name
   }
 
   var isAdministrator: Bool { permissions.isAdministrator }
@@ -38,6 +40,9 @@ struct AccessPolicy {
     }
   }
 
+  /// 整理入口按文件管理/历史记录权限开放。后端读目录和提交整理使用不同的功能级权限
+  /// （v3.3.5 起 `storage.settings` 要 manage.filemanager，`transfer.history` 只要
+  /// manage.history），目录读取失败由 `ReorganizeViewModel` 容忍，不能据此关闭入口。
   func canTransfer(fromHistory: Bool) -> Bool {
     fromHistory ? canViewHistory : allows(.fileManager)
   }
@@ -59,6 +64,17 @@ struct AccessPolicy {
     if isAdministrator { return .all }
     if canManageDownloads { return supportsDownloadPermissionState ? .all : .own }
     return supportsDownloadPermissionState && canAddDownload ? .own : .unavailable
+  }
+
+  /// 旧版下载列表可能返回全局任务，订阅进度和下载管理采用相同的本人范围。
+  func canViewDownload(userid: String?, username: String?) -> Bool {
+    switch downloads {
+    case .all: return true
+    case .unavailable: return false
+    case .own:
+      guard let userName, !userName.isEmpty else { return false }
+      return userid == userName || username == userName
+    }
   }
 
   enum RuleAccess { case available, pendingVersion, unavailable }

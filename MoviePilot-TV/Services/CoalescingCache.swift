@@ -127,6 +127,8 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
         result = try await flight.completion.wait()
       }
 
+      // 单键作废时只重读该键。被强刷取代的加载已经沿 successor 走到链尾。
+      if flight.isAbandoned { continue }
       switch result {
       case .success(let value):
         try validate()
@@ -161,6 +163,17 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   func invalidateInFlight() {
     generation &+= 1
     latestFlights.removeAll()
+  }
+
+  /// 只作废这次写入影响的键，尚在等待该键的读取方会重新取值。
+  func invalidate(_ key: Key) {
+    entries.removeValue(forKey: key)
+    latestFlights.removeValue(forKey: key)?.abandon()
+  }
+
+  /// 同一写入目标可能对应几代连接的缓存和在途读取。
+  func invalidate(where matches: (Key) -> Bool) {
+    for key in Set(entries.keys).union(latestFlights.keys) where matches(key) { invalidate(key) }
   }
 
   /// 只删掉这个键已经存下的值，不影响其他键，也不推进代际。
@@ -229,7 +242,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   private func finish(key: Key, flight: Flight, result: Result<Value, Error>) {
     // 调用方可能都已取消退出，完成时同样检查是否可以释放链尾。
     releaseLatestIfSettled(for: key)
-    guard flight.successor == nil, flight.generation == generation,
+    guard !flight.isAbandoned, flight.successor == nil, flight.generation == generation,
       case .success(let value) = result
     else { return }
     store(value, for: key)

@@ -17,6 +17,8 @@ struct ShelfMenuPicker<Value: Hashable>: View {
   /// 按钮上的文字由当前值生成，如「剧集组：默认」；不传时只显示当前值。
   var label: ((String) -> String)? = nil
   var groups: [ShelfMenuOptionGroup<Value>] = []
+  /// 不传时用系统按钮的字号。
+  var font: Font? = nil
 
   var body: some View {
     let selected = options.first { $0.value == selection }
@@ -37,7 +39,8 @@ struct ShelfMenuPicker<Value: Hashable>: View {
         }
       }
     } label: {
-      MenuButtonLabel(text: label?(value) ?? value, detail: selected?.detail)
+      let text = MenuButtonLabel(text: label?(value) ?? value, detail: selected?.detail)
+      if let font { text.font(font) } else { text }
     }
     .menuStyle(.button)
     .menuOrder(groups.isEmpty ? .automatic : .fixed)
@@ -83,10 +86,17 @@ struct MenuButtonLabel: View {
           .foregroundStyle(.secondary)
           .fixedSize(horizontal: true, vertical: false)
       }
-      Image(systemName: AppSymbol.menuDisclosure)
-        .font(.caption.bold())
-        .foregroundStyle(.secondary)
-        .accessibilityHidden(true)
+      MenuDisclosureMark()
     }
+  }
+}
+
+/// 按钮后面的上下箭头，表示点开是选项菜单。
+struct MenuDisclosureMark: View {
+  var body: some View {
+    Image(systemName: AppSymbol.menuDisclosure)
+      .font(.caption.bold())
+      .foregroundStyle(.secondary)
+      .accessibilityHidden(true)
   }
 }

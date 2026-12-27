@@ -148,6 +148,10 @@ class MediaActionHandler: ObservableObject {
     (attempt?.canPublish ?? true) && (source?.isCurrent ?? true)
   }
 
+  func reportRecognitionFailure(_ attempt: MediaActionAttempt) {
+    if attempt.canPublish, !Task.isCancelled { tmdbRecognitionFailureCount &+= 1 }
+  }
+
   func endRecognition(_ attempt: MediaActionAttempt) {
     guard activeAttempts.removeValue(forKey: attempt.id) != nil else { return }
     attempt.isFinished = true
@@ -213,7 +217,6 @@ class MediaActionHandler: ObservableObject {
     sourcePosterSources: [MediaDetailEntryPosterSource] = []
   ) async -> ImageNavigationEntry? {
     guard !Task.isCancelled, coordinator.isCurrent(sourceToken), apiService.requireDetailAccess() else { return nil }
-    let sessionSnapshot = apiService.sessionSnapshot()
     let images = item.imageURLs(using: apiService)
     let posterURL = loadingPosterURL ?? images.poster
     // 卡片的主图加载失败时会改显示原图，且 TMDB 目标会清空图片路径；保留可重算的来源输入，
@@ -222,84 +225,61 @@ class MediaActionHandler: ObservableObject {
       ? MediaDetailPlaceholderImage.posterSources(
         for: item, explicitPosterURL: loadingPosterURL, using: apiService)
       : sourcePosterSources
-    let isTV = MediaIdentifier.normalizedTMDBType(item.type) == "tv"
 
-    switch TMDBDetailOpenPolicy.decision(
+    let opening = Self.detailOpening(for: item, using: apiService, timeout: openRecognitionTimeout)
+    guard let resolve = opening.resolveTarget else {
+      return pushIfCurrent(opening.media, posterURL: posterURL, sourcePosterSources: resolvedPosterSources,
+        sourceToken: sourceToken, in: coordinator)
+    }
+    guard let entry = coordinator.push(
+      opening.media, loadingPosterURL: posterURL, sourcePosterSources: resolvedPosterSources,
+      ifCurrent: sourceToken, awaitsTargetResolution: true)
+    else { return nil }
+    coordinator.startDetailTargetResolution(entryID: entry.id, resolve: resolve)
+    return entry
+  }
+
+  struct DetailOpening {
+    let media: MediaInfo
+    /// 目标尚未确定时，先展示原条目，入栈后再向后端确认。
+    var resolveTarget: (@MainActor () async -> MediaInfo?)?
+  }
+
+  /// 点开一张媒体卡片该打开哪个详情。App 里的卡片和主屏卡片共用。
+  static func detailOpening(
+    for item: MediaInfo, using apiService: APIService, timeout: Duration = defaultOpenRecognitionTimeout
+  ) -> DetailOpening {
+    let decision = TMDBDetailOpenPolicy.decision(
       for: item,
       isEnabled: SystemViewModel.shouldDefaultOpenTMDBDetail,
       hasRecognitionReporting: apiService.supportsTMDBRecognitionReporting
-    ) {
-    case .openSource:
-      return pushIfCurrent(item, posterURL: posterURL, sourcePosterSources: resolvedPosterSources,
-          sourceToken: sourceToken, in: coordinator)
-
-    case .openTMDB(let tmdbId):
-      // 焦点预载已经拿到后端确认的目标：直接入栈并复用同一个预载任务。
-      if let target = apiService.mediaPreloader.confirmedTMDBTarget(for: item),
-        TMDBDetailOpenPolicy.targetKeepsConfirmedSeason(target, for: item)
-      {
-        return pushIfCurrent(target, posterURL: posterURL, sourcePosterSources: resolvedPosterSources,
-          sourceToken: sourceToken, in: coordinator)
-      }
-      // 来源季号不能直接当成 TMDB 季：先推入来源页，由后端确认后再切换。
-      if isTV, let season = item.season, season >= 0 {
-        return pushPendingDetail(
-          item,
-          in: coordinator,
-          sourceToken: sourceToken,
-          posterURL: posterURL,
-          sourcePosterSources: resolvedPosterSources,
-          sessionSnapshot: sessionSnapshot
-        )
-      }
-      // 电影没有 TMDB 季；条目上残留的季号不能带进 TMDB 目标。编号直接来自卡片，视为已确认。
-      var target = Self.tmdbJumpTarget(
-        for: item, tmdbId: tmdbId,
-        season: isTV ? nil : .some(nil))
-      target.tmdbRouteOrigin = Self.routeOrigin(for: item, tmdbId: tmdbId)
-      return pushIfCurrent(target, posterURL: posterURL, sourcePosterSources: resolvedPosterSources,
-          sourceToken: sourceToken, in: coordinator)
-
-    case .recognize:
-      // 焦点预载已经拿到后端确认的目标（含没有 tmdb_id 的豆瓣条目）：直接入栈并复用任务。
-      if let target = apiService.mediaPreloader.confirmedTMDBTarget(for: item),
-        TMDBDetailOpenPolicy.targetKeepsConfirmedSeason(target, for: item)
-      {
-        return pushIfCurrent(target, posterURL: posterURL, sourcePosterSources: resolvedPosterSources,
-          sourceToken: sourceToken, in: coordinator)
-      }
-      return pushPendingDetail(
-        item,
-        in: coordinator,
-        sourceToken: sourceToken,
-        posterURL: posterURL,
-        sourcePosterSources: resolvedPosterSources,
-        sessionSnapshot: sessionSnapshot
-      )
+    )
+    guard decision != .openSource else { return DetailOpening(media: item) }
+    // 焦点预载已经拿到后端确认的目标（含没有 tmdb_id 的豆瓣条目）：直接打开并复用同一个预载任务。
+    if let target = apiService.mediaPreloader.confirmedTMDBTarget(for: item),
+      TMDBDetailOpenPolicy.targetKeepsConfirmedSeason(target, for: item)
+    {
+      return DetailOpening(media: target)
     }
+    let isTV = MediaIdentifier.normalizedTMDBType(item.type) == "tv"
+    // 来源季号不能直接当成 TMDB 季：先打开来源页，由后端确认后再切换。
+    let needsSeason = isTV && (item.season ?? -1) >= 0
+    guard case .openTMDB(let tmdbId) = decision, !needsSeason else {
+      return DetailOpening(media: item, resolveTarget: targetConfirmation(for: item, using: apiService, timeout: timeout))
+    }
+    // 电影没有 TMDB 季；条目上残留的季号不能带进 TMDB 目标。编号直接来自卡片，视为已确认。
+    var target = tmdbJumpTarget(for: item, tmdbId: tmdbId, season: isTV ? nil : .some(nil))
+    target.tmdbRouteOrigin = routeOrigin(for: item, tmdbId: tmdbId)
+    return DetailOpening(media: target)
   }
 
-  private func pushPendingDetail(
-    _ item: MediaInfo,
-    in coordinator: ImageNavigationCoordinator,
-    sourceToken: ImageNavigationSourceToken,
-    posterURL: URL?,
-    sourcePosterSources: [MediaDetailEntryPosterSource],
-    sessionSnapshot: APIServiceSessionSnapshot
-  ) -> ImageNavigationEntry? {
-    guard
-      let entry = coordinator.push(
-        item,
-        loadingPosterURL: posterURL,
-        sourcePosterSources: sourcePosterSources,
-        ifCurrent: sourceToken,
-        awaitsTargetResolution: true
-      )
-    else { return nil }
-
-    let apiService = self.apiService
-    let timeout = self.openRecognitionTimeout
-    coordinator.startDetailTargetResolution(entryID: entry.id) {
+  /// 向后端确认 TMDB 目标的动作。确认不到、超时或会话已换时返回 nil，页面留在原来源。
+  private static func targetConfirmation(
+    for item: MediaInfo, using apiService: APIService,
+    timeout: Duration = MediaActionHandler.defaultOpenRecognitionTimeout
+  ) -> @MainActor () async -> MediaInfo? {
+    let sessionSnapshot = apiService.sessionSnapshot()
+    return {
       // 点击时的会话已失效时不要再发第一段映射查询；任务可能排队到刷新之后才开始。
       guard apiService.isSessionUnchanged(from: sessionSnapshot), !Task.isCancelled else {
         return nil
@@ -315,7 +295,6 @@ class MediaActionHandler: ObservableObject {
       else { return nil }
       return target
     }
-    return entry
   }
 
   /// 所有默认入口的入栈都经过这里：任务已被后一次点击取消时直接放弃。
@@ -356,30 +335,33 @@ class MediaActionHandler: ObservableObject {
 
   func searchResourcesTarget(
     for item: MediaInfo, sites: String? = nil
-  ) -> ResourceSearchRequest {
+  ) -> ResourceSearchRequest? {
+    guard let identity = item.apiMediaId else { return .byTitle(for: item, sites: sites) }
+    let title = item.resourceSearchTitle
+    // 搜索结果卡和下载复用此媒体，分享说明只留在原卡片上。
+    let media = item.subscribeShare?.toMediaInfo(includeShareMetadata: false, titleOverride: title) ?? item
     return ResourceSearchRequest(
-      keyword: item.apiMediaId ?? "",
+      keyword: identity,
       type: item.type,
       area: "title",
-      title: item.title ?? "Unknown",
+      title: title,
       year: item.year,
       season: item.season,
-      mediaInfo: item,
+      mediaInfo: media,
       sites: sites
     )
   }
 
   func searchResourcesTargetUsingDefaultSites(
-    for item: MediaInfo,
-    source: MediaActionSource? = nil
+    for item: MediaInfo, recognizeIfNeeded: Bool = false,
+    resolveIdentity: (@MainActor () async -> MediaInfo?)? = nil,
+    source: MediaActionSource?
   ) async -> ResourceSearchRequest? {
-    guard source?.isCurrent ?? true, apiService.accessPolicy.canSearchResources else { return nil }
-    let snapshot = apiService.sessionSnapshot()
-    let sites = await SystemViewModel.normalizedDefaultSearchSitesString(apiService: apiService)
-    guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
-      source?.isCurrent ?? true
+    guard let (target, sites) = await shortcutSearchTarget(
+      for: item, preference: .resource, recognizeIfNeeded: recognizeIfNeeded,
+      resolveIdentity: resolveIdentity, source: source)
     else { return nil }
-    return searchResourcesTarget(for: item, sites: sites)
+    return searchResourcesTarget(for: target, sites: sites)
   }
 
   /// 有媒体身份时按精确字幕搜索。季号只沿用条目上已经存在的值，0 保留，缺失不补当前季。
@@ -402,108 +384,55 @@ class MediaActionHandler: ObservableObject {
     )
   }
 
-  /// 快捷入口共用：外部身份查询与可选 TMDB 识别共用同一段识别进度，并在读取默认站点前结束，
-  /// 避免拿到现成编号后仍把站点接口耗时显示成「正在识别媒体信息」。
   func subtitleSearchRequestUsingDefaultSites(
     for item: MediaInfo, recognizeIfNeeded: Bool = false,
     resolveIdentity: (@MainActor () async -> MediaInfo?)? = nil,
-    source: MediaActionSource? = nil,
-    attempt: MediaActionAttempt? = nil
+    source: MediaActionSource?
   ) async -> SubtitleSearchRequest? {
-    guard apiService.accessPolicy.canSearchResources, SubtitleSearchRequest.supportsSubtitleSearch(item),
-      isActionActive(source: source, attempt: attempt)
-    else { return nil }
-    let snapshot = apiService.sessionSnapshot()
-    var resolvedItem = item
-    var target = item
-    if let resolveIdentity {
-      let ownedAttempt = attempt == nil ? beginRecognition(source: source) : nil
-      let activeAttempt = attempt ?? ownedAttempt
-      defer {
-        if let ownedAttempt { endRecognition(ownedAttempt) }
-      }
-      guard isActionActive(source: source, attempt: activeAttempt) else { return nil }
-      if let resolved = await resolveIdentity() {
-        resolvedItem = resolved
-        target = resolved
-      }
-      guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
-        isActionActive(source: source, attempt: activeAttempt)
-      else { return nil }
-      guard SubtitleSearchRequest.supportsSubtitleSearch(resolvedItem) else { return nil }
-      if recognizeIfNeeded, resolvedItem.identity == nil,
-        let recognized = await getTMDBJumpTarget(
-          for: resolvedItem, notifyWhenUnrecognized: false, useSharedMapping: false,
-          source: source, attempt: activeAttempt)
-      {
-        target = recognized
-      }
-    } else if recognizeIfNeeded, item.identity == nil,
-      let recognized = await getTMDBJumpTarget(
-        for: item, notifyWhenUnrecognized: false, useSharedMapping: false,
-        source: source, attempt: attempt)
-    {
-      target = recognized
-    }
-    guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
-      isActionActive(source: source, attempt: attempt)
-    else { return nil }
-    let sites = await SystemViewModel.normalizedDefaultSubtitleSearchSitesString(apiService: apiService)
-    guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
-      isActionActive(source: source, attempt: attempt)
+    guard let (target, sites) = await shortcutSearchTarget(
+      for: item, preference: .subtitle, recognizeIfNeeded: recognizeIfNeeded,
+      resolveIdentity: resolveIdentity, source: source)
     else { return nil }
     return subtitleSearchRequest(for: target, sites: sites)
-      ?? Self.titleSubtitleSearchRequest(keyword: resolvedItem.title ?? "", sites: sites)
+      ?? Self.titleSubtitleSearchRequest(keyword: target.resourceSearchTitle ?? "", sites: sites)
   }
 
-  /// 媒体服务器条目（「最近添加」「继续观看」）搜索前识别：
-  /// 外部身份查询与 TMDB 识别共用同一段识别进度，返回前立刻结束；
-  /// 这样后续读取默认站点时不再把站点接口耗时显示成「正在识别媒体信息」。
-  func recognizeMediaServerTarget(
-    for item: MediaInfo,
-    resolveIdentity: (@MainActor () async -> MediaInfo?)? = nil,
-    notifyWhenUnrecognized: Bool = false,
-    useSharedMapping: Bool = false,
-    source: MediaActionSource? = nil,
-    sessionSnapshot: APIServiceSessionSnapshot? = nil
-  ) async -> (info: MediaInfo, target: MediaInfo?) {
-    guard isActionActive(source: source) else { return (item, nil) }
-    let snapshot = sessionSnapshot ?? apiService.sessionSnapshot()
-    var resolvedInfo = item
-    if let resolveIdentity {
-      let attempt = beginRecognition(source: source)
-      defer { endRecognition(attempt) }
-      guard isActionActive(source: source, attempt: attempt) else { return (resolvedInfo, nil) }
-      if let resolved = await resolveIdentity() {
-        resolvedInfo = resolved
-      }
-      // 期间换了账号或离开了原页面就终止整个操作：不能拿旧动作继续向后端发识别请求。
-      guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
-        isActionActive(source: source, attempt: attempt)
-      else {
-        return (resolvedInfo, nil)
-      }
-      let target = await getTMDBJumpTarget(
-        for: resolvedInfo,
-        notifyWhenUnrecognized: notifyWhenUnrecognized,
-        useSharedMapping: useSharedMapping,
-        source: source,
-        attempt: attempt
-      )
-      return (resolvedInfo, target)
+  /// 两种快捷搜索共用身份、片名和站点校验。识别进度在站点请求前结束。
+  private func shortcutSearchTarget(
+    for item: MediaInfo, preference: SiteFilterViewModel.Preference, recognizeIfNeeded: Bool,
+    resolveIdentity: (@MainActor () async -> MediaInfo?)?, source: MediaActionSource?
+  ) async -> (MediaInfo, String?)? {
+    let snapshot = apiService.sessionSnapshot()
+    func canContinue(_ attempt: MediaActionAttempt? = nil) -> Bool {
+      !Task.isCancelled && apiService.isSessionUnchanged(from: snapshot)
+        && apiService.accessPolicy.canSearchResources && isActionActive(source: source, attempt: attempt)
     }
-    guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
-      isActionActive(source: source)
-    else {
-      return (resolvedInfo, nil)
+    guard canContinue(), preference != .subtitle || SubtitleSearchRequest.supportsSubtitleSearch(item)
+    else { return nil }
+    var target = item
+    do {
+      let attempt = resolveIdentity == nil ? nil : beginRecognition(source: source)
+      defer { if let attempt { endRecognition(attempt) } }
+      if let resolveIdentity {
+        let resolved = await resolveIdentity()
+        guard canContinue(attempt) else { return nil }
+        if let resolved, resolved.hasResourceSearchTarget { target = resolved }
+        if preference == .subtitle, !SubtitleSearchRequest.supportsSubtitleSearch(target) { return nil }
+      }
+      guard target.hasResourceSearchTarget else {
+        NotificationCenter.default.post(name: .searchTargetUnavailable, object: apiService)
+        return nil
+      }
+      if recognizeIfNeeded, target.identity == nil {
+        target = await getTMDBJumpTarget(
+          for: target, notifyWhenUnrecognized: false, useSharedMapping: false,
+          source: source, attempt: attempt) ?? target
+      }
     }
-    let target = await getTMDBJumpTarget(
-      for: resolvedInfo,
-      notifyWhenUnrecognized: notifyWhenUnrecognized,
-      useSharedMapping: useSharedMapping,
-      source: source
-    )
-    return (resolvedInfo, target)
+    guard canContinue() else { return nil }
+    let query = await SystemViewModel.defaultSiteQuery(for: preference, apiService: apiService)
+    guard canContinue(), case .sites(let sites)? = query?.forSubmission(using: apiService) else { return nil }
+    return (target, sites)
   }
 
   static func titleSubtitleSearchRequest(keyword: String, sites: String?) -> SubtitleSearchRequest? {

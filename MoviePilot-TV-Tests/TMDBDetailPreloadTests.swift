@@ -399,6 +399,6 @@ final class TMDBDetailPreloadTests: XCTestCase {
 
     XCTAssertTrue(source.contains("预加载 TMDB 详情"))
     XCTAssertTrue(source.contains("viewModel.preloadTMDBDetails"))
-    XCTAssertTrue(source.contains("case .preloadTMDBDetails:"))
+    XCTAssertTrue(source.contains("case (.root, .preloadTMDBDetails):"))
   }
 }

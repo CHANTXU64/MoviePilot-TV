@@ -14,13 +14,14 @@ struct TorrentCard: View {
 
   init(context: Context, overrideMediaInfo: MediaInfo? = nil, isCandidate: Bool = false,
     onDownloadPresentationChange: ((Bool) -> Void)? = nil) {
+    let isCandidate = isCandidate || context.match_status == "candidate"
     self.isCandidate = isCandidate
     self.onDownloadPresentationChange = onDownloadPresentationChange
     self.context = context
-    // 如果提供了 overrideMediaInfo，则使用它，否则使用 context.media_info
+    // 未确认资源不借用目标媒体，也不把站点给出的身份带入下载。
     media = isCandidate ? nil : overrideMediaInfo ?? context.media_info
     meta = context.meta_info
-    torrent = context.torrent_info
+    torrent = isCandidate ? context.torrent_info?.withoutMediaIdentity : context.torrent_info
   }
 
   private var volumeFactorColor: Color {
@@ -83,7 +84,7 @@ struct TorrentCard: View {
           }
           Spacer(minLength: 0)
           if let seasonEpisode = MediaIdentifier.normalizedString(meta?.season_episode) {
-            Text(seasonEpisode.formattedSeasonEpisode())
+            Text(seasonEpisode.formattedSeasonEpisode(compact: true))
               .font(.caption2)
               .bold()
               .padding(.horizontal, 8)
@@ -161,6 +162,12 @@ struct TorrentCard: View {
           // 站点
           if let siteName = MediaIdentifier.normalizedString(torrent.site_name) {
             TorrentCardTag(text: siteName)
+          }
+          if torrent.hit_and_run == true {
+            TorrentCardTag(text: "需保种 (H&R)").foregroundStyle(.orange)
+          }
+          if let remaining = torrent.promotionTimeLabel {
+            TorrentCardTag(text: remaining)
           }
           // 流媒体平台
           if let webSource = MediaIdentifier.normalizedString(meta?.web_source) {

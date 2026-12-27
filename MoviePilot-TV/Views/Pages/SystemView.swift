@@ -20,24 +20,36 @@ struct SystemView: View {
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.topShelfPresentation) private var topShelfPresentation
   @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-  @AppStorage(FocusEmphasis.storageKey) private var focusEmphasisEnabled = FocusEmphasis.defaultEnabled
+  @Environment(\.accountBook) private var accountBook
   @StateObject private var viewModel: SystemViewModel
   @StateObject private var recommendViewModel: RecommendViewModel
   @StateObject private var topShelfExplore: ExploreViewModel
   @StateObject private var exploreContentSources: ExploreViewModel
   @StateObject private var logViewerViewModel: LogViewerViewModel
   @StateObject private var mediaSources: MediaSourceOptionsModel
+  @StateObject private var mediaLibraries: MediaLibraryListModel
   @ObservedObject private var apiService: APIService
+  @ObservedObject private var searchHistory: SearchHistoryStore
   private var memoryOptimization: MemoryOptimizationSettings
   @EnvironmentObject private var topShelfManager: TopShelfManager
   @State private var didLoadSystemInfo = false
+  @EnvironmentObject private var notificationManager: NotificationManager
   @State private var showAppInfo = false
   @State private var selectedDetail: SystemSettingsDetailItem?
   @State private var updateNotice: AppChangelogEntry?
   @State private var showLogoutConfirmation = false
   @State private var revokingPlaintext: APIServiceSessionSnapshot?
+  @State private var confirmingTrueHD = false
+  #if DEBUG || TESTING
+  @AppStorage(PlaybackPreferences.discScanDiagnosticsKey) private var discScanDiagnostics = false
+  @AppStorage(PlaybackPreferences.nativeVideoFrameDiagnosticsKey) private var nativeVideoFrameDiagnostics = false
+  #endif
   @State private var clearingMemory: (kind: SystemViewModel.PlaybackMemory, snapshot: APIServiceSessionSnapshot)?
   @State private var showsEpisodeTrialRule = false
+  /// 等待确认的退出登录或移除账号。
+  @State private var accountConfirmation: AccountConfirmation?
+  /// 添加账号、重新登录表单，由根视图呈现。
+  @Binding private var accountForm: AccountFormRequest?
   /// 「货架与顺序」「数据源与顺序」是否处于排序模式；同一时间只有一个排序页在前台。
   @State private var isOrderingContent = false
   /// 排序模式里当前拿起的行（货架或数据源 id）；拿起时返回键先放下。
@@ -51,20 +63,26 @@ struct SystemView: View {
   @State private var pageOffsetDepth = 0
   @State private var navigationRevision = 0
   @FocusState private var focusedItem: SystemSettingsFocus?
+  /// 左侧图标和说明对应的那一行。弹窗、长按菜单、选项菜单打开时焦点不在列表里，这里仍是原来的行。
+  @State private var previewedItem: SystemSettingsFocus?
 
   init(
     isSelected: Bool = true,
     apiService: APIService,
     initialPage: SystemSettingsPage = .root,
-    pendingPage: Binding<SystemSettingsPage?> = .constant(nil)
+    pendingPage: Binding<SystemSettingsPage?> = .constant(nil),
+    accountForm: Binding<AccountFormRequest?> = .constant(nil)
   ) {
     self.isSelected = isSelected
     _pendingPage = pendingPage
+    _accountForm = accountForm
     self.apiService = apiService
+    searchHistory = apiService.accountData.store.searchHistory
     memoryOptimization = MemoryOptimizationSettings()
     _topShelfExplore = StateObject(wrappedValue: ExploreViewModel(apiService: apiService, sourcePolicy: .topShelf))
     _exploreContentSources = StateObject(wrappedValue: ExploreViewModel(apiService: apiService, sourcePolicy: .contentSettings))
     _mediaSources = StateObject(wrappedValue: MediaSourceOptionsModel(apiService: apiService))
+    _mediaLibraries = StateObject(wrappedValue: MediaLibraryListModel(apiService: apiService))
     _viewModel = StateObject(wrappedValue: SystemViewModel(apiService: apiService))
     _recommendViewModel = StateObject(wrappedValue: RecommendViewModel(selectShelf: false, apiService: apiService))
     _logViewerViewModel = StateObject(wrappedValue: LogViewerViewModel())
@@ -84,13 +102,19 @@ struct SystemView: View {
 
   private var canConfigureExplore: Bool { apiService.accessPolicy.canExplore }
 
+  private var canConfigureLibraryRecognition: Bool {
+    apiService.playbackAvailability.canReadMediaRows && apiService.accessPolicy.canViewDetails
+      && apiService.accountData.hasPreferenceAccount
+  }
+  private var canConfigureMediaLibraries: Bool { apiService.playbackAvailability.canBrowseLibraries }
+
   private var canConfigureRecommendations: Bool {
     apiService.accessPolicy.canRecommend
   }
 
-  /// 应用内播放需要读取媒体服务器配置，只有管理员可用。
-  private var canConfigurePlayback: Bool {
-    apiService.canRequestSuperUserEndpoints
+  private var searchHistorySummary: String {
+    let count = apiService.accountData.recentSearches.count
+    return count > 0 ? "最近搜索 \(count) 条" : "无记录"
   }
 
   private var canConfigureCustomFilters: Bool {
@@ -121,13 +145,30 @@ struct SystemView: View {
     )
   }
 
+  private var canShareLogs: Bool {
+    isSelected && scenePhase == .active && route.last == .logs && !topShelfPresentation.blocksInteraction
+  }
+
+  private func exportLogs() {
+    guard canShareLogs, selectedDetail == nil else { return }
+    let server = LogExportServer()
+    selectedDetail = .logExport(server)
+    server.start(logViewerViewModel.makeExportRequest())
+  }
+
+  private func closeLogExport() {
+    guard case .logExport(let server) = selectedDetail else { return }
+    server.stop()
+    selectedDetail = nil
+  }
+
   var body: some View {
     let activePage = route.last ?? .root
     let pages = [.root] + displayedRoute
     let shouldCheckVersions = isSelected && scenePhase == .active
 
     HStack(alignment: .top, spacing: Self.columnSpacing) {
-      preview(for: activePage, focusedItem: focusedItem)
+      preview(for: activePage, item: previewedItem)
         .frame(width: Self.previewWidth)
         .padding(.top, Self.previewTopPadding)
         .offset(x: 50, y: -40)
@@ -173,19 +214,43 @@ struct SystemView: View {
       presentUpdateNoticeIfNeeded()
     }
     .onReceive(apiService.navigationResets) { _ in
+      closeLogExport()
       showAppInfo = false
+      orderResetPage = nil
       selectedDetail = nil
       updateNotice = nil
       showLogoutConfirmation = false
       revokingPlaintext = nil
+      confirmingTrueHD = false
       clearingMemory = nil
       showsEpisodeTrialRule = false
+      accountConfirmation = nil
+      accountForm = nil
     }
     .onChange(of: pendingPage) { _, _ in
       consumePendingPage()
     }
+    .onChange(of: canShareLogs) { _, active in
+      if !active { closeLogExport() }
+    }
+    .onChange(of: accountBook?.currentAccountID) { _, id in
+      guard id != nil else { return }
+      if route.last == .connection {
+        showLogoutConfirmation = false
+        revokingPlaintext = nil
+        pop()
+      } else if focusedItem == .connection {
+        focusedItem = .accounts
+      }
+    }
+    .onChange(of: focusedItem) { _, item in
+      if let item { previewedItem = item }
+    }
     .onChange(of: isSelected) { _, selected in
-      guard selected else { return }
+      guard selected else {
+        previewedItem = nil
+        return
+      }
       presentUpdateNoticeIfNeeded()
     }
     .task(id: isSelected && canConfigureCustomFilters) {
@@ -194,6 +259,7 @@ struct SystemView: View {
     }
     .task(id: shouldCheckVersions) {
       guard shouldCheckVersions else { return }
+      if activePage == .playback { viewModel.reloadPlaybackSettings() }
       async let appUpdate: Void = viewModel.checkAppUpdateIfNeeded()
       async let compatibility: Void = viewModel.checkCompatibilityManifestIfNeeded()
       _ = await (appUpdate, compatibility)
@@ -204,6 +270,11 @@ struct SystemView: View {
       didLoadSystemInfo = true
       await viewModel.loadSites()
     }
+    .onChange(of: canConfigureMediaLibraries) { _, available in
+      guard !available, route.last == .mediaLibraries else { return }
+      if orderResetPage == .mediaLibraries { orderResetPage = nil }
+      pop()
+    }
     .onChange(of: apiService.accessPolicy.searchSiteSource) { _, source in
       if didLoadSystemInfo, source != .unavailable { Task { await viewModel.loadSites() } }
     }
@@ -212,6 +283,14 @@ struct SystemView: View {
     }
     .sheet(isPresented: $showsEpisodeTrialRule) {
       EpisodeTrialRuleSheet(service: apiService.sessionScope.episodeTrial, apiService: apiService)
+    }
+    .accountConfirmationAlert($accountConfirmation, book: accountBook) { _ in
+      // 移除的是其他账号时，那一行消失，焦点交给当前账号。移除当前账号后整个设置页会换掉。
+      moveFocus(to: firstItem(on: .accounts))
+    }
+    .onChange(of: accountConfirmation == nil && accountForm == nil) { _, closed in
+      // 从长按菜单打开时，系统记住的焦点是已经消失的菜单，关闭后会落到标签栏，要主动交还给原来的行。
+      if closed, let previewedItem { moveFocus(to: previewedItem) }
     }
     .sheet(item: $selectedDetail) { detail in
       // 更新历史和日志详情共用这一个 item sheet，写法与版本更新历史相同。
@@ -222,6 +301,13 @@ struct SystemView: View {
         ThirdPartyLicenseSheet(notice: notice).equatable()
       case .log(let record):
         LogRecordDetailSheet(record: record)
+      case .logExport(let server):
+        LogExportSheet(server: server) {
+          guard canShareLogs, case .logExport(let current) = selectedDetail, current === server else { return }
+          server.start(logViewerViewModel.makeExportRequest())
+        } close: {
+          closeLogExport()
+        }
       }
     }
     .alert(
@@ -252,6 +338,16 @@ struct SystemView: View {
     } message: { _ in
       Text("调整过的顺序会被清除，显示和隐藏的设置不受影响。")
     }
+    .alert("开启 TrueHD 直通？", isPresented: $confirmingTrueHD) {
+      Button("取消", role: .cancel) {}
+      Button("开启", role: .destructive) {
+        if viewModel.playbackSettingRows.contains(.trueHD) {
+          viewModel.playbackTuning.trueHD = true
+        }
+      }
+    } message: {
+      Text("仅供 HDMI 直连支持 TrueHD 的功放试用。请先调低音量，关闭 Apple TV 的连续音频连接和导航音效。不兼容时可能出现强烈噪声或无声。更换音响前请关闭直通。直通时画面也会切换播放路径，换集可能短暂黑屏。")
+    }
     .alert(
       Text(clearingMemory.map { "\($0.kind.rawValue)？" } ?? "清除记忆？"),
       isPresented: Binding(get: { clearingMemory != nil }, set: { if !$0 { clearingMemory = nil } }),
@@ -262,22 +358,22 @@ struct SystemView: View {
     } message: { request in
       switch request.kind {
       case .tracks:
-        Text("将清除当前账号在这台 Apple TV 上记住的音轨和字幕选择。选版记忆、首选语言和字幕模式会保留。")
+        Text("将清除当前账号在这台 Apple TV 上记住的音轨、字幕和文本样式选择。选版记忆、首选语言、字幕模式和默认文本样式会保留。")
       case .versions:
-        Text("将清除当前账号在这台 Apple TV 上为电影和单集记住的版本。下次播放时自动选版，音轨和字幕选择会保留。")
+        Text("将清除当前账号在这台 Apple TV 上记住的电影和单集版本，以及整剧选版偏好。下次播放时自动选版，音轨和字幕选择会保留。")
       }
     }
   }
 
-  private func preview(for page: SystemSettingsPage, focusedItem: SystemSettingsFocus?) -> some View {
-    // 状态区只在根页面显示；进入二级页面时左侧说明属于那一页，跟着显示会显得乱。
-    let statusLines = page == .root ? viewModel.versionStatusLines : []
+  private func preview(for page: SystemSettingsPage, item: SystemSettingsFocus?) -> some View {
+    let statusLines: [String] = switch page {
+    case .root: viewModel.versionStatusLines
+    case .playback: viewModel.playbackMemoryStatusLine.map { [$0] } ?? []
+    default: []
+    }
 
     return VStack(spacing: 0) {
-      Image("SettingsLogoGlass")
-        .resizable()
-        .scaledToFit()
-        .frame(width: 660, height: 440)
+      artwork(for: page, item: item)
 
       if !statusLines.isEmpty {
         VStack(spacing: 6) {
@@ -294,34 +390,81 @@ struct SystemView: View {
         .padding(.top, 28)
       }
 
-      if let description = previewDescription(for: page, focusedItem: focusedItem) {
+      if let description = previewText(for: page, focusedItem: item) {
         Text(description)
           .foregroundStyle(.secondary)
           .multilineTextAlignment(.center)
-          // 最长的根页面说明约 5 行，状态区出现时也保留 5 行，只缩小上方间距，避免说明被截断。
-          .lineLimit(5)
+          // 设置说明都很短，过滤规则列出的条件可能较长，所以留 6 行。状态区出现时只缩小上方间距。
+          .lineLimit(6)
           .frame(maxWidth: 600)
           .padding(.top, statusLines.isEmpty ? 58 : 26)
       }
     }
+    // 账号页的图标区更高，说明随换页平移，不和正在淡出的账号信息叠在一起。
+    .transaction(value: page, Self.animatePreview)
+  }
+
+  /// 图标变了才淡入淡出。同一页的图标区高度不变，换图标时下面的说明不跟着上下跳。
+  private func artwork(for page: SystemSettingsPage, item: SystemSettingsFocus?) -> some View {
+    let artwork = SystemSettingsArtwork.resolve(
+      page: page, item: item,
+      accountIDs: accountBook?.accounts.map(\.id) ?? [], currentAccountID: accountBook?.currentAccountID)
+
+    return ZStack(alignment: .top) {
+      Group {
+        switch artwork {
+        case .image(let name):
+          Image(name)
+            .resizable()
+            .scaledToFit()
+            .frame(width: 660, height: 440)
+        case .account(let id):
+          // 账号页再列出服务器、身份和登录信息。
+          if let account = accountBook?.account(id) {
+            AccountSettingsPreview(account: account, showsDetails: page == .accounts,
+              currentVersion: id == accountBook?.currentAccountID ? viewModel.backendVersionText : nil)
+          }
+        }
+      }
+      .id(artwork)
+      .transition(.opacity)
+    }
+    .transaction(value: artwork, Self.animatePreview)
+    .frame(minHeight: page == .accounts ? 540 : 440, alignment: .top)
+  }
+
+  /// 换页时 `updateRoute` 关掉了隐式动画，`.animation` 不会生效，所以直接改事务。
+  private static func animatePreview(_ transaction: inout Transaction) {
+    transaction.animation = .easeInOut(duration: pageAnimationDuration)
+  }
+
+  private var settingsCanHandleExit: Bool {
+    !topShelfPresentation.blocksInteraction && isSelected
+      && !showAppInfo && updateNotice == nil && selectedDetail == nil
+      && !showLogoutConfirmation && !confirmingTrueHD && clearingMemory == nil && !showsEpisodeTrialRule
+      && accountConfirmation == nil && accountForm == nil && revokingPlaintext == nil && orderResetPage == nil
   }
 
   private func slidingPage(_ page: SystemSettingsPage, isActive: Bool) -> some View {
-    pageView(page, isActive: isActive)
+    let handlesExit = settingsCanHandleExit && isActive && page != .root
+    return pageView(page, isActive: isActive)
       .frame(width: Self.listWidth, alignment: .top)
       .frame(maxHeight: .infinity, alignment: .top)
       .allowsHitTesting(isActive)
-      .systemSettingsExitCommand(
-        isEnabled: !topShelfPresentation.blocksInteraction && isSelected && isActive && page != .root && clearingMemory == nil
-      ) {
-        guard revokingPlaintext == nil, !PresentationReadyAction.isModalPresenting else { return }
-        // 排序时拿起了一行：返回键先放下，留在本页。
-        if movingContentID != nil {
-          movingContentID = nil
-        } else {
-          pop()
-        }
-      }
+      .accessibilityHidden(!isActive)
+      // 修饰符一直挂着，不需要时只传空：按条件拆装会让整页重建，弹窗关闭后焦点和滚动位置都会丢。
+      .onExitCommand(perform: handlesExit ? { handleExit() } : nil)
+  }
+
+  /// 子页的返回键。弹窗开着或正在关闭时不处理，避免关弹窗的同时退出本页。
+  private func handleExit() {
+    guard settingsCanHandleExit, !PresentationReadyAction.isModalPresenting else { return }
+    // 排序时拿起了一行：返回键先放下，留在本页。
+    if movingContentID != nil {
+      movingContentID = nil
+    } else {
+      pop()
+    }
   }
 
   private func pageView(_ page: SystemSettingsPage, isActive: Bool) -> some View {
@@ -330,16 +473,19 @@ struct SystemView: View {
         if page == .logs {
           // 日志页自己用 ScrollView + LazyVStack。再包进外层 VStack 会让卡片一次性全部实例化。
           LogViewerView(
+            isRecordingShared: isShared(.logRecording),
             viewModel: logViewerViewModel,
             focusedItem: $focusedItem,
-            selectedRecord: selectedLogRecordBinding
+            selectedRecord: selectedLogRecordBinding,
+            export: exportLogs
           )
           .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         } else {
           ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 30) {
+              // 顶部留白算在锚点里：锚点从内容最上沿开始，滚回顶部时才不会滚过头，列表不会挪一下。
               Color.clear
-                .frame(height: 1)
+                .frame(height: 9)
                 .id(Self.topAnchorID)
 
               switch page {
@@ -347,6 +493,10 @@ struct SystemView: View {
                 rootPage
               case .connection:
                 connectionPage
+              case .accounts:
+                if let accountBook {
+                  accountsPage(accountBook)
+                }
               case .mediaSourceSelection:
                 if apiService.accessPolicy.canSearchMedia {
                   mediaSourceSelectionPage
@@ -391,10 +541,10 @@ struct SystemView: View {
                 }
               case .exploreContent:
                 if canConfigureExplore { exploreContentPage }
+              case .mediaLibraries:
+                if canConfigureMediaLibraries { mediaLibrariesPage }
               case .playback:
-                if canConfigurePlayback {
-                  playbackPage
-                }
+                playbackPage
               case .changelog:
                 changelogPage
               case .licenses:
@@ -404,7 +554,6 @@ struct SystemView: View {
               }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 8)
             .padding(.bottom, Self.contentBottomPadding)
           }
         }
@@ -414,11 +563,11 @@ struct SystemView: View {
         SystemSettingsRootBackObserver(
           // Sheet / Alert 呈现期间禁用 Menu 手势：否则按 Menu 关闭弹层时
           // 会同时触发 scrollTo(top)，随后焦点恢复又滚回原行，形成"先上滑再下滑"。
-          isEnabled: !topShelfPresentation.blocksInteraction && isSelected && isActive && page == .root
-            && !showAppInfo && updateNotice == nil && selectedDetail == nil
-            && !showLogoutConfirmation && clearingMemory == nil && !showsEpisodeTrialRule,
+          isEnabled: settingsCanHandleExit && isActive && page == .root,
           onExitPress: {
             focusedItem = nil
+            // 列表滚回顶部，左侧也回到首页默认的样子，不停在已经滚走的那一行。
+            previewedItem = nil
             withAnimation(.easeInOut(duration: 0.24)) {
               scrollProxy.scrollTo(Self.topAnchorID, anchor: .top)
             }
@@ -430,6 +579,19 @@ struct SystemView: View {
 
   private var rootPage: some View {
     VStack(spacing: 38) {
+      // 所有账号都有这一组，不看权限。
+      if let current = accountBook?.currentAccount {
+        section("账号") {
+          Button {
+            push(.accounts)
+          } label: {
+            AccountRowLabel(account: current, avatarSize: 72, accessory: .disclosure)
+          }
+          .focused($focusedItem, equals: .accounts)
+        }
+        .defaultFocus($focusedItem, .accounts)
+      }
+
       if canConfigureExplore && topShelfManager.isAvailableForCurrentBackend {
         topShelfSettings
       }
@@ -455,6 +617,24 @@ struct SystemView: View {
               }
             }
             .focused($focusedItem, equals: .episodeTrialRule)
+          }
+        }
+      }
+
+      if canConfigureMediaLibraries || canConfigureLibraryRecognition {
+        section("媒体库页") {
+          if canConfigureMediaLibraries {
+            Button {
+              openMediaLibrariesPage()
+            } label: {
+              row("媒体库与顺序", showsDisclosure: true)
+            }
+            .focused($focusedItem, equals: .mediaLibraries)
+          }
+          if canConfigureLibraryRecognition {
+            Toggle("自动识别未刮削媒体", isOn: $viewModel.autoRecognizeLibraryItems)
+              .font(.body.bold())
+              .focused($focusedItem, equals: .autoRecognizeLibraryItems)
           }
         }
       }
@@ -492,28 +672,27 @@ struct SystemView: View {
         }
       }
 
-      if canConfigurePlayback {
-        section("播放") {
-          Button {
-            viewModel.reloadPlaybackSettings()
-            push(.playback)
-          } label: {
-            row("播放设置", value: playbackSummary, showsDisclosure: true)
-          }
-          .focused($focusedItem, equals: .playbackSettings)
+      section("播放") {
+        Button {
+          viewModel.reloadPlaybackSettings()
+          push(.playback)
+        } label: {
+          row("播放设置", value: playbackSummary, showsDisclosure: true)
         }
+        .focused($focusedItem, equals: .playbackSettings)
       }
 
       if apiService.accessPolicy.canViewDetails {
         section("详情页") {
           if apiService.supportsTMDBRecognitionReporting {
             Toggle(
-              "默认打开 TMDB 详情",
               isOn: Binding(
                 get: { viewModel.defaultOpenTMDBDetail },
                 set: { viewModel.defaultOpenTMDBDetail = $0 }
               )
-            )
+            ) {
+              SettingTitle("默认打开 TMDB 详情", isShared: isShared(.defaultOpenTMDBDetail))
+            }
             .font(.body.bold())
             .focused($focusedItem, equals: .defaultOpenTMDBDetail)
           } else {
@@ -523,12 +702,13 @@ struct SystemView: View {
           }
 
           Toggle(
-            "预加载 TMDB 详情",
             isOn: Binding(
               get: { viewModel.preloadTMDBDetails },
               set: { viewModel.preloadTMDBDetails = $0 }
             )
-          )
+          ) {
+            SettingTitle("预加载 TMDB 详情", isShared: isShared(.preloadTMDBDetails))
+          }
           .font(.body.bold())
           .focused($focusedItem, equals: .preloadTMDBDetails)
 
@@ -569,8 +749,12 @@ struct SystemView: View {
         if colorSchemeContrast == .increased {
           // 系统「增强对比度」打开时一直生效，开关关不掉。
           readOnlySettingRow("聚焦增强显示", value: "已随系统打开", focus: .focusEmphasis)
+        } else if !apiService.accountData.hasPreferenceAccount {
+          readOnlySettingRow(
+            "聚焦增强显示", value: "暂不可用", focus: .focusEmphasis,
+            accessibilityHint: "账号信息恢复后才能修改")
         } else {
-          Toggle("聚焦增强显示", isOn: $focusEmphasisEnabled)
+          Toggle("聚焦增强显示", isOn: $viewModel.focusEmphasisEnabled)
             .font(.body.bold())
             .focused($focusedItem, equals: .focusEmphasis)
         }
@@ -583,6 +767,7 @@ struct SystemView: View {
           row(
             "内存优化",
             value: memoryOptimizationTitle(for: memoryOptimization.mode),
+            isShared: isShared(.memoryOptimization),
             showsDisclosure: true
           )
         }
@@ -642,13 +827,27 @@ struct SystemView: View {
         }
       }
 
-      section("连接与APP信息") {
-        Button {
-          push(.connection)
-        } label: {
-          row("连接", value: viewModel.storageDescription, showsDisclosure: true)
+      if apiService.accessPolicy.canSearch, apiService.accountData.searchAccount != nil {
+        section("搜索记录") {
+          Button {
+            apiService.accountData.clearRecentSearches()
+          } label: {
+            row("清除搜索记录", value: searchHistorySummary)
+          }
+          .focused($focusedItem, equals: .clearSearchRecords)
         }
-        .focused($focusedItem, equals: .connection)
+      }
+
+      // 当前登录还没有账号记录时，保留「连接」页供用户核对地址和退出登录。
+      section(accountBook?.currentAccount == nil ? "连接与APP信息" : "关于") {
+        if accountBook?.currentAccount == nil {
+          Button {
+            push(.connection)
+          } label: {
+            row("连接", value: viewModel.storageDescription, showsDisclosure: true)
+          }
+          .focused($focusedItem, equals: .connection)
+        }
 
         Button {
           showAppInfo = true
@@ -682,16 +881,9 @@ struct SystemView: View {
   }
 
   private var connectionPage: some View {
-    VStack(spacing: 38) {
+    let page = VStack(spacing: 38) {
       section("登录凭据") {
-        if viewModel.plaintextPermission.canRevoke {
-          Button {
-            revokingPlaintext = apiService.sessionSnapshot()
-          } label: {
-            row("撤回明文保存授权", value: viewModel.plaintextPermission == .server ? "此服务器" : "当前账号")
-          }
-          .focused($focusedItem, equals: .revokePlaintext)
-        }
+        revokePlaintextRow
 
         Button {
           showLogoutConfirmation = true
@@ -708,9 +900,6 @@ struct SystemView: View {
 
         VStack(spacing: 24) {
           staticRow("登录状态", viewModel.storageDescription)
-          if viewModel.plaintextPermission == .inherited {
-            staticRow("明文保存", "管理员已允许")
-          }
           staticRow("服务器", viewModel.serverURL.isEmpty ? "未连接" : viewModel.serverURL)
           staticRow("登录用户", viewModel.username.isEmpty ? "未知" : viewModel.username)
           staticRow("MoviePilot 版本", viewModel.backendVersionText)
@@ -718,36 +907,157 @@ struct SystemView: View {
       }
       .padding(.leading, 16)
     }
-    .onChange(of: apiService.session.credentialID) { _, _ in revokingPlaintext = nil }
-    .onChange(of: viewModel.plaintextPermission.canRevoke) { _, canRevoke in
-      // 撤回按钮消失后，焦点明确交给「退出登录」，不让系统落到侧边栏。
-      guard !canRevoke, isSelected, route.last == .connection, apiService.isLoggedIn else { return }
-      focusFirstItem(on: .connection)
-    }
-    .alert(
-      viewModel.plaintextPermission == .server ? "撤回此服务器的明文保存授权？" : "撤回明文保存授权？",
-      isPresented: Binding(get: { revokingPlaintext != nil }, set: { if !$0 { revokingPlaintext = nil } }),
-      presenting: revokingPlaintext
-    ) { snapshot in
-      Button("取消", role: .cancel) {}
-      Button("撤回", role: .destructive) {
-        viewModel.revokePlaintextConsent(for: snapshot)
+    return withPlaintextRevocation(page, on: .connection)
+      .alert("退出登录", isPresented: $showLogoutConfirmation) {
+        Button("取消", role: .cancel) {}
+        Button("确认退出登录", role: .destructive) {
+          viewModel.logout()
+        }
+      } message: {
+        Text("确定要退出当前账号吗？")
       }
-    } message: { _ in
-      if viewModel.storageLocation == .userDefaults {
-        Text("本机保存的明文密码将被删除，下次需重新登录。")
-      } else {
-        Text("钥匙串中的登录信息不受影响。")
+  }
+
+  /// 账号页左侧显示焦点所在账号的连接信息。
+  private func accountsPage(_ book: any AccountBook) -> some View {
+    let page = VStack(spacing: 38) {
+      section("账号") {
+        ForEach(book.accounts) { account in
+          let isCurrent = account.id == book.currentAccountID
+          Button {
+            selectAccount(account, in: book)
+          } label: {
+            AccountRowLabel(account: account, accessory: isCurrent ? .current : .none)
+          }
+          .focused($focusedItem, equals: .account(account.id))
+          .contextMenu {
+            if isCurrent {
+              Button {
+                accountConfirmation = .logout(account)
+              } label: {
+                Label("退出登录", systemImage: AppSymbol.signOut)
+              }
+            } else {
+              Button {
+                // 等菜单收起再切换，切换期间留住的画面里才不会有菜单。
+                // 点下菜单项时系统就不再算有弹窗，`PresentationReadyAction` 会立刻放行，只能按收起动画的时长（约 0.3 秒）等。
+                Task {
+                  try? await Task.sleep(for: .milliseconds(350))
+                  selectAccount(account, in: book)
+                }
+              } label: {
+                Label("切换到此账号", systemImage: AppSymbol.switchAccount)
+              }
+            }
+            Button(role: .destructive) {
+              accountConfirmation = .remove(account)
+            } label: {
+              Label("移除账号", systemImage: AppSymbol.delete)
+            }
+          }
+        }
+
+        Button {
+          let server = (book.currentAccount ?? book.lastUsedAccount)?.serverURL
+          accountForm = AccountFormRequest(mode: .add(defaultServerURL: server ?? viewModel.serverURL))
+        } label: {
+          HStack(spacing: 24) {
+            Image(systemName: AppSymbol.addAccount)
+              .font(.title3)
+              .frame(width: 64, height: 64)
+            Text("添加账号")
+              .font(.body.bold())
+            Spacer()
+          }
+          .padding(.vertical, 6)
+        }
+        .focused($focusedItem, equals: .addAccount)
+      }
+
+      if let current = book.currentAccount {
+        section("当前账号") {
+          revokePlaintextRow
+
+          Button {
+            accountConfirmation = .logout(current)
+          } label: {
+            row("退出登录")
+          }
+          .focused($focusedItem, equals: .logout)
+
+          Button(role: .destructive) {
+            accountConfirmation = .remove(current)
+          } label: {
+            row("移除此账号")
+          }
+          .focused($focusedItem, equals: .removeCurrentAccount)
+        }
+      }
+
+      if book.accounts.count >= 2 {
+        section("启动") {
+          Toggle(
+            isOn: Binding(
+              get: { book.selectsAccountAtLaunch },
+              set: { book.selectsAccountAtLaunch = $0 }
+            )
+          ) {
+            SettingTitle("启动时选择账号", isShared: isShared(.selectAccountAtLaunch))
+          }
+          .font(.body.bold())
+          .focused($focusedItem, equals: .selectAccountAtLaunch)
+        }
       }
     }
-    .alert("退出登录", isPresented: $showLogoutConfirmation) {
-      Button("取消", role: .cancel) {}
-      Button("确认退出登录", role: .destructive) {
-        viewModel.logout()
-      }
-    } message: {
-      Text("确定要退出当前账号吗？")
+    return withPlaintextRevocation(page, on: .accounts)
+  }
+
+  private func selectAccount(_ account: AccountSummary, in book: any AccountBook) {
+    guard account.id != book.currentAccountID else { return }
+    if let target = book.switchAccount(to: account.id) {
+      accountForm = AccountFormRequest(mode: .relogin(target))
     }
+  }
+
+  @ViewBuilder
+  private var revokePlaintextRow: some View {
+    if viewModel.plaintextPermission.canRevoke {
+      Button {
+        revokingPlaintext = apiService.sessionSnapshot()
+      } label: {
+        row("撤回明文保存授权", value: "当前账号")
+      }
+      .focused($focusedItem, equals: .revokePlaintext)
+    }
+  }
+
+  /// 「撤回明文保存授权」的确认和撤回后的焦点。连接页和账号页不会同时出现，各挂一份。
+  private func withPlaintextRevocation(_ content: some View, on page: SystemSettingsPage) -> some View {
+    content
+      .onChange(of: apiService.session.credentialID) { _, _ in revokingPlaintext = nil }
+      .onChange(of: viewModel.plaintextPermission.canRevoke) { _, canRevoke in
+        // 撤回按钮消失后，焦点明确交给「退出登录」，不让系统落到侧边栏。
+        guard !canRevoke, isSelected, route.last == page, apiService.isLoggedIn else { return }
+        moveFocus(to: .logout)
+      }
+      .alert(
+        "撤回当前账号的明文保存授权？",
+        isPresented: Binding(get: { revokingPlaintext != nil }, set: { if !$0 { revokingPlaintext = nil } }),
+        presenting: revokingPlaintext
+      ) { snapshot in
+        Button("取消", role: .cancel) {}
+        Button("撤回", role: .destructive) {
+          if !viewModel.revokePlaintextConsent(for: snapshot) {
+            notificationManager.show(message: "未能撤回明文保存授权，请重试。", type: .error)
+          }
+        }
+      } message: { _ in
+        if viewModel.storageLocation == .userDefaults {
+          Text("本机保存的当前账号明文密码和登录令牌将被删除，下次需重新登录。")
+        } else {
+          Text("钥匙串中的登录信息不受影响。")
+        }
+      }
   }
 
   private var appInfoSheet: some View {
@@ -860,8 +1170,8 @@ struct SystemView: View {
   }
 
   private var topShelfSelectionPage: some View {
-    section(nil) {
-      Button { topShelfManager.select(nil) } label: {
+    section("主屏显示内容") {
+      Button { topShelfManager.select(nil, from: apiService) } label: {
         row("不显示", value: visibleTopShelfSelection == nil ? "已选择" : nil)
       }
       .focused($focusedItem, equals: .topShelfDisabled)
@@ -883,9 +1193,9 @@ struct SystemView: View {
   }
 
   private var topShelfRecommendationsPage: some View {
-    section(nil) {
+    section("主屏推荐") {
       ForEach(topShelfSelectionOptions) { selection in
-        Button { topShelfManager.select(selection) } label: {
+        Button { topShelfManager.select(selection, from: apiService) } label: {
           row(selection.title, value: visibleTopShelfSelection == selection ? "已选择" : nil)
         }
         .focused($focusedItem, equals: .topShelfSource(selection.shelfID))
@@ -895,7 +1205,7 @@ struct SystemView: View {
   }
 
   private var topShelfExplorePage: some View {
-    section(nil) {
+    section("主屏探索") {
       Button { push(.topShelfExploreSources) } label: {
         row("数据源", value: topShelfExplore.selectedSource.title, showsDisclosure: true)
       }
@@ -925,7 +1235,7 @@ struct SystemView: View {
       } label: { row("重置筛选") }
         .focused($focusedItem, equals: .topShelfExploreReset)
       Button {
-        topShelfManager.select(TopShelfSelection(exploration: topShelfExplore.configuration))
+        topShelfManager.select(TopShelfSelection(exploration: topShelfExplore.configuration), from: apiService)
         pop()
       } label: { row("保存") }
         .disabled(topShelfExplore.selectedSource == .subscriptionShare && !apiService.accessPolicy.canViewShares)
@@ -985,7 +1295,7 @@ struct SystemView: View {
   }
 
   private var recommendationPage: some View {
-    section(nil) {
+    section("推荐页") {
       catalogStatusRow("货架列表", state: recommendViewModel.sourceCatalogState) {
         recommendViewModel.restartEditingSession()
       }
@@ -996,11 +1306,7 @@ struct SystemView: View {
         isEnabled: { shelf in recommendViewModel.enableConfig[shelf.id] == true },
         isOrdering: isOrderingContent,
         movingID: $movingContentID,
-        onToggle: { shelf, enabled in
-          var config = recommendViewModel.enableConfig
-          config[shelf.id] = enabled
-          recommendViewModel.saveEnableConfig(config)
-        },
+        onToggle: { shelf, enabled in recommendViewModel.setShelfEnabled(enabled, for: shelf.id) },
         onReorder: { recommendViewModel.saveShelfOrder($0) },
         focus: { .recommendationShelf($0.id) },
         focusedItem: $focusedItem
@@ -1016,7 +1322,7 @@ struct SystemView: View {
   }
 
   private var exploreContentPage: some View {
-    section(nil) {
+    section("探索页") {
       catalogStatusRow("来源列表", state: exploreContentSources.sourceCatalogState) {
         exploreContentSources.restartEditingSession()
       }
@@ -1043,6 +1349,37 @@ struct SystemView: View {
     }
     .task(id: exploreContentSources.editingSessionID) {
       await exploreContentSources.refreshSources()
+    }
+  }
+
+  private var mediaLibrariesPage: some View {
+    section("媒体库页") {
+      catalogStatusRow("媒体库列表", state: mediaLibraries.settingsState) {
+        mediaLibraries.restartEditingSession(forceRefresh: true)
+      }
+      if mediaLibraries.settingsState == .loaded, mediaLibraries.orderedLibraries.isEmpty {
+        row("没有媒体库")
+          .foregroundStyle(.secondary)
+      }
+      orderingToggle(focus: .mediaLibrariesOrdering)
+      OrderableContentList(
+        items: mediaLibraries.orderedLibraries,
+        title: { mediaLibraries.hasMultipleServers ? "\($0.name) · \($0.server.name)" : $0.name },
+        isEnabled: { mediaLibraries.isEnabled($0.id) },
+        isOrdering: isOrderingContent,
+        movingID: $movingContentID,
+        onToggle: { library, enabled in mediaLibraries.setEnabled(enabled, for: library.id) },
+        onReorder: { mediaLibraries.saveOrder($0) },
+        focus: { .mediaLibrary($0.id) },
+        focusedItem: $focusedItem
+      )
+      resetOrderButton(
+        page: .mediaLibraries,
+        isDefault: mediaLibraries.isDefaultOrder,
+        focus: .mediaLibrariesResetOrder)
+    }
+    .task(id: mediaLibraries.editingSessionID) {
+      await mediaLibraries.loadForSettings()
     }
   }
 
@@ -1119,6 +1456,12 @@ struct SystemView: View {
     push(.exploreContent)
   }
 
+  private func openMediaLibrariesPage() {
+    isOrderingContent = false
+    mediaLibraries.restartEditingSession()
+    push(.mediaLibraries)
+  }
+
   /// 确认后恢复默认顺序；按钮随即变为不可按，焦点移到列表第一行看结果。
   private func resetOrder(on page: SystemSettingsPage) {
     movingContentID = nil
@@ -1132,10 +1475,14 @@ struct SystemView: View {
       exploreContentSources.resetSourceOrder()
       guard let first = exploreContentSources.availableSources.first else { return }
       target = .exploreSource(first.id)
+    case .mediaLibraries:
+      mediaLibraries.resetOrder()
+      guard let first = mediaLibraries.orderedLibraries.first else { return }
+      target = .mediaLibrary(first.id)
     default:
       return
     }
-    DispatchQueue.main.async { focusedItem = target }
+    moveFocus(to: target)
   }
 
   /// 其他页面请求打开的子页：从设置首页进入，和手动进入走同一条路径。
@@ -1147,6 +1494,7 @@ struct SystemView: View {
     if !route.isEmpty {
       navigationRevision += 1
       movingContentID = nil
+      confirmingTrueHD = false
       clearingMemory = nil
       updateRoute([], displayedRoute: [])
       pageOffsetDepth = 0
@@ -1167,8 +1515,9 @@ struct SystemView: View {
 
   private var siteSelectionPage: some View {
     siteChoicePage(
+      "资源搜索站点",
       selected: viewModel.defaultSearchSites,
-      selectAll: { viewModel.defaultSearchSites = [] },
+      setSelection: { viewModel.defaultSearchSites = $0 },
       toggle: toggleDefaultSearchSite,
       allFocus: .allSites,
       siteFocus: { .site($0) }
@@ -1177,8 +1526,9 @@ struct SystemView: View {
 
   private var subtitleSiteSelectionPage: some View {
     siteChoicePage(
+      "字幕搜索站点",
       selected: viewModel.defaultSubtitleSearchSites,
-      selectAll: { viewModel.defaultSubtitleSearchSites = [] },
+      setSelection: { viewModel.defaultSubtitleSearchSites = $0 },
       toggle: toggleDefaultSubtitleSearchSite,
       allFocus: .allSubtitleSites,
       siteFocus: { .subtitleSite($0) }
@@ -1186,14 +1536,15 @@ struct SystemView: View {
   }
 
   private func siteChoicePage(
+    _ title: String,
     selected: Set<Int>,
-    selectAll: @escaping () -> Void,
+    setSelection: @escaping (Set<Int>) -> Void,
     toggle: @escaping (Int) -> Void,
     allFocus: SystemSettingsFocus,
     siteFocus: @escaping (Int) -> SystemSettingsFocus
   ) -> some View {
-    section(nil) {
-      Button(action: selectAll) {
+    section(title) {
+      Button { setSelection([]) } label: {
         row("全部站点", value: selected.isEmpty ? "已选择" : nil)
       }
       .focused($focusedItem, equals: allFocus)
@@ -1210,6 +1561,22 @@ struct SystemView: View {
           .foregroundStyle(.secondary)
       }
 
+      if viewModel.needsSiteSelection(selected) {
+        row("指定站点不可用", value: "请重新选择站点").foregroundStyle(.orange)
+      }
+      let scope = viewModel.siteChoiceScope
+      ForEach(scope.hiddenSelections(selected), id: \.id) { site in
+        row(site.label, value: "已选择").foregroundStyle(.secondary)
+      }
+      if let visible = scope.visibleSelection(selected) {
+        Button {
+          setSelection(visible)
+          let first = viewModel.availableSites.first { visible.contains($0.id) }
+          moveFocus(to: first.map { siteFocus($0.id) } ?? allFocus)
+        } label: {
+          row("仅保留已选的启用站点", value: "\(visible.count) 个")
+        }
+      }
       ForEach(viewModel.availableSites, id: \.id) { site in
         Button {
           toggle(site.id)
@@ -1288,13 +1655,14 @@ struct SystemView: View {
     #endif
   }
 
+  @ViewBuilder
   private func trackMenu<Value: Hashable & RawRepresentable>(
     _ title: String, _ path: WritableKeyPath<TrackSettings, Value>, values: [Value], focus: SystemSettingsFocus
   ) -> some View where Value.RawValue == String {
-    Menu {
-      if !apiService.accountData.hasPreferenceAccount {
-        Text("账号信息恢复后才能修改")
-      } else {
+    if let hint = viewModel.trackSettingUnavailableHint {
+      readOnlySettingRow(title, value: "暂不可用", focus: focus, accessibilityHint: hint)
+    } else {
+      Menu {
         Picker(title, selection: Binding(
           get: { viewModel.trackSettings[keyPath: path] },
           set: { viewModel.setTrackSetting(path, to: $0) }
@@ -1304,15 +1672,51 @@ struct SystemView: View {
           }
         }
         .pickerStyle(.inline)
+      } label: {
+        row(title, value: viewModel.trackSettings[keyPath: path].rawValue)
       }
-    } label: {
-      row(title, value: viewModel.trackSettings[keyPath: path].rawValue)
+      .menuOrder(.fixed)
+      .focused($focusedItem, equals: focus)
     }
-    .menuOrder(.fixed)
-    .focused($focusedItem, equals: focus)
   }
 
-  /// 「播放」设置页，显示哪些行见 `SystemViewModel.playbackSettingRows`。
+  private func unavailableUpscaleRow(_ title: String, focus: SystemSettingsFocus) -> some View {
+    readOnlySettingRow(title, value: upscaleUnavailableShort, focus: focus,
+      accessibilityHint: focus.upscaleDescription(unavailableHint: upscaleUnavailableHint))
+  }
+
+  private func playbackToggle(_ title: String, isOn: Binding<Bool>, focus: SystemSettingsFocus) -> some View {
+    Toggle(isOn: isOn) { SettingTitle(title, isShared: isShared(focus)) }
+      .font(.body.bold())
+      .focused($focusedItem, equals: focus)
+  }
+
+  private var animationMenu: some View {
+    let tuning = viewModel.playbackTuning
+    return Menu {
+      Picker("处理方式", selection: $viewModel.playbackTuning.animeMode) {
+        ForEach(PlaybackTuning.Animation.allCases, id: \.self) { mode in
+          Text(mode.title).tag(mode)
+        }
+      }
+      .pickerStyle(.inline)
+      if tuning.animeMode != .off {
+        Picker("模型大小", selection: $viewModel.playbackTuning.modelSize) {
+          ForEach(PlaybackTuning.ModelSize.allCases, id: \.self) { size in
+            Text(size.title).tag(size)
+          }
+        }
+        .pickerStyle(.menu)
+      }
+    } label: {
+      let value = tuning.animeMode == .off ? "关闭" : "\(tuning.animeMode.title) · \(tuning.modelSize.title)"
+      row("Anime4K 动画超分", value: value, isShared: isShared(.anime4K))
+    }
+    .menuOrder(.fixed)
+    .focused($focusedItem, equals: .anime4K)
+  }
+
+  @ViewBuilder
   private var playbackPage: some View {
     section("播放") {
       ForEach(viewModel.playbackSettingRows, id: \.self) { item in
@@ -1327,38 +1731,61 @@ struct SystemView: View {
           .focused($focusedItem, equals: .inAppPlayback)
         case .inAppPlayback:
           Toggle(
-            "应用内播放",
             isOn: Binding(
               get: { viewModel.inAppPlaybackEnabled },
               set: { viewModel.inAppPlaybackEnabled = $0 }
             )
-          )
+          ) {
+            SettingTitle("应用内播放", isShared: isShared(.inAppPlayback))
+          }
           .font(.body.bold())
           .focused($focusedItem, equals: .inAppPlayback)
         case .upscalesFullHDVideo:
           if UpscaleAvailability.isSupported {
             Toggle(
-              "1080P 超分",
               isOn: Binding(
                 get: { viewModel.upscalesFullHDVideo },
                 set: { viewModel.upscalesFullHDVideo = $0 }
               )
-            )
+            ) {
+              SettingTitle("1080P 超分", isShared: isShared(.upscalesFullHDVideo))
+            }
             .font(.body.bold())
             .focused($focusedItem, equals: .upscalesFullHDVideo)
           } else {
-            readOnlySettingRow(
-              "1080P 超分", value: upscaleUnavailableShort, focus: .upscalesFullHDVideo,
-              accessibilityHint: upscaleUnavailableHint)
+            unavailableUpscaleRow("1080P 超分", focus: .upscalesFullHDVideo)
           }
+        case .anime4K:
+          if UpscaleAvailability.isSupported {
+            animationMenu
+          } else {
+            unavailableUpscaleRow("Anime4K 动画超分", focus: .anime4K)
+          }
+        case .preferAtmos:
+          if UpscaleAvailability.isSupported {
+            playbackToggle("超分时优先保留全景声", isOn: $viewModel.playbackTuning.preferAtmos, focus: .preferAtmos)
+          } else {
+            unavailableUpscaleRow("超分时优先保留全景声", focus: .preferAtmos)
+          }
+        case .fastStart:
+          playbackToggle("快速起播和续播", isOn: $viewModel.playbackTuning.fastStart, focus: .fastStart)
+        case .trueHD:
+          playbackToggle("TrueHD 直通（实验）", isOn: Binding(
+            get: { viewModel.playbackTuning.trueHD },
+            set: { enabled in
+              if enabled { confirmingTrueHD = true }
+              else { viewModel.playbackTuning.trueHD = false }
+            }
+          ), focus: .trueHD)
         case .losslessSurroundAudio:
           Toggle(
-            "无损环绕声",
             isOn: Binding(
               get: { viewModel.losslessSurroundAudio },
               set: { viewModel.losslessSurroundAudio = $0 }
             )
-          )
+          ) {
+            SettingTitle("无损环绕声", isShared: isShared(.losslessSurroundAudio))
+          }
           .font(.body.bold())
           .focused($focusedItem, equals: .losslessSurroundAudio)
         case .audioLanguage:
@@ -1367,6 +1794,20 @@ struct SystemView: View {
           trackMenu("首选字幕语言", \.subtitle, values: TrackSettings.Subtitle.allCases, focus: .subtitleLanguage)
         case .subtitleMode:
           trackMenu("字幕模式", \.mode, values: TrackSettings.Mode.allCases, focus: .subtitleMode)
+        case .defaultTextStyle:
+          if !apiService.accountData.hasPreferenceAccount {
+            readOnlySettingRow(
+              "默认文本样式", value: "暂不可用", focus: .defaultTextStyle,
+              accessibilityHint: "账号信息恢复后才能修改")
+          } else {
+            SubtitleStyleMenu(
+              title: "默认文本样式", selection: viewModel.trackSettings.defaultTextStyle,
+              supportsEmbedded: true, select: viewModel.selectDefaultTextStyle
+            ) { name in
+              row("默认文本样式", value: name)
+            }
+            .focused($focusedItem, equals: .defaultTextStyle)
+          }
         case .clearTrackMemory, .clearVersionMemory:
           let kind: SystemViewModel.PlaybackMemory = item == .clearTrackMemory ? .tracks : .versions
           let focus: SystemSettingsFocus = kind == .tracks ? .clearTrackMemory : .clearVersionMemory
@@ -1382,9 +1823,28 @@ struct SystemView: View {
             }
             .focused($focusedItem, equals: focus)
           }
+        case .moviePilotOnly:
+          Toggle(
+            isOn: Binding(
+              get: { viewModel.moviePilotOnly },
+              set: { viewModel.moviePilotOnly = $0 }
+            )
+          ) {
+            SettingTitle("只使用 MoviePilot 播放", isShared: isShared(.moviePilotOnly))
+          }
+          .font(.body.bold())
+          .focused($focusedItem, equals: .moviePilotOnly)
         }
       }
     }
+    #if DEBUG || TESTING
+    if viewModel.backendSupportsInAppPlayback && viewModel.inAppPlaybackEnabled {
+      section("开发者选项") {
+        playbackToggle("显示蓝光扫描", isOn: $discScanDiagnostics, focus: .discScanDiagnostics)
+        playbackToggle("原生视频帧诊断", isOn: $nativeVideoFrameDiagnostics, focus: .nativeVideoFrameDiagnostics)
+      }
+    }
+    #endif
   }
 
   private var memoryOptimizationPage: some View {
@@ -1412,7 +1872,7 @@ struct SystemView: View {
   private var versionRequirementValue: String {
     if viewModel.isCheckingBackendVersion { return "正在检查…" }
     if viewModel.backendVersionCheckFailed { return "检查失败，按下重试" }
-    return Self.backendVersionRequirement(InAppPlaybackAvailability.minimumBackendVersion)
+    return Self.backendVersionRequirement(apiService.playbackAvailability.minimumVersion)
   }
 
   private var playbackSummary: String {
@@ -1423,8 +1883,7 @@ struct SystemView: View {
   }
 
   private var playbackVersionRequirement: (summary: String, detail: String) {
-    InAppPlaybackAvailability.versionRequirementText(
-      backendVersion: apiService.backendVersion, rawVersion: apiService.settings?.BACKEND_VERSION)
+    apiService.playbackAvailability.versionRequirementText(rawVersion: apiService.settings?.BACKEND_VERSION)
   }
 
   private func section<Content: View>(
@@ -1476,10 +1935,11 @@ struct SystemView: View {
   private func row(
     _ title: String,
     value: String? = nil,
+    isShared: Bool = false,
     showsProgress: Bool = false,
     showsDisclosure: Bool = false
   ) -> some View {
-    row(title, showsProgress: showsProgress, showsDisclosure: showsDisclosure) {
+    row(title, isShared: isShared, showsProgress: showsProgress, showsDisclosure: showsDisclosure) {
       if let value { Text(value) }
     }
   }
@@ -1488,14 +1948,14 @@ struct SystemView: View {
   /// SwiftUI 先给短状态分宽、只截断标题。
   private func row<Value: View>(
     _ title: String,
+    isShared: Bool = false,
     showsProgress: Bool = false,
     showsDisclosure: Bool = false,
     @ViewBuilder value: () -> Value
   ) -> some View {
     HStack {
-      Text(title)
+      SettingTitle(title, isShared: isShared)
         .font(.body.bold())
-        .lineLimit(1)
 
       Spacer()
 
@@ -1533,8 +1993,7 @@ struct SystemView: View {
   private func push(_ page: SystemSettingsPage) {
     navigationRevision += 1
     let nextRoute = route + [page]
-    updateRoute(nextRoute, displayedRoute: nextRoute)
-    focusFirstItem(on: page)
+    updateRoute(nextRoute, displayedRoute: nextRoute, focusing: firstItem(on: page))
 
     withAnimation(.easeInOut(duration: Self.pageAnimationDuration)) {
       pageOffsetDepth = nextRoute.count
@@ -1545,6 +2004,7 @@ struct SystemView: View {
     guard !route.isEmpty else { return }
     isOrderingContent = false
     movingContentID = nil
+    confirmingTrueHD = false
     clearingMemory = nil
 
     navigationRevision += 1
@@ -1552,8 +2012,9 @@ struct SystemView: View {
     let previousRoute = route
     let poppedPage = route.last ?? .root
     let nextRoute = Array(route.dropLast())
-    updateRoute(nextRoute, displayedRoute: previousRoute)
-    focusAfterPop(from: poppedPage, to: nextRoute.last ?? .root)
+    updateRoute(
+      nextRoute, displayedRoute: previousRoute,
+      focusing: itemAfterPop(from: poppedPage, to: nextRoute.last ?? .root))
 
     withAnimation(.easeInOut(duration: Self.pageAnimationDuration)) {
       pageOffsetDepth = nextRoute.count
@@ -1565,25 +2026,24 @@ struct SystemView: View {
     }
   }
 
-  private func focusAfterPop(from poppedPage: SystemSettingsPage, to page: SystemSettingsPage) {
+  /// 返回上一页后焦点落在哪一行：进入那个子页的行。
+  private func itemAfterPop(from poppedPage: SystemSettingsPage, to page: SystemSettingsPage) -> SystemSettingsFocus {
     if page != .root {
-      let target: SystemSettingsFocus?
       switch poppedPage {
-      case .topShelfExploreSources: target = .topShelfExploreSource
-      case .topShelfExploreField(let id): target = .topShelfExploreField(id)
-      case .topShelfExplore: target = .topShelfModeExplore
-      case .topShelfRecommendations: target = .topShelfModeRecommendation
-      default: target = nil
+      case .topShelfExploreSources: return .topShelfExploreSource
+      case .topShelfExploreField(let id): return .topShelfExploreField(id)
+      case .topShelfExplore: return .topShelfModeExplore
+      case .topShelfRecommendations: return .topShelfModeRecommendation
+      default: return firstItem(on: page)
       }
-      if let target { DispatchQueue.main.async { focusedItem = target } }
-      else { focusFirstItem(on: page) }
-      return
     }
 
     let target: SystemSettingsFocus
     switch poppedPage {
     case .connection, .root:
-      target = .connection
+      target = accountBook?.currentAccount == nil ? .connection : .accounts
+    case .accounts:
+      target = .accounts
     case .changelog:
       target = .changelog
     case .licenses:
@@ -1607,24 +2067,27 @@ struct SystemView: View {
       target = .recommendation
     case .exploreContent:
       target = .exploreContent
+    case .mediaLibraries:
+      target = .mediaLibraries
     case .playback:
       target = .playbackSettings
     case .logs:
       target = .logs
     }
 
-    DispatchQueue.main.async {
-      focusedItem = target
-    }
+    return target
   }
 
-  private func focusFirstItem(on page: SystemSettingsPage) {
+  private func firstItem(on page: SystemSettingsPage) -> SystemSettingsFocus {
     let target: SystemSettingsFocus
     switch page {
     case .root:
       target = .preloadTMDBDetails
     case .connection:
       target = viewModel.plaintextPermission.canRevoke ? .revokePlaintext : .logout
+    case .accounts:
+      let account = accountBook?.currentAccount ?? accountBook?.accounts.first
+      target = account.map { .account($0.id) } ?? .addAccount
     case .changelog:
       target = AppChangelog.latest.map { .changelogVersion($0.version) } ?? .changelog
     case .licenses:
@@ -1659,24 +2122,24 @@ struct SystemView: View {
       target = .recommendationOrdering
     case .exploreContent:
       target = .exploreContentOrdering
+    case .mediaLibraries:
+      target = .mediaLibrariesOrdering
     case .playback:
       target = .inAppPlayback
     case .logs:
       target = .logRecording
     }
 
-    DispatchQueue.main.async {
-      focusedItem = target
-    }
+    return target
   }
 
   private var filterNoneFocusTarget: SystemSettingsFocus {
     switch route.last {
     case .softFilter:
       return .softFilterNone
-    case .root, .connection, .changelog, .licenses, .logs, .mediaSourceSelection, .memoryOptimization,
+    case .root, .connection, .accounts, .changelog, .licenses, .logs, .mediaSourceSelection, .memoryOptimization,
       .siteSelection, .subtitleSiteSelection, .hardFilter, .playback,
-      .recommendation, .exploreContent,
+      .recommendation, .exploreContent, .mediaLibraries,
       .topShelfSelection, .topShelfRecommendations, .topShelfExplore,
       .topShelfExploreSources, .topShelfExploreField, .none:
       return .hardFilterNone
@@ -1687,9 +2150,9 @@ struct SystemView: View {
     switch route.last {
     case .softFilter:
       return .softFilterRule(ruleId)
-    case .root, .connection, .changelog, .licenses, .logs, .mediaSourceSelection, .memoryOptimization,
+    case .root, .connection, .accounts, .changelog, .licenses, .logs, .mediaSourceSelection, .memoryOptimization,
       .siteSelection, .subtitleSiteSelection, .hardFilter, .playback,
-      .recommendation, .exploreContent,
+      .recommendation, .exploreContent, .mediaLibraries,
       .topShelfSelection, .topShelfRecommendations, .topShelfExplore,
       .topShelfExploreSources, .topShelfExploreField, .none:
       return .hardFilterRule(ruleId)
@@ -1698,14 +2161,22 @@ struct SystemView: View {
 
   private func updateRoute(
     _ nextRoute: [SystemSettingsPage],
-    displayedRoute nextDisplayedRoute: [SystemSettingsPage]
+    displayedRoute nextDisplayedRoute: [SystemSettingsPage],
+    focusing target: SystemSettingsFocus? = nil
   ) {
     var transaction = Transaction()
     transaction.disablesAnimations = true
     withTransaction(transaction) {
       route = nextRoute
       displayedRoute = nextDisplayedRoute
+      // 左侧和页面一起换，不等焦点落定，图标只切换一次。
+      if let target { moveFocus(to: target) }
     }
+  }
+
+  private func moveFocus(to target: SystemSettingsFocus) {
+    previewedItem = target
+    DispatchQueue.main.async { focusedItem = target }
   }
 
   private func presentUpdateNoticeIfNeeded() {
@@ -1736,166 +2207,136 @@ struct SystemView: View {
     viewModel.defaultSubtitleSearchSites = selectedSites
   }
 
+  /// 所有账号共用一份的设置，名称后加图标，左侧说明最后再写一句；其余设置都是当前账号自己的。
+  /// 只有一个账号，或现在不能改时不标。
+  private func isShared(_ item: SystemSettingsFocus) -> Bool {
+    item.showsSharedIndicator(
+      accountCount: accountBook?.accounts.count ?? 0,
+      tmdbDetailSupported: apiService.supportsTMDBRecognitionReporting,
+      playbackSupported: viewModel.backendSupportsInAppPlayback,
+      upscaleSupported: UpscaleAvailability.isSupported)
+  }
+
+  // 日志卡片没有绑定设置行焦点，只有导出弹窗可以在按钮失焦后继续显示这条说明。
+  private var showsLogExportHint: Bool {
+    if case .logExport = selectedDetail { return true }
+    return focusedItem == .logExport
+  }
+
+  private func previewText(for page: SystemSettingsPage, focusedItem: SystemSettingsFocus?) -> String? {
+    let description = previewDescription(for: page, focusedItem: focusedItem)
+    guard let focusedItem, isShared(focusedItem) else { return description }
+    return (description ?? "") + "所有账号共用这项设置。"
+  }
+
+  /// 名称能看懂的设置不写说明，只给名称说不清或打开后有代价的设置写一句。
   private func previewDescription(
     for page: SystemSettingsPage,
     focusedItem: SystemSettingsFocus?
   ) -> String? {
-    guard let focusedItem else { return nil }
-
-    if page == .root {
-      switch focusedItem {
-      case .autoSearch:
-        return "新增订阅后立即开始搜索，无需等待 MoviePilot 稍后自动处理。（只影响 TV 端）"
-      case .episodeTrialRule:
-        return "试看一集时，临时订阅使用的站点、规则组和下载设置。按当前账号保存在这台 Apple TV 上。"
-      case .playbackSettings:
-        return "设置应用内播放、1080P 超分和无损环绕声。"
-      case .memoryOptimization:
-        return memoryOptimizationDescription
-      case .focusEmphasis:
-        return "海报、剧照、搜索结果这些成排的卡片，遥控器停在哪张，就给哪张加一圈白边，更容易看清。系统打开「增强对比度」时会自动加上。"
-      case .preloadTMDBDetails:
-        return "打开豆瓣、Bangumi 或 AniList 的详情页后，提前加载对应的 TMDB 详情。"
-      case .defaultOpenTMDBDetail:
-        return "打开豆瓣、Bangumi 或 AniList 的影片时，直接进入对应的 TMDB 详情页，找不到时仍打开原来的页面。长按卡片可以选择打开原来的页面。"
-      case .doubanCommentsInDetail:
-        return "在 TMDB 详情页也显示豆瓣上的短评和影评。"
-      case .doubanRecommendationsInDetail:
-        return "在 TMDB 详情页也显示豆瓣推荐的相关影片。"
-      case .mediaSourceSelection:
-        return "设置聚合搜索默认使用的媒体来源；未选择时沿用 MoviePilot 后端搜索设置。（只影响 TV 端）"
-      case .siteSelection:
-        return "设置资源搜索默认使用的站点。（只影响 TV 端）"
-      case .subtitleSiteSelection:
-        return "设置字幕搜索默认使用的站点。（只影响 TV 端）"
-      case .hardFilter:
-        return "在资源搜索结果中，隐藏不符合要求的资源。（只影响 TV 端）"
-      case .softFilter:
-        return "在资源搜索结果中，将不符合要求的资源灰置于结果末尾。（只影响 TV 端）"
-      case .recommendation:
-        return "设置推荐页显示哪些货架，以及货架的顺序。"
-      case .exploreContent:
-        return "设置探索页显示哪些数据源，以及数据源的顺序。"
-      case .topShelfRecommendation:
-        return "选择 Apple TV 主屏幕显示的内容。"
-      case .connection:
-        return "查看当前登录状态、服务器地址和后端连接状态。"
-      case .appInfo:
-        return nil
-      case .changelog:
-        return "查看 MoviePilot TV 各版本的更新摘要、完整改动和后端兼容版本。"
-      case .licenses:
-        return Self.licensesDescription
-      case .logs:
-        return "查看本机保存的应用日志，可按级别和时间筛选，最长保留 7 天。"
-      case .allSites, .site, .allSubtitleSites, .subtitleSite, .defaultMediaSource, .mediaSource,
-        .revokePlaintext, .logout,
-        .hardFilterNone, .softFilterNone, .hardFilterRule, .softFilterRule,
-        .recommendationShelf, .recommendationOrdering, .recommendationResetOrder,
-        .exploreContentOrdering, .exploreContentResetOrder, .exploreSource,
-        .topShelfDisabled, .topShelfSource, .changelogVersion, .license,
-        .topShelfModeRecommendation, .topShelfModeExplore, .topShelfExploreSource,
-        .topShelfExploreField, .topShelfExploreOption, .topShelfExploreSourceOption,
-        .topShelfExploreSave, .topShelfExploreReset, .logRecording, .logDownRedirector, .logLevelFilter,
-        .inAppPlayback, .memoryOptimizationMode,
-        .upscalesFullHDVideo, .losslessSurroundAudio, .audioLanguage, .subtitleLanguage, .subtitleMode, .clearTrackMemory, .clearVersionMemory,
-        .logTimeFilter:
-        break
-      }
-    }
-
     switch (page, focusedItem) {
+    case (.root, .accounts):
+      return "每个账号有自己的搜索记录和大部分设置。"
+    case (.root, .autoRecognizeLibraryItems):
+      return "聚焦停留或点开时，按标题搜索 TMDB。添加满 30 天仍未匹配就停止自动识别。长按卡片可手动识别。含私人视频时可关闭。"
+    case (.root, .autoSearch):
+      return "只影响在 TV 端新增的订阅。"
+    case (.root, .episodeTrialRule):
+      return "试看一集时使用的站点、规则组和下载设置。"
+    case (.root, .focusEmphasis):
+      return "给选中的卡片加一圈白边。"
+    case (.root, .preloadTMDBDetails):
+      return "打开豆瓣、Bangumi 或 AniList 的详情页后，提前加载 TMDB 详情。"
+    case (.root, .defaultOpenTMDBDetail):
+      return "豆瓣、Bangumi 和 AniList 的影片也直接打开 TMDB 详情页。"
+    case (.root, .doubanCommentsInDetail), (.root, .doubanRecommendationsInDetail):
+      return "在 TMDB 详情页也显示。"
+    case (.root, .memoryOptimization):
+      return pageDescription(for: .memoryOptimization)
+    case (.root, .mediaSourceSelection):
+      return pageDescription(for: .mediaSourceSelection)
+    case (.root, .siteSelection):
+      return pageDescription(for: .siteSelection)
+    case (.root, .subtitleSiteSelection):
+      return pageDescription(for: .subtitleSiteSelection)
+    case (.root, .hardFilter):
+      return pageDescription(for: .hardFilter)
+    case (.root, .softFilter):
+      return pageDescription(for: .softFilter)
+    case (.root, .logs):
+      return pageDescription(for: .logs)
     case (.hardFilter, .hardFilterRule(let ruleId)), (.softFilter, .softFilterRule(let ruleId)):
       return filterRulePreviewDescription(for: ruleId)
-    case (.hardFilter, .hardFilterNone):
-      return "不对资源搜索结果应用硬过滤。（只影响 TV 端）"
-    case (.softFilter, .softFilterNone):
-      return "不对资源搜索结果应用软过滤。（只影响 TV 端）"
-    case (.logs, .logRecording):
-      return "关闭后不再把新日志写入本机，已保存的记录仍可查看。"
+    case (.logs, .logExport) where showsLogExportHint:
+      return "导出当前筛选范围内所有可读取的日志，包括列表未显示的记录。请只在可信局域网内共享。"
     case (.licenses, .license(let id)):
       return ThirdPartyNotices.all.first { $0.id == id }?.details.first
+    case (.playback, let row) where
+      (row == .audioLanguage || row == .subtitleLanguage || row == .subtitleMode)
+        && viewModel.trackSettingUnavailableHint != nil:
+      return viewModel.trackSettingUnavailableHint
     case (.playback, .inAppPlayback):
       guard viewModel.backendSupportsInAppPlayback else {
-        return playbackVersionRequirement.detail + "按一下这里重新检查，通过后就能在这里设置。"
+        return playbackVersionRequirement.detail + "按一下重新检查。"
       }
-      return "开启后，管理员可以在应用内直接播放 \(MediaServerAdapters.supportedNames) 中的电影和剧集，首页“最近添加”按下打开详情页（认不出是哪部作品的直接播放）；关闭后详情页和首页都不再提供应用内播放。"
-    case (.playback, .upscalesFullHDVideo):
-      let summary = "把 1080P 影片放大到电视分辨率，画面更清晰。"
-      guard UpscaleAvailability.isSupported else {
-        return summary + upscaleUnavailableHint
-      }
-      return summary + "开启后会换一套解码方式：Apple TV 更耗电，换集时会黑一下，杜比全景声会降成普通环绕声。HDR 片源不受影响。"
-    case (.playback, .audioLanguage):
-      return "下次播放时优先使用这种语言。选“自动”时优先使用媒体服务器的默认音轨。手动选过音轨的电影或剧集会沿用上次的选择。"
-    case (.playback, .subtitleLanguage):
-      return "下次播放时优先显示这种语言的字幕。手动选过字幕的电影或剧集会沿用上次的选择。"
-    case (.playback, .subtitleMode):
-      return "“仅强制”平时不出字幕，只在外语对白等片段显示片源标记的翻译。手动选择的字幕优先于这里的设置。"
-    case (.playback, .clearTrackMemory):
-      let summary = "清除当前账号在这台 Apple TV 上记住的音轨和字幕选择。下次播放时按首选语言和字幕模式重新选择。"
-      return !apiService.accountData.hasPreferenceAccount ? summary + "账号信息恢复后才能清除。" : summary
-    case (.playback, .clearVersionMemory):
-      let summary = "手动切换版本后，再次播放同一部电影或同一集时会优先使用上次的版本。清除后恢复自动选版。"
-      return !apiService.accountData.hasPreferenceAccount ? summary + "账号信息恢复后才能清除。" : summary
+      return viewModel.inAppPlaybackDescription
+    case (.playback, .upscalesFullHDVideo), (.playback, .anime4K), (.playback, .preferAtmos):
+      return focusedItem?.upscaleDescription(unavailableHint: UpscaleAvailability.isSupported ? nil : upscaleUnavailableHint)
+    case (.playback, .fastStart):
+      return "尝试缩短网络点播起播和跳转后的等待。部分服务器会多一次请求，变慢或出现卡顿时可关闭。"
+    #if DEBUG || TESTING
+    case (.playback, .nativeVideoFrameDiagnostics):
+      return "下次播放时，对原生解码的 SDR 视频额外采样，记录解码帧输出停顿和恢复。不会自动重启播放。排查结束后建议关闭。"
+    case (.playback, .discScanDiagnostics):
+      return "下次打开播放器时，若有蓝光扫描结果，在下方面板显示跳过的播放列表和扫描中止原因。"
+    #endif
+    case (.playback, .trueHD):
+      return "下次载入时把 TrueHD 音轨交给直连功放解码。设备不兼容可能产生强烈噪声。直通时换集可能短暂黑屏，杜比视界画面尚未在支持它的电视上验证。"
     case (.playback, .losslessSurroundAudio):
-      return "蓝光原盘的 TrueHD、DTS-HD 等音轨按无损多声道播放，需要接功放或支持 eARC 的回音壁。音响只支持 ARC 时，打开后会失去环绕声，只剩左右两个声道；不确定请保持关闭。"
-    case (.memoryOptimization, .memoryOptimizationMode(let mode)):
-      return memoryOptimizationModeDescription(for: mode)
+      return "需要功放或支持 eARC 的回音壁。只支持 ARC 时会变成双声道。"
+    case (.playback, .audioLanguage), (.playback, .subtitleLanguage):
+      return "手动选过的影片会沿用上次的选择。"
+    case (.playback, .subtitleMode):
+      return "“仅强制”只在外语对白等片段显示翻译。"
+    case (.playback, .defaultTextStyle):
+      return "“字幕自带样式”会保留字幕的字体、排版和特效。"
+    case (.playback, .clearTrackMemory), (.playback, .clearVersionMemory):
+      return apiService.accountData.hasPreferenceAccount ? nil : "账号信息恢复后才能清除。"
+    case (.playback, .moviePilotOnly):
+      return "不直连媒体服务器，有多个版本的影片无法播放。更改后请重启 App。"
+    case (.memoryOptimization, .memoryOptimizationMode(.automatic)):
+      return "能在应用内播放时关闭，其他情况下开启。"
+    case (.memoryOptimization, .memoryOptimizationMode(.disabled)):
+      return "滚动更流畅，但占用更多内存。"
+    case (.accounts, .logout):
+      return "退出后，再次使用要输入密码。"
+    case (.accounts, .removeCurrentAccount):
+      return "删除这个账号在这台 Apple TV 上的数据。"
     default:
-      break
+      return pageDescription(for: page)
     }
+  }
 
+  /// 首页入口和对应子页共用的说明。
+  private func pageDescription(for page: SystemSettingsPage) -> String? {
     switch page {
-    case .root:
-      return nil
-    case .connection:
-      return "查看当前登录状态、服务器地址和后端连接状态。"
-    case .changelog:
-      return "查看 MoviePilot TV 各版本的更新摘要、完整改动和后端兼容版本。"
-    case .licenses:
-      return Self.licensesDescription
-    case .logs:
-      return "查看本机保存的应用日志，可按级别和时间筛选，最长保留 7 天。"
     case .mediaSourceSelection:
-      return "设置聚合搜索默认使用的媒体来源。（只影响 TV 端）"
-    case .memoryOptimization:
-      return memoryOptimizationDescription
-    case .siteSelection:
-      return "设置资源搜索默认使用的站点。（只影响 TV 端）"
-    case .subtitleSiteSelection:
-      return "设置字幕搜索默认使用的站点。（只影响 TV 端）"
+      return "只影响 TV 端。选“默认”时，使用 MoviePilot 的设置。"
+    case .siteSelection, .subtitleSiteSelection:
+      return "只影响 TV 端。"
     case .hardFilter:
-      return "在资源搜索结果中，隐藏不符合要求的资源。（只影响 TV 端）"
+      return "隐藏不符合规则的搜索结果。（只影响 TV 端）"
     case .softFilter:
-      return "在资源搜索结果中，将不符合要求的资源灰置于结果末尾。（只影响 TV 端）"
-    case .topShelfSelection, .topShelfRecommendations:
-      return "选择 Apple TV 主屏幕显示的内容。"
-    case .topShelfExplore, .topShelfExploreSources, .topShelfExploreField:
-      return "按这套探索条件更新主屏内容。保存后生效，不影响探索页的筛选。"
-    case .recommendation:
-      return "设置推荐页显示哪些货架，以及货架的顺序。选「调整顺序」后，按一下拿起一行，上下滑动移动，再按一下放下。"
-    case .exploreContent:
-      return "设置探索页显示哪些数据源，以及数据源的顺序。选「调整顺序」后，按一下拿起一行，上下滑动移动，再按一下放下。"
-    case .playback:
-      return "设置应用内播放。"
-    }
-  }
-
-  private static let licensesDescription = "查看本应用使用的开源软件和它们的许可。"
-
-  private var memoryOptimizationDescription: String {
-    "开启后，及时释放暂时看不到的图片，减少内存占用。往回滚动或返回页面时，图片可能需要重新加载。"
-  }
-
-  private func memoryOptimizationModeDescription(for mode: MemoryOptimizationMode) -> String {
-    switch mode {
-    case .automatic:
-      return "能在应用内播放时关闭，让浏览更流畅；其他情况下开启。"
-    case .enabled:
-      return memoryOptimizationDescription
-    case .disabled:
-      return "保留已加载的图片，滚动和返回页面更流畅，但占用更多内存。"
+      return "把不符合规则的搜索结果变灰，排到最后。（只影响 TV 端）"
+    case .memoryOptimization:
+      return "减少内存占用，往回翻时图片可能要重新加载。"
+    case .logs:
+      return "最长保留 7 天。"
+    case .recommendation, .exploreContent, .mediaLibraries:
+      return isOrderingContent ? "按一下拿起一行，上下滑动移动，再按一下放下。" : nil
+    case .root, .accounts, .connection, .playback, .changelog, .licenses,
+      .topShelfSelection, .topShelfRecommendations, .topShelfExplore, .topShelfExploreSources, .topShelfExploreField:
+      return nil
     }
   }
 
@@ -1921,24 +2362,11 @@ struct SystemView: View {
   }
 
   private var siteButtonLabel: String {
-    siteChoiceLabel(viewModel.defaultSearchSites)
+    viewModel.siteChoiceLabel(viewModel.defaultSearchSites)
   }
 
   private var subtitleSiteButtonLabel: String {
-    siteChoiceLabel(viewModel.defaultSubtitleSearchSites)
-  }
-
-  private func siteChoiceLabel(_ sites: Set<Int>) -> String {
-    if sites.isEmpty {
-      return "全部站点"
-    } else if sites.count == 1 {
-      if let site = viewModel.availableSites.first(where: { sites.contains($0.id) }) {
-        return site.name
-      }
-      return "1 个站点"
-    } else {
-      return "\(sites.count) 个站点"
-    }
+    viewModel.siteChoiceLabel(viewModel.defaultSubtitleSearchSites)
   }
 
   private var mediaSourceButtonLabel: String {
@@ -1951,6 +2379,7 @@ private enum SystemSettingsDetailItem: Identifiable {
   case changelog(AppChangelogEntry)
   case license(ThirdPartyNotice)
   case log(LogRecord)
+  case logExport(LogExportServer)
 
   var id: String {
     switch self {
@@ -1960,6 +2389,8 @@ private enum SystemSettingsDetailItem: Identifiable {
       return "license-\(notice.id)"
     case .log(let record):
       return "log-\(record.id.uuidString)"
+    case .logExport(let server):
+      return "log-export-\(server.id)"
     }
   }
 }
@@ -1967,6 +2398,7 @@ private enum SystemSettingsDetailItem: Identifiable {
 enum SystemSettingsPage: Hashable {
   case root
   case connection
+  case accounts
   case changelog
   case licenses
   case logs
@@ -1978,6 +2410,7 @@ enum SystemSettingsPage: Hashable {
   case softFilter
   case recommendation
   case exploreContent
+  case mediaLibraries
   case topShelfSelection
   case topShelfRecommendations
   case topShelfExplore
@@ -1986,8 +2419,104 @@ enum SystemSettingsPage: Hashable {
   case playback
 }
 
+/// 设置页左侧的图标：按页面决定，和账号有关的位置换成账号头像。
+/// 给某个二级页换图标：把图片放进 `Assets.xcassets`，再在 `resolve` 里给这个页面加一个分支。
+enum SystemSettingsArtwork: Hashable {
+  case image(String)
+  case account(AccountSummary.ID)
+
+  static let logo = image("SettingsLogoGlass")
+
+  static func resolve(
+    page: SystemSettingsPage,
+    item: SystemSettingsFocus?,
+    accountIDs: [AccountSummary.ID],
+    currentAccountID: AccountSummary.ID?
+  ) -> Self {
+    let currentAccount = currentAccountID.map(Self.account) ?? .logo
+    switch page {
+    case .root:
+      return item == .accounts ? currentAccount : .logo
+    case .accounts:
+      // 停在某个账号上时显示它；停在其他按钮上，或那个账号刚被移除时，显示当前账号。
+      if case .account(let id)? = item, accountIDs.contains(id) { return .account(id) }
+      return currentAccount
+    default:
+      return .logo
+    }
+  }
+}
+
+/// 设置行的名称，所有账号共用的设置后面跟一个多人图标。
+struct SettingTitle: View {
+  let title: String
+  let isShared: Bool
+
+  init(_ title: String, isShared: Bool) {
+    self.title = title
+    self.isShared = isShared
+  }
+
+  var body: some View {
+    HStack(spacing: 14) {
+      Text(title)
+        .lineLimit(1)
+      if isShared {
+        Image(systemName: AppSymbol.sharedByAccounts)
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .accessibilityLabel("所有账号共用")
+      }
+    }
+  }
+}
+
 enum SystemSettingsFocus: Hashable {
+  func showsSharedIndicator(
+    accountCount: Int, tmdbDetailSupported: Bool, playbackSupported: Bool, upscaleSupported: Bool
+  ) -> Bool {
+    guard accountCount > 1 else { return false }
+    switch self {
+    case .selectAccountAtLaunch, .preloadTMDBDetails, .memoryOptimization, .logRecording, .losslessSurroundAudio,
+      .moviePilotOnly, .fastStart, .trueHD:
+      return true
+    #if DEBUG || TESTING
+    case .discScanDiagnostics, .nativeVideoFrameDiagnostics:
+      return true
+    #endif
+    case .defaultOpenTMDBDetail:
+      return tmdbDetailSupported
+    case .inAppPlayback:
+      return playbackSupported
+    case .upscalesFullHDVideo, .anime4K, .preferAtmos:
+      return upscaleSupported
+    default:
+      return false
+    }
+  }
+
+  func upscaleDescription(unavailableHint: String?) -> String? {
+    let summary: String
+    switch self {
+    case .upscalesFullHDVideo:
+      summary = "把 1080P SDR 影片放大到电视分辨率。开启 Anime4K 时优先用动画算法。超分会增加功耗，也可能影响全景声。"
+    case .anime4K:
+      summary = "用动画算法放大 1080P 及以下的 SDR 影片，真人影片也会受影响。模型越大越耗电，处理不及时会自动降低档位。"
+    case .preferAtmos:
+      summary = "起播音轨含杜比数字增强版全景声时，若超分会损失全景声，就跳过超分。中途换轨不重新判断。"
+    default:
+      return nil
+    }
+    return summary + (unavailableHint ?? "")
+  }
+
   case connection
+  case accounts
+  case account(AccountSummary.ID)
+  case addAccount
+  case removeCurrentAccount
+  case selectAccountAtLaunch
+  case clearSearchRecords
   case changelog
   case changelogVersion(String)
   case licenses
@@ -1997,6 +2526,7 @@ enum SystemSettingsFocus: Hashable {
   case logDownRedirector
   case logLevelFilter
   case logTimeFilter
+  case logExport
   case mediaSourceSelection
   case memoryOptimization
   case memoryOptimizationMode(MemoryOptimizationMode)
@@ -2010,12 +2540,19 @@ enum SystemSettingsFocus: Hashable {
   case subtitleSite(Int)
   case appInfo
   case autoSearch
+  case autoRecognizeLibraryItems
   case episodeTrialRule
   case playbackSettings
   case inAppPlayback
   case upscalesFullHDVideo
+  case anime4K, preferAtmos, fastStart, trueHD
+  #if DEBUG || TESTING
+  case discScanDiagnostics, nativeVideoFrameDiagnostics
+  #endif
   case losslessSurroundAudio
-  case audioLanguage, subtitleLanguage, subtitleMode, clearTrackMemory, clearVersionMemory
+  case audioLanguage, subtitleLanguage, subtitleMode, defaultTextStyle, clearTrackMemory,
+    clearVersionMemory
+  case moviePilotOnly
   case defaultOpenTMDBDetail
   case preloadTMDBDetails
   case focusEmphasis
@@ -2035,6 +2572,10 @@ enum SystemSettingsFocus: Hashable {
   case exploreContent
   case exploreContentOrdering
   case exploreContentResetOrder
+  case mediaLibraries
+  case mediaLibrariesOrdering
+  case mediaLibrariesResetOrder
+  case mediaLibrary(MediaLibrary.ID)
   case exploreSource(String)
   case topShelfRecommendation
   case topShelfDisabled
@@ -2057,20 +2598,6 @@ private struct ThirdPartyLicenseSheet: View, Equatable {
 
   var body: some View {
     ReadingSheet(title: notice.name, blocks: SystemView.licenseBlocks(notice))
-  }
-}
-
-private extension View {
-  @ViewBuilder
-  func systemSettingsExitCommand(
-    isEnabled: Bool,
-    perform action: @escaping () -> Void
-  ) -> some View {
-    if isEnabled {
-      onExitCommand(perform: action)
-    } else {
-      self
-    }
   }
 }
 

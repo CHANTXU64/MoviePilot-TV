@@ -218,6 +218,11 @@ final class HomeViewModelMediaServerLinkTests: XCTestCase {
     XCTAssertFalse(HomeViewModel.supportsMediaLibraryDeepLink(serverType: .trimemedia))
     XCTAssertFalse(HomeViewModel.supportsMediaLibraryDeepLink(serverType: .ugreen))
     XCTAssertFalse(HomeViewModel.supportsMediaLibraryDeepLink(serverType: .zspace))
+    XCTAssertFalse(HomeViewModel.supportsMediaLibraryDeepLink(serverType: .vyo))
+    XCTAssertEqual(
+      MediaLibraryAppLink.resolve(
+        serverType: .vyo, link: "http://vyo.local/items/1", itemID: "1", serverID: nil, rawID: "1"),
+      .failure("Vyo 暂不支持在 tvOS 打开媒体"))
   }
 
   func testRecentCardsNeverPlayDirectlyAndOnlyJumpWhenTheServerAppCanOpen() {
@@ -307,13 +312,58 @@ final class HomeViewModelMediaServerLinkTests: XCTestCase {
     XCTAssertEqual(MediaLibraryAppLink.serverType(named: nil, in: Array(servers.prefix(1))), .emby, "只有一种类型时确定")
   }
 
+  /// 旧后端不返回 item.server 时，空白类型配置仍可能是条目归属；不能把它过滤后
+  /// 猜成另一种类型，否则深链会去另一台服务器上找同号条目。
+  func testUnknownServerWithWhitespaceTypeDoesNotAssumeAnotherServerType() {
+    let servers = [
+      MediaServerConf(name: "Plex", type: "plex", enabled: FlexibleBool(true)),
+      MediaServerConf(name: "空白类型", type: "   ", enabled: FlexibleBool(true)),
+    ]
+
+    XCTAssertNil(MediaLibraryAppLink.serverType(named: nil, in: servers))
+    XCTAssertEqual(MediaLibraryAppLink.serverType(named: "Plex", in: servers), .plex)
+  }
+
+  private func makeHome(admin: Bool = true, version: String = "v3.3.2") -> HomeViewModel {
+    let api = APIService.isolatedTestingInstance()
+    api.currentUserForTesting = Token(
+      access_token: "token", token_type: "bearer", super_user: FlexibleBool(admin),
+      permissions: nil, user_id: 1, user_name: "home", avatar: nil)
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: version)
+    return HomeViewModel(apiService: api)
+  }
+
+  func testNonAdminCanOpenAndForwardAnEmbyLinkFrom332() throws {
+    let home = makeHome(admin: false)
+    let item = try decodePlayItem(#"{"item_id":"42","server_id":"srv","server_type":"emby","title":"电影","type":"电影"}"#)
+    let expected = URL(string: "emby://items?serverId=srv&itemId=42")
+    XCTAssertTrue(home.canOpenMediaLibrary(item))
+    XCTAssertEqual(home.libraryJumpSnapshot(for: item, server: "mp", confirmedByNavigation: true)?.appLink, expected)
+    var opened: URL?
+    home.openMediaItem(item, using: OpenURLAction { opened = $0; return .handled }) { _ in XCTFail() }
+    XCTAssertEqual(opened, expected)
+  }
+
+  func testNonAdminCannotOpenOrForwardAnEmbyLinkBefore332() throws {
+    let home = makeHome(admin: false, version: "v3.3.1")
+    let item = try decodePlayItem(#"{"item_id":"42","server_id":"srv","server_type":"emby","title":"电影","type":"电影"}"#)
+    XCTAssertFalse(home.canOpenMediaLibrary(item))
+    XCTAssertFalse(home.opensMediaServerApp(item, server: "mp"))
+    XCTAssertEqual(home.continueWatchingAction(for: item, server: "mp"), .detail)
+    XCTAssertNil(home.libraryJumpSnapshot(for: item, server: "mp", confirmedByNavigation: true))
+    home.openMediaItem(item, using: OpenURLAction { _ in
+      XCTFail("不应打开媒体服务器 App")
+      return .discarded
+    }) { _ in XCTFail("失效菜单不应再触发跳转") }
+  }
+
   private func openMediaItemURL(_ item: MediaServerPlayItem) -> URL? {
     var openedURL: URL?
     let action = OpenURLAction { url in
       openedURL = url
       return .handled
     }
-    HomeViewModel(apiService: APIService.isolatedTestingInstance()).openMediaItem(item, using: action) { _ in }
+    makeHome().openMediaItem(item, using: action) { _ in }
     return openedURL
   }
 
@@ -324,7 +374,7 @@ final class HomeViewModelMediaServerLinkTests: XCTestCase {
     var failureMessage: String?
     let completion = expectation(description: "openMediaItem 失败出口")
     let action = OpenURLAction { _ in handlerResult }
-    HomeViewModel(apiService: APIService.isolatedTestingInstance()).openMediaItem(item, using: action) { message in
+    makeHome().openMediaItem(item, using: action) { message in
       failureMessage = message
       completion.fulfill()
     }

@@ -180,12 +180,12 @@ nonisolated struct MediaDetailBackgroundRequest: Equatable {
 
   init(
     configuration: String, backdropURL: URL?, posterURLs: [URL],
-    allowsRequests: Bool, hasResolvedDetail: Bool, detailFailed: Bool, hasLocalBackground: Bool
+    allowsRequests: Bool, hasResolvedDetail: Bool, detailFailed: Bool
   ) {
     backdrop = BackdropIdentity(configuration: configuration, url: backdropURL)
     self.posterURLs = posterURLs
     self.allowsRequests = allowsRequests
-    revealsPosterWithoutBackdrop = allowsRequests && !hasLocalBackground && backdropURL == nil
+    revealsPosterWithoutBackdrop = allowsRequests && backdropURL == nil
       && (hasResolvedDetail || detailFailed)
   }
 }

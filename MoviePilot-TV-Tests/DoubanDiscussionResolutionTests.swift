@@ -1536,7 +1536,6 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
 
     // 重新打开开关后只发通知、不激活页面：不能在后台页面开始解析。
     setDoubanFeatureToggles(comments: true, recommendations: true)
-    NotificationCenter.default.post(name: .detailDoubanPreferencesDidChange, object: nil)
     try await Task.sleep(for: .milliseconds(150))
 
     XCTAssertTrue(lookups.imdbCalls.isEmpty)
@@ -2483,10 +2482,9 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertEqual(DoubanResolutionStubURLProtocol.recommendCalls.first?.page, 1)
   }
 
-  /// 设置开关直接写 UserDefaults：SetUp 是非隔离的，不能用 MainActor 的 SystemViewModel。
-  private nonisolated func setDoubanFeatureToggles(comments: Bool, recommendations: Bool) {
-    UserDefaults.standard.set(comments, forKey: "detailDoubanComments")
-    UserDefaults.standard.set(recommendations, forKey: "detailDoubanRecommendations")
+  private func setDoubanFeatureToggles(comments: Bool, recommendations: Bool) {
+    service.accountData.setBool(comments, for: .doubanComments)
+    service.accountData.setBool(recommendations, for: .doubanRecommendations)
   }
 
   // MARK: - 来源条目（豆瓣 / Bangumi / AniList 卡片）
@@ -3088,7 +3086,6 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     try await waitUntil("来源短评") { viewModel.doubanCommentsPaginator.items.count == 1 }
 
     setDoubanFeatureToggles(comments: false, recommendations: false)
-    NotificationCenter.default.post(name: .detailDoubanPreferencesDidChange, object: nil)
     try await Task.sleep(for: .milliseconds(100))
 
     XCTAssertTrue(viewModel.hasDoubanComments)
@@ -3261,7 +3258,6 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     try await waitUntil("第二季识别开始") { lookups.recognitionCalls.count == 1 }
 
     setDoubanFeatureToggles(comments: false, recommendations: false)
-    NotificationCenter.default.post(name: .detailDoubanPreferencesDidChange, object: nil)
     try await Task.sleep(for: .milliseconds(100))
     XCTAssertEqual(viewModel.doubanJumpTarget?.douban_id, "1292052")
 
@@ -3484,7 +3480,6 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     }
 
     setDoubanFeatureToggles(comments: false, recommendations: false)
-    NotificationCenter.default.post(name: .detailDoubanPreferencesDidChange, object: nil)
     try await Task.sleep(for: .milliseconds(100))
 
     XCTAssertFalse(viewModel.hasDoubanComments, "反查结果不能按来源条目保留")
@@ -3647,7 +3642,6 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     }
 
     setDoubanFeatureToggles(comments: false, recommendations: false)
-    NotificationCenter.default.post(name: .detailDoubanPreferencesDidChange, object: nil)
     try await Task.sleep(for: .milliseconds(100))
 
     XCTAssertFalse(viewModel.hasDoubanComments, "冲突季的反查结果不能按来源条目保留")
@@ -3685,7 +3679,6 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     }
 
     setDoubanFeatureToggles(comments: false, recommendations: false)
-    NotificationCenter.default.post(name: .detailDoubanPreferencesDidChange, object: nil)
     try await Task.sleep(for: .milliseconds(100))
 
     XCTAssertTrue(viewModel.hasDoubanRecommendations, "已确认来源季的推荐不受开关影响")
@@ -3726,7 +3719,6 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
       "锁定来源条目后切季不再按反查条目重拉推荐")
 
     setDoubanFeatureToggles(comments: false, recommendations: false)
-    NotificationCenter.default.post(name: .detailDoubanPreferencesDidChange, object: nil)
     try await Task.sleep(for: .milliseconds(100))
     XCTAssertTrue(viewModel.hasDoubanRecommendations, "锁定来源条目的推荐不受开关影响")
   }

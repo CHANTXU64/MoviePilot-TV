@@ -9,7 +9,7 @@
 // Modifications for MoviePilot-TV are also licensed under MPL-2.0.
 //
 // 修改：补 `import Combine`（MemberImportVisibility）；左右键按系统播放器处理：点一下跳 10 秒，按住快退、快进
-// （见 PlaybackControls+PressHandling.swift），跳转不再弹顶部提示。
+// （见 PlaybackControls+PressHandling.swift），跳转不再弹顶部提示。控制层的默认焦点是进度条（直播除外）。
 //
 
 import Combine
@@ -29,6 +29,9 @@ extension VideoPlayer {
         @EnvironmentObject
         private var focusCoordinator: FocusCoordinator
 
+        @FocusState
+        private var focusedProgress: String?
+
         /// 正在处理的左右键（按下到松开之间）。
         @State
         var seekingPress: UIPress.PressType?
@@ -39,28 +42,65 @@ extension VideoPlayer {
         @State
         var didBeginScanByHolding = false
 
+        /// 播报由时间旁的缓冲指示器统一提供。
+        @ViewBuilder
+        private func sourceStallNotice(bottomPadding: CGFloat = 0) -> some View {
+            if let message = viewState.progressStallMessage {
+                Text(message)
+                    .font(.caption)
+                    .playerOverlayText()
+                    .padding(.bottom, bottomPadding)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+
         var body: some View {
             @Bindable
             var viewState = viewState
+            let showsToolbar = viewState.visibleElements.contains(.toolbar)
 
-            VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                // 控制层贴底。工具栏展开时提示单独占一行，收起时借用标题的位置。
+                if showsToolbar {
+                    sourceStallNotice(bottomPadding: 16)
+                }
 
                 Toolbar()
-                    .isVisible(viewState.visibleElements.contains(.toolbar))
-                    .enabled(viewState.visibleElements.contains(.toolbar))
+                    .coordinatedFocus(.secondary)
+                    .isVisible(showsToolbar)
+                    .enabled(showsToolbar)
+                    .overlay(alignment: .bottomLeading) {
+                        if !showsToolbar { sourceStallNotice() }
+                    }
                     .padding(.bottom, 30)
 
-                PlaybackProgress()
+                PlaybackProgress(focus: $focusedProgress)
                     .fixedSize(horizontal: false, vertical: true)
                     .isVisible(viewState.isPresentingProgress)
                     .enabled(viewState.isPresentingProgress)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .edgePadding(.horizontal)
+            // 控制层默认把焦点交给进度条，避免容器重算首选焦点时落到上方工具栏的默认按钮。
+            .defaultFocus(
+                $focusedProgress,
+                mediaSession.item.isLiveStream ? nil : ViewState.Focus.progress,
+                priority: focusCoordinator.isInitialFocusPending ? .userInitiated : .automatic
+            )
+            .task(id: focusCoordinator.deferredFocusToken) {
+                // 滑块可能晚于控制层进入焦点树。只计算能请求焦点的时间，末次请求也留一轮确认。
+                guard let token = focusCoordinator.deferredFocusToken else { return }
+                var remainingAttempts = 9
+                while (try? await Task.sleep(for: .milliseconds(100))) != nil,
+                      focusCoordinator.deferredFocusToken == token {
+                    viewState.containerView?.retryProgressFocus(remainingAttempts: &remainingAttempts)
+                }
+            }
             .focusSection()
             .coordinatedFocus(ViewState.Focus.controls)
             .animation(.easeInOut(duration: 0.25), value: viewState.isPresentingSupplement)
-            .animation(.easeInOut(duration: 0.25), value: viewState.presentation)
+            .animation(.easeInOut(duration: VideoPlayerDefaults.controlsFadeDuration), value: viewState.presentation)
             .animation(.linear(duration: 0.1), value: viewState.isScrubbing)
             .alert(L10n.closePlayer, isPresented: $viewState.isPresentingCloseConfirmation) {
                 Button(L10n.cancel, role: .cancel) {}

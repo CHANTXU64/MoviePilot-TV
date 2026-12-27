@@ -135,7 +135,8 @@ nonisolated struct MediaServerItemRef: Hashable, Codable, Sendable {
 
   func bound(in catalog: PlaybackServerCatalog) -> Self {
     guard origin == .current else { return self }
-    return Self(itemID: itemID, server: server, origin: catalog.origin(forOwner: server))
+    let owner = server.flatMap { catalog.server(named: $0) }
+    return Self(itemID: owner?.playbackItemID(itemID) ?? itemID, server: server, origin: catalog.origin(forOwner: server))
   }
 }
 
@@ -197,7 +198,8 @@ nonisolated struct QueuedEpisode: Equatable, Sendable {
   /// 先试的文件：「继续播放」接着看到一半的那一份（同一集在几个媒体库各有一份时，续播点只在那一份上）。
   /// 它不在这一集确定的文件里时照常按顺序试别的。
   var preferredFile: ServerFileRef? = nil
-  var preferredDestination: PlaybackServer.Destination? = nil
+  /// 详情页头部按这台服务器的观看记录选集，包括看完后播下一集和从头播放。手选集不依赖这份记录。
+  var continuationDestination: PlaybackServer.Destination? = nil
 }
 
 /// 某台服务器上的一个文件（条目）。
@@ -413,14 +415,15 @@ nonisolated enum EpisodeAvailability: Equatable, Sendable {
 
   /// 能播的这一集在服务器上的文件，和 `resolve` 的选择一致：先找确定有这一集的服务器，
   /// 都没有时用按季号集号对上的文件（编号指向别的剧的不用）。没有文件时为 nil。
-  static func serverFile(_ episode: MoviePilotEpisode, lookups: [ServerEpisodeLookup]) -> ServerMediaItem? {
+  static func serverFile(_ episode: MoviePilotEpisode, lookups: [ServerEpisodeLookup]) -> (server: String, item: ServerMediaItem)? {
     guard let tmdbEpisodeID = episode.tmdbEpisodeID else { return nil }
     let indexes = lookups.compactMap { lookup -> ServerEpisodeIndex? in
       if case .loaded(let index) = lookup { return index }
       return nil
     }
-    let confirmed = indexes.lazy.compactMap { $0.confirmedEpisodes(tmdbEpisodeID: tmdbEpisodeID).first }.first
-    if let confirmed { return confirmed }
+    for index in indexes {
+      if let item = index.confirmedEpisodes(tmdbEpisodeID: tmdbEpisodeID).first { return (index.serverName, item) }
+    }
     // 没有确定的：各台服务器上按季号集号对上、编号不冲突的文件里取最可信的（同档按服务器顺序），
     // 和 `resolve` 选面板代表、起播时先试的一致。
     let candidates = indexes.enumerated().flatMap { server, index in
@@ -428,20 +431,7 @@ nonisolated enum EpisodeAvailability: Equatable, Sendable {
     }
     return candidates.min { lhs, rhs in
       (lhs.1.match.credibilityRank, lhs.0) < (rhs.1.match.credibilityRank, rhs.0)
-    }?.1.item
-  }
-
-  /// 能播的这一集在服务器上的文件时长（秒），文件见 `serverFile`。没有文件或服务器没给时长时为 nil。
-  static func serverRuntimeSeconds(_ episode: MoviePilotEpisode, lookups: [ServerEpisodeLookup]) -> Double? {
-    serverFile(episode, lookups: lookups)?.runtimeSeconds.flatMap { $0 > 0 ? $0 : nil }
-  }
-
-  /// 这一集看到了哪里（0…1），卡片上的已播放进度条用。文件见 `serverFile`，规则见 `PlaybackResumePolicy.progressFraction`：
-  /// 没看、看完了、或服务器没给时长时为 nil。
-  static func watchProgress(_ episode: MoviePilotEpisode, lookups: [ServerEpisodeLookup]) -> Double? {
-    guard let file = serverFile(episode, lookups: lookups) else { return nil }
-    return PlaybackResumePolicy.progressFraction(
-      positionSeconds: file.resumePositionSeconds, durationSeconds: file.runtimeSeconds)
+    }.map { (indexes[$0.0].serverName, $0.1.item) }
   }
 }
 

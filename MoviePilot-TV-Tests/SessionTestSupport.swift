@@ -19,6 +19,8 @@ struct APIServicePersistenceSnapshot {
   private static let keychainService = "MoviePilot-TV"
   private static let legacyAccounts = ["accessToken", "currentUser", "username", "password"]
 
+  let accountDefaults: [String: Any]
+  let accountKeychain: [String: String]
   let marker: Data?
   let keychainRecord: String?
   let defaultsRecord: String?
@@ -32,16 +34,37 @@ struct APIServicePersistenceSnapshot {
   let legacyDefaultsValues: [String: String]
 
   @MainActor
+  private static var accountKeys: [String] {
+    let store = SessionStore()
+    var ids = store.index.accounts.map(\.id)
+    if let raw = store.defaults.stringArray(forKey: SessionStore.migrationKey)?.last,
+      let id = UUID(uuidString: raw), !ids.contains(id) { ids.append(id) }
+    return [SessionStore.indexKey, SessionStore.migrationKey, SessionStore.legacyConsentKey]
+      + ids.flatMap { [SessionStore.recordKey($0), SessionStore.markerKey($0)] }
+      + store.defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix(SessionStore.consentPrefix) }
+  }
+
+  @MainActor
   static func capture() -> APIServicePersistenceSnapshot {
+    let keys = accountKeys
+    let accountDefaults = Dictionary(uniqueKeysWithValues: keys.compactMap { key in
+      UserDefaults.standard.object(forKey: key).map { (key, $0) }
+    })
+    let accountKeychain = Dictionary(uniqueKeysWithValues: keys.compactMap { key -> (String, String)? in
+      guard key.hasPrefix("sessionRecord.") else { return nil }
+      return KeychainHelper.shared.read(service: keychainService, account: key).map { (key, $0) }
+    })
     let keychainRecord = KeychainHelper.shared.read(
       service: keychainService,
       account: "sessionRecord.v2"
     )
     let defaultsRecord = UserDefaults.standard.string(forKey: "sessionRecord.v2")
-    let credentials = (keychainRecord ?? defaultsRecord)
+    let active = SessionStore.recordKey(SessionStore().index.restoreID)
+    let credentials = (accountKeychain[active] ?? accountDefaults[active] as? String ?? keychainRecord ?? defaultsRecord)
       .flatMap { $0.data(using: .utf8) }
       .flatMap { try? JSONDecoder().decode(StoredSessionCredentials.self, from: $0) }
     return APIServicePersistenceSnapshot(
+      accountDefaults: accountDefaults, accountKeychain: accountKeychain,
       marker: UserDefaults.standard.data(forKey: "sessionMarker.v2"),
       keychainRecord: keychainRecord,
       defaultsRecord: defaultsRecord,
@@ -70,7 +93,18 @@ struct APIServicePersistenceSnapshot {
 
   /// 仅在独立测试 App 的存储内清空 fixture，避免测试实例继承上一用例的会话。
   @MainActor
+  static func clearAccountSlots() {
+    for key in accountKeys {
+      UserDefaults.standard.removeObject(forKey: key)
+      if key.hasPrefix("sessionRecord.") {
+        _ = KeychainHelper.shared.delete(service: keychainService, account: key)
+      }
+    }
+  }
+
+  @MainActor
   static func clearForTesting() {
+    clearAccountSlots()
     UserDefaults.standard.removeObject(forKey: "sessionMarker.v2")
     UserDefaults.standard.removeObject(forKey: "sessionRecord.v2")
     UserDefaults.standard.removeObject(forKey: "loginDraftMarker.v1")
@@ -86,6 +120,11 @@ struct APIServicePersistenceSnapshot {
 
   @MainActor
   func restore() {
+    Self.clearAccountSlots()
+    for (key, value) in accountDefaults { UserDefaults.standard.set(value, forKey: key) }
+    for (key, value) in accountKeychain {
+      _ = KeychainHelper.shared.save(value, service: Self.keychainService, account: key)
+    }
     if let serverURL {
       UserDefaults.standard.set(serverURL, forKey: "serverURL")
     } else {
@@ -193,13 +232,13 @@ extension APIService {
   }
 
   /// 生命周期与图片测试需要真实的详情访问权限，不能依赖测试宿主残留的账号。
-  static func detailTestingInstance() -> APIService {
+  static func detailTestingInstance(userID: Int = 42) -> APIService {
     let service = isolatedTestingInstance()
     service.replaceSessionForTesting(
       baseURL: "https://detail-tests.local", token: "test-token",
       currentUser: Token(
         access_token: "test-token", token_type: "bearer", super_user: FlexibleBool(false),
-        permissions: ["discovery": true], user_id: 42, user_name: "viewer", avatar: nil))
+        permissions: ["discovery": true], user_id: userID, user_name: "viewer", avatar: nil))
     return service
   }
 
@@ -224,6 +263,15 @@ extension APIService {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = apiServiceProtocolClasses
     return testingManager(configuration: configuration).current
+  }
+
+  static func testingInstance(defaults: UserDefaults) -> APIService {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = apiServiceProtocolClasses
+    let manager = SessionManager(
+      store: SessionStore(defaults: defaults, keychain: TestKeychain()), sessionConfiguration: configuration)
+    TestSessionLifetime.shared.hold(manager)
+    return manager.current
   }
 
   static func isolatedTestingInstance() -> APIService {
@@ -451,9 +499,13 @@ actor SessionRefreshURLProtocolStub {
 
   private var requests: [URLRequest] = []
   private(set) var missingSeasonQueryBodies: [Data] = []
+  private(set) var lastLoginName: String?
+  private(set) var lastLoginPassword: String?
   private var responses: [String: (Int, Data, [String: String])] = [:]
+  private var loginResponses: [String: Data] = [:]
   private var heldPath: String?
   private var heldMethod: String?
+  private var heldAuthorization: String?
   private var release: CheckedContinuation<Void, Never>?
 
   func respond(_ path: String, status: Int = 200, json: String = "{}", headers: [String: String] = [:]) {
@@ -464,14 +516,20 @@ actor SessionRefreshURLProtocolStub {
     responses["/api/v1" + path] = (200, data, headers)
   }
 
-  func holdNext(_ path: String, method: String? = nil) {
+  func respondToLogin(username: String, json: String) {
+    loginResponses[username] = Data(json.utf8)
+  }
+
+  func holdNext(_ path: String, method: String? = nil, authorization: String? = nil) {
     heldPath = "/api/v1" + path
     heldMethod = method
+    heldAuthorization = authorization
   }
 
   func resumeHeld(holdingNext path: String? = nil) {
     heldPath = path.map { "/api/v1" + $0 }
     heldMethod = nil
+    heldAuthorization = nil
     release?.resume()
     release = nil
   }
@@ -496,7 +554,10 @@ actor SessionRefreshURLProtocolStub {
   func reset() {
     requests.removeAll()
     missingSeasonQueryBodies.removeAll()
+    lastLoginName = nil
+    lastLoginPassword = nil
     responses.removeAll()
+    loginResponses.removeAll()
     resumeHeld()
     loginFailureStatusCode = nil
     loginFailureJSON = #"{"detail":"用户名或密码错误"}"#
@@ -621,13 +682,22 @@ actor SessionRefreshURLProtocolStub {
       missingSeasonQueryBodies.append(body)
     }
     let isLogin = url.path == "/api/v1/login/access-token"
+    var loginResponse: (Int, Data, [String: String])?
+    if isLogin, let body = request.readBodyForTesting() {
+      var form = URLComponents()
+      form.percentEncodedQuery = String(decoding: body, as: UTF8.self)
+      lastLoginName = form.queryItems?.first { $0.name == "username" }?.value
+      lastLoginPassword = form.queryItems?.first { $0.name == "password" }?.value
+      if let lastLoginName, let data = loginResponses[lastLoginName] { loginResponse = (200, data, [:]) }
+    }
     if isLogin, holdLoginResponses {
       await withCheckedContinuation { continuation in
         loginWaiters.append(continuation)
       }
     }
-    if let (code, body, headers) = responses[url.path] {
-      if heldPath == url.path, heldMethod == nil || heldMethod == request.httpMethod {
+    if let (code, body, headers) = loginResponse ?? responses[url.path] {
+      if heldPath == url.path, heldMethod == nil || heldMethod == request.httpMethod,
+        heldAuthorization == nil || heldAuthorization == request.value(forHTTPHeaderField: "Authorization") {
         heldPath = nil
         await withCheckedContinuation { release = $0 }
       }
@@ -800,5 +870,19 @@ private final class TestSessionLifetime: NSObject, XCTestObservation, @unchecked
   func testCaseDidFinish(_ testCase: XCTestCase) {
     let release = { [self] in lock.withLock { managers.removeAll() } }
     if Thread.isMainThread { release() } else { DispatchQueue.main.sync(execute: release) }
+  }
+}
+
+extension AccountDataScope {
+  var hasSearchSuggestions: Bool {
+    store.searchSuggestions.hasRecords(accountKey: searchAccount?.key)
+  }
+
+  /// 清空这个账号的最近搜索和片名候选，让用例从没有记录开始。
+  @discardableResult
+  func clearSearchRecords() async -> Bool {
+    guard let account = searchAccount else { return false }
+    store.searchHistory.clear(accountKey: account.key)
+    return await store.searchSuggestions.clear(accountKey: account.key)
   }
 }

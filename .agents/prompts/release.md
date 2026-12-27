@@ -10,6 +10,10 @@
 4. `MoviePilot-TV/Models/AppChangelog.swift` 是版本说明的唯一来源。GitHub Release Notes 从 `main` 中对应的 `AppChangelogEntry` 逐项复制，不要重新从提交记录生成或二次改写。
 5. 发布是 `AGENTS.md` Git 工作流的唯一例外：新版本信息（下方「新版本信息」列的文件）直接在最新 `main` 上修改，不建分支，不开 PR。待发布的业务功能仍须事先按普通流程合并到 `main`。commit、Push、创建 Release 分别需要用户明确授权。
 
+## 分发渠道
+
+本流程发布 GitHub 侧载 IPA，保留 AetherEngine 的 `BitstreamMediaClock`。如果另行准备 TestFlight 或 App Store 构建，按[苹果渠道构建检查](../../docs/signing-and-packaging.md#苹果渠道构建检查)在对应工作区取消该包特性，运行 `python3 scripts/check-apple-distribution.py`，通过后重新归档。仅关闭应用内 TrueHD 开关或忽略归档警告都无法移除非公开接口。
+
 ## 流程
 
 1. 拿到版本号，确认本地 `main` 与 `origin/main` 一致、待发布的业务 PR 都已合并、CI 通过。

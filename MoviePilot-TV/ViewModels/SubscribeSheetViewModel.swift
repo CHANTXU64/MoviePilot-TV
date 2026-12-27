@@ -26,7 +26,7 @@ class SubscribeSheetViewModel: ObservableObject {
   private var original: Subscribe { baseline.row }
   @Published var sites: [Site] = []
   @Published var downloaders: [DownloaderConf] = []
-  @Published var directories: [TransferDirectoryConf] = []
+  @Published var directories: [DownloadDirectory] = []
   private enum RuleGroupOptions {
     case idle, pendingVersion, loading, ready([FilterRuleGroup]), failed(String?)
   }
@@ -301,14 +301,15 @@ class SubscribeSheetViewModel: ObservableObject {
         return false
       } catch {
         guard canPublishLoadResult(from: sessionSnapshot) else { return false }
-        Logger.error("Failed to prepare a new subscription: \(error)")
+        let cause = (error as? PreparationWriteFailure)?.cause ?? error
+        Logger.error("订阅准备失败（\(APIError.diagnosticCategory(cause))）")
         canRetryLoad = subscribe.id == nil || currentCreatedSubscriptionReceipt() != nil
         let fallback = canRetryLoad ? "订阅准备失败，请重试。" : "订阅没有准备完成，请关闭后重新打开。"
         if let write = error as? PreparationWriteFailure {
           if createdSubscriptionReceipt == nil, APIError.WriteFailure(write.cause) == .unknown {
             canRetryLoad = false
           }
-          loadErrorMessage = APIError.failureText(write.cause, fallback: fallback)
+          loadErrorMessage = APIError.subscriptionFailureText(write.cause, fallback: fallback)
         } else {
           loadErrorMessage = APIError.readFailureText(error, fallback: fallback)
         }
@@ -321,7 +322,7 @@ class SubscribeSheetViewModel: ObservableObject {
       if !isNewSubscription, try !canEditSubscription(original) { return false }
       async let sitesTask = apiService.fetchSites()
       async let downloadersTask = apiService.fetchDownloadClients()
-      async let directoriesTask = apiService.fetchDirectories()
+      async let directoriesTask = apiService.fetchDownloadDirectories()
 
       let (s, d, dir) = try await (sitesTask, downloadersTask, directoriesTask)
       try apiService.validateSessionSnapshot(sessionSnapshot)
@@ -759,7 +760,7 @@ class SubscribeSheetViewModel: ObservableObject {
     isHeldByEpisodeTrial = false
   }
 
-  /// 当前账号能否取消试看订阅（管理员）。只在新增订阅时提供：取消后接着准备的是这次新增；
+  /// 当前账号能否取消自己发起的试看订阅。只在新增订阅时提供：取消后接着准备的是这次新增；
   /// 编辑的就是那条试看订阅时，取消后没有可编辑的了，只提示等试看结束。
   var canCancelEpisodeTrial: Bool {
     isNewSubscription && heldTrialSubscriptionID != nil && episodeTrials.canCancelTrial
@@ -965,7 +966,7 @@ class SubscribeSheetViewModel: ObservableObject {
         }
       }
 
-      guard !ownsCreatedSubscription || SystemViewModel.shouldAutoSearchNewSubscriptions,
+      guard !ownsCreatedSubscription || apiService.accountData.bool(for: .autoSearchNewSubscriptions),
         await canContinue() else { return true }
       let aliases = owner?.confirmedMenuSubscriptions.compactMap { $0.value == id ? $0.key : nil } ?? []
       do {

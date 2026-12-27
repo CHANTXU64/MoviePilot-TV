@@ -84,7 +84,9 @@ extension VideoPlayer {
         func updateUIViewController(
             _ uiViewController: UIContainerViewController,
             context: UIViewControllerRepresentableContext<Self>
-        ) {}
+        ) {
+            uiViewController.syncCoveredState()
+        }
     }
 
     // MARK: - UIContainerViewController
@@ -268,7 +270,7 @@ extension VideoPlayer {
 
             if !isCompact {
                 // 大屏按标签和面板的实际尺寸定高（见 `PlayerPanelLayout`）。
-                // 字幕延迟面板按实际视频画面动态抬高，把有效画面底部的字幕让出来（见 `avoidsBottomSubtitles`）。
+                // 音频和字幕延迟面板都随有效画面底边的字幕上移。
                 let extra: CGFloat = if viewState.selectedSupplement?.avoidsBottomSubtitles == true {
                     PlayerPanelLayout.subtitleAvoidanceExtraHeight(
                         in: view.bounds.size,
@@ -462,7 +464,7 @@ extension VideoPlayer {
                 let shouldActuallyDismissOverlay = didStartPanningUpWithoutOverlay && !viewState.isPresentingSupplement
 
                 if shouldActuallyDismissOverlay {
-                    viewState.hideControls()
+                    viewState.hideControls(autoHideAt: nil)
                 }
 
                 return
@@ -559,10 +561,10 @@ extension VideoPlayer {
             view.window?.addGestureRecognizer(windowMenuGesture)
 
             if !didInitiallyAppear {
-                viewState.showControls()
                 setupPlayerView()
                 initialHitBlockView.removeFromSuperview()
                 didInitiallyAppear = true
+                viewState.revealInitialControlsIfNeeded()
             }
         }
 
@@ -577,12 +579,11 @@ extension VideoPlayer {
 
             setupOnLoadViews()
             setupOnLoadConstraints()
+            syncCoveredState()
             observeSupplementInteraction()
             observeSubtitleAvoidanceLayout()
 
-            let gesture = UITapGestureRecognizer(target: self, action: #selector(handleMenuEnded))
-            gesture.allowedPressTypes = [NSNumber(value: UIPress.PressType.menu.rawValue)]
-            view.addGestureRecognizer(gesture)
+            view.addGestureRecognizer(menuGesture)
         }
 
         // Setup player view separately after view appears to hopefully
@@ -768,6 +769,7 @@ extension VideoPlayer {
             super.viewDidDisappear(animated)
 
             windowMenuGesture.view?.removeGestureRecognizer(windowMenuGesture)
+            menuBeganAt.removeAll()
 
             // Covering the player with a full-screen sheet does not end playback.
             if isDismissing {
@@ -790,6 +792,18 @@ extension VideoPlayer {
         }
 
         // MARK: - tvOS
+
+        // 手势识别成功时 UIKit 可以先取消响应链上的按键，再调用手势动作。两个入口分别保留按下时刻。
+        enum MenuSource { case gesture, responder }
+        private var menuBeganAt: [MenuSource: ContinuousClock.Instant] = [:]
+
+        private lazy var menuGesture: UITapGestureRecognizer = {
+            let gesture = UITapGestureRecognizer(target: self, action: #selector(handleMenuTap))
+            gesture.allowedPressTypes = [NSNumber(value: UIPress.PressType.menu.rawValue)]
+            gesture.allowedTouchTypes = []
+            gesture.delegate = self
+            return gesture
+        }()
 
         private lazy var windowMenuGesture: UITapGestureRecognizer = {
             let gesture = UITapGestureRecognizer()
@@ -832,8 +846,39 @@ extension VideoPlayer {
             updateFocusIfNeeded()
         }
 
+        private func isProgressSlider(_ item: (any UIFocusItem)?) -> Bool {
+            guard let slider = item as? UISliderContainer<Double> else { return false }
+
+            return slider.isDescendant(of: playbackControlsView)
+        }
+
+        var isProgressSliderFocused: Bool {
+            guard let window = viewIfLoaded?.window else { return false }
+            return isProgressSlider(UIFocusSystem.focusSystem(for: window)?.focusedItem)
+        }
+
+        func retryProgressFocus(remainingAttempts: inout Int) {
+            guard viewState.containerView === self, viewState.presentation == .controls,
+                  !viewState.isBeingDismissed, !mediaSession.isPlayerCovered, !viewState.isPresentingModal,
+                  let window = viewIfLoaded?.window, window.isKeyWindow,
+                  window.windowScene?.activationState == .foregroundActive,
+                  let system = UIFocusSystem.focusSystem(for: window)
+            else { return }
+
+            guard remainingAttempts > 0, !isProgressSlider(system.focusedItem) else {
+                viewState.focusCoordinator.finishDeferredFocus()
+                return
+            }
+            remainingAttempts -= 1
+            system.requestFocusUpdate(to: playbackControlsViewController)
+        }
+
         override func didUpdateFocus(in context: UIFocusUpdateContext, with coordinator: UIFocusAnimationCoordinator) {
             super.didUpdateFocus(in: context, with: coordinator)
+
+            if viewState.containerView === self, isProgressSlider(context.nextFocusedItem) {
+                viewState.focusCoordinator.finishDeferredFocus()
+            }
 
             // Complete the handoff synchronously when focus leaves the supplement.
             // A late animation completion must not undo navigation within the player
@@ -872,6 +917,16 @@ extension VideoPlayer {
             return true
         }
 
+        /// 起播遮挡或中断弹窗盖在上面时，禁止容器参与交互与无障碍遍历。
+        func syncCoveredState() {
+            let covered = mediaSession.isPlayerCovered
+            if covered {
+                menuBeganAt.removeAll()
+            }
+            view.isUserInteractionEnabled = !covered
+            view.accessibilityElementsHidden = covered
+        }
+
         private var supplementInteractionObservation: ObservationToken?
         private var subtitleAvoidanceObservation: ObservationToken?
 
@@ -884,7 +939,7 @@ extension VideoPlayer {
             }
         }
 
-        /// 打开字幕延迟面板期间，如果视频尺寸刚读出，同步更新避让高度。
+        /// 打开延迟面板期间，如果视频尺寸刚读出，同步更新避让高度。
         private func observeSubtitleAvoidanceLayout() {
             subtitleAvoidanceObservation = ObservationToken { [weak self] in
                 guard let self else { return CGSize.zero }
@@ -941,7 +996,9 @@ extension VideoPlayer {
                 }
 
                 switch press.type {
-                case .playPause, .select, .menu:
+                case .menu:
+                    handleMenuBegan(from: .responder)
+                case .playPause, .select:
                     continue
                 default:
                     let defaultAction: () -> Void = { [weak self] in
@@ -974,7 +1031,7 @@ extension VideoPlayer {
                 case .select:
                     handleSelectEnded(press, event: event)
                 case .menu:
-                    handleMenuEnded()
+                    handleMenuEnded(from: .responder)
                 default:
                     let defaultAction: () -> Void = { [weak self] in
                         guard let self else { return }
@@ -998,6 +1055,10 @@ extension VideoPlayer {
                 if Self.isKeyboardOnlyPress(press.type, hasKey: press.key != nil) {
                     forwardPressesCancelled([press], event: event)
                     continue
+                }
+
+                if press.type == .menu {
+                    menuBeganAt[.responder] = nil
                 }
 
                 onPressEvent.send(
@@ -1056,20 +1117,54 @@ extension VideoPlayer {
             viewState.refreshAutoDismiss()
         }
 
-        @objc
-        private func handleMenuEnded() {
-            // Let a system menu or alert consume Back before dismissing player UI.
-            guard !viewState.isFocusOutsidePlayer || viewState.presentation == .hidden else { return }
+        private var canHandleMenu: Bool {
+            viewState.containerView === self && !mediaSession.isPlayerCovered && !viewState.isPresentingModal
+        }
 
-            if viewState.isScrubbing {
+        @discardableResult
+        func handleMenuBegan(from source: MenuSource, at now: ContinuousClock.Instant = .now) -> Bool {
+            guard canHandleMenu else {
+                menuBeganAt.removeAll()
+                return false
+            }
+            menuBeganAt[source] = now
+            return true
+        }
+
+        @objc
+        private func handleMenuTap() {
+            handleMenuEnded(from: .gesture)
+        }
+
+        func handleMenuEnded(from source: MenuSource, at now: ContinuousClock.Instant = .now) {
+            // 一路完成就结束这次按键。遮挡期间被丢弃的按下，不能在弹窗关闭后仅凭松开退出播放。
+            guard let pressedAt = menuBeganAt[source] else { return }
+            menuBeganAt.removeAll()
+            guard canHandleMenu, viewState.acceptMenuPress(now: now) else { return }
+
+            let action = ViewState.menuAction(
+                presentation: viewState.presentation,
+                isScrubbing: viewState.isScrubbing,
+                isFocusOutsidePlayer: viewState.isFocusOutsidePlayer,
+                isAutoHideGuarded: viewState.shouldConsumeMenuAfterAutoHide(pressedAt: pressedAt),
+                confirmClose: VideoPlayerDefaults.confirmClose
+            )
+
+            switch action {
+            case .ignore:
+                break
+            case .cancelScrub:
                 viewState.cancelScrub()
-            } else if viewState.isPresentingSupplement {
+            case .dismissSupplement:
                 viewState.selectedSupplementID = nil
-            } else if viewState.presentation != .hidden {
-                viewState.hideControls()
-            } else if VideoPlayerDefaults.confirmClose {
+            case .hideControls:
+                viewState.hideControls(autoHideAt: nil)
+            case .consumeAutoHideGuard:
+                // 自动收起刚发生：这一下返回可能是用户看着进度条时按下的，只消费这一次。
+                viewState.consumeMenuPressAfterAutoHide()
+            case .confirmClose:
                 viewState.isPresentingCloseConfirmation = true
-            } else {
+            case .stop:
                 mediaSession.stop()
             }
         }
@@ -1123,6 +1218,12 @@ extension VideoPlayer.UIContainerViewController {
 extension VideoPlayer.UIContainerViewController: UIGestureRecognizerDelegate {
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive press: UIPress) -> Bool {
+        if gestureRecognizer === menuGesture {
+            return press.type == .menu && handleMenuBegan(from: .gesture)
+        }
+
+        guard gestureRecognizer === windowMenuGesture else { return true }
+        guard !mediaSession.isPlayerCovered else { return false }
         let focusedView = UIFocusSystem.focusSystem(for: view)?.focusedItem as? UIView
         return focusedView?.isDescendant(of: view) != true
     }
@@ -1131,6 +1232,6 @@ extension VideoPlayer.UIContainerViewController: UIGestureRecognizerDelegate {
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
-        true
+        gestureRecognizer === windowMenuGesture
     }
 }

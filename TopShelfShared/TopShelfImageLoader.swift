@@ -220,6 +220,83 @@ nonisolated func encodeURIComponent(_ value: String) -> String? {
   return value.addingPercentEncoding(withAllowedCharacters: allowed)
 }
 
+/// App 和扩展分别解析各自的图片地址，按同一顺序选图。
+nonisolated struct TopShelfImageSources {
+  struct Backdrop {
+    let url: URL
+    var reduced: URL? = nil
+  }
+
+  let backdrops: [Backdrop]
+  let posters: [URL?]
+  let detailFailed: Bool
+}
+
+extension TopShelfResourcePreparation {
+  nonisolated(nonsending) func prepareCard(
+    identifier: String, title: String, displayURL: URL,
+    previous: TopShelfSnapshot?, at date: Date, cacheKeyPrefix: String,
+    sources: (_ rechecking: Bool) async throws -> TopShelfImageSources,
+    authenticationFailed: (Error) -> Bool,
+    fetch: (URL) async throws -> TopShelfImageResource
+  ) async throws -> TopShelfSnapshotItem? {
+    func item(_ path: String, retry: Bool = false, nextCheck: Date? = nil) -> TopShelfSnapshotItem {
+      TopShelfSnapshotItem(
+        identifier: identifier, title: title, imageRelativePath: path, displayURL: displayURL,
+        needsImageRetry: retry ? true : nil, nextBackdropCheck: nextCheck)
+    }
+
+    let prior = previous?.items.first { $0.identifier == identifier }
+    let rechecking = prior?.needsImageRetry == true || prior?.isBackdropCheckDue(at: date) == true
+    var existingPoster: String?
+    if let prior, try retainImage(prior) {
+      if !rechecking { return item(prior.imageRelativePath, nextCheck: prior.nextBackdropCheck) }
+      existingPoster = prior.imageRelativePath
+    }
+
+    let images = try await sources(rechecking)
+    var attempted = Set<URL>()
+    var lastError: Error?
+    var hadTransientFailure = false
+    nonisolated(nonsending) func download(_ url: URL) async throws -> String? {
+      try Task.checkCancellation()
+      guard attempted.insert(url).inserted else { return nil }
+      let image: TopShelfImageResource
+      do {
+        image = try await fetch(url)
+      } catch {
+        try Task.checkCancellation()
+        if error is CancellationError || authenticationFailed(error) { throw error }
+        lastError = error
+        if error as? TopShelfImageError != .tooLarge { hadTransientFailure = true }
+        return nil
+      }
+      try Task.checkCancellation()
+      return try writeImage(image, cacheKey: cacheKeyPrefix + url.absoluteString)
+    }
+
+    for backdrop in images.backdrops {
+      guard !attempted.contains(backdrop.url) else { continue }
+      if let path = try await download(backdrop.url) { return item(path) }
+      if lastError as? TopShelfImageError == .tooLarge, let reduced = backdrop.reduced,
+        let path = try await download(reduced)
+      {
+        return item(path)
+      }
+    }
+
+    // 只有海报可用时，缺横图和横图超限都等六小时复查，临时失败才提早补图。
+    let retry = images.detailFailed || hadTransientFailure
+    let nextCheck = retry ? nil : date.addingTimeInterval(TopShelfSnapshot.freshness)
+    if let existingPoster { return item(existingPoster, retry: retry, nextCheck: nextCheck) }
+    for poster in images.posters.compactMap({ $0 }) {
+      if let path = try await download(poster) { return item(path, retry: retry, nextCheck: nextCheck) }
+    }
+    if let lastError { throw lastError }
+    return nil
+  }
+}
+
 nonisolated enum TopShelfImageLoader {
   /// 字节消费和 ImageIO 工作离开 MainActor，避免更新主屏推荐占住详情页交互。
   @concurrent
@@ -283,19 +360,12 @@ nonisolated enum TopShelfImageLoader {
     return TopShelfImageResource(data: data, fileExtension: fileExtension)
   }
 
-  /// 两份图片分别从下载数据直接降采样，不展开原图或把原图写入缓存。
+  /// 从下载数据直接降采样到卡片尺寸，不展开原图或把原图写入缓存。
   @concurrent
-  static func prepareImages(from data: Data) async throws -> (
-    card: TopShelfImageResource, background: TopShelfImageResource
-  ) {
+  static func cardImage(from data: Data) async throws -> TopShelfImageResource {
     try Task.checkCancellation()
     _ = try originalImage(from: data)
-    let card = try downsampleImage(from: data, size: cardSize, scale: 2, quality: 0.86)
-    try Task.checkCancellation()
-    let edge = MediaDetailImageSizing.longEdgePixels
-    let background = try downsampleImage(
-      from: data, size: CGSize(width: edge, height: edge), scale: 1, quality: 0.9)
-    return (card, background)
+    return try downsampleImage(from: data, size: cardSize, scale: 2, quality: 0.86)
   }
 
   private static func downsampleImage(

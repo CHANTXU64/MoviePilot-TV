@@ -1,6 +1,4 @@
-import enum AetherEngine.PlaybackState
-import struct AetherEngine.RebufferProgress
-import enum AetherEngine.VideoRoute
+import AetherEngine
 import Combine
 import Foundation
 import XCTest
@@ -20,6 +18,10 @@ final class EngineSignalsStandIn {
 
   @Published private(set) var state: PlaybackState = .idle
   @Published private(set) var isSessionReady = false
+  @Published var startupProgress: StartupProgress?
+  @Published var playbackPhase: PlaybackPhase = .idle
+  let softwarePathEscalations = PassthroughSubject<SoftwarePathEscalationEvent, Never>()
+  @Published var attachmentReadState: AttachmentReadState = .notApplicable
   /// 片长（秒）。引擎每次载入先归零，读到文件后再报。
   @Published var duration: Double = 0
   /// 首帧已经可以显示。引擎每次载入与会话就绪一起复位。
@@ -29,20 +31,44 @@ final class EngineSignalsStandIn {
   @Published var activeAudioTrackIndex: Int?
   @Published private(set) var mediaChapters: [ServerChapter] = []
   @Published var discChapters: [ServerChapter] = []
+  @Published var discScan: DiscScanReport?
   @Published var discTitles: [PlayerDiscTitle] = []
   @Published var selectedDiscTitleID: Int?
   /// 缓冲百分比。缓冲中 `isBuffering` 和时钟都不变，控制条的圆环只靠这个发布值刷新。
   @Published var rebufferProgress: RebufferProgress?
+  @Published var subtitleTracks: [TrackInfo] = []
+  @Published var subtitleCues: [SubtitleCue] = []
+  @Published var sidecarASSHeader: String?
+  @Published var fontAttachments: [FontAttachment] = []
+  @Published var activeSubtitleTrackIndex: Int?
+
+  private(set) var requestedAutoplay: Bool?
+
+  /// 只替代打开媒体文件这一步，就绪时机、片长和首帧仍由用例分别发布。
+  func openStream(_ options: LoadOptions) async throws {
+    requestedAutoplay = options.autoplay
+    // 上一段已经就绪也要等新一次发布，避免载入完成时提前确认新段的轨道。
+    for await ready in $isSessionReady.dropFirst().values where ready { return }
+    try Task.checkCancellation()
+  }
 
   var signals: AetherPlayer.EngineSignals {
     AetherPlayer.EngineSignals(
       state: $state.eraseToAnyPublisher(), isSessionReady: $isSessionReady.eraseToAnyPublisher(),
+      startupProgress: $startupProgress.eraseToAnyPublisher(),
+      playbackPhase: $playbackPhase.eraseToAnyPublisher(),
+      softwarePathEscalations: softwarePathEscalations.eraseToAnyPublisher(),
+      attachmentReadState: $attachmentReadState.eraseToAnyPublisher(),
       duration: $duration.eraseToAnyPublisher(), hasFirstFrame: $hasFirstFrame.eraseToAnyPublisher(),
       isSeeking: $isSeeking.eraseToAnyPublisher(), videoRoute: $videoRoute.eraseToAnyPublisher(),
       activeAudioTrackIndex: $activeAudioTrackIndex.eraseToAnyPublisher(),
       mediaChapters: $mediaChapters.eraseToAnyPublisher(),
       discChapters: $discChapters.eraseToAnyPublisher(), discTitles: $discTitles.eraseToAnyPublisher(),
-      selectedDiscTitleID: $selectedDiscTitleID.eraseToAnyPublisher(), rebufferProgress: $rebufferProgress.eraseToAnyPublisher())
+      discScan: $discScan.eraseToAnyPublisher(),
+      selectedDiscTitleID: $selectedDiscTitleID.eraseToAnyPublisher(), rebufferProgress: $rebufferProgress.eraseToAnyPublisher(),
+      subtitleTracks: $subtitleTracks.eraseToAnyPublisher(), subtitleCues: $subtitleCues.eraseToAnyPublisher(),
+      sidecarASSHeader: $sidecarASSHeader.eraseToAnyPublisher(), fontAttachments: $fontAttachments.eraseToAnyPublisher(),
+      activeSubtitleTrackIndex: $activeSubtitleTrackIndex.eraseToAnyPublisher())
   }
 
   /// 首次起播（自动播放）：定下解码方式并发布换算好的章节，会话就绪，然后开始播放。
@@ -87,10 +113,21 @@ final class EngineSignalsStandIn {
     mediaChapters = []
   }
 
+  /// AVPlayer 已经就绪，仍在等首段，尚未发布 playing。
+  func becomeReadyWhileLoading() {
+    state = .loading
+    isSessionReady = true
+  }
+
   /// 暂停方式载入（回前台时原本暂停着）：会话就绪时状态直接落到 `.paused`，这时解码方式还没定下，
   /// 要等载入返回后 `settleRoute` 才重新发布章节。
   func becomeReadyPaused() {
     isSessionReady = true
+    state = .paused
+  }
+
+  /// 播放中暂停：状态落到 `.paused`，用于验证播放器与播放界面的暂停状态同步。
+  func pause() {
     state = .paused
   }
 

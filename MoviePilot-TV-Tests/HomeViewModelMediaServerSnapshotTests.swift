@@ -36,6 +36,89 @@ final class HomeViewModelMediaServerSnapshotTests: XCTestCase {
     return service
   }
 
+  func testCompletionRespectsCatalogAndEachServersOrdering() async throws {
+    let service = makeService()
+    service.currentUserForTesting = Token(
+      access_token: "snapshot-token", token_type: "bearer", super_user: FlexibleBool(true),
+      permissions: ["discovery": true], user_id: 12, user_name: "snapshot-admin", avatar: nil)
+    let scope = service.accountData
+    await scope.store.searchSuggestions.prepare(accountKey: try XCTUnwrap(scope.searchAccount?.key))
+    let first = (1...6).map { "系列乙\($0)" }
+    let second = (1...6).map { "系列甲\($0)" }
+    let stub = HomeMediaServerSnapshotURLProtocol.stub
+    stub.setLatestResult(server: "plex", .success(second))
+    stub.setLatestResult(server: "emby", .success(first))
+    let model = HomeViewModel(apiService: service)
+    await model.refreshData()
+    XCTAssertEqual(model.latestMediaServers, ["emby", "plex"])
+    XCTAssertEqual(scope.suggestionSnapshot.matches("系列"), Array((first + second).prefix(10)))
+    model.selectedLatestMediaServer = "plex"
+    await model.refreshData()
+    XCTAssertEqual(scope.suggestionSnapshot.matches("系列"), Array((first + second).prefix(10)))
+  }
+
+  func testLatestPollingOnlyPersistsRealCompletionChanges() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [HomeMediaServerSnapshotURLProtocol.self]
+    let manager = SessionManager(
+      store: SessionStore(defaults: defaults, keychain: TestKeychain()),
+      sessionConfiguration: configuration, searchSuggestionURL: root)
+    let service = manager.current
+    service.replaceSessionForTesting(
+      baseURL: "https://home-snapshot-tests.local", token: "snapshot-token",
+      currentUser: Token(access_token: "snapshot-token", token_type: "bearer", super_user: FlexibleBool(true),
+                         permissions: ["discovery": true], user_id: 15, user_name: "snapshot-admin", avatar: nil))
+    let scope = service.accountData
+    let key = try XCTUnwrap(scope.searchAccount?.key)
+    let store = scope.store.searchSuggestions
+    await store.prepare(accountKey: key)
+    let stub = HomeMediaServerSnapshotURLProtocol.stub
+    stub.setLatestResult(server: "emby", .success(["星球甲", "星球乙", "星球甲", "MOV2356"]))
+    stub.setLatestResult(server: "plex", .success(["星球丙", "星球乙"]))
+    scope.collectSearchNames(["星球乙"], tier: .personal)
+    let model = HomeViewModel(apiService: service)
+    await model.loadData()
+    await store.persistNow()
+    let file = try XCTUnwrap(store.fileURL(for: key))
+    let stamp = Date(timeIntervalSince1970: 1_700_000_000)
+    try FileManager.default.setAttributes([.modificationDate: stamp], ofItemAtPath: file.path)
+    await model.refreshData(includeContinueWatching: false)
+    await store.persistNow()
+    XCTAssertEqual(try file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, stamp)
+    XCTAssertEqual(scope.suggestionSnapshot.matches("星球"), ["星球乙", "星球甲", "星球丙"])
+
+    stub.setLatestResult(server: "emby", .success(["星球丁", "星球甲"]))
+    await model.refreshData(includeContinueWatching: false)
+    await store.persistNow()
+    let reopened = SearchSuggestionStore(storageURL: root)
+    await reopened.prepare(accountKey: key)
+    XCTAssertEqual(reopened.snapshot(accountKey: key).matches("星球"), ["星球乙", "星球丁", "星球甲", "星球丙"])
+  }
+
+  func testLatestTitlesExcludeDeviceNamesFromCompletionOnly() async throws {
+    let service = makeService()
+    service.currentUserForTesting = Token(
+      access_token: "snapshot-token", token_type: "bearer", super_user: FlexibleBool(true),
+      permissions: ["discovery": true], user_id: 11, user_name: "snapshot-admin", avatar: nil)
+    let scope = service.accountData
+    let key = try XCTUnwrap(scope.searchAccount?.key)
+    await scope.store.searchSuggestions.prepare(accountKey: key)
+    let titles = ["MOV2356", "IMG_20261220_123456", "视频.mp4", "2046", "生日快乐"]
+    HomeMediaServerSnapshotURLProtocol.stub.setLatestResult(server: "emby", .success(titles))
+    let model = HomeViewModel(apiService: service)
+    await model.refreshData()
+    XCTAssertEqual(model.latestMedia.map(\.title), titles)
+    XCTAssertEqual(scope.suggestionSnapshot.matches("20"), ["2046"])
+    XCTAssertEqual(scope.suggestionSnapshot.matches("生日"), ["生日快乐"])
+    XCTAssertEqual(scope.suggestionSnapshot.matches("mov"), [])
+    XCTAssertEqual(scope.suggestionSnapshot.matches("视频"), [])
+  }
+
   func testServerFailureKeepsPreviousSnapshotWhileOthersUpdate() async throws {
     let service = makeService()
     let viewModel = HomeViewModel(apiService: service)

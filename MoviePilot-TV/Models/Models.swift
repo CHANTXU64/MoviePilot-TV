@@ -14,6 +14,7 @@ extension Notification.Name {
   static let nameRecognitionRejected = Notification.Name("nameRecognitionRejected")
   /// 试看的一集入库可以播放了，且当时没有页面在显示它；object 是所属的 APIService
   static let episodeTrialDidBecomeReady = Notification.Name("episodeTrialDidBecomeReady")
+  static let episodeTrialTrackingStopped = Notification.Name("episodeTrialTrackingStopped")
   /// 会话登出通知（主动登出或自动重连失败后发送，用于清理会话相关缓存）
   static let sessionDidLogout = Notification.Name("sessionDidLogout")
   /// 同一会话反复遇到无法明确归类的认证挑战，提示用户下次操作时会自动重试
@@ -99,7 +100,7 @@ nonisolated struct RecommendSourceDescriptor: Codable, Hashable, Sendable {
 
 /// 包装类型，用于处理 API 响应中可能是 String 或 Int 的字段，统一转为 String。
 /// 常见于 Plex 服务器中 ID 可能为数字的情况。如果是 nil 则保持为 nil。
-struct FlexibleString: Codable, Hashable, ExpressibleByStringLiteral {
+nonisolated struct FlexibleString: Codable, Hashable, ExpressibleByStringLiteral, Sendable {
   let value: String
 
   init(_ value: String) {
@@ -500,7 +501,7 @@ nonisolated struct TMDBRouteOrigin: Equatable, Hashable {
 }
 
 /// 首页「最近添加」卡片带来的「跳转媒体库」快照（只在本机导航时携带，不编码、不参与身份比较）。
-/// 播放线索单独放在 `MediaInfo.libraryItemHint`，这里只用于跳转；Plex 的 `raw_id` 只作为这里的条目编号。
+/// 播放线索单独放在 `MediaInfo.libraryItemHint`，这里只用于跳转。
 nonisolated struct LibraryJumpSnapshot: Hashable, Sendable {
   /// 卡片所在服务器名（MoviePilot 配置里的名字）。
   var server: String
@@ -518,7 +519,11 @@ nonisolated struct LibraryJumpSnapshot: Hashable, Sendable {
   /// 这份快照是否就是入库查询给出的那条条目（服务器和编号都对得上）。
   func matches(_ ref: MediaServerItemRef) -> Bool {
     guard let server = ref.server else { return false }
-    return server == self.server && ref.itemID == itemID
+    guard server == self.server else { return false }
+    if serverType == .plex, let key = MediaServerType.plexRatingKey(itemID) {
+      return MediaServerType.plexRatingKey(ref.itemID) == key
+    }
+    return ref.itemID == itemID
   }
 }
 
@@ -613,8 +618,7 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
   /// 关联的原始订阅分享对象（如果适用）
   let subscribeShare: SubscribeShare?
   /// 从首页「最近添加」打开时，那张卡在媒体服务器上的条目（只在本机导航时带着，不编码、不参与身份比较）。
-  /// 只有原流程认可的 `item_id` 才带；MoviePilot 还没同步到这个条目时（入库查询查不到），详情页用它播放，
-  /// 起播前照常按编号核对。Plex 的 `raw_id` 不进入这里，只放在 `libraryJumpSnapshot`。
+  /// 只携带可核对的服务器条目编号。入库查询暂时查不到时，详情页用它播放，起播前照常核对。
   var libraryItemHint: MediaServerItemRef? = nil
   /// 上面这张卡片带来的「跳转媒体库」快照（只在本机导航时带着，不编码、不参与身份比较）。
   var libraryJumpSnapshot: LibraryJumpSnapshot? = nil
@@ -1033,6 +1037,13 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
     identity?.mediaKey
   }
 
+  /// 分享卡的展示标题可能是分享说明，按片名搜索时优先使用原始媒体名称。
+  var resourceSearchTitle: String? {
+    MediaIdentifier.normalizedString(subscribeShare?.name) ?? MediaIdentifier.normalizedString(title)
+  }
+
+  var hasResourceSearchTarget: Bool { apiMediaId != nil || resourceSearchTitle != nil }
+
   nonisolated var canJumpToTMDB: Bool {
     if douban_id?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
       || (bangumi_id ?? 0) > 0
@@ -1270,7 +1281,7 @@ class DownloadingInfo: Codable, Identifiable, ObservableObject, Equatable {
     if left_time != other.left_time { left_time = other.left_time }
   }
 
-  /// 卡片上的季集显示，如「1季 2集」。取值顺序与 Web 一致：先用 media 的季、集，
+  /// 卡片上的季集显示，如「第 1 季第 2 集」。取值顺序与 Web 一致：先用 media 的季、集，
   /// 两项都缺时退回 season_episode；电影或读不出季集时为 nil，调用方据此整段不显示。
   var seasonEpisodeDisplay: String? {
     let fromMedia = [media?.season, media?.episode]
@@ -1323,6 +1334,24 @@ struct TorrentInfo: Codable {
   let labels: [String]?
   /// 促销描述
   let volume_factor: String?
+  var media_source: String? = nil
+  var media_id: String? = nil
+  var category: String? = nil
+  var hit_and_run: Bool? = nil
+  var freedate_diff: String? = nil
+
+  var withoutMediaIdentity: Self {
+    var copy = self
+    copy.media_source = nil
+    copy.media_id = nil
+    return copy
+  }
+
+  /// 站点也会给半价和上传加倍返回促销时长，只有下载倍率为零才是免费。
+  var promotionTimeLabel: String? {
+    guard let duration = MediaIdentifier.normalizedString(freedate_diff) else { return nil }
+    return downloadvolumefactor == 0 ? "搜索时免费剩余 \(duration)" : "搜索时促销剩余 \(duration)"
+  }
 }
 
 /// 后端资源结果允许部分字段缺失或为 null；只在输入边界为本地非可空字段提供中性默认值。
@@ -1331,6 +1360,7 @@ extension TorrentInfo {
     case site, site_name, site_cookie, site_ua, site_proxy, site_order, site_downloader
     case title, description, enclosure, page_url, size, seeders, peers, pubdate
     case uploadvolumefactor, downloadvolumefactor, pri_order, labels, volume_factor
+    case media_source, media_id, category, hit_and_run, freedate_diff
   }
 
   init(from decoder: Decoder) throws {
@@ -1367,6 +1397,11 @@ extension TorrentInfo {
     pri_order = try container.decodeIfPresent(Int.self, forKey: .pri_order)
     labels = try container.decodeIfPresent([String].self, forKey: .labels)
     volume_factor = try container.decodeIfPresent(String.self, forKey: .volume_factor)
+    media_source = try? container.decode(String.self, forKey: .media_source)
+    media_id = try? container.decode(String.self, forKey: .media_id)
+    category = try? container.decode(String.self, forKey: .category)
+    hit_and_run = try? container.decode(FlexibleBool.self, forKey: .hit_and_run).value
+    freedate_diff = try? container.decode(String.self, forKey: .freedate_diff)
   }
 }
 
@@ -1447,13 +1482,14 @@ struct Context: Codable, Identifiable {
   let torrent_info: TorrentInfo?
   /// 元信息
   let meta_info: MetaInfo?
+  var match_status: String? = nil
   /// 是否被软筛选过滤掉
   var isFilteredOut: Bool = false
 
   let id: String
 
   enum CodingKeys: String, CodingKey {
-    case media_info, torrent_info, meta_info
+    case media_info, torrent_info, meta_info, match_status
   }
 
   init(media_info: MediaInfo? = nil, torrent_info: TorrentInfo? = nil, meta_info: MetaInfo? = nil) {
@@ -1468,6 +1504,7 @@ struct Context: Codable, Identifiable {
     media_info = try container.decodeIfPresent(MediaInfo.self, forKey: .media_info)
     torrent_info = try container.decodeIfPresent(TorrentInfo.self, forKey: .torrent_info)
     meta_info = try container.decodeIfPresent(MetaInfo.self, forKey: .meta_info)
+    match_status = try? container.decode(String.self, forKey: .match_status)
 
     // 优先使用 page_url, pubdate, enclosure 组合作为稳定标识符
     let pageUrl = torrent_info?.page_url ?? ""
@@ -1504,17 +1541,72 @@ nonisolated struct MediaServerConf: Decodable, Equatable, Sendable {
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
-    name = try container.decode(String.self, forKey: .name)
-    type = try container.decode(String.self, forKey: .type)
+    // 上游 schema 把 name/type 声明为可选：名称缺失、null 或类型不符就无法寻址，
+    // 类型缺失、null 或类型不符就无法建立连接；都按坏数据处理，由
+    // `MediaServerConfigList` 逐条丢弃，不影响同批其它服务器。
+    guard
+      let name = Self.requiredString(in: container, forKey: .name),
+      let type = Self.requiredString(in: container, forKey: .type)
+    else {
+      throw DecodingError.dataCorrupted(
+        DecodingError.Context(
+          codingPath: container.codingPath, debugDescription: "媒体服务器配置缺少名称或类型"))
+    }
+    self.name = name
+    self.type = type
     enabled = try container.decodeIfPresent(FlexibleBool.self, forKey: .enabled)
     config = try? container.decodeIfPresent(MediaServerConnectionConfig.self, forKey: .config)
+  }
+
+  /// 判空后返回原值：名称是 `/mediaserver/*` 的寻址键，类型用于建立连接，都不能被改写。
+  ///
+  /// 后端 `get_configs` 对名称和类型都只做真值判断，纯空白值仍会计入启用集合；播放层
+  /// 用启用服务器数量决定是否核对条目 ID，不能按展示语义把这种服务器丢掉。纯空白类型
+  /// 没有可用的后端模块实例，首页读取会跳过，播放层按不可播处理，但配置本身要保留。
+  private static func requiredString(
+    in container: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys
+  ) -> String? {
+    let decoded: String?
+    do {
+      decoded = try container.decodeIfPresent(String.self, forKey: key)
+    } catch {
+      return nil
+    }
+    guard let decoded, !decoded.isEmpty else { return nil }
+    return decoded
   }
 
   var isEnabled: Bool { enabled?.value ?? false }
 }
 
+/// `/system/setting/MediaServers` 的响应：`{"value":[...]}`。
+/// 上游把 name/type 声明为可选，单条稀疏配置只丢自己，不能让整张表解不出来。
+nonisolated struct MediaServerConfigList: Decodable, Sendable {
+  let value: [MediaServerConf]
+
+  private enum CodingKeys: String, CodingKey {
+    case value
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    // 后端始终返回 `value` 键；未配置媒体服务器时是 `value: null`。缺键说明回包不是
+    // 这个接口（或被代理换成了别的 JSON），不能静默当成“没有服务器”。
+    guard container.contains(.value) else {
+      throw DecodingError.keyNotFound(
+        CodingKeys.value,
+        DecodingError.Context(
+          codingPath: container.codingPath, debugDescription: "媒体服务器配置缺少 value 键"))
+    }
+    let entries = try container.decodeIfPresent([LossyDecodable<MediaServerConf>].self, forKey: .value)
+    // 刻意不用 `LossyDecodable.decodeArray`：它的“非空但全部无效即报错”适合条目列表；
+    // 通用设置列表的空态合法，全部无效表示没有可用服务器，不是回包无法识别。
+    value = (entries ?? []).compactMap(\.value)
+  }
+}
+
 /// 媒体服务器类型（采用结构体模拟枚举，以保证向后兼容性）
-struct MediaServerType: RawRepresentable, Codable, Hashable, Equatable {
+nonisolated struct MediaServerType: RawRepresentable, Codable, Hashable, Equatable, Sendable {
   let rawValue: String
   init(rawValue: String) { self.rawValue = rawValue }
 
@@ -1524,6 +1616,22 @@ struct MediaServerType: RawRepresentable, Codable, Hashable, Equatable {
   static let trimemedia = MediaServerType(rawValue: "trimemedia")
   static let ugreen = MediaServerType(rawValue: "ugreen")
   static let zspace = MediaServerType(rawValue: "zspace")
+  /// 后端在 Vyo 的库和条目里写的是这个名字。
+  static let vyo = MediaServerType(rawValue: "mediavault")
+
+  /// 入库记录和浏览接口可能用两种形式表示同一条目。其他服务器的原生编号不转换。
+  func playbackItemID(_ id: String) -> String {
+    self == .plex ? Self.plexRatingKey(id) ?? id : id
+  }
+
+  /// 播放请求和进度接口共用数字 ratingKey，深链仍可使用完整 metadataKey。
+  static func plexRatingKey(_ value: String?) -> String? {
+    guard let value = value?.nilIfBlank else { return nil }
+    let prefix = "/library/metadata/"
+    let key = value.hasPrefix(prefix) ? String(value.dropFirst(prefix.count)) : value
+    guard !key.isEmpty, key.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+    return key
+  }
 }
 
 /// 媒体服务器最近播放/新增项
@@ -1532,7 +1640,35 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
     let image: URL?
   }
 
-  /// 真实接口返回的原始 ID（保留，以便未来跳转或 API 请求使用）
+  /// 最近添加可区分整剧、季和单集。继续观看没有 item_type 时，电视剧按单集处理。
+  let item_type: String?
+
+  enum PlaybackKind { case movie, series, season, episode, unspecifiedTV }
+
+  var playbackKind: PlaybackKind? {
+    switch (type, item_type?.nilIfBlank?.lowercased()) {
+    case ("电影", nil), ("电影", "movie"): .movie
+    case ("电视剧", "series"), ("电视剧", "show"): .series
+    case ("电视剧", "season"): .season
+    case ("电视剧", "episode"): .episode
+    case ("电视剧", nil): .unspecifiedTV
+    default: nil
+    }
+  }
+
+  /// 接口给的服务器条目编号。SwiftUI 的 id 含类型前缀和编码，不可用于媒体服务器请求。
+  var playbackItemID: String? { playbackItemID(for: serverType) }
+
+  func playbackItemID(for serverType: MediaServerType?) -> String? {
+    let explicit = item_id?.value.nilIfBlank
+    switch serverType {
+    case .plex: return MediaServerType.plexRatingKey(explicit) ?? MediaServerType.plexRatingKey(raw_id?.value)
+    case .jellyfin, .zspace: return explicit ?? raw_id?.value.nilIfBlank
+    default: return explicit
+    }
+  }
+
+  /// 真实接口返回的原始 ID
   let raw_id: FlexibleString?
   /// 媒体服务器项目 ID
   let item_id: FlexibleString?
@@ -1554,8 +1690,11 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
   let use_cookies: FlexibleBool?
   /// 媒体服务器类型
   let server_type: MediaServerType?
+  var serverType: MediaServerType? { server_type.map { MediaServerType(rawValue: $0.rawValue.lowercased()) } }
   /// 已播放百分比（0…100），只有「继续观看」接口给；「最近添加」没有这个键。
   let percent: Double?
+  /// 「已看」或「N 集未看」，只有浏览媒体库的条目给。
+  var watchText: String?
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
   /// `cardPosterPixelWidth` 只给卡片用；详情入口拿同一个 URL 当全屏背景兜底，不传，保持原图。
@@ -1568,7 +1707,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
 
   enum CodingKeys: String, CodingKey {
     case raw_id = "id"
-    case item_id, server_id, title, subtitle, type, image, link, use_cookies, server_type, percent
+    case item_id, item_type, server_id, title, subtitle, type, image, link, use_cookies, server_type, percent
   }
 
   private static func stableID(
@@ -1602,6 +1741,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     raw_id = try container.decodeIfPresent(FlexibleString.self, forKey: .raw_id)
     item_id = try container.decodeIfPresent(FlexibleString.self, forKey: .item_id)
+    item_type = try? container.decodeIfPresent(String.self, forKey: .item_type)
     server_id = try container.decodeIfPresent(FlexibleString.self, forKey: .server_id)
     // 后端允许最近媒体没有标题；单项缺值不应让整个服务器列表解码失败。
     title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
@@ -1613,6 +1753,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
     server_type = try container.decodeIfPresent(MediaServerType.self, forKey: .server_type)
     // 进度只用来画角标：个别条目给不出数字时这一项不画，不拖垮整批条目。
     percent = try? container.decodeIfPresent(Double.self, forKey: .percent)
+    watchText = nil
 
     self.id = Self.stableID(
       rawID: raw_id?.value,
@@ -1656,17 +1797,19 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
     return replacements
   }
 
-  /// 供手动构造使用的 init (常用于 Preview 或 Mock)
+  /// 不经解码构造：媒体库浏览条目的投影，以及 Preview、Mock。
   init(
     id: String, title: String, subtitle: String? = nil, type: String? = nil, image: String? = nil,
     link: String? = nil, use_cookies: FlexibleBool? = nil, server_type: MediaServerType? = nil,
-    percent: Double? = nil
+    percent: Double? = nil, item_id: FlexibleString? = nil, item_type: String? = nil,
+    server_id: FlexibleString? = nil, watchText: String? = nil
   ) {
     self.raw_id = FlexibleString(id)
-    self.item_id = nil
-    self.server_id = nil
+    self.item_id = item_id
+    self.item_type = item_type
+    self.server_id = server_id
     self.id = Self.stableID(
-      rawID: id, itemID: nil, serverID: nil, link: link, serverType: server_type)
+      rawID: id, itemID: item_id?.value, serverID: server_id?.value, link: link, serverType: server_type)
     self.title = title
     self.subtitle = subtitle
     self.type = type
@@ -1675,19 +1818,21 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
     self.use_cookies = use_cookies
     self.server_type = server_type
     self.percent = percent
+    self.watchText = watchText
   }
 }
 
 /// 数据转移/保存路径配置
 struct TransferDirectoryConf: Codable, Hashable {
   /// 名称
-  let name: String
+  ///
+  /// 后端 schema 是 `Optional[str]`，目录投影可能返回 null；名称不参与手动整理的
+  /// 寻址，缺失时保留目录本身。
+  let name: String?
   /// 存储
   ///
-  /// F-135 加固：后端 schema 是 `Optional[str]`，而 `system/setting/public/Directories`
-  /// 返回的是**未经校验的原始配置**（写入路径也不做字段校验），所以该键可能缺失。
-  /// 保持非可选会让**整个目录数组**解码失败 —— 添加下载页会整体报错且重试无效。
-  /// 故取可选，缺省在生成 URI 处按「本地目录」处理。
+  /// 后端 schema 是 `Optional[str]`，目录投影可能缺这个键；保持可选避免整批目录
+  /// 解码失败。缺省按本地存储处理（跨存储比较时视为 `local`）。
   let storage: String?
   /// 下载目录
   let download_path: String?
@@ -1696,7 +1841,10 @@ struct TransferDirectoryConf: Codable, Hashable {
   /// 存储
   let library_storage: String?
   /// 转移方式
-  let transfer_type: String
+  ///
+  /// 后端 schema 是 `Optional[str]`，缺省表示沿用目录自身配置；保持非可选会让
+  /// 一条没有该键的旧配置拖垮整个目录数组。
+  let transfer_type: String?
   /// 是否刮削
   let scraping: FlexibleBool?
   /// 分类目录
@@ -1786,11 +1934,19 @@ struct SubscribeRequest: Codable {
   }
 }
 
-/// 订阅详细配置数据
-/// 订阅最近一次搜索的执行状态：来源（新增、手动等）和搜索批次。只解码 TV 用到的字段。
+/// 订阅最近一次搜索的执行状态，v3.0.0 起随订阅列表返回，搜完后一直保留到下一次搜索。只解码 TV 用到的字段。
+/// 到了哪一步见 `outcome`。
 nonisolated struct SubscribeExecutionStatus: Decodable, Hashable {
   let source: String?
   let batch_id: String?
+  var state: String? = nil
+  var phase: String? = nil
+  var updated_at: String? = nil
+  /// 排队或等站点时，下一次开始的时间。
+  var next_run_at: String? = nil
+  var error: String? = nil
+  /// 这次搜索添加的下载数。旧版 MoviePilot 没有这个字段，缺失不等于 0。
+  var submitted_count: Int? = nil
 }
 
 nonisolated struct Subscribe: Decodable, Identifiable, Hashable {
@@ -2610,7 +2766,13 @@ struct ResourceSearchRequest: Hashable, Codable {
   let year: String?
   let season: Int?
   let mediaInfo: MediaInfo?
-  let sites: String?
+  var sites: String?
+
+  static func byTitle(for item: MediaInfo, sites: String?) -> Self? {
+    guard let keyword = item.resourceSearchTitle else { return nil }
+    return Self(keyword: keyword, type: item.type, area: nil, title: nil, year: nil,
+      season: nil, mediaInfo: nil, sites: sites)
+  }
 }
 
 /// 缺少的媒体库信息（检查分季状态时返回）
@@ -2780,7 +2942,7 @@ extension TransferHistory {
       && date == other.date
   }
 
-  /// 列表卡片、详情标题与重新整理面板共用的季集显示，如「1季 2集」「1季 2-5集」。
+  /// 列表卡片、详情标题与重新整理面板共用的季集显示，如「第 1 季第 2 集」「第 1 季第 2-5 集」。
   /// 非电视剧、或季集都读不出时为 nil，调用方据此整段不显示。
   var seasonEpisodeDisplay: String? {
     guard type == "电视剧" else { return nil }
@@ -3164,7 +3326,7 @@ nonisolated struct SubscribeShare: Codable, Identifiable, Hashable {
 
   /// 转换为 MediaInfo 以便在通用视图中复用
   @MainActor
-  func toMediaInfo(includeShareMetadata: Bool = true) -> MediaInfo {
+  func toMediaInfo(includeShareMetadata: Bool = true, titleOverride: String? = nil) -> MediaInfo {
     var combinedOverview = ""
     if let comment = share_comment, !comment.isEmpty {
       combinedOverview += "💬 \(comment)"
@@ -3192,7 +3354,7 @@ nonisolated struct SubscribeShare: Codable, Identifiable, Hashable {
       anilist_id: anilistid,
       source: hasCanonicalIdentity ? canonicalSource : nil,
       media_id: hasCanonicalIdentity ? canonicalMediaId : nil,
-      title: includeShareMetadata ? (share_title ?? name) : (name ?? share_title),
+      title: titleOverride ?? (includeShareMetadata ? (share_title ?? name) : (name ?? share_title)),
       type: type,
       year: year,
       season: season,
@@ -3381,10 +3543,6 @@ nonisolated struct ManualTransferPreviewData: Codable, Hashable {
   )
 }
 
-nonisolated func isResourceMediaSearchKeyword(_ keyword: String) -> Bool {
-  keyword.range(of: "^[a-zA-Z]+:", options: .regularExpression) != nil
-}
-
 /// 资源搜索的流式响应事件 (SSE)
 nonisolated struct SearchStreamEvent: Codable, @unchecked Sendable {
   let type: String? // "append", "replace", "done", "error"
@@ -3540,15 +3698,7 @@ nonisolated struct CustomRule: Codable, Identifiable, Hashable {
   }
 }
 
-/// 只容错列表内的单条旧配置，接口失败或缺少列表仍由外层解码报告。
-struct RuleListEntry<Value: Decodable>: Decodable {
-  let value: Value?
-
-  init(from decoder: Decoder) throws {
-    value = try? Value(from: decoder)
-  }
-}
-
+/// 对应 API 的返回格式：{ "data": { "value": [...] } }
 struct CustomFilterRulesResponse: Codable {
   let value: [CustomRule]
 
@@ -3558,11 +3708,11 @@ struct CustomFilterRulesResponse: Codable {
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
-    let entries = try container.decodeIfPresent([RuleListEntry<CustomRule>].self, forKey: .value) ?? []
+    let entries = try container.decodeIfPresent([LossyDecodable<CustomRule>].self, forKey: .value) ?? []
     value = Self.validRules(in: entries)
   }
 
-  static func validRules(in entries: [RuleListEntry<CustomRule>]) -> [CustomRule] {
+  static func validRules(in entries: [LossyDecodable<CustomRule>]) -> [CustomRule] {
     var ids = Set<String>()
     var names = Set<String>()
 

@@ -8,11 +8,9 @@
 // 本文件改自 Swiftfin：Shared/Views/VideoPlayer/Components/Toolbar/ActionButtons/SubtitleActionButton.swift
 // Modifications for MoviePilot-TV are also licensed under MPL-2.0.
 //
-// 修改：去掉 `import Defaults`、`import JellyfinAPI`；Swiftfin 设置项 `captionProfileID` 换成 `@AppStorage`（键与
-// TextSubtitleOverlay.swift 相同，默认空字符串）；字幕轨道换成 MoviePilot-TV 的同名适配类型 `MediaStream`。
+// 修改：字幕轨使用 MoviePilot-TV 的适配类型；文本样式取设置页的默认值或这一部片的记忆（剧集取整部剧）。
 //
 
-import MediaAccessibilityKit
 import SwiftUI
 
 extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
@@ -21,12 +19,6 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
 
         @Environment(MediaSession.self)
         private var mediaSession
-        @Environment(\.scenePhase)
-        private var scenePhase
-
-        @State
-        private var profiles = CaptionProfile.availableForCurrentPlatform
-
         private var systemImage: String {
             if mediaSession.playbackItem?.subtitlesEnabled == true {
                 VideoPlayerActionButton.subtitles.systemImage
@@ -38,7 +30,7 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
         var body: some View {
             if let playbackItem = mediaSession.playbackItem {
                 Menu {
-                    SubtitleOptions(playbackItem: playbackItem, profiles: profiles)
+                    SubtitleOptions(playbackItem: playbackItem)
                 } label: {
                     Label(L10n.subtitles, systemImage: systemImage)
 
@@ -50,27 +42,16 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
                 }
                 .menuOrder(.fixed)
                 .disabled(!mediaSession.canControlPlayback)
-                .task(id: scenePhase) {
-                    if #available(iOS 26, tvOS 26, *) {
-                        for await profiles in CaptionProfile.updates {
-                            self.profiles = profiles
-                        }
-                    }
-                }
             }
         }
     }
 
     private struct SubtitleOptions: View {
 
-        @AppStorage("swiftfin.captionProfileID")
-        private var selectedProfileID: String = ""
-
         @Environment(MediaSession.self)
         private var mediaSession
 
         let playbackItem: MediaPlayerItem
-        let profiles: [CaptionProfile]
 
         private func streams(secondary: Bool) -> [MediaStream] {
             (secondary ? playbackItem.secondarySubtitleStreams : playbackItem.subtitleStreams)
@@ -89,17 +70,6 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
             Binding(
                 get: { playbackItem.subtitleTrackIndex(secondary: secondary) },
                 set: { playbackItem.setSubtitleTrack(index: $0, secondary: secondary) }
-            )
-        }
-
-        private var profileID: Binding<String> {
-            Binding(
-                get: {
-                    let id = selectedProfileID
-
-                    return profiles.contains(where: { $0.id == id }) ? id : ""
-                },
-                set: { selectedProfileID = $0 }
             )
         }
 
@@ -148,27 +118,20 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
                     trackPicker(L10n.secondarySubtitles, secondary: true)
                 }
 
-                Menu {
-                    Picker(L10n.textStyle, selection: profileID) {
-                        Text(L10n.system).tag("")
-
-                        ForEach(profiles) { profile in
-                            Text(profile.name)
-                                .tag(profile.id)
+                if let menu = mediaSession.enginePlayer.textStyleMenu {
+                    SubtitleStyleMenu(
+                        title: L10n.textStyle, selection: menu.selection, supportsEmbedded: menu.supportsEmbedded,
+                        select: { style in
+                            guard mediaSession.canControlPlayback, mediaSession.playbackItem === playbackItem else { return }
+                            if !mediaSession.session.selectTextStyle(style, trackID: menu.trackID) {
+                                mediaSession.commandError = "无法切换文本样式，请重新选择。"
+                            }
                         }
+                    ) { name in
+                        Text(L10n.textStyle)
+                        Text(name)
                     }
-                    .pickerStyle(.inline)
-                    .labelsHidden()
-
-                    Section {
-                        SystemSettingsButton(title: L10n.captionStyleSettings, destination: .captionStyles)
-                    }
-                } label: {
-                    Text(L10n.textStyle)
-
-                    Text(profiles.first(property: \.id, equalTo: profileID.wrappedValue)?.name ?? L10n.system)
                 }
-                .menuOrder(.fixed)
             }
         }
     }

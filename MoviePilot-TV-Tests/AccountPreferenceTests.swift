@@ -4,6 +4,31 @@ import XCTest
 
 @MainActor
 extension SystemSessionBehaviorTests {
+  func testDefaultTextStyleKeepsTheLastSelectedSystemProfile() throws {
+    let service = APIService.isolatedTestingInstance()
+    let account = sessionToken(userId: 61, accessToken: "style-test", userName: "style-test")
+    service.replaceSessionForTesting(
+      baseURL: "https://subtitle-style.local", token: account.access_token, currentUser: account)
+    let profile = try XCTUnwrap(service.profileKey)
+    let store = TrackMemoryStore(profile: profile)
+    let key = "playback.trackSettings.\(profile)"
+    let original = UserDefaults.standard.data(forKey: key)
+    defer { UserDefaults.standard.set(original, forKey: key) }
+    store.settings = .init(audio: .french)
+    let model = SystemViewModel(apiService: service)
+    model.selectDefaultTextStyle(.system("large"))
+    XCTAssertEqual(store.settings.defaultTextStyle, .system("large"))
+    store.settings.defaultTextStyle = .system("classic")
+    model.selectDefaultTextStyle(.embedded)
+    XCTAssertEqual(
+      store.settings.subtitleStyle, .init(prefersEmbedded: true, profileID: "classic", hasChosenSystemStyle: true))
+    XCTAssertEqual(model.trackSettings.defaultTextStyle, .embedded)
+    XCTAssertEqual(store.settings.audio, .french)
+    store.settings.defaultTextStyle = .system(nil)
+    model.reloadPlaybackSettings()
+    XCTAssertEqual(model.trackSettings.defaultTextStyle, .system(nil))
+  }
+
   func testAccountPreferencesUseStableBackendUserIDInsteadOfUsername() {
     let service = APIService.isolatedTestingInstance()
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
@@ -93,7 +118,7 @@ extension SystemSessionBehaviorTests {
     XCTAssertNil(UserDefaults.standard.object(forKey: legacyKey))
   }
 
-  func testSystemViewModelSiteLoadSuccessEmptyClearsStaleDefaultSites() async throws {
+  func testSystemViewModelSiteLoadSuccessEmptyDoesNotTurnDefaultIntoAllSites() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SiteListURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SiteListURLProtocol.self) }
 
@@ -120,7 +145,8 @@ extension SystemSessionBehaviorTests {
     await viewModel.loadSites()
 
     XCTAssertTrue(viewModel.availableSites.isEmpty)
-    XCTAssertTrue(viewModel.defaultSearchSites.isEmpty)
+    XCTAssertEqual(viewModel.defaultSearchSites, [1])
+    XCTAssertTrue(viewModel.needsSiteSelection([1]))
     XCTAssertNil(viewModel.siteLoadError)
   }
 
@@ -208,7 +234,7 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(SystemViewModel.currentDefaultSubtitleSearchSites(apiService: service), [4])
   }
 
-  func testSiteFilterViewModelSiteLoadSuccessEmptyClearsStaleSelection() async throws {
+  func testSiteFilterViewModelSiteLoadSuccessEmptyDoesNotTurnSelectionIntoAllSites() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SiteListURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SiteListURLProtocol.self) }
 
@@ -230,7 +256,8 @@ extension SystemSessionBehaviorTests {
     await viewModel.loadSites()
 
     XCTAssertTrue(viewModel.availableSites.isEmpty)
-    XCTAssertEqual(viewModel.selectedSites, [])
+    XCTAssertEqual(viewModel.selectedSites, [1])
+    XCTAssertEqual(viewModel.siteQuery(for: .resource), .needsSelection)
   }
 }
 

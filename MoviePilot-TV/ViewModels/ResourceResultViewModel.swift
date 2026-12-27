@@ -9,13 +9,7 @@ class ResourceResultViewModel: ObservableObject {
   @Published var isLoading = false
   private var hasSearched = false
 
-  let keyword: String
-  let type: String?
-  let area: String?
-  let title: String?
-  let year: String?
-  let season: Int?
-  let sites: String?
+  let query: ResourceSearchQuery
 
   @Published var searchProgressText: String = ""
   @Published var searchProgress: Double = 0.0
@@ -27,18 +21,21 @@ class ResourceResultViewModel: ObservableObject {
 
   private let apiService: APIService
 
+  convenience init(request: ResourceSearchRequest, apiService: APIService) {
+    self.init(
+      keyword: request.keyword, type: request.type, area: request.area, title: request.title,
+      year: request.year, season: request.season, sites: request.sites,
+      isMediaSearch: request.mediaInfo != nil, apiService: apiService)
+  }
+
   init(
     keyword: String, type: String? = nil, area: String? = nil, title: String? = nil,
     year: String? = nil, season: Int? = nil, sites: String? = nil,
-    apiService: APIService
+    isMediaSearch: Bool = false, apiService: APIService
   ) {
-    self.keyword = keyword
-    self.type = type
-    self.area = area
-    self.title = title
-    self.year = year
-    self.season = season
-    self.sites = sites
+    query = ResourceSearchQuery(
+      keyword: keyword, type: type, area: area, title: title, year: year, season: season,
+      sites: sites, isMediaSearch: isMediaSearch)
     self.apiService = apiService
     self.runs = SearchRunGate(apiService: apiService)
   }
@@ -73,15 +70,12 @@ class ResourceResultViewModel: ObservableObject {
     guard apiService.accessPolicy.canSearchResources else { return }
     guard !hasSearched else { return }
     hasSearched = true
-    let isMediaSearch = isResourceMediaSearchKeyword(keyword)
+    let query = self.query
     // 音乐媒体搜索仍返回旧 SSE 协议，不包含手动分页的来源事实。
     if ResourceSearchQuery.supportsPaging(backendVersion: apiService.backendVersion),
-      !(isMediaSearch && type == "音乐")
+      !(query.isMediaSearch && query.type == "音乐")
     {
-      let search = ResourceSearchSession(query: ResourceSearchQuery(
-        keyword: keyword, type: type, area: area, title: title, year: year, season: season, sites: sites,
-        isMediaSearch: isMediaSearch
-      ), apiService: apiService)
+      let search = ResourceSearchSession(query: query, apiService: apiService)
       pagedSearch = search
       search.start()
       return
@@ -95,13 +89,7 @@ class ResourceResultViewModel: ObservableObject {
     searchProgress = 0.0
     errorMessage = nil
 
-    let keyword = self.keyword
-    let type = self.type
-    let area = self.area
-    let title = self.title
-    let year = self.year
-    let season = self.season
-    let sites = self.sites
+    let sites = query.sites
     let apiService = self.apiService
     let doneCloseDelay = searchStreamDoneCloseDelay
     let runs = runs
@@ -122,19 +110,12 @@ class ResourceResultViewModel: ObservableObject {
         guard canContinue() else { return }
         let stream: AsyncThrowingStream<SearchStreamEvent, Error>
 
-        // 判断是否为媒体搜索（如 "tmdb:1234"）
-        if isResourceMediaSearchKeyword(keyword) {
+        if query.isMediaSearch {
           stream = apiService.searchMediaStream(
-            keyword: keyword,
-            type: type,
-            area: area,
-            title: title,
-            year: year,
-            season: season,
-            sites: sites
-          )
+            keyword: query.keyword, type: query.type, area: query.area, title: query.title,
+            year: query.year, season: query.season, sites: sites)
         } else {
-          stream = apiService.searchTitleStream(keyword: keyword, sites: sites)
+          stream = apiService.searchTitleStream(keyword: query.keyword, sites: sites)
         }
 
         for try await event in stream {
@@ -195,15 +176,9 @@ class ResourceResultViewModel: ObservableObject {
           if !missingSites.isEmpty && !Task.isCancelled {
             let missingSitesString = missingSites.map { String($0) }.joined(separator: ",")
             do {
-              let retryResults = try await apiService.searchResources(
-                keyword: keyword,
-                type: type,
-                area: area,
-                title: title,
-                year: year,
-                season: season,
-                sites: missingSitesString
-              )
+              var retry = query
+              retry.sites = missingSitesString
+              let retryResults = try await apiService.searchResources(retry)
               guard canContinue() else { return }
               // 追加到原结果后面
               accumulatedResults.append(contentsOf: retryResults)
@@ -247,15 +222,7 @@ class ResourceResultViewModel: ObservableObject {
             return
           }
           do {
-            var searchResults = try await apiService.searchResources(
-              keyword: keyword,
-              type: type,
-              area: area,
-              title: title,
-              year: year,
-              season: season,
-              sites: sites
-            )
+            var searchResults = try await apiService.searchResources(query)
             guard canContinue() else { return }
 
             guard let self else { return }

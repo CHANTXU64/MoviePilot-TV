@@ -7,8 +7,8 @@ nonisolated enum AppSymbol {
   // MARK: 底部标签页
 
   static let tabHome = "play.tv"
-  /// 「订阅」页放的是正在追的订阅，与订阅状态里的「订阅中」同一个意思。
-  static let tabSubscriptions = subscriptionActive
+  /// 「订阅」页，也是页内分段的「订阅」。
+  static let tabSubscriptions = "bookmark"
   static let tabRecommend = "sparkles.tv"
   static let tabExplore = "safari"
   static let tabStatus = "slider.horizontal.3"
@@ -17,7 +17,7 @@ nonisolated enum AppSymbol {
   // MARK: 媒体类型与分类
 
   static let movie = "film"
-  /// 电视剧；季（含「1季 3集」这类季集合写）也用它。
+  /// 电视剧；季（含「第 1 季第 3 集」这类季集合写）也用它。
   static let tv = "tv"
   static let collection = "rectangle.stack"
   static let person = "person.fill"
@@ -50,6 +50,7 @@ nonisolated enum AppSymbol {
   static let pause = "pause.circle"
   static let resume = "play.circle"
   static let download = "arrow.down.circle"
+  static let logExport = "qrcode"
   static let delete = "trash"
   static let retry = "arrow.clockwise"
   static let save = "checkmark"
@@ -58,12 +59,16 @@ nonisolated enum AppSymbol {
   static let aiReorganize = "wand.and.stars"
   /// 应用内播放影片；订阅的“恢复”用 `resume`，两者不混用。
   static let play = "play.fill"
+  /// 遥控器上的播放/暂停键。
+  static let playPauseButton = "playpause.fill"
   static let openInLibrary = "arrow.up.right.square"
   static let link = "link"
   static let filter = "line.3.horizontal.decrease.circle"
   static let filterActive = "line.3.horizontal.decrease.circle.fill"
   static let sortAscending = "chevron.up"
   static let sortDescending = "chevron.down"
+  /// 排序、筛选和搜索恢复成默认：和订阅的「重置」同一个图标。
+  static let resetFilters = resetSubscription
 
   // MARK: 信息
 
@@ -79,6 +84,10 @@ nonisolated enum AppSymbol {
   static let site = "globe"
   /// 搜索来源、媒体数据源。
   static let mediaSource = "server.rack"
+  /// 播放中断时说明的版本、分段和所在服务器；版本和分段也用于播放界面的「版本」按钮和「…」菜单里的「分段」。
+  static let playbackVersion = movie
+  static let playbackPart = collection
+  static let playbackServer = mediaSource
   /// 入库状态（已入库、部分缺失、缺失）。
   static let libraryStatus = "film.stack"
   static let language = "character.bubble"
@@ -97,6 +106,16 @@ nonisolated enum AppSymbol {
   static let progress = "checklist"
   static let transferMode = "arrow.right.doc.on.clipboard"
   static let account = "person.crop.circle"
+  /// 不限订阅者。
+  static let everyone = "person.2.fill"
+  /// 没有图标的插件。
+  static let plugin = "puzzlepiece.extension"
+  /// 所有账号共用的设置。
+  static let sharedByAccounts = "person.2.badge.gearshape.fill"
+  static let addAccount = "person.crop.circle.badge.plus"
+  static let signOut = "rectangle.portrait.and.arrow.right"
+  /// 切换到另一个账号：和播放中切换版本同一个图标。
+  static let switchAccount = switchVersion
   /// 整理预览里的「全部」合计。
   static let allItems = "sum"
 
@@ -107,6 +126,20 @@ nonisolated enum AppSymbol {
   static let subscriptionPending = "hourglass"
   /// 单集试看用的临时订阅。
   static let subscriptionTrial = "ticket"
+  /// 没有搜到能下载的资源：和搜索没有结果同一个意思。
+  static let subscriptionNoResource = noResults
+  /// 排队等着搜索。
+  static let subscriptionQueued = time
+  /// 知道哪天更新或上映。
+  static let subscriptionUpcoming = "calendar"
+  /// 订阅页分段的「日历」：按更新日期排，和「知道哪天更新」同一个图标。
+  static let subscriptionCalendar = subscriptionUpcoming
+  /// 订阅页分段的「历史」。
+  static let subscriptionHistory = "clock.arrow.circlepath"
+  /// 日历卡片上「已下载」、历史卡片上「已完成」的对勾。
+  static let subscriptionObtained = save
+  /// 还在等资源：订阅生效中，和「订阅中」同一个意思。
+  static let subscriptionWaiting = subscriptionActive
   /// 正在加载（如详情页按季订阅按钮在等季信息）。
   static let loading = "ellipsis.circle"
   /// 正在检查、正在核对这类要等一会儿的状态说明：静态的转圈图标，不加动画（会一直闪）。
@@ -139,7 +172,8 @@ nonisolated enum AppSymbol {
   /// 音频、字幕偏移的增减。
   static let decrease = "minus"
   static let increase = "plus"
-  static let audioTrack = "speaker.wave.2"
+  /// 音轨（语言、声道）选择。喇叭像音量；按钮本身是圆的，不用带圈的 `waveform.circle`。
+  static let audioTrack = "waveform"
   static let audioOffset = "waveform.path"
   /// 已选字幕；没选字幕时用 `subtitlesOff`。
   static let subtitlesOn = "captions.bubble.fill"
@@ -150,11 +184,11 @@ nonisolated enum AppSymbol {
   static let pictureInPicture = "pip.enter"
   static let exitPictureInPicture = "pip.exit"
   static let playbackSpeed = "speedometer"
-  /// 播放设置：和设置页同一个齿轮。
-  static let playbackSettings = tabSettings
   /// 更多播放操作；带圈的省略号已是 `loading`，这里用不带圈的。
   static let playerMenu = "ellipsis"
   static let closePlayer = "xmark"
+  /// 播放中断后改播同一部片的其他版本。
+  static let switchVersion = "arrow.left.arrow.right"
   /// 收起播放器底部面板；`chevron.down` 已是 `sortDescending`。
   static let collapsePanel = "chevron.compact.down"
   /// 跳到系统设置等其他 App：和「跳转媒体库」同一个图标。

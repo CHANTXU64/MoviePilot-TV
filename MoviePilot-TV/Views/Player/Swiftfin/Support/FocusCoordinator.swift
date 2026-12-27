@@ -25,6 +25,7 @@ final class FocusCoordinator: ObservableObject {
 
         let id: String
         let token = UUID()
+        var defersSecondaryControls = false
     }
 
     enum InitialFocusRole {
@@ -46,13 +47,23 @@ final class FocusCoordinator: ObservableObject {
     @Published
     fileprivate var request: Request?
 
+    var requestedFocusID: String? {
+        request?.id
+    }
+
     @Published
     private var pendingInitialFocusID: String?
 
     private var shouldFocusInitialPlaceholder = false
 
     var isInitialFocusPending: Bool {
-        pendingInitialFocusID != nil
+        pendingInitialFocusID != nil || deferredFocusToken != nil
+    }
+
+    /// 需要等 UIKit 确认的请求。SwiftUI 的 FocusState 写入本身不能证明焦点已经落下。
+    var deferredFocusToken: UUID? {
+        guard let request, request.defersSecondaryControls else { return nil }
+        return request.token
     }
 
     init(initial: String? = nil) {
@@ -74,9 +85,14 @@ final class FocusCoordinator: ObservableObject {
         return true
     }
 
-    func focus(_ id: String) {
+    func focus(_ id: String, deferringSecondaryControls: Bool = false) {
         resolveInitialFocus()
-        request = Request(id: id)
+        request = Request(id: id, defersSecondaryControls: deferringSecondaryControls)
+    }
+
+    func finishDeferredFocus() {
+        guard deferredFocusToken != nil else { return }
+        request = nil
     }
 
     /// Completes initial focus once, including when loading ends without a target.
@@ -163,6 +179,7 @@ private struct CoordinatedInitialFocusModifier: ViewModifier {
         case .secondary:
             content
                 .disabled(coordinator.isInitialFocusPending)
+                .accessibilityHidden(coordinator.isInitialFocusPending)
 
         case .fallback:
             content
@@ -236,7 +253,7 @@ extension View {
 
     func coordinatedFocus(
         _ id: String,
-        selection: FocusState<String?>.Binding
+        selection: FocusState<String?>.Binding?
     ) -> some View {
         modifier(CoordinatedFocusModifier(id: id, selection: selection))
     }

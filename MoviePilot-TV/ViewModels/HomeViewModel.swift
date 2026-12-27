@@ -67,21 +67,21 @@ class HomeViewModel: ObservableObject {
   var showsLoadingPlaceholder: Bool {
     isLoading && continueWatchingServers.isEmpty && latestMediaServers.isEmpty
   }
-  /// 能在应用内播放的媒体服务器名称（已启用、类型支持应用内播放，且配置了地址和密钥）
-  var inAppPlayableServers: Set<String> { mediaCatalog?.playableNames ?? [] }
-  /// 能在应用内播放的服务器上，「最近添加」各条目按下做什么（有没有 TMDB 编号），键见 `itemKey`。每次读列表时一起重读。
-  @Published private(set) var libraryLinks: [String: ResolvedLibraryLink] = [:]
-  /// 一张卡片按下做什么，连同这个结论的来历。两者来自同一次读取，一起写、一起换，不会一个新一个旧。
-  nonisolated struct ResolvedLibraryLink: Equatable, Sendable {
-    let link: LibraryItemLink
-    /// TMDB 编号来自条目自己的外部编号（不是按片名识别）：详情页可以据此确认卡片链接指向当前作品。
-    let isConfirmedByItem: Bool
+  var canReadMediaRows: Bool { apiService.playbackAvailability.canReadMediaRows }
+  var mediaRowScope: InAppPlaybackAvailability.HomeMediaRowScope { apiService.playbackAvailability.homeMediaRowScope }
+  /// 能列出库和库里内容的服务器，按配置顺序；MoviePilot 版本不够时为空。
+  var mediaLibraryServers: [MediaLibraryServer] {
+    guard apiService.playbackAvailability.canBrowseLibraries, let mediaCatalog else { return [] }
+    return mediaCatalog.browsableServers
   }
+  /// 当前目录中能在应用内播放的媒体服务器名称。
+  var inAppPlayableServers: Set<String> { mediaCatalog?.playableNames ?? [] }
+  private let cardResolver: LibraryCardResolver
   private var libraryLinksTask: Task<Void, Never>?
   /// 「最近添加」里海报读不出来的条目改用的 TMDB 海报，键见 `itemKey`。
   private var posterFallbacks = ImageFallbackStore<PosterRequestIdentity>()
   /// 「继续观看」里剧照读不出来的条目改用的 TMDB 背景图（详情页同一张），键见 `itemKey`。
-  private var continueWatchingPosterFallbacks = ImageFallbackStore<ContinueWatchingPosterIdentity>()
+  private var continueWatchingPosterFallbacks = ImageFallbackStore<PosterRequestIdentity>()
 
   private let apiService: APIService
   /// 「继续观看」一行最多读多少条：横排一次只露 4 张，20 条够翻几屏。
@@ -102,8 +102,45 @@ class HomeViewModel: ObservableObject {
 
   init(apiService service: APIService) {
     self.apiService = service
+    cardResolver = LibraryCardResolver(apiService: service)
     self.displayedLatestMediaServer = service.accountData.string(for: .homeLatestMediaServer) ?? ""
     self.displayedContinueWatchingServer = service.accountData.string(for: .homeContinueWatchingServer) ?? ""
+
+    cardResolver.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }.store(in: &cancellables)
+    cardResolver.linksChanged.sink { [weak self] server in self?.refreshPosterFallbacks(on: server) }.store(in: &cancellables)
+
+    service.accountData.changes(for: [.homeLatestMediaServer, .homeContinueWatchingServer])
+      .sink { [weak self] ids in
+        guard let self else { return }
+        let scope = self.apiService.accountData
+        if ids.contains(.homeLatestMediaServer) {
+          let selected = scope.string(for: .homeLatestMediaServer) ?? ""
+          if self.displayedLatestMediaServer != selected {
+            self.displayedLatestMediaServer = selected
+            self.applyLatestMediaSelection()
+          }
+        }
+        if ids.contains(.homeContinueWatchingServer) {
+          let selected = scope.string(for: .homeContinueWatchingServer) ?? ""
+          if self.displayedContinueWatchingServer != selected {
+            self.displayedContinueWatchingServer = selected
+            self.applyContinueWatchingSelection()
+          }
+        }
+      }
+      .store(in: &cancellables)
+
+    // 跨越可用版本或播放能力门槛时让首页刷新目录。普通账号降级时即使页面不可见也要撤销在途刷新和旧卡片。
+    service.backendVersionChanges
+      .prepend(service.backendVersion)
+      .map(\.readable)
+      .removeDuplicates()
+      .dropFirst()
+      .sink { [weak self] _ in
+        guard let self else { return }
+        if self.canReadMediaRows { self.objectWillChange.send() } else { self.clearMediaRows() }
+      }
+      .store(in: &cancellables)
 
     // 设置里的应用内播放开关变了：重绘卡片的点击方式和长按菜单（是否能在应用内播放每次都现读）。
     NotificationCenter.default.publisher(for: PlaybackPreferences.inAppPlaybackDidChangeNotification)
@@ -127,24 +164,19 @@ class HomeViewModel: ObservableObject {
   private func discardRejectedRecognition(_ check: NameRecognitionCheck) {
     // 首页卡片只有按片名记的来源；豆瓣、Bangumi 等按来源身份记的认错和这里无关。
     guard check.origin.isTitleBased else { return }
-    // 还在识别的那批链接可能带着这个编号，发布后会把刚清掉的链接写回去：整批作废，等下一轮重读。
-    // 还没有链接的卡片按下时现读，不受影响。
-    libraryLinksTask?.cancel()
-    libraryLinksTask = nil
     let isRejected: (LibraryItemLink?) -> Bool = { link in
       guard case .detail(let id, let mediaType) = link else { return false }
-      return id == check.target.id && MediaTitleMatching.mediaKind(mediaType) == check.target.type
+      let kind = MediaTitleMatching.mediaKind(mediaType)
+      return id == check.target.id && (kind == nil || kind == check.target.type)
     }
     // 按目标编号清、不逐张比来源：同一编号的其他卡片多清了，重新识别会拿回同样的结果；认错本身也很少。
-    let kept = libraryLinks.filter { _, resolved in resolved.isConfirmedByItem || !isRejected(resolved.link) }
-    if kept.count != libraryLinks.count { libraryLinks = kept }
+    cardResolver.discardUnconfirmed(where: isRejected)
     // 海报：链接指向被拒的条目，或没读到链接、直接按这个来源的片名识别补的。先丢掉已经补上的图再重找：
     // 没读到链接的卡片重找时身份不变，不丢的话会当成已经找到、不再找。
     let affected = posterFallbacks.identities.filter { request in
       isRejected(request.link)
         || (request.link == nil
-          && Self.recognitionOrigin(title: request.item.title, year: request.item.subtitle, type: request.item.type)
-            == check.origin)
+          && LibraryRecognitionInput(request.item).origin == check.origin)
     }
     var posters = posterFallbacks
     let isAffected: (PosterRequestIdentity) -> Bool = { identity in
@@ -159,18 +191,13 @@ class HomeViewModel: ObservableObject {
     }
     // 剧照：按这个来源的片名识别补的那些清掉，卡片再显示时重新补。
     var stills = continueWatchingPosterFallbacks
-    if stills.forget(where: { Self.recognitionOrigin(title: $0.title, year: $0.year, type: $0.type) == check.origin }) {
+    if stills.forget(where: { LibraryRecognitionInput($0.item, resume: true).origin == check.origin }) {
       objectWillChange.send()
       continueWatchingPosterFallbacks = stills
     }
   }
 
-  /// 媒体库条目没有来源身份，名称识别的反向缓存按片名、年份和类型记。
-  private static func recognitionOrigin(title: String?, year: String?, type: String?) -> MediaRecognitionOrigin? {
-    MediaRecognitionOrigin(identity: nil, title: title, year: year, type: type)
-  }
-
-  /// 页面每次成为当前 Tab 时调用（见 `HomeView` 的 `.task(id: isSelected)`）：两个板块各自刷新、各自发布。
+  /// 页面成为当前 Tab 或普通账号刚取得可读版本时调用：两个板块各自刷新、各自发布。
   /// 每次进入都刷新，不设「已加载过」门闩。`isLoading` 只从 true 变成 false：首轮被切走打断时留给下一次进入的
   /// 那一轮关；之后再进入是后台刷新，不回到整页转圈。
   func loadData() async {
@@ -185,6 +212,7 @@ class HomeViewModel: ObservableObject {
   /// 续播条目向媒体服务器探测一次封面（`_get_resume_image`），持续轮询会把这份开销压到媒体服务器上；
   /// Web 也只在页面激活时读。「继续观看」另由页面激活、手动重试和进度写回完成后触发。
   func refreshData(includeContinueWatching: Bool = true) async {
+    if includeContinueWatching { apiService.sessionScope.playbackCoordinator.invalidateItemDetails() }
     await refreshMedia(includeContinueWatching ? .both : .latest)
   }
 
@@ -206,15 +234,20 @@ class HomeViewModel: ObservableObject {
   }
 
   /// 一轮只取一次目录。单独刷新「继续观看」也必须同时更新可播放的服务器。
+  private func clearMediaRows() {
+    for load in rowLoads.values { load.task?.cancel() }
+    rowLoads.removeAll()
+    mediaCatalog = nil
+    catalogFailureReason = nil
+    libraryLinksTask?.cancel()
+    cardResolver.clear()
+    clearLatestMedia()
+    clearContinueWatching()
+  }
+
   private func refreshMedia(_ refresh: MediaRefresh) async {
-    guard apiService.canRequestSuperUserEndpoints else {
-      for load in rowLoads.values { load.task?.cancel() }
-      rowLoads.removeAll()
-      mediaCatalog = nil
-      libraryLinksTask?.cancel()
-      libraryLinks = [:]
-      clearLatestMedia()
-      clearContinueWatching()
+    guard canReadMediaRows else {
+      clearMediaRows()
       return
     }
     let session = apiService.sessionSnapshot()
@@ -228,7 +261,7 @@ class HomeViewModel: ObservableObject {
     let catalog: PlaybackServerCatalog?
     var failureReason: String?
     do {
-      catalog = try await apiService.sessionScope.playbackCoordinator.playbackServerCatalog(forceRefresh: true)
+      catalog = try await apiService.sessionScope.playbackCoordinator.playbackServerCatalog(forceRefresh: true, waitForConnections: false)
     } catch is CancellationError {
       return
     } catch {
@@ -238,7 +271,7 @@ class HomeViewModel: ObservableObject {
       catalog = nil
     }
     guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
-    guard rowLoads.values.contains(where: { $0.request == request }) else { return }
+    guard canReadMediaRows, rowLoads.values.contains(where: { $0.request == request }) else { return }
     catalogFailureReason = failureReason
     if let catalog {
       // 原请求没点名的另一行，只有在等待期间没有更新的请求认领它时，才可以随目录变化补读。
@@ -267,22 +300,26 @@ class HomeViewModel: ObservableObject {
     }
   }
 
-  /// 同名服务器换了配置或用户时，不能把旧条目 ID、详情链接或上次的失败原因套到新服务器上。
+  /// 连接变化时重查详情链接。只有条目归属变了，才丢弃该服务器的卡片和读取结果。
   private func updateCatalog(_ catalog: PlaybackServerCatalog) {
     guard mediaCatalog != catalog else { return }
-    let retired = Set((mediaCatalog?.servers ?? []).compactMap { old in
-      catalog.server(named: old.name) == old ? nil : old.name
-    })
+    var changed = Set<String>()
+    for old in mediaCatalog?.servers ?? [] {
+      let current = catalog.server(named: old.name)
+      guard current != old else { continue }
+      changed.insert(old.name)
+      guard current?.destination != old.destination else { continue }
+      _ = posterFallbacks.forget { $0.server == old.name }
+      _ = continueWatchingPosterFallbacks.forget { $0.server == old.name }
+      latestMediaByServer[old.name] = nil
+      continueWatchingByServer[old.name] = nil
+      latestFailures[old.name] = nil
+      continueWatchingFailures[old.name] = nil
+    }
     mediaCatalog = catalog
-    if !retired.isEmpty {
+    if !changed.isEmpty {
       libraryLinksTask?.cancel()
-      libraryLinks = libraryLinks.filter { key, _ in !retired.contains { key.hasPrefix("\($0)|") } }
-      for name in retired {
-        latestMediaByServer[name] = nil
-        continueWatchingByServer[name] = nil
-        latestFailures[name] = nil
-        continueWatchingFailures[name] = nil
-      }
+      cardResolver.clear(servers: changed)
       applyLatestMediaSelection()
       applyContinueWatchingSelection()
     }
@@ -305,8 +342,12 @@ class HomeViewModel: ObservableObject {
       }
       return
     }
-    let read = await readServerItems(catalog.enabledServerNames, row: row, session: session)
+    let servers = catalog.readableServerNames
+    let read = await readServerItems(catalog, row: row, session: session)
     guard !Task.isCancelled, apiService.isSessionUnchanged(from: session), mediaCatalog == catalog else { return }
+    // 所有可读服务器都参与补全。按配置顺序拼接，保留各服务器的原始排名。
+    let titles = servers.flatMap { read.byServer[$0]?.map(\.title) ?? [] }
+    apiService.accountData.collectSearchNames(titles, tier: row == .continueWatching ? .personal : .discovery)
     switch row {
     case .latest:
       applyLatestMedia(read, catalog: catalog, session: session)
@@ -319,14 +360,14 @@ class HomeViewModel: ObservableObject {
     _ read: ServerItemsRead, catalog: PlaybackServerCatalog, session: APIServiceSessionSnapshot
   ) {
     let merged = Self.mergedRow(
-      read, enabledServers: catalog.enabledServerNames, previous: latestMediaByServer,
+      read, enabledServers: catalog.readableServerNames, previous: latestMediaByServer,
       previousFailures: latestFailures,
       selected: apiService.accountData.string(for: .homeLatestMediaServer) ?? selectedLatestMediaServer)
     latestMediaByServer = merged.byServer
     let hasFailure = !merged.failures.isEmpty
     if latestLoadFailed != hasFailure { latestLoadFailed = hasFailure }
     if latestFailures != merged.failures { latestFailures = merged.failures }
-    loadLibraryLinks(read.byServer, catalog: catalog, session: session)
+    loadLatestLinks(read.byServer, catalog: catalog)
     if latestMediaServers != merged.servers { latestMediaServers = merged.servers }
     displayedLatestMediaServer = merged.selected
     applyLatestMediaSelection()
@@ -342,7 +383,7 @@ class HomeViewModel: ObservableObject {
       }
     }
     let merged = Self.mergedRow(
-      items, enabledServers: catalog.enabledServerNames, previous: continueWatchingByServer,
+      items, enabledServers: catalog.readableServerNames, previous: continueWatchingByServer,
       previousFailures: continueWatchingFailures,
       selected: apiService.accountData.string(for: .homeContinueWatchingServer) ?? selectedContinueWatchingServer)
     continueWatchingByServer = merged.byServer
@@ -404,18 +445,11 @@ class HomeViewModel: ObservableObject {
 
   /// 个人绑定严格生效、`/mediaserver/playing` 在绑定失效时回 403 的起始版本。这句文案从 v3.2.16 才有，
   /// 但 v3.3.0 之前只给 `/browse` 等端点用，这个端点不会这样回。本轮已确认的更低版本仍按普通失败提示。
-  nonisolated static let bindingInvalidMinimumBackendVersion = "v3.3.0"
-
-  /// MoviePilot `_browse_user_options` 在绑定失效时返回的原文。只认这一句：反代、WAF 也可能回 403，
-  /// 不能都叫用户去重新绑定。
-  private nonisolated static let bindingInvalidMessage = "媒体服务器账号绑定已失效，请重新绑定"
+  nonisolated static let bindingInvalidMinimumBackendVersion = EmbyAccountBinding.minimumVersion
 
   /// 本轮版本未确认时按普通失败提示，避免仅凭上次版本就要求用户重新绑定。
   nonisolated static func rowFailure(for error: Error, version: BackendVersion) -> RowFailure {
-    guard
-      version.confirmedSupports(bindingInvalidMinimumBackendVersion),
-      case .confirmedForbidden(statusCode: 403, let message)? = error as? APIError,
-      message?.trimmingCharacters(in: .whitespacesAndNewlines) == bindingInvalidMessage
+    guard version.confirmedSupports(bindingInvalidMinimumBackendVersion), MediaServerBindingEntry.isInvalidation(error)
     else { return APIError.readFailureReason(error).map(RowFailure.read) ?? .other }
     return .bindingInvalid
   }
@@ -453,10 +487,11 @@ class HomeViewModel: ObservableObject {
   /// 并发读各台已启用服务器的同一个列表。只有成功结果（含成功空）进快照；失败记录原因，
   /// 取消不写入（合并时保留该服务器上一轮快照与失败原因）。
   private func readServerItems(
-    _ servers: [String], row: MediaServerItemRow, session: APIServiceSessionSnapshot
+    _ catalog: PlaybackServerCatalog, row: MediaServerItemRow, session: APIServiceSessionSnapshot
   ) async -> ServerItemsRead {
-    await withTaskGroup(of: (String, ServerItemOutcome).self) { group in
-      for server in servers {
+    let started = ContinuousClock.now
+    return await withTaskGroup(of: (String, ServerItemOutcome).self) { group in
+      for server in catalog.readableServerNames {
         group.addTask {
           let label = row.logName
           do {
@@ -479,8 +514,15 @@ class HomeViewModel: ObservableObject {
         case .failed(let error):
           read.failures[serverName] = Self.rowFailure(for: error, version: apiService.backendVersion)
         case .cancelled:
-          break
+          continue
         }
+        // 写回资格逐服生效，列表仍按配置顺序整行发布。
+        guard row == .continueWatching, !Task.isCancelled, apiService.isSessionUnchanged(from: session),
+          apiService.backendVersion.confirmedSupports(Self.bindingInvalidMinimumBackendVersion),
+          let server = catalog.server(named: serverName),
+          read.failures[serverName] == .bindingInvalid || read.byServer[serverName] != nil else { continue }
+        apiService.sessionScope.playbackCoordinator.updateBindingInvalid(
+          read.failures[serverName] == .bindingInvalid, for: server, observedAt: started)
       }
       return read
     }
@@ -492,7 +534,7 @@ class HomeViewModel: ObservableObject {
     case cancelled
   }
 
-  /// 读不到媒体服务器配置（没有超管权限）：这一行清空，不算加载失败。两行各自清各自的。
+  /// 当前账号不能读取目录时清空两行，不算加载失败。
   private func clearLatestMedia() {
     latestMediaByServer = [:]
     latestMediaServers = []
@@ -543,21 +585,37 @@ class HomeViewModel: ObservableObject {
   /// 服务器由调用方给：媒体库页两行各有自己的选择，条目 ID 只在它自己的服务器上有意义。
   func inAppPlaybackItemID(_ item: MediaServerPlayItem, server: String) -> String? {
     Self.inAppPlaybackItemID(
-      item, server: server, playableServers: inAppPlayableServers,
+      item, server: server, playableServers: inAppPlayableServers, serverType: mediaCatalog?.server(named: server)?.type,
       canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
       backendVersion: apiService.backendVersion)
   }
 
+  /// 识别详情和搜索也会按条目编号查服务器，不依赖应用内播放开关。
+  func serverItemID(_ item: MediaServerPlayItem, server: String) -> String? {
+    Self.serverItemID(item, serverType: mediaCatalog?.server(named: server)?.type)
+  }
+
+  private static func serverItemID(
+    _ item: MediaServerPlayItem, serverType: String?, playbackVersion: BackendVersion? = nil
+  ) -> String? {
+    let configured = serverType.map { MediaServerType(rawValue: $0.lowercased()) }
+    if let configured, let reported = item.serverType, configured != reported { return nil }
+    let type = item.serverType ?? configured
+    if let playbackVersion, let type, type != .emby,
+      !playbackVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) { return nil }
+    return item.playbackItemID(for: type)
+  }
+
   static func inAppPlaybackItemID(
-    _ item: MediaServerPlayItem, server: String, playableServers: Set<String>,
+    _ item: MediaServerPlayItem, server: String, playableServers: Set<String>, serverType: String? = nil,
     canRequestSuperUserEndpoints: Bool, backendVersion: BackendVersion
   ) -> String? {
-    guard playableServers.contains(server),
-      InAppPlaybackAvailability.offers(
-        mediaType: item.type, canRequestSuperUserEndpoints: canRequestSuperUserEndpoints,
-        backendVersion: backendVersion)
+    guard playableServers.contains(server), item.playbackKind != nil, item.playbackKind != .season,
+      InAppPlaybackAvailability(
+        canRequestSuperUserEndpoints: canRequestSuperUserEndpoints, backendVersion: backendVersion
+      ).offers(mediaType: item.type)
     else { return nil }
-    return trimmedNonEmpty([item.item_id?.value])
+    return serverItemID(item, serverType: serverType, playbackVersion: backendVersion)
   }
 
   /// 按下「最近添加」卡片是跳到媒体服务器 App（卡片左下角有跳转图标），还是打开详情页。卡片不直接播放：
@@ -567,92 +625,122 @@ class HomeViewModel: ObservableObject {
     canOpenMediaLibrary && !canPlayInApp
   }
 
+  /// 已有应用内播放入口但编号或类型不可信时保留详情入口。关闭播放时仍按原规则跳转。
+  private func needsDetailFallback(_ item: MediaServerPlayItem, server: String) -> Bool {
+    guard inAppPlayableServers.contains(server), apiService.playbackAvailability.offers(mediaType: item.type)
+    else { return false }
+    return item.playbackKind == .series || inAppPlaybackItemID(item, server: server) == nil
+  }
+
   func opensMediaServerApp(_ item: MediaServerPlayItem, server: String) -> Bool {
-    Self.opensMediaServerApp(
-      canOpenMediaLibrary: Self.supportsMediaLibraryDeepLink(serverType: item.server_type),
+    if needsDetailFallback(item, server: server) { return false }
+    return Self.opensMediaServerApp(
+      canOpenMediaLibrary: canOpenMediaLibrary(item),
       canPlayInApp: inAppPlaybackItemID(item, server: server) != nil)
   }
 
-  /// 读列表后一次读出各台能在应用内播放的服务器上这些条目的 TMDB 编号（见 `PlaybackCoordinator.libraryItemLinks`），
-  /// 没有编号的再按标题、年份识别（见 `resolve`），卡片据此决定按下打开详情页还是直接播放。
-  /// 还没读到、识别请求失败的不写，按下时现读；读不到的服务器保留上一次的结果。
-  private func loadLibraryLinks(
-    _ latestByServer: [String: [MediaServerPlayItem]], catalog: PlaybackServerCatalog, session: APIServiceSessionSnapshot
-  ) {
+  /// 「最近添加」每次读到列表后，各台服务器的卡片一起重读。
+  private func loadLatestLinks(_ latestByServer: [String: [MediaServerPlayItem]], catalog: PlaybackServerCatalog) {
     libraryLinksTask?.cancel()
-    let playableServers = catalog.playableNames
-    let requests: [(server: String, items: [String: MediaServerPlayItem])] = latestByServer.compactMap { server, items in
-      var byID: [String: MediaServerPlayItem] = [:]
-      for item in items {
-        guard
-          let id = Self.inAppPlaybackItemID(
-            item, server: server, playableServers: playableServers,
-            canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
-            backendVersion: apiService.backendVersion)
-        else { continue }
-        byID[id] = item
-      }
-      return byID.isEmpty ? nil : (server, byID)
-    }
-    guard !requests.isEmpty else { return }
-    let coordinator = apiService.sessionScope.playbackCoordinator
     libraryLinksTask = Task { [weak self] in
-      for request in requests {
-        guard let server = catalog.playableServer(named: request.server) else { continue }
-        let raw = await coordinator.libraryItemLinks(server: server, itemIDs: Array(request.items.keys))
-        guard let self, !Task.isCancelled else { return }
-        guard let raw else { continue }
-        var links: [String: ResolvedLibraryLink] = [:]
-        await withTaskGroup(of: (String, ResolvedLibraryLink?).self) { group in
-          for (id, link) in raw {
-            guard let item = request.items[id] else { continue }
-            group.addTask { (id, await self.resolveLink(link, for: item)) }
-          }
-          for await (id, link) in group { links[id] = link }
-        }
-        guard !Task.isCancelled, self.apiService.isSessionUnchanged(from: session) else { return }
-        var next = self.libraryLinks.filter { !$0.key.hasPrefix("\(request.server)|") }
-        for (id, link) in links { next[Self.itemKey(server: request.server, itemID: id)] = link }
-        self.libraryLinks = next
-        self.refreshPosterFallbacks(on: request.server)
+      for (name, items) in latestByServer {
+        guard let server = catalog.playableServer(named: name) else { continue }
+        await self?.loadLibraryLinks(for: items, on: server)
       }
     }
   }
 
-  /// 读到的条目链接连同来历：条目自己带 TMDB 编号的算已确认，按标题识别出来的不算。识别请求失败时为 nil。
-  private func resolveLink(_ raw: LibraryItemLink, for item: MediaServerPlayItem) async -> ResolvedLibraryLink? {
-    guard let link = await resolve(raw, for: item) else { return nil }
-    // 条目自己带着 TMDB 编号才算确认；`.libraryOnly` 按同名识别出来的编号不算。
-    if case .detail = raw { return ResolvedLibraryLink(link: link, isConfirmedByItem: true) }
-    return ResolvedLibraryLink(link: link, isConfirmedByItem: false)
+  /// 这个库的服务器当前怎么连；不能在应用内播放，或同名配置已经改指别的服务器时为 nil。
+  func playableServer(for server: MediaLibraryServer) -> PlaybackServer? {
+    guard let current = mediaCatalog?.playableServer(named: server.name), current.destination == server.destination
+    else { return nil }
+    return current
   }
 
-  /// 条目上没有 TMDB 编号时按标题、年份识别（结果在会话里记住，见 `APIService.cachedRecognizedTmdbId`）：
-  /// 识别出来就打开那部片的详情页，认不出才直接播放。识别请求失败时为 nil（不知道）。
-  private func resolve(_ link: LibraryItemLink, for item: MediaServerPlayItem) async -> LibraryItemLink? {
-    guard link == .libraryOnly else { return link }
-    do {
-      guard
-        let tmdbID = try await apiService.cachedRecognizedTmdbId(
-          title: item.title, year: item.subtitle, type: item.type,
-          origin: Self.recognitionOrigin(title: item.title, year: item.subtitle, type: item.type))
-      else { return .libraryOnly }
-      return .detail(tmdbID: tmdbID, mediaType: item.type ?? "")
-    } catch {
-      return nil
+  /// 列表只批量读取媒体服务器的元数据，不按标题搜索。
+  @discardableResult
+  func loadLibraryLinks(for items: [MediaServerPlayItem], on server: PlaybackServer) async -> Bool {
+    guard !Task.isCancelled, apiService.accessPolicy.canViewDetails,
+      mediaCatalog?.playableServer(named: server.name)?.destination == server.destination else { return false }
+    let cards = items.compactMap { item -> (id: String, item: MediaServerPlayItem)? in
+      guard item.playbackKind != .episode, let id = inAppPlaybackItemID(item, server: server.name) else { return nil }
+      return (id, item)
     }
+    if cards.isEmpty { return true }
+    return await cardResolver.preload(cards, on: server)
+  }
+
+  /// SwiftUI 的卡片任务只取消自己提交的这一轮，避免旧卡失焦时取消新卡的工作。
+  func focusCard(
+    _ item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination?, resume: Bool = false
+  ) async {
+    guard !item.isCollection, !Task.isCancelled, apiService.isValid,
+      let destination = mediaServerDestination(named: server), origin == nil || origin == destination else { return }
+    let coordinator = apiService.sessionScope.playbackCoordinator
+    guard coordinator.isCurrentDestination(destination) else { return }
+    var target: PlaybackTarget?
+    if resume, case .play(let playback) = continueWatchingAction(for: item, server: server) {
+      target = playback
+    }
+    var recognize: LibraryCardFocusScheduler.OnDwell?
+    if cardResolver.canAutoRecognize {
+      recognize = { [weak self] media in
+        guard let self else { return }
+        if resume, media?.knownWorkID == nil, !self.needsResumeArtwork(item, server: server) { return }
+        _ = try? await self.resolveCard(
+          item, server: server, origin: destination, resume: resume, trigger: .focus(media))
+      }
+    }
+    guard let task = coordinator.focusCard(target, onDwell: recognize) else { return }
+    await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+  }
+
+  /// 长按始终允许复查，且只更新这张卡的结果，不触发播放。
+  func recognizeManually(
+    _ item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination?, resume: Bool = false,
+    attempt: MediaActionAttempt? = nil
+  ) async throws -> Bool {
+    try await resolveCard(
+      item, server: server, origin: origin, resume: resume, trigger: .manual(attempt)).link.tmdbID != nil
+  }
+
+  private func resolveCard(
+    _ item: MediaServerPlayItem, server name: String, origin: PlaybackServer.Destination?,
+    resume: Bool = false, trigger: LibraryCardResolver.Trigger
+  ) async throws -> LibraryCardResolver.Result {
+    guard let server = mediaCatalog?.server(named: name), origin == nil || server.destination == origin
+    else { throw CancellationError() }
+    let usesServerIdentity = resume || (item.playbackKind == .episode && trigger.isExplicit)
+    let id = usesServerIdentity ? serverItemID(item, server: name) : inAppPlaybackItemID(item, server: name)
+    let result = try await cardResolver.resolve(item, on: server, itemID: id, resume: resume, trigger: trigger)
+    if resume, needsResumeArtwork(item, server: name), let id = result.link.tmdbID {
+      loadContinueWatchingPosterFallback(for: item, server: name, tmdbID: id)
+    }
+    return result
+  }
+
+  private func needsResumeArtwork(_ item: MediaServerPlayItem, server: String) -> Bool {
+    item.image?.nilIfBlank == nil || continueWatchingPosterFallbacks.contains(Self.itemKey(server: server, itemID: item.id))
   }
 
   private static func itemKey(server: String, itemID: String) -> String { "\(server)|\(itemID)" }
 
-  /// 这张卡对应的条目按下做什么；还没读到或不能在应用内播放时为 nil。
-  func libraryLink(for item: MediaServerPlayItem, server: String) -> LibraryItemLink? {
-    inAppPlaybackItemID(item, server: server).flatMap { libraryLinks[Self.itemKey(server: server, itemID: $0)]?.link }
+  func hasConfirmedLink(for item: MediaServerPlayItem, server: String) -> Bool {
+    guard let id = serverItemID(item, server: server) else { return false }
+    return cardResolver.link(for: item, server: server, playableID: id)?.isConfirmedByItem == true
   }
 
-  /// 没跳到媒体服务器 App 时，这张卡按下是不是直接播放：条目没有 TMDB 编号、按标题也识别不出，MoviePilot 没有它的详情页。
+  /// 这张卡对应的条目按下做什么；还没读到或不能在应用内播放时为 nil。
+  func libraryLink(for item: MediaServerPlayItem, server: String) -> LibraryItemLink? {
+    guard inAppPlaybackItemID(item, server: server) != nil else { return nil }
+    return posterLink(for: item, server: server)
+  }
+
+  /// 「最近添加」没有详情权限或认不出作品时，可播条目直接起播。
   func playsDirectly(_ item: MediaServerPlayItem, server: String) -> Bool {
-    libraryLink(for: item, server: server) == .libraryOnly
+    guard libraryPlaybackTarget(for: item, server: server, destination: mediaServerDestination(named: server)) != nil
+    else { return false }
+    return !apiService.accessPolicy.canViewDetails || libraryLink(for: item, server: server) == .libraryOnly
   }
 
   /// 「继续观看」卡片按下做什么。
@@ -690,6 +778,7 @@ class HomeViewModel: ObservableObject {
   /// 这一行就是接着看，所以能在应用内播放时直接续播，不经过详情页。不能应用内播放时，支持深链的服务器
   /// 跳到它自己的 App（同 Web），不支持深链的打开 MoviePilot 详情页。
   func continueWatchingAction(for item: MediaServerPlayItem, server: String) -> ContinueWatchingAction {
+    if needsDetailFallback(item, server: server) { return .detail }
     if let itemID = inAppPlaybackItemID(item, server: server),
       let destination = mediaServerDestination(named: server)
     {
@@ -699,42 +788,26 @@ class HomeViewModel: ObservableObject {
           ? .serverEpisode(serverName: server, itemID: itemID, destination: destination)
           : .serverItem(serverName: server, itemID: itemID, destination: destination, fileOnly: true))
     }
-    return Self.supportsMediaLibraryDeepLink(serverType: item.server_type) ? .openInServerApp : .detail
+    return canOpenMediaLibrary(item) ? .openInServerApp : .detail
   }
 
-  /// 首页「继续观看」聚焦停留后预热这一张：只有按下会走应用内播放的卡片预热，其余停掉计时。
-  func focusContinueWatchingPrewarm(_ item: MediaServerPlayItem, server: String) {
-    let coordinator = apiService.sessionScope.playbackCoordinator
-    guard case .play(let target) = continueWatchingAction(for: item, server: server) else {
-      coordinator.focusPrewarm(nil)
-      return
-    }
-    coordinator.focusPrewarm(target)
-  }
-
-  /// 焦点移走、页面不可见或行消失：停掉还没到点的预热计时。
-  func cancelContinueWatchingPrewarm() {
-    apiService.sessionScope.playbackCoordinator.focusPrewarm(nil)
-  }
-
-  /// 「继续观看」条目识别用的媒体信息：优先按服务器上的外部编号认出是哪部片（电影用条目自己的，
-  /// 单集用所属整剧的），读不到再按标题、年份识别——同名不同年的剧不会认错。
-  /// 退回按标题时，剧集的副标题是季集和集名，不能当年份（见 `ContinueWatchingDisplay.mediaInfo`）。
-  /// **期间换了账号返回 nil，调用方必须终止整个操作**：不能拿旧账号的媒体标题向新会话发识别请求。
-  /// 身份读不到（服务器没配置、条目不在、认不出）才退回按标题，两者不是一回事。
-  func continueWatchingMediaInfo(
-    for item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination? = nil
+  /// 优先使用服务器确认的作品身份，其次是服务器片名，最后才退回卡片片名。
+  func mediaServerSearchInfo(
+    for item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination? = nil, resume: Bool = true
   ) async -> MediaInfo? {
-    let byTitle = ContinueWatchingDisplay.mediaInfo(
-      title: item.title, type: item.type, subtitle: item.subtitle)
-    guard let itemID = trimmedNonEmpty([item.item_id?.value]),
+    let input = LibraryRecognitionInput(item, resume: resume)
+    let byTitle = MediaInfo(title: input.title, type: input.type, year: input.year)
+    guard let itemID = serverItemID(item, server: server),
       let destination = origin ?? mediaServerDestination(named: server)
     else { return byTitle }
     let snapshot = apiService.sessionSnapshot()
-    let identified = await apiService.sessionScope.playbackCoordinator.resumeItemIdentity(
+    let work = await apiService.sessionScope.playbackCoordinator.lookupServerWork(
       serverName: server, itemID: itemID, destination: destination)
     guard apiService.isSessionUnchanged(from: snapshot) else { return nil }
-    return identified ?? byTitle
+    if let identity = work?.identity { return identity }
+    guard let work, let title = work.title else { return byTitle }
+    let year = title == byTitle.resourceSearchTitle && work.type == input.type ? input.year : nil
+    return MediaInfo(title: title, type: work.type, year: year)
   }
 
   /// 「继续观看」条目没有应用内播放、这台服务器也不支持跳转时，打开它的详情页。
@@ -744,17 +817,24 @@ class HomeViewModel: ObservableObject {
     source: MediaActionSource?
   ) async -> MediaInfo? {
     guard source?.isCurrent ?? true, apiService.requireDetailAccess() else { return nil }
-    if trimmedNonEmpty([item.item_id?.value]) == nil {
-      let byTitle = ContinueWatchingDisplay.mediaInfo(
-        title: item.title, type: item.type, subtitle: item.subtitle)
-      return await handler.getTMDBJumpTarget(for: byTitle, source: source)
-    }
     let attempt = handler.beginRecognition(source: source)
     defer { handler.endRecognition(attempt) }
-    guard attempt.canPublish else { return nil }
-    let info = await continueWatchingMediaInfo(for: item, server: server, origin: origin)
-    guard let info, attempt.canPublish else { return nil }
-    return await handler.getTMDBJumpTarget(for: info, source: source, attempt: attempt)
+    do {
+      let result = try await resolveCard(item, server: server, origin: origin, resume: true, trigger: .detail(attempt))
+      guard case .detail(let id, let type) = result.link else {
+        handler.showTMDBNotFoundAlert = true
+        return nil
+      }
+      let info = result.isConfirmedByItem
+        ? MediaInfo(tmdb_id: id, source: "themoviedb", title: item.title, type: type)
+        : ContinueWatchingDisplay.mediaInfo(title: item.title, type: item.type, subtitle: item.subtitle)
+      return await handler.getTMDBJumpTarget(for: info, targetTmdbId: id, source: source, attempt: attempt)
+    } catch is CancellationError {
+      return nil
+    } catch {
+      handler.reportRecognitionFailure(attempt)
+      return nil
+    }
   }
 
   /// 「最近添加」卡片按下（没跳到媒体服务器 App 时）去哪里。
@@ -771,107 +851,75 @@ class HomeViewModel: ObservableObject {
     for item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination? = nil, using handler: MediaActionHandler,
     source: MediaActionSource?
   ) async -> CardDestination? {
-    guard source?.isCurrent ?? true, apiService.requireDetailAccess() else { return nil }
-    var ownedAttempt: MediaActionAttempt?
-    defer {
-      if let ownedAttempt { handler.endRecognition(ownedAttempt) }
-    }
-    let snapshot = apiService.sessionSnapshot()
-    // 识别期间目录可能换服。播放线索始终属于原卡，Plex 的 raw_id 只用于跳转。
+    guard source?.isCurrent ?? true else { return nil }
     let destination = origin ?? mediaServerDestination(named: server)
-    let hint = inAppPlaybackItemID(item, server: server).map {
-      MediaServerItemRef(itemID: $0, server: server, origin: destination.map(LibraryItemOrigin.server) ?? .unconfirmed)
-    }
-    if let itemID = hint?.itemID, destination == mediaServerDestination(named: server) {
-      let key = Self.itemKey(server: server, itemID: itemID)
-      var resolved = libraryLinks[key]
-      if resolved == nil {
-        ownedAttempt = handler.beginRecognition(source: source)
-        guard ownedAttempt?.canPublish == true else { return nil }
-        var hasEntry = false
-        var fresh: ResolvedLibraryLink?
-        guard let target = mediaCatalog?.playableServer(named: server) else { return nil }
-        if let raw = await apiService.sessionScope.playbackCoordinator.libraryItemLinks(
-          server: target, itemIDs: [itemID])?[itemID]
-        {
-          hasEntry = true
-          fresh = await resolveLink(raw, for: item)
-        }
-        guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
-          mediaCatalog?.playableServer(named: server) == target
-        else { return nil }
-        if let stored = libraryLinks[key] {
-          // 等待期间读列表已经写好了这张卡：沿用它，不拿这次的结果覆盖整份列表的结论。
-          resolved = stored
-        } else if let fresh {
-          // 只记下确定的结果；识别请求失败的这次照样直接播放（打不开详情页，至少能看），下次再识别。
-          libraryLinks[key] = fresh
-          resolved = fresh
-        } else if hasEntry {
-          resolved = ResolvedLibraryLink(link: .libraryOnly, isConfirmedByItem: false)
-        }
-        guard ownedAttempt?.canPublish == true else { return nil }
-      }
-      switch resolved?.link {
-      case .detail(let tmdbID, let mediaType):
-        let typed = MediaInfo(title: item.title, type: mediaType, year: item.subtitle)
-        var target = MediaActionHandler.tmdbJumpTarget(for: typed, tmdbId: tmdbID)
-        // 只有 TMDB 编号来自条目自己的外部编号时，卡片链接才确认指向当前作品；
-        // 按同名识别出来的编号要等详情页核对服务器和条目。
-        target.libraryItemHint = hint
-        target.libraryJumpSnapshot = Self.libraryJumpSnapshot(
-          for: item, server: server, confirmedByNavigation: resolved?.isConfirmedByItem == true)
-        if resolved?.isConfirmedByItem != true {
-          // 编号按片名识别出来：详情页按年份核对，明显不是同一部的记进反向缓存。
-          // 片名写明了季号（「某剧 第二季」）时按那一季核对，和其他入口一致。
-          target.nameRecognitionCheck = NameRecognitionCheck(
-            origin: Self.recognitionOrigin(title: item.title, year: item.subtitle, type: mediaType),
-            originYear: item.subtitle,
-            originSeason: MediaTitleMatching.sourceSeason(
-              title: item.title, season: nil, isTV: MediaTitleMatching.mediaKind(mediaType) == "tv",
-              year: item.subtitle),
-            tmdbID: tmdbID, tmdbType: mediaType)
-        }
-        return .detail(target)
-      case .libraryOnly:
-        guard let destination else { return nil }
-        return .play(.serverItem(
-          serverName: server, itemID: itemID, destination: destination, fileOnly: item.type == "电影"))
-      case nil:
-        break
-      }
-    }
-    let info = MediaInfo(title: item.title, type: item.type, year: item.subtitle)
-    guard var target = await handler.getTMDBJumpTarget(
-      for: info, source: source, attempt: ownedAttempt)
-    else {
+    let playback = libraryPlaybackTarget(for: item, server: server, destination: destination)
+    if !apiService.accessPolicy.canViewDetails, let playback { return .play(playback) }
+    guard apiService.requireDetailAccess() else { return nil }
+    let attempt = handler.beginRecognition(source: source)
+    defer { handler.endRecognition(attempt) }
+    let resolved: LibraryCardResolver.Result
+    do {
+      let trigger: LibraryCardResolver.Trigger = playback == nil ? .detail(attempt) : .press(attempt)
+      resolved = try await resolveCard(item, server: server, origin: destination, trigger: trigger)
+    } catch is CancellationError {
+      return nil
+    } catch {
+      if let playback { return .play(playback) }
+      handler.reportRecognitionFailure(attempt)
       return nil
     }
-    // 服务器暂时读不到时也带上这份文件：MoviePilot 还没同步到它、之后服务器恢复时，详情页仍能播放（起播前按编号核对）。
-    // 这条目标可能是按同名识别出来的，卡片链接要等详情页核对服务器和条目后才能采用。
-    target.libraryItemHint = hint
-    target.libraryJumpSnapshot = Self.libraryJumpSnapshot(for: item, server: server, confirmedByNavigation: false)
-    return .detail(target)
+    switch resolved.link {
+    case .detail(let tmdbID, let mediaType):
+      // 详情页核对出认错时按这里的片名和年份记，要和识别时用的一致。
+      let input = LibraryRecognitionInput(item)
+      let typed = MediaInfo(title: input.title, type: mediaType, year: input.year)
+      guard var target = await handler.getTMDBJumpTarget(
+        for: typed, targetTmdbId: tmdbID, source: source, attempt: attempt) else { return nil }
+      // 单集文件可直接播放，但其编号不能用来定位整剧。
+      if item.playbackKind != .episode {
+        if let file = playback?.serverFile, let destination {
+          target.libraryItemHint = MediaServerItemRef(itemID: file.itemID, server: file.server, origin: .server(destination))
+        }
+        target.libraryJumpSnapshot = libraryJumpSnapshot(
+          for: item, server: server, confirmedByNavigation: resolved.isConfirmedByItem)
+      }
+      if resolved.isConfirmedByItem { target.nameRecognitionCheck = nil }
+      return .detail(target)
+    case .libraryOnly:
+      if let playback { return .play(playback) }
+      handler.showTMDBNotFoundAlert = true
+      return nil
+    }
+  }
+
+  private func libraryPlaybackTarget(
+    for item: MediaServerPlayItem, server: String, destination: PlaybackServer.Destination?
+  ) -> PlaybackTarget? {
+    guard let destination, let id = inAppPlaybackItemID(item, server: server) else { return nil }
+    if item.playbackKind == .episode {
+      return .serverEpisode(serverName: server, itemID: id, destination: destination)
+    }
+    return .serverItem(serverName: server, itemID: id, destination: destination, fileOnly: item.playbackKind == .movie)
   }
 
   /// 卡片跳转快照：编号优先 `item_id`，没有时用 Plex 的 `raw_id`。卡片链接只有能解析成条目深链时才算，
   /// 裸 `plex://` 只打开 App 首页，不能当成条目链接。
-  static func libraryJumpSnapshot(
+  func libraryJumpSnapshot(
     for item: MediaServerPlayItem, server: String, confirmedByNavigation: Bool
   ) -> LibraryJumpSnapshot? {
-    guard
-      let itemID = trimmedNonEmpty([item.item_id?.value])
-        ?? trimmedNonEmpty([item.raw_id?.value])
+    guard canReadMediaRows,
+      let itemID = item.playbackItemID ?? trimmedNonEmpty([item.item_id?.value, item.raw_id?.value])
     else { return nil }
     var appLink: URL?
     if case .url(let url) = MediaLibraryAppLink.resolve(
-      serverType: item.server_type, link: item.link, itemID: item.item_id?.value,
+      serverType: item.serverType, link: item.link, itemID: item.item_id?.value,
       serverID: item.server_id?.value, rawID: item.raw_id?.value)
     {
       appLink = url
     }
     return LibraryJumpSnapshot(
-      server: server, serverType: item.server_type, itemID: itemID,
+      server: server, serverType: item.serverType, itemID: itemID,
       appLink: appLink, isConfirmedByNavigation: confirmedByNavigation)
   }
 
@@ -888,10 +936,7 @@ class HomeViewModel: ObservableObject {
     return posterFallbacks.url(for: key).map { .fixed($0) }
   }
 
-  /// 海报读不出来（媒体服务器上没有封面，或者图片读不到）时改用这部片的 TMDB 海报：TMDB 编号按读列表时读到、识别到的
-  /// （见 `libraryLinks`），不知道时按标题、年份识别；确认没有 TMDB 编号的不找。识别结果和海报路径都在会话里记住
-  /// （`APIService.cachedRecognizedTmdbId`、`cachedTmdbPosterPath`），请求失败的下次再找。
-  /// `server` 是卡片所在的服务器（建卡片时取），不用回调到达时选中的：条目 ID 只在它自己的服务器上有意义。
+  /// 缺图只用已有编号或历史匹配。批量编号和聚焦识别发布后都会补齐待取的图。
   @discardableResult
   func loadPosterFallback(for item: MediaServerPlayItem, server: String) -> Task<Void, Never>? {
     let key = Self.itemKey(server: server, itemID: item.id)
@@ -901,7 +946,8 @@ class HomeViewModel: ObservableObject {
     let snapshot = apiService.sessionSnapshot()
     return Task { [weak self] in
       guard let self else { return }
-      let path = await self.tmdbPosterPath(for: item, link: link)
+      let artwork = await self.artworkLink(for: identity, resume: false)
+      let path = await self.tmdbPosterPath(for: item, link: artwork)
       guard self.apiService.isSessionUnchanged(from: snapshot) else { return }
       // 只有新路径能解析出有效海报地址时才替换；TMDb 编号还没读到（link 为 nil）时找失败，
       // 将之前按别的身份找到的路径和地址一起保留，避免混用无效路径与旧地址。
@@ -921,25 +967,27 @@ class HomeViewModel: ObservableObject {
     }
   }
 
-  /// 「最近添加」补图请求的身份：条目所在服务器、条目本身和读到的 TMDB 编号或只能直接播放（nil 表示还没读到）。
-  /// 只按服务器和编号比较：条目刷新（进度等字段变化）不算身份变化，不重找。
+  /// 海报和剧照按服务器、条目和已有作品编号区分。
+  /// 标题和年份影响历史匹配，单纯刷新播放进度不重找。
   private struct PosterRequestIdentity: Equatable {
     let item: MediaServerPlayItem
     let server: String
     let link: LibraryItemLink?
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-      lhs.server == rhs.server && lhs.link == rhs.link
+      lhs.server == rhs.server && lhs.link == rhs.link && lhs.item.playbackItemID == rhs.item.playbackItemID
+        && lhs.item.title == rhs.item.title && lhs.item.type == rhs.item.type && lhs.item.subtitle == rhs.item.subtitle
     }
   }
 
-  /// 卡片对应条目在 `libraryLinks` 里的身份；不能在应用内播放或还没读到时为 nil。
-  private func posterLink(for item: MediaServerPlayItem, server: String) -> LibraryItemLink? {
-    Self.inAppPlaybackItemID(
-      item, server: server, playableServers: inAppPlayableServers,
-      canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
-      backendVersion: apiService.backendVersion
-    ).flatMap { libraryLinks[Self.itemKey(server: server, itemID: $0)]?.link }
+  private func posterLink(for item: MediaServerPlayItem, server: String, resume: Bool = false) -> LibraryItemLink? {
+    cardResolver.link(for: item, server: server, playableID: serverItemID(item, server: server), resume: resume)?.link
+  }
+
+  private func artworkLink(for request: PosterRequestIdentity, resume: Bool) async -> LibraryItemLink? {
+    if let link = request.link { return link }
+    guard let server = mediaCatalog?.server(named: request.server) else { return nil }
+    return await cardResolver.savedArtworkLink(for: request.item, on: server, resume: resume)
   }
 
   /// `server` 上的条目身份读到或变了以后，对报过缺图、当时身份不同的卡片按新身份重找海报。
@@ -948,27 +996,16 @@ class HomeViewModel: ObservableObject {
       guard posterLink(for: request.item, server: server) != request.link else { continue }
       loadPosterFallback(for: request.item, server: server)
     }
+    for request in continueWatchingPosterFallbacks.identities where request.server == server {
+      guard let id = posterLink(for: request.item, server: server, resume: true)?.tmdbID,
+        id != request.link?.tmdbID else { continue }
+      loadContinueWatchingPosterFallback(for: request.item, server: server, tmdbID: id)
+    }
   }
 
   private func tmdbPosterPath(for item: MediaServerPlayItem, link: LibraryItemLink?) async -> String? {
-    let tmdbID: Int?
-    var mediaType = item.type
-    switch link {
-    case .detail(let id, let type):
-      tmdbID = id
-      mediaType = type
-    case .libraryOnly:
-      return nil
-    case nil:
-      tmdbID = (try? await apiService.cachedRecognizedTmdbId(
-        title: item.title, year: item.subtitle, type: item.type,
-        origin: Self.recognitionOrigin(title: item.title, year: item.subtitle, type: item.type)))
-        ?? nil
-    }
-    guard let tmdbID, !Task.isCancelled,
-      let path = (try? await apiService.cachedTmdbPosterPath(tmdbID: tmdbID, type: mediaType)) ?? nil
-    else { return nil }
-    return path
+    guard case .detail(let tmdbID, let type) = link, !Task.isCancelled else { return nil }
+    return try? await apiService.cachedTmdbPosterPath(tmdbID: tmdbID, type: type.nilIfBlank ?? item.type)
   }
 
   // MARK: - 「继续观看」的补图
@@ -989,23 +1026,19 @@ class HomeViewModel: ObservableObject {
     return continueWatchingPosterFallbacks.url(for: key).map { .fixed($0) }
   }
 
-  /// 剧照读不出来（媒体服务器上没有封面，或者图片读不到）时改用这部片在详情页顶部那张 TMDB 背景图
-  /// （`backdrop_path`，16:9，与详情页 Hero 同一张）：识别输入与详情、搜索入口的标题兜底档相同
-  /// （`ContinueWatchingDisplay.mediaInfo`，剧集的季集和集名不会当成年份）。识别结果和图片路径都在会话里记住
-  /// （`APIService.cachedRecognizedTmdbId`、`cachedTmdbBackdropPath`），请求失败的下次再找。
-  /// 按标题识别存在同名不同年的风险（只影响补的图，不影响播放），换来不必为每张卡读一次媒体服务器身份。
-  /// `server` 是卡片所在的服务器（建卡片时取），不用回调到达时选中的：条目 ID 只在它自己的服务器上有意义。
-  func loadContinueWatchingPosterFallback(for item: MediaServerPlayItem, server: String) {
+  /// 剧照与普通海报共用已有作品编号和历史结果。单集编号不能作为整剧编号。
+  func loadContinueWatchingPosterFallback(for item: MediaServerPlayItem, server: String, tmdbID: Int? = nil) {
     let key = Self.itemKey(server: server, itemID: item.id)
-    let info = ContinueWatchingDisplay.mediaInfo(
-      title: item.title, type: item.type, subtitle: item.subtitle)
-    let identity = ContinueWatchingPosterIdentity(
-      title: info.title ?? "", year: info.year, type: info.type)
+    let type = LibraryRecognitionInput(item, resume: true).type
+    let link = tmdbID.map { LibraryItemLink.detail(tmdbID: $0, mediaType: type ?? "") }
+      ?? posterLink(for: item, server: server, resume: true)
+    if link == nil, continueWatchingPosterFallbacks.contains(key) { return }
+    let identity = PosterRequestIdentity(item: item, server: server, link: link)
     guard let ticket = continueWatchingPosterFallbacks.beginLoad(key: key, identity: identity) else { return }
     let snapshot = apiService.sessionSnapshot()
     Task { [weak self] in
-      guard let self else { return }
-      let path = await self.tmdbBackdropPath(for: identity)
+      guard let self, let id = await self.artworkLink(for: identity, resume: true)?.tmdbID else { return }
+      let path = try? await self.apiService.cachedTmdbBackdropPath(tmdbID: id, type: type)
       guard self.apiService.isSessionUnchanged(from: snapshot) else { return }
       // 与详情页 Hero 用同一个 URL（original）：开启全局图片缓存时共用 MP 服务端缓存，否则两边都直连 TMDB；
       // 客户端由 DownsamplingImageProcessor 按卡片尺寸缩放。
@@ -1018,28 +1051,13 @@ class HomeViewModel: ObservableObject {
     }
   }
 
-  /// 「继续观看」补图用的识别输入。剧集的副标题是季集和集名，不能当年份。
-  private struct ContinueWatchingPosterIdentity: Equatable {
-    let title: String
-    let year: String?
-    let type: String?
-  }
-
-  private func tmdbBackdropPath(for identity: ContinueWatchingPosterIdentity) async -> String? {
-    guard
-      let tmdbID = (try? await apiService.cachedRecognizedTmdbId(
-        title: identity.title, year: identity.year, type: identity.type,
-        origin: Self.recognitionOrigin(title: identity.title, year: identity.year, type: identity.type)))
-        ?? nil,
-      !Task.isCancelled,
-      let path = (try? await apiService.cachedTmdbBackdropPath(tmdbID: tmdbID, type: identity.type)) ?? nil
-    else { return nil }
-    return path
-  }
-
   /// 该服务器类型是否已知支持在 tvOS 打开媒体库深链（静态能力，不依赖具体链接）
   static func supportsMediaLibraryDeepLink(serverType: MediaServerType?) -> Bool {
     MediaLibraryAppLink.isSupported(serverType: serverType)
+  }
+
+  func canOpenMediaLibrary(_ item: MediaServerPlayItem) -> Bool {
+    canReadMediaRows && Self.supportsMediaLibraryDeepLink(serverType: item.serverType)
   }
 
   func openMediaItem(
@@ -1047,8 +1065,9 @@ class HomeViewModel: ObservableObject {
     using openURL: OpenURLAction,
     onFailure: @escaping (String) -> Void
   ) {
+    guard canReadMediaRows else { return }
     let outcome = MediaLibraryAppLink.resolve(
-      serverType: item.server_type, link: item.link, itemID: item.item_id?.value,
+      serverType: item.serverType, link: item.link, itemID: item.item_id?.value,
       serverID: item.server_id?.value, rawID: item.raw_id?.value)
     switch outcome {
     case .url(let url), .appOnly(let url):
@@ -1078,6 +1097,7 @@ struct ImageFallbackStore<Identity: Equatable> {
   private var paths: [String: String] = [:]
   private var nextSerial = 0
 
+  func contains(_ key: String) -> Bool { requests[key] != nil }
   func url(for key: String) -> URL? { urls[key] }
   func path(for key: String) -> String? { paths[key] }
 

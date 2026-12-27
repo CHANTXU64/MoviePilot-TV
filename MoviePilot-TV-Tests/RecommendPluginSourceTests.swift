@@ -4,16 +4,24 @@ import XCTest
 
 @MainActor
 final class RecommendPluginSourceTests: XCTestCase {
+  private nonisolated static let configKey = AccountPreferenceID.recommendVisibility.storageKey(
+    profileKey: "http://recommend-plugin.local|user:501")
+
+  private var storedConfig: [String: Bool]? {
+    guard let data = UserDefaults.standard.data(forKey: Self.configKey) else { return nil }
+    return try? JSONDecoder().decode([String: Bool].self, from: data)
+  }
+
   override func setUp() {
     super.setUp()
-    UserDefaults.standard.removeObject(forKey: RecommendViewModel.localConfigKey)
+    UserDefaults.standard.removeObject(forKey: Self.configKey)
     RecommendPluginURLProtocol.reset()
     XCTAssertTrue(APIService.installURLProtocolForTesting(RecommendPluginURLProtocol.self))
   }
 
   override func tearDown() {
     APIService.removeURLProtocolForTesting(RecommendPluginURLProtocol.self)
-    UserDefaults.standard.removeObject(forKey: RecommendViewModel.localConfigKey)
+    UserDefaults.standard.removeObject(forKey: Self.configKey)
     super.tearDown()
   }
 
@@ -75,11 +83,9 @@ final class RecommendPluginSourceTests: XCTestCase {
     XCTAssertEqual(viewModel.enableConfig["recommend/tmdb_trending"], false)
     XCTAssertFalse(viewModel.filteredShelves.contains { $0.id == "recommend/douban_showing" })
 
-    var config = viewModel.enableConfig
-    config["plugin/a"] = false
-    viewModel.saveEnableConfig(config)
-    XCTAssertEqual(RecommendViewModel.storedEnableConfig()?["plugin/a"], false)
-    XCTAssertEqual(RecommendViewModel.storedEnableConfig()?["plugin/b"], true)
+    viewModel.setShelfEnabled(false, for: "plugin/a")
+    XCTAssertEqual(storedConfig, ["recommend/tmdb_trending": false, "plugin/a": false])
+    XCTAssertEqual(viewModel.enableConfig["plugin/b"], true, "未编辑的插件保持默认显示，不额外落盘")
 
     let reopened = RecommendViewModel(selectShelf: false, apiService: service)
     await reopened.refreshSources(selectShelf: false)
@@ -121,9 +127,7 @@ final class RecommendPluginSourceTests: XCTestCase {
     XCTAssertEqual(viewModel.selectedShelf?.id, "plugin/custom")
     XCTAssertEqual(viewModel.paginator?.items.count, 1)
 
-    var config = viewModel.enableConfig
-    config["plugin/custom"] = false
-    viewModel.saveEnableConfig(config)
+    viewModel.setShelfEnabled(false, for: "plugin/custom")
     viewModel.reloadLocalConfig()
     XCTAssertTrue(viewModel.visibleCategories.isEmpty)
     XCTAssertTrue(viewModel.filteredShelves.isEmpty)
@@ -141,7 +145,7 @@ final class RecommendPluginSourceTests: XCTestCase {
     let service = makeService()
     let settingsModel = RecommendViewModel(selectShelf: false, apiService: service)
     await settingsModel.refreshSources(selectShelf: false)
-    settingsModel.saveEnableConfig(settingsModel.enableConfig)
+    settingsModel.setShelfEnabled(true, for: pluginID)
 
     let pageModel = RecommendViewModel(selectShelf: false, apiService: service)
     let sourceRequested = expectation(description: "来源请求已挂起，尚未返回")
@@ -154,11 +158,9 @@ final class RecommendPluginSourceTests: XCTestCase {
     await fulfillment(of: [sourceRequested], timeout: 3)
     XCTAssertEqual(pageModel.enableConfig[pluginID], true)
 
-    var config = settingsModel.enableConfig
-    config[pluginID] = false
-    settingsModel.saveEnableConfig(config)
-    XCTAssertEqual(RecommendViewModel.storedEnableConfig()?[pluginID], false)
-    XCTAssertEqual(pageModel.enableConfig[pluginID], true)
+    settingsModel.setShelfEnabled(false, for: pluginID)
+    XCTAssertEqual(storedConfig?[pluginID], false)
+    XCTAssertEqual(pageModel.enableConfig[pluginID], false, "同一账号的设置立即同步，不等来源请求结束")
 
     RecommendPluginURLProtocol.releaseSourceResponse()
     await refresh.value
@@ -166,7 +168,7 @@ final class RecommendPluginSourceTests: XCTestCase {
     XCTAssertTrue(pageModel.shelves.contains { $0.id == pluginID })
     XCTAssertEqual(pageModel.enableConfig[pluginID], false)
     XCTAssertFalse(pageModel.filteredShelves.contains { $0.id == pluginID })
-    XCTAssertEqual(RecommendViewModel.storedEnableConfig()?[pluginID], false)
+    XCTAssertEqual(storedConfig?[pluginID], false)
     assertNoWebConfigRequests()
   }
 
@@ -184,9 +186,41 @@ final class RecommendPluginSourceTests: XCTestCase {
     XCTAssertEqual(viewModel.enableConfig["plugin/a"], false)
     XCTAssertEqual(viewModel.enableConfig["plugin/b"], true)
     XCTAssertEqual(viewModel.enableConfig["plugin/c"], true)
-    XCTAssertNil(RecommendViewModel.storedEnableConfig()?["IMDb榜单"])
-    XCTAssertEqual(RecommendViewModel.storedEnableConfig()?["plugin/a"], false)
+    XCTAssertNil(storedConfig?["IMDb榜单"])
+    XCTAssertEqual(storedConfig?["plugin/a"], false)
     XCTAssertEqual(viewModel.filteredShelves.filter { $0.id.hasPrefix("plugin/") }.map(\.id), ["plugin/b", "plugin/c"])
+    assertNoWebConfigRequests()
+  }
+
+  func testPendingOwnerCanReadLegacyTitlesButOnlyVerifiedOwnerRewritesThem() async throws {
+    seedConfig(["旧标题": false])
+    RecommendPluginURLProtocol.setSources("""
+      [{"name":"旧标题","api_path":"plugin/a","type":"Rankings"}]
+      """)
+    let service = makeService()
+    let manager = service.fixtureManager
+    manager.replaceSession(baseURL: service.baseURL, token: service.token, currentUser: service.currentUser,
+      username: nil, password: nil, persist: false, source: .renewal)
+    XCTAssertTrue(service.session.ownership.pending)
+    let page = RecommendViewModel(selectShelf: false, apiService: service)
+    await page.refreshSources(selectShelf: false)
+    XCTAssertEqual(page.enableConfig["plugin/a"], false)
+    XCTAssertEqual(storedConfig, ["旧标题": false])
+    page.setShelfEnabled(true, for: "recommend/tmdb_trending")
+    XCTAssertEqual(storedConfig, ["旧标题": false, "recommend/tmdb_trending": true])
+    XCTAssertEqual(page.enableConfig["plugin/a"], false)
+    manager.replaceSession(baseURL: service.baseURL, token: service.token, currentUser: service.currentUser,
+      username: nil, password: nil, persist: false, source: .probe,
+      check: AccountCheck(owner: .denied(403), settings: GlobalSettings(BACKEND_VERSION: "v3.3.5")))
+    XCTAssertTrue(service.session.canMaintainAccount)
+    await page.refreshSources(selectShelf: false)
+    XCTAssertNil(storedConfig?["旧标题"])
+    XCTAssertEqual(storedConfig?["plugin/a"], false)
+    XCTAssertEqual(storedConfig?["recommend/tmdb_trending"], true)
+    let bad = Data([0, 1])
+    service.accountData.setData(bad, for: .recommendVisibility)
+    await page.refreshSources(selectShelf: false)
+    XCTAssertEqual(service.accountData.data(for: .recommendVisibility), bad)
     assertNoWebConfigRequests()
   }
 
@@ -205,7 +239,7 @@ final class RecommendPluginSourceTests: XCTestCase {
   }
 
   private func seedConfig(_ config: [String: Bool]) {
-    UserDefaults.standard.set(try! JSONEncoder().encode(config), forKey: RecommendViewModel.localConfigKey)
+    UserDefaults.standard.set(try! JSONEncoder().encode(config), forKey: Self.configKey)
   }
 
   private func makeService() -> APIService {

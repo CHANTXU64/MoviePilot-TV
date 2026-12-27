@@ -45,15 +45,15 @@ struct SearchSiteSelectionMenuItems: View {
       options: viewModel.availableSites, id: \.id,
       selected: Binding(
         get: { viewModel.selectedSites ?? [] },
-        set: { viewModel.selectedSites = $0 }
+        set: { viewModel.selectedSites = viewModel.editedSelection($0) }
       ),
       label: { $0.name },
       sectionTitle: "指定站点"
     ) {
       if viewModel.isLoadingSites {
         Text("正在加载站点…")
-      } else if let error = viewModel.siteLoadError {
-        Button("\(error) 重新加载") {
+      } else if !viewModel.hasLoadedSites || viewModel.siteLoadError != nil {
+        Button(viewModel.siteReloadTitle) {
           Task { await viewModel.loadSites() }
         }
       } else if viewModel.availableSites.isEmpty {

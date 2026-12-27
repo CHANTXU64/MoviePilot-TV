@@ -517,6 +517,27 @@ class AppleTVRenewTests(unittest.TestCase):
         self.assertEqual({p.name for p in cache.iterdir()}, {"3.mobileprovision", "4.mobileprovision"})
         self.assertEqual({p.name for p in backup.iterdir()}, {"0.mobileprovision", "1.mobileprovision", "2.mobileprovision"})
 
+    def test_release_build_passes_optimization_overrides_while_debug_omits_them(self):
+        expected = [
+            "ENABLE_CODE_COVERAGE=NO",
+            "CLANG_COVERAGE_MAPPING=NO",
+            "DEPLOYMENT_POSTPROCESSING=YES",
+            "SWIFT_LTO=YES_THIN",
+            "LLVM_LTO=YES_THIN",
+        ]
+        result = self.run_renew()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        release_build = next(c for c in self.calls() if c["tool"] == "xcodebuild" and "build" in c["args"])
+        for setting in expected:
+            self.assertIn(setting, release_build["args"])
+
+        (self.root / "calls.jsonl").write_text("")
+        debug_result = self.run_renew(overrides={"CONFIGURATION": "Debug"})
+        self.assertEqual(debug_result.returncode, 0, debug_result.stdout + debug_result.stderr)
+        debug_build = next(c for c in self.calls() if c["tool"] == "xcodebuild" and "build" in c["args"])
+        for setting in expected:
+            self.assertNotIn(setting, debug_build["args"])
+
 
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("xcodebuild"), "requires Xcode")
 class ProjectBundleIdentifierTests(unittest.TestCase):

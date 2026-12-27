@@ -29,9 +29,9 @@ struct ImageNavigationDestination: View {
             title: routeMedia.title ?? "合集详情",
             collectionId: collectionID,
             imageLifecycle: lifecycle,
+            suggestionName: routeMedia.suggestionName,
             allowsRequests: allowsRequests,
             previewPosterURL: entry.loadingPosterURL,
-            preparedItems: entry.cachedContent?.collectionItems,
             onInitialContentReady: onInitialContentReady
           )
         } else if let preloadTask = navigationCoordinator.preloadTask(for: entry) {
@@ -91,6 +91,9 @@ struct ImageNavigationDestination: View {
 
       case .mediaEpisodes(let request):
         MediaEpisodeGridView(request: request, imageLifecycle: lifecycle, allowsRequests: allowsRequests)
+
+      case .mediaLibrary(let request):
+        MediaLibraryBrowseView(apiService: apiService, request: request, imageLifecycle: lifecycle)
       }
     }
     .environment(\.pageImageLifecycle, lifecycle)

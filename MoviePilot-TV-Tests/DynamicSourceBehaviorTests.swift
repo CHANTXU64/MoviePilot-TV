@@ -58,6 +58,7 @@ final class DynamicSourceBehaviorTests: XCTestCase {
         gridSource,
         [
           ".id(listIdentity.id)",
+          ".focusSection()",
           ".padding(.horizontal, -12)",
         ]
       )
@@ -161,7 +162,7 @@ final class DynamicSourceBehaviorTests: XCTestCase {
         "@EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator"
       )
     )
-    // 三个异步跳转入口：打开详情（最近添加与继续观看共用）、搜索资源、搜索字幕。
+    // 三个异步跳转入口：打开继续观看的详情、搜索资源、搜索字幕。海报卡的打开详情在 `MediaServerPosterCard`。
     XCTAssertEqual(
       homeSource.components(
         separatedBy: "let navigationSource = navigationCoordinator.sourceToken()"
@@ -175,11 +176,26 @@ final class DynamicSourceBehaviorTests: XCTestCase {
           "let navigationSource = navigationCoordinator.sourceToken()",
           "let loadingPosterURL = item.imageURLs(using: apiService).image",
           "Task {",
+          "navigationCoordinator.push(",
+          "target, loadingPosterURL: loadingPosterURL,",
+          "ifCurrent: navigationSource)",
+          "struct MediaServerSearchMenuItems: View",
+        ]
+      )
+    )
+    XCTAssertTrue(
+      containsTokensInOrder(
+        try source("MoviePilot-TV/Views/Components/MediaServerPosterCard.swift"),
+        [
+          "let navigationSource = navigationCoordinator.sourceToken()",
+          "let loadingPosterURL = item.imageURLs(using: apiService).image",
+          "Task {",
           "case .detail(let target):",
           "navigationCoordinator.push(",
           "target, loadingPosterURL: loadingPosterURL,",
           "ifCurrent: navigationSource)",
           "case .play(let target):",
+          "guard navigationCoordinator.isCurrent(navigationSource) else { return }",
         ]
       )
     )
@@ -191,14 +207,25 @@ final class DynamicSourceBehaviorTests: XCTestCase {
           "Button {",
           "let navigationSource = navigationCoordinator.sourceToken()",
           "Task {",
+          "mediaActionHandler.searchResourcesTargetUsingDefaultSites(",
+          "navigationCoordinator.push(request, ifCurrent: navigationSource)",
           "Label(\"搜索资源\"",
         ]
       )
     )
-    // 打开详情（两行共用）、搜索资源（识别成功与退回标题搜索两条）、搜索字幕。
-    XCTAssertEqual(
-      homeSource.components(separatedBy: "ifCurrent: navigationSource").count - 1,
-      4
+    XCTAssertTrue(
+      containsTokensInOrder(
+        homeSource,
+        [
+          "if SubtitleSearchRequest.supportsSubtitleSearch(info) {",
+          "Button {",
+          "let navigationSource = navigationCoordinator.sourceToken()",
+          "Task {",
+          "mediaActionHandler.subtitleSearchRequestUsingDefaultSites(",
+          "navigationCoordinator.push(request, ifCurrent: navigationSource)",
+          "Label(\"搜索字幕\"",
+        ]
+      )
     )
     XCTAssertFalse(homeSource.contains("onTMDBDetail"))
     XCTAssertFalse(homeSource.contains("onSearchResource"))

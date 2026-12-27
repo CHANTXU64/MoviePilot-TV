@@ -186,6 +186,7 @@ struct TorrentFilterBar: View {
   /// 筛选或排序变化后调用，结果页据此重新过滤。
   var onFilterChange: () -> Void
   var onReapplyRules: (() -> Void)? = nil
+  var claimsSortFocus = true
 
   var body: some View {
     ScrollView(.horizontal, showsIndicators: false) {
@@ -216,6 +217,7 @@ struct TorrentFilterBar: View {
         }
         .onChange(of: sortField) { _, _ in onFilterChange() }
         .onChange(of: sortType) { _, _ in onFilterChange() }
+        .claimsInitialFocus(when: claimsSortFocus)
 
         Divider()
           .frame(height: 20)
@@ -297,13 +299,25 @@ struct TorrentFilterBar: View {
 struct TorrentResultsGrid<Item: Identifiable, Card: View>: View {
   let items: [Item]
   var alignment: Alignment = .center
+  var claimsFirstResult = false
   @ViewBuilder var card: (Item) -> Card
   @FocusState private var focusedItem: Item.ID?
+  @Environment(\.initialFocusClaimState) private var claim
+  @Environment(\.scenePhase) private var scenePhase
 
   var body: some View {
     LazyVGrid(columns: [GridItem(.adaptive(minimum: 500, maximum: 600), spacing: 36, alignment: alignment)], spacing: 36) {
       ForEach(items) { item in
         card(item).focused($focusedItem, equals: item.id)
+      }
+    }
+    .background {
+      if claimsFirstResult, let claim, let first = items.first {
+        InitialFocusAction(
+          isEnabled: !claim.hasClaimed && scenePhase == .active,
+          onContentFocus: { claim.hasClaimed = true },
+          action: { focusedItem = first.id }
+        )
       }
     }
     FocusRedirector(isEnabled: !items.isEmpty) { focusedItem = items.last?.id }

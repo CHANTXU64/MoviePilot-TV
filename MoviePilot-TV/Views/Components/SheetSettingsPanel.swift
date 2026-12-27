@@ -125,10 +125,14 @@ struct SheetInfoTag: View {
 
 /// 一排信息标签：小字、灰色，放不下时换行，单项不折行。
 struct SheetInfoTags<Content: View>: View {
+  var horizontalAlignment: HorizontalAlignment = .leading
   @ViewBuilder let content: () -> Content
 
   var body: some View {
-    HFlow(itemSpacing: 24, rowSpacing: 8) {
+    HFlow(
+      horizontalAlignment: horizontalAlignment, verticalAlignment: .center,
+      horizontalSpacing: 24, verticalSpacing: 8
+    ) {
       content()
     }
     .font(.caption2)
