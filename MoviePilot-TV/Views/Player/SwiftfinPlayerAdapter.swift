@@ -571,14 +571,13 @@ final class MediaSession {
     currentItemEnded = true
     // 连按合并期间也已选定要切换的文件，不能让旧段的结束事件抢先接段或退出。
     if case .part = pendingSeek { return }
-    let episodeQueue = queue as? MoviePilotEpisodeQueue
     let nextPart = session.playback.currentPartIndex.flatMap {
       session.item.parts.dropFirst($0 + 1).first
     }
     switch Self.endAction(
       isSwitchingItem: isSwitchingItem, isSeeking: isSeeking, isLiveStream: item.isLiveStream,
       nextItem: queue?.nextItem,
-      canLookUpNext: episodeQueue?.canLookUpNext == true, nextNeedsRecheck: episodeQueue?.nextNeedsRecheck == true,
+      canLookUpNext: queue?.canLookUpNext == true, nextNeedsRecheck: queue?.nextNeedsRecheck == true,
       isExtra: session.isPlayingExtra, loadingParts: session.partLoad != nil,
       nextPartID: nextPart?.id, partsUnavailable: session.item.hasMultipleParts && session.item.parts.isEmpty)
     {
@@ -596,15 +595,15 @@ final class MediaSession {
     case .playPart(let id): switchPlayback(.part(id, .automatic))
     case .playNext(let next): playNewItem(intent: next)
     case .lookUpNext:
-      guard let episodeQueue else { return stop() }
-      lookUpNextAfterEnd(episodeQueue)
+      guard let queue else { return stop() }
+      lookUpNextAfterEnd(queue)
     case .exit: stop()
     }
   }
 
   /// 重新查下一集，查询期间显示加载中；查到就接着播，查不到就退出并说明原因（已是最后一集时不说明）。
   /// 期间用户退出，或手动换了集（`playNewItem` 取消这次查询），结果都丢弃。
-  private func lookUpNextAfterEnd(_ episodeQueue: MoviePilotEpisodeQueue) {
+  private func lookUpNextAfterEnd(_ episodeQueue: any MediaPlayerQueue) {
     isSwitchingItem = true
     nextLookupTask?.cancel()
     let endedItemID = session.item.id
@@ -1034,7 +1033,8 @@ final class MediaSession {
     if playbackState != next {
       playbackState = next
     }
-    segments.updateDuration(runtime?.seconds)
+    // 片段识别与观看进度共用实测片长，保留进度条显示时省略的毫秒以下精度。
+    segments.updateDuration(session.playback.durationSeconds(playerSeconds: enginePlayer.settledDuration))
     // 播放器知道章节时每次都跟上（之后还可能换算到新的时间轴，见 `AetherPlayer.chapters`）；
     // 还不知道时（载入、换音轨或回前台重建中）保留上次的，不闪成按片长分段。换条目时由 `prepareItem` 清空。
     if let chapters = enginePlayer.chapters, embeddedChapters != chapters {

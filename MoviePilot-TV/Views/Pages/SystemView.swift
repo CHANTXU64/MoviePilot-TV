@@ -2327,8 +2327,8 @@ struct SystemView: View {
     case (.playback, .skip(let kind)):
       if let hint = viewModel.trackSettingUnavailableHint { return hint }
       return kind == .intro
-        ? "识别到剧集片头时，连按两下播放键跳过。首集按每季第 1 集计算。"
-        : "进入片尾时，连按两下播放键播放下一集。自动切集可能错过彩蛋。关闭后仍可在播完时连播。"
+        ? "默认每季第 1 集手动跳过，后续集自动跳过。手动时，连按两下播放键跳过片头。"
+        : "默认手动。进入片尾时，连按两下播放键播放下一集。自动切集可能错过彩蛋。关闭后仍可在播完时连播。"
     case (.playback, .clearTrackMemory), (.playback, .clearVersionMemory):
       return apiService.accountData.hasPreferenceAccount ? nil : "账号信息恢复后才能清除。"
     case (.playback, .moviePilotOnly):

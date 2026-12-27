@@ -14,14 +14,13 @@
 import Foundation
 
 nonisolated enum PlaybackSkipMode: String, CaseIterable {
-  case off, manual, afterFirst, automatic
+  case off, manual, afterFirst
 
   var title: String {
     switch self {
     case .off: "关闭"
     case .manual: "手动"
-    case .afterFirst: "首集手动，后续自动"
-    case .automatic: "每集自动"
+    case .afterFirst: "首集手动、后续自动"
     }
   }
 }
@@ -37,7 +36,11 @@ nonisolated enum PlaybackSkipKind: Hashable, CaseIterable {
   var actionTitle: String { self == .intro ? "跳过片头" : "播放下一集" }
 
   @MainActor func mode(in account: AccountDataScope) -> PlaybackSkipMode {
-    account.string(for: preference).flatMap(PlaybackSkipMode.init(rawValue:)) ?? .manual
+    guard account.hasPreferenceAccount else { return .manual }
+    guard let value = account.string(for: preference), value != "automatic" else {
+      return self == .intro ? .afterFirst : .manual
+    }
+    return PlaybackSkipMode(rawValue: value) ?? .manual
   }
 }
 
@@ -82,7 +85,7 @@ nonisolated enum MediaSegment: Equatable {
       && contains(max(seconds, start), duration: duration)
   }
 
-  /// 只在片源、时长改变时解析原始章节。展示用的十分钟等分章节不能参与识别。
+  /// 只解析当前文件的服务器数据，展示用的等分章节不参与识别。
   static func resolve(source: ServerMediaSource, duration: Double) -> [Self] {
     guard duration.isFinite, duration > 0 else { return [] }
     var intros = Set<Range<Double>>()

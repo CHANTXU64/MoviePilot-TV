@@ -18,6 +18,11 @@ enum MediaPlayerQueueState {
     case error
 }
 
+enum NextItemLookup {
+    case play(PlaybackIntent)
+    case unavailable(String?)
+}
+
 @MainActor
 protocol MediaPlayerQueue: AnyObject, Observable, MediaSessionObserver {
 
@@ -30,6 +35,9 @@ protocol MediaPlayerQueue: AnyObject, Observable, MediaSessionObserver {
 
     var nextItem: PlaybackIntent? { get }
     var previousItem: PlaybackIntent? { get }
+    var nextNeedsRecheck: Bool { get }
+    var canLookUpNext: Bool { get }
+    func lookUpNext() async -> NextItemLookup
 
     func resolve(_ intent: PlaybackIntent, userSession: UserSession) async throws -> PlaybackIntent
     func next() async throws -> PlaybackIntent?
@@ -38,6 +46,11 @@ protocol MediaPlayerQueue: AnyObject, Observable, MediaSessionObserver {
 }
 
 extension MediaPlayerQueue {
+
+    /// 提前切集只使用已经确认的目标。缺集时保留工具栏选项，播完再复查。
+    var confirmedNextItem: PlaybackIntent? {
+        nextNeedsRecheck ? nil : nextItem
+    }
 
     func resolve(_ intent: PlaybackIntent, userSession: UserSession) async throws -> PlaybackIntent {
         intent

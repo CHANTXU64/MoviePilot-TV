@@ -308,11 +308,10 @@ extension VideoPlayer {
             canUseSegment && (presentation != .controls || isProgressBarFocused || focusCoordinator.lastFocusedIDs.isEmpty)
         }
 
-        func allowsAutomaticSkip(atOpening: Bool) -> Bool {
-            guard let containerView, !containerView.isHandlingPlayPause,
-                  UIApplication.shared.applicationState == .active else { return false }
-            // 从工具栏切到下一集时，「下一集」按钮可以一直持有焦点。
-            return atOpening ? canUseSegment : allowsSkipShortcut
+        /// 焦点停在工具栏不影响自动播放。按钮按下、菜单和拖动由 canUseSegment 统一拦截。
+        var allowsAutomaticSkip: Bool {
+            canUseSegment && containerView?.isHandlingPlayPause == false
+                && UIApplication.shared.applicationState == .active
         }
 
         var presentationControllerShouldDismiss: Bool {

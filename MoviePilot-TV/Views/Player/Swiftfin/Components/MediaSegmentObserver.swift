@@ -105,7 +105,7 @@ final class MediaSegmentObserver {
       current = nil
       return
     }
-    segments = MediaSegment.resolve(source: screen.session.mediaSource, duration: seconds)
+    segments = screen.session.playback.segments(for: seconds)
     if let current, !segments.contains(current) { self.current = nil }
   }
 
@@ -123,12 +123,7 @@ final class MediaSegmentObserver {
     case .credits:
       // 播放开始后还可能补齐分段信息，视图随播放条目发布的分段刷新。
       _ = screen.playbackItem?.parts
-      guard session.partLoad == nil, session.item.partList != .unverified else { return false }
-      if session.item.hasMultipleParts {
-        guard let index = session.playback.currentPartIndex else { return false }
-        return index + 1 == session.item.parts.count
-      }
-      return true
+      return session.partLoad == nil && session.playback.isFinalFile
     }
   }
 
@@ -156,8 +151,8 @@ final class MediaSegmentObserver {
       guard screen.canSeek else { return nil }
       return Action(generation: generation, segment: current)
     case .credits:
-      guard let queue = screen.queue as? MoviePilotEpisodeQueue, !queue.nextNeedsRecheck,
-        let next = queue.nextItem, let id = next.item.id, id != screen.session.item.id else { return nil }
+      guard let next = screen.queue?.confirmedNextItem,
+        let id = next.item.id, id != screen.session.item.id else { return nil }
       return Action(generation: generation, segment: current, next: next)
     }
   }
@@ -238,22 +233,24 @@ final class MediaSegmentObserver {
       && !suppressed.contains(segment.kind) && shouldAutoSkip(segment.kind, session: screen.session)
     if initial && screen.playbackRequestStatus == .playing {
       if screen.isPlayerCovered || screen.state != .playback || waiting { return }
-      if automatic && (!screen.canSeek || controls?.allowsAutomaticSkip(atOpening: true) != true) { return }
+      if automatic && (!screen.canSeek || controls?.allowsAutomaticSkip != true) { return }
     }
     current = segment
     guard automatic, !waiting, let request = action else { return }
+    // 预览期间跨入片尾只提供手动切集，保护期结束后也不在片尾中途突然切走。
+    if segment.kind == .credits, !screen.session.canAdoptPlayingPosition(position) { return }
     scheduleAutomaticSkip(request, atOpening: initial)
   }
 
   private func scheduleAutomaticSkip(_ request: Action, atOpening: Bool) {
-    guard controls?.allowsAutomaticSkip(atOpening: atOpening) == true else { return }
+    guard controls?.allowsAutomaticSkip == true else { return }
     // 时钟同步发布时，播放会话还可能因续播越界或光盘标题校正而重载引擎。
     Task { @MainActor [weak self] in
       guard let self, let screen, screen.enginePlayer.generation == request.generation,
         current == request.segment, !suppressed.contains(request.segment.kind),
         screen.playbackRequestStatus == .playing, shouldAutoSkip(request.segment.kind, session: screen.session)
       else { return }
-      guard controls?.allowsAutomaticSkip(atOpening: atOpening) == true else {
+      guard controls?.allowsAutomaticSkip == true else {
         if atOpening { current = nil }
         return
       }
@@ -267,17 +264,13 @@ final class MediaSegmentObserver {
   }
 
   private func shouldAutoSkip(_ kind: PlaybackSkipKind, session: PlaybackSession) -> Bool {
-    switch modes[kind] {
-    case .automatic: return true
-    case .afterFirst:
-      let item = session.item
-      if let end = item.episodeNumberEnd, end != item.episodeNumber { return false }
-      if let episode = session.episode?.episode {
-        return episode.seasonNumber > 0 && (episode.episodeNumber ?? 0) > 1
-      }
-      return (item.seasonNumber ?? 0) > 0 && (item.episodeNumber ?? 0) > 1
-    default: return false
+    guard modes[kind] == .afterFirst else { return false }
+    let item = session.item
+    if let end = item.episodeNumberEnd, end != item.episodeNumber { return false }
+    if let episode = session.episode?.episode {
+      return episode.seasonNumber > 0 && (episode.episodeNumber ?? 0) > 1
     }
+    return (item.seasonNumber ?? 0) > 0 && (item.episodeNumber ?? 0) > 1
   }
 
   func perform(_ request: Action, fromMenu: Bool = false) {
@@ -285,7 +278,7 @@ final class MediaSegmentObserver {
     suppressed.insert(request.segment.kind)
     if let target = request.segment.introSkipTarget {
       screen.seek(to: .seconds(target), skippingIntro: true)
-    } else if let next = screen.queue?.nextItem {
+    } else if let next = screen.queue?.confirmedNextItem {
       screen.playNewItem(intent: next)
     }
   }

@@ -57,13 +57,6 @@ final class MoviePilotEpisodeQueue: MediaPlayerQueue {
     // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
     nonisolated deinit {}
 
-    /// 播完时重新查下一集的结果。
-    enum NextLookup {
-        case play(PlaybackIntent)
-        /// 不接着播；有原因时退出后告诉用户（已经是最后一集时没有原因）。
-        case unavailable(String?)
-    }
-
     @ObservationIgnored
     private weak var host: (any EpisodeQueueHost)?
     private(set) var state: MediaPlayerQueueState = .initial
@@ -169,7 +162,7 @@ final class MoviePilotEpisodeQueue: MediaPlayerQueue {
 
     /// 播完时重新读服务器查下一集。只返回结果，不改 `nextItem`：查询期间用户可能已经换了集或退出，
     /// 结果属于播完的那一集，由 `MediaSession` 确认还在那一集后再接着播。
-    func lookUpNext() async -> NextLookup {
+    func lookUpNext() async -> NextItemLookup {
         guard canLookUpNext, let itemID = host?.currentItem?.id, let source = host?.episodeSource else {
             return .unavailable(nil)
         }
