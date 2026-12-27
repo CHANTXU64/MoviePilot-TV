@@ -375,6 +375,37 @@ extension BluRayPlaybackTests {
     lifetime.revoke()
   }
 
+  func testRangeRetainsInFlightPrefixAndRecoversAfterRepeatedProgress() async throws {
+    let unit = 1024 * 1024
+    let failure = DiscReadFailure()
+    let size = 15 * unit
+    var starts = [Int64]()
+    let reader = MPStorageRangeReader(size: Int64(size), revision: DiscRevision(), lifetime: DiscLifetime(),
+      failure: failure) { video in
+      starts.append(video.start)
+      let task = URLSession.shared.dataTask(with: URL(string: "https://mp.invalid")!)
+      defer { task.cancel() }
+      if video.start == 0 {
+        XCTAssertFalse(video.receive(Data(repeating: 0, count: 9 * unit), task))
+        throw URLError(.cancelled)
+      }
+      XCTAssertTrue(video.receive(Data(repeating: UInt8(video.start / Int64(unit)), count: unit), task))
+      if video.start < Int64(size - unit) { throw URLError(.timedOut) }
+    }
+    defer { reader.close() }
+    try await Task.detached {
+      var bytes = [UInt8](repeating: 0, count: unit)
+      for i in 0..<15 {
+        let count = bytes.withUnsafeMutableBufferPointer { reader.read($0.baseAddress, size: Int32(unit)) }
+        XCTAssertEqual(count, Int32(unit))
+        guard count > 0 else { throw DiscError.interrupted }
+        XCTAssertEqual(bytes.first, i < 8 ? 0 : UInt8(i))
+      }
+    }.value
+    XCTAssertEqual(starts, [0, 8, 9, 10, 11, 12, 13, 14].map { Int64($0 * unit) })
+    XCTAssertNil(failure.error)
+  }
+
   func testRealPOSTRangeConsecutiveClipSeeksDoNotRestartOrLeakCookies() async throws {
     let server = try await PlaybackHTTPFixture.start { request in
       let lower = request.lowercased()

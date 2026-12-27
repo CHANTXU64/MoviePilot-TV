@@ -72,6 +72,7 @@ private final class APIServiceSessionRuntime: @unchecked Sendable {
   nonisolated deinit {}
 
   let transport: URLSession
+  let discTransport: URLSession
   let cookieVault: ResourceCookieVault
   let imageDownloader: ProtectedImageDownloader
   let imageRedirectCoordinator: ProtectedImageRedirectCoordinator
@@ -89,6 +90,7 @@ private final class APIServiceSessionRuntime: @unchecked Sendable {
     // 传输不保存 Cookie。每次换票只换凭据库，旧请求和图片跳转仍持有自己发出时的库。
     if let previous {
       transport = previous.transport
+      discTransport = previous.discTransport
       imageDownloader = previous.imageDownloader
       return
     }
@@ -96,6 +98,15 @@ private final class APIServiceSessionRuntime: @unchecked Sendable {
     configuration.httpShouldSetCookies = false
     configuration.httpCookieStorage = nil
     transport = URLSession(configuration: configuration)
+    let streaming = URLSessionConfiguration.ephemeral
+    streaming.httpCookieStorage = nil
+    streaming.urlCredentialStorage = nil
+    streaming.urlCache = nil
+    streaming.httpShouldSetCookies = false
+    #if TESTING
+    streaming.protocolClasses = configuration.protocolClasses
+    #endif
+    discTransport = URLSession(configuration: streaming)
 
     imageDownloader = ProtectedImageDownloader(name: "moviepilot-session-\(identifier)")
     let imageConfiguration = baseConfiguration.copy() as! URLSessionConfiguration
@@ -107,6 +118,7 @@ private final class APIServiceSessionRuntime: @unchecked Sendable {
   func cancel() {
     cookieVault.revoke()
     transport.invalidateAndCancel()
+    discTransport.invalidateAndCancel()
     imageDownloader.cancelAll()
   }
 }
@@ -1003,7 +1015,7 @@ class APIService: ObservableObject {
       let transfer = MPStorageTransfer(size: size, video: video,
         redirect: redirectDelegate(for: request, lease: lease, semantics: .queryPost))
       do {
-        let data = try await transfer.run(request)
+        let data = try await transfer.run(request, on: lease.runtime.discTransport)
         try validate(lease, receiving: .queryPost)
         return data
       } catch DiscError.http(401) {

@@ -50,22 +50,16 @@ nonisolated final class MPStorageTransfer: NSObject, URLSessionDataDelegate, @un
     self.redirect = redirect
   }
 
-  func run(_ request: URLRequest) async throws -> Data {
+  func run(_ request: URLRequest, on session: URLSession) async throws -> Data {
     try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { continuation in
-        let config = URLSessionConfiguration.ephemeral
-        config.urlCache = nil
-        config.httpCookieStorage = nil
-        config.urlCredentialStorage = nil
-        config.httpShouldSetCookies = false
-        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         let task = session.dataTask(with: request)
+        task.delegate = self
         lock.withLock {
           self.task = task
           self.continuation = continuation
           if cancelled { task.cancel() } else { task.resume() }
         }
-        session.finishTasksAndInvalidate()
       }
     } onCancel: {
       self.lock.withLock {

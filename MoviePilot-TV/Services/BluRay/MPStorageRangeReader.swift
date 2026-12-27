@@ -77,6 +77,8 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
   private var worker: Task<Void, Never>?
   private var suspended: URLSessionDataTask?
   private var retries = 0
+  private var deliveredSinceRetry = 0
+  private var stoppedAtWindow = false
 
   init(size: Int64, revision: DiscRevision, lifetime: DiscLifetime, failure: DiscReadFailure, load: @escaping Load) {
     self.size = size
@@ -102,6 +104,8 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
     window = Data()
     offset = position
     retries = 0
+    deliveredSinceRetry = 0
+    stoppedAtWindow = false
     condition.broadcast()
   }
 
@@ -139,13 +143,27 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
 
   private func append(_ bytes: Data, task: URLSessionDataTask, id: UInt64) -> Bool {
     condition.withLock {
-      guard generation == id, !closed, lifetime.valid, failure.error == nil else { return false }
-      guard Int64(bytes.count) <= size - end, end - position + Int64(bytes.count) <= 8 * 1024 * 1024 else {
+      guard generation == id, !closed, lifetime.valid, failure.error == nil, !stoppedAtWindow else { return false }
+      guard Int64(bytes.count) <= size - end else {
         failure.record(.range)
         condition.broadcast()
         return false
       }
-      window.append(bytes)
+      // suspend 前已经排队的数据仍会到达。只接收窗口内的前缀，读完再从准确偏移续取。
+      let room = max(0, 8 * 1024 * 1024 - Int(end - position))
+      let count = min(room, bytes.count)
+      window.append(bytes.prefix(count))
+      deliveredSinceRetry += count
+      if deliveredSinceRetry >= 1024 * 1024 {
+        retries = 0
+        deliveredSinceRetry = 0
+      }
+      if count < bytes.count {
+        stoppedAtWindow = true
+        suspended = nil
+        condition.broadcast()
+        return false
+      }
       if end - position >= 2 * 1024 * 1024, suspended == nil {
         task.suspend()
         suspended = task
@@ -159,18 +177,22 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
     condition.withLock {
       guard generation == id else { return }
       worker = nil
+      let paused = suspended != nil
       suspended = nil
+      defer { stoppedAtWindow = false; condition.broadcast() }
       if let error {
+        if let url = error as? URLError, end < size,
+          (stoppedAtWindow && url.code == .cancelled) || (paused && url.code == .timedOut) { return }
         let cause = DiscError.sanitized(error)
         let retryable = error as? DiscError == .interrupted || [502, 503, 504].contains(where: { cause == .http($0) })
           || (error as? URLError).map { [.networkConnectionLost, .timedOut, .cannotConnectToHost].contains($0.code) } == true
         if retryable && retries < 4 && end < size && failure.error == nil {
           retries += 1
+          deliveredSinceRetry = 0
         } else {
           failure.record(error is CancellationError ? .scope : cause)
         }
       }
-      condition.broadcast()
     }
   }
 
