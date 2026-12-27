@@ -156,7 +156,7 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
     XCTAssertFalse(EpisodeShelfHeader.showsSeasonControls(seasonNumber: nil, seasonCount: 3))
   }
 
-  /// 跳过行头后停在本行当前看着的那一集（聚焦过、或焦点离开期间被接着看重锚到的）；
+  /// 跳过行头后停在本行当前看着的那一集（聚焦过的单集，或开始浏览前的续播位置）；
   /// 它不在当前页时停当前页第一集，不写一个本页没有的焦点值。
   func testHeaderFocusEntryStopsAtThePreferredEpisodeOrTheFirstOfThePage() {
     let episodes = MoviePilotEpisode.list(
@@ -202,12 +202,12 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
         hasSelectedSeason: selectedSeason)
     }
 
-    XCTAssertTrue(adopts(next), "焦点不在本行时采用新的观看进度")
+    XCTAssertTrue(adopts(next), "尚未浏览的横排可跟随最新观看进度")
     XCTAssertFalse(adopts(applied), "提示没变时不重复采用")
     XCTAssertFalse(adopts(next, card: true))
     XCTAssertFalse(adopts(next, season: true))
     XCTAssertFalse(adopts(next, header: true), "操作行头按钮时横排不跟着观看进度移动")
-    XCTAssertFalse(adopts(next, selectedSeason: true), "用户选过季后不再跟随")
+    XCTAssertFalse(adopts(next, selectedSeason: true), "已有浏览位置，离开横排也不再跟随")
   }
 
   /// 只有行头右边有按钮、左边没有选季控件时，移进这一行才跳过行头。

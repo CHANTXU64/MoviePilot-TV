@@ -162,8 +162,7 @@ enum EpisodeShelfHeader {
     hasHeaderControls && !showsSeasonControls(seasonNumber: seasonNumber, seasonCount: seasonCount)
   }
 
-  /// 观看进度带来的新停靠提示，只在用户还没碰本行时采用：焦点停在卡片、选季或行头按钮上，
-  /// 或用户已经选过季，横排都不跟着移动。
+  /// 进度只决定初始位置。操作行头期间忽略新提示，浏览单集、选季或翻页后保留用户的位置。
   static func adoptsRowHint(
     _ hint: EpisodeRowHint?, applied: EpisodeRowHint?,
     focusesCard: Bool, focusesSeason: Bool, focusesHeaderControl: Bool, hasSelectedSeason: Bool
@@ -244,7 +243,7 @@ private struct EpisodeBrowser: View {
   @State private var pendingPanel: EpisodeRowHint?
   /// 选着剧集组时来的 `panelRequest`：切回默认分季后再打开。
   @State private var panelAfterGroupReset: EpisodeRowHint?
-  /// 采用了的提示：观看进度晚到或刷新时，本行没有焦点、用户也没选过季才换过去，不在用户操作时改季、跳位置。
+  /// 横排已采用的默认位置。顶部「继续播放」始终使用最新的观看进度。
   @State private var appliedHint: EpisodeRowHint?
   @FocusState private var focus: EpisodeRowFocus?
   @FocusState private var focusedSeason: Int?
@@ -271,6 +270,7 @@ private struct EpisodeBrowser: View {
     var loadedSeasons: [TmdbSeason]?
     var seasonLoad: EpisodeLoadState<Void>?
     var seasonRetry = 0
+    /// 用户选季、翻页或首次聚焦单集后确定的季。自动定位到续播集不算用户选择。
     var selectedSeason: Int?
     var episodeStates: [Int: EpisodeLoadState<[MoviePilotEpisode]>] = [:]
     var episodeRetries: [Int: Int] = [:]
@@ -648,6 +648,7 @@ private struct EpisodeBrowser: View {
     }
     .onChange(of: groupID) { _, id in
       if let rowAnchor, rowAnchor.rowID.groupID != id { self.rowAnchor = nil }
+      if id == nil { appliedHint = rowHint }
       guard id == nil, let hint = panelAfterGroupReset else {
         panelAfterGroupReset = nil
         return
@@ -821,7 +822,10 @@ private struct EpisodeBrowser: View {
         title: "集数范围",
         selection: Binding(
           get: { page.lowerBound },
-          set: { group.episodePageOffsets[seasonNumber] = $0 }
+          set: { offset in
+            group.selectedSeason = seasonNumber
+            group.episodePageOffsets[seasonNumber] = offset
+          }
         ),
         options: DetailPageRanges.ranges(count: episodes.count, size: layout.episodePageSize).map { range in
           PickerOption(
@@ -878,6 +882,10 @@ private struct EpisodeBrowser: View {
         episodeCard(episode, stillSize: EpisodeCardLayout.stillSize, loadsImage: loadsImage)
       }
       .id(rowID)
+      .onChange(of: focusedID != nil, initial: true) { _, focused in
+        guard focused, let season = page.first?.seasonNumber, group.selectedSeason != season else { return }
+        group.selectedSeason = season
+      }
     case .status(let status, let retry):
       statusRow(status, retry: retry, stillSize: EpisodeCardLayout.stillSize)
         .padding(.horizontal, 81)
@@ -1386,10 +1394,10 @@ struct EpisodeShelfRow<Card: View>: View {
   @EnvironmentObject private var apiService: APIService
   let episodes: ArraySlice<MoviePilotEpisode>
   let focusedEpisodeID: MoviePilotEpisode.ID?
-  /// 本行没有焦点时要滚到最左边的那一集（看过的剧接着看的那一集）。只滚动，不移动焦点。
+  /// 行容器决定的初始续播位置。只滚动，不移动焦点。
   /// 图片按它为中心加载，前面的集先不下载。
   var scrollTargetID: MoviePilotEpisode.ID? = nil
-  /// 本行当前看着的那一集变了：聚焦过的那一集，或焦点离开期间被「接着看」重新滚到的那一集。
+  /// 本行当前看着的那一集变了：用户聚焦的单集，或开始浏览前由续播提示指定的单集。
   /// 它也是卡片窗口的中心，行容器据此决定跳过行头后停在哪一集，不会写一个没渲染的卡。
   var onAnchorChange: ((MoviePilotEpisode.ID?) -> Void)? = nil
   @ViewBuilder let card: (MoviePilotEpisode, Bool) -> Card
