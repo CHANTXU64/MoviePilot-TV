@@ -382,6 +382,9 @@ private struct PlaybackFocusReturnModifier<Focus: Hashable>: ViewModifier {
 
   func body(content: Content) -> some View {
     content
+      .onChange(of: handoff.target) { _, target in
+        if target != nil { restore.pending = nil }
+      }
       .onChange(of: endedGeneration) { _, _ in
         guard let value = ownFocus else { return }
         handoff.target = nil
@@ -389,7 +392,7 @@ private struct PlaybackFocusReturnModifier<Focus: Hashable>: ViewModifier {
         beginRestore(value)
       }
       .background(PresentationReadyAction(
-        isEnabled: restore.pending != nil && isEnabled,
+        isEnabled: restore.pending != nil && isEnabled && handoff.target == nil,
         requiresNavigationTop: true,
         contentFocusMatches: restore.pending.map { focused == $0 } ?? false,
         onContentFocus: {
@@ -397,7 +400,7 @@ private struct PlaybackFocusReturnModifier<Focus: Hashable>: ViewModifier {
           restore.generation += 1
         },
         action: {
-          guard let value = restore.pending else { return }
+          guard let value = restore.pending, handoff.target == nil else { return }
           guard canRestore(value) else {
             restore.pending = nil
             return

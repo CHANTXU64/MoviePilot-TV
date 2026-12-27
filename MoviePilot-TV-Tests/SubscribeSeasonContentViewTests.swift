@@ -1224,6 +1224,43 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     XCTAssertFalse(viewModel.isLoading)
   }
 
+  func testGroupPickerKeepsSeasonAtTopDuringAndAfterEmptyGroupLoad() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://subscription-snapshot-tests.local"
+    configureSubscriptionSnapshotAccess(service)
+    let stub = SubscriptionSnapshotURLProtocol.stub
+    await stub.reset()
+    await stub.setEpisodeGroupsResponse(#"[{"id":"empty","name":"空组","group_count":0,"episode_count":0}]"#)
+    await stub.setUnfilteredSeasonsResponse(#"[{"season_number":1,"episode_count":8}]"#)
+    await stub.setEmptyGroupSeasons(groupId: "empty")
+    try await stub.setDefaultSubscriptions([])
+    let media = MediaInfo(tmdb_id: 987_663, title: "切换剧集组", type: "电视剧")
+    let model = SubscribeSeasonViewModel(mediaInfo: media, apiService: service)
+    func layout() -> DetailContentLayout {
+      DetailContentLayout(
+        rows: ["season", "episodes"], seasonUnavailable: !model.seasonShelfHasFocusTarget(showsHeader: true))
+    }
+    XCTAssertEqual(layout().firstVisibleRow, "episodes")
+    try await model.loadEpisodeGroups()
+    XCTAssertTrue(model.showsLoadingState)
+    XCTAssertEqual(layout().firstVisibleRow, "season")
+    XCTAssertFalse(model.seasonShelfHasFocusTarget(showsHeader: false))
+
+    await model.loadData()
+    XCTAssertFalse(model.seasonInfos.isEmpty)
+    let loaded = layout()
+    model.selectedGroupId = "empty"
+    await model.fetchSeasons()
+    XCTAssertFalse(model.showsLoadingState)
+    XCTAssertFalse(model.hasSeasonLoadError)
+    XCTAssertTrue(model.seasonInfos.isEmpty)
+    XCTAssertFalse(model.seasonShelfHasFocusTarget(showsHeader: false))
+    XCTAssertEqual(layout().firstVisibleRow, "season")
+    XCTAssertNil(layout().realignment(from: loaded, focusedRow: "season"))
+  }
+
   func testEpisodeGroupSeasonReadRecoversAfterCachedEmptyResult() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }

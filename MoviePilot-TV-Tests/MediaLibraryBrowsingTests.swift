@@ -791,6 +791,54 @@ final class MediaLibraryBrowsingTests: XCTestCase {
 
   // MARK: - 首页的行
 
+  func testColdLibraryRowsPrepareTwoVisibleShelvesBeforeFocusReachesThem() async throws {
+    let model = MediaLibraryRowsModel(apiService: makeService())
+    let first = try library("1"), second = try library("2"), third = try library("3")
+    let libraries = [first, try library("0", count: 0), second, third, try library("4")]
+    stub.respond("/browse", Self.page(0..<8, hasMore: false))
+    let gate = stub.holdNextBrowse()
+    defer { gate.signal() }
+    let start = model.prefetchWindow(in: libraries, after: nil)
+    let preload = Task { await model.prefetch(start) }
+    try await waitUntil {
+      self.stub.queries("/browse").count == 2 &&
+        (model.row(for: first).isLoaded || model.row(for: second).isLoaded)
+    }
+    XCTAssertNotEqual(model.row(for: first).isLoaded, model.row(for: second).isLoaded, "一个库慢不挡另一个库")
+    gate.signal()
+    await preload.value
+    XCTAssertEqual(model.row(for: first).shownItems.count, 5)
+    XCTAssertTrue(model.row(for: second).showsMore)
+    XCTAssertEqual(model.prefetchWindow(in: libraries, after: nil), start, "内容到达不应自行推进预读范围")
+    await model.load(first)
+    await model.prefetch(model.prefetchWindow(in: libraries, after: first.id))
+    XCTAssertFalse(model.row(for: third).shownItems.isEmpty)
+    XCTAssertEqual(stub.queries("/browse").compactMap { $0["library_id"] }.sorted(), ["1", "2", "3"])
+    await model.prefetch(model.prefetchWindow(in: libraries, after: second.id))
+    await model.prefetch(model.prefetchWindow(in: libraries, after: first.id))
+    XCTAssertEqual(stub.queries("/browse").count, 4, "反向移动复用已加载的行")
+  }
+
+  func testShelfPrefetchSkipsDiscoveredEmptyRowsAndDropsOldWindowOnReload() async throws {
+    let model = MediaLibraryRowsModel(apiService: makeService())
+    let libraries = try ["1", "2", "3", "4"].map { try library($0) }
+    stub.handler = { _, query in
+      Self.page(0..<(query["library_id"] == "1" ? 0 : 6), hasMore: false)
+    }
+    await model.prefetch(model.prefetchWindow(in: libraries, after: nil))
+    XCTAssertTrue(model.isHidden(libraries[0]))
+    await model.prefetch(model.prefetchWindow(in: libraries, after: nil))
+    XCTAssertTrue(model.row(for: libraries[2]).isLoaded)
+    let pending = model.prefetchWindow(in: libraries, after: libraries[1].id)
+    model.setNeedsReload()
+    await model.prefetch(pending)
+    XCTAssertFalse(model.row(for: libraries[3]).isLoaded)
+    XCTAssertEqual(stub.queries("/browse").count, 3, "换轮后不能用旧的窗口启动请求")
+    await model.prefetch(model.prefetchWindow(in: libraries, after: libraries[1].id))
+    XCTAssertTrue(model.row(for: libraries[3]).isLoaded)
+    XCTAssertEqual(stub.queries("/browse").count, 4, "已有内容的行等进入显示范围才重读")
+  }
+
   func testRetryStartedBeforeANewRoundCannotOverwriteIt() async throws {
     let model = MediaLibraryRowsModel(apiService: makeService())
     let library = try library()
@@ -827,6 +875,28 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertEqual(model.row(for: known).items.count, 3)
   }
 
+  func testLeavingPrefetchWindowStopsUnneededBrowseAndAllowsFreshLoad() async throws {
+    let model = MediaLibraryRowsModel(apiService: makeService())
+    let library = try library()
+    stub.respond("/browse", Self.page(0..<20, type: "Folder", hasMore: true))
+    let gate = stub.holdNextBrowse()
+    defer { gate.signal() }
+    let window = model.prefetchWindow(in: [library], after: nil)
+    let prefetch = Task { await model.prefetch(window) }
+    try await waitUntil { self.stub.queries("/browse").count == 1 }
+    prefetch.cancel()
+    await prefetch.value
+    try await waitUntil { self.stub.cancelledBrowses == 1 }
+    XCTAssertFalse(model.row(for: library).isLoaded)
+    XCTAssertNil(model.row(for: library).failure)
+
+    stub.respond("/browse", Self.page(6..<8, hasMore: false))
+    gate.signal()
+    await model.load(library)
+    XCTAssertEqual(stub.queries("/browse").map { $0["start_index"] }, ["0", "0"])
+    XCTAssertEqual(model.row(for: library).items.map(\.title), ["片6", "片7"])
+  }
+
   func testRowCoalescesConcurrentPrefetchAndLoadAndDropsStaleSuccess() async throws {
     let model = MediaLibraryRowsModel(apiService: makeService())
     let library = try library()
@@ -836,10 +906,13 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     let first = Task { await model.prefetch(library) }
     try await waitUntil { self.stub.queries("/browse").count == 1 }
     let second = Task { await model.load(library) }
-    try await Task.sleep(for: .milliseconds(50))
+    try await waitUntil { model.waitingForRow(library) == 2 }
+    first.cancel()
+    await first.value
+    XCTAssertEqual(model.waitingForRow(library), 1)
+    XCTAssertEqual(stub.cancelledBrowses, 0, "显示行仍在等待，移出预读窗口不能取消共享请求")
     XCTAssertEqual(stub.queries("/browse").count, 1, "同库同轮同数量应合并在途请求")
     gate.signal()
-    await first.value
     await second.value
     XCTAssertEqual(model.row(for: library).items.map(\.title), ["片0", "片1"])
 
@@ -1095,6 +1168,9 @@ private final class LibraryStub: @unchecked Sendable {
   private var fixed: [String: String?] = [:]
   private var custom: Handler?
   private var browseGates: [DispatchSemaphore] = []
+  private var cancellations = 0
+  var cancelledBrowses: Int { lock.withLock { cancellations } }
+  func recordBrowseCancellation() { lock.withLock { cancellations += 1 } }
   private var libraryGate: DispatchSemaphore?
 
   func holdNextLibrary() -> DispatchSemaphore {
@@ -1137,6 +1213,7 @@ private final class LibraryStub: @unchecked Sendable {
       fixed = [:]
       custom = nil
       browseGates = []
+      cancellations = 0
       libraryGate = nil
     }
   }
@@ -1197,5 +1274,10 @@ private final class LibraryURLProtocol: URLProtocol {
     client?.urlProtocolDidFinishLoading(self)
   }
 
-  override func stopLoading() { delayedResponse?.cancel() }
+  override func stopLoading() {
+    delayedResponse?.cancel()
+    if delayedResponse != nil, request.url?.lastPathComponent == "browse" {
+      Self.stub.recordBrowseCancellation()
+    }
+  }
 }

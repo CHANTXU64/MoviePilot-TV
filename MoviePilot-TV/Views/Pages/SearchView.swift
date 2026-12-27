@@ -496,12 +496,6 @@ struct UnifiedSearchResult: View {
   @ObservedObject var imageLifecycle: PageImageLifecycle
   let onShareTapped: (SubscribeShare) -> Void
 
-  /// 焦点所在的结果行；焦点不在任何结果行里（回到搜索框、范围栏）时为 nil。
-  @FocusState private var focusedRow: String?
-  /// 居中标记的高度，按系统给滚动区垫的高度算，见 `centerMarkerHeight(for:)`。
-  @State private var centerMarkerHeight: CGFloat = 0
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
   init(
     viewModel: SearchViewModel,
     imageLifecycle: PageImageLifecycle,
@@ -522,6 +516,7 @@ struct UnifiedSearchResult: View {
 
   @ViewBuilder
   private func mediaResultRow(
+    _ rowLayout: SearchRowLayout,
     title: String,
     rowId: String,
     items: [MediaInfo],
@@ -543,7 +538,9 @@ struct UnifiedSearchResult: View {
         onRetry: { Task { await viewModel.retryRow(paginator) } },
         onShareTapped: onShareTapped
       )
-      .scrollRow(rowId, focusedRow: $focusedRow, centerMarkerHeight: centerMarkerHeight)
+      // 新结果实际换入时，横排偏移和挂载范围一起重置。旧结果保留和同一列表追加不重置。
+      .id(paginator?.listID)
+      .scrollRow(rowId, layout: rowLayout)
     }
   }
 
@@ -586,7 +583,7 @@ struct UnifiedSearchResult: View {
   }
 
   @ViewBuilder
-  private func statusContent(isUpdating: Bool) -> some View {
+  private func statusContent(_ rowLayout: SearchRowLayout, isUpdating: Bool) -> some View {
     if let message = viewModel.unifiedRetryMessage, !viewModel.unifiedHasAnyResults {
       EmptyDataView(
         title: viewModel.unifiedErrorMessage == nil ? "搜索中断" : "聚合搜索失败",
@@ -608,24 +605,12 @@ struct UnifiedSearchResult: View {
           onShareTapped: onShareTapped,
           onItemFocused: { viewModel.noteUnifiedResultFocused() }
         )
-        .scrollRow("best", focusedRow: $focusedRow, centerMarkerHeight: centerMarkerHeight)
+        .scrollRow("best", layout: rowLayout)
       }
     }
   }
 
-  private static let rowScrollAnimation = Animation.easeInOut(duration: 0.45)
-
-  /// 系统搜索页给结果滚动区顶部垫了键盘和范围栏那块高度（实测 684pt），键盘收起后也不撤，
-  /// SwiftUI 只把下面剩的那一条（实测 335pt）当成可视区域，`.center` 会把行放到屏幕底部。
-  ///
-  /// 每行中线上挂一个以中线为中心、看不见的标记，滚动时把标记底边对齐可视区域底边。
-  /// 标记高度取「垫的高度 + 可视高度 - 底部内边距」，底边对齐后行中线正好落在整屏正中，
-  /// 和行本身多高无关。没有垫高时标记等于可视高度，也是居中。
-  private static func centerMarkerHeight(for geometry: ScrollGeometry) -> CGFloat {
-    max(0, geometry.contentInsets.top + geometry.containerSize.height - geometry.contentInsets.bottom)
-  }
-
-  /// 当前显示出来的结果行，按页面上的先后顺序。只用来判断有没有结果行。
+  /// 当前显示出来的结果行，按页面上的先后顺序。
   private var visibleRowIDs: [String] {
     var rows: [String] = []
     if !viewModel.bestResults.isEmpty { rows.append("best") }
@@ -637,55 +622,25 @@ struct UnifiedSearchResult: View {
     return rows
   }
 
-  /// 焦点换到某一行时把整行滚到屏幕正中，和详情页一致。
-  ///
-  /// 系统只滚到刚好露出焦点，焦点行贴在屏幕底部、下一行完全看不见，再往下按会猛跳一大段。
-  /// 第一行交给系统：键盘收起后系统不让内容顶部高过收起的搜索栏，第一行居中会先上去再被系统拉回来。
-  /// 和详情页一样不在末尾留空白，靠后的行居中时由滚动区停在末尾。
-  private func scrollToFocusedRow(_ row: String, proxy: ScrollViewProxy) {
-    guard row != visibleRowIDs.first else { return }
-    withAnimation(reduceMotion ? nil : Self.rowScrollAnimation) {
-      proxy.scrollTo(RowCenterMarker(row: row), anchor: .bottom)
-    }
-  }
-
   var body: some View {
-    ScrollViewReader { proxy in
-      resultsScrollView
-        // 焦点回到搜索框或范围栏时为 nil，再下来也算换行。
-        .onChange(of: focusedRow) { _, row in
-          guard let row else { return }
-          scrollToFocusedRow(row, proxy: proxy)
-        }
-    }
-  }
-
-  private var resultsScrollView: some View {
-    ScrollView(.vertical) {
+    SearchResultScroll(firstRow: visibleRowIDs.first) { layout in
       VStack(spacing: 0) {
         searchStatus
-        resultRows
+        resultRows(layout)
       }
     }
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-    .onScrollGeometryChange(for: CGFloat.self) { geometry in
-      Self.centerMarkerHeight(for: geometry)
-    } action: { _, height in
-      centerMarkerHeight = height
-    }
-    .focusSection()
   }
 
-  private var resultRows: some View {
+  private func resultRows(_ rowLayout: SearchRowLayout) -> some View {
     // 新一轮检索还在跑、屏幕上是上一轮的卡片：只在最上面那一行的标题上给加载指示。
-    let firstRow = visibleRowIDs.first
+    let firstRow = rowLayout.firstRow
     let showsUpdating = viewModel.isUnifiedRefreshing
     return VStack(spacing: 30) {
-      statusContent(isUpdating: showsUpdating && firstRow == "best")
+      statusContent(rowLayout, isUpdating: showsUpdating && firstRow == "best")
 
       // 订阅分享结果行
       mediaResultRow(
-        title: "订阅分享",
+        rowLayout, title: "订阅分享",
         rowId: "shares",
         items: viewModel.subscriptionSharePaginator?.items ?? [],
         paginator: viewModel.subscriptionSharePaginator,
@@ -694,7 +649,7 @@ struct UnifiedSearchResult: View {
 
       // 电影、电视剧、系列结果行
       mediaResultRow(
-        title: "电影",
+        rowLayout, title: "电影",
         rowId: "movies",
         items: viewModel.moviePaginator?.items ?? [],
         paginator: viewModel.moviePaginator,
@@ -702,7 +657,7 @@ struct UnifiedSearchResult: View {
       )
 
       mediaResultRow(
-        title: "电视剧",
+        rowLayout, title: "电视剧",
         rowId: "tv",
         items: viewModel.tvPaginator?.items ?? [],
         paginator: viewModel.tvPaginator,
@@ -710,7 +665,7 @@ struct UnifiedSearchResult: View {
       )
 
       mediaResultRow(
-        title: "系列",
+        rowLayout, title: "系列",
         rowId: "collections",
         items: viewModel.collectionPaginator?.items ?? [],
         paginator: viewModel.collectionPaginator,
@@ -734,38 +689,103 @@ struct UnifiedSearchResult: View {
           },
           onRetry: { Task { await viewModel.retryRow(personPaginator) } }
         )
-        .scrollRow("persons", focusedRow: $focusedRow, centerMarkerHeight: centerMarkerHeight)
+        .id(personPaginator?.listID)
+        .scrollRow("persons", layout: rowLayout)
       }
     }
   }
 }
 
-/// 聚合结果行的居中标记，见 `UnifiedSearchResult.centerMarkerHeight(for:)`。
-private struct RowCenterMarker: Hashable {
-  let row: String
+struct SearchResultScroll<Content: View>: View {
+  let firstRow: String?
+  @ViewBuilder let content: (SearchRowLayout) -> Content
+
+  /// 焦点所在的结果行；焦点不在任何结果行里（回到搜索框、范围栏）时为 nil。
+  @FocusState private var focusedRow: String?
+  @State private var rowScroll = FocusRowScroll()
+  /// 居中标记的高度，按系统给滚动区垫的高度算，见 `centerMarkerHeight(for:)`。
+  @State private var centerMarkerHeight: CGFloat = 0
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  /// 系统搜索页给结果滚动区顶部垫了键盘和范围栏那块高度（实测 684pt），键盘收起后也不撤，
+  /// SwiftUI 只把下面剩的那一条（实测 335pt）当成可视区域，`.center` 会把行放到屏幕底部。
+  ///
+  /// 每行中线上挂一个以中线为中心、看不见的标记，滚动时把标记底边对齐可视区域底边。
+  /// 标记高度取「垫的高度 + 可视高度 - 底部内边距」，底边对齐后行中线正好落在整屏正中，
+  /// 和行本身多高无关。没有垫高时标记等于可视高度，也是居中。
+  private static func centerMarkerHeight(for geometry: ScrollGeometry) -> CGFloat {
+    max(0, geometry.contentInsets.top + geometry.containerSize.height - geometry.contentInsets.bottom)
+  }
+
+  private var rowLayout: SearchRowLayout {
+    SearchRowLayout(
+      scroll: rowScroll, focusedRow: $focusedRow, firstRow: firstRow, markerHeight: centerMarkerHeight)
+  }
+
+  /// 焦点换到某一行时把整行滚到屏幕正中，和详情页一致。
+  ///
+  /// 系统只滚到刚好露出焦点，焦点行贴在屏幕底部、下一行完全看不见，再往下按会猛跳一大段。
+  /// 第一行交给系统：键盘收起后系统不让内容顶部高过收起的搜索栏，第一行居中会先上去再被系统拉回来。
+  /// 和详情页一样不在末尾留空白，靠后的行居中时由滚动区停在末尾。
+  private func scrollToFocusedRow(_ row: String, proxy: ScrollViewProxy) {
+    guard row != firstRow else { return rowScroll.cancel() }
+    rowScroll.move(proxy, to: row, anchor: .bottom, reduceMotion: reduceMotion)
+  }
+
+  var body: some View {
+    ScrollViewReader { proxy in
+      resultsScrollView
+        // 焦点回到搜索框或范围栏时为 nil，再下来也算换行。
+        .onChange(of: focusedRow) { _, row in
+          guard let row else {
+            rowScroll.cancel()
+            return
+          }
+          rowScroll.schedule {
+            guard focusedRow == row else { return }
+            scrollToFocusedRow(row, proxy: proxy)
+          }
+        }
+        .onDisappear { rowScroll.reset() }
+    }
+  }
+
+  private var resultsScrollView: some View {
+    ScrollView(.vertical) {
+      content(rowLayout)
+        .background(rowScroll.trackedContentMarker)
+    }
+    .scrollTargetBehavior(rowScroll.behavior)
+    .onScrollPhaseChange { _, phase in rowScroll.phaseChanged(phase) }
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    .onScrollGeometryChange(for: CGFloat.self) { geometry in
+      Self.centerMarkerHeight(for: geometry)
+    } action: { _, height in
+      centerMarkerHeight = height
+    }
+    .focusSection()
+  }
+}
+
+struct SearchRowLayout {
+  let scroll: FocusRowScroll
+  let focusedRow: FocusState<String?>.Binding
+  let firstRow: String?
+  let markerHeight: CGFloat
 }
 
 extension View {
-  /// 给聚合结果行挂上行 ID 和居中标记。标记是覆盖层，不占布局、不可聚焦。
-  fileprivate func scrollRow(
-    _ row: String,
-    focusedRow: FocusState<String?>.Binding,
-    centerMarkerHeight: CGFloat
-  ) -> some View {
-    id(row)
-      .focused(focusedRow, equals: row)
-      .overlay {
-        Color.clear
-          .frame(width: 1, height: centerMarkerHeight)
-          .allowsHitTesting(false)
-          .accessibilityHidden(true)
-          .id(RowCenterMarker(row: row))
+  func scrollRow(_ row: String, layout: SearchRowLayout) -> some View {
+    focused(layout.focusedRow, equals: row)
+      .background {
+        layout.scroll.bottomAlignedRowMarker(
+          row, centered: row != layout.firstRow && layout.markerHeight > 0, height: layout.markerHeight)
       }
   }
 }
 
 // MARK: - 媒体/系列结果行
-private struct ResultRow: View {
+struct ResultRow: View {
   @EnvironmentObject private var apiService: APIService
   private var memoryOptimization = MemoryOptimizationSettings()
   /// 为 nil 时不显示行标题（搜索页的热门行）。
@@ -806,11 +826,11 @@ private struct ResultRow: View {
         .padding(.leading, 8)
       }
 
-      ScrollView(.horizontal, showsIndicators: false) {
-        LazyHStack(spacing: 40) {
-          ForEach(Array(items.enumerated()), id: \.element.id) { entry in
-            let index = entry.offset
-            let item = entry.element
+      FocusedCardScrollView {
+        HStack(spacing: 40) {
+          let anchor = focusedItemId ?? imageAnchorId
+          let anchorIndex = anchor.flatMap { id in items.firstIndex { $0.id == id } }
+          FocusShelfCards(items: items, anchorID: anchor, width: MediaCard.defaultPosterSize.width) { index, item in
             MediaCard(
               title: item.cleanedTitle ?? "",
               posterUrl: item.imageURLs(using: apiService).poster,
@@ -824,9 +844,7 @@ private struct ResultRow: View {
                 && ImageLoadWindow.containsHorizontalItem(
                   at: index,
                   itemCount: items.count,
-                  anchorIndex: imageAnchorId.flatMap { id in
-                    items.firstIndex(where: { $0.id == id })
-                  },
+                  anchorIndex: anchorIndex,
                   cardKind: .media,
                   usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
                 ),
@@ -898,11 +916,12 @@ private struct ResultRow: View {
       .focusSection()
     }
     .focusLiftRow(cardImageSize: MediaCard.defaultPosterSize)
+    .onDisappear { preloadDebounceTask?.cancel() }
   }
 }
 
 // MARK: - 人物结果行
-private struct PersonResultRow: View {
+struct PersonResultRow: View {
   @EnvironmentObject private var apiService: APIService
   private var memoryOptimization = MemoryOptimizationSettings()
   let title: String
@@ -935,20 +954,18 @@ private struct PersonResultRow: View {
       }
       .padding(.leading, 8)
 
-      ScrollView(.horizontal, showsIndicators: false) {
-        LazyHStack(spacing: 40) {
-          ForEach(Array(items.enumerated()), id: \.element.id) { entry in
-            let index = entry.offset
-            let item = entry.element
+      FocusedCardScrollView {
+        HStack(spacing: 40) {
+          let anchor = focusedItemId ?? imageAnchorId
+          let anchorIndex = anchor.flatMap { id in items.firstIndex { $0.id == id } }
+          FocusShelfCards(items: items, anchorID: anchor, width: PersonCard.imageSize.width) { index, item in
             PersonCard(
               person: item,
               loadsImage: loadsPageImages
                 && ImageLoadWindow.containsHorizontalItem(
                   at: index,
                   itemCount: items.count,
-                  anchorIndex: imageAnchorId.flatMap { id in
-                    items.firstIndex(where: { $0.id == id })
-                  },
+                  anchorIndex: anchorIndex,
                   cardKind: .person,
                   usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
                 )
@@ -1003,6 +1020,26 @@ private struct PersonResultRow: View {
 }
 
 // MARK: - 最佳结果行
+
+/// 最多 12 张，按列从上往下排。一次挂载所有列，末列只有一张时仍然靠上。
+struct BestResultColumns<Card: View>: View {
+  let items: [BestResultItem]
+  @ViewBuilder let card: (Int, BestResultItem) -> Card
+
+  var body: some View {
+    let columns = DetailPageRanges.ranges(count: items.count, size: items.count <= 3 ? 1 : 2)
+    HStack(alignment: .top, spacing: 26) {
+      ForEach(columns, id: \.lowerBound) { column in
+        VStack(spacing: 26) {
+          ForEach(Array(items[column].enumerated()), id: \.element.id) { entry in
+            card(column.lowerBound + entry.offset, entry.element)
+          }
+        }
+      }
+    }
+  }
+}
+
 private struct BestResultRow: View {
   @EnvironmentObject private var apiService: APIService
   private var memoryOptimization = MemoryOptimizationSettings()
@@ -1021,14 +1058,6 @@ private struct BestResultRow: View {
   /// 预加载防抖任务：避免快速滚动时触发过多无效请求
   @State private var preloadDebounceTask: Task<Void, Never>?
 
-  private var gridRows: [GridItem] {
-    if items.count <= 3 {
-      return [GridItem(.fixed(190))]
-    } else {
-      return [GridItem(.fixed(190), spacing: 26), GridItem(.fixed(190))]
-    }
-  }
-
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 10) {
@@ -1043,78 +1072,74 @@ private struct BestResultRow: View {
       }
       .padding(.leading, 8)
 
-      ScrollView(.horizontal, showsIndicators: false) {
-        LazyHGrid(rows: gridRows, spacing: 26) {
-          ForEach(Array(items.enumerated()), id: \.element.id) { entry in
-            let index = entry.offset
-            let item = entry.element
-            let loadsImage = loadsPageImages
-              && ImageLoadWindow.containsHorizontalItem(
-                at: index,
-                itemCount: items.count,
-                anchorIndex: imageAnchorId.flatMap { id in
-                  items.firstIndex(where: { $0.id == id })
-                },
-                cardKind: .media,
-                usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
-              )
-            switch item {
-            case .media(let media):
-              let subtitle = BestResultCard.mediaSubtitle(for: media)
+      FocusedCardScrollView {
+        BestResultColumns(items: items) { index, item in
+          let loadsImage = loadsPageImages
+            && ImageLoadWindow.containsHorizontalItem(
+              at: index,
+              itemCount: items.count,
+              anchorIndex: imageAnchorId.flatMap { id in
+                items.firstIndex(where: { $0.id == id })
+              },
+              cardKind: .media,
+              usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
+            )
+          switch item {
+          case .media(let media):
+            let subtitle = BestResultCard.mediaSubtitle(for: media)
 
-              BestResultCard(
-                title: media.cleanedTitle ?? "",
-                type: media.displayTypeText,
-                posterUrl: media.imageURLs(using: apiService).poster,
-                posterFallbackUrl: media.imageURLs(using: apiService).posterFallback,
-                subtitle: subtitle,
-                loadsImage: loadsImage,
-                action: {
-                  if let share = media.subscribeShare {
-                    onShareTapped(share)
-                  } else {
-                    preloadDebounceTask?.cancel()
-                    let sourceToken = navigationCoordinator.sourceToken()
-                    Task { @MainActor in
-                      await mediaActionHandler.openMediaDetail(
-                        media,
-                        in: navigationCoordinator,
-                        sourceToken: sourceToken,
-                        loadingPosterURL: media.imageURLs(using: apiService).poster
-                      )
-                    }
+            BestResultCard(
+              title: media.cleanedTitle ?? "",
+              type: media.displayTypeText,
+              posterUrl: media.imageURLs(using: apiService).poster,
+              posterFallbackUrl: media.imageURLs(using: apiService).posterFallback,
+              subtitle: subtitle,
+              loadsImage: loadsImage,
+              action: {
+                if let share = media.subscribeShare {
+                  onShareTapped(share)
+                } else {
+                  preloadDebounceTask?.cancel()
+                  let sourceToken = navigationCoordinator.sourceToken()
+                  Task { @MainActor in
+                    await mediaActionHandler.openMediaDetail(
+                      media,
+                      in: navigationCoordinator,
+                      sourceToken: sourceToken,
+                      loadingPosterURL: media.imageURLs(using: apiService).poster
+                    )
                   }
                 }
-              )
-              .focused($focusedItemId, equals: item.id)
-              .mediaContextMenu(
-                item: media
-              )
-            case .person(let person):
-              let sourceStr = MediaMetadataText.sourceTitle(for: person.source)
-              let jobOrChar =
-                (person.job != nil && !person.job!.isEmpty) ? person.job : person.character
-              let subtitleParts = ["人物", jobOrChar, sourceStr].compactMap { $0 }.filter {
-                !$0.isEmpty
               }
-              let subtitle = subtitleParts.joined(separator: " · ")
+            )
+            .focused($focusedItemId, equals: item.id)
+            .mediaContextMenu(
+              item: media
+            )
+          case .person(let person):
+            let sourceStr = MediaMetadataText.sourceTitle(for: person.source)
+            let jobOrChar =
+              (person.job != nil && !person.job!.isEmpty) ? person.job : person.character
+            let subtitleParts = ["人物", jobOrChar, sourceStr].compactMap { $0 }.filter {
+              !$0.isEmpty
+            }
+            let subtitle = subtitleParts.joined(separator: " · ")
 
-              BestResultCard(
-                title: person.name ?? "未知",
-                type: "人物",
-                posterUrl: person.imageURLs(using: apiService).profile,
-                subtitle: subtitle,
-                loadsImage: loadsImage,
-                action: { navigationCoordinator.push(person) }
-              )
-              .focused($focusedItemId, equals: item.id)
-              .compositingGroup()
-              .contextMenu {
-                Button {
-                  navigationCoordinator.push(person)
-                } label: {
-                  Label("详情", systemImage: AppSymbol.details)
-                }
+            BestResultCard(
+              title: person.name ?? "未知",
+              type: "人物",
+              posterUrl: person.imageURLs(using: apiService).profile,
+              subtitle: subtitle,
+              loadsImage: loadsImage,
+              action: { navigationCoordinator.push(person) }
+            )
+            .focused($focusedItemId, equals: item.id)
+            .compositingGroup()
+            .contextMenu {
+              Button {
+                navigationCoordinator.push(person)
+              } label: {
+                Label("详情", systemImage: AppSymbol.details)
               }
             }
           }
@@ -1153,7 +1178,7 @@ private struct BestResultRow: View {
         }
       }
     }
-    .padding(.top, 0)
+    .onDisappear { preloadDebounceTask?.cancel() }
   }
 }
 

@@ -19,6 +19,7 @@ struct MediaLibraryCard: View {
   let library: MediaLibrary
   /// 多台服务器时才写服务器名。
   let showsServerName: Bool
+  let loadsImage: Bool
   let action: () -> Void
 
   @FocusState private var isFocused: Bool
@@ -62,7 +63,7 @@ struct MediaLibraryCard: View {
         processor: hasCover
           ? DownsamplingImageProcessor(size: Self.size)
           : DownsamplingImageProcessor(size: Self.blurredSize) |> BlurImageProcessor(blurRadius: 5),
-        isEnabled: true,
+        isEnabled: loadsImage || isFocused,
         participatesInPageLifecycle: true,
         skipsMemoryCache: true,
         onFailure: {

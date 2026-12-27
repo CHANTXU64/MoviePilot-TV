@@ -846,8 +846,39 @@ extension VideoPlayer {
             updateFocusIfNeeded()
         }
 
+        private func isProgressSlider(_ item: (any UIFocusItem)?) -> Bool {
+            guard let slider = item as? UISliderContainer<Double> else { return false }
+
+            return slider.isDescendant(of: playbackControlsView)
+        }
+
+        var isProgressSliderFocused: Bool {
+            guard let window = viewIfLoaded?.window else { return false }
+            return isProgressSlider(UIFocusSystem.focusSystem(for: window)?.focusedItem)
+        }
+
+        func retryProgressFocus(remainingAttempts: inout Int) {
+            guard viewState.containerView === self, viewState.presentation == .controls,
+                  !viewState.isBeingDismissed, !mediaSession.isPlayerCovered, !viewState.isPresentingModal,
+                  let window = viewIfLoaded?.window, window.isKeyWindow,
+                  window.windowScene?.activationState == .foregroundActive,
+                  let system = UIFocusSystem.focusSystem(for: window)
+            else { return }
+
+            guard remainingAttempts > 0, !isProgressSlider(system.focusedItem) else {
+                viewState.focusCoordinator.finishDeferredFocus()
+                return
+            }
+            remainingAttempts -= 1
+            system.requestFocusUpdate(to: playbackControlsViewController)
+        }
+
         override func didUpdateFocus(in context: UIFocusUpdateContext, with coordinator: UIFocusAnimationCoordinator) {
             super.didUpdateFocus(in: context, with: coordinator)
+
+            if viewState.containerView === self, isProgressSlider(context.nextFocusedItem) {
+                viewState.focusCoordinator.finishDeferredFocus()
+            }
 
             // Complete the handoff synchronously when focus leaves the supplement.
             // A late animation completion must not undo navigation within the player

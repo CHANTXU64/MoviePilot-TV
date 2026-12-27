@@ -137,8 +137,21 @@ extension VideoPlayer {
         private func focusPlaybackControls() {
             let id = mediaSession?.item.isLiveStream == true ? Focus.controls : Focus.progress
 
-            focusCoordinator.focus(id)
+            let waitsForSlider = id == Focus.progress && presentation == .controls
+                && containerView?.isProgressSliderFocused != true
+            focusCoordinator.focus(id, deferringSecondaryControls: waitsForSlider)
             containerView?.setNeedsFocusUpdate()
+        }
+
+        /// 连续按上下集时，后一次切换会取代前一次，加载状态可能一直为真。
+        func playAdjacentItem(_ intent: PlaybackIntent) {
+            guard let mediaSession, intent.item.id != nil, !mediaSession.isPlayerCovered,
+                  !isBeingDismissed else { return }
+
+            mediaSession.playNewItem(intent: intent)
+            if presentation == .controls, mediaSession.state == .loadingItem, !isPresentingModal {
+                focusPlaybackControls()
+            }
         }
 
         func updateOverlayActionFocus(previousIDs: [OverlayAction.ID] = []) {
@@ -729,14 +742,16 @@ extension VideoPlayer {
                 },
                 // 换集、换版本开始加载：加载转圈在进度条上，要让它看得见，用户才知道操作已受理。
                 // 控制条已自动隐藏（自动接下一集）时露出进度条；在「选集」等面板里选了别的集时收起面板、露出进度条
-                // （系统播放器从选集列表选集后同样收起列表）。已经显示着进度条或控制条时不动。
+                // （系统播放器从选集列表选集后同样收起列表）。上下集按钮由 playAdjacentItem 交回焦点。
                 // 加载期间 activity 非 nil，canAutoDismiss 为假不会提前收；加载结束后由现有自动收起逻辑收掉。
                 ObservationToken { [weak mediaSession] in
                     mediaSession?.state == .loadingItem
                 } onChange: { [weak self] isLoadingItem in
-                    guard let self, isLoadingItem, Self.revealsProgressForItemLoading(from: presentation) else { return }
+                    guard let self, isLoadingItem else { return }
 
-                    showProgress(keepingControls: false)
+                    if Self.revealsProgressForItemLoading(from: presentation) {
+                        showProgress(keepingControls: false)
+                    }
                 },
             ]
 
@@ -745,6 +760,7 @@ extension VideoPlayer {
 
         func disconnect() {
             sessionObservations.removeAll()
+            focusCoordinator.finishDeferredFocus()
             cancelActivityIndicatorTasks()
             discardScrub()
             timer.stop()
@@ -925,6 +941,9 @@ extension VideoPlayer {
 
             lastAutoHideAt = interrupted ? nil : autoHideAt
             self.presentation = presentation
+            if presentation != .controls {
+                focusCoordinator.finishDeferredFocus()
+            }
             if presentation != .hidden {
                 bufferingRevealTask?.cancel()
                 bufferingRevealTask = nil
@@ -943,7 +962,9 @@ extension VideoPlayer {
                 containerView?.presentSupplementContainer(isPresentingSupplement)
             }
 
-            if isPresentingProgress, !wasPresentingProgress, focusesProgress {
+            if isPresentingProgress, focusesProgress,
+               !wasPresentingProgress || (presentation == .controls && !isProgressBarFocused)
+            {
                 focusPlaybackControls()
             }
 

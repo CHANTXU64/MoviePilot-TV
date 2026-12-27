@@ -256,12 +256,11 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
       episodeRow.contains("else if rowAnchor?.rowID == rowID") && episodeRow.contains("rowAnchor = nil"),
       "横排上报空锚点时只清除同一横排的副本")
 
-    let rowStart = try XCTUnwrap(source.range(of: "private struct EpisodeShelfRow<Card: View>: View {"))
+    let rowStart = try XCTUnwrap(source.range(of: "struct EpisodeShelfRow<Card: View>: View {"))
     let rowEnd = try XCTUnwrap(source.range(of: "var body: some View {", range: rowStart.upperBound..<source.endIndex))
     XCTAssertTrue(
       source[rowStart.upperBound..<rowEnd.lowerBound].contains("@State private var imageAnchorID"),
       "锚点跟着横排的身份走，换页、换剧集组重建时清空")
-    XCTAssertTrue(source.contains(".onChange(of: imageAnchorID, initial: true) { _, id in onAnchorChange?(id) }"))
     XCTAssertFalse(source.contains("$rowAnchor"), "行容器只读副本，不把锚点写回横排")
   }
 

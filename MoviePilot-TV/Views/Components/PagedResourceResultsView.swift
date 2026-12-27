@@ -87,19 +87,24 @@ struct PagedResourceResultsView<Header: View>: View {
     return ("取消", onCancel)
   }
 
+  private var hasSearchAction: Bool { search.canContinue || search.canRestart }
+
   private var resultsContent: some View {
     ScrollView(.vertical) {
       VStack(spacing: 24) {
         header()
-        if search.retainedCount > 0 || search.canContinue || search.canRestart { controls }
+        if search.retainedCount > 0 || hasSearchAction { controls }
         if search.retainedCount > 0 { filterBar }
         if let notice = search.ruleNotice { Text(notice).font(.caption).foregroundColor(.orange) }
         if let error = search.resultErrorMessage, !search.rows.isEmpty {
           Text(error).font(.caption).foregroundColor(.orange)
         }
         if search.rows.isEmpty {
-          EmptyDataView(title: "未找到相关资源", systemImage: AppSymbol.search, description: search.emptyDescription)
-            .padding(.top, 50)
+          EmptyDataView(
+            title: "未找到相关资源", systemImage: AppSymbol.search, description: search.emptyDescription,
+            providesFocusFallback: !hasSearchAction && search.retainedCount == 0
+          )
+          .padding(.top, 50)
         } else { resourceGrid }
       }
     }
@@ -128,7 +133,8 @@ struct PagedResourceResultsView<Header: View>: View {
       sortField: $search.sortField, sortType: $search.sortType,
       disabledOptions: disabledFilterOptions,
       onFilterChange: { search.updateProjection() },
-      onReapplyRules: search.canReapplyRules ? { search.reapplyRules() } : nil
+      onReapplyRules: search.canReapplyRules ? { search.reapplyRules() } : nil,
+      claimsSortFocus: !hasSearchAction
     )
     .disabled(downloadPresented)
   }

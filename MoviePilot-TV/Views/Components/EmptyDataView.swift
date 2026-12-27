@@ -4,6 +4,7 @@ struct EmptyDataView: View {
   let title: String
   let systemImage: String
   let description: String?
+  let providesFocusFallback: Bool
   let actionTitle: String?
   let action: (() -> Void)?
 
@@ -11,12 +12,14 @@ struct EmptyDataView: View {
     title: String = "暂无数据",
     systemImage: String = AppSymbol.empty,
     description: String? = nil,
+    providesFocusFallback: Bool = true,
     actionTitle: String? = nil,
     action: (() -> Void)? = nil
   ) {
     self.title = title
     self.systemImage = systemImage
     self.description = description
+    self.providesFocusFallback = providesFocusFallback
     self.actionTitle = actionTitle
     self.action = action
   }
@@ -45,8 +48,8 @@ struct EmptyDataView: View {
           Text(actionTitle)
         }
         .claimsInitialFocus()
-      } else {
-        // 即使没有操作，我们也使其可聚焦，以避免焦点跳到导航栏
+      } else if providesFocusFallback {
+        // 页面没有其他操作时，给空态留一个焦点，避免跳到导航栏。
         Color.clear
           .frame(height: 1)
           .focusable()

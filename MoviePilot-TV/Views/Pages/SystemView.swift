@@ -198,6 +198,7 @@ struct SystemView: View {
     }
     .onReceive(apiService.navigationResets) { _ in
       showAppInfo = false
+      orderResetPage = nil
       selectedDetail = nil
       updateNotice = nil
       showLogoutConfirmation = false
@@ -409,20 +410,27 @@ struct SystemView: View {
     transaction.animation = .easeInOut(duration: pageAnimationDuration)
   }
 
+  private var settingsCanHandleExit: Bool {
+    !topShelfPresentation.blocksInteraction && isSelected
+      && !showAppInfo && updateNotice == nil && selectedDetail == nil
+      && !showLogoutConfirmation && !confirmingTrueHD && clearingMemory == nil && !showsEpisodeTrialRule
+      && accountConfirmation == nil && accountForm == nil && revokingPlaintext == nil && orderResetPage == nil
+  }
+
   private func slidingPage(_ page: SystemSettingsPage, isActive: Bool) -> some View {
-    let handlesExit = !topShelfPresentation.blocksInteraction && isSelected && isActive && page != .root
+    let handlesExit = settingsCanHandleExit && isActive && page != .root
     return pageView(page, isActive: isActive)
       .frame(width: Self.listWidth, alignment: .top)
       .frame(maxHeight: .infinity, alignment: .top)
       .allowsHitTesting(isActive)
+      .accessibilityHidden(!isActive)
       // 修饰符一直挂着，不需要时只传空：按条件拆装会让整页重建，弹窗关闭后焦点和滚动位置都会丢。
       .onExitCommand(perform: handlesExit ? { handleExit() } : nil)
   }
 
   /// 子页的返回键。弹窗开着或正在关闭时不处理，避免关弹窗的同时退出本页。
   private func handleExit() {
-    guard !confirmingTrueHD && clearingMemory == nil, accountConfirmation == nil, accountForm == nil, revokingPlaintext == nil,
-      !PresentationReadyAction.isModalPresenting else { return }
+    guard settingsCanHandleExit, !PresentationReadyAction.isModalPresenting else { return }
     // 排序时拿起了一行：返回键先放下，留在本页。
     if movingContentID != nil {
       movingContentID = nil
@@ -526,10 +534,7 @@ struct SystemView: View {
         SystemSettingsRootBackObserver(
           // Sheet / Alert 呈现期间禁用 Menu 手势：否则按 Menu 关闭弹层时
           // 会同时触发 scrollTo(top)，随后焦点恢复又滚回原行，形成"先上滑再下滑"。
-          isEnabled: !topShelfPresentation.blocksInteraction && isSelected && isActive && page == .root
-            && !showAppInfo && updateNotice == nil && selectedDetail == nil
-            && !showLogoutConfirmation && !confirmingTrueHD && clearingMemory == nil && !showsEpisodeTrialRule
-            && accountConfirmation == nil && accountForm == nil,
+          isEnabled: settingsCanHandleExit && isActive && page == .root,
           onExitPress: {
             focusedItem = nil
             // 列表滚回顶部，左侧也回到首页默认的样子，不停在已经滚走的那一行。

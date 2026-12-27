@@ -671,6 +671,10 @@ private struct EpisodeBrowser: View {
     // 播放结束或取消后回到起播的那一集。
     .playbackFocusReturn(
       $focusRestore, focused: focus, focus: $focus, isEnabled: allowsRequests,
+      canRestore: { target in
+        guard case .episode(let id) = target, case .episodes(let episodes) = rowContent else { return false }
+        return visibleEpisodes(episodes).contains { $0.id == id }
+      },
       match: { target in
         guard case .episode(let owner, let series, let id) = target, owner == focusOwnerID, series == tmdbID
         else { return nil }
@@ -1378,7 +1382,7 @@ enum EpisodeCardLayout {
   }
 }
 
-private struct EpisodeShelfRow<Card: View>: View {
+struct EpisodeShelfRow<Card: View>: View {
   @EnvironmentObject private var apiService: APIService
   let episodes: ArraySlice<MoviePilotEpisode>
   let focusedEpisodeID: MoviePilotEpisode.ID?
@@ -1386,7 +1390,7 @@ private struct EpisodeShelfRow<Card: View>: View {
   /// 图片按它为中心加载，前面的集先不下载。
   var scrollTargetID: MoviePilotEpisode.ID? = nil
   /// 本行当前看着的那一集变了：聚焦过的那一集，或焦点离开期间被「接着看」重新滚到的那一集。
-  /// 它就是惰性横排渲染窗口的中心，行容器据此决定跳过行头后停在哪一集，不会写一个没渲染的卡。
+  /// 它也是卡片窗口的中心，行容器据此决定跳过行头后停在哪一集，不会写一个没渲染的卡。
   var onAnchorChange: ((MoviePilotEpisode.ID?) -> Void)? = nil
   @ViewBuilder let card: (MoviePilotEpisode, Bool) -> Card
   private var memoryOptimization = MemoryOptimizationSettings()
@@ -1398,9 +1402,12 @@ private struct EpisodeShelfRow<Card: View>: View {
     let anchorIndex = episodes.firstIndex { $0.id == anchorID }
       .map { $0 - episodes.startIndex }
     ScrollViewReader { proxy in
-    ScrollView(.horizontal, showsIndicators: false) {
-      LazyHStack(alignment: .top, spacing: EpisodeCardLayout.spacing) {
-        ForEach(Array(episodes.enumerated()), id: \.element.id) { offset, episode in
+    FocusedCardScrollView(inset: 81) {
+      HStack(alignment: .top, spacing: EpisodeCardLayout.spacing) {
+        FocusShelfCards(
+          items: episodes, anchorID: anchorID, width: EpisodeCardLayout.stillSize.width,
+          spacing: EpisodeCardLayout.spacing
+        ) { offset, episode in
           card(episode, ImageLoadWindow.containsHorizontalItem(
             at: offset, itemCount: episodes.count, anchorIndex: anchorIndex, cardKind: .episode,
             usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
@@ -1416,16 +1423,15 @@ private struct EpisodeShelfRow<Card: View>: View {
     .onChange(of: focusedEpisodeID, initial: true) { _, id in
       if let id { imageAnchorID = id }
     }
-    // 重建时首次上报的是清空后的值，行容器的副本不会留着上一个横排的位置。
-    .onChange(of: imageAnchorID, initial: true) { _, id in onAnchorChange?(id) }
+    // 在锚点对应的卡片已经挂载后定位。用户已开始选集时，续播提示不能拉走横排。
+    .onChange(of: imageAnchorID, initial: true) { _, id in
+      onAnchorChange?(id)
+      guard let id, id == scrollTargetID, focusedEpisodeID == nil else { return }
+      proxy.scrollTo(id, anchor: EpisodeCardLayout.leadingScrollAnchor(cardWidth: EpisodeCardLayout.stillSize.width))
+    }
     .onChange(of: scrollTargetID, initial: true) { _, id in
-      // 只在要停的那一集变了（观看进度到了、刷新了）时滚一次；用户自己翻过本行、焦点离开后不再拉回去。
-      guard let id, focusedEpisodeID == nil else { return }
+      guard let id, focusedEpisodeID == nil, episodes.contains(where: { $0.id == id }) else { return }
       imageAnchorID = id
-      // 等这一轮布局提交后再滚，惰性横排才认得出目标。不加动画：直接停在那一集，不从第一集滑过去。
-      Task { @MainActor in
-        proxy.scrollTo(id, anchor: EpisodeCardLayout.leadingScrollAnchor(cardWidth: EpisodeCardLayout.stillSize.width))
-      }
     }
     }
   }

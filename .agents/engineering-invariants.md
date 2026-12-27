@@ -37,6 +37,7 @@
 | 响应列表里单条数据坏掉 | `LossyDecodable`：默认用 `decodeArray`，它区分“合法空数组”与“非空但全部无法解码”；只有端点合同把“全部条目无效”也视为合法的无可用项时，才用 `decodeIfPresent` 加 `compactMap`，并另外验证信封必需键（§2） |
 | 用户可见失败与日志 | `NotificationManager`、`Logger`（§8） |
 | 按后端版本开放新行为、提示新副作用 | `BackendVersionGate`：`isAvailable(since:)` 读不出版本时不开放，`mayHaveSideEffect(since:)` 读不出时照常提示；起始版本登记在使用处（§7）。入口和普通读取可用上次版本，权限、范围和副作用判断只用本轮确认值 |
+| 横排焦点可见性、跨行居中 | `FocusedCardScrollView` 让系统处理左右移动，停稳后复核可见性；等宽长行用 `FocusShelfCards` 提前挂载相邻目标；`FocusRowScroll` 优先用系统滚动终点对齐整行，补滚前复核焦点并在离开时取消（§6） |
 | 焦点从相邻行移进来时改落点 | `FocusRedirector`：一直占 1pt、只切换 `isEnabled`；焦点已在目标控件组里时关掉（§6） |
 
 - 同一类手写守卫第三次出现时，优先抽取或扩展共享机制，并补充上表；抽取须保持现有测试钉住的语义，确需改变的逐条说明理由并同步测试。只出现一次的问题不预先建框架。

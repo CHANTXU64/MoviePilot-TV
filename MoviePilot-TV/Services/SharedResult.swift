@@ -8,9 +8,7 @@ final class SharedResult<Value: Sendable> {
   private(set) var result: Result<Value, Error>?
   private var waiters: [UUID: CheckedContinuation<Result<Value, Error>, Never>] = [:]
 
-  #if TESTING
-    var waiterCount: Int { waiters.count }
-  #endif
+  var waiterCount: Int { waiters.count }
 
   private func addWaiter(
     _ id: UUID,
