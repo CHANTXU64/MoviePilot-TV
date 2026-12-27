@@ -43,6 +43,10 @@ struct MediaContextMenuItems: View {
     apiService.accessPolicy.canSearchResources
   }
 
+  private func actionSource() -> MediaActionSource {
+    MediaActionSource(coordinator: navigationCoordinator, token: navigationCoordinator.sourceToken())
+  }
+
   private var usesDefaultTMDBDetail: Bool {
     SystemViewModel.shouldDefaultOpenTMDBDetail && apiService.supportsTMDBRecognitionReporting
   }
@@ -103,9 +107,7 @@ struct MediaContextMenuItems: View {
         // TMDB 详情页：复用 MediaActionHandler 逻辑，点击时实时获取/识别 TMDB ID
         // 不依赖预加载状态，按钮永远可点，避免菜单状态不刷新的问题
         Button {
-          let navigationSource = navigationCoordinator.sourceToken()
-          let actionSource = MediaActionSource(
-            coordinator: navigationCoordinator, token: navigationSource)
+          let source = actionSource()
           Task {
             // 优先传入预加载的映射目标或 tmdbId，避免重复网络请求；真正需要发识别请求时才开启进度。
             // ⚠️ 此处在 Button 操作中（非 body 渲染），可安全使用 getTask
@@ -128,7 +130,7 @@ struct MediaContextMenuItems: View {
                 targetTmdbId: preloadedTmdbId,
                 mappingMedia: MediaActionHandler.mappingMedia(for: detail, card: item),
                 routeSourceSeason: MediaActionHandler.routeSourceSeason(for: detail, card: item),
-                source: actionSource
+                source: source
               )
             }
             if let target {
@@ -138,7 +140,7 @@ struct MediaContextMenuItems: View {
                 loadingPosterURL: images.poster,
                 sourcePosterSources: MediaDetailPlaceholderImage.posterSources(
                   for: item, using: apiService),
-                ifCurrent: navigationSource
+                ifCurrent: source.token
               )
             }
           }
@@ -175,28 +177,32 @@ struct MediaContextMenuItems: View {
 
       if canSearchResources {
         Button {
-          let navigationSource = navigationCoordinator.sourceToken()
+          let source = actionSource()
           Task { @MainActor in
             if let request = await mediaActionHandler.searchResourcesTargetUsingDefaultSites(
-              for: item
+              for: item, source: source
             ) {
-              navigationCoordinator.push(request, ifCurrent: navigationSource)
+              navigationCoordinator.push(request, ifCurrent: source.token)
             }
           }
         } label: {
           Label("搜索资源", systemImage: AppSymbol.search)
         }
+        .disabled(!item.hasResourceSearchTarget)
         if SubtitleSearchRequest.supportsSubtitleSearch(item) {
           Button {
-            let navigationSource = navigationCoordinator.sourceToken()
+            let source = actionSource()
             Task { @MainActor in
-              if let request = await mediaActionHandler.subtitleSearchRequestUsingDefaultSites(for: item) {
-                navigationCoordinator.push(request, ifCurrent: navigationSource)
+              if let request = await mediaActionHandler.subtitleSearchRequestUsingDefaultSites(
+                for: item, source: source
+              ) {
+                navigationCoordinator.push(request, ifCurrent: source.token)
               }
             }
           } label: {
             Label("搜索字幕", systemImage: AppSymbol.searchSubtitles)
           }
+          .disabled(!item.hasResourceSearchTarget)
         }
       }
     }

@@ -1979,16 +1979,17 @@ struct MediaDetailView: View {
               Menu {
                 Group {
                   Menu {
+                    let waiting = viewModel.siteFilter.isWaitingForSites(for: .resource)
                     Button {
                       guard allowsRequests, !isEntryLoading else { return }
-                      let request = mediaActionHandler.searchResourcesTarget(
-                        for: viewModel.detail,
-                        sites: viewModel.siteFilter.sitesString(for: .resource)
-                      )
+                      guard case .sites(let sites) = viewModel.siteFilter.submission(for: .resource),
+                        let request = mediaActionHandler.searchResourcesTarget(for: viewModel.detail, sites: sites)
+                      else { return }
                       navigateFromSecondPage(to: request)
                     } label: {
-                      Label("开始搜索", systemImage: AppSymbol.search)
+                      Label(waiting ? "正在加载站点…" : "开始搜索", systemImage: AppSymbol.search)
                     }
+                    .disabled(waiting || !viewModel.detail.hasResourceSearchTarget)
                     // 多选：点站点不收起菜单，勾好再按「开始搜索」。
                     SearchSiteSelectionMenuItems(viewModel: viewModel.siteFilter)
                       .menuActionDismissBehavior(.disabled)
@@ -2002,16 +2003,17 @@ struct MediaDetailView: View {
                   }
                   if canSearchSubtitles {
                     Menu {
+                      let waiting = viewModel.siteFilter.isWaitingForSites(for: .subtitle)
                       Button {
                         guard allowsRequests, !isEntryLoading else { return }
-                        guard let request = mediaActionHandler.subtitleSearchRequest(
-                          for: viewModel.detail,
-                          sites: viewModel.siteFilter.sitesString(for: .subtitle)
-                        ) else { return }
+                        guard case .sites(let sites) = viewModel.siteFilter.submission(for: .subtitle),
+                          let request = mediaActionHandler.subtitleSearchRequest(for: viewModel.detail, sites: sites)
+                        else { return }
                         navigateFromSecondPage(to: request)
                       } label: {
-                        Label("开始搜索", systemImage: AppSymbol.search)
+                        Label(waiting ? "正在加载站点…" : "开始搜索", systemImage: AppSymbol.search)
                       }
+                      .disabled(waiting)
                       SearchSiteSelectionMenuItems(viewModel: viewModel.siteFilter)
                         .menuActionDismissBehavior(.disabled)
                     } label: {

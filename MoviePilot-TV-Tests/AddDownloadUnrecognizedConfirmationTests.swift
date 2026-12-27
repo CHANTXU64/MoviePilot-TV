@@ -211,6 +211,42 @@ final class AddDownloadUnrecognizedConfirmationTests: XCTestCase {
     XCTAssertEqual(count, 1)
   }
 
+  func testPrefilledTorrentIdentityIsRecheckedBeforeSubmitting() async throws {
+    await AddDownloadUnrecognizedStub.shared.reset(responses: [Self.successResponse])
+    let api = makeService()
+    var torrent = Self.torrentFixture()
+    torrent.media_source = "douban"
+    torrent.media_id = "603"
+    let model = AddDownloadViewModel(torrent: torrent, apiService: api)
+    XCTAssertEqual(model.mediaId, "603")
+    await AddDownloadUnrecognizedStub.shared.setSettings(version: "v2.15.6")
+    _ = try await api.fetchSettings()
+    await model.addDownload()
+    let sent = await AddDownloadUnrecognizedStub.shared.bodyCount
+    XCTAssertEqual(sent, 0)
+    XCTAssertEqual(model.errorMessage, BackendChanged.server.localizedDescription)
+  }
+
+  func testIgnoredMusicSourceDoesNotRequireV3WhenSubmittingVideo() async throws {
+    await AddDownloadUnrecognizedStub.shared.reset(responses: [Self.successResponse])
+    let api = makeService()
+    var torrent = Self.torrentFixture()
+    torrent.category = "电影"
+    torrent.media_source = "theaudiodb"
+    torrent.media_id = "123"
+    let model = AddDownloadViewModel(torrent: torrent, apiService: api)
+    await AddDownloadUnrecognizedStub.shared.setSettings(version: "v2.15.6")
+    _ = try await api.fetchSettings()
+    await model.addDownload()
+    let sent = await AddDownloadUnrecognizedStub.shared.bodyCount
+    XCTAssertEqual(sent, 1)
+    XCTAssertNil(model.errorMessage)
+    let body = try await Self.topLevelBody(at: 0)
+    XCTAssertNil(body["music_type"])
+    XCTAssertNil(body["media_id"])
+    XCTAssertNil((body["torrent_in"] as? [String: Any])?["media_id"])
+  }
+
   func testConfirmResendsSamePayloadWithAllowUnrecognized() async throws {
     await AddDownloadUnrecognizedStub.shared.reset(responses: [
       Self.requiresConfirmationResponse, Self.successResponse,
@@ -613,6 +649,51 @@ final class AddDownloadUnrecognizedConfirmationTests: XCTestCase {
     XCTAssertEqual(count, 2)
     let body = try await Self.topLevelBody(at: 1)
     XCTAssertEqual(body["allow_unrecognized"] as? Bool, true)
+  }
+
+  func testAutomaticTypePrefillKeepsEditableTextFieldWhenCleared() async throws {
+    var torrent = Self.torrentFixture()
+    torrent.media_source = "douban"
+    torrent.media_id = "123"
+    let client = makeService()
+    let presentation = DownloadSheetPresentation()
+    let host = UIHostingController(rootView: DownloadSheetHost(
+      presentation: presentation, apiService: client, torrent: torrent).environmentObject(client))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    func textField(in view: UIView) -> UITextField? {
+      if let field = view as? UITextField { return field }
+      for child in view.subviews {
+        if let field = textField(in: child) { return field }
+      }
+      return nil
+    }
+    presentation.isPresented = true
+    try await waitForSheet {
+      guard let sheet = host.presentedViewController, let model = presentation.model else { return false }
+      return sheet.viewIfLoaded?.window != nil && sheet.transitionCoordinator == nil
+        && !sheet.isBeingPresented && !model.isLoading && textField(in: sheet.view)?.text == "123"
+    }
+    let sheet = try XCTUnwrap(host.presentedViewController)
+    let field = try XCTUnwrap(textField(in: sheet.view))
+    XCTAssertTrue(field.isEnabled)
+    XCTAssertTrue(field.isUserInteractionEnabled)
+    let model = try XCTUnwrap(presentation.model)
+    XCTAssertEqual(model.mediaType, "")
+    model.mediaId = ""
+    try await waitForSheet { field.text?.isEmpty == true && field.window != nil }
+    XCTAssertTrue(textField(in: sheet.view) === field)
+    XCTAssertTrue(field.isEnabled)
+    presentation.isPresented = false
+    try await waitForSheet { host.presentedViewController == nil }
   }
 
   func testReopenedSheetSurvivesLateDownloadSuccess() async throws {

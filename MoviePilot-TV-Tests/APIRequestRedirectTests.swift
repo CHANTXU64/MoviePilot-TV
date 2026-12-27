@@ -29,6 +29,28 @@ final class APIRequestRedirectTests: XCTestCase {
 
   // MARK: - MoviePilot 主通道
 
+  func testLoginRejectsWebPageURLsBeforeSendingCredentials() async throws {
+    let model = LoginViewModel(manager: makeService().fixtureManager)
+    model.username = "user"
+    model.password = "pass"
+    model.serverURL = "192.0.2.10:3000"
+    let loggedInWithoutScheme = await model.login()
+    XCTAssertFalse(loggedInWithoutScheme)
+    let hint = try XCTUnwrap(model.errorMessage)
+    XCTAssertTrue(hint.contains("http://") && hint.contains("https://"))
+    XCTAssertTrue(APIRequestRedirectURLProtocol.requests(host: "192.0.2.10").isEmpty)
+    for suffix in ["?lang=zh", "/#/dashboard", "#", "?", "?lang=%FF", "#%FF"] {
+      model.serverURL = "https://redirect-tests.local/mp" + suffix
+      let loggedIn = await model.login()
+      XCTAssertFalse(loggedIn)
+      XCTAssertTrue(model.errorMessage?.contains("服务器根地址") == true)
+      XCTAssertTrue(model.errorMessage?.contains("查询参数和 # 片段") == true)
+    }
+    XCTAssertTrue(APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").isEmpty)
+    XCTAssertEqual(SessionStore.normalizedBaseURL(" https://redirect-tests.local/mp%3F%23/sub/ "),
+      "https://redirect-tests.local/mp%3F%23/sub")
+  }
+
   func testLoginFollowsSameBoundaryRedirectAndKeepsPostBody() async throws {
     APIRequestRedirectURLProtocol.setRedirects {
       $0.login = URL(string: "https://redirect-tests.local/api/v1/login/access-token/")
@@ -2543,7 +2565,7 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
 
   override class func canInit(with request: URLRequest) -> Bool {
     [
-      "redirect-tests.local", "redirect-elsewhere.local", "cdn-redirect-tests.local",
+      "redirect-tests.local", "redirect-elsewhere.local", "cdn-redirect-tests.local", "192.0.2.10",
       "emby-tests.local", "emby-elsewhere.local", "api.github.com", "raw.githubusercontent.com",
     ]
       .contains(request.url?.host ?? "")

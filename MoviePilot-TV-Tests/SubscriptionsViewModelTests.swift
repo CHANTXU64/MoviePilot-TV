@@ -1379,6 +1379,21 @@ final class SubscriptionsViewModelTests: XCTestCase {
     XCTAssertEqual(ids(history), [7], "记录还在")
   }
 
+  func testHistoryResubscribePreservesBusinessRejection() async throws {
+    serveMovieHistory([7])
+    stub.respond("/subscribe", #"{"success":false,"message":"已存在此订阅"}"#)
+    let history = makeHistory(makeService())
+    await history.load()
+    let record = try XCTUnwrap(history.cards.first?.history)
+    do {
+      _ = try await history.resubscribe(record)
+      XCTFail("拒绝创建时不能当成成功")
+    } catch {
+      XCTAssertEqual(APIError.subscriptionFailureText(error, fallback: "重新订阅失败"), "已存在此订阅")
+      XCTAssertEqual(ids(history), [7])
+    }
+  }
+
   /// 正在重新订阅时不能吞掉同条记录的删除。
   func testHistoryResubscribeDoesNotBlockDeletion() async throws {
     serveMovieHistory([7])

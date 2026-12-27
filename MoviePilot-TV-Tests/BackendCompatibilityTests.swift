@@ -2471,7 +2471,7 @@ final class BackendCompatibilityReadOnlyTests: XCTestCase {
         requirement: .permission(.search)
       ) {
         for query in titleQueries {
-          let results = try await service.searchResources(keyword: query, sites: config.resourceSites)
+          let results = try await service.searchResources(.init(keyword: query, sites: config.resourceSites))
           assertResourceSearchResults(
             results,
             label: "resource title search \(query)"
@@ -2479,7 +2479,8 @@ final class BackendCompatibilityReadOnlyTests: XCTestCase {
         }
 
         for mediaID in mediaIDs {
-          let results = try await service.searchResources(keyword: mediaID, sites: config.resourceSites)
+          let results = try await service.searchResources(
+            .init(keyword: mediaID, sites: config.resourceSites, isMediaSearch: true))
           assertResourceSearchResults(
             results,
             label: "resource media-id search \(mediaID)"
@@ -2596,8 +2597,8 @@ final class BackendCompatibilityReadOnlyTests: XCTestCase {
         )
         XCTAssertEqual(
           Set(siteFilter.availableSites.map(\.id)),
-          Set(allSites.map(\.id)),
-          "Production SiteFilter should load the /site/ authoritative domain."
+          Set(allSites.filter { $0.is_active?.value == true }.map(\.id)),
+          "Production SiteFilter should offer enabled sites only."
         )
 
         let expectedAllActiveSitesString = allSites
@@ -2606,10 +2607,9 @@ final class BackendCompatibilityReadOnlyTests: XCTestCase {
           .sorted()
           .map(String.init)
           .joined(separator: ",")
-        let allActiveSitesString = try XCTUnwrap(
-          siteFilter.sitesString,
-          "Production SiteFilter should encode all active site IDs for the all-sites selection."
-        )
+        guard case .sites(let allActiveSitesString?) = siteFilter.siteQuery(for: .resource) else {
+          return XCTFail("The all-sites selection should encode active site IDs.")
+        }
         XCTAssertEqual(allActiveSitesString, expectedAllActiveSitesString)
 
         // 修复后：TV 选「全部站点」显式发送全部启用站点 ID，后端必须接受并产生搜索流。

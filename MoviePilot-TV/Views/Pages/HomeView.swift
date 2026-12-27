@@ -953,19 +953,9 @@ private struct MediaSectionView: View {
       if navigationCoordinator.canViewDetails {
         LibraryRecognitionButton(viewModel: viewModel, item: item, server: server, origin: origin, resume: true)
       }
-      // 剧集的副标题是季集和集名，不是年份；有服务器条目 ID 时按下再按外部编号认出是哪部片。
       MediaServerSearchMenuItems(
-        info: ContinueWatchingDisplay.mediaInfo(
-          title: item.title, type: item.type, subtitle: item.subtitle),
-        resolveIdentity: continueWatchingIdentityResolver(for: item, server: server, origin: origin))
+        viewModel: viewModel, item: item, server: server, origin: origin, resume: true)
     }
-  }
-
-  private func continueWatchingIdentityResolver(
-    for item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination?
-  ) -> (@MainActor () async -> MediaInfo?)? {
-    guard viewModel.serverItemID(item, server: server) != nil else { return nil }
-    return { await viewModel.continueWatchingMediaInfo(for: item, server: server, origin: origin) }
   }
 
   /// 卡片显示和进详情占位共用同一份图片来源定义，避免两处各写一遍后漂移。
@@ -1034,18 +1024,34 @@ private struct MediaSectionView: View {
 }
 
 /// 媒体服务器条目（「最近添加」「继续观看」和各个库里的）长按菜单里的「搜索资源」「搜索字幕」。
-/// 与 TMDB 媒体卡的菜单不同：这些条目常常没有 TMDB 编号，识别不出时退回按标题搜索，动作照样完成。
-/// 没有搜索权限时两项都不出现；期间页面变了就不再推入。
 struct MediaServerSearchMenuItems: View {
   @EnvironmentObject private var apiService: APIService
-  /// 识别和搜索用的媒体信息。年份只在确实是年份时给（剧集副标题是季集和集名，不是年份）。
-  let info: MediaInfo
-  /// 按下时先按服务器上的外部编号认出是哪部片（「继续观看」用）：同名不同年的剧不会搜错。
-  /// 返回 nil 表示没认出来或期间换了账号：换账号由下面的会话守卫终止整个操作，认不出才用 `info` 按标题识别。
-  /// 「最近添加」不传，维持原样。
-  var resolveIdentity: (@MainActor () async -> MediaInfo?)? = nil
   @EnvironmentObject private var mediaActionHandler: MediaActionHandler
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
+
+  let info: MediaInfo
+  let resolveIdentity: (@MainActor () async -> MediaInfo?)?
+  var canAttemptSearch: Bool { info.hasResourceSearchTarget || resolveIdentity != nil }
+
+  init(
+    viewModel: HomeViewModel, item: MediaServerPlayItem, server: String,
+    origin: PlaybackServer.Destination?, resume: Bool = false
+  ) {
+    let input = LibraryRecognitionInput(item, resume: resume)
+    info = MediaInfo(title: input.title, type: input.type, year: input.year)
+    // 继续观看优先核对服务器身份；其他卡片只在缺片名时补查。
+    if (resume || !info.hasResourceSearchTarget), !item.isCollection, item.playbackKind != .season,
+      let destination = origin ?? viewModel.mediaServerDestination(named: server),
+      viewModel.playableServer(for: MediaLibraryServer(name: server, destination: destination)) != nil,
+      viewModel.serverItemID(item, server: server) != nil
+    {
+      resolveIdentity = {
+        await viewModel.mediaServerSearchInfo(for: item, server: server, origin: destination, resume: resume)
+      }
+    } else {
+      resolveIdentity = nil
+    }
+  }
 
   private var canSearchResources: Bool {
     apiService.accessPolicy.canSearchResources
@@ -1058,39 +1064,17 @@ struct MediaServerSearchMenuItems: View {
         let actionSource = MediaActionSource(
           coordinator: navigationCoordinator, token: navigationSource)
         Task {
-          guard apiService.accessPolicy.canSearchResources, actionSource.isCurrent else { return }
-          let sessionSnapshot = apiService.sessionSnapshot()
-          // 识别进度只在外部身份查询和 TMDB 识别期间显示；拿到目标后立刻结束，不覆盖后续站点接口耗时。
-          // 识别不出来会退回按标题搜索，动作照样完成，所以这里不弹「未识别到此媒体的TMDB信息」：
-          // 否则弹窗与跳转同时发生。
-          let (info, target) = await mediaActionHandler.recognizeMediaServerTarget(
-            for: self.info,
-            resolveIdentity: resolveIdentity,
-            notifyWhenUnrecognized: false, useSharedMapping: false,
-            source: actionSource,
-            sessionSnapshot: sessionSnapshot
-          )
-          // 期间换了账号或离开原页面就终止整个操作：不再继续读取默认搜索站点。
-          guard apiService.isSessionUnchanged(from: sessionSnapshot), actionSource.isCurrent else { return }
-          if let target {
-            if let request = await mediaActionHandler.searchResourcesTargetUsingDefaultSites(
-              for: target, source: actionSource)
-            {
-              navigationCoordinator.push(request, ifCurrent: navigationSource)
-            }
-          } else {
-            let sites = await SystemViewModel.normalizedDefaultSearchSitesString(apiService: apiService)
-            guard apiService.isSessionUnchanged(from: sessionSnapshot), actionSource.isCurrent else { return }
-            let request = ResourceSearchRequest(
-              keyword: info.title ?? "", type: info.type, area: nil, title: nil, year: nil,
-              season: nil, mediaInfo: nil, sites: sites)
+          if let request = await mediaActionHandler.searchResourcesTargetUsingDefaultSites(
+            for: info, recognizeIfNeeded: true, resolveIdentity: resolveIdentity, source: actionSource)
+          {
             navigationCoordinator.push(request, ifCurrent: navigationSource)
           }
         }
       } label: {
         Label("搜索资源", systemImage: AppSymbol.search)
       }
-      if SubtitleSearchRequest.supportsSubtitleSearch(type: info.type) {
+      .disabled(!canAttemptSearch)
+      if SubtitleSearchRequest.supportsSubtitleSearch(info) {
         Button {
           let navigationSource = navigationCoordinator.sourceToken()
           let actionSource = MediaActionSource(
@@ -1107,6 +1091,7 @@ struct MediaServerSearchMenuItems: View {
         } label: {
           Label("搜索字幕", systemImage: AppSymbol.searchSubtitles)
         }
+        .disabled(!canAttemptSearch)
       }
     }
   }

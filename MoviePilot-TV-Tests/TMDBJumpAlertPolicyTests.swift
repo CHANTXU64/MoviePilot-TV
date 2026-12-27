@@ -82,12 +82,15 @@ final class TMDBJumpAlertPolicyTests: XCTestCase {
     let service = try makeFailingService()
     defer { APIService.removeURLProtocolForTesting(TMDBRecognitionFailureURLProtocol.self) }
     let handler = MediaActionHandler(apiService: service)
+    let feedback = NotificationManager(manager: service.fixtureManager)
 
-    let target = await handler.getTMDBJumpTarget(
+    let request = await handler.searchResourcesTargetUsingDefaultSites(
       for: MediaInfo(title: "这个杀手不太冷", type: "电影", year: "1994"),
-      notifyWhenUnrecognized: false, useSharedMapping: false)
+      recognizeIfNeeded: true, resolveIdentity: { nil }, source: nil)
 
-    XCTAssertNil(target)
+    XCTAssertEqual(request?.keyword, "这个杀手不太冷")
+    XCTAssertNil(request?.mediaInfo)
+    XCTAssertFalse(feedback.isShowing)
     XCTAssertEqual(handler.tmdbRecognitionFailureCount, 0)
     XCTAssertFalse(handler.showTMDBNotFoundAlert)
   }
@@ -147,20 +150,10 @@ final class TMDBJumpAlertPolicyTests: XCTestCase {
 
     // 1. 搜索资源（继续观看场景）：resolveIdentity 返回已有 tmdb_id，在读取站点前识别进度必须已经撤下。
     TMDBRecognitionGatedURLProtocol.stub.reset(mode: .empty)
-    let (_, target) = await handler.recognizeMediaServerTarget(
-      for: MediaInfo(title: "黑客帝国", type: "电影"),
-      resolveIdentity: {
-        MediaInfo(tmdb_id: 603, source: "themoviedb", media_id: "603", title: "黑客帝国", type: "电影")
-      },
-      notifyWhenUnrecognized: false,
-      useSharedMapping: false,
-      source: source
-    )
-    XCTAssertEqual(target?.tmdb_id, 603)
-    XCTAssertFalse(handler.isRecognizingTmdb, "识别阶段返回后进度必须已关闭")
-
     let resourceSiteTask = Task {
-      await handler.searchResourcesTargetUsingDefaultSites(for: target!)
+      await handler.searchResourcesTargetUsingDefaultSites(
+        for: MediaInfo(title: "黑客帝国", type: "电影"), recognizeIfNeeded: true,
+        resolveIdentity: { MediaInfo(tmdb_id: 603, type: "电影") }, source: source)
     }
     for _ in 0..<100 where !TMDBRecognitionGatedURLProtocol.stub.hasInFlightRequest {
       try? await Task.sleep(for: .milliseconds(10))
@@ -203,7 +196,7 @@ final class TMDBJumpAlertPolicyTests: XCTestCase {
     let service = makeGatedService()
     let handler = MediaActionHandler(apiService: service)
 
-    // 1. 搜索资源（recognizeMediaServerTarget）
+    // 1. 搜索资源
     do {
       let coordinator = ImageNavigationCoordinator(apiService: service)
       coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
@@ -212,15 +205,13 @@ final class TMDBJumpAlertPolicyTests: XCTestCase {
 
       var resumeIdentity: CheckedContinuation<MediaInfo?, Never>?
       let task = Task {
-        await handler.recognizeMediaServerTarget(
-          for: MediaInfo(title: "未命中片名", type: "电影"),
+        await handler.searchResourcesTargetUsingDefaultSites(
+          for: MediaInfo(title: "未命中片名", type: "电影"), recognizeIfNeeded: true,
           resolveIdentity: {
             await withCheckedContinuation { continuation in
               resumeIdentity = continuation
             }
           },
-          notifyWhenUnrecognized: false,
-          useSharedMapping: false,
           source: source
         )
       }
@@ -237,7 +228,7 @@ final class TMDBJumpAlertPolicyTests: XCTestCase {
       XCTAssertFalse(handler.isRecognizingTmdb)
 
       resumeIdentity?.resume(returning: MediaInfo(title: "未命中片名", type: "电影"))
-      let (_, target) = await task.value
+      let target = await task.value
       XCTAssertNil(target)
       XCTAssertTrue(
         TMDBRecognitionGatedURLProtocol.stub.requestedPaths.isEmpty,
@@ -346,6 +337,89 @@ final class TMDBJumpAlertPolicyTests: XCTestCase {
       TMDBRecognitionGatedURLProtocol.stub.release()
       let request = await task.value
       XCTAssertNil(request, "读默认字幕站点期间离页后不应返回旧导航目标")
+    }
+  }
+
+  func testMissingShortcutTargetNotifiesOnceOnlyWhileCurrent() async throws {
+    let service = makeGatedService()
+    let handler = MediaActionHandler(apiService: service)
+    let feedback = NotificationManager(manager: service.fixtureManager)
+    var messages = [String]()
+    let observer = feedback.$message.dropFirst().sink { messages.append($0) }
+    defer { observer.cancel() }
+    for leave in [false, true] {
+      for subtitle in [false, true] {
+        let coordinator = ImageNavigationCoordinator(apiService: service)
+        coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
+        defer { coordinator.retire() }
+        let source = MediaActionSource(coordinator: coordinator, token: coordinator.sourceToken())
+        let item = MediaInfo(title: " ", type: "电影")
+        let resolve: @MainActor () async -> MediaInfo? = {
+          if leave { coordinator.setStackPresentation(isSelected: false, scenePhase: .active) }
+          return nil
+        }
+        let before = messages.count
+        if subtitle {
+          let request = await handler.subtitleSearchRequestUsingDefaultSites(
+            for: item, recognizeIfNeeded: true, resolveIdentity: resolve, source: source)
+          XCTAssertNil(request)
+        } else {
+          let request = await handler.searchResourcesTargetUsingDefaultSites(
+            for: item, recognizeIfNeeded: true, resolveIdentity: resolve, source: source)
+          XCTAssertNil(request)
+        }
+        XCTAssertEqual(messages.count - before, leave ? 0 : 1)
+        if !leave { XCTAssertTrue(messages.last?.contains("没有可用于搜索的片名") == true) }
+        XCTAssertFalse(handler.isRecognizingTmdb)
+        XCTAssertFalse(handler.showTMDBNotFoundAlert)
+      }
+    }
+  }
+
+  func testUnavailableSiteWarningOnlyAppearsOnOriginatingPage() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(TMDBRecognitionGatedURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(TMDBRecognitionGatedURLProtocol.self) }
+    let service = makeGatedService()
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    let settings = SystemViewModel(apiService: service)
+    let previous = (settings.defaultSearchSites, settings.defaultSubtitleSearchSites)
+    defer { (settings.defaultSearchSites, settings.defaultSubtitleSearchSites) = previous }
+    settings.defaultSearchSites = [9]
+    settings.defaultSubtitleSearchSites = [9]
+    let handler = MediaActionHandler(apiService: service)
+    let media = MediaInfo(tmdb_id: 603, title: "黑客帝国", type: "电影")
+    var warnings = 0
+    let missing = service.fixtureManager.notifications(.searchTargetUnavailable).sink { _ in
+      XCTFail("站点不可用时不应提示缺少片名")
+    }
+    defer { missing.cancel() }
+    let observer = service.fixtureManager.notifications(.searchSitesUnavailable).sink { _ in warnings += 1 }
+    defer { observer.cancel() }
+
+    for leavePage in [true, false] {
+      for subtitle in [false, true] {
+        TMDBRecognitionGatedURLProtocol.stub.reset(mode: .empty)
+        let coordinator = ImageNavigationCoordinator(apiService: service)
+        coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
+        defer { coordinator.retire() }
+        let source = MediaActionSource(coordinator: coordinator, token: coordinator.sourceToken())
+        let before = warnings
+        let task = Task {
+          if subtitle {
+            return await handler.subtitleSearchRequestUsingDefaultSites(for: media, source: source) != nil
+          }
+          return await handler.searchResourcesTargetUsingDefaultSites(for: media, source: source) != nil
+        }
+        for _ in 0..<100 where !TMDBRecognitionGatedURLProtocol.stub.hasInFlightRequest {
+          try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(TMDBRecognitionGatedURLProtocol.stub.hasInFlightRequest)
+        if leavePage { coordinator.setStackPresentation(isSelected: false, scenePhase: .active) }
+        TMDBRecognitionGatedURLProtocol.stub.release()
+        let hasRequest = await task.value
+        XCTAssertFalse(hasRequest)
+        XCTAssertEqual(warnings - before, leavePage ? 0 : 1)
+      }
     }
   }
 
@@ -470,13 +544,9 @@ final class TMDBJumpAlertCallSiteTests: XCTestCase {
     return try String(contentsOf: repositoryRoot.appendingPathComponent(relativePath))
   }
 
-  func testHomeSearchResourcesSkipsNotification() throws {
+  func testHomeSearchResourcesUsesPageSourceAndSharedRecognition() throws {
     let homeView = try source("MoviePilot-TV/Views/Pages/HomeView.swift")
 
-    XCTAssertTrue(
-      homeView.contains("notifyWhenUnrecognized: false, useSharedMapping: false"),
-      "Home「搜索资源」识别失败会自愈为标题搜索，必须显式不弹提示，且不为辅助映射多等查询"
-    )
     XCTAssertTrue(
       homeView.contains("source: actionSource"),
       "Home「搜索资源」的进度、弹窗和跳转必须绑定当前页面来源"

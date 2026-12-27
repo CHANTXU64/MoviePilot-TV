@@ -24,7 +24,11 @@ enum ManualMediaSelection {
   }
 
   static func typeName(for media: MediaInfo) -> String? {
-    switch media.type?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    typeName(from: media.type)
+  }
+
+  static func typeName(from value: String?) -> String? {
+    switch value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
     case "电影", "movie": "电影"
     case "电视剧", "tv", "series": "电视剧"
     default: nil

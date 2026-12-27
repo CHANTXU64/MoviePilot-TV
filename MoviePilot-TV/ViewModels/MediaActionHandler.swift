@@ -335,30 +335,33 @@ class MediaActionHandler: ObservableObject {
 
   func searchResourcesTarget(
     for item: MediaInfo, sites: String? = nil
-  ) -> ResourceSearchRequest {
+  ) -> ResourceSearchRequest? {
+    guard let identity = item.apiMediaId else { return .byTitle(for: item, sites: sites) }
+    let title = item.resourceSearchTitle
+    // 搜索结果卡和下载复用此媒体，分享说明只留在原卡片上。
+    let media = item.subscribeShare?.toMediaInfo(includeShareMetadata: false, titleOverride: title) ?? item
     return ResourceSearchRequest(
-      keyword: item.apiMediaId ?? "",
+      keyword: identity,
       type: item.type,
       area: "title",
-      title: item.title ?? "Unknown",
+      title: title,
       year: item.year,
       season: item.season,
-      mediaInfo: item,
+      mediaInfo: media,
       sites: sites
     )
   }
 
   func searchResourcesTargetUsingDefaultSites(
-    for item: MediaInfo,
-    source: MediaActionSource? = nil
+    for item: MediaInfo, recognizeIfNeeded: Bool = false,
+    resolveIdentity: (@MainActor () async -> MediaInfo?)? = nil,
+    source: MediaActionSource?
   ) async -> ResourceSearchRequest? {
-    guard source?.isCurrent ?? true, apiService.accessPolicy.canSearchResources else { return nil }
-    let snapshot = apiService.sessionSnapshot()
-    let sites = await SystemViewModel.normalizedDefaultSearchSitesString(apiService: apiService)
-    guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
-      source?.isCurrent ?? true
+    guard let (target, sites) = await shortcutSearchTarget(
+      for: item, preference: .resource, recognizeIfNeeded: recognizeIfNeeded,
+      resolveIdentity: resolveIdentity, source: source)
     else { return nil }
-    return searchResourcesTarget(for: item, sites: sites)
+    return searchResourcesTarget(for: target, sites: sites)
   }
 
   /// 有媒体身份时按精确字幕搜索。季号只沿用条目上已经存在的值，0 保留，缺失不补当前季。
@@ -381,108 +384,55 @@ class MediaActionHandler: ObservableObject {
     )
   }
 
-  /// 快捷入口共用：外部身份查询与可选 TMDB 识别共用同一段识别进度，并在读取默认站点前结束，
-  /// 避免拿到现成编号后仍把站点接口耗时显示成「正在识别媒体信息」。
   func subtitleSearchRequestUsingDefaultSites(
     for item: MediaInfo, recognizeIfNeeded: Bool = false,
     resolveIdentity: (@MainActor () async -> MediaInfo?)? = nil,
-    source: MediaActionSource? = nil,
-    attempt: MediaActionAttempt? = nil
+    source: MediaActionSource?
   ) async -> SubtitleSearchRequest? {
-    guard apiService.accessPolicy.canSearchResources, SubtitleSearchRequest.supportsSubtitleSearch(item),
-      isActionActive(source: source, attempt: attempt)
-    else { return nil }
-    let snapshot = apiService.sessionSnapshot()
-    var resolvedItem = item
-    var target = item
-    if let resolveIdentity {
-      let ownedAttempt = attempt == nil ? beginRecognition(source: source) : nil
-      let activeAttempt = attempt ?? ownedAttempt
-      defer {
-        if let ownedAttempt { endRecognition(ownedAttempt) }
-      }
-      guard isActionActive(source: source, attempt: activeAttempt) else { return nil }
-      if let resolved = await resolveIdentity() {
-        resolvedItem = resolved
-        target = resolved
-      }
-      guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
-        isActionActive(source: source, attempt: activeAttempt)
-      else { return nil }
-      guard SubtitleSearchRequest.supportsSubtitleSearch(resolvedItem) else { return nil }
-      if recognizeIfNeeded, resolvedItem.identity == nil,
-        let recognized = await getTMDBJumpTarget(
-          for: resolvedItem, notifyWhenUnrecognized: false, useSharedMapping: false,
-          source: source, attempt: activeAttempt)
-      {
-        target = recognized
-      }
-    } else if recognizeIfNeeded, item.identity == nil,
-      let recognized = await getTMDBJumpTarget(
-        for: item, notifyWhenUnrecognized: false, useSharedMapping: false,
-        source: source, attempt: attempt)
-    {
-      target = recognized
-    }
-    guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
-      isActionActive(source: source, attempt: attempt)
-    else { return nil }
-    let sites = await SystemViewModel.normalizedDefaultSubtitleSearchSitesString(apiService: apiService)
-    guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
-      isActionActive(source: source, attempt: attempt)
+    guard let (target, sites) = await shortcutSearchTarget(
+      for: item, preference: .subtitle, recognizeIfNeeded: recognizeIfNeeded,
+      resolveIdentity: resolveIdentity, source: source)
     else { return nil }
     return subtitleSearchRequest(for: target, sites: sites)
-      ?? Self.titleSubtitleSearchRequest(keyword: resolvedItem.title ?? "", sites: sites)
+      ?? Self.titleSubtitleSearchRequest(keyword: target.resourceSearchTitle ?? "", sites: sites)
   }
 
-  /// 媒体服务器条目（「最近添加」「继续观看」）搜索前识别：
-  /// 外部身份查询与 TMDB 识别共用同一段识别进度，返回前立刻结束；
-  /// 这样后续读取默认站点时不再把站点接口耗时显示成「正在识别媒体信息」。
-  func recognizeMediaServerTarget(
-    for item: MediaInfo,
-    resolveIdentity: (@MainActor () async -> MediaInfo?)? = nil,
-    notifyWhenUnrecognized: Bool = false,
-    useSharedMapping: Bool = false,
-    source: MediaActionSource? = nil,
-    sessionSnapshot: APIServiceSessionSnapshot? = nil
-  ) async -> (info: MediaInfo, target: MediaInfo?) {
-    guard isActionActive(source: source) else { return (item, nil) }
-    let snapshot = sessionSnapshot ?? apiService.sessionSnapshot()
-    var resolvedInfo = item
-    if let resolveIdentity {
-      let attempt = beginRecognition(source: source)
-      defer { endRecognition(attempt) }
-      guard isActionActive(source: source, attempt: attempt) else { return (resolvedInfo, nil) }
-      if let resolved = await resolveIdentity() {
-        resolvedInfo = resolved
-      }
-      // 期间换了账号或离开了原页面就终止整个操作：不能拿旧动作继续向后端发识别请求。
-      guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
-        isActionActive(source: source, attempt: attempt)
-      else {
-        return (resolvedInfo, nil)
-      }
-      let target = await getTMDBJumpTarget(
-        for: resolvedInfo,
-        notifyWhenUnrecognized: notifyWhenUnrecognized,
-        useSharedMapping: useSharedMapping,
-        source: source,
-        attempt: attempt
-      )
-      return (resolvedInfo, target)
+  /// 两种快捷搜索共用身份、片名和站点校验。识别进度在站点请求前结束。
+  private func shortcutSearchTarget(
+    for item: MediaInfo, preference: SiteFilterViewModel.Preference, recognizeIfNeeded: Bool,
+    resolveIdentity: (@MainActor () async -> MediaInfo?)?, source: MediaActionSource?
+  ) async -> (MediaInfo, String?)? {
+    let snapshot = apiService.sessionSnapshot()
+    func canContinue(_ attempt: MediaActionAttempt? = nil) -> Bool {
+      !Task.isCancelled && apiService.isSessionUnchanged(from: snapshot)
+        && apiService.accessPolicy.canSearchResources && isActionActive(source: source, attempt: attempt)
     }
-    guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
-      isActionActive(source: source)
-    else {
-      return (resolvedInfo, nil)
+    guard canContinue(), preference != .subtitle || SubtitleSearchRequest.supportsSubtitleSearch(item)
+    else { return nil }
+    var target = item
+    do {
+      let attempt = resolveIdentity == nil ? nil : beginRecognition(source: source)
+      defer { if let attempt { endRecognition(attempt) } }
+      if let resolveIdentity {
+        let resolved = await resolveIdentity()
+        guard canContinue(attempt) else { return nil }
+        if let resolved, resolved.hasResourceSearchTarget { target = resolved }
+        if preference == .subtitle, !SubtitleSearchRequest.supportsSubtitleSearch(target) { return nil }
+      }
+      guard target.hasResourceSearchTarget else {
+        NotificationCenter.default.post(name: .searchTargetUnavailable, object: apiService)
+        return nil
+      }
+      if recognizeIfNeeded, target.identity == nil {
+        target = await getTMDBJumpTarget(
+          for: target, notifyWhenUnrecognized: false, useSharedMapping: false,
+          source: source, attempt: attempt) ?? target
+      }
     }
-    let target = await getTMDBJumpTarget(
-      for: resolvedInfo,
-      notifyWhenUnrecognized: notifyWhenUnrecognized,
-      useSharedMapping: useSharedMapping,
-      source: source
-    )
-    return (resolvedInfo, target)
+    guard canContinue() else { return nil }
+    let query = await SystemViewModel.defaultSiteQuery(for: preference, apiService: apiService)
+    guard canContinue(), case .sites(let sites)? = query?.forSubmission(using: apiService) else { return nil }
+    return (target, sites)
   }
 
   static func titleSubtitleSearchRequest(keyword: String, sites: String?) -> SubtitleSearchRequest? {

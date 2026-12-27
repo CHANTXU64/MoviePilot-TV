@@ -23,7 +23,7 @@ class SiteFilterViewModel: ObservableObject {
     }
     set { loaded = (newValue, apiService.accessPolicy.searchSiteSource, apiService.session.imageNamespace) }
   }
-  var availableSites: [Site] { siteScope.sites }
+  var availableSites: [Site] { siteScope.selectableSites }
   var hasLoadedSites: Bool { siteScope.range != .unavailable }
   // 只统计等待者来显示加载状态，重入者也必须能接收结果。请求的合并与取消由会话缓存处理。
   private var siteWaiters = 0
@@ -66,6 +66,11 @@ class SiteFilterViewModel: ObservableObject {
     } catch is CancellationError {
       if !apiService.accessPolicy.canSearchResources {
         clearLoadedSites()
+      } else if siteWaiters == 1, !hasLoadedSites, siteLoadError == nil,
+        apiService.isSessionUnchanged(from: snapshot)
+      {
+        // 共享请求还有等待者时由它交付结果。最后一个等待者退出后允许按原偏好搜索或重载。
+        siteLoadError = "站点加载已中断。"
       }
     } catch {
       guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return }
@@ -74,32 +79,41 @@ class SiteFilterViewModel: ObservableObject {
     }
   }
 
+  var siteReloadTitle: String {
+    siteLoadError.map { "\($0) 重新加载" } ?? "重新加载"
+  }
+
   var siteButtonLabel: String {
     guard let selectedSites else { return "默认" }
-    if selectedSites.isEmpty {
-      return "全部站点"
-    } else if selectedSites.count == 1 {
-      return availableSites.first { selectedSites.contains($0.id) }?.name ?? "1 个站点"
-    } else {
-      return "\(selectedSites.count) 个站点"
+    return siteScope.selectionLabel(selectedSites)
+  }
+
+  private func selection(for preference: Preference) -> Set<Int> {
+    if let selectedSites { return selectedSites }
+    return switch preference {
+    case .resource: SystemViewModel.currentDefaultSearchSites(apiService: apiService)
+    case .subtitle: SystemViewModel.currentDefaultSubtitleSearchSites(apiService: apiService)
     }
   }
 
-  var sitesString: String? { sitesString(for: .resource) }
+  /// 首次加载期间等站点范围确定。已有同范围列表可继续使用，加载失败仍按原偏好搜索。
+  func isWaitingForSites(for preference: Preference) -> Bool {
+    !hasLoadedSites && siteLoadError == nil && (isLoadingSites || !selection(for: preference).isEmpty)
+  }
 
-  /// 只在请求时解析默认值，不让焦点或搜索类型改变页面上的共享选择。
-  func sitesString(for preference: Preference) -> String? {
-    let sites: Set<Int>
-    if let selectedSites {
-      sites = selectedSites
-    } else {
-      let defaults = switch preference {
-      case .resource: SystemViewModel.currentDefaultSearchSites(apiService: apiService)
-      case .subtitle: SystemViewModel.currentDefaultSubtitleSearchSites(apiService: apiService)
-      }
-      sites = siteScope.normalized(defaults)
-    }
-    return siteScope.query(for: sites)
+  func siteQuery(for preference: Preference) -> SearchSiteScope.Query {
+    siteScope.resolve(selection(for: preference))
+  }
+
+  func submission(for preference: Preference) -> SearchSiteScope.Query {
+    guard !isWaitingForSites(for: preference) else { return .loading }
+    return siteQuery(for: preference).forSubmission(using: apiService)
+  }
+
+  /// 用户重新勾选时清掉已确认失效的旧项，避免菜单只显示一个勾、摘要却计入两个站点。
+  func editedSelection(_ sites: Set<Int>) -> Set<Int> {
+    guard !isLoadingSites, siteLoadError == nil else { return sites }
+    return siteScope.normalized(sites, userEdited: true)
   }
 
   func normalizeSelectedSites() {

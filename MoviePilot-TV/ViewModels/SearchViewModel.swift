@@ -64,6 +64,13 @@ nonisolated struct MediaSearchSource: RawRepresentable, Identifiable, Hashable, 
   static let imdb = Self(builtin: "imdb")
   static let tvdb = Self(builtin: "tvdb")
 
+  /// 保留插件来源，排除仅用于音乐的内置来源。
+  init?(videoSource value: String?) {
+    guard let value else { return nil }
+    self.init(rawValue: value)
+    guard !["musicbrainz", "theaudiodb", "doubanmusic"].contains(rawValue) else { return nil }
+  }
+
   /// 来源目录不可用时沿用的影视来源。
   static let builtinMediaSources: [MediaSearchSource] = [.themoviedb, .douban, .bangumi, .anilist]
 
@@ -121,7 +128,7 @@ nonisolated struct MediaSourceInfo: Decodable, Hashable, Sendable {
   static func videoSources(from catalog: [MediaSourceInfo]) -> [MediaSourceOption] {
     var seen = Set<MediaSearchSource>()
     return catalog.compactMap { info in
-      guard info.supportsVideo, let source = info.media_source.flatMap(MediaSearchSource.init(rawValue:)),
+      guard info.supportsVideo, let source = MediaSearchSource(videoSource: info.media_source),
         seen.insert(source).inserted else { return nil }
       return MediaSourceOption(source: source, title: MediaIdentifier.normalizedString(info.name) ?? source.title)
     }
@@ -686,7 +693,7 @@ class SearchViewModel: ObservableObject {
       sites = request.sites
       preference = .subtitle
     }
-    guard keyword != normalizedQuery || sites != siteFilter.sitesString(for: preference) else { return nil }
+    guard keyword != normalizedQuery || siteFilter.siteQuery(for: preference) != .sites(sites) else { return nil }
     let available = siteFilter.availableSites
     let names = sites?.split(separator: ",").map { id in
       available.first { $0.id == Int(id) }?.name ?? "站点 #\(id)"
@@ -694,10 +701,19 @@ class SearchViewModel: ObservableObject {
     return "已提交「\(keyword)」 · \(names ?? "服务器默认站点")"
   }
 
-  /// 搜索框为空时不发起检索，也不让提交按钮可按。
-  var canSubmitSearch: Bool {
+  var isWaitingForSearchSites: Bool {
+    switch searchType {
+    case .unified: false
+    case .resource: siteFilter.isWaitingForSites(for: .resource)
+    case .subtitle: siteFilter.isWaitingForSites(for: .subtitle)
+    }
+  }
+
+  private var hasSearchableQuery: Bool {
     !normalizedQuery.isEmpty && canAccess(searchType)
   }
+
+  var canSubmitSearch: Bool { hasSearchableQuery && !isWaitingForSearchSites }
 
   /// 当前聚合结果是否已经对应搜索框里的词和媒体来源。
   var unifiedResultsMatchQuery: Bool {
@@ -805,7 +821,11 @@ class SearchViewModel: ObservableObject {
 
   /// 用户按下「搜索」按钮或回车时走这里：空白词直接忽略，聚合标签跳过防抖。
   func submitCurrentSearch() async {
-    guard canSubmitSearch else { return }
+    guard hasSearchableQuery else { return }
+    guard !isWaitingForSearchSites else {
+      NotificationCenter.default.post(name: .searchSitesLoading, object: apiService)
+      return
+    }
     cancelUnifiedDebounce()
     recordRecentSearch(normalizedQuery)
     await autoSearch()
@@ -813,6 +833,7 @@ class SearchViewModel: ObservableObject {
 
   /// 点最近搜索里的一条：把词填进搜索框，并按当前标签立即检索。
   func applyRecentSearch(_ term: String) async {
+    guard !isWaitingForSearchSites else { return }
     // 代码改搜索框不会收到输入框通知；整串换掉后也不可能还在组词。
     isComposingQuery = false
     query = term
@@ -1304,6 +1325,7 @@ class SearchViewModel: ObservableObject {
 
   func performResourceSearch(query searchQuery: String) async {
     guard !searchQuery.isEmpty, canAccess(.resource) else { return }
+    guard case .sites(let sitesStr) = siteFilter.submission(for: .resource) else { return }
     // 新的资源检索取代上一轮资源检索；聚合与字幕的请求和结果不受影响。
     searchStreamTask?.cancel()
     searchStreamTask = nil
@@ -1319,7 +1341,6 @@ class SearchViewModel: ObservableObject {
     // 新搜索开始即清空旧结果，避免新搜索失败或响应在途时旧结果冒充新结果并可被操作。
     resourceResults = []
 
-    let sitesStr = siteFilter.sitesString(for: .resource)
     let request = ResourceSearchQuery(keyword: searchQuery, sites: sitesStr)
     if ResourceSearchQuery.supportsPaging(backendVersion: apiService.backendVersion) {
       streamQuery = nil
@@ -1411,10 +1432,7 @@ class SearchViewModel: ObservableObject {
           return
         }
         do {
-          var fallbackResults = try await self.apiService.searchResources(
-            keyword: searchQuery,
-            sites: sitesStr
-          )
+          var fallbackResults = try await self.apiService.searchResources(request)
           guard self.resourceRuns.isCurrent(run) else { return }
 
           do {
@@ -1453,12 +1471,13 @@ class SearchViewModel: ObservableObject {
   // MARK: - 字幕搜索
 
   func performSubtitleSearch(query searchQuery: String) async {
-    guard !searchQuery.isEmpty, canAccess(.subtitle) else { return }
+    guard !searchQuery.isEmpty, canAccess(.subtitle),
+      case .sites(let sites) = siteFilter.submission(for: .subtitle) else { return }
     subtitleSearch?.cancel()
     let search = SubtitleSearchSession(
       request: SubtitleSearchRequest(
         kind: .title(keyword: searchQuery),
-        sites: siteFilter.sitesString(for: .subtitle),
+        sites: sites,
         displayTitle: searchQuery,
         mediaInfo: nil
       ),

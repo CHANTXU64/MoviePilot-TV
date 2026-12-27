@@ -19363,6 +19363,43 @@ extension PlaybackCoordinatorTests {
     coordinator.endCurrentSession()
   }
 
+  func testLibraryAndResumeSearchMenusUseSeriesIdentityOnlyWhenAvailable() async throws {
+    configureResumableEpisode()
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/mediaserver/playing"] =
+        #"[{"item_id":"e1","type":"电视剧","item_type":"Episode","server_type":"emby","percent":22}]"#
+      $0.mediaDetails["/api/v1/site/"] = "[]"
+    }
+    let service = makeSessionOwnedPlaybackService()
+    let home = HomeViewModel(apiService: service)
+    await home.refreshContinueWatching()
+    let item = try XCTUnwrap(home.continueWatching.first)
+    let origin = try XCTUnwrap(home.mediaServerDestination(named: "emby"))
+    let handler = MediaActionHandler(apiService: service)
+    let noID = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(
+      #"{"id":"e1","title":"  ","type":"电视剧","server_type":"emby"}"#.utf8))
+    let titled = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(
+      #"{"item_id":"e1","title":"原剧","type":"电视剧","server_type":"emby"}"#.utf8))
+
+    for resume in [false, true] {
+      func menu(_ item: MediaServerPlayItem) -> MediaServerSearchMenuItems {
+        MediaServerSearchMenuItems(viewModel: home, item: item, server: "emby", origin: origin, resume: resume)
+      }
+      XCTAssertFalse(menu(noID).canAttemptSearch, "Emby 的 raw_id 不可当成条目编号")
+      XCTAssertTrue(menu(titled).canAttemptSearch)
+      XCTAssertEqual(menu(titled).resolveIdentity != nil, resume, "有片名时仅继续观看优先查服务器")
+      let search = menu(item)
+      XCTAssertNil(search.info.resourceSearchTitle)
+      XCTAssertTrue(search.canAttemptSearch)
+      let resource = await handler.searchResourcesTargetUsingDefaultSites(
+        for: search.info, recognizeIfNeeded: true, resolveIdentity: search.resolveIdentity, source: nil)
+      let subtitle = await handler.subtitleSearchRequestUsingDefaultSites(
+        for: search.info, recognizeIfNeeded: true, resolveIdentity: search.resolveIdentity, source: nil)
+      XCTAssertEqual(resource?.keyword, "tmdb:100")
+      XCTAssertEqual(subtitle?.initialMediaIdentity?.mediaKey, "tmdb:100")
+    }
+  }
+
   func testConflictingContinueWatchingTypeUsesTitleForDetailAndSearch() async throws {
     enableInAppPlaybackPreferenceForTest()
     configureBinding(Self.validBinding, version: "v3.3.2")
@@ -19380,7 +19417,7 @@ extension PlaybackCoordinatorTests {
     let origin = try XCTUnwrap(home.mediaServerDestination(named: "emby"))
     XCTAssertEqual(card.playbackItemID, "42")
     XCTAssertEqual(home.continueWatchingAction(for: card, server: "emby"), .detail)
-    let info = await home.continueWatchingMediaInfo(for: card, server: "emby", origin: origin)
+    let info = await home.mediaServerSearchInfo(for: card, server: "emby", origin: origin)
     XCTAssertEqual(info?.title, "原片")
     XCTAssertNil(info?.tmdb_id)
     let detail = await home.continueWatchingDetailTarget(
@@ -19403,7 +19440,7 @@ extension PlaybackCoordinatorTests {
     await home.refreshContinueWatching()
     let card = try XCTUnwrap(home.continueWatching.first)
     XCTAssertNil(home.inAppPlaybackItemID(card, server: "emby"))
-    let info = await home.continueWatchingMediaInfo(for: card, server: "emby")
+    let info = await home.mediaServerSearchInfo(for: card, server: "emby")
     XCTAssertEqual(info?.tmdb_id, 222)
     XCTAssertEqual(playbackTokens("/Items/42"), ["emby-key"])
   }
@@ -19446,7 +19483,7 @@ extension PlaybackCoordinatorTests {
         await home.focusCard(card, server: "emby", origin: nil, resume: true)
         try await waitUntil { !coordinator.hasPendingPrewarmFocusForTesting }
         XCTAssertEqual(playbackTokens("/Items/e1"), ["emby-key"], "再次聚焦旧卡同样不能向新服发出旧 ID")
-        let info = await home.continueWatchingMediaInfo(for: card, server: "emby")
+        let info = await home.mediaServerSearchInfo(for: card, server: "emby")
         XCTAssertEqual(info?.title, "原剧", "旧卡长按详情或搜索应按原片名识别")
         XCTAssertNil(info?.tmdb_id)
         XCTAssertEqual(playbackTokens("/Items/e1"), ["emby-key"])
@@ -19463,11 +19500,11 @@ extension PlaybackCoordinatorTests {
             #"[{"id":"card","item_id":"e1","title":"另一部剧","type":"电视剧","server_type":"emby","percent":22}]"#
         }
         await home.refreshContinueWatching()
-        let stale = await home.continueWatchingMediaInfo(for: card, server: "emby", origin: origin)
+        let stale = await home.mediaServerSearchInfo(for: card, server: "emby", origin: origin)
         XCTAssertEqual(stale?.title, "原剧", "刷新后旧菜单仍然属于旧卡")
         XCTAssertEqual(playbackTokens("/Items/e1"), ["emby-key"])
         let fresh = try XCTUnwrap(home.continueWatching.first)
-        let info = await home.continueWatchingMediaInfo(for: fresh, server: "emby")
+        let info = await home.mediaServerSearchInfo(for: fresh, server: "emby")
         XCTAssertEqual(info?.tmdb_id, 222, "刷新后的新卡能识别到新服同号条目")
       }
     } else {

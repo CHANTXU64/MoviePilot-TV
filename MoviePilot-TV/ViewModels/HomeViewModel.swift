@@ -791,16 +791,12 @@ class HomeViewModel: ObservableObject {
     return canOpenMediaLibrary(item) ? .openInServerApp : .detail
   }
 
-  /// 「继续观看」条目识别用的媒体信息：优先按服务器上的外部编号认出是哪部片（电影用条目自己的，
-  /// 单集用所属整剧的），读不到再按标题、年份识别——同名不同年的剧不会认错。
-  /// 退回按标题时，剧集的副标题是季集和集名，不能当年份（见 `ContinueWatchingDisplay.mediaInfo`）。
-  /// **期间换了账号返回 nil，调用方必须终止整个操作**：不能拿旧账号的媒体标题向新会话发识别请求。
-  /// 身份读不到（服务器没配置、条目不在、认不出）才退回按标题，两者不是一回事。
-  func continueWatchingMediaInfo(
-    for item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination? = nil
+  /// 搜索时优先读取服务器上的作品身份（单集使用所属整剧）。识别不到才退回卡片上的片名。
+  func mediaServerSearchInfo(
+    for item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination? = nil, resume: Bool = true
   ) async -> MediaInfo? {
-    let byTitle = ContinueWatchingDisplay.mediaInfo(
-      title: item.title, type: item.type, subtitle: item.subtitle)
+    let input = LibraryRecognitionInput(item, resume: resume)
+    let byTitle = MediaInfo(title: input.title, type: input.type, year: input.year)
     guard let itemID = serverItemID(item, server: server),
       let destination = origin ?? mediaServerDestination(named: server)
     else { return byTitle }

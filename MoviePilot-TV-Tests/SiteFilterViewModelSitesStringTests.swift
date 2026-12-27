@@ -4,7 +4,7 @@ import XCTest
 
 /// 选「全部站点」且已取到全部启用站点时，显式发送这些站点的 ID。
 /// 未加载、列表不完整或无启用站点时发送 nil，使用后端默认范围。
-/// 具体选择按原值发送。只有全量配置可以裁剪选择，搜索选项和 RSS 子集都可能缺少有效站点。
+/// 只有全量配置可以自动裁剪偏好。没有任何有效选项时需重选，不能放宽成全部。
 @MainActor
 final class SiteFilterViewModelSitesStringTests: XCTestCase {
   private func makeSite(id: Int, isActive: Bool?) -> Site {
@@ -33,7 +33,7 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
       makeSite(id: 1, isActive: true),
     ])
     viewModel.selectedSites = []
-    XCTAssertEqual(viewModel.sitesString, "1,2")
+    XCTAssertEqual(viewModel.siteQuery(for: .resource), .sites("1,2"))
   }
 
   func testEmptySelectionFiltersOutInactiveSites() {
@@ -43,7 +43,7 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
       makeSite(id: 3, isActive: true),
     ])
     viewModel.selectedSites = []
-    XCTAssertEqual(viewModel.sitesString, "1,3")
+    XCTAssertEqual(viewModel.siteQuery(for: .resource), .sites("1,3"))
   }
 
   func testEmptySelectionNoActiveSitesReturnsNil() {
@@ -52,13 +52,13 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
       makeSite(id: 2, isActive: false),
     ])
     viewModel.selectedSites = []
-    XCTAssertNil(viewModel.sitesString)
+    XCTAssertEqual(viewModel.siteQuery(for: .resource), .sites(nil))
   }
 
   func testEmptySelectionEmptyAvailableSitesReturnsNil() {
     let viewModel = makeViewModel(available: [])
     viewModel.selectedSites = []
-    XCTAssertNil(viewModel.sitesString)
+    XCTAssertEqual(viewModel.siteQuery(for: .resource), .sites(nil))
   }
 
   func testEmptySelectionNonAuthoritativeSubsetReturnsNil() {
@@ -68,7 +68,7 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
     )
     viewModel.selectedSites = []
 
-    XCTAssertNil(viewModel.sitesString)
+    XCTAssertEqual(viewModel.siteQuery(for: .resource), .sites(nil))
   }
 
   func testEmptySelectionBeforeSitesLoadReturnsNil() {
@@ -76,7 +76,7 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
     viewModel.siteScope = .unavailable
     viewModel.selectedSites = []
 
-    XCTAssertNil(viewModel.sitesString)
+    XCTAssertEqual(viewModel.siteQuery(for: .resource), .sites(nil))
   }
 
   func testNilIsActiveTreatedAsInactive() {
@@ -85,7 +85,27 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
       makeSite(id: 2, isActive: true),
     ])
     viewModel.selectedSites = []
-    XCTAssertEqual(viewModel.sitesString, "2")
+    XCTAssertEqual(viewModel.siteQuery(for: .resource), .sites("2"))
+  }
+
+  func testDisabledOptionsNeverBecomeAllOrLeakIntoQueries() {
+    let model = makeViewModel(available: [makeSite(id: 1, isActive: true), makeSite(id: 2, isActive: false)])
+    XCTAssertEqual(model.availableSites.map(\.id), [1])
+    model.selectedSites = [2]
+    model.normalizeSelectedSites()
+    XCTAssertEqual(model.selectedSites, [2])
+    XCTAssertEqual(model.siteButtonLabel, "请重选站点")
+    XCTAssertEqual(model.siteQuery(for: .resource), .needsSelection)
+    XCTAssertEqual(model.siteQuery(for: .subtitle), .needsSelection)
+    XCTAssertEqual(model.editedSelection([1, 2]), [1])
+    model.selectedSites = [1, 2]
+    XCTAssertEqual(model.siteQuery(for: .resource), .sites("1"))
+    model.normalizeSelectedSites()
+    XCTAssertEqual(model.selectedSites, [1, 2])
+    XCTAssertEqual(model.siteButtonLabel, "本次搜索 1 个站点")
+    XCTAssertEqual(model.siteQuery(for: .subtitle), .sites("1"))
+    model.selectedSites = []
+    XCTAssertEqual(model.siteQuery(for: .subtitle), .sites("1"))
   }
 
   func testConcreteSelectionReturnedUnchanged() {
@@ -95,13 +115,47 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
       makeSite(id: 3, isActive: true),
     ])
     viewModel.selectedSites = [2, 3]
-    XCTAssertEqual(viewModel.sitesString, "2,3")
+    XCTAssertEqual(viewModel.siteQuery(for: .resource), .sites("2,3"))
   }
 
   func testConcreteSelectionSortedRegardlessOfOrder() {
-    let viewModel = makeViewModel(available: [makeSite(id: 1, isActive: true)])
+    let viewModel = makeViewModel(
+      available: [makeSite(id: 5, isActive: true), makeSite(id: 2, isActive: true)], range: .enabled)
     viewModel.selectedSites = [5, 2]
-    XCTAssertEqual(viewModel.sitesString, "2,5")
+    XCTAssertEqual(viewModel.siteQuery(for: .resource), .sites("2,5"))
+  }
+
+  func testEnabledSitesOnlyLimitCurrentQueryAndCanRecoverWithoutEditingSelection() {
+    let filter = makeViewModel(available: [makeSite(id: 1, isActive: true)], range: .enabled)
+    filter.selectedSites = [5]
+    XCTAssertEqual(filter.siteQuery(for: .resource), .needsSelection)
+    XCTAssertEqual(filter.siteButtonLabel, "请重选站点")
+    filter.selectedSites = filter.editedSelection([1, 5])
+    filter.normalizeSelectedSites()
+    XCTAssertEqual(filter.selectedSites, [1, 5])
+    XCTAssertEqual(filter.siteQuery(for: .subtitle), .sites("1"))
+    XCTAssertEqual(filter.siteButtonLabel, "本次搜索 1 个站点")
+    filter.siteScope.sites.append(makeSite(id: 5, isActive: true))
+    XCTAssertEqual(filter.siteQuery(for: .resource), .sites("1,5"))
+    XCTAssertEqual(filter.siteButtonLabel, "2 个站点")
+  }
+
+  func testRSSSelectionKeepsUnknownSitesAndRemovesOnlyExplicitlyInactiveSitesOnEdit() {
+    let filter = makeViewModel(available: [
+      makeSite(id: 1, isActive: true), makeSite(id: 2, isActive: false), makeSite(id: 3, isActive: nil),
+    ], range: .subscription)
+    filter.selectedSites = [2]
+    filter.normalizeSelectedSites()
+    XCTAssertEqual(filter.selectedSites, [2])
+    XCTAssertEqual(filter.siteQuery(for: .resource), .needsSelection)
+    filter.selectedSites = filter.editedSelection([1, 2])
+    XCTAssertEqual(filter.selectedSites, [1])
+    XCTAssertEqual(filter.siteQuery(for: .resource), .sites("1"))
+    filter.selectedSites = [1, 2, 3, 9]
+    filter.normalizeSelectedSites()
+    XCTAssertEqual(filter.selectedSites, [1, 2, 3, 9])
+    XCTAssertEqual(filter.siteQuery(for: .subtitle), .sites("1,3,9"))
+    XCTAssertEqual(filter.editedSelection([1, 2, 3, 9]), [1, 3, 9])
   }
 
   // MARK: - 仅按全量站点配置裁剪已保存的选择
@@ -133,15 +187,15 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
     settings.defaultSearchSites = []
     settings.defaultSubtitleSearchSites = [2]
 
-    XCTAssertEqual(viewModel.sitesString(for: .resource), "1,2")
-    XCTAssertEqual(viewModel.sitesString(for: .subtitle), "2")
+    XCTAssertEqual(viewModel.siteQuery(for: .resource), .sites("1,2"))
+    XCTAssertEqual(viewModel.siteQuery(for: .subtitle), .sites("2"))
     XCTAssertNil(viewModel.selectedSites)
     XCTAssertEqual(viewModel.siteButtonLabel, "默认")
 
     settings.defaultSearchSites = [1]
     settings.defaultSubtitleSearchSites = []
-    XCTAssertEqual(viewModel.sitesString(for: .resource), "1")
-    XCTAssertEqual(viewModel.sitesString(for: .subtitle), "1,2")
+    XCTAssertEqual(viewModel.siteQuery(for: .resource), .sites("1"))
+    XCTAssertEqual(viewModel.siteQuery(for: .subtitle), .sites("1,2"))
     XCTAssertNil(viewModel.selectedSites)
     XCTAssertEqual(viewModel.siteButtonLabel, "默认")
   }
@@ -159,8 +213,8 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
     for (sites, label, query) in choices {
       viewModel.selectedSites = sites
       XCTAssertEqual(viewModel.siteButtonLabel, label)
-      XCTAssertEqual(viewModel.sitesString(for: .resource), query)
-      XCTAssertEqual(viewModel.sitesString(for: .subtitle), query)
+      XCTAssertEqual(viewModel.siteQuery(for: .resource), .sites(query))
+      XCTAssertEqual(viewModel.siteQuery(for: .subtitle), .sites(query))
       XCTAssertEqual(viewModel.selectedSites, sites)
     }
     XCTAssertEqual(settings.defaultSearchSites, [])
@@ -169,13 +223,13 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
     settings.defaultSearchSites = [1]
     settings.defaultSubtitleSearchSites = [2]
     XCTAssertEqual(viewModel.siteButtonLabel, "全部站点")
-    XCTAssertEqual(viewModel.sitesString(for: .resource), "1,2")
-    XCTAssertEqual(viewModel.sitesString(for: .subtitle), "1,2")
+    XCTAssertEqual(viewModel.siteQuery(for: .resource), .sites("1,2"))
+    XCTAssertEqual(viewModel.siteQuery(for: .subtitle), .sites("1,2"))
 
     viewModel.selectedSites = nil
     XCTAssertEqual(viewModel.siteButtonLabel, "默认")
-    XCTAssertEqual(viewModel.sitesString(for: .resource), "1")
-    XCTAssertEqual(viewModel.sitesString(for: .subtitle), "2")
+    XCTAssertEqual(viewModel.siteQuery(for: .resource), .sites("1"))
+    XCTAssertEqual(viewModel.siteQuery(for: .subtitle), .sites("2"))
   }
 
   func testDefaultSitesOnlyClipAgainstAuthoritativeDomainWithoutEditingSettings() throws {
@@ -184,13 +238,13 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
     settings.defaultSubtitleSearchSites = [2, 9]
     viewModel.siteScope.range = .subscription
     viewModel.normalizeSelectedSites()
-    XCTAssertEqual(viewModel.sitesString(for: .resource), "1,9")
-    XCTAssertEqual(viewModel.sitesString(for: .subtitle), "2,9")
+    XCTAssertEqual(viewModel.siteQuery(for: .resource), .sites("1,9"))
+    XCTAssertEqual(viewModel.siteQuery(for: .subtitle), .sites("2,9"))
 
     viewModel.siteScope.range = .all
     viewModel.normalizeSelectedSites()
-    XCTAssertEqual(viewModel.sitesString(for: .resource), "1")
-    XCTAssertEqual(viewModel.sitesString(for: .subtitle), "2")
+    XCTAssertEqual(viewModel.siteQuery(for: .resource), .sites("1"))
+    XCTAssertEqual(viewModel.siteQuery(for: .subtitle), .sites("2"))
     XCTAssertNil(viewModel.selectedSites)
     XCTAssertEqual(viewModel.siteButtonLabel, "默认")
     XCTAssertEqual(settings.defaultSearchSites, [1, 9])

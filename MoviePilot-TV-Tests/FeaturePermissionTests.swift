@@ -246,6 +246,8 @@ final class FeaturePermissionTests: XCTestCase {
     await filter.loadSites()
     XCTAssertEqual(filter.siteScope.range, .enabled)
     XCTAssertEqual(filter.availableSites.map(\.id), [1, 2])
+    filter.selectedSites = [2, 9]
+    XCTAssertEqual(filter.siteQuery(for: .resource), .sites("2,9"))
     XCTAssertNil(filter.siteLoadError)
     XCTAssertEqual(FeaturePermissionProtocol.requests.map(\.lastPathComponent), ["site"])
   }
@@ -262,13 +264,13 @@ final class FeaturePermissionTests: XCTestCase {
       let filter = SiteFilterViewModel(apiService: api)
       await filter.loadSites()
       XCTAssertEqual(filter.siteScope.range, .enabled)
-      XCTAssertEqual(filter.sitesString, "1,2")
+      XCTAssertEqual(filter.siteQuery(for: .resource), .sites("1,2"))
       filter.selectedSites = []
-      XCTAssertEqual(filter.sitesString(for: .subtitle), "1,2")
+      XCTAssertEqual(filter.siteQuery(for: .subtitle), .sites("1,2"))
       let handler = MediaActionHandler(apiService: api)
       let media = MediaInfo(tmdb_id: 17, title: "电影", type: "电影")
-      let resource = await handler.searchResourcesTargetUsingDefaultSites(for: media)
-      let subtitle = await handler.subtitleSearchRequestUsingDefaultSites(for: media)
+      let resource = await handler.searchResourcesTargetUsingDefaultSites(for: media, source: nil)
+      let subtitle = await handler.subtitleSearchRequestUsingDefaultSites(for: media, source: nil)
       XCTAssertEqual(resource?.sites, "1,2")
       XCTAssertEqual(subtitle?.sites, "1,2")
       for try await _ in api.searchTitleStream(keyword: "电影", sites: resource?.sites) {}
@@ -294,6 +296,276 @@ final class FeaturePermissionTests: XCTestCase {
       settings.defaultSearchSites = []
       settings.defaultSubtitleSearchSites = []
     }
+  }
+
+  func testEnabledOptionsConstrainShortcutRequestsWithoutRewritingPreferences() async throws {
+    let api = service(user(categories: ["search": true]))
+    let settings = SystemViewModel(apiService: api)
+    let previous = (settings.defaultSearchSites, settings.defaultSubtitleSearchSites)
+    defer { (settings.defaultSearchSites, settings.defaultSubtitleSearchSites) = previous }
+    settings.defaultSearchSites = [2, 3]
+    settings.defaultSubtitleSearchSites = [3]
+    await settings.loadSites()
+    XCTAssertEqual(settings.siteChoiceLabel(settings.defaultSearchSites), "本次搜索 1 个站点")
+    XCTAssertTrue(settings.needsSiteSelection(settings.defaultSubtitleSearchSites))
+    XCTAssertEqual(settings.siteChoiceScope.hiddenSelections([3]).map(\.label), ["站点 3（本次搜索不可用）"])
+    let handler = MediaActionHandler(apiService: api)
+    let media = MediaInfo(tmdb_id: 17, title: "电影", type: "电影")
+    let blocked = await handler.subtitleSearchRequestUsingDefaultSites(for: media, source: nil)
+    XCTAssertNil(blocked)
+    settings.defaultSubtitleSearchSites.insert(1)
+    let resource = await handler.searchResourcesTargetUsingDefaultSites(for: media, source: nil)
+    let subtitle = await handler.subtitleSearchRequestUsingDefaultSites(for: media, source: nil)
+    XCTAssertEqual(resource?.sites, "2")
+    XCTAssertEqual(subtitle?.sites, "1")
+    for try await _ in api.searchTitleStream(keyword: "电影", sites: resource?.sites) {}
+    _ = try await api.searchSubtitles(XCTUnwrap(subtitle))
+    XCTAssertEqual(FeaturePermissionProtocol.requests.suffix(2).map { url in
+      URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "sites" }?.value
+    }, ["2", "1"])
+    XCTAssertEqual(settings.defaultSearchSites, [2, 3])
+    XCTAssertEqual(settings.defaultSubtitleSearchSites, [1, 3])
+  }
+
+  func testLegacyRSSReselectionUnblocksResourceAndSubtitleShortcuts() async {
+    let api = service(user(categories: ["search": true]), version: "v3.3.4", mode: "rssInactive")
+    let settings = SystemViewModel(apiService: api)
+    let previous = (settings.defaultSearchSites, settings.defaultSubtitleSearchSites)
+    defer { (settings.defaultSearchSites, settings.defaultSubtitleSearchSites) = previous }
+    settings.defaultSearchSites = [2]
+    settings.defaultSubtitleSearchSites = [2, 9]
+    await settings.loadSites()
+    XCTAssertEqual(settings.availableSites.map(\.id), [1])
+    XCTAssertEqual(settings.defaultSearchSites, [2])
+    XCTAssertTrue(settings.needsSiteSelection(settings.defaultSearchSites))
+    XCTAssertEqual(settings.defaultSubtitleSearchSites, [2, 9])
+    XCTAssertEqual(settings.siteChoiceScope.hiddenSelections([9]).map(\.label), ["站点 9（状态未知）"])
+    settings.defaultSearchSites.insert(1)
+    settings.defaultSubtitleSearchSites.insert(1)
+    XCTAssertEqual(settings.defaultSearchSites, [1])
+    XCTAssertEqual(settings.defaultSubtitleSearchSites, [1, 9])
+    let handler = MediaActionHandler(apiService: api)
+    let media = MediaInfo(tmdb_id: 17, title: "电影", type: "电影")
+    let resource = await handler.searchResourcesTargetUsingDefaultSites(for: media, source: nil)
+    let subtitle = await handler.subtitleSearchRequestUsingDefaultSites(for: media, source: nil)
+    XCTAssertEqual(resource?.sites, "1")
+    XCTAssertEqual(subtitle?.sites, "1,9")
+    XCTAssertTrue(FeaturePermissionProtocol.requests.allSatisfy { $0.lastPathComponent == "rss" })
+  }
+
+  func testFullSiteListRetainsUnknownFlagsInSettingsAndPageSelection() async {
+    let api = service(user(), mode: "sparseSites")
+    let settings = SystemViewModel(apiService: api)
+    let previous = (settings.defaultSearchSites, settings.defaultSubtitleSearchSites)
+    defer { (settings.defaultSearchSites, settings.defaultSubtitleSearchSites) = previous }
+    settings.defaultSearchSites = [1, 2, 3, 4, 9]
+    settings.defaultSubtitleSearchSites = [1, 2, 4]
+    await settings.loadSites()
+    XCTAssertEqual(settings.availableSites.map(\.id), [1])
+    XCTAssertEqual(settings.defaultSearchSites, [1, 2, 3, 4])
+    XCTAssertEqual(settings.defaultSubtitleSearchSites, [1, 2, 4])
+    let filter = SiteFilterViewModel(apiService: api)
+    filter.selectedSites = [1, 2, 3, 4, 9]
+    await filter.loadSites()
+    XCTAssertEqual(filter.siteScope.range, .all)
+    XCTAssertEqual(filter.selectedSites, [1, 2, 3, 4])
+    XCTAssertEqual(filter.submission(for: .resource), .sites("1"))
+    XCTAssertEqual(filter.editedSelection([1, 2, 3, 4, 9]), [1, 2, 3])
+    filter.selectedSites = [2, 3]
+    XCTAssertEqual(filter.siteQuery(for: .subtitle), .needsSelection)
+  }
+
+  func testPendingVersionOnlyReplacesDisabledSitesOnDeliberateReselection() async {
+    let api = service(user(), version: nil, mode: "full")
+    let settings = SystemViewModel(apiService: api)
+    let previous = (settings.defaultSearchSites, settings.defaultSubtitleSearchSites)
+    defer { (settings.defaultSearchSites, settings.defaultSubtitleSearchSites) = previous }
+    settings.defaultSearchSites = [3]
+    settings.defaultSubtitleSearchSites = [3, 9]
+    await settings.loadSites()
+    XCTAssertEqual(settings.defaultSearchSites, [3])
+    XCTAssertEqual(settings.defaultSubtitleSearchSites, [3, 9])
+    XCTAssertTrue(settings.needsSiteSelection([3]))
+    settings.defaultSearchSites.insert(1)
+    settings.defaultSubtitleSearchSites.insert(2)
+    XCTAssertEqual(settings.defaultSearchSites, [1])
+    XCTAssertEqual(settings.defaultSubtitleSearchSites, [2, 9])
+    let filter = SiteFilterViewModel(apiService: api)
+    await filter.loadSites()
+    XCTAssertEqual(filter.submission(for: .resource), .sites("1"))
+    XCTAssertEqual(filter.submission(for: .subtitle), .sites("2,9"))
+  }
+
+  func testHiddenSiteChoicesRequireExplicitReplacementWithoutBroadeningToAll() async throws {
+    let api = service(user(), version: nil, mode: "full")
+    let settings = SystemViewModel(apiService: api)
+    let previous = (settings.defaultSearchSites, settings.defaultSubtitleSearchSites)
+    defer { (settings.defaultSearchSites, settings.defaultSubtitleSearchSites) = previous }
+    settings.defaultSearchSites = [1, 3]
+    settings.defaultSubtitleSearchSites = [1, 3]
+    await settings.loadSites()
+    let scope = settings.siteChoiceScope
+    XCTAssertFalse(scope.canFilterSelection)
+    XCTAssertEqual(scope.resolve(settings.defaultSearchSites), .sites("1,3"))
+    XCTAssertFalse(settings.needsSiteSelection(settings.defaultSearchSites))
+    let handler = MediaActionHandler(apiService: api)
+    let media = MediaInfo(tmdb_id: 17, title: "电影", type: "电影")
+    let resource = await handler.searchResourcesTargetUsingDefaultSites(for: media, source: nil)
+    let subtitle = await handler.subtitleSearchRequestUsingDefaultSites(for: media, source: nil)
+    XCTAssertEqual(resource?.sites, "1,3")
+    XCTAssertEqual(subtitle?.sites, "1,3")
+    XCTAssertEqual(scope.hiddenSelections([9]).map(\.label), ["站点 9（状态未知）"])
+    XCTAssertEqual(scope.hiddenSelections(settings.defaultSearchSites).map(\.label), ["三（已停用）"])
+    settings.defaultSearchSites = try XCTUnwrap(scope.visibleSelection(settings.defaultSearchSites))
+    XCTAssertEqual(settings.defaultSearchSites, [1])
+    XCTAssertEqual(scope.resolve(settings.defaultSearchSites), .sites("1"))
+    settings.defaultSubtitleSearchSites.remove(1)
+    XCTAssertEqual(settings.defaultSubtitleSearchSites, [3])
+    XCTAssertEqual(scope.hiddenSelections(settings.defaultSubtitleSearchSites).map(\.id), [3])
+    XCTAssertNil(scope.visibleSelection(settings.defaultSubtitleSearchSites))
+    XCTAssertEqual(scope.resolve(settings.defaultSubtitleSearchSites), .needsSelection)
+    settings.defaultSubtitleSearchSites.insert(2)
+    XCTAssertEqual(scope.resolve(settings.defaultSubtitleSearchSites), .sites("2"))
+  }
+
+  func testUnknownSiteIsVisibleAndCanBeRemovedWithoutLosingValidChoice() async throws {
+    let api = service(user(), mode: "sparseSites")
+    let settings = SystemViewModel(apiService: api)
+    let previous = settings.defaultSearchSites
+    defer { settings.defaultSearchSites = previous }
+    settings.defaultSearchSites = [1, 3]
+    await settings.loadSites()
+    settings.defaultSearchSites.remove(1)
+    let scope = settings.siteChoiceScope
+    XCTAssertEqual(scope.resolve(settings.defaultSearchSites), .needsSelection)
+    XCTAssertEqual(scope.hiddenSelections(settings.defaultSearchSites).map(\.label), ["空值（状态未知）"])
+    settings.defaultSearchSites.insert(1)
+    XCTAssertEqual(settings.defaultSearchSites, [1, 3])
+    settings.defaultSearchSites = try XCTUnwrap(scope.visibleSelection(settings.defaultSearchSites))
+    XCTAssertEqual(settings.siteChoiceLabel(settings.defaultSearchSites), "启用")
+    XCTAssertEqual(scope.resolve(settings.defaultSearchSites), .sites("1"))
+  }
+
+  func testMissingLibrarySearchTargetSkipsSiteQueryAfterResolution() async {
+    let api = service(user(), mode: "empty")
+    let handler = MediaActionHandler(apiService: api)
+    let item = MediaInfo(title: " \n", type: "电影")
+    let resource = await handler.searchResourcesTargetUsingDefaultSites(for: item, recognizeIfNeeded: true, source: nil)
+    let subtitle = await handler.subtitleSearchRequestUsingDefaultSites(for: item, source: nil)
+    XCTAssertNil(resource)
+    XCTAssertNil(subtitle)
+    XCTAssertTrue(FeaturePermissionProtocol.requests.isEmpty)
+    let identified = await handler.subtitleSearchRequestUsingDefaultSites(
+      for: item, resolveIdentity: { MediaInfo(tmdb_id: 603, type: "电影") }, source: nil)
+    XCTAssertEqual(identified?.initialMediaIdentity?.mediaKey, "tmdb:603")
+    XCTAssertEqual(FeaturePermissionProtocol.requests.map(\.lastPathComponent), ["site"])
+  }
+
+  func testFirstSiteLoadBlocksSearchAndDetailUntilScopeIsKnown() async throws {
+    let api = service(user(), mode: "late")
+    let settings = SystemViewModel(apiService: api)
+    let previous = (settings.defaultSearchSites, settings.defaultSubtitleSearchSites)
+    defer { (settings.defaultSearchSites, settings.defaultSubtitleSearchSites) = previous }
+    settings.defaultSearchSites = [2, 9]
+    settings.defaultSubtitleSearchSites = [9]
+    let search = SearchViewModel(apiService: api)
+    search.query = "电影"
+    search.searchType = .resource
+    XCTAssertFalse(search.canSubmitSearch)
+    let detail = MediaDetailViewModel(detail: MediaInfo(tmdb_id: 17, title: "电影", type: "电影"), apiService: api)
+    for filter in [search.siteFilter, detail.siteFilter] {
+      let load = Task { await filter.loadSites() }
+      defer { load.cancel() }
+      let deadline = ContinuousClock.now + .seconds(3)
+      while !FeaturePermissionProtocol.waitingForResponse && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      let held = try XCTUnwrap(FeaturePermissionProtocol.takePending())
+      XCTAssertEqual(filter.submission(for: .resource), .loading)
+      XCTAssertEqual(filter.submission(for: .subtitle), .loading)
+      if filter === search.siteFilter {
+        let history = api.accountData.recentSearches
+        for type in [SearchType.resource, .subtitle] {
+          let feedback = NotificationManager(manager: api.fixtureManager)
+          search.searchType = type
+          XCTAssertFalse(search.canSubmitSearch)
+          await search.applyRecentSearch("其他片名")
+          XCTAssertEqual(search.query, "电影")
+          XCTAssertFalse(feedback.isShowing)
+          await search.submitCurrentSearch()
+          XCTAssertTrue(feedback.isShowing)
+          XCTAssertTrue(feedback.message.contains("正在加载站点"))
+          XCTAssertEqual(api.accountData.recentSearches, history)
+          await search.autoSearch()
+        }
+        XCTAssertNil(search.pagedSearch)
+        XCTAssertNil(search.subtitleSearch)
+        search.searchType = .unified
+        XCTAssertTrue(search.canSubmitSearch)
+      }
+      held.finishSiteOptions(id: 2)
+      await load.value
+      XCTAssertEqual(filter.submission(for: .resource), .sites("2"))
+      XCTAssertEqual(filter.siteQuery(for: .subtitle), .needsSelection)
+    }
+    XCTAssertTrue(FeaturePermissionProtocol.requests.allSatisfy { !$0.path.contains("/search/") })
+    search.searchType = .resource
+    XCTAssertTrue(search.canSubmitSearch)
+    await search.submitCurrentSearch()
+    XCTAssertEqual(search.pagedSearch?.query.sites, "2")
+    search.cancelPagedSearch()
+  }
+
+  func testInitialSiteFailureReleasesSubmissionWithoutBroadeningSelection() async {
+    let api = service(user(), mode: "failed")
+    let filter = SiteFilterViewModel(apiService: api)
+    filter.selectedSites = [9]
+    await filter.loadSites()
+    XCTAssertEqual(filter.siteReloadTitle, "服务器暂时不可用，请稍后再试 重新加载")
+    XCTAssertEqual(filter.submission(for: .subtitle), .sites("9"))
+  }
+
+  func testCancelledFirstSiteLoadWithDefaultsReleasesWaitAndAllowsReload() async throws {
+    let api = service(user(), mode: "late")
+    let settings = SystemViewModel(apiService: api)
+    let previous = (settings.defaultSearchSites, settings.defaultSubtitleSearchSites)
+    defer { (settings.defaultSearchSites, settings.defaultSubtitleSearchSites) = previous }
+    settings.defaultSearchSites = [1, 2]
+    settings.defaultSubtitleSearchSites = [2]
+    let search = SearchViewModel(apiService: api)
+    search.searchType = .resource
+    search.query = "电影"
+    let filter = search.siteFilter
+    let first = Task { await filter.loadSites() }
+    let deadline = ContinuousClock.now + .seconds(3)
+    while !FeaturePermissionProtocol.waitingForResponse && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertFalse(search.canSubmitSearch)
+    XCTAssertTrue(filter.isLoadingSites)
+    first.cancel()
+    await first.value
+    XCTAssertFalse(filter.isLoadingSites)
+    XCTAssertFalse(filter.hasLoadedSites)
+    XCTAssertNotNil(filter.siteLoadError)
+    XCTAssertEqual(filter.siteReloadTitle, "站点加载已中断。 重新加载")
+    XCTAssertTrue(search.canSubmitSearch)
+    XCTAssertEqual(filter.submission(for: .resource), .sites("1,2"))
+    XCTAssertEqual(filter.submission(for: .subtitle), .sites("2"))
+
+    let retry = Task { await filter.loadSites() }
+    defer { retry.cancel() }
+    let retryDeadline = ContinuousClock.now + .seconds(3)
+    while (FeaturePermissionProtocol.requests.count < 2 || !FeaturePermissionProtocol.waitingForResponse)
+      && ContinuousClock.now < retryDeadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertFalse(search.canSubmitSearch)
+    try XCTUnwrap(FeaturePermissionProtocol.takePending()).finishSiteOptions()
+    await retry.value
+    XCTAssertNil(filter.siteLoadError)
+    XCTAssertEqual(filter.siteReloadTitle, "重新加载")
+    XCTAssertEqual(filter.submission(for: .resource), .sites("2"))
   }
 
   func testCancelledSearchTabLoadDoesNotBlockImmediateReentry() async throws {
@@ -326,8 +598,8 @@ final class FeaturePermissionTests: XCTestCase {
     XCTAssertFalse(filter.isLoadingSites)
     XCTAssertNil(filter.siteLoadError)
     XCTAssertEqual(filter.availableSites.map(\.id), [2])
-    XCTAssertEqual(filter.sitesString(for: .resource), "2")
-    XCTAssertEqual(filter.sitesString(for: .subtitle), "2")
+    XCTAssertEqual(filter.siteQuery(for: .resource), .sites("2"))
+    XCTAssertEqual(filter.siteQuery(for: .subtitle), .sites("2"))
     XCTAssertEqual(FeaturePermissionProtocol.requests.map(\.lastPathComponent), ["site"])
   }
 
@@ -336,7 +608,7 @@ final class FeaturePermissionTests: XCTestCase {
     let filter = SiteFilterViewModel(apiService: api)
     filter.selectedSites = []
     await filter.loadSites()
-    XCTAssertEqual(filter.sitesString, "1,2")
+    XCTAssertEqual(filter.siteQuery(for: .resource), .sites("1,2"))
     let refresh = Task { await filter.loadSites() }
     defer { refresh.cancel() }
     let deadline = ContinuousClock.now + .seconds(3)
@@ -344,17 +616,18 @@ final class FeaturePermissionTests: XCTestCase {
       try await Task.sleep(for: .milliseconds(10))
     }
     XCTAssertTrue(filter.isLoadingSites)
-    XCTAssertEqual(filter.sitesString(for: .subtitle), "1,2")
+    XCTAssertEqual(filter.siteQuery(for: .subtitle), .sites("1,2"))
+    XCTAssertEqual(filter.submission(for: .resource), .sites("1,2"))
     try XCTUnwrap(FeaturePermissionProtocol.takePending()).failRefresh()
     await refresh.value
     XCTAssertNotNil(filter.siteLoadError)
-    XCTAssertEqual(filter.sitesString, "1,2")
+    XCTAssertEqual(filter.siteQuery(for: .resource), .sites("1,2"))
     api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.4")
-    XCTAssertNil(filter.sitesString)
+    XCTAssertEqual(filter.siteQuery(for: .resource), .sites(nil))
     XCTAssertTrue(filter.availableSites.isEmpty)
     api.replaceSessionForTesting(baseURL: "https://permissions.local/other", token: "other", currentUser: user())
     api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
-    XCTAssertNil(filter.sitesString)
+    XCTAssertEqual(filter.siteQuery(for: .resource), .sites(nil))
   }
 
   func testSettingsReloadFromUnconfirmedVersionUsesSiteWithoutTrimmingPreferences() async {
@@ -393,7 +666,7 @@ final class FeaturePermissionTests: XCTestCase {
     await refresh.value
     XCTAssertEqual(filter.siteScope.range, .enabled)
     XCTAssertEqual(filter.availableSites.map(\.id), [2])
-    XCTAssertEqual(filter.sitesString, "2")
+    XCTAssertEqual(filter.siteQuery(for: .resource), .sites("2"))
     XCTAssertEqual(FeaturePermissionProtocol.requests.map(\.lastPathComponent), ["site", "site", "site"])
   }
 
@@ -432,7 +705,7 @@ final class FeaturePermissionTests: XCTestCase {
     XCTAssertEqual(results, [[1], [2]])
     XCTAssertEqual(FeaturePermissionProtocol.requests.map(\.lastPathComponent), ["site", "site"])
     XCTAssertEqual([first, second].filter { $0.siteScope.range == .unavailable }.count, 1)
-    XCTAssertEqual([first, second].compactMap { $0.siteScope.query(for: []) }, ["2"])
+    XCTAssertEqual([first, second].filter { $0.siteScope.resolve([]) == .sites("2") }.count, 1)
   }
 
   func testVersionConfirmedWhileLoadingSiteUsesEnabledSearchSites() async throws {
@@ -454,7 +727,7 @@ final class FeaturePermissionTests: XCTestCase {
     try XCTUnwrap(FeaturePermissionProtocol.takePending()).finishSiteOptions()
     await load.value
     XCTAssertEqual(filter.siteScope.range, .enabled)
-    XCTAssertEqual(filter.sitesString, "2")
+    XCTAssertEqual(filter.siteQuery(for: .resource), .sites("2"))
     XCTAssertEqual(FeaturePermissionProtocol.requests.map(\.lastPathComponent), ["site", "site"])
   }
 
@@ -484,12 +757,12 @@ final class FeaturePermissionTests: XCTestCase {
     let legacy = service(user(categories: ["search": true]), version: "v3.3.4")
     let legacyScope = try await legacy.fetchSearchableSites()
     XCTAssertEqual(legacyScope.range, .subscription)
-    XCTAssertNil(legacyScope.query(for: []))
+    XCTAssertEqual(legacyScope.resolve([]), .sites(nil))
     XCTAssertEqual(legacyScope.sites.map(\.id), [1])
     let unconfirmed = service(user(categories: ["search": true]), version: nil)
     let unconfirmedScope = try await unconfirmed.fetchSearchableSites()
     XCTAssertEqual(unconfirmedScope.range, .enabled)
-    XCTAssertEqual(unconfirmedScope.query(for: []), "1,2")
+    XCTAssertEqual(unconfirmedScope.resolve([]), .sites("1,2"))
     XCTAssertEqual(unconfirmedScope.sites.map(\.id), [1, 2])
   }
 
@@ -589,12 +862,19 @@ private final class FeaturePermissionProtocol: URLProtocol {
       switch url.pathComponents[1] {
       case "failed": status = 500; body = "{}"
       case "empty": body = "[]"
+      case "sparseSites":
+        body = #"""
+          [{"id":1,"name":"启用","is_active":true},{"id":2,"name":"未返回"},
+           {"id":3,"name":"空值","is_active":null},{"id":4,"name":"停用","is_active":false}]
+          """#
       case "full": body = #"[{"id":1,"name":"一","is_active":true},{"id":2,"name":"二","is_active":true},{"id":3,"name":"三","is_active":false}]"#
       default: body = #"[{"id":1,"name":"一","is_active":true},{"id":2,"name":"二","is_active":true}]"#
       }
     case "site/rss":
       if url.pathComponents[1] == "late" {
         Self.lock.withLock { Self.pending = self }
+      } else if url.pathComponents[1] == "rssInactive" {
+        send(body: #"[{"id":1,"name":"一","is_active":true},{"id":2,"name":"二","is_active":false}]"#, status: 200)
       } else {
         finishSiteOptions(id: 1)
       }

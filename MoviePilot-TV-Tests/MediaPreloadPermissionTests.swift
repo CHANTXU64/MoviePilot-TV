@@ -863,9 +863,7 @@ final class MediaPreloadPermissionTests: XCTestCase {
     let siteFilterViewModel = SiteFilterViewModel(apiService: service)
     await siteFilterViewModel.loadSites()
 
-    let normalizedSites = await SystemViewModel.normalizedDefaultSearchSitesString(
-      apiService: service
-    )
+    let normalizedSites = await SystemViewModel.defaultSiteQuery(for: .resource, apiService: service)
 
     XCTAssertTrue(resourceViewModel.results.isEmpty)
     XCTAssertTrue(addDownloadViewModel.downloaders.isEmpty)

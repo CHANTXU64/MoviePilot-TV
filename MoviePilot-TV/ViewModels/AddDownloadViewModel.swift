@@ -18,19 +18,23 @@ class AddDownloadViewModel: ObservableObject {
   @Published var isShowingUnrecognizedConfirmation = false
   /// 确认弹窗的正文，与 Web 确认弹窗一致。
   static let unrecognizedConfirmationMessage = "无法识别此资源的媒体信息，是否仍要下载？"
-  /// 官方后端 v3.0.0 起同时提供 `requires_confirmation` 与 `allow_unrecognized`
-  /// （提交 0069d04b1）；v2.15.6 两者都没有。
-  nonisolated static let unrecognizedConfirmationMinimumBackendVersion = "v3.0.0"
+  /// v3.0.0 起支持用种子身份预填下载和确认未识别资源。
+  nonisolated static let v3DownloadMinimumVersion = "v3.0.0"
   /// 提交时所属的会话已经不是当前会话（换账号、登出重登、权限变化）时显示。
   nonisolated static let sessionChangedMessage = "登录状态或权限已变化，请重新添加下载。"
 
-  // 高级选项。媒体类型只决定能否手填 ID，不进入请求；来源与 ID 优先沿用媒体自带的完整身份。
+  // 只有 /download/add 接受手填身份。带 media_in 的 /download/ 直接使用已识别的媒体。
   @Published var mediaType = ""
   @Published private(set) var mediaSource: MediaSearchSource
   @Published var mediaId: String = ""
 
   let torrent: TorrentInfo
   let media: MediaInfo?
+  let canEditVideoIdentity: Bool
+  var showsManualMediaFields: Bool {
+    // 自动类型下的预填项在清空、切换来源时仍要保留输入框和焦点。
+    canEditVideoIdentity && (!mediaType.isEmpty || torrent.media_id != nil || !mediaId.isEmpty)
+  }
   var onSuccess: (() -> Void)?
   private let apiService: APIService
   /// 待确认的那份请求体。确认时必须原样重发，不能重新读界面。
@@ -48,15 +52,27 @@ class AddDownloadViewModel: ObservableObject {
     onSuccess: (() -> Void)? = nil,
     apiService: APIService
   ) {
-    self.torrent = torrent
     self.media = media
     self.onSuccess = onSuccess
     self.apiService = apiService
-    let ownSource = media?.source.flatMap(MediaSearchSource.init(rawValue:))
-    self.mediaSource = ownSource
-      ?? MediaSearchSource(rawValue: apiService.settings?.RECOGNIZE_SOURCE ?? "") ?? .themoviedb
-    self.mediaId = ownSource == nil ? "" : MediaIdentifier.normalizedString(media?.media_id) ?? ""
-    self.mediaType = media.flatMap(ManualMediaSelection.typeName(for:)) ?? ""
+    // 音乐分类不接收影视身份。影视资源中混入的音乐来源只丢弃其编号，不改变资源类型。
+    let category = torrent.category?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    canEditVideoIdentity = media == nil && category != "音乐" && category != "music"
+    let canPrefill = canEditVideoIdentity && apiService.backendVersion.supportsReading(Self.v3DownloadMinimumVersion)
+    if canPrefill, let torrentSource = MediaSearchSource(videoSource: torrent.media_source),
+      let id = MediaIdentifier.normalizedString(torrent.media_id), torrentSource.isValidManualId(id)
+    {
+      self.mediaSource = torrentSource
+      self.mediaId = id
+      var identified = torrent
+      identified.media_source = torrentSource.rawValue
+      identified.media_id = id
+      self.torrent = identified
+    } else {
+      self.mediaSource = MediaSearchSource(videoSource: apiService.settings?.RECOGNIZE_SOURCE) ?? .themoviedb
+      self.torrent = torrent.withoutMediaIdentity
+    }
+    self.mediaType = canPrefill ? ManualMediaSelection.typeName(from: torrent.category) ?? "" : ""
   }
 
   // 目标目录的可选项（`/download/paths` 的 `save_path`，可直接提交）
@@ -79,7 +95,7 @@ class AddDownloadViewModel: ObservableObject {
   }
 
   var isMediaIdValid: Bool {
-    mediaSource.isValidManualId(mediaId)
+    !canEditVideoIdentity || mediaSource.isValidManualId(mediaId)
   }
 
   /// 切换来源时清空上一来源的 ID，避免同一编号被当作新来源提交。
@@ -208,8 +224,8 @@ class AddDownloadViewModel: ObservableObject {
         payload: payload)
       if success {
         onSuccess?()
-      } else if allowsConfirmation, requiresConfirmation,
-        apiService.backendVersion.supportsReading(Self.unrecognizedConfirmationMinimumBackendVersion)
+      } else if allowsConfirmation, requiresConfirmation, payload.media_in == nil,
+        apiService.backendVersion.supportsReading(Self.v3DownloadMinimumVersion)
       {
         // 识别失败但后端允许确认后继续：不当成错误显示，交给面板弹确认。
         Logger.warning("Add-download requires confirmation for unrecognized media")
@@ -235,11 +251,13 @@ class AddDownloadViewModel: ObservableObject {
     return message
   }
 
-  /// 当前界面状态对应的请求体。媒体类型只控制能否手填 ID，不进请求。
+  /// 只有面板中可编辑的影视身份才作为手动识别参数提交。
   private func makePayload() -> AddDownloadRequest {
-    let normalizedMediaId = mediaId.trimmingCharacters(in: .whitespacesAndNewlines)
+    let normalizedMediaId = canEditVideoIdentity ? MediaIdentifier.normalizedString(mediaId) : nil
+    // 清空或改选后，嵌套种子不能再携带原身份。
+    let keepsIdentity = torrent.media_source == mediaSource.rawValue && torrent.media_id == normalizedMediaId
     return AddDownloadRequest(
-      torrent_in: torrent,
+      torrent_in: keepsIdentity ? torrent : torrent.withoutMediaIdentity,
       downloader: selectedDownloader,
       save_path: selectedDirectory,
       media_in: media,
@@ -247,8 +265,8 @@ class AddDownloadViewModel: ObservableObject {
       doubanid: nil,
       bangumiid: nil,
       anilistid: nil,
-      media_source: normalizedMediaId.isEmpty ? nil : mediaSource.rawValue,
-      media_id: normalizedMediaId.isEmpty ? nil : normalizedMediaId
+      media_source: normalizedMediaId == nil ? nil : mediaSource.rawValue,
+      media_id: normalizedMediaId
     )
   }
 }

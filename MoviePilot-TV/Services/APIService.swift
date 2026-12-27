@@ -2964,43 +2964,20 @@ class APIService: ObservableObject {
     event.enable == false || event.type == "done" || event.type == "error"
   }
 
-  /// 搜索资源
-  /// - 对应前端: MoviePilot-Frontend/src/pages/resource.vue
-  /// - 应用场景: 资源搜索页面的核心接口。
-  ///   1. ID 搜索 (正则 ^[a-zA-Z]+:): 调用 /search/media/xx，支持类型、区域、年份、季等聚合过滤。
-  ///   2. 标题搜索: 调用 /search/title，支持模糊匹配。
-  ///   注：Vue 端若 keyword 为空会调用 /search/last 获取上次结果（TV 端暂未实现）。
-  func searchResources(
-    keyword: String, type: String? = nil, area: String? = nil, title: String? = nil,
-    year: String? = nil, season: Int? = nil, sites: String? = nil
-  ) async throws -> [Context] {
-    // 匹配 Vue 端逻辑：如果 keyword 的格式是 xxxx:xxxxx 且 : 前面的 xxxx 为字符，则按照媒体 ID 格式搜索
-    let isIdSearch = isResourceMediaSearchKeyword(keyword)
-
+  /// 降级和补搜沿用发起时的查询类型，普通片名也可能含有冒号。
+  func searchResources(_ query: ResourceSearchQuery) async throws -> [Context] {
     let data = try await bearerRequest {
-      if isIdSearch {
-        guard let identity = MediaIdentifier.identity(from: keyword) else {
-          throw APIError.invalidURL
-        }
+      if query.isMediaSearch {
+        guard let identity = MediaIdentifier.identity(from: query.keyword) else { throw APIError.invalidURL }
         return try endpointForMediaIdentity(
-          pathPrefix: "/search/media",
-          identity: identity,
+          pathPrefix: "/search/media", identity: identity,
           extraParams: [
-            "mtype": type,
-            "area": area,
-            "title": title,
-            "year": year,
-            "season": season.map(String.init),
-            "sites": sites,
-          ])
-      } else {
-        return try buildEndpoint(
-          path: "/search/title",
-          params: [
-            "keyword": keyword,
-            "sites": sites,
+            "mtype": query.type, "area": query.area, "title": query.title,
+            "year": query.year, "season": query.season.map(String.init), "sites": query.sites,
           ])
       }
+      return try buildEndpoint(
+        path: "/search/title", params: ["keyword": query.keyword, "sites": query.sites])
     }
     return try await decodeOrUnwrap([Context].self, from: data)
   }
@@ -4384,9 +4361,10 @@ class APIService: ObservableObject {
     let body = try encoder.encode(payload)
 
     let endpoint = payload.media_in == nil ? "/download/add" : "/download/"
+    let requiresV3 = payload.allow_unrecognized == true || payload.torrent_in.media_id != nil
     let data = try await bearerRequest(
       endpoint: endpoint, semantics: .mutation(method: "POST"), body: body,
-      requiring: payload.allow_unrecognized == true ? .confirmedDownload : .fixed)
+      requiring: requiresV3 ? .v3Download : .fixed)
 
     return try decodeAddDownloadResponseSync(from: data)
   }

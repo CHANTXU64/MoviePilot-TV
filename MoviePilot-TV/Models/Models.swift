@@ -1037,6 +1037,13 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
     identity?.mediaKey
   }
 
+  /// 分享卡的展示标题可能是分享说明，按片名搜索时优先使用原始媒体名称。
+  var resourceSearchTitle: String? {
+    MediaIdentifier.normalizedString(subscribeShare?.name) ?? MediaIdentifier.normalizedString(title)
+  }
+
+  var hasResourceSearchTarget: Bool { apiMediaId != nil || resourceSearchTitle != nil }
+
   nonisolated var canJumpToTMDB: Bool {
     if douban_id?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
       || (bangumi_id ?? 0) > 0
@@ -1327,6 +1334,24 @@ struct TorrentInfo: Codable {
   let labels: [String]?
   /// 促销描述
   let volume_factor: String?
+  var media_source: String? = nil
+  var media_id: String? = nil
+  var category: String? = nil
+  var hit_and_run: Bool? = nil
+  var freedate_diff: String? = nil
+
+  var withoutMediaIdentity: Self {
+    var copy = self
+    copy.media_source = nil
+    copy.media_id = nil
+    return copy
+  }
+
+  /// 站点也会给半价和上传加倍返回促销时长，只有下载倍率为零才是免费。
+  var promotionTimeLabel: String? {
+    guard let duration = MediaIdentifier.normalizedString(freedate_diff) else { return nil }
+    return downloadvolumefactor == 0 ? "搜索时免费剩余 \(duration)" : "搜索时促销剩余 \(duration)"
+  }
 }
 
 /// 后端资源结果允许部分字段缺失或为 null；只在输入边界为本地非可空字段提供中性默认值。
@@ -1335,6 +1360,7 @@ extension TorrentInfo {
     case site, site_name, site_cookie, site_ua, site_proxy, site_order, site_downloader
     case title, description, enclosure, page_url, size, seeders, peers, pubdate
     case uploadvolumefactor, downloadvolumefactor, pri_order, labels, volume_factor
+    case media_source, media_id, category, hit_and_run, freedate_diff
   }
 
   init(from decoder: Decoder) throws {
@@ -1371,6 +1397,11 @@ extension TorrentInfo {
     pri_order = try container.decodeIfPresent(Int.self, forKey: .pri_order)
     labels = try container.decodeIfPresent([String].self, forKey: .labels)
     volume_factor = try container.decodeIfPresent(String.self, forKey: .volume_factor)
+    media_source = try? container.decode(String.self, forKey: .media_source)
+    media_id = try? container.decode(String.self, forKey: .media_id)
+    category = try? container.decode(String.self, forKey: .category)
+    hit_and_run = try? container.decode(FlexibleBool.self, forKey: .hit_and_run).value
+    freedate_diff = try? container.decode(String.self, forKey: .freedate_diff)
   }
 }
 
@@ -1451,13 +1482,14 @@ struct Context: Codable, Identifiable {
   let torrent_info: TorrentInfo?
   /// 元信息
   let meta_info: MetaInfo?
+  var match_status: String? = nil
   /// 是否被软筛选过滤掉
   var isFilteredOut: Bool = false
 
   let id: String
 
   enum CodingKeys: String, CodingKey {
-    case media_info, torrent_info, meta_info
+    case media_info, torrent_info, meta_info, match_status
   }
 
   init(media_info: MediaInfo? = nil, torrent_info: TorrentInfo? = nil, meta_info: MetaInfo? = nil) {
@@ -1472,6 +1504,7 @@ struct Context: Codable, Identifiable {
     media_info = try container.decodeIfPresent(MediaInfo.self, forKey: .media_info)
     torrent_info = try container.decodeIfPresent(TorrentInfo.self, forKey: .torrent_info)
     meta_info = try container.decodeIfPresent(MetaInfo.self, forKey: .meta_info)
+    match_status = try? container.decode(String.self, forKey: .match_status)
 
     // 优先使用 page_url, pubdate, enclosure 组合作为稳定标识符
     let pageUrl = torrent_info?.page_url ?? ""
@@ -2733,7 +2766,13 @@ struct ResourceSearchRequest: Hashable, Codable {
   let year: String?
   let season: Int?
   let mediaInfo: MediaInfo?
-  let sites: String?
+  var sites: String?
+
+  static func byTitle(for item: MediaInfo, sites: String?) -> Self? {
+    guard let keyword = item.resourceSearchTitle else { return nil }
+    return Self(keyword: keyword, type: item.type, area: nil, title: nil, year: nil,
+      season: nil, mediaInfo: nil, sites: sites)
+  }
 }
 
 /// 缺少的媒体库信息（检查分季状态时返回）
@@ -3287,7 +3326,7 @@ nonisolated struct SubscribeShare: Codable, Identifiable, Hashable {
 
   /// 转换为 MediaInfo 以便在通用视图中复用
   @MainActor
-  func toMediaInfo(includeShareMetadata: Bool = true) -> MediaInfo {
+  func toMediaInfo(includeShareMetadata: Bool = true, titleOverride: String? = nil) -> MediaInfo {
     var combinedOverview = ""
     if let comment = share_comment, !comment.isEmpty {
       combinedOverview += "💬 \(comment)"
@@ -3315,7 +3354,7 @@ nonisolated struct SubscribeShare: Codable, Identifiable, Hashable {
       anilist_id: anilistid,
       source: hasCanonicalIdentity ? canonicalSource : nil,
       media_id: hasCanonicalIdentity ? canonicalMediaId : nil,
-      title: includeShareMetadata ? (share_title ?? name) : (name ?? share_title),
+      title: titleOverride ?? (includeShareMetadata ? (share_title ?? name) : (name ?? share_title)),
       type: type,
       year: year,
       season: season,
@@ -3502,10 +3541,6 @@ nonisolated struct ManualTransferPreviewData: Codable, Hashable {
     items: [],
     message: nil
   )
-}
-
-nonisolated func isResourceMediaSearchKeyword(_ keyword: String) -> Bool {
-  keyword.range(of: "^[a-zA-Z]+:", options: .regularExpression) != nil
 }
 
 /// 资源搜索的流式响应事件 (SSE)

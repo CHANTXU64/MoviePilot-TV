@@ -294,11 +294,11 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
     }
   }
 
-  func testSubscriptionHandlerShowsSimpleFeedbackWhenForkBusinessFails() async throws {
+  func testSubscriptionHandlerShowsBusinessReasonWhenForkFails() async throws {
     try await withPermissionBehaviorBackend { service in
       configurePermissionBehaviorUser(service, granted: [.subscribe])
       await PermissionBehaviorURLProtocol.stub.setForkResponse(
-        #"{"success":false,"message":"数据库约束失败"}"#
+        #"{"success":false,"message_i18n":"已存在同名订阅","message":"duplicate"}"#
       )
 
       let handler = SubscriptionHandler(apiService: service)
@@ -315,7 +315,7 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
       let forkedId = await handler.fork(share: try PermissionBehaviorFixtures.subscribeShare())
 
       XCTAssertNil(forkedId)
-      XCTAssertEqual(handler.forkErrorMessage, "暂时无法复用订阅《复用分享》，请稍后重试。")
+      XCTAssertEqual(handler.forkErrorMessage, "复用订阅《复用分享》失败。已存在同名订阅")
       XCTAssertEqual(handler.notificationSerial, 0)
       XCTAssertEqual(notifications.count(), 0)
     }
@@ -332,7 +332,7 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
       let forkedId = await handler.fork(share: try PermissionBehaviorFixtures.subscribeShare())
 
       XCTAssertNil(forkedId)
-      XCTAssertEqual(handler.forkErrorMessage, "复用订阅《复用分享》时" + APIError.unconfirmedWriteText)
+      XCTAssertEqual(handler.forkErrorMessage, "复用订阅《复用分享》时，" + APIError.unconfirmedWriteText)
       XCTAssertEqual(handler.notificationSerial, 0)
     }
   }

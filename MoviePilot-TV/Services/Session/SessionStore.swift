@@ -433,7 +433,8 @@ final class SessionStore {
       .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     guard let components = URLComponents(string: trimmed),
       ["http", "https"].contains(components.scheme?.lowercased() ?? ""),
-      components.host != nil
+      components.host?.isEmpty == false,
+      components.percentEncodedQuery == nil, components.percentEncodedFragment == nil
     else {
       return nil
     }

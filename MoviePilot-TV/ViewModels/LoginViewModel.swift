@@ -82,6 +82,8 @@ class LoginViewModel: ObservableObject {
 enum LoginFailureMessage {
   static func text(for error: Error) -> String {
     switch error as? APIError {
+    case .invalidURL?:
+      return "请填写以 http:// 或 https:// 开头的 MoviePilot 服务器根地址。可包含反向代理路径，请去掉查询参数和 # 片段。"
     case .mfaUnsupported?:
       return "当前账号已开启 MFA，TV 端暂不支持，请关闭 MFA 后重试"
     case .credentialsRejected?:
