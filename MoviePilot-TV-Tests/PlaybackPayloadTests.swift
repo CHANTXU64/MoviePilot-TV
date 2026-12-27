@@ -49,6 +49,80 @@ final class PlaybackPayloadTests: XCTestCase {
     XCTAssertFalse(options.skipsContainerAttachments, "播放中选择字幕自带样式时需要内嵌字体")
   }
 
+  func testOnlyKnownFontIndependentEmbeddedSubtitlesSkipAttachments() throws {
+    let url = try url("https://example.com/video.mkv")
+    let streams = ["video", "audio", "subtitle"].enumerated().map {
+      ServerStream(index: $0.offset, type: $0.element, isExternal: false)
+    }
+    func options(
+      _ codec: String?, verifiedID: String? = "file", remote: Bool = false,
+      extra: [ServerStream] = [], sidecars: [ExternalSubtitle] = []
+    ) -> LoadOptions {
+      let source = ServerMediaSource(
+        id: "file", container: "MKV", isRemote: remote, streams: streams + extra,
+        tracks: [ServerTrack(kind: .subtitle, serverStreamIndex: 2, position: 2, codec: codec)])
+      return AetherPlayer.makeLoadOptions(
+        payload: PlaybackPayload(media: .url(url, verifiedMediaSourceID: verifiedID), externalSubtitles: sidecars),
+        preferences: .init(),
+        matchContentEnabled: false, source: source, usesEmbeddedSubtitleStyle: true)
+    }
+    for codec in ["subrip", "PGSSUB", "dvd_subtitle", "webvtt"] {
+      let value = options(codec)
+      XCTAssertTrue(value.skipsContainerAttachments)
+      XCTAssertFalse(value.readsContainerAttachmentsAtFirstFrame)
+    }
+    for codec in ["ass", "SSA", "other", "", nil] {
+      let value = options(codec)
+      XCTAssertFalse(value.skipsContainerAttachments)
+      XCTAssertTrue(value.readsContainerAttachmentsAtFirstFrame)
+    }
+    for id in [nil, "different-file"] {
+      let unknown = options("subrip", verifiedID: id)
+      XCTAssertFalse(unknown.skipsContainerAttachments)
+      XCTAssertTrue(unknown.readsContainerAttachmentsAtFirstFrame)
+    }
+    XCTAssertFalse(options("pgs", remote: true).skipsContainerAttachments)
+    XCTAssertFalse(options("pgs", extra: [.init(index: 3, type: "subtitle", isExternal: false)]).skipsContainerAttachments)
+    XCTAssertFalse(options("pgs", extra: [.init(index: nil, type: nil, isExternal: false)]).skipsContainerAttachments)
+    XCTAssertFalse(options("pgs", sidecars: [
+      ExternalSubtitle(url: url, formatHint: "ass", delivery: .download(id: "later"))
+    ]).skipsContainerAttachments)
+  }
+
+  func testEmbyDroppedTrailingStreamPreservesFontsWithoutMovingTrackIDs() throws {
+    let payload = PlaybackPayload(media: .url(try url("https://example.com/movie.mkv"), verifiedMediaSourceID: "main"))
+    for tail in ["", ",null", ",42"] {
+      let data = Data("""
+        {"Id":"main","Container":"mkv","Protocol":"File","MediaStreams":[
+          {"Type":"Video","Index":0,"Codec":"h264"},
+          {"Type":"Audio","Index":1,"Codec":"aac"},
+          {"Type":"Subtitle","Index":2,"Codec":"subrip"}\(tail)]}
+        """.utf8)
+      let source = try JSONDecoder().decode(EmbyMediaSource.self, from: data).serverSource()
+      XCTAssertEqual(source.tracks.compactMap(\.serverStreamIndex), [1, 2])
+      let options = AetherPlayer.makeLoadOptions(
+        payload: payload, preferences: .init(), matchContentEnabled: false, source: source, usesEmbeddedSubtitleStyle: true)
+      XCTAssertEqual(options.skipsContainerAttachments, tail.isEmpty, "不能凭剩下来的流连号推断尾部没有 ASS")
+      XCTAssertEqual(options.readsContainerAttachmentsAtFirstFrame, !tail.isEmpty)
+    }
+  }
+
+  func testNativeFrameDiagnosticsRequireOptInAndNeverEnableRecovery() throws {
+    let key = PlaybackPreferences.nativeVideoFrameDiagnosticsKey
+    let defaults = UserDefaults.standard
+    let previous = defaults.object(forKey: key)
+    defer { defaults.set(previous, forKey: key) }
+    let payload = PlaybackPayload(media: .url(try url("https://example.com/video.mkv")))
+    func options() -> LoadOptions {
+      AetherPlayer.makeLoadOptions(payload: payload, preferences: .init(), matchContentEnabled: false)
+    }
+    defaults.removeObject(forKey: key)
+    XCTAssertFalse(options().nativeVideoFrameDiagnostics)
+    defaults.set(true, forKey: key)
+    XCTAssertTrue(options().nativeVideoFrameDiagnostics)
+    XCTAssertFalse(options().nativeVideoFrameRecovery)
+  }
+
   func testDeferredSubtitleStaysOutOfInitialEngineOptions() throws {
     let file = try url("https://host/api/v1/mediaserver/stream-subtitle?subtitle_id=movie.srt")
     let track = ExternalSubtitle(url: file, language: "zh", formatHint: "srt", delivery: .download(id: "movie.srt"))
@@ -72,6 +146,7 @@ final class PlaybackPayloadTests: XCTestCase {
     XCTAssertEqual(options.preferredAudioLanguages, [])
     XCTAssertEqual(options.preferredSubtitleLanguages, [], "起播后统一决定字幕，避免闪出错误轨道")
     XCTAssertFalse(options.skipsContainerAttachments)
+    XCTAssertFalse(options.generatesBackgroundScrubPreviews)
     XCTAssertFalse(options.matchContentEnabled)
     XCTAssertFalse(options.upscalesFullHDVideo)
     XCTAssertEqual(options.audioBridgeMode, .surroundCompat)

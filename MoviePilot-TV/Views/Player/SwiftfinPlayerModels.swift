@@ -72,7 +72,6 @@ nonisolated struct BaseItemDto: Identifiable {
   var seriesID: String?
   var seasonID: String?
   var seasonName: String?
-  /// MoviePilot-TV 只直连原文件，不按分辨率/码率转码：不报告 `.video`，播放设置里的分辨率项按原逻辑隐藏。
   var mediaType: MediaType?
   var mediaSources: [PlaybackMediaSourceInfo]?
   var people: [BaseItemPerson]?
@@ -418,8 +417,6 @@ nonisolated struct PlaybackMediaSourceInfo: Identifiable, Hashable {
   var name: String?
   var container: String?
   var fileSize: Int64?
-  /// 可选的转码码率，MoviePilot-TV 只直连，为空。
-  var supportedBitrates: [PlaybackBitrate] { [] }
   /// 短版本（多半是花絮）标在名字后面的片长，见 `MediaSession.versions(of:)`。
   var lengthNote: String?
 
@@ -503,8 +500,6 @@ extension ItemEntry: Poster {
 
 /// 与 Swiftfin `MediaPlaybackConfiguration` 同名的播放配置（只含界面用到的字段）。
 struct MediaPlaybackConfiguration {
-  var requestedBitrate: PlaybackBitrate = .auto
-  var maxResolution: PlaybackResolution = .max
   var startSeconds: Duration?
   private(set) var mediaSourceID: String?
 

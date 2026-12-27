@@ -42,6 +42,7 @@ struct SystemView: View {
   @State private var confirmingTrueHD = false
   #if DEBUG || TESTING
   @AppStorage(PlaybackPreferences.discScanDiagnosticsKey) private var discScanDiagnostics = false
+  @AppStorage(PlaybackPreferences.nativeVideoFrameDiagnosticsKey) private var nativeVideoFrameDiagnostics = false
   #endif
   @State private var clearingMemory: (kind: SystemViewModel.PlaybackMemory, snapshot: APIServiceSessionSnapshot)?
   @State private var showsEpisodeTrialRule = false
@@ -1790,6 +1791,7 @@ struct SystemView: View {
     if viewModel.backendSupportsInAppPlayback && viewModel.inAppPlaybackEnabled {
       section("开发者选项") {
         playbackToggle("显示蓝光扫描", isOn: $discScanDiagnostics, focus: .discScanDiagnostics)
+        playbackToggle("原生视频帧诊断", isOn: $nativeVideoFrameDiagnostics, focus: .nativeVideoFrameDiagnostics)
       }
     }
     #endif
@@ -2225,6 +2227,8 @@ struct SystemView: View {
     case (.playback, .fastStart):
       return "尝试缩短网络点播起播和跳转后的等待。部分服务器会多一次请求，变慢或出现卡顿时可关闭。"
     #if DEBUG || TESTING
+    case (.playback, .nativeVideoFrameDiagnostics):
+      return "下次播放时，对原生解码的 SDR 视频额外采样，记录解码帧输出停顿和恢复。不会自动重启播放。排查结束后建议关闭。"
     case (.playback, .discScanDiagnostics):
       return "下次打开播放器时，若有蓝光扫描结果，在下方面板显示跳过的播放列表和扫描中止原因。"
     #endif
@@ -2429,7 +2433,7 @@ enum SystemSettingsFocus: Hashable {
       .moviePilotOnly, .fastStart, .trueHD:
       return true
     #if DEBUG || TESTING
-    case .discScanDiagnostics:
+    case .discScanDiagnostics, .nativeVideoFrameDiagnostics:
       return true
     #endif
     case .defaultOpenTMDBDetail:
@@ -2494,7 +2498,7 @@ enum SystemSettingsFocus: Hashable {
   case upscalesFullHDVideo
   case anime4K, preferAtmos, fastStart, trueHD
   #if DEBUG || TESTING
-  case discScanDiagnostics
+  case discScanDiagnostics, nativeVideoFrameDiagnostics
   #endif
   case losslessSurroundAudio
   case audioLanguage, subtitleLanguage, subtitleMode, defaultTextStyle, clearTrackMemory,

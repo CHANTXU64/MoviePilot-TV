@@ -429,6 +429,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
   let isRemoteFlag: Bool?
   let supportsDirectPlay: Bool?
   let mediaStreams: [EmbyMediaStream]
+  private let droppedMediaStreams: Bool
   let versionHint: PlaybackVersionPolicy.Hint
   /// 这个版本的片长。条目上的 `RunTimeTicks` 只对应其中一个版本。
   let runTimeTicks: Int64?
@@ -451,6 +452,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     isRemoteFlag = nil
     supportsDirectPlay = nil
     self.mediaStreams = mediaStreams
+    droppedMediaStreams = false
     versionHint = .init(name: name, container: container)
     self.runTimeTicks = runTimeTicks
     size = nil
@@ -501,6 +503,8 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     isRemoteFlag = try? container.decodeIfPresent(Bool.self, forKey: .isRemoteFlag)
     let streams = try? container.decodeIfPresent([LossyDecodable<EmbyMediaStream>].self, forKey: .mediaStreams)
     mediaStreams = streams?.compactMap(\.value) ?? []
+    // 尾部流损坏时，剩余流仍可能恰好连号。保留这条信息，不改变选轨使用的位置。
+    droppedMediaStreams = mediaStreams.count != (streams?.count ?? 0)
     runTimeTicks = try? container.decodeIfPresent(Int64.self, forKey: .runTimeTicks)
     size = try? container.decodeIfPresent(Int64.self, forKey: .size)
     itemID = try? container.decodeIfPresent(String.self, forKey: .itemID)
@@ -553,6 +557,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
       streams: mediaStreams.map {
         ServerStream(index: $0.index, type: $0.streamType, isExternal: $0.isExternal == true)
       },
+      droppedMediaStreams: droppedMediaStreams,
       tracks: tracks(playableExternalSubtitlePositions: playableExternalSubtitlePositions),
       defaultAudioStreamIndex: usesUserData ? defaultAudioStreamIndex : nil,
       defaultSubtitleStreamIndex: usesUserData ? defaultSubtitleStreamIndex : nil, versionHint: versionHint,

@@ -1,4 +1,5 @@
 import AetherEngine
+import SwiftUI
 import XCTest
 
 @testable import MoviePilot_TV
@@ -171,6 +172,43 @@ final class PlaybackMediaInfoTests: XCTestCase {
 
   // MARK: 界面
 
+  func testTransferRowsDistinguishLocalPlaybackFromSourceAndHideMissingCounters() {
+    var info = Info()
+    info.setTransfer(
+      route: .loopback, throughputMbps: 58.24, bytesFetched: 62_534_725_632, cachedBytes: 0, hits: nil, misses: nil)
+    XCTAssertEqual(rows(MediaDetailsFullContent.liveRows(info)), ["本机传输 58.2 Mbps", "片源读取 58.24 GB"])
+    XCTAssertEqual(rows(MediaDetailsFullContent.audioRows(info)), ["缓存 0 B"])
+    info.setTransfer(
+      route: .software, throughputMbps: 0.64, bytesFetched: 0, cachedBytes: 512, hits: 2, misses: 1)
+    XCTAssertEqual(rows(MediaDetailsFullContent.liveRows(info)), ["网络吞吐 640 kbps"])
+    XCTAssertEqual(rows(MediaDetailsFullContent.audioRows(info)), ["缓存 512 B · 跳转命中 2/3"])
+    info.setTransfer(
+      route: .software, throughputMbps: .infinity, bytesFetched: -1, cachedBytes: -1, hits: 0, misses: 0)
+    XCTAssertEqual(rows(MediaDetailsFullContent.liveRows(info)), ["网络吞吐 —"])
+    XCTAssertTrue(MediaDetailsFullContent.audioRows(info).isEmpty)
+    info.setTransfer(
+      route: .remoteBypass, throughputMbps: 58.24, bytesFetched: 0, cachedBytes: nil, hits: nil, misses: nil)
+    XCTAssertEqual(rows(MediaDetailsFullContent.liveRows(info)), ["网络吞吐 58.2 Mbps"])
+  }
+
+  func testMissingThroughputKeepsTheSameRowsWithoutReusingOldSpeed() {
+    for route: VideoRoute in [.software, .remoteBypass, .loopback] {
+      var info = Info()
+      info.source = "直连 Emby"
+      info.bitrate = "20 Mbps"
+      info.buffered = "16 秒"
+      info.memory = "520 MB"
+      let title = route == .loopback ? "本机传输" : "网络吞吐"
+      for rate in [nil, 12.0, nil, 8.0] {
+        info.setTransfer(
+          route: route, throughputMbps: rate, bytesFetched: 512, cachedBytes: nil, hits: nil, misses: nil)
+        let current = MediaDetailsFullContent.liveRows(info)
+        XCTAssertEqual(current.map(\.title), ["来源", "实时码率", title, "片源读取", "缓冲", "内存"])
+        XCTAssertEqual(current.first(where: { $0.title == title })?.value, Info.bitrate(rate.map { $0 * 1_000_000 }) ?? "—")
+      }
+    }
+  }
+
   func testMissingReadingsDropLinesAndSections() {
     var info = Info()
     XCTAssertTrue(MediaDetailsBriefContent.sections(info).isEmpty)
@@ -228,6 +266,27 @@ final class PlaybackMediaInfoTests: XCTestCase {
 
   private func rows(_ rows: [MediaDetailsFullContent.Row]) -> [String] {
     rows.map { "\($0.title) \($0.value)" }
+  }
+
+  func testDetailedReadingsFitInTheFixedPlayerPanel() {
+    var info = Info()
+    info.video = .init(
+      title: "4K HDR10", size: "3840 × 2160", codec: "HEVC 10 bit", frameRate: "23.976 帧/秒",
+      bitrate: "58.2 Mbps", decoding: "硬件解码", output: "HDR10")
+    info.audio = .init(format: "E-AC-3", channels: "5.1 声道", name: "中文", bitrate: "640 kbps", output: "普通环绕声")
+    info.subtitle = .init(name: "简体中文", format: "PGS")
+    info.container = "MKV"
+    info.source = "经 MoviePilot 中转"
+    info.bitrate = "58.2 Mbps"
+    info.buffered = "10 秒"
+    info.memory = "650 MB"
+    info.droppedFrames = "2"
+    info.setTransfer(
+      route: .software, throughputMbps: 135.4, bytesFetched: 62_534_725_632,
+      cachedBytes: 128 * 1_048_576, hits: 13, misses: 1)
+    let view = MediaDetailsFullContent(info: info).padding(.vertical, 8).fixedSize(horizontal: false, vertical: true)
+    let size = UIHostingController(rootView: view).sizeThatFits(in: CGSize(width: 1440, height: 1080))
+    XCTAssertLessThanOrEqual(size.height, PlayerPanelLayout.infoPosterHeight)
   }
 
   func testDetailsTabComesLastAndStartsBrief() {

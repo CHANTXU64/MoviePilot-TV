@@ -21,8 +21,6 @@ extension VideoPlayer.ViewState {
 
         /// 与系统播放器相同的三档。
         static let rates: [Double] = [2, 3, 4]
-        /// 每隔多久跳一次，让暂停的画面跟上进度条。
-        static let seekInterval: Duration = .milliseconds(500)
         /// 快进停在片尾前这么远：跳到最末尾会被当成播完。
         static let endMargin: Duration = .seconds(2)
         /// 每次移动最多按这么长的时间算：App 挂起后回来，不把离开的时间一次补上。
@@ -68,12 +66,6 @@ extension VideoPlayer.ViewState {
         /// 快进和拖动中挪位置的终点：片尾前 `endMargin`。
         static func upperBound(runtime: Duration) -> Duration {
             max(runtime - endMargin, .zero)
-        }
-
-        /// 快退快进中能不能跳到这里让画面跟上：片尾前 `endMargin` 以内不跳，跳过去会被当成播完。
-        /// 触控板能把拖动位置拖进这一段，这时再按住右键，进度条停着不动，也不跳转，等用户确认或取消。
-        static func canSeek(to position: Duration, runtime: Duration) -> Bool {
-            position <= upperBound(runtime: runtime)
         }
     }
 

@@ -257,6 +257,7 @@ nonisolated enum PlaybackPreferences {
 
   #if DEBUG || TESTING
   static let discScanDiagnosticsKey = "playback.discScanDiagnostics"
+  static let nativeVideoFrameDiagnosticsKey = "playback.nativeVideoFrameDiagnostics"
   #endif
 
   static let upscalesFullHDVideoKey = "upscalesFullHDVideo"
@@ -744,6 +745,7 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   let markers: [PlaybackMarker]
   /// 这个版本的音轨和字幕轨。内嵌字幕轨全部保留；外挂字幕只留引擎能播的。
   let streams: [ServerStream]
+  let droppedMediaStreams: Bool
   var tracks: [ServerTrack]
   /// 服务器按当前用户算出的默认音轨（Emby 的 `DefaultAudioStreamIndex`）。和轨道上的文件默认标记是两回事；
   /// 服务器给负值（-1 表示没有默认轨）时当作 nil。
@@ -757,7 +759,8 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
     id: String, itemID: String? = nil, name: String? = nil, container: String? = nil, unsupportedReason: PlaybackUnsupported? = nil,
     isRemote: Bool = false, supportsDirectPlay: Bool? = nil,
     runtimeSeconds: Double? = nil, fileSize: Int64? = nil, chapters: [ServerChapter] = [], markers: [PlaybackMarker] = [],
-    streams: [ServerStream] = [], tracks: [ServerTrack] = [], defaultAudioStreamIndex: Int? = nil,
+    streams: [ServerStream] = [], droppedMediaStreams: Bool = false, tracks: [ServerTrack] = [],
+    defaultAudioStreamIndex: Int? = nil,
     defaultSubtitleStreamIndex: Int? = nil, versionHint: PlaybackVersionPolicy.Hint? = nil,
     versionLabel: String? = nil, videoWidth: Int? = nil, dynamicRange: PlaybackVersionPolicy.DynamicRange? = nil
   ) {
@@ -777,6 +780,7 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
     self.chapters = chapters
     self.markers = markers
     self.streams = streams
+    self.droppedMediaStreams = droppedMediaStreams
     self.tracks = tracks
     self.defaultAudioStreamIndex = defaultAudioStreamIndex
     self.defaultSubtitleStreamIndex = defaultSubtitleStreamIndex

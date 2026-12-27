@@ -42,15 +42,36 @@ extension VideoPlayer {
         @State
         var didBeginScanByHolding = false
 
+        /// 播报由时间旁的缓冲指示器统一提供。
+        @ViewBuilder
+        private func sourceStallNotice(bottomPadding: CGFloat = 0) -> some View {
+            if let message = viewState.progressStallMessage {
+                Text(message)
+                    .font(.caption)
+                    .playerOverlayText()
+                    .padding(.bottom, bottomPadding)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+
         var body: some View {
             @Bindable
             var viewState = viewState
+            let showsToolbar = viewState.visibleElements.contains(.toolbar)
 
-            VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                // 控制层贴底。工具栏展开时提示单独占一行，收起时借用标题的位置。
+                if showsToolbar {
+                    sourceStallNotice(bottomPadding: 16)
+                }
 
                 Toolbar()
-                    .isVisible(viewState.visibleElements.contains(.toolbar))
-                    .enabled(viewState.visibleElements.contains(.toolbar))
+                    .isVisible(showsToolbar)
+                    .enabled(showsToolbar)
+                    .overlay(alignment: .bottomLeading) {
+                        if !showsToolbar { sourceStallNotice() }
+                    }
                     .padding(.bottom, 30)
 
                 PlaybackProgress(focus: $focusedProgress)

@@ -24,7 +24,7 @@
 // - 新增 `lookUpNext()`：播完时重新读服务器再查一次下一集（播放期间刚入库的集也能接上），只返回结果、不改队列，
 //   由 `MediaSession` 决定接着播还是退出并说明原因。
 //   只有从详情页按集播放的条目带 `seriesID` / `seasonID`，其他入口的队列为空。
-// - 码率设置 `appMaximumBitrate` 换成 `VideoPlayerDefaults.appMaximumBitrate`。
+// - 去掉转码码率：MoviePilot-TV 只播原文件。
 // - 析构显式标为 `nonisolated`（tvOS 18.4–26.2 上，隔离析构在主线程、Task 之外执行会崩溃）。
 //
 
@@ -32,12 +32,11 @@ import Combine
 import Foundation
 import Observation
 
-/// 队列跟随的播放界面：当前条目、码率和换集。生产里是 `MediaSession`。
+/// 队列跟随的播放界面：当前条目和换集。生产里是 `MediaSession`。
 @MainActor
 protocol EpisodeQueueHost: AnyObject {
     /// 正在播的条目；变化时队列重新查相邻集。
     var currentItem: BaseItemDto? { get }
-    var playbackBitrate: PlaybackBitrate { get }
     var episodeSource: any EpisodeQueueSource { get }
     func playNewItem(intent: PlaybackIntent)
 }
@@ -165,10 +164,7 @@ final class MoviePilotEpisodeQueue: MediaPlayerQueue {
     func select(_ entry: ItemEntry) {
         guard let host else { return }
 
-        let configuration = with(MediaPlaybackConfiguration()) {
-            $0.requestedBitrate = host.playbackBitrate
-        }
-        host.playNewItem(intent: PlaybackIntent(item: entry.snapshot, configuration: configuration))
+        host.playNewItem(intent: PlaybackIntent(item: entry.snapshot))
     }
 
     /// 播完时重新读服务器查下一集。只返回结果，不改 `nextItem`：查询期间用户可能已经换了集或退出，
@@ -245,10 +241,7 @@ final class MoviePilotEpisodeQueue: MediaPlayerQueue {
     }
 
     private func makeIntent(_ item: BaseItemDto) -> PlaybackIntent {
-        let bitrate = host?.playbackBitrate ?? VideoPlayerDefaults.appMaximumBitrate
-
         let configuration = with(MediaPlaybackConfiguration()) {
-            $0.requestedBitrate = bitrate
             $0.startSeconds = .zero
         }
         return PlaybackIntent(item: item, configuration: configuration)

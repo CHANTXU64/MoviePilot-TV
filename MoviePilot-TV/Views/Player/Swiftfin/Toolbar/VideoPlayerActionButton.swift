@@ -8,7 +8,8 @@
 // 本文件改自 Swiftfin：Shared/Objects/VideoPlayerActionButton.swift
 // Modifications for MoviePilot-TV are also licensed under MPL-2.0.
 //
-// 修改：删去 iOS 分支；去掉 Swiftfin 设置存储用的 `Storable` 一致性；图标名改从 `AppSymbol` 取；新增「版本」按钮（`versions`）。
+// 修改：删去 iOS 分支；去掉 Swiftfin 设置存储用的 `Storable` 一致性；图标名改从 `AppSymbol` 取；新增「版本」按钮（`versions`）；
+// 「播放」（`playbackSettings`）换成「分段」（`parts`）。
 //
 
 enum VideoPlayerActionButton: String, CaseIterable, Displayable, Equatable, Identifiable, SystemImageable {
@@ -17,7 +18,7 @@ enum VideoPlayerActionButton: String, CaseIterable, Displayable, Equatable, Iden
     case audioOffset
     case pictureInPicture
     case playbackSpeed
-    case playbackSettings
+    case parts
     case playNextItem
     case playPreviousItem
     case nextChapter
@@ -36,8 +37,8 @@ enum VideoPlayerActionButton: String, CaseIterable, Displayable, Equatable, Iden
             L10n.pictureInPicture
         case .playbackSpeed:
             L10n.playbackSpeed
-        case .playbackSettings:
-            L10n.playback
+        case .parts:
+            L10n.part
         case .playNextItem:
             L10n.playNextItem
         case .playPreviousItem:
@@ -65,7 +66,7 @@ enum VideoPlayerActionButton: String, CaseIterable, Displayable, Equatable, Iden
         case .audioOffset: AppSymbol.audioOffset
         case .pictureInPicture: AppSymbol.pictureInPicture
         case .playbackSpeed: AppSymbol.playbackSpeed
-        case .playbackSettings: AppSymbol.playbackSettings
+        case .parts: AppSymbol.playbackPart
         case .playNextItem: AppSymbol.nextItem
         case .playPreviousItem: AppSymbol.previousItem
         case .nextChapter: AppSymbol.nextChapter

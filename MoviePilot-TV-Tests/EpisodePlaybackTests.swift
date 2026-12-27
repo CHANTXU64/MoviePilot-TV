@@ -967,7 +967,6 @@ private final class QueueHostStub: EpisodeQueueHost {
   var currentItem: BaseItemDto?
   @ObservationIgnored let source = QueueSourceStub()
 
-  var playbackBitrate: PlaybackBitrate { VideoPlayerDefaults.appMaximumBitrate }
   var episodeSource: any EpisodeQueueSource { source }
 
   func playNewItem(intent: PlaybackIntent) {}

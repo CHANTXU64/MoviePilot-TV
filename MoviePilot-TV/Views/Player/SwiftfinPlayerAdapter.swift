@@ -105,12 +105,11 @@ enum VideoPlayerDefaults {
   static let playbackRates: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
   /// 控制条收起后再按 Menu 是否先确认再退出。
   static let confirmClose = false
-  static let appMaximumBitrate: PlaybackBitrate = .auto
   static let supplements: [VideoPlayerSupplementType] = VideoPlayerSupplementType.supportedCases
   /// 工具栏按钮：字幕、音轨和版本看片中途常换，和系统播放器的字幕、音频一样直接放工具栏，不进「…」菜单。
   static let barActionButtons: [VideoPlayerActionButton] = [.playPreviousItem, .playNextItem, .subtitles, .audio, .versions]
   static let menuActionButtons: [VideoPlayerActionButton] = [
-    .audioOffset, .subtitleOffset, .playbackSpeed, .pictureInPicture, .playbackSettings,
+    .audioOffset, .subtitleOffset, .playbackSpeed, .pictureInPicture, .parts,
   ].filter { VideoPlayerActionButton.supportedCases.contains($0) }
 }
 
@@ -208,6 +207,10 @@ final class MediaSession {
     var isSeekable = false
     var isSeeking = false
     var isBuffering = false
+    var sourceStall: AetherPlayer.SourceStall?
+    // 只保留工具栏的两个位置。菜单内容、选轨和上报始终用当前文件的轨道。
+    var showsAudioButton = false
+    var showsSubtitleButton = false
     /// 缓冲已走到恢复阈值的百分比（0…1）；引擎量不出目标的路径为 nil。
     var rebufferFraction: Double?
     var duration: Duration?
@@ -397,13 +400,24 @@ final class MediaSession {
     case .error, .stopped: return nil
     case .preparing, .playback: break
     }
-    if pendingSeek != nil || playbackState.isSeeking { return .seeking }
+    // 用户跳转由 pendingSeek 持有。原生管线断流自救也会报告 isSeeking，不能盖住已耗尽缓冲的重连。
+    if pendingSeek != nil { return .seeking }
+    if playbackState.isSeeking, sourceStallMessage == nil { return .seeking }
     return playbackState.isBuffering ? .buffering : nil
   }
 
-  var videoSize: CGSize { playerAdapter.videoState.videoSize }
+  /// 读源可能在画面仍正常播放时开始重试，等缓冲耗尽再提示。
+  var sourceStallMessage: String? {
+    guard state == .playback, !isWaitingForFirstFrame, playbackRequestStatus == .playing,
+      pendingSeek == nil, playbackState.isBuffering else { return nil }
+    switch playbackState.sourceStall {
+    case .reconnecting: return "正在重新连接…"
+    case .exhausted: return "等待片源恢复…"
+    case nil: return nil
+    }
+  }
 
-  var playbackBitrate: PlaybackBitrate { VideoPlayerDefaults.appMaximumBitrate }
+  var videoSize: CGSize { playerAdapter.videoState.videoSize }
 
   // MARK: 生命周期
 
@@ -676,18 +690,27 @@ final class MediaSession {
     setPlaybackRequestStatus(status: .playing)
   }
 
-  /// 拖动、连按和长按共用这一处时间换算。扫过其他段时只预览位置，确认后才发起切流。
+  /// 预览只能读当前文件。扫过其他段时仍显示整片时间，确认后才允许切流。
+  func previewPosition(at position: Duration, using timeline: PlaybackTimeline?) -> Duration? {
+    guard canSeek, let runtime else { return nil }
+    let local: Duration
+    if let timeline {
+      let target = timeline.target(at: position)
+      guard target.index == timeline.index else { return nil }
+      local = target.local
+    } else {
+      local = position
+    }
+    guard local >= .zero, local <= VideoPlayer.ViewState.Scan.upperBound(runtime: runtime) else { return nil }
+    return local
+  }
+
   @discardableResult
-  func seekOnTimeline(to position: Duration, using timeline: PlaybackTimeline?, preview: Bool = false) -> Bool {
+  func seekOnTimeline(to position: Duration, using timeline: PlaybackTimeline?) -> Bool {
     guard canSeek else { return false }
     guard let timeline else { return seek(to: position) }
     let target = timeline.target(at: position)
-    if target.index == timeline.index {
-      // 长按快进跨界时，预览不能先把当前文件跳到结尾，触发自动接段。
-      if preview, let runtime, !VideoPlayer.ViewState.Scan.canSeek(to: target.local, runtime: runtime) { return false }
-      return seek(to: target.local)
-    }
-    guard !preview else { return false }
+    if target.index == timeline.index { return seek(to: target.local) }
     let segment = timeline.segments[target.index]
     // 拖到整条进度条的最右端时留出片尾，避免从文件末尾起播。
     let local = position >= timeline.duration
@@ -903,11 +926,6 @@ final class MediaSession {
     }
   }
 
-  /// 转码码率与分辨率：MoviePilot-TV 只直连原文件，界面不会提供这两项（见 PlaybackSettingsActionButton.swift）。
-  func setBitrate(bitrate: PlaybackBitrate) {}
-
-  func setResolution(resolution: PlaybackResolution) {}
-
   /// 画中画：tvOS 播放不提供（Swiftfin tvOS 也去掉了画中画按钮）。
   func startPictureInPicture() {}
 
@@ -983,11 +1001,15 @@ final class MediaSession {
       isWaitingForFirstFrame = false
     }
     let duration = enginePlayer.duration
+    let ready = hasStarted && enginePlayer.isPlaybackReady
     let next = PlaybackState(
-      isReady: hasStarted && enginePlayer.isPlaybackReady,
+      isReady: ready,
       isSeekable: enginePlayer.isSeekable || enginePlayer.status == .ended,
       isSeeking: enginePlayer.isSeeking,
       isBuffering: enginePlayer.isBuffering,
+      sourceStall: enginePlayer.sourceStall,
+      showsAudioButton: ready ? enginePlayer.audioTracks.count > 1 : playbackState.showsAudioButton,
+      showsSubtitleButton: ready ? !enginePlayer.subtitleTracks.isEmpty : playbackState.showsSubtitleButton,
       rebufferFraction: enginePlayer.isBuffering ? enginePlayer.rebufferFraction : nil,
       duration: duration.isFinite && duration > 0 ? .milliseconds(Int64(duration * 1000)) : nil)
     if playbackState != next {

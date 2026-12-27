@@ -16,8 +16,6 @@
 
 import SwiftUI
 
-// TODO: ensure changes on playback item change
-
 extension VideoPlayer.PlaybackControls.Toolbar {
 
     struct ActionButtons: View {
@@ -44,25 +42,26 @@ extension VideoPlayer.PlaybackControls.Toolbar {
 
             filteredButtons.removeAll(equalTo: .pictureInPicture)
 
-            if mediaSession.playbackItem?.audioStreams.isEmpty == true {
-                filteredButtons.removeAll { $0 == .audio || $0 == .audioOffset }
-            }
-
-            // 只有一条音轨时没得换，不给音轨按钮；音频延迟照常在「…」菜单里。
-            if (mediaSession.playbackItem?.audioStreams.count ?? 0) <= 1 {
+            // 载入时轨道表会短暂清空，工具栏保留上一份就绪布局，延迟菜单只看当前轨道。
+            if !mediaSession.playbackState.showsAudioButton {
                 filteredButtons.removeAll(equalTo: .audio)
             }
-
-            if mediaSession.playbackItem?.subtitleStreams.isEmpty == true {
-                filteredButtons.removeAll { $0 == .subtitles || $0 == .subtitleOffset }
+            if !mediaSession.playbackState.showsSubtitleButton {
+                filteredButtons.removeAll(equalTo: .subtitles)
+            }
+            if mediaSession.enginePlayer.audioTracks.isEmpty {
+                filteredButtons.removeAll(equalTo: .audioOffset)
+            }
+            if mediaSession.enginePlayer.subtitleTracks.isEmpty {
+                filteredButtons.removeAll(equalTo: .subtitleOffset)
             }
 
             if mediaSession.playbackItem == nil || !(mediaSession.player is MediaPlayerOffsetProviding) {
                 filteredButtons.removeAll { $0 == .audioOffset || $0 == .subtitleOffset }
             }
 
-            if !PlaybackSettings.isAvailable(for: mediaSession.playbackItem) {
-                filteredButtons.removeAll(equalTo: .playbackSettings)
+            if !Parts.isAvailable(for: mediaSession.playbackItem) {
+                filteredButtons.removeAll(equalTo: .parts)
             }
 
             if !Versions.isAvailable(for: mediaSession.playbackItem) {
@@ -87,7 +86,7 @@ extension VideoPlayer.PlaybackControls.Toolbar {
 
             if mediaSession.item.isLiveStream {
                 filteredButtons.removeAll { $0 == .playbackSpeed }
-                filteredButtons.removeAll { $0 == .playbackSettings }
+                filteredButtons.removeAll { $0 == .parts }
             }
 
             return filteredButtons
@@ -116,8 +115,8 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                 PictureInPicture()
             case .playbackSpeed:
                 PlaybackRateMenu()
-            case .playbackSettings:
-                PlaybackSettings()
+            case .parts:
+                Parts()
             case .playNextItem:
                 PlayNextItem()
             case .playPreviousItem:

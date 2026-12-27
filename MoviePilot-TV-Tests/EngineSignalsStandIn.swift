@@ -19,6 +19,9 @@ final class EngineSignalsStandIn {
   @Published private(set) var state: PlaybackState = .idle
   @Published private(set) var isSessionReady = false
   @Published var startupProgress: StartupProgress?
+  @Published var playbackPhase: PlaybackPhase = .idle
+  let softwarePathEscalations = PassthroughSubject<SoftwarePathEscalationEvent, Never>()
+  @Published var attachmentReadState: AttachmentReadState = .notApplicable
   /// 片长（秒）。引擎每次载入先归零，读到文件后再报。
   @Published var duration: Double = 0
   /// 首帧已经可以显示。引擎每次载入与会话就绪一起复位。
@@ -53,6 +56,9 @@ final class EngineSignalsStandIn {
     AetherPlayer.EngineSignals(
       state: $state.eraseToAnyPublisher(), isSessionReady: $isSessionReady.eraseToAnyPublisher(),
       startupProgress: $startupProgress.eraseToAnyPublisher(),
+      playbackPhase: $playbackPhase.eraseToAnyPublisher(),
+      softwarePathEscalations: softwarePathEscalations.eraseToAnyPublisher(),
+      attachmentReadState: $attachmentReadState.eraseToAnyPublisher(),
       duration: $duration.eraseToAnyPublisher(), hasFirstFrame: $hasFirstFrame.eraseToAnyPublisher(),
       isSeeking: $isSeeking.eraseToAnyPublisher(), videoRoute: $videoRoute.eraseToAnyPublisher(),
       activeAudioTrackIndex: $activeAudioTrackIndex.eraseToAnyPublisher(),
