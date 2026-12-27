@@ -52,6 +52,13 @@ nonisolated struct DiscMemory: Codable, Equatable, Sendable {
     return path
   }
 
+  static func editionKey(for source: ServerMediaSource, additionalIDs: [String: String]) -> String {
+    var fields = [source.discHint.rawName ?? source.name ?? "", source.itemID ?? "",
+      source.container ?? "", source.fileSize.map(String.init) ?? "", source.discHint.path ?? ""]
+    for key in additionalIDs.keys.sorted() { fields += [key, additionalIDs[key] ?? ""] }
+    return digest(fields).base64EncodedString()
+  }
+
   static func digest(_ fields: [String]) -> Data {
     var hash = SHA256()
     for field in fields {
@@ -86,18 +93,21 @@ final class VerifiedPlaybackTarget {
   let version: PlaybackVersion
   let item: ServerMediaItem
   let ids: [String: String]
+  let additionalIDs: [String: String]
   let explicit: Bool
   let pickerHost: DiscPicker.Host
   let memoryKey: DiscMemory.Key?
   private(set) var movieRoots = Set<DiscPath>()
 
   private init(scope: PlaybackScope, connection: any MediaServerConnection, version: PlaybackVersion,
-    item: ServerMediaItem, ids: [String: String], explicit: Bool, pickerHost: DiscPicker.Host, memoryKey: DiscMemory.Key?) {
+    item: ServerMediaItem, ids: [String: String], additionalIDs: [String: String], explicit: Bool,
+    pickerHost: DiscPicker.Host, memoryKey: DiscMemory.Key?) {
     self.scope = scope
     self.connection = connection
     self.version = version
     self.item = item
     self.ids = ids
+    self.additionalIDs = additionalIDs
     self.explicit = explicit
     self.pickerHost = pickerHost
     self.memoryKey = memoryKey
@@ -153,7 +163,7 @@ final class VerifiedPlaybackTarget {
   }
 
   static func resolve(_ version: PlaybackVersion, connection: any MediaServerConnection,
-    scope: PlaybackScope, explicit: Bool, pickerHost: DiscPicker.Host) async throws -> BluRayDisc? {
+    scope: PlaybackScope, explicit: Bool, pickerHost: DiscPicker.Host, expected: LibraryItemExpectation?) async throws -> BluRayDisc? {
     guard version.item.kind == .movie, !version.isExtra, let owner = scope.apiService else { return nil }
     if !explicit, version.uniqueSourceID == nil, version.sources.count != 1 { return nil }
     if !explicit && !version.source.isBluRayFolder {
@@ -170,12 +180,17 @@ final class VerifiedPlaybackTarget {
     }
     let item = try await fresh(version.item, connection: connection)
     try scope.check()
-    guard let ids = item.discMetadata.identities(item.externalIDs) else { throw DiscError.scope }
+    guard let ids = item.discMetadata.identities(item.externalIDs),
+      expected?.accepts(item, strict: false) != false else { throw DiscError.scope }
+    // 只补媒体库没有返回的来源。代读、自动选盘和记忆资格仍只看本人查到的编号。
+    let additional = expected?.externalIDs.filter { ids[$0.key] == nil } ?? [:]
     let target = Self(scope: scope, connection: connection, version: version, item: item,
-      ids: ids, explicit: explicit, pickerHost: pickerHost, memoryKey: key)
+      ids: ids, additionalIDs: additional, explicit: explicit, pickerHost: pickerHost, memoryKey: key)
     do {
-      if explicit, version.sources.isEmpty, connection is EmbyServerConnection {
-        target.movieRoots = try await target.directRoots(item)
+      if explicit, version.sources.isEmpty, let emby = connection as? EmbyServerConnection {
+        target.movieRoots = try await emby.movieDiscRoots(for: item)
+        try scope.check()
+        try connection.validateForReading()
       } else if owner.canOfferDiscSearch, !version.sources.isEmpty {
         try await target.verifySelection(on: item)
       }
@@ -191,32 +206,20 @@ final class VerifiedPlaybackTarget {
       throw miss
     } catch is CancellationError { throw CancellationError() }
     catch let error as DiscError { throw error }
+    catch let error as MediaServerError { throw error }
     catch { throw DiscError.sanitized(error) }
-  }
-
-  private func directRoots(_ movie: ServerMediaItem) async throws -> Set<DiscPath> {
-    if !movie.discMetadata.movieRoots.isEmpty { return movie.discMetadata.movieRoots }
-    do {
-      let versions = try await connection.playbackVersions(for: movie, isPlayback: false)
-      try scope.check()
-      return Set(versions.sources.compactMap {
-        $0.isBluRayFolder ? DiscPath.root($0.discHint.path, directory: true) : nil
-      })
-    } catch is CancellationError { throw CancellationError() }
-    catch let error as MediaServerError where error.reason == .unauthorized || error.reason == .forbidden {
-      throw error
-    } catch {
-      try scope.check()
-      try connection.validateForReading()
-      return []
-    }
   }
 
   func revalidate(checkingMovieRoots: Bool = false) async throws {
     try scope.check()
     let current = try await Self.fresh(item, connection: connection)
     guard current.discMetadata.identities(current.externalIDs) == ids else { throw DiscError.changed }
-    if checkingMovieRoots, !movieRoots.isEmpty, try await directRoots(current) != movieRoots { throw DiscError.changed }
+    if explicit, version.sources.isEmpty, let emby = connection as? EmbyServerConnection {
+      let roots = try await emby.movieDiscRoots(for: current)
+      try scope.check()
+      try connection.validateForReading()
+      if checkingMovieRoots, roots != movieRoots { throw DiscError.changed }
+    }
     if !version.sources.isEmpty { try await verifySelection(on: current) }
   }
 
@@ -258,6 +261,22 @@ struct MoviePilotDiscLocator {
     var remembered = false
     var nfo: DiscNFOAnchor?
     var location: Data { DiscMemory.digest([loader.root.value]) }
+  }
+
+  /// 仅在枚举尚未选中的目录时隔离单个候选失败。已选盘、会话和授权的错误仍须上抛。
+  private struct Discovery {
+    var partial = false
+    var denied = false
+
+    mutating func skip(_ error: Error) throws {
+      try Task.checkCancellation()
+      switch DiscError.sanitized(error) {
+      case .http(403): denied = true
+      case .http(404), .malformed: break
+      default: throw error
+      }
+      partial = true
+    }
   }
 
   private let target: VerifiedPlaybackTarget
@@ -316,7 +335,8 @@ struct MoviePilotDiscLocator {
       for record in batch.list {
         if let id = record.id, !ids.insert(id).inserted { continue }
         guard let root = record.root, !paths.contains(root), access.allows(root),
-          record.matches(ids: target.ids, title: item.name, year: year, allowTitle: !delegated) else { continue }
+          record.matches(ids: target.ids, title: item.name, year: year, allowTitle: !delegated,
+            additionalIDs: target.additionalIDs) else { continue }
         if delegated, let year, let recorded = record.year, year != recorded { continue }
         if paths.count < 16 { paths.append(root) } else { partial = true }
       }
@@ -327,9 +347,7 @@ struct MoviePilotDiscLocator {
   }
 
   private var editionKey: String {
-    let source = target.version.source
-    return DiscMemory.digest([source.discHint.rawName ?? source.name ?? "", source.itemID ?? "",
-      source.container ?? "", source.fileSize.map(String.init) ?? "", source.discHint.path ?? ""]).base64EncodedString()
+    DiscMemory.editionKey(for: target.version.source, additionalIDs: target.additionalIDs)
   }
 
   // 代读密钥只进入读盘方的账号分区。切换管理员后不能解开另一位管理员确认的路径。
@@ -402,32 +420,36 @@ struct MoviePilotDiscLocator {
     }
     if !target.explicit, !target.version.source.isBluRayFolder { return ([], false) }
     if !target.movieRoots.isEmpty {
-      var denied = false
+      var scan = Discovery()
       for path in target.movieRoots.sorted(by: { $0.value < $1.value }) {
         do {
           let root = try access.settings.mapped(path, server: target.connection.serverName)
           try await add(root, exact: true)
         } catch {
           try target.scope.check()
-          switch DiscError.sanitized(error) {
-          case .http(403): denied = true
-          case .http(404), .malformed: continue
-          default: throw error
-          }
+          try scan.skip(error)
         }
       }
-      if !candidates.isEmpty { return (candidates, denied) }
-      if denied { throw DiscError.http(403) }
+      if !candidates.isEmpty { return (candidates, scan.partial) }
+      if scan.denied { throw DiscError.http(403) }
     }
     if let mapped {
       try await add(mapped, exact: true)
       if !candidates.isEmpty && !target.explicit { return (candidates, false) }
     }
     let found = try await roots()
-    for root in found.paths { try await add(root, exact: false) }
-    if !candidates.isEmpty { return (candidates, found.partial) }
+    var scan = Discovery(partial: found.partial)
+    for root in found.paths {
+      do { try await add(root, exact: false) }
+      catch {
+        try target.scope.check()
+        try scan.skip(error)
+      }
+    }
+    if !candidates.isEmpty { return (candidates, scan.partial) }
     let extra = try await fromNFO(excluding: [])
-    return (extra.candidates, found.partial || extra.partial)
+    if extra.candidates.isEmpty && scan.denied { throw DiscError.http(403) }
+    return (extra.candidates, scan.partial || extra.partial)
   }
 
   private func fromNFO(excluding existing: [Candidate]) async throws -> (candidates: [Candidate], partial: Bool) {
@@ -437,8 +459,7 @@ struct MoviePilotDiscLocator {
     let matches = try await finder.search(libraries: libraries, explicit: target.explicit)
     var results = [Candidate]()
     let known = Set(existing.map { $0.loader.root })
-    var partial = finder.partial
-    var denied = false
+    var scan = Discovery(partial: finder.partial)
     for hit in matches where !known.contains(hit.root) {
       let edition = DiscEdition(hit.root.editionLabel)
       guard !target.edition.conflicts(with: edition) else { continue }
@@ -447,16 +468,12 @@ struct MoviePilotDiscLocator {
           results.append(Candidate(loader: loader, edition: edition, exact: false, nfo: hit.anchor))
         }
       } catch {
-        try Task.checkCancellation()
-        switch DiscError.sanitized(error) {
-        case .http(403): denied = true; partial = true
-        case .malformed, .http(404): partial = true
-        default: throw error
-        }
+        try target.scope.check()
+        try scan.skip(error)
       }
     }
-    if results.isEmpty && denied { throw DiscError.http(403) }
-    return (results, partial)
+    if results.isEmpty && scan.denied { throw DiscError.http(403) }
+    return (results, scan.partial)
   }
 
   private func prepare() async throws -> BluRayDisc {
@@ -536,6 +553,18 @@ struct MoviePilotDiscLocator {
     return disc
   }
 
+  private static func temporaryCheckFailure(_ error: Error) -> Bool {
+    if let api = error as? APIError { return api.isTemporary && api.temporaryFailure != .throttled }
+    if let server = error as? MediaServerError {
+      switch server.reason {
+      case .unreachable, .serverError, .status(408): return true
+      default: return false
+      }
+    }
+    if let url = error as? URLError { return APIError.networkError(url).isTemporary }
+    return false
+  }
+
   private func prompt(_ candidates: [Candidate], partial: Bool) async throws -> (Candidate, Bool) {
     var available = candidates
     var incomplete = partial
@@ -554,8 +583,17 @@ struct MoviePilotDiscLocator {
         canSearchMore: canSearchMore, searchedMore: emptySearch)
       if let chosen = available.first(where: { $0.id == decision.id }) { return (chosen, decision.remember) }
       guard decision.id == nil, canSearchMore else { throw CancellationError() }
-      try await target.revalidate()
       canSearchMore = false
+      do {
+        try await target.revalidate()
+      } catch {
+        // 补查前暂时连不上时保留选项。任何选盘决定仍须完整复核，不能沿用过期的授权。
+        try target.scope.check()
+        try target.connection.validateForReading()
+        guard Self.temporaryCheckFailure(error) else { throw error }
+        incomplete = true
+        continue
+      }
       do {
         let extra = try await fromNFO(excluding: available)
         emptySearch = extra.candidates.isEmpty && !extra.partial
@@ -567,7 +605,7 @@ struct MoviePilotDiscLocator {
         try target.connection.validateForReading()
         guard access.lifetime.valid else { throw DiscError.scope }
         switch DiscError.sanitized(error) {
-        case .scope, .http(401): throw error
+        case .scope, .playbackDenied, .http(401), .http(429): throw error
         default: incomplete = true
         }
       }

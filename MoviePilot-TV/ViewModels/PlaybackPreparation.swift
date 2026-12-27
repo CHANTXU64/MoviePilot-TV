@@ -5,6 +5,7 @@ struct PlaybackPlan: Sendable {
   let connection: any MediaServerConnection
   let selection: PlaybackSelection
   var findDisc = false
+  var discExpectation: LibraryItemExpectation?
   var episode: QueuedEpisode?
   var moviePilot: PlaybackMetadata?
   var workTMDBID: Int?
@@ -69,7 +70,8 @@ enum PlaybackPreparation {
       workTMDBID: episode?.context.tmdbID ?? workTMDBID,
       preferredSourceID: pick?.versionID(for: ServerFileRef(server: connection.serverName, itemID: item.id)))
     let prepared = PlaybackPlan(
-      connection: connection, selection: selection, episode: episode, moviePilot: details.resolution?.metadata,
+      connection: connection, selection: selection, discExpectation: item.kind == .movie ? target.discExpectation(media: media) : nil,
+      episode: episode, moviePilot: details.resolution?.metadata,
       workTMDBID: workTMDBID, pick: pick)
     return (prepared, details.prewarm)
   }
@@ -148,7 +150,7 @@ enum PlaybackPreparation {
       selection = try versions.reopen(target.identity)
       transition = .restore(target)
     }
-    let plan = PlaybackPlan(connection: connection, selection: selection, episode: original.episode, pick: original.pick)
+    let plan = PlaybackPlan(connection: connection, selection: selection, discExpectation: original.discExpectation, episode: original.episode, pick: original.pick)
     return try await plan.prepareStream(using: read, for: transition)
   }
 
@@ -387,6 +389,9 @@ enum PlaybackSwitch {
     let interruptedAt: Double
 
     func manualStart(for version: PlaybackVersion, requested: Double) -> PlaybackStart {
+      if playback.displayedVersionID == nil, version.identity == playback.version.identity, !version.source.isBluRayFolder {
+        return .resume(.item)
+      }
       if playback.stream.discAttempt?.independent == true || version.isSeparateDisc && version.source.isBluRayFolder {
         return .fixed(.carryOver(requested: 0))
       }
@@ -417,7 +422,7 @@ enum PlaybackSwitch {
     let unique = PlaybackVersionPolicy.UniqueIDs(playback.versionSources)
     return playback.versionSources.filter {
       $0.isDirectlyPlayable && $0.versionHint != .extra && unique[$0.id] != nil
-        && $0.id != (versionID ?? playback.versionSource.id)
+        && $0.id != (versionID ?? playback.displayedVersionID)
     }
   }
 
@@ -481,6 +486,7 @@ enum PlaybackSwitch {
         let selection = try versions.reopen(original.version.identity)
         plan = PlaybackPlan(connection: connection, selection: selection, findDisc: true)
       }
+      plan.discExpectation = original.discExpectation
       plan.moviePilot = original.moviePilot
       plan.workTMDBID = original.workTMDBID
       return try await plan.prepareStream(using: read, for: .init(operation: .version, start: .resume(.item)))
@@ -495,7 +501,8 @@ enum PlaybackSwitch {
         let version = selection.version
         guard version.source.id == versionID, version.source.versionHint != .extra, !version.isExtra
         else { throw PlaybackError.notFound }
-        let plan = PlaybackPlan(connection: connection, selection: selection, episode: original.episode, pick: original.pick)
+        let plan = PlaybackPlan(connection: connection, selection: selection, discExpectation: original.discExpectation,
+          episode: original.episode, pick: original.pick)
         let start = origin.manualStart(for: version, requested: origin.interruptedAt)
         var next = try await plan.prepareStream(using: read, for: .init(operation: .restart(.version), start: start))
         next.item.keepEpisodeIdentity(from: original.item)
@@ -534,7 +541,7 @@ enum PlaybackSwitch {
                         previouslyCovered: requested.previouslyCovered)
         }
       }
-      let plan: PlaybackPlan
+      var plan: PlaybackPlan
       if let queued, sourceID == nil {
         plan = try await resolver.prepareSwitchedEpisode(id, queued, on: connection)
       } else {
@@ -552,6 +559,7 @@ enum PlaybackSwitch {
       let version = plan.selection.version
       let transition: PlaybackTransition
       if sourceID != nil, version.item.id == original.item.id {
+        plan.discExpectation = original.discExpectation
         transition = .init(operation: .version, start: origin.manualStart(for: version, requested: position))
       } else {
         transition = version.item.hasMultipleParts ? .resume : .item(position)

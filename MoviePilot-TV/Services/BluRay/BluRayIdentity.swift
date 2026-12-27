@@ -233,14 +233,16 @@ nonisolated struct DiscHistory: Decodable, Sendable {
     root = roots.first
   }
 
-  func matches(ids: [String: String], title: String?, year: String?, allowTitle: Bool) -> Bool {
+  func matches(ids: [String: String], title: String?, year: String?, allowTitle: Bool,
+    additionalIDs: [String: String] = [:]) -> Bool {
     guard root != nil else { return false }
-    if !ids.isEmpty {
-      guard let source = mediaSource?.nilIfBlank else { return false }
+    if let source = mediaSource?.nilIfBlank {
       let key = ExternalMediaID.normalizedSource(source)
-      guard let value = ExternalMediaID.valid(mediaID, source: key) else { return false }
-      return ids[key] == value
+      let value = ExternalMediaID.valid(mediaID, source: key)
+      if let expected = additionalIDs[key], let value, expected.caseInsensitiveCompare(value) != .orderedSame { return false }
+      if !ids.isEmpty { return value != nil && ids[key] == value }
     }
+    guard ids.isEmpty else { return false }
     return allowTitle && title?.nilIfBlank != nil && title == self.title && year?.count == 4 && year == self.year
   }
 }
@@ -248,9 +250,10 @@ nonisolated struct DiscHistory: Decodable, Sendable {
 nonisolated enum DiscError: LocalizedError, Equatable, Sendable {
   case unavailable, missing, incompleteSearch, scope, mapping, memory, changed, malformed, budget, invalidTitle, cuts
   case range, downloadRejected, interrupted, http(Int), fileMismatch(Int)
-  case probeLimit, probeTimeout
+  case probeLimit, probeTimeout, playbackDenied
   var errorDescription: String? {
     switch self {
+    case .playbackDenied: "媒体服务器拒绝播放，请检查当前用户的播放权限"
     case .probeLimit: "蓝光标题探测超出读取上限"
     case .probeTimeout: "蓝光标题探测超时，请检查连接后重试"
     case .unavailable: "当前账号没有可用的 MoviePilot 本地读盘权限"

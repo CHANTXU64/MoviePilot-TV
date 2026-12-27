@@ -5,9 +5,13 @@ nonisolated struct DiscNFOQuery: Sendable {
   let titles: Set<String>
   let year: String?
   let delegated: Bool
+  var additionalIDs: [String: String] = [:]
 
   func matches(_ movie: LocalNFO) -> Bool {
     if let year, let recorded = movie.year, recorded != year { return false }
+    for (source, expected) in additionalIDs {
+      if let actual = movie.ids[source], expected.caseInsensitiveCompare(actual) != .orderedSame { return false }
+    }
     var same = false
     for (source, id) in ids {
       guard let actual = movie.ids[source] else { continue }

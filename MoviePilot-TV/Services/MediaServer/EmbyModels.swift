@@ -481,7 +481,7 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
 
 nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
   private var discHint = BluRayHint()
-  fileprivate var discFolder: DiscPath? {
+  var discFolder: DiscPath? {
     guard discHint.matches(container: container, remote: isRemote) else { return nil }
     return DiscPath.root(discHint.path, directory: true)
   }

@@ -79,6 +79,13 @@ indirect enum PlaybackTarget: Equatable {
     return nil
   }
 
+  func discExpectation(media: MediaInfo?) -> LibraryItemExpectation? {
+    if let movieFile { return movieFile.expected }
+    if case .libraryItem(_, let expected, _, _) = self { return expected }
+    if let media, media.type == "电影" { return LibraryItemExpectation(media: media) }
+    return nil
+  }
+
   /// 连接决定何时补资料。是否给指定文件附加选集队列由播放入口决定。
   func prewarmsItemOnly(on connection: any MediaServerConnection) -> Bool {
     serverFile != nil && connection.filePreparation == .itemOnly
@@ -226,6 +233,8 @@ struct PreparedPlayback {
   var playbackDestination: PlaybackServer.Destination?
   /// 起播前在面板里改选的版本和轨道，见 `PlaybackPlan.pick`。
   var pick: EpisodeFilePick?
+  /// 详情页带入的电影身份仅用于排除冲突，不授予存储读取权限。
+  var discExpectation: LibraryItemExpectation?
   /// MoviePilot 的条目信息（见 `PlaybackMetadataLookup`）；MoviePilot 认不出、查询失败或超时为 nil。
   var moviePilot: PlaybackMetadata?
 
@@ -264,6 +273,7 @@ struct PreparedPlayback {
     }
     workTMDBID = original?.workTMDBID
     pick = original?.pick
+    discExpectation = original?.discExpectation
     self.episode = original?.episode ?? episode
     self.moviePilot = original?.moviePilot ?? moviePilot
     pendingUpdate = read?.pendingUpdate(for: self)
@@ -1761,6 +1771,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
               throw PlaybackError.notFound
             }
             var plan = PlaybackPlan.discOnly(item, on: connection)
+            plan.discExpectation = target.discExpectation(media: media)
             if let media, media.type == "电影" {
               let details = await PlaybackMetadataLookup.metadata(for: item, media: media, on: connection, scope: self.scope)
               plan.moviePilot = details?.metadata
@@ -1775,6 +1786,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         }
       } catch {
         try PlaybackServerPool.rethrowIfInterrupted(error)
+        if error is DiscError { throw error }
         if firstError == nil { firstError = error }
         continue
       }
@@ -1825,7 +1837,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       } catch {
         try PlaybackServerPool.rethrowIfInterrupted(error)
         try scope.check()
-        if target.movieFile != nil || (error as? MediaServerError)?.reason.isServerWide == true { throw error }
+        if error is DiscError || target.movieFile != nil || (error as? MediaServerError)?.reason.isServerWide == true { throw error }
         if firstError == nil { firstError = error }
       }
     }

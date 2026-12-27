@@ -139,6 +139,7 @@ final class PlaybackSession: Identifiable {
       return
     }
     if next.episode == nil { next.episode = prepared.episode }
+    next.discExpectation = prepared.discExpectation
     if next.moviePilot == nil {
       next.moviePilot = prepared.moviePilot
       next.workTMDBID = episode?.context.tmdbID ?? prepared.workTMDBID

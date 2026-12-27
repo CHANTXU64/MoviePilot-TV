@@ -24,18 +24,21 @@ enum EpisodeNFO {
 
   /// 同一目录有同名不同扩展名的多个视频时，旁车的归属不明确。
   nonisolated static func sidecar(for path: DiscPath, in entries: [String: DiscFileItem]) -> DiscFileItem? {
-    let formats: Set<String> = ["mkv", "mp4", "m4v", "avi", "mov", "ts", "m2ts", "webm", "mpg", "mpeg", "wmv", "flv", "strm", "iso"]
+    let formats: Set<String> = ["mkv", "mp4", "m4v", "avi", "mov", "ts", "m2ts", "webm", "mpg", "mpeg", "wmv", "flv"]
+    // 同名旁车也可能属于其他视频、链接或镜像，即使这些格式本身不参与补查。
+    let siblings = formats.union(["strm", "iso", "img", "udf", "rm", "rmvb", "3gp", "3g2", "asf", "tp", "f4v",
+      "mts", "mxf", "ogv", "vob", "m2t", "m2v", "divx", "bdmv"])
     let stem = (path.name as NSString).deletingPathExtension
     let ext = (path.name as NSString).pathExtension.lowercased()
     guard !stem.isEmpty, !["tvshow", "season", "movie", "index"].contains(stem.lowercased()),
-      formats.contains(ext), ext != "strm", ext != "iso",
+      formats.contains(ext),
       let video = entries[path.name.lowercased()], video.isReadable, DiscPath(video.path) == path,
       let file = entries[stem.lowercased() + ".nfo"], file.isReadable, let size = file.size, size <= LocalNFO.limit,
       (file.name as NSString).deletingPathExtension.utf8.elementsEqual(stem.utf8)
     else { return nil }
     for other in entries.values where other.type == "file" && other != video {
       let name = other.name as NSString
-      if formats.contains(name.pathExtension.lowercased()), name.deletingPathExtension.lowercased() == stem.lowercased() {
+      if siblings.contains(name.pathExtension.lowercased()), name.deletingPathExtension.lowercased() == stem.lowercased() {
         return nil
       }
     }

@@ -116,6 +116,11 @@ extension BluRayPlaybackTests {
     let entries = try DiscAccess.children([video, sidecar], in: folder)
     XCTAssertEqual(EpisodeNFO.sidecar(for: path, in: entries), sidecar)
     XCTAssertNil(try EpisodeNFO.sidecar(for: path, in: DiscAccess.children([video, other, sidecar], in: folder)))
+    for ext in ["rmvb", "3gp", "asf", "tp", "f4v", "MTS", "vob", "img", "udf"] {
+      let name = "S01E03." + ext
+      let sibling = DiscFileItem(storage: "local", path: folder.value + "/" + name, type: "file", name: name, size: 1)
+      XCTAssertNil(try EpisodeNFO.sidecar(for: path, in: DiscAccess.children([video, sibling, sidecar], in: folder)), ext)
+    }
     let file = ServerMediaItem(id: "file", kind: .episode, seasonNumber: 1, episodeNumber: 3, path: path.value, seriesID: "show")
     let episode = TmdbEpisode(id: 303, episodeNumber: 3, seasonNumber: 1)
     let target = MoviePilotEpisode(episode, season: 1, index: 2)
@@ -262,6 +267,11 @@ extension BluRayPlaybackTests {
     }
     let good = try record(#""dest_storage":"local","dest":"/library/movie","dest_fileitem":{"type":"dir","path":"/library/movie/"}"#)
     XCTAssertTrue(good.matches(ids: ["tmdb": "42"], title: nil, year: nil, allowTitle: false))
+    XCTAssertFalse(good.matches(ids: [:], title: "Movie", year: "2021", allowTitle: false, additionalIDs: ["tmdb": "42"]))
+    XCTAssertFalse(good.matches(ids: [:], title: "Movie", year: "2021", allowTitle: true, additionalIDs: ["tmdb": "43"]))
+    let source = ServerMediaSource(id: "movie", container: "mkv")
+    XCTAssertNotEqual(DiscMemory.editionKey(for: source, additionalIDs: ["tmdb": "42"]),
+      DiscMemory.editionKey(for: source, additionalIDs: ["tmdb": "43"]))
     XCTAssertEqual(try record(#""dest_storage":"local","dest":"/library/Old.Movie.2021""#).root?.value, "/library/Old.Movie.2021")
     XCTAssertNil(try record(#""dest_storage":"local","dest":"/library/Old.Movie.mkv""#).root)
     XCTAssertFalse(good.matches(ids: ["douban": "42"], title: "Movie", year: "2021", allowTitle: true))

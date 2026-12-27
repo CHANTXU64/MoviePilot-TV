@@ -589,10 +589,10 @@ final class MediaSession {
     embeddedChapters = nil
     let item = MediaPlayerItem(
       baseItem: currentDescription(),
-      source: session.mediaSource,
+      source: session.playback.displayedSource,
       player: enginePlayer,
       startSeconds: session.startSeconds, previous: previous)
-    item.versionID = session.playback.versionSource.id
+    item.versionID = session.playback.displayedVersionID
     item.activePartIndex = session.playback.partIndex
     playbackItem = item
     // 同一文件原位重试时不动，没写进记忆的选择（花絮、光盘副标题）也保留。
@@ -1009,7 +1009,7 @@ final class MediaSession {
   func retryPlayback(versionID: String? = nil) {
     if let versionID, !alternativeVersions.contains(where: { $0.id == versionID }) { return }
     // 换版中改回原版本等同于重试，保留原文件的分段和选轨。
-    let target = versionID == session.interruptedPlayback.versionSource.id ? nil : versionID
+    let target = versionID == session.interruptedPlayback.displayedVersionID ? nil : versionID
     guard beginInterruptionAction(target.map(InterruptionAction.version) ?? .retry) else { return }
     switchPlayback(.restart(versionID: target))
   }

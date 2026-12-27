@@ -292,15 +292,18 @@ extension PlaybackPlan {
   func prepareStream(
     using read: PlaybackProgressRead, for transition: PlaybackTransition = .resume
   ) async throws -> PreparedPlayback {
+    var prepared: PreparedPlayback
     do {
-      return try await openSelectedFile(using: read, for: transition)
+      prepared = try await openSelectedFile(using: read, for: transition)
     } catch let changed as PlaybackSelection.Changed {
       try read.scope.check()
       let refreshed = PlaybackPlan(
-        connection: connection, selection: changed.selection, episode: episode,
-        moviePilot: moviePilot, workTMDBID: workTMDBID, pick: pick, groupEvidence: groupEvidence)
-      return try await refreshed.openSelectedFile(using: read, for: transition)
+        connection: connection, selection: changed.selection, discExpectation: discExpectation,
+        episode: episode, moviePilot: moviePilot, workTMDBID: workTMDBID, pick: pick, groupEvidence: groupEvidence)
+      prepared = try await refreshed.openSelectedFile(using: read, for: transition)
     }
+    prepared.discExpectation = discExpectation
+    return prepared
   }
 
   private func openSelectedFile(

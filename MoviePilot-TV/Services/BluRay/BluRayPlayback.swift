@@ -4,6 +4,22 @@ import Foundation
 nonisolated struct DiscAttempt: Sendable {
   let independent: Bool
   var fallbackReason: DiscError?
+
+  /// 回退时仍是媒体服务器文件，保留其版本、章节和格式。
+  var readsDirectory: Bool { fallbackReason == nil }
+}
+
+extension PreparedPlayback {
+  /// 普通文件可以关联一张原盘。原文件的编号仍用于复核和回切，不能在菜单里勾选它。
+  var displayedVersionID: String? {
+    if stream.discAttempt?.readsDirectory == true, !versionSource.isBluRayFolder { return nil }
+    return versionSource.id
+  }
+
+  var displayedSource: ServerMediaSource {
+    guard stream.discAttempt?.readsDirectory == true else { return stream.source }
+    return ServerMediaSource(id: displayedVersionID ?? "", name: "蓝光原盘", container: "bluray")
+  }
 }
 
 extension PlaybackVersion {
@@ -93,6 +109,8 @@ extension PlaybackPlan {
       try await disc.recheck()
       return try await open(disc, read: read, transition: transition, forceIndependent: previous.discAttempt?.independent == true)
     }
+    // 用户明确选回普通文件时只打开这份文件。下次从详情页正常播放仍可使用选盘记忆。
+    if !findDisc, case .manual = version.preference, !version.source.isBluRayFolder { return nil }
     let host: DiscPicker.Host = switch transition.operation {
     case .restart: .interruption
     default: .player
@@ -100,7 +118,7 @@ extension PlaybackPlan {
     let disc: BluRayDisc
     do {
       guard let found = try await VerifiedPlaybackTarget.resolve(
-        version, connection: connection, scope: read.scope, explicit: findDisc, pickerHost: host)
+        version, connection: connection, scope: read.scope, explicit: findDisc, pickerHost: host, expected: discExpectation)
       else {
         if findDisc { throw DiscError.unavailable }
         return nil
@@ -142,6 +160,7 @@ extension PlaybackPlan {
     var result = PreparedPlayback(connection: connection, stream: stream, moviePilot: moviePilot,
       transition: transition, read: read)
     result.workTMDBID = workTMDBID
+    if stream.discAttempt?.readsDirectory != true { result.pick = pick }
     if !result.isTemporary, case .resume = transition.start {
       result.item = read.applying(to: result.item, on: connection, versionItemID: stream.source.itemID)
     }

@@ -195,7 +195,8 @@ final class DiscAccess {
   func nfoFinder(for target: VerifiedPlaybackTarget) -> DiscNFOFinder {
     let item = target.item
     let query = DiscNFOQuery(ids: target.ids, titles: Set([item.name, item.discMetadata.originalTitle].compactMap { $0?.nilIfBlank }),
-      year: item.discMetadata.year ?? item.premiereDate.map { String($0.prefix(4)) }, delegated: delegated)
+      year: item.discMetadata.year ?? item.premiereDate.map { String($0.prefix(4)) }, delegated: delegated,
+      additionalIDs: target.additionalIDs)
     return DiscNFOFinder(query: query, children: { try await self.children($0) }) { file in
       guard file.isReadable, file.name.lowercased().hasSuffix(".nfo"), let size = file.size,
         size <= LocalNFO.limit, let path = DiscPath(file.path) else { throw DiscError.malformed }

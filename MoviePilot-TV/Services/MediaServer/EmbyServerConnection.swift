@@ -208,10 +208,28 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     { [client] itemID, index, tag in client.chapterImageURL(itemID: itemID, index: index, tag: tag) }
   }
 
-  private func playbackInfo(for item: ServerMediaItem, isPlayback: Bool = true) async throws -> EmbyPlaybackInfo {
-    let info = try await perform(.readPlaybackInfo) {
+  private func requestPlaybackInfo(for item: ServerMediaItem, isPlayback: Bool) async throws -> EmbyPlaybackInfo {
+    try await perform(.readPlaybackInfo) {
       try await client.playbackInfo(itemID: item.id, userID: userID, isPlayback: isPlayback)
     }
+  }
+
+  /// 主动找盘可在没有兼容单流时继续。已有路径也必须服从服务器对当前用户的播放限制。
+  func movieDiscRoots(for item: ServerMediaItem) async throws -> Set<DiscPath> {
+    let info: EmbyPlaybackInfo
+    do { info = try await requestPlaybackInfo(for: item, isPlayback: false) }
+    catch let error as MediaServerError where error.reason == .notFound || error.reason == .serverError(501) {
+      // 老服务端没有此单流接口时，仍可使用本人刚核实的电影详情。
+      return item.discMetadata.movieRoots
+    }
+    if let code = info.errorCode?.nilIfBlank, code.caseInsensitiveCompare("NoCompatibleStream") != .orderedSame {
+      throw DiscError.playbackDenied
+    }
+    return item.discMetadata.movieRoots.union(info.mediaSources.compactMap(\.discFolder))
+  }
+
+  private func playbackInfo(for item: ServerMediaItem, isPlayback: Bool = true) async throws -> EmbyPlaybackInfo {
+    let info = try await requestPlaybackInfo(for: item, isPlayback: isPlayback)
     if let code = info.errorCode, !code.isEmpty, info.mediaSources.isEmpty {
       throw PlaybackError.server("媒体服务器“\(serverName)”拒绝播放：\(code)")
     }
