@@ -53,12 +53,12 @@ struct DetailMediaShelf: View {
             .transition(.opacity.combined(with: .move(edge: .bottom)))
         }
 
-        ScrollView(.horizontal, showsIndicators: false) {
-          LazyHStack(spacing: 40) {
+        FocusedCardScrollView(inset: 81) {
+          HStack(spacing: 40) {
             let items = paginator.items
-            ForEach(Array(items.enumerated()), id: \.element.id) { entry in
-              let index = entry.offset
-              let media = entry.element
+            FocusShelfCards(
+              items: items, anchorID: focusedId ?? imageAnchorId, width: MediaCard.defaultPosterSize.width
+            ) { index, media in
               DetailCardView(
                 item: media,
                 showBadges: showsHeader,
@@ -89,7 +89,6 @@ struct DetailMediaShelf: View {
           .padding(.horizontal, 81)
           .padding(.top, 25)
           .padding(.bottom, 30)
-          .keepingFocusedCardVisible(inset: 81)
           .onChange(of: focusedId) { _, newId in
             // 聚焦时触发预载（带 300ms 防抖，避免快速滚动时浪费请求）
             preloadDebounce?.cancel()

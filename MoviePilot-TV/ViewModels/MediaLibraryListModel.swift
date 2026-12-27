@@ -169,7 +169,7 @@ final class MediaLibraryListModel: ObservableObject {
   }
 }
 
-/// 媒体库页每个库那一行最近添加的内容，滚到哪一行读哪一行。
+/// 媒体库页各库最近添加的内容，按当前行和相邻行加载。
 @MainActor
 final class MediaLibraryRowsModel: ObservableObject {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
@@ -318,9 +318,36 @@ final class MediaLibraryRowsModel: ObservableObject {
     _ = try? await attempt.value()
   }
 
-  /// 还没读到过才读；读过的由行自己按 `generation` 重读。
-  func prefetch(_ library: MediaLibrary) async {
-    guard !row(for: library).isLoaded else { return }
+  struct PrefetchWindow: Equatable {
+    let generation: Int
+    let libraries: [MediaLibrary]
+  }
+
+  /// 在库网格及其上方先准备前两行，进入横排后准备下两行。已加载的行也占位，
+  /// 避免每次请求完成都把窗口推进一行，最终把所有库读完。
+  func prefetchWindow(in libraries: [MediaLibrary], after current: MediaLibrary.ID?) -> PrefetchWindow {
+    let start: Int
+    if let current {
+      start = libraries.firstIndex { $0.id == current }.map { $0 + 1 } ?? libraries.endIndex
+    } else {
+      start = libraries.startIndex
+    }
+    let next = libraries[start...].lazy.filter { !self.isHidden($0) }.prefix(2)
+    return PrefetchWindow(generation: generation, libraries: Array(next))
+  }
+
+  func prefetch(_ window: PrefetchWindow) async {
+    await withTaskGroup(of: Void.self) { group in
+      for library in window.libraries {
+        group.addTask { await self.prefetch(library, generation: window.generation) }
+      }
+    }
+  }
+
+  /// 只补还没读到过的内容。读过的行由显示任务按 `generation` 重读。
+  func prefetch(_ library: MediaLibrary, generation expected: Int? = nil) async {
+    guard !Task.isCancelled, expected == nil || expected == generation,
+      !isHidden(library), !row(for: library).isLoaded else { return }
     await load(library)
   }
 

@@ -382,8 +382,8 @@ struct SubscribeSeasonContentView: View {
   }
 
   private var shelf: some View {
-    ScrollView(.horizontal, showsIndicators: false) {
-      LazyHStack(spacing: 40) {
+    FocusedCardScrollView(inset: 81) {
+      HStack(spacing: 40) {
         let displayCount = min(10, viewModel.seasonInfos.count)
         ForEach(viewModel.seasonInfos.prefix(displayCount), id: \.self) { season in
           seasonCard(season)
@@ -397,7 +397,6 @@ struct SubscribeSeasonContentView: View {
       .padding(.horizontal, 81)
       .padding(.top, 25)
       .padding(.bottom, 30)
-      .keepingFocusedCardVisible(inset: 81)
     }
     .scrollClipDisabled()
     .focusSection()

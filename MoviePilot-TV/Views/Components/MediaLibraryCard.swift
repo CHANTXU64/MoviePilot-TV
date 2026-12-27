@@ -66,6 +66,9 @@ struct MediaLibraryCard: View {
         participatesInPageLifecycle: true,
         skipsMemoryCache: true,
         onFailure: {
+          #if DEBUG
+            Logger.debug("[HomeScroll] imageFailed row=grid fallback=\(!hasCover) focused=\(isFocused)")
+          #endif
           if let coverImage { unavailableCover = coverImage }
         }
       )

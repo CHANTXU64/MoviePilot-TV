@@ -93,6 +93,10 @@ struct ContinueWatchingCard: View {
         participatesInPageLifecycle: true,
         skipsMemoryCache: true,
         onFailure: {
+          #if DEBUG
+            let fallback = imageLoadFailed || stillURL == nil
+            Logger.debug("[HomeScroll] imageFailed row=continue fallback=\(fallback) focused=\(isFocused)")
+          #endif
           // 剧照加载失败时改用替代图；已经在用替代图时不再重复回调。
           guard !imageLoadFailed, stillURL != nil else { return }
           imageLoadFailed = true

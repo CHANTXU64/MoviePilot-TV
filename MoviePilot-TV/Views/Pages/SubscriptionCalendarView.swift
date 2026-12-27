@@ -294,7 +294,7 @@ struct SubscriptionCalendarView<Card: View>: View {
   // MARK: - 日期条
 
   private var strip: some View {
-    CalendarScrollRow(
+    FocusedCardScrollView(
       focus: focusedDate, position: focusedDate.map { SubscriptionCalendarLayout.stripLocation(of: $0, in: schedule).start },
       inset: SubscriptionCalendarLayout.weekPadding
     ) {
@@ -365,7 +365,7 @@ struct SubscriptionCalendarView<Card: View>: View {
         SubscriptionCalendarLayout.shelfLocation(on: day.date, showing: id, in: schedule).cardX
       }
     }
-    return CalendarScrollRow(focus: focusedCard, position: position) {
+    return FocusedCardScrollView(focus: focusedCard, position: position) {
       // 每天一组、宽度固定，滚到哪天都能直接算出位置。
       HStack(alignment: .top, spacing: SubscriptionCalendarLayout.daySpacing) {
         ForEach(days, id: \.day.id) { entry in
@@ -429,20 +429,6 @@ private extension SubscriptionCalendarSchedule {
   func day(containing focusID: String) -> SubscriptionCalendarDay? {
     days.first { day in
       day.items.isEmpty ? day.id == focusID : day.items.contains { $0.id == focusID }
-    }
-  }
-}
-
-/// 日期或海报刷新后可能保留原焦点，只改变其在横排中的位置。
-private struct CalendarScrollRow<Content: View>: View {
-  let focus: String?
-  let position: CGFloat?
-  var inset: CGFloat = 0
-  @ViewBuilder let content: () -> Content
-
-  var body: some View {
-    ScrollView(.horizontal, showsIndicators: false) {
-      content().keepingFocusedCardVisible(inset: inset, focus: focus, position: position)
     }
   }
 }

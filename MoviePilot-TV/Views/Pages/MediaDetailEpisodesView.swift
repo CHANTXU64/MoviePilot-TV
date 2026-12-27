@@ -1390,7 +1390,7 @@ private struct EpisodeShelfRow<Card: View>: View {
   /// 图片按它为中心加载，前面的集先不下载。
   var scrollTargetID: MoviePilotEpisode.ID? = nil
   /// 本行当前看着的那一集变了：聚焦过的那一集，或焦点离开期间被「接着看」重新滚到的那一集。
-  /// 它就是惰性横排渲染窗口的中心，行容器据此决定跳过行头后停在哪一集，不会写一个没渲染的卡。
+  /// 它也是卡片窗口的中心，行容器据此决定跳过行头后停在哪一集，不会写一个没渲染的卡。
   var onAnchorChange: ((MoviePilotEpisode.ID?) -> Void)? = nil
   @ViewBuilder let card: (MoviePilotEpisode, Bool) -> Card
   private var memoryOptimization = MemoryOptimizationSettings()
@@ -1402,9 +1402,12 @@ private struct EpisodeShelfRow<Card: View>: View {
     let anchorIndex = episodes.firstIndex { $0.id == anchorID }
       .map { $0 - episodes.startIndex }
     ScrollViewReader { proxy in
-    ScrollView(.horizontal, showsIndicators: false) {
-      LazyHStack(alignment: .top, spacing: EpisodeCardLayout.spacing) {
-        ForEach(Array(episodes.enumerated()), id: \.element.id) { offset, episode in
+    FocusedCardScrollView(inset: 81) {
+      HStack(alignment: .top, spacing: EpisodeCardLayout.spacing) {
+        FocusShelfCards(
+          items: episodes, anchorID: anchorID, width: EpisodeCardLayout.stillSize.width,
+          spacing: EpisodeCardLayout.spacing
+        ) { offset, episode in
           card(episode, ImageLoadWindow.containsHorizontalItem(
             at: offset, itemCount: episodes.count, anchorIndex: anchorIndex, cardKind: .episode,
             usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
@@ -1414,7 +1417,6 @@ private struct EpisodeShelfRow<Card: View>: View {
       .padding(.horizontal, 81)
       .padding(.top, 25)
       .padding(.bottom, 30)
-      .keepingFocusedCardVisible(inset: 81)
     }
     .scrollClipDisabled()
     .focusSection()
@@ -1427,7 +1429,7 @@ private struct EpisodeShelfRow<Card: View>: View {
       // 只在要停的那一集变了（观看进度到了、刷新了）时滚一次；用户自己翻过本行、焦点离开后不再拉回去。
       guard let id, focusedEpisodeID == nil else { return }
       imageAnchorID = id
-      // 等这一轮布局提交后再滚，惰性横排才认得出目标。不加动画：直接停在那一集，不从第一集滑过去。
+      // 等卡片窗口跟到目标后再滚。不加动画：直接停在那一集，不从第一集滑过去。
       Task { @MainActor in
         proxy.scrollTo(id, anchor: EpisodeCardLayout.leadingScrollAnchor(cardWidth: EpisodeCardLayout.stillSize.width))
       }

@@ -236,10 +236,14 @@ private struct PlaceholderShimmer: ViewModifier {
 
 private nonisolated struct MediaDetailEntryScrollTarget: ScrollTargetBehavior {
   let holdsHeroAtTop: Bool
+  let rows: FocusRowTarget
 
   func updateTarget(_ target: inout ScrollTarget, context: TargetContext) {
-    guard holdsHeroAtTop, context.axes.contains(.vertical) else { return }
-    target.rect.origin.y = 0
+    if holdsHeroAtTop, context.axes.contains(.vertical) {
+      target.rect.origin.y = 0
+    } else {
+      rows.updateTarget(&target, context: context)
+    }
   }
 }
 
@@ -340,7 +344,7 @@ struct MediaDetailView: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.openURL) private var openURL
   @State private var showContentPage = false
-  @State private var pendingScroll: DetailScrollDestination?
+  @State private var rowScroll = FocusRowScroll()
   @State private var seasonRowHeight: CGFloat?
   /// 这一页替换了刚确认完目标的来源页：首帧照来源页摆跳转按钮（来源页有 TMDB 就摆，豆瓣和来源不摆），
   /// 出现后在一次动画里换成本页的，看起来是 TMDB 按钮原位换成豆瓣或来源、或者淡出。
@@ -382,6 +386,7 @@ struct MediaDetailView: View {
   @FocusState private var focusedActorId: Person.ID?
   /// 豆瓣区块的焦点：条目 ID，或没有条目时的状态卡 `doubanStatusFocusID`。
   @FocusState private var focusedDiscussionId: String?
+  @State private var discussionAnchorId: String?
   @FocusState private var isHeroFocused: Bool
   @FocusState private var isContentFocused: Bool
   /// 第二页当前含焦点的行，取值与 `firstVisibleRow` 相同。
@@ -471,8 +476,6 @@ struct MediaDetailView: View {
 
   /// 第一页 ⇄ 第二页的翻页动画。
   private static let pageTransitionAnimation = Animation.easeInOut(duration: 0.5)
-  /// 第二页内换行的滚动：比翻页短，连续换行时跟得上遥控器。
-  private static let contentRowScrollAnimation = Animation.easeInOut(duration: 0.45)
 
   /// 第一页显示、焦点又不在头部按钮上（例如停在顶部 Tab 栏）时，第二页的行要退出焦点树。
   ///
@@ -488,11 +491,7 @@ struct MediaDetailView: View {
 
   /// 标题插入和分类条的焦点转交会触发系统滚动。等本轮提交后只执行最后一次定位。
   private func scheduleScroll(_ destination: DetailScrollDestination, proxy: ScrollViewProxy) {
-    guard pendingScroll != destination else { return }
-    pendingScroll = destination
-    DispatchQueue.main.async {
-      guard pendingScroll == destination else { return }
-      pendingScroll = nil
+    rowScroll.schedule {
       guard !imageLifecycle.isRemoved, scenePhase == .active else { return }
       switch destination {
       case .hero:
@@ -524,7 +523,7 @@ struct MediaDetailView: View {
     row()
       .focused($focusedContentRow, equals: name)
       .background {
-        Color.clear.id(Self.contentRowAnchorID(name))
+        rowScroll.rowMarker(Self.contentRowAnchorID(name), centered: name != firstVisibleRow)
       }
   }
 
@@ -541,13 +540,10 @@ struct MediaDetailView: View {
   /// 内容不满一屏时，滚动区最远只到第二页顶部，也不会露出 Hero。
   /// 减弱动态效果时照样定位，只是不带动画。
   private func scrollToFocusedContentRow(_ row: String, proxy: ScrollViewProxy) {
-    withAnimation(reduceMotion ? nil : Self.contentRowScrollAnimation) {
-      if row == firstVisibleRow {
-        proxy.scrollTo("contentTop", anchor: .top)
-      } else {
-        proxy.scrollTo(Self.contentRowAnchorID(row), anchor: .center)
-      }
-    }
+    let first = row == firstVisibleRow
+    rowScroll.move(
+      proxy, to: first ? "contentTop" : Self.contentRowAnchorID(row),
+      anchor: first ? .top : .center, reduceMotion: reduceMotion)
   }
 
   private func loadsHorizontalImage<Item: Identifiable>(
@@ -948,11 +944,13 @@ struct MediaDetailView: View {
               scheduleScroll(.row(row), proxy: proxy)
             }
           }
+          .background(rowScroll.trackedContentMarker)
         }
         // 首次获焦前，系统可能提出离开 Hero 顶部的滚动目标，预载命中时也一样。
         // 在滚动开始前约束目标，避免 Hero 和 Tab 栏一起上移。焦点进入详情后恢复正常翻页。
         .scrollTargetBehavior(MediaDetailEntryScrollTarget(
-          holdsHeroAtTop: presentationStyle == .standard && !didReceiveInitialFocus
+          holdsHeroAtTop: presentationStyle == .standard && !didReceiveInitialFocus,
+          rows: rowScroll.behavior
         ))
       }
     }
@@ -971,7 +969,7 @@ struct MediaDetailView: View {
     .environmentObject(subscriptionHandler)
     .ignoresSafeArea()
     .onDisappear {
-      pendingScroll = nil
+      rowScroll.cancel()
       tmdbJumpTask?.cancel()
       handleRouteRemovalIfNeeded()
     }
@@ -2218,8 +2216,8 @@ struct MediaDetailView: View {
         }
 
         ScrollViewReader { proxy in
-          ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(spacing: 40) {
+          FocusedCardScrollView(inset: 81) {
+            HStack(spacing: 40) {
               switch kind {
               case .cast:
                 actorCards
@@ -2230,7 +2228,6 @@ struct MediaDetailView: View {
             .padding(.horizontal, 81)
             // 锚点包含左右内边距：滚回开头时保留 81pt 左边距，不让第一张卡贴着屏幕左边。
             .id(Self.creditsRowStartID)
-            .keepingFocusedCardVisible(inset: 81)
             .padding(.top, 25)
             .padding(.bottom, 30)
             .onChange(of: focusedActorId) { _, newId in
@@ -2278,9 +2275,9 @@ struct MediaDetailView: View {
   @ViewBuilder
   private var actorCards: some View {
     let actors = viewModel.actorsPaginator.items
-    ForEach(Array(actors.enumerated()), id: \.element.id) { entry in
-      let index = entry.offset
-      let actor = entry.element
+    FocusShelfCards(
+      items: actors, anchorID: focusedActorId ?? actorImageAnchorId, width: PersonCard.imageSize.width
+    ) { index, actor in
       PersonCard(
         person: actor,
         loadsImage: loadsHorizontalImage(
@@ -2322,9 +2319,9 @@ struct MediaDetailView: View {
   @ViewBuilder
   private var directorCards: some View {
     let directors = viewModel.uniqueDirectors
-    ForEach(Array(directors.enumerated()), id: \.element.id) { entry in
-      let index = entry.offset
-      let director = entry.element
+    FocusShelfCards(
+      items: directors, anchorID: focusedDirectorId ?? directorImageAnchorId, width: PersonCard.imageSize.width
+    ) { index, director in
       PersonCard(
         person: director,
         staffImageUrl: director.imageURLs(using: apiService).profile,
@@ -2392,8 +2389,8 @@ struct MediaDetailView: View {
         }
 
         ScrollViewReader { proxy in
-          ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(spacing: 40) {
+          FocusedCardScrollView(inset: 81) {
+            HStack(spacing: 40) {
               if paginator.items.isEmpty {
                 // 加载中 / 失败 / 为空共用同一个状态卡，状态变化时焦点不丢。
                 let status = doubanStatus(kind: kind, state: viewModel.doubanRowState(for: kind))
@@ -2414,7 +2411,10 @@ struct MediaDetailView: View {
                   }
                 }
               } else {
-                ForEach(paginator.items) { entry in
+                FocusShelfCards(
+                  items: paginator.items, anchorID: focusedDiscussionId ?? discussionAnchorId,
+                  width: DoubanDiscussionCard.cardWidth
+                ) { _, entry in
                   DoubanDiscussionCard(
                     entry: entry,
                     avatarURL: apiService.getDoubanCommentAvatarImageUrl(entry.avatar),
@@ -2439,7 +2439,6 @@ struct MediaDetailView: View {
             .padding(.horizontal, 81)
             // 锚点包含左右内边距：滚回开头时保留 81pt 左边距，不让第一张卡贴着屏幕左边。
             .id(Self.doubanRowStartID)
-            .keepingFocusedCardVisible(inset: 81)
             .padding(.top, 30)
             .padding(.bottom, 40)
           }
@@ -2447,6 +2446,7 @@ struct MediaDetailView: View {
           .focusSection()
           // 切换分类后从头展示，避免沿用上一类的横向滚动位置。
           .onChange(of: kind) { _, _ in
+            discussionAnchorId = nil
             proxy.scrollTo(Self.doubanRowStartID, anchor: .leading)
           }
         }
@@ -2454,6 +2454,7 @@ struct MediaDetailView: View {
         .zIndex(2)
         .onChange(of: focusedDiscussionId) { _, newId in
           guard let newId, newId != Self.doubanStatusFocusID else { return }
+          discussionAnchorId = newId
           Task { await viewModel.doubanPaginator(for: kind).loadMore(newId) }
         }
         // 焦点停在状态卡上时内容到了：把焦点交给第一张卡，状态卡被移除时焦点不会跳出本区块。

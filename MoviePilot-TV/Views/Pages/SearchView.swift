@@ -498,6 +498,7 @@ struct UnifiedSearchResult: View {
 
   /// 焦点所在的结果行；焦点不在任何结果行里（回到搜索框、范围栏）时为 nil。
   @FocusState private var focusedRow: String?
+  @State private var rowScroll = FocusRowScroll()
   /// 居中标记的高度，按系统给滚动区垫的高度算，见 `centerMarkerHeight(for:)`。
   @State private var centerMarkerHeight: CGFloat = 0
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -613,8 +614,6 @@ struct UnifiedSearchResult: View {
     }
   }
 
-  private static let rowScrollAnimation = Animation.easeInOut(duration: 0.45)
-
   /// 系统搜索页给结果滚动区顶部垫了键盘和范围栏那块高度（实测 684pt），键盘收起后也不撤，
   /// SwiftUI 只把下面剩的那一条（实测 335pt）当成可视区域，`.center` 会把行放到屏幕底部。
   ///
@@ -644,9 +643,7 @@ struct UnifiedSearchResult: View {
   /// 和详情页一样不在末尾留空白，靠后的行居中时由滚动区停在末尾。
   private func scrollToFocusedRow(_ row: String, proxy: ScrollViewProxy) {
     guard row != visibleRowIDs.first else { return }
-    withAnimation(reduceMotion ? nil : Self.rowScrollAnimation) {
-      proxy.scrollTo(RowCenterMarker(row: row), anchor: .bottom)
-    }
+    rowScroll.move(proxy, to: RowCenterMarker(row: row), anchor: .bottom, reduceMotion: reduceMotion)
   }
 
   var body: some View {
@@ -654,9 +651,16 @@ struct UnifiedSearchResult: View {
       resultsScrollView
         // 焦点回到搜索框或范围栏时为 nil，再下来也算换行。
         .onChange(of: focusedRow) { _, row in
-          guard let row else { return }
-          scrollToFocusedRow(row, proxy: proxy)
+          guard let row else {
+            rowScroll.cancel()
+            return
+          }
+          rowScroll.schedule {
+            guard focusedRow == row else { return }
+            scrollToFocusedRow(row, proxy: proxy)
+          }
         }
+        .onDisappear { rowScroll.cancel() }
     }
   }
 
@@ -666,6 +670,7 @@ struct UnifiedSearchResult: View {
         searchStatus
         resultRows
       }
+      .background(rowScroll.contentMarker)
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     .onScrollGeometryChange(for: CGFloat.self) { geometry in
@@ -806,7 +811,7 @@ private struct ResultRow: View {
         .padding(.leading, 8)
       }
 
-      ScrollView(.horizontal, showsIndicators: false) {
+      FocusedCardScrollView {
         LazyHStack(spacing: 40) {
           ForEach(Array(items.enumerated()), id: \.element.id) { entry in
             let index = entry.offset
@@ -871,7 +876,6 @@ private struct ResultRow: View {
         }
         .padding(.top, 25)
         .padding(.bottom, 30)
-        .keepingFocusedCardVisible()
         .onChange(of: focusedItemId) { _, newId in
           // 预加载触发：聚焦后延迟 ~300ms，防止快速滚动时浪费请求
           preloadDebounceTask?.cancel()
@@ -936,7 +940,7 @@ private struct PersonResultRow: View {
       }
       .padding(.leading, 8)
 
-      ScrollView(.horizontal, showsIndicators: false) {
+      FocusedCardScrollView {
         LazyHStack(spacing: 40) {
           ForEach(Array(items.enumerated()), id: \.element.id) { entry in
             let index = entry.offset
@@ -985,7 +989,6 @@ private struct PersonResultRow: View {
         }
         .padding(.top, 25)
         .padding(.bottom, 30)
-        .keepingFocusedCardVisible()
         .onChange(of: focusedItemId) { _, newId in
           if let newId = newId {
             imageAnchorId = newId
@@ -1045,7 +1048,7 @@ private struct BestResultRow: View {
       }
       .padding(.leading, 8)
 
-      ScrollView(.horizontal, showsIndicators: false) {
+      FocusedCardScrollView {
         LazyHGrid(rows: gridRows, spacing: 26) {
           ForEach(Array(items.enumerated()), id: \.element.id) { entry in
             let index = entry.offset
@@ -1123,7 +1126,6 @@ private struct BestResultRow: View {
         }
         .padding(.top, 25)
         .padding(.bottom, 30)
-        .keepingFocusedCardVisible()
       }
       .scrollClipDisabled()
       .focusSection()

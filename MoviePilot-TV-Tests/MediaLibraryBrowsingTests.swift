@@ -791,6 +791,54 @@ final class MediaLibraryBrowsingTests: XCTestCase {
 
   // MARK: - 首页的行
 
+  func testColdLibraryRowsPrepareTwoVisibleShelvesBeforeFocusReachesThem() async throws {
+    let model = MediaLibraryRowsModel(apiService: makeService())
+    let first = try library("1"), second = try library("2"), third = try library("3")
+    let libraries = [first, try library("0", count: 0), second, third, try library("4")]
+    stub.respond("/browse", Self.page(0..<8, hasMore: false))
+    let gate = stub.holdNextBrowse()
+    defer { gate.signal() }
+    let start = model.prefetchWindow(in: libraries, after: nil)
+    let preload = Task { await model.prefetch(start) }
+    try await waitUntil {
+      self.stub.queries("/browse").count == 2 &&
+        (model.row(for: first).isLoaded || model.row(for: second).isLoaded)
+    }
+    XCTAssertNotEqual(model.row(for: first).isLoaded, model.row(for: second).isLoaded, "一个库慢不挡另一个库")
+    gate.signal()
+    await preload.value
+    XCTAssertEqual(model.row(for: first).shownItems.count, 5)
+    XCTAssertTrue(model.row(for: second).showsMore)
+    XCTAssertEqual(model.prefetchWindow(in: libraries, after: nil), start, "内容到达不应自行推进预读范围")
+    await model.load(first)
+    await model.prefetch(model.prefetchWindow(in: libraries, after: first.id))
+    XCTAssertFalse(model.row(for: third).shownItems.isEmpty)
+    XCTAssertEqual(stub.queries("/browse").compactMap { $0["library_id"] }.sorted(), ["1", "2", "3"])
+    await model.prefetch(model.prefetchWindow(in: libraries, after: second.id))
+    await model.prefetch(model.prefetchWindow(in: libraries, after: first.id))
+    XCTAssertEqual(stub.queries("/browse").count, 4, "反向移动复用已加载的行")
+  }
+
+  func testShelfPrefetchSkipsDiscoveredEmptyRowsAndDropsOldWindowOnReload() async throws {
+    let model = MediaLibraryRowsModel(apiService: makeService())
+    let libraries = try ["1", "2", "3", "4"].map { try library($0) }
+    stub.handler = { _, query in
+      Self.page(0..<(query["library_id"] == "1" ? 0 : 6), hasMore: false)
+    }
+    await model.prefetch(model.prefetchWindow(in: libraries, after: nil))
+    XCTAssertTrue(model.isHidden(libraries[0]))
+    await model.prefetch(model.prefetchWindow(in: libraries, after: nil))
+    XCTAssertTrue(model.row(for: libraries[2]).isLoaded)
+    let pending = model.prefetchWindow(in: libraries, after: libraries[1].id)
+    model.setNeedsReload()
+    await model.prefetch(pending)
+    XCTAssertFalse(model.row(for: libraries[3]).isLoaded)
+    XCTAssertEqual(stub.queries("/browse").count, 3, "换轮后不能用旧的窗口启动请求")
+    await model.prefetch(model.prefetchWindow(in: libraries, after: libraries[1].id))
+    XCTAssertTrue(model.row(for: libraries[3]).isLoaded)
+    XCTAssertEqual(stub.queries("/browse").count, 4, "已有内容的行等进入显示范围才重读")
+  }
+
   func testRetryStartedBeforeANewRoundCannotOverwriteIt() async throws {
     let model = MediaLibraryRowsModel(apiService: makeService())
     let library = try library()
