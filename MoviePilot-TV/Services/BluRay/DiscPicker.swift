@@ -77,6 +77,7 @@ struct DiscPickerHost: ViewModifier {
     if host == .interruption {
       if let request = picker.request, request.host == host {
         choices(request) { picker.finish(request.id) }
+          .interactiveDismissDisabled()
       } else {
         content
       }

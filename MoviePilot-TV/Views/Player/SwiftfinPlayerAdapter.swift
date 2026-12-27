@@ -73,6 +73,10 @@ struct InAppPlaybackScreen: View {
       get: { mediaSession?.interruptionMessage != nil },
       set: { presented in
         guard !presented, let mediaSession, mediaSession.interruptionMessage != nil else { return }
+        if let picker = coordinator.discPicker.request, picker.host == .interruption {
+          coordinator.discPicker.finish(picker.id, cancelled: true)
+          return
+        }
         mediaSession.stop()
       }
     )) {
