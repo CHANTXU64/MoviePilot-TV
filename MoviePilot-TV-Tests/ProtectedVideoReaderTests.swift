@@ -236,6 +236,72 @@ final class ProtectedVideoReaderTests: XCTestCase {
     XCTAssertFalse(try XCTUnwrap(logged.last).contains("proxy="))
   }
 
+  func testHeaderlessEmbySTRMRejectsRedirectBeforeContactingTarget() async throws {
+    let requests = Requests()
+    let destination = try await PlaybackHTTPFixture.start { request in
+      requests.record(request)
+      return Self.range(request, data: Data(0..<8))
+    }
+    defer { destination.cancel() }
+    let target = try url(destination)
+    let origin = try await PlaybackHTTPFixture.start { request in
+      requests.record(request)
+      return Data("HTTP/1.1 302 Found\r\nLocation: \(target)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+    }
+    defer { origin.cancel() }
+    let player = AetherPlayer()
+    defer { player.stop() }
+    var failure: PlaybackFailure?
+    let listener = player.observe { event, _ in
+      if case .failed(let value) = event { failure = value }
+    }
+    defer { listener.cancel() }
+    // 首站由本机替身扮演，第二站必须在发出请求前被拒绝。
+    player.load(.init(media: .url(try url(origin)), checksSTRMRedirects: true),
+      startTime: nil, selection: .init())
+    for _ in 0..<300 where failure == nil { try await Task.sleep(for: .milliseconds(10)) }
+    let refusal = try XCTUnwrap(failure)
+    XCTAssertEqual(refusal.underlyingCode, 302)
+    XCTAssertTrue(PlaybackFailureMessage.canTryNextRoute(refusal, fromDirectSTRM: true))
+    XCTAssertEqual(requests.all.count, 1)
+  }
+
+  func testSTRMPreviewRejectsRedirectWithoutPoisoningMainReader() async throws {
+    let requests = Requests()
+    let server = try await PlaybackHTTPFixture.start { request in
+      requests.record(request)
+      if request.contains("GET /unexpected ") { return Self.range(request, data: Data(0..<8)) }
+      return Data("HTTP/1.1 307 Temporary Redirect\r\nLocation: /unexpected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+    }
+    defer { server.cancel() }
+    let reader = ProtectedVideoReader(url: try url(server), headers: [:], probeDisc: false,
+      strmPolicy: .init(firstByteTimeout: 3, sizeProbeTimeout: 2))
+    defer { reader.retire() }
+    let preview = try XCTUnwrap(reader.makeIndependentReader() as? ProtectedVideoReader)
+    await Task.detached {
+      var byte: UInt8 = 0
+      XCTAssertEqual(preview.read(&byte, size: 1), -1)
+    }.value
+    XCTAssertEqual(preview.failure?.underlyingCode, 307)
+    XCTAssertNil(reader.failure)
+    XCTAssertEqual(requests.all.count, 1)
+  }
+
+  func testSTRMOpenRetriesOnceThenReturnsToServerWithinBudget() async throws {
+    let server = try await PlaybackHTTPFixture.start()
+    defer { server.release("stream"); server.cancel() }
+    server.hold("stream")
+    let reader = ProtectedVideoReader(url: try url(server), headers: [:], probeDisc: false,
+      strmPolicy: .init(firstByteTimeout: 0.25, sizeProbeTimeout: 0.25))
+    defer { reader.retire() }
+    let start = ContinuousClock.now
+    let result = await Task.detached { reader.seek(offset: 0, whence: 65536) }.value
+    XCTAssertEqual(result, -1)
+    XCTAssertGreaterThanOrEqual(start.duration(to: .now), .milliseconds(450))
+    XCTAssertLessThan(start.duration(to: .now), .seconds(3))
+    XCTAssertEqual(reader.failure?.underlyingCode, NSURLErrorTimedOut)
+  }
+
   func testProtectedPlayerReportsRedirectAndRefusalWithoutAddressesOrCredentials() async throws {
     let requests = Requests()
     let destination = try await PlaybackHTTPFixture.start { request in

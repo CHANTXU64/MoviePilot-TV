@@ -1,7 +1,7 @@
 import AetherEngine
 import Foundation
 
-/// 带请求头的文件只给引擎字节，避免无后缀播放列表被自动转交给会向其他主机重放请求头的原生 HLS。
+/// 带请求头的文件和 Emby STRM 直链只给引擎字节，由本读取器负责每一跳的凭据与目标检查。
 /// 解封装、预览和换轨各有读指针，共用本次载入的请求头。同步读取只发生在引擎的解封装线程。
 nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionDataDelegate, @unchecked Sendable {
   typealias Renewal = @MainActor @Sendable ([String: String]) async -> Void
@@ -100,6 +100,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     let condition = NSCondition()
     let readers = NSHashTable<ProtectedVideoReader>.weakObjects()
     let refused: Renewal?
+    let strmPolicy: SourceOpenPolicy?
     // 任务可能在播放器换线路后才结束。只保留原载入的诊断，不回查新播放器。
     let diagnostics: PlaybackDiagnostics?
     var headers: [String: String]?
@@ -119,7 +120,8 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     var renewal: AuthorizationWait?
 
     init(url: URL, headers: [String: String], cookieVault: ResourceCookieVault?,
-      diagnostics: PlaybackDiagnostics?, refused: Renewal?) {
+      strmPolicy: SourceOpenPolicy?, diagnostics: PlaybackDiagnostics?, refused: Renewal?) {
+      self.strmPolicy = strmPolicy
       self.diagnostics = diagnostics
       self.url = url
       self.headers = headers
@@ -223,12 +225,13 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   init(
     url: URL, headers: [String: String], cookieVault: ResourceCookieVault? = nil,
     probeDisc: Bool, sharedByteLimit: Int = 0, boundsInitialFetch: Bool = false,
-    diagnostics: PlaybackDiagnostics? = nil, refused: Renewal? = nil
+    strmPolicy: SourceOpenPolicy? = nil, diagnostics: PlaybackDiagnostics? = nil, refused: Renewal? = nil
   ) {
-    source = Source(url: url, headers: headers, cookieVault: cookieVault, diagnostics: diagnostics, refused: refused)
+    source = Source(url: url, headers: headers, cookieVault: cookieVault,
+      strmPolicy: strmPolicy, diagnostics: diagnostics, refused: refused)
     readRole = PlaybackSourceSample.protectedRead
     self.boundsInitialFetch = boundsInitialFetch
-    if sharedByteLimit > 0, !headers.isEmpty {
+    if sharedByteLimit > 0, !headers.isEmpty || strmPolicy != nil {
       source.window = ByteWindow(limit: sharedByteLimit, cookie: cookieVault?.cookieHeader(for: url))
     }
     discImageProbeEnabled = probeDisc
@@ -323,7 +326,8 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
       }
     }
     // 首次探测的重定向和凭据续期沿用同一范围。拿到文件长度后，回到开头也按正常播放读取。
-    let range = boundsInitialFetch && position == 0 && length == nil
+    let bounded = source.strmPolicy != nil && !receivedData && recovery.attempts > 0 ? !boundsInitialFetch : boundsInitialFetch
+    let range = bounded && position == 0 && length == nil
       ? "bytes=0-\(Self.resumedHeadBytes - 1)" : "bytes=\(position)-"
     request.setValue(range, forHTTPHeaderField: "Range")
     request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
@@ -348,11 +352,18 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
         return false
       case .reading(let task):
         if let deadline = recovery.deadline, position == requestStart {
-          // 仅限制重连到首批数据的时间，不能缩短恢复后整条流的正常读取超时。
+          // 首包预算只约束起播及重连，不能缩短收到数据后整条流的正常读取超时。
           if deadline <= Date() {
             traces[task.taskIdentifier]?.timedOut = true
             record(.completed, task: task, errorCode: NSURLErrorTimedOut)
-            fail(.sourceOpenFailed, domain: NSURLErrorDomain, code: NSURLErrorTimedOut)
+            if !receivedData, let policy = source.strmPolicy, recovery.attempts == 0 {
+              // 与引擎的 URL 取流一致，首次无响应时换一种 Range 再试一次。
+              task.cancel()
+              recovery = Recovery(attempts: 1, deadline: Date().addingTimeInterval(policy.sizeProbeTimeout))
+              state = .idle
+            } else {
+              fail(.sourceOpenFailed, domain: NSURLErrorDomain, code: NSURLErrorTimedOut)
+            }
           } else { condition.wait(until: deadline) }
         } else {
           condition.wait()
@@ -391,6 +402,9 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
         redirects = 0
         guard let request = request(to: source.url) else { return false }
         let next = MediaServerHTTP.sharedSession.dataTask(with: request)
+        if !receivedData, let policy = source.strmPolicy, recovery.deadline == nil {
+          recovery.deadline = Date().addingTimeInterval(policy.firstByteTimeout)
+        }
         state = .reading(next)
         if source.diagnostics != nil { traces[next.taskIdentifier] = RequestTrace() }
         next.delegate = self
@@ -500,6 +514,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     let next = condition.withLock { () -> URLRequest? in
       guard task === self.task, redirects < 8, RequestRedirectPolicy.redirectStatusCodes.contains(response.statusCode),
         let url = proposed.url, MediaServerBaseURL.httpURL(url.absoluteString) != nil,
+        source.strmPolicy == nil || EmbyMediaSource.directSTRMURL(url.absoluteString) != nil,
         url.user == nil, url.password == nil,
         response.url?.scheme?.lowercased() != "https" || url.scheme?.lowercased() == "https" else { return nil }
       source.window = nil
@@ -572,6 +587,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
         return
       }
       if !data.isEmpty {
+        if !receivedData, source.strmPolicy != nil { recovery = Recovery() }
         bytesReceived += Int64(data.count)
         if reconnecting { reconnecting = false }
         source.window?.append(data, at: position + Int64(buffer.count))

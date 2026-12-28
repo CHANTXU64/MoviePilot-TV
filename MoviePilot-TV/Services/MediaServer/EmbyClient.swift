@@ -105,6 +105,9 @@ struct EmbyClient {
       source.isUnresolvedSTRM || (version.source.itemID == version.item.id
         && version.item.path?.lowercased().hasSuffix(".strm") == true),
       let url = source.directSTRMCandidate, !apiKey.isEmpty,
+      // 原生 HLS 不提供逐跳校验，已知播放列表直接交给 Emby 取流。
+      !["m3u8", "m3u", "hls"].contains(source.container?.lowercased() ?? ""),
+      !["m3u8", "m3u"].contains(url.pathExtension.lowercased()),
       url.absoluteString.range(of: apiKey, options: .caseInsensitive) == nil,
       let decoded = url.absoluteString.removingPercentEncoding,
       decoded.range(of: apiKey, options: .caseInsensitive) == nil

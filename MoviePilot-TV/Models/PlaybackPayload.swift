@@ -14,6 +14,8 @@ nonisolated struct PlaybackPayload: Sendable, Equatable {
   var firstByteTimeout: TimeInterval? = nil
   /// 初次取流无响应时，引擎再次尝试读取和确认文件大小的预算。
   var sizeProbeTimeout: TimeInterval? = nil
+  /// Emby 从 STRM 文件解析的地址，每次 HTTP 跳转都要重新检查目标。
+  var checksSTRMRedirects = false
   /// 视频请求头。Emby 为空（密钥在地址 query 里）；需要同源凭据的路由在这里放认证头。
   var headers: [String: String] = [:]
   /// 光盘标题，nil = 主正片。

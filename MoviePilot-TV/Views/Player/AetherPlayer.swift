@@ -1053,7 +1053,7 @@ final class AetherPlayer {
         } else {
           switch payload.media {
           case .url(let url, _):
-            if !url.isFileURL, self?.routeCredentials != nil || !options.httpHeaders.isEmpty {
+            if !url.isFileURL, payload.checksSTRMRedirects || self?.routeCredentials != nil || !options.httpHeaders.isEmpty {
               // 切到副标题会移除正片的选轨来源，盘内重开仍须识别无后缀镜像。
               let probeDisc = payload.discTitle != nil || ServerMediaSource.discImageFormat(selection.source?.container) != nil
                 || ServerMediaSource.discImageFormat(url.pathExtension) != nil
@@ -1062,6 +1062,7 @@ final class AetherPlayer {
                 probeDisc: probeDisc, sharedByteLimit: options.sharesSourceBytes ? (options.sourceByteStoreMemoryBytes ?? 0) : 0,
                 boundsInitialFetch: options.boundsResumedHeadFetch && (startTime ?? 0) > 0
                   && !options.isLive && !options.heldSourceConnection,
+                strmPolicy: payload.checksSTRMRedirects ? options.sourceOpenPolicy : nil,
                 diagnostics: self?.active.diagnostics, refused: self?.videoRenewal(for: loadGeneration))
               self?.active.videoReader?.observeReconnections { [weak self] reconnecting in
                 guard let self, self.generation == loadGeneration, self.active.videoReader != nil else { return }
@@ -1476,7 +1477,7 @@ final class AetherPlayer {
       guard subtitleTracks.contains(where: { $0.id == id }) else { return }
     }
     // 改选后旧解码结果不会再送达。尚未确认的文字文件不能留作下次选择的缓存。
-    if let pending = presentation.loadingSubtitleTrackID, pending != id, active.subtitleLoadID != nil,
+    if let pending = presentation.loadingSubtitleTrackID, pending != id,
       active.registrations[pending]?.confirmed == false
     {
       discardTextSidecar(pending, on: engine)
@@ -1723,7 +1724,8 @@ final class AetherPlayer {
   }
 
   private func subtitleLoadingDidChange(_ isLoading: Bool, on engine: AetherEngine) {
-    guard let id = presentation.loadingSubtitleTrackID, engine.activeSubtitleTrackIndex == engineID(id) else { return }
+    guard subtitleDownload == nil, let id = presentation.loadingSubtitleTrackID,
+      engine.activeSubtitleTrackIndex == engineID(id) else { return }
     if isLoading {
       active.subtitleLoadID = UUID()
       return
@@ -1742,8 +1744,17 @@ final class AetherPlayer {
       }
       return
     }
-    // 没有开始解码就直接结束，可能从原生缓存回填，也可能是 HLS 重建后由 AVPlayer 接管绘制。
-    if !engine.subtitleCues.isEmpty || active.videoRoute == .remoteBypass { confirmSubtitle(id) }
+    if !engine.subtitleCues.isEmpty {
+      confirmSubtitle(id)
+    } else if active.videoRoute == .remoteBypass {
+      // HLS 重建会把已登记的文字轨注入播放列表，在解码前就发布选中和 loading=false。
+      // 未验证的文件等重建结束后从本地缓存重新登记，走能交付整份 cues 的动态轨。
+      if active.registrations[id]?.confirmed == false, let track = active.deferredSubtitles[id] {
+        downloadSubtitle(track, id: id)
+      } else {
+        confirmSubtitle(id)
+      }
+    }
   }
 
   private func discardTextSidecar(_ id: Int, on engine: AetherEngine) {
@@ -1834,6 +1845,10 @@ final class AetherPlayer {
     guard let (track, id, file) = active.downloadedSubtitle, let engine, active.isReturned,
       isPlaybackReady, !active.isFailureReported, resumeTask == nil, !active.needsHeaderReload,
       active.pendingAudio == nil, !needsVideoRestore else { return }
+    // 移除 HLS 恢复的旧编号时会同步发布清轨事件。此时仍由 subtitleDownload 持有本次选择。
+    if let previous = active.registrations.removeValue(forKey: id) {
+      engine.removeExternalSubtitleTrack(id: previous.engineID)
+    }
     active.downloadedSubtitle = nil
     subtitleDownload = nil
     presentation.loadingSubtitleTrackID = nil
@@ -2440,6 +2455,15 @@ final class AetherPlayer {
 
     /// 模拟引擎重建管线时清空激活字幕轨，保留用户的字幕选择。
     func clearEngineSubtitleForTesting() { engine?.clearSubtitle() }
+
+    /// 复现 HLS 重建时对已注册轨道先清空再恢复、尚未等待注入字幕就发布 false 的顺序。
+    func replayInjectedSubtitleForTesting(_ id: Int) -> Bool {
+      guard let engine, engine.activeSubtitleTrackIndex == engineID(id) else { return false }
+      subtitleTrackDidChange(nil, on: engine)
+      subtitleTrackDidChange(id, on: engine)
+      subtitleLoadingDidChange(false, on: engine)
+      return true
+    }
 
     /// 测试用：在当前位置重建引擎管线（模拟换音轨或回前台恢复）。
     func reloadAtCurrentPositionForTesting() async throws {

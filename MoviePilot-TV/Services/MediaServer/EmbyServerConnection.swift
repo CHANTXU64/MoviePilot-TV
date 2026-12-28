@@ -268,7 +268,8 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
         PlaybackRoute(
           kind: .strmDirect,
           payload: PlaybackPayload(
-            media: .url(url), firstByteTimeout: 3, sizeProbeTimeout: 2, externalSubtitles: sidecars),
+            media: .url(url), firstByteTimeout: 3, sizeProbeTimeout: 2, checksSTRMRedirects: true,
+            externalSubtitles: sidecars),
           sourceDescription: "STRM 直链")
       }
       return PreparedStream(

@@ -4113,7 +4113,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
   }
 
   func testEmbySTRMDirectRetriesThroughSameSession() async throws {
-    for code in [403, 500] {
+    for code in [302, 403, 500] {
       try await verifyEmbySTRMFallback(status: code)
     }
   }
@@ -4159,6 +4159,8 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(backup.payload.url?.path, "/Videos/e1/stream.mkv")
     XCTAssertEqual(stream.playSessionID, "ps")
     XCTAssertTrue(stream.primary.payload.headers.isEmpty)
+    XCTAssertTrue(stream.primary.payload.checksSTRMRedirects)
+    XCTAssertFalse(backup.payload.checksSTRMRedirects)
     let options = AetherPlayer.makeLoadOptions(payload: stream.primary.payload, preferences: .init(), matchContentEnabled: false)
     XCTAssertEqual(options.sourceOpenPolicy.firstByteTimeout, 3)
     XCTAssertEqual(options.sourceOpenPolicy.sizeProbeTimeout, 2)
@@ -4276,6 +4278,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let connection = stubEmbyConnection
     let original = "https://media.example.com/v/a%20b.mkv?sig=one%2Btwo&x=1&x=2"
     let unsafe = [
+      "https://media.example.com/v/master.M3U8?x=1",
       "http://localhost:8123/x", "http://localhost./x", "http://127.11.12.13/x", "http://127.1/x",
       "http://[::1]/x", "http://[::ffff:127.0.0.1]/x", "http://169.254.1.2/x", "http://0.0.0.0/x",
       "file:///x", "smb://nas/media", "https://user:p@media.example.com/file", "https://media.example.com/v#other",
@@ -32458,6 +32461,7 @@ extension PlaybackCoordinatorTests {
     try await signals.waitUntilEngineTakesOver(player)
     let original = player.generation
     XCTAssertEqual(session.streamURL?.host, "files")
+    XCTAssertFalse(session.playback.stream.primary.payload.checksSTRMRedirects)
     signals.settleRoute(chapters: [], route: .remoteBypass)
     signals.becomeReadyWhileLoading()
     try await waitUntil { session.streamURL?.host == "wan" || coordinator.session == nil }
@@ -32729,6 +32733,14 @@ extension PlaybackCoordinatorTests {
   }
 
   func testMPDynamicHLSTextRetriesAfterDecodeFailureAndInterruptedSelection() async throws {
+    try await verifyDynamicHLSText(rebuild: false)
+  }
+
+  func testMPHLSRebuildValidatesPendingTextBeforeConfirmation() async throws {
+    try await verifyDynamicHLSText(rebuild: true)
+  }
+
+  private func verifyDynamicHLSText(rebuild: Bool) async throws {
     let (coordinator, _) = mpStreaming()
     let connection = try await mpConnection(coordinator)
     PlaybackURLProtocol.stub.configure {
@@ -32755,12 +32767,37 @@ extension PlaybackCoordinatorTests {
     let tracks = player.subtitleTracks.filter(\.isExternal)
     let first = try XCTUnwrap(tracks.first).id
     let second = try XCTUnwrap(tracks.last).id
-    player.selectSubtitleTrack(first)
+    func selectFirst() async {
+      player.selectSubtitleTrack(first)
+      guard rebuild else { return }
+      // 首次解码尚未交付，此时重建会把动态轨作为注入轨恢复。文件的解码仍交给真实引擎。
+      let restored = expectation(description: "HLS 恢复尚未确认的选轨")
+      withObservationTracking {
+        _ = player.loadingSubtitleTrackID
+      } onChange: {
+        DispatchQueue.main.async {
+          XCTAssertTrue(player.replayInjectedSubtitleForTesting(first))
+          XCTAssertNil(player.selectedSubtitleTrackID)
+          XCTAssertEqual(player.loadingSubtitleTrackID, first)
+          restored.fulfill()
+        }
+      }
+      await fulfillment(of: [restored], timeout: 2)
+    }
+    await selectFirst()
     try await waitUntil { player.subtitleSelectionFailure != nil }
     XCTAssertNil(player.selectedSubtitleTrackID)
     PlaybackURLProtocol.stub.configure { $0.subtitleBytes = Data("1\n00:00:00,000 --> 00:01:00,000\n成功\n".utf8) }
-    player.selectSubtitleTrack(first)
+    await selectFirst()
     try await waitUntil { player.selectedSubtitleTrackID == first }
+    if rebuild {
+      XCTAssertTrue(player.replayInjectedSubtitleForTesting(first))
+      XCTAssertEqual(player.selectedSubtitleTrackID, first)
+      XCTAssertNil(player.loadingSubtitleTrackID)
+      let requests = PlaybackURLProtocol.stub.requests().filter { $0.url.lastPathComponent == "stream-subtitle" }
+      XCTAssertEqual(requests.count, 2, "损坏文件重新下载一次，重建和已确认轨道复用本地文件")
+      return
+    }
     let prior = player.subtitleSelectionFailure
     PlaybackURLProtocol.stub.configure { $0.subtitleBytes = Data("invalid".utf8) }
     player.selectSubtitleTrack(second)
