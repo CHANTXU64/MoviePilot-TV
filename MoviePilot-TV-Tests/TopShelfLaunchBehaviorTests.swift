@@ -205,13 +205,75 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertEqual(model.selectedTab, .home)
   }
 
+  private func tabController(in controller: UIViewController) -> UITabBarController? {
+    if let tabs = controller as? UITabBarController { return tabs }
+    return controller.children.compactMap { tabController(in: $0) }.first
+  }
+
+  func testVoiceOverNamesIconTabsWithoutChangingSelection() async throws {
+    let service = makeService()
+    let model = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    model.selectedTab = .system
+    func root(voiceOver: Bool) -> some View {
+      MainContentView(viewModel: model, apiService: service, voiceOverEnabled: voiceOver)
+        .environmentObject(service)
+        .environment(\.scenePhase, .active)
+    }
+    let host = UIHostingController(rootView: root(voiceOver: false))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    await waitUntil { self.tabController(in: host)?.tabBar.selectedItem != nil }
+    let tabs = try XCTUnwrap(tabController(in: host))
+    let bar = tabs.tabBar
+    let iconTitles = ["", "媒体库", "推荐", "探索", ""]
+    XCTAssertEqual(bar.items?.map { $0.title ?? "" }, iconTitles)
+    XCTAssertTrue(bar.selectedItem === bar.items?.last)
+
+    host.rootView = root(voiceOver: true)
+    func buttonLabels(in view: UIView) -> [String] {
+      let label = view.canBecomeFocused ? view.accessibilityLabel : nil
+      return [label].compactMap { $0 } + view.subviews.flatMap { buttonLabels(in: $0) }
+    }
+    await waitUntil {
+      let labels = buttonLabels(in: bar)
+      return labels.contains("搜索") && labels.contains("设置")
+    }
+    let items = try XCTUnwrap(bar.items)
+    XCTAssertEqual(items.first?.accessibilityLabel, "搜索")
+    XCTAssertEqual(items.last?.accessibilityLabel, "设置")
+    XCTAssertTrue(buttonLabels(in: bar).contains("搜索"))
+    XCTAssertTrue(buttonLabels(in: bar).contains("设置"))
+    XCTAssertNotNil(items.first?.image)
+    XCTAssertNotNil(items.last?.image)
+    XCTAssertEqual(bar.selectedItem?.title, "设置")
+
+    host.rootView = root(voiceOver: false)
+    await waitUntil { bar.items?.map { $0.title ?? "" } == iconTitles }
+    XCTAssertTrue(tabController(in: host) === tabs)
+    XCTAssertEqual(bar.items?.map { $0.title ?? "" }, iconTitles)
+    XCTAssertTrue(bar.selectedItem === bar.items?.last)
+    XCTAssertEqual(model.selectedTab, .system)
+  }
+
   func testMainTabBarSelectsRecommendationOnExternalOpenAndAfterReturningToRoot() async throws {
     let service = makeService()
     let model = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     model.selectedTab = .explore
     // 会话准备期间使用正式 Tab 树，不启动页面请求。
-    let host = TopShelfFocusTestHost(rootView: MainContentView(viewModel: model, apiService: model.sessionManager.current).environmentObject(model.sessionManager.current)
-      .environment(\.scenePhase, .active))
+    func root(_ phase: ScenePhase) -> some View {
+      MainContentView(viewModel: model, apiService: service, voiceOverEnabled: false)
+        .environmentObject(service)
+        .environment(\.scenePhase, phase)
+    }
+    let host = TopShelfFocusTestHost(rootView: root(.active))
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previousKeyWindow = scene.windows.first(where: \.isKeyWindow)
     let window = UIWindow(windowScene: scene)
@@ -223,10 +285,6 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
       previousKeyWindow?.makeKey()
     }
     try await Task.sleep(for: .milliseconds(400))
-    func tabController(in controller: UIViewController) -> UITabBarController? {
-      if let tabs = controller as? UITabBarController { return tabs }
-      return controller.children.compactMap { tabController(in: $0) }.first
-    }
     let tabs = try XCTUnwrap(tabController(in: host))
     let items = try XCTUnwrap(tabs.tabBar.items)
     XCTAssertEqual(items.map { $0.title ?? "" }, ["", "媒体库", "推荐", "探索", ""])
@@ -247,13 +305,13 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     focusSystem.updateFocusIfNeeded()
     try await Task.sleep(for: .milliseconds(200))
     XCTAssertTrue(focusTarget.isFocused, "外部入口前焦点必须位于内容内：\(UIFocusDebugger.checkFocusability(for: focusTarget))")
-    host.rootView = MainContentView(viewModel: model, apiService: model.sessionManager.current).environmentObject(model.sessionManager.current).environment(\.scenePhase, .background)
+    host.rootView = root(.background)
     try await Task.sleep(for: .milliseconds(100))
     let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload()))
     var transaction = Transaction()
     transaction.disablesAnimations = true
     withTransaction(transaction) { _ = model.acceptTopShelfRoute(route) }
-    host.rootView = MainContentView(viewModel: model, apiService: model.sessionManager.current).environmentObject(model.sessionManager.current).environment(\.scenePhase, .active)
+    host.rootView = root(.active)
     try await Task.sleep(for: .milliseconds(500))
     XCTAssertTrue(tabController(in: host) === tabs, "外部打开保留 Tab 容器和其他页面")
     XCTAssertEqual(tabs.selectedTab?.title, "推荐")
@@ -472,10 +530,6 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
       if coldStart && attempt == 0 {
         try await Task.sleep(for: .milliseconds(200))
         TopShelfLaunchURLProtocol.releaseCurrentUser(fullPermissions: true)
-      }
-      func tabController(in controller: UIViewController) -> UITabBarController? {
-        if let tabs = controller as? UITabBarController { return tabs }
-        return controller.children.compactMap { tabController(in: $0) }.first
       }
       func presentationChecks(in controller: UIViewController) -> [PresentationReadyAction.Controller] {
         (controller as? PresentationReadyAction.Controller).map { [$0] }
@@ -959,8 +1013,8 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
   func testTabWriteBackDuringOpeningKeepsRouteUntilHandoffFinishes() async throws {
     let service = makeService()
     let model = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
-    let host = UIHostingController(rootView: MainContentView(viewModel: model, apiService: model.sessionManager.current).environmentObject(model.sessionManager.current)
-      .environment(\.scenePhase, .active))
+    let host = UIHostingController(rootView: MainContentView(viewModel: model, apiService: service, voiceOverEnabled: false)
+      .environmentObject(service).environment(\.scenePhase, .active))
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previousKeyWindow = scene.windows.first(where: \.isKeyWindow)
     let window = UIWindow(windowScene: scene)
@@ -1685,6 +1739,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
       PendingTopShelfRoute(
         payload: payload()))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+    XCTAssertEqual(viewModel.selectedTab, .recommend)
 
     service.replaceSessionForTesting(
       baseURL: service.baseURL, token: "launch-token",
@@ -1694,6 +1749,8 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
         user_id: 901, user_name: "launch-user", avatar: nil))
     await settleMainQueue()
 
+    XCTAssertEqual(viewModel.visibleTabs.first, .search)
+    XCTAssertEqual(viewModel.selectedTab, .home, "目标标签暂不可见时应回到媒体库")
     XCTAssertEqual(viewModel.recommendNavigation.path.count, 0, "目标 Tab 不可见时不能入栈")
     XCTAssertTrue(viewModel.needsTopShelfResume)
     XCTAssertTrue(viewModel.isOpeningTopShelf)
