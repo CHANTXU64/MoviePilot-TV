@@ -87,7 +87,7 @@ final class EpisodeEntryTests: XCTestCase {
     // 缺编号是 MoviePilot 的集列表没给，重新检查只会再读一遍服务器，按了不会有变化。
     let unidentified = entry(.unidentifiable(.missingEpisodeID)).panel
     XCTAssertEqual(unidentified.buttons, [.trialUnavailable(isRetry: false)])
-    XCTAssertNil(unidentified.defaultButtonIndex, "没有能按的按钮，焦点给简介")
+    XCTAssertEqual(unidentified.defaultButtonIndex, 0, "只有用不了的「试看」时焦点也给它，按下说明原因")
     XCTAssertNil(entry(.failed("连不上")).cardStatus, "读取失败在行头提示一次，不盖在每张卡上")
     XCTAssertEqual(entry(.unidentifiable(.missingEpisodeID)).cardStatus, .attention)
   }
@@ -146,7 +146,7 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertEqual(unsupported.menuActions, [.details])
     XCTAssertEqual(unsupported.panel.buttons, [.trialUnavailable(isRetry: false)])
     XCTAssertEqual(unsupported.panel.trialNote, "试看需要 MoviePilot v3.2.10 或更高版本")
-    XCTAssertNil(unsupported.panel.defaultButtonIndex, "没有能按的按钮，焦点给简介")
+    XCTAssertEqual(unsupported.panel.defaultButtonIndex, 0, "只有用不了的「试看」时焦点也给它，按下说明原因")
     XCTAssertEqual(unsupported.panel.message, EpisodeAvailability.notOnServerMessage)
 
     let unaired = entry(.notOnServer, block: .notAired("2099-01-01"))

@@ -323,7 +323,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     case play
     /// `isRetry` 时按钮写「重新试看」：上一次试看已经结束或没发起成功。
     case startTrial(isRetry: Bool)
-    /// 现在不能试看：按钮照样显示、但不能按，让用户知道有这个功能。原因在面板说明或 `Panel.trialNote` 里。
+    /// 现在不能试看：按钮照样显示、也能聚焦，让用户知道有这个功能；按下只高亮原因。原因在面板说明或 `Panel.trialNote` 里。
     case trialUnavailable(isRetry: Bool)
     case cancelTrial(subscriptionID: Int)
     /// 重新查这一集能不能播。
@@ -378,8 +378,8 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
         trialNote: trialNote)
     }
 
-    /// 打开面板时默认聚焦的按钮：第一个能按的。都不能按时为 nil，焦点给简介。
-    var defaultButtonIndex: Int? { buttons.firstIndex(where: \.isEnabled) }
+    /// 打开面板时默认聚焦的按钮：第一个能用的，都用不了时是第一个（按下会高亮原因）。没有按钮时为 nil，焦点给简介。
+    var defaultButtonIndex: Int? { buttons.firstIndex(where: \.isEnabled) ?? buttons.indices.first }
 
     /// 拼成一句的说明（读屏、测试用）。
     var message: String? { headline.map { StatusText(headline: $0, detail: detail).joined } }

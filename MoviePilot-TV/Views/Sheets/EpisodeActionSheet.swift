@@ -85,6 +85,8 @@ struct EpisodeActionSheet: View {
   @State private var saving: EpisodeFileCandidate?
   @State private var awaitingUpdate: EpisodeFileCandidate?
   @State private var problem: String?
+  /// 按下用不了的「试看」的次数，每按一次高亮一次原因。
+  @State private var reasonHighlights = 0
 
   private func panelCandidate(_ file: EpisodeFileCandidate) -> EpisodeFileCandidate {
     file.forPanel(isDefault: file.id == candidates.first?.id && entry.uncertainMatch?.match.acceptsCardPlayback == true)
@@ -138,7 +140,7 @@ struct EpisodeActionSheet: View {
     ReadingSheet(
       title: episode.cardTitle, blocks: Self.blocks(for: episode),
       // 能播时一打开就用大一号的，文件信息读到后面板不再变大。
-      focusesBodyByDefault: panel.defaultButtonIndex == nil, size: entry.offersPlayback ? .standard : .compact,
+      focusesBodyByDefault: panel.defaultButtonIndex == nil, size: entry.offersPlayback ? .expanded : .compact,
       minimumReadingHeight: entry.offersPlayback ? 160 : nil
     ) {
       sidebar(panel)
@@ -293,7 +295,7 @@ struct EpisodeActionSheet: View {
           if case .trialUnavailable = button, let note = panel.trialNote {
             Text(note)
               .font(.caption)
-              .foregroundStyle(.secondary)
+              .modifier(HighlightedReason(trigger: reasonHighlights))
               .frame(maxWidth: .infinity, alignment: .leading)
               .fixedSize(horizontal: false, vertical: true)
           }
@@ -315,7 +317,8 @@ struct EpisodeActionSheet: View {
       if let detail = panel.detail {
         Text(detail)
           .font(.caption)
-          .foregroundStyle(.secondary)
+          // 「试看」下面没有另写原因时，原因就在这里。
+          .modifier(HighlightedReason(trigger: panel.trialNote == nil ? reasonHighlights : 0))
           .fixedSize(horizontal: false, vertical: true)
       }
       if current?.isManualOnly == true {
@@ -397,13 +400,36 @@ struct EpisodeActionSheet: View {
     }
     return SheetActionButton(
       title: title, systemImage: systemImage, loadingTitle: loadingTitle, isLoading: isLoading,
-      isDisabled: !button.isEnabled || saving != nil || (button == .play && !canPlay)
+      isDisabled: saving != nil || (button == .play && !canPlay)
     ) {
+      guard button.isEnabled else {
+        reasonHighlights += 1
+        UIAccessibility.post(notification: .announcement, argument: selectedPanel.trialNote ?? selectedPanel.detail)
+        return
+      }
       guard button != .play || canPlay else { return }
       let pick = activeFile?.pick
       let explicit = chosen != nil || current?.isManualOnly == true
       onAction(button, pick, explicit ? current : nil)
     }
+    // 用不了的按钮仍能聚焦，没聚焦时调暗。
+    .opacity(button.isEnabled || focusedButton == index ? 1 : 0.5)
     .focused($focusedButton, equals: index)
+  }
+}
+
+/// 次要颜色的原因说明，`trigger` 变化时亮一下再暗回去。
+private struct HighlightedReason: ViewModifier {
+  let trigger: Int
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  func body(content: Content) -> some View {
+    content.phaseAnimator([false, true], trigger: trigger) { text, isLit in
+      text
+        .foregroundStyle(isLit ? Color.primary : Color.secondary)
+        .scaleEffect(isLit && !reduceMotion ? 1.05 : 1, anchor: .leading)
+    } animation: { isLit in
+      isLit ? .easeOut(duration: 0.15) : .easeInOut(duration: 0.5).delay(1.2)
+    }
   }
 }

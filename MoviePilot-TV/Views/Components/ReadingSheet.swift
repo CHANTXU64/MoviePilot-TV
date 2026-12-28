@@ -287,14 +287,16 @@ nonisolated struct ReadingSheetSize: Equatable, Sendable {
   static let standard = ReadingSheetSize(width: ReadingSheetLayout.sheetWidth, height: ReadingSheetLayout.sheetHeight)
   /// 内容少的两栏面板（单集面板：简介通常就几行），小一号，不在屏幕中间留一大片空。
   static let compact = ReadingSheetSize(width: 1200, height: 720)
+  /// 右栏底部还有文件和选轨的单集面板，大一号：音频和字幕并排时各占半行，窄了放不下格式和码率。
+  static let expanded = ReadingSheetSize(width: 1680, height: 960)
 }
 
-/// 统一的阅读型 Sheet：默认 1500×900（内容少的可以用 `ReadingSheetSize.compact`），内边距 72/64，
+/// 统一的阅读型 Sheet：默认 1500×900（其他尺寸见 `ReadingSheetSize`），内边距 72/64，
 /// 标题 `.title3` 不限行数，正文 `.body` 默认行距。
 ///
 /// 单栏是「标题 + 正文」；传入左栏时变成两栏，标题与正文在右栏。正文按
 /// `ReadingSheetLayout.chunks` 分成焦点停靠块（关闭焦点高亮），默认焦点在第一块；左栏有主操作按钮时
-/// 传 `focusesBodyByDefault: false`，由左栏自己指定默认焦点。遥控器返回键关闭。
+/// 传 `focusesBodyByDefault: false`，由左栏自己指定默认焦点，正文放得下时不接焦点。遥控器返回键关闭。
 ///
 /// `footer` 固定在右栏底部，不跟正文滚动：正文很短或很长时都看得到。
 struct ReadingSheet<Sidebar: View, Footer: View>: View {
@@ -309,6 +311,12 @@ struct ReadingSheet<Sidebar: View, Footer: View>: View {
   private var minimumReadingHeight: CGFloat?
 
   @FocusState private var focusedChunkIndex: Int?
+  @State private var bodyOverflows = false
+  @Environment(\.accessibilityVoiceOverEnabled) private var isVoiceOverOn
+
+  /// 正文接焦点只为往下翻，而且不画高亮。左栏有按钮、正文又放得下时不接，否则焦点移上去就像消失了。
+  /// 开着旁白时始终能停，才读得到正文。
+  private var stopsReading: Bool { focusesBodyByDefault || bodyOverflows || isVoiceOverOn }
 
   init(
     title: String?,
@@ -391,7 +399,7 @@ struct ReadingSheet<Sidebar: View, Footer: View>: View {
           }
           .frame(maxWidth: .infinity, alignment: .leading)
           .contentShape(Rectangle())
-          .focusable()
+          .focusable(stopsReading)
           .focusEffectDisabled()
           .focused($focusedChunkIndex, equals: chunkIndex)
           .accessibilityElement(children: .combine)
@@ -401,6 +409,11 @@ struct ReadingSheet<Sidebar: View, Footer: View>: View {
       .padding(.trailing, ReadingSheetLayout.scrollTrailingPadding)
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    .onScrollGeometryChange(for: Bool.self) {
+      $0.contentSize.height > $0.containerSize.height
+    } action: { _, overflows in
+      bodyOverflows = overflows
+    }
   }
 
   private static func chunks(

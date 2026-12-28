@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// 单集面板右栏底部：这一集会播的文件的视频、音频和字幕。每行写当前的选择和它的参数，
-/// 有得选时整行是一个菜单按钮，没得选时只显示。
+/// 单集面板右栏底部：这一集会播的文件的视频、音频和字幕，视频占一行，音频和字幕并排。每格写当前的选择和它的参数，
+/// 有得选时整格是一个菜单按钮，没得选时只显示。
 struct EpisodeFileSection: View {
   @Binding var selection: EpisodeFileSelection
 
@@ -29,10 +29,12 @@ struct EpisodeFileSection: View {
         Text("媒体服务器的版本编号无法区分这份文件，请在播放时选择音轨和字幕。")
           .font(.caption).foregroundStyle(.secondary)
       }
-      Group {
+      HStack(spacing: 20) {
         audioRow
         subtitleRow
       }
+      // 两格取同样的高度，字幕关闭、没有说明文字时也不会矮一截。
+      .fixedSize(horizontal: false, vertical: true)
       .disabled(!selection.canPickTracks)
     }
     .applySheetStyles()
@@ -151,6 +153,6 @@ struct EpisodeFileRowLabel: View {
           .accessibilityHidden(true)
       }
     }
-    .frame(maxWidth: .infinity, alignment: .leading)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
   }
 }

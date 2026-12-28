@@ -569,6 +569,49 @@ final class EpisodeFileSelectionTests: XCTestCase {
     return try XCTUnwrap(measurement.viewport)
   }
 
+  func testOverviewTakesFocusOnlyWhenItScrolls() async throws {
+    let short = try await focusStops(overview: "简介")
+    XCTAssertEqual(short, 1, "正文不画焦点高亮，放得下时还接焦点，焦点移上去就像消失了")
+    let long = try await focusStops(overview: String(repeating: "很长的简介。", count: 300))
+    XCTAssertGreaterThan(long, 1, "放不下时要能停在正文上往下翻")
+  }
+
+  func testUnavailableTrialStillTakesFocus() async throws {
+    let sheet = EpisodeActionSheet(
+      episode: MoviePilotEpisode(TmdbEpisode(id: 101, episodeNumber: 1), season: 1, index: 0), seriesTitle: "剧名",
+      entry: EpisodeEntry(availability: .notOnServer, trialBlock: .unsupported("试看需要管理员账号")),
+      isCancellingTrial: false, isRechecking: false, candidates: [], loadFile: { _ in nil },
+      onRemember: { _ in }, onAction: { _, _, _ in })
+    let stops = try await focusStops(in: sheet)
+    XCTAssertEqual(stops, 1, "用不了的「试看」也要能聚焦，按下才能提示原因")
+  }
+
+  private func focusStops(overview: String) async throws -> Int {
+    try await focusStops(in: ReadingSheet(
+      title: "单集标题", blocks: [ReadingBlock(overview)], focusesBodyByDefault: false
+    ) {
+      Button("播放") {}
+    } footer: {
+      EmptyView()
+    })
+  }
+
+  private func focusStops(in sheet: some View) async throws -> Int {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = UIHostingController(rootView: sheet)
+    window.makeKeyAndVisible()
+    defer { window.isHidden = true; previous?.makeKey() }
+    try await Task.sleep(for: .seconds(1))
+    func stops(in container: any UIFocusItemContainer) -> Int {
+      container.focusItems(in: container.coordinateSpace.bounds).reduce(0) { count, item in
+        count + (item.canBecomeFocused ? 1 : 0) + (item.focusItemContainer.map(stops) ?? 0)
+      }
+    }
+    return stops(in: try XCTUnwrap(window.rootViewController?.view.focusItemContainer))
+  }
+
   func testPanelSurvivesLosingTheFileWhileOpen() async throws {
     @MainActor final class Model: ObservableObject {
       @Published var availability = EpisodeAvailability.playable(server: "emby")
