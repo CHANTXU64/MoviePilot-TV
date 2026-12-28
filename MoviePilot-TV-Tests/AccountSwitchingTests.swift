@@ -2959,19 +2959,29 @@ extension AccountSwitchingTests {
   }
 
   func testMemberDiscEpisodeOnlyReadsExactSourceAndChecksSeriesSidecar() async throws {
+    try await checkMemberEpisodeDisc(tvdbOnly: false)
+  }
+
+  func testMemberDiscEpisodeUsesKnownTMDBToVetoWhenSeriesOnlyHasTVDB() async throws {
+    try await checkMemberEpisodeDisc(tvdbOnly: true)
+  }
+
+  private func checkMemberEpisodeDisc(tvdbOnly: Bool) async throws {
     let manager = launch()
     defer { manager.current.invalidate() }
     let (app, _, connection) = try await memberPlayback(manager)
     let scope = app.serverPoolForTesting.scope
-    let show = try XCTUnwrap(DiscPath("/data/shows/Example (2016) {tmdb-100}"))
+    let suffix = tvdbOnly ? "" : " {tmdb-100}"
+    let show = try XCTUnwrap(DiscPath("/data/shows/Example (2016)" + suffix))
     let season = try XCTUnwrap(show.child("Season 04 (2026)"))
     let root = try XCTUnwrap(season.child("DISC1"))
     let other = try XCTUnwrap(season.child("DISC2"))
     let bdmv = try await stubMemberDisc(root)
     await stub.respond("/storage/directories", json: #"[{"library_storage":"local","library_path":"/data/shows"}]"#)
     await stub.respond("/storage/agent/list", status: 403)
+    let provider = tvdbOnly ? #"{"Tvdb":"321"}"# : #"{"Tmdb":"100"}"#
     await stub.respond("/Users/personal/Items/s1", json:
-      #"{"Id":"s1","Name":"Example","Type":"Series","PremiereDate":"2016-04-01","ProviderIds":{"Tmdb":"100"}}"#)
+      #"{"Id":"s1","Name":"Example","Type":"Series","PremiereDate":"2016-04-01","ProviderIds":\#(provider)}"#)
     await stub.respond("/Users/personal/Items/e1", json:
       #"{"Id":"e1","Type":"Episode","SeriesId":"s1","ParentIndexNumber":4,"IndexNumber":6,"ProviderIds":{"Tmdb":"777"}}"#)
     await stub.respond("/Items/e1/PlaybackInfo", json:
@@ -2979,10 +2989,18 @@ extension AccountSwitchingTests {
     let fresh = try await connection.item(id: "e1", timeout: nil)
     let versions = try await connection.playbackVersions(for: XCTUnwrap(fresh), isPlayback: true)
     let version = try versions.select(.automatic).version
+    let context = try XCTUnwrap(EpisodePlaybackContext(
+      media: MediaInfo(tmdb_id: 100, tvdb_id: 321, source: "themoviedb", media_id: "100", title: "Example", type: "电视剧"),
+      episodeGroup: nil, seasons: [4], libraryItem: MediaServerItemRef(itemID: "s1", server: "Living")))
+    let episode = MoviePilotEpisode(TmdbEpisode(id: 777, episodeNumber: 6), season: 4, index: 5)
+    let queued = QueuedEpisode(context: context, episode: episode, seasonEpisodes: [episode])
+    let item = try await connection.item(id: "s1", timeout: nil)
+    XCTAssertEqual(context.verifiesCopy(try XCTUnwrap(item)), true)
     let movie = DiscFileItem(storage: "local", path: show.value + "/movie.nfo", type: "file", name: "movie.nfo", size: 8)
     let cases: [(String?, Bool)] = [
       (nil, true), ("<title>Example</title>", true), ("<tmdbid>100</tmdbid>", true),
-      ("<tmdbid>777</tmdbid>", false), ("<imdbid>0</imdbid><tmdbid>999</tmdbid>", false)
+      ("<tmdbid>777</tmdbid>", false), ("<imdbid>0</imdbid><tmdbid>999</tmdbid>", false),
+      ("<tvdbid>999</tvdbid>", !tvdbOnly), ("<tmdbid>999</tmdbid>", false)
     ]
     for (metadata, shouldRead) in cases {
       let xml = Data("<tvshow>\(metadata ?? "")</tvshow>".utf8)
@@ -2996,13 +3014,13 @@ extension AccountSwitchingTests {
       let before = await stub.calls(under: "/storage/download").count
       // 模拟服务器在打开播放列表时返回 403，身份冲突必须更早停止。
       _ = try? await VerifiedPlaybackTarget.episodeDisc(version, connection: connection, scope: scope,
-        queued: nil, host: .player, fromQueue: false)
+        queued: tvdbOnly ? queued : nil, host: .player, fromQueue: false)
       let paths = await stub.discRequests.dropFirst(start)
       let downloads = await stub.calls(under: "/storage/download").count
       XCTAssertTrue(paths.contains(show.value + "/"))
       XCTAssertEqual(downloads - before, metadata == nil ? 0 : 1)
       XCTAssertEqual(paths.contains(file.path), metadata != nil)
-      XCTAssertEqual(paths.contains { $0.hasPrefix(bdmv.value + "/") && $0 != bdmv.value + "/" }, shouldRead)
+      XCTAssertEqual(paths.contains { $0.hasPrefix(bdmv.value + "/") && $0 != bdmv.value + "/" }, shouldRead, "metadata=\(metadata ?? "-"), paths=\(paths)")
       XCTAssertFalse(paths.contains { $0.hasPrefix(other.value) || $0 == movie.path || $0 == "/data/shows/" })
     }
     let unverified = await stub.calls(under: "/storage/list")

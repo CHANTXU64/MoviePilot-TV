@@ -34293,6 +34293,69 @@ extension PlaybackCoordinatorTests {
     }
   }
 
+  func testBluRayQueuedEpisodeWithTVDBOnlySeriesChecksExpectedTMDB() async throws {
+    try await checkTVDBSeriesDisc(source: "/library/长风渡/Season 02/DISC1")
+    try await checkTVDBSeriesDisc(source: "/mount/library/长风渡/Season 02/DISC1")
+  }
+
+  func testBluRaySeriesHistoryCannotRestoreDiscRejectedByDetailTMDB() async throws {
+    // 先证明整理记录单独能找回此盘，再让相同记录指回精确路径已排除的盘。
+    try await checkTVDBSeriesDisc(source: "/missing/DISC1", history: true)
+    try await checkTVDBSeriesDisc(source: "/library/长风渡/Season 02/DISC1", history: true)
+  }
+
+  func testBluRayDetailTMDBAloneCannotVerifyTVDBSeriesDisc() async throws {
+    try await checkTVDBSeriesDisc(source: "/missing/DISC1", history: true, onlyDetailID: true)
+  }
+
+  private func checkTVDBSeriesDisc(source: String, history: Bool = false, onlyDetailID: Bool = false) async throws {
+    let show = #"{"Id":"s1","Type":"Series","Name":"长风渡","ProviderIds":{"Tvdb":"321"}}"#
+    let context = try XCTUnwrap(EpisodePlaybackContext(
+      media: MediaInfo(tmdb_id: 100, tvdb_id: 321, source: "themoviedb", media_id: "100", title: "长风渡", type: "电视剧"),
+      episodeGroup: nil, seasons: [1, 2], libraryItem: MediaServerItemRef(itemID: "s1", server: "emby")))
+    let list = try defaultSeason2Episodes()
+    let queued = QueuedEpisode(context: context, episode: list[1], seasonEpisodes: list)
+    for id in [100, 999] {
+      PlaybackURLProtocol.stub.reset()
+      configureDefaultOrderLibrary()
+      backendVersion = "v3.3.9"
+      let root = try stubAutomaticFolder(["长风渡", "Season 02", "DISC1"])
+      let parent = "/library/长风渡"
+      let historySource = onlyDetailID ? "themoviedb" : "tvdb"
+      let historyID = onlyDetailID ? 100 : 321
+      let filePath = parent + "/tvshow.nfo"
+      let xml = "<tvshow><tmdbid>\(id)</tmdbid></tvshow>"
+      let file = DiscFileItem(storage: "local", path: filePath, type: "file", name: "tvshow.nfo",
+        size: Int64(xml.utf8.count))
+      let listing = try JSONEncoder().encode([DiscFileItem.directory(XCTUnwrap(DiscPath(parent + "/Season 02"))), file])
+      let exact = try JSONEncoder().encode([file])
+      PlaybackURLProtocol.stub.configure {
+        $0.discListings[parent + "/"] = (200, String(decoding: listing, as: UTF8.self))
+        $0.discListings[filePath] = (200, String(decoding: exact, as: UTF8.self))
+        $0.nfoFiles[filePath] = xml
+        if history {
+          $0.transferHistory = #"[{"id":1,"status":true,"type":"电视剧","media_source":"\#(historySource)","media_id":"\#(historyID)","seasons":"S02","src":"/old/Show.S02E03","dest_storage":"local","dest":"\#(root.value)/"}]"#
+        }
+        $0.items["\(Self.lan)|s1"] = show
+        $0.providerSearch = ["\(Self.lan)|tvdb.321": show]
+        $0.items["\(Self.lan)|e-s2e3"] = #"{"Id":"e-s2e3","Type":"Episode","SeriesId":"s1","ParentIndexNumber":2,"IndexNumber":3,"ProviderIds":{"Tmdb":"555"},"RunTimeTicks":36000000000}"#
+        $0.playbackInfo = #"{"PlaySessionId":"ps","MediaSources":[{"Id":"disc","Container":"mpegts","Protocol":"File","Path":"\#(source)","VideoType":"BluRay","RunTimeTicks":36000000000}]}"#
+      }
+      let app = makeCoordinator(makeService())
+      defer { app.endCurrentSession() }
+      await run(app, .episode(queued, accepting: .confirmedOnly))
+      let requests = PlaybackURLProtocol.stub.requests()
+      let folders = requests.filter { $0.url.path.hasSuffix("/storage/list") }
+        .compactMap { try? JSONDecoder().decode(DiscFileItem.self, from: $0.body).path }
+      XCTAssertTrue(requests.contains { $0.url.path.hasSuffix("/storage/download") }, "未读整剧 NFO，id=\(id)")
+      if history && (source != root.value || id == 999) {
+        XCTAssertTrue(requests.contains { $0.url.path.hasSuffix("/history/transfer") })
+      }
+      let opened = folders.contains { $0.hasPrefix(root.value + "/BDMV/") && $0 != root.value + "/BDMV/" }
+      XCTAssertEqual(opened, id == 100 && !onlyDetailID, "source=\(source), history=\(history), id=\(id), \(folders)")
+    }
+  }
+
   func testBluRaySeasonYearIsIndependentOfSeriesPremiereYear() async throws {
     for name in ["Season 04", "Season 04 (2026)"] {
       PlaybackURLProtocol.stub.reset()

@@ -105,10 +105,10 @@ final class VerifiedPlaybackTarget {
   private(set) var episodeSelector: DiscEpisodeSelector?
 
   fileprivate static func local(work: DiscWork, episode: MoviePilotEpisode?, connection: DiscLibraryConnection,
-    scope: PlaybackScope) -> VerifiedPlaybackTarget {
+    scope: PlaybackScope, additionalIDs: [String: String] = [:]) -> VerifiedPlaybackTarget {
     let item = work.item(for: episode)
     let target = VerifiedPlaybackTarget(scope: scope, connection: connection, version: PlaybackVersion(discOnly: item),
-      item: item, ids: work.ids, additionalIDs: [:], explicit: false, pickerHost: .player, memoryKey: nil, offersOriginal: false)
+      item: item, ids: work.ids, additionalIDs: additionalIDs, explicit: false, pickerHost: .player, memoryKey: nil, offersOriginal: false)
     target.work = work
     return target
   }
@@ -212,11 +212,16 @@ final class VerifiedPlaybackTarget {
     let series = await PlaybackMetadataLookup.seriesItem(for: item, on: connection, scope: scope)
     try scope.check()
     let ids = series?.externalIDs ?? [:]
-    if let series, let queued, queued.context.verifiesCopy(series) == false { throw DiscError.changed }
+    let verifiedCopy = series.flatMap { queued?.context.verifiesCopy($0) }
+    guard verifiedCopy != false else { throw DiscError.changed }
+    let work = series.flatMap { DiscWork(series: $0, season: item.seasonNumber ?? season, group: queued?.context.episodeGroup) }
+    // 只有已核实的同剧副本才能用详情页编号排除错盘。补充编号不参与认领原盘或授权代读。
+    let expected = verifiedCopy == true ? queued?.context.expected : nil
+    let additional = expected?.externalIDs.filter { work?.ids[$0.key] == nil } ?? [:]
     let target = Self(scope: scope, connection: connection, version: version, item: item, ids: ids,
-      additionalIDs: [:], explicit: false, pickerHost: host, memoryKey: nil, offersOriginal: true)
+      additionalIDs: additional, explicit: false, pickerHost: host, memoryKey: nil, offersOriginal: true)
     try await target.verifySelection(on: item)
-    target.work = series.flatMap { DiscWork(series: $0, season: item.seasonNumber ?? season, group: queued?.context.episodeGroup) }
+    target.work = work
     let path = DiscPath.root(version.source.discHint.path, directory: true)
     let range = DiscEpisodeRange.forSource(item, name: version.source.name, path: path, season: season,
       grouped: queued?.context.episodeGroup != nil)
@@ -244,7 +249,7 @@ final class VerifiedPlaybackTarget {
         }
       }
       guard let series, let work = DiscWork(series: series, season: season, group: queued?.context.episodeGroup) else { return nil }
-      let inventory = try await MoviePilotDiscLocator.inventory(work, scope: scope)
+      let inventory = try await MoviePilotDiscLocator.inventory(work, scope: scope, additionalIDs: target.additionalIDs)
       let entries = inventory.entries.filter { entry in
         entry.verified && (entry.range?.numbers.contains(number) ?? false) &&
           !version.source.discEdition.conflicts(with: DiscEdition(entry.root.editionLabel))
@@ -471,10 +476,12 @@ struct MoviePilotDiscLocator {
   }
 
   /// 后台只枚举目录并核实原盘标志。不能将用于预览的读取器、凭据或旧目录清单带到播放时。
-  static func inventory(_ work: DiscWork, scope: PlaybackScope) async throws -> DiscInventory {
+  static func inventory(_ work: DiscWork, scope: PlaybackScope,
+    additionalIDs: [String: String] = [:]) async throws -> DiscInventory {
     guard let api = scope.apiService, api.canReadLocalDisc else { throw DiscError.unavailable }
     let connection = try DiscLibraryConnection(scope: scope)
-    let target = VerifiedPlaybackTarget.local(work: work, episode: nil, connection: connection, scope: scope)
+    let target = VerifiedPlaybackTarget.local(work: work, episode: nil, connection: connection, scope: scope,
+      additionalIDs: additionalIDs)
     let access = DiscAccess(api: api, owner: api, target: target, proxy: nil, shared: [],
       settings: api.verifiedDiscSettings, verify: {})
     let libraries = try await access.nfoLibraries()
@@ -485,7 +492,7 @@ struct MoviePilotDiscLocator {
         let records = try await records(for: work, scope: scope, api: api)
         history = records.compactMap { row in
           guard let root = row.root, row.matches(ids: work.ids, title: work.titles.first,
-            year: work.year, allowTitle: true, mediaType: work.type),
+            year: work.year, allowTitle: true, additionalIDs: target.additionalIDs, mediaType: work.type),
             libraries.contains(where: { root.inside($0) }) else { return nil }
           var range: DiscEpisodeRange?
           if let season = work.season {
