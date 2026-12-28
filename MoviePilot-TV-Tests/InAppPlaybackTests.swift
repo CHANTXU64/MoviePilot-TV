@@ -6458,6 +6458,37 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(coordinator.session?.startSeconds, 1800)
   }
 
+  func testMovieResumeHintSurvivesWithoutProgressCallback() async throws {
+    configureMovieCopies(b1: 1800)
+    let coordinator = makeCoordinator(makeService())
+    let expected = expectation(tmdb: "222")
+    let target = PlaybackTarget.libraryItem(itemID: "a1", expected: expected, owner: "甲")
+    let list = await coordinator.movieFileOptions(for: target, workTMDBID: 222)
+    let previous = try XCTUnwrap(list?.options.first { $0.id.itemID == "b1" }?.file.target(expected: expected))
+    let release = holdMovieSearch(Self.wan)
+    defer { release() }
+    let result = await coordinator.movieSelection(for: target, resuming: previous, onAvailability: { _ in release() })
+    XCTAssertEqual(result?.target.movieFile?.file, previous.file)
+    XCTAssertEqual(result?.watchState.watchedSeconds, 1800)
+  }
+
+  func testMovieResumeHintBreaksATieOnOneServer() async throws {
+    configureMovieCopies()
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "甲", host: Self.lan))]"
+      $0.providerSearch["\(Self.lan)|tmdb.222"] =
+        Self.movieCopy("a1", position: 1800) + "," + Self.movieCopy("a2", position: 600)
+    }
+    let coordinator = makeCoordinator(makeService())
+    let expected = expectation(tmdb: "222")
+    let target = PlaybackTarget.libraryItem(itemID: "a1", expected: expected, owner: "甲")
+    let list = await coordinator.movieFileOptions(for: target, workTMDBID: 222)
+    let previous = try XCTUnwrap(list?.options.first { $0.id.itemID == "a2" }?.file.target(expected: expected))
+    let result = await coordinator.movieSelection(for: target, resuming: previous, onDecision: { _ in true })
+    XCTAssertEqual(result?.target.movieFile?.file, previous.file)
+    XCTAssertEqual(result?.watchState.watchedSeconds, 600)
+  }
+
   func testMovieHeaderImmediatePlayFreezesFirstFileBeforeLaterResume() async throws {
     let release = holdMovieSearch(Self.wan)
     let service = makeService()

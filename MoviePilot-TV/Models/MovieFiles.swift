@@ -60,8 +60,10 @@ nonisolated struct MovieFile: Equatable, Sendable, Identifiable {
 
   /// 另一台更近的观看记录既可能是续播，也可能是看完。换到已看完的文件，起播时才不会读回旧续播点。
   func improvedResume(in files: [MovieFile]) -> MovieFile? {
-    guard let index = Self.progressIndex(in: files, updating: watchState), files[index].id != id else { return nil }
-    return files[index]
+    // 同服其他副本还在查分卷时，已选文件可能尚未进入整批结果。
+    let candidates = files.contains { $0.id == id } ? files : files + [self]
+    guard let index = Self.progressIndex(in: candidates, updating: watchState), candidates[index].id != id else { return nil }
+    return candidates[index]
   }
 
   private static func progressIndex(in files: [MovieFile], updating current: PlaybackWatchState? = nil) -> Int? {

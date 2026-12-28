@@ -1351,6 +1351,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           current = list.resumeFile(for: resuming)
         }
         if current == nil { _ = try? await reads[firstIndex].completion.wait() }
+        if let current, !compareProgress {
+          let copies = list.options.map(\.file).filter { $0.destination == current.destination }
+          resumed = current.improvedResume(in: copies) ?? current
+        }
         if compareProgress, let onDecision, (try? checkRead()) != nil,
           let first = current ?? list.automatic(in: list.options)?.file {
           // 等待记忆核对或分卷时，其他服务器的续播点可能已经读完。首屏只发布合并后的结果。
@@ -1375,7 +1379,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       // 等旧记录耗尽了时限时，仍比较其他服务器已经核实的进度。
       if finished == nil, compareProgress, resumed == nil, let first = list.automatic(in: list.options)?.file,
         !first.isPreferred, last?.matches(first) != true {
-        resumed = first.improvedResume(in: finishedFiles)
+        let completed = list.options.map(\.file).filter { $0.watchState.completed && !$0.watchState.resumes }
+        let known = Set(finishedFiles.map(\.id))
+        resumed = first.improvedResume(in: finishedFiles + completed.filter { !known.contains($0.id) })
       }
       return (list, resumed)
     }
