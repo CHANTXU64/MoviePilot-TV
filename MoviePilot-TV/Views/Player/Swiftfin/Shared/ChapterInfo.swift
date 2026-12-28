@@ -33,7 +33,9 @@ extension ChapterInfo {
     nonisolated struct FullInfo: Poster {
 
         let chapterInfo: ChapterInfo
-        let displayTitle: String
+        let titleSuffix: String?
+        var displayTitle: String { chapterInfo.displayTitle + (titleSuffix ?? "") }
+
         struct ID: Hashable {
             let partID: String?
             let local: Duration
@@ -56,10 +58,11 @@ extension ChapterInfo {
             chapterInfo: ChapterInfo,
             imageSource: ImageSource? = nil,
             systemImage: String,
-            segment: PlaybackTimeline.Segment?
+            segment: PlaybackTimeline.Segment?,
+            titleSuffix: String?
         ) {
             self.chapterInfo = chapterInfo
-            self.displayTitle = chapterInfo.displayTitle
+            self.titleSuffix = titleSuffix
             self.partID = segment?.id
             self.localStart = chapterInfo.startSeconds ?? .zero
             self.startSeconds = (segment?.start ?? .zero) + localStart

@@ -352,7 +352,9 @@ final class MediaSession {
     guard let timeline else {
       switch PlaybackChapters.resolve(server: server, embedded: embeddedChapters, durationSeconds: runtime?.seconds) {
       case .waitingForPlayer: return .loading
-      case .chapters(let list): return .chapters(ChapterInfo.fullInfo(list, placeholderSymbol: item.chapterPlaceholderSymbol))
+      case .chapters(let list):
+        let number = timelinePartID == nil ? nil : item.activePartIndex + 1
+        return .chapters(ChapterInfo.fullInfo(list, placeholderSymbol: item.chapterPlaceholderSymbol, partNumber: number))
       }
     }
 
@@ -374,7 +376,8 @@ final class MediaSession {
       {
       case .waitingForPlayer: return .loading
       case .chapters(let list):
-        result += ChapterInfo.fullInfo(list, placeholderSymbol: item.chapterPlaceholderSymbol, segment: segment)
+        result += ChapterInfo.fullInfo(
+          list, placeholderSymbol: item.chapterPlaceholderSymbol, partNumber: index + 1, segment: segment)
       }
     }
     item.chapterCache = (timeline, embeddedChapters, language, result)
@@ -395,9 +398,13 @@ final class MediaSession {
     return observedPosition
   }
 
+  private var timelinePartID: String? {
+    guard !session.isPlayingExtra, !session.isPlayingSecondaryTitle else { return nil }
+    return playbackItem?.selectedPartID
+  }
+
   var timeline: PlaybackTimeline? {
-    guard let playbackItem, let id = playbackItem.selectedPartID,
-      !session.isPlayingExtra, !session.isPlayingSecondaryTitle else { return nil }
+    guard let playbackItem, let id = timelinePartID else { return nil }
     return PlaybackTimeline(parts: playbackItem.parts, currentID: id, currentDuration: runtime)
   }
 

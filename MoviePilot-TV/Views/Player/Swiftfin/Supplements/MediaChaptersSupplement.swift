@@ -89,6 +89,7 @@ extension MediaChaptersSupplement: @MainActor VideoPlayerSupplement {
                     currentElementID: supplement.chapterID(at: mediaSession.chapterSeconds),
                     badge: { $0.startSeconds.formatted(.runtime) },
                     title: \.chapterInfo.displayTitle,
+                    titleSuffix: \.titleSuffix,
                     action: select
                 )
             }

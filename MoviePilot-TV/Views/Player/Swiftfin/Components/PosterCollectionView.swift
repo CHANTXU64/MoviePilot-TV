@@ -37,6 +37,7 @@ extension VideoPlayer {
         private let currentElementID: Data.Element.ID?
         private let badge: (Data.Element) -> String?
         private let title: (Data.Element) -> String
+        private let titleSuffix: (Data.Element) -> String?
         private let currentProgress: () -> Double?
         private let action: (Data.Element) -> Void
 
@@ -45,6 +46,7 @@ extension VideoPlayer {
             currentElementID: Data.Element.ID?,
             badge: @escaping (Data.Element) -> String?,
             title: @escaping (Data.Element) -> String,
+            titleSuffix: @escaping (Data.Element) -> String? = { _ in nil },
             currentProgress: @escaping () -> Double? = { nil },
             action: @escaping (Data.Element) -> Void
         ) {
@@ -52,6 +54,7 @@ extension VideoPlayer {
             self.currentElementID = currentElementID
             self.badge = badge
             self.title = title
+            self.titleSuffix = titleSuffix
             self.currentProgress = currentProgress
             self.action = action
         }
@@ -69,6 +72,7 @@ extension VideoPlayer {
                             item: element,
                             badge: badge(element),
                             title: title(element),
+                            titleSuffix: titleSuffix(element),
                             isFocused: focusedID == element.id,
                             isSelected: element.id == currentElementID,
                             selectedProgress: currentProgress,
