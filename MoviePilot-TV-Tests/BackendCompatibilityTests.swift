@@ -999,9 +999,9 @@ final class BackendCompatibilityPermissionBehaviorTests: XCTestCase {
   private func expectedVisibleTabs(for permission: UserPermissionKey) -> [ContentViewModel.Tab] {
     switch permission {
     case .discovery:
-      return [.home, .recommend, .explore, .search, .system]
+      return [.search, .home, .recommend, .explore, .system]
     case .search:
-      return [.home, .search, .system]
+      return [.search, .home, .system]
     case .subscribe:
       return [.home, .subscriptions, .system]
     case .manage:

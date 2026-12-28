@@ -252,6 +252,15 @@ struct MainContentView: View {
 
   var body: some View {
     TabView(selection: $viewModel.selectedTab) {
+      if viewModel.visibleTabs.contains(.search) {
+        Tab(value: ContentViewModel.Tab.search) {
+          if allowsRequests { SearchView(apiService: apiService, isSelected: selectedTab == .search) }
+        } label: {
+          Image(systemName: AppSymbol.search)
+        }
+        .accessibilityLabel("搜索")
+      }
+
       Tab("媒体库", systemImage: AppSymbol.tabHome, value: ContentViewModel.Tab.home) {
         if allowsRequests { HomeView(apiService: apiService, isSelected: selectedTab == .home) }
       }
@@ -283,23 +292,21 @@ struct MainContentView: View {
             onOpenSettings: { viewModel.openSettings(.exploreContent) })
         }
       }
-      if viewModel.visibleTabs.contains(.search) {
-        Tab("搜索", systemImage: AppSymbol.search, value: ContentViewModel.Tab.search) {
-          if allowsRequests { SearchView(apiService: apiService, isSelected: selectedTab == .search) }
-        }
-      }
       if viewModel.visibleTabs.contains(.status) {
         Tab("状态", systemImage: AppSymbol.tabStatus, value: ContentViewModel.Tab.status) {
           if allowsRequests { StatusView(apiService: apiService, isSelected: selectedTab == .status) }
         }
       }
-      Tab("设置", systemImage: AppSymbol.tabSettings, value: ContentViewModel.Tab.system) {
+      Tab(value: ContentViewModel.Tab.system) {
         if allowsRequests {
           SystemView(
             isSelected: selectedTab == .system, apiService: apiService,
             pendingPage: $viewModel.pendingSettingsPage, accountForm: $viewModel.accountForm)
         }
+      } label: {
+        Image(systemName: AppSymbol.tabSettings)
       }
+      .accessibilityLabel("设置")
     }
     .foregroundColor(.primary)
     .onChange(of: initialTopShelfRoute?.id) { _, id in

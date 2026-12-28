@@ -228,7 +228,10 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
       return controller.children.compactMap { tabController(in: $0) }.first
     }
     let tabs = try XCTUnwrap(tabController(in: host))
-    XCTAssertEqual(tabs.tabBar.items?.compactMap(\.title), ["媒体库", "推荐", "探索", "搜索", "设置"])
+    let items = try XCTUnwrap(tabs.tabBar.items)
+    XCTAssertEqual(items.map { $0.title ?? "" }, ["", "媒体库", "推荐", "探索", ""])
+    XCTAssertNotNil(items.first?.image)
+    XCTAssertNotNil(items.last?.image)
     XCTAssertEqual(tabs.selectedTab?.title, "探索")
     XCTAssertEqual(tabs.tabBar.selectedItem?.title, "探索")
     let focusTarget = UIButton(type: .system)

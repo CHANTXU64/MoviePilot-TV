@@ -589,19 +589,18 @@ class ContentViewModel: ObservableObject {
   }
 
   static func visibleTabs(for token: Token?) -> [Tab] {
-    var tabs: [Tab] = [.home]
     let access = AccessPolicy(user: token, version: .unknown)
+    var tabs: [Tab] = access.canSearch ? [.search, .home] : [.home]
     if access.canViewSubscriptions { tabs.append(.subscriptions) }
     if access.canRecommend { tabs.append(.recommend) }
     if access.canExplore { tabs.append(.explore) }
-    if access.canSearch { tabs.append(.search) }
     if access.canViewStatus { tabs.append(.status) }
     tabs.append(.system)
     return tabs
   }
 
   static func resolvedSelectedTab(_ selectedTab: Tab, visibleTabs: [Tab]) -> Tab {
-    visibleTabs.contains(selectedTab) ? selectedTab : (visibleTabs.first ?? .home)
+    visibleTabs.contains(selectedTab) ? selectedTab : .home
   }
 
   func prepareStartupIfNeeded() async {

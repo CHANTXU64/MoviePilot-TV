@@ -2593,6 +2593,19 @@ final class AccountSwitchingTests: XCTestCase {
 
     await stub.resumeHeld()
     try await waitFor { model.canPresentContent && spinner == nil && isInTabBar(focus.focusedItem) }
+    XCTAssertEqual(model.selectedTab, .home)
+    let focused = try XCTUnwrap(focus.focusedItem as? UIView)
+    XCTAssertEqual(focused.accessibilityLabel, "媒体库")
+
+    let barCenterY = focused.convert(focused.bounds, to: window).midY
+    let size = CGSize(width: window.bounds.width, height: barCenterY * 2)
+    let screenshot = UIGraphicsImageRenderer(size: size).image { _ in
+      window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+    }
+    let attachment = XCTAttachment(image: screenshot)
+    attachment.name = "MainTabBar-initial-focus"
+    attachment.lifetime = .keepAlways
+    add(attachment)
   }
 
   private func isInTabBar(_ item: (any UIFocusItem)?) -> Bool {

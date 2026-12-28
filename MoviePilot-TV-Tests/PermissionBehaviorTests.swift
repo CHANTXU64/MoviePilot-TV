@@ -7,11 +7,11 @@ final class PermissionVisibleEntryTests: XCTestCase {
   func testVisibleTabsExposeEntryForEachGrantedPermission() {
     XCTAssertEqual(
       ContentViewModel.visibleTabs(for: permissionBehaviorToken(granted: [.discovery])),
-      [.home, .recommend, .explore, .search, .system]
+      [.search, .home, .recommend, .explore, .system]
     )
     XCTAssertEqual(
       ContentViewModel.visibleTabs(for: permissionBehaviorToken(granted: [.search])),
-      [.home, .search, .system]
+      [.search, .home, .system]
     )
     XCTAssertEqual(
       ContentViewModel.visibleTabs(for: permissionBehaviorToken(granted: [.subscribe])),
