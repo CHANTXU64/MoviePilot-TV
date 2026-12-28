@@ -1118,6 +1118,7 @@ final class AetherPlayer {
   private func handToEngine(_ loadGeneration: UInt64) -> Bool {
     guard generation == loadGeneration else { return false }
     active.isHandedToEngine = true
+    if isOpeningSTRM { updateStartupWait() }
     return true
   }
 
@@ -1979,7 +1980,7 @@ final class AetherPlayer {
     receive(signals.isSessionReady) { player, ready in
       player.active.isSessionReady = ready
       // 引擎可以在同一轮内拆除并重建会话，新画面不能沿用旧会话的截止时间。
-      if !ready { player.cancelStartupWait() }
+      if !ready, !player.isOpeningSTRM { player.cancelStartupWait() }
       player.scheduleUpdate()
     }
     receive(signals.duration) { player, duration in
@@ -2077,7 +2078,10 @@ final class AetherPlayer {
       player.active.hasFirstFrame = ready
       // 引擎载入开头先复位首帧；换光盘标题沿用这次起播的首帧记录（载入已返回过）。
       if !ready, player.active.returnedAt == nil { player.active.firstFrameAt = nil }
-      if ready, player.active.firstFrameAt == nil { player.active.firstFrameAt = .now }
+      if ready {
+        if player.active.firstFrameAt == nil { player.active.firstFrameAt = .now }
+        player.active.videoReader?.didPresentFirstFrame()
+      }
       player.scheduleUpdate()
     }
     receive(signals.activeAudioTrackIndex) { player, id in
@@ -2261,11 +2265,18 @@ final class AetherPlayer {
     scheduleUpdate()
   }
 
-  /// 当前管线就绪后才开始计时。同片重载可以保留首次起播时间，但需要重新等待播放。
+  /// 直链可能已经收到首包，但在打开容器或后续 Range 上停住。首帧前共用一次起播等待。
+  private var isOpeningSTRM: Bool {
+    active.isHandedToEngine && active.payload?.checksSTRMRedirects == true && active.firstFrameAt == nil
+  }
+
   private var isWaitingForPlaybackStart: Bool {
-    guard active.isReturned, active.isSessionReady, !active.isFailureReported,
+    guard !active.isFailureReported,
       !isSeeking, !isAwaitingDisplaySwitch, UIApplication.shared.applicationState == .active
     else { return false }
+    if isOpeningSTRM { return true }
+    // 其他线路和同片重载仍从当前管线就绪后计时。
+    guard active.isReturned, active.isSessionReady else { return false }
     switch status {
     case .playing, .paused: return !active.hasFirstFrame
     // 远端 HLS 可以已有画面但仍在等待 AVPlayer 开始播放，首帧到达不重置这段等待。
@@ -2298,6 +2309,10 @@ final class AetherPlayer {
   private func failStartup(kind: String) {
     // 自动换版还要重新解析地址。先停掉仍在出声的引擎，保留本次载入的编号交给会话处理失败。
     reportFailure(PlaybackFailure(kind: kind, message: kind), generation: generation)
+    if isOpeningSTRM, !active.isReturned {
+      loadTask?.cancel()
+      active.videoReader?.retire()
+    }
     engine?.stop(resetDisplayCriteria: false)
     setStatus(.failed)
   }
