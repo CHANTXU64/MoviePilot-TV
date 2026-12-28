@@ -279,6 +279,44 @@ final class AccountPreferenceMigrationTests: XCTestCase {
     XCTAssertEqual(manager.accountData.searchHistory.terms(for: fallback.key), [])
   }
 
+  func testLocalWatchPositionsReuseRecordingFormatAndDoNotFollowOtherAccounts() throws {
+    let manager = launch()
+    login(manager, id: 1, owner: ownerA)
+    let original = manager.current
+    let account = original.accountData
+    // 与录像分支已有的服务器 → 录像 ID → 秒数和片长一致。
+    let old = ["https://dvr.test": ["12": ["seconds": 200.0, "duration": 2000.0]]]
+    XCTAssertTrue(account.save(old, for: .localWatchPositions))
+    let dvr = LocalWatchPositions(account: account, server: "https://dvr.test")
+    let other = LocalWatchPositions(account: account, server: "https://another.test")
+    XCTAssertEqual(dvr.all["12"]?.fraction, 0.1)
+    XCTAssertTrue(other.all.isEmpty)
+    func progress(_ id: String, _ seconds: Double, completed: Bool = false) -> WatchProgress {
+      WatchProgress(itemID: id, completed: completed, positionSeconds: seconds, durationSeconds: 2000, playedAt: Date())
+    }
+    XCTAssertTrue(dvr.record(progress("13", 300)))
+    XCTAssertTrue(other.record(progress("13", 220)))
+    XCTAssertFalse(dvr.record(progress("13", .nan)))
+    XCTAssertEqual(dvr.all["13"]?.seconds, 300)
+    dvr.removeAll(except: ["12"])
+    XCTAssertNil(dvr.all["13"])
+    XCTAssertEqual(other.all["13"]?.seconds, 220)
+    XCTAssertTrue(dvr.record(progress("12", 1900, completed: true)))
+    XCTAssertTrue(dvr.all.isEmpty)
+    XCTAssertTrue(dvr.record(progress("42", 800)))
+    login(manager, id: 2, owner: ownerA)
+    XCTAssertFalse(dvr.record(progress("42", 1200)))
+    let second = LocalWatchPositions(account: manager.current.accountData, server: dvr.server)
+    XCTAssertTrue(second.all.isEmpty)
+    login(manager, id: 1, owner: ownerA)
+    let restored = LocalWatchPositions(account: manager.current.accountData, server: dvr.server)
+    XCTAssertEqual(restored.all["42"]?.seconds, 800)
+    let profile = try XCTUnwrap(manager.current.profileKey)
+    let row = try XCTUnwrap(manager.store.index.account(profile: profile))
+    XCTAssertTrue(manager.accountData.clearPreferences(for: row))
+    XCTAssertTrue(restored.all.isEmpty)
+  }
+
   func testLivePreferencesResetTogetherAndIgnoreRetiredPages() throws {
     let manager = launch()
     login(manager, id: 1, owner: ownerA)
