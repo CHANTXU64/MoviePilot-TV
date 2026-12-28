@@ -60,7 +60,7 @@ final class GridPreloadDebouncer {
 // MARK: - EquatableView 包装器
 // 当父视图 body 重新求值（如 Paginator 状态变化）时，
 // `.equatable()` 通过稳定列表位置和图片配置短路，跳过 MediaCard 子树的 body 求值。
-// 注意：不在 grid 层使用 @FocusState，避免每次焦点移动触发整个 grid body 重新求值。
+// 注意：grid 的 body 不读 @FocusState 的值，避免每次焦点移动触发整个 grid body 重新求值。
 // 焦点处理保留在 per-card 的 onFocus 回调中（由 MediaCard 内部的 @FocusState 驱动）。
 
 private struct GridCardView: View, Equatable {
@@ -143,6 +143,29 @@ private struct GridCardViewWithMenu<MenuContent: View>: View, Equatable {
 
 // MARK: - PosterGrid
 
+/// 最后一排没排满时，从上一排空位上方往下按，正下方没有卡片，焦点会停住不动。接住后交给最后一张。
+/// 单独成一个视图，焦点每移动一次只重新求值这里。
+struct GridLastRowRedirector: View {
+  @FocusState.Binding var focusedItemID: String?
+  /// 已挂载的卡片，顺序同网格。
+  let itemIDs: [String]
+  let columnCount: Int
+
+  /// 在倒数第二排、正下方没有卡片。
+  static func isAboveGap(index: Int, itemCount: Int, columnCount: Int) -> Bool {
+    index + columnCount >= itemCount && index / columnCount < (itemCount - 1) / columnCount
+  }
+
+  private var isEnabled: Bool {
+    guard let focusedItemID, let index = itemIDs.firstIndex(of: focusedItemID) else { return false }
+    return Self.isAboveGap(index: index, itemCount: itemIDs.count, columnCount: columnCount)
+  }
+
+  var body: some View {
+    FocusRedirector(isEnabled: isEnabled) { focusedItemID = itemIDs.last }
+  }
+}
+
 /// 六列海报墙的骨架：页头、首屏失败与空态、只挂载焦点附近的卡片和图片、触底加载更多。
 /// 卡片的样子、按下和聚焦后做什么由使用方给。`card` 最外层要用 `.equatable()`，网格重新求值时才能跳过没变的卡片。
 struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item.ID == String {
@@ -172,6 +195,8 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
   let card: (Item, Int, @escaping (Bool) -> Void) -> Card
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
 
+  /// 只用来把焦点交给最后一张；body 不读它的值。
+  @FocusState private var focusedItemID: String?
   @StateObject private var domRetention: GridDOMRetentionController
   @StateObject private var imageRetention: GridImageLifecycleController
 
@@ -287,6 +312,7 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
                   isFocused: isFocused
                 )
               }
+              .focused($focusedItemID, equals: item.id)
               .environment(
                 \.gridImageDemandContext,
                 GridImageDemandContext(
@@ -306,6 +332,12 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
           // 页头画在网格上面；第一排聚焦长高后不能钻到页头下面。
           .padding(.top, Self.gridTopInset)
           .padding(.bottom, 20)
+
+          GridLastRowRedirector(
+            focusedItemID: $focusedItemID,
+            itemIDs: Array(currentItemIDs.prefix(retainedItemCount)),
+            columnCount: MediaCard.defaultGridColumns.count
+          )
 
           // 加载更多指示器
           if isLoadingMore && retainedItemCount == items.count {
