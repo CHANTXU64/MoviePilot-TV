@@ -7,7 +7,7 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
 
   /// 这部剧的成功整理记录，按整理时间从新到旧。
   let records: [EpisodeTransferRecord]
-  /// 这种查法读到过的记录编号（含别的剧的），增量读遇到读过的就停。有记录没带编号时为 nil，下次只能从头读。
+  /// 含其他剧的编号，只用于分页对账。编号可能原地更新，不能替代对本剧记录的核对。
   let seenIDs: Set<Int>?
   /// MoviePilot 按这种查法数的总条数，增量读完用它核对中间有没有删掉或改掉的记录。读不到时为 nil，下次只能从头读。
   let total: Int?
@@ -45,7 +45,9 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
     var total: Int?
     var completed = false
 
-    mutating func consume(_ batch: Page, pageSize: Int, tmdbID: Int) -> TransferRecordQuery {
+    mutating func consume(
+      _ batch: Page, pageSize: Int, tmdbID: Int, targets: Set<Target>
+    ) -> TransferRecordQuery {
       if page == 1 { total = batch.total }
       rows += batch.records
       let fresh = TransferRecordQuery(rows: rows, tmdbID: tmdbID, total: total)
@@ -53,13 +55,22 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
         batch.records.contains(where: { $0.id.map(seen.contains) == true }) {
         if let total, let ids = fresh.seenIDs, total >= oldTotal,
           total - oldTotal == ids.subtracting(seen).count {
-          completed = true
-          let kept = old.records.filter { $0.id.map(ids.contains) == false }
-          return TransferRecordQuery(records: fresh.records + kept, seenIDs: seen.union(ids), total: total)
+          let unread = old.records.filter { $0.id.map(ids.contains) == false }
+          if unread.isEmpty {
+            completed = true
+            return TransferRecordQuery(records: fresh.records, seenIDs: seen.union(ids), total: total)
+          }
+          // 后页可能仍有同编号、不同集号的记录。只有不涉及本轮待核对文件时才跳过。
+          // 未核对的旧记录仅由 retainingSingles 留作预览，不给旧快照续期。
+          if Batch.canStop(after: fresh.records, targets: targets, unread: unread) {
+            completed = true
+            return fresh.partial
+          }
+        } else {
+          // 中间发生了删除、替换或总数丢失，重读第一页也计入本轮预算。
+          self = Cursor(previous: nil)
+          return fresh.partial
         }
-        // 中间发生了删除、替换或总数丢失，重读第一页也计入本轮预算。
-        self = Cursor(previous: nil)
-        return fresh.partial
       }
       // 有些服务器按更小的每页上限返回。非空短页不能推翻已知总数。
       let last = batch.records.isEmpty || (total.map { rows.count >= $0 } ?? (batch.records.count < pageSize))
@@ -105,7 +116,35 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
     var order: [String] = []
     var exhausted = false
     var failed = false
+    /// 上次同一完整路径有不同的集号或剧集组。缺页时只保留反证，不用旧记录确认文件。
+    private(set) var unresolvedPaths: Set<String>?
+    var hasUnresolvedConflicts: Bool { unresolvedPaths?.isEmpty == false }
     var complete: Bool { !failed && !exhausted && queries.values.allSatisfy(\.complete) }
+
+    static func conflicts(in records: [EpisodeTransferRecord]) -> Set<String> {
+      var first: [String: EpisodeTransferRecord] = [:]
+      var conflicts = Set<String>()
+      for row in records {
+        guard let path = row.path else { continue }
+        let key = EpisodeFilePath.normalized(path)
+        guard let old = first[key] else { first[key] = row; continue }
+        guard !conflicts.contains(key), row.id == nil || row.id != old.id else { continue }
+        guard let oldPlacement = old.placement else { first[key] = row; continue }
+        if let placement = row.placement, oldPlacement != placement { conflicts.insert(key) }
+      }
+      return conflicts
+    }
+
+    /// 只有完整核对才能撤销已知冲突。普通查询和主动刷新读到一半失败时都要遵守。
+    mutating func preserveConflicts(from previous: Batch?) {
+      guard !complete else { return }
+      var conflicts = Self.conflicts(in: records)
+      if let previous {
+        conflicts.formUnion(previous.unresolvedPaths ?? [])
+        conflicts.formUnion(Self.conflicts(in: previous.records))
+      }
+      if !conflicts.isEmpty { unresolvedPaths = conflicts }
+    }
 
     /// 只补未查完的单集。一次完整查询排除的旧编号在别的关键词下也不能复活。
     func retainingSingles(from previous: Batch) -> Batch {
@@ -130,8 +169,18 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
       return result
     }
 
-    func covers(_ targets: Set<Target>) -> Bool {
-      let records = records
+    func covers(_ targets: Set<Target>, requiringExactPath: Bool = false) -> Bool {
+      Self.covers(targets, records: records, requiringExactPath: requiringExactPath)
+    }
+
+    /// 省略后页和省略后续关键词都要求单集精确命中。后缀匹配的合并集依赖完整历史。
+    static func canStop(after records: [EpisodeTransferRecord], targets: Set<Target>, unread: [EpisodeTransferRecord] = []) -> Bool {
+      guard covers(targets, records: records, requiringExactPath: true) else { return false }
+      return unread.isEmpty || EpisodeFilePath.matches(
+        unread, paths: targets.compactMap { $0.needsRecord ? $0.filePath : nil }).isEmpty
+    }
+
+    private static func covers(_ targets: Set<Target>, records: [EpisodeTransferRecord], requiringExactPath: Bool) -> Bool {
       // 同服所有副本参与消歧，只要求需要整理记录的条目命中。不同服务器共用分页预算。
       let groups = Dictionary(grouping: targets, by: \.server).values.filter { $0.contains(where: \.needsRecord) }
       return !groups.isEmpty && groups.allSatisfy { files in
@@ -139,7 +188,11 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
         guard paths.count == files.count else { return false }
         let matches = EpisodeFilePath.matches(records, paths: paths)
         return zip(files, paths).allSatisfy { file, path in
-          !file.needsRecord || path.match(in: matches)?.placement?.episodes.count == 1
+          let match = path.match(in: matches)
+          // 单集编号只核实首集。该文件还可能靠同一批记录覆盖后面的集。
+          guard file.needsRecord else { return match?.requiresCompleteHistory != true }
+          guard let match, match.placement?.episodes.count == 1 else { return false }
+          return !requiringExactPath || match.rank == .exact
         }
       }
     }
@@ -152,7 +205,7 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
     }
   }
 
-  /// 日常查询的前缀结果足以定位所有单集时停止。主动核对或有多集、歧义时继续查其他标题。
+  /// 前缀已精确覆盖所有单集时停止。跨挂载后缀仍能用于播放，但其他关键词可能有更强的完整路径。
   /// 每个词独立对账。优先读完当前前缀，剩余额度再查原名和包含词。
   static func readBatch(
     queries: [String], tmdbID: Int, previous: [String: Self],
@@ -160,6 +213,7 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
     fetch: (String, Int) async throws -> Page
   ) async throws -> Batch {
     var batch = Batch()
+    let canShorten = !targets.isEmpty && Batch.conflicts(in: previous.values.flatMap(\.records)).isEmpty
     search: for query in queries where batch.queries[query] == nil {
       var cursor = Cursor(previous: previous[query])
       repeat {
@@ -186,9 +240,9 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
         }
         try Task.checkCancellation()
         if batch.queries[query] == nil { batch.order.append(query) }
-        batch.queries[query] = cursor.consume(page, pageSize: pageSize, tmdbID: tmdbID)
+        batch.queries[query] = cursor.consume(page, pageSize: pageSize, tmdbID: tmdbID, targets: canShorten ? targets : [])
       } while !cursor.completed
-      if query.hasSuffix("*"), batch.complete, batch.covers(targets) { break }
+      if canShorten, query.hasSuffix("*"), batch.complete, Batch.canStop(after: batch.records, targets: targets) { break }
     }
     return batch
   }

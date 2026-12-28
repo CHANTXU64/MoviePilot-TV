@@ -36,7 +36,7 @@ nonisolated struct TransferRecordFiles: Sendable {
     Self.io.async {
       let manager = FileManager.default
       let folder = url.deletingLastPathComponent()
-      guard !snapshot.batch.records.isEmpty else {
+      guard !snapshot.batch.records.isEmpty || snapshot.batch.hasUnresolvedConflicts else {
         try? manager.removeItem(at: url)
         return
       }

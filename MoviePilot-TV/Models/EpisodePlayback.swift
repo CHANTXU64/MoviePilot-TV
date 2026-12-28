@@ -823,6 +823,14 @@ nonisolated enum SeriesContinuation {
     /// 没法确定播哪一集，说明原因。
     case explain(Reason)
 
+    /// 已定位的下一集。已有续播文件或从头重播时不补查其他文件。
+    var continuationEpisode: MoviePilotEpisode? {
+      switch self {
+      case .openPanel(let episode), .play(let episode, _, nil, _): episode
+      default: nil
+      }
+    }
+
     var targetEpisodeID: Int? {
       switch self {
       case .play(let episode, _, _, _), .start(let episode, _), .openPanel(let episode): episode.tmdbEpisodeID

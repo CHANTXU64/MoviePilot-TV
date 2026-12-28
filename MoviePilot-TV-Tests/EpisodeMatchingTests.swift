@@ -356,23 +356,25 @@ final class EpisodeMatchingTests: XCTestCase {
 
   func testPrefixCoverageChecksAllCopiesWithinEachServerUsingOneSharedBudget() async throws {
     let queries = ["Show*", "Original*", "Show", "Original"]
-    func calls(server: String, needsRecord: Bool, path: String) async throws -> [String] {
+    func calls(server: String, needsRecord: Bool, path: String, exact: Bool = false) async throws -> [String] {
       let batch = try await TransferRecordQuery.readBatch(
         queries: queries, tmdbID: 100, previous: [:], pageSize: 100, budget: .init(10),
         targets: [
           .init(server: "a", itemID: "target", path: "/media/Show/E03.mkv"),
           .init(server: server, itemID: "other", path: path, needsRecord: needsRecord),
         ]
-      ) { _, _ in ([self.record("/mp/Show/E03.mkv", episodes: "E03")], 1) }
+      ) { _, _ in ([self.record(exact ? "/media/Show/E03.mkv" : "/mp/Show/E03.mkv", episodes: "E03")], 1) }
       return batch.order
     }
     let same = "/other/Show/E03.mkv"
     for required in [false, true] {
       let localTie = try await calls(server: "a", needsRecord: required, path: same)
       XCTAssertEqual(localTie, queries, "已编号的同服副本也参与本服消歧")
-      let independent = try await calls(server: "b", needsRecord: required, path: same)
+      let weak = try await calls(server: "b", needsRecord: required, path: same)
+      XCTAssertEqual(weak, queries, "只有后缀命中时继续查，但每个词只发一次")
+      let independent = try await calls(server: "b", needsRecord: required, path: "/media/Show/E03.mkv", exact: true)
       XCTAssertEqual(independent, ["Show*"])
-      let missing = try await calls(server: "b", needsRecord: required, path: "/other/Show/E04.mkv")
+      let missing = try await calls(server: "b", needsRecord: required, path: "/other/Show/E04.mkv", exact: true)
       XCTAssertEqual(missing, required ? queries : ["Show*"])
     }
   }

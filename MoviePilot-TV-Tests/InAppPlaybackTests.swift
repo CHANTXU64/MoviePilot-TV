@@ -8776,6 +8776,75 @@ final class PlaybackCoordinatorTests: XCTestCase {
     try await waitUntil { store.memory(for: session.trackKey).audio?.language == "en" }
   }
 
+  func testPendingPanelAudioSurvivesSubtitleChangeAndSecondaryDiscTitle() async throws {
+    try await checkPendingPanelTracks(changingAudio: false)
+  }
+
+  func testPendingPanelSubtitleSurvivesAudioChangeAndSecondaryDiscTitle() async throws {
+    try await checkPendingPanelTracks(changingAudio: true)
+  }
+
+  private func checkPendingPanelTracks(changingAudio: Bool) async throws {
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals, openStream: signals.openStream)
+    // 默认英语、关闭字幕，面板选日语和内嵌英文字幕。
+    let (session, _, store) = try makeAudioReloadFixture(mode: .off, player: player, requesting: {
+      RequestedTracks(audio: $0.tracks[1], subtitle: .track($0.tracks[2]))
+    })
+    defer { session.stop() }
+    func publishTitle(_ title: Int, audio: Int) async throws {
+      try await signals.waitUntilEngineTakesOver(player)
+      signals.discTitles = [.init(id: 0, durationSeconds: 1800), .init(id: 1, durationSeconds: 120)]
+      signals.selectedDiscTitleID = title
+      player.setAudioTracksForTesting([
+        .init(id: 1, language: "eng", codec: "aac"), .init(id: 2, language: "jpn", codec: "aac")
+      ], selected: audio)
+      signals.subtitleTracks = [TrackInfo(id: 3, name: "SRT", codec: "srt", language: "eng", isDefault: true)]
+      signals.finishReading(chapters: [])
+      try await waitUntil { player.isPlaybackReady && player.selectedDiscTitleID == title }
+    }
+
+    session.start()
+    try await publishTitle(0, audio: changingAudio ? 2 : 1)
+    try await waitUntil { player.loadReturnedAt != nil && player.subtitleMode == .on }
+    let key = try XCTUnwrap(session.trackKey)
+    XCTAssertEqual(player.loadedPreferences?.audioSourceStreamIndex, 2)
+    if changingAudio {
+      XCTAssertTrue(player.selectAudioTrack(1))
+      signals.activeAudioTrackIndex = 1
+      try await waitUntil { store.memory(for: key).audio?.language == "en" }
+      XCTAssertNil(store.memory(for: key).subtitle)
+    } else {
+      player.selectSubtitleTrack(nil)
+      XCTAssertEqual(store.memory(for: key).subtitle, .off)
+      XCTAssertNil(store.memory(for: key).audio)
+    }
+
+    var secondaryConfirmed = false
+    let observation = player.observe { event, _ in
+      if event == .tracksConfirmed(nil), player.selectedDiscTitleID == 1 { secondaryConfirmed = true }
+    }
+    defer { observation.cancel() }
+    XCTAssertTrue(session.selectDiscTitle(1))
+    XCTAssertNil(player.loadedPreferences?.audioSourceStreamIndex)
+    try await publishTitle(1, audio: 1)
+    try await waitUntil { secondaryConfirmed }
+    player.selectSubtitleTrack(nil)
+    if changingAudio { XCTAssertNil(store.memory(for: key).subtitle) }
+    XCTAssertTrue(session.selectDiscTitle(0))
+    XCTAssertEqual(player.loadedPreferences?.audioSourceStreamIndex, changingAudio ? 1 : 2)
+    try await publishTitle(0, audio: changingAudio ? 1 : 2)
+    if changingAudio {
+      try await waitUntil { player.subtitleMode == .on }
+      signals.activeSubtitleTrackIndex = 3
+      try await waitUntil { store.memory(for: key).subtitle != nil }
+      XCTAssertEqual(player.selectedSubtitleTrackID, 3)
+    } else {
+      try await waitUntil { store.memory(for: key).audio?.language == "ja" }
+      XCTAssertEqual(player.subtitleMode, .off)
+    }
+  }
+
   func testClosingPendingPanelSubtitleStillRemembersTheSelectedAudio() async throws {
     let (coordinator, api) = mpStreaming()
     let connection = try await mpConnection(coordinator)
@@ -12973,7 +13042,81 @@ extension PlaybackCoordinatorTests {
     let result = await coordinator.episodeAvailability(for: episodes, context: enriched)
     XCTAssertEqual(result, [.playable(server: "emby")])
     _ = await coordinator.episodeAvailability(for: episodes, context: enriched)
-    XCTAssertEqual(transferHistoryQueries(), ["长风渡*|1", "长风渡|1", "长风渡*|1", "Destined*|1"])
+    XCTAssertEqual(transferHistoryQueries(), ["长风渡*|1", "长风渡|1", "长风渡*|1", "Destined*|1", "长风渡|1", "Destined|1"])
+  }
+
+  func testOriginalTitleExactPathWinsBeforeAndAfterRestoringHistory() async throws {
+    configureLibraryWithoutEpisodeIDs(Self.unnumberedFile)
+    let suffix = Self.transferRecord(mediaID: "100")
+    let exact = Self.transferRecord(mediaID: "100", id: 2)
+      .replacingOccurrences(of: "/media/tv/", with: "/data/电视剧/")
+      .replacingOccurrences(of: #""episodes":"E10""#, with: #""episodes":"E11""#)
+    PlaybackURLProtocol.stub.configure {
+      let a = Self.transferPage([suffix], total: 1)
+      let b = Self.transferPage([exact], total: 1)
+      $0.transferHistoryPages = ["长风渡*|1": a, "Destined*|1": b, "长风渡|1": a, "Destined|1": b]
+    }
+    let api = makeService()
+    let show = try XCTUnwrap(EpisodePlaybackContext(
+      media: MediaInfo(tmdb_id: 100, source: "themoviedb", media_id: "100", title: "长风渡", original_name: "Destined", type: "电视剧"),
+      episodeGroup: "g1", seasons: [1, 2], libraryItem: nil))
+    let episodes = Array(try groupSeason1().prefix(2))
+    let coordinator = makeCoordinator(api)
+    let normal = await coordinator.episodeAvailability(for: episodes, context: show)
+    XCTAssertEqual(normal, [.notOnServer, .playable(server: "emby")])
+    XCTAssertEqual(transferHistoryQueries(), ["长风渡*|1", "Destined*|1"])
+    let forced = await coordinator.episodeAvailability(for: episodes, context: show, forceRefresh: true)
+    XCTAssertEqual(normal, forced)
+    let next = makeCoordinator(api)
+    defer { next.endCurrentSession() }
+    await run(next, .episode(try queued(1, show), accepting: .confirmedOnly))
+    XCTAssertEqual(next.session?.item.id, "e-x")
+    XCTAssertEqual(transferHistoryQueries().suffix(2), ["长风渡*|1", "Destined*|1"])
+  }
+
+  func testKnownPathConflictSurvivesRestartAndFailedRecheckUntilResolved() async throws {
+    configureLibraryWithoutEpisodeIDs(Self.unnumberedFile)
+    let api = makeService()
+    let show = try XCTUnwrap(EpisodePlaybackContext(
+      media: MediaInfo(tmdb_id: 100, source: "themoviedb", media_id: "100", title: "长风渡", original_name: "Destined", type: "电视剧"),
+      episodeGroup: "g1", seasons: [1, 2], libraryItem: nil))
+    let episodes = Array(try groupSeason1().prefix(2))
+    let first = Self.transferRecord(mediaID: "100").replacingOccurrences(of: "/media/tv/", with: "/data/电视剧/")
+    let second = Self.transferRecord(mediaID: "100", id: 2).replacingOccurrences(of: "/media/tv/", with: "/data/电视剧/")
+      .replacingOccurrences(of: #""episodes":"E10""#, with: #""episodes":"E11""#)
+    let page = Self.transferPage([first], total: 1)
+    let other = Self.transferPage([second], total: 1)
+    PlaybackURLProtocol.stub.configure {
+      $0.transferHistoryPages = [
+        "长风渡*|1": page, "Destined*|1": other,
+        "长风渡|1": Self.transferPage([first, second], total: 2), "Destined|1": other,
+      ]
+    }
+    let disk = try XCTUnwrap(api.accountData.transferRecords(for: show.transferKey))
+    let forced = await makeCoordinator(api).episodeAvailability(for: episodes, context: show, forceRefresh: true)
+    XCTAssertEqual(forced, [.unmatched(server: "emby"), .unmatched(server: "emby")])
+    let saved = await disk.read(series: 100, now: Date())
+    XCTAssertEqual(saved?.batch.records.count, 2)
+    for failed in [false, true, true] {
+      if failed { PlaybackURLProtocol.stub.configure { $0.transferHistoryPages["Destined*|1"] = "invalid" } }
+      let before = transferHistoryQueries().count
+      let next = makeCoordinator(api)
+      defer { next.endCurrentSession() }
+      let restored = await next.episodeAvailability(for: episodes, context: show)
+      XCTAssertEqual(restored, forced)
+      XCTAssertTrue(transferHistoryQueries().dropFirst(before).contains("Destined*|1"))
+      await run(next, .episode(try queued(0, show), accepting: .confirmedOnly))
+      XCTAssertNil(next.session)
+    }
+    // 两个关键词都核实过，旧的矛盾记录已删除，恢复正常起播。
+    PlaybackURLProtocol.stub.configure {
+      let empty = Self.transferPage([], total: 0)
+      $0.transferHistoryPages = ["长风渡*|1": page, "Destined*|1": empty, "长风渡|1": page, "Destined|1": empty]
+    }
+    let resolved = makeCoordinator(api)
+    defer { resolved.endCurrentSession() }
+    await run(resolved, .episode(try queued(0, show), accepting: .confirmedOnly))
+    XCTAssertEqual(resolved.session?.item.id, "e-x")
   }
 
   func testLongSeriesCanUseLastPrefixPageBeforeExpandingTheSearch() async throws {
@@ -13310,6 +13453,48 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(rebuilt?[2], first?[2])
   }
 
+  func testDiskHistoryCannotConfirmAnUnseenSecondPageByCountAlone() async throws {
+    configureLibraryWithoutEpisodeIDs(Self.unnumberedFile)
+    let api = makeService()
+    let show = context()
+    let episodes = Array(try groupSeason1().prefix(2))
+    let oldDate = Date().addingTimeInterval(-14 * 86400)
+    let first = makeCoordinator(api, now: { oldDate })
+    let old = Self.transferRecord(mediaID: "100")
+    let unrelated = (2...501).map { Self.transferRecord(mediaID: "999", id: $0) }
+    PlaybackURLProtocol.stub.configure {
+      $0.transferHistoryPages = [
+        "长风渡*|1": Self.transferPage(unrelated, total: 501), "长风渡*|2": Self.transferPage([old], total: 501),
+        "长风渡|1": Self.transferPage([], total: 0),
+      ]
+    }
+    let initial = await first.episodeAvailability(for: episodes, context: show)
+    XCTAssertEqual(initial?.first, .playable(server: "emby"))
+    let file = try XCTUnwrap(api.accountData.transferRecords(for: show.transferKey))
+    let snapshot = await file.read(series: 100, now: Date())
+    XCTAssertEqual(snapshot?.batch.complete, true)
+    let moved = old.replacingOccurrences(of: #""episodes":"E10""#, with: #""episodes":"E11""#)
+    PlaybackURLProtocol.stub.configure { $0.transferHistoryPages["长风渡*|2"] = "invalid" }
+    let failed = makeCoordinator(api)
+    let partial = await failed.episodeAvailability(for: episodes, context: show)
+    XCTAssertNotEqual(partial?.first, .playable(server: "emby"))
+    let unchanged = await file.read(series: 100, now: Date())
+    XCTAssertEqual(unchanged?.checkedAt, snapshot?.checkedAt)
+    XCTAssertEqual(unchanged?.batch.complete, false)
+
+    file.store(try XCTUnwrap(snapshot))
+    PlaybackURLProtocol.stub.configure { $0.transferHistoryPages["长风渡*|2"] = Self.transferPage([moved], total: 501) }
+    let next = makeCoordinator(api)
+    defer { next.endCurrentSession() }
+    _ = await next.episodePlaybackLookup(for: episodes, context: show)
+    await run(next, .episode(try queued(0, show), accepting: .confirmedOnly))
+    XCTAssertNil(next.session, "旧页不能用来认领第 10 集")
+    let checked = await next.episodeAvailability(for: episodes, context: show)
+    XCTAssertEqual(checked, [.notOnServer, .playable(server: "emby")])
+    let stored = await file.read(series: 100, now: Date())
+    XCTAssertEqual(stored?.batch.records.first?.episodes, "E11")
+  }
+
   func testPersistedTransferRecordsServeTheCardWhileCheckingForDeletion() async throws {
     configureLibraryWithoutEpisodeIDs(Self.unnumberedFile)
     let api = makeService()
@@ -13497,14 +13682,14 @@ extension PlaybackCoordinatorTests {
     let episodes = try groupSeason1()
     _ = await coordinator.episodeAvailability(for: episodes, context: context())
     XCTAssertEqual(
-      transferHistoryQueries(), ["长风渡*|1"],
-      "后到的另一台也能用同一批记录，无须再读第一页")
+      transferHistoryQueries(), ["长风渡*|1", "长风渡|1"],
+      "两台都只有路径尾部匹配，各关键词仍然只查一轮")
 
     _ = await coordinator.episodeAvailability(for: episodes, context: context(), forceRefresh: true)
     XCTAssertEqual(
       PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/Episodes") }.count, 4, "两台的集都重读了")
     XCTAssertEqual(transferHistoryQueries().suffix(2), ["长风渡*|1", "长风渡|1"], "两台共用同一轮前缀与包含查询")
-    XCTAssertEqual(transferHistoryQueries().count, 3)
+    XCTAssertEqual(transferHistoryQueries().count, 4)
   }
 
   func testServerThatNeedsTransferRecordsWhileTheForcedRereadIsInFlightWaitsForIt() async throws {
@@ -13605,12 +13790,13 @@ extension PlaybackCoordinatorTests {
     let coordinator = makeCoordinator(makeService(), now: { clock })
     let episodes = try groupSeason1()
     _ = await coordinator.episodeAvailability(for: episodes, context: context())
-    XCTAssertEqual(transferHistoryQueries(), ["长风渡*|1"])
+    let round = ["长风渡*|1", "长风渡|1"]
+    XCTAssertEqual(transferHistoryQueries(), round)
 
     clock += EpisodeResolver.episodeIndexTTL + 60
     let reused = await coordinator.episodeAvailability(for: episodes, context: context())
     XCTAssertEqual(reused?.first, .playable(server: "emby"))
-    XCTAssertEqual(transferHistoryQueries().count, 1, "集索引过期重建，整理记录还在有效期内、文件没变，不重读")
+    XCTAssertEqual(transferHistoryQueries(), round, "集索引过期重建，整理记录还在有效期内、文件没变，不重读")
 
     // 新整理入库第 11 集：MoviePilot 的第 1 页最前面是新记录，接着是读过的那条。
     configureLibraryWithoutEpisodeIDs(Self.unnumberedFile, Self.unnumberedFileE11)
@@ -13622,7 +13808,7 @@ extension PlaybackCoordinatorTests {
     clock += EpisodeResolver.episodeIndexTTL + 60
     let added = await coordinator.episodeAvailability(for: episodes, context: context())
     XCTAssertEqual(Array(added?.prefix(2) ?? []), [.playable(server: "emby"), .playable(server: "emby")])
-    XCTAssertEqual(transferHistoryQueries(), ["长风渡*|1", "长风渡*|1"], "出现新文件就增量读，读到见过的记录为止")
+    XCTAssertEqual(transferHistoryQueries(), round + round, "出现新文件就增量读，读到见过的记录为止")
   }
 
   func testMovedTransferTargetDoesNotCompeteWithItsFormerPath() async throws {
@@ -13638,7 +13824,7 @@ extension PlaybackCoordinatorTests {
     PlaybackURLProtocol.stub.configure { $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(moved) }
     let refreshed = await coordinator.episodeAvailability(for: episodes, context: context(), forceRefresh: true)
     XCTAssertEqual(refreshed, [.playable(server: "emby")])
-    XCTAssertEqual(transferHistoryQueries(), ["长风渡*|1", "长风渡*|1", "长风渡|1"])
+    XCTAssertEqual(transferHistoryQueries(), ["长风渡*|1", "长风渡|1", "长风渡*|1", "长风渡|1"])
   }
 
   func testColdQueueUsesTheCurrentServersMatchWithoutReadingOtherLibraries() async throws {
@@ -13994,7 +14180,7 @@ extension PlaybackCoordinatorTests {
   func testIncrementalReadStartsOverWhenTheTotalShowsARecordWasRemoved() async throws {
     // 上次读到两条（第 10 集和别的剧的一条），总数 2。之后别的剧那条被删、新整理了第 11 集：第 1 页是新记录和第 10 集，
     // 总数仍是 2，对不上“上次 2 条 + 新出现 1 条”，从头重读，不留可能删掉的旧记录。
-    configureLibraryWithoutEpisodeIDs(Self.unnumberedFile)
+    configureLibraryWithoutEpisodeIDs(Self.unnumberedFile.replacingOccurrences(of: "/data/电视剧/", with: "/media/tv/"))
     PlaybackURLProtocol.stub.configure {
       $0.transferHistoryPages = [
         "长风渡*|1": Self.transferPage(
@@ -14046,14 +14232,14 @@ extension PlaybackCoordinatorTests {
     // 第一台开始读整理记录（那时还没有第 11 集的记录）；第二台带着刚入库的第 11 集跟上这次在途的读取。
     // 读回来的结果不覆盖第二台的新文件，第二台再增量读一次，第 11 集对上记录。
     let second = "lan2.playback-tests.local"
-    configureLibraryWithoutEpisodeIDs(Self.unnumberedFile)
+    configureLibraryWithoutEpisodeIDs(Self.unnumberedFile.replacingOccurrences(of: "/data/电视剧/", with: "/media/tv/"))
     let records = DispatchSemaphore(value: 0)
     let secondEpisodes = DispatchSemaphore(value: 0)
     PlaybackURLProtocol.stub.configure {
       $0.mediaServers =
         "[\(Self.embyServer(name: "emby", host: Self.lan)),\(Self.embyServer(name: "emby2", host: second))]"
       $0.providerSearch["\(second)|tmdb.100"] = Self.series(id: "t1")
-      $0.episodes["\(second)|t1"] = Self.embyEpisodes(Self.unnumberedFileE11)
+      $0.episodes["\(second)|t1"] = Self.embyEpisodes(Self.unnumberedFileE11.replacingOccurrences(of: "/data/电视剧/", with: "/media/tv/"))
       $0.transferHistoryPages = ["长风渡*|1": Self.transferPage([Self.transferRecord(mediaID: "100")], total: 1)]
       $0.transferHistoryGate = records
       $0.episodesGates[second] = secondEpisodes
@@ -14545,6 +14731,28 @@ extension PlaybackCoordinatorTests {
     let rebuilt = await coordinator.episodePlaybackLookup(for: season, context: context)
     XCTAssertEqual(rebuilt?.candidates[556]?.map(\.id.server), ["emby2"])
     XCTAssertEqual(rebuilt?.candidates[555]?.first(where: { $0.id.server == "emby" })?.coverage, [])
+  }
+
+  func testIncrementalHistoryKeepsCombinedCoverageAcrossMountsWithUnrelatedLastPage() async throws {
+    configureLibraryWithoutEpisodeIDs(Self.embyEpisode("pair", season: 2, episode: 3, tmdb: nil, withPath: true))
+    let pair = #"{"id":501,"media_source":"themoviedb","media_id":"100","type":"电视剧","seasons":"S02","episodes":"E03-E04","dest":"/mp/series/Season 2/pair.mkv","status":true}"#
+    let others = (2...500).map { Self.transferRecord(mediaID: "200", id: $0) }
+    let first = Self.transferPage([pair] + others, total: 501)
+    let last = Self.transferPage([Self.transferRecord(mediaID: "100")], total: 501)
+    PlaybackURLProtocol.stub.configure {
+      $0.transferHistoryPages = ["长风渡*|1": first, "长风渡*|2": last, "长风渡|1": first, "长风渡|2": last]
+    }
+    let api = makeService()
+    let show = context(group: nil)
+    let season = try defaultSeason2Episodes()
+    for _ in 1...3 {
+      let coordinator = makeCoordinator(api)
+      let row = await coordinator.episodePlaybackLookup(for: season, context: show)
+      XCTAssertEqual(row?.availability[2], .playable(server: "emby"))
+      XCTAssertEqual(row?.candidates[555]?.first?.coverage, [555, 556])
+      XCTAssertEqual(row?.candidates[556]?.first?.id.itemID, "pair")
+      XCTAssertEqual(row?.candidates[556]?.first?.confirmed, true)
+    }
   }
 
   func testRebuiltNumberedIndexKeepsIncompleteHistoryForCombinedSuffix() async throws {
@@ -15334,6 +15542,53 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/mediaserver/library") }.count, 7)
   }
 
+  func testMPPanelCannotCarryFileOrVersionAcrossKnownServerInstances() async throws {
+    for pickOnly in [false, true] {
+      PlaybackURLProtocol.stub.configure { $0.bindings = "[\(Self.mpBound("emby"))]" }
+      let (coordinator, api, streams) = mpPlayback(servers: [#"{"name":"mp","type":"emby","enabled":true}"#], admin: false)
+      defer { coordinator.endCurrentSession() }
+      var queued = try mpSeriesFixture(detail: #""tmdb_id":"11""#)
+      PlaybackURLProtocol.stub.configure {
+        $0.browse["mp|library"] = #"[{"id":"library","server_id":"old","type":"电视剧"}]"#
+        $0.browse["mp|detail|e1"] = $0.browse["mp|detail|e1"]?.replacingOccurrences(
+          of: #"{"id":"source1"}"#, with: #"{"id":"source1"},{"id":"source2"}"#)
+      }
+      func file() async throws -> EpisodeFileCandidate {
+        let row = await coordinator.episodePlaybackLookup(for: [queued.episode], context: queued.context)
+        return try XCTUnwrap(row?.candidates[11]?.first)
+      }
+      let first = try await file()
+      let key = MediaLibraryServer(name: "mp", destination: first.destination)
+      _ = try await api.fetchMediaServerLibraries(server: key)
+      let old = try await file()
+      let instance = try XCTUnwrap(old.presentedInstance)
+      if pickOnly {
+        let details = await coordinator.episodeFileDetails(for: queued.episode, context: queued.context, candidate: old)
+        var selection = EpisodeFileSelection(try XCTUnwrap(details))
+        selection.selectVersion("source2")
+        queued.pick = try XCTUnwrap(selection.pick)
+        XCTAssertEqual(queued.pick?.candidate?.presentedInstance, instance)
+      } else {
+        queued.chosenFile = old
+      }
+      api.sessionScope.mediaServerLibrariesCache.invalidateAll()
+      PlaybackURLProtocol.stub.configure {
+        $0.browse["mp|library"] = #"[{"id":"library","server_id":"new","type":"电视剧"}]"#
+      }
+      _ = try await api.fetchMediaServerLibraries(server: key)
+      let current = try await file()
+      XCTAssertNotNil(current.presentedInstance)
+      XCTAssertNotEqual(instance, current.presentedInstance)
+      XCTAssertEqual(old.destination, current.destination)
+      let before = PlaybackURLProtocol.stub.requests().count
+      await run(coordinator, .episode(queued, accepting: .numberMatches))
+      XCTAssertTrue(streams.selected.isEmpty)
+      XCTAssertNil(coordinator.session)
+      XCTAssertNotNil(coordinator.failure)
+      XCTAssertFalse(PlaybackURLProtocol.stub.requests().dropFirst(before).contains { $0.url.path.hasSuffix("/library") })
+    }
+  }
+
   func testEpisodeMemoryRejectsStaleConfirmationButAllowsReselectingOnNewInstance() async throws {
     let (coordinator, api, _) = mpPlayback(servers: [Self.vyoLibrary], admin: false)
     defer { api.accountData.save([EpisodeFileMemory.Record](), for: .episodeFileMemory) }
@@ -15416,6 +15671,51 @@ extension PlaybackCoordinatorTests {
         XCTFail("稀疏换版后仍须拒绝冲突归属 \(fields)")
       } catch PlaybackError.notFound {}
     }
+  }
+
+  func testEmbyInterruptionCannotCarryOldEpisodePositionToARescrapedVersion() async throws {
+    configureDefaultOrderLibrary()
+    let id = "e-s2e3"
+    let file = Self.embyEpisode(id, season: 2, episode: 3, tmdb: 555)
+    let original = String(file.dropLast()) + #","SeriesId":"s1"}"#
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|\(id)"] = original
+      $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(original)
+      $0.playbackInfo = #"""
+        {"PlaySessionId":"ps","MediaSources":[
+          {"Id":"src1","Container":"mkv","Protocol":"File","RunTimeTicks":72000000000},
+          {"Id":"src2","Container":"mp4","Protocol":"File","RunTimeTicks":72000000000}]}
+        """#
+    }
+    let coordinator = makeCoordinator(makeService())
+    defer { coordinator.endCurrentSession() }
+    await run(coordinator, .episode(try queued(0), accepting: .confirmedOnly))
+    let session = try XCTUnwrap(coordinator.session)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    let player = screen.enginePlayer
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.finishReading(chapters: [])
+    engine.hasFirstFrame = true
+    try await waitUntil { screen.canSeek && player.loadReturnedAt != nil }
+    player.clockDidChange(305, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+    session.handleCurrent(.failed(.init(kind: "vodSourceFailed", message: "")))
+    XCTAssertEqual(screen.state, .error)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|\(id)"] = Self.embyEpisode(id, season: 2, episode: 4, tmdb: 556)
+    }
+    let before = PlaybackURLProtocol.stub.requests().count
+    screen.retryPlayback(versionID: "src2")
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertFalse(requestPaths(after: before).contains("POST /Items/\(id)/PlaybackInfo"))
+    XCTAssertEqual(session.mediaSource.id, "src1")
+    XCTAssertEqual(session.interruption?.position, 305)
+    PlaybackURLProtocol.stub.configure { $0.items["\(Self.lan)|\(id)"] = original }
+    screen.retryPlayback(versionID: "src2")
+    await coordinator.switchTaskForTesting?.value
+    try await engine.waitUntilEngineTakesOver(player)
+    XCTAssertEqual(session.mediaSource.id, "src2")
+    XCTAssertEqual(player.loadedStartTime, 305)
   }
 
   func testEmbyManualVersionSwitchRejectsRescrapedEpisode() async throws {
@@ -28703,6 +29003,41 @@ extension PlaybackCoordinatorTests {
 
   private static let vyoLibrary = #"{"name":"mp","type":"mediavault","enabled":true}"#
 
+  func testMPVyoSeasonFallbackAgreesAcrossListingSupplementAndPlayback() async throws {
+    for (itemID, detailID) in [("", "season1"), ("  ", "season1"), ("season1", " "), ("", "other")] {
+      let (coordinator, _, streams) = mpPlayback(servers: [Self.vyoLibrary], admin: false)
+      defer { coordinator.endCurrentSession() }
+      let queued = try longSeason()
+      let reads = mpReads.count
+      let maps = seasonMapReads.count
+      PlaybackURLProtocol.stub.configure {
+        $0.browse["mp|seasons|s1"] = "[" + Self.mpSeason.replacingOccurrences(
+          of: #""item_id":"season1""#, with: #""item_id":"\#(itemID)","season_id":"season1""#) + "]"
+        if itemID == "  " {
+          let key = "mp|season-episodes|s1|season1"
+          $0.browse[key] = $0.browse[key]?.replacingOccurrences(
+            of: #""item_id":"e1""#, with: #""item_id":"e1","season_id":" ""#)
+        }
+        $0.browse["mp|detail|e105"] = $0.browse["mp|detail|e105"]?.replacingOccurrences(
+          of: #""series_id":"s1""#, with: #""series_id":"s1","season_id":"\#(detailID)""#)
+      }
+      let checked = await coordinator.episodePlaybackLookup(
+        for: queued.seasonEpisodes, context: queued.context, checking: queued.episode)
+      let listing = mpReads.dropFirst(reads).first { $0.url.lastPathComponent == "season-episodes" }
+      XCTAssertEqual(listing.flatMap { mpQuery($0)["season_id"] }, "season1")
+      XCTAssertEqual(seasonMapReads.count, maps + 1)
+      if detailID == "other" {
+        XCTAssertNotEqual(checked?.availability[104], .playable(server: "mp"))
+        await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+        XCTAssertTrue(streams.selected.isEmpty)
+      } else {
+        XCTAssertEqual(checked?.availability[104], .playable(server: "mp"))
+        await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+        XCTAssertEqual(streams.selected, ["mp|e105|source105"])
+      }
+    }
+  }
+
   func testMPVyoSupplementsOnlyTheSelectedEpisodeAndPlaysIt() async throws {
     let (coordinator, _, streams) = mpPlayback(servers: [Self.vyoLibrary], admin: false, version: "v3.3.2")
     let queued = try longSeason()
@@ -28836,17 +29171,27 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(seasonMapReads.isEmpty)
   }
 
-  func testMPVyoHeaderChecksOnlyTheNextFileAtThePageBoundary() async throws {
-    let (coordinator, api, streams) = mpPlayback(servers: [Self.vyoLibrary])
-    _ = try longSeason(count: 100)
+  private func vyoHeader(
+    _ api: APIService, watched: Int, resume: Int?, detailSeries: String = "s1"
+  ) throws -> (MediaDetailViewModel, QueuedEpisode) {
+    let target = try longSeason(count: 100, detailSeries: detailSeries)
     let list = (1...120).map { #"{"id":\#(1000 + $0),"season_number":1,"episode_number":\#($0)}"# }
     PlaybackURLProtocol.stub.configure {
       let key = "mp|season-episodes|s1|season1"
       $0.browse[key] = $0.browse[key]?.replacingOccurrences(
         of: #""episode_number":100}"#, with: #""episode_number":100,"played":true,"part_count":1}"#)
-      $0.browse["mp|detail|e101"] = $0.browse["mp|detail|e105"]?.replacingOccurrences(of: "105", with: "101")
+      for number in 101...104 {
+        let state = number == resume ? #""duration_ms":3600000,"resume_position_ms":305000"# : #""played":\#(number <= watched)"#
+        $0.browse["mp|detail|e\(number)"] = $0.browse["mp|detail|e105"]?.replacingOccurrences(of: "105", with: "\(number)")
+          .replacingOccurrences(of: #""can_play":true"#, with: #""can_play":true,"part_count":1,"# + state)
+      }
     }
-    let model = try mpContinueDetail(api, episodes: "[" + list.joined(separator: ",") + "]")
+    return (try mpContinueDetail(api, episodes: "[" + list.joined(separator: ",") + "]"), target)
+  }
+
+  func testMPVyoHeaderChecksOnlyTheNextFileAtThePageBoundary() async throws {
+    let (coordinator, api, streams) = mpPlayback(servers: [Self.vyoLibrary])
+    let (model, _) = try vyoHeader(api, watched: 100, resume: nil)
     defer { model.cancelForPop(); coordinator.endCurrentSession() }
     try await waitUntil { model.seriesPlayAction != nil }
     guard case .play(.episode(let queued, _))? = model.seriesPlayAction?.action else { return XCTFail("应已定位到第 101 集") }
@@ -28856,6 +29201,74 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(streams.selected, ["mp|e101|source101"])
     XCTAssertEqual(seasonMapReads.count, 1)
     XCTAssertFalse(mpReads.contains { mpQuery($0)["itemid"] == "e102" })
+  }
+
+  func testMPVyoHeaderAdvancesPastWatchedPageAndResumesTheNextFile() async throws {
+    let (coordinator, api, streams) = mpPlayback(servers: [Self.vyoLibrary])
+    let (model, _) = try vyoHeader(api, watched: 101, resume: 102)
+    defer { model.cancelForPop(); coordinator.endCurrentSession() }
+    try await waitUntil { model.seriesPlayAction != nil }
+    guard case .play(.episode(let queued, _))? = model.seriesPlayAction?.action else { return XCTFail("应接着看第 102 集") }
+    XCTAssertEqual(queued.episode.episodeNumber, 102)
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    XCTAssertEqual(streams.selected, ["mp|e102|source102"])
+    XCTAssertEqual(coordinator.session?.startSeconds, 305)
+    XCTAssertEqual(seasonMapReads.count, 1)
+    XCTAssertFalse(mpReads.contains { mpQuery($0)["itemid"] == "e103" })
+  }
+
+  func testMPVyoHeaderChecksOwnProgressBeforePlayingAnotherServersCopy() async throws {
+    for valid in [true, false] {
+      let direct = Self.embyServer(name: "emby", host: Self.lan)
+      let (coordinator, api, _) = mpPlayback(servers: [Self.vyoLibrary, direct])
+      let copy = Self.embyEpisode("direct101", season: 1, episode: 101, tmdb: 1101)
+      PlaybackURLProtocol.stub.configure {
+        $0.bindings = #"[{"server":"mp","server_type":"mediavault","status":"unsupported"},{"server":"emby","server_type":"emby","status":"unbound"}]"#
+        $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
+        $0.providerSearch["\(Self.lan)|tmdb.100"] = Self.series()
+        $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(copy)
+        $0.items["\(Self.lan)|direct101"] = copy
+        $0.playbackInfo = Self.playbackInfo()
+      }
+      let before = seasonMapReads.count
+      let (model, _) = try vyoHeader(api, watched: 101, resume: 102, detailSeries: valid ? "s1" : "another")
+      defer { model.cancelForPop(); coordinator.endCurrentSession() }
+      try await waitUntil { model.seriesPlayAction != nil }
+      guard case .play(.episode(let queued, _))? = model.seriesPlayAction?.action else { return XCTFail("应可直接播放") }
+      XCTAssertEqual(seasonMapReads.count, before + 1)
+      XCTAssertEqual(queued.episode.episodeNumber, valid ? 102 : 101)
+      model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+      await coordinator.resolveTaskForTesting?.value
+      XCTAssertEqual(coordinator.session?.item.id, valid ? "e102" : "direct101")
+      XCTAssertEqual(coordinator.session?.startSeconds, valid ? 305 : 0)
+    }
+  }
+
+  func testMPVyoHeaderStopsAtTheFirstUnverifiedEpisodeAfterThreeExtraDetails() async throws {
+    let (coordinator, api, _) = mpPlayback(servers: [Self.vyoLibrary])
+    let (model, target) = try vyoHeader(api, watched: 104, resume: nil)
+    defer { model.cancelForPop(); coordinator.endCurrentSession() }
+    try await waitUntil { model.seriesPlayAction != nil }
+    XCTAssertEqual(seasonMapReads.count, 1)
+    let page = mpReads.compactMap { mpQuery($0)["itemid"] }.filter { $0.hasPrefix("e10") }
+    XCTAssertEqual(page, ["e101", "e102", "e103"])
+    XCTAssertEqual(model.seriesPlayAction?.action, .openEpisode)
+    XCTAssertEqual(model.episodeRowHint?.episodeNumber, 104)
+
+    // 强刷后 102 变为未看。重新核实两份详情，整季映射只重读一次。
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|e102"] = $0.browse["mp|detail|e102"]?.replacingOccurrences(of: #""played":true"#, with: #""played":false"#)
+    }
+    let read = await coordinator.seriesContinuation(target.context, forceRefresh: true, choose: { progress, lookups in
+      SeriesContinuation.choose(
+        upNext: progress.upNext, lastWatched: progress.lastWatched, serverName: progress.serverName, lookups: lookups,
+        seasons: [.init(number: 1, episodes: target.seasonEpisodes)], knownSeasons: [1], catalogComplete: true)
+    })
+    XCTAssertEqual(read?.progress.lastWatched?.id, "e101")
+    XCTAssertEqual(read?.progress.upNext?.episode.id, "e102")
+    XCTAssertEqual(read?.choice?.targetEpisodeID, 1102)
+    XCTAssertEqual(seasonMapReads.count, 2)
   }
 
   func testMPVyoFullPageKeepsKnownResumePointWithoutInferringMissingEpisodes() async throws {

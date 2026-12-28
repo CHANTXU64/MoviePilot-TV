@@ -15,6 +15,13 @@ nonisolated struct RequestedTracks: Equatable, Sendable {
 
   var audio: ServerTrack?
   var subtitle: Subtitle?
+
+  mutating func removeRequest(for choice: ManualTrackChoice) {
+    switch choice {
+    case .audio: audio = nil
+    case .subtitle: subtitle = nil
+    }
+  }
 }
 
 /// 一个条目一次载入的输入。起播前只用服务器数据，载入后只在引擎实际能选的轨道中决策。

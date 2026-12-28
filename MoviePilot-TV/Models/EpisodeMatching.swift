@@ -185,9 +185,13 @@ nonisolated struct EpisodeFilePath: Sendable {
   private let season: Int?
   private let episode: Int?
 
+  static func normalized(_ path: String) -> String {
+    path.replacingOccurrences(of: "\\", with: "/")
+  }
+
   init?(path: String?, season: Int? = nil, episode: Int? = nil) {
     guard let path else { return nil }
-    let fullPath = path.replacingOccurrences(of: "\\", with: "/")
+    let fullPath = Self.normalized(path)
     var components = fullPath.split(separator: "/").map(String.init)
     guard components.count >= 2 else { return nil }
     let file = components.removeLast()
@@ -222,6 +226,10 @@ nonisolated struct EpisodeFilePath: Sendable {
     /// STRM 对应同名合并视频，只有服务器自己标明了相同的起止集才算数。
     var needsDeclaredRange = false
     var sharedVersion = false
+
+    var requiresCompleteHistory: Bool {
+      rank != .exact && !needsDeclaredRange && (placement?.episodes.count ?? 0) > 1
+    }
   }
 
   /// 先在完整历史中消歧，再检查这份副本能否共用结果。不能用副本的集号从矛盾记录中挑一条。
@@ -235,7 +243,9 @@ nonisolated struct EpisodeFilePath: Sendable {
   }
 
   /// 只比较同一台服务器上的文件。同一路径下集号或剧集组互相矛盾时不采信。
-  static func matches(_ records: [EpisodeTransferRecord], paths: [Self]) -> [String: Match] {
+  static func matches(
+    _ records: [EpisodeTransferRecord], paths: [Self], unresolvedPaths: Set<String> = []
+  ) -> [String: Match] {
     let byName = Dictionary(grouping: paths, by: \.filename).mapValues { Dictionary(grouping: $0, by: \.stemPath) }
     var best: [String: Match] = [:]
     for record in records {
@@ -262,8 +272,9 @@ nonisolated struct EpisodeFilePath: Sendable {
           if suffix == .max { rank = .exact }
           else if ranks[stem] == .max { rank = .sibling }
           else { rank = .suffix(suffix, sameName ? .full : .stem) }
+          let unresolved = unresolvedPaths.contains(path.fullPath) || unresolvedPaths.contains(file.fullPath)
           let proposed = Match(
-            rank: rank, placement: ranks[stem] == strongest && unique ? placement : nil,
+            rank: rank, placement: ranks[stem] == strongest && unique && !unresolved ? placement : nil,
             needsDeclaredRange: multi && !sameName, sharedVersion: hasOriginal && !sameName)
           if let current = best[file.fullPath] {
             if current.rank > rank { continue }
@@ -981,7 +992,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
         }
       }
       let local = paths.map(\.path)
-      let matches = EpisodeFilePath.matches(history.records, paths: local)
+      let matches = EpisodeFilePath.matches(history.records, paths: local, unresolvedPaths: history.unresolvedPaths)
       let prefixMatches = history.completePrefixRecords.isEmpty ? [:]
         : EpisodeFilePath.matches(history.completePrefixRecords, paths: local)
       var resolved: [String: EpisodePlacement] = [:]
@@ -997,7 +1008,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
           // 原生范围优先，整理记录不能缩短、扩大或改写已声明的合并集。
           if agrees { resolved[file.item.id] = placement }
           else { conflicts.insert(file.item.id) }
-        } else if !match.needsDeclaredRange && (placement.episodes.count == 1 || match.rank == .exact || history.complete) {
+        } else if !match.needsDeclaredRange && (history.complete || !match.requiresCompleteHistory) {
           resolved[file.item.id] = placement
         } else if agrees {
           possibleCombinations[file.item.id] = placement
@@ -1365,6 +1376,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
 nonisolated struct EpisodeTransferEvidence: Sendable {
   var records: [EpisodeTransferRecord] = []
   var complete = true
+  var unresolvedPaths = Set<String>()
   var completePrefixRecords: [EpisodeTransferRecord] = []
   var isPreview = false
   var cachedSingles: [EpisodePlacement] = []
@@ -1374,6 +1386,7 @@ extension EpisodeTransferEvidence {
   nonisolated init(batch: TransferRecordQuery.Batch, prefixes: Set<String>) {
     self.init(records: batch.records, complete: batch.complete)
     guard !complete else { return }
+    unresolvedPaths = batch.unresolvedPaths ?? []
     completePrefixRecords = batch.order.filter { prefixes.contains($0) }.flatMap { name -> [EpisodeTransferRecord] in
       guard let query = batch.queries[name], query.complete else { return [] }
       return query.records

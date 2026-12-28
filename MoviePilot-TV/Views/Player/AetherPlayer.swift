@@ -722,6 +722,8 @@ final class AetherPlayer {
   var loadedStartTime: Double? { active.startTime }
   /// 本次起播实际交给引擎的偏好。
   var loadedPreferences: LoadPreferences? { active.preferences }
+  /// 初始选轨已结束，包括指定轨道不可用、已回退的情况。
+  var didConfirmInitialTracks: Bool { active.didConfirmInitialTracks }
   @ObservationIgnored private let engine: AetherEngine?
   @ObservationIgnored weak var routeCredentials: (any PlaybackRouteCredentials)?
   @ObservationIgnored var subtitleFiles: PlaybackSubtitleFiles?
@@ -1401,12 +1403,7 @@ final class AetherPlayer {
 
   /// 播放中改选只替换同类的面板选择。另一类仍在加载时，等它稳定后单独确认。
   private func confirmTracks(manual: ManualTrackChoice? = nil) {
-    if let manual {
-      switch manual {
-      case .audio: active.selection.requested.audio = nil
-      case .subtitle: active.selection.requested.subtitle = nil
-      }
-    }
+    if let manual { active.selection.requested.removeRequest(for: manual) }
     if canConfirmInitialTracks {
       active.didConfirmInitialTracks = true
       let requested = confirmedRequests

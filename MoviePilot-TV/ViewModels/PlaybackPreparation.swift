@@ -391,6 +391,28 @@ enum PlaybackSwitch {
     }
   }
 
+  /// 正常播放和中断界面改选同一条目的版本，都先按起播时的归属复核最新详情。
+  private func versionItem(
+    for original: PreparedPlayback, on connection: any MediaServerConnection
+  ) async throws -> ServerMediaItem {
+    guard var item = try await connection.item(id: original.item.id, timeout: nil) else { throw PlaybackError.notFound }
+    guard original.item.admitsDetail(item) else { throw PlaybackError.notFound }
+    item = item.usingListing(original.item)
+    // 同一会话的同一文件已经核对过季归属。换版仍检查最新详情，不重扫原生季。
+    item.isActivePlaybackItem = true
+    if let current = original.episode, !current.coverage.ids.isEmpty {
+      let judgement = EpisodeFileJudgement(
+        file: original.item, tmdbEpisodeID: current.episode.tmdbEpisodeID, coverage: current.coverage)
+      guard ServerEpisodeIndex.admit(item, as: judgement) == .same else {
+        throw PlaybackError.episodeUnavailable("合并文件的季集信息已变化，请回到详情页重新核对")
+      }
+    } else if original.item.kind == .episode, original.item.episodeTarget == nil, !original.item.hasEpisodeListing {
+      guard ServerEpisodeIndex.matchesDirectFile(original.item, item, matchedEpisode: original.episode != nil)
+      else { throw PlaybackError.notFound }
+    }
+    return item
+  }
+
   private func prepare(
     from origin: Origin, read: PlaybackProgressRead, resolver: EpisodeResolver, connection: any MediaServerConnection
   ) async throws -> PreparedPlayback {
@@ -402,14 +424,17 @@ enum PlaybackSwitch {
         guard Self.alternatives(to: original).contains(where: { $0.id == versionID }) else {
           throw PlaybackError.notFound
         }
-        let versions = try await connection.playbackVersions(for: original.item, isPlayback: true)
+        let item = original.item.kind == .episode ? try await versionItem(for: original, on: connection) : original.item
+        let versions = try await connection.playbackVersions(for: item, isPlayback: true)
         let selection = try versions.select(.manual(versionID))
         let version = selection.version
         guard version.source.id == versionID, version.source.versionHint != .extra, !version.isExtra
         else { throw PlaybackError.notFound }
         let plan = PlaybackPlan(connection: connection, selection: selection, episode: original.episode)
         let start = origin.manualStart(for: version, requested: origin.interruptedAt)
-        return try await plan.prepareStream(using: read, for: .init(operation: .restart(.version), start: start))
+        var next = try await plan.prepareStream(using: read, for: .init(operation: .restart(.version), start: start))
+        next.item.keepEpisodeIdentity(from: original.item)
+        return next
       }
       // 重新请求 PlaybackInfo，使用新的播放会话和地址。后续段必须按自己的文件和流编号取流。
       let previous = original.isAdditionalPart ? original.stream.version : original.version
@@ -441,23 +466,13 @@ enum PlaybackSwitch {
       if let queued, sourceID == nil {
         plan = try await resolver.prepareSwitchedEpisode(id, queued, on: connection)
       } else {
-        guard var item = try await connection.item(id: id, timeout: nil) else { throw PlaybackError.notFound }
+        let item: ServerMediaItem
         if sourceID != nil, id == original.item.id {
-          guard original.item.admitsDetail(item) else { throw PlaybackError.notFound }
-          item = item.usingListing(original.item)
-          // 同一会话的同一文件已经核对过季归属。换版仍检查最新详情，不重扫原生季。
-          item.isActivePlaybackItem = true
-          if let current = original.episode, !current.coverage.ids.isEmpty {
-            let judgement = EpisodeFileJudgement(
-              file: original.item, tmdbEpisodeID: current.episode.tmdbEpisodeID, coverage: current.coverage)
-            guard ServerEpisodeIndex.admit(item, as: judgement) == .same else {
-              throw PlaybackError.episodeUnavailable("合并文件的季集信息已变化，请回到详情页重新核对")
-            }
-          } else if original.item.kind == .episode, original.item.episodeTarget == nil, !original.item.hasEpisodeListing {
-            guard ServerEpisodeIndex.matchesDirectFile(original.item, item, matchedEpisode: original.episode != nil)
-            else { throw PlaybackError.notFound }
-          }
+          item = try await versionItem(for: original, on: connection)
           queued = original.episode
+        } else {
+          guard let requested = try await connection.item(id: id, timeout: nil) else { throw PlaybackError.notFound }
+          item = requested
         }
         plan = try await PlaybackPreparation.prepare(
           item, on: connection, read: read, preferredSourceID: sourceID, episode: queued)

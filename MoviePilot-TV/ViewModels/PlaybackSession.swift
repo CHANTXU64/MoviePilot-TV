@@ -150,7 +150,7 @@ final class PlaybackSession: Identifiable {
   private let versionStore: PlaybackVersionStore
   private var currentFile: ServerFileRef { ServerFileRef(server: connection.serverName, itemID: item.id) }
   private var startup: PlaybackStartup?
-  /// 单集面板里指定的音轨和字幕，只用到第一次确认选轨：那时已经写进选轨记忆，之后（切回光盘正片等）以记忆为准。
+  /// 正片尚未确认的面板预选。切回正片时，已确认的轨道按记忆选择。
   private var requestedTracks: RequestedTracks
   var trackKey: TrackMemoryStore.Key? {
     isPlayingExtra ? nil : mainTrackIdentity?.key
@@ -780,8 +780,12 @@ final class PlaybackSession: Identifiable {
       if correctStartOvershootIfNeeded() { return }
       confirmViewingPosition(position, isPlaying: isPlaying)
     case .tracksConfirmed(let choice):
-      requestedTracks = .init()
       guard isItemLoaded, !isPlayingExtra else { return }
+      if let choice, player?.didConfirmInitialTracks == false {
+        requestedTracks.removeRequest(for: choice)
+      } else {
+        requestedTracks = .init()
+      }
       if let choice, let identity = mainTrackIdentity {
         let tracks = switch choice {
         case .audio: player?.audioTracks

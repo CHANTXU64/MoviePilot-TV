@@ -34,18 +34,57 @@ final class TransferRecordQueryTests: XCTestCase {
       fetch: { pages.fetch($0, $1) })
   }
 
-  func testIncrementalReadStopsAtTheFirstPageWithASeenRecord() async throws {
+  func testIncrementalReadContinuesUntilRemainingSeriesRecordsAreVerified() async throws {
     let first = Pages([[record(3, episode: 3), record(2, show: "200")], [record(1, episode: 1)]], total: 3)
     let initial = try await read(first, after: nil)
     XCTAssertEqual(first.reads, [1, 2])
     XCTAssertEqual(initial.records.map(\.id), [3, 1], "只留这部剧的，从新到旧")
 
     let second = Pages(
-      [[record(5, episode: 5), record(4, episode: 4)], [record(3, episode: 3), record(2, show: "200")]], total: 5)
+      [[record(5, episode: 5), record(4, episode: 4)], [record(3, episode: 3), record(2, show: "200")],
+       [record(1, episode: 6)]], total: 5)
     let updated = try await read(second, after: initial)
-    XCTAssertEqual(second.reads, [1, 2], "第 2 页才遇到读过的")
+    XCTAssertEqual(second.reads, [1, 2, 3], "第 2 页有旧编号，但第 3 页另有本剧记录")
     XCTAssertEqual(updated.records.map(\.id), [5, 4, 3, 1])
+    XCTAssertEqual(updated.records.last?.episodes, "E06")
     XCTAssertEqual(updated.total, 5)
+  }
+
+  func testIncrementalReadDoesNotFetchUnrelatedPagesOrConfirmAnUnreadFile() async throws {
+    let old = try await read(Pages([[record(3, episode: 3), record(2, show: "200")], [record(1)]], total: 3), after: nil)
+    let first = [record(3, episode: 3), record(2, show: "200")]
+    let current = TransferRecordQuery.Target(server: "emby", itemID: "e3", path: try XCTUnwrap(first[0].path))
+    let other = TransferRecordQuery.Target(server: "emby", itemID: "e1", path: "/media/show/S01E1.mkv")
+    for targets: Set<TransferRecordQuery.Target> in [[current], [current, other]] {
+      let pages = Pages([first], total: 3)
+      let batch = try await TransferRecordQuery.readBatch(
+        queries: ["show*"], tmdbID: 100, previous: ["show*": old], pageSize: 2,
+        budget: .init(targets.count == 1 ? 10 : 1), targets: targets, fetch: { pages.fetch($0, $1) })
+      XCTAssertEqual(pages.reads, [1])
+      XCTAssertEqual(batch.exhausted, targets.contains(other))
+      XCTAssertFalse(batch.complete)
+      XCTAssertEqual(batch.records, [first[0]])
+      let cached = batch.retainingSingles(from: .init(queries: ["show*": old], order: ["show*"]))
+      XCTAssertEqual(cached.records, [first[0], record(1)])
+      XCTAssertFalse(cached.complete)
+    }
+  }
+
+  func testNumberedFirstEpisodeStillNeedsCompleteHistoryForTheCombinedTail() async throws {
+    let single = record(1)
+    let pair = EpisodeTransferRecord(id: 2, mediaID: "100", seasons: "S01", episodes: "E03-E04", path: "/mp/show/pair.mkv")
+    let pages = Pages([[single, pair], [record(3, episode: 5)]], total: 3)
+    let old = try await read(pages, after: nil)
+    pages.reads = []
+    let batch = try await TransferRecordQuery.readBatch(
+      queries: ["show*"], tmdbID: 100, previous: ["show*": old], pageSize: 2, budget: .init(2),
+      targets: [
+        .init(server: "emby", itemID: "single", path: try XCTUnwrap(single.path)),
+        .init(server: "emby", itemID: "pair", path: "/emby/show/pair.mkv", needsRecord: false, season: 1, episode: 3),
+      ], fetch: { pages.fetch($0, $1) })
+    XCTAssertEqual(pages.reads, [1, 2])
+    XCTAssertTrue(batch.complete)
+    XCTAssertEqual(batch.records, old.records)
   }
 
   func testRecordReorganizedInPlaceIsReplacedByTheNewerVersion() async throws {
@@ -84,8 +123,13 @@ final class TransferRecordQueryTests: XCTestCase {
     let other = EpisodeTransferRecord(id: 3, mediaID: "100", seasons: "S01", episodes: "E03", path: path)
     let file = try XCTUnwrap(EpisodeFilePath(path: path))
     for (queries, needsExact) in [(["A*", "A"], true), (["A*", "B*"], false), (["A*", "A"], false)] {
+      let previous: [String: TransferRecordQuery] = needsExact ? [:] : [
+        queries[0]: .init(records: [exact], seenIDs: [2], total: 1),
+        queries[1]: .init(records: [other], seenIDs: [3], total: 1),
+      ]
       let batch = try await TransferRecordQuery.readBatch(
-        queries: queries, tmdbID: 100, previous: [:], pageSize: 100, budget: .init(10)
+        queries: queries, tmdbID: 100, previous: previous, pageSize: 100, budget: .init(10),
+        targets: [.init(server: "emby", itemID: "e", path: path)]
       ) { query, _ in
         if needsExact { return ([query == "A*" ? suffix : exact], 1) }
         return ([query == "A*" ? exact : other], 1)
@@ -94,6 +138,31 @@ final class TransferRecordQueryTests: XCTestCase {
       let result = try XCTUnwrap(EpisodeFilePath.matches(batch.records, paths: [file])[file.fullPath])
       XCTAssertEqual(result.placement?.episodes, needsExact ? [2] : nil)
     }
+  }
+
+  func testUnresolvedHistoryConflictDoesNotBlockAnotherFileOrRenewOldCoverage() async throws {
+    let first = record(1)
+    let other = record(2, episode: 2)
+    let conflict = EpisodeTransferRecord(
+      id: 3, mediaID: "100", seasons: "S01", episodes: "E01", episodeGroup: "alt", path: first.path)
+    let old = TransferRecordQuery.Batch(
+      queries: ["A*": .init(records: [first, other], seenIDs: [1, 2], total: 2),
+                "B*": .init(records: [conflict], seenIDs: [3], total: 1)], order: ["A*", "B*"])
+    let targets: Set<TransferRecordQuery.Target> = [
+      .init(server: "emby", itemID: "1", path: try XCTUnwrap(first.path)),
+      .init(server: "emby", itemID: "2", path: try XCTUnwrap(other.path)),
+    ]
+    var limited = try await TransferRecordQuery.readBatch(
+      queries: old.order, tmdbID: 100, previous: old.queries, pageSize: 2, budget: .init(1), targets: targets
+    ) { _, _ in ([first, other], 2) }
+    XCTAssertTrue(limited.exhausted)
+    limited.preserveConflicts(from: old)
+    let restored = try JSONDecoder().decode(TransferRecordQuery.Batch.self, from: JSONEncoder().encode(limited))
+    let paths = targets.compactMap(\.filePath)
+    let evidence = EpisodeTransferEvidence(batch: restored, prefixes: Set(old.order))
+    let matches = EpisodeFilePath.matches(evidence.records, paths: paths, unresolvedPaths: evidence.unresolvedPaths)
+    XCTAssertNil(matches[try XCTUnwrap(first.path)]?.placement)
+    XCTAssertEqual(matches[try XCTUnwrap(other.path)]?.placement, other.placement)
   }
 
   func testTwoCopiesWithDifferentGroupRecordsUseTheirOwnExactPaths() async throws {
