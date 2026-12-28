@@ -15,6 +15,13 @@ final class EpisodePanelFile {
         && (lhs.candidate?.match == nil) == (rhs.candidate?.match == nil) && lhs.hasSameFile(as: rhs)
     }
 
+    /// 其他服务器后来补齐同一集时，保留已经展示的确定文件及轨道。主动核对后重新按列表选择。
+    func retainedCandidate(in candidates: [EpisodeFileCandidate], episode: Int?, retry: Int) -> EpisodeFileCandidate? {
+      guard self.episode == episode, self.retry == retry, let candidate, candidate.confirmed,
+        candidates.first?.remembered != true else { return nil }
+      return candidates.first(where: candidate.stillMatches)
+    }
+
     func hasSameFile(as other: Self) -> Bool {
       guard episode == other.episode else { return false }
       if let a = candidate, let b = other.candidate {
@@ -94,7 +101,10 @@ struct EpisodeActionSheet: View {
   }
 
   private var current: EpisodeFileCandidate? {
-    guard let chosen else { return candidates.first.map(panelCandidate) }
+    guard let chosen else {
+      let retained = file?.request.retainedCandidate(in: candidates, episode: episode.tmdbEpisodeID, retry: retry)
+      return (retained ?? candidates.first).map(panelCandidate)
+    }
     // 首选变化通知可能先于保存回调。此时用重新核实过的同一文件承接草稿，避免中间出现空选择。
     if (saving ?? awaitingUpdate)?.id == chosen.id,
       let updated = candidates.first(where: chosen.matchesFile) {
@@ -117,8 +127,13 @@ struct EpisodeActionSheet: View {
     return problem
   }
 
+  /// 列表首项改变后，起播仍要复核面板正在显示的文件。
+  private var displayedChoice: EpisodeFileCandidate? {
+    chosen ?? (current?.id != candidates.first?.id ? current : nil)
+  }
+
   private var selectedPanel: EpisodeEntry.Panel {
-    Self.panel(for: entry, chosen: chosen, current: current)
+    Self.panel(for: entry, chosen: displayedChoice, current: current)
   }
 
   static func panel(
@@ -424,7 +439,7 @@ struct EpisodeActionSheet: View {
       }
       guard button != .play || canPlay else { return }
       let pick = activeFile?.pick
-      let target = Self.fileForPlayback(current: current, chosen: chosen, isSearching: isSearching)
+      let target = Self.fileForPlayback(current: current, chosen: displayedChoice, isSearching: isSearching)
       onAction(button, pick, target)
     }
     // 用不了的按钮仍能聚焦，没聚焦时调暗。

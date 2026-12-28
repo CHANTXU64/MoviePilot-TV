@@ -171,6 +171,12 @@ final class EpisodeResolver {
     let read: PlaybackProgressRead
     let progress: SeriesProgress
     var remembered = false
+
+    /// 原入库目标被移除后，只有本轮匹配到的整剧条目能作为后续重读的入口。
+    var libraryItem: MediaServerItemRef? {
+      guard let id = series.copies.first?.id.nilIfBlank else { return nil }
+      return MediaServerItemRef(itemID: id, server: server.name, origin: .server(server.destination))
+    }
   }
 
   private func seriesSnapshot(
@@ -198,9 +204,11 @@ final class EpisodeResolver {
   }
 
   private func firstSeries(
-    _ context: EpisodePlaybackContext, in catalog: PlaybackServerCatalog, forceRefresh: Bool = false
+    _ context: EpisodePlaybackContext, in catalog: PlaybackServerCatalog, forceRefresh: Bool = false,
+    onMissing: (PlaybackCoordinator.HeaderAvailability) -> Void = { _ in }
   ) async throws -> SeriesSnapshot? {
     let progressRead = reporter.progressRead
+    var failed = false
     for server in catalog.playable(preferring: context.libraryItem?.server) {
       do {
         let read = try await seriesSnapshot(
@@ -208,9 +216,11 @@ final class EpisodeResolver {
         if let read { return read }
       } catch {
         try PlaybackServerPool.rethrowIfInterrupted(error)
+        failed = true
         Logger.warning("[Playback] 读观看进度失败（\(server.name)）：\(PlaybackError.message(for: error))")
       }
     }
+    onMissing(failed ? .retryable : .unavailable)
     return nil
   }
 
@@ -704,40 +714,68 @@ final class EpisodeResolver {
       return reliable || index.numberMatches[watched.id]?.values.contains { !$0.requiresManualConfirmation } == true
     }
 
-    func supersedes(_ other: SeriesResult) -> Bool {
+    /// 不能仅凭时间把存在编号歧义、日期反证的记录提升为跨服续播依据。
+    private var comparableDate: Date? {
+      guard hasWatchHistory, let watched, case .loaded(let index) = lookup else { return nil }
+      if !reliable {
+        guard let matches = index.numberMatches[watched.id], matches.count == 1,
+          let match = matches.values.first, match.hasNoContraryEvidence, !match.numberingConflict else { return nil }
+      }
+      return watched.watchState.lastPlayedAt
+    }
+
+    func supersedes(
+      _ other: SeriesResult, retaining visibleSource: PlaybackServer.Destination?, published: SeriesProgress?, earlier: Bool
+    ) -> Bool {
       if snapshot?.remembered != other.snapshot?.remembered { return snapshot?.remembered == true }
       if hasWatchHistory != other.hasWatchHistory { return hasWatchHistory }
+      let date = comparableDate
+      let before = other.comparableDate
+      if let date, let before, date != before { return date > before }
       if reliable != other.reliable { return reliable }
-      guard hasWatchHistory, let date = watched?.watchState.lastPlayedAt,
-        let before = other.watched?.watchState.lastPlayedAt else { return false }
-      return date > before
+      // 只有尚未展示的同等结果按目录顺序打平。回前台时还要保留上轮可见的续播来源。
+      if let visibleSource, hasWatchHistory {
+        if other.snapshot?.server.destination == visibleSource { return false }
+        if snapshot?.server.destination == visibleSource { return true }
+      }
+      if other.snapshot?.progress == published { return false }
+      if (date != nil) != (before != nil) { return date != nil }
+      return earlier
     }
   }
+
+  /// 临时判断只查影响当前进度的季，跨季搜索等进度来源确定后再做。
+  typealias ChooseEpisode = (SeriesProgress, [ServerEpisodeLookup], _ provisional: Bool) async throws -> SeriesContinuation.Choice?
 
   /// 先用已经确认的集开放播放。没有命中上次观看的服务器时，继续比较后台返回的观看时间。
   private func progressiveContinuation(
     _ context: EpisodePlaybackContext, catalog: PlaybackServerCatalog, forceRefresh: Bool,
+    visibleSource: PlaybackServer.Destination?,
     reads: MoviePilotReads, refresh: RefreshRound, onAvailability: (PlaybackCoordinator.HeaderAvailability) -> Void,
     onDecision: (SeriesContinuationRead) -> Bool,
-    choose: (SeriesProgress, [ServerEpisodeLookup]) async throws -> SeriesContinuation.Choice?,
+    choose: ChooseEpisode,
     prefetch: (SeriesProgress, MoviePilotReads) async -> Void
   ) async throws -> SeriesContinuationRead? {
     let servers = catalog.playable(preferring: context.libraryItem?.server)
     let last = fileMemory?.lastServer(for: context.tmdbID)
+    // 回前台时先核对按钮上这集的进度来源。只等原目标，不能把同名新服务器当成它。
+    let visible = servers.first { $0.destination == visibleSource }?.name
     let progressRead = reporter.progressRead
     var lookups = servers.map(Self.timedOut).map(Optional.some)
-    var winner: SeriesResult?
-    var published: SeriesContinuationRead?
+    var winner: (result: SeriesResult, index: Int)?
+    var published: (progress: SeriesProgress, server: String)?
+    var currentDecision: SeriesContinuationRead?
     var prefetched = false
     guard let initial = scope.catalog else { throw CancellationError() }
-    func resolve(_ snapshot: SeriesSnapshot) async throws -> SeriesContinuationRead {
+    func resolve(_ snapshot: SeriesSnapshot, provisional: Bool) async throws -> SeriesContinuationRead {
       if !prefetched {
         await prefetch(snapshot.progress, reads)
         prefetched = true
       }
       return try await resolveContinuation(
         context, snapshot: snapshot, lookups: lookups.compactMap { $0 }, catalog: catalog,
-        forceRefresh: forceRefresh, choose: choose)
+        forceRefresh: forceRefresh, retaining: published?.progress == snapshot.progress ? published?.server : nil,
+        provisional: provisional, choose: choose)
     }
     try await readServers(servers) { server -> SeriesResult in
       do {
@@ -752,13 +790,22 @@ final class EpisodeResolver {
         return SeriesResult(snapshot: nil, lookup: .failed(server: server.name, message: PlaybackError.message(for: error)))
       }
     } consume: { index, result, pending in
+      // 新结果到达后需要用完整索引收尾，不能把先前占位的超时当成最终结果。
+      currentDecision = nil
       lookups[index] = result.lookup
-      if result.snapshot != nil, winner == nil { onAvailability(.available) }
-      if result.snapshot != nil, winner.map({ result.supersedes($0) }) ?? true { winner = result }
-      guard let winner, let snapshot = winner.snapshot, !pending.isEmpty, winner.reliable,
+      if let snapshot = result.snapshot {
+        if winner == nil { onAvailability(.available(snapshot.libraryItem)) }
+        if winner.map({ result.supersedes(
+          $0.result, retaining: visibleSource, published: published?.progress, earlier: index < $0.index)
+        }) ?? true {
+          winner = (result, index)
+        }
+      }
+      guard let winner = winner?.result, let snapshot = winner.snapshot, !pending.isEmpty, winner.reliable,
         published?.progress != snapshot.progress, snapshot.series.gaps.isEmpty,
-        last.map({ !pending.contains($0.server) }) ?? true else { return false }
-      let decision = try await resolve(snapshot)
+        last.map({ !pending.contains($0.server) }) ?? true,
+        snapshot.remembered || visible.map(pending.contains) != true else { return false }
+      let decision = try await resolve(snapshot, provisional: true)
       try self.scope.check()
       try self.serverPool.checkCatalogUnchanged(initial)
       let episode: MoviePilotEpisode
@@ -780,16 +827,17 @@ final class EpisodeResolver {
         self.fileMemory?.records(for: context.tmdbID).contains(where: {
           $0.episode == episode.tmdbEpisodeID && pending.contains($0.server)
         }) != true else { return false }
-      published = decision
+      published = (snapshot.progress, selected.server)
+      currentDecision = decision
       return !onDecision(decision) || snapshot.remembered
     }
-    guard let snapshot = winner?.snapshot else {
+    guard let snapshot = winner?.result.snapshot else {
       // 只有每台都确认没有这部剧才能撤掉入口。读取失败时沿用入库线索，按播放可重新核对。
       onAvailability(lookups.allSatisfy { $0 == nil } ? .unavailable : .retryable)
       return nil
     }
-    if let published, published.progress == snapshot.progress { return published }
-    return try await resolve(snapshot)
+    if let currentDecision { return currentDecision }
+    return try await resolve(snapshot, provisional: false)
   }
 
   /// 目录变化时，从选观看记录的服务器重新开始，不混用两轮结果。
@@ -797,10 +845,10 @@ final class EpisodeResolver {
   /// 等集索引时详情页可并行预读相关的季。MoviePilot 的集列表、季列表在一次判断里只读一次，
   /// 连同失败和空结果也由详情页和集索引共用；重试时第一次读跳过缓存。
   func seriesContinuation(
-    _ context: EpisodePlaybackContext, forceRefresh: Bool = false,
+    _ context: EpisodePlaybackContext, forceRefresh: Bool = false, visibleSource: PlaybackServer.Destination? = nil,
     onAvailability: (PlaybackCoordinator.HeaderAvailability) -> Void = { _ in },
     onDecision: ((SeriesContinuationRead) -> Bool)? = nil,
-    choose: (SeriesProgress, [ServerEpisodeLookup]) async throws -> SeriesContinuation.Choice? = { _, _ in nil },
+    choose: ChooseEpisode = { _, _, _ in nil },
     prefetch: (SeriesProgress, MoviePilotReads) async -> Void = { _, _ in }
   ) async -> SeriesContinuationRead? {
     let reads = MoviePilotReads(scope: scope, context: context, forced: forceRefresh)
@@ -816,16 +864,16 @@ final class EpisodeResolver {
       resetProvisionalTarget()
       if catalog.playable.count > 1, let onDecision {
         return try await self.progressiveContinuation(
-          context, catalog: catalog, forceRefresh: forceRefresh, reads: reads, refresh: refresh,
-          onAvailability: { state in
+          context, catalog: catalog, forceRefresh: forceRefresh, visibleSource: visibleSource,
+          reads: reads, refresh: refresh, onAvailability: { state in
             if case .available = state { opened = true }
             onAvailability(state)
           }, onDecision: onDecision, choose: choose, prefetch: prefetch)
       }
       guard let snapshot = try await self.firstSeries(
-        context, in: catalog, forceRefresh: forceRefresh) else { return nil }
+        context, in: catalog, forceRefresh: forceRefresh, onMissing: onAvailability) else { return nil }
       opened = true
-      onAvailability(.available)
+      onAvailability(.available(snapshot.libraryItem))
       async let lookups = self.episodeLookups(
         context, catalog: catalog, refresh: refresh, reads: reads, snapshot: snapshot)
       await prefetch(snapshot.progress, reads)
@@ -838,17 +886,19 @@ final class EpisodeResolver {
 
   private func resolveContinuation(
     _ context: EpisodePlaybackContext, snapshot: SeriesSnapshot, lookups: [ServerEpisodeLookup],
-    catalog: PlaybackServerCatalog, forceRefresh: Bool,
-    choose: (SeriesProgress, [ServerEpisodeLookup]) async throws -> SeriesContinuation.Choice?
+    catalog: PlaybackServerCatalog, forceRefresh: Bool, retaining server: String? = nil,
+    provisional: Bool = false, choose: ChooseEpisode
   ) async throws -> SeriesContinuationRead {
     var loaded = lookups
-    // 看完后优先在上次实播的服务器接下一集。单集首选、本人续播文件以及编号确认仍由原匹配规则决定。
-    if snapshot.remembered, let position = loaded.firstIndex(where: { $0.serverName == snapshot.server.name }), position > 0 {
+    // 同一进度下沿用已展示的可靠文件，避免仅因目录靠前的服务器迟到就换台。
+    // 本集首选、本人续播文件和编号确认仍由原匹配规则决定。
+    let preferred = snapshot.remembered ? snapshot.server.name : server
+    if let preferred, let position = loaded.firstIndex(where: { $0.serverName == preferred }), position > 0 {
       let own = loaded.remove(at: position)
       loaded.insert(own, at: 0)
     }
     var progress = snapshot.progress
-    var choice = try await choose(progress, loaded)
+    var choice = try await choose(progress, loaded, provisional)
     if context.episodeGroup == nil, snapshot.series.gaps.contains(where: { $0.kind == .possibleNextPage }),
       let offset = loaded.firstIndex(where: { $0.serverName == snapshot.server.name }) {
       var episodes = snapshot.series.episodes
@@ -866,7 +916,7 @@ final class EpisodeResolver {
         episodes.append(step.file)
         loaded[offset] = .loaded(index.supplementing(target, with: step.file))
         progress = step.progress
-        choice = try await choose(progress, loaded)
+        choice = try await choose(progress, loaded, provisional)
       }
     }
     // 定位目标和复核该集的记忆共用这一轮目录。换服时由 withCatalog 从观看记录开始重算一次。
@@ -880,7 +930,7 @@ final class EpisodeResolver {
         // 这里的条目全部来自本轮目录，尚未形成用户的播放请求，重算时不携带旧条目。
         throw PlaybackServerPool.CatalogChange.superseded
       }
-      choice = try await choose(progress, loaded)
+      choice = try await choose(progress, loaded, provisional)
     }
     let destinations = Dictionary(catalog.playable.map { ($0.name, $0.destination) }, uniquingKeysWith: { first, _ in first })
     return SeriesContinuationRead(progress: progress, lookups: loaded, destinations: destinations, choice: choice)
@@ -2038,12 +2088,24 @@ final class EpisodeResolver {
     let available = catalog.playable.first { $0.destination == queued.availableDestination }
     let firstServer = preferred?.server ?? available?.name ?? queued.context.libraryItem?.server
     let saved = fileMemory?.records(for: queued.context.tmdbID).filter { $0.episode == tmdbEpisodeID } ?? []
-    var required = Set(saved.map(\.server))
-    // 另一台可能直接取得本集，必须先核对决定集号的来源。与首选一起并发读，不等无关服务器。
+    let required = Set(saved.map(\.server))
     let source = progressServer.flatMap { server in
       firstServer != server.name || required.contains(where: { $0 != server.name }) ? server.name : nil
     }
-    if let source { required.insert(source) }
+    // 进度来源与本集文件同时核对。首选所在服本来就要读，同一台只查一次。
+    // 从开始核对起给来源服一个短窗口报告冲突，不让离线的来源服挡住已经确认的下一集。
+    let sourceDeadline = ContinuousClock.now.advanced(by: .milliseconds(200))
+    let sourceRead: SharedAttempt<ServerEpisodeLookup>?
+    if let source, !required.contains(source), let progressServer {
+      sourceRead = SharedAttempt { _ in
+        let loaded = try await self.episodeLookups(
+          queued.context, catalog: catalog, checking: queued.episode, only: [source], recheckingSource: source)
+        return loaded.first ?? Self.timedOut(progressServer)
+      }
+    } else {
+      sourceRead = nil
+    }
+    defer { sourceRead?.task.cancel() }
     if !required.isEmpty {
       let loaded = try await episodeLookups(
         queued.context, catalog: catalog, checking: queued.episode, remembering: [tmdbEpisodeID],
@@ -2059,13 +2121,27 @@ final class EpisodeResolver {
       continuationInvalidations.send(.init(series: queued.context.tmdbID, incompleteSources: [server.destination]))
       return .episodeUnavailable("媒体服务器的剧集列表不完整，请重新核对或手动选集")
     }
-    let candidates = catalog.playable(preferring: preferred?.server ?? firstServer)
-    if let progressServer {
-      let index = verified[progressServer.name]
-      if index?.blocksContinuation == true || (candidates.first != progressServer && index?.hasSeries != true) {
-        throw invalidContinuation(on: progressServer)
+    func checkSource(waitForConflict: Bool) async throws {
+      guard let progressServer else { return }
+      if waitForConflict, let sourceRead, sourceRead.completion.result == nil {
+        let remaining = ContinuousClock.now.duration(to: sourceDeadline)
+        if remaining > .zero {
+          _ = await PlaybackMetadataLookup.withinTimeout(remaining) {
+            try? await sourceRead.completion.wait()
+          }
+        }
+      }
+      try scope.check()
+      try serverPool.checkDestination(progressServer.destination)
+      // 读取失败只表示这次没有新证据。已经返回的身份冲突或整剧消失才会推翻原集号。
+      if verified[progressServer.name] == nil, case .loaded(let index) = try sourceRead?.completion.result?.get() {
+        verified[progressServer.name] = index
+      }
+      if let index = verified[progressServer.name], index.blocksContinuation || !index.hasSeries {
+        throw IncompleteProgressSource()
       }
     }
+    let candidates = catalog.playable(preferring: preferred?.server ?? firstServer)
     guard !candidates.isEmpty else { throw PlaybackError.noPlayableServer }
     var lookups: [String: ServerEpisodeLookup] = [:]
     var firstError: Error?
@@ -2089,6 +2165,12 @@ final class EpisodeResolver {
       }
       for server in servers {
         do {
+          if pass == .cached, server == progressServer, let sourceRead {
+            switch try await sourceRead.value() {
+            case .loaded(let index): verified[server.name] = index
+            case .failed(_, let message): throw PlaybackError.episodeUnavailable(message)
+            }
+          }
           let (index, attempt) = try await serverPool.withPreparationConnection(
             to: server, certificateFailures: &certificateFailures
           ) {
@@ -2108,7 +2190,9 @@ final class EpisodeResolver {
                   to: rebuilt, for: [tmdbEpisodeID], context: queued.context, on: connection)
                 verified[server.name] = index
               }
-              if server == progressServer, index.blocksContinuation { throw IncompleteProgressSource() }
+              if server == progressServer, index.blocksContinuation || (source != nil && !index.hasSeries) {
+                throw IncompleteProgressSource()
+              }
               let uncertainFiles = index.uncertainEpisodes(tmdbEpisodeID: tmdbEpisodeID)
               // 重建后的索引里，这份文件可能已按新编号确定，或者换成了另一档：确定的先试，明确属于别剧的文件始终排除。
               let confirmed = pass == .cached || pass == .refreshed || reread
@@ -2142,6 +2226,9 @@ final class EpisodeResolver {
                 reread = true
                 continue
               }
+              if !files.isEmpty, server != progressServer {
+                try await checkSource(waitForConflict: true)
+              }
               let attempt = try await self.prepareFirstPlayable(
                 Self.preferringFile(index.rememberedOrder[tmdbEpisodeID] == nil ? queued.preferredFile : nil,
                                     in: files, on: connection.serverName), on: connection,
@@ -2154,7 +2241,10 @@ final class EpisodeResolver {
               reread = true
             }
           }
-          if let prepared = attempt.prepared { return prepared }
+          if let prepared = attempt.prepared {
+            if server != progressServer { try await checkSource(waitForConflict: false) }
+            return prepared
+          }
           lookups[server.name] = .loaded(index)
           if firstError == nil { firstError = attempt.error }
           if missingIdentity == nil { missingIdentity = attempt.missingIdentity }
@@ -2167,7 +2257,7 @@ final class EpisodeResolver {
             outdated.append(server)
           }
         } catch is IncompleteProgressSource {
-          throw invalidContinuation(on: server)
+          throw invalidContinuation(on: progressServer ?? server)
         } catch {
           try PlaybackServerPool.rethrowIfInterrupted(error)
           // 本轮重建失败后，后续尝试不能再选刷新前的同一份文件。

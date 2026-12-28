@@ -1094,17 +1094,17 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 详情页「继续播放」一次判断：读这部剧的观看记录，观看记录那台的集索引按这一次读到的集建。
   /// 先等上一次播放的进度写回发完（最多 `pendingReportWait`），读到的才是刚看到的位置。
   func seriesContinuation(
-    _ context: EpisodePlaybackContext, forceRefresh: Bool = false,
+    _ context: EpisodePlaybackContext, forceRefresh: Bool = false, visibleSource: PlaybackServer.Destination? = nil,
     onAvailability: (HeaderAvailability) -> Void = { _ in },
     onDecision: ((EpisodeResolver.SeriesContinuationRead) -> Bool)? = nil,
-    choose: (EpisodeResolver.SeriesProgress, [ServerEpisodeLookup]) async throws -> SeriesContinuation.Choice? = { _, _ in nil },
+    choose: EpisodeResolver.ChooseEpisode = { _, _, _ in nil },
     prefetch: (EpisodeResolver.SeriesProgress, MoviePilotReads) async -> Void = { _, _ in }
   ) async -> EpisodeResolver.SeriesContinuationRead? {
     guard scope.canContinue, allowsPlayback else { return nil }
     await reporter.waitForQueued(atMost: Self.pendingReportWait)
     return await episodeResolver.seriesContinuation(
-      context, forceRefresh: forceRefresh, onAvailability: onAvailability,
-      onDecision: onDecision, choose: choose, prefetch: prefetch)
+      context, forceRefresh: forceRefresh, visibleSource: visibleSource,
+      onAvailability: onAvailability, onDecision: onDecision, choose: choose, prefetch: prefetch)
   }
 
   /// 试看的这一集整理好了：叫媒体服务器马上入库，不等它自己发现新文件（规则见 `EpisodeResolver.requestLibraryScan`）。
@@ -1135,7 +1135,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 首份文件出现后，面板继续补齐其他服务器和轨道。首屏只等要恢复的那份。
   private static let otherServersPanelWait: Duration = .seconds(3)
 
-  enum HeaderAvailability { case available, retryable, rechecking, unavailable }
+  enum HeaderAvailability {
+    case available(MediaServerItemRef?)
+    case retryable, rechecking, unavailable
+  }
 
   /// 首屏有了第一份可播文件即可使用。返回 false 时不再继续查其他服务器的续播点。
   typealias MovieDecisionHandler = @MainActor (MoviePlayDecision) -> Bool
@@ -1149,7 +1152,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       target, resuming: resuming, onAvailability: onAvailability, onDecision: onDecision) else { return nil }
     guard let file = resumed ?? list.automatic(in: list.options)?.file else {
       // 确认所有服务器都没有才收起入口。未读到时仍可按入库线索重试。
-      onAvailability?(list.unreadServers.isEmpty ? .unavailable : .available)
+      onAvailability?(list.unreadServers.isEmpty ? .unavailable : .available(nil))
       return nil
     }
     Logger.info(
@@ -1276,7 +1279,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           try publish()
           if first {
             opened = true
-            onAvailability?(.available)
+            onAvailability?(.available(nil))
             firstFiles.complete(with: .success(()))
           }
           guard !options.isEmpty else { return }
