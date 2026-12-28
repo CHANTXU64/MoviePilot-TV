@@ -98,6 +98,14 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   }
 
   private final class Source {
+    // STRM 直链可与 Emby 共用证书和地址。独立连接池让视频 Range 不与控制请求复用 HTTP/2 连接。
+    private static let strmSession: URLSession = {
+      let configuration = MediaServerHTTP.sharedSession.configuration
+      configuration.urlCredentialStorage = nil
+      return URLSession(configuration: configuration)
+    }()
+
+    var session: URLSession { strmPolicy == nil ? MediaServerHTTP.sharedSession : Self.strmSession }
     let url: URL
     let condition = NSCondition()
     let readers = NSHashTable<ProtectedVideoReader>.weakObjects()
@@ -188,6 +196,9 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   private var condition: NSCondition { source.condition }
   let discImageProbeEnabled: Bool
   private let boundsInitialFetch: Bool
+  // 起播期间只有主指针限时等待下一批字节。出画后仍由 Source 负责每一跳校验。
+  private var openingSTRM: SourceOpenPolicy?
+  private static let startupRangeBytes: Int64 = 32 << 20
   // 与 AetherEngine 的 resumedHeadFetchBytes 一致。自定义 IOReader 自行发送 Range。
   private static let resumedHeadBytes = 4 << 20
   private var closed = false
@@ -240,6 +251,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     source = Source(url: url, headers: headers, cookieVault: cookieVault,
       strmPolicy: strmPolicy, diagnostics: diagnostics, refused: refused)
     readRole = PlaybackSourceSample.protectedRead
+    openingSTRM = strmPolicy
     self.boundsInitialFetch = boundsInitialFetch
     if sharedByteLimit > 0, !headers.isEmpty || strmPolicy != nil {
       source.window = ByteWindow(limit: sharedByteLimit, cookie: cookieVault?.cookieHeader(for: url))
@@ -263,6 +275,13 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     condition.withLock {
       guard source.headers != nil, seekable else { return nil }
       return ProtectedVideoReader(copying: self)
+    }
+  }
+
+  func didPresentFirstFrame() {
+    condition.withLock {
+      openingSTRM = nil
+      condition.broadcast()
     }
   }
 
@@ -351,8 +370,15 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     }
     // 首次探测的重定向和凭据续期沿用同一范围。拿到文件长度后，回到开头也按正常播放读取。
     let bounded = source.strmPolicy != nil && !receivedData && recovery.attempts > 0 ? !boundsInitialFetch : boundsInitialFetch
-    let range = bounded && position == 0 && length == nil
-      ? "bytes=0-\(Self.resumedHeadBytes - 1)" : "bytes=\(position)-"
+    let range: String
+    if bounded && position == 0 && length == nil {
+      range = "bytes=0-\(Self.resumedHeadBytes - 1)"
+    } else if openingSTRM != nil, recovery.attempts == 0, let length, length - position > Self.startupRangeBytes {
+      // 解封装器跳过大附件后，按引擎的 32 MiB 窗口取首段；重连和正常播放沿用开放范围。
+      range = "bytes=\(position)-\(position + Self.startupRangeBytes - 1)"
+    } else {
+      range = "bytes=\(position)-"
+    }
     request.setValue(range, forHTTPHeaderField: "Range")
     return request
   }
@@ -374,7 +400,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
       return
     }
     guard length != 1, let url = response.url, let request = request(to: url, probingRange: true) else { return }
-    let probe = MediaServerHTTP.sharedSession.dataTask(with: request)
+    let probe = source.session.dataTask(with: request)
     rangeCheck = RangeCheck(deadline: deadline, probe: probe)
     if source.diagnostics != nil { traces[probe.taskIdentifier] = RequestTrace() }
     probe.delegate = self
@@ -406,6 +432,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   /// 首次探测和后续读取都在这里等待。只有新的调用可以复用取消后的指针，正在等待的调用立即退出。
   private func waitForInput(probing: Bool) -> Bool {
     if case .cancelled = state { state = .idle }
+    var readDeadline: Date?
     while !closed, error == nil, let headers = source.headers {
       if let check = rangeCheck {
         if check.deadline <= Date() { finishRangeCheck() }
@@ -417,14 +444,22 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
       case .cancelled:
         return false
       case .reading(let task):
-        if let deadline = recovery.deadline, position == requestStart {
-          // 首包预算只约束起播及重连，不能缩短收到数据后整条流的正常读取超时。
+        // 从解封装器真正缺字节时开始计时。响应头、其他指针唤醒和已缓存的播放时间都不算新数据。
+        var deadline = position == requestStart ? recovery.deadline : nil
+        if let policy = openingSTRM, receivedData {
+          let limit = readDeadline ?? Date().addingTimeInterval(policy.firstByteTimeout)
+          readDeadline = limit
+          deadline = min(deadline ?? limit, limit)
+        }
+        if let deadline {
           if deadline <= Date() {
             traces[task.taskIdentifier]?.timedOut = true
             record(.completed, task: task, errorCode: NSURLErrorTimedOut)
-            if !receivedData, let policy = source.strmPolicy, recovery.attempts == 0 {
-              // 与引擎的 URL 取流一致，首次无响应时换一种 Range 再试一次。
+            if let policy = source.strmPolicy, recovery.attempts == 0,
+              !receivedData || (openingSTRM != nil && seekable) {
+              // 首次无响应时换一种 Range；已交付过数据时从未读位置续取一次。
               task.cancel()
+              readDeadline = nil
               recovery = Recovery(attempts: 1, deadline: Date().addingTimeInterval(policy.sizeProbeTimeout))
               state = .idle
             } else {
@@ -467,7 +502,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
         sentHeaders = headers
         redirects = 0
         guard let request = request(to: source.url) else { return false }
-        let next = MediaServerHTTP.sharedSession.dataTask(with: request)
+        let next = source.session.dataTask(with: request)
         if !receivedData, let policy = source.strmPolicy, recovery.deadline == nil {
           recovery.deadline = Date().addingTimeInterval(policy.firstByteTimeout)
         }
@@ -687,7 +722,9 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
         return
       }
       if !data.isEmpty {
-        if !receivedData, source.strmPolicy != nil { recovery = Recovery() }
+        if source.strmPolicy != nil, !reconnecting, position == requestStart, buffer.isEmpty {
+          recovery = Recovery()
+        }
         bytesReceived += Int64(data.count)
         if reconnecting { reconnecting = false }
         source.window?.append(data, at: position + Int64(buffer.count))

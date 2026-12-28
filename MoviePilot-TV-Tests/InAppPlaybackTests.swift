@@ -4187,6 +4187,57 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertNil(coordinator.failure)
   }
 
+  func testEmbySTRMStuckBeforeLoadReturnsUsesSameSessionAndResumePoint() async throws {
+    let coordinator = makeCoordinator(makeService())
+    defer { coordinator.endCurrentSession() }
+    let session = try await startEpisodeSession(
+      coordinator, playbackInfo: Self.strmPlaybackInfo, itemJSON: Self.strmEpisode)
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(
+      signalsForTesting: signals.signals, startupTimeout: .milliseconds(150), openStream: signals.openStream)
+    session.usePlayerForTesting(player)
+    session.start()
+    try await signals.waitUntilEngineTakesOver(player)
+    XCTAssertEqual(session.sourceDescription, "STRM 直链")
+    signals.beginReloadAfterBackgroundTeardown()
+    XCTAssertNil(player.loadReturnedAt)
+    try await waitUntil { session.sourceDescription == "直连 Emby" }
+    try await signals.waitUntilEngineTakesOver(player)
+    let fallback = player.generation
+    XCTAssertEqual(player.loadedStartTime, 600)
+    XCTAssertEqual(session.playback.stream.playSessionID, "ps")
+    XCTAssertEqual(session.mediaSource.id, "source")
+    try await Task.sleep(for: .milliseconds(270))
+    XCTAssertNil(player.loadReturnedAt, "Emby 正常载入不受直链等待限制")
+    signals.finishReading(chapters: [])
+    signals.hasFirstFrame = true
+    try await waitUntil { player.firstFrameAt != nil && player.loadReturnedAt != nil }
+    XCTAssertEqual(player.generation, fallback)
+    XCTAssertTrue(coordinator.session === session)
+    XCTAssertNil(coordinator.failure)
+  }
+
+  func testEmbySTRMFirstFrameCancelsWaitEvenBeforeLoadReturns() async throws {
+    let coordinator = makeCoordinator(makeService())
+    defer { coordinator.endCurrentSession() }
+    let session = try await startEpisodeSession(
+      coordinator, playbackInfo: Self.strmPlaybackInfo, itemJSON: Self.strmEpisode)
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(
+      signalsForTesting: signals.signals, startupTimeout: .milliseconds(150), openStream: signals.openStream)
+    session.usePlayerForTesting(player)
+    session.start()
+    try await signals.waitUntilEngineTakesOver(player)
+    signals.hasFirstFrame = true
+    try await Task.sleep(for: .milliseconds(270))
+    XCTAssertEqual(session.sourceDescription, "STRM 直链")
+    XCTAssertNotNil(player.firstFrameAt)
+    signals.finishReading(chapters: [])
+    try await waitUntil { player.loadReturnedAt != nil }
+    XCTAssertTrue(coordinator.session === session)
+    XCTAssertNil(coordinator.failure)
+  }
+
   func testEmbySTRMExhaustsBothRoutesOnceBeforeFailure() async throws {
     let coordinator = makeCoordinator(makeService())
     defer { coordinator.endCurrentSession() }

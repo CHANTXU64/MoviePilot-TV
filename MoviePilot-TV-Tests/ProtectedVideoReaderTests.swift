@@ -302,6 +302,76 @@ final class ProtectedVideoReaderTests: XCTestCase {
     XCTAssertEqual(reader.failure?.underlyingCode, NSURLErrorTimedOut)
   }
 
+  func testSTRMStartupResumesStalledBodyAtNextByteAndStopsBoundingAfterFrame() async throws {
+    let requests = Requests()
+    let (hold, release) = AsyncStream<Void>.makeStream()
+    let server = try await PlaybackHTTPFixture.start { request in
+      requests.record(request)
+      let offset: Int
+      switch requests.all.count {
+      case 1: offset = 0
+      case 2: offset = 4096
+      case 3: offset = 4100
+      default: offset = 8192
+      }
+      let end = offset == 4096 ? offset + 7 : offset + 3
+      let headers = "HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\n"
+        + "Content-Range: bytes \(offset)-\(end)/50000000\r\nContent-Length: \(end - offset + 1)\r\nConnection: close\r\n\r\n"
+      return Data(headers.utf8) + Data((offset..<(offset + 4)).map { UInt8(truncatingIfNeeded: $0) })
+    } beforeClosing: {
+      for await _ in hold {}
+    }
+    defer { release.finish(); server.cancel() }
+    let reader = ProtectedVideoReader(url: try url(server), headers: [:], probeDisc: false,
+      strmPolicy: .init(firstByteTimeout: 0.25, sizeProbeTimeout: 0.5))
+    defer { reader.retire() }
+    await Task.detached {
+      var byte: UInt8 = 0
+      XCTAssertEqual(reader.read(&byte, size: 1), 1)
+      XCTAssertEqual(reader.seek(offset: 4096, whence: SEEK_SET), 4096)
+      let start = ContinuousClock.now
+      for expected in UInt8(0)..<8 {
+        XCTAssertEqual(reader.read(&byte, size: 1), 1)
+        XCTAssertEqual(byte, expected)
+      }
+      XCTAssertLessThan(start.duration(to: .now), .seconds(2))
+      reader.didPresentFirstFrame()
+      XCTAssertEqual(reader.seek(offset: 8192, whence: SEEK_SET), 8192)
+      XCTAssertEqual(reader.read(&byte, size: 1), 1)
+    }.value
+    XCTAssertNil(reader.failure)
+    XCTAssertEqual(requests.ranges, [
+      "range: bytes=0-", "range: bytes=4096-33558527", "range: bytes=4100-", "range: bytes=8192-",
+    ])
+  }
+
+  func testSTRMStartupSecondRangeWithoutBodyExhaustsOneRetry() async throws {
+    let requests = Requests()
+    let (hold, release) = AsyncStream<Void>.makeStream()
+    let server = try await PlaybackHTTPFixture.start { request in
+      requests.record(request)
+      return Self.range(request, data: Data(0..<32), disconnectAfter: requests.all.count == 1 ? 4 : 0)
+    } beforeClosing: {
+      for await _ in hold {}
+    }
+    defer { release.finish(); server.cancel() }
+    let reader = ProtectedVideoReader(url: try url(server), headers: [:], probeDisc: false,
+      strmPolicy: .init(firstByteTimeout: 0.25, sizeProbeTimeout: 0.25))
+    defer { reader.retire() }
+    await Task.detached {
+      var byte: UInt8 = 0
+      XCTAssertEqual(reader.read(&byte, size: 1), 1)
+      XCTAssertEqual(reader.seek(offset: 12, whence: SEEK_SET), 12)
+      let start = ContinuousClock.now
+      XCTAssertEqual(reader.read(&byte, size: 1), -1)
+      XCTAssertLessThan(start.duration(to: .now), .seconds(2))
+    }.value
+    XCTAssertEqual(requests.ranges, ["range: bytes=0-", "range: bytes=12-", "range: bytes=12-"])
+    let failure = try XCTUnwrap(reader.failure)
+    XCTAssertEqual(failure.underlyingCode, NSURLErrorTimedOut)
+    XCTAssertTrue(PlaybackFailureMessage.canTryNextRoute(failure, fromDirectSTRM: true))
+  }
+
   func testProtectedPlayerReportsRedirectAndRefusalWithoutAddressesOrCredentials() async throws {
     let requests = Requests()
     let destination = try await PlaybackHTTPFixture.start { request in
