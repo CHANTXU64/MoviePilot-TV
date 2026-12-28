@@ -292,6 +292,36 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertTrue(home.continueWatching.isEmpty)
   }
 
+  func testDelegatedHistoryRechecksOnlyNewCoverageUnderTheMembersSession() async throws {
+    let manager = launch()
+    try login(manager, id: 1)
+    let member = try login(manager, id: 2)
+    let pool = try await familyPool(manager)
+    _ = try await pool.catalog()
+    let proxy = try XCTUnwrap(manager.current.adminSessionProxy)
+    XCTAssertFalse(manager.current.accessPolicy.canViewHistory)
+    await stub.respond("/history/transfer", json:
+      #"{"list":[{"id":1,"media_source":"themoviedb","media_id":"100","type":"电视剧","seasons":"S01","episodes":"E01","dest":"/show/one.mkv","status":true}],"total":1}"#)
+    let targets: Set<TransferRecordQuery.Target> = [
+      .init(server: "Living", itemID: "one", path: "/show/one.mkv"),
+      .init(server: "Living", itemID: "two", path: "/show/two.mkv", needsRecord: false, coverageKey: "second"),
+    ]
+    let first = try await proxy.transferRecords(
+      queries: ["剧名*", "Original*"], tmdbID: 100, previous: [:],
+      pageSize: 500, budget: .init(10), targets: targets, checkedCoverage: [])
+    XCTAssertEqual(first.order, ["剧名*", "Original*"])
+    XCTAssertTrue(first.complete)
+    let again = try await proxy.transferRecords(
+      queries: ["剧名*", "Original*"], tmdbID: 100, previous: first.queries,
+      pageSize: 500, budget: .init(10), targets: targets, checkedCoverage: ["second"])
+    XCTAssertEqual(again.order, ["剧名*"])
+    XCTAssertEqual(again.records, first.records)
+    let authorization = await stub.header(named: "Authorization", forPath: "/api/v1/history/transfer")
+    XCTAssertEqual(authorization, "Bearer token-1")
+    XCTAssertEqual(manager.recordID, member.id)
+    XCTAssertFalse(manager.current.accessPolicy.canViewHistory)
+  }
+
   func testFamilyDirectUsesOnlyMembersInvalidBindingAndRevokesOnRemoval() async throws {
     let manager = launch()
     let admin = try login(manager, id: 1)

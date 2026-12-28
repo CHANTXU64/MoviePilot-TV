@@ -261,12 +261,12 @@ final class AdminSessionProxy {
 
   func transferRecords(
     queries: [String], tmdbID: Int, previous: [String: TransferRecordQuery],
-    pageSize: Int, budget: TransferRecordQuery.Budget, targets: Set<TransferRecordQuery.Target> = []
+    pageSize: Int, budget: TransferRecordQuery.Budget, targets: Set<TransferRecordQuery.Target>, checkedCoverage: Set<String>
   ) async throws -> TransferRecordQuery.Batch {
     guard member?.accessPolicy.canViewHistory == false, tmdbID > 0 else { throw CancellationError() }
     return try await use { api in
       try await TransferRecordQuery.readBatch(
-        queries: queries, tmdbID: tmdbID, previous: previous, pageSize: pageSize, budget: budget, targets: targets
+        queries: queries, tmdbID: tmdbID, previous: previous, pageSize: pageSize, budget: budget, targets: targets, checkedCoverage: checkedCoverage
       ) { title, page in
         try await api.fetchEpisodeMatchTransferRecords(title: title, page: page, count: pageSize)
       }

@@ -9,10 +9,57 @@ nonisolated struct TransferRecordFiles: Sendable {
   struct Snapshot: Codable, Sendable {
     let checkedAt: Date
     let batch: TransferRecordQuery.Batch
+    /// 文件摘要 → 上次核实该文件覆盖范围的时间。旧版仅存摘要集合，保留整理记录，重新核实范围。
+    var checkedCoverage: [String: Date]?
+    private enum CodingKeys: String, CodingKey {
+      case checkedAt, batch
+      case checkedCoverage = "coverageCheckedAt"
+    }
+
+    private static func valid(_ date: Date, at now: Date) -> Bool {
+      let age = now.timeIntervalSince(date)
+      return age >= 0 && age < TransferRecordFiles.lifetime
+    }
 
     func valid(at now: Date) -> Bool {
-      let age = now.timeIntervalSince(checkedAt)
-      return age >= 0 && age < TransferRecordFiles.lifetime
+      Self.valid(checkedAt, at: now)
+    }
+
+    /// 整剧仍可增量读取，但内存结果和磁盘预览不能跳过已经到期的核对。
+    func reusable(at now: Date) -> Bool {
+      valid(at: now) && checkedCoverage?.values.allSatisfy { Self.valid($0, at: now) } != false
+    }
+
+    func currentCoverage(at now: Date) -> [String: Date] {
+      checkedCoverage?.filter { Self.valid($0.value, at: now) } ?? [:]
+    }
+
+    static func refreshed(
+      _ fresh: TransferRecordQuery.Batch, previous: Self?, queries: [String],
+      files: Set<TransferRecordQuery.Target>, previousChecks: [String: Date], at now: Date
+    ) -> Self {
+      guard fresh.complete else {
+        return Self(
+          checkedAt: previous?.checkedAt ?? now,
+          batch: previous.map { fresh.retainingUncheckedRecords(from: $0.batch) } ?? fresh)
+      }
+      let searchedAll = fresh.searchedAll(queries)
+      var checks: [String: Date] = [:]
+      for file in files {
+        guard let key = file.coverageKey else { continue }
+        // 提前结束时，只有本轮要求精确命中的文件完成了核对，其余沿用原时间。
+        checks[key] = searchedAll || file.needsRecord ? now : (previousChecks[key] ?? now)
+      }
+      return Self(checkedAt: now, batch: fresh, checkedCoverage: checks)
+    }
+
+    func covers(_ files: Set<TransferRecordQuery.Target>, requiringExactPath: Bool = false) -> Bool {
+      // 冷启动预览和后到的服务器都不能把整剧的核对时间当作新文件的核对时间。
+      guard batch.complete, files.allSatisfy({ file in
+        guard let key = file.coverageKey else { return true }
+        return checkedCoverage?[key] != nil
+      }) else { return false }
+      return batch.covers(files, requiringExactPath: requiringExactPath)
     }
   }
 

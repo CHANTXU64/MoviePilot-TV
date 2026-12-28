@@ -1067,7 +1067,7 @@ final class EpisodeResolver {
         result.files.contains(where: { $0.server == profile && $0.needsRecord }) else { return nil }
       return result
     } : nil
-    let combined = cached?.batch.records.filter { ($0.placement?.episodes.count ?? 0) > 1 } ?? []
+    let combined = cached?.verified?.records.filter { ($0.placement?.episodes.count ?? 0) > 1 } ?? []
     let knownPaths = Set(combined.compactMap { EpisodeFilePath(path: $0.path)?.fullPath })
     // 记忆只提示复查本人的清单中哪个合并文件，不能凭记忆恢复覆盖范围。
     let rememberedPairs = canRead ? fileMemory?.records(for: context.tmdbID).filter {
@@ -1093,9 +1093,16 @@ final class EpisodeResolver {
           checkingPaths.insert(path)
         }
       }
+      let coverageKey = file.tmdbEpisodeID.flatMap { firstID -> String? in
+        guard file.episodeNumberEnd == nil else { return nil }
+        return LibraryRecognitionHistory.digest([
+          profile, file.id, parsed.fullPath, String(firstID), file.seasonNumber.map(String.init) ?? "",
+          file.episodeNumber.map(String.init) ?? "",
+        ])
+      }
       return .init(server: profile, itemID: file.id, path: path,
         needsRecord: file.tmdbEpisodeID == nil || checkingPaths.contains(path),
-        season: file.seasonNumber, episode: file.episodeNumber)
+        season: file.seasonNumber, episode: file.episodeNumber, coverageKey: coverageKey)
     })
     rememberTransferRecordRequest(
       key, server: connection.serverName, files: targets, complete: series.incompleteReason == nil)
@@ -1125,7 +1132,7 @@ final class EpisodeResolver {
         await self?.episodeEvidence(episodes: episodes, local: local, tmdbID: context.tmdbID, on: connection)
           ?? EpisodeEvidence()
       })
-    if !combined.isEmpty, let cached { sources.knownCombinedHistory = cached.evidence() }
+    if !combined.isEmpty, let cached { sources.knownCombinedHistory = cached.evidence(for: targets) }
     sources.checkingPaths = checkingPaths
     return sources
   }
@@ -1389,14 +1396,24 @@ final class EpisodeResolver {
       self.shouldPersist = shouldPersist
     }
 
-    func evidence(for targets: Set<TransferRecordQuery.Target> = []) -> EpisodeTransferEvidence {
+    func evidence(for targets: Set<TransferRecordQuery.Target>) -> EpisodeTransferEvidence {
       let checked = verified ?? .init(failed: true)
       var result = EpisodeTransferEvidence(batch: checked, prefixes: prefixes)
       result.isPreview = fromDisk
-      // 历史快照只补展示用集号，不参与剧集组推断、确认文件、进度和试看。
+      // 已核实记录提供正向证据。快照只参与路径消歧和单集预览。
       guard !targets.isEmpty, fromDisk || (!batch.complete && checked.records != batch.records) else { return result }
       let paths = targets.compactMap(\.filePath)
       let matches = EpisodeFilePath.matches(batch.records, paths: paths, unresolvedPaths: batch.unresolvedPaths ?? [])
+      if !fromDisk {
+        // 旧记录只能否决本服被更强路径或同级冲突推翻的后缀匹配，不能据此恢复起播资格。
+        let current = EpisodeFilePath.matches(checked.records, paths: paths, unresolvedPaths: result.unresolvedPaths)
+        for path in paths {
+          guard let match = path.match(in: current), match.rank != .exact, let placement = match.placement,
+            let combined = matches[path.fullPath], combined.rank >= match.rank, combined.placement != placement
+          else { continue }
+          result.unresolvedPaths.insert(path.fullPath)
+        }
+      }
       result.cachedSingles = targets.compactMap { file in
         guard file.needsRecord, let path = file.filePath,
           let placement = path.match(in: matches)?.placement, placement.episodes.count == 1 else { return nil }
@@ -1408,14 +1425,12 @@ final class EpisodeResolver {
     func covers(_ requested: Set<TransferRecordQuery.Target>, queries: [String], in round: TransferRecordQuery.Budget) -> Bool {
       if requested.isSubset(of: files) { return true }
       // 某服的精确命中可以提前结束前缀查询，但不能替后到的另一服确认弱匹配。
-      let searchedAll = verified.map { value in
-        value.complete && queries.allSatisfy { value.queries[$0] != nil }
-      } ?? false
+      let searchedAll = verified?.searchedAll(queries) == true
       if budget === round, searchedAll { return true }
       // 后到的服务器可以复用同一批记录。同服条目或路径改变时始终重新查询。
       let known = Set(files.map(\.server))
       return requested.subtracting(files).allSatisfy { !known.contains($0.server) }
-        && batch.covers(requested, requiringExactPath: !searchedAll)
+        && snapshot.covers(requested, requiringExactPath: !searchedAll)
     }
   }
 
@@ -1456,18 +1471,22 @@ final class EpisodeResolver {
         prior = await disk?.read(series: tmdbID, now: self.now())
         try validate()
       }
-      if !currentPartition() || prior?.valid(at: self.now()) == false { prior = nil }
-      if allowsPreview, last == nil, let prior, prior.batch.complete, prior.batch.covers(requested) {
+      let readAt = self.now()
+      if !currentPartition() || prior?.valid(at: readAt) == false { prior = nil }
+      if allowsPreview, last == nil, let prior, prior.reusable(at: readAt), prior.covers(requested) {
         return SeriesTransferRecords(prior, files: requested, prefixes: prefixes, budget: budget, verified: nil)
       }
-      let previous = incremental && !forceRefresh && prior?.batch.complete == true ? prior?.batch.queries ?? [:] : [:]
+      let baseline = incremental && !forceRefresh && prior?.batch.complete == true ? prior : nil
+      let previous = baseline?.batch.queries ?? [:]
+      let previousChecks = baseline?.currentCoverage(at: readAt) ?? [:]
+      let checkedCoverage = Set(previousChecks.keys)
       let targets = forceRefresh || !incremental || prior?.batch.hasUnresolvedConflicts == true ? [] : requested
       var fresh: TransferRecordQuery.Batch
       do {
         if api.accessPolicy.canViewHistory {
           fresh = try await TransferRecordQuery.readBatch(
             queries: queries, tmdbID: tmdbID, previous: previous,
-            pageSize: Self.transferRecordPageSize, budget: budget, targets: targets
+            pageSize: Self.transferRecordPageSize, budget: budget, targets: targets, checkedCoverage: checkedCoverage
           ) { query, page in
             try await self.scope.withAPI {
               try await $0.fetchEpisodeMatchTransferRecords(title: query, page: page, count: Self.transferRecordPageSize)
@@ -1477,7 +1496,7 @@ final class EpisodeResolver {
           guard let proxy = api.adminSessionProxy else { throw CancellationError() }
           fresh = try await proxy.transferRecords(
             queries: queries, tmdbID: tmdbID, previous: previous,
-            pageSize: Self.transferRecordPageSize, budget: budget, targets: targets)
+            pageSize: Self.transferRecordPageSize, budget: budget, targets: targets, checkedCoverage: checkedCoverage)
         }
       } catch {
         try validate()
@@ -1493,10 +1512,9 @@ final class EpisodeResolver {
       // 同轮其他服务器已读到的多集记录仍然有效。不能把共享预算耗尽当作又一次空查询。
       if fresh.exhausted, fresh.queries.isEmpty, let last, last.budget === budget { return last }
       fresh.preserveConflicts(from: prior?.batch)
-      let merged = prior.map { fresh.retainingSingles(from: $0.batch) } ?? fresh
-      let checkedAt = fresh.complete ? self.now() : prior?.checkedAt ?? self.now()
       return SeriesTransferRecords(
-        .init(checkedAt: checkedAt, batch: merged), files: requested, prefixes: prefixes,
+        .refreshed(fresh, previous: prior, queries: queries, files: requested, previousChecks: previousChecks, at: self.now()),
+        files: requested, prefixes: prefixes,
         budget: budget, verified: fresh, shouldPersist: fresh.complete || prior != nil || fresh.hasUnresolvedConflicts)
     }
     return try await scope.run {
@@ -1505,7 +1523,7 @@ final class EpisodeResolver {
         value = try await transferRecords.value(
           for: key, forceRefresh: forceRefresh,
           acceptsCachedValue: {
-            $0.snapshot.valid(at: now()) && (allowsPreview || !$0.fromDisk)
+            $0.snapshot.reusable(at: now()) && (allowsPreview || !$0.fromDisk)
               && $0.covers(requested, queries: queries, in: budget) && acceptsCachedValue($0)
           }, validate: validate, shouldStore: currentPartition, load: load)
         if currentPartition(), !value.covers(requested, queries: queries, in: budget) {

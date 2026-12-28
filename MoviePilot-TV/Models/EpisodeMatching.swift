@@ -7,7 +7,7 @@ import Foundation
 // 服务器上的季号集号来自整理时写进的文件名或 NFO：按默认顺序，或按订阅时选的剧集组，和详情页现在选的剧集组无关。
 // 按可信程度依次对应：
 // 1. 文件带 TMDB 单集编号：确定。一个文件包含多集、只记了第一集的编号时，按默认顺序核对后覆盖后几集。
-// 2. 文件对上 MoviePilot 的整理记录：比较完整路径或共同路径尾部，再按记录换算成 TMDB 单集。
+// 2. 整理记录优先完整路径，再看后缀和季集号是否一致。仅后缀命中且编号矛盾时不能抢走本服的同号集。
 // 3. 按整理时使用的编号找同季同集。单集资料不是从 TMDB 取的文件（见 `MediaLibraryProfile.independentFiles`），
 //    外部编号在 TMDB 反查到这部剧的一集，或标题和 TMDB 某种语言里同季唯一的具体标题一致，就算确定；
 //    其余候选在面板里说明日期等依据。
@@ -607,7 +607,9 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
       guard let first = placement.episodes.first else { return nil }
       return Self.episodeID(number: first, in: lists[placement.list])
     })
-    let plan = Plan(episodes: episodes, history: history ?? .init(records: records), listedSeriesIDs: listedSeriesIDs, lists: lists)
+    let seasonEvidence = lists.mapValues(SeasonEvidence.init)
+    var plan = Plan(
+      episodes: episodes, history: history ?? .init(records: records), listedSeriesIDs: listedSeriesIDs, lists: seasonEvidence)
     self.incompleteReason = incompleteReason
     var confirmed: [Int: [ServerMediaItem]] = [:]
     var uncertain: [Int: [UncertainFile]] = [:]
@@ -660,9 +662,10 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
       }
       for id in ids.dropFirst() { confirm(file, as: id) }
     }
+    // 首集和核实过的后续集已进入同一张表。后缀冲突裁决、起播和连播都以它为准。
+    plan.resolveConflictingNumbers(confirmed: confirmed.keys, lists: seasonEvidence)
     disputedCoverage = disputed
     uncertainGroupEpisodes = plan.uncertainGroupEpisodes
-    let seasonEvidence = lists.mapValues(SeasonEvidence.init)
     let translated = evidence.translatedSeasons.mapValues { $0.map(SeasonEvidence.init) }
     let filesBySeason = Dictionary(grouping: plan.files) { SeasonCopy($0, listedSeriesIDs: listedSeriesIDs) }
     let offsets = plan.seasonOffsets(using: seasonEvidence, filesBySeason: filesBySeason)
@@ -671,6 +674,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
         EpisodeTitle.normalized(file.name).map { ($0, file.episodeNumber) }
       }, by: \.0).mapValues { Set($0.map(\.1)) }
     }
+    var recorded: [(file: ServerMediaItem, ids: [Int])] = []
     for file in plan.files where file.tmdbEpisodeID == nil {
       switch plan.step(for: file) {
       case .recorded(let placement):
@@ -687,7 +691,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
           if ids.count > 1, let first = placement.episodes.first {
             firstEpisodes[file.id] = Self.episodeID(number: first, in: lists[placement.list])
           }
-          ids.forEach { confirm(file, as: $0) }
+          recorded.append((file, ids))
           summary.byTransferRecord += 1
         }
       case .numbered(let key, let range):
@@ -763,6 +767,10 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
           summary.unidentified += 1
         }
       }
+    }
+    // TMDB 单集 ID 和已核实的合并范围在前。同一档按媒体服务器的顺序保留所有版本。
+    for (file, ids) in recorded.sorted(by: { plan.priority(of: $0.file) > plan.priority(of: $1.file) }) {
+      ids.forEach { confirm(file, as: $0) }
     }
     for (file, id, _) in lateMatches { confirm(file, as: id) }
     confirmedBy = Dictionary(lateMatches.map { ($0.file.id, $0.basis) }, uniquingKeysWith: { first, _ in first })
@@ -953,9 +961,19 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
   /// 每个没有编号的文件走哪一步。`requiredLists` 和建表共用，读的列表和用的列表一致。
   private struct Plan {
     let files: [ServerMediaItem]
+    enum RecordPriority: Comparable {
+      case conflicting, unnumbered, matchingNumber, exactPath
+    }
+    private var priorities: [String: RecordPriority] = [:]
+
+    func priority(of file: ServerMediaItem) -> RecordPriority {
+      priorities[file.id] ?? .unnumbered
+    }
+
     /// 服务器条目 ID → 整理记录里的位置。
-    let placements: [String: EpisodePlacement]
-    let groups: [String: String]
+    private(set) var placements: [String: EpisodePlacement]
+    private(set) var groups: [String: String]
+    private var conflictingNumbers: [String: EpisodePlacement] = [:]
     var comparisonLists = Set<EpisodeListKey>()
     var uncertainGroupEpisodes = Set<Int>()
     let conflicts: Set<String>
@@ -977,7 +995,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
 
     init(
       episodes: [ServerMediaItem], history: EpisodeTransferEvidence, listedSeriesIDs: [String: String],
-      lists: [EpisodeListKey: [TmdbEpisode]]? = nil
+      lists: [EpisodeListKey: SeasonEvidence]? = nil
     ) {
       files = episodes.filter(\.hasFile)
       if history.records.isEmpty {
@@ -1004,10 +1022,22 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
           continue
         }
         let agrees = placement.agreesWithNumbering(of: file.item)
+        let priority: RecordPriority
+        if match.rank == .exact { priority = .exactPath }
+        else if agrees { priority = .matchingNumber }
+        else if file.item.seasonNumber == nil || file.item.episodeNumber == nil { priority = .unnumbered }
+        else { priority = .conflicting }
+        priorities[file.item.id] = priority
         if file.item.episodeNumberEnd != nil {
           // 原生范围优先，整理记录不能缩短、扩大或改写已声明的合并集。
           if agrees { resolved[file.item.id] = placement }
           else { conflicts.insert(file.item.id) }
+        } else if priority == .conflicting, file.item.tmdbEpisodeID == nil {
+          // 先让该文件按原生编号参与匹配。待对照各套集表后，才能判断是否有更可靠的同集文件。
+          if history.complete && !match.needsDeclaredRange {
+            conflictingNumbers[file.item.id] = placement
+            comparisonLists.insert(placement.list)
+          }
         } else if !match.needsDeclaredRange && (history.complete || !match.requiresCompleteHistory) {
           resolved[file.item.id] = placement
         } else if agrees {
@@ -1016,7 +1046,6 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
           conflicts.insert(file.item.id)
         }
       }
-      placements = resolved
       var scopes: [Directory: Set<EpisodeListKey>] = [:]
       var prefixAnchors = Set<Directory>()
       var disputed = Set<Directory>()
@@ -1034,7 +1063,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
           guard let id = file.item.tmdbEpisodeID, let number = file.item.episodeNumber,
             let directory = Directory(file), let keys = scopes[directory], keys.count == 1, let key = keys.first
           else { continue }
-          if ServerEpisodeIndex.episodeID(number: number, in: lists[key]) != id { disputed.insert(directory) }
+          if lists[key]?.episodes[number]?.id != id { disputed.insert(directory) }
         }
       }
       var groups = resolved.compactMapValues(\.list.episodeGroup)
@@ -1068,11 +1097,11 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
             && anchors.allSatisfy { lists[$0] != nil }
             && entries.allSatisfy { item in
               guard let id = item.tmdbEpisodeID, let number = item.episodeNumber else { return true }
-              return ServerEpisodeIndex.episodeID(number: number, in: lists[candidate]) == id
+              return lists[candidate]?.episodes[number]?.id == id
             }
           for item in entries where item.tmdbEpisodeID == nil {
             guard let number = item.episodeNumber else { continue }
-            let ids = candidates.compactMap { ServerEpisodeIndex.episodeID(number: number, in: lists[$0]) }
+            let ids = candidates.compactMap { lists[$0]?.episodes[number]?.id }
             if consistent, !ids.isEmpty {
               groups[item.id] = candidate.episodeGroup
             } else {
@@ -1082,8 +1111,30 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
         }
       }
       for (id, placement) in possibleCombinations { groups[id] = placement.list.episodeGroup }
+      placements = resolved
       self.groups = groups
       self.conflicts = conflicts
+    }
+
+    /// 列表请求阶段只收集候选。等所有可靠来源都已展开到 TMDB 单集，才采用没有竞争对象的弱记录。
+    mutating func resolveConflictingNumbers(confirmed: some Sequence<Int>, lists: [EpisodeListKey: SeasonEvidence]) {
+      guard !conflictingNumbers.isEmpty else { return }
+      var claimed = Set(confirmed)
+      for file in files where file.tmdbEpisodeID == nil {
+        switch step(for: file) {
+        case .recorded(let placement):
+          claimed.formUnion(placement.episodes.compactMap { lists[placement.list]?.episodes[$0]?.id })
+        case .numbered(let key, let range):
+          claimed.formUnion(range.compactMap { lists[key]?.episodes[$0]?.id })
+        case .unidentified: break
+        }
+      }
+      for (file, placement) in conflictingNumbers {
+        let ids = placement.episodes.compactMap { lists[placement.list]?.episodes[$0]?.id }
+        guard !ids.isEmpty, claimed.isDisjoint(with: ids) else { continue }
+        placements[file] = placement
+        groups[file] = placement.list.episodeGroup
+      }
     }
 
     private struct File {
@@ -1094,10 +1145,14 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
 
     func step(for file: ServerMediaItem) -> Step {
       if let placement = placements[file.id] { return .recorded(placement) }
+      return Self.numbering(of: file, group: groups[file.id])
+    }
+
+    private static func numbering(of file: ServerMediaItem, group: String?) -> Step {
       guard let season = file.seasonNumber, season >= 0, let first = file.episodeNumber, first >= 0 else { return .unidentified }
       let last = max(file.episodeNumberEnd ?? first, first)
       guard last - first < EpisodeTransferRecord.maximumEpisodesPerFile else { return .unidentified }
-      return .numbered(EpisodeListKey(episodeGroup: groups[file.id], season: season), first...last)
+      return .numbered(EpisodeListKey(episodeGroup: group, season: season), first...last)
     }
 
     func seasonOffsets(

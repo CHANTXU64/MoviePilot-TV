@@ -61,7 +61,7 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
             return TransferRecordQuery(records: fresh.records, seenIDs: seen.union(ids), total: total)
           }
           // 后页可能仍有同编号、不同集号的记录。只有不涉及本轮待核对文件时才跳过。
-          // 未核对的旧记录仅由 retainingSingles 留作预览，不给旧快照续期。
+          // 未核对的旧记录只留作预览和反证，不给旧快照续期。
           if Batch.canStop(after: fresh.records, targets: targets, unread: unread) {
             completed = true
             return fresh.partial
@@ -95,6 +95,8 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
     var needsRecord = true
     var season: Int?
     var episode: Int?
+    /// 只有首集 ID、没有结束集的媒体库文件。摘要只用于判定能否省略补查。
+    var coverageKey: String?
     var filePath: EpisodeFilePath? { EpisodeFilePath(path: path, season: season, episode: episode) }
   }
 
@@ -121,6 +123,11 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
     var hasUnresolvedConflicts: Bool { unresolvedPaths?.isEmpty == false }
     var complete: Bool { !failed && !exhausted && queries.values.allSatisfy(\.complete) }
 
+    /// 前缀已精确命中时，已读页可以完整，但仍有关键词没有查过。
+    func searchedAll(_ names: [String]) -> Bool {
+      complete && names.allSatisfy { queries[$0] != nil }
+    }
+
     static func conflicts(in records: [EpisodeTransferRecord]) -> Set<String> {
       var first: [String: EpisodeTransferRecord] = [:]
       var conflicts = Set<String>()
@@ -146,8 +153,9 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
       if !conflicts.isEmpty { unresolvedPaths = conflicts }
     }
 
-    /// 只补未查完的单集。一次完整查询排除的旧编号在别的关键词下也不能复活。
-    func retainingSingles(from previous: Batch) -> Batch {
+    /// 旧记录只写入快照。单集和合并集都可否决较弱的匹配，只有单集可供卡片预览。
+    /// 本轮已经替换的编号和已查完的关键词排除的路径不能从其他关键词复活。
+    func retainingUncheckedRecords(from previous: Batch) -> Batch {
       guard !complete else { return self }
       var ids = Set(queries.values.flatMap(\.observedIDs))
       var paths = Set(records.compactMap(\.path))
@@ -159,7 +167,7 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
       var result = self
       for name in previous.order where queries[name]?.complete != true {
         let kept = (previous.queries[name]?.records ?? []).filter {
-          $0.placement?.episodes.count == 1 && $0.id.map(ids.contains) != true && $0.path.map(paths.contains) != true
+          $0.placement != nil && $0.id.map(ids.contains) != true && $0.path.map(paths.contains) != true
         }
         guard !kept.isEmpty else { continue }
         if result.queries[name] == nil { result.order.append(name) }
@@ -173,25 +181,52 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
       Self.covers(targets, records: records, requiringExactPath: requiringExactPath)
     }
 
-    /// 省略后页和省略后续关键词都要求单集精确命中。后缀匹配的合并集依赖完整历史。
-    static func canStop(after records: [EpisodeTransferRecord], targets: Set<Target>, unread: [EpisodeTransferRecord] = []) -> Bool {
-      guard covers(targets, records: records, requiringExactPath: true) else { return false }
-      return unread.isEmpty || EpisodeFilePath.matches(
-        unread, paths: targets.compactMap { $0.needsRecord ? $0.filePath : nil }).isEmpty
+    /// 仅用于判定能否省略后页或后续关键词，不扩大实际发起历史查询的服务器范围。
+    /// 初次核对时媒体库的首集 ID 不能代替对结束集的检查。此后只需重验本服可能匹配的已知合并记录。
+    static func stoppingTargets(
+      _ targets: Set<Target>, previous: [String: TransferRecordQuery], checkedCoverage: Set<String>
+    ) -> Set<Target> {
+      guard !targets.isEmpty else { return [] }
+      let old = previous.values.flatMap(\.records)
+      guard conflicts(in: old).isEmpty else { return [] }
+      let combined = old.filter { ($0.placement?.episodes.count ?? 0) > 1 }
+      var required = Set<Target>()
+      for files in serverFiles(targets) {
+        // 跨挂载合并记录需要完整历史，跳过其他关键词的后页也会失去覆盖。
+        if !combined.isEmpty, !EpisodeFilePath.matches(combined, paths: files.compactMap(\.filePath)).isEmpty {
+          return []
+        }
+        for var file in files {
+          if let key = file.coverageKey, !checkedCoverage.contains(key) { file.needsRecord = true }
+          required.insert(file)
+        }
+      }
+      return required
     }
 
-    private static func covers(_ targets: Set<Target>, records: [EpisodeTransferRecord], requiringExactPath: Bool) -> Bool {
+    private static func serverFiles(_ targets: Set<Target>) -> [[Target]] {
+      Dictionary(grouping: targets, by: \.server).values.filter { $0.contains(where: \.needsRecord) }
+    }
+
+    static func canStop(after records: [EpisodeTransferRecord], targets: Set<Target>, unread: [EpisodeTransferRecord] = []) -> Bool {
+      covers(targets, records: records, requiringExactPath: true, unread: unread)
+    }
+
+    private static func covers(
+      _ targets: Set<Target>, records: [EpisodeTransferRecord], requiringExactPath: Bool, unread: [EpisodeTransferRecord] = []
+    ) -> Bool {
       // 同服所有副本参与消歧，只要求需要整理记录的条目命中。不同服务器共用分页预算。
-      let groups = Dictionary(grouping: targets, by: \.server).values.filter { $0.contains(where: \.needsRecord) }
+      let groups = serverFiles(targets)
       return !groups.isEmpty && groups.allSatisfy { files in
         let paths = files.compactMap(\.filePath)
         guard paths.count == files.count else { return false }
         let matches = EpisodeFilePath.matches(records, paths: paths)
+        let remaining = unread.isEmpty ? [:] : EpisodeFilePath.matches(unread, paths: paths)
         return zip(files, paths).allSatisfy { file, path in
           let match = path.match(in: matches)
           // 单集编号只核实首集。该文件还可能靠同一批记录覆盖后面的集。
           guard file.needsRecord else { return match?.requiresCompleteHistory != true }
-          guard let match, match.placement?.episodes.count == 1 else { return false }
+          guard remaining[path.fullPath] == nil, let match, match.placement?.episodes.count == 1 else { return false }
           return !requiringExactPath || match.rank == .exact
         }
       }
@@ -209,11 +244,11 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
   /// 每个词独立对账。优先读完当前前缀，剩余额度再查原名和包含词。
   static func readBatch(
     queries: [String], tmdbID: Int, previous: [String: Self],
-    pageSize: Int, budget: Budget, targets: Set<Target> = [],
+    pageSize: Int, budget: Budget, targets: Set<Target> = [], checkedCoverage: Set<String> = [],
     fetch: (String, Int) async throws -> Page
   ) async throws -> Batch {
     var batch = Batch()
-    let canShorten = !targets.isEmpty && Batch.conflicts(in: previous.values.flatMap(\.records)).isEmpty
+    let stoppingTargets = Batch.stoppingTargets(targets, previous: previous, checkedCoverage: checkedCoverage)
     search: for query in queries where batch.queries[query] == nil {
       var cursor = Cursor(previous: previous[query])
       repeat {
@@ -240,9 +275,10 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
         }
         try Task.checkCancellation()
         if batch.queries[query] == nil { batch.order.append(query) }
-        batch.queries[query] = cursor.consume(page, pageSize: pageSize, tmdbID: tmdbID, targets: canShorten ? targets : [])
+        batch.queries[query] = cursor.consume(page, pageSize: pageSize, tmdbID: tmdbID, targets: stoppingTargets)
       } while !cursor.completed
-      if canShorten, query.hasSuffix("*"), batch.complete, Batch.canStop(after: batch.records, targets: targets) { break }
+      if !stoppingTargets.isEmpty, query.hasSuffix("*"), batch.complete,
+        Batch.canStop(after: batch.records, targets: stoppingTargets) { break }
     }
     return batch
   }

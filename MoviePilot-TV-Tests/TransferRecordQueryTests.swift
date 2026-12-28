@@ -64,7 +64,7 @@ final class TransferRecordQueryTests: XCTestCase {
       XCTAssertEqual(batch.exhausted, targets.contains(other))
       XCTAssertFalse(batch.complete)
       XCTAssertEqual(batch.records, [first[0]])
-      let cached = batch.retainingSingles(from: .init(queries: ["show*": old], order: ["show*"]))
+      let cached = batch.retainingUncheckedRecords(from: .init(queries: ["show*": old], order: ["show*"]))
       XCTAssertEqual(cached.records, [first[0], record(1)])
       XCTAssertFalse(cached.complete)
     }
@@ -92,6 +92,85 @@ final class TransferRecordQueryTests: XCTestCase {
     let initial = try await read(Pages([[record(1, episode: 1)]], total: 1), after: nil)
     let updated = try await read(Pages([[record(1, episode: 2)]], total: 1), after: initial)
     XCTAssertEqual(updated.records, [record(1, episode: 2)])
+  }
+
+  func testPrefixHitRenewsOnlyTheFileCheckedByThisRead() async throws {
+    let names = ["A*", "B*"]
+    let single = record(1), added = record(2, episode: 2)
+    let target = TransferRecordQuery.Target(server: "a", itemID: "one", path: try XCTUnwrap(single.path))
+    let existing = TransferRecordQuery.Target(
+      server: "a", itemID: "pair", path: "/tv/show/pair.mkv", needsRecord: false, coverageKey: "pair")
+    let incoming = TransferRecordQuery.Target(
+      server: "a", itemID: "two", path: try XCTUnwrap(added.path), needsRecord: false, coverageKey: "two")
+    let start = Date(timeIntervalSinceReferenceDate: 800_000_000)
+    let first = try await TransferRecordQuery.readBatch(
+      queries: names, tmdbID: 100, previous: [:], pageSize: 100, budget: .init(10), targets: [target, existing]
+    ) { name, _ in name == "A*" ? ([single], 1) : ([], 0) }
+    let prior = TransferRecordFiles.Snapshot.refreshed(
+      first, previous: nil, queries: names, files: [target, existing], previousChecks: [:], at: start)
+    let later = start.addingTimeInterval(14 * 86400)
+    let checks = prior.currentCoverage(at: later)
+    let files: Set<TransferRecordQuery.Target> = [target, existing, incoming]
+    let second = try await TransferRecordQuery.readBatch(
+      queries: names, tmdbID: 100, previous: first.queries, pageSize: 100, budget: .init(10),
+      targets: files, checkedCoverage: Set(checks.keys)
+    ) { _, _ in ([added, single], 2) }
+    XCTAssertEqual(second.order, ["A*"])
+    let snapshot = TransferRecordFiles.Snapshot.refreshed(
+      second, previous: prior, queries: names, files: files, previousChecks: checks, at: later)
+    let restored = try JSONDecoder().decode(TransferRecordFiles.Snapshot.self, from: JSONEncoder().encode(snapshot))
+    XCTAssertEqual(restored.checkedCoverage, ["pair": start, "two": later])
+    let expiry = start.addingTimeInterval(TransferRecordFiles.lifetime)
+    XCTAssertTrue(restored.valid(at: expiry))
+    XCTAssertFalse(restored.reusable(at: expiry))
+    XCTAssertEqual(restored.currentCoverage(at: expiry), ["two": later])
+  }
+
+  func testOldCoverageWithoutDatesKeepsRecordsButCannotSkipVerification() throws {
+    struct LegacySnapshot: Encodable {
+      let checkedAt: Date
+      let batch: TransferRecordQuery.Batch
+      let checkedCoverage: Set<String>
+    }
+    let row = record(1)
+    let old = LegacySnapshot(checkedAt: Date(), batch: .init(
+      queries: ["A*": .init(records: [row], seenIDs: [1], total: 1)], order: ["A*"]), checkedCoverage: ["pair"])
+    let restored = try JSONDecoder().decode(TransferRecordFiles.Snapshot.self, from: JSONEncoder().encode(old))
+    XCTAssertEqual(restored.batch.records, [row])
+    XCTAssertTrue(restored.currentCoverage(at: old.checkedAt).isEmpty)
+    let first = TransferRecordQuery.Target(server: "a", itemID: "one", path: try XCTUnwrap(row.path))
+    let pair = TransferRecordQuery.Target(
+      server: "a", itemID: "pair", path: "/tv/show/pair.mkv", needsRecord: false, coverageKey: "pair")
+    XCTAssertFalse(restored.covers([first, pair]))
+  }
+
+  func testOnlyPreviouslyCheckedFilesMaySkipTheOriginalName() async throws {
+    let single = record(1)
+    let pair = EpisodeTransferRecord(id: 2, mediaID: "100", seasons: "S01", episodes: "E03-E04", path: "/mp/show/pair.mkv")
+    let target = TransferRecordQuery.Target(server: "a", itemID: "one", path: try XCTUnwrap(single.path))
+    let file = TransferRecordQuery.Target(
+      server: "a", itemID: "pair", path: "/library/show/pair.mkv", needsRecord: false, season: 1, episode: 3, coverageKey: "pair")
+    let names = ["A*", "B*"]
+    let first = try await TransferRecordQuery.readBatch(
+      queries: names, tmdbID: 100, previous: [:], pageSize: 100, budget: .init(10), targets: [target, file]
+    ) { name, _ in ([name == "A*" ? single : pair], 1) }
+    XCTAssertEqual(first.records, [single, pair])
+    XCTAssertTrue(first.complete)
+    let other = TransferRecordQuery.Target(
+      server: "a", itemID: "unrelated", path: "/library/show/other.mkv", needsRecord: false, season: 1, episode: 5,
+      coverageKey: "other")
+    let added = try await TransferRecordQuery.readBatch(
+      queries: names, tmdbID: 100, previous: first.queries, pageSize: 100, budget: .init(10), targets: [target, other],
+      checkedCoverage: ["pair"]
+    ) { name, _ in (name == "A*" ? [single] : [], name == "A*" ? 1 : 0) }
+    XCTAssertEqual(added.order, names, "旧文件的核对结果不属于新文件")
+    XCTAssertEqual(added.records, [single])
+    let again = try await TransferRecordQuery.readBatch(
+      queries: names, tmdbID: 100, previous: added.queries, pageSize: 100, budget: .init(10), targets: [target, other],
+      checkedCoverage: ["other"]
+    ) { _, _ in ([single], 1) }
+    XCTAssertEqual(again.order, ["A*"], "同一份文件已经排除合并范围，不必重复扩查")
+    XCTAssertEqual(again.records, [single])
   }
 
   func testFinishesEachPrefixBeforeWideningAndDoesNotUseTruncatedIDs() async throws {
@@ -203,7 +282,7 @@ final class TransferRecordQueryTests: XCTestCase {
         if page == 2 { throw APIError.httpStatus(statusCode: 502, message: nil) }
         return ([self.record(1, episode: 3)], 3)
       }
-      let result = batch.retainingSingles(from: previous)
+      let result = batch.retainingUncheckedRecords(from: previous)
       XCTAssertFalse(result.complete)
       XCTAssertEqual(result.records, limit == 0 ? previous.records : [record(1, episode: 3), record(2)])
     }
@@ -224,7 +303,7 @@ final class TransferRecordQueryTests: XCTestCase {
         return (rows, 8)
       }
       XCTAssertNil(fresh.queries["Show*"]?.seenIDs)
-      let result = fresh.retainingSingles(from: previous)
+      let result = fresh.retainingUncheckedRecords(from: previous)
       XCTAssertFalse(result.complete)
       XCTAssertEqual(result.queries["Show*"]?.records, [moved, missingPath, old[3]])
       XCTAssertEqual(result.records, [moved, missingPath, old[3]])
@@ -241,7 +320,7 @@ final class TransferRecordQueryTests: XCTestCase {
     ) { _, _ in ([self.record(1, show: "200"), self.record(nil, show: "200")], 2) }
     XCTAssertTrue(fresh.exhausted)
     XCTAssertNil(fresh.queries["Show*"]?.seenIDs)
-    let retained = fresh.retainingSingles(from: old)
+    let retained = fresh.retainingUncheckedRecords(from: old)
     XCTAssertEqual(retained.records, [record(2, episode: 2)])
     let saved = try JSONEncoder().encode(retained)
     let restored = try JSONDecoder().decode(TransferRecordQuery.Batch.self, from: saved)
@@ -255,7 +334,7 @@ final class TransferRecordQueryTests: XCTestCase {
     let prior = TransferRecordQuery.Batch(queries: ["a*": old, "a": oldBroad], order: ["a*", "a"])
     let partial = TransferRecordQuery.Batch(
       queries: ["a*": .init(records: [], seenIDs: [], total: 0)], order: ["a*"], failed: true)
-    let current = partial.retainingSingles(from: prior)
+    let current = partial.retainingUncheckedRecords(from: prior)
     XCTAssertEqual(current.records, [record(2, episode: 2)])
     XCTAssertFalse(current.complete)
     XCTAssertNil(current.queries["a"]?.seenIDs)
