@@ -88,6 +88,34 @@ nonisolated struct DiscPath: Hashable, Sendable {
     return Self(value + "/" + leaf)
   }
 
+  /// 按完整路径组件对齐挂载点。保留片名和盘号，不把任意同名的 DISC1 当成同一部电影。
+  func remapped(under libraries: Set<DiscPath>) -> [DiscPath] {
+    let parts = value.split(separator: "/")
+    guard parts.count > 1 else { return [] }
+    var results = Set<DiscPath>()
+    for library in libraries {
+      for end in 1..<parts.count where parts[end - 1].utf8.elementsEqual(library.name.utf8) {
+        let suffix = parts.dropFirst(end)
+        if suffix.count == 1 && DiscEdition(name).number != nil { continue }
+        // 目录名可能重复。两个挂载根都存在相同子目录时交由选盘，不按枚举顺序猜测。
+        guard let candidate = DiscPath(library.value + "/" + suffix.joined(separator: "/")),
+          candidate != self, candidate.inside(library) else { continue }
+        results.insert(candidate)
+      }
+    }
+    return results.sorted { $0.value.utf8.lexicographicallyPrecedes($1.value.utf8) }
+  }
+
+  /// 库根本身改了名字时只提供候选。必须完整保留电影目录以及其下的盘号。
+  func possibleLocations(under libraries: Set<DiscPath>) -> [DiscPath] {
+    let parts = value.split(separator: "/")
+    let count = DiscEdition(name).number == nil ? 1 : 2
+    guard parts.count > count else { return [] }
+    let suffix = parts.suffix(count).joined(separator: "/")
+    return libraries.compactMap { DiscPath($0.value + "/" + suffix) }
+      .filter { $0 != self }.sorted { $0.value < $1.value }
+  }
+
   /// 历史里普通文件的父目录不推定为盘根。
   static func root(_ path: String?, directory: Bool) -> Self? {
     guard let path = Self(path) else { return nil }
@@ -112,6 +140,7 @@ nonisolated struct DiscMapping: Codable, Hashable, Sendable {
 
 nonisolated struct DiscSettings: Codable, Equatable, Sendable {
   var account: String?
+  // 保留旧设置中的管理员限制。自动定位只认本次核实的具体盘目录。
   var trustedRoots: Set<String> = []
   var mappings: [DiscMapping] = []
 
@@ -261,9 +290,9 @@ nonisolated enum DiscError: LocalizedError, Equatable, Sendable {
     case .probeLimit: "蓝光标题探测超出读取上限"
     case .probeTimeout: "蓝光标题探测超时，请检查连接后重试"
     case .unavailable: "当前账号没有可用的 MoviePilot 本地读盘权限"
-    case .incompleteSearch: "只完成了部分查找，未找到可核实的原盘，请检查媒体库目录和电影 NFO"
-    case .missing: "未找到对应的完整蓝光原盘，请检查本地媒体库挂载、整理记录或电影 NFO"
-    case .scope: "蓝光播放授权已失效，请重新进入电影详情"
+    case .incompleteSearch: "只完成了部分查找，未找到可核实的原盘，请检查媒体库目录和整理记录"
+    case .missing: "未找到对应的完整蓝光原盘，请检查本地媒体库挂载和整理记录"
+    case .scope: "蓝光播放授权已失效，请重新进入详情页"
     case .mapping: "蓝光目录或路径映射无效"
     case .memory: "无法记住原盘，请重新选择仅本次播放"
     case .changed: "原盘文件已变化，请重新查找"

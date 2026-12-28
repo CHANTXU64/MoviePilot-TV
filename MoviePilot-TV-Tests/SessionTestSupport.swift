@@ -478,6 +478,13 @@ extension URLRequest {
 }
 
 actor SessionRefreshURLProtocolStub {
+  private var discListings: [String: Data] = [:]
+  private(set) var discRequests: [String] = []
+
+  func respondToDiscList(_ path: String, items: [DiscFileItem]) throws {
+    discListings[path] = try JSONEncoder().encode(items)
+  }
+
   func readCachePolicy(for path: String) -> URLRequest.CachePolicy? {
     requests.last { $0.httpMethod == "GET" && $0.url?.path == "/api/v1" + path }?.cachePolicy
   }
@@ -553,6 +560,8 @@ actor SessionRefreshURLProtocolStub {
 
   func reset() {
     requests.removeAll()
+    discListings.removeAll()
+    discRequests.removeAll()
     missingSeasonQueryBodies.removeAll()
     lastLoginName = nil
     lastLoginPassword = nil
@@ -678,6 +687,13 @@ actor SessionRefreshURLProtocolStub {
       throw URLError(.badURL)
     }
 
+    if url.path == "/api/v1/storage/agent/list", !discListings.isEmpty, let body = request.readBodyForTesting() {
+      let path = try JSONDecoder().decode(DiscFileItem.self, from: body).path
+      discRequests.append(path)
+      if let data = discListings[path], let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil) {
+        return (response, data)
+      }
+    }
     if url.path == "/api/v1/mediaserver/notexists", let body = request.readBodyForTesting() {
       missingSeasonQueryBodies.append(body)
     }

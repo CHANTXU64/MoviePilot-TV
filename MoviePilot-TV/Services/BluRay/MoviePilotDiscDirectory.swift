@@ -84,13 +84,19 @@ final class DiscAccess {
   private var renewal: Task<Void, Never>?
   private let delegated: Bool
   private let shared: Set<DiscPath>
+  /// 自动代读能力限定到具体原盘。库根仅用于检查归属，不能用来枚举同级目录。
+  private let libraries: Set<DiscPath>
+  private var verifiedDiscs = Set<DiscPath>()
+  private var metadataFolders = Set<DiscPath>()
+  private var libraryNames = [DiscPath: String]()
   let settings: DiscSettings
 
   init(api: APIService, owner: APIService, target: VerifiedPlaybackTarget,
-    proxy: AdminSessionProxy?, shared: Set<DiscPath>, settings: DiscSettings,
+    proxy: AdminSessionProxy?, shared: Set<DiscPath>, libraries: Set<DiscPath> = [], settings: DiscSettings,
     verify: @escaping @MainActor () throws -> Void) {
     self.api = api
     self.shared = shared
+    self.libraries = libraries
     self.settings = settings
     delegated = proxy != nil
     let scope = target.scope
@@ -143,14 +149,53 @@ final class DiscAccess {
 
   nonisolated deinit { renewal?.cancel(); lifetime.revoke() }
 
+  /// 仅由定位器在核实本人所选版本后登记。手输、选盘记忆、用户提供的路径一律不能登记。
+  func authorizeVerifiedDisc(_ root: DiscPath) {
+    guard delegated, libraries.contains(where: { root.inside($0) }) else { return }
+    verifiedDiscs.insert(root)
+  }
+
+  func mountLibraries() async throws -> Set<DiscPath> {
+    if delegated { return libraries }
+    return try await Set(nfoLibraries())
+  }
+
+  func label(for root: DiscPath) -> String? {
+    guard !delegated else { return nil }
+    return libraryNames.filter { root.inside($0.key) }
+      .max { $0.key.value.utf8.count < $1.key.value.utf8.count }?.value
+  }
+
+  /// 推导出的挂载目录尚未取得视频读取资格。只准核对电影、盘根和 BDMV 目录中的标准 NFO。
+  func inspectMount(_ root: DiscPath, target: VerifiedPlaybackTarget, libraries roots: Set<DiscPath>) async throws -> DiscNFOFinder.Evidence {
+    guard roots.contains(where: { root.inside($0) }) else { return .rejected }
+    if delegated {
+      guard !target.ids.isEmpty, libraries.contains(where: { root.inside($0) }) else { return .rejected }
+      metadataFolders.insert(root)
+      if DiscEdition(root.name).number != nil,
+        let parent = DiscPath((root.value as NSString).deletingLastPathComponent),
+        libraries.contains(where: { parent.inside($0) }) { metadataFolders.insert(parent) }
+    }
+    defer { metadataFolders.removeAll() }
+    return try await nfoFinder(for: target).inspect(root, libraries: Array(roots))
+  }
+
+  private func permitsMetadata(_ path: DiscPath, listing: Bool) -> Bool {
+    guard delegated, !metadataFolders.isEmpty else { return false }
+    if listing { return metadataFolders.contains(path) }
+    guard let parent = DiscPath((path.value as NSString).deletingLastPathComponent), metadataFolders.contains(parent) else { return false }
+    return ["movie.nfo", "index.nfo", parent.name.lowercased() + ".nfo"].contains(path.name.lowercased())
+  }
+
   func allows(_ root: DiscPath) -> Bool {
     !delegated || shared.contains(where: { root.inside($0) })
+      || verifiedDiscs.contains(where: { root == $0 || root.inside($0) })
   }
 
   private func checked(_ path: String, listingRoot: Bool = false) throws -> APIService {
     try checkOwner()
     guard lifetime.valid, let api, api.isValid, api.canReadLocalDisc, let value = DiscPath(path),
-      allows(value) || (listingRoot && shared.contains(value))
+      allows(value) || (listingRoot && shared.contains(value)) || permitsMetadata(value, listing: listingRoot)
     else { throw DiscError.scope }
     return api
   }
@@ -165,7 +210,10 @@ final class DiscAccess {
 
   func children(_ path: DiscPath) async throws -> [String: DiscFileItem] {
     let files = try await list(.directory(path))
-    return try await Self.validatedListing(files, in: path)
+    let entries = try await Self.validatedListing(files, in: path)
+    if metadataFolders.contains(path), let bdmv = entries["bdmv"], bdmv.type == "dir",
+      let child = DiscPath(bdmv.path) { metadataFolders.insert(child) }
+    return entries
   }
 
   @concurrent private static func validatedListing(_ files: [DiscFileItem], in path: DiscPath) async throws -> [String: DiscFileItem] {
@@ -186,7 +234,12 @@ final class DiscAccess {
   func nfoLibraries() async throws -> [DiscPath] {
     try checkOwner()
     guard lifetime.valid, let api else { throw DiscError.scope }
-    let roots = try await api.discLibraries().compactMap(\.root)
+    let configured = try await api.discLibraries()
+    let roots = configured.compactMap(\.root)
+    for library in configured {
+      if let root = library.root, let name = library.name?.nilIfBlank,
+        !name.contains("/"), !name.contains("\\") { libraryNames[root] = name }
+    }
     try checkOwner()
     guard lifetime.valid else { throw DiscError.scope }
     return roots.filter { !delegated || shared.contains($0) }
@@ -207,6 +260,11 @@ final class DiscAccess {
 
   func confirmNFO(_ anchor: DiscNFOAnchor?, root: DiscPath, target: VerifiedPlaybackTarget) async throws {
     guard let anchor else { return }
+    if anchor == .mount || anchor == .identifiedMount || anchor == .history {
+      let evidence = try await inspectMount(root, target: target, libraries: mountLibraries())
+      guard evidence == .identified || (anchor != .identifiedMount && evidence == .unmarked) else { throw DiscError.changed }
+      return
+    }
     let roots = try await nfoLibraries()
     guard try await nfoFinder(for: target).confirm(root, anchor: anchor, libraries: roots) else { throw DiscError.changed }
   }
@@ -216,7 +274,8 @@ final class DiscAccess {
     let service = try checked(path.value)
     guard delegated else { return }
     let roots = try await service.discLibraries().compactMap(\.root)
-    guard roots.contains(where: { shared.contains($0) && (path == $0 || path.inside($0)) }) else {
+    guard roots.contains(where: { libraries.contains($0) && path.inside($0) })
+      || roots.contains(where: { shared.contains($0) && (path == $0 || path.inside($0)) }) else {
       lifetime.revoke()
       throw DiscError.scope
     }

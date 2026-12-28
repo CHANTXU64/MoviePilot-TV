@@ -1,17 +1,15 @@
 import SwiftUI
 
-/// 普通账号只能管理自己的选盘记忆。共享目录只接受当前 MP 返回的本地媒体库。
+/// 管理员可为特别的挂载方式覆盖自动匹配。
 struct BluRaySettingsView: View {
   @ObservedObject var api: APIService
   @Environment(\.dismiss) private var dismiss
   @State private var settings = DiscSettings()
-  @State private var roots: [String] = []
   @State private var servers: [String] = []
   @State private var server = ""
   @State private var from = ""
   @State private var to = ""
   @State private var message: String?
-  @State private var confirming: String?
   @State private var loaded = false
   @State private var retry = 0
   @State private var hasMemory = false
@@ -22,9 +20,9 @@ struct BluRaySettingsView: View {
     NavigationStack {
       List {
         Section {
-          Text("支持 MoviePilot 本地存储中的完整、未加密蓝光文件夹。若没有自动识别，可从电影详情查找原盘。")
+          Text("自动识别 MoviePilot 本地媒体库中的完整、未加密蓝光文件夹。电影和剧集的播放选项会列出已发现的原盘。")
             .fixedSize(horizontal: false, vertical: true)
-          Text("没有整理记录时，可在本地电影目录放置 movie.nfo、与目录同名的 NFO 或 BDMV/index.nfo。建议保留 TMDB 或 IMDb 编号。主动查找会额外检查一级分类目录。")
+          Text("可根据整理记录、目录名和作品编号识别。NFO 文件可帮助核对，未保存 NFO 也能使用。分集范围不明确时可在播放时选择节目。")
             .fixedSize(horizontal: false, vertical: true)
           Button("清除我的选盘记忆") {
             if api.accountData.save([DiscMemory](), for: .bluRayMemory) {
@@ -37,7 +35,6 @@ struct BluRaySettingsView: View {
           .disabled(!hasMemory)
         }
         if admin {
-          sharing
           mappings
         }
         if let message {
@@ -50,53 +47,12 @@ struct BluRaySettingsView: View {
       }
       .navigationTitle("蓝光原盘")
       .task(id: retry) { await load() }
-      .alert("允许本机其他账号读取这个库中的原盘？", isPresented: Binding(
-        get: { confirming != nil }, set: { if !$0 { confirming = nil } }
-      ), presenting: confirming) { root in
-        Button("允许共享") {
-          guard roots.contains(root) else { return }
-          update { $0.trustedRoots.insert(root) }
-        }
-        Button("取消", role: .cancel) {}
-      } message: { root in
-        Text("\(root)\n允许本机其他账号为本人可见的电影查找 NFO 并读取对应的原盘。请确认挂载和链接均指向共享范围，其他用户无法替换这些文件。")
-      }
-    }
-  }
-
-  @ViewBuilder private var sharing: some View {
-    Section("允许本机其他账号代读的媒体库") {
-      if !loaded && message == nil { ProgressView() }
-      if loaded && roots.isEmpty { Text("MoviePilot 没有可共享的本地媒体库") }
-      ForEach(roots, id: \.self) { root in
-        let selected = settings.trustedRoots.contains(root)
-        Button {
-          if selected { update { $0.trustedRoots.remove(root) } } else { confirming = root }
-        } label: {
-          Label(root, systemImage: selected ? "checkmark.circle.fill" : "circle")
-            .lineLimit(nil)
-        }
-        .accessibilityValue(selected ? "已共享" : "未共享")
-      }
-      if loaded || message != nil {
-        ForEach(settings.trustedRoots.subtracting(roots).sorted(), id: \.self) { root in
-          Button(role: .destructive) {
-            update { $0.trustedRoots.remove(root) }
-          } label: {
-            Label("取消共享（当前无法核实）  \(root)", systemImage: "minus.circle")
-              .lineLimit(nil)
-          }
-        }
-      }
-      if !settings.trustedRoots.isEmpty {
-        Button("停止全部共享", role: .destructive) { update { $0.trustedRoots.removeAll() } }
-      }
     }
   }
 
   private var mappings: some View {
     Section("蓝光路径前缀映射") {
-      Text("仅当 Emby 和 MoviePilot 的挂载目录不同时需要设置。优先匹配最长目录，映射不会扩大共享范围。")
+      Text("播放时自动匹配挂载目录。仅在自动匹配有误时添加映射，优先使用最长的匹配路径。")
         .fixedSize(horizontal: false, vertical: true)
       ForEach(settings.mappings, id: \.self) { rule in
         Button(role: .destructive) {
@@ -148,17 +104,15 @@ struct BluRaySettingsView: View {
     let snapshot = api.sessionSnapshot()
     message = nil
     do {
-      let libraries = try await api.discLibraries()
       let clients = try await api.fetchMediaServerClients()
       guard api.isSessionUnchanged(from: snapshot), !Task.isCancelled, admin else { return }
-      roots = Set(libraries.compactMap { $0.root?.value }).sorted()
       let names = clients.filter { $0.type.lowercased() == "emby" }.map(\.name)
       servers = names.filter { name in clients.filter { $0.name == name }.count == 1 }.sorted()
       server = servers.first ?? ""
       loaded = true
     } catch {
       guard api.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return }
-      message = "无法读取 MoviePilot 的共享目录和服务器配置"
+      message = "无法读取 MoviePilot 的服务器配置"
     }
   }
 }

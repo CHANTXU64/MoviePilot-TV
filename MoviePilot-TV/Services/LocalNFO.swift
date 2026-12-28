@@ -2,7 +2,7 @@ import Foundation
 
 /// 按预期媒体类型读取根节点的直接子字段。跳过演职员、合集、关联影片及播放地址。
 nonisolated struct LocalNFO: Equatable, Sendable {
-  enum Kind: String, Sendable { case movie, episode = "episodedetails" }
+  enum Kind: String, Sendable { case movie, series = "tvshow", episode = "episodedetails" }
   static let limit = 512 * 1024
   var ids = [String: String]()
   var names = Set<String>()
@@ -46,7 +46,7 @@ nonisolated struct LocalNFO: Equatable, Sendable {
         text = ""
         switch name {
         case "season", "episode", "aired": field = kind == .episode ? name : nil
-        case "title", "originaltitle", "year", "id": field = kind == .movie ? name : nil
+        case "title", "originaltitle", "year", "id": field = kind != .episode ? name : nil
         case "uniqueid":
           let source = ExternalMediaID.normalizedSource(attributes["type"]?.nilIfBlank ?? "")
           field = ["tmdb", "imdb", "tvdb", "douban"].contains(source) ? source : nil

@@ -2703,9 +2703,10 @@ extension AccountSwitchingTests {
   }
 
   private func memberPlayback(
-    _ manager: SessionManager, secondServer: Bool = false
+    _ manager: SessionManager, secondServer: Bool = false, prepareAdmin: ((APIService) throws -> Void)? = nil
   ) async throws -> (PlaybackCoordinator, PlaybackServer, EmbyServerConnection) {
     try login(manager, id: 1)
+    try prepareAdmin?(manager.current)
     try login(manager, id: 2, name: "viewer")
     let session = await familySession(secondServer: secondServer)
     let api = manager.current
@@ -2879,6 +2880,158 @@ extension AccountSwitchingTests {
     await playing.saveProgress(stream, progress: watchPosition(125))
     let writes = await stub.calls(under: "/Users/personal/Items/42/UserData")
     XCTAssertEqual(writes.count, 2)
+  }
+
+  func testMemberDiscRechecksSupplementedHistoryTitleForRememberedMKV() async throws {
+    let manager = launch()
+    defer { manager.current.invalidate() }
+    let secret = Data(repeating: 2, count: 32)
+    var admin: String?
+    let (app, _, connection) = try await memberPlayback(manager) { api in
+      admin = try XCTUnwrap(api.discAccount)
+      XCTAssertTrue(api.accountData.save(secret, for: .bluRayBookmarkKey))
+    }
+    let api = manager.current
+    let scope = app.serverPoolForTesting.scope
+    await stub.respond("/Users/personal/Items/42", json: #"{"Id":"42","Name":"Film","Type":"Movie","ProviderIds":{"Tmdb":"42"}}"#)
+    await stub.respond("/Items/42/PlaybackInfo", json: #"{"MediaSources":[{"Id":"file","Name":"DISC2","Container":"mkv","Protocol":"File"}]}"#)
+    await stub.respond("/storage/directories", json: #"[{"library_storage":"local","library_path":"/data/movies"}]"#)
+    await stub.respond("/storage/agent/list", status: 403)
+    await stub.respond("/history/transfer", json: #"""
+      {"success":true,"data":{"list":[{"status":true,"type":"电影","media_source":"themoviedb","media_id":42,
+        "dest_storage":"local","dest":"/data/movies/Other/DISC2/"}],"total":1}}
+      """#)
+    let fresh = try await connection.item(id: "42", timeout: nil)
+    let item = try XCTUnwrap(fresh)
+    let versions = try await connection.playbackVersions(for: item, isPlayback: true)
+    let version = try versions.select(.automatic).version
+    let root = try XCTUnwrap(DiscPath("/data/movies/Other/DISC2"))
+    let key = DiscMemory.Key(server: connection.serverName, type: "emby", item: "42", source: "file",
+      instance: connection.serverID.map { LibraryRecognitionHistory.digest([$0]) },
+      owner: LibraryRecognitionHistory.digest(["direct", connection.reportingIdentity.userID]))
+    var saved = DiscMemory(key: key, ids: ["tmdb": "42"], location: DiscMemory.digest([root.value]), fingerprint: Data())
+    saved.nfo = .history
+    saved.historyTitle = "Other"
+    let profile = LibraryRecognitionHistory.digest([try XCTUnwrap(api.discAccount), try XCTUnwrap(admin)])
+    try saved.seal(root, secret: secret, profile: profile, edition: DiscMemory.editionKey(for: version.source, additionalIDs: [:]))
+    XCTAssertTrue(api.accountData.save([saved], for: .bluRayMemory))
+    let result = try await VerifiedPlaybackTarget.resolve(version, connection: connection, scope: scope,
+      explicit: false, pickerHost: .player, expected: nil)
+    XCTAssertNil(result)
+    let queries = await stub.queries("/history/transfer")
+    XCTAssertEqual(queries.compactMap { $0["title"] }, ["Other*", "Other"])
+    let reads = await stub.calls(under: "/storage/agent/list")
+    XCTAssertFalse(reads.isEmpty)
+    XCTAssertNil(app.discPicker.request)
+  }
+
+  func testMemberDiscRequiresEvidenceBeforeReadingGuessedMount() async throws {
+    let manager = launch()
+    defer { manager.current.invalidate() }
+    let (app, _, connection) = try await memberPlayback(manager)
+    let scope = app.serverPoolForTesting.scope
+    let movie = #"{"Id":"42","Name":"Film","Type":"Movie","ProviderIds":{"Tmdb":"42"}}"#
+    let sources = #"{"MediaSources":[{"Id":"one","Name":"DISC1/Bluray","Container":"bluray","Path":"/mount/movies/Film/DISC1"}]}"#
+    await stub.respond("/Users/personal/Items/42", json: movie)
+    await stub.respond("/Items/42/PlaybackInfo", json: sources)
+    await stub.respond("/storage/directories", json: #"[{"library_storage":"local","library_path":"/data/movies"}]"#)
+    await stub.respond("/history/transfer", json: #"{"success":true,"data":{"list":[],"total":0}}"#)
+    await stub.respond("/storage/agent/list", status: 403)
+    let fresh = try await connection.item(id: "42", timeout: nil)
+    let item = try XCTUnwrap(fresh)
+    let versions = try await connection.playbackVersions(for: item, isPlayback: true)
+    let version = try versions.select(.automatic).version
+    let root = try XCTUnwrap(DiscPath("/data/movies/Film/DISC1"))
+    let folder = try XCTUnwrap(root.child("BDMV"))
+    try await stub.respondToDiscList(root.value + "/", items: [.directory(folder)])
+    var layout = try ["PLAYLIST", "CLIPINF", "STREAM"].map { name in
+      DiscFileItem.directory(try XCTUnwrap(folder.child(name)))
+    }
+    for marker in ["index.bdmv", "MovieObject.bdmv"] {
+      layout.append(DiscFileItem(storage: "local", path: folder.value + "/" + marker, type: "file", name: marker, size: 40))
+    }
+    try await stub.respondToDiscList(folder.value + "/", items: layout)
+    for id in [nil, "99", "42"] {
+      let xml = Data("<movie><uniqueid type=\"tmdb\">\(id ?? "")</uniqueid></movie>".utf8)
+      let nfo = DiscFileItem(storage: "local", path: "/data/movies/Film/movie.nfo", type: "file",
+        name: "movie.nfo", size: Int64(xml.count))
+      try await stub.respondToDiscList("/data/movies/Film/", items: id == nil ? [] : [nfo])
+      try await stub.respondToDiscList(nfo.path, items: [nfo])
+      await stub.respond("/storage/download", data: xml, headers: ["Content-Length": String(xml.count)])
+      let lookup = Task {
+        try await VerifiedPlaybackTarget.resolve(version, connection: connection, scope: scope,
+          explicit: false, pickerHost: .player, expected: nil)
+      }
+      for _ in 0..<120 {
+        let paths = await stub.discRequests
+        if app.discPicker.request != nil || paths.contains(where: { $0.hasPrefix(folder.value + "/") && $0 != folder.value + "/" }) { break }
+        try await Task.sleep(for: .milliseconds(5))
+      }
+      if let request = app.discPicker.request {
+        XCTAssertTrue(request.options.isEmpty)
+        app.discPicker.finish(request.id, cancelled: true)
+      }
+      lookup.cancel()
+      _ = try? await lookup.value
+      let paths = await stub.discRequests
+      XCTAssertTrue(paths.contains("/data/movies/Film/"))
+      XCTAssertEqual(paths.contains(where: { $0.hasPrefix(folder.value + "/") && $0 != folder.value + "/" }), id == "42")
+      let downloads = await stub.calls(under: "/storage/download")
+      XCTAssertEqual(downloads.count, id == nil ? 0 : (id == "99" ? 1 : 2))
+    }
+  }
+
+  func testMemberDiscLookupUsesOnlyMatchingMountWithoutSharingSetup() async throws {
+    let manager = launch()
+    defer { manager.current.invalidate() }
+    let (app, _, connection) = try await memberPlayback(manager)
+    let scope = app.serverPoolForTesting.scope
+    let movie = #"{"Id":"42","Name":"Film","Type":"Movie","ProviderIds":{"Tmdb":"42"}}"#
+    let sources = #"{"MediaSources":[{"Id":"one","Name":"DISC1/Bluray","Container":"bluray","Path":"/mount/movies/Film/DISC1"}]}"#
+    await stub.respond("/Users/personal/Items/42", json: movie)
+    await stub.respond("/Items/42/PlaybackInfo", json: sources)
+    await stub.respond("/storage/directories", json: #"[{"library_storage":"local","library_path":"/data/movies"}]"#)
+    await stub.respond("/history/transfer", json: #"{"success":true,"data":{"list":[],"total":0}}"#)
+    await stub.respond("/storage/agent/list", status: 403)
+    let fresh = try await connection.item(id: "42", timeout: nil)
+    let item = try XCTUnwrap(fresh)
+    let versions = try await connection.playbackVersions(for: item, isPlayback: true)
+    let version = try versions.select(.automatic).version
+    XCTAssertFalse(manager.current.canReadLocalDisc)
+    do {
+      _ = try await VerifiedPlaybackTarget.resolve(version, connection: connection,
+        scope: scope, explicit: false, pickerHost: .player, expected: nil)
+      XCTFail("已拒绝的目录不能播放")
+    } catch let miss as DiscLookupMiss {
+      XCTAssertEqual(miss.reason, .http(403))
+    }
+    let files = await stub.calls(under: "/storage/agent/list")
+    XCTAssertEqual(files.count, 1, "仅允许自动映射后的本人盘根，不尝试原始挂载路径或枚举整库")
+    let token = await stub.header(named: "Authorization", forPath: "/api/v1/storage/agent/list")
+    XCTAssertTrue(["Bearer token-1", "Bearer fresh"].contains(token ?? ""))
+    let bypass = await stub.calls(under: "/storage/list")
+    XCTAssertTrue(bypass.isEmpty)
+    XCTAssertNil(app.discPicker.request)
+    await stub.respond("/storage/directories", json: #"[{"library_storage":"local","library_path":"/data/other"}]"#)
+    await stub.respond("/history/transfer", json: #"""
+      {"success":true,"data":{"list":[{"status":true,"type":"电影","media_source":"themoviedb","media_id":42,
+       "dest_storage":"local","dest":"/data/other/Film/DISC2/"}],"total":1}}
+      """#)
+    let lookup = Task {
+      try await VerifiedPlaybackTarget.resolve(version, connection: connection, scope: scope,
+        explicit: false, pickerHost: .player, expected: nil)
+    }
+    defer { lookup.cancel() }
+    for _ in 0..<150 where app.discPicker.request == nil { try await Task.sleep(for: .milliseconds(5)) }
+    if let request = app.discPicker.request {
+      XCTAssertTrue(request.options.isEmpty)
+      XCTAssertEqual(request.input, .movieName)
+      app.discPicker.finish(request.id, cancelled: true)
+    }
+    lookup.cancel()
+    _ = try? await lookup.value
+    let final = await stub.calls(under: "/storage/agent/list")
+    XCTAssertEqual(final, files)
   }
 
   func testDiscPreparationPausesDelegatedReadsDuringAdminRenewal() async throws {

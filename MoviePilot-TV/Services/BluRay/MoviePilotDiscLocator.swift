@@ -27,10 +27,12 @@ nonisolated struct DiscMemory: Codable, Equatable, Sendable {
   var bookmark: Data?
   var originalMapping: Data?
   var nfo: DiscNFOAnchor?
+  var historyTitle: String?
 
   private func context(profile: String, edition: String) -> Data {
     var fields = [profile, key.server, key.type, key.item, key.source, key.instance ?? "", key.owner ?? "",
       location.base64EncodedString(), fingerprint.base64EncodedString(), edition, originalMapping?.base64EncodedString() ?? "", nfo?.rawValue ?? ""]
+    if let historyTitle { fields += ["historyTitle", historyTitle] }
     for id in ids.keys.sorted() { fields += [id, ids[id] ?? ""] }
     return Self.digest(fields)
   }
@@ -95,13 +97,13 @@ final class VerifiedPlaybackTarget {
   let ids: [String: String]
   let additionalIDs: [String: String]
   let explicit: Bool
+  let offersOriginal: Bool
   let pickerHost: DiscPicker.Host
   let memoryKey: DiscMemory.Key?
   private(set) var movieRoots = Set<DiscPath>()
-
   private init(scope: PlaybackScope, connection: any MediaServerConnection, version: PlaybackVersion,
     item: ServerMediaItem, ids: [String: String], additionalIDs: [String: String], explicit: Bool,
-    pickerHost: DiscPicker.Host, memoryKey: DiscMemory.Key?) {
+    pickerHost: DiscPicker.Host, memoryKey: DiscMemory.Key?, offersOriginal: Bool) {
     self.scope = scope
     self.connection = connection
     self.version = version
@@ -109,14 +111,14 @@ final class VerifiedPlaybackTarget {
     self.ids = ids
     self.additionalIDs = additionalIDs
     self.explicit = explicit
+    self.offersOriginal = offersOriginal
     self.pickerHost = pickerHost
     self.memoryKey = memoryKey
   }
 
   var edition: DiscEdition {
     guard !version.sources.isEmpty else { return DiscEdition(nil) }
-    let hint = version.source.discHint
-    return DiscEdition(hint.rawName ?? version.source.name, DiscPath.root(hint.path, directory: true)?.editionLabel)
+    return version.source.discEdition
   }
 
   private static func key(_ version: PlaybackVersion, on connection: any MediaServerConnection,
@@ -163,7 +165,7 @@ final class VerifiedPlaybackTarget {
   }
 
   static func resolve(_ version: PlaybackVersion, connection: any MediaServerConnection,
-    scope: PlaybackScope, explicit: Bool, pickerHost: DiscPicker.Host, expected: LibraryItemExpectation?) async throws -> BluRayDisc? {
+    scope: PlaybackScope, explicit: Bool, pickerHost: DiscPicker.Host, expected: LibraryItemExpectation?, offersOriginal: Bool = false) async throws -> BluRayDisc? {
     guard version.item.kind == .movie, !version.isExtra, let owner = scope.apiService else { return nil }
     if !explicit, version.uniqueSourceID == nil, version.sources.count != 1 { return nil }
     if !explicit && !version.source.isBluRayFolder {
@@ -178,6 +180,7 @@ final class VerifiedPlaybackTarget {
         $0.key == key
       }) == true else { return nil }
     }
+    try scope.check()
     let item = try await fresh(version.item, connection: connection)
     try scope.check()
     guard let ids = item.discMetadata.identities(item.externalIDs),
@@ -185,7 +188,7 @@ final class VerifiedPlaybackTarget {
     // 只补媒体库没有返回的来源。代读、自动选盘和记忆资格仍只看本人查到的编号。
     let additional = expected?.externalIDs.filter { ids[$0.key] == nil } ?? [:]
     let target = Self(scope: scope, connection: connection, version: version, item: item,
-      ids: ids, additionalIDs: additional, explicit: explicit, pickerHost: pickerHost, memoryKey: key)
+      ids: ids, additionalIDs: additional, explicit: explicit, pickerHost: pickerHost, memoryKey: key, offersOriginal: offersOriginal)
     do {
       if explicit, version.sources.isEmpty, let emby = connection as? EmbyServerConnection {
         target.movieRoots = try await emby.movieDiscRoots(for: item)
@@ -201,6 +204,7 @@ final class VerifiedPlaybackTarget {
       else { throw DiscLookupMiss(reason: .unavailable) }
       return try await proxy.prepareBluRayPlayback(for: target)
     } catch let miss as DiscLookupMiss {
+      if offersOriginal { return nil }
       if explicit { throw miss.reason }
       if !version.source.isBluRayFolder { return nil }
       throw miss
@@ -258,9 +262,23 @@ struct MoviePilotDiscLocator {
     let loader: MoviePilotDiscDirectoryLoader
     let edition: DiscEdition
     let exact: Bool
+    var remapped = false
+    var suggested = false
     var remembered = false
     var nfo: DiscNFOAnchor?
+    var historyTitle: String?
     var location: Data { DiscMemory.digest([loader.root.value]) }
+    var origin: String {
+      if remembered { return "已记忆的位置" }
+      if nfo == .history { return "整理记录" }
+      if nfo == .named { return "目录同名" }
+      if nfo == .tagged { return "目录编号" }
+      if nfo == .entered { return suggested ? "目录同名" : "手动核实" }
+      if nfo == .mount || nfo == .identifiedMount { return "自动匹配" }
+      if nfo != nil { return "NFO" }
+      if remapped { return "自动匹配" }
+      return exact ? "当前版本" : "整理记录"
+    }
   }
 
   /// 仅在枚举尚未选中的目录时隔离单个候选失败。已选盘、会话和授权的错误仍须上抛。
@@ -293,18 +311,23 @@ struct MoviePilotDiscLocator {
     let delegated = proxy != nil
     let settings = api.canRequestSuperUserEndpoints ? api.verifiedDiscSettings : DiscSettings()
     var shared = Set<DiscPath>()
+    var libraries = Set<DiscPath>()
     if delegated {
-      guard api.canRequestSuperUserEndpoints, !settings.trustedRoots.isEmpty, !target.ids.isEmpty,
+      guard api.canRequestSuperUserEndpoints, !target.ids.isEmpty, !target.edition.conflict,
         api.baseURL == owner.baseURL else { throw DiscLookupMiss(reason: .unavailable) }
       let trusted = Set(settings.trustedRoots.compactMap(DiscPath.init))
       let current: [DiscLibrary]
       do { current = try await api.discLibraries() }
       catch { throw try DiscLookupMiss.classify(error) }
-      shared = trusted.intersection(current.compactMap(\.root))
-      guard !shared.isEmpty else { throw DiscLookupMiss(reason: .unavailable) }
+      try target.scope.check()
+      try verify()
+      let configured = Set(current.compactMap(\.root))
+      shared = trusted.intersection(configured)
+      libraries = settings.trustedRoots.isEmpty ? configured : shared
+      guard !libraries.isEmpty else { throw DiscLookupMiss(reason: .unavailable) }
     }
     let access = DiscAccess(api: api, owner: owner, target: target, proxy: proxy,
-      shared: shared, settings: settings, verify: verify)
+      shared: shared, libraries: libraries, settings: settings, verify: verify)
     let history = owner.accessPolicy.canViewHistory ? owner : (delegated && api.accessPolicy.canViewHistory ? api : nil)
     let identity = owner.discAccount.flatMap { member in
       api.discAccount.map { reader in LibraryRecognitionHistory.digest([member, reader]) }
@@ -314,12 +337,13 @@ struct MoviePilotDiscLocator {
     return try await locator.prepare()
   }
 
-  private func roots() async throws -> (paths: [DiscPath], partial: Bool) {
+  private func roots(named alias: String? = nil) async throws -> (paths: [DiscPath], partial: Bool) {
     guard let history else { return ([], false) }
     var names: [String] = []
     for title in [target.item.name, target.item.discMetadata.originalTitle] {
       if let title = title?.nilIfBlank, !names.contains(title) { names.append(title) }
     }
+    if let alias { names = [alias] }
     let terms = names.map { $0 + "*" } + names.map { $0.contains("*") || $0.contains("?") ? "*\($0)*" : $0 }
     var queue = terms.map { ($0, 1) }
     let budget = TransferRecordQuery.Budget(10)
@@ -334,11 +358,26 @@ struct MoviePilotDiscLocator {
       let batch = try await history.transferHistoryPage(DiscHistory.Page.self, page: page, count: 100, title: term, status: true)
       for record in batch.list {
         if let id = record.id, !ids.insert(id).inserted { continue }
-        guard let root = record.root, !paths.contains(root), access.allows(root),
+        guard let root = record.root, !paths.contains(root),
           record.matches(ids: target.ids, title: item.name, year: year, allowTitle: !delegated,
             additionalIDs: target.additionalIDs) else { continue }
         if delegated, let year, let recorded = record.year, year != recorded { continue }
-        if paths.count < 16 { paths.append(root) } else { partial = true }
+        let edition = DiscEdition(root.editionLabel)
+        guard !target.edition.conflicts(with: edition) else { continue }
+        if paths.count >= 16 { partial = true; continue }
+        // 整理历史已通过本人电影的外部编号核对。自动代读还要求盘号或剪辑一致。
+        if delegated {
+          guard target.edition.identifies(edition) || access.allows(root) else { continue }
+          do {
+            let evidence = try await access.inspectMount(root, target: target, libraries: access.mountLibraries())
+            guard evidence != .rejected else { continue }
+          } catch let error as DiscError where error == .http(403) || error == .http(404) || error == .malformed {
+            partial = true
+            continue
+          }
+          access.authorizeVerifiedDisc(root)
+        }
+        if access.allows(root) { paths.append(root) }
       }
       if let total = batch.total, page * 100 < total, batch.list.count < 100 { partial = true }
       if batch.list.count == 100, batch.total.map({ page * 100 < $0 }) ?? true { queue.append((term, page + 1)) }
@@ -355,6 +394,7 @@ struct MoviePilotDiscLocator {
     guard let profile = bookmarkScope else { throw DiscError.memory }
     var record = DiscMemory(key: key, ids: target.ids, location: candidate.location, fingerprint: fingerprint)
     record.nfo = candidate.nfo
+    record.historyTitle = candidate.historyTitle
     let secret: Data
     if let existing = readerData.decoded(Data.self, for: .bluRayBookmarkKey) {
       secret = existing
@@ -385,21 +425,45 @@ struct MoviePilotDiscLocator {
 
   private func locate(saved: DiscMemory?) async throws -> (candidates: [Candidate], partial: Bool) {
     let mapped = try mappedSource()
+    let direct = try target.movieRoots.map { try access.settings.mapped($0, server: target.connection.serverName) }
+      + [mapped].compactMap { $0 }
+    let paths = Set(direct).filter { !target.edition.conflicts(with: DiscEdition($0.editionLabel)) }
+      .sorted { $0.value < $1.value }
+    for root in paths { access.authorizeVerifiedDisc(root) }
+    // 旧书签不能授予新的目录访问权。先检查它是否仍在本次可推导的同片路径中。
+    var possibleSavedMounts = Set<DiscPath>()
+    if saved != nil, !paths.isEmpty {
+      let libraries = try await access.mountLibraries()
+      possibleSavedMounts = Set(paths.flatMap { $0.remapped(under: libraries) })
+    }
     var candidates: [Candidate] = []
     var seen = Set<DiscPath>()
-    func add(_ root: DiscPath, exact: Bool, remembered: Bool = false, nfo: DiscNFOAnchor? = nil) async throws {
+    func add(_ root: DiscPath, exact: Bool, remapped: Bool = false, remembered: Bool = false, nfo: DiscNFOAnchor? = nil) async throws {
       guard seen.insert(root).inserted else { return }
       let edition = DiscEdition(root.editionLabel)
       guard !target.edition.conflicts(with: edition),
         let loader = try await MoviePilotDiscDirectoryLoader.locate(root, access: access) else { return }
-      candidates.append(Candidate(loader: loader, edition: edition, exact: exact, remembered: remembered, nfo: nfo))
+      candidates.append(Candidate(loader: loader, edition: edition, exact: exact, remapped: remapped,
+        remembered: remembered, nfo: nfo, historyTitle: remembered ? saved?.historyTitle : nil))
     }
+    var previousSearch: (paths: [DiscPath], partial: Bool)?
     if let saved, let profile = bookmarkScope,
       let secret = readerData.decoded(Data.self, for: .bluRayBookmarkKey),
-      let root = saved.root(secret: secret, profile: profile, edition: editionKey, mapped: mapped),
-      access.allows(root) {
-      var eligible = true
-      if let anchor = saved.nfo {
+      let root = saved.root(secret: secret, profile: profile, edition: editionKey, mapped: mapped) {
+      var eligible = access.allows(root)
+      if delegated, saved.nfo == .history || (saved.nfo == nil && !eligible) {
+        // 无论原版本是普通文件还是蓝光，书签本身都不能授予权限。按原片名重新查证编号与版本。
+        let search = try await roots(named: saved.historyTitle)
+        if saved.historyTitle == nil { previousSearch = search }
+        eligible = search.paths.contains(root) && access.allows(root)
+      } else if possibleSavedMounts.contains(root) || saved.nfo == .mount || saved.nfo == .identifiedMount {
+        let evidence = try await access.inspectMount(root, target: target, libraries: access.mountLibraries())
+        eligible = possibleSavedMounts.contains(root) && (evidence == .identified
+          || (!delegated && saved.nfo != .identifiedMount && evidence == .unmarked))
+        if eligible { access.authorizeVerifiedDisc(root) }
+      } else if saved.nfo == .history {
+        eligible = false
+      } else if eligible, let anchor = saved.nfo {
         let finder = access.nfoFinder(for: target)
         let roots = try await access.nfoLibraries()
         eligible = try await finder.confirm(root, anchor: anchor, libraries: roots)
@@ -419,48 +483,77 @@ struct MoviePilotDiscLocator {
       }
     }
     if !target.explicit, !target.version.source.isBluRayFolder { return ([], false) }
-    if !target.movieRoots.isEmpty {
-      var scan = Discovery()
-      for path in target.movieRoots.sorted(by: { $0.value < $1.value }) {
-        do {
-          let root = try access.settings.mapped(path, server: target.connection.serverName)
-          try await add(root, exact: true)
-        } catch {
-          try target.scope.check()
-          try scan.skip(error)
+    var scan = Discovery()
+    for root in paths {
+      do { try await add(root, exact: true) }
+      catch { try target.scope.check(); try scan.skip(error) }
+    }
+    if !candidates.isEmpty { return (candidates, scan.partial) }
+    if !paths.isEmpty {
+      do {
+        let libraries = try await access.mountLibraries()
+        // MP 对挂载点之外的原路径也回 403。该路径不能阻止在已核实的库内继续查找。
+        if !libraries.isEmpty, !paths.contains(where: { path in libraries.contains(where: { path.inside($0) }) }) {
+          scan.denied = false
         }
-      }
-      if !candidates.isEmpty { return (candidates, scan.partial) }
-      if scan.denied { throw DiscError.http(403) }
+        let guesses = Set(paths.flatMap { $0.remapped(under: libraries) }).sorted { $0.value < $1.value }
+        var mappedScan = Discovery(partial: guesses.count > 16)
+        for root in guesses.prefix(16) {
+          guard !target.edition.conflicts(with: DiscEdition(root.editionLabel)) else { continue }
+          do {
+            let evidence = try await access.inspectMount(root, target: target, libraries: libraries)
+            guard evidence != .rejected else { seen.insert(root); continue }
+            // 本人可读时允许无旁车的完整同名路径；代读须另有编号证据，整理历史在下一步独立核对。
+            if delegated, evidence != .identified { continue }
+            access.authorizeVerifiedDisc(root)
+            try await add(root, exact: false, remapped: true, nfo: evidence == .identified ? .identifiedMount : .mount)
+          } catch { try target.scope.check(); try mappedScan.skip(error) }
+        }
+        if !candidates.isEmpty { return (candidates, mappedScan.partial) }
+        // 猜测的目录不存在时 MP 也可能回 403，不能挡住其他库的路径选项。
+        if delegated { scan.denied = scan.denied || mappedScan.denied }
+      } catch { try target.scope.check(); try scan.skip(error) }
     }
-    if let mapped {
-      try await add(mapped, exact: true)
-      if !candidates.isEmpty && !target.explicit { return (candidates, false) }
-    }
-    let found = try await roots()
-    var scan = Discovery(partial: found.partial)
+    let found: (paths: [DiscPath], partial: Bool)
+    if let previousSearch { found = previousSearch }
+    else { found = try await roots() }
+    scan.partial = found.partial
     for root in found.paths {
-      do { try await add(root, exact: false) }
+      do { try await add(root, exact: false, nfo: delegated ? .history : nil) }
       catch {
         try target.scope.check()
         try scan.skip(error)
       }
     }
     if !candidates.isEmpty { return (candidates, scan.partial) }
-    let extra = try await fromNFO(excluding: [])
-    if extra.candidates.isEmpty && scan.denied { throw DiscError.http(403) }
-    return (extra.candidates, scan.partial || extra.partial)
+    let extra = try await fromLibrary()
+    if !extra.candidates.isEmpty { return (extra.candidates, scan.partial || extra.partial) }
+    // 不要求用户先输入路径。弱匹配只在本人有文件读取权时作为最后的选项，不自动播放。
+    if !delegated, !paths.isEmpty, !scan.denied {
+      let libraries = try await access.mountLibraries()
+      let guesses = Set(paths.flatMap { $0.possibleLocations(under: libraries) }).subtracting(seen)
+      if guesses.count > 16 { scan.partial = true }
+      var suggestions = Discovery()
+      for root in guesses.sorted(by: { $0.value < $1.value }).prefix(16) {
+        do {
+          guard let candidate = try await enteredCandidate(at: root, suggested: true) else { continue }
+          candidates.append(candidate)
+        } catch { try target.scope.check(); try suggestions.skip(error) }
+      }
+      scan.partial = scan.partial || suggestions.partial
+    }
+    if candidates.isEmpty && scan.denied { throw DiscError.http(403) }
+    return (candidates, scan.partial || extra.partial)
   }
 
-  private func fromNFO(excluding existing: [Candidate]) async throws -> (candidates: [Candidate], partial: Bool) {
+  private func fromLibrary() async throws -> (candidates: [Candidate], partial: Bool) {
     try target.scope.check()
     let libraries = try await access.nfoLibraries()
     let finder = access.nfoFinder(for: target)
-    let matches = try await finder.search(libraries: libraries, explicit: target.explicit)
+    let matches = try await finder.search(libraries: libraries, explicit: true)
     var results = [Candidate]()
-    let known = Set(existing.map { $0.loader.root })
     var scan = Discovery(partial: finder.partial)
-    for hit in matches where !known.contains(hit.root) {
+    for hit in matches {
       let edition = DiscEdition(hit.root.editionLabel)
       guard !target.edition.conflicts(with: edition) else { continue }
       do {
@@ -483,12 +576,25 @@ struct MoviePilotDiscLocator {
     let partial: Bool
     do {
       (candidates, partial) = try await locate(saved: saved)
-    } catch { throw try DiscLookupMiss.classify(error) }
-    guard !candidates.isEmpty else { throw DiscLookupMiss(reason: partial ? .incompleteSearch : .missing) }
+    } catch {
+      throw try DiscLookupMiss.classify(error)
+    }
+    if candidates.isEmpty, target.offersOriginal { throw DiscLookupMiss(reason: .missing) }
+    if candidates.isEmpty {
+      // 只有存在可操作的补查范围才打断自动播放。被拒绝、无库、无可用身份仍走原通道。
+      guard target.version.source.isBluRayFolder || target.explicit && !target.ids.isEmpty,
+        !delegated || history != nil && target.edition.label != nil,
+        !((try? await access.mountLibraries()) ?? []).isEmpty else {
+        try target.scope.check()
+        throw DiscLookupMiss(reason: partial ? .incompleteSearch : .missing)
+      }
+    }
     if !target.explicit, !target.version.source.isBluRayFolder, saved == nil {
       throw DiscLookupMiss(reason: .missing)
     }
-    let certain = candidates.filter { $0.nfo == nil && ($0.exact || target.edition.identifies($0.edition)) }
+    let certain = candidates.filter {
+      $0.remapped || ($0.nfo == .tagged && target.edition.identifies($0.edition)) || (!$0.suggested && ($0.nfo == nil || $0.nfo == .history) && ($0.exact || target.edition.identifies($0.edition)))
+    }
     let selected: Candidate
     var remember = false
     var preloaded: DiscSnapshot?
@@ -508,14 +614,14 @@ struct MoviePilotDiscLocator {
         forget(saved)
         (selected, remember) = try await prompt(candidates, partial: partial)
       }
-    } else if !target.explicit, saved == nil, !partial, let only = certain.first, certain.count == 1,
+    } else if !target.explicit, saved == nil, !partial, let only = certain.first, candidates.count == 1,
       only.exact || (!target.ids.isEmpty && target.version.source.isBluRayFolder) {
       selected = only
       confirmed = true
     } else {
       (selected, remember) = try await prompt(candidates, partial: partial)
     }
-    if target.explicit || !confirmed { try await target.revalidate(checkingMovieRoots: selected.exact) }
+    if target.explicit || !confirmed { try await target.revalidate(checkingMovieRoots: !target.movieRoots.isEmpty) }
     let snapshot: DiscSnapshot
     if let preloaded {
       snapshot = preloaded
@@ -528,10 +634,10 @@ struct MoviePilotDiscLocator {
     } else { snapshot = try await selected.loader.load() }
     // 记住的是选盘意图，不能因此把单流的进度升级成整盘进度。
     let independent = target.version.isSeparateDisc || selected.edition.number != nil
-      || selected.nfo != nil || (!selected.exact && (!confirmed || selected.remembered || selected.edition.cut != target.edition.cut))
+      || selected.remapped || (selected.nfo != nil && selected.nfo != .history) || (!selected.exact && (!confirmed || selected.remembered || selected.edition.cut != target.edition.cut))
     let disc = try await BluRayDisc.prepare(snapshot, independent: independent, target: target) {
-      [target, access, root = selected.loader.root, nfo = selected.nfo, exact = selected.exact] in
-      try await target.revalidate(checkingMovieRoots: exact)
+      [target, access, root = selected.loader.root, nfo = selected.nfo] in
+      try await target.revalidate(checkingMovieRoots: !target.movieRoots.isEmpty)
       try await access.confirmNFO(nfo, root: root, target: target)
       guard let loader = try await MoviePilotDiscDirectoryLoader.locate(root, access: access) else { throw DiscError.changed }
       let current = try await loader.load()
@@ -565,50 +671,82 @@ struct MoviePilotDiscLocator {
     return false
   }
 
+  private func enteredCandidate(at path: DiscPath, suggested: Bool) async throws -> Candidate? {
+    let edition = DiscEdition(path.editionLabel)
+    guard !delegated, !target.edition.conflicts(with: edition),
+      let loader = try await MoviePilotDiscDirectoryLoader.locate(path, access: access) else { return nil }
+    let libraries = try await access.nfoLibraries()
+    guard try await access.nfoFinder(for: target).confirm(path, anchor: .entered, libraries: libraries) else { return nil }
+    return Candidate(loader: loader, edition: edition, exact: false, suggested: suggested, nfo: .entered)
+  }
+
+  private func supplement(_ text: String, excluding candidates: [Candidate]) async throws -> [Candidate] {
+    try await target.revalidate(checkingMovieRoots: true)
+    let known = Set(candidates.map { $0.loader.root })
+    if !delegated {
+      guard let path = DiscPath.root(text, directory: true),
+        try await access.mountLibraries().contains(where: { path.inside($0) }) else { throw DiscError.mapping }
+      guard !known.contains(path), let match = try await enteredCandidate(at: path, suggested: false) else { return [] }
+      return [match]
+    }
+    // 代读时只接受片名。影片编号、盘号和读取范围必须由服务端数据提供。
+    guard !text.contains("/"), !text.contains("\\"), !text.contains("*"), !text.contains("?"),
+      text.count <= 200 else { throw DiscError.mapping }
+    let found = try await roots(named: text)
+    var matches = [Candidate]()
+    for path in found.paths where !known.contains(path) {
+      guard let loader = try await MoviePilotDiscDirectoryLoader.locate(path, access: access) else { continue }
+      matches.append(Candidate(loader: loader, edition: DiscEdition(path.editionLabel), exact: false, nfo: .history, historyTitle: text))
+    }
+    return matches
+  }
+
   private func prompt(_ candidates: [Candidate], partial: Bool) async throws -> (Candidate, Bool) {
     var available = candidates
     var incomplete = partial
-    var canSearchMore = target.explicit && candidates.allSatisfy { $0.nfo == nil }
-    var emptySearch = false
+    var feedback: String?
     while true {
       try target.scope.check()
       guard access.lifetime.valid else { throw DiscError.scope }
       let options = available.enumerated().map { index, entry in
-        let source = entry.nfo != nil ? "NFO" : (entry.exact ? "当前版本" : (entry.remembered ? "已记忆的位置" : "整理记录"))
-        let label = entry.edition.displayLabel(for: entry.loader.root.editionLabel) + " · \(source) \(index + 1)"
+        let summary = entry.edition.displayLabel(for: entry.loader.root.editionLabel)
+        let parts = [summary, access.label(for: entry.loader.root), "\(entry.origin) \(index + 1)"]
+        let label = parts.compactMap { $0 }.joined(separator: " · ")
         return DiscPicker.Option(id: entry.id, label: label,
           canRemember: target.memoryKey != nil && bookmarkScope != nil && !target.ids.isEmpty)
       }
       let decision = try await target.scope.discPicker.choose(options, partial: incomplete, host: target.pickerHost,
-        canSearchMore: canSearchMore, searchedMore: emptySearch)
-      if let chosen = available.first(where: { $0.id == decision.id }) { return (chosen, decision.remember) }
-      guard decision.id == nil, canSearchMore else { throw CancellationError() }
-      canSearchMore = false
-      do {
+        input: delegated ? (history == nil ? nil : .movieName) : .localFolder,
+        canUseOriginal: target.offersOriginal || (!target.explicit && target.version.source.isBluRayFolder), feedback: feedback)
+      feedback = nil
+      if decision.original {
         try await target.revalidate()
-      } catch {
-        // 补查前暂时连不上时保留选项。任何选盘决定仍须完整复核，不能沿用过期的授权。
-        try target.scope.check()
-        try target.connection.validateForReading()
-        guard Self.temporaryCheckFailure(error) else { throw error }
-        incomplete = true
+        throw DiscLookupMiss(reason: .missing)
+      }
+      if let text = decision.text {
+        do {
+          let extra = try await supplement(text, excluding: available)
+          available += extra
+          if extra.isEmpty { feedback = "未找到其他与这部电影和版本相符的原盘，请核对后重试。" }
+        } catch is CancellationError { throw CancellationError() }
+        catch {
+          try target.scope.check()
+          guard access.lifetime.valid else { throw DiscError.scope }
+          if Self.temporaryCheckFailure(error) {
+            try target.connection.validateForReading()
+            incomplete = true
+            feedback = "本次核对暂时失败，请重试或选择已有版本。"
+            continue
+          }
+          switch DiscError.sanitized(error) {
+          case .mapping, .malformed, .http(404), .http(403): feedback = "无法核实这个位置，请检查输入或选择已有版本。"
+          default: throw error
+          }
+        }
         continue
       }
-      do {
-        let extra = try await fromNFO(excluding: available)
-        emptySearch = extra.candidates.isEmpty && !extra.partial
-        incomplete = incomplete || extra.partial
-        available += extra.candidates
-      } catch is CancellationError { throw CancellationError() }
-      catch {
-        try target.scope.check()
-        try target.connection.validateForReading()
-        guard access.lifetime.valid else { throw DiscError.scope }
-        switch DiscError.sanitized(error) {
-        case .scope, .playbackDenied, .http(401), .http(429): throw error
-        default: incomplete = true
-        }
-      }
+      if let chosen = available.first(where: { $0.id == decision.id }) { return (chosen, decision.remember) }
+      throw CancellationError()
     }
   }
 }

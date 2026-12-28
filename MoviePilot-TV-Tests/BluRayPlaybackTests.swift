@@ -33,6 +33,18 @@ extension BluRayPlaybackTests {
       "DISC 2 · 4K · HDR10 · BD66")
   }
 
+  func testAutomaticMountMatchRequiresFullComponentAndMovieDirectory() throws {
+    let root = try XCTUnwrap(DiscPath("/data/media"))
+    let direct = try XCTUnwrap(DiscPath("/mnt/media/Drama/Film/DISC2"))
+    XCTAssertEqual(direct.remapped(under: [root]).map(\.value), ["/data/media/Drama/Film/DISC2"])
+    XCTAssertEqual(DiscPath("/mnt/mymedia/Film/DISC1")?.remapped(under: [root]), [])
+    XCTAssertEqual(DiscPath("/mnt/mymedia/Film/DISC1")?.possibleLocations(under: [root]).first?.value,
+      "/data/media/Film/DISC1")
+    XCTAssertEqual(DiscPath("/mnt/media/DISC1")?.remapped(under: [root]), [])
+    XCTAssertEqual(DiscPath("/mnt/media/第一碟")?.remapped(under: [root]), [])
+    XCTAssertEqual(DiscPath("/data/media/Film/DISC1")?.remapped(under: [root]), [])
+  }
+
   func testSharedRootsRequireTheSameVerifiedAccountOwner() {
     let profile = "https://mp.invalid|user:1"
     let a = AccountIdentity(profileKey: profile, owner: .verified(String(repeating: "a", count: 32)))
@@ -73,6 +85,14 @@ extension BluRayPlaybackTests {
     XCTAssertNil(decoded.root(secret: secret, profile: "member", edition: "disc1", mapped: nil))
     XCTAssertNil(decoded.root(secret: secret, profile: "other", edition: "disc2", mapped: nil))
     XCTAssertNil(decoded.root(secret: Data(repeating: 1, count: 32), profile: "member", edition: "disc2", mapped: nil))
+    record.nfo = .history
+    record.historyTitle = "补输片名"
+    try record.seal(root, secret: secret, profile: "member", edition: "disc2")
+    var saved = try JSONDecoder().decode(DiscMemory.self, from: JSONEncoder().encode(record))
+    XCTAssertEqual(saved.historyTitle, "补输片名")
+    XCTAssertEqual(saved.root(secret: secret, profile: "member", edition: "disc2", mapped: nil), root)
+    saved.historyTitle = "其他片名"
+    XCTAssertNil(saved.root(secret: secret, profile: "member", edition: "disc2", mapped: nil))
     let original = DiscPath("/emby/电影/DISC2")
     try record.seal(root, secret: secret, profile: "member", edition: "disc2", mapped: original)
     XCTAssertEqual(record.root(secret: secret, profile: "member", edition: "disc2", mapped: original), root)
@@ -191,6 +211,31 @@ extension BluRayPlaybackTests {
         libraries: [XCTUnwrap(DiscPath("/denied"))])
       XCTFail("已选盘被拒绝时不能当作 NFO 失效")
     } catch { XCTAssertEqual(error as? DiscError, .http(403)) }
+  }
+
+  func testSparseNFODoesNotVetoDirectoryIDOrAuthorizeDelegation() async throws {
+    let library = try XCTUnwrap(DiscPath("/library"))
+    let root = try XCTUnwrap(library.child("Example {tmdb-42}"))
+    let bdmv = try XCTUnwrap(root.child("BDMV"))
+    for (delegated, conflict) in [(false, false), (false, true), (true, false)] {
+      let query = DiscNFOQuery(ids: ["tmdb": "42"], titles: ["Example"], year: nil, delegated: delegated)
+      let sparse = Data("<movie><title>Example</title></movie>".utf8)
+      let other = Data("<movie><tmdbid>43</tmdbid></movie>".utf8)
+      let finder = DiscNFOFinder(query: query, children: { path in
+        if path == library { return ["example": .directory(root)] }
+        guard path == root else { return [:] }
+        var files: [String: DiscFileItem] = ["bdmv": .directory(bdmv)]
+        files["movie.nfo"] = DiscFileItem(storage: "local", path: root.value + "/movie.nfo", type: "file",
+          name: "movie.nfo", size: Int64(sparse.count))
+        if conflict {
+          files["index.nfo"] = DiscFileItem(storage: "local", path: root.value + "/index.nfo", type: "file",
+            name: "index.nfo", size: Int64(other.count))
+        }
+        return files
+      }, read: { $0.name == "movie.nfo" ? sparse : other })
+      let hits = try await finder.search(libraries: [library], explicit: true)
+      XCTAssertEqual(hits.map(\.anchor), conflict || delegated ? [] : [.tagged])
+    }
   }
 
   func testNFOFindsTwoDiscsThroughMovieParentAndRechecksTheSharedRoot() async throws {
