@@ -1768,6 +1768,29 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertTrue(store.setMode(.afterFirst, for: series))
   }
 
+  func testClearEpisodeFilePreferencesIsBoundToTheConfirmedAccount() throws {
+    let manager = launch()
+    let first = try login(manager, id: 1)
+    let previous = SystemViewModel(apiService: manager.current)
+    previous.reloadPlaybackSettings()
+    let snapshot = manager.current.sessionSnapshot()
+    let firstKey = AccountPreferenceID.episodeFileMemory.storageKey(profileKey: first.profileKey)
+    let firstData = Data("unreadable first account".utf8)
+    XCTAssertTrue(manager.current.accountData.setData(firstData, for: .episodeFileMemory))
+    try login(manager, id: 2)
+    let secondData = Data("unreadable second account".utf8)
+    XCTAssertTrue(manager.current.accountData.setData(secondData, for: .episodeFileMemory))
+
+    previous.clearPlaybackMemory(for: snapshot)
+    XCTAssertEqual(defaults.data(forKey: firstKey), firstData)
+    XCTAssertEqual(manager.current.accountData.data(for: .episodeFileMemory), secondData)
+    let current = SystemViewModel(apiService: manager.current)
+    current.reloadPlaybackSettings()
+    current.clearPlaybackMemory(for: manager.current.sessionSnapshot())
+    XCTAssertNil(manager.current.accountData.data(for: .episodeFileMemory))
+    XCTAssertEqual(defaults.data(forKey: firstKey), firstData)
+  }
+
   func testPlaybackMemoryFilesStayIsolatedAcrossSwitchClearAndRemoval() throws {
     let manager = launch()
     let key = TrackMemoryStore.Key.server(name: "Emby", type: "movie", id: "1")

@@ -8845,6 +8845,63 @@ final class PlaybackCoordinatorTests: XCTestCase {
     }
   }
 
+  func testRetryKeepsPendingPanelSubtitleButChangingVersionDoesNot() async throws {
+    enum Action: CaseIterable { case retry, cancelVersionThenRetry, changeVersion, changeItem }
+    for action in Action.allCases {
+      let (coordinator, api) = mpStreaming()
+      let connection = try await mpConnection(coordinator)
+      let url = try XCTUnwrap(URL(string: api.baseURL + "/api/v1/mediaserver/stream-subtitle?subtitle_id=sub.srt"))
+      let gate = DispatchSemaphore(value: 0)
+      defer { gate.signal() }
+      PlaybackURLProtocol.stub.configure {
+        $0.subtitleBytes = Data("1\n00:00:00,000 --> 00:01:00,000\n字幕\n".utf8)
+        $0.browseGates["mp|stream-subtitle"] = gate
+      }
+      let (session, player, store) = try makeAudioReloadFixture(
+        mode: .off, download: (connection, url), requesting: { RequestedTracks(subtitle: .track($0.tracks[3])) })
+      defer { session.stop() }
+      session.start()
+      try await waitUntil {
+        player.isPlaybackReady && player.loadingSubtitleTrackID != nil
+          && PlaybackURLProtocol.stub.requests().contains { $0.url == url }
+      }
+      XCTAssertNil(store.memory(for: session.trackKey).subtitle)
+      session.handleCurrent(.positionConfirmed(1, isPlaying: true))
+      session.handleCurrent(.failed(.init(kind: "vodSourceFailed", message: "")))
+      XCTAssertNotNil(session.interruption)
+      let old = session.playback.stream
+      if action != .retry {
+        let other = PreparedStream(
+          item: action == .changeItem ? ServerMediaItem(id: "m2", kind: .movie) : old.item,
+          source: action == .changeItem ? old.source : ServerMediaSource(id: "other", container: "mkv", tracks: old.source.tracks),
+          playSessionID: "other", primary: old.primary, fallbacks: [], capabilities: [])
+        let transition: PlaybackTransition = action == .changeItem
+          ? .item(0) : .init(operation: .restart(.version), start: .fixed(session.switchOrigin.restartPosition))
+        session.replaceItem(with: .init(connection: connection, stream: other, transition: transition), startup: .init(requested: .now))
+      }
+      if action == .retry || action == .cancelVersionThenRetry {
+        if action == .cancelVersionThenRetry { session.cancelRestart() }
+        let retry = PreparedPlayback(
+          connection: connection, stream: old, transition: .reopen(session.switchOrigin.restartPosition))
+        session.replaceItem(with: retry, startup: .init(requested: .now))
+      }
+      PlaybackURLProtocol.stub.configure { $0.browseGates["mp|stream-subtitle"] = nil }
+      gate.signal()
+      session.start()
+      if action == .changeVersion || action == .changeItem {
+        try await waitUntil { player.isPlaybackReady && player.reportedTracks.subtitle == -1 }
+        XCTAssertNil(player.loadingSubtitleTrackID)
+        XCTAssertNil(store.memory(for: session.trackKey).subtitle)
+      } else {
+        try await waitUntil { player.isPlaybackReady && player.reportedTracks.subtitle == 9 }
+        guard case .track(let subtitle) = store.memory(for: session.trackKey).subtitle else {
+          return XCTFail("同文件重试后未确认面板指定的外挂字幕")
+        }
+        XCTAssertEqual(subtitle.language, "zh")
+      }
+    }
+  }
+
   func testClosingPendingPanelSubtitleStillRemembersTheSelectedAudio() async throws {
     let (coordinator, api) = mpStreaming()
     let connection = try await mpConnection(coordinator)
@@ -29309,6 +29366,45 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(unresolved?.first?.allowsTrial, false)
     await run(coordinator, .serverItem(serverName: "mp", itemID: "s1"))
     XCTAssertEqual(streams.selected, ["mp|e21|source21"])
+  }
+
+  func testMPSeriesDoesNotRestartOrSkipAcrossAnUnreadSeason() async throws {
+    try await checkMPSeriesAfterFinishedFirstSeason(failedSeason: 2, seasonCount: 2, expected: nil)
+    try await checkMPSeriesAfterFinishedFirstSeason(failedSeason: 2, seasonCount: 3, expected: nil)
+  }
+
+  func testMPSeriesAdvancesWhenOnlyALaterSeasonFailed() async throws {
+    try await checkMPSeriesAfterFinishedFirstSeason(failedSeason: 3, seasonCount: 3, expected: "s2e1")
+  }
+
+  private func checkMPSeriesAfterFinishedFirstSeason(
+    failedSeason: Int, seasonCount: Int, expected: String?
+  ) async throws {
+    let (coordinator, _, streams) = mpPlayback()
+    defer { coordinator.endCurrentSession() }
+    let watched = Self.mpEpisode.replacingOccurrences(
+      of: #""resume_position_ms":60000"#, with: #""played":true,"part_count":1"#)
+    _ = try mpSeriesFixture(episode: watched)
+    PlaybackURLProtocol.stub.configure { stub in
+      var seasons = [Self.mpSeason]
+      for number in 2...seasonCount {
+        seasons.append(#"{"item_type":"Season","title":"季","season_number":\#(number)}"#)
+        let id = "s\(number)e1"
+        let item = #"{"item_id":"\#(id)","item_type":"Episode","title":"第一集","series_id":"s1","season_number":\#(number),"episode_number":1}"#
+        stub.browse["mp|season-episodes|s1|\(number)"] = "[\(item)]"
+        stub.browse["mp|detail|\(id)"] = String(item.dropLast()) + #","media_sources":[{"id":"source"}]}"#
+      }
+      stub.browse["mp|seasons|s1"] = "[" + seasons.joined(separator: ",") + "]"
+      stub.browseStatus["mp|season-episodes|s1|\(failedSeason)"] = 502
+    }
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "s1"))
+    if let expected {
+      XCTAssertEqual(streams.selected, ["mp|\(expected)|source"])
+    } else {
+      XCTAssertTrue(streams.selected.isEmpty, "第二季未读到，不能从头重播或跳到第三季")
+      XCTAssertNil(coordinator.session)
+      XCTAssertTrue(coordinator.failure?.message.contains("第2季") == true, coordinator.failure?.message ?? "没有提示")
+    }
   }
 
   func testMPPartialSeasonResumesKnownFileButDoesNotInferAbsence() async throws {

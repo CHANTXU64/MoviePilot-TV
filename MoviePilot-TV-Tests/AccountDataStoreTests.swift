@@ -1187,6 +1187,47 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertEqual(reloaded.match("new", account: account), 456)
   }
 
+  func testClearPlaybackMemoryRemovesEpisodePreferencesButKeepsTransferHistory() async throws {
+    await configureAdmin(owner: ownerA)
+    let manager = launch()
+    _ = try await manager.login(username: "admin", password: "secret", serverURL: server)
+    let api = manager.current
+    let account = api.accountData
+    let settings = SystemViewModel(apiService: api)
+    settings.reloadPlaybackSettings()
+    let memory = EpisodeFileMemory(data: account)
+    let file = try XCTUnwrap(account.transferRecords(for: "100|show"))
+    let record = EpisodeTransferRecord(id: 1, mediaID: "100", seasons: "S01", episodes: "E01", path: "/tv/Show/1.mkv")
+    let query = TransferRecordQuery(records: [record], seenIDs: [1], total: 1)
+    file.store(.init(checkedAt: Date(), batch: .init(queries: ["show*": query], order: ["show*"])))
+    let item = ServerMediaItem(id: "e1", kind: .episode, seasonNumber: 1, episodeNumber: 1, seriesID: "s1")
+    let candidate = EpisodeFileCandidate(
+      id: ServerFileRef(server: "mp", itemID: "e1"), destination: .init(), series: 100, episode: 101,
+      item: item, coverage: [], match: nil, remembered: false)
+    let choice = try XCTUnwrap(EpisodeFileMemory.Record(candidate, owner: .init(key: "owner", instance: nil), fresh: item))
+    XCTAssertTrue(memory.remember(choice))
+    XCTAssertEqual(memory.records(for: 100), [choice])
+    var changed: [Int] = []
+    let observer = api.sessionScope.playbackCoordinator.continuationInvalidations.sink { changed.append($0.series) }
+    defer { observer.cancel() }
+
+    let snapshot = api.sessionSnapshot()
+    defaults.refusedRemoval = AccountPreferenceID.episodeFileMemory.storageKey(profileKey: try XCTUnwrap(api.profileKey))
+    settings.clearPlaybackMemory(for: snapshot)
+    XCTAssertEqual(settings.playbackMemoryStatusLine, "清除本集首选文件记忆未完成，请重试")
+    XCTAssertEqual(memory.records(for: 100), [choice])
+    XCTAssertTrue(changed.isEmpty)
+
+    defaults.refusedRemoval = nil
+    settings.clearPlaybackMemory(for: snapshot)
+    XCTAssertNil(settings.playbackMemoryStatusLine)
+    XCTAssertNil(try account.readData(for: .episodeFileMemory))
+    XCTAssertTrue(memory.records(for: 100).isEmpty)
+    XCTAssertEqual(changed, [100])
+    let cached = await file.read(series: 100, now: Date())
+    XCTAssertEqual(cached?.batch.queries["show*"], query)
+  }
+
   func testTransferFilesRequireVerifiedAccessAndFollowAccountRemoval() async throws {
     await configureAdmin(owner: ownerA)
     let manager = launch()

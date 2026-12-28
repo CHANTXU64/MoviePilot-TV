@@ -488,7 +488,7 @@ final class EpisodeResolver {
   }
 
   /// 主动改变文件选择或发现整剧身份冲突后，旧的头部动作在重算期间也不能使用。
-  private func fileChoiceChanged(_ series: Int) {
+  func fileChoiceChanged(_ series: Int) {
     evidenceChanged(series)
     continuationInvalidations.send(.init(series: series))
   }

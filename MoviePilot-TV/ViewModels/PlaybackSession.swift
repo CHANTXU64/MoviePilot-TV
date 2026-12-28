@@ -68,6 +68,7 @@ final class PlaybackSession: Identifiable {
   /// 取流和引擎载入都可以在中断面板中被另一项操作取代。首帧前仍以最后实际看过的文件为准。
   private struct Restart {
     let original: PreparedPlayback
+    let requestedTracks: RequestedTracks
     let progress: MainProgressGuard
     let viewing: ViewingState
     let interruption: Interruption
@@ -509,7 +510,7 @@ final class PlaybackSession: Identifiable {
     let progress = mainProgress.replacing(with: next, ended: ended, leaving: prepared, measured: measured)
     if case .restart(let restartMode) = operation, let interruption {
       restart = Restart(
-        original: prepared, progress: mainProgress, viewing: viewingState,
+        original: prepared, requestedTracks: requestedTracks, progress: mainProgress, viewing: viewingState,
         interruption: interruption, sameSource: restartMode == .sameFile)
     } else {
       restart = nil
@@ -519,7 +520,8 @@ final class PlaybackSession: Identifiable {
     loggedEngineMessages = 0
     self.startup = startup
     prepared = next.forPlayback()
-    requestedTracks = .init()
+    // 同文件重开时沿用尚未确认的面板选择，已确认的轨道由中断快照恢复。
+    if restart?.sameSource != true { requestedTracks = .init() }
     routeIndex = 0
     mainProgress = progress
     if restart?.sameSource == true, case .afterSeek = viewingState {
@@ -546,6 +548,7 @@ final class PlaybackSession: Identifiable {
     var original = restart.original
     carryContext(into: &original)
     prepared = original
+    requestedTracks = restart.requestedTracks
     routeIndex = 0
     mainProgress = restart.progress
     viewingState = restart.viewing

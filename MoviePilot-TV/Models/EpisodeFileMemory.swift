@@ -66,6 +66,13 @@ struct EpisodeFileMemory {
     (try? read())?.filter { $0.series == series } ?? []
   }
 
+  /// 显式清除也能删除损坏的偏好。成功后返回需要重算选集和续播的整剧编号。
+  func clear() -> Set<Int>? {
+    let saved = (try? read()) ?? []
+    guard data.setData(nil, for: .episodeFileMemory), data.data(for: .episodeFileMemory) == nil else { return nil }
+    return Set(saved.map(\.series))
+  }
+
   /// 写入前重新取当前分区。撤销只能移除用户看到的那条，迟到的清理不能删除刚改过的选择。
   func remember(_ record: Record) -> Bool {
     guard var saved = try? read() else { return false }

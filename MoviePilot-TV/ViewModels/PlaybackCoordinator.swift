@@ -1066,6 +1066,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     try await episodeResolver.setRemembered(candidate, context: context, episode: episode, remember: remember)
   }
 
+  func episodeFilePreferencesCleared(for series: Set<Int>) {
+    for id in series { episodeResolver.fileChoiceChanged(id) }
+  }
+
   /// 详情页「继续播放」一次判断：读这部剧的观看记录，观看记录那台的集索引按这一次读到的集建。
   /// 先等上一次播放的进度写回发完（最多 `pendingReportWait`），读到的才是刚看到的位置。
   func seriesContinuation(
