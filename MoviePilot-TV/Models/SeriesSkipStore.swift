@@ -16,9 +16,9 @@ struct SeriesSkipStore {
   let accountData: AccountDataScope
 
   private func entries() throws -> [Entry] {
-    guard let data = try accountData.readData(for: .seriesSkipMemory) else { return [] }
-    guard let json = PlaybackMemoryCodec.json(from: data) else { throw CocoaError(.fileReadCorruptFile) }
-    return try JSONDecoder().decode([Entry].self, from: json)
+    // 读取失败时保留原文件。内容损坏时沿用预设，等用户手动设置后再写入。
+    guard let json = try accountData.readData(for: .seriesSkipMemory).flatMap(PlaybackMemoryCodec.json) else { return [] }
+    return (try? JSONDecoder().decode([Entry].self, from: json)) ?? []
   }
 
   /// 从媒体库直接打开时可能先拿到服务器编号，随后才补齐剧集身份。只合并本地记录，

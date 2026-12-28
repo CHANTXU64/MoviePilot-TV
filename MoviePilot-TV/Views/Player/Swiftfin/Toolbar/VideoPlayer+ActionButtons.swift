@@ -155,6 +155,7 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                         }
                     }
                     .pickerStyle(.inline)
+                    .labelsHidden()
                 }
                 .menuOrder(.fixed)
             }

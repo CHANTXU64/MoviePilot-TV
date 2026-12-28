@@ -2320,8 +2320,8 @@ struct SystemView: View {
     case (.playback, .skip(let kind)):
       if let hint = viewModel.trackSettingUnavailableHint { return hint }
       return kind == .intro
-        ? "默认每季首集手动，后续集自动跳过。手动时，连按两下播放键跳过片头。播放器「…」里的本剧设置会同时覆盖两项预设，所有季共用。"
-        : "默认手动，进入片尾时连按两下播放键播放下一集。自动切集可能错过彩蛋。关闭后仍可在播完时连播。播放器「…」里的本剧设置会同时覆盖两项预设，所有季共用。"
+        ? "默认每季首集手动，后续集自动跳过。手动时，连按两下播放键跳过片头。播放器「…」里的「本剧片头片尾」会同时覆盖两项预设，所有季共用。"
+        : "默认手动，进入片尾时连按两下播放键播放下一集。自动切集可能错过彩蛋。关闭后仍可在播完时连播。播放器「…」里的「本剧片头片尾」会同时覆盖两项预设，所有季共用。"
     case (.playback, .clearMemory):
       guard apiService.accountData.hasPreferenceAccount else { return "账号信息恢复后才能清除。" }
       return "清除选轨、选版和各部剧的片头片尾记忆。播放进度和各项预设会保留。播放记忆仅保存在本机，存储空间不足时可能被系统清理。"

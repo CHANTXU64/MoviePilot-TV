@@ -1717,11 +1717,15 @@ final class AccountSwitchingTests: XCTestCase {
     try FileManager.default.removeItem(at: manager.accountData.playbackMemory.file(.seriesSkipMemory, profile: row.profileKey))
     settings.reloadPlaybackSettings()
     XCTAssertTrue(try XCTUnwrap(settings.playbackMemoryStatusLine).contains("发现片头片尾记忆丢失"))
-    let corrupt = PlaybackMemoryCodec.header
-    XCTAssertTrue(account.setData(corrupt, for: .seriesSkipMemory))
-    XCTAssertThrowsError(try store.selection(for: series).mode)
-    XCTAssertFalse(store.setMode(.off, for: series))
-    XCTAssertEqual(try account.readData(for: .seriesSkipMemory), corrupt)
+    for corrupt in [PlaybackMemoryCodec.header, Data("invalid".utf8), try PlaybackMemoryCodec.packed(Data("{}".utf8))] {
+      XCTAssertTrue(account.setData(corrupt, for: .seriesSkipMemory))
+      XCTAssertNil(try store.selection(for: series).mode)
+      XCTAssertTrue(store.setMode(nil, for: series))
+      XCTAssertEqual(try account.readData(for: .seriesSkipMemory), corrupt, "读取和跟随预设都不改写损坏的文件")
+      XCTAssertTrue(store.setMode(.manual, for: series))
+      XCTAssertEqual(try store.selection(for: series).mode, .manual)
+      XCTAssertNotNil(account.playbackMemoryLossDates()[.seriesSkipMemory])
+    }
     settings.clearPlaybackMemory(for: service.sessionSnapshot())
     XCTAssertNil(settings.playbackMemoryStatusLine)
     XCTAssertNil(try account.readData(for: .seriesSkipMemory))

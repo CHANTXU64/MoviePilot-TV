@@ -30855,8 +30855,9 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(screen.segments.visibleSegments.isEmpty)
 
     let account = try isolateSeriesSkipMemory(screen)
-    XCTAssertTrue(account.setData(PlaybackMemoryCodec.header, for: .seriesSkipMemory))
-    XCTAssertNil(screen.consumePlaybackNotice())
+    try await withUnreadableSeriesSkipMemory(account) {
+      XCTAssertNil(screen.consumePlaybackNotice())
+    }
     let store = SeriesSkipStore(accountData: account)
     XCTAssertTrue(store.clear())
     XCTAssertTrue(store.setMode(.off, for: try XCTUnwrap(session.skipSeries)))
@@ -31064,18 +31065,38 @@ extension PlaybackCoordinatorTests {
     missing.endCurrentSession()
   }
 
-  func testSkipSeriesReadFailureWaitsForPlaybackNotice() async throws {
-    let coordinator = makeCoordinator(makeService())
-    let session = try await startEpisodeSession(coordinator)
-    let account = try XCTUnwrap(session.scope.apiService?.accountData)
+  private func withUnreadableSeriesSkipMemory<T>(_ account: AccountDataScope, perform: () async throws -> T) async throws -> T {
+    let original = try account.readData(for: .seriesSkipMemory)
+    let profile = try XCTUnwrap(account.preferencePartitionID)
+    let url = account.store.playbackMemory.file(.seriesSkipMemory, profile: profile)
+    XCTAssertTrue(account.setData(Data("[]".utf8), for: .seriesSkipMemory))
+    defer { account.setData(original, for: .seriesSkipMemory) }
+    try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path)
+    defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path) }
+    XCTAssertThrowsError(try account.readData(for: .seriesSkipMemory))
+    account.notifyPreferenceChange(.seriesSkipMemory)
+    return try await perform()
+  }
+
+  func testSkipSeriesCorruptMemoryUsesPresetsUntilManualSelection() async throws {
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    let account = service.accountData
     let original = try account.readData(for: .seriesSkipMemory)
     defer { account.setData(original, for: .seriesSkipMemory) }
     XCTAssertTrue(account.setData(PlaybackMemoryCodec.header, for: .seriesSkipMemory))
-    let (screen, _) = try await skipScreen(coordinator, session)
+    let (screen, _) = try await embySkipScreen(intro: .off, owner: coordinator)
     XCTAssertNil(screen.commandError)
-    XCTAssertTrue(try XCTUnwrap(screen.consumePlaybackNotice()).contains("未能读取本剧片头片尾设置"))
     XCTAssertNil(screen.consumePlaybackNotice())
+    XCTAssertEqual(screen.playbackRequestStatus, .playing)
+    XCTAssertEqual(screen.segments.visibleSegments, [.credits(start: 1320)])
     XCTAssertEqual(try account.readData(for: .seriesSkipMemory), PlaybackMemoryCodec.header)
+    let target = try XCTUnwrap(screen.segments.seriesMenuTarget)
+    screen.segments.setSeriesMode(.manual, for: target)
+    XCTAssertEqual(screen.segments.visibleSegments.count, 2)
+    let series = try XCTUnwrap(screen.session.skipSeries)
+    XCTAssertEqual(try SeriesSkipStore(accountData: account).selection(for: series).mode, .manual)
+    XCTAssertNil(screen.consumePlaybackNotice())
   }
 
   func testSkipSeriesReadFailureAcrossMPMetadataAndPreferenceRefreshes() async throws {
@@ -31084,21 +31105,20 @@ extension PlaybackCoordinatorTests {
     defer { gate.signal() }
     let session = try await startMPWithPendingQueue(coordinator, gate: gate)
     let account = service.accountData
-    let original = try account.readData(for: .seriesSkipMemory)
-    defer { account.setData(original, for: .seriesSkipMemory) }
-    let corrupt = PlaybackMemoryCodec.header
-    XCTAssertTrue(account.setData(corrupt, for: .seriesSkipMemory))
-    let (screen, _) = try await skipScreen(coordinator, session)
     let message = "未能读取本剧片头片尾设置，暂时使用预设"
-    gate.signal()
-    await session.episodeContextLoad?.value
-    XCTAssertNotNil(session.episode)
-    XCTAssertEqual(screen.consumePlaybackNotice(), message)
-    XCTAssertTrue(account.setString("off", for: .skipIntro))
-    XCTAssertNil(screen.consumePlaybackNotice(), "同一次连续读取失败不应再次弹出提示")
-    XCTAssertTrue(account.setData(nil, for: .seriesSkipMemory))
-    XCTAssertTrue(account.setData(corrupt, for: .seriesSkipMemory))
-    XCTAssertEqual(screen.consumePlaybackNotice(), message, "恢复后再次损坏仍需告知")
+    let screen = try await withUnreadableSeriesSkipMemory(account) {
+      let (screen, _) = try await skipScreen(coordinator, session)
+      gate.signal()
+      await session.episodeContextLoad?.value
+      XCTAssertNotNil(session.episode)
+      XCTAssertEqual(screen.consumePlaybackNotice(), message)
+      XCTAssertTrue(account.setString("off", for: .skipIntro))
+      XCTAssertNil(screen.consumePlaybackNotice(), "同一次连续读取失败不应再次弹出提示")
+      return screen
+    }
+    try await withUnreadableSeriesSkipMemory(account) {
+      XCTAssertEqual(screen.consumePlaybackNotice(), message, "恢复后再次不可读仍需告知")
+    }
   }
 
   func testSkipSeriesReadFailureDoesNotAffectExtras() async throws {
@@ -31115,8 +31135,9 @@ extension PlaybackCoordinatorTests {
     screen.playNewItem(intent: intent)
     await coordinator.switchTaskForTesting?.value
     XCTAssertTrue(session.isPlayingExtra)
-    XCTAssertTrue(account.setData(PlaybackMemoryCodec.header, for: .seriesSkipMemory))
-    XCTAssertNil(screen.consumePlaybackNotice())
+    try await withUnreadableSeriesSkipMemory(account) {
+      XCTAssertNil(screen.consumePlaybackNotice())
+    }
   }
 
   func testSkipSeriesReadFailureDoesNotAffectUnidentifiedEpisodes() async throws {
@@ -31131,8 +31152,9 @@ extension PlaybackCoordinatorTests {
     let account = try isolateSeriesSkipMemory(screen)
     XCTAssertNil(session.skipSeries)
     XCTAssertNil(session.episodeContextLoad)
-    XCTAssertTrue(account.setData(PlaybackMemoryCodec.header, for: .seriesSkipMemory))
-    XCTAssertNil(screen.consumePlaybackNotice())
+    try await withUnreadableSeriesSkipMemory(account) {
+      XCTAssertNil(screen.consumePlaybackNotice())
+    }
     XCTAssertNil(screen.segments.seriesMenuTarget)
     skipClock(screen, 11)
     XCTAssertNotNil(screen.segments.introMenuAction)
