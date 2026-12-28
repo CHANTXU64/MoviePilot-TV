@@ -6386,6 +6386,78 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(movieFile(untouched.moviePlayDecision?.target)?.itemID, "b1")
   }
 
+  func testMovieHeaderDiscardsOlderResumeAfterCompletionInEitherServerOrder() async throws {
+    for slow in [Self.wan, Self.lan] {
+      let release = holdMovieSearch(slow)
+      let service = makeService()
+      let model = makeMovieDetailViewModel(service, a1: 1800, b1: 7200)
+      let coordinator = service.sessionScope.playbackCoordinator
+      defer { release(); model.cancelForPop(); coordinator.endCurrentSession() }
+      try await waitUntil { model.isSeriesProgressDecidedForTesting }
+      XCTAssertEqual(movieFile(model.moviePlayDecision?.target)?.itemID, slow == Self.wan ? "a1" : "b1")
+      XCTAssertEqual(model.movieWatchState?.resumes, slow == Self.wan)
+      release()
+      await model.waitForMediaServerCheckForTesting()
+      XCTAssertEqual(movieFile(model.moviePlayDecision?.target)?.itemID, "b1")
+      XCTAssertEqual(model.movieWatchState?.completed, true)
+      XCTAssertEqual(model.movieWatchState?.resumes, false)
+      XCTAssertNil(model.movieProgress)
+      model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+      try await waitUntil { coordinator.session != nil || coordinator.failure != nil }
+      XCTAssertEqual(coordinator.session?.item.id, "b1")
+      XCTAssertEqual(coordinator.session?.startSeconds, 0)
+    }
+  }
+
+  func testMovieLaterCompletionDoesNotOverridePreferredOrLastPlayedFile() async throws {
+    for preferred in [true, false] {
+      let service = makeService()
+      let expected = expectation(tmdb: "222")
+      let memory = MovieFileMemory(data: service.accountData)
+      configureMovieCopies()
+      let seed = makeCoordinator(service)
+      let list = await seed.movieFileOptions(for: .libraryItem(itemID: "a1", expected: expected), workTMDBID: 222)
+      let saved = try XCTUnwrap(list?.options.first { $0.id.itemID == "a1" }?.file.preference)
+      if preferred { XCTAssertTrue(memory.setPreferred(saved, for: expected)) }
+      else { memory.recordPlayback(saved, for: expected) }
+
+      let release = holdMovieSearch(Self.lan)
+      let model = makeMovieDetailViewModel(service, a1: 1800, b1: 7200)
+      defer { release(); model.cancelForPop(); _ = memory.clear() }
+      try await waitUntil { model.inAppPlaybackTarget != nil }
+      XCTAssertNil(model.moviePlayDecision, "乙先返回仍要等待已记住的甲")
+      release()
+      await model.waitForMediaServerCheckForTesting()
+      XCTAssertEqual(movieFile(model.moviePlayDecision?.target), saved.file)
+      XCTAssertEqual(model.movieWatchState?.watchedSeconds, 1800)
+    }
+  }
+
+  func testMovieLaterCompletionDoesNotOverrideManualPlayback() async throws {
+    let release = holdMovieSearch(Self.wan)
+    let service = makeService()
+    let model = makeMovieDetailViewModel(service, a1: 1800, b1: 7200)
+    let coordinator = service.sessionScope.playbackCoordinator
+    defer { release(); model.cancelForPop(); coordinator.endCurrentSession() }
+    try await waitUntil { model.isSeriesProgressDecidedForTesting }
+    let header = try XCTUnwrap(model.moviePlayDecision?.target.movieFile)
+    var panel = MoviePlaybackPanel()
+    let task = Task {
+      await model.movieFileOptions { panel.load($0, header: header, partial: true) }
+    }
+    try await waitUntil { panel.current?.id == header.file }
+    panel.choose(try XCTUnwrap(panel.current?.file))
+    release()
+    panel.load(await task.value, header: header)
+    XCTAssertTrue(panel.options.contains { $0.id.itemID == "b1" && $0.file.watchState.completed })
+    XCTAssertEqual(model.moviePlayDecision?.target.movieFile, header)
+    XCTAssertEqual(panel.choice?.isFileChosen, true)
+    model.playMovie(panel.choice)
+    try await waitUntil { coordinator.session != nil || coordinator.failure != nil }
+    XCTAssertEqual(coordinator.session?.item.id, "a1")
+    XCTAssertEqual(coordinator.session?.startSeconds, 1800)
+  }
+
   func testMovieHeaderImmediatePlayFreezesFirstFileBeforeLaterResume() async throws {
     let release = holdMovieSearch(Self.wan)
     let service = makeService()

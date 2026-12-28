@@ -55,39 +55,42 @@ nonisolated struct MovieFile: Equatable, Sendable, Identifiable {
   /// 在同一台服务器的多份副本中优先接着看，忽略已被看完记录取代的续播点。
   static func defaultIndex(in files: [MovieFile]) -> Int? {
     if let preferred = files.firstIndex(where: \.isPreferred) { return preferred }
-    return progressIndex(in: files, resumeOnly: false)
+    return progressIndex(in: files)
   }
 
-  /// 首屏已有可用文件。另一台只有明确的续播点更近时才替换它，同一时间或无法比较时保持不变。
+  /// 另一台更近的观看记录既可能是续播，也可能是看完。换到已看完的文件，起播时才不会读回旧续播点。
   func improvedResume(in files: [MovieFile]) -> MovieFile? {
-    guard let index = Self.progressIndex(in: files, resumeOnly: true) else { return nil }
-    let next = files[index]
-    guard next.id != id else { return nil }
-    if watchState.resumes {
-      guard let current = watchState.lastPlayedAt, let later = next.watchState.lastPlayedAt, later > current else { return nil }
-    }
-    return next
+    guard let index = Self.progressIndex(in: files, updating: watchState), files[index].id != id else { return nil }
+    return files[index]
   }
 
-  private static func progressIndex(in files: [MovieFile], resumeOnly: Bool) -> Int? {
-    let finished = files.map(\.watchState).filter { $0.completed && !$0.resumes }
+  private static func progressIndex(in files: [MovieFile], updating current: PlaybackWatchState? = nil) -> Int? {
+    let states = files.map(\.watchState)
+    let finished = states.indices.filter { states[$0].completed && !states[$0].resumes }
+    let lastFinished = finished.max { (states[$0].lastPlayedAt ?? .distantPast) < (states[$1].lastPlayedAt ?? .distantPast) }
+    let allDated = finished.allSatisfy { states[$0].lastPlayedAt != nil }
     /// 看到一半以后又看完了另一份，不接着播更早留下的续播点。缺少观看时间、比不出先后时为 nil。
     func isOutdated(_ index: Int) -> Bool? {
-      let order = finished.map { other -> Bool? in
-        guard let resumedAt = files[index].watchState.lastPlayedAt, let finishedAt = other.lastPlayedAt else { return nil }
-        return finishedAt >= resumedAt
-      }
-      return order.contains(true) ? true : order.contains(nil) ? nil : false
+      guard let lastFinished else { return false }
+      guard let resumedAt = states[index].lastPlayedAt, let finishedAt = states[lastFinished].lastPlayedAt else { return nil }
+      if finishedAt >= resumedAt { return true }
+      return allDated ? false : nil
     }
-    let resuming = files.indices.filter { files[$0].watchState.resumes }
+    let resuming = states.indices.filter { states[$0].resumes }
     let unfinished = resuming.filter { isOutdated($0) == false }
     let latest = unfinished.max { lhs, rhs in
-      let (left, right) = (files[lhs].watchState, files[rhs].watchState)
+      let (left, right) = (states[lhs], states[rhs])
       return (left.lastPlayedAt ?? .distantPast, left.watchedSeconds) < (right.lastPlayedAt ?? .distantPast, right.watchedSeconds)
     }
-    if resumeOnly { return latest }
+    if let current {
+      // 已经从头播时，只有有效续播点值得换文件。已有续播时，必须能确定新记录更晚。
+      guard current.resumes else { return latest }
+      guard let next = latest ?? lastFinished, let before = current.lastPlayedAt,
+        let after = states[next].lastPlayedAt, after > before else { return nil }
+      return next
+    }
     // 比不出先后的不提前，也不跳过。
-    return latest ?? files.indices.first { !resuming.contains($0) || isOutdated($0) != true }
+    return latest ?? states.indices.first { !states[$0].resumes || isOutdated($0) != true }
   }
 }
 

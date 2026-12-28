@@ -36,6 +36,20 @@ final class MovieFilesTests: XCTestCase {
     XCTAssertEqual(choice([file("a", played: true), file("b", position: 1800, playedAt: 20)]), "a")
   }
 
+  func testLateCompletionOnlyReplacesAnExplicitlyOlderResume() {
+    let current = file("a", position: 1800, playedAt: 10)
+    let finished = file("b", played: true, playedAt: 20)
+    let later = file("c", position: 900, playedAt: 30)
+    XCTAssertEqual(current.improvedResume(in: [current, finished]), finished)
+    XCTAssertNil(finished.improvedResume(in: [finished, current]))
+    XCTAssertNil(later.improvedResume(in: [later, finished]))
+    XCTAssertEqual(current.improvedResume(in: [current, finished, later]), later)
+    XCTAssertNil(current.improvedResume(in: [current, file("b", played: true, playedAt: 10)]))
+    XCTAssertNil(current.improvedResume(in: [current, file("b", played: true)]))
+    XCTAssertNil(file("a", position: 1800).improvedResume(in: [finished]))
+    XCTAssertNil(file("a").improvedResume(in: [finished]))
+  }
+
   func testRereadingKeepsFilesOfServersThatDidNotAnswer() {
     let a = PlaybackServer.Destination()
     let b = PlaybackServer.Destination()
