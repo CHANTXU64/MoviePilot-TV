@@ -768,7 +768,7 @@ final class EpisodeResolver {
     let progressRead = reporter.progressRead
     var lookups = servers.map(Self.timedOut).map(Optional.some)
     var winner: (result: SeriesResult, index: Int)?
-    var sameEpisodeResumes: [Int: SeriesProgress] = [:]
+    var sameEpisodeResumes: [Int: (progress: SeriesProgress, rank: (Int, Int, Int))] = [:]
     var published: (progress: SeriesProgress, server: String)?
     var currentDecision: SeriesContinuationRead?
     var prefetched = false
@@ -784,7 +784,7 @@ final class EpisodeResolver {
         provisional: provisional, choose: choose)
       guard !snapshot.remembered, snapshot.progress.lastWatched == nil,
         case .start(let episode, _) = decision.choice, let id = episode.tmdbEpisodeID,
-        let progress = sameEpisodeResumes[id],
+        let progress = sameEpisodeResumes[id]?.progress,
         EpisodeAvailability.rememberedFile(id, lookups: decision.lookups) == nil,
         let choice = try await choose(progress, decision.lookups, provisional), choice.targetEpisodeID == id
       else { return decision }
@@ -809,9 +809,12 @@ final class EpisodeResolver {
       lookups[index] = result.lookup
       if let snapshot = result.snapshot {
         if winner == nil { onAvailability(.available(snapshot.libraryItem)) }
-        if case .sameEpisode(let id) = result.history, snapshot.progress.upNext?.resumes == true,
-          sameEpisodeResumes[id] == nil {
-          sameEpisodeResumes[id] = snapshot.progress
+        if case .sameEpisode(let id) = result.history, snapshot.progress.upNext?.resumes == true {
+          // 只在同一集内比较已核实的实播来源、按钮上的续播来源和目录顺序。
+          let rank = (snapshot.remembered ? 0 : 1, snapshot.server.destination == visibleSource ? 0 : 1, index)
+          if sameEpisodeResumes[id].map({ rank < $0.rank }) ?? true {
+            sameEpisodeResumes[id] = (snapshot.progress, rank)
+          }
         }
         if winner.map({ result.supersedes(
           $0.result, retaining: visibleSource, published: published?.progress, earlier: index < $0.index)

@@ -21539,6 +21539,88 @@ extension PlaybackCoordinatorTests {
     }
   }
 
+  func testSeriesHeaderSameEpisodePrefersLastServerOverFasterCopy() async throws {
+    try await checkSameEpisodeResume(.lastPlayed)
+  }
+
+  func testSeriesHeaderSameEpisodeKeepsVisibleSourceOnRefresh() async throws {
+    try await checkSameEpisodeResume(.visible)
+  }
+
+  func testSeriesHeaderSameEpisodeFallsBackToCatalogOrder() async throws {
+    try await checkSameEpisodeResume(.catalog)
+  }
+
+  private enum ResumePriority { case lastPlayed, visible, catalog }
+
+  private func checkSameEpisodeResume(_ priority: ResumePriority) async throws {
+    let third = "third.playback-tests.local"
+    let a = Self.watchedEpisode("a", episode: 1, tmdb: 11)
+    func resume(_ id: String, _ seconds: Int) -> String {
+      Self.watchedEpisode(id, episode: 1, tmdb: 11, position: seconds)
+        .replacingOccurrences(of: #""ProviderIds":{"Tmdb":"11"}"#, with: #""PremiereDate":"2025-01-04""#)
+    }
+    let b = resume("b", 1600)
+    let c = resume("c", 500)
+    // A 确认第 1 集。C 排在 B 前，只有实播记忆或按钮正在显示 B 时，B 才应胜过 C。
+    let (initial, service) = try makeContinueWatchingDetailViewModel(a) {
+      $0.mediaServers = "[" + [Self.embyServer(name: "emby", host: Self.lan),
+        Self.embyServer(name: "third", host: third), Self.embyServer(name: "second", host: Self.wan)].joined(separator: ",") + "]"
+      $0.tmdbEpisodes["/api/v1/tmdb/100/1"] = #"[{"id":11,"season_number":1,"episode_number":1,"air_date":"2025-01-01"}]"#
+      $0.items["\(Self.lan)|a"] = a
+      for (host, id, file) in [(Self.wan, "b", b), (third, "c", c)] {
+        $0.providerSearch["\(host)|tmdb.100"] = Self.series()
+        $0.items["\(host)|s1"] = Self.series()
+        $0.items["\(host)|\(id)"] = file
+        $0.episodes["\(host)|s1"] = Self.embyEpisodes(file)
+      }
+      if priority == .visible { $0.episodes["\(third)|s1"] = Self.embyEpisodes() }
+      $0.playbackInfo = Self.playbackInfo()
+    }
+    let coordinator = service.sessionScope.playbackCoordinator
+    let memory = EpisodeFileMemory(data: service.accountData)
+    defer { initial.cancelForPop(); coordinator.endCurrentSession(); _ = memory.clear() }
+    if priority == .visible {
+      await initial.waitForMediaServerCheckForTesting()
+      XCTAssertTrue(initial.seriesPlayAction?.continuesSeries == true)
+      XCTAssertNil(memory.lastServer(for: 100))
+    } else {
+      initial.cancelForPop()
+    }
+    if priority == .lastPlayed {
+      let pool = coordinator.serverPoolForTesting
+      let server = try await coordinator.playbackServerCatalog().serverForDirectItem(named: "second")
+      let owner = try await pool.withConnection(to: server) { try await pool.memoryOwner(for: server, on: $0) }
+      memory.recordPlayback(series: 100, server: server.name, owner: try XCTUnwrap(owner))
+    }
+    let model = priority == .visible ? initial : MediaDetailViewModel(detail: initial.detail, apiService: service)
+    let releaseA = holdMovieSearch(Self.lan)
+    let releasePreferred = holdMovieSearch(priority == .catalog ? third : Self.wan)
+    defer { releaseA(); releasePreferred(); model.cancelForPop() }
+    if priority == .visible {
+      coordinator.noteEnteredBackground()
+      let before = PlaybackURLProtocol.stub.requests().count
+      PlaybackURLProtocol.stub.configure { $0.episodes["\(third)|s1"] = Self.embyEpisodes(c) }
+      coordinator.refreshWatchStateAfterReturningToForeground()
+      try await waitUntil {
+        PlaybackURLProtocol.stub.requests().dropFirst(before).contains { $0.url.host == third && $0.url.path.hasSuffix("/Episodes") }
+      }
+      try await waitUntilStubRequestsSettle()
+    } else {
+      model.applyFullDetail(initial.detail)
+      try await waitUntil { model.inAppPlaybackTarget != nil }
+    }
+    releaseA()
+    releasePreferred()
+    await model.waitForSeriesProgressForTesting()
+    XCTAssertEqual(model.episodeRowHint?.tmdbEpisodeID, 11)
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    XCTAssertEqual(coordinator.session?.connection.serverName, priority == .catalog ? "third" : "second")
+    XCTAssertEqual(coordinator.session?.item.id, priority == .catalog ? "c" : "b")
+    XCTAssertEqual(coordinator.session?.startSeconds, priority == .catalog ? 500 : 1600)
+  }
+
   func testHeaderResumesTheSameFileWhenAnotherServerHasABetterDate() async throws {
     let half = #"{"Id":"half","Type":"Episode","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":1,"PremiereDate":"2025-01-04","RunTimeTicks":72000000000,"UserData":{"PlaybackPositionTicks":15000000000}}"#
     let other = "second.playback-tests.local"
