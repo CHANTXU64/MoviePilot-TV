@@ -133,10 +133,14 @@ nonisolated enum PlaybackFailureMessage {
     case fail
   }
 
-  static func canTryNextRoute(_ failure: PlaybackFailure) -> Bool {
-    guard let raw = failure.kind, ![401, 403, 429].contains(failure.underlyingCode ?? 0) else { return false }
+  /// 电视直连源站失败时，媒体服务器可能仍有独立的访问权限、网络和证书信任配置。
+  static func canTryNextRoute(_ failure: PlaybackFailure, fromDirectSTRM: Bool = false) -> Bool {
+    guard let raw = failure.kind else { return false }
+    if !fromDirectSTRM, [401, 403, 429].contains(failure.underlyingCode ?? 0) { return false }
     if raw == firstFrameTimeoutKind { return true }
     switch PlaybackErrorKind(rawValue: raw) {
+    case .sourceRateLimited, .sourceCertificateRejected:
+      return fromDirectSTRM
     case .sourceRefused, .sourceOpenFailed, .sourceFabricatesRanges, .vodSourceFailed, .nativeItemFailed,
       .customSourceProbeFailed, .hlsIngestFailed, .noPlayableTrackWithinBudget:
       return true

@@ -43,9 +43,9 @@ final class PlaybackSession: Identifiable {
   private var loggedEngineMessages = 0
   /// 登记给引擎在系统日志里遮盖的值（见 `PlaybackEngineLog.register`），换条目或停止时注销。
   private var registeredLogSecrets: [String] = []
-  private var routeIndex = 0
+  private var routes: PlaybackRoutes
   private var routeCredentials: (any PlaybackRouteCredentials)?
-  private var currentRoute: PlaybackRoute { prepared.stream.allRoutes[routeIndex] }
+  private var currentRoute: PlaybackRoute { routes.current }
   /// 会话确定当前文件还能否恢复，协调器统一决定等待用户的请求、自动恢复或退出。
   struct Failure {
     let message: String
@@ -189,6 +189,7 @@ final class PlaybackSession: Identifiable {
     #endif
     self.prepared = prepared.forPlayback()
     requestedTracks = prepared.requestedTracks
+    routes = PlaybackRoutes(prepared, history: reporter.scope.strmReachability)
     mainProgress = .firstLoad(prepared, at: startPosition)
     self.reporter = reporter
     settingsObservation = scope.apiService?.accountData.changes(for: [.trackSettings])
@@ -277,7 +278,6 @@ final class PlaybackSession: Identifiable {
     let player = makePlayer()
     if playerObservation == nil { observe(player) }
     PlaybackEngineLog.attach(self)
-    routeIndex = 0
     let subtitles = currentRoute.payload.externalSubtitles
     if subtitles.contains(where: { $0.delivery != .engine }) {
       player.subtitleFiles = PlaybackSubtitleFiles(connection: prepared.connection, tracks: subtitles)
@@ -347,9 +347,9 @@ final class PlaybackSession: Identifiable {
   private func tryNextRoute(_ failure: PlaybackFailure) -> Bool {
     // 中断面板取回的是新清单，重试光盘副标题也一样。盘内切标题本身不重开路由。
     guard isItemLoaded, mainProgress.isStarting, mainProgress.disc == nil || restart != nil,
-      let player, player.firstFrameAt == nil, prepared.stream.allRoutes.indices.contains(routeIndex + 1),
-      PlaybackFailureMessage.canTryNextRoute(failure) else { return false }
-    routeIndex += 1
+      let player, player.firstFrameAt == nil,
+      routes.advance(after: failure, connectionError: player.initialConnectionError(for: failure)) else { return false }
+    Logger.info("[Playback] 首帧前改用同一版本的备用线路")
     let payload = activateRoute(on: player)
     player.retryRoute(payload)
     return true
@@ -522,7 +522,7 @@ final class PlaybackSession: Identifiable {
     prepared = next.forPlayback()
     // 同文件重开时沿用尚未确认的面板选择，已确认的轨道由中断快照恢复。
     if restart?.sameSource != true { requestedTracks = .init() }
-    routeIndex = 0
+    routes = PlaybackRoutes(prepared, history: scope.strmReachability)
     mainProgress = progress
     if restart?.sameSource == true, case .afterSeek = viewingState {
       viewingState = .afterSeek()
@@ -549,7 +549,7 @@ final class PlaybackSession: Identifiable {
     carryContext(into: &original)
     prepared = original
     requestedTracks = restart.requestedTracks
-    routeIndex = 0
+    routes = PlaybackRoutes(prepared, history: scope.strmReachability)
     mainProgress = restart.progress
     viewingState = restart.viewing
     interruption = restart.interruption
@@ -742,7 +742,8 @@ final class PlaybackSession: Identifiable {
       Logger.error(
         "[Playback] 版本 \(mediaSource.id) 播放失败: \(failure.kind ?? "unknown") \(failure.underlyingDomain ?? "") "
           + "\(failure.underlyingCode.map(String.init) ?? "") \(PlaybackEngineLog.redacted(failure.message))")
-      let policy = PlaybackFailureMessage.firstFrameRecovery(for: failure)
+      let resolved = mainProgress.isStarting && player?.firstFrameAt == nil ? routes.resolvedFailure(failure) : failure
+      let policy = PlaybackFailureMessage.firstFrameRecovery(for: resolved)
       // 音轨属于当前文件，任一段都可原位恢复。换版本的资格仍由起播状态决定。
       if isItemLoaded, policy == .retryAudio, retryAudioAfterNoOutput() { return }
       if player?.firstFrameAt != nil {
@@ -752,7 +753,7 @@ final class PlaybackSession: Identifiable {
       if tryNextRoute(failure) { return }
       let beforeFirstFrame = mainProgress.isStarting
       let message = PlaybackFailureMessage.message(
-        for: failure, source: mediaSource, beforeFirstFrame: beforeFirstFrame)
+        for: resolved, source: mediaSource, beforeFirstFrame: beforeFirstFrame)
       // 首帧前恢复失败只更新面板原因。后续段的文件名和时钟都可能与所选版本不同。
       if restart != nil {
         cancelRestart()
@@ -763,7 +764,7 @@ final class PlaybackSession: Identifiable {
       var recovery = isItemLoaded ? mainProgress.fail() : nil
       // 菜单切到花絮失败仍可回切原版本。没有可回切目标时，不把正片当作花絮的替代品。
       if case .next = recovery {
-        if !isPlayingExtra { forgetRememberedVersionIfNeeded(failure) }
+        if !isPlayingExtra { forgetRememberedVersionIfNeeded(resolved) }
         if isPlayingExtra || policy != .switchVersion { recovery = nil }
       }
       if canRestart {
@@ -814,6 +815,7 @@ final class PlaybackSession: Identifiable {
       report(.progress(progress), isPaused: player?.status == .paused, kind: .tracks)
     case .updated:
       if player?.firstFrameAt != nil {
+        routes.receivedFirstFrame()
         mainProgress.didShowFrame()
         restart = nil
         observeProgressNotices()

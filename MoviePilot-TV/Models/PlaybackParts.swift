@@ -37,6 +37,7 @@ nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
 
   private let listedSeconds: Double?
   private let mediaSourceID: String?
+  private let path: String?
   /// 列表片长始终保留给下次取流。预览独立文件时，菜单版本还不能确定实际片源。
   enum Source: Equatable, Sendable {
     case preview(duration: Double?)
@@ -63,6 +64,7 @@ nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
   init(_ item: ServerMediaItem, id: String? = nil) {
     mediaSourceID = item.partMediaSourceID
     self.id = id ?? item.id
+    path = self.id == item.id ? item.path : nil
     listedSeconds = item.runtimeSeconds
     source = .preview(duration: item.runtimeSeconds)
     position = item.resumePositionSeconds
@@ -100,7 +102,7 @@ nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
   var streamItem: ServerMediaItem {
     var file = ServerMediaItem(
       id: id, kind: .other, runtimeSeconds: listedSeconds, resumePositionSeconds: position,
-      played: played, lastPlayedAt: lastPlayedAt)
+      played: played, lastPlayedAt: lastPlayedAt, path: path)
     file.partMediaSourceID = mediaSourceID
     return file
   }

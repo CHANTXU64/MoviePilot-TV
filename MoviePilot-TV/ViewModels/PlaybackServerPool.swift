@@ -10,6 +10,7 @@ final class PlaybackScope {
   private let snapshot: APIServiceSessionSnapshot
 
   let items: PlaybackItemCache
+  let strmReachability = STRMReachability()
   let removedDestinations = PassthroughSubject<Set<PlaybackServer.Destination>, Never>()
   fileprivate var catalog: PlaybackServerCatalog? {
     didSet {
@@ -359,6 +360,7 @@ final class PlaybackServerPool {
     adminProxyChanges = nil
     cancelConnectionChecks()
     scope.items.invalidateAll()
+    scope.strmReachability.reset()
     targets.removeAll()
     scope.catalog = nil
     connections.invalidateAll()

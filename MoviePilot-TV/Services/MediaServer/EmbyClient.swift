@@ -99,6 +99,19 @@ struct EmbyClient {
     try? url(["Items", itemID, "Images", "Chapter", String(index)], query: ["tag": tag, "maxWidth": "640", "quality": "90"])
   }
 
+  /// 只取本次已选版本的目标地址。服务器密钥既不能附加，也不能由片源带去第三方。
+  func strmURL(for version: PlaybackVersion, source: EmbyMediaSource) -> URL? {
+    guard version.uniqueSourceID == source.id,
+      source.isUnresolvedSTRM || (version.source.itemID == version.item.id
+        && version.item.path?.lowercased().hasSuffix(".strm") == true),
+      let url = source.directSTRMCandidate, !apiKey.isEmpty,
+      url.absoluteString.range(of: apiKey, options: .caseInsensitive) == nil,
+      let decoded = url.absoluteString.removingPercentEncoding,
+      decoded.range(of: apiKey, options: .caseInsensitive) == nil
+    else { return nil }
+    return url
+  }
+
   /// 直接播放原文件的流地址。密钥放在 query 里，此地址不得写入日志。
   func directStreamURL(
     itemID: String, selection: EmbyDirectPlay.Selection, playSessionID: String?
@@ -203,14 +216,13 @@ struct EmbyClient {
   /// 按外部编号找条目（`AnyProviderIdEquals`，如 `tmdb.12345`），返回的是这台服务器自己的条目 ID。
   /// 不认识这个参数的服务器会返回不相干的条目，调用方须再核对返回条目的类型和编号。
   /// 带上简介和首播日期，MoviePilot 缺展示信息时用。
-  /// `includingMediaSources`：详情页进度分母修正要按版本列表取回正片片长（花絮排首位时）；起播和查找条目
-  /// 只需要编号和展示信息，不带版本列表，减少回包和解析开销。
+  /// 起播需要条目路径来识别已经解析出真实容器的 STRM。只有详情页修正正片时长时才额外取版本列表。
   func items(
     withAnyProviderID keys: [String], type: String?, userID: String, includingMediaSources: Bool = false,
     timeout: TimeInterval? = nil
   ) async throws -> [EmbyItem] {
     // 列表只返回显式请求的分卷数量，单条目查询则默认带上。
-    let fields = "ProviderIds,Overview,PremiereDate,PartCount" + (includingMediaSources ? ",MediaSources" : "")
+    let fields = "ProviderIds,Overview,PremiereDate,PartCount,Path" + (includingMediaSources ? ",MediaSources" : "")
     let data = try await send(
       url(
         ["Users", userID, "Items"],

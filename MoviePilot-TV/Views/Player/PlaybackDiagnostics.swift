@@ -106,6 +106,20 @@ final class PlaybackDiagnostics {
     log(isGap ? .warning : .info, "原生解码帧输出\(event)，播放位置 \(clock) s，帧间隔 \(age) s")
   }
 
+  /// 解封装失败时，引擎可能只保留 FFmpeg 错误。已有响应或重定向就不能据此判定源站不可达。
+  func initialConnectionError(for failure: PlaybackFailure) -> Int? {
+    network.withLock { summary in
+      guard !summary.reachedServer else { return nil }
+      let code = failure.underlyingDomain == NSURLErrorDomain ? failure.underlyingCode : nil
+      // 引擎把无响应就结束的主请求统一报为无法连接，实际错误也可能是传输中断。
+      if failure.kind == PlaybackErrorKind.sourceOpenFailed.rawValue,
+        code == nil || code == NSURLErrorCannotConnectToHost {
+        return summary.initialReadError ?? code
+      }
+      return code
+    }
+  }
+
   /// 在请求回调内完成计数，起播结束不必等待主队列或尚未送达的连接耗时。
   /// 只有通过限流的明细才排队，写日志时不持有读取器或汇总的锁。
   nonisolated func record(_ sample: PlaybackSourceSample) {
@@ -225,6 +239,8 @@ private nonisolated struct PlaybackSourceSummary: Sendable {
   private var first: PlaybackSourceSample?
   private var responses = 0
   private var redirects = 0
+  var reachedServer: Bool { responses > 0 || redirects > 0 }
+  private(set) var initialReadError: Int?
   private var longest = 0
   private var warnings = 0
   private var metrics = 0
@@ -264,6 +280,10 @@ private nonisolated struct PlaybackSourceSummary: Sendable {
         + " TLS=\(value(sample.tls)) 请求至响应=\(value(sample.response)) 复用=\(sample.reused.map(String.init) ?? "-")"))
       return
     case .completed:
+      if duringInitialStartup, sample.role == .persistentRead, sample.status == nil,
+        let code = sample.errorCode, code != NSURLErrorCancelled {
+        initialReadError = code
+      }
       reason = "请求结束"
     case .bodyLimitExceeded:
       reason = "响应超限"

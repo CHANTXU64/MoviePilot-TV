@@ -451,8 +451,11 @@ final class AetherPlayer {
     options.upscaleYieldsToAtmos = tuning.preferAtmos
       && (options.upscalesFullHDVideo || options.upscalesLowResolutionVideo)
     if let url = payload.url, let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme) {
-      if let timeout = payload.firstByteTimeout {
-        options.sourceOpenPolicy = .init(firstByteTimeout: timeout)
+      if payload.firstByteTimeout != nil || payload.sizeProbeTimeout != nil {
+        let defaults = options.sourceOpenPolicy
+        options.sourceOpenPolicy = .init(
+          firstByteTimeout: payload.firstByteTimeout ?? defaults.firstByteTimeout,
+          sizeProbeTimeout: payload.sizeProbeTimeout ?? defaults.sizeProbeTimeout)
       }
       options.boundsResumedHeadFetch = tuning.fastStart
       options.vodStartsPromptly = tuning.fastStart
@@ -667,6 +670,10 @@ final class AetherPlayer {
   /// 回调绑定发出请求时的载入，不能在网络线程回查当前播放器。
   var recordSource: @Sendable (PlaybackSourceSample) -> Void {
     { [weak diagnostics = active.diagnostics] sample in diagnostics?.record(sample) }
+  }
+
+  func initialConnectionError(for failure: PlaybackFailure) -> Int? {
+    active.diagnostics?.initialConnectionError(for: failure)
   }
 
   static let preparingMessage = "正在准备播放"
