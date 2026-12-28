@@ -4118,6 +4118,34 @@ final class PlaybackCoordinatorTests: XCTestCase {
     }
   }
 
+  func testEmbySTRMRedactsQuerylessPathInEngineLogsUntilStop() async throws {
+    let coordinator = makeCoordinator(makeService())
+    defer { coordinator.endCurrentSession() }
+    let path = "/d/opaque-access-742%2Bkey/opaque-file-391%20a"
+    let address = "https://media.example.com" + path
+    let info = Self.strmPlaybackInfo.replacingOccurrences(
+      of: "https://media.example.com/v/a%20b.mkv?sig=one%2Btwo&x=1&x=2", with: address)
+    let session = try await startEpisodeSession(coordinator, playbackInfo: info, itemJSON: Self.strmEpisode)
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals, openStream: signals.openStream)
+    session.usePlayerForTesting(player)
+    // 直接检查引擎的系统日志脱敏，应用日志还会额外擦除完整 URL。
+    let line = "[AetherEngine] load url=\(address)"
+    let file = "[AVIOReader] Streaming started: opaque-file-391 a"
+    XCTAssertTrue(EngineLog.redacted(line).contains("opaque-access-742"))
+    session.start()
+    try await signals.waitUntilEngineTakesOver(player)
+    XCTAssertEqual(player.loadedPayload?.url?.absoluteString, address)
+    XCTAssertFalse(EngineLog.redacted(line).contains("opaque-access-742"))
+    XCTAssertFalse(EngineLog.redacted(line).contains("opaque-file-391"))
+    XCTAssertFalse(EngineLog.redacted(path).contains("opaque-access-742"))
+    XCTAssertFalse(EngineLog.redacted(try XCTUnwrap(path.removingPercentEncoding)).contains("opaque-access-742"))
+    XCTAssertFalse(EngineLog.redacted(file).contains("opaque-file-391"))
+    session.stop()
+    XCTAssertTrue(EngineLog.redacted(line).contains("opaque-access-742"))
+    XCTAssertEqual(EngineLog.redacted(file), file)
+  }
+
   private func verifyEmbySTRMFallback(status: Int) async throws {
     let coordinator = makeCoordinator(makeService())
     defer { coordinator.endCurrentSession() }
@@ -4311,6 +4339,44 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(PlaybackRoutes(playback, history: history).current.kind, .strmDirect)
   }
 
+  func testEmbySTRMDirectFirstFrameRestoresPreferenceForOnlyThatOrigin() async throws {
+    let coordinator = makeCoordinator(makeService())
+    defer { coordinator.endCurrentSession() }
+    let first = try await startEpisodeSession(
+      coordinator, playbackInfo: Self.strmPlaybackInfo, itemJSON: Self.strmEpisode)
+    let history = first.scope.strmReachability
+    let target = STRMReachability.Target(
+      connection: first.connection.cacheIdentity, origin: .init(try XCTUnwrap(first.streamURL)))
+    let other = STRMReachability.Target(
+      connection: target.connection, origin: .init(try XCTUnwrap(URL(string: "https://other.example.com/file"))))
+    history.serverSucceeded(other)
+    history.serverSucceeded(target)
+    coordinator.endCurrentSession()
+
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "e1"))
+    let session = try XCTUnwrap(coordinator.session)
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals, openStream: signals.openStream)
+    session.usePlayerForTesting(player)
+    session.start()
+    try await signals.waitUntilEngineTakesOver(player)
+    XCTAssertEqual(session.streamURL?.host, Self.lan)
+    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "")))
+    try await signals.waitUntilEngineTakesOver(player)
+    XCTAssertEqual(session.streamURL?.host, "media.example.com")
+    XCTAssertTrue(history.prefersServer(target), "选中直链尚不能证明可以播放")
+    signals.finishReading(chapters: [])
+    signals.hasFirstFrame = true
+    try await waitUntil { !history.prefersServer(target) }
+    XCTAssertEqual(PlaybackRoutes(session.playback, history: history).current.kind, .strmDirect)
+    XCTAssertTrue(history.prefersServer(other))
+    XCTAssertTrue(history.isMonitoringForTesting)
+
+    history.serverSucceeded(target)
+    session.handleCurrent(.updated)
+    XCTAssertTrue(history.prefersServer(target), "旧播放的重复更新不能清除后来记录的失败")
+  }
+
   func testEmbySTRMReachabilityReleasesMonitorAfterLastExpiry() async throws {
     let history = STRMReachability()
     let origin = MediaServerBaseURL.Origin(try XCTUnwrap(URL(string: "https://media.example.com/movie")))
@@ -4323,7 +4389,11 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertFalse(history.prefersServer(first))
     XCTAssertTrue(history.prefersServer(second))
     XCTAssertTrue(history.isMonitoringForTesting)
-    history.reset()
+    history.serverSucceeded(first)
+    history.directSucceeded(first)
+    XCTAssertFalse(history.prefersServer(first))
+    XCTAssertTrue(history.prefersServer(second), "同一源站的另一条连接不受影响")
+    history.directSucceeded(second)
     XCTAssertFalse(history.isMonitoringForTesting)
     history.serverSucceeded(first, now: now.advanced(by: .seconds(-60)))
     try await waitUntil { !history.isMonitoringForTesting }
@@ -32363,7 +32433,10 @@ extension PlaybackCoordinatorTests {
     routes.receivedFirstFrame()
     XCTAssertFalse(history.prefersServer(key))
     history.serverSucceeded(key)
-    XCTAssertEqual(PlaybackRoutes(session.playback, history: history).current.payload.url?.host, "files")
+    var ordered = PlaybackRoutes(session.playback, history: history)
+    XCTAssertEqual(ordered.current.payload.url?.host, "files")
+    ordered.receivedFirstFrame()
+    XCTAssertTrue(history.prefersServer(key), "MoviePilot 下发的顺序不参与 Emby 直链可达性判断")
   }
 
   func testMPFirstFrameTimeoutRetriesSameVersionOnBackupRoute() async throws {
@@ -32876,7 +32949,7 @@ extension PlaybackCoordinatorTests {
       rotate("resumed")
     }
 
-    func refused(_ status: Int, forCurrentHeaders: Bool) -> Task<Void, Never>? {
+    func refused(_ status: Int, forCurrentHeaders: Bool) -> SharedAttempt<Void>? {
       if forCurrentHeaders { refusals.append(status) }
       return nil
     }

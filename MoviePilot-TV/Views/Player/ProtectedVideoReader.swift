@@ -6,10 +6,43 @@ import Foundation
 nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionDataDelegate, @unchecked Sendable {
   typealias Renewal = @MainActor @Sendable ([String: String]) async -> Void
 
-  /// 同一份凭据只挑战一次。所有读指针在 Source.condition 下等待换头或本轮认证结束。
+  /// 主播放和辅助指针共用一轮认证。状态只在 Source.condition 内访问。
   private final class AuthorizationWait: @unchecked Sendable {
     let deadline = Date().addingTimeInterval(MediaServerHTTP.videoAuthorizationTimeout)
-    var finished = false
+    private let offset: Int64
+    private var task: Task<Void, Never>?
+    var active = false
+    private var finishedAt: Date?
+
+    init(offset: Int64) { self.offset = offset }
+    deinit { task?.cancel() }
+
+    var finished: Bool { finishedAt != nil }
+
+    /// 在途时所有指针一起等。失败后仅合并同一位置紧邻的探测，不拦截拖动到新位置的请求。
+    func reusable(at offset: Int64) -> Bool {
+      let now = Date()
+      guard now < deadline else { return false }
+      guard let finishedAt else { return true }
+      return self.offset == offset && now.timeIntervalSince(finishedAt) < 2
+    }
+
+    func join(sent: [String: String], current: Bool, condition: NSCondition, renew: @escaping Renewal) {
+      guard task == nil || (current && !active) else { return }
+      // 等待旧头的读指针也跟随这次主动质询。只取消原等待者，不取消账号共享的恢复。
+      task?.cancel()
+      active = current
+      finishedAt = nil
+      task = Task { @MainActor [weak self] in
+        guard !Task.isCancelled else { return }
+        await renew(sent)
+        condition.withLock {
+          guard !Task.isCancelled, let self else { return }
+          self.finishedAt = Date()
+          condition.broadcast()
+        }
+      }
+    }
   }
 
   /// 自定义 IOReader 不走引擎的 HTTP 缓存。只保存本次载入最近一段连续字节，
@@ -98,7 +131,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   private enum State {
     case idle
     case reading(URLSessionDataTask)
-    case renewing(sent: [String: String], AuthorizationWait)
+    case renewing(sent: [String: String], AuthorizationWait?)
     case reconnecting(after: Date)
     case cancelled
   }
@@ -167,6 +200,10 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     if case .reading(let task) = state { return task }
     return nil
   }
+  private var authorizationWait: AuthorizationWait? {
+    if case .renewing(_, let wait) = state { return wait }
+    return nil
+  }
   // 续期只比较本次使用的认证快照。跳出原站后整条跳转链都不能重新取得凭据，也不能触发原站续期。
   private var sentHeaders: [String: String]?
   private var retriedAuthorization = false
@@ -219,13 +256,18 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   func update(headers: [String: String], isReady: Bool = true, cookieVault: ResourceCookieVault? = nil) {
     condition.withLock {
       guard source.headers != nil else { return }
-      if source.headers != headers { source.renewal = nil }
+      let ready = isReady && !headers.isEmpty
+      if source.headers != headers {
+        // 撤销旧头时，正在等待换票的指针还得跟随新库的首次质询。
+        if !ready, let wait = source.renewal, !wait.finished { wait.active = false }
+        else { source.renewal = nil }
+      }
       if !isReady || source.headers != headers || source.cookieVault !== cookieVault {
         source.window = nil
       }
       source.headers = headers
       source.cookieVault = cookieVault
-      source.isReady = isReady && !headers.isEmpty
+      source.isReady = ready
       condition.broadcast()
     }
   }
@@ -234,6 +276,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     condition.withLock {
       source.window = nil
       source.headers = nil
+      source.renewal = nil
       source.cookieVault = nil
       for reader in source.readers.allObjects { reader.stop() }
     }
@@ -244,7 +287,14 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
 
   private func stop() {
     task?.cancel()
+    let wait = authorizationWait
     state = .cancelled
+    // 取消最后一个读取时解除等待。已经交付的失败仍供同一位置的其他探测复用。
+    if let wait, source.renewal === wait, error == nil || !wait.finished,
+      !source.readers.allObjects.contains(where: { $0.authorizationWait === wait })
+    {
+      source.renewal = nil
+    }
     reconnecting = false
     sentHeaders = nil
     retriedAuthorization = false
@@ -309,15 +359,23 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
         }
       case .renewing(let sent, let renewal):
         // 断线重连中的认证沿用该次重连剩余的时间，不能到期后再发一个注定失败的 Range。
-        let deadline = min(renewal.deadline, recovery.deadline ?? .distantFuture)
+        let deadline = min(renewal?.deadline ?? .distantFuture, recovery.deadline ?? .distantFuture)
         if deadline <= Date() {
           fail(.sourceRefused, code: 401)
         } else if source.isReady, sent != headers {
           state = .idle
-        } else if renewal.finished {
-          fail(.sourceRefused, code: 401)
+        } else if let renewal {
+          if renewal.finished { fail(.sourceRefused, code: 401) }
+          else { condition.wait(until: deadline) }
+        } else if let renew = source.refused {
+          // 与下一次读取共用同一把锁，迟到的 401 可直接使用新头。若新头又被撤销，加入真正的续期。
+          let wait = source.renewal.flatMap { $0.reusable(at: requestStart) ? $0 : nil }
+            ?? AuthorizationWait(offset: requestStart)
+          source.renewal = wait
+          wait.join(sent: sent, current: sent == headers, condition: condition, renew: renew)
+          state = .renewing(sent: sent, wait)
         } else {
-          condition.wait(until: deadline)
+          fail(.sourceRefused, code: 401)
         }
       case .reconnecting(let date):
         reconnecting = true
@@ -456,7 +514,6 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
     completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
   ) {
-    var challenge: (headers: [String: String], wait: AuthorizationWait)?
     let accepted = condition.withLock {
       guard dataTask === task else { return false }
       defer { condition.broadcast() }
@@ -496,12 +553,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
           MediaServerBaseURL.Origin(url) == MediaServerBaseURL.Origin(source.url) {
           // 旧请求迟到的 401 只重读，不挑战刚换好的凭据。重试仍被拒绝时交给播放器。
           retriedAuthorization = true
-          let wait = source.renewal ?? AuthorizationWait()
-          if source.renewal == nil, sentHeaders == source.headers || !source.isReady {
-            source.renewal = wait
-            challenge = (sentHeaders, wait)
-          }
-          state = .renewing(sent: sentHeaders, wait)
+          state = .renewing(sent: sentHeaders, nil)
           return false
         }
         fail(http.statusCode == 429 ? .sourceRateLimited : .sourceRefused, code: http.statusCode)
@@ -510,15 +562,6 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
       return true
     }
     completionHandler(accepted ? .allow : .cancel)
-    if let challenge, let renew = source.refused {
-      Task { [self] in
-        await renew(challenge.headers)
-        condition.withLock {
-          challenge.wait.finished = true
-          condition.broadcast()
-        }
-      }
-    }
   }
 
   func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {

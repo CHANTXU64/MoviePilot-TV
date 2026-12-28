@@ -30,15 +30,8 @@ final class STRMReachability {
 
   func serverSucceeded(_ target: Target, now: ContinuousClock.Instant = .now) {
     unavailableUntil = unavailableUntil.filter { $0.value > now }
-    let expiry = now.advanced(by: .seconds(60))
-    unavailableUntil[target] = expiry
-    // 每条记录同样保留 60 秒。最后一条到期时，即使不再起播也应停止监听。
-    expiryTask?.cancel()
-    expiryTask = Task { [weak self] in
-      try? await Task.sleep(until: expiry, clock: .continuous)
-      guard !Task.isCancelled else { return }
-      self?.reset()
-    }
+    unavailableUntil[target] = now.advanced(by: .seconds(60))
+    scheduleExpiry()
     guard monitor == nil else { return }
     let monitor = NWPathMonitor()
     self.monitor = monitor
@@ -53,6 +46,22 @@ final class STRMReachability {
       }
     }
     monitor.start(queue: .main)
+  }
+
+  func directSucceeded(_ target: Target) {
+    guard unavailableUntil.removeValue(forKey: target) != nil else { return }
+    scheduleExpiry()
+  }
+
+  /// 恢复的源站可能恰好是最晚到期的一个。只监听到剩余记录全部失效为止。
+  private func scheduleExpiry() {
+    guard let expiry = unavailableUntil.values.max() else { reset(); return }
+    expiryTask?.cancel()
+    expiryTask = Task { [weak self] in
+      try? await Task.sleep(until: expiry, clock: .continuous)
+      guard !Task.isCancelled else { return }
+      self?.reset()
+    }
   }
 
   func reset() {
@@ -112,9 +121,14 @@ struct PlaybackRoutes {
   }
 
   mutating func receivedFirstFrame() {
-    serverFailure = nil
-    guard failedToConnect, current.kind == .mediaServer, let target else { return }
-    failedToConnect = false
-    history.serverSucceeded(target)
+    guard let target else { return }
+    // 出画后仍会反复收到播放更新，只消费本次回退的结果一次。
+    if current.kind == .strmDirect, serverFailure != nil {
+      serverFailure = nil
+      history.directSucceeded(target)
+    } else if current.kind == .mediaServer, failedToConnect {
+      failedToConnect = false
+      history.serverSucceeded(target)
+    }
   }
 }

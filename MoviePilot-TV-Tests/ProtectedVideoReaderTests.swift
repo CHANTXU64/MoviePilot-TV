@@ -646,7 +646,7 @@ extension ProtectedVideoReaderTests {
     var needsRenewal = false
     var count = 0
     func beforeResume() async {}
-    func refused(_ status: Int, forCurrentHeaders: Bool) -> Task<Void, Never>? {
+    func refused(_ status: Int, forCurrentHeaders: Bool) -> SharedAttempt<Void>? {
       guard status == 401, forCurrentHeaders else { return nil }
       count += 1
       headers = ["Cookie": "new"]
@@ -854,6 +854,166 @@ extension ProtectedVideoReaderTests {
       XCTAssertEqual(length, 8)
       XCTAssertEqual(requests.all.count, 3)
     }
+  }
+
+  func testFailedPreviewDoesNotSuppressLaterPlaybackRenewal() async throws {
+    try await checkPlaybackAfterFailedPreview(offset: 0)
+  }
+
+  func testFailedPreviewDoesNotSuppressImmediateSeekRenewal() async throws {
+    try await checkPlaybackAfterFailedPreview(offset: 3)
+  }
+
+  private func checkPlaybackAfterFailedPreview(offset: Int64) async throws {
+    let server = try await PlaybackHTTPFixture.start { request in
+      if request.lowercased().contains("cookie: new") { return Self.range(request, data: Data(0..<8)) }
+      return Data("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+    }
+    defer { server.cancel() }
+    let target = OSAllocatedUnfairLock<ProtectedVideoReader?>(initialState: nil)
+    let calls = Requests()
+    let reader = ProtectedVideoReader(url: try url(server), headers: ["Cookie": "old"], probeDisc: false) { _ in
+      calls.record("challenge")
+      if calls.all.count == 2 { target.withLock { $0 }?.update(headers: ["Cookie": "new"]) }
+    }
+    target.withLock { $0 = reader }
+    defer {
+      target.withLock { $0 = nil }
+      reader.retire()
+    }
+    let preview = try XCTUnwrap(reader.makeIndependentReader())
+    await Task.detached {
+      var byte: UInt8 = 0
+      XCTAssertEqual(preview.read(&byte, size: 1), -1)
+    }.value
+    if offset == 0 { try await Task.sleep(for: .milliseconds(2200)) }
+    await Task.detached {
+      var byte: UInt8 = 255
+      if offset != 0 { XCTAssertEqual(reader.seek(offset: offset, whence: SEEK_SET), offset) }
+      XCTAssertEqual(reader.read(&byte, size: 1), 1)
+      XCTAssertEqual(byte, UInt8(offset))
+    }.value
+    XCTAssertEqual(calls.all.count, 2)
+    XCTAssertNil(reader.failure)
+  }
+
+  func testCancelledReadCanRenewAgainAtSamePosition() async throws {
+    let server = try await PlaybackHTTPFixture.start { request in
+      if request.lowercased().contains("cookie: new") { return Self.range(request, data: Data(0..<8)) }
+      return Data("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+    }
+    defer { server.cancel() }
+    let began = expectation(description: "首次续期")
+    let ended = expectation(description: "取消读取后解除等待")
+    let (gate, finish) = AsyncStream<Void>.makeStream()
+    defer { finish.finish() }
+    let target = OSAllocatedUnfairLock<ProtectedVideoReader?>(initialState: nil)
+    let calls = Requests()
+    let reader = ProtectedVideoReader(url: try url(server), headers: ["Cookie": "old"], probeDisc: false) { _ in
+      calls.record("challenge")
+      if calls.all.count == 1 {
+        began.fulfill()
+        for await _ in gate { break }
+        if Task.isCancelled { ended.fulfill() }
+      } else {
+        target.withLock { $0 }?.update(headers: ["Cookie": "new"])
+      }
+    }
+    target.withLock { $0 = reader }
+    defer {
+      target.withLock { $0 = nil }
+      reader.retire()
+    }
+    let pending = Task.detached { reader.seek(offset: 0, whence: 65536) }
+    await fulfillment(of: [began], timeout: 2)
+    reader.cancel()
+    await fulfillment(of: [ended], timeout: 1)
+    finish.finish()
+    let first = await pending.value
+    XCTAssertEqual(first, -1)
+    let length = await Task.detached { reader.seek(offset: 0, whence: 65536) }.value
+    XCTAssertEqual(length, 8)
+    XCTAssertEqual(calls.all.count, 2)
+  }
+
+  func testCurrent401CanChallengeWhileStale401WaitsForMissingCookie() async throws {
+    try await checkCurrent401WhileReplacingCookie(replaceBeforeFirst401: true)
+  }
+
+  func testWaitingReadersFollowCurrent401AfterCookieRevocation() async throws {
+    try await checkCurrent401WhileReplacingCookie(replaceBeforeFirst401: false)
+  }
+
+  private func checkCurrent401WhileReplacingCookie(replaceBeforeFirst401: Bool) async throws {
+    let sent = expectation(description: "旧头请求已发出")
+    let reply = DispatchSemaphore(value: 0)
+    let initial = expectation(description: "旧请求已进入续期等待")
+    let replaced = expectation(description: "旧请求改为等待当前凭据的续期")
+    let (gate, release) = AsyncStream<Void>.makeStream()
+    let server = try await PlaybackHTTPFixture.start { request in
+      let request = request.lowercased()
+      if request.contains("cookie: old") {
+        sent.fulfill()
+        _ = reply.wait(timeout: .now() + 3)
+      }
+      if request.contains("cookie: new") { return Self.range(request, data: Data(0..<8)) }
+      return Data("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+    }
+    defer { server.cancel() }
+    let active = expectation(description: "当前头的 401 必须通知认证层")
+    let reader = ProtectedVideoReader(url: try url(server), headers: ["Cookie": "old"], probeDisc: false) { headers in
+      if headers["Cookie"] == "old" {
+        initial.fulfill()
+        try? await Task.sleep(for: .seconds(2))
+        if Task.isCancelled { replaced.fulfill() }
+        return
+      }
+      active.fulfill()
+      for await _ in gate { break }
+    }
+    defer { release.finish(); reader.retire() }
+    let preview = try XCTUnwrap(reader.makeIndependentReader())
+    let first = Task.detached {
+      var byte: UInt8 = 0
+      return preview.read(&byte, size: 1)
+    }
+    await fulfillment(of: [sent], timeout: 2)
+    if replaceBeforeFirst401 { reader.update(headers: [:], isReady: false) }
+    reply.signal()
+    await fulfillment(of: [initial], timeout: 2)
+    if !replaceBeforeFirst401 { reader.update(headers: [:], isReady: false) }
+    let second = Task.detached {
+      var byte: UInt8 = 0
+      return reader.read(&byte, size: 1)
+    }
+    await fulfillment(of: [active, replaced], timeout: 2)
+    reader.update(headers: ["Cookie": "new"])
+    release.finish()
+    let results = await [first.value, second.value]
+    XCTAssertEqual(results, [1, 1])
+  }
+
+  func testRetireCancelsOutstandingAuthorizationWait() async throws {
+    let server = try await PlaybackHTTPFixture.start { _ in
+      Data("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+    }
+    defer { server.cancel() }
+    let began = expectation(description: "开始续期")
+    let ended = expectation(description: "退休的读取器不再等续期")
+    let (gate, finish) = AsyncStream<Void>.makeStream()
+    defer { finish.finish() }
+    let reader = ProtectedVideoReader(url: try url(server), headers: ["Cookie": "old"], probeDisc: false) { _ in
+      began.fulfill()
+      for await _ in gate { break }
+      if Task.isCancelled { ended.fulfill() }
+    }
+    let pending = Task.detached { reader.seek(offset: 0, whence: 65536) }
+    await fulfillment(of: [began], timeout: 2)
+    reader.retire()
+    await fulfillment(of: [ended], timeout: 1)
+    let result = await pending.value
+    XCTAssertEqual(result, -1)
+    XCTAssertNil(reader.failure)
   }
 
   func testRenewalEndsWhenReplacementAlsoHasNoCookie() async throws {

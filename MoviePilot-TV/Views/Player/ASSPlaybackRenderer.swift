@@ -40,8 +40,8 @@ final class ASSPlaybackRenderer {
   nonisolated(unsafe) private let library: OpaquePointer
   nonisolated(unsafe) private let renderer: OpaquePointer
   nonisolated(unsafe) private var track: UnsafeMutablePointer<ASS_Track>?
-  /// 当前轨的脚本头。换字体后要按它重建 track。
-  private var header: String?
+  /// 当前轨只保留一份可直接交给 libass 的脚本头。修正事件时复用字节和摘要。
+  private var header: (bytes: ContiguousArray<CChar>, digest: SHA256.Digest)?
   /// 已经喂给 libass 的事件行，字体换掉后要按新字体重排，换轨时清空。
   /// 引擎淘汰的历史事件仍留在这里：它们都在播放头之后，清掉只会换来整轨重建。
   private var chunks: [(timecode: Int64, duration: Int64, text: String)] = []
@@ -187,12 +187,19 @@ final class ASSPlaybackRenderer {
 
   /// 换到一条 ASS 轨：新建 track（样式头属于这条轨），把已经拿到的事件都补进去。
   func activate(header: String, events: [ASSSubtitleEvent]) {
-    let normalized = header.replacingOccurrences(of: "\0", with: "")
+    var normalized = header.replacingOccurrences(of: "\0", with: "")
     guard !normalized.isEmpty else {
       deactivate()
       return
     }
-    self.header = normalized
+    // MKV 的 CodecPrivate 可能止于最后一个 Style，补出 ass_process_chunk 所需的事件格式。
+    if !normalized.contains("[Events]") {
+      normalized += "\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    }
+    let bytes = normalized.utf8CString
+    var digest = SHA256()
+    bytes.withUnsafeBytes { digest.update(bufferPointer: $0) }
+    self.header = (bytes, digest.finalize())
     lastRenderTime = .nan
     chunks.removeAll()
     identities.removeAll()
@@ -392,30 +399,18 @@ final class ASSPlaybackRenderer {
     guard let header, let newTrack = ass_new_track(library) else { return }
     // 真实文件的 ReadOrder 常写死为 0，去重由 `identities` 负责。
     ass_set_check_readorder(newTrack, 0)
-    feedHeader(header, to: newTrack)
+    let extract = extractedFontHeaders.insert(header.digest).inserted
+    ass_set_extract_fonts(library, extract ? 1 : 0)
+    header.bytes.withUnsafeBufferPointer { bytes in
+      ass_process_codec_private(newTrack, bytes.baseAddress, Int32(bytes.count - 1))
+    }
     track = newTrack
-  }
-
-  /// MKV 的 CodecPrivate 常常在最后一个 Style 之后就结束；补出 `[Events]` 段，
-  /// 否则 `ass_process_chunk` 没有事件格式可用。
-  private func feedHeader(_ header: String, to track: UnsafeMutablePointer<ASS_Track>) {
-    var text = header
-    if !text.contains("[Events]") {
-      text += "\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
-    }
-    feed(text) { base, size in
-      var digest = SHA256()
-      digest.update(bufferPointer: UnsafeRawBufferPointer(start: base, count: Int(size)))
-      let extract = extractedFontHeaders.insert(digest.finalize()).inserted
-      ass_set_extract_fonts(library, extract ? 1 : 0)
-      ass_process_codec_private(track, base, size)
-    }
   }
 
   private func appendChunk(timecode: Int64, duration: Int64, text: String) {
     guard let track else { return }
-    feed(text) { base, size in
-      ass_process_chunk(track, base, size, timecode, duration)
+    text.utf8CString.withUnsafeBufferPointer { bytes in
+      ass_process_chunk(track, bytes.baseAddress, Int32(bytes.count - 1), timecode, duration)
     }
   }
 
@@ -429,15 +424,6 @@ final class ASSPlaybackRenderer {
     invalidationGeneration += 1
     lastFrameHasImage = false
     lastFrameWasCleared = false
-  }
-
-  /// libass 的这几个接口都要 C 字符串；统一在这里转一次。
-  private func feed(_ text: String, _ body: (UnsafeMutablePointer<CChar>, Int32) -> Void) {
-    var bytes = Array(text.utf8CString)
-    bytes.withUnsafeMutableBufferPointer { buffer in
-      guard let base = buffer.baseAddress else { return }
-      body(base, Int32(buffer.count - 1))
-    }
   }
 
   /// 把 libass 的图层链表合成一张图。颜色是 `0xRRGGBBAA`，其中 A 是透明度（255 全透明）。

@@ -310,7 +310,7 @@ final class PlaybackSession: Identifiable {
 
   private func registerSecrets(_ payload: PlaybackPayload) {
     let previous = registeredLogSecrets
-    registeredLogSecrets = PlaybackEngineLog.register(secretsIn: payload)
+    registeredLogSecrets = PlaybackEngineLog.register(secretsIn: payload, routeKind: currentRoute.kind)
     PlaybackEngineLog.unregister(previous)
   }
 

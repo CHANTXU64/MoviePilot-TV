@@ -1148,7 +1148,7 @@ final class AetherPlayer {
         let routeCredentials, routeCredentials.isActive else { return }
       let current = active.payload?.headers == sent
       guard current || !routeCredentials.isReady else { return }
-      await routeCredentials.refused(401, forCurrentHeaders: current)?.value
+      try? await routeCredentials.refused(401, forCurrentHeaders: current)?.value()
     }
   }
 
@@ -2679,8 +2679,8 @@ enum PlaybackEngineLog {
 
   /// 引擎写系统日志时只认得出 `api_key` 这类常见密钥名，服务器主机名、设备标识和请求头里的凭据会原样留下。
   /// 起播时把播放内容里这几样登记给引擎遮盖，返回登记成功的值，停止或换条目时交回 `unregister`。
-  static func register(secretsIn payload: PlaybackPayload) -> [String] {
-    secrets(in: payload).filter { EngineLog.registerSecret($0) }
+  static func register(secretsIn payload: PlaybackPayload, routeKind: PlaybackRouteKind) -> [String] {
+    secrets(in: payload, routeKind: routeKind).filter { EngineLog.registerSecret($0) }
   }
 
   static func unregister(_ secrets: [String]) {
@@ -2691,9 +2691,9 @@ enum PlaybackEngineLog {
     EngineLog.redacted(PlaybackLog.redacted(message))
   }
 
-  /// 播放内容里不该进系统日志的值：地址的主机名和敏感 query、外挂字幕地址的同样内容，以及请求头里的凭据。
+  /// 遮盖视频和字幕的主机名、敏感参数和请求头凭据，以及可能携带凭据的 STRM 路径。
   /// 普通请求头（`User-Agent`、`Referer` 等）不是密钥，不登记。
-  nonisolated static func secrets(in payload: PlaybackPayload) -> [String] {
+  nonisolated static func secrets(in payload: PlaybackPayload, routeKind: PlaybackRouteKind) -> [String] {
     var seen = Set<String>()
     var values: [String] = []
     func add(_ next: [String]) {
@@ -2702,7 +2702,17 @@ enum PlaybackEngineLog {
     // 按读取方式逐种登记；加新的读取方式时编译器会要求在这里决定遮盖哪些值，不能静默漏掉主机名。
     switch payload.media {
     case .url(let url, _):
-      if url.query != nil { add([url.absoluteString]) }
+      switch routeKind {
+      case .strmDirect:
+        // STRM 的访问令牌可能只在路径里。引擎既记录完整地址，也会单独输出文件名。
+        add([url.absoluteString])
+        let path = url.path(percentEncoded: true)
+        if !path.isEmpty, path != "/" {
+          add([path, url.path(percentEncoded: false), url.lastPathComponent])
+        }
+      case .mediaServer, .moviePilotProxy:
+        if url.query != nil { add([url.absoluteString]) }
+      }
       add(secrets(in: url))
     }
     add(sensitiveHeaderValues(payload.headers))
