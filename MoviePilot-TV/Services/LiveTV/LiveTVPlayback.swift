@@ -169,7 +169,7 @@ final class LiveTVEnginePlayback: LiveTVPlayback {
     let isLive = lease.url.pathExtension.lowercased() != "mp4"
     let options = LoadOptions(
       httpHeaders: lease.headers,
-      matchContentEnabled: DisplayModeGate.currentDisplay?.isDisplayCriteriaMatchingEnabled ?? true,
+      matchContentEnabled: DisplayModeGate.matchContentEnabled,
       audioBridgeMode: PlaybackPreferences.losslessSurroundAudio ? .lossless : .surroundCompat,
       isLive: isLive,
       dvrWindowSeconds: isLive ? LiveTVRail.window : 0)

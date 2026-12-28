@@ -18,9 +18,13 @@ struct LiveTVFileConnection: MediaServerConnection {
   var capabilities: ConnectionCapabilities { [] }
 
   func item(id: String, timeout: TimeInterval?) async throws -> ServerMediaItem? { id == file.id ? file : nil }
-  func items(ids: [String]) async throws -> [ServerMediaItem] { ids.contains(file.id) ? [file] : [] }
-  func items(matching expected: LibraryItemExpectation, includingMediaSources: Bool) async throws -> [ServerMediaItem] { [] }
-  func episodes(seriesID: String) async throws -> [ServerMediaItem] { [] }
+  func items(ids: [String], includingMediaSources: Bool) async throws -> [ServerMediaItem] {
+    ids.contains(file.id) ? [file] : []
+  }
+  func searchItems(matching expected: LibraryItemExpectation, includingMediaSources: Bool) async throws -> ServerItemSearch {
+    ServerItemSearch()
+  }
+  func episodes(seriesID: String) async throws -> ServerEpisodeRead { ServerEpisodeRead(items: []) }
 
   func playbackVersions(for item: ServerMediaItem, isPlayback: Bool) async throws -> PlaybackVersions {
     let source = ServerMediaSource(id: file.id, itemID: file.id, container: container, supportsDirectPlay: true)

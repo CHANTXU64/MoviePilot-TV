@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import Observation
 
@@ -299,14 +298,13 @@ final class LiveTVFavorites {
 
   init(apiService: APIService, source: LiveTVSource? = nil) {
     self.apiService = apiService
-    // 列表的查询参数可能包含令牌，不将原地址写入账号偏好。
-    let identity: String = switch source {
-    case .playlist(let address): "m3u:" + (address.playlistURL?.absoluteString ?? address.playlist)
-    case .dispatcharr(let server): "dispatcharr:" + (server.baseURL?.absoluteString ?? server.address)
+    // 换列表地址、改服务器端口都还是自己那些频道，不按地址分。
+    let key = switch source {
+    case .playlist: "m3u"
+    case .dispatcharr: "dispatcharr"
     case .emby(let name): "emby:" + name
     case nil: ""
     }
-    let key = Data(SHA256.hash(data: Data(identity.utf8))).base64EncodedString()
     sourceKey = key
     ids = Set(apiService.accountData.decoded([String: [String]].self, for: .liveTVFavorites)?[key] ?? [])
     lastWatchedID = apiService.accountData.decoded([String: String].self, for: .liveTVLastChannel)?[key]

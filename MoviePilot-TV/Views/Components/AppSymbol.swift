@@ -37,7 +37,7 @@ nonisolated enum AppSymbol {
   static let details = "info.circle"
   /// 订阅：订阅后会自动下载、可以观看，用加号表示「加进来」。爱心只表示收藏。
   static let subscribe = "plus.circle"
-  /// 收藏媒体库里的影片、季和单集。
+  /// 收藏媒体库里的影片、季和单集，以及直播频道。
   static let favorite = "heart"
   static let favorited = "heart.fill"
   static let unfavorite = "heart.slash"
@@ -177,10 +177,6 @@ nonisolated enum AppSymbol {
 
   /// 频道没有台标时的占位。
   static let liveTV = tv
-  /// 收藏频道；影片没有收藏，只有订阅。
-  static let favorite = "star"
-  static let favorited = rating
-  static let removeFavorite = "star.slash"
   static let channelList = "list.bullet"
   /// 直播页的「录像」。
   static let recordings = "recordingtape"

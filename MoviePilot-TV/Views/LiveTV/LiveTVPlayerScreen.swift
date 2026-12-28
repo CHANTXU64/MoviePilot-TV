@@ -158,13 +158,10 @@ private struct LiveTVPlayerContent: View {
         AetherPlayerSurface(engine: engine).ignoresSafeArea()
       }
       if model.phase == .loading {
-        PlaybackLoadingScreen()
-          .overlay(alignment: .center) {
-            if let notice = model.notice {
-              Text(notice).font(.callout).foregroundStyle(.secondary).offset(y: 110)
-            }
-          }
-          .transition(.asymmetric(insertion: .identity, removal: .opacity))
+        PlaybackLoadingScreen(
+          showsIndicator: true, message: model.notice ?? AetherPlayer.preparingMessage, failureMessage: nil
+        )
+        .transition(.asymmetric(insertion: .identity, removal: .opacity))
       }
       if case .failed(let message) = model.phase, model.overlay != .channels {
         LiveTVFailureView(model: model, message: message)
@@ -353,7 +350,7 @@ private struct LiveTVInfoBar: View {
       Button("频道列表", systemImage: AppSymbol.channelList) { model.show(.channels) }
         .focused($focused, equals: .channels)
       Button(
-        isFavorite ? "取消收藏" : "收藏", systemImage: isFavorite ? AppSymbol.removeFavorite : AppSymbol.favorite
+        isFavorite ? "取消收藏" : "收藏", systemImage: isFavorite ? AppSymbol.unfavorite : AppSymbol.favorite
       ) { favorites.toggle(channel) }
         .focused($focused, equals: .favorite)
       if channel.streams.count > 1 {
@@ -364,6 +361,7 @@ private struct LiveTVInfoBar: View {
         } label: {
           Label(channel.streamTitle(at: model.streamIndex), systemImage: AppSymbol.liveStream)
         }
+        .buttonStyle(PlayerGlassCapsuleButtonStyle(isFocused: focused == .stream))
         .focused($focused, equals: .stream)
       }
       if model.audioTracks.count > 1 {
@@ -376,6 +374,7 @@ private struct LiveTVInfoBar: View {
         } label: {
           Label("音轨", systemImage: AppSymbol.audioTrack)
         }
+        .buttonStyle(PlayerGlassCapsuleButtonStyle(isFocused: focused == .audio))
         .focused($focused, equals: .audio)
       }
       Spacer()

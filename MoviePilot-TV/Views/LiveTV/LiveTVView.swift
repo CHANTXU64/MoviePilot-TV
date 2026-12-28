@@ -250,7 +250,7 @@ private struct LiveTVProgramSheet: View {
           let isFavorite = favorites.contains(channel)
           SheetActionButton(
             title: isFavorite ? "取消收藏" : "收藏频道",
-            systemImage: isFavorite ? AppSymbol.removeFavorite : AppSymbol.favorite, loadingTitle: "",
+            systemImage: isFavorite ? AppSymbol.unfavorite : AppSymbol.favorite, loadingTitle: "",
             isLoading: false
           ) { favorites.toggle(channel) }
         }

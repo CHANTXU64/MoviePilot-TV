@@ -267,7 +267,7 @@ extension LiveGuideViewController {
     return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
       let favorite = UIAction(
         title: isFavorite ? "取消收藏" : "收藏",
-        image: UIImage(systemName: isFavorite ? AppSymbol.removeFavorite : AppSymbol.favorite)
+        image: UIImage(systemName: isFavorite ? AppSymbol.unfavorite : AppSymbol.favorite)
       ) { _ in favorites.toggle(channel) }
       let replay = UIAction(title: "回看", image: UIImage(systemName: AppSymbol.replay)) { _ in showReplay(channel) }
       return UIMenu(children: channel.replay == nil ? [favorite] : [replay, favorite])

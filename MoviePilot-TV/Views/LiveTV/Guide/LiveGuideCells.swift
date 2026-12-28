@@ -158,7 +158,7 @@ final class LiveGuideChannelCell: LiveGuideFocusCell {
   private let logoPlate = UIView()
   private let logoView = UIImageView()
   private let fallback = UILabel()
-  private let starView = UIImageView(image: UIImage(systemName: AppSymbol.favorited))
+  private let favoriteView = UIImageView(image: UIImage(systemName: AppSymbol.favorited))
   private var logoURL: URL?
 
   override init(frame: CGRect) {
@@ -173,16 +173,16 @@ final class LiveGuideChannelCell: LiveGuideFocusCell {
     logoPlate.layer.cornerCurve = .continuous
     logoView.contentMode = .scaleAspectFit
     logoView.tintColor = .white.withAlphaComponent(0.4)
-    starView.contentMode = .scaleAspectFit
+    favoriteView.contentMode = .scaleAspectFit
     logoPlate.addSubview(logoView)
     contentView.addSubview(logoPlate)
-    contentView.addSubview(starView)
+    contentView.addSubview(favoriteView)
     updateColors()
   }
 
   func configure(_ channel: LiveTVChannel, isFavorite: Bool) {
     titleLabel.text = channel.name
-    starView.isHidden = !isFavorite
+    favoriteView.isHidden = !isFavorite
     accessibilityLabel = isFavorite ? "\(channel.name)，已收藏" : channel.name
     setNeedsLayout()
     fallback.text = LiveTVLogo.initials(channel.name)
@@ -208,17 +208,17 @@ final class LiveGuideChannelCell: LiveGuideFocusCell {
       x: area.minX, y: area.midY - Self.logoSize.height / 2, width: Self.logoSize.width, height: Self.logoSize.height)
     logoView.frame = logoPlate.bounds.insetBy(dx: 6, dy: 6)
     fallback.frame = logoView.frame
-    let starWidth: CGFloat = starView.isHidden ? 0 : 24
-    starView.frame = CGRect(x: area.maxX - starWidth, y: area.midY - 12, width: starWidth, height: 24)
+    let favoriteWidth: CGFloat = favoriteView.isHidden ? 0 : 24
+    favoriteView.frame = CGRect(x: area.maxX - favoriteWidth, y: area.midY - 12, width: favoriteWidth, height: 24)
     let titleX = logoPlate.frame.maxX + 14
     titleLabel.frame = CGRect(
-      x: titleX, y: plate.frame.minY + 4, width: max(0, starView.frame.minX - titleX - (starWidth > 0 ? 8 : 0)),
+      x: titleX, y: plate.frame.minY + 4, width: max(0, favoriteView.frame.minX - titleX - (favoriteWidth > 0 ? 8 : 0)),
       height: plate.frame.height - 8)
   }
 
   override func updateColors() {
     super.updateColors()
-    starView.tintColor = isFocused ? .black : .systemYellow
+    favoriteView.tintColor = isFocused ? .black : .systemRed
   }
 }
 

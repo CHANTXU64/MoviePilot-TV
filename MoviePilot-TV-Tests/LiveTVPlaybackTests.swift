@@ -379,6 +379,12 @@ final class LiveTVPlaybackTests: XCTestCase {
     other.toggle(Self.lineup[2])
     other.recordWatched(Self.lineup[0])
 
+    func playlist(_ address: String) -> LiveTVFavorites {
+      LiveTVFavorites(apiService: manager.current, source: .playlist(LiveTVPlaylistAddress(playlist: address)))
+    }
+    playlist("http://a.test/1.m3u").toggle(Self.lineup[1])
+    XCTAssertTrue(playlist("http://b.test/2.m3u").contains(Self.lineup[1]), "换了列表地址，收藏还在")
+
     let reopened = guide()
     XCTAssertEqual(reopened.category, .favorites)
     reopened.anchorToLastWatched()
