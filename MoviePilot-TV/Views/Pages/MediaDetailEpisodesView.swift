@@ -256,6 +256,11 @@ private struct EpisodeBrowser: View {
   @State private var focusRestore = PlaybackFocusRestore<EpisodeRowFocus>()
   /// 打开着单集面板的那一集。面板由本行弹出，内容随本行的播放状态和试看进度实时变化。
   @State private var panelEpisode: MoviePilotEpisode?
+  /// 起播时的复核只找到了按号候选，等全屏准备界面退场后再展示。
+  @State private var pendingConfirmation: (
+    episode: MoviePilotEpisode, context: EpisodePlaybackContext, availability: EpisodeAvailability,
+    candidates: [EpisodeFileCandidate]
+  )?
   /// 面板关掉后要做的事：全屏播放器不能叠在面板上起播，先关面板再播。
   @State private var afterPanelDismiss: (() -> Void)?
   /// 按下「试看」到服务给出结果之间的集（试看键），期间再按不重复发起。
@@ -612,6 +617,9 @@ private struct EpisodeBrowser: View {
     .sheet(item: $panelEpisode, onDismiss: runAfterPanelDismiss) { episode in
       panel(for: episode)
     }
+    .background(PresentationReadyAction(
+      isEnabled: pendingConfirmation != nil && allowsRequests, requiresNavigationTop: true,
+      action: presentConfirmation))
     .alert(EpisodeTrialFilterProvisioning.Notice.deletedTitle, isPresented: $showsTrialGroupDeletedAlert) {
       // 用户自己关掉才算提示过（Menu 键走取消按钮）；页面离开、被外部跳转关掉的，下次试看再说明。
       Button("好", role: .cancel) { trial.markFilterGroupDeletedNoticed() }
@@ -640,6 +648,7 @@ private struct EpisodeBrowser: View {
     }
     .onReceive(apiService.navigationResets) { _ in
       afterPanelDismiss = nil
+      pendingConfirmation = nil
       pendingPanel = nil
       panelEpisode = nil
       showsTrialGroupDeletedAlert = false
@@ -1114,13 +1123,32 @@ private struct EpisodeBrowser: View {
     playbackFocusHandoff.play(
       returningTo: .episode(ownerID: focusOwnerID, seriesID: tmdbID, id: episode.id), on: coordinator
     ) {
-      coordinator.play(
-        .episode(
-          QueuedEpisode(
-            context: context, episode: episode, seasonEpisodes: list, preferredFile: file?.id ?? pick?.file,
-            pick: pick, chosenFile: file),
-          accepting: acceptance))
+      let queued = QueuedEpisode(
+        context: context, episode: episode, seasonEpisodes: list, preferredFile: file?.id ?? pick?.file,
+        pick: pick, chosenFile: file)
+      coordinator.playEpisodeFromDetail(queued, accepting: acceptance, availability: entry(for: episode)?.availability) {
+        availability, candidates in
+        pendingConfirmation = (episode, context, availability, candidates)
+      }
     }
+  }
+
+  private func presentConfirmation() {
+    guard let pending = pendingConfirmation else { return }
+    pendingConfirmation = nil
+    let episode = pending.episode
+    guard panelEpisode == nil, apiService.isSessionUnchanged(from: catalog.owner),
+      let playback, playbackContext(playback) == pending.context, seasonNumber == episode.seasonNumber,
+      case .loaded(let list) = group.episodeStates[episode.seasonNumber], list.contains(episode),
+      var state = currentAvailability(season: episode.seasonNumber)
+    else { return }
+    // 整季更新可能晚于播放界面退场，只补仍在等待的这一集，不能覆盖更新的查询结果。
+    if case .cached(_, true) = state.results?[episode.id], let id = episode.tmdbEpisodeID {
+      state.results?[episode.id] = pending.availability
+      state.candidates[id] = pending.candidates
+      group.availability[episode.seasonNumber] = state
+    }
+    panelEpisode = episode
   }
 
   /// 发起试看（面板和长按菜单都从这里发起，面板已经关了）。结果显示在卡片上；卡片上看不出结果时（比如这一季已有订阅）

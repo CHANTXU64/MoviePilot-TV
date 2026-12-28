@@ -35,6 +35,31 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertEqual(playable.panel.detail, "在“客厅”上")
   }
 
+  func testHistoryCheckKeepsPlayBadgeButAnnouncesOnlyTheCurrentStatus() {
+    let preview = EpisodeAvailability.cached(server: "客厅", checking: true)
+    let checking = entry(preview)
+    let confirmed = entry(.playable(server: "客厅"))
+    XCTAssertEqual(checking.cardStatus, .playable)
+    XCTAssertEqual(checking.cardStatus, confirmed.cardStatus)
+    XCTAssertEqual(checking.accessibilityStatus, preview.message)
+    XCTAssertTrue(checking.accessibilityStatus?.contains("正在核对这一集") == true)
+    XCTAssertEqual(confirmed.accessibilityStatus, "可以播放")
+    XCTAssertFalse(checking.isPlayable)
+    XCTAssertFalse(checking.canStartTrial)
+
+    let failed = entry(.cached(server: "客厅", checking: false))
+    XCTAssertEqual(failed.cardStatus, .attention)
+    XCTAssertTrue(failed.accessibilityStatus?.contains("暂时无法确认这一集") == true)
+    XCTAssertEqual(failed.primaryAction, .openPanel)
+    XCTAssertEqual(failed.panel.buttons, [.recheck])
+  }
+
+  func testHistoryCheckDoesNotReplaceTrialProgressOnTheCard() {
+    let item = entry(.cached(server: "客厅", checking: true), trial: trial(.downloading(progress: 42)))
+    XCTAssertEqual(item.cardStatus, .trialInProgress(.init(label: "下载中", percentage: 42, stage: .download)))
+    XCTAssertEqual(item.accessibilityStatus, "试看中，下载中，42%")
+  }
+
   func testEpisodeNotOnServerOpensThePanelAndOffersTrial() {
     let missing = entry(.notOnServer)
     XCTAssertEqual(missing.primaryAction, .openPanel)

@@ -13407,9 +13407,133 @@ extension PlaybackCoordinatorTests {
     }
   }
 
+  func testNumberedCardWaitsForHistoryThenPlaysWithoutAsking() async throws {
+    try await checkNumberedPreview(.same)
+  }
+
+  func testNumberedCardOffersConfirmationInsteadOfMissingEpisodeAfterHistoryFailure() async throws {
+    try await checkNumberedPreview(.unavailable)
+    try await checkNumberedPreview(.removed)
+  }
+
+  func testNumberedCardDoesNotOpenTheReassignedFile() async throws {
+    try await checkNumberedPreview(.moved)
+  }
+
+  func testCancellingNumberedCardWhileCheckingDoesNotPresentConfirmation() async throws {
+    try await checkNumberedPreview(.cancel)
+  }
+
+  private enum HistoryReply { case same, unavailable, removed, moved, cancel }
+
+  private func checkNumberedPreview(_ reply: HistoryReply) async throws {
+    let episodes = try defaultSeason2Episodes()
+    let show = context(group: nil)
+    let queued = QueuedEpisode(context: show, episode: episodes[1], seasonEpisodes: episodes)
+    let original = #"{"id":1,"media_source":"themoviedb","media_id":"100","type":"电视剧","seasons":"S02","episodes":"E03","dest":"/series/Season 2/third.mkv","status":true}"#
+    configureLibraryWithoutEpisodeIDs(Self.embyEpisode("third", season: 2, episode: 3, tmdb: nil, withPath: true))
+    let history = Self.transferPage([original], total: 1)
+    PlaybackURLProtocol.stub.configure {
+      $0.transferHistoryStatus = 200
+      $0.transferHistoryPages = ["长风渡*|1": history, "长风渡|1": history]
+    }
+    let api = makeService()
+    let first = makeCoordinator(api)
+    let ready = await first.episodeAvailability(for: episodes, context: show, forceRefresh: true)
+    XCTAssertEqual(ready?[1], .playable(server: "emby"))
+    let disk = try XCTUnwrap(api.accountData.transferRecords(for: show.transferKey))
+    let saved = await disk.read(series: 100, now: Date())
+    XCTAssertTrue(saved?.batch.complete == true)
+
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    let fresh = switch reply {
+    case .removed: Self.transferPage([], total: 0)
+    case .moved: history.replacingOccurrences(of: "E03", with: "E04")
+    default: history
+    }
+    PlaybackURLProtocol.stub.configure {
+      $0.transferHistoryPages = ["长风渡*|1": fresh, "长风渡|1": fresh]
+      $0.transferHistoryStatus = reply == .unavailable || reply == .cancel ? 502 : 200
+      $0.transferHistoryGate = gate
+    }
+    let reader = makeCoordinator(api)
+    defer { reader.endCurrentSession() }
+    let count = transferHistoryQueries().count
+    let before = await reader.episodePlaybackLookup(for: episodes, context: show)
+    try await waitUntil { self.transferHistoryQueries().count > count }
+    let card = EpisodeEntry(availability: before?.availability[1])
+    XCTAssertEqual(card.primaryAction, .play)
+    XCTAssertEqual(card.playPauseAction, .play)
+    XCTAssertEqual(card.panel.headline, "正在核对这一集")
+    XCTAssertEqual(card.cardStatus, .playable)
+    XCTAssertEqual(card.accessibilityStatus, card.availability?.message)
+    XCTAssertFalse(card.isPlayable)
+    var confirmation: EpisodeEntry?
+    var candidates: [EpisodeFileCandidate] = []
+    reader.playEpisodeFromDetail(queued, accepting: .confirmedOnly, availability: card.availability) {
+      confirmation = EpisodeEntry(availability: $0)
+      candidates = $1
+    }
+    let task = try XCTUnwrap(reader.resolveTaskForTesting)
+    try await Task.sleep(for: .milliseconds(120))
+    XCTAssertTrue(reader.isResolving)
+    XCTAssertNil(reader.session)
+    XCTAssertNil(confirmation)
+    XCTAssertEqual(transferHistoryQueries().count - count, 1)
+    if reply == .cancel { reader.cancelResolving() }
+    PlaybackURLProtocol.stub.configure { $0.transferHistoryGate = nil }
+    gate.signal()
+    await task.value
+    XCTAssertEqual(Array(transferHistoryQueries().dropFirst(count)), reply == .removed ? ["长风渡*|1", "长风渡|1"] : ["长风渡*|1"])
+    switch reply {
+    case .same:
+      XCTAssertNil(confirmation)
+      XCTAssertEqual(reader.session?.item.id, "third")
+      let updated = await reader.episodePlaybackLookup(for: episodes, context: show)
+      let confirmed = EpisodeEntry(availability: updated?.availability[1])
+      XCTAssertEqual(confirmed.cardStatus, card.cardStatus)
+      XCTAssertEqual(confirmed.accessibilityStatus, "可以播放")
+    case .removed, .unavailable:
+      XCTAssertNil(reader.presentation)
+      XCTAssertNil(reader.failure)
+      XCTAssertNil(reader.session)
+      let panel = try XCTUnwrap(confirmation)
+      XCTAssertEqual(panel.primaryAction, .openPanel)
+      XCTAssertEqual(panel.panel.headline, "可能不是这一集")
+      XCTAssertEqual(candidates.first?.id.itemID, "third")
+      reader.playEpisodeFromDetail(queued, accepting: panel.panelPlaybackAcceptance, availability: panel.availability) { _, _ in
+        XCTFail("已经确认的文件不应再次要求确认")
+      }
+      await reader.resolveTaskForTesting?.value
+      XCTAssertEqual(reader.session?.item.id, "third")
+    case .moved:
+      XCTAssertNil(confirmation)
+      XCTAssertNil(reader.session)
+      XCTAssertEqual(reader.failure?.message, EpisodeAvailability.notOnServerMessage)
+      let after = await reader.episodeAvailability(for: episodes, context: show)
+      XCTAssertEqual(after?[2], .playable(server: "emby"))
+    case .cancel:
+      XCTAssertNil(reader.presentation)
+      XCTAssertNil(reader.failure)
+      XCTAssertNil(reader.session)
+      XCTAssertNil(confirmation)
+    }
+  }
+
   func testDiskPreviewWaitsForCurrentHistoryBeforeStartingAnUnnumberedFile() async throws {
+    try await checkGroupedPreview(file: Self.unnumberedFile)
+  }
+
+  func testNumberedCardWaitsAcrossDifferentMountsAndEpisodeGroups() async throws {
+    let file = Self.unnumberedFile.replacingOccurrences(
+      of: #""Type":"Episode","#, with: #""Type":"Episode","ParentIndexNumber":1,"IndexNumber":10,"#)
+    try await checkGroupedPreview(file: file)
+  }
+
+  private func checkGroupedPreview(file: String) async throws {
     for moved in [true, false] {
-      configureLibraryWithoutEpisodeIDs(Self.unnumberedFile)
+      configureLibraryWithoutEpisodeIDs(file)
       let api = makeService()
       let show = context()
       let episodes = try groupSeason1()
@@ -13425,7 +13549,7 @@ extension PlaybackCoordinatorTests {
       defer { gate.signal() }
       let fresh = moved ? Self.transferRecord(mediaID: "100", id: 2)
         .replacingOccurrences(of: #""episodes":"E10""#, with: #""episodes":"E11""#) : old
-      configureLibraryWithoutEpisodeIDs(Self.unnumberedFile.replacingOccurrences(of: "e-x", with: "replacement"))
+      configureLibraryWithoutEpisodeIDs(file.replacingOccurrences(of: "e-x", with: "replacement"))
       PlaybackURLProtocol.stub.configure {
         $0.transferHistoryPages = ["长风渡*|1": Self.transferPage([fresh], total: 1)]
         $0.transferHistoryGate = gate
@@ -13438,7 +13562,9 @@ extension PlaybackCoordinatorTests {
       XCTAssertFalse(card.isPlayable)
       XCTAssertEqual(card.primaryAction, .play, "可以点击等待核对，不能把本地记录直接当作播放文件")
       try await waitUntil { self.transferHistoryQueries().count > offset }
-      second.play(.episode(try queued(0, show), accepting: .confirmedOnly), prewarm: false)
+      second.playEpisodeFromDetail(try queued(0, show), accepting: .confirmedOnly, availability: card.availability) { _, _ in
+        XCTFail("整理记录已给出明确归属，不应让用户猜测集号")
+      }
       let task = second.resolveTaskForTesting
       try await Task.sleep(for: .milliseconds(120))
       XCTAssertNil(second.session, "还未核实，不能把相同路径的新文件当作第 10 集")
@@ -13657,6 +13783,8 @@ extension PlaybackCoordinatorTests {
       XCTAssertEqual(transferHistoryQueries().count, count, "通知页面重读时不应再次请求刚失败的整理记录")
       XCTAssertEqual(after?.availability.first, .cached(server: "emby", checking: false))
       let entry = EpisodeEntry(availability: after?.availability.first)
+      XCTAssertEqual(entry.cardStatus, .attention)
+      XCTAssertEqual(entry.accessibilityStatus, entry.availability?.message)
       XCTAssertEqual(entry.primaryAction, .openPanel)
       XCTAssertTrue(entry.panel.buttons.contains(.recheck))
       XCTAssertFalse(entry.isPlayable)

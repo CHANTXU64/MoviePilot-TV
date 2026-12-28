@@ -214,7 +214,8 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     if trial.isInProgress, let indicator = Self.trialIndicator(trial) { return .trialInProgress(indicator) }
     if let stoppedEnding { return .trialStopped(stoppedEnding) }
     switch availability {
-    case .cached, .unmatched, .unverified, .unidentifiable: return .attention
+    case .cached(_, let checking): return checking ? .playable : .attention
+    case .unmatched, .unverified, .unidentifiable: return .attention
     default: return nil
     }
   }
@@ -251,7 +252,9 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   /// 读屏读到的状态，跟在单集信息后面。
   var accessibilityStatus: String? {
     switch cardStatus {
-    case .playable: return isPlayable ? "可以播放" : "可以播放，可能不是这一集"
+    case .playable:
+      if case .cached(_, checking: true) = availability { return availability?.message }
+      return isPlayable ? "可以播放" : "可以播放，可能不是这一集"
     case .trialInProgress(let indicator):
       let percent = indicator.percentageText.map { "，\($0)" } ?? ""
       return "试看中，\(indicator.accessibilityLabel)\(percent)"

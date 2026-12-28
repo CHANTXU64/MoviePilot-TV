@@ -638,6 +638,33 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     ) { target }
   }
 
+  /// 详情页按下正在核对的集时，共用卡片的在途读取。仍只有按号候选时，交回面板让用户决定。
+  func playEpisodeFromDetail(
+    _ queued: QueuedEpisode, accepting acceptance: EpisodeMatchAcceptance, availability: EpisodeAvailability?,
+    confirm: @escaping @MainActor (EpisodeAvailability, [EpisodeFileCandidate]) -> Void
+  ) {
+    let target = PlaybackTarget.episode(queued, accepting: acceptance)
+    guard case .cached(_, true) = availability, acceptance == .confirmedOnly,
+      queued.chosenFile == nil, queued.pick == nil, let id = queued.episode.tmdbEpisodeID
+    else { play(target); return }
+    play { [weak self] in
+      guard let self else { return nil }
+      let lookup = await self.episodeResolver.episodePlaybackLookup(
+        for: [queued.episode], context: queued.context, allowsHistoryPreview: false)
+      try self.scope.check()
+      guard let lookup, let result = lookup.availability.first else { return target }
+      switch result {
+      case .uncertain(_, let match) where !match.acceptsCardPlayback:
+        confirm(result, lookup.candidates[id] ?? [])
+        return nil
+      case .notOnServer:
+        throw PlaybackError.episodeUnavailable(EpisodeAvailability.notOnServerMessage)
+      default:
+        return target
+      }
+    }
+  }
+
   /// 先等调用方定下播什么再起播（详情页剧的「播放」在观看进度读完前按下时），期间同样显示「正在准备播放」、可以取消。
   /// `decide` 返回 nil 时不起播：调用方改做了别的（比如打开那一集的面板）；抛错时照常提示失败原因。
   func play(media: MediaInfo? = nil, deciding decide: @escaping @MainActor () async throws -> PlaybackTarget?) {

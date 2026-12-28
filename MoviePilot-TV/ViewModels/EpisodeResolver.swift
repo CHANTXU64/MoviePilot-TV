@@ -244,7 +244,7 @@ final class EpisodeResolver {
   /// 详情页还需要能播的那份文件的时长和进度。只查是否可播（如试看入库轮询）时不读分段。
   func episodePlaybackLookup(
     for episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, forceRefresh: Bool = false,
-    forDisplay: Bool = true, checking target: MoviePilotEpisode? = nil
+    forDisplay: Bool = true, allowsHistoryPreview: Bool = true, checking target: MoviePilotEpisode? = nil
   ) async -> EpisodePlaybackLookup? {
     guard scope.canContinue else { return nil }
     let progressRead = reporter.progressRead
@@ -255,7 +255,8 @@ final class EpisodeResolver {
         guard catalog.hasPlayableServer else { return nil }
         let lookups = try await self.episodeLookups(
           context, catalog: catalog, forceRefresh: forceRefresh,
-          refresh: RefreshRound(forced: forceRefresh, allowsPreview: forDisplay && !forceRefresh), checking: target,
+          refresh: RefreshRound(forced: forceRefresh, allowsPreview: forDisplay && allowsHistoryPreview && !forceRefresh),
+          checking: target,
           remembering: Set(episodes.compactMap(\.tmdbEpisodeID)))
         guard !lookups.isEmpty else { return nil }
         incompleteSources = Set(lookups.compactMap { lookup in
@@ -264,7 +265,16 @@ final class EpisodeResolver {
         })
         let availability = episodes.map { episode in
           let live = EpisodeAvailability.resolve(episode, lookups: lookups)
-          guard forDisplay, let id = episode.tmdbEpisodeID, live.allowsTrial else { return live }
+          guard forDisplay, let id = episode.tmdbEpisodeID else { return live }
+          // 预览只让本服仍需按号确认的卡片等待已有查询，不能替别的服务器或有冲突的文件放行。
+          if case .uncertain(let server, let match) = live,
+            !match.acceptsCardPlayback, !match.requiresManualConfirmation {
+            for case .loaded(let index) in lookups where index.serverName == server
+              && index.usesHistoryPreview && index.cachedEpisodeIDs.contains(id) {
+              return .cached(server: server, checking: true)
+            }
+          }
+          guard live.allowsTrial else { return live }
           for case .loaded(let index) in lookups where index.cachedEpisodeIDs.contains(id) {
             return .cached(server: index.serverName, checking: index.usesHistoryPreview)
           }
