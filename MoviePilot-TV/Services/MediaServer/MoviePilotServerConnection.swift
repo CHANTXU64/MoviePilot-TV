@@ -114,7 +114,8 @@ struct MoviePilotServerConnection: MediaServerConnection {
           throw PlaybackVersions.selectionError(.noSource, for: preference, in: sources)
         }
       } else {
-        switch PlaybackVersionPolicy.choose(from: candidates, preference: preference, excluding: excluding) {
+        let firstDiscID = PlaybackVersionPolicy.firstDiscID(for: fresh, in: sources)
+        switch PlaybackVersionPolicy.choose(from: candidates, preference: preference, excluding: excluding, firstDiscID: firstDiscID) {
         case .failure(let reason): throw PlaybackVersions.selectionError(reason, for: preference, in: sources)
         case .success(let value): choice = value
         }

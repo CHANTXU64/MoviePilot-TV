@@ -1249,7 +1249,11 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(versions.map(\.id), ["sample", "part", "main", "unknown", "extra", "iso"])
     XCTAssertEqual(versions.first?.displayTitle, "1080p · 12 分钟")
     XCTAssertEqual(versions.last?.displayTitle, "Trailer · 原盘 ISO · 2 分钟", "明确标注的原盘排到末尾并标时长")
-    XCTAssertEqual(try EmbyDirectPlay.select(from: Array(info.mediaSources[2...3])).get().source.id, "part")
+    let pair = Array(info.mediaSources[2...3])
+    let firstDiscID = PlaybackVersionPolicy.firstDiscID(for: ServerMediaItem(id: "movie", kind: .movie), in: Array(sources[2...3]))
+    XCTAssertEqual(try EmbyDirectPlay.select(from: pair, firstDiscID: firstDiscID).get().source.id, "main")
+    XCTAssertEqual(try EmbyDirectPlay.select(from: pair, preference: .manual("part"), firstDiscID: firstDiscID).get().source.id,
+      "part", "DISC2 仍可手选，不能当作花絮排除")
     XCTAssertEqual(PlaybackVersionPolicy.Hint(name: "PART 2 - Extra", container: "mkv"), .part)
     XCTAssertEqual(PlaybackVersionPolicy.Hint(name: "正片", container: "mkv", path: "/extras/Film.mkv"), .ordinary)
     XCTAssertEqual(PlaybackVersionPolicy.Hint(name: "幕后花絮", container: "mkv"), .extra)
@@ -34528,6 +34532,83 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(coordinator.failure)
     XCTAssertTrue(streams.selected.isEmpty)
     XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/storage/list") }.count, 2)
+  }
+
+  func testBluRayNumberedMovieDefaultsToDiscOneAfterClearingVersionMemory() async throws {
+    configureMovie(playbackInfo: #"""
+      {"MediaSources":[
+        {"Id":"two","Name":"DISC2/Bluray","Container":"bluray","RunTimeTicks":36246210000},
+        {"Id":"one","Name":"DISC1/Bluray","Container":"bluray","RunTimeTicks":109096763330}]}
+      """#)
+    let api = makeService()
+    let coordinator = makeCoordinator(api)
+    let file = ServerFileRef(server: "emby", itemID: "m1")
+    let store = PlaybackVersionStore(accountData: api.accountData)
+    let target = PlaybackTarget.serverItem(serverName: file.server, itemID: file.itemID)
+    store.remember("two", for: file)
+    defer { store.clear() }
+    await run(coordinator, target)
+    XCTAssertEqual(coordinator.session?.mediaSource.id, "two")
+    XCTAssertEqual(coordinator.session?.playback.version.choice.reason, .remembered)
+    coordinator.endCurrentSession()
+    XCTAssertTrue(store.clear())
+    await run(coordinator, target)
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.mediaSource.id, "one")
+    XCTAssertEqual(session.playback.versionSource.id, "one")
+    XCTAssertEqual(session.playback.versionSources.map(\.id), ["two", "one"])
+    XCTAssertTrue(session.playback.isIndependentDisc)
+    XCTAssertEqual(session.startSeconds, 0)
+    XCTAssertEqual(store.preference(for: file), .automatic)
+    coordinator.endCurrentSession()
+  }
+
+  func testBluRayOnlyNumberedMovieSetOverridesServerOrder() async throws {
+    let two = #"{"Id":"two","Name":"DISC 02/Bluray","Container":"mpegts"}"#
+    let one = #"{"Id":"one","Name":"电影","VideoType":"BluRay","Path":"/film/DISC1","Container":"mpegts"}"#
+    let movie = ServerMediaItem(id: "m1", kind: .movie)
+    let episode = ServerMediaItem(id: "e1", kind: .episode)
+    for (item, files, expected) in [
+      (movie, [two, one], "one"),
+      (movie, [one, two], "one"),
+      (episode, [two, one], "two"),
+      (movie, [two, one, #"{"Id":"file","Name":"DISC3","Container":"mkv"}"#], "two"),
+      (movie, [two, one, #"{"Id":"image","Name":"DISC3/ISO","Container":"iso","RunTimeTicks":1}"#], "image"),
+      (movie, [two, one, #"{"Id":"other","Container":"bluray"}"#], "two"),
+      (movie, [two, one, #"{"Id":"other","Name":"DISC1","Container":"bluray"}"#], "two"),
+      (movie, [two, #"{"Id":"one","Name":"DISC1","Path":"/film/DISC2","Container":"bluray"}"#], "two"),
+      (movie, [two, #"{"Id":"three","Name":"DISC3","Container":"bluray"}"#], "two"),
+      (movie, [two, one, #"{"Id":"two","Name":"DISC3","Container":"bluray"}"#], "two"),
+      (movie, [two, #"{"Id":"one","Name":"DISC1","Container":"bluray","IsRemote":true}"#], "two"),
+    ] {
+      PlaybackURLProtocol.stub.configure { $0.playbackInfo = #"{"MediaSources":[\#(files.joined(separator: ","))]}"# }
+      let versions = try await stubEmbyConnection.playbackVersions(for: item, isPlayback: true)
+      XCTAssertEqual(try versions.select(.automatic).version.source.id, expected, "\(files)")
+    }
+    PlaybackURLProtocol.stub.configure { $0.playbackInfo = #"{"MediaSources":[\#(two),\#(one)]}"# }
+    let versions = try await stubEmbyConnection.playbackVersions(for: movie, isPlayback: true)
+    XCTAssertEqual(try versions.select(.manual("two")).version.source.id, "two")
+    XCTAssertEqual(try versions.select(.remembered("two")).version.source.id, "two")
+    XCTAssertEqual(try versions.select(.remembered("deleted")).version.source.id, "one")
+    XCTAssertEqual(try versions.select(.fallback("two")).version.source.id, "two")
+    let fallback = try await stubEmbyConnection.selectFallbackVersion(for: movie, excluding: ["one"])
+    XCTAssertEqual(fallback?.version.source.id, "two")
+  }
+
+  func testBluRayMPNumberedMovieUsesOriginalDiscOneSourceID() async throws {
+    let (app, _, streams) = mpPlayback(version: "v3.3.9")
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = #"""
+        {"item_id":"42","item_type":"Movie","title":"电影","tmdb_id":"42","media_sources":[
+          {"id":"two","name":"DISC2/Bluray","container":"mpegts"},
+          {"id":"three","name":"DISC3/Bluray","container":"bluray"},
+          {"id":"one","name":"第一碟","container":"bluray"}]}
+        """#
+    }
+    await run(app, .serverItem(serverName: "mp", itemID: "42"))
+    XCTAssertEqual(streams.selected, ["mp|42|one"])
+    XCTAssertEqual(app.session?.mediaSource.id, "one")
+    app.endCurrentSession()
   }
 
   func testBluRayAutomaticSearchKeepsOriginalVersionOnStorageDenial() async throws {

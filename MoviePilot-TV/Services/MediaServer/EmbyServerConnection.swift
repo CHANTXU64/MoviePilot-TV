@@ -251,7 +251,8 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     let sources = sources(in: info, for: item)
     return PlaybackVersions(sources: sources) { preference in
       let selection: EmbyDirectPlay.Selection
-      switch EmbyDirectPlay.select(from: info.mediaSources, preference: preference) {
+      let firstDiscID = PlaybackVersionPolicy.firstDiscID(for: item, in: sources)
+      switch EmbyDirectPlay.select(from: info.mediaSources, preference: preference, firstDiscID: firstDiscID) {
       case .success(let value): selection = value
       case .failure(let reason):
         throw PlaybackVersions.selectionError(reason, for: preference, in: sources)

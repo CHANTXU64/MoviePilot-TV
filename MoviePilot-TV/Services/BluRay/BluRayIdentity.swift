@@ -53,6 +53,10 @@ nonisolated struct BluRayHint: Equatable, Sendable {
 }
 
 extension ServerMediaSource {
+  nonisolated var discEdition: DiscEdition {
+    DiscEdition(discHint.rawName ?? name, DiscPath.root(discHint.path, directory: true)?.editionLabel)
+  }
+
   nonisolated var isBluRayFolder: Bool {
     var hint = discHint
     hint.rawName = hint.rawName ?? name

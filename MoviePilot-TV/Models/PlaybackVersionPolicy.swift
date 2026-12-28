@@ -257,9 +257,25 @@ nonisolated enum PlaybackVersionPolicy {
     let reason: Reason
   }
 
+  /// 同一部电影的全部版本都明确标出不同的蓝光盘号时，才有可靠的第一盘。
+  /// 保留服务器原始顺序，沿用源 ID 选中目标，避免改变菜单、取流和重试的对应关系。
+  static func firstDiscID(for item: ServerMediaItem, in sources: [ServerMediaSource]) -> String? {
+    guard item.kind == .movie, sources.count > 1, sources.allSatisfy(\.isBluRayFolder) else { return nil }
+    var numbers = Set<Int>()
+    let ids = UniqueIDs(sources)
+    var first: String?
+    for source in sources {
+      guard source.isDirectlyPlayable, source.versionHint != .extra, ids[source.id] != nil else { return nil }
+      let edition = source.discEdition
+      guard !edition.conflict, let number = edition.number, numbers.insert(number).inserted else { return nil }
+      if number == 1 { first = source.id }
+    }
+    return first
+  }
+
   /// 先判断角色。已试过的正片仍参与片长对比，随后才排除。
   static func choose(
-    from sources: [Candidate], preference: Preference = .automatic, excluding: Set<String> = []
+    from sources: [Candidate], preference: Preference = .automatic, excluding: Set<String> = [], firstDiscID: String? = nil
   ) -> Result<Choice, PlaybackUnsupported> {
     let playable = playableRoles(sources.map { ($0.seconds, $0.hint, $0.unsupported) })
     typealias Version = (index: Int, source: Candidate, role: Role)
@@ -292,6 +308,9 @@ nonisolated enum PlaybackVersionPolicy {
     if case .remembered(let id) = preference, let index = UniqueIDs(ids: sources.map(\.id))[id],
       let remembered = candidates.first(where: { $0.index == index }) {
       return pick(remembered, .remembered)
+    }
+    if excluding.isEmpty, let firstDiscID, let firstDisc = candidates.first(where: { $0.source.id == firstDiscID }) {
+      return pick(firstDisc, .disc)
     }
     let resolved = candidates.filter { !$0.source.isUnresolvedSTRM }
     guard !resolved.isEmpty else {

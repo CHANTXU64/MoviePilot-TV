@@ -1080,9 +1080,9 @@ nonisolated enum EmbyDirectPlay {
 
   static func select(
     from sources: [EmbyMediaSource], preference: PlaybackVersionPolicy.Preference = .automatic,
-    excluding: Set<String> = []
+    excluding: Set<String> = [], firstDiscID: String? = nil
   ) -> Result<Selection, Unsupported> {
-    choose(from: sources, preference: preference, excluding: excluding).map { selection in
+    choose(from: sources, preference: preference, excluding: excluding, firstDiscID: firstDiscID).map { selection in
       if selection.choice.reason == .hardware {
         Logger.info("[Playback] 默认版本需要软件解码，改播同一剪辑的硬件解码版本 \(selection.source.id)")
       }
@@ -1092,7 +1092,7 @@ nonisolated enum EmbyDirectPlay {
 
   private static func choose(
     from sources: [EmbyMediaSource], preference: PlaybackVersionPolicy.Preference = .automatic,
-    excluding: Set<String> = []
+    excluding: Set<String> = [], firstDiscID: String? = nil
   ) -> Result<Selection, Unsupported> {
     let candidates = sources.map { source in
       let video = source.mediaStreams.first { $0.type?.lowercased() == "video" }
@@ -1105,7 +1105,7 @@ nonisolated enum EmbyDirectPlay {
           codec: video?.codec, profile: video?.profile, isInterlaced: video?.isInterlaced ?? false),
         unsupported: unsupportedReason(source))
     }
-    return PlaybackVersionPolicy.choose(from: candidates, preference: preference, excluding: excluding).map { choice in
+    return PlaybackVersionPolicy.choose(from: candidates, preference: preference, excluding: excluding, firstDiscID: firstDiscID).map { choice in
       let source = sources[choice.index]
       return Selection(source: source, fileExtension: streamExtension(source), choice: choice)
     }

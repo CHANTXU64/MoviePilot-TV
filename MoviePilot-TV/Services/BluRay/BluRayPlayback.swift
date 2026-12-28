@@ -31,9 +31,7 @@ extension PlaybackVersion {
   static func separateDisc(item: ServerMediaItem, sources: [ServerMediaSource]) -> Bool {
     guard item.kind == .movie else { return false }
     if sources.isEmpty || item.hasMultipleParts { return true }
-    let labels = sources.map { source in
-      DiscEdition(source.discHint.rawName ?? source.name, DiscPath.root(source.discHint.path, directory: true)?.editionLabel)
-    }
+    let labels = sources.map(\.discEdition)
     if labels.contains(where: { $0.number != nil || $0.conflict }) { return true }
     if sources.count == 1 { return false }
     if Set(labels.map(\.cut)).count > 1 { return true }
