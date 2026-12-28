@@ -205,16 +205,19 @@ struct PlaybackVersion: Sendable {
   var sources: [ServerMediaSource]
   let choice: PlaybackVersionPolicy.Choice
   let uniqueSourceID: String?
+  /// 条目级章节只可用于原始响应就能确认的单一片源。
+  let hasSingleSource: Bool
   var preference: PlaybackVersionPolicy.Preference
   var fallbackDuration: Double?
 
   init(
     item: ServerMediaItem, sources: [ServerMediaSource], choice: PlaybackVersionPolicy.Choice,
-    preference: PlaybackVersionPolicy.Preference, firstFile: FirstFile
+    preference: PlaybackVersionPolicy.Preference, firstFile: FirstFile, hasSingleSource: Bool? = nil
   ) {
     self.item = item
     self.firstFile = firstFile
     self.sources = sources
+    self.hasSingleSource = hasSingleSource ?? (sources.count == 1)
     self.choice = choice
     let id = sources[choice.index].id
     uniqueSourceID = PlaybackVersionPolicy.UniqueIDs(sources)[id] == choice.index ? id : nil

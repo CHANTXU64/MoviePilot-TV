@@ -67,7 +67,11 @@ struct MoviePilotServerConnection: MediaServerConnection {
         item.seasonNumber == nil || main.seasonNumber == nil || item.seasonNumber == main.seasonNumber,
         item.episodeNumber == nil || main.episodeNumber == nil || item.episodeNumber == main.episodeNumber
       else { return [] }
-      result.append(PlaybackPart(item))
+      var segment = PlaybackPart(item)
+      if let index = PlaybackVersionPolicy.UniqueIDs(ids: sources.map(\.id))[source] {
+        segment.chapterPreview = .init(sourceID: source, server: file.chapters(for: sources[index], at: index))
+      }
+      result.append(segment)
     }
     return result
   }
@@ -212,6 +216,11 @@ nonisolated extension MoviePilotMediaItem {
     }
   }
 
+  fileprivate func chapters(for source: Source, at index: Int) -> [ServerChapter] {
+    let list = source.chapters?.isEmpty == false ? source.chapters : (index == 0 ? chapters : nil)
+    return Self.serverChapters(list)
+  }
+
   fileprivate func sources(for item: ServerMediaItem, candidates: [PlaybackVersionPolicy.Candidate]) -> [ServerMediaSource] {
     let first = orderedParts?.first
     let owner = primarySourceID(first: first)
@@ -229,14 +238,13 @@ nonisolated extension MoviePilotMediaItem {
       let name = source.name?.lowercased() == source.container?.lowercased() ? nil : source.name
       let version = PlaybackVersionPolicy.versionName(
         name: name, container: source.container, width: candidate.width, range: candidate.range)
-      let chapterList = source.chapters?.isEmpty == false ? source.chapters : (offset == 0 ? chapters : nil)
       let video = source.streams.lazy.compactMap { $0 }.first { $0.type == "video" }
       return ServerMediaSource(
         id: source.id, itemID: belongs && (!item.hasMultipleParts || first != nil) ? item.id : nil,
         name: version.name, container: source.container,
         unsupportedReason: candidate.unsupported, isRemote: candidate.isRemote, runtimeSeconds: candidate.seconds,
         fileSize: source.size,
-        chapters: Self.serverChapters(chapterList),
+        chapters: chapters(for: source, at: offset),
         streams: source.streams.map { stream in
           // 不明流可能是外挂，不能据此推算后续内嵌流的播放器序号。
           guard let stream else { return ServerStream(index: nil, type: nil, isExternal: true) }

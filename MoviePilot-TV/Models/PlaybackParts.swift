@@ -18,7 +18,7 @@ nonisolated enum PlaybackPartList: Equatable, Sendable {
   }
 }
 
-/// 列表里的段只需要条目身份和观看记录。媒体源、播放会话和轨道在切到该段时现取。
+/// 分段保留观看记录和章节预览。播放会话和轨道在切到该段时现取。
 nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
   let id: String
   /// 片长只随实际测量的片源迁移。分段列表和用户进度都不能替片源确认身份。
@@ -34,6 +34,14 @@ nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
 
     func matching(_ id: String?) -> Self? { id == sourceID ? self : nil }
   }
+
+  /// Emby 的分卷列表可能只指明条目，取流时须确认它只有一个片源。
+  struct ChapterPreview: Equatable, Sendable {
+    let sourceID: String?
+    let server: [ServerChapter]
+    var embedded: [ServerChapter] = []
+  }
+  var chapterPreview: ChapterPreview?
 
   private let listedSeconds: Double?
   private let mediaSourceID: String?

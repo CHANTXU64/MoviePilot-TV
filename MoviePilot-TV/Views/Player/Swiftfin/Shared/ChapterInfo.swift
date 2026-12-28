@@ -25,15 +25,6 @@ nonisolated extension ChapterInfo: Displayable {
     }
 }
 
-nonisolated extension ChapterInfo {
-
-    var startSeconds: Duration? {
-        guard let startPositionTicks else { return nil }
-
-        return Duration.ticks(startPositionTicks)
-    }
-}
-
 extension ChapterInfo {
 
     // TODO: possibly remove
@@ -43,26 +34,35 @@ extension ChapterInfo {
 
         let chapterInfo: ChapterInfo
         let displayTitle: String
-        let id: Int
+        struct ID: Hashable {
+            let partID: String?
+            let local: Duration
+        }
+
+        var id: ID { ID(partID: partID, local: localStart) }
+        let partID: String?
+        let localStart: Duration
         let imageSource: ImageSource?
         let preferredPosterDisplayType: PosterDisplayType = .landscape
         let systemImage: String
         let fitsPosterImage = true
 
-        var startSeconds: Duration {
-            chapterInfo.startSeconds ?? .zero
-        }
+        /// 卡片时间和辅助功能都使用整片时钟，跳转始终使用段内起点。
+        let startSeconds: Duration
 
         var subtitle: String?
 
         init(
             chapterInfo: ChapterInfo,
             imageSource: ImageSource? = nil,
-            systemImage: String
+            systemImage: String,
+            segment: PlaybackTimeline.Segment?
         ) {
             self.chapterInfo = chapterInfo
             self.displayTitle = chapterInfo.displayTitle
-            self.id = chapterInfo.hashValue
+            self.partID = segment?.id
+            self.localStart = chapterInfo.startSeconds ?? .zero
+            self.startSeconds = (segment?.start ?? .zero) + localStart
             self.imageSource = imageSource
             self.systemImage = systemImage
         }

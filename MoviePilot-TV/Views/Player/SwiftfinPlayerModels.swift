@@ -345,34 +345,29 @@ extension BaseItemPerson: Poster {
 
 /// 与 Jellyfin `ChapterInfo` 同名的章节适配。
 nonisolated struct ChapterInfo: Hashable {
-  var name: String?
-  var startPositionTicks: Int?
-  var imageURL: URL?
-
-  var discChapterID: Int?
-
-  init(name: String?, startPositionTicks: Int?, imageURL: URL? = nil) {
-    self.name = name
-    self.startPositionTicks = startPositionTicks
-    self.imageURL = imageURL
-  }
+  let name: String?
+  let startSeconds: Duration?
+  let imageURL: URL?
+  let discChapterID: Int?
+  let isGenerated: Bool
 
   init(_ chapter: ServerChapter) {
-    self.init(
-      name: chapter.name, startPositionTicks: BaseItemDto.ticks(seconds: chapter.startSeconds),
-      imageURL: chapter.imageURL)
+    name = chapter.name
+    startSeconds = chapter.navigationStart
+    imageURL = chapter.imageURL
     discChapterID = chapter.discChapterID
+    isGenerated = chapter.isGenerated
   }
 
-  /// 与 Swiftfin `fullChapterInfo(using:)` 相同：按起点排序，附上章节图。没有截图的章节卡片显示 `placeholderSymbol`。
-  static func fullInfo(_ chapters: [ServerChapter], placeholderSymbol: String) -> [ChapterInfo.FullInfo] {
-    chapters
-      .sorted { $0.startSeconds < $1.startSeconds }
-      .map(ChapterInfo.init)
-      .map {
-        ChapterInfo.FullInfo(
-          chapterInfo: $0, imageSource: $0.imageURL.map { ImageSource(url: $0) }, systemImage: placeholderSymbol)
-      }
+  /// 各段已按起点排序，保留原文件的章节编号和截图。
+  static func fullInfo(
+    _ chapters: [ServerChapter], placeholderSymbol: String, segment: PlaybackTimeline.Segment? = nil
+  ) -> [ChapterInfo.FullInfo] {
+    chapters.map {
+      ChapterInfo.FullInfo(
+        chapterInfo: ChapterInfo($0), imageSource: $0.imageURL.map { ImageSource(url: $0) },
+        systemImage: placeholderSymbol, segment: segment)
+    }
   }
 }
 

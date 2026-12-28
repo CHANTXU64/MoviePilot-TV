@@ -245,7 +245,7 @@ enum PlaybackPosition {
 struct PlaybackTransition {
   enum Operation {
     case item
-    case part
+    case part(PlaybackSwitch.PartStart)
     case version
     case retry(attempted: Set<String>)
     case restore(PlaybackSwitch.ReturnTarget)
@@ -267,9 +267,9 @@ struct PlaybackTransition {
     let start: PlaybackStart = switch origin {
     case .manual: .resume(.part)
     case .automatic: .fixed(.carryOver(requested: 0))
-    case .seek(let time): .fixed(.partSeek(target: time.seconds))
+    case .seek(let time), .chapter(let time): .fixed(.partSeek(target: time.seconds))
     }
-    return Self(operation: .part, start: start)
+    return Self(operation: .part(origin), start: start)
   }
 
   static func reopen(_ position: PlaybackPosition) -> Self {
@@ -301,10 +301,12 @@ enum PlaybackSwitch {
   case restart(versionID: String?)
 
   /// 顺序连播不能跳过下一段的片头，菜单选段沿用该段的续播点，跨段拖动只采用指定的段内时间。
-  enum PartStart {
+  enum PartStart: Equatable {
     case automatic
     case manual
+    /// 拖动和自动生成的时间点只指定段内位置。真实章节还要求片源一致。
     case seek(Duration)
+    case chapter(Duration)
   }
 
   /// 最后一次出画的版本。连续手选还没出画时，位置和实测片长一起保留。
@@ -328,6 +330,8 @@ enum PlaybackSwitch {
     /// 后续段禁止自动试其他版本。手动换版失败后恢复原文件由 previous 独立决定。
     static func automatic(for playback: PreparedPlayback, attempted: Set<String> = []) -> Self {
       guard !playback.isAdditionalPart else { return .stop }
+      // 首段章节也只属于选定的剪辑，不能把章节起点带到备用版本。
+      if case .part(.chapter) = playback.transition.operation { return .stop }
       return .next(attempted: attempted.union([playback.versionSource.id]))
     }
   }
@@ -352,8 +356,10 @@ enum PlaybackSwitch {
   }
 
   var isPartSeek: Bool {
-    if case .part(_, .seek) = self { return true }
-    return false
+    switch self {
+    case .part(_, .seek), .part(_, .chapter): true
+    default: false
+    }
   }
 
   var isRestart: Bool {

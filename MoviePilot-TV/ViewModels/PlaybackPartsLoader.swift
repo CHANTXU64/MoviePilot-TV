@@ -260,9 +260,16 @@ extension PlaybackVersion {
     } else if item.partList.versionItemID != source.itemID || item.firstFileID != firstFileID {
       result.partList = .unresolved
     } else if !item.parts.isEmpty {
-      result.parts[0].select(firstSource)
+      selectFirstSource(in: &result.parts[0])
     }
     return result
+  }
+
+  private func selectFirstSource(in part: inout PlaybackPart, pending: PlaybackPart.Measurement? = nil) {
+    part.select(firstSource, measurement: pending)
+    if case .primary = firstFile {
+      part.chapterPreview = uniqueSourceID.map { .init(sourceID: $0, server: source.chapters) }
+    }
   }
 
   func firstPart(in item: ServerMediaItem, pending: PlaybackPart.Measurement? = nil) -> PlaybackPart? {
@@ -275,7 +282,7 @@ extension PlaybackVersion {
       guard file.id == id else { return nil }
       first = item.independentFirstPart.flatMap { $0.id == id ? $0 : nil } ?? file
     }
-    first.select(firstSource, measurement: pending)
+    selectFirstSource(in: &first, pending: pending)
     return first
   }
 }
@@ -356,6 +363,14 @@ extension PlaybackPlan {
   }
 }
 
+extension PlaybackPart {
+  /// 条目级章节只归未合并版本的文件。列表没带片源时，不能靠过滤后的版本数量判断。
+  func acceptsChapters(of file: PlaybackVersion) -> Bool {
+    if let expected = chapterPreview?.sourceID { return file.uniqueSourceID == expected }
+    return file.hasSingleSource && file.source.itemID == id
+  }
+}
+
 extension PreparedPlayback {
   /// 第一段才代表选定的版本。后续段有各自的取流条目，不能触发整部片的换版或遗忘。
   var isAdditionalPart: Bool { partIndex > 0 }
@@ -387,7 +402,7 @@ extension PreparedPlayback {
   }
 
   /// 同一版本内的时间轴和续播判断共用实测片长，即使离开该段时还不能写进度。
-  mutating func retainPartDurations(from previous: Self, measured: Double?) {
+  mutating func retainPartMetadata(from previous: Self, measured: Double?, embedded: [ServerChapter]?) {
     let measurement = previous.measurement(playerSeconds: measured)
     if previous.stream.item.id == stream.item.id {
       selectCurrentPartSource(measurement: measurement)
@@ -396,6 +411,14 @@ extension PreparedPlayback {
     if let index = previous.currentPartIndex, item.parts.indices.contains(index),
       item.parts[index].id == previous.item.parts[index].id {
       item.parts[index].select(previous.selectedFileSource, measurement: measurement)
+      let file = previous.stream.version
+      let preview = item.parts[index].acceptsChapters(of: file) ? item.parts[index].chapterPreview : nil
+      let server = PlaybackChapters.preferredServerList(file.source.chapters, duration: item.parts[index].runtimeSeconds) {
+        preview?.server ?? []
+      }
+      item.parts[index].chapterPreview = file.uniqueSourceID.map {
+        .init(sourceID: $0, server: server, embedded: embedded ?? preview?.embedded ?? [])
+      }
     }
     selectCurrentPartSource(measurement: nil)
   }
@@ -423,6 +446,9 @@ extension PreparedPlayback {
       }
       let stream = try await connection.prepareStream(for: item.parts[index].streamItem, version: .automatic)
       return (stream, version)
+    }
+    if case .chapter = start, !item.parts[index].acceptsChapters(of: next.version) {
+      throw PlaybackError.server("无法确认章节对应的片源，请先从分段菜单切换到该段")
     }
     // 单纯切段不算手选版本。
     var main = selected

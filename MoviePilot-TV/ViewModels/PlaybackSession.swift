@@ -493,7 +493,8 @@ final class PlaybackSession: Identifiable {
         let target = next.progressKey
         ended.apply(to: &next.item, for: target)
       }
-      next.retainPartDurations(from: prepared, measured: measured)
+      next.retainPartMetadata(
+        from: prepared, measured: measured, embedded: isPlayingSecondaryTitle ? nil : player?.chapters)
     default:
       break
     }
