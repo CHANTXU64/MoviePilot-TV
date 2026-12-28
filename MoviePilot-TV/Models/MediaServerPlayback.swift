@@ -1233,10 +1233,17 @@ nonisolated enum PlaybackChapters {
     chapters.contains { $0.isNavigable(duration: duration) } ? chapters : fallback()
   }
 
+  enum Scope: Equatable {
+    case file
+    case localPart
+    case timeline(numberOffset: Int)
+  }
+
   /// `embedded` 为 nil 表示播放器还没读完文件。
   static func resolve(
-    server: [ServerChapter], embedded: [ServerChapter]?, durationSeconds: Double?, numberOffset: Int? = nil
+    server: [ServerChapter], embedded: [ServerChapter]?, durationSeconds: Double?, scope: Scope = .file
   ) -> Resolution {
+    let numberOffset: Int? = if case .timeline(let offset) = scope { offset } else { nil }
     let duration = PlaybackDuration.valid(durationSeconds)
     let remote = usable(server, duration: duration)
     var chapters: [ServerChapter]
@@ -1248,7 +1255,7 @@ nonisolated enum PlaybackChapters {
         chapters = local
       } else if remote.count > 1 {
         chapters = remote
-      } else if numberOffset != nil, let only = remote.first ?? local.first {
+      } else if scope != .file, let only = remote.first ?? local.first {
         chapters = only.navigationStart == .zero ? generated(duration: duration) : []
         if chapters.isEmpty {
           chapters = [only]
@@ -1262,8 +1269,8 @@ nonisolated enum PlaybackChapters {
     } else {
       return .waitingForPlayer
     }
-    // 短分段和首章晚于段首的分段也要能从头跳入，不能让上一段的最后一章跨过分界。
-    if numberOffset != nil, chapters.first?.navigationStart != .zero {
+    // 整片列表需要每段的入口。只显示本段时，有章节才补段首。
+    if scope != .file, numberOffset != nil || !chapters.isEmpty, chapters.first?.navigationStart != .zero {
       chapters.insert(ServerChapter(name: nil, startSeconds: 0, isGenerated: true), at: 0)
     }
     return .chapters(chapters.enumerated().map { index, chapter in

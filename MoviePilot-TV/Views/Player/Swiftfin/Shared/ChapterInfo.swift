@@ -37,13 +37,14 @@ extension ChapterInfo {
         var displayTitle: String { chapterInfo.displayTitle + (titleSuffix ?? "") }
 
         struct ID: Hashable {
-            let partID: String?
+            let fileID: String
             let local: Duration
         }
 
-        var id: ID { ID(partID: partID, local: localStart) }
+        let id: ID
+        /// 只有整片时间轴上的卡片可以发起跨段跳转。本段卡片也有稳定的文件身份。
         let partID: String?
-        let localStart: Duration
+        var localStart: Duration { id.local }
         let imageSource: ImageSource?
         let preferredPosterDisplayType: PosterDisplayType = .landscape
         let systemImage: String
@@ -58,14 +59,15 @@ extension ChapterInfo {
             chapterInfo: ChapterInfo,
             imageSource: ImageSource? = nil,
             systemImage: String,
+            currentFileID: String,
             segment: PlaybackTimeline.Segment?,
             titleSuffix: String?
         ) {
             self.chapterInfo = chapterInfo
             self.titleSuffix = titleSuffix
+            self.id = ID(fileID: segment?.id ?? currentFileID, local: chapterInfo.startSeconds ?? .zero)
             self.partID = segment?.id
-            self.localStart = chapterInfo.startSeconds ?? .zero
-            self.startSeconds = (segment?.start ?? .zero) + localStart
+            self.startSeconds = (segment?.start ?? .zero) + id.local
             self.imageSource = imageSource
             self.systemImage = systemImage
         }

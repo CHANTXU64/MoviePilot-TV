@@ -348,39 +348,44 @@ final class MediaSession {
   /// 时间轴不完整时只呈现当前文件。其余分段只用已有元数据，不为章节提前取流。
   var chapters: PlaybackChapterList {
     guard let item = playbackItem else { return .chapters([]) }
-    let server = session.isPlayingSecondaryTitle ? [] : item.serverChapters
-    guard let timeline else {
-      switch PlaybackChapters.resolve(server: server, embedded: embeddedChapters, durationSeconds: runtime?.seconds) {
-      case .waitingForPlayer: return .loading
-      case .chapters(let list):
-        let number = timelinePartID == nil ? nil : item.activePartIndex + 1
-        return .chapters(ChapterInfo.fullInfo(list, placeholderSymbol: item.chapterPlaceholderSymbol, partNumber: number))
-      }
-    }
-
+    let timeline = self.timeline
     let language = TranslationHelper.currentLanguage
-    if let cached = item.chapterCache, cached.timeline == timeline,
+    if let timeline, let cached = item.chapterCache, cached.timeline == timeline,
       cached.embedded == embeddedChapters, cached.language == language {
       return .chapters(cached.list)
     }
+
+    let server = session.isPlayingSecondaryTitle ? [] : item.serverChapters
+    let selectedID = timelinePartID
+    // 首段列表返回前就用所选版本的条目号。Emby 合并版本时它可能与取流请求的主条目号不同。
+    let currentFileID = selectedID ?? session.playback.versionSource.itemID ?? session.playback.stream.item.id
+    let active = item.activePartIndex
+    let indices = timeline?.segments.indices ?? (active..<(active + 1))
     var result: [ChapterInfo.FullInfo] = []
-    for (index, segment) in timeline.segments.enumerated() {
-      let part = item.parts[index]
-      let current = index == timeline.index
-      let preview = !current || part.acceptsChapters(of: session.playback.stream.version) ? part.chapterPreview : nil
-      let duration = (segment.end - segment.start).seconds
+    for index in indices {
+      let current = index == active
+      let segment = timeline?.segments[index]
+      let duration = segment.map { ($0.end - $0.start).seconds } ?? runtime?.seconds
+      let part = selectedID == nil ? nil : item.parts[index]
+      let preview = part.flatMap { part in
+        !current || part.acceptsChapters(of: session.playback.stream.version) ? part.chapterPreview : nil
+      }
       let remote = PlaybackChapters.preferredServerList(current ? server : [], duration: duration) { preview?.server ?? [] }
       let embedded = current ? embeddedChapters ?? preview?.embedded : preview?.embedded ?? []
-      switch PlaybackChapters.resolve(
-        server: remote, embedded: embedded, durationSeconds: duration, numberOffset: result.count)
-      {
+      let scope: PlaybackChapters.Scope = if segment != nil {
+        .timeline(numberOffset: result.count)
+      } else {
+        part == nil ? .file : .localPart
+      }
+      switch PlaybackChapters.resolve(server: remote, embedded: embedded, durationSeconds: duration, scope: scope) {
       case .waitingForPlayer: return .loading
       case .chapters(let list):
         result += ChapterInfo.fullInfo(
-          list, placeholderSymbol: item.chapterPlaceholderSymbol, partNumber: index + 1, segment: segment)
+          list, placeholderSymbol: item.chapterPlaceholderSymbol, partNumber: part == nil ? nil : index + 1,
+          currentFileID: currentFileID, segment: segment)
       }
     }
-    item.chapterCache = (timeline, embeddedChapters, language, result)
+    if let timeline { item.chapterCache = (timeline, embeddedChapters, language, result) }
     return .chapters(result)
   }
 

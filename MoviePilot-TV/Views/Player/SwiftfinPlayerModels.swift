@@ -361,13 +361,14 @@ nonisolated struct ChapterInfo: Hashable {
 
   /// 各段已按起点排序，保留原文件的章节编号和截图。
   static func fullInfo(
-    _ chapters: [ServerChapter], placeholderSymbol: String, partNumber: Int?, segment: PlaybackTimeline.Segment? = nil
+    _ chapters: [ServerChapter], placeholderSymbol: String, partNumber: Int?,
+    currentFileID: String, segment: PlaybackTimeline.Segment?
   ) -> [ChapterInfo.FullInfo] {
     let suffix = partNumber.map { " · \(TranslationHelper.currentLanguage == .en ? "Part" : L10n.part) \($0)" }
     return chapters.map {
       ChapterInfo.FullInfo(
         chapterInfo: ChapterInfo($0), imageSource: $0.imageURL.map { ImageSource(url: $0) },
-        systemImage: placeholderSymbol, segment: segment, titleSuffix: suffix)
+        systemImage: placeholderSymbol, currentFileID: currentFileID, segment: segment, titleSuffix: suffix)
     }
   }
 }
