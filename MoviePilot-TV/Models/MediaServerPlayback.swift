@@ -122,10 +122,22 @@ nonisolated enum PlaybackDevice {
   }()
 }
 
-/// 直连媒体服务器共用的网络会话：不缓存、不存 Cookie，单个请求最多等 15 秒。
+/// 一轮播放面板的读取预算。只传给本轮使用的连接副本，不随通知、缓存连接或后台任务传给首屏。
+nonisolated struct PlaybackPanelRead: Sendable {
+  let deadline: ContinuousClock.Instant
+  init(timeout: Duration) { deadline = .now.advanced(by: timeout) }
+  var remaining: Duration { max(.zero, ContinuousClock.now.duration(to: deadline)) }
+  var requestTimeout: TimeInterval {
+    let parts = remaining.components
+    return max(0.001, Double(parts.seconds) + Double(parts.attoseconds) / 1e18)
+  }
+}
+
+/// 直连媒体服务器共用的网络会话：不缓存、不存 Cookie，单个请求默认最多等 15 秒。
 nonisolated enum MediaServerHTTP {
   /// 探测地址、用缓存连接发出的第一个请求所用的超时：地址失效时尽快改用其他地址，不等普通请求的 15 秒。
   static let quickTimeout: TimeInterval = 3
+
   /// 原站视频 401 的总等待上限，涵盖资源探测、会话重试和必要的重新登录。
   static let videoAuthorizationTimeout: TimeInterval = 20
   /// 内网、外网地址都连通时，排在前面的（内网）可以晚到这么久仍被选中（见 `PreferredReachability`）。

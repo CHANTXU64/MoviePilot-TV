@@ -26,7 +26,10 @@ struct MoviePlaybackPanel {
   private var noFiles: Bool { phase == .ready && options.isEmpty && unreadServers.isEmpty }
   var canPlay: Bool {
     guard !isRefreshing else { return false }
-    if let current { return current.playbackRestriction == nil }
+    if let current {
+      if current.isReadingDetails && selections[current.id]?.pick != nil { return false }
+      return current.playbackRestriction == nil
+    }
     return chosen == nil && !noFiles
   }
   var unverifiedPreferred: ServerFileRef? {
@@ -42,6 +45,9 @@ struct MoviePlaybackPanel {
   var showsFileRow: Bool {
     guard let current else { return false }
     return options.count > 1 || (!searching && (current.file.isPreferred || missingPreferred != nil))
+  }
+  var readingOtherFiles: Bool {
+    phase == .reading && options.contains { $0.isReadingDetails && $0.id != current?.id }
   }
   var offersRetry: Bool {
     isRefreshing || (!isLoading && phase != .reading && (unreadMessage != nil || needsReselection || missingPreferred != nil))
@@ -70,10 +76,12 @@ struct MoviePlaybackPanel {
       messages.append("没有读到\(unreadServers.map { "“\($0)”" }.joined(separator: "、"))上的文件")
     }
     if !partialServers.isEmpty {
-      messages.append("未能读取\(partialServers.map { "“\($0)”" }.joined(separator: "、"))上的全部文件")
+      messages.append("未能读取\(partialServers.map { "“\($0)”" }.joined(separator: "、"))上的全部文件信息")
     }
     if let current, current.details == nil {
       messages.append("未能读取当前文件信息，仍可直接播放")
+    } else if options.contains(where: { $0.details == nil }) {
+      messages.append("部分文件的版本和轨道未读全，请重新读取")
     }
     return messages.joined(separator: "。").nilIfBlank
   }
@@ -85,8 +93,8 @@ struct MoviePlaybackPanel {
   }
 
   mutating func load(_ list: MovieFileList?, header: MovieFileTarget? = nil, partial: Bool = false) {
-    // 首次打开逐份显示。主动重读期间保留上次的完整面板，成功后统一核对草稿。
-    if isRefreshing && partial { return }
+    // 重读时保留旧草稿直到有文件读完版本和轨道，不因其他服务器仍在查找而锁住已核实的文件。
+    if isRefreshing && partial && list?.options.contains(where: { $0.details != nil }) != true { return }
     guard var list else {
       searching = false
       verifying = []
@@ -284,7 +292,7 @@ struct MoviePlaybackSheet: View {
 
   private var fileControls: some View {
     VStack(alignment: .leading, spacing: 16) {
-      if panel.needsReselection || (current == nil && options.count > 1) {
+      if panel.needsReselection || (current == nil && !options.isEmpty) {
         if panel.needsReselection {
           Text("选中的文件已不可用，请重新选择文件或重新读取。").font(.caption)
         }
@@ -316,6 +324,8 @@ struct MoviePlaybackSheet: View {
         PlaybackFileLoading(message: "正在核对播放文件")
       } else if let current, panel.verifying.contains(current.id.server), options.count > 1 || panel.preferred != nil {
         PlaybackFileLoading(message: "正在核对首选文件")
+      } else if panel.readingOtherFiles && current?.isReadingDetails != true {
+        PlaybackFileLoading(message: "正在读取其他文件的版本和轨道")
       } else if let message = panel.unreadMessage {
         Text(message).font(.caption).foregroundStyle(.secondary)
       }

@@ -256,6 +256,7 @@ private struct EpisodeBrowser: View {
   @State private var focusRestore = PlaybackFocusRestore<EpisodeRowFocus>()
   /// 打开着单集面板的那一集。面板由本行弹出，内容随本行的播放状态和试看进度实时变化。
   @State private var panelEpisode: MoviePilotEpisode?
+  @State private var panelRead: PlaybackPanelRead?
   /// 起播时的复核只找到了按号候选，等全屏准备界面退场后再展示。
   @State private var pendingConfirmation: (
     episode: MoviePilotEpisode, context: EpisodePlaybackContext, availability: EpisodeAvailability,
@@ -304,6 +305,8 @@ private struct EpisodeBrowser: View {
     /// 重查期间沿用上次的结果，按钮显示加载中，焦点不跳。
     var isRefreshing = false
     var isSearching = false
+    var pendingDestinations: Set<PlaybackServer.Destination> = []
+    var incompleteServers: [String] = []
     /// 上次查询用的重试次数：重试次数变大时强制重读服务器。
     var retry = 0
   }
@@ -414,6 +417,11 @@ private struct EpisodeBrowser: View {
   }
 
   /// 换到 `hint` 那一季，集列表到了打开那一集的面板。
+  private func presentEpisode(_ episode: MoviePilotEpisode) {
+    panelRead = apiService.sessionScope.playbackCoordinator.beginPanelRead()
+    panelEpisode = episode
+  }
+
   private func openPanel(_ hint: EpisodeRowHint) {
     if seasonNumber != hint.season { group.selectedSeason = hint.season }
     pendingPanel = hint
@@ -424,7 +432,7 @@ private struct EpisodeBrowser: View {
     guard let hint = pendingPanel, case .loaded(let episodes) = group.episodeStates[hint.season] else { return }
     // 集列表到了：找得到就打开，找不到（列表变了）就作罢，不留着等以后突然弹出来。
     pendingPanel = nil
-    if let episode = hint.episode(in: episodes) { panelEpisode = episode }
+    if let episode = hint.episode(in: episodes) { presentEpisode(episode) }
   }
 
   /// 本行要停的那一集（提示指向的、在当前显示的季里的那一集）。
@@ -608,12 +616,19 @@ private struct EpisodeBrowser: View {
     .onChange(of: cannotReportSeason, initial: true) { _, cannotReport in
       onCannotReportSeasonChange?(cannotReport)
     }
-    .onChange(of: panelEpisode) { _, episode in
+    .onChange(of: panelEpisode) { previous, episode in
       group.checkedEpisode = nil
-      guard let episode, entry(for: episode)?.offersPlayback != true,
-        currentAvailability(season: episode.seasonNumber)?.canSupplementEpisodes == true else { return }
-      group.checkedEpisode = episode
-      group.availabilityUpdates += 1
+      if let episode {
+        if entry(for: episode)?.offersPlayback != true,
+          currentAvailability(season: episode.seasonNumber)?.canSupplementEpisodes == true {
+          group.checkedEpisode = episode
+        }
+        // 打开面板才补查全部副本。关掉时取消仍在进行的补查，卡片恢复自己的时限。
+        group.availabilityUpdates += 1
+      } else if let previous, let state = currentAvailability(season: previous.seasonNumber),
+        state.isSearching || state.isRefreshing {
+        group.availabilityUpdates += 1
+      }
     }
     .sheet(item: $panelEpisode, onDismiss: runAfterPanelDismiss) { episode in
       panel(for: episode)
@@ -1056,7 +1071,7 @@ private struct EpisodeBrowser: View {
     if entry(for: episode)?.primaryAction == .play {
       play(episode, accepting: .confirmedOnly)
     } else {
-      panelEpisode = episode
+      presentEpisode(episode)
     }
   }
 
@@ -1064,7 +1079,7 @@ private struct EpisodeBrowser: View {
   private func playPause(_ episode: MoviePilotEpisode) {
     switch entry(for: episode)?.playPauseAction {
     case .play: play(episode, accepting: .confirmedOnly)
-    case .openPanel: panelEpisode = episode
+    case .openPanel: presentEpisode(episode)
     case .explain(let message): notificationManager.show(message: message, type: .info)
     case nil: break
     }
@@ -1075,7 +1090,7 @@ private struct EpisodeBrowser: View {
     case .play: play(episode, accepting: .confirmedOnly)
     case .startTrial: startTrial(episode)
     case .cancelTrial(let id): cancelTrial(id)
-    case .details: panelEpisode = episode
+    case .details: presentEpisode(episode)
     }
   }
 
@@ -1098,6 +1113,7 @@ private struct EpisodeBrowser: View {
       startTrial(episode)
     case .cancelTrial(let id): cancelTrial(id)
     case .recheck:
+      panelRead = apiService.sessionScope.playbackCoordinator.beginPanelRead()
       group.checkedEpisode = episode
       retryAvailability(season: episode.seasonNumber)
     case .trialUnavailable: break
@@ -1153,7 +1169,7 @@ private struct EpisodeBrowser: View {
       state.candidates[id] = pending.candidates
       group.availability[episode.seasonNumber] = state
     }
-    panelEpisode = episode
+    presentEpisode(episode)
   }
 
   /// 发起试看（面板和长按菜单都从这里发起，面板已经关了）。结果显示在卡片上；卡片上看不出结果时（比如这一季已有订阅）
@@ -1215,12 +1231,14 @@ private struct EpisodeBrowser: View {
       entry: entry,
       isCancellingTrial: entry.trial.subscriptionID.map(cancellingTrials.contains) ?? false,
       isRechecking: availability?.isRefreshing == true, isSearching: availability?.isSearching == true,
-      retry: availability?.retry ?? 0,
+      pendingDestinations: availability?.pendingDestinations ?? [],
+      incompleteServers: availability?.incompleteServers ?? [], retry: availability?.retry ?? 0,
       candidates: candidates, episodeNumbers: numbers,
+      onSelectFile: { panelRead = apiService.sessionScope.playbackCoordinator.beginPanelRead() },
       loadFile: { file in
         guard let playback, let context = playbackContext(playback) else { return nil }
         return await apiService.sessionScope.playbackCoordinator.episodeFileDetails(
-          for: episode, context: context, candidate: file)
+          for: episode, context: context, candidate: file, panel: panelRead)
       },
       onRemember: { file in
         guard let playback, let context = playbackContext(playback) else { throw PlaybackError.notFound }
@@ -1292,8 +1310,14 @@ private struct EpisodeBrowser: View {
     else { return }
     let previous = currentAvailability(season: request.season)
     let forceRefresh = request.retry > (previous?.retry ?? 0)
+    let panel = panelEpisode.flatMap { episodes.contains($0) ? $0 : nil }
+    if panel != nil, panelRead?.remaining == .zero {
+      // 面板长期停留时，试看入库或证据更新触发的是新一轮读取。
+      panelRead = apiService.sessionScope.playbackCoordinator.beginPanelRead()
+    }
     var pending = previous ?? SeasonAvailability(source: request.source)
-    pending.isRefreshing = previous?.results != nil
+    pending.isRefreshing = previous?.results != nil && (panel == nil || forceRefresh)
+    pending.isSearching = panel != nil
     group.availability[request.season] = pending
     let readyBeforeCheck = trial.readyEpisodes(among: episodes.compactMap(trialKey(for:)))
     func publish(_ lookup: EpisodePlaybackLookup?, partial: Bool) {
@@ -1304,7 +1328,12 @@ private struct EpisodeBrowser: View {
         let results = lookup.availability
         state.results = Dictionary(zip(episodes.map(\.id), results), uniquingKeysWith: { first, _ in first })
         state.combinedLabels = lookup.combinedLabels
-        state.candidates = lookup.candidates
+        state.pendingDestinations = lookup.pendingDestinations
+        state.candidates = lookup.keepingPending(from: previous?.candidates ?? [:])
+        state.incompleteServers = lookup.incompleteServers
+        if let id = panel?.tmdbEpisodeID, let server = lookup.missingParts[id], !state.incompleteServers.contains(server) {
+          state.incompleteServers.append(server)
+        }
         state.canSupplementEpisodes = lookup.canSupplementEpisodes
         state.serverRuntimes = Dictionary(
           zip(episodes.map(\.id), lookup.serverRuntimeSeconds).compactMap { id, seconds in seconds.map { (id, $0) } },
@@ -1327,10 +1356,13 @@ private struct EpisodeBrowser: View {
     }
     let lookup = await apiService.sessionScope.playbackCoordinator.episodePlaybackLookup(
       for: episodes, context: context, forceRefresh: forceRefresh,
-      checking: group.checkedEpisode.flatMap { episodes.contains($0) ? $0 : nil }) { update in
-        guard !pending.isRefreshing else { return }
-        publish(update, partial: true)
+      checking: group.checkedEpisode.flatMap { episodes.contains($0) ? $0 : nil }, panel: panel == nil ? nil : panelRead
+    ) { update in
+      if previous?.results != nil {
+        guard let id = panel?.tmdbEpisodeID, update.candidates[id]?.isEmpty == false else { return }
       }
+      publish(update, partial: true)
+    }
     publish(lookup, partial: false)
   }
 

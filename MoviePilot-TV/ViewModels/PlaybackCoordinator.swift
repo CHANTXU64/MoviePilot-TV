@@ -473,6 +473,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 设置页「播放」里的应用内播放开关。
   private let isEnabledInSettings: () -> Bool
   private let movieFilesWait: Duration
+  /// 面板可以边读边选，补全文件和轨道的时限不影响首屏和实际起播。
+  private let panelReadTimeout: Duration
 
   init(
     apiService: APIService, mediaServerSession: URLSession = MediaServerHTTP.sharedSession,
@@ -482,9 +484,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     // 多等几秒：重查间隔按 `now()` 从一轮开始算，到点时不能刚好被它挡住。
     lookupRetryDelay: Duration = .seconds(EpisodeResolver.lookupRoundRetryInterval + 5),
     prewarmTiming: PlaybackPrewarmTiming = PlaybackPrewarmTiming(), movieFilesWait: Duration = .seconds(10),
+    panelReadTimeout: Duration = .seconds(30),
     now: @escaping () -> Date = Date.init
   ) {
     self.movieFilesWait = movieFilesWait
+    self.panelReadTimeout = panelReadTimeout
     self.isEnabledInSettings = isEnabledInSettings
     let pool = PlaybackServerPool(apiService: apiService, mediaServerSession: mediaServerSession, now: now)
     serverPool = pool
@@ -1062,22 +1066,31 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       for: episodes, context: context, forceRefresh: forceRefresh)
   }
 
+  func beginPanelRead() -> PlaybackPanelRead { PlaybackPanelRead(timeout: panelReadTimeout) }
+
   /// 同 `episodeAvailability`，另外带回能播的集在服务器上的文件时长和观看进度。
   func episodePlaybackLookup(
     for episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, forceRefresh: Bool = false,
-    checking target: MoviePilotEpisode? = nil, onUpdate: (@MainActor (EpisodePlaybackLookup) -> Void)? = nil
+    checking target: MoviePilotEpisode? = nil, panel: PlaybackPanelRead? = nil,
+    onUpdate: (@MainActor (EpisodePlaybackLookup) -> Void)? = nil
   ) async -> EpisodePlaybackLookup? {
     guard scope.canContinue, allowsPlayback else { return nil }
     return await episodeResolver.episodePlaybackLookup(
-      for: episodes, context: context, forceRefresh: forceRefresh, checking: target, onUpdate: onUpdate)
+      for: episodes, context: context, forceRefresh: forceRefresh, checking: target,
+      panel: panel, onUpdate: onUpdate)
   }
 
   /// 单集面板显示的文件信息，见 `EpisodeResolver.episodeFileDetails`。
   func episodeFileDetails(
-    for episode: MoviePilotEpisode, context: EpisodePlaybackContext, candidate: EpisodeFileCandidate? = nil
+    for episode: MoviePilotEpisode, context: EpisodePlaybackContext, candidate: EpisodeFileCandidate? = nil,
+    panel: PlaybackPanelRead? = nil
   ) async -> EpisodeFileDetails? {
     guard scope.canContinue, allowsPlayback else { return nil }
-    return await episodeResolver.episodeFileDetails(for: episode, context: context, candidate: candidate)
+    let panel = panel ?? beginPanelRead()
+    guard panel.remaining > .zero else { return nil }
+    return await PlaybackMetadataLookup.withinTimeout(panel.remaining) {
+      await self.episodeResolver.episodeFileDetails(for: episode, context: context, candidate: candidate, panel: panel)
+    }
   }
 
   func setRemembered(
@@ -1132,9 +1145,6 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   // MARK: - 电影的几份文件
 
-  /// 首份文件出现后，面板继续补齐其他服务器和轨道。首屏只等要恢复的那份。
-  private static let otherServersPanelWait: Duration = .seconds(3)
-
   enum HeaderAvailability {
     case available(MediaServerItemRef?)
     case retryable, rechecking, unavailable
@@ -1174,10 +1184,13 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     for target: PlaybackTarget, workTMDBID: Int?, header: MovieFileTarget? = nil,
     onUpdate: (@MainActor (MovieFileList) -> Void)? = nil
   ) async -> MovieFileList? {
-    await readMovieFiles(target, panel: MoviePanelRead(workTMDBID: workTMDBID, header: header, onUpdate: onUpdate))?.list
+    let panel = MoviePanelRead(
+      read: beginPanelRead(), workTMDBID: workTMDBID, header: header, onUpdate: onUpdate)
+    return await readMovieFiles(target, panel: panel)?.list
   }
 
   private struct MoviePanelRead {
+    let read: PlaybackPanelRead
     let workTMDBID: Int?
     let header: MovieFileTarget?
     let onUpdate: (@MainActor (MovieFileList) -> Void)?
@@ -1196,7 +1209,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     onDecision: MovieDecisionHandler? = nil
   ) async -> (list: MovieFileList, resumed: MovieFile?)? {
     guard scope.canContinue, allowsPlayback else { return nil }
-    await reporter.waitForQueued(atMost: Self.pendingReportWait)
+    await reporter.waitForQueued(atMost: min(Self.pendingReportWait, panel?.read.remaining ?? Self.pendingReportWait))
     let read = reporter.progressRead
     // 首份命中只在这一轮目录内开放入口。换目录重算或整轮失败时撤销临时结果。
     var opened = false
@@ -1205,7 +1218,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       opened = false
       onAvailability?(.rechecking)
     }
-    let result: (MovieFileList, MovieFile?)? = try? await serverPool.withCatalog { catalog in
+    let result: (MovieFileList, MovieFile?)? = try? await serverPool.withCatalog(panel: panel?.read) { catalog in
       retract()
       guard let lookup = try LibraryLookup(target, in: catalog), !lookup.servers.isEmpty,
         let api = self.apiService else { return nil }
@@ -1245,7 +1258,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
             if list.searching.isEmpty, firstFiles.result == nil { firstFiles.complete(with: .success(())) }
           }
           let records = saved.filter { $0.file.server == server.name }
-          let (found, connection) = try await self.serverPool.withConnection(to: server) { connection in
+          let (found, connection) = try await self.serverPool.withConnection(to: server, panel: panel?.read) { connection in
             let found = try await self.libraryItems(lookup, catalog: catalog, includingMediaSources: true, on: connection)
             return (found, connection)
           }
@@ -1291,7 +1304,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
               }
             }
             if copies.contains(where: { $0.hasMultipleParts || $0.partList == .unverified }) {
-              group.addTask { .parts(try await read.includingParts(copies, on: connection)) }
+              group.addTask {
+                .parts(try await read.includingParts(
+                  copies, on: connection, budget: panel?.read.remaining ?? .seconds(MediaServerHTTP.quickTimeout)))
+              }
             }
             if let panel {
               let current = list.automatic(in: list.options, header: panel.header)?.id
@@ -1321,6 +1337,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
                 }
               case .parts(let items):
                 for (index, item) in items.enumerated() { list.servers[position].options[index].file.item = item }
+                list.servers[position].incompleteDetails = items.contains(where: \.needsPartRetry)
               case .details(let index, let details):
                 list.servers[position].options[index].details = details
                 list.servers[position].options[index].isReadingDetails = false
@@ -1338,20 +1355,19 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         }
       }
       defer { reads.forEach { $0.task.cancel() } }
-      let finished = await PlaybackMetadataLookup.withinTimeout(self.movieFilesWait) { () -> Bool? in
-        guard (try? await firstFiles.wait()) != nil else { return nil }
+      let limit = panel?.read.remaining ?? self.movieFilesWait
+      let finished = await PlaybackMetadataLookup.withinTimeout(limit) { () -> Bool? in
         if panel != nil {
-          _ = await PlaybackMetadataLookup.withinTimeout(Self.otherServersPanelWait) { () -> Bool? in
-            for attempt in reads { _ = try? await attempt.completion.wait() }
-            return true
-          }
+          for attempt in reads { _ = try? await attempt.completion.wait() }
+          return true
         }
+        guard (try? await firstFiles.wait()) != nil else { return nil }
         for record in saved {
           guard let index = lookup.servers.firstIndex(where: { $0.name == record.file.server }) else { continue }
           _ = try? await reads[index].completion.wait()
           if list.servers[index].options.contains(where: { record.matches($0.file) }) { return true }
         }
-        guard panel == nil, let firstIndex = lookup.servers.firstIndex(where: { $0.name == list.firstServer }) else { return true }
+        guard let firstIndex = lookup.servers.firstIndex(where: { $0.name == list.firstServer }) else { return true }
         // 回前台时先复核按钮上正在续播的文件。它已不可用时才按首份命中重新选择。
         var current: MovieFile?
         if let resuming, let index = lookup.servers.firstIndex(where: { $0.destination == resuming.destination }) {
@@ -1376,9 +1392,14 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       }
       try self.scope.check()
       for (index, attempt) in reads.enumerated() {
-        if case .failure(let error) = attempt.completion.result {
+        switch attempt.completion.result {
+        case .failure(let error):
           try PlaybackServerPool.rethrowIfInterrupted(error)
           Logger.warning("[Playback] 读电影文件失败（\(lookup.servers[index].name)）：\(PlaybackError.message(for: error))")
+          fallthrough
+        case nil:
+          if panel != nil { list.servers[index].incompleteDetails = true }
+        case .success: break
         }
         for row in list.servers[index].options.indices { list.servers[index].options[row].isReadingDetails = false }
       }
@@ -1570,14 +1591,16 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       expected.accepts(item, strict: strict) && (expected.kind != .movie || (item.hasFile && item.id.nilIfBlank != nil))
     }
     var searchFailure: Error?
+    var incomplete = false
     // 这条连接不支持按外部编号搜索时只用 MoviePilot 给的 ID 兜底，不猜。
     if connection.capabilities.contains(.externalIDSearch) {
       switch try await serverPool.recovering({
-        try await connection.items(matching: expected, includingMediaSources: includingMediaSources)
+        try await connection.searchItems(matching: expected, includingMediaSources: includingMediaSources)
       }) {
-      case .success(let items):
-        let accepted = items.filter { accepts($0, strict: true) }
-        if !accepted.isEmpty { return (accepted, false) }
+      case .success(let page):
+        let accepted = page.items.filter { accepts($0, strict: true) }
+        if !accepted.isEmpty { return (accepted, page.hasMore) }
+        incomplete = page.hasMore
       case .failure(let error):
         searchFailure = error
       }
@@ -1585,14 +1608,14 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     let policy = catalog.itemIDPolicy(on: connection.serverName, owner: owner, origin: origin)
     guard let strictness = policy.strictness(on: connection.serverName, owner: owner, expected: expected) else {
       if let searchFailure { throw searchFailure }
-      return ([], false)
+      return ([], incomplete)
     }
     switch try await serverPool.recovering({ try await connection.item(id: itemID, timeout: MediaServerHTTP.quickTimeout) }) {
     case .success(let item?) where accepts(item, strict: strictness):
-      return ([item], searchFailure != nil)
+      return ([item], incomplete || searchFailure != nil)
     case .success:
       if let searchFailure { throw searchFailure }
-      return ([], false)
+      return ([], incomplete)
     case .failure(let error):
       throw searchFailure ?? error
     }

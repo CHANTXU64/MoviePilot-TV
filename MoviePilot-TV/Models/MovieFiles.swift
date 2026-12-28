@@ -134,6 +134,8 @@ nonisolated struct MovieFileList: Equatable, Sendable {
     var options: [MovieFileOption]
     /// 服务器没返回，或按外部编号搜索失败，只读到了入库 ID 对应的文件。
     let incomplete: Bool
+    /// 分卷、归属或轨道超时不影响已核实的文件清单，不能因此补回已删除的旧文件。
+    var incompleteDetails = false
   }
 
   var servers: [ServerRead]
@@ -181,7 +183,7 @@ nonisolated struct MovieFileList: Equatable, Sendable {
     return MovieFile.defaultIndex(in: copies.map(\.file)).map { copies[$0] }
   }
   var unreadServers: [String] { servers.filter { $0.incomplete && $0.options.isEmpty }.map(\.name) }
-  var partialServers: [String] { servers.filter { $0.incomplete && !$0.options.isEmpty }.map(\.name) }
+  var partialServers: [String] { servers.filter { ($0.incomplete || $0.incompleteDetails) && !$0.options.isEmpty }.map(\.name) }
   var options: [MovieFileOption] { keepingUnread(from: []) }
 
   /// 按目录顺序补回未能核对的文件。新读到的同号文件始终覆盖旧值，换地址或换账号后不沿用。

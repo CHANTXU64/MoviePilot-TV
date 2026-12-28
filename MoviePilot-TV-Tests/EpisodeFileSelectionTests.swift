@@ -464,6 +464,42 @@ final class EpisodeFileSelectionTests: XCTestCase {
     XCTAssertEqual(EpisodeActionSheet.panel(for: entry, chosen: nil, current: nil), entry.panel)
   }
 
+  func testRecheckingKeepsChosenFileAndItsTracksWhileOnlyOtherServerHasReturned() async throws {
+    let details = selection([try remux()]).details
+    func file(_ id: ServerFileRef) -> EpisodeFileCandidate {
+      .init(id: id, destination: .init(), series: 100, episode: 101,
+            item: ServerMediaItem(id: id.itemID, kind: .episode), coverage: [], match: nil, remembered: false)
+    }
+    let chosen = file(details.file)
+    let first = file(.init(server: "other", itemID: "first"))
+    let original = EpisodePanelFile(.init(episode: 101, candidate: chosen, availability: .playable(server: "emby")))
+    await original.load { _ in details }
+    var edited = try XCTUnwrap(original.selection)
+    edited.selectAudio(try XCTUnwrap(edited.audioTracks.last).id)
+    edited.selectSubtitle(.track(try XCTUnwrap(edited.subtitleTracks.last).id))
+    original.update(edited)
+    let pick = try XCTUnwrap(edited.pick)
+
+    var result = EpisodePlaybackLookup(availability: [.playable(server: "other")], serverRuntimeSeconds: [nil],
+      candidates: [101: [first]], pendingDestinations: [chosen.destination])
+    let previous = [101: [first, chosen]]
+    let files = try XCTUnwrap(result.keepingPending(from: previous)[101])
+    XCTAssertEqual(files, [first, chosen])
+    let retained = try XCTUnwrap(files.first(where: chosen.stillMatches))
+    let entry = EpisodeEntry(availability: result.availability.first)
+    XCTAssertTrue(EpisodeActionSheet.panel(for: entry, chosen: chosen, current: retained).buttons.contains(.play))
+    let request = EpisodePanelFile.Request(episode: 101, candidate: retained, availability: entry.availability, retry: 1)
+    XCTAssertEqual(request.retainingDraft(from: original.request, pending: result.pendingDestinations), original.request)
+    result.pendingDestinations = []
+    XCTAssertEqual(result.keepingPending(from: previous)[101], [first], "旧服务器确认缺失后不能补回文件")
+    result.pendingDestinations = [.init()]
+    XCTAssertEqual(result.keepingPending(from: previous)[101], [first], "同名服务器更换后不能补回旧文件")
+    let fresh = EpisodePanelFile(request.retainingDraft(from: original.request, pending: []))
+    XCTAssertNotEqual(fresh.request, original.request)
+    await fresh.load(preserving: original) { _ in details }
+    XCTAssertEqual(fresh.selection?.pick, pick)
+  }
+
   func testRecheckingOnlyRestoresTheDraftForTheSameFileAndTracks() async throws {
     let firstSource = try remux()
     let details = selection([firstSource, try remux(id: "b")]).details

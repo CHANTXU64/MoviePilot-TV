@@ -519,6 +519,26 @@ nonisolated struct EpisodePlaybackLookup: Equatable, Sendable {
   var watchProgress: [Double?] = []
   var combinedLabels: [String: String] = [:]
   var candidates: [Int: [EpisodeFileCandidate]] = [:]
+  var pendingDestinations: Set<PlaybackServer.Destination> = []
+
+  var missingParts: [Int: String] = [:]
+
+  /// 本轮同一服务器尚无结果或读取失败时保留上次的文件，确认缺失或服务器被替换后就不再沿用。
+  func keepingPending(from previous: [Int: [EpisodeFileCandidate]]) -> [Int: [EpisodeFileCandidate]] {
+    guard !pendingDestinations.isEmpty else { return candidates }
+    var result = candidates
+    for (id, old) in previous {
+      for file in old where pendingDestinations.contains(file.destination) {
+        if result[id]?.contains(where: { $0.id == file.id }) != true {
+          result[id, default: []].append(file)
+        }
+      }
+    }
+    return result
+  }
+
+  /// 即使已有可播副本，也要让单集面板能重读其他未查全的服务器。
+  var incompleteServers: [String] = []
   var canSupplementEpisodes = false
 
   /// 只在本季的显示编号中说明已核实的覆盖范围。不能把离散集号连成区间。

@@ -228,6 +228,31 @@ final class MovieFilesTests: XCTestCase {
     XCTAssertFalse(try XCTUnwrap(panel.current).file.isPreferred)
   }
 
+  func testMovieRetryLetsUserSwitchReadyFilesWhileOtherServerIsPending() throws {
+    let a = file("a")
+    let b = file("b")
+    func ready(_ file: MovieFile) -> MovieFileOption {
+      let details = EpisodeFileDetails(
+        file: file.id, sources: [ServerMediaSource(id: "v")],
+        defaultChoice: .init(index: 0, role: .regular, reason: .serverOrder), settings: .init(), memory: .init())
+      return MovieFileOption(file: file, details: details)
+    }
+    var panel = MoviePlaybackPanel()
+    panel.load(list([ready(a), .init(file: b, details: nil)]))
+    XCTAssertTrue(panel.offersRetry)
+    panel.beginRefresh()
+    var partial = list([ready(a), ready(b)], unread: ["乙"])
+    partial.searching = [try XCTUnwrap(partial.servers.first?.destination)]
+    panel.load(partial, partial: true)
+    XCTAssertTrue(panel.searching)
+    XCTAssertTrue(panel.canPlay)
+    panel.choose(b)
+    XCTAssertEqual(panel.choice?.file.id, b.id)
+    panel.load(list([ready(a), ready(b)]))
+    XCTAssertEqual(panel.current?.id, b.id)
+    XCTAssertFalse(panel.offersRetry)
+  }
+
   func testMoviePanelDistinguishesMissingFilesFromUnavailableDetails() {
     var panel = MoviePlaybackPanel()
     XCTAssertTrue(panel.canPlay)

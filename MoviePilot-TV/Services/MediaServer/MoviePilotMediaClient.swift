@@ -221,6 +221,7 @@ struct MoviePilotMediaClient: Sendable {
   // 详情含远端观看记录，只覆盖聚焦到按下播放这一小段时间，不因反复聚焦而续期。
   static let detailTTL: TimeInterval = 15
   static let seasonConcurrency = 4
+  var panelRead: PlaybackPanelRead?
   let server: PlaybackServer
   let scope: PlaybackScope
   let validate: @MainActor @Sendable () throws -> Void
@@ -261,7 +262,7 @@ struct MoviePilotMediaClient: Sendable {
     let endpoint = try relativeBackendEndpoint(
       path: path, params: params.merging(["server": server.name, "itemid": itemID]) { _, value in value })
     return try await scope.withAPI { api in
-      let data = try await api.bearerRequest(semantics: semantics, timeoutInterval: timeout) {
+      let data = try await api.bearerRequest(semantics: semantics, timeoutInterval: panelRead?.requestTimeout ?? timeout) {
         try check()
         return endpoint
       }
@@ -440,7 +441,7 @@ struct MoviePilotMediaClient: Sendable {
       parts.percentEncodedPath += "/\(segment)/\(number)"
       guard let endpoint = parts.string else { throw APIError.invalidURL }
       return try await scope.withAPI { api in
-        let data = try await api.bearerRequest(semantics: .freshRead) {
+        let data = try await api.bearerRequest(semantics: .freshRead, timeoutInterval: panelRead?.requestTimeout) {
           try checkSeasonMapAccess()
           return endpoint
         }

@@ -21,7 +21,7 @@ struct MoviePilotConnector: Sendable {
 }
 
 struct MoviePilotServerConnection: MediaServerConnection {
-  let client: MoviePilotMediaClient
+  var client: MoviePilotMediaClient
   let reportingIdentity: PlaybackReportingIdentity
   let stream: MoviePilotConnector.StreamLoader?
   var additionalPartsCache: AdditionalPartsCachePolicy { .derivedFromItem }
@@ -43,9 +43,9 @@ struct MoviePilotServerConnection: MediaServerConnection {
 
   func items(ids: [String]) async throws -> [ServerMediaItem] { [] }
 
-  func items(
+  func searchItems(
     matching expected: LibraryItemExpectation, includingMediaSources: Bool
-  ) async throws -> [ServerMediaItem] { [] }
+  ) async throws -> ServerItemSearch { .init() }
 
   func episodes(seriesID: String) async throws -> ServerEpisodeRead {
     try await client.episodes(seriesID: seriesID)

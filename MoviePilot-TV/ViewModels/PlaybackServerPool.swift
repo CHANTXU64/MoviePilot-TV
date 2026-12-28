@@ -794,11 +794,22 @@ final class PlaybackServerPool {
   /// 目录决定候选顺序、ID 核对规则和每台服务器的连接。它变了就丢弃整轮读取，最多用新目录再算一次。
   /// 此处只接受读取和准备工作，媒体库刷新等写操作不给整轮重放。
   func withCatalog<T>(
-    startingAt initial: PlaybackServerCatalog? = nil, policy: ReadPolicy = .lookup,
+    startingAt initial: PlaybackServerCatalog? = nil, policy: ReadPolicy = .lookup, panel: PlaybackPanelRead? = nil,
     _ read: (PlaybackServerCatalog) async throws -> T
   ) async throws -> T {
     let first: PlaybackServerCatalog
-    if let initial { first = initial } else { first = try await catalog() }
+    if let initial {
+      first = initial
+    } else if let panel {
+      let result: Result<PlaybackServerCatalog, Error>? = await PlaybackMetadataLookup.withinTimeout(panel.remaining) {
+        do { return .success(try await self.catalog()) } catch { return .failure(error) }
+      }
+      try scope.check()
+      guard let result else { throw PlaybackError.episodeUnavailable("读取媒体服务器超时，请重新读取") }
+      first = try result.get()
+    } else {
+      first = try await catalog()
+    }
     let user = scope.apiService?.currentUserName
     func attempt(_ catalog: PlaybackServerCatalog, recheckIDs: Bool = false) async throws -> T {
       try checkCatalogUnchanged(catalog)
@@ -903,13 +914,34 @@ final class PlaybackServerPool {
 
   /// 单台服务器只在原身份内重探地址。401 发现目录已变时，由目录读取者重建整个决策。
   func withConnection<T>(
-    to server: PlaybackServer, _ body: (any MediaServerConnection) async throws -> T
+    to server: PlaybackServer, panel: PlaybackPanelRead? = nil,
+    _ body: (any MediaServerConnection) async throws -> T
   ) async throws -> T {
     let original = try target(for: server)
     let snapshot = scope.catalog
+    // 连接池里始终是普通连接。只有缓存地址确实有备用地址时才缩短首次定位，重探后用本轮剩余时间。
+    func attempt(forceRefresh: Bool = false) async throws -> T {
+      let key = ConnectionKey(identity: original.connectionID, restrictedAddresses: nil)
+      let checkAddress = panel != nil && !forceRefresh && original.delegatedConnection == nil
+        && (original.configuration.config?.candidateBaseURLs.count ?? 0) > 1
+        && connections.cachedValue(for: key) != nil
+      return try await execute(on: original, forceRefresh: forceRefresh) { connection in
+        guard let panel else { return try await body(connection) }
+        if var direct = connection as? EmbyServerConnection {
+          direct.client.panelRead = panel
+          direct.client.checkingCachedAddress = checkAddress
+          return try await body(direct)
+        }
+        if var proxy = connection as? MoviePilotServerConnection {
+          proxy.client.panelRead = panel
+          return try await body(proxy)
+        }
+        return try await body(connection)
+      }
+    }
     if original.delegatedConnection != nil {
       do {
-        return try await execute(on: original, body)
+        return try await attempt()
       } catch let error as MediaServerError where error.reason.isServerWide || error.reason == .forbidden {
         guard isCurrent(server) else { throw CatalogChange.superseded }
         targets[server.name]?.nextCheckAt = nextConnectionCheck(for: server.name, after: error)
@@ -919,9 +951,9 @@ final class PlaybackServerPool {
     }
     do {
       do {
-        return try await execute(on: original, body)
+        return try await attempt()
       } catch let error as MediaServerError where error.reason == .unreachable {
-        return try await execute(on: original, forceRefresh: true, body)
+        return try await attempt(forceRefresh: true)
       }
     } catch var failure as MediaServerError where failure.reason == .certificate {
       let addresses = original.configuration.config?.candidateBaseURLs ?? []

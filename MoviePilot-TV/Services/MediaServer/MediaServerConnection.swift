@@ -59,6 +59,12 @@ nonisolated struct ServerEpisodeRead: Sendable {
   }
 }
 
+/// 已返回的副本和后续页的读取状态。只有主动翻页的面板才把未读全作为重试提示。
+nonisolated struct ServerItemSearch: Sendable {
+  var items: [ServerMediaItem] = []
+  var hasMore = false
+}
+
 /// 一台媒体服务器上的播放连接。目录选择访问方式，连接负责数据转换、准备策略和上报身份。
 /// 能管理媒体库的连接另实现 `MediaLibraryManaging`，播放本身不需要这个能力。
 protocol MediaServerConnection: Sendable {
@@ -94,7 +100,7 @@ protocol MediaServerConnection: Sendable {
   /// 按外部编号搜索的候选条目，调用方须再用 `LibraryItemExpectation.accepts` 核对。没有能搜的编号时返回空。
   /// 服务器报错、连不上等照常抛出，不能当作搜不到：调用方据此区分“这台上没有”和“无法确认”。
   /// `includingMediaSources`：详情页进度分母修正要读每个版本的片长，起播时从播放信息读取版本列表。
-  func items(matching expected: LibraryItemExpectation, includingMediaSources: Bool) async throws -> [ServerMediaItem]
+  func searchItems(matching expected: LibraryItemExpectation, includingMediaSources: Bool) async throws -> ServerItemSearch
   /// 服务器顺序的单集及本次未读全的范围。
   func episodes(seriesID: String) async throws -> ServerEpisodeRead
   /// 分卷观看记录只需预览选版（isPlayback 为 false），真正起播时重新获取本次播放会话。
@@ -319,7 +325,7 @@ extension MediaServerConnection {
 
   /// 不需要版本列表时的简写：起播、查找条目只读编号和展示信息。
   func items(matching expected: LibraryItemExpectation) async throws -> [ServerMediaItem] {
-    try await items(matching: expected, includingMediaSources: false)
+    try await searchItems(matching: expected, includingMediaSources: false).items
   }
 
   /// 暂不支持自动换版的连接返回 nil，按失败流程处理。

@@ -97,7 +97,7 @@ struct EmbyConnector: MediaServerConnector {
 struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   let cacheIdentity = UUID()
   let serverName: String
-  let client: EmbyClient
+  var client: EmbyClient
   let userID: String
   private(set) var serverID: String? = nil
   private(set) var account: EmbyPlaybackAccount? = nil
@@ -165,17 +165,18 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     }.map { $0.serverItem(usesUserData: usesUserData, image: imageURL) }
   }
 
-  func items(
+  func searchItems(
     matching expected: LibraryItemExpectation, includingMediaSources: Bool
-  ) async throws -> [ServerMediaItem] {
+  ) async throws -> ServerItemSearch {
     let keys = Self.providerSearchKeys(for: expected)
-    guard !keys.isEmpty else { return [] }
+    guard !keys.isEmpty else { return .init() }
     let found = try await perform(.search) {
       try await client.items(
         withAnyProviderID: keys, type: Self.itemType(expected.kind), userID: userID,
         includingMediaSources: includingMediaSources, timeout: EmbyClient.quickTimeout)
     }
-    return found.map { $0.serverItem(usesUserData: usesUserData, image: imageURL) }
+    return ServerItemSearch(
+      items: found.items.map { $0.serverItem(usesUserData: usesUserData, image: imageURL) }, hasMore: found.hasMore)
   }
 
   /// 这一份剧已经删了（HTTP 404）时当作没有集；其他错误照常抛出。

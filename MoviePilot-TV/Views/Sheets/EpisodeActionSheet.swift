@@ -22,6 +22,13 @@ final class EpisodePanelFile {
       return candidates.first(where: candidate.stillMatches)
     }
 
+    /// 别服先返回时先保留已展示的请求和草稿，等本服有结论才按新的 retry 重读轨道。
+    func retainingDraft(from previous: Self?, pending: Set<PlaybackServer.Destination>) -> Self {
+      guard let previous, let candidate, pending.contains(candidate.destination), hasSameFile(as: previous)
+      else { return self }
+      return previous
+    }
+
     func hasSameFile(as other: Self) -> Bool {
       guard episode == other.episode else { return false }
       if let a = candidate, let b = other.candidate {
@@ -79,9 +86,12 @@ struct EpisodeActionSheet: View {
   /// 正在重新检查能不能播。
   let isRechecking: Bool
   var isSearching = false
+  var pendingDestinations: Set<PlaybackServer.Destination> = []
+  var incompleteServers: [String] = []
   var retry = 0
   let candidates: [EpisodeFileCandidate]
   var episodeNumbers: [Int: Int] = [:]
+  var onSelectFile: () -> Void = {}
   let loadFile: (EpisodeFileCandidate?) async -> EpisodeFileDetails?
   let onRemember: (EpisodeFileCandidate) async throws -> Void
   let onAction: (EpisodeEntry.PanelButton, EpisodeFilePick?, EpisodeFileCandidate?) -> Void
@@ -115,7 +125,9 @@ struct EpisodeActionSheet: View {
 
   private var fileRequest: EpisodePanelFile.Request? {
     guard entry.offersPlayback, chosen == nil || current != nil else { return nil }
-    return .init(episode: episode.tmdbEpisodeID, candidate: current, availability: entry.availability, retry: retry)
+    let next = EpisodePanelFile.Request(
+      episode: episode.tmdbEpisodeID, candidate: current, availability: entry.availability, retry: retry)
+    return next.retainingDraft(from: file?.request, pending: pendingDestinations)
   }
 
   private var activeFile: EpisodeFileSelection? {
@@ -123,7 +135,7 @@ struct EpisodeActionSheet: View {
   }
 
   private var fileProblem: String? {
-    if file?.request == fileRequest && file?.failed == true { return "未能读取文件信息，请重新核对" }
+    if file?.request == fileRequest && file?.failed == true { return "未能读取文件信息，请重新读取" }
     return problem
   }
 
@@ -161,12 +173,20 @@ struct EpisodeActionSheet: View {
     ) {
       sidebar(panel)
     } footer: {
-      if entry.offersPlayback { fileControls }
+      if entry.offersPlayback {
+        fileControls
+      } else if entry.isCheckingAvailability || isSearching {
+        PlaybackFileLoading(message: "正在查找播放文件")
+      }
     }
     .task(id: fileRequest) {
       guard !Task.isCancelled else { return }
       problem = nil
-      guard let request = fileRequest else { file = nil; return }
+      guard let request = fileRequest else {
+        if let old = file?.request.candidate, pendingDestinations.contains(old.destination) { return }
+        file = nil
+        return
+      }
       let previous = file
       let next = EpisodePanelFile(request)
       file = next
@@ -217,6 +237,10 @@ struct EpisodeActionSheet: View {
   private var fileControls: some View {
     VStack(alignment: .leading, spacing: 16) {
       if isSearching { PlaybackFileLoading(message: "正在查找其他文件") }
+      if !isSearching && !isRechecking && !incompleteServers.isEmpty {
+        Text("未能读取\(incompleteServers.map { "“\($0)”" }.joined(separator: "、"))上的全部文件")
+          .font(.caption).foregroundStyle(.secondary)
+      }
       if !candidates.isEmpty { fileMenu }
       if let problem = fileProblem {
         Text(problem).font(.caption).foregroundStyle(.secondary)
@@ -268,6 +292,7 @@ struct EpisodeActionSheet: View {
           file = nil
           problem = nil
           awaitingUpdate = nil
+          onSelectFile()
           chosen = panelCandidate(next)
         } label: { option.menuLabel(truncatesTitle: false) }
       }
@@ -311,7 +336,7 @@ struct EpisodeActionSheet: View {
 
       VStack(spacing: 20) {
         // 按位置标识按钮：状态变化时（试看 → 取消试看）第一个按钮还是同一个位置，焦点不跳走。
-        let needsCheck = entry.offersPlayback && (panel.proceedsDespiteWarning || fileProblem != nil)
+        let needsCheck = !incompleteServers.isEmpty || (entry.offersPlayback && (panel.proceedsDespiteWarning || fileProblem != nil))
         let buttons = needsCheck && !panel.buttons.contains(.recheck) ? panel.buttons + [.recheck] : panel.buttons
         ForEach(Array(buttons.enumerated()), id: \.offset) { index, button in
           actionButton(button, index: index)
@@ -423,10 +448,11 @@ struct EpisodeActionSheet: View {
       loadingTitle = "取消试看中"
       isLoading = isCancellingTrial
     case .recheck:
-      title = "重新核对"
+      let reload = !incompleteServers.isEmpty || fileProblem != nil || entry.availabilityFailed
+      title = reload ? "重新读取" : "重新核对"
       systemImage = AppSymbol.retry
-      loadingTitle = "检查中"
-      isLoading = isRechecking
+      loadingTitle = reload ? "读取中" : "检查中"
+      isLoading = isRechecking || isSearching
     }
     return SheetActionButton(
       title: title, systemImage: systemImage, loadingTitle: loadingTitle, isLoading: isLoading,

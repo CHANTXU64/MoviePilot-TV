@@ -223,5 +223,9 @@ nonisolated struct PlaybackWatchState: Equatable, Sendable {
 
 nonisolated extension ServerMediaItem {
   var watchState: PlaybackWatchState { PlaybackWatchState(self) }
+  var needsPartRetry: Bool {
+    if case .loaded = partList { return false }
+    return hasMultipleParts || partList == .unverified
+  }
   var hasMultipleParts: Bool { (partCount ?? 0) > 1 && hasFile && (kind == .movie || kind == .episode) }
 }
