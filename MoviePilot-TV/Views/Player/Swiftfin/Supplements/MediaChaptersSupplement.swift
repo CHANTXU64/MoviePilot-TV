@@ -86,7 +86,7 @@ extension MediaChaptersSupplement: @MainActor VideoPlayerSupplement {
             } else {
                 VideoPlayer.PosterCollectionView(
                     data: supplement.chapters,
-                    currentElementID: supplement.chapterID(at: mediaSession.timelineSeconds),
+                    currentElementID: supplement.chapterID(at: mediaSession.chapterSeconds),
                     badge: { $0.startSeconds.formatted(.runtime) },
                     title: \.chapterInfo.displayTitle,
                     action: select

@@ -119,9 +119,13 @@ struct MoviePilotServerConnection: MediaServerConnection {
         }
       }
       let selected = sources[choice.index]
+      var resolved = fresh
+      if case .fallback = preference, item.firstFileID == fresh.id, detail.matches(item.parts, for: selected) {
+        resolved.partList = item.partList
+      }
       if !excluding.isEmpty { preference = .fallback(selected.id) }
       let version = PlaybackVersion(
-        item: fresh, sources: sources, choice: choice, preference: preference, firstFile: .primary)
+        item: resolved, sources: sources, choice: choice, preference: preference, firstFile: .primary)
       return PlaybackSelection(version: version) {
         try client.check()
         if let stream, !raw.isEmpty {
@@ -174,6 +178,16 @@ nonisolated extension MoviePilotMediaItem {
     guard let id = first?.media_source_id?.nilIfBlank ?? (files.count == 1 ? files.first?.id : nil),
       PlaybackVersionPolicy.UniqueIDs(ids: files.map(\.id))[id] != nil else { return nil }
     return id
+  }
+
+  /// 重开首段时用新详情核对顺序和每段片源，不能仅凭首段相同就沿用整份列表。
+  fileprivate func matches(_ loaded: [PlaybackPart], for source: ServerMediaSource) -> Bool {
+    guard let parts = orderedParts, parts.count == loaded.count, source.itemID == item_id,
+      loaded.first?.id == item_id, loaded.first?.selectedSourceID == source.id else { return false }
+    return zip(parts.dropFirst(), loaded.dropFirst()).allSatisfy { entry, part in
+      guard let id = entry.media_source_id?.nilIfBlank else { return false }
+      return entry.item_id == part.id && id == part.mediaSourceID
+    }
   }
 
   fileprivate var candidates: [PlaybackVersionPolicy.Candidate] {

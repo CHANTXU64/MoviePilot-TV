@@ -39,12 +39,13 @@ nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
   struct ChapterPreview: Equatable, Sendable {
     let sourceID: String?
     let server: [ServerChapter]
-    var embedded: [ServerChapter] = []
+    /// nil 表示还没读完该文件，空列表表示已确认没有内嵌章节。
+    var embedded: [ServerChapter]?
   }
   var chapterPreview: ChapterPreview?
 
   private let listedSeconds: Double?
-  private let mediaSourceID: String?
+  let mediaSourceID: String?
   /// 列表片长始终保留给下次取流。预览独立文件时，菜单版本还不能确定实际片源。
   enum Source: Equatable, Sendable {
     case preview(duration: Double?)
@@ -152,8 +153,14 @@ nonisolated struct PlaybackTimeline: Equatable, Sendable {
     segments.map { ($0.start / duration)..<($0.end / duration) }
   }
 
-  func elapsed(_ local: Duration) -> Duration {
-    min(offset + max(.zero, local), segments[index].end)
+  func elapsed(_ local: Duration, forChapters: Bool = false) -> Duration {
+    let end = segments[index].end
+    let position = min(offset + max(.zero, local), end)
+    // 进度可停在分界点。文件还没交接时，章节定位仍属于当前段的半开区间。
+    if forChapters, index + 1 < segments.count, position == end {
+      return end - Duration(secondsComponent: 0, attosecondsComponent: 1)
+    }
+    return position
   }
 
   /// 内部分界点归下一段。整部片尾仍落在最后一段。

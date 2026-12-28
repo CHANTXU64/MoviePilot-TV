@@ -267,9 +267,7 @@ extension PlaybackVersion {
 
   private func selectFirstSource(in part: inout PlaybackPart, pending: PlaybackPart.Measurement? = nil) {
     part.select(firstSource, measurement: pending)
-    if case .primary = firstFile {
-      part.chapterPreview = uniqueSourceID.map { .init(sourceID: $0, server: source.chapters) }
-    }
+    if case .primary = firstFile { part.updateChapters(from: self) }
   }
 
   func firstPart(in item: ServerMediaItem, pending: PlaybackPart.Measurement? = nil) -> PlaybackPart? {
@@ -369,6 +367,16 @@ extension PlaybackPart {
     if let expected = chapterPreview?.sourceID { return file.uniqueSourceID == expected }
     return file.hasSingleSource && file.source.itemID == id
   }
+
+  fileprivate mutating func updateChapters(from file: PlaybackVersion, embedded: [ServerChapter]? = nil) {
+    let preview = acceptsChapters(of: file) ? chapterPreview : nil
+    let server = PlaybackChapters.preferredServerList(file.source.chapters, duration: runtimeSeconds) {
+      preview?.server ?? []
+    }
+    chapterPreview = file.uniqueSourceID.map {
+      .init(sourceID: $0, server: server, embedded: embedded ?? preview?.embedded)
+    }
+  }
 }
 
 extension PreparedPlayback {
@@ -404,23 +412,13 @@ extension PreparedPlayback {
   /// 同一版本内的时间轴和续播判断共用实测片长，即使离开该段时还不能写进度。
   mutating func retainPartMetadata(from previous: Self, measured: Double?, embedded: [ServerChapter]?) {
     let measurement = previous.measurement(playerSeconds: measured)
-    if previous.stream.item.id == stream.item.id {
-      selectCurrentPartSource(measurement: measurement)
-      return
-    }
+    let sameFile = previous.stream.item.id == stream.item.id
     if let index = previous.currentPartIndex, item.parts.indices.contains(index),
       item.parts[index].id == previous.item.parts[index].id {
       item.parts[index].select(previous.selectedFileSource, measurement: measurement)
-      let file = previous.stream.version
-      let preview = item.parts[index].acceptsChapters(of: file) ? item.parts[index].chapterPreview : nil
-      let server = PlaybackChapters.preferredServerList(file.source.chapters, duration: item.parts[index].runtimeSeconds) {
-        preview?.server ?? []
-      }
-      item.parts[index].chapterPreview = file.uniqueSourceID.map {
-        .init(sourceID: $0, server: server, embedded: embedded ?? preview?.embedded ?? [])
-      }
+      item.parts[index].updateChapters(from: previous.stream.version, embedded: embedded)
     }
-    selectCurrentPartSource(measurement: nil)
+    selectCurrentPartSource(measurement: sameFile ? measurement : nil)
   }
 
   fileprivate mutating func selectCurrentPartSource(measurement: PlaybackPart.Measurement?) {

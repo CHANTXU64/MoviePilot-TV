@@ -368,7 +368,7 @@ final class MediaSession {
       let preview = !current || part.acceptsChapters(of: session.playback.stream.version) ? part.chapterPreview : nil
       let duration = (segment.end - segment.start).seconds
       let remote = PlaybackChapters.preferredServerList(current ? server : [], duration: duration) { preview?.server ?? [] }
-      let embedded = current ? embeddedChapters : preview?.embedded ?? []
+      let embedded = current ? embeddedChapters ?? preview?.embedded : preview?.embedded ?? []
       switch PlaybackChapters.resolve(
         server: remote, embedded: embedded, durationSeconds: duration, numberOffset: result.count)
       {
@@ -403,9 +403,12 @@ final class MediaSession {
 
   var timelineRuntime: Duration? { timeline?.duration ?? runtime }
 
-  var timelineSeconds: Duration {
+  var timelineSeconds: Duration { elapsed(forChapters: false) }
+  var chapterSeconds: Duration { elapsed(forChapters: true) }
+
+  private func elapsed(forChapters: Bool) -> Duration {
     if case .part(_, _, let elapsed) = pendingSeek { return elapsed }
-    return timeline?.elapsed(seconds) ?? seconds
+    return timeline?.elapsed(seconds, forChapters: forChapters) ?? seconds
   }
 
   var isSeeking: Bool { pendingSeek != nil }

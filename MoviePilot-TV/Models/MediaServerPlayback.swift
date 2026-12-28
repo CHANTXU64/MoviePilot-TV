@@ -915,7 +915,8 @@ nonisolated struct ServerChapter: Equatable, Sendable {
   }
 
   func isNavigable(duration: Double?) -> Bool {
-    navigationStart != nil && startSeconds < (duration ?? .infinity) && !MediaSegment.isStrmAssistantMarker(self)
+    navigationStart != nil && startSeconds < (PlaybackDuration.valid(duration) ?? .infinity)
+      && !MediaSegment.isStrmAssistantMarker(self)
   }
 
   init(name: String?, startSeconds: Double, imageURL: URL? = nil, discChapterID: Int? = nil, isGenerated: Bool = false) {
@@ -1191,11 +1192,16 @@ nonisolated enum PlaybackEpisodeProgress {
 
 /// 正在播放的那个文件有多长。续播点、进度条、跳转上限、跳过片头片尾、信息面板和看完判定都用它，不各取各的。
 nonisolated enum PlaybackDuration {
+  static func valid(_ seconds: Double?) -> Double? {
+    guard let seconds, seconds.isFinite, seconds > 0 else { return nil }
+    return seconds
+  }
+
   /// 依次取播放器读到的时长、所选片源的时长、条目的时长，跳过 nil、0、负数和非有限值；都没有时为 nil。
   /// 起播后播放器读到的就是正在播的文件，最准：服务器的记录可能过时（文件被洗版换成更长的版本、还没重新分析）。
   /// 起播前（算续播点时）还没有实测值，用片源的；条目的时长只对应其中一个版本，选了长短不同的版本时不准，排最后。
   static func seconds(player: Double?, source: Double?, item: Double?) -> Double? {
-    [player, source, item].lazy.compactMap { $0 }.first { $0.isFinite && $0 > 0 }
+    valid(player) ?? valid(source) ?? valid(item)
   }
 }
 
@@ -1231,7 +1237,7 @@ nonisolated enum PlaybackChapters {
   static func resolve(
     server: [ServerChapter], embedded: [ServerChapter]?, durationSeconds: Double?, numberOffset: Int? = nil
   ) -> Resolution {
-    let duration = durationSeconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+    let duration = PlaybackDuration.valid(durationSeconds)
     let remote = usable(server, duration: duration)
     var chapters: [ServerChapter]
     if remote.count > 1, embedded?.first?.discChapterID == nil {
@@ -1242,8 +1248,14 @@ nonisolated enum PlaybackChapters {
         chapters = local
       } else if remote.count > 1 {
         chapters = remote
-      } else if numberOffset != nil, !remote.isEmpty || !local.isEmpty {
-        chapters = remote.isEmpty ? local : remote
+      } else if numberOffset != nil, let only = remote.first ?? local.first {
+        chapters = only.navigationStart == .zero ? generated(duration: duration) : []
+        if chapters.isEmpty {
+          chapters = [only]
+        } else {
+          // 段首可沿用标题和截图，定位仍和其余自动分段一样按时间跳转。
+          chapters[0] = ServerChapter(name: only.name, startSeconds: 0, imageURL: only.imageURL, isGenerated: true)
+        }
       } else {
         chapters = generated(duration: duration)
       }
