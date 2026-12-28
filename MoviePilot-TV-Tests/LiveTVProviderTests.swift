@@ -167,6 +167,18 @@ final class LiveTVProviderTests: XCTestCase {
     XCTAssertFalse(long.covers(program, on: channel("10")))
   }
 
+  func testDispatcharrRecordingSurvivesGuideRefresh() async throws {
+    let program = program("狂飙(9)", id: "3744", start: "2099-12-26T12:00:00Z")
+    reply("GET /api/channels/recordings/", """
+      [{"id":6,"start_time":"2099-12-26T11:50:00Z","end_time":"2099-12-26T12:50:00Z","channel":10,"custom_properties":{"program":{"id":114,"title":"狂飙(9)","start_time":"2099-12-26T12:00:00+00:00","end_time":"2099-12-26T12:30:00+00:00"}}}]
+      """)
+    let recorder = try XCTUnwrap(dispatcharr.recorder)
+    let recording = try await recorder.recordings()[0]
+    XCTAssertTrue(recording.covers(program, on: channel("10")), "更新节目单后编号变了，还是同一个节目")
+    try await recorder.record(program, on: channel("10"))
+    XCTAssertTrue(LiveTVServerStub.calls(to: "POST /api/channels/recordings/").isEmpty, "不能再录一份")
+  }
+
   // MARK: Emby
 
   func testEmbyChannelsAndGuide() async throws {
@@ -440,11 +452,17 @@ final class LiveTVProviderTests: XCTestCase {
     try await recorder.record(program("动物世界", start: "2026-12-25T07:30:00Z"), on: channel("10"))
     XCTAssertTrue(LiveTVServerStub.calls(to: line).isEmpty, "已经在录，再提交会录两份")
     reply(line, #"{"id":12,"channel":10}"#, status: 201)
-    try await recorder.record(program("狂飙(9)"), on: channel("10"))
+    reply("GET /api/epg/epgdata/3/", #"{"id":3,"tvg_id":"2","name":"CCTV3"}"#)
+    try await recorder.record(program("狂飙(9)"), on: channel("10", guideID: "3"))
     let body = LiveTVServerStub.calls(to: line).first?.body
     XCTAssertEqual(body?["channel"], .int(10))
     XCTAssertEqual(body?["start_time"], .string("2026-12-25T08:00:00Z"))
-    XCTAssertEqual(body?["custom_properties"]?["program"]?["id"], .int(86))
+    let booked = body?["custom_properties"]?["program"]
+    XCTAssertEqual(booked?["id"], .int(86))
+    XCTAssertEqual(booked?["tvg_id"], .string("2"), "少了它，之后录整部剧时服务器会把这一集再约一次")
+    XCTAssertEqual(booked?["start_time"], .string("2026-12-25T08:00:00+00:00"), "服务器按文字比时间")
+    XCTAssertEqual(booked?["end_time"], .string("2026-12-25T08:30:00+00:00"))
+    XCTAssertEqual(body?["custom_properties"]?["tv_single"], .bool(true))
 
     reply("POST /api/channels/recordings/3/stop/", #"{"success":true,"status":"stopped"}"#)
     try await recorder.cancel(recordings[0])
@@ -567,15 +585,20 @@ final class LiveTVProviderTests: XCTestCase {
     XCTAssertNotNil(conflict)
     XCTAssertEqual(LiveTVServerStub.calls(to: "POST /api/channels/series-rules/").count, 1)
     reply("DELETE /api/channels/series-rules/", #"{"success":true}"#)
-    func scheduled(_ id: Int, _ title: String, channel: Int = 10) -> String {
-      #"{"id":\#(id),"start_time":"2099-12-26T12:15:00Z","end_time":"2099-12-26T12:35:00Z","channel":\#(channel),"custom_properties":{"program":{"title":"\#(title)","tvg_id":"2"}}}"#
+    func scheduled(_ id: Int, _ title: String, channel: Int = 10, isSingle: Bool = false) -> String {
+      #"{"id":\#(id),"start_time":"2099-12-26T12:15:00Z","end_time":"2099-12-26T12:35:00Z","channel":\#(channel),"custom_properties":{"tv_single":\#(isSingle),"program":{"title":"\#(title)","tvg_id":"2","epg_source_id":1}}}"#
     }
-    reply("GET /api/channels/recordings/", "[\([scheduled(1, "黄金剧场:狂飙(9)"), scheduled(2, "新闻"), scheduled(3, "狂飙(9)", channel: 11)].joined(separator: ","))]")
+    let bookings = [
+      scheduled(1, "黄金剧场:狂飙(9)"), scheduled(2, "新闻"), scheduled(3, "狂飙(9)", channel: 11),
+      scheduled(4, "狂飙(10)", isSingle: true),
+    ]
+    reply("GET /api/channels/recordings/", "[\(bookings.joined(separator: ","))]")
+    reply("DELETE /api/channels/recordings/1/", status: 204)
     try await recorder.cancelSeries(rules[0])
     XCTAssertEqual(LiveTVServerStub.calls(to: "DELETE /api/channels/series-rules/").first?.query, ["tvg_id": "2", "title": "狂飙"])
     XCTAssertEqual(
       LiveTVServerStub.calls.map(\.line).filter { $0.hasPrefix("DELETE /api/channels/recordings/") },
-      [], "没有规则归属的预约不能按标题删除")
+      ["DELETE /api/channels/recordings/1/"], "这个频道上按规则排好的各集一起撤掉，单独预约的留着")
 
     let noGuide = await failure { try await recorder.recordSeries(self.program("x"), on: self.channel("55")) }
     XCTAssertEqual(noGuide, .server("这个频道没有节目单，不能录制整部剧"))

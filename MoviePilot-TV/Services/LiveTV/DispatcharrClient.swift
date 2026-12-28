@@ -128,10 +128,11 @@ nonisolated struct DispatcharrProgram: Decodable, Sendable {
   let overview: String?
   let start: String?
   let end: String?
+  let guideSourceID: Int?
 
   private enum CodingKeys: String, CodingKey {
     case id, title, tvgID = "tvg_id", subtitle = "sub_title", overview = "description", start = "start_time"
-    case end = "end_time"
+    case end = "end_time", guideSourceID = "epg_source_id"
   }
 
   init(from decoder: Decoder) throws {
@@ -144,6 +145,7 @@ nonisolated struct DispatcharrProgram: Decodable, Sendable {
     overview = try fields.decodeIfPresent(String.self, forKey: .overview)
     start = try fields.decodeIfPresent(String.self, forKey: .start)
     end = try fields.decodeIfPresent(String.self, forKey: .end)
+    guideSourceID = try? fields.decodeIfPresent(Int.self, forKey: .guideSourceID)
   }
 }
 
@@ -154,8 +156,12 @@ nonisolated struct DispatcharrRecording: Decodable, Sendable {
     let hasFile: Bool?
     let workingDirectory: String?
     let program: DispatcharrProgram?
+    /// 电视上单独预约的，不是按「录整部剧」排的。服务器原样保存，自己不用。
+    let isSingle: Bool?
 
-    private enum CodingKeys: String, CodingKey { case status, hasFile = "remux_success", workingDirectory = "_hls_dir", program }
+    private enum CodingKeys: String, CodingKey {
+      case status, hasFile = "remux_success", workingDirectory = "_hls_dir", program, isSingle = "tv_single"
+    }
   }
 
   let id: Int

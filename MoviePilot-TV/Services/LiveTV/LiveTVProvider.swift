@@ -98,12 +98,17 @@ nonisolated struct LiveTVRecording: Hashable, Identifiable, Sendable {
   var watchedFraction: Double? = nil
   var canDelete = true
   var programID: String? = nil
+  /// 节目原定的起止时间。`start`、`end` 会按服务器的设置提前和推迟。
+  var programStart: Date? = nil
+  var programEnd: Date? = nil
 
   /// 正在录或等着录这个节目。
   func covers(_ program: LiveTVProgram, on channel: LiveTVChannel) -> Bool {
-    guard status == .scheduled || status == .recording, channelID == channel.id, let start, let end else { return false }
-    if let programID, let id = program.id { return programID == id && start < program.end && end > program.start }
-    // 手工预约可能跨越多个节目。无节目编号时，只允许时间和标题都符合的单节目预约。
+    guard status == .scheduled || status == .recording, channelID == channel.id,
+      let start = programStart ?? start, let end = programEnd ?? end
+    else { return false }
+    if let programID, programID == program.id, start < program.end, end > program.start { return true }
+    // 更新节目单后编号可能会变，再按时间和名字认。手工预约可能跨越多个节目，起止都要对得上。
     guard abs(start.timeIntervalSince(program.start)) <= 300, abs(end.timeIntervalSince(program.end)) <= 300,
       title.nilIfBlank == nil || title == program.title else { return false }
     let middle = program.start.addingTimeInterval(program.end.timeIntervalSince(program.start) / 2)

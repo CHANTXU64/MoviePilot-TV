@@ -47,7 +47,7 @@ struct LiveTVRecordingsView: View {
         detail + (recording.status == .failed ? "\n将删除这条失败记录及其残留文件。" : "\n录像文件会从服务器上删除，无法恢复。")
       case .stop(_, let detail): detail + "\n已经录下的部分会保留。"
       case .series(_, let detail):
-        detail + "\n已录内容会保留，请在「已预约」中核对尚未开录的节目。"
+        detail + "\n还没开录的各集会一起取消，已经录下的会保留。"
       }
     }
   }

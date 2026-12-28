@@ -276,7 +276,7 @@ private struct LiveTVProgramSheet: View {
       Button("取消整剧录制", role: .destructive) { recordings?.cancel(rule) }
       Button("继续录制", role: .cancel) {}
     } message: { rule in
-      Text("将停止为“\(rule.title)”安排新录像。已录内容会保留，请在「已预约」中核对尚未开录的节目。")
+      Text("“\(rule.title)”还没开录的各集会一起取消，已经录下的会保留。")
     }
     .alert(
       "操作没有成功",

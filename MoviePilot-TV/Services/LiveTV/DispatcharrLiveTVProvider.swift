@@ -101,7 +101,9 @@ struct DispatcharrLiveTVRecorder: LiveTVRecorder {
     DispatcharrWatchPositions(account: accountData(), server: client.baseURL.absoluteString)
   }
 
-  func recordings() async throws -> [LiveTVRecording] {
+  func recordings() async throws -> [LiveTVRecording] { try await loadRecordings().map(\.recording) }
+
+  private func loadRecordings() async throws -> [(details: DispatcharrRecording.Details?, recording: LiveTVRecording)] {
     let items = try await client.get(DispatcharrList<DispatcharrRecording>.self, "api/channels/recordings/").items
     let now = Date()
     let watched = watchPositions.all
@@ -123,11 +125,14 @@ struct DispatcharrLiveTVRecorder: LiveTVRecorder {
         } else { .failed }
       default: .failed
       }
-      return LiveTVRecording(
+      // 服务器每次更新节目单都会换掉节目编号，不能用来认节目。
+      return (item.details, LiveTVRecording(
         id: String(item.id), status: status, title: program?.title ?? "", subtitle: program?.subtitle?.nilIfBlank,
         overview: program?.overview?.nilIfBlank, channelID: item.channel.map(String.init), channelName: nil,
         start: item.start.flatMap(XMLTVGuideParser.isoDate), end: end,
-        watchedFraction: watched[String(item.id)]?.fraction, programID: program?.id)
+        watchedFraction: watched[String(item.id)]?.fraction,
+        programStart: program?.start.flatMap(XMLTVGuideParser.isoDate),
+        programEnd: program?.end.flatMap(XMLTVGuideParser.isoDate)))
     }
   }
 
@@ -154,7 +159,16 @@ struct DispatcharrLiveTVRecorder: LiveTVRecorder {
     // 重复提交会录两份。
     if try await recordings().contains(where: { $0.covers(program, on: channel) }) { return }
     let start = JSONValue.string(program.start.ISO8601Format()), end = JSONValue.string(program.end.ISO8601Format())
-    var details: [String: JSONValue] = ["title": .string(program.title), "start_time": start, "end_time": end]
+    // 之后录整部剧时，服务器按节目单频道和起止时间认这一集约过没有，时间按文字比，写法要和它一样。
+    func serverText(_ date: Date) -> JSONValue { .string(date.ISO8601Format().replacing("Z", with: "+00:00")) }
+    var details: [String: JSONValue] = [
+      "title": .string(program.title), "start_time": serverText(program.start), "end_time": serverText(program.end),
+    ]
+    if let guideID = channel.guideID,
+      let tvgID = try? await client.get(DispatcharrGuideChannel.self, "api/epg/epgdata/\(guideID)/").tvgID
+    {
+      details["tvg_id"] = .string(tvgID)
+    }
     if let id = program.id { details["id"] = Int(id).map(JSONValue.int) ?? .string(id) }
     if let subtitle = program.subtitle { details["sub_title"] = .string(subtitle) }
     if let overview = program.overview { details["description"] = .string(overview) }
@@ -162,7 +176,7 @@ struct DispatcharrLiveTVRecorder: LiveTVRecorder {
       "api/channels/recordings/", semantics: .mutation(method: "POST"),
       body: .object([
         "channel": .int(channelID), "start_time": start, "end_time": end,
-        "custom_properties": .object(["program": .object(details)]),
+        "custom_properties": .object(["program": .object(details), "tv_single": .bool(true)]),
       ]))
     guard let created = try? JSONDecoder().decode(DispatcharrRecording.self, from: data),
       created.id > 0, created.channel == channelID
@@ -242,7 +256,17 @@ struct DispatcharrLiveTVRecorder: LiveTVRecorder {
       "api/channels/series-rules/",
       query: ["tvg_id": saved.tvgID, "title": saved.title, "epg_source_id": saved.guideSourceID.map(String.init)],
       semantics: .mutation(method: "DELETE"))
-    // 其余同名预约没有规则归属，保留供用户在「已预约」中单独管理。
+    // 服务器只撤掉名字和剧名完全一样的预约。国内每一集的名字都带集数，要另外撤。
+    // 在电视上单独预约的留着。
+    guard saved.titleMode == "contains", let title = saved.title?.nilIfBlank else { return }
+    for (details, recording) in try await loadRecordings()
+    where recording.status == .scheduled && details?.isSingle != true && details?.program?.tvgID == saved.tvgID
+      && recording.title.localizedCaseInsensitiveContains(title)
+      && (saved.channelID == nil || recording.channelID == saved.channelID.map(String.init))
+      && (saved.guideSourceID == nil || [nil, saved.guideSourceID].contains(details?.program?.guideSourceID))
+    {
+      try await deleteFileOrSchedule(recording)
+    }
   }
 
   /// 预约与录像共用 DELETE，只有仍未开录的原预约才可以取消。

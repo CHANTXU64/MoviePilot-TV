@@ -116,7 +116,7 @@ nonisolated enum M3UPlaylistParser {
     }
     // 国内列表常见的写法：地址后面用 `$` 带上线路名。
     var label: String?
-    if !address.contains("?"), !address.contains("#"), let dollar = address.lastIndex(of: "$") {
+    if let dollar = address.lastIndex(of: "$") {
       let suffix = address[address.index(after: dollar)...]
       if !suffix.isEmpty, !suffix.contains(where: { "/?&=".contains($0) }) {
         label = String(suffix)

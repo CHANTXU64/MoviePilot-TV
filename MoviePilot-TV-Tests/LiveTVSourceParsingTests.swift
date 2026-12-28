@@ -69,7 +69,9 @@ final class LiveTVSourceParsingTests: XCTestCase {
       #EXTINF:-1 group-title="🕘️更新时间",2026-12-27 19:09:27
       https://a.test/1.m3u8
       #EXTINF:-1,央视
-      https://a.test/1.m3u8?sign=abc$def
+      https://a.test/1.m3u8?sign=abc$def&t=1
+      #EXTINF:-1,卫视
+      http://a.test/live.php?id=1$线路1
       #EXTINF:-1,损坏
       |
       #EXTINF:-1,无地址
@@ -77,8 +79,10 @@ final class LiveTVSourceParsingTests: XCTestCase {
       #EXTINF:-1,本地
       file:///etc/test
       """)
-    XCTAssertEqual(list.map(\.name), ["央视"])
-    XCTAssertEqual(list[0].streams.first?.url?.query, "sign=abc$def")
+    XCTAssertEqual(list.map(\.name), ["央视", "卫视"])
+    XCTAssertEqual(list[0].streams.first?.url?.query, "sign=abc$def&t=1")
+    XCTAssertEqual(list[1].streams.first?.url?.absoluteString, "http://a.test/live.php?id=1")
+    XCTAssertEqual(list[1].streams.first?.label, "线路1", "带参数的地址后面也常写线路名")
   }
 
   @MainActor
