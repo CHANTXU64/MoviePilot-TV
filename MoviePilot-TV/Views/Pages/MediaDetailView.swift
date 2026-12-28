@@ -1812,7 +1812,7 @@ struct MediaDetailView: View {
               if detail.type == "电影" {
                 Button {
                   guard allowsRequests, !isEntryLoading, playbackTarget != nil else { return }
-                  viewModel.freezeMovieSelection()
+                  viewModel.freezeHeaderSelection()
                   showsPlaybackOptions = true
                 } label: {
                   Image(systemName: AppSymbol.playbackOptions)

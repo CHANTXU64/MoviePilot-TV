@@ -42,6 +42,7 @@ nonisolated enum AccountPreferenceID: String, Hashable, CaseIterable {
   case episodeFileMemory
   case movieFileMemory
   case lastPlayedMovieFiles
+  case lastPlayedSeriesServers
   case recommendVisibility
   case recommendOrder
   case exploreVisibility

@@ -221,8 +221,8 @@ struct PreparedPlayback {
   var episode: QueuedEpisode?
   /// 电影或所属剧的 TMDB 编号。直接播放服务器文件时可能没有队列。
   var workTMDBID: Int?
-  /// 取流实际使用的电影文件所属目标，自动回退时可能与入口不同。
-  var movieDestination: PlaybackServer.Destination?
+  /// 取流实际使用的文件所属目标，自动回退时可能与入口不同。
+  var playbackDestination: PlaybackServer.Destination?
   /// 起播前在面板里改选的版本和轨道，见 `PlaybackPlan.pick`。
   var pick: EpisodeFilePick?
   /// MoviePilot 的条目信息（见 `PlaybackMetadataLookup`）；MoviePilot 认不出、查询失败或超时为 nil。
@@ -472,6 +472,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   private var isInBackground = false
   /// 设置页「播放」里的应用内播放开关。
   private let isEnabledInSettings: () -> Bool
+  private let movieFilesWait: Duration
 
   init(
     apiService: APIService, mediaServerSession: URLSession = MediaServerHTTP.sharedSession,
@@ -480,9 +481,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     lookupRoundBudget: Duration = TmdbEpisodeEvidence.roundBudget,
     // 多等几秒：重查间隔按 `now()` 从一轮开始算，到点时不能刚好被它挡住。
     lookupRetryDelay: Duration = .seconds(EpisodeResolver.lookupRoundRetryInterval + 5),
-    prewarmTiming: PlaybackPrewarmTiming = PlaybackPrewarmTiming(),
+    prewarmTiming: PlaybackPrewarmTiming = PlaybackPrewarmTiming(), movieFilesWait: Duration = .seconds(10),
     now: @escaping () -> Date = Date.init
   ) {
+    self.movieFilesWait = movieFilesWait
     self.isEnabledInSettings = isEnabledInSettings
     let pool = PlaybackServerPool(apiService: apiService, mediaServerSession: mediaServerSession, now: now)
     serverPool = pool
@@ -1063,11 +1065,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 同 `episodeAvailability`，另外带回能播的集在服务器上的文件时长和观看进度。
   func episodePlaybackLookup(
     for episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, forceRefresh: Bool = false,
-    checking target: MoviePilotEpisode? = nil
+    checking target: MoviePilotEpisode? = nil, onUpdate: (@MainActor (EpisodePlaybackLookup) -> Void)? = nil
   ) async -> EpisodePlaybackLookup? {
     guard scope.canContinue, allowsPlayback else { return nil }
     return await episodeResolver.episodePlaybackLookup(
-      for: episodes, context: context, forceRefresh: forceRefresh, checking: target)
+      for: episodes, context: context, forceRefresh: forceRefresh, checking: target, onUpdate: onUpdate)
   }
 
   /// 单集面板显示的文件信息，见 `EpisodeResolver.episodeFileDetails`。
@@ -1092,13 +1094,17 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 详情页「继续播放」一次判断：读这部剧的观看记录，观看记录那台的集索引按这一次读到的集建。
   /// 先等上一次播放的进度写回发完（最多 `pendingReportWait`），读到的才是刚看到的位置。
   func seriesContinuation(
-    _ context: EpisodePlaybackContext, forceRefresh: Bool = false,
-    choose: (EpisodeResolver.SeriesProgress, [ServerEpisodeLookup]) async throws -> SeriesContinuation.Choice? = { _, _ in nil },
+    _ context: EpisodePlaybackContext, forceRefresh: Bool = false, visibleSource: PlaybackServer.Destination? = nil,
+    onAvailability: (HeaderAvailability) -> Void = { _ in },
+    onDecision: ((EpisodeResolver.SeriesContinuationRead) -> Bool)? = nil,
+    choose: EpisodeResolver.ChooseEpisode = { _, _, _ in nil },
     prefetch: (EpisodeResolver.SeriesProgress, MoviePilotReads) async -> Void = { _, _ in }
   ) async -> EpisodeResolver.SeriesContinuationRead? {
     guard scope.canContinue, allowsPlayback else { return nil }
     await reporter.waitForQueued(atMost: Self.pendingReportWait)
-    return await episodeResolver.seriesContinuation(context, forceRefresh: forceRefresh, choose: choose, prefetch: prefetch)
+    return await episodeResolver.seriesContinuation(
+      context, forceRefresh: forceRefresh, visibleSource: visibleSource,
+      onAvailability: onAvailability, onDecision: onDecision, choose: choose, prefetch: prefetch)
   }
 
   /// 试看的这一集整理好了：叫媒体服务器马上入库，不等它自己发现新文件（规则见 `EpisodeResolver.requestLibraryScan`）。
@@ -1128,23 +1134,25 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   /// 首份文件出现后，面板继续补齐其他服务器和轨道。首屏只等要恢复的那份。
   private static let otherServersPanelWait: Duration = .seconds(3)
-  private static let movieFilesWait: Duration = .seconds(10)
 
-  enum MovieAvailability { case available, rechecking, unavailable }
+  enum HeaderAvailability {
+    case available(MediaServerItemRef?)
+    case retryable, rechecking, unavailable
+  }
 
   /// 首屏有了第一份可播文件即可使用。返回 false 时不再继续查其他服务器的续播点。
   typealias MovieDecisionHandler = @MainActor (MoviePlayDecision) -> Bool
 
   func movieSelection(
     for target: PlaybackTarget, resuming: MovieFileTarget? = nil,
-    onAvailability: (@MainActor (MovieAvailability) -> Void)? = nil,
+    onAvailability: (@MainActor (HeaderAvailability) -> Void)? = nil,
     onDecision: MovieDecisionHandler? = nil
   ) async -> MoviePlayDecision? {
     guard let (list, resumed) = await readMovieFiles(
       target, resuming: resuming, onAvailability: onAvailability, onDecision: onDecision) else { return nil }
     guard let file = resumed ?? list.automatic(in: list.options)?.file else {
       // 确认所有服务器都没有才收起入口。未读到时仍可按入库线索重试。
-      onAvailability?(list.unreadServers.isEmpty ? .unavailable : .available)
+      onAvailability?(list.unreadServers.isEmpty ? .unavailable : .available(nil))
       return nil
     }
     Logger.info(
@@ -1184,7 +1192,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 各台并行查找。只有在连接和作品都核实后才发布文件，归属、分卷与各份轨道可以独立完成。
   private func readMovieFiles(
     _ target: PlaybackTarget, panel: MoviePanelRead? = nil, resuming: MovieFileTarget? = nil,
-    onAvailability: (@MainActor (MovieAvailability) -> Void)? = nil,
+    onAvailability: (@MainActor (HeaderAvailability) -> Void)? = nil,
     onDecision: MovieDecisionHandler? = nil
   ) async -> (list: MovieFileList, resumed: MovieFile?)? {
     guard scope.canContinue, allowsPlayback else { return nil }
@@ -1271,7 +1279,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           try publish()
           if first {
             opened = true
-            onAvailability?(.available)
+            onAvailability?(.available(nil))
             firstFiles.complete(with: .success(()))
           }
           guard !options.isEmpty else { return }
@@ -1330,7 +1338,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         }
       }
       defer { reads.forEach { $0.task.cancel() } }
-      let finished = await PlaybackMetadataLookup.withinTimeout(Self.movieFilesWait) { () -> Bool? in
+      let finished = await PlaybackMetadataLookup.withinTimeout(self.movieFilesWait) { () -> Bool? in
         guard (try? await firstFiles.wait()) != nil else { return nil }
         if panel != nil {
           _ = await PlaybackMetadataLookup.withinTimeout(Self.otherServersPanelWait) { () -> Bool? in
@@ -1351,6 +1359,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           current = list.resumeFile(for: resuming)
         }
         if current == nil { _ = try? await reads[firstIndex].completion.wait() }
+        if let current, !compareProgress {
+          let copies = list.options.map(\.file).filter { $0.destination == current.destination }
+          resumed = current.improvedResume(in: copies) ?? current
+        }
         if compareProgress, let onDecision, (try? checkRead()) != nil,
           let first = current ?? list.automatic(in: list.options)?.file {
           // 等待记忆核对或分卷时，其他服务器的续播点可能已经读完。首屏只发布合并后的结果。
@@ -1372,10 +1384,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       }
       list.searching.removeAll()
       list.verifying.removeAll()
-      // 等旧记录耗尽了时限时，仍比较其他服务器已经核实的进度。
-      if finished == nil, compareProgress, resumed == nil, let first = list.automatic(in: list.options)?.file,
+      // 一台的其他分卷迟到，不影响它已确认的完播记录。包括按钮已经显示旧续播点的情况。
+      if finished == nil, compareProgress, let first = resumed ?? list.automatic(in: list.options)?.file,
         !first.isPreferred, last?.matches(first) != true {
-        resumed = first.improvedResume(in: finishedFiles)
+        let completed = list.options.map(\.file).filter { $0.watchState.completed && !$0.watchState.resumes }
+        let known = Set(finishedFiles.map(\.id))
+        resumed = first.improvedResume(in: finishedFiles + completed.filter { !known.contains($0.id) }) ?? first
       }
       return (list, resumed)
     }
@@ -1649,7 +1663,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     case .episode(let queued, let acceptance):
       let plan = try await episodeResolver.prepareEpisode(
         queued, accepting: acceptance, catalog: catalog, certificateFailures: &certificateFailures)
-      return (try await plan.prepareStream(using: read), nil)
+      var playback = try await plan.prepareStream(using: read)
+      playback.playbackDestination = catalog.playableServer(named: playback.connection.serverName)?.destination
+      return (playback, nil)
     }
 
     // 详情页电影要确认取流成功才停止找副本。其他入口选定条目后就结束查找，取流失败不重选。
@@ -1707,7 +1723,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       case .movie(let ready): ready
       case .plan(let plan): try await plan.prepareStream(using: read)
       }
-      if playback.item.kind == .movie { playback.movieDestination = server.destination }
+      playback.playbackDestination = server.destination
       return (playback, prepared.prewarm)
     }
     if case .movieFile(let movie, let fallback) = target {
@@ -1766,19 +1782,24 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       versionStore: scope.versionStore,
       startup: PlaybackStartup(requested: requested, prewarm: prewarm), progressExplained: progressExplained)
     if !prepared.isManualOnly { session.episodeQueue = self }
-    if let destination = prepared.movieDestination, let account = apiService?.accountData,
+    if !prepared.isManualOnly, let destination = prepared.playbackDestination, let account = apiService?.accountData,
       let partition = account.preferencePartitionID,
-      let owner = serverPool.moviePlaybackOwner(on: prepared.connection, destination: destination, since: requested) {
+      let owner = serverPool.playbackMemoryOwner(on: prepared.connection, destination: destination, since: requested) {
       let movie: LibraryItemExpectation = switch target {
       case .movieFile(let choice, _): choice.expected
       case .libraryItem(_, let expected, _, _): expected
       default: .init(mediaType: "电影", externalIDs: prepared.item.externalIDs, primarySource: "tmdb")
       }
       let id = ServerFileRef(server: prepared.connection.serverName, itemID: prepared.item.id)
-      session.onFirstMainPosition = { [weak self] in
+      let isMovie = prepared.item.kind == .movie
+      session.onFirstMainPosition = { [weak self] series in
         guard let self, self.scope.canContinue, self.serverPool.isCurrent(destination),
           account.preferencePartitionID == partition else { return }
-        MovieFileMemory(data: account).recordPlayback(.init(file: id, owner: owner), for: movie)
+        if let series {
+          EpisodeFileMemory(data: account).recordPlayback(series: series, server: id.server, owner: owner)
+        } else if isMovie {
+          MovieFileMemory(data: account).recordPlayback(.init(file: id, owner: owner), for: movie)
+        }
       }
     }
     session.onFailure = { [weak self, weak session] failure in

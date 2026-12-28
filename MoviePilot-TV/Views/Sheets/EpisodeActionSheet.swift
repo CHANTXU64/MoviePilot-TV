@@ -15,6 +15,13 @@ final class EpisodePanelFile {
         && (lhs.candidate?.match == nil) == (rhs.candidate?.match == nil) && lhs.hasSameFile(as: rhs)
     }
 
+    /// 其他服务器后来补齐同一集时，保留已经展示的确定文件及轨道。主动核对后重新按列表选择。
+    func retainedCandidate(in candidates: [EpisodeFileCandidate], episode: Int?, retry: Int) -> EpisodeFileCandidate? {
+      guard self.episode == episode, self.retry == retry, let candidate, candidate.confirmed,
+        candidates.first?.remembered != true else { return nil }
+      return candidates.first(where: candidate.stillMatches)
+    }
+
     func hasSameFile(as other: Self) -> Bool {
       guard episode == other.episode else { return false }
       if let a = candidate, let b = other.candidate {
@@ -71,6 +78,7 @@ struct EpisodeActionSheet: View {
   let isCancellingTrial: Bool
   /// 正在重新检查能不能播。
   let isRechecking: Bool
+  var isSearching = false
   var retry = 0
   let candidates: [EpisodeFileCandidate]
   var episodeNumbers: [Int: Int] = [:]
@@ -93,7 +101,10 @@ struct EpisodeActionSheet: View {
   }
 
   private var current: EpisodeFileCandidate? {
-    guard let chosen else { return candidates.first.map(panelCandidate) }
+    guard let chosen else {
+      let retained = file?.request.retainedCandidate(in: candidates, episode: episode.tmdbEpisodeID, retry: retry)
+      return (retained ?? candidates.first).map(panelCandidate)
+    }
     // 首选变化通知可能先于保存回调。此时用重新核实过的同一文件承接草稿，避免中间出现空选择。
     if (saving ?? awaitingUpdate)?.id == chosen.id,
       let updated = candidates.first(where: chosen.matchesFile) {
@@ -116,8 +127,13 @@ struct EpisodeActionSheet: View {
     return problem
   }
 
+  /// 列表首项改变后，起播仍要复核面板正在显示的文件。
+  private var displayedChoice: EpisodeFileCandidate? {
+    chosen ?? (current?.id != candidates.first?.id ? current : nil)
+  }
+
   private var selectedPanel: EpisodeEntry.Panel {
-    Self.panel(for: entry, chosen: chosen, current: current)
+    Self.panel(for: entry, chosen: displayedChoice, current: current)
   }
 
   static func panel(
@@ -200,12 +216,17 @@ struct EpisodeActionSheet: View {
 
   private var fileControls: some View {
     VStack(alignment: .leading, spacing: 16) {
+      if isSearching { PlaybackFileLoading(message: "正在查找其他文件") }
       if !candidates.isEmpty { fileMenu }
       if let problem = fileProblem {
         Text(problem).font(.caption).foregroundStyle(.secondary)
       }
       if let file, let visible = activeFile {
-        EpisodeFileSection(selection: Binding { file.selection ?? visible } set: { file.update($0) })
+        EpisodeFileSection(selection: Binding { file.selection ?? visible } set: { value in
+          guard file.request == fileRequest else { return }
+          file.update(value)
+          if value.pick != nil { chosen = current }
+        })
           .transition(.opacity)
       } else if fileRequest != nil, fileProblem == nil, !isRechecking {
         PlaybackFileLoading(message: "正在读取版本和轨道")
@@ -371,6 +392,13 @@ struct EpisodeActionSheet: View {
     return current != nil || (chosen == nil && !needsConfirmation)
   }
 
+  /// 关面板期间其他服务器仍可能返回。只要还在查找，就把按下时显示的文件交给起播复核。
+  static func fileForPlayback(
+    current: EpisodeFileCandidate?, chosen: EpisodeFileCandidate?, isSearching: Bool
+  ) -> EpisodeFileCandidate? {
+    isSearching || chosen != nil || current?.isManualOnly == true ? current : nil
+  }
+
   private func actionButton(_ button: EpisodeEntry.PanelButton, index: Int) -> some View {
     let title: String
     let systemImage: String
@@ -411,8 +439,8 @@ struct EpisodeActionSheet: View {
       }
       guard button != .play || canPlay else { return }
       let pick = activeFile?.pick
-      let explicit = chosen != nil || current?.isManualOnly == true
-      onAction(button, pick, explicit ? current : nil)
+      let target = Self.fileForPlayback(current: current, chosen: displayedChoice, isSearching: isSearching)
+      onAction(button, pick, target)
     }
     // 用不了的按钮仍能聚焦，没聚焦时调暗。
     .opacity(button.isEnabled || focusedButton == index ? 1 : 0.5)

@@ -42,6 +42,8 @@ final class MovieFilesTests: XCTestCase {
     let later = file("c", position: 900, playedAt: 30)
     XCTAssertEqual(current.improvedResume(in: [current, finished]), finished)
     XCTAssertNil(finished.improvedResume(in: [finished, current]))
+    XCTAssertNil(finished.improvedResume(in: [current]), "同服分卷未返回也不能用过期续播点覆盖已看完的当前文件")
+    XCTAssertEqual(finished.improvedResume(in: [later]), later)
     XCTAssertNil(later.improvedResume(in: [later, finished]))
     XCTAssertEqual(current.improvedResume(in: [current, finished, later]), later)
     XCTAssertNil(current.improvedResume(in: [current, file("b", played: true, playedAt: 10)]))
