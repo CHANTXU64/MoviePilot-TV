@@ -154,12 +154,19 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     static let budget: TimeInterval = 10
     var attempts = 0
     var deadline: Date?
+    // 已读到数据后的起播续取只影响首帧前这次等待，不占用正常断流重连的次数和时限。
+    var startupRetryDeadline: Date?
+    var canRetryStartup: Bool { attempts == 0 && startupRetryDeadline == nil }
+    var waitDeadline: Date? {
+      guard let startupRetryDeadline else { return deadline }
+      return min(deadline ?? startupRetryDeadline, startupRetryDeadline)
+    }
 
     mutating func next(retryAfter: Date?) -> Date? {
       guard attempts < Self.delays.count else { return nil }
       let now = Date()
       let date = max(now.addingTimeInterval(Self.delays[attempts]), retryAfter ?? now)
-      guard date < (deadline ?? now.addingTimeInterval(Self.budget)) else { return nil }
+      guard date < (waitDeadline ?? now.addingTimeInterval(Self.budget)) else { return nil }
       attempts += 1
       return date
     }
@@ -281,6 +288,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   func didPresentFirstFrame() {
     condition.withLock {
       openingSTRM = nil
+      recovery.startupRetryDeadline = nil
       condition.broadcast()
     }
   }
@@ -373,7 +381,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     let range: String
     if bounded && position == 0 && length == nil {
       range = "bytes=0-\(Self.resumedHeadBytes - 1)"
-    } else if openingSTRM != nil, recovery.attempts == 0, let length, length - position > Self.startupRangeBytes {
+    } else if openingSTRM != nil, recovery.canRetryStartup, let length, length - position > Self.startupRangeBytes {
       // 解封装器跳过大附件后，按引擎的 32 MiB 窗口取首段；重连和正常播放沿用开放范围。
       range = "bytes=\(position)-\(position + Self.startupRangeBytes - 1)"
     } else {
@@ -445,7 +453,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
         return false
       case .reading(let task):
         // 从解封装器真正缺字节时开始计时。响应头、其他指针唤醒和已缓存的播放时间都不算新数据。
-        var deadline = position == requestStart ? recovery.deadline : nil
+        var deadline = position == requestStart ? recovery.waitDeadline : nil
         if let policy = openingSTRM, receivedData {
           let limit = readDeadline ?? Date().addingTimeInterval(policy.firstByteTimeout)
           readDeadline = limit
@@ -455,12 +463,14 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
           if deadline <= Date() {
             traces[task.taskIdentifier]?.timedOut = true
             record(.completed, task: task, errorCode: NSURLErrorTimedOut)
-            if let policy = source.strmPolicy, recovery.attempts == 0,
+            if let policy = source.strmPolicy, recovery.canRetryStartup,
               !receivedData || (openingSTRM != nil && seekable) {
               // 首次无响应时换一种 Range；已交付过数据时从未读位置续取一次。
               task.cancel()
               readDeadline = nil
-              recovery = Recovery(attempts: 1, deadline: Date().addingTimeInterval(policy.sizeProbeTimeout))
+              let retryDeadline = Date().addingTimeInterval(policy.sizeProbeTimeout)
+              if receivedData { recovery.startupRetryDeadline = retryDeadline }
+              else { recovery = Recovery(attempts: 1, deadline: retryDeadline) }
               state = .idle
             } else {
               fail(.sourceOpenFailed, domain: NSURLErrorDomain, code: NSURLErrorTimedOut)
@@ -471,7 +481,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
         }
       case .renewing(let sent, let renewal):
         // 断线重连中的认证沿用该次重连剩余的时间，不能到期后再发一个注定失败的 Range。
-        let deadline = min(renewal?.deadline ?? .distantFuture, recovery.deadline ?? .distantFuture)
+        let deadline = min(renewal?.deadline ?? .distantFuture, recovery.waitDeadline ?? .distantFuture)
         if deadline <= Date() {
           fail(.sourceRefused, code: 401)
         } else if source.isReady, sent != headers {
@@ -722,6 +732,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
         return
       }
       if !data.isEmpty {
+        recovery.startupRetryDeadline = nil
         if source.strmPolicy != nil, !reconnecting, position == requestStart, buffer.isEmpty {
           recovery = Recovery()
         }

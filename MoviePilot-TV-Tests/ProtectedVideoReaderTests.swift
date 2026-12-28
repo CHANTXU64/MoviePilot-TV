@@ -345,6 +345,43 @@ final class ProtectedVideoReaderTests: XCTestCase {
     ])
   }
 
+  func testSTRMFirstFrameReleasesPendingStartupRetryDeadline() async throws {
+    let requests = Requests()
+    let retryStarted = expectation(description: "收到从未读字节开始的起播续取")
+    let sendBody = DispatchSemaphore(value: 0)
+    let (hold, release) = AsyncStream<Void>.makeStream()
+    let server = try await PlaybackHTTPFixture.start { request in
+      requests.record(request)
+      if requests.all.count == 1 {
+        return Self.range(request, data: Data(0..<8), disconnectAfter: 4)
+      }
+      retryStarted.fulfill()
+      _ = sendBody.wait(timeout: .now() + 4)
+      return Self.range(request, data: Data(0..<8))
+    } beforeClosing: {
+      for await _ in hold {}
+    }
+    defer { sendBody.signal(); release.finish(); server.cancel() }
+    let reader = ProtectedVideoReader(url: try url(server), headers: [:], probeDisc: false,
+      strmPolicy: .init(firstByteTimeout: 0.25, sizeProbeTimeout: 0.5))
+    defer { reader.retire() }
+    let read = Task.detached {
+      var bytes: [UInt8] = []
+      var byte: UInt8 = 0
+      while reader.read(&byte, size: 1) == 1 { bytes.append(byte) }
+      return bytes
+    }
+    await fulfillment(of: [retryStarted], timeout: 2)
+    reader.didPresentFirstFrame()
+    // 首帧来自已经交付的四个字节。等原续取期限过去，再放行同一个请求。
+    try await Task.sleep(for: .milliseconds(700))
+    sendBody.signal()
+    let bytes = await read.value
+    XCTAssertEqual(bytes, Array(0..<8))
+    XCTAssertNil(reader.failure)
+    XCTAssertEqual(requests.ranges, ["range: bytes=0-", "range: bytes=4-"])
+  }
+
   func testSTRMStartupSecondRangeWithoutBodyExhaustsOneRetry() async throws {
     let requests = Requests()
     let (hold, release) = AsyncStream<Void>.makeStream()
@@ -1577,7 +1614,7 @@ extension ProtectedVideoReaderTests {
   }
 
   func testReconnectingRequestSharesDeadlineAndCanBeCancelled() async throws {
-    for cancel in [true, false] {
+    for (cancel, strm) in [(true, false), (false, false), (false, true)] {
       let started = expectation(description: "收到断线后的续读请求")
       let ended = expectation(description: "读取器解除等待")
       let release = DispatchSemaphore(value: 0)
@@ -1595,7 +1632,8 @@ extension ProtectedVideoReaderTests {
       defer { server.cancel() }
       var lines: [String] = []
       let diagnostics = PlaybackDiagnostics(playbackID: UUID()) { _, line in lines.append(line) }
-      let reader = ProtectedVideoReader(url: try url(server), headers: ["Cookie": "fixture"], probeDisc: false,
+      let reader = ProtectedVideoReader(url: try url(server), headers: strm ? [:] : ["Cookie": "fixture"],
+        probeDisc: false, strmPolicy: strm ? .init(firstByteTimeout: 3, sizeProbeTimeout: 2) : nil,
         diagnostics: diagnostics)
       defer { reader.retire() }
       let begin = ContinuousClock.now
@@ -1607,6 +1645,8 @@ extension ProtectedVideoReaderTests {
       }
       await fulfillment(of: [started], timeout: 3)
       if cancel { reader.cancel() }
+      // 503 引起的重连在出画后仍受原有的 10 秒预算限制。
+      if strm { reader.didPresentFirstFrame() }
       await fulfillment(of: [ended], timeout: cancel ? 1 : 12)
       release.signal()
       let result = await read.value
