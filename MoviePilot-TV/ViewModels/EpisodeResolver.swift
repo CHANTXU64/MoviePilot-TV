@@ -3143,7 +3143,7 @@ final class EpisodeResolver {
     var navigation = queued
     var episodeIDsOnServer: Set<Int>?
     // 首页和按首集 ID 直接换集时，整理记录里的结束集不在详情中。只采用与正在播的文件一致的索引。
-    let checkHistory = direction == .next && queued.coverage.ids.isEmpty && playback.item.path != nil
+    let checkHistory = direction == .next && queued.discProgram == nil && queued.coverage.ids.isEmpty && playback.item.path != nil
     if direction == .previous || checkHistory {
       let index =
         if let refreshedIndex { refreshedIndex } else {
@@ -3217,7 +3217,7 @@ final class EpisodeResolver {
     }
     let current = ServerEpisodeLookup.loaded(try await sessionEpisodeIndex(
       queued.context, on: playback.connection, remembering: Set(list.compactMap(\.tmdbEpisodeID))).index)
-    return try await EpisodeNavigator.playableEntries(in: list) { episode in
+    return try await EpisodeNavigator.playableEntries(in: list, discProgram: queued.discProgram) { episode in
       EpisodeQueueStatus.onCurrentServer(episode, lookup: current) ?? .absent
     }
   }

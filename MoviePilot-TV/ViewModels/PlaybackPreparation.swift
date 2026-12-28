@@ -210,9 +210,10 @@ enum PlaybackPreparation {
       try await playableItem(requested, on: connection, read: read, workTMDBID: episode?.context.tmdbID)
     }
     let versions = try await connection.playbackVersions(for: item, isPlayback: true)
-    let selection = try selectVersion(
-      from: versions, item: item, server: connection.serverName, scope: scope,
-      workTMDBID: episode?.context.tmdbID, preferredSourceID: preferredSourceID, useMemory: episode?.isManualOnly != true)
+    let selection = try await selectForPlayback(
+      from: versions, item: item, on: connection, scope: scope,
+      workTMDBID: episode?.context.tmdbID, preferredSourceID: preferredSourceID ?? episode?.discProgram?.sourceID,
+      useMemory: episode?.isManualOnly != true)
     guard let api = scope.apiService else { throw CancellationError() }
     return PlaybackPlan(
       connection: connection, selection: selection, episode: episode,
@@ -603,12 +604,22 @@ enum PlaybackSwitch {
       var queued = episode.flatMap { requested in
         original.episode.map {
           QueuedEpisode(context: $0.context, episode: requested.episode, seasonEpisodes: requested.seasonEpisodes,
-                        previouslyCovered: requested.previouslyCovered)
+                        discProgram: requested.discProgram, previouslyCovered: requested.previouslyCovered)
         }
       }
       var plan: PlaybackPlan
       if let queued, sourceID == nil {
-        plan = try await resolver.prepareSwitchedEpisode(id, queued, on: connection)
+        if let local = connection as? DiscLibraryConnection {
+          guard let inventory = local.inventory, case .playable(let item) = inventory.queueStatus(queued.episode),
+            item.id == id else { throw DiscError.changed }
+          plan = try await local.plan(for: queued, fromQueue: true)
+        } else {
+          if let program = queued.discProgram {
+            guard program == original.episode?.discProgram, program.itemID == id else { throw DiscError.changed }
+          }
+          plan = try await resolver.prepareSwitchedEpisode(id, queued, on: connection)
+          plan.fromDiscQueue = true
+        }
       } else {
         let item: ServerMediaItem
         if sourceID != nil, id == original.item.id {

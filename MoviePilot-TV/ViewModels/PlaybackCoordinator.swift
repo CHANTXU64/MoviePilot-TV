@@ -283,8 +283,8 @@ struct PreparedPlayback {
     workTMDBID = original?.workTMDBID
     pick = original?.pick
     discExpectation = original?.discExpectation
-    self.episode = original?.episode ?? episode
     self.moviePilot = original?.moviePilot ?? moviePilot
+    setEpisodeContext(original?.episode ?? episode)
     pendingUpdate = read?.pendingUpdate(for: self)
   }
 
@@ -323,6 +323,18 @@ struct PreparedPlayback {
 
   var title: String { PlaybackTitles.singleLine(titles) }
 
+  mutating func setEpisodeContext(_ queued: QueuedEpisode?) {
+    episode = queued
+    guard let queued, !(connection is DiscLibraryConnection),
+      let program = stream.primary.payload.disc?.program(for: stream.version),
+      program.includes(queued.episode, item: item) else {
+      episode?.discProgram = nil
+      return
+    }
+    episode?.discProgram = program
+  }
+
+  var queueItemID: String { episode.flatMap { $0.discProgram?.queueID($0.episode) } ?? item.id }
   var isManualOnly: Bool { episode?.isManualOnly == true }
   var isIndependentDisc: Bool { stream.discAttempt?.independent == true }
   var isTemporary: Bool { isManualOnly || isIndependentDisc }
@@ -1170,11 +1182,26 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     _ direction: EpisodeNavigator.Direction, from playback: PreparedPlayback, refresh: Bool = false
   ) async throws -> EpisodeNavigator.Outcome {
     guard !playback.isManualOnly else { return .end }
+    if let local = playback.connection as? DiscLibraryConnection, let inventory = local.inventory, let queued = playback.episode {
+      return try await withPlaybackAccess {
+        try local.validateForReading()
+        return try await EpisodeNavigator.adjacent(direction, from: queued, currentItemID: playback.item.id,
+          loadSeason: { $0 == inventory.work.season ? queued.seasonEpisodes : [] },
+          status: { inventory.queueStatus($0) })
+      }
+    }
     return try await withPlaybackAccess { try await episodeResolver.adjacentEpisode(direction, from: playback, refresh: refresh) }
   }
 
   func playableEpisodes(inSeason season: Int, from playback: PreparedPlayback) async throws -> [EpisodeQueueEntry] {
     guard !playback.isManualOnly else { return [] }
+    if let local = playback.connection as? DiscLibraryConnection, let inventory = local.inventory, let queued = playback.episode {
+      guard season == inventory.work.season else { return [] }
+      return try await withPlaybackAccess {
+        try local.validateForReading()
+        return try await EpisodeNavigator.playableEntries(in: queued.seasonEpisodes, status: { inventory.queueStatus($0) })
+      }
+    }
     return try await withPlaybackAccess { try await episodeResolver.playableEpisodes(inSeason: season, from: playback) }
   }
 

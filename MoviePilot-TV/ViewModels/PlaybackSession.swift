@@ -111,7 +111,7 @@ final class PlaybackSession: Identifiable {
           for: item, media: nil, on: connection, scope: scope, includingQueue: includingQueue),
         let self, scope.canContinue, !isStopped, (try? connection.validateForReading()) != nil
       else { return }
-      prepared.episode = result.episode
+      prepared.setEpisodeContext(result.episode)
       prepared.moviePilot = result.metadata
       prepared.workTMDBID = result.workTMDBID
       recordMainPlaybackIfReady()
@@ -138,7 +138,7 @@ final class PlaybackSession: Identifiable {
       cancelEpisodeContextLoad()
       return
     }
-    if next.episode == nil { next.episode = prepared.episode }
+    if next.episode == nil { next.setEpisodeContext(prepared.episode) }
     next.discExpectation = prepared.discExpectation
     if next.moviePilot == nil {
       next.moviePilot = prepared.moviePilot

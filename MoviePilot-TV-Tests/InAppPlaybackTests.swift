@@ -28014,6 +28014,7 @@ private final class PlaybackStub: @unchecked Sendable {
     var transferHistory: String?
     var discListings: [String: (Int, String)] = [:]
     var localRoots = "[]"
+    var localRootsStatus = 200
     var nfoFiles: [String: String] = [:]
     /// 按查询回整理记录：`title|page` → `data`（`{"list":[…],"total":…}`）。不为空时优先，没列出的查询回空的一页。
     var transferHistoryPages: [String: String] = [:]
@@ -28164,7 +28165,7 @@ private final class PlaybackURLProtocol: URLProtocol {
       {
         respond(200, episodes, after: scenario.tmdbEpisodesGates[url.path])
       } else if url.path == "/api/v1/storage/directories" {
-        respond(200, #"{"success":true,"data":\#(scenario.localRoots)}"#)
+        respond(scenario.localRootsStatus, #"{"success":true,"data":\#(scenario.localRoots)}"#)
       } else if url.path == "/api/v1/storage/download" {
         let file = try? JSONDecoder().decode(DiscFileItem.self, from: recorded.body)
         if let xml = scenario.nfoFiles[file?.path ?? ""] {
@@ -34046,6 +34047,91 @@ extension PlaybackCoordinatorTests {
     return parent
   }
 
+  func testBluRayServerEpisodePreservesOriginalResumeAndNextStreamWhenStorageIsOffline() async throws {
+    configureDefaultOrderLibrary()
+    let third = #"{"Id":"e-s2e3","Type":"Episode","SeriesId":"s1","ParentIndexNumber":2,"IndexNumber":3,"RunTimeTicks":36000000000,"UserData":{"PlaybackPositionTicks":6000000000}}"#
+    let fifth = #"{"Id":"e-s2e5","Type":"Episode","SeriesId":"s1","ParentIndexNumber":2,"IndexNumber":5,"ProviderIds":{"Tmdb":"557"}}"#
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|s1"] = Self.series()
+      $0.items["\(Self.lan)|e-s2e3"] = third
+      $0.items["\(Self.lan)|e-s2e5"] = fifth
+      $0.localRootsStatus = 503
+      $0.playbackInfo = #"{"PlaySessionId":"ps","MediaSources":[{"Id":"disc","Container":"mpegts","Protocol":"File","Path":"/library/Show/Season 02/DISC1","VideoType":"BluRay","RunTimeTicks":36000000000}]}"#
+    }
+    let app = makeCoordinator(makeService())
+    defer { app.endCurrentSession() }
+    await run(app, .serverEpisode(serverName: "emby", itemID: "e-s2e3"))
+    let session = try XCTUnwrap(app.session, app.failure?.message ?? "")
+    XCTAssertTrue(session.mediaSource.isBluRayFolder)
+    XCTAssertNil(session.playback.stream.discAttempt)
+    XCTAssertEqual(session.startSeconds, 600)
+    XCTAssertEqual(episodeStorageReads, 0)
+    XCTAssertTrue(session.playback.stream.capabilities.contains(.writesProgress))
+    app.endCurrentSession()
+    let list = try defaultSeason2Episodes()
+    let queued = QueuedEpisode(context: context(group: nil), episode: list[1], seasonEpisodes: list)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|e-s2e3"] = Self.embyEpisode("e-s2e3", season: 2, episode: 3, tmdb: 555)
+      $0.playbackInfoByItem["\(Self.lan)|e-s2e3"] = Self.playbackInfo(container: "mkv")
+    }
+    await run(app, .episode(queued, accepting: .confirmedOnly))
+    let ordinary = try XCTUnwrap(app.session, app.failure?.message ?? "")
+    let next = QueuedEpisode(context: queued.context, episode: list[3], seasonEpisodes: list)
+    var result: PlaybackCoordinator.SwitchResult?
+    app.switchItem(to: "e-s2e5", episode: next, in: ordinary) { result = $0 }
+    await app.switchTaskForTesting?.value
+    guard case .switched = result else { return XCTFail("辅助查找失败不应阻断原流 \(String(describing: result))") }
+    XCTAssertEqual(ordinary.item.id, "e-s2e5")
+    XCTAssertTrue(ordinary.mediaSource.isBluRayFolder)
+    XCTAssertNil(ordinary.playback.stream.discAttempt)
+    XCTAssertNil(app.discPicker.request)
+    XCTAssertGreaterThan(episodeStorageReads, 0)
+  }
+
+  func testBluRayProgramNavigationKeepsOneServerIDAndTwoEpisodeChoices() async throws {
+    configureMultiEpisodeFile()
+    let api = makeService()
+    let app = makeCoordinator(api)
+    defer { app.endCurrentSession() }
+    let list = try defaultSeason2Episodes()
+    let context = context(group: nil)
+    await run(app, .episode(.init(context: context, episode: list[1], seasonEpisodes: list), accepting: .confirmedOnly))
+    let session = try XCTUnwrap(app.session)
+    let ordinary = try await app.playableEpisodes(inSeason: 2, from: session.playback)
+    XCTAssertEqual(ordinary.map(\.episode.tmdbEpisodeID), [555])
+    var playback = session.playback
+    let itemID = playback.item.id
+    let range = try XCTUnwrap(DiscEpisodeRange.parse("S02E03-E04", season: 2))
+    let program = DiscEpisodeProgram(itemID: itemID, sourceID: session.mediaSource.id, discID: "verified", range: range)
+    playback.episode?.discProgram = program
+    let options = try await app.playableEpisodes(inSeason: 2, from: playback)
+    XCTAssertEqual(options.map(\.episode.tmdbEpisodeID), [555, 556])
+    let next = try await app.adjacentEpisode(.next, from: playback, refresh: true)
+    guard case .play(let fourth, false) = next else { return XCTFail("不能跳过第二张分集表 \(next)") }
+    XCTAssertEqual(fourth.episode.tmdbEpisodeID, 556)
+    let dto = BaseItemDto.playback(fourth.item, episode: fourth.queued(in: context), api: api)
+    XCTAssertNotEqual(dto.id, playback.queueItemID)
+    XCTAssertEqual(dto.playbackItemID, itemID)
+    playback.episode = fourth.queued(in: context)
+    let previous = try await app.adjacentEpisode(.previous, from: playback)
+    guard case .play(let third, false) = previous else { return XCTFail("同盘应可回到上一集") }
+    XCTAssertEqual(third.episode.tmdbEpisodeID, 555)
+    XCTAssertEqual(third.item.id, itemID)
+    XCTAssertEqual(third.discProgram, program)
+
+    // 同一条目和源 ID 改指普通合并文件，不能将整段当成下一张播放列表。
+    let read = app.reporterForTesting.progressRead
+    var replacement = try await PlaybackPreparation.prepare(playback.item, on: session.connection,
+      read: read, episode: fourth.queued(in: context))
+    replacement.fromDiscQueue = true
+    XCTAssertEqual(replacement.selection.version.source.id, program.sourceID)
+    XCTAssertFalse(replacement.selection.version.source.isBluRayFolder)
+    do {
+      _ = try await replacement.prepareStream(using: read)
+      XCTFail("片源已换成普通流，不能从头重复上一集")
+    } catch { XCTAssertEqual(error as? DiscError, .changed) }
+  }
+
   func testBluRayDetailsExposePlaybackWithoutServerFileOrSidecar() async throws {
     enableInAppPlaybackPreferenceForTest()
     let (app, api, streams) = mpPlayback(servers: [], version: "v3.3.9")
@@ -35723,6 +35809,27 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(cached?.id, "e1")
     XCTAssertNil(cached?.seriesID)
     coordinator.endCurrentSession()
+  }
+
+  func testBluRaySparseSeriesRecheckUsesFreshMembershipWithoutChangingSharedDetail() async throws {
+    let (app, _, _) = mpPlayback(servers: [#"{"name":"mp","type":"trimemedia","enabled":true}"#])
+    let queued = try mpSeriesFixture()
+    let connection = try await mpConnection(app)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|e1"] = #"{"item_id":"e1","item_type":"Episode","title":"第一集","season_number":1,"episode_number":1,"media_sources":[{"id":"source1"}]}"#
+    }
+    await run(app, .episode(queued, accepting: .confirmedOnly))
+    defer { app.endCurrentSession() }
+    let item = try XCTUnwrap(app.session?.item)
+    let fresh = try await VerifiedPlaybackTarget.freshEpisode(item, connection: connection)
+    XCTAssertEqual(fresh.seriesID, "s1")
+    let raw = try await connection.item(id: "e1", timeout: nil)
+    XCTAssertNil(raw?.seriesID)
+    PlaybackURLProtocol.stub.configure { $0.browse["mp|season-episodes|s1|season1"] = "[]" }
+    do {
+      _ = try await VerifiedPlaybackTarget.freshEpisode(fresh, connection: connection)
+      XCTFail("集已移出原季，不能用旧列表续认")
+    } catch { XCTAssertEqual(error as? DiscError, .changed) }
   }
 
   func testMPExpiredSparseSeriesFileRequiresCurrentSeasonMembership() async throws {

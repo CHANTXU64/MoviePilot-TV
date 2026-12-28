@@ -713,10 +713,10 @@ final class MediaSession {
   private func lookUpNextAfterEnd(_ episodeQueue: any MediaPlayerQueue) {
     isSwitchingItem = true
     nextLookupTask?.cancel()
-    let endedItemID = session.item.id
+    let endedItemID = session.playback.queueItemID
     nextLookupTask = Task { [weak self] in
       let result = await episodeQueue.lookUpNext()
-      guard let self, !Task.isCancelled, !self.isStopped, self.session.item.id == endedItemID else { return }
+      guard let self, !Task.isCancelled, !self.isStopped, self.session.playback.queueItemID == endedItemID else { return }
       self.nextLookupTask = nil
       self.isSwitchingItem = false
       switch result {
@@ -1031,7 +1031,7 @@ final class MediaSession {
 
   /// 改播另一集或另一个版本（Swiftfin 的 `playNewItem`）。取代仍在进行的播完查询。
   func playNewItem(intent: PlaybackIntent) {
-    guard !isStopped, interruptionMessage == nil, let itemID = intent.item.id else { return }
+    guard !isStopped, interruptionMessage == nil, let itemID = intent.item.playbackItemID else { return }
     switchPlayback(.item(
       itemID, sourceID: intent.configuration.mediaSourceID,
       position: intent.configuration.startSeconds?.seconds ?? 0, episode: intent.item.queuedEpisode))

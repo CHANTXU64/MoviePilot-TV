@@ -329,7 +329,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     item.addedAt = dateCreated.flatMap(EmbyDate.parse)
     if kind == .movie { item.linkedMovieIDs = linkedItemIDs }
     item.movieResolution = movieResolution
-    if kind == .movie { item.discMetadata = discMetadata }
+    if kind == .movie || kind == .episode || kind == .series { item.discMetadata = discMetadata }
     item.partCount = partCount
     return item
   }

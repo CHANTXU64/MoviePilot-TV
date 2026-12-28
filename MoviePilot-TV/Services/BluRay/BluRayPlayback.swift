@@ -100,7 +100,7 @@ extension PlaybackPlan {
       let disc = try await MoviePilotDiscLocator.open(inventory, episode: episode, connection: local, scope: read.scope, fromQueue: fromDiscQueue)
       return try await open(disc, read: read, transition: transition, forceIndependent: true)
     }
-    guard version.item.kind == .movie else { return nil }
+    guard version.item.kind == .movie || version.item.kind == .episode else { return nil }
     if case .restore(let previous) = transition.operation {
       guard let disc = previous.disc else {
         // 原来播的是普通文件或已回退的同版流，不能趁回切重新找盘。
@@ -113,10 +113,36 @@ extension PlaybackPlan {
       return try await open(disc, read: read, transition: transition, forceIndependent: previous.discAttempt?.independent == true)
     }
     // 用户明确选回普通文件时只打开这份文件。下次从详情页正常播放仍可使用选盘记忆。
-    if !findDisc, case .manual = version.preference, !version.source.isBluRayFolder { return nil }
+    if !findDisc, case .manual = version.preference, !version.source.isBluRayFolder, !fromDiscQueue { return nil }
     let host: DiscPicker.Host = switch transition.operation {
     case .restart: .interruption
     default: .player
+    }
+    if version.item.kind == .episode {
+      let program = fromDiscQueue ? episode?.discProgram : nil
+      if let program, program.itemID != version.item.id || program.sourceID != version.uniqueSourceID
+        || !version.source.isBluRayFolder { throw DiscError.changed }
+      guard version.source.isBluRayFolder else { return nil }
+      // 原流已有本人的续播位置时继续用该时间轴。同盘已区分的独立节目不得退回合并文件。
+      if program == nil, !findDisc,
+        read.applying(to: version.resolvedItem, on: connection, versionItemID: version.source.itemID).watchState.resumes {
+        return nil
+      }
+      let selected: BluRayDisc?
+      do {
+        selected = try await VerifiedPlaybackTarget.episodeDisc(version, connection: connection, scope: read.scope,
+          queued: episode, host: host, fromQueue: fromDiscQueue)
+      } catch is CancellationError { throw CancellationError() }
+      catch {
+        try read.scope.check()
+        try connection.validateForReading()
+        if program != nil || (error as? DiscError).map({ [.scope, .changed, .playbackDenied].contains($0) }) == true { throw error }
+        if case .episodeUnavailable? = error as? PlaybackError { throw error }
+        return nil
+      }
+      if let program, selected?.program(for: version) != program { throw DiscError.changed }
+      guard let selected else { return nil }
+      return try await open(selected, read: read, transition: transition, forceIndependent: true)
     }
     let disc: BluRayDisc
     do {

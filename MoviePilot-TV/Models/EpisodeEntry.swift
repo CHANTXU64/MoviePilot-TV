@@ -84,6 +84,17 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   /// 当前账号能否取消本机发起的试看。
   let canCancelTrial: Bool
   let allowsSeasonDateOffset: Bool
+  private(set) var localDisc: DiscInventory?
+  var needsFilePreview: Bool { offersPlayback && localDisc == nil }
+
+  /// 季列表可能仍显示缺集，而本机的试看已经入库或正在跟踪。同一份结论决定面板、卡片和播放目标。
+  func supplementing(_ inventory: DiscInventory?, episode: MoviePilotEpisode, hasServer: Bool) -> Self {
+    guard !offersPlayback, !trial.isInProgress, !trial.isTracked, !trial.isSubmissionUnconfirmed,
+      let inventory, inventory.fillsMissing(episode, availability: availability, hasServer: hasServer) else { return self }
+    var result = Self(availability: .playable(server: "MoviePilot 蓝光原盘"))
+    result.localDisc = inventory
+    return result
+  }
 
   init(
     availability: EpisodeAvailability?, isCheckingAvailability: Bool = false,
