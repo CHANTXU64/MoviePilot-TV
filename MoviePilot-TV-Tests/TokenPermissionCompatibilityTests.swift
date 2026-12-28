@@ -238,7 +238,7 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
 
     XCTAssertEqual(
       ContentViewModel.visibleTabs(for: token),
-      [.home, .search, .system]
+      [.search, .home, .system]
     )
   }
 
@@ -418,7 +418,7 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
 
     XCTAssertEqual(
       ContentViewModel.visibleTabs(for: token),
-      [.home, .subscriptions, .recommend, .explore, .search, .status, .system]
+      [.search, .home, .subscriptions, .recommend, .explore, .status, .system]
     )
   }
 
@@ -426,7 +426,7 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
     XCTAssertEqual(
       ContentViewModel.resolvedSelectedTab(
         .status,
-        visibleTabs: [.home, .search, .system]
+        visibleTabs: [.search, .home, .system]
       ),
       .home
     )
@@ -434,7 +434,7 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
     XCTAssertEqual(
       ContentViewModel.resolvedSelectedTab(
         .system,
-        visibleTabs: [.home, .search, .system]
+        visibleTabs: [.search, .home, .system]
       ),
       .system
     )

@@ -97,7 +97,7 @@ final class FeaturePermissionTests: XCTestCase {
       "subscribe.share": false, "manage.downloading": false, "manage.filemanager": false,
     ])
     let partial = service(limited)
-    XCTAssertEqual(ContentViewModel.visibleTabs(for: limited), [.home, .subscriptions, .explore, .search, .status, .system])
+    XCTAssertEqual(ContentViewModel.visibleTabs(for: limited), [.search, .home, .subscriptions, .explore, .status, .system])
     XCTAssertEqual(SearchViewModel(apiService: partial).availableSearchTypes, [.unified])
     XCTAssertTrue(partial.accessPolicy.canTransfer(fromHistory: true))
     XCTAssertFalse(partial.accessPolicy.canTransfer(fromHistory: false))

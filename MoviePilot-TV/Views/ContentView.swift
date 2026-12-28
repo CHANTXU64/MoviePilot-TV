@@ -7,6 +7,7 @@ struct ContentView: View {
   @EnvironmentObject private var topShelfManager: TopShelfManager
   @EnvironmentObject private var notificationManager: NotificationManager
   @Environment(\.accountBook) private var accountBook
+  @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
   @State private var spinnerSpots = AccountSpinnerSpots()
 
   init(viewModel: @autoclosure @escaping () -> ContentViewModel) {
@@ -19,7 +20,7 @@ struct ContentView: View {
         AccountPickerView(book: accountBook)
       } else if viewModel.canPresentContent {
         let client = viewModel.sessionManager.current
-        MainContentView(viewModel: viewModel, apiService: client)
+        MainContentView(viewModel: viewModel, apiService: client, voiceOverEnabled: voiceOverEnabled)
           .environmentObject(client)
           .environmentObject(notificationManager.sender(for: client))
           .id(viewModel.sessionInstanceID)
@@ -234,13 +235,15 @@ struct SessionAlerts: ViewModifier {
 
 struct MainContentView: View {
   private let apiService: APIService
+  private let voiceOverEnabled: Bool
   @ObservedObject var viewModel: ContentViewModel
   private var initialTopShelfRoute: PendingTopShelfRoute? { viewModel.topShelfRoute }
   @State private var mediaActionHandler: MediaActionHandler
 
-  init(viewModel: ContentViewModel, apiService: APIService) {
+  init(viewModel: ContentViewModel, apiService: APIService, voiceOverEnabled: Bool) {
     self.viewModel = viewModel
     self.apiService = apiService
+    self.voiceOverEnabled = voiceOverEnabled
     _mediaActionHandler = State(initialValue: MediaActionHandler(apiService: apiService))
   }
 
@@ -250,8 +253,27 @@ struct MainContentView: View {
   private var selectedTab: ContentViewModel.Tab { viewModel.selectedTab }
   private var allowsRequests: Bool { !viewModel.isPreparingStartupSession }
 
+  /// tvOS 的原生标签栏从标题读取按钮名称，VoiceOver 开启时提供完整标题。
+  @ViewBuilder
+  private func iconTabLabel(_ title: LocalizedStringKey, systemImage: String) -> some View {
+    if voiceOverEnabled {
+      Label(title, systemImage: systemImage)
+    } else {
+      Image(systemName: systemImage)
+    }
+  }
+
   var body: some View {
     TabView(selection: $viewModel.selectedTab) {
+      if viewModel.visibleTabs.contains(.search) {
+        Tab(value: ContentViewModel.Tab.search) {
+          if allowsRequests { SearchView(apiService: apiService, isSelected: selectedTab == .search) }
+        } label: {
+          iconTabLabel("搜索", systemImage: AppSymbol.search)
+        }
+        .accessibilityLabel("搜索")
+      }
+
       Tab("媒体库", systemImage: AppSymbol.tabHome, value: ContentViewModel.Tab.home) {
         if allowsRequests { HomeView(apiService: apiService, isSelected: selectedTab == .home) }
       }
@@ -283,23 +305,21 @@ struct MainContentView: View {
             onOpenSettings: { viewModel.openSettings(.exploreContent) })
         }
       }
-      if viewModel.visibleTabs.contains(.search) {
-        Tab("搜索", systemImage: AppSymbol.search, value: ContentViewModel.Tab.search) {
-          if allowsRequests { SearchView(apiService: apiService, isSelected: selectedTab == .search) }
-        }
-      }
       if viewModel.visibleTabs.contains(.status) {
         Tab("状态", systemImage: AppSymbol.tabStatus, value: ContentViewModel.Tab.status) {
           if allowsRequests { StatusView(apiService: apiService, isSelected: selectedTab == .status) }
         }
       }
-      Tab("设置", systemImage: AppSymbol.tabSettings, value: ContentViewModel.Tab.system) {
+      Tab(value: ContentViewModel.Tab.system) {
         if allowsRequests {
           SystemView(
             isSelected: selectedTab == .system, apiService: apiService,
             pendingPage: $viewModel.pendingSettingsPage, accountForm: $viewModel.accountForm)
         }
+      } label: {
+        iconTabLabel("设置", systemImage: AppSymbol.tabSettings)
       }
+      .accessibilityLabel("设置")
     }
     .foregroundColor(.primary)
     .onChange(of: initialTopShelfRoute?.id) { _, id in

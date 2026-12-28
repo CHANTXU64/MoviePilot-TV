@@ -2551,19 +2551,41 @@ final class AccountSwitchingTests: XCTestCase {
 
   /// 核对账号时转圈在按下的头像上。留住的画面不能妨碍新的主界面拿到焦点，否则遥控器会没有反应。
   func testChoosingAccountSpinsOnItsAvatarThenFocusesMainTabBar() async throws {
+    let seed = launch()
+    let account = try login(seed, id: 1, administrator: true)
+    _ = try login(seed, id: 2, administrator: true)
+    book(seed).selectsAccountAtLaunch = true
+    try await assertLaunchFocusesLibrary(selecting: account, delayVerification: true)
+  }
+
+  func testColdLaunchFocusesLibraryWithSearchFirst() async throws {
+    try login(launch(), id: 1)
+    try await assertLaunchFocusesLibrary(delayVerification: false)
+  }
+
+  func testColdLaunchFocusesLibraryAfterDelayedAccountCheck() async throws {
+    try login(launch(), id: 1)
+    try await assertLaunchFocusesLibrary(delayVerification: true)
+  }
+
+  private func assertLaunchFocusesLibrary(
+    selecting account: StoredAccount? = nil, delayVerification: Bool
+  ) async throws {
     let defaults = UserDefaults.standard
     let presentedVersion = defaults.string(forKey: AppChangelog.presentedVersionKey)
     defaults.set("99.0.0", forKey: AppChangelog.presentedVersionKey)
     defer { defaults.set(presentedVersion, forKey: AppChangelog.presentedVersionKey) }
-    let seed = launch()
-    let a = try login(seed, id: 1, administrator: true)
-    _ = try login(seed, id: 2, administrator: true)
-    book(seed).selectsAccountAtLaunch = true
-    await stub.respond("/user/current", json: #"{"id":1,"name":"home","is_superuser":true,"permissions":{}}"#)
-    await stub.holdNext("/user/current")
+    await configureLogin(id: 1, name: "same")
+    await stub.respond("/system/setting/MediaServers", json: #"{"data":{"value":[]}}"#)
+    if delayVerification { await stub.holdNext("/user/current") }
     let manager = launch()
     let accounts = book(manager)
-    let model = ContentViewModel(manager: manager)
+    let model = ContentViewModel(
+      manager: manager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry(extraVersions: ["v3.3.5"]))
+    if account == nil {
+      XCTAssertFalse(accounts.awaitsLaunchSelection)
+      XCTAssertTrue(model.isAwaitingRoot)
+    }
     let root = ContentView(viewModel: model)
       .environment(\.accountBook, accounts)
       .environment(\.scenePhase, .active)
@@ -2582,17 +2604,24 @@ final class AccountSwitchingTests: XCTestCase {
       previous?.makeKey()
     }
     let focus = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
-    try await waitFor { host.appeared && accounts.awaitsLaunchSelection && focus.focusedItem != nil }
-
-    XCTAssertNil(accounts.switchAccount(to: a.id))
-
     var spinner: UIView? { window.subviews.first { $0.subviews.first is UIActivityIndicatorView } }
-    try await waitFor { spinner != nil }
-    XCTAssertGreaterThanOrEqual(try XCTUnwrap(spinner).frame.width, 240)
-    XCTAssertFalse(model.canPresentContent)
+    if let account {
+      try await waitFor { host.appeared && accounts.awaitsLaunchSelection && focus.focusedItem != nil }
+      XCTAssertNil(accounts.switchAccount(to: account.id))
+      try await waitFor { spinner != nil }
+      XCTAssertGreaterThanOrEqual(try XCTUnwrap(spinner).frame.width, 240)
+    }
+    await stub.waitForRequest(path: "/api/v1/user/current")
+    if delayVerification {
+      XCTAssertFalse(model.canPresentContent)
+      await stub.resumeHeld()
+    }
 
-    await stub.resumeHeld()
     try await waitFor { model.canPresentContent && spinner == nil && isInTabBar(focus.focusedItem) }
+    XCTAssertEqual(model.visibleTabs.first, .search)
+    XCTAssertEqual(model.selectedTab, .home)
+    let focused = try XCTUnwrap(focus.focusedItem as? UIView)
+    XCTAssertEqual(focused.accessibilityLabel, "媒体库")
   }
 
   private func isInTabBar(_ item: (any UIFocusItem)?) -> Bool {
