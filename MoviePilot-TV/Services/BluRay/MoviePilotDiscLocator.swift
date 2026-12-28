@@ -216,6 +216,7 @@ final class VerifiedPlaybackTarget {
     let target = Self(scope: scope, connection: connection, version: version, item: item, ids: ids,
       additionalIDs: [:], explicit: false, pickerHost: host, memoryKey: nil, offersOriginal: true)
     try await target.verifySelection(on: item)
+    target.work = series.flatMap { DiscWork(series: $0, season: item.seasonNumber ?? season, group: queued?.context.episodeGroup) }
     let path = DiscPath.root(version.source.discHint.path, directory: true)
     let range = DiscEpisodeRange.forSource(item, name: version.source.name, path: path, season: season,
       grouped: queued?.context.episodeGroup != nil)
@@ -229,21 +230,17 @@ final class VerifiedPlaybackTarget {
         let mapped = try access.settings.mapped(path, server: connection.serverName)
         let libraries = try await access.mountLibraries()
         let paths = [mapped] + mapped.remapped(under: libraries)
-        let finder = series.flatMap { DiscWork(series: $0, season: season, group: queued?.context.episodeGroup) }
-          .map { access.nfoFinder(for: target, work: $0) }
         var valid = [MoviePilotDiscDirectoryLoader]()
-        for root in paths where libraries.contains(where: { root.inside($0) }) {
-          if root != mapped {
-            guard let finder, try await finder.permitsEpisode(root, season: season, libraries: Array(libraries)) else { continue }
-          }
-          if let loader = try? await MoviePilotDiscDirectoryLoader.locate(root, access: access) {
+        for root in paths where root == mapped || target.work != nil {
+          if let loader = try? await access.episodeLoader(at: root, target: target, in: libraries) {
             valid.append(loader)
             if root == mapped { break }
           }
           try scope.check()
+          try connection.validateForReading()
         }
         if valid.count == 1, let loader = valid.first {
-          return try await prepareEpisode(loader, target: target, checkSeries: loader.root != mapped)
+          return try await prepareEpisode(loader, target: target)
         }
       }
       guard let series, let work = DiscWork(series: series, season: season, group: queued?.context.episodeGroup) else { return nil }
@@ -255,6 +252,7 @@ final class VerifiedPlaybackTarget {
       guard entries.count == 1, let match = entries.first else { return nil }
       let access = DiscAccess(api: owner, owner: owner, target: target, proxy: nil, shared: [],
         settings: owner.verifiedDiscSettings, verify: {})
+      target.work = work
       guard let loader = try await MoviePilotDiscDirectoryLoader.locate(match.root, access: access) else { return nil }
       target.episodeSelector = DiscEpisodeSelector(number: number, range: match.range, runtime: target.episodeSelector?.runtime, fromQueue: fromQueue)
       return try await prepareEpisode(loader, target: target)
@@ -263,20 +261,13 @@ final class VerifiedPlaybackTarget {
     return try await proxy.prepareBluRayPlayback(for: target)
   }
 
-  static func prepareEpisode(_ loader: MoviePilotDiscDirectoryLoader, target: VerifiedPlaybackTarget,
-    checkSeries: Bool = false) async throws -> BluRayDisc {
+  static func prepareEpisode(_ loader: MoviePilotDiscDirectoryLoader, target: VerifiedPlaybackTarget) async throws -> BluRayDisc {
     guard let selector = target.episodeSelector else { throw DiscError.invalidTitle }
     let snapshot = try await loader.load()
     return try await BluRayDisc.prepare(snapshot, independent: true, target: target, selector: selector) {
       try await target.revalidate()
-      if checkSeries {
-        guard let season = target.item.seasonNumber,
-          let series = await PlaybackMetadataLookup.seriesItem(for: target.item, on: target.connection, scope: target.scope),
-          let work = DiscWork(series: series, season: season, group: nil),
-          try await loader.access.nfoFinder(for: target, work: work).permitsEpisode(loader.root, season: season,
-            libraries: Array(loader.access.mountLibraries())) else { throw DiscError.changed }
-      }
-      guard let current = try await MoviePilotDiscDirectoryLoader.locate(loader.root, access: loader.access),
+      let roots = try await loader.access.mountLibraries()
+      guard let current = try await loader.access.episodeLoader(at: loader.root, target: target, in: roots),
         try await DiscMemory.fingerprint(current.load()) == DiscMemory.fingerprint(snapshot) else { throw DiscError.changed }
     }
   }
@@ -345,7 +336,8 @@ final class VerifiedPlaybackTarget {
       guard current.externalIDs == item.externalIDs else { throw DiscError.changed }
       if !ids.isEmpty {
         guard let series = await PlaybackMetadataLookup.seriesItem(for: current, on: connection, scope: scope),
-          series.externalIDs == ids else { throw DiscError.changed }
+          series.externalIDs == ids,
+          work == nil || series.discMetadata.identities(series.externalIDs) == work?.ids else { throw DiscError.changed }
       }
       try await verifySelection(on: current)
       return
@@ -466,9 +458,7 @@ struct MoviePilotDiscLocator {
       guard delegated, let path = DiscPath.root(target.version.source.discHint.path, directory: true),
         target.version.source.isBluRayFolder, target.episodeSelector != nil else { throw DiscError.unavailable }
       let root = try settings.mapped(path, server: target.connection.serverName)
-      guard libraries.contains(where: { root.inside($0) }) else { throw DiscError.unavailable }
-      access.authorizeVerifiedDisc(root)
-      guard let loader = try await MoviePilotDiscDirectoryLoader.locate(root, access: access) else { throw DiscError.missing }
+      guard let loader = try await access.episodeLoader(at: root, target: target, in: libraries) else { throw DiscError.missing }
       return try await VerifiedPlaybackTarget.prepareEpisode(loader, target: target)
     }
     let history = owner.accessPolicy.canViewHistory ? owner : (delegated && api.accessPolicy.canViewHistory ? api : nil)
@@ -680,6 +670,26 @@ struct MoviePilotDiscLocator {
     owner.accountData.save(current.filter { $0 != invalid }, for: .bluRayMemory, policy: .maintenance)
   }
 
+  /// 直达路径、本人整理记录和旧书签可能没有 NFO 锚点，也必须排除当前目录的明确反证。
+  private func movieLoader(_ root: DiscPath, anchor: DiscNFOAnchor?) async throws -> MoviePilotDiscDirectoryLoader? {
+    guard let loader = try await MoviePilotDiscDirectoryLoader.locate(root, access: access) else { return nil }
+    if anchor == nil {
+      var libraries = Set<DiscPath>()
+      if delegated || root.possibleMovieParent != nil {
+        do { libraries = try await access.mountLibraries() }
+        catch {
+          try target.scope.check()
+          try target.connection.validateForReading()
+          // 本人已获准读取盘根。库列表暂时不可用时只核对盘内元数据。
+          guard !delegated, Self.temporaryCheckFailure(error) else { throw error }
+        }
+      }
+      guard try await access.inspectMount(root, target: target, libraries: libraries, loaded: loader) != .rejected
+      else { return nil }
+    }
+    return loader
+  }
+
   private func locate(saved: DiscMemory?) async throws -> (candidates: [Candidate], partial: Bool) {
     let mapped = try mappedSource()
     let direct = try target.movieRoots.map { try access.settings.mapped($0, server: target.connection.serverName) }
@@ -699,7 +709,7 @@ struct MoviePilotDiscLocator {
       guard seen.insert(root).inserted else { return }
       let edition = DiscEdition(root.editionLabel)
       guard !target.edition.conflicts(with: edition),
-        let loader = try await MoviePilotDiscDirectoryLoader.locate(root, access: access) else { return }
+        let loader = try await movieLoader(root, anchor: nfo) else { return }
       candidates.append(Candidate(loader: loader, edition: edition, exact: exact, remapped: remapped,
         remembered: remembered, nfo: nfo, historyTitle: remembered ? saved?.historyTitle : nil))
     }
@@ -885,7 +895,7 @@ struct MoviePilotDiscLocator {
     } else if target.explicit || !confirmed {
       try await access.confirmLibrary(selected.loader.root)
       try await access.confirmNFO(selected.nfo, root: selected.loader.root, target: target)
-      guard let fresh = try await MoviePilotDiscDirectoryLoader.locate(selected.loader.root, access: access)
+      guard let fresh = try await movieLoader(selected.loader.root, anchor: selected.nfo)
       else { throw DiscError.changed }
       snapshot = try await fresh.load()
     } else { snapshot = try await selected.loader.load() }
@@ -896,7 +906,7 @@ struct MoviePilotDiscLocator {
       [target, access, root = selected.loader.root, nfo = selected.nfo] in
       try await target.revalidate(checkingMovieRoots: !target.movieRoots.isEmpty)
       try await access.confirmNFO(nfo, root: root, target: target)
-      guard let loader = try await MoviePilotDiscDirectoryLoader.locate(root, access: access) else { throw DiscError.changed }
+      guard let loader = try await self.movieLoader(root, anchor: nfo) else { throw DiscError.changed }
       let current = try await loader.load()
       guard await DiscMemory.fingerprint(current) == DiscMemory.fingerprint(snapshot) else { throw DiscError.changed }
     }

@@ -11,23 +11,37 @@ nonisolated struct LocalNFO: Equatable, Sendable {
   var episode: Int?
   var aired: String?
 
+  enum Result: Sendable {
+    case parsed(LocalNFO), conflictingIDs, malformed
+  }
+
   static func parse(_ bytes: Data, kind: Kind = .movie) -> Self? {
+    guard case .parsed(let nfo) = result(bytes, kind: kind) else { return nil }
+    return nfo
+  }
+
+  @concurrent static func inspect(_ bytes: Data, kind: Kind) async -> Result { result(bytes, kind: kind) }
+
+  private static func result(_ bytes: Data, kind: Kind) -> Result {
     guard !bytes.isEmpty, bytes.count <= limit, !bytes.contains(0),
       let xml = String(data: bytes, encoding: .utf8), !xml.localizedCaseInsensitiveContains("<!DOCTYPE"),
-      !xml.localizedCaseInsensitiveContains("<!ENTITY") else { return nil }
+      !xml.localizedCaseInsensitiveContains("<!ENTITY") else { return .malformed }
     let parser = XMLParser(data: bytes)
     let reader = Reader(kind)
     parser.delegate = reader
     parser.shouldResolveExternalEntities = false
     parser.externalEntityResolvingPolicy = .never
-    guard parser.parse(), parser.parserError == nil, reader.depth == 0, reader.foundRoot else { return nil }
-    return reader.result
+    let parsed = parser.parse()
+    if reader.conflictingIDs { return .conflictingIDs }
+    guard parsed, parser.parserError == nil, reader.depth == 0, reader.foundRoot else { return .malformed }
+    return .parsed(reader.result)
   }
 
   @concurrent static func decode(_ bytes: Data, kind: Kind = .movie) async -> Self? { parse(bytes, kind: kind) }
 
   private final class Reader: NSObject, XMLParserDelegate {
     var result = LocalNFO()
+    var conflictingIDs = false
     var depth = 0
     let kind: Kind
     init(_ kind: Kind) { self.kind = kind }
@@ -94,9 +108,14 @@ nonisolated struct LocalNFO: Equatable, Sendable {
           guard value.lowercased().hasPrefix("tt") else { return }
           key = "imdb"
         }
+        // 占位值只影响当前来源。其他字段仍可能明确指向另一部作品。
         guard let id = ExternalMediaID.valid(value.lowercased(), source: key),
-          key != "imdb" || id.wholeMatch(of: /tt[0-9]+/) != nil,
-          result.ids[key] == nil || result.ids[key] == id else { parser.abortParsing(); return }
+          key != "imdb" || id.wholeMatch(of: /tt[0-9]*[1-9][0-9]*/) != nil else { return }
+        if let existing = result.ids[key], existing != id {
+          conflictingIDs = true
+          parser.abortParsing()
+          return
+        }
         result.ids[key] = id
       }
     }

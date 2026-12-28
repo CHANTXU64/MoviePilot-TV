@@ -34182,6 +34182,46 @@ extension PlaybackCoordinatorTests {
     }
   }
 
+  func testBluRayMoviePlaybackChecksParentOnHistoryAndDirectPath() async throws {
+    for direct in [false, true] {
+      for (id, imdb) in [(99, "tt1234"), (42, "tt1234"), (99, "0")] {
+        PlaybackURLProtocol.stub.reset()
+        let coordinator: PlaybackCoordinator
+        if direct {
+          configureMovie(playbackInfo: #"{"MediaSources":[{"Id":"two","Name":"DISC2/Bluray","Container":"bluray","Path":"/library/电影 (2024)/DISC2"}]}"#)
+          backendVersion = "v3.3.9"
+          PlaybackURLProtocol.stub.configure {
+            $0.items["lan.playback-tests.local|m1"] = #"{"Id":"m1","Name":"电影","Type":"Movie","ProviderIds":{"Tmdb":"42"}}"#
+          }
+          coordinator = makeCoordinator(makeService())
+        } else {
+          coordinator = mpPlayback(version: "v3.3.9").0
+          try stubDiscTwoWithDeniedContents()
+        }
+        try stubMovieNFO(tmdb: id, imdb: imdb)
+        PlaybackURLProtocol.stub.configure {
+          $0.transferHistory = #"[{"id":1,"status":true,"type":"电影","media_source":"themoviedb","media_id":42,"dest_storage":"local","dest":"/library/电影 (2024)/DISC2/"}]"#
+        }
+        defer { coordinator.cancelResolving() }
+        coordinator.play(.serverItem(serverName: direct ? "emby" : "mp", itemID: direct ? "m1" : "42"))
+        try await waitUntil {
+          coordinator.discPicker.request != nil || coordinator.failure != nil || coordinator.session != nil ||
+            coordinator.resolveTaskForTesting == nil
+        }
+        let requests = PlaybackURLProtocol.stub.requests()
+        let folders = requests.filter { $0.url.path.hasSuffix("/storage/list") }
+          .compactMap { try? JSONDecoder().decode(DiscFileItem.self, from: $0.body).path }
+        if !direct { XCTAssertTrue(requests.contains { $0.url.path.hasSuffix("/history/transfer") }) }
+        XCTAssertTrue(requests.contains { $0.url.path.hasSuffix("/storage/download") })
+        XCTAssertEqual(folders.contains { $0.contains("/BDMV/PLAYLIST/") }, id == 42, "direct=\(direct), id=\(id), imdb=\(imdb)")
+        if id == 99 {
+          XCTAssertFalse(folders.contains { $0.contains("/BDMV/CLIPINF/") || $0.contains("/BDMV/STREAM/") })
+          XCTAssertTrue(coordinator.discPicker.request?.options.isEmpty ?? true)
+        }
+      }
+    }
+  }
+
   func testBluRayDiscoveryRechecksMovieParentEvenWithTransferRecord() async throws {
     let (app, _, _) = mpPlayback(version: "v3.3.9")
     try stubMovieNFO(tmdb: 42)
@@ -34219,6 +34259,103 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(app.session?.playback.stream.discAttempt)
     XCTAssertNil(app.discPicker.request)
     XCTAssertEqual(episodeStorageReads, reads)
+  }
+
+  func testBluRayServerEpisodeExactPathRespectsConflictingSeriesNFO() async throws {
+    for id in [100, 999] {
+      PlaybackURLProtocol.stub.reset()
+      configureDefaultOrderLibrary()
+      backendVersion = "v3.3.9"
+      let root = try stubAutomaticFolder(["长风渡", "Season 02", "DISC1"])
+      let parent = "/library/长风渡"
+      let filePath = parent + "/tvshow.nfo"
+      let xml = "<tvshow><tmdbid>\(id)</tmdbid></tvshow>"
+      let file = DiscFileItem(storage: "local", path: filePath, type: "file", name: "tvshow.nfo",
+        size: Int64(xml.utf8.count))
+      let listing = try JSONEncoder().encode([DiscFileItem.directory(XCTUnwrap(DiscPath(parent + "/Season 02"))), file])
+      let exact = try JSONEncoder().encode([file])
+      PlaybackURLProtocol.stub.configure {
+        $0.discListings[parent + "/"] = (200, String(decoding: listing, as: UTF8.self))
+        $0.discListings[filePath] = (200, String(decoding: exact, as: UTF8.self))
+        $0.nfoFiles[filePath] = xml
+        $0.items["\(Self.lan)|s1"] = Self.series()
+        $0.items["\(Self.lan)|e-s2e3"] = #"{"Id":"e-s2e3","Type":"Episode","SeriesId":"s1","ParentIndexNumber":2,"IndexNumber":3,"RunTimeTicks":36000000000,"UserData":{"PlaybackPositionTicks":6000000000}}"#
+        $0.playbackInfo = #"{"PlaySessionId":"ps","MediaSources":[{"Id":"disc","Container":"mpegts","Protocol":"File","Path":"\#(root.value)","VideoType":"BluRay","RunTimeTicks":36000000000}]}"#
+      }
+      let app = makeCoordinator(makeService())
+      defer { app.endCurrentSession() }
+      await run(app, .serverEpisode(serverName: "emby", itemID: "e-s2e3"))
+      let requests = PlaybackURLProtocol.stub.requests()
+      let folders = requests.filter { $0.url.path.hasSuffix("/storage/list") }
+        .compactMap { try? JSONDecoder().decode(DiscFileItem.self, from: $0.body).path }
+      XCTAssertTrue(requests.contains { $0.url.path.hasSuffix("/storage/download") }, "未读整剧 NFO，id=\(id)")
+      XCTAssertEqual(folders.contains { $0.contains("/BDMV/PLAYLIST/") }, id == 100, "id=\(id), \(folders)")
+    }
+  }
+
+  func testBluRaySeasonYearIsIndependentOfSeriesPremiereYear() async throws {
+    for name in ["Season 04", "Season 04 (2026)"] {
+      PlaybackURLProtocol.stub.reset()
+      let (app, _, _) = mpPlayback(servers: [], version: "v3.3.9")
+      _ = try stubAutomaticFolder(["Example Show (2016) {tmdb-42}", name, "S04E05-E06"])
+      let media = MediaInfo(tmdb_id: 42, source: "themoviedb", media_id: "42",
+        title: "Example Show", type: "电视剧", year: "2016")
+      let result = await app.discoverDiscs(for: media, season: 4)
+      let episode = MoviePilotEpisode(TmdbEpisode(id: 123, episodeNumber: 6), season: 4, index: 5)
+      XCTAssertTrue(result?.covers(episode) == true, name)
+    }
+  }
+
+  func testBluRaySeriesRechecksSeasonAndDiscBeforeFillingMissingEpisode() async throws {
+    for atSeason in [true, false] {
+      PlaybackURLProtocol.stub.reset()
+      let (app, _, _) = mpPlayback(servers: [], version: "v3.3.9")
+      defer { app.cancelResolving() }
+      let root = try stubAutomaticFolder(["Example Show {tmdb-42}", "Season 01", "S01E05-E06"])
+      let folder = atSeason ? "/library/Example Show {tmdb-42}/Season 01" : root.value
+      let child = atSeason ? root : try XCTUnwrap(root.child("BDMV"))
+      let xml = "<tvshow><tmdbid>99</tmdbid></tvshow>"
+      let file = DiscFileItem(storage: "local", path: folder + "/tvshow.nfo", type: "file", name: "tvshow.nfo",
+        size: Int64(xml.utf8.count))
+      let listing = try JSONEncoder().encode([DiscFileItem.directory(child), file])
+      let exact = try JSONEncoder().encode([file])
+      PlaybackURLProtocol.stub.configure {
+        $0.discListings[folder + "/"] = (200, String(decoding: listing, as: UTF8.self))
+        $0.discListings[file.path] = (200, String(decoding: exact, as: UTF8.self))
+        $0.nfoFiles[file.path] = xml
+      }
+      let media = MediaInfo(tmdb_id: 42, source: "themoviedb", media_id: "42", title: "Example Show", type: "电视剧")
+      let episode = MoviePilotEpisode(TmdbEpisode(id: 123, episodeNumber: 6), season: 1, index: 5)
+      let conflict = await app.discoverDiscs(for: media, season: 1)
+      XCTAssertFalse(conflict?.covers(episode) ?? false)
+      if case .playable? = conflict?.queueStatus(episode) { XCTFail("冲突目录不能自动连播") }
+      XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/storage/download") }.count, 1)
+      PlaybackURLProtocol.stub.configure { $0.nfoFiles[file.path] = xml.replacingOccurrences(of: "99", with: "42") }
+      let valid = await app.discoverDiscs(for: media, season: 1, forceRefresh: true)
+      XCTAssertTrue(valid?.covers(episode) == true)
+      guard case .playable? = valid?.queueStatus(episode) else { return XCTFail("应保留唯一已核实原盘的连播") }
+    }
+  }
+
+  func testBluRayInternalIDConflictCannotFallBackToFolderTag() async throws {
+    let (app, _, _) = mpPlayback(servers: [], version: "v3.3.9")
+    let root = try stubAutomaticFolder(["Example {tmdb-42}"])
+    let xml = #"<movie><tmdbid>99</tmdbid><uniqueid type="tmdb">42</uniqueid></movie>"#
+    let file = DiscFileItem(storage: "local", path: root.value + "/movie.nfo", type: "file", name: "movie.nfo",
+      size: Int64(xml.utf8.count))
+    let listing = try JSONEncoder().encode([DiscFileItem.directory(XCTUnwrap(root.child("BDMV"))), file])
+    let exact = try JSONEncoder().encode([file])
+    PlaybackURLProtocol.stub.configure {
+      $0.discListings[root.value + "/"] = (200, String(decoding: listing, as: UTF8.self))
+      $0.discListings[file.path] = (200, String(decoding: exact, as: UTF8.self))
+      $0.nfoFiles[file.path] = xml
+    }
+    let media = MediaInfo(tmdb_id: 42, source: "themoviedb", media_id: "42", title: "Example", type: "电影")
+    let found = await app.discoverDiscs(for: media)
+    XCTAssertNil(found?.entries.first)
+    PlaybackURLProtocol.stub.configure { $0.nfoFiles[file.path] = xml.replacingOccurrences(of: "99", with: "42") }
+    let valid = await app.discoverDiscs(for: media, forceRefresh: true)
+    XCTAssertEqual(valid?.entries.first?.verified, true)
   }
 
   func testBluRayAutomaticSeriesUsesOriginalNameAndRechecksBeforeOpening() async throws {

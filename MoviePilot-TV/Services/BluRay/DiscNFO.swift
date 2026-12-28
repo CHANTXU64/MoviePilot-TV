@@ -10,8 +10,9 @@ nonisolated struct DiscNFOQuery: Sendable {
   func matches(_ movie: LocalNFO) -> Bool { evidence(movie) == true }
 
   /// 编号缺失、只有标题等稀疏字段不作反证，也不为代读提供身份证明。
-  func evidence(_ movie: LocalNFO) -> Bool? {
-    if let year, let recorded = movie.year, recorded != year { return false }
+  func evidence(_ movie: LocalNFO, in folder: DiscPath? = nil) -> Bool? {
+    let compareYear = folder.map { usesWorkYear($0.name) } ?? true
+    if compareYear, let year, let recorded = movie.year, recorded != year { return false }
     for (source, expected) in additionalIDs {
       if let actual = movie.ids[source], expected.caseInsensitiveCompare(actual) != .orderedSame { return false }
     }
@@ -22,25 +23,39 @@ nonisolated struct DiscNFOQuery: Sendable {
       same = true
     }
     if !ids.isEmpty { return same ? true : nil }
-    if !delegated, year?.count == 4, year == movie.year, !titles.isDisjoint(with: movie.names) { return true }
+    if !delegated, compareYear, year?.count == 4, year == movie.year, !titles.isDisjoint(with: movie.names) { return true }
     return nil
   }
 
   var season: Int?
 
-  /// nil 表示目录明示了冲突编号或年份。没有编号时只推荐给有本人读取权的用户确认。
-  func directoryID(_ name: String) -> Bool? {
+  /// 首播年份属于整剧。季目录、分集范围和盘号旁的年份可以是当季播出或发行年份。
+  private func usesWorkYear(_ name: String) -> Bool {
+    season == nil || (DiscEpisodeRange.seasonNumber(name) == nil && DiscEdition(name).number == nil)
+  }
+
+  /// nil 表示明示冲突。紧连的 tmdb42 只用于查找排序，不作为作品证明。
+  func directoryID(_ name: String) -> Bool? { directoryMatch(name)?.identified }
+
+  private func directoryMatch(_ name: String) -> (identified: Bool, preferred: Bool)? {
     let label = name.lowercased()
-    var matches = false
-    for marker in label.matches(of: /(?:^|[^a-z0-9])(tmdb|themoviedb|tvdb|douban|imdb)[\s=_\-:]+(tt)?([0-9]+)(?![a-z0-9])/) {
+    var identified = false
+    var preferred = false
+    for marker in label.matches(of: /(?:^|[^a-z0-9])(tmdb|themoviedb|tvdb|douban|imdb|bangumi|anilist)(?:id)?([\s=_\-:]*)(tt)?([0-9]+)(?![a-z0-9])/) {
       let source = ExternalMediaID.normalizedSource(String(marker.1))
-      guard let id = ids[source] ?? additionalIDs[source] else { continue }
-      let value = (source == "imdb" ? "tt" : "") + marker.3
-      guard id == value else { return nil }
-      matches = matches || ids[source] != nil
+      guard let expected = ids[source] ?? additionalIDs[source],
+        marker.3 == nil || source == "imdb", marker.4.contains(where: { $0 != "0" }),
+        let value = ExternalMediaID.valid((source == "imdb" ? "tt" : "") + marker.4, source: source) else { continue }
+      if marker.2.isEmpty {
+        if source == "tmdb", ids[source] == value { preferred = true }
+        continue
+      }
+      guard expected == value else { return nil }
+      if ids[source] != nil { identified = true }
     }
-    if let year, let marker = label.firstMatch(of: /[\[(]((?:19|20)[0-9]{2})[)\]]/), year != marker.1 { return nil }
-    return matches
+    if let year, let marker = label.firstMatch(of: /[\[(]((?:19|20)[0-9]{2})[)\]]/),
+      year != marker.1, usesWorkYear(name) { return nil }
+    return (identified, preferred)
   }
 
   /// 标题只用于缩小查找范围。
@@ -54,12 +69,9 @@ nonisolated struct DiscNFOQuery: Sendable {
       try Task.checkCancellation()
       let name = folder.name
       let key = normalized(name)
-      let tag = name.lowercased().firstMatch(of: /(?:tmdb|themoviedb)[\s=_\-:]*([0-9]+)/)
-      guard let identified = directoryID(name) else { continue }
-      if identified {
+      guard let tag = directoryMatch(name) else { continue }
+      if tag.identified || tag.preferred {
         tagged.append(folder)
-      } else if let tag, let tmdb = ids["tmdb"] {
-        if tag.output.1 == tmdb { tagged.append(folder) }
       } else if let imdb = ids["imdb"], name.lowercased().contains(imdb.lowercased()) {
         tagged.append(folder)
       } else if names.contains(where: { title in
@@ -68,7 +80,7 @@ nonisolated struct DiscNFOQuery: Sendable {
         return key == title || words.contains(where: { $0 == title })
       }) {
         named.append(folder)
-      } else if tag == nil, name.count <= 32, !name.contains(where: \.isNumber), !name.hasPrefix(".") {
+      } else if name.count <= 32, !name.contains(where: \.isNumber), !name.hasPrefix(".") {
         other.append(folder)
       }
     }
@@ -81,8 +93,37 @@ nonisolated enum DiscNFOAnchor: String, Sendable, Codable {
   case root, parent, bdmv, nestedRoot, nestedBDMV, entered, history, mount, identifiedMount, tagged, named
 }
 
+extension DiscPath {
+  /// 父目录必须还能位于某个库根之下，不能把库根本身当作电影目录。
+  var possibleMovieParent: DiscPath? {
+    guard DiscEdition(name).number != nil, value.split(separator: "/").count >= 3 else { return nil }
+    return DiscPath((value as NSString).deletingLastPathComponent)
+  }
+
+  /// 仅沿盘根、季和整剧向上核对，不能枚举库根或同级作品。
+  func episodeFolders(in libraries: [DiscPath]) -> [DiscPath] {
+    guard libraries.contains(where: { inside($0) }) else { return [] }
+    var result = [self]
+    var folder = self
+    while result.count < 3 {
+      guard let parent = DiscPath((folder.value as NSString).deletingLastPathComponent),
+        libraries.contains(where: { parent.inside($0) }) else { break }
+      result.append(parent)
+      if DiscEpisodeRange.seasonNumber(parent.name) == nil, DiscEdition(parent.name).number == nil { break }
+      folder = parent
+    }
+    return result
+  }
+
+  func movieParent(in libraries: [DiscPath]) -> DiscPath? {
+    guard let parent = possibleMovieParent, libraries.contains(where: { parent.inside($0) }) else { return nil }
+    return parent
+  }
+}
+
 @MainActor
 final class DiscNFOFinder {
+  enum Evidence { case identified, unmarked, rejected }
   nonisolated deinit {}
   struct Match {
     let root: DiscPath
@@ -94,6 +135,8 @@ final class DiscNFOFinder {
   private var remaining = 48
   private var bytes = 2 * 1024 * 1024
   private var listings: [DiscPath: [String: DiscFileItem]] = [:]
+  // 同一次查找中的多张盘共用父目录，重新确认选盘时另建 finder。
+  private var evidence = [DiscPath: Evidence]()
   private(set) var partial = false
   private var denied = false
 
@@ -134,19 +177,37 @@ final class DiscNFOFinder {
   }
 
   /// 没有可核对的旁车时保留独立证据。多个标准文件中任一个矛盾都不能继续认领。
-  private func verify(in folder: DiscPath) async throws -> Bool? {
-    let entries = try await list(folder)
-    guard listings[folder] != nil else { return false }
+  private func verify(in folder: DiscPath, auxiliary: Bool = false) async throws -> Evidence {
+    guard query.directoryID(folder.name) != nil else { return .rejected }
+    if let known = evidence[folder] { return known }
+    let entries: [String: DiscFileItem]
+    do { entries = try await list(folder) }
+    catch {
+      try Task.checkCancellation()
+      switch DiscError.sanitized(error) {
+      case .http(500...599), .interrupted:
+        guard auxiliary, !(error is CancellationError) else { throw error }
+        partial = true
+        return .unmarked
+      default: throw error
+      }
+    }
+    guard listings[folder] != nil else { return auxiliary && !denied ? .unmarked : .rejected }
+    let result = try await sidecars(in: folder, entries: entries, auxiliary: auxiliary)
+    evidence[folder] = result
+    return result
+  }
+
+  private func sidecars(in folder: DiscPath, entries: [String: DiscFileItem], auxiliary: Bool) async throws -> Evidence {
     let names: Set<String> = query.season == nil
       ? ["movie.nfo", "index.nfo", folder.name.lowercased() + ".nfo"] : ["tvshow.nfo"]
     let files = entries.filter { names.contains($0.key) }.values
-    guard !files.isEmpty else { return nil }
-    var confirmed: Bool?
+    var confirmed = Evidence.unmarked
     for file in files {
       try Task.checkCancellation()
       guard file.isReadable, let size = file.size, size <= LocalNFO.limit, size <= bytes, remaining > 0 else {
         partial = true
-        if query.delegated { return false }
+        if query.delegated && !auxiliary { return .rejected }
         continue
       }
       bytes -= Int(size)
@@ -159,65 +220,74 @@ final class DiscNFOFinder {
         case .http(403):
           denied = true
           partial = true
-          return false
-        case .malformed, .changed, .http(404), .fileMismatch(404), .http(500...599), .interrupted:
+          return .rejected
+        case .changed, .fileMismatch(404):
+          partial = true
+          if query.delegated { return .rejected }
+          continue
+        case .malformed, .http(404), .http(500...599), .interrupted:
           if error is CancellationError { throw CancellationError() }
           partial = true
-          if query.delegated { return false }
+          if query.delegated && !auxiliary { return .rejected }
           continue
         default: throw error
         }
       }
-      guard data.count == size, let nfo = await LocalNFO.decode(data, kind: query.season == nil ? .movie : .series)
-      else {
+      let decoded = data.count == size
+        ? await LocalNFO.inspect(data, kind: query.season == nil ? .movie : .series) : .malformed
+      switch decoded {
+      case .conflictingIDs:
+        return .rejected
+      case .malformed:
         partial = true
-        if query.delegated { return false }
-        continue
+        if query.delegated && !auxiliary { return .rejected }
+      case .parsed(let nfo):
+        guard let matched = query.evidence(nfo, in: folder) else { continue }
+        guard matched else { return .rejected }
+        confirmed = .identified
       }
-      if let evidence = query.evidence(nfo) {
-        guard evidence else { return false }
-        confirmed = true
-      } else if query.delegated { return false }
     }
     return confirmed
   }
 
-  private func match(_ root: DiscPath, parent: DiscPath? = nil, inherited: Bool? = nil) async throws -> Match? {
-    guard let tag = query.directoryID((parent ?? root).name), query.directoryID(root.name) != nil else { return nil }
-    let entries = try await list(root)
-    guard let bdmv = entries["bdmv"], bdmv.type == "dir", let path = DiscPath(bdmv.path) else { return nil }
-    let local = try await verify(in: root)
-    guard local != false else { return nil }
-    let index = try await verify(in: path)
-    guard index != false, listings[path] != nil else { return nil }
-    if parent != nil && inherited == true { return Match(root: root, anchor: .parent) }
-    if local == true { return Match(root: root, anchor: parent == nil ? .root : .nestedRoot) }
-    if index == true { return Match(root: root, anchor: parent == nil ? .bdmv : .nestedBDMV) }
-    guard !query.delegated else { return nil }
-    return Match(root: root, anchor: tag ? .tagged : .named)
+  /// 目录标记不能覆盖任一层的反证。代读还需要独立的作品与版本依据。
+  private func movieAnchor(_ root: DiscPath, parent: DiscPath?, auxiliary: Bool = false) async throws -> DiscNFOAnchor? {
+    let local = try await verify(in: root, auxiliary: auxiliary)
+    guard local != .rejected, let bdmv = listings[root]?["bdmv"], bdmv.type == "dir",
+      let path = DiscPath(bdmv.path) else { return nil }
+    let index = try await verify(in: path, auxiliary: auxiliary)
+    guard index != .rejected else { return nil }
+    let inherited: Evidence
+    if let parent {
+      inherited = try await verify(in: parent, auxiliary: auxiliary)
+      guard inherited != .rejected else { return nil }
+    } else { inherited = .unmarked }
+    if inherited == .identified { return .parent }
+    if local == .identified { return parent == nil ? .root : .nestedRoot }
+    if index == .identified { return parent == nil ? .bdmv : .nestedBDMV }
+    return query.directoryID((parent ?? root).name) == true ? .tagged : .named
   }
 
-  enum Evidence { case identified, unmarked, rejected }
+  private func match(_ root: DiscPath, parent: DiscPath? = nil) async throws -> Match? {
+    guard let anchor = try await movieAnchor(root, parent: parent),
+      !query.delegated || (anchor != .tagged && anchor != .named) else { return nil }
+    return Match(root: root, anchor: anchor)
+  }
 
-  /// 同名挂载只产生待检查的目录。没有旁车与旁车明确冲突必须区分，双盘还要检查父电影目录。
-  func inspect(_ root: DiscPath, libraries: [DiscPath]) async throws -> Evidence {
-    guard libraries.contains(where: { root.inside($0) }) else { return .rejected }
-    let local = try await verify(in: root)
+  /// 对已通过文件权限校验的路径复用盘面清单。向上查找只限媒体库内的电影目录。
+  func inspect(_ root: DiscPath, libraries: [DiscPath], loaded: MoviePilotDiscDirectoryLoader? = nil) async throws -> Evidence {
+    if let loaded, loaded.root == root {
+      listings[root] = loaded.top
+      listings[loaded.directory] = loaded.layout
+    } else if !libraries.contains(where: { root.inside($0) }) { return .rejected }
+    let parent = root.movieParent(in: libraries)
+    let anchor = try await movieAnchor(root, parent: parent, auxiliary: loaded != nil)
     if denied { throw DiscError.http(403) }
-    guard local != false, let folder = listings[root]?["bdmv"], folder.type == "dir",
-      let directory = DiscPath(folder.path) else { return .rejected }
-    let index = try await verify(in: directory)
-    if denied { throw DiscError.http(403) }
-    guard index != false else { return .rejected }
-    var parentMatch: Bool?
-    if DiscEdition(root.name).number != nil, let parent = DiscPath((root.value as NSString).deletingLastPathComponent),
-      libraries.contains(where: { parent.inside($0) }) {
-      guard query.directoryID(parent.name) != nil else { return .rejected }
-      parentMatch = try await verify(in: parent)
-      if denied { throw DiscError.http(403) }
-      guard parentMatch != false else { return .rejected }
+    switch anchor {
+    case nil: return .rejected
+    case .tagged, .named: return .unmarked
+    default: return .identified
     }
-    return local == true || index == true || parentMatch == true ? .identified : .unmarked
   }
 
   func confirm(_ root: DiscPath, anchor: DiscNFOAnchor, libraries: [DiscPath]) async throws -> Bool {
@@ -239,29 +309,21 @@ final class DiscNFOFinder {
       let result = try await inspect(root, libraries: libraries)
       return result == .identified || (anchor != .identifiedMount && result == .unmarked)
     }
-    if anchor == .parent || anchor == .nestedRoot || anchor == .nestedBDMV {
-      guard let parent = DiscPath((root.value as NSString).deletingLastPathComponent),
-        libraries.contains(where: { parent.inside($0) }), DiscEdition(root.name).number != nil else { return false }
-      let inherited = try await verify(in: parent)
-      guard inherited != false else { return false }
-      return try await match(root, parent: parent, inherited: inherited)?.anchor == anchor
-    }
-    return try await match(root)?.anchor == anchor
+    return try await match(root, parent: root.movieParent(in: libraries))?.anchor == anchor
   }
 
-  /// 只有当前账号自己能读取的剧集目录才可尝试挂载推导。目录和整剧旁车的明示冲突均优先排除。
   func permitsEpisode(_ root: DiscPath, season: Int, libraries: [DiscPath]) async throws -> Bool {
-    guard !query.delegated, query.season == season, libraries.contains(where: { root.inside($0) }) else { return false }
-    var folder = root
-    for _ in 0..<3 {
-      guard query.directoryID(folder.name) != nil else { return false }
-      let marked = DiscEpisodeRange.seasonNumber(folder.name)
-      if let marked, marked != season { return false }
-      if try await verify(in: folder) == false { return false }
-      if folder != root, marked == nil, DiscEdition(folder.name).number == nil { break }
-      guard let parent = DiscPath((folder.value as NSString).deletingLastPathComponent),
-        libraries.contains(where: { parent.inside($0) }) else { break }
-      folder = parent
+    guard !query.delegated else { return false }
+    return try await checkEpisode(root.episodeFolders(in: libraries), season: season)
+  }
+
+  func checkEpisode(_ folders: [DiscPath], season: Int, top: [String: DiscFileItem]? = nil,
+    auxiliary: Bool = false) async throws -> Bool {
+    guard let root = folders.first, query.season == season else { return false }
+    if let top { listings[root] = top }
+    for folder in folders {
+      if let marked = DiscEpisodeRange.seasonNumber(folder.name), marked != season { return false }
+      if try await verify(in: folder, auxiliary: auxiliary) == .rejected { return false }
     }
     return true
   }
@@ -279,8 +341,9 @@ final class DiscNFOFinder {
       guard let folder = top["bdmv"], folder.type == "dir", let path = DiscPath(folder.path),
         try await MoviePilotDiscDirectoryLoader.validLayout(list(path)) else { return }
       var confirmed = verified
-      guard query.directoryID(root.name) != nil else { return }
-      if work.season == nil {
+      if let season = work.season {
+        guard try await permitsEpisode(root, season: season, libraries: libraries) else { return }
+      } else {
         do {
           denied = false
           let evidence = try await inspect(root, libraries: libraries)
@@ -295,7 +358,6 @@ final class DiscNFOFinder {
       results.append(.init(root: root, range: range, verified: confirmed))
     }
     for entry in history {
-      if let season = work.season, try await !permitsEpisode(entry.root, season: season, libraries: libraries) { continue }
       let ranges = Set(groups[entry.root]?.compactMap(\.range) ?? [])
       try await inspectDisc(entry.root, range: ranges.count == 1 ? ranges.first : nil, verified: entry.verified)
     }
@@ -314,8 +376,8 @@ final class DiscNFOFinder {
         guard remaining > 0, results.count < 16 else { partial = true; break }
         guard let tagged = query.directoryID(folder.name) else { continue }
         let sidecar = try await verify(in: folder)
-        guard sidecar != false else { continue }
-        let verified = tagged || sidecar == true
+        guard sidecar != .rejected else { continue }
+        let verified = tagged || sidecar == .identified
         guard let season = work.season else { continue }
         var parents = try await folders(folder).filter { DiscEpisodeRange.seasonNumber($0.name) == season }
         if DiscEpisodeRange.seasonNumber(folder.name) == season { parents.append(folder) }
@@ -365,15 +427,14 @@ final class DiscNFOFinder {
       guard remaining > 0, results.count < 16 else { partial = true; break }
       let layout = try await list(movie)
       if layout["bdmv"] != nil {
-        if let hit = try await match(movie) { results.append(hit) }
+        if let hit = try await match(movie, parent: movie.movieParent(in: libraries)) { results.append(hit) }
       } else {
         let discs = try await folders(movie).filter { DiscEdition($0.name).number != nil }.sorted { $0.value < $1.value }
         guard !discs.isEmpty else { continue }
-        let parent = try await verify(in: movie)
-        guard parent != false else { continue }
+        guard try await verify(in: movie) != .rejected else { continue }
         for disc in discs {
           guard remaining > 0, results.count < 16 else { partial = true; break }
-          if let hit = try await match(disc, parent: movie, inherited: parent) { results.append(hit) }
+          if let hit = try await match(disc, parent: movie) { results.append(hit) }
         }
       }
     }

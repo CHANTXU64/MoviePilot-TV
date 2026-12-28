@@ -65,6 +65,36 @@ extension BluRayPlaybackTests {
     XCTAssertEqual(selection.automatic([second, title(5, "00002.mpls", 2650, first.clips)], complete: true)?.id, 5)
   }
 
+  func testDiscDirectorySearchAndVerificationAgreeOnMoviePilotTags() async throws {
+    let query = DiscNFOQuery(ids: ["tmdb": "42"], titles: [], year: nil, delegated: true)
+    for tag in ["[tmdbid=42]", "{tmdbid-42}", "(TMDBID= 42 )", "[tmdb-42]", "{tmdb=42}", "(tmdb-42)", "{[tmdbid=42;s=1]}"] {
+      let good = try XCTUnwrap(DiscPath("/movies/DISC1 " + tag))
+      let bad = try XCTUnwrap(DiscPath("/movies/DISC1 " + tag.replacingOccurrences(of: "42", with: "99")))
+      XCTAssertEqual(query.directoryID(good.name), true, tag)
+      XCTAssertNil(query.directoryID(bad.name), tag)
+      let ranked = try await query.ranked([bad, good])
+      XCTAssertEqual(ranked.movies, [good])
+    }
+    XCTAssertNil(query.directoryID("Film {tmdb-42} [tmdbid=99]"))
+    XCTAssertEqual(query.directoryID("Film [tmdbid=0]"), false)
+    XCTAssertEqual(query.directoryID("Film tmdb42"), false)
+    let series = DiscNFOQuery(ids: ["tmdb": "42"], titles: [], year: "2016", delegated: false, season: 4)
+    XCTAssertNil(series.directoryID("Show (2026) [tmdbid=42]"))
+    XCTAssertNil(series.directoryID("Season 04 (2026) [tmdbid=99]"))
+    XCTAssertEqual(series.directoryID("S04E05-E06 (2026)"), false)
+    XCTAssertEqual(series.directoryID("DISC1 (2026)"), false)
+  }
+
+  func testNFOIgnoresInvalidIDWithoutHidingOtherEvidence() async throws {
+    for body in ["<imdbid>0</imdbid><tmdbid>99</tmdbid>", "<tmdbid>99</tmdbid><imdbid>bogus</imdbid>",
+      "<tmdbid>0</tmdbid><tmdbid>99</tmdbid>"] {
+      let movie = try XCTUnwrap(LocalNFO.parse(Data("<movie>\(body)</movie>".utf8)))
+      XCTAssertEqual(movie.ids, ["tmdb": "99"])
+    }
+    let clash = Data("<movie><tmdbid>42</tmdbid><imdbid>0</imdbid><tmdbid>99</tmdbid></movie>".utf8)
+    guard case .conflictingIDs = await LocalNFO.inspect(clash, kind: .movie) else { return XCTFail("不能忽略有效编号之间的冲突") }
+  }
+
   func testFolderIDsSeasonsAndOptionalSeriesNFOAreIndependent() async throws {
     let query = DiscNFOQuery(ids: ["tmdb": "42"], titles: ["Show"], year: "2021", delegated: false)
     XCTAssertEqual(query.directoryID("Show (2021) {tmdb-42}"), true)
