@@ -45,6 +45,41 @@ extension BluRayPlaybackTests {
     XCTAssertEqual(DiscPath("/data/media/Film/DISC1")?.remapped(under: [root]), [])
   }
 
+  func testServerProgressWinsForSynchronizedDiscAndRemoteShowsStayInOrder() throws {
+    let remote = MediaServerPlayItem(id: "episode", title: "剧集", type: "电视剧", server_type: .emby,
+      percent: 23, item_id: FlexibleString("episode"), item_type: "Episode")
+    var verified = [ServerMediaItem]()
+    var positions = [LocalWatchPositions.Position]()
+    for id in 1...20 {
+      let movie = ServerMediaItem(id: String(id), kind: .movie, name: "电影 \(id)", runtimeSeconds: 3600)
+      verified.append(movie)
+      let context = LocalWatchPositions.Context(itemID: movie.id,
+        identity: try XCTUnwrap(DiscWatchProgress.identity(of: movie)), sourceID: "disc",
+        label: "DISC 1", title: movie.name, partition: "A", independent: true)
+      positions.append(.init(seconds: 360, duration: 3600, updatedAt: Date(), context: context))
+    }
+    let cards = DiscWatchProgress.cards(remote: [remote], verified: verified, positions: positions, server: "A", type: .emby)
+    XCTAssertEqual(cards.first, remote)
+    XCTAssertEqual(cards.count, 21)
+    var synchronized = positions[0]
+    synchronized.context?.independent = false
+    let newer = ServerMediaItem(id: "1", kind: .movie, name: "电影 1", runtimeSeconds: 3600, resumePositionSeconds: 900)
+    let completed = ServerMediaItem(id: "1", kind: .movie, name: "电影 1", runtimeSeconds: 3600, played: true)
+    XCTAssertFalse(DiscWatchProgress.shouldDisplay(synchronized, for: newer))
+    XCTAssertFalse(DiscWatchProgress.shouldDisplay(synchronized, for: completed))
+    XCTAssertTrue(DiscWatchProgress.shouldDisplay(positions[0], for: completed))
+    let recent = ServerMediaItem(id: "1", kind: .movie, name: "电影 1", runtimeSeconds: 3600,
+      resumePositionSeconds: 1800, lastPlayedAt: Date().addingTimeInterval(10))
+    let remoteMovie = MediaServerPlayItem(id: "1", title: "电影 1", type: "电影", server_type: .emby,
+      percent: 50, item_id: FlexibleString("1"), item_type: "Movie")
+    XCTAssertFalse(DiscWatchProgress.shouldDisplay(positions[0], for: recent))
+    let updated = DiscWatchProgress.cards(remote: [remoteMovie], verified: [recent], positions: positions, server: "A", type: .emby)
+    XCTAssertEqual(updated, [remoteMovie])
+    XCTAssertNil(updated.first?.localDisc)
+    XCTAssertTrue(DiscWatchProgress.cards(remote: [], verified: [newer], positions: [synchronized],
+      server: "A", type: .emby).isEmpty)
+  }
+
   func testSharedRootsRequireTheSameVerifiedAccountOwner() {
     let profile = "https://mp.invalid|user:1"
     let a = AccountIdentity(profileKey: profile, owner: .verified(String(repeating: "a", count: 32)))

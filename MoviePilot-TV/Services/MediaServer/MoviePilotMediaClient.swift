@@ -209,7 +209,13 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
       item.partCount = part_count
     }
     item.partMediaSourceID = partSourceID
-    if kind == .movie { item.discMetadata = discMetadata }
+    if kind == .movie || kind == .series { item.discMetadata = discMetadata }
+    if kind == .movie {
+      let sources = media_sources ?? []
+      item.discMetadata.hasOrdinarySource = sources.isEmpty || sources.contains {
+        !BluRayHint(rawName: $0.name).matches(container: $0.container, remote: false)
+      }
+    }
     item.isEpisodeSummary = seriesID != nil
     item.episodeSeasonID = season_id
     return item
@@ -310,6 +316,22 @@ struct MoviePilotMediaClient: Sendable {
     guard scope.apiService?.backendVersion.confirmedSupports(InAppPlaybackAvailability.moviePilotMinimumVersion) == true
     else { return }
     scope.updateBindingInvalid(false, for: server, observedAt: started)
+  }
+
+  /// 没有批量条目接口时，只核实已有本地续播点的少量电影。一个条目失效不能清空整行。
+  func localResumeItems(_ ids: [String]) async -> [ServerMediaItem] {
+    await withTaskGroup(of: ServerMediaItem?.self) { group in
+      var items: [ServerMediaItem] = []
+      for (index, id) in ids.enumerated() {
+        if index >= Self.seasonConcurrency, let item = await group.next() ?? nil { items.append(item) }
+        guard !Task.isCancelled, (try? check()) != nil else { group.cancelAll(); return [] }
+        group.addTask {
+          try? await self.detail(id, timeout: MediaServerHTTP.quickTimeout, forceRefresh: true)?.item()
+        }
+      }
+      for await item in group { if let item { items.append(item) } }
+      return items
+    }
   }
 
   func detail(_ id: String, timeout: TimeInterval? = nil, forceRefresh: Bool = false) async throws -> MoviePilotMediaItem? {

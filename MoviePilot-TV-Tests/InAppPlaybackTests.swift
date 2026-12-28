@@ -34677,6 +34677,372 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(app.failure)
   }
 
+  func testBluRayMovieSelectionKeepsResumeOnItsCopyAndRespectsPreferredFile() async throws {
+    configureMovie(playbackInfo: #"""
+      {"MediaSources":[{"Id":"file","Container":"mkv","Protocol":"File"},
+        {"Id":"one","Name":"DISC1/Bluray","Container":"bluray","RunTimeTicks":72000000000},
+        {"Id":"two","Name":"DISC2/Bluray","Container":"bluray","RunTimeTicks":36000000000}]}
+      """#)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|m1"] = Self.movieCopy("m1")
+      $0.providerSearch["\(Self.lan)|tmdb.222"] = [Self.movieCopy("other"), Self.movieCopy("m1")].joined(separator: ",")
+    }
+    let service = makeService()
+    let app = makeCoordinator(service)
+    let expected = expectation(tmdb: "222")
+    let target = PlaybackTarget.libraryItem(itemID: "42", expected: expected, owner: "emby")
+    let versions = PlaybackVersionStore(accountData: service.accountData)
+    let files = MovieFileMemory(data: service.accountData)
+    let file = ServerFileRef(server: "emby", itemID: "m1")
+    defer {
+      app.endCurrentSession()
+      versions.clear()
+      _ = files.clear()
+      service.accountData.save([String: [String: LocalWatchPositions.Position]](), for: .localWatchPositions)
+    }
+    versions.remember("two", for: file)
+    await run(app, .serverItem(serverName: file.server, itemID: file.itemID))
+    let session = try XCTUnwrap(app.session)
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(360, isPlaying: true))
+    app.endCurrentSession()
+    versions.clear()
+    let selected = await app.movieSelection(for: target)
+    let decision = try XCTUnwrap(selected)
+    XCTAssertEqual(decision.target.movieFile?.file, file)
+    XCTAssertEqual(decision.watchState.watchedSeconds, 360)
+    let panel = await app.movieFileOptions(for: target, workTMDBID: 222)
+    let option = try XCTUnwrap(panel?.options.first { $0.id == file })
+    var selection = EpisodeFileSelection(try XCTUnwrap(option.details))
+    XCTAssertEqual(selection.sourceID, "two")
+    selection.selectSubtitle(.off)
+    let tracks = try XCTUnwrap(selection.pick)
+    XCTAssertFalse(tracks.isVersionChosen)
+    await run(app, .movieFile(option.file.target(expected: expected, pick: tracks), fallback: nil))
+    XCTAssertEqual(app.session?.mediaSource.id, "two")
+    XCTAssertEqual(app.session?.startSeconds, 360)
+    app.endCurrentSession()
+    selection.selectVersion("file")
+    let pick = try XCTUnwrap(selection.pick)
+    await run(app, .movieFile(option.file.target(expected: expected, pick: pick), fallback: nil))
+    XCTAssertEqual(app.session?.mediaSource.id, "file")
+    XCTAssertEqual(app.session?.startSeconds, 0)
+    app.endCurrentSession()
+    versions.clear()
+    await run(app, decision.target)
+    XCTAssertEqual(app.session?.mediaSource.id, "two")
+    XCTAssertEqual(app.session?.startSeconds, 360)
+    app.endCurrentSession()
+    let other = ServerFileRef(server: "emby", itemID: "other")
+    XCTAssertTrue(files.setPreferred(other, for: expected))
+    let preferred = await app.movieSelection(for: target)
+    XCTAssertEqual(preferred?.target.movieFile?.file, other)
+    XCTAssertNil(preferred?.watchState.localDisc)
+    _ = files.clear()
+    PlaybackURLProtocol.stub.configure {
+      $0.items.removeValue(forKey: "\(Self.lan)|m1")
+      $0.providerSearch["\(Self.lan)|tmdb.222"] = [Self.movieCopy("m1"), Self.movieCopy("other", position: 840)].joined(separator: ",")
+    }
+    await run(app, decision.target)
+    XCTAssertEqual(app.session?.item.id, "other")
+    XCTAssertEqual(app.session?.startSeconds, 840)
+    XCTAssertNil(app.session?.playback.stream.discAttempt)
+  }
+
+  func testBluRayLocalProgressRestoresLastDiscWithoutRemoteWriteOrCrossDiscSeek() async throws {
+    configureMovie(playbackInfo: #"""
+      {"MediaSources":[
+        {"Id":"one","Name":"DISC1/Bluray","Container":"bluray","RunTimeTicks":72000000000},
+        {"Id":"two","Name":"DISC2/Bluray","Container":"bluray","RunTimeTicks":36000000000}]}
+      """#)
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
+    let versions = PlaybackVersionStore(accountData: service.accountData)
+    let file = ServerFileRef(server: "emby", itemID: "m1")
+    let previous = service.accountData.decoded([String: [String: LocalWatchPositions.Position]].self, for: .localWatchPositions) ?? [:]
+    service.accountData.save([String: [String: LocalWatchPositions.Position]](), for: .localWatchPositions)
+    defer {
+      coordinator.endCurrentSession()
+      versions.clear()
+      service.accountData.save(previous, for: .localWatchPositions)
+    }
+    versions.remember("two", for: file)
+    await run(coordinator, target)
+    let second = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(second.mediaSource.id, "two")
+    XCTAssertNotNil(second.playback.stream.discAttempt?.local)
+    second.itemDidLoadForTesting()
+    second.handleCurrent(.positionConfirmed(360, isPlaying: true))
+    second.reportPeriodicProgress()
+    second.handleCurrent(.seekStarted)
+    second.handleCurrent(.seekLanded(3400))
+    second.saveProgress()
+    coordinator.endCurrentSession()
+    XCTAssertTrue(versions.clear())
+    let state = await coordinator.movieSelection(for: target)?.watchState
+    XCTAssertEqual(state?.watchedSeconds, 360)
+    let server = try XCTUnwrap(coordinator.serverPoolForTesting.currentServer(named: "emby"))
+    let local = await coordinator.includingLocalDiscs([], on: server)
+    XCTAssertEqual(local.first?.playbackItemID, "m1")
+    XCTAssertEqual(local.first?.localDiscLabel, "DISC 2")
+    XCTAssertEqual(local.first?.percent ?? 0, 10, accuracy: 0.01)
+    let merged = await coordinator.includingLocalDiscs(local, on: server)
+    XCTAssertEqual(merged.count, 1)
+    versions.remember("removed", for: file)
+    await run(coordinator, target)
+    let resumed = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(resumed.mediaSource.id, "two")
+    XCTAssertEqual(resumed.startSeconds, 360)
+    resumed.itemDidLoadForTesting()
+    coordinator.endCurrentSession()
+    versions.remember("one", for: file)
+    await run(coordinator, target)
+    let first = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(first.mediaSource.id, "one")
+    XCTAssertEqual(first.startSeconds, 0)
+    first.itemDidLoadForTesting()
+    first.handleCurrent(.positionConfirmed(185, isPlaying: true))
+    first.handleCurrent(.statusChanged(.paused))
+    coordinator.endCurrentSession()
+    versions.remember("two", for: file)
+    await run(coordinator, target)
+    XCTAssertEqual(coordinator.session?.startSeconds, 360)
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/UserData") })
+  }
+
+  func testBluRayRetryRebuildsLocalClockForOriginalStream() async throws {
+    configureMovie(playbackInfo: #"{"MediaSources":[{"Id":"two","Name":"DISC2/Bluray","Container":"bluray","RunTimeTicks":36000000000}]}"#)
+    let api = makeService()
+    let app = makeCoordinator(api)
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
+    defer {
+      app.endCurrentSession()
+      api.accountData.save([String: [String: LocalWatchPositions.Position]](), for: .localWatchPositions)
+    }
+    await run(app, target)
+    let session = try XCTUnwrap(app.session)
+    let (screen, engine) = partScreen(app, session)
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.hasFirstFrame = true
+    session.handleCurrent(.positionConfirmed(360, isPlaying: true))
+    session.handleCurrent(.failed(.init(kind: "vodSourceFailed", message: "")))
+    XCTAssertEqual(screen.state, .error)
+    screen.retryPlayback()
+    await app.switchTaskForTesting?.value
+    XCTAssertNotNil(session.playback.stream.discAttempt?.local)
+    session.handleCurrent(.positionConfirmed(900, isPlaying: true))
+    screen.stop()
+    await run(app, target)
+    XCTAssertEqual(app.session?.startSeconds, 900)
+  }
+
+  func testBluRayLocalCardRechecksMPIdentityAndKeepsPlayableMKV() async throws {
+    let (app, api, streams) = mpPlayback(version: "v3.3.9")
+    let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
+    defer {
+      app.endCurrentSession()
+      api.accountData.save([String: [String: LocalWatchPositions.Position]](), for: .localWatchPositions)
+    }
+    await run(app, target)
+    let session = try XCTUnwrap(app.session)
+    let item = session.item
+    let scope = app.serverPoolForTesting.scope
+    await DiscWatchProgress.checkBinding(on: session.connection, scope: scope)
+    let positions = try XCTUnwrap(DiscWatchProgress.positions(on: session.connection, scope: scope))
+    let server = try XCTUnwrap(app.serverPoolForTesting.currentServer(named: "mp"))
+    let context = LocalWatchPositions.Context(itemID: item.id, identity: try XCTUnwrap(DiscWatchProgress.identity(of: item)),
+      sourceID: nil, label: "DISC 2", title: "旧片名", partition: positions.server, independent: true)
+    app.endCurrentSession()
+    XCTAssertTrue(positions.record(.init(itemID: "disc", completed: false, positionSeconds: 480,
+      durationSeconds: 7200, playedAt: Date()), context: context))
+    let cards = await app.includingLocalDiscs([], on: server)
+    XCTAssertEqual(cards.first?.title, item.name)
+    let local = try XCTUnwrap(cards.first?.localDisc)
+    let remote = MediaServerPlayItem(id: "42", title: "电影", type: "电影", server_type: .jellyfin,
+      percent: 22, item_id: FlexibleString("42"), item_type: "Movie")
+    let merged = await app.includingLocalDiscs([remote], on: server)
+    XCTAssertEqual(merged.first?.percent, 22)
+    XCTAssertNil(merged.first?.localDisc)
+    let selection = await app.movieSelection(for: target)
+    XCTAssertNil(selection?.watchState.localDisc)
+    XCTAssertEqual(selection?.watchState.watchedSeconds, 61)
+    PlaybackURLProtocol.stub.configure { $0.transferHistory = "[]" }
+    app.play(target, localDisc: local)
+    await app.resolveTaskForTesting?.value
+    XCTAssertEqual(app.session?.mediaSource.id, "v42")
+    XCTAssertEqual(app.session?.startSeconds, 61)
+    app.endCurrentSession()
+    let count = streams.selected.count
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = #"{"item_id":"42","item_type":"Movie","title":"换服后另一部电影","tmdb_id":"99","media_sources":[{"id":"v42","container":"mkv"}]}"#
+    }
+    app.play(target, localDisc: local)
+    await app.resolveTaskForTesting?.value
+    XCTAssertNil(app.session)
+    XCTAssertNotNil(app.failure)
+    XCTAssertEqual(streams.selected.count, count)
+    let stale = await app.includingLocalDiscs([], on: server)
+    XCTAssertTrue(stale.isEmpty)
+  }
+
+  func testBluRayForegroundChecksBindingBeforeSavingActiveDiscOnExit() async throws {
+    for changed in [false, true] {
+      PlaybackURLProtocol.stub.reset()
+      let (app, api, _) = mpPlayback(version: "v3.3.9")
+      defer { api.accountData.save([String: [String: LocalWatchPositions.Position]](), for: .localWatchPositions) }
+      PlaybackURLProtocol.stub.configure {
+        $0.browse["mp|detail|42"] =
+          #"{"item_id":"42","item_type":"Movie","title":"电影","tmdb_id":"42","duration_ms":7200000,"media_sources":[{"id":"two","name":"DISC2/Bluray","container":"bluray","duration_ms":7200000}]}"#
+        $0.transferHistory = "[]"
+      }
+      await run(app, .serverItem(serverName: "mp", itemID: "42"))
+      let session = try XCTUnwrap(app.session, app.failure?.message ?? "")
+      let local = try XCTUnwrap(session.playback.stream.discAttempt?.local)
+      let store = try XCTUnwrap(DiscWatchProgress.positions(on: session.connection, scope: app.serverPoolForTesting.scope))
+      session.itemDidLoadForTesting()
+      session.handleCurrent(.positionConfirmed(360, isPlaying: true))
+      app.saveProgressForBackground()
+      await app.reporterForTesting.waitForQueued()
+      XCTAssertEqual(store.all[local.key]?.seconds, 360)
+      app.noteEnteredBackground()
+      if changed {
+        PlaybackURLProtocol.stub.configure {
+          $0.bindings = #"[{"server":"mp","server_type":"jellyfin","status":"bound","remote_username":"B","updated_at":200}]"#
+        }
+      }
+      app.refreshWatchStateAfterReturningToForeground()
+      session.handleCurrent(.positionConfirmed(900, isPlaying: true))
+      app.endCurrentSession()
+      XCTAssertTrue(app.reporterForTesting.hasPendingProgress)
+      await app.reporterForTesting.waitForQueued()
+      XCTAssertFalse(app.reporterForTesting.hasPendingProgress)
+      XCTAssertEqual(store.all[local.key]?.seconds, changed ? 360 : 900)
+    }
+  }
+
+  func testBluRayHomeShowsRemoteWhileCheckingLocalAndDoesNotRemoveFocusedDiscDuringRefresh() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (app, api, _) = mpPlayback(version: "v3.3.9")
+    let pool = app.serverPoolForTesting
+    let connection = try await mpConnection(app)
+    let fresh = try await connection.item(id: "42", timeout: nil)
+    let item = try XCTUnwrap(fresh)
+    await DiscWatchProgress.checkBinding(on: connection, scope: pool.scope)
+    let store = try XCTUnwrap(DiscWatchProgress.positions(on: connection, scope: pool.scope))
+    let context = LocalWatchPositions.Context(itemID: item.id, identity: try XCTUnwrap(DiscWatchProgress.identity(of: item)),
+      sourceID: nil, label: "DISC 2", title: item.name, partition: store.server, independent: true)
+    defer { api.accountData.save([String: [String: LocalWatchPositions.Position]](), for: .localWatchPositions) }
+    XCTAssertTrue(store.record(.init(itemID: "disc", completed: false, positionSeconds: 480,
+      durationSeconds: 7200, playedAt: Date()), context: context))
+    let home = HomeViewModel(apiService: api)
+    for initial in [true, false] {
+      let gate = DispatchSemaphore(value: 0)
+      defer { gate.signal() }
+      PlaybackURLProtocol.stub.configure {
+        $0.browse["mp|playing"] = #"[{"id":"81","title":"远端电影","type":"电影","server_type":"jellyfin"}]"#
+        $0.browseGates["mp|detail|42"] = gate
+      }
+      let reads = mpReads.count
+      let refresh = Task { await home.refreshContinueWatching() }
+      try await waitUntil { self.mpReads.count > reads }
+      XCTAssertEqual(home.continueWatching.first?.title, "远端电影")
+      XCTAssertEqual(home.continueWatching.compactMap(\.localDisc), initial ? [] : [context])
+      gate.signal()
+      await refresh.value
+      XCTAssertEqual(home.continueWatching.compactMap(\.localDisc), [context])
+    }
+  }
+
+  func testBluRayLocalCardChecksRemoteBindingAfterForeground() async throws {
+    let (app, api, _) = mpPlayback(version: "v3.3.9")
+    let pool = app.serverPoolForTesting
+    let connection = try await mpConnection(app)
+    let server = try XCTUnwrap(pool.currentServer(named: "mp"))
+    let fresh = try await connection.item(id: "42", timeout: nil)
+    let item = try XCTUnwrap(fresh)
+    await DiscWatchProgress.checkBinding(on: connection, scope: pool.scope)
+    let store = try XCTUnwrap(DiscWatchProgress.positions(on: connection, scope: pool.scope))
+    let context = LocalWatchPositions.Context(itemID: item.id, identity: try XCTUnwrap(DiscWatchProgress.identity(of: item)),
+      sourceID: nil, label: "DISC 2", title: item.name, partition: store.server, independent: true)
+    defer { api.accountData.save([String: [String: LocalWatchPositions.Position]](), for: .localWatchPositions) }
+    XCTAssertTrue(store.record(.init(itemID: "disc", completed: false, positionSeconds: 480,
+      durationSeconds: 7200, playedAt: Date()), context: context))
+    let initial = await app.includingLocalDiscs([], on: server)
+    XCTAssertEqual(initial.first?.localDisc, context)
+    pool.returnedToForeground()
+    XCTAssertNil(DiscWatchProgress.positions(on: connection, scope: pool.scope))
+    PlaybackURLProtocol.stub.configure {
+      $0.bindings = #"[{"server":"mp","server_type":"jellyfin","status":"bound","remote_username":"B","updated_at":200}]"#
+    }
+    let changed = await app.includingLocalDiscs([], on: server)
+    XCTAssertTrue(changed.isEmpty)
+    XCTAssertNotEqual(DiscWatchProgress.positions(on: connection, scope: pool.scope)?.server, store.server)
+    app.play(.serverItem(serverName: "mp", itemID: item.id), localDisc: context)
+    await app.resolveTaskForTesting?.value
+    XCTAssertNil(app.session)
+  }
+
+  private func discTwoCard(_ app: PlaybackCoordinator, source: String? = nil) async throws -> LocalWatchPositions.Context {
+    let connection = try await currentEmbyConnection(app)
+    let fresh = try await connection.item(id: "m1", timeout: nil)
+    let item = try XCTUnwrap(fresh)
+    let store = try XCTUnwrap(DiscWatchProgress.positions(on: connection, scope: app.serverPoolForTesting.scope))
+    return LocalWatchPositions.Context(itemID: item.id, identity: try XCTUnwrap(DiscWatchProgress.identity(of: item)),
+      sourceID: source, label: "DISC 2", title: item.name, partition: store.server, independent: true)
+  }
+
+  func testBluRayLocalCardFollowsSelectedDiscInMixedVersionsAndHonorsManualMemory() async throws {
+    configureMovie(playbackInfo: #"""
+      {"MediaSources":[{"Id":"file","Container":"mkv","Protocol":"File"},
+      {"Id":"one","Name":"DISC1/Bluray","Container":"bluray","RunTimeTicks":72000000000},
+      {"Id":"two","Name":"DISC2/Bluray","Container":"bluray","RunTimeTicks":36000000000}]}
+      """#)
+    let api = makeService()
+    let app = makeCoordinator(api)
+    let versions = PlaybackVersionStore(accountData: api.accountData)
+    let file = ServerFileRef(server: "emby", itemID: "m1")
+    let target = PlaybackTarget.serverItem(serverName: file.server, itemID: file.itemID)
+    defer { versions.clear(); app.endCurrentSession() }
+    versions.clear()
+    for source in ["two", nil] {
+      let context = try await discTwoCard(app, source: source)
+      app.play(target, localDisc: context)
+      await app.resolveTaskForTesting?.value
+      XCTAssertEqual(app.session?.mediaSource.id, "two", app.failure?.message ?? "")
+      app.endCurrentSession()
+    }
+    versions.remember("file", for: file)
+    let context = try await discTwoCard(app, source: "two")
+    app.play(target, localDisc: context)
+    await app.resolveTaskForTesting?.value
+    XCTAssertEqual(app.session?.mediaSource.id, "file")
+  }
+
+  func testBluRayMovieLevelResumeCanLookUpDiscWithoutCompatibleEmbyStream() async throws {
+    for code in ["NotAllowed", "NoCompatibleStream"] {
+      configureMovie(playbackInfo: #"{"ErrorCode":"\#(code)","MediaSources":[]}"#)
+      try stubDiscTwoWithDeniedContents()
+      PlaybackURLProtocol.stub.configure {
+        $0.items["\(Self.lan)|m1"] = #"{"Id":"m1","Type":"Movie","Name":"电影","ProviderIds":{"Tmdb":"42"}}"#
+      }
+      let app = makeCoordinator(makeService())
+      defer { app.cancelResolving() }
+      let context = try await discTwoCard(app)
+      app.play(.serverItem(serverName: "emby", itemID: "m1"), localDisc: context)
+      try await waitUntil { app.discPicker.request != nil || app.failure != nil }
+      if code == "NotAllowed" {
+        XCTAssertNil(app.discPicker.request)
+        XCTAssertEqual(app.failure?.message, DiscError.playbackDenied.localizedDescription)
+        XCTAssertEqual(episodeStorageReads, 0)
+      } else {
+        XCTAssertEqual(app.discPicker.request?.options.count, 1, app.failure?.message ?? "")
+      }
+    }
+  }
+
   func testBluRayNumberedMovieDefaultsToDiscOneAfterClearingVersionMemory() async throws {
     configureMovie(playbackInfo: #"""
       {"MediaSources":[

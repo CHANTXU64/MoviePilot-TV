@@ -147,7 +147,8 @@ final class VerifiedPlaybackTarget {
       instance: instance, owner: LibraryRecognitionHistory.digest(owner))
   }
 
-  static func fresh(_ requested: ServerMediaItem, connection: any MediaServerConnection) async throws -> ServerMediaItem {
+  static func fresh(_ requested: ServerMediaItem, connection: any MediaServerConnection,
+    automaticCopy: Bool = false) async throws -> ServerMediaItem {
     try connection.validateForReading()
     let item: ServerMediaItem?
     if let mp = connection as? MoviePilotServerConnection {
@@ -157,6 +158,7 @@ final class VerifiedPlaybackTarget {
       item = try await connection.item(id: requested.id, timeout: nil)
     }
     try connection.validateForReading()
+    if item == nil, automaticCopy { throw PlaybackError.notFound }
     guard let item, item.id == requested.id, item.kind == .movie, requested.kind == .movie,
       !item.discMetadata.denied, let ids = item.discMetadata.identities(item.externalIDs),
       let expected = requested.discMetadata.identities(requested.externalIDs),
@@ -180,6 +182,7 @@ final class VerifiedPlaybackTarget {
         $0.key == key
       }) == true else { return nil }
     }
+    if key == nil { await DiscWatchProgress.checkBinding(on: connection, scope: scope) }
     try scope.check()
     let item = try await fresh(version.item, connection: connection)
     try scope.check()

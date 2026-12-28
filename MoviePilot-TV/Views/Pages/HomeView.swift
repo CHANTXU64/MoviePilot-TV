@@ -913,7 +913,7 @@ private struct MediaSectionView: View {
       // 媒体服务器上没有剧照或读不到时，改用详情页顶部那张 TMDB 背景图。
       fallbackURL: images.fallback,
       icon: action.badgeIcon,
-      episodeText: ContinueWatchingDisplay.episodeText(type: item.type, subtitle: item.subtitle),
+      episodeText: item.localDiscLabel ?? ContinueWatchingDisplay.episodeText(type: item.type, subtitle: item.subtitle),
       progress: ContinueWatchingDisplay.progress(percent: item.percent),
       loadsImage: loadsImage,
       action: {
@@ -1014,7 +1014,7 @@ private struct MediaSectionView: View {
     playbackFocusHandoff.play(
       returningTo: .homeMedia(ownerID: focusOwnerID, itemID: item.id), on: coordinator
     ) {
-      coordinator.play(target, prewarm: prewarm)
+      coordinator.play(target, prewarm: prewarm, localDisc: item.localDisc)
     }
   }
 

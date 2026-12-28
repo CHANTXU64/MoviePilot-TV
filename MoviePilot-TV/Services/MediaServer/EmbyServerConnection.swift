@@ -247,7 +247,21 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   }
 
   func playbackVersions(for item: ServerMediaItem, isPlayback: Bool) async throws -> PlaybackVersions {
-    let info = try await playbackInfo(for: item, isPlayback: isPlayback)
+    versions(for: item, info: try await playbackInfo(for: item, isPlayback: isPlayback))
+  }
+
+  /// 电影级蓝光续播可以没有可选的单流，明确的访问限制仍然阻止读盘。
+  func versionsAllowingDisc(for item: ServerMediaItem, resumingDisc: Bool) async throws -> PlaybackVersions? {
+    let info = try await requestPlaybackInfo(for: item, isPlayback: true)
+    if !resumingDisc, !info.mediaSources.isEmpty { return versions(for: item, info: info) }
+    if let code = info.errorCode?.nilIfBlank, code.caseInsensitiveCompare("NoCompatibleStream") != .orderedSame {
+      if resumingDisc { throw DiscError.playbackDenied }
+      throw PlaybackError.server("媒体服务器“\(serverName)”拒绝播放：\(code)")
+    }
+    return info.mediaSources.isEmpty ? nil : versions(for: item, info: info)
+  }
+
+  private func versions(for item: ServerMediaItem, info: EmbyPlaybackInfo) -> PlaybackVersions {
     let sources = sources(in: info, for: item)
     return PlaybackVersions(sources: sources) { preference in
       let selection: EmbyDirectPlay.Selection

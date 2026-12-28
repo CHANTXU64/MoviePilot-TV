@@ -21,6 +21,8 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
   let titles: [TitleInfo]
   let main: TitleInfo
   let independent: Bool
+  let timeline: String
+  let edition: DiscEdition
   let recheck: @MainActor @Sendable () async throws -> Void
 
   static func == (lhs: BluRayDisc, rhs: BluRayDisc) -> Bool { lhs === rhs }
@@ -32,12 +34,17 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
   func revoke() { snapshot.lifetime.revoke() }
   deinit { revoke() }
 
-  private init(snapshot: DiscSnapshot, titles: [TitleInfo], main: TitleInfo, independent: Bool, target: VerifiedPlaybackTarget,
+  private init(snapshot: DiscSnapshot, titles: [TitleInfo], main: TitleInfo, fingerprint: Data,
+    independent: Bool, target: VerifiedPlaybackTarget,
     recheck: @escaping @MainActor @Sendable () async throws -> Void) {
     self.snapshot = snapshot
     self.target = target
     self.titles = titles
     self.main = main
+    let root = snapshot.files.values.first.flatMap { DiscPath.root($0.file.path, directory: false) }
+    edition = DiscEdition(root?.editionLabel)
+    timeline = DiscMemory.digest([root?.value ?? "", fingerprint.base64EncodedString(),
+      main.playlist ?? ""]).base64EncodedString()
     self.independent = independent
     self.recheck = recheck
   }
@@ -65,7 +72,8 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
         throw DiscError.invalidTitle
       }
       try await snapshot.prepareTitle(main)
-      return BluRayDisc(snapshot: snapshot, titles: probe.discTitles, main: main, independent: independent,
+      return BluRayDisc(snapshot: snapshot, titles: probe.discTitles, main: main,
+        fingerprint: await DiscMemory.fingerprint(snapshot), independent: independent,
         target: target, recheck: recheck)
     } onCancel: {
       cancellation.cancel()

@@ -4,6 +4,7 @@ import Foundation
 nonisolated struct DiscAttempt: Sendable {
   let independent: Bool
   var fallbackReason: DiscError?
+  var local: DiscWatchProgress?
 
   /// 回退时仍是媒体服务器文件，保留其版本、章节和格式。
   var readsDirectory: Bool { fallbackReason == nil }
@@ -115,10 +116,19 @@ extension PlaybackPlan {
     }
     let disc: BluRayDisc
     do {
+      // 普通文件可能关联过用户确认的原盘，先按原片源复核这份书签。
+      if resumeDiscWithOriginal, !version.source.isBluRayFolder,
+        let remembered = try await VerifiedPlaybackTarget.resolve(version, connection: connection, scope: read.scope,
+          explicit: false, pickerHost: host, expected: discExpectation) {
+        return try await open(remembered, read: read, transition: transition)
+      }
       guard let found = try await VerifiedPlaybackTarget.resolve(
-        version, connection: connection, scope: read.scope, explicit: findDisc, pickerHost: host, expected: discExpectation)
+        resumeDiscWithOriginal ? PlaybackVersion(discOnly: version.item) : version,
+        connection: connection, scope: read.scope, explicit: findDisc || resumeDiscWithOriginal,
+        pickerHost: host, expected: discExpectation, offersOriginal: resumeDiscWithOriginal)
       else {
         if findDisc { throw DiscError.unavailable }
+        if resumeDiscWithOriginal, version.source.isBluRayFolder { throw DiscLookupMiss(reason: .missing) }
         return nil
       }
       disc = found
@@ -136,6 +146,13 @@ extension PlaybackPlan {
       catch {
         throw PlaybackError.server(miss.reason.localizedDescription + "。原版本也无法播放，请检查媒体服务器。")
       }
+    }
+    if resumeDiscWithOriginal, version.source.isBluRayFolder {
+      // 在电影级重新选过盘，不能挂到原先猜测的版本或其共享进度上。
+      var plan = Self.discOnly(version.item, on: connection)
+      plan.moviePilot = moviePilot
+      plan.workTMDBID = workTMDBID
+      return try await plan.open(disc, read: read, transition: transition, forceIndependent: true)
     }
     return try await open(disc, read: read, transition: transition)
   }

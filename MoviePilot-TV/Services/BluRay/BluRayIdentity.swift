@@ -6,6 +6,7 @@ nonisolated struct BluRayMetadata: Equatable, Sendable {
   var source: String?
   var mediaID: String?
   var denied = false
+  var hasOrdinarySource = false
   /// 仅供电影级主动查找。不能用主条目的路径替代指定版本的路径。
   var movieRoots = Set<DiscPath>()
 

@@ -375,17 +375,30 @@ class HomeViewModel: ObservableObject {
       return
     }
     let servers = catalog.readableServerNames
-    let read = await readServerItems(catalog, row: row, session: session)
+    var read = await readServerItems(catalog, row: row, session: session)
     guard !Task.isCancelled, apiService.isSessionUnchanged(from: session), mediaCatalog == catalog else { return }
+    if row == .continueWatching {
+      let coordinator = apiService.sessionScope.playbackCoordinator
+      // 首屏先显示服务器结果。刷新已有本机卡片时保留原行到核对结束，避免暂时删卡导致焦点移走。
+      let pending = servers.filter { read.byServer[$0] != nil && coordinator.hasLocalDiscHistory(on: $0) }
+      let hasLocalCards = pending.contains { name in
+        continueWatchingByServer[name]?.contains { $0.localDisc != nil } == true
+      }
+      if !pending.isEmpty, !hasLocalCards {
+        applyContinueWatching(read, catalog: catalog, keepsShownOrder: keepsShownOrder)
+      }
+      for name in pending {
+        guard let server = catalog.server(named: name), let items = read.byServer[name] else { continue }
+        let cards = await coordinator.includingLocalDiscs(items, on: server)
+        guard !Task.isCancelled, apiService.isSessionUnchanged(from: session), mediaCatalog == catalog else { return }
+        read.byServer[name] = cards
+      }
+      applyContinueWatching(read, catalog: catalog, keepsShownOrder: keepsShownOrder)
+    }
     // 所有可读服务器都参与补全。按配置顺序拼接，保留各服务器的原始排名。
     let titles = servers.flatMap { read.byServer[$0]?.map(\.title) ?? [] }
     apiService.accountData.collectSearchNames(titles, tier: row == .continueWatching ? .personal : .discovery)
-    switch row {
-    case .latest:
-      applyLatestMedia(read, catalog: catalog, session: session)
-    case .continueWatching:
-      applyContinueWatching(read, catalog: catalog, keepsShownOrder: keepsShownOrder)
-    }
+    if row == .latest { applyLatestMedia(read, catalog: catalog, session: session) }
   }
 
   private func applyLatestMedia(

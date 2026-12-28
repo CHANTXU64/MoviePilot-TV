@@ -5,6 +5,7 @@ struct PlaybackPlan: Sendable {
   let connection: any MediaServerConnection
   let selection: PlaybackSelection
   var findDisc = false
+  var resumeDiscWithOriginal = false
   var discExpectation: LibraryItemExpectation?
   var episode: QueuedEpisode?
   var moviePilot: PlaybackMetadata?
@@ -30,7 +31,8 @@ enum PlaybackPreparation {
   /// 版本列表和显示信息并行读取。文件入口可能只有后者能确定剧编号，选版时复用查询结果。
   static func prepare(
     _ requested: ServerMediaItem, on connection: any MediaServerConnection, media: MediaInfo?, read: PlaybackProgressRead,
-    target: PlaybackTarget, server: PlaybackServer, prewarm: PlaybackPrewarmRequest
+    target: PlaybackTarget, server: PlaybackServer, prewarm: PlaybackPrewarmRequest,
+    localDisc context: LocalWatchPositions.Context? = nil
   ) async throws -> (playback: PlaybackPlan, prewarm: PlaybackPrewarmState?) {
     let scope = read.scope
     // 服务器文件入口没有第二个候选。读回另一个 ID 时不能替用户播放那一份。
@@ -43,6 +45,24 @@ enum PlaybackPreparation {
     if requested.kind == .series, target.requiresFile {
       throw PlaybackError.notFound
     }
+    var localDisc = context
+    if localDisc == nil, requested.kind == .movie, target.serverFile != nil, media?.type == "电影" {
+      localDisc = await DiscWatchProgress.latest(requested, on: connection, scope: scope)?.context
+    }
+    let current: ServerMediaItem
+    if let localDisc {
+      await DiscWatchProgress.checkBinding(on: connection, scope: scope)
+      try scope.check()
+      let automaticCopy: Bool
+      if case .movieFile(_, .some) = target { automaticCopy = true } else { automaticCopy = false }
+      current = try await VerifiedPlaybackTarget.fresh(requested, connection: connection, automaticCopy: automaticCopy)
+      guard let store = DiscWatchProgress.positions(on: connection, scope: scope), store.server == localDisc.partition
+      else { throw DiscError.changed }
+      guard current.id == localDisc.itemID, DiscWatchProgress.identity(of: current) == localDisc.identity else {
+        if automaticCopy { throw PlaybackError.notFound }
+        throw DiscError.changed
+      }
+    } else { current = requested }
     let type = requested.kind == .movie ? "电影" : "电视剧"
     let known = media?.type == type ? MediaIdentifier.validNumericIdentifier(media?.tmdb_id) : nil
     // 只预热文件时，电影编号来自已核对的文件详情，独立于后续的展示查询。单集编号不代表所属剧。
@@ -50,11 +70,30 @@ enum PlaybackPreparation {
     let workID = requested.kind == .series || fileMovie ? requested.externalIDs["tmdb"].flatMap(Int.init) : nil
     let knownWork = known ?? MediaIdentifier.validNumericIdentifier(workID)
     let item = try await scope.run {
-      try await playableItem(requested, on: connection, read: read, workTMDBID: knownWork)
+      try await playableItem(current, on: connection, read: read, workTMDBID: knownWork)
     }
     async let lookup = details(
       for: item, on: connection, media: media, scope: scope, target: target, server: server, prewarm: prewarm)
-    let versions = try await connection.playbackVersions(for: item, isPlayback: true)
+    let versions: PlaybackVersions
+    if localDisc != nil, localDisc?.sourceID == nil,
+      !item.hasFile || connection is EmbyServerConnection {
+      let available: PlaybackVersions?
+      if item.hasFile, let emby = connection as? EmbyServerConnection {
+        available = try await emby.versionsAllowingDisc(for: item, resumingDisc: localDisc != nil)
+      } else { available = nil }
+      guard let available else {
+        let details = await lookup
+        try scope.check()
+        var plan = PlaybackPlan.discOnly(item, on: connection)
+        plan.discExpectation = target.discExpectation(media: media)
+        plan.moviePilot = details.resolution?.metadata
+        plan.workTMDBID = knownWork ?? details.resolution?.workTMDBID
+        return (plan, details.prewarm)
+      }
+      versions = available
+    } else {
+      versions = try await connection.playbackVersions(for: item, isPlayback: true)
+    }
     let details = await lookup
     try scope.check()
     let workTMDBID: Int?
@@ -65,12 +104,16 @@ enum PlaybackPreparation {
     }
     let episode = details.resolution?.episode
     let pick = target.movieFile?.pick
-    let selection = try selectVersion(
-      from: versions, item: item, server: connection.serverName, scope: scope,
+    let selection = try await selectForPlayback(
+      from: versions, item: item, on: connection, scope: scope,
       workTMDBID: episode?.context.tmdbID ?? workTMDBID,
-      preferredSourceID: pick?.versionID(for: ServerFileRef(server: connection.serverName, itemID: item.id)))
+      preferredSourceID: pick?.versionID(for: ServerFileRef(server: connection.serverName, itemID: item.id)),
+      localDisc: localDisc)
+    let resumeLookup = localDisc != nil && pick == nil && selection.version.choice.reason != .remembered
+      && scope.apiService?.canOfferDiscSearch == true
     let prepared = PlaybackPlan(
-      connection: connection, selection: selection, discExpectation: item.kind == .movie ? target.discExpectation(media: media) : nil,
+      connection: connection, selection: selection, resumeDiscWithOriginal: resumeLookup,
+      discExpectation: item.kind == .movie ? target.discExpectation(media: media) : nil,
       episode: episode, moviePilot: details.resolution?.metadata,
       workTMDBID: workTMDBID, pick: pick)
     return (prepared, details.prewarm)
@@ -175,6 +218,41 @@ enum PlaybackPreparation {
       groupEvidence: groupEvidence)
   }
 
+  /// 手选和有效版本记忆优先。混合普通文件和蓝光时，只有明确的本机续播入口可以换到蓝光。
+  private static func selectForPlayback(
+    from versions: PlaybackVersions, item: ServerMediaItem, on connection: any MediaServerConnection,
+    scope: PlaybackScope, workTMDBID: Int?, preferredSourceID: String? = nil, useMemory: Bool = true,
+    localDisc: LocalWatchPositions.Context? = nil
+  ) async throws -> PlaybackSelection {
+    let selected = try selectVersion(from: versions, item: item, server: connection.serverName,
+      scope: scope, workTMDBID: workTMDBID, preferredSourceID: preferredSourceID, useMemory: useMemory)
+    guard item.kind == .movie, useMemory, preferredSourceID == nil, selected.version.choice.reason != .remembered
+    else { return selected }
+    let context: LocalWatchPositions.Context?
+    if let localDisc {
+      context = localDisc
+    } else {
+      guard versions.sources.count > 1, versions.sources.allSatisfy(\.isBluRayFolder) else { return selected }
+      context = await DiscWatchProgress.latest(item, on: connection, scope: scope)?.context
+    }
+    try scope.check()
+    guard let context else { return selected }
+    let id: String
+    if let sourceID = context.sourceID {
+      id = sourceID
+    } else if let label = context.label {
+      let matching = versions.sources.filter { $0.isBluRayFolder && $0.discEdition.label == label }
+      guard matching.count == 1, let source = matching.first else { return selected }
+      id = source.id
+    } else { return selected }
+    guard let index = PlaybackVersionPolicy.UniqueIDs(versions.sources)[id],
+      versions.sources[index].isBluRayFolder, versions.sources[index].isDirectlyPlayable,
+      versions.sources[index].versionHint != .extra,
+      context.label == nil || versions.sources[index].discEdition.label == nil || versions.sources[index].discEdition.label == context.label
+    else { return selected }
+    return try versions.select(.remembered(id))
+  }
+
   /// 整剧已解析到实际单集，多个媒体库副本也已选定本次要试的条目。
   static func selectVersion(
     from versions: PlaybackVersions, item: ServerMediaItem, server: String, scope: PlaybackScope,
@@ -192,7 +270,7 @@ enum PlaybackPreparation {
   /// 面板里一份文件的各个版本、不改选时会播的那个，以及选轨用的设置和记忆，与起播时同一套规则。
   static func fileDetails(
     of item: ServerMediaItem, on connection: any MediaServerConnection, scope: PlaybackScope, workTMDBID: Int?,
-    useMemory: Bool = true, candidate: EpisodeFileCandidate? = nil
+    useMemory: Bool = true, candidate: EpisodeFileCandidate? = nil, localDisc: LocalWatchPositions.Context? = nil
   ) async throws -> EpisodeFileDetails {
     let server = connection.serverName
     let versions = try await connection.playbackVersions(for: item, isPlayback: false)
@@ -204,8 +282,9 @@ enum PlaybackPreparation {
     }
     let reviewed = candidate?.reviewing(detail ?? item)
     let allowsMemory = useMemory && reviewed?.isManualOnly != true
-    let selection = try selectVersion(
-      from: versions, item: item, server: server, scope: scope, workTMDBID: workTMDBID, useMemory: allowsMemory)
+    let selection = try await selectForPlayback(
+      from: versions, item: item, on: connection, scope: scope, workTMDBID: workTMDBID, useMemory: allowsMemory,
+      localDisc: localDisc)
     guard let api = scope.apiService else { throw CancellationError() }
     let store = TrackMemoryStore(accountData: api.accountData)
     let identity = TrackMemoryStore.Identity(item: item, server: server, workTMDBID: workTMDBID)

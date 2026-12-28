@@ -16,10 +16,12 @@ nonisolated struct MovieFile: Equatable, Sendable, Identifiable {
   }
 
   func target(expected: LibraryItemExpectation, pick: EpisodeFilePick? = nil) -> MovieFileTarget {
-    MovieFileTarget(file: id, destination: destination, expected: expected, requiresExternalMatch: requiresExternalMatch, pick: pick)
+    MovieFileTarget(file: id, destination: destination, expected: expected, requiresExternalMatch: requiresExternalMatch,
+      pick: pick, localDisc: pick?.isVersionChosen == true ? nil : localWatchState?.localDisc)
   }
 
-  var watchState: PlaybackWatchState { item.watchState }
+  var localWatchState: PlaybackWatchState?
+  var watchState: PlaybackWatchState { localWatchState ?? item.watchState }
 
   var preference: MovieFilePreference? {
     memoryOwner.map { MovieFilePreference(file: id, owner: $0) }
@@ -104,6 +106,7 @@ nonisolated struct MovieFileTarget: Equatable, Sendable {
   var requiresExternalMatch = true
   /// 面板里改选的版本、音轨和字幕，没改过时为 nil。
   var pick: EpisodeFilePick?
+  var localDisc: LocalWatchPositions.Context?
 }
 
 /// 首屏「播放」的结论：播哪一份，和那一份的观看记录。

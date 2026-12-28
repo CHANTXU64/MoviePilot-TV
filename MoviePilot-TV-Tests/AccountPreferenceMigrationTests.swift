@@ -279,6 +279,25 @@ final class AccountPreferenceMigrationTests: XCTestCase {
     XCTAssertEqual(manager.accountData.searchHistory.terms(for: fallback.key), [])
   }
 
+  func testDiscHistoryUsesVerifiedOwnerAndStableEmbyInstance() throws {
+    let manager = launch()
+    login(manager, id: 1, owner: ownerA)
+    func positions(_ address: String, instance: String?) throws -> LocalWatchPositions {
+      let client = EmbyClient(baseURL: try XCTUnwrap(URL(string: address)), apiKey: "unused", deviceID: "TV")
+      let connection = EmbyServerConnection(serverName: "家庭影院", client: client, userID: "viewer", serverID: instance)
+      return try XCTUnwrap(DiscWatchProgress.positions(on: connection, scope: PlaybackScope(apiService: manager.current)))
+    }
+    let lan = "https://lan.invalid"
+    let wan = "https://wan.invalid"
+    let first = try positions(lan, instance: "A")
+    XCTAssertTrue(first.record(.init(itemID: "42", completed: false, positionSeconds: 360, durationSeconds: 3600, playedAt: Date())))
+    XCTAssertEqual(try positions(wan, instance: "A").all["42"]?.seconds, 360)
+    XCTAssertTrue(try positions(lan, instance: "B").all.isEmpty)
+    XCTAssertNotEqual(try positions(lan, instance: nil).server, try positions(wan, instance: nil).server)
+    login(manager, id: 1, owner: ownerB)
+    XCTAssertTrue(try positions(lan, instance: "A").all.isEmpty)
+  }
+
   func testLocalWatchPositionsReuseRecordingFormatAndDoNotFollowOtherAccounts() throws {
     let manager = launch()
     login(manager, id: 1, owner: ownerA)

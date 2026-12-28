@@ -251,7 +251,8 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     locationType = try? container.decodeIfPresent(String.self, forKey: .locationType)
     providerIDs = try? container.decodeIfPresent([String: String].self, forKey: .providerIDs)
     path = try? container.decodeIfPresent(String.self, forKey: .path)
-    if type?.lowercased() == "movie" {
+    if ["movie", "episode"].contains(type?.lowercased() ?? "") {
+      disc.hasOrdinarySource = sources?.contains { !$0.isBluRayFolder } == true
       disc.movieRoots = Set((sources ?? []).compactMap(\.discFolder))
       let hint = BluRayHint(path: path, videoType: try? container.decode(String.self, forKey: .videoType))
       if hint.matches(container: try? container.decode(String.self, forKey: .mediaContainer), remote: false),
@@ -481,8 +482,9 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
 
 nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
   private var discHint = BluRayHint()
+  var isBluRayFolder: Bool { discHint.matches(container: container, remote: isRemote) }
   var discFolder: DiscPath? {
-    guard discHint.matches(container: container, remote: isRemote) else { return nil }
+    guard isBluRayFolder else { return nil }
     return DiscPath.root(discHint.path, directory: true)
   }
   let id: String

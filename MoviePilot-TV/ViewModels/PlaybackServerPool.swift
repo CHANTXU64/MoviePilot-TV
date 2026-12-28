@@ -44,9 +44,13 @@ final class PlaybackScope {
     }
     var hasPersonalBinding: Bool { account?.status == .bound && account?.isReadable == true && loss == nil }
 
+    func checked(since cutoff: ContinuousClock.Instant?) -> Bool {
+      guard let accountReadAt else { return false }
+      return cutoff.map { accountReadAt >= $0 } ?? true
+    }
+
     func needsCheck(after cutoff: ContinuousClock.Instant?, now: ContinuousClock.Instant = .now) -> Bool {
-      guard let accountReadAt else { return true }
-      if let cutoff, accountReadAt < cutoff { return true }
+      guard let accountReadAt, checked(since: cutoff) else { return true }
       return accountReadAt.duration(to: now) >= .seconds(PlaybackServerPool.connectionTTL)
     }
   }

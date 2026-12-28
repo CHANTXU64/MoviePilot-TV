@@ -620,6 +620,24 @@ final class PlaybackSession: Identifiable {
     onEpisodeContextResolved = nil
   }
 
+  /// 采用播放器已经确认的正片时钟，跳转落点和花絮时钟都不能抢占它。
+  private func saveLocalPosition() {
+    guard let local = prepared.stream.discAttempt?.local, let position = mainProgress.confirmed,
+      !mainProgress.isStarting, mainProgress.canWriteProgress(for: prepared.stream.reporting),
+      prepared.stream.primary.payload.disc?.revoked != true else { return }
+    let duration = prepared.stream.primary.payload.disc?.durationSeconds
+      ?? prepared.durationSeconds(playerSeconds: player?.settledDuration)
+    if let mp = prepared.connection as? MoviePilotServerConnection, mp.client.requiresPersonalBinding {
+      // 回到前台或绑定到期后的第一笔本机写入也须核实身份。沿用上报队列，让退出和后台保存都能等到它。
+      reporter.enqueue(.localPosition, for: reportedItem) { [scope] in
+        await DiscWatchProgress.checkBinding(on: mp, scope: scope)
+        local.save(position, duration: duration, on: mp, scope: scope)
+      }
+    } else {
+      local.save(position, duration: duration, on: prepared.connection, scope: scope)
+    }
+  }
+
   /// 失败版本仍需结束服务器上的播放会话。后台保存和停止共用同一个写回判断。
   private var progressToSave: PlaybackReporter.Update? {
     guard !prepared.isIndependentDisc, mainProgress.canWriteProgress(for: prepared.stream.reporting) else { return nil }
@@ -646,6 +664,7 @@ final class PlaybackSession: Identifiable {
     guard isItemLoaded else { return nil }
     isItemLoaded = false
     guard !mainProgress.isExtraVersion else { return nil }
+    saveLocalPosition()
     let update = progressToSave
     let reports = prepared.stream.reporting
     let writable = writableProgress(update)
@@ -662,7 +681,9 @@ final class PlaybackSession: Identifiable {
 
   /// App 离开前台，排在本次开始和切轨上报之后。
   func saveProgress() {
-    guard !isStopped, isItemLoaded, scope.canContinue, let update = writableProgress(progressToSave) else { return }
+    guard !isStopped, isItemLoaded, scope.canContinue else { return }
+    saveLocalPosition()
+    guard let update = writableProgress(progressToSave) else { return }
     let stream = prepared.stream
     let connection = prepared.connection
     let tracks = mainProgress.disc?.tracks ?? player?.reportedTracks ?? .init()
@@ -774,6 +795,7 @@ final class PlaybackSession: Identifiable {
 
   func reportPeriodicProgress() {
     guard isItemLoaded, !mainProgress.isAwayFromMainTitle else { return }
+    saveLocalPosition()
     report(.progress(.timeUpdate), isPaused: false)
   }
 
@@ -898,6 +920,7 @@ final class PlaybackSession: Identifiable {
       if !isPaused { reports.playbackResumed() }
     }
     lastReportedPause = isPaused
+    if isPaused { saveLocalPosition() }
     report(.progress(isPaused ? .pause : .unpause), isPaused: isPaused)
   }
 
