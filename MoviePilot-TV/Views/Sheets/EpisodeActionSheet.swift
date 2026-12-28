@@ -71,6 +71,7 @@ struct EpisodeActionSheet: View {
   let isCancellingTrial: Bool
   /// 正在重新检查能不能播。
   let isRechecking: Bool
+  var isSearching = false
   var retry = 0
   let candidates: [EpisodeFileCandidate]
   var episodeNumbers: [Int: Int] = [:]
@@ -200,12 +201,17 @@ struct EpisodeActionSheet: View {
 
   private var fileControls: some View {
     VStack(alignment: .leading, spacing: 16) {
+      if isSearching { PlaybackFileLoading(message: "正在查找其他文件") }
       if !candidates.isEmpty { fileMenu }
       if let problem = fileProblem {
         Text(problem).font(.caption).foregroundStyle(.secondary)
       }
       if let file, let visible = activeFile {
-        EpisodeFileSection(selection: Binding { file.selection ?? visible } set: { file.update($0) })
+        EpisodeFileSection(selection: Binding { file.selection ?? visible } set: { value in
+          guard file.request == fileRequest else { return }
+          file.update(value)
+          if value.pick != nil { chosen = current }
+        })
           .transition(.opacity)
       } else if fileRequest != nil, fileProblem == nil, !isRechecking {
         PlaybackFileLoading(message: "正在读取版本和轨道")
@@ -371,6 +377,13 @@ struct EpisodeActionSheet: View {
     return current != nil || (chosen == nil && !needsConfirmation)
   }
 
+  /// 关面板期间其他服务器仍可能返回。只要还在查找，就把按下时显示的文件交给起播复核。
+  static func fileForPlayback(
+    current: EpisodeFileCandidate?, chosen: EpisodeFileCandidate?, isSearching: Bool
+  ) -> EpisodeFileCandidate? {
+    isSearching || chosen != nil || current?.isManualOnly == true ? current : nil
+  }
+
   private func actionButton(_ button: EpisodeEntry.PanelButton, index: Int) -> some View {
     let title: String
     let systemImage: String
@@ -411,8 +424,8 @@ struct EpisodeActionSheet: View {
       }
       guard button != .play || canPlay else { return }
       let pick = activeFile?.pick
-      let explicit = chosen != nil || current?.isManualOnly == true
-      onAction(button, pick, explicit ? current : nil)
+      let target = Self.fileForPlayback(current: current, chosen: chosen, isSearching: isSearching)
+      onAction(button, pick, target)
     }
     // 用不了的按钮仍能聚焦，没聚焦时调暗。
     .opacity(button.isEnabled || focusedButton == index ? 1 : 0.5)

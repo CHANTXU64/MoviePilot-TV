@@ -62,6 +62,31 @@ struct EpisodeFileMemory {
 
   let data: AccountDataScope
 
+  /// 同一部剧下一集的文件会变。只记实际播放的服务器，集号和续播点始终重读。
+  struct LastServer: Codable, Equatable {
+    let series: Int
+    let server: String
+    let owner: FileMemoryOwner
+  }
+
+  private func serverHistory() throws -> [LastServer] {
+    guard let raw = try data.readData(for: .lastPlayedSeriesServers) else { return [] }
+    return (try? JSONDecoder().decode([LastServer].self, from: raw)) ?? []
+  }
+
+  func lastServer(for series: Int) -> LastServer? {
+    try? serverHistory().first { $0.series == series }
+  }
+
+  func recordPlayback(series: Int, server: String, owner: FileMemoryOwner) {
+    guard series > 0, var history = try? serverHistory() else { return }
+    if let previous = history.first(where: { $0.series == series }), previous.owner.key == owner.key,
+      previous.owner.instance != nil, owner.instance == nil { return }
+    history.removeAll { $0.series == series }
+    history.append(LastServer(series: series, server: server, owner: owner))
+    _ = data.save(Array(history.suffix(PlaybackMemoryCodec.entryLimit)), for: .lastPlayedSeriesServers, policy: .maintenance)
+  }
+
   private func read() throws -> [Record] {
     guard let saved = try data.readData(for: .episodeFileMemory) else { return [] }
     // 读取失败仍抛出，不能覆盖读不到的偏好。损坏的内容只在用户再次保存时被替换。
@@ -75,8 +100,10 @@ struct EpisodeFileMemory {
   /// 显式清除也能删除损坏的偏好。成功后返回需要重算选集和续播的整剧编号。
   func clear() -> Set<Int>? {
     let saved = (try? read()) ?? []
+    let history = (try? serverHistory()) ?? []
+    let cleared = data.setData(nil, for: .lastPlayedSeriesServers) && data.data(for: .lastPlayedSeriesServers) == nil
     guard data.setData(nil, for: .episodeFileMemory), data.data(for: .episodeFileMemory) == nil else { return nil }
-    return Set(saved.map(\.series))
+    return cleared ? Set(saved.map(\.series) + history.map(\.series)) : nil
   }
 
   /// 写入前重新取当前分区。撤销只能移除用户看到的那条，迟到的清理不能删除刚改过的选择。

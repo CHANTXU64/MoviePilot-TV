@@ -303,6 +303,7 @@ private struct EpisodeBrowser: View {
     var isOffered = true
     /// 重查期间沿用上次的结果，按钮显示加载中，焦点不跳。
     var isRefreshing = false
+    var isSearching = false
     /// 上次查询用的重试次数：重试次数变大时强制重读服务器。
     var retry = 0
   }
@@ -1123,8 +1124,12 @@ private struct EpisodeBrowser: View {
     playbackFocusHandoff.play(
       returningTo: .episode(ownerID: focusOwnerID, seriesID: tmdbID, id: episode.id), on: coordinator
     ) {
+      let available = file ?? episode.tmdbEpisodeID.flatMap {
+        currentAvailability(season: episode.seasonNumber)?.candidates[$0]?.first
+      }
       let queued = QueuedEpisode(
         context: context, episode: episode, seasonEpisodes: list, preferredFile: file?.id ?? pick?.file,
+        availableDestination: available?.confirmed == true ? available?.destination : nil,
         pick: pick, chosenFile: file)
       coordinator.playEpisodeFromDetail(queued, accepting: acceptance, availability: entry(for: episode)?.availability) {
         availability, candidates in
@@ -1209,7 +1214,7 @@ private struct EpisodeBrowser: View {
       seriesTitle: media.cleanedTitle ?? media.title,
       entry: entry,
       isCancellingTrial: entry.trial.subscriptionID.map(cancellingTrials.contains) ?? false,
-      isRechecking: availability?.isRefreshing == true,
+      isRechecking: availability?.isRefreshing == true, isSearching: availability?.isSearching == true,
       retry: availability?.retry ?? 0,
       candidates: candidates, episodeNumbers: numbers,
       loadFile: { file in
@@ -1291,33 +1296,42 @@ private struct EpisodeBrowser: View {
     pending.isRefreshing = previous?.results != nil
     group.availability[request.season] = pending
     let readyBeforeCheck = trial.readyEpisodes(among: episodes.compactMap(trialKey(for:)))
+    func publish(_ lookup: EpisodePlaybackLookup?, partial: Bool) {
+      guard canPublish(request.session) else { return }
+      var state = SeasonAvailability(source: request.source, retry: request.retry)
+      state.isSearching = partial
+      if let lookup {
+        let results = lookup.availability
+        state.results = Dictionary(zip(episodes.map(\.id), results), uniquingKeysWith: { first, _ in first })
+        state.combinedLabels = lookup.combinedLabels
+        state.candidates = lookup.candidates
+        state.canSupplementEpisodes = lookup.canSupplementEpisodes
+        state.serverRuntimes = Dictionary(
+          zip(episodes.map(\.id), lookup.serverRuntimeSeconds).compactMap { id, seconds in seconds.map { (id, $0) } },
+          uniquingKeysWith: { first, _ in first })
+        state.watchProgress = Dictionary(
+          zip(episodes.map(\.id), lookup.watchProgress).compactMap { id, value in value.map { (id, $0) } },
+          uniquingKeysWith: { first, _ in first })
+        if !partial {
+          let rechecked = zip(episodes, results).compactMap { episode, availability in
+            trialKey(for: episode).map { ($0, availability) }
+          }
+          trial.libraryRechecked(
+            Dictionary(rechecked, uniquingKeysWith: { first, _ in first }), readyBeforeCheck: readyBeforeCheck)
+        }
+      } else {
+        state.results = [:]
+        state.isOffered = false
+      }
+      group.availability[request.season] = state
+    }
     let lookup = await apiService.sessionScope.playbackCoordinator.episodePlaybackLookup(
       for: episodes, context: context, forceRefresh: forceRefresh,
-      checking: group.checkedEpisode.flatMap { episodes.contains($0) ? $0 : nil })
-    guard canPublish(request.session) else { return }
-    var state = SeasonAvailability(source: request.source, retry: request.retry)
-    if let lookup {
-      let results = lookup.availability
-      state.results = Dictionary(zip(episodes.map(\.id), results), uniquingKeysWith: { first, _ in first })
-      state.combinedLabels = lookup.combinedLabels
-      state.candidates = lookup.candidates
-      state.canSupplementEpisodes = lookup.canSupplementEpisodes
-      state.serverRuntimes = Dictionary(
-        zip(episodes.map(\.id), lookup.serverRuntimeSeconds).compactMap { id, seconds in seconds.map { (id, $0) } },
-        uniquingKeysWith: { first, _ in first })
-      state.watchProgress = Dictionary(
-        zip(episodes.map(\.id), lookup.watchProgress).compactMap { id, value in value.map { (id, $0) } },
-        uniquingKeysWith: { first, _ in first })
-      let rechecked = zip(episodes, results).compactMap { episode, availability in
-        trialKey(for: episode).map { ($0, availability) }
+      checking: group.checkedEpisode.flatMap { episodes.contains($0) ? $0 : nil }) { update in
+        guard !pending.isRefreshing else { return }
+        publish(update, partial: true)
       }
-      trial.libraryRechecked(
-        Dictionary(rechecked, uniquingKeysWith: { first, _ in first }), readyBeforeCheck: readyBeforeCheck)
-    } else {
-      state.results = [:]
-      state.isOffered = false
-    }
-    group.availability[request.season] = state
+    publish(lookup, partial: false)
   }
 
   private func loadEpisodesIfNeeded(season: Int?, session: APIServiceSessionSnapshot) async {

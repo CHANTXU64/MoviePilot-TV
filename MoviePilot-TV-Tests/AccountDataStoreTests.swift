@@ -1252,10 +1252,18 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertEqual(memory.records(for: 100), [choice])
     XCTAssertTrue(changed.isEmpty)
 
+    let profile = try XCTUnwrap(api.profileKey)
+    memory.recordPlayback(series: 100, server: "mp", owner: choice.memoryOwner)
+    XCTAssertEqual(memory.lastServer(for: 100)?.server, "mp")
+    let url = manager.accountData.playbackMemory.file(.lastPlayedSeriesServers, profile: profile)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+    XCTAssertNil(defaults.data(forKey: AccountPreferenceID.lastPlayedSeriesServers.storageKey(profileKey: profile)))
     defaults.refusedRemoval = nil
     settings.clearPlaybackMemory(for: snapshot)
     XCTAssertNil(settings.playbackMemoryStatusLine)
     XCTAssertNil(try account.readData(for: .episodeFileMemory))
+    XCTAssertNil(memory.lastServer(for: 100))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     XCTAssertTrue(memory.records(for: 100).isEmpty)
     XCTAssertNil(movies.preferredFile(for: movie))
     XCTAssertEqual(changed, [100])

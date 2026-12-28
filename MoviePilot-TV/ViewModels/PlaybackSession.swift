@@ -86,7 +86,7 @@ final class PlaybackSession: Identifiable {
   /// 首帧前自动换上的版本已就绪，播放界面要重新准备并起播。手动换版仍走原来的 completion。
   var onAutomaticItemReplaced: (() -> Void)?
   /// 仅在正片确认播放后记住实际文件。准备、换源和花絮都不触发。
-  var onFirstMainPosition: (() -> Void)?
+  var onFirstMainPosition: ((_ series: Int?) -> Void)?
   /// 按集播放时，播放界面的队列从这里取上一集、下一集和同季列表。
   weak var episodeQueue: (any EpisodeQueueProviding)?
 
@@ -113,7 +113,17 @@ final class PlaybackSession: Identifiable {
       prepared.episode = result.episode
       prepared.moviePilot = result.metadata
       prepared.workTMDBID = result.workTMDBID
+      recordMainPlaybackIfReady()
     }
+  }
+
+  /// 中转单集在起播后才补整剧编号。正片位置和编号都已核实才交给协调器，先到哪一个都只写一次。
+  private func recordMainPlaybackIfReady() {
+    guard let record = onFirstMainPosition, mainProgress.confirmed != nil, !isPlayingExtra, !isStopped else { return }
+    let series = item.kind == .episode ? (episode?.context.tmdbID ?? prepared.workTMDBID) : nil
+    guard item.kind == .movie || series != nil else { return }
+    onFirstMainPosition = nil
+    record(series)
   }
 
   private func cancelEpisodeContextLoad() {
@@ -592,6 +602,7 @@ final class PlaybackSession: Identifiable {
     restart = nil
     onNotice = nil
     onAutomaticItemReplaced = nil
+    onFirstMainPosition = nil
     onEpisodeContextResolved = nil
   }
 
@@ -690,16 +701,13 @@ final class PlaybackSession: Identifiable {
     }
     // 沿用当前载入代际的首个正片位置确认。请求受理、轨道就绪、首帧前退出都不产生版本记忆。
     let first = mainProgress.confirmed == nil
-    if first, !isPlayingExtra {
-      onFirstMainPosition?()
-      onFirstMainPosition = nil
-    }
     if first, case .manual(let id) = prepared.version.preference,
       id == prepared.versionSource.id, !isPlayingExtra {
       versionStore.remember(
         id, for: currentFile, series: item.kind == .episode ? mainTrackIdentity : nil, in: mediaSources)
     }
     mainProgress.confirm(position)
+    if first { recordMainPlaybackIfReady() }
 
     // 重试后可能在返回正片时才首次采用位置。已有会话才需要额外刷新正片状态。
     let event: PlaybackReportEvent

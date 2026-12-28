@@ -222,6 +222,8 @@ nonisolated struct QueuedEpisode: Equatable, Sendable {
   /// 先试的文件：「继续播放」接着看到一半的那一份（同一集在几个媒体库各有一份时，续播点只在那一份上）。
   /// 它不在这一集确定的文件里时照常按顺序试别的。
   var preferredFile: ServerFileRef? = nil
+  /// 先试已确认有这一集的服务器。目录已变时丢弃提示，仍按当前目录和编号重新匹配。
+  var availableDestination: PlaybackServer.Destination? = nil
   /// 详情页头部按这台服务器的观看记录选集，包括看完后播下一集和从头播放。手选集不依赖这份记录。
   var continuationDestination: PlaybackServer.Destination? = nil
   /// 续播选用的记忆文件可以来自另一台服务器。该文件的归属和决定集号的观看记录分别核对。
@@ -380,7 +382,7 @@ nonisolated enum EpisodeAvailability: Equatable, Sendable {
   }
 
   static func checkingText(server: String, files: Int) -> StatusText {
-    StatusText(headline: "正在和 TMDB 核对", detail: "完成后自动更新")
+    StatusText(headline: files == 0 ? "正在查找其他服务器上的文件" : "正在和 TMDB 核对", detail: "完成后自动更新")
   }
 
   /// 播放器里找上一集、下一集时：不会自动更新，请用户稍后再试。

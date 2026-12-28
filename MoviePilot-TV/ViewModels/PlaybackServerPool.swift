@@ -12,7 +12,7 @@ final class PlaybackScope {
   let items: PlaybackItemCache
   let strmReachability = STRMReachability()
   let removedDestinations = PassthroughSubject<Set<PlaybackServer.Destination>, Never>()
-  fileprivate var catalog: PlaybackServerCatalog? {
+  fileprivate(set) var catalog: PlaybackServerCatalog? {
     didSet {
       let current = Set(catalog?.servers.map(\.destination) ?? [])
       bindings = bindings.filter { current.contains($0.key) }
@@ -399,7 +399,7 @@ final class PlaybackServerPool {
   }
 
   /// 只使用连接或本次取流已经核实的身份，不为写入播放记录增加网络请求。
-  func moviePlaybackOwner(
+  func playbackMemoryOwner(
     on connection: any MediaServerConnection, destination: PlaybackServer.Destination, since start: ContinuousClock.Instant
   ) -> FileMemoryOwner? {
     guard let server = currentServer(named: connection.serverName, destination: destination) else { return nil }
@@ -838,7 +838,7 @@ final class PlaybackServerPool {
   }
 
   /// 读取前后都核对目录。实例失效由 `scope.run` 自己兜住，这里只负责目录是否已被替换。
-  private func checkCatalogUnchanged(_ catalog: PlaybackServerCatalog) throws {
+  func checkCatalogUnchanged(_ catalog: PlaybackServerCatalog) throws {
     guard scope.catalog == catalog else { throw CatalogChange.superseded }
   }
 
