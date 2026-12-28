@@ -219,7 +219,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     partCount = try? container.decodeIfPresent(Int.self, forKey: .partCount)
     runTimeTicks = try? container.decodeIfPresent(Int64.self, forKey: .runTimeTicks)
     let sources = try? LossyDecodable<EmbyMediaSource>.decodeArray(in: container, forKey: .mediaSources)
-    linkedItemIDs = Set((sources ?? []).compactMap(\.itemID)).subtracting([id])
+    linkedItemIDs = Set((sources ?? []).compactMap { $0.itemID?.nilIfBlank }).subtracting([id])
     if let ticks = runTimeTicks, ticks > 0, let sources {
       playbackRuntimeTicks = EmbyDirectPlay.mainRuntime(for: ticks, in: sources)
     } else {
@@ -264,17 +264,6 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     return false
   }
 
-  /// 合并成多版本的条目，版本列表里都带着对方。只留排在前面的那份，其余从它的版本里选，不重复列成几份文件。
-  /// 没请求版本列表时看不出来，全部保留。
-  static func removingLinkedVersions(_ items: [EmbyItem]) -> [EmbyItem] {
-    var linked = Set<String>()
-    return items.filter { item in
-      guard !linked.contains(item.id) else { return false }
-      linked.formUnion(item.linkedItemIDs)
-      return true
-    }
-  }
-
   /// 转成与服务器无关的条目。没有 `Type` 时按 `defaultKind`（剧集列表里的都是单集）。
   /// `image` 按条目 ID、图片类型和版本标签给出图片地址；不传时条目不带图片。
   func serverItem(
@@ -312,6 +301,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
       posterURL: posterURL(kind: kind, image: image),
       thumbnailURL: thumbnailURL(kind: kind, image: image))
     item.addedAt = dateCreated.flatMap(EmbyDate.parse)
+    if kind == .movie { item.linkedMovieIDs = linkedItemIDs }
     item.partCount = partCount
     return item
   }

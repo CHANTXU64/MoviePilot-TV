@@ -1024,6 +1024,11 @@ nonisolated struct PlaybackServer: Equatable, Sendable {
   var access: Access? { availability.access }
   var proxyOnly: Bool { availability == .proxyOnly }
 
+  func playbackRestriction(sourceCount: Int) -> String? {
+    guard proxyOnly, sourceCount > 1 else { return nil }
+    return "影片有多个版本，MoviePilot 中转无法确认所选版本。请尝试关闭「只使用 MoviePilot 播放」。"
+  }
+
   /// 编号格式由媒体服务器类型决定，和连接方式无关。
   func playbackItemID(_ id: String) -> String {
     MediaServerType(rawValue: type.lowercased()).playbackItemID(id)

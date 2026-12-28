@@ -7,8 +7,45 @@ nonisolated struct MovieFile: Equatable, Sendable, Identifiable {
   let destination: PlaybackServer.Destination
   let item: ServerMediaItem
   var isPreferred = false
+  /// 只有原本靠入库条目 ID 找到、没有共同外部编号的文件，才允许继续只按 ID 复核。
+  var requiresExternalMatch = false
+
+  func matches(_ other: MovieFile) -> Bool {
+    id == other.id && destination == other.destination && (!requiresExternalMatch || other.requiresExternalMatch)
+  }
+
+  func target(expected: LibraryItemExpectation, pick: EpisodeFilePick? = nil) -> MovieFileTarget {
+    MovieFileTarget(file: id, destination: destination, expected: expected, requiresExternalMatch: requiresExternalMatch, pick: pick)
+  }
 
   var watchState: PlaybackWatchState { item.watchState }
+
+  /// 只合并同一服务器上已通过作品核对的文件。组间沿用服务器顺序，组内优先保留首选，否则用稳定的编号。
+  static func copies(in items: [ServerMediaItem], preferredID: String?) -> [ServerMediaItem] {
+    var byID: [String: ServerMediaItem] = [:]
+    var links: [String: Set<String>] = [:]
+    for item in items where item.kind == .movie && item.hasFile && item.id.nilIfBlank != nil {
+      if byID[item.id] == nil { byID[item.id] = item }
+      for other in item.linkedMovieIDs {
+        links[item.id, default: []].insert(other)
+        links[other, default: []].insert(item.id)
+      }
+    }
+    return items.compactMap { item in
+      guard var representative = byID.removeValue(forKey: item.id) else { return nil }
+      var pending = [item.id]
+      while let id = pending.popLast() {
+        for linked in links[id] ?? [] {
+          guard let copy = byID.removeValue(forKey: linked) else { continue }
+          pending.append(linked)
+          if linked == preferredID || (representative.id != preferredID && linked < representative.id) {
+            representative = copy
+          }
+        }
+      }
+      return representative
+    }
+  }
 
   /// 首屏「播放」用哪一份：设过首选的，其次看到一半的，都没有时按列出的顺序取第一份。
   static func defaultIndex(in files: [MovieFile]) -> Int? {
@@ -38,6 +75,7 @@ nonisolated struct MovieFileTarget: Equatable, Sendable {
   let file: ServerFileRef
   let destination: PlaybackServer.Destination
   let expected: LibraryItemExpectation
+  var requiresExternalMatch = true
   /// 面板里改选的版本、音轨和字幕，没改过时为 nil。
   var pick: EpisodeFilePick?
 }
@@ -52,19 +90,43 @@ struct MoviePlayDecision: Equatable {
 nonisolated struct MovieFileOption: Equatable, Sendable, Identifiable {
   var file: MovieFile
   let details: EpisodeFileDetails?
+  var playbackRestriction: String?
   var id: ServerFileRef { file.id }
 }
 
 /// 播放选项面板读到的文件，和这次没读到的服务器。
 nonisolated struct MovieFileList: Equatable, Sendable {
-  var options: [MovieFileOption]
-  let unreadServers: [String]
+  struct ServerRead: Equatable, Sendable {
+    let name: String
+    let destination: PlaybackServer.Destination
+    let options: [MovieFileOption]
+    /// 服务器没返回，或按外部编号搜索失败，只读到了入库 ID 对应的文件。
+    let incomplete: Bool
+  }
 
-  /// 重新读取时，这次没读到的服务器沿用上次列出的文件，选中的那份不会因此换成别的。
-  func keepingUnread(from previous: [MovieFileOption]) -> Self {
-    var list = self
-    list.options += previous.filter { unreadServers.contains($0.id.server) }
-    return list
+  let servers: [ServerRead]
+  let preferred: ServerFileRef?
+  var unreadServers: [String] { servers.filter { $0.incomplete && $0.options.isEmpty }.map(\.name) }
+  var partialServers: [String] { servers.filter { $0.incomplete && !$0.options.isEmpty }.map(\.name) }
+  var options: [MovieFileOption] { keepingUnread(from: []) }
+
+  /// 按目录顺序补回未能核对的文件。新读到的同号文件始终覆盖旧值，换地址或换账号后不沿用。
+  func keepingUnread(from previous: [MovieFileOption]) -> [MovieFileOption] {
+    servers.flatMap { server in
+      var options = server.options
+      if server.incomplete {
+        options = previous.filter { $0.id.server == server.name && $0.file.destination == server.destination }
+        for fresh in server.options {
+          if let index = options.firstIndex(where: { $0.id == fresh.id }) {
+            options[index] = fresh
+          } else {
+            options.append(fresh)
+          }
+        }
+      }
+      for index in options.indices { options[index].file.isPreferred = options[index].id == preferred }
+      return options
+    }
   }
 }
 

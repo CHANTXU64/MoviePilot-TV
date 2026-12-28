@@ -1191,15 +1191,21 @@ struct MediaDetailView: View {
         avatarURL: apiService.getDoubanCommentAvatarImageUrl(entry.avatar)
       )
     }
+    .onChange(of: viewModel.inAppPlaybackTarget) { old, _ in
+      guard old != nil else { return }
+      afterPlaybackOptions = nil
+      showsPlaybackOptions = false
+    }
     .sheet(isPresented: $showsPlaybackOptions, onDismiss: runAfterPlaybackOptions) {
       MoviePlaybackSheet(
         movie: viewModel.detail, resumes: viewModel.movieWatchState?.resumes == true,
         loadFiles: { await viewModel.movieFileOptions() },
-        setPreferred: { viewModel.setPreferredMovieFile($0) },
+        setPreferred: viewModel.movieFilePreferenceWriter,
         onPlay: { choice in
           let snapshot = apiService.sessionSnapshot()
+          let target = viewModel.inAppPlaybackTarget
           afterPlaybackOptions = {
-            guard apiService.isSessionUnchanged(from: snapshot) else { return }
+            guard target != nil, viewModel.inAppPlaybackTarget == target, apiService.isSessionUnchanged(from: snapshot) else { return }
             playbackFocusHandoff.play(
               returningTo: .detailHeader(routeID: routeID), on: apiService.sessionScope.playbackCoordinator
             ) {

@@ -369,6 +369,8 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
 
   /// 服务器自己的条目 ID
   let id: String
+  /// 与这份电影合并为多版本的其他条目。只在列出已核对的电影文件时合并。
+  var linkedMovieIDs: Set<String> = []
   /// 媒体服务器上的添加日期，不采用影片首映日期。
   var addedAt: Date?
   var partCount: Int?

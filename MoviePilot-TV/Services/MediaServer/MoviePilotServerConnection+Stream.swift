@@ -201,8 +201,8 @@ extension MoviePilotServerConnection {
         info.server_type == nil || info.server_type?.lowercased() == type, info.media_type == nil || info.media_type == "video"
       else { throw PlaybackError.notFound }
       if let id = version.uniqueSourceID, id != info.media_source_id { throw StaleSource() }
-      if target.proxyOnly, version.sources.count > 1 {
-        throw PlaybackError.server("影片有多个版本，MoviePilot 中转无法确认所选版本。请尝试关闭「只使用 MoviePilot 播放」。")
+      if let restriction = target.playbackRestriction(sourceCount: version.sources.count) {
+        throw PlaybackError.server(restriction)
       }
       var candidates = try routes()
       guard !candidates.isEmpty else {
