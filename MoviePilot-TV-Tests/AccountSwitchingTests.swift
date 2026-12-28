@@ -1514,13 +1514,17 @@ final class AccountSwitchingTests: XCTestCase {
     let tracks = TrackMemoryStore(accountData: manager.current.accountData)
     let key = TrackMemoryStore.Key.server(name: "Emby", type: "movie", id: "1")
     tracks.remember(.subtitle(nil), for: key)
+    let versions = PlaybackVersionStore(accountData: manager.current.accountData)
+    let file = ServerFileRef(server: "Emby", itemID: "1")
+    versions.remember("original", for: file)
     defaults.blocked = "saved." + AccountPreferenceID.trackMemory.storageKey(profileKey: row.profileKey)
     let snapshot = manager.current.sessionSnapshot()
-    settings.clearPlaybackMemory(.tracks, for: snapshot)
+    settings.clearPlaybackMemory(for: snapshot)
     XCTAssertEqual(settings.playbackMemoryStatusLine, "清除选轨记忆未完成，请重试")
     XCTAssertEqual(tracks.memory(for: key).subtitle, .off)
+    XCTAssertEqual(versions.preference(for: file), .automatic, "选轨记忆清除失败时仍应清除其他记忆")
     defaults.blocked = nil
-    settings.clearPlaybackMemory(.tracks, for: snapshot)
+    settings.clearPlaybackMemory(for: snapshot)
     XCTAssertNil(settings.playbackMemoryStatusLine)
     XCTAssertEqual(tracks.memory(for: key), TrackMemory())
   }
@@ -1541,12 +1545,12 @@ final class AccountSwitchingTests: XCTestCase {
     do {
       try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder)
       defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder) }
-      settings.clearPlaybackMemory(.versions, for: snapshot)
+      settings.clearPlaybackMemory(for: snapshot)
       XCTAssertEqual(settings.playbackMemoryStatusLine, "清除选版记忆未完成，请重试")
       XCTAssertEqual(versions.preference(for: file), .remembered("new"))
       XCTAssertEqual(manager.current.accountData.playbackMemoryLossDates()[.playbackVersionMemory], date)
     }
-    settings.clearPlaybackMemory(.versions, for: snapshot)
+    settings.clearPlaybackMemory(for: snapshot)
     XCTAssertNil(settings.playbackMemoryStatusLine)
     XCTAssertEqual(versions.preference(for: file), .automatic)
     XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
@@ -1582,7 +1586,7 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(settings.playbackMemoryStatusLine, notice)
   }
 
-  func testPlaybackSettingsKeepLossDateThroughNewChoicesAndClearOnlyAffectedHistory() throws {
+  func testPlaybackSettingsKeepLossDateThroughNewChoicesAndClearAllPlaybackHistoryNotices() throws {
     let manager = launch()
     let row = try login(manager, id: 1)
     let settings = SystemViewModel(apiService: manager.current)
@@ -1609,12 +1613,11 @@ final class AccountSwitchingTests: XCTestCase {
     restored.reloadPlaybackSettings()
     XCTAssertTrue(try XCTUnwrap(restored.playbackMemoryStatusLine).contains("发现选轨和选版记忆丢失"))
     let snapshot = restarted.current.sessionSnapshot()
-    restored.clearPlaybackMemory(.versions, for: snapshot)
-    XCTAssertTrue(try XCTUnwrap(restored.playbackMemoryStatusLine).contains("发现选轨记忆丢失"))
-    restored.clearPlaybackMemory(.tracks, for: snapshot)
+    restored.clearPlaybackMemory(for: snapshot)
     XCTAssertNil(restored.playbackMemoryStatusLine)
+    XCTAssertTrue(restarted.current.accountData.playbackMemoryLossDates().isEmpty)
     PlaybackVersionStore(accountData: restarted.current.accountData).remember("ok", for: file)
-    restored.clearPlaybackMemory(.versions, for: snapshot)
+    restored.clearPlaybackMemory(for: snapshot)
     restored.reloadPlaybackSettings()
     XCTAssertNil(restored.playbackMemoryStatusLine)
   }
@@ -1639,6 +1642,95 @@ final class AccountSwitchingTests: XCTestCase {
     let newSettings = SystemViewModel(apiService: manager.current)
     newSettings.reloadPlaybackSettings()
     XCTAssertNil(newSettings.playbackMemoryStatusLine)
+  }
+
+  func testSeriesSkipMemorySharesSeasonsButKeepsSeriesAndAccountsSeparate() throws {
+    let manager = launch()
+    let first = try login(manager, id: 1)
+    let store = SeriesSkipStore(accountData: manager.current.accountData)
+    func series(_ number: Int = 1, server: String = "Emby", tmdb: Int? = 10) throws -> TrackMemoryStore.Identity {
+      let item = ServerMediaItem(id: "e", kind: .episode, seasonNumber: number, externalIDs: ["tmdb": "999"], seriesID: "s")
+      return try XCTUnwrap(TrackMemoryStore.Identity(item: item, server: server, workTMDBID: tmdb))
+    }
+    let local = try series(tmdb: nil)
+    let main = try series()
+    XCTAssertTrue(store.setMode(.off, for: local))
+    XCTAssertNil(try store.selection(for: series(server: "Other", tmdb: nil)).mode)
+    XCTAssertEqual(try store.selection(for: main).mode, .off)
+    XCTAssertEqual(try store.selection(for: series(2, server: "Other")).mode, .off)
+    XCTAssertTrue(store.setMode(.manual, for: try series(2)))
+    XCTAssertEqual(try store.selection(for: local).mode, .manual)
+    XCTAssertTrue(store.setMode(.afterFirst, for: local))
+    XCTAssertEqual(try store.selection(for: main).mode, .afterFirst)
+    XCTAssertNil(try store.selection(for: series(tmdb: 11)).mode)
+    XCTAssertNil(try store.selection(for: local).mode, "服务器编号改绑后不能沿用上一部剧的设置")
+    XCTAssertEqual(try store.selection(for: main).mode, .afterFirst)
+
+    try login(manager, id: 2)
+    XCTAssertFalse(store.setMode(.manual, for: main))
+    XCTAssertNil(try SeriesSkipStore(accountData: manager.current.accountData).selection(for: main).mode)
+    let restarted = launch()
+    XCTAssertNil(book(restarted).switchAccount(to: first.id))
+    restarted.finishAccountRestoration()
+    let restored = SeriesSkipStore(accountData: restarted.current.accountData)
+    XCTAssertEqual(try restored.selection(for: local).mode, .afterFirst)
+    XCTAssertTrue(restored.setMode(nil, for: main))
+    XCTAssertNil(try restored.selection(for: local).mode)
+    XCTAssertNil(try restored.selection(for: series(server: "Other", tmdb: nil)).mode)
+  }
+
+  func testSeriesSkipFollowingPresetsRetainsLossHistoryUntilExplicitClear() throws {
+    let manager = launch()
+    let row = try login(manager, id: 1)
+    let account = manager.current.accountData
+    let settings = SystemViewModel(apiService: manager.current)
+    let store = SeriesSkipStore(accountData: account)
+    let series = try XCTUnwrap(TrackMemoryStore.Identity(
+      item: ServerMediaItem(id: "e", kind: .episode, seriesID: "s"), server: "Emby", workTMDBID: nil))
+    let url = manager.accountData.playbackMemory.file(.seriesSkipMemory, profile: row.profileKey)
+    XCTAssertTrue(store.setMode(.manual, for: series))
+    try FileManager.default.removeItem(at: url)
+    XCTAssertTrue(store.setMode(nil, for: series))
+    let date = try XCTUnwrap(account.playbackMemoryLossDates()[.seriesSkipMemory], "空操作不能掩盖尚未发现的丢失")
+    XCTAssertTrue(store.setMode(.off, for: series))
+    XCTAssertTrue(store.setMode(nil, for: series))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    XCTAssertEqual(account.playbackMemoryLossDates()[.seriesSkipMemory], date)
+    settings.reloadPlaybackSettings()
+    XCTAssertTrue(try XCTUnwrap(settings.playbackMemoryStatusLine).contains("片头片尾记忆丢失"))
+    settings.clearPlaybackMemory(for: manager.current.sessionSnapshot())
+    XCTAssertNil(account.playbackMemoryLossDates()[.seriesSkipMemory])
+    XCTAssertNil(settings.playbackMemoryStatusLine)
+  }
+
+  func testSeriesSkipMemoryLossAndClearPreservePresets() throws {
+    let manager = launch()
+    let row = try login(manager, id: 1)
+    let service = manager.current
+    let account = service.accountData
+    let settings = SystemViewModel(apiService: service)
+    XCTAssertTrue(settings.setSkipMode(.off, for: .intro))
+    let series = try XCTUnwrap(TrackMemoryStore.Identity(
+      item: ServerMediaItem(id: "e", kind: .episode, seriesID: "s"), server: "Emby", workTMDBID: nil))
+    let store = SeriesSkipStore(accountData: account)
+    XCTAssertTrue(store.setMode(.manual, for: series))
+    try FileManager.default.removeItem(at: manager.accountData.playbackMemory.file(.seriesSkipMemory, profile: row.profileKey))
+    settings.reloadPlaybackSettings()
+    XCTAssertTrue(try XCTUnwrap(settings.playbackMemoryStatusLine).contains("发现片头片尾记忆丢失"))
+    for corrupt in [PlaybackMemoryCodec.header, Data("invalid".utf8), try PlaybackMemoryCodec.packed(Data("{}".utf8))] {
+      XCTAssertTrue(account.setData(corrupt, for: .seriesSkipMemory))
+      XCTAssertNil(try store.selection(for: series).mode)
+      XCTAssertTrue(store.setMode(nil, for: series))
+      XCTAssertEqual(try account.readData(for: .seriesSkipMemory), corrupt, "读取和跟随预设都不改写损坏的文件")
+      XCTAssertTrue(store.setMode(.manual, for: series))
+      XCTAssertEqual(try store.selection(for: series).mode, .manual)
+      XCTAssertNotNil(account.playbackMemoryLossDates()[.seriesSkipMemory])
+    }
+    settings.clearPlaybackMemory(for: service.sessionSnapshot())
+    XCTAssertNil(settings.playbackMemoryStatusLine)
+    XCTAssertNil(try account.readData(for: .seriesSkipMemory))
+    XCTAssertEqual(settings.skipMode(.intro), .off)
+    XCTAssertTrue(store.setMode(.afterFirst, for: series))
   }
 
   func testPlaybackMemoryFilesStayIsolatedAcrossSwitchClearAndRemoval() throws {

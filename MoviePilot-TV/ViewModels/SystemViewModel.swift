@@ -240,11 +240,6 @@ class SystemViewModel: ObservableObject {
     return account.string(for: kind.preference) == mode.rawValue
   }
 
-  enum PlaybackMemory: String {
-    case tracks = "清除选轨记忆"
-    case versions = "清除选版记忆"
-  }
-
   @Published private(set) var playbackMemoryStatusLine: String?
 
   private func reloadPlaybackMemoryStatus() {
@@ -254,21 +249,26 @@ class SystemViewModel: ObservableObject {
       return
     }
     let kinds = dates.filter { Calendar.current.isDate($0.value, inSameDayAs: latest) }
-    let name = kinds.count == 2 ? "选轨和选版" : (kinds[.trackMemory] != nil ? "选轨" : "选版")
+    let labels: [(AccountPreferenceID, String)] = [
+      (.trackMemory, "选轨"), (.playbackVersionMemory, "选版"), (.seriesSkipMemory, "片头片尾"),
+    ]
+    let names = labels.compactMap { kinds[$0.0] == nil ? nil : $0.1 }
+    let name = names.joined(separator: names.count == 2 ? "和" : "、")
     let date = latest.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh_CN")))
     playbackMemoryStatusLine = "\(date)发现\(name)记忆丢失"
   }
 
-  func clearPlaybackMemory(_ memory: PlaybackMemory, for snapshot: APIServiceSessionSnapshot) {
+  func clearPlaybackMemory(for snapshot: APIServiceSessionSnapshot) {
+    let account = apiService.accountData
     guard apiService.isSessionUnchanged(from: snapshot),
-      let trackPartitionID, trackPartitionID == apiService.accountData.preferencePartitionID
+      let trackPartitionID, trackPartitionID == account.preferencePartitionID
     else { return }
-    let cleared = switch memory {
-    case .tracks: TrackMemoryStore(accountData: apiService.accountData).clear()
-    case .versions: PlaybackVersionStore(accountData: apiService.accountData).clear()
-    }
-    guard cleared else {
-      playbackMemoryStatusLine = "\(memory.rawValue)未完成，请重试"
+    var failed: [String] = []
+    if !TrackMemoryStore(accountData: account).clear() { failed.append("选轨") }
+    if !PlaybackVersionStore(accountData: account).clear() { failed.append("选版") }
+    if !SeriesSkipStore(accountData: account).clear() { failed.append("片头片尾") }
+    guard failed.isEmpty else {
+      playbackMemoryStatusLine = "清除\(failed.joined(separator: "、"))记忆未完成，请重试"
       return
     }
     reloadPlaybackMemoryStatus()
@@ -301,8 +301,8 @@ class SystemViewModel: ObservableObject {
     /// 无损环绕声。同样只作用于应用内播放器。
     case losslessSurroundAudio
     case skip(PlaybackSkipKind)
-    case audioLanguage, subtitleLanguage, subtitleMode, defaultTextStyle, clearTrackMemory,
-      clearVersionMemory
+    case audioLanguage, subtitleLanguage, subtitleMode, defaultTextStyle
+    case clearMemory
     /// 强制经 MoviePilot 中转。只在后端支持经 MoviePilot 播放时列出，所有账号都能看到。
     case moviePilotOnly
   }
@@ -326,8 +326,7 @@ class SystemViewModel: ObservableObject {
     if supportsTrueHD { rows.append(.trueHD) }
     rows += [
       .fastStart, .audioLanguage, .subtitleLanguage, .subtitleMode, .defaultTextStyle,
-      .skip(.intro), .skip(.credits), .clearTrackMemory,
-      .clearVersionMemory,
+      .skip(.intro), .skip(.credits), .clearMemory,
     ]
     if availability.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
       rows.append(.moviePilotOnly)

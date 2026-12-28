@@ -44,7 +44,7 @@ struct SystemView: View {
   @AppStorage(PlaybackPreferences.discScanDiagnosticsKey) private var discScanDiagnostics = false
   @AppStorage(PlaybackPreferences.nativeVideoFrameDiagnosticsKey) private var nativeVideoFrameDiagnostics = false
   #endif
-  @State private var clearingMemory: (kind: SystemViewModel.PlaybackMemory, snapshot: APIServiceSessionSnapshot)?
+  @State private var clearingMemory: APIServiceSessionSnapshot?
   @State private var showsEpisodeTrialRule = false
   /// 等待确认的退出登录或移除账号。
   @State private var accountConfirmation: AccountConfirmation?
@@ -349,19 +349,14 @@ struct SystemView: View {
       Text("仅供 HDMI 直连支持 TrueHD 的功放试用。请先调低音量，关闭 Apple TV 的连续音频连接和导航音效。不兼容时可能出现强烈噪声或无声。更换音响前请关闭直通。直通时画面也会切换播放路径，换集可能短暂黑屏。")
     }
     .alert(
-      Text(clearingMemory.map { "\($0.kind.rawValue)？" } ?? "清除记忆？"),
+      "清除播放记忆？",
       isPresented: Binding(get: { clearingMemory != nil }, set: { if !$0 { clearingMemory = nil } }),
       presenting: clearingMemory
-    ) { request in
-      Button("清除", role: .destructive) { viewModel.clearPlaybackMemory(request.kind, for: request.snapshot) }
+    ) { snapshot in
+      Button("清除", role: .destructive) { viewModel.clearPlaybackMemory(for: snapshot) }
       Button("取消", role: .cancel) {}
-    } message: { request in
-      switch request.kind {
-      case .tracks:
-        Text("将清除当前账号在这台 Apple TV 上记住的音轨、字幕和文本样式选择。选版记忆、首选语言、字幕模式和默认文本样式会保留。")
-      case .versions:
-        Text("将清除当前账号在这台 Apple TV 上记住的电影和单集版本，以及整剧选版偏好。下次播放时自动选版，音轨和字幕选择会保留。")
-      }
+    } message: { _ in
+      Text("将清除当前账号在这台 Apple TV 上记住的音轨、字幕、文本样式、播放版本和各部剧的片头片尾设置。播放进度和各项预设会保留。")
     }
   }
 
@@ -1832,20 +1827,18 @@ struct SystemView: View {
             .menuOrder(.fixed)
             .focused($focusedItem, equals: .skip(kind))
           }
-        case .clearTrackMemory, .clearVersionMemory:
-          let kind: SystemViewModel.PlaybackMemory = item == .clearTrackMemory ? .tracks : .versions
-          let focus: SystemSettingsFocus = kind == .tracks ? .clearTrackMemory : .clearVersionMemory
+        case .clearMemory:
           if !apiService.accountData.hasPreferenceAccount {
             readOnlySettingRow(
-              kind.rawValue, value: "暂不可用", focus: focus,
+              "清除播放记忆", value: "暂不可用", focus: .clearMemory,
               accessibilityHint: "账号信息恢复后才能清除")
           } else {
             Button {
-              clearingMemory = (kind, apiService.sessionSnapshot())
+              clearingMemory = apiService.sessionSnapshot()
             } label: {
-              row(kind.rawValue)
+              row("清除播放记忆")
             }
-            .focused($focusedItem, equals: focus)
+            .focused($focusedItem, equals: .clearMemory)
           }
         case .moviePilotOnly:
           Toggle(
@@ -2327,10 +2320,11 @@ struct SystemView: View {
     case (.playback, .skip(let kind)):
       if let hint = viewModel.trackSettingUnavailableHint { return hint }
       return kind == .intro
-        ? "默认每季第 1 集手动跳过，后续集自动跳过。手动时，连按两下播放键跳过片头。"
-        : "默认手动。进入片尾时，连按两下播放键播放下一集。自动切集可能错过彩蛋。关闭后仍可在播完时连播。"
-    case (.playback, .clearTrackMemory), (.playback, .clearVersionMemory):
-      return apiService.accountData.hasPreferenceAccount ? nil : "账号信息恢复后才能清除。"
+        ? "默认每季首集手动，后续集自动跳过。手动时，连按两下播放键跳过片头。播放器「…」里的「本剧片头片尾」会同时覆盖两项预设，所有季共用。"
+        : "默认手动，进入片尾时连按两下播放键播放下一集。自动切集可能错过彩蛋。关闭后仍可在播完时连播。播放器「…」里的「本剧片头片尾」会同时覆盖两项预设，所有季共用。"
+    case (.playback, .clearMemory):
+      guard apiService.accountData.hasPreferenceAccount else { return "账号信息恢复后才能清除。" }
+      return "清除选轨、选版和各部剧的片头片尾记忆。播放进度和各项预设会保留。播放记忆仅保存在本机，存储空间不足时可能被系统清理。"
     case (.playback, .moviePilotOnly):
       return "不直连媒体服务器，有多个版本的影片无法播放。更改后请重启 App。"
     case (.memoryOptimization, .memoryOptimizationMode(.automatic)):
@@ -2580,8 +2574,8 @@ enum SystemSettingsFocus: Hashable {
   #endif
   case losslessSurroundAudio
   case skip(PlaybackSkipKind)
-  case audioLanguage, subtitleLanguage, subtitleMode, defaultTextStyle, clearTrackMemory,
-    clearVersionMemory
+  case audioLanguage, subtitleLanguage, subtitleMode, defaultTextStyle
+  case clearMemory
   case moviePilotOnly
   case defaultOpenTMDBDetail
   case preloadTMDBDetails

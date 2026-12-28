@@ -30851,6 +30851,26 @@ extension PlaybackCoordinatorTests {
     try await waitUntil { screen.canSeek && session.isPlayingSecondaryTitle }
     skipClock(screen, 11)
     XCTAssertNil(screen.segments.action)
+    XCTAssertNil(screen.segments.seriesMenuTarget)
+    XCTAssertTrue(screen.segments.visibleSegments.isEmpty)
+
+    let account = try isolateSeriesSkipMemory(screen)
+    try await withUnreadableSeriesSkipMemory(account) {
+      XCTAssertNil(screen.consumePlaybackNotice())
+    }
+    let store = SeriesSkipStore(accountData: account)
+    XCTAssertTrue(store.clear())
+    XCTAssertTrue(store.setMode(.off, for: try XCTUnwrap(session.skipSeries)))
+    XCTAssertNil(screen.segments.seriesMode)
+    XCTAssertTrue(screen.selectDiscTitle(0))
+    try await signals.waitUntilEngineTakesOver(screen.enginePlayer)
+    signals.selectedDiscTitleID = 0
+    signals.duration = 1440
+    signals.finishReading(chapters: [])
+    signals.hasFirstFrame = true
+    try await waitUntil { screen.canSeek && !session.isPlayingSecondaryTitle }
+    XCTAssertEqual(screen.segments.seriesMode, .off)
+    XCTAssertNotNil(screen.segments.seriesMenuTarget)
     XCTAssertTrue(screen.segments.visibleSegments.isEmpty)
   }
 
@@ -30902,6 +30922,271 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(screen.playbackRequestStatus, .paused)
   }
 
+  private func isolateSeriesSkipMemory(_ screen: MediaSession) throws -> AccountDataScope {
+    let account = try XCTUnwrap(screen.session.scope.apiService?.accountData)
+    let original = try account.readData(for: .seriesSkipMemory)
+    addTeardownBlock { @MainActor in account.setData(original, for: .seriesSkipMemory) }
+    XCTAssertTrue(account.setData(nil, for: .seriesSkipMemory))
+    return account
+  }
+
+  func testSkipSeriesModeControlsBothSegmentsAndRestoresLivePresets() async throws {
+    let (screen, _) = try await embySkipScreen(intro: .off)
+    let account = try isolateSeriesSkipMemory(screen)
+    let segments = screen.segments
+    let target = try XCTUnwrap(segments.seriesMenuTarget)
+    skipClock(screen, 10)
+    XCTAssertNil(segments.seriesMode)
+    XCTAssertNil(segments.action)
+    XCTAssertEqual(segments.visibleSegments, [.credits(start: 1320)])
+    segments.setSeriesMode(.manual, for: target)
+    XCTAssertEqual(segments.action?.segment, .intro(start: 0, end: 90))
+    XCTAssertEqual(segments.visibleSegments.count, 2)
+    XCTAssertEqual(PlaybackSkipKind.intro.mode(in: account), .off)
+    segments.setSeriesMode(.off, for: target)
+    XCTAssertNil(segments.action)
+    XCTAssertTrue(segments.visibleSegments.isEmpty)
+    XCTAssertEqual(segments.seriesMenuTarget, target)
+    XCTAssertTrue(account.setString("manual", for: .skipIntro))
+    XCTAssertTrue(account.setString("off", for: .playNextAtCredits))
+    XCTAssertTrue(segments.visibleSegments.isEmpty)
+    segments.setSeriesMode(nil, for: target)
+    XCTAssertNil(try account.readData(for: .seriesSkipMemory))
+    XCTAssertEqual(segments.visibleSegments, [.intro(start: 0, end: 90)])
+    XCTAssertNotNil(segments.action)
+  }
+
+  func testSkipSeriesFollowAfterCacheLossRefreshesPlayerAndRetainsNotice() async throws {
+    let (screen, _) = try await embySkipScreen()
+    let account = try isolateSeriesSkipMemory(screen)
+    let target = try XCTUnwrap(screen.segments.seriesMenuTarget)
+    screen.segments.setSeriesMode(.off, for: target)
+    XCTAssertTrue(screen.segments.visibleSegments.isEmpty)
+    let profile = try XCTUnwrap(account.preferencePartitionID)
+    try FileManager.default.removeItem(at: account.store.playbackMemory.file(.seriesSkipMemory, profile: profile))
+    screen.segments.setSeriesMode(nil, for: target)
+    XCTAssertNil(screen.segments.seriesMode)
+    XCTAssertEqual(screen.segments.visibleSegments.count, 2)
+    XCTAssertNotNil(account.playbackMemoryLossDates()[.seriesSkipMemory])
+  }
+
+  func testSkipSeriesChoiceSpansSeasonsAndRejectsAnotherSeries() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let signals = EngineSignalsStandIn()
+    let (screen, _) = try await embySkipScreen(intro: .off, owner: coordinator, signals: signals)
+    _ = try isolateSeriesSkipMemory(screen)
+    let first = try XCTUnwrap(screen.segments.seriesMenuTarget)
+    screen.segments.setSeriesMode(.afterFirst, for: first)
+    skipClock(screen, 0.3)
+    XCTAssertNotNil(screen.segments.action)
+    XCTAssertFalse(screen.isSeeking)
+    func play(_ id: String) async throws {
+      screen.playNewItem(intent: PlaybackIntent(item: BaseItemDto(id: id)))
+      await coordinator.switchTaskForTesting?.value
+      try await signals.waitUntilEngineTakesOver(screen.enginePlayer)
+      signals.duration = 1440
+      signals.finishReading(chapters: [])
+      signals.hasFirstFrame = true
+      try await waitUntil { screen.canSeek && screen.enginePlayer.isPlaying }
+      XCTAssertEqual(screen.session.item.id, id)
+    }
+    PlaybackURLProtocol.stub.configure {
+      $0.items["lan.playback-tests.local|e3"] =
+        #"{"Id":"e3","Type":"Episode","SeriesId":"s1","ParentIndexNumber":2,"IndexNumber":1}"#
+      $0.items["lan.playback-tests.local|e4"] =
+        #"{"Id":"e4","Type":"Episode","SeriesId":"s2","ParentIndexNumber":1,"IndexNumber":1}"#
+    }
+    try await play("e3")
+    XCTAssertEqual(screen.segments.seriesMode, .afterFirst)
+    XCTAssertEqual(screen.segments.seriesMenuTarget, first)
+    skipClock(screen, 0.5)
+    await Task.yield()
+    XCTAssertNotNil(screen.segments.action, "同一剧跨季沿用策略，新一季的首集仍手动")
+    XCTAssertFalse(screen.isSeeking)
+    try await play("e4")
+    XCTAssertNil(screen.segments.seriesMode)
+    XCTAssertNotEqual(try XCTUnwrap(screen.segments.seriesMenuTarget), first)
+    screen.segments.setSeriesMode(.manual, for: first)
+    XCTAssertNil(screen.segments.seriesMode, "旧菜单不能把设置写到另一部剧")
+    skipClock(screen, 0.5)
+    XCTAssertNil(screen.segments.action)
+    try await play("e2")
+    XCTAssertEqual(screen.segments.seriesMode, .afterFirst)
+    skipClock(screen, 0.8)
+    try await waitUntil { screen.isSeeking }
+    XCTAssertEqual(screen.seconds, .seconds(88))
+  }
+
+  func testSkipSeriesMPOverrideCanAdvanceAtCreditsWhilePresetIsOff() async throws {
+    let (_, screen, _) = try await mpCreditsScreen(title: "ED", mode: .off)
+    let account = try isolateSeriesSkipMemory(screen)
+    let target = try XCTUnwrap(screen.segments.seriesMenuTarget)
+    screen.segments.setSeriesMode(.afterFirst, for: target)
+    XCTAssertEqual(PlaybackSkipKind.credits.mode(in: account), .off)
+    skipClock(screen, 1259.9)
+    skipClock(screen, 1260)
+    try await waitUntil { screen.session.item.id == "e3" }
+    XCTAssertEqual(screen.segments.seriesMode, .afterFirst)
+  }
+
+  func testSkipSeriesGroupAndDefaultOrderShareOneChoice() async throws {
+    configureDefaultOrderLibrary()
+    let coordinator = makeCoordinator(makeService())
+    await run(coordinator, .episode(try queued(0), accepting: .numberMatches))
+    let session = try XCTUnwrap(coordinator.session)
+    let (screen, _) = try await skipScreen(coordinator, session)
+    let account = try isolateSeriesSkipMemory(screen)
+    XCTAssertEqual(session.episode?.context.episodeGroup, "g1")
+    XCTAssertEqual(session.episode?.episode.seasonNumber, 1)
+    XCTAssertEqual(session.item.seasonNumber, 2)
+    let store = SeriesSkipStore(accountData: account)
+    let otherLibrary = try XCTUnwrap(TrackMemoryStore.Identity(
+      item: session.item, server: "Other", workTMDBID: context(group: nil).tmdbID))
+    XCTAssertTrue(store.setMode(.off, for: otherLibrary))
+    XCTAssertEqual(screen.segments.seriesMode, .off)
+    let target = try XCTUnwrap(screen.segments.seriesMenuTarget)
+    XCTAssertEqual(target, session.trackKey)
+    screen.segments.setSeriesMode(.manual, for: target)
+    XCTAssertEqual(try store.selection(for: otherLibrary).mode, .manual)
+    screen.segments.setSeriesMode(nil, for: target)
+    XCTAssertNil(try store.selection(for: otherLibrary).mode)
+  }
+
+  func testSkipSeriesMenuAvailableWithoutSeasonOrMarkersButRequiresSeries() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator, itemJSON: #"{"Id":"e1","Type":"Episode","SeriesId":"s1"}"#)
+    let (screen, _) = try await skipScreen(coordinator, session)
+    XCTAssertTrue(screen.segments.segments.isEmpty)
+    XCTAssertNil(session.item.seasonNumber)
+    XCTAssertEqual(try XCTUnwrap(screen.segments.seriesMenuTarget), session.trackKey)
+    let missing = makeCoordinator(makeService())
+    let unknown = try await startEpisodeSession(missing, itemJSON: #"{"Id":"e1","Type":"Episode","ParentIndexNumber":1}"#)
+    XCTAssertNil(unknown.skipSeries)
+    missing.endCurrentSession()
+  }
+
+  private func withUnreadableSeriesSkipMemory<T>(_ account: AccountDataScope, perform: () async throws -> T) async throws -> T {
+    let original = try account.readData(for: .seriesSkipMemory)
+    let profile = try XCTUnwrap(account.preferencePartitionID)
+    let url = account.store.playbackMemory.file(.seriesSkipMemory, profile: profile)
+    XCTAssertTrue(account.setData(Data("[]".utf8), for: .seriesSkipMemory))
+    defer { account.setData(original, for: .seriesSkipMemory) }
+    try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path)
+    defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path) }
+    XCTAssertThrowsError(try account.readData(for: .seriesSkipMemory))
+    account.notifyPreferenceChange(.seriesSkipMemory)
+    return try await perform()
+  }
+
+  func testSkipSeriesCorruptMemoryUsesPresetsUntilManualSelection() async throws {
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    let account = service.accountData
+    let original = try account.readData(for: .seriesSkipMemory)
+    defer { account.setData(original, for: .seriesSkipMemory) }
+    XCTAssertTrue(account.setData(PlaybackMemoryCodec.header, for: .seriesSkipMemory))
+    let (screen, _) = try await embySkipScreen(intro: .off, owner: coordinator)
+    XCTAssertNil(screen.commandError)
+    XCTAssertNil(screen.consumePlaybackNotice())
+    XCTAssertEqual(screen.playbackRequestStatus, .playing)
+    XCTAssertEqual(screen.segments.visibleSegments, [.credits(start: 1320)])
+    XCTAssertEqual(try account.readData(for: .seriesSkipMemory), PlaybackMemoryCodec.header)
+    let target = try XCTUnwrap(screen.segments.seriesMenuTarget)
+    screen.segments.setSeriesMode(.manual, for: target)
+    XCTAssertEqual(screen.segments.visibleSegments.count, 2)
+    let series = try XCTUnwrap(screen.session.skipSeries)
+    XCTAssertEqual(try SeriesSkipStore(accountData: account).selection(for: series).mode, .manual)
+    XCTAssertNil(screen.consumePlaybackNotice())
+  }
+
+  func testSkipSeriesReadFailureAcrossMPMetadataAndPreferenceRefreshes() async throws {
+    let (coordinator, service, _) = mpPlayback(admin: false)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    let session = try await startMPWithPendingQueue(coordinator, gate: gate)
+    let account = service.accountData
+    let message = "未能读取本剧片头片尾设置，暂时使用预设"
+    let screen = try await withUnreadableSeriesSkipMemory(account) {
+      let (screen, _) = try await skipScreen(coordinator, session)
+      gate.signal()
+      await session.episodeContextLoad?.value
+      XCTAssertNotNil(session.episode)
+      XCTAssertEqual(screen.consumePlaybackNotice(), message)
+      XCTAssertTrue(account.setString("off", for: .skipIntro))
+      XCTAssertNil(screen.consumePlaybackNotice(), "同一次连续读取失败不应再次弹出提示")
+      return screen
+    }
+    try await withUnreadableSeriesSkipMemory(account) {
+      XCTAssertEqual(screen.consumePlaybackNotice(), message, "恢复后再次不可读仍需告知")
+    }
+  }
+
+  func testSkipSeriesReadFailureDoesNotAffectExtras() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator, playbackInfo: #"""
+      {"MediaSources":[
+        {"Id":"main","Name":"正片","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"extra","Name":"花絮","Container":"mkv","RunTimeTicks":7200000000}]}
+      """#)
+    let (screen, _) = try await skipScreen(coordinator, session)
+    let account = try isolateSeriesSkipMemory(screen)
+    var intent = try XCTUnwrap(screen.playbackItem).resumingIntent(at: .zero)
+    intent.configuration.selectMediaSource(id: "extra")
+    screen.playNewItem(intent: intent)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertTrue(session.isPlayingExtra)
+    try await withUnreadableSeriesSkipMemory(account) {
+      XCTAssertNil(screen.consumePlaybackNotice())
+    }
+  }
+
+  func testSkipSeriesReadFailureDoesNotAffectUnidentifiedEpisodes() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator,
+      playbackInfo: #"""
+        {"MediaSources":[{"Id":"a","Container":"mkv","RunTimeTicks":14400000000,
+          "Chapters":[{"Name":"OP","StartPositionTicks":100000000},{"Name":"正片","StartPositionTicks":300000000}]}]}
+        """#,
+      itemJSON: #"{"Id":"e1","Type":"Episode","ParentIndexNumber":1}"#)
+    let (screen, _) = try await skipScreen(coordinator, session)
+    let account = try isolateSeriesSkipMemory(screen)
+    XCTAssertNil(session.skipSeries)
+    XCTAssertNil(session.episodeContextLoad)
+    try await withUnreadableSeriesSkipMemory(account) {
+      XCTAssertNil(screen.consumePlaybackNotice())
+    }
+    XCTAssertNil(screen.segments.seriesMenuTarget)
+    skipClock(screen, 11)
+    XCTAssertNotNil(screen.segments.introMenuAction)
+    XCTAssertTrue(screen.segments.hasMenuItems, "无法设置整剧偏好时，仍有手动跳过片头的菜单项")
+    skipClock(screen, 31)
+    XCTAssertFalse(screen.segments.hasMenuItems)
+  }
+
+  func testSkipSeriesMenuUsesServerIdentityWhenMPMetadataFails() async throws {
+    let (coordinator, _, _) = mpPlayback(admin: false)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    _ = try mpSeriesFixture()
+    PlaybackURLProtocol.stub.configure {
+      $0.browseGates["mp|detail|s1"] = gate
+      $0.browseStatus["mp|detail|s1"] = 404
+    }
+    await run(coordinator, .serverEpisode(serverName: "mp", itemID: "e1"))
+    let session = try XCTUnwrap(coordinator.session)
+    let pending = try XCTUnwrap(session.episodeContextLoad)
+    let (screen, _) = try await skipScreen(coordinator, session)
+    _ = try isolateSeriesSkipMemory(screen)
+    XCTAssertNil(screen.segments.seriesMenuTarget)
+    gate.signal()
+    await pending.value
+    XCTAssertNil(session.episode)
+    let target = try XCTUnwrap(screen.segments.seriesMenuTarget)
+    XCTAssertEqual(target, .server(name: "mp", type: "tv", id: "s1"))
+    screen.segments.setSeriesMode(.off, for: target)
+    XCTAssertEqual(screen.segments.seriesMode, .off)
+  }
+
   func testSkipDisabledAndSinglePressApplyAccountPreferenceImmediately() async throws {
     let (screen, container) = try await embySkipScreen(intro: .off)
     skipClock(screen, 5)
@@ -30915,7 +31200,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertFalse(container.isHandlingPlayPause)
   }
 
-  private func checkMPIntroWhileLoadingQueue(late: Bool) async throws {
+  private func checkMPIntroWhileLoadingQueue(late: Bool, savedSeries: Bool = false) async throws {
     let (coordinator, _, _) = mpPlayback(admin: false)
     let gate = DispatchSemaphore(value: 0)
     defer { gate.signal() }
@@ -30929,23 +31214,48 @@ extension PlaybackCoordinatorTests {
     }
     await run(coordinator, .serverEpisode(serverName: "mp", itemID: "e1"))
     let session = try XCTUnwrap(coordinator.session)
-    let (screen, _) = try await skipScreen(coordinator, session, intro: .afterFirst)
+    let (screen, container) = try await skipScreen(coordinator, session, intro: savedSeries ? .manual : .afterFirst)
     XCTAssertNil(session.episode)
     XCTAssertNotNil(session.episodeContextLoad)
+    XCTAssertNil(screen.segments.seriesMenuTarget)
+    if savedSeries {
+      let account = try isolateSeriesSkipMemory(screen)
+      let series = try XCTUnwrap(TrackMemoryStore.Identity(item: session.item, server: "Other", workTMDBID: 100))
+      let store = SeriesSkipStore(accountData: account)
+      let local = try XCTUnwrap(session.skipSeries)
+      XCTAssertTrue(store.setMode(.manual, for: local))
+      XCTAssertTrue(store.setMode(.afterFirst, for: series))
+      screen.segments.setSeriesMode(nil, for: local.key)
+      XCTAssertEqual(screen.segments.seriesMode, .manual, "补齐整剧身份前不接受临时编号的清除请求")
+    }
     skipClock(screen, 0.8)
     XCTAssertNil(screen.segments.action)
     if late {
       skipClock(screen, 2.1)
       XCTAssertNotNil(screen.segments.action)
+      if savedSeries {
+        container.handlePlayPauseBegan()
+        container.handlePlayPauseEnded()
+        XCTAssertTrue(container.isHandlingPlayPause)
+      }
     }
     gate.signal()
     await session.episodeContextLoad?.value
     XCTAssertEqual(session.episode?.episode.episodeNumber, 2)
+    let target = try XCTUnwrap(screen.segments.seriesMenuTarget)
+    if savedSeries { XCTAssertEqual(screen.segments.seriesMode, .afterFirst) }
     skipClock(screen, late ? 2.5 : 1.2)
     if late {
       try await Task.sleep(for: .milliseconds(20))
       XCTAssertFalse(screen.isSeeking, "已经提示可手动跳过时，迟到的队列不能改变决定")
-      XCTAssertNotNil(screen.segments.action)
+      if savedSeries {
+        try await waitUntil { screen.playbackRequestStatus == .paused }
+        screen.segments.setSeriesMode(nil, for: target)
+        XCTAssertNil(screen.segments.seriesMode)
+        XCTAssertNil(try session.scope.apiService?.accountData.readData(for: .seriesSkipMemory))
+      } else {
+        XCTAssertNotNil(screen.segments.action)
+      }
     } else {
       try await waitUntil { screen.isSeeking }
       XCTAssertEqual(screen.seconds, .seconds(88.5))
@@ -30954,6 +31264,14 @@ extension PlaybackCoordinatorTests {
 
   func testSkipMPStartAllowsEarlyQueue() async throws {
     try await checkMPIntroWhileLoadingQueue(late: false)
+  }
+
+  func testSkipMPStartResolvesSeriesOverrideAsQueueArrives() async throws {
+    try await checkMPIntroWhileLoadingQueue(late: false, savedSeries: true)
+  }
+
+  func testSkipMPLateSeriesOverrideDoesNotSkipAfterManualHint() async throws {
+    try await checkMPIntroWhileLoadingQueue(late: true, savedSeries: true)
   }
 
   func testSkipMPStartKeepsLateQueueManual() async throws {
