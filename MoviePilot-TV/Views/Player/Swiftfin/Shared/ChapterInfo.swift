@@ -25,15 +25,6 @@ nonisolated extension ChapterInfo: Displayable {
     }
 }
 
-nonisolated extension ChapterInfo {
-
-    var startSeconds: Duration? {
-        guard let startPositionTicks else { return nil }
-
-        return Duration.ticks(startPositionTicks)
-    }
-}
-
 extension ChapterInfo {
 
     // TODO: possibly remove
@@ -42,27 +33,41 @@ extension ChapterInfo {
     nonisolated struct FullInfo: Poster {
 
         let chapterInfo: ChapterInfo
-        let displayTitle: String
-        let id: Int
+        let titleSuffix: String?
+        var displayTitle: String { chapterInfo.displayTitle + (titleSuffix ?? "") }
+
+        struct ID: Hashable {
+            let fileID: String
+            let local: Duration
+        }
+
+        let id: ID
+        /// 只有整片时间轴上的卡片可以发起跨段跳转。本段卡片也有稳定的文件身份。
+        let partID: String?
+        var localStart: Duration { id.local }
         let imageSource: ImageSource?
         let preferredPosterDisplayType: PosterDisplayType = .landscape
         let systemImage: String
         let fitsPosterImage = true
 
-        var startSeconds: Duration {
-            chapterInfo.startSeconds ?? .zero
-        }
+        /// 卡片时间和辅助功能都使用整片时钟，跳转始终使用段内起点。
+        let startSeconds: Duration
 
         var subtitle: String?
 
         init(
             chapterInfo: ChapterInfo,
             imageSource: ImageSource? = nil,
-            systemImage: String
+            systemImage: String,
+            currentFileID: String,
+            segment: PlaybackTimeline.Segment?,
+            titleSuffix: String?
         ) {
             self.chapterInfo = chapterInfo
-            self.displayTitle = chapterInfo.displayTitle
-            self.id = chapterInfo.hashValue
+            self.titleSuffix = titleSuffix
+            self.id = ID(fileID: segment?.id ?? currentFileID, local: chapterInfo.startSeconds ?? .zero)
+            self.partID = segment?.id
+            self.startSeconds = (segment?.start ?? .zero) + id.local
             self.imageSource = imageSource
             self.systemImage = systemImage
         }

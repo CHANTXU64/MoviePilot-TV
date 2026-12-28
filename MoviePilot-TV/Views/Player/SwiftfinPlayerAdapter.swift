@@ -248,7 +248,7 @@ final class MediaSession {
   /// 界面显示的跳转目标；播放器完成跳转后清空。
   private enum SeekTarget: Equatable {
     case local(Duration, discChapterID: Int?, skippingIntro: Bool)
-    case part(id: String, local: Duration, elapsed: Duration)
+    case part(id: String, start: PlaybackSwitch.PartStart, elapsed: Duration)
   }
   private var pendingSeek: SeekTarget?
   private(set) var isStopped = false
@@ -334,7 +334,7 @@ final class MediaSession {
   }
 
   /// 所播文件的片长（见 `PlaybackDuration`）：起播后以播放器读到的为准，之前用所选片源的。
-  /// 章节、片头片尾和引擎定位只用当前文件的时间。整部片的进度另由 timeline 换算。
+  /// 片头片尾和引擎定位只用当前文件的时间。整片进度和章节卡片的时间由 timeline 换算。
   var runtime: Duration? {
     session.playback.durationSeconds(playerSeconds: playbackState.duration?.seconds).map { .seconds($0) }
   }
@@ -346,19 +346,48 @@ final class MediaSession {
     return item
   }
 
-  /// 「章节」面板和进度条刻度用的章节（取法见 `PlaybackChapters`），随片长和播放器读到的章节变化。
+  /// 时间轴不完整时只呈现当前文件。其余分段只用已有元数据，不为章节提前取流。
   var chapters: PlaybackChapterList {
-    guard let playbackItem else { return .chapters([]) }
-    switch PlaybackChapters.resolve(
-      server: session.isPlayingSecondaryTitle ? [] : playbackItem.serverChapters,
-      embedded: embeddedChapters, durationSeconds: runtime?.seconds)
-    {
-    case .waitingForPlayer:
-      return .loading
-    case .chapters(let chapters):
-      return .chapters(
-        ChapterInfo.fullInfo(chapters, placeholderSymbol: playbackItem.chapterPlaceholderSymbol))
+    guard let item = playbackItem else { return .chapters([]) }
+    let timeline = self.timeline
+    let language = TranslationHelper.currentLanguage
+    if let timeline, let cached = item.chapterCache, cached.timeline == timeline,
+      cached.embedded == embeddedChapters, cached.language == language {
+      return .chapters(cached.list)
     }
+
+    let server = session.isPlayingSecondaryTitle ? [] : item.serverChapters
+    let selectedID = timelinePartID
+    // 首段列表返回前就用所选版本的条目号。Emby 合并版本时它可能与取流请求的主条目号不同。
+    let currentFileID = selectedID ?? session.playback.versionSource.itemID ?? session.playback.stream.item.id
+    let active = item.activePartIndex
+    let indices = timeline?.segments.indices ?? (active..<(active + 1))
+    var result: [ChapterInfo.FullInfo] = []
+    for index in indices {
+      let current = index == active
+      let segment = timeline?.segments[index]
+      let duration = segment.map { ($0.end - $0.start).seconds } ?? runtime?.seconds
+      let part = selectedID == nil ? nil : item.parts[index]
+      let preview = part.flatMap { part in
+        !current || part.acceptsChapters(of: session.playback.stream.version) ? part.chapterPreview : nil
+      }
+      let remote = PlaybackChapters.preferredServerList(current ? server : [], duration: duration) { preview?.server ?? [] }
+      let embedded = current ? embeddedChapters ?? preview?.embedded : preview?.embedded ?? []
+      let scope: PlaybackChapters.Scope = if segment != nil {
+        .timeline(numberOffset: result.count)
+      } else {
+        part == nil ? .file : .localPart
+      }
+      switch PlaybackChapters.resolve(server: remote, embedded: embedded, durationSeconds: duration, scope: scope) {
+      case .waitingForPlayer: return .loading
+      case .chapters(let list):
+        result += ChapterInfo.fullInfo(
+          list, placeholderSymbol: item.chapterPlaceholderSymbol, partNumber: part == nil ? nil : index + 1,
+          currentFileID: currentFileID, segment: segment)
+      }
+    }
+    if let timeline { item.chapterCache = (timeline, embeddedChapters, language, result) }
+    return .chapters(result)
   }
 
   var state: State {
@@ -375,17 +404,24 @@ final class MediaSession {
     return observedPosition
   }
 
+  private var timelinePartID: String? {
+    guard !session.isPlayingExtra, !session.isPlayingSecondaryTitle else { return nil }
+    return playbackItem?.selectedPartID
+  }
+
   var timeline: PlaybackTimeline? {
-    guard let playbackItem, let id = playbackItem.selectedPartID,
-      !session.isPlayingExtra, !session.isPlayingSecondaryTitle else { return nil }
+    guard let playbackItem, let id = timelinePartID else { return nil }
     return PlaybackTimeline(parts: playbackItem.parts, currentID: id, currentDuration: runtime)
   }
 
   var timelineRuntime: Duration? { timeline?.duration ?? runtime }
 
-  var timelineSeconds: Duration {
+  var timelineSeconds: Duration { elapsed(forChapters: false) }
+  var chapterSeconds: Duration { elapsed(forChapters: true) }
+
+  private func elapsed(forChapters: Bool) -> Duration {
     if case .part(_, _, let elapsed) = pendingSeek { return elapsed }
-    return timeline?.elapsed(seconds) ?? seconds
+    return timeline?.elapsed(seconds, forChapters: forChapters) ?? seconds
   }
 
   var isSeeking: Bool { pendingSeek != nil }
@@ -643,7 +679,13 @@ final class MediaSession {
   }
 
   func selectChapter(_ chapter: ChapterInfo.FullInfo) {
-    guard seek(to: chapter.startSeconds, discChapterID: chapter.chapterInfo.discChapterID) else { return }
+    guard canSeek, let target = chapters.loaded.first(where: { $0.id == chapter.id }) else { return }
+    if let id = target.partID, id != playbackItem?.selectedPartID {
+      let start: PlaybackSwitch.PartStart = target.chapterInfo.isGenerated ? .seek(target.localStart) : .chapter(target.localStart)
+      guard scheduleSeek(.part(id: id, start: start, elapsed: target.startSeconds)) else { return }
+    } else {
+      guard seek(to: target.localStart, discChapterID: target.chapterInfo.discChapterID) else { return }
+    }
     setPlaybackRequestStatus(status: .playing)
   }
 
@@ -685,7 +727,7 @@ final class MediaSession {
   func playFromBeginning() {
     guard canSeek else { return }
     if session.playback.isAdditionalPart, !session.isPlayingSecondaryTitle, let first = session.item.parts.first {
-      _ = scheduleSeek(.part(id: first.id, local: .zero, elapsed: .zero))
+      _ = scheduleSeek(.part(id: first.id, start: .seek(.zero), elapsed: .zero))
     } else {
       seek(to: .zero)
     }
@@ -717,7 +759,7 @@ final class MediaSession {
     // 拖到整条进度条的最右端时留出片尾，避免从文件末尾起播。
     let local = position >= timeline.duration
       ? VideoPlayer.ViewState.Scan.upperBound(runtime: segment.end - segment.start) : target.local
-    return scheduleSeek(.part(id: target.id, local: local, elapsed: segment.start + local))
+    return scheduleSeek(.part(id: target.id, start: .seek(local), elapsed: segment.start + local))
   }
 
   @discardableResult
@@ -744,8 +786,8 @@ final class MediaSession {
       // 合并连按，不推迟界面对每次按键的响应。
       try? await Task.sleep(for: .milliseconds(80))
       guard !Task.isCancelled, !isStopped, let target = pendingSeek else { return }
-      if case .part(let id, let local, _) = target, !isSwitchingItem {
-        switchPlayback(.part(id, .seek(local)))
+      if case .part(let id, let start, _) = target, !isSwitchingItem {
+        switchPlayback(.part(id, start))
         return
       }
       guard canSeek, case .local(let position, let chapter, let skippingIntro) = target else {
@@ -1118,8 +1160,7 @@ final class MediaPlayerItem {
       audioOffset = previous.audioOffset
       subtitleOffset = previous.subtitleOffset
     }
-    // 只过滤导航用的列表。跳过识别仍从当前片源读取完整章节。
-    serverChapters = source.chapters.filter { !MediaSegment.isStrmAssistantMarker($0) }
+    serverChapters = source.chapters
     let placeholderSymbol: String
     switch baseItem.type {
     case .movie: placeholderSymbol = AppSymbol.movie
@@ -1133,7 +1174,13 @@ final class MediaPlayerItem {
     self.configuration = configuration
   }
 
-  fileprivate(set) var parts: [PlaybackPart] = []
+  /// 面板和工具栏都随播放状态刷新。只在章节或片长变化时重排整部影片的卡片。
+  @ObservationIgnored fileprivate var chapterCache: (
+    timeline: PlaybackTimeline, embedded: [ServerChapter]?, language: AppLanguage, list: [ChapterInfo.FullInfo]
+  )?
+  fileprivate(set) var parts: [PlaybackPart] = [] {
+    didSet { chapterCache = nil }
+  }
   fileprivate(set) var versionID: String?
   fileprivate var activePartIndex = 0
   var selectedPartID: String? {

@@ -905,7 +905,22 @@ nonisolated struct ServerChapter: Equatable, Sendable {
   /// 引擎按光盘标题内的章节编号校正跳转时间轴，普通文件直接按秒跳转。
   let discChapterID: Int?
 
-  init(name: String?, startSeconds: Double, imageURL: URL? = nil, discChapterID: Int? = nil) {
+  /// 自动补出的段首或时间点只按时间跳转。没有标题的真实章节仍属于原片源。
+  let isGenerated: Bool
+
+  /// 排序去重、补段首、焦点身份和引擎定位共用微秒精度。
+  var navigationStart: Duration? {
+    guard startSeconds >= 0, startSeconds < PlaybackChapters.maximumStartSeconds else { return nil }
+    return .microseconds(Int64(startSeconds * 1_000_000))
+  }
+
+  func isNavigable(duration: Double?) -> Bool {
+    navigationStart != nil && startSeconds < (PlaybackDuration.valid(duration) ?? .infinity)
+      && !MediaSegment.isStrmAssistantMarker(self)
+  }
+
+  init(name: String?, startSeconds: Double, imageURL: URL? = nil, discChapterID: Int? = nil, isGenerated: Bool = false) {
+    self.isGenerated = isGenerated
     self.discChapterID = discChapterID
     self.name = trimmedNonEmpty([name])
     self.startSeconds = startSeconds
@@ -1177,11 +1192,16 @@ nonisolated enum PlaybackEpisodeProgress {
 
 /// 正在播放的那个文件有多长。续播点、进度条、跳转上限、跳过片头片尾、信息面板和看完判定都用它，不各取各的。
 nonisolated enum PlaybackDuration {
+  static func valid(_ seconds: Double?) -> Double? {
+    guard let seconds, seconds.isFinite, seconds > 0 else { return nil }
+    return seconds
+  }
+
   /// 依次取播放器读到的时长、所选片源的时长、条目的时长，跳过 nil、0、负数和非有限值；都没有时为 nil。
   /// 起播后播放器读到的就是正在播的文件，最准：服务器的记录可能过时（文件被洗版换成更长的版本、还没重新分析）。
   /// 起播前（算续播点时）还没有实测值，用片源的；条目的时长只对应其中一个版本，选了长短不同的版本时不准，排最后。
   static func seconds(player: Double?, source: Double?, item: Double?) -> Double? {
-    [player, source, item].lazy.compactMap { $0 }.first { $0.isFinite && $0 > 0 }
+    valid(player) ?? valid(source) ?? valid(item)
   }
 }
 
@@ -1206,39 +1226,72 @@ nonisolated enum PlaybackChapters {
   /// 起点超过这个值（约 3 年）的章节当作坏数据，片长未知时也能挡住。
   static let maximumStartSeconds: Double = 100_000_000
 
-  /// `embedded` 为 nil 表示播放器还没读完文件。
-  static func resolve(
-    server: [ServerChapter], embedded: [ServerChapter]?, durationSeconds: Double?
-  ) -> Resolution {
-    let duration = durationSeconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
-    if embedded?.first?.discChapterID != nil, let embedded, let chapters = usable(embedded, duration: duration) {
-      return .chapters(chapters)
-    }
-    if let chapters = usable(server, duration: duration) { return .chapters(chapters) }
-    guard let embedded else { return .waitingForPlayer }
-    if let chapters = usable(embedded, duration: duration) { return .chapters(chapters) }
-    return .chapters(generated(duration: duration))
+  /// 只有跳过标记、坏起点的响应不能覆盖同一文件已有的章节。
+  static func preferredServerList(
+    _ chapters: [ServerChapter], duration: Double?, fallback: () -> [ServerChapter]
+  ) -> [ServerChapter] {
+    chapters.contains { $0.isNavigable(duration: duration) } ? chapters : fallback()
   }
 
-  /// 按起点排序，去掉片尾之后的（文件换了更短的版本、服务器还没重新分析时会有）和起点重复的。
-  /// 不足两个时没有可跳的位置，当作没有章节。没有名字的章节按位置叫「章节 N」。
-  private static func usable(_ chapters: [ServerChapter], duration: Double?) -> [ServerChapter]? {
-    let limit = min(duration ?? maximumStartSeconds, maximumStartSeconds)
+  enum Scope: Equatable {
+    case file
+    case localPart
+    case timeline(numberOffset: Int)
+  }
+
+  /// `embedded` 为 nil 表示播放器还没读完文件。
+  static func resolve(
+    server: [ServerChapter], embedded: [ServerChapter]?, durationSeconds: Double?, scope: Scope = .file
+  ) -> Resolution {
+    let numberOffset: Int? = if case .timeline(let offset) = scope { offset } else { nil }
+    let duration = PlaybackDuration.valid(durationSeconds)
+    let remote = usable(server, duration: duration)
+    var chapters: [ServerChapter]
+    if remote.count > 1, embedded?.first?.discChapterID == nil {
+      chapters = remote
+    } else if let embedded {
+      let local = usable(embedded, duration: duration)
+      if local.count > 1 {
+        chapters = local
+      } else if remote.count > 1 {
+        chapters = remote
+      } else if scope != .file, let only = remote.first ?? local.first {
+        chapters = only.navigationStart == .zero ? generated(duration: duration) : []
+        if chapters.isEmpty {
+          chapters = [only]
+        } else {
+          // 段首可沿用标题和截图，定位仍和其余自动分段一样按时间跳转。
+          chapters[0] = ServerChapter(name: only.name, startSeconds: 0, imageURL: only.imageURL, isGenerated: true)
+        }
+      } else {
+        chapters = generated(duration: duration)
+      }
+    } else {
+      return .waitingForPlayer
+    }
+    // 整片列表需要每段的入口。只显示本段时，有章节才补段首。
+    if scope != .file, numberOffset != nil || !chapters.isEmpty, chapters.first?.navigationStart != .zero {
+      chapters.insert(ServerChapter(name: nil, startSeconds: 0, isGenerated: true), at: 0)
+    }
+    return .chapters(chapters.enumerated().map { index, chapter in
+      let number = numberOffset.map { $0 + index + 1 }
+      let localized = chapter.name.map { TranslationHelper.translateChapter(for: $0, numberOverride: number) } ?? ""
+      return ServerChapter(
+        name: localized.isEmpty ? TranslationHelper.chapterName(number ?? index + 1) : localized,
+        startSeconds: chapter.startSeconds, imageURL: chapter.imageURL, discChapterID: chapter.discChapterID,
+        isGenerated: chapter.isGenerated)
+    })
+  }
+
+  /// 按起点排序，去掉片尾之后的、重复的和仅供自动跳过识别的标记。
+  private static func usable(_ chapters: [ServerChapter], duration: Double?) -> [ServerChapter] {
+    let valid = chapters.filter { $0.isNavigable(duration: duration) }
     var result: [ServerChapter] = []
-    for chapter in chapters.sorted(by: { $0.startSeconds < $1.startSeconds })
-    where chapter.startSeconds.isFinite && chapter.startSeconds >= 0 && chapter.startSeconds < limit
-      && chapter.startSeconds != result.last?.startSeconds
-    {
+    for chapter in valid.sorted(by: { $0.startSeconds < $1.startSeconds })
+    where chapter.navigationStart != result.last?.navigationStart {
       result.append(chapter)
     }
-    guard result.count > 1 else { return nil }
-    return result.enumerated().map { index, chapter in
-      // 没有名字或名字全是空白的按位置命名；服务器/文件自带的默认英文名（Chapter 01）本地化；真实章节名保真。
-      let localized = chapter.name.map(TranslationHelper.translateChapter(for:)) ?? ""
-      return ServerChapter(
-        name: localized.isEmpty ? name(at: index) : localized, startSeconds: chapter.startSeconds,
-        imageURL: chapter.imageURL, discChapterID: chapter.discChapterID)
-    }
+    return result
   }
 
   private static func generated(duration: Double?) -> [ServerChapter] {
@@ -1249,12 +1302,10 @@ nonisolated enum PlaybackChapters {
     // 先按浮点数算段数：片长大到离谱时再逐段生成会卡住主线程。
     let count = (lastStart / generatedInterval).rounded(.down) + 1
     guard count > 1, count <= Double(maximumGeneratedCount) else { return [] }
-    return stride(from: 0, through: lastStart, by: generatedInterval).enumerated().map {
-      ServerChapter(name: name(at: $0.offset), startSeconds: $0.element)
+    return stride(from: 0, through: lastStart, by: generatedInterval).map {
+      ServerChapter(name: nil, startSeconds: $0, isGenerated: true)
     }
   }
-
-  private static func name(at index: Int) -> String { "章节 \(index + 1)" }
 }
 
 /// 已保存的续播点按原有进度规则解释。片尾标记仅用于判断正在观看的条目是否看完。

@@ -37,6 +37,7 @@ struct StillCard<Item: Poster>: View {
   /// 剧照左下角的小字：章节的起点，或「第几集」；没有时不显示。
   let badge: String?
   let title: String
+  let titleSuffix: String?
   /// 焦点由所在的卡片行管理（行要把默认焦点放在正在播的那一项上）。
   let isFocused: Bool
   /// 正在播的那一项。焦点移开后仍然标着。
@@ -68,7 +69,8 @@ struct StillCard<Item: Poster>: View {
         still
           .posterCardFocusLift(
             isFocused: isFocused, width: stillSize.width, cornerRadius: EpisodeCardLayout.stillCornerRadius)
-        StillCardTitle(title: title, focusProgress: isFocused ? 1 : 0, isSelected: isSelected, stillSize: stillSize)
+        StillCardTitle(
+          title: title, suffix: titleSuffix, focusProgress: isFocused ? 1 : 0, isSelected: isSelected, stillSize: stillSize)
       }
       .frame(width: stillSize.width, alignment: .leading)
       .contentShape(.rect)
@@ -158,6 +160,7 @@ private struct SelectedProgressBar: View {
 /// 正在播的那一项不聚焦时标题也是亮的。
 private struct StillCardTitle: View, Animatable {
   let title: String
+  let suffix: String?
   nonisolated var focusProgress: CGFloat
   let isSelected: Bool
   let stillSize: CGSize
@@ -171,15 +174,19 @@ private struct StillCardTitle: View, Animatable {
   private var clampedProgress: Double { Double(min(max(focusProgress, 0), 1)) }
 
   var body: some View {
-    Text(title)
-      .font(.caption.bold())
-      .foregroundStyle(Color.secondary.mix(with: .primary, by: isSelected ? 1 : clampedProgress))
-      .lineLimit(1, reservesSpace: true)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .shadow(color: .black.opacity(0.6), radius: 6, y: 1)
-      // 跟着放大后的剧照底边往下让，不压到剧照上。
-      .offset(
-        y: PosterCardFocus.focusedTextOffset(forImageSize: stillSize, stackSpacing: EpisodeCardLayout.textGap)
-          * focusProgress)
+    HStack(spacing: 0) {
+      Text(title)
+      // 长章名只截短标题，保留完整的分段号。
+      if let suffix { Text(suffix).fixedSize(horizontal: true, vertical: false) }
+    }
+    .font(.caption.bold())
+    .foregroundStyle(Color.secondary.mix(with: .primary, by: isSelected ? 1 : clampedProgress))
+    .lineLimit(1, reservesSpace: true)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .shadow(color: .black.opacity(0.6), radius: 6, y: 1)
+    // 跟着放大后的剧照底边往下让，不压到剧照上。
+    .offset(
+      y: PosterCardFocus.focusedTextOffset(forImageSize: stillSize, stackSpacing: EpisodeCardLayout.textGap)
+        * focusProgress)
   }
 }
