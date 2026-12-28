@@ -2349,7 +2349,7 @@ class MediaDetailViewModel: ObservableObject {
       // 和读出的结论在同一轮主线程里写上，按钮只变一次。
       if !self.isPlayLabelReady { self.isPlayLabelReady = true }
       if self.seriesProgressReloadPending {
-        self.startWatchProgressLoad(resolvedTarget, keepsDecision: self.seriesProgressDecided)
+        self.startWatchProgressLoad(resolvedTarget, keepsDecision: self.seriesProgressDecided, refreshingVisibleProgress: true)
       }
       return resolvedTarget
     }
@@ -2369,7 +2369,7 @@ class MediaDetailViewModel: ObservableObject {
     } else if seriesProgressLoadID != nil {
       seriesProgressReloadPending = true
     } else {
-      startWatchProgressLoad(target, keepsDecision: seriesProgressDecided)
+      startWatchProgressLoad(target, keepsDecision: seriesProgressDecided, refreshingVisibleProgress: true)
     }
   }
 
