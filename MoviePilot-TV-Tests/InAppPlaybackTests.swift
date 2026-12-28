@@ -25565,6 +25565,524 @@ extension PlaybackCoordinatorTests {
     viewState.cancelScrub()
   }
 
+  func testMultipartChapterCardTitlesShowEachPartsNumber() async throws {
+    configureMultipart()
+    PlaybackURLProtocol.stub.configure {
+      $0.additionalParts["\(Self.lan)|m1"] = Self.embyEpisodes(#"""
+        {"Id":"cd2","Type":"Video","RunTimeTicks":18000000000,"Chapters":[
+          {"StartPositionTicks":0},{"StartPositionTicks":4800000000,"Name":"启程"},
+          {"StartPositionTicks":10800000000,"Name":"穿过漫长的黑夜再一次看见黎明"}]}
+        """#)
+    }
+    let coordinator = makeCoordinator(makeService())
+    let (screen, engine) = try await readyPartScreen(coordinator)
+    defer { screen.stop() }
+    engine.duration = 1200
+    try await waitUntil { screen.chapters.loaded.count == 5 }
+    let panel = try XCTUnwrap(ShownChapters(screen).panel)
+    let titles = [
+      "章节 1 · 分段 1", "章节 2 · 分段 1", "章节 3 · 分段 2", "启程 · 分段 2", "穿过漫长的黑夜再一次看见黎明 · 分段 2",
+    ]
+    XCTAssertEqual(panel.chapters.map(\.displayTitle), titles)
+    XCTAssertEqual(panel.chapters.map { $0.posterAccessibility(configuration: .default).label }, titles)
+
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first { $0.isKeyWindow }
+    let viewState = VideoPlayer.ViewState()
+    let view = panel.body
+      .environment(screen).environmentObject(viewState.focusCoordinator)
+      .colorScheme(.dark)
+      .frame(width: 1920, height: 360)
+      .background(Color(red: 0.07, green: 0.10, blue: 0.15))
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = UIHostingController(rootView: view)
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    try await Task.sleep(for: .milliseconds(500))
+    let bounds = window.bounds
+    let crop = CGRect(x: bounds.midX - 960, y: bounds.midY - 180, width: 1920, height: 360)
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    let image = UIGraphicsImageRenderer(size: crop.size, format: format).image { _ in
+      window.drawHierarchy(in: bounds.offsetBy(dx: -crop.minX, dy: -crop.minY), afterScreenUpdates: true)
+    }
+    let attachment = XCTAttachment(image: image)
+    attachment.name = "MultipartChapterTitles"
+    attachment.lifetime = .keepAlways
+    add(attachment)
+
+    let language = TranslationHelper.currentLanguage
+    defer { TranslationHelper.currentLanguage = language }
+    TranslationHelper.currentLanguage = .en
+    XCTAssertEqual(screen.chapters.loaded.first?.displayTitle, "Chapter 1 · Part 1")
+    XCTAssertEqual(screen.chapters.loaded.last?.displayTitle, "穿过漫长的黑夜再一次看见黎明 · Part 2")
+  }
+
+  func testMultipartChapterPanelSeeksToFileTimeAndRetainsEmbeddedChapters() async throws {
+    configureMultipart(secondSeconds: 81)
+    PlaybackURLProtocol.stub.configure {
+      $0.additionalParts["\(Self.lan)|m1"] = Self.embyEpisodes(#"""
+        {"Id":"cd2","Type":"Video","RunTimeTicks":1199530000,"UserData":{"PlaybackPositionTicks":810000000},
+         "Chapters":[{"Name":"Chapter 01","StartPositionTicks":0},false,
+          {"MarkerType":"IntroEnd","StartPositionTicks":80000000},
+          {"Name":"终章","StartPositionTicks":155000000,"ImageTag":"img"},
+          {"Name":"重复","StartPositionTicks":155000000},{"Name":"越界","StartPositionTicks":1199530000}]}
+        """#)
+    }
+    let coordinator = makeCoordinator(makeService())
+    let (screen, engine) = try await readyPartScreen(coordinator)
+    defer { screen.stop() }
+    engine.publishChapters([.init(name: "序曲", startSeconds: 0), .init(name: nil, startSeconds: 60)])
+    try await waitUntil { screen.chapters.loaded.count == 4 }
+    let panel = try XCTUnwrap(ShownChapters(screen).panel)
+    XCTAssertEqual(panel.chapters.map(\.displayTitle), ["序曲 · 分段 1", "章节 2 · 分段 1", "章节 3 · 分段 2", "终章 · 分段 2"])
+    XCTAssertEqual(panel.chapters.map { ($0.startSeconds.seconds * 1000).rounded() }, [0, 60000, 120092, 135592])
+    XCTAssertEqual(panel.chapters.last?.imageSource?.url?.path, "/Items/cd2/Images/Chapter/3")
+    XCTAssertEqual(panel.nextChapter(after: .seconds(65))?.id, panel.chapters[2].id)
+    XCTAssertEqual(panel.previousChapter(before: .seconds(121))?.id, panel.chapters[1].id)
+    XCTAssertEqual(partRequests.count, 1)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.path.hasSuffix("/cd2/PlaybackInfo") || $0.url.path.contains("/Images/Chapter/")
+    })
+
+    // 卡片已经显示后片长才更新，原来的整片时间已落在第一段。
+    let target = try XCTUnwrap(panel.chapters.last)
+    engine.duration = 145
+    try await waitUntil { screen.runtime == .seconds(145) }
+    XCTAssertEqual(screen.chapters.loaded.last?.startSeconds, .milliseconds(160500))
+    screen.selectChapter(target)
+    XCTAssertEqual(screen.timelineSeconds, .milliseconds(160500))
+    try await waitUntil { screen.session.playback.stream.item.id == "cd2" }
+    XCTAssertEqual(screen.session.startSeconds, 15.5)
+    XCTAssertEqual(screen.enginePlayer.loadedStartTime, 15.5)
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.finishReading(chapters: [])
+    try await waitUntil { screen.canSeek }
+    let second = try XCTUnwrap(ShownChapters(screen).panel)
+    XCTAssertEqual(second.chapters.map(\.displayTitle), ["序曲 · 分段 1", "章节 2 · 分段 1", "章节 3 · 分段 2", "终章 · 分段 2"])
+    XCTAssertEqual(second.chapterID(at: screen.timelineSeconds), target.id)
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/cd2/PlaybackInfo") }.count, 1)
+    screen.selectChapter(second.chapters[1])
+    try await waitUntil { screen.session.playback.stream.item.id == "m1" }
+    XCTAssertEqual(screen.session.startSeconds, 60)
+    XCTAssertEqual(screen.enginePlayer.loadedStartTime, 60)
+  }
+
+  func testMultipartFirstFileKeepsEmbeddedChaptersUntilEngineReadsAgain() async throws {
+    configureMultipart()
+    let coordinator = makeCoordinator(makeService())
+    let (screen, engine) = try await readyPartScreen(coordinator)
+    defer { screen.stop() }
+    engine.publishChapters([.init(name: "序曲", startSeconds: 0), .init(name: "正篇", startSeconds: 60)])
+    try await waitUntil { screen.chapters.loaded.count == 3 }
+    for id in ["cd2", "m1", "cd2"] {
+      screen.selectPart(id)
+      await coordinator.switchTaskForTesting?.value
+      XCTAssertEqual(screen.session.playback.stream.item.id, id)
+      try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+      if id == "m1" {
+        engine.becomeReadyPaused()
+      } else {
+        engine.finishReading(chapters: [])
+      }
+      try await waitUntil { screen.canControlPlayback }
+      if id == "m1" { XCTAssertNil(screen.enginePlayer.chapters) }
+      XCTAssertEqual(screen.chapters.loaded.map(\.displayTitle), ["序曲 · 分段 1", "正篇 · 分段 1", "章节 3 · 分段 2"])
+    }
+  }
+
+  func testMultipartRetryUsesEmbeddedChaptersUntilConfirmedEmpty() async throws {
+    configureMultipart()
+    let coordinator = makeCoordinator(makeService())
+    let (screen, engine) = try await readyPartScreen(coordinator)
+    defer { screen.stop() }
+    engine.publishChapters([.init(name: "序曲", startSeconds: 0), .init(name: "正篇", startSeconds: 60)])
+    try await waitUntil { screen.chapters.loaded.count == 3 }
+    screen.session.handleCurrent(.positionConfirmed(65, isPlaying: true))
+    screen.session.handleCurrent(.failed(.init(kind: "vodSourceFailed", message: "")))
+    try await waitUntil { screen.interruptionMessage != nil }
+    screen.retryPlayback()
+    await coordinator.switchTaskForTesting?.value
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.becomeReadyPaused()
+    engine.hasFirstFrame = true
+    try await waitUntil { screen.canSeek }
+    XCTAssertNil(screen.enginePlayer.chapters)
+    XCTAssertEqual(screen.chapters.loaded.map(\.displayTitle), ["序曲 · 分段 1", "正篇 · 分段 1", "章节 3 · 分段 2"])
+    engine.settleRoute(chapters: [])
+    try await waitUntil { screen.chapters.loaded.count == 2 }
+    XCTAssertEqual(screen.chapters.loaded.map(\.displayTitle), ["章节 1 · 分段 1", "章节 2 · 分段 2"])
+  }
+
+  func testMultipartLongPartKeepsOpeningAndTenMinuteJumps() async throws {
+    configureMultipart()
+    PlaybackURLProtocol.stub.configure {
+      $0.additionalParts["\(Self.lan)|m1"] = Self.embyEpisodes(#"""
+        {"Id":"cd2","Type":"Video","RunTimeTicks":36000000000,"Chapters":[
+          {"Name":"下篇","StartPositionTicks":0,"ImageTag":"cover"},{"Name":"IntroEnd#SA","StartPositionTicks":40000000}]}
+        """#)
+    }
+    let coordinator = makeCoordinator(makeService())
+    let (screen, engine) = try await readyPartScreen(coordinator)
+    defer { screen.stop() }
+    let cards = screen.chapters.loaded.filter { $0.partID == "cd2" }
+    XCTAssertEqual(cards.map(\.localStart), [0, 600, 1200, 1800, 2400, 3000].map { .seconds($0) })
+    XCTAssertEqual(cards.map(\.chapterInfo.displayTitle), ["下篇", "章节 3", "章节 4", "章节 5", "章节 6", "章节 7"])
+    XCTAssertEqual(cards.first?.imageSource?.url?.path, "/Items/cd2/Images/Chapter/0")
+    XCTAssertTrue(cards.allSatisfy { $0.chapterInfo.isGenerated })
+
+    // 唯一章节不在起点时，补上段首就能跳转，应保留真实的落点。
+    engine.duration = 3600
+    engine.publishChapters([.init(name: "转场", startSeconds: 1250)])
+    try await waitUntil { screen.chapters.loaded.contains { $0.chapterInfo.displayTitle == "转场" } }
+    let first = screen.chapters.loaded.filter { $0.partID == "m1" }
+    XCTAssertEqual(first.map(\.localStart), [.zero, .seconds(1250)])
+    XCTAssertEqual(first.map(\.chapterInfo.isGenerated), [true, false])
+  }
+
+  func testMultipartZeroRuntimeRetainsSourceChaptersUntilMeasured() async throws {
+    configureMultipart()
+    PlaybackURLProtocol.stub.configure {
+      $0.additionalParts["\(Self.lan)|m1"] = Self.embyEpisodes(#"""
+        {"Id":"cd2","Type":"Video","RunTimeTicks":0,"MediaSources":[{"Id":"src-cd2","ItemId":"cd2","Chapters":[
+          {"StartPositionTicks":0,"Name":"下篇"},{"StartPositionTicks":50000000,"Name":"转折"}]}]}
+        """#)
+    }
+    let coordinator = makeCoordinator(makeService())
+    let (screen, engine) = try await readyPartScreen(coordinator)
+    defer { screen.stop() }
+    XCTAssertNil(screen.timeline)
+    screen.selectPart("cd2")
+    await coordinator.switchTaskForTesting?.value
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.duration = 90
+    engine.finishReading(chapters: [])
+    try await waitUntil { screen.canSeek && screen.timeline?.index == 1 }
+    XCTAssertEqual(screen.chapters.loaded.map(\.displayTitle), ["章节 1 · 分段 1", "下篇 · 分段 2", "转折 · 分段 2"])
+  }
+
+  func testMultipartLocalChaptersUseOnlyVerifiedPreviewWhenAnotherDurationIsMissing() async throws {
+    configureMultipart()
+    PlaybackURLProtocol.stub.configure {
+      let key = "\(Self.lan)|m1"
+      $0.items[key] = $0.items[key]?.replacingOccurrences(of: "\"PartCount\":2", with: "\"PartCount\":3")
+      $0.additionalParts[key] = Self.embyEpisodes(
+        #"""
+        {"Id":"cd2","Type":"Video","MediaSources":[{"Id":"old","ItemId":"cd2","Chapters":[
+          {"Name":"旧版","StartPositionTicks":0},{"Name":"错误位置","StartPositionTicks":50000000}]}]}
+        """#,
+        #"""
+        {"Id":"cd3","Type":"Video","RunTimeTicks":900000000,"MediaSources":[{"Id":"src-cd3","ItemId":"cd3","Chapters":[
+          {"Name":"下篇","StartPositionTicks":0},{"Name":"尾声","StartPositionTicks":320000000,"ImageTag":"cover"}]}]}
+        """#)
+      $0.playbackInfoByItem["\(Self.lan)|cd3"] =
+        #"{"MediaSources":[{"Id":"src-cd3","ItemId":"cd3","Container":"mkv","RunTimeTicks":900000000}]}"#
+    }
+    let coordinator = makeCoordinator(makeService())
+    let (screen, engine) = try await readyPartScreen(coordinator)
+    defer { screen.stop() }
+    for id in ["cd2", "cd3"] {
+      screen.selectPart(id)
+      await coordinator.switchTaskForTesting?.value
+      XCTAssertEqual(screen.session.playback.stream.item.id, id)
+      try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+      engine.finishReading(chapters: [])
+      try await waitUntil { screen.canControlPlayback }
+      XCTAssertNil(screen.timeline)
+      XCTAssertFalse(screen.chapters.loaded.contains { $0.chapterInfo.displayTitle == "旧版" })
+    }
+    let panel = try XCTUnwrap(ShownChapters(screen).panel)
+    XCTAssertEqual(panel.chapters.map(\.displayTitle), ["下篇 · 分段 3", "尾声 · 分段 3"])
+    XCTAssertEqual(panel.chapters.map(\.startSeconds), [.zero, .seconds(32)])
+    let last = try XCTUnwrap(panel.chapters.last)
+    XCTAssertEqual(last.imageSource?.url?.path, "/Items/cd3/Images/Chapter/1")
+    screen.selectChapter(last)
+    XCTAssertEqual(screen.seconds, .seconds(32))
+    XCTAssertEqual(partRequests.count, 1)
+  }
+
+  func testMultipartLocalChaptersKeepSingleTitleAndRememberEmbeddedUntilRead() async throws {
+    configureMultipart()
+    PlaybackURLProtocol.stub.configure {
+      $0.additionalParts["\(Self.lan)|m1"] = Self.embyEpisodes(#"{"Id":"cd2","Type":"Video"}"#)
+    }
+    let coordinator = makeCoordinator(makeService())
+    let (screen, engine) = try await readyPartScreen(coordinator)
+    defer { screen.stop() }
+    XCTAssertNil(screen.timeline)
+    engine.publishChapters([.init(name: "序曲", startSeconds: 18)])
+    try await waitUntil { screen.chapters.loaded.count == 2 }
+    XCTAssertEqual(screen.chapters.loaded.map(\.localStart), [.zero, .seconds(18)])
+    let titles = ["章节 1 · 分段 1", "序曲 · 分段 1"]
+    XCTAssertEqual(screen.chapters.loaded.map(\.displayTitle), titles)
+    screen.selectPart("cd2")
+    await coordinator.switchTaskForTesting?.value
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.finishReading(chapters: [])
+    try await waitUntil { screen.canControlPlayback }
+    screen.selectPart("m1")
+    await coordinator.switchTaskForTesting?.value
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.becomeReadyPaused()
+    try await waitUntil { screen.canControlPlayback }
+    XCTAssertNil(screen.timeline)
+    XCTAssertNil(screen.enginePlayer.chapters)
+    XCTAssertEqual(screen.chapters.loaded.map(\.displayTitle), titles)
+    engine.settleRoute(chapters: [])
+    try await waitUntil { !screen.chapters.isShown }
+  }
+
+  func testMultipartChaptersKeepFocusIDAndLocalSeekWhenVersionPartsArrive() async throws {
+    configureMultipart()
+    configureAlternateParts("m1", secondPlayed: false)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.partsGate = gate }
+    let service = makeService()
+    let store = PlaybackVersionStore(profile: service.profileKey)
+    defer { store.clear() }
+    store.remember("alt", for: .init(server: "emby", itemID: "m1"))
+    let coordinator = makeCoordinator(service)
+    await run(coordinator, multipartMovie)
+    let session = try XCTUnwrap(coordinator.session)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    let load = try XCTUnwrap(session.partLoad)
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.finishReading(chapters: [])
+    try await waitUntil { screen.canSeek && self.partRequests.count == 1 }
+    XCTAssertNil(screen.timeline)
+    XCTAssertNil(screen.playbackItem?.selectedPartID)
+    let before = try XCTUnwrap(ShownChapters(screen).panel)
+    let target = try XCTUnwrap(before.chapters.first { $0.localStart == .seconds(5400) })
+    screen.selectChapter(try XCTUnwrap(before.chapters.first { $0.localStart == .seconds(600) }))
+    XCTAssertEqual(screen.seconds, .seconds(600))
+
+    gate.signal()
+    await load.value
+    XCTAssertEqual(screen.playbackItem?.selectedPartID, "version-b")
+    let after = try XCTUnwrap(ShownChapters(screen).panel)
+    let firstFile = after.chapters.filter { $0.partID == "version-b" }
+    XCTAssertEqual(firstFile.map(\.id), before.chapters.map(\.id))
+    XCTAssertEqual(after.chapters.first { $0.id == target.id }?.displayTitle, "章节 10 · 分段 1")
+    screen.selectChapter(target)
+    XCTAssertEqual(screen.seconds, .seconds(5400))
+    XCTAssertEqual(screen.timelineSeconds, .seconds(5400))
+    XCTAssertEqual(session.playback.stream.item.id, "m1")
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/b-2/PlaybackInfo") })
+  }
+
+  func testMultipartChaptersStayInPlayingFileAtBoundaryUntilSeek() async throws {
+    configureMultipart()
+    let coordinator = makeCoordinator(makeService())
+    let (screen, engine) = try await readyPartScreen(coordinator)
+    defer { screen.stop() }
+    engine.duration = 120
+    engine.publishChapters([.init(name: "序曲", startSeconds: 0), .init(name: "正篇", startSeconds: 60)])
+    try await waitUntil { screen.runtime == .seconds(120) && screen.chapters.loaded.count == 3 }
+    let panel = try XCTUnwrap(ShownChapters(screen).panel)
+    let start = try XCTUnwrap(panel.chapters.last)
+    for position in [120.0, 121.0] {
+      screen.enginePlayer.clockDidChange(position, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+      XCTAssertEqual(screen.timelineSeconds, start.startSeconds)
+      XCTAssertEqual(panel.chapterID(at: screen.chapterSeconds), panel.chapters[1].id)
+      XCTAssertEqual(panel.nextChapter(after: screen.chapterSeconds)?.id, start.id)
+      XCTAssertEqual(panel.previousChapter(before: screen.chapterSeconds)?.id, panel.chapters[1].id)
+    }
+    screen.selectChapter(start)
+    XCTAssertTrue(screen.isSeeking)
+    XCTAssertEqual(panel.chapterID(at: screen.chapterSeconds), start.id)
+    try await waitUntil { screen.session.playback.stream.item.id == "cd2" }
+    XCTAssertEqual(screen.session.startSeconds, 0)
+  }
+
+  func testMultipartChapterPreviewIsReplacedByEmbeddedChaptersAndStaleCardIsIgnored() async throws {
+    configureMultipart()
+    PlaybackURLProtocol.stub.configure {
+      $0.additionalParts["\(Self.lan)|m1"] = Self.embyEpisodes(#"""
+        {"Id":"cd2","Type":"Video","RunTimeTicks":18000000000,"Chapters":[
+          {"StartPositionTicks":0,"Name":"IntroStart#SA"},{"StartPositionTicks":120000000,"Name":"IntroEnd#SA"}]}
+        """#)
+    }
+    let coordinator = makeCoordinator(makeService())
+    let (screen, engine) = try await readyPartScreen(coordinator)
+    defer { screen.stop() }
+    let cards = screen.chapters.loaded
+    XCTAssertEqual(cards.map(\.displayTitle), ["章节 1 · 分段 1", "章节 2 · 分段 2", "章节 3 · 分段 2", "章节 4 · 分段 2"])
+    let target = try XCTUnwrap(cards.last)
+    XCTAssertEqual(target.startSeconds.seconds, 1320.092, accuracy: 0.0001)
+    screen.selectChapter(target)
+    try await waitUntil { screen.session.playback.stream.item.id == "cd2" }
+    XCTAssertEqual(screen.session.startSeconds, 1200)
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.finishReading(chapters: [.init(name: "起", startSeconds: 0), .init(name: "落", startSeconds: 890)])
+    try await waitUntil { screen.canSeek && screen.chapters.loaded.last?.chapterInfo.displayTitle == "落" }
+    XCTAssertEqual(screen.chapters.loaded.map { ($0.startSeconds.seconds * 1000).rounded() }, [0, 120092, 1010092])
+    screen.selectChapter(target)
+    XCTAssertFalse(screen.isSeeking)
+    let current = try XCTUnwrap(screen.chapters.loaded.last)
+    screen.selectChapter(current)
+    XCTAssertEqual(screen.seconds, .seconds(890))
+    XCTAssertEqual(screen.timelineSeconds, current.startSeconds)
+  }
+
+  func testMultipartChaptersKeepSingleChapterAndIgnoreAmbiguousVersions() async throws {
+    configureMultipart()
+    PlaybackURLProtocol.stub.configure {
+      let key = "\(Self.lan)|m1"
+      $0.items[key] = $0.items[key]?.replacingOccurrences(of: "\"PartCount\":2", with: "\"PartCount\":3")
+      $0.additionalParts[key] = Self.embyEpisodes(
+        #"{"Id":"cd2","Type":"Video","RunTimeTicks":900000000,"Chapters":[{"StartPositionTicks":0,"Name":"间奏"}]}"#,
+        #"""
+        {"Id":"cd3","Type":"Video","RunTimeTicks":900000000,"MediaSourceCount":2,
+         "Chapters":[{"Name":"错误版本","StartPositionTicks":0},{"Name":"不应出现","StartPositionTicks":50000000}]}
+        """#)
+      $0.playbackInfoByItem["\(Self.lan)|cd2"] = #"""
+        {"PlaySessionId":"ps","MediaSources":[{"Id":"cd2","ItemId":"cd2","Container":"mkv"},false]}
+        """#
+    }
+    let coordinator = makeCoordinator(makeService())
+    let (screen, _) = try await readyPartScreen(coordinator)
+    defer { screen.stop() }
+    let cards = screen.chapters.loaded
+    XCTAssertEqual(cards.map(\.displayTitle), ["章节 1 · 分段 1", "间奏 · 分段 2", "章节 3 · 分段 3"])
+    XCTAssertEqual(cards.map { ($0.startSeconds.seconds * 1000).rounded() }, [0, 120092, 210092])
+    XCTAssertEqual(Set(cards.map(\.id)).count, 3)
+    screen.selectChapter(try XCTUnwrap(cards.first { $0.chapterInfo.displayTitle == "间奏" }))
+    try await waitUntil { screen.commandError != nil || screen.session.playback.partIndex == 1 }
+    XCTAssertEqual(screen.session.playback.partIndex, 0, "丢失坏版本后不能把预览章节当成唯一片源的章节")
+  }
+
+  func testMultipartChapterFailureOnFirstFileDoesNotCarryTimeToAnotherCut() async throws {
+    configureMultipart(firstPlayed: true, secondSeconds: 70)
+    PlaybackURLProtocol.stub.configure {
+      $0.playbackInfoByItem["\(Self.lan)|m1"] = #"""
+        {"MediaSources":[{"Id":"main","ItemId":"m1","Container":"mkv","RunTimeTicks":1200000000,
+          "Chapters":[{"StartPositionTicks":0},{"StartPositionTicks":320000000,"Name":"独有段落"}]},
+          {"Id":"alt","ItemId":"version-b","Container":"mp4","RunTimeTicks":1500000000}]}
+        """#
+    }
+    let coordinator = makeCoordinator(makeService())
+    let (screen, engine) = try await readyPartScreen(coordinator)
+    defer { screen.stop() }
+    let session = screen.session
+    XCTAssertEqual(session.playback.stream.item.id, "cd2")
+    screen.selectChapter(try XCTUnwrap(screen.chapters.loaded.first { $0.chapterInfo.displayTitle == "独有段落" }))
+    try await waitUntil { session.playback.stream.item.id == "m1" }
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    XCTAssertEqual(session.mediaSource.id, "main")
+    XCTAssertEqual(session.startSeconds, 32)
+    let before = PlaybackURLProtocol.stub.requests().count
+    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "server")))
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertNotNil(coordinator.failure)
+    XCTAssertFalse(requestPaths(after: before).contains { $0.hasSuffix("/m1/PlaybackInfo") })
+    XCTAssertEqual(session.mediaSource.id, "main")
+  }
+
+  func testMultipartGeneratedChapterUsesTimelineSeekForMultipleSources() async throws {
+    for seconds in [0, 600] {
+      PlaybackURLProtocol.stub.reset()
+      configureMultipart()
+      PlaybackURLProtocol.stub.configure {
+        $0.additionalParts["\(Self.lan)|m1"] = Self.embyEpisodes(#"""
+          {"Id":"cd2","Type":"Video","RunTimeTicks":18000000000,"MediaSourceCount":2,
+           "UserData":{"PlaybackPositionTicks":7300000000}}
+          """#)
+        $0.playbackInfoByItem["\(Self.lan)|cd2"] = #"""
+          {"MediaSources":[{"Id":"a","ItemId":"cd2","Container":"mkv","RunTimeTicks":18000000000},
+                           {"Id":"b","ItemId":"other","Container":"mp4","RunTimeTicks":18000000000}]}
+          """#
+      }
+      let coordinator = makeCoordinator(makeService())
+      let (screen, _) = try await readyPartScreen(coordinator)
+      defer { screen.stop() }
+      let card = try XCTUnwrap(screen.chapters.loaded.first { $0.partID == "cd2" && $0.localStart == .seconds(seconds) })
+      screen.selectChapter(card)
+      try await waitUntil { screen.commandError != nil || screen.session.playback.partIndex == 1 }
+      XCTAssertNil(screen.commandError)
+      XCTAssertEqual(screen.session.playback.stream.item.id, "cd2")
+      XCTAssertEqual(screen.session.startSeconds, Double(seconds))
+      screen.stop()
+      await coordinator.reporterForTesting.waitForQueued()
+    }
+  }
+
+  func testMultipartChapterFallbackForNullAndMarkerOnlySources() async throws {
+    configureMultipart()
+    PlaybackURLProtocol.stub.configure {
+      let key = "\(Self.lan)|m1"
+      $0.items[key] = $0.items[key]?.replacingOccurrences(of: "\"PartCount\":2", with: "\"PartCount\":3")
+      $0.additionalParts[key] = Self.embyEpisodes(
+        #"""
+        {"Id":"cd2","Type":"Video","RunTimeTicks":900000000,"MediaSources":null,
+         "Chapters":[{"StartPositionTicks":0,"Name":"段二"},{"StartPositionTicks":50000000,"Name":"转折","ImageTag":"t"}]}
+        """#,
+        #"""
+        {"Id":"cd3","Type":"Video","RunTimeTicks":900000000,
+         "MediaSources":[{"Id":"src3","ItemId":"cd3","Chapters":[
+          {"StartPositionTicks":0,"MarkerType":"IntroStart"},{"StartPositionTicks":10000000,"MarkerType":"IntroEnd"}]}],
+         "Chapters":[{"StartPositionTicks":0,"Name":"段三"},{"StartPositionTicks":40000000,"Name":"结尾"}]}
+        """#)
+    }
+    let coordinator = makeCoordinator(makeService())
+    let (screen, _) = try await readyPartScreen(coordinator)
+    defer { screen.stop() }
+    let cards = screen.chapters.loaded
+    XCTAssertEqual(cards.map(\.displayTitle), ["章节 1 · 分段 1", "段二 · 分段 2", "转折 · 分段 2", "段三 · 分段 3", "结尾 · 分段 3"])
+    XCTAssertEqual(cards.first { $0.chapterInfo.displayTitle == "转折" }?.imageSource?.url?.path, "/Items/cd2/Images/Chapter/1")
+    XCTAssertEqual(partRequests.count, 1)
+  }
+
+  func testMultipartChapterDeduplicatesAtPlayerPrecisionBeforeAddingPartStart() async throws {
+    configureMultipart()
+    PlaybackURLProtocol.stub.configure {
+      $0.additionalParts["\(Self.lan)|m1"] = Self.embyEpisodes(#"""
+        {"Id":"cd2","Type":"Video","RunTimeTicks":900000000,"Chapters":[
+          {"Name":"开场","StartPositionTicks":1},{"Name":"重复","StartPositionTicks":9},
+          {"Name":"转折","StartPositionTicks":320000000},{"Name":"重复","StartPositionTicks":320000001},
+          {"StartPositionTicks":400000000}]}
+        """#)
+    }
+    let coordinator = makeCoordinator(makeService())
+    let (screen, _) = try await readyPartScreen(coordinator)
+    defer { screen.stop() }
+    let cards = screen.chapters.loaded
+    XCTAssertEqual(cards.map(\.displayTitle), ["章节 1 · 分段 1", "开场 · 分段 2", "转折 · 分段 2", "章节 4 · 分段 2"])
+    XCTAssertEqual(cards.map(\.localStart), [.zero, .zero, .seconds(32), .seconds(40)])
+    XCTAssertEqual(Set(cards.map(\.id)).count, cards.count)
+  }
+
+  func testMultipartChapterCannotOpenChangedSource() async throws {
+    configureMultipart()
+    PlaybackURLProtocol.stub.configure {
+      $0.additionalParts["\(Self.lan)|m1"] = Self.embyEpisodes(#"""
+        {"Id":"cd2","Type":"Video","RunTimeTicks":1199530000,
+         "MediaSources":[{"Id":"old","ItemId":"cd2","Chapters":[
+          {"StartPositionTicks":0,"Name":"上"},{"StartPositionTicks":340000000,"Name":"下"}]}]}
+        """#)
+    }
+    let coordinator = makeCoordinator(makeService())
+    let (screen, _) = try await readyPartScreen(coordinator)
+    defer { screen.stop() }
+    let target = try XCTUnwrap(screen.chapters.loaded.last)
+    XCTAssertEqual(target.displayTitle, "下 · 分段 2")
+    let generation = screen.enginePlayer.generation
+    screen.selectChapter(target)
+    try await waitUntil { screen.commandError != nil }
+    XCTAssertEqual(screen.enginePlayer.generation, generation)
+    XCTAssertEqual(screen.session.playback.stream.item.id, "m1")
+    XCTAssertFalse(screen.isSeeking)
+    screen.selectPart("cd2")
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(screen.session.playback.stream.item.id, "cd2")
+    XCTAssertFalse(screen.chapters.loaded.contains { $0.chapterInfo.displayTitle == "下" })
+  }
+
   func testTimelineScrubAcrossPartsLoadsOnlyOnCommitAndReportsLocalTime() async throws {
     configureMultipart(secondSeconds: 81)
     let coordinator = makeCoordinator(makeService())
@@ -25803,9 +26321,13 @@ extension PlaybackCoordinatorTests {
       $0.additionalParts["\(Self.lan)|m1"] = Self.embyEpisodes(#"{"Id":"cd2","Type":"Video"}"#)
     }
     let coordinator = makeCoordinator(makeService())
-    let (screen, _) = try await readyPartScreen(coordinator)
+    let (screen, engine) = try await readyPartScreen(coordinator)
     defer { screen.stop() }
     XCTAssertNil(screen.timeline)
+    engine.publishChapters([.init(name: "甲", startSeconds: 0), .init(name: "乙", startSeconds: 50)])
+    try await waitUntil { screen.chapters.loaded.count == 2 }
+    XCTAssertEqual(screen.chapters.loaded.map(\.startSeconds), [.zero, .seconds(50)])
+    XCTAssertEqual(screen.chapters.loaded.map(\.displayTitle), ["甲 · 分段 1", "乙 · 分段 1"])
     XCTAssertEqual(screen.timelineRuntime, screen.runtime)
     XCTAssertEqual(screen.playbackItem?.parts.count, 2)
     screen.selectPart("cd2")
@@ -27320,7 +27842,7 @@ extension PlaybackCoordinatorTests {
     let request = try XCTUnwrap(partRequests.first)
     XCTAssertEqual(request.method, "GET")
     XCTAssertEqual(request.url.path, "/Videos/m1/AdditionalParts")
-    XCTAssertEqual(request.url.query, "UserId=u-admin")
+    XCTAssertEqual(request.url.query, "Fields=Chapters&UserId=u-admin")
     session.itemDidLoadForTesting()
     coordinator.endCurrentSession()
     await coordinator.reporterForTesting.waitForQueued()
@@ -30885,6 +31407,116 @@ extension PlaybackCoordinatorTests {
     let details = mpReads.filter { $0.url.lastPathComponent == "detail" }
     XCTAssertEqual(details.map { mpQuery($0)["itemid"] }, ["s1", "e1", "cd2"])
     coordinator.endCurrentSession()
+  }
+
+  func testMPMultipartChaptersReuseDetailsOfMatchingSourceAndResumeOnSecondPart() async throws {
+    let (coordinator, _, streams) = mpPlayback()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = """
+        {"item_id":"42","item_type":"Movie","title":"电影","played":true,"duration_ms":3600000,
+         "chapters":[{"title":"序","start_ms":0},{"title":"正篇","start_ms":1290000}],
+         "media_sources":[{"id":"main","duration_ms":3600000}],
+         "part_count":2,"parts":[{"index":1,"item_id":"42","media_source_id":"main"},
+         {"index":2,"item_id":"43","media_source_id":"partB"}]}
+        """
+      $0.browse["mp|detail|43"] = """
+        {"item_id":"43","item_type":"Video","title":"下","resume_position_ms":950000,"duration_ms":2000000,
+         "chapters":[{"title":"其他版本","start_ms":0},{"title":"不应出现","start_ms":600000}],
+         "media_sources":[{"id":"partA","duration_ms":1000000},{"id":"partB","duration_ms":2000000,
+         "chapters":[{"title":"章节 1","start_ms":0},{"title":"尾声","start_ms":801000}]}]}
+        """
+    }
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
+    let session = try XCTUnwrap(coordinator.session)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.finishReading(chapters: [])
+    try await waitUntil { screen.canSeek }
+    let panel = try XCTUnwrap(ShownChapters(screen).panel)
+    XCTAssertEqual(panel.chapters.map(\.displayTitle), ["序 · 分段 1", "正篇 · 分段 1", "章节 3 · 分段 2", "尾声 · 分段 2"])
+    XCTAssertEqual(panel.chapters.map(\.startSeconds), [.zero, .seconds(1290), .seconds(3600), .seconds(4401)])
+    XCTAssertEqual(streams.selected, ["mp|43|partB"])
+    XCTAssertEqual(mpReads.map { mpQuery($0)["itemid"] }, ["42", "43"])
+    screen.selectChapter(try XCTUnwrap(panel.chapters.first { $0.chapterInfo.displayTitle == "正篇" }))
+    try await waitUntil { session.playback.stream.item.id == "42" }
+    XCTAssertEqual(session.startSeconds, 1290)
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.finishReading(chapters: [])
+    try await waitUntil { screen.canSeek }
+    XCTAssertEqual(screen.chapters.loaded.map(\.displayTitle), ["序 · 分段 1", "正篇 · 分段 1", "章节 3 · 分段 2", "尾声 · 分段 2"])
+    screen.selectChapter(try XCTUnwrap(screen.chapters.loaded.last))
+    try await waitUntil { session.playback.stream.item.id == "43" }
+    XCTAssertEqual(session.startSeconds, 801)
+    XCTAssertEqual(streams.selected, ["mp|43|partB", "mp|42|main", "mp|43|partB"])
+  }
+
+  func testMPMultipartReturnAndRetryKeepMeasuredChaptersOnlyForSameFiles() async throws {
+    var now = Date()
+    let (coordinator, _, _) = mpPlayback(now: { now })
+    coordinator.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
+    func configure(secondSource: String) {
+      PlaybackURLProtocol.stub.configure {
+        $0.browse["mp|stream-info|42|main"] = Self.manifest(source: "main")
+        $0.browse["mp|stream-info|43|partB"] = Self.manifest("43", source: "partB", chapters: """
+          {"start_ms":0,"image_url":"http://internal/api/v1/mediaserver/chapter-image?server=mp&itemid=43&index=0"}
+          """)
+        $0.browse["mp|detail|42"] = """
+          {"item_id":"42","item_type":"Movie","title":"电影","played":true,"duration_ms":3600000,
+           "media_sources":[{"id":"main","duration_ms":3600000}],
+           "part_count":2,"parts":[{"index":1,"item_id":"42","media_source_id":"main"},
+           {"index":2,"item_id":"43","media_source_id":"\(secondSource)"}]}
+          """
+        $0.browse["mp|detail|43"] = """
+          {"item_id":"43","item_type":"Video","title":"下","resume_position_ms":950000,"duration_ms":2000000,
+           "media_sources":[{"id":"\(secondSource)","duration_ms":2000000}]}
+          """
+      }
+    }
+    configure(secondSource: "partB")
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
+    let session = try XCTUnwrap(coordinator.session)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.duration = 2400
+    engine.finishReading(chapters: [.init(name: "下篇", startSeconds: 0), .init(name: "尾声", startSeconds: 2100)])
+    try await waitUntil { screen.canSeek && screen.chapters.loaded.last?.chapterInfo.displayTitle == "尾声" }
+    now += MoviePilotMediaClient.detailTTL + 1
+    screen.selectChapter(try XCTUnwrap(screen.chapters.loaded.first))
+    try await waitUntil { session.playback.stream.item.id == "42" }
+    func readyFirstFile() async throws {
+      try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+      await session.partLoad?.value
+      engine.duration = 3600
+      engine.finishReading(chapters: [])
+      engine.hasFirstFrame = true
+      try await waitUntil { screen.canSeek && screen.enginePlayer.firstFrameAt != nil }
+      XCTAssertEqual(session.item.parts.map(\.id), ["42", "43"])
+    }
+    for replaceFile in [false, true] {
+      try await readyFirstFile()
+      XCTAssertEqual(mpReads.filter { mpQuery($0)["itemid"] == "43" }.count, 1)
+      XCTAssertEqual(session.item.parts.last?.runtimeSeconds, 2400)
+      let preview = session.item.parts.last?.chapterPreview
+      XCTAssertEqual(preview?.server.first?.imageURL?.lastPathComponent, "chapter-image")
+      XCTAssertEqual(screen.chapters.loaded.last?.chapterInfo.displayTitle, "尾声")
+      XCTAssertEqual(screen.chapters.loaded.last?.startSeconds, .seconds(5700))
+      session.handleCurrent(.positionConfirmed(61, isPlaying: true))
+      session.handleCurrent(.positionConfirmed(65, isPlaying: true))
+      session.handleCurrent(.failed(.init(kind: "vodSourceFailed", message: "")))
+      try await waitUntil { screen.interruptionMessage != nil }
+      now += MoviePilotMediaClient.detailTTL + 1
+      if replaceFile { configure(secondSource: "replacement") }
+      screen.retryPlayback()
+      await coordinator.switchTaskForTesting?.value
+      XCTAssertEqual(session.startSeconds, 65)
+    }
+    try await readyFirstFile()
+    XCTAssertEqual(mpReads.filter { mpQuery($0)["itemid"] == "43" }.count, 2)
+    XCTAssertEqual(session.item.parts.last?.chapterPreview?.sourceID, "replacement")
+    XCTAssertEqual(session.item.parts.last?.runtimeSeconds, 2000)
+    XCTAssertFalse(screen.chapters.loaded.contains { $0.chapterInfo.displayTitle == "尾声" })
   }
 
   func testMPMultipartResumesOnlySecondFileWithItsOwnSource() async throws {

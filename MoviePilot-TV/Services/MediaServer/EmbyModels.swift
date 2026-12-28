@@ -559,15 +559,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
       try? container.decodeIfPresent(Int.self, forKey: .defaultAudioStreamIndex))
     // 字幕默认轨保留原始值：nil = 服务器没给，-1 = 服务器表示关闭字幕，>=0 = 流序号。
     defaultSubtitleStreamIndex = try? container.decodeIfPresent(Int.self, forKey: .defaultSubtitleStreamIndex)
-    // 没有 `ChapterIndex` 时截图序号按服务器列表里的位置，要在丢掉读不出的条目之前记下。
-    let chapters = try? container.decodeIfPresent([LossyDecodable<EmbyChapter>].self, forKey: .chapters)
-    self.chapters = (chapters ?? []).enumerated().compactMap { offset, entry in
-      entry.value.map { chapter in
-        var chapter = chapter
-        chapter.chapterIndex = chapter.chapterIndex ?? offset
-        return chapter
-      }
-    }
+    chapters = EmbyChapter.decodeList(in: container, forKey: .chapters)
   }
 
   var isISO: Bool { ServerMediaSource.discImageFormat(container) != nil }
@@ -599,7 +591,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
       isRemote: isRemote,
       supportsDirectPlay: supportsDirectPlay,
       runtimeSeconds: runTimeTicks.map(EmbyTicks.seconds), fileSize: size,
-      chapters: serverChapters(itemID: ownerID, image: chapterImage),
+      chapters: EmbyChapter.serverChapters(chapters, itemID: ownerID, image: chapterImage),
       markers: markers,
       streams: mediaStreams.map {
         ServerStream(index: $0.index, type: $0.streamType, isExternal: $0.isExternal == true)
@@ -681,18 +673,6 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
       default:
         return nil
       }
-    }
-  }
-
-  /// 只取普通章节。Emby 把片头、片尾检测的标记（`IntroStart`、`CreditsStart` 等）也放在章节列表里，它们不是章节。
-  private func serverChapters(itemID: String?, image: ((String, Int, String) -> URL?)?) -> [ServerChapter] {
-    chapters.compactMap { chapter in
-      guard chapter.markerType == nil || chapter.markerType == "Chapter", let ticks = chapter.startPositionTicks
-      else { return nil }
-      let imageURL = trimmedNonEmpty([chapter.imageTag]).flatMap { tag in
-        itemID.flatMap { id in chapter.chapterIndex.flatMap { image?(id, $0, tag) } }
-      }
-      return ServerChapter(name: chapter.name, startSeconds: EmbyTicks.seconds(ticks), imageURL: imageURL)
     }
   }
 }
@@ -786,6 +766,68 @@ nonisolated struct EmbyChapter: Decodable, Sendable, Equatable {
     markerType = try? container.decodeIfPresent(String.self, forKey: .markerType)
     chapterIndex = try? container.decodeIfPresent(Int.self, forKey: .chapterIndex)
     imageTag = try? container.decodeIfPresent(String.self, forKey: .imageTag)
+  }
+
+  static func decodeList<Key>(in container: KeyedDecodingContainer<Key>, forKey key: Key) -> [EmbyChapter] {
+    // 没有 `ChapterIndex` 时截图序号按服务器列表里的位置，要在丢掉读不出的条目之前记下。
+    let chapters = try? container.decodeIfPresent([LossyDecodable<EmbyChapter>].self, forKey: key)
+    return (chapters ?? []).enumerated().compactMap { offset, entry in
+      entry.value.map { chapter in
+        var chapter = chapter
+        chapter.chapterIndex = chapter.chapterIndex ?? offset
+        return chapter
+      }
+    }
+  }
+
+  /// 只取普通章节。Emby 把片头、片尾检测的标记（`IntroStart`、`CreditsStart` 等）也放在章节列表里，它们不是章节。
+  static func serverChapters(_ chapters: [EmbyChapter], itemID: String?, image: ((String, Int, String) -> URL?)?) -> [ServerChapter] {
+    chapters.compactMap { chapter in
+      guard chapter.markerType == nil || chapter.markerType == "Chapter", let ticks = chapter.startPositionTicks
+      else { return nil }
+      let imageURL = trimmedNonEmpty([chapter.imageTag]).flatMap { tag in
+        itemID.flatMap { id in chapter.chapterIndex.flatMap { image?(id, $0, tag) } }
+      }
+      return ServerChapter(name: chapter.name, startSeconds: EmbyTicks.seconds(ticks), imageURL: imageURL)
+    }
+  }
+}
+
+/// 只有分卷响应需要条目级章节。一个条目含有多个片源时，不能预判实际取流会选中哪一个。
+nonisolated struct EmbyAdditionalPart: Decodable, Sendable {
+  let item: EmbyItem
+  private var sourceChapters: [EmbyChapter] = []
+  private var itemChapters: [EmbyChapter] = []
+  private var sourceID: String?
+
+  private enum CodingKeys: String, CodingKey {
+    case chapters = "Chapters"
+    case sources = "MediaSources"
+    case count = "MediaSourceCount"
+  }
+
+  init(from decoder: Decoder) throws {
+    item = try EmbyItem(from: decoder)
+    let fields = try decoder.container(keyedBy: CodingKeys.self)
+    if let count = try? fields.decode(Int.self, forKey: .count), count > 1 { return }
+    guard let sources = try? (fields.decodeIfPresent([EmbyMediaSource].self, forKey: .sources) ?? []),
+      sources.count <= 1 else { return }
+    if let source = sources.first {
+      guard source.itemID == nil || source.itemID == item.id else { return }
+      sourceID = source.id.nilIfBlank
+      sourceChapters = source.chapters
+    }
+    itemChapters = EmbyChapter.decodeList(in: fields, forKey: .chapters)
+  }
+
+  func part(usesUserData: Bool, image: @escaping (String, Int, String) -> URL?) -> PlaybackPart {
+    var result = PlaybackPart(item.serverItem(usesUserData: usesUserData))
+    let source = EmbyChapter.serverChapters(sourceChapters, itemID: item.id, image: image)
+    let chapters = PlaybackChapters.preferredServerList(source, duration: result.runtimeSeconds) {
+      EmbyChapter.serverChapters(itemChapters, itemID: item.id, image: image)
+    }
+    result.chapterPreview = .init(sourceID: sourceID, server: chapters)
+    return result
   }
 }
 

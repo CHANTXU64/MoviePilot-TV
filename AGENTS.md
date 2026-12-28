@@ -83,7 +83,7 @@
 | 场景 | 命令 |
 | --- | --- |
 | 日常修改、提交（commit） | `python3 scripts/test-tvos.py`（单版本 Debug 构建，不跑测试）；需要定向回归时加 `--only-testing <用例或套件>` |
-| `develop` 线：在 `develop` 上、从 `develop` 拉出的分支、目标是 `develop` 的 PR，以及它们的后续修复 | Commit、Push、开 PR 都只跑上一行的单版本构建，按需加 `--only-testing`；不跑 `--full`，即使改动涉及渲染、布局、调度、播放或系统版本门禁也不跑三版本矩阵，覆盖下面几行 |
+| `develop` 线：在 `develop` 上、从 `develop` 拉出的分支、目标是 `develop` 的 PR，以及它们的后续修复 | 接手、Commit、Push 或开 PR 时，已有提交说明或会话记录写明该改动跑过测试，就不再重复构建或测试。未验证的改动只跑上一行的单版本构建，按需加 `--only-testing`。不跑 `--full` 或三版本矩阵，覆盖下面几行 |
 | 用户明确说 Push（`develop` 线之外） | `python3 scripts/test-tvos.py --full --runtime 27.2`（单版本全套，与 CI 相同） |
 | 同一分支后续 Push，没改 Top Shelf（`TopShelfShared/`、`MoviePilot-TV-TopShelf/`、`TopShelf*`） | 上一条加 `--skip-top-shelf`；只登记兼容版本的分支第一次 Push 也可以用 |
 | 改动涉及渲染、布局、调度、播放或系统版本门禁 | `python3 scripts/test-tvos.py --full`（tvOS 18.5、26.5、最新 27.x 三版本矩阵，不接受 `--skip-top-shelf`） |

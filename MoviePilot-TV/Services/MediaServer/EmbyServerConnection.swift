@@ -155,7 +155,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   func additionalParts(itemID: String, sourceID: String?) async throws -> [PlaybackPart] {
     try await perform(.readItem) {
       try await client.additionalParts(itemID: itemID, userID: userID)
-    }.map { PlaybackPart($0.serverItem(usesUserData: usesUserData)) }
+    }.map { $0.part(usesUserData: usesUserData, image: chapterImageURL) }
   }
 
   func items(ids: [String]) async throws -> [ServerMediaItem] {
@@ -248,7 +248,8 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     selection: EmbyDirectPlay.Selection, preference: PlaybackVersionPolicy.Preference
   ) -> PlaybackSelection {
     let version = PlaybackVersion(
-      item: item, sources: sources, choice: selection.choice, preference: preference, firstFile: .primary)
+      item: item, sources: sources, choice: selection.choice, preference: preference, firstFile: .primary,
+      hasSingleSource: info.hasSingleSource)
     let playSessionID = info.playSessionID
     return PlaybackSelection(version: version) {
       let streamURL = try await perform(.readPlaybackInfo) {

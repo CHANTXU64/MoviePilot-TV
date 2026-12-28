@@ -197,14 +197,15 @@ struct EmbyClient {
   }
 
   /// 分段列表必须完整，跳过无法解码的项会改变后续段的位置。
-  func additionalParts(itemID: String, userID: String) async throws -> [EmbyItem] {
+  func additionalParts(itemID: String, userID: String) async throws -> [EmbyAdditionalPart] {
     let data = try await send(
-      url(["Videos", itemID, "AdditionalParts"], query: ["UserId": userID]), timeout: Self.quickTimeout)
+      url(["Videos", itemID, "AdditionalParts"], query: ["UserId": userID, "Fields": "Chapters"]),
+      timeout: Self.quickTimeout)
     return try await Self.decode(AdditionalParts.self, from: data).items
   }
 
   nonisolated private struct AdditionalParts: Decodable, Sendable {
-    let items: [EmbyItem]
+    let items: [EmbyAdditionalPart]
     enum CodingKeys: String, CodingKey { case items = "Items" }
   }
 
