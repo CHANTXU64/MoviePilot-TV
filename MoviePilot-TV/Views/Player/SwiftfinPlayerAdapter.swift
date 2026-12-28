@@ -565,8 +565,8 @@ final class MediaSession {
     item.versionID = session.playback.versionSource.id
     item.activePartIndex = session.playback.partIndex
     playbackItem = item
-    // 同一文件原位重试时，没写进记忆的选择（花絮）也保留。
-    videoScale = session.rememberedVideoScale ?? (previous == nil ? .original : videoScale)
+    // 同一文件原位重试时不动，没写进记忆的选择（花絮、光盘副标题）也保留。
+    if previous == nil { videoScale = session.rememberedVideoScale ?? .original }
     segments.prepare(self)
 
     updateQueue()

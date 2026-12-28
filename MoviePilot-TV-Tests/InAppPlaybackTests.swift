@@ -8540,8 +8540,13 @@ final class PlaybackCoordinatorTests: XCTestCase {
     }
     let service = makeService()
     let store = PlaybackVersionStore(profile: service.profileKey)
+    let trackStore = TrackMemoryStore(profile: service.profileKey)
     store.clear()
-    defer { store.clear() }
+    trackStore.clear()
+    defer {
+      store.clear()
+      trackStore.clear()
+    }
     let coordinator = makeCoordinator(service)
     let session = try await startEpisodeSession(coordinator, playbackInfo: info("initial"))
     let (screen, engine) = partScreen(coordinator, session)
@@ -8551,6 +8556,8 @@ final class PlaybackCoordinatorTests: XCTestCase {
     engine.selectedDiscTitleID = 0
     engine.finishReading(chapters: [])
     try await waitUntil { screen.canControlPlayback }
+    await session.episodeContextLoad?.value
+    screen.selectVideoScale(.crop)
     session.handleCurrent(.positionConfirmed(2700, isPlaying: true))
     screen.selectDiscTitle(1)
     try await engine.waitUntilEngineTakesOver(player)
@@ -8559,6 +8566,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     // 同盘重载保留正片的 loadReturnedAt，等副标题完成本轮选轨才会接收新时钟。
     try await waitUntil { player.isPlaybackReady && player.reportedTracks.subtitle == -1 }
     player.clockDidChange(87, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+    screen.selectVideoScale(.stretch)
     for id in ["second", "third"] {
       session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "")))
       XCTAssertEqual(session.interruption?.position, 87)
@@ -8568,6 +8576,8 @@ final class PlaybackCoordinatorTests: XCTestCase {
       await coordinator.switchTaskForTesting?.value
       XCTAssertEqual(player.loadedPayload?.discTitle, .id(1))
       XCTAssertEqual(player.loadedStartTime, 87)
+      XCTAssertEqual(session.rememberedVideoScale, .crop)
+      XCTAssertEqual(screen.videoScale, .stretch, "重试后仍是副标题里临时选的比例")
       try await engine.waitUntilEngineTakesOver(player)
     }
     engine.discTitles = [.init(id: 0, durationSeconds: 7200), .init(id: 1, durationSeconds: 300)]
@@ -8587,6 +8597,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     } else {
       screen.selectDiscTitle(0)
     }
+    XCTAssertEqual(screen.videoScale, .crop, "回到正片或换版本恢复这部片的选择")
     XCTAssertEqual(player.loadedStartTime, 2700)
     try await engine.waitUntilEngineTakesOver(player)
     engine.selectedDiscTitleID = 0
