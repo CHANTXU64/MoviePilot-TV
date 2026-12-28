@@ -464,7 +464,8 @@ protocol PlaybackRouteCredentials: AnyObject {
   var isReady: Bool { get }
   var needsRenewal: Bool { get }
   func beforeResume() async
-  func refused(_ status: Int)
+  /// 旧头的迟到响应只等已经在进行的恢复，不可质询新凭据。
+  @discardableResult func refused(_ status: Int, forCurrentHeaders: Bool) -> Task<Void, Never>?
   func stop()
 }
 

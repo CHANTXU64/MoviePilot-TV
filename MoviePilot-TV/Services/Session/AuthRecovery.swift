@@ -148,6 +148,28 @@ final class AuthRecovery {
 
   func waitForRenewal() async throws -> Token? { try await login?.value() }
 
+  /// 只跟随会话已经发起或排定的凭据恢复。截止时间限制加入下一轮，不中止其他请求共享的认证。
+  func waitForPendingAuthentication(until deadline: Date) async {
+    while !Task.isCancelled, deadline > Date() {
+      if let authentication {
+        _ = try? await authentication.value()
+      } else if let login {
+        _ = try? await login.value()
+      } else if let retry = bearer.retry, retry.timeIntervalSince(now) < deadline.timeIntervalSinceNow {
+        // 独立补查在途时，schedule() 要等它结束才能安装已经排定的认证重试。
+        if let checking {
+          _ = try? await checking.attempt.value()
+        } else if let scheduled {
+          await scheduled.value
+        } else {
+          return
+        }
+      } else {
+        return
+      }
+    }
+  }
+
   /// 并发调用共享密码请求。登录的提交与密码、MFA 拒绝均由同一候选编号裁决。
   func renew() async throws -> Token {
     try Task.checkCancellation()

@@ -1124,9 +1124,11 @@ final class APIRequestRedirectTests: XCTestCase {
     let hops = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
     XCTAssertEqual(hops.count, 2)
     XCTAssertEqual(hops.compactMap { $0.value(forHTTPHeaderField: "Cookie") }, ["front=first", "front=second"])
-    XCTAssertEqual(hops.first?.timeoutInterval, 30)
     XCTAssertEqual(hops.first?.cachePolicy, .reloadIgnoringLocalCacheData)
     for hop in hops {
+      XCTAssertEqual(hop.timeoutInterval, 90)
+      XCTAssertNil(hop.value(forHTTPHeaderField: "Range"))
+      XCTAssertNil(hop.value(forHTTPHeaderField: "If-Range"))
       XCTAssertEqual(hop.value(forHTTPHeaderField: "Accept"), "*/*")
       XCTAssertEqual(hop.value(forHTTPHeaderField: "Authorization"), "Bearer session-token")
     }

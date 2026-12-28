@@ -9,7 +9,7 @@ final class MoviePilotResourceCookieKeeper: PlaybackRouteCredentials {
   private let url: URL
   private var vault: ResourceCookieVault
   private var request: ResourceCookieVault.Request
-  private var timer: Task<Void, Never>?
+  private var timer: (due: Date, task: Task<Void, Never>)?
   private var challenge: Task<Void, Never>?
   private var observation: AnyCancellable?
   #if TESTING
@@ -54,25 +54,51 @@ final class MoviePilotResourceCookieKeeper: PlaybackRouteCredentials {
   }
 
   private func schedule(recheckingAt retry: Date? = nil) {
-    timer?.cancel()
+    timer?.task.cancel()
+    timer = nil
     guard !vault.isRevoked else { return }
     // 换票后旧保管库已撤销。新保管库缺少资源令牌时，立即向会话层申请一次。
     guard let due = retry ?? (request.hasResource ? request.renewalDate : Date()) else { return }
-    timer = Task { [weak self] in
+    timer = (due, Task { [weak self] in
       let delay = max(0, due.timeIntervalSinceNow)
       guard (try? await Task.sleep(for: .seconds(min(delay, 86400)))) != nil else { return }
       guard due <= Date() else { self?.schedule(recheckingAt: retry); return }
       await self?.renew(background: true, canRecheck: retry == nil)
-    }
+    })
   }
 
   /// 只有原站拒绝当前请求头才探测凭据。403 是业务拒绝。
-  func refused(_ status: Int) {
-    guard status == 401, observation != nil, challenge == nil else { return }
+  @discardableResult func refused(_ status: Int, forCurrentHeaders: Bool = true) -> Task<Void, Never>? {
+    guard status == 401, observation != nil else { return nil }
+    if let challenge { return challenge }
+    let original = vault
+    let sent = request
     challenge = Task { [weak self] in
-      await self?.renew(background: false)
-      self?.challenge = nil
+      guard let self else { return }
+      defer { challenge = nil }
+      guard isActive, let api = scope.apiService else { return }
+      let deadline = Date().addingTimeInterval(MediaServerHTTP.videoAuthorizationTimeout)
+      if forCurrentHeaders, original === vault, request.matchesResources(of: sent) {
+        await renew(background: false)
+      }
+      guard isActive else { return }
+      // 新 Cookie 可能已经入库，而变更通知还在主线程排队。先交付新头，再唤醒读取器。
+      if sent.hasNewCredential(in: api.requestCookieVault) {
+        observe(api.requestCookieVault)
+        return
+      }
+      await api.authRecovery.waitForPendingAuthentication(until: deadline)
+      guard isActive else { return }
+      observe(api.requestCookieVault)
+      // 换票成功但新保管库仍空时，等已经发起的即时补签。同库未发令牌时不等 30 秒后的例行补查。
+      if !isReady, let timer, timer.due <= Date() {
+        await timer.task.value
+        guard isActive else { return }
+        await api.authRecovery.waitForPendingAuthentication(until: deadline)
+        if isActive { observe(api.requestCookieVault) }
+      }
     }
+    return challenge
   }
 
   var needsRenewal: Bool {
@@ -110,7 +136,7 @@ final class MoviePilotResourceCookieKeeper: PlaybackRouteCredentials {
   func stop() {
     onChange = nil
     observation = nil
-    timer?.cancel()
+    timer?.task.cancel()
     challenge?.cancel()
   }
 }

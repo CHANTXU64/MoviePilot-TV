@@ -126,6 +126,8 @@ nonisolated enum PlaybackDevice {
 nonisolated enum MediaServerHTTP {
   /// 探测地址、用缓存连接发出的第一个请求所用的超时：地址失效时尽快改用其他地址，不等普通请求的 15 秒。
   static let quickTimeout: TimeInterval = 3
+  /// 原站视频 401 的总等待上限，涵盖资源探测、会话重试和必要的重新登录。
+  static let videoAuthorizationTimeout: TimeInterval = 20
   /// 内网、外网地址都连通时，排在前面的（内网）可以晚到这么久仍被选中（见 `PreferredReachability`）。
   static let preferredAddressGrace: Duration = .milliseconds(500)
 

@@ -32655,6 +32655,90 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(store.memory(for: session.trackKey).subtitle, .off)
   }
 
+  func testMPDynamicHLSTextRetriesAfterDecodeFailureAndInterruptedSelection() async throws {
+    let (coordinator, _) = mpStreaming()
+    let connection = try await mpConnection(coordinator)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest(
+        routes: #"{"kind":"strm_direct","url":"https://files/movie.m3u8"}"#,
+        subtitles: ["first.srt", "second.srt"].map(Self.sidecar).joined(separator: ","))
+      $0.subtitleBytes = Data("invalid".utf8)
+    }
+    let stream = try await connection.prepareStream(for: .init(id: "42", kind: .movie), version: .automatic)
+    let payload = stream.primary.payload
+    let signals = EngineSignalsStandIn()
+    var playback = signals.signals
+    playback.activeSubtitleTrackIndex = nil // 视频用 HLS 信号，动态轨的选择与解码交给真实引擎。
+    let player = AetherPlayer(signalsForTesting: playback, openStream: signals.openStream)
+    defer { player.stop() }
+    player.subtitleFiles = PlaybackSubtitleFiles(connection: connection, tracks: payload.externalSubtitles)
+    var selection = TrackSelectionPolicy()
+    selection.settings.mode = .off
+    player.load(payload, startTime: nil, selection: selection)
+    try await signals.waitUntilEngineTakesOver(player)
+    signals.becomeReadyPaused()
+    signals.settleRoute(chapters: [], route: .remoteBypass)
+    try await waitUntil { player.isPlaybackReady && player.subtitleTracks.filter(\.isExternal).count == 2 }
+    let tracks = player.subtitleTracks.filter(\.isExternal)
+    let first = try XCTUnwrap(tracks.first).id
+    let second = try XCTUnwrap(tracks.last).id
+    player.selectSubtitleTrack(first)
+    try await waitUntil { player.subtitleSelectionFailure != nil }
+    XCTAssertNil(player.selectedSubtitleTrackID)
+    PlaybackURLProtocol.stub.configure { $0.subtitleBytes = Data("1\n00:00:00,000 --> 00:01:00,000\n成功\n".utf8) }
+    player.selectSubtitleTrack(first)
+    try await waitUntil { player.selectedSubtitleTrackID == first }
+    let prior = player.subtitleSelectionFailure
+    PlaybackURLProtocol.stub.configure { $0.subtitleBytes = Data("invalid".utf8) }
+    player.selectSubtitleTrack(second)
+    try await waitUntil { player.subtitleSelectionFailure != prior && player.selectedSubtitleTrackID == first }
+    XCTAssertEqual(player.lastConfirmedSubtitleTrackID, first)
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.lastPathComponent == "stream-subtitle" }.count, 3)
+
+    // 同一主线程轮次中撤销已经验证过的轨道重解码，仍须复用已知正常的文件。
+    player.selectSubtitleTrack(nil)
+    player.selectSubtitleTrack(first)
+    player.selectSubtitleTrack(nil)
+    player.selectSubtitleTrack(first)
+    try await waitUntil { player.selectedSubtitleTrackID == first }
+    let failure = player.subtitleSelectionFailure
+
+    // 第二条首次下载完成、引擎开始解码，下一轮主线程立即改选。旧解码不能写回或留下坏缓存。
+    player.selectSubtitleTrack(second)
+    let switched = expectation(description: "解码期间改选")
+    withObservationTracking {
+      _ = player.loadingSubtitleTrackID
+    } onChange: {
+      DispatchQueue.main.async {
+        XCTAssertEqual(player.loadingSubtitleTrackID, second)
+        player.selectSubtitleTrack(first)
+        switched.fulfill()
+      }
+    }
+    await fulfillment(of: [switched], timeout: 2)
+    try await waitUntil { player.selectedSubtitleTrackID == first }
+    XCTAssertEqual(player.subtitleSelectionFailure, failure)
+    PlaybackURLProtocol.stub.configure { $0.subtitleBytes = Data("1\n00:00:00,000 --> 00:01:00,000\n更新\n".utf8) }
+    player.selectSubtitleTrack(second)
+    try await waitUntil { player.selectedSubtitleTrackID == second }
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.lastPathComponent == "stream-subtitle" }.count, 5)
+  }
+
+  func testMPLargeTextSubtitleUsesWholeFileRequest() async throws {
+    let (coordinator, api) = mpStreaming()
+    let connection = try await mpConnection(coordinator)
+    let url = try XCTUnwrap(URL(string: api.baseURL + "/api/v1/mediaserver/stream-subtitle?subtitle_id=large.ass"))
+    let track = ExternalSubtitle(url: url, formatHint: "ass", delivery: .download(id: "large.ass"))
+    let files = PlaybackSubtitleFiles(connection: connection, tracks: [track])
+    defer { files.close() }
+    var data = Data("[Script Info]\n[Fonts]\nfontname: heavy.ttf\n".utf8)
+    data.append(Data(repeating: 65, count: 17 * 1024 * 1024))
+    PlaybackURLProtocol.stub.configure { $0.subtitleBytes = data }
+    let file = try await files.localFile(for: track)
+    XCTAssertEqual(try Data(contentsOf: file), data)
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path == url.path }.count, 1)
+  }
+
   func testMPSubtitleDownloadsOnlySelectedTrackUnderCurrentCredentialAndCleansUp() async throws {
     let (coordinator, api) = mpStreaming()
     let connection = try await mpConnection(coordinator)
@@ -32744,6 +32828,23 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(downloads().count, 4, "损坏的文件不能缓存")
     XCTAssertEqual(player.selectedSubtitleTrackID, second.id)
     XCTAssertEqual(store.memory(for: session.trackKey), memory)
+
+    let failedText = player.subtitleSelectionFailure
+    let textID = try XCTUnwrap(tracks.first).id
+    PlaybackURLProtocol.stub.configure { $0.subtitleBytes = Data("no subtitle cues".utf8) }
+    player.selectSubtitleTrack(textID)
+    try await waitUntil {
+      player.subtitleSelectionFailure != failedText && player.selectedSubtitleTrackID == second.id
+    }
+    XCTAssertEqual(player.reportedTracks.subtitle, 17)
+    XCTAssertEqual(store.memory(for: session.trackKey), memory)
+    PlaybackURLProtocol.stub.configure { $0.subtitleBytes = Data("1\n00:00:00,000 --> 00:01:00,000\n重试成功\n".utf8) }
+    player.selectSubtitleTrack(textID)
+    try await waitUntil { player.selectedSubtitleTrackID == textID && player.subtitles.snapshot?.text == "重试成功" }
+    XCTAssertEqual(downloads().count, 6)
+    XCTAssertEqual(player.reportedTracks.subtitle, 9)
+    XCTAssertEqual(player.subtitleTracks.filter(\.isExternal).count, 3)
+    XCTAssertEqual(player.generation, generation)
     session.stop()
     PlaybackURLProtocol.stub.configure {
       $0.subtitleBytes = nil
@@ -32775,7 +32876,10 @@ extension PlaybackCoordinatorTests {
       rotate("resumed")
     }
 
-    func refused(_ status: Int) { refusals.append(status) }
+    func refused(_ status: Int, forCurrentHeaders: Bool) -> Task<Void, Never>? {
+      if forCurrentHeaders { refusals.append(status) }
+      return nil
+    }
     func stop() { isActive = false }
 
     func rotate(_ value: String) {

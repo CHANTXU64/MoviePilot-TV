@@ -1,6 +1,7 @@
 import AetherEngine
 import Combine
 import Kingfisher
+import Network
 import UIKit
 import XCTest
 
@@ -5453,8 +5454,10 @@ extension SessionAccountOwnershipTests {
     XCTAssertTrue(keeper.requestCookieVault === old)
     XCTAssertFalse(keeper.needsRenewal)
     XCTAssertTrue(headers.isEmpty)
+    let late = try XCTUnwrap(keeper.refused(401, forCurrentHeaders: false))
     try issue(resourceCookie("same-bearer"), to: old)
-    try await waitForState { headers.count == 1 }
+    await late.value
+    XCTAssertEqual(headers.count, 1, "迟到的 401 结束前要先把新头交给读取器")
     XCTAssertTrue(headers.last?["Cookie"]?.contains("front=proxy") == true)
     XCTAssertTrue(headers.last?["Cookie"]?.contains(self.resourceCookie("same-bearer")) == true)
     await stub.setResourceCookie(resourceCookie("new"))
@@ -5599,6 +5602,83 @@ extension SessionAccountOwnershipTests {
     XCTAssertEqual(updates.last?["Cookie"], resourceCookie("recovered"))
     let probes = await count("/user/current")
     XCTAssertEqual(probes, 2)
+  }
+
+  func testPlaybackReaderWaitsForSessionRetryAfterTemporaryProbeFailure() async throws {
+    try await checkPlaybackReaderRetry(issueCookie: true)
+  }
+
+  func testPlaybackReaderStopsWhenSessionRetryHasNoFreshCookie() async throws {
+    try await checkPlaybackReaderRetry(issueCookie: false)
+  }
+
+  private func checkPlaybackReaderRetry(issueCookie: Bool) async throws {
+    await configure()
+    await stub.setResourceCookie(resourceCookie("old"))
+    let manager = launch()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let api = manager.current
+    var now = Date()
+    api.authRecovery.nowForTesting = { now }
+    api.authenticationRetryDelaysForTesting = [0.2]
+    let url = try XCTUnwrap(URL(string: server + "/api/v1/mediaserver/stream"))
+    let keeper = try XCTUnwrap(MoviePilotResourceCookieKeeper(scope: PlaybackScope(apiService: api), url: url))
+    defer { keeper.stop() }
+    await stub.respond("/user/current", status: 503)
+    let fresh = resourceCookie("retried")
+    let fixture = try await PlaybackHTTPFixture.start { request in
+      guard request.contains(fresh) else {
+        return Data("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+      }
+      return Data("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/1\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx".utf8)
+    }
+    defer { fixture.cancel() }
+    let port = try XCTUnwrap(fixture.port)
+    let source = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port.rawValue)/stream"))
+    let reader = ProtectedVideoReader(url: source, headers: keeper.headers, probeDisc: false) { _ in
+      await keeper.refused(401)?.value
+    }
+    keeper.onChange = { [weak reader] in reader?.update(headers: $0) }
+    defer { reader.retire() }
+    let ended = expectation(description: "会话完成重试后不再等待")
+    let pending = Task.detached {
+      defer { ended.fulfill() }
+      var byte: UInt8 = 0
+      return reader.read(&byte, size: 1)
+    }
+    await stub.waitForRequest(path: "/api/v1/user/current")
+    try await waitForState { !api.authRecovery.isRecovering && api.isAuthenticationRetryScheduledForTesting }
+    await stub.respond("/user/current", json: #"{"id":1,"name":"test-user","permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#,
+      headers: issueCookie ? ["Set-Cookie": fresh + "; Path=/api/v1; HttpOnly"] : [:])
+    now.addTimeInterval(1)
+    await fulfillment(of: [ended], timeout: 3)
+    let count = await pending.value
+    XCTAssertEqual(count, issueCookie ? 1 : -1)
+    XCTAssertEqual(reader.failure?.underlyingCode, issueCookie ? nil : 401)
+    let probes = await self.count("/user/current")
+    XCTAssertEqual(probes, 2)
+  }
+
+  func testPlaybackMissingCookieDoesNotWaitForRoutineRecheck() async throws {
+    let manager = try await login()
+    let api = manager.current
+    let url = try XCTUnwrap(URL(string: server + "/api/v1/mediaserver/stream"))
+    await stub.holdNext("/user/current")
+    let keeper = try XCTUnwrap(MoviePilotResourceCookieKeeper(scope: PlaybackScope(apiService: api), url: url))
+    defer { keeper.stop() }
+    await stub.waitForRequest(path: "/api/v1/user/current")
+    let challenge = try XCTUnwrap(keeper.refused(401))
+    await waitForRecoveryCallers(2, on: api)
+    let ended = expectation(description: "成功探测后没有资源令牌，不等定时补查")
+    Task {
+      await challenge.value
+      ended.fulfill()
+    }
+    await stub.resumeHeld()
+    await fulfillment(of: [ended], timeout: 2)
+    XCTAssertFalse(keeper.isReady)
+    let attempts = await count("/user/current")
+    XCTAssertEqual(attempts, 1)
   }
 
   func testPlaybackCookieTimerSharesSessionRetryAfterTemporaryFailure() async throws {

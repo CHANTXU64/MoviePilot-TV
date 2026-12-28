@@ -1,4 +1,5 @@
 import CoreGraphics
+import CryptoKit
 import Foundation
 import SwiftLibass
 
@@ -72,6 +73,11 @@ final class ASSPlaybackRenderer {
   /// 已经加进 libass 的字体。引擎重建时会把 `fontAttachments` 清空再重发同一批字体，
   /// libass 的库不随引擎重建，所以只注入没见过的，避免 10–30MB 的字体重复复制。
   private var injectedFontSignatures: Set<String> = []
+  /// [Fonts] 的数据由 libass 从脚本头提取到库里，重建轨道时仍在。只记摘要，不额外保留大脚本。
+  private var extractedFontHeaders: Set<SHA256.Digest> = []
+  #if TESTING
+    var libraryForTesting: OpaquePointer { library }
+  #endif
   // libass 的句柄和 track 都只在主线程使用（播放界面和播放器都是主线程），不跨线程传递。
 
   /// 每次追加事件加一；播放界面据此让 libass 检查当前帧，暂停时新到的事件也能显示。
@@ -88,7 +94,6 @@ final class ASSPlaybackRenderer {
       Logger.warning("[Playback] libass 库初始化失败")
       return nil
     }
-    ass_set_extract_fonts(library, 1)
     guard let renderer = ass_renderer_init(library) else {
       Logger.warning("[Playback] libass 渲染器初始化失败")
       ass_library_done(library)
@@ -399,6 +404,10 @@ final class ASSPlaybackRenderer {
       text += "\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     }
     feed(text) { base, size in
+      var digest = SHA256()
+      digest.update(bufferPointer: UnsafeRawBufferPointer(start: base, count: Int(size)))
+      let extract = extractedFontHeaders.insert(digest.finalize()).inserted
+      ass_set_extract_fonts(library, extract ? 1 : 0)
       ass_process_codec_private(track, base, size)
     }
   }
