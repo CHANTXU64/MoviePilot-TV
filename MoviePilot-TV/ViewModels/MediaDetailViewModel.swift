@@ -2873,7 +2873,9 @@ class MediaDetailViewModel: ObservableObject {
         // 否则读取一直失败、通知又一直来时会一轮轮等下去。
         if retried { break }
         retried = true
-        if self.seriesProgressTask == loading { self.startWatchProgressLoad(target) }
+        if self.seriesProgressTask == loading {
+          self.startWatchProgressLoad(target, refreshingVisibleProgress: true)
+        }
       }
       guard !Task.isCancelled, !self.isPopped else { return nil }
       guard self.inAppPlaybackTarget == target else {

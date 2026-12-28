@@ -707,30 +707,35 @@ final class EpisodeResolver {
       return index.confirmed.values.contains { $0.contains { $0.id == watched.id } }
     }
 
-    // 本人看过、只有季集号和日期可核对的文件仍交给原有的续播判断，不能抢先发布。
-    private var hasWatchHistory: Bool {
-      guard let watched, case .loaded(let index) = lookup, !index.blocksContinuation,
-        !index.conflictingFileIDs.contains(watched.id) else { return false }
-      return reliable || index.numberMatches[watched.id]?.values.contains { !$0.requiresManualConfirmation } == true
+    enum History: Equatable {
+      case none
+      case selectable
+      case sameEpisode(Int)
     }
 
-    /// 不能仅凭时间把存在编号歧义、日期反证的记录提升为跨服续播依据。
-    private var comparableDate: Date? {
-      guard hasWatchHistory, let watched, case .loaded(let index) = lookup else { return nil }
-      if !reliable {
-        guard let matches = index.numberMatches[watched.id], matches.count == 1,
-          let match = matches.values.first, match.hasNoContraryEvidence, !match.numberingConflict else { return nil }
-      }
-      return watched.watchState.lastPlayedAt
+    /// 日期有反证时，原文件的续播点只能用于已经选定的同一集，不能跨服决定集号。
+    var history: History {
+      guard let watched else { return .none }
+      if reliable { return .selectable }
+      guard case .loaded(let index) = lookup, !index.blocksContinuation,
+        !index.conflictingFileIDs.contains(watched.id),
+        let matches = index.numberMatches[watched.id], matches.count == 1,
+        let (id, match) = matches.first, !match.numberingConflict, !match.requiresManualConfirmation
+      else { return .none }
+      return match.hasNoContraryEvidence ? .selectable : .sameEpisode(id)
     }
 
     func supersedes(
       _ other: SeriesResult, retaining visibleSource: PlaybackServer.Destination?, published: SeriesProgress?, earlier: Bool
     ) -> Bool {
-      if snapshot?.remembered != other.snapshot?.remembered { return snapshot?.remembered == true }
-      if hasWatchHistory != other.hasWatchHistory { return hasWatchHistory }
-      let date = comparableDate
-      let before = other.comparableDate
+      let hasWatchHistory = history == .selectable
+      let otherHasHistory = other.history == .selectable
+      let remembered = snapshot?.remembered == true && (watched == nil || hasWatchHistory)
+      let otherRemembered = other.snapshot?.remembered == true && (other.watched == nil || otherHasHistory)
+      if remembered != otherRemembered { return remembered }
+      if hasWatchHistory != otherHasHistory { return hasWatchHistory }
+      let date = hasWatchHistory ? watched?.watchState.lastPlayedAt : nil
+      let before = otherHasHistory ? other.watched?.watchState.lastPlayedAt : nil
       if let date, let before, date != before { return date > before }
       if reliable != other.reliable { return reliable }
       // 只有尚未展示的同等结果按目录顺序打平。回前台时还要保留上轮可见的续播来源。
@@ -763,6 +768,7 @@ final class EpisodeResolver {
     let progressRead = reporter.progressRead
     var lookups = servers.map(Self.timedOut).map(Optional.some)
     var winner: (result: SeriesResult, index: Int)?
+    var sameEpisodeResumes: [Int: SeriesProgress] = [:]
     var published: (progress: SeriesProgress, server: String)?
     var currentDecision: SeriesContinuationRead?
     var prefetched = false
@@ -772,10 +778,18 @@ final class EpisodeResolver {
         await prefetch(snapshot.progress, reads)
         prefetched = true
       }
-      return try await resolveContinuation(
+      let decision = try await resolveContinuation(
         context, snapshot: snapshot, lookups: lookups.compactMap { $0 }, catalog: catalog,
         forceRefresh: forceRefresh, retaining: published?.progress == snapshot.progress ? published?.server : nil,
         provisional: provisional, choose: choose)
+      guard !snapshot.remembered, snapshot.progress.lastWatched == nil,
+        case .start(let episode, _) = decision.choice, let id = episode.tmdbEpisodeID,
+        let progress = sameEpisodeResumes[id],
+        EpisodeAvailability.rememberedFile(id, lookups: decision.lookups) == nil,
+        let choice = try await choose(progress, decision.lookups, provisional), choice.targetEpisodeID == id
+      else { return decision }
+      return SeriesContinuationRead(
+        progress: progress, lookups: decision.lookups, destinations: decision.destinations, choice: choice)
     }
     try await readServers(servers) { server -> SeriesResult in
       do {
@@ -795,6 +809,10 @@ final class EpisodeResolver {
       lookups[index] = result.lookup
       if let snapshot = result.snapshot {
         if winner == nil { onAvailability(.available(snapshot.libraryItem)) }
+        if case .sameEpisode(let id) = result.history, snapshot.progress.upNext?.resumes == true,
+          sameEpisodeResumes[id] == nil {
+          sameEpisodeResumes[id] = snapshot.progress
+        }
         if winner.map({ result.supersedes(
           $0.result, retaining: visibleSource, published: published?.progress, earlier: index < $0.index)
         }) ?? true {

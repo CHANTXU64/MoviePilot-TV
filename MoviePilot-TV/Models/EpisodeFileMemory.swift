@@ -97,13 +97,16 @@ struct EpisodeFileMemory {
     (try? read())?.filter { $0.series == series } ?? []
   }
 
-  /// 显式清除也能删除损坏的偏好。成功后返回需要重算选集和续播的整剧编号。
-  func clear() -> Set<Int>? {
+  /// 两类记忆独立清除。即使另一项失败，也要立即通知已清除的剧集，重试时这些编号已经不在存储里。
+  func clear() -> (clearedSeries: Set<Int>, succeeded: Bool) {
     let saved = (try? read()) ?? []
     let history = (try? serverHistory()) ?? []
-    let cleared = data.setData(nil, for: .lastPlayedSeriesServers) && data.data(for: .lastPlayedSeriesServers) == nil
-    guard data.setData(nil, for: .episodeFileMemory), data.data(for: .episodeFileMemory) == nil else { return nil }
-    return cleared ? Set(saved.map(\.series) + history.map(\.series)) : nil
+    let clearedHistory = data.setData(nil, for: .lastPlayedSeriesServers) && data.data(for: .lastPlayedSeriesServers) == nil
+    let clearedFiles = data.setData(nil, for: .episodeFileMemory) && data.data(for: .episodeFileMemory) == nil
+    var series = Set<Int>()
+    if clearedHistory { series.formUnion(history.map(\.series)) }
+    if clearedFiles { series.formUnion(saved.map(\.series)) }
+    return (series, clearedHistory && clearedFiles)
   }
 
   /// 写入前重新取当前分区。撤销只能移除用户看到的那条，迟到的清理不能删除刚改过的选择。
