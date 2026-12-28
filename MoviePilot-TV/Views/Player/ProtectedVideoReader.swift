@@ -58,6 +58,8 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     var length: Int64? { representation?.length }
     private var bytes: Data
     private var range: Range<Int64> = 0..<0
+    var capacity: Int { bytes.count }
+    var isComplete: Bool { range.lowerBound == 0 && range.upperBound == length }
     let cookie: String?
 
     init(limit: Int, cookie: String?) {
@@ -217,6 +219,14 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   private var length: Int64?
   private var responseEnd: Int64?
   private var seekable = true
+  /// 首次 Range 得到 200 时保留原流。能装进首段缓存的小文件等字节到齐，其余单独确认偏移 1。
+  private struct RangeCheck {
+    let deadline: Date
+    let probe: URLSessionDataTask?
+    var redirects = 0
+    var total: Int64?
+  }
+  private var rangeCheck: RangeCheck?
   private var buffer = Data()
   private var suspended = false
   private var error: PlaybackFailure?
@@ -290,6 +300,14 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
 
   private func stop() {
     task?.cancel()
+    if let check = rangeCheck {
+      check.probe?.cancel()
+      rangeCheck = nil
+      if check.probe == nil { source.window = nil }
+      length = nil
+      seekable = true
+      receivedData = false
+    }
     let wait = authorizationWait
     state = .cancelled
     // 取消最后一个读取时解除等待。已经交付的失败仍供同一位置的其他探测复用。
@@ -308,10 +326,16 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     condition.broadcast()
   }
 
-  private func request(to url: URL) -> URLRequest? {
+  private func request(to url: URL, probingRange: Bool = false) -> URLRequest? {
     guard let headers = source.headers else { return nil }
     var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
     request.httpShouldHandleCookies = false
+    request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+    if probingRange {
+      // 只有不带请求头的 Emby STRM 直链使用补探，不修改主请求的认证快照。
+      request.setValue("bytes=1-1", forHTTPHeaderField: "Range")
+      return request
+    }
     if sentHeaders != nil, MediaServerBaseURL.Origin(url) == MediaServerBaseURL.Origin(source.url) {
       sentHeaders = headers
       request.allHTTPHeaderFields = headers
@@ -330,8 +354,45 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     let range = bounded && position == 0 && length == nil
       ? "bytes=0-\(Self.resumedHeadBytes - 1)" : "bytes=\(position)-"
     request.setValue(range, forHTTPHeaderField: "Range")
-    request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
     return request
+  }
+
+  private func checkRangeSupport(_ response: HTTPURLResponse, task: URLSessionDataTask, policy: SourceOpenPolicy) {
+    // 若首包超时已经触发过补探，第二次请求只用剩余预算。
+    let deadline = recovery.attempts > 0
+      ? recovery.deadline ?? Date() : Date().addingTimeInterval(policy.sizeProbeTimeout)
+    guard deadline > Date(), response.expectedContentLength != 0,
+      (response.value(forHTTPHeaderField: "Content-Encoding") ?? "identity").lowercased() == "identity"
+    else { return }
+    // 已有响应头，补探期间原流仍在接收；不能在预算耗尽后再重发一次首段。
+    recovery = Recovery(attempts: 1, deadline: max(deadline, recovery.deadline ?? deadline))
+    if let length, length > 0, length <= Self.resumedHeadBytes,
+      task.originalRequest?.value(forHTTPHeaderField: "Range") == "bytes=0-\(Self.resumedHeadBytes - 1)",
+      let window = source.window, window.length == nil, length <= window.capacity,
+      window.accepts(response, length: length) {
+      rangeCheck = RangeCheck(deadline: deadline, probe: nil)
+      return
+    }
+    guard length != 1, let url = response.url, let request = request(to: url, probingRange: true) else { return }
+    let probe = MediaServerHTTP.sharedSession.dataTask(with: request)
+    rangeCheck = RangeCheck(deadline: deadline, probe: probe)
+    if source.diagnostics != nil { traces[probe.taskIdentifier] = RequestTrace() }
+    probe.delegate = self
+    probe.resume()
+  }
+
+  private func finishRangeCheck(total: Int64? = nil) {
+    guard let check = rangeCheck else { return }
+    rangeCheck = nil
+    check.probe?.cancel()
+    if let total, total >= position + Int64(buffer.count), length == nil || length == total {
+      length = total
+      responseEnd = total
+      seekable = true
+    } else if check.probe == nil {
+      source.window = nil
+    }
+    condition.broadcast()
   }
 
   private func reconnect(retryAfter: Date? = nil) -> Bool {
@@ -346,6 +407,11 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   private func waitForInput(probing: Bool) -> Bool {
     if case .cancelled = state { state = .idle }
     while !closed, error == nil, let headers = source.headers {
+      if let check = rangeCheck {
+        if check.deadline <= Date() { finishRangeCheck() }
+        else { condition.wait(until: check.deadline) }
+        continue
+      }
       if probing ? length != nil || !seekable : !buffer.isEmpty || position == length { return true }
       switch state {
       case .cancelled:
@@ -452,7 +518,8 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     if length == nil { length = source.readableWindow?.length }
     let mode = whence & ~0x20000 // AVSEEK_FORCE
     // 引擎在第一次读之前用 SEEK_SET(0) 探测能否拖动。服务端忽略 Range 时只能顺序读取。
-    if length == nil, seekable, mode == 0x10000 || mode == SEEK_END || (mode == SEEK_SET && offset == 0) {
+    let needsSize = mode == 0x10000 || mode == SEEK_END || (mode == SEEK_SET && offset == 0)
+    if rangeCheck != nil || (length == nil && seekable && needsSize) {
       guard waitForInput(probing: true) else { return -1 }
     }
     if mode == 0x10000 { return length ?? -1 }
@@ -512,17 +579,30 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     newRequest proposed: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
   ) {
     let next = condition.withLock { () -> URLRequest? in
-      guard task === self.task, redirects < 8, RequestRedirectPolicy.redirectStatusCodes.contains(response.statusCode),
+      let probingRange = task === rangeCheck?.probe
+      let hops = probingRange ? rangeCheck?.redirects ?? 0 : redirects
+      guard task === self.task || probingRange, hops < 8,
+        RequestRedirectPolicy.redirectStatusCodes.contains(response.statusCode),
         let url = proposed.url, MediaServerBaseURL.httpURL(url.absoluteString) != nil,
         source.strmPolicy == nil || EmbyMediaSource.directSTRMURL(url.absoluteString) != nil,
         url.user == nil, url.password == nil,
         response.url?.scheme?.lowercased() != "https" || url.scheme?.lowercased() == "https" else { return nil }
-      source.window = nil
-      redirects += 1
+      if probingRange { rangeCheck?.redirects += 1 }
+      else { source.window = nil; redirects += 1 }
       record(.redirect, task: task, status: response.statusCode)
-      return request(to: url)
+      return request(to: url, probingRange: probingRange)
     }
     completionHandler(next)
+  }
+
+  private func validatedRange(_ http: HTTPURLResponse, startingAt start: Int64) -> (last: Int64, total: Int64)? {
+    guard http.statusCode == 206, let range = http.value(forHTTPHeaderField: "Content-Range"),
+      let fields = range.wholeMatch(of: /(?i:bytes) (\d+)-(\d+)\/(\d+)/),
+      Int64(fields.1) == start, let last = Int64(fields.2), let total = Int64(fields.3),
+      last >= start, last < total, length == nil || length == total,
+      http.expectedContentLength < 0 || http.expectedContentLength == last - start + 1
+    else { return nil }
+    return (last, total)
   }
 
   func urlSession(
@@ -530,19 +610,25 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
   ) {
     let accepted = condition.withLock {
-      guard dataTask === task else { return false }
+      let probingRange = dataTask === rangeCheck?.probe
+      guard dataTask === task || probingRange else { return false }
       defer { condition.broadcast() }
-      guard let http = response as? HTTPURLResponse else { fail(.sourceOpenFailed); return false }
+      guard let http = response as? HTTPURLResponse else {
+        if probingRange { finishRangeCheck() } else { fail(.sourceOpenFailed) }
+        return false
+      }
       traces[dataTask.taskIdentifier]?.status = http.statusCode
       record(.response, task: dataTask)
-      if http.statusCode != 206 { source.window = nil }
+      if probingRange {
+        guard let range = validatedRange(http, startingAt: 1),
+          (http.value(forHTTPHeaderField: "Content-Encoding") ?? "identity").lowercased() == "identity"
+        else { finishRangeCheck(); return false }
+        rangeCheck?.total = range.total
+        return true
+      }
       switch http.statusCode {
       case 206:
-        guard let range = http.value(forHTTPHeaderField: "Content-Range"),
-          let fields = range.wholeMatch(of: /(?i:bytes) (\d+)-(\d+)\/(\d+)/),
-          Int64(fields.1) == position, let last = Int64(fields.2), let total = Int64(fields.3),
-          last >= position, last < total, length == nil || length == total,
-          http.expectedContentLength < 0 || http.expectedContentLength == last - position + 1
+        guard let (last, total) = validatedRange(http, startingAt: position)
         else { fail(.sourceFabricatesRanges); return false }
         // 响应表示或授权发生变化后，本次载入不再填充，避免迟到的旧请求重新写入。
         let encoding = http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "identity"
@@ -554,13 +640,23 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
         length = total
         responseEnd = last + 1
       case 200 where position == 0:
-        seekable = false
-        length = http.expectedContentLength < 0 ? nil : http.expectedContentLength
+        let initial = !receivedData && length == nil
+        if source.strmPolicy != nil, let length, http.expectedContentLength >= 0, length != http.expectedContentLength {
+          fail(.sourceFabricatesRanges)
+          return false
+        }
+        if http.expectedContentLength >= 0 || source.strmPolicy == nil {
+          length = http.expectedContentLength < 0 ? nil : http.expectedContentLength
+        }
         responseEnd = length
+        if initial || source.strmPolicy == nil { seekable = false }
+        if initial, let policy = source.strmPolicy { checkRangeSupport(http, task: dataTask, policy: policy) }
+        if rangeCheck == nil || rangeCheck?.probe != nil { source.window = nil }
       case 200:
         fail(.sourceFabricatesRanges)
         return false
       default:
+        source.window = nil
         if [502, 503, 504].contains(http.statusCode), reconnect(retryAfter: APIService.retryDate(http)) {
           return false
         }
@@ -581,6 +677,10 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
 
   func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
     condition.withLock {
+      if let check = rangeCheck, dataTask === check.probe {
+        if !data.isEmpty { finishRangeCheck(total: check.deadline > Date() ? check.total : nil) }
+        return
+      }
       guard dataTask === task else { return }
       if let responseEnd, data.count > responseEnd - position - Int64(buffer.count) {
         fail(.sourceFabricatesRanges)
@@ -595,6 +695,9 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
         retriedAuthorization = false
       }
       buffer.append(data)
+      if let check = rangeCheck, check.probe == nil, source.window?.isComplete == true {
+        finishRangeCheck(total: length)
+      }
       if !suspended, buffer.count >= 4 << 20 {
         suspended = true
         dataTask.suspend()
@@ -607,6 +710,11 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     condition.withLock {
       defer { traces.removeValue(forKey: task.taskIdentifier) }
       let code = (error as? URLError)?.errorCode
+      if task === rangeCheck?.probe {
+        record(.completed, task: task, errorCode: code)
+        finishRangeCheck()
+        return
+      }
       guard task === self.task else {
         if code == NSURLErrorCancelled { record(.completed, task: task, errorCode: code) }
         return

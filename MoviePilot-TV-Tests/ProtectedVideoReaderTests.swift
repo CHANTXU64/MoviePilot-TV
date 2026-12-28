@@ -555,6 +555,150 @@ final class ProtectedVideoReaderTests: XCTestCase {
     XCTAssertTrue(sought)
   }
 
+  private nonisolated static func wholeFile(_ data: Data) -> Data {
+    Data("HTTP/1.1 200 OK\r\nContent-Length: \(data.count)\r\nConnection: close\r\n\r\n".utf8) + data
+  }
+
+  func testSTRMCold200AllowsPlayerToResumeAndSeek() async throws {
+    let original = UserDefaults.standard.object(forKey: "playbackTuning")
+    defer { UserDefaults.standard.set(original, forKey: "playbackTuning") }
+    PlaybackTuning(fastStart: false).save()
+    let file = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "track-selection", withExtension: "mkv"))
+    let video = try Data(contentsOf: file)
+    let log = Requests()
+    let server = try await PlaybackHTTPFixture.start { request in
+      log.record(request)
+      return log.all.count == 1 ? Self.wholeFile(video) : Self.range(request, data: video)
+    }
+    defer { server.cancel() }
+    let player = AetherPlayer()
+    defer { player.stop() }
+    player.load(.init(media: .url(try url(server)), firstByteTimeout: 3, sizeProbeTimeout: 2,
+      checksSTRMRedirects: true), startTime: 2, selection: .init(), autoplay: false)
+    for _ in 0..<500 where !player.isPlaybackReady { try await Task.sleep(for: .milliseconds(20)) }
+    XCTAssertTrue(player.isPlaybackReady)
+    XCTAssertTrue(player.isSeekable)
+    XCTAssertGreaterThan(player.position, 1, "起播不能丢掉已有的续播位置")
+    XCTAssertEqual(log.ranges.filter { $0 == "range: bytes=1-1" }.count, 1)
+    let sought = await player.seek(to: 1)
+    XCTAssertTrue(sought)
+  }
+
+  func testSTRMCold200ConfirmsOffsetWithoutMixingProbeBytesIntoPlayback() async throws {
+    let file = Data(0..<16)
+    let log = Requests()
+    let server = try await PlaybackHTTPFixture.start { request in
+      log.record(request)
+      return log.all.count == 1 ? Self.wholeFile(file) : Self.range(request, data: file)
+    }
+    defer { server.cancel() }
+    let reader = ProtectedVideoReader(url: try url(server), headers: [:], probeDisc: false, strmPolicy: .init())
+    defer { reader.retire() }
+    try await Task.detached {
+      XCTAssertEqual(reader.seek(offset: 0, whence: SEEK_SET), 0)
+      XCTAssertEqual(reader.seek(offset: 0, whence: 65536), 16)
+      var byte: UInt8 = 255
+      XCTAssertEqual(reader.read(&byte, size: 1), 1)
+      XCTAssertEqual(byte, 0)
+      let preview = try XCTUnwrap(reader.makeIndependentReader())
+      XCTAssertEqual(preview.seek(offset: 12, whence: SEEK_SET), 12)
+      XCTAssertEqual(preview.read(&byte, size: 1), 1)
+      XCTAssertEqual(byte, 12)
+      XCTAssertEqual(reader.seek(offset: 0, whence: SEEK_SET), 0)
+      XCTAssertEqual(reader.read(&byte, size: 1), 1)
+      XCTAssertEqual(byte, 0)
+    }.value
+    XCTAssertEqual(log.ranges, ["range: bytes=0-", "range: bytes=1-1", "range: bytes=12-", "range: bytes=0-"])
+  }
+
+  func testSTRMBoundedWholeFileRewindsFromCacheWithoutProbe() async throws {
+    let log = Requests()
+    let server = try await PlaybackHTTPFixture.start { request in
+      log.record(request)
+      return Self.wholeFile(Data(0..<16))
+    }
+    defer { server.cancel() }
+    let reader = ProtectedVideoReader(url: try url(server), headers: [:], probeDisc: false,
+      sharedByteLimit: 16, boundsInitialFetch: true, strmPolicy: .init())
+    defer { reader.retire() }
+    await Task.detached {
+      XCTAssertEqual(reader.seek(offset: 0, whence: SEEK_SET), 0)
+      var byte: UInt8 = 255
+      for offset: Int64 in [13, 3, 0] {
+        XCTAssertEqual(reader.seek(offset: offset, whence: SEEK_SET), offset)
+        XCTAssertEqual(reader.read(&byte, size: 1), 1)
+        XCTAssertEqual(byte, UInt8(offset))
+      }
+    }.value
+    XCTAssertEqual(log.ranges, ["range: bytes=0-4194303"])
+  }
+
+  func testSTRMInvalidRangeConfirmationKeepsOriginalStream() async throws {
+    let file = Data(0..<16)
+    for answer in [
+      Self.wholeFile(file),
+      Data("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/16\r\nContent-Length: 1\r\n\r\nx".utf8),
+      Data("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-1/20\r\nContent-Length: 1\r\n\r\nx".utf8),
+      Data("HTTP/1.1 302 Found\r\nLocation: /blocked\r\nContent-Length: 0\r\n\r\n".utf8),
+      Data("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".utf8),
+    ] {
+      let log = Requests()
+      let server = try await PlaybackHTTPFixture.start { request in
+        log.record(request)
+        return log.all.count == 1 ? Self.wholeFile(file) : answer
+      }
+      defer { server.cancel() }
+      let reader = ProtectedVideoReader(url: try url(server), headers: [:], probeDisc: false, strmPolicy: .init())
+      defer { reader.retire() }
+      await Task.detached {
+        XCTAssertEqual(reader.seek(offset: 0, whence: SEEK_SET), -1)
+        XCTAssertNil(reader.makeIndependentReader())
+        XCTAssertEqual(reader.seek(offset: 0, whence: 65536), 16)
+        for expected in file {
+          var byte: UInt8 = 255
+          XCTAssertEqual(reader.read(&byte, size: 1), 1)
+          XCTAssertEqual(byte, expected)
+        }
+      }.value
+      XCTAssertEqual(log.ranges, ["range: bytes=0-", "range: bytes=1-1"])
+      XCTAssertNil(reader.failure)
+    }
+  }
+
+  func testSTRMRangeConfirmationTimeoutAndCancellation() async throws {
+    for cancel in [false, true] {
+      let began = expectation(description: "收到单字节补探")
+      let release = DispatchSemaphore(value: 0)
+      let server = try await PlaybackHTTPFixture.start { request in
+        if request.lowercased().contains("range: bytes=1-1") {
+          began.fulfill()
+          _ = release.wait(timeout: .now() + 3)
+          return Self.range(request, data: Data(0..<16))
+        }
+        return Self.wholeFile(Data(0..<16))
+      }
+      defer { release.signal(); server.cancel() }
+      let reader = ProtectedVideoReader(url: try url(server), headers: [:], probeDisc: false,
+        strmPolicy: .init(firstByteTimeout: 3, sizeProbeTimeout: cancel ? 2 : 0.25))
+      defer { reader.retire() }
+      let pending = Task.detached { reader.seek(offset: 0, whence: SEEK_SET) }
+      await fulfillment(of: [began], timeout: 1)
+      let start = ContinuousClock.now
+      if cancel { reader.cancel() }
+      let result = await pending.value
+      XCTAssertEqual(result, -1)
+      XCTAssertLessThan(start.duration(to: .now), .seconds(1))
+      XCTAssertNil(reader.failure)
+      if !cancel {
+        await Task.detached {
+          var byte: UInt8 = 255
+          XCTAssertEqual(reader.read(&byte, size: 1), 1)
+          XCTAssertEqual(byte, 0)
+        }.value
+      }
+    }
+  }
+
   func testServerIgnoringRangesIsForwardOnlyAndCanStreamPastTheBufferLimit() async throws {
     let bytes = Data(repeating: 0x31, count: 6 << 20)
     let server = try await PlaybackHTTPFixture.start { _ in
