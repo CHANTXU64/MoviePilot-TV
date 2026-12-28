@@ -69,12 +69,147 @@ final class MovieFilesTests: XCTestCase {
     XCTAssertEqual(panel.options.map(\.id.itemID), ["b1"], "同名服务器换址后不能沿用旧选项")
   }
 
+  func testRecoveredLastPlayedFileTakesPriorityOverRetainedUnreadServer() {
+    let first = file("a")
+    let last = MovieFile(
+      id: .init(server: "乙", itemID: "b"), destination: .init(), item: .init(id: "b", kind: .movie),
+      memoryOwner: .init(key: "second", instance: nil))
+    func read(_ file: MovieFile, online: Bool) -> MovieFileList.ServerRead {
+      .init(name: file.id.server, destination: file.destination,
+            options: online ? [.init(file: file, details: nil)] : [], incomplete: !online)
+    }
+    var panel = MoviePlaybackPanel()
+    panel.load(.init(servers: [read(first, online: true), read(last, online: false)], lastPlayed: last.preference,
+                     firstServer: first.id.server))
+    XCTAssertEqual(panel.current?.id, first.id)
+    var manual = panel
+    manual.choose(first)
+    let retry = MovieFileList(servers: [read(first, online: false), read(last, online: true)],
+                              lastPlayed: last.preference, firstServer: last.id.server)
+    panel.beginRefresh()
+    panel.load(retry)
+    manual.beginRefresh()
+    manual.load(retry)
+    XCTAssertEqual(panel.options.count, 2)
+    XCTAssertEqual(panel.current?.id, last.id)
+    XCTAssertEqual(manual.current?.id, first.id)
+  }
+
   private func list(_ options: [MovieFileOption], unread: [String] = []) -> MovieFileList {
     var servers = unread.map { MovieFileList.ServerRead(name: $0, destination: .init(), options: [], incomplete: true) }
     if let first = options.first {
       servers.append(.init(name: first.id.server, destination: first.file.destination, options: options, incomplete: false))
     }
     return .init(servers: servers, preferred: options.first(where: \.file.isPreferred)?.file.preference)
+  }
+
+  func testHeaderHintCannotRestoreUnverifiedHistoryAndLatePreferenceCannotOverrideManualChoice() throws {
+    var panel = MoviePlaybackPanel()
+    let a = file("a", position: 30)
+    let b = file("b")
+    let header = b.target(expected: .init(mediaType: "电影", externalIDs: ["tmdb": "222"]))
+    var pending = b
+    pending.memoryOwner = nil
+    var files = list([.init(file: a, details: nil), .init(file: pending, details: nil)])
+    files.lastPlayed = b.preference
+    panel.load(files, header: header, partial: true)
+    XCTAssertEqual(panel.current?.id, a.id, "首屏上次核对的结果不能代替本轮归属检查")
+    panel.choose(a)
+    files.servers[0].options[1].file = b
+    files.preferred = b.preference
+    panel.load(files, header: header)
+    XCTAssertEqual(panel.choice?.file.id, a.id)
+    XCTAssertTrue(panel.options[1].file.isPreferred)
+    XCTAssertEqual(files.automatic(in: files.options)?.id, b.id)
+  }
+
+  func testMoviePanelWaitsOnlyForHigherPriorityFilesAndPreservesManualChoice() {
+    let first = file("a")
+    let second = MovieFile(
+      id: .init(server: "乙", itemID: "b"), destination: .init(), item: .init(id: "b", kind: .movie),
+      memoryOwner: .init(key: "second", instance: nil))
+    let header = second.target(expected: .init(mediaType: "电影", externalIDs: ["tmdb": "222"]))
+    var files = MovieFileList(
+      servers: [
+        .init(name: first.id.server, destination: first.destination, options: [.init(file: first, details: nil)], incomplete: false),
+        .init(name: "乙", destination: second.destination, options: [], incomplete: true),
+      ], preferred: nil, firstServer: first.id.server, searching: [second.destination])
+    var panel = MoviePlaybackPanel()
+    panel.load(files, header: header, partial: true)
+    XCTAssertNil(panel.current, "首屏选中的文件仍在查找")
+    files.preferred = first.preference
+    files.lastPlayed = second.preference
+    panel.load(files, partial: true)
+    XCTAssertEqual(panel.current?.id, first.id, "已确认首选，不用等上次播放")
+
+    files.preferred = second.preference
+    files.lastPlayed = first.preference
+    panel.load(files, partial: true)
+    XCTAssertNil(panel.choice, "上次播放不能抢在首选前面")
+    var pending = second
+    pending.memoryOwner = nil
+    files.servers[1] = .init(name: "乙", destination: second.destination, options: [.init(file: pending, details: nil)], incomplete: false)
+    files.searching = []
+    files.verifying = ["乙"]
+    panel.load(files, partial: true)
+    XCTAssertNil(panel.current, "文件找到了，归属还没核实")
+    XCTAssertNil(panel.missingPreferred)
+    var manual = panel
+    manual.choose(first)
+    XCTAssertEqual(manual.choice?.file.id, first.id)
+    files.verifying = []
+    files.servers[1].options[0].file = second
+    manual.load(files)
+    panel.load(files)
+    XCTAssertEqual(manual.choice?.file.id, first.id)
+    XCTAssertEqual(panel.choice?.file.id, second.id)
+  }
+
+  func testMoviePanelFinishesPendingRowsAndConfirmsOnlyTheSameFile() throws {
+    var panel = MoviePlaybackPanel()
+    let a = file("a")
+    let pending = MovieFileOption(file: a, details: nil, isReadingDetails: true)
+    let other = MovieFileOption(file: file("b"), details: nil)
+    panel.load(list([pending, other]), partial: true)
+    let selected = try XCTUnwrap(panel.current)
+    XCTAssertFalse(panel.canConfirmPreference(selected, previous: nil))
+    let track = ServerTrack(kind: .audio, serverStreamIndex: 2, position: 1, language: "chi")
+    let details = EpisodeFileDetails(
+      file: a.id, sources: [ServerMediaSource(id: "v", tracks: [track])],
+      defaultChoice: .init(index: 0, role: .regular, reason: .serverOrder), settings: .init(), memory: .init())
+    panel.load(list([.init(file: a, details: details), other]), partial: true)
+    XCTAssertTrue(panel.canConfirmPreference(selected, previous: nil))
+    panel.choose(other.file)
+    XCTAssertFalse(panel.canConfirmPreference(selected, previous: nil))
+    panel.choose(a)
+    var selection = try XCTUnwrap(panel.selection)
+    selection.selectAudio(track.id)
+    panel.update(selection, for: a)
+    panel.beginRefresh()
+    panel.load(list([pending, other]), partial: true)
+    XCTAssertFalse(panel.canPlay)
+    XCTAssertEqual(panel.selection?.details, details)
+    panel.load(nil)
+    XCTAssertFalse(try XCTUnwrap(panel.current).isReadingDetails)
+    XCTAssertEqual(panel.selection?.details, details, "整轮失败恢复刷新前已确认的文件信息")
+    XCTAssertEqual(panel.choice?.pick?.tracks.audio, track)
+    XCTAssertTrue(panel.offersRetry)
+  }
+
+  func testMoviePanelRechecksProxySourceAndReloadsEditedPreference() throws {
+    var panel = MoviePlaybackPanel()
+    let first = MovieFileOption(file: file("a"), details: nil, requiresSourceCheck: true)
+    let second = MovieFileOption(file: file("b"), details: nil)
+    panel.load(list([first, second]), partial: true)
+    XCTAssertFalse(panel.canConfirmPreference(first, previous: nil), "未查到来源数量时不能把中转受限的文件设为首选")
+    panel.choose(second.file)
+    panel.setPreferred(second.file, enabled: true)
+    panel.load(list([first, second]), partial: true)
+    XCTAssertTrue(try XCTUnwrap(panel.current).file.isPreferred)
+    panel.beginRefresh()
+    panel.load(list([first, second]))
+    XCTAssertNil(panel.preferred)
+    XCTAssertFalse(try XCTUnwrap(panel.current).file.isPreferred)
   }
 
   func testMoviePanelDistinguishesMissingFilesFromUnavailableDetails() {

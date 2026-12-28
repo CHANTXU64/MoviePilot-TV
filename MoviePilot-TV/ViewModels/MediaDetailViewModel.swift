@@ -150,6 +150,8 @@ class MediaDetailViewModel: ObservableObject {
   /// 首帧播放按钮只做占位：首页快照说能播时先显示禁用态，等完整详情后的原有入库核对确认目标再启用。
   @Published private(set) var showsPlayButtonPlaceholder = false
   private var seriesProgressTask: Task<Void, Never>?
+  /// 本轮首屏决定已交给播放或选项面板，后到的跨服续播点不再改变它。
+  private var movieSelectionFrozen = false
   /// 剧的观看进度这一次读完、定下了「继续播放」（含没有能接着看的）。没定下时头部的「播放」等它定下再按结果做，
   /// 不按服务器的观看记录直接播（见 `playFromHeader`）。每次重读、换播放目标时重来。
   private var seriesProgressDecided = false
@@ -2253,49 +2255,53 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   private func publishPlaybackTarget(_ libraryRef: MediaServerItemRef?, snapshot: APIServiceSessionSnapshot) async {
-    let target = await locatePlaybackTarget(libraryRef, snapshot: snapshot)
-    guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) else { return }
-    // 外层 nil 是这次没有结论（读不到服务器配置、没有能播放的服务器）：保留原来的入口。
-    if case .some(let target) = target {
-      if inAppPlaybackTarget != target {
-        seriesProgressDecided = false
-        isPlayLabelReady = false
-        moviePlayDecision = nil
-      }
-      inAppPlaybackTarget = target
-      if let target {
-        startWatchProgressLoad(target)
-        observePlaybackEnd(target)
-      }
-    }
-    // 核对已经结束：首帧占位到此为止。有目标时按钮由目标接着显示；没有时沿用没有播放入口时隐藏按钮的行为，
-    // 不能把按钮永久留在禁用的加载态。
-    endPlayButtonPlaceholder()
-  }
-
-  /// 应用内播放的目标。外层 nil 表示这次没有结论（读不到服务器配置、没有能播放的服务器、被取消），保留原来的入口；
-  /// `.some(nil)` 表示查过了、不能在应用内播放。
-  private func locatePlaybackTarget(_ libraryRef: MediaServerItemRef?, snapshot: APIServiceSessionSnapshot) async
-    -> PlaybackTarget??
-  {
     let coordinator = apiService.sessionScope.playbackCoordinator
+    defer {
+      if !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) { endPlayButtonPlaceholder() }
+    }
     do {
       let catalog = try await coordinator.playbackServerCatalog()
-      guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot), catalog.hasPlayableServer
-      else { return nil }
+      guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot), catalog.hasPlayableServer else { return }
       if detail.type == "电视剧" { episodePlayback = EpisodePlaybackSource(libraryItem: libraryRef?.bound(in: catalog)) }
-      guard let libraryRef else { return nil }
-      // 入库条目可能属于不能在应用内播放的服务器，ID 也可能和别的服务器撞号：需要时在可播放的服务器上按外部编号找到它。
+      guard let libraryRef else { return }
       let expected = LibraryItemExpectation(media: detail)
+      if expected.kind == .movie, catalog.playable.count > 1 {
+        // 多台服务器共用一轮并发查找。首份命中就开放入口，等待首选期间也能打开选项。
+        // 保留原入库 ID 的归属，否则先返回的另一台会挤掉只能靠入库 ID 核实的副本。
+        let ref = libraryRef.bound(in: catalog)
+        let target = PlaybackTarget.libraryItem(itemID: ref.itemID, expected: expected, owner: ref.server, origin: ref.origin)
+        // 新旧目标不同时，原来的播放按钮不能等待另一台服务器的决定。
+        if let previous = inAppPlaybackTarget, previous != target {
+          installPlaybackTarget(nil)
+          showsPlayButtonPlaceholder = true
+        }
+        startWatchProgressLoad(target, locatingMovie: true)
+        if let task = seriesProgressTask {
+          await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        }
+        return
+      }
       let target = try await coordinator.locateLibraryItem(libraryRef, expected: expected, catalog: catalog)
-      guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) else { return nil }
-      return .some(target)
+      guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) else { return }
+      installPlaybackTarget(target)
+      if let target { startWatchProgressLoad(target) }
     } catch is CancellationError {
-      return nil
+      return
     } catch {
       Logger.warning("读取媒体服务器配置失败: \(error.localizedDescription)")
-      return nil
     }
+  }
+
+  private func installPlaybackTarget(_ target: PlaybackTarget?) {
+    if inAppPlaybackTarget != target {
+      seriesProgressDecided = false
+      isPlayLabelReady = false
+      moviePlayDecision = nil
+      inAppPlaybackTarget = target
+    }
+    if let target { observePlaybackEnd(target) }
+    else { playbackEndObservations.removeAll() }
+    endPlayButtonPlaceholder()
   }
 
   // MARK: - 剧的观看进度
@@ -2304,7 +2310,10 @@ class MediaDetailViewModel: ObservableObject {
   /// `forceRefresh`：集列表、季列表和集索引都不用缓存（按下「播放」重试上次说明过原因的结论时）。
   /// `keepsDecision`：集索引变了以后的补读。刚读完的结论仍然有效，头部「播放」直接按它做、不等这次补读，
   /// 否则集索引每隔几秒变一次时，按下「播放」的用户会一轮轮跟着补读等下去。
-  private func startWatchProgressLoad(_ target: PlaybackTarget, forceRefresh: Bool = false, keepsDecision: Bool = false) {
+  private func startWatchProgressLoad(
+    _ target: PlaybackTarget, forceRefresh: Bool = false, keepsDecision: Bool = false, locatingMovie: Bool = false,
+    resumingMovie: MovieFileTarget? = nil
+  ) {
     // 只打断还在读的那次。读完的不标取消：`playFromHeader` 靠它分辨“读到一半被取代”和“读完了没读到”。
     if seriesProgressLoadID != nil { seriesProgressTask?.cancel() }
     // 这次读取在现在开始，读的就是最新的集索引：之前攒下的补读不用再做。
@@ -2312,6 +2321,7 @@ class MediaDetailViewModel: ObservableObject {
     incompleteProgressSources.removeAll()
     // 重读期间上次的结论可能已经过时（刚播完、从别的 App 回来）：按钮照常显示上次的，头部「播放」等这次读完（见 `playFromHeader`）。
     if !keepsDecision { seriesProgressDecided = false }
+    movieSelectionFrozen = false
     let id = UUID()
     seriesProgressLoadID = id
     #if TESTING
@@ -2321,7 +2331,7 @@ class MediaDetailViewModel: ObservableObject {
       guard let self else { return }
       switch self.detail.type {
       case "电视剧": await self.loadSeriesProgress(target, forceRefresh: forceRefresh)
-      case "电影": await self.loadMovieProgress(target)
+      case "电影": await self.loadMovieProgress(target, locating: locatingMovie, loadID: id, resuming: resumingMovie)
       default: break
       }
       guard self.seriesProgressLoadID == id else { return }
@@ -2353,21 +2363,68 @@ class MediaDetailViewModel: ObservableObject {
     }
   }
 
-  private func loadMovieProgress(_ target: PlaybackTarget) async {
+  private func loadMovieProgress(_ target: PlaybackTarget, locating: Bool, loadID: UUID, resuming: MovieFileTarget?) async {
     let snapshot = apiService.sessionSnapshot()
-    let decision = await apiService.sessionScope.playbackCoordinator.movieSelection(for: target)
-    guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot), inAppPlaybackTarget == target
-    else { return }
-    moviePlayDecision = decision
+    let coordinator = apiService.sessionScope.playbackCoordinator
+    let hadTarget = locating && inAppPlaybackTarget == target
+    let previous = hadTarget ? moviePlayDecision : nil
+    let isCurrent = { [weak self] in
+      guard let self else { return false }
+      return !self.isPopped && self.seriesProgressLoadID == loadID && self.seriesProgressTask?.isCancelled == false
+        && self.apiService.isSessionUnchanged(from: snapshot)
+    }
+    let decision = await coordinator.movieSelection(for: target, resuming: resuming, onAvailability: { [weak self] availability in
+      guard locating, let self, isCurrent() else { return }
+      switch availability {
+      case .available: self.installPlaybackTarget(target)
+      case .unavailable: self.installPlaybackTarget(nil)
+      case .rechecking:
+        // 目录重算只撤回临时开放的入口，已经确认过的同一目标仍可用。
+        self.seriesProgressDecided = false
+        if hadTarget, (try? coordinator.checkLibraryTarget(target)) != nil {
+          self.moviePlayDecision = previous
+        } else {
+          self.installPlaybackTarget(nil)
+          self.showsPlayButtonPlaceholder = true
+        }
+      }
+    }, onDecision: { [weak self] choice in
+      guard let self, isCurrent(), self.inAppPlaybackTarget == target, !self.movieSelectionFrozen else { return false }
+      self.moviePlayDecision = choice
+      self.seriesProgressDecided = true
+      if !self.isPlayLabelReady { self.isPlayLabelReady = true }
+      return true
+    })
+    guard !Task.isCancelled, isCurrent(), inAppPlaybackTarget == target else { return }
+    let final = decision ?? previous
+    if moviePlayDecision != final { moviePlayDecision = final }
     seriesProgressDecided = true
   }
 
   // MARK: - 电影的播放选项
 
-  func movieFileOptions() async -> MovieFileList? {
+  func freezeMovieSelection() {
+    movieSelectionFrozen = true
+    // 尚未定下首选或第一份文件时必须等它读完，已经定下后剩下的只有后台查询。
+    if seriesProgressDecided, seriesProgressLoadID != nil { seriesProgressTask?.cancel() }
+  }
+
+  func movieFileOptions(onUpdate: (@MainActor (MovieFileList) -> Void)? = nil) async -> MovieFileList? {
     guard let inAppPlaybackTarget else { return nil }
-    return await apiService.sessionScope.playbackCoordinator.movieFileOptions(
-      for: inAppPlaybackTarget, workTMDBID: MediaIdentifier.validNumericIdentifier(detail.tmdb_id))
+    freezeMovieSelection()
+    let snapshot = apiService.sessionSnapshot()
+    let isCurrent = { [weak self] in
+      guard let self else { return false }
+      return !Task.isCancelled && !self.isPopped && self.apiService.isSessionUnchanged(from: snapshot)
+        && self.inAppPlaybackTarget == inAppPlaybackTarget
+    }
+    let result = await apiService.sessionScope.playbackCoordinator.movieFileOptions(
+      for: inAppPlaybackTarget, workTMDBID: MediaIdentifier.validNumericIdentifier(detail.tmdb_id),
+      header: moviePlayDecision?.target.movieFile
+    ) { list in
+      if isCurrent() { onUpdate?(list) }
+    }
+    return isCurrent() ? result : nil
   }
 
   /// 只有可识别的电影才能保存首选。确认期间首选已被改动时不能覆盖另一份文件。
@@ -2425,8 +2482,9 @@ class MediaDetailViewModel: ObservableObject {
       .store(in: &playbackEndObservations)
     coordinator.watchStateUpdates
       .sink { [weak self] change in
-        guard concerns(change) else { return }
-        self?.startWatchProgressLoad(target)
+        guard concerns(change), let self else { return }
+        let resume = change == .unknown && self.movieWatchState?.resumes == true ? self.moviePlayDecision?.target.movieFile : nil
+        self.startWatchProgressLoad(target, resumingMovie: resume)
       }
       .store(in: &playbackEndObservations)
     // 集索引重建了（起播后台核对出新的整理记录、集列表行强制重查）：集卡片会跟着变，「继续播放」也按新的集索引重算。
@@ -2685,6 +2743,7 @@ class MediaDetailViewModel: ObservableObject {
   func playFromHeader(_ target: PlaybackTarget) {
     let coordinator = apiService.sessionScope.playbackCoordinator
     let isSeries = detail.type == "电视剧"
+    if !isSeries { freezeMovieSelection() }
     // 上次的结论是说明原因（读不到、对不上）：情况可能已经变了，按下时重读一次再定，不只重复上次的说明。
     // 重读会同步清掉 seriesProgressDecided；清掉后必须走下面的等待路径，不能拿旧的 .explain 立即再弹一次。
     if seriesProgressDecided, case .explain? = seriesPlayAction?.action, inAppPlaybackTarget == target {
@@ -2706,7 +2765,7 @@ class MediaDetailViewModel: ObservableObject {
       {
         let loading = self.seriesProgressTask
         await loading?.value
-        if Task.isCancelled || self.seriesProgressDecided { break }
+        if Task.isCancelled || self.seriesProgressDecided || self.inAppPlaybackTarget != target { break }
         // 读到一半被新的一次重读取代了（播完重读、切了播放目标）：这次不算，等新的那次。
         if loading?.isCancelled == true, self.seriesProgressTask != loading { continue }
         // 这次读完了也没读到：再读一次，还读不到就不再等。集索引变了的补读也算这一次重试，
@@ -2715,7 +2774,11 @@ class MediaDetailViewModel: ObservableObject {
         retried = true
         if self.seriesProgressTask == loading { self.startWatchProgressLoad(target) }
       }
-      guard !Task.isCancelled, !self.isPopped, self.inAppPlaybackTarget == target else {
+      guard !Task.isCancelled, !self.isPopped else { return nil }
+      guard self.inAppPlaybackTarget == target else {
+        if !isSeries, self.apiService.playbackAvailability.offers(mediaType: self.detail.type) {
+          throw PlaybackError.server("播放目标已变化，请重新播放")
+        }
         return nil
       }
       guard isSeries else { return self.moviePlayDecision?.target ?? target }

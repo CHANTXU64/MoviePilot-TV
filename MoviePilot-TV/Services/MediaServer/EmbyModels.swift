@@ -158,6 +158,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
   private let playbackRuntimeTicks: Int64?
   /// 版本列表里属于别的条目的版本，记那些条目的 ID。
   private let linkedItemIDs: Set<String>
+  private let movieResolution: PlaybackVersionPolicy.Resolution?
   /// 原样保留的用户数据（续播位置等）。剧集列表里的 `PlayCount` 恒为 0，写回观看进度以重新读取的单条条目为准
   /// （见 `EmbyServerConnection.writeProgress`）。
   let userData: [String: JSONValue]?
@@ -220,6 +221,12 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     runTimeTicks = try? container.decodeIfPresent(Int64.self, forKey: .runTimeTicks)
     let sources = try? LossyDecodable<EmbyMediaSource>.decodeArray(in: container, forKey: .mediaSources)
     linkedItemIDs = Set((sources ?? []).compactMap { $0.itemID?.nilIfBlank }).subtracting([id])
+    if type == "Movie", (try? container.nestedUnkeyedContainer(forKey: .mediaSources).count) == 1,
+      let source = sources?.first, source.itemID == nil || source.itemID == id {
+      movieResolution = .init(width: source.mediaStreams.first(where: { $0.streamType == "video" })?.width)
+    } else {
+      movieResolution = nil
+    }
     if let ticks = runTimeTicks, ticks > 0, let sources {
       playbackRuntimeTicks = EmbyDirectPlay.mainRuntime(for: ticks, in: sources)
     } else {
@@ -302,6 +309,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
       thumbnailURL: thumbnailURL(kind: kind, image: image))
     item.addedAt = dateCreated.flatMap(EmbyDate.parse)
     if kind == .movie { item.linkedMovieIDs = linkedItemIDs }
+    item.movieResolution = movieResolution
     item.partCount = partCount
     return item
   }

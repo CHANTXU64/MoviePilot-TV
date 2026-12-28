@@ -398,10 +398,19 @@ final class PlaybackServerPool {
     return connection.userID.nilIfBlank
   }
 
-  func memoryOwner(
-    for server: PlaybackServer, on connection: any MediaServerConnection,
-    restoring records: [FileMemoryOwner] = [], presentedInstance: String? = nil
-  ) async throws -> FileMemoryOwner? {
+  /// 只使用连接或本次取流已经核实的身份，不为写入播放记录增加网络请求。
+  func moviePlaybackOwner(
+    on connection: any MediaServerConnection, destination: PlaybackServer.Destination, since start: ContinuousClock.Instant
+  ) -> FileMemoryOwner? {
+    guard let server = currentServer(named: connection.serverName, destination: destination) else { return nil }
+    if let mp = connection as? MoviePilotServerConnection, mp.client.requiresPersonalBinding {
+      let binding = scope.binding(for: server)
+      guard mp.client.server == server, binding.loss == nil, let checked = binding.accountReadAt, checked >= start else { return nil }
+    }
+    return knownMemoryOwner(for: server, on: connection)
+  }
+
+  private func knownMemoryOwner(for server: PlaybackServer, on connection: any MediaServerConnection) -> FileMemoryOwner? {
     guard let namespace = recognitionNamespace(for: .init(name: server.name, destination: server.destination)),
       let user = memoryUser(on: connection) else { return nil }
     var identity = [namespace, server.type, user, connection.serverID ?? ""]
@@ -409,32 +418,47 @@ final class PlaybackServerPool {
     if let mp = connection as? MoviePilotServerConnection {
       identity.append("mp")
       if mp.client.requiresPersonalBinding {
-        guard let status = await scope.personalBindingStatus(for: server),
-          status == .bound || status == .unbound, let binding = scope.latestBinding(for: server.name)
+        guard let binding = scope.latestBinding(for: server.name),
+          binding.status == .bound || binding.status == .unbound
         else { return nil }
-        identity += [status.rawValue, binding.remote_username ?? "", String(binding.updated_at ?? 0)]
+        identity += [binding.status.rawValue, binding.remote_username ?? "", String(binding.updated_at ?? 0)]
       }
       let key = MediaLibraryServer(name: server.name, destination: server.destination)
-      guard let api = scope.apiService else { throw CancellationError() }
-      let cache = api.sessionScope.mediaServerLibrariesCache
-      // 只有面板或已有记忆核实过实例、且库列表已清空时才补读。正常过期不增加请求。
-      if cache.cachedValue(for: key, allowExpired: true) == nil, api.canBrowseLibrary(on: key) {
-        let owner = LibraryRecognitionHistory.digest(identity)
-        if presentedInstance != nil || records.contains(where: { $0.key == owner && $0.instance != nil }) {
-          _ = await PlaybackMetadataLookup.withinTimeout(.seconds(MediaServerHTTP.quickTimeout)) {
-            try? await api.fetchMediaServerLibraries(server: key)
-          }
-        }
-      }
       let known = cachedLibraryInstances(for: key)
       guard known.count <= 1 else { return nil }
       instance = known.first
     } else {
       identity.append("direct")
     }
+    return .init(key: LibraryRecognitionHistory.digest(identity), instance: instance)
+  }
+
+  func memoryOwner(
+    for server: PlaybackServer, on connection: any MediaServerConnection,
+    restoring records: [FileMemoryOwner] = [], presentedInstance: String? = nil
+  ) async throws -> FileMemoryOwner? {
+    guard memoryUser(on: connection) != nil else { return nil }
+    if let mp = connection as? MoviePilotServerConnection, mp.client.requiresPersonalBinding {
+      guard let status = await scope.personalBindingStatus(for: server), status == .bound || status == .unbound else { return nil }
+    }
     try scope.check()
     try checkDestination(server.destination)
-    return .init(key: LibraryRecognitionHistory.digest(identity), instance: instance)
+    guard let owner = knownMemoryOwner(for: server, on: connection) else { return nil }
+    // 只有面板或已有记忆核实过实例、且库列表已清空时才补读。正常过期不增加请求。
+    if connection is MoviePilotServerConnection, owner.instance == nil,
+      presentedInstance != nil || records.contains(where: { $0.key == owner.key && $0.instance != nil }),
+      let api = scope.apiService {
+      let key = MediaLibraryServer(name: server.name, destination: server.destination)
+      if api.sessionScope.mediaServerLibrariesCache.cachedValue(for: key, allowExpired: true) == nil, api.canBrowseLibrary(on: key) {
+        _ = await PlaybackMetadataLookup.withinTimeout(.seconds(MediaServerHTTP.quickTimeout)) {
+          try? await api.fetchMediaServerLibraries(server: key)
+        }
+        try scope.check()
+        try checkDestination(server.destination)
+        return knownMemoryOwner(for: server, on: connection)
+      }
+    }
+    return owner
   }
 
   func currentItem(

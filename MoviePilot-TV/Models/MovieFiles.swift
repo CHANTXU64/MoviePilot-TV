@@ -5,7 +5,7 @@ nonisolated struct MovieFile: Equatable, Sendable, Identifiable {
   let id: ServerFileRef
   /// 列出时所在的服务器。同名服务器换了地址或账号后，不能拿旧编号去新服务器上播。
   let destination: PlaybackServer.Destination
-  let item: ServerMediaItem
+  var item: ServerMediaItem
   var memoryOwner: FileMemoryOwner?
   var isPreferred = false
   /// 只有原本靠入库条目 ID 找到、没有共同外部编号的文件，才允许继续只按 ID 复核。
@@ -52,9 +52,24 @@ nonisolated struct MovieFile: Equatable, Sendable, Identifiable {
     }
   }
 
-  /// 首屏「播放」用哪一份：设过首选的，其次看到一半的，都没有时按列出的顺序取第一份。
+  /// 在同一台服务器的多份副本中优先接着看，忽略已被看完记录取代的续播点。
   static func defaultIndex(in files: [MovieFile]) -> Int? {
     if let preferred = files.firstIndex(where: \.isPreferred) { return preferred }
+    return progressIndex(in: files, resumeOnly: false)
+  }
+
+  /// 首屏已有可用文件。另一台只有明确的续播点更近时才替换它，同一时间或无法比较时保持不变。
+  func improvedResume(in files: [MovieFile]) -> MovieFile? {
+    guard let index = Self.progressIndex(in: files, resumeOnly: true) else { return nil }
+    let next = files[index]
+    guard next.id != id else { return nil }
+    if watchState.resumes {
+      guard let current = watchState.lastPlayedAt, let later = next.watchState.lastPlayedAt, later > current else { return nil }
+    }
+    return next
+  }
+
+  private static func progressIndex(in files: [MovieFile], resumeOnly: Bool) -> Int? {
     let finished = files.map(\.watchState).filter { $0.completed && !$0.resumes }
     /// 看到一半以后又看完了另一份，不接着播更早留下的续播点。缺少观看时间、比不出先后时为 nil。
     func isOutdated(_ index: Int) -> Bool? {
@@ -70,6 +85,7 @@ nonisolated struct MovieFile: Equatable, Sendable, Identifiable {
       let (left, right) = (files[lhs].watchState, files[rhs].watchState)
       return (left.lastPlayedAt ?? .distantPast, left.watchedSeconds) < (right.lastPlayedAt ?? .distantPast, right.watchedSeconds)
     }
+    if resumeOnly { return latest }
     // 比不出先后的不提前，也不跳过。
     return latest ?? files.indices.first { !resuming.contains($0) || isOutdated($0) != true }
   }
@@ -94,9 +110,15 @@ struct MoviePlayDecision: Equatable {
 /// 播放选项面板里的一份文件。读不到版本和轨道时 `details` 为 nil，仍可按默认设置播放。
 nonisolated struct MovieFileOption: Equatable, Sendable, Identifiable {
   var file: MovieFile
-  let details: EpisodeFileDetails?
+  var details: EpisodeFileDetails?
   var playbackRestriction: String?
+  var isReadingDetails = false
+  var requiresSourceCheck = false
   var id: ServerFileRef { file.id }
+  var canChangePreference: Bool {
+    file.memoryOwner != nil && (file.isPreferred ||
+      (!isReadingDetails && playbackRestriction == nil && (!requiresSourceCheck || details != nil)))
+  }
 }
 
 /// 播放选项面板读到的文件，和这次没读到的服务器。
@@ -109,8 +131,50 @@ nonisolated struct MovieFileList: Equatable, Sendable {
     let incomplete: Bool
   }
 
-  let servers: [ServerRead]
-  let preferred: MovieFilePreference?
+  var servers: [ServerRead]
+  var preferred: MovieFilePreference?
+  var lastPlayed: MovieFilePreference?
+  var firstServer: String?
+  var searching: Set<PlaybackServer.Destination> = []
+  var verifying: Set<String> = []
+
+  /// 首屏文件只能在原目标上复核。首选和上次播放另有归属要求，不允许用首屏提示绕过。
+  private func headerOption(_ header: MovieFileTarget, in options: [MovieFileOption]) -> MovieFileOption? {
+    guard header.file != preferred?.file, header.file != lastPlayed?.file else { return nil }
+    return options.first {
+      $0.id == header.file && $0.file.destination == header.destination && (!header.requiresExternalMatch || $0.file.requiresExternalMatch)
+    }
+  }
+
+  func resumeFile(for header: MovieFileTarget) -> MovieFile? {
+    guard let file = headerOption(header, in: options)?.file, file.watchState.resumes else { return nil }
+    return file
+  }
+
+  /// 显示顺序沿用目录。没有已核实的记忆时，面板沿用首屏，初选从最先找到的那台上挑。
+  func automatic(
+    in options: [MovieFileOption], header: MovieFileTarget? = nil, retaining previous: MovieFile? = nil
+  ) -> MovieFileOption? {
+    // 按优先级逐项判断。已有低优先级文件也不能抢在待核实的目标之前成为默认项。
+    func pending(_ record: MovieFilePreference?) -> Bool {
+      guard let record, record.owner != nil,
+        let server = servers.first(where: { $0.name == record.file.server }) else { return false }
+      return searching.contains(server.destination)
+        || (verifying.contains(server.name) && server.options.contains { $0.id == record.file })
+    }
+    if pending(preferred) { return nil }
+    if let preferred = options.first(where: \.file.isPreferred) { return preferred }
+    if pending(lastPlayed) { return nil }
+    if let lastPlayed, let recent = options.first(where: { lastPlayed.matches($0.file) }) { return recent }
+    if let previous, unreadServers.contains(previous.id.server),
+      let retained = options.first(where: { previous.matches($0.file) }) { return retained }
+    if let header, header.file != preferred?.file, header.file != lastPlayed?.file {
+      if searching.contains(header.destination) { return nil }
+      if let current = headerOption(header, in: options) { return current }
+    }
+    let copies = firstServer.map { name in options.filter { $0.id.server == name } } ?? options
+    return MovieFile.defaultIndex(in: copies.map(\.file)).map { copies[$0] }
+  }
   var unreadServers: [String] { servers.filter { $0.incomplete && $0.options.isEmpty }.map(\.name) }
   var partialServers: [String] { servers.filter { $0.incomplete && !$0.options.isEmpty }.map(\.name) }
   var options: [MovieFileOption] { keepingUnread(from: []) }
@@ -147,7 +211,7 @@ nonisolated struct MovieFilePreference: Equatable, Sendable {
   }
 }
 
-/// 电影的首选文件，存在当前 MP 账号的偏好分区，每部电影最多一份。
+/// 当前 MP 账号的显式首选和上次播放分别保存，共用作品与服务器的核对规则。
 @MainActor
 struct MovieFileMemory {
   private struct Record: Codable {
@@ -186,13 +250,21 @@ struct MovieFileMemory {
     return primary.isEmpty ? aliases : primary
   }
 
-  private func read() throws -> [Record] {
-    guard let saved = try data.readData(for: .movieFileMemory) else { return [] }
+  private func read(_ key: AccountPreferenceID) throws -> [Record] {
+    guard let saved = try data.readData(for: key) else { return [] }
     return (try? JSONDecoder().decode([Record].self, from: saved)) ?? []
   }
 
   func preferredFile(for movie: LibraryItemExpectation) -> MovieFilePreference? {
-    guard let saved = try? read() else { return nil }
+    file(for: movie, key: .movieFileMemory)
+  }
+
+  func lastPlayed(for movie: LibraryItemExpectation) -> MovieFilePreference? {
+    file(for: movie, key: .lastPlayedMovieFiles)
+  }
+
+  private func file(for movie: LibraryItemExpectation, key: AccountPreferenceID) -> MovieFilePreference? {
+    guard let saved = try? read(key) else { return nil }
     let found = matches(movie, in: saved)
     guard found.count == 1, let index = found.first else { return nil }
     return .init(file: saved[index].file, owner: saved[index].owner)
@@ -200,23 +272,36 @@ struct MovieFileMemory {
 
   /// `file` 为 nil 时取消这部电影的首选。没有外部编号的电影认不出是哪一部，不保存。
   func setPreferred(_ file: MovieFilePreference?, for movie: LibraryItemExpectation) -> Bool {
-    guard !movie.externalIDs.isEmpty, var saved = try? read() else { return false }
+    save(file, for: movie, key: .movieFileMemory, policy: .userIntent)
+  }
+
+  func recordPlayback(_ file: MovieFilePreference, for movie: LibraryItemExpectation) {
+    _ = save(file, for: movie, key: .lastPlayedMovieFiles, policy: .maintenance)
+  }
+
+  private func save(
+    _ file: MovieFilePreference?, for movie: LibraryItemExpectation, key: AccountPreferenceID, policy: AccountPreferenceWritePolicy
+  ) -> Bool {
+    guard !movie.externalIDs.isEmpty, var saved = try? read(key) else { return false }
     let found = matches(movie, in: saved)
     guard found.count <= 1 else { return false }
     let previous = found.first.map { saved.remove(at: $0) }
     if let file {
       guard let owner = file.owner else { return false }
+      // 本次未读到库实例，不能把先前核实过的同一服务器记成只需匹配账号。
+      if let known = previous?.owner, known.key == owner.key, known.instance != nil, owner.instance == nil { return false }
       var ids = previous?.ids ?? [:]
       for (source, value) in movie.externalIDs { ids[source] = value.lowercased() }
       saved.append(Record(
         file: file.file, owner: owner, primarySource: previous?.primarySource ?? movie.primarySource,
         works: Set(ids.map { "\($0.key)=\($0.value)" })))
     }
-    return data.save(Array(saved.suffix(PlaybackMemoryCodec.entryLimit)), for: .movieFileMemory, policy: .userIntent)
+    return data.save(Array(saved.suffix(PlaybackMemoryCodec.entryLimit)), for: key, policy: policy)
   }
 
   /// 显式清除也能删除损坏的偏好。
   func clear() -> Bool {
-    data.setData(nil, for: .movieFileMemory) && data.data(for: .movieFileMemory) == nil
+    let history = data.setData(nil, for: .lastPlayedMovieFiles) && data.data(for: .lastPlayedMovieFiles) == nil
+    return data.setData(nil, for: .movieFileMemory) && data.data(for: .movieFileMemory) == nil && history
   }
 }

@@ -1199,7 +1199,8 @@ struct MediaDetailView: View {
     .sheet(isPresented: $showsPlaybackOptions, onDismiss: runAfterPlaybackOptions) {
       MoviePlaybackSheet(
         movie: viewModel.detail, resumes: viewModel.movieWatchState?.resumes == true,
-        loadFiles: { await viewModel.movieFileOptions() },
+        header: viewModel.moviePlayDecision?.target.movieFile,
+        loadFiles: { await viewModel.movieFileOptions(onUpdate: $0) },
         setPreferred: viewModel.movieFilePreferenceWriter,
         onPlay: { choice in
           let snapshot = apiService.sessionSnapshot()
@@ -1811,6 +1812,7 @@ struct MediaDetailView: View {
               if detail.type == "电影" {
                 Button {
                   guard allowsRequests, !isEntryLoading, playbackTarget != nil else { return }
+                  viewModel.freezeMovieSelection()
                   showsPlaybackOptions = true
                 } label: {
                   Image(systemName: AppSymbol.playbackOptions)
