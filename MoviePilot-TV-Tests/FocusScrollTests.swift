@@ -610,6 +610,20 @@ final class FocusScrollTests: XCTestCase {
     }
   }
 
+  func testPosterGridOnlyRedirectsFromCardsAboveTheGapInTheLastRow() {
+    func redirected(_ itemCount: Int) -> [Int] {
+      (0..<itemCount).filter {
+        GridLastRowRedirector.isAboveGap(index: $0, itemCount: itemCount, columnCount: 6)
+      }
+    }
+    XCTAssertEqual(redirected(14), [8, 9, 10, 11])
+    XCTAssertEqual(redirected(7), [1, 2, 3, 4, 5])
+    XCTAssertEqual(redirected(11), [5])
+    // 最后一排排满，或者只有一排。
+    XCTAssertEqual(redirected(12), [])
+    XCTAssertEqual(redirected(4), [])
+  }
+
   func testMediaLibraryCardCanFocusBeforeImageActivationAndRespectsRetention() async throws {
     let model = LibraryImageFixture()
     try await withWindow(LibraryImageHost(model: model)) { window in
