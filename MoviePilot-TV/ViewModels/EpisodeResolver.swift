@@ -295,6 +295,7 @@ final class EpisodeResolver {
   func episodePlaybackLookup(
     for episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, forceRefresh: Bool = false,
     forDisplay: Bool = true, allowsHistoryPreview: Bool = true, checking target: MoviePilotEpisode? = nil,
+    checkingFile: ServerFileRef? = nil,
     panel: PlaybackPanelRead? = nil, onUpdate: (@MainActor (EpisodePlaybackLookup) -> Void)? = nil
   ) async -> EpisodePlaybackLookup? {
     guard scope.canContinue else { return nil }
@@ -335,7 +336,7 @@ final class EpisodeResolver {
         })
         return try await self.displayLookup(
           episodes, context: context, lookups: lookups, catalog: catalog, forDisplay: forDisplay,
-          progressRead: progressRead, forceRefresh: forceRefresh, panel: panel, checking: target)
+          progressRead: progressRead, forceRefresh: forceRefresh, panel: panel, checking: target, checkingFile: checkingFile)
       }
     } catch {
       if error is CancellationError || !scope.canContinue { return nil }
@@ -357,7 +358,7 @@ final class EpisodeResolver {
   private func displayLookup(
     _ episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, lookups: [ServerEpisodeLookup],
     catalog: PlaybackServerCatalog, forDisplay: Bool, progressRead: PlaybackProgressRead, forceRefresh: Bool,
-    panel: PlaybackPanelRead?, checking target: MoviePilotEpisode? = nil,
+    panel: PlaybackPanelRead?, checking target: MoviePilotEpisode? = nil, checkingFile: ServerFileRef? = nil,
     pending: Set<String> = [], includeParts: Bool = true
   ) async throws -> EpisodePlaybackLookup {
     let searching = catalog.playable.first { pending.contains($0.name) }
@@ -475,7 +476,7 @@ final class EpisodeResolver {
             local[i].sidecar = .canCheck
           }
           if forceRefresh, target == episode {
-            try await self.checkSidecars(in: &local, for: episode, on: server)
+            try await self.checkSidecars(in: &local, for: episode, on: server, prioritizing: checkingFile)
           }
         }
         options += local
@@ -528,12 +529,18 @@ final class EpisodeResolver {
 
   /// 仅为单集面板补充核对结果，不改变起播、续播、连播和试看共用的索引。
   private func checkSidecars(
-    in files: inout [EpisodeFileCandidate], for target: MoviePilotEpisode, on server: PlaybackServer
+    in files: inout [EpisodeFileCandidate], for target: MoviePilotEpisode, on server: PlaybackServer,
+    prioritizing selected: ServerFileRef?
   ) async throws {
-    let candidates = files.filter { $0.sidecar == .canCheck }
+    var candidates = files.filter { $0.sidecar == .canCheck }
     guard !candidates.isEmpty else { return }
+    // 只调整本次读取顺序，原始候选、默认播放文件与续播位置保持不变。
+    if let selected, let index = candidates.firstIndex(where: { $0.id == selected }), index > 0 {
+      let first = candidates.remove(at: index)
+      candidates.insert(first, at: 0)
+    }
     do {
-      let matches = try await serverPool.withConnection(to: server) { connection in
+      let matches = try await serverPool.withConnection(to: server) { [candidates] connection in
         try await EpisodeNFO.matchingFiles(candidates, target: target, on: connection, scope: self.scope)
       }
       for i in files.indices where matches.contains(files[i].id.itemID) {

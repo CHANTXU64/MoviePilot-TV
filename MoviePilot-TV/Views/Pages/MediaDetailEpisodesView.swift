@@ -292,7 +292,7 @@ private struct EpisodeBrowser: View {
     var availabilityRetries: [Int: Int] = [:]
     /// 后台补查查到新结果的次数：变了就重读播放状态，不强制重读服务器。
     var availabilityUpdates = 0
-    var checkedEpisode: MoviePilotEpisode?
+    var recheck: (episode: MoviePilotEpisode, file: ServerFileRef?)?
   }
 
   /// 一季每集能不能播。`source` 变了（入库条目、应用内播放开关）就作废重查。
@@ -625,11 +625,11 @@ private struct EpisodeBrowser: View {
       onCannotReportSeasonChange?(cannotReport)
     }
     .onChange(of: panelEpisode) { previous, episode in
-      group.checkedEpisode = nil
+      group.recheck = nil
       if let episode {
         if entry(for: episode)?.needsSeasonSupplement != false,
           currentAvailability(season: episode.seasonNumber)?.canSupplementEpisodes == true {
-          group.checkedEpisode = episode
+          group.recheck = (episode, nil)
         }
         // 打开面板才补查全部副本。关掉时取消仍在进行的补查，卡片恢复自己的时限。
         group.availabilityUpdates += 1
@@ -1133,7 +1133,7 @@ private struct EpisodeBrowser: View {
     case .cancelTrial(let id): cancelTrial(id)
     case .recheck:
       panelRead = EpisodePanelRead(apiService.sessionScope.playbackCoordinator.beginPanelRead())
-      group.checkedEpisode = episode
+      group.recheck = (episode, choice.file?.id)
       retryAvailability(season: episode.seasonNumber)
     case .trialUnavailable: break
     }
@@ -1393,9 +1393,10 @@ private struct EpisodeBrowser: View {
       }
       group.availability[request.season] = state
     }
+    let recheck = group.recheck.flatMap { episodes.contains($0.episode) ? $0 : nil }
     let lookup = await apiService.sessionScope.playbackCoordinator.episodePlaybackLookup(
       for: episodes, context: context, forceRefresh: forceRefresh,
-      checking: group.checkedEpisode.flatMap { episodes.contains($0) ? $0 : nil }, panel: panel == nil ? nil : panelRead?.listing
+      checking: recheck?.episode, checkingFile: recheck?.file, panel: panel == nil ? nil : panelRead?.listing
     ) { update in
       if previous?.results != nil {
         guard let id = panel?.tmdbEpisodeID, update.candidates[id]?.isEmpty == false else { return }

@@ -1118,12 +1118,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 同 `episodeAvailability`，另外带回能播的集在服务器上的文件时长和观看进度。
   func episodePlaybackLookup(
     for episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, forceRefresh: Bool = false,
-    checking target: MoviePilotEpisode? = nil, panel: PlaybackPanelRead? = nil,
+    checking target: MoviePilotEpisode? = nil, checkingFile: ServerFileRef? = nil, panel: PlaybackPanelRead? = nil,
     onUpdate: (@MainActor (EpisodePlaybackLookup) -> Void)? = nil
   ) async -> EpisodePlaybackLookup? {
     guard scope.canContinue, allowsPlayback else { return nil }
     return await episodeResolver.episodePlaybackLookup(
-      for: episodes, context: context, forceRefresh: forceRefresh, checking: target,
+      for: episodes, context: context, forceRefresh: forceRefresh, checking: target, checkingFile: checkingFile,
       panel: panel, onUpdate: onUpdate)
   }
 

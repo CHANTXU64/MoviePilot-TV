@@ -34323,6 +34323,34 @@ extension PlaybackCoordinatorTests {
     }
   }
 
+  func testEpisodeNFORecheckPrioritizesFifthFileWithoutMovingItOrChangingResume() async throws {
+    configureLibraryWithoutEpisodeIDs(Self.nfoEpisode("f1", resume: true), Self.nfoEpisode("f2"),
+      Self.nfoEpisode("f3"), Self.nfoEpisode("f4"), Self.nfoEpisode("third"))
+    try configureEpisodeSidecar()
+    let app = makeCoordinator(makeService())
+    defer { app.endCurrentSession() }
+    let season = try defaultSeason2Episodes()
+    let show = context(group: nil)
+    let initial = await app.episodePlaybackLookup(for: season, context: show, forceRefresh: true, checking: season[1])
+    let files = try XCTUnwrap(initial?.candidates[555])
+    XCTAssertEqual(files.count, 5)
+    let fifth = try XCTUnwrap(files.last)
+    XCTAssertEqual(fifth.id.itemID, "third")
+    XCTAssertEqual(fifth.sidecar, .canCheck)
+    let start = PlaybackURLProtocol.stub.requests().count
+    let result = await app.episodePlaybackLookup(for: season, context: show, forceRefresh: true,
+      checking: season[1], checkingFile: fifth.id)
+    let checked = try XCTUnwrap(result?.candidates[555])
+    XCTAssertEqual(checked.map(\.id), files.map(\.id))
+    XCTAssertEqual(checked.last?.sidecar, .matched)
+    XCTAssertEqual(result?.watchProgress, initial?.watchProgress)
+    XCTAssertEqual(result?.availability, initial?.availability)
+    let requests = PlaybackURLProtocol.stub.requests().dropFirst(start)
+    let directories = requests.filter { $0.url.path.hasSuffix("/storage/agent/list") }
+      .compactMap { try? JSONDecoder().decode(DiscFileItem.self, from: $0.body) }.filter { $0.type == "dir" }
+    XCTAssertEqual(directories.count, 4)
+  }
+
   func testEpisodeNFODoesNotReplaceResumeFileOrReorderCandidates() async throws {
     configureLibraryWithoutEpisodeIDs(Self.nfoEpisode("watching", resume: true), Self.nfoEpisode("third"))
     try configureEpisodeSidecar()
