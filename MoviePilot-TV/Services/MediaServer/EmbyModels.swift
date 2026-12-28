@@ -455,6 +455,8 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
   let container: String?
   let `protocol`: String?
   let isRemoteFlag: Bool?
+  /// 仅留在本次 PlaybackInfo 的原始片源中，不能进入条目、选版记忆或日志。
+  let directSTRMCandidate: URL?
   let supportsDirectPlay: Bool?
   let mediaStreams: [EmbyMediaStream]
   private let droppedMediaStreams: Bool
@@ -478,6 +480,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     self.container = container
     self.protocol = `protocol`
     isRemoteFlag = nil
+    directSTRMCandidate = nil
     supportsDirectPlay = nil
     self.mediaStreams = mediaStreams
     droppedMediaStreams = false
@@ -496,6 +499,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     case container = "Container"
     case `protocol` = "Protocol"
     case isRemoteFlag = "IsRemote"
+    case requiredHTTPHeaders = "RequiredHttpHeaders"
     case mediaStreams = "MediaStreams"
     case path = "Path"
     case videoType = "VideoType"
@@ -529,6 +533,21 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     supportsDirectPlay = try? container.decode(Bool.self, forKey: .supportsDirectPlay)
     self.protocol = try? container.decodeIfPresent(String.self, forKey: .protocol)
     isRemoteFlag = try? container.decodeIfPresent(Bool.self, forKey: .isRemoteFlag)
+    // 已解析的 STRM 常被标成 mkv。附加头和不明格式的鉴权要求留给 Emby 自己处理。
+    let noHeaders: Bool
+    do {
+      noHeaders = try container.decodeIfPresent([String: String].self, forKey: .requiredHTTPHeaders)?.isEmpty ?? true
+    } catch {
+      noHeaders = false
+    }
+    let transport = self.protocol?.nilIfBlank?.lowercased()
+    let http = transport == "http" || transport == "https"
+    if noHeaders, supportsDirectPlay != false, let path,
+      http || (transport == nil && (isRemoteFlag == true || normalizedFormat == "strm")) {
+      directSTRMCandidate = Self.directSTRMURL(path)
+    } else {
+      directSTRMCandidate = nil
+    }
     let streams = try? container.decodeIfPresent([LossyDecodable<EmbyMediaStream>].self, forKey: .mediaStreams)
     mediaStreams = streams?.compactMap(\.value) ?? []
     // 尾部流损坏时，剩余流仍可能恰好连号。保留这条信息，不改变选轨使用的位置。

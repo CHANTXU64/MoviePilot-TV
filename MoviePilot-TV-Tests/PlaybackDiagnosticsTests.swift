@@ -222,6 +222,48 @@ final class PlaybackDiagnosticsTests: XCTestCase {
     XCTAssertEqual(lines.filter { $0.contains("请求至响应") }.count, 4)
   }
 
+  func testSTRMIndependentProbeTimeoutPreservesFirstByteDefault() throws {
+    var request = try payload()
+    let defaults = AetherPlayer.makeLoadOptions(payload: request, preferences: .init(), matchContentEnabled: false)
+    request.sizeProbeTimeout = 2
+    let options = AetherPlayer.makeLoadOptions(payload: request, preferences: .init(), matchContentEnabled: false)
+    XCTAssertEqual(options.sourceOpenPolicy.firstByteTimeout, defaults.sourceOpenPolicy.firstByteTimeout)
+    XCTAssertEqual(options.sourceOpenPolicy.sizeProbeTimeout, 2)
+  }
+
+  func testSTRMReadErrorTakesPrecedenceOverSyntheticConnectionFailure() {
+    let diagnostics = PlaybackDiagnostics(playbackID: UUID()) { _, _ in }
+    let wrapped = PlaybackFailure(kind: "sourceOpenFailed", underlyingDomain: NSURLErrorDomain,
+      underlyingCode: NSURLErrorCannotConnectToHost, message: "")
+    XCTAssertEqual(diagnostics.initialConnectionError(for: wrapped), NSURLErrorCannotConnectToHost)
+    for _ in 0..<2 {
+      diagnostics.record(.init(context: diagnostics.context, requestID: UUID(), role: .persistentRead,
+        phase: .completed, elapsed: 100, errorCode: NSURLErrorNetworkConnectionLost))
+    }
+    diagnostics.finishLoad("失败")
+    XCTAssertEqual(diagnostics.initialConnectionError(for: wrapped), NSURLErrorNetworkConnectionLost)
+    let timeout = PlaybackFailure(kind: "sourceOpenFailed", underlyingDomain: NSURLErrorDomain,
+      underlyingCode: NSURLErrorTimedOut, message: "")
+    XCTAssertEqual(diagnostics.initialConnectionError(for: timeout), NSURLErrorTimedOut)
+  }
+
+  func testDirectSTRMConnectEvidenceIgnoresPrefetchAndRedirects() {
+    let diagnostics = PlaybackDiagnostics(playbackID: UUID()) { _, _ in }
+    let failure = PlaybackFailure(kind: "sourceOpenFailed", message: "")
+    let request = UUID()
+    diagnostics.record(.init(context: diagnostics.context, requestID: UUID(), role: .tailPrefetch,
+      phase: .completed, elapsed: 40, errorCode: NSURLErrorCannotFindHost))
+    XCTAssertNil(diagnostics.initialConnectionError(for: failure))
+    diagnostics.record(.init(context: diagnostics.context, requestID: request, role: .persistentRead,
+      phase: .completed, elapsed: 50, errorCode: NSURLErrorCannotFindHost))
+    XCTAssertEqual(diagnostics.initialConnectionError(for: failure), NSURLErrorCannotFindHost)
+    diagnostics.record(.init(context: diagnostics.context, requestID: UUID(), role: .persistentRead,
+      phase: .redirect, elapsed: 60, status: 302))
+    XCTAssertNil(diagnostics.initialConnectionError(for: failure))
+    XCTAssertNil(diagnostics.initialConnectionError(for: .init(
+      kind: "sourceOpenFailed", underlyingDomain: NSURLErrorDomain, underlyingCode: NSURLErrorCannotFindHost, message: "")))
+  }
+
   func testNetworkTimingFollowsAttemptAcrossRetryAndRejectsLateEvents() async throws {
     let signals = EngineSignalsStandIn()
     var contexts: [SourceNetworkDiagnostics.Context] = []

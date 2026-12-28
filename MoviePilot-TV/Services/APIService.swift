@@ -2681,7 +2681,8 @@ class APIService: ObservableObject {
       request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
     case .file:
       request.cachePolicy = .reloadIgnoringLocalCacheData
-      request.timeoutInterval = 30
+      // 外挂字幕可能由反代实时生成字体子集，首批数据要等整份脚本处理完成。
+      request.timeoutInterval = 90
       request.setValue("*/*", forHTTPHeaderField: "Accept")
     }
     if let token = lease.token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }

@@ -252,9 +252,6 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       hasSingleSource: info.hasSingleSource)
     let playSessionID = info.playSessionID
     return PlaybackSelection(version: version) {
-      if selection.source.isUnresolvedSTRM {
-        Logger.info("[Playback] Emby 尚未读到 STRM 的媒体信息，尝试由服务器取流")
-      }
       let streamURL = try await perform(.readPlaybackInfo) {
         try client.directStreamURL(itemID: item.id, selection: selection, playSessionID: playSessionID)
       }
@@ -262,15 +259,24 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       logSkippedExternalSubtitles(in: selection.source, resolvedPositions: Set(subtitles.map { $0.position }))
       // 选源时可兼容缺少 Protocol 的旧回包，省略附件读取则需要明确的本地文件声明。
       let localFile = selection.source.protocol?.nilIfBlank?.lowercased() == "file" && !selection.source.isRemote
+      let sidecars = externalSubtitles(subtitles)
+      let server = PlaybackRoute(
+        payload: PlaybackPayload(
+          media: .url(streamURL, verifiedMediaSourceID: localFile ? version.uniqueSourceID : nil),
+          firstByteTimeout: selection.source.isRemote ? 10 : nil, externalSubtitles: sidecars),
+        sourceDescription: "直连 Emby")
+      let direct = client.strmURL(for: version, source: selection.source).map { url in
+        PlaybackRoute(
+          kind: .strmDirect,
+          payload: PlaybackPayload(
+            media: .url(url), firstByteTimeout: 3, sizeProbeTimeout: 2, checksSTRMRedirects: true,
+            externalSubtitles: sidecars),
+          sourceDescription: "STRM 直链")
+      }
       return PreparedStream(
         version: version, reporting: .independent(sessionID: playSessionID, capabilities: usesUserData ? .all : []),
-        primary: PlaybackRoute(
-          payload: PlaybackPayload(
-            media: .url(streamURL, verifiedMediaSourceID: localFile ? version.uniqueSourceID : nil),
-            firstByteTimeout: selection.source.isRemote ? 10 : nil,
-            externalSubtitles: externalSubtitles(subtitles)),
-          sourceDescription: "直连 Emby"),
-        fallbacks: [], progressNotice: progressNotice)
+        primary: direct ?? server, fallbacks: direct == nil ? [] : [server],
+        routePolicy: direct == nil ? .ordered : .directSTRMWithServerFallback, progressNotice: progressNotice)
     }
   }
 

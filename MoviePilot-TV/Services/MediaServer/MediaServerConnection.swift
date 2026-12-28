@@ -93,7 +93,7 @@ protocol MediaServerConnection: Sendable {
   func items(ids: [String]) async throws -> [ServerMediaItem]
   /// 按外部编号搜索的候选条目，调用方须再用 `LibraryItemExpectation.accepts` 核对。没有能搜的编号时返回空。
   /// 服务器报错、连不上等照常抛出，不能当作搜不到：调用方据此区分“这台上没有”和“无法确认”。
-  /// `includingMediaSources`：详情页进度分母修正要读每个版本的片长；起播、查找条目只需要编号和展示信息。
+  /// `includingMediaSources`：详情页进度分母修正要读每个版本的片长，起播时从播放信息读取版本列表。
   func items(matching expected: LibraryItemExpectation, includingMediaSources: Bool) async throws -> [ServerMediaItem]
   /// 服务器顺序的单集及本次未读全的范围。
   func episodes(seriesID: String) async throws -> ServerEpisodeRead
@@ -467,7 +467,8 @@ protocol PlaybackRouteCredentials: AnyObject {
   var isReady: Bool { get }
   var needsRenewal: Bool { get }
   func beforeResume() async
-  func refused(_ status: Int)
+  /// 旧头的迟到响应只等已经在进行的恢复，不可质询新凭据。
+  @discardableResult func refused(_ status: Int, forCurrentHeaders: Bool) -> SharedAttempt<Void>?
   func stop()
 }
 
@@ -475,7 +476,12 @@ extension PlaybackRouteCredentials {
   var requestCookieVault: ResourceCookieVault? { nil }
 }
 
+enum PlaybackRouteKind: Sendable {
+  case strmDirect, mediaServer, moviePilotProxy
+}
+
 struct PlaybackRoute: Sendable {
+  var kind: PlaybackRouteKind = .mediaServer
   typealias CredentialFactory = @MainActor @Sendable () -> (any PlaybackRouteCredentials)?
 
   var payload: PlaybackPayload
@@ -549,6 +555,9 @@ protocol PlaybackProgressReporting: Sendable {
 
 /// 选定版本、可以交给播放器的流。
 struct PreparedStream: Sendable {
+  /// 服务器下发的线路顺序固定。只有适配器明确配对的 STRM 直链与服务器流可按网络情况调整顺序。
+  enum RoutePolicy: Sendable { case ordered, directSTRMWithServerFallback }
+
   let version: PlaybackVersion
   var item: ServerMediaItem { version.item }
   var source: ServerMediaSource { version.source }
@@ -562,6 +571,7 @@ struct PreparedStream: Sendable {
   let primary: PlaybackRoute
   /// 同一个文件、同一次会话的备用路由。
   let fallbacks: [PlaybackRoute]
+  var routePolicy: RoutePolicy = .ordered
   /// 取流时已经确定的限制。播放途中才发生的变化由同一条流的上报会话发布。
   var progressNotice: String?
 

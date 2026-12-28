@@ -82,8 +82,10 @@ extension MoviePilotServerConnection {
         let url: URL
         var headers: [String: String] = [:]
         var credentials: PlaybackRoute.CredentialFactory?
+        let kind: PlaybackRouteKind
         switch route.kind {
         case "mp_proxy":
+          kind = .moviePilotProxy
           // /stream 在上游 404/501 时也会退到条目本地文件，多版本不能借它证明目标。
           guard !multi, !hls, route.requires_same_origin_auth == true else { return nil }
           var params: [String: String] = [:]
@@ -96,8 +98,10 @@ extension MoviePilotServerConnection {
           guard route.requires_same_origin_auth != true, let direct = routeURL(route.url) else { return nil }
           url = direct
           if route.kind == "strm_direct" {
+            kind = .strmDirect
             guard !target.proxyOnly, !multi, route.headers?.isEmpty != false else { return nil }
           } else {
+            kind = .mediaServer
             let match = sourceMatch(url)
             if multi {
               guard match == .matches else { return nil }
@@ -124,17 +128,17 @@ extension MoviePilotServerConnection {
         }
         guard seen.insert(url).inserted else { return nil }
         return PlaybackRoute(
-          payload: PlaybackPayload(media: .url(url), headers: headers),
-          makeCredentials: credentials, sourceDescription: sourceDescription(route.kind))
+          kind: kind, payload: PlaybackPayload(media: .url(url), headers: headers),
+          makeCredentials: credentials, sourceDescription: sourceDescription(kind))
       }
     }
 
     /// 只有代理路由经过 MoviePilot，其余由电视直接连到媒体服务器或 STRM 里写的地址。
-    private func sourceDescription(_ kind: String) -> String {
+    private func sourceDescription(_ kind: PlaybackRouteKind) -> String {
       switch kind {
-      case "mp_proxy": "经 MoviePilot 中转"
-      case "strm_direct": "STRM 直链"
-      default: "直连 \(type.capitalized)"
+      case .moviePilotProxy: "经 MoviePilot 中转"
+      case .strmDirect: "STRM 直链"
+      case .mediaServer: "直连 \(type.capitalized)"
       }
     }
 

@@ -152,6 +152,19 @@ final class PlaybackPayloadTests: XCTestCase {
     XCTAssertEqual(options.audioBridgeMode, .surroundCompat)
   }
 
+  func testSTRMRegistersEncodedAndDecodedPathsWithoutRegisteringRoot() throws {
+    let source = try url("https://files.example.com/d/tok%2Ben/a%20b.mkv")
+    let values = PlaybackEngineLog.secrets(in: .init(media: .url(source)), routeKind: .strmDirect)
+    XCTAssertTrue(values.contains("/d/tok%2Ben/a%20b.mkv"))
+    XCTAssertTrue(values.contains("/d/tok+en/a b.mkv"))
+    for root in ["https://files.example.com/", "https://files.example.com"] {
+      let payload = PlaybackPayload(media: .url(try url(root)))
+      let secrets = PlaybackEngineLog.secrets(in: payload, routeKind: .strmDirect)
+      XCTAssertTrue(secrets.contains(root))
+      XCTAssertFalse(secrets.contains("/"))
+    }
+  }
+
   /// 日志遮盖只登记地址里的主机名和敏感 query、外挂字幕的同样内容，以及带凭据的请求头；普通请求头不登记。
   func testSecretsRegisterSensitiveHeadersAndSubtitleHostsOnly() throws {
     let payload = PlaybackPayload(
@@ -170,7 +183,7 @@ final class PlaybackPayloadTests: XCTestCase {
         // 与视频地址同一个主机名、同一个密钥值：用来验证登记时会去重。
         ExternalSubtitle(url: try url("http://emby.home.example/e1.srt?token=k-456")),
       ])
-    let secrets = PlaybackEngineLog.secrets(in: payload)
+    let secrets = PlaybackEngineLog.secrets(in: payload, routeKind: .mediaServer)
 
     XCTAssertTrue(secrets.contains("emby.home.example"), "视频地址的主机名")
     XCTAssertTrue(secrets.contains("k-456"), "视频地址的密钥 query")
