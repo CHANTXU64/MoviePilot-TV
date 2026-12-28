@@ -396,18 +396,21 @@ struct MediaDetailView: View {
     case play, subscribe, search, otherInfo
   }
   @FocusState private var focusedButton: ButtonField?
-  /// Hero 里另外几个可聚焦按钮：TMDB、豆瓣、来源条目（Bangumi / AniList）、跳转媒体库。
+  /// Hero 里另外几个可聚焦按钮：播放选项、TMDB、豆瓣、来源条目（Bangumi / AniList）、跳转媒体库。
   ///
   /// 它们不进 `ButtonField`：那个枚举是「首选焦点 / 播放后焦点恢复」的目标集合，TMDB 识别期与
   /// 播放返回都不该把焦点写到这些按钮上。但判断「焦点是否还在头部按钮上」时必须算上它们，
   /// 否则焦点停在这些按钮上时第二页会被误锁。
   enum AuxiliaryHeaderField {
-    case tmdb, douban, source, library
+    case playbackOptions, tmdb, douban, source, library
   }
   @FocusState private var focusedAuxiliaryHeader: AuxiliaryHeaderField?
   @Environment(\.playbackFocusHandoff) private var playbackFocusHandoff
   /// 播放结束后等着把焦点补写回「播放」（见 `playbackFocusReturn`）。
   @State private var playButtonRestore = PlaybackFocusRestore<ButtonField>()
+  @State private var showsPlaybackOptions = false
+  /// 等面板退场再起播，播放界面不能盖在还没关掉的面板上。
+  @State private var afterPlaybackOptions: (() -> Void)?
 
   /// 音乐走独立订阅链，TV 不提供入口：既不能当电影直接订阅，也不能进分季流程（否则是死按钮）。
   private var canSubscribeMedia: Bool {
@@ -483,7 +486,7 @@ struct MediaDetailView: View {
   /// 从 Tab 栏下移时，落点是按几何在正下方找最近的可聚焦项：第二页的行横贯整宽，任何 x 都有东西接；
   /// Hero 的按钮只占左侧一串。不挡住的话，Tab 停在这串按钮之外时下移会越过 Hero 直接落到第二页首行，
   /// 再被 `isContentFocused` 当成「要翻页」把整页翻走。挡住后下移只剩头部按钮可落。
-  /// 头部按钮有两个焦点来源：`focusedButton` 和 `focusedAuxiliaryHeader`（TMDB、豆瓣、来源条目、跳转媒体库），两个都要算，
+  /// 头部按钮有两个焦点来源：`focusedButton` 和 `focusedAuxiliaryHeader`（播放选项、TMDB、豆瓣、来源条目、跳转媒体库），两个都要算，
   /// 漏一个就会让焦点停在那两个按钮上时下移进不了第二页。
   /// 不用 `isHeroFocused` 判：它挂在不可聚焦的容器上，焦点离开后是否回落没有源码保证。
   private var locksContentPage: Bool {
@@ -1177,6 +1180,8 @@ struct MediaDetailView: View {
       showUnsubscribeConfirm = false
       unsubscribeConfirmation = nil
       selectedDoubanDiscussion = nil
+      afterPlaybackOptions = nil
+      showsPlaybackOptions = false
     }
     .mediaSubscriptionAlerts(using: subscriptionHandler)
     // 短评/影评详情：正文长文靠段落焦点停靠点驱动纵向滚动，不用浏览器打开豆瓣链接。
@@ -1184,6 +1189,25 @@ struct MediaDetailView: View {
       DoubanDiscussionDetailSheet(
         entry: entry,
         avatarURL: apiService.getDoubanCommentAvatarImageUrl(entry.avatar)
+      )
+    }
+    .sheet(isPresented: $showsPlaybackOptions, onDismiss: runAfterPlaybackOptions) {
+      MoviePlaybackSheet(
+        movie: viewModel.detail, resumes: viewModel.movieWatchState?.resumes == true,
+        loadFiles: { await viewModel.movieFileOptions() },
+        setPreferred: { viewModel.setPreferredMovieFile($0) },
+        onPlay: { choice in
+          let snapshot = apiService.sessionSnapshot()
+          afterPlaybackOptions = {
+            guard apiService.isSessionUnchanged(from: snapshot) else { return }
+            playbackFocusHandoff.play(
+              returningTo: .detailHeader(routeID: routeID), on: apiService.sessionScope.playbackCoordinator
+            ) {
+              viewModel.playMovie(choice)
+            }
+          }
+          showsPlaybackOptions = false
+        }
       )
     }
     // 播放结束或取消后回到头部「播放」，详情页已不在栈顶就不写焦点。
@@ -1215,6 +1239,12 @@ struct MediaDetailView: View {
         focusedButton = preferredHeaderFocus
       }
     ))
+  }
+
+  private func runAfterPlaybackOptions() {
+    let action = afterPlaybackOptions
+    afterPlaybackOptions = nil
+    action?()
   }
 
   private func navigateFromSecondPage(to destination: Person) {
@@ -1770,6 +1800,24 @@ struct MediaDetailView: View {
               .transition(.opacity)
               .accessibilityValue(
                 isEntryStillLoading || playbackTarget == nil || label == nil ? "加载中" : "")
+
+              // 剧在集列表里逐集选。
+              if detail.type == "电影" {
+                Button {
+                  guard allowsRequests, !isEntryLoading, playbackTarget != nil else { return }
+                  showsPlaybackOptions = true
+                } label: {
+                  Image(systemName: AppSymbol.playbackOptions)
+                    .foregroundStyle(.primary)
+                    .opacity(isEntryLoading ? 0.35 : 1)
+                }
+                .buttonBorderShape(.circle)
+                .disabled(playbackTarget == nil || isEntryLoading || !allowsRequests)
+                .focused($focusedAuxiliaryHeader, equals: .playbackOptions)
+                .transition(.opacity)
+                .accessibilityLabel("播放选项")
+                .accessibilityValue(isEntryStillLoading || playbackTarget == nil ? "加载中" : "")
+              }
             }
 
             // TMDB Jump Button：完整详情有编号用完整详情，没有时卡片有编号才用卡片，

@@ -220,13 +220,15 @@ struct EmbyClient {
   /// 按外部编号找条目（`AnyProviderIdEquals`，如 `tmdb.12345`），返回的是这台服务器自己的条目 ID。
   /// 不认识这个参数的服务器会返回不相干的条目，调用方须再核对返回条目的类型和编号。
   /// 带上简介和首播日期，MoviePilot 缺展示信息时用。
-  /// 起播需要条目路径来识别已经解析出真实容器的 STRM。只有详情页修正正片时长时才额外取版本列表。
+  /// 起播需要条目路径来识别已经解析出真实容器的 STRM。电影详情页额外读取版本列表和最后播放时间，
+  /// 用正片片长计算进度，合并同一文件的多个版本，并从几份文件中选出最近看的那份。
   func items(
     withAnyProviderID keys: [String], type: String?, userID: String, includingMediaSources: Bool = false,
     timeout: TimeInterval? = nil
   ) async throws -> [EmbyItem] {
     // 列表只返回显式请求的分卷数量，单条目查询则默认带上。
-    let fields = "ProviderIds,Overview,PremiereDate,PartCount,Path" + (includingMediaSources ? ",MediaSources" : "")
+    let fields = "ProviderIds,Overview,PremiereDate,PartCount,Path"
+      + (includingMediaSources ? ",MediaSources,UserDataLastPlayedDate" : "")
     let data = try await send(
       url(
         ["Users", userID, "Items"],

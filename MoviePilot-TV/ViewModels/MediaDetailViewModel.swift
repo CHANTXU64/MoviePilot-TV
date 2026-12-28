@@ -107,8 +107,10 @@ class MediaDetailViewModel: ObservableObject {
   /// 剧的「继续播放」：按服务器上的观看记录从接着看的那一集开始（见 `PlaybackEpisodeProgress`）。
   /// nil 时详情页显示普通的「播放」（`inAppPlaybackTarget`）。
   @Published private(set) var seriesPlayAction: SeriesPlayAction?
+  /// 电影的「播放」用哪一份文件和它的观看记录（见 `PlaybackCoordinator.movieSelection`）；读不到时为 nil，按 `inAppPlaybackTarget` 播。
+  @Published private(set) var moviePlayDecision: MoviePlayDecision?
   /// 电影观看记录决定是否显示「继续播放」。分段时长不全时只显示文字。
-  @Published private(set) var movieWatchState: PlaybackWatchState?
+  var movieWatchState: PlaybackWatchState? { moviePlayDecision?.watchState }
   var movieProgress: Double? { movieWatchState?.fraction }
   /// 这个播放目标的观看进度第一次读完（读到或读不到都算）。读完前「播放」按钮只有图标：
   /// 进度、集号读完一次写上，不先写「播放」再改成集号、再补进度条。播完后重读不清它，按钮照常显示上次的。
@@ -425,6 +427,14 @@ class MediaDetailViewModel: ObservableObject {
       .sink { [weak self] _ in self?.objectWillChange.send() }
       .store(in: &cancellables)
 
+    // 播放选项里改了首选文件，或设置页清除了播放记忆：按新的首选重选。
+    apiService.accountData.changes(for: [.movieFileMemory])
+      .sink { [weak self] _ in
+        guard let self, self.detail.type == "电影", let target = self.inAppPlaybackTarget else { return }
+        self.startWatchProgressLoad(target)
+      }
+      .store(in: &cancellables)
+
     // 设置页关掉豆瓣开关后，已经打开的详情页要立刻跟着隐藏（或打开后补一次解析）。
     apiService.accountData.changes(for: [.doubanComments, .doubanRecommendations])
       .sink { [weak self] _ in self?.doubanPreferencesDidChange() }
@@ -471,7 +481,7 @@ class MediaDetailViewModel: ObservableObject {
       inAppPlaybackTarget = nil
       showsPlayButtonPlaceholder = false
       seriesPlayAction = nil
-      movieWatchState = nil
+      moviePlayDecision = nil
       isPlayLabelReady = false
       episodeRowHint = nil
     }
@@ -2142,7 +2152,7 @@ class MediaDetailViewModel: ObservableObject {
     async let libraryAppURLPublished: Void = publishLibraryAppURL(for: itemRef, snapshot: snapshot)
     if offersPlayback {
       // MoviePilot 还没同步到的新条目（首页「最近添加」里刚入库的）入库查询查不到，用首页带来的
-      // 条目播放；起播前照常按编号核对（见 `PlaybackCoordinator.findLibraryItem`）。
+      // 条目播放；起播前照常按编号核对（见 `PlaybackCoordinator.libraryItems`）。
       await publishPlaybackTarget(itemRef ?? libraryItemHint, snapshot: snapshot)
     } else {
       endPlayButtonPlaceholder()
@@ -2258,6 +2268,7 @@ class MediaDetailViewModel: ObservableObject {
       if inAppPlaybackTarget != target {
         seriesProgressDecided = false
         isPlayLabelReady = false
+        moviePlayDecision = nil
       }
       inAppPlaybackTarget = target
       if let target {
@@ -2352,10 +2363,38 @@ class MediaDetailViewModel: ObservableObject {
 
   private func loadMovieProgress(_ target: PlaybackTarget) async {
     let snapshot = apiService.sessionSnapshot()
-    let progress = await apiService.sessionScope.playbackCoordinator.movieWatchState(for: target)
+    let decision = await apiService.sessionScope.playbackCoordinator.movieSelection(for: target)
     guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot), inAppPlaybackTarget == target
     else { return }
-    movieWatchState = progress
+    moviePlayDecision = decision
+    seriesProgressDecided = true
+  }
+
+  // MARK: - 电影的播放选项
+
+  func movieFileOptions() async -> MovieFileList? {
+    guard let inAppPlaybackTarget else { return nil }
+    return await apiService.sessionScope.playbackCoordinator.movieFileOptions(
+      for: inAppPlaybackTarget, workTMDBID: MediaIdentifier.validNumericIdentifier(detail.tmdb_id))
+  }
+
+  /// 保存后首屏按新的首选重读。
+  func setPreferredMovieFile(_ file: ServerFileRef?) -> Bool {
+    guard case .libraryItem(_, let expected, _, _) = inAppPlaybackTarget else { return false }
+    return MovieFileMemory(data: apiService.accountData).setPreferred(file, for: expected)
+  }
+
+  /// 面板里按下「播放」：播面板上显示的那一份。什么都没改时，它播不了仍可照常找别的文件。
+  func playMovie(_ choice: MoviePlaybackSheet.Choice?) {
+    guard let target = inAppPlaybackTarget else { return }
+    guard let choice, case .libraryItem(_, let expected, _, _) = target else {
+      playFromHeader(target)
+      return
+    }
+    let movie = MovieFileTarget(
+      file: choice.file.id, destination: choice.file.destination, expected: expected, pick: choice.pick)
+    let isAutomatic = !choice.isFileChosen && choice.pick == nil
+    apiService.sessionScope.playbackCoordinator.play(.movieFile(movie, fallback: isAutomatic ? target : nil), media: detail)
   }
 
   /// 播放结束、进度写回发完后重读（见 `PlaybackCoordinator.watchStateUpdates`）。播的是别的片时不动。
@@ -2630,15 +2669,13 @@ class MediaDetailViewModel: ObservableObject {
     return (numbers.sorted(), catalogComplete, catalog)
   }
 
-  /// 头部「播放」按下。剧只按这一次读出的「继续播放」结论做（按集起播、打开那一集的面板、说明为什么没法播；
+  /// 头部「播放」按下。电影播选定的那一份文件，还没定下时同样先等，读不到就按原入口播。
+  /// 剧只按这一次读出的「继续播放」结论做（按集起播、打开那一集的面板、说明为什么没法播；
   /// 不是 TMDB 来源的详情页按服务器的观看记录播）：结论还没定下（第一次读、播完或回前台重读，按钮上可能还是上一次的）时
   /// 先显示「正在准备播放」等它定下。不能趁没定下按旧结论或整剧播放：整剧播放会按服务器的观看记录直接播，不核对单集。
   func playFromHeader(_ target: PlaybackTarget) {
     let coordinator = apiService.sessionScope.playbackCoordinator
-    guard detail.type == "电视剧" else {
-      coordinator.play(target, media: detail)
-      return
-    }
+    let isSeries = detail.type == "电视剧"
     // 上次的结论是说明原因（读不到、对不上）：情况可能已经变了，按下时重读一次再定，不只重复上次的说明。
     // 重读会同步清掉 seriesProgressDecided；清掉后必须走下面的等待路径，不能拿旧的 .explain 立即再弹一次。
     if seriesProgressDecided, case .explain? = seriesPlayAction?.action, inAppPlaybackTarget == target {
@@ -2648,7 +2685,7 @@ class MediaDetailViewModel: ObservableObject {
       if let seriesPlayAction {
         performSeriesPlayAction(seriesPlayAction)
       } else {
-        coordinator.play(target, media: detail)
+        coordinator.play(moviePlayDecision?.target ?? target, media: detail)
       }
       return
     }
@@ -2672,6 +2709,7 @@ class MediaDetailViewModel: ObservableObject {
       guard !Task.isCancelled, !self.isPopped, self.inAppPlaybackTarget == target else {
         return nil
       }
+      guard isSeries else { return self.moviePlayDecision?.target ?? target }
       guard self.seriesProgressDecided else {
         try self.apiService.sessionScope.playbackCoordinator.checkLibraryTarget(target)
         throw PlaybackError.episodeUnavailable("读不到这部剧在媒体服务器上的观看记录，没法确定接着看哪一集，请稍后再试，或在集列表里选择要播的集")
