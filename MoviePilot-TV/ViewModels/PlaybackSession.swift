@@ -68,6 +68,7 @@ final class PlaybackSession: Identifiable {
   /// 取流和引擎载入都可以在中断面板中被另一项操作取代。首帧前仍以最后实际看过的文件为准。
   private struct Restart {
     let original: PreparedPlayback
+    let requestedTracks: RequestedTracks
     let progress: MainProgressGuard
     let viewing: ViewingState
     let interruption: Interruption
@@ -155,6 +156,8 @@ final class PlaybackSession: Identifiable {
   private let versionStore: PlaybackVersionStore
   private var currentFile: ServerFileRef { ServerFileRef(server: connection.serverName, itemID: item.id) }
   private var startup: PlaybackStartup?
+  /// 正片尚未确认的面板预选。切回正片时，已确认的轨道按记忆选择。
+  private var requestedTracks: RequestedTracks
   var trackKey: TrackMemoryStore.Key? {
     isPlayingExtra ? nil : mainTrackIdentity?.key
   }
@@ -164,7 +167,7 @@ final class PlaybackSession: Identifiable {
   }
 
   private var mainTrackIdentity: TrackMemoryStore.Identity? {
-    guard !mainProgress.isExtraVersion else { return nil }
+    guard !mainProgress.isExtraVersion, !prepared.isManualOnly else { return nil }
     return TrackMemoryStore.Identity(
       item: item, server: connection.serverName,
       workTMDBID: episode?.context.tmdbID ?? prepared.workTMDBID)
@@ -179,12 +182,13 @@ final class PlaybackSession: Identifiable {
       explainedProgress = (prepared.connection.reportingIdentity, message)
     }
     self.trackStore = trackStore
-    self.versionStore = versionStore
+    self.versionStore = prepared.isManualOnly ? .disabled : versionStore
     self.startup = startup
     #if TESTING
       startupPrewarmForTesting = startup.prewarm
     #endif
     self.prepared = prepared.forPlayback()
+    requestedTracks = prepared.requestedTracks
     mainProgress = .firstLoad(prepared, at: startPosition)
     self.reporter = reporter
     settingsObservation = scope.apiService?.accountData.changes(for: [.trackSettings])
@@ -208,7 +212,7 @@ final class PlaybackSession: Identifiable {
   var connection: any MediaServerConnection { prepared.connection }
   var userID: String { prepared.connection.userID }
   var item: ServerMediaItem { prepared.item }
-  var episode: QueuedEpisode? { prepared.episode }
+  var episode: QueuedEpisode? { prepared.isManualOnly ? nil : prepared.episode }
   var mediaSource: ServerMediaSource { prepared.stream.source }
   var mediaSources: [ServerMediaSource] { prepared.versionSources }
   var startSeconds: Double { mainProgress.start }
@@ -392,7 +396,8 @@ final class PlaybackSession: Identifiable {
     let identity = forMainTitle ? mainTrackIdentity : nil
     return TrackSelectionPolicy(
       source: forMainTitle ? mediaSource : nil, settings: trackStore.settings,
-      memory: trackStore.memory(for: identity?.key, serverKey: identity?.serverKey))
+      memory: trackStore.memory(for: identity?.key, serverKey: identity?.serverKey),
+      requested: forMainTitle ? requestedTracks : .init())
   }
 
   /// 切光盘标题只重建引擎管线。返回正片时直接从保存的位置打开，避免先从头播放再与自动换轨争抢跳转。
@@ -505,7 +510,7 @@ final class PlaybackSession: Identifiable {
     let progress = mainProgress.replacing(with: next, ended: ended, leaving: prepared, measured: measured)
     if case .restart(let restartMode) = operation, let interruption {
       restart = Restart(
-        original: prepared, progress: mainProgress, viewing: viewingState,
+        original: prepared, requestedTracks: requestedTracks, progress: mainProgress, viewing: viewingState,
         interruption: interruption, sameSource: restartMode == .sameFile)
     } else {
       restart = nil
@@ -515,6 +520,8 @@ final class PlaybackSession: Identifiable {
     loggedEngineMessages = 0
     self.startup = startup
     prepared = next.forPlayback()
+    // 同文件重开时沿用尚未确认的面板选择，已确认的轨道由中断快照恢复。
+    if restart?.sameSource != true { requestedTracks = .init() }
     routeIndex = 0
     mainProgress = progress
     if restart?.sameSource == true, case .afterSeek = viewingState {
@@ -541,6 +548,7 @@ final class PlaybackSession: Identifiable {
     var original = restart.original
     carryContext(into: &original)
     prepared = original
+    requestedTracks = restart.requestedTracks
     routeIndex = 0
     mainProgress = restart.progress
     viewingState = restart.viewing
@@ -785,6 +793,11 @@ final class PlaybackSession: Identifiable {
       confirmViewingPosition(position, isPlaying: isPlaying)
     case .tracksConfirmed(let choice):
       guard isItemLoaded, !isPlayingExtra else { return }
+      if let choice, player?.didConfirmInitialTracks == false {
+        requestedTracks.removeRequest(for: choice)
+      } else {
+        requestedTracks = .init()
+      }
       if let choice, let identity = mainTrackIdentity {
         let tracks = switch choice {
         case .audio: player?.audioTracks

@@ -5,6 +5,12 @@ extension MoviePilotServerConnection {
     var message = "无法确认所选版本"
   }
 
+  /// 外挂字幕的格式播放器放不放得了。片源的轨道列表和取流共用，列出来的才都能加载。
+  nonisolated static func canPlaySidecar(id: String, codec: String?) -> Bool {
+    !["smi", "sub", "idx"].contains((id as NSString).pathExtension.lowercased())
+      && !["smi", "sami", "sub", "dvd", "dvb", "xsub"].contains(TrackFeatures.codec(codec ?? ""))
+  }
+
   /// 将一次取流响应核对到选定的实际文件。这里决定哪些地址和附件可以交给播放器。
   @MainActor struct Stream {
     let info: MoviePilotStreamInfo
@@ -152,10 +158,8 @@ extension MoviePilotServerConnection {
           // 只保留本地同目录文件。媒体服务器代理的内嵌字幕即使有下载地址也不重复注册。
           guard !id.hasPrefix("ms:"), !id.contains("/"), !id.contains("\\") else { return nil }
         }
-        let ext = (id as NSString).pathExtension.lowercased()
         let codec = track?.codec?.nilIfBlank
-        guard !["smi", "sub", "idx"].contains(ext),
-          !["smi", "sami", "sub", "dvd", "dvb", "xsub"].contains(TrackFeatures.codec(codec ?? "")) else { return nil }
+        guard MoviePilotServerConnection.canPlaySidecar(id: id, codec: codec) else { return nil }
         let format = EmbySubtitleFormat.hint(codec: codec, deliveryURL: id)
         let entry = ExternalSubtitle(
           url: url, title: track?.title ?? subtitle.title, language: track?.language ?? subtitle.language,

@@ -292,9 +292,40 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertTrue(home.continueWatching.isEmpty)
   }
 
+  func testDelegatedHistoryRechecksOnlyNewCoverageUnderTheMembersSession() async throws {
+    let manager = launch()
+    try login(manager, id: 1)
+    let member = try login(manager, id: 2)
+    let pool = try await familyPool(manager)
+    _ = try await pool.catalog()
+    let proxy = try XCTUnwrap(manager.current.adminSessionProxy)
+    XCTAssertFalse(manager.current.accessPolicy.canViewHistory)
+    await stub.respond("/history/transfer", json:
+      #"{"list":[{"id":1,"media_source":"themoviedb","media_id":"100","type":"电视剧","seasons":"S01","episodes":"E01","dest":"/show/one.mkv","status":true}],"total":1}"#)
+    let targets: Set<TransferRecordQuery.Target> = [
+      .init(server: "Living", itemID: "one", path: "/show/one.mkv"),
+      .init(server: "Living", itemID: "two", path: "/show/two.mkv", needsRecord: false, coverageKey: "second"),
+    ]
+    let first = try await proxy.transferRecords(
+      queries: ["剧名*", "Original*"], tmdbID: 100, previous: [:],
+      pageSize: 500, budget: .init(10), targets: targets, checkedCoverage: [])
+    XCTAssertEqual(first.order, ["剧名*", "Original*"])
+    XCTAssertTrue(first.complete)
+    let again = try await proxy.transferRecords(
+      queries: ["剧名*", "Original*"], tmdbID: 100, previous: first.queries,
+      pageSize: 500, budget: .init(10), targets: targets, checkedCoverage: ["second"])
+    XCTAssertEqual(again.order, ["剧名*"])
+    XCTAssertEqual(again.records, first.records)
+    let authorization = await stub.header(named: "Authorization", forPath: "/api/v1/history/transfer")
+    XCTAssertEqual(authorization, "Bearer token-1")
+    XCTAssertEqual(manager.recordID, member.id)
+    XCTAssertFalse(manager.current.accessPolicy.canViewHistory)
+  }
+
   func testFamilyDirectUsesOnlyMembersInvalidBindingAndRevokesOnRemoval() async throws {
     let manager = launch()
     let admin = try login(manager, id: 1)
+    let adminCache = try XCTUnwrap(manager.current.accountData.transferRecords(for: "100|show"))
     let member = try login(manager, id: 2)
     let index = manager.store.index
     let pool = try await familyPool(manager, status: "invalid")
@@ -321,7 +352,11 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(manager.recordID, member.id)
     let playing = try XCTUnwrap(connection as? EmbyServerConnection).forPlayback()
     pool.activeConnection = { playing }
+    XCTAssertFalse(manager.current.accessPolicy.canViewHistory)
+    let memberCache = try XCTUnwrap(manager.current.accountData.transferRecords(for: "100|show"))
+    XCTAssertNotEqual(memberCache.url, adminCache.url)
     XCTAssertTrue(manager.removeAccount(admin))
+    XCTAssertNil(manager.current.accountData.transferRecords(for: "100|show"))
     XCTAssertFalse(proxy.isReady)
     XCTAssertTrue(manager.current.isValid)
     XCTAssertEqual(manager.current.token, "token-2")
@@ -1731,6 +1766,29 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertNil(try account.readData(for: .seriesSkipMemory))
     XCTAssertEqual(settings.skipMode(.intro), .off)
     XCTAssertTrue(store.setMode(.afterFirst, for: series))
+  }
+
+  func testClearEpisodeFilePreferencesIsBoundToTheConfirmedAccount() throws {
+    let manager = launch()
+    let first = try login(manager, id: 1)
+    let previous = SystemViewModel(apiService: manager.current)
+    previous.reloadPlaybackSettings()
+    let snapshot = manager.current.sessionSnapshot()
+    let firstKey = AccountPreferenceID.episodeFileMemory.storageKey(profileKey: first.profileKey)
+    let firstData = Data("unreadable first account".utf8)
+    XCTAssertTrue(manager.current.accountData.setData(firstData, for: .episodeFileMemory))
+    try login(manager, id: 2)
+    let secondData = Data("unreadable second account".utf8)
+    XCTAssertTrue(manager.current.accountData.setData(secondData, for: .episodeFileMemory))
+
+    previous.clearPlaybackMemory(for: snapshot)
+    XCTAssertEqual(defaults.data(forKey: firstKey), firstData)
+    XCTAssertEqual(manager.current.accountData.data(for: .episodeFileMemory), secondData)
+    let current = SystemViewModel(apiService: manager.current)
+    current.reloadPlaybackSettings()
+    current.clearPlaybackMemory(for: manager.current.sessionSnapshot())
+    XCTAssertNil(manager.current.accountData.data(for: .episodeFileMemory))
+    XCTAssertEqual(defaults.data(forKey: firstKey), firstData)
   }
 
   func testPlaybackMemoryFilesStayIsolatedAcrossSwitchClearAndRemoval() throws {

@@ -130,7 +130,7 @@ nonisolated struct BaseItemDto: Identifiable {
   /// 起播后播放器读出的时长由 `MediaSession.runtime` 给出。
   @MainActor
   static func playback(_ prepared: PreparedPlayback) -> BaseItemDto {
-    var dto = BaseItemDto(item: prepared.item, metadata: prepared.metadata, episode: prepared.episode)
+    var dto = BaseItemDto(item: prepared.item, metadata: prepared.metadata, episode: prepared.isManualOnly ? nil : prepared.episode)
     dto.runTimeTicks = prepared.durationSeconds(playerSeconds: nil).map(Self.ticks(seconds:))
     return dto
   }
@@ -550,7 +550,7 @@ final class UserSession {
     else { return [] }
     return try await session.scope.withAPI { api in
       try await queue.playableEpisodes(inSeason: season, from: session.playback).map {
-        let episode = QueuedEpisode(context: context, episode: $0.episode, seasonEpisodes: $0.seasonEpisodes)
+        let episode = $0.queued(in: context)
         return BaseItemDto.playback($0.item, episode: episode, api: api)
       }
     }
@@ -567,7 +567,7 @@ final class UserSession {
     switch try await queue.adjacentEpisode(direction, from: session.playback, refresh: refresh) {
     case .play(let entry, let skippedMissing):
       return try await session.scope.withAPI { api in
-        let episode = QueuedEpisode(context: context, episode: entry.episode, seasonEpisodes: entry.seasonEpisodes)
+        let episode = entry.queued(in: context)
         return .episode(BaseItemDto.playback(entry.item, episode: episode, api: api), skippedMissing: skippedMissing)
       }
     case .stop(let reason):

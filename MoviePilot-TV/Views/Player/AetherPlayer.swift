@@ -722,6 +722,8 @@ final class AetherPlayer {
   var loadedStartTime: Double? { active.startTime }
   /// 本次起播实际交给引擎的偏好。
   var loadedPreferences: LoadPreferences? { active.preferences }
+  /// 初始选轨已结束，包括指定轨道不可用、已回退的情况。
+  var didConfirmInitialTracks: Bool { active.didConfirmInitialTracks }
   @ObservationIgnored private let engine: AetherEngine?
   @ObservationIgnored weak var routeCredentials: (any PlaybackRouteCredentials)?
   @ObservationIgnored var subtitleFiles: PlaybackSubtitleFiles?
@@ -1377,8 +1379,7 @@ final class AetherPlayer {
       {
         active.pendingAudio = nil
         if pending.manual {
-          if canConfirmInitialTracks { active.didConfirmInitialTracks = true }
-          events.send((.tracksConfirmed(.audio(track)), generation))
+          confirmTracks(manual: .audio(track))
           return
         }
       } else if pending.sawLoading, active.hasVideoRoute {
@@ -1390,7 +1391,7 @@ final class AetherPlayer {
         return
       }
     }
-    confirmInitialTracksIfReady()
+    confirmTracks()
   }
 
   private var canConfirmInitialTracks: Bool {
@@ -1400,10 +1401,33 @@ final class AetherPlayer {
     return true
   }
 
-  private func confirmInitialTracksIfReady() {
-    guard canConfirmInitialTracks else { return }
-    active.didConfirmInitialTracks = true
-    events.send((.tracksConfirmed(nil), generation))
+  /// 播放中改选只替换同类的面板选择。另一类仍在加载时，等它稳定后单独确认。
+  private func confirmTracks(manual: ManualTrackChoice? = nil) {
+    if let manual { active.selection.requested.removeRequest(for: manual) }
+    if canConfirmInitialTracks {
+      active.didConfirmInitialTracks = true
+      let requested = confirmedRequests
+      if manual == nil && requested.isEmpty { events.send((.tracksConfirmed(nil), generation)) }
+      for choice in requested { events.send((.tracksConfirmed(choice), generation)) }
+    }
+    if let manual { events.send((.tracksConfirmed(manual), generation)) }
+  }
+
+  /// 起播前指定、现在确实在用的轨道。和播放中手动选的一样交给会话记下，自动选中的不算。
+  private var confirmedRequests: [ManualTrackChoice] {
+    let selection = active.selection
+    var choices: [ManualTrackChoice] = []
+    if let id = selection.requestedAudioID(tracks: audioTracks, map: active.trackMap), id == selectedAudioTrackID,
+      let track = audioTracks.first(where: { $0.id == id })
+    {
+      choices.append(.audio(track))
+    }
+    if case .settled(let choice) = active.subtitleIntent,
+      let requested = selection.requestedSubtitle(tracks: subtitleTracks, map: active.trackMap), requested.id == choice.id
+    {
+      choices.append(.subtitle(subtitleTracks.first { $0.id == requested.id }))
+    }
+    return choices
   }
 
   /// 重建期间引擎会暂时清空激活轨。已确认关闭、尚未决策和无法映射分别处理。
@@ -1429,6 +1453,7 @@ final class AetherPlayer {
     var full = active.selection
     full.settings.mode = .on
     full.memory.subtitle = nil
+    full.requested.subtitle = nil
     return full.subtitleDecision(tracks: subtitleTracks, map: active.trackMap).id ?? fallback
   }
 
@@ -1441,8 +1466,7 @@ final class AetherPlayer {
       applySubtitle(.manual(id: id, restore: active.subtitleIntent.confirmed ?? .off), on: engine)
     } else {
       closeSubtitles(on: engine, confirmInitial: false)
-      if canConfirmInitialTracks { active.didConfirmInitialTracks = true }
-      events.send((.tracksConfirmed(.subtitle(nil)), generation))
+      confirmTracks(manual: .subtitle(nil))
     }
   }
 
@@ -1459,7 +1483,7 @@ final class AetherPlayer {
     sidecarASSHeader = nil
     hasOverlaySubtitleDelivery = false
     subtitles.forcedOnly = false
-    if confirmInitial { confirmInitialTracksIfReady() }
+    if confirmInitial { confirmTracks() }
     refreshASSSubtitleRendering()
   }
 
@@ -1671,10 +1695,9 @@ final class AetherPlayer {
     if case .manual(let requested, _) = intent, requested == id,
       let track = subtitleTracks.first(where: { $0.id == id })
     {
-      if canConfirmInitialTracks { active.didConfirmInitialTracks = true }
-      events.send((.tracksConfirmed(.subtitle(track)), generation))
+      confirmTracks(manual: .subtitle(track))
     } else {
-      confirmInitialTracksIfReady()
+      confirmTracks()
     }
     refreshASSSubtitleRendering()
   }
@@ -1710,6 +1733,10 @@ final class AetherPlayer {
     }
     switch active.subtitleIntent {
     case .automatic(var excluding):
+      // 指定的字幕加载不出来要说一声，再照常换别的；自动选的那条换了不用说。
+      if active.selection.requestedSubtitle(tracks: subtitleTracks, map: active.trackMap)?.id == id {
+        presentation.subtitleSelectionFailure = UUID()
+      }
       excluding.insert(id)
       applySubtitle(.automatic(excluding: excluding), on: engine)
       return

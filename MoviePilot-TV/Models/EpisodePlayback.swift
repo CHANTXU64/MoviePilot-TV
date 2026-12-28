@@ -76,6 +76,7 @@ nonisolated struct MoviePilotEpisode: Equatable, Sendable, Identifiable {
   let airDate: String?
   /// 时长（分钟）：TMDB 给的；详情页显示时 TMDB 没有，会用服务器上文件的时长补上（见 `fillingRuntime`）。
   private(set) var runtimeMinutes: Int?
+  var combinedLabel: String?
   let voteAverage: Double?
   /// 在本季列表里的位置
   let index: Int
@@ -164,6 +165,28 @@ nonisolated struct EpisodePlaybackContext: Equatable, Sendable {
   let libraryItem: MediaServerItemRef?
   var origin: LibraryItemOrigin { libraryItem?.origin ?? .unconfirmed }
   let seriesName: String?
+  let transferNames: [String]
+
+  static func transferNames(for media: MediaInfo) -> [String] {
+    var names: [String] = []
+    for name in [media.title, media.original_name, media.original_title] {
+      if let value = trimmedNonEmpty([name]), !names.contains(value) { names.append(value) }
+      if names.count == 2 { break }
+    }
+    return names
+  }
+
+  /// 单集归属以当前 TMDB 整剧为准。媒体库缺该编号时，须有其他同来源编号能核实。
+  func verifiesCopy(_ item: ServerMediaItem) -> Bool? {
+    guard item.kind == .series else { return nil }
+    if let id = item.externalID(for: "tmdb") { return id == String(tmdbID) }
+    guard expected.externalIDs.keys.contains(where: { item.externalID(for: $0) != nil }) else { return nil }
+    return expected.accepts(item, strict: true)
+  }
+
+  var transferKey: String {
+    String(tmdbID) + transferNames.map { "|\($0.utf8.count):\($0)" }.joined()
+  }
   /// MoviePilot 详情里剧的海报（原样的路径或地址），播放界面的信息面板用。
   let seriesPosterPath: String?
 
@@ -178,6 +201,7 @@ nonisolated struct EpisodePlaybackContext: Equatable, Sendable {
     expected = LibraryItemExpectation(media: media)
     self.libraryItem = libraryItem
     seriesName = trimmedNonEmpty([media.title])
+    transferNames = Self.transferNames(for: media)
     seriesPosterPath = trimmedNonEmpty([media.poster_path])
   }
 
@@ -200,6 +224,36 @@ nonisolated struct QueuedEpisode: Equatable, Sendable {
   var preferredFile: ServerFileRef? = nil
   /// 详情页头部按这台服务器的观看记录选集，包括看完后播下一集和从头播放。手选集不依赖这份记录。
   var continuationDestination: PlaybackServer.Destination? = nil
+  /// 续播选用的记忆文件可以来自另一台服务器。该文件的归属和决定集号的观看记录分别核对。
+  var rememberedDestination: PlaybackServer.Destination? = nil
+  /// 开流前按实际选中文件核实，换到另一份文件时重新计算。
+  var coverage = EpisodeCoverage()
+  /// 前面播过的离散合并集，只有沿下一集前进时传递，手选一集时清空。
+  var previouslyCovered: Set<Int> = []
+  /// 单集面板里改选的版本、音轨和字幕；没改过时为 nil。
+  var pick: EpisodeFilePick? = nil
+  /// 和整剧续播的首选不同，明选文件不可静默替换。
+  var chosenFile: EpisodeFileCandidate? = nil
+  var isManualOnly: Bool { chosenFile?.isManualOnly == true }
+}
+
+/// 单集面板里的选择，只对那一份文件的那个版本有效：起播时换了别的文件或版本，就照常自动选。
+nonisolated struct EpisodeFilePick: Equatable, Sendable {
+  let file: ServerFileRef
+  let sourceID: String
+  /// 用户改选过版本。只改了音轨或字幕时为 false，版本仍自动选。
+  var isVersionChosen = false
+  var tracks = RequestedTracks()
+  /// 预览时实际读到的文件。试看刚入库时，集列表可能还没有这份候选。
+  var candidate: EpisodeFileCandidate? = nil
+
+  func versionID(for file: ServerFileRef) -> String? {
+    isVersionChosen && file == self.file ? sourceID : nil
+  }
+
+  func tracks(for file: ServerFileRef, sourceID: String) -> RequestedTracks {
+    file == self.file && sourceID == self.sourceID ? tracks : .init()
+  }
 }
 
 /// 某台服务器上的一个文件（条目）。
@@ -250,6 +304,8 @@ nonisolated struct StatusText: Equatable, Sendable {
 nonisolated enum EpisodeAvailability: Equatable, Sendable {
   /// 确定能播（文件带 TMDB 单集编号，或对上了整理记录）；`server` 是第一台有这一集的服务器。
   case playable(server: String)
+  /// 只有详情页可见，本机留有上次的单集匹配，但当前查询尚未确认。
+  case cached(server: String, checking: Bool)
   /// 只按季号集号找到了文件，可能不是这一集：可以播，但播放前要说明。没有服务器确定有这一集时才是这个结果。
   case uncertain(server: String, match: UncertainEpisodeMatch)
   /// 确认服务器上没有这一集：整部剧不在任何可播放的服务器上，或这部剧认得出的文件里没有这一集
@@ -332,9 +388,9 @@ nonisolated enum EpisodeAvailability: Equatable, Sendable {
     "还有文件在和 TMDB 核对，稍后再试"
   }
 
-  /// 只按季号集号找到的文件编号在 TMDB 指向别的剧。
-  var hasIdentityConflict: Bool {
-    if case .uncertain(_, let match) = self { return match.identityConflict }
+  /// 最新清单的编号冲突优先于先前的试看入库状态。
+  var requiresManualConfirmation: Bool {
+    if case .uncertain(_, let match) = self { return match.requiresManualConfirmation }
     return false
   }
 
@@ -361,6 +417,10 @@ nonisolated enum EpisodeAvailability: Equatable, Sendable {
   var statusText: StatusText? {
     switch self {
     case .playable: return nil
+    case .cached(let server, let checking):
+      return StatusText(
+        headline: checking ? "正在核对这一集" : "暂时无法确认这一集",
+        detail: checking ? "上次在“\(server)”上找到这一集，正在核对整理记录。" : "上次在“\(server)”上找到这一集，请重新核对整理记录。")
     case .uncertain(let server, let match): return match.statusText(server: server)
     case .notOnServer: return StatusText(headline: Self.notOnServerMessage)
     case .unmatched(let server): return Self.unmatchedText(server: server)
@@ -381,11 +441,24 @@ nonisolated enum EpisodeAvailability: Equatable, Sendable {
     }
   }
 
-  /// 按服务器顺序看：第一台确定有这一集的服务器为准，排在前面的服务器上只按季号集号对上也让给它（以编号为准）。
+  static func rememberedFile(_ id: Int, lookups: [ServerEpisodeLookup]) -> (server: String, item: ServerMediaItem)? {
+    var preferred: (server: String, item: ServerMediaItem)?
+    var order = -1
+    for case .loaded(let index) in lookups {
+      guard let rank = index.rememberedOrder[id], rank > order,
+        let file = index.confirmedEpisodes(tmdbEpisodeID: id).first else { continue }
+      order = rank
+      preferred = (index.serverName, file)
+    }
+    return preferred
+  }
+
+  /// 已复核的选择优先。其余按服务器顺序看：第一台确定有这一集的服务器为准，排在前面的服务器上只按季号集号对上也让给它（以编号为准）。
   /// 没有确定的，第一台按季号集号对上的为准；都没有时，读取失败（没读全）在前，其次正在核对、这一集缺编号、
   /// 服务器上有认不出或没核对成的文件，都不是才算确认没有。
   static func resolve(_ episode: MoviePilotEpisode, lookups: [ServerEpisodeLookup]) -> EpisodeAvailability {
-    guard episode.tmdbEpisodeID != nil else { return .unidentifiable(.missingEpisodeID) }
+    guard let id = episode.tmdbEpisodeID else { return .unidentifiable(.missingEpisodeID) }
+    if let preferred = rememberedFile(id, lookups: lookups) { return .playable(server: preferred.server) }
     var uncertain: EpisodeAvailability?
     var failure: EpisodeAvailability?
     var unidentifiable: EpisodeAvailability?
@@ -404,7 +477,7 @@ nonisolated enum EpisodeAvailability: Equatable, Sendable {
           uncertain = result
         }
       case .failed: if failure == nil { failure = result }
-      case .checking: if checking == nil { checking = result }
+      case .checking, .cached: if checking == nil { checking = result }
       case .unidentifiable: if unidentifiable == nil { unidentifiable = result }
       case .unmatched, .unverified: if unmatched == nil { unmatched = result }
       case .notOnServer: break
@@ -421,13 +494,14 @@ nonisolated enum EpisodeAvailability: Equatable, Sendable {
       if case .loaded(let index) = lookup { return index }
       return nil
     }
+    if let preferred = rememberedFile(tmdbEpisodeID, lookups: lookups) { return preferred }
     for index in indexes {
       if let item = index.confirmedEpisodes(tmdbEpisodeID: tmdbEpisodeID).first { return (index.serverName, item) }
     }
-    // 没有确定的：各台服务器上按季号集号对上、编号不冲突的文件里取最可信的（同档按服务器顺序），
+    // 没有确定的文件时，按季集号和日期可信度择优（同档按服务器顺序），
     // 和 `resolve` 选面板代表、起播时先试的一致。
     let candidates = indexes.enumerated().flatMap { server, index in
-      index.uncertainEpisodes(tmdbEpisodeID: tmdbEpisodeID).filter { !$0.match.identityConflict }.map { (server, $0) }
+      index.uncertainEpisodes(tmdbEpisodeID: tmdbEpisodeID).filter { !$0.match.requiresManualConfirmation }.map { (server, $0) }
     }
     return candidates.min { lhs, rhs in
       (lhs.1.match.credibilityRank, lhs.0) < (rhs.1.match.credibilityRank, rhs.0)
@@ -441,6 +515,43 @@ nonisolated struct EpisodePlaybackLookup: Equatable, Sendable {
   let availability: [EpisodeAvailability]
   let serverRuntimeSeconds: [Double?]
   var watchProgress: [Double?] = []
+  var combinedLabels: [String: String] = [:]
+  var candidates: [Int: [EpisodeFileCandidate]] = [:]
+  var canSupplementEpisodes = false
+
+  /// 只在本季的显示编号中说明已核实的覆盖范围。不能把离散集号连成区间。
+  static func combinedLabels(
+    episodes: [MoviePilotEpisode], files: [(server: String, item: ServerMediaItem)?], lookups: [ServerEpisodeLookup]
+  ) -> [String: String] {
+    let byServer = lookups.reduce(into: [String: [String: Set<Int>]]()) { result, lookup in
+      if case .loaded(let index) = lookup { result[index.serverName] = index.coverageByFile }
+    }
+    guard byServer.values.contains(where: { !$0.isEmpty }) else { return [:] }
+    let numbers = episodeNumbers(in: episodes)
+    var result: [String: String] = [:]
+    for (episode, file) in zip(episodes, files) {
+      guard let file, let ids = byServer[file.server]?[file.item.id] else { continue }
+      result[episode.id] = combinedLabel(for: ids, numbers: numbers)
+    }
+    return result
+  }
+
+  static func episodeNumbers(in episodes: [MoviePilotEpisode]) -> [Int: Int] {
+    Dictionary(episodes.compactMap { episode -> (Int, Int)? in
+      guard let id = episode.tmdbEpisodeID, let number = episode.episodeNumber else { return nil }
+      return (id, number)
+    }, uniquingKeysWith: { first, _ in first })
+  }
+
+  static func combinedLabel(for ids: Set<Int>, numbers: [Int: Int]) -> String? {
+    guard ids.count > 1 else { return nil }
+    let covered = ids.compactMap { numbers[$0] }.sorted()
+    guard let first = covered.first, let last = covered.last, first >= 0,
+      covered.count == ids.count, Set(covered).count == ids.count else { return "多集合并" }
+    let label = last - first == covered.count - 1
+      ? "\(first)–\(last)" : covered.map(String.init).joined(separator: "、")
+    return "第 \(label) 集合并"
+  }
 }
 
 /// 播放队列里一集相对当前服务器的状态。上一集、下一集只在当前服务器上找。
@@ -466,7 +577,7 @@ nonisolated enum EpisodeQueueStatus: Equatable, Sendable {
     }
     switch lookup.availability(of: episode) {
     case .playable, .uncertain, .notOnServer, .unmatched, .unverified: return nil
-    case .checking(let server, _): return .unknown(EpisodeAvailability.checkingQueueMessage(server: server))
+    case .checking(let server, _), .cached(let server, _): return .unknown(EpisodeAvailability.checkingQueueMessage(server: server))
     case .unidentifiable(let reason): return .unknown(reason.message)
     case .failed(let message): return .unknown(message)
     }
@@ -478,14 +589,13 @@ nonisolated enum EpisodeQueueStatus: Equatable, Sendable {
   ) -> EpisodeQueueStatus {
     if let status = onCurrentServer(episode, lookup: current) { return status }
     switch EpisodeAvailability.resolve(episode, lookups: [current] + others) {
-    case .uncertain(let server, let match) where match.identityConflict:
-      // 只找到编号指向别的剧的文件：不当作没有跳过，也不自动播它，停下来说明。
-      return .unknown(EpisodeAvailability.identityConflictMessage(server: server))
+    case .uncertain(let server, let match) where match.requiresManualConfirmation:
+      return .unknown(match.queueConflictMessage(server: server))
     case .playable(let server), .uncertain(let server, _): return .elsewhere(server: server)
     case .notOnServer: return .absent
     case .unmatched(let server): return .unmatched(server: server)
     case .unverified(let server, let reason): return .unmatched(server: server, unverified: reason)
-    case .checking(let server, _): return .unknown(EpisodeAvailability.checkingQueueMessage(server: server))
+    case .checking(let server, _), .cached(let server, _): return .unknown(EpisodeAvailability.checkingQueueMessage(server: server))
     case .unidentifiable(let reason): return .unknown(reason.message)
     case .failed(let message): return .unknown(message)
     }
@@ -497,6 +607,11 @@ nonisolated struct EpisodeQueueEntry: Equatable, Sendable {
   let episode: MoviePilotEpisode
   let item: ServerMediaItem
   let seasonEpisodes: [MoviePilotEpisode]
+  var previouslyCovered: Set<Int> = []
+
+  func queued(in context: EpisodePlaybackContext) -> QueuedEpisode {
+    QueuedEpisode(context: context, episode: episode, seasonEpisodes: seasonEpisodes, previouslyCovered: previouslyCovered)
+  }
 }
 
 // MARK: - 上一集、下一集
@@ -588,6 +703,8 @@ nonisolated enum EpisodeNavigator {
       }
     }
     var seenEpisodeIDs = Set(list.compactMap(\.tmdbEpisodeID))
+    var remaining = direction == .next ? queued.coverage.ids.union(queued.previouslyCovered) : []
+    remaining.subtract(list.prefix(through: currentIndex).compactMap(\.tmdbEpisodeID))
     var index = currentIndex + direction.step
     var scannedSeasons = 0
     var skippedMissing = false
@@ -595,12 +712,17 @@ nonisolated enum EpisodeNavigator {
     while true {
       while list.indices.contains(index) {
         let episode = list[index]
+        if let id = episode.tmdbEpisodeID, remaining.remove(id) != nil {
+          index += direction.step
+          continue
+        }
         switch try await status(episode) {
         case .playable(let item) where item.id == currentItemID:
           break
         case .playable(let item):
           return .play(
-            EpisodeQueueEntry(episode: episode, item: item, seasonEpisodes: list), skippedMissing: skippedMissing)
+            EpisodeQueueEntry(episode: episode, item: item, seasonEpisodes: list, previouslyCovered: remaining),
+            skippedMissing: skippedMissing)
         case .absent:
           skippedMissing = true
         case .unmatched(let server, let unverified):
@@ -691,7 +813,7 @@ nonisolated enum SeriesContinuation {
 
   enum Choice: Equatable, Sendable {
     /// 按集起播 `episode`（`season` 是它那一季的列表，播放器里能接着播）。`resumeFile`：接着看到一半的那份，起播先试它。
-    case play(MoviePilotEpisode, season: [MoviePilotEpisode], resumeFile: ServerMediaItem?)
+    case play(MoviePilotEpisode, season: [MoviePilotEpisode], resumeFile: ServerMediaItem?, previouslyCovered: Set<Int> = [])
     /// 没看过或全看完：从集列表里最早能播的一集开始。
     case start(MoviePilotEpisode, season: [MoviePilotEpisode])
     /// 打开那一集的面板：还不能播，或有迹象服务器上那份不是这一集。
@@ -700,10 +822,26 @@ nonisolated enum SeriesContinuation {
     case playServerFile(ServerMediaItem, resumes: Bool, episode: MoviePilotEpisode?)
     /// 没法确定播哪一集，说明原因。
     case explain(Reason)
+
+    /// 已定位的下一集。已有续播文件或从头重播时不补查其他文件。
+    var continuationEpisode: MoviePilotEpisode? {
+      switch self {
+      case .openPanel(let episode), .play(let episode, _, nil, _): episode
+      default: nil
+      }
+    }
+
+    var targetEpisodeID: Int? {
+      switch self {
+      case .play(let episode, _, _, _), .start(let episode, _), .openPanel(let episode): episode.tmdbEpisodeID
+      case .playServerFile(_, _, let episode): episode?.tmdbEpisodeID
+      case .explain: nil
+      }
+    }
   }
 
   enum Reason: Equatable, Sendable {
-    /// 这份文件有反证（播出日期对不上、单集编号指向别处、外部编号指向别的剧），又对不到集列表里能播的一集。
+    /// 这份文件有反证（单集编号指向别处、外部编号指向别的剧），又对不到集列表里能播的一集。
     case fileContradicted(ServerMediaItem)
     /// 接下来那一季的集列表没读到，服务器上也没有接着看的那份：不跨过它。
     case seasonListUnreadable
@@ -808,17 +946,33 @@ nonisolated enum SeriesContinuation {
       func availability(_ position: Int) -> EpisodeAvailability {
         EpisodeAvailability.resolve(entries[position].episode, lookups: lookups)
       }
-      /// 集卡片会说能播：有确定的文件，或只按季号集号对上、没有反证。
+      /// 续播允许按季集号选择，只有明确的身份冲突才要求手选。
       func plays(_ position: Int) -> Bool {
         switch availability(position) {
         case .playable: true
-        case .uncertain(_, let match): match.hasNoContraryEvidence
+        case .uncertain(_, let match): !match.requiresManualConfirmation
         default: false
         }
       }
+      // 当合并文件覆盖 E01、E03，后来又看了 E02 时，仍以同一份进度快照中的已完播文件为准。
+      func completedBeyondGap(at anchor: Int) -> Set<Int> {
+        guard let index else { return [] }
+        var result = Set<Int>()
+        for (file, ids) in index.coverageByFile {
+          let covered = ids.compactMap { positions[$0] }
+          guard !covered.contains(anchor), let first = covered.min(), first < anchor,
+            let id = entries[first].episode.tmdbEpisodeID,
+            index.confirmed[id]?.contains(where: { $0.id == file && $0.watchState.completed }) == true
+          else { continue }
+          result.formUnion(covered.filter { $0 > anchor })
+        }
+        return result
+      }
+      var remainingCoverage: Set<Int> = []
       func playOrPanel(_ position: Int, resumeFile: ServerMediaItem? = nil) -> Choice {
         let entry = entries[position]
-        return plays(position) ? .play(entry.episode, season: entry.season, resumeFile: resumeFile) : .openPanel(entry.episode)
+        guard plays(position) else { return .openPanel(entry.episode) }
+        return .play(entry.episode, season: entry.season, resumeFile: resumeFile, previouslyCovered: remainingCoverage)
       }
       /// 正片季 `from` 之后、`to` 之前（`from` 为 nil 表示从头，`to` 为 nil 表示到最后）有没有没读到的季。
       func skipsUnreadSeason(after from: Int?, before to: Int?) -> Bool {
@@ -843,7 +997,7 @@ nonisolated enum SeriesContinuation {
         /// 它标着的那一集，按集索引认定的那套编号找（和起播、集卡片一样）：按剧集组整理的用组内编号对到的那一集，
         /// 否则在默认顺序的集列表里按季号集号找。
         func sameNumber(_ file: ServerMediaItem) -> Int? {
-          if index.numberingGroup != nil {
+          if index.numberingGroups[file.id] != nil {
             guard let id = index.numberedEpisodeIDs[file.id] else { return nil }
             if positions[id] == nil { needAny() }
             return positions[id]
@@ -852,7 +1006,9 @@ nonisolated enum SeriesContinuation {
           need([season])
           return entries.firstIndex { $0.episode.seasonNumber == season && $0.episode.episodeNumber == number }
         }
-        let confirmedIDs = index.confirmed.compactMap { id, files in files.contains { $0.id == file.id } ? id : nil }
+        var confirmedIDs = Set(index.confirmed.compactMap { id, files in files.contains { $0.id == file.id } ? id : nil })
+        // 记住其中一集只会提升那一集的优先级，文件仍覆盖本轮清单核实的全部集。
+        if !confirmedIDs.isEmpty, let covered = index.coverageByFile[file.id] { confirmedIDs.formUnion(covered) }
         let confirmed = confirmedIDs.compactMap { positions[$0] }
         // 编号对到的集可能在还没读的季里（服务器按别的顺序分季）；集列表读全没有也要读完才知道。
         if confirmed.count < confirmedIDs.count { needAny() }
@@ -866,7 +1022,7 @@ nonisolated enum SeriesContinuation {
         }
         let matches = index.numberMatches[file.id] ?? [:]
         if matches.keys.contains(where: { positions[$0] == nil }) { needAny() }
-        if matches.values.contains(where: { !$0.hasNoContraryEvidence }) {
+        if matches.values.contains(where: \.requiresManualConfirmation) {
           return .contradicted(matches.keys.compactMap { positions[$0] }.min())
         }
         let matched = matches.keys.compactMap { positions[$0] }.sorted()
@@ -903,7 +1059,7 @@ nonisolated enum SeriesContinuation {
         }
         return playOrPanel(position)
       }
-      /// 没看过或全看完：从最早能播的一集开始。只略过确定不在服务器上的集，其他还不能播的停在那一集；不跨过没读到的季。
+      /// 没看过或全看完时寻找最早能播的文件。媒体库只列出部分文件时仍可开始，不跨过未读取的 TMDB 季。
       func start() -> Choice {
         let regular = entries.indices.filter { entries[$0].episode.seasonNumber > 0 }
         // 正片季一季都没读到（只读到特别篇）：不当成只有特别篇的剧。
@@ -920,7 +1076,14 @@ nonisolated enum SeriesContinuation {
           }
           previousSeason = season
           if plays(position) { return .start(entries[position].episode, season: entries[position].season) }
-          if availability(position) != .notOnServer { return .openPanel(entries[position].episode) }
+          let entry = entries[position].episode
+          switch availability(position) {
+          case .notOnServer: continue
+          case .failed:
+            if let id = entry.tmdbEpisodeID, index?.canStartPastGap(id) == true { continue }
+            return .openPanel(entry)
+          default: return .openPanel(entry)
+          }
         }
         if !regular.isEmpty, skipsUnreadSeason(after: previousSeason, before: nil) { return .explain(.seasonListUnreadable) }
         return .openPanel(entries[pool[0]].episode)
@@ -932,9 +1095,17 @@ nonisolated enum SeriesContinuation {
         switch place(file) {
         case .placed(let covered, let candidate):
           let entry = entries[covered[0]]
-          // 那一集另有确定的文件时起播不会试这份；这份没有反证，照常接着播它。
+          // 显式记住的副本以自己的续播点为准，另一份的旧进度只能用于定位是哪一集。
+          if let id = entry.episode.tmdbEpisodeID,
+            let selected = EpisodeAvailability.rememberedFile(id, lookups: lookups) {
+            return .play(
+              entry.episode, season: entry.season, resumeFile: selected.item.watchState.resumes ? selected.item : nil,
+              previouslyCovered: Set(completedBeyondGap(at: covered[0]).compactMap { entries[$0].episode.tmdbEpisodeID }))
+          }
+          // 本人已在这份文件上看到一半。日期只参与首次选片，不用另一份文件替代它的续播点。
           return candidate
-            ? .play(entry.episode, season: entry.season, resumeFile: file)
+            ? .play(entry.episode, season: entry.season, resumeFile: file,
+                    previouslyCovered: Set(completedBeyondGap(at: covered[0]).compactMap { entries[$0].episode.tmdbEpisodeID }))
             : .playServerFile(file, resumes: true, episode: entry.episode)
         case .contradicted(let position): return contradicted(file, position)
         case .unplaced: return .playServerFile(file, resumes: true, episode: nil)
@@ -973,8 +1144,11 @@ nonisolated enum SeriesContinuation {
       if let watched = lastWatched {
         switch place(watched) {
         case .placed(let covered, _):
-          // 看完的那份最后包含到集列表的哪一集，下一集按集列表走。
-          let last = covered[covered.count - 1]
+          // 离散合并文件中间仍有未看的集。先接上它，后面的已看内容交给播放队列跳过。
+          var last = covered[0]
+          var remaining = completedBeyondGap(at: last).union(covered.dropFirst())
+          while remaining.remove(last + 1) != nil { last += 1 }
+          remainingCoverage = Set(remaining.compactMap { entries[$0].episode.tmdbEpisodeID })
           let current = entries[last].episode.seasonNumber
           let following = last + 1
           if entries.indices.contains(following), (current > 0) == (entries[following].episode.seasonNumber > 0) {

@@ -955,6 +955,14 @@ final class CoalescingCacheTests: XCTestCase {
     XCTAssertEqual(probe.loadCount, 4, "查到的值按 100 秒过期")
   }
 
+  func testChangedPartitionReturnsCurrentReadWithoutLeavingEitherValueInCache() async throws {
+    let cache = CoalescingCache<String, String>(ttl: 60, capacity: 10)
+    _ = try await cache.value(for: "key", validate: {}) { "old" }
+    let current = try await cache.value(for: "key", forceRefresh: true, validate: {}, shouldStore: { false }) { "current" }
+    XCTAssertEqual(current, "current")
+    XCTAssertNil(cache.cachedValue(for: "key"))
+  }
+
   /// 值为 nil 有效期时不存，也不覆盖这个键已有的值；本次结果照常返回给调用方。
   func testValueWithoutLifetimeIsNotStoredAndDoesNotOverwrite() async throws {
     let clock = TestClock()

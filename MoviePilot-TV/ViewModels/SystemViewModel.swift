@@ -267,6 +267,11 @@ class SystemViewModel: ObservableObject {
     if !TrackMemoryStore(accountData: account).clear() { failed.append("选轨") }
     if !PlaybackVersionStore(accountData: account).clear() { failed.append("选版") }
     if !SeriesSkipStore(accountData: account).clear() { failed.append("片头片尾") }
+    if let cleared = EpisodeFileMemory(data: account).clear() {
+      if !cleared.isEmpty { apiService.sessionScope.playbackCoordinator.episodeFilePreferencesCleared(for: cleared) }
+    } else {
+      failed.append("本集首选文件")
+    }
     guard failed.isEmpty else {
       playbackMemoryStatusLine = "清除\(failed.joined(separator: "、"))记忆未完成，请重试"
       return

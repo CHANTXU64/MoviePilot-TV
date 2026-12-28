@@ -155,6 +155,8 @@ class MediaDetailViewModel: ObservableObject {
   private var seriesProgressLoadID: UUID?
   /// 集索引在读取途中又变了：这次读完再按新的集索引重算一次（见 `reloadProgressAfterIndexChange`）。
   private var seriesProgressReloadPending = false
+  /// 本轮读取尚未发布时，集列表可能已证实某台服务器的清单不完整。
+  private var incompleteProgressSources = Set<PlaybackServer.Destination>()
   #if TESTING
     /// 测试用：开始过几次观看进度读取。
     private(set) var seriesProgressLoadCountForTesting = 0
@@ -2304,6 +2306,7 @@ class MediaDetailViewModel: ObservableObject {
     if seriesProgressLoadID != nil { seriesProgressTask?.cancel() }
     // 这次读取在现在开始，读的就是最新的集索引：之前攒下的补读不用再做。
     seriesProgressReloadPending = false
+    incompleteProgressSources.removeAll()
     // 重读期间上次的结论可能已经过时（刚播完、从别的 App 回来）：按钮照常显示上次的，头部「播放」等这次读完（见 `playFromHeader`）。
     if !keepsDecision { seriesProgressDecided = false }
     let id = UUID()
@@ -2379,6 +2382,23 @@ class MediaDetailViewModel: ObservableObject {
       }
       .store(in: &playbackEndObservations)
     // 集索引重建了（起播后台核对出新的整理记录、集列表行强制重查）：集卡片会跟着变，「继续播放」也按新的集索引重算。
+    coordinator.continuationInvalidations
+      .sink { [weak self] change in
+        guard let self, self.inAppPlaybackTarget == target, self.detail.type == "电视剧",
+          self.detail.tmdb_id == change.series else { return }
+        if !change.incompleteSources.isEmpty {
+          if self.seriesProgressLoadID != nil { self.incompleteProgressSources.formUnion(change.incompleteSources) }
+          guard case .play(let action)? = self.seriesPlayAction?.action, let source = action.destination,
+            change.incompleteSources.contains(source) else {
+            self.reloadProgressAfterIndexChange(target)
+            return
+          }
+        }
+        self.seriesPlayAction = nil
+        self.episodeRowHint = nil
+        self.startWatchProgressLoad(target)
+      }
+      .store(in: &playbackEndObservations)
     coordinator.evidenceUpdates.merge(with: coordinator.episodeIndexRefreshes)
       .sink { [weak self] tmdbID in
         guard let self, self.inAppPlaybackTarget == target,
@@ -2407,8 +2427,34 @@ class MediaDetailViewModel: ObservableObject {
     var continuation: EpisodeResolver.SeriesContinuationRead?
     var prefetched: (lists: ContinuationSeasons, reads: SeasonListReads)?
     defer { prefetched?.reads.finish() }
+    func choose(
+      _ progress: EpisodeResolver.SeriesProgress, _ lookups: [ServerEpisodeLookup]
+    ) async throws -> SeriesContinuation.Choice? {
+      guard isCurrent(), let (lists, reads) = prefetched else { throw CancellationError() }
+      // 两次判断沿用已完成和在途的季读取，只有缺少影响决策的季才补读。
+      var unread = Set(lists.known)
+      let anchor = SeriesContinuation.anchorSeason(upNext: progress.upNext, lastWatched: progress.lastWatched, known: lists.known)
+      while true {
+        unread.subtract(reads.finished)
+        let outcome = SeriesContinuation.decide(
+          upNext: progress.upNext, lastWatched: progress.lastWatched, serverName: progress.serverName, lookups: lookups,
+          seasons: reads.seasons, unread: unread, knownSeasons: lists.known, catalogComplete: lists.catalogComplete)
+        switch outcome {
+        case .decided(let choice): return choice
+        case .needs(let wanted):
+          if wanted.isDisjoint(with: reads.inFlight) {
+            reads.start(SeriesContinuation.readingOrder(wanted, near: anchor))
+          }
+          if reads.inFlight.isEmpty {
+            unread = []
+            continue
+          }
+          guard await reads.next(), isCurrent() else { throw CancellationError() }
+        }
+      }
+    }
     if let tmdbContext {
-      continuation = await coordinator.seriesContinuation(tmdbContext, forceRefresh: forceRefresh) { progress, moviePilot in
+      continuation = await coordinator.seriesContinuation(tmdbContext, forceRefresh: forceRefresh, choose: choose) { progress, moviePilot in
         prefetched?.reads.finish()
         let lists = await self.moviePilotSeasonCatalog(tmdbID: tmdbContext.tmdbID, reads: moviePilot)
         guard isCurrent() else { return }
@@ -2424,7 +2470,7 @@ class MediaDetailViewModel: ObservableObject {
       }
     }
     let read = tmdbContext == nil ? await coordinator.seriesProgress(for: target, context: context) : continuation?.progress
-    guard let progress = read, isCurrent() else { return }
+    guard let progress = read, isCurrent(), !incompleteProgressSources.contains(progress.destination) else { return }
     let latestSeason = progress.latestSeason.map { EpisodeRowHint(season: $0) }
 
     /// 写下结论：按钮做什么、集列表停在哪。之后头部的「播放」按它做（见 `playFromHeader`）。
@@ -2468,31 +2514,9 @@ class MediaDetailViewModel: ObservableObject {
       }
       return
     }
-    guard let loaded = continuation?.lookups, let (lists, reads) = prefetched else { return }
-    // 先读眼下用得到的几季（和集索引同时读），判断需要更多再补读，不等不相关的季。
-    var unread = Set(lists.known)
-    let anchor = SeriesContinuation.anchorSeason(upNext: progress.upNext, lastWatched: progress.lastWatched, known: lists.known)
-    var choice: SeriesContinuation.Choice?
-    deciding: while true {
-      unread.subtract(reads.finished)
-      let outcome = SeriesContinuation.decide(
-        upNext: progress.upNext, lastWatched: progress.lastWatched, serverName: progress.serverName, lookups: loaded,
-        seasons: reads.seasons, unread: unread, knownSeasons: lists.known, catalogComplete: lists.catalogComplete)
-      guard case .needs(let wanted) = outcome else {
-        if case .decided(let decided) = outcome { choice = decided }
-        break deciding
-      }
-      // 要的季有还在读的：等它读完再判断。都没在读：开始读（到上限为止）；一季也开始不了、也没有在读的，
-      // 剩下的季不再读，当成没读到。
-      if wanted.isDisjoint(with: reads.inFlight) {
-        reads.start(SeriesContinuation.readingOrder(wanted, near: anchor))
-      }
-      if reads.inFlight.isEmpty {
-        unread = []
-        continue
-      }
-      guard await reads.next(), isCurrent() else { return }
-    }
+    guard let continuation, let lists = prefetched?.lists else { return }
+    let loaded = continuation.lookups
+    let choice = continuation.choice
     func explain(_ message: String) {
       publish(SeriesPlayAction(title: "播放", accessibilityLabel: "播放", action: .explain(message)), latestSeason)
     }
@@ -2510,21 +2534,40 @@ class MediaDetailViewModel: ObservableObject {
       lists.catalog.flatMap {
         episodePlayback?.context(media: detail, episodeGroup: nil, seasons: $0.compactMap(\.season_number))
       } ?? context
-    func queued(_ episode: MoviePilotEpisode, _ season: [MoviePilotEpisode], resumeFile: ServerMediaItem?) -> PlaybackTarget {
+    func queued(
+      _ episode: MoviePilotEpisode, _ season: [MoviePilotEpisode], resumeFile: ServerMediaItem?, previouslyCovered: Set<Int> = []
+    ) -> PlaybackTarget {
+      // 记忆可能来自另一台服务器。起播再按当前身份核实，不把它当成旧进度所属服务器上的文件。
+      let remembered = episode.tmdbEpisodeID.flatMap { EpisodeAvailability.rememberedFile($0, lookups: loaded) }
       let queued = QueuedEpisode(
         context: queueContext, episode: episode, seasonEpisodes: season,
-        preferredFile: resumeFile.map { ServerFileRef(server: progress.serverName, itemID: $0.id) },
-        continuationDestination: progress.destination)
+        preferredFile: remembered == nil ? resumeFile.map { ServerFileRef(server: progress.serverName, itemID: $0.id) } : nil,
+        continuationDestination: progress.destination,
+        rememberedDestination: remembered.flatMap { continuation.destinations[$0.server] },
+        previouslyCovered: previouslyCovered)
       return .episode(queued, accepting: .consistentNumberMatches)
     }
+    func selectedProgress(_ episode: MoviePilotEpisode) -> ServerMediaItem? {
+      guard let id = episode.tmdbEpisodeID,
+        let selected = EpisodeAvailability.rememberedFile(id, lookups: loaded)?.item, selected.watchState.resumes
+      else { return nil }
+      return selected
+    }
     switch choice {
-    case .play(let episode, let season, let resumeFile):
+    case .play(let episode, let season, let resumeFile, let covered):
+      let resumeFile = selectedProgress(episode) ?? resumeFile
       publish(
         SeriesPlayAction.labeled(
-          .play(queued(episode, season, resumeFile: resumeFile)), resumeFile: resumeFile,
+          .play(queued(episode, season, resumeFile: resumeFile, previouslyCovered: covered)), resumeFile: resumeFile,
           season: episode.seasonNumber, episode: episode.episodeNumber),
         hint(episode))
     case .start(let episode, let season):
+      if let resume = selectedProgress(episode) {
+        publish(SeriesPlayAction.labeled(
+          .play(queued(episode, season, resumeFile: resume)), resumeFile: resume,
+          season: episode.seasonNumber, episode: episode.episodeNumber), hint(episode))
+        return
+      }
       // 没看过或全看完：按钮是普通的「播放」，集列表停在服务器上最新的一季。
       publish(
         SeriesPlayAction(title: "播放", accessibilityLabel: "播放", action: .play(queued(episode, season, resumeFile: nil))),

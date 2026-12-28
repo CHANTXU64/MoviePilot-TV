@@ -1,0 +1,100 @@
+import Foundation
+
+/// 存在当前 MP 账号的偏好分区。只保留复核所需的标识和特征摘要。
+@MainActor
+struct EpisodeFileMemory {
+  struct Owner: Equatable {
+    let key: String
+    let instance: String?
+  }
+
+  struct Record: Codable, Equatable {
+    let series: Int
+    let episode: Int
+    let server: String
+    let owner: String
+    let copy: String
+    let item: String
+    let fingerprint: String
+    // 可选证据只用于复核，不参与记忆定位。未读到保存时的证据不能推断用户换过文件。
+    let instance: String?
+    let coverage: Set<Int>?
+    let evidence: Set<String>?
+
+    func belongs(to scope: Owner) -> Bool {
+      owner == scope.key && (instance == nil || instance == scope.instance)
+    }
+
+    func verifies(_ saved: Record) -> Bool {
+      fingerprint == saved.fingerprint && coverage == saved.coverage
+        && (saved.evidence ?? []).isSubset(of: evidence ?? [])
+    }
+
+    init?(_ candidate: EpisodeFileCandidate, owner: Owner, fresh: ServerMediaItem) {
+      guard candidate.canRemember, let copy = candidate.item.seriesID,
+        fresh.seriesID == copy, fresh.id == candidate.id.itemID,
+        let season = fresh.seasonNumber, let number = fresh.episodeNumber else { return nil }
+      series = candidate.series
+      episode = candidate.episode
+      server = candidate.id.server
+      self.copy = copy
+      self.owner = owner.key
+      instance = owner.instance
+      item = fresh.id
+      coverage = candidate.coverage.isEmpty ? nil : candidate.coverage
+      fingerprint = LibraryRecognitionHistory.digest([
+        String(season), String(number), String(fresh.episodeNumberEnd ?? number), fresh.path ?? ""
+      ])
+      var checks = Set(fresh.externalIDs.map { LibraryRecognitionHistory.digest(["id", $0.key, $0.value]) })
+      if let id = fresh.episodeSeasonID { checks.insert(LibraryRecognitionHistory.digest(["season", id])) }
+      if fresh.path == nil, let name = fresh.name {
+        checks.insert(LibraryRecognitionHistory.digest(["name", name]))
+      }
+      evidence = checks
+    }
+  }
+
+  let data: AccountDataScope
+
+  private func read() throws -> [Record] {
+    guard let saved = try data.readData(for: .episodeFileMemory) else { return [] }
+    // 读取失败仍抛出，不能覆盖读不到的偏好。损坏的内容只在用户再次保存时被替换。
+    return (try? JSONDecoder().decode([Record].self, from: saved)) ?? []
+  }
+
+  func records(for series: Int) -> [Record] {
+    (try? read())?.filter { $0.series == series } ?? []
+  }
+
+  /// 显式清除也能删除损坏的偏好。成功后返回需要重算选集和续播的整剧编号。
+  func clear() -> Set<Int>? {
+    let saved = (try? read()) ?? []
+    guard data.setData(nil, for: .episodeFileMemory), data.data(for: .episodeFileMemory) == nil else { return nil }
+    return Set(saved.map(\.series))
+  }
+
+  /// 写入前重新取当前分区。撤销只能移除用户看到的那条，迟到的清理不能删除刚改过的选择。
+  func remember(_ record: Record) -> Bool {
+    guard var saved = try? read() else { return false }
+    saved.removeAll {
+      $0.series == record.series && $0.episode == record.episode && $0.owner == record.owner && $0.copy == record.copy
+    }
+    saved.append(record)
+    return data.save(Array(saved.suffix(PlaybackMemoryCodec.entryLimit)), for: .episodeFileMemory, policy: .userIntent)
+  }
+
+  /// 首次核实到服务器 ID 后原位补充，不能改变同集不同副本的优先级。
+  func strengthen(_ record: Record, with current: Record) {
+    guard record.instance == nil, current.instance != nil,
+      var saved = try? read(), let index = saved.firstIndex(of: record) else { return }
+    saved[index] = current
+    data.save(saved, for: .episodeFileMemory, policy: .maintenance)
+  }
+
+  @discardableResult
+  func remove(_ record: Record, policy: AccountPreferenceWritePolicy) -> Bool {
+    guard var saved = try? read(), let index = saved.firstIndex(of: record) else { return false }
+    saved.remove(at: index)
+    return data.save(saved, for: .episodeFileMemory, policy: policy)
+  }
+}

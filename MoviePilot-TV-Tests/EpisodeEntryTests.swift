@@ -35,6 +35,31 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertEqual(playable.panel.detail, "在“客厅”上")
   }
 
+  func testHistoryCheckKeepsPlayBadgeButAnnouncesOnlyTheCurrentStatus() {
+    let preview = EpisodeAvailability.cached(server: "客厅", checking: true)
+    let checking = entry(preview)
+    let confirmed = entry(.playable(server: "客厅"))
+    XCTAssertEqual(checking.cardStatus, .playable)
+    XCTAssertEqual(checking.cardStatus, confirmed.cardStatus)
+    XCTAssertEqual(checking.accessibilityStatus, preview.message)
+    XCTAssertTrue(checking.accessibilityStatus?.contains("正在核对这一集") == true)
+    XCTAssertEqual(confirmed.accessibilityStatus, "可以播放")
+    XCTAssertFalse(checking.isPlayable)
+    XCTAssertFalse(checking.canStartTrial)
+
+    let failed = entry(.cached(server: "客厅", checking: false))
+    XCTAssertEqual(failed.cardStatus, .attention)
+    XCTAssertTrue(failed.accessibilityStatus?.contains("暂时无法确认这一集") == true)
+    XCTAssertEqual(failed.primaryAction, .openPanel)
+    XCTAssertEqual(failed.panel.buttons, [.recheck])
+  }
+
+  func testHistoryCheckDoesNotReplaceTrialProgressOnTheCard() {
+    let item = entry(.cached(server: "客厅", checking: true), trial: trial(.downloading(progress: 42)))
+    XCTAssertEqual(item.cardStatus, .trialInProgress(.init(label: "下载中", percentage: 42, stage: .download)))
+    XCTAssertEqual(item.accessibilityStatus, "试看中，下载中，42%")
+  }
+
   func testEpisodeNotOnServerOpensThePanelAndOffersTrial() {
     let missing = entry(.notOnServer)
     XCTAssertEqual(missing.primaryAction, .openPanel)
@@ -62,7 +87,7 @@ final class EpisodeEntryTests: XCTestCase {
     // 缺编号是 MoviePilot 的集列表没给，重新检查只会再读一遍服务器，按了不会有变化。
     let unidentified = entry(.unidentifiable(.missingEpisodeID)).panel
     XCTAssertEqual(unidentified.buttons, [.trialUnavailable(isRetry: false)])
-    XCTAssertNil(unidentified.defaultButtonIndex, "没有能按的按钮，焦点给简介")
+    XCTAssertEqual(unidentified.defaultButtonIndex, 0, "只有用不了的「试看」时焦点也给它，按下说明原因")
     XCTAssertNil(entry(.failed("连不上")).cardStatus, "读取失败在行头提示一次，不盖在每张卡上")
     XCTAssertEqual(entry(.unidentifiable(.missingEpisodeID)).cardStatus, .attention)
   }
@@ -121,7 +146,7 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertEqual(unsupported.menuActions, [.details])
     XCTAssertEqual(unsupported.panel.buttons, [.trialUnavailable(isRetry: false)])
     XCTAssertEqual(unsupported.panel.trialNote, "试看需要 MoviePilot v3.2.10 或更高版本")
-    XCTAssertNil(unsupported.panel.defaultButtonIndex, "没有能按的按钮，焦点给简介")
+    XCTAssertEqual(unsupported.panel.defaultButtonIndex, 0, "只有用不了的「试看」时焦点也给它，按下说明原因")
     XCTAssertEqual(unsupported.panel.message, EpisodeAvailability.notOnServerMessage)
 
     let unaired = entry(.notOnServer, block: .notAired("2099-01-01"))
@@ -411,6 +436,29 @@ final class EpisodeEntryTests: XCTestCase {
 
   private let numberMatch = UncertainEpisodeMatch(season: 1, episode: 5, episodeGroup: nil, airDate: .matches)
 
+  func testConflictingIDRequiresPanelEvenWithAnEarlierTrialResult() {
+    var conflict = numberMatch
+    conflict.identityConflict = true
+    conflict.permitsNumberPlayback = true
+    let availability = EpisodeAvailability.uncertain(server: "客厅", match: conflict)
+    for snapshot in [trial(), trial(.ready(server: "客厅"))] {
+      let item = entry(availability, trial: snapshot)
+      XCTAssertTrue(item.offersPlayback)
+      XCTAssertFalse(item.canStartTrial)
+      XCTAssertEqual(item.cardStatus, .attention)
+      XCTAssertEqual(item.accessibilityStatus, availability.message)
+      XCTAssertTrue(item.accessibilityStatus?.contains("另一部剧") == true)
+      XCTAssertNil(item.notPlayableMessage)
+      XCTAssertEqual(item.primaryAction, .openPanel)
+      XCTAssertEqual(item.playPauseAction, .openPanel)
+      XCTAssertEqual(item.menuActions, [.details])
+      XCTAssertEqual(item.panel.buttons, [.recheck, .play])
+      XCTAssertTrue(item.panel.proceedsDespiteWarning)
+      XCTAssertEqual(item.panel.defaultButtonIndex, 0)
+      XCTAssertEqual(item.panel.message, availability.message)
+    }
+  }
+
   func testNumberMatchShowsThePlayBadgeButExplainsBeforePlaying() {
     let uncertain = entry(.uncertain(server: "客厅", match: numberMatch))
     XCTAssertEqual(uncertain.cardStatus, .playable, "卡片上照样是播放角标")
@@ -495,6 +543,19 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertEqual(subscribed.panel.detail, "不能再单独试看这一集", "正式订阅不一定包含这一集，不承诺会下载")
     let paused = entry(.notOnServer, trial: trial(.subscriptionPaused))
     XCTAssertEqual(paused.panel.detail, "订阅已暂停，不能单独试看这一集")
+  }
+
+  func testConcludedTrialDoesNotHideTheCurrentHistoryCheckOrRetry() {
+    let ended = trial(.concluded(.noEligibleResource))
+    let checking = entry(.cached(server: "emby", checking: true), trial: ended)
+    XCTAssertEqual(checking.panel.headline, "正在核对这一集")
+    XCTAssertEqual(checking.panel.buttons, [.play])
+    XCTAssertEqual(checking.primaryAction, .play)
+    let failed = entry(.cached(server: "emby", checking: false), trial: ended)
+    XCTAssertEqual(failed.panel.headline, "暂时无法确认这一集")
+    XCTAssertEqual(failed.panel.buttons, [.recheck])
+    XCTAssertEqual(failed.primaryAction, .openPanel)
+    XCTAssertFalse(failed.canStartTrial)
   }
 
   func testConcludedTrialExplainsWhyRetryIsUnavailableWhileCheckingOrAfterReadFailure() {

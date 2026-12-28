@@ -1,6 +1,64 @@
 import Combine
 import Foundation
 
+/// 文件是否可用与清单能否证明缺集分别判断。
+nonisolated struct ServerEpisodeRead: Sendable {
+  struct Gap: Sendable {
+    let season: Int?
+    let reason: String
+    enum Kind: Sendable { case incomplete, possibleNextPage, conflictingIDs }
+    var kind: Kind = .incomplete
+  }
+
+  struct Season: Hashable, Sendable {
+    let seriesID: String
+    let id: String?
+    /// 无法安全地按原生编号核对时仍保留季，避免将未能核对当成确认缺集。
+    let number: Int?
+    let listed: [String: Int]
+  }
+
+  let items: [ServerMediaItem]
+  var gaps: [Gap] = []
+  var supplementalSeasons: [Season] = []
+
+  /// 只撤销已无法使用的整剧动作。补查多找到几集并不改变原文件的归属。
+  static func blocksKnownFile(_ items: [ServerMediaItem], gaps: [Gap]) -> Bool {
+    gaps.contains { $0.kind == .conflictingIDs } || (!gaps.isEmpty && !items.contains { $0.hasFile })
+  }
+
+  /// 有 TMDB 集列表的详情页还会按单集身份核对下一集，这里只检查已知文件是否可用。
+  static func checkContinuation(_ items: [ServerMediaItem], gaps: [Gap]) throws {
+    guard blocksKnownFile(items, gaps: gaps), let gap = gaps.first else { return }
+    throw PlaybackError.episodeUnavailable(gap.reason)
+  }
+
+  @MainActor func continuationItems(
+    using read: PlaybackProgressRead, on connection: any MediaServerConnection, workTMDBID: Int?
+  ) async throws -> [ServerMediaItem] {
+    let files = try await read.includingParts(items, on: connection, workTMDBID: workTMDBID, checkingContinuation: true)
+    try Self.checkContinuation(files, gaps: gaps)
+    // 满页只说明可能存在下一页。实际未读到的季才会让按服务器顺序推算的起点不可靠。
+    let unread = gaps.filter { $0.kind == .incomplete }
+    guard !unread.isEmpty else { return files }
+    let next = PlaybackEpisodeProgress.upNext(in: files)
+    if next?.resumes == true { return files }
+    let last = PlaybackEpisodeProgress.lastWatched(in: files)
+    let first = PlaybackEpisodeOrder.firstEpisode(in: files)
+    // 有完播记录却没有下一集时，清单不足以证明整剧已看完，不能回到第一集。
+    let target = next?.episode ?? (last == nil ? first : nil)
+    for gap in unread {
+      if gap.season == 0, let regular = first?.seasonNumber, regular > 0 { continue }
+      if let season = gap.season, let end = target?.seasonNumber, end > 0 {
+        if let start = last?.seasonNumber, season < start { continue }
+        if season > end { continue }
+      }
+      throw PlaybackError.episodeUnavailable(gap.reason)
+    }
+    return files
+  }
+}
+
 /// 一台媒体服务器上的播放连接。目录选择访问方式，连接负责数据转换、准备策略和上报身份。
 /// 能管理媒体库的连接另实现 `MediaLibraryManaging`，播放本身不需要这个能力。
 protocol MediaServerConnection: Sendable {
@@ -37,8 +95,8 @@ protocol MediaServerConnection: Sendable {
   /// 服务器报错、连不上等照常抛出，不能当作搜不到：调用方据此区分“这台上没有”和“无法确认”。
   /// `includingMediaSources`：详情页进度分母修正要读每个版本的片长；起播、查找条目只需要编号和展示信息。
   func items(matching expected: LibraryItemExpectation, includingMediaSources: Bool) async throws -> [ServerMediaItem]
-  /// 剧集的全部集（服务器顺序，带外部编号），不含缺失的集。
-  func episodes(seriesID: String) async throws -> [ServerMediaItem]
+  /// 服务器顺序的单集及本次未读全的范围。
+  func episodes(seriesID: String) async throws -> ServerEpisodeRead
   /// 分卷观看记录只需预览选版（isPlayback 为 false），真正起播时重新获取本次播放会话。
   func playbackVersions(for item: ServerMediaItem, isPlayback: Bool) async throws -> PlaybackVersions
   /// 首帧前失败后按自动选版顺序准备下一个可播正片版本；没有剩余版本时返回 nil。

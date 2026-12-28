@@ -81,7 +81,7 @@ enum PlaybackTarget: Equatable {
     switch self {
     case .serverEpisode(_, _, let destination), .serverItem(_, _, let destination, _): destination
     case .seriesFile(_, _, _, let destination, _): destination
-    case .episode(let queued, _): queued.continuationDestination
+    case .episode(let queued, _): queued.chosenFile?.destination ?? queued.continuationDestination
     case .libraryItem: nil
     }
   }
@@ -119,13 +119,10 @@ enum PlaybackTarget: Equatable {
 nonisolated enum EpisodeMatchAcceptance: Comparable, Sendable {
   /// 卡片、播放键和长按菜单。默认只播确定的文件，缺少可靠单集编号时逐份核对能否按季集号起播。
   case confirmedOnly
-  /// 详情页「继续播放」：确定的文件之外，也播只按季号集号对上、没有迹象表明是别的集的文件
-  /// （`UncertainEpisodeMatch.hasNoContraryEvidence`）。以 MoviePilot 的 TMDB 集列表为准，不弹面板打断观看。
+  /// 详情页「继续播放」也允许按季集号匹配，日期有偏差的副本排在后面。
   case consistentNumberMatches
   /// 面板说明了“可能不是这一集”：也试只按季号集号对上、编号没有冲突的文件。
   case numberMatches
-  /// 面板说明了“编号属于另一部剧”：编号指向别的剧的文件也试（仍先试没有冲突的）。
-  case identityConflicts
 }
 
 enum PlaybackError: LocalizedError, Equatable {
@@ -250,6 +247,13 @@ struct PreparedPlayback {
     return segments
   }
 
+  /// 单集面板里为现在这个文件指定的音轨和字幕。
+  var requestedTracks: RequestedTracks {
+    guard let id = stream.version.uniqueSourceID else { return .init() }
+    return episode?.pick?.tracks(
+      for: ServerFileRef(server: connection.serverName, itemID: item.id), sourceID: id) ?? .init()
+  }
+
   /// 首选路由的地址；按非地址方式读取时为 nil。播放流程读载荷，测试用它核对起播地址。
   var streamURL: URL? { stream.primary.payload.url }
 
@@ -264,8 +268,10 @@ struct PreparedPlayback {
 
   var title: String { PlaybackTitles.singleLine(titles) }
 
+  var isManualOnly: Bool { episode?.isManualOnly == true }
+
   var savedPosition: Double {
-    currentPartIndex.map { item.parts[$0].position } ?? firstPart?.position
+    return currentPartIndex.map { item.parts[$0].position } ?? firstPart?.position
       ?? item.independentFirstPart?.position ?? item.resumePositionSeconds
   }
 
@@ -426,6 +432,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 这部剧（TMDB 编号）的集索引刚强制重读完（集列表行按了重试、试看提交前复查）：详情页的「继续播放」按新的集索引重算。
   /// 和 `evidenceUpdates`（补查一轮结束）分开：等补查结束的地方不会被它提前叫醒。
   var episodeIndexRefreshes: PassthroughSubject<Int, Never> { episodeResolver.episodeIndexRefreshes }
+  var continuationInvalidations: PassthroughSubject<EpisodeResolver.ContinuationInvalidation, Never> {
+    episodeResolver.continuationInvalidations
+  }
   /// 一次播放结束、观看进度写回发完（最多等 `pendingReportWait`）后发出刚播的是哪部（见 `WatchStateChange`）：
   /// 集索引已作废，这部片的详情页据此重读每集的已播放进度和「继续播放」，别的详情页不动。
   /// 从后台回到前台时也发一次 `WatchStateChange.unknown`，每个详情页都重读。
@@ -474,7 +483,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     }
     prewarmCancellables = [
       watchStateUpdates.sink { [weak prewarmStore] _ in prewarmStore?.invalidate() },
-      episodeResolver.episodeIndexRefreshes.sink { [weak prewarmStore] _ in prewarmStore?.invalidate() },
+      episodeResolver.episodeIndexRefreshes.merge(with: episodeResolver.continuationInvalidations.map(\.series))
+        .sink { [weak prewarmStore] _ in prewarmStore?.invalidate() },
     ]
   }
 
@@ -628,6 +638,33 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     ) { target }
   }
 
+  /// 详情页按下正在核对的集时，共用卡片的在途读取。仍只有按号候选时，交回面板让用户决定。
+  func playEpisodeFromDetail(
+    _ queued: QueuedEpisode, accepting acceptance: EpisodeMatchAcceptance, availability: EpisodeAvailability?,
+    confirm: @escaping @MainActor (EpisodeAvailability, [EpisodeFileCandidate]) -> Void
+  ) {
+    let target = PlaybackTarget.episode(queued, accepting: acceptance)
+    guard case .cached(_, true) = availability, acceptance == .confirmedOnly,
+      queued.chosenFile == nil, queued.pick == nil, let id = queued.episode.tmdbEpisodeID
+    else { play(target); return }
+    play { [weak self] in
+      guard let self else { return nil }
+      let lookup = await self.episodeResolver.episodePlaybackLookup(
+        for: [queued.episode], context: queued.context, allowsHistoryPreview: false)
+      try self.scope.check()
+      guard let lookup, let result = lookup.availability.first else { return target }
+      switch result {
+      case .uncertain(_, let match) where !match.acceptsCardPlayback:
+        confirm(result, lookup.candidates[id] ?? [])
+        return nil
+      case .notOnServer:
+        throw PlaybackError.episodeUnavailable(EpisodeAvailability.notOnServerMessage)
+      default:
+        return target
+      }
+    }
+  }
+
   /// 先等调用方定下播什么再起播（详情页剧的「播放」在观看进度读完前按下时），期间同样显示「正在准备播放」、可以取消。
   /// `decide` 返回 nil 时不起播：调用方改做了别的（比如打开那一集的面板）；抛错时照常提示失败原因。
   func play(media: MediaInfo? = nil, deciding decide: @escaping @MainActor () async throws -> PlaybackTarget?) {
@@ -699,6 +736,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   private func failPreparation(_ error: Error, for target: PlaybackTarget) {
     if error is CancellationError {
       phase = .idle
+      return
+    }
+    if case .seriesFile(_, _, let tmdbID, _, _) = target, case PlaybackError.notFound = error {
+      episodeIndexRefreshes.send(tmdbID)
+      fail(PlaybackError.episodeUnavailable(Self.seriesFileChangedMessage))
       return
     }
     fail(error)
@@ -973,9 +1015,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     if let context { return await seriesProgress(context) }
     return await withLocatedLibraryItem(target) { server, connection, found, read -> EpisodeResolver.SeriesProgress? in
       guard found.kind == .series else { return nil }
-      let episodes = try await read.includingParts(
-        connection.episodes(seriesID: found.id), on: connection, workTMDBID: found.externalIDs["tmdb"].flatMap(Int.init),
-        checkingContinuation: true)
+      let episodes = try await connection.episodes(seriesID: found.id)
+        .continuationItems(using: read, on: connection, workTMDBID: found.externalIDs["tmdb"].flatMap(Int.init))
       return EpisodeResolver.seriesProgress(server: server, episodes: episodes, connection: connection)
     }
   }
@@ -1002,22 +1043,43 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   /// 同 `episodeAvailability`，另外带回能播的集在服务器上的文件时长和观看进度。
   func episodePlaybackLookup(
-    for episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, forceRefresh: Bool = false
+    for episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, forceRefresh: Bool = false,
+    checking target: MoviePilotEpisode? = nil
   ) async -> EpisodePlaybackLookup? {
     guard scope.canContinue, allowsPlayback else { return nil }
     return await episodeResolver.episodePlaybackLookup(
-      for: episodes, context: context, forceRefresh: forceRefresh)
+      for: episodes, context: context, forceRefresh: forceRefresh, checking: target)
+  }
+
+  /// 单集面板显示的文件信息，见 `EpisodeResolver.episodeFileDetails`。
+  func episodeFileDetails(
+    for episode: MoviePilotEpisode, context: EpisodePlaybackContext, candidate: EpisodeFileCandidate? = nil
+  ) async -> EpisodeFileDetails? {
+    guard scope.canContinue, allowsPlayback else { return nil }
+    return await episodeResolver.episodeFileDetails(for: episode, context: context, candidate: candidate)
+  }
+
+  func setRemembered(
+    _ candidate: EpisodeFileCandidate, context: EpisodePlaybackContext, episode: MoviePilotEpisode, remember: Bool
+  ) async throws {
+    guard scope.canContinue, allowsPlayback else { throw CancellationError() }
+    try await episodeResolver.setRemembered(candidate, context: context, episode: episode, remember: remember)
+  }
+
+  func episodeFilePreferencesCleared(for series: Set<Int>) {
+    for id in series { episodeResolver.fileChoiceChanged(id) }
   }
 
   /// 详情页「继续播放」一次判断：读这部剧的观看记录，观看记录那台的集索引按这一次读到的集建。
   /// 先等上一次播放的进度写回发完（最多 `pendingReportWait`），读到的才是刚看到的位置。
   func seriesContinuation(
     _ context: EpisodePlaybackContext, forceRefresh: Bool = false,
+    choose: (EpisodeResolver.SeriesProgress, [ServerEpisodeLookup]) async throws -> SeriesContinuation.Choice? = { _, _ in nil },
     prefetch: (EpisodeResolver.SeriesProgress, MoviePilotReads) async -> Void = { _, _ in }
   ) async -> EpisodeResolver.SeriesContinuationRead? {
     guard scope.canContinue, allowsPlayback else { return nil }
     await reporter.waitForQueued(atMost: Self.pendingReportWait)
-    return await episodeResolver.seriesContinuation(context, forceRefresh: forceRefresh, prefetch: prefetch)
+    return await episodeResolver.seriesContinuation(context, forceRefresh: forceRefresh, choose: choose, prefetch: prefetch)
   }
 
   /// 试看的这一集整理好了：叫媒体服务器马上入库，不等它自己发现新文件（规则见 `EpisodeResolver.requestLibraryScan`）。
@@ -1034,11 +1096,13 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   func adjacentEpisode(
     _ direction: EpisodeNavigator.Direction, from playback: PreparedPlayback, refresh: Bool = false
   ) async throws -> EpisodeNavigator.Outcome {
-    try await withPlaybackAccess { try await episodeResolver.adjacentEpisode(direction, from: playback, refresh: refresh) }
+    guard !playback.isManualOnly else { return .end }
+    return try await withPlaybackAccess { try await episodeResolver.adjacentEpisode(direction, from: playback, refresh: refresh) }
   }
 
   func playableEpisodes(inSeason season: Int, from playback: PreparedPlayback) async throws -> [EpisodeQueueEntry] {
-    try await withPlaybackAccess { try await episodeResolver.playableEpisodes(inSeason: season, from: playback) }
+    guard !playback.isManualOnly else { return [] }
+    return try await withPlaybackAccess { try await episodeResolver.playableEpisodes(inSeason: season, from: playback) }
   }
 
   /// 缺少分段时长时仍可继续观看，只省略进度条。
@@ -1323,7 +1387,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           }
           guard let item = found else { return nil }
           return try await PlaybackPreparation.prepare(
-            item, on: connection, media: media, read: read, target: target,
+            item.admitted(as: judged?.judgement), on: connection, media: media, read: read, target: target,
             server: server, prewarm: request)
         }
         if let prepared { return prepared }
@@ -1352,7 +1416,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       trackStore: apiService.map { TrackMemoryStore(accountData: $0.accountData) } ?? .disabled,
       versionStore: scope.versionStore,
       startup: PlaybackStartup(requested: requested, prewarm: prewarm), progressExplained: progressExplained)
-    session.episodeQueue = self
+    if !prepared.isManualOnly { session.episodeQueue = self }
     session.onFailure = { [weak self, weak session] failure in
       // 已有切换时由它的结果决定去向，旧文件不能再取消切换，也不能在新请求失败后继续播放。
       guard let self, let session, self.isPlaying(session), session.switchTask == nil else { return }

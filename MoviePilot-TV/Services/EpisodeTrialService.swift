@@ -248,8 +248,8 @@ final class EpisodeTrialService: ObservableObject {
     var reconciled: EpisodeTrialProgress? = nil
     /// 整理成功时记录的文件位置：等待入库期间每次轮询都据此继续按路径扫描，超过兜底间隔再叫全库刷新。
     var libraryScanLocation: TransferredFileLocation? = nil
-    /// 等待入库期间，媒体服务器从什么时候起连续确认没有这一集；只在本会话有效。
-    var libraryMissingSince: Date? = nil
+    /// 连续确认缺集和连续发现冲突分别计时。只在本会话有效。
+    var libraryWait: (since: Date, conflict: Bool)?
     /// 用户在 TV 的「下载任务」页删掉了这份下载：整理队列和整理记录都查不到这一集时直接结束，不等
     /// `missingDownloadLimit`。只在本会话有效，重启后按查不到下载的期限处理。
     var deletedInTV = false
@@ -1026,25 +1026,31 @@ final class EpisodeTrialService: ObservableObject {
       if mayCreate { clearEnding(key) }
     }
 
-    // 只按季号集号对上也算入库：这一步只看媒体服务器上有没有这一集的文件（试看订阅在搜索结束时已经删掉），
-    // 可能不是这一集，由单集面板说明。
+    // 按季集号匹配且外部编号没有指向别剧时也算入库，具体依据在单集面板说明。
     if let ready = Self.ready(library) {
       clearObservation(key)
       clearEnding(key)
       return ready
     }
-    // 整理成功后在等入库：媒体服务器连续确认没有这一集时启动宽限，避免整理记录/文件被删后永远停在等待入库。
-    // .waitingForLibrary 每轮都会 fresh 查库；读取失败、还在核对或只认得不确定的文件都不计数。
-    if progress[key] == .waitingForLibrary, observations[key] != nil {
-      if library == .notOnServer {
+    // 先给后台编号核对留出按位置扫描的等待时间。仍然冲突时结束跟踪，不能用整库扫描解决编号矛盾。
+    if fresh, progress[key] == .waitingForLibrary, observations[key] != nil {
+      let conflict: Bool
+      if case .uncertain(_, let match) = library { conflict = match.requiresManualConfirmation }
+      else { conflict = false }
+      if library == .notOnServer || conflict {
         let checkedAt = now()
-        let since = observations[key]?.libraryMissingSince ?? checkedAt
-        observations[key]?.libraryMissingSince = since
+        let wait = observations[key]?.libraryWait
+        let since = wait.flatMap { $0.conflict == conflict ? $0.since : nil } ?? checkedAt
+        observations[key]?.libraryWait = (since, conflict)
+        if conflict {
+          guard checkedAt.timeIntervalSince(since) >= Self.libraryScanFallbackDelay else { return .waitingForLibrary }
+          return conclude(key, .concluded(.libraryConflict))
+        }
         if checkedAt.timeIntervalSince(since) >= Self.libraryWaitLimit {
           return conclude(key, Self.libraryWaitExpired)
         }
       } else {
-        observations[key]?.libraryMissingSince = nil
+        observations[key]?.libraryWait = nil
       }
     }
     if let observation = observations[key] {
@@ -1072,7 +1078,7 @@ final class EpisodeTrialService: ObservableObject {
   private static func ready(_ library: EpisodeAvailability?) -> EpisodeTrialProgress? {
     switch library {
     case .playable(let server): .ready(server: server)
-    case .uncertain(let server, let match): .ready(server: server, uncertain: match)
+    case .uncertain(let server, let match) where !match.requiresManualConfirmation: .ready(server: server, uncertain: match)
     default: nil
     }
   }
@@ -1859,7 +1865,7 @@ final class EpisodeTrialService: ObservableObject {
       }
       observations[key]?.reconciled = nil
       observations[key]?.libraryScanLocation = nil
-      observations[key]?.libraryMissingSince = nil
+      observations[key]?.libraryWait = nil
     }
     if isLocalReceipt, let task = downloads.task {
       try setMissingSince(nil, for: key)
@@ -2125,7 +2131,7 @@ final class EpisodeTrialService: ObservableObject {
     guard !isTornDown, observations[key]?.receipt?.hash == receipt.hash, !isCancelling(key) else { return false }
     observations[key]?.reconciled = .waitingForLibrary
     observations[key]?.libraryScanLocation = location
-    observations[key]?.libraryMissingSince = nil
+    observations[key]?.libraryWait = nil
     progress[key] = .waitingForLibrary
     if let request {
       requestLibraryScan(key: key, context: request.playbackContext, file: location)
@@ -2149,7 +2155,7 @@ final class EpisodeTrialService: ObservableObject {
     else { return false }
     observations[key]?.reconciled = .organizing
     observations[key]?.libraryScanLocation = nil
-    observations[key]?.libraryMissingSince = nil
+    observations[key]?.libraryWait = nil
     progress[key] = .organizing
     return true
   }
@@ -2187,7 +2193,7 @@ final class EpisodeTrialService: ObservableObject {
     ) else { return }
     observations[key]?.reconciled = nil
     observations[key]?.libraryScanLocation = nil
-    observations[key]?.libraryMissingSince = nil
+    observations[key]?.libraryWait = nil
     if let task = downloads.task, receipt.downloader != nil {
       progress[key] = downloadProgress(key, active: task, operation: operation)
     }
