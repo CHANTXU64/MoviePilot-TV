@@ -1187,6 +1187,28 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertEqual(reloaded.match("new", account: account), 456)
   }
 
+  func testClearPlaybackMemoryReportsMoviePreferenceRemovalFailure() async throws {
+    await configureAdmin(owner: ownerA)
+    let manager = launch()
+    _ = try await manager.login(username: "admin", password: "secret", serverURL: server)
+    let api = manager.current
+    let settings = SystemViewModel(apiService: api)
+    settings.reloadPlaybackSettings()
+    let memory = MovieFileMemory(data: api.accountData)
+    let movie = LibraryItemExpectation(mediaType: "电影", externalIDs: ["tmdb": "222"])
+    let file = ServerFileRef(server: "mp", itemID: "m1")
+    XCTAssertTrue(memory.setPreferred(file, for: movie))
+    let snapshot = api.sessionSnapshot()
+    defaults.refusedRemoval = AccountPreferenceID.movieFileMemory.storageKey(profileKey: try XCTUnwrap(api.profileKey))
+    settings.clearPlaybackMemory(for: snapshot)
+    XCTAssertEqual(settings.playbackMemoryStatusLine, "清除首选文件记忆未完成，请重试")
+    XCTAssertEqual(memory.preferredFile(for: movie), file)
+    defaults.refusedRemoval = nil
+    settings.clearPlaybackMemory(for: snapshot)
+    XCTAssertNil(settings.playbackMemoryStatusLine)
+    XCTAssertNil(memory.preferredFile(for: movie))
+  }
+
   func testClearPlaybackMemoryRemovesEpisodePreferencesButKeepsTransferHistory() async throws {
     await configureAdmin(owner: ownerA)
     let manager = launch()

@@ -164,7 +164,7 @@ nonisolated enum AppSymbol {
   static let skipSegment = "forward.end.alt.fill"
   static let seriesSkip = "slider.horizontal.3"
   /// 电影详情页起播前改选文件、版本和轨道。
-  static let playbackOptions = seriesSkip
+  static let playbackOptions = "film.stack"
   static let nextItem = "forward.end.fill"
   static let previousItem = "backward.end.fill"
   static let nextChapter = "forward.frame.fill"

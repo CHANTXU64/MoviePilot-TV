@@ -175,7 +175,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
         withAnyProviderID: keys, type: Self.itemType(expected.kind), userID: userID,
         includingMediaSources: includingMediaSources, timeout: EmbyClient.quickTimeout)
     }
-    return EmbyItem.removingLinkedVersions(found).map { $0.serverItem(usesUserData: usesUserData, image: imageURL) }
+    return found.map { $0.serverItem(usesUserData: usesUserData, image: imageURL) }
   }
 
   /// 这一份剧已经删了（HTTP 404）时当作没有集；其他错误照常抛出。

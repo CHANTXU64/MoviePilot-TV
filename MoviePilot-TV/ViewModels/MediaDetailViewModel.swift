@@ -427,14 +427,6 @@ class MediaDetailViewModel: ObservableObject {
       .sink { [weak self] _ in self?.objectWillChange.send() }
       .store(in: &cancellables)
 
-    // 播放选项里改了首选文件，或设置页清除了播放记忆：按新的首选重选。
-    apiService.accountData.changes(for: [.movieFileMemory])
-      .sink { [weak self] _ in
-        guard let self, self.detail.type == "电影", let target = self.inAppPlaybackTarget else { return }
-        self.startWatchProgressLoad(target)
-      }
-      .store(in: &cancellables)
-
     // 设置页关掉豆瓣开关后，已经打开的详情页要立刻跟着隐藏（或打开后补一次解析）。
     apiService.accountData.changes(for: [.doubanComments, .doubanRecommendations])
       .sink { [weak self] _ in self?.doubanPreferencesDidChange() }
@@ -2378,10 +2370,17 @@ class MediaDetailViewModel: ObservableObject {
       for: inAppPlaybackTarget, workTMDBID: MediaIdentifier.validNumericIdentifier(detail.tmdb_id))
   }
 
-  /// 保存后首屏按新的首选重读。
-  func setPreferredMovieFile(_ file: ServerFileRef?) -> Bool {
-    guard case .libraryItem(_, let expected, _, _) = inAppPlaybackTarget else { return false }
-    return MovieFileMemory(data: apiService.accountData).setPreferred(file, for: expected)
+  /// 只有可识别的电影才能保存首选。确认期间首选已被改动时不能覆盖另一份文件。
+  var movieFilePreferenceWriter: ((ServerFileRef?, ServerFileRef?) -> Bool)? {
+    guard case .libraryItem(_, let expected, _, _) = inAppPlaybackTarget,
+      expected.kind == .movie, !expected.externalIDs.isEmpty, apiService.accountData.hasPreferenceAccount
+    else { return nil }
+    return { [weak self, target = inAppPlaybackTarget] file, previous in
+      guard let self, self.inAppPlaybackTarget == target else { return false }
+      let memory = MovieFileMemory(data: self.apiService.accountData)
+      guard memory.preferredFile(for: expected) == previous else { return false }
+      return memory.setPreferred(file, for: expected)
+    }
   }
 
   /// 面板里按下「播放」：播面板上显示的那一份。什么都没改时，它播不了仍可照常找别的文件。
@@ -2391,8 +2390,7 @@ class MediaDetailViewModel: ObservableObject {
       playFromHeader(target)
       return
     }
-    let movie = MovieFileTarget(
-      file: choice.file.id, destination: choice.file.destination, expected: expected, pick: choice.pick)
+    let movie = choice.file.target(expected: expected, pick: choice.pick)
     let isAutomatic = !choice.isFileChosen && choice.pick == nil
     apiService.sessionScope.playbackCoordinator.play(.movieFile(movie, fallback: isAutomatic ? target : nil), media: detail)
   }
@@ -2406,6 +2404,14 @@ class MediaDetailViewModel: ObservableObject {
       return change.concerns(tmdbID: MediaIdentifier.validNumericIdentifier(self.detail.tmdb_id), itemID: target.itemID)
     }
     playbackEndObservations.removeAll()
+    if detail.type == "电影" {
+      apiService.accountData.changes(for: [.movieFileMemory])
+        .sink { [weak self] _ in
+          guard let self, self.inAppPlaybackTarget == target else { return }
+          self.startWatchProgressLoad(target)
+        }
+        .store(in: &playbackEndObservations)
+    }
     coordinator.watchStateChanging
       .sink { [weak self] change in
         guard concerns(change), let self else { return }

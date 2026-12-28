@@ -201,8 +201,8 @@ nonisolated struct PlaybackWatchState: Equatable, Sendable {
       watchedSeconds = position
       completed = first.played || PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: duration)
       fraction = PlaybackResumePolicy.progressFraction(positionSeconds: position, durationSeconds: duration)
-      resumes = item.kind == .movie ? fraction != nil
-        : PlaybackResumePolicy.resumePosition(positionSeconds: position, durationSeconds: duration) != nil
+      // 片长未知时仍可从有效位置续播，只是不显示百分比。
+      resumes = first.resumePosition != nil
       return
     }
 
