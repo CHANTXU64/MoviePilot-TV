@@ -185,6 +185,7 @@ nonisolated enum AppSymbol {
   static let pictureInPicture = "pip.enter"
   static let exitPictureInPicture = "pip.exit"
   static let playbackSpeed = "speedometer"
+  static let videoScale = "aspectratio"
   /// 更多播放操作；带圈的省略号已是 `loading`，这里用不带圈的。
   static let playerMenu = "ellipsis"
   static let closePlayer = "xmark"

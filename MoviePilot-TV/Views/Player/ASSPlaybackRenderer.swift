@@ -2,6 +2,7 @@ import CoreGraphics
 import CryptoKit
 import Foundation
 import SwiftLibass
+import UIKit
 
 /// 引擎交出的一条 ASS 事件（`preserveASSMarkup` 的原始行），时间是片源时间轴上的秒。
 nonisolated struct ASSSubtitleEvent: Equatable, Sendable {
@@ -88,6 +89,7 @@ final class ASSPlaybackRenderer {
   private(set) var appendedChunkCount = 0
   /// 最近一次设置的字幕画布尺寸（像素）。
   private(set) var frameSize = CGSize.zero
+  private var croppedInsets = UIEdgeInsets.zero
 
   init?(chunkLimit: Int = 20_000) {
     guard let library = ass_library_init() else {
@@ -326,16 +328,29 @@ final class ASSPlaybackRenderer {
   }
 
   /// 画面区域（不含黑边）、视频存储尺寸和变形片的像素宽高比，三项都按 libass 的建议设置。
-  func setGeometry(frameSize: CGSize, storageSize: CGSize, pixelAspect: CGFloat, scale: CGFloat) {
+  /// 改过画面比例时，像素宽高比仍传片源的，字不跟着画面拉伸。
+  /// 画面被裁切时画布只是看得见的部分：普通对白留在画布里，带定位的特效仍对准画面。
+  func setGeometry(
+    frameSize: CGSize, storageSize: CGSize, pixelAspect: CGFloat, croppedInsets: UIEdgeInsets = .zero,
+    scale: CGFloat
+  ) {
     // 非有限尺寸在下面的 Int32 转换处会 trap。
     guard frameSize.width.isFinite, frameSize.height.isFinite, scale.isFinite, scale > 0 else { return }
     let pixels = CGSize(
       width: (frameSize.width * scale).rounded(), height: (frameSize.height * scale).rounded())
     guard pixels.width > 0, pixels.height > 0 else { return }
-    let changed = pixels != self.frameSize
+    let cropped = UIEdgeInsets(
+      top: (croppedInsets.top * scale).rounded(), left: (croppedInsets.left * scale).rounded(),
+      bottom: (croppedInsets.bottom * scale).rounded(), right: (croppedInsets.right * scale).rounded())
+    let changed = pixels != self.frameSize || cropped != self.croppedInsets
     self.frameSize = pixels
+    self.croppedInsets = cropped
     if changed {
       ass_set_frame_size(renderer, Int32(pixels.width), Int32(pixels.height))
+      // libass 用负的边距表示画面超出画布。
+      ass_set_margins(
+        renderer, -Int32(cropped.top), -Int32(cropped.bottom), -Int32(cropped.left), -Int32(cropped.right))
+      ass_set_use_margins(renderer, cropped == .zero ? 0 : 1)
       lastFrameHasImage = false
       lastFrameWasCleared = false
     }
