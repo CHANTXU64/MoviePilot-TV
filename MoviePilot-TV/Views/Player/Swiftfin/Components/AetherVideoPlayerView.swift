@@ -31,12 +31,14 @@ struct AetherVideoPlayerView: View {
             .overlay {
                 if let renderer = player.assRenderer, player.isRenderingASSSubtitle {
                     GeometryReader { geometry in
-                        let frame = layout.videoFrame(in: CGRect(origin: .zero, size: geometry.size))
+                        let bounds = CGRect(origin: .zero, size: geometry.size)
+                        let frame = layout.visibleFrame(in: bounds)
                         let caption = player.subtitles.snapshot?.text ?? ""
                         ASSSubtitleLayer(
                             renderer: renderer,
                             storageSize: player.videoStorageSize,
                             pixelAspect: player.videoPixelAspect,
+                            croppedInsets: layout.croppedInsets(in: bounds),
                             time: { player.assSubtitleTime },
                             isPlaying: player.isPlaying && scenePhase == .active,
                             isVisible: scenePhase == .active

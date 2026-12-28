@@ -7,11 +7,13 @@
 import SwiftUI
 import UIKit
 
-/// 把 libass 渲染的字幕画在画面区域上。画布尺寸是画面区域（不含黑边）的像素尺寸。
+/// 把 libass 渲染的字幕画在画面区域上。画布尺寸是看得见的画面（不含黑边和裁掉的部分）的像素尺寸。
 struct ASSSubtitleLayer: UIViewRepresentable {
   let renderer: ASSPlaybackRenderer
   let storageSize: CGSize
   let pixelAspect: CGFloat
+  /// 画面比例选「裁切填满」时，画面超出画布的四边宽度。
+  let croppedInsets: UIEdgeInsets
   /// 当前字幕时间（片源时间减字幕偏移），每帧读一次。
   let time: @MainActor () -> Double
   let isPlaying: Bool
@@ -20,15 +22,15 @@ struct ASSSubtitleLayer: UIViewRepresentable {
   func makeUIView(context: UIViewRepresentableContext<ASSSubtitleLayer>) -> ASSSubtitleHostView {
     ASSSubtitleHostView(
       renderer: renderer, time: time, storageSize: storageSize, pixelAspect: pixelAspect,
-      isPlaying: isPlaying, isVisible: isVisible)
+      croppedInsets: croppedInsets, isPlaying: isPlaying, isVisible: isVisible)
   }
 
   func updateUIView(
     _ view: ASSSubtitleHostView, context: UIViewRepresentableContext<ASSSubtitleLayer>
   ) {
     view.apply(
-      storageSize: storageSize, pixelAspect: pixelAspect, time: time, isPlaying: isPlaying,
-      isVisible: isVisible)
+      storageSize: storageSize, pixelAspect: pixelAspect, croppedInsets: croppedInsets, time: time,
+      isPlaying: isPlaying, isVisible: isVisible)
   }
 }
 
@@ -44,6 +46,7 @@ final class ASSSubtitleHostView: UIView {
   private var time: @MainActor () -> Double
   private var storageSize: CGSize
   private var pixelAspect: CGFloat
+  private var croppedInsets: UIEdgeInsets
   private var isPlaying: Bool
   private var isVisible: Bool
   private var lastContentGeneration: UInt64 = 0
@@ -54,12 +57,13 @@ final class ASSSubtitleHostView: UIView {
 
   init(
     renderer: ASSPlaybackRenderer, time: @MainActor @escaping () -> Double, storageSize: CGSize,
-    pixelAspect: CGFloat, isPlaying: Bool, isVisible: Bool
+    pixelAspect: CGFloat, croppedInsets: UIEdgeInsets, isPlaying: Bool, isVisible: Bool
   ) {
     self.renderer = renderer
     self.time = time
     self.storageSize = storageSize
     self.pixelAspect = pixelAspect
+    self.croppedInsets = croppedInsets
     self.isPlaying = isPlaying
     self.isVisible = isVisible
     super.init(frame: .zero)
@@ -97,14 +101,16 @@ final class ASSSubtitleHostView: UIView {
   }
 
   func apply(
-    storageSize: CGSize, pixelAspect: CGFloat, time: @MainActor @escaping () -> Double,
-    isPlaying: Bool, isVisible: Bool
+    storageSize: CGSize, pixelAspect: CGFloat, croppedInsets: UIEdgeInsets,
+    time: @MainActor @escaping () -> Double, isPlaying: Bool, isVisible: Bool
   ) {
     let geometryChanged = self.isPlaying != isPlaying || self.isVisible != isVisible
       || storageSize != self.storageSize || pixelAspect != self.pixelAspect
+      || croppedInsets != self.croppedInsets
     self.time = time
     self.storageSize = storageSize
     self.pixelAspect = pixelAspect
+    self.croppedInsets = croppedInsets
     if self.isPlaying != isPlaying || self.isVisible != isVisible {
       self.isPlaying = isPlaying
       self.isVisible = isVisible
@@ -130,7 +136,8 @@ final class ASSSubtitleHostView: UIView {
   private func applyGeometry() {
     let scale = displayScale
     renderer.setGeometry(
-      frameSize: bounds.size, storageSize: storageSize, pixelAspect: pixelAspect, scale: scale)
+      frameSize: bounds.size, storageSize: storageSize, pixelAspect: pixelAspect,
+      croppedInsets: croppedInsets, scale: scale)
     imageLayer.contentsScale = scale
   }
 

@@ -131,6 +131,8 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                 SubtitleOffset()
             case .versions:
                 Versions()
+            case .videoScale:
+                VideoScaleMenu()
             }
         }
 

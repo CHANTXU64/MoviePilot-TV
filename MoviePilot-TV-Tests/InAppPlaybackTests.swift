@@ -8540,8 +8540,13 @@ final class PlaybackCoordinatorTests: XCTestCase {
     }
     let service = makeService()
     let store = PlaybackVersionStore(profile: service.profileKey)
+    let trackStore = TrackMemoryStore(profile: service.profileKey)
     store.clear()
-    defer { store.clear() }
+    trackStore.clear()
+    defer {
+      store.clear()
+      trackStore.clear()
+    }
     let coordinator = makeCoordinator(service)
     let session = try await startEpisodeSession(coordinator, playbackInfo: info("initial"))
     let (screen, engine) = partScreen(coordinator, session)
@@ -8551,6 +8556,8 @@ final class PlaybackCoordinatorTests: XCTestCase {
     engine.selectedDiscTitleID = 0
     engine.finishReading(chapters: [])
     try await waitUntil { screen.canControlPlayback }
+    await session.episodeContextLoad?.value
+    screen.selectVideoScale(.crop)
     session.handleCurrent(.positionConfirmed(2700, isPlaying: true))
     screen.selectDiscTitle(1)
     try await engine.waitUntilEngineTakesOver(player)
@@ -8559,6 +8566,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     // 同盘重载保留正片的 loadReturnedAt，等副标题完成本轮选轨才会接收新时钟。
     try await waitUntil { player.isPlaybackReady && player.reportedTracks.subtitle == -1 }
     player.clockDidChange(87, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+    screen.selectVideoScale(.stretch)
     for id in ["second", "third"] {
       session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "")))
       XCTAssertEqual(session.interruption?.position, 87)
@@ -8568,6 +8576,8 @@ final class PlaybackCoordinatorTests: XCTestCase {
       await coordinator.switchTaskForTesting?.value
       XCTAssertEqual(player.loadedPayload?.discTitle, .id(1))
       XCTAssertEqual(player.loadedStartTime, 87)
+      XCTAssertEqual(session.rememberedVideoScale, .crop)
+      XCTAssertEqual(screen.videoScale, .stretch, "重试后仍是副标题里临时选的比例")
       try await engine.waitUntilEngineTakesOver(player)
     }
     engine.discTitles = [.init(id: 0, durationSeconds: 7200), .init(id: 1, durationSeconds: 300)]
@@ -8587,6 +8597,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     } else {
       screen.selectDiscTitle(0)
     }
+    XCTAssertEqual(screen.videoScale, .crop, "回到正片或换版本恢复这部片的选择")
     XCTAssertEqual(player.loadedStartTime, 2700)
     try await engine.waitUntilEngineTakesOver(player)
     engine.selectedDiscTitleID = 0
@@ -11847,15 +11858,26 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(
       same.player?.subtitleStyle, SubtitleStylePreference(prefersEmbedded: true, profileID: "large"),
       "同一部片再播沿用上次选的样式")
+    XCTAssertEqual(sameScreen.videoScale, .original, "没选过时按原始比例")
+    sameScreen.selectVideoScale(.crop)
+    XCTAssertEqual(store.memory(for: identity.key).videoScale, .crop)
     sameScreen.stop()
     same.stop()
     await sameReporter.waitForQueued()
+
+    let (again, againReporter) = makeSession(movie)
+    let (againScreen, _) = try await startScreenWithEngineStandIn(again)
+    XCTAssertEqual(againScreen.videoScale, .crop, "同一部片再播沿用上次的画面比例")
+    againScreen.stop()
+    again.stop()
+    await againReporter.waitForQueued()
 
     let (other, otherReporter) = makeSession(ServerMediaItem(id: "m2", kind: .movie))
     let (otherScreen, _) = try await startScreenWithEngineStandIn(other)
     XCTAssertEqual(
       other.player?.subtitleStyle, SubtitleStylePreference(profileID: "large"),
       "另一部片仍用设置里的默认")
+    XCTAssertEqual(otherScreen.videoScale, .original, "另一部片仍按原始比例")
     otherScreen.stop()
     other.stop()
     await otherReporter.waitForQueued()
@@ -12022,6 +12044,22 @@ final class PlaybackCoordinatorTests: XCTestCase {
     store.rememberTextStyle(
       .init(prefersEmbedded: true, profileID: "large"), for: mainKey)
 
+    func settle(on title: Int) async throws {
+      signals.selectedDiscTitleID = title
+      signals.finishReading(chapters: [])
+      try await waitUntil { screen.canControlPlayback }
+    }
+    screen.selectDiscTitle(1)
+    try await signals.waitUntilEngineTakesOver(player)
+    try await settle(on: 1)
+    screen.selectVideoScale(.stretch)
+    screen.selectDiscTitle(0)
+    XCTAssertEqual(screen.videoScale, .original, "正片没选过比例时，不沿用副标题里的选择")
+    try await signals.waitUntilEngineTakesOver(player)
+    try await settle(on: 0)
+    XCTAssertNil(store.memory(for: mainKey).videoScale)
+    screen.selectVideoScale(.crop)
+
     screen.selectDiscTitle(1)
     XCTAssertTrue(session.isPlayingExtra, "光盘副标题算离开正片")
     try await signals.waitUntilEngineTakesOver(player)
@@ -12041,6 +12079,12 @@ final class PlaybackCoordinatorTests: XCTestCase {
       SubtitleStylePreference(prefersEmbedded: true, profileID: "large"),
       "副标题上切样式不能改正片记忆")
     XCTAssertEqual(store.settings.subtitleStyle, .init(profileID: "large"), "也不改账号默认")
+    screen.selectVideoScale(.stretch)
+    XCTAssertEqual(screen.videoScale, .stretch)
+    XCTAssertEqual(store.memory(for: mainKey).videoScale, .crop, "副标题上改画面比例不能改正片记忆")
+    try await settle(on: 1)
+    screen.selectDiscTitle(0)
+    XCTAssertEqual(screen.videoScale, .crop, "回到正片恢复这部片的选择")
     session.stop()
     await reporter.waitForQueued()
   }

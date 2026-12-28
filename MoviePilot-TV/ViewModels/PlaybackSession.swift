@@ -392,6 +392,18 @@ final class PlaybackSession: Identifiable {
     player.adoptStoredStyle(adopted)
   }
 
+  /// 这部片（剧集取整部剧）手动选过的画面比例。没选过、花絮版本或认不出作品时为 nil。
+  var rememberedVideoScale: VideoScale? {
+    guard let identity = mainTrackIdentity else { return nil }
+    return trackStore.memory(for: identity.key, serverKey: identity.serverKey).videoScale
+  }
+
+  /// 花絮版本和光盘副标题不写记忆，只对这次播放生效。
+  func rememberVideoScale(_ scale: VideoScale) {
+    guard !isStopped, scope.canContinue, !isPlayingExtra, let identity = mainTrackIdentity else { return }
+    trackStore.rememberVideoScale(scale, for: identity.key, serverKey: identity.serverKey)
+  }
+
   private func trackSelection(forMainTitle: Bool) -> TrackSelectionPolicy {
     let identity = forMainTitle ? mainTrackIdentity : nil
     return TrackSelectionPolicy(
