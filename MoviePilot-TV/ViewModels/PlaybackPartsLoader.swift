@@ -296,7 +296,7 @@ extension PlaybackPlan {
       try read.scope.check()
       let refreshed = PlaybackPlan(
         connection: connection, selection: changed.selection, episode: episode,
-        moviePilot: moviePilot, workTMDBID: workTMDBID)
+        moviePilot: moviePilot, workTMDBID: workTMDBID, pick: pick)
       return try await refreshed.openSelectedFile(using: read, for: transition)
     }
   }
@@ -356,6 +356,7 @@ extension PlaybackPlan {
       mainVersion: version, partIndex: partIndex, transition: transition, read: read)
     result.item = item
     result.workTMDBID = workTMDBID
+    result.pick = pick
     result.selectCurrentPartSource(measurement: target?.measurement ?? (partIndex == 0 ? pending : nil))
     return result
   }

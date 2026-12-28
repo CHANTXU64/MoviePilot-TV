@@ -170,11 +170,12 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   ) async throws -> [ServerMediaItem] {
     let keys = Self.providerSearchKeys(for: expected)
     guard !keys.isEmpty else { return [] }
-    return try await perform(.search) {
+    let found = try await perform(.search) {
       try await client.items(
         withAnyProviderID: keys, type: Self.itemType(expected.kind), userID: userID,
         includingMediaSources: includingMediaSources, timeout: EmbyClient.quickTimeout)
-    }.map { $0.serverItem(usesUserData: usesUserData, image: imageURL) }
+    }
+    return found.map { $0.serverItem(usesUserData: usesUserData, image: imageURL) }
   }
 
   /// 这一份剧已经删了（HTTP 404）时当作没有集；其他错误照常抛出。

@@ -1,13 +1,19 @@
 import Foundation
 
+/// 媒体服务器、访问方式和用户的稳定摘要。已核实过实例的记忆需要同一实例才能复用。
+nonisolated struct FileMemoryOwner: Codable, Equatable, Sendable {
+  let key: String
+  let instance: String?
+
+  func matches(_ current: Self?) -> Bool {
+    guard let current else { return false }
+    return key == current.key && (instance == nil || instance == current.instance)
+  }
+}
+
 /// 存在当前 MP 账号的偏好分区。只保留复核所需的标识和特征摘要。
 @MainActor
 struct EpisodeFileMemory {
-  struct Owner: Equatable {
-    let key: String
-    let instance: String?
-  }
-
   struct Record: Codable, Equatable {
     let series: Int
     let episode: Int
@@ -21,16 +27,16 @@ struct EpisodeFileMemory {
     let coverage: Set<Int>?
     let evidence: Set<String>?
 
-    func belongs(to scope: Owner) -> Bool {
-      owner == scope.key && (instance == nil || instance == scope.instance)
-    }
+    var memoryOwner: FileMemoryOwner { .init(key: owner, instance: instance) }
+
+    func belongs(to scope: FileMemoryOwner) -> Bool { memoryOwner.matches(scope) }
 
     func verifies(_ saved: Record) -> Bool {
       fingerprint == saved.fingerprint && coverage == saved.coverage
         && (saved.evidence ?? []).isSubset(of: evidence ?? [])
     }
 
-    init?(_ candidate: EpisodeFileCandidate, owner: Owner, fresh: ServerMediaItem) {
+    init?(_ candidate: EpisodeFileCandidate, owner: FileMemoryOwner, fresh: ServerMediaItem) {
       guard candidate.canRemember, let copy = candidate.item.seriesID,
         fresh.seriesID == copy, fresh.id == candidate.id.itemID,
         let season = fresh.seasonNumber, let number = fresh.episodeNumber else { return nil }

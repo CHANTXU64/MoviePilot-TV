@@ -156,6 +156,9 @@ nonisolated struct EmbyItem: Decodable, Sendable {
   let runTimeTicks: Int64?
   /// 正片时长。明确属于花絮的条目时长不能用来计算续播点，即使正片尚未探测。
   private let playbackRuntimeTicks: Int64?
+  /// 版本列表里属于别的条目的版本，记那些条目的 ID。
+  private let linkedItemIDs: Set<String>
+  private let movieResolution: PlaybackVersionPolicy.Resolution?
   /// 原样保留的用户数据（续播位置等）。剧集列表里的 `PlayCount` 恒为 0，写回观看进度以重新读取的单条条目为准
   /// （见 `EmbyServerConnection.writeProgress`）。
   let userData: [String: JSONValue]?
@@ -216,8 +219,15 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     type = try? container.decodeIfPresent(String.self, forKey: .type)
     partCount = try? container.decodeIfPresent(Int.self, forKey: .partCount)
     runTimeTicks = try? container.decodeIfPresent(Int64.self, forKey: .runTimeTicks)
-    if let ticks = runTimeTicks, ticks > 0,
-      let sources = try? LossyDecodable<EmbyMediaSource>.decodeArray(in: container, forKey: .mediaSources) {
+    let sources = try? LossyDecodable<EmbyMediaSource>.decodeArray(in: container, forKey: .mediaSources)
+    linkedItemIDs = Set((sources ?? []).compactMap { $0.itemID?.nilIfBlank }).subtracting([id])
+    if type == "Movie", (try? container.nestedUnkeyedContainer(forKey: .mediaSources).count) == 1,
+      let source = sources?.first, source.itemID == nil || source.itemID == id {
+      movieResolution = .init(width: source.mediaStreams.first(where: { $0.streamType == "video" })?.width)
+    } else {
+      movieResolution = nil
+    }
+    if let ticks = runTimeTicks, ticks > 0, let sources {
       playbackRuntimeTicks = EmbyDirectPlay.mainRuntime(for: ticks, in: sources)
     } else {
       playbackRuntimeTicks = runTimeTicks
@@ -298,6 +308,8 @@ nonisolated struct EmbyItem: Decodable, Sendable {
       posterURL: posterURL(kind: kind, image: image),
       thumbnailURL: thumbnailURL(kind: kind, image: image))
     item.addedAt = dateCreated.flatMap(EmbyDate.parse)
+    if kind == .movie { item.linkedMovieIDs = linkedItemIDs }
+    item.movieResolution = movieResolution
     item.partCount = partCount
     return item
   }

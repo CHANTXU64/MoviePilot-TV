@@ -207,6 +207,8 @@ struct EpisodeActionSheet: View {
       if let file, let visible = activeFile {
         EpisodeFileSection(selection: Binding { file.selection ?? visible } set: { file.update($0) })
           .transition(.opacity)
+      } else if fileRequest != nil, fileProblem == nil, !isRechecking {
+        PlaybackFileLoading(message: "正在读取版本和轨道")
       }
     }
     .animation(.default, value: activeFile != nil)

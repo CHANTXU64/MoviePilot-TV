@@ -310,7 +310,7 @@ final class EpisodeResolver {
         }
         var instances: [PlaybackServer.Destination: String] = [:]
         for server in catalog.playable where server.access == .moviePilot {
-          instances[server.destination] = self.presentedInstance(for: server)
+          instances[server.destination] = self.serverPool.presentedInstance(for: server)
         }
         var candidates: [Int: [EpisodeFileCandidate]] = [:]
         for (offset, episode) in episodes.enumerated() {
@@ -388,24 +388,17 @@ final class EpisodeResolver {
             guard case .loaded(let index) = lookup, index.serverName == current.name,
               let id = episode.tmdbEpisodeID else { return nil }
             return index.candidates(
-              for: id, series: context.tmdbID, on: current, presentedInstance: self.presentedInstance(for: current)
+              for: id, series: context.tmdbID, on: current, presentedInstance: self.serverPool.presentedInstance(for: current)
             ).first { $0.id.itemID == selected.item.id }
           }.first
         }
-        let name = server.name
         return try await self.serverPool.withConnection(to: server) { connection in
-          let versions = try await connection.playbackVersions(for: item, isPlayback: false)
-          let selection = try PlaybackPreparation.selectVersion(
-            from: versions, item: item, server: name, scope: self.scope, workTMDBID: context.tmdbID,
+          var details = try await PlaybackPreparation.fileDetails(
+            of: item, on: connection, scope: self.scope, workTMDBID: context.tmdbID,
             useMemory: candidate?.isManualOnly != true)
-          guard let api = self.scope.apiService else { return nil }
-          let store = TrackMemoryStore(accountData: api.accountData)
-          let identity = TrackMemoryStore.Identity(item: item, server: name, workTMDBID: context.tmdbID)
-          return EpisodeFileDetails(
-            file: ServerFileRef(server: name, itemID: item.id), sources: versions.sources, defaultChoice: selection.version.choice,
-            settings: store.settings, memory: candidate?.isManualOnly == true
-              ? TrackMemory() : store.memory(for: identity?.key, serverKey: identity?.serverKey),
-            supportsFileMemory: self.memoryUser(on: connection) != nil, candidate: preview)
+          details.supportsFileMemory = self.serverPool.memoryUser(on: connection) != nil
+          details.candidate = preview
+          return details
         }
       }
     } catch {
@@ -420,71 +413,6 @@ final class EpisodeResolver {
 
   private var fileMemory: EpisodeFileMemory? {
     scope.apiService.map { EpisodeFileMemory(data: $0.accountData) }
-  }
-
-  private func cachedLibraryInstances(for key: MediaLibraryServer) -> Set<String> {
-    let libraries = scope.apiService?.sessionScope.mediaServerLibrariesCache.cachedValue(for: key, allowExpired: true) ?? []
-    let ids = Set(libraries.compactMap { $0.serverID?.nilIfBlank })
-    return Set(ids.map { LibraryRecognitionHistory.digest([$0]) })
-  }
-
-  private func presentedInstance(for server: PlaybackServer) -> String? {
-    guard server.access == .moviePilot else { return nil }
-    let known = cachedLibraryInstances(for: .init(name: server.name, destination: server.destination))
-    return known.count == 1 ? known.first : nil
-  }
-
-  private func memoryUser(on connection: any MediaServerConnection) -> String? {
-    guard connection.delegatedAuthorization == nil, connection.usesUserData else { return nil }
-    return connection.userID.nilIfBlank
-  }
-
-  private func memoryOwner(
-    for server: PlaybackServer, on connection: any MediaServerConnection,
-    restoring records: [EpisodeFileMemory.Record] = [], presentedInstance: String? = nil
-  ) async throws -> EpisodeFileMemory.Owner? {
-    guard let namespace = serverPool.recognitionNamespace(for: .init(name: server.name, destination: server.destination)),
-      let user = memoryUser(on: connection) else { return nil }
-    var identity = [namespace, server.type, user, connection.serverID ?? ""]
-    var instance: String?
-    if let mp = connection as? MoviePilotServerConnection {
-      identity.append("mp")
-      if mp.client.requiresPersonalBinding {
-        guard let status = await scope.personalBindingStatus(for: server),
-          status == .bound || status == .unbound, let binding = scope.latestBinding(for: server.name)
-        else { return nil }
-        identity += [status.rawValue, binding.remote_username ?? "", String(binding.updated_at ?? 0)]
-      }
-      let key = MediaLibraryServer(name: server.name, destination: server.destination)
-      guard let api = scope.apiService else { throw CancellationError() }
-      let cache = api.sessionScope.mediaServerLibrariesCache
-      // 只有面板或已有记忆核实过实例、且库列表已清空时才补读。正常过期不增加请求。
-      if cache.cachedValue(for: key, allowExpired: true) == nil, api.canBrowseLibrary(on: key) {
-        let owner = LibraryRecognitionHistory.digest(identity)
-        if presentedInstance != nil || records.contains(where: { $0.owner == owner && $0.instance != nil }) {
-          _ = await PlaybackMetadataLookup.withinTimeout(.seconds(MediaServerHTTP.quickTimeout)) {
-            try? await api.fetchMediaServerLibraries(server: key)
-          }
-        }
-      }
-      let known = cachedLibraryInstances(for: key)
-      guard known.count <= 1 else { return nil }
-      instance = known.first
-    } else {
-      identity.append("direct")
-    }
-    try scope.check()
-    try serverPool.checkDestination(server.destination)
-    return .init(key: LibraryRecognitionHistory.digest(identity), instance: instance)
-  }
-
-  private func currentItem(
-    _ id: String, on connection: any MediaServerConnection
-  ) async throws -> ServerMediaItem? {
-    if let mp = connection as? MoviePilotServerConnection {
-      return try await mp.client.detail(id, forceRefresh: true)?.item()
-    }
-    return try await connection.item(id: id, timeout: MediaServerHTTP.quickTimeout)
   }
 
   /// 主动改变文件选择或发现整剧身份冲突后，旧的头部动作在重算期间也不能使用。
@@ -504,7 +432,7 @@ final class EpisodeResolver {
     _ candidate: EpisodeFileCandidate?, on connection: any MediaServerConnection
   ) async throws -> ServerMediaItem? {
     guard let candidate, connection is MoviePilotServerConnection, !candidate.item.externalIDs.isEmpty else { return nil }
-    guard let item = try await currentItem(candidate.id.itemID, on: connection) else { throw PlaybackError.notFound }
+    guard let item = try await serverPool.currentItem(candidate.id.itemID, on: connection) else { throw PlaybackError.notFound }
     return item
   }
 
@@ -513,7 +441,7 @@ final class EpisodeResolver {
     saved: EpisodeFileMemory.Record? = nil, detail: ServerMediaItem? = nil
   ) async throws -> ServerMediaItem {
     let item: ServerMediaItem?
-    if let detail { item = detail } else { item = try await currentItem(candidate.id.itemID, on: connection) }
+    if let detail { item = detail } else { item = try await serverPool.currentItem(candidate.id.itemID, on: connection) }
     guard let fresh = item,
       fresh.kind == .episode, fresh.hasFile, fresh.id == candidate.id.itemID else { throw PlaybackError.notFound }
     try scope.check()
@@ -544,7 +472,7 @@ final class EpisodeResolver {
     let saved = memory.records(for: context.tmdbID)
     let relevant = saved.enumerated().filter { ids.contains($0.element.episode) && $0.element.server == server.name }
     guard !relevant.isEmpty,
-      let owner = try await memoryOwner(for: server, on: connection, restoring: relevant.map(\.element))
+      let owner = try await serverPool.memoryOwner(for: server, on: connection, restoring: relevant.map(\.element.memoryOwner))
     else { return original }
     var index = original
     var seriesChecks: [String: Bool] = [:]
@@ -559,7 +487,7 @@ final class EpisodeResolver {
         seriesChecks[record.copy] = false
         let series: ServerMediaItem?
         do {
-          series = try await currentItem(record.copy, on: connection)
+          series = try await serverPool.currentItem(record.copy, on: connection)
         } catch {
           try PlaybackServerPool.rethrowIfInterrupted(error)
           continue
@@ -592,7 +520,7 @@ final class EpisodeResolver {
     }
     // 同一批文件共享绑定检查，等整批复核完成后再发布，避免中途换绑或撤销首选。
     guard !verified.isEmpty,
-      try await memoryOwner(for: server, on: connection, restoring: relevant.map(\.element)) == owner else { return index }
+      try await serverPool.memoryOwner(for: server, on: connection, restoring: relevant.map(\.element.memoryOwner)) == owner else { return index }
     let remaining = memory.records(for: context.tmdbID)
     for (episode, result) in verified where remaining.contains(result.saved) {
       memory.strengthen(result.saved, with: result.current)
@@ -613,8 +541,8 @@ final class EpisodeResolver {
     let chosen = try await serverPool.withCatalog { catalog -> EpisodeFileMemory.Record in
       let server = try catalog.serverForDirectItem(named: candidate.id.server, destination: candidate.destination)
       return try await self.serverPool.withConnection(to: server) { connection in
-        guard let owner = try await self.memoryOwner(
-          for: server, on: connection, restoring: relevant, presentedInstance: candidate.presentedInstance)
+        guard let owner = try await self.serverPool.memoryOwner(
+          for: server, on: connection, restoring: relevant.map(\.memoryOwner), presentedInstance: candidate.presentedInstance)
         else { throw PlaybackError.episodeUnavailable("暂时无法核实媒体服务器账号，本集的首选文件未变") }
         let previous = relevant.first { $0.owner == owner.key }
         if let expected = candidate.presentedInstance ?? previous?.instance, owner.instance != expected {
@@ -631,7 +559,7 @@ final class EpisodeResolver {
           return entry
         }
         guard let copy = candidate.item.seriesID,
-          let series = try await self.currentItem(copy, on: connection),
+          let series = try await self.serverPool.currentItem(copy, on: connection),
           series.id == copy, let matches = context.verifiesCopy(series)
         else { throw PlaybackError.episodeUnavailable("无法核实整剧编号，仅可本次选择") }
         try self.scope.check()
@@ -647,7 +575,7 @@ final class EpisodeResolver {
         guard let current = index.candidates(for: candidate.episode, series: context.tmdbID, on: server)
           .first(where: candidate.stillMatches) else { throw PlaybackError.notFound }
         let fresh = try await self.verifiedFile(current, in: index, on: connection, detail: detail)
-        guard try await self.memoryOwner(for: server, on: connection) == owner,
+        guard try await self.serverPool.memoryOwner(for: server, on: connection) == owner,
           let entry = EpisodeFileMemory.Record(current, owner: owner, fresh: fresh) else {
           throw PlaybackError.episodeUnavailable("文件归属或编号不明确，仅可本次选择")
         }
@@ -1696,7 +1624,7 @@ final class EpisodeResolver {
         let key = DisputedCopy(destination: server.destination, series: context.tmdbID, copy: copy)
         guard disputedCopies.contains(key) else { continue }
         do {
-          let current = try await currentItem(copy, on: connection)
+          let current = try await serverPool.currentItem(copy, on: connection)
           try scope.check()
           try serverPool.checkDestination(server.destination)
           guard let current, current.id == copy, let matches = context.verifiesCopy(current) else {
@@ -1822,7 +1750,7 @@ final class EpisodeResolver {
         let index = choice?.remembered == true
           ? try await self.applyingMemory(to: raw, for: [tmdbEpisodeID], context: queued.context, on: connection) : raw
         guard let current = index.candidates(
-          for: tmdbEpisodeID, series: queued.context.tmdbID, on: server, presentedInstance: self.presentedInstance(for: server)
+          for: tmdbEpisodeID, series: queued.context.tmdbID, on: server, presentedInstance: self.serverPool.presentedInstance(for: server)
         ).first(where: { $0.id == file }),
           choice?.stillMatches(current) ?? current.confirmed,
           !current.isManualOnly || queued.chosenFile != nil,
@@ -1836,7 +1764,7 @@ final class EpisodeResolver {
           let known = mp.client.scope.items.moviePilotDetails.cachedValue(for: key)?.item()
           let series: ServerMediaItem
           do {
-            guard let fresh = try await self.currentItem(copy, on: connection), fresh.kind == .series,
+            guard let fresh = try await self.serverPool.currentItem(copy, on: connection), fresh.kind == .series,
               fresh.id == copy else { throw PlaybackError.notFound }
             series = fresh
           } catch let error as APIError {

@@ -1,5 +1,20 @@
 import SwiftUI
 
+/// 等待信息时不占遥控器焦点，已读到的菜单仍可操作。
+struct PlaybackFileLoading: View {
+  let message: String
+
+  var body: some View {
+    HStack(spacing: 12) {
+      ProgressView().controlSize(.small).accessibilityHidden(true)
+      Text(message)
+    }
+    .font(.caption)
+    .foregroundStyle(.secondary)
+    .accessibilityElement(children: .combine)
+  }
+}
+
 /// 单集面板右栏底部：这一集会播的文件的视频、音频和字幕，视频占一行，音频和字幕并排。每格写当前的选择和它的参数，
 /// 有得选时整格是一个菜单按钮，没得选时只显示。
 struct EpisodeFileSection: View {
