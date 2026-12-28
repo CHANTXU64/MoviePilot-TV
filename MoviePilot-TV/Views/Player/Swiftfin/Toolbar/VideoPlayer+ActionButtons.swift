@@ -135,13 +135,28 @@ extension VideoPlayer.PlaybackControls.Toolbar {
         }
 
         @ViewBuilder
-        private var skipIntroButton: some View {
+        private var segmentMenuItems: some View {
             if let action = mediaSession.segments.introMenuAction {
                 Button {
                     mediaSession.segments.perform(action, fromMenu: true)
                 } label: {
                     Label(action.segment.kind.actionTitle, systemImage: AppSymbol.skipSegment)
                 }
+            }
+            if let series = mediaSession.segments.seriesMenuTarget {
+                Menu("本剧片头片尾", systemImage: AppSymbol.seriesSkip) {
+                    Picker("本剧片头片尾", selection: Binding(
+                        get: { mediaSession.segments.seriesMode },
+                        set: { mediaSession.segments.setSeriesMode($0, for: series) }
+                    )) {
+                        Text("跟随预设").tag(PlaybackSkipMode?.none)
+                        ForEach(PlaybackSkipMode.allCases, id: \.self) { mode in
+                            Text(mode.title).tag(Optional(mode))
+                        }
+                    }
+                    .pickerStyle(.inline)
+                }
+                .menuOrder(.fixed)
             }
         }
 
@@ -151,7 +166,7 @@ extension VideoPlayer.PlaybackControls.Toolbar {
             let menuButtons = menuActionButtons.subtracting(barActionButtons)
 
             Menu {
-                skipIntroButton
+                segmentMenuItems
                 ForEach(
                     barButtons,
                     content: view(for:)
@@ -180,9 +195,9 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                         .coordinatedFocus(ViewState.Focus.action(button.rawValue), selection: $focusedButton)
                 }
 
-                if menuActionButtons.isNotEmpty {
+                if menuActionButtons.isNotEmpty || mediaSession.segments.hasMenuItems {
                     Menu {
-                        skipIntroButton
+                        segmentMenuItems
                         ForEach(
                             menuActionButtons,
                             content: view(for:)

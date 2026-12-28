@@ -13,7 +13,7 @@
 
 import Foundation
 
-nonisolated enum PlaybackSkipMode: String, CaseIterable {
+nonisolated enum PlaybackSkipMode: String, CaseIterable, Codable {
   case off, manual, afterFirst
 
   var title: String {
@@ -32,7 +32,7 @@ nonisolated enum PlaybackSkipKind: Hashable, CaseIterable {
     self == .intro ? .skipIntro : .playNextAtCredits
   }
 
-  var settingTitle: String { self == .intro ? "跳过片头" : "片尾播放下一集" }
+  var settingTitle: String { self == .intro ? "跳过片头预设" : "片尾播放下一集预设" }
   var actionTitle: String { self == .intro ? "跳过片头" : "播放下一集" }
 
   @MainActor func mode(in account: AccountDataScope) -> PlaybackSkipMode {

@@ -516,16 +516,17 @@ struct PlaybackVersionStore {
   }
 
   @discardableResult
-  private func writeData(_ data: Data?, policy: AccountPreferenceWritePolicy) -> Bool {
+  private func writeData(_ data: Data?, policy: AccountPreferenceWritePolicy, clearLossHistory: Bool = false) -> Bool {
     switch storage {
     case .account(let scope):
-      return scope.setData(data, for: .playbackVersionMemory, policy: policy)
+      return scope.setData(data, for: .playbackVersionMemory, policy: policy, clearLossHistory: clearLossHistory)
     case .disabled:
       return false
     #if TESTING
       case .standalone(let profile, let defaults):
         guard let profile else { return false }
-        return PlaybackMemoryFiles(defaults: defaults).save(data, for: .playbackVersionMemory, profile: profile, policy: policy)
+        return PlaybackMemoryFiles(defaults: defaults).save(
+          data, for: .playbackVersionMemory, profile: profile, clearLossHistory: clearLossHistory)
     #endif
     }
   }
@@ -609,7 +610,7 @@ struct PlaybackVersionStore {
 
   @discardableResult
   func clear() -> Bool {
-    guard writeData(nil, policy: .userIntent) else { return false }
+    guard writeData(nil, policy: .userIntent, clearLossHistory: true) else { return false }
     if case .account(let scope) = storage { scope.clearSkippedPlaybackVersions() }
     return true
   }

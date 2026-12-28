@@ -36,7 +36,7 @@ nonisolated enum AccountPreferenceID: String, Hashable, CaseIterable {
   case hardFilterRuleID
   case softFilterRuleID
   case trackSettings
-  case skipIntro, playNextAtCredits
+  case skipIntro, playNextAtCredits, seriesSkipMemory
   case trackMemory
   case playbackVersionMemory
   case recommendVisibility
@@ -660,16 +660,18 @@ final class AccountDataScope {
 
   /// `notifyPreferenceChange` 只给仓库内部的迁移用：迁移发生在读取路径里，通知会让订阅方立刻回读、
   /// 再触发一次迁移。其余写入保持默认，照常发布变更。
+  /// 只有明确清空播放记忆时才清除丢失日期。用户删除最后一条记录也仍按用户意图写入。
   @discardableResult
   func setData(
     _ data: Data?, for id: AccountPreferenceID, policy: AccountPreferenceWritePolicy = .userIntent,
-    notifyPreferenceChange: Bool = true
+    notifyPreferenceChange: Bool = true, clearLossHistory: Bool = false
   ) -> Bool {
     guard let (service, key) = resolvedPreferenceKey(for: id),
       allowsPreferenceWrite(policy, service: service)
     else { return false }
     if PlaybackMemoryFiles.fileKinds.contains(id) {
-      guard let profile = service.profileKey, store.playbackMemory.save(data, for: id, profile: profile, policy: policy)
+      guard let profile = service.profileKey,
+        store.playbackMemory.save(data, for: id, profile: profile, clearLossHistory: clearLossHistory)
       else { return false }
     } else if let data {
       store.defaults.set(data, forKey: key)

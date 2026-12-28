@@ -47,6 +47,16 @@ final class MediaSegmentObserver {
   @ObservationIgnored private var duration: Double?
   private var generation: UInt64?
   private var modes: [PlaybackSkipKind: PlaybackSkipMode] = [:]
+  private var seriesKey: TrackMemoryStore.Key?
+  private enum SeriesSelection: Equatable {
+    case deferred, loaded(SeriesSkipStore.Selection), failed
+  }
+  private var seriesSelection = SeriesSelection.deferred
+  private var selection: SeriesSkipStore.Selection {
+    guard case .loaded(let value) = seriesSelection else { return .init() }
+    return value
+  }
+  var seriesMode: PlaybackSkipMode? { selection.mode }
   private var bufferedAction: Action?
   private(set) var current: MediaSegment? {
     didSet { cancelAutomaticSkip() }
@@ -72,13 +82,11 @@ final class MediaSegmentObserver {
     seekState = .none
     duration = nil
     segments = []
+    seriesSelection = .deferred
+    refreshModes()
     if preferences == nil, let account = screen.session.scope.apiService?.accountData {
-      readModes(account)
-      preferences = account.changes(for: [.skipIntro, .playNextAtCredits])
-        .sink { [weak self, weak account] _ in
-          guard let account else { return }
-          self?.readModes(account)
-        }
+      preferences = account.changes(for: [.skipIntro, .playNextAtCredits, .seriesSkipMemory])
+        .sink { [weak self] _ in self?.refreshModes() }
     }
   }
 
@@ -89,14 +97,60 @@ final class MediaSegmentObserver {
     screen = nil
   }
 
-  private func readModes(_ account: AccountDataScope) {
-    let updated = Dictionary(uniqueKeysWithValues: PlaybackSkipKind.allCases.map { ($0, $0.mode(in: account)) })
+  var hasMenuItems: Bool { seriesMenuTarget != nil || introMenuAction != nil }
+
+  var seriesMenuTarget: TrackMemoryStore.Key? {
+    guard let screen, screen.state == .playback, !screen.isPlayerCovered,
+      screen.session.scope.isActive, !screen.session.isPlayingExtra else { return nil }
+    return seriesKey
+  }
+
+  func setSeriesMode(_ mode: PlaybackSkipMode?, for target: TrackMemoryStore.Key) {
+    guard let screen, let account = screen.session.scope.apiService?.accountData,
+      target == seriesMenuTarget, let series = screen.session.skipSeries, series.key == target else { return }
+    if !SeriesSkipStore(accountData: account).setMode(mode, for: series) {
+      controls?.toastProxy.present("未能保存本剧片头片尾设置，请稍后重试", systemName: AppSymbol.playbackError)
+    } else if seriesMode != mode {
+      // 缓存在菜单打开后被回收时，恢复预设没有写盘通知。
+      refreshModes()
+    }
+  }
+
+  func refreshModes() {
+    guard let screen, let account = screen.session.scope.apiService?.accountData else { return }
+    let session = screen.session
+    guard !session.isPlayingExtra else {
+      seriesKey = nil
+      seriesSelection = .deferred
+      return
+    }
+    let series = account.hasPreferenceAccount ? session.skipSeries : nil
+    // 等补查结束再开放编辑，确保「跟随预设」一次清掉同一部剧的所有关联记录。
+    seriesKey = session.episodeContextLoad == nil ? series?.key : nil
+    if account.hasPreferenceAccount, series != nil || session.episodeContextLoad != nil {
+      do {
+        seriesSelection = .loaded(try SeriesSkipStore(accountData: account).selection(for: series))
+      } catch {
+        if series == nil {
+          seriesSelection = .loaded(.init())
+        } else if seriesSelection != .failed {
+          seriesSelection = .failed
+          session.onNotice?("未能读取本剧片头片尾设置，暂时使用预设")
+        }
+      }
+    } else {
+      seriesSelection = .loaded(.init())
+    }
+    let updated = Dictionary(uniqueKeysWithValues: PlaybackSkipKind.allCases.map { ($0, seriesMode ?? $0.mode(in: account)) })
+    guard modes != updated else { return }
     if let kind = bufferedAction?.segment.kind, modes[kind] != updated[kind] { cancelAutomaticSkip() }
     modes = updated
   }
 
   func updateDuration(_ seconds: Double?) {
     guard let screen else { return }
+    // 光盘切回正片只重载引擎，不会重新 prepare 播放条目。
+    if case .deferred = seriesSelection, !screen.session.isPlayingExtra { refreshModes() }
     let fileDuration = screen.session.item.kind == .episode && !screen.session.isPlayingExtra ? seconds : nil
     guard duration != fileDuration else { return }
     duration = fileDuration
@@ -208,7 +262,8 @@ final class MediaSegmentObserver {
       if current != nil { current = nil }
       return
     }
-    let waiting = segment.kind == .intro && modes[.intro] == .afterFirst
+    let initial = fromZero && segment.kind == .intro && position < 2
+    let waiting = segment.kind == .intro && (modes[.intro] == .afterFirst || (initial && selection.mayResolveAutomaticIntro))
       && screen.session.episode == nil && screen.session.episodeContextLoad != nil
     if position < segment.start {
       // 片头预告只开放手动操作。自动模式在真正跨过起点时才进入片段。
@@ -217,7 +272,6 @@ final class MediaSegmentObserver {
       if current != upcoming { current = upcoming }
       return
     }
-    let initial = fromZero && segment.kind == .intro && position < 2
     if current == segment {
       // 恢复时仍需同一片段、同一下一集。不能改用缓冲期间才出现的新目标。
       guard let bufferedAction else { return }
