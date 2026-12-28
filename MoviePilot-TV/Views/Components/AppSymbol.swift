@@ -162,6 +162,7 @@ nonisolated enum AppSymbol {
   static let playbackPaused = pause
   /// 跳过片头、片尾等片段；上一集、下一集用 `previousItem` / `nextItem`。
   static let skipSegment = "forward.end.alt.fill"
+  static let seriesSkip = "slider.horizontal.3"
   static let nextItem = "forward.end.fill"
   static let previousItem = "backward.end.fill"
   static let nextChapter = "forward.frame.fill"

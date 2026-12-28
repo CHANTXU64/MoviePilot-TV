@@ -1,10 +1,11 @@
 import CryptoKit
 import Foundation
 
-/// 每个偏好分区各有一份选轨和选版记忆。缓存被系统回收后按没有记忆处理。
+/// 各账号的播放记忆分开存储。缓存被系统回收后按没有记忆处理。
 @MainActor
 struct PlaybackMemoryFiles {
-  static let kinds: [AccountPreferenceID] = [.trackMemory, .playbackVersionMemory]
+  private static let legacyKinds: [AccountPreferenceID] = [.trackMemory, .playbackVersionMemory]
+  static let kinds = legacyKinds + [.seriesSkipMemory]
   /// 识别历史也按账号存文件、随账号清理，无需迁移旧偏好或在播放设置显示丢失日期。
   static let fileKinds = kinds + [.libraryRecognitionHistory]
   private let defaults: UserDefaults
@@ -93,7 +94,7 @@ struct PlaybackMemoryFiles {
 
   private func clearFile(_ url: URL, key: String, clearHistory: Bool) throws {
     try removeDefault(key)
-    // 主动删除前先撤销文件存在标记，失败时恢复它。自动淘汰不清除之前的丢失日期。
+    // 删除前先撤销文件存在标记，失败时恢复它。删除单条记忆不清除之前的丢失日期。
     let marker = "saved." + key
     let expected = defaults.bool(forKey: marker)
     if expected { try removeDefault(marker) }
@@ -117,7 +118,7 @@ struct PlaybackMemoryFiles {
   /// 旧版可能留有不再登录的账号。只搬运字节，不合并作品或改变淘汰顺序。
   func migrateLegacy() {
     let keys = defaults.dictionaryRepresentation().keys
-    for kind in Self.kinds {
+    for kind in Self.legacyKinds {
       let prefix = kind.storageKey(profileKey: "")
       for key in keys where key.hasPrefix(prefix) && key != prefix {
         guard let legacy = defaults.data(forKey: key) else { continue }
@@ -171,7 +172,7 @@ struct PlaybackMemoryFiles {
   }
 
   func save(
-    _ data: Data?, for kind: AccountPreferenceID, profile: String, policy: AccountPreferenceWritePolicy = .userIntent
+    _ data: Data?, for kind: AccountPreferenceID, profile: String, clearLossHistory: Bool = false
   ) -> Bool {
     let url = file(kind, profile: profile)
     let key = kind.storageKey(profileKey: profile)
@@ -179,7 +180,7 @@ struct PlaybackMemoryFiles {
       if let data {
         try write(data, to: url, legacyKey: key, trackLoss: Self.kinds.contains(kind))
       } else {
-        try clearFile(url, key: key, clearHistory: policy == .userIntent)
+        try clearFile(url, key: key, clearHistory: clearLossHistory)
       }
       return true
     } catch {

@@ -90,12 +90,18 @@ final class PlaybackSession: Identifiable {
   private var prepared: PreparedPlayback
   private(set) var partLoad: Task<Void, Never>?
   private(set) var episodeContextLoad: Task<Void, Never>?
-  var onEpisodeContextLoaded: (() -> Void)?
+  var onEpisodeContextResolved: (() -> Void)?
 
   /// 已知文件可直接起播。队列和展示信息只交给发起查询的这一集。
   func loadEpisodeContext(includingQueue: Bool) {
     episodeContextLoad = Task { [weak self, item, connection, scope] in
-      defer { if !Task.isCancelled { self?.episodeContextLoad = nil } }
+      defer {
+        if !Task.isCancelled, let self {
+          episodeContextLoad = nil
+          // 未能补齐整剧编号时，仍可按服务器剧号设置本剧偏好。
+          if scope.isActive, !isStopped { onEpisodeContextResolved?() }
+        }
+      }
       guard scope.canContinue, (try? connection.validateForReading()) != nil,
         let result = await PlaybackMetadataLookup.metadata(
           for: item, media: nil, on: connection, scope: scope, includingQueue: includingQueue),
@@ -104,7 +110,6 @@ final class PlaybackSession: Identifiable {
       prepared.episode = result.episode
       prepared.moviePilot = result.metadata
       prepared.workTMDBID = result.workTMDBID
-      onEpisodeContextLoaded?()
     }
   }
 
@@ -154,6 +159,10 @@ final class PlaybackSession: Identifiable {
   private var requestedTracks: RequestedTracks
   var trackKey: TrackMemoryStore.Key? {
     isPlayingExtra ? nil : mainTrackIdentity?.key
+  }
+
+  var skipSeries: TrackMemoryStore.Identity? {
+    item.kind == .episode ? mainTrackIdentity : nil
   }
 
   private var mainTrackIdentity: TrackMemoryStore.Identity? {
@@ -565,7 +574,7 @@ final class PlaybackSession: Identifiable {
     restart = nil
     onNotice = nil
     onAutomaticItemReplaced = nil
-    onEpisodeContextLoaded = nil
+    onEpisodeContextResolved = nil
   }
 
   /// 失败版本仍需结束服务器上的播放会话。后台保存和停止共用同一个写回判断。

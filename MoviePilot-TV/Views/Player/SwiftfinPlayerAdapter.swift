@@ -306,10 +306,11 @@ final class MediaSession {
     playerAdapter = AetherPlayerAdapter(player: player)
     userSession = UserSession(session: session)
     session.onAutomaticItemReplaced = { [weak self] in self?.itemDidChange(keepingPlaybackStatus: true) }
-    session.onEpisodeContextLoaded = { [weak self] in
+    session.onEpisodeContextResolved = { [weak self] in
       guard let self, !isStopped, let playbackItem else { return }
       // 只补资料和选集队列，保留播放器、轨道、偏移和分卷观察。
       playbackItem.baseItem = currentDescription()
+      segments.refreshModes()
       updateQueue()
     }
     session.onInterruption = { [weak self] event in self?.presentInterruption(event) }

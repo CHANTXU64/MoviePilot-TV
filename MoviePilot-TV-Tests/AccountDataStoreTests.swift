@@ -430,6 +430,23 @@ final class AccountDataStoreTests: XCTestCase {
       "核实结果切换为另一 owner 时，旧实例不得把待核对跳过项落盘覆盖原记录")
   }
 
+  func testSeriesSkipCanRemoveLastChoiceWhileOwnershipIsPending() async throws {
+    for first in [false, true] {
+      let manager = try await (first ? makeFirstUnverifiedSession() : makePendingVerifiedSession())
+      XCTAssertFalse(manager.session.canMaintainAccount)
+      let scope = manager.current.accountData
+      let store = SeriesSkipStore(accountData: scope)
+      let series = try XCTUnwrap(TrackMemoryStore.Identity(
+        item: ServerMediaItem(id: "1", kind: .episode, seriesID: "s"), server: "emby", workTMDBID: nil))
+      XCTAssertTrue(store.setMode(.manual, for: series))
+      XCTAssertNotNil(try scope.readData(for: .seriesSkipMemory))
+      XCTAssertTrue(store.setMode(nil, for: series))
+      XCTAssertNil(try scope.readData(for: .seriesSkipMemory))
+      XCTAssertNil(scope.playbackMemoryLossDates()[.seriesSkipMemory])
+      manager.logout()
+    }
+  }
+
   func testUnreadablePlaybackFilesPreserveChoicesAndPendingEvictionsUntilRetry() async throws {
     let manager = try await makePendingVerifiedSession()
     let api = manager.current
@@ -448,6 +465,10 @@ final class AccountDataStoreTests: XCTestCase {
     versions.remember("keep", for: otherFile)
     XCTAssertTrue(tracks.forgetAudio(for: key))
     XCTAssertTrue(versions.forget("gone", for: file))
+    let skips = SeriesSkipStore(accountData: scope)
+    let series = try XCTUnwrap(TrackMemoryStore.Identity(
+      item: ServerMediaItem(id: "1", kind: .episode, seriesID: "s"), server: "emby", workTMDBID: nil))
+    XCTAssertTrue(skips.setMode(.manual, for: series))
     let saved = try PlaybackMemoryFiles.kinds.map { kind in
       let url = scope.store.playbackMemory.file(kind, profile: profile)
       return (url, try Data(contentsOf: url))
@@ -470,9 +491,12 @@ final class AccountDataStoreTests: XCTestCase {
       versions.remember("replacement", for: otherFile)
       tracks.remember(.audio(audio), for: other)
       tracks.remember(.subtitle(nil), for: .tmdb(.init(type: "movie", id: 2)), serverKey: other)
+      XCTAssertThrowsError(try skips.selection(for: series).mode)
+      XCTAssertFalse(skips.setMode(.off, for: series))
       XCTAssertTrue(scope.playbackMemoryLossDates().isEmpty)
     }
     for (url, original) in saved { XCTAssertEqual(try Data(contentsOf: url), original) }
+    XCTAssertEqual(try skips.selection(for: series).mode, .manual)
     let diskTracks = TrackMemoryStore(profile: profile, defaults: defaults)
     let diskVersions = PlaybackVersionStore(profile: profile, defaults: defaults)
     XCTAssertEqual(diskTracks.memory(for: key).audio, TrackFeatures(audio))
