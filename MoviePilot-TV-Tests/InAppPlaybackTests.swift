@@ -3797,7 +3797,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     configureMovieWithCredits(resumeAt: 5800)
     let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
     let coordinator = makeCoordinator(makeService())
-    let progress = await coordinator.movieWatchState(for: target)?.fraction
+    let progress = await coordinator.movieSelection(for: target)?.watchState.fraction
     XCTAssertEqual(try XCTUnwrap(progress), 5800.0 / 7200, accuracy: 0.0001)
     await run(coordinator, target)
     let session = try XCTUnwrap(coordinator.session)
@@ -5123,12 +5123,12 @@ final class PlaybackCoordinatorTests: XCTestCase {
       $0.items = ["lan.playback-tests.local|m1": Self.movie(positionSeconds: 1800)]
     }
     let coordinator = makeCoordinator(makeService())
-    let progress = await coordinator.movieWatchState(for: .serverItem(serverName: "emby", itemID: "m1"))?.fraction
+    let progress = await coordinator.movieSelection(for: .serverItem(serverName: "emby", itemID: "m1"))?.watchState.fraction
     XCTAssertEqual(progress, 0.25, "两小时的片子看到 30 分钟")
     XCTAssertNil(coordinator.session, "只读进度，不起播")
 
     PlaybackURLProtocol.stub.configure { $0.items["lan.playback-tests.local|m1"] = Self.movie(positionSeconds: 0) }
-    let unwatched = await coordinator.movieWatchState(for: .serverItem(serverName: "emby", itemID: "m1"))?.fraction
+    let unwatched = await coordinator.movieSelection(for: .serverItem(serverName: "emby", itemID: "m1"))?.watchState.fraction
     XCTAssertNil(unwatched, "没看过不画进度条")
   }
 
@@ -5147,7 +5147,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     }
     let coordinator = makeCoordinator(makeService())
     let expected = LibraryItemExpectation(media: MediaInfo(tmdb_id: 555, type: "电影"))
-    let progress = await coordinator.movieWatchState(for: .libraryItem(itemID: "m1", expected: expected, owner: "emby"))?.fraction
+    let progress = await coordinator.movieSelection(for: .libraryItem(itemID: "m1", expected: expected, owner: "emby"))?.watchState.fraction
     XCTAssertEqual(progress, 0.375, "按外部编号查找电影也要带 MediaSources，花絮排首位时用正片片长算进度")
     let search = try XCTUnwrap(PlaybackURLProtocol.stub.requests().first { $0.url.path.hasSuffix("/Items") })
     let fields = URLComponents(url: search.url, resolvingAgainstBaseURL: false)?
@@ -5269,12 +5269,12 @@ final class PlaybackCoordinatorTests: XCTestCase {
     }
     let coordinator = makeCoordinator(makeService())
     let target = PlaybackTarget.libraryItem(itemID: "42", expected: expectation(tmdb: "222"))
-    let first = await coordinator.movieWatchState(for: target)?.fraction
+    let first = await coordinator.movieSelection(for: target)?.watchState.fraction
     XCTAssertEqual(first, 0.25)
 
     // 别处又看了一段：每次都按编号重新找，读到的是此刻的续播点。
     PlaybackURLProtocol.stub.configure { $0.providerSearch["\(host)|tmdb.222"] = movie(positionSeconds: 3600) }
-    let second = await coordinator.movieWatchState(for: target)?.fraction
+    let second = await coordinator.movieSelection(for: target)?.watchState.fraction
     XCTAssertEqual(second, 0.5)
     await run(coordinator, target)
     let session = try XCTUnwrap(coordinator.session)
@@ -5308,6 +5308,222 @@ final class PlaybackCoordinatorTests: XCTestCase {
     coordinator.endCurrentSession()
   }
 
+  // MARK: 电影的几份文件
+
+  private static let wan = "wan.playback-tests.local"
+
+  /// TMDB 222 的一份文件。`linked` 是 Emby 合并进同一条目的其他版本。
+  private static func movieCopy(_ id: String, position: Int64 = 0, playedAt: String? = nil, linked: [String] = []) -> String {
+    let sources = ([id] + linked).map { #"{"Id":"src-\#($0)","ItemId":"\#($0)","Container":"mkv","RunTimeTicks":\#(twoHours)}"# }
+    let played = playedAt.map { #","LastPlayedDate":"\#($0)""# } ?? ""
+    return #"{"Id":"\#(id)","Name":"测试电影","Type":"Movie","RunTimeTicks":\#(twoHours),"ProviderIds":{"Tmdb":"222"},"UserData":{"PlaybackPositionTicks":\#(position * 10_000_000)\#(played)},"MediaSources":[\#(sources.joined(separator: ","))]}"#
+  }
+
+  /// 甲上有 a1、a2 两份，乙上有 b1 一份。
+  private func configureMovieCopies(a1: Int64 = 0, a2: Int64 = 0, b1: Int64 = 0) {
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "甲", host: Self.lan)),\(Self.embyServer(name: "乙", host: Self.wan))]"
+      $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
+      $0.providerSearch = [
+        "\(Self.lan)|tmdb.222": [
+          Self.movieCopy("a1", position: a1, playedAt: "2026-12-01T00:00:00Z"),
+          Self.movieCopy("a2", position: a2, playedAt: "2026-12-02T00:00:00Z"),
+        ].joined(separator: ","),
+        "\(Self.wan)|tmdb.222": Self.movieCopy("b1", position: b1, playedAt: "2026-12-03T00:00:00Z"),
+      ]
+      $0.playbackInfo = Self.playbackInfo()
+    }
+  }
+
+  private func movieFile(_ target: PlaybackTarget?) -> ServerFileRef? { target?.movieFile?.file }
+
+  func testMoviePlaysThePreferredThenTheUnfinishedCopyAcrossServers() async throws {
+    configureMovieCopies()
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    let expected = expectation(tmdb: "222")
+    let target = PlaybackTarget.libraryItem(itemID: "42", expected: expected)
+    let memory = MovieFileMemory(data: service.accountData)
+    defer { _ = memory.clear(); coordinator.endCurrentSession() }
+
+    let untouched = await coordinator.movieSelection(for: target)
+    XCTAssertEqual(untouched?.target, target, "没有首选也没看过时，仍走原来的入口")
+
+    configureMovieCopies(a1: 600, a2: 1200, b1: 1800)
+    let unfinished = await coordinator.movieSelection(for: target)
+    XCTAssertEqual(movieFile(unfinished?.target), ServerFileRef(server: "乙", itemID: "b1"), "接着最近看的那一份")
+    XCTAssertEqual(unfinished?.watchState.fraction, 0.25, "进度也是那一份的")
+    await run(coordinator, try XCTUnwrap(unfinished?.target))
+    XCTAssertEqual(coordinator.session?.item.id, "b1")
+    XCTAssertEqual(coordinator.session?.connection.serverName, "乙")
+    XCTAssertEqual(coordinator.session?.startSeconds, 1800)
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+
+    let favorite = ServerFileRef(server: "甲", itemID: "a2")
+    XCTAssertTrue(memory.setPreferred(favorite, for: expected))
+    let preferred = await coordinator.movieSelection(for: target)
+    XCTAssertEqual(movieFile(preferred?.target), favorite)
+    await run(coordinator, try XCTUnwrap(preferred?.target))
+    XCTAssertEqual(coordinator.session?.item.id, "a2")
+    XCTAssertEqual(coordinator.session?.startSeconds, 1200)
+  }
+
+  func testMovieFileOptionsListEveryCopyOnce() async throws {
+    configureMovieCopies(a2: 1200)
+    PlaybackURLProtocol.stub.configure {
+      // a1 和 a3 在 Emby 里合并成了同一条目的两个版本，搜索结果里仍各出现一次。
+      $0.providerSearch["\(Self.lan)|tmdb.222"] = [
+        Self.movieCopy("a1", linked: ["a3"]), Self.movieCopy("a2", position: 1200), Self.movieCopy("a3", linked: ["a1"]),
+      ].joined(separator: ",")
+      $0.playbackInfoByItem["\(Self.wan)|b1"] = #"{"MediaSources":[]}"#
+    }
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    let expected = expectation(tmdb: "222")
+    let memory = MovieFileMemory(data: service.accountData)
+    defer { _ = memory.clear() }
+    XCTAssertTrue(memory.setPreferred(ServerFileRef(server: "甲", itemID: "a2"), for: expected))
+    let loaded = await coordinator.movieFileOptions(for: .libraryItem(itemID: "42", expected: expected), workTMDBID: 222)
+    let options = try XCTUnwrap(loaded).options
+    XCTAssertEqual(loaded?.unreadServers, [])
+    XCTAssertEqual(options.map(\.id.itemID), ["a1", "a2", "b1"], "按服务器顺序，合并的版本不重复列")
+    XCTAssertEqual(options.map(\.file.isPreferred), [false, true, false])
+    XCTAssertEqual(options[1].details?.sources.map(\.id), ["src1"])
+    XCTAssertNil(options[2].details, "读不到版本的那份仍列出来")
+    XCTAssertEqual(options[1].title, "甲 · 120 分钟")
+    XCTAssertEqual(options[1].detail, "首选 · 已看 16% · HEVC")
+    XCTAssertEqual(options[1].rowDetail(in: options), "120 分钟 · 文件 2（共 3 份）")
+  }
+
+  func testChosenMovieFileMustStayWhileTheAutomaticOneFallsBack() async throws {
+    configureMovieCopies(a2: 1200)
+    let coordinator = makeCoordinator(makeService())
+    defer { coordinator.endCurrentSession() }
+    let target = PlaybackTarget.libraryItem(itemID: "42", expected: expectation(tmdb: "222"))
+    let selected = await coordinator.movieSelection(for: target)
+    let automatic = try XCTUnwrap(selected?.target)
+    let movie = try XCTUnwrap(automatic.movieFile)
+    XCTAssertEqual(movie.file.itemID, "a2")
+
+    PlaybackURLProtocol.stub.configure { $0.providerSearch["\(Self.lan)|tmdb.222"] = Self.movieCopy("a1") }
+    await run(coordinator, .movieFile(movie, fallback: nil))
+    XCTAssertNil(coordinator.session, "用户指定的文件没了，不能换成别的")
+    XCTAssertEqual(coordinator.failure?.message, "播放文件已变化，请重新选择")
+    coordinator.dismissFailure(try XCTUnwrap(coordinator.failure).id)
+
+    await run(coordinator, automatic)
+    XCTAssertEqual(coordinator.session?.item.id, "a1", "自动选定的没了，照常找这部电影的别的文件")
+  }
+
+  func testMoviePanelPickReachesThePlayer() async throws {
+    configureMovieCopies()
+    PlaybackURLProtocol.stub.configure {
+      let tracks = #"[{"Type":"Video","Index":0,"Codec":"hevc"},{"Type":"Audio","Index":1,"Codec":"eac3","Language":"eng","IsDefault":true},{"Type":"Audio","Index":2,"Codec":"aac","Language":"chi"}]"#
+      $0.playbackInfoByItem["\(Self.lan)|a2"] = #"{"PlaySessionId":"ps1","MediaSources":[{"Id":"main","Container":"mkv","Protocol":"File","RunTimeTicks":\#(Self.twoHours),"MediaStreams":\#(tracks)},{"Id":"alt","Container":"mkv","Protocol":"File","RunTimeTicks":\#(Self.twoHours),"MediaStreams":\#(tracks)}]}"#
+    }
+    let coordinator = makeCoordinator(makeService())
+    defer { coordinator.endCurrentSession() }
+    let expected = expectation(tmdb: "222")
+    let loaded = await coordinator.movieFileOptions(for: .libraryItem(itemID: "42", expected: expected), workTMDBID: 222)
+    let option = try XCTUnwrap(loaded?.options.first { $0.id.itemID == "a2" })
+    var selection = EpisodeFileSelection(try XCTUnwrap(option.details))
+    let other = try XCTUnwrap(selection.details.sources.map(\.id).first { $0 != selection.sourceID })
+    selection.selectVersion(other)
+    let chinese = try XCTUnwrap(selection.audioTracks.last)
+    selection.selectAudio(chinese.id)
+    await run(coordinator, .movieFile(
+      MovieFileTarget(
+        file: option.id, destination: option.file.destination, expected: expected, pick: try XCTUnwrap(selection.pick)),
+      fallback: nil))
+    XCTAssertNil(coordinator.failure)
+    XCTAssertEqual(coordinator.session?.item.id, "a2")
+    XCTAssertEqual(coordinator.session?.playback.versionSource.id, other)
+    XCTAssertEqual(coordinator.session?.playback.requestedTracks.audio, chinese)
+  }
+
+  func testSlowServerHoldsTheMovieOnlyWhenItOwnsThePreferredFile() async throws {
+    configureMovieCopies(a2: 1200)
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    let expected = expectation(tmdb: "222")
+    let target = PlaybackTarget.libraryItem(itemID: "42", expected: expected)
+    let memory = MovieFileMemory(data: service.accountData)
+    let gate = DispatchSemaphore(value: 0)
+    defer { _ = memory.clear(); for _ in 0..<4 { gate.signal() } }
+    PlaybackURLProtocol.stub.configure { $0.searchGates[Self.wan] = gate }
+    let quick = await coordinator.movieSelection(for: target)
+    XCTAssertEqual(movieFile(quick?.target), ServerFileRef(server: "甲", itemID: "a2"), "乙还没回，先按甲的定")
+
+    let favorite = ServerFileRef(server: "乙", itemID: "b1")
+    XCTAssertTrue(memory.setPreferred(favorite, for: expected))
+    let waiting = Task { await coordinator.movieSelection(for: target) }
+    try await Task.sleep(for: .seconds(2))
+    for _ in 0..<4 { gate.signal() }
+    let preferred = await waiting.value
+    XCTAssertEqual(movieFile(preferred?.target), favorite, "首选在乙上，等它读完")
+  }
+
+  func testUnreadServerIsReportedAndDoesNotTakeOverThePlay() async throws {
+    configureMovieCopies(b1: 1800)
+    PlaybackURLProtocol.stub.configure { $0.unreachableHosts = [Self.lan] }
+    let coordinator = makeCoordinator(makeService())
+    defer { coordinator.endCurrentSession() }
+    let target = PlaybackTarget.libraryItem(itemID: "42", expected: expectation(tmdb: "222"))
+    let list = await coordinator.movieFileOptions(for: target, workTMDBID: 222)
+    XCTAssertEqual(list?.options.map(\.id.itemID), ["b1"])
+    XCTAssertEqual(list?.unreadServers, ["甲"])
+
+    let selected = await coordinator.movieSelection(for: target)
+    XCTAssertEqual(selected?.watchState.fraction, 0.25)
+    PlaybackURLProtocol.stub.configure { $0.unreachableHosts = [] }
+    await run(coordinator, try XCTUnwrap(selected?.target))
+    XCTAssertEqual(coordinator.session?.item.id, "b1", "按钮上是乙的进度，甲恢复后也播乙的这一份")
+  }
+
+  func testMovieHeaderWaitsForTheSelectionAndFollowsThePreference() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    configureMovieCopies(b1: 1800)
+    let gate = DispatchSemaphore(value: 0)
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServerExists = #"{"success":true,"data":{"item":{"id":"a1","server":"甲"}}}"#
+      $0.searchGates[Self.wan] = gate
+    }
+    let service = makeService()
+    services.append(service)
+    service.makePlaybackCoordinatorForTesting = {
+      PlaybackCoordinator(
+        apiService: $0, mediaServerSession: PlaybackURLProtocol.session, isEnabledInSettings: { true },
+        tmdbDirectory: OfflineTmdbDirectory())
+    }
+    let detail = MediaInfo(tmdb_id: 222, source: "themoviedb", media_id: "222", title: "测试电影", type: "电影")
+    let model = MediaDetailViewModel(detail: detail, apiService: service)
+    let coordinator = service.sessionScope.playbackCoordinator
+    let memory = MovieFileMemory(data: service.accountData)
+    defer {
+      for _ in 0..<8 { gate.signal() }
+      _ = memory.clear()
+      model.cancelForPop()
+      coordinator.endCurrentSession()
+    }
+    model.applyFullDetail(detail)
+    try await waitUntil { model.inAppPlaybackTarget != nil }
+    XCTAssertNil(model.moviePlayDecision, "乙还没回")
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    XCTAssertTrue(coordinator.isResolving)
+    for _ in 0..<8 { gate.signal() }
+    try await waitUntil { coordinator.session != nil || coordinator.failure != nil }
+    XCTAssertEqual(coordinator.session?.item.id, "b1", "等读完再播看到一半的那一份")
+    coordinator.endCurrentSession()
+    try await waitUntil { model.moviePlayDecision != nil && model.isSeriesProgressDecidedForTesting }
+
+    XCTAssertTrue(model.setPreferredMovieFile(ServerFileRef(server: "甲", itemID: "a2")))
+    try await waitUntil { self.movieFile(model.moviePlayDecision?.target)?.itemID == "a2" }
+    XCTAssertEqual(model.movieWatchState?.resumes, false, "首屏进度跟着首选走")
+    XCTAssertTrue(memory.clear())
+    try await waitUntil { self.movieFile(model.moviePlayDecision?.target)?.itemID != "a2" }
+  }
+
   func testReidentifiedMovieIsFoundAgain() async throws {
     let host = "lan.playback-tests.local"
     PlaybackURLProtocol.stub.configure {
@@ -5319,7 +5535,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     }
     let coordinator = makeCoordinator(makeService())
     let target = PlaybackTarget.libraryItem(itemID: "42", expected: expectation(tmdb: "222"))
-    _ = await coordinator.movieWatchState(for: target)?.fraction
+    _ = await coordinator.movieSelection(for: target)?.watchState.fraction
 
     // 在服务器上把 731 改认成了别的片，真正的 222 是 800：ID 没变，但不能再播 731。
     PlaybackURLProtocol.stub.configure {
@@ -5367,7 +5583,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     }
     let coordinator = makeCoordinator(makeService())
     let target = PlaybackTarget.libraryItem(itemID: "42", expected: expectation(tmdb: "222"))
-    _ = await coordinator.movieWatchState(for: target)?.fraction
+    _ = await coordinator.movieSelection(for: target)?.watchState.fraction
 
     // 删掉重新入库后，服务器对旧 ID 回的是 500 而不是 404。
     PlaybackURLProtocol.stub.configure {
@@ -9183,7 +9399,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let requested = requesting(source)
     if requested != RequestedTracks() {
       prepared.episode = try queued(0)
-      prepared.episode?.pick = EpisodeFilePick(
+      prepared.pick = EpisodeFilePick(
         file: ServerFileRef(server: connection.serverName, itemID: "m1"), sourceID: "v", tracks: requested)
     }
     let session = PlaybackSession(
@@ -24018,8 +24234,8 @@ extension PlaybackCoordinatorTests {
     coordinator.serverPoolForTesting.connectionOverrideForTesting = { _ in stub }
 
     let expected = LibraryItemExpectation(mediaType: "电影", externalIDs: ["tmdb": "100"])
-    let fraction = await coordinator.movieWatchState(
-      for: .libraryItem(itemID: "m1", expected: expected, owner: "emby"))?.fraction
+    let fraction = await coordinator.movieSelection(
+      for: .libraryItem(itemID: "m1", expected: expected, owner: "emby"))?.watchState.fraction
     XCTAssertNotNil(fraction, "不支持外部编号搜索时按 MoviePilot 给的 ID 兜底找到条目")
     XCTAssertEqual(stub.itemLookupCalls, 1, "不发起外部编号搜索，只按 ID 读一次")
     XCTAssertEqual(stub.matchingLookupCalls, 0, "能力缺失时根本不发起外部编号搜索")
@@ -24363,6 +24579,8 @@ private final class PlaybackStub: @unchecked Sendable {
     var providerSearchWithPath: [String: String] = [:]
     /// host → 按外部编号搜索时回的 HTTP 错误码（模拟服务器报错）
     var searchStatus: [String: Int] = [:]
+    /// host → 卡住这台服务器按外部编号搜索的回复
+    var searchGates: [String: DispatchSemaphore] = [:]
     /// `host|seriesID` → 读这部剧的集时回的 HTTP 错误码
     var episodesStatus: [String: Int] = [:]
     /// 读这部剧的集（`/Episodes`）成功这么多次后，之后每次都回 500；nil 时不限。
@@ -24641,7 +24859,7 @@ private final class PlaybackURLProtocol: URLProtocol {
       let fields = query.first { $0.name == "Fields" }?.value?.split(separator: ",") ?? []
       let withPath = fields.contains("Path") ? scenario.providerSearchWithPath : [:]
       let found = keys.compactMap { withPath["\(host)|\($0)"] ?? scenario.providerSearch["\(host)|\($0)"] }
-      respond(200, #"{"Items":[\#(found.joined(separator: ","))]}"#)
+      respond(200, #"{"Items":[\#(found.joined(separator: ","))]}"#, after: scenario.searchGates[host])
     } else if recorded.method == "GET", path.contains("/Items/") {
       let itemID = url.lastPathComponent
       if let status = scenario.itemStatus["\(host)|\(itemID)"] {
@@ -26424,7 +26642,7 @@ extension PlaybackCoordinatorTests {
           """
       }
       let coordinator = makeCoordinator(makeService())
-      let watch = await coordinator.movieWatchState(for: multipartMovie)
+      let watch = await coordinator.movieSelection(for: multipartMovie)?.watchState
       let expected = source == 9000 ? 6600.0 : 7200.0
       XCTAssertEqual(watch?.watchedSeconds, expected)
       await run(coordinator, multipartMovie)
@@ -26466,7 +26684,7 @@ extension PlaybackCoordinatorTests {
     defer { store.clear() }
     store.remember("alt", for: .init(server: "emby", itemID: "m1"))
     let coordinator = makeCoordinator(service)
-    let watch = await coordinator.movieWatchState(for: multipartMovie)
+    let watch = await coordinator.movieSelection(for: multipartMovie)?.watchState
     XCTAssertEqual(watch?.completed, false)
     XCTAssertNil(watch?.duration)
     XCTAssertNil(watch?.fraction)
@@ -26558,7 +26776,7 @@ extension PlaybackCoordinatorTests {
       defer { store.clear() }
       store.remember("alt", for: .init(server: "emby", itemID: "m1"))
       let coordinator = makeCoordinator(service)
-      let watch = await coordinator.movieWatchState(for: multipartMovie)
+      let watch = await coordinator.movieSelection(for: multipartMovie)?.watchState
       XCTAssertEqual(watch?.watchedSeconds, 6600)
       XCTAssertEqual(watch?.duration, known ? 10800 : nil)
       await run(coordinator, multipartMovie)
@@ -26583,11 +26801,11 @@ extension PlaybackCoordinatorTests {
     let file = ServerFileRef(server: "emby", itemID: "m1")
     store.remember("alt", for: file)
     let coordinator = makeCoordinator(service)
-    let watched = await coordinator.movieWatchState(for: multipartMovie)
+    let watched = await coordinator.movieSelection(for: multipartMovie)?.watchState
     XCTAssertEqual(watched?.completed, true)
     XCTAssertEqual(watched?.resumes, false)
     store.remember("main", for: file)
-    let unfinished = await coordinator.movieWatchState(for: multipartMovie)
+    let unfinished = await coordinator.movieSelection(for: multipartMovie)?.watchState
     XCTAssertEqual(unfinished?.completed, false)
     XCTAssertEqual(unfinished?.resumes, true)
     XCTAssertEqual(partRequests.map(\.url.path), ["/Videos/version-b/AdditionalParts", "/Videos/m1/AdditionalParts"])
@@ -27826,7 +28044,7 @@ extension PlaybackCoordinatorTests {
   func testMultipartDetailResumesSecondWithoutStartingFirst() async throws {
     configureMultipart(firstPlayed: true, secondPlayed: true, secondSeconds: 60)
     let coordinator = makeCoordinator(makeService())
-    let state = await coordinator.movieWatchState(for: multipartMovie)
+    let state = await coordinator.movieSelection(for: multipartMovie)?.watchState
     XCTAssertEqual(try XCTUnwrap(state?.fraction), 180.092 / 240.045, accuracy: 0.000001)
     XCTAssertEqual(state?.resumes, true)
     await run(coordinator, multipartMovie)
@@ -28187,7 +28405,7 @@ extension PlaybackCoordinatorTests {
     try await waitUntil { self.requestPaths(after: 0).contains("POST /Sessions/Playing/Stopped") }
     PlaybackURLProtocol.stub.configure { $0.reportStoppedGate = nil }
     let target = multipartMovie
-    async let detail = coordinator.movieWatchState(for: target)
+    async let detail = coordinator.movieSelection(for: target)?.watchState
     await run(coordinator, target)
     let watch = await detail
     XCTAssertEqual(watch?.watchedSeconds, 6600)
@@ -28696,7 +28914,7 @@ extension PlaybackCoordinatorTests {
   func testMultipartAllFinishedAndUnknownDurationsDoNotInventProgress() async throws {
     configureMultipart(firstPlayed: true, secondPlayed: true)
     let coordinator = makeCoordinator(makeService())
-    let state = await coordinator.movieWatchState(for: multipartMovie)
+    let state = await coordinator.movieSelection(for: multipartMovie)?.watchState
     XCTAssertEqual(state?.completed, true)
     XCTAssertEqual(state?.resumes, false)
     XCTAssertNil(state?.fraction)
@@ -28709,7 +28927,7 @@ extension PlaybackCoordinatorTests {
         #"{"Items":[{"Id":"cd2","Type":"Video","UserData":{"Played":false,"PlaybackPositionTicks":800000000}}]}"#
     }
     let other = makeCoordinator(makeService())
-    let partial = await other.movieWatchState(for: multipartMovie)
+    let partial = await other.movieSelection(for: multipartMovie)?.watchState
     let watch = try XCTUnwrap(partial)
     XCTAssertTrue(watch.resumes)
     XCTAssertNil(watch.fraction)
@@ -28728,7 +28946,7 @@ extension PlaybackCoordinatorTests {
     configureMultipart(firstPlayed: true)
     PlaybackURLProtocol.stub.configure { $0.additionalParts = [:] }
     let coordinator = makeCoordinator(makeService())
-    let movie = await coordinator.movieWatchState(for: multipartMovie)
+    let movie = await coordinator.movieSelection(for: multipartMovie)?.watchState
     XCTAssertEqual(movie?.resumes, true)
     XCTAssertEqual(movie?.completed, false)
     XCTAssertNil(movie?.duration)
@@ -28825,7 +29043,7 @@ extension PlaybackCoordinatorTests {
     configureMovie(playbackInfo: Self.playbackInfo())
     PlaybackURLProtocol.stub.configure { $0.items["\(Self.lan)|cd2"] = Self.movie(id: "cd2", type: "Video") }
     let coordinator = makeCoordinator(makeService())
-    _ = await coordinator.movieWatchState(for: multipartMovie)
+    _ = await coordinator.movieSelection(for: multipartMovie)?.watchState
     await run(coordinator, multipartMovie)
     XCTAssertNotNil(coordinator.session)
     coordinator.endCurrentSession()
@@ -31205,7 +31423,7 @@ extension PlaybackCoordinatorTests {
     let located = await coordinator.locateLibraryItem("42", expected: expected)
     XCTAssertNil(located)
     let unknown = PlaybackTarget.libraryItem(itemID: "42", expected: expected)
-    let state = await coordinator.movieWatchState(for: unknown)
+    let state = await coordinator.movieSelection(for: unknown)?.watchState
     XCTAssertNil(state)
     await run(coordinator, unknown)
     XCTAssertNil(coordinator.session)
@@ -32005,7 +32223,7 @@ extension PlaybackCoordinatorTests {
            "media_sources":[\(sources),{"id":"extra","name":"幕后花絮","duration_ms":720000}]}
           """
       }
-      let state = await coordinator.movieWatchState(for: target)
+      let state = await coordinator.movieSelection(for: target)?.watchState
       return try XCTUnwrap(state)
     }
     let main = #"{"id":"main","name":"正片","duration_ms":7200000}"#

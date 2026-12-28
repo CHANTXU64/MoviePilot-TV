@@ -392,20 +392,13 @@ final class EpisodeResolver {
             ).first { $0.id.itemID == selected.item.id }
           }.first
         }
-        let name = server.name
         return try await self.serverPool.withConnection(to: server) { connection in
-          let versions = try await connection.playbackVersions(for: item, isPlayback: false)
-          let selection = try PlaybackPreparation.selectVersion(
-            from: versions, item: item, server: name, scope: self.scope, workTMDBID: context.tmdbID,
+          var details = try await PlaybackPreparation.fileDetails(
+            of: item, on: connection, scope: self.scope, workTMDBID: context.tmdbID,
             useMemory: candidate?.isManualOnly != true)
-          guard let api = self.scope.apiService else { return nil }
-          let store = TrackMemoryStore(accountData: api.accountData)
-          let identity = TrackMemoryStore.Identity(item: item, server: name, workTMDBID: context.tmdbID)
-          return EpisodeFileDetails(
-            file: ServerFileRef(server: name, itemID: item.id), sources: versions.sources, defaultChoice: selection.version.choice,
-            settings: store.settings, memory: candidate?.isManualOnly == true
-              ? TrackMemory() : store.memory(for: identity?.key, serverKey: identity?.serverKey),
-            supportsFileMemory: self.memoryUser(on: connection) != nil, candidate: preview)
+          details.supportsFileMemory = self.memoryUser(on: connection) != nil
+          details.candidate = preview
+          return details
         }
       }
     } catch {

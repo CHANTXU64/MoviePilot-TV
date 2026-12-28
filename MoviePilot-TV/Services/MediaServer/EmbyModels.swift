@@ -156,6 +156,8 @@ nonisolated struct EmbyItem: Decodable, Sendable {
   let runTimeTicks: Int64?
   /// 正片时长。明确属于花絮的条目时长不能用来计算续播点，即使正片尚未探测。
   private let playbackRuntimeTicks: Int64?
+  /// 版本列表里属于别的条目的版本，记那些条目的 ID。
+  private let linkedItemIDs: Set<String>
   /// 原样保留的用户数据（续播位置等）。剧集列表里的 `PlayCount` 恒为 0，写回观看进度以重新读取的单条条目为准
   /// （见 `EmbyServerConnection.writeProgress`）。
   let userData: [String: JSONValue]?
@@ -216,8 +218,9 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     type = try? container.decodeIfPresent(String.self, forKey: .type)
     partCount = try? container.decodeIfPresent(Int.self, forKey: .partCount)
     runTimeTicks = try? container.decodeIfPresent(Int64.self, forKey: .runTimeTicks)
-    if let ticks = runTimeTicks, ticks > 0,
-      let sources = try? LossyDecodable<EmbyMediaSource>.decodeArray(in: container, forKey: .mediaSources) {
+    let sources = try? LossyDecodable<EmbyMediaSource>.decodeArray(in: container, forKey: .mediaSources)
+    linkedItemIDs = Set((sources ?? []).compactMap(\.itemID)).subtracting([id])
+    if let ticks = runTimeTicks, ticks > 0, let sources {
       playbackRuntimeTicks = EmbyDirectPlay.mainRuntime(for: ticks, in: sources)
     } else {
       playbackRuntimeTicks = runTimeTicks
@@ -259,6 +262,17 @@ nonisolated struct EmbyItem: Decodable, Sendable {
   var isPlayed: Bool {
     if case .bool(let value) = userData?["Played"] { return value }
     return false
+  }
+
+  /// 合并成多版本的条目，版本列表里都带着对方。只留排在前面的那份，其余从它的版本里选，不重复列成几份文件。
+  /// 没请求版本列表时看不出来，全部保留。
+  static func removingLinkedVersions(_ items: [EmbyItem]) -> [EmbyItem] {
+    var linked = Set<String>()
+    return items.filter { item in
+      guard !linked.contains(item.id) else { return false }
+      linked.formUnion(item.linkedItemIDs)
+      return true
+    }
   }
 
   /// 转成与服务器无关的条目。没有 `Type` 时按 `defaultKind`（剧集列表里的都是单集）。

@@ -7,6 +7,8 @@ struct PlaybackPlan: Sendable {
   var episode: QueuedEpisode?
   var moviePilot: PlaybackMetadata?
   var workTMDBID: Int?
+  /// 起播前在面板里改选的版本和轨道，跟着这次播放走。只对选中的那个版本有效，换集时不带过去。
+  var pick: EpisodeFilePick?
 }
 
 /// 从媒体服务器条目准备一次播放：电影、单集直接播，整部剧接着看到的那一集播；按集播放时沿用集列表的 MoviePilot 信息。
@@ -58,12 +60,14 @@ enum PlaybackPreparation {
       workTMDBID = knownWork ?? details.resolution?.workTMDBID
     }
     let episode = details.resolution?.episode
+    let pick = target.movieFile?.pick
     let selection = try selectVersion(
       from: versions, item: item, server: connection.serverName, scope: scope,
-      workTMDBID: episode?.context.tmdbID ?? workTMDBID)
+      workTMDBID: episode?.context.tmdbID ?? workTMDBID,
+      preferredSourceID: pick?.versionID(for: ServerFileRef(server: connection.serverName, itemID: item.id)))
     let prepared = PlaybackPlan(
       connection: connection, selection: selection, episode: episode, moviePilot: details.resolution?.metadata,
-      workTMDBID: workTMDBID)
+      workTMDBID: workTMDBID, pick: pick)
     return (prepared, details.prewarm)
   }
 
@@ -138,7 +142,7 @@ enum PlaybackPreparation {
       selection = try versions.reopen(target.identity)
       transition = .restore(target)
     }
-    let plan = PlaybackPlan(connection: connection, selection: selection, episode: original.episode)
+    let plan = PlaybackPlan(connection: connection, selection: selection, episode: original.episode, pick: original.pick)
     return try await plan.prepareStream(using: read, for: transition)
   }
 
@@ -158,7 +162,7 @@ enum PlaybackPreparation {
     guard let api = scope.apiService else { throw CancellationError() }
     return PlaybackPlan(
       connection: connection, selection: selection, episode: episode,
-      moviePilot: episode.map { PlaybackMetadataLookup.metadata(for: $0, api: api) })
+      moviePilot: episode.map { PlaybackMetadataLookup.metadata(for: $0, api: api) }, pick: episode?.pick)
   }
 
   /// 整剧已解析到实际单集，多个媒体库副本也已选定本次要试的条目。
@@ -173,6 +177,24 @@ enum PlaybackPreparation {
     let preference = preferredSourceID.map(PlaybackVersionPolicy.Preference.manual)
       ?? (useMemory ? scope.versionStore.preference(for: file, series: series, in: versions.sources) : .automatic)
     return try versions.select(preference)
+  }
+
+  /// 面板里一份文件的各个版本、不改选时会播的那个，以及选轨用的设置和记忆，与起播时同一套规则。
+  static func fileDetails(
+    of item: ServerMediaItem, on connection: any MediaServerConnection, scope: PlaybackScope, workTMDBID: Int?,
+    useMemory: Bool = true
+  ) async throws -> EpisodeFileDetails {
+    let server = connection.serverName
+    let versions = try await connection.playbackVersions(for: item, isPlayback: false)
+    let selection = try selectVersion(
+      from: versions, item: item, server: server, scope: scope, workTMDBID: workTMDBID, useMemory: useMemory)
+    guard let api = scope.apiService else { throw CancellationError() }
+    let store = TrackMemoryStore(accountData: api.accountData)
+    let identity = TrackMemoryStore.Identity(item: item, server: server, workTMDBID: workTMDBID)
+    return EpisodeFileDetails(
+      file: ServerFileRef(server: server, itemID: item.id), sources: versions.sources,
+      defaultChoice: selection.version.choice, settings: store.settings,
+      memory: useMemory ? store.memory(for: identity?.key, serverKey: identity?.serverKey) : TrackMemory())
   }
 
   /// 电影、单集直接播；整部剧接着看到的那一集播（不带集列表上下文，没有上一集、下一集）。
@@ -436,7 +458,7 @@ enum PlaybackSwitch {
         let version = selection.version
         guard version.source.id == versionID, version.source.versionHint != .extra, !version.isExtra
         else { throw PlaybackError.notFound }
-        let plan = PlaybackPlan(connection: connection, selection: selection, episode: original.episode)
+        let plan = PlaybackPlan(connection: connection, selection: selection, episode: original.episode, pick: original.pick)
         let start = origin.manualStart(for: version, requested: origin.interruptedAt)
         var next = try await plan.prepareStream(using: read, for: .init(operation: .restart(.version), start: start))
         next.item.keepEpisodeIdentity(from: original.item)

@@ -1207,6 +1207,9 @@ final class AccountDataStoreTests: XCTestCase {
     let choice = try XCTUnwrap(EpisodeFileMemory.Record(candidate, owner: .init(key: "owner", instance: nil), fresh: item))
     XCTAssertTrue(memory.remember(choice))
     XCTAssertEqual(memory.records(for: 100), [choice])
+    let movies = MovieFileMemory(data: account)
+    let movie = LibraryItemExpectation(mediaType: "电影", externalIDs: ["tmdb": "222"])
+    XCTAssertTrue(movies.setPreferred(ServerFileRef(server: "mp", itemID: "m1"), for: movie))
     var changed: [Int] = []
     let observer = api.sessionScope.playbackCoordinator.continuationInvalidations.sink { changed.append($0.series) }
     defer { observer.cancel() }
@@ -1214,7 +1217,7 @@ final class AccountDataStoreTests: XCTestCase {
     let snapshot = api.sessionSnapshot()
     defaults.refusedRemoval = AccountPreferenceID.episodeFileMemory.storageKey(profileKey: try XCTUnwrap(api.profileKey))
     settings.clearPlaybackMemory(for: snapshot)
-    XCTAssertEqual(settings.playbackMemoryStatusLine, "清除本集首选文件记忆未完成，请重试")
+    XCTAssertEqual(settings.playbackMemoryStatusLine, "清除首选文件记忆未完成，请重试")
     XCTAssertEqual(memory.records(for: 100), [choice])
     XCTAssertTrue(changed.isEmpty)
 
@@ -1223,6 +1226,7 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertNil(settings.playbackMemoryStatusLine)
     XCTAssertNil(try account.readData(for: .episodeFileMemory))
     XCTAssertTrue(memory.records(for: 100).isEmpty)
+    XCTAssertNil(movies.preferredFile(for: movie))
     XCTAssertEqual(changed, [100])
     let cached = await file.read(series: 100, now: Date())
     XCTAssertEqual(cached?.batch.queries["show*"], query)

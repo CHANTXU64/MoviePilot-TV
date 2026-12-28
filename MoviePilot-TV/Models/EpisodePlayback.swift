@@ -237,7 +237,7 @@ nonisolated struct QueuedEpisode: Equatable, Sendable {
   var isManualOnly: Bool { chosenFile?.isManualOnly == true }
 }
 
-/// 单集面板里的选择，只对那一份文件的那个版本有效：起播时换了别的文件或版本，就照常自动选。
+/// 单集面板或电影播放选项里的选择，只对那一份文件的那个版本有效：起播时换了别的文件或版本，就照常自动选。
 nonisolated struct EpisodeFilePick: Equatable, Sendable {
   let file: ServerFileRef
   let sourceID: String
