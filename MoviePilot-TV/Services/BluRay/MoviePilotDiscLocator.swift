@@ -101,6 +101,17 @@ final class VerifiedPlaybackTarget {
   let pickerHost: DiscPicker.Host
   let memoryKey: DiscMemory.Key?
   private(set) var movieRoots = Set<DiscPath>()
+  private(set) var work: DiscWork?
+
+  fileprivate static func local(work: DiscWork, episode: MoviePilotEpisode?, connection: DiscLibraryConnection,
+    scope: PlaybackScope) -> VerifiedPlaybackTarget {
+    let item = work.item(for: episode)
+    let target = VerifiedPlaybackTarget(scope: scope, connection: connection, version: PlaybackVersion(discOnly: item),
+      item: item, ids: work.ids, additionalIDs: [:], explicit: false, pickerHost: .player, memoryKey: nil, offersOriginal: false)
+    target.work = work
+    return target
+  }
+
   private init(scope: PlaybackScope, connection: any MediaServerConnection, version: PlaybackVersion,
     item: ServerMediaItem, ids: [String: String], additionalIDs: [String: String], explicit: Bool,
     pickerHost: DiscPicker.Host, memoryKey: DiscMemory.Key?, offersOriginal: Bool) {
@@ -219,6 +230,10 @@ final class VerifiedPlaybackTarget {
 
   func revalidate(checkingMovieRoots: Bool = false) async throws {
     try scope.check()
+    if work != nil, let local = connection as? DiscLibraryConnection {
+      try local.validateForReading()
+      return
+    }
     let current = try await Self.fresh(item, connection: connection)
     guard current.discMetadata.identities(current.externalIDs) == ids else { throw DiscError.changed }
     if explicit, version.sources.isEmpty, let emby = connection as? EmbyServerConnection {
@@ -338,6 +353,120 @@ struct MoviePilotDiscLocator {
     let locator = Self(target: target, access: access, owner: owner, history: history,
       readerData: api.accountData, bookmarkScope: identity, delegated: delegated)
     return try await locator.prepare()
+  }
+
+  /// 后台只枚举目录并核实原盘标志。不能将用于预览的读取器、凭据或旧目录清单带到播放时。
+  static func inventory(_ work: DiscWork, scope: PlaybackScope) async throws -> DiscInventory {
+    guard let api = scope.apiService, api.canReadLocalDisc else { throw DiscError.unavailable }
+    let connection = try DiscLibraryConnection(scope: scope)
+    let target = VerifiedPlaybackTarget.local(work: work, episode: nil, connection: connection, scope: scope)
+    let access = DiscAccess(api: api, owner: api, target: target, proxy: nil, shared: [],
+      settings: api.verifiedDiscSettings, verify: {})
+    let libraries = try await access.nfoLibraries()
+    guard !libraries.isEmpty else { throw DiscError.missing }
+    var history = [DiscInventory.Entry]()
+    if api.accessPolicy.canViewHistory {
+      do {
+        let records = try await records(for: work, scope: scope, api: api)
+        history = records.compactMap { row in
+          guard let root = row.root, row.matches(ids: work.ids, title: work.titles.first,
+            year: work.year, allowTitle: true, mediaType: work.type),
+            libraries.contains(where: { root.inside($0) }) else { return nil }
+          var range: DiscEpisodeRange?
+          if let season = work.season {
+            guard row.episode?.episodeGroup?.nilIfBlank == work.group else { return nil }
+            let placement = row.episode?.placement
+            let fromPath = DiscEpisodeRange.seasonNumber(root.editionLabel)
+            let declared = row.episode?.seasons.flatMap { EpisodeNumberText.ranges(in: $0, prefix: "S", single: true)?.first?.lowerBound }
+            let seasons = [fromPath, declared, placement?.list.season].compactMap { $0 }
+            guard !seasons.isEmpty, seasons.allSatisfy({ $0 == season }) else { return nil }
+            let path = DiscEpisodeRange.parse(root.name, season: season)
+            let source = row.original.flatMap { DiscEpisodeRange.parse($0, season: season) }
+            let recorded = placement.flatMap { DiscEpisodeRange(season: season, numbers: $0.episodes) }
+            let known = Set([path, source, recorded].compactMap { $0 })
+            guard known.count <= 1, work.group == nil || recorded != nil else { return nil }
+            range = known.first
+          }
+          return .init(root: root, range: range, verified: !work.ids.isEmpty)
+        }
+      } catch {
+        try scope.check()
+        try connection.validateForReading()
+        if error is CancellationError { throw error }
+      }
+    }
+    let result = try await access.nfoFinder(for: target).inventory(work: work, libraries: libraries,
+      history: history, hints: scope.libraryHints(for: work))
+    try connection.validateForReading()
+    return result
+  }
+
+  private static func records(for work: DiscWork, scope: PlaybackScope, api: APIService) async throws -> [DiscHistory] {
+    let key = DiscWorkKey(ids: work.ids, titles: work.titles, type: work.type)
+    return try await scope.discRecords.value(for: key, validate: { try scope.check() }) {
+      var records = [DiscHistory]()
+      var terms = (work.titles.map { $0 + "*" } + work.titles).map { ($0, 1) }
+      let budget = TransferRecordQuery.Budget(10)
+      var ids = Set<Int>()
+      while !terms.isEmpty, await budget.take() {
+        let (name, page) = terms.removeFirst()
+        try scope.check()
+        let batch = try await api.transferHistoryPage(DiscHistory.Page.self, page: page, count: 100, title: name, status: true)
+        for row in batch.list where row.root != nil {
+          if let id = row.id, !ids.insert(id).inserted { continue }
+          records.append(row)
+        }
+        if batch.list.count == 100, batch.total.map({ page * 100 < $0 }) ?? true { terms.append((name, page + 1)) }
+      }
+      try scope.check()
+      return records
+    }
+  }
+
+  static func open(_ inventory: DiscInventory, episode: QueuedEpisode?, connection: DiscLibraryConnection,
+    scope: PlaybackScope, fromQueue: Bool) async throws -> BluRayDisc {
+    let work = inventory.work
+    try connection.validateForReading()
+    guard let api = scope.apiService else { throw CancellationError() }
+    if let episode {
+      guard episode.context.expected.externalIDs == work.ids, episode.context.episodeGroup == work.group else { throw DiscError.changed }
+    }
+    let target = VerifiedPlaybackTarget.local(work: work, episode: episode?.episode, connection: connection, scope: scope)
+    let access = DiscAccess(api: api, owner: api, target: target, proxy: nil, shared: [],
+      settings: api.verifiedDiscSettings, verify: {})
+    let options = inventory.candidates(for: episode?.episode)
+    guard let first = options.first else { throw DiscError.missing }
+    let chosen: DiscInventory.Entry
+    if options.count == 1, first.verified, !inventory.partial {
+      chosen = first
+    } else {
+      guard !fromQueue else { throw DiscError.changed }
+      let choices = options.enumerated().map { index, entry in
+        let label = DiscEdition(entry.root.editionLabel).displayLabel(for: entry.root.editionLabel)
+        let range = entry.range.map { " · 第 " + $0.numbers.map(String.init).joined(separator: "、") + " 集" } ?? ""
+        return DiscPicker.Option(id: UUID(), label: "原盘 \(index + 1) · \(label)\(range)", canRemember: false)
+      }
+      let decision = try await scope.discPicker.choose(choices, partial: inventory.partial, host: .player)
+      guard let index = choices.firstIndex(where: { $0.id == decision.id }) else { throw CancellationError() }
+      chosen = options[index]
+    }
+    func reload() async throws -> DiscSnapshot {
+      try connection.validateForReading()
+      let roots = try await access.nfoLibraries()
+      guard roots.contains(where: { chosen.root.inside($0) }) else { throw DiscError.changed }
+      guard let loader = try await MoviePilotDiscDirectoryLoader.locate(chosen.root, access: access) else { throw DiscError.changed }
+      return try await loader.load()
+    }
+    let fresh = try await self.inventory(work, scope: scope)
+    guard fresh.entries.contains(chosen),
+      !fromQueue || (!fresh.partial && fresh.candidates(for: episode?.episode) == [chosen]) else { throw DiscError.changed }
+    let snapshot = try await reload()
+    let selector = episode?.episode.episodeNumber.map { number in
+      DiscEpisodeSelector(number: number, range: chosen.range, runtime: episode?.episode.runtimeMinutes.map { Double($0) * 60 }, fromQueue: fromQueue)
+    }
+    return try await BluRayDisc.prepare(snapshot, independent: true, target: target, selector: selector) {
+      guard try await DiscMemory.fingerprint(reload()) == DiscMemory.fingerprint(snapshot) else { throw DiscError.changed }
+    }
   }
 
   private func roots(named alias: String? = nil) async throws -> (paths: [DiscPath], partial: Bool) {

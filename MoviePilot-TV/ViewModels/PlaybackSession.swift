@@ -220,9 +220,6 @@ final class PlaybackSession: Identifiable {
   var titles: (primary: String, secondary: String?) { prepared.titles }
   /// 以下供播放界面的信息、章节、队列等面板使用。
   var playback: PreparedPlayback { prepared }
-  var canLookForDisc: Bool {
-    item.kind == .movie && !prepared.isExtraVersion && scope.apiService?.canOfferDiscSearch == true
-  }
   var connection: any MediaServerConnection { prepared.connection }
   var userID: String { prepared.connection.userID }
   var item: ServerMediaItem { prepared.item }

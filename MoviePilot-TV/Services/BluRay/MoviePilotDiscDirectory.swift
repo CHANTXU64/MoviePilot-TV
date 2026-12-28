@@ -245,11 +245,13 @@ final class DiscAccess {
     return roots.filter { !delegated || shared.contains($0) }
   }
 
-  func nfoFinder(for target: VerifiedPlaybackTarget) -> DiscNFOFinder {
+  func nfoFinder(for target: VerifiedPlaybackTarget, work override: DiscWork? = nil) -> DiscNFOFinder {
     let item = target.item
-    let query = DiscNFOQuery(ids: target.ids, titles: Set([item.name, item.discMetadata.originalTitle].compactMap { $0?.nilIfBlank }),
-      year: item.discMetadata.year ?? item.premiereDate.map { String($0.prefix(4)) }, delegated: delegated,
-      additionalIDs: target.additionalIDs)
+    let work = override ?? target.work
+    let query = DiscNFOQuery(ids: target.ids,
+      titles: Set(work?.titles ?? [item.name, item.discMetadata.originalTitle].compactMap { $0?.nilIfBlank }),
+      year: work?.year ?? item.discMetadata.year ?? item.premiereDate.map { String($0.prefix(4)) }, delegated: delegated,
+      additionalIDs: target.additionalIDs, season: work?.season)
     return DiscNFOFinder(query: query, children: { try await self.children($0) }) { file in
       guard file.isReadable, file.name.lowercased().hasSuffix(".nfo"), let size = file.size,
         size <= LocalNFO.limit, let path = DiscPath(file.path) else { throw DiscError.malformed }
@@ -338,13 +340,17 @@ struct MoviePilotDiscDirectoryLoader {
   let directory: DiscPath
   let layout: [String: DiscFileItem]
 
+  static func validLayout(_ layout: [String: DiscFileItem]) -> Bool {
+    layout["index.bdmv"]?.isReadable == true && layout["movieobject.bdmv"]?.isReadable == true
+      && ["playlist", "clipinf", "stream"].allSatisfy { layout[$0]?.type == "dir" }
+  }
+
   static func locate(_ root: DiscPath, access: DiscAccess) async throws -> Self? {
     guard access.allows(root) else { return nil }
     let top = try await access.children(root)
     guard let folder = top["bdmv"], folder.type == "dir", let directory = DiscPath(folder.path) else { return nil }
     let layout = try await access.children(directory)
-    guard layout["index.bdmv"]?.isReadable == true, layout["movieobject.bdmv"]?.isReadable == true,
-      ["playlist", "clipinf", "stream"].allSatisfy({ layout[$0]?.type == "dir" }) else { return nil }
+    guard validLayout(layout) else { return nil }
     return Self(access: access, root: root, directory: directory, layout: layout)
   }
 

@@ -236,8 +236,10 @@ nonisolated struct DiscHistory: Decodable, Sendable {
   let id: Int?
   let title, type, year, mediaSource, mediaID: String?
   let root: DiscPath?
+  let episode: EpisodeTransferRecord?
+  let original: String?
 
-  enum CodingKeys: String, CodingKey { case id, title, type, year, media_source, media_id, status, dest, dest_storage, dest_fileitem }
+  enum CodingKeys: String, CodingKey { case id, title, type, year, media_source, media_id, status, dest, dest_storage, dest_fileitem, src }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -247,6 +249,8 @@ nonisolated struct DiscHistory: Decodable, Sendable {
     year = (try? c.decode(FlexibleString.self, forKey: .year))?.value
     mediaSource = try? c.decode(String.self, forKey: .media_source)
     mediaID = (try? c.decode(FlexibleString.self, forKey: .media_id))?.value
+    episode = type == "电视剧" ? try? EpisodeTransferRecord(from: decoder) : nil
+    original = (try? c.decode(String.self, forKey: .src)).map { ($0 as NSString).lastPathComponent }
     let file = try? c.decode(Destination.self, forKey: .dest_fileitem)
     let storage = try? c.decode(String.self, forKey: .dest_storage)
     let dest = try? c.decode(String.self, forKey: .dest)
@@ -260,7 +264,7 @@ nonisolated struct DiscHistory: Decodable, Sendable {
     }
     let invalidFields = [(CodingKeys.dest_fileitem, file == nil), (.dest_storage, storage == nil), (.dest, dest == nil)]
       .contains { key, missing in missing && c.contains(key) && (try? c.decodeNil(forKey: key)) != true }
-    guard !invalidFields, type == "电影", (try? c.decode(FlexibleBool.self, forKey: .status))?.value == true,
+    guard !invalidFields, type == "电影" || type == "电视剧", (try? c.decode(FlexibleBool.self, forKey: .status))?.value == true,
       Set(stores) == ["local"], !paths.isEmpty, paths.count == roots.count, Set(roots).count == 1,
       file?.type != "file" || paths.allSatisfy({ DiscPath.root($0, directory: false) != nil })
     else { root = nil; return }
@@ -268,8 +272,8 @@ nonisolated struct DiscHistory: Decodable, Sendable {
   }
 
   func matches(ids: [String: String], title: String?, year: String?, allowTitle: Bool,
-    additionalIDs: [String: String] = [:]) -> Bool {
-    guard root != nil else { return false }
+    additionalIDs: [String: String] = [:], mediaType: String = "电影") -> Bool {
+    guard type == mediaType, root != nil else { return false }
     if let source = mediaSource?.nilIfBlank {
       let key = ExternalMediaID.normalizedSource(source)
       let value = ExternalMediaID.valid(mediaID, source: key)

@@ -9,6 +9,85 @@ nonisolated final class BluRayPlaybackTests: XCTestCase {}
 
 @MainActor
 extension BluRayPlaybackTests {
+  func testDiscEpisodeOpensSecondPlaylistFromFolderWithAetherEngine() async throws {
+    // 复用项目的双节目合成盘。以下四段是该固定 UDF 样本的文件区间，不解析用户的光盘镜像。
+    let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "disc-selection", withExtension: "deflate"))
+    let image = try XCTUnwrap(NSData(contentsOf: url)).decompressed(using: .zlib) as Data
+    XCTAssertEqual(image.count, 1_724_416)
+    var files = [String: DiscEntry]()
+    for (path, offset, count) in [
+      ("bdmv/playlist/00001.mpls", 585728, 118), ("bdmv/playlist/00002.mpls", 587776, 118),
+      ("bdmv/stream/00001.m2ts", 589824, 405504), ("bdmv/stream/00002.m2ts", 995328, 202752)
+    ] {
+      let file = DiscFileItem(storage: "local", path: "/sample/" + path, type: "file",
+        name: (path as NSString).lastPathComponent, size: Int64(count))
+      files[path] = DiscEntry(file: file, bytes: image.subdata(in: offset..<(offset + count)))
+    }
+    let snapshot = DiscSnapshot(files: files, lifetime: DiscLifetime()) { _, _ in throw DiscError.interrupted }
+    let directory = MoviePilotDiscDirectoryReader(snapshot)
+    defer { directory.close() }
+    let first = try AetherEngine.probe(source: .custom(directory))
+    XCTAssertEqual(first.discTitles.count, 2)
+    let range = try XCTUnwrap(DiscEpisodeRange.parse("S01E05-E06", season: 1))
+    let selector = DiscEpisodeSelector(number: 6, range: range, runtime: 18)
+    let picked = try XCTUnwrap(selector.automatic(first.discTitles, complete: first.discPlaylistInventory?.isComplete == true))
+    XCTAssertNotEqual(first.selectedDiscTitleID, picked.id)
+    XCTAssertEqual(picked.playlist?.lowercased(), "00002.mpls")
+    let next = MoviePilotDiscDirectoryReader(snapshot)
+    defer { next.close() }
+    let second = try AetherEngine.probe(source: .custom(next), discTitleID: picked.id)
+    XCTAssertEqual(second.selectedDiscTitleID, picked.id)
+    XCTAssertEqual(picked.durationSeconds, 12, accuracy: 0.01)
+    XCTAssertEqual(picked.clips.map(\.clipID), ["00002"])
+  }
+
+  func testKodiPlayAllUsesClipRangesInsteadOfDurationOrPlaylistOrder() throws {
+    func clip(_ id: String, _ offset: UInt64 = 0, condition: Int = 1) -> DiscClipInfo {
+      DiscClipInfo(clipID: id, inTicks: offset, outTicks: offset + 100, stcID: 1, connectionCondition: condition)
+    }
+    func title(_ id: Int, _ name: String, _ duration: Double, _ clips: [DiscClipInfo]) -> TitleInfo {
+      TitleInfo(id: id, name: name, durationSeconds: duration, chapterCount: 2, playlist: name, clips: clips)
+    }
+    let all = title(0, "00800.mpls", 5400, [clip("00002"), clip("00001", 100, condition: 5)])
+    let second = title(1, "00001.mpls", 2800, [clip("00001", 100)])
+    let first = title(2, "00009.mpls", 2600, [clip("00002")])
+    let bonus = title(3, "00004.mpls", 300, [clip("00001")])
+    let range = try XCTUnwrap(DiscEpisodeRange.parse("Show.S01E05-E06", season: 1))
+    let selection = DiscEpisodeSelector(number: 6, range: range, runtime: 2700)
+    let titles = [all, second, first, bonus]
+    XCTAssertEqual(selection.automatic(titles, complete: true), second)
+    XCTAssertEqual(DiscEpisodeSelector(number: 5, range: range, runtime: nil).automatic(titles, complete: true), first)
+    XCTAssertNil(selection.automatic(titles, complete: false))
+    XCTAssertNil(selection.automatic([all], complete: true))
+    XCTAssertNil(DiscEpisodeSelector(number: 6, range: nil, runtime: 2700).automatic(titles, complete: true))
+    XCTAssertNil(selection.automatic(titles + [title(4, "00801.mpls", 5400, second.clips + first.clips)], complete: true))
+    XCTAssertNil(selection.automatic([first, second], complete: true))
+    XCTAssertEqual(selection.automatic([second, title(5, "00002.mpls", 2650, first.clips)], complete: true)?.id, 5)
+  }
+
+  func testFolderIDsSeasonsAndOptionalSeriesNFOAreIndependent() async throws {
+    let query = DiscNFOQuery(ids: ["tmdb": "42"], titles: ["Show"], year: "2021", delegated: false)
+    XCTAssertEqual(query.directoryID("Show (2021) {tmdb-42}"), true)
+    XCTAssertEqual(query.directoryID("Show (2021)"), false)
+    XCTAssertNil(query.directoryID("Show (2021) {tmdb-421}"))
+    XCTAssertNil(query.directoryID("Show (2020)"))
+    XCTAssertNil(DiscEpisodeRange.parse("DISC 2", season: 1))
+    XCTAssertNil(DiscEpisodeRange.parse("S02E05-E06", season: 1))
+    XCTAssertNil(DiscEpisodeRange.parse("S01E06-E05", season: 1))
+    XCTAssertNil(DiscEpisodeRange.parse("S01E01-E9999", season: 1))
+    XCTAssertEqual(DiscEpisodeRange.seasonNumber("第02季"), 2)
+    XCTAssertEqual(DiscEpisodeRange.seasonNumber("Season 01"), 1)
+    XCTAssertEqual(DiscEpisodeRange.parse("S01E09-E10", season: 1)?.numbers, [9, 10])
+    let bytes = Data(#"<tvshow><title>Show</title><uniqueid type="tmdb">42</uniqueid><actor><tmdbid>5</tmdbid></actor></tvshow>"#.utf8)
+    XCTAssertNil(LocalNFO.parse(bytes))
+    XCTAssertTrue(query.matches(try XCTUnwrap(LocalNFO.parse(bytes, kind: .series))))
+    for field in [#""/media/Shows""#, #"["/media/Shows",null,"../bad"]"#] {
+      let data = Data(#"{"id":"1","name":"剧集","type":"电视剧","path":\#(field)}"#.utf8)
+      let library = try JSONDecoder().decode(MediaServerLibrary.self, from: data)
+      XCTAssertEqual(library.storageHints.map(\.value), ["/media/Shows"])
+    }
+  }
+
   func testOnlySelectedSourceSuppliesFolderEvidence() throws {
     let bytes = Data(#"""
       [
@@ -246,6 +325,26 @@ extension BluRayPlaybackTests {
         libraries: [XCTUnwrap(DiscPath("/denied"))])
       XCTFail("已选盘被拒绝时不能当作 NFO 失效")
     } catch { XCTAssertEqual(error as? DiscError, .http(403)) }
+  }
+
+  func testSeriesMountRejectsExplicitConflictAndKeepsIndependentEvidenceDuringSidecarOutage() async throws {
+    let library = try XCTUnwrap(DiscPath("/new/TV"))
+    let series = try XCTUnwrap(library.child("Show {tmdb-42}"))
+    let season = try XCTUnwrap(series.child("Season 01"))
+    let root = try XCTUnwrap(season.child("S01E01-E02"))
+    let different = Data("<tvshow><tmdbid>43</tmdbid></tvshow>".utf8)
+    let file = DiscFileItem(storage: "local", path: series.value + "/tvshow.nfo", type: "file",
+      name: "tvshow.nfo", size: Int64(different.count))
+    for outage in [false, true] {
+      let finder = DiscNFOFinder(query: .init(ids: ["tmdb": "42"], titles: ["Show"], year: nil, delegated: false, season: 1),
+        children: { $0 == series ? ["tvshow.nfo": file] : [:] }, read: { _ in
+          if outage { throw DiscError.http(503) }
+          return different
+        })
+      let allowed = try await finder.permitsEpisode(root, season: 1, libraries: [library])
+      XCTAssertEqual(allowed, outage)
+      XCTAssertEqual(finder.partial, outage)
+    }
   }
 
   func testSparseNFODoesNotVetoDirectoryIDOrAuthorizeDelegation() async throws {

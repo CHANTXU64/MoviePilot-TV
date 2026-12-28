@@ -5,6 +5,7 @@ struct PlaybackPlan: Sendable {
   let connection: any MediaServerConnection
   let selection: PlaybackSelection
   var findDisc = false
+  var fromDiscQueue = false
   var resumeDiscWithOriginal = false
   var discExpectation: LibraryItemExpectation?
   var episode: QueuedEpisode?
@@ -75,7 +76,8 @@ enum PlaybackPreparation {
     async let lookup = details(
       for: item, on: connection, media: media, scope: scope, target: target, server: server, prewarm: prewarm)
     let versions: PlaybackVersions
-    if localDisc != nil, localDisc?.sourceID == nil,
+    let canTryDirectory = item.kind == .movie && target.movieFile?.pick == nil && scope.apiService?.canOfferDiscSearch == true
+    if (localDisc != nil && localDisc?.sourceID == nil || canTryDirectory),
       !item.hasFile || connection is EmbyServerConnection {
       let available: PlaybackVersions?
       if item.hasFile, let emby = connection as? EmbyServerConnection {
@@ -414,7 +416,6 @@ struct PlaybackTransition {
 }
 
 enum PlaybackSwitch {
-  case findDisc
   case item(String, sourceID: String?, position: Double, episode: QueuedEpisode?)
   case part(String, PartStart)
   case recovery(Recovery, reason: String)
@@ -522,7 +523,7 @@ enum PlaybackSwitch {
     switch self {
     case .item(let id, let sourceID, _, _): sourceID != nil && id == original.item.id
     case .recovery(.previous(let target), _): target.item.id == original.item.id
-    case .part, .restart, .recovery, .findDisc: true
+    case .part, .restart, .recovery: true
     }
   }
 
@@ -554,21 +555,6 @@ enum PlaybackSwitch {
     let original = origin.playback
     if original.isManualOnly, !continues(original) { throw PlaybackError.notFound }
     switch self {
-    case .findDisc:
-      guard original.item.kind == .movie, !original.isExtraVersion else { throw PlaybackError.notFound }
-      var plan: PlaybackPlan
-      let movie = try await VerifiedPlaybackTarget.fresh(original.item, connection: connection)
-      if original.version.uniqueSourceID == nil || !movie.hasFile {
-        plan = .discOnly(movie, on: connection)
-      } else {
-        let versions = try await connection.playbackVersions(for: movie, isPlayback: true)
-        let selection = try versions.reopen(original.version.identity)
-        plan = PlaybackPlan(connection: connection, selection: selection, findDisc: true)
-      }
-      plan.discExpectation = original.discExpectation
-      plan.moviePilot = original.moviePilot
-      plan.workTMDBID = original.workTMDBID
-      return try await plan.prepareStream(using: read, for: .init(operation: .version, start: .resume(.item)))
     case .restart(let versionID):
       if let versionID {
         guard Self.alternatives(to: original).contains(where: { $0.id == versionID }) else {

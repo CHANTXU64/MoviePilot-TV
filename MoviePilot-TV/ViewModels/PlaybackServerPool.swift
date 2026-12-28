@@ -6,6 +6,20 @@ import Foundation
 @MainActor
 final class PlaybackScope {
   let discPicker = DiscPicker()
+  let discRecords = CoalescingCache<DiscWorkKey, [DiscHistory]>(
+    ttl: 60, capacity: 16, renewsTTLOnAccess: false, cancelsAbandonedLoads: true)
+  let discInventories = CoalescingCache<DiscWork, DiscInventory>(
+    ttl: 60, capacity: 24, renewsTTLOnAccess: false, cancelsAbandonedLoads: true,
+    ttlForValue: { $0.entries.isEmpty || $0.partial ? 10 : 60 })
+
+  func libraryHints(for work: DiscWork) -> [DiscPath] {
+    guard let api = apiService, let catalog else { return [] }
+    return catalog.playable.flatMap { server -> [DiscPath] in
+      let key = MediaLibraryServer(name: server.name, destination: server.destination)
+      let libraries = api.sessionScope.mediaServerLibrariesCache.cachedValue(for: key) ?? []
+      return libraries.filter { $0.type == work.type || $0.kind == .mixed }.flatMap(\.storageHints)
+    }
+  }
 
   /// 实例号只取本会话已见过的媒体库证据。不能把配置名、随机目录目标当成服务器实例号。
   func cachedLibraryInstances(for key: MediaLibraryServer) -> Set<String> {
@@ -382,6 +396,8 @@ final class PlaybackServerPool {
   func tearDown() {
     adminProxyChanges = nil
     cancelConnectionChecks()
+    scope.discRecords.invalidateAll()
+    scope.discInventories.invalidateAll()
     scope.items.invalidateAll()
     scope.strmReachability.reset()
     targets.removeAll()

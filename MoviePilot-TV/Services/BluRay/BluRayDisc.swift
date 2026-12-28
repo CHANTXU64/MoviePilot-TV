@@ -22,6 +22,13 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
   let main: TitleInfo
   let independent: Bool
   let timeline: String
+  private let discID: String
+  private let episodeRange: DiscEpisodeRange?
+
+  func program(for version: PlaybackVersion) -> DiscEpisodeProgram? {
+    guard let episodeRange, episodeRange.numbers.count > 1 else { return nil }
+    return DiscEpisodeProgram(itemID: version.item.id, sourceID: version.uniqueSourceID, discID: discID, range: episodeRange)
+  }
   let edition: DiscEdition
   let recheck: @MainActor @Sendable () async throws -> Void
 
@@ -35,13 +42,15 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
   deinit { revoke() }
 
   private init(snapshot: DiscSnapshot, titles: [TitleInfo], main: TitleInfo, fingerprint: Data,
-    independent: Bool, target: VerifiedPlaybackTarget,
+    episodeRange: DiscEpisodeRange?, independent: Bool, target: VerifiedPlaybackTarget,
     recheck: @escaping @MainActor @Sendable () async throws -> Void) {
     self.snapshot = snapshot
     self.target = target
     self.titles = titles
     self.main = main
     let root = snapshot.files.values.first.flatMap { DiscPath.root($0.file.path, directory: false) }
+    self.episodeRange = episodeRange
+    discID = DiscMemory.digest([root?.value ?? "", fingerprint.base64EncodedString()]).base64EncodedString()
     edition = DiscEdition(root?.editionLabel)
     timeline = DiscMemory.digest([root?.value ?? "", fingerprint.base64EncodedString(),
       main.playlist ?? ""]).base64EncodedString()
@@ -50,7 +59,7 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
   }
 
   @concurrent static func prepare(_ snapshot: DiscSnapshot, independent: Bool, target: VerifiedPlaybackTarget,
-    recheck: @escaping @MainActor @Sendable () async throws -> Void) async throws -> BluRayDisc {
+    selector: DiscEpisodeSelector? = nil, recheck: @escaping @MainActor @Sendable () async throws -> Void) async throws -> BluRayDisc {
     let cancellation = ProbeCancellation()
     let reader = MoviePilotDiscDirectoryReader(snapshot)
     return try await withTaskCancellationHandler {
@@ -67,13 +76,24 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
       try Task.checkCancellation()
       guard snapshot.lifetime.valid else { throw DiscError.scope }
       if let failure = reader.failure.error { throw failure }
-      guard let id = probe.selectedDiscTitleID, let main = probe.discTitles.first(where: { $0.id == id }),
-        main.durationSeconds.isFinite, main.durationSeconds > 0 else {
-        throw DiscError.invalidTitle
+      let main: TitleInfo
+      var episodeRange: DiscEpisodeRange?
+      if let selector {
+        if let title = selector.automatic(probe.discTitles, complete: probe.discPlaylistInventory?.isComplete == true) {
+          main = title
+          episodeRange = selector.range
+        } else {
+          main = try await selector.choose(probe.discTitles, target: target)
+        }
+      } else {
+        guard let id = probe.selectedDiscTitleID, let title = probe.discTitles.first(where: { $0.id == id }),
+          title.durationSeconds.isFinite, title.durationSeconds > 0 else { throw DiscError.invalidTitle }
+        main = title
       }
+      try Task.checkCancellation()
       try await snapshot.prepareTitle(main)
       return BluRayDisc(snapshot: snapshot, titles: probe.discTitles, main: main,
-        fingerprint: await DiscMemory.fingerprint(snapshot), independent: independent,
+        fingerprint: await DiscMemory.fingerprint(snapshot), episodeRange: episodeRange, independent: independent,
         target: target, recheck: recheck)
     } onCancel: {
       cancellation.cancel()

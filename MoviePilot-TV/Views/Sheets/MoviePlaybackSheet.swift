@@ -171,6 +171,7 @@ struct MoviePlaybackSheet: View {
   let loadFiles: (@escaping @MainActor (MovieFileList) -> Void) async -> MovieFileList?
   /// 传入新文件和确认时的首选。新文件为 nil 时取消首选。
   let setPreferred: ((MovieFile?, MovieFilePreference?) -> Bool)?
+  var onPlayDisc: (() -> Void)? = nil
   /// 文件没读出来时为 nil，按首屏「播放」播。
   let onPlay: (Choice?) -> Void
 
@@ -266,6 +267,9 @@ struct MoviePlaybackSheet: View {
         ) {
           guard panel.canPlay else { return }
           onPlay(panel.choice)
+        }
+        if let onPlayDisc {
+          Button("播放蓝光原盘", systemImage: "opticaldisc", action: onPlayDisc).applySheetStyles()
         }
         // 重读期间按钮不能消失，否则焦点会跳走。
         if panel.offersRetry || problem != nil {

@@ -1037,15 +1037,6 @@ final class MediaSession {
       position: intent.configuration.startSeconds?.seconds ?? 0, episode: intent.item.queuedEpisode))
   }
 
-  var canLookForDisc: Bool {
-    session.canLookForDisc && !isStopped && !isSwitchingItem && interruptionMessage == nil
-  }
-
-  func lookForDisc() {
-    guard canLookForDisc else { return }
-    switchPlayback(.findDisc)
-  }
-
   private func switchPlayback(_ request: PlaybackSwitch) {
     nextLookupTask?.cancel()
     nextLookupTask = nil

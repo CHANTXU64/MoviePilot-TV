@@ -37,6 +37,8 @@ nonisolated struct WatchStateChange: Equatable, Sendable {
 
 /// 应用内播放的入口目标。
 indirect enum PlaybackTarget: Equatable {
+  /// 本人有 MP 存储读取权且已发现实际 BDMV 结构。即使服务器没有单流条目也可播放。
+  case localDisc(DiscInventory, QueuedEpisode?)
   /// 详情页：MoviePilot 媒体库同步表里的条目 ID，可能是别的服务器上的 ID；已在某台服务器上找到时是那台自己的 ID，
   /// `owner` 记为那台（见 `PlaybackCoordinator.locateLibraryItem`）。
   /// 读进度、起播时在各台可播放的服务器上按 `expected`（类型、外部编号）重新找、核对，见 `PlaybackCoordinator.libraryItems`。
@@ -69,7 +71,7 @@ indirect enum PlaybackTarget: Equatable {
     switch self {
     case .serverEpisode(let server, let id, _), .serverItem(let server, let id, _, _):
       return ServerFileRef(server: server, itemID: id)
-    case .libraryItem, .movieFile, .seriesFile, .episode:
+    case .libraryItem, .movieFile, .seriesFile, .episode, .localDisc:
       return nil
     }
   }
@@ -99,7 +101,7 @@ indirect enum PlaybackTarget: Equatable {
     case .episode(let queued, _): queued.intent.candidate?.destination ?? queued.continuationDestination
     // 自动选定的那份所在服务器换了时，仍可按原入口找别的，不能拦下。
     case .movieFile(let movie, let fallback): fallback == nil ? movie.destination : nil
-    case .libraryItem: nil
+    case .libraryItem, .localDisc: nil
     }
   }
 
@@ -107,7 +109,7 @@ indirect enum PlaybackTarget: Equatable {
     switch self {
     case .libraryItem(_, _, _, let origin): origin
     case .movieFile(let movie, _): .server(movie.destination)
-    case .serverItem, .serverEpisode, .seriesFile, .episode: .current
+    case .serverItem, .serverEpisode, .seriesFile, .episode, .localDisc: .current
     }
   }
 
@@ -115,7 +117,7 @@ indirect enum PlaybackTarget: Equatable {
     switch self {
     case .serverItem(_, _, _, let fileOnly): fileOnly
     case .serverEpisode, .seriesFile: true
-    case .libraryItem, .movieFile, .episode: false
+    case .libraryItem, .movieFile, .episode, .localDisc: false
     }
   }
 
@@ -130,7 +132,7 @@ indirect enum PlaybackTarget: Equatable {
     case .libraryItem(let id, _, _, _), .serverItem(_, let id, _, _), .serverEpisode(_, let id, _): id
     case .seriesFile(_, let judgement, _, _, _): judgement.file?.id
     case .movieFile(let movie, _): movie.file.itemID
-    case .episode: nil
+    case .episode, .localDisc: nil
     }
   }
 }
@@ -596,6 +598,28 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   private var allowsPlayback: Bool {
     apiService?.playbackAvailability.isEnabled(userEnabled: isEnabledInSettings()) == true
+  }
+
+  /// 发现任务由当前页面持有。只缓存目录候选，不缓存播放器、代理或可复用的读权限。
+  func discoverDiscs(for media: MediaInfo, season: Int? = nil, group: String? = nil,
+    forceRefresh: Bool = false) async -> DiscInventory? {
+    guard allowsPlayback, let api = scope.apiService, api.canReadLocalDisc,
+      let work = DiscWork(media, season: season, group: group) else { return nil }
+    do {
+      let result = try await scope.discInventories.value(for: work, forceRefresh: forceRefresh,
+        validate: { try self.scope.check() }) {
+        try await MoviePilotDiscLocator.inventory(work, scope: self.scope)
+      }
+      guard allowsPlayback, api.canReadLocalDisc, !result.entries.isEmpty else { return nil }
+      return result
+    } catch { return nil }
+  }
+
+  private func prepareLocal(_ inventory: DiscInventory, episode: QueuedEpisode?, media: MediaInfo?,
+    read: PlaybackProgressRead) async throws -> PreparedPlayback {
+    let connection = try DiscLibraryConnection(scope: scope, inventory: inventory)
+    let plan = try await connection.plan(for: episode, media: media)
+    return try await plan.prepareStream(using: read)
   }
 
   private func checkPlaybackAccess() throws {
@@ -1528,7 +1552,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         guard let file = judgement.file else { return nil }
         (itemID, expected, owner) = (file.id, nil, nil)
         servers = [try catalog.serverForDirectItem(named: serverName, destination: target.destination)]
-      case .movieFile, .episode:
+      case .movieFile, .episode, .localDisc:
         return nil
       }
       origin = target.libraryOrigin
@@ -1704,6 +1728,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   ) async throws -> (playback: PreparedPlayback, prewarm: PlaybackPrewarmState?) {
     await reporter.waitForQueued(atMost: Self.pendingReportWait)
     let read = reporter.progressRead
+    if case .localDisc(let inventory, let episode) = target {
+      return (try await prepareLocal(inventory, episode: episode, media: media, read: read), nil)
+    }
     var certificateFailures: [String: MediaServerError] = [:]
     return try await serverPool.withCatalog(policy: .preparation) { catalog in
       try await self.prepare(
@@ -1766,6 +1793,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       }
       expected = nil
       candidates = [try catalog.serverForDirectItem(named: serverName, destination: target.destination)]
+    case .localDisc(let inventory, let episode):
+      return (try await prepareLocal(inventory, episode: episode, media: media, read: read), nil)
     case .episode(let queued, let acceptance):
       let plan = try await episodeResolver.prepareEpisode(
         queued, accepting: acceptance, catalog: catalog, certificateFailures: &certificateFailures)
@@ -1864,6 +1893,15 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         certificateFailures: &certificateFailures, excluding: movie, initialError: firstError)
     }
     if firstError == nil { try checkLibraryTarget(target) }
+    if firstError == nil, !findDisc, case .libraryItem = target, expected?.kind == .movie,
+      scope.apiService?.canOfferDiscSearch == true {
+      // 优先尝试过所有普通文件。只在 MP 的条目缺单流时放开文件标志，仍按本人身份查证。
+      if let media, let inventory = await discoverDiscs(for: media) {
+        return (try await prepareLocal(inventory, episode: nil, media: media, read: read), nil)
+      }
+      return try await prepare(target, catalog: catalog, media: media, prewarm: request, read: read,
+        certificateFailures: &certificateFailures, findDisc: true)
+    }
     throw firstError ?? PlaybackError.notFound
   }
 

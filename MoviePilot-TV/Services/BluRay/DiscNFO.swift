@@ -249,6 +249,93 @@ final class DiscNFOFinder {
     return try await match(root)?.anchor == anchor
   }
 
+  /// 只有当前账号自己能读取的剧集目录才可尝试挂载推导。目录和整剧旁车的明示冲突均优先排除。
+  func permitsEpisode(_ root: DiscPath, season: Int, libraries: [DiscPath]) async throws -> Bool {
+    guard !query.delegated, query.season == season, libraries.contains(where: { root.inside($0) }) else { return false }
+    var folder = root
+    for _ in 0..<3 {
+      guard query.directoryID(folder.name) != nil else { return false }
+      let marked = DiscEpisodeRange.seasonNumber(folder.name)
+      if let marked, marked != season { return false }
+      if try await verify(in: folder) == false { return false }
+      if folder != root, marked == nil, DiscEdition(folder.name).number == nil { break }
+      guard let parent = DiscPath((folder.value as NSString).deletingLastPathComponent),
+        libraries.contains(where: { parent.inside($0) }) else { break }
+      folder = parent
+    }
+    return true
+  }
+
+  /// 已经定位到作品的目录才检查结构。目录编号和 NFO 都是可选身份线索。
+  func inventory(work: DiscWork, libraries: [DiscPath], history: [DiscInventory.Entry],
+    hints: [DiscPath]) async throws -> DiscInventory {
+    var results = [DiscInventory.Entry]()
+    var seen = Set<DiscPath>()
+    let groups = Dictionary(grouping: history, by: \.root)
+    func inspectDisc(_ root: DiscPath, range: DiscEpisodeRange?, verified: Bool) async throws {
+      guard remaining > 0, results.count < 16 else { partial = true; return }
+      guard !seen.contains(root), libraries.contains(where: { root.inside($0) }) else { return }
+      let top = try await list(root)
+      guard let folder = top["bdmv"], folder.type == "dir", let path = DiscPath(folder.path),
+        try await MoviePilotDiscDirectoryLoader.validLayout(list(path)) else { return }
+      var confirmed = verified
+      guard query.directoryID(root.name) != nil else { return }
+      if work.season == nil {
+        do {
+          denied = false
+          let evidence = try await inspect(root, libraries: libraries)
+          guard evidence != .rejected else { return }
+          confirmed = confirmed || evidence == .identified
+        } catch DiscError.http(403) {
+          partial = true
+          return
+        }
+      }
+      seen.insert(root)
+      results.append(.init(root: root, range: range, verified: confirmed))
+    }
+    for entry in history {
+      if let season = work.season, try await !permitsEpisode(entry.root, season: season, libraries: libraries) { continue }
+      let ranges = Set(groups[entry.root]?.compactMap(\.range) ?? [])
+      try await inspectDisc(entry.root, range: ranges.count == 1 ? ranges.first : nil, verified: entry.verified)
+    }
+    // 剧集组的编号不一定与盘面一致，只有整理记录明确给出同组对应关系才能使用。
+    if work.season == nil {
+      let matches = try await search(libraries: libraries, explicit: true, hints: hints, hasOtherMatches: !results.isEmpty)
+      for hit in matches where !seen.contains(hit.root) {
+        guard let folder = listings[hit.root]?["bdmv"], let directory = DiscPath(folder.path),
+          let layout = listings[directory], MoviePilotDiscDirectoryLoader.validLayout(layout) else { continue }
+        results.append(.init(root: hit.root, range: nil, verified: hit.anchor != .named))
+      }
+    } else if work.group == nil {
+      let works = try await candidateFolders(libraries: libraries, deep: true, hints: hints)
+      for folder in works {
+        try Task.checkCancellation()
+        guard remaining > 0, results.count < 16 else { partial = true; break }
+        guard let tagged = query.directoryID(folder.name) else { continue }
+        let sidecar = try await verify(in: folder)
+        guard sidecar != false else { continue }
+        let verified = tagged || sidecar == true
+        guard let season = work.season else { continue }
+        var parents = try await folders(folder).filter { DiscEpisodeRange.seasonNumber($0.name) == season }
+        if DiscEpisodeRange.seasonNumber(folder.name) == season { parents.append(folder) }
+        for parent in parents.sorted(by: { $0.value < $1.value }) {
+          let range = DiscEpisodeRange.parse(parent.name, season: season)
+          try await inspectDisc(parent, range: range, verified: verified)
+          let children = try await folders(parent)
+          for disc in children.sorted(by: { $0.value < $1.value }) {
+            let label = DiscEdition(disc.name)
+            let episodes = DiscEpisodeRange.parse(disc.name, season: season)
+            guard label.number != nil || episodes != nil, !label.conflict else { continue }
+            if let marked = DiscEpisodeRange.seasonNumber(disc.name), marked != season { continue }
+            try await inspectDisc(disc, range: episodes, verified: verified)
+          }
+        }
+      }
+    }
+    return DiscInventory(work: work, entries: results, partial: partial)
+  }
+
   private func candidateFolders(libraries: [DiscPath], deep: Bool, hints: [DiscPath]) async throws -> [DiscPath] {
     guard !query.titles.isEmpty || !query.ids.isEmpty else { return [] }
     var movies = [DiscPath](), categories = [DiscPath]()

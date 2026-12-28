@@ -96,6 +96,10 @@ extension PlaybackPlan {
 
   func prepareDiscIfNeeded(using read: PlaybackProgressRead, for transition: PlaybackTransition) async throws -> PreparedPlayback? {
     let version = selection.version
+    if let local = connection as? DiscLibraryConnection, let inventory = local.inventory, case .item = transition.operation {
+      let disc = try await MoviePilotDiscLocator.open(inventory, episode: episode, connection: local, scope: read.scope, fromQueue: fromDiscQueue)
+      return try await open(disc, read: read, transition: transition, forceIndependent: true)
+    }
     guard version.item.kind == .movie else { return nil }
     if case .restore(let previous) = transition.operation {
       guard let disc = previous.disc else {
@@ -172,7 +176,7 @@ extension PlaybackPlan {
   }
 
   private func discPlayback(_ stream: PreparedStream, read: PlaybackProgressRead, transition: PlaybackTransition) -> PreparedPlayback {
-    var result = PreparedPlayback(connection: connection, stream: stream, moviePilot: moviePilot,
+    var result = PreparedPlayback(connection: connection, stream: stream, episode: episode, moviePilot: moviePilot,
       transition: transition, read: read)
     result.workTMDBID = workTMDBID
     if stream.discAttempt?.readsDirectory != true { result.pick = pick }

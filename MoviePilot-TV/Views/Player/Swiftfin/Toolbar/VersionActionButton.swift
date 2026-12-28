@@ -60,9 +60,6 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
                         .pickerStyle(.inline)
                         .labelsHidden()
                     }
-                    if mediaSession.canLookForDisc {
-                        Button("查找该片蓝光原盘", systemImage: "opticaldisc") { mediaSession.lookForDisc() }
-                    }
                 }
                 .menuOrder(.fixed)
             }

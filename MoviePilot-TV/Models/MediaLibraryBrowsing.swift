@@ -11,6 +11,7 @@ nonisolated struct MediaServerLibrary: Decodable, Hashable, Sendable {
 
   let id: String
   let name: String
+  let storageHints: [DiscPath]
   /// MoviePilot 的媒体类型文字：电影、电视剧、合集、音乐、未知。
   let type: String?
   let itemCount: Int?
@@ -37,7 +38,7 @@ nonisolated struct MediaServerLibrary: Decodable, Hashable, Sendable {
   }
 
   private enum CodingKeys: String, CodingKey {
-    case id, name, type, item_count, server_type, server_id, item_id, link, image, image_list, use_cookies
+    case id, name, path, type, item_count, server_type, server_id, item_id, link, image, image_list, use_cookies
   }
 
   init(from decoder: Decoder) throws {
@@ -48,6 +49,8 @@ nonisolated struct MediaServerLibrary: Decodable, Hashable, Sendable {
     }
     name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
     type = try container.decodeIfPresent(String.self, forKey: .type)
+    let paths = (try? container.decode([String?].self, forKey: .path)) ?? [try? container.decode(String.self, forKey: .path)]
+    storageHints = paths.compactMap(DiscPath.init)
     itemCount = try? container.decodeIfPresent(Int.self, forKey: .item_count)
     serverType = try container.decodeIfPresent(MediaServerType.self, forKey: .server_type)
       .map { MediaServerType(rawValue: $0.rawValue.lowercased()) }
