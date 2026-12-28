@@ -13,7 +13,7 @@ final class MovieFilesTests: XCTestCase {
       item: ServerMediaItem(
         id: id, kind: .movie, runtimeSeconds: 7200, resumePositionSeconds: position, played: played,
         lastPlayedAt: playedAt.map(Date.init(timeIntervalSince1970:))),
-      isPreferred: preferred)
+      memoryOwner: .init(key: "owner", instance: nil), isPreferred: preferred)
   }
 
   func testDefaultFileFollowsPreferenceThenLatestUnfinishedThenOrder() {
@@ -42,7 +42,8 @@ final class MovieFilesTests: XCTestCase {
     func option(_ server: String, _ id: String) -> MovieFileOption {
       MovieFileOption(
         file: MovieFile(
-          id: ServerFileRef(server: server, itemID: id), destination: server == "甲" ? a : b, item: ServerMediaItem(id: id, kind: .movie)),
+          id: ServerFileRef(server: server, itemID: id), destination: server == "甲" ? a : b,
+          item: ServerMediaItem(id: id, kind: .movie), memoryOwner: .init(key: server, instance: nil)),
         details: nil)
     }
     let first = MovieFileList.ServerRead(name: "甲", destination: a, options: [option("甲", "a1"), option("甲", "a2")], incomplete: false)
@@ -61,7 +62,7 @@ final class MovieFilesTests: XCTestCase {
     XCTAssertEqual(panel.current?.id.itemID, "a1")
     var old = previous.options
     old[0].file.isPreferred = true
-    let changed = MovieFileList(servers: retry.servers, preferred: second.options[0].id)
+    let changed = MovieFileList(servers: retry.servers, preferred: second.options[0].file.preference)
     let merged = changed.keepingUnread(from: old)
     XCTAssertEqual(merged.filter(\.file.isPreferred).map(\.id.itemID), ["b1"])
     panel.load(.init(servers: [.init(name: "甲", destination: .init(), options: [], incomplete: true), second], preferred: nil))
@@ -73,7 +74,7 @@ final class MovieFilesTests: XCTestCase {
     if let first = options.first {
       servers.append(.init(name: first.id.server, destination: first.file.destination, options: options, incomplete: false))
     }
-    return .init(servers: servers, preferred: options.first(where: \.file.isPreferred)?.id)
+    return .init(servers: servers, preferred: options.first(where: \.file.isPreferred)?.file.preference)
   }
 
   func testMoviePanelDistinguishesMissingFilesFromUnavailableDetails() {
@@ -179,6 +180,20 @@ final class MovieFilesTests: XCTestCase {
     XCTAssertNil(panel.choice)
   }
 
+  func testMoviePreferenceRequiresSameServerUserAndKnownInstance() {
+    var candidate = file("a")
+    candidate.memoryOwner = .init(key: "user1", instance: "server1")
+    let preference = candidate.preference
+    XCTAssertEqual(preference?.matches(candidate), true)
+    candidate.memoryOwner = .init(key: "user2", instance: "server1")
+    XCTAssertEqual(preference?.matches(candidate), false)
+    candidate.memoryOwner = .init(key: "user1", instance: nil)
+    XCTAssertEqual(preference?.matches(candidate), false)
+    candidate.memoryOwner = .init(key: "user1", instance: "server2")
+    XCTAssertEqual(preference?.matches(candidate), false)
+    XCTAssertFalse(MovieFilePreference(file: candidate.id, owner: nil).matches(candidate))
+  }
+
   func testPreferredFileIsKeptPerMovieAcrossItsExternalIDs() {
     let service = APIService.isolatedTestingInstance()
     service.tokenForTesting = "mp-token"
@@ -190,8 +205,8 @@ final class MovieFilesTests: XCTestCase {
     func movie(_ ids: [String: String]) -> LibraryItemExpectation {
       LibraryItemExpectation(mediaType: "电影", externalIDs: ids)
     }
-    let first = ServerFileRef(server: "emby", itemID: "a")
-    let second = ServerFileRef(server: "nas", itemID: "b")
+    let first = MovieFilePreference(file: .init(server: "emby", itemID: "a"), owner: .init(key: "owner", instance: nil))
+    let second = MovieFilePreference(file: .init(server: "nas", itemID: "b"), owner: .init(key: "other", instance: nil))
 
     XCTAssertFalse(memory.setPreferred(first, for: movie([:])), "没有外部编号认不出是哪部电影")
     XCTAssertTrue(memory.setPreferred(first, for: movie(["tmdb": "222", "imdb": "tt222"])))
@@ -200,11 +215,28 @@ final class MovieFilesTests: XCTestCase {
 
     XCTAssertTrue(memory.setPreferred(second, for: movie(["tmdb": "222"])))
     XCTAssertEqual(memory.preferredFile(for: movie(["tmdb": "222"])), second, "每部电影只留最后设的一份")
-    XCTAssertNil(memory.preferredFile(for: movie(["imdb": "tt222"])))
+    XCTAssertEqual(memory.preferredFile(for: movie(["imdb": "tt222"])), second, "稀疏详情应保留已确认的其他编号")
+
+    let conflict = movie(["tmdb": "333", "imdb": "tt222"])
+    XCTAssertNil(memory.preferredFile(for: conflict))
+    XCTAssertTrue(memory.setPreferred(first, for: conflict))
+    XCTAssertEqual(memory.preferredFile(for: movie(["tmdb": "222"])), second)
+    XCTAssertNil(memory.preferredFile(for: movie(["imdb": "tt222"])), "有歧义的别名不能决定首选")
+    XCTAssertTrue(memory.setPreferred(nil, for: conflict))
+    XCTAssertEqual(memory.preferredFile(for: movie(["tmdb": "222"])), second)
 
     XCTAssertTrue(memory.setPreferred(first, for: movie(["tmdb": "333"])))
     XCTAssertTrue(memory.setPreferred(nil, for: movie(["tmdb": "222"])))
     XCTAssertNil(memory.preferredFile(for: movie(["tmdb": "222"])))
     XCTAssertEqual(memory.preferredFile(for: movie(["tmdb": "333"])), first, "只取消这一部")
+
+    func tmdb(_ imdb: String) -> LibraryItemExpectation {
+      LibraryItemExpectation(mediaType: "电影", externalIDs: ["tmdb": "444", "imdb": imdb], primarySource: "tmdb")
+    }
+    XCTAssertTrue(memory.setPreferred(first, for: tmdb("tt444")))
+    XCTAssertEqual(memory.preferredFile(for: tmdb("tt445")), first)
+    XCTAssertTrue(memory.setPreferred(second, for: tmdb("tt445")))
+    XCTAssertNil(memory.preferredFile(for: movie(["imdb": "tt444"])))
+    XCTAssertEqual(memory.preferredFile(for: movie(["imdb": "tt445"])), second)
   }
 }

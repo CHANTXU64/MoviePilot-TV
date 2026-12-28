@@ -109,7 +109,7 @@ enum VideoPlayerDefaults {
   /// 工具栏按钮：字幕、音轨和版本看片中途常换，和系统播放器的字幕、音频一样直接放工具栏，不进「…」菜单。
   static let barActionButtons: [VideoPlayerActionButton] = [.playPreviousItem, .playNextItem, .subtitles, .audio, .versions]
   static let menuActionButtons: [VideoPlayerActionButton] = [
-    .audioOffset, .subtitleOffset, .playbackSpeed, .pictureInPicture, .parts,
+    .audioOffset, .subtitleOffset, .playbackSpeed, .videoScale, .pictureInPicture, .parts,
   ].filter { VideoPlayerActionButton.supportedCases.contains($0) }
 }
 
@@ -311,6 +311,7 @@ final class MediaSession {
       // 只补资料和选集队列，保留播放器、轨道、偏移和分卷观察。
       playbackItem.baseItem = currentDescription()
       segments.refreshModes()
+      videoScale = session.rememberedVideoScale ?? videoScale
       updateQueue()
     }
     session.onInterruption = { [weak self] event in self?.presentInterruption(event) }
@@ -460,6 +461,15 @@ final class MediaSession {
 
   var videoSize: CGSize { playerAdapter.videoState.videoSize }
 
+  /// 画面比例。手动选过的按作品记住（剧集取整部剧），下一集和下次播放沿用。
+  private(set) var videoScale = VideoScale.original
+
+  func selectVideoScale(_ scale: VideoScale) {
+    guard !isStopped else { return }
+    videoScale = scale
+    session.rememberVideoScale(scale)
+  }
+
   // MARK: 生命周期
 
   /// 界面出现时调用：开始收播放器事件，再交给 `PlaybackSession` 起播。
@@ -555,6 +565,8 @@ final class MediaSession {
     item.versionID = session.playback.versionSource.id
     item.activePartIndex = session.playback.partIndex
     playbackItem = item
+    // 同一文件原位重试时不动，没写进记忆的选择（花絮、光盘副标题）也保留。
+    if previous == nil { videoScale = session.rememberedVideoScale ?? .original }
     segments.prepare(self)
 
     updateQueue()
@@ -700,6 +712,8 @@ final class MediaSession {
   func selectDiscTitle(_ id: Int) -> Bool {
     guard canControlPlayback, !isSeeking, session.selectDiscTitle(id) else { return false }
     playbackItem?.resetSubtitleSelection()
+    // 副标题里改的比例只在当时有效，回到正片恢复这部片的选择。
+    videoScale = session.rememberedVideoScale ?? .original
     embeddedChapters = nil
     pendingPlaybackStatus = nil
     playbackRequestStatus = .playing

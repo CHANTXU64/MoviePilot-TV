@@ -146,11 +146,14 @@ extension VideoPlayer {
 
         private struct PlayerContainerView: View {
 
+            @Environment(MediaSession.self)
+            private var mediaSession
+
             let player: (VideoLayout) -> AnyView
             let videoSize: () -> CGSize
 
             var body: some View {
-                VideoViewport(videoSize: videoSize) { videoLayout in
+                VideoViewport(videoSize: videoSize, scale: mediaSession.videoScale) { videoLayout in
                     player(videoLayout)
                 }
                 .allowsHitTesting(false)

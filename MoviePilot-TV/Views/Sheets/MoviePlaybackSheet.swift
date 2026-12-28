@@ -7,7 +7,7 @@ struct MoviePlaybackPanel {
   private(set) var options: [MovieFileOption] = []
   private var unreadServers: [String] = []
   private var partialServers: [String] = []
-  private(set) var preferred: ServerFileRef?
+  private(set) var preferred: MovieFilePreference?
   private var chosen: MovieFile?
   private var selections: [ServerFileRef: EpisodeFileSelection] = [:]
 
@@ -26,8 +26,15 @@ struct MoviePlaybackPanel {
     return chosen == nil && !noFiles
   }
   var missingPreferred: ServerFileRef? {
-    guard let preferred, !options.contains(where: { $0.id == preferred }) else { return nil }
-    return preferred
+    guard let preferred, !options.contains(where: \.file.isPreferred) else { return nil }
+    return preferred.file
+  }
+  var showsFileRow: Bool {
+    guard let current else { return false }
+    return options.count > 1 || current.file.isPreferred || missingPreferred != nil
+  }
+  var offersRetry: Bool {
+    isRefreshing || (!isLoading && (unreadMessage != nil || needsReselection || missingPreferred != nil))
   }
   var selection: EpisodeFileSelection? {
     guard let current, current.playbackRestriction == nil else { return nil }
@@ -93,9 +100,9 @@ struct MoviePlaybackPanel {
 
   mutating func setPreferred(_ file: MovieFile?, enabled: Bool) {
     if let file { chosen = file }
-    preferred = enabled ? file?.id : nil
+    preferred = enabled ? file?.preference : nil
     for index in options.indices {
-      options[index].file.isPreferred = preferred == options[index].id
+      options[index].file.isPreferred = preferred?.matches(options[index].file) == true
     }
   }
 }
@@ -115,8 +122,8 @@ struct MoviePlaybackSheet: View {
   /// 首屏「播放」现在会接着播。文件读出来之前按钮按它写。
   let resumes: Bool
   let loadFiles: () async -> MovieFileList?
-  /// nil 表示取消首选。返回 false 表示没存上。
-  let setPreferred: ((ServerFileRef?, ServerFileRef?) -> Bool)?
+  /// 传入新文件和确认时的首选。新文件为 nil 时取消首选。
+  let setPreferred: ((MovieFile?, MovieFilePreference?) -> Bool)?
   /// 文件没读出来时为 nil，按首屏「播放」播。
   let onPlay: (Choice?) -> Void
 
@@ -125,10 +132,10 @@ struct MoviePlaybackSheet: View {
   @State private var retry = 0
   private struct PreferenceChange {
     let option: MovieFileOption?
-    let previous: ServerFileRef?
+    let previous: MovieFilePreference?
     var isRemoval: Bool { option?.file.isPreferred ?? true }
     var description: String {
-      guard let option else { return previous.map { "“\($0.server)”上的首选文件当前不可用" } ?? "" }
+      guard let option else { return previous.map { "“\($0.file.server)”上的首选文件当前不可用" } ?? "" }
       return [option.title, option.detail].compactMap { $0 }.joined(separator: "\n")
     }
   }
@@ -174,7 +181,7 @@ struct MoviePlaybackSheet: View {
       problem = "播放文件已变化，请重新选择"
       return
     }
-    guard setPreferred(change.isRemoval ? nil : change.option?.id, change.previous) else {
+    guard setPreferred(change.isRemoval ? nil : change.option?.file, change.previous) else {
       problem = "未能保存首选文件，请重新读取后重试"
       return
     }
@@ -214,7 +221,7 @@ struct MoviePlaybackSheet: View {
           onPlay(panel.choice)
         }
         // 重读期间按钮不能消失，否则焦点会跳走。
-        if panel.isRefreshing || (!panel.isLoading && (panel.unreadMessage != nil || panel.needsReselection || problem != nil)) {
+        if panel.offersRetry || problem != nil {
           SheetActionButton(
             title: "重新读取", systemImage: AppSymbol.retry, loadingTitle: "读取中", isLoading: panel.isRefreshing
           ) {
@@ -237,12 +244,12 @@ struct MoviePlaybackSheet: View {
           }
         }
         .applySheetStyles()
-      } else if let current, options.count > 1 || current.file.isPreferred {
+      } else if let current, panel.showsFileRow {
         fileRow(current)
       }
       if let missing = panel.missingPreferred, setPreferred != nil {
         Button("取消“\(missing.server)”上不可用的首选文件") {
-          pending = PreferenceChange(option: nil, previous: missing)
+          pending = PreferenceChange(option: nil, previous: panel.preferred)
         }
         .applySheetStyles()
       }
@@ -287,10 +294,10 @@ struct MoviePlaybackSheet: View {
           title: "文件", value: current.file.id.server, detail: current.rowDetail(in: options),
           options: fileOptions, selection: Binding(get: { current.id }, set: choose))
       } else {
-        Text("首选文件").font(.caption).foregroundStyle(.secondary)
+        Text(current.file.isPreferred ? "首选文件" : current.title).font(.caption).foregroundStyle(.secondary)
         Spacer()
       }
-      if setPreferred != nil {
+      if setPreferred != nil, current.file.memoryOwner != nil {
         Button(current.file.isPreferred ? "取消首选" : "设为首选") {
           pending = PreferenceChange(option: current, previous: panel.preferred)
         }

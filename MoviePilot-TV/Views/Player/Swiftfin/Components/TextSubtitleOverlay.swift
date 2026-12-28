@@ -13,6 +13,7 @@
 // - 字幕来自 AetherEngine（`SubtitleSnapshot`），布局不再交给 MPVUI 的 `MPVTextSubtitleOverlay`：
 //   文字字幕默认放在画面底部居中，有对齐或 `\pos` 锚点时按锚点放；PGS 等图片字幕按引擎给的位置画在画面上。
 //   带锚点的长句在画面内换行，会越出画面时整块挪回画面里。排版拆成 `TextSubtitleLayer`，样式和字号由外面给。
+//   画面比例选「裁切填满」时，文字字幕留在看得见的画面里；图片字幕在各种比例下都放在原始比例时的位置。
 //   文字的颜色、粗斜体、下划线和删除线照片源，字体、字号、描边和背景跟系统字幕样式。
 //   自带样式由 ASSSubtitleLayer 单独绘制。
 //
@@ -116,16 +117,19 @@ struct TextSubtitleLayer: View {
         let pointSize = basePointSize * style.text.sizeScale.resolved(contentValue: nil)
 
         GeometryReader { geometry in
-            let frame = videoLayout.videoFrame(in: CGRect(origin: .zero, size: geometry.size))
+            let bounds = CGRect(origin: .zero, size: geometry.size)
+            let video = videoLayout.videoFrame(in: bounds)
+            let original = videoLayout.originalFrame(in: bounds)
+            let frame = videoLayout.visibleFrame(in: bounds)
 
             ZStack(alignment: .topLeading) {
                 ForEach(snapshot.images) { cue in
                     Image(decorative: cue.image, scale: 1)
                         .resizable()
-                        .frame(width: cue.frame.width * frame.width, height: cue.frame.height * frame.height)
+                        .frame(width: cue.frame.width * original.width, height: cue.frame.height * original.height)
                         .position(
-                            x: frame.minX + cue.frame.midX * frame.width,
-                            y: frame.minY + cue.frame.midY * frame.height
+                            x: original.minX + cue.frame.midX * original.width,
+                            y: original.minY + cue.frame.midY * original.height
                         )
                 }
 
@@ -144,7 +148,7 @@ struct TextSubtitleLayer: View {
                 ForEach(snapshot.texts.filter { $0.position != nil }) { cue in
                     if let position = cue.position {
                         PositionedCaptionLayout(
-                            anchor: CGPoint(x: frame.minX + position.x * frame.width, y: frame.minY + position.y * frame.height),
+                            anchor: CGPoint(x: video.minX + position.x * video.width, y: video.minY + position.y * video.height),
                             alignment: cue.alignment,
                             videoFrame: frame
                         ) {

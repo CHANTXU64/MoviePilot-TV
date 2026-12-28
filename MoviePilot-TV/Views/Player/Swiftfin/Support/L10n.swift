@@ -87,4 +87,5 @@ nonisolated enum L10n {
     static let unknown = "未知"
     static let unknownError = "未知错误"
     static let version = "版本"
+    static let videoScale = "画面比例"
 }

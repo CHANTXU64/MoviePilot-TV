@@ -240,6 +240,44 @@ final class PositionedSubtitleLayoutTests: XCTestCase {
       "\(message)：越出画面 \(bounds)", file: file, line: line)
   }
 
+  // MARK: 画面比例
+
+  /// 裁切填满时，普通对白和 `\pos` 落在被裁部分的对白都留在屏幕里。
+  func testTextSubtitlesStayOnScreenWhenThePictureIsCropped() throws {
+    let old = CGSize(width: 640, height: 480)
+    for position in [nil, CGPoint(x: 0.5, y: 0.97)] {
+      let cue = SubtitleSnapshot.TextCue(
+        id: 1, spans: [SubtitleSpan(text: Self.shortText)], alignment: 2, position: position)
+      let bounds = try render(SubtitleSnapshot(texts: [cue]), in: old, videoScale: .crop)
+      XCTAssertGreaterThan(bounds.minY, 900, "仍在屏幕底部")
+      XCTAssertLessThanOrEqual(bounds.maxY, Self.screen.height)
+      XCTAssertGreaterThan(bounds.height, Self.basePointSize, "整句都看得见")
+      XCTAssertEqual(bounds.midX, 960, accuracy: Self.tolerance)
+    }
+  }
+
+  /// 裁掉黑边的宽银幕片源配完整画布的图片字幕，两行各是一张图，都落在下黑边里。
+  func testImageSubtitleLinesKeepTheirPlacesInEveryScale() throws {
+    let context = try XCTUnwrap(
+      CGContext(
+        data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+    context.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+    let image = try XCTUnwrap(context.makeImage())
+    let scope = CGSize(width: 1920, height: 800)
+    let lines = [(1, 1.015), (2, 1.0875)].map { id, y in
+      SubtitleSnapshot.ImageCue(
+        id: id, image: image, frame: CGRect(x: 0.2, y: y, width: 0.6, height: 0.06), recognizedText: nil)
+    }
+    for scale in VideoScale.allCases {
+      let first = try render(SubtitleSnapshot(images: [lines[0]]), in: scope, videoScale: scale)
+      let second = try render(SubtitleSnapshot(images: [lines[1]]), in: scope, videoScale: scale)
+      XCTAssertEqual(first, CGRect(x: 384, y: 952, width: 1152, height: 48), "\(scale) 第一行")
+      XCTAssertEqual(second, CGRect(x: 384, y: 1010, width: 1152, height: 48), "\(scale) 第二行")
+    }
+  }
+
   /// 按播放界面的排版画一句带 `\pos` 的字幕（锚点按 1920×1080 画面给出），返回画出来的像素范围。
   private func render(
     _ text: String, alignment: Int, at anchor: CGPoint, sizeScale: CGFloat = 1
@@ -255,9 +293,15 @@ final class PositionedSubtitleLayoutTests: XCTestCase {
   ) throws -> CGRect {
     let cue = SubtitleSnapshot.TextCue(
       id: 1, spans: [SubtitleSpan(text: text)], alignment: alignment, position: normalized)
+    return try render(SubtitleSnapshot(texts: [cue]), in: video, sizeScale: sizeScale)
+  }
+
+  private func render(
+    _ snapshot: SubtitleSnapshot, in video: CGSize, videoScale: VideoScale = .original, sizeScale: CGFloat = 1
+  ) throws -> CGRect {
     let layer = TextSubtitleLayer(
-      snapshot: SubtitleSnapshot(texts: [cue]),
-      videoLayout: VideoPlayer.VideoLayout(videoSize: video, viewportSize: Self.screen),
+      snapshot: snapshot,
+      videoLayout: VideoPlayer.VideoLayout(videoSize: video, viewportSize: Self.screen, scale: videoScale),
       style: Self.captionStyle(sizeScale: sizeScale),
       basePointSize: Self.basePointSize
     )

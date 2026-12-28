@@ -1134,9 +1134,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 首屏「播放」播哪一份、显示谁的进度，规则见 `MovieFile.defaultIndex`。读不到时为 nil，按原入口照常播。
   /// 缺少分段时长时仍可继续观看，只省略进度条。
   func movieSelection(for target: PlaybackTarget) async -> MoviePlayDecision? {
-    let list = await readMovieFiles(target, othersWait: Self.otherServersWait) { file, _, _ in
-      MovieFileOption(file: file, details: nil)
-    }
+    let list = await readMovieFiles(target, othersWait: Self.otherServersWait)
     guard let files = list?.options.map(\.file) else { return nil }
     guard let index = MovieFile.defaultIndex(in: files) else { return nil }
     let file = files[index]
@@ -1170,7 +1168,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 各台同时读，按目录顺序列出。第一台给出文件后，其他服务器再等 `othersWait`，首选所在的服务器可用完剩余时间。
   private func readMovieFiles(
     _ target: PlaybackTarget, othersWait: Duration,
-    _ body: @escaping @MainActor (MovieFile, PlaybackServer, any MediaServerConnection) async throws -> MovieFileOption
+    details: (@MainActor (MovieFile, PlaybackServer, any MediaServerConnection) async throws -> MovieFileOption)? = nil
   ) async -> MovieFileList? {
     guard scope.canContinue, allowsPlayback else { return nil }
     await reporter.waitForQueued(atMost: Self.pendingReportWait)
@@ -1181,32 +1179,48 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       guard !lookup.servers.isEmpty else { return nil }
       let firstFiles = SharedResult<Void>()
       var pending = lookup.servers.count
+      // 文件列表在连接核对通过后即可使用。每份详情独立补齐，截止时保留已完成的部分。
+      var discovered: [PlaybackServer.Destination: MovieFileList.ServerRead] = [:]
       let reads = lookup.servers.map { server in
         SharedAttempt<MovieFileList.ServerRead> { _ in
           defer {
             pending -= 1
             if pending == 0, firstFiles.result == nil { firstFiles.complete(with: .success(())) }
           }
-          let result = try await self.serverPool.withConnection(to: server) { connection in
+          let (result, connection) = try await self.serverPool.withConnection(to: server) { connection in
             let found = try await self.libraryItems(lookup, catalog: catalog, includingMediaSources: true, on: connection)
-            let copies = MovieFile.copies(in: found.items, preferredID: server.name == preferred?.server ? preferred?.itemID : nil)
-            let items = try await read.includingParts(copies, on: connection)
-            let options = try await withThrowingTaskGroup(of: (Int, MovieFileOption).self) { group in
-              for (index, item) in items.enumerated() {
-                let id = ServerFileRef(server: server.name, itemID: item.id)
-                let verified = lookup.expected.map { !$0.externalIDs.isEmpty && $0.accepts(item, strict: true) } ?? false
-                let file = MovieFile(id: id, destination: server.destination, item: item, requiresExternalMatch: verified)
-                group.addTask { (index, try await body(file, server, connection)) }
-              }
-              var files: [Int: MovieFileOption] = [:]
-              for try await (index, file) in group { files[index] = file }
-              return items.indices.compactMap { files[$0] }
+            let saved = preferred?.file.server == server.name ? preferred : nil
+            var owner: FileMemoryOwner?
+            if !found.items.isEmpty, details != nil || saved?.owner != nil {
+              owner = try await self.serverPool.memoryOwner(
+                for: server, on: connection, restoring: [saved?.owner].compactMap { $0 })
             }
-            return MovieFileList.ServerRead(
+            let preferredID = saved?.owner?.matches(owner) == true ? saved?.file.itemID : nil
+            let copies = MovieFile.copies(in: found.items, preferredID: preferredID)
+            let items = try await read.includingParts(copies, on: connection)
+            let options = items.map { item in
+              let id = ServerFileRef(server: server.name, itemID: item.id)
+              let verified = lookup.expected.map { !$0.externalIDs.isEmpty && $0.accepts(item, strict: true) } ?? false
+              let file = MovieFile(
+                id: id, destination: server.destination, item: item, memoryOwner: owner, requiresExternalMatch: verified)
+              return MovieFileOption(file: file, details: nil)
+            }
+            let result = MovieFileList.ServerRead(
               name: server.name, destination: server.destination, options: options, incomplete: found.incomplete)
+            return (result, connection)
           }
           if !result.options.isEmpty, firstFiles.result == nil { firstFiles.complete(with: .success(())) }
-          return result
+          guard let details, !result.options.isEmpty else { return result }
+          discovered[server.destination] = result
+          try await withThrowingTaskGroup(of: (Int, MovieFileOption).self) { group in
+            for (index, option) in result.options.enumerated() {
+              group.addTask { (index, try await details(option.file, server, connection)) }
+            }
+            for try await (index, option) in group {
+              discovered[server.destination]?.options[index] = option
+            }
+          }
+          return discovered.removeValue(forKey: server.destination) ?? result
         }
       }
       defer { reads.forEach { $0.task.cancel() } }
@@ -1217,7 +1231,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           for attempt in reads { _ = try? await attempt.completion.wait() }
           return true
         }
-        if let index = lookup.servers.firstIndex(where: { $0.name == preferred?.server }) {
+        if let index = lookup.servers.firstIndex(where: { $0.name == preferred?.file.server }) {
           _ = try? await reads[index].completion.wait()
         }
         return true
@@ -1230,6 +1244,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           try PlaybackServerPool.rethrowIfInterrupted(error)
           Logger.warning("[Playback] 读电影文件失败（\(server.name)）：\(PlaybackError.message(for: error))")
         case nil:
+          if let partial = discovered[server.destination] { return partial }
           Logger.info("[Playback] “\(server.name)”还没读完，这次不列出它的文件")
         }
         return .init(name: server.name, destination: server.destination, options: [], incomplete: true)
@@ -1520,8 +1535,15 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           to: server, certificateFailures: &certificateFailures
         ) { connection in
           try await request.waitForRequiredItem(on: server, scope: self.scope)
-          let items = try await self.libraryItems(
-            itemID, expected: expected, owner: owner, catalog: catalog, origin: target.libraryOrigin, on: connection).items
+          let items: [ServerMediaItem]
+          if let movie = target.movieFile {
+            // 作品搜索可能只列出别的副本。指定文件只在原目标上按其 ID 复核。
+            let fresh = try await self.serverPool.currentItem(movie.file.itemID, on: connection)
+            items = [fresh].compactMap { $0 }
+          } else {
+            items = try await self.libraryItems(
+              itemID, expected: expected, owner: owner, catalog: catalog, origin: target.libraryOrigin, on: connection).items
+          }
           try self.scope.check()
           if expected?.kind == .movie {
             let result = try await self.prepareMovie(
@@ -1577,7 +1599,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     var firstError: Error?
     for item in items where seen.insert(item.id).inserted {
       if let movie = target.movieFile {
-        guard item.id == movie.file.itemID,
+        guard item.id == movie.file.itemID, item.kind == .movie, item.hasFile,
           movie.expected.accepts(item, strict: movie.requiresExternalMatch) else { continue }
       }
       do {
