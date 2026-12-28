@@ -379,6 +379,75 @@ final class PlaybackServerPool {
       [server.name, target.server.type, config?.username ?? ""] + (config?.candidateBaseURLs.map(\.absoluteString) ?? []))
   }
 
+  // MARK: 电影和单集的首选文件归属
+
+  private func cachedLibraryInstances(for key: MediaLibraryServer) -> Set<String> {
+    let libraries = scope.apiService?.sessionScope.mediaServerLibrariesCache.cachedValue(for: key, allowExpired: true) ?? []
+    let ids = Set(libraries.compactMap { $0.serverID?.nilIfBlank })
+    return Set(ids.map { LibraryRecognitionHistory.digest([$0]) })
+  }
+
+  func presentedInstance(for server: PlaybackServer) -> String? {
+    guard server.access == .moviePilot else { return nil }
+    let known = cachedLibraryInstances(for: .init(name: server.name, destination: server.destination))
+    return known.count == 1 ? known.first : nil
+  }
+
+  func memoryUser(on connection: any MediaServerConnection) -> String? {
+    guard connection.delegatedAuthorization == nil, connection.usesUserData else { return nil }
+    return connection.userID.nilIfBlank
+  }
+
+  func memoryOwner(
+    for server: PlaybackServer, on connection: any MediaServerConnection,
+    restoring records: [FileMemoryOwner] = [], presentedInstance: String? = nil
+  ) async throws -> FileMemoryOwner? {
+    guard let namespace = recognitionNamespace(for: .init(name: server.name, destination: server.destination)),
+      let user = memoryUser(on: connection) else { return nil }
+    var identity = [namespace, server.type, user, connection.serverID ?? ""]
+    var instance: String?
+    if let mp = connection as? MoviePilotServerConnection {
+      identity.append("mp")
+      if mp.client.requiresPersonalBinding {
+        guard let status = await scope.personalBindingStatus(for: server),
+          status == .bound || status == .unbound, let binding = scope.latestBinding(for: server.name)
+        else { return nil }
+        identity += [status.rawValue, binding.remote_username ?? "", String(binding.updated_at ?? 0)]
+      }
+      let key = MediaLibraryServer(name: server.name, destination: server.destination)
+      guard let api = scope.apiService else { throw CancellationError() }
+      let cache = api.sessionScope.mediaServerLibrariesCache
+      // 只有面板或已有记忆核实过实例、且库列表已清空时才补读。正常过期不增加请求。
+      if cache.cachedValue(for: key, allowExpired: true) == nil, api.canBrowseLibrary(on: key) {
+        let owner = LibraryRecognitionHistory.digest(identity)
+        if presentedInstance != nil || records.contains(where: { $0.key == owner && $0.instance != nil }) {
+          _ = await PlaybackMetadataLookup.withinTimeout(.seconds(MediaServerHTTP.quickTimeout)) {
+            try? await api.fetchMediaServerLibraries(server: key)
+          }
+        }
+      }
+      let known = cachedLibraryInstances(for: key)
+      guard known.count <= 1 else { return nil }
+      instance = known.first
+    } else {
+      identity.append("direct")
+    }
+    try scope.check()
+    try checkDestination(server.destination)
+    return .init(key: LibraryRecognitionHistory.digest(identity), instance: instance)
+  }
+
+  func currentItem(
+    _ id: String, on connection: any MediaServerConnection
+  ) async throws -> ServerMediaItem? {
+    if let mp = connection as? MoviePilotServerConnection {
+      return try await mp.client.detail(id, forceRefresh: true)?.item()
+    }
+    return try await connection.item(id: id, timeout: MediaServerHTTP.quickTimeout)
+  }
+
+  // MARK: 服务器目录
+
   func isCurrent(_ destination: PlaybackServer.Destination) -> Bool {
     scope.catalog?.servers.contains { $0.destination == destination } == true
   }

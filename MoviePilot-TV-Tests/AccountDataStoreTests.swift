@@ -1196,7 +1196,7 @@ final class AccountDataStoreTests: XCTestCase {
     settings.reloadPlaybackSettings()
     let memory = MovieFileMemory(data: api.accountData)
     let movie = LibraryItemExpectation(mediaType: "电影", externalIDs: ["tmdb": "222"])
-    let file = ServerFileRef(server: "mp", itemID: "m1")
+    let file = MovieFilePreference(file: .init(server: "mp", itemID: "m1"), owner: .init(key: "owner", instance: nil))
     XCTAssertTrue(memory.setPreferred(file, for: movie))
     let snapshot = api.sessionSnapshot()
     defaults.refusedRemoval = AccountPreferenceID.movieFileMemory.storageKey(profileKey: try XCTUnwrap(api.profileKey))
@@ -1231,7 +1231,8 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertEqual(memory.records(for: 100), [choice])
     let movies = MovieFileMemory(data: account)
     let movie = LibraryItemExpectation(mediaType: "电影", externalIDs: ["tmdb": "222"])
-    XCTAssertTrue(movies.setPreferred(ServerFileRef(server: "mp", itemID: "m1"), for: movie))
+    let preferred = MovieFilePreference(file: .init(server: "mp", itemID: "m1"), owner: .init(key: "owner", instance: nil))
+    XCTAssertTrue(movies.setPreferred(preferred, for: movie))
     var changed: [Int] = []
     let observer = api.sessionScope.playbackCoordinator.continuationInvalidations.sink { changed.append($0.series) }
     defer { observer.cancel() }

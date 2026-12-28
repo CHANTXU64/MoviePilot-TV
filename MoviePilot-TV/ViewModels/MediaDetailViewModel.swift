@@ -2371,7 +2371,7 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   /// 只有可识别的电影才能保存首选。确认期间首选已被改动时不能覆盖另一份文件。
-  var movieFilePreferenceWriter: ((ServerFileRef?, ServerFileRef?) -> Bool)? {
+  var movieFilePreferenceWriter: ((MovieFile?, MovieFilePreference?) -> Bool)? {
     guard case .libraryItem(_, let expected, _, _) = inAppPlaybackTarget,
       expected.kind == .movie, !expected.externalIDs.isEmpty, apiService.accountData.hasPreferenceAccount
     else { return nil }
@@ -2379,7 +2379,10 @@ class MediaDetailViewModel: ObservableObject {
       guard let self, self.inAppPlaybackTarget == target else { return false }
       let memory = MovieFileMemory(data: self.apiService.accountData)
       guard memory.preferredFile(for: expected) == previous else { return false }
-      return memory.setPreferred(file, for: expected)
+      guard let file else { return memory.setPreferred(nil, for: expected) }
+      guard let preference = file.preference,
+        self.apiService.sessionScope.playbackCoordinator.isCurrentDestination(file.destination) else { return false }
+      return memory.setPreferred(preference, for: expected)
     }
   }
 
