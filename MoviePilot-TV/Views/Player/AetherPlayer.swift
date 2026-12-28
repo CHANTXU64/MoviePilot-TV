@@ -832,6 +832,23 @@ final class AetherPlayer {
 
   var isBuffering: Bool { isBufferingForTesting ?? engine?.isBuffering ?? false }
 
+  /// 引擎自己取流时平常存着 8 到 16 MiB，不到这么多就是数据没跟上。
+  private static let shortSourceBytes = 1 << 20
+  /// 停下来缓冲时，片源的数据是不是还没到。读不出来的片源（如引擎直接读的光盘镜像）按没缺算。
+  var isShortOfSourceData: Bool {
+    #if TESTING
+      if let isShortOfSourceDataForTesting { return isShortOfSourceDataForTesting }
+    #endif
+    if let reader = active.videoReader { return reader.isShortOfData }
+    // 远程 HLS 由 AVPlayer 直接取流，停下来就是缺数据。
+    if active.videoRoute == .remoteBypass { return true }
+    guard let ahead = engine?.liveTelemetry?.readerWindowAheadBytes else { return false }
+    return ahead < Self.shortSourceBytes
+  }
+  #if TESTING
+    @ObservationIgnored var isShortOfSourceDataForTesting: Bool?
+  #endif
+
   struct PreviewFrame {
     let image: CGImage
     let validRange: Range<Double>?

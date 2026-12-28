@@ -200,6 +200,13 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
       return (bytesReceived, Double(bytesReceived - lastSample.bytes) * 8 / elapsed / 1_000_000)
     }
   }
+  /// 请求已经发出，收到的字节都被取走，后面的还没到。放不动而积压时缓冲不会是空的。
+  var isShortOfData: Bool {
+    condition.withLock {
+      guard case .reading = state, error == nil else { return false }
+      return buffer.isEmpty && position != length
+    }
+  }
   private var condition: NSCondition { source.condition }
   let discImageProbeEnabled: Bool
   private let boundsInitialFetch: Bool
