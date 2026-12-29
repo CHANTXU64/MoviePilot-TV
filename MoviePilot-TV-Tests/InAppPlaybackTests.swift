@@ -36365,6 +36365,45 @@ extension PlaybackCoordinatorTests {
     }
   }
 
+  func testTrialReminderWithdrawsDuringAccountVerificationEvenBetweenPresses() async throws {
+    for inGrace in [false, true] {
+      PlaybackURLProtocol.stub.reset()
+      let (screen, container) = try await trialScreen()
+      let api = try XCTUnwrap(screen.session.scope.apiService)
+      let reminder = screen.trialReminder
+      skipClock(screen, 721)
+      try await waitUntil { reminder.visibleOffer != nil }
+      let offer = try XCTUnwrap(reminder.visibleOffer)
+      let now = ContinuousClock.now
+      if inGrace { reminder.countdownDidEnd(at: now) }
+      container.handlePlayPauseBegan(at: now)
+      container.handlePlayPauseEnded(at: now + .milliseconds(50))
+      XCTAssertTrue(container.isHandlingPlayPause)
+
+      let user = try XCTUnwrap(api.currentUser?.withoutPersistedAccessToken().withRestoredAccessToken("renewed"))
+      api.authenticationRetryDelaysForTesting = []
+      api.fixtureManager.replaceSession(
+        baseURL: api.baseURL, token: user.access_token, currentUser: user, username: "admin", password: nil,
+        persist: false, source: .renewal, check: AccountCheck(owner: .unavailable, settings: api.settings))
+      XCTAssertTrue(screen.session.scope.isActive)
+      XCTAssertTrue(api.session.ownership.pending)
+      XCTAssertNil(reminder.visibleOffer)
+      XCTAssertNil(reminder.offer(at: now + .milliseconds(100)))
+      container.handlePlayPauseBegan(at: now + .milliseconds(150))
+      container.handlePlayPauseEnded(at: now + .milliseconds(200))
+      XCTAssertNil(reminder.editing)
+      XCTAssertEqual(screen.playbackRequestStatus, .paused, "快捷键撤销后按普通单击处理")
+
+      try api.fixtureManager.acceptProbe(
+        from: api, credential: api.session.credentialID, user: api.currentUser,
+        check: AccountCheck(owner: .denied(403), settings: api.settings))
+      reminder.countdownDidEnd()
+      XCTAssertEqual(
+        api.sessionScope.episodeTrial.remindsSubscription(episodeKey: offer.episodeKey, seasonKey: offer.seasonKey),
+        !inGrace, "只有正常结束的倒计时才算已提醒")
+    }
+  }
+
   func testTrialReminderSinglePressStillPauses() async throws {
     let (screen, container) = try await trialScreen()
     skipClock(screen, 721)

@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Observation
 import SwiftUI
@@ -51,6 +52,7 @@ final class TrialSubscribeReminder {
   @ObservationIgnored private var episodeKey: String?
   @ObservationIgnored private var checkTask: Task<Void, Never>?
   @ObservationIgnored private var countdownTask: Task<Void, Never>?
+  @ObservationIgnored private var accountChanges: AnyCancellable?
 
   /// 播放器现在能不能显示提示，由 `TrialSubscribeHint` 写入。
   @ObservationIgnored var canDisplay = false {
@@ -79,11 +81,9 @@ final class TrialSubscribeReminder {
   private func reset() {
     checkTask?.cancel()
     checkTask = nil
-    countdownTask?.cancel()
-    countdownTask = nil
     episodeKey = nil
     editing = nil
-    phase = .waiting
+    dismissOffer(.waiting)
   }
 
   private static func keys(of session: PlaybackSession) -> (episode: String, season: String)? {
@@ -174,16 +174,25 @@ final class TrialSubscribeReminder {
         api.sessionScope.episodeTrial.remindsSubscription(episodeKey: offer.episodeKey, seasonKey: offer.seasonKey)
       else { return }
       phase = .showing(offer)
+      // 同账号换票不结束播放，但归属待核对时要同时撤掉提示和双击宽限。
+      accountChanges = api.automaticWriteConditionsChanged.sink { [weak self, weak api] in
+        if api?.session.canMaintainAccount != true { self?.dismissOffer(.finished) }
+      }
       countdownTask = Task { [weak self] in
         do { try await Task.sleep(for: .seconds(Self.countdownSeconds)) } catch { return }
         self?.countdownDidEnd()
       }
     case .showing(let offer) where !canDisplay:
-      countdownTask?.cancel()
-      countdownTask = nil
-      phase = .ready(offer)
+      dismissOffer(.ready(offer))
     default: break
     }
+  }
+
+  private func dismissOffer(_ next: Phase) {
+    countdownTask?.cancel()
+    countdownTask = nil
+    accountChanges = nil
+    phase = next
   }
 
   func countdownDidEnd(at now: ContinuousClock.Instant = .now) {
@@ -226,9 +235,7 @@ final class TrialSubscribeReminder {
   /// 暂停并打开订阅面板。打开过就算提醒过，关掉面板不再提醒。
   func perform(_ offer: Offer) {
     guard accepts(offer), let screen else { return }
-    countdownTask?.cancel()
-    countdownTask = nil
-    phase = .finished
+    dismissOffer(.finished)
     markReminded(offer)
     // 先记下面板再暂停：控制条据此知道这次暂停不用露出来。
     editing = offer

@@ -77,6 +77,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       let result = await service.refresh(request)
       XCTAssertEqual(result, EpisodeTrialService.untrackable)
       XCTAssertTrue(service.credentials.isEmpty)
+      XCTAssertFalse(service.remindsSubscription(episodeKey: request.key, seasonKey: request.seasonKey))
     }
   }
 
@@ -928,6 +929,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       backend.finishSearch(submitted: true, recordsHistory: false)
       let ended = await service.refresh(request)
       XCTAssertEqual(ended, EpisodeTrialService.untrackable)
+      XCTAssertTrue(service.remindsSubscription(episodeKey: request.key, seasonKey: request.seasonKey))
     }
   }
 
@@ -1350,6 +1352,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       let start = await service.start(request)
       XCTAssertEqual(start, .downloading(progress: 30))
       XCTAssertFalse(backend.mutations.contains("POST subscribe"))
+      XCTAssertTrue(service.remindsSubscription(episodeKey: request.key, seasonKey: request.seasonKey))
     }
   }
 
@@ -1371,6 +1374,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       page.cancel()
       await page.value
       XCTAssertEqual(service.progress[request.key], .downloading(progress: 30))
+      XCTAssertFalse(service.remindsSubscription(episodeKey: request.key, seasonKey: request.seasonKey))
 
       backend.finishDownload("earlier-hash")
       let waiting = await service.refresh(request)
@@ -1930,6 +1934,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       let ended = await service.refresh(request)
       XCTAssertEqual(ended, EpisodeTrialService.removedElsewhere)
       XCTAssertTrue(service.credentials.isEmpty)
+      XCTAssertFalse(service.remindsSubscription(episodeKey: request.key, seasonKey: request.seasonKey))
     }
   }
 
@@ -1940,6 +1945,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       backend.deleteElsewhere(81)
       let downloading = await service.refresh(request)
       XCTAssertEqual(downloading, .downloading(progress: 42))
+      XCTAssertTrue(service.remindsSubscription(episodeKey: request.key, seasonKey: request.seasonKey))
     }
   }
 
@@ -3600,6 +3606,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       XCTAssertEqual(ended, EpisodeTrialService.batchLost)
       XCTAssertEqual(backend.mutations.last, "DELETE subscribe/81")
       XCTAssertTrue(service.credentials.isEmpty)
+      XCTAssertFalse(service.remindsSubscription(episodeKey: request.key, seasonKey: request.seasonKey))
     }
   }
 

@@ -554,6 +554,11 @@ final class EpisodeTrialService: ObservableObject {
 
   // MARK: - 播放中提醒订阅
 
+  /// 搜索确认提交或拿到下载回执后才记下这一集。仅为核对下载历史而保留的跟踪不算。
+  private func rememberTrial(_ target: EpisodeTrialTarget) {
+    updateReminder(seasonKey: target.seasonKey) { $0.episodeKeys.insert(target.episodeKey) }
+  }
+
   /// 正在播的这一集是不是本机试看来的，并且这一季还没提醒过订阅。
   func remindsSubscription(episodeKey: String, seasonKey: String) -> Bool {
     reminders.contains { $0.seasonKey == seasonKey && !$0.isDone && $0.episodeKeys.contains(episodeKey) } && canMaintain
@@ -1381,6 +1386,7 @@ final class EpisodeTrialService: ObservableObject {
     }
     try operation.check()
     try remove(credential, following: submitted == false ? Self.removedElsewhere : Self.untrackable)
+    if submitted == true { rememberTrial(credential.target) }
     return .ended(submitted == true ? .downloading(progress: nil) : .submissionUnconfirmed)
   }
 
@@ -1615,6 +1621,7 @@ final class EpisodeTrialService: ObservableObject {
     let submitted = (batch?.submittedCount ?? 0) > 0
     let missingRecord = submitted ? Self.untrackable : (batchLost ? outcome ?? Self.batchLost : nil)
     try remove(credential, following: missingRecord)
+    if submitted { rememberTrial(credential.target) }
     NotificationCenter.default.post(name: .subscriptionDidUpdate, object: nil)
     if submitted { return .ended(.downloading(progress: nil)) }
     if batchLost { return .ended(.submissionUnconfirmed) }
@@ -1726,12 +1733,7 @@ final class EpisodeTrialService: ObservableObject {
     let saved = try encoder.encode(updated)
     try accountData.writeTrialState(
       credentials: saved, downloads: downloads, for: openedAccount, policy: .maintenance)
-    if let next {
-      observations = next
-      for target in next.values.filter(\.isOwnTrial).map(\.target) {
-        updateReminder(seasonKey: target.seasonKey) { $0.episodeKeys.insert(target.episodeKey) }
-      }
-    }
+    if let next { observations = next }
     if credentials != updated { credentials = updated }
     scheduleDrive()
   }
@@ -1765,6 +1767,9 @@ final class EpisodeTrialService: ObservableObject {
       try persist(credentials, observations: next)
     } else {
       observations[key] = observation
+    }
+    if let observation, observation.isOwnTrial, observation.receipt != nil {
+      rememberTrial(observation.target)
     }
   }
 
