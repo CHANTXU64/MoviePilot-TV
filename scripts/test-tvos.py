@@ -559,25 +559,26 @@ def run_on_simulator(args, runtime, device, result_path, derived_path, packages_
             "-destination", f"platform=tvOS Simulator,id={simulator}",
             "CODE_SIGNING_ALLOWED=YES", "CODE_SIGN_IDENTITY=-", "-skipPackagePluginValidation",
         ]
+        source_packages = derived_path / "SourcePackages"
+        binary_packages = derived_path / "BinaryPackages"
         common = [*base, "-derivedDataPath", str(derived_path), *package_flags(packages_dir)]
         # Share checkouts but keep Debug and Testing build databases separate
         # so switching configurations doesn't invalidate package modules.
         debug_derived = derived_path.with_name(derived_path.name + "-debug")
         debug = [*base, "-derivedDataPath", str(debug_derived), *(
             package_flags(packages_dir) if packages_dir is not None
-            else ["-clonedSourcePackagesDirPath", str(derived_path / "SourcePackages")])]
+            else ["-clonedSourcePackagesDirPath", str(source_packages)])]
 
         def build(action, configuration, output, flags):
             command = ["xcodebuild", action, "-configuration", configuration]
             with phase_slot(command, gate, prefix):
                 engine = workspace = None
-                checkouts = derived_path / "SourcePackages"
                 if not args.full and not args.include_backend_tests and (REPO / "MoviePilot-TV.xcodeproj").exists():
                     import tvos_engine_cache
                     try:
                         engine = tvos_engine_cache.prepare(REPO, RUNNER_CACHE / "engines", configuration)
                         if engine:
-                            workspace = engine.workspace(REPO, output, checkouts)
+                            workspace = engine.workspace(REPO, output, source_packages, binary_packages)
                     except (OSError, ValueError, KeyError, subprocess.CalledProcessError):
                         engine = None
                         emit("无法确认本机引擎缓存，使用源码构建。")
@@ -586,11 +587,11 @@ def run_on_simulator(args, runtime, device, result_path, derived_path, packages_
                     # SwiftPM removes overridden source checkouts. Keep those used by
                     # native builds intact when only one configuration has a binary.
                     flags[:] = ["-workspace", str(workspace), *base[2:], "-derivedDataPath", str(output),
-                                *package_flags(derived_path / "BinaryPackages")]
+                                *package_flags(binary_packages)]
                 run([*command, *flags], gate=gate, prefix=prefix)
                 if engine and not workspace:
                     try:
-                        engine.publish(output, checkouts)
+                        engine.publish(output, source_packages)
                     except (OSError, subprocess.CalledProcessError):
                         emit("本次未生成可复用的引擎缓存，保留源码构建结果。")
 

@@ -105,21 +105,24 @@ class EngineCache:
         self.mirror = mirror
         self.configuration = configuration
 
-    def complete(self):
-        xcframework = self.root / "AetherEngine.xcframework"
+    def complete(self, root=None):
+        root = self.root if root is None else root
+        xcframework = root / "AetherEngine.xcframework"
         framework = xcframework / "tvos-arm64-simulator/AetherEngine.framework"
-        files = (self.root / "Sources/EngineLinkage/Linkage.swift", xcframework / "Info.plist",
+        files = (root / "Package.swift", root / "Sources/EngineLinkage/Linkage.swift", xcframework / "Info.plist",
                  framework / "Info.plist", framework / ENGINE, framework / BUNDLE / "silent-atmos.mp4",
                  framework / BUNDLE / "Info.plist", framework / BUNDLE / "PrivacyInfo.xcprivacy",
                  framework / "Modules/AetherEngine.swiftmodule/arm64-apple-tvos-simulator.swiftmodule")
         return (all(path.is_file() and path.stat().st_size for path in files)
-                and (self.root / "Package.swift").read_text() == self.package)
+                and (root / "Package.swift").read_bytes() == self.package.encode())
 
-    def workspace(self, repo, derived, packages):
+    def workspace(self, repo, derived, source_packages, binary_packages):
         # Once a tree has a native source build, leave that incremental graph alone.
         if (derived / "Build/Products" / (self.configuration + "-appletvsimulator") / "AetherEngine.o").exists():
             return None
-        if not self.complete() or not matching_checkouts(packages, allow_missing=True):
+        # Respect local source edits and validate the checkouts Xcode will actually link.
+        if not self.complete() or not all(matching_checkouts(path, allow_missing=True)
+                                          for path in (source_packages, binary_packages)):
             return None
         workspace = derived / "MoviePilotLocal.xcworkspace"
         lock = workspace / LOCKFILE
@@ -135,7 +138,7 @@ class EngineCache:
         return workspace
 
     def publish(self, derived, packages):
-        if self.root.exists():
+        if self.complete():
             return
         products = derived / "Build/Products" / (self.configuration + "-appletvsimulator")
         if not (products / "AetherEngine.o").is_file():
@@ -169,4 +172,10 @@ class EngineCache:
                       str(products / "AetherEngine.o"), "-o", str(framework / ENGINE))
             read_tool("xcodebuild", "-create-xcframework", "-allow-internal-distribution",
                       "-framework", str(framework), "-output", str(stage / "AetherEngine.xcframework"))
+            # The runner holds the compile lock. Only retire a broken entry once
+            # its replacement has passed the same checks used by readers.
+            if not self.complete(stage):
+                raise OSError("新生成的引擎缓存不完整")
+            if self.root.exists():
+                self.root.rename(Path(tmp) / "incomplete")
             stage.rename(self.root)

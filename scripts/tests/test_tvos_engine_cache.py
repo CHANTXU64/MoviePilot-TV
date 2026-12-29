@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -38,16 +39,20 @@ class EngineCacheTests(unittest.TestCase):
         self.output = self.repo / "test build"
         self.products = self.output / "Build/Products/Testing-appletvsimulator"
         self.packages = self.output / "SourcePackages"
+        self.binary_packages = self.output / "BinaryPackages"
         for mock in (patch.dict(os.environ, {}, clear=True), patch.object(engine.platform, "machine", return_value="arm64"),
                      patch.object(engine, "read_tool", side_effect=self.tool)):
             mock.start()
             self.addCleanup(mock.stop)
         self.sdk = "sdk-1"
         self.dirty = False
+        self.wrong_revision = False
         self.fail_link = False
 
     def tool(self, *cmd):
         if cmd[0] == "git" and cmd[-1] == "HEAD":
+            if self.wrong_revision:
+                return "different-revision"
             return engine.REVISIONS[Path(cmd[3]).name.lower()]
         if cmd[-1] == "--porcelain":
             return "M Package.swift" if self.dirty else ""
@@ -78,9 +83,9 @@ class EngineCacheTests(unittest.TestCase):
         cache = engine.prepare(self.repo, self.cache, "Testing")
         self.source_build()
         cache.publish(self.output, self.packages)
-        self.assertIsNone(cache.workspace(self.repo, self.output, self.packages))
+        self.assertIsNone(cache.workspace(self.repo, self.output, self.packages, self.binary_packages))
         cold = self.repo / "new build"
-        workspace = cache.workspace(self.repo, cold, self.packages)
+        workspace = cache.workspace(self.repo, cold, self.packages, self.binary_packages)
         lock = workspace / engine.LOCKFILE
         self.assertEqual(lock.read_bytes(), self.pins.read_bytes())
         self.assertEqual((lock.parent / "configuration/mirrors.json").read_bytes(), self.mirror.read_bytes())
@@ -89,10 +94,69 @@ class EngineCacheTests(unittest.TestCase):
                          ["absolute:" + str(self.project), "absolute:" + str(cache.root)])
         (self.packages / "checkouts/FFmpegBuild").mkdir(parents=True)
         self.dirty = True
-        self.assertIsNone(cache.workspace(self.repo, cold, self.packages))
-        self.dirty = False
-        next(cache.root.rglob("silent-atmos.mp4")).unlink()
-        self.assertIsNone(cache.workspace(self.repo, cold, self.packages))
+        self.assertIsNone(cache.workspace(self.repo, cold, self.packages, self.binary_packages))
+
+    def test_runner_checks_the_binary_packages_passed_to_xcode(self):
+        runner_spec = importlib.util.spec_from_file_location("runner", SCRIPT.with_name("test-tvos.py"))
+        runner = importlib.util.module_from_spec(runner_spec)
+        runner_spec.loader.exec_module(runner)
+        runner.REPO = self.repo
+        runner.RUNNER_CACHE = self.repo / "cache"
+        runner.DEFAULT_CACHE = self.repo
+        cache = engine.prepare(self.repo, runner.RUNNER_CACHE / "engines", "Testing")
+        self.source_build()
+        cache.publish(self.output, self.packages)
+
+        def run(command, **kwargs):
+            if command[:3] == ["xcrun", "simctl", "list"]:
+                return json.dumps({"runtimes": [dict(identifier="sim.tvOS-27-3", version="27.3", isAvailable=True,
+                    supportedDeviceTypes=[dict(productFamily="Apple TV", name="Apple TV", identifier="tv")])]})
+            if command[:3] == ["xcrun", "simctl", "create"]:
+                return "11111111-22AA-4333-8444-555555555555"
+            if command[0] == "xcodebuild":
+                builds.append(command)
+
+        with patch.dict(sys.modules, tvos_engine_cache=engine), patch.object(runner, "run", side_effect=run):
+            for state in ("missing", "dirty", "wrong", "clean"):
+                with self.subTest(state=state):
+                    builds = []
+                    self.dirty = state == "dirty"
+                    self.wrong_revision = state == "wrong"
+                    self.assertEqual(runner.main(["--only-testing", "Suite"]), 0)
+                    self.assertEqual([cmd[1] for cmd in builds], ["build-for-testing", "test-without-building"])
+                    if state == "missing":
+                        binary = Path(builds[0][builds[0].index("-clonedSourcePackagesDirPath") + 1])
+                        self.assertEqual(binary.name, "BinaryPackages")
+                        (binary / "checkouts/LibDovi").mkdir(parents=True)
+                    for cmd in builds:
+                        if state in ("dirty", "wrong"):
+                            self.assertIn("-project", cmd)
+                            self.assertNotIn("-workspace", cmd)
+                        else:
+                            self.assertIn("-workspace", cmd)
+                            self.assertIn(str(binary), cmd)
+
+    def test_broken_package_is_repaired_only_after_successful_source_build_and_packaging(self):
+        cache = engine.prepare(self.repo, self.cache, "Testing")
+        self.source_build()
+        cache.publish(self.output, self.packages)
+        cold = self.repo / "cold"
+        for missing in ("silent-atmos.mp4", "Package.swift"):
+            with self.subTest(missing=missing):
+                next(cache.root.rglob(missing)).unlink()
+                self.assertIsNone(cache.workspace(self.repo, cold, self.packages, self.binary_packages))
+                self.fail_link = True
+                with self.assertRaises(subprocess.CalledProcessError):
+                    cache.publish(self.output, self.packages)
+                self.assertTrue(cache.root.exists())
+                self.assertFalse(cache.complete())
+                self.fail_link = False
+                cache.publish(self.output, self.packages)
+                self.assertTrue(cache.complete())
+                self.assertIsNotNone(cache.workspace(self.repo, cold, self.packages, self.binary_packages))
+        self.fail_link = True
+        cache.publish(self.output, self.packages)
+        self.assertTrue(cache.complete())
 
     def test_unsupported_inputs_and_toolchain_changes_cannot_reuse_binary(self):
         original = engine.prepare(self.repo, self.cache, "Testing")
