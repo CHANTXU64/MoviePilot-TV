@@ -9,7 +9,7 @@ final class SystemVersionInfoTests: XCTestCase {
     XCTAssertEqual(AppVersionInfo.displayAppVersion(shortVersion: "   "), "未知")
     XCTAssertEqual(AppVersionInfo.displayAppVersion(shortVersion: nil), "未知")
     XCTAssertEqual(AppVersionInfo.minimumCompatibleMoviePilotVersion, "v2.15.6")
-    XCTAssertEqual(AppVersionInfo.latestCompatibleMoviePilotVersion, "v3.3.9")
+    XCTAssertEqual(AppVersionInfo.latestCompatibleMoviePilotVersion, "v3.3.10")
   }
 
   func testProductionRegistryListsSourceReviewedVersions() throws {
@@ -127,7 +127,8 @@ final class SystemVersionInfoTests: XCTestCase {
       ("v3.3.6", .registered), ("3.3.6", .registered), ("v3.3.6-1", .unregistered),
       ("v3.3.7", .registered), ("3.3.7", .registered), ("v3.3.7-1", .unregistered),
       ("v3.3.8", .registered), ("3.3.8", .registered), ("v3.3.8-1", .unregistered),
-      ("v3.3.9", .registered), ("3.3.9", .registered), ("v3.3.9-1", .newerThanRegistry),
+      ("v3.3.9", .registered), ("3.3.9", .registered), ("v3.3.9-1", .unregistered),
+      ("v3.3.10", .registered), ("3.3.10", .registered), ("v3.3.10-1", .newerThanRegistry),
       ("v3.2.1-beta", .unparseable),
       ("v4.0.0", .newerThanRegistry),
     ]

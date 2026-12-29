@@ -243,7 +243,8 @@ extension MoviePilotServerConnection {
           notice = nil
         } else if personal && bindingStatus != .unbound && bindingStatus != .invalid {
           notice = type == "plex" ? "无法确认 Plex 账号绑定，本次不保存观看进度" : "无法确认媒体服务器账号绑定，本次不保存观看进度"
-        } else if info.progress_sync_mode == "userdata" || personal {
+        } else if client.requiresPersonalBinding, info.progress_sync_mode == "userdata" || personal {
+          // 绿联（v3.3.10 起能经 MoviePilot 播放）也是 userdata，但不能绑定个人账号，不提示去绑定。
           notice = "本次不保存观看进度，请在 MoviePilot 网页的「个人信息」里绑定媒体服务器账号"
         } else {
           notice = "本次不保存观看进度"
