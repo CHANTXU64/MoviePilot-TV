@@ -516,7 +516,7 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   private var cardQuery: MediaStatusQuery? {
-    guard routeMedia.season == detail.season, detailStatusQuery != nil else { return nil }
+    guard let detailStatusQuery, routeMedia.season == detailStatusQuery.season else { return nil }
     return MediaStatusQuery(routeMedia)
   }
 
@@ -2229,21 +2229,28 @@ class MediaDetailViewModel: ObservableObject {
     libraryJumpState = .unavailable
   }
 
+  /// 映射预载与详情并行。本机已有的关系不会再发通知，按本次查库的来源和季号直接读取。
+  private func hasStatusMapping(for query: MediaStatusQuery) async throws -> Bool {
+    guard apiService.supportsMediaStatusMapping, let identity = detail.identity,
+      identity.source != "themoviedb" else { return false }
+    if initialLibraryLookup == .resolvedMapping || preloadTask?.backendConfirmedTMDBTarget != nil { return true }
+    let mapping = try await apiService.fetchMediaMapping(
+      identity: identity, type: query.mtype, season: query.season, cacheOnly: true)
+    return mapping != nil
+  }
+
   /// 单条查库不读取来源映射。映射补齐后用完整详情参与批查，和卡片共享同一次读取。
   private func playbackCardStatus(_ lookup: LibraryLookup, query: MediaStatusQuery) async throws -> MediaCardStatus? {
-    switch lookup {
-    case .fresh:
-      return nil
-    case .existingCard:
-      if query.media_source == "themoviedb" || preloadTask?.backendConfirmedTMDBTarget == nil
-        || !apiService.supportsMediaStatusMapping {
-        guard query == cardQuery else { return nil }
-        return try await apiService.existingCardStatus(for: query)
-      }
-    case .resolvedMapping:
-      guard apiService.supportsMediaStatusMapping else { return nil }
+    let matchesCard = lookup == .existingCard && query == cardQuery
+    if matchesCard, let cached = apiService.sessionScope.mediaCardStatuses.cachedValue(for: query) {
+      return cached
     }
-    return try? await apiService.mediaCardStatus(for: query)
+    // 已确认映射时由共享缓存接续换票后的新批次。设置变化要重读，仍可加入同键的在途请求。
+    if try await hasStatusMapping(for: query) {
+      return try? await apiService.mediaCardStatus(for: query, refresh: lookup == .fresh)
+    }
+    guard matchesCard else { return nil }
+    return try await apiService.existingCardStatus(for: query)
   }
 
   private func loadMediaServerExists(_ lookup: LibraryLookup) async {
@@ -2473,17 +2480,14 @@ class MediaDetailViewModel: ObservableObject {
         cache.removeCachedValue(forKey: hit.query)
       }
     }
-    var hasMapping: Bool {
-      hit.query.media_source != "themoviedb" && apiService.supportsMediaStatusMapping
-        && (initialLibraryLookup == .resolvedMapping || preloadTask?.backendConfirmedTMDBTarget != nil)
-    }
     discardRejectedItem()
     do {
-      if !hasMapping {
+      if try await !hasStatusMapping(for: hit.query) {
         let item = try await apiService.fetchMediaServerItemRef(media: detail, sourceSeason: sourceLookupSeason)
         if let item, hit.isReplacement(item) { return item }
         // 单查在途时来源映射可能刚补齐。该关系只有批查能用。
-        guard !Task.isCancelled, !isPopped, hit.query == detailStatusQuery, hasMapping else { return nil }
+        guard !Task.isCancelled, !isPopped, hit.query == detailStatusQuery,
+          try await hasStatusMapping(for: hit.query) else { return nil }
       }
       let mapped = try await apiService.mediaCardStatus(for: hit.query).item
       guard let mapped else { return nil }

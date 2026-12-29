@@ -32875,19 +32875,26 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/mediaserver/exists") }.count, 1)
   }
 
+  func testCachedMappingRechecksRejectedSourceItemWithoutNewNotification() async throws {
+    try await verifySourceSeasonMapping(.cached)
+  }
+
   func testMappingArrivingWhileOldCardItemIsCheckedRestoresSourceSeason() async throws {
-    try await verifySourceSeasonMapping(duringExists: false)
+    try await verifySourceSeasonMapping(.duringItemCheck)
   }
 
   func testMappingArrivingDuringMissingCardRecheckRestoresSourceSeason() async throws {
-    try await verifySourceSeasonMapping(duringExists: true)
+    try await verifySourceSeasonMapping(.duringExists)
   }
 
   func testOldItemWithoutServerDoesNotSuppressMappingDuringRecheck() async throws {
-    try await verifySourceSeasonMapping(duringExists: true, existsItem: #"{"id":"old"}"#)
+    try await verifySourceSeasonMapping(.duringExists, existsItem: #"{"id":"old"}"#)
   }
 
-  private func verifySourceSeasonMapping(duringExists: Bool, existsItem: String = "{}") async throws {
+  private enum MappingTiming { case cached, duringItemCheck, duringExists }
+
+  private func verifySourceSeasonMapping(_ timing: MappingTiming, existsItem: String = "{}") async throws {
+    let duringExists = timing == .duringExists
     enableInAppPlaybackPreferenceForTest()
     let (_, api, _) = mpPlayback(admin: false, version: "v3.4.0", canExplore: true)
     let card = MediaInfo(douban_id: "1234", source: "douban", title: "剧集", type: "电视剧", season: 2)
@@ -32895,6 +32902,10 @@ extension PlaybackCoordinatorTests {
     let gate = DispatchSemaphore(value: 0)
     defer { gate.signal() }
     PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/media/mapping"] = """
+        {"success":true,"data":{"media_source":"douban","media_id":"1234","type":"tv","season":2,
+         "tmdb_id":5678,"tmdb_type":"tv","tmdb_season":2}}
+        """
       $0.mediaDetails["/api/v1/media/status"] = #"[{"item_id":"old","server":"mp"}]"#
       if duringExists {
         $0.mediaServerExists = #"{"success":true,"data":{"item":\#(existsItem)}}"#
@@ -32904,6 +32915,9 @@ extension PlaybackCoordinatorTests {
       }
       $0.browse["mp|detail|new"] = #"{"item_id":"new","item_type":"Series","title":"剧集"}"#
       $0.browse["mp|seasons|new"] = "[]"
+    }
+    if timing == .cached {
+      _ = try await api.fetchMediaMapping(identity: XCTUnwrap(card.identity), type: "电视剧", season: 2)
     }
     _ = try await api.mediaCardStatus(for: key)
     let model = MediaDetailViewModel(detail: card, apiService: api, allowsLibraryJump: false)
@@ -32918,10 +32932,13 @@ extension PlaybackCoordinatorTests {
     PlaybackURLProtocol.stub.configure {
       $0.mediaDetails["/api/v1/media/status"] = #"[{"item_id":"new","server":"mp"}]"#
     }
-    api.sessionScope.mappingDidResolve(identity: try XCTUnwrap(card.identity), type: "tv")
+    if timing != .cached {
+      api.sessionScope.mappingDidResolve(identity: try XCTUnwrap(card.identity), type: "tv")
+    }
     gate.signal()
     await model.waitForSeriesProgressForTesting()
     let requests = PlaybackURLProtocol.stub.requests()
+    XCTAssertEqual(requests.filter { $0.url.path == "/api/v1/media/mapping" }.count, timing == .cached ? 1 : 0)
     let batches = requests.filter { $0.url.path == "/api/v1/media/status" }
     XCTAssertEqual(batches.count, 2)
     let body = try JSONSerialization.jsonObject(with: XCTUnwrap(batches.last).body) as? [[String: Any]]

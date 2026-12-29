@@ -193,10 +193,12 @@ extension APIService {
     return cache.cachedValue(for: query)
   }
 
-  func mediaCardStatus(for query: MediaStatusQuery) async throws -> MediaCardStatus {
+  func mediaCardStatus(for query: MediaStatusQuery, refresh: Bool = false) async throws -> MediaCardStatus {
     guard canReadCardStatus else { throw CancellationError() }
     let batcher = sessionScope.mediaStatusBatcher
-    return try await sessionCachedValue(sessionScope.mediaCardStatuses, key: query) {
+    return try await sessionCachedValue(
+      sessionScope.mediaCardStatuses, key: query, acceptsCachedValue: { _ in !refresh }
+    ) {
       try await batcher.load(query)
     }
   }

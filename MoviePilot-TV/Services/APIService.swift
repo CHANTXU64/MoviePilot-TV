@@ -1517,10 +1517,12 @@ class APIService: ObservableObject {
   /// v3.2.9 起调用方继续按需查找，低版本回退名称识别。
   /// 确认到的关系写进 `MediaMappingStore`（30 天、按服务器隔离）；只有“没查到”才短暂记在接口缓存里。
   /// 每条读取路径都先查确认关系、再查未命中缓存，GET 晚到的空结果不会盖掉已确认的关系。
+  /// `cacheOnly` 只读取本机确认关系，不发请求，也不重复发布映射通知。
   func fetchMediaMapping(
     identity: MediaIdentity,
     type: String,
-    season: Int? = nil
+    season: Int? = nil,
+    cacheOnly: Bool = false
   ) async throws -> MediaMapping? {
     guard supportsSharedMediaMapping,
       let query = mediaMappingLookupQuery(identity: identity, type: type, season: season)
@@ -1543,6 +1545,7 @@ class APIService: ObservableObject {
       return confirmed
     }
     try validateSessionSnapshot(snapshot)
+    guard !cacheOnly else { return nil }
     let missCache = sessionScope.mediaMappingCache
     let entry = try await credentialBoundValue(missCache, key: forwardKey) { [weak self] attempt in
       guard let self else { throw CancellationError() }

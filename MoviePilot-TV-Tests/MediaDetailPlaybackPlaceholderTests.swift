@@ -501,6 +501,133 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     }
   }
 
+  func testWholeSeriesDetailReusesSameSourceSeasonBeforePreloadReadsCachedMapping() async throws {
+    let api = makeService(version: "v3.4.0")
+    let card = MediaInfo(douban_id: "1234", source: "douban", title: "来源", type: "电视剧", season: 2)
+    let detail = MediaInfo(douban_id: "1234", source: "douban", title: "来源", type: "电视剧")
+    let stub = DetailPlaceholderURLProtocol.stub
+    stub.configure { $0.mediaServers = Self.embyServerJSON }
+    _ = try await api.fetchMediaMapping(identity: XCTUnwrap(card.identity), type: "电视剧", season: 2)
+    _ = try await api.mediaCardStatus(for: XCTUnwrap(MediaStatusQuery(card)))
+
+    // 详情已预载，页面创建时就拿到整剧。映射在页面创建前已经存好，不会再有新通知。
+    let model = MediaDetailViewModel(detail: detail, routeMedia: card, apiService: api, allowsLibraryJump: false)
+    defer { model.cancelForPop() }
+    XCTAssertTrue(model.showsPlayButtonPlaceholder)
+    model.applyFullDetail(detail)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(model.episodePlayback?.libraryItem?.itemID, "item-1234")
+    XCTAssertNotNil(model.inAppPlaybackTarget)
+    XCTAssertEqual(stub.batches().count, 1)
+    XCTAssertFalse(stub.requests().contains { $0.path.hasSuffix("/mediaserver/exists") })
+  }
+
+  func testCachedMappingChecksFullTitleWithoutWaitingForPreloadOrRepeatingRequests() async throws {
+    let api = makeService(version: "v3.4.0")
+    let card = MediaInfo(douban_id: "1234", source: "douban", title: "简称", type: "电视剧", season: 2)
+    let detail = MediaInfo(douban_id: "1234", source: "douban", title: "完整剧名", type: "电视剧", year: "2025")
+    let stub = DetailPlaceholderURLProtocol.stub
+    stub.configure {
+      $0.mediaServers = Self.embyServerJSON
+      $0.cardResponse = #"[{"item_id":"short","server":"Emby"}]"#
+    }
+    let mapping = try await api.fetchMediaMapping(identity: XCTUnwrap(card.identity), type: "电视剧", season: 2)
+    XCTAssertEqual(mapping?.tmdb_id, 5678)
+    _ = try await api.mediaCardStatus(for: XCTUnwrap(MediaStatusQuery(card)))
+    stub.configure { $0.cardResponse = #"[{"item_id":"full","server":"Emby"}]"# }
+
+    let preload = MediaPreloadTask(partialMedia: card, apiService: api)
+    defer { preload.cancel() }
+    preload.fullDetail = detail
+    preload.start(mode: .baseDetailOnly)
+    let model = makeViewModel(detail: card, apiService: api)
+    model.preloadTask = preload
+    model.applyFullDetail(detail)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertNil(preload.backendConfirmedTMDBTarget)
+    XCTAssertEqual(model.episodePlayback?.libraryItem?.itemID, "full")
+    XCTAssertNotNil(model.inAppPlaybackTarget)
+
+    preload.resumeAuxiliaryLoads()
+    let resolved = await waitUntil { preload.backendConfirmedTMDBTarget?.tmdb_id == 5678 }
+    XCTAssertTrue(resolved)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(stub.requests().filter { $0.path.hasSuffix("/media/mapping") }.count, 1)
+    XCTAssertFalse(stub.requests().contains { $0.path.hasSuffix("/mediaserver/exists") })
+    XCTAssertEqual(stub.batches().count, 2)
+    let query = try XCTUnwrap(stub.batches().last?.first)
+    XCTAssertEqual(query["season"] as? Int, 2)
+    XCTAssertEqual(query["title"] as? String, "完整剧名")
+    XCTAssertEqual(query["year"] as? String, "2025")
+  }
+
+  func testMappedDetailFollowsReplacementBatchAfterCredentialChange() async throws {
+    let api = makeService(version: "v3.4.0")
+    let source = MediaInfo(douban_id: "1234", source: "douban", title: "来源", type: "电视剧", season: 2)
+    let query = try XCTUnwrap(MediaStatusQuery(source))
+    let preload = MediaPreloadTask(partialMedia: source, apiService: api)
+    preload.setTMDBResolutionForTesting(try await MediaActionHandler.sharedTMDBTarget(for: source, apiService: api))
+    XCTAssertNotNil(preload.backendConfirmedTMDBTarget)
+    let model = makeViewModel(detail: source, apiService: api)
+    model.preloadTask = preload
+    let stub = DetailPlaceholderURLProtocol.stub
+    stub.configure {
+      $0.mediaServers = Self.embyServerJSON
+      $0.holdCardStatus = true
+      $0.cardResponse = #"[{"item_id":"old","server":"Emby"}]"#
+    }
+    defer { stub.releaseCardStatus() }
+    let card = Task { try await api.mediaCardStatus(for: query) }
+    let started = await waitUntil { stub.hasHeldCardStatus }
+    XCTAssertTrue(started)
+    card.cancel()
+    _ = await card.result
+    let scope = api.sessionScope
+    XCTAssertFalse(scope.mediaCardStatuses.hasWaiters(for: query))
+    model.applyFullDetail(source)
+    let joined = await waitUntil { scope.mediaCardStatuses.hasWaiters(for: query) }
+    XCTAssertTrue(joined)
+    scope.credentialChanged()
+    stub.configure {
+      $0.holdCardStatus = false
+      $0.cardResponse = #"[{"item_id":"new","server":"Emby"}]"#
+    }
+    stub.releaseCardStatus()
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(stub.batches().count, 2)
+    XCTAssertFalse(stub.requests().contains { $0.path.hasSuffix("/mediaserver/exists") })
+    XCTAssertEqual(model.episodePlayback?.libraryItem?.itemID, "new")
+    XCTAssertNotNil(model.inAppPlaybackTarget)
+  }
+
+  func testEnablingPlaybackRechecksMappedSeasonInsteadOfReusingOldBadge() async throws {
+    let api = makeService(version: "v3.4.0")
+    UserDefaults.standard.set(false, forKey: PlaybackPreferences.inAppPlaybackKey)
+    let card = MediaInfo(douban_id: "1234", source: "douban", title: "来源", type: "电视剧", season: 2)
+    let detail = MediaInfo(douban_id: "1234", source: "douban", title: "来源", type: "电视剧")
+    let stub = DetailPlaceholderURLProtocol.stub
+    stub.configure {
+      $0.mediaServers = Self.embyServerJSON
+      $0.cardResponse = #"[{"item_id":"old","server":"Emby"}]"#
+    }
+    _ = try await api.fetchMediaMapping(identity: XCTUnwrap(card.identity), type: "电视剧", season: 2)
+    _ = try await api.mediaCardStatus(for: XCTUnwrap(MediaStatusQuery(card)))
+    let model = MediaDetailViewModel(detail: detail, routeMedia: card, apiService: api, allowsLibraryJump: false)
+    defer { model.cancelForPop() }
+    model.applyFullDetail(detail)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertNil(model.inAppPlaybackTarget)
+    XCTAssertEqual(stub.batches().count, 1)
+    stub.configure { $0.cardResponse = #"[{"item_id":"new","server":"Emby"}]"# }
+    PlaybackPreferences.setInAppPlaybackEnabled(true)
+    let refreshed = await waitUntil { model.inAppPlaybackTarget != nil }
+    XCTAssertTrue(refreshed)
+    XCTAssertEqual(model.episodePlayback?.libraryItem?.itemID, "new")
+    XCTAssertEqual(stub.batches().compactMap { $0.first?["season"] as? Int }, [2, 2])
+    XCTAssertFalse(stub.requests().contains { $0.path.hasSuffix("/mediaserver/exists") })
+    XCTAssertEqual(stub.requests().filter { $0.path.hasSuffix("/media/mapping") }.count, 1)
+  }
+
   func testMappedSourceNeverUsesAnotherSeasonsCardHit() async throws {
     let api = makeService(version: "v3.4.0")
     let card = MediaInfo(douban_id: "1234", source: "douban", title: "来源", type: "电视剧", season: 2)
@@ -510,12 +637,16 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
       $0.mediaServers = Self.embyServerJSON
       $0.cardResponse = #"[{"item_id":"season2","server":"Emby"}]"#
     }
+    _ = try await api.fetchMediaMapping(identity: XCTUnwrap(card.identity), type: "电视剧", season: 2)
     _ = try await api.mediaCardStatus(for: XCTUnwrap(MediaStatusQuery(card)))
     let model = MediaDetailViewModel(detail: detail, routeMedia: card, apiService: api)
     defer { model.cancelForPop() }
+    XCTAssertFalse(model.showsPlayButtonPlaceholder)
     model.applyFullDetail(detail)
     await model.waitForMediaServerCheckForTesting()
     XCTAssertNil(model.inAppPlaybackTarget)
+    XCTAssertEqual(stub.batches().count, 1)
+    XCTAssertEqual(stub.requests().filter { $0.path.hasSuffix("/media/mapping") }.count, 1)
     stub.configure { $0.cardResponse = #"[{"item_id":"season3","server":"Emby"}]"# }
     api.sessionScope.mappingDidResolve(identity: try XCTUnwrap(card.identity), type: "tv")
     await model.waitForMediaServerCheckForTesting()
