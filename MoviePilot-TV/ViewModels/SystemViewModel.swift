@@ -63,75 +63,76 @@ class SystemViewModel: ObservableObject {
     set { versionInfo = (newValue, nil) }
   }
 
+  private var isHistoricalBackendVersion: Bool {
+    if let credential = versionInfo.environmentCredential {
+      return credential != apiService.session.credentialID || apiService.session.ownership.credentialRejected == true
+    }
+    if case .provisional = apiService.backendVersion { return true }
+    return false
+  }
+
   var backendVersionText: String {
     guard let backendVersion else { return "未知" }
-    if case .provisional = apiService.backendVersion,
-      versionInfo.environmentCredential != apiService.session.credentialID {
-      return backendVersion + "（上次确认）"
-    }
-    return backendVersion
+    return isHistoricalBackendVersion ? backendVersion + "（上次确认）" : backendVersion
   }
   private let apiService: APIService
 
-  private let appUpdateService: AppUpdateService
-  private let manifestService: CompatibilityManifestService
+  private let versionChecks: AppVersionChecks
   private var cancellables = Set<AnyCancellable>()
 
-  var appVersion: String {
-    AppVersionInfo.currentAppVersion()
-  }
+  var appVersion: String { versionChecks.appVersion }
 
   var latestCompatibleMoviePilotVersion: String {
-    displayCompatibilityRegistry.latestVersion.description
+    displayCompatibilityRegistry.versions.last { !compatibility.isIncompatible($0) }?.description ?? "暂无"
   }
 
   // MARK: - 设置页版本状态
 
-  /// GitHub 上最新发布的版本号；是否提示在显示时再和当前版本比较。
-  @Published private(set) var latestAppReleaseTag: String? = nil
-
-  /// 远端兼容清单给本机 TV 版本段登记的全部精确版本；空表示沿用内置登记表。
-  @Published private(set) var remoteCompatibleMoviePilotVersions: [MoviePilotVersion] = []
+  private var compatibility: CompatibilityManifest.Snapshot { versionChecks.compatibility }
 
   /// 展示用登记表：在内置登记表上追加远端已验证的新版本。
   /// 功能可用性、已知缺陷门禁和“版本过低”弹窗仍只看 `BackendCompatibilityRegistry.current`。
-  var displayCompatibilityRegistry: BackendCompatibilityRegistry {
-    CompatibilityManifest.displayRegistry(adding: remoteCompatibleMoviePilotVersions)
+  private var displayCompatibilityRegistry: BackendCompatibilityRegistry {
+    CompatibilityManifest.displayRegistry(adding: compatibility.versions)
+  }
+
+  struct StatusLine: Hashable {
+    let text: String
+    var isIncompatible = false
+  }
+
+  private var confirmedDisplayVersion: MoviePilotVersion? {
+    if versionInfo.environmentCredential != nil {
+      return isHistoricalBackendVersion ? nil : MoviePilotVersion(backendVersion)
+    }
+    return apiService.backendVersion.confirmed
   }
 
   /// 设置页 Logo 下方的后端状态行；nil 表示不显示。
-  var backendVersionStatusLine: String? {
-    BackendVersionStatusText.line(for: backendVersion, registry: displayCompatibilityRegistry)
+  var backendVersionStatusLine: StatusLine? {
+    guard !isHistoricalBackendVersion else { return nil }
+    if let version = MoviePilotVersion(backendVersion), version >= BackendCompatibilityRegistry.current.minimumVersion,
+      compatibility.isIncompatible(version)
+    {
+      guard confirmedDisplayVersion == version else { return nil }
+      return StatusLine(text: "当前连接的 MoviePilot \(version) 与此版本的 MoviePilot-TV 不兼容", isIncompatible: true)
+    }
+    return BackendVersionStatusText.line(for: backendVersion, registry: displayCompatibilityRegistry)
+      .map { StatusLine(text: $0) }
   }
 
-  /// 已发布的最新版本比当前 App 新时才返回版本号。
-  var availableAppUpdateVersion: String? {
-    AppUpdatePolicy.updateVersion(
-      latestTag: latestAppReleaseTag,
-      currentVersion: appVersion
-    )
-  }
+  var availableAppUpdateVersion: String? { versionChecks.availableUpdate(for: confirmedDisplayVersion) }
 
   /// 设置页 Logo 下方最多两行：后端一行，App 更新一行；都没事时不显示。
-  var versionStatusLines: [String] {
+  var versionStatusLines: [StatusLine] {
     [
       backendVersionStatusLine,
-      availableAppUpdateVersion.map { "有新版本 \($0)，可前往 GitHub 下载" },
+      availableAppUpdateVersion.map { StatusLine(text: "有新版本 \($0)，请在原安装渠道查看更新") },
     ].compactMap { $0 }
   }
 
-  /// 进入设置页或在设置页回到前台时检查。节流由 `AppUpdateService` 负责，失败静默。
-  func checkAppUpdateIfNeeded() async {
-    let tag = await appUpdateService.refreshIfNeeded()
-    guard !Task.isCancelled, latestAppReleaseTag != tag else { return }
-    latestAppReleaseTag = tag
-  }
-
-  /// 进入设置页时刷新远端兼容清单；失败时沿用上次成功结果，没有缓存才用内置登记表。
-  func checkCompatibilityManifestIfNeeded() async {
-    let versions = await manifestService.refreshIfNeeded(appVersion: appVersion)
-    guard !Task.isCancelled, versions != remoteCompatibleMoviePilotVersions else { return }
-    remoteCompatibleMoviePilotVersions = versions
+  func checkVersionsIfNeeded() async {
+    await versionChecks.refreshIfNeeded()
   }
 
   // MARK: - 详情页设置
@@ -451,22 +452,24 @@ class SystemViewModel: ObservableObject {
     return customFilterRules.first { $0.id == ruleId }
   }
 
-  init(
-    apiService: APIService,
-    appUpdateService: AppUpdateService = .shared,
-    manifestService: CompatibilityManifestService = .shared
-  ) {
+  convenience init(apiService: APIService, appUpdateService: AppUpdateService = .shared) {
+    self.init(apiService: apiService, versionChecks: AppVersionChecks(service: appUpdateService))
+  }
+
+  init(apiService: APIService, versionChecks: AppVersionChecks) {
     self.apiService = apiService
     self.siteFilter = SiteFilterViewModel(apiService: apiService)
-    self.appUpdateService = appUpdateService
-    self.manifestService = manifestService
-    latestAppReleaseTag = appUpdateService.cachedLatestTag
-    remoteCompatibleMoviePilotVersions = manifestService.cachedVersions(
-      appVersion: AppVersionInfo.currentAppVersion())
+    self.versionChecks = versionChecks
     preloadTMDBDetails = Self.shouldPreloadTMDBDetails
     defaultOpenTMDBDetail = Self.shouldDefaultOpenTMDBDetail
     inAppPlaybackEnabled = PlaybackPreferences.isInAppPlaybackEnabled
     reloadTrackSettings()
+    versionChecks.objectWillChange
+      .sink { [weak self] in self?.objectWillChange.send() }
+      .store(in: &cancellables)
+    apiService.backendVersionChanges
+      .sink { [weak self] _ in self?.objectWillChange.send() }
+      .store(in: &cancellables)
     siteFilter.objectWillChange
       .sink { [weak self] in self?.objectWillChange.send() }
       .store(in: &cancellables)
@@ -491,8 +494,11 @@ class SystemViewModel: ObservableObject {
 
     // 页面因换号退场时不能加载新账号的音轨和字幕偏好。
     activeManager?.sessions
-      .sink { [weak self] _ in
+      .sink { [weak self] session in
         guard let self else { return }
+        if session.ownership.credentialRejected == true, self.versionInfo.environmentCredential != nil {
+          self.objectWillChange.send()
+        }
         let partitionID = self.apiService.accountData.preferencePartitionID
         if self.trackPartitionID != partitionID {
           self.reloadTrackSettings()

@@ -525,6 +525,33 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertEqual(reads, 5)
   }
 
+  private func settingsWithIncompatibleBackend(_ client: APIService) async -> SystemViewModel {
+    let data = Data("""
+      {"segments":[
+        {"tvVersion":"\(AppVersionInfo.currentAppVersion())","compatibleMoviePilotVersions":[],"incompatibleMoviePilotFrom":"v3.3.5"},
+        {"tvVersion":"999.0.0","compatibleMoviePilotVersions":[],"incompatibleMoviePilotFrom":"v3.3.6"}
+      ]}
+      """.utf8)
+    let settings = SystemViewModel(apiService: client,
+      appUpdateService: AppUpdateService(defaults: defaults,
+        fetchManifest: { .document(data) }, fetchRelease: { .installable("v999.0.0") }))
+    await settings.checkVersionsIfNeeded()
+    return settings
+  }
+
+  func testRestoredBackendCannotShowIncompatibilityUntilConfirmed() async throws {
+    let original = try await login()
+    let first = await settingsWithIncompatibleBackend(original.current)
+    XCTAssertEqual(first.backendVersionStatusLine?.isIncompatible, true)
+    let restored = launch()
+    restored.current.authenticationRetryDelaysForTesting = []
+    let settings = await settingsWithIncompatibleBackend(restored.current)
+    XCTAssertEqual(settings.backendVersionText, "v3.3.5（上次确认）")
+    XCTAssertNil(settings.backendVersionStatusLine)
+    await settings.recheckBackendVersion()
+    XCTAssertEqual(settings.backendVersionStatusLine?.isIncompatible, true)
+  }
+
   func testAdminEnvironmentVersionOverridesHistoricalLabelWithoutGrantingWriteAccess() async throws {
     await configure()
     await stub.respond("/login/access-token", json: #"{"access_token":"admin","token_type":"bearer","user_id":1,"user_name":"admin","super_user":true}"#)
@@ -532,15 +559,29 @@ final class SessionAccountOwnershipTests: XCTestCase {
     _ = try await manager.login(username: "admin", password: "secret", serverURL: server)
     let api = manager.current
     api.authenticationRetryDelaysForTesting = []
-    let settings = SystemViewModel(apiService: api)
+    let settings = await settingsWithIncompatibleBackend(api)
+    XCTAssertEqual(settings.backendVersionStatusLine?.isIncompatible, true)
     await stub.respond("/system/global", status: 503)
     _ = try? await api.fetchSettings()
     XCTAssertEqual(settings.backendVersionText, "v3.3.5（上次确认）")
+    XCTAssertNil(settings.backendVersionStatusLine)
     await stub.respond("/system/env", json: #"{"VERSION":"v3.3.6"}"#)
     await settings.loadSystemInfo()
     XCTAssertEqual(settings.backendVersion, "v3.3.6")
     XCTAssertEqual(settings.backendVersionText, "v3.3.6")
+    XCTAssertEqual(settings.backendVersionStatusLine?.isIncompatible, true)
+    XCTAssertNil(settings.availableAppUpdateVersion, "凭据有效时环境版本可用于排除不兼容的更新")
     XCTAssertNil(api.backendVersion.confirmed)
+
+    let credential = api.session.credentialID
+    await stub.respond("/user/current", status: 401, headers: ["WWW-Authenticate": "Bearer"])
+    await stub.respond("/login/access-token", status: 503)
+    await api.verifyAccount(.foreground)
+    XCTAssertEqual(api.session.credentialID, credential)
+    XCTAssertEqual(api.session.ownership.credentialRejected, true)
+    XCTAssertEqual(settings.backendVersionText, "v3.3.6（上次确认）")
+    XCTAssertNil(settings.backendVersionStatusLine)
+    XCTAssertEqual(settings.availableAppUpdateVersion, "v999.0.0", "失效凭据下的历史版本不能决定普通更新提示")
   }
 
   func testVersionRecheckCannotExpandDownloadActionScope() async throws {

@@ -11,7 +11,8 @@ final class AppChangelogTests: XCTestCase {
       CompatibilityManifest.supportedDocument(from: data),
       "compatibility.json 的格式、TV 版本号和版本段唯一性必须有效")
     for segment in document.segments {
-      XCTAssertNotNil(segment.versions, "compatibility.json 的 \(segment.tvVersion) 含无效的 MoviePilot 版本")
+      let snapshot = try XCTUnwrap(segment.snapshot, "compatibility.json 的 \(segment.tvVersion) 含无效的 MoviePilot 版本")
+      XCTAssertFalse(snapshot.versions.contains(where: snapshot.isIncompatible), "\(segment.tvVersion) 的兼容登记与不兼容起点冲突")
     }
 
     let appVersion = AppVersionInfo.currentAppVersion()
@@ -24,7 +25,7 @@ final class AppChangelogTests: XCTestCase {
     if ProcessInfo.processInfo.environment["MOVIEPILOT_VALIDATE_RELEASE_MANIFEST"] == "1" {
       try XCTContext.runActivity(named: "校验新发布清单包含更新说明中的 MoviePilot 版本") { _ in
         let expected = try XCTUnwrap(MoviePilotVersion(entry.compatibleMoviePilotVersion))
-        let versions = try XCTUnwrap(match.segment.versions)
+        let versions = try XCTUnwrap(match.segment.snapshot?.versions)
         XCTAssertTrue(versions.contains(expected), "发布版本 \(appVersion) 的精确段必须登记 \(expected)")
       }
     }

@@ -68,6 +68,7 @@ struct SystemView: View {
   init(
     isSelected: Bool = true,
     apiService: APIService,
+    versionChecks: AppVersionChecks? = nil,
     initialPage: SystemSettingsPage = .root,
     pendingPage: Binding<SystemSettingsPage?> = .constant(nil),
     accountForm: Binding<AccountFormRequest?> = .constant(nil)
@@ -82,7 +83,8 @@ struct SystemView: View {
     _exploreContentSources = StateObject(wrappedValue: ExploreViewModel(apiService: apiService, sourcePolicy: .contentSettings))
     _mediaSources = StateObject(wrappedValue: MediaSourceOptionsModel(apiService: apiService))
     _mediaLibraries = StateObject(wrappedValue: MediaLibraryListModel(apiService: apiService))
-    _viewModel = StateObject(wrappedValue: SystemViewModel(apiService: apiService))
+    _viewModel = StateObject(wrappedValue: SystemViewModel(
+      apiService: apiService, versionChecks: versionChecks ?? AppVersionChecks()))
     _recommendViewModel = StateObject(wrappedValue: RecommendViewModel(selectShelf: false, apiService: apiService))
     _logViewerViewModel = StateObject(wrappedValue: LogViewerViewModel())
     let pages: [SystemSettingsPage] = initialPage == .root ? [] : [initialPage]
@@ -258,9 +260,7 @@ struct SystemView: View {
     .task(id: shouldCheckVersions) {
       guard shouldCheckVersions else { return }
       if activePage == .playback { viewModel.reloadPlaybackSettings() }
-      async let appUpdate: Void = viewModel.checkAppUpdateIfNeeded()
-      async let compatibility: Void = viewModel.checkCompatibilityManifestIfNeeded()
-      _ = await (appUpdate, compatibility)
+      await viewModel.checkVersionsIfNeeded()
     }
     .task {
       await viewModel.loadSystemInfo()
@@ -349,9 +349,9 @@ struct SystemView: View {
   }
 
   private func preview(for page: SystemSettingsPage, item: SystemSettingsFocus?) -> some View {
-    let statusLines: [String] = switch page {
+    let statusLines: [SystemViewModel.StatusLine] = switch page {
     case .root: viewModel.versionStatusLines
-    case .playback: viewModel.playbackMemoryStatusLine.map { [$0] } ?? []
+    case .playback: viewModel.playbackMemoryStatusLine.map { [.init(text: $0)] } ?? []
     default: []
     }
 
@@ -361,9 +361,9 @@ struct SystemView: View {
       if !statusLines.isEmpty {
         VStack(spacing: 6) {
           ForEach(statusLines.prefix(2), id: \.self) { line in
-            Text(line)
+            Text(line.text)
               .font(.caption)
-              .foregroundStyle(.secondary)
+              .foregroundStyle(line.isIncompatible ? .red : .secondary)
               .multilineTextAlignment(.center)
               .lineLimit(2)
               .fixedSize(horizontal: false, vertical: true)

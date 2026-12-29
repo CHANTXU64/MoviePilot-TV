@@ -58,7 +58,7 @@ enum AppVersionInfo {
 }
 
 /// 只在后端版本低于最早登记版本时提示一次；用户确认后，同一服务器的同一后端版本不再提示。
-/// 比最新登记版本新、落在登记版本之间未登记或读不出版本号都不弹窗，只在设置页显示状态。
+/// 未登记本身不会触发警告。远端标明的不兼容起点由 CompatibilityUpdateNotice 单独处理。
 nonisolated struct BackendVersionWarning: Identifiable, Equatable {
   /// 去掉首尾空白后的原始版本号，用于正文展示。
   let backendVersion: String
@@ -85,5 +85,32 @@ nonisolated struct BackendVersionWarning: Identifiable, Equatable {
       "当前后端版本：\(backendVersion)",
       "MoviePilot-TV 最早兼容 \(minimumVersion)，低版本后端可能出现功能异常，建议升级后端。",
     ].joined(separator: "\n")
+  }
+}
+
+/// 当前连接的身份只在内存中使用。确认记录按服务器和版本保存，重启或换票不会重复提醒。
+nonisolated struct CompatibilityUpdateNotice: Equatable {
+  struct Connection: Equatable {
+    let instanceID: UUID
+    let credentialID: UUID
+    let backendVersion: MoviePilotVersion
+
+    @MainActor
+    init?(_ session: APIServiceSessionState) {
+      guard session.token != nil, session.ownership.credentialRejected != true,
+        let version = session.backendVersion.confirmed else { return nil }
+      instanceID = session.instanceID
+      credentialID = session.credentialID
+      backendVersion = version
+    }
+  }
+
+  let connection: Connection
+  let appVersion: String
+  let updateVersion: String
+
+  var title: String { "建议更新 MoviePilot-TV" }
+  var message: String {
+    "当前连接的 MoviePilot \(connection.backendVersion) 与 MoviePilot-TV \(appVersion) 不兼容，部分功能可能无法正常使用。\nMoviePilot-TV \(updateVersion) 已发布，请在原安装渠道查看更新。"
   }
 }
