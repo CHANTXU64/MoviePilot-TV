@@ -1487,15 +1487,21 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
       recovery: proof, recoveryDates: proof?.dates ?? .init())
   }
 
+  struct WatchedFile: Sendable {
+    let file: ServerMediaItem
+    let ids: Set<Int>
+    let confirmed: Bool
+  }
+
   /// 仅在观看记录用到了找回的编号时，按文件汇总同一轮清单的进度。候选优先级不影响文件归属。
-  func mixedWatchHistory() -> [String: (file: ServerMediaItem, ids: Set<Int>)] {
+  func mixedWatchHistory() -> [String: WatchedFile] {
     guard !recoveryEvidence.isEmpty else { return [:] }
-    var history: [String: (file: ServerMediaItem, ids: Set<Int>)] = [:]
+    var history: [String: WatchedFile] = [:]
     func numbered(_ file: ServerMediaItem) {
       guard !conflictingFileIDs.contains(file.id), let matches = numberMatches[file.id],
         !matches.isEmpty, !matches.values.contains(where: \.requiresManualConfirmation),
         file.watchState.completed || file.watchState.resumes else { return }
-      history[file.id] = (file, Set(matches.keys))
+      history[file.id] = WatchedFile(file: file, ids: Set(matches.keys), confirmed: false)
     }
     for input in recoveryInputs { numbered(input.item) }
     guard !history.isEmpty else { return [:] }
@@ -1503,10 +1509,14 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
     for candidates in additionalCandidates.values { for candidate in candidates { numbered(candidate.item) } }
     for (id, files) in confirmed {
       for file in files where file.watchState.completed || file.watchState.resumes {
-        history[file.id] = (file, coverageByFile[file.id] ?? [id])
+        history[file.id] = WatchedFile(
+          file: file, ids: coverageByFile[file.id] ?? [id], confirmed: !conflictingFileIDs.contains(file.id))
       }
     }
-    return history
+    // 与原生进度共用正片筛选，特别篇和无编号条目不能把正片进度拖入跨季补查。
+    let pool = PlaybackEpisodeProgress.episodePool(history.values.map(\.file))
+    let ids = Set(pool.map(\.id))
+    return history.filter { ids.contains($0.key) }
   }
 
   /// 只给已在本服唯一落位的原文件补队列，不以另一份副本替换进度来源。

@@ -21577,6 +21577,203 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(coordinator.session?.startSeconds, 1600)
   }
 
+  func testMixedHeaderIgnoresWatchedSpecialBeforeComparingServers() async throws {
+    let special = Self.watchedEpisode("ova", season: 0, episode: 1, tmdb: 901, played: true)
+    try await checkSplitProgress(
+      [special, Self.splitFile(1, played: true), Self.completedFifth, Self.sixthFile],
+      split: [2], otherServer: true, extraSeasons: true, episode: 6, file: "six")
+  }
+
+  func testMixedHeaderIgnoresNumberedSpecialWithoutScanningOtherSeasons() async throws {
+    let special = Self.watchedEpisode("ova", season: 0, episode: 1, tmdb: 901, position: 600)
+      .replacingOccurrences(of: #""ProviderIds":{"Tmdb":"901"},"#, with: "")
+    try await checkSplitProgress(
+      [special, Self.splitFile(1, played: true), Self.completedFifth, Self.sixthFile],
+      split: [2], extraSeasons: true, episode: 6, file: "six")
+  }
+
+  func testMixedHeaderKeepsKnownPositionWhenUnrelatedIDNoLongerExists() async throws {
+    let retired = Self.watchedEpisode("old", episode: 1, tmdb: 999, played: true)
+    try await checkSplitProgress(
+      [retired, Self.splitFile(1, played: true), Self.completedFifth, Self.sixthFile],
+      split: [2], otherServer: true, episode: 6, file: "six")
+  }
+
+  func testFinishedMixedHeaderRestartsInsteadOfPlayingAnEarlierRecoveredFile() async throws {
+    try await checkSplitProgress(
+      [Self.watchedEpisode("first", episode: 1, tmdb: 11), Self.completedFifth,
+       Self.splitFile(1, played: true), Self.splitFile(2)],
+      split: [2, 3], count: 5, otherServer: true, episode: 1, file: "first")
+  }
+
+  func testFinishedMixedHeaderStillPlaysANewFileMissingFromTheCatalog() async throws {
+    try await checkSplitProgress(
+      [Self.watchedEpisode("first", episode: 1, tmdb: 11), Self.completedFifth,
+       Self.splitFile(1, played: true), Self.splitFile(2)],
+      split: [2], count: 5, episode: nil, file: "split2")
+  }
+
+  func testMixedHeaderAdvancesPastCompletedCombinedFileAndShorterCopy() async throws {
+    let shorter = Self.watchedEpisode("short", episode: 2, tmdb: 12, played: true)
+      .replacingOccurrences(of: #""IndexNumber":2"#, with: #""IndexNumber":2,"IndexNumberEnd":3"#)
+    try await checkSplitProgress(
+      [Self.combinedFive, shorter, Self.sixthFile, Self.splitFile(1, played: true)],
+      split: [3], episode: 6, file: "six")
+  }
+
+  func testMixedHeaderComparesServersUsingTheFileThatCompletedTheRange() async throws {
+    try await checkSplitProgress(
+      [Self.splitFile(1, played: true), Self.combinedFive, Self.sixthFile],
+      split: [3], otherServer: true, episode: 6, file: "six")
+  }
+
+  func testMixedHeaderUsesNewerCombinedCopyWhenRecoveredOriginalEndsAtTheSameEpisode() async throws {
+    // 甲服同一集的找回文件 10 点看完，合集 12 点看完。乙服 11 点看完 E03。
+    try await checkSplitProgress(
+      [Self.splitFile(1, played: true), Self.combinedFive, Self.sixthFile],
+      split: [5], otherServer: true, episode: 6, file: "six")
+  }
+
+  func testMixedHeaderUsesViewingTimeBeforeFileIDAtTheSameEpisode() async throws {
+    let older = Self.watchedEpisode("a5", episode: 5, tmdb: 15, played: true, playedAt: "2026-12-01T10:00:00Z")
+    try await checkSplitProgress(
+      [Self.completedFifth, Self.splitFile(1, played: true), older, Self.sixthFile],
+      split: [2], otherServer: true, episode: 6, file: "six")
+  }
+
+  func testMixedHeaderKeepsNewerRecoveredCompletionOverOlderConfirmedCopy() async throws {
+    let recovered = Self.splitFile(1, played: true, completedAt: "2026-12-01T12:00:00Z")
+    let older = Self.watchedEpisode("older", episode: 5, tmdb: 15, played: true, playedAt: "2026-12-01T10:00:00Z")
+    try await checkSplitProgress(
+      [older, recovered, Self.sixthFile], split: [5], otherServer: true, episode: 6, file: "six")
+  }
+
+  func testMixedHeaderPublishesConfirmedCompletionWhenCopiesHaveNoDates() async throws {
+    let confirmed = Self.watchedEpisode("native", episode: 5, tmdb: 15, played: true)
+    try await checkSplitProgress(
+      [Self.splitFile(1, played: true, completedAt: nil), confirmed, Self.sixthFile],
+      split: [5], otherServer: true, otherPlayedAt: nil, expectEarlyChoice: true, episode: 6, file: "six")
+  }
+
+  func testMixedHeaderPublishesConfirmedCompletionWhenCopiesHaveEqualDates() async throws {
+    let recovered = Self.splitFile(1, played: true, completedAt: "2026-12-01T12:00:00Z")
+    try await checkSplitProgress(
+      [recovered, Self.combinedFive, Self.sixthFile],
+      split: [5], otherServer: true, expectEarlyChoice: true, episode: 6, file: "six")
+  }
+
+  func testMixedHeaderPrefersVerifiedCopyWhenOneCompletionTimeIsMissing() async throws {
+    try await checkSplitProgress(
+      [Self.splitFile(1, played: true, completedAt: nil), Self.completedFifth, Self.sixthFile],
+      split: [5], otherServer: true, expectEarlyChoice: true, episode: 6, file: "six")
+  }
+
+  func testMixedHeaderDropsTheOlderTimestampBeforeBreakingTiesWithAnUndatedCopy() async throws {
+    let older = Self.watchedEpisode("a5", episode: 5, tmdb: 15, played: true, playedAt: "2026-12-01T10:00:00Z")
+    try await checkSplitProgress(
+      [older, Self.splitFile(1, played: true, completedAt: nil), Self.combinedFive, Self.sixthFile],
+      split: [5], otherServer: true, episode: 6, file: "six")
+  }
+
+  func testMixedHeaderKeepsANewerRewatchInsideACompletedRange() async throws {
+    try await checkSplitProgress(
+      [Self.combinedFive, Self.sixthFile, Self.splitFile(1, resume: true)],
+      split: [3], episode: nil, file: "split1", seconds: 600)
+  }
+
+  func testMixedHeaderUsesCompletedDiscreteCoverageWithoutFillingGaps() async throws {
+    // 合并文件只含 E01、E03、E05，找回的 E02 也已看完。应接 E04，不能重播 E02 或跳到 E06。
+    let discrete = Self.watchedEpisode("odd", episode: 1, tmdb: 11, played: true)
+      .replacingOccurrences(of: #""ProviderIds":{"Tmdb":"11"}"#, with: #""Path":"/show/odd.mkv""#)
+    try await checkSplitProgress(
+      [discrete, Self.splitFile(1, played: true), Self.watchedEpisode("four", episode: 4, tmdb: 14), Self.sixthFile],
+      split: [2], transfer: #"[{"id":1,"media_source":"themoviedb","media_id":"100","type":"电视剧","seasons":"S01","episodes":"E01,E03,E05","dest":"/show/odd.mkv","status":true}]"#,
+      episode: 4, file: "four", covered: [15])
+  }
+
+  private static var completedFifth: String {
+    watchedEpisode("five", episode: 5, tmdb: 15, played: true, playedAt: "2026-12-01T12:00:00Z")
+  }
+
+  private static var sixthFile: String { watchedEpisode("six", episode: 6, tmdb: 16) }
+
+  private static var combinedFive: String {
+    watchedEpisode("long", episode: 1, tmdb: 11, played: true, playedAt: "2026-12-01T12:00:00Z")
+      .replacingOccurrences(of: #""IndexNumber":1"#, with: #""IndexNumber":1,"IndexNumberEnd":5"#)
+  }
+
+  private static func splitFile(
+    _ number: Int, played: Bool = false, resume: Bool = false, completedAt: String? = "2026-12-01T10:00:00Z"
+  ) -> String {
+    watchedEpisode("split\(number)", season: 4, episode: number, tmdb: 999, played: played,
+                   position: resume ? 600 : 0, playedAt: resume ? "2026-12-01T13:00:00Z" : completedAt)
+      .replacingOccurrences(of: #""ProviderIds":{"Tmdb":"999"}"#,
+                            with: #""Path":"/show/S04E0\#(number).mkv","PremiereDate":"2025-03-1\#(number)T00:00:00Z""#)
+  }
+
+  private func checkSplitProgress(
+    _ files: [String], split: [Int], count: Int = 6, otherServer: Bool = false, extraSeasons: Bool = false,
+    otherPlayedAt: String? = "2026-12-01T11:00:00Z", expectEarlyChoice: Bool = false,
+    transfer: String = "[]", episode: Int?, file: String, seconds: Double = 0, covered: Set<Int> = []
+  ) async throws {
+    let more = extraSeasons
+      ? #",{"season_number":0,"episode_count":1},{"season_number":2,"episode_count":1},{"season_number":3,"episode_count":1}"#
+      : ""
+    let seasons = #"[{"season_number":1,"episode_count":\#(count)}\#(more)]"#
+    let release = expectEarlyChoice ? holdMovieSearch(Self.wan) : nil
+    defer { release?() }
+    let details = try files.map { (try JSONDecoder().decode(EmbyItem.self, from: Data($0.utf8)).id, $0) }
+    let (model, service) = try makeContinueWatchingDetailViewModel(files.joined(separator: ","), seasonInfo: seasons) { scenario in
+      if otherServer {
+        scenario.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan)),\(Self.embyServer(name: "second", host: Self.wan))]"
+        scenario.providerSearch["\(Self.wan)|tmdb.100"] = Self.series()
+        scenario.items["\(Self.wan)|s1"] = Self.series()
+        let other = Self.watchedEpisode("other", episode: 3, tmdb: 13, played: true, playedAt: otherPlayedAt)
+        let next = Self.watchedEpisode("next", episode: 4, tmdb: 14)
+        scenario.episodes["\(Self.wan)|s1"] = Self.embyEpisodes(other, next)
+        scenario.items["\(Self.wan)|next"] = next
+      }
+      for (id, data) in details { scenario.items["\(Self.lan)|\(id)"] = data }
+      scenario.playbackInfo = Self.playbackInfo()
+      scenario.transferHistory = transfer
+      let episodes = (1...count).map { #"{"id":\#(10 + $0),"episode_number":\#($0)}"# }
+      let group = split.enumerated().map {
+        #"{"id":\#(10 + $0.element),"episode_number":\#($0.offset + 1),"air_date":"2025-03-1\#($0.offset + 1)"}"#
+      }
+      scenario.tmdbEpisodes["/api/v1/tmdb/100/0"] = #"[{"id":901,"episode_number":1}]"#
+      scenario.tmdbEpisodes["/api/v1/tmdb/100/1"] = "[\(episodes.joined(separator: ","))]"
+      scenario.tmdbEpisodes["/api/v1/tmdb/100/2"] = #"[{"id":21,"episode_number":1}]"#
+      scenario.tmdbEpisodes["/api/v1/tmdb/100/3"] = #"[{"id":31,"episode_number":1}]"#
+      scenario.tmdbEpisodes["/api/v1/tmdb/100/4"] = "[]"
+      scenario.tmdbEpisodes["/api/v1/media/groups/100"] = #"[{"id":"split","name":"季","group_count":4,"episode_count":6}]"#
+      scenario.tmdbEpisodes["/api/v1/media/group/seasons/split"] = #"[{"season_number":4,"episode_count":\#(group.count)}]"#
+      scenario.tmdbEpisodes["/api/v1/tmdb/100/4?episode_group=split"] = "[\(group.joined(separator: ","))]"
+    }
+    let coordinator = service.sessionScope.playbackCoordinator
+    defer { model.cancelForPop(); coordinator.endCurrentSession() }
+    if let release {
+      let target = try XCTUnwrap(episode)
+      try await waitUntil { self.headerEpisode(model)?.episode.tmdbEpisodeID == 10 + target }
+      release()
+    }
+    await model.waitForMediaServerCheckForTesting()
+    await model.waitForSeriesProgressForTesting()
+    XCTAssertEqual(headerEpisode(model)?.episode.tmdbEpisodeID, episode.map { 10 + $0 })
+    if !covered.isEmpty { XCTAssertEqual(headerEpisode(model)?.previouslyCovered, covered) }
+    if extraSeasons {
+      // 乙服先返回时会预读第一季的下一季。无论先后，都不需要读到第三季。
+      let reads = Self.seasonListRequests()
+      XCTAssertFalse(reads.contains("/api/v1/tmdb/100/3"), "\(reads)")
+      if !otherServer { XCTAssertFalse(reads.contains("/api/v1/tmdb/100/2"), "\(reads)") }
+    }
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.connection.serverName, "emby")
+    XCTAssertEqual(session.item.id, file)
+    XCTAssertEqual(session.startSeconds, seconds)
+  }
+
   func testMixedHeaderComparesTimesAtTheResolvedEpisodeBeforeChoosingServer() async throws {
     try await checkMixedHeaderAcrossServers(recoveredHour: 10, nativeHour: 12, otherHour: 11, expected: 6)
   }
@@ -21584,6 +21781,18 @@ extension PlaybackCoordinatorTests {
   func testMixedHeaderReplacesEarlyChoiceWhenLaterServerNeedsAnotherSeasonToOrderHistory() async throws {
     try await checkMixedHeaderAcrossServers(
       recoveredHour: 10, nativeHour: 12, otherHour: 11, resume: true, otherFirst: true, expected: 5)
+  }
+
+  func testMixedHeaderKeepsKnownCompletionTimeWhenEarlierFileIDHasNoDate() async throws {
+    // 乙服先显示 E04。甲服 E05 的两份已确认文件中，只有 a5 提供了比乙服更新的观看时间。
+    try await checkMixedHeaderAcrossServers(
+      recoveredHour: 10, nativeHour: 12, otherHour: 11, otherFirst: true, undatedFifth: true, expected: 6)
+  }
+
+  func testMixedHeaderLetsNewerServerReplacePublishedChoiceDespiteUndatedCopy() async throws {
+    // 甲服先显示 E06。不能因同集有一份缺时间，忽略乙服后来返回的更新记录。
+    try await checkMixedHeaderAcrossServers(
+      recoveredHour: 10, nativeHour: 11, otherHour: 12, undatedFifth: true, expected: 4)
   }
 
   func testMixedHeaderUsesConfirmedResumeBeforeSlowerServerWithoutDates() async throws {
@@ -21596,7 +21805,7 @@ extension PlaybackCoordinatorTests {
 
   private func checkMixedHeaderAcrossServers(
     recoveredHour: Int? = nil, nativeHour: Int? = nil, otherHour: Int? = nil, resume: Bool = false,
-    otherFirst: Bool = false, expected: Int
+    otherFirst: Bool = false, undatedFifth: Bool = false, expected: Int
   ) async throws {
     func date(_ hour: Int?) -> String? { hour.map { "2026-12-01T\($0):00:00Z" } }
     // 甲服原生最后一集 S04E01 对到 E02，实际已看到 E05。乙服看到 E03。
@@ -21614,7 +21823,11 @@ extension PlaybackCoordinatorTests {
     let seasons = otherFirst
       ? #"[{"season_number":1,"episode_count":4},{"season_number":2,"episode_count":1},{"season_number":3,"episode_count":6}]"#
       : #"[{"season_number":1,"episode_count":6}]"#
-    let (model, api) = try makeContinueWatchingDetailViewModel(recovered, fifth, sixth, seasonInfo: seasons) {
+    var files = [recovered, fifth, sixth]
+    if undatedFifth {
+      files.append(Self.watchedEpisode("a0", season: nativeSeason, episode: 5, tmdb: 15, played: true))
+    }
+    let (model, api) = try makeContinueWatchingDetailViewModel(files.joined(separator: ","), seasonInfo: seasons) {
       $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan)),\(Self.embyServer(name: "second", host: Self.wan))]"
       $0.providerSearch["\(Self.wan)|tmdb.100"] = Self.series()
       $0.episodes["\(Self.wan)|s1"] = Self.embyEpisodes(third, fourth)
@@ -21645,6 +21858,8 @@ extension PlaybackCoordinatorTests {
       try await waitUntil { self.headerEpisode(model)?.episode.tmdbEpisodeID == 14 }
     } else if resume {
       try await waitUntil { self.headerEpisode(model)?.preferredFile?.itemID == "a5" }
+    } else if undatedFifth {
+      try await waitUntil { self.headerEpisode(model)?.episode.tmdbEpisodeID == 16 }
     }
     release()
     await model.waitForMediaServerCheckForTesting()
@@ -36173,8 +36388,12 @@ extension PlaybackCoordinatorTests {
     try await checkMixedSeasonHeader(nativeCopy: true, played: [52, 53], expected: 51)
   }
 
+  func testFinishedMPSeriesDoesNotRestartFromAnUnwatchedSplitCopy() async throws {
+    try await checkMixedSeasonHeader(nativeCopy: true, played: [52, 53], extraSplitCopy: true, expected: 51)
+  }
+
   private func checkMixedSeasonHeader(
-    nativeCopy: Bool = false, played: Set<Int> = [], resuming: Int? = nil, expected: Int
+    nativeCopy: Bool = false, played: Set<Int> = [], resuming: Int? = nil, extraSplitCopy: Bool = false, expected: Int
   ) async throws {
     let (coordinator, api, streams) = mpPlayback(admin: false, version: "v3.4.0")
     let context = try mpSeriesFixture().context
@@ -36183,6 +36402,15 @@ extension PlaybackCoordinatorTests {
     PlaybackURLProtocol.stub.configure { scenario in
       Self.addFourthSeason(to: &scenario, matching: 51)
       scenario.browse["mp|season-episodes|s1|season4"] = "[\(completed)]"
+      if extraSplitCopy {
+        // S04E02 是已看过的 E52 的另一份文件，媒体库按原生编号误把它推荐成了下一集。
+        let copy = #"{"item_id":"copy","item_type":"Episode","title":"第二集","season_number":4,"episode_number":2,"series_id":"s1","part_count":1,"duration_ms":3600000}"#
+        scenario.browse["mp|season-episodes|s1|season4"] = "[\(completed),\(copy)]"
+        scenario.browse["mp|detail|copy"] = String(copy.dropLast()) + #","media_sources":[{"id":"copyStream"}]}"#
+        scenario.tmdbEpisodes["/api/v1/media/group/seasons/split"] = #"[{"season_number":4,"episode_count":2}]"#
+        scenario.tmdbEpisodes["/api/v1/tmdb/100/4?episode_group=split"] =
+          #"[{"id":51,"episode_number":1,"air_date":"2025-03-12"},{"id":52,"episode_number":2}]"#
+      }
       let files = ((nativeCopy ? 51 : 52)...53).map { number -> String in
         let file = #"{"item_id":"e\#(number)","item_type":"Episode","title":"第\#(number)集","season_number":1,"episode_number":\#(number),"series_id":"s1","tmdb_id":"\#(number)","played":\#(played.contains(number)),"resume_position_ms":\#(resuming == number ? 600000 : 0),"part_count":1,"duration_ms":3600000}"#
         scenario.browse["mp|detail|e\(number)"] = String(file.dropLast()) + #","media_sources":[{"id":"source\#(number)"}]}"#

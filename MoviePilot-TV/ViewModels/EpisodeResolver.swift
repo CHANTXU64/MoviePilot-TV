@@ -1103,8 +1103,14 @@ final class EpisodeResolver {
         var updated = loaded
         updated[offset] = .loaded(recovered)
         let proposal = try await choose(progress, updated, false)
-        if case .play(let episode, _, let resume, _) = proposal,
-          resume == nil || resume?.id == file.id, episode.tmdbEpisodeID == id {
+        // 目录已收录这份文件时，它也可能是刚看完的大结局之前的旧集。按核实后的顺序从头播。
+        // 目录还没有的新集仍保留原文件入口。
+        let accepts = switch proposal {
+        case .start: true
+        case .play(let episode, _, let resume, _): episode.tmdbEpisodeID == id && (resume == nil || resume?.id == file.id)
+        default: false
+        }
+        if accepts {
           loaded = updated
           choice = proposal
         }

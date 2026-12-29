@@ -1183,7 +1183,7 @@ nonisolated enum PlaybackEpisodeProgress {
   /// 有文件的正片集；有季号集号齐全的正片时只用这些：缺编号的排不进顺序，混进来会被当成最后一集，
   /// 看过它就以为整部看完了，没看过又会被当成最后一集的下一集。没有编号齐全的正片时退回不排除缺编号的，
   /// 再没有时用全部（只有特别篇）。
-  private static func episodePool(_ items: [ServerMediaItem]) -> [ServerMediaItem] {
+  static func episodePool(_ items: [ServerMediaItem]) -> [ServerMediaItem] {
     let available = items.filter { $0.kind == .episode && $0.hasFile }
     let numbered = available.filter { ($0.seasonNumber ?? 0) > 0 && $0.episodeNumber != nil }
     if !numbered.isEmpty { return numbered }
@@ -1195,6 +1195,13 @@ nonisolated enum PlaybackEpisodeProgress {
   struct Reached: Equatable, Sendable {
     let file: ServerMediaItem
     let resumes: Bool
+
+    /// 多份已看文件拼出的进度不一定等于任何一份文件本身的覆盖范围。跨季补读会改变下标，只传单集 ID。
+    struct Completion: Equatable, Sendable {
+      let throughID: Int
+      let laterIDs: Set<Int>
+    }
+    var completion: Completion?
   }
 
   /// 原生顺序和剧集组顺序只决定哪些文件对应同一集。两者用相同规则判断副本是否正在重看。

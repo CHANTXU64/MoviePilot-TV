@@ -2903,7 +2903,10 @@ class MediaDetailViewModel: ObservableObject {
           while true {
             var incomplete = false
             let reached = history.resolve(in: .init(reads.seasons)) { incomplete = true }
-            if !incomplete { return reached }
+            // 完整读过正片目录后，已下架或只归入特别篇的其他记录不再影响可定位的观看位置。
+            if !incomplete || (lists.catalogComplete && regular.isSubset(of: reads.seasons.map(\.number))) {
+              return reached
+            }
             if !related.isEmpty {
               reads.start(related.sorted(), reserving: reserve)
               related.removeAll()

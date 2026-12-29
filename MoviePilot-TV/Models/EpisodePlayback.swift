@@ -938,12 +938,20 @@ nonisolated enum SeriesContinuation {
         if let id = entry.episode.tmdbEpisodeID, positions[id] == nil { positions[id] = position }
       }
     }
+
+    /// 从实际看到的位置只跨过连续的已看集。空缺后面的已看集交给队列，不能直接跳过空缺。
+    func completion(from start: Int, covered: Set<Int>) -> (last: Int, laterIDs: Set<Int>) {
+      var last = start
+      while covered.contains(last + 1) { last += 1 }
+      let later = covered.compactMap { $0 > last ? entries[$0].episode.tmdbEpisodeID : nil }
+      return (last, Set(later))
+    }
   }
 
-  /// 只比较本服在本轮核实过的观看文件。合并文件按首集定位，后续覆盖仍由接播决策处理。
+  /// 本服同一轮核实过的观看文件。先确定实际看到的起始位置，再合并各份已看文件的覆盖范围。
   struct WatchHistory {
     let original: ServerMediaItem
-    let files: [String: (file: ServerMediaItem, ids: Set<Int>)]
+    let files: [String: ServerEpisodeIndex.WatchedFile]
 
     init?(original: ServerMediaItem, index: ServerEpisodeIndex?) {
       guard let index, !index.recoveryEvidence.isEmpty else { return nil }
@@ -955,28 +963,51 @@ nonisolated enum SeriesContinuation {
 
     func resolve(in order: EpisodeOrder, missing: () -> Void) -> PlaybackEpisodeProgress.Reached? {
       var copies: [Int: [ServerMediaItem]] = [:]
-      var covered: [Int: [Date?]] = [:]
-      for (file, ids) in files.values {
-        let mapped = ids.compactMap { order.positions[$0] }
-        if mapped.count < ids.count { missing() }
+      var completed: [Int: [ServerEpisodeIndex.WatchedFile]] = [:]
+      for record in files.values {
+        let file = record.file
+        let mapped = record.ids.compactMap { order.positions[$0] }
+        if mapped.count < record.ids.count { missing() }
         guard let first = mapped.min(), order.entries[first].episode.seasonNumber > 0 else {
           if file.id == original.id { return nil }
           continue
         }
         copies[first, default: []].append(file)
         if file.watchState.completed {
-          for position in mapped where position != first {
-            covered[position, default: []].append(file.watchState.lastPlayedAt)
+          for position in mapped where order.entries[position].episode.seasonNumber > 0 {
+            completed[position, default: []].append(record)
           }
         }
       }
+      func preferred(_ lhs: ServerMediaItem, _ rhs: ServerMediaItem) -> Bool {
+        (lhs.id != original.id ? 1 : 0, lhs.id) < (rhs.id != original.id ? 1 : 0, rhs.id)
+      }
+      func completedFile(at position: Int) -> ServerMediaItem? {
+        guard let records = completed[position] else { return nil }
+        // 只比较覆盖末尾这一集的完播记录。先排除时间明确更早的副本，缺时间的再按身份打平，
+        // 避免三份以上副本混有未知时间时，两两比较的结果取决于遍历顺序。
+        let latest = records.compactMap(\.file.watchState.lastPlayedAt).max()
+        let candidates = records.filter { $0.file.watchState.lastPlayedAt == nil || $0.file.watchState.lastPlayedAt == latest }
+        return candidates.min { lhs, rhs in
+          if lhs.confirmed != rhs.confirmed { return lhs.confirmed }
+          let lhsDated = lhs.file.watchState.lastPlayedAt != nil
+          let rhsDated = rhs.file.watchState.lastPlayedAt != nil
+          if lhsDated != rhsDated { return lhsDated }
+          return preferred(lhs.file, rhs.file)
+        }?.file
+      }
       for position in copies.keys.sorted(by: >) {
-        guard var files = copies[position] else { continue }
-        // 进度相同优先保留媒体库本次选中的文件，不让字典遍历顺序决定续播来源。
-        files.sort { ($0.id != original.id ? 1 : 0, $0.id) < ($1.id != original.id ? 1 : 0, $1.id) }
-        if let watched = PlaybackEpisodeProgress.reachedCopy(in: files, coveringDates: covered[position] ?? []) {
-          return watched
-        }
+        guard let files = copies[position] else { continue }
+        let dates = completed[position]?.map(\.file.watchState.lastPlayedAt) ?? []
+        guard let watched = PlaybackEpisodeProgress.reachedCopy(in: files.sorted(by: preferred), coveringDates: dates)
+        else { continue }
+        if watched.resumes { return watched }
+
+        // 选服要比较看完最后一集的时间。看完 E01–E05 后再看一份 E03，仍以 E05 的观看记录为准。
+        let extent = order.completion(from: position, covered: Set(completed.keys))
+        guard let file = completedFile(at: extent.last),
+          let id = order.entries[extent.last].episode.tmdbEpisodeID else { return watched }
+        return .init(file: file, resumes: false, completion: .init(throughID: id, laterIDs: extent.laterIDs))
       }
       return nil
     }
@@ -1322,10 +1353,15 @@ nonisolated enum SeriesContinuation {
         switch place(watched) {
         case .placed(let covered, _):
           // 离散合并文件中间仍有未看的集。先接上它，后面的已看内容交给播放队列跳过。
-          var last = covered[0]
-          var remaining = completedBeyondGap(at: last).union(covered.dropFirst())
-          while remaining.remove(last + 1) != nil { last += 1 }
-          remainingCoverage = Set(remaining.compactMap { entries[$0].episode.tmdbEpisodeID })
+          let last: Int
+          if let completion = reached?.completion, let position = positions[completion.throughID] {
+            last = position
+            remainingCoverage = completion.laterIDs
+          } else {
+            let extent = order.completion(from: covered[0], covered: completedBeyondGap(at: covered[0]).union(covered.dropFirst()))
+            last = extent.last
+            remainingCoverage = extent.laterIDs
+          }
           let current = entries[last].episode.seasonNumber
           let following = last + 1
           if entries.indices.contains(following), (current > 0) == (entries[following].episode.seasonNumber > 0) {
