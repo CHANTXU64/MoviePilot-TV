@@ -1475,6 +1475,43 @@ extension ProtectedVideoReaderTests {
     XCTAssertFalse(diagnostics.joined().contains("fixture"))
   }
 
+  func testShortOfDataOnlyWhileFollowingBytesAreStillOnTheWay() async throws {
+    let (hold, release) = AsyncStream<Void>.makeStream()
+    defer { release.finish() }
+    let slow = try await PlaybackHTTPFixture.start(
+      responseForRequest: { Self.range($0, data: Data(0..<12), disconnectAfter: 6) },
+      beforeClosing: { for await _ in hold {} })
+    defer { slow.cancel() }
+    let reader = ProtectedVideoReader(url: try url(slow), headers: ["Cookie": "fixture"], probeDisc: false)
+    defer { reader.retire() }
+    XCTAssertFalse(reader.isShortOfData, "还没人来读")
+    let read = { (count: Int) in
+      await Task.detached {
+        var bytes = [UInt8](repeating: 0, count: count)
+        return reader.read(&bytes, size: Int32(count))
+      }.value
+    }
+    let first = await read(4)
+    XCTAssertEqual(first, 4)
+    XCTAssertFalse(reader.isShortOfData, "手里还有没取走的字节")
+    let second = await read(4)
+    XCTAssertEqual(second, 2)
+    XCTAssertTrue(reader.isShortOfData)
+
+    let whole = try await PlaybackHTTPFixture.start { Self.range($0, data: Data(0..<12)) }
+    defer { whole.cancel() }
+    let finished = ProtectedVideoReader(url: try url(whole), headers: ["Cookie": "fixture"], probeDisc: false)
+    defer { finished.retire() }
+    let all = await Task.detached {
+      var total: Int32 = 0
+      var bytes = [UInt8](repeating: 0, count: 12)
+      while case let count = finished.read(&bytes, size: 12), count > 0 { total += count }
+      return total
+    }.value
+    XCTAssertEqual(all, 12)
+    XCTAssertFalse(finished.isShortOfData, "整个文件都读完了")
+  }
+
   func testGatewayFailureOnlyResumesAfterReceivingData() async throws {
     for code in [502, 503, 504] {
       for midstream in [false, true] {

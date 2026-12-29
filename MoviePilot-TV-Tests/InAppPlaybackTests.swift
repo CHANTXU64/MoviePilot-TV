@@ -12166,6 +12166,126 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertNil(coordinator.presentation)
   }
 
+  /// 数据没到、连着卡到第三次才提示网速慢，之后同一个文件不再提示。跳转后的等待和解码跟不上都不算。
+  func testRepeatedStallsShortOfDataNotifySlowNetworkOnce() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let reporter = coordinator.reporterForTesting
+    let session = try await startEpisodeSession(coordinator)
+    var finishSwitch: ((PlaybackCoordinator.SwitchResult) -> Void)?
+    let (screen, signals) = partScreen(coordinator, session, onSwitchItem: { _, completion in
+      finishSwitch = completion
+    })
+    defer { screen.stop() }
+    let player = screen.enginePlayer
+    try await signals.waitUntilEngineTakesOver(player)
+    signals.finishReading(chapters: [])
+    signals.hasFirstFrame = true
+    try await waitUntil { screen.state == .playback && !screen.isWaitingForFirstFrame }
+
+    var position = 0.0
+    func play() {
+      for _ in 0..<3 {
+        player.clockDidChange(position, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+        position += 1
+      }
+    }
+    func setBuffering(_ buffering: Bool) async throws {
+      player.isBufferingForTesting = buffering
+      signals.rebufferProgress = buffering ? RebufferProgress(bufferedSeconds: position, targetSeconds: nil) : nil
+      try await waitUntil { screen.playbackState.isBuffering == buffering }
+    }
+    func stall() async throws {
+      play()
+      try await setBuffering(true)
+      try await setBuffering(false)
+    }
+
+    player.isShortOfSourceDataForTesting = false
+    for _ in 0..<4 { try await stall() }
+    XCTAssertNil(screen.playbackNotice, "解码跟不上不说网速")
+
+    player.isShortOfSourceDataForTesting = true
+    for _ in 0..<4 {
+      play()
+      signals.isSeeking = true
+      player.seekDidChange(.init(id: 1, origin: .programmatic, outcome: .began, target: position))
+      signals.isSeeking = false
+      try await setBuffering(true)
+      try await setBuffering(false)
+    }
+    XCTAssertNil(screen.playbackNotice, "跳转后的等待不算卡顿")
+
+    try await stall()
+    try await stall()
+    XCTAssertNil(screen.playbackNotice)
+
+    // 第三次缓冲正等着补查。换集期间旧引擎不再发事件，切换失败后仍可在原文件提示。
+    play()
+    player.isShortOfSourceDataForTesting = false
+    try await setBuffering(true)
+    player.isShortOfSourceDataForTesting = true
+    screen.playNewItem(intent: PlaybackIntent(item: BaseItemDto(id: "e2")))
+    XCTAssertEqual(screen.state, .loadingItem)
+    try await Task.sleep(for: .milliseconds(1400))
+    XCTAssertNil(screen.playbackNotice, "换集准备期间不提示旧文件网速慢")
+    try XCTUnwrap(finishSwitch)(.failed("模拟换集失败"))
+    try await setBuffering(false)
+
+    try await stall()
+    XCTAssertEqual(screen.consumePlaybackNotice(), "网速慢，播放可能会反复卡顿")
+    for _ in 0..<4 { try await stall() }
+    XCTAssertNil(screen.playbackNotice)
+
+    screen.stop()
+    await reporter.waitForQueued()
+  }
+
+  func testSlowSourceRecheckStopsAtInterruptionAndWorksAfterRetry() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSessionWithUserData(coordinator)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    let player = screen.enginePlayer
+    func ready() async throws {
+      try await engine.waitUntilEngineTakesOver(player)
+      engine.finishReading(chapters: [])
+      engine.hasFirstFrame = true
+      try await waitUntil { screen.state == .playback && !screen.isWaitingForFirstFrame && player.loadReturnedAt != nil }
+    }
+    func stall(at position: Double, short: Bool) {
+      player.isBufferingForTesting = false
+      screen.handlePlayerEvent(.updated, generation: player.generation)
+      for time in [position, position + 1] {
+        player.clockDidChange(time, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+      }
+      player.isShortOfSourceDataForTesting = short
+      player.isBufferingForTesting = true
+      screen.handlePlayerEvent(.updated, generation: player.generation)
+    }
+
+    try await ready()
+    stall(at: 10, short: true)
+    stall(at: 15, short: true)
+    stall(at: 20, short: false)
+    player.isShortOfSourceDataForTesting = true
+    engine.publishTransport(.error("模拟播放中断"))
+    try await waitUntil { screen.state == .error }
+    try await Task.sleep(for: .milliseconds(1400))
+    XCTAssertNil(screen.playbackNotice, "中断面板不能消耗本文件的提示机会")
+
+    player.isBufferingForTesting = false
+    screen.retryPlayback()
+    await coordinator.switchTaskForTesting?.value
+    try await ready()
+    stall(at: 25, short: false)
+    XCTAssertNil(screen.playbackNotice)
+    player.isShortOfSourceDataForTesting = true
+    try await waitUntil { screen.playbackNotice != nil }
+    XCTAssertEqual(screen.consumePlaybackNotice(), "网速慢，播放可能会反复卡顿")
+    screen.stop()
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
   /// 首帧前保持转圈。出画后只在持续缓冲时露出进度条，短暂抖动不打断操作。
   func testStartupWaitsForPictureAndBufferingRevealsProgressWithoutFlicker() async throws {
     let coordinator = makeCoordinator(makeService())

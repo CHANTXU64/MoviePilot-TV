@@ -287,6 +287,9 @@ final class MediaSession {
   @ObservationIgnored private var eventObservation: AnyCancellable?
   @ObservationIgnored private var positionObservation: AnyCancellable?
   let segments = MediaSegmentObserver()
+  @ObservationIgnored private lazy var slowSource = SlowSourceMonitor(
+    isShortOfData: { [enginePlayer] in enginePlayer.isShortOfSourceData },
+    notify: { [weak self] in self?.postNotice("网速慢，播放可能会反复卡顿") })
   @ObservationIgnored private var queueObservation: AnyCancellable?
   /// 播完时重新查下一集。
   @ObservationIgnored private var nextLookupTask: Task<Void, Never>?
@@ -315,10 +318,11 @@ final class MediaSession {
       updateQueue()
     }
     session.onInterruption = { [weak self] event in self?.presentInterruption(event) }
-    session.onNotice = { [weak self] message in
-      guard let self else { return }
-      self.playbackNotice = self.playbackNotice.map { $0 + "。" + message } ?? message
-    }
+    session.onNotice = { [weak self] in self?.postNotice($0) }
+  }
+
+  private func postNotice(_ message: String) {
+    playbackNotice = playbackNotice.map { $0 + "。" + message } ?? message
   }
 
   var player: (any MediaPlayer)? { playerAdapter }
@@ -450,13 +454,17 @@ final class MediaSession {
 
   /// 读源可能在画面仍正常播放时开始重试，等缓冲耗尽再提示。
   var sourceStallMessage: String? {
-    guard state == .playback, !isWaitingForFirstFrame, playbackRequestStatus == .playing,
-      pendingSeek == nil, playbackState.isBuffering else { return nil }
+    guard isUninterrupted, playbackState.isBuffering else { return nil }
     switch playbackState.sourceStall {
     case .reconnecting: return "正在重新连接…"
     case .exhausted: return "等待片源恢复…"
     case nil: return nil
     }
+  }
+
+  /// 已经出画、要求播放，也没有在跳转、换集或重新载入。这时停下来缓冲才是卡顿。
+  private var isUninterrupted: Bool {
+    state == .playback && !isWaitingForFirstFrame && playbackRequestStatus == .playing && pendingSeek == nil
   }
 
   var videoSize: CGSize { playerAdapter.videoState.videoSize }
@@ -495,6 +503,7 @@ final class MediaSession {
   /// 起播会话里的当前条目，首次起播和换集、换版本共用。倍速在载入后由播放器重新设上（引擎每次载入回到 1 倍速）。
   private func loadCurrentItem(sameSource: Bool = false) {
     playbackNotice = nil
+    if sameSource { slowSource.update(.interrupted) } else { slowSource.reset() }
     prepareItem(previous: sameSource ? playbackItem : nil)
     enginePlayer.setRate(effectiveRate)
     observedPosition = .seconds(session.startSeconds)
@@ -520,6 +529,7 @@ final class MediaSession {
     eventObservation = nil
     positionObservation = nil
     segments.stop()
+    slowSource.update(.interrupted)
     queueObservation = nil
     onExit(notice)
   }
@@ -785,6 +795,7 @@ final class MediaSession {
     commandError = nil
     guard pendingSeek != next else { return true }
     segments.seekStarted()
+    slowSource.update(.interrupted)
     pendingSeek = next
     if seekTask == nil {
       seekTask = Task { [weak self] in await self?.performPendingSeeks() }
@@ -866,6 +877,7 @@ final class MediaSession {
 
   private func presentInterruption(_ event: PlaybackSession.InterruptionEvent) {
     guard !isStopped else { return }
+    slowSource.update(.interrupted)
     switch event {
     case .interrupted(let message):
       let local = Duration.seconds(session.interruption?.position ?? 0)
@@ -960,6 +972,7 @@ final class MediaSession {
       cancelPendingSeek()
     }
     isSwitchingItem = true
+    slowSource.update(.interrupted)
     onSwitchItem(request) {
       [weak self] result in
       guard let self, !self.isStopped else { return }
@@ -1042,8 +1055,11 @@ final class MediaSession {
       syncPlaybackRequestStatus()
     case .positionConfirmed(let position, let playing):
       segments.confirm(position, playing: playing, generation: generation)
+      if playing, isUninterrupted { slowSource.playbackAdvanced(to: position) }
     case .seekStarted:
       segments.seekStarted()
+      // 卡住时引擎会自己跳转来恢复，那仍是同一次卡顿。
+      if !playbackState.isBuffering { slowSource.update(.interrupted) }
     case .seekLanded(let position):
       // 系统拖动没有应用内的 pendingSeek，本地请求则等 performPendingSeeks 确认最终目标。
       if !isSeeking, playbackRequestStatus == .paused {
@@ -1052,6 +1068,14 @@ final class MediaSession {
     case .failed, .tracksConfirmed:
       break
     }
+    guard !isStopped else { return }
+    slowSource.update(stallState)
+  }
+
+  private var stallState: SlowSourceMonitor.Playback {
+    guard isUninterrupted else { return .interrupted }
+    guard playbackState.isBuffering else { return .running }
+    return playbackState.sourceStall == nil ? .stalled : .disconnected
   }
 
   /// 界面上播放位置的最小刷新步长。
