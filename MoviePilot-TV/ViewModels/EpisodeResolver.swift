@@ -1073,15 +1073,17 @@ final class EpisodeResolver {
     // 观看记录已在选服前核对。仅剩媒体库推荐的未看文件可能还没有目标集。
     if !provisional, case .playServerFile(let file, false, nil) = choice,
       let offset = loaded.firstIndex(where: { $0.serverName == snapshot.server.name }),
-      case .loaded(let native) = loaded[offset],
-      let recovered = await recoveringPosition(of: file, in: native, context: context, round: round, reads: reads) {
-      var updated = loaded
-      updated[offset] = .loaded(recovered.index)
-      let proposal = try await choose(progress, updated, false)
-      if case .play(let episode, _, let resume, _) = proposal,
-        resume == nil || resume?.id == file.id, episode.tmdbEpisodeID == recovered.id {
-        loaded = updated
-        choice = proposal
+      case .loaded(let native) = loaded[offset] {
+      let recovered = await recoveringPositions(in: native, context: context, round: round, reads: reads) { $0.id == file.id }
+      if let id = recovered.recoveredJudgement(for: file)?.tmdbEpisodeID {
+        var updated = loaded
+        updated[offset] = .loaded(recovered)
+        let proposal = try await choose(progress, updated, false)
+        if case .play(let episode, _, let resume, _) = proposal,
+          resume == nil || resume?.id == file.id, episode.tmdbEpisodeID == id {
+          loaded = updated
+          choice = proposal
+        }
       }
     }
     try scope.check()
@@ -1110,8 +1112,7 @@ final class EpisodeResolver {
     }
     // 只有本人实际看到一半的文件才允许退回原文件续播。完播后的下一集必须按目标集复核。
     var originalFile: EpisodeFileJudgement?
-    if let next = progress.upNext, next.resumes, case .play(let episode, _, let resume?, _) = choice,
-      resume.id == next.episode.id,
+    if case .play(let episode, _, let resume?, _) = choice, resume.watchState.resumes,
       case .loaded(let index) = loaded.first(where: { $0.serverName == progress.serverName }),
       let target = index.recoveredJudgement(for: resume), target.tmdbEpisodeID == episode.tmdbEpisodeID {
       originalFile = target
@@ -1391,12 +1392,11 @@ final class EpisodeResolver {
       }
       let native = index.forDisplay(group: context.episodeGroup)
       // 原生排序里的最后一集可能只是当前编排的中间一集。先找到观看位置，再比较各服进度和计算下一集。
-      if let watched = snapshot.progress.watched,
-        let recovered = await recoveringPosition(of: watched, in: native, context: context, round: refresh, reads: reads) {
-        return .loaded(recovered.index)
+      let resolved = await recoveringPositions(in: native, context: context, round: refresh, reads: reads) {
+        $0.watchState.completed || $0.watchState.resumes
       }
       try scope.check()
-      return .loaded(native)
+      return .loaded(resolved)
     } catch {
       try PlaybackServerPool.rethrowIfInterrupted(error)
       try scope.check()
@@ -1404,20 +1404,27 @@ final class EpisodeResolver {
     }
   }
 
-  /// 用本人清单里的文件反查位置。只补这份文件，其他集仍先走原生匹配和按季补查。
-  private func recoveringPosition(
-    of file: ServerMediaItem, in native: ServerEpisodeIndex, context: EpisodePlaybackContext,
-    round: RefreshRound, reads: MoviePilotReads
-  ) async -> (index: ServerEpisodeIndex, id: Int)? {
-    guard native.recoveryInputs.contains(where: { $0.item.id == file.id }),
+  /// 同一轮只核对一次编排。只把此次需要定位的文件带回续播索引，其他位置仍先查原生列表。
+  private func recoveringPositions(
+    in native: ServerEpisodeIndex, context: EpisodePlaybackContext, round: RefreshRound, reads: MoviePilotReads,
+    including: (ServerMediaItem) -> Bool
+  ) async -> ServerEpisodeIndex {
+    let files = native.recoveryInputs.map(\.item).filter(including)
+    guard !files.isEmpty,
       let recovered: ServerEpisodeIndex = await PlaybackMetadataLookup.withinTimeout(PlaybackMetadataLookup.timeout, {
         try? await self.recover(native, context: context, round: round, reads: reads, seeking: [])
-      }), let target = recovered.recoveredJudgement(for: file), target.recovery?.verified == true,
-      let id = target.tmdbEpisodeID, let candidate = recovered.uncertain[id]?.first(where: { $0.item.id == file.id })
-    else { return nil }
+      }) else { return native }
+    var byEpisode: [Int: [ServerEpisodeIndex.UncertainFile]] = [:]
+    for file in files {
+      guard let target = recovered.recoveredJudgement(for: file), target.recovery?.verified == true,
+        let id = target.tmdbEpisodeID, let match = recovered.numberMatches[file.id]?[id] else { continue }
+      byEpisode[id, default: []].append(.init(item: file, match: match))
+    }
     var result = native
-    result.addRecovered([candidate], for: id, evidence: recovered.recoveryEvidence)
-    return (result, id)
+    for (id, candidates) in byEpisode {
+      result.addRecovered(candidates, for: id, evidence: recovered.recoveryEvidence)
+    }
+    return result
   }
 
   /// 一轮强制重读（详情页重试、起播时重读过时的服务器、播完重读当前服务器）。各台服务器的集索引都重读；

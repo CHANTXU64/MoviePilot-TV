@@ -36032,6 +36032,97 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(versions.preference(for: ref), .remembered("other"))
   }
 
+  func testHeaderOrdersAllRecoveredHistoryBeforeResumingAndAdvancing() async throws {
+    let (coordinator, api, streams) = mpPlayback(admin: false, version: "v3.4.0")
+    _ = try mpSeriesFixture()
+    // 媒体库中最后的 S04E02 是已看完的第 51 集。真正看到一半的第 53 集排在它前面。
+    let order = #"[{"id":51,"episode_number":51},{"id":52,"episode_number":52},{"id":53,"episode_number":53},{"id":54,"episode_number":54}]"#
+    PlaybackURLProtocol.stub.configure {
+      Self.addResumableFourthSeason(to: &$0, matching: 53)
+      let first = $0.browse["mp|detail|alternate"]!
+      let second = #"{"item_id":"old","item_type":"Episode","title":"第二集","season_number":4,"episode_number":2,"series_id":"s1","played":true,"part_count":1,"duration_ms":3600000}"#
+      $0.browse["mp|season-episodes|s1|season4"] = "[\(first),\(second)]"
+      $0.tmdbEpisodes["/api/v1/media/group/seasons/split"] = #"[{"season_number":4,"episode_count":2}]"#
+      $0.tmdbEpisodes["/api/v1/tmdb/100/4?episode_group=split"] =
+        #"[{"id":53,"episode_number":1,"air_date":"2025-03-12"},{"id":51,"episode_number":2}]"#
+      let completed = #"{"item_id":"e52","item_type":"Episode","title":"第52集","season_number":1,"episode_number":52,"series_id":"s1","tmdb_id":"52","played":true,"part_count":1,"duration_ms":3600000}"#
+      let next = #"{"item_id":"e54","item_type":"Episode","title":"第54集","season_number":1,"episode_number":54,"series_id":"s1","tmdb_id":"54","part_count":1,"duration_ms":3600000}"#
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(completed),\(next)]"
+      $0.browse["mp|detail|e54"] = String(next.dropLast()) + #","media_sources":[{"id":"source54"}]}"#
+    }
+    let model = try mpContinueDetail(api, episodes: order, info: #"[{"season_number":1,"episode_count":54}]"#)
+    defer { model.cancelForPop(); coordinator.endCurrentSession() }
+    await model.waitForMediaServerCheckForTesting()
+    await model.waitForSeriesProgressForTesting()
+    XCTAssertEqual(headerEpisode(model)?.episode.tmdbEpisodeID, 53)
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.startSeconds, 600)
+    XCTAssertEqual(streams.selected, ["mp|alternate|alt"])
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 53)
+    guard case .play(let entry, false) = try await coordinator.adjacentEpisode(.next, from: session.playback)
+    else { return XCTFail("第 53 集续播后应按集列表接播第 54 集") }
+    XCTAssertEqual(entry.item.id, "e54")
+    assertNoAdministrativePlaybackRequests()
+  }
+
+  func testHeaderAdvancesPastBothRecoveredAndNativeCompletedEpisodes() async throws {
+    try await checkMixedSeasonHeader(played: [52], expected: 53)
+  }
+
+  func testRecoveredWatchHistorySurvivesConfirmedCopyWithoutReplacingIt() async throws {
+    try await checkMixedSeasonHeader(nativeCopy: true, expected: 52)
+  }
+
+  func testMixedSeasonHeaderResumesTheLaterNativeFile() async throws {
+    try await checkMixedSeasonHeader(resuming: 52, expected: 52)
+  }
+
+  func testMixedSeasonHeaderDoesNotResumeAnOldPositionOnACompletedCopy() async throws {
+    try await checkMixedSeasonHeader(nativeCopy: true, resuming: 51, expected: 52)
+  }
+
+  func testMixedSeasonHeaderRestartsWithTheConfirmedCopyAfterCompletion() async throws {
+    try await checkMixedSeasonHeader(nativeCopy: true, played: [52, 53], expected: 51)
+  }
+
+  private func checkMixedSeasonHeader(
+    nativeCopy: Bool = false, played: Set<Int> = [], resuming: Int? = nil, expected: Int
+  ) async throws {
+    let (coordinator, api, streams) = mpPlayback(admin: false, version: "v3.4.0")
+    let context = try mpSeriesFixture().context
+    let order = #"[{"id":51,"episode_number":51},{"id":52,"episode_number":52},{"id":53,"episode_number":53}]"#
+    let completed = #"{"item_id":"alternate","item_type":"Episode","title":"第一集","season_number":4,"episode_number":1,"series_id":"s1","played":true,"part_count":1,"duration_ms":3600000,"premiere_date":"2025-03-12"}"#
+    PlaybackURLProtocol.stub.configure { scenario in
+      Self.addFourthSeason(to: &scenario, matching: 51)
+      scenario.browse["mp|season-episodes|s1|season4"] = "[\(completed)]"
+      let files = ((nativeCopy ? 51 : 52)...53).map { number -> String in
+        let file = #"{"item_id":"e\#(number)","item_type":"Episode","title":"第\#(number)集","season_number":1,"episode_number":\#(number),"series_id":"s1","tmdb_id":"\#(number)","played":\#(played.contains(number)),"resume_position_ms":\#(resuming == number ? 600000 : 0),"part_count":1,"duration_ms":3600000}"#
+        scenario.browse["mp|detail|e\(number)"] = String(file.dropLast()) + #","media_sources":[{"id":"source\#(number)"}]}"#
+        return file
+      }
+      scenario.browse["mp|season-episodes|s1|season1"] = "[\(files.joined(separator: ","))]"
+    }
+    let model = try mpContinueDetail(api, episodes: order, info: #"[{"season_number":1,"episode_count":53}]"#)
+    defer { model.cancelForPop(); coordinator.endCurrentSession() }
+    await model.waitForMediaServerCheckForTesting()
+    await model.waitForSeriesProgressForTesting()
+    XCTAssertEqual(headerEpisode(model)?.episode.tmdbEpisodeID, expected)
+    if nativeCopy {
+      let episodes = MoviePilotEpisode.list(try JSONDecoder().decode([TmdbEpisode].self, from: Data(order.utf8)), season: 1)
+      let lookup = await coordinator.episodePlaybackLookup(for: episodes, context: context)
+      XCTAssertEqual(lookup?.candidates[51]?.map(\.id.itemID), ["e51"])
+    }
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.item.id, "e\(expected)")
+    XCTAssertEqual(session.startSeconds, resuming == expected ? 600 : 0)
+    XCTAssertEqual(streams.selected, ["mp|e\(expected)|source\(expected)"])
+    assertNoAdministrativePlaybackRequests()
+  }
+
   func testHeaderFindsNativeNextEpisodeAfterCompletingRecoveredFile() async throws {
     try await checkHeaderAfterCompletingRecoveredFile(otherServer: false)
   }

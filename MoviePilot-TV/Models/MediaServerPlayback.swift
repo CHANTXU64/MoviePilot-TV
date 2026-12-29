@@ -1191,6 +1191,33 @@ nonisolated enum PlaybackEpisodeProgress {
     return regular.isEmpty ? available : regular
   }
 
+  /// 媒体库可同时返回已看标记和旧的续播点，必须保留副本比较后的结论。
+  typealias Reached = (file: ServerMediaItem, resumes: Bool)
+
+  /// 原生顺序和剧集组顺序只决定哪些文件对应同一集。两者用相同规则判断副本是否正在重看。
+  static func reachedCopy(in copies: [ServerMediaItem], coveringDates: [Date?]) -> Reached? {
+    let isCovered = !coveringDates.isEmpty
+    let resumable = copies.filter { $0.watchState.resumes }
+    // 重新在看：看到一半的那份比每一份看完的都播得晚（时间都读得到）。
+    let rewatched = resumable.filter { copy in
+      guard let resumedAt = copy.watchState.lastPlayedAt,
+        isCovered || copies.contains(where: \.watchState.completed)
+      else { return false }
+      return coveringDates.allSatisfy { $0.map { resumedAt > $0 } ?? false }
+        && copies.filter(\.watchState.completed).allSatisfy { $0.watchState.lastPlayedAt.map { resumedAt > $0 } ?? false }
+    }
+    if let latest = rewatched.max(by: {
+      ($0.watchState.lastPlayedAt ?? .distantPast) < ($1.watchState.lastPlayedAt ?? .distantPast)
+    }) {
+      return (latest, true)
+    }
+    if let watched = copies.filter(\.watchState.completed).max(by: { (lastEpisode($0) ?? 0) < (lastEpisode($1) ?? 0) }) {
+      return (watched, false)
+    }
+    if isCovered { return nil }
+    return resumable.max(by: { $0.watchState.watchedSeconds < $1.watchState.watchedSeconds }).map { ($0, true) }
+  }
+
   /// 有文件的正片集按季号集号排好。先把看完的文件包含的集都记下来，再逐集判断看完、看到一半，
   /// 不让同一集的另一份文件（单独的 E02 带着旧续播点、单独的 E01 排在合集前面）盖掉合集已看完的范围。
   /// 例外是重新在看：看到一半的那份比看完的（同一集的另一份、包含这一集的合集）都播得晚，这一集算看到一半，接着播它；
@@ -1224,29 +1251,10 @@ nonisolated enum PlaybackEpisodeProgress {
       let coveringWatched = first.seasonNumber.flatMap { season in
         first.episodeNumber.map { episode in covered[season]?.filter { $0.range.contains(episode) } ?? [] }
       } ?? []
-      let isCovered = !coveringWatched.isEmpty
-      let resumable = copies.filter { $0.watchState.resumes }
-      // 重新在看：看到一半的那份比每一份看完的都播得晚（时间都读得到）。
-      let rewatched = resumable.filter { copy in
-        guard let resumedAt = copy.watchState.lastPlayedAt,
-          isCovered || copies.contains(where: \.watchState.completed)
-        else { return false }
-        return coveringWatched.allSatisfy { $0.playedAt.map { resumedAt > $0 } ?? false }
-          && copies.filter(\.watchState.completed).allSatisfy { $0.watchState.lastPlayedAt.map { resumedAt > $0 } ?? false }
+      guard let reached = reachedCopy(in: copies, coveringDates: coveringWatched.map(\.playedAt)) else {
+        return Slot(item: first, watched: false, covered: !coveringWatched.isEmpty, resumable: false)
       }
-      if let latest = rewatched.max(by: {
-        ($0.watchState.lastPlayedAt ?? .distantPast) < ($1.watchState.lastPlayedAt ?? .distantPast)
-      }) {
-        return Slot(item: latest, watched: false, covered: false, resumable: true)
-      }
-      if let watched = copies.filter(\.watchState.completed).max(by: { (lastEpisode($0) ?? 0) < (lastEpisode($1) ?? 0) }) {
-        return Slot(item: watched, watched: true, covered: false, resumable: false)
-      }
-      if isCovered { return Slot(item: first, watched: false, covered: true, resumable: false) }
-      if let resumed = resumable.max(by: { $0.watchState.watchedSeconds < $1.watchState.watchedSeconds }) {
-        return Slot(item: resumed, watched: false, covered: false, resumable: true)
-      }
-      return Slot(item: first, watched: false, covered: false, resumable: false)
+      return Slot(item: reached.file, watched: !reached.resumes, covered: false, resumable: reached.resumes)
     }
     return slots.enumerated().sorted { lhs, rhs in
       let left = (lhs.element.item.seasonNumber ?? Int.max, lhs.element.item.episodeNumber ?? Int.max, lhs.offset)

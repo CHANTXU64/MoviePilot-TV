@@ -1204,9 +1204,46 @@ nonisolated enum SeriesContinuation {
         return .openPanel(entries[pool[0]].episode)
       }
 
-      /// 接着看到一半的那份。
-      if let upNext, upNext.resumes {
-        let file = upNext.episode
+      // 混排时媒体库原生季号的先后不代表观看顺序。仅在原观看位置可核实时替换它，
+      // 保留原始条目给续播、选版和进度写回。合并文件按首集定位，后续覆盖仍由下方决策表处理。
+      func orderedWatch() -> PlaybackEpisodeProgress.Reached? {
+        let resuming = upNext?.resumes == true
+        guard let original = resuming ? upNext?.episode : lastWatched else { return nil }
+        let fallback = (original, resuming)
+        guard let index, !index.recoveryEvidence.isEmpty else { return fallback }
+        let history = index.mixedWatchHistory()
+        guard history[original.id] != nil else { return fallback }
+        var copies: [Int: [ServerMediaItem]] = [:]
+        var covered: [Int: [Date?]] = [:]
+        for (file, ids) in history.values {
+          let mapped = ids.compactMap { positions[$0] }
+          if mapped.count < ids.count { needAny() }
+          guard let first = mapped.min(), entries[first].episode.seasonNumber > 0 else {
+            if file.id == original.id { return fallback }
+            continue
+          }
+          copies[first, default: []].append(file)
+          if file.watchState.completed {
+            for position in mapped where position != first {
+              covered[position, default: []].append(file.watchState.lastPlayedAt)
+            }
+          }
+        }
+        for position in copies.keys.sorted(by: >) {
+          guard var files = copies[position] else { continue }
+          // 进度相同优先保留媒体库本次选中的文件，不让字典遍历顺序决定续播来源。
+          files.sort { ($0.id != original.id ? 1 : 0, $0.id) < ($1.id != original.id ? 1 : 0, $1.id) }
+          if let watched = PlaybackEpisodeProgress.reachedCopy(in: files, coveringDates: covered[position] ?? []) {
+            return watched
+          }
+        }
+        return fallback
+      }
+
+      let reached = orderedWatch()
+      // 接着看到一半的那份。
+      if let reached, reached.resumes {
+        let file = reached.file
         switch place(file) {
         case .placed(let covered, let candidate):
           let entry = entries[covered[0]]
@@ -1256,7 +1293,7 @@ nonisolated enum SeriesContinuation {
       }
 
       let listNext: ListNext
-      if let watched = lastWatched {
+      if let watched = reached?.file {
         switch place(watched) {
         case .placed(let covered, _):
           // 离散合并文件中间仍有未看的集。先接上它，后面的已看内容交给播放队列跳过。

@@ -1001,13 +1001,18 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
   mutating func addRecovered(
     _ files: [UncertainFile], for id: Int, evidence: [String: EpisodeGroupRecovery.Evidence]
   ) {
-    guard confirmed[id] == nil, uncertain[id] == nil, !files.isEmpty,
-      !disputedCoverage.contains(id), !uncertainGroupEpisodes.contains(id) else { return }
-    uncertain[id] = files
+    guard !files.isEmpty, !disputedCoverage.contains(id), !uncertainGroupEpisodes.contains(id) else { return }
+    // 续播需要知道每份文件的位置。只有本服还没有候选时，找回的文件才参与选片。
+    let selectable = confirmed[id] == nil && uncertain[id] == nil
+    if selectable { uncertain[id] = files }
     for file in files {
-      // 手选也依赖本次查到的编排，但互斥候选不代表同一文件覆盖多集。
-      if let proof = evidence[file.item.id] { recoveryEvidence[file.item.id] = proof }
-      if !file.match.requiresManualConfirmation { numberMatches[file.item.id] = [id: file.match] }
+      let itemID = file.item.id
+      if file.match.requiresManualConfirmation {
+        guard selectable else { continue }
+      } else {
+        numberMatches[itemID] = [id: file.match]
+      }
+      if let proof = evidence[itemID] { recoveryEvidence[itemID] = proof }
     }
   }
 
@@ -1480,6 +1485,28 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
       file: file, tmdbEpisodeID: tmdbEpisodeID, basis: confirmedBy[file.id],
       coverage: coverage(of: file), listedSeriesID: listedSeriesIDs[file.id],
       recovery: proof, recoveryDates: proof?.dates ?? .init())
+  }
+
+  /// 仅在观看记录用到了找回的编号时，按文件汇总同一轮清单的进度。候选优先级不影响文件归属。
+  func mixedWatchHistory() -> [String: (file: ServerMediaItem, ids: Set<Int>)] {
+    guard !recoveryEvidence.isEmpty else { return [:] }
+    var history: [String: (file: ServerMediaItem, ids: Set<Int>)] = [:]
+    func numbered(_ file: ServerMediaItem) {
+      guard !conflictingFileIDs.contains(file.id), let matches = numberMatches[file.id],
+        !matches.isEmpty, !matches.values.contains(where: \.requiresManualConfirmation),
+        file.watchState.completed || file.watchState.resumes else { return }
+      history[file.id] = (file, Set(matches.keys))
+    }
+    for input in recoveryInputs { numbered(input.item) }
+    guard !history.isEmpty else { return [:] }
+    for candidates in uncertain.values { for candidate in candidates { numbered(candidate.item) } }
+    for candidates in additionalCandidates.values { for candidate in candidates { numbered(candidate.item) } }
+    for (id, files) in confirmed {
+      for file in files where file.watchState.completed || file.watchState.resumes {
+        history[file.id] = (file, coverageByFile[file.id] ?? [id])
+      }
+    }
+    return history
   }
 
   /// 只给已在本服唯一落位的原文件补队列，不以另一份副本替换进度来源。
