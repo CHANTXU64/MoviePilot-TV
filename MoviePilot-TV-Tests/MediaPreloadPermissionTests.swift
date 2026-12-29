@@ -295,7 +295,30 @@ final class MediaPreloadPermissionTests: XCTestCase {
     }
   }
 
-  /// 卡片指定第 1 季、完整详情带第 2 季：按卡片指定的季预热，和详情页剧集行初始季一致，且只预热这一季。
+  func testSingleSeasonActionStopsWhen340RequiresTVPermission() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(MediaPreloadPermissionURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(MediaPreloadPermissionURLProtocol.self) }
+    let stub = MediaPreloadPermissionURLProtocol.stub
+    stub.reset()
+    let api = APIService.isolatedTestingInstance()
+    configureStandardSubscriber(api, features: ["subscribe.tv": false, "subscribe.movie": true])
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.10")
+    let task = MediaPreloadTask(
+      partialMedia: MediaInfo(tmdb_id: 127, title: "单季详情", type: "电视剧"), apiService: api)
+    task.start()
+    defer { task.cancel() }
+    try await waitUntil("单季订阅就绪") {
+      task.isSeasonDataLoaded && task.seasonViewModel?.detailSeasonPresentation().singleSeason != nil
+    }
+    let seasons = try XCTUnwrap(task.seasonViewModel)
+    let season = try XCTUnwrap(seasons.detailSeasonPresentation().singleSeason)
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
+    XCTAssertTrue(api.accessPolicy.canSubscribe)
+    XCTAssertNil(task.seasonViewModel)
+    XCTAssertNil(seasons.detailSeasonPresentation().singleSeason)
+    XCTAssertNil(seasons.startSeasonAction(season: season, isSubscribed: false, isCurrent: { true }))
+  }
+
   func testSamePreloadResumesSeasonAndMovieChecksWhenOldVersionIsConfirmed() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(MediaPreloadPermissionURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(MediaPreloadPermissionURLProtocol.self) }

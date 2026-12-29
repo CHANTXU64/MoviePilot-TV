@@ -1046,9 +1046,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 应用内播放不可用、哪台都没找到或都读不到时为 nil：详情页照常显示「播放」，集列表按默认的季。
   /// 有 `context`（详情页有 TMDB 编号）时读这台服务器上这部剧的每一份副本（几个媒体库各有一份时，在哪份上看的都算，
   /// 和集列表找的是同一批，见 `EpisodeResolver.readSeries`）；没有时只读 `target` 那一份。
-  func seriesProgress(for target: PlaybackTarget, context: EpisodePlaybackContext? = nil) async -> EpisodeResolver.SeriesProgress? {
+  func seriesProgress(
+    for target: PlaybackTarget, context: EpisodePlaybackContext? = nil, onMissing: () -> Void = {}
+  ) async -> EpisodeResolver.SeriesProgress? {
     if let context { return await seriesProgress(context) }
-    return await withLocatedLibraryItem(target) { server, connection, found, read -> EpisodeResolver.SeriesProgress? in
+    return await withLocatedLibraryItem(target, onMissing: onMissing) { server, connection, found, read -> EpisodeResolver.SeriesProgress? in
       guard found.kind == .series else { return nil }
       let episodes = try await connection.episodes(seriesID: found.id)
         .continuationItems(using: read, on: connection, workTMDBID: found.externalIDs["tmdb"].flatMap(Int.init))
@@ -1503,7 +1505,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 找法与起播相同（见 `prepare`）：入库条目按外部编号找、只在所属服务器上按 ID 兜底。
   /// 起播前先等上一次播放的进度写回发完（最多 `pendingReportWait`）。
   private func withLocatedLibraryItem<T>(
-    _ target: PlaybackTarget,
+    _ target: PlaybackTarget, onMissing: () -> Void,
     _ body: @escaping (PlaybackServer, any MediaServerConnection, ServerMediaItem, PlaybackProgressRead) async throws -> T?
   ) async -> T? {
     guard scope.canContinue, allowsPlayback else { return nil }
@@ -1511,20 +1513,24 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     let read = reporter.progressRead
     return try? await serverPool.withCatalog { catalog in
       guard let lookup = try LibraryLookup(target, in: catalog), self.scope.canContinue else { return nil }
+      var missing = !lookup.servers.isEmpty
       for server in lookup.servers {
         do {
           let result = try await self.serverPool.withConnection(to: server) { connection -> T? in
             let found = try await self.libraryItems(lookup, catalog: catalog, on: connection).items.first
             try self.scope.check()
             guard let found else { return nil }
+            missing = false
             return try await body(server, connection, found, read)
           }
           if let result { return result }
         } catch {
           try PlaybackServerPool.rethrowIfInterrupted(error)
+          missing = false
           Logger.warning("[Playback] 读观看进度失败（\(server.name)）：\(PlaybackError.message(for: error))")
         }
       }
+      if missing { onMissing() }
       return nil
     }
   }

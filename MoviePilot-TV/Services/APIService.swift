@@ -514,6 +514,7 @@ class APIService: ObservableObject {
       supportsLocalMediaServer = supportsLocal
       // 同号发行版互换不会产生版本通知。先让旧目录和目标失效，再让已打开的页面重读。
       mediaServerConfigCache.invalidateAll()
+      activeSessionScope?.invalidateCardStatuses()
       if !supportsLocalMediaServer { activeSessionScope?.retireLocalMediaServer() }
       localMediaServerChanges.send()
     }

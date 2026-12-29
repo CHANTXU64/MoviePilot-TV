@@ -341,13 +341,15 @@ struct CardLibraryLookup: View {
   private struct Request: Equatable {
     let query: MediaStatusQuery
     let version: BackendVersion
+    let supportsLocalMediaServer: Bool
     let credential: UUID
     let visible: Bool
   }
 
   var body: some View {
     let request = Request(
-      query: query, version: api.backendVersion, credential: api.session.credentialID,
+      query: query, version: api.backendVersion, supportsLocalMediaServer: api.supportsLocalMediaServer,
+      credential: api.session.credentialID,
       visible: visible && active && scenePhase == .active)
     Color.clear
       .onGeometryChange(for: Bool.self) { geometry in

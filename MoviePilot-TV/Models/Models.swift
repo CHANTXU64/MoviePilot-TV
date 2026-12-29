@@ -1625,6 +1625,7 @@ nonisolated struct MediaServerType: RawRepresentable, Codable, Hashable, Equatab
   init(rawValue: String) { self.rawValue = rawValue }
 
   static let emby = MediaServerType(rawValue: "emby")
+  static let local = MediaServerType(rawValue: "local")
   static let jellyfin = MediaServerType(rawValue: "jellyfin")
   static let plex = MediaServerType(rawValue: "plex")
   static let trimemedia = MediaServerType(rawValue: "trimemedia")

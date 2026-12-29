@@ -16,7 +16,7 @@ enum MediaLibraryAppLink {
   static func isSupported(serverType: MediaServerType?) -> Bool {
     guard let serverType else { return true }
     switch serverType {
-    case .jellyfin, .trimemedia, .ugreen, .zspace, .vyo:
+    case .local, .jellyfin, .trimemedia, .ugreen, .zspace, .vyo:
       return false
     default:
       return true

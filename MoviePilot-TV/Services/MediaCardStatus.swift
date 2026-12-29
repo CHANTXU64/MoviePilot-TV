@@ -13,9 +13,10 @@ nonisolated struct MediaStatusQuery: Hashable, Encodable, Sendable {
     media_source == identity.source && media_id == identity.mediaId && MediaIdentifier.normalizedTMDBType(mtype) == type
   }
 
-  init?(_ media: MediaInfo) {
+  init?(_ media: MediaInfo, sourceSeason: Int? = nil) {
+    let season = sourceSeason ?? media.season
     guard !media.isCollection, media.subscribeShare == nil,
-      let type = media.type, type == "电影" || type == "电视剧", (media.season ?? 0) >= 0
+      let type = media.type, type == "电影" || type == "电视剧", (season ?? 0) >= 0
     else { return nil }
     let identity = media.identity
     // 半对、零值或非法来源会使整批返回 422。无编号时仍可按标题查询角标。
@@ -31,7 +32,7 @@ nonisolated struct MediaStatusQuery: Hashable, Encodable, Sendable {
     title = media.title
     year = media.year
     mtype = type
-    season = media.season
+    self.season = season
   }
 }
 

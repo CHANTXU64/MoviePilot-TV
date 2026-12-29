@@ -86,7 +86,7 @@ final class SessionScope {
     cardStatusInvalidations.send((identity, type))
   }
 
-  private func invalidateCardStatuses() {
+  func invalidateCardStatuses() {
     mediaCardStatuses.invalidateAll()
     mediaStatusBatcher.discardPending()
   }

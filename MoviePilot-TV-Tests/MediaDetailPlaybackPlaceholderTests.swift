@@ -469,6 +469,78 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     XCTAssertNotNil(model.inAppPlaybackTarget)
   }
 
+  func testMappingRechecksSourceSeasonBeforeAndAfterWholeSeriesDetail() async throws {
+    let stub = DetailPlaceholderURLProtocol.stub
+    for (beforeDetail, type) in [(true, "电视剧"), (false, "电视剧"), (true, "tv"), (false, "剧集")] {
+      stub.reset()
+      let api = makeService(version: "v3.4.0")
+      let card = MediaInfo(douban_id: "1234", source: "douban", title: "简称", type: type, season: 2)
+      let detail = MediaInfo(douban_id: "1234", source: "douban", title: "完整剧名", type: "电视剧")
+      let identity = try XCTUnwrap(card.identity)
+      stub.configure { $0.mediaServers = Self.embyServerJSON }
+      let model = makeViewModel(detail: card, apiService: api)
+      if beforeDetail {
+        _ = try await api.fetchMediaMapping(identity: identity, type: "电视剧", season: 2)
+      }
+      model.applyFullDetail(detail)
+      await model.waitForMediaServerCheckForTesting()
+      if !beforeDetail {
+        XCTAssertNil(model.inAppPlaybackTarget)
+        let url = try XCTUnwrap(stub.requests().first { $0.path.hasSuffix("/mediaserver/exists") })
+        XCTAssertEqual(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "season" }?.value, "2")
+        _ = try await api.fetchMediaMapping(identity: identity, type: "电视剧", season: 2)
+        await model.waitForMediaServerCheckForTesting()
+      }
+      let query = try XCTUnwrap(stub.batches().first?.first)
+      XCTAssertEqual(stub.batches().count, 1)
+      XCTAssertEqual(query["title"] as? String, "完整剧名")
+      XCTAssertEqual(query["season"] as? Int, 2)
+      XCTAssertEqual(model.episodePlayback?.libraryItem?.itemID, "item-1234")
+      XCTAssertNotNil(model.inAppPlaybackTarget)
+      model.cancelForPop()
+    }
+  }
+
+  func testMappedSourceNeverUsesAnotherSeasonsCardHit() async throws {
+    let api = makeService(version: "v3.4.0")
+    let card = MediaInfo(douban_id: "1234", source: "douban", title: "来源", type: "电视剧", season: 2)
+    let detail = MediaInfo(douban_id: "1234", source: "douban", title: "来源", type: "电视剧", season: 3)
+    let stub = DetailPlaceholderURLProtocol.stub
+    stub.configure {
+      $0.mediaServers = Self.embyServerJSON
+      $0.cardResponse = #"[{"item_id":"season2","server":"Emby"}]"#
+    }
+    _ = try await api.mediaCardStatus(for: XCTUnwrap(MediaStatusQuery(card)))
+    let model = MediaDetailViewModel(detail: detail, routeMedia: card, apiService: api)
+    defer { model.cancelForPop() }
+    model.applyFullDetail(detail)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertNil(model.inAppPlaybackTarget)
+    stub.configure { $0.cardResponse = #"[{"item_id":"season3","server":"Emby"}]"# }
+    api.sessionScope.mappingDidResolve(identity: try XCTUnwrap(card.identity), type: "tv")
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(stub.batches().compactMap { $0.first?["season"] as? Int }, [2, 3])
+    XCTAssertEqual(model.episodePlayback?.libraryItem?.itemID, "season3")
+  }
+
+  func testChangingEditionClearsCardHitsAndMissesWithoutPlaybackCatalog() async throws {
+    let api = makeService(version: "v3.4.0")
+    let key = try XCTUnwrap(MediaStatusQuery(movie(title: "本地库")))
+    let stub = DetailPlaceholderURLProtocol.stub
+    stub.configure { $0.cardResponse = #"[{"item_id":"local42","server":"MoviePilot Local"}]"# }
+    let original = try await api.mediaCardStatus(for: key)
+    XCTAssertEqual(original.item?.itemID, "local42")
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0", APP_EDITION: "lite")
+    stub.configure { $0.cardResponse = #"[{"item_id":null,"subscribed":false}]"# }
+    let lite = try await api.mediaCardStatus(for: key)
+    XCTAssertNil(lite.item)
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
+    stub.configure { $0.cardResponse = #"[{"item_id":"local43","server":"MoviePilot Local"}]"# }
+    let restored = try await api.mediaCardStatus(for: key)
+    XCTAssertEqual(restored.item?.itemID, "local43")
+    XCTAssertEqual(stub.batches().count, 3)
+  }
+
   func testSourceMappingDuringPreloadRechecksBatchOnlyOnSupportedVersions() async throws {
     let stub = DetailPlaceholderURLProtocol.stub
     for (version, canRecheck) in [("v3.2.18", false), ("v3.3.0", false), ("v3.3.1", true), ("v3.3.1-1", true)] {
