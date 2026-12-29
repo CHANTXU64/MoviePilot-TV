@@ -535,6 +535,11 @@ struct ImageNavigationEntry: Identifiable, Hashable {
   let loadingPosterURL: URL?
   let presentationStyle: MediaDetailPresentationStyle
 
+  var usesDetailDissolve: Bool {
+    guard case .media(let media) = route else { return false }
+    return presentationStyle == .standard && media.collection_id == nil
+  }
+
   init(
     id: UUID = UUID(),
     route: ImageNavigationRoute,
@@ -1228,7 +1233,14 @@ final class ImageNavigationCoordinator: ObservableObject {
       sourcePosterSources: sourcePosterSources,
       awaitsTargetResolution: awaitsTargetResolution
     )
-    path.append(entry)
+    // tvOS 动画入栈会把焦点留在前一页。详情先完成交接，画面由目标页单独淡入。
+    if entry.usesDetailDissolve {
+      var transaction = Transaction()
+      transaction.disablesAnimations = true
+      withTransaction(transaction) { path.append(entry) }
+    } else {
+      path.append(entry)
+    }
   }
 
   private func prepareEntry(

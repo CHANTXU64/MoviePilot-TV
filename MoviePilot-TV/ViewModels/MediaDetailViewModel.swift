@@ -163,8 +163,10 @@ class MediaDetailViewModel: ObservableObject {
   private var cardMappingObservation: AnyCancellable?
   private var initialLibraryLookup = LibraryLookup.existingCard
   private let allowsLibraryJump: Bool
-  /// 快速点入时，允许正在返回的卡片状态在推入转场中决定首个按钮。
-  @Published private(set) var settlingCardStatus = false
+  /// 批查和详情单独查库都能结束等待。首位一旦交给其他操作，后到的播放入口只在左侧插入。
+  enum CardButtonState { case standard, checking, fallback }
+  @Published private(set) var cardButtonState: CardButtonState = .standard
+  var settlingCardStatus: Bool { cardButtonState == .checking }
   /// 入库只决定首帧是否预留播放位置。可点的目标仍由完整详情和播放目录决定。
   @Published private(set) var showsPlayButtonPlaceholder = false
   private var seriesProgressTask: Task<PlaybackTarget?, Never>?
@@ -531,7 +533,12 @@ class MediaDetailViewModel: ObservableObject {
     if status?.item != nil, query == layoutQuery, canPreviewCardPlayback {
       showsPlayButtonPlaceholder = true
     }
-    settlingCardStatus = false
+    finishCardStatus()
+  }
+
+  private func finishCardStatus() {
+    guard settlingCardStatus else { return }
+    cardButtonState = showsPlayButtonPlaceholder || inAppPlaybackTarget != nil ? .standard : .fallback
   }
 
   private func installHintBasedHeaderState() {
@@ -542,7 +549,7 @@ class MediaDetailViewModel: ObservableObject {
         showsPlayButtonPlaceholder = cache.cachedValue(for: query)?.item != nil
         if !showsPlayButtonPlaceholder {
           cardInterest = cache.reservePendingLoad(for: query)
-          settlingCardStatus = cardInterest != nil
+          if cardInterest != nil { cardButtonState = .checking }
         }
       }
     }
@@ -2189,8 +2196,8 @@ class MediaDetailViewModel: ObservableObject {
   /// 已经确认的播放目标不受影响，按钮由目标接着显示。
   private func endPlayButtonPlaceholder() {
     cardInterest = nil
-    if settlingCardStatus { settlingCardStatus = false }
     if showsPlayButtonPlaceholder { showsPlayButtonPlaceholder = false }
+    finishCardStatus()
   }
 
   /// 跳转按钮还停在「加载中」时结束它：保留按钮但改成「不可用」，不让它永远转圈。

@@ -97,6 +97,11 @@ struct ImageNavigationDestination: View {
       }
     }
     .environment(\.pageImageLifecycle, lifecycle)
+    .background {
+      if entry.usesDetailDissolve {
+        DetailEntryDissolve()
+      }
+    }
     // Top Shelf 交接在目标页呈现、并且焦点已经进了这一页时才算完成：只看呈现就结束的话，
     // 页面补写焦点之前那几帧焦点还停在 Tab 栏，这时按 Menu 会直接退出 App。首个焦点由页面自己写。
     .background(PresentationReadyAction(
@@ -136,5 +141,34 @@ struct ImageNavigationDestination: View {
     }
     // 每次外部入口都有独立的详情状态与 appearance，重复同一卡片也重新交接焦点。
     .id(entry.id)
+  }
+}
+
+private struct DetailEntryDissolve: UIViewControllerRepresentable {
+  func makeUIViewController(context: UIViewControllerRepresentableContext<Self>) -> Controller { Controller() }
+  func updateUIViewController(_ controller: Controller, context: UIViewControllerRepresentableContext<Self>) {}
+
+  final class Controller: UIViewController {
+    private var hasAppeared = false
+
+    override func loadView() {
+      view = UIView()
+      view.isUserInteractionEnabled = false
+    }
+
+    override func viewIsAppearing(_ animated: Bool) {
+      super.viewIsAppearing(animated)
+      guard !hasAppeared else { return }
+      hasAppeared = true
+      guard !animated, !UIAccessibility.isReduceMotionEnabled,
+        let navigationController, let top = navigationController.topViewController,
+        view.isDescendant(of: top.view), navigationController.transitionCoordinator == nil
+      else { return }
+      let fade = CATransition()
+      fade.type = .fade
+      fade.duration = 0.24
+      fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+      navigationController.view.layer.add(fade, forKey: "detailEntryDissolve")
+    }
   }
 }

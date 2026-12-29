@@ -398,15 +398,15 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
     XCTAssertTrue(source.contains("@ObservedObject private var apiService: APIService"))
     XCTAssertTrue(source.contains("private var canJumpToTMDB: Bool"))
-    XCTAssertTrue(source.contains("private var preferredHeaderFocus: ButtonField?"))
-    XCTAssertTrue(source.contains("if presentationStyle == .standard, !hasAppeared, !didReceiveInitialFocus {"))
-    XCTAssertTrue(source.contains("if let preferredHeaderFocus {"))
+    XCTAssertTrue(source.contains("private var preferredHeaderFocus: ButtonField"))
+    XCTAssertTrue(source.contains("if presentationStyle == .standard, !hasAppeared, !didReceiveInitialFocus,"))
+    XCTAssertTrue(source.contains("focusedButton = preferredHeaderFocus"))
     XCTAssertFalse(source.contains("isFocusEnabled"))
     XCTAssertFalse(source.contains("requestPreferredHeaderFocus"))
     XCTAssertFalse(source.contains(".defaultFocus($focusedButton, preferredHeaderFocus)"))
     XCTAssertTrue(source.contains("private var shouldShowOtherInfo: Bool"))
     XCTAssertTrue(source.contains("case play, subscribe, search, otherInfo"))
-    // 播放按钮只在可应用内播放时出现，焦点目标随之存在。
+    // 核对入库期间，首位按钮与播放按钮共用焦点。
     XCTAssertTrue(source.contains("let playbackTarget = viewModel.inAppPlaybackTarget"))
     XCTAssertTrue(source.contains("viewModel.inAppPlaybackTarget != nil || viewModel.showsPlayButtonPlaceholder"))
     XCTAssertTrue(source.contains("if showsHeaderPlay {"))

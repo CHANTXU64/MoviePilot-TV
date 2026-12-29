@@ -35,6 +35,106 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     try await super.tearDown()
   }
 
+  func testPendingCardPushFromTabKeepsFirstButtonWhenSubscriptionReplacesLoading() async throws {
+    try await verifyDetailPush(canSubscribe: true)
+  }
+
+  func testPendingCardPushFallsBackToDetailInfoWithoutSubscriptionOrSearch() async throws {
+    try await verifyDetailPush(canSubscribe: false)
+  }
+
+  /// 完整详情和批查都未返回时，从带标签栏的上一页真正入栈。直接把详情挂在根上测不出转场占焦。
+  private func verifyDetailPush(canSubscribe: Bool) async throws {
+    struct Source: View {
+      @ObservedObject var coordinator: ImageNavigationCoordinator
+      let item: MediaInfo
+      var body: some View {
+        TabView {
+          NavigationStack(path: $coordinator.path) {
+            Button("进入详情") { coordinator.push(item) }
+              .navigationDestination(for: ImageNavigationEntry.self) { ImageNavigationDestination(entry: $0) }
+          }
+          .tabItem { Text("推荐") }
+          Text("设置").tabItem { Text("设置") }
+        }
+      }
+    }
+
+    let service = makeService(version: "v3.3.10")
+    if !canSubscribe {
+      service.currentUserForTesting = Token(
+        access_token: "mp-token", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: ["discovery": true, "search": false, "subscribe": false], user_id: 1,
+        user_name: "viewer", avatar: nil)
+      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.10")
+    }
+    let item = movie(title: "入口焦点")
+    let query = try XCTUnwrap(MediaStatusQuery(item))
+    let stub = DetailPlaceholderURLProtocol.stub
+    stub.configure {
+      $0.holdCardStatus = true
+      $0.holdDetail = true
+    }
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackForeground(true)
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let host = UIHostingController(rootView: Source(coordinator: coordinator, item: item)
+      .environmentObject(coordinator)
+      .environmentObject(NotificationManager(manager: service.fixtureManager))
+      .environmentObject(MediaActionHandler(apiService: service))
+      .environmentObject(service)
+      .environment(\.scenePhase, .active))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      stub.releaseCardStatus()
+      coordinator.retire()
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    func navigation(in controller: UIViewController) -> UINavigationController? {
+      if let nav = controller as? UINavigationController { return nav }
+      for child in controller.children {
+        if let nav = navigation(in: child) { return nav }
+      }
+      return nil
+    }
+    let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+    let ready = await waitUntil { system.focusedItem != nil && navigation(in: host) != nil }
+    XCTAssertTrue(ready)
+    let nav = try XCTUnwrap(navigation(in: host))
+    let read = Task { try? await service.mediaCardStatus(for: query) }
+    defer { read.cancel() }
+    let waiting = await waitUntil { stub.hasHeldCardStatus }
+    XCTAssertTrue(waiting)
+    let source = try XCTUnwrap(nav.topViewController)
+    coordinator.push(item)
+    var waitedForTransition = false
+    let entered = await waitUntil {
+      guard let top = nav.topViewController, top !== source else { return false }
+      if nav.transitionCoordinator?.isAnimated == true { waitedForTransition = true }
+      guard let focused = system.focusedItem else { return false }
+      return top.contains(focused) && focused.frame.midY > window.bounds.midY
+    }
+    XCTAssertTrue(entered)
+    XCTAssertFalse(waitedForTransition, "普通详情的系统入栈动画不能扣住上一页的焦点")
+    let first = try XCTUnwrap(system.focusedItem)
+    XCTAssertLessThan(first.frame.minX, 140)
+    try await Task.sleep(for: .milliseconds(320))
+    XCTAssertTrue(stub.hasHeldCardStatus)
+    let settled = try XCTUnwrap(system.focusedItem)
+    XCTAssertTrue(nav.topViewController?.contains(settled) == true)
+    if canSubscribe {
+      XCTAssertTrue(first === settled, "加载态应原位变成订阅，不能重建按钮导致高亮闪断")
+    } else {
+      XCTAssertTrue(first !== settled)
+      XCTAssertGreaterThan(settled.frame.width, 150, "无订阅和搜索权限时应聚焦其他信息")
+    }
+  }
+
   func testHeaderPrefersPlayableTargetAndSkipsMissingActions() {
     for subscribe in [false, true] {
       for search in [false, true] {
@@ -61,15 +161,20 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     try await checkInitialFocus(.slowBatch)
   }
 
-  private enum PlayEntry { case libraryHint, rejectedHint, fastBatch, slowBatch }
+  func testFullDetailLookupFinishingBeforeCardBatchKeepsFocusedButton() async throws {
+    try await checkInitialFocus(.earlyDetail)
+  }
+
+  private enum PlayEntry { case libraryHint, rejectedHint, fastBatch, slowBatch, earlyDetail }
 
   private func checkInitialFocus(_ entryPoint: PlayEntry) async throws {
-    let quickOpen = entryPoint == .fastBatch || entryPoint == .slowBatch
+    let quickOpen = entryPoint == .fastBatch || entryPoint == .slowBatch || entryPoint == .earlyDetail
     let stub = DetailPlaceholderURLProtocol.stub
     stub.configure {
       $0.holdCardStatus = quickOpen
       $0.mediaServers = entryPoint == .rejectedHint ? "[]" : Self.embyServerJSON
-      $0.existsResponse = Self.existsJSON(itemID: "m1", server: "Emby")
+      $0.existsResponse = entryPoint == .earlyDetail
+        ? Self.existsJSON(itemID: nil) : Self.existsJSON(itemID: "m1", server: "Emby")
     }
     let service = makeService(version: quickOpen ? "v3.3.10" : "v3.2.6")
     var movie = movie(title: "播放优先")
@@ -130,6 +235,18 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     XCTAssertTrue(entered)
     let first = try XCTUnwrap(system.focusedItem)
     XCTAssertLessThan(try XCTUnwrap(frame()).minX, 140, "首焦点应在最左侧按钮")
+    if entryPoint == .earlyDetail {
+      // 完整详情补齐年份后要单独查库；让它先返回，卡片批查继续挂起。
+      task.fullDetail = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "播放优先", type: "电影", year: "2026")
+      task.isDetailReady = true
+      let checked = await waitUntil { stub.requests().contains { $0.path.hasSuffix("/mediaserver/exists") } }
+      XCTAssertTrue(checked)
+      XCTAssertTrue(system.focusedItem === first)
+      try await Task.sleep(for: .milliseconds(320))
+      XCTAssertTrue(stub.hasHeldCardStatus)
+      XCTAssertTrue(system.focusedItem === first)
+      return
+    }
     if entryPoint == .rejectedHint {
       let canPress = await waitUntil { press != nil }
       XCTAssertTrue(canPress)
@@ -139,6 +256,9 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
       XCTAssertTrue(system.focusedItem === first)
     }
     if entryPoint == .slowBatch {
+      // 让快开窗口结束，首位已成为订阅按钮后再返回入库命中。
+      try await Task.sleep(for: .milliseconds(320))
+      XCTAssertTrue(system.focusedItem === first)
       XCTAssertTrue(stub.hasHeldCardStatus)
       stub.releaseCardStatus()
     }
@@ -566,6 +686,32 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     XCTAssertFalse(model.showsPlayButtonPlaceholder)
     XCTAssertEqual(stub.batches().count, 1)
     XCTAssertFalse(stub.requests().contains { $0.path.hasSuffix("/mediaserver/exists") })
+  }
+
+  func testDetailMissBeforeCardWaitOwnsTheLoadingButtonEvenAfterLateCardHit() async throws {
+    let service = makeService(version: "v3.3.10")
+    let item = movie(title: "先查完整详情")
+    let query = try XCTUnwrap(MediaStatusQuery(item))
+    let stub = DetailPlaceholderURLProtocol.stub
+    stub.configure { $0.holdCardStatus = true }
+    defer { stub.releaseCardStatus() }
+    let card = Task { try await service.mediaCardStatus(for: query) }
+    let started = await waitUntil { stub.hasHeldCardStatus }
+    XCTAssertTrue(started)
+    let model = makeViewModel(detail: item, apiService: service)
+    XCTAssertTrue(model.settlingCardStatus)
+    // 先等单条查询结束，再启动页面的短等待，避免依赖模拟器是否能在 150ms 内完成请求。
+    model.applyFullDetail(MediaInfo(tmdb_id: 1, source: "themoviedb", title: item.title, type: "电影", year: "2026"))
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertTrue(stub.requests().contains { $0.path.hasSuffix("/mediaserver/exists") })
+    XCTAssertEqual(model.cardButtonState, .fallback)
+    stub.releaseCardStatus()
+    let hit = try await card.value
+    XCTAssertNotNil(hit.item)
+    await model.settleCardStatus()
+    XCTAssertEqual(model.cardButtonState, .fallback)
+    XCTAssertFalse(model.showsPlayButtonPlaceholder)
+    XCTAssertNil(model.inAppPlaybackTarget)
   }
 
   func testSlowBatchReleasesHeroAndStaysSharedThroughNextVisit() async throws {
@@ -1525,6 +1671,7 @@ private final class DetailPlaceholderStub: @unchecked Sendable {
     var failsMediaServerConfig = false
     var cardResponse: String?
     var holdCardStatus = false
+    var holdDetail = false
     var existsStatus = 200
     var existsResponse = #"{"success":true,"data":{"item":{}}}"#
     var playLinks: [String: String] = [:]
@@ -1593,6 +1740,7 @@ private final class DetailPlaceholderURLProtocol: URLProtocol {
       return
     }
     let scenario = Self.stub.record(url)
+    if scenario.holdDetail && url.path == "/api/v1/media/1" { return }
     if url.path == "/api/v1/system/setting/MediaServers" {
       if scenario.failsMediaServerConfig {
         respond(statusCode: 500, body: #"{"detail":"MediaServers unavailable"}"#)

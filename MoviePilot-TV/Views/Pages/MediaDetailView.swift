@@ -496,17 +496,16 @@ struct MediaDetailView: View {
   }
 
   private var settlingHeroButtons: Bool {
-    presentationStyle == .standard && !didReceiveInitialFocus && viewModel.settlingCardStatus
+    presentationStyle == .standard && viewModel.settlingCardStatus && viewModel.inAppPlaybackTarget == nil
   }
 
   /// 首焦点跟随实际显示的按钮。片源核对只改变按下后的行为。
   private var showsHeaderPlay: Bool {
-    viewModel.inAppPlaybackTarget != nil || viewModel.showsPlayButtonPlaceholder
+    viewModel.inAppPlaybackTarget != nil || viewModel.showsPlayButtonPlaceholder || settlingHeroButtons
   }
 
-  private var preferredHeaderFocus: ButtonField? {
-    guard !settlingHeroButtons else { return nil }
-    return Self.headerFocus(
+  private var preferredHeaderFocus: ButtonField {
+    Self.headerFocus(
       showsPlay: showsHeaderPlay,
       canSubscribe: canSubscribeMedia, canSearch: canSearchResources)
   }
@@ -1096,8 +1095,8 @@ struct MediaDetailView: View {
       // direct 模式的首个焦点由下方 `PresentationReadyAction` 等转场结束再写，这里不写，避免写入被丢弃或触发滚动。
       UIAccessibility.post(notification: .announcement, argument: "详情已加载")
       if presentationStyle == .standard, !didReceiveInitialFocus, focusedButton == nil,
-        focusedAuxiliaryHeader == nil, !isContentFocused, let target = preferredHeaderFocus {
-        focusedButton = target
+        focusedAuxiliaryHeader == nil, !isContentFocused {
+        focusedButton = preferredHeaderFocus
       }
     }
     .task(id: releasesContentPageBackdrop) {
@@ -1121,15 +1120,17 @@ struct MediaDetailView: View {
       }
     }
     .task(id: allowsRequests) {
-      guard allowsRequests else { return }
-      await viewModel.settleCardStatus()
-      guard !Task.isCancelled, !imageLifecycle.isRemoved, navigationCoordinator.topEntryID == routeID else { return }
-      if presentationStyle == .standard, !hasAppeared, !didReceiveInitialFocus {
+      guard allowsRequests, !imageLifecycle.isRemoved else { return }
+      if presentationStyle == .standard, !hasAppeared, !didReceiveInitialFocus,
+        navigationCoordinator.topEntryID == routeID {
         hasAppeared = true
-        // 普通 push 在加载期就请求首焦点，缩短焦点停在 Tab 栏的窗口，避免按 Menu 时退出 App。
-        if let preferredHeaderFocus {
-          focusedButton = preferredHeaderFocus
-        }
+        focusedButton = preferredHeaderFocus
+      }
+      await viewModel.settleCardStatus()
+    }
+    .onChange(of: settlingHeroButtons) { _, checking in
+      if !checking, !showsHeaderPlay, focusedButton == .play, navigationCoordinator.topEntryID == routeID {
+        focusedButton = preferredHeaderFocus
       }
     }
     .task(id: pageRequestsAllowed) {
@@ -1352,7 +1353,7 @@ struct MediaDetailView: View {
     // 普通推入时先请求一次，转场中没接住才补写。直达时只在转场完成后交接。
     .background(InitialFocusAction(
       isEnabled: (presentationStyle == .direct ? !hasAppeared : allowsRequests && !didReceiveInitialFocus)
-        && preferredHeaderFocus != nil && scenePhase == .active
+        && scenePhase == .active
         && navigationCoordinator.isStackInteractive && navigationCoordinator.topEntryID == routeID,
       contentFocusMatches: isHeroFocused || isContentFocused,
       onContentFocus: {
@@ -1650,6 +1651,7 @@ struct MediaDetailView: View {
   /// 首帧按普通「播放」留宽。图标从胶囊中心移到左端，进度和文字从右侧滑入。
   struct HeroPlayButtonLabel: View {
     let label: HeroPlayLabel?
+    var checkingLibrary = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -1671,7 +1673,7 @@ struct MediaDetailView: View {
       .overlay {
         GeometryReader { row in
           let width = row.size.width
-          Image(systemName: AppSymbol.play)
+          LoadingIcon(systemImage: AppSymbol.play, isLoading: checkingLibrary)
             .visualEffect { icon, geometry in
               icon.offset(x: waiting ? (width - geometry.size.width) / 2 : 0)
             }
@@ -1707,16 +1709,103 @@ struct MediaDetailView: View {
     return HeroPlayLabel(title: "播放", accessibilityLabel: "播放")
   }
 
-  private var headerSubscribeButton: some View {
+  /// 首位查询期间只有一个可聚焦的加载按钮。结果出来时原位换标签，避免删除焦点再创建按钮。
+  private func heroActionRow<Other: View>(@ViewBuilder other: () -> Other) -> some View {
+    let loadingButtonBecameSubscription = presentationStyle == .standard && viewModel.cardButtonState == .fallback
+    return HStack(spacing: 20) {
+      if loadingButtonBecameSubscription && showsHeaderPlay {
+        heroActionButton(play: true)
+        playbackOptionsButton
+      }
+      if loadingButtonBecameSubscription ? canSubscribeMedia : showsHeaderPlay {
+        heroActionButton(play: !loadingButtonBecameSubscription)
+      }
+      if !settlingHeroButtons {
+        if !loadingButtonBecameSubscription {
+          if showsHeaderPlay { playbackOptionsButton }
+          if canSubscribeMedia { heroActionButton(play: false) }
+        }
+        other()
+      }
+    }
+  }
+
+  @ViewBuilder
+  private var playbackOptionsButton: some View {
+    let playbackTarget = viewModel.inAppPlaybackTarget
+    // 剧在集列表里逐集选。
+    if viewModel.detail.type == "电影" {
+      Button {
+        guard allowsRequests, !isEntryLoading, playbackTarget != nil else { return }
+        viewModel.freezeHeaderSelection()
+        showsPlaybackOptions = true
+      } label: {
+        Image(systemName: AppSymbol.playbackOptions)
+          .foregroundStyle(.primary)
+          .opacity(isEntryLoading ? 0.35 : 1)
+      }
+      .buttonBorderShape(.circle)
+      .disabled(playbackTarget == nil || isEntryLoading || !allowsRequests)
+      .focused($focusedAuxiliaryHeader, equals: .playbackOptions)
+      .transition(.opacity)
+      .accessibilityLabel("播放选项")
+      .accessibilityValue(isEntryStillLoading || playbackTarget == nil ? "加载中" : "")
+    }
+  }
+
+  private func heroActionButton(play: Bool) -> some View {
+    let playbackTarget = viewModel.inAppPlaybackTarget
+    let playLabel = settlingHeroButtons ? nil : heroPlayLabel
+    let label = subscriptionLabel
+    let playTitle = settlingHeroButtons ? "正在查询入库状态" : playLabel?.accessibilityLabel ?? "播放"
+    let loading = play ? !allowsRequests || playbackTarget == nil || playLabel == nil : label.loading
+    let value = play ? "" : label.value
+    let subscribe = play ? nil : headerSubscriptionAction(label: label)
+    return Button {
+      if play {
+        guard !settlingHeroButtons else { return }
+        guard allowsRequests, !isEntryLoading, let playbackTarget else {
+          notificationManager.show(message: "正在准备播放，请稍候", duration: 1.5)
+          return
+        }
+        playbackFocusHandoff.play(
+          returningTo: .detailHeader(routeID: routeID),
+          on: apiService.sessionScope.playbackCoordinator
+        ) {
+          viewModel.playFromHeader(playbackTarget)
+        }
+      } else {
+        subscribe?()
+      }
+    } label: {
+      HStack(spacing: 0) {
+        if play {
+          HeroPlayButtonLabel(label: playLabel, checkingLibrary: settlingHeroButtons)
+        } else {
+          Label {
+            Text(label.title).contentTransition(.opacity)
+          } icon: {
+            LoadingIcon(systemImage: label.icon, isLoading: label.loading)
+          }
+        }
+      }
+      .foregroundStyle(.primary)
+      .opacity(isEntryLoading ? 0.35 : 1)
+    }
+    .focused($focusedButton, equals: play ? .play : .subscribe)
+    .transition(.opacity)
+    .accessibilityLabel(play ? playTitle : label.title)
+    .accessibilityValue(isEntryStillLoading || loading ? "加载中" : value)
+  }
+
+  private func headerSubscriptionAction(label: SubscriptionLabel) -> () -> Void {
     let detail = viewModel.detail
     let presentation = seasonPresentation
     let season = presentation.singleSeason
     let seasons = preloadTask.seasonViewModel
     let subscribed = isSubscribed
     let seasonIntent = seasons?.hasSubscriptionSnapshot == true ? subscribed : nil
-    let label = subscriptionLabel
-
-    return Button {
+    return {
       guard allowsRequests, !isEntryLoading, !isAwaitingDetailTarget, !preloadTask.isDetailFailed else { return }
       if let season, let seasons {
         guard let number = season.subscriptionSeason else { return }
@@ -1747,19 +1836,7 @@ struct MediaDetailView: View {
         else { return }
         handleHeaderSubscribe(isSubscribed: subscribed)
       }
-    } label: {
-      Label {
-        Text(label.title)
-          .contentTransition(.opacity)
-      } icon: {
-        LoadingIcon(systemImage: label.icon, isLoading: label.loading)
-      }
-      .foregroundStyle(.primary)
-      .opacity(isEntryLoading ? 0.35 : 1)
     }
-    .focused($focusedButton, equals: .subscribe)
-    .transition(.opacity)
-    .accessibilityValue(isEntryStillLoading || label.loading ? "加载中" : label.value)
   }
 
   private func handleHeaderSubscribe(isSubscribed: Bool) {
@@ -1907,58 +1984,7 @@ struct MediaDetailView: View {
             Label("正在验证登录状态…", systemImage: AppSymbol.account)
               .font(.caption).foregroundStyle(.secondary)
           }
-          HStack(spacing: 20) {
-            let playbackTarget = viewModel.inAppPlaybackTarget
-            if showsHeaderPlay {
-              // 进度读完前只有播放图标；读完一次写上：剧有集号时写集号，看到一半时前面加已播放进度条；
-              // 电影看到一半是进度条和「继续播放」；其余是「播放」。
-              let label = heroPlayLabel
-              Button(action: {
-                guard allowsRequests, !isEntryLoading, let playbackTarget else {
-                  notificationManager.show(message: "正在准备播放，请稍候", duration: 1.5)
-                  return
-                }
-                playbackFocusHandoff.play(
-                  returningTo: .detailHeader(routeID: routeID),
-                  on: apiService.sessionScope.playbackCoordinator
-                ) {
-                  viewModel.playFromHeader(playbackTarget)
-                }
-              }) {
-                HeroPlayButtonLabel(label: label)
-                .foregroundStyle(.primary)
-                .opacity(isEntryLoading ? 0.35 : 1)
-              }
-              .accessibilityLabel(label?.accessibilityLabel ?? "播放")
-              .focused($focusedButton, equals: .play)
-              .transition(.opacity)
-              .accessibilityValue(
-                !allowsRequests || isEntryStillLoading || playbackTarget == nil || label == nil ? "加载中" : "")
-
-              // 剧在集列表里逐集选。
-              if detail.type == "电影" {
-                Button {
-                  guard allowsRequests, !isEntryLoading, playbackTarget != nil else { return }
-                  viewModel.freezeHeaderSelection()
-                  showsPlaybackOptions = true
-                } label: {
-                  Image(systemName: AppSymbol.playbackOptions)
-                    .foregroundStyle(.primary)
-                    .opacity(isEntryLoading ? 0.35 : 1)
-                }
-                .buttonBorderShape(.circle)
-                .disabled(playbackTarget == nil || isEntryLoading || !allowsRequests)
-                .focused($focusedAuxiliaryHeader, equals: .playbackOptions)
-                .transition(.opacity)
-                .accessibilityLabel("播放选项")
-                .accessibilityValue(isEntryStillLoading || playbackTarget == nil ? "加载中" : "")
-              }
-            }
-
-            if canSubscribeMedia {
-              headerSubscribeButton
-            }
-
+          heroActionRow {
             // TMDB Jump Button：完整详情有编号用完整详情，没有时卡片有编号才用卡片，
             // 两边都没有则按完整详情的片名识别；选季通过 mappingMedia 借卡片的季。
             if canJumpToTMDB {
@@ -2262,9 +2288,6 @@ struct MediaDetailView: View {
             $0.animation = nil
             $0.disablesAnimations = true
           }
-          .opacity(settlingHeroButtons ? 0 : 1)
-          .accessibilityHidden(settlingHeroButtons)
-          .disabled(settlingHeroButtons || (!allowsRequests && presentationStyle == .standard))
         }
         .padding(.bottom, 40)
         .frame(maxWidth: UIScreen.main.bounds.width * 0.62, alignment: .leading)
