@@ -142,14 +142,15 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
       return conflicts
     }
 
+    var conflictingPaths: Set<String> {
+      Self.conflicts(in: records).union(unresolvedPaths ?? [])
+    }
+
     /// 只有完整核对才能撤销已知冲突。普通查询和主动刷新读到一半失败时都要遵守。
     mutating func preserveConflicts(from previous: Batch?) {
       guard !complete else { return }
       var conflicts = Self.conflicts(in: records)
-      if let previous {
-        conflicts.formUnion(previous.unresolvedPaths ?? [])
-        conflicts.formUnion(Self.conflicts(in: previous.records))
-      }
+      if let previous { conflicts.formUnion(previous.conflictingPaths) }
       if !conflicts.isEmpty { unresolvedPaths = conflicts }
     }
 

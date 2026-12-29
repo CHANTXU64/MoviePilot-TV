@@ -207,6 +207,8 @@ nonisolated struct StreamCapabilities: OptionSet, Equatable, Sendable {
 /// 只属于一次起播的版本列表。具体连接保留生成播放载荷所需的响应，不把服务器字段带进选版策略。
 struct PlaybackVersions: Sendable {
   let sources: [ServerMediaSource]
+  /// 部分连接在列出版本时已读取同一条目的最新详情，供面板在选择默认版本前复核。
+  var detail: ServerMediaItem? = nil
   let select: @MainActor @Sendable (PlaybackVersionPolicy.Preference) throws -> PlaybackSelection
 
   static func selectionError(

@@ -3717,9 +3717,9 @@ class APIService: ObservableObject {
   /// 获取剧集分组信息（针对部分长篇动漫）
   /// - 对应前端: MoviePilot-Frontend/src/components/dialog/SubscribeSeasonDialog.vue, MoviePilot-Frontend/src/components/dialog/SubscribeEditDialog.vue
   /// - 应用场景: 在前端，有两个地方会用到：1. **季订阅弹窗**中，用于展示所有可供选择的剧集组（如“司法岛篇”）。 2. **订阅配置编辑弹窗**中，当编辑一个电视剧订阅时，作为“剧集组”下拉框的数据源，允许用户修改该订阅所属的剧集组。
-  func fetchEpisodeGroups(tmdbId: Int) async throws -> [EpisodeGroup] {
+  func fetchEpisodeGroups(tmdbId: Int, forceRefresh: Bool = false) async throws -> [EpisodeGroup] {
     let endpoint = "/media/groups/\(tmdbId)"
-    return try await sessionCachedValue(sessionScope.episodeGroupsCache, key: endpoint) { [weak self] in
+    return try await sessionCachedValue(sessionScope.episodeGroupsCache, key: endpoint, forceRefresh: forceRefresh) { [weak self] in
       guard let self else { throw CancellationError() }
       let data = try await self.bearerRequest(endpoint: endpoint)
       return try await self.decodeOrUnwrap([EpisodeGroup].self, from: data)
@@ -3768,8 +3768,28 @@ class APIService: ObservableObject {
     }
   }
 
-  private func tmdbEpisodesEndpoint(tmdbID: Int, season: Int, episodeGroup: String?) throws -> String {
+  func tmdbEpisodesEndpoint(tmdbID: Int, season: Int, episodeGroup: String?) throws -> String {
     try buildEndpoint(path: "/tmdb/\(tmdbID)/\(season)", params: ["episode_group": trimmedNonEmpty([episodeGroup])])
+  }
+
+  /// 缓存齐全时切换编排可直接展示。强刷失败留下的旧目录只能用于展示，不能据此排除其他编排。
+  func groupListCacheStatus(tmdbID: Int, seasons: Set<Int>) -> (loaded: Bool, unverified: Set<Int>) {
+    let key = "/media/groups/\(tmdbID)"
+    guard let groups = sessionScope.episodeGroupsCache.cachedValue(for: key) else { return (false, []) }
+    var loaded = true
+    var unverified: Set<Int> = sessionScope.episodeGroupsCache.isRefreshFallback(for: key) ? seasons : []
+    for group in groups where group.episode_count != 0 {
+      let catalogKey = "/media/group/seasons/\(group.id)"
+      if sessionScope.groupSeasonsCache.isRefreshFallback(for: catalogKey) { unverified = seasons }
+      guard let catalog = sessionScope.groupSeasonsCache.cachedValue(for: catalogKey),
+        !catalog.isEmpty else { loaded = false; continue }
+      for season in catalog.compactMap(\.season_number) where seasons.contains(season) {
+        guard let key = try? tmdbEpisodesEndpoint(tmdbID: tmdbID, season: season, episodeGroup: group.id),
+          sessionScope.tmdbEpisodesCache.cachedValue(for: key) != nil else { loaded = false; continue }
+        if sessionScope.tmdbEpisodesCache.isRefreshFallback(for: key) { unverified.insert(season) }
+      }
+    }
+    return (loaded, unverified)
   }
 
   /// 起播等待已到期时只读当前会话的默认顺序，不等待在途请求。

@@ -422,8 +422,14 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
 
   /// 起播时核对的目标随播放副本进入选版和换源，不写入共享详情。
   struct EpisodeTarget: Equatable, Sendable {
+    enum Source: Equatable, Sendable {
+      case summary
+      case direct(seriesID: String?, path: String?)
+    }
+    let source: Source
     let id: Int
     let coverage: EpisodeCoverage
+    let recoveryDates: EpisodeGroupRecovery.Dates
   }
   var episodeTarget: EpisodeTarget?
   /// 分段数量是服务器声明的事实，列表不可用时仍保留，不能据首段推断整部已看完。
@@ -515,9 +521,16 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   func admitted(as judgement: EpisodeFileJudgement?) -> Self {
     guard let judgement else { return self }
     var result = usingListing(judgement.file)
-    if let id = judgement.tmdbEpisodeID, judgement.file?.isEpisodeSummary == true || judgement.file == nil {
-      result.episodeTarget = EpisodeTarget(id: id, coverage: judgement.coverage)
+    guard let id = judgement.tmdbEpisodeID else { return result }
+    let source: EpisodeTarget.Source
+    if let file = judgement.file, !file.isEpisodeSummary {
+      guard judgement.recovery != nil else { return result }
+      source = .direct(seriesID: file.seriesID ?? judgement.listedSeriesID ?? seriesID, path: file.path ?? path)
+    } else {
+      source = .summary
     }
+    result.episodeTarget = EpisodeTarget(
+      source: source, id: id, coverage: judgement.coverage, recoveryDates: judgement.recoveryDates)
     return result
   }
 
@@ -527,11 +540,23 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
       guard ServerEpisodeIndex.matchesSummary(self, detail) else { return false }
     }
     guard let episodeTarget else { return true }
-    var recorded = self
-    recorded.isEpisodeSummary = seriesID != nil
+    // 直连详情即使缺整剧编号，仍有本人清单中的文件可复核。中转摘要不依赖路径。
+    let recorded: Self?
+    var owner: String?
+    switch episodeTarget.source {
+    case .direct(let seriesID, let path):
+      guard detail.id == id, detail.kind == .episode, detail.hasFile,
+        path == nil || detail.path == nil || detail.path == path else { return false }
+      recorded = self
+      owner = seriesID
+    case .summary:
+      var summary = self
+      summary.isEpisodeSummary = seriesID != nil
+      recorded = summary.isEpisodeSummary ? summary : nil
+    }
     return ServerEpisodeIndex.admit(detail, as: EpisodeFileJudgement(
-      file: recorded.isEpisodeSummary ? recorded : nil, tmdbEpisodeID: episodeTarget.id,
-      coverage: episodeTarget.coverage)) == .same
+      file: recorded, tmdbEpisodeID: episodeTarget.id, coverage: episodeTarget.coverage,
+      listedSeriesID: owner, recoveryDates: episodeTarget.recoveryDates)) == .same
   }
 
   /// 只在当前播放副本上传递已核实的季列表归属，详情缓存保持原样。
@@ -1158,12 +1183,49 @@ nonisolated enum PlaybackEpisodeProgress {
   /// 有文件的正片集；有季号集号齐全的正片时只用这些：缺编号的排不进顺序，混进来会被当成最后一集，
   /// 看过它就以为整部看完了，没看过又会被当成最后一集的下一集。没有编号齐全的正片时退回不排除缺编号的，
   /// 再没有时用全部（只有特别篇）。
-  private static func episodePool(_ items: [ServerMediaItem]) -> [ServerMediaItem] {
+  static func episodePool(_ items: [ServerMediaItem]) -> [ServerMediaItem] {
     let available = items.filter { $0.kind == .episode && $0.hasFile }
     let numbered = available.filter { ($0.seasonNumber ?? 0) > 0 && $0.episodeNumber != nil }
     if !numbered.isEmpty { return numbered }
     let regular = available.filter { ($0.seasonNumber ?? 1) > 0 }
     return regular.isEmpty ? available : regular
+  }
+
+  /// 媒体库可同时返回已看标记和旧的续播点，必须保留副本比较后的结论。
+  struct Reached: Equatable, Sendable {
+    let file: ServerMediaItem
+    let resumes: Bool
+
+    /// 多份已看文件拼出的进度不一定等于任何一份文件本身的覆盖范围。跨季补读会改变下标，只传单集 ID。
+    struct Completion: Equatable, Sendable {
+      let throughID: Int
+      let laterIDs: Set<Int>
+    }
+    var completion: Completion?
+  }
+
+  /// 原生顺序和剧集组顺序只决定哪些文件对应同一集。两者用相同规则判断副本是否正在重看。
+  static func reachedCopy(in copies: [ServerMediaItem], coveringDates: [Date?]) -> Reached? {
+    let isCovered = !coveringDates.isEmpty
+    let resumable = copies.filter { $0.watchState.resumes }
+    // 重新在看：看到一半的那份比每一份看完的都播得晚（时间都读得到）。
+    let rewatched = resumable.filter { copy in
+      guard let resumedAt = copy.watchState.lastPlayedAt,
+        isCovered || copies.contains(where: \.watchState.completed)
+      else { return false }
+      return coveringDates.allSatisfy { $0.map { resumedAt > $0 } ?? false }
+        && copies.filter(\.watchState.completed).allSatisfy { $0.watchState.lastPlayedAt.map { resumedAt > $0 } ?? false }
+    }
+    if let latest = rewatched.max(by: {
+      ($0.watchState.lastPlayedAt ?? .distantPast) < ($1.watchState.lastPlayedAt ?? .distantPast)
+    }) {
+      return Reached(file: latest, resumes: true)
+    }
+    if let watched = copies.filter(\.watchState.completed).max(by: { (lastEpisode($0) ?? 0) < (lastEpisode($1) ?? 0) }) {
+      return Reached(file: watched, resumes: false)
+    }
+    if isCovered { return nil }
+    return resumable.max(by: { $0.watchState.watchedSeconds < $1.watchState.watchedSeconds }).map { Reached(file: $0, resumes: true) }
   }
 
   /// 有文件的正片集按季号集号排好。先把看完的文件包含的集都记下来，再逐集判断看完、看到一半，
@@ -1199,29 +1261,10 @@ nonisolated enum PlaybackEpisodeProgress {
       let coveringWatched = first.seasonNumber.flatMap { season in
         first.episodeNumber.map { episode in covered[season]?.filter { $0.range.contains(episode) } ?? [] }
       } ?? []
-      let isCovered = !coveringWatched.isEmpty
-      let resumable = copies.filter { $0.watchState.resumes }
-      // 重新在看：看到一半的那份比每一份看完的都播得晚（时间都读得到）。
-      let rewatched = resumable.filter { copy in
-        guard let resumedAt = copy.watchState.lastPlayedAt,
-          isCovered || copies.contains(where: \.watchState.completed)
-        else { return false }
-        return coveringWatched.allSatisfy { $0.playedAt.map { resumedAt > $0 } ?? false }
-          && copies.filter(\.watchState.completed).allSatisfy { $0.watchState.lastPlayedAt.map { resumedAt > $0 } ?? false }
+      guard let reached = reachedCopy(in: copies, coveringDates: coveringWatched.map(\.playedAt)) else {
+        return Slot(item: first, watched: false, covered: !coveringWatched.isEmpty, resumable: false)
       }
-      if let latest = rewatched.max(by: {
-        ($0.watchState.lastPlayedAt ?? .distantPast) < ($1.watchState.lastPlayedAt ?? .distantPast)
-      }) {
-        return Slot(item: latest, watched: false, covered: false, resumable: true)
-      }
-      if let watched = copies.filter(\.watchState.completed).max(by: { (lastEpisode($0) ?? 0) < (lastEpisode($1) ?? 0) }) {
-        return Slot(item: watched, watched: true, covered: false, resumable: false)
-      }
-      if isCovered { return Slot(item: first, watched: false, covered: true, resumable: false) }
-      if let resumed = resumable.max(by: { $0.watchState.watchedSeconds < $1.watchState.watchedSeconds }) {
-        return Slot(item: resumed, watched: false, covered: false, resumable: true)
-      }
-      return Slot(item: first, watched: false, covered: false, resumable: false)
+      return Slot(item: reached.file, watched: !reached.resumes, covered: false, resumable: reached.resumes)
     }
     return slots.enumerated().sorted { lhs, rhs in
       let left = (lhs.element.item.seasonNumber ?? Int.max, lhs.element.item.episodeNumber ?? Int.max, lhs.offset)

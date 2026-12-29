@@ -89,7 +89,7 @@ indirect enum PlaybackTarget: Equatable {
     switch self {
     case .serverEpisode(_, _, let destination), .serverItem(_, _, let destination, _): destination
     case .seriesFile(_, _, _, let destination, _): destination
-    case .episode(let queued, _): queued.chosenFile?.destination ?? queued.continuationDestination
+    case .episode(let queued, _): queued.intent.candidate?.destination ?? queued.continuationDestination
     // 自动选定的那份所在服务器换了时，仍可按原入口找别的，不能拦下。
     case .movieFile(let movie, let fallback): fallback == nil ? movie.destination : nil
     case .libraryItem: nil
@@ -680,7 +680,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   ) {
     let target = PlaybackTarget.episode(queued, accepting: acceptance)
     guard case .cached(_, true) = availability, acceptance == .confirmedOnly,
-      queued.chosenFile == nil, queued.pick == nil, let id = queued.episode.tmdbEpisodeID
+      case .episode = queued.intent, let id = queued.episode.tmdbEpisodeID
     else { play(target); return }
     play { [weak self] in
       guard let self else { return nil }
@@ -1122,14 +1122,14 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     _ context: EpisodePlaybackContext, forceRefresh: Bool = false, visibleSource: PlaybackServer.Destination? = nil,
     onAvailability: (HeaderAvailability) -> Void = { _ in },
     onDecision: ((EpisodeResolver.SeriesContinuationRead) -> Bool)? = nil,
-    choose: EpisodeResolver.ChooseEpisode = { _, _, _ in nil },
+    orderHistory: EpisodeResolver.OrderHistory = { _ in nil }, choose: EpisodeResolver.ChooseEpisode = { _, _, _ in nil },
     prefetch: (EpisodeResolver.SeriesProgress, MoviePilotReads) async -> Void = { _, _ in }
   ) async -> EpisodeResolver.SeriesContinuationRead? {
     guard scope.canContinue, allowsPlayback else { return nil }
     await reporter.waitForQueued(atMost: Self.pendingReportWait)
     return await episodeResolver.seriesContinuation(
       context, forceRefresh: forceRefresh, visibleSource: visibleSource,
-      onAvailability: onAvailability, onDecision: onDecision, choose: choose, prefetch: prefetch)
+      onAvailability: onAvailability, onDecision: onDecision, orderHistory: orderHistory, choose: choose, prefetch: prefetch)
   }
 
   /// 试看的这一集整理好了：叫媒体服务器马上入库，不等它自己发现新文件（规则见 `EpisodeResolver.requestLibraryScan`）。
@@ -1681,6 +1681,16 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     prewarm request: PlaybackPrewarmRequest, read: PlaybackProgressRead, certificateFailures: inout [String: MediaServerError],
     excluding failed: MovieFileTarget? = nil, initialError: Error? = nil
   ) async throws -> (playback: PreparedPlayback, prewarm: PlaybackPrewarmState?) {
+    // 找回的集号只补队列。原文件的进度、版本和归属仍走按文件续播的复核。
+    var target = target
+    var recoveredQueue: QueuedEpisode?
+    if case .episode(let queued, _) = target, case .originalFile(let resume) = queued.intent,
+      let file = queued.preferredFile, file.itemID == resume.file?.id,
+      let destination = queued.continuationDestination {
+      recoveredQueue = queued
+      target = .seriesFile(serverName: file.server, judgement: resume.originalFile, tmdbID: queued.context.tmdbID,
+        destination: destination, episode: nil)
+    }
     let itemID: String
     let expected: LibraryItemExpectation?
     var owner: String?
@@ -1779,6 +1789,14 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       var playback: PreparedPlayback = switch prepared.candidate {
       case .movie(let ready): ready
       case .plan(let plan): try await plan.prepareStream(using: read)
+      }
+      if var queued = recoveredQueue, case .originalFile(let resume) = queued.intent, resume.recovery?.verified == true,
+        let id = queued.episode.tmdbEpisodeID, id == resume.tmdbEpisodeID, let api = scope.apiService,
+        ServerEpisodeIndex.admit(playback.item, as: resume) == .same {
+        queued.intent = .episode
+        playback.item = playback.item.admitted(as: resume)
+        playback.episode = queued
+        playback.moviePilot = PlaybackMetadataLookup.metadata(for: queued, api: api)
       }
       playback.playbackDestination = server.destination
       return (playback, prepared.prewarm)

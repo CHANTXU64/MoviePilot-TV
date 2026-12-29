@@ -9,6 +9,8 @@ struct PlaybackPlan: Sendable {
   var workTMDBID: Int?
   /// 起播前在面板里改选的版本和轨道，跟着这次播放走。只对选中的那个版本有效，换集时不带过去。
   var pick: EpisodeFilePick?
+  /// 只在本次起播前有效，已开始播放的会话和后续换版不再依赖这批目录。
+  var groupEvidence: EpisodeGroupRecovery.Evidence?
 }
 
 /// 从媒体服务器条目准备一次播放：电影、单集直接播，整部剧接着看到的那一集播；按集播放时沿用集列表的 MoviePilot 信息。
@@ -149,8 +151,9 @@ enum PlaybackPreparation {
   /// 按集播放（`episode` 不为 nil）时条目信息来自集列表；换版本时由调用方沿用原来的。
   static func prepare(
     _ requested: ServerMediaItem, on connection: any MediaServerConnection, read: PlaybackProgressRead,
-    preferredSourceID: String? = nil, episode: QueuedEpisode? = nil
+    preferredSourceID: String? = nil, episode: QueuedEpisode? = nil, groupEvidence: EpisodeGroupRecovery.Evidence? = nil
   ) async throws -> PlaybackPlan {
+    try groupEvidence?.check()
     let scope = read.scope
     let item = try await scope.run {
       try await playableItem(requested, on: connection, read: read, workTMDBID: episode?.context.tmdbID)
@@ -162,7 +165,8 @@ enum PlaybackPreparation {
     guard let api = scope.apiService else { throw CancellationError() }
     return PlaybackPlan(
       connection: connection, selection: selection, episode: episode,
-      moviePilot: episode.map { PlaybackMetadataLookup.metadata(for: $0, api: api) }, pick: episode?.pick)
+      moviePilot: episode.map { PlaybackMetadataLookup.metadata(for: $0, api: api) }, pick: episode?.pick,
+      groupEvidence: groupEvidence)
   }
 
   /// 整剧已解析到实际单集，多个媒体库副本也已选定本次要试的条目。
@@ -182,19 +186,28 @@ enum PlaybackPreparation {
   /// 面板里一份文件的各个版本、不改选时会播的那个，以及选轨用的设置和记忆，与起播时同一套规则。
   static func fileDetails(
     of item: ServerMediaItem, on connection: any MediaServerConnection, scope: PlaybackScope, workTMDBID: Int?,
-    useMemory: Bool = true
+    useMemory: Bool = true, candidate: EpisodeFileCandidate? = nil
   ) async throws -> EpisodeFileDetails {
     let server = connection.serverName
     let versions = try await connection.playbackVersions(for: item, isPlayback: false)
+    // 中转列版本时已有详情。直连的 PlaybackInfo 只给片源，仅给需要核对日期的找回候选补读单集。
+    var detail = versions.detail
+    if detail == nil, let candidate, !candidate.confirmed, !candidate.isManualOnly,
+      candidate.match?.recovery != nil, !candidate.recoveryDates.values.isEmpty {
+      detail = try await connection.item(id: item.id, timeout: MediaServerHTTP.quickTimeout)
+    }
+    let reviewed = candidate?.reviewing(detail ?? item)
+    let allowsMemory = useMemory && reviewed?.isManualOnly != true
     let selection = try selectVersion(
-      from: versions, item: item, server: server, scope: scope, workTMDBID: workTMDBID, useMemory: useMemory)
+      from: versions, item: item, server: server, scope: scope, workTMDBID: workTMDBID, useMemory: allowsMemory)
     guard let api = scope.apiService else { throw CancellationError() }
     let store = TrackMemoryStore(accountData: api.accountData)
     let identity = TrackMemoryStore.Identity(item: item, server: server, workTMDBID: workTMDBID)
     return EpisodeFileDetails(
       file: ServerFileRef(server: server, itemID: item.id), sources: versions.sources,
       defaultChoice: selection.version.choice, settings: store.settings,
-      memory: useMemory ? store.memory(for: identity?.key, serverKey: identity?.serverKey) : TrackMemory())
+      memory: allowsMemory ? store.memory(for: identity?.key, serverKey: identity?.serverKey) : TrackMemory(),
+      candidate: reviewed)
   }
 
   /// 电影、单集直接播；整部剧接着看到的那一集播（不带集列表上下文，没有上一集、下一集）。

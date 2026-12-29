@@ -62,9 +62,45 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     }
   }
 
+  /// 读取方可在跨多个请求的操作中保留本次结果的有效性。容量淘汰只释放缓存，
+  /// 强刷则标记旧结果待核实，确实返回不同内容或显式失效后不能再使用旧判断。
+  @MainActor
+  final class Observation: Equatable {
+    nonisolated static func == (lhs: Observation, rhs: Observation) -> Bool { lhs === rhs }
+    nonisolated deinit {}
+    fileprivate let matches: (Value) -> Bool
+    fileprivate(set) var isRefreshFallback: Bool
+    fileprivate(set) var isSuperseded = false
+
+    fileprivate init(_ value: Value, fallback: Bool) where Value: Equatable {
+      matches = { $0 == value }
+      isRefreshFallback = fallback
+    }
+  }
+
+  private struct Subscriber {
+    weak var observation: Observation?
+  }
+  private var subscribers: [Key: Subscriber] = [:]
+
+  /// 已从上级目录核实的空结果不写缓存，但后续同键出现内容时仍应撤销该判断。
+  func observe(_ value: Value, for key: Key, allowUncached: Bool = false) -> Observation where Value: Equatable {
+    if let active = subscribers[key]?.observation, active.matches(value) { return active }
+    let observed = Observation(value, fallback: isRefreshFallback(for: key))
+    guard entries[key].map({ $0.value == value }) ?? (allowUncached && subscribers[key]?.observation == nil) else {
+      observed.isSuperseded = true
+      return observed
+    }
+    if subscribers.count >= capacity { subscribers = subscribers.filter { $0.value.observation != nil } }
+    subscribers[key] = Subscriber(observation: observed)
+    return observed
+  }
+
   private struct Entry {
     let value: Value
     let generation: UInt64
+    /// 强刷期间和失败后仍可展示旧值，但不能把它当作最近一次核对成功的结果。
+    var isRefreshFallback = false
     var expiresAt: Date
     /// 这个值自己的有效期。有 `ttlForValue` 时可能和缓存的默认 `ttl` 不同，续期必须按它算。
     let lifetime: TimeInterval
@@ -182,6 +218,8 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
 
   /// 推进代际并清空缓存。用于会话切换或会改变结果的 mutation 之后。
   func invalidateAll() {
+    for subscriber in subscribers.values { subscriber.observation?.isSuperseded = true }
+    subscribers.removeAll()
     entries.removeAll()
     invalidateInFlight()
   }
@@ -194,19 +232,20 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
 
   /// 只作废这次写入影响的键，尚在等待该键的读取方会重新取值。
   func invalidate(_ key: Key) {
-    entries.removeValue(forKey: key)
+    removeCachedValue(forKey: key)
     latestFlights.removeValue(forKey: key)?.forEach { $0.abandon() }
   }
 
   /// 同一写入目标可能对应几代连接的缓存和在途读取。
   func invalidate(where matches: (Key) -> Bool) {
-    for key in Set(entries.keys).union(latestFlights.keys) where matches(key) { invalidate(key) }
+    for key in Set(entries.keys).union(latestFlights.keys).union(subscribers.keys) where matches(key) { invalidate(key) }
   }
 
   /// 只删掉这个键已经存下的值，不影响其他键，也不推进代际。
   /// 和 `invalidateAll()` 不同：这个键在途的加载完成时仍会按自己的结果写入，不能用来阻止旧结果回写。
   /// 只适合“有别的权威来源会先被读到”的场景（例如映射的未命中缓存，读取时先查确认关系）。
   func removeCachedValue(forKey key: Key) {
+    subscribers.removeValue(forKey: key)?.observation?.isSuperseded = true
     entries.removeValue(forKey: key)
   }
 
@@ -259,12 +298,18 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     return entry.value
   }
 
+  func isRefreshFallback(for key: Key) -> Bool {
+    entries[key]?.isRefreshFallback == true
+  }
+
   private func startFlight(
     for key: FlightKey, refreshing: Bool, shouldStore: @escaping @MainActor () -> Bool,
     load: @escaping @MainActor () async throws -> Value
   ) -> Flight {
     let previous = latest(for: key)
     if refreshing {
+      entries[key.item]?.isRefreshFallback = true
+      subscribers[key.item]?.observation?.isRefreshFallback = true
       for other in latestFlights[key.item] ?? [] where other.group != key.group {
         entries.removeValue(forKey: key.item)
         other.abandon()
@@ -297,7 +342,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
       case .success(let value) = result
     else { return }
     // 读取仍然有效，但分区已变时，只交给本轮调用者，不能留给后来切回原分区的请求。
-    guard shouldStore() else { entries.removeValue(forKey: key.item); return }
+    guard shouldStore() else { removeCachedValue(forKey: key.item); return }
     guard store(value, for: key.item) else { return }
     // 新组确实写入后才阻止旧结果覆盖。短请求失败或面板中途关闭，不影响另一组缓存成功的结果。
     for older in latestFlights[key.item] ?? [] {
@@ -333,11 +378,25 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
       lifetime = ttl
     }
     // 这个值不值得缓存（例如空列表）：不存，也不覆盖已有的非空值。
-    guard let lifetime else { return false }
+    guard let lifetime else {
+      // 两次都读到相同的未缓存结果，仍然不入缓存，只解除刷新期间的待核实状态。
+      if entries[key] == nil, let active = subscribers[key]?.observation, active.matches(value) {
+        active.isRefreshFallback = false
+      }
+      return false
+    }
     if entries[key] == nil, entries.count >= capacity,
       let evictedKey = entries.min(by: { $0.value.expiresAt < $1.value.expiresAt })?.key
     {
       entries.removeValue(forKey: evictedKey)
+    }
+    if let active = subscribers[key]?.observation {
+      if active.matches(value) {
+        active.isRefreshFallback = false
+      } else {
+        active.isSuperseded = true
+        subscribers.removeValue(forKey: key)
+      }
     }
     entries[key] = Entry(
       value: value, generation: generation, expiresAt: now().addingTimeInterval(lifetime), lifetime: lifetime)

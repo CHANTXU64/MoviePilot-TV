@@ -70,6 +70,32 @@ final class CoalescingCacheTests: XCTestCase {
     }
   }
 
+  func testRefreshFallbackKeepsDisplayValueUntilVerifiedAgain() async throws {
+    let cache = CoalescingCache<String, String>(
+      ttl: 60, capacity: 2, ttlForValue: { $0.isEmpty ? nil : 60 })
+    _ = try await cache.value(for: "season", validate: {}) { "old" }
+    XCTAssertFalse(cache.isRefreshFallback(for: "season"))
+    let gate = LoadGate()
+    let refresh = Task {
+      try await cache.value(for: "season", forceRefresh: true, validate: {}) {
+        await gate.wait()
+        throw URLError(.timedOut)
+      }
+    }
+    await gate.waitForArrival()
+    XCTAssertTrue(cache.isRefreshFallback(for: "season"))
+    XCTAssertEqual(cache.cachedValue(for: "season"), "old")
+    gate.open()
+    if case .success = await refresh.result { XCTFail("应返回本次刷新错误") }
+    XCTAssertTrue(cache.isRefreshFallback(for: "season"))
+    _ = try await cache.value(for: "season", forceRefresh: true, validate: {}) { "" }
+    XCTAssertTrue(cache.isRefreshFallback(for: "season"))
+    XCTAssertEqual(cache.cachedValue(for: "season"), "old")
+    _ = try await cache.value(for: "season", forceRefresh: true, validate: {}) { "new" }
+    XCTAssertFalse(cache.isRefreshFallback(for: "season"))
+    XCTAssertEqual(cache.cachedValue(for: "season"), "new")
+  }
+
   func testIndependentFlightsShareCompletedResultsAndIgnoreOlderCompletions() async throws {
     let cache = CoalescingCache<String, String>(ttl: 60, capacity: 10)
     let gate = LoadGate()
@@ -1055,6 +1081,44 @@ final class CoalescingCacheTests: XCTestCase {
     _ = try await cache.value(
       for: "hit", validate: {}, load: countingLoad("hit", probe: probe))
     XCTAssertEqual(probe.loadCount, 4, "查到的值按 100 秒过期")
+  }
+
+  func testUncachedAbsenceIsRevalidatedWithoutBecomingACacheHit() async throws {
+    let cache = CoalescingCache<String, [Int]>(ttl: 60, capacity: 2, ttlForValue: { $0.isEmpty ? nil : 60 })
+    let value = try await cache.value(for: "season", validate: {}) { [] }
+    let absent = cache.observe(value, for: "season", allowUncached: true)
+    XCTAssertFalse(absent.isSuperseded)
+    _ = try await cache.value(for: "season", forceRefresh: true, validate: {}) { [] }
+    XCTAssertNil(cache.cachedValue(for: "season"))
+    XCTAssertFalse(absent.isRefreshFallback)
+    _ = try await cache.value(for: "season", validate: {}) { [41] }
+    XCTAssertTrue(absent.isSuperseded)
+    XCTAssertEqual(cache.cachedValue(for: "season"), [41])
+    XCTAssertTrue(cache.observe([], for: "season", allowUncached: true).isSuperseded)
+  }
+
+  func testObservedReadDistinguishesEvictionRefreshAndInvalidation() async throws {
+    let cache = CoalescingCache<String, Int>(ttl: 60, capacity: 1)
+    let first = try await cache.value(for: "a", validate: {}) { 1 }
+    let read = cache.observe(first, for: "a")
+    _ = try await cache.value(for: "b", validate: {}) { 2 }
+    XCTAssertNil(cache.cachedValue(for: "a"))
+    XCTAssertFalse(read.isSuperseded)
+    XCTAssertFalse(read.isRefreshFallback)
+    do {
+      _ = try await cache.value(for: "a", forceRefresh: true, validate: {}) { throw URLError(.timedOut) }
+      XCTFail("应返回刷新失败")
+    } catch is URLError {}
+    XCTAssertTrue(read.isRefreshFallback)
+    _ = try await cache.value(for: "a", forceRefresh: true, validate: {}) { 1 }
+    XCTAssertFalse(read.isRefreshFallback)
+    XCTAssertFalse(read.isSuperseded)
+    _ = try await cache.value(for: "a", forceRefresh: true, validate: {}) { 3 }
+    XCTAssertTrue(read.isSuperseded)
+    let updated = cache.observe(3, for: "a")
+    _ = try await cache.value(for: "b", validate: {}) { 2 }
+    cache.invalidate("a")
+    XCTAssertTrue(updated.isSuperseded)
   }
 
   func testChangedPartitionReturnsCurrentReadWithoutLeavingEitherValueInCache() async throws {

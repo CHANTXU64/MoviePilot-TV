@@ -2822,7 +2822,8 @@ class MediaDetailViewModel: ObservableObject {
         unread.subtract(reads.finished)
         let outcome = SeriesContinuation.decide(
           upNext: progress.upNext, lastWatched: progress.lastWatched, serverName: progress.serverName, lookups: lookups,
-          seasons: reads.seasons, unread: unread, knownSeasons: lists.known, catalogComplete: lists.catalogComplete)
+          seasons: reads.seasons, unread: unread, knownSeasons: lists.known, catalogComplete: lists.catalogComplete,
+          orderedWatch: progress.orderedWatch)
         switch outcome {
         case .decided(let choice): return choice
         case .needs(let wanted):
@@ -2892,6 +2893,32 @@ class MediaDetailViewModel: ObservableObject {
             decision.progress, tmdbContext: tmdbContext, continuation: decision, lists: prefetched?.lists)
           self.isPlayLabelReady = true
           return !self.headerSelectionFrozen
+        }, orderHistory: { history in
+          guard isCurrent(), let (lists, reads) = prefetched else { throw CancellationError() }
+          // 先复用已读集表，再读有观看记录的季和默认首季。跨季重排仍缺位置时，沿用原有的就近顺序和预读额度。
+          let regular = Set(lists.known.filter { $0 > 0 })
+          var related = Set(history.files.values.compactMap { $0.file.seasonNumber }).intersection(regular)
+          if let first = regular.min() { related.insert(first) }
+          let reserve = Self.continuationSeasonReadLimit / 2
+          while true {
+            var incomplete = false
+            let reached = history.resolve(in: .init(reads.seasons)) { incomplete = true }
+            // 完整读过正片目录后，已下架或只归入特别篇的其他记录不再影响可定位的观看位置。
+            if !incomplete || (lists.catalogComplete && regular.isSubset(of: reads.seasons.map(\.number))) {
+              return reached
+            }
+            if !related.isEmpty {
+              reads.start(related.sorted(), reserving: reserve)
+              related.removeAll()
+            }
+            if reads.inFlight.isEmpty {
+              let remaining = regular.subtracting(reads.finished)
+              guard let next = SeriesContinuation.readingOrder(remaining, near: history.original.seasonNumber).first else { return nil }
+              reads.start([next], reserving: reserve)
+              if reads.inFlight.isEmpty { return nil }
+            }
+            guard await reads.next(), isCurrent() else { throw CancellationError() }
+          }
         }, choose: choose
       ) { progress, moviePilot in
         prefetched?.reads.finish()
@@ -2989,13 +3016,18 @@ class MediaDetailViewModel: ObservableObject {
       let remembered = episode.tmdbEpisodeID.flatMap { EpisodeAvailability.rememberedFile($0, lookups: loaded) }
       let confirmed = EpisodeAvailability.resolve(episode, lookups: loaded).isPlayable
         ? EpisodeAvailability.serverFile(episode, lookups: loaded) : nil
-      let queued = QueuedEpisode(
+      var queued = QueuedEpisode(
         context: queueContext, episode: episode, seasonEpisodes: season,
         preferredFile: remembered == nil ? resumeFile.map { ServerFileRef(server: progress.serverName, itemID: $0.id) } : nil,
         availableDestination: confirmed.flatMap { continuation.destinations[$0.server] },
         continuationDestination: progress.destination,
         rememberedDestination: remembered.flatMap { continuation.destinations[$0.server] },
         previouslyCovered: previouslyCovered)
+      if remembered == nil, let target = continuation.originalFile, let file = target.file,
+        target.tmdbEpisodeID == episode.tmdbEpisodeID, resumeFile == nil || resumeFile?.id == file.id {
+        queued.preferredFile = ServerFileRef(server: progress.serverName, itemID: file.id)
+        queued.intent = .originalFile(target)
+      }
       return .episode(queued, accepting: .consistentNumberMatches)
     }
     func selectedProgress(_ episode: MoviePilotEpisode) -> ServerMediaItem? {

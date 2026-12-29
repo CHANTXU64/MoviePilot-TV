@@ -129,6 +129,27 @@ final class SeriesContinuationTests: XCTestCase {
 
   // MARK: 接着看到一半的那份是哪一集
 
+  func testRecoveredSeasonDoesNotTreatMutuallyExclusiveIDsAsOnePlayableRange() {
+    let half = file("half", season: 4, episode: 1, premiere: "2025-01-04", seriesID: "show")
+    let native = ServerEpisodeIndex(serverName: "emby", hasSeries: true, episodes: [half], permitsNumberPlayback: true)
+    var groups = EpisodeGroupRecovery()
+    groups.include(group: "split", season: 4, list: groupSeason1, count: 2)
+    let matched = groups.applying(to: native, hints: .init())
+    XCTAssertEqual(choose([half], resuming: half, lookups: [.loaded(matched)]),
+      .play(episode(1, 4), season: seasonList(1), resumeFile: half))
+    groups.include(group: "other", season: 4, list: [TmdbEpisode(id: 101, episodeNumber: 1)], count: 1)
+    let other = file("other", season: 3, episode: 1, seriesID: "show")
+    groups.include(group: "third", season: 3, list: [TmdbEpisode(id: 101, episodeNumber: 1)], count: 1)
+    for files in [[half], [half, other]] {
+      let original = ServerEpisodeIndex(serverName: "emby", hasSeries: true, episodes: files, permitsNumberPlayback: true)
+      let ambiguous = groups.applying(to: original, hints: .init())
+      XCTAssertNil(ambiguous.numberMatches["half"])
+      XCTAssertEqual(ambiguous.playableEpisode(tmdbEpisodeID: 101)?.id, files.count == 1 ? nil : "other")
+      XCTAssertEqual(choose(files, resuming: half, lookups: [.loaded(ambiguous)]),
+        .playServerFile(half, resumes: true, episode: nil))
+    }
+  }
+
   func testRememberedFileReplacesOldResumeOnlyForTheSameEpisode() throws {
     let b = ServerMediaItem(
       id: "b", kind: .episode, seasonNumber: 1, episodeNumber: 2, runtimeSeconds: 3600,

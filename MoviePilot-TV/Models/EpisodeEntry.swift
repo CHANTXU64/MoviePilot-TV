@@ -122,6 +122,9 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   /// 有冲突的文件也可以在面板里手动确认，不能从卡片直接起播。
   var offersPlayback: Bool { isPlayable || uncertainMatch != nil }
 
+  /// 按其他编排找到的文件不能证明当前原生季已经查全。
+  var needsSeasonSupplement: Bool { !offersPlayback || uncertainMatch?.match.recovery != nil }
+
   /// 在单集面板按「播放」「仍要播放」时给起播的许可：按此刻面板显示的说明。
   var panelPlaybackAcceptance: EpisodeMatchAcceptance {
     guard let uncertain = uncertainMatch else { return .confirmedOnly }

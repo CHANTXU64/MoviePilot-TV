@@ -619,7 +619,7 @@ private struct EpisodeBrowser: View {
     .onChange(of: panelEpisode) { previous, episode in
       group.checkedEpisode = nil
       if let episode {
-        if entry(for: episode)?.offersPlayback != true,
+        if entry(for: episode)?.needsSeasonSupplement != false,
           currentAvailability(season: episode.seasonNumber)?.canSupplementEpisodes == true {
           group.checkedEpisode = episode
         }
