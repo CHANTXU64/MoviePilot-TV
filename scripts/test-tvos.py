@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build for the tvOS Simulator; run tests on disposable devices.
+"""Build for the tvOS Simulator; reuse five dedicated devices for local targeted tests.
 
 The offline matrix runs tvOS 18.5, 26.5, and the latest 27.x one version at a time by default.
 Two versions building and testing at once starve the CPU/GPU: offscreen subtitle rendering
@@ -52,9 +52,8 @@ TOP_SHELF_SUITES = (
 )
 
 
-# Two worktrees may build at once. Only an explicit parallel matrix
-# may also run two simulator test sessions at once.
 MAX_CONCURRENT_BUILDS = 2
+DAILY_SIMULATORS = 5
 MAX_PARALLEL_VERSIONS = 2
 RUNNER_CACHE = Path.home() / "Library/Caches/org.chantxu.MoviePilot-TV.test-tvos"
 
@@ -224,7 +223,7 @@ def _stop_process(process):
         process.wait()
 
 
-def run(command, *, capture=False, check=True, quiet=False, env=None, gate=None, prefix=None):
+def run(command, *, capture=False, check=True, quiet=False, env=None, gate=None, prefix=None, timeout=None):
     _wait_for_test_gap(command, gate)
     if gate is not None and not gate.begin():
         raise subprocess.CalledProcessError(-signal.SIGTERM, command)
@@ -259,7 +258,7 @@ def run(command, *, capture=False, check=True, quiet=False, env=None, gate=None,
             returncode = process.wait()
             output = None
         else:
-            output, _ = process.communicate()
+            output, _ = process.communicate(timeout=timeout)
             returncode = process.returncode
     except BaseException:
         if reservation and gate is not None:
@@ -299,13 +298,74 @@ def select_runtime(runtimes, requested_version=None, latest_major=None):
 
 
 def find_created_simulator(name, runtime_identifier, device_type_identifier):
-    inventory = json.loads(run(["xcrun", "simctl", "list", "devices", "-j"], capture=True))
+    inventory = json.loads(run(["xcrun", "simctl", "list", "devices", "-j"], capture=True, timeout=30))
     matches = [device for device in inventory.get("devices", {}).get(runtime_identifier, [])
                if device.get("name") == name
                and device.get("deviceTypeIdentifier") == device_type_identifier]
     if len(matches) > 1:
         raise RuntimeError("本次测试模拟器身份不唯一，未执行清理。")
     return str(uuid.UUID(matches[0]["udid"])).upper() if matches else None
+
+
+def daily_record(index):
+    return RUNNER_CACHE / f"daily-{index}.json"
+
+
+def daily_priority(index):
+    path = daily_record(index)
+    try:
+        record = json.loads(path.read_text())
+        return (0 if record["worktree"] == str(REPO) else 2, path.stat().st_mtime)
+    except FileNotFoundError:
+        return (1, 0)
+
+
+def daily_device(index, runtime, device):
+    # Only the test slot owner may change its record. Persist a random name before
+    # creation so an interrupted create can be recovered without adopting a user's TV.
+    path = daily_record(index)
+    prefix = f"MoviePilot-TV Daily {index + 1} "
+    record = json.loads(path.read_text()) if path.exists() else None
+    udid = None
+    if record:
+        name = prefix + uuid.UUID(record["token"]).hex
+        udid = find_created_simulator(name, record["runtime"], record["type"])
+        if udid and record.get("udid", udid) != udid:
+            raise RuntimeError("专用模拟器身份不匹配，未操作该设备。")
+        if udid and (record["runtime"] != runtime["identifier"] or record["type"] != device["identifier"]
+                     or record.get("broken")):
+            run(["xcrun", "simctl", "delete", udid], timeout=30)
+            udid = None
+
+    def save():
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(record))
+        temporary.replace(path)
+
+    reused = bool(udid)
+    if not udid:
+        record = dict(token=uuid.uuid4().hex, runtime=runtime["identifier"],
+                      type=device["identifier"], worktree=str(REPO))
+        save()
+        created = run(["xcrun", "simctl", "create", prefix + record["token"],
+                       record["type"], record["runtime"]], capture=True, timeout=60)
+        udid = str(uuid.UUID(created.strip())).upper()
+    record.update(udid=udid, worktree=str(REPO))
+    save()
+    emit(f"日常测试机 {index + 1}/{DAILY_SIMULATORS} · tvOS {runtime['version']} · {udid}")
+    try:
+        run(["xcrun", "simctl", "bootstatus", udid, "-b"], capture=True, timeout=120)
+        if reused:
+            app = "org.chantxu.MoviePilot-TV.Testing"
+            if run(["xcrun", "simctl", "get_app_container", udid, app], quiet=True, check=False, timeout=15) == 0:
+                run(["xcrun", "simctl", "uninstall", udid, app], timeout=30)
+            run(["xcrun", "simctl", "keychain", udid, "reset"], timeout=30)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        record["broken"] = True
+        save()
+        emit("专用测试机准备失败，下次使用该名额时重建。", error=True)
+        raise
+    return udid
 
 
 # Inside the checkout (ignored by Git), so deleting a clone or fork also deletes its cache. Not under $TMPDIR:
@@ -328,20 +388,23 @@ def exclude_from_backup(path):
 
 
 @contextmanager
-def phase_slot(command, gate, prefix):
+def phase_slot(command, gate, prefix, *, daily=False):
     # Each matrix worker competes for one slot. Never reserve a Gate start while
     # waiting: cancellation must be able to drain the active process groups.
     testing = command[1] == "test-without-building"
     phase, label = ("test", "测试") if testing else ("compile", "编译")
     limit = MAX_CONCURRENT_BUILDS
-    if testing:
+    if daily:
+        limit = DAILY_SIMULATORS
+    elif testing:
         limit = MAX_PARALLEL_VERSIONS if gate is not None else 1
     RUNNER_CACHE.mkdir(parents=True, exist_ok=True)
     waiting_since = None
     while True:
         if gate is not None and gate.is_cancelling():
             raise subprocess.CalledProcessError(-signal.SIGTERM, command)
-        for index in range(limit):
+        indices = sorted(range(limit), key=daily_priority) if daily else range(limit)
+        for index in indices:
             with (RUNNER_CACHE / f"{phase}-{index}.lock").open("a") as lock:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -349,7 +412,7 @@ def phase_slot(command, gate, prefix):
                     continue
                 if waiting_since is not None:
                     emit(f"{prefix}已取得{label}名额，等待 {time.monotonic() - waiting_since:.1f} 秒")
-                yield
+                yield index
                 return
         if waiting_since is None:
             waiting_since = time.monotonic()
@@ -552,12 +615,11 @@ def run_on_simulator(args, runtime, device, result_path, derived_path, packages_
     simulator = None
     simulator_name = None
     swift_flags = ()
-    if args.only_testing and not args.full and not args.include_backend_tests and not (
-        os.environ.get("CI") or os.environ.get("XCODE_XCCONFIG_FILE")
-    ):
+    daily = bool(args.only_testing and not args.include_backend_tests and not os.environ.get("CI"))
+    if daily and not os.environ.get("XCODE_XCCONFIG_FILE"):
         swift_flags = DAILY_TESTING_FLAGS
     try:
-        if args.full or args.only_testing:
+        if args.full or (args.only_testing and not daily):
             simulator_name = f"MoviePilot-TV Tests tvOS {runtime['version']} {uuid.uuid4().hex}"
             created_device = run([
                 "xcrun", "simctl", "create", simulator_name,
@@ -640,7 +702,11 @@ def run_on_simulator(args, runtime, device, result_path, derived_path, packages_
         for key, value in os.environ.items():
             if key.startswith("MOVIEPILOT_COMPAT_"):
                 test_environment[f"TEST_RUNNER_{key}"] = value
-        with phase_slot(test, gate, prefix):
+        with phase_slot(test, gate, prefix, daily=daily) as index:
+            if daily:
+                # Compile before claiming a TV. Keep the device under its lock until XCTest exits.
+                udid = daily_device(index, runtime, device)
+                test[test.index("-destination") + 1] = f"platform=tvOS Simulator,id={udid}"
             run(test, env=test_environment, gate=gate, prefix=prefix)
     finally:
         pending_error = sys.exc_info()[1]
@@ -650,7 +716,7 @@ def run_on_simulator(args, runtime, device, result_path, derived_path, packages_
             try:
                 simulator = find_created_simulator(
                     simulator_name, runtime["identifier"], device["identifier"])
-            except (ValueError, RuntimeError, KeyError, subprocess.CalledProcessError) as error:
+            except (ValueError, RuntimeError, KeyError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
                 emit(f"无法确认本次测试设备，未执行删除：{error}", error=True)
         if simulator:
             # Never use erase, shutdown all, delete all, or a destination passed by the caller.
@@ -677,6 +743,9 @@ if __name__ == "__main__":
         sys.exit(main())
     except KeyboardInterrupt:
         sys.exit(130)
+    except subprocess.TimeoutExpired as error:
+        emit(f"模拟器命令 {error.cmd[2]} 等待超过 {error.timeout} 秒。", error=True)
+        sys.exit(1)
     except subprocess.CalledProcessError as error:
         sys.exit(error.returncode)
     except (RuntimeError, ValueError) as error:

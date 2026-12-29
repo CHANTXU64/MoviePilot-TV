@@ -92,10 +92,13 @@ if tool == "xcrun":
             if mode == "ambiguous_create_output":
                 matches.append(dict(listed, udid="bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"))
         print(json.dumps({"devices": groups}))
-    elif args[:2] in (["simctl", "shutdown"], ["simctl", "delete"]):
+    elif args[0] == "simctl" and args[1] in ("bootstatus", "get_app_container", "uninstall", "keychain",
+                                             "shutdown", "delete"):
         known = {device["udid"] for device in load_devices()}
         if args[2] not in known:
             raise SystemExit("Unexpected simulator operation: " + str(args))
+        if args[1] == "bootstatus" and mode == "boot_failure":
+            sys.exit(1)
         if args[1] == "delete" and os.environ.get("TVOS_RUNNER_TEST_DELETE_FAILURE"):
             (root / "delete-failed").touch()
             sys.exit(1)
@@ -289,14 +292,31 @@ class TestTVOSRunnerTests(unittest.TestCase):
         self.assertEqual([args[0] for args in builds], ["build-for-testing", "test-without-building"])
         self.assertIn("-only-testing:MoviePilot-TV-Tests/TestIsolationTests", builds[1])
         self.assertTrue(all("Testing" in args for args in builds))
+        self.assertIn("generic/platform=tvOS Simulator", builds[0])
+        self.assertIn(f"platform=tvOS Simulator,id={OWNED_DEVICE}", builds[1])
         for args in builds:
-            self.assertIn(f"platform=tvOS Simulator,id={OWNED_DEVICE}", args)
             self.assertIn("SWIFT_OPTIMIZATION_LEVEL=-Onone", args)
             self.assertIn("SWIFT_COMPILATION_MODE=singlefile", args)
         # Testing keeps the plain per-version directory, whose SourcePackages the Debug build points at.
         self.assertTrue(all(Path(args[args.index("-derivedDataPath") + 1]).name == "tvos-28.0" for args in builds))
         self.assertTrue(all("-clonedSourcePackagesDirPath" not in args for args in builds))
-        self.assert_owned_cleanup()
+        result = self.run_script("success", "--only-testing", "Suite", matrix=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [call["args"] for call in self.calls() if call["tool"] == "xcrun"]
+        self.assertEqual(sum(args[1] == "create" for args in calls), 1)
+        self.assertEqual(calls.count(["simctl", "bootstatus", OWNED_DEVICE, "-b"]), 2)
+        self.assertIn(["simctl", "uninstall", OWNED_DEVICE, "org.chantxu.MoviePilot-TV.Testing"], calls)
+        self.assertIn(["simctl", "keychain", OWNED_DEVICE, "reset"], calls)
+        self.assertFalse(any(args[1] in ("shutdown", "delete", "erase") for args in calls))
+
+    def test_failed_boot_replaces_only_the_failed_daily_device_on_next_run(self):
+        result = self.run_script("boot_failure", "--only-testing", "Suite")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any("test-without-building" in call["args"] for call in self.calls()))
+        result = self.run_script("success", "--only-testing", "Suite")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deletes = [c["args"] for c in self.calls() if c["args"][:2] == ["simctl", "delete"]]
+        self.assertEqual(deletes, [["simctl", "delete", OWNED_DEVICE]])
 
     def assert_no_swift_overrides(self):
         for call in self.calls():
@@ -475,7 +495,7 @@ class TestTVOSRunnerTests(unittest.TestCase):
                              str(cache.resolve() / "DerivedData/tvos-28.0"))
         self.assertIn("-only-testing:Suite/A", builds[-1])
         self.assertIn("-only-testing:Suite/B", builds[-1])
-        self.assert_owned_cleanup()
+        self.assertIn(f"platform=tvOS Simulator,id={OWNED_DEVICE}", builds[-1])
 
     def test_parallel_builds_share_two_slots_with_standalone_copy_and_release_before_tests(self):
         linked = self.root / "linked tree"
@@ -504,7 +524,7 @@ class TestTVOSRunnerTests(unittest.TestCase):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         runner.terminate()
         self.assertEqual(runner.wait(timeout=15), 130, log.read_text())
-        self.assertEqual(len(self.assert_cleanup_pairs()), 3)
+        self.assertEqual(len(self.assert_cleanup_pairs()), 2)
 
     def test_cancel_parallel_waiters_cleans_devices_without_launching_builds(self):
         self.lock_dir.mkdir(parents=True)
@@ -519,22 +539,29 @@ class TestTVOSRunnerTests(unittest.TestCase):
         self.assertFalse(any(call["tool"] == "xcodebuild" for call in self.calls()))
         self.assertEqual(len(self.assert_cleanup_pairs()), 2)
 
-    def test_second_daily_build_can_compile_while_simulator_tests_stay_serial(self):
+    def test_five_daily_slots_allow_parallel_tests_and_sixth_waits_after_building(self):
         self.lock_dir.mkdir(parents=True)
-        with (self.lock_dir / "test-0.lock").open("a") as test:
-            fcntl.flock(test, fcntl.LOCK_EX)
+        locks = []
+        for index in range(5):
+            lock = (self.lock_dir / f"test-{index}.lock").open("a")
+            self.addCleanup(lock.close)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            locks.append(lock)
+        with locks[4]:
             with (self.lock_dir / "compile-0.lock").open("a") as build:
                 fcntl.flock(build, fcntl.LOCK_EX)
                 runner, log = self.start_runner("daily", "--only-testing", "Suite")
                 self.wait_for_output(log, "等待测试名额")
                 self.assertEqual([call["args"][0] for call in self.calls() if call["tool"] == "xcodebuild"],
                                  ["build-for-testing"])
+                self.assertFalse(any(c["args"][:2] == ["simctl", "create"] for c in self.calls()))
                 with (self.lock_dir / "compile-1.lock").open("a") as second:
                     fcntl.flock(second, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.assertEqual(runner.wait(timeout=15), 0, log.read_text())
         self.assertEqual([call["args"][0] for call in self.calls() if call["tool"] == "xcodebuild"],
                          ["build-for-testing", "test-without-building"])
-        self.assert_owned_cleanup()
+        create = next(c["args"] for c in self.calls() if c["args"][:2] == ["simctl", "create"])
+        self.assertTrue(create[2].startswith("MoviePilot-TV Daily 5 "))
 
     def test_skip_build_cannot_implicitly_start_full_tests(self):
         result = self.run_script("success", "--skip-build", full=False)
