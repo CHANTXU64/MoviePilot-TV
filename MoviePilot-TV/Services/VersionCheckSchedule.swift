@@ -15,14 +15,18 @@ nonisolated struct VersionCheckSchedule {
   let key: String
 
   func shouldCheck(defaults: UserDefaults, now: Date) -> Bool {
+    recentOutcome(defaults: defaults, now: now) == nil
+  }
+
+  func recentOutcome(defaults: UserDefaults, now: Date) -> Outcome? {
     guard let record = defaults.dictionary(forKey: key),
       let checkedAt = record["checkedAt"] as? Date,
       let rawOutcome = record["outcome"] as? String,
       let outcome = Outcome(rawValue: rawOutcome)
-    else { return true }
+    else { return nil }
     let elapsed = now.timeIntervalSince(checkedAt)
     let interval = outcome == .settled ? Self.regularInterval : Self.retryInterval
-    return elapsed < 0 || elapsed >= interval
+    return elapsed >= 0 && elapsed < interval ? outcome : nil
   }
 
   func record(_ outcome: Outcome, in defaults: UserDefaults, at date: Date) {

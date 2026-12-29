@@ -1,6 +1,7 @@
+import Combine
 import Foundation
 
-/// GitHub 最新发布（`/releases/latest`，不含预发布和草稿）。只用于设置页的一行提示。
+/// GitHub 最新发布（`/releases/latest`，不含预发布和草稿）。
 nonisolated struct AppUpdateRelease: Decodable, Equatable {
   let tagName: String
   let assets: [Asset]
@@ -112,7 +113,11 @@ nonisolated enum AppUpdateClient {
 /// 这样用户升级 App 后提示会立刻消失。
 @MainActor
 struct AppUpdateService {
+  #if TESTING
+  static let shared = AppUpdateService(fetch: { .failed })
+  #else
   static let shared = AppUpdateService()
+  #endif
 
   private enum Keys {
     static let latestTag = "appUpdateLatestReleaseTag"
@@ -137,6 +142,10 @@ struct AppUpdateService {
 
   var cachedLatestTag: String? {
     AppUpdatePolicy.releaseVersion(defaults.string(forKey: Keys.latestTag))
+  }
+
+  var hasRecentResult: Bool {
+    Self.schedule.recentOutcome(defaults: defaults, now: now()) == .settled
   }
 
   /// 复用同一存储的在途检查。已确认的发布结果走常规间隔，等待 IPA 或检查失败时较早重查。
@@ -168,5 +177,50 @@ struct AppUpdateService {
       Self.schedule.record(.retrySoon, in: defaults, at: now())
       return cached
     }
+  }
+}
+
+/// 清单和发布信息只属于当前 TV 版本。设置页和根视图共享结果，连接是否命中仍由各自的会话判断。
+@MainActor
+final class AppVersionChecks: ObservableObject {
+  nonisolated deinit {}
+
+  let appVersion: String
+  private let manifestService: CompatibilityManifestService
+  private let appUpdateService: AppUpdateService
+  @Published private(set) var compatibility: CompatibilityManifest.Snapshot
+  @Published private var latestReleaseTag: String?
+
+  init(
+    appVersion: String = AppVersionInfo.currentAppVersion(),
+    manifestService: CompatibilityManifestService = .shared,
+    appUpdateService: AppUpdateService = .shared
+  ) {
+    self.appVersion = appVersion
+    self.manifestService = manifestService
+    self.appUpdateService = appUpdateService
+    compatibility = manifestService.cachedSnapshot(appVersion: appVersion)
+    latestReleaseTag = appUpdateService.cachedLatestTag
+  }
+
+  var availableUpdate: String? {
+    AppUpdatePolicy.updateVersion(latestTag: latestReleaseTag, currentVersion: appVersion)
+  }
+
+  /// 设置页断网时可保留旧提示。全局弹窗需要最近一次检查确认有可下载的安装包。
+  var confirmedUpdate: String? {
+    appUpdateService.hasRecentResult ? availableUpdate : nil
+  }
+
+  func refreshManifest() async {
+    let snapshot = await manifestService.refreshIfNeeded(appVersion: appVersion)
+    guard !Task.isCancelled, snapshot != compatibility else { return }
+    compatibility = snapshot
+  }
+
+  func refreshRelease() async {
+    let tag = await appUpdateService.refreshIfNeeded()
+    guard !Task.isCancelled, tag != latestReleaseTag else { return }
+    latestReleaseTag = tag
   }
 }

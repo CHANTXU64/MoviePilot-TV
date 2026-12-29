@@ -166,6 +166,7 @@ struct SessionAlerts: ViewModifier {
     case consent(PlaintextConsentRequest)
     case permission(AccountPermissionWarning)
     case version(BackendVersionWarningPresentation)
+    case update(CompatibilityUpdateNotice)
     case trialTrackingStopped
 
     var title: String {
@@ -173,6 +174,7 @@ struct SessionAlerts: ViewModifier {
       case .consent: "允许明文保存登录信息吗？"
       case .permission(let warning): warning.title
       case .version(let presentation): presentation.warning.title
+      case .update(let notice): notice.title
       case .trialTrackingStopped: "已停止跟踪试看进度"
       }
     }
@@ -183,6 +185,7 @@ struct SessionAlerts: ViewModifier {
         return "钥匙串不可用。当前账号的密码和登录令牌将以明文保存在这台 Apple TV 上，有泄露风险。若不保存，下次需重新登录。"
       case .permission(let warning): return warning.message
       case .version(let presentation): return presentation.warning.message
+      case .update(let notice): return notice.message
       case .trialTrackingStopped: return "管理员账号不可用，已停止跟踪本次试看进度。已提交的下载不受影响。"
       }
     }
@@ -199,11 +202,28 @@ struct SessionAlerts: ViewModifier {
       viewModel.accountPermissionWarning.map(Prompt.permission),
       viewModel.backendVersionWarningPresentation.map(Prompt.version),
       viewModel.trialTrackingStopped ? Prompt.trialTrackingStopped : nil,
+      viewModel.compatibilityUpdateNotice.map(Prompt.update),
     ].compactMap { $0 }
   }
 
+  private struct UpdateCheck: Equatable {
+    let connection: CompatibilityUpdateNotice.Connection
+    // 长时间留在前台时，切换任意标签都能重查。服务层合并在途请求并限制检查频率。
+    let tab: ContentViewModel.Tab
+  }
+
+  private var updateCheck: UpdateCheck? {
+    guard scenePhase == .active, !manager.awaitsLaunchSelection, !manager.manualSwitch,
+      let connection = viewModel.compatibilityConnection else { return nil }
+    return UpdateCheck(connection: connection, tab: viewModel.selectedTab)
+  }
+
   func body(content: Content) -> some View {
-    content
+    let check = updateCheck
+    return content
+      .task(id: check) {
+        if let check { await viewModel.checkCompatibilityUpdate(for: check.connection) }
+      }
       .background(PresentationReadyAction(
         isEnabled: scenePhase == .active && presented == nil && !prompts.isEmpty,
         action: { presented = prompts.first }
@@ -224,6 +244,8 @@ struct SessionAlerts: ViewModifier {
           Button("继续使用", role: .cancel) { viewModel.acknowledgeAccountPermissionWarning(warning) }
         case .version(let presentation):
           Button("继续使用", role: .cancel) { viewModel.acknowledgeBackendVersionWarning(presentation) }
+        case .update(let notice):
+          Button("知道了", role: .cancel) { viewModel.acknowledgeCompatibilityUpdate(notice) }
         case .trialTrackingStopped:
           Button("知道了", role: .cancel) { viewModel.trialTrackingStopped = false }
         }
@@ -313,7 +335,7 @@ struct MainContentView: View {
       Tab(value: ContentViewModel.Tab.system) {
         if allowsRequests {
           SystemView(
-            isSelected: selectedTab == .system, apiService: apiService,
+            isSelected: selectedTab == .system, apiService: apiService, versionChecks: viewModel.versionChecks,
             pendingPage: $viewModel.pendingSettingsPage, accountForm: $viewModel.accountForm)
         }
       } label: {

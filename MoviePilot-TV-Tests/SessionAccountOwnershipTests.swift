@@ -525,6 +525,30 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertEqual(reads, 5)
   }
 
+  private func settingsWithIncompatibleBackend(_ client: APIService) async -> SystemViewModel {
+    let data = Data("""
+      {"segments":[{"tvVersion":"\(AppVersionInfo.currentAppVersion())",
+        "compatibleMoviePilotVersions":[], "incompatibleMoviePilotFrom":"v3.3.5"}]}
+      """.utf8)
+    let settings = SystemViewModel(apiService: client,
+      manifestService: CompatibilityManifestService(defaults: defaults, fetch: { .document(data) }))
+    await settings.checkCompatibilityManifestIfNeeded()
+    return settings
+  }
+
+  func testRestoredBackendCannotShowIncompatibilityUntilConfirmed() async throws {
+    let original = try await login()
+    let first = await settingsWithIncompatibleBackend(original.current)
+    XCTAssertEqual(first.backendVersionStatusLine?.isIncompatible, true)
+    let restored = launch()
+    restored.current.authenticationRetryDelaysForTesting = []
+    let settings = await settingsWithIncompatibleBackend(restored.current)
+    XCTAssertEqual(settings.backendVersionText, "v3.3.5（上次确认）")
+    XCTAssertNil(settings.backendVersionStatusLine)
+    await settings.recheckBackendVersion()
+    XCTAssertEqual(settings.backendVersionStatusLine?.isIncompatible, true)
+  }
+
   func testAdminEnvironmentVersionOverridesHistoricalLabelWithoutGrantingWriteAccess() async throws {
     await configure()
     await stub.respond("/login/access-token", json: #"{"access_token":"admin","token_type":"bearer","user_id":1,"user_name":"admin","super_user":true}"#)
@@ -532,14 +556,17 @@ final class SessionAccountOwnershipTests: XCTestCase {
     _ = try await manager.login(username: "admin", password: "secret", serverURL: server)
     let api = manager.current
     api.authenticationRetryDelaysForTesting = []
-    let settings = SystemViewModel(apiService: api)
+    let settings = await settingsWithIncompatibleBackend(api)
+    XCTAssertEqual(settings.backendVersionStatusLine?.isIncompatible, true)
     await stub.respond("/system/global", status: 503)
     _ = try? await api.fetchSettings()
     XCTAssertEqual(settings.backendVersionText, "v3.3.5（上次确认）")
+    XCTAssertNil(settings.backendVersionStatusLine)
     await stub.respond("/system/env", json: #"{"VERSION":"v3.3.6"}"#)
     await settings.loadSystemInfo()
     XCTAssertEqual(settings.backendVersion, "v3.3.6")
     XCTAssertEqual(settings.backendVersionText, "v3.3.6")
+    XCTAssertEqual(settings.backendVersionStatusLine?.isIncompatible, true)
     XCTAssertNil(api.backendVersion.confirmed)
   }
 

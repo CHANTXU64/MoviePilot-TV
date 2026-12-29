@@ -2,8 +2,7 @@ import Foundation
 
 /// 仓库根目录 `compatibility.json` 的格式与匹配规则。
 ///
-/// 远端清单只用于设置页展示：不发版也能更新“最新兼容 MoviePilot 版本”，并让已验证的版本不再显示“未经测试”，
-/// 包括补上内置登记表遗漏的中间版本。
+/// 精确登记用于设置页展示。只有明确标注的不兼容起点才会触发全局更新提醒。
 /// 它不改变任何功能可用性，也不影响首页的“版本过低”弹窗。
 nonisolated enum CompatibilityManifest {
   struct Document: Decodable, Equatable {
@@ -13,11 +12,28 @@ nonisolated enum CompatibilityManifest {
   struct Segment: Decodable, Equatable {
     let tvVersion: String
     let compatibleMoviePilotVersions: [String]
+    let incompatibleMoviePilotFrom: String?
 
-    var versions: [MoviePilotVersion]? {
+    var snapshot: Snapshot? {
       let versions = compatibleMoviePilotVersions.compactMap { MoviePilotVersion($0) }
       guard versions.count == compatibleMoviePilotVersions.count else { return nil }
-      return Set(versions).sorted()
+      let threshold = MoviePilotVersion(incompatibleMoviePilotFrom)
+      if incompatibleMoviePilotFrom != nil {
+        guard let threshold, versions.allSatisfy({ $0 < threshold }) else { return nil }
+      }
+      return Snapshot(versions: Set(versions).sorted(), incompatibleFrom: threshold)
+    }
+  }
+
+  struct Snapshot: Equatable, Sendable {
+    let versions: [MoviePilotVersion]
+    let incompatibleFrom: MoviePilotVersion?
+
+    static let empty = Snapshot(versions: [], incompatibleFrom: nil)
+
+    func isIncompatible(_ version: MoviePilotVersion) -> Bool {
+      guard let incompatibleFrom else { return false }
+      return version >= incompatibleFrom
     }
   }
 
@@ -151,8 +167,13 @@ nonisolated enum CompatibilityManifestClient {
 /// 远端清单按 TV 版本分桶。缺段、无效数据或拉取失败时保留上次成功结果。
 @MainActor
 struct CompatibilityManifestService {
+  #if TESTING
+  // 挂载根视图的离线测试不访问 GitHub。清单测试通过构造器提供响应。
+  static let shared = CompatibilityManifestService(fetch: { .failed })
+  #else
   static let shared = CompatibilityManifestService()
-  private static let inFlight = InFlightCheck<[MoviePilotVersion]>()
+  #endif
+  private static let inFlight = InFlightCheck<CompatibilityManifest.Snapshot>()
 
   private static let storeKey = "compatibilityManifestSegmentsByTVVersion"
   private static let legacyStoreKey = "compatibilityManifestVersionsByTVVersion"
@@ -160,9 +181,11 @@ struct CompatibilityManifestService {
   private struct CachedSegment: Codable {
     let versions: [String]
     let wasExactMatch: Bool
+    var incompatibleFrom: String?
 
-    var parsedVersions: [MoviePilotVersion] {
-      versions.compactMap { MoviePilotVersion($0) }.sorted()
+    var snapshot: CompatibilityManifest.Snapshot {
+      .init(versions: versions.compactMap { MoviePilotVersion($0) }.sorted(),
+        incompatibleFrom: MoviePilotVersion(incompatibleFrom))
     }
   }
 
@@ -182,44 +205,46 @@ struct CompatibilityManifestService {
     self.fetch = fetch
   }
 
-  func cachedVersions(appVersion: String) -> [MoviePilotVersion] {
-    guard let version = CompatibilityManifest.TVVersion(appVersion: appVersion) else { return [] }
-    return storedSegments()[version.key]?.parsedVersions ?? []
+  func cachedSnapshot(appVersion: String) -> CompatibilityManifest.Snapshot {
+    guard let version = CompatibilityManifest.TVVersion(appVersion: appVersion) else { return .empty }
+    return storedSegments()[version.key]?.snapshot ?? .empty
   }
 
   @discardableResult
-  func refreshIfNeeded(appVersion: String) async -> [MoviePilotVersion] {
-    guard let version = CompatibilityManifest.TVVersion(appVersion: appVersion) else { return [] }
+  func refreshIfNeeded(appVersion: String) async -> CompatibilityManifest.Snapshot {
+    guard let version = CompatibilityManifest.TVVersion(appVersion: appVersion) else { return .empty }
     let key = "compatibility-\(ObjectIdentifier(defaults))-\(version.key)"
     return await Self.inFlight.run(key) { await performRefresh(version: version) }
   }
 
-  private func performRefresh(version: CompatibilityManifest.TVVersion) async -> [MoviePilotVersion] {
+  private func performRefresh(version: CompatibilityManifest.TVVersion) async -> CompatibilityManifest.Snapshot {
     let bucket = version.key
     let cached = storedSegments()[bucket]
     let schedule = VersionCheckSchedule(key: "compatibilityManifestLastCheckedAt.\(bucket)")
     guard schedule.shouldCheck(defaults: defaults, now: now()) else {
-      return cached?.parsedVersions ?? []
+      return cached?.snapshot ?? .empty
     }
 
     let result = await fetch()
     guard case .document(let data) = result, let document = CompatibilityManifest.supportedDocument(from: data) else {
       schedule.record(result == .notFound ? .settled : .retrySoon, in: defaults, at: now())
-      return cached?.parsedVersions ?? []
+      return cached?.snapshot ?? .empty
     }
     guard let match = CompatibilityManifest.matchingSegment(in: document, appVersion: version),
       match.isExact || cached?.wasExactMatch != true
     else {
       schedule.record(.settled, in: defaults, at: now())
-      return cached?.parsedVersions ?? []
+      return cached?.snapshot ?? .empty
     }
-    guard let fetched = match.segment.versions else {
+    guard let fetched = match.segment.snapshot else {
       schedule.record(.retrySoon, in: defaults, at: now())
-      return cached?.parsedVersions ?? []
+      return cached?.snapshot ?? .empty
     }
 
     var store = storedSegments()
-    store[bucket] = CachedSegment(versions: fetched.map(\.description), wasExactMatch: match.isExact)
+    store[bucket] = CachedSegment(
+      versions: fetched.versions.map(\.description), wasExactMatch: match.isExact,
+      incompatibleFrom: fetched.incompatibleFrom?.description)
     if let encoded = try? JSONEncoder().encode(store) {
       defaults.set(encoded, forKey: Self.storeKey)
     }

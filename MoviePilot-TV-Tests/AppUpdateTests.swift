@@ -123,6 +123,10 @@ final class AppUpdateTests: XCTestCase {
     let result = await failing.refreshIfNeeded()
     XCTAssertEqual(result, "v1.0.1", "请求失败时保留上次的结果")
     XCTAssertEqual(failing.cachedLatestTag, "v1.0.1")
+    let checks = AppVersionChecks(appVersion: "v1.0.0", appUpdateService: failing)
+    await checks.refreshRelease()
+    XCTAssertEqual(checks.availableUpdate, "v1.0.1")
+    XCTAssertNil(checks.confirmedUpdate, "上次发布检查失败，不能按旧缓存弹全局更新提示")
     XCTAssertEqual(counter.count, 1)
 
     failingClock = failingClock.addingTimeInterval(60 * 60 - 1)
@@ -266,7 +270,7 @@ final class AppUpdateTests: XCTestCase {
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: newer)
     XCTAssertEqual(model.backendVersion, newer)
     XCTAssertEqual(
-      model.versionStatusLines, ["当前连接的是较新的 MoviePilot \(newer)，可能有兼容性问题"])
+      model.versionStatusLines, [.init(text: "当前连接的是较新的 MoviePilot \(newer)，可能有兼容性问题")])
 
     // 成功读到设置但版本字段缺失：清空状态，不能继续显示旧的“较新版本”。
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: nil)
@@ -296,23 +300,24 @@ final class AppUpdateTests: XCTestCase {
     XCTAssertTrue(model.versionStatusLines.isEmpty, "已登记且无更新时不显示状态区")
 
     model.backendVersion = newer
-    XCTAssertEqual(model.versionStatusLines, ["当前连接的是较新的 MoviePilot \(newer)，可能有兼容性问题"])
+    XCTAssertEqual(model.versionStatusLines, [.init(text: "当前连接的是较新的 MoviePilot \(newer)，可能有兼容性问题")])
 
     await model.checkAppUpdateIfNeeded()
     XCTAssertEqual(
       model.versionStatusLines,
       [
-        "当前连接的是较新的 MoviePilot \(newer)，可能有兼容性问题",
-        "有新版本 v999.0.0，可前往 GitHub 下载",
+        .init(text: "当前连接的是较新的 MoviePilot \(newer)，可能有兼容性问题"),
+        .init(text: "有新版本 v999.0.0，可前往 GitHub 下载"),
       ]
     )
 
     model.backendVersion = nil
-    XCTAssertEqual(model.versionStatusLines, ["有新版本 v999.0.0，可前往 GitHub 下载"])
+    XCTAssertEqual(model.versionStatusLines, [.init(text: "有新版本 v999.0.0，可前往 GitHub 下载")])
 
     model.backendVersion = "v2.15.5"
     XCTAssertEqual(
-      model.versionStatusLines.first, "当前连接的 MoviePilot v2.15.5 版本过低，可能有兼容性问题，建议升级")
+      model.versionStatusLines.first,
+      SystemViewModel.StatusLine(text: "当前连接的 MoviePilot v2.15.5 版本过低，可能有兼容性问题，建议升级"))
   }
   private func unregisteredVersionAboveCurrentRegistry() -> String {
     let latest = BackendCompatibilityRegistry.current.latestVersion
