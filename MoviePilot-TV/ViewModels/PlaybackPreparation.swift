@@ -151,8 +151,7 @@ enum PlaybackPreparation {
   /// 按集播放（`episode` 不为 nil）时条目信息来自集列表；换版本时由调用方沿用原来的。
   static func prepare(
     _ requested: ServerMediaItem, on connection: any MediaServerConnection, read: PlaybackProgressRead,
-    preferredSourceID: String? = nil, episode: QueuedEpisode? = nil,
-    groupEvidence: EpisodeGroupRecovery.Evidence? = nil
+    preferredSourceID: String? = nil, episode: QueuedEpisode? = nil, groupEvidence: EpisodeGroupRecovery.Evidence? = nil
   ) async throws -> PlaybackPlan {
     try groupEvidence?.check()
     let scope = read.scope
@@ -187,7 +186,7 @@ enum PlaybackPreparation {
   /// 面板里一份文件的各个版本、不改选时会播的那个，以及选轨用的设置和记忆，与起播时同一套规则。
   static func fileDetails(
     of item: ServerMediaItem, on connection: any MediaServerConnection, scope: PlaybackScope, workTMDBID: Int?,
-    useMemory: Bool = true
+    useMemory: Bool = true, candidate: EpisodeFileCandidate? = nil
   ) async throws -> EpisodeFileDetails {
     let server = connection.serverName
     let versions = try await connection.playbackVersions(for: item, isPlayback: false)
@@ -199,7 +198,8 @@ enum PlaybackPreparation {
     return EpisodeFileDetails(
       file: ServerFileRef(server: server, itemID: item.id), sources: versions.sources,
       defaultChoice: selection.version.choice, settings: store.settings,
-      memory: useMemory ? store.memory(for: identity?.key, serverKey: identity?.serverKey) : TrackMemory())
+      memory: useMemory ? store.memory(for: identity?.key, serverKey: identity?.serverKey) : TrackMemory(),
+      candidate: candidate?.reviewing(selection.version.item))
   }
 
   /// 电影、单集直接播；整部剧接着看到的那一集播（不带集列表上下文，没有上一集、下一集）。

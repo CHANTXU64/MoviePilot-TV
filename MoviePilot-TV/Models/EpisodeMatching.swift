@@ -381,7 +381,7 @@ nonisolated struct UncertainEpisodeMatch: Equatable, Sendable {
   let episode: Int
   /// 按哪个剧集组的编号比的（这部剧整理记录里用过的）；默认顺序为 nil。
   let episodeGroup: String?
-  let airDate: AirDateCheck
+  var airDate: AirDateCheck
   var hasConsistentSeasonOffset = false
   /// 服务器上这个文件没有资料：没有任何外部编号，也没有首播日期。多半没刮削到，标题就是文件名。
   var serverHasNoMetadata = false
@@ -488,6 +488,13 @@ nonisolated struct EpisodeFileJudgement: Equatable, Sendable {
   var basis: EpisodeConfirmationBasis? = nil
   var coverage = EpisodeCoverage()
   var listedSeriesID: String?
+  var recovery: EpisodeGroupRecovery.Evidence?
+  var recoveryDates = EpisodeGroupRecovery.Dates()
+
+  /// 已选定的原文件可以单独续播，尚未核实的分季推断只决定是否附加队列。
+  var originalFile: Self {
+    Self(file: file, tmdbEpisodeID: nil, basis: basis, coverage: coverage, listedSeriesID: listedSeriesID)
+  }
 }
 
 nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
@@ -543,6 +550,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
   private(set) var uncertain: [Int: [UncertainFile]]
   /// 本人的 MP 清单中，默认编号没有位置的正片。保留原始条目，不把组内序号写回服务器。
   private(set) var unplacedFiles: [ServerMediaItem] = []
+  var nativeEvidence: [Int: EpisodeGroupRecovery.Native] = [:]
   var recoveryFailures = Set<Int>()
   /// 仅找回的文件依赖剧集组。原生文件不受剧集组刷新影响。
   var recoveryEvidence: [String: EpisodeGroupRecovery.Evidence] = [:]
@@ -960,14 +968,14 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
   }
 
   mutating func addRecovered(
-    _ files: [UncertainFile], for id: Int, evidence: [Int: EpisodeGroupRecovery.Evidence]
+    _ files: [UncertainFile], for id: Int, evidence: [String: EpisodeGroupRecovery.Evidence]
   ) {
     guard confirmed[id] == nil, uncertain[id] == nil, !files.isEmpty,
       !disputedCoverage.contains(id), !uncertainGroupEpisodes.contains(id) else { return }
     uncertain[id] = files
     for file in files {
       // 手选也依赖本次查到的编排，但互斥候选不代表同一文件覆盖多集。
-      if let proof = evidence[file.match.season] { recoveryEvidence[file.item.id] = proof }
+      if let proof = evidence[file.item.id] { recoveryEvidence[file.item.id] = proof }
       if !file.match.requiresManualConfirmation { numberMatches[file.item.id] = [id: file.match] }
     }
   }
@@ -1297,6 +1305,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
     case same
     /// 条目变了（编号、外部编号、季号集号或文件路径不同），对应表要重读
     case changed
+    case recoveryDateConflict
     /// 对应时带着 TMDB 单集编号，重新读取却没有了
     case lostEpisodeID
     /// 只知道条目 ID（播放中换集），条目上又没有编号，要按对应表核对
@@ -1388,9 +1397,10 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
 
   /// 起播前现读的条目还能不能按之前的判断播。按集起播（`EpisodeResolver.prepareFirstPlayable`）和详情页
   /// 「继续播放」按服务器上这份续播（`PlaybackTarget.seriesFile`）都按这一处：
-  /// - 当成某一集播时复核条目仍对应目标单集，日期仅用于排序。
+  /// - 当成某一集播时复核条目仍对应目标单集。仅自动找回的文件需排除详情日期反证。
   /// - 对不到集列表的：按原文件播，复核同剧、季集范围和已有编号。摘要补出的编号没有指定的目标集要比对。
   static func admit(_ fresh: ServerMediaItem, as judgement: EpisodeFileJudgement) -> Recheck {
+    if judgement.recoveryDates.conflict(with: fresh) != nil { return .recoveryDateConflict }
     if let owner = judgement.listedSeriesID, let current = fresh.seriesID, owner != current { return .changed }
     let coverage = judgement.coverage
     if !coverage.ids.isEmpty {
@@ -1434,9 +1444,19 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
 
   /// 判断「这份文件按哪一集播」时，起播前复核要用的依据（见 `admit`）。`tmdbEpisodeID` 为 nil：对不到集列表。
   func judgement(of file: ServerMediaItem, as tmdbEpisodeID: Int?) -> EpisodeFileJudgement {
-    EpisodeFileJudgement(
+    let proof = tmdbEpisodeID == nil ? nil : recoveryEvidence[file.id]
+    return EpisodeFileJudgement(
       file: file, tmdbEpisodeID: tmdbEpisodeID, basis: confirmedBy[file.id],
-      coverage: coverage(of: file), listedSeriesID: listedSeriesIDs[file.id])
+      coverage: coverage(of: file), listedSeriesID: listedSeriesIDs[file.id],
+      recovery: proof, recoveryDates: proof?.dates ?? .init())
+  }
+
+  /// 只给已在本服唯一落位的原文件补队列，不以另一份副本替换进度来源。
+  func recoveredJudgement(for file: ServerMediaItem) -> EpisodeFileJudgement? {
+    guard let matches = numberMatches[file.id], matches.count == 1,
+      let (id, match) = matches.first, match.recovery != nil, !match.requiresManualConfirmation,
+      recoveryEvidence[file.id] != nil else { return nil }
+    return judgement(of: file, as: id)
   }
 
   func coverage(of file: ServerMediaItem) -> EpisodeCoverage {

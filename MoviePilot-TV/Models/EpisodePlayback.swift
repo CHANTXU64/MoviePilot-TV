@@ -243,22 +243,43 @@ nonisolated struct QueuedEpisode: Equatable, Sendable {
   var availableDestination: PlaybackServer.Destination? = nil
   /// 详情页头部按这台服务器的观看记录选集，包括看完后播下一集和从头播放。手选集不依赖这份记录。
   var continuationDestination: PlaybackServer.Destination? = nil
-  /// 用剧集组给原本只能按文件续播的条目补队列时，播放目标仍是原文件。
-  struct RecoveredResume: Equatable, Sendable {
-    let original: EpisodeFileJudgement
-    let evidence: EpisodeGroupRecovery.Evidence
-  }
-  var recoveredResume: RecoveredResume? = nil
   /// 续播选用的记忆文件可以来自另一台服务器。该文件的归属和决定集号的观看记录分别核对。
   var rememberedDestination: PlaybackServer.Destination? = nil
   /// 开流前按实际选中文件核实，换到另一份文件时重新计算。
   var coverage = EpisodeCoverage()
   /// 前面播过的离散合并集，只有沿下一集前进时传递，手选一集时清空。
   var previouslyCovered: Set<Int> = []
-  /// 单集面板里改选的版本、音轨和字幕；没改过时为 nil。
-  var pick: EpisodeFilePick? = nil
-  /// 和整剧续播的首选不同，明选文件不可静默替换。
-  var chosenFile: EpisodeFileCandidate? = nil
+  /// 冻结按下播放时的目标。优先副本、轨道选择和确认风险各有独立的含义。
+  enum Intent: Equatable, Sendable {
+    case episode
+    case originalFile(EpisodeFileJudgement)
+    case options(EpisodeFilePick)
+    case file(EpisodeFileCandidate, pick: EpisodeFilePick? = nil)
+
+    var candidate: EpisodeFileCandidate? {
+      switch self {
+      case .file(let file, _): file
+      case .options(let pick): pick.candidate
+      case .episode, .originalFile: nil
+      }
+    }
+  }
+
+  var intent: Intent = .episode
+  var pick: EpisodeFilePick? {
+    switch intent {
+    case .file(_, let pick): pick
+    case .options(let pick): pick
+    case .episode, .originalFile: nil
+    }
+  }
+
+  var chosenFile: EpisodeFileCandidate? {
+    guard case .file(let file, _) = intent else { return nil }
+    return file
+  }
+
+  /// 只认面板按下时已展示的冲突。起播中才出现的冲突必须重新询问。
   var isManualOnly: Bool { chosenFile?.isManualOnly == true }
 }
 

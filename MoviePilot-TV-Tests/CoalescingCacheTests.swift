@@ -1083,6 +1083,20 @@ final class CoalescingCacheTests: XCTestCase {
     XCTAssertEqual(probe.loadCount, 4, "查到的值按 100 秒过期")
   }
 
+  func testUncachedAbsenceIsRevalidatedWithoutBecomingACacheHit() async throws {
+    let cache = CoalescingCache<String, [Int]>(ttl: 60, capacity: 2, ttlForValue: { $0.isEmpty ? nil : 60 })
+    let value = try await cache.value(for: "season", validate: {}) { [] }
+    let absent = cache.observe(value, for: "season", allowUncached: true)
+    XCTAssertFalse(absent.isSuperseded)
+    _ = try await cache.value(for: "season", forceRefresh: true, validate: {}) { [] }
+    XCTAssertNil(cache.cachedValue(for: "season"))
+    XCTAssertFalse(absent.isRefreshFallback)
+    _ = try await cache.value(for: "season", validate: {}) { [41] }
+    XCTAssertTrue(absent.isSuperseded)
+    XCTAssertEqual(cache.cachedValue(for: "season"), [41])
+    XCTAssertTrue(cache.observe([], for: "season", allowUncached: true).isSuperseded)
+  }
+
   func testObservedReadDistinguishesEvictionRefreshAndInvalidation() async throws {
     let cache = CoalescingCache<String, Int>(ttl: 60, capacity: 1)
     let first = try await cache.value(for: "a", validate: {}) { 1 }

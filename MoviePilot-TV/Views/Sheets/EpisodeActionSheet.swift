@@ -15,6 +15,7 @@ final class EpisodePanelFile {
     static func == (lhs: Self, rhs: Self) -> Bool {
       lhs.retry == rhs.retry && lhs.candidate?.remembered == rhs.candidate?.remembered
         && lhs.candidate?.isManualOnly == rhs.candidate?.isManualOnly
+        && lhs.candidate?.recoveryDates == rhs.candidate?.recoveryDates
         && (lhs.candidate?.match == nil) == (rhs.candidate?.match == nil) && lhs.hasSameFile(as: rhs)
     }
 
@@ -69,8 +70,29 @@ final class EpisodePanelFile {
     selection = EpisodeFileSelection(details, preserving: draft)
   }
 
-  func update(_ value: EpisodeFileSelection) {
-    if value.details == selection?.details { selection = value }
+  /// 别服补齐或等待轨道时保留当前文件，只有主动换文件才按另选副本重读整剧。
+  enum Pin {
+    case menu(EpisodeFileCandidate)
+    case retained(EpisodeFileCandidate)
+
+    var candidate: EpisodeFileCandidate {
+      switch self {
+      case .menu(let file), .retained(let file): file
+      }
+    }
+
+    var selectedFromMenu: Bool {
+      if case .menu = self { return true }
+      return false
+    }
+  }
+
+  @discardableResult
+  func update(_ value: EpisodeFileSelection, pin: Pin? = nil) -> Pin? {
+    guard value.details == selection?.details else { return pin }
+    selection = value
+    guard pin == nil, value.pick != nil, let file = request.candidate else { return pin }
+    return .retained(file)
   }
 }
 
@@ -82,20 +104,17 @@ struct EpisodePanelSelection {
   let active: EpisodeFileSelection?
   let choice: EpisodePlaybackChoice
   let offersPlayback: Bool
+  var playTitle: String {
+    panel.proceedsDespiteWarning && choice.file?.usesCardPermission != true ? "仍要播放" : "播放"
+  }
 
   init(
-    entry: EpisodeEntry, episode: Int?, current: EpisodeFileCandidate?, chosen: EpisodeFileCandidate?,
+    entry: EpisodeEntry, episode: Int?, current: EpisodeFileCandidate?, pin: EpisodePanelFile.Pin?,
     file: EpisodePanelFile?, pending: PendingEpisodeFiles, retry: Int, searching: Bool
   ) {
     let retained = current.map(pending.contains) == true
     offersPlayback = !pending.catalogUnavailable && (entry.offersPlayback || retained)
-    let selection = chosen ?? (retained ? current : nil)
-    if pending.catalogUnavailable {
-      // 试看入库状态可以跨重读保留，但不能替代本轮服务器目录。
-      panel = .init(.caution, "未能读取媒体服务器配置", entry.availability?.message, buttons: [.recheck])
-    } else {
-      panel = offersPlayback ? Self.panel(for: entry, chosen: selection, current: current) : entry.panel
-    }
+    let selection = pin?.candidate ?? (retained ? current : nil)
     if offersPlayback, selection == nil || current != nil {
       request = EpisodePanelFile.Request(
         episode: episode, candidate: current, availability: entry.availability, retry: retry
@@ -104,8 +123,18 @@ struct EpisodePanelSelection {
       request = nil
     }
     active = file?.request == request ? file?.selection : nil
-    choice = EpisodePlaybackChoice(
-      file: current, isFileChosen: searching || selection != nil || current?.isManualOnly == true, pick: active?.pick)
+    let preview = active?.details.candidate
+    let displayed = preview?.isManualOnly == true ? preview : current
+    if pending.catalogUnavailable {
+      // 试看入库状态可以跨重读保留，但不能替代本轮服务器目录。
+      panel = .init(.caution, "未能读取媒体服务器配置", entry.availability?.message, buttons: [.recheck])
+    } else {
+      panel = offersPlayback ? Self.panel(for: entry, chosen: selection, current: displayed) : entry.panel
+    }
+    // 选轨已经绑定预览的文件。仅因仍在搜索、保留草稿而锁定它，不代表用户另选了副本。
+    let lockFile = displayed?.isManualOnly == true || pin?.selectedFromMenu == true
+      || (active?.pick == nil && (searching || selection != nil))
+    choice = EpisodePlaybackChoice(file: displayed, isFileChosen: lockFile, pick: active?.pick)
   }
 
   static func panel(
@@ -153,7 +182,8 @@ struct EpisodeActionSheet: View {
   @State private var file: EpisodePanelFile?
   /// 只延续本面板按下重读后、清单已返回但对应轨道仍未就绪的加载状态。
   @State private var pendingTrackRetry: Int?
-  @State private var chosen: EpisodeFileCandidate?
+  @State private var pin: EpisodePanelFile.Pin?
+  private var chosen: EpisodeFileCandidate? { pin?.candidate }
   @State private var pending: EpisodeFileCandidate?
   @State private var saving: EpisodeFileCandidate?
   @State private var awaitingUpdate: EpisodeFileCandidate?
@@ -180,7 +210,7 @@ struct EpisodeActionSheet: View {
 
   private var presentation: EpisodePanelSelection {
     EpisodePanelSelection(
-      entry: entry, episode: episode.tmdbEpisodeID, current: current, chosen: displayedChoice,
+      entry: entry, episode: episode.tmdbEpisodeID, current: current, pin: displayedChoice,
       file: file, pending: pendingFiles, retry: retry, searching: isSearching)
   }
 
@@ -196,8 +226,10 @@ struct EpisodeActionSheet: View {
   }
 
   /// 列表首项改变后，起播仍要复核面板正在显示的文件。
-  private var displayedChoice: EpisodeFileCandidate? {
-    chosen ?? (current?.id != candidates.first?.id ? current : nil)
+  private var displayedChoice: EpisodePanelFile.Pin? {
+    if let pin { return pin }
+    guard let current, current.id != candidates.first?.id else { return nil }
+    return .retained(current)
   }
 
   private var selectedPanel: EpisodeEntry.Panel { presentation.panel }
@@ -273,7 +305,7 @@ struct EpisodeActionSheet: View {
     guard let updated = candidates.first(where: { $0.id == expected.id && $0.destination == expected.destination })
     else { awaitingUpdate = nil; return }
     if updated.remembered != expected.remembered {
-      chosen = nil
+      pin = nil
       awaitingUpdate = nil
     }
   }
@@ -292,8 +324,7 @@ struct EpisodeActionSheet: View {
       if let file, let visible = activeFile {
         EpisodeFileSection(selection: Binding { file.selection ?? visible } set: { value in
           guard file.request == fileRequest else { return }
-          file.update(value)
-          if value.pick != nil { chosen = current }
+          pin = file.update(value, pin: pin)
         })
           .transition(.opacity)
       } else if fileRequest != nil, fileProblem == nil, !isRechecking {
@@ -308,7 +339,7 @@ struct EpisodeActionSheet: View {
     let canChoose = candidates.count > 1 || chosen != nil && current == nil
     return HStack(spacing: 20) {
       if canChoose { filePicker }
-      if let candidate = current,
+      if let candidate = presentation.choice.file,
         candidate.remembered || activeFile?.details.supportsFileMemory == true
           && candidate.canRemember && (candidates.count > 1 || !candidate.confirmed) {
         if !canChoose {
@@ -338,7 +369,7 @@ struct EpisodeActionSheet: View {
           problem = nil
           awaitingUpdate = nil
           onSelectFile()
-          chosen = panelCandidate(next)
+          pin = .menu(panelCandidate(next))
         } label: { option.menuLabel(truncatesTitle: false) }
       }
     } label: {
@@ -414,7 +445,7 @@ struct EpisodeActionSheet: View {
           .modifier(HighlightedReason(trigger: panel.trialNote == nil ? reasonHighlights : 0))
           .fixedSize(horizontal: false, vertical: true)
       }
-      if current?.isManualOnly == true {
+      if presentation.choice.file?.isManualOnly == true {
         Text("按所选文件的观看记录播放，不自动连播。")
           .font(.caption)
           .fixedSize(horizontal: false, vertical: true)
@@ -470,7 +501,7 @@ struct EpisodeActionSheet: View {
     let cautious = selectedPanel.proceedsDespiteWarning
     switch button {
     case .play:
-      title = cautious && current?.usesCardPermission != true ? "仍要播放" : "播放"
+      title = presentation.playTitle
       systemImage = AppSymbol.play
     case .startTrial(let isRetry):
       title = cautious ? "仍要试看" : isRetry ? "重新试看" : "试看"

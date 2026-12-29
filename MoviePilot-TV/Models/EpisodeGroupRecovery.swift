@@ -51,19 +51,44 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
     let group: String
     let episode: TmdbEpisode
   }
-  /// 只保留这次编号判断实际使用的三层目录。分集表按季隔离，一季变更不撤销其他季。
+  /// 默认编号缺位的依据。空集表还需要季目录证明没有这一季。
+  struct Native: Equatable, Sendable {
+    let list: CoalescingCache<String, [TmdbEpisode]>.Observation
+    let catalog: CoalescingCache<SessionScope.SeasonQuery, [TmdbSeason]>.Observation?
+
+    @MainActor var superseded: Bool { list.isSuperseded || catalog?.isSuperseded == true }
+    @MainActor var fallback: Bool { list.isRefreshFallback || catalog?.isRefreshFallback == true }
+  }
+
+  /// 文件的日期依据随单集身份保留，目录的有效性只约束本次开流。
+  struct Dates: Equatable, Sendable {
+    var values: Set<String> = []
+
+    func conflict(with detail: ServerMediaItem) -> AirDateCheck? {
+      guard detail.tmdbEpisodeID == nil else { return nil }
+      for date in values.sorted() {
+        let check = AirDateCheck.compare(server: detail.premiereDate, moviePilot: date)
+        if case .differs = check { return check }
+      }
+      return nil
+    }
+  }
+
+  /// 默认编号缺位和其他编排的对应关系共同决定本季是否允许自动播放。
   struct Evidence: Equatable, Sendable {
+    let native: Native
+    var dates = Dates()
     let groups: CoalescingCache<String, [EpisodeGroup]>.Observation
     let catalogs: [String: CoalescingCache<String, [TmdbSeason]>.Observation]
     let lists: [EpisodeListKey: CoalescingCache<String, [TmdbEpisode]>.Observation]
 
     @MainActor var superseded: Bool {
-      groups.isSuperseded || catalogs.values.contains(where: { $0.isSuperseded })
+      native.superseded || groups.isSuperseded || catalogs.values.contains(where: { $0.isSuperseded })
         || lists.values.contains(where: { $0.isSuperseded })
     }
 
     @MainActor var verified: Bool {
-      !superseded && !groups.isRefreshFallback && !catalogs.values.contains(where: { $0.isRefreshFallback })
+      !superseded && !native.fallback && !groups.isRefreshFallback && !catalogs.values.contains(where: { $0.isRefreshFallback })
         && !lists.values.contains(where: { $0.isRefreshFallback })
     }
 
@@ -86,7 +111,8 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
       let position = Position(season: season, number: number)
       entries[position, default: [:]][id, default: []].append(Entry(group: group, episode: episode))
     }
-    if list.isEmpty || (count ?? 0) > list.count { failedSeasons.insert(season) }
+    // 集数来自同一组同一季的分集数组，缩短和增长都表示两份资料尚未对齐。
+    if list.isEmpty || (count.map { $0 != list.count } ?? false) { failedSeasons.insert(season) }
   }
 
   /// 先收齐同一个文件在各套编号中的解释，再过滤本服已有的集。否则已命中集会把二选一误变成唯一。
@@ -112,6 +138,7 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
       }
     }
     var candidates: [Int: [ServerEpisodeIndex.UncertainFile]] = [:]
+    var proofs: [String: Evidence] = [:]
     for file in original.unplacedFiles where !placed.contains(file.id) {
       guard let position = Position(file), !superseded.contains(position.season),
         let possible = entries[position] else { continue }
@@ -135,10 +162,15 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
           season: position.season, episode: position.number, episodeGroup: entry.group, airDate: date,
           serverHasNoMetadata: file.externalIDs.isEmpty && file.premiereDate == nil,
           recovery: state, preferredByHistory: state != .conflict && sources.contains { hints.supports($0.group, at: position) })
+        if var proof = evidence[position.season] {
+          // 只给自动落位的文件保留日期依据，转为本集首选后仍随同一份文件复核。
+          if !match.requiresManualConfirmation { proof.dates = Dates(values: Set(sources.compactMap(\.episode.airDate))) }
+          proofs[file.id] = proof
+        }
         candidates[id, default: []].append(.init(item: file, match: match))
       }
     }
-    for (id, files) in candidates { result.addRecovered(files, for: id, evidence: evidence) }
+    for (id, files) in candidates { result.addRecovered(files, for: id, evidence: proofs) }
     return result
   }
 

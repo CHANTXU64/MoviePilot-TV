@@ -173,6 +173,24 @@ final class EpisodeMatchingTests: XCTestCase {
     XCTAssertEqual(recovered.numberMatches["f"]?.keys.sorted(), [104])
   }
 
+  func testOnlyAlignedGroupSizesAllowAutomaticRecoveryAndDoNotChangeNativeMatches() throws {
+    let existing = file("regular", episode: 1, tmdb: 101, seriesID: "show")
+    let missing = file("extra", season: 4, episode: 2, premiere: "2025-01-05", seriesID: "show")
+    let native = ServerEpisodeIndex(
+      serverName: "甲", hasSeries: true, episodes: [existing, missing], permitsNumberPlayback: true)
+    for count: Int? in [1, 2, 3, nil] {
+      var group = EpisodeGroupRecovery()
+      group.include(group: "split", season: 4, list: groupSeason1, count: count)
+      let recovered = group.applying(to: native, hints: .init())
+      let row = try XCTUnwrap(recovered.uncertainEpisodes(tmdbEpisodeID: 105).first)
+      let aligned = count == nil || count == groupSeason1.count
+      XCTAssertEqual(row.match.acceptsCardPlayback, aligned)
+      XCTAssertEqual(row.match.requiresManualConfirmation, !aligned)
+      XCTAssertEqual(recovered.playableEpisodes(tmdbEpisodeID: 105, forQueue: true).first?.id, aligned ? "extra" : nil)
+      XCTAssertEqual(recovered.playableEpisode(tmdbEpisodeID: 101), native.playableEpisode(tmdbEpisodeID: 101))
+    }
+  }
+
   func testGroupRecoveryCannotEliminateAmbiguityUsingOccupiedEpisodeOrTruncatedList() {
     let original = ServerEpisodeIndex(serverName: "甲", hasSeries: true, episodes: [
       file("known", episode: 4, tmdb: 104, seriesID: "show"),

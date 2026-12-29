@@ -492,7 +492,7 @@ final class EpisodeFileSelectionTests: XCTestCase {
     let request = EpisodePanelFile.Request(episode: 101, candidate: retained, availability: entry.availability, retry: 1)
     XCTAssertEqual(request.retainingDraft(from: original.request, pending: result.pendingFiles), original.request)
     let offline = EpisodePanelSelection(
-      entry: EpisodeEntry(availability: .failed("暂时没有响应")), episode: 101, current: retained, chosen: chosen,
+      entry: EpisodeEntry(availability: .failed("暂时没有响应")), episode: 101, current: retained, pin: .menu(chosen),
       file: original, pending: result.pendingFiles, retry: 1, searching: false)
     XCTAssertTrue(offline.panel.buttons.contains(.play))
     XCTAssertTrue(offline.offersPlayback)
@@ -504,7 +504,7 @@ final class EpisodeFileSelectionTests: XCTestCase {
       result.pendingFiles = .init(copies: [chosen.destination: coverage])
       let held = try XCTUnwrap(result.keepingPending(from: previous)[101]?.last)
       let partial = EpisodePanelSelection(
-        entry: entry, episode: 101, current: held, chosen: chosen, file: original, pending: result.pendingFiles,
+        entry: entry, episode: 101, current: held, pin: .menu(chosen), file: original, pending: result.pendingFiles,
         retry: 1, searching: false)
       XCTAssertEqual(partial.choice.file?.id, chosen.id)
       XCTAssertEqual(partial.choice.pick, pick)

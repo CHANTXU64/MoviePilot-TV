@@ -2996,10 +2996,10 @@ class MediaDetailViewModel: ObservableObject {
         continuationDestination: progress.destination,
         rememberedDestination: remembered.flatMap { continuation.destinations[$0.server] },
         previouslyCovered: previouslyCovered)
-      if remembered == nil, let resumeFile, let id = episode.tmdbEpisodeID,
-        ownIndex?.numberMatches[resumeFile.id]?[id]?.recovery != nil,
-        let evidence = ownIndex?.recoveryEvidence[resumeFile.id] {
-        queued.recoveredResume = .init(original: judgement(resumeFile, as: nil), evidence: evidence)
+      if remembered == nil, let target = continuation.originalFile, let file = target.file,
+        target.tmdbEpisodeID == episode.tmdbEpisodeID, resumeFile == nil || resumeFile?.id == file.id {
+        queued.preferredFile = ServerFileRef(server: progress.serverName, itemID: file.id)
+        queued.intent = .originalFile(target)
       }
       return .episode(queued, accepting: .consistentNumberMatches)
     }

@@ -83,10 +83,11 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   }
   private var subscribers: [Key: Subscriber] = [:]
 
-  func observe(_ value: Value, for key: Key) -> Observation where Value: Equatable {
+  /// 已从上级目录核实的空结果不写缓存，但后续同键出现内容时仍应撤销该判断。
+  func observe(_ value: Value, for key: Key, allowUncached: Bool = false) -> Observation where Value: Equatable {
     if let active = subscribers[key]?.observation, active.matches(value) { return active }
     let observed = Observation(value, fallback: isRefreshFallback(for: key))
-    guard let current = entries[key], current.value == value else {
+    guard entries[key].map({ $0.value == value }) ?? (allowUncached && subscribers[key]?.observation == nil) else {
       observed.isSuperseded = true
       return observed
     }
@@ -377,7 +378,13 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
       lifetime = ttl
     }
     // 这个值不值得缓存（例如空列表）：不存，也不覆盖已有的非空值。
-    guard let lifetime else { return false }
+    guard let lifetime else {
+      // 两次都读到相同的未缓存结果，仍然不入缓存，只解除刷新期间的待核实状态。
+      if entries[key] == nil, let active = subscribers[key]?.observation, active.matches(value) {
+        active.isRefreshFallback = false
+      }
+      return false
+    }
     if entries[key] == nil, entries.count >= capacity,
       let evictedKey = entries.min(by: { $0.value.expiresAt < $1.value.expiresAt })?.key
     {

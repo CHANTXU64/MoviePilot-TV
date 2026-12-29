@@ -424,6 +424,7 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   struct EpisodeTarget: Equatable, Sendable {
     let id: Int
     let coverage: EpisodeCoverage
+    let recoveryDates: EpisodeGroupRecovery.Dates
   }
   var episodeTarget: EpisodeTarget?
   /// 分段数量是服务器声明的事实，列表不可用时仍保留，不能据首段推断整部已看完。
@@ -515,8 +516,9 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   func admitted(as judgement: EpisodeFileJudgement?) -> Self {
     guard let judgement else { return self }
     var result = usingListing(judgement.file)
-    if let id = judgement.tmdbEpisodeID, judgement.file?.isEpisodeSummary == true || judgement.file == nil {
-      result.episodeTarget = EpisodeTarget(id: id, coverage: judgement.coverage)
+    if let id = judgement.tmdbEpisodeID,
+      judgement.file?.isEpisodeSummary == true || judgement.file == nil || judgement.recovery != nil {
+      result.episodeTarget = EpisodeTarget(id: id, coverage: judgement.coverage, recoveryDates: judgement.recoveryDates)
     }
     return result
   }
@@ -531,7 +533,7 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
     recorded.isEpisodeSummary = seriesID != nil
     return ServerEpisodeIndex.admit(detail, as: EpisodeFileJudgement(
       file: recorded.isEpisodeSummary ? recorded : nil, tmdbEpisodeID: episodeTarget.id,
-      coverage: episodeTarget.coverage)) == .same
+      coverage: episodeTarget.coverage, recoveryDates: episodeTarget.recoveryDates)) == .same
   }
 
   /// 只在当前播放副本上传递已核实的季列表归属，详情缓存保持原样。

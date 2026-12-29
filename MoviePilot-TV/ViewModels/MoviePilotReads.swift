@@ -9,6 +9,7 @@ final class MoviePilotReads {
   private let scope: PlaybackScope
   private let context: EpisodePlaybackContext
   private let forced: Bool
+  private let refreshingList: EpisodeListKey?
   private var lists: [EpisodeListKey: Task<Result<[TmdbEpisode], Error>, Never>] = [:]
   private var groups: Task<Result<[EpisodeGroup], Error>, Never>?
   private var catalogs: [String: Task<Result<[TmdbSeason], Error>, Never>] = [:]
@@ -16,35 +17,45 @@ final class MoviePilotReads {
   private var groupRead: CoalescingCache<String, [EpisodeGroup]>.Observation?
   private var catalogReads: [String: CoalescingCache<String, [TmdbSeason]>.Observation] = [:]
   private var listReads: [EpisodeListKey: CoalescingCache<String, [TmdbEpisode]>.Observation] = [:]
-  private var history: [String: EpisodeGroupRecovery.Hints] = [:]
+  private var emptyLists = Set<EpisodeListKey>()
+  private var nativeCatalog: CoalescingCache<SessionScope.SeasonQuery, [TmdbSeason]>.Observation?
+  private var history: [String: Task<Void, Never>] = [:]
 
-  /// 失败时本轮使用空提示。下次操作重新读取，权限和分区由调用方复核。
-  func historyHints(
-    for key: String, load: () async throws -> EpisodeGroupRecovery.Hints
-  ) async throws -> EpisodeGroupRecovery.Hints {
-    try scope.check()
-    if let result = history[key] { return result }
-    let result = try await load()
-    try scope.check()
-    history[key] = result
-    return result
+  /// 线索只调整尚未派发的组和同档候选的次序。整轮最多发起一次，选集不等历史读完。
+  func startHistory(for key: String, load: @escaping @MainActor () async -> Void) {
+    guard history[key] == nil else { return }
+    history[key] = Task { await load() }
   }
 
-  func evidence(for season: Int, manualGroup: String?) -> EpisodeGroupRecovery.Evidence? {
-    guard let groupRead else { return nil }
+  func nativeEvidence(for season: Int) -> EpisodeGroupRecovery.Native? {
+    let key = EpisodeListKey(episodeGroup: nil, season: season)
+    guard let list = listReads[key] else { return nil }
+    return .init(list: list, catalog: emptyLists.contains(key) ? nativeCatalog : nil)
+  }
+
+  func evidence(
+    for season: Int, native: EpisodeGroupRecovery.Native?, manualGroup: String?
+  ) -> EpisodeGroupRecovery.Evidence? {
+    guard let groupRead, let native else { return nil }
     return .init(
-      groups: groupRead,
+      native: native, groups: groupRead,
       catalogs: catalogReads.filter { manualGroup == nil || $0.key == manualGroup },
-      lists: listReads.filter { $0.key.season == season && (manualGroup == nil || $0.key.episodeGroup == manualGroup) })
+      lists: listReads.filter {
+        $0.key.season == season && $0.key.episodeGroup != nil
+          && (manualGroup == nil || $0.key.episodeGroup == manualGroup)
+      })
   }
 
-  init(scope: PlaybackScope, context: EpisodePlaybackContext, forced: Bool) {
+  init(scope: PlaybackScope, context: EpisodePlaybackContext, forced: Bool, refreshingSeason: Int? = nil) {
     self.scope = scope
     self.context = context
     self.forced = forced
+    refreshingList = refreshingSeason.map { EpisodeListKey(episodeGroup: context.episodeGroup, season: $0) }
   }
 
-  nonisolated deinit {}
+  nonisolated deinit {
+    for task in history.values { task.cancel() }
+  }
 
   /// 上一集、下一集一次可能跨过多个缺集。和季表一样，失败也只读一次。
   func episodeGroups() async throws -> [EpisodeGroup] {
@@ -80,11 +91,21 @@ final class MoviePilotReads {
       read = existing
     } else {
       let scope = scope, tmdbID = context.tmdbID, forced = forced
+      let refreshing = key == refreshingList
       read = Task {
         do {
-          return .success(try await scope.withAPI {
-            try await $0.fetchTmdbEpisodes(
-              tmdbID: tmdbID, season: key.season, episodeGroup: key.episodeGroup, forceRefresh: forced)
+          return .success(try await scope.withAPI { api in
+            // 播完只重读当前季。失败时仍让已知的原生文件使用缓存。
+            let endpoint = try api.tmdbEpisodesEndpoint(tmdbID: tmdbID, season: key.season, episodeGroup: key.episodeGroup)
+            let prior = refreshing ? api.sessionScope.tmdbEpisodesCache.cachedValue(for: endpoint) : nil
+            do {
+              let list = try await api.fetchTmdbEpisodes(
+                tmdbID: tmdbID, season: key.season, episodeGroup: key.episodeGroup, forceRefresh: forced || refreshing)
+              return list.isEmpty ? prior ?? list : list
+            } catch {
+              guard let prior, !(error is CancellationError) else { throw error }
+              return prior
+            }
           })
         } catch {
           return .failure(error)
@@ -95,9 +116,10 @@ final class MoviePilotReads {
     let result = await read.value
     try scope.check()
     let value = try result.get()
-    if key.episodeGroup != nil, !value.isEmpty, listReads[key] == nil, let api = scope.apiService {
+    if listReads[key] == nil, let api = scope.apiService, key.episodeGroup == nil || !value.isEmpty {
       let endpoint = try api.tmdbEpisodesEndpoint(tmdbID: context.tmdbID, season: key.season, episodeGroup: key.episodeGroup)
-      listReads[key] = api.sessionScope.tmdbEpisodesCache.observe(value, for: endpoint)
+      if value.isEmpty { emptyLists.insert(key) }
+      listReads[key] = api.sessionScope.tmdbEpisodesCache.observe(value, for: endpoint, allowUncached: value.isEmpty)
     }
     return value
   }
@@ -127,6 +149,12 @@ final class MoviePilotReads {
     let value = try result.get()
     if let episodeGroup, !value.isEmpty, catalogReads[episodeGroup] == nil, let api = scope.apiService {
       catalogReads[episodeGroup] = api.sessionScope.groupSeasonsCache.observe(value, for: "/media/group/seasons/\(episodeGroup)")
+    } else if episodeGroup == nil, nativeCatalog == nil, !value.isEmpty, let api = scope.apiService {
+      let media = Self.series(context)
+      if let identity = media.identity {
+        let query = SessionScope.SeasonQuery(identity: identity, title: media.title, year: media.year, season: nil)
+        nativeCatalog = api.sessionScope.mediaSeasonsCache.observe(value, for: query)
+      }
     }
     return value
   }
@@ -136,9 +164,11 @@ final class MoviePilotReads {
     of context: EpisodePlaybackContext, episodeGroup: String?, apiService: APIService, forceRefresh: Bool = false
   ) async throws -> [TmdbSeason] {
     if let episodeGroup { return try await apiService.getGroupSeasons(groupId: episodeGroup, forceRefresh: forceRefresh) }
-    let media = MediaInfo(
-      tmdb_id: context.tmdbID, source: "themoviedb", media_id: String(context.tmdbID), title: context.seriesName,
-      type: "电视剧")
-    return try await apiService.getMediaSeasons(media: media, allSeasons: true, forceRefresh: forceRefresh)
+    return try await apiService.getMediaSeasons(media: series(context), allSeasons: true, forceRefresh: forceRefresh)
+  }
+
+  private static func series(_ context: EpisodePlaybackContext) -> MediaInfo {
+    MediaInfo(tmdb_id: context.tmdbID, source: "themoviedb", media_id: String(context.tmdbID),
+      title: context.seriesName, type: "电视剧")
   }
 }

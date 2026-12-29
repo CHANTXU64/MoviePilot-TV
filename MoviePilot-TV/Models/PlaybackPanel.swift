@@ -35,12 +35,19 @@ extension QueuedEpisode {
     choice: EpisodePlaybackChoice
   ) -> Self {
     let candidate = choice.file ?? choice.pick?.candidate
-    let explicit = choice.allowsFallback ? nil : candidate
+    let intent: Intent
+    if choice.isFileChosen, let candidate {
+      intent = .file(candidate, pick: choice.pick)
+    } else if var pick = choice.pick {
+      pick.candidate = candidate
+      intent = .options(pick)
+    } else {
+      intent = .episode
+    }
     return Self(
       context: context.including(candidate), episode: episode, seasonEpisodes: seasonEpisodes,
-      preferredFile: explicit?.id ?? choice.pick?.file,
-      availableDestination: candidate?.confirmed == true ? candidate?.destination : nil,
-      pick: choice.pick, chosenFile: explicit)
+      preferredFile: intent.candidate?.id ?? choice.pick?.file,
+      availableDestination: candidate?.confirmed == true ? candidate?.destination : nil, intent: intent)
   }
 }
 

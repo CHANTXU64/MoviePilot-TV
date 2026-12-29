@@ -89,7 +89,7 @@ indirect enum PlaybackTarget: Equatable {
     switch self {
     case .serverEpisode(_, _, let destination), .serverItem(_, _, let destination, _): destination
     case .seriesFile(_, _, _, let destination, _): destination
-    case .episode(let queued, _): queued.chosenFile?.destination ?? queued.continuationDestination
+    case .episode(let queued, _): queued.intent.candidate?.destination ?? queued.continuationDestination
     // 自动选定的那份所在服务器换了时，仍可按原入口找别的，不能拦下。
     case .movieFile(let movie, let fallback): fallback == nil ? movie.destination : nil
     case .libraryItem: nil
@@ -680,7 +680,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   ) {
     let target = PlaybackTarget.episode(queued, accepting: acceptance)
     guard case .cached(_, true) = availability, acceptance == .confirmedOnly,
-      queued.chosenFile == nil, queued.pick == nil, let id = queued.episode.tmdbEpisodeID
+      case .episode = queued.intent, let id = queued.episode.tmdbEpisodeID
     else { play(target); return }
     play { [weak self] in
       guard let self else { return nil }
@@ -1684,11 +1684,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     // 找回的集号只补队列。原文件的进度、版本和归属仍走按文件续播的复核。
     var target = target
     var recoveredQueue: QueuedEpisode?
-    if case .episode(let queued, _) = target, let resume = queued.recoveredResume,
-      let file = queued.preferredFile, file.itemID == resume.original.file?.id,
+    if case .episode(let queued, _) = target, case .originalFile(let resume) = queued.intent,
+      let file = queued.preferredFile, file.itemID == resume.file?.id,
       let destination = queued.continuationDestination {
       recoveredQueue = queued
-      target = .seriesFile(serverName: file.server, judgement: resume.original, tmdbID: queued.context.tmdbID,
+      target = .seriesFile(serverName: file.server, judgement: resume.originalFile, tmdbID: queued.context.tmdbID,
         destination: destination, episode: nil)
     }
     let itemID: String
@@ -1790,10 +1790,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       case .movie(let ready): ready
       case .plan(let plan): try await plan.prepareStream(using: read)
       }
-      if var queued = recoveredQueue, let resume = queued.recoveredResume, resume.evidence.verified,
-        let id = queued.episode.tmdbEpisodeID, let api = scope.apiService,
-        ServerEpisodeIndex.recheck(playback.item, recorded: resume.original.file, tmdbEpisodeID: id) == .same {
-        queued.recoveredResume = nil
+      if var queued = recoveredQueue, case .originalFile(let resume) = queued.intent, resume.recovery?.verified == true,
+        let id = queued.episode.tmdbEpisodeID, id == resume.tmdbEpisodeID, let api = scope.apiService,
+        ServerEpisodeIndex.admit(playback.item, as: resume) == .same {
+        queued.intent = .episode
+        playback.item = playback.item.admitted(as: resume)
         playback.episode = queued
         playback.moviePilot = PlaybackMetadataLookup.metadata(for: queued, api: api)
       }
