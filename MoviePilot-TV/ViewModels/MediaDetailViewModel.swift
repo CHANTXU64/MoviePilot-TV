@@ -2989,13 +2989,18 @@ class MediaDetailViewModel: ObservableObject {
       let remembered = episode.tmdbEpisodeID.flatMap { EpisodeAvailability.rememberedFile($0, lookups: loaded) }
       let confirmed = EpisodeAvailability.resolve(episode, lookups: loaded).isPlayable
         ? EpisodeAvailability.serverFile(episode, lookups: loaded) : nil
-      let queued = QueuedEpisode(
+      var queued = QueuedEpisode(
         context: queueContext, episode: episode, seasonEpisodes: season,
         preferredFile: remembered == nil ? resumeFile.map { ServerFileRef(server: progress.serverName, itemID: $0.id) } : nil,
         availableDestination: confirmed.flatMap { continuation.destinations[$0.server] },
         continuationDestination: progress.destination,
         rememberedDestination: remembered.flatMap { continuation.destinations[$0.server] },
         previouslyCovered: previouslyCovered)
+      if remembered == nil, let resumeFile, let id = episode.tmdbEpisodeID,
+        ownIndex?.numberMatches[resumeFile.id]?[id]?.recovery != nil,
+        let evidence = ownIndex?.recoveryEvidence[resumeFile.id] {
+        queued.recoveredResume = .init(original: judgement(resumeFile, as: nil), evidence: evidence)
+      }
       return .episode(queued, accepting: .consistentNumberMatches)
     }
     func selectedProgress(_ episode: MoviePilotEpisode) -> ServerMediaItem? {

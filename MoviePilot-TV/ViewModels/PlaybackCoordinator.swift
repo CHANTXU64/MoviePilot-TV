@@ -1681,6 +1681,16 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     prewarm request: PlaybackPrewarmRequest, read: PlaybackProgressRead, certificateFailures: inout [String: MediaServerError],
     excluding failed: MovieFileTarget? = nil, initialError: Error? = nil
   ) async throws -> (playback: PreparedPlayback, prewarm: PlaybackPrewarmState?) {
+    // 找回的集号只补队列。原文件的进度、版本和归属仍走按文件续播的复核。
+    var target = target
+    var recoveredQueue: QueuedEpisode?
+    if case .episode(let queued, _) = target, let resume = queued.recoveredResume,
+      let file = queued.preferredFile, file.itemID == resume.original.file?.id,
+      let destination = queued.continuationDestination {
+      recoveredQueue = queued
+      target = .seriesFile(serverName: file.server, judgement: resume.original, tmdbID: queued.context.tmdbID,
+        destination: destination, episode: nil)
+    }
     let itemID: String
     let expected: LibraryItemExpectation?
     var owner: String?
@@ -1779,6 +1789,13 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       var playback: PreparedPlayback = switch prepared.candidate {
       case .movie(let ready): ready
       case .plan(let plan): try await plan.prepareStream(using: read)
+      }
+      if var queued = recoveredQueue, let resume = queued.recoveredResume, resume.evidence.verified,
+        let id = queued.episode.tmdbEpisodeID, let api = scope.apiService,
+        ServerEpisodeIndex.recheck(playback.item, recorded: resume.original.file, tmdbEpisodeID: id) == .same {
+        queued.recoveredResume = nil
+        playback.episode = queued
+        playback.moviePilot = PlaybackMetadataLookup.metadata(for: queued, api: api)
       }
       playback.playbackDestination = server.destination
       return (playback, prepared.prewarm)

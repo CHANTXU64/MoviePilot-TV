@@ -2338,7 +2338,7 @@ nonisolated struct Subscribe: Decodable, Identifiable, Hashable {
 }
 
 /// 剧集分组信息（分季订阅逻辑）
-struct EpisodeGroup: Codable, Identifiable, Hashable {
+nonisolated struct EpisodeGroup: Codable, Identifiable, Hashable, Sendable {
   let id: String
   let name: String
   let group_count: Int

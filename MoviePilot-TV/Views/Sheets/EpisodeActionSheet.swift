@@ -14,6 +14,7 @@ final class EpisodePanelFile {
     // 进度或清单时间戳刷新不丢掉已经选好的版本和轨道。身份、依据或用途改变才重新加载。
     static func == (lhs: Self, rhs: Self) -> Bool {
       lhs.retry == rhs.retry && lhs.candidate?.remembered == rhs.candidate?.remembered
+        && lhs.candidate?.isManualOnly == rhs.candidate?.isManualOnly
         && (lhs.candidate?.match == nil) == (rhs.candidate?.match == nil) && lhs.hasSameFile(as: rhs)
     }
 

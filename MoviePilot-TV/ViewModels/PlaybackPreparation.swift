@@ -9,6 +9,8 @@ struct PlaybackPlan: Sendable {
   var workTMDBID: Int?
   /// 起播前在面板里改选的版本和轨道，跟着这次播放走。只对选中的那个版本有效，换集时不带过去。
   var pick: EpisodeFilePick?
+  /// 只在本次起播前有效，已开始播放的会话和后续换版不再依赖这批目录。
+  var groupEvidence: EpisodeGroupRecovery.Evidence?
 }
 
 /// 从媒体服务器条目准备一次播放：电影、单集直接播，整部剧接着看到的那一集播；按集播放时沿用集列表的 MoviePilot 信息。
@@ -149,8 +151,10 @@ enum PlaybackPreparation {
   /// 按集播放（`episode` 不为 nil）时条目信息来自集列表；换版本时由调用方沿用原来的。
   static func prepare(
     _ requested: ServerMediaItem, on connection: any MediaServerConnection, read: PlaybackProgressRead,
-    preferredSourceID: String? = nil, episode: QueuedEpisode? = nil
+    preferredSourceID: String? = nil, episode: QueuedEpisode? = nil,
+    groupEvidence: EpisodeGroupRecovery.Evidence? = nil
   ) async throws -> PlaybackPlan {
+    try groupEvidence?.check()
     let scope = read.scope
     let item = try await scope.run {
       try await playableItem(requested, on: connection, read: read, workTMDBID: episode?.context.tmdbID)
@@ -162,7 +166,8 @@ enum PlaybackPreparation {
     guard let api = scope.apiService else { throw CancellationError() }
     return PlaybackPlan(
       connection: connection, selection: selection, episode: episode,
-      moviePilot: episode.map { PlaybackMetadataLookup.metadata(for: $0, api: api) }, pick: episode?.pick)
+      moviePilot: episode.map { PlaybackMetadataLookup.metadata(for: $0, api: api) }, pick: episode?.pick,
+      groupEvidence: groupEvidence)
   }
 
   /// 整剧已解析到实际单集，多个媒体库副本也已选定本次要试的条目。

@@ -298,7 +298,7 @@ extension PlaybackPlan {
       try read.scope.check()
       let refreshed = PlaybackPlan(
         connection: connection, selection: changed.selection, episode: episode,
-        moviePilot: moviePilot, workTMDBID: workTMDBID, pick: pick)
+        moviePilot: moviePilot, workTMDBID: workTMDBID, pick: pick, groupEvidence: groupEvidence)
       return try await refreshed.openSelectedFile(using: read, for: transition)
     }
   }
@@ -341,6 +341,7 @@ extension PlaybackPlan {
       }
     }
     let stream = try await read.scope.run {
+      try groupEvidence?.check()
       if partIndex > 0 {
         let file = item.parts[partIndex].streamItem
         if let target {
@@ -353,6 +354,7 @@ extension PlaybackPlan {
       if let target { return try await selection.prepareStream(reopening: target.file) }
       return try await selection.openFile()
     }
+    try groupEvidence?.check()
     var result = PreparedPlayback(
       connection: connection, stream: stream, episode: episode, moviePilot: moviePilot,
       mainVersion: version, partIndex: partIndex, transition: transition, read: read)

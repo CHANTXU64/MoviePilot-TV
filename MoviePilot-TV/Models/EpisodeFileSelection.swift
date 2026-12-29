@@ -89,8 +89,11 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
 
   /// 版本和轨道草稿只绑定实际文件。重新加载会用最新轨道表核对选择，不沿用旧的播放许可。
   func sharesTrackDraft(with other: Self) -> Bool {
-    guard presentedInstance == other.presentedInstance, coverage == other.coverage,
-      isManualOnly == other.isManualOnly else { return false }
+    guard presentedInstance == other.presentedInstance, coverage == other.coverage else { return false }
+    if isManualOnly != other.isManualOnly {
+      guard match?.recovery != nil || other.match?.recovery != nil else { return false }
+      return isManualOnly ? matchesFile(other) : other.matchesFile(self)
+    }
     if match == nil, other.match != nil { return other.matchesFile(self) }
     if match != nil, other.match == nil { return matchesFile(other) }
     return matchesFile(other) && other.matchesFile(self)
@@ -106,6 +109,10 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
     else { return false }
     // 按号候选可被详情、整理记录或后台补查核实。首选本身不能替代核实，也不能反向丢失依据。
     if match?.possibleCombined == true, other.confirmed, other.coverage.contains(episode) { return true }
+    if match?.recovery != nil, !other.isManualOnly, coverage == other.coverage {
+      if other.item.tmdbEpisodeID == episode { return true }
+      if match?.recovery == .ambiguous, other.match?.recovery != nil { return true }
+    }
     guard coverage == other.coverage, isManualOnly == other.isManualOnly,
       (match?.pathConflict == true) == (other.match?.pathConflict == true),
       (match?.possibleCombined == true) == (other.match?.possibleCombined == true),

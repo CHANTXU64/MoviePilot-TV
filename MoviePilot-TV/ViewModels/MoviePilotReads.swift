@@ -10,7 +10,33 @@ final class MoviePilotReads {
   private let context: EpisodePlaybackContext
   private let forced: Bool
   private var lists: [EpisodeListKey: Task<Result<[TmdbEpisode], Error>, Never>] = [:]
+  private var groups: Task<Result<[EpisodeGroup], Error>, Never>?
   private var catalogs: [String: Task<Result<[TmdbSeason], Error>, Never>] = [:]
+
+  private var groupRead: CoalescingCache<String, [EpisodeGroup]>.Observation?
+  private var catalogReads: [String: CoalescingCache<String, [TmdbSeason]>.Observation] = [:]
+  private var listReads: [EpisodeListKey: CoalescingCache<String, [TmdbEpisode]>.Observation] = [:]
+  private var history: [String: EpisodeGroupRecovery.Hints] = [:]
+
+  /// 失败时本轮使用空提示。下次操作重新读取，权限和分区由调用方复核。
+  func historyHints(
+    for key: String, load: () async throws -> EpisodeGroupRecovery.Hints
+  ) async throws -> EpisodeGroupRecovery.Hints {
+    try scope.check()
+    if let result = history[key] { return result }
+    let result = try await load()
+    try scope.check()
+    history[key] = result
+    return result
+  }
+
+  func evidence(for season: Int, manualGroup: String?) -> EpisodeGroupRecovery.Evidence? {
+    guard let groupRead else { return nil }
+    return .init(
+      groups: groupRead,
+      catalogs: catalogReads.filter { manualGroup == nil || $0.key == manualGroup },
+      lists: listReads.filter { $0.key.season == season && (manualGroup == nil || $0.key.episodeGroup == manualGroup) })
+  }
 
   init(scope: PlaybackScope, context: EpisodePlaybackContext, forced: Bool) {
     self.scope = scope
@@ -19,6 +45,32 @@ final class MoviePilotReads {
   }
 
   nonisolated deinit {}
+
+  /// 上一集、下一集一次可能跨过多个缺集。和季表一样，失败也只读一次。
+  func episodeGroups() async throws -> [EpisodeGroup] {
+    try scope.check()
+    let read: Task<Result<[EpisodeGroup], Error>, Never>
+    if let groups {
+      read = groups
+    } else {
+      let scope = scope, tmdbID = context.tmdbID, forced = forced
+      read = Task {
+        do {
+          return .success(try await scope.withAPI {
+            try await $0.fetchEpisodeGroups(tmdbId: tmdbID, forceRefresh: forced)
+          })
+        } catch { return .failure(error) }
+      }
+      groups = read
+    }
+    let result = await read.value
+    try scope.check()
+    let value = try result.get()
+    if groupRead == nil, let api = scope.apiService {
+      groupRead = api.sessionScope.episodeGroupsCache.observe(value, for: "/media/groups/\(context.tmdbID)")
+    }
+    return value
+  }
 
   /// 一份集列表（`key.episodeGroup` 为 nil 是默认顺序）。
   func seasonList(_ key: EpisodeListKey) async throws -> [TmdbEpisode] {
@@ -42,7 +94,12 @@ final class MoviePilotReads {
     }
     let result = await read.value
     try scope.check()
-    return try result.get()
+    let value = try result.get()
+    if key.episodeGroup != nil, !value.isEmpty, listReads[key] == nil, let api = scope.apiService {
+      let endpoint = try api.tmdbEpisodesEndpoint(tmdbID: context.tmdbID, season: key.season, episodeGroup: key.episodeGroup)
+      listReads[key] = api.sessionScope.tmdbEpisodesCache.observe(value, for: endpoint)
+    }
+    return value
   }
 
   /// 一套编号有哪几季：`episodeGroup` 为 nil 是 MoviePilot 给的全部季（默认顺序，含特别篇第 0 季）。
@@ -67,7 +124,11 @@ final class MoviePilotReads {
     }
     let result = await read.value
     try scope.check()
-    return try result.get()
+    let value = try result.get()
+    if let episodeGroup, !value.isEmpty, catalogReads[episodeGroup] == nil, let api = scope.apiService {
+      catalogReads[episodeGroup] = api.sessionScope.groupSeasonsCache.observe(value, for: "/media/group/seasons/\(episodeGroup)")
+    }
+    return value
   }
 
   /// 按 TMDB 身份读季列表（MoviePilot 直接给 TMDB 的季列表，不按剧名识别）；`episodeGroup` 不为 nil 时读剧集组的季。
