@@ -529,6 +529,7 @@ nonisolated enum EpisodeAvailability: Equatable, Sendable {
 nonisolated struct EpisodeCopyCoverage: Equatable, Sendable {
   var searched: Set<String>?
   var failed: Set<String> = []
+  var unreadSeasons: [String: Set<ServerEpisodeRead.UnreadSeason>] = [:]
 
   func missing(_ id: String) -> Bool {
     failed.contains(id) || searched?.contains(id) == false
@@ -536,13 +537,15 @@ nonisolated struct EpisodeCopyCoverage: Equatable, Sendable {
 }
 
 nonisolated struct PendingEpisodeFiles: Equatable, Sendable {
+  /// 目录尚未核实，沿用的文件只能保存面板草稿。
+  var catalogUnavailable = false
   var servers: Set<PlaybackServer.Destination> = []
   var copies: [PlaybackServer.Destination: EpisodeCopyCoverage] = [:]
 
   func contains(_ file: EpisodeFileCandidate) -> Bool {
     if servers.contains(file.destination) { return true }
-    guard let copy = file.ownerID else { return false }
-    return copies[file.destination]?.missing(copy) == true
+    guard let copy = file.ownerID, let coverage = copies[file.destination] else { return false }
+    return coverage.missing(copy) || coverage.unreadSeasons[copy]?.contains { $0.contains(file.item) } == true
   }
 }
 
@@ -560,6 +563,7 @@ nonisolated struct EpisodePlaybackLookup: Equatable, Sendable {
 
   /// 本轮同一服务器尚无结果或读取失败时保留上次的文件，确认缺失或服务器被替换后就不再沿用。
   func keepingPending(from previous: [Int: [EpisodeFileCandidate]]) -> [Int: [EpisodeFileCandidate]] {
+    if pendingFiles.catalogUnavailable { return previous }
     guard !pendingFiles.servers.isEmpty || !pendingFiles.copies.isEmpty else { return candidates }
     var result = candidates
     for (id, old) in previous {

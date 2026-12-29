@@ -1199,7 +1199,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   private enum MovieSupplement: Sendable {
     case owner(FileMemoryOwner?)
     case parts([ServerMediaItem])
-    case copies([ServerMediaItem])
+    case copies([ServerMediaItem], checked: Set<String>)
     case details(String, EpisodeFileDetails?)
   }
 
@@ -1306,7 +1306,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           }
           let initial = options(for: found.items)
           list.servers[position] = .init(
-            name: server.name, destination: server.destination, options: [], incomplete: found.incomplete)
+            name: server.name, destination: server.destination, options: [], incomplete: found.incomplete,
+            checkedIDs: found.checkedIDs ?? [])
           try show(initial, searching: !missing.isEmpty)
           guard !initial.isEmpty || !missing.isEmpty else { return }
           @MainActor func supplement(
@@ -1347,11 +1348,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
                 do {
                   let items = try await self.serverPool.additionalCopies(
                     missing, matching: expected, on: connection, includingMediaSources: true)
-                  return .copies(items)
+                  return .copies(items, checked: missing)
                 } catch {
                   try await PlaybackServerPool.rethrowIfInterrupted(error)
                   Logger.warning("[Playback] 补读电影副本失败（\(server.name)）：\(PlaybackError.message(for: error))")
-                  return .copies([])
+                  return .copies([], checked: [])
                 }
               }
             }
@@ -1359,7 +1360,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
             // 补查可能替换合并版本的代表条目。分卷和轨道始终按实际条目 ID 回填。
             while let update = try await group.next() {
               switch update {
-              case .copies(let extra):
+              case .copies(let extra, let checked):
+                list.servers[position].checkedIDs.formUnion(checked)
                 let merged = options(for: found.items + extra)
                 try show(merged, searching: false)
                 let started = Set(initial.map(\.id))

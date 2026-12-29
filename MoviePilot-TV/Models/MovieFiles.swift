@@ -134,6 +134,8 @@ nonisolated struct MovieFileList: Equatable, Sendable {
     var options: [MovieFileOption]
     /// 服务器没返回，或按外部编号搜索失败，只读到了入库 ID 对应的文件。
     let incomplete: Bool
+    /// 清单不完整时也能逐项确认已删除或不再属于本作品的副本。
+    var checkedIDs: Set<String> = []
     /// 分卷、归属或轨道超时不影响已核实的文件清单，不能因此补回已删除的旧文件。
     var incompleteDetails = false
   }
@@ -195,7 +197,10 @@ nonisolated struct MovieFileList: Equatable, Sendable {
     servers.flatMap { server in
       var options = server.options
       if server.incomplete {
-        options = previous.filter { $0.id.server == server.name && $0.file.destination == server.destination }
+        let removed = server.checkedIDs.subtracting(server.options.map { $0.id.itemID })
+        options = previous.filter {
+          $0.id.server == server.name && $0.file.destination == server.destination && !removed.contains($0.id.itemID)
+        }
         for fresh in server.options {
           if let index = options.firstIndex(where: { $0.id == fresh.id }) {
             options[index] = fresh

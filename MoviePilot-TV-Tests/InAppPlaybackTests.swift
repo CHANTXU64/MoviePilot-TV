@@ -5962,6 +5962,43 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertTrue(sheet.canPlay)
   }
 
+  func testMoviePanelKeepsUnverifiedOffPageCopyButDropsVerifiedRemoval() async throws {
+    configureMovieCopies()
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "甲", host: Self.lan))]"
+      $0.providerSearch["\(Self.lan)|tmdb.222"] = (1...21).map { Self.movieCopy("a\($0)") }.joined(separator: ",")
+    }
+    let api = makeService()
+    let coordinator = makeCoordinator(api, panelReadTimeout: .seconds(1))
+    let expected = expectation(tmdb: "222")
+    let target = PlaybackTarget.libraryItem(itemID: "42", expected: expected)
+    let memory = MovieFileMemory(data: api.accountData)
+    defer { _ = memory.clear() }
+    var sheet = MoviePlaybackPanel()
+    let first = await coordinator.movieFileOptions(for: target, workTMDBID: 222)
+    sheet.load(first)
+    let file = try XCTUnwrap(first?.options.first { $0.id.itemID == "a21" }?.file)
+    XCTAssertTrue(memory.setPreferred(try XCTUnwrap(file.preference), for: expected))
+    sheet.choose(file)
+    PlaybackURLProtocol.stub.configure {
+      $0.laterSearchPage = .status(502)
+      $0.stallCopyLookup = true
+    }
+    sheet.beginRefresh()
+    sheet.load(await coordinator.movieFileOptions(for: target, workTMDBID: 222))
+    XCTAssertEqual(sheet.current?.id, file.id)
+    XCTAssertTrue(sheet.offersRetry)
+    PlaybackURLProtocol.stub.configure { $0.stallCopyLookup = false }
+    sheet.beginRefresh()
+    let removed = await coordinator.movieFileOptions(for: target, workTMDBID: 222)
+    XCTAssertTrue(removed?.servers.first?.checkedIDs.contains("a21") == true)
+    sheet.load(removed)
+    XCTAssertEqual(sheet.options.count, 20)
+    XCTAssertNil(sheet.current)
+    XCTAssertTrue(sheet.needsReselection)
+    XCTAssertFalse(sheet.canPlay)
+  }
+
   func testMoviePanelPaginatesIMDbRegardlessOfIDCase() async throws {
     configureMovieCopies()
     PlaybackURLProtocol.stub.configure {
@@ -17818,7 +17855,8 @@ extension PlaybackCoordinatorTests {
 
   func testEpisodeSearchFailureRetainsSelectedTracksThroughOwnerFallbackAndRecovery() async throws {
     configureDefaultOrderLibrary()
-    let coordinator = makeCoordinator(makeService())
+    let api = makeService()
+    let coordinator = makeCoordinator(api)
     let target = try queued(0, context(libraryServer: "emby"))
     PlaybackURLProtocol.stub.configure {
       $0.providerSearch["\(Self.lan)|tmdb.100"] = [Self.series(id: "s1"), Self.series(id: "s2")].joined(separator: ",")
@@ -17849,6 +17887,23 @@ extension PlaybackCoordinatorTests {
     original.update(tracks)
     let pick = try XCTUnwrap(tracks.pick)
 
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    api.mediaServerConfigCache.invalidateAll()
+    PlaybackURLProtocol.stub.configure { $0.mediaServersGate = gate }
+    let timeout = await coordinator.episodePlaybackLookup(
+      for: target.seasonEpisodes, context: target.context, forceRefresh: true, panel: .init(timeout: .milliseconds(300)))
+    let unavailable = try XCTUnwrap(timeout)
+    let draft = try XCTUnwrap(unavailable.keepingPending(from: first.candidates)[555]?.first(where: chosen.stillMatches))
+    let blocked = EpisodePanelSelection(
+      entry: EpisodeEntry(availability: unavailable.availability.first), episode: 555, current: draft, chosen: chosen,
+      file: original, pending: unavailable.pendingFiles, retry: 1, searching: false)
+    XCTAssertTrue(unavailable.pendingFiles.catalogUnavailable)
+    XCTAssertFalse(blocked.offersPlayback)
+    XCTAssertNil(blocked.request)
+    PlaybackURLProtocol.stub.configure { $0.mediaServersGate = nil }
+    gate.signal()
+
     PlaybackURLProtocol.stub.configure { $0.searchStatus[Self.lan] = 502 }
     let partial = try await lookup()
     XCTAssertEqual(partial.incompleteServers, ["emby"])
@@ -17877,6 +17932,40 @@ extension PlaybackCoordinatorTests {
     PlaybackURLProtocol.stub.configure { $0.providerSearch["\(Self.lan)|tmdb.100"] = Self.series(id: "s1") }
     let removed = try await lookup()
     XCTAssertFalse(removed.keepingPending(from: visible)[555]?.contains(where: chosen.stillMatches) == true)
+  }
+
+  func testEpisodePanelPublishesSameServerCopiesBeforeAndAfterSiblingTimeout() async throws {
+    configureDefaultOrderLibrary()
+    let coordinator = makeCoordinator(makeService(), panelReadTimeout: .milliseconds(600))
+    let target = try queued(0)
+    PlaybackURLProtocol.stub.configure {
+      $0.providerSearch["\(Self.lan)|tmdb.100"] = [Self.series(id: "s1"), Self.series(id: "s2")].joined(separator: ",")
+      for id in ["s1", "s2"] {
+        $0.episodes["\(Self.lan)|\(id)"] = Self.embyEpisodes(Self.embyEpisode("e-\(id)", season: 2, episode: 3, tmdb: 555))
+      }
+    }
+    for (stalled, ready) in [("s2", "s1"), ("s1", "s2")] {
+      PlaybackURLProtocol.stub.configure { $0.stalledEpisodeCopy = stalled }
+      let panel = coordinator.beginPanelRead()
+      var early: EpisodeFileCandidate?
+      let result = await coordinator.episodePlaybackLookup(
+        for: target.seasonEpisodes, context: target.context, forceRefresh: true, panel: panel
+      ) { update in
+        if panel.remaining > .zero { early = update.candidates[555]?.first }
+      }
+      let file = try XCTUnwrap(early)
+      XCTAssertEqual(file.ownerID, ready)
+      XCTAssertEqual(result?.candidates[555]?.map(\.id), [file.id])
+      XCTAssertEqual(result?.availability.first, .playable(server: "emby"))
+      XCTAssertEqual(result?.incompleteServers, ["emby"])
+      XCTAssertTrue(result?.pendingFiles.contains(file) == false)
+      XCTAssertTrue(result?.pendingFiles.copies[file.destination]?.missing(stalled) == true)
+    }
+    PlaybackURLProtocol.stub.configure { $0.stalledEpisodeCopy = nil }
+    let complete = await coordinator.episodePlaybackLookup(
+      for: target.seasonEpisodes, context: target.context, forceRefresh: true, panel: coordinator.beginPanelRead())
+    XCTAssertEqual(complete?.candidates[555]?.map(\.id.itemID), ["e-s1", "e-s2"])
+    XCTAssertEqual(complete?.incompleteServers, [])
   }
 
   func testPartialEpisodeReadPreservesFailedCopyButNotConfirmedRemovalOnSameServer() async throws {
@@ -21897,6 +21986,27 @@ extension PlaybackCoordinatorTests {
     }
     let result = await cards.value
     XCTAssertEqual(result?.availability.first, .playable(server: "emby"))
+    XCTAssertEqual(result?.incompleteServers, [])
+  }
+
+  func testEpisodePanelBoundsReconnectionForPartsByRemainingTime() async throws {
+    configureMultipart(episode: true, firstPlayed: true, secondSeconds: 12)
+    nonisolated(unsafe) var now = Date()
+    let coordinator = makeCoordinator(makeService(), panelReadTimeout: .milliseconds(600), now: { now })
+    let target = try queued(0)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    let start = ContinuousClock.now
+    let result = await coordinator.episodePlaybackLookup(
+      for: target.seasonEpisodes, context: target.context, forceRefresh: true, panel: coordinator.beginPanelRead()
+    ) { _ in
+      now += PlaybackServerPool.connectionTTL + 1
+      PlaybackURLProtocol.stub.configure { $0.usersGate = gate }
+    }
+    XCTAssertLessThan(start.duration(to: .now), .seconds(2))
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/Users") }.count, 2)
+    XCTAssertEqual(result?.candidates[555]?.first?.id.itemID, "e-s2e3")
+    XCTAssertEqual(result?.missingParts, [555: "emby"])
     XCTAssertEqual(result?.incompleteServers, [])
   }
 
@@ -27234,6 +27344,7 @@ private final class PlaybackStub: @unchecked Sendable {
     /// 模拟请求直到被取消都不返回，避免与信号量自身的 10 秒保护超时竞争。
     var stalledMovieSearch: String?
     var stallCopyLookup = false
+    var stalledEpisodeCopy: String?
     enum LaterPage { case status(Int), repeated, stalled }
     var laterSearchPage: LaterPage?
     /// `host|seriesID` → 读这部剧的集时回的 HTTP 错误码
@@ -27464,6 +27575,7 @@ private final class PlaybackURLProtocol: URLProtocol {
       respond(scenario.usersStatus, scenario.users, after: scenario.usersGate)
     } else if path.hasSuffix("/Episodes") {
       let seriesID = url.deletingLastPathComponent().lastPathComponent
+      if scenario.stalledEpisodeCopy == seriesID { return }
       if let status = scenario.episodesStatus["\(host)|\(seriesID)"] {
         respond(status, "{}", after: scenario.episodesGates[host])
         return
@@ -33069,6 +33181,37 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(reloaded?.candidates.values.filter { $0.first?.remembered == true }.count, 12)
     XCTAssertEqual(requests.filter { $0.url.path.contains("account-bindings") }.count, 2)
     XCTAssertEqual(requests.filter { $0.url.path.contains("/detail") }.count, 13)
+  }
+
+  func testMPPanelPreservesOnlyTheUnreadNativeSeasonOnRetry() async throws {
+    let (coordinator, _, _) = mpPlayback()
+    let target = try mpSeriesFixture(detail: #""tmdb_id":"11""#)
+    let connection = try await mpConnection(coordinator)
+    _ = try await connection.item(id: "e1", timeout: nil)
+    PlaybackURLProtocol.stub.configure {
+      let other = #"{"item_type":"Season","title":"第二季","season_number":2,"series_id":"s1"}"#
+      $0.browse["mp|seasons|s1"] = "[\(Self.mpSeason),\(other)]"
+      $0.browse["mp|season-episodes|s1|2"] = "[]"
+    }
+    func lookup() async throws -> EpisodePlaybackLookup {
+      let result = await coordinator.episodePlaybackLookup(
+        for: target.seasonEpisodes, context: target.context, forceRefresh: true, panel: coordinator.beginPanelRead())
+      return try XCTUnwrap(result)
+    }
+    let original = try await lookup()
+    let file = try XCTUnwrap(original.candidates[11]?.first)
+    PlaybackURLProtocol.stub.configure { $0.browseStatus["mp|season-episodes|s1|season1"] = 502 }
+    let partial = try await lookup()
+    XCTAssertEqual(partial.incompleteServers, ["mp"])
+    XCTAssertTrue(partial.pendingFiles.contains(file))
+    XCTAssertEqual(partial.keepingPending(from: original.candidates)[11]?.first?.id, file.id)
+    PlaybackURLProtocol.stub.configure {
+      $0.browseStatus = ["mp|season-episodes|s1|2": 502]
+      $0.browse["mp|season-episodes|s1|season1"] = "[]"
+    }
+    let removed = try await lookup()
+    XCTAssertFalse(removed.pendingFiles.contains(file))
+    XCTAssertNil(removed.keepingPending(from: original.candidates)[11])
   }
 
   func testMPReadsWholeSeasonsIncludingSpecialsAndRejectsPartialFailure() async throws {

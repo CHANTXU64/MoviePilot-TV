@@ -380,11 +380,13 @@ struct MoviePilotMediaClient: Sendable {
   }
 
   private func readSeason(_ season: MoviePilotMediaItem, seriesID: String, hasOtherSeasons: Bool) async throws -> ServerEpisodeRead {
+    let unread = ServerEpisodeRead.UnreadSeason(id: season.seasonItemID, number: season.season_number)
     do {
       let files = try await episodes(season, seriesID: seriesID)
       var result = ServerEpisodeRead(items: files)
       // 季统计可能包含缺失集、合并集或特别篇，不能和返回条目数作等值比较。
       if files.isEmpty, let count = season.child_count, count > 0 {
+        result.unreadSeasons.insert(unread)
         result.gaps = [gap(season.season_number, "有季统计但集列表为空")]
       } else if capped(files.count), season.child_count == nil {
         result.gaps = [gap(season.season_number, "集列表可能还有下一页", kind: .possibleNextPage)]
@@ -403,7 +405,7 @@ struct MoviePilotMediaClient: Sendable {
         guard let failure = error as? MediaServerError, failure.reason == .invalidResponse else { throw error }
       }
       let failure = gap(season.season_number, PlaybackError.message(for: error))
-      return ServerEpisodeRead(items: [], gaps: [failure])
+      return ServerEpisodeRead(items: [], unreadSeasons: [unread], gaps: [failure])
     }
   }
 
@@ -578,7 +580,7 @@ struct MoviePilotMediaClient: Sendable {
         unique[index].supplementEpisode(from: detail)
       }
     }
-    var result = ServerEpisodeRead(items: unique, gaps: gaps)
+    var result = ServerEpisodeRead(items: unique, unreadSeasons: Set(lists.flatMap(\.unreadSeasons)), gaps: gaps)
     if MediaServerType(rawValue: server.type.lowercased()) == .vyo, duplicates.isEmpty {
       result.supplementalSeasons = zip(seasons, lists).compactMap { raw, read in
         let season = raw.normalized(for: server)

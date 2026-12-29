@@ -87,7 +87,7 @@ struct EpisodePanelSelection {
     file: EpisodePanelFile?, pending: PendingEpisodeFiles, retry: Int, searching: Bool
   ) {
     let retained = current.map(pending.contains) == true
-    offersPlayback = entry.offersPlayback || retained
+    offersPlayback = !pending.catalogUnavailable && (entry.offersPlayback || retained)
     let selection = chosen ?? (retained ? current : nil)
     panel = offersPlayback ? Self.panel(for: entry, chosen: selection, current: current) : entry.panel
     if offersPlayback, selection == nil || current != nil {
@@ -216,6 +216,7 @@ struct EpisodeActionSheet: View {
       guard !Task.isCancelled else { return }
       problem = nil
       guard let request = fileRequest else {
+        if pendingFiles.catalogUnavailable { return }
         if let old = file?.request.candidate, pendingFiles.contains(old) { return }
         file = nil
         return

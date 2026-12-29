@@ -18,7 +18,19 @@ nonisolated struct ServerEpisodeRead: Sendable {
     let listed: [String: Int]
   }
 
+  /// 只记录未能读取的原生季。冲突的编号不能当作临时读取失败。
+  struct UnreadSeason: Hashable, Sendable {
+    let id: String?
+    let number: Int?
+
+    func contains(_ item: ServerMediaItem) -> Bool {
+      if let id, let original = item.episodeSeasonID { return id == original }
+      return number != nil && number == item.seasonNumber
+    }
+  }
+
   let items: [ServerMediaItem]
+  var unreadSeasons: Set<UnreadSeason> = []
   var gaps: [Gap] = []
   var supplementalSeasons: [Season] = []
 
