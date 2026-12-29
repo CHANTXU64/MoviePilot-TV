@@ -1,3 +1,4 @@
+import Combine
 import Kingfisher
 import SwiftUI
 
@@ -101,6 +102,7 @@ enum ImageBadgeScrim {
 private struct BadgeOverlay: View, Equatable {
   let typeText: String?
   let ratingText: String?
+  let inLibrary: Bool
   let bottomLeftText: String?
   let bottomLeftSecondaryText: String?
   let source: MediaSource?
@@ -127,6 +129,7 @@ private struct BadgeOverlay: View, Equatable {
       let scrimHeight = ImageBadgeScrim.height(forImageHeight: size.height)
 
       let typeSymbol = context.resolveSymbol(id: "typeIcon")
+      let libraryMark = context.resolveSymbol(id: "inLibrary")
       let starSymbol = context.resolveSymbol(id: "ratingStar")
       let ratingLabel = context.resolveSymbol(id: "ratingText")
       var statusLabel = context.resolveSymbol(id: "statusText")
@@ -143,7 +146,7 @@ private struct BadgeOverlay: View, Equatable {
         statusLabel = context.resolveSymbol(id: text)
       }
 
-      let hasTop = typeSymbol != nil || (starSymbol != nil && ratingLabel != nil) || subscriberMark != nil
+      let hasTop = typeSymbol != nil || libraryMark != nil || (starSymbol != nil && ratingLabel != nil) || subscriberMark != nil
       let hasBottom = statusLabel != nil || secondaryLabel != nil || sourceIcon != nil || leadingIcon != nil
 
       // 渐变托底：只画有徽标的那一边。
@@ -176,18 +179,26 @@ private struct BadgeOverlay: View, Equatable {
         context.draw(typeSymbol, at: CGPoint(x: inset, y: inset), anchor: .topLeading)
       }
 
-      // 右上：评分，星星在左、分数在右。
+      // 评分始终靠右，状态晚到时只在星星左侧补入库标记。
+      var libraryRight = size.width - inset
+      var libraryMidY = inset + (libraryMark?.size.height ?? 0) / 2
       if let starSymbol, let ratingLabel {
         let spacing: CGFloat = 6
         let rowHeight = max(starSymbol.size.height, ratingLabel.size.height)
         let midY = inset + rowHeight / 2
         let labelMaxX = size.width - inset
+        libraryRight = labelMaxX - ratingLabel.size.width - spacing - starSymbol.size.width - iconSpacing
+        libraryMidY = midY
         context.draw(ratingLabel, at: CGPoint(x: labelMaxX, y: midY), anchor: .trailing)
         context.draw(
           starSymbol,
           at: CGPoint(x: labelMaxX - ratingLabel.size.width - spacing, y: midY),
           anchor: .trailing
         )
+      }
+
+      if let libraryMark {
+        context.draw(libraryMark, at: CGPoint(x: libraryRight, y: libraryMidY), anchor: .trailing)
       }
 
       // 右上：订阅者。比左边的类型图标大，离边近一些，两边中线差不多齐。
@@ -231,6 +242,10 @@ private struct BadgeOverlay: View, Equatable {
         .font(.caption2.bold())
         .foregroundStyle(.white)
         .tag("typeIcon")
+      }
+
+      if inLibrary {
+        LibraryCheckmark().tag("inLibrary")
       }
 
       if hasRating, let rating = ratingText {
@@ -300,7 +315,69 @@ private struct BadgeOverlay: View, Equatable {
       && lhs.source == rhs.source && lhs.bottomLeftIcon == rhs.bottomLeftIcon
       && lhs.emphasizesStatus == rhs.emphasizesStatus
       && lhs.bottomLeftShorterTexts == rhs.bottomLeftShorterTexts
-      && lhs.subscriber == rhs.subscriber
+      && lhs.subscriber == rhs.subscriber && lhs.inLibrary == rhs.inLibrary
+  }
+}
+
+struct LibraryCheckmark: View {
+  var body: some View {
+    Image(systemName: AppSymbol.success)
+      .symbolRenderingMode(.palette)
+      .foregroundStyle(.white, .green)
+      .font(.caption2.bold())
+      .accessibilityLabel("已入库")
+  }
+}
+
+/// 仅普通影视结果卡片传入查询。滚动容器外仍挂载的预留卡片不派发请求。
+struct CardLibraryLookup: View {
+  @EnvironmentObject private var api: APIService
+  @Environment(\.scenePhase) private var scenePhase
+  @State private var visible = false
+  let query: MediaStatusQuery
+  let active: Bool
+  @Binding var hit: MediaStatusQuery?
+
+  private struct Request: Equatable {
+    let query: MediaStatusQuery
+    let version: BackendVersion
+    let credential: UUID
+    let visible: Bool
+  }
+
+  var body: some View {
+    let request = Request(
+      query: query, version: api.backendVersion, credential: api.session.credentialID,
+      visible: visible && active && scenePhase == .active)
+    Color.clear
+      .onGeometryChange(for: Bool.self) { geometry in
+        let bounds = CGRect(origin: .zero, size: geometry.size)
+        for axis in [Axis.horizontal, .vertical] {
+          if let viewport = geometry.bounds(of: .scrollView(axis: axis)), !bounds.intersects(viewport) {
+            return false
+          }
+        }
+        return !bounds.isEmpty
+      } action: { visible = $0 }
+      .task(id: request) {
+        guard api.canReadCardStatus else { hit = nil; return }
+        guard request.visible else { return }
+        let refresh = api.sessionScope.cardStatusInvalidations
+          .filter { source in
+            source == nil || (source?.source == query.media_source && source?.mediaId == query.media_id)
+          }
+          .prepend(nil)
+        for await _ in refresh.values {
+          guard !Task.isCancelled else { return }
+          do {
+            let status = try await api.mediaCardStatus(for: query)
+            guard !Task.isCancelled else { return }
+            hit = status.item == nil ? nil : query
+          } catch {
+            if !Task.isCancelled { hit = nil }
+          }
+        }
+      }
   }
 }
 
@@ -321,6 +398,10 @@ struct MediaCard: View {
   static let defaultGridColumns = DetailExpansionGridLayout.columns(width: defaultPosterSize.width, count: 6)
 
   let title: String
+  let libraryQuery: MediaStatusQuery?
+  @State private var libraryHit: MediaStatusQuery?
+  private var inLibrary: Bool { libraryHit != nil && libraryHit == libraryQuery }
+
   let posterUrl: URL?
   /// 降尺寸海报加载失败时回退的原始海报 URL。
   let posterFallbackUrl: URL?
@@ -370,6 +451,7 @@ struct MediaCard: View {
     posterFallbackUrl: URL? = nil,
     typeText: String? = nil,
     ratingText: String? = nil,
+    libraryQuery: MediaStatusQuery? = nil,
     bottomLeftText: String? = nil,
     bottomLeftShorterTexts: [String] = [],
     bottomLeftSecondaryText: String? = nil,
@@ -393,6 +475,7 @@ struct MediaCard: View {
     self.posterFallbackUrl = posterFallbackUrl
     self.typeText = typeText
     self.ratingText = ratingText
+    self.libraryQuery = libraryQuery
     self.bottomLeftText = bottomLeftText
     self.bottomLeftShorterTexts = bottomLeftShorterTexts
     self.bottomLeftSecondaryText = bottomLeftSecondaryText
@@ -424,9 +507,14 @@ struct MediaCard: View {
       .buttonStyle(PosterCardButtonStyle())
       .focusEffectDisabled()
       .focused($isFocused)
+      .background {
+        if let libraryQuery {
+          CardLibraryLookup(query: libraryQuery, active: loadsImage && showBadges, hit: $libraryHit)
+        }
+      }
       .accessibilityLabel(title)
       .accessibilityValue(
-        [bottomLeftText, bottomLeftSecondaryText, subscriber?.accessibilityText].compactMap { $0 }
+        [inLibrary && showBadges ? "已入库" : nil, bottomLeftText, bottomLeftSecondaryText, subscriber?.accessibilityText].compactMap { $0 }
           .joined(separator: "，"))
 
       // 标题和副标题 - 在按钮外部，清晰分离
@@ -507,6 +595,7 @@ struct MediaCard: View {
         BadgeOverlay(
           typeText: typeText,
           ratingText: ratingText,
+          inLibrary: inLibrary,
           bottomLeftText: bottomLeftText,
           bottomLeftSecondaryText: bottomLeftSecondaryText,
           source: source,
@@ -536,6 +625,8 @@ struct DetailCardView: View, Equatable {
 
   static func == (lhs: DetailCardView, rhs: DetailCardView) -> Bool {
     lhs.item.id == rhs.item.id && lhs.showBadges == rhs.showBadges
+      && lhs.item.title == rhs.item.title && lhs.item.year == rhs.item.year
+      && lhs.item.isCollection == rhs.item.isCollection && lhs.item.vote_average == rhs.item.vote_average
       && lhs.loadsImage == rhs.loadsImage
       && lhs.imageConfigurationIdentity == rhs.imageConfigurationIdentity
   }
@@ -547,6 +638,7 @@ struct DetailCardView: View, Equatable {
       posterFallbackUrl: item.imageURLs(using: apiService).posterFallback,
       typeText: item.displayTypeText,
       ratingText: item.vote_average.map { String(format: "%.1f", $0) },
+      libraryQuery: MediaStatusQuery(item),
       bottomLeftText: nil,
       bottomLeftSecondaryText: nil,
       source: MediaSource.from(mediaInfo: item),

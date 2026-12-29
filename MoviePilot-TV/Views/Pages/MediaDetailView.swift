@@ -419,8 +419,6 @@ struct MediaDetailView: View {
     case play, subscribe, search, otherInfo
   }
   @FocusState private var focusedButton: ButtonField?
-  /// 只接替最初承接焦点的按钮。用户移动、按下或离开过后，晚到的播放目标只更新布局。
-  @State private var prefersInitialPlay = true
   @State private var singleSeasonAction: Task<Void, Never>?
   /// Hero 里另外几个可聚焦按钮：播放选项、TMDB、豆瓣、来源条目（Bangumi / AniList）、跳转媒体库。
   ///
@@ -497,25 +495,26 @@ struct MediaDetailView: View {
     )
   }
 
+  private var settlingHeroButtons: Bool {
+    presentationStyle == .standard && !didReceiveInitialFocus && viewModel.settlingCardStatus
+  }
+
+  /// 首焦点跟随实际显示的按钮。片源核对只改变按下后的行为。
+  private var showsHeaderPlay: Bool {
+    viewModel.inAppPlaybackTarget != nil || viewModel.showsPlayButtonPlaceholder
+  }
+
   private var preferredHeaderFocus: ButtonField? {
-    Self.headerFocus(
-      canPlay: allowsRequests && !isEntryLoading && viewModel.inAppPlaybackTarget != nil,
+    guard !settlingHeroButtons else { return nil }
+    return Self.headerFocus(
+      showsPlay: showsHeaderPlay,
       canSubscribe: canSubscribeMedia, canSearch: canSearchResources)
   }
 
-  static func headerFocus(canPlay: Bool, canSubscribe: Bool, canSearch: Bool) -> ButtonField {
-    if canPlay { return .play }
+  static func headerFocus(showsPlay: Bool, canSubscribe: Bool, canSearch: Bool) -> ButtonField {
+    if showsPlay { return .play }
     if canSubscribe { return .subscribe }
     return canSearch ? .search : .otherInfo
-  }
-
-  private var fallbackHeaderFocus: ButtonField {
-    Self.headerFocus(canPlay: false, canSubscribe: canSubscribeMedia, canSearch: canSearchResources)
-  }
-
-  private var handsInitialFocusToPlay: Bool {
-    prefersInitialPlay && preferredHeaderFocus == .play && focusedButton == fallbackHeaderFocus
-      && focusedAuxiliaryHeader == nil && !showContentPage && !isContentFocused && !requestsSeasonFocus
   }
 
   /// 第一页 ⇄ 第二页的翻页动画。
@@ -709,7 +708,7 @@ struct MediaDetailView: View {
   /// 以及替换来源页后跳转按钮换成本页的。变化时其余按钮平滑让位。
   private var heroButtonsAnimationKey: HeroButtonsAnimationKey {
     HeroButtonsAnimationKey(
-      showsPlay: viewModel.inAppPlaybackTarget != nil || viewModel.showsPlayButtonPlaceholder,
+      showsPlay: showsHeaderPlay,
       playLabel: heroPlayLabel,
       showsLibraryApp: viewModel.libraryJumpState != .hidden,
       showsDouban: viewModel.doubanJumpButtonState != .hidden,
@@ -1025,7 +1024,6 @@ struct MediaDetailView: View {
     .ignoresSafeArea()
     .onDisappear {
       rowScroll.reset()
-      prefersInitialPlay = false
       singleSeasonAction?.cancel()
       requestsSeasonFocus = false
       tmdbJumpTask?.cancel()
@@ -1066,7 +1064,9 @@ struct MediaDetailView: View {
     }
     .task(id: allowsRequests) {
       guard allowsRequests else { return }
-      if presentationStyle == .standard, !hasAppeared {
+      await viewModel.settleCardStatus()
+      guard !Task.isCancelled, !imageLifecycle.isRemoved, navigationCoordinator.topEntryID == routeID else { return }
+      if presentationStyle == .standard, !hasAppeared, !didReceiveInitialFocus {
         hasAppeared = true
         // 普通 push 在加载期就请求首焦点，缩短焦点停在 Tab 栏的窗口，避免按 Menu 时退出 App。
         if let preferredHeaderFocus {
@@ -1115,8 +1115,7 @@ struct MediaDetailView: View {
       seasonFocusChangedForTesting?(requested)
     }
     #endif
-    .onChange(of: focusedButton) { previous, value in
-      if previous != nil || value != fallbackHeaderFocus { prefersInitialPlay = false }
+    .onChange(of: focusedButton) { _, value in
       if value != .subscribe {
         requestsSeasonFocus = false
         singleSeasonAction?.cancel()
@@ -1128,13 +1127,11 @@ struct MediaDetailView: View {
     }
     .onChange(of: focusedAuxiliaryHeader) { _, value in
       if value != nil {
-        prefersInitialPlay = false
         onEntryFocusReady()
       }
     }
     .onChange(of: isContentFocused) { _, focused in
       if focused {
-        prefersInitialPlay = false
         onEntryFocusReady()
       }
     }
@@ -1149,7 +1146,6 @@ struct MediaDetailView: View {
       viewModel.detailLoadDidFail()
     }
     .onChange(of: scenePhase) { _, phase in
-      if phase != .active { prefersInitialPlay = false }
       guard pageRequestsAllowed else { return }
       Task { @MainActor in
         await Self.refreshActiveSubscriptionStatusOnSceneActivation(
@@ -1295,11 +1291,10 @@ struct MediaDetailView: View {
     }
     // 普通推入时先请求一次，转场中没接住才补写。直达时只在转场完成后交接。
     .background(InitialFocusAction(
-      isEnabled: (handsInitialFocusToPlay
-        || (presentationStyle == .direct ? !hasAppeared : allowsRequests && !didReceiveInitialFocus))
+      isEnabled: (presentationStyle == .direct ? !hasAppeared : allowsRequests && !didReceiveInitialFocus)
         && preferredHeaderFocus != nil && scenePhase == .active
         && navigationCoordinator.isStackInteractive && navigationCoordinator.topEntryID == routeID,
-      contentFocusMatches: !handsInitialFocusToPlay && (isHeroFocused || isContentFocused),
+      contentFocusMatches: isHeroFocused || isContentFocused,
       onContentFocus: {
         hasAppeared = true
         didReceiveInitialFocus = true
@@ -1592,32 +1587,38 @@ struct MediaDetailView: View {
     let accessibilityLabel: String
   }
 
-  /// 播放在最左边。先按普通播放胶囊留宽，进度和集号一起淡入，不先挤出一个小圆钮。
+  /// 首帧按普通「播放」留宽。图标从胶囊中心移到左端，进度和文字从右侧滑入。
   struct HeroPlayButtonLabel: View {
     let label: HeroPlayLabel?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-      ZStack {
+      let waiting = label == nil
+      HStack(spacing: 14) {
+        Image(systemName: AppSymbol.play).hidden()
         HStack(spacing: 14) {
-          Image(systemName: AppSymbol.play)
-          Text("播放")
-        }
-        .hidden()
-        .accessibilityHidden(true)
-        HStack(spacing: 14) {
-          Image(systemName: AppSymbol.play)
           if let progress = label?.progress {
             PlaybackProgressBar(fraction: progress)
               .transition(.opacity)
           }
-          if let title = label?.title {
-            Text(title)
-              .monospacedDigit()
-              .contentTransition(.opacity)
-              .transition(.opacity)
-          }
+          Text(label?.title ?? "播放")
+            .monospacedDigit()
+            .contentTransition(.opacity)
+        }
+        .opacity(waiting ? 0 : 1)
+        .offset(x: waiting && !reduceMotion ? 26 : 0)
+      }
+      .overlay {
+        GeometryReader { row in
+          let width = row.size.width
+          Image(systemName: AppSymbol.play)
+            .visualEffect { icon, geometry in
+              icon.offset(x: waiting ? (width - geometry.size.width) / 2 : 0)
+            }
+            .frame(maxHeight: .infinity)
         }
       }
+      .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: label)
     }
   }
 
@@ -1671,12 +1672,11 @@ struct MediaDetailView: View {
     } else if detail.canDirectlySubscribe || season != nil {
       icon = subscribed ? AppSymbol.subscribed : AppSymbol.subscribe
     } else {
-      icon = hasSeasonLoadError ? AppSymbol.warning : (isSeasonInformationUnavailable ? AppSymbol.info : AppSymbol.chooseSeasons)
+      icon = hasSeasonLoadError ? AppSymbol.warning : (isSeasonInformationUnavailable ? AppSymbol.info : AppSymbol.subscribe)
     }
 
     return Button {
       guard allowsRequests, !isAwaitingDetailTarget, !preloadTask.isDetailFailed else { return }
-      prefersInitialPlay = false
       if let season, let seasons {
         guard !isEntryLoading, !waiting, let number, !seasons.isSeasonCancellingTrial(number) else { return }
         let source = navigationCoordinator.sourceToken()
@@ -1873,15 +1873,16 @@ struct MediaDetailView: View {
               .font(.caption).foregroundStyle(.secondary)
           }
           HStack(spacing: 20) {
-            // 首页带入库快照时首帧先占位（禁用态），等原有详情流程核对出播放目标再启用；
-            // 没有快照的入口仍按原行为，目标确认后才出现。
             let playbackTarget = viewModel.inAppPlaybackTarget
-            if playbackTarget != nil || viewModel.showsPlayButtonPlaceholder {
+            if showsHeaderPlay {
               // 进度读完前只有播放图标；读完一次写上：剧有集号时写集号，看到一半时前面加已播放进度条；
               // 电影看到一半是进度条和「继续播放」；其余是「播放」。
               let label = heroPlayLabel
               Button(action: {
-                guard allowsRequests, !isEntryLoading, let playbackTarget else { return }
+                guard allowsRequests, !isEntryLoading, let playbackTarget else {
+                  notificationManager.show(message: "正在准备播放，请稍候", duration: 1.5)
+                  return
+                }
                 playbackFocusHandoff.play(
                   returningTo: .detailHeader(routeID: routeID),
                   on: apiService.sessionScope.playbackCoordinator
@@ -1893,14 +1894,11 @@ struct MediaDetailView: View {
                 .foregroundStyle(.primary)
                 .opacity(isEntryLoading ? 0.35 : 1)
               }
-              // 禁用条件与操作门槛一致：占位、入口加载中和页面请求关闭时都不可聚焦，
-              // 不会出现遥控器能聚焦、按下却没反应的按钮。
-              .disabled(playbackTarget == nil || isEntryLoading || !allowsRequests)
               .accessibilityLabel(label?.accessibilityLabel ?? "播放")
               .focused($focusedButton, equals: .play)
               .transition(.opacity)
               .accessibilityValue(
-                isEntryStillLoading || playbackTarget == nil || label == nil ? "加载中" : "")
+                !allowsRequests || isEntryStillLoading || playbackTarget == nil || label == nil ? "加载中" : "")
 
               // 剧在集列表里逐集选。
               if detail.type == "电影" {
@@ -2222,7 +2220,14 @@ struct MediaDetailView: View {
             guard showsReplacedSourceButtons else { return }
             DispatchQueue.main.async { showsReplacedSourceButtons = false }
           }
-          .disabled(!allowsRequests && presentationStyle == .standard)
+          // 刚揭示按钮时布局已经确定，不回放隐藏期间的插入和让位动画。
+          .transaction(value: settlingHeroButtons) {
+            $0.animation = nil
+            $0.disablesAnimations = true
+          }
+          .opacity(settlingHeroButtons ? 0 : 1)
+          .accessibilityHidden(settlingHeroButtons)
+          .disabled(settlingHeroButtons || (!allowsRequests && presentationStyle == .standard))
         }
         .padding(.bottom, 40)
         .frame(maxWidth: UIScreen.main.bounds.width * 0.62, alignment: .leading)

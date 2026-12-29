@@ -649,6 +649,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     serverPool.isCurrent(destination)
   }
 
+  var libraryDestinationsRemoved: AnyPublisher<Void, Never> {
+    scope.removedDestinations.map { _ in () }.eraseToAnyPublisher()
+  }
+
+  var hasKnownUnavailableCatalog: Bool { scope.catalog?.hasPlayableServer == false }
+
   func destinationRemoved(_ destination: PlaybackServer.Destination) -> AnyPublisher<Void, Never> {
     scope.removedDestinations.first { $0.contains(destination) }.map { _ in () }.eraseToAnyPublisher()
   }

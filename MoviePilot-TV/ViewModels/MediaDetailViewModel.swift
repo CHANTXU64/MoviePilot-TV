@@ -159,7 +159,9 @@ class MediaDetailViewModel: ObservableObject {
   /// 跟随应用内播放开关和后端版本的变化，出栈时停止。
   private var playbackAvailabilityObservation: AnyCancellable?
   private var mediaServerExistsTask: Task<Void, Never>?
-  /// 首帧播放按钮只做占位：首页快照说能播时先显示禁用态，等完整详情后的原有入库核对确认目标再启用。
+  /// 快速点入时，允许正在返回的卡片状态在推入转场中决定首个按钮。
+  @Published private(set) var settlingCardStatus = false
+  /// 入库只决定首帧是否预留播放位置。可点的目标仍由完整详情和播放目录决定。
   @Published private(set) var showsPlayButtonPlaceholder = false
   private var seriesProgressTask: Task<PlaybackTarget?, Never>?
   /// 本轮首屏决定已交给播放或选项面板，后到的跨服续播点不再改变它。
@@ -472,10 +474,51 @@ class MediaDetailViewModel: ObservableObject {
     installHintBasedHeaderState()
   }
 
-  /// 首页「最近添加」带入库快照时，首帧只决定按钮要不要占位；什么时候能播、能不能跳
-  /// 仍由完整详情后的原有入库核对决定。
+  /// 首页的服务器快照有独立的条目归属和名称核对，不能由普通卡片缓存替代。
+  private var cardQuery: MediaStatusQuery? {
+    guard libraryItemHint == nil, libraryJumpSnapshot == nil, apiService.canReadCardStatus,
+      routeMedia.identity != nil, routeMedia.identity == detail.identity,
+      routeMedia.type == detail.type, routeMedia.season == detail.season else { return nil }
+    return MediaStatusQuery(routeMedia)
+  }
+
+  private var canPreviewCardPlayback: Bool {
+    apiService.playbackAvailability.offers(mediaType: detail.type)
+      && !apiService.sessionScope.playbackCoordinator.hasKnownUnavailableCatalog
+  }
+
+  /// 目标已有自己的状态时优先使用。来源命中只影响布局，不当成目标的入库结果。
+  private var layoutQuery: MediaStatusQuery? {
+    guard let query = cardQuery else { return nil }
+    let cache = apiService.sessionScope.mediaCardStatuses
+    if cache.cachedValue(for: query) != nil || cache.pendingLoad(for: query) != nil { return query }
+    return routeMedia.sourceCardStatusQuery ?? query
+  }
+
+  /// 不让辅助查询拖住标题、背景或详情加载。超过转场内的短暂窗口就正常揭示操作行。
+  func settleCardStatus() async {
+    guard settlingCardStatus, !isPopped else { return }
+    let query = layoutQuery
+    let status: MediaCardStatus? = await PlaybackMetadataLookup.withinTimeout(.milliseconds(150)) { [apiService] in
+      guard let query else { return nil }
+      return try? await apiService.existingCardStatus(for: query)
+    }
+    guard !Task.isCancelled, !isPopped, settlingCardStatus else { return }
+    if status?.item != nil, query == layoutQuery, canPreviewCardPlayback {
+      showsPlayButtonPlaceholder = true
+    }
+    settlingCardStatus = false
+  }
+
   private func installHintBasedHeaderState() {
-    showsPlayButtonPlaceholder = libraryItemHint != nil && apiService.playbackAvailability.offers(mediaType: detail.type)
+    if apiService.playbackAvailability.offers(mediaType: detail.type) {
+      showsPlayButtonPlaceholder = libraryItemHint != nil
+      if let query = layoutQuery, canPreviewCardPlayback {
+        let cache = apiService.sessionScope.mediaCardStatuses
+        showsPlayButtonPlaceholder = cache.cachedValue(for: query)?.item != nil
+        settlingCardStatus = !showsPlayButtonPlaceholder && cache.pendingLoad(for: query) != nil
+      }
+    }
     guard apiService.playbackAvailability.canReadMediaRows, let snapshot = libraryJumpSnapshot, jumpSnapshotSupportsAppLink != false else { return }
     // 只有导航时已确认属于当前作品的精确深链才能首帧可点；按同名识别进来的卡片
     // 还要等详情页核对服务器和条目，避免跳到另一部同名作品。
@@ -511,7 +554,7 @@ class MediaDetailViewModel: ObservableObject {
     if !apiService.playbackAvailability.isEnabled() {
       episodePlayback = nil
       inAppPlaybackTarget = nil
-      showsPlayButtonPlaceholder = false
+      endPlayButtonPlaceholder()
       seriesPlayAction = nil
       moviePlayDecision = nil
       isPlayLabelReady = false
@@ -523,10 +566,10 @@ class MediaDetailViewModel: ObservableObject {
     startMediaServerExistsCheck()
   }
 
-  private func startMediaServerExistsCheck() {
+  private func startMediaServerExistsCheck(reuseCard: Bool = false) {
     mediaServerExistsTask?.cancel()
     mediaServerExistsTask = Task { [weak self] in
-      await self?.loadMediaServerExists()
+      await self?.loadMediaServerExists(reuseCard: reuseCard)
       // 被取代的查询已取消，不能清掉新查询的句柄。
       guard !Task.isCancelled else { return }
       self?.mediaServerExistsTask = nil
@@ -1988,7 +2031,7 @@ class MediaDetailViewModel: ObservableObject {
         .filter { !($0.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         .prefix(4))
 
-    startMediaServerExistsCheck()
+    startMediaServerExistsCheck(reuseCard: true)
 
     // 进入详情页就拉豆瓣短评/影评第一页：独立任务、不参与首屏就绪判断、不做任何预载。
     loadDoubanDiscussionIfNeeded()
@@ -2111,6 +2154,7 @@ class MediaDetailViewModel: ObservableObject {
   /// 收起首帧播放占位：占位只等第一次核对，核对有了结果（或不再进行）就结束。
   /// 已经确认的播放目标不受影响，按钮由目标接着显示。
   private func endPlayButtonPlaceholder() {
+    if settlingCardStatus { settlingCardStatus = false }
     if showsPlayButtonPlaceholder { showsPlayButtonPlaceholder = false }
   }
 
@@ -2120,7 +2164,7 @@ class MediaDetailViewModel: ObservableObject {
     libraryJumpState = .unavailable
   }
 
-  private func loadMediaServerExists() async {
+  private func loadMediaServerExists(reuseCard: Bool) async {
     // 关闭应用内播放后仍要核对「跳转媒体库」。
     let offersPlayback = apiService.playbackAvailability.offers(mediaType: detail.type)
     guard detail.identity != nil, apiService.playbackAvailability.canReadMediaRows else {
@@ -2130,8 +2174,34 @@ class MediaDetailViewModel: ObservableObject {
     }
     let snapshot = apiService.sessionSnapshot()
     let itemRef: MediaServerItemRef?
+    var verifiedCatalog: PlaybackServerCatalog?
     do {
-      itemRef = try await apiService.fetchMediaServerItemRef(media: detail)
+      // 补齐的片名、年份也会影响匹配，仅完全相同的查询可以代替首次入库读取。
+      // 关闭应用内播放时只按原流程查询 App 跳转，不为复用角标而启动直连核对。
+      let query = reuseCard && offersPlayback ? cardQuery : nil
+      var candidate: MediaCardStatus?
+      if let query, query == MediaStatusQuery(detail),
+        apiService.backendVersion.supportsReading(APIService.mediaStatusServerMinimumVersion),
+        let status = try await apiService.existingCardStatus(for: query) {
+        // 等齐连接核对再取缓存。同名服务器改指别处时，目录更新会作废旧条目。
+        if status.item != nil {
+          verifiedCatalog = try await apiService.sessionScope.playbackCoordinator.playbackServerCatalog()
+        }
+        try apiService.validateSessionSnapshot(snapshot)
+        if query == cardQuery, apiService.sessionScope.mediaCardStatuses.cachedValue(for: query) == status {
+          candidate = status
+        }
+      }
+      if let candidate {
+        itemRef = candidate.item
+        if canPreviewCardPlayback, itemRef != nil, !showsPlayButtonPlaceholder {
+          showsPlayButtonPlaceholder = true
+        }
+      } else {
+        try apiService.validateSessionSnapshot(snapshot)
+        verifiedCatalog = nil
+        itemRef = try await apiService.fetchMediaServerItemRef(media: detail)
+      }
     } catch is CancellationError {
       return
     } catch {
@@ -2156,7 +2226,7 @@ class MediaDetailViewModel: ObservableObject {
     if offersPlayback {
       // MoviePilot 还没同步到的新条目（首页「最近添加」里刚入库的）入库查询查不到，用首页带来的
       // 条目播放；起播前照常按编号核对（见 `PlaybackCoordinator.libraryItems`）。
-      await publishPlaybackTarget(itemRef ?? libraryItemHint, snapshot: snapshot)
+      await publishPlaybackTarget(itemRef ?? libraryItemHint, snapshot: snapshot, verifiedCatalog: verifiedCatalog)
     } else {
       endPlayButtonPlaceholder()
     }
@@ -2263,13 +2333,18 @@ class MediaDetailViewModel: ObservableObject {
     }
   }
 
-  private func publishPlaybackTarget(_ libraryRef: MediaServerItemRef?, snapshot: APIServiceSessionSnapshot) async {
+  private func publishPlaybackTarget(
+    _ libraryRef: MediaServerItemRef?, snapshot: APIServiceSessionSnapshot,
+    verifiedCatalog: PlaybackServerCatalog? = nil
+  ) async {
     let coordinator = apiService.sessionScope.playbackCoordinator
     defer {
       if !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) { endPlayButtonPlaceholder() }
     }
     do {
-      let catalog = try await coordinator.playbackServerCatalog()
+      let catalog: PlaybackServerCatalog
+      if let verifiedCatalog { catalog = verifiedCatalog }
+      else { catalog = try await coordinator.playbackServerCatalog() }
       guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot), catalog.hasPlayableServer else { return }
       if detail.type == "电视剧" { episodePlayback = EpisodePlaybackSource(libraryItem: libraryRef?.bound(in: catalog)) }
       guard let libraryRef else { return }

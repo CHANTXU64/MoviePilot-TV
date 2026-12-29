@@ -40,8 +40,6 @@ nonisolated enum AppSymbol {
   /// 在 MoviePilot 上添加试看规则组。
   static let addFilterGroup = "plus.circle"
   static let unsubscribe = "minus.circle"
-  /// 电视剧按季选择订阅。
-  static let chooseSeasons = "list.bullet.circle"
   /// 已订阅就是「已加进来」：和操作成功同一个对勾。
   static let subscribed = success
   static let forkSubscription = "document.on.document"

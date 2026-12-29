@@ -77,6 +77,8 @@ private struct GridCardView: View, Equatable {
   static func == (lhs: GridCardView, rhs: GridCardView) -> Bool {
     lhs.listIdentity == rhs.listIdentity
       && lhs.item.id == rhs.item.id
+      && lhs.item.title == rhs.item.title && lhs.item.year == rhs.item.year
+      && lhs.item.isCollection == rhs.item.isCollection && lhs.item.vote_average == rhs.item.vote_average
       && lhs.itemIndex == rhs.itemIndex
       && lhs.itemCount == rhs.itemCount
       && lhs.imageConfigurationIdentity == rhs.imageConfigurationIdentity
@@ -90,6 +92,7 @@ private struct GridCardView: View, Equatable {
       posterFallbackUrl: item.imageURLs(using: apiService).posterFallback,
       typeText: item.displayTypeText,
       ratingText: item.vote_average.map { String(format: "%.1f", $0) },
+      libraryQuery: MediaStatusQuery(item),
       bottomLeftText: nil,
       bottomLeftSecondaryText: nil,
       source: MediaSource.from(mediaInfo: item),
@@ -115,6 +118,8 @@ private struct GridCardViewWithMenu<MenuContent: View>: View, Equatable {
   static func == (lhs: GridCardViewWithMenu, rhs: GridCardViewWithMenu) -> Bool {
     lhs.listIdentity == rhs.listIdentity
       && lhs.item.id == rhs.item.id
+      && lhs.item.title == rhs.item.title && lhs.item.year == rhs.item.year
+      && lhs.item.isCollection == rhs.item.isCollection && lhs.item.vote_average == rhs.item.vote_average
       && lhs.itemIndex == rhs.itemIndex
       && lhs.itemCount == rhs.itemCount
       && lhs.imageConfigurationIdentity == rhs.imageConfigurationIdentity
@@ -128,6 +133,7 @@ private struct GridCardViewWithMenu<MenuContent: View>: View, Equatable {
       posterFallbackUrl: item.imageURLs(using: apiService).posterFallback,
       typeText: item.displayTypeText,
       ratingText: item.vote_average.map { String(format: "%.1f", $0) },
+      libraryQuery: MediaStatusQuery(item),
       bottomLeftText: nil,
       bottomLeftSecondaryText: nil,
       source: MediaSource.from(mediaInfo: item),

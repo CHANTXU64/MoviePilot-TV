@@ -629,6 +629,8 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
   /// 从首页「最近添加」打开时，那张卡在媒体服务器上的条目（只在本机导航时带着，不编码、不参与身份比较）。
   /// 只携带可核对的服务器条目编号。入库查询暂时查不到时，详情页用它播放，起播前照常核对。
   var libraryItemHint: MediaServerItemRef? = nil
+  /// 默认详情从来源卡片切到已确认的 TMDB 目标时，只沿用首帧按钮布局，不带入服务器条目。
+  var sourceCardStatusQuery: MediaStatusQuery? = nil
   /// 上面这张卡片带来的「跳转媒体库」快照（只在本机导航时带着，不编码、不参与身份比较）。
   var libraryJumpSnapshot: LibraryJumpSnapshot? = nil
   /// 共享映射指定的 TMDB 季号，交给目标详情的剧集行选季。只在本机导航时携带。

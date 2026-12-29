@@ -69,6 +69,32 @@ final class SessionScope {
       return TmdbSeasonSettlement.isSettled(episodes, now: Date())
         ? SessionCacheLifetime.settledSeasonEpisodes : SessionCacheLifetime.liveSeasonEpisodes
     })
+  /// 入库状态是短期快照。浏览不续期，新入库的条目较快有机会重新命中。
+  let mediaCardStatuses = CoalescingCache<MediaStatusQuery, MediaCardStatus>(
+    ttl: 60, capacity: 1024, renewsTTLOnAccess: false,
+    ttlForValue: { $0.item == nil ? 20 : 60 })
+  let mediaStatusBatcher: MediaStatusBatcher
+  let cardStatusInvalidations = PassthroughSubject<MediaIdentity?, Never>()
+  private var destinationChanges: AnyCancellable?
+
+  /// /media/status 会用 MP 本机已知映射回查 TMDB。刚补齐关系时只重读此前未命中的来源。
+  func mappingDidResolve(identity: MediaIdentity, type: String) {
+    var changed = false
+    mediaCardStatuses.invalidate { key in
+      guard key.media_source == identity.source, key.media_id == identity.mediaId,
+        MediaIdentifier.normalizedTMDBType(key.mtype) == type,
+        mediaCardStatuses.cachedValue(for: key)?.item == nil else { return false }
+      changed = true
+      return true
+    }
+    if changed { cardStatusInvalidations.send(identity) }
+  }
+
+  private func invalidateCardStatuses() {
+    mediaCardStatuses.invalidateAll()
+    mediaStatusBatcher.discardPending()
+  }
+
   let subscriptionStatusCache = CoalescingCache<String, Bool>(ttl: 120, capacity: 100)
   /// 长按菜单核实过的订阅。只用来显示下一次操作，不能用作删除目标。
   struct MenuSubscription: Hashable {
@@ -189,6 +215,7 @@ final class SessionScope {
     ttlForValue: { $0.hasDisplayableDetail ? SessionCacheLifetime.mediaDetail : nil })
 
   init(apiService: APIService) {
+    mediaStatusBatcher = MediaStatusBatcher(service: apiService)
     imageWarmer = MPImageWarmer(apiService: apiService)
     mediaPreloader = MediaPreloader(apiService: apiService)
     #if TESTING
@@ -198,6 +225,10 @@ final class SessionScope {
     #endif
     playbackCoordinator = playback
     episodeTrial = Self.makeTrial(apiService, playback: playback)
+    destinationChanges = playback.libraryDestinationsRemoved.sink { [weak self] in
+      self?.invalidateCardStatuses()
+      self?.cardStatusInvalidations.send(nil)
+    }
   }
 
   func resetTrial(using apiService: APIService) {
@@ -239,6 +270,8 @@ final class SessionScope {
 
   /// 订阅和映射决定操作目标，站点范围取决于当前凭据。换票后只重建未完成的读取。
   func credentialChanged() {
+    mediaCardStatuses.invalidateInFlight()
+    mediaStatusBatcher.discardPending()
     searchableSites.invalidateInFlight()
     subscriptionStatusCache.invalidateInFlight()
     mediaMappingCache.invalidateInFlight()
@@ -251,6 +284,9 @@ final class SessionScope {
 
   /// 站点来源、协议形状和各项能力分别决定缓存范围。只清受影响的结果，保留仍可复用的读取。
   func backendChanged(from old: BackendVersion, to new: BackendVersion, siteSourceChanged: Bool) {
+    if old.readable != new.readable {
+      invalidateCardStatuses()
+    }
     if siteSourceChanged { searchableSites.invalidateAll() }
     playbackCoordinator.backendChanged(from: old, to: new)
     if type(of: old.endpoints) != type(of: new.endpoints) {
@@ -280,6 +316,7 @@ final class SessionScope {
     if !confirmedMenuSubscriptions.isEmpty { confirmedMenuSubscriptions.removeAll() }
     invalidateSubscriptionCaches()
     searchableSites.invalidateAll()
+    invalidateCardStatuses()
     episodeGroupsCache.invalidateAll()
     mediaSeasonsCache.invalidateAll()
     groupSeasonsCache.invalidateAll()
@@ -298,6 +335,7 @@ final class SessionScope {
 
   /// 会话结束时同步拆除：取消在途任务、清空缓存与订阅，旧作用域不再响应任何事件。
   func tearDown() {
+    destinationChanges = nil
     invalidateAllCaches()
     imageWarmer.tearDown()
     mediaPreloader.tearDown()

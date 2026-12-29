@@ -2243,7 +2243,7 @@ private final class FocusDetailURLProtocol: URLProtocol {
 }
 
 /// 从当前获焦的原生按钮取得真实 action，不直接写详情页的请求状态。
-private struct FocusedButtonTrigger: PrimitiveButtonStyle {
+struct FocusedButtonTrigger: PrimitiveButtonStyle {
   let capture: (@escaping () -> Void) -> Void
   func makeBody(configuration: Configuration) -> some View {
     Button { configuration.trigger() } label: {

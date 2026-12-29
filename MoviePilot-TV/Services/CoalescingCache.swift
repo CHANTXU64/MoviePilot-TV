@@ -206,6 +206,11 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     entries.removeValue(forKey: key)
   }
 
+  /// 分批读取只派发仍有页面等待的键。已派发的请求可由随后进入的详情接手。
+  func hasWaiters(for key: Key) -> Bool {
+    activeCallers[FlightKey(item: key, group: nil)] != nil
+  }
+
   /// 取得此刻在途加载的等待入口。稍后开始等时，即使加载已结束或作废，也不会发起新加载。
   /// 只等待该次加载结束，结果仍须通过 cachedValue 读取，以遵守缓存的有效期与作废规则。
   func pendingLoad(for key: Key) -> (@MainActor @Sendable () async throws -> Void)? {

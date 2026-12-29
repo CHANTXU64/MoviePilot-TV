@@ -259,7 +259,7 @@ class MediaActionHandler: ObservableObject {
     if let target = apiService.mediaPreloader.confirmedTMDBTarget(for: item),
       TMDBDetailOpenPolicy.targetKeepsConfirmedSeason(target, for: item)
     {
-      return DetailOpening(media: target)
+      return DetailOpening(media: carryingCardLayout(from: item, to: target))
     }
     let isTV = MediaIdentifier.normalizedTMDBType(item.type) == "tv"
     // 来源季号不能直接当成 TMDB 季：先打开来源页，由后端确认后再切换。
@@ -270,7 +270,17 @@ class MediaActionHandler: ObservableObject {
     // 电影没有 TMDB 季；条目上残留的季号不能带进 TMDB 目标。编号直接来自卡片，视为已确认。
     var target = tmdbJumpTarget(for: item, tmdbId: tmdbId, season: isTV ? nil : .some(nil))
     target.tmdbRouteOrigin = routeOrigin(for: item, tmdbId: tmdbId)
-    return DetailOpening(media: target)
+    return DetailOpening(media: carryingCardLayout(from: item, to: target))
+  }
+
+  /// 只用于默认详情入口确认过的同类目标。指定季的映射已经保留了目标季才会到这里。
+  static func carryingCardLayout(from item: MediaInfo, to target: MediaInfo) -> MediaInfo {
+    guard item.type == target.type, item.identity != nil, target.identity?.source == "themoviedb",
+      item.identity != target.identity, TMDBDetailOpenPolicy.targetKeepsConfirmedSeason(target, for: item)
+    else { return target }
+    var result = target
+    result.sourceCardStatusQuery = MediaStatusQuery(item)
+    return result
   }
 
   /// 向后端确认 TMDB 目标的动作。确认不到、超时或会话已换时返回 nil，页面留在原来源。
@@ -293,7 +303,7 @@ class MediaActionHandler: ObservableObject {
       guard let target,
         TMDBDetailOpenPolicy.targetKeepsConfirmedSeason(target, for: item)
       else { return nil }
-      return target
+      return Self.carryingCardLayout(from: item, to: target)
     }
   }
 
