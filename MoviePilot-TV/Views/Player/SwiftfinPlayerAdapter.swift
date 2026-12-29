@@ -109,7 +109,7 @@ enum VideoPlayerDefaults {
   /// 工具栏按钮：字幕、音轨和版本看片中途常换，和系统播放器的字幕、音频一样直接放工具栏，不进「…」菜单。
   static let barActionButtons: [VideoPlayerActionButton] = [.playPreviousItem, .playNextItem, .subtitles, .audio, .versions]
   static let menuActionButtons: [VideoPlayerActionButton] = [
-    .audioOffset, .subtitleOffset, .playbackSpeed, .videoScale, .pictureInPicture, .parts,
+    .videoScale, .audioOffset, .subtitleOffset, .playbackSpeed, .pictureInPicture, .parts,
   ].filter { VideoPlayerActionButton.supportedCases.contains($0) }
 }
 
