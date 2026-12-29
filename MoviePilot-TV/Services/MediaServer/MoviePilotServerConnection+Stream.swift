@@ -75,7 +75,8 @@ extension MoviePilotServerConnection {
         ? [MoviePilotStreamInfo.Route(kind: "mp_proxy", url: info.content_url, priority: 100, requires_same_origin_auth: true, headers: nil)]
         : raw.compactMap(\.value)
       var seen = Set<URL>()
-      return try candidates.sorted { ($0.priority ?? 100) < ($1.priority ?? 100) }.compactMap { route in
+      var conflictingSource = false
+      let routes: [PlaybackRoute] = try candidates.sorted { ($0.priority ?? 100) < ($1.priority ?? 100) }.compactMap { route in
         let url: URL
         var headers: [String: String] = [:]
         var credentials: PlaybackRoute.CredentialFactory?
@@ -83,8 +84,7 @@ extension MoviePilotServerConnection {
         switch route.kind {
         case "mp_proxy":
           kind = .moviePilotProxy
-          // 外部服务的代理可能回退到其他文件。本地库会严格按 media_source_id 选版。
-          guard !multi || target.isMoviePilotLocal, !hls, route.requires_same_origin_auth == true else { return nil }
+          guard !multi || version.uniqueSourceID != nil, !hls, route.requires_same_origin_auth == true else { return nil }
           var params: [String: String] = [:]
           if !target.isMoviePilotLocal {
             params["media_source_id"] = version.uniqueSourceID
@@ -103,6 +103,7 @@ extension MoviePilotServerConnection {
             kind = .mediaServer
             let match = sourceMatch(url)
             if multi {
+              if match == .conflicts { conflictingSource = true }
               guard match == .matches else { return nil }
             } else if match == .conflicts {
               // 文件被替换后 MP 仍可回显请求编号，并让代理退回新文件。旧详情里的唯一版本也须重新核对。
@@ -128,6 +129,26 @@ extension MoviePilotServerConnection {
         return PlaybackRoute(
           kind: kind, payload: PlaybackPayload(media: .url(url), headers: headers),
           makeCredentials: credentials, sourceDescription: sourceDescription(kind))
+      }
+      guard multi, !target.isMoviePilotLocal else { return routes }
+      // 有能独立核实版本的地址时，只在这些地址之间切换。明确的版本冲突也不能靠代理回显洗掉。
+      let verified = routes.filter { $0.kind == .mediaServer }
+      if !verified.isEmpty { return verified }
+      if conflictingSource { throw StaleSource() }
+      return routes
+    }
+
+    /// 外部代理可能回退到默认文件。开流前用本人最新详情核对实际版本，不能只信清单回显的编号。
+    private func verifyProxyVersion() async throws {
+      guard let id = version.uniqueSourceID,
+        let detail = try await client.detail(version.firstFileID, forceRefresh: true),
+        let current = detail.item(), current.hasFile, current.kind == version.item.kind,
+        version.item.admitsDetail(current),
+        let sources = detail.media_sources,
+        let offset = PlaybackVersionPolicy.UniqueIDs(ids: sources.map(\.id))[id]
+      else { throw StaleSource() }
+      if let size = version.source.fileSize, let latest = sources[offset].size, latest != size {
+        throw StaleSource()
       }
     }
 
@@ -209,6 +230,9 @@ extension MoviePilotServerConnection {
           throw StaleSource()
         }
         throw PlaybackError.server("本次媒体流不可用")
+      }
+      if !target.isMoviePilotLocal, version.sources.count > 1, candidates.first?.kind == .moviePilotProxy {
+        try await verifyProxyVersion()
       }
       var result = version
       let external = sidecars()

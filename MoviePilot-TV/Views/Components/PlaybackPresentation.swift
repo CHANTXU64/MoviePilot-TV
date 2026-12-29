@@ -2,27 +2,6 @@ import AVFAudio
 import Observation
 import SwiftUI
 
-/// 系统可能先撤下 Alert 再执行按钮。两处共享这次选择，退场完成时未明确继续就按取消处理。
-@MainActor
-final class PlaybackBindingPrompt {
-  let id: UUID
-  let message: String
-  private var continuePlaying = false
-
-  init(_ confirmation: PlaybackCoordinator.BindingConfirmation) {
-    id = confirmation.id
-    message = confirmation.message
-  }
-
-  nonisolated deinit {}
-
-  func confirm() { continuePlaying = true }
-
-  func finish(on coordinator: PlaybackCoordinator) {
-    coordinator.respondToBindingWarning(id, continuePlaying: continuePlaying)
-  }
-}
-
 /// 先把选择交给弹窗退场回调，外部跳转由全屏界面的 onDismiss 执行。
 @MainActor
 final class PlaybackFailurePrompt {
@@ -97,12 +76,12 @@ struct PlaybackPresentationModifier: ViewModifier {
   }
 }
 
-/// 绑定提示与最终错误都由当前全屏界面呈现，弹窗消失后再继续起播或退出。
+/// 失败由当前全屏界面呈现，弹窗消失后再处理选择。
 struct PlaybackPrompts: ViewModifier {
   @ObservedObject var coordinator: PlaybackCoordinator
   let request: PlaybackCoordinator.Presentation
-  @State private var alert: PlaybackAlert?
-  @State private var dismissed: PlaybackAlert?
+  @State private var alert: PlaybackFailurePrompt?
+  @State private var dismissed: PlaybackFailurePrompt?
 
   /// 只读系统的音频活动标志，区分播放器停止后其他应用恢复音频的情况。
   private func logFailurePrompt(_ event: String) {
@@ -110,31 +89,12 @@ struct PlaybackPrompts: ViewModifier {
     request.log("\(event)，其他应用音频=\(audio.isOtherAudioPlaying)，本次仍有播放会话=\(coordinator.session != nil)")
   }
 
-  private enum PlaybackAlert {
-    case binding(PlaybackBindingPrompt)
-    case failure(PlaybackFailurePrompt)
-
-    var title: String {
-      switch self {
-      case .binding: "Emby 账号绑定已失效"
-      case .failure: "无法播放"
-      }
-    }
-
-    var message: String {
-      switch self {
-      case .binding(let prompt): prompt.message
-      case .failure(let prompt): prompt.failure.message
-      }
-    }
-  }
-
   func body(content: Content) -> some View {
     content
       .disabled(alert != nil || dismissed != nil)
       .accessibilityHidden(alert != nil || dismissed != nil)
       .alert(
-        alert?.title ?? "",
+        "无法播放",
         isPresented: Binding(
           get: { alert != nil },
           set: { shown in
@@ -144,43 +104,31 @@ struct PlaybackPrompts: ViewModifier {
           }
         ),
         presenting: alert
-      ) { presented in
-        switch presented {
-        case .binding(let prompt):
-          Button("继续播放") { prompt.confirm() }
-          Button("取消", role: .cancel) {}
-        case .failure(let prompt):
-          if prompt.failure.libraryAppURL != nil {
-            Button {
-              prompt.selectLibrary()
-            } label: {
-              Label("跳转媒体库", systemImage: AppSymbol.openInLibrary)
-            }
+      ) { prompt in
+        if prompt.failure.libraryAppURL != nil {
+          Button {
+            prompt.selectLibrary()
+          } label: {
+            Label("跳转媒体库", systemImage: AppSymbol.openInLibrary)
           }
-          Button("关闭", role: .cancel) {}
         }
-      } message: { presented in
-        Text(presented.message)
+        Button("关闭", role: .cancel) {}
+      } message: { prompt in
+        Text(prompt.failure.message)
       }
       .background {
         // 准备失败可能早于全屏界面出现。等真正可呈现时再弹，也等弹窗收起后再处理选择。
         PresentationReadyAction(
-          isEnabled: alert == nil && (dismissed != nil || coordinator.bindingConfirmation != nil || coordinator.failure != nil)
+          isEnabled: alert == nil && (dismissed != nil || coordinator.failure != nil)
         ) {
           guard coordinator.presentation?.id == request.id else { return }
           if let selection = dismissed {
             dismissed = nil
-            switch selection {
-            case .binding(let prompt): prompt.finish(on: coordinator)
-            case .failure(let prompt):
-              logFailurePrompt("失败弹窗已收起")
-              prompt.finish(on: coordinator)
-            }
-          } else if let confirmation = coordinator.bindingConfirmation {
-            alert = .binding(PlaybackBindingPrompt(confirmation))
+            logFailurePrompt("失败弹窗已收起")
+            selection.finish(on: coordinator)
           } else if let failure = coordinator.failure {
             logFailurePrompt(failure.libraryAppURL == nil ? "呈现失败弹窗" : "呈现失败弹窗（可跳转媒体库）")
-            alert = .failure(PlaybackFailurePrompt(failure))
+            alert = PlaybackFailurePrompt(failure)
           }
         }
       }

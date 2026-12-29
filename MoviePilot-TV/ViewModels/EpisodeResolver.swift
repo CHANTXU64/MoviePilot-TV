@@ -595,6 +595,45 @@ final class EpisodeResolver {
     return item
   }
 
+  /// 分页未读全时，Emby 的页外副本可能仅靠旧编号补入。Vyo 的库编号也可能在换库后复用。
+  /// 只核实选中的那一份，不重扫整剧。首选走记忆自己的归属复核。
+  private func verifySelectedCopy(
+    _ file: EpisodeFileCandidate, in index: ServerEpisodeIndex, context: EpisodePlaybackContext,
+    on connection: any MediaServerConnection
+  ) async throws {
+    let copy: String
+    let valid: Bool
+    if let mp = connection as? MoviePilotServerConnection,
+      MediaServerType(rawValue: mp.client.server.type.lowercased()) == .vyo {
+      guard let owner = file.ownerID else { throw PlaybackError.notFound }
+      copy = owner
+      let key = PlaybackItemCache.Key(server: mp.client.server, itemID: copy)
+      let known = mp.client.scope.items.moviePilotDetails.cachedValue(for: key)?.item()
+      do {
+        guard let series = try await serverPool.currentItem(copy, on: connection), series.kind == .series,
+          series.id == copy else { throw PlaybackError.notFound }
+        valid = context.expected.accepts(series, strict: false)
+      } catch let error as APIError {
+        guard case .httpStatus(502...504, _, _) = error, let known,
+          known.id == copy, context.verifiesCopy(known) == true else { throw error }
+        valid = true
+      }
+    } else if connection is EmbyServerConnection, index.copyCoverage.searched != nil, let owner = file.ownerID {
+      copy = owner
+      guard let series = try await serverPool.currentItem(copy, on: connection), series.id == copy,
+        let matches = context.verifiesCopy(series) else { throw PlaybackError.notFound }
+      valid = matches
+    } else {
+      return
+    }
+    try scope.check()
+    try serverPool.checkDestination(file.destination)
+    guard valid else {
+      rejectCopy(copy, series: context.tmdbID, on: file.destination)
+      throw PlaybackError.episodeUnavailable("整剧编号已变化，请重新核对媒体库")
+    }
+  }
+
   private static var recoveryDateChanged: PlaybackError {
     .episodeUnavailable("无法根据文件详情的播出日期确认这一集，请打开单集面板确认")
   }
@@ -1803,7 +1842,9 @@ final class EpisodeResolver {
     try scope.check()
     var evidence: [Int: EpisodeGroupRecovery.Evidence] = [:]
     for season in seasons {
-      evidence[season] = reads.evidence(for: season, native: native.nativeEvidence[season], manualGroup: manual)
+      guard var proof = reads.evidence(for: season, native: native.nativeEvidence[season], manualGroup: manual) else { continue }
+      proof.excludedGroups = proof.fallbackGroups
+      evidence[season] = proof
     }
     let result = directory.applying(
       to: native, hints: hints ?? .init(), manual: manual != nil,
@@ -2636,15 +2677,16 @@ final class EpisodeResolver {
       let server = try catalog.serverForDirectItem(named: file.server, destination: choice?.destination)
       return try await serverPool.withPreparationConnection(to: server, certificateFailures: &certificateFailures) { connection in
         let detail = try await self.refreshPanelDetail(choice, on: connection)
-        let refresh = queued.chosenFile == nil ? nil : RefreshRound()
-        if let match = queued.chosenFile?.match, match.recovery != nil, match.requiresManualConfirmation {
-          refresh?.manualGroup = match.episodeGroup
-        }
+        // 选片、选轨共用有效的面板索引，文件本身仍在起播前实时核对。
         let native = try await self.episodeIndex(
           queued.context, on: connection, policy: catalog.itemIDPolicy(on: server.name, for: queued.context),
-          refresh: refresh, target: queued.episode, panelFile: choice)
-        let raw = try await self.recoverIfNeeded(native, for: [tmdbEpisodeID], context: queued.context, round: refresh)
-        // 只改轨道或版本时复用有效索引。仍核实当前条目，不能把选择带给另一个文件。
+          refresh: nil, target: queued.episode, panelFile: choice)
+        var manual: RefreshRound?
+        if let match = queued.chosenFile?.match, match.recovery != nil, match.requiresManualConfirmation {
+          manual = RefreshRound(forced: false)
+          manual?.manualGroup = match.episodeGroup
+        }
+        let raw = try await self.recoverIfNeeded(native, for: [tmdbEpisodeID], context: queued.context, round: manual)
         let index = choice?.remembered == true
           ? try await self.applyingMemory(to: raw, for: [tmdbEpisodeID], context: queued.context, on: connection) : raw
         guard let current = index.candidates(
@@ -2656,27 +2698,8 @@ final class EpisodeResolver {
             || current.match?.episodeGroup == queued.context.episodeGroup || current.match?.recovery == .dated,
           queued.pick == nil || queued.pick?.file == file
         else { throw PlaybackError.episodeUnavailable("播放文件已变化，请重新选择") }
-        if queued.chosenFile != nil, !current.remembered, let mp = connection as? MoviePilotServerConnection {
-          guard let copy = current.item.seriesID else { throw PlaybackError.notFound }
-          let key = PlaybackItemCache.Key(server: mp.client.server, itemID: copy)
-          let known = mp.client.scope.items.moviePilotDetails.cachedValue(for: key)?.item()
-          let series: ServerMediaItem
-          do {
-            guard let fresh = try await self.serverPool.currentItem(copy, on: connection), fresh.kind == .series,
-              fresh.id == copy else { throw PlaybackError.notFound }
-            series = fresh
-          } catch let error as APIError {
-            // 已重读本人季列表。仅当网关短暂不可用且同一连接有有效的整剧编号时沿用，单集详情仍须实时核实。
-            guard case .httpStatus(502...504, _, _) = error, let known,
-              known.id == copy, queued.context.verifiesCopy(known) == true else { throw error }
-            series = known
-          }
-          try self.scope.check()
-          try self.serverPool.checkDestination(current.destination)
-          guard queued.context.expected.accepts(series, strict: false) else {
-            self.rejectCopy(copy, series: queued.context.tmdbID, on: current.destination)
-            throw PlaybackError.episodeUnavailable("整剧编号已变化，请重新核对媒体库")
-          }
+        if queued.chosenFile != nil, !current.remembered {
+          try await self.verifySelectedCopy(current, in: index, context: queued.context, on: connection)
         }
         let fresh = try await self.verifiedFile(
           current, in: index, on: connection, detail: detail)

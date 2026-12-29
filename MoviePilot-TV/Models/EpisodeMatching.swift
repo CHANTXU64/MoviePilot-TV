@@ -313,7 +313,7 @@ nonisolated enum AirDateCheck: Equatable, Sendable {
   }
 
   /// 日期部分和它对应的天数，格式不对时为 nil。
-  fileprivate static func day(_ value: String?) -> (text: String, number: Int)? {
+  static func day(_ value: String?) -> (text: String, number: Int)? {
     guard let value else { return nil }
     let bytes = Array(value.utf8.prefix(10))
     guard bytes.count == 10, bytes[4] == UInt8(ascii: "-"), bytes[7] == UInt8(ascii: "-"),
@@ -832,6 +832,10 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
           hasOffset = false
         }
         let hasNoMetadata = file.externalIDs.isEmpty && AirDateCheck.day(file.premiereDate) == nil
+        // 同剧原生编号和日期同时吻合时允许单集快捷播放，不改变文件归属和连播规则。
+        let datedNative = airDate == .matches && key.episodeGroup == nil && copy.seriesID != nil
+          && file.seasonNumber == key.season && file.episodeNumber == range.lowerBound
+          && !plan.conflicts.contains(file.id) && evidence.lookups[file.id]?.leavesFileUnplaced != true
         var matched = false
         for number in range {
           guard let id = season.episodes[number]?.id else { continue }
@@ -840,7 +844,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
             hasConsistentSeasonOffset: hasOffset, serverHasNoMetadata: hasNoMetadata,
             identityConflict: evidence.conflicts(file), numberingConflict: plan.conflicts.contains(file.id),
             titleMatches: titleMatches,
-            permitsNumberPlayback: permitsNumberPlayback && range.count == 1 && file.seriesID != nil
+            permitsNumberPlayback: (datedNative || (permitsNumberPlayback && file.seriesID != nil)) && range.count == 1
               && (file.episodeNumberEnd == nil || file.episodeNumberEnd == file.episodeNumber),
             corroboratedByRecord: plan.possibleCombinations[file.id] != nil && file.seriesID != nil)
           uncertain[id, default: []].append(UncertainFile(item: file, match: match))
