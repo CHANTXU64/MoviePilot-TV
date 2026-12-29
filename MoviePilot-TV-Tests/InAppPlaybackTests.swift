@@ -25486,7 +25486,7 @@ extension PlaybackCoordinatorTests {
     let defaults = service.accountData.store.defaults
     let previousValue = defaults.object(forKey: key)
     defer { defaults.set(previousValue, forKey: key) }
-    SystemViewModel(apiService: service).focusEmphasisEnabled = true
+    SystemViewModel(apiService: service).focusEmphasisEnabled = false
     let coordinator = makeCoordinator(service)
     let session = try await startEpisodeSession(coordinator)
     let screen = MediaSession(
@@ -25513,7 +25513,7 @@ extension PlaybackCoordinatorTests {
     try await waitUntil { playerAppeared }
     state.presentGuestSupplement(FocusPreferenceProbe { observed = $0 })
     try await waitUntil { observed != nil }
-    XCTAssertEqual(observed, true)
+    XCTAssertEqual(observed, false)
   }
 
   /// 两个延迟面板都随有效画面底边移动，宽银幕切回全幅后恢复常规高度。

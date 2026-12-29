@@ -84,7 +84,7 @@ final class AccountSwitchingTests: XCTestCase {
     let first = manager.current
     let priorPlayback = first.sessionScope.playbackCoordinator
     first.accountData.recordSearch("甲")
-    first.accountData.setBool(true, for: .focusEmphasis)
+    first.accountData.setBool(false, for: .focusEmphasis)
     let b = try login(manager, id: 2)
     let second = manager.current
     XCTAssertFalse(first.isValid)
@@ -100,7 +100,7 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(manager.storedPassword, "pw-1")
     XCTAssertEqual(third.token, "token-1")
     XCTAssertEqual(third.accountData.recentSearches, ["甲"])
-    XCTAssertTrue(manager.focusEmphasisEnabled)
+    XCTAssertFalse(manager.focusEmphasisEnabled)
     XCTAssertTrue(manager.session.ownership.pending)
     XCTAssertFalse(manager.session.canMaintainAccount)
     XCTAssertEqual(accounts.accounts.map(\.id), [a.id, b.id])
@@ -111,7 +111,7 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(manager.current.token, "token-2")
     XCTAssertFalse(manager.current.currentUser?.canRequestSuperUserEndpoints == true)
     XCTAssertTrue(manager.current.accountData.recentSearches.isEmpty)
-    XCTAssertFalse(manager.focusEmphasisEnabled)
+    XCTAssertTrue(manager.focusEmphasisEnabled)
   }
 
   func testPermissionWarningIsShownOncePerAccountUntilMissingPermissionsChange() throws {
@@ -1327,17 +1327,17 @@ final class AccountSwitchingTests: XCTestCase {
   func testRemoveLastUsedRowWhileWaitingClearsFocusButDoesNotEnterRemainingAccount() throws {
     let (a, b) = try seedPicker()
     let key = AccountPreferenceID.focusEmphasis.storageKey(profileKey: b.profileKey)
-    defaults.set(true, forKey: key)
+    defaults.set(false, forKey: key)
     let manager = launch()
     let content = ContentViewModel(manager: manager)
     let accounts = book(manager)
     var updates = 0
     let observation = content.objectWillChange.sink { updates += 1 }
     defer { observation.cancel() }
-    XCTAssertTrue(content.focusEmphasisEnabled)
+    XCTAssertFalse(content.focusEmphasisEnabled)
     XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.account(b.id))))
     XCTAssertGreaterThan(updates, 0)
-    XCTAssertFalse(content.focusEmphasisEnabled)
+    XCTAssertTrue(content.focusEmphasisEnabled)
     XCTAssertNil(manager.recordID)
     XCTAssertNil(accounts.signInTarget)
     XCTAssertNil(try shelf.loadState()?.activeSessionID)
@@ -1482,11 +1482,11 @@ final class AccountSwitchingTests: XCTestCase {
     let notifications = NotificationManager(manager: manager)
     let row = try login(manager, id: 1)
     let key = AccountPreferenceID.focusEmphasis.storageKey(profileKey: row.profileKey)
-    manager.current.accountData.setBool(true, for: .focusEmphasis)
+    manager.current.accountData.setBool(false, for: .focusEmphasis)
     defaults.blocked = key
     XCTAssertFalse(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
     XCTAssertTrue(notifications.isShowing)
-    XCTAssertTrue(defaults.bool(forKey: key))
+    XCTAssertEqual(defaults.object(forKey: key) as? Bool, false)
     XCTAssertNil(manager.session.token)
     let restarted = launch()
     let rows = book(restarted)
@@ -1497,7 +1497,7 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertNil(defaults.object(forKey: key))
     let replacement = try login(restarted, id: 1)
     XCTAssertNotEqual(row.id, replacement.id)
-    XCTAssertFalse(restarted.focusEmphasisEnabled)
+    XCTAssertTrue(restarted.focusEmphasisEnabled)
   }
 
   func testLegacyMemoryDeleteFailureCannotFinishAccountRemovalOrResurrectChoices() throws {
@@ -2264,17 +2264,17 @@ final class AccountSwitchingTests: XCTestCase {
     defaults.set(true, forKey: flag)
     defaults.blocked = flag
     manager.current.accountData.recordSearch("旧")
-    manager.current.accountData.setBool(true, for: .focusEmphasis)
+    manager.current.accountData.setBool(false, for: .focusEmphasis)
     XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
     XCTAssertNil(manager.session.token)
     XCTAssertNil(manager.store.restoreAccount(row.id))
     let replacement = try login(manager, id: 1)
     XCTAssertNotEqual(row.id, replacement.id)
     let scope = manager.current.accountData
-    XCTAssertFalse(scope.focusEmphasisEnabled)
+    XCTAssertTrue(scope.focusEmphasisEnabled)
     XCTAssertTrue(scope.recentSearches.isEmpty)
     scope.recordSearch("新")
-    scope.setBool(true, for: .focusEmphasis)
+    scope.setBool(false, for: .focusEmphasis)
     XCTAssertNil(scope.openTrialPartition())
     XCTAssertFalse(scope.canMaintainTrial(for: identity))
     XCTAssertFalse(scope.readTrialFlag(.filterGroupSeen, for: identity))
@@ -2285,7 +2285,7 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertNotNil(scope.openTrialPartition())
     XCTAssertNil(defaults.object(forKey: flag))
     XCTAssertEqual(scope.recentSearches, ["新"])
-    XCTAssertTrue(scope.focusEmphasisEnabled)
+    XCTAssertFalse(scope.focusEmphasisEnabled)
     XCTAssertTrue(scope.setTrialFlag(true, for: .filterGroupSeen, account: identity))
     await Task.yield()
     XCTAssertTrue(defaults.bool(forKey: flag))

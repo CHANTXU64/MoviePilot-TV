@@ -13,7 +13,7 @@ final class PlaybackTuningTests: XCTestCase {
       payload: PlaybackPayload(media: .url(url), headers: ["X-Test": "value"]),
       preferences: TrackSelectionPolicy().loadPreferences(), matchContentEnabled: false,
       upscalePreference: upscale, upscaleSupported: supported, losslessAudioPreference: true,
-      tuning: tuning, trueHDSupported: supported)
+      tuning: tuning)
   }
 
   func testOnlyHTTPUsesPromptStartAndBoundedByteSharing() {
@@ -62,22 +62,6 @@ final class PlaybackTuningTests: XCTestCase {
     XCTAssertFalse(options(.init(), upscale: true).upscaleYieldsToAtmos)
   }
 
-  func testTrueHDNeedsBothExplicitOptInAndEngineSupport() {
-    for result in [options(.init()), options(.init(trueHD: true), supported: false)] {
-      XCTAssertTrue(result.audioBitstreamPassthroughCodecs.isEmpty)
-      XCTAssertFalse(result.audioBitstreamMediaClock)
-      XCTAssertFalse(result.softwarePathHardwareDecode)
-      XCTAssertEqual(result.audioBridgeMode, .lossless)
-    }
-    let active = options(.init(trueHD: true))
-    XCTAssertEqual(active.audioBitstreamPassthroughCodecs, [.trueHD])
-    XCTAssertTrue(active.audioBitstreamMediaClock)
-    XCTAssertTrue(active.softwarePathHardwareDecode, "直通使影片走软件播放路径，即使没有开启超分也应优先使用硬解")
-    #if targetEnvironment(simulator)
-    XCTAssertFalse(AetherPlayer.supportsTrueHD)
-    #endif
-  }
-
   func testSharedIndicatorsRespectAccountCountAndEditablePlaybackSettings() {
     func marked(
       _ focus: SystemSettingsFocus, accounts: Int = 2, tmdbDetail: Bool = true, playback: Bool = true,
@@ -88,7 +72,7 @@ final class PlaybackTuningTests: XCTestCase {
         upscaleSupported: upscale)
     }
 
-    for item: SystemSettingsFocus in [.anime4K, .preferAtmos, .fastStart, .trueHD] {
+    for item: SystemSettingsFocus in [.anime4K, .preferAtmos, .fastStart] {
       XCTAssertTrue(marked(item), "\(item) 的变更会影响所有账号")
       XCTAssertFalse(marked(item, accounts: 1))
     }
@@ -96,7 +80,6 @@ final class PlaybackTuningTests: XCTestCase {
       XCTAssertFalse(marked(item, upscale: false), "设备不支持时只显示说明")
     }
     XCTAssertTrue(marked(.fastStart, upscale: false))
-    XCTAssertTrue(marked(.trueHD, upscale: false))
     XCTAssertTrue(marked(.defaultOpenTMDBDetail))
     XCTAssertFalse(marked(.defaultOpenTMDBDetail, tmdbDetail: false), "服务器不支持时只显示版本说明")
     XCTAssertFalse(marked(.inAppPlayback, playback: false))
@@ -112,7 +95,7 @@ final class PlaybackTuningTests: XCTestCase {
     let key = "playbackTuning"
     let original = defaults.object(forKey: key)
     defer { defaults.set(original, forKey: key) }
-    defaults.set(["animation": "unknown", "trueHD": "yes", "shareSourceBytes": false] as [String: Any], forKey: key)
+    defaults.set(["animation": "unknown", "fastStart": "no", "shareSourceBytes": false] as [String: Any], forKey: key)
     let model = SystemViewModel(apiService: APIService.isolatedTestingInstance())
     XCTAssertEqual(model.playbackTuning, PlaybackTuning())
     XCTAssertTrue(model.playbackTuning.fastStart)
@@ -126,27 +109,17 @@ final class PlaybackTuningTests: XCTestCase {
     model.playbackTuning.modelSize = .large
     model.playbackTuning.fastStart = false
     model.playbackTuning.preferAtmos = true
-    model.playbackTuning.trueHD = true
     XCTAssertEqual(PlaybackTuning.read(), model.playbackTuning)
     let result = AetherPlayer.makeLoadOptions(
       payload: .init(media: .url(URL(string: "http://example.invalid/test")!)),
       preferences: TrackSelectionPolicy().loadPreferences(), matchContentEnabled: true,
-      upscaleSupported: true, trueHDSupported: false)
+      upscaleSupported: true)
     XCTAssertNil(defaults.dictionary(forKey: key)?["shareSourceBytes"])
     XCTAssertFalse(result.vodStartsPromptly)
     XCTAssertFalse(result.boundsResumedHeadFetch)
     XCTAssertTrue(result.sharesSourceBytes)
     XCTAssertTrue(result.upscaleYieldsToAtmos)
     XCTAssertEqual(result.lineArt, .init(mode: .restoreSoft, size: .large))
-    XCTAssertFalse(result.audioBitstreamMediaClock)
-    XCTAssertFalse(result.softwarePathHardwareDecode)
-    let direct = AetherPlayer.makeLoadOptions(
-      payload: .init(media: .url(URL(string: "http://example.invalid/test")!)),
-      preferences: TrackSelectionPolicy().loadPreferences(), matchContentEnabled: true,
-      upscaleSupported: false, trueHDSupported: true)
-    XCTAssertEqual(direct.audioBitstreamPassthroughCodecs, [.trueHD])
-    XCTAssertTrue(direct.softwarePathHardwareDecode)
-    XCTAssertFalse(direct.upscalesLowResolutionVideo)
     PlaybackTuning().save()
     model.reloadPlaybackSettings()
     XCTAssertEqual(model.playbackTuning, PlaybackTuning())
