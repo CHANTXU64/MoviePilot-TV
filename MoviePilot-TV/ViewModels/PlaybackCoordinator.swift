@@ -362,25 +362,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     var libraryAppURL: URL? = nil
   }
 
-  /// 等待确认时保留起播目标和已准备的文件。取消不建立播放会话，也就没有开始、停止或进度写回。
-  struct BindingConfirmation: Identifiable {
-    let id = UUID()
-    fileprivate let server: PlaybackServer
-    fileprivate let target: PlaybackTarget
-    fileprivate let playback: PreparedPlayback
-    fileprivate let requested: ContinuousClock.Instant
-    fileprivate let prewarm: PlaybackPrewarmState?
-
-    var message: String {
-      let progress = playback.stream.capabilities.contains(.writesProgress) ? "观看进度照常保存" : "本次不保存观看进度"
-      return "「\(server.name)」的继续观看暂时不可用，\(progress)。请在 MoviePilot 网页的「个人信息」里重新绑定。"
-    }
-  }
-
   enum Phase {
     case idle
     case resolving(Task<Void, Never>)
-    case awaitingBindingConfirmation(BindingConfirmation)
     case playing(PlaybackSession)
     /// 查链接时先显示已知的失败原因，仍可返回或换片。弹窗出现后独占到退场。
     case resolvingFailureLink(message: String, task: Task<Void, Never>)
@@ -523,35 +507,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     return session
   }
 
-  var bindingConfirmation: BindingConfirmation? {
-    guard case .awaitingBindingConfirmation(let confirmation) = phase else { return nil }
-    return confirmation
-  }
-
-  func respondToBindingWarning(_ id: UUID, continuePlaying: Bool) {
-    guard let pending = bindingConfirmation, pending.id == id else { return }
-    guard continuePlaying, scope.canContinue, allowsPlayback else {
-      phase = .idle
-      return
-    }
-    do {
-      // 选集依据的观看记录和实际播放的文件可能来自不同服务器，等待确认期间两者都可能换人。
-      guard serverPool.isCurrent(pending.server) else { throw PlaybackServerPool.CatalogChange.staleItem }
-      try serverPool.checkDestination(pending.target.destination)
-    } catch {
-      failPreparation(error, for: pending.target)
-      return
-    }
-    // 本次确认框已经说明是否保存进度，不再重复显示播放器提示。
-    start(pending.playback, target: pending.target, requested: pending.requested, prewarm: pending.prewarm,
-      progressExplained: true)
-  }
-
   var isBusy: Bool {
     switch phase {
     case .idle, .resolvingFailureLink: false
     case .failed: presentation != nil
-    case .resolving, .awaitingBindingConfirmation, .playing: true
+    case .resolving, .playing: true
     }
   }
 
@@ -753,11 +713,6 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       }
       switch outcome {
       case .success(let result):
-        if let server = self.serverPool.takeBindingWarning(for: result.playback.connection) {
-          self.phase = .awaitingBindingConfirmation(BindingConfirmation(
-            server: server, target: target, playback: result.playback, requested: requested, prewarm: result.prewarm))
-          return
-        }
         self.start(result.playback, target: target, requested: requested, prewarm: result.prewarm)
       case .failure(let error):
         self.failPreparation(error, for: target)
@@ -885,7 +840,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     case .resolvingFailureLink(_, let task):
       task.cancel()
       phase = .idle
-    case .awaitingBindingConfirmation, .failed: phase = .idle
+    case .failed: phase = .idle
     case .playing(let session): endSession(session)
     }
   }
@@ -974,7 +929,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     switch phase {
     case .resolving(let task), .resolvingFailureLink(_, let task): task.cancel()
     case .playing(let session): session.stop()
-    case .idle, .awaitingBindingConfirmation, .failed: break
+    case .idle, .failed: break
     }
     phase = .idle
     episodeResolver.tearDown()
@@ -1301,7 +1256,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
               let file = MovieFile(
                 id: id, destination: server.destination, item: read.applying(to: item, on: connection),
                 memoryOwner: owner, requiresExternalMatch: verified)
-              return MovieFileOption(file: file, details: nil, isReadingDetails: panel != nil, requiresSourceCheck: server.proxyOnly)
+              return MovieFileOption(file: file, details: nil, isReadingDetails: panel != nil)
             }
           }
           @MainActor func show(_ options: [MovieFileOption], searching: Bool) throws {
@@ -1397,9 +1352,6 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
                 guard let index = list.servers[position].options.firstIndex(where: { $0.id.itemID == id }) else { continue }
                 list.servers[position].options[index].details = details
                 list.servers[position].options[index].isReadingDetails = false
-                list.servers[position].options[index].playbackRestriction = details.flatMap {
-                  server.playbackRestriction(sourceCount: $0.sources.count)
-                }
               }
               try publish()
             }
@@ -1844,7 +1796,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   private func start(
     _ prepared: PreparedPlayback, target: PlaybackTarget, requested: ContinuousClock.Instant,
-    prewarm: PlaybackPrewarmState?, progressExplained: Bool = false
+    prewarm: PlaybackPrewarmState?
   ) {
     do { try prepared.connection.validateForReading() }
     catch {
@@ -1855,7 +1807,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       prepared: prepared, startPosition: prepared.resumePosition ?? 0, reporter: reporter,
       trackStore: apiService.map { TrackMemoryStore(accountData: $0.accountData) } ?? .disabled,
       versionStore: scope.versionStore,
-      startup: PlaybackStartup(requested: requested, prewarm: prewarm), progressExplained: progressExplained)
+      startup: PlaybackStartup(requested: requested, prewarm: prewarm))
+    session.bindingNotice = { [weak self] connection in
+      guard let server = self?.serverPool.takeBindingWarning(for: connection) else { return nil }
+      return EmbyServerConnection.bindingNotice(server: server.name, savesProgress: true)
+    }
     if !prepared.isManualOnly { session.episodeQueue = self }
     if !prepared.isManualOnly, let destination = prepared.playbackDestination, let account = apiService?.accountData,
       let partition = account.preferencePartitionID,

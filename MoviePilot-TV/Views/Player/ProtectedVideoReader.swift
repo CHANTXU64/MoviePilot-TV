@@ -107,6 +107,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
 
     var session: URLSession { strmPolicy == nil ? MediaServerHTTP.sharedSession : Self.strmSession }
     let url: URL
+    let otherVersionSizes: Set<Int64>
     let condition = NSCondition()
     let readers = NSHashTable<ProtectedVideoReader>.weakObjects()
     let refused: Renewal?
@@ -129,8 +130,9 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     }
     var renewal: AuthorizationWait?
 
-    init(url: URL, headers: [String: String], cookieVault: ResourceCookieVault?,
+    init(url: URL, headers: [String: String], cookieVault: ResourceCookieVault?, otherVersionSizes: Set<Int64>,
       strmPolicy: SourceOpenPolicy?, diagnostics: PlaybackDiagnostics?, refused: Renewal?) {
+      self.otherVersionSizes = otherVersionSizes
       self.strmPolicy = strmPolicy
       self.diagnostics = diagnostics
       self.url = url
@@ -259,10 +261,10 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
 
   init(
     url: URL, headers: [String: String], cookieVault: ResourceCookieVault? = nil,
-    probeDisc: Bool, sharedByteLimit: Int = 0, boundsInitialFetch: Bool = false,
+    probeDisc: Bool, otherVersionSizes: Set<Int64> = [], sharedByteLimit: Int = 0, boundsInitialFetch: Bool = false,
     strmPolicy: SourceOpenPolicy? = nil, diagnostics: PlaybackDiagnostics? = nil, refused: Renewal? = nil
   ) {
-    source = Source(url: url, headers: headers, cookieVault: cookieVault,
+    source = Source(url: url, headers: headers, cookieVault: cookieVault, otherVersionSizes: otherVersionSizes,
       strmPolicy: strmPolicy, diagnostics: diagnostics, refused: refused)
     readRole = PlaybackSourceSample.protectedRead
     openingSTRM = strmPolicy
@@ -647,6 +649,15 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     completionHandler(next)
   }
 
+  /// 即使代理在重连、跳转或拖动后才换了文件，也不能把另一版本的字节交给原解码器。
+  private func acceptsFileSize(_ size: Int64) -> Bool {
+    guard source.otherVersionSizes.contains(size) else { return true }
+    source.window = nil
+    error = PlaybackFailure(kind: PlaybackFailureMessage.versionMismatchKind, message: "文件大小与所选版本不符")
+    stop()
+    return false
+  }
+
   private func validatedRange(_ http: HTTPURLResponse, startingAt start: Int64) -> (last: Int64, total: Int64)? {
     guard http.statusCode == 206, let range = http.value(forHTTPHeaderField: "Content-Range"),
       let fields = range.wholeMatch(of: /(?i:bytes) (\d+)-(\d+)\/(\d+)/),
@@ -682,6 +693,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
       case 206:
         guard let (last, total) = validatedRange(http, startingAt: position)
         else { fail(.sourceFabricatesRanges); return false }
+        guard acceptsFileSize(total) else { return false }
         // 响应表示或授权发生变化后，本次载入不再填充，避免迟到的旧请求重新写入。
         let encoding = http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "identity"
         if let window = source.window,
@@ -692,6 +704,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
         length = total
         responseEnd = last + 1
       case 200 where position == 0:
+        guard acceptsFileSize(http.expectedContentLength) else { return false }
         let initial = !receivedData && length == nil
         if source.strmPolicy != nil, let length, http.expectedContentLength >= 0, length != http.expectedContentLength {
           fail(.sourceFabricatesRanges)

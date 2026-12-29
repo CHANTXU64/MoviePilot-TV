@@ -41,19 +41,27 @@ final class EpisodeMatchingTests: XCTestCase {
       mediaID: "100", seasons: season, episodes: episodes, episodeGroup: group, path: path, date: date)
   }
 
-  func testRecoveryKeepsManualCandidatesForUndecidedExternalIDsUntilTheyAreCleared() throws {
+  func testRecoveryUsesDateAfterLookupFailureButNeverDuringLookupOrAfterAmbiguousResult() throws {
     let video = file("old", season: 4, episode: 1, path: "/show/old.mkv", premiere: "2025-01-04", seriesID: "s")
     var groups = EpisodeGroupRecovery()
     groups.include(group: "split", season: 4, list: groupSeason1, count: 2)
-    for outcome: EpisodeLookupOutcome in [.unresolved, .ambiguous, .notFound] {
-      let evidence = EpisodeEvidence(independentFiles: ["old"], lookups: ["old": outcome])
+    let cases: [(EpisodeLookupOutcome, Bool, Bool)] = [
+      (.unresolved, true, false), (.unresolved, false, true), (.ambiguous, false, false), (.notFound, false, true)
+    ]
+    for (outcome, checking, automatic) in cases {
+      let evidence = EpisodeEvidence(
+        independentFiles: ["old"], lookups: ["old": outcome], checkingFiles: checking ? ["old"] : [])
       let native = ServerEpisodeIndex(serverName: "emby", hasSeries: true, episodes: [video], evidence: evidence)
       let index = groups.applying(to: native, hints: .init())
       let candidate = try XCTUnwrap(index.uncertainEpisodes(tmdbEpisodeID: 104).first)
-      XCTAssertEqual(candidate.match.acceptsCardPlayback, outcome == .notFound)
-      XCTAssertEqual(index.playableEpisode(tmdbEpisodeID: 104) != nil, outcome == .notFound)
-      XCTAssertEqual(candidate.match.requiresManualConfirmation, outcome != .notFound)
+      XCTAssertEqual(candidate.match.acceptsCardPlayback, automatic)
+      XCTAssertEqual(index.playableEpisode(tmdbEpisodeID: 104) != nil, automatic)
+      XCTAssertEqual(candidate.match.requiresManualConfirmation, !automatic)
     }
+    let undated = file("old", season: 4, episode: 1, seriesID: "s")
+    let unknown = EpisodeEvidence(lookups: ["old": .unresolved])
+    let native = ServerEpisodeIndex(serverName: "emby", hasSeries: true, episodes: [undated], evidence: unknown)
+    XCTAssertNil(groups.applying(to: native, hints: .init()).playableEpisode(tmdbEpisodeID: 104))
   }
 
   func testRecoveryCanReplaceOnlyTheCopiesAndSeasonsActuallyChecked() {
@@ -191,6 +199,145 @@ final class EpisodeMatchingTests: XCTestCase {
       XCTAssertEqual(checked.playableEpisode(tmdbEpisodeID: 201)?.id, "known")
       XCTAssertEqual(checked.playableEpisode(tmdbEpisodeID: 105)?.id, files.count == 2 ? nil : "other")
     }
+  }
+
+  func testNativeDatesAllowSingleEmbyCardOnlyWithoutConflictingEvidence() {
+    func allowed(
+      _ date: String?, end: Int? = nil, records: [EpisodeTransferRecord] = [],
+      lookup: EpisodeLookupOutcome? = nil, checking: Bool = false
+    ) -> Bool {
+      let path = "/tv/show/e1.mkv"
+      let item = file("e1", episode: 1, end: end, path: path, premiere: date, seriesID: "s1")
+      var evidence = EpisodeEvidence()
+      evidence.lookups[item.id] = lookup
+      if checking { evidence.checkingFiles.insert(item.id) }
+      let index = ServerEpisodeIndex(
+        serverName: "emby", hasSeries: true, episodes: [item], lists: lists, records: records, evidence: evidence)
+      return index.uncertainEpisodes(tmdbEpisodeID: 101).first?.match.acceptsCardPlayback == true
+    }
+    XCTAssertTrue(allowed("2025-01-02"))
+    XCTAssertFalse(allowed("2024-12-29"))
+    XCTAssertFalse(allowed(nil))
+    XCTAssertFalse(allowed("2025-01-01", end: 2))
+    XCTAssertTrue(allowed("2025-01-01", lookup: .unresolved))
+    XCTAssertFalse(allowed("2025-01-01", lookup: .unresolved, checking: true))
+    for lookup in [EpisodeLookupOutcome.ambiguous, .conflicting] {
+      XCTAssertFalse(allowed("2025-01-01", lookup: lookup))
+    }
+    XCTAssertFalse(allowed("2025-01-01", records: [
+      record("/tv/show/e1.mkv", episodes: "E01"), record("/tv/show/e1.mkv", episodes: "E02")
+    ]))
+  }
+
+  func testSeasonDatesBridgeAMissingDateOnlyWithIndependentEvidenceInTheSameCopy() {
+    let dates = ["2026-04-01", "2026-04-08", "2026-04-15", "2026-04-22"]
+    func resolve(
+      _ days: [String], rival: String? = "2021-04-01", last: String? = nil, broken: Bool = false,
+      calendar: [String]? = nil
+    ) -> ServerEpisodeIndex {
+      let items = days.enumerated().map {
+        file("e\($0.offset)", season: 4, episode: $0.offset + 1, premiere: $0.element, seriesID: "s1")
+      } + [file("missing", season: 4, episode: 4, premiere: last, seriesID: "s1"),
+           file("other", season: 4, episode: 4, seriesID: "s2")]
+      let native = ServerEpisodeIndex(serverName: "mp", hasSeries: true, episodes: items, permitsNumberPlayback: true)
+      var groups = EpisodeGroupRecovery()
+      let list = (calendar ?? dates).enumerated().map {
+        TmdbEpisode(id: 401 + $0.offset, episodeNumber: $0.offset + 1, airDate: $0.element)
+      }
+      groups.include(group: "split", season: 4, list: list, count: 4)
+      groups.include(group: "old", season: 4, list: (1...4).map {
+        TmdbEpisode(id: 500 + $0, episodeNumber: $0, airDate: rival)
+      }, count: broken ? 5 : 4)
+      return groups.applying(to: native, hints: .init())
+    }
+    let days = Array(dates.prefix(3))
+    let result = resolve(days)
+    XCTAssertEqual(result.numberMatches["missing"]?[404]?.acceptsCardPlayback, true)
+    XCTAssertEqual(result.numberMatches["missing"]?[404]?.airDate, .unknown)
+    XCTAssertEqual(result.playableEpisode(tmdbEpisodeID: 404)?.id, "missing")
+    XCTAssertNil(result.numberMatches["other"])
+    XCTAssertFalse(result.uncertainEpisodes(tmdbEpisodeID: 504).contains { $0.item.id == "missing" })
+    XCTAssertNil(resolve(Array(days.prefix(2))).numberMatches["missing"])
+    XCTAssertNil(resolve(days, rival: nil).numberMatches["missing"])
+    XCTAssertNil(resolve(days, last: "2023-04-22").numberMatches["missing"])
+    XCTAssertNil(resolve(days, broken: true).numberMatches["missing"])
+    XCTAssertEqual(resolve(days, last: "  ").numberMatches["missing"]?[404]?.recovery, .dated)
+    let consecutive = ["2026-04-01", "2026-04-02", "2026-04-03", "2026-04-04"]
+    XCTAssertNil(resolve(Array(repeating: "2026-04-02", count: 3), calendar: consecutive).numberMatches["missing"])
+    XCTAssertNil(resolve(Array(consecutive.prefix(3)), calendar: Array(repeating: "2026-04-02", count: 4)).numberMatches["missing"])
+  }
+
+  func testMultipleOrdersRequireOnePositiveDateAndEveryCompetitorRuledOut() {
+    let native = ServerEpisodeIndex(serverName: "mp", hasSeries: true, episodes: [
+      file("f", season: 4, episode: 1, premiere: "2025-01-04", seriesID: "show")
+    ], permitsNumberPlayback: true)
+    var groups = EpisodeGroupRecovery()
+    groups.include(group: "old", season: 4, list: [TmdbEpisode(id: 201, episodeNumber: 1, airDate: "2021-01-04")], count: 1)
+    groups.include(group: "split", season: 4, list: groupSeason1, count: 2)
+    let resolved = groups.applying(to: native, hints: .init())
+    XCTAssertEqual(resolved.playableEpisode(tmdbEpisodeID: 104)?.id, "f")
+    XCTAssertTrue(resolved.uncertainEpisodes(tmdbEpisodeID: 201).isEmpty)
+    XCTAssertEqual(resolved.numberMatches["f"]?[104]?.recovery, .dated)
+
+    func assertManual(_ index: ServerEpisodeIndex, line: UInt = #line) {
+      XCTAssertNil(index.numberMatches["f"], line: line)
+      for id in [104, 201] {
+        XCTAssertEqual(index.uncertainEpisodes(tmdbEpisodeID: id).first?.match.recovery, .ambiguous, line: line)
+      }
+    }
+    assertManual(groups.applying(to: native, hints: .init(), manual: true))
+    assertManual(groups.applying(to: native, hints: .init(), unverified: [4]))
+    for otherDate: String? in [nil, "bad", "2025-01-05"] {
+      var competing = groups
+      competing.include(group: "extra", season: 4, list: [TmdbEpisode(id: 201, episodeNumber: 1, airDate: otherDate)], count: 1)
+      assertManual(competing.applying(to: native, hints: .init()))
+    }
+    var missing = groups
+    missing.include(group: "empty", season: 4, list: [], count: 1)
+    let partial = missing.applying(to: native, hints: .init())
+    XCTAssertEqual(partial.numberMatches["f"]?[104]?.recovery, .dated)
+    XCTAssertTrue(partial.uncertainEpisodes(tmdbEpisodeID: 201).isEmpty)
+    XCTAssertTrue(partial.recoveryFailures.contains(4), "允许起播不代表能判定其他集缺失")
+    assertManual(missing.applying(to: native, hints: .init(), unverified: [4]))
+    var knownConflict = native
+    knownConflict.previousRecoveryIDs["f"] = [104, 201]
+    assertManual(missing.applying(to: knownConflict, hints: .init()))
+    var inconsistent = groups
+    inconsistent.include(group: "extra", season: 4, list: [TmdbEpisode(id: 104, episodeNumber: 1, airDate: "2021-01-01")], count: 1)
+    assertManual(inconsistent.applying(to: native, hints: .init()))
+  }
+
+  func testFailedGroupCannotWinOrHideAnotherPositiveDate() {
+    let native = ServerEpisodeIndex(serverName: "mp", hasSeries: true, episodes: [
+      file("f", season: 4, episode: 1, premiere: "2025-01-04", seriesID: "show")
+    ], permitsNumberPlayback: true)
+    for rival: String? in [nil, "2021-01-01", "2025-01-04"] {
+      var groups = EpisodeGroupRecovery()
+      groups.include(group: "split", season: 4, list: groupSeason1, count: 2)
+      // 分集表与季表长度不符，仍可显示手选文件，但不能据此授予自动播放许可。
+      groups.include(group: "other", season: 4, list: [TmdbEpisode(id: 201, episodeNumber: 1, airDate: rival)], count: 2)
+      let row = groups.applying(to: native, hints: .init())
+      XCTAssertEqual(row.numberMatches["f"]?[104]?.acceptsCardPlayback == true, rival != "2025-01-04")
+      XCTAssertNil(row.playableEpisode(tmdbEpisodeID: 201))
+    }
+  }
+
+  func testOnlyAnchorsInTheSameCopyCanEliminateACompetingOrder() {
+    let native = ServerEpisodeIndex(serverName: "mp", hasSeries: true, episodes: [
+      file("known", season: 4, episode: 1, tmdb: 104, seriesID: "a"),
+      file("a2", season: 4, episode: 2, premiere: "2025-01-05", seriesID: "a"),
+      file("b2", season: 4, episode: 2, premiere: "2025-01-05", seriesID: "b")
+    ], permitsNumberPlayback: true)
+    var groups = EpisodeGroupRecovery()
+    groups.include(group: "split", season: 4, list: groupSeason1, count: 2)
+    groups.include(group: "other", season: 4, list: [
+      TmdbEpisode(id: 201, episodeNumber: 1), TmdbEpisode(id: 202, episodeNumber: 2, airDate: "2025-01-05")
+    ], count: 2)
+    let result = groups.applying(to: native, hints: .init())
+    XCTAssertEqual(result.numberMatches["a2"]?[105]?.recovery, .dated)
+    XCTAssertNil(result.numberMatches["b2"])
+    XCTAssertEqual(result.uncertainEpisodes(tmdbEpisodeID: 202).map(\.item.id), ["b2"])
+    XCTAssertEqual(result.playableEpisode(tmdbEpisodeID: 104)?.id, "known")
   }
 
   func testDifferentTranslationsDoNotEstablishOrDisproveARecoveredNumber() throws {

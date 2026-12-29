@@ -2410,7 +2410,7 @@ struct SystemView: View {
       guard apiService.accountData.hasPreferenceAccount else { return "账号信息恢复后才能清除。" }
       return "清除选轨、选版、首选文件、上次播放的电影文件和剧集服务器、画面比例和各部剧的片头片尾记忆。播放进度和各项预设会保留。播放记忆仅保存在本机，存储空间不足时可能被系统清理。"
     case .moviePilotOnly:
-      return "不直连媒体服务器，有多个版本的影片无法播放。更改后请重启 App。"
+      return "由 MoviePilot 提供播放信息，跳过 Emby 专用连接。视频可能从媒体服务器或 STRM 直链播放，也可能经 MoviePilot 中转。更改后请重启 App。"
     case .memoryOptimizationMode(.automatic):
       return "能在应用内播放时关闭，其他情况下开启。"
     case .memoryOptimizationMode(.disabled):

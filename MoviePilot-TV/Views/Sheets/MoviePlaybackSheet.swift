@@ -26,8 +26,7 @@ struct MoviePlaybackPanel {
   var canPlay: Bool {
     guard phase != .refreshing else { return false }
     if let current {
-      if current.isReadingDetails && selections[current.id]?.pick != nil { return false }
-      return current.playbackRestriction == nil
+      return !current.isReadingDetails || selections[current.id]?.pick == nil
     }
     return chosen == nil && !noFiles
   }
@@ -52,7 +51,7 @@ struct MoviePlaybackPanel {
     isRefreshing || (!isLoading && !phase.isReading && (unreadMessage != nil || needsReselection || missingPreferred != nil))
   }
   var selection: EpisodeFileSelection? {
-    guard let current, !current.isReadingDetails, current.playbackRestriction == nil else { return nil }
+    guard let current, !current.isReadingDetails else { return nil }
     return selections[current.id]
   }
   var choice: MoviePlaybackSheet.Choice? {
@@ -119,7 +118,7 @@ struct MoviePlaybackPanel {
     preferred = list.preferred
     if chosen != nil, let current { chosen = current.file }
     var updated: [ServerFileRef: EpisodeFileSelection] = [:]
-    for option in options where option.playbackRestriction == nil {
+    for option in options {
       let draft = previous.contains { $0.file.matches(option.file) } ? selections[option.id] : nil
       if option.isReadingDetails || draft?.details == option.details {
         updated[option.id] = draft
@@ -263,8 +262,7 @@ struct MoviePlaybackSheet: View {
       VStack(spacing: 20) {
         SheetActionButton(
           title: current?.file.watchState.resumes ?? resumes ? "继续播放" : "播放", systemImage: AppSymbol.play,
-          loadingTitle: "", isLoading: false, isDisabled: !panel.canPlay,
-          closesSheet: !panel.searching && current?.playbackRestriction != nil && options.count == 1, focus: $focusesPlay
+          loadingTitle: "", isLoading: false, isDisabled: !panel.canPlay, focus: $focusesPlay
         ) {
           guard panel.canPlay else { return }
           onPlay(panel.choice)
@@ -304,9 +302,6 @@ struct MoviePlaybackSheet: View {
           pending = PreferenceChange(option: nil, previous: panel.preferred)
         }
         .applySheetStyles()
-      }
-      if let restriction = current?.playbackRestriction {
-        Text(restriction).font(.caption)
       }
       if let problem {
         Text(problem).font(.caption).foregroundStyle(.secondary)

@@ -1055,13 +1055,15 @@ final class AetherPlayer {
         } else {
           switch payload.media {
           case .url(let url, _):
-            if !url.isFileURL, payload.checksSTRMRedirects || self?.routeCredentials != nil || !options.httpHeaders.isEmpty {
+            if !url.isFileURL, payload.checksSTRMRedirects || self?.routeCredentials != nil
+              || !options.httpHeaders.isEmpty || !payload.otherVersionSizes.isEmpty {
               // 切到副标题会移除正片的选轨来源，盘内重开仍须识别无后缀镜像。
               let probeDisc = payload.discTitle != nil || ServerMediaSource.discImageFormat(selection.source?.container) != nil
                 || ServerMediaSource.discImageFormat(url.pathExtension) != nil
               self?.active.videoReader = ProtectedVideoReader(
                 url: url, headers: options.httpHeaders, cookieVault: self?.routeCredentials?.requestCookieVault,
-                probeDisc: probeDisc, sharedByteLimit: options.sharesSourceBytes ? (options.sourceByteStoreMemoryBytes ?? 0) : 0,
+                probeDisc: probeDisc, otherVersionSizes: payload.otherVersionSizes,
+                sharedByteLimit: options.sharesSourceBytes ? (options.sourceByteStoreMemoryBytes ?? 0) : 0,
                 boundsInitialFetch: options.boundsResumedHeadFetch && (startTime ?? 0) > 0
                   && !options.isLive && !options.heldSourceConnection,
                 strmPolicy: payload.checksSTRMRedirects ? options.sourceOpenPolicy : nil,

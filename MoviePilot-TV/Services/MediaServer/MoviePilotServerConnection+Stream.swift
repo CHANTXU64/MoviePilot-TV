@@ -75,7 +75,8 @@ extension MoviePilotServerConnection {
         ? [MoviePilotStreamInfo.Route(kind: "mp_proxy", url: info.content_url, priority: 100, requires_same_origin_auth: true, headers: nil)]
         : raw.compactMap(\.value)
       var seen = Set<URL>()
-      return try candidates.sorted { ($0.priority ?? 100) < ($1.priority ?? 100) }.compactMap { route in
+      var conflictingSource = false
+      let routes: [PlaybackRoute] = try candidates.sorted { ($0.priority ?? 100) < ($1.priority ?? 100) }.compactMap { route in
         let url: URL
         var headers: [String: String] = [:]
         var credentials: PlaybackRoute.CredentialFactory?
@@ -83,8 +84,7 @@ extension MoviePilotServerConnection {
         switch route.kind {
         case "mp_proxy":
           kind = .moviePilotProxy
-          // 外部服务的代理可能回退到其他文件。本地库会严格按 media_source_id 选版。
-          guard !multi || target.isMoviePilotLocal, !hls, route.requires_same_origin_auth == true else { return nil }
+          guard !multi || version.uniqueSourceID != nil, !hls, route.requires_same_origin_auth == true else { return nil }
           var params: [String: String] = [:]
           if !target.isMoviePilotLocal {
             params["media_source_id"] = version.uniqueSourceID
@@ -98,17 +98,17 @@ extension MoviePilotServerConnection {
           url = direct
           if route.kind == "strm_direct" {
             kind = .strmDirect
-            guard !target.proxyOnly, !multi, route.headers?.isEmpty != false else { return nil }
+            guard !multi, route.headers?.isEmpty != false else { return nil }
           } else {
             kind = .mediaServer
             let match = sourceMatch(url)
             if multi {
+              if match == .conflicts { conflictingSource = true }
               guard match == .matches else { return nil }
             } else if match == .conflicts {
               // 文件被替换后 MP 仍可回显请求编号，并让代理退回新文件。旧详情里的唯一版本也须重新核对。
               throw StaleSource()
             }
-            guard !target.proxyOnly else { return nil }
             // 只接受已知的服务器认证头及公开的客户端标识。
             let allowed: Set<String> = [
               "authorization", "x-emby-token", "x-emby-authorization", "x-mediabrowser-token",
@@ -130,6 +130,41 @@ extension MoviePilotServerConnection {
           kind: kind, payload: PlaybackPayload(media: .url(url), headers: headers),
           makeCredentials: credentials, sourceDescription: sourceDescription(kind))
       }
+      guard multi, !target.isMoviePilotLocal else { return routes }
+      // 同一清单中可单独核实的直连优先。若有任何一条明确指错版本，保留其余正确的直连，但不信代理回显。
+      let verified = routes.filter { $0.kind == .mediaServer }
+      if conflictingSource {
+        guard !verified.isEmpty else { throw StaleSource() }
+        return verified
+      }
+      return verified + routes.filter { $0.kind == .moviePilotProxy }
+    }
+
+    /// 代理可能回退到默认文件。只有完整字节数明确指向其他版本时才拒绝播放。
+    private func otherVersionSizes(recheck: Bool) async throws -> Set<Int64> {
+      guard let id = version.uniqueSourceID else { throw StaleSource() }
+      // STRM 的大小可能来自指针文件，不能用它认定视频版本。
+      func size(_ bytes: Int64?, remote: Bool, container: String?) -> Int64? {
+        guard let bytes, bytes > 0, !remote, container?.lowercased() != "strm" else { return nil }
+        return bytes
+      }
+      let sources: [(id: String, size: Int64?)]
+      if recheck {
+        guard let detail = try await client.detail(version.firstFileID, forceRefresh: true),
+          let current = detail.item(partSourceID: version.item.partMediaSourceID, partSeconds: version.item.runtimeSeconds),
+          current.hasFile, current.kind == version.item.kind, version.item.admitsDetail(current),
+          let files = detail.media_sources else { throw StaleSource() }
+        sources = files.map { ($0.id, size($0.size, remote: $0.direct_url?.nilIfBlank != nil, container: $0.container)) }
+      } else {
+        sources = version.sources.map { ($0.id, size($0.fileSize, remote: $0.isRemote, container: $0.container)) }
+      }
+      let unique = PlaybackVersionPolicy.UniqueIDs(ids: sources.map(\.id))
+      guard let selected = unique[id] else { throw StaleSource() }
+      guard let chosenSize = sources[selected].size else { return [] }
+      return Set(sources.compactMap { source in
+        guard unique[source.id] != nil, source.size != chosenSize else { return nil }
+        return source.size
+      })
     }
 
     /// 只有代理路由经过 MoviePilot，其余由电视直接连到媒体服务器或 STRM 里写的地址。
@@ -200,9 +235,6 @@ extension MoviePilotServerConnection {
         info.server_type == nil || info.server_type?.lowercased() == type, info.media_type == nil || info.media_type == "video"
       else { throw PlaybackError.notFound }
       if let id = version.uniqueSourceID, id != info.media_source_id { throw StaleSource() }
-      if let restriction = target.playbackRestriction(sourceCount: version.sources.count) {
-        throw PlaybackError.server(restriction)
-      }
       var candidates = try routes()
       guard !candidates.isEmpty else {
         if version.sources.count > 1 {
@@ -212,8 +244,14 @@ extension MoviePilotServerConnection {
           }
           throw StaleSource()
         }
-        if target.proxyOnly { throw PlaybackError.server("本次没有可用的 MoviePilot 中转地址") }
         throw PlaybackError.server("本次媒体流不可用")
+      }
+      if !target.isMoviePilotLocal, version.sources.count > 1, candidates.contains(where: { $0.kind == .moviePilotProxy }) {
+        // 直连地址已核实版本时，备用代理沿用选版时的同一份详情。
+        let sizes = try await otherVersionSizes(recheck: candidates.first?.kind == .moviePilotProxy)
+        for i in candidates.indices where candidates[i].kind == .moviePilotProxy {
+          candidates[i].payload.otherVersionSizes = sizes
+        }
       }
       var result = version
       let external = sidecars()

@@ -83,6 +83,7 @@ final class PlaybackSession: Identifiable {
   private var explainedProgress: (target: PlaybackReportingIdentity, message: String)?
   /// 播放器内的进度、换版和分段读取提示。
   var onNotice: ((String) -> Void)?
+  var bindingNotice: ((any MediaServerConnection) -> String?)?
   /// 首帧前自动换上的版本已就绪，播放界面要重新准备并起播。手动换版仍走原来的 completion。
   var onAutomaticItemReplaced: (() -> Void)?
   /// 仅在正片确认播放后记住实际文件。准备、换源和花絮都不触发。
@@ -187,12 +188,8 @@ final class PlaybackSession: Identifiable {
 
   init(
     prepared: PreparedPlayback, startPosition: Double, reporter: PlaybackReporter,
-    trackStore: TrackMemoryStore, versionStore: PlaybackVersionStore = .disabled, startup: PlaybackStartup,
-    progressExplained: Bool = false
+    trackStore: TrackMemoryStore, versionStore: PlaybackVersionStore = .disabled, startup: PlaybackStartup
   ) {
-    if progressExplained, let message = prepared.stream.progressNotice {
-      explainedProgress = (prepared.connection.reportingIdentity, message)
-    }
     self.trackStore = trackStore
     self.versionStore = prepared.isManualOnly ? .disabled : versionStore
     self.startup = startup
@@ -729,6 +726,9 @@ final class PlaybackSession: Identifiable {
   private func observeProgressNotices() {
     guard isItemLoaded, progressNoticeObservation == nil, !mainProgress.isExtraVersion,
       !mainProgress.isAwayFromMainTitle else { return }
+    if prepared.stream.capabilities.contains(.writesProgress), let message = bindingNotice?(prepared.connection) {
+      onNotice?(message)
+    }
     let target = prepared.connection.reportingIdentity
     progressNoticeObservation = prepared.stream.progressNotices.sink { [weak self] message in
       guard let self, self.scope.isActive, self.isItemLoaded, !self.isStopped else { return }
