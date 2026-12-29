@@ -32,8 +32,10 @@ extension PlaybackServerPool {
       }) {
       case .success(let page):
         result.hasMore = page.hasMore
+        if page.hasMore { result.checkedIDs = Set(page.items.map(\.id)) }
         result.items = page.items.filter { accepts($0, strict: true) }
       case .failure(let error):
+        result.checkedIDs = []
         result.failures.append(error)
       }
       if result.hasMore {
@@ -43,7 +45,9 @@ extension PlaybackServerPool {
             try await self.additionalCopies(
               missing, matching: expected, on: connection, includingMediaSources: includingMediaSources, verifyCopy: verifyCopy)
           }) {
-          case .success(let items): result.items += items
+          case .success(let items):
+            result.checkedIDs?.formUnion(missing)
+            result.items += items
           case .failure(let error): result.failures.append(error)
           }
         }
@@ -52,8 +56,9 @@ extension PlaybackServerPool {
     if let originalID, let strictness, result.items.isEmpty || includeOriginal,
       !result.items.contains(where: { $0.id == originalID }) {
       switch try await recovering({ try await connection.item(id: originalID, timeout: MediaServerHTTP.quickTimeout) }) {
-      case .success(let item?) where accepts(item, strict: strictness): result.items.append(item)
-      case .success: break
+      case .success(let item):
+        result.checkedIDs?.insert(originalID)
+        if let item, accepts(item, strict: strictness) { result.items.append(item) }
       case .failure(let error): result.failures.append(error)
       }
     }

@@ -519,26 +519,75 @@ final class EpisodeFileSelectionTests: XCTestCase {
     XCTAssertEqual(fresh.selection?.pick, pick)
   }
 
+  func testPanelObjectsReleaseOnMainActor() {
+    weak var address: EmbyClient.AddressProbe?
+    weak var panel: EpisodePanelRead?
+    weak var file: EpisodePanelFile?
+    autoreleasepool {
+      let probe = EmbyClient.AddressProbe()
+      let read = EpisodePanelRead(PlaybackPanelRead(timeout: .seconds(30)))
+      let loaded = EpisodePanelFile(.init(episode: 101, candidate: nil, availability: .playable(server: "emby")))
+      address = probe
+      panel = read
+      file = loaded
+      XCTAssertTrue(probe.claim())
+      XCTAssertFalse(probe.claim())
+      XCTAssertEqual(panel?.listing.flightGroup, read.listing.flightGroup)
+      XCTAssertEqual(file?.request, loaded.request)
+    }
+    XCTAssertNil(address)
+    XCTAssertNil(panel)
+    XCTAssertNil(file)
+  }
+
   func testEvidenceUpdatesKeepDeadlineWhileLookingUpFilesOrTracks() async {
     func begin() -> PlaybackPanelRead { PlaybackPanelRead(timeout: .seconds(30)) }
-    let panel = EpisodePanelRead(begin())
-    let first = panel.listing
+    let first = begin()
+    let panel = EpisodePanelRead(first)
     for state in [PlaybackPanelLoad.refreshing, .reading(retry: true), .reading(retry: false)] {
-      let updated = panel.updating(state, begin: begin)
-      XCTAssertEqual(updated.listing.deadline, first.deadline)
-      XCTAssertEqual(updated.tracks.flightGroup, first.flightGroup)
+      panel.update(state, begin: begin)
+      XCTAssertEqual(panel.listing.deadline, first.deadline)
     }
-    panel.tracks = begin()
-    XCTAssertNotEqual(panel.tracks.flightGroup, first.flightGroup)
     _ = await panel.details { active in
-      let updated = panel.updating(.ready, begin: begin)
-      XCTAssertEqual(updated.listing.flightGroup, first.flightGroup)
-      XCTAssertEqual(updated.tracks.flightGroup, active.flightGroup)
+      panel.update(.ready, begin: begin)
+      XCTAssertEqual(panel.listing.flightGroup, first.flightGroup)
+      XCTAssertEqual(active.flightGroup, first.flightGroup)
       return nil
     }
-    let next = panel.updating(.ready, begin: begin)
-    XCTAssertNotEqual(next.listing.flightGroup, first.flightGroup)
-    XCTAssertEqual(next.listing.flightGroup, next.tracks.flightGroup)
+    panel.update(.ready, begin: begin)
+    XCTAssertNotEqual(panel.listing.flightGroup, first.flightGroup)
+  }
+
+  func testUpdatingExpiredListingDoesNotInterruptSelectedTracks() async {
+    let panel = EpisodePanelRead(PlaybackPanelRead(timeout: .zero))
+    let selected = PlaybackPanelRead(timeout: .seconds(30))
+    panel.selectedTracks = selected
+    let fresh = PlaybackPanelRead(timeout: .seconds(30))
+    _ = await panel.details { active in
+      XCTAssertEqual(panel.listing.remaining, .zero)
+      panel.update(.ready) { fresh }
+      XCTAssertEqual(panel.listing.flightGroup, fresh.flightGroup)
+      XCTAssertGreaterThan(panel.listing.remaining, .zero)
+      XCTAssertEqual(active.flightGroup, selected.flightGroup)
+      XCTAssertEqual(panel.selectedTracks?.deadline, selected.deadline)
+      return nil
+    }
+    XCTAssertNil(panel.selectedTracks)
+    _ = await panel.details { active in
+      XCTAssertEqual(active.flightGroup, fresh.flightGroup)
+      return nil
+    }
+  }
+
+  func testSwitchingFilesDoesNotClearTheNewerTrackDeadline() async {
+    let panel = EpisodePanelRead(PlaybackPanelRead(timeout: .zero))
+    panel.selectedTracks = PlaybackPanelRead(timeout: .seconds(30))
+    let newer = PlaybackPanelRead(timeout: .seconds(30))
+    _ = await panel.details { _ in
+      panel.selectedTracks = newer
+      return nil
+    }
+    XCTAssertEqual(panel.selectedTracks?.flightGroup, newer.flightGroup)
   }
 
   func testReloadKeepsRetryUntilAllFilesFinishAndPartFailuresBelongToOneEpisode() {
@@ -663,6 +712,20 @@ final class EpisodeFileSelectionTests: XCTestCase {
     XCTAssertEqual(short, 1, "正文不画焦点高亮，放得下时还接焦点，焦点移上去就像消失了")
     let long = try await focusStops(overview: String(repeating: "很长的简介。", count: 300))
     XCTAssertGreaterThan(long, 1, "放不下时要能停在正文上往下翻")
+  }
+
+  func testEarlierSeasonRetryDoesNotAddAButtonDuringNewEpisodeTrackLoad() async throws {
+    let (hold, release) = AsyncStream<Void>.makeStream()
+    defer { release.finish() }
+    let sheet = EpisodeActionSheet(
+      episode: MoviePilotEpisode(TmdbEpisode(id: 102, episodeNumber: 2), season: 1, index: 1), seriesTitle: "剧名",
+      entry: EpisodeEntry(availability: .playable(server: "emby")), isCancellingTrial: false,
+      retry: 1, candidates: [], loadFile: { _ in
+        for await _ in hold { break }
+        return nil
+      }, onRemember: { _ in }, onAction: { _, _ in })
+    let stops = try await focusStops(in: sheet)
+    XCTAssertEqual(stops, 1, "只应有播放按钮，上一集重读过不应让本集多出读取中按钮")
   }
 
   func testUnavailableTrialStillTakesFocus() async throws {

@@ -3,6 +3,8 @@ import SwiftUI
 /// 面板每次选文件都有独立的版本和轨道。切走后，即使旧菜单或请求仍在运行，也只能更改旧的选择。
 @MainActor @Observable
 final class EpisodePanelFile {
+  nonisolated deinit {}
+
   struct Request: Equatable {
     let episode: Int?
     let candidate: EpisodeFileCandidate?
@@ -143,6 +145,8 @@ struct EpisodeActionSheet: View {
 
   @FocusState private var focusedButton: Int?
   @State private var file: EpisodePanelFile?
+  /// 只延续本面板按下重读后、清单已返回但对应轨道仍未就绪的加载状态。
+  @State private var pendingTrackRetry: Int?
   @State private var chosen: EpisodeFileCandidate?
   @State private var pending: EpisodeFileCandidate?
   @State private var saving: EpisodeFileCandidate?
@@ -177,7 +181,7 @@ struct EpisodeActionSheet: View {
   private var fileRequest: EpisodePanelFile.Request? { presentation.request }
   private var activeFile: EpisodeFileSelection? { presentation.active }
   private var readingRetry: Bool {
-    load.isRetrying || (retry > 0 && fileRequest?.retry == retry && activeFile == nil && fileProblem == nil)
+    load.isRetrying || (pendingTrackRetry == retry && fileRequest?.retry == retry && activeFile == nil && fileProblem == nil)
   }
 
   private var fileProblem: String? {
@@ -220,6 +224,10 @@ struct EpisodeActionSheet: View {
       let next = EpisodePanelFile(request)
       file = next
       await next.load(preserving: previous, using: loadFile)
+      if !Task.isCancelled, pendingTrackRetry == request.retry { pendingTrackRetry = nil }
+    }
+    .onChange(of: load) { _, state in
+      if state == .ready, fileRequest?.retry != pendingTrackRetry { pendingTrackRetry = nil }
     }
     .alert(pending?.remembered == true ? "不再优先播放这个文件？" : "以后优先播放这个文件？",
            isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
@@ -318,6 +326,7 @@ struct EpisodeActionSheet: View {
       ForEach(options) { option in
         Button {
           guard let next = candidates.first(where: { $0.id == option.value }), next.id != current?.id else { return }
+          pendingTrackRetry = nil
           file = nil
           problem = nil
           awaitingUpdate = nil
@@ -486,6 +495,7 @@ struct EpisodeActionSheet: View {
         return
       }
       guard button != .play || canPlay else { return }
+      if button == .recheck { pendingTrackRetry = retry + 1 }
       onAction(button, presentation.choice)
     }
     // 用不了的按钮仍能聚焦，没聚焦时调暗。

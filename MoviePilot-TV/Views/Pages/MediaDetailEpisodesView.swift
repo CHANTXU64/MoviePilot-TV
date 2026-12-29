@@ -1206,7 +1206,7 @@ private struct EpisodeBrowser: View {
   private func reloadAvailability() {
     if let panelEpisode, let read = panelRead {
       let load = currentAvailability(season: panelEpisode.seasonNumber)?.load
-      panelRead = read.updating(load) { apiService.sessionScope.playbackCoordinator.beginPanelRead() }
+      read.update(load) { apiService.sessionScope.playbackCoordinator.beginPanelRead() }
     }
     group.availabilityUpdates += 1
   }
@@ -1238,7 +1238,7 @@ private struct EpisodeBrowser: View {
       pendingFiles: availability?.pendingFiles ?? .init(),
       incompleteServers: availability?.issues.servers(for: episode.tmdbEpisodeID) ?? [], retry: availability?.retry ?? 0,
       candidates: candidates, episodeNumbers: numbers,
-      onSelectFile: { panelRead?.tracks = apiService.sessionScope.playbackCoordinator.beginPanelRead() },
+      onSelectFile: { panelRead?.selectedTracks = apiService.sessionScope.playbackCoordinator.beginPanelRead() },
       loadFile: { file in
         guard let panelRead, let playback, let context = playbackContext(playback) else { return nil }
         return await panelRead.details { read in

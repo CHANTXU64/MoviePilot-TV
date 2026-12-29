@@ -63,6 +63,8 @@ nonisolated struct ServerEpisodeRead: Sendable {
 nonisolated struct ServerItemSearch: Sendable {
   var items: [ServerMediaItem] = []
   var hasMore = false
+  /// 搜索失败或分页未读全时，只能确认本次查过的条目。nil 表示清单完整。
+  var checkedIDs: Set<String>?
   var failures: [Error] = []
   var incomplete: Bool { hasMore || !failures.isEmpty }
 }

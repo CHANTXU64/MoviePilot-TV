@@ -59,6 +59,8 @@ struct EmbyClient {
   var panelRead: PlaybackPanelRead?
   /// 只给本次连接副本首次定位用，后续请求共享面板的剩余时间。
   @MainActor final class AddressProbe {
+    nonisolated deinit {}
+
     private var checked = false
     func claim() -> Bool {
       defer { checked = true }

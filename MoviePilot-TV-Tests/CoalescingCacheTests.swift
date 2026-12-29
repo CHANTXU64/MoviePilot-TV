@@ -165,8 +165,9 @@ final class CoalescingCacheTests: XCTestCase {
       return Set(1...21)
     }
     let first = try await cards.value
-    XCTAssertEqual(first, Set(1...20))
-    XCTAssertTrue(queue.contains(21))
+    // 卡片若在补查开始后恢复执行，会沿取代链拿到同一份完整清单。
+    XCTAssertTrue(first == Set(1...20) || first == Set(1...21))
+    XCTAssertEqual(queue, Set(1...21))
     XCTAssertEqual(reads, 1)
     XCTAssertEqual(cache.cachedValue(for: "series"), queue)
   }

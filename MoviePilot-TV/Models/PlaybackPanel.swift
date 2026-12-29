@@ -58,25 +58,34 @@ nonisolated struct EpisodeReadIssues: Equatable, Sendable {
 /// 同一次查找中的后台证据更新复用原截止时间。切换文件只给新轨道独立的读取时间。
 @MainActor
 final class EpisodePanelRead {
-  let listing: PlaybackPanelRead
-  var tracks: PlaybackPanelRead
-  private var activeReads = 0
+  nonisolated deinit {}
+
+  private(set) var listing: PlaybackPanelRead
+  var selectedTracks: PlaybackPanelRead?
+  private var sharedReads = 0
 
   init(_ read: PlaybackPanelRead) {
     listing = read
-    tracks = read
   }
 
-  func updating(_ load: PlaybackPanelLoad?, begin: () -> PlaybackPanelRead) -> EpisodePanelRead {
-    if load?.isReading == true || load?.blocksControls == true || activeReads > 0 { return self }
-    return EpisodePanelRead(begin())
+  func update(_ load: PlaybackPanelLoad?, begin: () -> PlaybackPanelRead) {
+    guard load?.isReading != true, load?.blocksControls != true else { return }
+    // 默认轨道尚未读完时仍是原来那一轮。手选文件的轨道有自己的时限，不占用清单的时间。
+    guard sharedReads == 0 || selectedTracks != nil else { return }
+    listing = begin()
   }
 
   func details(
     using read: (PlaybackPanelRead) async -> EpisodeFileDetails?
   ) async -> EpisodeFileDetails? {
-    activeReads += 1
-    defer { activeReads -= 1 }
-    return await read(tracks)
+    if let selectedTracks {
+      defer {
+        if self.selectedTracks?.flightGroup == selectedTracks.flightGroup { self.selectedTracks = nil }
+      }
+      return await read(selectedTracks)
+    }
+    sharedReads += 1
+    defer { sharedReads -= 1 }
+    return await read(listing)
   }
 }

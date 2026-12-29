@@ -1989,17 +1989,15 @@ final class EpisodeResolver {
       }
       return known
     }
-    let result = try await serverPool.libraryCopies(
+    var result = try await serverPool.libraryCopies(
       matching: context.expected, on: connection, originalID: original?.itemID,
       strictness: policy.strictness(on: connection.serverName, owner: original?.server, expected: context.expected),
       includeOriginal: true, knownIDs: knownCopies, verifyCopy: { context.verifiesCopy($0) == true })
-    var failures = result.failures
-    var series = result.items
     if result.hasMore, connection.panelRead != nil {
-      failures.append(PlaybackError.episodeUnavailable("未能读全整剧副本，请重新读取"))
+      result.failures.append(PlaybackError.episodeUnavailable("未能读全整剧副本，请重新读取"))
     }
     if !disputedCopies.isEmpty, let server = serverPool.currentServer(named: connection.serverName) {
-      for copy in Set(series.map(\.id)) {
+      for copy in Set(result.items.map(\.id)) {
         let key = DisputedCopy(destination: server.destination, series: context.tmdbID, copy: copy)
         guard disputedCopies.contains(key) else { continue }
         do {
@@ -2013,17 +2011,17 @@ final class EpisodeResolver {
             disputedCopies.remove(key)
           } else {
             // 已确定是另一部剧，不影响其他有效副本的完整度和续播。
-            series.removeAll { $0.id == copy }
+            result.items.removeAll { $0.id == copy }
           }
         } catch {
           try PlaybackServerPool.rethrowIfInterrupted(error)
-          series.removeAll { $0.id == copy }
-          failures.append(error)
+          result.items.removeAll { $0.id == copy }
+          result.failures.append(error)
         }
       }
     }
-    if series.isEmpty, let failure = failures.first { throw failure }
-    return ServerItemSearch(items: series, hasMore: result.hasMore, failures: failures)
+    if result.items.isEmpty, let failure = result.failures.first { throw failure }
+    return result
   }
 
   /// 读一台服务器上这部剧的集：先找出对得上的整剧条目（见 `seriesCopies`），再逐份读集。
@@ -2069,7 +2067,7 @@ final class EpisodeResolver {
   ) async throws -> SeriesRead {
     let result = try await seriesCopies(context, on: connection, policy: policy, playback: true)
     let copies = result.items
-    var coverage = EpisodeCopyCoverage(searched: result.hasMore ? Set(copies.map(\.id)) : nil)
+    var coverage = EpisodeCopyCoverage(searched: result.checkedIDs)
     var episodes: [ServerMediaItem] = []
     var failures: [Error] = []
     var gaps: [ServerEpisodeRead.Gap] = []
