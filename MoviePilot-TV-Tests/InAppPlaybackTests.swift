@@ -33101,6 +33101,68 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(api.sessionScope.mediaCardStatuses.cachedValue(for: key)?.item?.itemID, "new")
   }
 
+  func testEarlyHeaderPlayReplacesStaleCardSeriesResumesRecoveredEpisodeAndAdvances() async throws {
+    let (coordinator, api, streams) = mpPlayback(admin: false, version: "v3.4.0", canExplore: true)
+    _ = try mpSeriesFixture()
+    let card = MediaInfo(tmdb_id: 100, source: "themoviedb", media_id: "100", title: "长风渡", type: "电视剧")
+    let key = try XCTUnwrap(MediaStatusQuery(card))
+    let second = #"{"item_id":"e2","item_type":"Episode","title":"第二集","season_number":1,"episode_number":2,"series_id":"s1","tmdb_id":"12","duration_ms":3600000}"#
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/media/status"] = #"[{"item_id":"old","server":"mp"}]"#
+      $0.browseStatus["mp|detail|old"] = 404
+      $0.browseGates["mp|detail|old"] = gate
+      Self.addResumableFourthSeason(to: &$0, matching: 11)
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(second)]"
+      $0.browse["mp|detail|e2"] = String(second.dropLast()) + #","media_sources":[{"id":"source2"}]}"#
+    }
+    _ = try await api.mediaCardStatus(for: key)
+    XCTAssertEqual(api.sessionScope.mediaCardStatuses.cachedValue(for: key)?.item?.itemID, "old")
+    let model = try mpContinueDetail(
+      api, episodes: Self.twoEpisodeSeason1, info: #"[{"season_number":1,"episode_count":2}]"#)
+    defer { model.cancelForPop(); coordinator.endCurrentSession() }
+    await model.waitForMediaServerCheckForTesting()
+    try await waitUntil {
+      self.mpReads.contains { $0.url.lastPathComponent == "detail" && self.mpQuery($0)["itemid"] == "old" }
+    }
+    let original = try XCTUnwrap(model.inAppPlaybackTarget)
+    guard case .libraryItem("old", _, "mp", _) = original else { return XCTFail("应先复用卡片缓存的旧整剧条目") }
+    XCTAssertFalse(model.isSeriesProgressDecidedForTesting)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/mediaserver/exists" })
+
+    // 在旧条目的 404 返回前按一次播放，后续由同一次播放请求等到新的整剧和观看进度。
+    model.playFromHeader(original)
+    let resolving = try XCTUnwrap(coordinator.resolveTaskForTesting)
+    gate.signal()
+    await resolving.value
+    let session = try XCTUnwrap(coordinator.session, coordinator.failure?.message ?? "换库后首次点击未起播")
+    XCTAssertNil(api.sessionScope.mediaCardStatuses.cachedValue(for: key))
+    XCTAssertEqual(model.episodePlayback?.libraryItem?.itemID, "s1")
+    XCTAssertEqual(session.episode?.context.libraryItem?.itemID, "s1")
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 11)
+    XCTAssertEqual(session.item.id, "alternate")
+    XCTAssertEqual(session.startSeconds, 600)
+    XCTAssertEqual(streams.selected, ["mp|alternate|alt"])
+
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.duration = 3600
+    engine.finishReading(chapters: [])
+    try await waitUntil { screen.queue?.confirmedNextItem?.item.id == "e2" }
+    engine.publishTransport(.ended)
+    try await waitUntil { session.item.id == "e2" }
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 12)
+    XCTAssertEqual(session.episode?.context.libraryItem?.itemID, "s1")
+    XCTAssertEqual(session.startSeconds, 0)
+    XCTAssertEqual(streams.selected, ["mp|alternate|alt", "mp|e2|source2"])
+    let requests = PlaybackURLProtocol.stub.requests()
+    XCTAssertEqual(requests.filter { $0.url.path == "/api/v1/media/status" }.count, 1)
+    XCTAssertEqual(requests.filter { $0.url.path == "/api/v1/mediaserver/exists" }.count, 1)
+    assertNoAdministrativePlaybackRequests()
+  }
+
   func testMissingCardSeriesRefreshesEpisodeSourceOnlyOnce() async throws {
     enableInAppPlaybackPreferenceForTest()
     for replacement in ["new", "old"] {
