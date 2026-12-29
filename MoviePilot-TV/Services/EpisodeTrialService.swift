@@ -556,10 +556,10 @@ final class EpisodeTrialService: ObservableObject {
 
   /// 正在播的这一集是不是本机试看来的，并且这一季还没提醒过订阅。
   func remindsSubscription(episodeKey: String, seasonKey: String) -> Bool {
-    reminders.contains { $0.seasonKey == seasonKey && !$0.isDone && $0.episodeKeys.contains(episodeKey) }
+    reminders.contains { $0.seasonKey == seasonKey && !$0.isDone && $0.episodeKeys.contains(episodeKey) } && canMaintain
   }
 
-  /// 这一季提醒过了（用户看完倒计时，或已经订阅），以后不再提醒。
+  /// 用户看完倒计时或打开订阅面板后，这一季不再提醒。
   func finishSubscribeReminder(seasonKey: String) {
     updateReminder(seasonKey: seasonKey) { $0.isDone = true }
   }
@@ -568,14 +568,14 @@ final class EpisodeTrialService: ObservableObject {
     let old = reminders.last { $0.seasonKey == seasonKey }
     var reminder = old ?? EpisodeTrialSubscribeReminder(seasonKey: seasonKey)
     change(&reminder)
-    guard reminder != old, !isTornDown, let openedAccount else { return }
+    guard reminder != old, canMaintain, let openedAccount else { return }
     var updated = reminders.filter { $0.seasonKey != seasonKey }
     updated.append(reminder)
     updated.removeFirst(max(0, updated.count - Self.reminderLimit))
-    reminders = updated
     do {
       try accountData.writeTrialData(
         try JSONEncoder().encode(updated), to: .reminders, for: openedAccount, policy: .maintenance)
+      reminders = updated
     } catch {
       Logger.warning("[试看] 订阅提醒没有保存：\(error.localizedDescription)")
     }
@@ -2507,7 +2507,7 @@ extension EpisodeTrialService {
         }
         merged.append(kept)
       }
-      result[".reminders"] = try encoder.encode(merged)
+      result[".reminders"] = try encoder.encode(merged.suffix(Self.reminderLimit))
     }
     if target[".rule"] == nil { result[".rule"] = source[".rule"] }
     return result

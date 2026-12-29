@@ -95,16 +95,14 @@ final class TrialSubscribeReminder {
       tmdbID: queued.context.tmdbID, season: queued.episode.seasonNumber, episodeGroup: queued.context.episodeGroup))
   }
 
-  /// 每次确认播放位置时调用。跳转后要连续播够观察期才算看到这里，与观看进度同一条规则。
+  /// 每次确认播放位置时调用。已有查询结果时只等合适的显示时机。
   func confirm(_ position: Double, playing: Bool) {
-    guard playing, let screen, !screen.session.isPlayingExtra else { return }
-    if case .ready = phase { return updateDisplay() }
-    guard case .waiting = phase,
-      let duration = screen.timelineRuntime, duration > .zero,
-      (screen.timeline?.elapsed(.seconds(position)) ?? .seconds(position)) * 2 >= duration,
-      screen.session.canAdoptPlayingPosition(position),
+    guard playing, let screen else { return }
+    if case .ready = phase { return updateDisplay(at: position) }
+    guard case .waiting = phase, isPlaybackReady,
       // 从首页直接播的条目，是哪一集可能晚一点才查到。
-      let queued = screen.session.episode, let api = screen.session.scope.apiService
+      let queued = screen.session.episode, canStartCountdown(on: screen, at: position),
+      let api = screen.session.scope.apiService
     else { return }
     guard let keys = Self.keys(of: screen.session), api.accessPolicy.canSubscribe,
       api.sessionScope.episodeTrial.remindsSubscription(episodeKey: keys.episode, seasonKey: keys.season)
@@ -112,7 +110,6 @@ final class TrialSubscribeReminder {
       phase = .finished
       return
     }
-    guard hasRoom(on: screen, at: position) else { return }
     episodeKey = keys.episode
     phase = .checking
     let offer = Offer(episodeKey: keys.episode, seasonKey: keys.season, draft: Self.draft(for: queued))
@@ -155,9 +152,12 @@ final class TrialSubscribeReminder {
 
   // MARK: 倒计时
 
-  /// 只在片头快捷键结束五秒后、片尾或文件结束前能放下完整倒计时和五秒间隔时显示。
-  private func hasRoom(on screen: MediaSession, at position: Double) -> Bool {
-    guard let duration = screen.runtime?.seconds else { return false }
+  /// 查订阅和实际展示之间可能回跳。两次都按观看进度的跳转观察期判断，并给片头片尾快捷键留出空档。
+  private func canStartCountdown(on screen: MediaSession, at position: Double) -> Bool {
+    guard let total = screen.timelineRuntime, total > .zero,
+      (screen.timeline?.elapsed(.seconds(position)) ?? .seconds(position)) * 2 >= total,
+      screen.session.canAdoptPlayingPosition(position), let duration = screen.runtime?.seconds
+    else { return false }
     let rate = screen.effectiveRate
     let through = position + Double(Self.countdownSeconds + Self.gapSeconds) * rate
     return through <= duration && screen.segments.visibleSegments.allSatisfy { segment in
@@ -166,10 +166,13 @@ final class TrialSubscribeReminder {
     }
   }
 
-  private func updateDisplay() {
+  private func updateDisplay(at position: Double? = nil) {
     switch phase {
     case .ready(let offer) where canDisplay:
-      guard let screen, hasRoom(on: screen, at: screen.seconds.seconds) else { return }
+      guard let screen, isPlaybackReady, canStartCountdown(on: screen, at: position ?? screen.seconds.seconds),
+        let api = screen.session.scope.apiService,
+        api.sessionScope.episodeTrial.remindsSubscription(episodeKey: offer.episodeKey, seasonKey: offer.seasonKey)
+      else { return }
       phase = .showing(offer)
       countdownTask = Task { [weak self] in
         do { try await Task.sleep(for: .seconds(Self.countdownSeconds)) } catch { return }
@@ -196,8 +199,9 @@ final class TrialSubscribeReminder {
   /// 单按仍要能暂停，所以只在正在播放、没有跳转时接管播放键。
   var isPlaybackReady: Bool {
     guard let screen else { return false }
-    return screen.session.scope.isActive && !screen.session.isPlayingExtra && screen.state == .playback && !screen.isPlayerCovered
-      && screen.playbackRequestStatus == .playing && !screen.isSeeking
+    return screen.session.scope.isActive && !screen.session.isPlayingExtra && screen.state == .playback
+      && !screen.isPlayerCovered && screen.activity == nil && screen.playbackRequestStatus == .playing
+      && screen.enginePlayer.isPlaying
   }
 
   /// 第一下按下时能不能打开订阅面板。
@@ -231,11 +235,11 @@ final class TrialSubscribeReminder {
     screen.setPlaybackRequestStatus(status: .paused)
   }
 
-  /// 订阅面板关掉了，接着播。
-  func endEditing() {
+  /// 正常关闭时续播，中断面板接手时等用户重试。
+  func endEditing(resumePlayback: Bool = true) {
     guard editing != nil else { return }
     editing = nil
-    screen?.setPlaybackRequestStatus(status: .playing)
+    if resumePlayback { screen?.setPlaybackRequestStatus(status: .playing) }
   }
 
   private func markReminded(_ offer: Offer) {

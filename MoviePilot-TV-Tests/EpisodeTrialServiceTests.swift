@@ -757,6 +757,31 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testPendingAccountDoesNotShowOrConsumeTrialReminder() async throws {
+    try await withService { api, service, _, request in
+      @MainActor func reminds() -> Bool {
+        service.remindsSubscription(episodeKey: request.key, seasonKey: request.seasonKey)
+      }
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      XCTAssertTrue(reminds())
+
+      let user = try XCTUnwrap(api.currentUser?.withoutPersistedAccessToken().withRestoredAccessToken("renewed"))
+      api.authenticationRetryDelaysForTesting = []
+      api.fixtureManager.replaceSession(
+        baseURL: api.baseURL, token: user.access_token, currentUser: user, username: "fixture", password: nil,
+        persist: false, source: .renewal, check: AccountCheck(owner: .unavailable, settings: api.settings))
+      XCTAssertTrue(api.session.ownership.pending)
+      XCTAssertFalse(reminds())
+      service.finishSubscribeReminder(seasonKey: request.seasonKey)
+      try api.fixtureManager.acceptProbe(
+        from: api, credential: api.session.credentialID, user: api.currentUser,
+        check: AccountCheck(owner: .denied(403), settings: api.settings))
+      XCTAssertTrue(reminds(), "核对期间不能把本季标为已提醒")
+    }
+  }
+
   func testSubscribeReminderMigrationKeepsEpisodesAndNeverRemindsAgain() throws {
     func data(_ rows: [EpisodeTrialSubscribeReminder]) throws -> [String: Data] {
       [".reminders": try JSONEncoder().encode(rows)]
@@ -768,6 +793,12 @@ final class EpisodeTrialServiceTests: XCTestCase {
     XCTAssertEqual(rows, [
       .init(seasonKey: "2-1", episodeKeys: ["c"]), .init(seasonKey: "1-1", episodeKeys: ["a", "b"], isDone: true),
     ])
+
+    let older = (0..<EpisodeTrialService.reminderLimit).map { EpisodeTrialSubscribeReminder(seasonKey: "old-\($0)") }
+    let capped = try EpisodeTrialService.mergeForMigration(
+      source: data(older), target: data(rows), returningFromUnsupported: false)
+    let saved = try JSONDecoder().decode([EpisodeTrialSubscribeReminder].self, from: XCTUnwrap(capped[".reminders"]))
+    XCTAssertEqual(saved, Array(older.dropFirst(rows.count)) + rows)
   }
 
   func testReadyEpisodeThatTheLibraryNoLongerHasStopsBeingPlayableAfterARecheck() async throws {

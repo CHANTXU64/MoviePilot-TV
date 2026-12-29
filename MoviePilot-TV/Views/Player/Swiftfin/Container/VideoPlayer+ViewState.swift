@@ -712,11 +712,11 @@ extension VideoPlayer {
                 } onChange: { [weak self] _ in
                     self?.supplementsDidChange()
                 },
-                // 播放中断：收起控制层和面板，中断 Sheet 后面只留停住的画面。
+                // 订阅或中断面板后面只留停住的画面。
                 ObservationToken { [weak mediaSession] in
-                    mediaSession?.interruptionMessage != nil
-                } onChange: { [weak self] interrupted in
-                    guard let self, interrupted else { return }
+                    mediaSession?.isPresentingPlaybackSheet == true
+                } onChange: { [weak self] presented in
+                    guard let self, presented else { return }
 
                     containerView?.cancelPlayPause()
                     discardScrub()
@@ -727,9 +727,7 @@ extension VideoPlayer {
                 } onChange: { [weak self] status in
                     guard let self else { return }
 
-                    // 打开订阅面板时的暂停不露出控制条，关掉面板就接着播。
-                    if status == .paused, presentation == .hidden, self.mediaSession?.isWaitingForFirstFrame != true,
-                       self.mediaSession?.trialReminder.editing == nil {
+                    if status == .paused, presentation == .hidden, self.mediaSession?.isPlayerCovered == false {
                         showControls()
                     }
 
@@ -808,7 +806,7 @@ extension VideoPlayer {
 
             guard !isBeingDismissed,
                   !mediaSession.isStopped,
-                  mediaSession.interruptionMessage == nil,
+                  !mediaSession.isPresentingPlaybackSheet,
                   mediaSession.activity != .loading,
                   presentation == .hidden
             else { return }
@@ -956,15 +954,15 @@ extension VideoPlayer {
             focusesProgress: Bool = true,
             autoHideAt: ContinuousClock.Instant? = nil
         ) {
-            // 中断期间暂停、重试加载和缓冲都会要求露出控制层，一律保持收起，直到中断解除。
-            let interrupted = mediaSession?.interruptionMessage != nil
-            let presentation = interrupted ? .hidden : presentation
+            // 暂停、重试加载和缓冲都可能要求露出控制层，面板关闭前保持收起。
+            let covered = mediaSession?.isPresentingPlaybackSheet == true
+            let presentation = covered ? .hidden : presentation
 
             let wasPresentingSupplement = isPresentingSupplement
             let wasPresentingProgress = isPresentingProgress
             let previousSupplementID = selectedSupplementID
 
-            lastAutoHideAt = interrupted ? nil : autoHideAt
+            lastAutoHideAt = covered ? nil : autoHideAt
             self.presentation = presentation
             if presentation != .controls {
                 focusCoordinator.finishDeferredFocus()

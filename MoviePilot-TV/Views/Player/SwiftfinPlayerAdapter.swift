@@ -279,9 +279,13 @@ final class MediaSession {
   private(set) var interruptionElapsed: Duration = .zero
   /// 只在首次起播时盖住播放界面。揭开后换集、换版本保留当前画面和控制条。
   private(set) var isWaitingForFirstFrame = true
-  /// 起播遮挡或中断面板盖在播放器上：底层播放界面不接焦点、按键和无障碍，提示也等揭开后再出。
+  var isPresentingPlaybackSheet: Bool {
+    interruptionMessage != nil || trialReminder.editing != nil
+  }
+
+  /// 起播遮挡或面板盖在播放器上时，底层不接焦点、按键和无障碍，提示也等揭开后再出。
   var isPlayerCovered: Bool {
-    isWaitingForFirstFrame || interruptionMessage != nil
+    isWaitingForFirstFrame || isPresentingPlaybackSheet
   }
   /// 当前文件的提示。起播遮挡揭开前，换版和分段提示可能先后到达。
   private(set) var playbackNotice: String?
@@ -911,8 +915,11 @@ final class MediaSession {
       interruptedItem = playbackItem
       interruptionElapsed = timeline?.elapsed(local) ?? local
       interruptionMessage = message
-      // 两个 Sheet 不能同时弹出，先收起订阅面板。
-      trialReminder.endEditing()
+      if trialReminder.editing != nil {
+        // 面板临时暂停的播放由重试接续，不再唤醒已中断的文件。
+        trialReminder.endEditing(resumePlayback: false)
+        playbackRequestStatus = .playing
+      }
     case .restartFailed(let reason):
       restoreInterruptedItem()
       interruptionMessage = pendingVersion.map { version in

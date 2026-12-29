@@ -36248,15 +36248,34 @@ extension PlaybackCoordinatorTests {
     try await waitUntil { screen.canSeek && !screen.isPlayerCovered && player.status == .playing }
     player.clockDidChange(721, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
     try await waitUntil { screen.trialReminder.visibleOffer != nil }
-    // 起播时露出的控制条先收起，才看得出面板后面有没有再露出来。
-    container.viewState.hideControls(autoHideAt: nil)
+    if interrupted {
+      container.viewState.hideControls(autoHideAt: nil)
+    } else {
+      let offer = try XCTUnwrap(screen.trialReminder.visibleOffer)
+      player.isBufferingForTesting = true
+      screen.handlePlayerEvent(.updated, generation: player.generation)
+      try await waitUntil { screen.trialReminder.visibleOffer == nil }
+      XCTAssertNil(screen.trialReminder.offer(at: .now))
+      screen.trialReminder.countdownDidEnd()
+      XCTAssertTrue(service.sessionScope.episodeTrial.remindsSubscription(
+        episodeKey: offer.episodeKey, seasonKey: offer.seasonKey))
+      player.isBufferingForTesting = false
+      screen.handlePlayerEvent(.updated, generation: player.generation)
+      try await waitUntil { screen.trialReminder.visibleOffer == offer }
+      container.viewState.showProgress(keepingControls: false)
+      XCTAssertEqual(container.viewState.presentation, .progress)
+    }
     XCTAssertNotNil(screen.trialReminder.visibleOffer)
 
     reminderPress(container, at: .now)
+    XCTAssertTrue(screen.isPlayerCovered)
+    XCTAssertFalse(container.handleMenuBegan(from: .responder), "面板刚开始呈现时就不再处理返回键")
     try await waitUntil { host.presentedViewController?.viewIfLoaded?.window != nil }
     try await Task.sleep(for: .milliseconds(300))
     XCTAssertEqual(screen.playbackRequestStatus, .paused)
     XCTAssertEqual(container.viewState.presentation, .hidden, "面板后面只留停住的画面")
+    XCTAssertFalse(container.view.isUserInteractionEnabled)
+    XCTAssertTrue(container.view.accessibilityElementsHidden)
     XCTAssertFalse(container.handleMenuBegan(from: .responder), "返回键归面板，播放器不处理")
 
     let panel = try XCTUnwrap(host.presentedViewController)
@@ -36268,11 +36287,20 @@ extension PlaybackCoordinatorTests {
       XCTAssertNil(screen.trialReminder.editing, "中断恢复后不能再弹出订阅面板")
       XCTAssertNotNil(screen.interruptionMessage)
       XCTAssertNotNil(coordinator.session)
-      return
+      engine.hasFirstFrame = false
+      screen.retryPlayback()
+      await coordinator.switchTaskForTesting?.value
+      try await engine.waitUntilEngineTakesOver(player)
+      XCTAssertEqual(screen.playbackRequestStatus, .playing)
+      XCTAssertEqual(engine.requestedAutoplay, true, "订阅面板的临时暂停不能带到重试")
+      engine.finishReading(chapters: [])
+      engine.hasFirstFrame = true
+    } else {
+      panel.dismiss(animated: true)
     }
-    panel.dismiss(animated: true)
-    try await waitUntil { host.presentedViewController == nil && screen.trialReminder.editing == nil }
-    try await waitUntil { screen.playbackRequestStatus == .playing }
+    try await waitUntil { host.presentedViewController == nil && !screen.isPlayerCovered }
+    try await waitUntil { screen.playbackRequestStatus == .playing && container.view.isUserInteractionEnabled }
+    XCTAssertFalse(container.view.accessibilityElementsHidden)
     XCTAssertNotNil(coordinator.session, "关掉面板不能退出播放")
   }
 
@@ -36346,6 +36374,24 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(container.isHandlingPlayPause)
     try await waitUntil { screen.playbackRequestStatus == .paused }
     XCTAssertNil(screen.trialReminder.editing)
+  }
+
+  func testTrialReminderWaitsForConfirmedPlaybackPastHalfAfterSeekingBack() async throws {
+    let (screen, _) = try await trialScreen()
+    let reminder = screen.trialReminder
+    skipClock(screen, 800)
+    try await waitUntil { reminder.visibleOffer != nil }
+    reminder.canDisplay = false
+    landSeek(screen, at: 100)
+    skipClock(screen, 104)
+    reminder.canDisplay = true
+    XCTAssertNil(reminder.visibleOffer, "退回前半集不再显示")
+    landSeek(screen, at: 800)
+    skipClock(screen, 802.9)
+    XCTAssertNil(reminder.visibleOffer, "跳转观察期内不显示")
+    skipClock(screen, 803)
+    XCTAssertNotNil(reminder.visibleOffer)
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path == "/api/v1/subscribe/media/100" }.count, 1)
   }
 
   func testTrialReminderRestartsItsCountdownAfterAnInterruptionAndThenStaysDone() async throws {
