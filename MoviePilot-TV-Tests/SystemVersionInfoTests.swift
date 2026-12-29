@@ -22,17 +22,21 @@ final class SystemVersionInfoTests: XCTestCase {
     }
     struct Records: Decodable {
       let versions: [Record]
+      let liteVersions: [Record]
     }
 
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
     let data = try Data(contentsOf: root.appendingPathComponent("docs/backend-version-records.json"))
-    let records = try JSONDecoder().decode(Records.self, from: data).versions
+    let all = try JSONDecoder().decode(Records.self, from: data)
+    let records = all.versions
+    XCTAssertEqual(all.liteVersions.map(\.tag), BackendCompatibilityRegistry.lite.versions.map { "lite-" + $0.description })
+    XCTAssertTrue(all.liteVersions.allSatisfy { $0.web.hasPrefix("lite-v") && $0.webCommit != nil })
     XCTAssertEqual(
       records.map(\.tag), BackendCompatibilityRegistry.current.versions.map(\.description),
       "JSON 必须按版本升序逐项对应内置登记表，不得重复、遗漏或额外登记"
     )
     XCTAssertNotNil(records.last?.webCommit, "最新登记须记录下一轮核对的 Web 起点")
-    for record in records {
+    for record in records + all.liteVersions {
       XCTAssertFalse(record.web.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, record.tag)
       XCTAssertFalse(record.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, record.tag)
       XCTAssertNotNil(record.commit.wholeMatch(of: /[0-9a-fA-F]{40}/), "\(record.tag) 的 commit 无效")
@@ -40,6 +44,15 @@ final class SystemVersionInfoTests: XCTestCase {
         XCTAssertNotNil(webCommit.wholeMatch(of: /[0-9a-fA-F]{40}/), "\(record.tag) 的 webCommit 无效")
       }
     }
+  }
+
+  func testLiteRegistryDoesNotInheritStandardReleases() {
+    let registry = BackendCompatibilityRegistry.lite
+    XCTAssertEqual(registry.latestVersion.description, "v3.4.0")
+    XCTAssertEqual(registry.status(for: "v3.4.0"), .registered)
+    XCTAssertNotEqual(registry.status(for: "v3.3.10"), .registered)
+    XCTAssertEqual(registry.status(for: "v3.4.0-1"), .newerThanRegistry)
+    XCTAssertEqual(registry.status(for: "lite-v3.4.0"), .unparseable)
   }
 
   func testRegisteredVersionsDoNotShowWarnings() {

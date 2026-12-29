@@ -217,11 +217,11 @@ extension APIService {
 
   /// 媒体服务器上这个条目的播放页面地址和服务器类型，详情页生成「跳转媒体库」深链用。
   /// - 对应前端: MoviePilot-Frontend/src/views/discover/MediaDetailView.vue（`playMediaServerItem`，`mediaserver/play/{itemid}`）
-  /// v3.4.0 起不指定来源的旧链接会先尝试本地库，再逐台查外部服务器。
+  /// 标准版 v3.4.0 起按来源定位。Lite 仍只接收条目号并逐台查找。
   func fetchMediaServerPlayLink(itemID: String, server: String? = nil) async throws -> MediaServerPlayLink {
     guard let encoded = encodeMediaIDPathSegment(itemID), !encoded.isEmpty else { throw APIError.invalidURL }
     let data = try await bearerRequest {
-      let name = self.backendVersion.supportsReading("v3.4.0") ? server : nil
+      let name = self.backendEdition == .standard && self.backendVersion.supportsReading("v3.4.0") ? server : nil
       return try self.buildEndpoint(path: "/mediaserver/play/\(encoded)", params: ["server": name])
     }
     return try await decodeOrUnwrap(MediaServerPlayLink.self, from: data)

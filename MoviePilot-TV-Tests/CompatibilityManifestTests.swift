@@ -488,7 +488,10 @@ final class CompatibilityManifestServiceTests: XCTestCase {
     XCTAssertEqual(model.latestCompatibleMoviePilotVersion, secondRemote)
     XCTAssertNil(model.backendVersionStatusLine)
 
-    model.backendVersion = secondRemote
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: secondRemote, APP_EDITION: "lite")
+    XCTAssertEqual(model.latestCompatibleMoviePilotVersion, "Lite v3.4.0")
+    XCTAssertTrue(model.backendVersionStatusLine?.text.contains("Lite") == true)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: secondRemote)
     XCTAssertNil(model.backendVersionStatusLine)
     model.backendVersion = undetermined
     XCTAssertNotNil(model.backendVersionStatusLine)

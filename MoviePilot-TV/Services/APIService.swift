@@ -490,6 +490,7 @@ class APIService: ObservableObject {
 
   /// 冷启动时 settings 可只有上次的版本号。需要真实配置的消费者等基础设置发布后再用合并值。
   var loadedSettings: GlobalSettings? { baseSettings == nil ? nil : settings }
+  var backendEdition: MoviePilotEdition { settings?.edition ?? .standard }
 
   @Published private(set) var settings: GlobalSettings? {
     didSet {
@@ -1372,6 +1373,7 @@ class APIService: ObservableObject {
   /// 可能选错正文格式，搜索也可能用错 HTTP 方法。较新的基础设置还会使旧的用户设置合并失效。
   private func publishSettings(_ basic: GlobalSettings) {
     settingsAttempt = UUID()
+    if baseSettings?.edition != basic.edition { userSettings = nil }
     baseSettings = basic
     var merged = basic
     if let userSettings { merged.mergeUserSettings(userSettings) }
@@ -2524,9 +2526,7 @@ class APIService: ObservableObject {
   /// 单条 AI 重新整理历史记录
   /// - 对应前端: `MoviePilot-Frontend/src/views/reorganize/TransferHistoryView.vue`
   func aiRedoTransferHistory(id: Int) async throws -> (progressKey: String, acceptedIds: [Int]) {
-    let endpoint = try buildEndpoint(path: "/history/transfer/\(id)/ai-redo")
-    let data = try await bearerRequest(endpoint: endpoint, semantics: .mutation(method: "POST"))
-    return try decodeAiRedoResponse(data, fallbackIds: [id])
+    try await submitAiRedo(path: "/history/transfer/\(id)/ai-redo", ids: [id], body: nil)
   }
 
   /// 批量 AI 重新整理历史记录
@@ -2534,13 +2534,19 @@ class APIService: ObservableObject {
   func aiRedoTransferHistories(ids: [Int]) async throws -> (
     progressKey: String, acceptedIds: [Int]
   ) {
-    let endpoint = try buildEndpoint(path: "/history/transfer/ai-redo")
-    let body = try JSONEncoder().encode(["history_ids": ids])
-    let data = try await bearerRequest(
-      endpoint: endpoint,
-      semantics: .mutation(method: "POST"),
-      body: body
-    )
+    try await submitAiRedo(
+      path: "/history/transfer/ai-redo", ids: ids, body: JSONEncoder().encode(["history_ids": ids]))
+  }
+
+  private func submitAiRedo(
+    path: String, ids: [Int], body: Data?
+  ) async throws -> (progressKey: String, acceptedIds: [Int]) {
+    let data = try await bearerRequest(semantics: .mutation(method: "POST"), body: body) {
+      guard self.backendEdition != .lite else {
+        throw APIError.requestRejected("MoviePilot Lite 不支持 AI 重新整理")
+      }
+      return try self.buildEndpoint(path: path)
+    }
     return try decodeAiRedoResponse(data, fallbackIds: ids)
   }
 

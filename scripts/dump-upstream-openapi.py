@@ -130,7 +130,7 @@ def git(source, *arguments):
 
 
 def list_tags(source):
-    output = git(source, "tag", "--list", "v*", "--sort=-v:refname")
+    output = git(source, "tag", "--list", "v*", "lite-v*", "--sort=-v:refname")
     return [line.strip() for line in output.splitlines() if line.strip()]
 
 
@@ -677,10 +677,11 @@ def print_report(report):
 
 def version_sort_key(tag):
     """把 v3.2.9 / v3.2.9-1 排成可比较的键。"""
-    body = tag[1:] if tag.startswith("v") else tag
+    lite = tag.startswith("lite-")
+    body = tag.removeprefix("lite-").removeprefix("v")
     main, _, hotfix = body.partition("-")
     parts = tuple(int(part) if part.isdigit() else 0 for part in main.split("."))
-    return (parts, int(hotfix) if hotfix.isdigit() else 0, tag)
+    return (lite, parts, int(hotfix) if hotfix.isdigit() else 0, tag)
 
 
 def load_snapshot_with_provenance(tag):
@@ -801,7 +802,7 @@ def main(argv=None):
     parser.add_argument(
         "--diff-baseline",
         metavar="TAG",
-        help="拿仓库基线快照（默认 MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json）与已生成快照 TAG 比较",
+        help="与已生成的 TAG 快照比较，默认按标签选择标准版或 Lite 的仓库基线",
     )
     parser.add_argument(
         "--baseline",
@@ -859,7 +860,13 @@ def main(argv=None):
                 return 1
             return 0
         if args.diff_baseline is not None:
-            baseline_path = args.baseline if args.baseline is not None else DEFAULT_BASELINE
+            baseline_path = args.baseline
+            if baseline_path is None:
+                baseline_path = (
+                    DEFAULT_BASELINE.with_name("openapi-lite-baseline.json")
+                    if args.diff_baseline.startswith("lite-")
+                    else DEFAULT_BASELINE
+                )
             baseline_spec, baseline_version = load_baseline(baseline_path)
             right_spec = load_snapshot(args.diff_baseline)
             report = diff_snapshots(baseline_spec, right_spec, args.filter)

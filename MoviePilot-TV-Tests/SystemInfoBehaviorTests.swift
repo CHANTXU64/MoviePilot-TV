@@ -345,6 +345,29 @@ extension SystemSessionBehaviorTests {
     XCTAssertTrue(paths.contains("/api/v1/system/global/user"))
   }
 
+  func testLiteEnvironmentOnlyChangesPresentedVersionAndRegistry() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SystemInfoURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SystemInfoURLProtocol.self) }
+    await SystemInfoURLProtocol.stub.reset()
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "https://system-info-tests.local"
+    service.tokenForTesting = "super-token"
+    service.currentUserForTesting = superUserToken()
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.10")
+    let model = SystemViewModel(apiService: service)
+    await SystemInfoURLProtocol.stub.setEnvironmentResponse(
+      Data(#"{"success":true,"data":{"VERSION":"v3.3.10","APP_EDITION":"lite"}}"#.utf8))
+    await model.loadSystemInfo()
+    XCTAssertEqual(model.backendVersionText, "Lite v3.3.10")
+    XCTAssertTrue(model.backendVersionStatusLine?.text.contains("Lite") == true)
+    XCTAssertEqual(model.latestCompatibleMoviePilotVersion, "Lite v3.4.0")
+    XCTAssertEqual(service.backendEdition, .standard)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0", APP_EDITION: "lite")
+    XCTAssertNil(model.backendVersionStatusLine)
+    XCTAssertEqual(model.backendVersionText, "Lite v3.4.0")
+    await SystemInfoURLProtocol.stub.reset()
+  }
+
   func testLoadSystemInfoUsesSystemEnvBackendVersionForSuperUser() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SystemInfoURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SystemInfoURLProtocol.self) }

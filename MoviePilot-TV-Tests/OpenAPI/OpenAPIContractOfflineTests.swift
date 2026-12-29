@@ -1491,6 +1491,21 @@ final class OpenAPIContractOfflineTests: XCTestCase {
     )
   }
 
+  func testLiteUsesItsOwnBaselineAndOnlyDropsAIRedoAndPlayServer() throws {
+    let baseline = try OpenAPIContractSupport.loadDocument("openapi-lite-baseline.json")
+    XCTAssertEqual(baseline.version, BackendCompatibilityRegistry.lite.latestVersion.description)
+    let lite = TVAPIContractCatalog.operations(backendVersion: baseline.version, edition: .lite)
+    let standard = TVAPIContractCatalog.operations(backendVersion: baseline.version)
+    let removed = Set(standard.map(\.operationID)).subtracting(lite.map(\.operationID))
+    XCTAssertEqual(removed, ["POST /history/transfer/{history_id}/ai-redo", "POST /history/transfer/ai-redo"])
+    XCTAssertEqual(lite.count, standard.count - 2)
+    let play = try XCTUnwrap(lite.first { $0.pathTemplate == "/mediaserver/play/{itemid}" })
+    XCTAssertEqual(play.parameters.map(\.name), ["itemid"])
+    let report = OpenAPIContractChecker.check(
+      live: baseline, baseline: baseline, catalog: lite, exceptions: try OpenAPIContractSupport.loadExceptions())
+    XCTAssertFalse(report.hasBlockingFindings, report.formattedDescription)
+  }
+
   func testUnchangedCommittedBaselineHasNoBlockingFindings() throws {
     let baseline = try OpenAPIContractSupport.loadDocument("openapi-baseline.json")
     let exceptions = try OpenAPIContractSupport.loadExceptions()

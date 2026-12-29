@@ -6,7 +6,7 @@ import XCTest
 /// 用 `scripts/dump-upstream-openapi.py` 生成的上游快照跑一次 TV 契约检查。
 ///
 /// 不访问后端、不需要开启 API 文档：快照由源码 tag 生成，基线用上一版快照或仓库里的
-/// `openapi-baseline.json`。没提供快照路径时整体跳过，所以它不会变成 CI 的隐性依赖。
+/// 标准版或 Lite 契约基线。没提供快照路径时跳过上游检查。
 ///
 ///     MOVIEPILOT_COMPAT_UPSTREAM_SNAPSHOT=.upstream-contracts/openapi-v3.3.1.json \
 ///     MOVIEPILOT_COMPAT_UPSTREAM_BASELINE=.upstream-contracts/openapi-v3.3.0.json \
@@ -105,9 +105,7 @@ final class UpstreamContractSnapshotTests: XCTestCase {
     return document
   }
 
-  private func document(
-    fromEnvironment key: String, validate: Bool = false
-  ) throws -> OpenAPIDocument? {
+  private func snapshotURL(fromEnvironment key: String) throws -> URL? {
     guard
       let raw = ProcessInfo.processInfo.environment[key]?
         .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -115,26 +113,26 @@ final class UpstreamContractSnapshotTests: XCTestCase {
     else {
       return nil
     }
-    return try loadDocument(at: try resolvedURL(for: raw), validate: validate)
+    return try resolvedURL(for: raw)
   }
 
   func testSnapshotAgainstCatalogAndBaseline() throws {
-    guard
-      let live = try document(
-        fromEnvironment: "MOVIEPILOT_COMPAT_UPSTREAM_SNAPSHOT", validate: true)
-    else {
+    guard let url = try snapshotURL(fromEnvironment: "MOVIEPILOT_COMPAT_UPSTREAM_SNAPSHOT") else {
       throw XCTSkip(
         "未提供 MOVIEPILOT_COMPAT_UPSTREAM_SNAPSHOT：跳过上游快照契约检查"
       )
     }
-    let baseline =
-      try document(fromEnvironment: "MOVIEPILOT_COMPAT_UPSTREAM_BASELINE")
-      ?? OpenAPIContractSupport.loadDocument("openapi-baseline.json")
+    // 两个发行版的 info.version 相同。快照文件名中的标签已与 provenance 核对。
+    let live = try loadDocument(at: url, validate: true)
+    let edition: MoviePilotEdition = url.lastPathComponent.hasPrefix("openapi-lite-") ? .lite : .standard
+    let baseline = try snapshotURL(fromEnvironment: "MOVIEPILOT_COMPAT_UPSTREAM_BASELINE")
+      .map { try loadDocument(at: $0, validate: false) }
+      ?? OpenAPIContractSupport.loadDocument(edition == .lite ? "openapi-lite-baseline.json" : "openapi-baseline.json")
 
     let report = OpenAPIContractChecker.check(
       live: live,
       baseline: baseline,
-      catalog: TVAPIContractCatalog.operations(backendVersion: live.version),
+      catalog: TVAPIContractCatalog.operations(backendVersion: live.version, edition: edition),
       exceptions: try OpenAPIContractSupport.loadExceptions(),
       sourceGaps: TVAPIContractSourceScanner.coverageGaps()
     )

@@ -2,7 +2,7 @@
 
 ## 规则
 
-- 兼容按**精确版本**登记，登记表是 `MoviePilot-TV/Models/BackendCompatibility.swift` 中的 `BackendCompatibilityRegistry.current`。
+- 兼容按**精确版本**登记，标准版用 `MoviePilot-TV/Models/BackendCompatibility.swift` 中的 `BackendCompatibilityRegistry.current`，Lite 用 `BackendCompatibilityRegistry.lite`。`docs/backend-version-records.json` 分别在 `versions` 和 `liteVersions` 留存对应发布标签、后端提交和配套 Web 提交。
 - 登记标准：对照官方源码（后端标签及其 `version.py` 指定的配套 Web 版本），确认 TV 实际调用的接口、返回字段、权限和订阅写回没有受影响，即可登记。**不要求真实后端实测**；真实后端兼容测试（`docs/backend-compatibility-tests.md`）只是可选的补充手段。
 - 未登记的版本不推断为兼容。仅高于最新登记版本、处于登记空档或无法识别版本号时，设置页显示可能的兼容风险，不弹窗。设置页 Logo 下方最多显示一行后端状态和一行 TV 更新提示。
 - 后端低于最早登记版本时，弹出「MoviePilot 后端版本过低」，写明当前后端版本和最早兼容版本，建议升级后端。用户确认后，同一服务器的同一后端版本不再提示，新增登记也不会让已确认的版本重新弹窗。
@@ -20,6 +20,12 @@
 
 复用订阅时，MoviePilot v3.0.0（`773d84906`）到 v3.0.4 的 `POST /subscribe/fork` 声明响应数据为空，却返回创建结果中的订阅 ID，可能在创建成功后响应校验失败。v3.0.5（修复提交 `2e2a037`）将响应声明改为与 ID 数据一致。
 
+## MoviePilot Lite
+
+- Lite 的后端与前端发布标签都有 `lite-` 前缀。本轮核对 `lite-v3.4.0`，两个版本字段仍是 `v3.4.0`。`/system/global` 的 `APP_EDITION` 为 `lite`，标准版没有这个字段。登录账号、权限和数字版本继续走原有流程，设置页管理员读取的 `/system/env` 只用于展示。
+- 两个发行版独立核对。标准版的远端兼容数组不扩展 Lite 已验证范围。旧版 TV 的不兼容起点仍按原清单处理，v0.100.2 的订阅细分权限问题同时影响两个发行版。
+- `lite-v3.4.0` 仅提供外部媒体服务器，`/mediaserver/play/{itemid}` 没有 `server` 参数，仍逐台查找，返回地址必须核对目标。单条与批量 AI 重新整理接口均不存在。普通整理、搜索、订阅和外部媒体服务器使用现有接口。
+
 ## 上游 OpenAPI 快照对比
 
 不用升级服务器、也不用起容器，就能看清上游某一版实际改了哪些接口和字段：`scripts/dump-upstream-openapi.py` 从 `../MoviePilot` 的 tag 里装配 FastAPI 应用（`create_app()` + `init_routers()`）后直接 dump `app.openapi()`。它覆盖 `/api/v1/openapi.json` 的静态路由部分，是服务器文档的**真子集**：运行期安装的插件路由（`/api/v1/plugin/*`）不在其中。因此生成快照不要和从服务器实抓的文档互相做基线，否则插件路由会整批报成移除路径。
@@ -30,11 +36,11 @@ python3 scripts/dump-upstream-openapi.py --tag v3.3.0 --tag v3.2.18
 python3 scripts/dump-upstream-openapi.py --diff v3.2.18 v3.3.0 --filter storage
 ```
 
-- 历史多版本快照写到 `.upstream-contracts/`（已被 Git 忽略），每份附 `provenance-<tag>.json` 记录 tag、commit、`sha256`、path/schema 数量，不随仓库签入；仓库仅保留一份最新单版本契约基线 `MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json` 供离线测试使用。
+- 历史多版本快照写到 `.upstream-contracts/`（已被 Git 忽略），每份附 `provenance-<tag>.json` 记录 tag、commit、`sha256`、path/schema 数量，不随仓库签入；仓库在 `MoviePilot-TV-Tests/OpenAPI/Fixtures/` 中为标准版保留 `openapi-baseline.json`，为 Lite 保留 `openapi-lite-baseline.json`。
 - 前置条件：本地 `../MoviePilot` 有 `.venv` 或 `venv`，且能借到一个 `app/application/site/sites.*.so`（该模块是 Cython 编译产物，git 里只有 `.pyi`）。它只影响运行期逻辑，不参与路由与 schema 定义。
 - `--diff` 比较路径、方法、`components` 全部子项（含安全方案、公共参数、请求体）和顶层 `security`；只忽略处在 schema 关键字位置的展示元数据（`description`/`title`/`examples` 等），报路径与方法的新增/移除、类型/可空/必填/默认值和 `deprecated` 变化；`properties` 里同名的业务字段照常比较。`--filter` 按对象名（路径/`schema`/组件名）过滤，不看属性名，启用时跳过顶层 `security`。加了 `--fail-on-difference` 时存在结构差异就以 1 退出，可用于脚本或 CI。
 - 边界：这只能证明**接口定义层**是否兼容。语义层面的坑（例如同类型多实例存储下旧代码落错实例）不会体现在 schema 里，仍要靠版本门禁或行为用例判断。
-- 已生成的逐版差异见 `docs/upstream-openapi-matrix.md`。仓库里的契约基线已刷新到 v3.4.0；再登记新版本时用最新快照替换 `MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json`，并同步 `OpenAPIContractOfflineTests` 里钉住的版本号。
+- 已生成的逐版差异见 `docs/upstream-openapi-matrix.md`。标准版和 Lite 的契约基线均已刷新到 v3.4.0。再登记时只替换目标发行版的基线，按发布标签更新来源清单并核对 `OpenAPIContractOfflineTests`。
 
 ## 远端兼容清单
 

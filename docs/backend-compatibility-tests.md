@@ -21,9 +21,18 @@ python3 scripts/test-tvos.py --runtime 27.2 \
   --only-testing MoviePilot-TV-Tests/UpstreamContractSnapshotTests
 ```
 
-- 不提供 `MOVIEPILOT_COMPAT_UPSTREAM_SNAPSHOT` 时整体跳过，所以它不会变成 CI 的隐性依赖；省略基线时用仓库里的 `openapi-baseline.json`。
+- 不提供 `MOVIEPILOT_COMPAT_UPSTREAM_SNAPSHOT` 时整体跳过，所以它不会变成 CI 的隐性依赖；省略基线时按已校验的快照标签选择 `openapi-baseline.json` 或 `openapi-lite-baseline.json`。
 - 入口要求 live 快照按 `openapi-<tag>.json` 命名，并校验同目录的 `provenance-<tag>.json`（sha256、tag 与文档 `info.version`），来路不明、改名或被改过的快照直接失败；手动指定的基线文件不校验。
 - failure 和 review 都会判失败，用来逼人复核新版本带来的字段变化。实测 v3.3.1 相对 v3.3.0 会报 6 条 review（`MetaInfo.content_variant` 等新增可选字段）；同版本自比为 0。
+
+Lite 要使用带 `lite-` 前缀的官方标签。`info.version` 和标准版相同。若明确指定 `MOVIEPILOT_COMPAT_UPSTREAM_BASELINE`，仍以指定的文件为准。
+
+```sh
+python3 scripts/dump-upstream-openapi.py --tag lite-v3.4.0
+python3 scripts/dump-upstream-openapi.py --diff-baseline lite-v3.4.0
+MOVIEPILOT_COMPAT_UPSTREAM_SNAPSHOT=.upstream-contracts/openapi-lite-v3.4.0.json \
+python3 scripts/test-tvos.py --only-testing MoviePilot-TV-Tests/UpstreamContractSnapshotTests
+```
 
 契约检查只核对声明，不证明运行行为一定兼容。自定义 Response、权限实际执行、字段间业务约束、SSE 结束语义，以及“保存成功后是否正确启用订阅”等，仍由原有真实调用测试覆盖。分级规则：
 

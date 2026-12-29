@@ -772,5 +772,24 @@
         ]
       }
     }
+  ],
+  "liteVersions": [
+    {
+      "tag": "lite-v3.4.0",
+      "commit": "2ac76d40c4276fec1952093957d04c07dbe9cf6b",
+      "web": "lite-v3.4.0",
+      "webCommit": "c7ce2a0f27d93ad9dda3be338e24562f590d4d7a",
+      "summary": "首次核对 Lite。按 APP_EDITION 识别发行版，播放链接只用条目号，不启用本地媒体库和 AI 重新整理。订阅、搜索、下载、手动整理及外部媒体库沿用共用接口。",
+      "review": {
+        "range": "v3.4.0 → lite-v3.4.0（同号发行版首次对照）",
+        "body": [
+          "后端对照标准版 dae0e5b8ef99e045c96545256641e703a5b87ba6 与 Lite 2ac76d40c4276fec1952093957d04c07dbe9cf6b。共同起点 9009f92f，Lite 一侧 57 个提交，端点之间 1123 个文件有变化。Web 对照 21f4a2549e9a12c3a30011739f9194a4b4485347 与 Lite c7ce2a0f27d93ad9dda3be338e24562f590d4d7a。共同起点 712b81be，Lite 一侧 29 个提交，346 个文件有变化。两个区间均核实了官方标签和浅克隆边界。Lite 的 version.py 指定 EDITION=lite，后端与配套前端的数字版本都是 v3.4.0。",
+          "发行标识在 /system/global、/system/global/user 和 /system/env 中为 APP_EDITION=lite。TV 用公开基础设置判断请求协议，环境版本只影响展示。Lite 早在 lite-v3.3.9 就有此标识，本次只登记 lite-v3.4.0。兼容清单中标准版的附加登记不能用来确认同号 Lite。",
+          "Lite 有 455 条路径和 767 个模型。标准版目录下的 18 项差异及裁决见 docs/upstream-openapi-matrix.md。单条与批量 AI 重新整理不可用（后端 1c999e38，Web f92be03b），手动整理和删除历史仍走已有流程。Lite 仅按条目号查询播放页（app/api/endpoints/mediaserver.py 的 play_item 和 Web MediaDetailView.vue），不支持内置本地库。外部取流仍按服务器、条目和片源请求。",
+          "订阅类型、分享、日历、最近入库、规则授权和下载任务范围与标准版相符（后端 c8d16fb2，Web 0112110c）。新增订阅身份、剧集组、差量编辑、取消与列表刷新未发生改变。Lite 订阅查重仅用外部库。活动排除明细、收藏标志、媒体服务器条目删除分别见 89349437、1ae2e77b。TV 不调用 Agent、浏览器模拟、站点密码登录、Rclone 配置或本地库管理接口。",
+          "对照官方源码和离线契约，另用 Lite 规则校验器验证 6 条试看默认规则与 15 档表达式。未使用真实服务器或 Apple TV 真机。"
+        ]
+      }
+    }
   ]
 }

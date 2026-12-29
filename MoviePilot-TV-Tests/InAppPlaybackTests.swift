@@ -36151,6 +36151,39 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(unidentified.isEmpty)
   }
 
+  func testLiteExternalLibraryStillUsesServerAndFileForStream() async throws {
+    let (coordinator, api, _) = mpPlayback(admin: false, version: "v3.4.0")
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0", APP_EDITION: "lite")
+    coordinator.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest(chapters: #"{"start_ms":15500,"title":"第二章"}"#)
+    }
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42", fileOnly: true))
+    let session = try XCTUnwrap(coordinator.session)
+    let query = mpQuery(try XCTUnwrap(mpManifests.last))
+    XCTAssertEqual(query["server"], "mp")
+    XCTAssertEqual(query["media_source_id"], "v42")
+    XCTAssertEqual(session.streamURL?.host, "mp.playback-tests.local")
+    XCTAssertEqual(session.playback.stream.playSessionID, "p42")
+    XCTAssertEqual(session.playback.stream.source.chapters.map(\.startSeconds), [15.5])
+    assertNoAdministrativePlaybackRequests()
+    coordinator.endCurrentSession()
+  }
+
+  func testLiteCannotReuseLocalLibraryConnectionFromStandardEdition() async throws {
+    let name = "MoviePilot Local"
+    let (coordinator, service, _) = mpPlayback(
+      servers: [#"{"name":"MoviePilot Local","type":"local"}"#], admin: false, version: "v3.4.0")
+    let connection = try await mpConnection(coordinator, server: name)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0", APP_EDITION: "lite")
+    let count = PlaybackURLProtocol.stub.requests().count
+    do {
+      _ = try await connection.playbackVersions(for: ServerMediaItem(id: "42", kind: .movie), isPlayback: false)
+      XCTFail("Lite 不应复用标准版的本地库")
+    } catch PlaybackError.notFound {}
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().count, count)
+  }
+
   func testMPLocalLibraryKeepsSourceAndIgnoresPreviewPoints() async throws {
     let name = "MoviePilot Local"
     let (coordinator, _, _) = mpPlayback(

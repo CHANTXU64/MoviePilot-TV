@@ -300,13 +300,16 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     let service = makeService()
     DetailPlaceholderURLProtocol.stub.configure { $0.playLinks["e2"] = Self.embyPlayJSON(itemID: "e2") }
     let name = "客厅 + & #?=100%"
-    for version in ["v3.3.10", "v3.4.0", "v3.4.0-1"] {
-      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: version)
+    for (version, edition, scoped) in [
+      ("v3.3.10", nil, false), ("v3.4.0", nil, true), ("v3.4.0", "lite", false),
+      ("v3.4.0-1", "lite", false), ("v3.4.0-1", nil, true), ("dev", nil, false),
+    ] {
+      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: version, APP_EDITION: edition)
       let link = try await service.fetchMediaServerPlayLink(itemID: "e2", server: name)
       XCTAssertNotNil(link.appURL(serverType: .emby))
       let url = try XCTUnwrap(DetailPlaceholderURLProtocol.stub.requests().last)
       let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-      XCTAssertEqual(query, version == "v3.3.10" ? [] : [URLQueryItem(name: "server", value: name)])
+      XCTAssertEqual(query, scoped ? [URLQueryItem(name: "server", value: name)] : [])
     }
   }
 
