@@ -15,9 +15,10 @@ nonisolated struct PlaybackStallHistory {
   private var stalled: Duration = .zero
 
   /// 开始一次卡顿，返回再卡多久就该提示；次数已经够了时为零。
-  mutating func begin(at now: ContinuousClock.Instant) -> Duration {
+  mutating func begin(at now: ContinuousClock.Instant, continuing: Bool = false) -> Duration {
     let isConsecutive = lastEnd.map { $0.duration(to: now) < Self.maximumGap } ?? false
-    count = isConsecutive ? count + 1 : 1
+    if !isConsecutive { count = 1 }
+    else if !continuing { count += 1 }
     if windowStart.map({ $0.duration(to: now) > Self.window }) ?? true {
       windowStart = now
       stalled = .zero
@@ -60,11 +61,18 @@ final class SlowSourceMonitor {
   /// 起播、跳转后画面走满这么久才算播起来，之前的等待不算卡顿。
   static let settledSeconds = 0.5
 
+  private enum Progress {
+    case waiting
+    /// 刚从缺数据的卡顿中恢复，画面还没走稳。再卡住时只累计时长。
+    case recovering
+    case settled
+  }
+
   private let isShortOfData: () -> Bool
   private let notify: () -> Void
   private var history = PlaybackStallHistory()
   private var playedFrom: Double?
-  private var isSettled = false
+  private var progress = Progress.waiting
   private var didNotify = false
   private var pendingNotice: Task<Void, Never>?
 
@@ -82,24 +90,26 @@ final class SlowSourceMonitor {
 
   /// 画面走到了这里（秒）。
   func playbackAdvanced(to position: Double) {
-    guard !isSettled else { return }
+    guard progress != .settled else { return }
     guard let playedFrom, position >= playedFrom else {
       playedFrom = position
       return
     }
-    isSettled = position - playedFrom >= Self.settledSeconds
+    if position - playedFrom >= Self.settledSeconds { progress = .settled }
   }
 
   func update(_ playback: Playback, at now: ContinuousClock.Instant = .now) {
     switch playback {
     case .running:
+      if pendingNotice != nil { progress = .recovering }
       endStall(at: now)
     case .stalled:
-      guard isSettled else { return }
+      guard progress != .waiting else { return }
+      let continuing = progress == .recovering
       waitUntilSettled()
       // 数据到了却放不动是解码跟不上，与 mpv 一样不算缓冲不足。
       guard !didNotify, isShortOfData() else { return }
-      beginStall(at: now)
+      scheduleNotice(after: history.begin(at: now, continuing: continuing))
     case .disconnected:
       history.discard()
       endStall(at: now)
@@ -110,8 +120,7 @@ final class SlowSourceMonitor {
     }
   }
 
-  private func beginStall(at now: ContinuousClock.Instant) {
-    let remaining = history.begin(at: now)
+  private func scheduleNotice(after remaining: Duration) {
     guard remaining > .zero else { return present() }
     pendingNotice = Task { [weak self] in
       try? await Task.sleep(for: remaining)
@@ -127,7 +136,7 @@ final class SlowSourceMonitor {
   }
 
   private func waitUntilSettled() {
-    isSettled = false
+    progress = .waiting
     playedFrom = nil
   }
 

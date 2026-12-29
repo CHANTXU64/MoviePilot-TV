@@ -99,9 +99,22 @@ final class SlowSourceMonitorTests: XCTestCase {
     screening.play(5)
     for _ in 0..<6 {
       screening.stall()
-      screening.monitor.update(.running)
+      screening.play(0.2)
     }
     XCTAssertEqual(screening.notices, 0)
+  }
+
+  func testBriefPlaybackResumesStallTimerWithoutCountingAnotherStall() async throws {
+    let screening = Screening()
+    screening.play(5)
+    screening.stall(10)
+    screening.play(0.2)
+    screening.stall(9.9)
+    screening.play(0.2)
+    screening.stall()
+    XCTAssertEqual(screening.notices, 0, "短暂恢复不增加卡顿次数，播放时间也不算卡顿")
+    try await Task.sleep(for: .milliseconds(500))
+    XCTAssertEqual(screening.notices, 1, "缺数据的时间累计满 20 秒仍要提示")
   }
 
   func testLongStallNotifiesWithoutWaitingForTheThird() async throws {
