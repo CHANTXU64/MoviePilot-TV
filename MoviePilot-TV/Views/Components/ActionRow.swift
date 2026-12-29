@@ -14,6 +14,8 @@ enum ActionRole {
 struct ActionDescriptor {
   let id: String
   let title: String
+  /// 标题下面的第二行小字，如多选时的「批量 3」。
+  var subtitle: String? = nil
   let icon: String
   var isEnabled: Bool = true
   var role: ActionRole = .normal
@@ -35,7 +37,11 @@ private struct NakedButtonStyle: ButtonStyle {
 /// 一个标准化的、可聚焦的按钮，设计用于 `ActionRow`。
 /// 它根据 `ActionDescriptor` 构建，并根据焦点状态（`isFocused`）和角色（`role`）来改变自身外观。
 struct ActionButton: View {
+  /// 文字区的最小宽度，容得下两位数的「批量 99」：「删除」这样的短按钮多出第二行时不变宽，正文也就不会再缩短。
+  private static let minimumTextWidth: CGFloat = 82
+
   let title: String
+  let subtitle: String?
   let icon: String
   let isEnabled: Bool
   let role: ActionRole
@@ -44,6 +50,7 @@ struct ActionButton: View {
 
   init(descriptor: ActionDescriptor, isFocused: Bool = false) {
     self.title = descriptor.title
+    self.subtitle = descriptor.subtitle
     self.icon = descriptor.icon
     self.isEnabled = descriptor.isEnabled
     self.role = descriptor.role
@@ -57,8 +64,17 @@ struct ActionButton: View {
         Image(systemName: icon)
           .font(.system(size: 22))
           .frame(width: 24, height: 24)
-        Text(title)
-          .font(.caption)
+        VStack(spacing: 0) {
+          Text(title)
+            .font(.caption)
+          if let subtitle {
+            Text(subtitle)
+              .font(.caption2)
+              .monospacedDigit()
+          }
+        }
+        .lineLimit(1)
+        .frame(minWidth: Self.minimumTextWidth)
       }
       .padding(.horizontal, 24)
       .padding(.vertical, 12)
@@ -73,6 +89,7 @@ struct ActionButton: View {
       .shadow(color: .black.opacity(isFocused ? 0.3 : 0), radius: 10, x: 0, y: 8)
       .animation(.easeIn(duration: 0.2), value: isFocused)
       .animation(.easeInOut(duration: 0.2), value: title)
+      .animation(.easeInOut(duration: 0.2), value: subtitle)
     }
     .buttonStyle(NakedButtonStyle())
     .disabled(!isEnabled)
@@ -98,13 +115,49 @@ struct ActionButton: View {
   }
 }
 
+private enum ActionRowMetrics {
+  /// 行几乎与屏幕同宽，放大一点点就有十来点，左右不伸出太多。
+  static let focusedScale: CGFloat = 1.01
+  static let pressedScale: CGFloat = 1.004
+  /// 主内容卡与操作按钮、按钮与按钮之间的距离。
+  static let actionSpacing: CGFloat = 16
+}
+
+/// 主内容卡：外观用共用的 `TextCardFocusAppearance`，与资源、字幕结果卡片一致。
 private struct ActionRowContentButtonStyle: ButtonStyle {
   let isFocused: Bool
+  let allowsPressFeedback: Bool
 
-  func makeBody(configuration: Self.Configuration) -> some View {
-    configuration.label
-      .scaleEffect((configuration.isPressed && isFocused) ? 0.99 : 1.0)  // 存在长按不能复位的问题，用isFocused凑合用，还是有点问题
-      .animation(.easeInOut(duration: 0.2), value: configuration.isPressed)
+  func makeBody(configuration: Configuration) -> some View {
+    ContentBody(
+      configuration: configuration, isFocused: isFocused, allowsPressFeedback: allowsPressFeedback)
+  }
+
+  private struct ContentBody: View {
+    let configuration: ButtonStyle.Configuration
+    let isFocused: Bool
+    let allowsPressFeedback: Bool
+    /// 长按弹出弹窗或焦点移走时，按钮的 `isPressed` 可能滞留到下次松手才复位，离焦时作废当次按下态。
+    @State private var ignoresPress = false
+
+    var body: some View {
+      configuration.label
+        .modifier(
+          TextCardFocusAppearance(
+            isFocused: isFocused,
+            isPressed: allowsPressFeedback && configuration.isPressed && !ignoresPress,
+            emphasizesFocus: true,
+            focusedScale: ActionRowMetrics.focusedScale,
+            pressedScale: ActionRowMetrics.pressedScale
+          )
+        )
+        .onChange(of: isFocused) { _, focused in
+          if !focused, configuration.isPressed { ignoresPress = true }
+        }
+        .onChange(of: configuration.isPressed) {
+          ignoresPress = false
+        }
+    }
   }
 }
 
@@ -116,7 +169,7 @@ private struct ActionRowContentButtonStyle: ButtonStyle {
 /// 这个视图内部管理焦点：
 /// 1. 初始焦点落在主内容上。
 /// 2. 用户可以向右导航，将焦点逐一移动到操作按钮上。
-/// 3. 当焦点离开整行（包括内容和所有按钮）时，操作按钮会平滑地隐藏。
+/// 3. 当焦点离开整行（包括内容和所有按钮）时，操作按钮会平滑地隐藏并退出焦点与无障碍树。
 struct ActionRow<Content: View, ProgressBar: View>: View {
 
   // MARK: - 焦点管理
@@ -125,22 +178,21 @@ struct ActionRow<Content: View, ProgressBar: View>: View {
     case action(String)
   }
   @FocusState private var focusedField: FocusField?
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   // MARK: - Properties
   let actions: [ActionDescriptor]
+  /// 多选时是否已选中，只用于旁白。勾选图标由内容自己画，底板不变，避免看成正在聚焦。
+  let isSelected: Bool
   let onTap: (() -> Void)?
   let onLongPress: (() -> Void)?
   @ViewBuilder let content: (Bool) -> Content
   @ViewBuilder let progressBar: () -> ProgressBar
 
-  private let cornerRadius: CGFloat = 20
-
-  /// 存储测量到的操作按钮容器的总宽度。
-  /// 此值用于确定当行激活时，主内容需要向左移动多少距离。
+  /// 存储测量到的操作按钮容器（含与主卡片间距）的总宽度。
   @State private var measuredActionsWidth: CGFloat = 0
 
-  /// 如果行的任何部分（主内容或任何操作按钮）具有焦点，则为 true。
-  /// 这是触发“揭示”动画的主要条件。
+  /// 整行处于激活态（焦点在主内容或任一操作按钮上）。
   private var isRowActive: Bool {
     focusedField != nil
   }
@@ -150,15 +202,35 @@ struct ActionRow<Content: View, ProgressBar: View>: View {
     focusedField == .content
   }
 
+  private var trailingInset: CGFloat {
+    Self.resolvedTrailingInset(
+      isRowActive: isRowActive,
+      hasActions: !actions.isEmpty,
+      measuredActionsWidth: measuredActionsWidth
+    )
+  }
+
+  /// 计算主内容卡在右侧需要让出的宽度：未激活或无操作时恒为 0。
+  nonisolated static func resolvedTrailingInset(
+    isRowActive: Bool,
+    hasActions: Bool,
+    measuredActionsWidth: CGFloat
+  ) -> CGFloat {
+    guard isRowActive, hasActions else { return 0 }
+    return max(0, measuredActionsWidth)
+  }
+
   // MARK: - Initializer
   init(
     actions: [ActionDescriptor],
+    isSelected: Bool = false,
     onTap: (() -> Void)? = nil,
     onLongPress: (() -> Void)? = nil,
     @ViewBuilder content: @escaping (Bool) -> Content,
     @ViewBuilder progressBar: @escaping () -> ProgressBar
   ) {
     self.actions = actions
+    self.isSelected = isSelected
     self.onTap = onTap
     self.onLongPress = onLongPress
     self.content = content
@@ -167,91 +239,63 @@ struct ActionRow<Content: View, ProgressBar: View>: View {
 
   // MARK: - Body
   var body: some View {
-    ZStack(alignment: .trailing) {
-      // 图层 1: 操作按钮 (底层, 右对齐)
-      HStack(spacing: 16) {
-        ForEach(actions, id: \.id) { actionDesc in
-          ActionButton(
-            descriptor: actionDesc,
-            isFocused: focusedField == .action(actionDesc.id)
-          )
-          .focused($focusedField, equals: .action(actionDesc.id))
-        }
-      }
-      .padding(.horizontal, 16)
-      // 使用 PreferenceKey 测量操作按钮行的实际渲染宽度
-      .background(
-        GeometryReader { geo in
-          Color.clear
-            .preference(key: ActionsWidthPreferenceKey.self, value: geo.size.width)
-        }
-      )
-      .onPreferenceChange(ActionsWidthPreferenceKey.self) { width in
-        // 将测量到的宽度存储起来，用于后续的 padding 计算
-        // 使用非常小的阈值避免不必要的无限重绘
-        if abs(measuredActionsWidth - width) > 0.5 {
-          measuredActionsWidth = width
-        }
-      }
-      .opacity(isRowActive ? 1 : 0)  // 非激活状态时完全透明
-      .disabled(!isRowActive)  // 未激活时退出焦点树，避免焦点绕过主内容落入隐藏操作按钮
-      .accessibilityHidden(!isRowActive)  // 看不见时也不让 VoiceOver 读到
-
-      // 图层 2: 主内容 (顶层, 可聚焦)
-      Button(action: {}) {
-        content(isRowActive)
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
-      }
-      .buttonStyle(ActionRowContentButtonStyle(isFocused: isContentFocused))
-      .simultaneousGesture(
-        TapGesture().onEnded {
-          onTap?()
-        }
-      )
-      .simultaneousGesture(
-        LongPressGesture(minimumDuration: 0.5).onEnded { _ in
-          onLongPress?()
-        }
-      )
-      .focused($focusedField, equals: .content)
-      .background(Color.white.opacity(0.1))
-      // 下载、整理记录一行行长得很像：「聚焦增强显示」时聚焦的那行描白边。
-      .focusEmphasisRing(isFocused: isContentFocused, cornerRadius: cornerRadius)
-      .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
-      // 自定义阴影效果：
-      // 由于 content 背景是半透明的，原生的 .shadow 效果不佳。
-      // 这里通过带模糊效果的描边(stroke)来模拟一个更清晰的阴影，
-      // 这种方式不会被背景内容遮挡，并且在 tvOS 上效果更好。
-      .background(
-        RoundedRectangle(cornerRadius: cornerRadius)
-          .stroke(isContentFocused ? Color.black.opacity(0.7) : Color.clear, lineWidth: 10)
-          .blur(radius: 10)
-      )
-      // ✨ 核心动画 ✨
-      // 当 `isRowActive` 变为 true 时，为此视图的尾部添加一个等于操作按钮宽度的 padding。
-      // 这会“挤压”主内容的宽度，使其向左收缩，从而优雅地揭示出下方的操作按钮。
-      .padding(.trailing, isRowActive ? measuredActionsWidth : 0)
-    }
-    // 整体背景使用固定的纯 SwiftUI 渐变，避免在可聚焦行中嵌入自定义背景视图。
-    .background(
-      ZStack {
-        LinearGradient(
-          colors: [.black.opacity(0.3), .black.opacity(0.7)],
-          startPoint: .top,
-          endPoint: .bottom
-        )
-
-        VStack {
-          Spacer()
+    Button(action: {}) {
+      content(isRowActive)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .overlay(alignment: .bottom) {
           progressBar()
         }
-      }
-      .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+    }
+    .buttonStyle(
+      ActionRowContentButtonStyle(
+        isFocused: isContentFocused,
+        allowsPressFeedback: onTap != nil || onLongPress != nil
+      )
     )
-    .scaleEffect(isRowActive ? 1.02 : 1.0)
-    .animation(.easeInOut(duration: 0.2), value: isRowActive)
-    .animation(.easeInOut(duration: 0.2), value: focusedField)
-    .animation(.easeInOut(duration: 0.2), value: measuredActionsWidth)
+    .simultaneousGesture(
+      TapGesture().onEnded {
+        onTap?()
+      }
+    )
+    .simultaneousGesture(
+      LongPressGesture(minimumDuration: 0.5).onEnded { _ in
+        onLongPress?()
+      }
+    )
+    .focused($focusedField, equals: .content)
+    .accessibilityAddTraits(isSelected ? .isSelected : [])
+    // 激活时收缩主内容卡的尾部宽度，把右侧空间平稳让给操作按钮；进度条随主卡片一起收缩。
+    .padding(.trailing, trailingInset)
+    .overlay(alignment: .trailing) {
+      if !actions.isEmpty {
+        HStack(spacing: ActionRowMetrics.actionSpacing) {
+          ForEach(actions, id: \.id) { actionDesc in
+            let isActionFocused = focusedField == .action(actionDesc.id)
+            ActionButton(
+              descriptor: actionDesc,
+              isFocused: isActionFocused
+            )
+            .focused($focusedField, equals: .action(actionDesc.id))
+            .zIndex(isActionFocused ? 1 : 0)
+          }
+        }
+        .padding(.leading, ActionRowMetrics.actionSpacing)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+          if abs(measuredActionsWidth - width) > 0.5 {
+            measuredActionsWidth = width
+          }
+        }
+        .opacity(isRowActive ? 1 : 0)
+        .offset(x: isRowActive || reduceMotion ? 0 : 14)
+        .allowsHitTesting(isRowActive)
+        .disabled(!isRowActive)  // 未激活时退出焦点树，避免焦点绕过主内容落入隐藏操作按钮
+        .accessibilityHidden(!isRowActive)  // 看不见时也不让 VoiceOver 读到
+      }
+    }
+    .zIndex(isRowActive ? 1 : 0)
+    // 宽度收缩用临界阻尼弹簧，避免回弹导致单行截断文字来回跳动。
+    .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 1.0), value: isRowActive)
+    .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 1.0), value: measuredActionsWidth)
   }
 }
 
@@ -260,26 +304,18 @@ struct ActionRow<Content: View, ProgressBar: View>: View {
 extension ActionRow where ProgressBar == EmptyView {
   init(
     actions: [ActionDescriptor],
+    isSelected: Bool = false,
     onTap: (() -> Void)? = nil,
     onLongPress: (() -> Void)? = nil,
     @ViewBuilder content: @escaping (Bool) -> Content
   ) {
     self.init(
       actions: actions,
+      isSelected: isSelected,
       onTap: onTap,
       onLongPress: onLongPress,
       content: content,
       progressBar: { EmptyView() }
     )
-  }
-}
-
-// MARK: - Helper PreferenceKey
-/// 用于从子视图（操作按钮容器）向父视图（ActionRow）传递其计算出宽度的 PreferenceKey。
-struct ActionsWidthPreferenceKey: PreferenceKey {
-  static var defaultValue: CGFloat = 0
-  static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-    // 确保我们总是取最大值，以防在视图渲染过程中宽度发生变化。
-    value = max(value, nextValue())
   }
 }
