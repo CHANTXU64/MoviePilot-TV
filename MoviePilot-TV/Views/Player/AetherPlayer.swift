@@ -2185,9 +2185,11 @@ final class AetherPlayer {
   }
 
   /// 跳转目标照常给进度条。引擎可能先发布 deferred 目标再发「开始」，观看记录从请求发出时就开始等。
+  /// 引擎在原位置重建（换音轨、调音频延迟、回前台）时会先把时钟清零，新条目出画面后才恢复，这段时间进度条停在原处。
   func clockDidChange(_ time: Double, status: Status, hasFirstFrame: Bool, isSeeking: Bool, isBuffering: Bool) {
     guard !active.validatingDisc else { return }
-    positions.send(time)
+    let isRebuilding = active.isReturned && !hasFirstFrame && !isSeeking && seekWaiter == nil
+    if !isRebuilding { positions.send(time) }
     guard time.isFinite, hasFirstFrame, !isSeeking, seekWaiter == nil else { return }
     // 切标题重载返回前拦截旧标题残留的时钟采样；返回后以引擎实际选中的标题为准，避免引擎夹取标题编号时永久阻塞进度确认。
     if active.payload?.discTitle != nil {

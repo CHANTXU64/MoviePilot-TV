@@ -10763,6 +10763,30 @@ final class PlaybackCoordinatorTests: XCTestCase {
     return (session, player, store)
   }
 
+  /// 真实引擎换音轨会在原位置重建，期间时钟先归零再恢复，进度条不能跟着跳回开头。
+  func testSwitchingAudioKeepsTheScrubberInPlace() async throws {
+    for paused in [false, true] {
+      let (session, player, _) = try await startAudioReloadFixture(mode: .off)
+      defer { session.stop() }
+      var positions: [Double] = []
+      let observation = player.observePosition { positions.append($0) }
+      defer { observation.cancel() }
+      try await waitUntil { player.hasFirstFrame && player.position >= 1 }
+      if paused {
+        player.pause()
+        try await waitUntil { player.status == .paused }
+      }
+      let before = try XCTUnwrap(positions.last)
+      positions.removeAll()
+
+      XCTAssertTrue(player.selectAudioTrack(2))
+      try await waitUntil { player.reportedTracks.audio == 2 && player.hasFirstFrame }
+      if paused { player.play() }
+      try await waitUntil { (positions.last ?? 0) > before + 0.5 }
+      XCTAssertGreaterThan(try XCTUnwrap(positions.min()), before - 0.5, "暂停：\(paused)，收到的位置：\(positions)")
+    }
+  }
+
   func testTracksChosenInTheEpisodePanelAreUsedAndRemembered() async throws {
     // 设置是英语音轨、英语字幕；面板里选了日语音轨和外挂中文字幕。
     let (session, player, store) = try makeAudioReloadFixture(requesting: {
@@ -27196,6 +27220,55 @@ extension PlaybackCoordinatorTests {
     screen.stop()
     coordinator.endCurrentSession()
     await reporter.waitForQueued()
+  }
+
+  /// 重建时引擎可能先报播放、新条目还没出画面，这时仍会报 0。
+  func testRebuildReadingsBeforeTheNewFirstFrameDoNotMoveTheScrubber() async throws {
+    configureMovie(
+      playbackInfo:
+        #"{"PlaySessionId":"ps1","MediaSources":[{"Id":"src1","ItemId":"m1","Container":"mkv","Protocol":"File","MediaStreams":[]}]}"#
+    )
+    let coordinator = makeCoordinator(makeService())
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
+    let session = try XCTUnwrap(coordinator.session)
+    let (screen, engine) = try await startScreenWithEngineStandIn(session)
+    let player = screen.enginePlayer
+    var confirmed: [Double] = []
+    let observation = player.observe { event, _ in
+      if case .positionConfirmed(let seconds, _) = event { confirmed.append(seconds) }
+    }
+    defer { observation.cancel() }
+    func tick(_ time: Double, isSeeking: Bool = false) {
+      player.clockDidChange(
+        time, status: player.status, hasFirstFrame: player.hasFirstFrame, isSeeking: isSeeking, isBuffering: false)
+    }
+    engine.finishReading(chapters: [])
+    engine.hasFirstFrame = true
+    player.settleLoadForTesting(duration: 7200)
+    tick(305)
+    XCTAssertEqual(screen.seconds, .seconds(305))
+
+    engine.beginAudioReload()
+    engine.hasFirstFrame = false
+    tick(0)
+    XCTAssertEqual(screen.seconds, .seconds(305), "载入中的零点")
+    engine.finishReopen(chapters: [])
+    tick(0)
+    XCTAssertEqual(screen.seconds, .seconds(305), "已报播放但还没出画面")
+    tick(900, isSeeking: true)
+    XCTAssertEqual(screen.seconds, .seconds(900), "重建中跳转，目标照常显示")
+    try await waitUntil { confirmed.last == 305 }
+
+    engine.hasFirstFrame = true
+    tick(901)
+    XCTAssertEqual(screen.seconds, .seconds(901))
+    tick(0)
+    XCTAssertEqual(screen.seconds, .zero, "出画面后回到开头照常显示")
+    try await waitUntil { confirmed == [305, 901, 0] }
+
+    screen.stop()
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
   }
 
   private func configureMovie(playbackInfo: String) {
