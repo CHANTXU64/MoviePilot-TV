@@ -2686,6 +2686,67 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     XCTAssertFalse(MediaInfo(source: "musicbrainz", media_id: "mb-1", title: "专辑", type: "音乐").canDirectlySubscribe)
   }
 
+  func testUnknownSeasonsCannotReadOrSubmitSpecialsActions() async throws {
+    let seasons = try JSONDecoder().decode([TmdbSeason].self,
+      from: Data(#"[{},{"season_number":null},{"season_number":-1}]"#.utf8))
+    for season in seasons {
+      for subscribed in [false, true] {
+        SubscribeSeasonContentView.performSeasonPrimaryAction(
+          season: season, isSubscribed: subscribed, onSeasonTap: nil,
+          showUnsubscribeConfirm: { XCTFail("未知季不能取消第 \($0) 季") },
+          prepareSubscription: { XCTFail("未知季不能订阅第 \($0) 季") })
+        await SubscribeSeasonContentView.performSeasonPrimaryAction(
+          season: season, isSubscribed: subscribed,
+          refreshSubscribedState: { number in
+            XCTFail("未知季不能查询第 \(number) 季")
+            return subscribed
+          },
+          showUnsubscribeConfirm: { XCTFail("未知季不能取消第 \($0) 季") },
+          prepareSubscription: { XCTFail("未知季不能订阅第 \($0) 季") })
+      }
+    }
+  }
+
+  func testSeasonCardsKeepUnknownSeasonsReadOnlyAndSpecialsActionable() async throws {
+    let seasons = try JSONDecoder().decode([TmdbSeason].self, from: Data(
+      #"[{"season_number":1},{"season_number":0},{},{"season_number":-1},{"season_number":null}]"#.utf8))
+    let model = SubscribeSeasonViewModel(
+      mediaInfo: MediaInfo(title: "分季", type: "电视剧", season_info: seasons), apiService: fixtureClient)
+    model.isSeasonAvailabilityLoaded = true
+    model.seasonsNotExisted = [0: 1, -1: 2]
+    model.seasonSubscriptions = [0: SeasonSubscriptionSummary(id: 8, season: 0, episodeGroup: nil)]
+    let view = SubscribeSeasonContentView(viewModel: model)
+    let cards = view.seasonCards(model.seasonInfos[...])
+    XCTAssertEqual(Set(cards.map(\.id)).count, seasons.count)
+    XCTAssertEqual(view.seasonCards(model.seasonInfos[2...]).map(\.id), Array(cards.dropFirst(2)).map(\.id))
+    let regular = try XCTUnwrap(cards.first { $0.season.season_number == 1 })
+    let specials = try XCTUnwrap(cards.first { $0.season.season_number == 0 })
+    XCTAssertEqual(view.seasonPanel(for: regular.season).action, .subscribe)
+    let panel = view.seasonPanel(for: specials.season)
+    XCTAssertEqual(panel.libraryStatus, "部分缺失")
+    XCTAssertEqual(panel.subscriptionBadge, "已订阅")
+    XCTAssertEqual(panel.action, .unsubscribe)
+
+    await SubscribeSeasonContentView.performSeasonPrimaryAction(
+      season: specials.season, isSubscribed: true,
+      refreshSubscribedState: { model.isSeasonSubscribed($0) },
+      showUnsubscribeConfirm: { model.requestUnsubscribe(season: $0) },
+      prepareSubscription: { _ in XCTFail("已有特别篇订阅") })
+    XCTAssertEqual(model.showUnsubscribeConfirm?.id, 8)
+    model.seasonSubscriptions[0] = SeasonSubscriptionSummary(id: 9, season: 0, episodeGroup: nil, trialState: .active)
+    XCTAssertEqual(view.seasonPanel(for: specials.season).subscriptionBadge, "试看中")
+    for card in cards where (card.season.season_number ?? -1) < 0 {
+      XCTAssertEqual(view.seasonPanel(for: card.season), .init(), "未知季不借用入库状态、试看或订阅操作")
+    }
+    model.seasonSubscriptions = [:]
+    await SubscribeSeasonContentView.performSeasonPrimaryAction(
+      season: specials.season, isSubscribed: false,
+      refreshSubscribedState: { model.isSeasonSubscribed($0) },
+      showUnsubscribeConfirm: { _ in XCTFail("特别篇没有订阅") },
+      prepareSubscription: { model.prepareSubscription(seasonNumber: $0) })
+    XCTAssertEqual(model.sheetSubscribe?.season, 0)
+  }
+
   func testSeasonPrimaryActionSubscribesSeasonWhenNavigationHandlerIsProvided() throws {
     let season = try makeSeason(number: 2)
     var tappedSeason: TmdbSeason?

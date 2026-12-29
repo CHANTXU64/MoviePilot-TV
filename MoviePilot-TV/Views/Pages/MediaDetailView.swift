@@ -241,17 +241,34 @@ nonisolated struct MediaDetailEntryScrollTarget: ScrollTargetBehavior {
   func updateTarget(_ target: inout ScrollTarget, context: TargetContext) {
     if holdsHeroAtTop, context.axes.contains(.vertical) {
       target.rect.origin.y = 0
-    } else {
-      rows.updateTarget(&target, context: context)
     }
+    // 焦点引擎比 SwiftUI 的页面状态更早知道本次换页方向。
+    rows.updateTarget(&target, context: context)
   }
 }
 
 /// 纵向滚动只有一个目的地。行名保留到执行时，再根据最新布局决定对齐方式。
-nonisolated enum DetailScrollDestination: Equatable {
+nonisolated enum DetailScrollDestination: Hashable {
   case hero
   case content
   case row(String)
+
+  static let pageAnimation = Animation.easeInOut(duration: 0.5)
+
+  /// 翻页和换行共用同一次滚动。首行连标题一起置顶，其余行按行框居中。
+  @MainActor func move(
+    _ scroll: FocusRowScroll, proxy: ScrollViewProxy, firstRow: String, reduceMotion: Bool
+  ) {
+    switch self {
+    case .hero, .content:
+      scroll.move(proxy, to: self, anchor: .top,
+        reduceMotion: reduceMotion, animation: Self.pageAnimation)
+    case .row(let name):
+      let first = name == firstRow
+      scroll.move(proxy, to: first ? Self.content : self,
+        anchor: first ? .top : .center, reduceMotion: reduceMotion)
+    }
+  }
 }
 
 /// 分季行在加载、空态和海报之间切换时一直存在，但高度和首个可聚焦行可能变化。
@@ -271,7 +288,8 @@ nonisolated struct DetailContentLayout: Equatable {
     if old.rows[..<before] != above || (old.firstVisibleRow == row) != (firstVisibleRow == row) {
       return .row(row)
     }
-    guard above.contains("season"), let previous = old.seasonHeight, let seasonHeight,
+    // 首行始终对齐页顶，分季占位本身的高度变化不会移动这个锚点。
+    guard row != firstVisibleRow, above.contains("season"), let previous = old.seasonHeight, let seasonHeight,
       previous != seasonHeight else { return nil }
     return .row(row)
   }
@@ -347,6 +365,9 @@ struct MediaDetailView: View {
   @State private var rowScroll = FocusRowScroll()
   @State private var seasonRowHeight: CGFloat?
   @State private var requestsSeasonFocus = false
+  #if TESTING
+    var seasonFocusChangedForTesting: ((Bool) -> Void)?
+  #endif
   /// 这一页替换了刚确认完目标的来源页：首帧照来源页摆跳转按钮（来源页有 TMDB 就摆，豆瓣和来源不摆），
   /// 出现后在一次动画里换成本页的，看起来是 TMDB 按钮原位换成豆瓣或来源、或者淡出。
   @State private var showsReplacedSourceButtons: Bool
@@ -479,7 +500,7 @@ struct MediaDetailView: View {
   }
 
   /// 第一页 ⇄ 第二页的翻页动画。
-  private static let pageTransitionAnimation = Animation.easeInOut(duration: 0.5)
+  private static let pageTransitionAnimation = DetailScrollDestination.pageAnimation
 
   /// 第一页显示、焦点又不在头部按钮上（例如停在顶部 Tab 栏）时，第二页的行要退出焦点树。
   ///
@@ -497,29 +518,23 @@ struct MediaDetailView: View {
   private func scheduleScroll(_ destination: DetailScrollDestination, proxy: ScrollViewProxy) {
     rowScroll.schedule {
       guard !imageLifecycle.isRemoved, scenePhase == .active else { return }
+      var target = destination
       switch destination {
       case .hero:
         guard !showContentPage, isHeroFocused else { return }
-        withAnimation(reduceMotion ? nil : Self.pageTransitionAnimation) {
-          proxy.scrollTo("top", anchor: .top)
-        }
       case .content:
         guard showContentPage, isContentFocused else { return }
         if let row = focusedContentRow, row != firstVisibleRow {
-          scrollToFocusedContentRow(row, proxy: proxy)
-        } else {
-          withAnimation(reduceMotion ? nil : Self.pageTransitionAnimation) {
-            proxy.scrollTo("contentTop", anchor: .top)
-          }
+          target = .row(row)
         }
       case .row(let row):
         guard showContentPage, isContentFocused, focusedContentRow == row else { return }
-        scrollToFocusedContentRow(row, proxy: proxy)
       }
+      target.move(rowScroll, proxy: proxy, firstRow: firstVisibleRow, reduceMotion: reduceMotion)
     }
   }
 
-  /// 第二页的一行：登记焦点所属的行，并放一个和行等大的滚动定位点。
+  /// 首行沿用第二页的页顶，其余行登记各自的居中位置。
   /// 定位点放在背景里，不占用行自身的 `id`（剧集行用 `id` 在换剧时重建）。
   private func contentRow<Row: View>(
     _ name: String, @ViewBuilder _ row: () -> Row
@@ -527,27 +542,10 @@ struct MediaDetailView: View {
     row()
       .focused($focusedContentRow, equals: name)
       .background {
-        rowScroll.rowMarker(Self.contentRowAnchorID(name), centered: name != firstVisibleRow)
+        if name != firstVisibleRow {
+          rowScroll.pageRowMarker(DetailScrollDestination.row(name))
+        }
       }
-  }
-
-  private static func contentRowAnchorID(_ name: String) -> String {
-    "contentRow.\(name)"
-  }
-
-  /// 焦点换到第二页某一行时，把整行滚到屏幕正中。
-  ///
-  /// 系统只滚到刚好露出焦点：下一行的标题按钮（例如剧集行的切换季）一露头焦点就能落上去，
-  /// 下面的卡片还在屏幕外。这里按行居中，每次换行整行都完整显示。
-  /// 首行回到第二页顶部，把大标题一起带回来，和从 Hero 进来时位置一致。
-  /// 第二页内容末尾就是滚动区末尾，靠后的行居中时由滚动区自己停在末尾：到底以后再换行页面不动；
-  /// 内容不满一屏时，滚动区最远只到第二页顶部，也不会露出 Hero。
-  /// 减弱动态效果时照样定位，只是不带动画。
-  private func scrollToFocusedContentRow(_ row: String, proxy: ScrollViewProxy) {
-    let first = row == firstVisibleRow
-    rowScroll.move(
-      proxy, to: first ? "contentTop" : Self.contentRowAnchorID(row),
-      anchor: first ? .top : .center, reduceMotion: reduceMotion)
   }
 
   private func loadsHorizontalImage<Item: Identifiable>(
@@ -832,7 +830,7 @@ struct MediaDetailView: View {
         ScrollView {
           VStack(alignment: .leading, spacing: 0) {
             heroSection(scrollProxy: proxy)
-              .id("top")
+              .background { rowScroll.pageMarker(DetailScrollDestination.hero) }
 
             VStack(alignment: .leading, spacing: 30) {
               // Centered media title — only visible on second page
@@ -916,13 +914,13 @@ struct MediaDetailView: View {
                 }
               }
             }
-            .id("contentTop")
             // tvOS 会把聚焦控件保持在离滚动区顶部约 180pt 以外。60pt 时首行可聚焦标题（胶囊、
             // 分季的剧集组按钮）离顶部不到 180pt，焦点从卡片移上去会再滚几 pt；实测 72pt 起不再滚。
             .padding(.top, showContentPage ? 72 : 0)
             .padding(.bottom, 80)
             // 第二页至少一屏高，保证能滚到第二页顶部；内容更长时末尾就是滚动区末尾，不再多留空白。
             .frame(minHeight: UIScreen.main.bounds.height, alignment: .top)
+            .background { rowScroll.pageMarker(DetailScrollDestination.content) }
             .focused($isContentFocused)
             .animation(reduceMotion ? nil : Self.pageTransitionAnimation, value: showContentPage)
             .onChange(of: isHeroFocused) { _, focused in
@@ -949,9 +947,9 @@ struct MediaDetailView: View {
               scheduleScroll(.row(row), proxy: proxy)
             }
           }
-          .background(rowScroll.trackedContentMarker)
+          .trackingFocusPages(rowScroll)
         }
-        // 头部按钮之间横移时仍停在页顶。焦点进入内容区后交给原来的翻页和换行逻辑。
+        // 头部按钮之间横移时仍停在页顶，换页和换行由本轮焦点的目标决定。
         .scrollTargetBehavior(MediaDetailEntryScrollTarget(
           holdsHeroAtTop: (presentationStyle == .standard && !didReceiveInitialFocus)
             || (!showContentPage && !isContentFocused),
@@ -1059,6 +1057,11 @@ struct MediaDetailView: View {
         await viewModel.refreshSubscriptionStatus()
       }
     }
+    #if TESTING
+    .onChange(of: requestsSeasonFocus) { _, requested in
+      seasonFocusChangedForTesting?(requested)
+    }
+    #endif
     .onChange(of: focusedButton) { _, value in
       if value != .subscribe { requestsSeasonFocus = false }
       if value != nil {
