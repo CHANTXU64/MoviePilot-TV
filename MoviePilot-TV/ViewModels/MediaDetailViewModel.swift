@@ -159,6 +159,10 @@ class MediaDetailViewModel: ObservableObject {
   /// 跟随应用内播放开关和后端版本的变化，出栈时停止。
   private var playbackAvailabilityObservation: AnyCancellable?
   private var mediaServerExistsTask: Task<Void, Never>?
+  private var cardInterest: CoalescingCache<MediaStatusQuery, MediaCardStatus>.PendingInterest?
+  private var cardMappingObservation: AnyCancellable?
+  private var initialLibraryLookup = LibraryLookup.existingCard
+  private let allowsLibraryJump: Bool
   /// 快速点入时，允许正在返回的卡片状态在推入转场中决定首个按钮。
   @Published private(set) var settlingCardStatus = false
   /// 入库只决定首帧是否预留播放位置。可点的目标仍由完整详情和播放目录决定。
@@ -225,6 +229,11 @@ class MediaDetailViewModel: ObservableObject {
   /// 同一部剧作废来源或身份变化但 TMDB 编号不变时，剧集行不会重建也不会重报，保留该编号下的结论；
   /// 换成不同 TMDB 编号或非剧集时自动失效，不在 `resetDoubanDiscussion()` 里无条件清空。
   @Published private var episodeRowCannotReportSeasonTMDBID: Int?
+
+  var awaitingFullSeasonList: Bool {
+    guard let id = MediaDetailEpisodeSeasons.tmdbID(for: detail) else { return false }
+    return episodeSeasons == nil && episodeRowCannotReportSeasonTMDBID != id
+  }
   /// 豆瓣推荐是否已经发起过（重置时清掉，重新解析后再发）。
   @Published private(set) var hasDoubanRecommendationsSource = false
   private var hasRequestedDoubanRecommendations = false
@@ -304,6 +313,7 @@ class MediaDetailViewModel: ObservableObject {
     doubanLookups: (any DoubanDiscussionLookups)? = nil,
     libraryItemHint: MediaServerItemRef? = nil,
     libraryJumpSnapshot: LibraryJumpSnapshot? = nil,
+    allowsLibraryJump: Bool = true,
     now: @escaping () -> Date = Date.init
   ) {
     self.detail = detail
@@ -311,6 +321,7 @@ class MediaDetailViewModel: ObservableObject {
     self.apiService = apiService
     self.libraryItemHint = libraryItemHint
     self.libraryJumpSnapshot = libraryJumpSnapshot
+    self.allowsLibraryJump = allowsLibraryJump
     self.now = now
     self.doubanLookups = doubanLookups ?? DefaultDoubanDiscussionLookups(apiService: apiService)
     self.siteFilter = SiteFilterViewModel(apiService: apiService)
@@ -472,6 +483,19 @@ class MediaDetailViewModel: ObservableObject {
     .sink { [weak self] in self?.inAppPlaybackAvailabilityDidChange() }
 
     installHintBasedHeaderState()
+    if let query = cardQuery, query.media_source != "themoviedb" {
+      // 预载映射与完整详情并行。详情到达前只记录重查方式，不按卡片直接创建播放目标。
+      cardMappingObservation = apiService.sessionScope.cardStatusInvalidations.sink { [weak self] mapping in
+        guard let self, let mapping, query.matchesMapping(mapping.identity, type: mapping.type), self.cardQuery == query,
+          self.inAppPlaybackTarget == nil, self.apiService.playbackAvailability.offers(mediaType: self.detail.type)
+        else { return }
+        if self.hasAppliedFullDetail {
+          self.startMediaServerExistsCheck(.resolvedMapping)
+        } else {
+          self.initialLibraryLookup = .resolvedMapping
+        }
+      }
+    }
   }
 
   /// 首页的服务器快照有独立的条目归属和名称核对，不能由普通卡片缓存替代。
@@ -516,10 +540,14 @@ class MediaDetailViewModel: ObservableObject {
       if let query = layoutQuery, canPreviewCardPlayback {
         let cache = apiService.sessionScope.mediaCardStatuses
         showsPlayButtonPlaceholder = cache.cachedValue(for: query)?.item != nil
-        settlingCardStatus = !showsPlayButtonPlaceholder && cache.pendingLoad(for: query) != nil
+        if !showsPlayButtonPlaceholder {
+          cardInterest = cache.reservePendingLoad(for: query)
+          settlingCardStatus = cardInterest != nil
+        }
       }
     }
-    guard apiService.playbackAvailability.canReadMediaRows, let snapshot = libraryJumpSnapshot, jumpSnapshotSupportsAppLink != false else { return }
+    guard allowsLibraryJump, apiService.playbackAvailability.canReadMediaRows,
+      let snapshot = libraryJumpSnapshot, jumpSnapshotSupportsAppLink != false else { return }
     // 只有导航时已确认属于当前作品的精确深链才能首帧可点；按同名识别进来的卡片
     // 还要等详情页核对服务器和条目，避免跳到另一部同名作品。
     if let appLink = snapshot.appLink, snapshot.isConfirmedByNavigation {
@@ -566,10 +594,14 @@ class MediaDetailViewModel: ObservableObject {
     startMediaServerExistsCheck()
   }
 
-  private func startMediaServerExistsCheck(reuseCard: Bool = false) {
+  private enum LibraryLookup {
+    case fresh, existingCard, resolvedMapping
+  }
+
+  private func startMediaServerExistsCheck(_ lookup: LibraryLookup = .fresh) {
     mediaServerExistsTask?.cancel()
     mediaServerExistsTask = Task { [weak self] in
-      await self?.loadMediaServerExists(reuseCard: reuseCard)
+      await self?.loadMediaServerExists(lookup)
       // 被取代的查询已取消，不能清掉新查询的句柄。
       guard !Task.isCancelled else { return }
       self?.mediaServerExistsTask = nil
@@ -2031,7 +2063,7 @@ class MediaDetailViewModel: ObservableObject {
         .filter { !($0.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         .prefix(4))
 
-    startMediaServerExistsCheck(reuseCard: true)
+    startMediaServerExistsCheck(initialLibraryLookup)
 
     // 进入详情页就拉豆瓣短评/影评第一页：独立任务、不参与首屏就绪判断、不做任何预载。
     loadDoubanDiscussionIfNeeded()
@@ -2115,6 +2147,8 @@ class MediaDetailViewModel: ObservableObject {
   /// 出栈时落下的状态会在退场画面里闪一下。
   func cancelForPop() {
     playbackAvailabilityObservation = nil
+    cardMappingObservation = nil
+    cardInterest = nil
     playbackEndObservations.removeAll()
     mediaServerExistsTask?.cancel()
     mediaServerExistsTask = nil
@@ -2154,6 +2188,7 @@ class MediaDetailViewModel: ObservableObject {
   /// 收起首帧播放占位：占位只等第一次核对，核对有了结果（或不再进行）就结束。
   /// 已经确认的播放目标不受影响，按钮由目标接着显示。
   private func endPlayButtonPlaceholder() {
+    cardInterest = nil
     if settlingCardStatus { settlingCardStatus = false }
     if showsPlayButtonPlaceholder { showsPlayButtonPlaceholder = false }
   }
@@ -2164,10 +2199,28 @@ class MediaDetailViewModel: ObservableObject {
     libraryJumpState = .unavailable
   }
 
-  private func loadMediaServerExists(reuseCard: Bool) async {
-    // 关闭应用内播放后仍要核对「跳转媒体库」。
+  /// 单条查库不读取来源映射。映射补齐后用完整详情参与批查，和卡片共享同一次读取。
+  private func playbackCardStatus(_ lookup: LibraryLookup, query: MediaStatusQuery) async throws -> MediaCardStatus? {
+    switch lookup {
+    case .fresh:
+      return nil
+    case .existingCard:
+      if query.media_source == "themoviedb" || preloadTask?.backendConfirmedTMDBTarget == nil
+        || !apiService.supportsMediaStatusMapping {
+        guard query == cardQuery else { return nil }
+        return try await apiService.existingCardStatus(for: query)
+      }
+    case .resolvedMapping:
+      guard apiService.supportsMediaStatusMapping else { return nil }
+    }
+    return try? await apiService.mediaCardStatus(for: query)
+  }
+
+  private func loadMediaServerExists(_ lookup: LibraryLookup) async {
+    // 只有跳转入口可见时，关闭应用内播放后才需要单独查库。
     let offersPlayback = apiService.playbackAvailability.offers(mediaType: detail.type)
-    guard detail.identity != nil, apiService.playbackAvailability.canReadMediaRows else {
+    guard offersPlayback || allowsLibraryJump, detail.identity != nil,
+      apiService.playbackAvailability.canReadMediaRows else {
       endPendingLibraryJump()
       endPlayButtonPlaceholder()
       return
@@ -2178,17 +2231,16 @@ class MediaDetailViewModel: ObservableObject {
     do {
       // 补齐的片名、年份也会影响匹配，仅完全相同的查询可以代替首次入库读取。
       // 关闭应用内播放时只按原流程查询 App 跳转，不为复用角标而启动直连核对。
-      let query = reuseCard && offersPlayback ? cardQuery : nil
       var candidate: MediaCardStatus?
-      if let query, query == MediaStatusQuery(detail),
+      if offersPlayback, let query = MediaStatusQuery(detail), cardQuery != nil,
         apiService.backendVersion.supportsReading(APIService.mediaStatusServerMinimumVersion),
-        let status = try await apiService.existingCardStatus(for: query) {
+        let status = try await playbackCardStatus(lookup, query: query), status.item != nil {
+        // 卡片未命中可能早于入库或来源映射，不能据此省略详情核对。
         // 等齐连接核对再取缓存。同名服务器改指别处时，目录更新会作废旧条目。
-        if status.item != nil {
-          verifiedCatalog = try await apiService.sessionScope.playbackCoordinator.playbackServerCatalog()
-        }
+        verifiedCatalog = try await apiService.sessionScope.playbackCoordinator.playbackServerCatalog()
         try apiService.validateSessionSnapshot(snapshot)
-        if query == cardQuery, apiService.sessionScope.mediaCardStatuses.cachedValue(for: query) == status {
+        if query == MediaStatusQuery(detail), cardQuery != nil,
+          apiService.sessionScope.mediaCardStatuses.cachedValue(for: query) == status {
           candidate = status
         }
       }
@@ -2236,6 +2288,7 @@ class MediaDetailViewModel: ObservableObject {
   private func publishLibraryAppURL(
     for ref: MediaServerItemRef?, snapshot: APIServiceSessionSnapshot
   ) async {
+    guard allowsLibraryJump else { return }
     let result = await resolveLibraryAppURL(for: ref)
     guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) else { return }
     switch result {

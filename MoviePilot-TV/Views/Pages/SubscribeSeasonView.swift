@@ -185,7 +185,7 @@ struct SubscribeSeasonContentView: View {
   private func performSeasonAction(_ season: TmdbSeason, isSubscribed: Bool) {
     let source = navigationCoordinator.sourceToken()
     viewModel.startSeasonAction(season: season, isSubscribed: isSubscribed) {
-      navigationCoordinator.isCurrent(source)
+      navigationCoordinator.isCurrent(source) && selectedSeasonDetail == nil && afterSeasonSheetDismiss == nil
     }
   }
 

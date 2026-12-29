@@ -363,8 +363,9 @@ struct CardLibraryLookup: View {
         guard api.canReadCardStatus else { hit = nil; return }
         guard request.visible else { return }
         let refresh = api.sessionScope.cardStatusInvalidations
-          .filter { source in
-            source == nil || (source?.source == query.media_source && source?.mediaId == query.media_id)
+          .filter { mapping in
+            guard let mapping else { return true }
+            return query.matchesMapping(mapping.identity, type: mapping.type)
           }
           .prepend(nil)
         for await _ in refresh.values {

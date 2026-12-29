@@ -74,20 +74,16 @@ final class SessionScope {
     ttl: 60, capacity: 1024, renewsTTLOnAccess: false,
     ttlForValue: { $0.item == nil ? 20 : 60 })
   let mediaStatusBatcher: MediaStatusBatcher
-  let cardStatusInvalidations = PassthroughSubject<MediaIdentity?, Never>()
+  let cardStatusInvalidations = PassthroughSubject<(identity: MediaIdentity, type: String)?, Never>()
   private var destinationChanges: AnyCancellable?
 
   /// /media/status 会用 MP 本机已知映射回查 TMDB。刚补齐关系时只重读此前未命中的来源。
   func mappingDidResolve(identity: MediaIdentity, type: String) {
-    var changed = false
     mediaCardStatuses.invalidate { key in
-      guard key.media_source == identity.source, key.media_id == identity.mediaId,
-        MediaIdentifier.normalizedTMDBType(key.mtype) == type,
-        mediaCardStatuses.cachedValue(for: key)?.item == nil else { return false }
-      changed = true
-      return true
+      key.matchesMapping(identity, type: type) && mediaCardStatuses.cachedValue(for: key)?.item == nil
     }
-    if changed { cardStatusInvalidations.send(identity) }
+    // 批查失败时没有可清的缓存，但屏幕上的卡片和已打开的详情仍需要新映射。
+    cardStatusInvalidations.send((identity, type))
   }
 
   private func invalidateCardStatuses() {

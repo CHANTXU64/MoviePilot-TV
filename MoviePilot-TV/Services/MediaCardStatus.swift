@@ -9,6 +9,10 @@ nonisolated struct MediaStatusQuery: Hashable, Encodable, Sendable {
   let mtype: String
   let season: Int?
 
+  func matchesMapping(_ identity: MediaIdentity, type: String) -> Bool {
+    media_source == identity.source && media_id == identity.mediaId && MediaIdentifier.normalizedTMDBType(mtype) == type
+  }
+
   init?(_ media: MediaInfo) {
     guard !media.isCollection, media.subscribeShare == nil,
       let type = media.type, type == "电影" || type == "电视剧", (media.season ?? 0) >= 0
@@ -57,10 +61,18 @@ final class MediaStatusBatcher {
 
   private struct Entry {
     let query: MediaStatusQuery
-    let result = SharedResult<MediaCardStatus>()
+    let completion = SharedResult<MediaCardStatus>()
     let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+
+    func finish(_ result: Result<MediaCardStatus, Error>) {
+      guard completion.result == nil else { return }
+      completion.complete(with: result)
+    }
   }
 
+  #if TESTING
+    var beforeDispatchForTesting: (() async -> Void)?
+  #endif
   private var pending: [Entry] = []
   private var scheduled = false
   private var running = 0
@@ -76,11 +88,20 @@ final class MediaStatusBatcher {
       scheduled = true
       Task {
         try? await Task.sleep(for: .milliseconds(12))
+        #if TESTING
+          await beforeDispatchForTesting?()
+        #endif
         scheduled = false
         drain()
       }
     }
-    return try await entry.result.wait().get()
+    // 超过自身预算只结束这一项，不能取消同批里刚加入的请求。
+    let expiry = Task {
+      try await Task.sleep(until: entry.deadline, clock: .continuous)
+      entry.finish(.failure(URLError(.timedOut)))
+    }
+    defer { expiry.cancel() }
+    return try await entry.completion.wait().get()
   }
 
   /// 点进详情时让这一项随下一批发出，无需排在快速滚过的整页卡片之后。
@@ -88,6 +109,12 @@ final class MediaStatusBatcher {
     if let index = pending.firstIndex(where: { $0.query == query }), index > 0 {
       pending.insert(pending.remove(at: index), at: 0)
     }
+  }
+
+  /// 同批共用一次 HTTP 请求，排队最久的卡片不能缩短新卡和详情的等待预算。
+  static func requestTimeout(deadlines: [ContinuousClock.Instant], now: ContinuousClock.Instant = .now) -> TimeInterval {
+    guard let latest = deadlines.max() else { return 0 }
+    return min(5, max(0, now.duration(to: latest) / .seconds(1)))
   }
 
   private func drain() {
@@ -99,9 +126,9 @@ final class MediaStatusBatcher {
       let entries = pending.prefix(50)
       pending.removeFirst(entries.count)
       let batch = entries.filter { entry in
-        guard entry.deadline > .now, entry.result.waiterCount > 0,
+        guard entry.deadline > .now, entry.completion.waiterCount > 0,
           service.sessionScope.mediaCardStatuses.hasWaiters(for: entry.query) else {
-          entry.result.complete(with: .failure(CancellationError()))
+          entry.finish(.failure(CancellationError()))
           return false
         }
         return true
@@ -114,31 +141,34 @@ final class MediaStatusBatcher {
           drain()
         }
         do {
-          // 从入队起计时，翻页积压的卡片不再多等一个完整的网络超时。
-          guard let deadline = batch.map(\.deadline).min() else { return }
-          let remaining = ContinuousClock.now.duration(to: deadline) / .seconds(1)
-          guard remaining > 0 else { throw CancellationError() }
-          let statuses = try await service.fetchMediaCardStatuses(batch.map(\.query), timeout: min(5, remaining))
+          let timeout = Self.requestTimeout(deadlines: batch.map(\.deadline))
+          guard timeout > 0 else { throw CancellationError() }
+          let statuses = try await service.fetchMediaCardStatuses(batch.map(\.query), timeout: timeout)
           for (entry, status) in zip(batch, statuses) {
-            entry.result.complete(with: .success(status))
+            entry.finish(.success(status))
           }
         } catch {
-          for entry in batch { entry.result.complete(with: .failure(error)) }
+          for entry in batch { entry.finish(.failure(error)) }
         }
       }
     }
   }
 
   func discardPending() {
-    for entry in pending { entry.result.complete(with: .failure(CancellationError())) }
+    for entry in pending { entry.finish(.failure(CancellationError())) }
     pending.removeAll()
   }
 }
 
 extension APIService {
-  static let mediaStatusMinimumVersion = "v3.2.1"
+  nonisolated static let mediaStatusMinimumVersion = "v3.2.1"
   // v3.2.6 和 v3.2.7 只有 /mediaserver/exists 提供条目所属服务器。
-  static let mediaStatusServerMinimumVersion = "v3.2.8"
+  nonisolated static let mediaStatusServerMinimumVersion = "v3.2.8"
+
+  /// 早期 v3.3.0 构建不会沿已有 TMDB 映射查库，v3.3.1 起才可依赖这项能力。
+  var supportsMediaStatusMapping: Bool {
+    backendVersion.supportsReading("v3.3.1")
+  }
 
   var canReadCardStatus: Bool {
     isValid && isLoggedIn && backendVersion.supportsReading(Self.mediaStatusMinimumVersion)

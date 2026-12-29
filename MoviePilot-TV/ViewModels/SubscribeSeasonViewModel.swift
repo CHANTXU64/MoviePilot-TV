@@ -257,13 +257,15 @@ class SubscribeSeasonViewModel: ObservableObject {
   }
 
   /// 只有 TMDB 主身份有集行和剧集组目录。按季过滤得到的一条记录不能证明整剧只有一季。
-  func detailSeasonPresentation(episodeSeasons: [TmdbSeason]? = nil) -> DetailSeasonPresentation {
+  func detailSeasonPresentation(
+    episodeSeasons: [TmdbSeason]? = nil, awaitingFullSeasonList: Bool = false
+  ) -> DetailSeasonPresentation {
     guard let apiService, apiService.accessPolicy.canSubscribe(to: "电视剧"),
       apiService.accountData.bool(for: .simplifySingleSeason),
       let tmdbID = MediaDetailEpisodeSeasons.tmdbID(for: mediaInfo),
       let primaryID = mediaInfo.identity?.mediaId, Int(primaryID) == tmdbID,
       selectedGroupId.isEmpty, !mediaInfo.reportsEpisodeGroups, trimmedNonEmpty([mediaInfo.episode_group]) == nil,
-      !hasSeasonLoadError, !episodeGroupCatalog.hasLoadFailed,
+      !hasSeasonLoadError, !episodeGroupCatalog.hasLoadFailed, episodeGroups.isEmpty,
       standardSeasonInfos.count == 1, let season = standardSeasonInfos.first,
       let number = season.subscriptionSeason,
       !MediaDetailEpisodeSeasons.needsLookup(standardSeasonInfos, media: mediaInfo)
@@ -271,9 +273,9 @@ class SubscribeSeasonViewModel: ObservableObject {
     if let episodeSeasons {
       guard episodeSeasons.count == 1, episodeSeasons.first?.season_number == number else { return .shelf }
     } else if mediaInfo.season != nil && (mediaInfo.season_info ?? []).isEmpty {
-      return .shelf
+      // 按季查询返回一季时，等待集行的全季目录，不能先给出分季订阅的结论。
+      return awaitingFullSeasonList ? .checking : .shelf
     }
-    if !episodeGroups.isEmpty { return .shelf }
     return episodeGroupCatalog.hasNoGroups ? .single(season) : .checking
   }
 
@@ -691,13 +693,17 @@ class SubscribeSeasonViewModel: ObservableObject {
     }
   }
 
+  private var canPresentSeasonAction: Bool {
+    sheetSubscribe == nil && showUnsubscribeConfirm == nil && episodeTrialNoticeSeason == nil
+  }
+
   /// 从季卡或详情页头部按下时就占用这一季。刷新只核实原意图，不能把订阅变成取消，反之亦然。
   @discardableResult
   func startSeasonAction(
     season: TmdbSeason, isSubscribed: Bool?, isCurrent: @escaping @MainActor () -> Bool
   ) -> Task<Void, Never>? {
     guard let apiService, apiService.accessPolicy.canSubscribe(to: "电视剧"), let number = season.subscriptionSeason,
-      sheetSubscribe == nil, showUnsubscribeConfirm == nil, episodeTrialNoticeSeason == nil,
+      canPresentSeasonAction,
       subscribingSeasons.insert(number).inserted
     else { return nil }
     let snapshot = apiService.sessionSnapshot()
@@ -711,7 +717,8 @@ class SubscribeSeasonViewModel: ObservableObject {
           guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot), isCurrent(),
             await checkSubscriptionStatus(forceRefresh: true),
             !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot), apiService.accessPolicy.canSubscribe(to: "电视剧"),
-            isCurrent(), effectiveEpisodeGroup == group, isSeasonHeldByEpisodeTrial(seasonNumber) == heldByTrial
+            isCurrent(), canPresentSeasonAction, effectiveEpisodeGroup == group,
+            isSeasonHeldByEpisodeTrial(seasonNumber) == heldByTrial
           else { return nil }
           return isSeasonSubscribed(seasonNumber)
         },

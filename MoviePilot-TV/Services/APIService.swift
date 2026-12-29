@@ -1589,7 +1589,7 @@ class APIService: ObservableObject {
       requestedSeason: query.season, serverKey: serverKey)
     cache.removeCachedValue(forKey: forwardKey)
     cache.removeCachedValue(forKey: "match|" + forwardKey)
-    if isSessionUnchanged(from: snapshot), MediaMapping.acceptsEcho(
+    if isSessionUnchanged(from: snapshot), supportsMediaStatusMapping, MediaMapping.acceptsEcho(
       stored, source: query.source, mediaID: query.mediaId, mediaType: query.mediaType, requestedSeason: query.season
     ) {
       sessionScope.mappingDidResolve(

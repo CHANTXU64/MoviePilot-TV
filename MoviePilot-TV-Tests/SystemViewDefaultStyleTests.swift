@@ -391,6 +391,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
   func testMediaDetailHeaderFocusOnlyTargetsVisiblePermittedActionsInSource() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/MediaDetailView.swift")
+      .replacingOccurrences(of: #"/\*[\s\S]*?\*/"#, with: "", options: .regularExpression)
     let containerSource = try Self.source(
       at: "MoviePilot-TV/Views/Pages/MediaDetailContainerView.swift"
     )
@@ -398,7 +399,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(source.contains("@ObservedObject private var apiService: APIService"))
     XCTAssertTrue(source.contains("private var canJumpToTMDB: Bool"))
     XCTAssertTrue(source.contains("private var preferredHeaderFocus: ButtonField?"))
-    XCTAssertTrue(source.contains("if presentationStyle == .standard, !hasAppeared {"))
+    XCTAssertTrue(source.contains("if presentationStyle == .standard, !hasAppeared, !didReceiveInitialFocus {"))
     XCTAssertTrue(source.contains("if let preferredHeaderFocus {"))
     XCTAssertFalse(source.contains("isFocusEnabled"))
     XCTAssertFalse(source.contains("requestPreferredHeaderFocus"))
@@ -407,19 +408,20 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(source.contains("case play, subscribe, search, otherInfo"))
     // 播放按钮只在可应用内播放时出现，焦点目标随之存在。
     XCTAssertTrue(source.contains("let playbackTarget = viewModel.inAppPlaybackTarget"))
-    XCTAssertTrue(
-      source.contains("if playbackTarget != nil || viewModel.showsPlayButtonPlaceholder {"))
+    XCTAssertTrue(source.contains("viewModel.inAppPlaybackTarget != nil || viewModel.showsPlayButtonPlaceholder"))
+    XCTAssertTrue(source.contains("if showsHeaderPlay {"))
     XCTAssertFalse(source.contains("equals: .tmdbJump"))
     XCTAssertTrue(source.contains(".focused($focusedButton, equals: .otherInfo)"))
     // 渐进渲染：加载期头部按钮仍可聚焦（保证焦点进详情页、Menu 能 pop 而非退出 App），
     // 但 action 门禁忽略按下；只有第二页内容用 disabled 挡焦点。
     XCTAssertTrue(source.contains("guard allowsRequests, !isEntryLoading else { return }"))
     // 第二页内容在加载期、以及第一页显示时焦点不在头部按钮上（例如停在 Tab 栏）时退出焦点树。
-    // 头部按钮有两个焦点来源，TMDB 和跳转媒体库走 `focusedAuxiliaryHeader`，漏一个就会锁死第二页。
+    // 头部按钮有两个焦点来源，TMDB 和播放选项走 `focusedAuxiliaryHeader`，漏一个就会锁死第二页。
     XCTAssertTrue(source.contains("private var locksContentPage: Bool"))
     XCTAssertTrue(source.contains("!showContentPage && focusedButton == nil && focusedAuxiliaryHeader == nil"))
     XCTAssertTrue(source.contains(".focused($focusedAuxiliaryHeader, equals: .tmdb)"))
-    XCTAssertTrue(source.contains(".focused($focusedAuxiliaryHeader, equals: .library)"))
+    XCTAssertTrue(source.contains(".focused($focusedAuxiliaryHeader, equals: .playbackOptions)"))
+    XCTAssertFalse(source.contains(".focused($focusedAuxiliaryHeader, equals: .library)"))
     XCTAssertEqual(
       source.components(separatedBy: ".disabled(isEntryLoading || locksContentPage)").count - 1, 1)
     // 加载期被 disabled 的位置逐条登记：订阅、搜索菜单按钮和 TMDB 按钮保持可聚焦，焦点照样能进详情页。
@@ -441,11 +443,9 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       entryLoadingDisables.sorted(),
       [
         "isEntryLoading || locksContentPage",  // 第二页内容
-        "playbackTarget == nil || isEntryLoading || !allowsRequests",  // 播放
         "playbackTarget == nil || isEntryLoading || !allowsRequests",  // 播放选项（只有电影有）
         "!isDoubanButtonReady || isEntryLoading",  // 豆瓣
         "isEntryLoading || !allowsRequests",  // 来源跳转
-        "libraryAppURL == nil || isEntryLoading || !allowsRequests",  // 跳转媒体库
         "!allowsRequests || isEntryLoading",  // 搜索菜单里的菜单项，菜单按钮本身仍可聚焦
       ].sorted(),
       "加载期新增 disabled 前先确认焦点仍能进详情页，再登记到这里")
@@ -475,7 +475,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       source.contains(".disabled(detail.canDirectlySubscribe && viewModel.isUnsubscribing)")
     )
     XCTAssertTrue(
-      source.contains("if detail.canDirectlySubscribe && viewModel.isUnsubscribing")
+      source.contains("if detail.canDirectlySubscribe && unsubscribing")
     )
     XCTAssertFalse(source.contains("|| isSeasonInformationUnavailable"))
     XCTAssertFalse(source.contains(".opacity(isSeasonInformationUnavailable"))
