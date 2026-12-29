@@ -509,6 +509,8 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
   let serverName: String
   /// 这台服务器上找到了这部剧
   let hasSeries: Bool
+  /// 搜索未读全时，只有核对过的整剧副本才能直接复用这一索引。
+  var copyCoverage = EpisodeCopyCoverage()
   /// 确定的对应：TMDB 单集 ID → 有文件的单集条目。带编号的按服务器返回的顺序在前（同一集在多个媒体库里各有一条），
   /// 接着是多集文件覆盖的、按整理记录对上的、按外部编号反查到的和按标题核实的。
   private(set) var confirmed: [Int: [ServerMediaItem]]

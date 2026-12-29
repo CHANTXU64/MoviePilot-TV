@@ -3,8 +3,8 @@ import Foundation
 /// 按 key 合并在途请求、最新者胜出的内存缓存。会话/代际失效与“旧结果不得回写”都在这里统一处理，
 /// 调用方只提供 key、加载闭包和自身的校验（会话快照、任务取消）。
 ///
-/// - 普通读取：命中未过期缓存直接返回；否则加入同 key 仍在运行的加载，没有才发起新加载。
-/// - 强制刷新：跳过缓存发起新加载。同 key 每次新加载都接在上一个加载之后形成取代链；
+/// - 普通读取：命中未过期缓存直接返回；否则加入同 key、同组仍在运行的加载，没有才发起新加载。
+/// - 强制刷新：跳过缓存发起新加载。同 key 同组的加载接在上一个加载之后形成取代链，其他组的等待者用自己的时限重读；
 ///   只要该 key 还有调用者在等待，链尾就一直保留，之后的加载都能接上。被取代加载的成功或失败
 ///   既不写缓存，也不返回；它的等待者沿取代链走到链尾，拿到最新加载的成功或失败。
 /// - `invalidateAll()`：推进代际并清空缓存。在途加载不取消（可能正在执行重登等不可中断流程），
@@ -23,7 +23,15 @@ import Foundation
 ///   也不会覆盖这个键已有的值；调用方照常拿到本次结果。不传时所有值都用 `ttl`。
 @MainActor
 final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
+  /// 完成值按业务键共享。截止时间不同的调用只合并同组的在途请求，最后一位等待者退出时取消该组。
+  private struct FlightKey: Hashable {
+    let item: Key
+    let group: UUID?
+  }
+
   private final class Flight {
+    let group: UUID?
+    var mayStore = true
     let generation: UInt64
     /// 同 key 在本次之后发起的下一个加载。
     var successor: Flight?
@@ -39,7 +47,8 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     /// 没人等它了（或被取代），已取消；之后的读取不再跟它。
     private(set) var isAbandoned = false
 
-    init(generation: UInt64) {
+    init(group: UUID?, generation: UInt64) {
+      self.group = group
       self.generation = generation
     }
 
@@ -65,11 +74,16 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   private let cancelsAbandonedLoads: Bool
   private let now: () -> Date
   private var entries: [Key: Entry] = [:]
-  /// 每个 key 最近发起的加载（取代链的链尾）；运行中或该 key 仍有调用者等待时保留。
-  private var latestFlights: [Key: Flight] = [:]
+  /// 每个业务键按发起顺序保留各组的链尾。普通请求只有一组，不扫描无关业务键。
+  private var latestFlights: [Key: [Flight]] = [:]
+
+  private func latest(for key: FlightKey) -> Flight? {
+    latestFlights[key.item]?.first { $0.group == key.group }
+  }
+
   /// 每个 key 仍在 `value(for:)` 内的调用者数。按 key 而不按单个加载计数：
   /// 仍阻塞在链上较早加载的调用者，之后也会沿链走到链尾。
-  private var activeCallers: [Key: Int] = [:]
+  private var activeCallers: [FlightKey: Int] = [:]
   private var generation: UInt64 = 0
 
   // 与 Flight 一样，无需在 MainActor 上执行额外清理。
@@ -96,14 +110,17 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   func value(
     for key: Key,
     forceRefresh: Bool = false,
+    flightGroup: UUID? = nil,
     acceptsCachedValue: (Value) -> Bool = { _ in true },
+    checkJoinedValue: Bool = false,
     validate: () throws -> Void,
     onInvalidatedFailure: (Error) -> Void = { _ in },
     shouldStore: @escaping @MainActor () -> Bool = { true },
     load: @escaping @MainActor () async throws -> Value
   ) async throws -> Value {
-    activeCallers[key, default: 0] += 1
-    defer { endCall(for: key) }
+    let identifier = FlightKey(item: key, group: flightGroup)
+    activeCallers[identifier, default: 0] += 1
+    defer { endCall(for: identifier) }
     var firstLookup = true
     while true {
       try validate()
@@ -115,16 +132,19 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
       }
 
       var flight: Flight
-      if !startsNewLoad, let running = latestFlights[key], !running.isFinished, !running.isAbandoned {
+      var joined = false
+      if !startsNewLoad, let running = latest(for: identifier), !running.isFinished, !running.isAbandoned {
         flight = running
+        joined = true
       } else {
-        flight = startFlight(for: key, shouldStore: shouldStore, load: load)
+        flight = startFlight(for: identifier, refreshing: startsNewLoad, shouldStore: shouldStore, load: load)
       }
       firstLookup = false
 
       var result = try await flight.completion.wait()
       while let successor = flight.successor {
         flight = successor
+        joined = true
         result = try await flight.completion.wait()
       }
 
@@ -134,6 +154,8 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
       case .success(let value):
         try validate()
         guard flight.generation == generation else { continue }
+        // 不同调用者需要的清单范围可能不同。只复核别人的结果，自己读到缺口时照常交给上层处理。
+        if joined && checkJoinedValue && !acceptsCachedValue(value) { continue }
         return value
       case .failure(let error):
         // 共享加载不随单个等待者取消；已取消的等待者只收到取消，不收到共享加载的业务错误。
@@ -169,7 +191,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   /// 只作废这次写入影响的键，尚在等待该键的读取方会重新取值。
   func invalidate(_ key: Key) {
     entries.removeValue(forKey: key)
-    latestFlights.removeValue(forKey: key)?.abandon()
+    latestFlights.removeValue(forKey: key)?.forEach { $0.abandon() }
   }
 
   /// 同一写入目标可能对应几代连接的缓存和在途读取。
@@ -187,12 +209,13 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   /// 取得此刻在途加载的等待入口。稍后开始等时，即使加载已结束或作废，也不会发起新加载。
   /// 只等待该次加载结束，结果仍须通过 cachedValue 读取，以遵守缓存的有效期与作废规则。
   func pendingLoad(for key: Key) -> (@MainActor @Sendable () async throws -> Void)? {
-    guard let flight = latestFlights[key], !flight.isFinished, !flight.isAbandoned else { return nil }
+    let identifier = FlightKey(item: key, group: nil)
+    guard let flight = latest(for: identifier), !flight.isFinished, !flight.isAbandoned else { return nil }
     return { [self] in
       try Task.checkCancellation()
       guard flight.generation == generation, !flight.isAbandoned else { throw CancellationError() }
-      activeCallers[key, default: 0] += 1
-      defer { endCall(for: key) }
+      activeCallers[identifier, default: 0] += 1
+      defer { endCall(for: identifier) }
       let result = try await flight.completion.wait()
       guard flight.generation == generation, !flight.isAbandoned, flight.successor == nil else {
         throw CancellationError()
@@ -218,10 +241,18 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   }
 
   private func startFlight(
-    for key: Key, shouldStore: @escaping @MainActor () -> Bool,
+    for key: FlightKey, refreshing: Bool, shouldStore: @escaping @MainActor () -> Bool,
     load: @escaping @MainActor () async throws -> Value
   ) -> Flight {
-    let flight = Flight(generation: generation)
+    let previous = latest(for: key)
+    if refreshing {
+      for other in latestFlights[key.item] ?? [] where other.group != key.group {
+        entries.removeValue(forKey: key.item)
+        other.abandon()
+      }
+    }
+    latestFlights[key.item]?.removeAll { refreshing || $0.group == key.group }
+    let flight = Flight(group: key.group, generation: generation)
     flight.task = Task { [weak self] in
       let result: Result<Value, Error>
       do {
@@ -234,42 +265,48 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     }
     // 普通读取只在链尾已完成时才会新发加载，因此无论是否强刷，都接在链尾之后。
     // 被取代的加载结果不会被用：打开 `cancelsAbandonedLoads` 时直接取消它（它的等待者沿链走到新的这次）。
-    if cancelsAbandonedLoads, let previous = latestFlights[key], !previous.isFinished { previous.abandon() }
-    latestFlights[key]?.successor = flight
-    latestFlights[key] = flight
+    if cancelsAbandonedLoads || key.group != nil, let previous, !previous.isFinished { previous.abandon() }
+    previous?.successor = flight
+    latestFlights[key.item, default: []].append(flight)
     return flight
   }
 
-  private func finish(key: Key, flight: Flight, result: Result<Value, Error>, shouldStore: () -> Bool) {
+  private func finish(key: FlightKey, flight: Flight, result: Result<Value, Error>, shouldStore: () -> Bool) {
     // 调用方可能都已取消退出，完成时同样检查是否可以释放链尾。
-    releaseLatestIfSettled(for: key)
-    guard !flight.isAbandoned, flight.successor == nil, flight.generation == generation,
+    defer { releaseLatestIfSettled(for: key) }
+    guard flight.mayStore, !flight.isAbandoned, flight.successor == nil, flight.generation == generation,
       case .success(let value) = result
     else { return }
     // 读取仍然有效，但分区已变时，只交给本轮调用者，不能留给后来切回原分区的请求。
-    guard shouldStore() else { entries.removeValue(forKey: key); return }
-    store(value, for: key)
+    guard shouldStore() else { entries.removeValue(forKey: key.item); return }
+    guard store(value, for: key.item) else { return }
+    // 新组确实写入后才阻止旧结果覆盖。短请求失败或面板中途关闭，不影响另一组缓存成功的结果。
+    for older in latestFlights[key.item] ?? [] {
+      if older === flight { break }
+      older.mayStore = false
+    }
   }
 
-  private func endCall(for key: Key) {
+  private func endCall(for key: FlightKey) {
     let remaining = (activeCallers[key] ?? 1) - 1
     if remaining > 0 {
       activeCallers[key] = remaining
     } else {
       activeCallers.removeValue(forKey: key)
       // 最后一个等待者走了、加载还没完成：没人要结果了，取消它，不再往下派发。
-      if cancelsAbandonedLoads, let running = latestFlights[key], !running.isFinished { running.abandon() }
+      if cancelsAbandonedLoads || key.group != nil, let running = latest(for: key), !running.isFinished { running.abandon() }
     }
     releaseLatestIfSettled(for: key)
   }
 
   /// 链尾已完成且该 key 没有调用者在等待时，不会再有人沿链走到它，才释放。
-  private func releaseLatestIfSettled(for key: Key) {
-    guard activeCallers[key] == nil, latestFlights[key]?.isFinished == true else { return }
-    latestFlights.removeValue(forKey: key)
+  private func releaseLatestIfSettled(for key: FlightKey) {
+    guard activeCallers[key] == nil, latest(for: key)?.isFinished == true else { return }
+    latestFlights[key.item]?.removeAll { $0.group == key.group }
+    if latestFlights[key.item]?.isEmpty == true { latestFlights.removeValue(forKey: key.item) }
   }
 
-  private func store(_ value: Value, for key: Key) {
+  private func store(_ value: Value, for key: Key) -> Bool {
     let lifetime: TimeInterval?
     if let ttlForValue {
       lifetime = ttlForValue(value)
@@ -277,7 +314,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
       lifetime = ttl
     }
     // 这个值不值得缓存（例如空列表）：不存，也不覆盖已有的非空值。
-    guard let lifetime else { return }
+    guard let lifetime else { return false }
     if entries[key] == nil, entries.count >= capacity,
       let evictedKey = entries.min(by: { $0.value.expiresAt < $1.value.expiresAt })?.key
     {
@@ -285,5 +322,6 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     }
     entries[key] = Entry(
       value: value, generation: generation, expiresAt: now().addingTimeInterval(lifetime), lifetime: lifetime)
+    return true
   }
 }

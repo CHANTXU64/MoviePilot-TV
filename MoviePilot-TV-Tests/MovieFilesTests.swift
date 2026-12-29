@@ -157,6 +157,10 @@ final class MovieFilesTests: XCTestCase {
     files.lastPlayed = second.preference
     panel.load(files, partial: true)
     XCTAssertEqual(panel.current?.id, first.id, "已确认首选，不用等上次播放")
+    files.searching.insert(first.destination)
+    panel.load(files, partial: true)
+    XCTAssertEqual(panel.current?.id, first.id, "同服还在补查其他条目，也能用本轮已核实的首选")
+    files.searching.remove(first.destination)
 
     files.preferred = second.preference
     files.lastPlayed = first.preference
@@ -226,6 +230,33 @@ final class MovieFilesTests: XCTestCase {
     panel.load(list([first, second]))
     XCTAssertNil(panel.preferred)
     XCTAssertFalse(try XCTUnwrap(panel.current).file.isPreferred)
+  }
+
+  func testMovieRetryLetsUserSwitchReadyFilesWhileOtherServerIsPending() throws {
+    let a = file("a")
+    let b = file("b")
+    func ready(_ file: MovieFile) -> MovieFileOption {
+      let details = EpisodeFileDetails(
+        file: file.id, sources: [ServerMediaSource(id: "v")],
+        defaultChoice: .init(index: 0, role: .regular, reason: .serverOrder), settings: .init(), memory: .init())
+      return MovieFileOption(file: file, details: details)
+    }
+    var panel = MoviePlaybackPanel()
+    panel.load(list([ready(a), .init(file: b, details: nil)]))
+    XCTAssertTrue(panel.offersRetry)
+    panel.beginRefresh()
+    var partial = list([ready(a), ready(b)], unread: ["乙"])
+    partial.searching = [try XCTUnwrap(partial.servers.first?.destination)]
+    panel.load(partial, partial: true)
+    XCTAssertTrue(panel.searching)
+    XCTAssertTrue(panel.canPlay)
+    XCTAssertTrue(panel.offersRetry)
+    XCTAssertTrue(panel.isRefreshing)
+    panel.choose(b)
+    XCTAssertEqual(panel.choice?.file.id, b.id)
+    panel.load(list([ready(a), ready(b)]))
+    XCTAssertEqual(panel.current?.id, b.id)
+    XCTAssertFalse(panel.offersRetry)
   }
 
   func testMoviePanelDistinguishesMissingFilesFromUnavailableDetails() {

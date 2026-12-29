@@ -21,9 +21,10 @@ struct MoviePilotConnector: Sendable {
 }
 
 struct MoviePilotServerConnection: MediaServerConnection {
-  let client: MoviePilotMediaClient
+  var client: MoviePilotMediaClient
   let reportingIdentity: PlaybackReportingIdentity
   let stream: MoviePilotConnector.StreamLoader?
+  var panelRead: PlaybackPanelRead? { client.panelRead }
   var additionalPartsCache: AdditionalPartsCachePolicy { .derivedFromItem }
   var filePreparation: PlaybackFilePreparation { .itemOnly }
   func validateForReading() throws { try client.check() }
@@ -41,11 +42,11 @@ struct MoviePilotServerConnection: MediaServerConnection {
     try await client.detail(id, timeout: timeout)?.item()
   }
 
-  func items(ids: [String]) async throws -> [ServerMediaItem] { [] }
+  func items(ids: [String], includingMediaSources: Bool) async throws -> [ServerMediaItem] { [] }
 
-  func items(
+  func searchItems(
     matching expected: LibraryItemExpectation, includingMediaSources: Bool
-  ) async throws -> [ServerMediaItem] { [] }
+  ) async throws -> ServerItemSearch { .init() }
 
   func episodes(seriesID: String) async throws -> ServerEpisodeRead {
     try await client.episodes(seriesID: seriesID)

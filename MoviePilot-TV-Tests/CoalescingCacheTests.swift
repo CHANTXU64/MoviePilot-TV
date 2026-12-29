@@ -70,6 +70,108 @@ final class CoalescingCacheTests: XCTestCase {
     }
   }
 
+  func testIndependentFlightsShareCompletedResultsAndIgnoreOlderCompletions() async throws {
+    let cache = CoalescingCache<String, String>(ttl: 60, capacity: 10)
+    let gate = LoadGate()
+    let slow = Task {
+      try await cache.value(for: "item", flightGroup: UUID(), validate: {}) {
+        await gate.wait()
+        return "panel"
+      }
+    }
+    await gate.waitForArrival()
+    XCTAssertNil(cache.pendingLoad(for: "item"))
+    let normal = try await cache.value(for: "item", validate: {}) { "header" }
+    gate.open()
+    let late = try await slow.value
+    XCTAssertEqual(normal, "header")
+    XCTAssertEqual(late, "panel")
+    let next = try await cache.value(for: "item", flightGroup: UUID(), validate: {}) { "unexpected" }
+    XCTAssertEqual(next, "header")
+  }
+
+  func testFailedShortReadDoesNotPreventPanelFromCachingItsResult() async throws {
+    let cache = CoalescingCache<String, String>(ttl: 60, capacity: 10)
+    let gate = LoadGate()
+    let slow = Task {
+      try await cache.value(for: "item", flightGroup: UUID(), validate: {}) {
+        await gate.wait()
+        return "panel"
+      }
+    }
+    await gate.waitForArrival()
+    let failed = try? await cache.value(for: "item", validate: {}) { throw CoalescingCacheTestError.rejected }
+    XCTAssertNil(failed)
+    gate.open()
+    _ = try await slow.value
+    XCTAssertEqual(cache.cachedValue(for: "item"), "panel")
+  }
+
+  func testGroupedReadSharesItsBudgetAndCancelsWhenAbandoned() async throws {
+    let cache = CoalescingCache<String, String>(ttl: 60, capacity: 10)
+    let group = UUID()
+    let gate = LoadGate()
+    let started = LoadGate()
+    let cancelled = LoadGate()
+    let first = Task {
+      try await cache.value(for: "item", flightGroup: group, validate: {}) {
+        started.open()
+        do {
+          try await Task.sleep(for: .seconds(5))
+        } catch {
+          cancelled.open()
+          throw error
+        }
+        return "unexpected"
+      }
+    }
+    await started.wait()
+    let other = Task {
+      try await cache.value(for: "item", flightGroup: group, validate: { gate.open() }) {
+        XCTFail("同一轮应复用在途读取")
+        return "unexpected"
+      }
+    }
+    await gate.wait()
+    first.cancel()
+    _ = try? await first.value
+    other.cancel()
+    _ = try? await other.value
+    let stopped: Bool? = await PlaybackMetadataLookup.withinTimeout(.seconds(1)) {
+      await cancelled.wait()
+      return true
+    }
+    cancelled.open()
+    XCTAssertEqual(stopped, true)
+    XCTAssertNil(cache.cachedValue(for: "item"))
+  }
+
+  func testQueueChecksCoverageWhenJoiningAnOrdinaryCardRead() async throws {
+    let cache = CoalescingCache<String, Set<Int>>(ttl: 60, capacity: 2)
+    let gate = LoadGate()
+    let cards = Task {
+      try await cache.value(for: "series", validate: {}) {
+        await gate.wait()
+        return Set(1...20)
+      }
+    }
+    await gate.waitForArrival()
+    var reads = 0
+    let queue = try await cache.value(
+      for: "series", acceptsCachedValue: { $0.contains(21) }, checkJoinedValue: true,
+      validate: { gate.open() }
+    ) {
+      reads += 1
+      return Set(1...21)
+    }
+    let first = try await cards.value
+    // 卡片若在补查开始后恢复执行，会沿取代链拿到同一份完整清单。
+    XCTAssertTrue(first == Set(1...20) || first == Set(1...21))
+    XCTAssertEqual(queue, Set(1...21))
+    XCTAssertEqual(reads, 1)
+    XCTAssertEqual(cache.cachedValue(for: "series"), queue)
+  }
+
   func testConcurrentReadsShareOneInFlightLoad() async throws {
     let cache = CoalescingCache<String, String>(ttl: 60, capacity: 10)
     let gate = LoadGate()

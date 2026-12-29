@@ -510,7 +510,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     }
   }
 
-  private var availabilityFailed: Bool {
+  var availabilityFailed: Bool {
     if case .failed = availability { return true }
     return false
   }

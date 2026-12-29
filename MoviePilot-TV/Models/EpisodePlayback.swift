@@ -164,6 +164,20 @@ nonisolated struct EpisodePlaybackContext: Equatable, Sendable {
   /// MoviePilot 入库查询给的整剧条目；按外部编号搜不到时，在它所属的服务器上按这个 ID 再找。
   let libraryItem: MediaServerItemRef?
   var origin: LibraryItemOrigin { libraryItem?.origin ?? .unconfirmed }
+
+  /// 面板或卡片实际展示的整剧副本，连播重建索引时也要能找到。它只用于查找，不能替代编号核对。
+  struct Copy: Equatable, Sendable {
+    let destination: PlaybackServer.Destination
+    let id: String
+  }
+  var copy: Copy?
+
+  func including(_ file: EpisodeFileCandidate?) -> Self {
+    guard let file, file.series == tmdbID, let id = file.ownerID else { return self }
+    var result = self
+    result.copy = Copy(destination: file.destination, id: id)
+    return result
+  }
   let seriesName: String?
   /// 播放中订阅时和剧名一起交给 MoviePilot，避免把同名的另一部剧当成已经订阅。
   let seriesYear: String?
@@ -218,7 +232,7 @@ nonisolated struct EpisodePlaybackContext: Equatable, Sendable {
 /// 按集播放时正在播（或要播）的一集：开播时冻结的上下文，加上这一集所在那一季的集列表（选中或找到这一集时的那份）。
 /// 播完一集重新读到的集列表可能不可信（MoviePilot 读 TMDB 失败时返回空列表），这时按这份找上一集、下一集。
 nonisolated struct QueuedEpisode: Equatable, Sendable {
-  let context: EpisodePlaybackContext
+  var context: EpisodePlaybackContext
   let episode: MoviePilotEpisode
   /// `episode` 所在季的 MoviePilot 集列表
   let seasonEpisodes: [MoviePilotEpisode]
@@ -514,6 +528,47 @@ nonisolated enum EpisodeAvailability: Equatable, Sendable {
   }
 }
 
+/// 清单截断时只确认已检查的整剧副本。单份集列表请求失败不影响同服其他已核实的副本。
+nonisolated struct EpisodeCopyCoverage: Equatable, Sendable {
+  var searched: Set<String>?
+  var failed: Set<String> = []
+  var unreadSeasons: [String: Set<ServerEpisodeRead.UnreadSeason>] = [:]
+
+  /// 页外补查只影响指定的这一集。映射已返回时，不能把旧选择带到新条目上。
+  struct UnreadSupplement: Equatable, Sendable {
+    let season: ServerEpisodeRead.Season
+    let episodeID: Int
+    let number: Int
+    let itemID: String?
+
+    func contains(_ file: EpisodeFileCandidate) -> Bool {
+      file.ownerID == season.seriesID && file.episode == episodeID
+        && file.item.seasonNumber == season.number && file.item.episodeNumber == number
+        && (file.item.episodeSeasonID == nil || season.id == nil || file.item.episodeSeasonID == season.id)
+        && season.listed[file.id.itemID] == nil && (itemID == nil || itemID == file.id.itemID)
+    }
+  }
+  var unreadSupplements: [UnreadSupplement] = []
+
+  func missing(_ id: String) -> Bool {
+    failed.contains(id) || searched?.contains(id) == false
+  }
+}
+
+nonisolated struct PendingEpisodeFiles: Equatable, Sendable {
+  /// 目录尚未核实，沿用的文件只能保存面板草稿。
+  var catalogUnavailable = false
+  var servers: Set<PlaybackServer.Destination> = []
+  var copies: [PlaybackServer.Destination: EpisodeCopyCoverage] = [:]
+
+  func contains(_ file: EpisodeFileCandidate) -> Bool {
+    if servers.contains(file.destination) { return true }
+    guard let copy = file.ownerID, let coverage = copies[file.destination] else { return false }
+    return coverage.missing(copy) || coverage.unreadSeasons[copy]?.contains { $0.contains(file.item) } == true
+      || coverage.unreadSupplements.contains { $0.contains(file) }
+  }
+}
+
 /// 详情页一季的查询结果，都与查询的集一一对应：每集能不能播、能播的集在服务器上的文件时长（秒），
 /// 和看到了哪里（0…1，没看或看完了为 nil）。
 nonisolated struct EpisodePlaybackLookup: Equatable, Sendable {
@@ -522,6 +577,27 @@ nonisolated struct EpisodePlaybackLookup: Equatable, Sendable {
   var watchProgress: [Double?] = []
   var combinedLabels: [String: String] = [:]
   var candidates: [Int: [EpisodeFileCandidate]] = [:]
+  var pendingFiles = PendingEpisodeFiles()
+
+  var missingParts: [Int: String] = [:]
+
+  /// 本轮同一服务器尚无结果或读取失败时保留上次的文件，确认缺失或服务器被替换后就不再沿用。
+  func keepingPending(from previous: [Int: [EpisodeFileCandidate]]) -> [Int: [EpisodeFileCandidate]] {
+    if pendingFiles.catalogUnavailable { return previous }
+    guard !pendingFiles.servers.isEmpty || !pendingFiles.copies.isEmpty else { return candidates }
+    var result = candidates
+    for (id, old) in previous {
+      for file in old where pendingFiles.contains(file) {
+        if result[id]?.contains(where: { $0.id == file.id }) != true {
+          result[id, default: []].append(file)
+        }
+      }
+    }
+    return result
+  }
+
+  /// 即使已有可播副本，也要让单集面板能重读其他未查全的服务器。
+  var incompleteServers: [String] = []
   var canSupplementEpisodes = false
 
   /// 只在本季的显示编号中说明已核实的覆盖范围。不能把离散集号连成区间。

@@ -134,6 +134,10 @@ nonisolated struct MovieFileList: Equatable, Sendable {
     var options: [MovieFileOption]
     /// 服务器没返回，或按外部编号搜索失败，只读到了入库 ID 对应的文件。
     let incomplete: Bool
+    /// 清单不完整时也能逐项确认已删除或不再属于本作品的副本。
+    var checkedIDs: Set<String> = []
+    /// 分卷、归属或轨道超时不影响已核实的文件清单，不能因此补回已删除的旧文件。
+    var incompleteDetails = false
   }
 
   var servers: [ServerRead]
@@ -164,6 +168,8 @@ nonisolated struct MovieFileList: Equatable, Sendable {
     func pending(_ record: MovieFilePreference?) -> Bool {
       guard let record, record.owner != nil,
         let server = servers.first(where: { $0.name == record.file.server }) else { return false }
+      // 只看本轮已核实的文件。仍在补读同服的其他副本时，沿用的旧文件不能抢先命中。
+      if server.options.contains(where: { record.matches($0.file) }) { return false }
       return searching.contains(server.destination)
         || (verifying.contains(server.name) && server.options.contains { $0.id == record.file })
     }
@@ -174,14 +180,16 @@ nonisolated struct MovieFileList: Equatable, Sendable {
     if let previous, unreadServers.contains(previous.id.server),
       let retained = options.first(where: { previous.matches($0.file) }) { return retained }
     if let header, header.file != preferred?.file, header.file != lastPlayed?.file {
-      if searching.contains(header.destination) { return nil }
+      if searching.contains(header.destination),
+        let server = servers.first(where: { $0.destination == header.destination }),
+        headerOption(header, in: server.options) == nil { return nil }
       if let current = headerOption(header, in: options) { return current }
     }
     let copies = firstServer.map { name in options.filter { $0.id.server == name } } ?? options
     return MovieFile.defaultIndex(in: copies.map(\.file)).map { copies[$0] }
   }
   var unreadServers: [String] { servers.filter { $0.incomplete && $0.options.isEmpty }.map(\.name) }
-  var partialServers: [String] { servers.filter { $0.incomplete && !$0.options.isEmpty }.map(\.name) }
+  var partialServers: [String] { servers.filter { ($0.incomplete || $0.incompleteDetails) && !$0.options.isEmpty }.map(\.name) }
   var options: [MovieFileOption] { keepingUnread(from: []) }
 
   /// 按目录顺序补回未能核对的文件。新读到的同号文件始终覆盖旧值，换地址或换账号后不沿用。
@@ -189,7 +197,10 @@ nonisolated struct MovieFileList: Equatable, Sendable {
     servers.flatMap { server in
       var options = server.options
       if server.incomplete {
-        options = previous.filter { $0.id.server == server.name && $0.file.destination == server.destination }
+        let removed = server.checkedIDs.subtracting(server.options.map { $0.id.itemID })
+        options = previous.filter {
+          $0.id.server == server.name && $0.file.destination == server.destination && !removed.contains($0.id.itemID)
+        }
         for fresh in server.options {
           if let index = options.firstIndex(where: { $0.id == fresh.id }) {
             options[index] = fresh

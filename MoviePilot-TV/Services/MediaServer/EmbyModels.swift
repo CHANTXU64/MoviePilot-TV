@@ -874,12 +874,16 @@ nonisolated struct EmbyPlaybackInfo: Decodable, Sendable {
 /// 只有确实读到 `Items: []` 才是空列表。部分条目坏掉时保留能读到的条目。
 nonisolated struct EmbyItemsPage: Decodable, Sendable {
   let items: [EmbyItem]
+  let rawCount: Int
+  let total: Int?
 
-  private enum CodingKeys: String, CodingKey { case items = "Items" }
+  private enum CodingKeys: String, CodingKey { case items = "Items", total = "TotalRecordCount" }
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     items = try LossyDecodable<EmbyItem>.decodeArray(in: container, forKey: .items)
+    rawCount = (try? container.nestedUnkeyedContainer(forKey: .items).count) ?? items.count
+    total = try? container.decode(Int.self, forKey: .total)
   }
 }
 

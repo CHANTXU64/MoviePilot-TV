@@ -76,11 +76,11 @@ final class PlaybackItemCache {
   }
 
   func additionalParts(
-    for key: PlaybackPartsKey, forceRefresh: Bool, validate: () throws -> Void,
+    for key: PlaybackPartsKey, forceRefresh: Bool, panel: PlaybackPanelRead? = nil, validate: () throws -> Void,
     load: @escaping @MainActor () async throws -> [PlaybackPart]
   ) async throws -> [PlaybackPart] {
     if forceRefresh { parts.removeCachedValue(forKey: key) }
-    return try await parts.value(for: key, forceRefresh: forceRefresh, validate: validate) {
+    return try await parts.value(for: key, forceRefresh: forceRefresh, flightGroup: panel?.flightGroup, validate: validate) {
       PartList(files: try await load(), policy: key.policy)
     }.files
   }

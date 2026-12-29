@@ -3,6 +3,8 @@ import SwiftUI
 /// 面板每次选文件都有独立的版本和轨道。切走后，即使旧菜单或请求仍在运行，也只能更改旧的选择。
 @MainActor @Observable
 final class EpisodePanelFile {
+  nonisolated deinit {}
+
   struct Request: Equatable {
     let episode: Int?
     let candidate: EpisodeFileCandidate?
@@ -20,6 +22,13 @@ final class EpisodePanelFile {
       guard self.episode == episode, self.retry == retry, let candidate, candidate.confirmed,
         candidates.first?.remembered != true else { return nil }
       return candidates.first(where: candidate.stillMatches)
+    }
+
+    /// 别服先返回时先保留已展示的请求和草稿，等本服有结论才按新的 retry 重读轨道。
+    func retainingDraft(from previous: Self?, pending: PendingEpisodeFiles) -> Self {
+      guard let previous, let candidate, pending.contains(candidate), hasSameFile(as: previous)
+      else { return self }
+      return previous
     }
 
     func hasSameFile(as other: Self) -> Bool {
@@ -64,6 +73,56 @@ final class EpisodePanelFile {
   }
 }
 
+/// 同一份状态决定面板文案、可见控件和实际起播参数。旧文件只能在原服务器未能核实时保留。
+@MainActor
+struct EpisodePanelSelection {
+  let panel: EpisodeEntry.Panel
+  let request: EpisodePanelFile.Request?
+  let active: EpisodeFileSelection?
+  let choice: EpisodePlaybackChoice
+  let offersPlayback: Bool
+
+  init(
+    entry: EpisodeEntry, episode: Int?, current: EpisodeFileCandidate?, chosen: EpisodeFileCandidate?,
+    file: EpisodePanelFile?, pending: PendingEpisodeFiles, retry: Int, searching: Bool
+  ) {
+    let retained = current.map(pending.contains) == true
+    offersPlayback = !pending.catalogUnavailable && (entry.offersPlayback || retained)
+    let selection = chosen ?? (retained ? current : nil)
+    if pending.catalogUnavailable {
+      // 试看入库状态可以跨重读保留，但不能替代本轮服务器目录。
+      panel = .init(.caution, "未能读取媒体服务器配置", entry.availability?.message, buttons: [.recheck])
+    } else {
+      panel = offersPlayback ? Self.panel(for: entry, chosen: selection, current: current) : entry.panel
+    }
+    if offersPlayback, selection == nil || current != nil {
+      request = EpisodePanelFile.Request(
+        episode: episode, candidate: current, availability: entry.availability, retry: retry
+      ).retainingDraft(from: file?.request, pending: pending)
+    } else {
+      request = nil
+    }
+    active = file?.request == request ? file?.selection : nil
+    choice = EpisodePlaybackChoice(
+      file: current, isFileChosen: searching || selection != nil || current?.isManualOnly == true, pick: active?.pick)
+  }
+
+  static func panel(
+    for entry: EpisodeEntry, chosen: EpisodeFileCandidate?, current: EpisodeFileCandidate?
+  ) -> EpisodeEntry.Panel {
+    if chosen != nil, current == nil, entry.offersPlayback {
+      return .init(.caution, "选中的文件已不可用", "请重新选择文件，或重新核对这一集。", buttons: [.recheck])
+    }
+    guard let current, chosen != nil || current.isManualOnly else { return entry.panel }
+    if !current.confirmed, let match = current.match {
+      return EpisodeEntry(
+        availability: .uncertain(server: current.id.server, match: match),
+        allowsSeasonDateOffset: entry.allowsSeasonDateOffset).panel
+    }
+    return EpisodeEntry(availability: .playable(server: current.id.server)).panel
+  }
+}
+
 /// 单集面板：统一阅读 Sheet 的两栏形式。左栏是剧名、时长和播出日期，下面先用一句醒目的结论说这一集能不能播、
 /// 试看到了哪一步，再用一两行小字说原因或下一步，最下面是能做的操作；右栏是简介，能播时下面是这份文件的
 /// 视频、音频和字幕，可以改选（见 `EpisodeFileSection`）。没有应用内播放时左栏只有信息，和原来的单集详情一样。
@@ -76,18 +135,23 @@ struct EpisodeActionSheet: View {
   let entry: EpisodeEntry
   /// 按下「取消试看」到服务给出结果之间。
   let isCancellingTrial: Bool
-  /// 正在重新检查能不能播。
-  let isRechecking: Bool
-  var isSearching = false
+  var load = PlaybackPanelLoad.ready
+  private var isRechecking: Bool { load.blocksControls }
+  private var isSearching: Bool { load.isReading || isRechecking }
+  var pendingFiles = PendingEpisodeFiles()
+  var incompleteServers: [String] = []
   var retry = 0
   let candidates: [EpisodeFileCandidate]
   var episodeNumbers: [Int: Int] = [:]
+  var onSelectFile: () -> Void = {}
   let loadFile: (EpisodeFileCandidate?) async -> EpisodeFileDetails?
   let onRemember: (EpisodeFileCandidate) async throws -> Void
-  let onAction: (EpisodeEntry.PanelButton, EpisodeFilePick?, EpisodeFileCandidate?) -> Void
+  let onAction: (EpisodeEntry.PanelButton, EpisodePlaybackChoice) -> Void
 
   @FocusState private var focusedButton: Int?
   @State private var file: EpisodePanelFile?
+  /// 只延续本面板按下重读后、清单已返回但对应轨道仍未就绪的加载状态。
+  @State private var pendingTrackRetry: Int?
   @State private var chosen: EpisodeFileCandidate?
   @State private var pending: EpisodeFileCandidate?
   @State private var saving: EpisodeFileCandidate?
@@ -113,17 +177,20 @@ struct EpisodeActionSheet: View {
     return candidates.first(where: chosen.stillMatches)?.forPanel(isDefault: chosen.usesCardPermission)
   }
 
-  private var fileRequest: EpisodePanelFile.Request? {
-    guard entry.offersPlayback, chosen == nil || current != nil else { return nil }
-    return .init(episode: episode.tmdbEpisodeID, candidate: current, availability: entry.availability, retry: retry)
+  private var presentation: EpisodePanelSelection {
+    EpisodePanelSelection(
+      entry: entry, episode: episode.tmdbEpisodeID, current: current, chosen: displayedChoice,
+      file: file, pending: pendingFiles, retry: retry, searching: isSearching)
   }
 
-  private var activeFile: EpisodeFileSelection? {
-    file?.request == fileRequest ? file?.selection : nil
+  private var fileRequest: EpisodePanelFile.Request? { presentation.request }
+  private var activeFile: EpisodeFileSelection? { presentation.active }
+  private var readingRetry: Bool {
+    load.isRetrying || (pendingTrackRetry == retry && fileRequest?.retry == retry && activeFile == nil && fileProblem == nil)
   }
 
   private var fileProblem: String? {
-    if file?.request == fileRequest && file?.failed == true { return "未能读取文件信息，请重新核对" }
+    if file?.request == fileRequest && file?.failed == true { return "未能读取文件信息，请重新读取" }
     return problem
   }
 
@@ -132,45 +199,41 @@ struct EpisodeActionSheet: View {
     chosen ?? (current?.id != candidates.first?.id ? current : nil)
   }
 
-  private var selectedPanel: EpisodeEntry.Panel {
-    Self.panel(for: entry, chosen: displayedChoice, current: current)
-  }
-
-  static func panel(
-    for entry: EpisodeEntry, chosen: EpisodeFileCandidate?, current: EpisodeFileCandidate?
-  ) -> EpisodeEntry.Panel {
-    if chosen != nil, current == nil, entry.offersPlayback {
-      return .init(.caution, "选中的文件已不可用", "请重新选择文件，或重新核对这一集。", buttons: [.recheck])
-    }
-    guard let current, chosen != nil || current.isManualOnly else { return entry.panel }
-    if !current.confirmed, let match = current.match {
-      return EpisodeEntry(
-        availability: .uncertain(server: current.id.server, match: match),
-        allowsSeasonDateOffset: entry.allowsSeasonDateOffset).panel
-    }
-    return EpisodeEntry(availability: .playable(server: current.id.server)).panel
-  }
+  private var selectedPanel: EpisodeEntry.Panel { presentation.panel }
 
   var body: some View {
     let panel = selectedPanel
     ReadingSheet(
       title: episode.cardTitle, blocks: Self.blocks(for: episode),
       // 能播时一打开就用大一号的，文件信息读到后面板不再变大。
-      focusesBodyByDefault: panel.defaultButtonIndex == nil, size: entry.offersPlayback ? .expanded : .compact,
-      minimumReadingHeight: entry.offersPlayback ? 160 : nil
+      focusesBodyByDefault: panel.defaultButtonIndex == nil, size: presentation.offersPlayback ? .expanded : .compact,
+      minimumReadingHeight: presentation.offersPlayback ? 160 : nil
     ) {
       sidebar(panel)
     } footer: {
-      if entry.offersPlayback { fileControls }
+      if presentation.offersPlayback {
+        fileControls
+      } else if entry.isCheckingAvailability || isSearching {
+        PlaybackFileLoading(message: "正在查找播放文件")
+      }
     }
     .task(id: fileRequest) {
       guard !Task.isCancelled else { return }
       problem = nil
-      guard let request = fileRequest else { file = nil; return }
+      guard let request = fileRequest else {
+        if pendingFiles.catalogUnavailable { return }
+        if let old = file?.request.candidate, pendingFiles.contains(old) { return }
+        file = nil
+        return
+      }
       let previous = file
       let next = EpisodePanelFile(request)
       file = next
       await next.load(preserving: previous, using: loadFile)
+      if !Task.isCancelled, pendingTrackRetry == request.retry { pendingTrackRetry = nil }
+    }
+    .onChange(of: load) { _, state in
+      if state == .ready, fileRequest?.retry != pendingTrackRetry { pendingTrackRetry = nil }
     }
     .alert(pending?.remembered == true ? "不再优先播放这个文件？" : "以后优先播放这个文件？",
            isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
@@ -217,6 +280,10 @@ struct EpisodeActionSheet: View {
   private var fileControls: some View {
     VStack(alignment: .leading, spacing: 16) {
       if isSearching { PlaybackFileLoading(message: "正在查找其他文件") }
+      if !isSearching && !isRechecking && !incompleteServers.isEmpty {
+        Text("未能读取\(incompleteServers.map { "“\($0)”" }.joined(separator: "、"))上的全部文件")
+          .font(.caption).foregroundStyle(.secondary)
+      }
       if !candidates.isEmpty { fileMenu }
       if let problem = fileProblem {
         Text(problem).font(.caption).foregroundStyle(.secondary)
@@ -265,9 +332,11 @@ struct EpisodeActionSheet: View {
       ForEach(options) { option in
         Button {
           guard let next = candidates.first(where: { $0.id == option.value }), next.id != current?.id else { return }
+          pendingTrackRetry = nil
           file = nil
           problem = nil
           awaitingUpdate = nil
+          onSelectFile()
           chosen = panelCandidate(next)
         } label: { option.menuLabel(truncatesTitle: false) }
       }
@@ -311,7 +380,7 @@ struct EpisodeActionSheet: View {
 
       VStack(spacing: 20) {
         // 按位置标识按钮：状态变化时（试看 → 取消试看）第一个按钮还是同一个位置，焦点不跳走。
-        let needsCheck = entry.offersPlayback && (panel.proceedsDespiteWarning || fileProblem != nil)
+        let needsCheck = readingRetry || !incompleteServers.isEmpty || (presentation.offersPlayback && (panel.proceedsDespiteWarning || fileProblem != nil))
         let buttons = needsCheck && !panel.buttons.contains(.recheck) ? panel.buttons + [.recheck] : panel.buttons
         ForEach(Array(buttons.enumerated()), id: \.offset) { index, button in
           actionButton(button, index: index)
@@ -378,7 +447,7 @@ struct EpisodeActionSheet: View {
   }
 
   private var canPlay: Bool {
-    !isRechecking && saving == nil && Self.canStartPlayback(
+    selectedPanel.buttons.contains(.play) && !isRechecking && saving == nil && Self.canStartPlayback(
       chosen: chosen, current: current, needsConfirmation: entry.uncertainMatch?.match.requiresManualConfirmation == true,
       file: file, request: fileRequest)
   }
@@ -390,13 +459,6 @@ struct EpisodeActionSheet: View {
   ) -> Bool {
     guard file?.isRestoringPick(for: request) != true else { return false }
     return current != nil || (chosen == nil && !needsConfirmation)
-  }
-
-  /// 关面板期间其他服务器仍可能返回。只要还在查找，就把按下时显示的文件交给起播复核。
-  static func fileForPlayback(
-    current: EpisodeFileCandidate?, chosen: EpisodeFileCandidate?, isSearching: Bool
-  ) -> EpisodeFileCandidate? {
-    isSearching || chosen != nil || current?.isManualOnly == true ? current : nil
   }
 
   private func actionButton(_ button: EpisodeEntry.PanelButton, index: Int) -> some View {
@@ -423,10 +485,11 @@ struct EpisodeActionSheet: View {
       loadingTitle = "取消试看中"
       isLoading = isCancellingTrial
     case .recheck:
-      title = "重新核对"
+      let reload = readingRetry || !incompleteServers.isEmpty || fileProblem != nil || entry.availabilityFailed
+      title = reload ? "重新读取" : "重新核对"
       systemImage = AppSymbol.retry
-      loadingTitle = "检查中"
-      isLoading = isRechecking
+      loadingTitle = reload ? "读取中" : "检查中"
+      isLoading = isSearching || readingRetry
     }
     return SheetActionButton(
       title: title, systemImage: systemImage, loadingTitle: loadingTitle, isLoading: isLoading,
@@ -438,9 +501,8 @@ struct EpisodeActionSheet: View {
         return
       }
       guard button != .play || canPlay else { return }
-      let pick = activeFile?.pick
-      let target = Self.fileForPlayback(current: current, chosen: displayedChoice, isSearching: isSearching)
-      onAction(button, pick, target)
+      if button == .recheck { pendingTrackRetry = retry + 1 }
+      onAction(button, presentation.choice)
     }
     // 用不了的按钮仍能聚焦，没聚焦时调暗。
     .opacity(button.isEnabled || focusedButton == index ? 1 : 0.5)

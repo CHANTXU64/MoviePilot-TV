@@ -2,8 +2,7 @@ import SwiftUI
 
 /// 文件和轨道一起选择。重读时按服务器目标和条目核对，用户指定的文件失效后要等用户重新选。
 struct MoviePlaybackPanel {
-  private enum Phase { case initial, reading, refreshing, ready, failed }
-  private var phase = Phase.initial
+  private var phase = PlaybackPanelLoad.initial
   private(set) var options: [MovieFileOption] = []
   private var unreadServers: [String] = []
   private var partialServers: [String] = []
@@ -20,13 +19,16 @@ struct MoviePlaybackPanel {
     return options.first { $0.id == automatic }
   }
 
-  var isLoading: Bool { phase == .initial || phase == .refreshing }
-  var isRefreshing: Bool { phase == .refreshing }
+  var isLoading: Bool { phase.blocksControls }
+  var isRefreshing: Bool { phase.isRetrying }
   var needsReselection: Bool { !searching && !options.isEmpty && chosen != nil && current == nil }
   private var noFiles: Bool { phase == .ready && options.isEmpty && unreadServers.isEmpty }
   var canPlay: Bool {
-    guard !isRefreshing else { return false }
-    if let current { return current.playbackRestriction == nil }
+    guard phase != .refreshing else { return false }
+    if let current {
+      if current.isReadingDetails && selections[current.id]?.pick != nil { return false }
+      return current.playbackRestriction == nil
+    }
     return chosen == nil && !noFiles
   }
   var unverifiedPreferred: ServerFileRef? {
@@ -43,8 +45,11 @@ struct MoviePlaybackPanel {
     guard let current else { return false }
     return options.count > 1 || (!searching && (current.file.isPreferred || missingPreferred != nil))
   }
+  var readingOtherFiles: Bool {
+    phase.isReading && options.contains { $0.isReadingDetails && $0.id != current?.id }
+  }
   var offersRetry: Bool {
-    isRefreshing || (!isLoading && phase != .reading && (unreadMessage != nil || needsReselection || missingPreferred != nil))
+    isRefreshing || (!isLoading && !phase.isReading && (unreadMessage != nil || needsReselection || missingPreferred != nil))
   }
   var selection: EpisodeFileSelection? {
     guard let current, !current.isReadingDetails, current.playbackRestriction == nil else { return nil }
@@ -57,7 +62,7 @@ struct MoviePlaybackPanel {
 
   var unreadMessage: String? {
     if phase == .initial { return "正在读取播放文件…" }
-    if isRefreshing || phase == .reading { return nil }
+    if isRefreshing || phase.isReading { return nil }
     if phase == .failed {
       return options.isEmpty ? "未能读取播放文件，请重新读取" : "重新读取失败，仍显示上次的文件"
     }
@@ -70,10 +75,12 @@ struct MoviePlaybackPanel {
       messages.append("没有读到\(unreadServers.map { "“\($0)”" }.joined(separator: "、"))上的文件")
     }
     if !partialServers.isEmpty {
-      messages.append("未能读取\(partialServers.map { "“\($0)”" }.joined(separator: "、"))上的全部文件")
+      messages.append("未能读取\(partialServers.map { "“\($0)”" }.joined(separator: "、"))上的全部文件信息")
     }
     if let current, current.details == nil {
       messages.append("未能读取当前文件信息，仍可直接播放")
+    } else if options.contains(where: { $0.details == nil }) {
+      messages.append("部分文件的版本和轨道未读全，请重新读取")
     }
     return messages.joined(separator: "。").nilIfBlank
   }
@@ -85,8 +92,8 @@ struct MoviePlaybackPanel {
   }
 
   mutating func load(_ list: MovieFileList?, header: MovieFileTarget? = nil, partial: Bool = false) {
-    // 首次打开逐份显示。主动重读期间保留上次的完整面板，成功后统一核对草稿。
-    if isRefreshing && partial { return }
+    // 重读时保留旧草稿直到有文件读完版本和轨道，不因其他服务器仍在查找而锁住已核实的文件。
+    if phase == .refreshing && partial && list?.options.contains(where: { $0.details != nil }) != true { return }
     guard var list else {
       searching = false
       verifying = []
@@ -100,7 +107,7 @@ struct MoviePlaybackPanel {
     }
     if editedPreference { list.preferred = preferred }
     if !partial { editedPreference = false }
-    phase = partial ? .reading : .ready
+    phase = phase.publishing(partial: partial)
     searching = !list.searching.isEmpty
     verifying = list.verifying
     let previous = options
@@ -145,7 +152,7 @@ struct MoviePlaybackPanel {
 
   mutating func setPreferred(_ file: MovieFile?, enabled: Bool) {
     if let file { chosen = file }
-    editedPreference = phase == .reading
+    editedPreference = phase.isReading
     preferred = enabled ? file?.preference : nil
     for index in options.indices {
       options[index].file.isPreferred = preferred?.matches(options[index].file) == true
@@ -156,13 +163,7 @@ struct MoviePlaybackPanel {
 /// 电影详情页的「播放选项」：版式和单集面板相同，右栏底部可以改选文件、版本、音频和字幕（见 `EpisodeFileSection`）。
 /// 没改的项显示起播时会自动选的那个；改了的只交给面板里的「播放」，直接关掉不生效。
 struct MoviePlaybackSheet: View {
-  /// 按下「播放」时面板上显示的那一份。
-  struct Choice {
-    let file: MovieFile
-    /// 用户指定过文件或轨道。保持自动时，这一份播不了可以照常找别的。
-    let isFileChosen: Bool
-    let pick: EpisodeFilePick?
-  }
+  typealias Choice = PlaybackFileChoice<MovieFile>
 
   let movie: MediaInfo
   /// 首屏「播放」现在会接着播。文件读出来之前按钮按它写。
@@ -284,7 +285,7 @@ struct MoviePlaybackSheet: View {
 
   private var fileControls: some View {
     VStack(alignment: .leading, spacing: 16) {
-      if panel.needsReselection || (current == nil && options.count > 1) {
+      if panel.needsReselection || (current == nil && !options.isEmpty) {
         if panel.needsReselection {
           Text("选中的文件已不可用，请重新选择文件或重新读取。").font(.caption)
         }
@@ -316,6 +317,8 @@ struct MoviePlaybackSheet: View {
         PlaybackFileLoading(message: "正在核对播放文件")
       } else if let current, panel.verifying.contains(current.id.server), options.count > 1 || panel.preferred != nil {
         PlaybackFileLoading(message: "正在核对首选文件")
+      } else if panel.readingOtherFiles && current?.isReadingDetails != true {
+        PlaybackFileLoading(message: "正在读取其他文件的版本和轨道")
       } else if let message = panel.unreadMessage {
         Text(message).font(.caption).foregroundStyle(.secondary)
       }
