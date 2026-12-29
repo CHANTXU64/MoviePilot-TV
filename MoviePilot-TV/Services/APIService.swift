@@ -492,10 +492,25 @@ class APIService: ObservableObject {
   var loadedSettings: GlobalSettings? { baseSettings == nil ? nil : settings }
   var backendEdition: MoviePilotEdition { settings?.edition ?? .standard }
 
+  private let localMediaServerChanges = PassthroughSubject<Void, Never>()
+  var localMediaServerAvailabilityChanges: AnyPublisher<Void, Never> {
+    localMediaServerChanges.eraseToAnyPublisher()
+  }
+
+  /// 冷启动缓存只有数字版本，等基础设置确认发行版后才接纳内置库。
+  private(set) var supportsLocalMediaServer = false
+
   @Published private(set) var settings: GlobalSettings? {
     didSet {
       let useCacheSetting = settings?.GLOBAL_IMAGE_CACHE?.value == true
       self.useImageCache = useCacheSetting
+      let supportsLocal = baseSettings?.edition == .standard && backendVersion.supportsReading("v3.4.0")
+      guard supportsLocalMediaServer != supportsLocal else { return }
+      supportsLocalMediaServer = supportsLocal
+      // 同号发行版互换不会产生版本通知。先让旧目录和目标失效，再让已打开的页面重读。
+      mediaServerConfigCache.invalidateAll()
+      if !supportsLocalMediaServer { activeSessionScope?.retireLocalMediaServer() }
+      localMediaServerChanges.send()
     }
   }
   @Published var useImageCache: Bool = false

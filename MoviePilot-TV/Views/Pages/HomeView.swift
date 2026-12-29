@@ -254,10 +254,12 @@ struct HomeView: View {
   private struct LibraryListLoad: Equatable {
     let servers: [MediaLibraryServer]
     let retries: Int
+    let editingSessionID: Int
   }
 
   private var libraryListLoad: LibraryListLoad? {
-    isSelected ? LibraryListLoad(servers: viewModel.mediaLibraryServers, retries: libraryListRetries) : nil
+    isSelected ? LibraryListLoad(
+      servers: viewModel.mediaLibraryServers, retries: libraryListRetries, editingSessionID: libraryList.editingSessionID) : nil
   }
 
   // MARK: - 动作

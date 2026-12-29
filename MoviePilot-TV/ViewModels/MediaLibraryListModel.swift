@@ -32,12 +32,13 @@ final class MediaLibraryListModel: ObservableObject {
   @Published private(set) var hasMultipleServers = false
   /// 设置页读取库列表的进度和失败原因。
   @Published private(set) var settingsState: SourceCatalogState = .idle
-  /// 设置页每次打开、每次按「重试」加一，页面任务据此重新读取。
+  /// 打开设置、重试或内置库能力变化时，页面任务据此重新读取。
   @Published private(set) var editingSessionID = 0
   @Published private var visibility: [String: Bool] = [:]
   @Published private var order: [String] = []
 
   private let apiService: APIService
+  private var servers: [MediaLibraryServer] = []
   private var librariesByServer: [MediaLibraryServer: [MediaLibrary]] = [:]
   private var failuresByServer: [MediaLibraryServer: HomeViewModel.RowFailure] = [:]
   private var forcesNextSettingsRefresh = false
@@ -46,6 +47,13 @@ final class MediaLibraryListModel: ObservableObject {
   init(apiService: APIService) {
     self.apiService = apiService
     loadPreferences()
+    apiService.localMediaServerAvailabilityChanges
+      .sink { [weak self] in
+        guard let self else { return }
+        self.updateServers(self.servers.filter { self.apiService.canBrowseLibrary(on: $0) })
+        self.restartEditingSession()
+      }
+      .store(in: &cancellables)
     apiService.accountData.changes(for: [.mediaLibraryVisibility, .mediaLibraryOrder])
       .sink { [weak self] _ in self?.loadPreferences() }
       .store(in: &cancellables)
@@ -53,18 +61,24 @@ final class MediaLibraryListModel: ObservableObject {
 
   // MARK: - 读取
 
-  /// 服务器变了或重新打开设置时，页面任务会取消上一次读取，这里只看有没有被取消、换没换账号。
-  private func canPublish(_ session: APIServiceSessionSnapshot) -> Bool {
-    !Task.isCancelled && apiService.isSessionUnchanged(from: session)
+  private func canPublish(_ session: APIServiceSessionSnapshot, editing: Int) -> Bool {
+    !Task.isCancelled && editingSessionID == editing && apiService.isSessionUnchanged(from: session)
+  }
+
+  private func updateServers(_ servers: [MediaLibraryServer]) {
+    self.servers = servers
+    librariesByServer = librariesByServer.filter { servers.contains($0.key) }
+    failuresByServer = failuresByServer.filter { servers.contains($0.key) }
+    hasMultipleServers = servers.count > 1
+    publish()
   }
 
   /// 并发读各台服务器的库，读到一台显示一台；没读到的保留之前的库并记下原因。
   func load(_ servers: [MediaLibraryServer], forceRefresh: Bool = false) async {
     let session = apiService.sessionSnapshot()
-    librariesByServer = librariesByServer.filter { servers.contains($0.key) }
-    failuresByServer = failuresByServer.filter { servers.contains($0.key) }
-    hasMultipleServers = servers.count > 1
-    publish(servers)
+    let editing = editingSessionID
+    guard !Task.isCancelled else { return }
+    updateServers(servers)
     await withTaskGroup(of: (MediaLibraryServer, Result<[MediaServerLibrary], Error>).self) { group in
       for server in servers {
         group.addTask {
@@ -79,7 +93,7 @@ final class MediaLibraryListModel: ObservableObject {
         }
       }
       for await (server, result) in group {
-        guard canPublish(session) else { return }
+        guard canPublish(session, editing: editing) else { return }
         switch result {
         case .success(let libraries):
           librariesByServer[server] = libraries.map { MediaLibrary(server: server, info: $0) }
@@ -90,10 +104,10 @@ final class MediaLibraryListModel: ObservableObject {
           Logger.error("加载服务器 \(server.name) 的媒体库列表失败: \(error)")
           failuresByServer[server] = HomeViewModel.rowFailure(for: error, version: apiService.backendVersion)
         }
-        publish(servers)
+        publish()
       }
     }
-    guard canPublish(session) else { return }
+    guard canPublish(session, editing: editing) else { return }
     isLoading = false
   }
 
@@ -102,15 +116,17 @@ final class MediaLibraryListModel: ObservableObject {
     let shouldRefresh = forceRefresh ?? forcesNextSettingsRefresh
     forcesNextSettingsRefresh = false
     let session = apiService.sessionSnapshot()
+    let editing = editingSessionID
     settingsState = .loading
     do {
       let catalog = try await apiService.sessionScope.playbackCoordinator
         .playbackServerCatalog(forceRefresh: shouldRefresh, waitForConnections: false)
+      guard canPublish(session, editing: editing) else { return }
       await load(catalog.browsableServers, forceRefresh: shouldRefresh)
-      guard canPublish(session) else { return }
+      guard canPublish(session, editing: editing) else { return }
       settingsState = failures.isEmpty ? .loaded : .failed(failures.map(\.message).joined(separator: "\n"))
     } catch {
-      guard canPublish(session), !(error is CancellationError) else { return }
+      guard canPublish(session, editing: editing), !(error is CancellationError) else { return }
       Logger.error("设置页读取媒体服务器列表失败: \(error)")
       settingsState = .failed(APIError.readFailureReason(error) ?? "媒体服务器列表加载失败")
     }
@@ -122,7 +138,7 @@ final class MediaLibraryListModel: ObservableObject {
     settingsState = .idle
   }
 
-  private func publish(_ servers: [MediaLibraryServer]) {
+  private func publish() {
     let libraries = servers.flatMap { librariesByServer[$0] ?? [] }
     if self.libraries != libraries { self.libraries = libraries }
     let failures = servers.compactMap { server in

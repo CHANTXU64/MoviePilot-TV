@@ -233,10 +233,12 @@ struct MoviePilotMediaClient: Sendable {
   }
 
   func check() throws {
-    try validate()
     if server.isMoviePilotLocal, scope.apiService?.backendEdition == .lite { throw PlaybackError.notFound }
-    let minimum = server.isMoviePilotLocal ? "v3.4.0" : InAppPlaybackAvailability.moviePilotMinimumVersion
-    guard scope.apiService?.backendVersion.supportsReading(minimum) == true
+    try validate()
+    if server.isMoviePilotLocal, scope.apiService?.supportsLocalMediaServer != true {
+      throw PlaybackError.moviePilotTooOld(server.name)
+    }
+    guard scope.apiService?.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) == true
     else { throw PlaybackError.moviePilotTooOld(server.name) }
   }
 

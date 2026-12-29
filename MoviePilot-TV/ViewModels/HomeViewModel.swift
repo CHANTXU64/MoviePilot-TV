@@ -71,6 +71,7 @@ class HomeViewModel: ObservableObject {
   var mediaRowScope: InAppPlaybackAvailability.HomeMediaRowScope {
     var scope = apiService.playbackAvailability.homeMediaRowScope
     scope.canReadLatest = apiService.accessPolicy.canReadLatestMedia
+    scope.supportsLocalMediaServer = apiService.supportsLocalMediaServer
     return scope
   }
   /// 能列出库和库里内容的服务器，按配置顺序；MoviePilot 版本不够时为空。
@@ -148,6 +149,10 @@ class HomeViewModel: ObservableObject {
         }
         self.objectWillChange.send()
       }
+      .store(in: &cancellables)
+
+    service.localMediaServerAvailabilityChanges
+      .sink { [weak self] in self?.localMediaServerAvailabilityChanged() }
       .store(in: &cancellables)
 
     // 设置里的应用内播放开关变了：重绘卡片的点击方式和长按菜单（是否能在应用内播放每次都现读）。
@@ -241,10 +246,27 @@ class HomeViewModel: ObservableObject {
     }
   }
 
-  /// 一轮只取一次目录。单独刷新「继续观看」也必须同时更新可播放的服务器。
-  private func clearMediaRows() {
+  private func cancelRowLoads() {
     for load in rowLoads.values { load.task?.cancel() }
     rowLoads.removeAll()
+  }
+
+  /// 即使首页藏在导航栈下，也不能继续展示已撤销的本地库。可见时由 mediaRowScope 触发重读。
+  private func localMediaServerAvailabilityChanged() {
+    cancelRowLoads()
+    objectWillChange.send()
+    guard !apiService.supportsLocalMediaServer, let catalog = mediaCatalog,
+      catalog.servers.contains(where: \.isMoviePilotLocal) else { return }
+    let remaining = catalog.excludingLocalMediaServer
+    updateCatalog(remaining)
+    if mediaRowScope.canReadLatest {
+      applyLatestMedia(ServerItemsRead(), catalog: remaining, session: apiService.sessionSnapshot())
+    }
+    applyContinueWatching(ServerItemsRead(), catalog: remaining, keepsShownOrder: false)
+  }
+
+  private func clearMediaRows() {
+    cancelRowLoads()
     mediaCatalog = nil
     catalogFailureReason = nil
     cardResolver.clear()
@@ -252,6 +274,7 @@ class HomeViewModel: ObservableObject {
     clearContinueWatching()
   }
 
+  /// 一轮只取一次目录。单独刷新「继续观看」也必须同时更新可播放的服务器。
   private func refreshMedia(_ refresh: MediaRefresh) async {
     guard canReadMediaRows else {
       clearMediaRows()

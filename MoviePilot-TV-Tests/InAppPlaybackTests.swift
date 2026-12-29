@@ -32907,6 +32907,67 @@ extension PlaybackCoordinatorTests {
     assertNoAdministrativePlaybackRequests()
   }
 
+  func testMountedHomeReloadsLocalLibraryAcrossSameVersionEditionChanges() async throws {
+    let local = #"{"name":"MoviePilot Local","type":"local"}"#
+    let (coordinator, api, _) = mpPlayback(
+      servers: [Self.mpLibrary, local], admin: false, version: "v3.4.0", canExplore: true)
+    configureHomeCards("外部")
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["MoviePilot Local|playing"] = #"[{"id":"9","title":"本地续播","type":"电影","server_type":"local"}]"#
+      $0.browse["MoviePilot Local|library"] = "[]"
+      $0.browse["mp|library"] = "[]"
+    }
+    var page = HomeView(apiService: api)
+    var model: HomeViewModel?
+    var loads = 0
+    page.pollingChangedForTesting = { home, active in
+      if active {
+        model = home
+        loads += 1
+      }
+    }
+    let host = UIHostingController(rootView: page
+      .environmentObject(api)
+      .environmentObject(MediaActionHandler(apiService: api))
+      .environmentObject(NotificationManager(manager: api.fixtureManager)))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    try await waitUntil { loads == 1 }
+    let home = try XCTUnwrap(model)
+    let external = try XCTUnwrap(home.mediaServerDestination(named: "mp"))
+    let name = "MoviePilot Local"
+    let old = try XCTUnwrap(home.mediaServerDestination(named: name))
+    XCTAssertEqual(home.mediaLibraryServers.map(\.name), ["mp", name])
+    XCTAssertTrue(home.continueWatchingServers.contains(name))
+
+    PlaybackURLProtocol.stub.configure { $0.clients = "[\(Self.mpLibrary)]" }
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0", APP_EDITION: "lite")
+    XCTAssertEqual(home.latestMediaServers, ["mp"])
+    XCTAssertEqual(home.continueWatchingServers, ["mp"])
+    XCTAssertFalse(coordinator.isCurrentDestination(old))
+    try await waitUntil { loads == 2 }
+    XCTAssertEqual(home.mediaLibraryServers.map(\.name), ["mp"])
+
+    PlaybackURLProtocol.stub.configure { $0.clients = "[\(Self.mpLibrary),\(local)]" }
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
+    try await waitUntil { loads == 3 }
+    XCTAssertTrue(model === home)
+    XCTAssertEqual(home.mediaLibraryServers.map(\.name), ["mp", name])
+    XCTAssertEqual(home.latestMediaServers, ["mp", name])
+    XCTAssertEqual(home.continueWatchingServers, ["mp", name])
+    XCTAssertNotEqual(home.mediaServerDestination(named: name), old)
+    XCTAssertEqual(home.mediaServerDestination(named: "mp"), external)
+    assertNoAdministrativePlaybackRequests()
+  }
+
   func testAdminHomeReloadsCatalogWhenCrossingMoviePilotVersionBoundary() async throws {
     let (coordinator, api, _) = mpPlayback(
       servers: [
@@ -36182,6 +36243,12 @@ extension PlaybackCoordinatorTests {
       XCTFail("Lite 不应复用标准版的本地库")
     } catch PlaybackError.notFound {}
     XCTAssertEqual(PlaybackURLProtocol.stub.requests().count, count)
+
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
+    let restored = try await mpConnection(coordinator, server: name)
+    XCTAssertNotEqual(restored.cacheIdentity, connection.cacheIdentity)
+    try restored.validateForReading()
+    XCTAssertThrowsError(try connection.validateForReading())
   }
 
   func testMPLocalLibraryKeepsSourceAndIgnoresPreviewPoints() async throws {

@@ -74,8 +74,11 @@ extension APIService {
   /// 普通账号只读启用的服务器名称和类型。跳转和播放目录共用资格和数据来源。
   func playbackServers(forceRefresh: Bool = false) async throws -> [MediaServerConf] {
     guard playbackAvailability.canReadMediaRows else { return [] }
-    if canRequestSuperUserEndpoints { return try await fetchCachedMediaServers(forceRefresh: forceRefresh) }
-    return try await fetchMediaServerClients(forceRefresh: forceRefresh)
+    let servers = canRequestSuperUserEndpoints
+      ? try await fetchCachedMediaServers(forceRefresh: forceRefresh)
+      : try await fetchMediaServerClients(forceRefresh: forceRefresh)
+    if supportsLocalMediaServer { return servers }
+    return servers.filter { !PlaybackServer.isMoviePilotLocal(name: $0.name, type: $0.type) }
   }
 
   /// /clients 只列启用的服务器。即使回包多给了配置字段，也不把它带入非管理员的目录。

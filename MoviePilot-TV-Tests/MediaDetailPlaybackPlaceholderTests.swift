@@ -296,6 +296,30 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     XCTAssertNil(viewModel.libraryAppURL)
   }
 
+  func testOpenDetailRechecksPlaybackLinkAcrossEditionsAtSameVersion() async throws {
+    let service = makeService()
+    let standard = GlobalSettings(BACKEND_VERSION: "v3.4.0")
+    let lite = GlobalSettings(BACKEND_VERSION: "v3.4.0", APP_EDITION: "lite")
+    service.settingsForTesting = lite
+    let detail = movie(title: "电影")
+    let model = makeViewModel(detail: detail, apiService: service)
+    for (index, settings) in [lite, standard, lite].enumerated() {
+      let id = "raw-\(index)"
+      DetailPlaceholderURLProtocol.stub.configure {
+        $0.mediaServers = Self.plexServerJSON
+        $0.existsResponse = Self.existsJSON(itemID: id, server: "Plex")
+        $0.playLinks[id] = Self.plexPlayJSON(itemID: id)
+      }
+      if index == 0 { model.applyFullDetail(detail) }
+      else { service.settingsForTesting = settings }
+      let ready = await waitUntil { self.preplayParts(model.libraryAppURL).metadataKey == "/library/metadata/\(id)" }
+      XCTAssertTrue(ready)
+      let link = try XCTUnwrap(DetailPlaceholderURLProtocol.stub.requests().last { $0.path.hasSuffix("/play/\(id)") })
+      let query = URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems ?? []
+      XCTAssertEqual(query, index == 1 ? [URLQueryItem(name: "server", value: "Plex")] : [])
+    }
+  }
+
   func testPlayLinkScopesItemIDToServerFrom340() async throws {
     let service = makeService()
     DetailPlaceholderURLProtocol.stub.configure { $0.playLinks["e2"] = Self.embyPlayJSON(itemID: "e2") }

@@ -198,6 +198,7 @@ nonisolated struct InAppPlaybackAvailability {
     let isSupported: Bool
     let supportsMoviePilotPlayback: Bool
     var canReadLatest = true
+    var supportsLocalMediaServer = false
   }
 
   /// 管理员在旧版也能浏览和跳转媒体库。浏览不受本机播放开关影响。

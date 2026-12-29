@@ -437,16 +437,20 @@ class MediaDetailViewModel: ObservableObject {
 
     // 详情页可能留在另一个标签页的导航栈里，也可能在读到后端设置之前就打开了（比如从 Top Shelf 冷启动直接进来），
     // 设置里的开关或后端版本变了都要重新判断播放入口。
-    playbackAvailabilityObservation = Publishers.Merge(
+    playbackAvailabilityObservation = Publishers.Merge3(
       NotificationCenter.default.publisher(for: PlaybackPreferences.inAppPlaybackDidChangeNotification).map { _ in () },
       apiService.backendVersionChanges
         .prepend(apiService.backendVersion)
         .map(\.readable)
         .removeDuplicates()
         .dropFirst()
-        .map { _ in () }
+        .map { _ in () },
+      apiService.localMediaServerAvailabilityChanges.handleEvents(receiveOutput: { [weak self] in
+        self?.resetLibraryPlayback()
+      })
     )
-    .receive(on: DispatchQueue.main)
+    // 同一次设置刷新可能同时改变数字版本和本地库能力，旧目标同步撤销，下一轮只查一次。
+    .debounce(for: .zero, scheduler: DispatchQueue.main)
     .sink { [weak self] in self?.inAppPlaybackAvailabilityDidChange() }
 
     installHintBasedHeaderState()
@@ -465,6 +469,23 @@ class MediaDetailViewModel: ObservableObject {
       libraryJumpState = .pending
     }
     // 不在这里发起入库查询：沿用完整详情应用后的原有核对时序，避免用不完整编号构造临时播放目标。
+  }
+
+  /// 入库查询、跳转链接和进度都依赖当前可见的服务器。新查询失败时也不能沿用旧目标。
+  private func resetLibraryPlayback() {
+    if case .server(let destination) = libraryItemHint?.origin,
+      !apiService.sessionScope.playbackCoordinator.isCurrentDestination(destination) {
+      libraryItemHint = nil
+    }
+    guard hasAppliedFullDetail else {
+      installHintBasedHeaderState()
+      return
+    }
+    mediaServerExistsTask?.cancel()
+    cancelProgressLoad()
+    episodePlayback = nil
+    installPlaybackTarget(nil)
+    setLibraryJumpState(.hidden)
   }
 
   /// 应用内播放开关或后端版本变了：不再提供时立即收起播放入口；再重新查一次入库状态和播放目标，
@@ -2064,10 +2085,7 @@ class MediaDetailViewModel: ObservableObject {
     playbackEndObservations.removeAll()
     mediaServerExistsTask?.cancel()
     mediaServerExistsTask = nil
-    seriesProgressTask?.cancel()
-    seriesProgressTask = nil
-    seriesProgressLoadID = nil
-    seriesProgressReloadPending = false
+    cancelProgressLoad()
     relatedContentTask?.cancel()
     relatedContentTask = nil
     relatedContentChildTasks.forEach { $0.cancel() }
@@ -2292,6 +2310,13 @@ class MediaDetailViewModel: ObservableObject {
     } catch {
       Logger.warning("读取媒体服务器配置失败: \(error.localizedDescription)")
     }
+  }
+
+  private func cancelProgressLoad() {
+    seriesProgressTask?.cancel()
+    seriesProgressTask = nil
+    seriesProgressLoadID = nil
+    seriesProgressReloadPending = false
   }
 
   private func installPlaybackTarget(_ target: PlaybackTarget?) {
