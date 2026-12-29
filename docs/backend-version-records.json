@@ -749,6 +749,47 @@
           "- **验证边界**：首次核对在登记前 `main`（`a3ecfde6`）上由独立只读子代理完成。`develop` 上重新生成的 v3.3.10 快照与基线内容一致，契约检查以 v3.3.9 为基线核对 139 个 TV 接口，0 failure、4 review，已在 A02、A03 逐条裁决；行为项由一人对照源码复核，没有再分派子代理。绿联提示的改动有回归用例，没有用真实绿联设备验证。未运行真实后端兼容测试、全套测试和三版本矩阵，未做 UI 视觉验收。"
         ]
       }
+    },
+    {
+      "tag": "v3.4.0",
+      "commit": "dae0e5b8ef99e045c96545256641e703a5b87ba6",
+      "web": "v3.4.0",
+      "webCommit": "21f4a2549e9a12c3a30011739f9194a4b4485347",
+      "summary": "订阅写入、日历和最近入库开始校验细分权限。TV 已按入口分开判断，并适配成员目录中的本地库原画、文件字幕和章节，外部播放链接按服务器定位。",
+      "review": {
+        "range": "v3.3.10 → v3.4.0",
+        "body": [
+          "按 develop c1d25082 核对。后端 8c5ded6522ed1560c263c2b915235832d46db9df → dae0e5b8ef99e045c96545256641e703a5b87ba6，正向 79 提交，312 个文件。共同起点 15b720c5，反向只有 v3.3.10 的插件市场快照，差异按登记提交直接对比。配套 Web 2e2de93c591cd545629e73e712e4bd87ae087251 → 21f4a2549e9a12c3a30011739f9194a4b4485347，29 提交，74 个文件。两端官方标签已核实，两个区间都未碰到浅克隆截断点。本机后端旧标签 7f6736c1 未用作终点。",
+          "OpenAPI 从 483 条路径、852 个模型增至 489 条、874 个。没有移除，13 个模型和 5 个操作结构有变化。对照旧基线检查 139 个 TV 操作，0 个 failure、16 个 review、30 个覆盖缺口。待审项为 5 处 favorite、4 个音乐字段、3 处 preview_only，以及 server、server_type、index_state、compatible_source_id。新增的媒体库删除、壁纸、分库设置和规则草稿共 6 条路径，TV 没有调用。",
+          "订阅权限（b2c7371、Web e54c392f）。POST 和 PUT /subscribe/ 按请求体 type 校验，GET /subscribe/calendar 要 subscribe.calendar。TV 在详情、长按、分季、试看、重新订阅和发送前核对，日历不可读时保留列表。省略 type 的差量编辑、身份和 episode_group、归属、取消范围、执行维护与缓存刷新语义未改。GET /subscribe/popular 新增 subscribe.share 限制，和分享、复用共用权限。探索、搜索热门行与 Top Shelf 同步判断，热门订阅仍按普通媒体解码。旧版本核实后按实际权限恢复分季和电影订阅读取。",
+          "媒体和规则权限（b2c7371、b20dc72）。最近入库要求 discovery，普通账号仍可按成员目录读继续观看和分库。播放补充资料按 discovery、search.resource 或 subscribe 判断，单集日程只接受 discovery 或 subscribe。规则读取和下载历史沿用已有权限范围。登录、用户核实、搜索 SSE 和下载控制接口未改。",
+          "本地库（5c492a3、e6aecc7、81cd712、9ed2dc8）。/clients 按成员列出 MoviePilot Local，/exists 先查原媒体库再查可见本地条目，/notexists 和订阅文件按成员查重，后台索引未就绪可推迟订阅查重。本地作品图和分库封面按成员鉴权，通过当前服务器的 chapter-image 读取，不写入共享图片缓存。TV 按已选文件核对本地库中转地址、外挂和章节图，不把观看会话号拼进文件地址，也不用预览采样点跳章节。保留原有 userdata 不写回策略，不为外部服务器放宽多版本代理限制。/play 已知来源时传 server，避免同号条目被其他服务器认领。",
+          "外部媒体库（2db617e、6eee49a、1b3a31c、7317565）。飞牛混合库分页与原始流、绿联最新入库与排序由上游修复，TV 继续按服务器和片源校验。流 GET/HEAD 仍可用资源 Cookie，显式登录头优先。音乐曲目信息、建库状态、收藏标记和兼容流编号均为附加字段。图片直连失败回退系统代理（ba2f222）、TMDB 中文译名（d5a8267）不改请求身份。",
+          "规则和活动（bcfd97c、60cc752、Web 0b98c833）。规则组和自定义规则新增冲突与长度检查，TV 仅创建固定试看规则，不替换用户规则。用目标后端的请求模型和 RuleAnalysisService.validate_changes 离线校验了 6 个默认规则和 15 档表达式，无冲突或警告。最近活动保留摘要，新增 details.resources[].priority_levels 可选。自动检查的 not_submitted 也可能来自离线或索引更新，按返回原因分组显示，避免误报没有资源或全部不合适。整理历史删除事件、工作流、通知、站点解析、下载器临时目录字幕延后、种子 Cookie 和缓存修复不要求更改 TV 写回。",
+          "功能候选见 docs/frontend-update-todo.md。规则草稿、分库授权与扫描、离线迁移、渠道续聊、插件事件、Web 移动端与 PWA 交互暂不跟进。",
+          "已发布 TV v0.100.2（ef09d17d87d58a04d6efc0c1dc91742423a2ff26）的详情和长按只查 subscribe 分类，SubscribeSheetViewModel 仍会对关闭该类型的账号发送带 type 的新增请求，v3.4.0 开始返回 403。该段保留原兼容数组，标明首个不兼容版本 v3.4.0。本轮登记适用于修复后的代码。",
+          "仅对照官方源码、离线快照和本地替身。未连接真实 MoviePilot 或媒体服务器，未做 Apple TV 真机验收。"
+        ]
+      }
+    }
+  ],
+  "liteVersions": [
+    {
+      "tag": "lite-v3.4.0",
+      "commit": "2ac76d40c4276fec1952093957d04c07dbe9cf6b",
+      "web": "lite-v3.4.0",
+      "webCommit": "c7ce2a0f27d93ad9dda3be338e24562f590d4d7a",
+      "summary": "首次核对 Lite。按 APP_EDITION 识别发行版，播放链接只用条目号，不启用本地媒体库和 AI 重新整理。订阅、搜索、下载、手动整理及外部媒体库沿用共用接口。",
+      "review": {
+        "range": "v3.4.0 → lite-v3.4.0（同号发行版首次对照）",
+        "body": [
+          "后端对照标准版 dae0e5b8ef99e045c96545256641e703a5b87ba6 与 Lite 2ac76d40c4276fec1952093957d04c07dbe9cf6b。共同起点 9009f92f，Lite 一侧 57 个提交，端点之间 1123 个文件有变化。Web 对照 21f4a2549e9a12c3a30011739f9194a4b4485347 与 Lite c7ce2a0f27d93ad9dda3be338e24562f590d4d7a。共同起点 712b81be，Lite 一侧 29 个提交，346 个文件有变化。两个区间均核实了官方标签和浅克隆边界。Lite 的 version.py 指定 EDITION=lite，后端与配套前端的数字版本都是 v3.4.0。",
+          "发行标识在 /system/global、/system/global/user 和 /system/env 中为 APP_EDITION=lite。TV 用公开基础设置判断请求协议，环境版本只影响展示。Lite 早在 lite-v3.3.9 就有此标识，本次只登记 lite-v3.4.0。兼容清单中标准版的附加登记不能用来确认同号 Lite。",
+          "Lite 有 455 条路径和 767 个模型。标准版目录下的 18 项差异及裁决见 docs/upstream-openapi-matrix.md。单条与批量 AI 重新整理不可用（后端 1c999e38，Web f92be03b），手动整理和删除历史仍走已有流程。Lite 仅按条目号查询播放页（app/api/endpoints/mediaserver.py 的 play_item 和 Web MediaDetailView.vue），不支持内置本地库。外部取流仍按服务器、条目和片源请求。",
+          "订阅类型、分享、日历、最近入库、规则授权和下载任务范围与标准版相符（后端 c8d16fb2，Web 0112110c）。新增订阅身份、剧集组、差量编辑、取消与列表刷新未发生改变。Lite 订阅查重仅用外部库。活动排除明细、收藏标志、媒体服务器条目删除分别见 89349437、1ae2e77b。TV 不调用 Agent、浏览器模拟、站点密码登录、Rclone 配置或本地库管理接口。",
+          "对照官方源码和离线契约，另用 Lite 规则校验器验证 6 条试看默认规则与 15 档表达式。未使用真实服务器或 Apple TV 真机。"
+        ]
+      }
     }
   ]
 }

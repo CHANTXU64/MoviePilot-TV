@@ -369,19 +369,19 @@ enum TVAPIFields {
 enum TVAPIContractCatalog {
   static let operations = operations(backendVersion: BackendCompatibilityRegistry.current.latestVersion.description)
 
-  static func operations(backendVersion: String?) -> [TVAPIOperation] {
+  static func operations(backendVersion: String?, edition: MoviePilotEdition = .standard) -> [TVAPIOperation] {
     var items: [TVAPIOperation] = []
     items.append(contentsOf: sessionOperations(backendVersion: backendVersion))
     items.append(contentsOf: systemOperations)
     items.append(contentsOf: dashboardOperations)
-    items.append(contentsOf: mediaOperations)
+    items.append(contentsOf: mediaOperations(backendVersion: backendVersion, edition: edition))
     items.append(contentsOf: playbackOperations(backendVersion: backendVersion))
     items.append(contentsOf: mediaMappingOperations(backendVersion: backendVersion))
     items.append(contentsOf: discoverOperations(backendVersion: backendVersion))
     items.append(contentsOf: personOperations)
     items.append(contentsOf: searchOperations(backendVersion: backendVersion))
     items.append(contentsOf: downloadOperations(backendVersion: backendVersion))
-    items.append(contentsOf: transferOperations(backendVersion: backendVersion))
+    items.append(contentsOf: transferOperations(backendVersion: backendVersion, edition: edition))
     items.append(contentsOf: siteOperations)
     items.append(contentsOf: subscribeOperations(backendVersion: backendVersion))
     items.append(contentsOf: imageOperations)
@@ -532,7 +532,7 @@ enum TVAPIContractCatalog {
     ]
   }
 
-  private static var mediaOperations: [TVAPIOperation] {
+  private static func mediaOperations(backendVersion: String?, edition: MoviePilotEdition) -> [TVAPIOperation] {
     [
       TVAPIOperationBuilder.get(
         "/media/search",
@@ -624,6 +624,8 @@ enum TVAPIContractCatalog {
       ),
       TVAPIOperationBuilder.get(
         "/mediaserver/play/{itemid}",
+        query: edition == .standard && BackendVersion(backendVersion).supportsReading("v3.4.0")
+          ? [TVAPIParam.query("server")] : [],
         pathParams: [TVAPIParam.path("itemid")],
         dependedResponse: [TVAPIFields.field("url", .string)],
         coverage: [.urlProtocol, .unitDecoding]
@@ -1176,7 +1178,7 @@ enum TVAPIContractCatalog {
     ]
   }
 
-  private static func transferOperations(backendVersion: String?) -> [TVAPIOperation] {
+  private static func transferOperations(backendVersion: String?, edition: MoviePilotEdition) -> [TVAPIOperation] {
     var items: [TVAPIOperation] = []
     // 手动整理的媒体库目录自 v3.0.0 起由 `/storage/directories` 提供，只读 library 用途；
     // 更早版本和版本读不出时走 `public/Directories`，不为它们登记这个 v3 接口。
@@ -1241,20 +1243,6 @@ enum TVAPIContractCatalog {
       ),
       TVAPIOperationBuilder.mutation(
         "POST",
-        "/history/transfer/{history_id}/ai-redo",
-        pathParams: [TVAPIParam.path("history_id", type: .integer)],
-        dependedResponse: [TVAPIFields.field("progress_key", .string, required: true)],
-        coverage: sideEffect
-      ),
-      TVAPIOperationBuilder.mutation(
-        "POST",
-        "/history/transfer/ai-redo",
-        body: [TVAPIFields.field("history_ids", .array, required: true)],
-        dependedResponse: [TVAPIFields.field("progress_key", .string, required: true)],
-        coverage: sideEffect
-      ),
-      TVAPIOperationBuilder.mutation(
-        "POST",
         "/transfer/manual",
         query: [TVAPIParam.query("background", alwaysSent: true, type: .boolean)],
         body: [
@@ -1287,6 +1275,24 @@ enum TVAPIContractCatalog {
         coverage: [.liveReadOnly, .urlProtocol, .unitDecoding]
       ),
     ])
+    if edition == .standard {
+      items.append(contentsOf: [
+        TVAPIOperationBuilder.mutation(
+          "POST",
+          "/history/transfer/{history_id}/ai-redo",
+          pathParams: [TVAPIParam.path("history_id", type: .integer)],
+          dependedResponse: [TVAPIFields.field("progress_key", .string, required: true)],
+          coverage: sideEffect
+        ),
+        TVAPIOperationBuilder.mutation(
+          "POST",
+          "/history/transfer/ai-redo",
+          body: [TVAPIFields.field("history_ids", .array, required: true)],
+          dependedResponse: [TVAPIFields.field("progress_key", .string, required: true)],
+          coverage: sideEffect
+        ),
+      ])
+    }
     return items
   }
 

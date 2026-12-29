@@ -804,7 +804,14 @@ final class TopShelfRefreshClientTests: XCTestCase {
   }
 
   func testRetainedSeasonDetailDismissesItsSubscriptionSheetOnExternalOpen() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(TopShelfRefreshURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(TopShelfRefreshURLProtocol.self) }
     let service = APIService.isolatedTestingInstance()
+    let member = Token(
+      access_token: "test", token_type: "bearer", super_user: FlexibleBool(false),
+      permissions: ["subscribe": true], user_id: 803, user_name: "subscriber", avatar: nil)
+    service.replaceSessionForTesting(baseURL: "http://shelf.local/mp", token: "test", currentUser: member)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
     let model = SubscribeSeasonViewModel(
       mediaInfo: MediaInfo(tmdb_id: 42, title: "保留的分季页", type: "电视剧"), apiService: service)
     let coordinator = ImageNavigationCoordinator(apiService: service)
@@ -824,8 +831,8 @@ final class TopShelfRefreshClientTests: XCTestCase {
     }
     try await Task.sleep(for: .milliseconds(150))
     model.prepareSubscription(seasonNumber: 1)
-    try await Task.sleep(for: .milliseconds(500))
-    XCTAssertNotNil(host.presentedViewController)
+    XCTAssertEqual(model.sheetSubscribe?.season, 1)
+    _ = try await waitForPresentedController(on: host)
     NotificationCenter.default.post(
       name: .imageNavigationPresentationWillReset, object: service)
     for _ in 0..<60 {

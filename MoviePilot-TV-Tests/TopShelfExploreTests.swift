@@ -305,6 +305,28 @@ final class TopShelfExploreTests: XCTestCase {
     XCTAssertNil(draft.paginator)
   }
 
+  func testPopularShelfWithdrawsOnVersionChangeWithoutLosingSelection() async throws {
+    service.replaceSessionForTesting(
+      baseURL: "http://explore.local/mp", token: "test", currentUser: token(features: ["subscribe.share": false]))
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.10")
+    let manager = manager()
+    let selection = TopShelfSelection(exploration: ExploreConfiguration(source: .popular))
+    manager.select(selection, from: service)
+    manager.start(refreshImmediately: false)
+    await manager.refreshNow()
+    XCTAssertNotNil(store.presentation(at: Date()))
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0", APP_EDITION: "lite")
+    XCTAssertNil(store.presentation(at: Date()))
+    XCTAssertNil(try store.loadState()?.refreshConfiguration)
+    XCTAssertEqual(manager.selection, selection)
+    let count = TopShelfExploreURLProtocol.requests.count
+    await manager.refreshNow()
+    XCTAssertEqual(TopShelfExploreURLProtocol.requests.count, count)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.10")
+    await manager.refreshNow()
+    XCTAssertNotNil(store.presentation(at: Date()))
+  }
+
   func testSharePermissionRevocationWithdrawsExtensionConfigurationAndCards() async throws {
     let manager = manager()
     manager.select(TopShelfSelection(exploration: ExploreConfiguration(source: .subscriptionShare)), from: service)

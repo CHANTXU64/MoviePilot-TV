@@ -650,6 +650,116 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertEqual(model.paginator.items.count, 10)
   }
 
+  private func memberService() -> APIService {
+    let api = makeService()
+    api.currentUserForTesting = Token(
+      access_token: "library-token", token_type: "bearer", super_user: FlexibleBool(false),
+      permissions: ["discovery": true], user_id: 21, user_name: "library-member", avatar: nil)
+    return api
+  }
+
+  private func refreshEdition(_ edition: MoviePilotEdition, on api: APIService) async throws {
+    stub.respond("/api/v1/system/global", edition == .lite
+      ? #"{"success":true,"data":{"BACKEND_VERSION":"v3.4.0","APP_EDITION":"lite"}}"#
+      : #"{"success":true,"data":{"BACKEND_VERSION":"v3.4.0"}}"#)
+    stub.respond("/api/v1/system/global/user", #"{"success":true,"data":{}}"#)
+    _ = try await api.fetchSettings()
+    XCTAssertEqual(api.backendEdition, edition)
+  }
+
+  func testLateLiteCatalogCannotReplaceStandardLibraryAfterSwitch() async throws {
+    let api = memberService()
+    try await refreshEdition(.lite, on: api)
+    let coordinator = api.sessionScope.playbackCoordinator
+    stub.respond("/clients", "[]")
+    let gate = stub.holdNextClients()
+    defer { gate.signal() }
+    let first = Task { try await coordinator.playbackServerCatalog() }
+    try await waitUntil { self.stub.queries("/clients").count == 1 }
+    stub.respond("/clients", #"[{"name":"MoviePilot Local","type":"local"}]"#)
+    try await refreshEdition(.standard, on: api)
+    let fresh = try await coordinator.playbackServerCatalog()
+    let local = try XCTUnwrap(fresh.browsableServers.first)
+    gate.signal()
+    let late = try await first.value
+    let cached = try await coordinator.playbackServerCatalog()
+    XCTAssertEqual(late, fresh)
+    XCTAssertEqual(cached, fresh)
+    XCTAssertEqual(local.name, "MoviePilot Local")
+    XCTAssertTrue(api.canBrowseLibrary(on: local))
+    XCTAssertEqual(stub.queries("/clients").count, 2)
+  }
+
+  func testLocalLibraryRetiresAndReturnsWithNewDestinationAcrossEditions() async throws {
+    let api = memberService()
+    let servers = #"[{"name":"家里","type":"emby"},{"name":"MoviePilot Local","type":"local"}]"#
+    try await refreshEdition(.standard, on: api)
+    let list = MediaLibraryListModel(apiService: api)
+    let home = HomeViewModel(apiService: api)
+    let standardScope = home.mediaRowScope
+    stub.respond("/clients", servers)
+    stub.respond("/library", #"[{"id":"7","name":"电影","type":"电影"}]"#)
+    await list.loadForSettings()
+    let external = try XCTUnwrap(list.libraries.first { $0.server.name == "家里" })
+    let local = try XCTUnwrap(list.libraries.first { $0.server.name == "MoviePilot Local" })
+    let model = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: local), apiService: api)
+    stub.respond("/browse", Self.page(0..<48, hasMore: true, next: 48))
+    stub.respond("/filters", #"{"success":true,"data":{"genres":["动作"]}}"#)
+    await model.loadInitialData()
+    try await waitUntil { model.paginator.items.count == 48 }
+    let gate = stub.holdNextBrowse()
+    defer { gate.signal() }
+    let load = Task { await model.paginator.loadMore() }
+    try await waitUntil { self.stub.queries("/browse").count == 2 }
+
+    let initial = list.editingSessionID
+    stub.respond("/clients", #"[{"name":"家里","type":"emby"}]"#)
+    try await refreshEdition(.lite, on: api)
+    XCTAssertNotEqual(standardScope, home.mediaRowScope)
+    XCTAssertNotEqual(initial, list.editingSessionID)
+    XCTAssertTrue(model.paginator.isRetired)
+    XCTAssertTrue(model.paginator.items.isEmpty)
+    XCTAssertTrue(model.filters.genres.isEmpty)
+    XCTAssertFalse(api.canBrowseLibrary(on: local.server))
+    XCTAssertTrue(api.canBrowseLibrary(on: external.server))
+    XCTAssertEqual(list.libraries, [external])
+    await list.loadForSettings()
+    XCTAssertEqual(list.libraries, [external])
+    XCTAssertEqual(stub.queries("/clients").count, 2)
+
+    stub.respond("/clients", servers)
+    stub.respond("/library", #"[{"id":"8","name":"新库","type":"电影"}]"#)
+    let previous = list.editingSessionID
+    try await refreshEdition(.standard, on: api)
+    XCTAssertNotEqual(previous, list.editingSessionID)
+    XCTAssertEqual(standardScope, home.mediaRowScope)
+    await list.loadForSettings()
+    gate.signal()
+    await load.value
+    XCTAssertTrue(model.paginator.isRetired)
+    XCTAssertTrue(model.paginator.items.isEmpty)
+    XCTAssertFalse(api.canBrowseLibrary(on: local.server))
+    XCTAssertEqual(list.libraries.first?.server, external.server)
+    let fresh = try XCTUnwrap(list.libraries.first { $0.server.name == "MoviePilot Local" })
+    XCTAssertNotEqual(fresh.server.destination, local.server.destination)
+    XCTAssertEqual(fresh.name, "新库")
+    XCTAssertTrue(api.canBrowseLibrary(on: fresh.server))
+    XCTAssertEqual(stub.queries("/clients").count, 3)
+
+    let session = list.editingSessionID
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0-1")
+    await list.loadForSettings()
+    XCTAssertEqual(list.editingSessionID, session)
+    XCTAssertEqual(stub.queries("/clients").count, 3)
+    XCTAssertTrue(api.canBrowseLibrary(on: fresh.server))
+
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.10")
+    XCTAssertFalse(api.canBrowseLibrary(on: fresh.server))
+    XCTAssertTrue(api.canBrowseLibrary(on: external.server))
+    await list.loadForSettings()
+    XCTAssertEqual(list.libraries.map(\.server), [external.server], "旧版本不能接纳残留的本地库配置")
+  }
+
   func testVersionDowngradeClosesLoadedLibrary() async throws {
     let service = makeService()
     let model = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: try library()), apiService: service)
@@ -1172,6 +1282,20 @@ private final class LibraryStub: @unchecked Sendable {
   var cancelledBrowses: Int { lock.withLock { cancellations } }
   func recordBrowseCancellation() { lock.withLock { cancellations += 1 } }
   private var libraryGate: DispatchSemaphore?
+  private var clientsGate: DispatchSemaphore?
+
+  func holdNextClients() -> DispatchSemaphore {
+    let gate = DispatchSemaphore(value: 0)
+    lock.withLock { clientsGate = gate }
+    return gate
+  }
+
+  func takeClientsGate() -> DispatchSemaphore? {
+    lock.withLock {
+      defer { clientsGate = nil }
+      return clientsGate
+    }
+  }
 
   func holdNextLibrary() -> DispatchSemaphore {
     let gate = DispatchSemaphore(value: 0)
@@ -1215,6 +1339,7 @@ private final class LibraryStub: @unchecked Sendable {
       browseGates = []
       cancellations = 0
       libraryGate = nil
+      clientsGate = nil
     }
   }
 
@@ -1250,6 +1375,7 @@ private final class LibraryURLProtocol: URLProtocol {
     let gate: DispatchSemaphore? = switch path {
     case "/browse": Self.stub.takeGate()
     case "/library": Self.stub.takeLibraryGate()
+    case "/clients": Self.stub.takeClientsGate()
     default: nil
     }
     let body = Self.stub.body(path, query)

@@ -268,19 +268,83 @@ final class MediaPreloadPermissionTests: XCTestCase {
   }
 
   /// 卡片指定第 1 季、完整详情带第 2 季：按卡片指定的季预热，和详情页剧集行初始季一致，且只预热这一季。
+  func testSamePreloadResumesSeasonAndMovieChecksWhenOldVersionIsConfirmed() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(MediaPreloadPermissionURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(MediaPreloadPermissionURLProtocol.self) }
+    let stub = MediaPreloadPermissionURLProtocol.stub
+    stub.reset()
+    let api = APIService.isolatedTestingInstance()
+    configureStandardSubscriber(api, features: ["subscribe.tv": false, "subscribe.movie": false])
+    let old = GlobalSettings(BACKEND_VERSION: "v3.3.10")
+    api.settingsForTesting = old
+    var pending = api.session
+    pending.backendVersion = pending.backendVersion.pending
+    api.installBaseSettings(nil, state: pending, failure: nil)
+
+    let show = MediaPreloadTask(partialMedia: MediaInfo(tmdb_id: 124, title: "预览剧集", type: "电视剧"), apiService: api)
+    let movie = MediaPreloadTask(partialMedia: MediaInfo(tmdb_id: 456, title: "电影", type: "电影"), apiService: api)
+    show.start()
+    movie.start()
+    defer { show.cancel(); movie.cancel() }
+    try await waitUntil("待核实时只预览剧集") {
+      stub.requestPaths().contains("/api/v1/tmdb/124/2") && movie.isSubscribed == false
+    }
+    XCTAssertNil(show.seasonViewModel)
+    XCTAssertFalse(stub.requestPaths().containsSubscribeListPath)
+    XCTAssertFalse(stub.requestPaths().contains { $0.hasPrefix("/api/v1/subscribe/media/") })
+
+    api.settingsForTesting = old
+    try await waitUntil("同一详情补查分季和电影订阅状态") {
+      show.isSeasonDataLoaded && movie.hasFinishedDirectSubscriptionCheck
+    }
+    let original = try XCTUnwrap(show.seasonViewModel)
+    XCTAssertEqual(original.seasonInfos.count, 3)
+    XCTAssertTrue(stub.requestPaths().containsSubscribeListPath)
+    XCTAssertTrue(stub.requestPaths().contains { $0.hasPrefix("/api/v1/subscribe/media/") })
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.9")
+    XCTAssertTrue(show.seasonViewModel === original)
+
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
+    XCTAssertNil(show.seasonViewModel)
+    XCTAssertFalse(show.isSeasonDataLoaded)
+    api.settingsForTesting = old
+    try await waitUntil("重新获得权限后更新分季") { show.isSeasonDataLoaded }
+    XCTAssertFalse(show.seasonViewModel === original)
+    XCTAssertEqual(stub.requestPaths().filter { $0 == "/api/v1/media/124" }.count, 1)
+  }
+
+  func testCancelledPreloadDoesNotResumeSeasonCheckAfterVersionConfirmation() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(MediaPreloadPermissionURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(MediaPreloadPermissionURLProtocol.self) }
+    let stub = MediaPreloadPermissionURLProtocol.stub
+    stub.reset()
+    let api = APIService.isolatedTestingInstance()
+    configureStandardSubscriber(api, features: ["subscribe.tv": false])
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
+    let show = MediaPreloadTask(partialMedia: MediaInfo(tmdb_id: 124, title: "预览剧集", type: "电视剧"), apiService: api)
+    show.start()
+    try await waitUntil("受限时预览剧集") { stub.requestPaths().contains("/api/v1/tmdb/124/2") }
+    show.cancel()
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.10")
+    try await Task.sleep(for: .milliseconds(80))
+    XCTAssertNil(show.seasonViewModel)
+    XCTAssertFalse(stub.requestPaths().containsSubscribeListPath)
+  }
+
   func testPreloadWarmsOneSeasonOnlyWhenEpisodesAreTheFirstRow() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(MediaPreloadPermissionURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(MediaPreloadPermissionURLProtocol.self) }
     let stub = MediaPreloadPermissionURLProtocol.stub
     let episodePath = "/api/v1/tmdb/124/1"
 
-    for canSubscribe in [false, true] {
+    for (canSubscribe, tvDisabled) in [(false, false), (true, false), (false, true)] {
       stub.reset()
       let service = APIService.isolatedTestingInstance()
       let snapshot = MediaPreloadPermissionServiceSnapshot.capture(service: service)
       defer { snapshot.restore(to: service) }
-      if canSubscribe {
-        configureStandardSubscriber(service)
+      if canSubscribe || tvDisabled {
+        configureStandardSubscriber(service, features: ["subscribe.tv": !tvDisabled])
+        service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
       } else {
         configureLimitedUser(service)
       }
@@ -896,7 +960,7 @@ final class MediaPreloadPermissionTests: XCTestCase {
     )
   }
 
-  private func configureStandardSubscriber(_ service: APIService) {
+  private func configureStandardSubscriber(_ service: APIService, features: [String: Bool] = [:]) {
     service.baseURLForTesting = "https://preload-permission-tests.local"
     service.tokenForTesting = "subscriber-token"
     service.currentUserForTesting = Token(
@@ -909,7 +973,7 @@ final class MediaPreloadPermissionTests: XCTestCase {
         UserPermissionKey.subscribe.rawValue: true,
         UserPermissionKey.manage.rawValue: false,
       ],
-      user_id: 17,
+      features: features, user_id: 17,
       user_name: "subscriber",
       avatar: nil
     )

@@ -323,6 +323,9 @@ class APIService: ObservableObject {
       if changed {
         mediaServerThumbnailSupported = MediaServerImageThumbnail.supports(backendVersion: backendVersion)
         let old = AccessPolicy(user: oldValue.currentUser, version: oldValue.backendVersion)
+        if old.canReadSubscriptionCalendar != accessPolicy.canReadSubscriptionCalendar {
+          activeSessionScope?.subscriptionCalendarCache.invalidateAll()
+        }
         activeSessionScope?.backendChanged(from: oldValue.backendVersion, to: backendVersion,
           siteSourceChanged: old.searchSiteSource != accessPolicy.searchSiteSource)
       }
@@ -350,6 +353,11 @@ class APIService: ObservableObject {
   /// 重登成功后发出新状态；重登失败而版本已变时，也会发出一次当前版本。
   /// 只关心版本号的订阅方要按 `readable` 去重。
   var backendVersionChanges: AnyPublisher<BackendVersion, Never> { versionChanges.eraseToAnyPublisher() }
+  var popularSubscriptionAccessChanges: AnyPublisher<Bool, Never> {
+    backendVersionChanges.map { [weak self] _ in self?.accessPolicy.canReadPopularSubscriptions == true }
+      .prepend(accessPolicy.canReadPopularSubscriptions).removeDuplicates().dropFirst().eraseToAnyPublisher()
+  }
+
   /// 规则读取权变化时发出，不含当前值。变为 `.pendingVersion` 表示当前凭据还没核实版本，不能沿用之前读到的规则。
   var ruleAccessChanges: AnyPublisher<AccessPolicy.RuleAccess, Never> {
     backendVersionChanges.compactMap { [weak self] _ in self?.accessPolicy.ruleAccess }
@@ -487,11 +495,27 @@ class APIService: ObservableObject {
 
   /// 冷启动时 settings 可只有上次的版本号。需要真实配置的消费者等基础设置发布后再用合并值。
   var loadedSettings: GlobalSettings? { baseSettings == nil ? nil : settings }
+  var backendEdition: MoviePilotEdition { settings?.edition ?? .standard }
+
+  private let localMediaServerChanges = PassthroughSubject<Void, Never>()
+  var localMediaServerAvailabilityChanges: AnyPublisher<Void, Never> {
+    localMediaServerChanges.eraseToAnyPublisher()
+  }
+
+  /// 冷启动缓存只有数字版本，等基础设置确认发行版后才接纳内置库。
+  private(set) var supportsLocalMediaServer = false
 
   @Published private(set) var settings: GlobalSettings? {
     didSet {
       let useCacheSetting = settings?.GLOBAL_IMAGE_CACHE?.value == true
       self.useImageCache = useCacheSetting
+      let supportsLocal = baseSettings?.edition == .standard && backendVersion.supportsReading("v3.4.0")
+      guard supportsLocalMediaServer != supportsLocal else { return }
+      supportsLocalMediaServer = supportsLocal
+      // 同号发行版互换不会产生版本通知。先让旧目录和目标失效，再让已打开的页面重读。
+      mediaServerConfigCache.invalidateAll()
+      if !supportsLocalMediaServer { activeSessionScope?.retireLocalMediaServer() }
+      localMediaServerChanges.send()
     }
   }
   @Published var useImageCache: Bool = false
@@ -523,7 +547,7 @@ class APIService: ObservableObject {
 
   var imageConfigurationIdentity: String {
     let bangumiProxyEnabled = settings?.BANGUMI_PROXY_ENABLE?.value == true
-    return "\(baseURL)|\(useImageCache)|\(settings?.TMDB_IMAGE_DOMAIN ?? "")|\(bangumiProxyEnabled)|\(settings?.BANGUMI_IMAGE_DOMAIN ?? "")|\(mediaServerThumbnailSupported)"
+    return "\(baseURL)|\(useImageCache)|\(settings?.TMDB_IMAGE_DOMAIN ?? "")|\(bangumiProxyEnabled)|\(settings?.BANGUMI_IMAGE_DOMAIN ?? "")|\(mediaServerThumbnailSupported)|\(supportsLocalMediaServer)"
   }
 
   /// 接口缓存随会话作用域存活；尚未创建作用域时没有缓存可失效。
@@ -1369,6 +1393,7 @@ class APIService: ObservableObject {
   /// 可能选错正文格式，搜索也可能用错 HTTP 方法。较新的基础设置还会使旧的用户设置合并失效。
   private func publishSettings(_ basic: GlobalSettings) {
     settingsAttempt = UUID()
+    if baseSettings?.edition != basic.edition { userSettings = nil }
     baseSettings = basic
     var merged = basic
     if let userSettings { merged.mergeUserSettings(userSettings) }
@@ -2175,8 +2200,13 @@ class APIService: ObservableObject {
   ///   3. 详情页面逻辑支撑：作为 fetchMediaRecommendations 和 fetchMediaSimilar 的底层实现，详情页不能直接调用。
   func fetchRecommend(path: String, page: Int = 1) async throws -> [MediaInfo] {
     let endpoint = try relativeBackendEndpoint(path: path, params: ["page": String(page)])
-    let data = try await bearerRequest(endpoint: endpoint)
-    return try await decodeOrUnwrap([MediaInfo].self, from: data)
+    let data = try await bearerRequest {
+      guard self.accessPolicy.canReadRecommendation(path: endpoint) else { throw CancellationError() }
+      return endpoint
+    }
+    let items = try await decodeOrUnwrap([MediaInfo].self, from: data)
+    guard accessPolicy.canReadRecommendation(path: endpoint) else { throw CancellationError() }
+    return items
   }
 
   func fetchDiscoverSources() async throws -> [DiscoverSourceDescriptor] {
@@ -2521,9 +2551,7 @@ class APIService: ObservableObject {
   /// 单条 AI 重新整理历史记录
   /// - 对应前端: `MoviePilot-Frontend/src/views/reorganize/TransferHistoryView.vue`
   func aiRedoTransferHistory(id: Int) async throws -> (progressKey: String, acceptedIds: [Int]) {
-    let endpoint = try buildEndpoint(path: "/history/transfer/\(id)/ai-redo")
-    let data = try await bearerRequest(endpoint: endpoint, semantics: .mutation(method: "POST"))
-    return try decodeAiRedoResponse(data, fallbackIds: [id])
+    try await submitAiRedo(path: "/history/transfer/\(id)/ai-redo", ids: [id], body: nil)
   }
 
   /// 批量 AI 重新整理历史记录
@@ -2531,13 +2559,19 @@ class APIService: ObservableObject {
   func aiRedoTransferHistories(ids: [Int]) async throws -> (
     progressKey: String, acceptedIds: [Int]
   ) {
-    let endpoint = try buildEndpoint(path: "/history/transfer/ai-redo")
-    let body = try JSONEncoder().encode(["history_ids": ids])
-    let data = try await bearerRequest(
-      endpoint: endpoint,
-      semantics: .mutation(method: "POST"),
-      body: body
-    )
+    try await submitAiRedo(
+      path: "/history/transfer/ai-redo", ids: ids, body: JSONEncoder().encode(["history_ids": ids]))
+  }
+
+  private func submitAiRedo(
+    path: String, ids: [Int], body: Data?
+  ) async throws -> (progressKey: String, acceptedIds: [Int]) {
+    let data = try await bearerRequest(semantics: .mutation(method: "POST"), body: body) {
+      guard self.backendEdition != .lite else {
+        throw APIError.requestRejected("MoviePilot Lite 不支持 AI 重新整理")
+      }
+      return try self.buildEndpoint(path: path)
+    }
     return try decodeAiRedoResponse(data, fallbackIds: ids)
   }
 
@@ -3808,6 +3842,9 @@ class APIService: ObservableObject {
   ) {
     let requirement = SubscribeIdentityResetConfirmation.requirement(original: original, draft: draft)
     return try await withVerifiedMutation(requiring: requirement) {
+      if draft.type != original.type, !accessPolicy.canSubscribe(to: draft.type) {
+        throw APIError.requestRejected("当前账号没有这类订阅的权限")
+      }
       let body = try backendEndpoints.subscriptionUpdateBody(original: original, draft: draft)
       let changed = SubscribeIdentityResetConfirmation.invalidatesMenuAliases(original: original, draft: draft)
       return try await performSubscriptionEdit(
@@ -3823,7 +3860,8 @@ class APIService: ObservableObject {
   ///   - **订阅电视剧分季时**: 会先弹出 `SubscribeSeasonDialog.vue` 分季选择框。用户确认后，前端遍历所选的每一季，并为每一季都单独调用一次此 API，每次传入对应的 `season` 编号。
   func addSubscription(request: SubscribeRequest) async throws -> Int {
     try await createSubscription(
-      endpoint: "/subscribe/", body: JSONEncoder().encode(request), requiring: .fixed, action: "新增订阅")
+      endpoint: "/subscribe/", body: JSONEncoder().encode(request),
+      requiring: .createSubscription(request.type), action: "新增订阅")
   }
 
   /// 创建和复用都要拿到明确的正 ID 才能继续读回、暂停或编辑。回执不完整时由写入入口通知列表核对。
@@ -3882,7 +3920,8 @@ class APIService: ObservableObject {
   /// 这部已经在订阅里时返回那条订阅的编号。
   func resubscribe(_ record: SubscriptionHistoryRecord) async throws -> Int {
     try await createSubscription(
-      endpoint: "/subscribe/", body: JSONEncoder().encode(record.raw), requiring: .fixed, action: "重新订阅")
+      endpoint: "/subscribe/", body: JSONEncoder().encode(record.raw),
+      requiring: .createSubscription(record.subscribe.type), action: "重新订阅")
   }
 
   /// 删除一条历史记录，不影响下载任务和已下载的文件。
@@ -4254,7 +4293,8 @@ class APIService: ObservableObject {
   /// - 应用场景: 订阅日历、订阅卡片上的「今天更新」，以及判断播出过的集有没有下到。
   /// - 备注: 后端第一次要逐部查元数据，很慢，等待时间和 Web 一样放到 120 秒。
   func fetchSubscriptionCalendar(_ query: SubscriptionCalendarQuery) async throws -> [SubscriptionCalendarEvent] {
-    try await sessionCachedValue(sessionScope.subscriptionCalendarCache, key: query) { [weak self] in
+    guard accessPolicy.canReadSubscriptionCalendar else { throw CancellationError() }
+    return try await sessionCachedValue(sessionScope.subscriptionCalendarCache, key: query) { [weak self] in
       var events: [SubscriptionCalendarEvent] = []
       var windowStart = query.start
       let end = query.end
@@ -4263,7 +4303,7 @@ class APIService: ObservableObject {
         var received = 0
         var page = 1
         while true {
-          guard let self else { throw CancellationError() }
+          guard let self, self.accessPolicy.canReadSubscriptionCalendar else { throw CancellationError() }
           let endpoint = try self.buildEndpoint(
             path: "/subscribe/calendar",
             params: ["start": windowStart, "end": windowEnd, "page": String(page), "count": "200"])
@@ -4494,6 +4534,7 @@ class APIService: ObservableObject {
     image: String?, useCookies: Bool?, cardPosterPixelWidth: Int? = nil
   ) -> URL? {
     guard let path = image, !path.isEmpty else { return nil }
+    if path.hasPrefix("/") { return localMediaArtworkURL(path) }
     guard let encodedUrl = encodeURIComponent(path)
     else {
       return nil
@@ -4621,19 +4662,24 @@ class APIService: ObservableObject {
     }
   }
 
-  /// 已下载图片按完整地址共享内存和磁盘缓存；受保护图片的凭据、下载器和跳转仍归当前会话实例。
-  /// 前提：MoviePilot 图片接口（`/system/img`、`/system/cache/image`）不按用户区分同一地址的返回内容，
-  /// 若后端改为按用户校验图片权限或返回不同内容，须重新评估缓存分区。
+  /// 普通图片代理按完整地址共享缓存，成员专属图片的展示身份随会话实例隔离。
   func imageSource(for url: URL) -> Source {
     if url.isFileURL {
       return .provider(LocalFileImageDataProvider(fileURL: url))
+    }
+    if isLocalMediaArtwork(url) {
+      return .network(KF.ImageResource(downloadURL: url, cacheKey: "\(session.instanceID)|\(url.absoluteString)"))
     }
     return .network(KF.ImageResource(downloadURL: url))
   }
 
   func imageOptions(for url: URL) -> KingfisherOptionsInfo {
     guard let handler = imageRedirectHandler(for: url) else { return [] }
-    return [.downloader(runtime.imageDownloader), .redirectHandler(handler)]
+    var options: KingfisherOptionsInfo = [.downloader(runtime.imageDownloader), .redirectHandler(handler)]
+    if isLocalMediaArtwork(url) {
+      options += [.forceRefresh, .cacheMemoryOnly, TransientDecodedImage.skipMemoryCache]
+    }
+    return options
   }
 
   /// 受保护图片的跳转状态（一次下载一份）；公开图片不带凭据，不需要。

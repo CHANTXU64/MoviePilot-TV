@@ -492,7 +492,7 @@ final class OpenAPIContractOfflineTests: XCTestCase {
     // 基线刷新是有意为之的摩擦：换基线时必须同时改这一处期望值，避免快照被悄悄替换。
     let baseline = try OpenAPIContractSupport.loadDocument("openapi-baseline.json")
     XCTAssertEqual(baseline.title, "MoviePilot")
-    XCTAssertEqual(baseline.version, "v3.3.10")
+    XCTAssertEqual(baseline.version, "v3.4.0")
     XCTAssertFalse(baseline.paths.isEmpty)
 
     let fork = try XCTUnwrap(
@@ -1489,6 +1489,21 @@ final class OpenAPIContractOfflineTests: XCTestCase {
       report.reviews.contains { $0.path.contains("children") || $0.kind == .bodyFieldTypeMismatch },
       report.formattedDescription
     )
+  }
+
+  func testLiteUsesItsOwnBaselineAndOnlyDropsAIRedoAndPlayServer() throws {
+    let baseline = try OpenAPIContractSupport.loadDocument("openapi-lite-baseline.json")
+    XCTAssertEqual(baseline.version, BackendCompatibilityRegistry.lite.latestVersion.description)
+    let lite = TVAPIContractCatalog.operations(backendVersion: baseline.version, edition: .lite)
+    let standard = TVAPIContractCatalog.operations(backendVersion: baseline.version)
+    let removed = Set(standard.map(\.operationID)).subtracting(lite.map(\.operationID))
+    XCTAssertEqual(removed, ["POST /history/transfer/{history_id}/ai-redo", "POST /history/transfer/ai-redo"])
+    XCTAssertEqual(lite.count, standard.count - 2)
+    let play = try XCTUnwrap(lite.first { $0.pathTemplate == "/mediaserver/play/{itemid}" })
+    XCTAssertEqual(play.parameters.map(\.name), ["itemid"])
+    let report = OpenAPIContractChecker.check(
+      live: baseline, baseline: baseline, catalog: lite, exceptions: try OpenAPIContractSupport.loadExceptions())
+    XCTAssertFalse(report.hasBlockingFindings, report.formattedDescription)
   }
 
   func testUnchangedCommittedBaselineHasNoBlockingFindings() throws {

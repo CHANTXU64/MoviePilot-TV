@@ -49,6 +49,33 @@ extension APIService {
       canRequestSuperUserEndpoints: canRequestSuperUserEndpoints, backendVersion: backendVersion)
   }
 
+  /// 标准版本地库卡片仅返回站内相对地址。-1/-2/-3 分别为海报、背景、缩略图，-4 为分库封面。
+  func localMediaArtworkURL(_ path: String) -> URL? {
+    guard supportsLocalMediaServer, path.hasPrefix("/api/v1/mediaserver/chapter-image?"),
+      let parts = URLComponents(string: path), parts.fragment == nil,
+      let query = parts.queryItems,
+      let id = query.first(where: { $0.name == "itemid" })?.value,
+      id.utf8.count == 32, id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+      let index = query.first(where: { $0.name == "index" })?.value,
+      ["-1", "-2", "-3", "-4"].contains(index)
+    else { return nil }
+    return MediaServerBaseURL.moviePilotResource(
+      parts, path: "chapter-image", expected: ["server": PlaybackServer.localName, "itemid": id, "index": index],
+      base: baseURL)
+  }
+
+  /// 本地库的封面和按文件授权的章节图每次都要重新鉴权。外部服务器的章节图沿用共享缓存。
+  func isLocalMediaArtwork(_ url: URL) -> Bool {
+    guard url.lastPathComponent == "chapter-image",
+      moviePilotImageEndpointSegments(url, baseURL: baseURL) == ["mediaserver", "chapter-image"],
+      let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+      let query = MediaServerBaseURL.moviePilotResourceQuery(parts) else { return false }
+    return query.contains {
+      ($0.name == "index" && $0.value?.hasPrefix("-") == true)
+        || ($0.name == "server" && $0.value == PlaybackServer.localName)
+    }
+  }
+
   /// 获取媒体服务器配置
   /// - 对应前端: MoviePilot-Frontend/src/views/setting/AccountSettingSystem.vue, src/views/dashboard/MediaServerLatest.vue 等
   /// - 应用场景: 获取已配置的媒体服务器（Emby/Jellyfin/Plex）列表。该接口是首页仪表盘展示“最新入库”、“正在播放”及“媒体库统计”的基础数据源。
@@ -74,8 +101,11 @@ extension APIService {
   /// 普通账号只读启用的服务器名称和类型。跳转和播放目录共用资格和数据来源。
   func playbackServers(forceRefresh: Bool = false) async throws -> [MediaServerConf] {
     guard playbackAvailability.canReadMediaRows else { return [] }
-    if canRequestSuperUserEndpoints { return try await fetchCachedMediaServers(forceRefresh: forceRefresh) }
-    return try await fetchMediaServerClients(forceRefresh: forceRefresh)
+    let servers = canRequestSuperUserEndpoints
+      ? try await fetchCachedMediaServers(forceRefresh: forceRefresh)
+      : try await fetchMediaServerClients(forceRefresh: forceRefresh)
+    if supportsLocalMediaServer { return servers }
+    return servers.filter { !PlaybackServer.isMoviePilotLocal(name: $0.name, type: $0.type) }
   }
 
   /// /clients 只列启用的服务器。即使回包多给了配置字段，也不把它带入非管理员的目录。
@@ -107,8 +137,10 @@ extension APIService {
   /// - 对应前端: MoviePilot-Frontend/src/views/dashboard/MediaServerLatest.vue
   /// - 应用场景: 首页仪表盘展示最近添加的影片
   func fetchMediaServerLatest(server: String) async throws -> [MediaServerPlayItem] {
-    let endpoint = try buildEndpoint(path: "/mediaserver/latest", params: ["server": server])
-    let data = try await bearerRequest(endpoint: endpoint)
+    let data = try await bearerRequest {
+      guard self.accessPolicy.canReadLatestMedia else { throw CancellationError() }
+      return try self.buildEndpoint(path: "/mediaserver/latest", params: ["server": server])
+    }
     return try await decodeOrUnwrap([MediaServerPlayItem].self, from: data)
   }
 
@@ -215,10 +247,13 @@ extension APIService {
 
   /// 媒体服务器上这个条目的播放页面地址和服务器类型，详情页生成「跳转媒体库」深链用。
   /// - 对应前端: MoviePilot-Frontend/src/views/discover/MediaDetailView.vue（`playMediaServerItem`，`mediaserver/play/{itemid}`）
-  /// - 备注: 后端只按条目 ID 逐台试，第一台找到的为准（与 Web 一致）；找不到时 `success: false`。
-  func fetchMediaServerPlayLink(itemID: String) async throws -> MediaServerPlayLink {
+  /// 标准版 v3.4.0 起按来源定位。Lite 仍只接收条目号并逐台查找。
+  func fetchMediaServerPlayLink(itemID: String, server: String? = nil) async throws -> MediaServerPlayLink {
     guard let encoded = encodeMediaIDPathSegment(itemID), !encoded.isEmpty else { throw APIError.invalidURL }
-    let data = try await bearerRequest(endpoint: "/mediaserver/play/\(encoded)")
+    let data = try await bearerRequest {
+      let name = self.supportsLocalMediaServer ? server : nil
+      return try self.buildEndpoint(path: "/mediaserver/play/\(encoded)", params: ["server": name])
+    }
     return try await decodeOrUnwrap(MediaServerPlayLink.self, from: data)
   }
 
@@ -237,7 +272,7 @@ extension APIService {
       if serverID != nil, serverType != .emby { return .noItemLink }
       // MP 逐台查找同号条目。只有一台启用时详情页可以沿用配置归属，多台时须有实际连接的编号。
       if serverType == .emby, serverID == nil, servers.filter(\.isEnabled).count > 1 { return .noItemLink }
-      guard let url = try await fetchMediaServerPlayLink(itemID: itemID).appURL(serverType: serverType)
+      guard let url = try await fetchMediaServerPlayLink(itemID: itemID, server: serverName).appURL(serverType: serverType)
       else { return .noItemLink }
       // 核对最终传给 App 的目标，包含从网页链接的片段补出的编号。
       if serverType == .emby {

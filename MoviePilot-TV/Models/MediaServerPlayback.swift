@@ -90,6 +90,26 @@ nonisolated enum MediaServerBaseURL {
     return url
   }
 
+  /// MP 资源地址使用表单编码，先还原空格，保留 %2B 表示的加号。
+  static func moviePilotResourceQuery(_ components: URLComponents) -> [URLQueryItem]? {
+    var parts = components
+    parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%20")
+    return parts.queryItems
+  }
+
+  /// 核对上游表单编码的全部参数，按本机配置的 MoviePilot 地址和反代前缀重建受保护资源。
+  static func moviePilotResource(
+    _ components: URLComponents, path: String, expected: [String: String], base: String
+  ) -> URL? {
+    guard let query = moviePilotResourceQuery(components), query.count == expected.count,
+      Set(query.map(\.name)).count == expected.count, query.allSatisfy({ expected[$0.name] == $0.value && $0.value != nil }),
+      let endpoint = try? relativeBackendEndpoint(path: "/mediaserver/" + path, params: expected),
+      let root = URL(string: base), let result = resolve("/api/v1" + endpoint, under: root),
+      isMoviePilotAPIURL(result, baseURL: base)
+    else { return nil }
+    return result
+  }
+
   static func normalized(_ raw: String?) -> URL? {
     guard var value = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
       return nil
@@ -197,6 +217,8 @@ nonisolated struct InAppPlaybackAvailability {
     let canReadMediaRows: Bool
     let isSupported: Bool
     let supportsMoviePilotPlayback: Bool
+    var canReadLatest = true
+    var supportsLocalMediaServer = false
   }
 
   /// 管理员在旧版也能浏览和跳转媒体库。浏览不受本机播放开关影响。

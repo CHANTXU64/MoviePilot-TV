@@ -85,7 +85,7 @@ class SubscriptionHandler: ObservableObject {
     expectedSubscribed: Bool,
     movieMappingSource: MediaInfo? = nil
   ) {
-    guard apiService.accessPolicy.canSubscribe else { return }
+    guard apiService.accessPolicy.canSubscribe(to: item.subscriptionRequestType) else { return }
     guard !item.isCollection, item.type != "音乐" else { return }
 
     if item.canDirectlySubscribe {
@@ -317,7 +317,7 @@ class SubscriptionHandler: ObservableObject {
       id: nil,
       name: item.title ?? "",
       year: item.year,
-      type: item.type ?? "电影",
+      type: item.subscriptionRequestType,
       season: item.season,
       poster: item.poster_path,
       state: "N",  // 默认状态为 'N' (New)

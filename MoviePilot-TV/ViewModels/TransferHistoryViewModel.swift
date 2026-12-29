@@ -39,7 +39,7 @@ class TransferHistoryViewModel: ObservableObject {
   private var aiRedoTask: Task<Void, Never>?
 
   var isAiRedoEnabled: Bool {
-    apiService.settings?.AI_AGENT_ENABLE?.value == true
+    apiService.settings?.isAiRedoEnabled == true
   }
 
   var isMutatingHistory: Bool {

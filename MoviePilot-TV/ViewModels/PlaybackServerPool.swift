@@ -476,6 +476,18 @@ final class PlaybackServerPool {
     scope.catalog?.servers.contains { $0.destination == destination } == true
   }
 
+  /// 立即撤下内置库，保留外部服务器的连接、目录身份和个人绑定。
+  func retireLocalMediaServer() -> PlaybackServer.Destination? {
+    guard let catalog = scope.catalog, let local = catalog.servers.first(where: \.isMoviePilotLocal) else { return nil }
+    if let target = targets[local.name], target.server == local {
+      targets[local.name] = nil
+      connections.invalidate { $0.identity == target.connectionID }
+    }
+    scope.items.invalidate(server: local.identity)
+    scope.catalog = catalog.excludingLocalMediaServer
+    return local.destination
+  }
+
   /// 页面保留的本地编号和观看记录只能用于当时的目标。单纯换密钥时沿用原目标。
   func checkDestination(_ destination: PlaybackServer.Destination?) throws {
     if let destination, !isCurrent(destination) { throw CatalogChange.staleItem }
@@ -1148,9 +1160,14 @@ nonisolated struct PlaybackServer: Equatable, Sendable {
 
   var access: Access? { availability.access }
   var proxyOnly: Bool { availability == .proxyOnly }
+  static let localName = "MoviePilot Local"
+  static func isMoviePilotLocal(name: String, type: String) -> Bool {
+    name == localName && type.lowercased() == "local"
+  }
+  var isMoviePilotLocal: Bool { Self.isMoviePilotLocal(name: name, type: type) }
 
   func playbackRestriction(sourceCount: Int) -> String? {
-    guard proxyOnly, sourceCount > 1 else { return nil }
+    guard proxyOnly, !isMoviePilotLocal, sourceCount > 1 else { return nil }
     return "影片有多个版本，MoviePilot 中转无法确认所选版本。请尝试关闭「只使用 MoviePilot 播放」。"
   }
 
@@ -1234,6 +1251,10 @@ nonisolated struct PlaybackServerCatalog: Equatable, Sendable {
     if let owner { source = server(named: owner) }
     else { source = playable.first.flatMap { itemIDPolicy(on: $0.name) == .single ? $0 : nil } }
     return source.map { .server($0.destination) } ?? .unconfirmed
+  }
+
+  var excludingLocalMediaServer: Self {
+    Self(servers: servers.filter { !$0.isMoviePilotLocal })
   }
 
   fileprivate init(servers: [PlaybackServer]) {

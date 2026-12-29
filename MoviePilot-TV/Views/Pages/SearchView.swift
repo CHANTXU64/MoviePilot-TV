@@ -38,7 +38,7 @@ struct SearchView: View {
     let selection =
       topShelfManager.selection
       ?? TopShelfSelectionPolicy.resolve(saved: nil, shelves: RecommendViewModel.allShelves)
-    guard let selection else { return nil }
+    guard let selection, apiService.accessPolicy.canPublish(selection) else { return nil }
     return SearchTrendingModel.Request(
       shelfID: selection.id,
       title: selection.title,

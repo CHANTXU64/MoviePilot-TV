@@ -488,7 +488,10 @@ final class CompatibilityManifestServiceTests: XCTestCase {
     XCTAssertEqual(model.latestCompatibleMoviePilotVersion, secondRemote)
     XCTAssertNil(model.backendVersionStatusLine)
 
-    model.backendVersion = secondRemote
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: secondRemote, APP_EDITION: "lite")
+    XCTAssertEqual(model.latestCompatibleMoviePilotVersion, "Lite v3.4.0")
+    XCTAssertTrue(model.backendVersionStatusLine?.text.contains("Lite") == true)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: secondRemote)
     XCTAssertNil(model.backendVersionStatusLine)
     model.backendVersion = undetermined
     XCTAssertNotNil(model.backendVersionStatusLine)
@@ -539,6 +542,25 @@ final class CompatibilityUpdateNoticeTests: XCTestCase {
   private func refresh(_ model: ContentViewModel) async throws {
     let connection = try XCTUnwrap(model.compatibilityConnection)
     await model.checkCompatibilityUpdate(for: connection)
+  }
+
+  func testUpdateNoticeFollowsEditionChangesAtSameBackendVersion() async throws {
+    let root = model()
+    connect("v3.5.2")
+    try await refresh(root)
+    let standard = try XCTUnwrap(root.compatibilityUpdateNotice)
+    XCTAssertTrue(standard.message.contains("MoviePilot v3.5.2"))
+    manager.current.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.5.2", APP_EDITION: "lite")
+    XCTAssertNil(root.compatibilityUpdateNotice)
+    await root.checkCompatibilityUpdate(for: standard.connection)
+    XCTAssertNil(root.compatibilityUpdateNotice)
+    try await refresh(root)
+    let lite = try XCTUnwrap(root.compatibilityUpdateNotice)
+    XCTAssertTrue(lite.message.contains("MoviePilot Lite v3.5.2"))
+    manager.current.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.5.2")
+    XCTAssertNil(root.compatibilityUpdateNotice)
+    try await refresh(root)
+    XCTAssertEqual(root.compatibilityUpdateNotice, standard)
   }
 
   func testCombinedCheckOnlyAlertsForExplicitThresholdAndNewIPA() async throws {

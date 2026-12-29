@@ -233,7 +233,9 @@ class ContentViewModel: ObservableObject {
     // 基础设置也可能由后台补核或设置页重查发布。只用本轮确认的版本，不用冷启动时恢复的历史值。
     sessionManager.$current
       .map { client in
-        client.$settings.map { _ in CompatibilityUpdateNotice.Connection(client.session) }
+        client.$settings.map { settings in
+          CompatibilityUpdateNotice.Connection(client.session, edition: settings?.edition ?? .standard)
+        }
       }
       .switchToLatest()
       .sink { [weak self] connection in
@@ -262,7 +264,7 @@ class ContentViewModel: ObservableObject {
 
   var compatibilityConnection: CompatibilityUpdateNotice.Connection? {
     guard !isPreparingStartupSession, let connection = checkedConnection,
-      connection == CompatibilityUpdateNotice.Connection(apiService.session),
+      connection == CompatibilityUpdateNotice.Connection(apiService.session, edition: apiService.backendEdition),
       connection.backendVersion >= compatibilityRegistry.minimumVersion
     else { return nil }
     return connection

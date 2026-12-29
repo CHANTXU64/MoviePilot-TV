@@ -296,6 +296,68 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     XCTAssertNil(viewModel.libraryAppURL)
   }
 
+  func testOpenDetailRechecksPlaybackLinkAcrossEditionsAtSameVersion() async throws {
+    let service = makeService()
+    let standard = GlobalSettings(BACKEND_VERSION: "v3.4.0")
+    let lite = GlobalSettings(BACKEND_VERSION: "v3.4.0", APP_EDITION: "lite")
+    service.settingsForTesting = lite
+    let detail = movie(title: "电影")
+    let model = makeViewModel(detail: detail, apiService: service)
+    for (index, settings) in [lite, standard, lite].enumerated() {
+      let id = "raw-\(index)"
+      DetailPlaceholderURLProtocol.stub.configure {
+        $0.mediaServers = Self.plexServerJSON
+        $0.existsResponse = Self.existsJSON(itemID: id, server: "Plex")
+        $0.playLinks[id] = Self.plexPlayJSON(itemID: id)
+      }
+      if index == 0 { model.applyFullDetail(detail) }
+      else { service.settingsForTesting = settings }
+      let ready = await waitUntil { self.preplayParts(model.libraryAppURL).metadataKey == "/library/metadata/\(id)" }
+      XCTAssertTrue(ready)
+      let link = try XCTUnwrap(DetailPlaceholderURLProtocol.stub.requests().last { $0.path.hasSuffix("/play/\(id)") })
+      let query = URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems ?? []
+      XCTAssertEqual(query, index == 1 ? [URLQueryItem(name: "server", value: "Plex")] : [])
+    }
+  }
+
+  func testRestoredVersionDoesNotScopePlayLinkUntilStandardEditionIsKnown() async throws {
+    var pending = makeService().session
+    pending.backendVersion = BackendVersion("v3.4.0").pending
+    let service = APIService.isolatedTestingInstance {
+      APIService(state: pending, sessionConfiguration: $0, cookies: [],
+        mediaStores: ServerMediaStores(), accountData: AccountDataStore())
+    }
+    XCTAssertEqual(service.settings?.BACKEND_VERSION, "v3.4.0")
+    XCTAssertNil(service.loadedSettings)
+    DetailPlaceholderURLProtocol.stub.configure { $0.playLinks["e2"] = Self.embyPlayJSON(itemID: "e2") }
+    let lite = GlobalSettings(BACKEND_VERSION: "v3.4.0", APP_EDITION: "lite")
+    let standard = GlobalSettings(BACKEND_VERSION: "v3.4.0")
+    for (settings, scoped) in [(nil, false), (lite, false), (standard, true)] as [(GlobalSettings?, Bool)] {
+      if let settings { service.settingsForTesting = settings }
+      _ = try await service.fetchMediaServerPlayLink(itemID: "e2", server: "Emby")
+      let url = try XCTUnwrap(DetailPlaceholderURLProtocol.stub.requests().last)
+      let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+      XCTAssertEqual(query, scoped ? [URLQueryItem(name: "server", value: "Emby")] : [])
+    }
+  }
+
+  func testPlayLinkScopesItemIDToServerFrom340() async throws {
+    let service = makeService()
+    DetailPlaceholderURLProtocol.stub.configure { $0.playLinks["e2"] = Self.embyPlayJSON(itemID: "e2") }
+    let name = "客厅 + & #?=100%"
+    for (version, edition, scoped) in [
+      ("v3.3.10", nil, false), ("v3.4.0", nil, true), ("v3.4.0", "lite", false),
+      ("v3.4.0-1", "lite", false), ("v3.4.0-1", nil, true), ("dev", nil, false),
+    ] {
+      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: version, APP_EDITION: edition)
+      let link = try await service.fetchMediaServerPlayLink(itemID: "e2", server: name)
+      XCTAssertNotNil(link.appURL(serverType: .emby))
+      let url = try XCTUnwrap(DetailPlaceholderURLProtocol.stub.requests().last)
+      let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+      XCTAssertEqual(query, scoped ? [URLQueryItem(name: "server", value: name)] : [])
+    }
+  }
+
   /// 配置名不能证明同号条目的归属。多台 Emby 启用时，未确认的卡片不能按条目号逐台查跳转链接。
   func testMultipleEmbyServersWithoutConnectedServerIDSkipPlayLinkLookup() async {
     DetailPlaceholderURLProtocol.stub.configure {

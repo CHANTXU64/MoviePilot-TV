@@ -6,7 +6,8 @@ import Foundation
 nonisolated enum BackendVersionStatusText {
   static func line(
     for backendVersion: String?,
-    registry: BackendCompatibilityRegistry = .current
+    registry: BackendCompatibilityRegistry = .current,
+    edition: MoviePilotEdition = .standard
   ) -> String? {
     guard
       let raw = backendVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -20,13 +21,14 @@ nonisolated enum BackendVersionStatusText {
     case .registered:
       return nil
     case .newerThanRegistry:
-      return "当前连接的是较新的 MoviePilot \(version)，可能有兼容性问题"
+      return "当前连接的是较新的 \(edition.name) \(version)，可能有兼容性问题"
     case .unregistered:
-      return "当前连接的 MoviePilot \(version) 未经测试，可能有兼容性问题"
+      return "当前连接的 \(edition.name) \(version) 未经测试，可能有兼容性问题"
     case .belowMinimum:
-      return "当前连接的 MoviePilot \(version) 版本过低，可能有兼容性问题，建议升级"
+      if edition == .lite { return "当前连接的 \(edition.name) \(version) 未经测试，可能有兼容性问题" }
+      return "当前连接的 \(edition.name) \(version) 版本过低，可能有兼容性问题，建议升级"
     case .unparseable:
-      return "无法识别当前连接的 MoviePilot 版本，可能有兼容性问题"
+      return "无法识别当前连接的 \(edition.name) 版本，可能有兼容性问题"
     }
   }
 }

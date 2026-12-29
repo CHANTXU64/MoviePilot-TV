@@ -283,6 +283,8 @@ class MediaPreloadTask: ObservableObject {
   private var isStarted = false
   private var startMode: MediaPreloadStartMode = .full
   private var didStartAuxiliaryLoads = false
+  private var subscriptionAccessObservation: AnyCancellable?
+  private var subscriptionLoad: Task<Void, Never>?
   private var didStartEpisodePreview = false
 
   /// 当前正在进行的 Kingfisher 图片下载任务（用于取消时中断 HTTP 请求）
@@ -387,18 +389,17 @@ class MediaPreloadTask: ObservableObject {
           try? await self.preloadTMDBTarget(using: canonical)
         }
 
-        await withTaskGroup(of: Void.self) { group in
-          // ③ 分季信息（仅电视剧）
-          group.addTask { await self.loadSeasonData(for: canonical) }
-          // ④ 直接订阅状态，电视剧由分季流程处理。
-          group.addTask { await self.loadInitialDirectSubscription(for: canonical) }
-        }
+        guard !Task.isCancelled else { return }
+        self.observeSubscriptionAccess(for: canonical)
       })
   }
 
   /// 取消所有预加载任务（包括正在进行的 Kingfisher 图片下载）
   func cancel() {
     imageRetrieveState.markOwnerReleased()
+    subscriptionAccessObservation = nil
+    subscriptionLoad?.cancel()
+    subscriptionLoad = nil
     internalTasks.forEach { $0.cancel() }
     internalTasks.removeAll()
     detailTask?.cancel()
@@ -702,9 +703,43 @@ class MediaPreloadTask: ObservableObject {
 
   // MARK: - ③ 分季信息
 
+  /// 版本核实可能晚于完整详情。只重启权限发生变化的订阅读取，沿用当前页面的详情和识别结果。
+  private func observeSubscriptionAccess(for detail: MediaInfo) {
+    guard let apiService else { return }
+    subscriptionAccessObservation = apiService.backendVersionChanges
+      .prepend(apiService.backendVersion)
+      .map { [weak apiService] _ in apiService?.accessPolicy.canSubscribe(to: detail.subscriptionRequestType) == true }
+      .removeDuplicates()
+      .sink { [weak self] allowed in
+        guard let self, !self.isFrozenForRemoval, self.apiService?.isValid == true else { return }
+        self.subscriptionLoad?.cancel()
+        self.subscriptionLoad = nil
+        guard allowed else {
+          self.seasonViewModel = nil
+          self.isSeasonDataLoaded = false
+          self.isSubscribed = false
+          self.hasFinishedSharedMappingSubscriptionCheck = true
+          self.startEpisodePreviewIfNeeded(for: detail)
+          return
+        }
+        if detail.canDirectlySubscribe, self.isSubscribed == false {
+          self.isSubscribed = nil
+          self.hasFinishedDirectSubscriptionCheck = false
+        }
+        self.subscriptionLoad = Task { [weak self] in
+          guard let self, !Task.isCancelled else { return }
+          if detail.type == "电视剧" {
+            await self.loadSeasonData(for: detail)
+          } else {
+            await self.loadInitialDirectSubscription(for: detail)
+          }
+        }
+      }
+  }
+
   private func loadSeasonData(for detail: MediaInfo) async {
     guard let apiService else { return }
-    guard apiService.accessPolicy.canSubscribe else { return }
+    guard apiService.accessPolicy.canSubscribe(to: detail.subscriptionRequestType) else { return }
     guard detail.type == "电视剧" else { return }
 
     let vm = SubscribeSeasonViewModel(mediaInfo: detail, apiService: apiService)
@@ -712,7 +747,7 @@ class MediaPreloadTask: ObservableObject {
     await vm.loadData(forceRefreshSubscriptions: false)
     // 页面已离场、任务被取消：不要写"分季已加载"，退场里的「分季订阅」要停在转圈那一帧，
     // 也不能让分季信息被判定成"查不到"而闪成提示图标。
-    guard !Task.isCancelled else { return }
+    guard !Task.isCancelled, seasonViewModel === vm, !isFrozenForRemoval else { return }
     self.isSeasonDataLoaded = true
   }
 
@@ -720,7 +755,7 @@ class MediaPreloadTask: ObservableObject {
     guard !didStartEpisodePreview else { return }
     guard let apiService, let tmdbID = MediaDetailEpisodeSeasons.tmdbID(for: detail) else { return }
     guard !MediaDetailView.shouldShowSeasonSubscriptionSection(
-      canSubscribeMedia: apiService.accessPolicy.canSubscribe, detail: detail
+      canSubscribeMedia: apiService.accessPolicy.canSubscribe(to: detail.subscriptionRequestType), detail: detail
     ) else { return }
 
     let seasons = MediaDetailEpisodeSeasons.selectable(detail.season_info ?? []).compactMap(\.season_number)
@@ -767,6 +802,7 @@ class MediaPreloadTask: ObservableObject {
 
   private func loadInitialDirectSubscription(for detail: MediaInfo) async {
     _ = await refreshDirectSubscription(for: detail)
+    guard !Task.isCancelled, !isFrozenForRemoval else { return }
     hasFinishedSharedMappingSubscriptionCheck = true
   }
 
@@ -774,34 +810,39 @@ class MediaPreloadTask: ObservableObject {
     // 页面已离场、任务已冻结：不再发起查询，迟到的结果也不写回。
     guard !isFrozenForRemoval else { return false }
     guard let apiService else { return false }
-    guard apiService.accessPolicy.canSubscribe else {
+    guard apiService.accessPolicy.canSubscribe(to: detail.subscriptionRequestType) else {
       isSubscribed = false
       return true
     }
     guard detail.canDirectlySubscribe else { return false }
 
     let snapshot = apiService.sessionSnapshot()
+    let load = subscriptionLoad
+    // 取消也结束这次等待；权限恢复已启动新查询时，旧查询不能替它结束等待。
+    defer {
+      if subscriptionLoad == nil || subscriptionLoad == load { hasFinishedDirectSubscriptionCheck = true }
+    }
+    func canPublish() -> Bool {
+      !Task.isCancelled && !isFrozenForRemoval && subscriptionLoad == load
+        && apiService.isSessionUnchanged(from: snapshot) && apiService.accessPolicy.canSubscribe(to: detail.subscriptionRequestType)
+    }
     do {
       var subscribed = try await apiService.checkSubscription(
         media: detail, forceRefresh: forceRefresh
       )
-      if !subscribed, !isFrozenForRemoval, let target = mappedMovieTarget(for: detail) {
+      guard canPublish() else { return false }
+      if !subscribed, let target = mappedMovieTarget(for: detail) {
         subscribed = try await apiService.checkSubscription(
           media: target, forceRefresh: forceRefresh, requireExactMovieIdentity: true
         )
       }
-      try apiService.validateSessionSnapshot(snapshot)
-      // 查询在途时页面可能已经离场：不把结论写到退场画面上。
-      guard !isFrozenForRemoval else { return false }
+      guard canPublish() else { return false }
       isSubscribed = subscribed
-      hasFinishedDirectSubscriptionCheck = true
       return true
-    } catch is CancellationError {
-      hasFinishedDirectSubscriptionCheck = true
-      return false
     } catch {
-      Logger.error("[MediaPreloadTask] 检查订阅状态失败: \(error)")
-      hasFinishedDirectSubscriptionCheck = true
+      if canPublish(), !(error is CancellationError) {
+        Logger.error("[MediaPreloadTask] 检查订阅状态失败: \(error)")
+      }
       return false
     }
   }
@@ -809,11 +850,11 @@ class MediaPreloadTask: ObservableObject {
   /// 外部触发刷新订阅状态（收到订阅变更通知时调用）
   func refreshSubscriptionStatus(forceRefreshSeasonSnapshot: Bool = true) async {
     guard let apiService else { return }
-    guard apiService.accessPolicy.canSubscribe else {
+    let detail = fullDetail ?? partialMedia
+    guard apiService.accessPolicy.canSubscribe(to: detail.subscriptionRequestType) else {
       self.isSubscribed = false
       return
     }
-    let detail = fullDetail ?? partialMedia
     if detail.canDirectlySubscribe {
       _ = await refreshDirectSubscription(for: detail, forceRefresh: true)
     } else if let seasonVM = seasonViewModel {

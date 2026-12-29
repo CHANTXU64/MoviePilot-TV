@@ -435,7 +435,7 @@ struct MediaDetailView: View {
 
   /// 音乐走独立订阅链，TV 不提供入口：既不能当电影直接订阅，也不能进分季流程（否则是死按钮）。
   private var canSubscribeMedia: Bool {
-    apiService.accessPolicy.canSubscribe && !viewModel.detail.isCollection
+    apiService.accessPolicy.canSubscribe(to: viewModel.detail.subscriptionRequestType) && !viewModel.detail.isCollection
       && viewModel.detail.type != "音乐"
   }
 
@@ -1126,19 +1126,17 @@ struct MediaDetailView: View {
         hasRefreshedSubscriptionAfterFullDetail = await viewModel.refreshSubscriptionStatus()
       }
     }
-    // 当 ViewModel 的 isFirstRowReady 变为 true 时，回写给 ContainerView 控制 Loading 遮罩
+    // 首行就绪后只揭示一次，随后权限变化不让页面退回加载态。
     .onChange(of: viewModel.isFirstRowReady) { _, ready in
       if ready {
         isContentReady = true
       }
     }
-    // 电视剧首行是 season，由 preloadTask 异步加载，
-    // 当分季数据实际加载完毕时通知 ViewModel（applyFullDetail 时可能尚未就绪）
+    // 应用完整详情时分季可能尚未就绪，加载完成后补查订阅状态。
     .onChange(of: preloadTask.isSeasonDataLoaded) { _, isLoaded in
-      if pageRequestsAllowed && isLoaded && canSubscribeMedia && !viewModel.isFirstRowReady
+      if pageRequestsAllowed && isLoaded && canSubscribeMedia && !hasRefreshedSubscriptionAfterFullDetail
         && viewModel.detail.type == "电视剧"
       {
-        viewModel.isFirstRowReady = true
         Task { @MainActor in
           let didRefresh = await viewModel.refreshSubscriptionStatus()
           hasRefreshedSubscriptionAfterFullDetail =

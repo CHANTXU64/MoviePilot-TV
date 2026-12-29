@@ -641,6 +641,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     serverPool.recognitionNamespace(for: server)
   }
 
+  func retireLocalMediaServer() -> PlaybackServer.Destination? {
+    serverPool.retireLocalMediaServer()
+  }
+
   func isCurrentDestination(_ destination: PlaybackServer.Destination) -> Bool {
     serverPool.isCurrent(destination)
   }

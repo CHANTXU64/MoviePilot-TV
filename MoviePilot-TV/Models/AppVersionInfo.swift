@@ -94,14 +94,16 @@ nonisolated struct CompatibilityUpdateNotice: Equatable {
     let instanceID: UUID
     let credentialID: UUID
     let backendVersion: MoviePilotVersion
+    let edition: MoviePilotEdition
 
     @MainActor
-    init?(_ session: APIServiceSessionState) {
+    init?(_ session: APIServiceSessionState, edition: MoviePilotEdition) {
       guard session.token != nil, session.ownership.credentialRejected != true,
         let version = session.backendVersion.confirmed else { return nil }
       instanceID = session.instanceID
       credentialID = session.credentialID
       backendVersion = version
+      self.edition = edition
     }
   }
 
@@ -111,6 +113,6 @@ nonisolated struct CompatibilityUpdateNotice: Equatable {
 
   var title: String { "建议更新 MoviePilot-TV" }
   var message: String {
-    "当前连接的 MoviePilot \(connection.backendVersion) 与 MoviePilot-TV \(appVersion) 不兼容，部分功能可能无法正常使用。\nMoviePilot-TV \(updateVersion) 已发布，请在原安装渠道查看更新。"
+    "当前连接的 \(connection.edition.name) \(connection.backendVersion) 与 MoviePilot-TV \(appVersion) 不兼容，部分功能可能无法正常使用。\nMoviePilot-TV \(updateVersion) 已发布，请在原安装渠道查看更新。"
   }
 }

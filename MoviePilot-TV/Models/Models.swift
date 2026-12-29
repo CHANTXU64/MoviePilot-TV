@@ -1089,6 +1089,9 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
     }
   }
 
+  /// 新建订阅的入口、查重权限与请求正文共用这个类型。只有缺失类型时才按电影处理。
+  var subscriptionRequestType: String { type ?? "电影" }
+
   /// 判断媒体是否可以直接订阅，无需选择季。
   /// Web 只将明确的电视剧放入分季流程，合集不提供订阅入口；音乐走独立订阅链，TV 暂不跟进。
   var canDirectlySubscribe: Bool {
@@ -2790,6 +2793,7 @@ struct NotExistMediaInfo: Codable {
 /// 系统环境变量
 struct SystemEnv: Codable {
   let VERSION: String?
+  var APP_EDITION: String?
 }
 
 /// 全局应用设置
@@ -2798,6 +2802,9 @@ struct GlobalSettings: Codable {
   var BANGUMI_PROXY_ENABLE: FlexibleBool?
   var BANGUMI_IMAGE_DOMAIN: String?
   var BACKEND_VERSION: String?
+  var APP_EDITION: String?
+  var edition: MoviePilotEdition { MoviePilotEdition(APP_EDITION) }
+  var isAiRedoEnabled: Bool { edition != .lite && AI_AGENT_ENABLE?.value == true }
   var FRONTEND_VERSION: String?
   var BACKEND_DEV: Bool?
   /// ⚠️ **注意：请勿直接使用此值！**
@@ -2815,6 +2822,7 @@ struct GlobalSettings: Codable {
     case BANGUMI_PROXY_ENABLE
     case BANGUMI_IMAGE_DOMAIN
     case BACKEND_VERSION
+    case APP_EDITION
     case FRONTEND_VERSION
     case BACKEND_DEV
     case GLOBAL_IMAGE_CACHE
@@ -2830,7 +2838,7 @@ struct GlobalSettings: Codable {
     RECOGNIZE_SOURCE = userSettings.RECOGNIZE_SOURCE ?? RECOGNIZE_SOURCE
     USER_UNIQUE_ID = userSettings.USER_UNIQUE_ID ?? USER_UNIQUE_ID
     SUBSCRIBE_SHARE_MANAGE = userSettings.SUBSCRIBE_SHARE_MANAGE ?? SUBSCRIBE_SHARE_MANAGE
-    AI_AGENT_ENABLE = userSettings.AI_AGENT_ENABLE ?? AI_AGENT_ENABLE
+    AI_AGENT_ENABLE = edition == .lite ? nil : userSettings.AI_AGENT_ENABLE ?? AI_AGENT_ENABLE
   }
 }
 

@@ -1,5 +1,20 @@
 import Foundation
 
+/// 两个发行版共用数字版本。标准版的系统设置没有 APP_EDITION。
+nonisolated enum MoviePilotEdition: Sendable {
+  case standard, lite
+
+  init(_ value: String?) {
+    self = value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "lite" ? .lite : .standard
+  }
+
+  var name: String { self == .lite ? "MoviePilot Lite" : "MoviePilot" }
+
+  func versionText(_ version: String) -> String {
+    self == .lite ? "Lite " + version : version
+  }
+}
+
 /// MoviePilot 的纯数字后缀表示稳定热修复；预发布和未知后缀不推断为稳定版本。
 nonisolated struct MoviePilotVersion: Hashable, Comparable, Sendable, CustomStringConvertible {
   let major: Int
@@ -164,6 +179,9 @@ nonisolated struct BackendCompatibilityRegistry: Equatable, Sendable {
     return .unregistered
   }
 
+  /// Lite 单独核对。同号标准版的内置及远端登记不能证明 Lite 兼容。
+  static let lite = BackendCompatibilityRegistry(versions: [MoviePilotVersion("v3.4.0")!])
+
   static let current = BackendCompatibilityRegistry(
     versions: [
       "v2.15.6",
@@ -195,6 +213,7 @@ nonisolated struct BackendCompatibilityRegistry: Equatable, Sendable {
       "v3.3.8",
       "v3.3.9",
       "v3.3.10",
+      "v3.4.0",
     ].map { MoviePilotVersion($0)! }
   )
 }

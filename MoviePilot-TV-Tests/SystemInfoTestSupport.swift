@@ -5,16 +5,22 @@ import Foundation
 actor SystemInfoURLProtocolStub {
   private var requests: [URLRequest] = []
   private var systemEnvStatusCode = 200
+  private var environmentResponse: Data?
   private var globalSettingsStatusCode = 200
 
   func reset() {
     requests.removeAll()
     systemEnvStatusCode = 200
+    environmentResponse = nil
     globalSettingsStatusCode = 200
   }
 
   func setGlobalSettingsStatusCode(_ statusCode: Int) {
     globalSettingsStatusCode = statusCode
+  }
+
+  func setEnvironmentResponse(_ data: Data) {
+    environmentResponse = data
   }
 
   func setSystemEnvStatusCode(_ statusCode: Int) {
@@ -47,7 +53,7 @@ actor SystemInfoURLProtocolStub {
     case "/api/v1/system/env":
       statusCode = systemEnvStatusCode
       if systemEnvStatusCode == 200 {
-        data = #"{"success":true,"data":{"VERSION":"v2.13.14"}}"#.data(using: .utf8)!
+        data = environmentResponse ?? #"{"success":true,"data":{"VERSION":"v2.13.14"}}"#.data(using: .utf8)!
       } else {
         data = #"{"success":false,"message":"forbidden"}"#.data(using: .utf8)!
       }

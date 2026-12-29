@@ -2620,6 +2620,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
 
   func testPrepareSubscriptionUsesSelectedPickerGroupForNewSubscriptionOnly() {
     let media = MediaInfo(tmdb_id: 12345, title: "航海王", type: "电视剧")
+    configureSubscriptionSnapshotAccess(fixtureClient)
     let viewModel = SubscribeSeasonViewModel(mediaInfo: media, apiService: fixtureClient)
     viewModel.selectedGroupId = "group-a"
     viewModel.seasonSubscriptions = [
@@ -2635,6 +2636,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
 
   func testUnknownSeasonAvailabilityDoesNotDisplayBadgeOrDefaultToBestVersion() {
     let media = MediaInfo(tmdb_id: 12345, title: "航海王", type: "电视剧")
+    configureSubscriptionSnapshotAccess(fixtureClient)
     let viewModel = SubscribeSeasonViewModel(mediaInfo: media, apiService: fixtureClient)
 
     XCTAssertNil(viewModel.getStatusText(season: 2))
@@ -2642,12 +2644,14 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
 
     viewModel.prepareSubscription(seasonNumber: 2)
 
+    XCTAssertEqual(viewModel.sheetSubscribe?.season, 2)
     XCTAssertNil(viewModel.sheetSubscribe?.best_version)
     XCTAssertNil(viewModel.sheetSubscribe?.best_version_full)
   }
 
   func testLoadedEmptySeasonAvailabilityStillDisplaysAsAvailableAndDefaultsToFullBestVersion() {
     let media = MediaInfo(tmdb_id: 12345, title: "航海王", type: "电视剧")
+    configureSubscriptionSnapshotAccess(fixtureClient)
     let viewModel = SubscribeSeasonViewModel(mediaInfo: media, apiService: fixtureClient)
     viewModel.isSeasonAvailabilityLoaded = true
 
@@ -2662,12 +2666,14 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
 
   func testPartialSeasonAvailabilityUsesBackendDefaultSubscribeMode() {
     let media = MediaInfo(tmdb_id: 12345, title: "航海王", type: "电视剧")
+    configureSubscriptionSnapshotAccess(fixtureClient)
     let viewModel = SubscribeSeasonViewModel(mediaInfo: media, apiService: fixtureClient)
     viewModel.isSeasonAvailabilityLoaded = true
     viewModel.seasonsNotExisted[2] = 1
 
     viewModel.prepareSubscription(seasonNumber: 2)
 
+    XCTAssertEqual(viewModel.sheetSubscribe?.season, 2)
     XCTAssertNil(viewModel.sheetSubscribe?.best_version)
     XCTAssertNil(viewModel.sheetSubscribe?.best_version_full)
   }
@@ -2708,6 +2714,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
   }
 
   func testSeasonCardsKeepUnknownSeasonsReadOnlyAndSpecialsActionable() async throws {
+    configureSubscriptionSnapshotAccess(fixtureClient)
     let seasons = try JSONDecoder().decode([TmdbSeason].self, from: Data(
       #"[{"season_number":1},{"season_number":0},{},{"season_number":-1},{"season_number":null}]"#.utf8))
     let model = SubscribeSeasonViewModel(

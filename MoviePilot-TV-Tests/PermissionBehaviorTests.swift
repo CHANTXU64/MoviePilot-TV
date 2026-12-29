@@ -71,7 +71,7 @@ final class PermissionVisibleEntryTests: XCTestCase {
       "详情页 Header 的订阅/分季订阅按钮必须在 subscribe 权限门之后。"
     )
     XCTAssertTrue(
-      source.contains("apiService.accessPolicy.canSubscribe && !viewModel.detail.isCollection"),
+      source.contains("apiService.accessPolicy.canSubscribe(to: viewModel.detail.subscriptionRequestType) && !viewModel.detail.isCollection"),
       "合集详情不应显示订阅入口。"
     )
     XCTAssertTrue(

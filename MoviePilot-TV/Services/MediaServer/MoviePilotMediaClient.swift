@@ -129,6 +129,7 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
 
   struct Chapter: Decodable, Sendable {
     let start_ms: Double
+    let preview_only: Bool?
     let title, image_url: String?
   }
 
@@ -232,7 +233,11 @@ struct MoviePilotMediaClient: Sendable {
   }
 
   func check() throws {
+    if server.isMoviePilotLocal, scope.apiService?.backendEdition == .lite { throw PlaybackError.notFound }
     try validate()
+    if server.isMoviePilotLocal, scope.apiService?.supportsLocalMediaServer != true {
+      throw PlaybackError.moviePilotTooOld(server.name)
+    }
     guard scope.apiService?.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) == true
     else { throw PlaybackError.moviePilotTooOld(server.name) }
   }

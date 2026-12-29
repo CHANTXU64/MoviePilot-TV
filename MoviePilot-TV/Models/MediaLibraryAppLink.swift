@@ -129,8 +129,7 @@ enum MediaLibraryAppLink {
 }
 
 /// `/mediaserver/play/{itemid}` 的结果：播放页面地址和条目所在服务器的编号。
-/// 后端不给服务器类型：接口代码里的 `server_type` 填的是服务器配置名，不是类型；v3.0 的返回模型带着它，
-/// v3.1 起返回模型没有这个字段、输出时被滤掉。所以不解码它，类型从媒体服务器配置里查。
+/// 各发行版对 server_type 的返回约定不同，服务器类型始终按已确认的配置判断。
 struct MediaServerPlayLink: Decodable, Equatable {
   let url: String?
   let item_id: FlexibleString?

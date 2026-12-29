@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="https://github.com/CHANTXU64/MoviePilot-TV/releases"><img src="https://img.shields.io/badge/Release-v0.100.2-blue?style=flat-square" alt="release"></a>
-  <a href="https://github.com/jxxghp/MoviePilot"><img src="https://img.shields.io/badge/MoviePilot-v3.3.10-darkviolet?style=flat-square" alt="MoviePilot Backend Version"></a>
+  <a href="https://github.com/jxxghp/MoviePilot"><img src="https://img.shields.io/badge/MoviePilot-v3.4.0-darkviolet?style=flat-square" alt="MoviePilot Backend Version"></a>
   <img src="https://img.shields.io/badge/platform-tvOS_18%2B-lightgrey.svg" alt="Platform">
   <a href="#协议声明"><img src="https://img.shields.io/badge/license-CC0--1.0_%2B_MPL--2.0-blue.svg?style=flat-square" alt="License: CC0-1.0 + MPL-2.0"></a>
 </p>
@@ -36,9 +36,11 @@
 ## ⚠️ 兼容性与已知问题
 
 - **tvOS 版本**: 支持 **tvOS 18.4+**。本项目主要在 **tvOS 26.0+** 环境下开发，建议使用最新的 tvOS 系统获得最佳体验。
-- **MoviePilot 版本**: 最低兼容 MoviePilot **v2.15.6**，具体见[已验证的兼容版本](docs/backend-version-records.json)。
+- **MoviePilot 版本**: 最低兼容 MoviePilot **v2.15.6**，本分支已适配到 **v3.4.0**。具体版本请查阅[已验证的兼容版本](docs/backend-version-records.json)。
+- **MoviePilot Lite**　已适配 **v3.4.0**。按原有方式登录，设置页会显示 `Lite v3.4.0`。可使用已配置的外部媒体服务器。Lite 不提供内置本地媒体库和 AI 重新整理。
 - **更新提醒**　如果当前连接的 MoviePilot 与这版 TV 已确认不兼容，且有新版 TV 可下载，App 会提醒你在原安装渠道查看更新。若新版也已确认不兼容，App 不会推荐它。点「知道了」可以继续使用。仅超出已验证范围时，可在设置页查看兼容风险。
 - **应用内播放**: 需要先在 MoviePilot 中配置好媒体服务器，其中 Emby 服务器要能被 Apple TV 访问到。管理员账号播放 Emby 需要 MoviePilot **v3.2.6 或更高版本**，播放 Plex 或使用普通账号播放需要 **v3.3.2 或更高版本**。
+- **MoviePilot 本地媒体库**　从 MoviePilot 标准版 **v3.4.0** 起，普通账号可在已获授权的分库中播放设备支持的原画。暂不保存本地库观看进度，也不支持转码版本。管理员账号的媒体服务器列表暂不显示本地库。
 - **Plex 观看进度**: 要保存 Plex 的观看进度，请在 MoviePilot 网页「个人信息 → 账号绑定」里点「绑定媒体服务器账号」。在 MoviePilot 里配置服务器时填的 X-Plex-Token 不算绑定。
 - **兼容原则**: TV 端以 MoviePilot Web 前端和 MoviePilot 后端当前行为为准，通常不会额外兜底修复。
 - **账号登录**: **不支持**已开启双因素认证 (MFA/2FA) 的账号，请在关闭双因素认证后再登录。

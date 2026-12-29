@@ -23,7 +23,52 @@ struct AccessPolicy {
   var canSearchResources: Bool { allows(.resource) }
   var canSearch: Bool { canSearchMedia || canSearchResources }
   var canSubscribe: Bool { permissions.allows(.subscribe) }
+
+  /// v3.4.0 起，新增、修改订阅按正文里的类型校验。列表、分享和维护操作各有自己的权限。
+  private var checksOperationPermissions: Bool {
+    version.lastConfirmedForCredential == nil || version.supportsReadScope(since: "v3.4.0")
+  }
+
+  func canSubscribe(to type: String?) -> Bool {
+    guard canSubscribe else { return false }
+    guard checksOperationPermissions else { return true }
+    return subscriptionFeature(for: type).map(allows) ?? true
+  }
+
+  var canReadSubscriptionCalendar: Bool {
+    version.supportsReading(APIService.subscriptionCalendarMinimumVersion)
+      && (!checksOperationPermissions || allows(.calendar))
+  }
+
+  /// 最近入库按发现分类授权，与继续观看、浏览分库及发现下的两个功能开关无关。
+  var canReadLatestMedia: Bool { !checksOperationPermissions || permissions.allows(.discovery) }
+
+  /// 从媒体库直接播放时，补全资料无需探索页入口。单集日程不接受单独的资源搜索权限。
+  var canReadEpisodeSchedule: Bool {
+    !checksOperationPermissions || permissions.allows(.discovery) || canSubscribe
+  }
+  var canReadMediaMetadata: Bool { canReadEpisodeSchedule || canSearchResources }
+
   var canViewShares: Bool { allows(.share) }
+
+  /// v3.4.0 起热门订阅也要求分享权限，返回值仍是普通媒体列表。
+  var canReadPopularSubscriptions: Bool { !checksOperationPermissions || canViewShares }
+
+  func canUseExploreSource(_ source: DiscoverSource) -> Bool {
+    guard canExplore else { return false }
+    switch source {
+    case .popular: return canReadPopularSubscriptions
+    case .subscriptionShare: return canViewShares
+    default: return true
+    }
+  }
+
+  /// 推荐接口也接收旧货架及插件保存的相对路径，不能只靠当前来源的枚举判断。
+  func canReadRecommendation(path: String) -> Bool {
+    if canReadPopularSubscriptions { return true }
+    return URLComponents(string: path)?.path.split(separator: "/") != ["subscribe", "popular"]
+  }
+
   var canViewMovieSubscriptions: Bool { allows(.movie) }
   var canViewTVSubscriptions: Bool { allows(.tv) }
   var canViewSubscriptions: Bool { canViewMovieSubscriptions || canViewTVSubscriptions }
@@ -33,10 +78,14 @@ struct AccessPolicy {
   var canAddDownload: Bool { canSearchResources || canSubscribe }
 
   func canViewSubscriptionList(for type: String?) -> Bool {
-    switch type {
-    case "电影", "movie": canViewMovieSubscriptions
-    case "电视剧", "剧集", "tv": canViewTVSubscriptions
-    default: false
+    subscriptionFeature(for: type).map(allows) ?? false
+  }
+
+  private func subscriptionFeature(for type: String?) -> PermissionFeature? {
+    switch type?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "电影", "movie": .movie
+    case "电视剧", "剧集", "tv": .tv
+    default: nil
     }
   }
 
@@ -51,8 +100,9 @@ struct AccessPolicy {
     guard canViewDetails else { return false }
     // 关闭展示时仍可在设置读取推荐目录，不请求卡片。
     guard let selection else { return canRecommend }
-    if selection.isSubscriptionShare { return canViewShares }
-    return selection.exploration != nil || canRecommend
+    guard canReadRecommendation(path: selection.requestPath) else { return false }
+    if let exploration = selection.exploration { return canUseExploreSource(exploration.selectedSource) }
+    return canRecommend
   }
 
   enum DownloadScope { case all, own, unavailable }

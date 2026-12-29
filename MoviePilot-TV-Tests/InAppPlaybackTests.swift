@@ -32907,6 +32907,67 @@ extension PlaybackCoordinatorTests {
     assertNoAdministrativePlaybackRequests()
   }
 
+  func testMountedHomeReloadsLocalLibraryAcrossSameVersionEditionChanges() async throws {
+    let local = #"{"name":"MoviePilot Local","type":"local"}"#
+    let (coordinator, api, _) = mpPlayback(
+      servers: [Self.mpLibrary, local], admin: false, version: "v3.4.0", canExplore: true)
+    configureHomeCards("外部")
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["MoviePilot Local|playing"] = #"[{"id":"9","title":"本地续播","type":"电影","server_type":"local"}]"#
+      $0.browse["MoviePilot Local|library"] = "[]"
+      $0.browse["mp|library"] = "[]"
+    }
+    var page = HomeView(apiService: api)
+    var model: HomeViewModel?
+    var loads = 0
+    page.pollingChangedForTesting = { home, active in
+      if active {
+        model = home
+        loads += 1
+      }
+    }
+    let host = UIHostingController(rootView: page
+      .environmentObject(api)
+      .environmentObject(MediaActionHandler(apiService: api))
+      .environmentObject(NotificationManager(manager: api.fixtureManager)))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    try await waitUntil { loads == 1 }
+    let home = try XCTUnwrap(model)
+    let external = try XCTUnwrap(home.mediaServerDestination(named: "mp"))
+    let name = "MoviePilot Local"
+    let old = try XCTUnwrap(home.mediaServerDestination(named: name))
+    XCTAssertEqual(home.mediaLibraryServers.map(\.name), ["mp", name])
+    XCTAssertTrue(home.continueWatchingServers.contains(name))
+
+    PlaybackURLProtocol.stub.configure { $0.clients = "[\(Self.mpLibrary)]" }
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0", APP_EDITION: "lite")
+    XCTAssertEqual(home.latestMediaServers, ["mp"])
+    XCTAssertEqual(home.continueWatchingServers, ["mp"])
+    XCTAssertFalse(coordinator.isCurrentDestination(old))
+    try await waitUntil { loads == 2 }
+    XCTAssertEqual(home.mediaLibraryServers.map(\.name), ["mp"])
+
+    PlaybackURLProtocol.stub.configure { $0.clients = "[\(Self.mpLibrary),\(local)]" }
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
+    try await waitUntil { loads == 3 }
+    XCTAssertTrue(model === home)
+    XCTAssertEqual(home.mediaLibraryServers.map(\.name), ["mp", name])
+    XCTAssertEqual(home.latestMediaServers, ["mp", name])
+    XCTAssertEqual(home.continueWatchingServers, ["mp", name])
+    XCTAssertNotEqual(home.mediaServerDestination(named: name), old)
+    XCTAssertEqual(home.mediaServerDestination(named: "mp"), external)
+    assertNoAdministrativePlaybackRequests()
+  }
+
   func testAdminHomeReloadsCatalogWhenCrossingMoviePilotVersionBoundary() async throws {
     let (coordinator, api, _) = mpPlayback(
       servers: [
@@ -35696,6 +35757,19 @@ extension PlaybackCoordinatorTests {
     coordinator.endCurrentSession()
   }
 
+  func testMPHomeMovieDoesNotRequestRestrictedMetadataOn340() async throws {
+    let (coordinator, _, _) = mpPlayback(admin: false, version: "v3.4.0")
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = Self.mpMovie.replacingOccurrences(
+        of: #""title":"电影""#, with: #""title":"电影","tmdb_id":"777""#)
+    }
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42", fileOnly: true))
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.playback.workTMDBID, 777)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/media/777" })
+    coordinator.endCurrentSession()
+  }
+
   func testMPHomeMovieKeepsKnownTMDBWhenMetadataIsUnavailable() async throws {
     let (coordinator, _, _) = mpPlayback()
     PlaybackURLProtocol.stub.configure {
@@ -36136,6 +36210,97 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(multiple.isEmpty)
     let unidentified = try await resolve("45", sources: "")
     XCTAssertTrue(unidentified.isEmpty)
+  }
+
+  func testLiteExternalLibraryStillUsesServerAndFileForStream() async throws {
+    let (coordinator, api, _) = mpPlayback(admin: false, version: "v3.4.0")
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0", APP_EDITION: "lite")
+    coordinator.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest(chapters: #"{"start_ms":15500,"title":"第二章"}"#)
+    }
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42", fileOnly: true))
+    let session = try XCTUnwrap(coordinator.session)
+    let query = mpQuery(try XCTUnwrap(mpManifests.last))
+    XCTAssertEqual(query["server"], "mp")
+    XCTAssertEqual(query["media_source_id"], "v42")
+    XCTAssertEqual(session.streamURL?.host, "mp.playback-tests.local")
+    XCTAssertEqual(session.playback.stream.playSessionID, "p42")
+    XCTAssertEqual(session.playback.stream.source.chapters.map(\.startSeconds), [15.5])
+    assertNoAdministrativePlaybackRequests()
+    coordinator.endCurrentSession()
+  }
+
+  func testLiteCannotReuseLocalLibraryConnectionFromStandardEdition() async throws {
+    let name = "MoviePilot Local"
+    let (coordinator, service, _) = mpPlayback(
+      servers: [#"{"name":"MoviePilot Local","type":"local"}"#], admin: false, version: "v3.4.0")
+    let connection = try await mpConnection(coordinator, server: name)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0", APP_EDITION: "lite")
+    let count = PlaybackURLProtocol.stub.requests().count
+    do {
+      _ = try await connection.playbackVersions(for: ServerMediaItem(id: "42", kind: .movie), isPlayback: false)
+      XCTFail("Lite 不应复用标准版的本地库")
+    } catch PlaybackError.notFound {}
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().count, count)
+
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
+    let restored = try await mpConnection(coordinator, server: name)
+    XCTAssertNotEqual(restored.cacheIdentity, connection.cacheIdentity)
+    try restored.validateForReading()
+    XCTAssertThrowsError(try connection.validateForReading())
+  }
+
+  func testMPLocalLibraryKeepsSourceAndIgnoresPreviewPoints() async throws {
+    let name = "MoviePilot Local"
+    let (coordinator, _, _) = mpPlayback(
+      servers: [#"{"name":"MoviePilot Local","type":"local"}"#], admin: false, version: "v3.4.0")
+    coordinator.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
+    let connection = try await mpConnection(coordinator, server: name)
+    let item = ServerMediaItem(id: "42", kind: .movie)
+    let query = "itemid=42&server=MoviePilot+Local&media_source_id=B"
+    let root = "http://internal/api/v1/mediaserver"
+    let json = """
+      {"item_id":"42","server":"MoviePilot Local","server_type":"local","media_type":"video","media_source_id":"B",
+       "content_url":"\(root)/stream?\(query)","play_session_id":"progress-only","progress_sync_mode":"userdata",
+       "playback_routes":[{"kind":"mp_proxy","requires_same_origin_auth":true,"url":"\(root)/stream?\(query)"}],
+       "subtitles":[{"subtitle_id":"main.srt","url":"\(root)/stream-subtitle?\(query)&subtitle_id=main.srt"},
+                    {"subtitle_id":"other.srt","url":"\(root)/stream-subtitle?server=MoviePilot+Local&itemid=42&media_source_id=A&subtitle_id=other.srt"}],
+       "chapters":[{"start_ms":0,"title":"OP","preview_only":true},
+                   {"start_ms":90000,"title":"正片","preview_only":false,"image_url":"\(root)/chapter-image?\(query)&index=1"}]}
+      """
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["\(name)|detail|42"] = """
+        {"item_id":"42","item_type":"Movie","server":"MoviePilot Local","server_type":"local","title":"电影",
+         "media_sources":[{"id":"A","container":"mp4"},{"id":"B","container":"mkv","compatible_source_id":"B_auto"},
+                          {"id":"B_auto","container":"hls"}]}
+        """
+      $0.browse["\(name)|stream-info|42|B"] = json
+    }
+    let versions = try await connection.playbackVersions(for: item, isPlayback: false)
+    XCTAssertThrowsError(try versions.select(.manual("B_auto")))
+    let selection = try versions.select(.manual("B"))
+    let stream = try await selection.prepareStream()
+    let url = try XCTUnwrap(stream.primary.payload.url)
+    XCTAssertEqual(url.host, "mp.playback-tests.local")
+    XCTAssertNotNil(stream.primary.makeCredentials)
+    let items = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+    XCTAssertEqual(Dictionary(uniqueKeysWithValues: items.map { ($0.name, $0.value ?? "") }),
+                   ["itemid":"42", "server":name, "media_source_id":"B"])
+    XCTAssertEqual(stream.source.chapters.map(\.startSeconds), [90])
+    XCTAssertEqual(stream.source.chapters.first?.imageURL?.host, url.host)
+    XCTAssertEqual(stream.primary.payload.externalSubtitles.compactMap(\.downloadID), ["main.srt"])
+    XCTAssertEqual(stream.progressNotice, "本次不保存观看进度")
+    XCTAssertEqual(mpQuery(try XCTUnwrap(mpManifests.last))["media_source_id"], "B")
+    assertNoAdministrativePlaybackRequests()
+
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["\(name)|stream-info|42|B"] = json.replacingOccurrences(of: "media_source_id=B", with: "media_source_id=A")
+    }
+    do {
+      _ = try await selection.prepareStream()
+      XCTFail("代理地址指向其他文件，不能起播")
+    } catch PlaybackError.server {}
   }
 
   func testMPManifestRebuildsOnlyVerifiedProxyAndMatchedAttachments() async throws {

@@ -56,11 +56,12 @@ class SystemViewModel: ObservableObject {
   // MARK: - 系统信息
   @Published var serverURL: String = ""
   @Published var username: String = ""
-  @Published private var versionInfo: (value: String?, environmentCredential: UUID?) = (nil, nil)
+  @Published private var versionInfo: (value: String?, edition: MoviePilotEdition, environmentCredential: UUID?) =
+    (nil, .standard, nil)
   /// 管理员读取的环境版本只用于展示，不代替基础设置对写入协议的确认。
   var backendVersion: String? {
     get { versionInfo.value }
-    set { versionInfo = (newValue, nil) }
+    set { versionInfo = (newValue, apiService.backendEdition, nil) }
   }
 
   private var isHistoricalBackendVersion: Bool {
@@ -73,7 +74,8 @@ class SystemViewModel: ObservableObject {
 
   var backendVersionText: String {
     guard let backendVersion else { return "未知" }
-    return isHistoricalBackendVersion ? backendVersion + "（上次确认）" : backendVersion
+    let text = versionInfo.edition.versionText(backendVersion)
+    return isHistoricalBackendVersion ? text + "（上次确认）" : text
   }
   private let apiService: APIService
 
@@ -83,7 +85,9 @@ class SystemViewModel: ObservableObject {
   var appVersion: String { versionChecks.appVersion }
 
   var latestCompatibleMoviePilotVersion: String {
-    displayCompatibilityRegistry.versions.last { !compatibility.isIncompatible($0) }?.description ?? "暂无"
+    guard let version = displayCompatibilityRegistry.versions.last(where: { !compatibility.isIncompatible($0) })
+    else { return "暂无" }
+    return versionInfo.edition.versionText(version.description)
   }
 
   // MARK: - 设置页版本状态
@@ -93,7 +97,8 @@ class SystemViewModel: ObservableObject {
   /// 展示用登记表：在内置登记表上追加远端已验证的新版本。
   /// 功能可用性、已知缺陷门禁和“版本过低”弹窗仍只看 `BackendCompatibilityRegistry.current`。
   private var displayCompatibilityRegistry: BackendCompatibilityRegistry {
-    CompatibilityManifest.displayRegistry(adding: compatibility.versions)
+    if versionInfo.edition == .lite { return .lite }
+    return CompatibilityManifest.displayRegistry(adding: compatibility.versions)
   }
 
   struct StatusLine: Hashable {
@@ -115,9 +120,9 @@ class SystemViewModel: ObservableObject {
       compatibility.isIncompatible(version)
     {
       guard confirmedDisplayVersion == version else { return nil }
-      return StatusLine(text: "当前连接的 MoviePilot \(version) 与此版本的 MoviePilot-TV 不兼容", isIncompatible: true)
+      return StatusLine(text: "当前连接的 \(versionInfo.edition.name) \(version) 与此版本的 MoviePilot-TV 不兼容", isIncompatible: true)
     }
-    return BackendVersionStatusText.line(for: backendVersion, registry: displayCompatibilityRegistry)
+    return BackendVersionStatusText.line(for: backendVersion, registry: displayCompatibilityRegistry, edition: versionInfo.edition)
       .map { StatusLine(text: $0) }
   }
 
@@ -517,8 +522,10 @@ class SystemViewModel: ObservableObject {
       .sink { [weak self] settings in
         guard let self else { return }
         let version = normalizedBackendVersion(settings?.BACKEND_VERSION)
-        guard backendVersion != version || versionInfo.environmentCredential != nil else { return }
-        backendVersion = version
+        let edition = settings?.edition ?? .standard
+        guard backendVersion != version || versionInfo.edition != edition || versionInfo.environmentCredential != nil
+        else { return }
+        versionInfo = (version, edition, nil)
       }
       .store(in: &cancellables)
   }
@@ -544,7 +551,7 @@ class SystemViewModel: ObservableObject {
         guard apiService.isSessionUnchanged(from: sessionSnapshot),
           apiService.session.credentialID == credential else { return }
         if let envVersion = normalizedBackendVersion(env.VERSION) {
-          versionInfo = (envVersion, credential)
+          versionInfo = (envVersion, MoviePilotEdition(env.APP_EDITION), credential)
           return
         }
       } catch {

@@ -104,7 +104,7 @@ final class TrialSubscribeReminder {
       let queued = screen.session.episode, canStartCountdown(on: screen, at: position),
       let api = screen.session.scope.apiService
     else { return }
-    guard let keys = Self.keys(of: screen.session), api.accessPolicy.canSubscribe,
+    guard let keys = Self.keys(of: screen.session), api.accessPolicy.canSubscribe(to: "电视剧"),
       api.sessionScope.episodeTrial.remindsSubscription(episodeKey: keys.episode, seasonKey: keys.season)
     else {
       phase = .finished
