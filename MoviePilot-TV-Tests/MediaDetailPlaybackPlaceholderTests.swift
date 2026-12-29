@@ -320,6 +320,27 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     }
   }
 
+  func testRestoredVersionDoesNotScopePlayLinkUntilStandardEditionIsKnown() async throws {
+    var pending = makeService().session
+    pending.backendVersion = BackendVersion("v3.4.0").pending
+    let service = APIService.isolatedTestingInstance {
+      APIService(state: pending, sessionConfiguration: $0, cookies: [],
+        mediaStores: ServerMediaStores(), accountData: AccountDataStore())
+    }
+    XCTAssertEqual(service.settings?.BACKEND_VERSION, "v3.4.0")
+    XCTAssertNil(service.loadedSettings)
+    DetailPlaceholderURLProtocol.stub.configure { $0.playLinks["e2"] = Self.embyPlayJSON(itemID: "e2") }
+    let lite = GlobalSettings(BACKEND_VERSION: "v3.4.0", APP_EDITION: "lite")
+    let standard = GlobalSettings(BACKEND_VERSION: "v3.4.0")
+    for (settings, scoped) in [(nil, false), (lite, false), (standard, true)] as [(GlobalSettings?, Bool)] {
+      if let settings { service.settingsForTesting = settings }
+      _ = try await service.fetchMediaServerPlayLink(itemID: "e2", server: "Emby")
+      let url = try XCTUnwrap(DetailPlaceholderURLProtocol.stub.requests().last)
+      let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+      XCTAssertEqual(query, scoped ? [URLQueryItem(name: "server", value: "Emby")] : [])
+    }
+  }
+
   func testPlayLinkScopesItemIDToServerFrom340() async throws {
     let service = makeService()
     DetailPlaceholderURLProtocol.stub.configure { $0.playLinks["e2"] = Self.embyPlayJSON(itemID: "e2") }

@@ -251,7 +251,7 @@ extension APIService {
   func fetchMediaServerPlayLink(itemID: String, server: String? = nil) async throws -> MediaServerPlayLink {
     guard let encoded = encodeMediaIDPathSegment(itemID), !encoded.isEmpty else { throw APIError.invalidURL }
     let data = try await bearerRequest {
-      let name = self.backendEdition == .standard && self.backendVersion.supportsReading("v3.4.0") ? server : nil
+      let name = self.supportsLocalMediaServer ? server : nil
       return try self.buildEndpoint(path: "/mediaserver/play/\(encoded)", params: ["server": name])
     }
     return try await decodeOrUnwrap(MediaServerPlayLink.self, from: data)
