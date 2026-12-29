@@ -717,6 +717,59 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testImportedTrialIsRememberedForOneSubscribeReminderPerSeasonAcrossRestarts() async throws {
+    let library = LibraryBox()
+    try await withService(availability: { _, _ in library.value }) { api, service, defaults, request in
+      @MainActor func reminds(_ service: EpisodeTrialService, _ key: String? = nil) -> Bool {
+        service.remindsSubscription(episodeKey: key ?? request.key, seasonKey: request.seasonKey)
+      }
+      XCTAssertFalse(reminds(service), "没试看过的集不提醒")
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      XCTAssertTrue(reminds(service), "提交下载后就记下，入库后没打开过详情页就直接播也会提醒")
+      backend.organize("target-hash", succeeded: true)
+      _ = await service.refresh(request)
+      library.value = .playable(server: "测试媒体库")
+      _ = await service.refresh(request)
+      XCTAssertTrue(service.followedDownloads.isEmpty)
+      XCTAssertTrue(reminds(service))
+      XCTAssertFalse(reminds(service, "\(request.seasonKey)-99"), "同一季里不是试看来的集不提醒")
+      service.tearDown()
+
+      let restarted = EpisodeTrialService(api: api, defaults: defaults) { _, _ in library.value }
+      XCTAssertTrue(reminds(restarted), "重启后仍记得这一集是试看来的")
+      restarted.finishSubscribeReminder(seasonKey: request.seasonKey)
+      XCTAssertFalse(reminds(restarted))
+      restarted.tearDown()
+
+      let again = EpisodeTrialService(api: api, defaults: defaults) { _, _ in library.value }
+      defer { again.tearDown() }
+      XCTAssertFalse(reminds(again), "一季只提醒一次，重启后也不再提醒")
+    }
+  }
+
+  func testEpisodeAlreadyInTheLibraryIsNotRememberedAsATrial() async throws {
+    try await withService(library: .playable(server: "测试媒体库")) { _, service, _, request in
+      let ready = await service.refresh(request)
+      XCTAssertEqual(ready, .ready(server: "测试媒体库"))
+      XCTAssertFalse(service.remindsSubscription(episodeKey: request.key, seasonKey: request.seasonKey))
+    }
+  }
+
+  func testSubscribeReminderMigrationKeepsEpisodesAndNeverRemindsAgain() throws {
+    func data(_ rows: [EpisodeTrialSubscribeReminder]) throws -> [String: Data] {
+      [".reminders": try JSONEncoder().encode(rows)]
+    }
+    let merged = try EpisodeTrialService.mergeForMigration(
+      source: data([.init(seasonKey: "1-1", episodeKeys: ["a"], isDone: true), .init(seasonKey: "2-1", episodeKeys: ["c"])]),
+      target: data([.init(seasonKey: "1-1", episodeKeys: ["b"])]), returningFromUnsupported: false)
+    let rows = try JSONDecoder().decode([EpisodeTrialSubscribeReminder].self, from: XCTUnwrap(merged[".reminders"]))
+    XCTAssertEqual(rows, [
+      .init(seasonKey: "2-1", episodeKeys: ["c"]), .init(seasonKey: "1-1", episodeKeys: ["a", "b"], isDone: true),
+    ])
+  }
+
   func testReadyEpisodeThatTheLibraryNoLongerHasStopsBeingPlayableAfterARecheck() async throws {
     let library = LibraryBox()
     try await withService(availability: { _, _ in library.value }) { _, service, _, request in
@@ -2353,6 +2406,8 @@ final class EpisodeTrialServiceTests: XCTestCase {
       clock.advance(by: EpisodeTrialService.libraryWaitLimit + 1)
       let expired = await service.refresh(request)
       XCTAssertEqual(expired, EpisodeTrialService.libraryWaitExpired)
+      XCTAssertTrue(
+        service.remindsSubscription(episodeKey: request.key, seasonKey: request.seasonKey), "以后入库了照样提醒订阅")
     }
   }
 

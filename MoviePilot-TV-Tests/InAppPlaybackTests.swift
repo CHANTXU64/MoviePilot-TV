@@ -36107,6 +36107,285 @@ extension PlaybackCoordinatorTests {
     XCTAssertFalse(screen.isSeeking)
   }
 
+  /// 播放一集本机试看来的剧。`missing` 是媒体库还缺的季，`subscribed` 为已有订阅。
+  private func trialPlayback(
+    remembered: Bool = true, missing: String = #"[{"season":1,"episodes":[11],"total_episode":12,"start_episode":10}]"#,
+    subscribed: Bool = false, shortCredits: Int? = nil
+  ) async throws -> (APIService, PlaybackCoordinator, PlaybackSession) {
+    configureDefaultOrderLibrary()
+    PlaybackURLProtocol.stub.configure {
+      if let shortCredits {
+        let next = Self.embyEpisode("e-s2e4", season: 2, episode: 4, tmdb: 556)
+        $0.items["\(Self.lan)|e-s2e4"] = next
+        $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(
+          Self.embyEpisode("e-s2e3", season: 2, episode: 3, tmdb: 555), next)
+        $0.playbackInfo = #"""
+          {"MediaSources":[{"Id":"src1","Container":"mkv","Protocol":"File","Chapters":[
+            {"MarkerType":"IntroStart","StartPositionTicks":0},{"MarkerType":"IntroEnd","StartPositionTicks":300000000},
+            {"MarkerType":"CreditsStart","StartPositionTicks":\#(shortCredits * 10_000_000)}]}]}
+          """#
+      }
+      $0.mediaDetails["/api/v1/subscribe/media/100"] = subscribed ? #"{"id":9,"type":"电视剧","season":1,"tmdbid":100}"# : "{}"
+      $0.mediaDetails["/api/v1/mediaserver/notexists"] = missing
+      $0.mediaDetails["/api/v1/subscribe"] = "[]"
+    }
+    let service = makeService()
+    let episode = try queued(0)
+    let account = try XCTUnwrap(service.session.account)
+    service.accountData.clearTrialDataForTesting(for: account)
+    if remembered {
+      let key = try XCTUnwrap(EpisodeTrialRequest.key(tmdbID: 100, episode: episode.episode, episodeGroup: "g1"))
+      let row = EpisodeTrialSubscribeReminder(
+        seasonKey: EpisodeTrialRequest.seasonKey(tmdbID: 100, season: 1, episodeGroup: "g1"), episodeKeys: [key])
+      try service.accountData.writeTrialData(
+        JSONEncoder().encode([row]), to: .reminders, for: account, policy: .maintenance)
+    }
+    // 换一个试看服务，重新读刚写入的记录。
+    service.resetTrial()
+    addTeardownBlock { @MainActor in service.accountData.clearTrialDataForTesting(for: account) }
+    let coordinator = makeCoordinator(service)
+    await run(coordinator, .episode(episode, accepting: .confirmedOnly))
+    return (service, coordinator, try XCTUnwrap(coordinator.session))
+  }
+
+  private func trialScreen(
+    remembered: Bool = true, missing: String = #"[{"season":1,"episodes":[11],"total_episode":12,"start_episode":10}]"#, subscribed: Bool = false
+  ) async throws -> (MediaSession, VideoPlayer.UIContainerViewController) {
+    let (_, coordinator, session) = try await trialPlayback(
+      remembered: remembered, missing: missing, subscribed: subscribed)
+    let (screen, container) = try await skipScreen(coordinator, session)
+    try await waitUntil { screen.runtime == .seconds(1440) }
+    screen.trialReminder.canDisplay = true
+    return (screen, container)
+  }
+
+  private func reminderPress(
+    _ container: VideoPlayer.UIContainerViewController, at now: ContinuousClock.Instant, second: Duration = .milliseconds(150)
+  ) {
+    container.handlePlayPauseBegan(at: now)
+    container.handlePlayPauseEnded(at: now + .milliseconds(50))
+    container.handlePlayPauseBegan(at: now + second)
+    container.handlePlayPauseEnded(at: now + second + .milliseconds(50))
+  }
+
+  func testTrialReminderDoublePressOpensThePanelOnceAndPlaybackResumesWhenItCloses() async throws {
+    let (screen, container) = try await trialScreen()
+    let reminder = screen.trialReminder
+    skipClock(screen, 700)
+    try await Task.sleep(for: .milliseconds(50))
+    XCTAssertNil(reminder.visibleOffer, "还没到一半")
+    skipClock(screen, 721)
+    try await waitUntil { reminder.visibleOffer != nil }
+    let offer = try XCTUnwrap(reminder.visibleOffer)
+    XCTAssertEqual(offer.seasonTitle, "第 1 季")
+    XCTAssertEqual(offer.draft.tmdbid, 100)
+    XCTAssertEqual(offer.draft.season, 1)
+    XCTAssertEqual(offer.draft.episode_group, "g1")
+    XCTAssertEqual(screen.playbackRequestStatus, .playing)
+
+    reminderPress(container, at: .now)
+    XCTAssertEqual(reminder.editing, offer)
+    XCTAssertNil(reminder.visibleOffer)
+    XCTAssertEqual(screen.playbackRequestStatus, .paused)
+    XCTAssertFalse(container.isHandlingPlayPause)
+    XCTAssertFalse(
+      PlaybackURLProtocol.stub.requests().contains { $0.method == "POST" && $0.url.path == "/api/v1/subscribe" },
+      "只打开面板，不直接订阅")
+
+    reminder.endEditing()
+    XCTAssertNil(reminder.editing)
+    XCTAssertEqual(screen.playbackRequestStatus, .playing)
+    // 打开过就不再提醒，播放键变回普通暂停。
+    skipClock(screen, 730)
+    try await Task.sleep(for: .milliseconds(100))
+    XCTAssertNil(reminder.visibleOffer)
+    XCTAssertNil(reminder.offer(at: .now))
+    let trial = try XCTUnwrap(screen.session.scope.apiService?.sessionScope.episodeTrial)
+    XCTAssertFalse(trial.remindsSubscription(episodeKey: offer.episodeKey, seasonKey: offer.seasonKey))
+  }
+
+  func testTrialReminderPanelCoversThePlayerWithoutRevealingControls() async throws {
+    try await checkTrialPanel(interrupted: false)
+  }
+
+  func testInterruptionReplacesTheOpenTrialPanel() async throws {
+    try await checkTrialPanel(interrupted: true)
+  }
+
+  private func checkTrialPanel(interrupted: Bool) async throws {
+    let (service, coordinator, session) = try await trialPlayback()
+    defer { coordinator.endCurrentSession() }
+    let engine = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: engine.signals, canSeek: true, openStream: engine.openStream)
+    session.usePlayerForTesting(player)
+    let view = InAppPlaybackScreen(coordinator: coordinator, request: try XCTUnwrap(coordinator.presentation))
+      .environmentObject(service)
+      .environmentObject(NotificationManager(manager: service.fixtureManager))
+      .environment(\.scenePhase, .active)
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first { $0.isKeyWindow }
+    let window = UIWindow(windowScene: scene)
+    let host = UIHostingController(rootView: view)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      host.dismiss(animated: false)
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.duration = 1440
+    engine.finishReading(chapters: [])
+    engine.hasFirstFrame = true
+    func findContainer(in controller: UIViewController) -> VideoPlayer.UIContainerViewController? {
+      (controller as? VideoPlayer.UIContainerViewController)
+        ?? controller.children.lazy.compactMap { findContainer(in: $0) }.first
+    }
+    try await waitUntil { findContainer(in: host) != nil }
+    let container = try XCTUnwrap(findContainer(in: host))
+    let screen = try XCTUnwrap(container.viewState.mediaSession)
+    try await waitUntil { screen.canSeek && !screen.isPlayerCovered && player.status == .playing }
+    player.clockDidChange(721, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+    try await waitUntil { screen.trialReminder.visibleOffer != nil }
+    // 起播时露出的控制条先收起，才看得出面板后面有没有再露出来。
+    container.viewState.hideControls(autoHideAt: nil)
+    XCTAssertNotNil(screen.trialReminder.visibleOffer)
+
+    reminderPress(container, at: .now)
+    try await waitUntil { host.presentedViewController?.viewIfLoaded?.window != nil }
+    try await Task.sleep(for: .milliseconds(300))
+    XCTAssertEqual(screen.playbackRequestStatus, .paused)
+    XCTAssertEqual(container.viewState.presentation, .hidden, "面板后面只留停住的画面")
+    XCTAssertFalse(container.handleMenuBegan(from: .responder), "返回键归面板，播放器不处理")
+
+    let panel = try XCTUnwrap(host.presentedViewController)
+    if interrupted {
+      session.handleCurrent(.failed(PlaybackFailure(
+        kind: "vodSourceFailed", underlyingDomain: NSURLErrorDomain,
+        underlyingCode: NSURLErrorNetworkConnectionLost, message: "")))
+      try await waitUntil { host.presentedViewController != nil && host.presentedViewController !== panel }
+      XCTAssertNil(screen.trialReminder.editing, "中断恢复后不能再弹出订阅面板")
+      XCTAssertNotNil(screen.interruptionMessage)
+      XCTAssertNotNil(coordinator.session)
+      return
+    }
+    panel.dismiss(animated: true)
+    try await waitUntil { host.presentedViewController == nil && screen.trialReminder.editing == nil }
+    try await waitUntil { screen.playbackRequestStatus == .playing }
+    XCTAssertNotNil(coordinator.session, "关掉面板不能退出播放")
+  }
+
+  private func shortTrialScreen(credits: Int) async throws -> (MediaSession, VideoPlayer.UIContainerViewController) {
+    let (_, coordinator, session) = try await trialPlayback(shortCredits: credits)
+    let signals = EngineSignalsStandIn()
+    let (screen, container) = try await skipScreen(coordinator, session, signals: signals)
+    signals.duration = 60
+    try await waitUntil { screen.runtime == .seconds(60) && screen.queue?.confirmedNextItem != nil }
+    screen.trialReminder.canDisplay = true
+    return (screen, container)
+  }
+
+  func testTrialReminderFitsBetweenSkipHintsAndNeverTakesTheNextEpisodePress() async throws {
+    let (screen, container) = try await shortTrialScreen(credits: 43)
+    skipClock(screen, 27)
+    XCTAssertEqual(screen.segments.action?.segment.introSkipTarget, 28)
+    skipClock(screen, 32.5)
+    try await Task.sleep(for: .milliseconds(100))
+    XCTAssertNil(screen.trialReminder.visibleOffer, "片头快捷键结束还没满五秒")
+    skipClock(screen, 33)
+    try await waitUntil { screen.trialReminder.visibleOffer != nil }
+    let closed = ContinuousClock.now
+    screen.trialReminder.countdownDidEnd(at: closed)
+    // 提示刚结束就快进到片尾，订阅宽限期不能截走下一集的双击。
+    skipClock(screen, 43)
+    XCTAssertEqual(screen.segments.action?.nextID, "e-s2e4")
+    reminderPress(container, at: closed + .milliseconds(150))
+    XCTAssertNil(screen.trialReminder.editing)
+    try await waitUntil { screen.session.item.id == "e-s2e4" }
+  }
+
+  func testTrialReminderSkipsShortEpisodeWithoutRoomBetweenHints() async throws {
+    let (screen, _) = try await shortTrialScreen(credits: 42)
+    for position in [30, 32, 33, 37, 42, 58] { skipClock(screen, Double(position)) }
+    try await Task.sleep(for: .milliseconds(100))
+    XCTAssertNil(screen.trialReminder.visibleOffer)
+    XCTAssertEqual(screen.segments.action?.nextID, "e-s2e4")
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/subscribe/media/100" })
+  }
+
+  func testTrialReminderStillAcceptsAPressJustAfterItDisappears() async throws {
+    // 第一下落在消失后 0.5 秒内就算数，第二下可以超过；晚于 0.5 秒的变回普通播放键。
+    for (delay, opens) in [(Duration.milliseconds(450), true), (.milliseconds(510), false)] {
+      PlaybackURLProtocol.stub.reset()
+      let (screen, container) = try await trialScreen()
+      skipClock(screen, 721)
+      try await waitUntil { screen.trialReminder.visibleOffer != nil }
+      let closed = ContinuousClock.now
+      screen.trialReminder.countdownDidEnd(at: closed)
+      XCTAssertNil(screen.trialReminder.visibleOffer)
+      if opens {
+        reminderPress(container, at: closed + delay)
+        XCTAssertNotNil(screen.trialReminder.editing)
+      } else {
+        container.handlePlayPauseBegan(at: closed + delay)
+        container.handlePlayPauseEnded(at: closed + delay + .milliseconds(50))
+        XCTAssertEqual(screen.playbackRequestStatus, .paused)
+        XCTAssertFalse(container.isHandlingPlayPause)
+        XCTAssertNil(screen.trialReminder.editing)
+      }
+    }
+  }
+
+  func testTrialReminderSinglePressStillPauses() async throws {
+    let (screen, container) = try await trialScreen()
+    skipClock(screen, 721)
+    try await waitUntil { screen.trialReminder.visibleOffer != nil }
+    container.handlePlayPauseBegan()
+    container.handlePlayPauseEnded()
+    XCTAssertTrue(container.isHandlingPlayPause)
+    try await waitUntil { screen.playbackRequestStatus == .paused }
+    XCTAssertNil(screen.trialReminder.editing)
+  }
+
+  func testTrialReminderRestartsItsCountdownAfterAnInterruptionAndThenStaysDone() async throws {
+    let (screen, _) = try await trialScreen()
+    let reminder = screen.trialReminder
+    skipClock(screen, 721)
+    try await waitUntil { reminder.visibleOffer != nil }
+    let offer = try XCTUnwrap(reminder.visibleOffer)
+    let trial = try XCTUnwrap(screen.session.scope.apiService?.sessionScope.episodeTrial)
+    reminder.canDisplay = false
+    XCTAssertNil(reminder.visibleOffer)
+    XCTAssertNil(reminder.offer(at: .now), "收起后播放键照常暂停")
+    XCTAssertTrue(trial.remindsSubscription(episodeKey: offer.episodeKey, seasonKey: offer.seasonKey))
+    let restarted = ContinuousClock.now
+    reminder.canDisplay = true
+    XCTAssertEqual(reminder.visibleOffer, offer)
+    for _ in 0..<700 where reminder.visibleOffer != nil { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertNil(reminder.visibleOffer)
+    XCTAssertGreaterThanOrEqual(ContinuousClock.now - restarted, .seconds(TrialSubscribeReminder.countdownSeconds))
+    XCTAssertFalse(trial.remindsSubscription(episodeKey: offer.episodeKey, seasonKey: offer.seasonKey))
+  }
+
+  func testTrialReminderStaysHiddenWhenThereIsNothingToSubscribe() async throws {
+    let cases: [(String, Bool, String, Bool)] = [
+      ("不是试看来的", false, #"[{"season":1,"episodes":[11],"total_episode":12,"start_episode":10}]"#, false),
+      ("已经订阅", true, #"[{"season":1,"episodes":[11],"total_episode":12,"start_episode":10}]"#, true),
+      ("这一季已全部入库", true, #"[{"season":2,"episodes":[1],"total_episode":1,"start_episode":1}]"#, false),
+    ]
+    for (name, remembered, missing, subscribed) in cases {
+      PlaybackURLProtocol.stub.reset()
+      let (screen, _) = try await trialScreen(remembered: remembered, missing: missing, subscribed: subscribed)
+      skipClock(screen, 721)
+      try await Task.sleep(for: .milliseconds(300))
+      XCTAssertNil(screen.trialReminder.visibleOffer, name)
+      let paths = PlaybackURLProtocol.stub.requests().map(\.url.path)
+      XCTAssertEqual(paths.contains("/api/v1/subscribe/media/100"), remembered, name)
+      XCTAssertEqual(paths.contains("/api/v1/mediaserver/notexists"), remembered && !subscribed, name)
+    }
+  }
+
   private func configureSkipParts(gate: DispatchSemaphore? = nil) {
     configureMultipart(episode: true)
     PlaybackURLProtocol.stub.configure { stub in

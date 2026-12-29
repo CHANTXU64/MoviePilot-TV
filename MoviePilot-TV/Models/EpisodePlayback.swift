@@ -165,6 +165,8 @@ nonisolated struct EpisodePlaybackContext: Equatable, Sendable {
   let libraryItem: MediaServerItemRef?
   var origin: LibraryItemOrigin { libraryItem?.origin ?? .unconfirmed }
   let seriesName: String?
+  /// 播放中订阅时和剧名一起交给 MoviePilot，避免把同名的另一部剧当成已经订阅。
+  let seriesYear: String?
   let transferNames: [String]
 
   static func transferNames(for media: MediaInfo) -> [String] {
@@ -201,6 +203,7 @@ nonisolated struct EpisodePlaybackContext: Equatable, Sendable {
     expected = LibraryItemExpectation(media: media)
     self.libraryItem = libraryItem
     seriesName = trimmedNonEmpty([media.title])
+    seriesYear = trimmedNonEmpty([media.year])
     transferNames = Self.transferNames(for: media)
     seriesPosterPath = trimmedNonEmpty([media.poster_path])
   }

@@ -727,7 +727,9 @@ extension VideoPlayer {
                 } onChange: { [weak self] status in
                     guard let self else { return }
 
-                    if status == .paused, presentation == .hidden, self.mediaSession?.isWaitingForFirstFrame != true {
+                    // 打开订阅面板时的暂停不露出控制条，关掉面板就接着播。
+                    if status == .paused, presentation == .hidden, self.mediaSession?.isWaitingForFirstFrame != true,
+                       self.mediaSession?.trialReminder.editing == nil {
                         showControls()
                     }
 
