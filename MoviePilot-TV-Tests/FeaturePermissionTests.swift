@@ -217,6 +217,70 @@ final class FeaturePermissionTests: XCTestCase {
     XCTAssertTrue(SubscriptionCancelConfirmation.unresolvedMessage(for: unknown, access: full).contains("联系管理员"))
   }
 
+  func testSubscriptionTypePermissionsAt340ApplyToMenuSeasonTrialAndWrite() async throws {
+    let token = user(["subscribe.tv": false, "subscribe.calendar": false])
+    let series = MediaInfo(tmdb_id: 17, title: "剧", type: "电视剧")
+    for version in ["v3.3.10", "v3.4.0", "v3.4.0-1", "v3.5.0"] {
+      let api = service(token, version: version)
+      let legacy = version == "v3.3.10"
+      let handler = SubscriptionHandler(apiService: api)
+      handler.handleSubscribe(series, expectedSubscribed: false)
+      XCTAssertEqual(handler.tvSubscribeRequest != nil, legacy, version)
+      let seasons = SubscribeSeasonViewModel(mediaInfo: series, apiService: api)
+      seasons.prepareSubscription(seasonNumber: 1)
+      XCTAssertEqual(seasons.sheetSubscribe?.season, legacy ? 1 : nil, version)
+      XCTAssertEqual(api.accessPolicy.canSubscribe(to: "TV"), legacy)
+      XCTAssertTrue(api.accessPolicy.canSubscribe(to: "电影"))
+      XCTAssertTrue(api.accessPolicy.canViewShares)
+      XCTAssertEqual(EpisodeTrialAvailability.memberRestriction(api) == "当前账号没有订阅权限", !legacy)
+      let requirement = MutationRequirement.createSubscription("电视剧")
+      if legacy {
+        XCTAssertNoThrow(try requirement.validate(from: .unknown, to: api.backendVersion, user: token))
+      } else {
+        XCTAssertThrowsError(try requirement.validate(from: BackendVersion("v3.3.10"), to: api.backendVersion, user: token))
+        XCTAssertThrowsError(try MutationRequirement.episodeTrial.validate(from: .unknown, to: api.backendVersion, user: token))
+      }
+    }
+
+    let api = service(user(["subscribe.movie": false]), version: "v3.4.0")
+    let movie = MediaInfo(tmdb_id: 17, title: "电影", type: "电影")
+    let handler = SubscriptionHandler(apiService: api)
+    handler.handleSubscribe(movie, expectedSubscribed: false)
+    let draft = try JSONDecoder().decode(Subscribe.self, from: Data(#"{"name":"电影","type":"电影","media_source":"themoviedb","media_id":"17"}"#.utf8))
+    do {
+      _ = try await api.addSubscription(request: draft.addRequest)
+      XCTFail("电影权限已关闭")
+    } catch APIError.requestRejected(let reason) {
+      XCTAssertTrue(reason.contains("权限"))
+    }
+    XCTAssertNil(handler.editorRequest)
+    XCTAssertFalse(FeaturePermissionProtocol.requests.contains { $0.path.contains("/subscribe") })
+    XCTAssertTrue(api.accessPolicy.canSubscribe(to: "电视剧"))
+    XCTAssertFalse(AccessPolicy(user: token, version: .unknown).canSubscribe(to: "电视剧"))
+    XCTAssertTrue(service(user(["subscribe.tv": false], admin: true), version: "v3.4.0").accessPolicy.canSubscribe(to: "电视剧"))
+  }
+
+  func testOperationPermissionsRequireCurrentCredentialAndWriteRecheck() throws {
+    let token = user(["subscribe.tv": false, "subscribe.calendar": false], categories: ["subscribe": true])
+    let old = BackendVersion("v3.3.10")
+    let write = MutationRequirement.createSubscription("电视剧")
+    XCTAssertTrue(write.requiresVersion(for: token))
+    XCTAssertFalse(MutationRequirement.createSubscription("电影").requiresVersion(for: token))
+    for version in [old.pending, BackendVersion("dev"), .unknown] {
+      let policy = AccessPolicy(user: token, version: version)
+      XCTAssertFalse(policy.canReadLatestMedia)
+      XCTAssertFalse(policy.canReadSubscriptionCalendar)
+      XCTAssertFalse(policy.canSubscribe(to: "电视剧"))
+      XCTAssertThrowsError(try write.validate(from: old, to: version, user: token))
+    }
+    let previous = AccessPolicy(user: token, version: old.afterRefreshFailure)
+    XCTAssertTrue(previous.canReadLatestMedia)
+    XCTAssertTrue(previous.canReadSubscriptionCalendar)
+    XCTAssertThrowsError(try write.validate(from: old, to: old.afterRefreshFailure, user: token))
+    XCTAssertNoThrow(try write.validate(from: old.pending, to: old, user: token))
+    XCTAssertNoThrow(try MutationRequirement.createSubscription("电影").validate(from: old, to: .unknown, user: token))
+  }
+
   func testVersionBoundaries() {
     for version in [nil, "dev", "v2.15.6", "v3.0.0", "v3.2.10", "v3.2.11", "v3.3.4", "v3.3.5", "v3.3.5-1"] {
       let policy = AccessPolicy(user: user(), version: BackendVersion(version))

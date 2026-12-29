@@ -23,6 +23,32 @@ struct AccessPolicy {
   var canSearchResources: Bool { allows(.resource) }
   var canSearch: Bool { canSearchMedia || canSearchResources }
   var canSubscribe: Bool { permissions.allows(.subscribe) }
+
+  /// v3.4.0 起，新增、修改订阅按正文里的类型校验。列表、分享和维护操作各有自己的权限。
+  private var checksOperationPermissions: Bool {
+    version.lastConfirmedForCredential == nil || version.supportsReadScope(since: "v3.4.0")
+  }
+
+  func canSubscribe(to type: String?) -> Bool {
+    guard canSubscribe else { return false }
+    guard checksOperationPermissions else { return true }
+    return subscriptionFeature(for: type).map(allows) ?? true
+  }
+
+  var canReadSubscriptionCalendar: Bool {
+    version.supportsReading(APIService.subscriptionCalendarMinimumVersion)
+      && (!checksOperationPermissions || allows(.calendar))
+  }
+
+  /// 最近入库按发现分类授权，与继续观看、浏览分库及发现下的两个功能开关无关。
+  var canReadLatestMedia: Bool { !checksOperationPermissions || permissions.allows(.discovery) }
+
+  /// 从媒体库直接播放时，补全资料无需探索页入口。单集日程不接受单独的资源搜索权限。
+  var canReadEpisodeSchedule: Bool {
+    !checksOperationPermissions || permissions.allows(.discovery) || canSubscribe
+  }
+  var canReadMediaMetadata: Bool { canReadEpisodeSchedule || canSearchResources }
+
   var canViewShares: Bool { allows(.share) }
   var canViewMovieSubscriptions: Bool { allows(.movie) }
   var canViewTVSubscriptions: Bool { allows(.tv) }
@@ -33,10 +59,14 @@ struct AccessPolicy {
   var canAddDownload: Bool { canSearchResources || canSubscribe }
 
   func canViewSubscriptionList(for type: String?) -> Bool {
-    switch type {
-    case "电影", "movie": canViewMovieSubscriptions
-    case "电视剧", "剧集", "tv": canViewTVSubscriptions
-    default: false
+    subscriptionFeature(for: type).map(allows) ?? false
+  }
+
+  private func subscriptionFeature(for type: String?) -> PermissionFeature? {
+    switch type?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "电影", "movie": .movie
+    case "电视剧", "剧集", "tv": .tv
+    default: nil
     }
   }
 

@@ -274,13 +274,14 @@ final class MediaPreloadPermissionTests: XCTestCase {
     let stub = MediaPreloadPermissionURLProtocol.stub
     let episodePath = "/api/v1/tmdb/124/1"
 
-    for canSubscribe in [false, true] {
+    for (canSubscribe, tvDisabled) in [(false, false), (true, false), (false, true)] {
       stub.reset()
       let service = APIService.isolatedTestingInstance()
       let snapshot = MediaPreloadPermissionServiceSnapshot.capture(service: service)
       defer { snapshot.restore(to: service) }
-      if canSubscribe {
-        configureStandardSubscriber(service)
+      if canSubscribe || tvDisabled {
+        configureStandardSubscriber(service, features: ["subscribe.tv": !tvDisabled])
+        service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
       } else {
         configureLimitedUser(service)
       }
@@ -896,7 +897,7 @@ final class MediaPreloadPermissionTests: XCTestCase {
     )
   }
 
-  private func configureStandardSubscriber(_ service: APIService) {
+  private func configureStandardSubscriber(_ service: APIService, features: [String: Bool] = [:]) {
     service.baseURLForTesting = "https://preload-permission-tests.local"
     service.tokenForTesting = "subscriber-token"
     service.currentUserForTesting = Token(
@@ -909,7 +910,7 @@ final class MediaPreloadPermissionTests: XCTestCase {
         UserPermissionKey.subscribe.rawValue: true,
         UserPermissionKey.manage.rawValue: false,
       ],
-      user_id: 17,
+      features: features, user_id: 17,
       user_name: "subscriber",
       avatar: nil
     )

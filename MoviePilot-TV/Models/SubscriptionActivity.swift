@@ -121,12 +121,14 @@ nonisolated struct SubscriptionActivityDay: Identifiable, Equatable, Sendable {
   /// 没有添加下载的自动检查。
   private enum QuietCheck: Equatable {
     case nothing, unsuitable, failed
+    case notSubmitted(reason: String?)
 
     init?(_ event: SubscriptionActivityEvent) {
       guard event.kind == "refresh", event.count("submitted") == 0 else { return nil }
       switch event.status {
       case "failed": self = .failed
-      case "empty", "not_submitted", "completed": self = event.count("related") > 0 ? .unsuitable : .nothing
+      case "not_submitted": self = .notSubmitted(reason: event.reason)
+      case "empty", "completed": self = event.count("related") > 0 ? .unsuitable : .nothing
       default: return nil
       }
     }
@@ -148,6 +150,7 @@ nonisolated struct SubscriptionActivityDay: Identifiable, Equatable, Sendable {
       if let check {
         let checked = count > 1 ? "检查了 \(count) 次新资源" : "检查了新资源"
         switch check {
+        case .notSubmitted: return (checked + "，没有添加下载", event.reasonNotes)
         case .nothing: return (checked + "，没有这部", [])
         case .unsuitable: return (checked + "，找到的都不合适", event.rejectionNotes)
         case .failed: return (count > 1 ? "\(count) 次检查新资源失败" : "检查新资源失败", event.reasonNotes)

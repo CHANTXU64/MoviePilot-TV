@@ -107,8 +107,10 @@ extension APIService {
   /// - 对应前端: MoviePilot-Frontend/src/views/dashboard/MediaServerLatest.vue
   /// - 应用场景: 首页仪表盘展示最近添加的影片
   func fetchMediaServerLatest(server: String) async throws -> [MediaServerPlayItem] {
-    let endpoint = try buildEndpoint(path: "/mediaserver/latest", params: ["server": server])
-    let data = try await bearerRequest(endpoint: endpoint)
+    let data = try await bearerRequest {
+      guard self.accessPolicy.canReadLatestMedia else { throw CancellationError() }
+      return try self.buildEndpoint(path: "/mediaserver/latest", params: ["server": server])
+    }
     return try await decodeOrUnwrap([MediaServerPlayItem].self, from: data)
   }
 
@@ -215,10 +217,13 @@ extension APIService {
 
   /// 媒体服务器上这个条目的播放页面地址和服务器类型，详情页生成「跳转媒体库」深链用。
   /// - 对应前端: MoviePilot-Frontend/src/views/discover/MediaDetailView.vue（`playMediaServerItem`，`mediaserver/play/{itemid}`）
-  /// - 备注: 后端只按条目 ID 逐台试，第一台找到的为准（与 Web 一致）；找不到时 `success: false`。
-  func fetchMediaServerPlayLink(itemID: String) async throws -> MediaServerPlayLink {
+  /// v3.4.0 起不指定来源的旧链接会先尝试本地库，再逐台查外部服务器。
+  func fetchMediaServerPlayLink(itemID: String, server: String? = nil) async throws -> MediaServerPlayLink {
     guard let encoded = encodeMediaIDPathSegment(itemID), !encoded.isEmpty else { throw APIError.invalidURL }
-    let data = try await bearerRequest(endpoint: "/mediaserver/play/\(encoded)")
+    let data = try await bearerRequest {
+      let name = self.backendVersion.supportsReading("v3.4.0") ? server : nil
+      return try self.buildEndpoint(path: "/mediaserver/play/\(encoded)", params: ["server": name])
+    }
     return try await decodeOrUnwrap(MediaServerPlayLink.self, from: data)
   }
 
@@ -237,7 +242,7 @@ extension APIService {
       if serverID != nil, serverType != .emby { return .noItemLink }
       // MP 逐台查找同号条目。只有一台启用时详情页可以沿用配置归属，多台时须有实际连接的编号。
       if serverType == .emby, serverID == nil, servers.filter(\.isEnabled).count > 1 { return .noItemLink }
-      guard let url = try await fetchMediaServerPlayLink(itemID: itemID).appURL(serverType: serverType)
+      guard let url = try await fetchMediaServerPlayLink(itemID: itemID, server: serverName).appURL(serverType: serverType)
       else { return .noItemLink }
       // 核对最终传给 App 的目标，包含从网页链接的片段补出的编号。
       if serverType == .emby {

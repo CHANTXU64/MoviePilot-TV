@@ -36,7 +36,7 @@ struct MediaContextMenuItems: View {
   var onSubscribe: ((MediaInfo) -> Void)? = nil
 
   private var canSubscribeMedia: Bool {
-    apiService.accessPolicy.canSubscribe
+    apiService.accessPolicy.canSubscribe(to: subscribeTarget.type)
   }
 
   private var canSearchResources: Bool {

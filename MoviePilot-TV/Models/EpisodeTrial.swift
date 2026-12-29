@@ -39,7 +39,7 @@ nonisolated enum EpisodeTrialAvailability {
     if let reason = unavailableReason(canRequestSuperUserEndpoints: false, backendVersion: api.backendVersion) {
       return reason
     }
-    guard api.accessPolicy.canSubscribe else { return "当前账号没有订阅权限" }
+    guard api.accessPolicy.canSubscribe(to: "电视剧") else { return "当前账号没有订阅权限" }
     guard api.playbackAvailability.isEnabled() else { return "请先开启应用内播放" }
     return nil
   }

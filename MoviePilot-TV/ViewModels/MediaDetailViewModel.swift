@@ -1961,7 +1961,7 @@ class MediaDetailViewModel: ObservableObject {
     // ── 判断第二页首行类型 ──
     // 电视剧首行固定是 season（由 preloadTask 异步加载，在 View 层通过 onChange 监听）
     let isSeasonFirst =
-      apiService.accessPolicy.canSubscribe && fullDetail.type == "电视剧"
+      apiService.accessPolicy.canSubscribe(to: fullDetail.type) && fullDetail.type == "电视剧"
 
     if isSeasonFirst {
       // season 由 preloadTask 管理，检查数据是否已实际加载完毕
@@ -2985,7 +2985,7 @@ class MediaDetailViewModel: ObservableObject {
   @discardableResult
   func cancelSubscription(confirmation: UnsubscribeConfirmation) async -> Bool {
     let snapshot = confirmation.target.snapshot
-    guard !isPopped, apiService.accessPolicy.canSubscribe, apiService.isSessionUnchanged(from: snapshot),
+    guard !isPopped, apiService.accessPolicy.canSubscribe(to: detail.type), apiService.isSessionUnchanged(from: snapshot),
       !isUnsubscribing else { return false }
     unsubscribeFailureMessage = nil
     isUnsubscribing = true
@@ -3023,7 +3023,7 @@ class MediaDetailViewModel: ObservableObject {
   func refreshSubscriptionStatus(forceRefresh: Bool = true) async -> Bool {
     // 页面已离场：不再刷新订阅与分季状态（保留下来的预载引用仍能摸到分季 ViewModel）。
     guard !isPopped else { return false }
-    guard apiService.accessPolicy.canSubscribe else {
+    guard apiService.accessPolicy.canSubscribe(to: detail.type) else {
       preloadTask?.isSubscribed = false
       return true
     }
@@ -3069,7 +3069,7 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   func prepareHeaderUnsubscribeConfirmation() async throws -> UnsubscribeConfirmation? {
-    guard apiService.accessPolicy.canSubscribe else { return nil }
+    guard apiService.accessPolicy.canSubscribe(to: detail.type) else { return nil }
     let snapshot = apiService.sessionSnapshot()
     let detail = self.detail
     let mappedTarget = preloadTask?.mappedMovieTarget(for: detail)

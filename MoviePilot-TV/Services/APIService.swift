@@ -323,6 +323,9 @@ class APIService: ObservableObject {
       if changed {
         mediaServerThumbnailSupported = MediaServerImageThumbnail.supports(backendVersion: backendVersion)
         let old = AccessPolicy(user: oldValue.currentUser, version: oldValue.backendVersion)
+        if old.canReadSubscriptionCalendar != accessPolicy.canReadSubscriptionCalendar {
+          activeSessionScope?.subscriptionCalendarCache.invalidateAll()
+        }
         activeSessionScope?.backendChanged(from: oldValue.backendVersion, to: backendVersion,
           siteSourceChanged: old.searchSiteSource != accessPolicy.searchSiteSource)
       }
@@ -3808,6 +3811,9 @@ class APIService: ObservableObject {
   ) {
     let requirement = SubscribeIdentityResetConfirmation.requirement(original: original, draft: draft)
     return try await withVerifiedMutation(requiring: requirement) {
+      if draft.type != original.type, !accessPolicy.canSubscribe(to: draft.type) {
+        throw APIError.requestRejected("当前账号没有这类订阅的权限")
+      }
       let body = try backendEndpoints.subscriptionUpdateBody(original: original, draft: draft)
       let changed = SubscribeIdentityResetConfirmation.invalidatesMenuAliases(original: original, draft: draft)
       return try await performSubscriptionEdit(
@@ -3823,7 +3829,8 @@ class APIService: ObservableObject {
   ///   - **订阅电视剧分季时**: 会先弹出 `SubscribeSeasonDialog.vue` 分季选择框。用户确认后，前端遍历所选的每一季，并为每一季都单独调用一次此 API，每次传入对应的 `season` 编号。
   func addSubscription(request: SubscribeRequest) async throws -> Int {
     try await createSubscription(
-      endpoint: "/subscribe/", body: JSONEncoder().encode(request), requiring: .fixed, action: "新增订阅")
+      endpoint: "/subscribe/", body: JSONEncoder().encode(request),
+      requiring: .createSubscription(request.type), action: "新增订阅")
   }
 
   /// 创建和复用都要拿到明确的正 ID 才能继续读回、暂停或编辑。回执不完整时由写入入口通知列表核对。
@@ -3882,7 +3889,8 @@ class APIService: ObservableObject {
   /// 这部已经在订阅里时返回那条订阅的编号。
   func resubscribe(_ record: SubscriptionHistoryRecord) async throws -> Int {
     try await createSubscription(
-      endpoint: "/subscribe/", body: JSONEncoder().encode(record.raw), requiring: .fixed, action: "重新订阅")
+      endpoint: "/subscribe/", body: JSONEncoder().encode(record.raw),
+      requiring: .createSubscription(record.subscribe.type), action: "重新订阅")
   }
 
   /// 删除一条历史记录，不影响下载任务和已下载的文件。
@@ -4254,7 +4262,8 @@ class APIService: ObservableObject {
   /// - 应用场景: 订阅日历、订阅卡片上的「今天更新」，以及判断播出过的集有没有下到。
   /// - 备注: 后端第一次要逐部查元数据，很慢，等待时间和 Web 一样放到 120 秒。
   func fetchSubscriptionCalendar(_ query: SubscriptionCalendarQuery) async throws -> [SubscriptionCalendarEvent] {
-    try await sessionCachedValue(sessionScope.subscriptionCalendarCache, key: query) { [weak self] in
+    guard accessPolicy.canReadSubscriptionCalendar else { throw CancellationError() }
+    return try await sessionCachedValue(sessionScope.subscriptionCalendarCache, key: query) { [weak self] in
       var events: [SubscriptionCalendarEvent] = []
       var windowStart = query.start
       let end = query.end
@@ -4263,7 +4272,7 @@ class APIService: ObservableObject {
         var received = 0
         var page = 1
         while true {
-          guard let self else { throw CancellationError() }
+          guard let self, self.accessPolicy.canReadSubscriptionCalendar else { throw CancellationError() }
           let endpoint = try self.buildEndpoint(
             path: "/subscribe/calendar",
             params: ["start": windowStart, "end": windowEnd, "page": String(page), "count": "200"])

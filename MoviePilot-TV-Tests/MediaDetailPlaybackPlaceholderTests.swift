@@ -296,6 +296,20 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     XCTAssertNil(viewModel.libraryAppURL)
   }
 
+  func testPlayLinkScopesItemIDToServerFrom340() async throws {
+    let service = makeService()
+    DetailPlaceholderURLProtocol.stub.configure { $0.playLinks["e2"] = Self.embyPlayJSON(itemID: "e2") }
+    let name = "客厅 + & #?=100%"
+    for version in ["v3.3.10", "v3.4.0", "v3.4.0-1"] {
+      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: version)
+      let link = try await service.fetchMediaServerPlayLink(itemID: "e2", server: name)
+      XCTAssertNotNil(link.appURL(serverType: .emby))
+      let url = try XCTUnwrap(DetailPlaceholderURLProtocol.stub.requests().last)
+      let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+      XCTAssertEqual(query, version == "v3.3.10" ? [] : [URLQueryItem(name: "server", value: name)])
+    }
+  }
+
   /// 配置名不能证明同号条目的归属。多台 Emby 启用时，未确认的卡片不能按条目号逐台查跳转链接。
   func testMultipleEmbyServersWithoutConnectedServerIDSkipPlayLinkLookup() async {
     DetailPlaceholderURLProtocol.stub.configure {

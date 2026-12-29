@@ -120,7 +120,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     super.tearDown()
   }
 
-  private func makeService(backendVersion: String = "v3.2.6", admin: Bool = true) -> APIService {
+  private func makeService(backendVersion: String = "v3.2.6", admin: Bool = true, discovery: Bool = true) -> APIService {
     let service = APIService.isolatedTestingInstance()
     service.baseURLForTesting = "https://home-continue-watching-tests.local"
     service.tokenForTesting = "cw-token"
@@ -129,7 +129,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
       token_type: "bearer",
       super_user: FlexibleBool(admin),
       permissions: [
-        UserPermissionKey.discovery.rawValue: true,
+        UserPermissionKey.discovery.rawValue: discovery,
         UserPermissionKey.search.rawValue: true,
         UserPermissionKey.subscribe.rawValue: true,
         UserPermissionKey.manage.rawValue: true,
@@ -811,6 +811,29 @@ final class HomeContinueWatchingRowTests: XCTestCase {
 
     let item = try XCTUnwrap(viewModel.continueWatching.first)
     XCTAssertEqual(viewModel.continueWatchingAction(for: item, server: "jellyfin"), .detail)
+  }
+
+  func testLatestRequiresDiscoveryFrom340ButPlayingStillLoads() async throws {
+    HomeContinueWatchingURLProtocol.stub.setLatestResult(server: "emby", .success)
+    let service = makeService(backendVersion: "v3.3.10", admin: false, discovery: false)
+    let model = HomeViewModel(apiService: service)
+    await model.loadData()
+    XCTAssertFalse(model.latestMedia.isEmpty)
+    let scope = model.mediaRowScope
+    let reads = requestCount(path: "/api/v1/mediaserver/latest")
+    XCTAssertGreaterThan(reads, 0)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
+    XCTAssertNotEqual(scope, model.mediaRowScope)
+    XCTAssertTrue(model.latestMedia.isEmpty)
+    await model.refreshData()
+    await model.refreshData(includeContinueWatching: false)
+    XCTAssertEqual(requestCount(path: "/api/v1/mediaserver/latest"), reads)
+    XCTAssertTrue(model.latestMediaServers.isEmpty)
+    XCTAssertFalse(model.latestLoadFailed)
+    XCTAssertFalse(model.continueWatching.isEmpty)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.10")
+    await model.refreshData()
+    XCTAssertFalse(model.latestMedia.isEmpty)
   }
 
   func testNonAdminBefore332HidesBothMediaServerRows() async throws {
@@ -1816,6 +1839,8 @@ private final class HomeContinueWatchingURLProtocol: URLProtocol {
         body: Self.stub.takeServersBody() ?? Self.serversBody(jellyfinEnabled: true),
         after: Self.stub.takeConfigGate()
       )
+    case "/api/v1/mediaserver/clients":
+      respond(statusCode: 200, body: #"[{"name":"emby","type":"emby"}]"#)
     case "/api/v1/mediaserver/playing":
       let name = server ?? ""
       let snapshot = Self.stub.beginPlayingResponse(for: name)

@@ -195,11 +195,20 @@ nonisolated extension MoviePilotMediaItem {
     let files = media_sources ?? []
     let unique = PlaybackVersionPolicy.UniqueIDs(ids: files.map(\.id))
     let plex = server_type?.lowercased() == "plex"
+    let local = server_type?.lowercased() == "local"
     return files.enumerated().map { offset, source in
       let video = source.streams.lazy.compactMap { $0 }.first { $0.type == "video" }
       let remote = source.direct_url?.nilIfBlank != nil
-      let unsupported: PlaybackUnsupported? = source.id.nilIfBlank == nil ? .noSource
-        : (unique[source.id] == offset ? nil : .ambiguousSource)
+      let unsupported: PlaybackUnsupported?
+      if source.id.nilIfBlank == nil {
+        unsupported = .noSource
+      } else if unique[source.id] != offset {
+        unsupported = .ambiguousSource
+      } else if local && source.container?.lowercased() == "hls" {
+        unsupported = .unsupportedFormat
+      } else {
+        unsupported = nil
+      }
       return .init(
         id: source.id, seconds: source.duration_ms.flatMap { $0 > 0 ? $0 / 1000 : nil },
         hint: plex ? .ordinary : .init(name: source.name, container: source.container), isRemote: remote,
@@ -226,7 +235,7 @@ nonisolated extension MoviePilotMediaItem {
 
   static func serverChapters(_ list: [Chapter]?) -> [ServerChapter] {
     (list ?? []).compactMap { chapter in
-      guard chapter.start_ms >= 0 else { return nil }
+      guard chapter.preview_only != true, chapter.start_ms >= 0 else { return nil }
       return ServerChapter(name: chapter.title, startSeconds: chapter.start_ms / 1000)
     }
   }

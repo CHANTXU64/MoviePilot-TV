@@ -62,7 +62,7 @@ class SubscriptionsViewModel: ObservableObject {
     pageMode = apiService.accountData.string(for: .subscriptionsPageMode)
       .flatMap(SubscriptionsPageMode.init(rawValue:)) ?? .list
     subscriptionOrigin = apiService.subscriptionOrigin
-    airings = Self.supportsCalendar(apiService) ? .loading : .unavailable
+    airings = apiService.accessPolicy.canReadSubscriptionCalendar ? .loading : .unavailable
 
     apiService.backendVersionChanges
       .compactMap { [weak apiService] _ in apiService?.accessPolicy.downloads }
@@ -70,6 +70,17 @@ class SubscriptionsViewModel: ObservableObject {
       .removeDuplicates()
       .dropFirst()
       .sink { [weak self] _ in self?.setDownloads(nil) }
+      .store(in: &cancellables)
+
+    apiService.backendVersionChanges
+      .compactMap { [weak apiService] _ in apiService?.accessPolicy.canReadSubscriptionCalendar }
+      .prepend(apiService.accessPolicy.canReadSubscriptionCalendar)
+      .removeDuplicates()
+      .dropFirst()
+      .sink { [weak self] available in
+        self?.setAirings(available ? .loading : .unavailable)
+        self?.objectWillChange.send()
+      }
       .store(in: &cancellables)
 
     // 在其他页面订阅、编辑或取消订阅后立即刷新
@@ -96,17 +107,12 @@ class SubscriptionsViewModel: ObservableObject {
   // MARK: - 卡片状态
 
   /// 旧版 MoviePilot 没有更新日期，不显示「日历」。
-  var supportsCalendar: Bool { Self.supportsCalendar(apiService) }
-
-  private static func supportsCalendar(_ apiService: APIService) -> Bool {
-    BackendVersionGate.isAvailableForReading(
-      since: APIService.subscriptionCalendarMinimumVersion, version: apiService.backendVersion)
-  }
+  var supportsCalendar: Bool { apiService.accessPolicy.canReadSubscriptionCalendar }
 
   /// 更新日期要重读的时机：订阅有增减、换了季或剧集组，或者过了一天。空表示不用读。
   var calendarKey: SubscriptionCalendarQuery? {
     let subscriptions = movieSubscriptions + tvSubscriptions
-    guard !subscriptions.isEmpty, Self.supportsCalendar(apiService) else { return nil }
+    guard !subscriptions.isEmpty, supportsCalendar else { return nil }
     let today = SubscriptionCalendarClock.key(for: now())
     guard let start = Self.monday(daysFromToday: -Self.calendarDaysBefore, today: today),
       let end = Self.monday(daysFromToday: Self.calendarDaysAfter + 7, today: today)
@@ -129,7 +135,7 @@ class SubscriptionsViewModel: ObservableObject {
   @discardableResult
   func loadCalendar() async -> Bool {
     guard let key = calendarKey else {
-      if !Self.supportsCalendar(apiService) { setAirings(.unavailable) }
+      if !supportsCalendar { setAirings(.unavailable) }
       return true
     }
     let session = apiService.sessionSnapshot()

@@ -704,7 +704,7 @@ class MediaPreloadTask: ObservableObject {
 
   private func loadSeasonData(for detail: MediaInfo) async {
     guard let apiService else { return }
-    guard apiService.accessPolicy.canSubscribe else { return }
+    guard apiService.accessPolicy.canSubscribe(to: detail.type) else { return }
     guard detail.type == "电视剧" else { return }
 
     let vm = SubscribeSeasonViewModel(mediaInfo: detail, apiService: apiService)
@@ -720,7 +720,7 @@ class MediaPreloadTask: ObservableObject {
     guard !didStartEpisodePreview else { return }
     guard let apiService, let tmdbID = MediaDetailEpisodeSeasons.tmdbID(for: detail) else { return }
     guard !MediaDetailView.shouldShowSeasonSubscriptionSection(
-      canSubscribeMedia: apiService.accessPolicy.canSubscribe, detail: detail
+      canSubscribeMedia: apiService.accessPolicy.canSubscribe(to: detail.type), detail: detail
     ) else { return }
 
     let seasons = MediaDetailEpisodeSeasons.selectable(detail.season_info ?? []).compactMap(\.season_number)
@@ -774,7 +774,7 @@ class MediaPreloadTask: ObservableObject {
     // 页面已离场、任务已冻结：不再发起查询，迟到的结果也不写回。
     guard !isFrozenForRemoval else { return false }
     guard let apiService else { return false }
-    guard apiService.accessPolicy.canSubscribe else {
+    guard apiService.accessPolicy.canSubscribe(to: detail.type) else {
       isSubscribed = false
       return true
     }
@@ -809,11 +809,11 @@ class MediaPreloadTask: ObservableObject {
   /// 外部触发刷新订阅状态（收到订阅变更通知时调用）
   func refreshSubscriptionStatus(forceRefreshSeasonSnapshot: Bool = true) async {
     guard let apiService else { return }
-    guard apiService.accessPolicy.canSubscribe else {
+    let detail = fullDetail ?? partialMedia
+    guard apiService.accessPolicy.canSubscribe(to: detail.type) else {
       self.isSubscribed = false
       return
     }
-    let detail = fullDetail ?? partialMedia
     if detail.canDirectlySubscribe {
       _ = await refreshDirectSubscription(for: detail, forceRefresh: true)
     } else if let seasonVM = seasonViewModel {

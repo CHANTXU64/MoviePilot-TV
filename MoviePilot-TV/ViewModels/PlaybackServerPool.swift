@@ -1148,9 +1148,10 @@ nonisolated struct PlaybackServer: Equatable, Sendable {
 
   var access: Access? { availability.access }
   var proxyOnly: Bool { availability == .proxyOnly }
+  var isMoviePilotLocal: Bool { name == "MoviePilot Local" && type.lowercased() == "local" }
 
   func playbackRestriction(sourceCount: Int) -> String? {
-    guard proxyOnly, sourceCount > 1 else { return nil }
+    guard proxyOnly, !isMoviePilotLocal, sourceCount > 1 else { return nil }
     return "影片有多个版本，MoviePilot 中转无法确认所选版本。请尝试关闭「只使用 MoviePilot 播放」。"
   }
 

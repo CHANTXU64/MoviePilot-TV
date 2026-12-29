@@ -407,7 +407,7 @@ class SubscribeSeasonViewModel: ObservableObject {
     try validateSeasonLoad(load, snapshot: snapshot)
 
     // 同时检查各季当前的订阅状态
-    if apiService.accessPolicy.canSubscribe {
+    if apiService.accessPolicy.canSubscribe(to: "电视剧") {
       do {
         let summaries = try await loadSubscriptionSummaries(
           forceRefresh: forceRefreshSubscriptions
@@ -486,7 +486,7 @@ class SubscribeSeasonViewModel: ObservableObject {
       }
     }
 
-    guard apiService.accessPolicy.canSubscribe else {
+    guard apiService.accessPolicy.canSubscribe(to: "电视剧") else {
       seasonsNotExisted = [:]
       isSeasonAvailabilityLoaded = false
       return
@@ -594,7 +594,7 @@ class SubscribeSeasonViewModel: ObservableObject {
   @discardableResult
   func checkSubscriptionStatus(forceRefresh: Bool = false) async -> Bool {
     guard let apiService else { return false }
-    guard apiService.accessPolicy.canSubscribe else {
+    guard apiService.accessPolicy.canSubscribe(to: "电视剧") else {
       seasonSubscriptions = [:]
       subscribedSeasons = []
       return false
@@ -639,6 +639,7 @@ class SubscribeSeasonViewModel: ObservableObject {
   }
 
   func prepareSubscription(seasonNumber: Int) {
+    guard apiService?.accessPolicy.canSubscribe(to: "电视剧") == true else { return }
     // 已完整入库的季显式全集洗版；其他情况不传洗版字段，让后端应用默认配置。
     let isFullyAvailable =
       isSeasonAvailabilityLoaded

@@ -147,7 +147,7 @@ struct HomeView: View {
         libraryRows.setNeedsReload()
         await viewModel.loadData()
 
-        guard !Task.isCancelled, viewModel.canReadMediaRows else { return }
+        guard !Task.isCancelled, viewModel.canReadMediaRows, viewModel.mediaRowScope.canReadLatest else { return }
         #if TESTING
           pollingChangedForTesting?(viewModel, true)
           defer { pollingChangedForTesting?(viewModel, false) }

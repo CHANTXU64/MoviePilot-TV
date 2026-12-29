@@ -374,7 +374,7 @@ enum TVAPIContractCatalog {
     items.append(contentsOf: sessionOperations(backendVersion: backendVersion))
     items.append(contentsOf: systemOperations)
     items.append(contentsOf: dashboardOperations)
-    items.append(contentsOf: mediaOperations)
+    items.append(contentsOf: mediaOperations(backendVersion: backendVersion))
     items.append(contentsOf: playbackOperations(backendVersion: backendVersion))
     items.append(contentsOf: mediaMappingOperations(backendVersion: backendVersion))
     items.append(contentsOf: discoverOperations(backendVersion: backendVersion))
@@ -532,7 +532,7 @@ enum TVAPIContractCatalog {
     ]
   }
 
-  private static var mediaOperations: [TVAPIOperation] {
+  private static func mediaOperations(backendVersion: String?) -> [TVAPIOperation] {
     [
       TVAPIOperationBuilder.get(
         "/media/search",
@@ -624,6 +624,7 @@ enum TVAPIContractCatalog {
       ),
       TVAPIOperationBuilder.get(
         "/mediaserver/play/{itemid}",
+        query: BackendVersion(backendVersion).supportsReading("v3.4.0") ? [TVAPIParam.query("server")] : [],
         pathParams: [TVAPIParam.path("itemid")],
         dependedResponse: [TVAPIFields.field("url", .string)],
         coverage: [.urlProtocol, .unitDecoding]

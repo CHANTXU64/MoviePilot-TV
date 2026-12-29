@@ -435,7 +435,7 @@ struct MediaDetailView: View {
 
   /// 音乐走独立订阅链，TV 不提供入口：既不能当电影直接订阅，也不能进分季流程（否则是死按钮）。
   private var canSubscribeMedia: Bool {
-    apiService.accessPolicy.canSubscribe && !viewModel.detail.isCollection
+    apiService.accessPolicy.canSubscribe(to: viewModel.detail.type) && !viewModel.detail.isCollection
       && viewModel.detail.type != "音乐"
   }
 

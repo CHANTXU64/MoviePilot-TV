@@ -34,7 +34,12 @@ extension MoviePilotServerConnection {
         var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
         parts.percentEncodedPath.hasSuffix("/api/v1/mediaserver/" + path)
       else { return nil }
-      let expected = extra.merging(["itemid": info.item_id, "server": target.name]) { _, value in value }
+      var expected = extra.merging(["itemid": info.item_id, "server": target.name]) { _, value in value }
+      // 本地库的流、外挂和章节图均按实际文件授权。播放会话号只用于观看记录。
+      if target.isMoviePilotLocal {
+        guard let source = version.uniqueSourceID, source == info.media_source_id else { return nil }
+        expected["media_source_id"] = source
+      }
       // Starlette 的 include_query_params 采用表单编码。先还原空格，保留 %2B 表示的加号。
       parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%20")
       guard let query = parts.queryItems, query.count == expected.count,
@@ -86,16 +91,18 @@ extension MoviePilotServerConnection {
         switch route.kind {
         case "mp_proxy":
           kind = .moviePilotProxy
-          // /stream 在上游 404/501 时也会退到条目本地文件，多版本不能借它证明目标。
-          guard !multi, !hls, route.requires_same_origin_auth == true else { return nil }
+          // 外部服务的代理可能回退到其他文件。本地库会严格按 media_source_id 选版。
+          guard !multi || target.isMoviePilotLocal, !hls, route.requires_same_origin_auth == true else { return nil }
           var params: [String: String] = [:]
-          params["media_source_id"] = version.uniqueSourceID
-          params["play_session_id"] = info.play_session_id?.nilIfBlank
+          if !target.isMoviePilotLocal {
+            params["media_source_id"] = version.uniqueSourceID
+            params["play_session_id"] = info.play_session_id?.nilIfBlank
+          }
           guard let proxy = resource(route.url, base: base, path: "stream", extra: params) else { return nil }
           url = proxy
           credentials = { [scope = client.scope] in MoviePilotResourceCookieKeeper(scope: scope, url: proxy) }
         case "strm_direct", "server_lan", "server_wan":
-          guard route.requires_same_origin_auth != true, let direct = routeURL(route.url) else { return nil }
+          guard !target.isMoviePilotLocal, route.requires_same_origin_auth != true, let direct = routeURL(route.url) else { return nil }
           url = direct
           if route.kind == "strm_direct" {
             kind = .strmDirect
@@ -156,7 +163,7 @@ extension MoviePilotServerConnection {
           // Plex 的 ms:plex:<流号> 直接引用服务器流，流号不同于 streams[].index。
           guard track != nil, id.hasPrefix("ms:plex:"),
             version.sources.filter({ $0.tracks.contains { $0.subtitleID == id } }).count == 1 else { return nil }
-        } else if version.sources.count > 1 {
+        } else if version.sources.count > 1, !target.isMoviePilotLocal {
           guard let index = track?.serverStreamIndex, id.hasPrefix("ms:\(version.source.id):\(index).") else { return nil }
         } else if track == nil {
           // 只保留本地同目录文件。媒体服务器代理的内嵌字幕即使有下载地址也不重复注册。
@@ -176,10 +183,10 @@ extension MoviePilotServerConnection {
 
     private func illustratedChapters() -> [ServerChapter] {
       var list = version.source.chapters
-      guard version.choice.index == 0 else { return list }
-      let chapters = (info.chapters ?? []).compactMap(\.value)
-      // 详情没有章节时，仅用已核对条目和片源的单版本取流结果。
-      if list.isEmpty, version.sources.count == 1, version.uniqueSourceID != nil {
+      guard version.choice.index == 0 || target.isMoviePilotLocal else { return list }
+      let chapters = (info.chapters ?? []).compactMap(\.value).filter { $0.preview_only != true }
+      // 外部服务仅在单版本时可补章节，本地库的清单按选定文件生成。
+      if list.isEmpty, version.sources.count == 1 || target.isMoviePilotLocal, version.uniqueSourceID != nil {
         list = MoviePilotMediaItem.serverChapters(chapters)
       }
       let images = Dictionary(grouping: chapters, by: \.start_ms)

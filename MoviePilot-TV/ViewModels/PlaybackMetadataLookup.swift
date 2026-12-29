@@ -248,7 +248,8 @@ enum PlaybackMetadataLookup {
       return EpisodeLookup(detail: detail, item: item)
     }
     foundTMDBID(tmdbID)
-    guard let season = item.seasonNumber else { return EpisodeLookup(detail: detail, item: item) }
+    guard let season = item.seasonNumber, scope.apiService?.accessPolicy.canReadEpisodeSchedule == true
+    else { return EpisodeLookup(detail: detail, item: item) }
     let list = try? await scope.withAPI { try await $0.fetchTmdbEpisodes(tmdbID: tmdbID, season: season, episodeGroup: nil) }
     return EpisodeLookup(detail: detail, item: item, list: list)
   }
@@ -264,7 +265,8 @@ enum PlaybackMetadataLookup {
   ) async -> MediaInfo? {
     guard scope.canContinue else { return nil }
     if let known, known.type == type { return known }
-    guard let item, let query = lookupMedia(externalIDs: item.externalIDs, type: type),
+    guard scope.apiService?.accessPolicy.canReadMediaMetadata == true,
+      let item, let query = lookupMedia(externalIDs: item.externalIDs, type: type),
       let detail = try? await scope.withAPI({ try await $0.fetchMediaDetail(media: query) }), trimmedNonEmpty([detail.title]) != nil
     else { return nil }
     return detail

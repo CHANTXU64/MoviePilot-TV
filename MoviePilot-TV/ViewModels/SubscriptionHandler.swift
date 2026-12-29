@@ -85,7 +85,7 @@ class SubscriptionHandler: ObservableObject {
     expectedSubscribed: Bool,
     movieMappingSource: MediaInfo? = nil
   ) {
-    guard apiService.accessPolicy.canSubscribe else { return }
+    guard apiService.accessPolicy.canSubscribe(to: item.type) else { return }
     guard !item.isCollection, item.type != "音乐" else { return }
 
     if item.canDirectlySubscribe {
