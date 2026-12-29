@@ -564,6 +564,17 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
     !recoveryInputs.isEmpty && !ids.isSubset(of: episodeIDs)
   }
 
+  /// 初次核对失败时，正片文件可能属于任意显示季。已知对应仍只保护先前找到的那些集。
+  /// 这是新建试看的限制，不能用它阻止队列跳过没有候选的集。
+  var unresolvedTrialStatus: EpisodeAvailability? {
+    guard checkingGroups || !recoveryFailures.isEmpty,
+      recoveryInputs.contains(where: { input in
+        (checkingGroups || recoveryFailures.contains(input.position.season))
+          && previousRecoveryIDs[input.item.id, default: []].isEmpty
+      }) else { return nil }
+    return groupCheckStatus
+  }
+
   func recoveryStatus(for episode: MoviePilotEpisode) -> EpisodeAvailability? {
     guard checkingGroups || !recoveryFailures.isEmpty else { return nil }
     let affected = recoveryInputs.contains { input in
@@ -575,6 +586,10 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
         || (checkingGroups && AirDateCheck.compare(server: file.premiereDate, moviePilot: episode.airDate) == .matches)
     }
     guard affected || (checkingGroups && displayGroup != nil && episode.seasonNumber > 0) else { return nil }
+    return groupCheckStatus
+  }
+
+  private var groupCheckStatus: EpisodeAvailability {
     if checkingGroups { return .checking(server: serverName, files: recoveryInputs.count) }
     return .failed("暂时无法核实分季顺序，请重新核对")
   }

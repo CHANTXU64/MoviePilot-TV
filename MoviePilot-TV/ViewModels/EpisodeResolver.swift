@@ -165,6 +165,9 @@ final class EpisodeResolver {
     /// 看完了的最靠后一集（`upNext` 不是接着看到一半的那一集时才有），见 `PlaybackEpisodeProgress.lastWatched`。
     /// 详情页据此核对下一集：服务器上它后面的文件不是 MoviePilot 集列表里紧接着的那一集时，指向那一集。
     var lastWatched: ServerMediaItem? = nil
+
+    /// 核对分季位置和跨服比较必须使用同一份实际观看记录，不能用媒体库推荐的未看文件替代。
+    var watched: ServerMediaItem? { upNext?.resumes == true ? upNext?.episode : lastWatched }
   }
 
   /// 读详情页这部剧在可播放服务器上的集和观看记录，第一台找到这部剧的为准。调用方已经等过进度写回并复核了门禁。
@@ -356,9 +359,15 @@ final class EpisodeResolver {
       }
       return record.episode
     })
+    // 集卡片和提交试看前的强制复查使用同一判断。已有播放候选不受其他文件核对失败的影响。
+    let trialStatus = lookups.lazy.compactMap { lookup -> EpisodeAvailability? in
+      guard case .loaded(let index) = lookup else { return nil }
+      return index.unresolvedTrialStatus
+    }.first
     let availability = episodes.map { episode in
       let live = EpisodeAvailability.resolve(episode, lookups: lookups)
-      guard forDisplay, let id = episode.tmdbEpisodeID else { return live }
+      let checked = live.allowsTrial ? (trialStatus ?? live) : live
+      guard forDisplay, let id = episode.tmdbEpisodeID else { return checked }
       if let searching, !live.isPlayable || waiting.contains(id) {
         return .checking(server: searching.name, files: 0)
       }
@@ -374,7 +383,7 @@ final class EpisodeResolver {
       for case .loaded(let index) in lookups where index.cachedEpisodeIDs.contains(id) {
         return .cached(server: index.serverName, checking: index.usesHistoryPreview)
       }
-      return live
+      return checked
     }
     guard forDisplay else {
       return EpisodePlaybackLookup(availability: availability, serverRuntimeSeconds: episodes.map { _ in nil })
@@ -811,10 +820,7 @@ final class EpisodeResolver {
     let snapshot: SeriesSnapshot?
     let lookup: ServerEpisodeLookup?
 
-    var watched: ServerMediaItem? {
-      guard let progress = snapshot?.progress else { return nil }
-      return progress.upNext?.resumes == true ? progress.upNext?.episode : progress.lastWatched
-    }
+    var watched: ServerMediaItem? { snapshot?.progress.watched }
 
     // 只有同一轮核实了身份，观看记录才可以改变另一台服务器上已经确定的集号。
     var reliable: Bool {
@@ -885,6 +891,7 @@ final class EpisodeResolver {
     let progressRead = reporter.progressRead
     var lookups = servers.map(Self.timedOut).map(Optional.some)
     var winner: (result: SeriesResult, index: Int)?
+    var serversWithHistory = Set<String>()
     var sameEpisodeResumes: [Int: (progress: SeriesProgress, rank: (Int, Int, Int))] = [:]
     var published: (progress: SeriesProgress, server: String)?
     var currentDecision: SeriesContinuationRead?
@@ -913,8 +920,9 @@ final class EpisodeResolver {
         guard let snapshot = try await self.seriesSnapshot(
           context, on: server, in: catalog, progressRead: progressRead, forceRefresh: forceRefresh, last: last)
         else { return SeriesResult(snapshot: nil, lookup: nil) }
+        if snapshot.progress.watched != nil { serversWithHistory.insert(server.name) }
         let lookup = try await self.episodeLookup(
-          context, on: server, from: snapshot.series, refresh: refresh, reads: reads)
+          context, from: snapshot, refresh: refresh, reads: reads)
         return SeriesResult(snapshot: snapshot, lookup: lookup)
       } catch {
         try PlaybackServerPool.rethrowIfInterrupted(error)
@@ -952,7 +960,11 @@ final class EpisodeResolver {
         guard covered.isEmpty, resume == nil || resume?.id == winner.watched?.id else { return false }
         episode = target
       case .start(let target, let season):
-        guard season.first == target else { return false }
+        // 按播放会锁定当前选择。已读到观看记录时，等它的文件核对完再发布未看副本的首集。
+        // 未返回观看记录的慢服务器仍不阻塞起播。
+        guard season.first == target,
+          snapshot.remembered || winner.watched != nil || pending.isDisjoint(with: serversWithHistory)
+        else { return false }
         episode = target
       default: return false
       }
@@ -1058,23 +1070,18 @@ final class EpisodeResolver {
         choice = try await choose(progress, loaded, provisional)
       }
     }
-    var originalFile: EpisodeFileJudgement?
-    if !provisional, case .playServerFile(let file, let resumes, nil) = choice,
+    // 观看记录已在选服前核对。仅剩媒体库推荐的未看文件可能还没有目标集。
+    if !provisional, case .playServerFile(let file, false, nil) = choice,
       let offset = loaded.firstIndex(where: { $0.serverName == snapshot.server.name }),
-      case .loaded(let native) = loaded[offset], native.unplacedFiles.contains(where: { $0.id == file.id }),
-      let recovered: ServerEpisodeIndex = await PlaybackMetadataLookup.withinTimeout(PlaybackMetadataLookup.timeout, {
-        // 这里从观看记录的文件反查对应集，尚无目标单集 ID。
-        try? await self.recover(native, context: context, round: round, reads: reads, seeking: [])
-      }), let target = recovered.recoveredJudgement(for: file), target.recovery?.verified == true {
+      case .loaded(let native) = loaded[offset],
+      let recovered = await recoveringPosition(of: file, in: native, context: context, round: round, reads: reads) {
       var updated = loaded
-      updated[offset] = .loaded(recovered)
+      updated[offset] = .loaded(recovered.index)
       let proposal = try await choose(progress, updated, false)
       if case .play(let episode, _, let resume, _) = proposal,
-        resume == nil || resume?.id == file.id, episode.tmdbEpisodeID == target.tmdbEpisodeID {
+        resume == nil || resume?.id == file.id, episode.tmdbEpisodeID == recovered.id {
         loaded = updated
         choice = proposal
-        // 只有本人实际看到一半的文件才允许退回按原文件续播。完播后的下一集必须按目标集复核。
-        if resumes { originalFile = target }
       }
     }
     try scope.check()
@@ -1100,6 +1107,14 @@ final class EpisodeResolver {
         loaded = fallback
         choice = try await choose(progress, loaded, false)
       }
+    }
+    // 只有本人实际看到一半的文件才允许退回原文件续播。完播后的下一集必须按目标集复核。
+    var originalFile: EpisodeFileJudgement?
+    if let next = progress.upNext, next.resumes, case .play(let episode, _, let resume?, _) = choice,
+      resume.id == next.episode.id,
+      case .loaded(let index) = loaded.first(where: { $0.serverName == progress.serverName }),
+      let target = index.recoveredJudgement(for: resume), target.tmdbEpisodeID == episode.tmdbEpisodeID {
+      originalFile = target
     }
     let destinations = Dictionary(catalog.playable.map { ($0.name, $0.destination) }, uniquingKeysWith: { first, _ in first })
     return SeriesContinuationRead(
@@ -1151,7 +1166,7 @@ final class EpisodeResolver {
     @MainActor @Sendable
     func lookup(_ server: PlaybackServer, partial: PartialIndex? = nil) async throws -> ServerEpisodeLookup {
       if let snapshot, snapshot.server == server, let reads {
-        return try await self.episodeLookup(context, on: server, from: snapshot.series, refresh: round, reads: reads)
+        return try await self.episodeLookup(context, from: snapshot, refresh: round, reads: reads)
       }
       return try await self.episodeLookup(
         context, on: server, policy: catalog.itemIDPolicy(on: server.name, for: context),
@@ -1364,21 +1379,45 @@ final class EpisodeResolver {
 
   /// 按已经读到的这批集建一台服务器的集索引（见 `seriesContinuation`）。
   private func episodeLookup(
-    _ context: EpisodePlaybackContext, on server: PlaybackServer, from series: SeriesRead,
-    refresh: RefreshRound?, reads: MoviePilotReads
+    _ context: EpisodePlaybackContext, from snapshot: SeriesSnapshot,
+    refresh: RefreshRound, reads: MoviePilotReads
   ) async throws -> ServerEpisodeLookup {
+    let server = snapshot.server, series = snapshot.series
     do {
       let index = try await serverPool.withConnection(to: server) { connection in
         try await Self.loadEpisodeIndex(
           series, on: connection, reads: reads,
           sources: self.episodeSources(context, series: series, on: connection, refresh: refresh, reads: reads))
       }
-      return .loaded(index.forDisplay(group: context.episodeGroup))
+      let native = index.forDisplay(group: context.episodeGroup)
+      // 原生排序里的最后一集可能只是当前编排的中间一集。先找到观看位置，再比较各服进度和计算下一集。
+      if let watched = snapshot.progress.watched,
+        let recovered = await recoveringPosition(of: watched, in: native, context: context, round: refresh, reads: reads) {
+        return .loaded(recovered.index)
+      }
+      try scope.check()
+      return .loaded(native)
     } catch {
       try PlaybackServerPool.rethrowIfInterrupted(error)
       try scope.check()
       return .failed(server: server.name, message: PlaybackError.message(for: error))
     }
+  }
+
+  /// 用本人清单里的文件反查位置。只补这份文件，其他集仍先走原生匹配和按季补查。
+  private func recoveringPosition(
+    of file: ServerMediaItem, in native: ServerEpisodeIndex, context: EpisodePlaybackContext,
+    round: RefreshRound, reads: MoviePilotReads
+  ) async -> (index: ServerEpisodeIndex, id: Int)? {
+    guard native.recoveryInputs.contains(where: { $0.item.id == file.id }),
+      let recovered: ServerEpisodeIndex = await PlaybackMetadataLookup.withinTimeout(PlaybackMetadataLookup.timeout, {
+        try? await self.recover(native, context: context, round: round, reads: reads, seeking: [])
+      }), let target = recovered.recoveredJudgement(for: file), target.recovery?.verified == true,
+      let id = target.tmdbEpisodeID, let candidate = recovered.uncertain[id]?.first(where: { $0.item.id == file.id })
+    else { return nil }
+    var result = native
+    result.addRecovered([candidate], for: id, evidence: recovered.recoveryEvidence)
+    return (result, id)
   }
 
   /// 一轮强制重读（详情页重试、起播时重读过时的服务器、播完重读当前服务器）。各台服务器的集索引都重读；
