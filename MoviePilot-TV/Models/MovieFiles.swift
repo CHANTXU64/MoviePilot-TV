@@ -116,13 +116,10 @@ struct MoviePlayDecision: Equatable {
 nonisolated struct MovieFileOption: Equatable, Sendable, Identifiable {
   var file: MovieFile
   var details: EpisodeFileDetails?
-  var playbackRestriction: String?
   var isReadingDetails = false
-  var requiresSourceCheck = false
   var id: ServerFileRef { file.id }
   var canChangePreference: Bool {
-    file.memoryOwner != nil && (file.isPreferred ||
-      (!isReadingDetails && playbackRestriction == nil && (!requiresSourceCheck || details != nil)))
+    file.memoryOwner != nil && (file.isPreferred || !isReadingDetails)
   }
 }
 

@@ -216,12 +216,12 @@ final class MovieFilesTests: XCTestCase {
     XCTAssertTrue(panel.offersRetry)
   }
 
-  func testMoviePanelRechecksProxySourceAndReloadsEditedPreference() throws {
+  func testMoviePanelWaitsForDetailsAndReloadsEditedPreference() throws {
     var panel = MoviePlaybackPanel()
-    let first = MovieFileOption(file: file("a"), details: nil, requiresSourceCheck: true)
+    let first = MovieFileOption(file: file("a"), details: nil, isReadingDetails: true)
     let second = MovieFileOption(file: file("b"), details: nil)
     panel.load(list([first, second]), partial: true)
-    XCTAssertFalse(panel.canConfirmPreference(first, previous: nil), "未查到来源数量时不能把中转受限的文件设为首选")
+    XCTAssertFalse(panel.canConfirmPreference(first, previous: nil), "读取版本期间先不更改首选")
     panel.choose(second.file)
     panel.setPreferred(second.file, enabled: true)
     panel.load(list([first, second]), partial: true)

@@ -26,7 +26,7 @@ struct InAppPlaybackScreen: View {
         coordinator.session == nil || mediaSession?.isWaitingForFirstFrame != false
       {
         PlaybackLoadingScreen(
-          showsIndicator: coordinator.bindingConfirmation == nil && coordinator.failure == nil,
+          showsIndicator: coordinator.failure == nil,
           message: mediaSession?.enginePlayer.startupMessage ?? AetherPlayer.preparingMessage,
           failureMessage: coordinator.resolvingFailureMessage)
           .focusable()
@@ -34,7 +34,7 @@ struct InAppPlaybackScreen: View {
           .focused($isLoadingFocused)
           .onAppear { isLoadingFocused = true }
           .onExitCommand {
-            guard coordinator.bindingConfirmation == nil, coordinator.failure == nil else { return }
+            guard coordinator.failure == nil else { return }
             if let mediaSession, coordinator.session === mediaSession.session {
               mediaSession.stop()
             } else {

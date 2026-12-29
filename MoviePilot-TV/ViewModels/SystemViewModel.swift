@@ -208,7 +208,7 @@ class SystemViewModel: ObservableObject {
     didSet { PlaybackPreferences.setLosslessSurroundAudio(losslessSurroundAudio) }
   }
 
-  /// 不直连媒体服务器，全部经 MoviePilot 中转播放（见 `PlaybackPreferences.moviePilotOnly`）。
+  /// 跳过 Emby 专用连接，统一由 MoviePilot 提供播放信息。
   @Published var moviePilotOnly: Bool = PlaybackPreferences.moviePilotOnly {
     didSet {
       guard moviePilotOnly != oldValue else { return }

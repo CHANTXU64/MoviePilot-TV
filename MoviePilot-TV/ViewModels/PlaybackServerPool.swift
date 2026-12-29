@@ -734,7 +734,7 @@ final class PlaybackServerPool {
     return catalog
   }
 
-  /// `moviePilotOnly` 是设置里的「只使用 MoviePilot 播放」。后端不支持经 MP 播放时不生效，避免直连的服务器变成不能播。
+  /// 开关只决定由谁提供播放信息。经 MP 接入后，所有服务器共用同一套播放地址选择规则。
   private static func availability(
     for server: MediaServerConf, version: BackendVersion, moviePilotOnly: Bool
   ) -> PlaybackServer.Availability {
@@ -742,7 +742,7 @@ final class PlaybackServerPool {
     guard server.type.nilIfBlank != nil else { return .unavailable(.unsupportedType) }
     let direct = MediaServerAdapters.supportsDirectConnection(type: server.type)
     let viaMoviePilot = version.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion)
-    if viaMoviePilot && moviePilotOnly { return .proxyOnly }
+    if viaMoviePilot && moviePilotOnly { return .available(.moviePilot) }
     if direct, let config = server.config, config.apiKey != nil,
       !config.candidateBaseURLs.isEmpty {
       return .available(.embyDirect)
@@ -1135,11 +1135,9 @@ nonisolated struct PlaybackServer: Equatable, Sendable {
 
   fileprivate nonisolated enum Availability: Equatable, Sendable {
     case available(Access)
-    case proxyOnly
     case unavailable(UnavailableReason)
 
     var access: Access? {
-      if self == .proxyOnly { return .moviePilot }
       if case .available(let access) = self { return access }
       return nil
     }
@@ -1159,17 +1157,11 @@ nonisolated struct PlaybackServer: Equatable, Sendable {
   fileprivate let availability: Availability
 
   var access: Access? { availability.access }
-  var proxyOnly: Bool { availability == .proxyOnly }
   static let localName = "MoviePilot Local"
   static func isMoviePilotLocal(name: String, type: String) -> Bool {
     name == localName && type.lowercased() == "local"
   }
   var isMoviePilotLocal: Bool { Self.isMoviePilotLocal(name: name, type: type) }
-
-  func playbackRestriction(sourceCount: Int) -> String? {
-    guard proxyOnly, !isMoviePilotLocal, sourceCount > 1 else { return nil }
-    return "影片有多个版本，MoviePilot 中转无法确认所选版本。请在 设置 > 关于 > 高级 关闭「只使用 MoviePilot 播放」。"
-  }
 
   /// 编号格式由媒体服务器类型决定，和连接方式无关。
   func playbackItemID(_ id: String) -> String {

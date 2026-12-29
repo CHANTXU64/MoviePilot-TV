@@ -116,9 +116,17 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   }
 
   var usesUserData: Bool { account?.usesUserData ?? true }
+
+  static func bindingNotice(server: String, savesProgress: Bool) -> String {
+    let progress = savesProgress ? "观看进度照常保存" : "本次不保存观看进度"
+    return "「\(server)」账号绑定已失效，\(progress)。请在 MoviePilot 网页重新绑定"
+  }
+
   private var progressNotice: String? {
     guard !usesUserData else { return nil }
-    if account?.binding?.status == .invalid { return "本次不保存观看进度" }
+    if account?.binding?.status == .invalid {
+      return Self.bindingNotice(server: serverName, savesProgress: false)
+    }
     return "无法确认 Emby 用户，本次不保存观看进度"
   }
 
