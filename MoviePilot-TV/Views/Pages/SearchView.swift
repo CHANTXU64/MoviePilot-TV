@@ -38,7 +38,7 @@ struct SearchView: View {
     let selection =
       topShelfManager.selection
       ?? TopShelfSelectionPolicy.resolve(saved: nil, shelves: RecommendViewModel.allShelves)
-    guard let selection else { return nil }
+    guard let selection, apiService.accessPolicy.canPublish(selection) else { return nil }
     return SearchTrendingModel.Request(
       shelfID: selection.id,
       title: selection.title,
@@ -839,6 +839,7 @@ struct ResultRow: View {
               posterFallbackUrl: item.imageURLs(using: apiService).posterFallback,
               typeText: item.displayTypeText,
               ratingText: item.vote_average.map { String(format: "%.1f", $0) },
+              libraryQuery: MediaStatusQuery(item),
               bottomLeftText: nil,
               bottomLeftSecondaryText: nil,
               source: MediaSource.from(mediaInfo: item),
@@ -1096,6 +1097,7 @@ private struct BestResultRow: View {
               posterUrl: media.imageURLs(using: apiService).poster,
               posterFallbackUrl: media.imageURLs(using: apiService).posterFallback,
               subtitle: subtitle,
+              libraryQuery: MediaStatusQuery(media),
               loadsImage: loadsImage,
               action: {
                 if let share = media.subscribeShare {

@@ -36,8 +36,13 @@ nonisolated enum AccountPreferenceID: String, Hashable, CaseIterable {
   case hardFilterRuleID
   case softFilterRuleID
   case trackSettings
+  case skipIntro, playNextAtCredits, seriesSkipMemory
   case trackMemory
   case playbackVersionMemory
+  case episodeFileMemory
+  case movieFileMemory
+  case lastPlayedMovieFiles
+  case lastPlayedSeriesServers
   case recommendVisibility
   case recommendOrder
   case exploreVisibility
@@ -54,6 +59,7 @@ nonisolated enum AccountPreferenceID: String, Hashable, CaseIterable {
   case topShelfExploration
   case autoSearchNewSubscriptions
   case focusEmphasis
+  case simplifySingleSeason
   case doubanComments
   case doubanRecommendations
   /// 用户点过“继续使用”的账号权限提示，保存当时缺少的权限。
@@ -64,7 +70,7 @@ nonisolated enum AccountPreferenceID: String, Hashable, CaseIterable {
     .exploreVisibility: "MP_EXPLORE_VISIBILITY", .exploreOrder: "MP_EXPLORE_ORDER",
     .exploreDefault: "MP_EXPLORE_DEFAULT", .topShelfSelection: "MP_TOP_SHELF_SELECTION",
     .topShelfDisabled: "MP_TOP_SHELF_DISABLED", .topShelfExploration: "MP_TOP_SHELF_EXPLORATION",
-    .autoSearchNewSubscriptions: "autoSearchNewSubscriptions", .focusEmphasis: "focusEmphasisEnabled",
+    .autoSearchNewSubscriptions: "autoSearchNewSubscriptions",
     .doubanComments: "detailDoubanComments", .doubanRecommendations: "detailDoubanRecommendations",
   ]
 
@@ -80,6 +86,8 @@ nonisolated enum AccountPreferenceID: String, Hashable, CaseIterable {
     case .trackSettings: "playback.trackSettings.\(profileKey)"
     case .trackMemory: "playback.trackMemory.\(profileKey)"
     case .playbackVersionMemory: "playback.versionMemory.\(profileKey)"
+    // 改为默认打开后换了键名，旧版存下的开关（含全局的 `focusEmphasisEnabled`）都不再读取。
+    case .focusEmphasis: "account.preference.focusEmphasis.v2.\(profileKey)"
     default: "account.preference.\(rawValue).\(profileKey)"
     }
   }
@@ -452,6 +460,23 @@ final class AccountDataScope {
     preferencePartitionID != nil
   }
 
+  /// 本人和管理员代查使用不同分区。待核实、权限撤回及管理员不可用时都不能从磁盘取得记录。
+  var transferPartition: String? {
+    guard let service = validService, service.session.canMaintainAccount,
+      let account = service.session.account else { return nil }
+    let source: String
+    if service.accessPolicy.canViewHistory { source = "member" }
+    else if let admin = service.adminSessionProxy?.transferPartition { source = admin }
+    else { return nil }
+    return LibraryRecognitionHistory.digest([account.key, source])
+  }
+
+  func transferRecords(for key: String) -> TransferRecordFiles? {
+    guard let partition = transferPartition, let profile = preferencePartitionID else { return nil }
+    let name = LibraryRecognitionHistory.digest([partition, key]).replacingOccurrences(of: "/", with: "_")
+    return store.playbackMemory.transferRecords(profile: profile, key: name)
+  }
+
   func playbackMemoryLossDates() -> [AccountPreferenceID: Date] {
     guard let profile = preferencePartitionID else { return [:] }
     return store.playbackMemory.lossDates(profile: profile)
@@ -659,16 +684,18 @@ final class AccountDataScope {
 
   /// `notifyPreferenceChange` 只给仓库内部的迁移用：迁移发生在读取路径里，通知会让订阅方立刻回读、
   /// 再触发一次迁移。其余写入保持默认，照常发布变更。
+  /// 只有明确清空播放记忆时才清除丢失日期。用户删除最后一条记录也仍按用户意图写入。
   @discardableResult
   func setData(
     _ data: Data?, for id: AccountPreferenceID, policy: AccountPreferenceWritePolicy = .userIntent,
-    notifyPreferenceChange: Bool = true
+    notifyPreferenceChange: Bool = true, clearLossHistory: Bool = false
   ) -> Bool {
     guard let (service, key) = resolvedPreferenceKey(for: id),
       allowsPreferenceWrite(policy, service: service)
     else { return false }
     if PlaybackMemoryFiles.fileKinds.contains(id) {
-      guard let profile = service.profileKey, store.playbackMemory.save(data, for: id, profile: profile, policy: policy)
+      guard let profile = service.profileKey,
+        store.playbackMemory.save(data, for: id, profile: profile, clearLossHistory: clearLossHistory)
       else { return false }
     } else if let data {
       store.defaults.set(data, forKey: key)

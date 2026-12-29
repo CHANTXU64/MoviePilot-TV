@@ -223,6 +223,7 @@ extension SystemSessionBehaviorTests {
       ServerMediaSource(id: "mkv", container: "mkv", versionLabel: "中字"),
     ]
     versionsA.remember("iso", for: file, series: series, in: sources)
+    XCTAssertTrue(SeriesSkipStore(accountData: service.accountData).setMode(.manual, for: series))
     let pendingClear = service.sessionSnapshot()
 
     login(2)
@@ -240,29 +241,33 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(versionsB.preference(for: file), .automatic)
     XCTAssertEqual(versionsB.preference(for: next, series: series, in: sources), .automatic)
     versionsB.remember("mkv", for: file, series: series, in: sources)
-    viewModel.clearPlaybackMemory(.versions, for: pendingClear)
+    XCTAssertTrue(SeriesSkipStore(accountData: service.accountData).setMode(.off, for: series))
+    viewModel.clearPlaybackMemory(for: pendingClear)
     XCTAssertEqual(versionsB.preference(for: file), .remembered("mkv"))
     XCTAssertEqual(versionsB.preference(for: next, series: series, in: sources), .remembered("mkv"))
-    viewModel.clearPlaybackMemory(.tracks, for: pendingClear)
+    XCTAssertEqual(try SeriesSkipStore(accountData: service.accountData).selection(for: series).mode, .off)
     XCTAssertEqual(b.memory(for: key).subtitle, .off)
     login(1)
     XCTAssertEqual(viewModel.trackSettings, TrackSettings(audio: .cantonese, subtitle: .traditional, mode: .forcedOnly))
-    viewModel.clearPlaybackMemory(.tracks, for: pendingClear)
+    viewModel.clearPlaybackMemory(for: pendingClear)
     XCTAssertEqual(a.memory(for: key).subtitle, .off, "A → B → A 后旧确认已失效")
-    viewModel.clearPlaybackMemory(.tracks, for: service.sessionSnapshot())
-    XCTAssertEqual(a.memory(for: key), TrackMemory())
-    viewModel.clearPlaybackMemory(.versions, for: pendingClear)
     XCTAssertEqual(versionsA.preference(for: file), .remembered("iso"))
     XCTAssertEqual(versionsA.preference(for: next, series: series, in: sources), .remembered("iso"))
-    a.remember(.subtitle(nil), for: key)
-    viewModel.clearPlaybackMemory(.versions, for: service.sessionSnapshot())
+    let skips = SeriesSkipStore(accountData: service.accountData)
+    XCTAssertEqual(try skips.selection(for: series).mode, .manual)
+    viewModel.clearPlaybackMemory(for: service.sessionSnapshot())
+    XCTAssertEqual(a.memory(for: key), TrackMemory())
     XCTAssertEqual(versionsA.preference(for: file), .automatic)
     XCTAssertEqual(versionsA.preference(for: next, series: series, in: sources), .automatic)
+    XCTAssertNil(try skips.selection(for: series).mode)
+    XCTAssertEqual(a.settings.mode, .forcedOnly)
+    XCTAssertEqual(a.settings.audio, .cantonese)
+    login(2)
+    defer { service.accountData.setData(nil, for: .seriesSkipMemory) }
     XCTAssertEqual(versionsB.preference(for: file), .remembered("mkv"))
     XCTAssertEqual(versionsB.preference(for: next, series: series, in: sources), .remembered("mkv"))
-    XCTAssertEqual(a.memory(for: key).subtitle, .off)
+    XCTAssertEqual(try SeriesSkipStore(accountData: service.accountData).selection(for: series).mode, .off)
     XCTAssertEqual(b.memory(for: key).subtitle, .off)
-    XCTAssertEqual(a.settings.mode, .forcedOnly)
   }
 
   func testAutomaticMemoryOptimizationFollowsPlaybackAvailableToCurrentSession() {
@@ -338,6 +343,29 @@ extension SystemSessionBehaviorTests {
     XCTAssertFalse(paths.contains("/api/v1/system/env"))
     XCTAssertTrue(paths.contains("/api/v1/system/global"))
     XCTAssertTrue(paths.contains("/api/v1/system/global/user"))
+  }
+
+  func testLiteEnvironmentOnlyChangesPresentedVersionAndRegistry() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SystemInfoURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SystemInfoURLProtocol.self) }
+    await SystemInfoURLProtocol.stub.reset()
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "https://system-info-tests.local"
+    service.tokenForTesting = "super-token"
+    service.currentUserForTesting = superUserToken()
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.10")
+    let model = SystemViewModel(apiService: service)
+    await SystemInfoURLProtocol.stub.setEnvironmentResponse(
+      Data(#"{"success":true,"data":{"VERSION":"v3.3.10","APP_EDITION":"lite"}}"#.utf8))
+    await model.loadSystemInfo()
+    XCTAssertEqual(model.backendVersionText, "Lite v3.3.10")
+    XCTAssertTrue(model.backendVersionStatusLine?.text.contains("Lite") == true)
+    XCTAssertEqual(model.latestCompatibleMoviePilotVersion, "Lite v3.4.0")
+    XCTAssertEqual(service.backendEdition, .standard)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0", APP_EDITION: "lite")
+    XCTAssertNil(model.backendVersionStatusLine)
+    XCTAssertEqual(model.backendVersionText, "Lite v3.4.0")
+    await SystemInfoURLProtocol.stub.reset()
   }
 
   func testLoadSystemInfoUsesSystemEnvBackendVersionForSuperUser() async throws {

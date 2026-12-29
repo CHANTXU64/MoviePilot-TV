@@ -3,6 +3,60 @@ import XCTest
 @testable import MoviePilot_TV
 
 final class OpenAPIContractOfflineTests: XCTestCase {
+  func testMediaStatusContractChecksBothObjectArraysAndTheirFields() throws {
+    let operation = try XCTUnwrap(TVAPIContractCatalog.operations.first { $0.operationID == "POST /media/status" })
+    func report(
+      bodyArray: Bool = true, responseArray: Bool = true, wrapped: Bool = false, missing: String = ""
+    ) throws -> OpenAPIContractReport {
+      func schema(_ fields: [String: String], array: Bool) -> JSONValue {
+        let properties = fields.filter { $0.key != missing }.mapValues { JSONValue.object(["type": .string($0)]) }
+        let item = JSONValue.object(["type": .string("object"), "properties": .object(properties)])
+        return array ? .object(["type": .string("array"), "items": item]) : item
+      }
+      let body = schema([
+        "media_id": "string", "media_source": "string", "mtype": "string",
+        "title": "string", "year": "string", "season": "integer",
+      ], array: bodyArray)
+      let response = schema(["item_id": "string", "server": "string", "subscribed": "boolean"], array: responseArray)
+      let envelope = JSONValue.object([
+        "type": .string("object"),
+        "properties": .object(["data": .object(["anyOf": .array([response, .object(["type": .string("null")])])])]),
+      ])
+      let document = try makeDocument(paths: [
+        "/api/v1/media/status": .object(["post": .object([
+          "requestBody": .object(["content": .object(["application/json": .object(["schema": body])])]),
+          "responses": successResponse(schema: wrapped ? envelope : response),
+        ])])
+      ])
+      return OpenAPIContractChecker.check(live: document, baseline: nil, catalog: [operation])
+    }
+    let valid = try report()
+    XCTAssertTrue(valid.failures.isEmpty, valid.formattedDescription)
+    XCTAssertTrue(try report(wrapped: true).failures.isEmpty)
+    XCTAssertTrue(try report(bodyArray: false).failures.contains { $0.kind == .bodyFieldTypeMismatch })
+    XCTAssertTrue(try report(responseArray: false).failures.contains { $0.kind == .responseStructureChanged })
+    XCTAssertTrue(try report(missing: "season").failures.contains { $0.kind == .undeclaredBodyField })
+    XCTAssertTrue(try report(missing: "server").failures.contains { $0.kind == .responseFieldMissing })
+  }
+
+  func testMediaStatusCatalogRequiresBatchSupportAndGatesServerName() throws {
+    for version in [nil, "dev", "v3.2.0", "v3.2.1", "v3.2.7", "v3.2.8", "v3.3.8"] {
+      let matches = TVAPIContractCatalog.operations(backendVersion: version).filter { $0.pathTemplate == "/media/status" }
+      guard let version, version != "dev", version != "v3.2.0" else {
+        XCTAssertTrue(matches.isEmpty)
+        continue
+      }
+      XCTAssertEqual(matches.count, 1)
+      let status = try XCTUnwrap(matches.first)
+      XCTAssertEqual(status.method, "POST")
+      XCTAssertEqual(Set(status.bodyFields.map(\.name)), ["media_source", "media_id", "title", "year", "season", "mtype"])
+      XCTAssertEqual(status.bodyFields.filter(\.alwaysSent).map(\.name), ["mtype"])
+      let expectsServer = ["v3.2.8", "v3.3.8"].contains(version)
+      XCTAssertEqual(status.dependedResponseFields.map(\.name), expectsServer
+        ? ["item_id", "subscribed", "server"] : ["item_id", "subscribed"])
+    }
+  }
+
   func testParsesRefAndNullableAnyOf() throws {
     let document = try makeDocument(
       paths: [
@@ -492,7 +546,7 @@ final class OpenAPIContractOfflineTests: XCTestCase {
     // 基线刷新是有意为之的摩擦：换基线时必须同时改这一处期望值，避免快照被悄悄替换。
     let baseline = try OpenAPIContractSupport.loadDocument("openapi-baseline.json")
     XCTAssertEqual(baseline.title, "MoviePilot")
-    XCTAssertEqual(baseline.version, "v3.3.9")
+    XCTAssertEqual(baseline.version, "v3.4.0")
     XCTAssertFalse(baseline.paths.isEmpty)
 
     let fork = try XCTUnwrap(
@@ -1491,6 +1545,21 @@ final class OpenAPIContractOfflineTests: XCTestCase {
     )
   }
 
+  func testLiteUsesItsOwnBaselineAndOnlyDropsAIRedoAndPlayServer() throws {
+    let baseline = try OpenAPIContractSupport.loadDocument("openapi-lite-baseline.json")
+    XCTAssertEqual(baseline.version, BackendCompatibilityRegistry.lite.latestVersion.description)
+    let lite = TVAPIContractCatalog.operations(backendVersion: baseline.version, edition: .lite)
+    let standard = TVAPIContractCatalog.operations(backendVersion: baseline.version)
+    let removed = Set(standard.map(\.operationID)).subtracting(lite.map(\.operationID))
+    XCTAssertEqual(removed, ["POST /history/transfer/{history_id}/ai-redo", "POST /history/transfer/ai-redo"])
+    XCTAssertEqual(lite.count, standard.count - 2)
+    let play = try XCTUnwrap(lite.first { $0.pathTemplate == "/mediaserver/play/{itemid}" })
+    XCTAssertEqual(play.parameters.map(\.name), ["itemid"])
+    let report = OpenAPIContractChecker.check(
+      live: baseline, baseline: baseline, catalog: lite, exceptions: try OpenAPIContractSupport.loadExceptions())
+    XCTAssertFalse(report.hasBlockingFindings, report.formattedDescription)
+  }
+
   func testUnchangedCommittedBaselineHasNoBlockingFindings() throws {
     let baseline = try OpenAPIContractSupport.loadDocument("openapi-baseline.json")
     let exceptions = try OpenAPIContractSupport.loadExceptions()
@@ -1723,7 +1792,7 @@ final class OpenAPIContractCatalogIntegrityTests: XCTestCase {
     ] {
       try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
     }
-    try Data().write(to: services.appendingPathComponent("APIService.swift"))
+    try Data(#"let path = "/media/unregistered_probe""#.utf8).write(to: services.appendingPathComponent("APIService.swift"))
     try Data(#"let path = "/contract-scan-probe/split-file/unregistered""#.utf8)
       .write(to: services.appendingPathComponent("Probe/APIService+Probe.swift"))
     try Data().write(to: viewModels.appendingPathComponent("ExploreViewModel.swift"))
@@ -1731,6 +1800,7 @@ final class OpenAPIContractCatalogIntegrityTests: XCTestCase {
     let gaps = TVAPIContractSourceScanner.coverageGaps(
       from: root.appendingPathComponent("MoviePilot-TV-Tests/OpenAPI/Probe.swift").path)
     let ids = gaps.filter { $0.kind == .sourceUnregistered }.map(\.operationID)
+    XCTAssertTrue(ids.contains("/media/unregistered_probe"), "静态路径不能由动态媒体详情路径顶替")
     XCTAssertTrue(ids.contains("/contract-scan-probe/split-file/unregistered"), "拆出的扩展文件没有被扫描：\(ids)")
     XCTAssertTrue(ids.contains { $0.hasSuffix("MoviePilot-TV/ViewModels/RecommendViewModel.swift") }, "读不到的源码要报缺口：\(ids)")
     XCTAssertFalse(ids.contains { $0.hasSuffix("ExploreViewModel.swift") }, "读得到的文件不该报缺口：\(ids)")

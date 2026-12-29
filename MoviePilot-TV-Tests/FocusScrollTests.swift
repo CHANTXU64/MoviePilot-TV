@@ -43,26 +43,26 @@ final class FocusScrollTests: XCTestCase {
     let scroll = FocusRowScroll()
     // SwiftUI 持有行为的值副本，焦点通知和系统滚动必须看到同一次请求。
     let behavior = scroll.behavior
-    scroll.behavior.prepare(center: 1258)
+    scroll.behavior.prepare(.center(1258))
     XCTAssertFalse(behavior.wasConsumed)
     XCTAssertEqual(behavior.takeOffset(viewportHeight: 960, contentHeight: 4400), 778)
     XCTAssertTrue(scroll.behavior.wasConsumed)
     XCTAssertNil(behavior.takeOffset(viewportHeight: 960, contentHeight: 4400))
-    scroll.behavior.prepare(center: 210)
+    scroll.behavior.prepare(.center(210))
     XCTAssertEqual(behavior.takeOffset(viewportHeight: 960, contentHeight: 4400), 0)
-    scroll.behavior.prepare(center: 4150)
+    scroll.behavior.prepare(.center(4150))
     XCTAssertEqual(behavior.takeOffset(viewportHeight: 960, contentHeight: 4400), 3440)
-    scroll.behavior.prepare(center: 550)
+    scroll.behavior.prepare(.center(550))
     XCTAssertEqual(behavior.takeOffset(viewportHeight: 960, contentHeight: 700), 0)
   }
 
   func testRapidFocusReversalReplacesNativeTargetAndExitDropsIt() {
     let scroll = FocusRowScroll()
     let behavior = scroll.behavior
-    scroll.behavior.prepare(center: 2010)
-    scroll.behavior.prepare(center: 1570)
+    scroll.behavior.prepare(.center(2010))
+    scroll.behavior.prepare(.center(1570))
     XCTAssertEqual(behavior.takeOffset(viewportHeight: 1080, contentHeight: 4100), 1030)
-    scroll.behavior.prepare(center: 2010)
+    scroll.behavior.prepare(.center(2010))
     scroll.cancel()
     XCTAssertNil(behavior.takeOffset(viewportHeight: 1080, contentHeight: 4100))
   }
@@ -70,41 +70,64 @@ final class FocusScrollTests: XCTestCase {
   func testSameRowMovePreservesOnlyAnAlreadyAppliedCenter() {
     let scroll = FocusRowScroll()
     let target = scroll.behavior
-    scroll.prepareMove(from: "grid", to: "grid", center: 920)
+    scroll.prepareMove(from: "grid", to: "grid", position: .center(920))
     XCTAssertNil(target.takeOffset(viewportHeight: 960, contentHeight: 4400))
     XCTAssertFalse(target.wasConsumed)
 
-    scroll.prepareMove(from: "grid", to: "shelf", center: 1500)
-    scroll.prepareMove(from: "shelf", to: "shelf", center: nil)
+    scroll.prepareMove(from: "grid", to: "shelf", position: .center(1500))
+    scroll.prepareMove(from: "shelf", to: "shelf", position: nil)
     XCTAssertNil(target.takeOffset(viewportHeight: 960, contentHeight: 4400))
     XCTAssertFalse(target.wasConsumed, "未执行的对齐仍需由页面补位")
 
-    scroll.prepareMove(from: "grid", to: "shelf", center: 1500)
+    scroll.prepareMove(from: "grid", to: "shelf", position: .center(1500))
     XCTAssertEqual(target.takeOffset(viewportHeight: 960, contentHeight: 4400), 1020)
-    scroll.prepareMove(from: "shelf", to: "shelf", center: nil)
+    scroll.prepareMove(from: "shelf", to: "shelf", position: nil)
     XCTAssertTrue(target.wasConsumed, "横向换卡不应再触发纵向补位")
-    scroll.prepareMove(from: "shelf", to: "first", center: nil)
+    scroll.prepareMove(from: "shelf", to: "first", position: nil)
     XCTAssertFalse(target.wasConsumed)
   }
 
   func testSameRowMoveRenewsOnlyTheAlreadyAppliedTarget() {
     let scroll = FocusRowScroll()
     let target = scroll.behavior
-    scroll.prepareMove(from: "a", to: "b", center: 1500)
+    scroll.prepareMove(from: "a", to: "b", position: .center(1500))
     XCTAssertEqual(target.takeOffset(viewportHeight: 960, contentHeight: 4400), 1020)
 
     // 下一轮主队列执行 move 之前，同行横移触发系统重算。保留搜索页的底边标记。
-    scroll.prepareMove(from: "b", to: "b", center: 1520, bottomMarkerHeight: 720)
+    scroll.prepareMove(from: "b", to: "b", position: .bottom(1520 + 720 / 2))
     XCTAssertTrue(target.wasConsumed)
     XCTAssertEqual(target.takeOffset(viewportHeight: 960, contentHeight: 4400), 920)
     XCTAssertNil(target.takeOffset(viewportHeight: 960, contentHeight: 4400))
-    scroll.prepareMove(from: "b", to: "b", center: 1550)
-    scroll.prepareMove(from: "b", to: "b", center: 1560)
+    scroll.prepareMove(from: "b", to: "b", position: .center(1550))
+    scroll.prepareMove(from: "b", to: "b", position: .center(1560))
     XCTAssertEqual(target.takeOffset(viewportHeight: 960, contentHeight: 4400), 1080)
-    scroll.prepareMove(from: "b", to: "b", center: 1560)
-    scroll.prepareMove(from: "b", to: "c", center: 1900)
+    scroll.prepareMove(from: "b", to: "b", position: .center(1560))
+    scroll.prepareMove(from: "b", to: "c", position: .center(1900))
     XCTAssertFalse(target.wasConsumed)
     XCTAssertEqual(target.takeOffset(viewportHeight: 960, contentHeight: 4400), 1420)
+  }
+
+  func testRowTargetsSurvivePreloadedCardsPastBothHorizontalEdges() async throws {
+    let model = RowMotionFixture()
+    let scroll = FocusRowScroll()
+    try await withWindow(RowMotionHost(model: model, scroll: scroll)) { _ in
+      try await wait { !model.midpoints.isEmpty }
+      @MainActor func card(_ row: Int, x: CGFloat) -> CGRect {
+        CGRect(x: x, y: model.center(of: row) - 40, width: 160, height: 80)
+      }
+      let left = card(2, x: -600)
+      let right = card(3, x: 2600)
+      let target = scroll.behavior
+      scroll.prepareTarget(from: left, to: right, vertical: true)
+      XCTAssertEqual(target.takeOffset(viewportHeight: 540, contentHeight: 2000), model.center(of: 3) - 270)
+      scroll.prepareTarget(from: right, to: card(3, x: 2800), vertical: false)
+      XCTAssertEqual(target.takeOffset(viewportHeight: 540, contentHeight: 2000), model.center(of: 3) - 270)
+      scroll.prepareTarget(from: right, to: left, vertical: true)
+      XCTAssertEqual(target.takeOffset(viewportHeight: 540, contentHeight: 2000), model.center(of: 2) - 270)
+      scroll.prepareTarget(from: left, to: card(-1, x: 0), vertical: true)
+      XCTAssertFalse(target.wasConsumed)
+      XCTAssertNil(target.takeOffset(viewportHeight: 540, contentHeight: 2000))
+    }
   }
 
   func testSameRowMoveWithoutRecalculationDoesNotStartAnotherScroll() async throws {
@@ -114,9 +137,9 @@ final class FocusScrollTests: XCTestCase {
       try await wait { !model.midpoints.isEmpty }
       let original = try XCTUnwrap(model.midpoints.last)
       let center = model.center(of: 6)
-      scroll.prepareMove(from: 5, to: 6, center: center)
+      scroll.prepareMove(from: 5, to: 6, position: .center(center))
       XCTAssertNotNil(scroll.behavior.takeOffset(viewportHeight: 540, contentHeight: 2000))
-      scroll.prepareMove(from: 6, to: 6, center: center)
+      scroll.prepareMove(from: 6, to: 6, position: .center(center))
       model.row = 6
       try await wait { model.applied == 6 }
       XCTAssertNil(scroll.behavior.takeOffset(viewportHeight: 540, contentHeight: 2000))
@@ -235,20 +258,24 @@ final class FocusScrollTests: XCTestCase {
       let model = SearchMotionFixture()
       try await withWindow(SearchMotionHost(model: model, inset: inset)) { window in
         try await wait { model.focus == 0 }
-        let initial = try XCTUnwrap(focusFrame(in: window))
+        // 系统先把按钮移入视口，下一轮主队列才会补齐居中。两段之间也可能暂时报告 idle。
+        @MainActor func waitForCenter(_ id: Int) async throws {
+          try await wait("目标 \(id)，留白 \(inset)，偏移 \(model.y)，焦点 \(String(describing: focusFrame(in: window)))") {
+            guard model.focus == id, !model.moving, let frame = focusFrame(in: window) else { return false }
+            return abs(frame.midY - window.bounds.midY) <= 1
+          }
+          await nextMainTurn()
+          XCTAssertEqual(model.focus, id)
+          XCTAssertEqual(try XCTUnwrap(focusFrame(in: window)).midY, window.bounds.midY, accuracy: 1)
+        }
         model.request = 6
-        try await wait { model.focus == 6 && !model.moving && model.y > 300 }
-        let reference = try XCTUnwrap(focusFrame(in: window))
-        XCTAssertEqual(reference.midY, window.bounds.midY, accuracy: 1, "搜索留白 \(inset)，偏移 \(model.y)")
+        try await waitForCenter(6)
         model.request = 0
         try await wait { model.focus == 0 && !model.moving && model.y <= 1 }
         model.request = 6
         try await wait { model.focus == 6 }
         model.request = 7
-        try await wait("顶部留白 \(inset)，单独换行 \(reference.midY)，横移后 \(focusFrame(in: window)?.midY ?? -1)，初始 \(initial.midY)") {
-          model.focus == 7 && !model.moving &&
-            abs((focusFrame(in: window)?.midY ?? -1) - reference.midY) < 1
-        }
+        try await waitForCenter(7)
       }
     }
   }
@@ -610,6 +637,20 @@ final class FocusScrollTests: XCTestCase {
     }
   }
 
+  func testPosterGridOnlyRedirectsFromCardsAboveTheGapInTheLastRow() {
+    func redirected(_ itemCount: Int) -> [Int] {
+      (0..<itemCount).filter {
+        GridLastRowRedirector.isAboveGap(index: $0, itemCount: itemCount, columnCount: 6)
+      }
+    }
+    XCTAssertEqual(redirected(14), [8, 9, 10, 11])
+    XCTAssertEqual(redirected(7), [1, 2, 3, 4, 5])
+    XCTAssertEqual(redirected(11), [5])
+    // 最后一排排满，或者只有一排。
+    XCTAssertEqual(redirected(12), [])
+    XCTAssertEqual(redirected(4), [])
+  }
+
   func testMediaLibraryCardCanFocusBeforeImageActivationAndRespectsRetention() async throws {
     let model = LibraryImageFixture()
     try await withWindow(LibraryImageHost(model: model)) { window in
@@ -826,6 +867,100 @@ final class FocusScrollTests: XCTestCase {
     }
   }
 
+  func testDetailSeasonEntryFinishesWithoutHeaderFocusCallback() async throws {
+    try await withSeasonEntry { model, window in
+      model.request = .play
+      try await wait { model.actual == .play }
+      model.enter = true
+      try await wait { model.actual == .seasons }
+      XCTAssertFalse(model.enter, "分季区获焦时应自行结束交接，不能等下一帧才停止请求")
+      let card = try XCTUnwrap(UIFocusSystem.focusSystem(for: window)?.focusedItem)
+      try await Task.sleep(for: .milliseconds(150))
+      XCTAssertTrue(UIFocusSystem.focusSystem(for: window)?.focusedItem === card)
+    }
+  }
+
+  func testDetailReturnsToHeroAfterSeasonSheetAndRapidPageReversals() async throws {
+    try await withSeasonEntry { model, window in
+      model.enter = true
+      try await wait("进入第二页，\(model.scrollTrace)") {
+        model.actual == .seasons && !model.moving && abs(model.y - 790) <= 1
+      }
+      model.sheet = true
+      try await wait { sheetOwnsFocus(in: window) }
+      XCTAssertFalse(model.seasons.isSeasonSubscribed(1))
+      model.seasons.seasonSubscriptions[1] = SeasonSubscriptionSummary(id: 1, season: 1, episodeGroup: nil)
+      model.seasons.subscribedSeasons.insert(1)
+      XCTAssertTrue(model.seasons.isSeasonSubscribed(1))
+      model.sheet = false
+      try await wait { window.rootViewController?.presentedViewController == nil && model.actual == .seasons }
+      model.request = .play
+      try await wait("关面板后返回头部，\(model.scrollTrace)") {
+        model.actual == .play && !model.moving && abs(model.y) <= 1
+      }
+      model.enter = true
+      try await wait { model.actual == .seasons && model.y > 1 && model.y < 789 }
+      model.request = .subscribe
+      try await wait("翻页中途反向后头部应置顶，\(model.scrollTrace)") {
+        model.actual == .subscribe && !model.moving && abs(model.y) <= 1
+      }
+      try await Task.sleep(for: .milliseconds(550))
+      XCTAssertEqual(model.y, 0, accuracy: 1)
+    }
+  }
+
+  func testDetailCentersNonFirstRowWhenEnteringFromHero() async throws {
+    try await withSeasonEntry { model, window in
+      // 首行插入期间占有布局但暂时不可聚焦，从 Hero 直接进入下一行。
+      model.disablesFirstRow = true
+      model.request = .credits
+      try await wait { model.actual == .credits && model.y > 0 }
+      try await assertDetailRowCentered(model, in: window)
+    }
+  }
+
+  func testDetailCentersNextRowDuringPageTransition() async throws {
+    try await withSeasonEntry { model, window in
+      model.enter = true
+      try await wait { model.actual == .seasons && model.y > 1 && model.y < 789 }
+      model.request = .credits
+      try await wait { model.actual == .credits }
+      try await assertDetailRowCentered(model, in: window)
+    }
+  }
+
+  private func assertDetailRowCentered(
+    _ model: SeasonEntryFixture, in window: UIWindow, file: StaticString = #filePath, line: UInt = #line
+  ) async throws {
+    // 页内标题和留白的动画独立于滚动，不能在两段动画中途取样。
+    try await Task.sleep(for: .milliseconds(550))
+    try await wait("等待翻页停稳，\(model.scrollTrace)", file: file, line: line) { !model.moving }
+    let frame = try XCTUnwrap(focusFrame(in: window), file: file, line: line)
+    XCTAssertEqual(model.actual, .credits, file: file, line: line)
+    XCTAssertEqual(frame.midY, window.bounds.midY, accuracy: 1,
+      "偏移 \(model.y)，\(model.scrollTrace)", file: file, line: line)
+  }
+
+  func testDetailRapidMovesKeepTheLatestRowWithinTheContentPage() async throws {
+    try await withSeasonEntry { model, window in
+      model.enter = true
+      try await wait { model.actual == .seasons && !model.moving && abs(model.y - 790) <= 1 }
+      model.request = .credits
+      try await wait { model.actual == .credits && model.y > 800 }
+      model.enter = true
+      try await wait("回到分季应该带回页顶，\(model.scrollTrace)") {
+        model.actual == .seasons && !model.moving && abs(model.y - 790) <= 1
+      }
+      model.request = nil
+      await nextMainTurn()
+      model.request = .credits
+      try await wait("下行应居中，\(model.scrollTrace)") {
+        guard let frame = focusFrame(in: window) else { return false }
+        return model.actual == .credits && !model.moving && abs(frame.midY - window.bounds.midY) <= 1
+      }
+    }
+  }
+
   func testDetailSeasonEntryDefersWhileContentIsDisabled() async throws {
     try await withSeasonEntry { model, _ in
       model.entryLoading = true
@@ -871,14 +1006,202 @@ final class FocusScrollTests: XCTestCase {
     }
   }
 
+  func testSeasonGridBottomRedirectReachesUnknownSeasonSeparatelyFromSpecials() async throws {
+    let api = APIService.isolatedTestingInstance()
+    let seasons = try JSONDecoder().decode([TmdbSeason].self,
+      from: Data(#"[{"season_number":1},{"season_number":0},{}]"#.utf8))
+    let model = SubscribeSeasonViewModel(
+      mediaInfo: MediaInfo(title: "分季网格", type: "电视剧", season_info: seasons), apiService: api)
+    let navigation = ImageNavigationCoordinator(apiService: api)
+    let content = SubscribeSeasonContentView(
+      viewModel: model, layout: .grid(navigation.rootLifecycle), loadsImages: false, allowsEpisodeGroupRequests: false)
+      .environmentObject(navigation)
+      .environmentObject(NotificationManager(manager: api.fixtureManager))
+      .environmentObject(api)
+    try await withWindow(content, makeWindow: { CardFocusWindow(windowScene: $0) }) { window in
+      let host = try XCTUnwrap(window as? CardFocusWindow)
+      let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: host))
+      let scroll = try XCTUnwrap(horizontalScroll(in: window, minWidth: 0))
+      let items = cardsInScroll(scroll).filter(\.canBecomeFocused)
+      let cards = items.filter { $0.frame.height > 200 }.sorted { $0.frame.midX < $1.frame.midX }
+      XCTAssertEqual(cards.count, 3, "\(items.map(\.frame))")
+      guard cards.count == 3 else { return }
+      let bottom = try XCTUnwrap(items.last { $0.frame.height == 1 })
+      for (target, expected) in [(cards[0], cards[0]), (cards[1], cards[1]), (bottom, cards[2])] {
+        host.target = target
+        system.requestFocusUpdate(to: host)
+        system.updateFocusIfNeeded()
+        host.target = nil
+        try await wait("焦点应落在 \(expected.frame)") { system.focusedItem === expected }
+      }
+    }
+  }
+
+  func testSeasonShelfRetriesAnInterruptedFocusWriteUnderModal() async throws {
+    try await withSeasonEntry { model, window in
+      let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+      let root = try XCTUnwrap(window.rootViewController)
+      // 模拟就绪检查刚刚通过、焦点请求提交时已被模态盖住。只让第一次写入赶上遮挡。
+      model.request = .play
+      try await wait { model.actual == .play }
+      model.keepsShelfEnabled = true
+      let modal = UIHostingController(rootView: Button("遮挡") {})
+      modal.modalPresentationStyle = .overFullScreen
+      root.present(modal, animated: false)
+      try await wait { sheetOwnsFocus(in: window) }
+      model.enter = true
+      try await wait { self.presentationProbe(in: root)?.isCheckingPresentation == true }
+      let action = try XCTUnwrap(presentationProbe(in: root))
+      let send = try XCTUnwrap(action.action)
+      send()
+      await nextMainTurn()
+      try await Task.sleep(for: .milliseconds(100))
+      XCTAssertTrue(sheetOwnsFocus(in: window))
+      XCTAssertTrue(model.enter)
+      modal.dismiss(animated: false)
+      try await wait("分季交接未结束") { !model.enter }
+      XCTAssertEqual(model.actual, .seasons, "解除遮挡后应重新进入季卡，\(model.scrollTrace)")
+      guard model.actual == .seasons else { return }
+      let landed = try XCTUnwrap(system.focusedItem)
+      try await wait { !model.moving && abs(model.y - 790) <= 1 }
+      XCTAssertTrue(system.focusedItem === landed)
+    }
+  }
+
+  func testDetailCancelsPendingSeasonEntryUnderModalAndAllowsAnotherPress() async throws {
+    let api = APIService.isolatedTestingInstance {
+      $0.protocolClasses = [FocusDetailURLProtocol.self]
+      return APIService.testingManager(configuration: $0).current
+    }
+    api.replaceSessionForTesting(baseURL: "https://focus-detail.invalid", token: "test",
+      currentUser: Token(access_token: "test", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: [UserPermissionKey.subscribe.rawValue: true], user_id: 302, user_name: "test", avatar: nil))
+    let seasons = try JSONDecoder().decode([TmdbSeason].self, from: Data(#"[{"season_number":1}]"#.utf8))
+    let media = MediaInfo(title: "详情分季交接", type: "电视剧", season_info: seasons)
+    let task = MediaPreloadTask(partialMedia: media, apiService: api)
+    task.fullDetail = media
+    task.isDetailReady = true
+    let shelf = SubscribeSeasonViewModel(mediaInfo: media, apiService: api)
+    shelf.isLoading = true
+    task.seasonViewModel = shelf
+    let navigation = ImageNavigationCoordinator(apiService: api)
+    var changes: [Bool] = []
+    var press: (() -> Void)?
+    var detail = MediaDetailView(apiService: api, detail: media, preloadTask: task,
+      isContentReady: .constant(true), routeID: UUID(), pageMediaID: media.id, imageLifecycle: navigation.rootLifecycle)
+    detail.seasonFocusChangedForTesting = { changes.append($0) }
+    let content = detail
+      .buttonStyle(FocusedButtonTrigger { press = $0 })
+      .environmentObject(navigation)
+      .environmentObject(NotificationManager(manager: api.fixtureManager))
+      .environmentObject(MediaActionHandler(apiService: api))
+      .environmentObject(api)
+    try await withWindow(content) { window in
+      let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+      let root = try XCTUnwrap(window.rootViewController)
+      try await wait { press != nil }
+      let hero = try XCTUnwrap(system.focusedItem)
+      try XCTUnwrap(press)()
+      try await wait("分季加载中应保留请求 \(changes)") { changes == [true] }
+      let modal = UIHostingController(rootView: Button("遮挡") {})
+      modal.modalPresentationStyle = .overFullScreen
+      root.present(modal, animated: false)
+      try await wait { sheetOwnsFocus(in: window) }
+      try await wait("离开订阅按钮应取消请求 \(changes)") { changes == [true, false] }
+      shelf.isLoading = false
+      task.isSeasonDataLoaded = true
+      await nextMainTurn()
+      XCTAssertTrue(sheetOwnsFocus(in: window))
+      modal.dismiss(animated: false)
+      try await wait { root.presentedViewController == nil && system.focusedItem === hero && press != nil }
+      try await Task.sleep(for: .milliseconds(550))
+      XCTAssertTrue(system.focusedItem === hero, "旧请求不应在关弹窗后抢焦")
+      try XCTUnwrap(press)()
+      try await wait("再次按下应进入季卡 \(changes)") {
+        guard let frame = focusFrame(in: window) else { return false }
+        return changes == [true, false, true, false] && system.focusedItem !== hero &&
+          frame.height > 200 && window.bounds.contains(frame)
+      }
+    }
+  }
+
+  func testDetailCanFocusEmptySeasonStatusFromCollapsedPreview() async throws {
+    try await withSeasonEntry(state: .empty) { model, window in
+      try await wait { model.collapsedHeight == 0 }
+      model.enter = true
+      try await wait("空态未获焦，\(model.scrollTrace)，\(String(describing: self.focusFrame(in: window)))") {
+        model.actual == .seasons && !model.enter && !model.moving && abs(model.y - 790) <= 1
+      }
+      try await Task.sleep(for: .milliseconds(550))
+      XCTAssertEqual(model.actual, .seasons, "\(model.scrollTrace)")
+      XCTAssertEqual(model.y, 790, accuracy: 1)
+      let frame = try XCTUnwrap(focusFrame(in: window))
+      XCTAssertTrue(window.bounds.contains(frame))
+      model.request = .play
+      try await wait { model.actual == .play && !model.moving && abs(model.y) <= 1 }
+      try await Task.sleep(for: .milliseconds(550))
+      XCTAssertEqual(model.actual, .play)
+      XCTAssertEqual(model.y, 0, accuracy: 1)
+    }
+  }
+
+  func testDetailCollapsedSeasonDoesNotRestartScrollOnRapidMoveToCredits() async throws {
+    for state in [SeasonContent.empty, .loading] {
+      try await withSeasonEntry(state: state) { model, window in
+        try await wait { model.collapsedHeight == 0 }
+        model.request = .episodes
+        try await wait { model.actual == .episodes && model.y > 1 && model.y < 789 }
+        model.request = .credits
+        try await wait { model.actual == .credits }
+        try await assertDetailRowCentered(model, in: window)
+        XCTAssertGreaterThan(try XCTUnwrap(model.seasonHeights.last), 0)
+        XCTAssertEqual(model.seasonHeights.count, 1, "\(state) 分季占位高度变化 \(model.seasonHeights)")
+        XCTAssertTrue(model.realignments.isEmpty, "\(state) 重复定位 \(model.realignments)，\(model.scrollTrace)")
+        XCTAssertEqual(model.scrollTos.filter { $0 == .row("credits") }.count,
+          model.nativeCreditsTarget ? 0 : 1, "\(model.scrollTos)，\(model.scrollTrace)")
+      }
+    }
+  }
+
+  func testDetailPlaceholderResizingKeepsFirstRowWithoutAnotherScrollTo() async throws {
+    try await withSeasonEntry(state: .empty) { model, _ in
+      model.request = .episodes
+      try await wait {
+        model.actual == .episodes && !model.moving && abs(model.y - 790) <= 1 && !model.seasonHeights.isEmpty
+      }
+      let before = model.scrollTos
+      let height = try XCTUnwrap(model.seasonHeights.last)
+      for increase: CGFloat in [80, 40] {
+        model.placeholderPadding = increase
+        try await wait { model.seasonHeights.last == height + increase }
+        await nextMainTurn()
+        XCTAssertEqual(model.actual, .episodes)
+        XCTAssertEqual(model.y, 790, accuracy: 1)
+        XCTAssertEqual(model.scrollTos, before, "\(model.scrollTrace)")
+      }
+      XCTAssertTrue(model.realignments.isEmpty)
+    }
+  }
+
+  private enum SeasonContent { case cards, empty, loading }
+
   private func withSeasonEntry(
+    state: SeasonContent = .cards,
     _ run: (SeasonEntryFixture, UIWindow) async throws -> Void
   ) async throws {
     let api = APIService.isolatedTestingInstance()
     let seasons = try JSONDecoder().decode([TmdbSeason].self, from: Data(
       #"[{"season_number":1,"name":"第一季"},{"season_number":2,"name":"第二季"}]"#.utf8))
     let model = SeasonEntryFixture(SubscribeSeasonViewModel(
-      mediaInfo: MediaInfo(title: "分季入口", type: "电视剧", season_info: seasons), apiService: api))
+      mediaInfo: MediaInfo(title: "分季入口", type: "电视剧", season_info: state == .cards ? seasons : []), apiService: api))
+    if state == .empty {
+      // 无媒体标识时季接口直接返回空列表，走完真实加载流程后才显示空态。
+      XCTAssertNil(model.seasons.mediaInfo.identity)
+      await model.seasons.loadData()
+      XCTAssertFalse(model.seasons.hasSeasonLoadError)
+      XCTAssertTrue(model.seasons.seasonInfos.isEmpty)
+    }
+    XCTAssertEqual(model.seasons.showsLoadingState, state == .loading)
     let content = SeasonEntryHost(model: model)
       .environmentObject(ImageNavigationCoordinator(apiService: api))
       .environmentObject(NotificationManager(manager: api.fixtureManager))
@@ -908,6 +1231,9 @@ final class FocusScrollTests: XCTestCase {
     let loading = DetailContentLayout(rows: rows, seasonHeight: 200)
     let loaded = DetailContentLayout(rows: rows, seasonHeight: 590)
     let empty = DetailContentLayout(rows: rows, seasonHeight: 200, seasonUnavailable: true)
+    let expanding = DetailContentLayout(rows: rows, seasonHeight: 100, seasonUnavailable: true)
+    XCTAssertNil(empty.realignment(from: expanding, focusedRow: "episodes"))
+    XCTAssertEqual(empty.realignment(from: expanding, focusedRow: "credits"), .row("credits"))
     XCTAssertEqual(loaded.realignment(from: loading, focusedRow: "episodes"), .row("episodes"))
     XCTAssertEqual(loading.realignment(from: loaded, focusedRow: "credits"), .row("credits"))
     XCTAssertNil(loaded.realignment(from: loading, focusedRow: "season"))
@@ -1463,7 +1789,9 @@ final class FocusScrollTests: XCTestCase {
       window.rootViewController = nil
       previous?.makeKey()
     }
-    try await wait { host.appeared && UIFocusSystem.focusSystem(for: window)?.focusedItem != nil }
+    // 新模拟器首次绘制可能同步编译图形管线，界面出现后再开始计焦点超时。
+    try await wait("测试窗口未完成首次显示", timeout: .seconds(45)) { host.appeared }
+    try await wait("测试窗口未取得初始焦点") { UIFocusSystem.focusSystem(for: window)?.focusedItem != nil }
     try await run(window)
   }
 
@@ -1900,18 +2228,83 @@ private struct DetailShelfHost: View {
   }
 }
 
+private final class FocusDetailURLProtocol: URLProtocol {
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+  override func startLoading() {
+    guard let url = request.url, let response = HTTPURLResponse(
+      url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])
+    else { return }
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: Data("[]".utf8))
+    client?.urlProtocolDidFinishLoading(self)
+  }
+  override func stopLoading() {}
+}
+
+/// 从当前获焦的原生按钮取得真实 action，不直接写详情页的请求状态。
+struct FocusedButtonTrigger: PrimitiveButtonStyle {
+  let capture: (@escaping () -> Void) -> Void
+  func makeBody(configuration: Configuration) -> some View {
+    Button { configuration.trigger() } label: {
+      configuration.label.background(TriggerReader(configuration: configuration, capture: capture))
+    }
+    .buttonStyle(.automatic)
+  }
+
+  private struct TriggerReader: View {
+    @Environment(\.isFocused) private var focused
+    let configuration: PrimitiveButtonStyleConfiguration
+    let capture: (@escaping () -> Void) -> Void
+    var body: some View {
+      Color.clear.onChange(of: focused, initial: true) { _, value in
+        if value { capture { configuration.trigger() } }
+      }
+    }
+  }
+}
+
 @MainActor
 private final class SeasonEntryFixture: ObservableObject {
   nonisolated deinit {}
-  enum Target { case subscribe, play, seasons, other }
+  enum Target {
+    case subscribe, play, seasons, episodes, credits
+
+    var row: String? {
+      switch self {
+      case .subscribe, .play: nil
+      case .seasons: "season"
+      case .episodes: "episodes"
+      case .credits: "credits"
+      }
+    }
+  }
+
   let seasons: SubscribeSeasonViewModel
   @Published var request: Target?
   @Published var enter = false
   @Published var entryLoading = false
+  @Published var keepsShelfEnabled = false
+  @Published var disablesFirstRow = false
+  @Published var sheet = false
+  @Published var placeholderPadding: CGFloat = 0
+  let rows = FocusRowScroll()
+  var scrollTos: [DetailScrollDestination] = []
+  var nativeCreditsTarget = false
+  var moving = false
+  var scrollTrace: [String] = []
+  var collapsedHeight: CGFloat?
+  var seasonHeights: [CGFloat] = []
+  var realignments: [DetailScrollDestination] = []
   var actual: Target?
   var y: CGFloat = 0
 
-  init(_ seasons: SubscribeSeasonViewModel) { self.seasons = seasons }
+  init(_ seasons: SubscribeSeasonViewModel) {
+    self.seasons = seasons
+    rows.onScrollToForTesting = { [weak self] id in
+      if let target = id.base as? DetailScrollDestination { self?.scrollTos.append(target) }
+    }
+  }
 }
 
 private struct SeasonEntryHost: View {
@@ -1919,10 +2312,24 @@ private struct SeasonEntryHost: View {
   @FocusState private var requested: SeasonEntryFixture.Target?
   @FocusState private var selected: SeasonEntryFixture.Target?
   @FocusState private var inContent: Bool
-  @State private var rows = FocusRowScroll()
+  @FocusState private var inHero: Bool
+  private var rows: FocusRowScroll { model.rows }
   @State private var showing = false
+  @State private var seasonHeight: CGFloat?
+
+  private var seasonShelf: some View {
+    SubscribeSeasonContentView(
+      viewModel: model.seasons, title: showing ? "分季订阅" : nil, loadsImages: false,
+      seasonEntry: $model.enter, allowsEpisodeGroupRequests: false)
+  }
 
   var body: some View {
+    let empty = model.seasons.seasonInfos.isEmpty
+    let layout = DetailContentLayout(
+      rows: empty ? ["season", "episodes", "credits"] : ["season", "credits"],
+      seasonHeight: seasonHeight, seasonUnavailable: empty && !model.enter && selected != .seasons)
+    let collapsed = !showing && layout.seasonUnavailable
+    let locksContent = !model.keepsShelfEnabled && !showing && selected != .subscribe && selected != .play
     ScrollViewReader { proxy in
       ScrollView {
         VStack(spacing: 0) {
@@ -1937,35 +2344,111 @@ private struct SeasonEntryHost: View {
           .padding(.bottom, 20)
           .frame(height: 790, alignment: .bottom)
           .focusSection()
-          VStack {
-            SubscribeSeasonContentView(
-              viewModel: model.seasons, title: showing ? "分季订阅" : nil, loadsImages: false,
-              seasonEntry: $model.enter, allowsEpisodeGroupRequests: false)
-              .focused($selected, equals: .seasons)
-            Button("其他内容") {}.focused($selected, equals: .other)
+          .focused($inHero)
+          .background { rows.pageMarker(DetailScrollDestination.hero) }
+          VStack(spacing: 30) {
+            if showing {
+              Text("分季入口")
+                .font(.title2.bold())
+                .padding(.bottom, 10)
+                .transition(.opacity)
+            }
+            VStack(spacing: collapsed ? 0 : 30) {
+              seasonShelf
+                .padding(.bottom, model.placeholderPadding)
+                .frame(height: collapsed ? 0 : nil)
+                .opacity(collapsed ? 0 : 1)
+                .disabled(collapsed || model.disablesFirstRow)
+                .accessibilityHidden(collapsed)
+                .rowInsertion()
+                .focused($selected, equals: .seasons)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                  if collapsed { model.collapsedHeight = height }
+                }
+                .onGeometryChange(for: CGFloat?.self) { [showing] geometry in
+                  showing ? geometry.size.height.rounded() : nil
+                } action: { height in
+                  if let height { model.seasonHeights.append(height) }
+                  seasonHeight = height
+                }
+              VStack(spacing: 30) {
+                if empty {
+                  Button("剧集") {}
+                    .focused($requested, equals: .episodes)
+                    .focused($selected, equals: .episodes)
+                    .frame(height: 320)
+                }
+                Button("演员") {}
+                  .focused($requested, equals: .credits)
+                  .focused($selected, equals: .credits)
+                  .frame(height: 320)
+                  .background { rows.pageRowMarker(DetailScrollDestination.row("credits")) }
+              }
+            }
+            .rowInsertionAnimation(RowInsertionKey(rows: Set(layout.rows)))
+            .onChange(of: layout) { old, new in
+              guard showing, inContent, let name = selected?.row,
+                let target = new.realignment(from: old, focusedRow: name) else { return }
+              model.realignments.append(target)
+              rows.schedule {
+                guard inContent, selected?.row == name else { return }
+                target.move(rows, proxy: proxy, firstRow: new.firstVisibleRow, reduceMotion: false)
+              }
+            }
           }
-          .disabled(model.entryLoading || (!showing && selected != .subscribe && selected != .play))
-          .frame(minHeight: 900, alignment: .top)
-          .id("contentTop")
+          .disabled(model.entryLoading || locksContent)
+          .padding(.top, showing ? 72 : 0)
+          .frame(minHeight: 1500, alignment: .top)
+          .background { rows.pageMarker(DetailScrollDestination.content) }
           .focused($inContent)
+          .animation(DetailScrollDestination.pageAnimation, value: showing)
         }
+        .trackingFocusPages(rows)
       }
       .scrollTargetBehavior(MediaDetailEntryScrollTarget(
         holdsHeroAtTop: !showing && !inContent, rows: rows.behavior))
-      .onChange(of: inContent) { _, focused in
-        if focused {
-          showing = true
-          proxy.scrollTo("contentTop", anchor: .top)
+      .onScrollPhaseChange { _, phase in
+        model.moving = phase.isScrolling
+        model.scrollTrace.append("\(phase) y=\(model.y)")
+        rows.phaseChanged(phase)
+      }
+      .onChange(of: inHero) { _, focused in
+        guard focused else { return }
+        showing = false
+        rows.schedule {
+          guard inHero else { return }
+          model.scrollTrace.append("头部 native=\(rows.behavior.wasConsumed)")
+          DetailScrollDestination.hero.move(rows, proxy: proxy, firstRow: "season", reduceMotion: false)
         }
       }
-      .onChange(of: selected, initial: true) { _, value in
+      .onChange(of: inContent) { _, focused in
+        guard focused, !showing else { return }
+        showing = true
+        rows.schedule {
+          guard inContent else { return }
+          model.scrollTrace.append("内容 native=\(rows.behavior.wasConsumed)")
+          let target: DetailScrollDestination = selected == .credits ? .row("credits") : .content
+          target.move(rows, proxy: proxy, firstRow: layout.firstVisibleRow, reduceMotion: false)
+        }
+      }
+      .onChange(of: selected, initial: true) { old, value in
+        model.scrollTrace.append("焦点 \(String(describing: value))")
         model.actual = value
-        if value != .subscribe { model.enter = false }
+        if old == .subscribe && value != .subscribe { model.enter = false }
+        if old?.row != nil, let row = value?.row {
+          rows.schedule {
+            guard inContent, selected == value else { return }
+            if value == .credits { model.nativeCreditsTarget = rows.behavior.wasConsumed }
+            model.scrollTrace.append("换行 \(row)")
+            DetailScrollDestination.row(row).move(rows, proxy: proxy, firstRow: layout.firstVisibleRow, reduceMotion: false)
+          }
+        }
       }
       .onChange(of: model.request) { _, value in requested = value }
       .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, y in model.y = y }
     }
     .frame(width: 1500, height: 840)
+    .sheet(isPresented: $model.sheet) { Button("订阅") {} }
   }
 }
 
@@ -2032,10 +2515,10 @@ private struct RowMotionHost: View {
           VStack(spacing: 0) {
             ForEach(0..<10, id: \.self) { index in
               Text("行 \(index)").frame(height: model.height)
-                .background { scroll.rowMarker(index) }
+                .background { scroll.pageRowMarker(index) }
             }
           }
-          .background(scroll.trackedContentMarker)
+          .trackingFocusPages(scroll)
         }
         .scrollTargetBehavior(scroll.behavior)
         .frame(height: 540)

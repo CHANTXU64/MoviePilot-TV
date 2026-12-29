@@ -253,13 +253,20 @@ final class AdminSessionProxy {
 
   func rejectConfiguration(named name: String) { failedConfigurations[name] = configurations[name] }
 
+  /// 只提供已核实代查账号的分区标识，管理员变更后不沿用原账号的整理记录。
+  var transferPartition: String? {
+    guard isReady, let account = login?.client.session.account else { return nil }
+    return LibraryRecognitionHistory.digest([account.key])
+  }
+
   func transferRecords(
-    query: String, tmdbID: Int, previous: TransferRecordQuery?, pageSize: Int, pageLimit: Int
-  ) async throws -> TransferRecordQuery {
+    queries: [String], tmdbID: Int, previous: [String: TransferRecordQuery],
+    pageSize: Int, budget: TransferRecordQuery.Budget, targets: Set<TransferRecordQuery.Target>, checkedCoverage: Set<String>
+  ) async throws -> TransferRecordQuery.Batch {
     guard member?.accessPolicy.canViewHistory == false, tmdbID > 0 else { throw CancellationError() }
     return try await use { api in
-      try await TransferRecordQuery.read(
-        query: query, tmdbID: tmdbID, previous: previous, pageSize: pageSize, pageLimit: pageLimit
+      try await TransferRecordQuery.readBatch(
+        queries: queries, tmdbID: tmdbID, previous: previous, pageSize: pageSize, budget: budget, targets: targets, checkedCoverage: checkedCoverage
       ) { title, page in
         try await api.fetchEpisodeMatchTransferRecords(title: title, page: page, count: pageSize)
       }

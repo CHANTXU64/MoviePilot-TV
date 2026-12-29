@@ -97,7 +97,7 @@ final class FeaturePermissionTests: XCTestCase {
       "subscribe.share": false, "manage.downloading": false, "manage.filemanager": false,
     ])
     let partial = service(limited)
-    XCTAssertEqual(ContentViewModel.visibleTabs(for: limited), [.home, .subscriptions, .explore, .search, .status, .system])
+    XCTAssertEqual(ContentViewModel.visibleTabs(for: limited), [.search, .home, .subscriptions, .explore, .status, .system])
     XCTAssertEqual(SearchViewModel(apiService: partial).availableSearchTypes, [.unified])
     XCTAssertTrue(partial.accessPolicy.canTransfer(fromHistory: true))
     XCTAssertFalse(partial.accessPolicy.canTransfer(fromHistory: false))
@@ -215,6 +215,165 @@ final class FeaturePermissionTests: XCTestCase {
     let full = AccessPolicy(user: user(), version: .unknown)
     XCTAssertTrue(SubscriptionCancelConfirmation.unresolvedMessage(for: movie, access: full).contains("订阅列表"))
     XCTAssertTrue(SubscriptionCancelConfirmation.unresolvedMessage(for: unknown, access: full).contains("联系管理员"))
+  }
+
+  func testSubscriptionTypePermissionsAt340ApplyToMenuSeasonTrialAndWrite() async throws {
+    let token = user(["subscribe.tv": false, "subscribe.calendar": false])
+    let series = MediaInfo(tmdb_id: 17, title: "剧", type: "电视剧")
+    for version in ["v3.3.10", "v3.4.0", "v3.4.0-1", "v3.5.0"] {
+      let api = service(token, version: version)
+      let legacy = version == "v3.3.10"
+      let handler = SubscriptionHandler(apiService: api)
+      handler.handleSubscribe(series, expectedSubscribed: false)
+      XCTAssertEqual(handler.tvSubscribeRequest != nil, legacy, version)
+      let seasons = SubscribeSeasonViewModel(mediaInfo: series, apiService: api)
+      seasons.prepareSubscription(seasonNumber: 1)
+      XCTAssertEqual(seasons.sheetSubscribe?.season, legacy ? 1 : nil, version)
+      XCTAssertEqual(api.accessPolicy.canSubscribe(to: "TV"), legacy)
+      XCTAssertTrue(api.accessPolicy.canSubscribe(to: "电影"))
+      XCTAssertTrue(api.accessPolicy.canViewShares)
+      XCTAssertEqual(EpisodeTrialAvailability.memberRestriction(api) == "当前账号没有订阅权限", !legacy)
+      let requirement = MutationRequirement.createSubscription("电视剧")
+      if legacy {
+        XCTAssertNoThrow(try requirement.validate(from: .unknown, to: api.backendVersion, user: token))
+      } else {
+        XCTAssertThrowsError(try requirement.validate(from: BackendVersion("v3.3.10"), to: api.backendVersion, user: token))
+        XCTAssertThrowsError(try MutationRequirement.episodeTrial.validate(from: .unknown, to: api.backendVersion, user: token))
+      }
+    }
+
+    let api = service(user(["subscribe.movie": false]), version: "v3.4.0")
+    let movie = MediaInfo(tmdb_id: 17, title: "电影", type: "电影")
+    let handler = SubscriptionHandler(apiService: api)
+    handler.handleSubscribe(movie, expectedSubscribed: false)
+    let draft = try JSONDecoder().decode(Subscribe.self, from: Data(#"{"name":"电影","type":"电影","media_source":"themoviedb","media_id":"17"}"#.utf8))
+    do {
+      _ = try await api.addSubscription(request: draft.addRequest)
+      XCTFail("电影权限已关闭")
+    } catch APIError.requestRejected(let reason) {
+      XCTAssertTrue(reason.contains("权限"))
+    }
+    XCTAssertNil(handler.editorRequest)
+    XCTAssertFalse(FeaturePermissionProtocol.requests.contains { $0.path.contains("/subscribe") })
+    XCTAssertTrue(api.accessPolicy.canSubscribe(to: "电视剧"))
+    XCTAssertFalse(AccessPolicy(user: token, version: .unknown).canSubscribe(to: "电视剧"))
+    XCTAssertTrue(service(user(["subscribe.tv": false], admin: true), version: "v3.4.0").accessPolicy.canSubscribe(to: "电视剧"))
+  }
+
+  func testMissingMediaTypeUsesMoviePermissionBeforeLookupAndCreation() async throws {
+    let api = service(user(["subscribe.movie": false]), version: "v3.4.0")
+    let media = MediaInfo(tmdb_id: 17, title: "未标注类型")
+    let handler = SubscriptionHandler(apiService: api)
+    let task = MediaPreloadTask(partialMedia: media, apiService: api)
+    let model = MediaDetailViewModel(detail: media, apiService: api)
+    model.preloadTask = task
+    defer { model.cancelForPop(); task.cancel() }
+
+    XCTAssertNil(media.type)
+    XCTAssertEqual(model.buildSubscribeRequest().type, "电影")
+    XCTAssertFalse(api.accessPolicy.canSubscribe(to: media.subscriptionRequestType))
+    handler.handleSubscribe(media, expectedSubscribed: false)
+    _ = await model.refreshSubscriptionStatus()
+    _ = await task.refreshDirectSubscription(for: media)
+    XCTAssertEqual(task.isSubscribed, false)
+    XCTAssertNil(handler.editorRequest)
+    XCTAssertFalse(FeaturePermissionProtocol.requests.contains { $0.path.contains("/subscribe") })
+
+    let unknown = MediaInfo(tmdb_id: 18, title: "其他类型", type: "未知")
+    XCTAssertEqual(unknown.subscriptionRequestType, "未知")
+    XCTAssertTrue(api.accessPolicy.canSubscribe(to: unknown.subscriptionRequestType))
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.10")
+    XCTAssertTrue(api.accessPolicy.canSubscribe(to: media.subscriptionRequestType))
+  }
+
+  func testColdDetailRevealsRelatedRowsIfSeasonAccessIsRevokedDuringLoading() async throws {
+    for revokeEarly in [true, false] {
+      let api = service(user(["subscribe.tv": false]), version: "v3.3.10", mode: "season")
+      let card = MediaInfo(tmdb_id: 124, title: "分季未完成", type: "电视剧")
+      let task = MediaPreloadTask(partialMedia: card, apiService: api)
+      let model = MediaDetailViewModel(detail: card, apiService: api)
+      model.preloadTask = task
+      defer {
+        FeaturePermissionProtocol.takePending()?.failRefresh()
+        model.cancelForPop()
+        task.cancel()
+      }
+      task.start()
+      let deadline = ContinuousClock.now + .seconds(3)
+      while !(task.isDetailReady && FeaturePermissionProtocol.waitingForResponse), ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      XCTAssertTrue(FeaturePermissionProtocol.waitingForResponse)
+      XCTAssertNotNil(task.seasonViewModel)
+      XCTAssertFalse(task.isSeasonDataLoaded)
+      model.applyFullDetail(try XCTUnwrap(task.fullDetail))
+      let updated = GlobalSettings(BACKEND_VERSION: "v3.4.0")
+      if revokeEarly { api.settingsForTesting = updated }
+      XCTAssertFalse(model.isFirstRowReady)
+      let relatedDeadline = ContinuousClock.now + .seconds(3)
+      while !model.isRelatedRowReady, ContinuousClock.now < relatedDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      XCTAssertTrue(model.isRelatedRowReady)
+      if !revokeEarly {
+        XCTAssertFalse(model.isFirstRowReady, "仍有分季权限时应继续等待")
+        api.settingsForTesting = updated
+      }
+      XCTAssertNil(task.seasonViewModel)
+      XCTAssertFalse(task.isSeasonDataLoaded)
+      XCTAssertTrue(MediaDetailLoadingCover.isReady(
+        fullDetailLoaded: task.fullDetail != nil, usesLoadingTransition: true, wasPreloaded: false,
+        detailReady: task.isDetailReady, contentReady: model.isFirstRowReady))
+    }
+  }
+
+  func testPopularUsesSharePermissionOnlySince340AndKeepsMediaResponse() async throws {
+    let selection = TopShelfSelection(exploration: ExploreConfiguration(source: .popular))
+    XCTAssertFalse(selection.isSubscriptionShare)
+    for token in [user(["subscribe.share": false]), user(categories: ["discovery": true])] {
+      let old = BackendVersion("v3.3.10")
+      XCTAssertTrue(AccessPolicy(user: token, version: old).canPublish(selection))
+      XCTAssertTrue(AccessPolicy(user: token, version: old.afterRefreshFailure).canPublish(selection))
+      for version in [old.pending, .unknown, BackendVersion("v3.4.0"), BackendVersion("v3.4.0-1")] {
+        let policy = AccessPolicy(user: token, version: version)
+        XCTAssertFalse(policy.canUseExploreSource(.popular))
+        XCTAssertFalse(policy.canPublish(selection))
+        XCTAssertTrue(policy.canPublish(TopShelfSelection(exploration: ExploreConfiguration(source: .themoviedb))))
+      }
+      let api = service(token, version: "v3.4.0")
+      do {
+        _ = try await api.fetchRecommend(path: selection.requestPath)
+        XCTFail("无分享权限不应请求热门订阅")
+      } catch is CancellationError {}
+    }
+    XCTAssertTrue(FeaturePermissionProtocol.requests.isEmpty)
+    for token in [user(), user(["subscribe.share": false], admin: true)] {
+      let api = service(token, version: "v3.4.0")
+      XCTAssertTrue(api.accessPolicy.canPublish(selection))
+      let items = try await api.fetchRecommend(path: selection.requestPath)
+      XCTAssertEqual(items.first?.tmdb_id, 7)
+    }
+  }
+
+  func testOperationPermissionsRequireCurrentCredentialAndWriteRecheck() throws {
+    let token = user(["subscribe.tv": false, "subscribe.calendar": false], categories: ["subscribe": true])
+    let old = BackendVersion("v3.3.10")
+    let write = MutationRequirement.createSubscription("电视剧")
+    XCTAssertTrue(write.requiresVersion(for: token))
+    XCTAssertFalse(MutationRequirement.createSubscription("电影").requiresVersion(for: token))
+    for version in [old.pending, BackendVersion("dev"), .unknown] {
+      let policy = AccessPolicy(user: token, version: version)
+      XCTAssertFalse(policy.canReadLatestMedia)
+      XCTAssertFalse(policy.canReadSubscriptionCalendar)
+      XCTAssertFalse(policy.canSubscribe(to: "电视剧"))
+      XCTAssertThrowsError(try write.validate(from: old, to: version, user: token))
+    }
+    let previous = AccessPolicy(user: token, version: old.afterRefreshFailure)
+    XCTAssertTrue(previous.canReadLatestMedia)
+    XCTAssertTrue(previous.canReadSubscriptionCalendar)
+    XCTAssertThrowsError(try write.validate(from: old, to: old.afterRefreshFailure, user: token))
+    XCTAssertNoThrow(try write.validate(from: old.pending, to: old, user: token))
+    XCTAssertNoThrow(try MutationRequirement.createSubscription("电影").validate(from: old, to: .unknown, user: token))
   }
 
   func testVersionBoundaries() {
@@ -852,6 +1011,7 @@ private final class FeaturePermissionProtocol: URLProtocol {
     let body: String
     switch path {
     case _ where url.pathComponents[1] == "denied": status = 403; body = "{}"
+    case "subscribe/popular": body = #"[{"tmdb_id":7,"type":"电影","title":"热门订阅"}]"#
     case "site":
       if url.pathComponents[1] == "reenter" || url.pathComponents[1] == "late"
         || (url.pathComponents[1] == "refresh" && Self.requests.count > 1)
@@ -897,6 +1057,11 @@ private final class FeaturePermissionProtocol: URLProtocol {
     case "rule/groups": body = #"{"success":true,"data":{"rule_groups":[{"name":"首选"}]}}"#
     case "subscribe": body = #"[{"id":1,"name":"电影","type":"电影"},{"id":2,"name":"剧集","type":"电视剧"}]"#
     case "search/title/stream": body = "data: {\"type\":\"done\"}\n\n"
+    case "media/124" where url.pathComponents[1] == "season":
+      body = #"{"tmdb_id":124,"title":"分季未完成","type":"电视剧","season_info":[{"season_number":1}]}"#
+    case "mediaserver/notexists" where url.pathComponents[1] == "season":
+      Self.lock.withLock { Self.pending = self }
+      return
     case "media/17": body = #"{"tmdb_id":17,"title":"订阅资料","type":"电影"}"#
     case let other where other.hasPrefix("search/subtitle/") || other.hasPrefix("discover/"): body = "[]"
     default: status = 404; body = "{}"

@@ -42,6 +42,20 @@ nonisolated extension SubtitleStylePreference {
   }
 }
 
+/// 播放器里的画面比例。
+nonisolated enum VideoScale: String, CaseIterable, Codable, Sendable {
+  case original, crop, stretch, fourByThree
+
+  var title: String {
+    switch self {
+    case .original: "原始比例"
+    case .crop: "裁切填满"
+    case .stretch: "拉伸填满"
+    case .fourByThree: "4:3"
+    }
+  }
+}
+
 nonisolated struct TrackSettings: Codable, Equatable, Sendable {
   enum Audio: String, CaseIterable, Codable, Sendable {
     case automatic = "自动", mandarin = "国语", cantonese = "粤语", english = "英语"
@@ -153,6 +167,8 @@ nonisolated struct TrackMemory: Codable, Equatable, Sendable {
   var subtitleOrdinal: Ordinal?
   /// 手动选过的文本样式。只在播放器里切换时写，账号默认样式仍是 `TrackSettings.subtitleStyle`。
   var subtitleStyle: SubtitleStylePreference?
+  /// 手动选过的画面比例，没选过时按原始比例。
+  var videoScale: VideoScale?
 }
 
 /// 账号随播放会话冻结。每次写入只更新手动选择的那一项，不把另一项的自动决策一起记下。
@@ -280,19 +296,19 @@ struct TrackMemoryStore {
   @discardableResult
   private func writeData(
     _ data: Data?, for id: AccountPreferenceID, policy: AccountPreferenceWritePolicy,
-    notifyPreferenceChange: Bool = true
+    notifyPreferenceChange: Bool = true, clearLossHistory: Bool = false
   ) -> Bool {
     switch storage {
     case .account(let scope):
       return scope.setData(
-        data, for: id, policy: policy, notifyPreferenceChange: notifyPreferenceChange)
+        data, for: id, policy: policy, notifyPreferenceChange: notifyPreferenceChange, clearLossHistory: clearLossHistory)
     case .disabled:
       return false
     #if TESTING
       case .standalone(let profile, let defaults):
         guard let profile else { return false }
         if id == .trackMemory {
-          return PlaybackMemoryFiles(defaults: defaults).save(data, for: id, profile: profile, policy: policy)
+          return PlaybackMemoryFiles(defaults: defaults).save(data, for: id, profile: profile, clearLossHistory: clearLossHistory)
         }
         let key = id.storageKey(profileKey: profile)
         if let data {
@@ -437,10 +453,15 @@ struct TrackMemoryStore {
     _ = access(key, serverKey: serverKey, change: .subtitleStyle(style))
   }
 
+  func rememberVideoScale(_ scale: VideoScale, for key: Key?, serverKey: Key? = nil) {
+    _ = access(key, serverKey: serverKey, change: .videoScale(scale))
+  }
+
   private enum Change {
     case audio(PlayerTrack?)
     case subtitle(PlayerTrack?)
     case subtitleStyle(SubtitleStylePreference)
+    case videoScale(VideoScale)
   }
 
   /// 读写共用身份解析。只认出服务器编号时沿用已有关联，补齐 TMDB 编号时合并旧记录；
@@ -461,7 +482,7 @@ struct TrackMemoryStore {
     if case .tmdb = key, let serverKey, case .server = serverKey {
       if let index = list.firstIndex(where: { $0.matches(serverKey) }) {
         if list[index].key == serverKey {
-          // 旧版可能分开存过两条。保留作品已有的手动选择，逐项补全缺失的音轨、字幕和文本样式。
+          // 旧版可能分开存过两条。保留作品已有的手动选择，逐项补全缺失的音轨、字幕、文本样式和画面比例。
           let local = list.remove(at: index).memory
           mergedAudio = SavedAudio(serverKey, local)
           if entry.memory.audio == nil {
@@ -474,6 +495,9 @@ struct TrackMemoryStore {
           }
           if entry.memory.subtitleStyle == nil {
             entry.memory.subtitleStyle = local.subtitleStyle
+          }
+          if entry.memory.videoScale == nil {
+            entry.memory.videoScale = local.videoScale
           }
         } else {
           // 服务器条目重新刮削到了另一部作品，只解除旧关联，不把旧作品的选择带过来。
@@ -493,6 +517,8 @@ struct TrackMemoryStore {
       entry.memory.subtitleOrdinal = track.flatMap { TrackMemory.Ordinal($0, in: tracks) }
     case .subtitleStyle(let style):
       entry.memory.subtitleStyle = style
+    case .videoScale(let scale):
+      entry.memory.videoScale = scale
     case nil: break
     }
     if entry.memory != TrackMemory() { list.append(entry) }
@@ -516,7 +542,7 @@ struct TrackMemoryStore {
 
   @discardableResult
   func clear() -> Bool {
-    guard writeData(nil, for: .trackMemory, policy: .userIntent) else { return false }
+    guard writeData(nil, for: .trackMemory, policy: .userIntent, clearLossHistory: true) else { return false }
     if case .account(let scope) = storage { scope.clearSkippedAudio() }
     return true
   }

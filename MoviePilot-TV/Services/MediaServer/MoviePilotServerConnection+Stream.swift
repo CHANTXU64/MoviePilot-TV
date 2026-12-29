@@ -5,6 +5,12 @@ extension MoviePilotServerConnection {
     var message = "无法确认所选版本"
   }
 
+  /// 外挂字幕的格式播放器放不放得了。片源的轨道列表和取流共用，列出来的才都能加载。
+  nonisolated static func canPlaySidecar(id: String, codec: String?) -> Bool {
+    !["smi", "sub", "idx"].contains((id as NSString).pathExtension.lowercased())
+      && !["smi", "sami", "sub", "dvd", "dvb", "xsub"].contains(TrackFeatures.codec(codec ?? ""))
+  }
+
   /// 将一次取流响应核对到选定的实际文件。这里决定哪些地址和附件可以交给播放器。
   @MainActor struct Stream {
     let info: MoviePilotStreamInfo
@@ -25,19 +31,16 @@ extension MoviePilotServerConnection {
       _ address: String, base: String, path: String, extra: [String: String] = [:]
     ) -> URL? {
       guard let url = routeURL(address),
-        var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+        let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
         parts.percentEncodedPath.hasSuffix("/api/v1/mediaserver/" + path)
       else { return nil }
-      let expected = extra.merging(["itemid": info.item_id, "server": target.name]) { _, value in value }
-      // Starlette 的 include_query_params 采用表单编码。先还原空格，保留 %2B 表示的加号。
-      parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%20")
-      guard let query = parts.queryItems, query.count == expected.count,
-        Set(query.map(\.name)).count == expected.count, query.allSatisfy({ expected[$0.name] == $0.value && $0.value != nil }),
-        let endpoint = try? relativeBackendEndpoint(path: "/mediaserver/" + path, params: expected),
-        let root = URL(string: base), let result = MediaServerBaseURL.resolve("/api/v1" + endpoint, under: root),
-        isMoviePilotAPIURL(result, baseURL: base)
-      else { return nil }
-      return result
+      var expected = extra.merging(["itemid": info.item_id, "server": target.name]) { _, value in value }
+      // 本地库的流、外挂和章节图均按实际文件授权。播放会话号只用于观看记录。
+      if target.isMoviePilotLocal {
+        guard let source = version.uniqueSourceID, source == info.media_source_id else { return nil }
+        expected["media_source_id"] = source
+      }
+      return MediaServerBaseURL.moviePilotResource(parts, path: path, expected: expected, base: base)
     }
 
     /// 只有上游实际取流地址可以独立指认文件。缺少文件编号的地址不提供身份依据。
@@ -76,22 +79,28 @@ extension MoviePilotServerConnection {
         let url: URL
         var headers: [String: String] = [:]
         var credentials: PlaybackRoute.CredentialFactory?
+        let kind: PlaybackRouteKind
         switch route.kind {
         case "mp_proxy":
-          // /stream 在上游 404/501 时也会退到条目本地文件，多版本不能借它证明目标。
-          guard !multi, !hls, route.requires_same_origin_auth == true else { return nil }
+          kind = .moviePilotProxy
+          // 外部服务的代理可能回退到其他文件。本地库会严格按 media_source_id 选版。
+          guard !multi || target.isMoviePilotLocal, !hls, route.requires_same_origin_auth == true else { return nil }
           var params: [String: String] = [:]
-          params["media_source_id"] = version.uniqueSourceID
-          params["play_session_id"] = info.play_session_id?.nilIfBlank
+          if !target.isMoviePilotLocal {
+            params["media_source_id"] = version.uniqueSourceID
+            params["play_session_id"] = info.play_session_id?.nilIfBlank
+          }
           guard let proxy = resource(route.url, base: base, path: "stream", extra: params) else { return nil }
           url = proxy
           credentials = { [scope = client.scope] in MoviePilotResourceCookieKeeper(scope: scope, url: proxy) }
         case "strm_direct", "server_lan", "server_wan":
-          guard route.requires_same_origin_auth != true, let direct = routeURL(route.url) else { return nil }
+          guard !target.isMoviePilotLocal, route.requires_same_origin_auth != true, let direct = routeURL(route.url) else { return nil }
           url = direct
           if route.kind == "strm_direct" {
+            kind = .strmDirect
             guard !target.proxyOnly, !multi, route.headers?.isEmpty != false else { return nil }
           } else {
+            kind = .mediaServer
             let match = sourceMatch(url)
             if multi {
               guard match == .matches else { return nil }
@@ -118,17 +127,17 @@ extension MoviePilotServerConnection {
         }
         guard seen.insert(url).inserted else { return nil }
         return PlaybackRoute(
-          payload: PlaybackPayload(media: .url(url), headers: headers),
-          makeCredentials: credentials, sourceDescription: sourceDescription(route.kind))
+          kind: kind, payload: PlaybackPayload(media: .url(url), headers: headers),
+          makeCredentials: credentials, sourceDescription: sourceDescription(kind))
       }
     }
 
     /// 只有代理路由经过 MoviePilot，其余由电视直接连到媒体服务器或 STRM 里写的地址。
-    private func sourceDescription(_ kind: String) -> String {
+    private func sourceDescription(_ kind: PlaybackRouteKind) -> String {
       switch kind {
-      case "mp_proxy": "经 MoviePilot 中转"
-      case "strm_direct": "STRM 直链"
-      default: "直连 \(type.capitalized)"
+      case .moviePilotProxy: "经 MoviePilot 中转"
+      case .strmDirect: "STRM 直链"
+      case .mediaServer: "直连 \(type.capitalized)"
       }
     }
 
@@ -146,16 +155,14 @@ extension MoviePilotServerConnection {
           // Plex 的 ms:plex:<流号> 直接引用服务器流，流号不同于 streams[].index。
           guard track != nil, id.hasPrefix("ms:plex:"),
             version.sources.filter({ $0.tracks.contains { $0.subtitleID == id } }).count == 1 else { return nil }
-        } else if version.sources.count > 1 {
+        } else if version.sources.count > 1, !target.isMoviePilotLocal {
           guard let index = track?.serverStreamIndex, id.hasPrefix("ms:\(version.source.id):\(index).") else { return nil }
         } else if track == nil {
           // 只保留本地同目录文件。媒体服务器代理的内嵌字幕即使有下载地址也不重复注册。
           guard !id.hasPrefix("ms:"), !id.contains("/"), !id.contains("\\") else { return nil }
         }
-        let ext = (id as NSString).pathExtension.lowercased()
         let codec = track?.codec?.nilIfBlank
-        guard !["smi", "sub", "idx"].contains(ext),
-          !["smi", "sami", "sub", "dvd", "dvb", "xsub"].contains(TrackFeatures.codec(codec ?? "")) else { return nil }
+        guard MoviePilotServerConnection.canPlaySidecar(id: id, codec: codec) else { return nil }
         let format = EmbySubtitleFormat.hint(codec: codec, deliveryURL: id)
         let entry = ExternalSubtitle(
           url: url, title: track?.title ?? subtitle.title, language: track?.language ?? subtitle.language,
@@ -167,9 +174,14 @@ extension MoviePilotServerConnection {
     }
 
     private func illustratedChapters() -> [ServerChapter] {
-      let list = version.source.chapters
-      guard version.choice.index == 0 else { return list }
-      let images = Dictionary(grouping: (info.chapters ?? []).compactMap(\.value), by: \.start_ms)
+      var list = version.source.chapters
+      guard version.choice.index == 0 || target.isMoviePilotLocal else { return list }
+      let chapters = (info.chapters ?? []).compactMap(\.value).filter { $0.preview_only != true }
+      // 外部服务仅在单版本时可补章节，本地库的清单按选定文件生成。
+      if list.isEmpty, version.sources.count == 1 || target.isMoviePilotLocal, version.uniqueSourceID != nil {
+        list = MoviePilotMediaItem.serverChapters(chapters)
+      }
+      let images = Dictionary(grouping: chapters, by: \.start_ms)
       let starts = Dictionary(grouping: list, by: \.startSeconds)
       return list.map { chapter in
         guard starts[chapter.startSeconds]?.count == 1,
@@ -188,8 +200,8 @@ extension MoviePilotServerConnection {
         info.server_type == nil || info.server_type?.lowercased() == type, info.media_type == nil || info.media_type == "video"
       else { throw PlaybackError.notFound }
       if let id = version.uniqueSourceID, id != info.media_source_id { throw StaleSource() }
-      if target.proxyOnly, version.sources.count > 1 {
-        throw PlaybackError.server("影片有多个版本，MoviePilot 中转无法确认所选版本。请尝试关闭「只使用 MoviePilot 播放」。")
+      if let restriction = target.playbackRestriction(sourceCount: version.sources.count) {
+        throw PlaybackError.server(restriction)
       }
       var candidates = try routes()
       guard !candidates.isEmpty else {
@@ -230,7 +242,8 @@ extension MoviePilotServerConnection {
           notice = nil
         } else if personal && bindingStatus != .unbound && bindingStatus != .invalid {
           notice = type == "plex" ? "无法确认 Plex 账号绑定，本次不保存观看进度" : "无法确认媒体服务器账号绑定，本次不保存观看进度"
-        } else if info.progress_sync_mode == "userdata" || personal {
+        } else if client.requiresPersonalBinding, info.progress_sync_mode == "userdata" || personal {
+          // 绿联（v3.3.10 起能经 MoviePilot 播放）也是 userdata，但不能绑定个人账号，不提示去绑定。
           notice = "本次不保存观看进度，请在 MoviePilot 网页的「个人信息」里绑定媒体服务器账号"
         } else {
           notice = "本次不保存观看进度"

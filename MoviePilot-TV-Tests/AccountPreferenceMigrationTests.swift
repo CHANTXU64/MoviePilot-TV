@@ -53,11 +53,23 @@ final class AccountPreferenceMigrationTests: XCTestCase {
     defaults.set(true, forKey: "MP_TOP_SHELF_DISABLED")
     defaults.set(try encoder.encode(config), forKey: "MP_TOP_SHELF_EXPLORATION")
     defaults.set(false, forKey: "autoSearchNewSubscriptions")
-    defaults.set(true, forKey: "focusEmphasisEnabled")
     defaults.set(false, forKey: "defaultOpenTMDBDetail")
     defaults.set(false, forKey: "detailDoubanComments")
     defaults.set(false, forKey: "detailDoubanRecommendations")
     defaults.set(false, forKey: "preloadTMDBDetails")
+  }
+
+  func testSimplifiedSeasonPreferenceFollowsTheAccountAfterRelaunch() {
+    let manager = launch()
+    login(manager, id: 1, owner: ownerA)
+    let first = SystemViewModel(apiService: manager.current)
+    XCTAssertTrue(first.simplifySingleSeason)
+    first.simplifySingleSeason = false
+    login(manager, id: 2, owner: ownerB)
+    XCTAssertTrue(SystemViewModel(apiService: manager.current).simplifySingleSeason)
+    login(manager, id: 1, owner: ownerA)
+    let restored = launch()
+    XCTAssertFalse(SystemViewModel(apiService: restored.current).simplifySingleSeason)
   }
 
   func testTokenOnlyWaitsForIDThenAdoptsAllGlobalsWithoutOwner() throws {
@@ -80,7 +92,7 @@ final class AccountPreferenceMigrationTests: XCTestCase {
     try manager.acceptProbe(from: manager.current, credential: manager.session.credentialID, user: user(1))
     XCTAssertNil(manager.session.account)
     XCTAssertTrue(manager.current.accountData.hasPreferenceAccount)
-    XCTAssertEqual(batches.map(\.count), [12])
+    XCTAssertEqual(batches.map(\.count), [11])
     let profile = try XCTUnwrap(manager.session.profileKey)
     for (id, oldKey) in AccountPreferenceID.globalKeys {
       XCTAssertNil(defaults.object(forKey: oldKey))
@@ -92,7 +104,8 @@ final class AccountPreferenceMigrationTests: XCTestCase {
     XCTAssertFalse(system.doubanCommentsInDetail)
     XCTAssertFalse(system.doubanRecommendationsInDetail)
     XCTAssertFalse(system.autoSearchNewSubscriptions)
-    XCTAssertTrue(root.focusEmphasisEnabled)
+    system.focusEmphasisEnabled = false
+    XCTAssertFalse(root.focusEmphasisEnabled)
     XCTAssertNil(shelf.selection)
     XCTAssertEqual(shelf.savedExploration?.selectedType, .tvs)
     let recommend = RecommendViewModel(selectShelf: false, apiService: manager.current)
@@ -105,9 +118,9 @@ final class AccountPreferenceMigrationTests: XCTestCase {
 
     let old = manager.current
     manager.logout()
-    XCTAssertTrue(root.focusEmphasisEnabled, "无当前账号时仅显示列表中上次使用的焦点偏好")
+    XCTAssertFalse(root.focusEmphasisEnabled, "无当前账号时仅显示列表中上次使用的焦点偏好")
     login(manager, id: 2, owner: ownerB)
-    XCTAssertFalse(root.focusEmphasisEnabled)
+    XCTAssertTrue(root.focusEmphasisEnabled)
     XCTAssertNotNil(shelf.selection)
     XCTAssertNil(shelf.savedExploration)
     XCTAssertTrue(SystemViewModel(apiService: manager.current).autoSearchNewSubscriptions)
@@ -115,7 +128,7 @@ final class AccountPreferenceMigrationTests: XCTestCase {
     shelf.select(nil, from: old)
     XCTAssertNotNil(shelf.selection)
     login(manager, id: 1, owner: ownerA)
-    XCTAssertTrue(root.focusEmphasisEnabled)
+    XCTAssertFalse(root.focusEmphasisEnabled)
     XCTAssertNil(shelf.selection)
     login(manager, id: 1, owner: ownerB)
     XCTAssertFalse(manager.current.accountData.bool(for: .autoSearchNewSubscriptions))
@@ -192,16 +205,20 @@ final class AccountPreferenceMigrationTests: XCTestCase {
     XCTAssertTrue(SystemViewModel(apiService: restored.current).autoSearchNewSubscriptions)
   }
 
-  func testInterruptedMigrationRespectsLastUsedFocusPreferenceUntilAnotherAccountSignsIn() {
-    defaults.set(true, forKey: "focusEmphasisEnabled")
-    defaults.blocked = AccountPreferenceID.focusEmphasis.storageKey(profileKey: server + "|user:1")
+  func testFocusEmphasisTurnsOnForEveryoneOnceThenRespectsNewChoice() {
+    let profile = server + "|user:1"
+    defaults.set(false, forKey: "focusEmphasisEnabled")
+    defaults.set(false, forKey: "account.preference.focusEmphasis.\(profile)")
     let manager = launch()
+    XCTAssertTrue(manager.focusEmphasisEnabled)
     login(manager, id: 1)
-    XCTAssertTrue(manager.focusEmphasisEnabled)
+    XCTAssertTrue(manager.focusEmphasisEnabled, "旧版关掉的开关升级后也打开")
+    SystemViewModel(apiService: manager.current).focusEmphasisEnabled = false
+    XCTAssertFalse(launch().focusEmphasisEnabled, "升级后再关掉的要记住")
     manager.logout()
-    XCTAssertTrue(manager.focusEmphasisEnabled)
+    XCTAssertFalse(manager.focusEmphasisEnabled, "退出后沿用上次使用的账号的选择")
     login(manager, id: 2)
-    XCTAssertFalse(manager.focusEmphasisEnabled)
+    XCTAssertTrue(manager.focusEmphasisEnabled)
   }
 
   func testRemovingUnverifiedMigrationTargetClearsOnlyItsPreferences() async throws {
@@ -271,8 +288,8 @@ final class AccountPreferenceMigrationTests: XCTestCase {
     let root = ContentViewModel(manager: manager)
     old.accountData.setString("library", for: .homeLatestMediaServer)
     old.accountData.setString("library", for: .homeContinueWatchingServer)
-    settings.focusEmphasisEnabled = true
-    XCTAssertTrue(root.focusEmphasisEnabled)
+    settings.focusEmphasisEnabled = false
+    XCTAssertFalse(root.focusEmphasisEnabled)
     XCTAssertEqual(page.selectedLatestMediaServer, "library")
     XCTAssertEqual(page.selectedContinueWatchingServer, "library")
     let profile = try XCTUnwrap(old.profileKey)
@@ -283,10 +300,10 @@ final class AccountPreferenceMigrationTests: XCTestCase {
     XCTAssertNil(defaults.object(forKey: legacyKey))
     XCTAssertEqual(page.selectedLatestMediaServer, "")
     XCTAssertEqual(page.selectedContinueWatchingServer, "")
-    XCTAssertFalse(root.focusEmphasisEnabled)
+    XCTAssertTrue(root.focusEmphasisEnabled)
     login(manager, id: 2, owner: ownerB)
-    settings.focusEmphasisEnabled = true
-    XCTAssertFalse(root.focusEmphasisEnabled)
+    settings.focusEmphasisEnabled = false
+    XCTAssertTrue(root.focusEmphasisEnabled)
     XCTAssertFalse(old.accountData.hasPreferenceAccount)
   }
 

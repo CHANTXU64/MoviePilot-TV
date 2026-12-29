@@ -4,6 +4,15 @@ import XCTest
 
 @MainActor
 final class AppUpdateTests: XCTestCase {
+  private func makeService(
+    defaults: UserDefaults, now: @escaping () -> Date = { Date() },
+    fetch: @escaping @Sendable () async -> AppUpdateCheckResult
+  ) -> AppUpdateService {
+    AppUpdateService(defaults: defaults, now: now, fetchManifest: {
+      .document(Data(#"{"segments":[]}"#.utf8))
+    }, fetchRelease: fetch)
+  }
+
   func testUpdateVersionOnlyReportsNewerReleases() {
     XCTAssertEqual(
       AppUpdatePolicy.updateVersion(latestTag: "v1.0.1", currentVersion: "v0.99.1"), "v1.0.1")
@@ -78,7 +87,7 @@ final class AppUpdateTests: XCTestCase {
 
     var clock = Date(timeIntervalSince1970: 1_800_000_000)
     let counter = CallCounter()
-    let service = AppUpdateService(
+    let service = makeService(
       defaults: defaults,
       now: { clock },
       fetch: {
@@ -86,17 +95,17 @@ final class AppUpdateTests: XCTestCase {
         return .installable("v1.0.1")
       })
 
-    let first = await service.refreshIfNeeded()
+    let first = await service.refreshIfNeeded(appVersion: "v1.0.0").latestTag
     XCTAssertEqual(first, "v1.0.1")
-    XCTAssertEqual(service.cachedLatestTag, "v1.0.1", "缓存里存最新版本号")
+    XCTAssertEqual(service.cachedSnapshot(appVersion: "v1.0.0").latestTag, "v1.0.1", "缓存里存最新版本号")
     XCTAssertEqual(counter.count, 1)
 
-    let throttled = await service.refreshIfNeeded()
+    let throttled = await service.refreshIfNeeded(appVersion: "v1.0.0").latestTag
     XCTAssertEqual(throttled, "v1.0.1", "节流期内仍返回缓存")
     XCTAssertEqual(counter.count, 1, "节流期内不得重复请求")
 
     clock = clock.addingTimeInterval(VersionCheckSchedule.regularInterval + 1)
-    _ = await service.refreshIfNeeded()
+    _ = await service.refreshIfNeeded(appVersion: "v1.0.0")
     XCTAssertEqual(counter.count, 2, "超过间隔后重新请求")
   }
 
@@ -106,30 +115,35 @@ final class AppUpdateTests: XCTestCase {
     defer { defaults.removePersistentDomain(forName: suite) }
 
     let clock = Date(timeIntervalSince1970: 1_800_000_000)
-    let success = AppUpdateService(
+    let success = makeService(
       defaults: defaults, now: { clock }, fetch: { .installable("v1.0.1") })
-    _ = await success.refreshIfNeeded()
-    XCTAssertEqual(success.cachedLatestTag, "v1.0.1")
+    _ = await success.refreshIfNeeded(appVersion: "v1.0.0")
+    XCTAssertEqual(success.cachedSnapshot(appVersion: "v1.0.0").latestTag, "v1.0.1")
 
     let counter = CallCounter()
     var failingClock = clock.addingTimeInterval(VersionCheckSchedule.regularInterval + 60)
-    let failing = AppUpdateService(
-      defaults: defaults,
-      now: { failingClock },
-      fetch: {
-        _ = counter.increment()
-        return .failed
-      })
-    let result = await failing.refreshIfNeeded()
-    XCTAssertEqual(result, "v1.0.1", "请求失败时保留上次的结果")
-    XCTAssertEqual(failing.cachedLatestTag, "v1.0.1")
+    let failing = AppUpdateService(defaults: defaults, now: { failingClock }, fetchManifest: {
+      .document(Data("""
+        {"segments":[{"tvVersion":"1.0.0","compatibleMoviePilotVersions":[],"incompatibleMoviePilotFrom":"v3.5.2"}]}
+        """.utf8))
+    }, fetchRelease: {
+      _ = counter.increment()
+      return .failed
+    })
+    let backend = try XCTUnwrap(MoviePilotVersion("v3.5.2"))
+    let checks = AppVersionChecks(appVersion: "v1.0.0", service: failing)
+    await checks.refreshIfNeeded()
+    XCTAssertEqual(failing.cachedSnapshot(appVersion: "v1.0.0").latestTag, "v1.0.1")
+    XCTAssertTrue(checks.compatibility.isIncompatible(backend))
+    XCTAssertEqual(checks.availableUpdate(for: backend), "v1.0.1")
+    XCTAssertNil(checks.confirmedUpdate(for: backend), "上次发布检查失败，不能按旧缓存弹全局更新提示")
     XCTAssertEqual(counter.count, 1)
 
     failingClock = failingClock.addingTimeInterval(60 * 60 - 1)
-    _ = await failing.refreshIfNeeded()
+    _ = await failing.refreshIfNeeded(appVersion: "v1.0.0")
     XCTAssertEqual(counter.count, 1, "失败后至少等一小时才重查")
     failingClock = failingClock.addingTimeInterval(1)
-    _ = await failing.refreshIfNeeded()
+    _ = await failing.refreshIfNeeded(appVersion: "v1.0.0")
     XCTAssertEqual(counter.count, 2)
   }
 
@@ -142,29 +156,29 @@ final class AppUpdateTests: XCTestCase {
     let unready = Data(#"{"tag_name":"v999.0.0","assets":[]}"#.utf8)
     let ready = Data(#"{"tag_name":"v999.0.0","assets":[{"name":"MoviePilot-TV.ipa","state":"uploaded"}]}"#.utf8)
     let responses = ReleaseResponses([unready, ready, unready, ready])
-    let updates = AppUpdateService(defaults: defaults, now: { clock }) {
+    let updates = makeService(defaults: defaults, now: { clock }) {
       guard let data = await responses.next() else { return .failed }
       return AppUpdatePolicy.checkResult(from: data, statusCode: 200)
     }
     let model = SystemViewModel(apiService: APIService.isolatedTestingInstance(), appUpdateService: updates)
 
-    await model.checkAppUpdateIfNeeded()
+    await model.checkVersionsIfNeeded()
     XCTAssertNil(model.availableAppUpdateVersion)
     clock = clock.addingTimeInterval(60 * 60 - 1)
-    await model.checkAppUpdateIfNeeded()
+    await model.checkVersionsIfNeeded()
     XCTAssertNil(model.availableAppUpdateVersion)
 
     clock = clock.addingTimeInterval(1)
-    await model.checkAppUpdateIfNeeded()
+    await model.checkVersionsIfNeeded()
     XCTAssertEqual(model.availableAppUpdateVersion, "v999.0.0")
 
     clock = clock.addingTimeInterval(VersionCheckSchedule.regularInterval)
-    await model.checkAppUpdateIfNeeded()
+    await model.checkVersionsIfNeeded()
     XCTAssertNil(model.availableAppUpdateVersion, "IPA 被移除后，设置页立即撤下更新提示")
-    XCTAssertNil(updates.cachedLatestTag)
+    XCTAssertNil(updates.cachedSnapshot(appVersion: model.appVersion).latestTag)
 
     clock = clock.addingTimeInterval(VersionCheckSchedule.retryInterval)
-    await model.checkAppUpdateIfNeeded()
+    await model.checkVersionsIfNeeded()
     XCTAssertEqual(model.availableAppUpdateVersion, "v999.0.0")
   }
 
@@ -175,28 +189,28 @@ final class AppUpdateTests: XCTestCase {
 
     var clock = Date(timeIntervalSince1970: 1_800_000_000)
     let counter = CallCounter()
-    let updates = AppUpdateService(defaults: defaults, now: { clock }) {
+    let updates = makeService(defaults: defaults, now: { clock }) {
       if counter.increment() == 2 {
         return AppUpdatePolicy.checkResult(from: Data(), statusCode: 404)
       }
       return .installable("v999.0.0")
     }
     let model = SystemViewModel(apiService: APIService.isolatedTestingInstance(), appUpdateService: updates)
-    await model.checkAppUpdateIfNeeded()
+    await model.checkVersionsIfNeeded()
     XCTAssertEqual(model.availableAppUpdateVersion, "v999.0.0")
 
     clock = clock.addingTimeInterval(VersionCheckSchedule.regularInterval)
-    await model.checkAppUpdateIfNeeded()
+    await model.checkVersionsIfNeeded()
     XCTAssertNil(model.availableAppUpdateVersion)
-    XCTAssertNil(updates.cachedLatestTag)
+    XCTAssertNil(updates.cachedSnapshot(appVersion: model.appVersion).latestTag)
 
     clock = clock.addingTimeInterval(VersionCheckSchedule.regularInterval - 1)
-    await model.checkAppUpdateIfNeeded()
+    await model.checkVersionsIfNeeded()
     XCTAssertEqual(counter.count, 2)
     XCTAssertNil(model.availableAppUpdateVersion)
 
     clock = clock.addingTimeInterval(1)
-    await model.checkAppUpdateIfNeeded()
+    await model.checkVersionsIfNeeded()
     XCTAssertEqual(counter.count, 3)
     XCTAssertEqual(model.availableAppUpdateVersion, "v999.0.0")
   }
@@ -209,7 +223,7 @@ final class AppUpdateTests: XCTestCase {
     let clock = Date(timeIntervalSince1970: 1_800_000_000)
     let gate = FetchGate()
     let counter = CallCounter()
-    let first = AppUpdateService(
+    let first = makeService(
       defaults: defaults,
       now: { clock },
       fetch: {
@@ -217,7 +231,7 @@ final class AppUpdateTests: XCTestCase {
         await gate.wait()
         return .installable("v1.0.1")
       })
-    let inFlight = Task { await first.refreshIfNeeded() }
+    let inFlight = Task { await first.refreshIfNeeded(appVersion: "v1.0.0").latestTag }
 
     var waited = 0
     while counter.count == 0, waited < 200 {
@@ -228,14 +242,14 @@ final class AppUpdateTests: XCTestCase {
 
     // 请求在途时设置页被重建：新实例复用同一请求，不再发第二次。
     let rebuiltCounter = CallCounter()
-    let rebuilt = AppUpdateService(
+    let rebuilt = makeService(
       defaults: defaults,
       now: { clock },
       fetch: {
         _ = rebuiltCounter.increment()
         return .installable("v1.0.1")
       })
-    let rebuiltTask = Task { await rebuilt.refreshIfNeeded() }
+    let rebuiltTask = Task { await rebuilt.refreshIfNeeded(appVersion: "v1.0.0").latestTag }
     try await Task.sleep(for: .milliseconds(50))
 
     await gate.open()
@@ -255,8 +269,7 @@ final class AppUpdateTests: XCTestCase {
 
     let model = SystemViewModel(
       apiService: service,
-      appUpdateService: AppUpdateService(defaults: defaults, fetch: { .failed }),
-      manifestService: CompatibilityManifestService(defaults: defaults, fetch: { .failed }))
+      appUpdateService: makeService(defaults: defaults, fetch: { .failed }))
 
     let newer = unregisteredVersionAboveCurrentRegistry()
     model.backendVersion = BackendCompatibilityRegistry.current.latestVersion.description
@@ -266,7 +279,7 @@ final class AppUpdateTests: XCTestCase {
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: newer)
     XCTAssertEqual(model.backendVersion, newer)
     XCTAssertEqual(
-      model.versionStatusLines, ["当前连接的是较新的 MoviePilot \(newer)，可能有兼容性问题"])
+      model.versionStatusLines, [.init(text: "当前连接的是较新的 MoviePilot \(newer)，可能有兼容性问题")])
 
     // 成功读到设置但版本字段缺失：清空状态，不能继续显示旧的“较新版本”。
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: nil)
@@ -288,31 +301,31 @@ final class AppUpdateTests: XCTestCase {
 
     let model = SystemViewModel(
       apiService: service,
-      appUpdateService: AppUpdateService(defaults: defaults, fetch: { .installable("v999.0.0") }),
-      manifestService: CompatibilityManifestService(defaults: defaults, fetch: { .failed }))
+      appUpdateService: makeService(defaults: defaults, fetch: { .installable("v999.0.0") }))
 
     let newer = unregisteredVersionAboveCurrentRegistry()
     model.backendVersion = BackendCompatibilityRegistry.current.latestVersion.description
     XCTAssertTrue(model.versionStatusLines.isEmpty, "已登记且无更新时不显示状态区")
 
     model.backendVersion = newer
-    XCTAssertEqual(model.versionStatusLines, ["当前连接的是较新的 MoviePilot \(newer)，可能有兼容性问题"])
+    XCTAssertEqual(model.versionStatusLines, [.init(text: "当前连接的是较新的 MoviePilot \(newer)，可能有兼容性问题")])
 
-    await model.checkAppUpdateIfNeeded()
+    await model.checkVersionsIfNeeded()
     XCTAssertEqual(
       model.versionStatusLines,
       [
-        "当前连接的是较新的 MoviePilot \(newer)，可能有兼容性问题",
-        "有新版本 v999.0.0，可前往 GitHub 下载",
+        .init(text: "当前连接的是较新的 MoviePilot \(newer)，可能有兼容性问题"),
+        .init(text: "有新版本 v999.0.0，请在原安装渠道查看更新"),
       ]
     )
 
     model.backendVersion = nil
-    XCTAssertEqual(model.versionStatusLines, ["有新版本 v999.0.0，可前往 GitHub 下载"])
+    XCTAssertEqual(model.versionStatusLines, [.init(text: "有新版本 v999.0.0，请在原安装渠道查看更新")])
 
     model.backendVersion = "v2.15.5"
     XCTAssertEqual(
-      model.versionStatusLines.first, "当前连接的 MoviePilot v2.15.5 版本过低，可能有兼容性问题，建议升级")
+      model.versionStatusLines.first,
+      SystemViewModel.StatusLine(text: "当前连接的 MoviePilot v2.15.5 版本过低，可能有兼容性问题，建议升级"))
   }
   private func unregisteredVersionAboveCurrentRegistry() -> String {
     let latest = BackendCompatibilityRegistry.current.latestVersion

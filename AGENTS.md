@@ -76,14 +76,18 @@
 
 ### 0. 本项目标准验证命令
 
-本项目是 Xcode tvOS App 工程（`MoviePilot-TV.xcodeproj`，Scheme `MoviePilot-TV`），不是 Swift Package。**`swift build`、`swift test`、`swift package resolve` 都不算验证**，`generic/platform=tvOS` 的归档式编译也不能代替本机 Simulator 构建和测试。
+**日常只在改代码的工作树根目录执行以下一条命令。脚本自动管理构建缓存和 5 台按需启动的专用测试模拟器，无需手选。**
 
-所有构建和测试都走 `scripts/test-tvos.py`。它在自己新建的临时模拟器和隔离的构建目录里运行，跑完只删除自己建的设备；构建目录、串行、签名等实现原因见脚本注释。手动调用 `xcodebuild` 时同样要用自己新建的设备、独立构建目录、`-configuration Testing`，并带 `-parallel-testing-enabled NO -maximum-concurrent-test-simulator-destinations 1`；不要用日常模拟器，不要 `erase`、`shutdown all`、`delete all`，不要清理用户日常的 DerivedData。
+- 只构建运行 `python3 scripts/test-tvos.py`。
+- 定向回归运行 `python3 scripts/test-tvos.py --only-testing <用例或套件>`。多个用例重复加 `--only-testing`，不用再单独构建。
+
+直接验证当前改动。不要为验证或 A/B 对照另开工作树、复制工程到 `/tmp`、切换分支或另选缓存。不要动他人的改动、任务、缓存或日常模拟器。小修复只跑相关用例，文档或 Prompt 改动只做轻量检查。Swift Package 命令和通用设备构建不能替代 tvOS 模拟器验证。
+
+**特殊验收**
 
 | 场景 | 命令 |
 | --- | --- |
-| 日常修改、提交（commit） | `python3 scripts/test-tvos.py`（单版本 Debug 构建，不跑测试）；需要定向回归时加 `--only-testing <用例或套件>` |
-| `develop` 线：在 `develop` 上、从 `develop` 拉出的分支、目标是 `develop` 的 PR，以及它们的后续修复 | Commit、Push、开 PR 都只跑上一行的单版本构建，按需加 `--only-testing`；不跑 `--full`，即使改动涉及渲染、布局、调度、播放或系统版本门禁也不跑三版本矩阵，覆盖下面几行 |
+| `develop` 线：在 `develop` 上、从 `develop` 拉出的分支、目标是 `develop` 的 PR，以及它们的后续修复 | 接手、Commit、Push 或开 PR 时，已有提交说明或会话记录写明该改动跑过测试，就不再重复构建或测试。未验证的改动按上面的日常命令验证。不跑 `--full` 或三版本矩阵，覆盖下面几行 |
 | 用户明确说 Push（`develop` 线之外） | `python3 scripts/test-tvos.py --full --runtime 27.2`（单版本全套，与 CI 相同） |
 | 同一分支后续 Push，没改 Top Shelf（`TopShelfShared/`、`MoviePilot-TV-TopShelf/`、`TopShelf*`） | 上一条加 `--skip-top-shelf`；只登记兼容版本的分支第一次 Push 也可以用 |
 | 改动涉及渲染、布局、调度、播放或系统版本门禁 | `python3 scripts/test-tvos.py --full`（tvOS 18.5、26.5、最新 27.x 三版本矩阵，不接受 `--skip-top-shelf`） |

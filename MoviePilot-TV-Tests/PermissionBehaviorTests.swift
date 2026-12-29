@@ -7,11 +7,11 @@ final class PermissionVisibleEntryTests: XCTestCase {
   func testVisibleTabsExposeEntryForEachGrantedPermission() {
     XCTAssertEqual(
       ContentViewModel.visibleTabs(for: permissionBehaviorToken(granted: [.discovery])),
-      [.home, .recommend, .explore, .search, .system]
+      [.search, .home, .recommend, .explore, .system]
     )
     XCTAssertEqual(
       ContentViewModel.visibleTabs(for: permissionBehaviorToken(granted: [.search])),
-      [.home, .search, .system]
+      [.search, .home, .system]
     )
     XCTAssertEqual(
       ContentViewModel.visibleTabs(for: permissionBehaviorToken(granted: [.subscribe])),
@@ -71,7 +71,7 @@ final class PermissionVisibleEntryTests: XCTestCase {
       "详情页 Header 的订阅/分季订阅按钮必须在 subscribe 权限门之后。"
     )
     XCTAssertTrue(
-      source.contains("apiService.accessPolicy.canSubscribe && !viewModel.detail.isCollection"),
+      source.contains("apiService.accessPolicy.canSubscribe(to: viewModel.detail.subscriptionRequestType) && !viewModel.detail.isCollection"),
       "合集详情不应显示订阅入口。"
     )
     XCTAssertTrue(
@@ -348,7 +348,7 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
         apiService: service
       )
 
-      await SubscribeSeasonContentView.performSeasonPrimaryAction(
+      await SubscribeSeasonViewModel.performSeasonPrimaryAction(
         season: try permissionBehaviorSeason(number: 1),
         isSubscribed: false,
         refreshSubscribedState: { seasonNumber in
@@ -516,7 +516,7 @@ final class PermissionDirectGuardTests: XCTestCase {
       ]
       viewModel.subscribedSeasons = [1]
 
-      await SubscribeSeasonContentView.performSeasonPrimaryAction(
+      await SubscribeSeasonViewModel.performSeasonPrimaryAction(
         season: try permissionBehaviorSeason(number: 1),
         isSubscribed: false,
         refreshSubscribedState: { seasonNumber in

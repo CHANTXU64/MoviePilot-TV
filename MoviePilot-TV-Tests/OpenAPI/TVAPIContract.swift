@@ -77,6 +77,8 @@ struct TVAPIOperation: Equatable {
   let dynamic: Bool
   let coverage: TVAPITestCoverage
   let notes: String?
+  /// 请求和响应都是对象数组，字段目录对应每个元素。
+  var isBatch = false
 
   var operationID: String {
     OpenAPIPathIndex.operationID(method: method, path: pathTemplate)
@@ -369,19 +371,37 @@ enum TVAPIFields {
 enum TVAPIContractCatalog {
   static let operations = operations(backendVersion: BackendCompatibilityRegistry.current.latestVersion.description)
 
-  static func operations(backendVersion: String?) -> [TVAPIOperation] {
+  static func operations(backendVersion: String?, edition: MoviePilotEdition = .standard) -> [TVAPIOperation] {
     var items: [TVAPIOperation] = []
     items.append(contentsOf: sessionOperations(backendVersion: backendVersion))
     items.append(contentsOf: systemOperations)
     items.append(contentsOf: dashboardOperations)
-    items.append(contentsOf: mediaOperations)
+    items.append(contentsOf: mediaOperations(backendVersion: backendVersion, edition: edition))
+    let version = BackendVersion(backendVersion)
+    if version.supportsReading(APIService.mediaStatusMinimumVersion) {
+      var result = [TVAPIFields.field("item_id", .string), TVAPIFields.field("subscribed", .boolean)]
+      if version.supportsReading(APIService.mediaStatusServerMinimumVersion) {
+        result.append(TVAPIFields.field("server", .string))
+      }
+      var status = TVAPIOperationBuilder.mutation(
+        "POST", "/media/status",
+        body: [
+          TVAPIFields.field("media_source", .string), TVAPIFields.field("media_id", .string),
+          TVAPIFields.field("title", .string), TVAPIFields.field("year", .string),
+          TVAPIFields.field("mtype", .string, alwaysSent: true), TVAPIFields.field("season", .integer),
+        ],
+        response: .moviePilotEnvelope, dependedResponse: result, coverage: [.urlProtocol, .unitDecoding],
+        notes: "只读，按请求顺序返回每张卡片的状态。")
+      status.isBatch = true
+      items.append(status)
+    }
     items.append(contentsOf: playbackOperations(backendVersion: backendVersion))
     items.append(contentsOf: mediaMappingOperations(backendVersion: backendVersion))
     items.append(contentsOf: discoverOperations(backendVersion: backendVersion))
     items.append(contentsOf: personOperations)
     items.append(contentsOf: searchOperations(backendVersion: backendVersion))
     items.append(contentsOf: downloadOperations(backendVersion: backendVersion))
-    items.append(contentsOf: transferOperations(backendVersion: backendVersion))
+    items.append(contentsOf: transferOperations(backendVersion: backendVersion, edition: edition))
     items.append(contentsOf: siteOperations)
     items.append(contentsOf: subscribeOperations(backendVersion: backendVersion))
     items.append(contentsOf: imageOperations)
@@ -532,7 +552,7 @@ enum TVAPIContractCatalog {
     ]
   }
 
-  private static var mediaOperations: [TVAPIOperation] {
+  private static func mediaOperations(backendVersion: String?, edition: MoviePilotEdition) -> [TVAPIOperation] {
     [
       TVAPIOperationBuilder.get(
         "/media/search",
@@ -587,6 +607,12 @@ enum TVAPIContractCatalog {
         coverage: read
       ),
       TVAPIOperationBuilder.get(
+        "/tmdb/{tmdbid}/{season}",
+        query: [TVAPIParam.query("episode_group")],
+        pathParams: [TVAPIParam.path("tmdbid", type: .integer), TVAPIParam.path("season", type: .integer)],
+        coverage: [.urlProtocol, .unitDecoding]
+      ),
+      TVAPIOperationBuilder.get(
         "/tmdb/collection/{collection_id}",
         query: [
           TVAPIParam.query("page", alwaysSent: true, type: .integer),
@@ -624,6 +650,8 @@ enum TVAPIContractCatalog {
       ),
       TVAPIOperationBuilder.get(
         "/mediaserver/play/{itemid}",
+        query: edition == .standard && BackendVersion(backendVersion).supportsReading("v3.4.0")
+          ? [TVAPIParam.query("server")] : [],
         pathParams: [TVAPIParam.path("itemid")],
         dependedResponse: [TVAPIFields.field("url", .string)],
         coverage: [.urlProtocol, .unitDecoding]
@@ -1176,7 +1204,7 @@ enum TVAPIContractCatalog {
     ]
   }
 
-  private static func transferOperations(backendVersion: String?) -> [TVAPIOperation] {
+  private static func transferOperations(backendVersion: String?, edition: MoviePilotEdition) -> [TVAPIOperation] {
     var items: [TVAPIOperation] = []
     // 手动整理的媒体库目录自 v3.0.0 起由 `/storage/directories` 提供，只读 library 用途；
     // 更早版本和版本读不出时走 `public/Directories`，不为它们登记这个 v3 接口。
@@ -1241,20 +1269,6 @@ enum TVAPIContractCatalog {
       ),
       TVAPIOperationBuilder.mutation(
         "POST",
-        "/history/transfer/{history_id}/ai-redo",
-        pathParams: [TVAPIParam.path("history_id", type: .integer)],
-        dependedResponse: [TVAPIFields.field("progress_key", .string, required: true)],
-        coverage: sideEffect
-      ),
-      TVAPIOperationBuilder.mutation(
-        "POST",
-        "/history/transfer/ai-redo",
-        body: [TVAPIFields.field("history_ids", .array, required: true)],
-        dependedResponse: [TVAPIFields.field("progress_key", .string, required: true)],
-        coverage: sideEffect
-      ),
-      TVAPIOperationBuilder.mutation(
-        "POST",
         "/transfer/manual",
         query: [TVAPIParam.query("background", alwaysSent: true, type: .boolean)],
         body: [
@@ -1287,6 +1301,24 @@ enum TVAPIContractCatalog {
         coverage: [.liveReadOnly, .urlProtocol, .unitDecoding]
       ),
     ])
+    if edition == .standard {
+      items.append(contentsOf: [
+        TVAPIOperationBuilder.mutation(
+          "POST",
+          "/history/transfer/{history_id}/ai-redo",
+          pathParams: [TVAPIParam.path("history_id", type: .integer)],
+          dependedResponse: [TVAPIFields.field("progress_key", .string, required: true)],
+          coverage: sideEffect
+        ),
+        TVAPIOperationBuilder.mutation(
+          "POST",
+          "/history/transfer/ai-redo",
+          body: [TVAPIFields.field("history_ids", .array, required: true)],
+          dependedResponse: [TVAPIFields.field("progress_key", .string, required: true)],
+          coverage: sideEffect
+        ),
+      ])
+    }
     return items
   }
 

@@ -21,9 +21,10 @@ struct MoviePilotConnector: Sendable {
 }
 
 struct MoviePilotServerConnection: MediaServerConnection {
-  let client: MoviePilotMediaClient
+  var client: MoviePilotMediaClient
   let reportingIdentity: PlaybackReportingIdentity
   let stream: MoviePilotConnector.StreamLoader?
+  var panelRead: PlaybackPanelRead? { client.panelRead }
   var additionalPartsCache: AdditionalPartsCachePolicy { .derivedFromItem }
   var filePreparation: PlaybackFilePreparation { .itemOnly }
   func validateForReading() throws { try client.check() }
@@ -41,13 +42,13 @@ struct MoviePilotServerConnection: MediaServerConnection {
     try await client.detail(id, timeout: timeout)?.item()
   }
 
-  func items(ids: [String]) async throws -> [ServerMediaItem] { [] }
+  func items(ids: [String], includingMediaSources: Bool) async throws -> [ServerMediaItem] { [] }
 
-  func items(
+  func searchItems(
     matching expected: LibraryItemExpectation, includingMediaSources: Bool
-  ) async throws -> [ServerMediaItem] { [] }
+  ) async throws -> ServerItemSearch { .init() }
 
-  func episodes(seriesID: String) async throws -> [ServerMediaItem] {
+  func episodes(seriesID: String) async throws -> ServerEpisodeRead {
     try await client.episodes(seriesID: seriesID)
   }
 
@@ -67,7 +68,11 @@ struct MoviePilotServerConnection: MediaServerConnection {
         item.seasonNumber == nil || main.seasonNumber == nil || item.seasonNumber == main.seasonNumber,
         item.episodeNumber == nil || main.episodeNumber == nil || item.episodeNumber == main.episodeNumber
       else { return [] }
-      result.append(PlaybackPart(item))
+      var segment = PlaybackPart(item)
+      if let index = PlaybackVersionPolicy.UniqueIDs(ids: sources.map(\.id))[source] {
+        segment.chapterPreview = .init(sourceID: source, server: file.chapters(for: sources[index], at: index))
+      }
+      result.append(segment)
     }
     return result
   }
@@ -88,13 +93,13 @@ struct MoviePilotServerConnection: MediaServerConnection {
     for item: ServerMediaItem, excluding: Set<String>, refreshing: Bool = false
   ) async throws -> PlaybackVersions {
     guard let detail = try await client.detail(item.id, forceRefresh: refreshing),
-      let fresh = detail.item(partSourceID: item.partMediaSourceID, partSeconds: item.runtimeSeconds), fresh.hasFile,
-      item.kind == .other || item.kind == fresh.kind else { throw PlaybackError.notFound }
-    if item.isEpisodeSummary, !ServerEpisodeIndex.matchesSummary(item, fresh) { throw PlaybackError.notFound }
+      let rawItem = detail.item(partSourceID: item.partMediaSourceID, partSeconds: item.runtimeSeconds), rawItem.hasFile,
+      item.kind == .other || item.kind == rawItem.kind else { throw PlaybackError.notFound }
+    let fresh = try await client.verifiedDetail(rawItem, for: item, refreshing: refreshing)
     let raw = detail.media_sources ?? []
     let candidates = detail.candidates
     let sources = detail.sources(for: fresh, candidates: candidates)
-    return PlaybackVersions(sources: sources) { preference in
+    return PlaybackVersions(sources: sources, detail: fresh) { preference in
       var preference = preference
       if case .automatic = preference, let source = item.partMediaSourceID, excluding.isEmpty {
         preference = .manual(source)
@@ -115,9 +120,13 @@ struct MoviePilotServerConnection: MediaServerConnection {
         }
       }
       let selected = sources[choice.index]
+      var resolved = fresh
+      if case .fallback = preference, item.firstFileID == fresh.id, detail.matches(item.parts, for: selected) {
+        resolved.partList = item.partList
+      }
       if !excluding.isEmpty { preference = .fallback(selected.id) }
       let version = PlaybackVersion(
-        item: fresh, sources: sources, choice: choice, preference: preference, firstFile: .primary)
+        item: resolved, sources: sources, choice: choice, preference: preference, firstFile: .primary)
       return PlaybackSelection(version: version) {
         try client.check()
         if let stream, !raw.isEmpty {
@@ -129,7 +138,7 @@ struct MoviePilotServerConnection: MediaServerConnection {
           return try await loadStream(version)
         } catch let stale as StaleSource {
           guard !refreshing else { throw PlaybackError.server(stale.message) }
-          let refreshed = try await versions(for: item, excluding: excluding, refreshing: true)
+          let refreshed = try await versions(for: fresh, excluding: excluding, refreshing: true)
           let replacement = try refreshed.select(version.preference)
           // 旧片源仍在时，顺序变化不能消除清单里的身份冲突。手选、重开仍须命中原文件。
           switch version.preference {
@@ -172,15 +181,34 @@ nonisolated extension MoviePilotMediaItem {
     return id
   }
 
+  /// 重开首段时用新详情核对顺序和每段片源，不能仅凭首段相同就沿用整份列表。
+  fileprivate func matches(_ loaded: [PlaybackPart], for source: ServerMediaSource) -> Bool {
+    guard let parts = orderedParts, parts.count == loaded.count, source.itemID == item_id,
+      loaded.first?.id == item_id, loaded.first?.selectedSourceID == source.id else { return false }
+    return zip(parts.dropFirst(), loaded.dropFirst()).allSatisfy { entry, part in
+      guard let id = entry.media_source_id?.nilIfBlank else { return false }
+      return entry.item_id == part.id && id == part.mediaSourceID
+    }
+  }
+
   fileprivate var candidates: [PlaybackVersionPolicy.Candidate] {
     let files = media_sources ?? []
     let unique = PlaybackVersionPolicy.UniqueIDs(ids: files.map(\.id))
     let plex = server_type?.lowercased() == "plex"
+    let local = server_type?.lowercased() == "local"
     return files.enumerated().map { offset, source in
       let video = source.streams.lazy.compactMap { $0 }.first { $0.type == "video" }
       let remote = source.direct_url?.nilIfBlank != nil
-      let unsupported: PlaybackUnsupported? = source.id.nilIfBlank == nil ? .noSource
-        : (unique[source.id] == offset ? nil : .ambiguousSource)
+      let unsupported: PlaybackUnsupported?
+      if source.id.nilIfBlank == nil {
+        unsupported = .noSource
+      } else if unique[source.id] != offset {
+        unsupported = .ambiguousSource
+      } else if local && source.container?.lowercased() == "hls" {
+        unsupported = .unsupportedFormat
+      } else {
+        unsupported = nil
+      }
       return .init(
         id: source.id, seconds: source.duration_ms.flatMap { $0 > 0 ? $0 / 1000 : nil },
         hint: plex ? .ordinary : .init(name: source.name, container: source.container), isRemote: remote,
@@ -205,11 +233,16 @@ nonisolated extension MoviePilotMediaItem {
     }
   }
 
-  private static func serverChapters(_ list: [Chapter]?) -> [ServerChapter] {
+  static func serverChapters(_ list: [Chapter]?) -> [ServerChapter] {
     (list ?? []).compactMap { chapter in
-      guard chapter.start_ms >= 0 else { return nil }
+      guard chapter.preview_only != true, chapter.start_ms >= 0 else { return nil }
       return ServerChapter(name: chapter.title, startSeconds: chapter.start_ms / 1000)
     }
+  }
+
+  fileprivate func chapters(for source: Source, at index: Int) -> [ServerChapter] {
+    let list = source.chapters?.isEmpty == false ? source.chapters : (index == 0 ? chapters : nil)
+    return Self.serverChapters(list)
   }
 
   fileprivate func sources(for item: ServerMediaItem, candidates: [PlaybackVersionPolicy.Candidate]) -> [ServerMediaSource] {
@@ -219,6 +252,8 @@ nonisolated extension MoviePilotMediaItem {
       // 默认流没有可记忆的版本编号，也不能据此认领分卷。
       return [ServerMediaSource(id: "", itemID: item.id, chapters: Self.serverChapters(chapters))]
     }
+    // MoviePilot 原样转发 Plex 的码率，单位是千比特，和接口写明的比特不符，不拿来显示。
+    let hasBitrate = server_type?.lowercased() != "plex"
     return zip(media_sources ?? [], candidates).enumerated().map { offset, pair in
       let (source, candidate) = pair
       // MP 不提供每个版本自己的条目 ID。只使用能由首段明确指认的版本，绝不把媒体源 ID 当成条目 ID。
@@ -227,21 +262,24 @@ nonisolated extension MoviePilotMediaItem {
       let name = source.name?.lowercased() == source.container?.lowercased() ? nil : source.name
       let version = PlaybackVersionPolicy.versionName(
         name: name, container: source.container, width: candidate.width, range: candidate.range)
-      let chapterList = source.chapters?.isEmpty == false ? source.chapters : (offset == 0 ? chapters : nil)
+      let video = source.streams.lazy.compactMap { $0 }.first { $0.type == "video" }
       return ServerMediaSource(
         id: source.id, itemID: belongs && (!item.hasMultipleParts || first != nil) ? item.id : nil,
         name: version.name, container: source.container,
         unsupportedReason: candidate.unsupported, isRemote: candidate.isRemote, runtimeSeconds: candidate.seconds,
         fileSize: source.size,
-        chapters: Self.serverChapters(chapterList),
+        chapters: chapters(for: source, at: offset),
         streams: source.streams.map { stream in
           // 不明流可能是外挂，不能据此推算后续内嵌流的播放器序号。
           guard let stream else { return ServerStream(index: nil, type: nil, isExternal: true) }
           return ServerStream(index: stream.index, type: stream.type, isExternal: stream.is_external == true)
         },
-        tracks: source.streams.enumerated().compactMap { $0.element?.track(position: $0.offset) },
+        tracks: source.streams.enumerated().compactMap { $0.element?.track(position: $0.offset, hasBitrate: hasBitrate) },
         versionHint: candidate.hint, versionLabel: version.label,
-        videoWidth: candidate.width, dynamicRange: candidate.range)
+        videoWidth: candidate.width, dynamicRange: candidate.range,
+        video: video.map {
+          .init(codec: $0.codec, width: $0.width, height: $0.height, bitrate: hasBitrate ? $0.bitrate : nil)
+        })
     }
   }
 }
@@ -259,13 +297,17 @@ private nonisolated extension MoviePilotMediaItem.Stream {
     }
   }
 
-  func track(position: Int) -> ServerTrack? {
+  func track(position: Int, hasBitrate: Bool) -> ServerTrack? {
     guard (type == "audio" && is_external != true) || type == "subtitle" else { return nil }
-    if is_external == true, subtitle_id?.nilIfBlank == nil { return nil }
+    if is_external == true {
+      guard let id = subtitle_id?.nilIfBlank, MoviePilotServerConnection.canPlaySidecar(id: id, codec: codec)
+      else { return nil }
+    }
     var track = ServerTrack(
       kind: type == "audio" ? .audio : .subtitle, serverStreamIndex: index, position: position,
       codec: codec, language: language, title: title?.nilIfBlank, channels: channels,
-      isDefault: is_default == true, isForced: is_forced, isExternal: is_external == true)
+      isDefault: is_default == true, isForced: is_forced, isExternal: is_external == true,
+      channelLayout: channel_layout, bitrate: hasBitrate ? bitrate : nil)
     track.subtitleID = subtitle_id?.nilIfBlank
     return track
   }

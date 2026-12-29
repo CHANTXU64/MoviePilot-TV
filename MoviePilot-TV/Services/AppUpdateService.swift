@@ -1,6 +1,7 @@
+import Combine
 import Foundation
 
-/// GitHub 最新发布（`/releases/latest`，不含预发布和草稿）。只用于设置页的一行提示。
+/// GitHub 最新发布（`/releases/latest`，不含预发布和草稿）。
 nonisolated struct AppUpdateRelease: Decodable, Equatable {
   let tagName: String
   let assets: [Asset]
@@ -108,65 +109,178 @@ nonisolated enum AppUpdateClient {
   }
 }
 
-/// 更新检查的缓存与节流。只存“GitHub 上最新发布的版本号”，是否有更新在显示时再和当前版本比较，
-/// 这样用户升级 App 后提示会立刻消失。
+/// 清单与发布按本机 TV 版本一起检查、一起缓存。页面重建或切换标签时复用同一轮请求。
 @MainActor
 struct AppUpdateService {
-  static let shared = AppUpdateService()
+  #if TESTING
+  static let shared = AppUpdateService(fetchManifest: { .failed }, fetchRelease: { .failed })
+  #else
+  static let shared = AppUpdateService(
+    fetchManifest: { await CompatibilityManifestClient.fetch() },
+    fetchRelease: { await AppUpdateClient.check() })
+  #endif
 
-  private enum Keys {
-    static let latestTag = "appUpdateLatestReleaseTag"
+  struct Snapshot: Equatable, Sendable {
+    let compatibility: CompatibilityManifest.Snapshot
+    let latestTag: String?
+    let schedule: VersionCheckSchedule?
   }
 
-  private static let inFlight = InFlightCheck<String?>()
-  private static let schedule = VersionCheckSchedule(key: "appUpdateLastCheckedAt")
+  private static let inFlight = InFlightCheck<Snapshot>()
+  private static let storeKey = "compatibilityManifestSegmentsByTVVersion"
+  private static let legacyStoreKey = "compatibilityManifestVersionsByTVVersion"
 
-  let defaults: UserDefaults
+  private struct CachedSegment: Codable {
+    var versions: [String] = []
+    var wasExactMatch = false
+    var incompatibleFrom: String?
+    var updateRules: [String: CompatibilityManifest.UpdateRule]?
+    var latestTag: String?
+    var schedule: VersionCheckSchedule?
+
+    var snapshot: Snapshot {
+      let compatibility = CompatibilityManifest.Snapshot(
+        versions: versions.compactMap { MoviePilotVersion($0) }.sorted(),
+        incompatibleFrom: MoviePilotVersion(incompatibleFrom), updateRules: updateRules ?? [:])
+      return Snapshot(compatibility: compatibility, latestTag: latestTag, schedule: schedule)
+    }
+
+    /// 各段独立保留上次有效值。精确段被移除后，不能再用系列兜底覆盖其撤销记录。
+    mutating func apply(
+      _ document: CompatibilityManifest.Document, to version: CompatibilityManifest.TVVersion
+    ) -> Bool {
+      var rules = updateRules ?? [:]
+      for segment in document.segments {
+        guard let tv = CompatibilityManifest.TVVersion(segment: segment.tvVersion),
+          tv != version, let snapshot = segment.snapshot else { continue }
+        rules[tv.key] = .init(incompatibleFrom: snapshot.incompatibleFrom?.description)
+      }
+      updateRules = rules
+
+      guard let match = CompatibilityManifest.matchingSegment(in: document, appVersion: version),
+        match.isExact || !wasExactMatch else { return true }
+      guard let fetched = match.segment.snapshot else { return false }
+      versions = fetched.versions.map(\.description)
+      wasExactMatch = match.isExact
+      incompatibleFrom = fetched.incompatibleFrom?.description
+      return true
+    }
+  }
+
+  private let defaults: UserDefaults
   let now: () -> Date
-  let fetch: @Sendable () async -> AppUpdateCheckResult
+  private let fetchManifest: @Sendable () async -> CompatibilityManifestFetchResult
+  private let fetchRelease: @Sendable () async -> AppUpdateCheckResult
 
   init(
     defaults: UserDefaults = .standard,
     now: @escaping () -> Date = { Date() },
-    fetch: @escaping @Sendable () async -> AppUpdateCheckResult = { await AppUpdateClient.check() }
+    fetchManifest: @escaping @Sendable () async -> CompatibilityManifestFetchResult,
+    fetchRelease: @escaping @Sendable () async -> AppUpdateCheckResult
   ) {
     self.defaults = defaults
     self.now = now
-    self.fetch = fetch
+    self.fetchManifest = fetchManifest
+    self.fetchRelease = fetchRelease
   }
 
-  var cachedLatestTag: String? {
-    AppUpdatePolicy.releaseVersion(defaults.string(forKey: Keys.latestTag))
+  func cachedSnapshot(appVersion: String) -> Snapshot {
+    guard let version = CompatibilityManifest.TVVersion(appVersion: appVersion) else { return CachedSegment().snapshot }
+    return (storedSegments()[version.key] ?? CachedSegment()).snapshot
   }
 
-  /// 复用同一存储的在途检查。已确认的发布结果走常规间隔，等待 IPA 或检查失败时较早重查。
   @discardableResult
-  func refreshIfNeeded() async -> String? {
-    let key = "app-update-\(ObjectIdentifier(defaults))"
-    return await Self.inFlight.run(key) { await performRefresh() }
+  func refreshIfNeeded(appVersion: String) async -> Snapshot {
+    guard let version = CompatibilityManifest.TVVersion(appVersion: appVersion) else { return CachedSegment().snapshot }
+    let key = "\(ObjectIdentifier(defaults))-\(version.key)"
+    return await Self.inFlight.run(key) {
+      var cached = storedSegments()[version.key] ?? CachedSegment()
+      guard cached.schedule?.recentOutcome(at: now()) == nil else { return cached.snapshot }
+
+      async let manifestRequest = fetchManifest()
+      async let releaseRequest = fetchRelease()
+      let (manifest, release) = await (manifestRequest, releaseRequest)
+
+      let validManifest: Bool
+      if case .document(let data) = manifest, let document = CompatibilityManifest.supportedDocument(from: data) {
+        validManifest = cached.apply(document, to: version)
+      } else {
+        validManifest = false
+      }
+
+      var retry = !validManifest && manifest != .notFound
+      switch release {
+      case .installable(let tag):
+        // 不能拿旧清单为刚发现的新版做推荐。
+        cached.latestTag = validManifest ? tag : nil
+      case .noRelease, .waitingForIPA:
+        cached.latestTag = nil
+        retry = retry || release == .waitingForIPA
+      case .failed:
+        // 设置页可保留之前的更新提示，本轮不生成全局弹窗。
+        retry = true
+      }
+      cached.schedule = VersionCheckSchedule(checkedAt: now(), outcome: retry ? .retrySoon : .settled)
+      var store = storedSegments()
+      store[version.key] = cached
+      if let encoded = try? JSONEncoder().encode(store) {
+        defaults.set(encoded, forKey: Self.storeKey)
+      }
+      return cached.snapshot
+    }
   }
 
-  private func performRefresh() async -> String? {
-    let cached = cachedLatestTag
-    guard Self.schedule.shouldCheck(defaults: defaults, now: now()) else { return cached }
-
-    let result = await fetch()
-    switch result {
-    case .installable(let tag):
-      defaults.set(tag, forKey: Keys.latestTag)
-      Self.schedule.record(.settled, in: defaults, at: now())
-      return tag
-    case .noRelease:
-      defaults.removeObject(forKey: Keys.latestTag)
-      Self.schedule.record(.settled, in: defaults, at: now())
-      return nil
-    case .waitingForIPA:
-      defaults.removeObject(forKey: Keys.latestTag)
-      Self.schedule.record(.retrySoon, in: defaults, at: now())
-      return nil
-    case .failed:
-      Self.schedule.record(.retrySoon, in: defaults, at: now())
-      return cached
+  private func storedSegments() -> [String: CachedSegment] {
+    let decoder = JSONDecoder()
+    if let data = defaults.data(forKey: Self.storeKey),
+      let store = try? decoder.decode([String: CachedSegment].self, from: data)
+    {
+      return store
     }
+    // 旧缓存未记录匹配来源。只允许新的精确段覆盖，保留可能已应用的撤销。
+    guard let data = defaults.data(forKey: Self.legacyStoreKey),
+      let legacy = try? decoder.decode([String: [String]].self, from: data)
+    else { return [:] }
+    return legacy.mapValues { CachedSegment(versions: $0, wasExactMatch: true) }
+  }
+}
+
+/// 清单和发布信息只属于当前 TV 版本。设置页和根视图共享结果，连接是否命中仍由各自的会话判断。
+@MainActor
+final class AppVersionChecks: ObservableObject {
+  nonisolated deinit {}
+
+  let appVersion: String
+  private let service: AppUpdateService
+  @Published private var snapshot: AppUpdateService.Snapshot
+  var compatibility: CompatibilityManifest.Snapshot { snapshot.compatibility }
+
+  init(appVersion: String = AppVersionInfo.currentAppVersion(), service: AppUpdateService = .shared) {
+    self.appVersion = appVersion
+    self.service = service
+    snapshot = service.cachedSnapshot(appVersion: appVersion)
+  }
+
+  func availableUpdate(for backend: MoviePilotVersion?) -> String? {
+    guard let update = AppUpdatePolicy.updateVersion(latestTag: snapshot.latestTag, currentVersion: appVersion)
+    else { return nil }
+    if let backend, compatibility.isIncompatible(backend, withUpdate: update) { return nil }
+    return update
+  }
+
+  func compatibilityUpdate(for backend: MoviePilotVersion) -> String? {
+    compatibility.isIncompatible(backend) ? availableUpdate(for: backend) : nil
+  }
+
+  /// 生成弹窗时必须有近期确认的安装包。已展示的提醒仍能在检查间隔到期后确认。
+  func confirmedUpdate(for backend: MoviePilotVersion) -> String? {
+    guard snapshot.schedule?.recentOutcome(at: service.now()) == .settled else { return nil }
+    return compatibilityUpdate(for: backend)
+  }
+
+  func refreshIfNeeded() async {
+    let result = await service.refreshIfNeeded(appVersion: appVersion)
+    guard !Task.isCancelled, result != snapshot else { return }
+    snapshot = result
   }
 }

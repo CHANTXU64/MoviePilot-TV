@@ -163,6 +163,7 @@ enum PlaybackMetadataLookup {
   struct EpisodeContext: Sendable {
     let queued: QueuedEpisode
     let detail: MediaInfo
+    let fileAtLookup: ServerMediaItem
 
     @MainActor func resolution(api: APIService) -> Resolution {
       Resolution(
@@ -175,6 +176,11 @@ enum PlaybackMetadataLookup {
         queued.context.libraryItem == MediaServerItemRef(itemID: seriesID, server: file.server)
       else { return false }
       let episode = queued.episode
+      if item.episodeNumberEnd != nil || fileAtLookup.episodeNumberEnd != nil {
+        guard item.episodeNumberEnd == fileAtLookup.episodeNumberEnd,
+          item.episodeNumber == fileAtLookup.episodeNumber, item.seasonNumber == fileAtLookup.seasonNumber,
+          item.tmdbEpisodeID == fileAtLookup.tmdbEpisodeID, item.path == fileAtLookup.path else { return false }
+      }
       if let freshID = item.tmdbEpisodeID { return freshID == episode.tmdbEpisodeID }
       // 没有单集编号时，与冷读一样按当前季集和播出日期判断。
       guard item.seasonNumber == episode.seasonNumber, let number = item.episodeNumber,
@@ -214,7 +220,12 @@ enum PlaybackMetadataLookup {
       var queued = QueuedEpisode(context: context, episode: episodes[found.index], seasonEpisodes: episodes)
       // 起播的就是这份文件（续播点在它上面）；起播时按它核对是不是同一条，再挂上下文。
       queued.preferredFile = ServerFileRef(server: server, itemID: item.id)
-      return EpisodeContext(queued: queued, detail: detail)
+      if item.episodeNumberEnd != nil {
+        let key = EpisodeListKey(episodeGroup: nil, season: found.season)
+        let index = ServerEpisodeIndex(serverName: server, hasSeries: true, episodes: [item], lists: [key: found.list])
+        queued.coverage = index.coverage(of: item)
+      }
+      return EpisodeContext(queued: queued, detail: detail, fileAtLookup: item)
     }
 
     @MainActor func metadata(api: APIService) -> PlaybackMetadata {
@@ -237,7 +248,8 @@ enum PlaybackMetadataLookup {
       return EpisodeLookup(detail: detail, item: item)
     }
     foundTMDBID(tmdbID)
-    guard let season = item.seasonNumber else { return EpisodeLookup(detail: detail, item: item) }
+    guard let season = item.seasonNumber, scope.apiService?.accessPolicy.canReadEpisodeSchedule == true
+    else { return EpisodeLookup(detail: detail, item: item) }
     let list = try? await scope.withAPI { try await $0.fetchTmdbEpisodes(tmdbID: tmdbID, season: season, episodeGroup: nil) }
     return EpisodeLookup(detail: detail, item: item, list: list)
   }
@@ -253,7 +265,8 @@ enum PlaybackMetadataLookup {
   ) async -> MediaInfo? {
     guard scope.canContinue else { return nil }
     if let known, known.type == type { return known }
-    guard let item, let query = lookupMedia(externalIDs: item.externalIDs, type: type),
+    guard scope.apiService?.accessPolicy.canReadMediaMetadata == true,
+      let item, let query = lookupMedia(externalIDs: item.externalIDs, type: type),
       let detail = try? await scope.withAPI({ try await $0.fetchMediaDetail(media: query) }), trimmedNonEmpty([detail.title]) != nil
     else { return nil }
     return detail

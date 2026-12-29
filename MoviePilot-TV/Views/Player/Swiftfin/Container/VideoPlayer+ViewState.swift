@@ -26,6 +26,7 @@ import Combine
 import Foundation
 import Observation
 import SwiftUI
+import UIKit
 
 extension VideoPlayer {
 
@@ -68,6 +69,7 @@ extension VideoPlayer {
         enum Interaction: Hashable {
 
             case pan
+            case seekingPress
             case button(UUID)
             case menu(UUID)
         }
@@ -104,10 +106,7 @@ extension VideoPlayer {
         }
 
         var overlayActions: [OverlayAction] {
-            let providers: [any VideoPlayerOverlayActionProviding] = (mediaSession?.playbackItem?
-                .segments
-                .map { [$0 as any VideoPlayerOverlayActionProviding] } ?? []) +
-                supplements
+            let providers: [any VideoPlayerOverlayActionProviding] = supplements
                 .compactMap { $0 as? any VideoPlayerOverlayActionProviding }
 
             return providers.flatMap { provider in
@@ -293,6 +292,26 @@ extension VideoPlayer {
 
         var isFocusOutsidePlayer: Bool {
             focusCoordinator.focusedIDs.isEmpty && focusCoordinator.lastFocusedIDs.isNotEmpty
+        }
+
+        // 仅露出进度条时，焦点可能仍在从上次的工具栏按钮交接。
+        var acceptsPlaybackFocus: Bool {
+            presentation == .hidden || presentation == .progress || !isFocusOutsidePlayer
+        }
+
+        private var canUseSegment: Bool {
+            !isBeingDismissed && !isGestureLocked && !isScrubbing && !isPresentingSupplement
+                && interactions.isEmpty && !isPresentingModal && acceptsPlaybackFocus
+        }
+
+        var allowsSkipShortcut: Bool {
+            canUseSegment && (presentation != .controls || isProgressBarFocused || focusCoordinator.lastFocusedIDs.isEmpty)
+        }
+
+        /// 焦点停在工具栏不影响自动播放。按钮按下、菜单和拖动由 canUseSegment 统一拦截。
+        var allowsAutomaticSkip: Bool {
+            canUseSegment && containerView?.isHandlingPlayPause == false
+                && UIApplication.shared.applicationState == .active
         }
 
         var presentationControllerShouldDismiss: Bool {
@@ -665,6 +684,7 @@ extension VideoPlayer {
             sessionObservations.removeAll()
             cancelActivityIndicatorTasks()
             self.mediaSession = mediaSession
+            mediaSession.segments.controls = self
             freezePlaybackTimeIfHidden()
 
             var previousActivity: (MediaSession.Activity?, Bool, Bool)?
@@ -692,12 +712,13 @@ extension VideoPlayer {
                 } onChange: { [weak self] _ in
                     self?.supplementsDidChange()
                 },
-                // 播放中断：收起控制层和面板，中断 Sheet 后面只留停住的画面。
+                // 订阅或中断面板后面只留停住的画面。
                 ObservationToken { [weak mediaSession] in
-                    mediaSession?.interruptionMessage != nil
-                } onChange: { [weak self] interrupted in
-                    guard let self, interrupted else { return }
+                    mediaSession?.isPresentingPlaybackSheet == true
+                } onChange: { [weak self] presented in
+                    guard let self, presented else { return }
 
+                    containerView?.cancelPlayPause()
                     discardScrub()
                     hideControls(autoHideAt: nil)
                 },
@@ -706,7 +727,7 @@ extension VideoPlayer {
                 } onChange: { [weak self] status in
                     guard let self else { return }
 
-                    if status == .paused, presentation == .hidden, self.mediaSession?.isWaitingForFirstFrame != true {
+                    if status == .paused, presentation == .hidden, self.mediaSession?.isPlayerCovered == false {
                         showControls()
                     }
 
@@ -749,6 +770,7 @@ extension VideoPlayer {
                 } onChange: { [weak self] isLoadingItem in
                     guard let self, isLoadingItem else { return }
 
+                    containerView?.cancelPlayPause()
                     if Self.revealsProgressForItemLoading(from: presentation) {
                         showProgress(keepingControls: false)
                     }
@@ -767,6 +789,7 @@ extension VideoPlayer {
 
             lastAutoHideAt = nil
             lastMenuPressAt = nil
+            if mediaSession?.segments.controls === self { mediaSession?.segments.controls = nil }
             mediaSession = nil
             hiddenPlaybackSeconds = .zero
         }
@@ -783,7 +806,7 @@ extension VideoPlayer {
 
             guard !isBeingDismissed,
                   !mediaSession.isStopped,
-                  mediaSession.interruptionMessage == nil,
+                  !mediaSession.isPresentingPlaybackSheet,
                   mediaSession.activity != .loading,
                   presentation == .hidden
             else { return }
@@ -931,15 +954,15 @@ extension VideoPlayer {
             focusesProgress: Bool = true,
             autoHideAt: ContinuousClock.Instant? = nil
         ) {
-            // 中断期间暂停、重试加载和缓冲都会要求露出控制层，一律保持收起，直到中断解除。
-            let interrupted = mediaSession?.interruptionMessage != nil
-            let presentation = interrupted ? .hidden : presentation
+            // 暂停、重试加载和缓冲都可能要求露出控制层，面板关闭前保持收起。
+            let covered = mediaSession?.isPresentingPlaybackSheet == true
+            let presentation = covered ? .hidden : presentation
 
             let wasPresentingSupplement = isPresentingSupplement
             let wasPresentingProgress = isPresentingProgress
             let previousSupplementID = selectedSupplementID
 
-            lastAutoHideAt = interrupted ? nil : autoHideAt
+            lastAutoHideAt = covered ? nil : autoHideAt
             self.presentation = presentation
             if presentation != .controls {
                 focusCoordinator.finishDeferredFocus()

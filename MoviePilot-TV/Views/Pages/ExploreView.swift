@@ -13,7 +13,7 @@ struct ExploreView: View {
   @ObservedObject var navigationCoordinator: ImageNavigationCoordinator
   var allowsRequests = true
   var onReturnToRoot: (UUID) -> Void = { _ in }
-  /// 空页面「打开设置」：跳到设置里的「数据源与顺序」。
+  /// 空页面「打开设置」：跳到设置里的「探索页数据源与顺序」。
   var onOpenSettings: () -> Void = {}
   @Environment(\.scenePhase) private var scenePhase
 
@@ -103,7 +103,6 @@ private struct ExploreRootContent: View {
             EmptyDataView(
               title: "没有已启用的探索数据源",
               systemImage: AppSymbol.tabExplore,
-              description: "在 设置 → 探索页 → 数据源与顺序 里开启",
               actionTitle: "打开设置",
               action: onOpenSettings)
           }

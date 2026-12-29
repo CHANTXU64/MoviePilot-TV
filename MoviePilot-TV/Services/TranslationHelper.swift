@@ -583,15 +583,22 @@ struct TranslationHelper {
    - Returns: 按 `currentLanguage` 本地化的「章节 N」（简体）/「章節 N」（繁体）/「Chapter N」（英文）；
      非默认名只做 trim 原样返回；全为空白时返回空串。
    */
-  nonisolated static func translateChapter(for name: String) -> String {
+  nonisolated static func translateChapter(for name: String, numberOverride: Int? = nil) -> String {
     let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return "" }
+    if let numberOverride, trimmed.wholeMatch(of: /章[节節]\s*\d+/) != nil {
+      return chapterName(numberOverride)
+    }
     let range = NSRange(trimmed.startIndex..., in: trimmed)
     guard let regex = defaultChapterNameRegex,
           let match = regex.firstMatch(in: trimmed, range: range),
           let numberRange = Range(match.range(at: 1), in: trimmed),
           let number = Int(trimmed[numberRange])
     else { return trimmed }
+    return chapterName(numberOverride ?? number)
+  }
+
+  nonisolated static func chapterName(_ number: Int) -> String {
     switch currentLanguage {
     case .zhHans: return "章节 \(number)"
     case .zhHant: return "章節 \(number)"

@@ -10,7 +10,7 @@
 //
 // 修改：删去 iOS 分支（投屏）；按钮列表的 Swiftfin 设置项 `barActionButtons` / `menuActionButtons` 换成
 // `VideoPlayerDefaults` 里的同名常量（取值即 Swiftfin 默认值），过滤规则不变；菜单按钮一律用不带圈的省略号
-// （`AppSymbol.playerMenu`，带圈的已是加载中）。
+// （`AppSymbol.playerMenu`，带圈的已是加载中）。「画面比例」固定在菜单最上面，排在跳过片头等片段操作之前。
 // 工具栏不设默认焦点：控制层的初始焦点由 `PlaybackControls` 交给进度条，工具栏内由系统落到可聚焦的按钮，不会指向禁用的「上一集」。
 //
 
@@ -131,15 +131,46 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                 SubtitleOffset()
             case .versions:
                 Versions()
+            case .videoScale:
+                VideoScaleMenu()
+            }
+        }
+
+        @ViewBuilder
+        private var segmentMenuItems: some View {
+            if let action = mediaSession.segments.introMenuAction {
+                Button {
+                    mediaSession.segments.perform(action, fromMenu: true)
+                } label: {
+                    Label(action.segment.kind.actionTitle, systemImage: AppSymbol.skipSegment)
+                }
+            }
+            if let series = mediaSession.segments.seriesMenuTarget {
+                Menu("本剧片头片尾", systemImage: AppSymbol.seriesSkip) {
+                    Picker("本剧片头片尾", selection: Binding(
+                        get: { mediaSession.segments.seriesMode },
+                        set: { mediaSession.segments.setSeriesMode($0, for: series) }
+                    )) {
+                        Text("跟随预设").tag(PlaybackSkipMode?.none)
+                        ForEach(PlaybackSkipMode.allCases, id: \.self) { mode in
+                            Text(mode.title).tag(Optional(mode))
+                        }
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
+                }
+                .menuOrder(.fixed)
             }
         }
 
         @ViewBuilder
         private var compactView: some View {
             let barButtons = barActionButtons
-            let menuButtons = menuActionButtons.subtracting(barActionButtons)
+            let menuButtons = menuActionButtons.subtracting(barActionButtons + [.videoScale])
 
             Menu {
+                VideoScaleMenu()
+                segmentMenuItems
                 ForEach(
                     barButtons,
                     content: view(for:)
@@ -168,10 +199,12 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                         .coordinatedFocus(ViewState.Focus.action(button.rawValue), selection: $focusedButton)
                 }
 
-                if menuActionButtons.isNotEmpty {
+                if menuActionButtons.isNotEmpty || mediaSession.segments.hasMenuItems {
                     Menu {
+                        VideoScaleMenu()
+                        segmentMenuItems
                         ForEach(
-                            menuActionButtons,
+                            menuActionButtons.subtracting([.videoScale]),
                             content: view(for:)
                         )
                         .withViewContext(.isInMenu)

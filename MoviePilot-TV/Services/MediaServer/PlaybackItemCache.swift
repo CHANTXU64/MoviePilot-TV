@@ -17,6 +17,36 @@ final class PlaybackItemCache {
     }
   }
 
+  nonisolated struct SeasonKey: Hashable, Sendable {
+    let series: Key
+    let season: ServerEpisodeRead.Season
+  }
+
+  /// 同一次按季读取的映射和经本人详情核实的文件一起过期。强刷替换整份结果。
+  @MainActor final class SeasonMap {
+    let entries: [Int: String]
+    var notifiedSeries: Set<Int> = []
+    var verified: [Int: (series: Int, target: MoviePilotEpisode, file: ServerMediaItem)] = [:]
+
+    init(_ entries: [Int: String]) { self.entries = entries }
+
+    enum Comparison { case same, additional, incomplete, conflictingIDs }
+
+    func compare(to season: ServerEpisodeRead.Season) -> Comparison {
+      // 映射每集只返回一份，列表则可能含同集多个版本。
+      let numbers = Set(season.listed.values)
+      for number in numbers {
+        if let mapped = entries[number], season.listed[mapped] != number { return .conflictingIDs }
+      }
+      guard numbers.isSubset(of: entries.keys) else { return .incomplete }
+      return entries.count == numbers.count ? .same : .additional
+    }
+
+    nonisolated deinit {}
+  }
+
+  let episodeMaps: CoalescingCache<SeasonKey, SeasonMap>
+
   private struct PartList: Sendable {
     let files: [PlaybackPart]
     let policy: AdditionalPartsCachePolicy
@@ -29,6 +59,8 @@ final class PlaybackItemCache {
     moviePilotDetails = CoalescingCache(
       ttl: MoviePilotMediaClient.detailTTL, capacity: 32, renewsTTLOnAccess: false, now: now)
     let ttl = EpisodeResolver.episodeIndexTTL
+    episodeMaps = CoalescingCache(
+      ttl: ttl, capacity: 32, renewsTTLOnAccess: false, cancelsAbandonedLoads: true, now: now)
     parts = CoalescingCache(
       ttl: ttl, capacity: 128, renewsTTLOnAccess: false, cancelsAbandonedLoads: true,
       ttlForValue: { $0.policy == .independent && !$0.files.isEmpty ? ttl : nil }, now: now)
@@ -44,11 +76,11 @@ final class PlaybackItemCache {
   }
 
   func additionalParts(
-    for key: PlaybackPartsKey, forceRefresh: Bool, validate: () throws -> Void,
+    for key: PlaybackPartsKey, forceRefresh: Bool, panel: PlaybackPanelRead? = nil, validate: () throws -> Void,
     load: @escaping @MainActor () async throws -> [PlaybackPart]
   ) async throws -> [PlaybackPart] {
     if forceRefresh { parts.removeCachedValue(forKey: key) }
-    return try await parts.value(for: key, forceRefresh: forceRefresh, validate: validate) {
+    return try await parts.value(for: key, forceRefresh: forceRefresh, flightGroup: panel?.flightGroup, validate: validate) {
       PartList(files: try await load(), policy: key.policy)
     }.files
   }
@@ -64,11 +96,13 @@ final class PlaybackItemCache {
 
   func invalidate(server: UUID) {
     moviePilotDetails.invalidate { $0.server == server }
+    episodeMaps.invalidate { $0.series.server == server }
     parts.invalidate { $0.connection == server }
   }
 
   func invalidateDetails() {
     moviePilotDetails.invalidateAll()
+    episodeMaps.invalidateAll()
     parts.invalidate { $0.policy == .derivedFromItem }
   }
 
@@ -76,6 +110,7 @@ final class PlaybackItemCache {
 
   func invalidateAll() {
     moviePilotDetails.invalidateAll()
+    episodeMaps.invalidateAll()
     invalidateParts()
   }
 }

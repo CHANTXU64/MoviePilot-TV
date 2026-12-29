@@ -1,0 +1,439 @@
+import Foundation
+
+/// 季集号属于文件所在的编号体系。只用本人清单中默认顺序无法放置的文件查其他编排。
+nonisolated struct EpisodeGroupRecovery: Sendable {
+  struct Position: Hashable, Sendable {
+    let season: Int
+    let number: Int
+
+    init(season: Int, number: Int) {
+      self.season = season
+      self.number = number
+    }
+
+    init?(_ file: ServerMediaItem) {
+      guard let season = file.seasonNumber, let number = file.episodeNumber else { return nil }
+      self.init(season: season, number: number)
+    }
+  }
+
+  /// 原生归属检查只能收紧找回资格。编排一致、日期相符也不能消除同文件的反证。
+  struct Input: Equatable, Sendable {
+    enum Restriction: Sendable { case externalID, records, sharedPath }
+    let item: ServerMediaItem
+    let position: Position
+    let restriction: Restriction?
+
+    static func prepare(
+      _ pending: [ServerMediaItem], evidence: EpisodeEvidence, transfers: EpisodeTransferEvidence, files: [ServerMediaItem],
+      occupied: () -> Set<String>
+    ) -> [Self] {
+      guard !pending.isEmpty else { return [] }
+      var positions: [String: Set<Position>] = [:]
+      for file in pending {
+        guard let path = file.path, let position = Position(file) else { continue }
+        positions[EpisodeFilePath.normalized(path), default: []].insert(position)
+      }
+      let placed = positions.isEmpty ? [] : Set(occupied().map(EpisodeFilePath.normalized))
+      let conflicts = positions.isEmpty ? [] : transfers.conflictingFiles(in: files)
+      return pending.compactMap { file in
+        guard let position = Position(file) else { return nil }
+        let restriction: Restriction?
+        let path = file.path.map(EpisodeFilePath.normalized)
+        if let path, placed.contains(path) { return nil }
+        if let path, (positions[path]?.count ?? 0) > 1 {
+          restriction = .sharedPath
+        } else if let path, conflicts.contains(path) {
+          restriction = .records
+        } else if evidence.lookups[file.id]?.leavesFileUnplaced == true {
+          restriction = .externalID
+        } else {
+          restriction = nil
+        }
+        return Self(item: file, position: position, restriction: restriction)
+      }
+    }
+  }
+
+  /// 编排表按季共享，媒体库清单按副本核实。表覆盖了某季，不能说明所有副本的这一季都已读到。
+  struct Scope {
+    typealias Copy = ServerEpisodeIndex.SeasonCopy
+    private(set) var numbers: [Int: Set<Int>] = [:]
+    private var copies = Set<Copy>()
+    private let targets: Set<Int>
+    var seasons: Set<Int> { Set(numbers.keys) }
+
+    init(_ index: ServerEpisodeIndex, seeking ids: Set<Int> = []) {
+      targets = ids.isEmpty ? [] : ids.subtracting(index.episodeIDs)
+      for input in index.recoveryInputs {
+        let file = input.item, position = input.position
+        numbers[position.season, default: []].insert(position.number)
+        let copy = Copy(file, listedSeriesIDs: index.listedSeriesIDs)
+        guard let id = copy.seriesID, index.copyCoverage.covers(file, in: id) else { continue }
+        copies.insert(copy)
+      }
+    }
+
+    /// 只在本人实际有文件的位置核对目标。跨编排时显示季号无法限定原生季，目标只决定是否补查。
+    func uncoveredSeasons(in directory: EpisodeGroupRecovery) -> Set<Int> {
+      var missing = targets
+      var gaps = Set<Int>()
+      for (season, episodes) in numbers {
+        for number in episodes {
+          guard let mappings = directory.entries[Position(season: season, number: number)] else {
+            gaps.insert(season)
+            continue
+          }
+          if !missing.isEmpty { missing.subtract(mappings.keys) }
+        }
+      }
+      return missing.isEmpty ? gaps : seasons
+    }
+
+    func verifiedCopies(excluding failed: Set<Int>) -> Set<Copy> {
+      copies.filter { copy in copy.season.map { !failed.contains($0) } == true }
+    }
+  }
+
+  /// 仅记录本次登录实际找回过的文件。展示顺序可变，文件和原生位置必须仍在本人清单中。
+  struct Previous {
+    let destination: PlaybackServer.Destination
+    let series: Int
+    private struct File: Hashable {
+      let id: String
+      let copy: Scope.Copy
+      let path: String?
+      let number: Int?
+
+      init(_ item: ServerMediaItem, in index: ServerEpisodeIndex) {
+        id = item.id
+        copy = Scope.Copy(item, listedSeriesIDs: index.listedSeriesIDs)
+        path = item.path
+        number = item.episodeNumber
+      }
+    }
+    private var ids: [File: Set<Int>] = [:]
+
+    init(destination: PlaybackServer.Destination, series: Int) {
+      self.destination = destination
+      self.series = series
+    }
+
+    func apply(to index: inout ServerEpisodeIndex) {
+      for file in index.unplacedFiles {
+        index.previousRecoveryIDs[file.id] = ids[File(file, in: index)]
+      }
+    }
+
+    var isEmpty: Bool { ids.isEmpty }
+
+    mutating func update(from index: ServerEpisodeIndex, verified: Set<Scope.Copy>) {
+      ids = ids.filter { !verified.contains($0.key.copy) }
+      for (episode, candidates) in index.uncertain {
+        for candidate in candidates where candidate.match.recovery != nil {
+          let file = File(candidate.item, in: index)
+          guard verified.contains(file.copy) else { continue }
+          ids[file, default: []].insert(episode)
+        }
+      }
+    }
+  }
+
+  /// 记录只提供编排线索。任何一条记录都不能证明本人能看到这份文件。
+  struct Hints: Sendable {
+    private(set) var groups: Set<String> = []
+    private var orders: [Position: Set<String>] = [:]
+
+    init(records: [EpisodeTransferRecord] = [], complete: Bool = false) {
+      for record in records {
+        guard let path = record.path, !path.hasSuffix("/"), !path.hasSuffix("\\"),
+          Self.videoExtensions.contains((path as NSString).pathExtension.lowercased()),
+          let placement = record.placement else { continue }
+        let group = placement.list.episodeGroup ?? ""
+        if !group.isEmpty { groups.insert(group) }
+        guard complete else { continue }
+        for number in placement.episodes {
+          let position = Position(season: placement.list.season, number: number)
+          orders[position, default: []].insert(group)
+        }
+      }
+    }
+
+    func supports(_ group: String, at position: Position) -> Bool {
+      orders[position] == [group]
+    }
+
+    private static let videoExtensions: Set<String> = [
+      "mkv", "mp4", "m4v", "mov", "avi", "wmv", "flv", "webm", "mpg", "mpeg", "ts", "m2ts", "m2t",
+      "mts", "vob", "iso", "strm", "rmvb", "asf", "divx", "ogm", "3gp"
+    ]
+  }
+
+  private struct Entry: Sendable {
+    let group: String
+    let episode: TmdbEpisode
+  }
+  /// 默认编号缺位的依据。空集表还需要季目录证明没有这一季。
+  struct Native: Equatable, Sendable {
+    let list: CoalescingCache<String, [TmdbEpisode]>.Observation
+    let catalog: CoalescingCache<SessionScope.SeasonQuery, [TmdbSeason]>.Observation?
+
+    @MainActor var superseded: Bool { list.isSuperseded || catalog?.isSuperseded == true }
+    @MainActor var fallback: Bool { list.isRefreshFallback || catalog?.isRefreshFallback == true }
+  }
+
+  /// 文件的日期依据随单集身份保留，目录的有效性只约束本次开流。
+  struct Dates: Equatable, Sendable {
+    var values: Set<String> = []
+
+    func conflict(with detail: ServerMediaItem) -> AirDateCheck? {
+      guard detail.tmdbEpisodeID == nil else { return nil }
+      for date in values.sorted() {
+        let check = AirDateCheck.compare(server: detail.premiereDate, moviePilot: date)
+        if case .differs = check { return check }
+      }
+      return nil
+    }
+  }
+
+  /// 默认编号缺位和其他编排的对应关系共同决定本季是否允许自动播放。
+  struct Evidence: Equatable, Sendable {
+    let native: Native
+    var dates = Dates()
+    let groups: CoalescingCache<String, [EpisodeGroup]>.Observation
+    let catalogs: [String: CoalescingCache<String, [TmdbSeason]>.Observation]
+    let lists: [EpisodeListKey: CoalescingCache<String, [TmdbEpisode]>.Observation]
+
+    @MainActor var superseded: Bool {
+      native.superseded || groups.isSuperseded || catalogs.values.contains(where: { $0.isSuperseded })
+        || lists.values.contains(where: { $0.isSuperseded })
+    }
+
+    @MainActor var verified: Bool {
+      !superseded && !native.fallback && !groups.isRefreshFallback && !catalogs.values.contains(where: { $0.isRefreshFallback })
+        && !lists.values.contains(where: { $0.isRefreshFallback })
+    }
+
+    @MainActor func check() throws {
+      guard verified else { throw PlaybackError.episodeUnavailable("分季顺序已变化或暂时无法核实，请重新核对") }
+    }
+  }
+  private var entries: [Position: [Int: [Entry]]] = [:]
+  private(set) var failedSeasons: Set<Int> = []
+
+  mutating func include(group: String, season: Int, list: [TmdbEpisode], count: Int?) {
+    var numbers: Set<Int> = []
+    var ids: Set<Int> = []
+    for episode in list {
+      guard let number = episode.episodeNumber, number > 0, let id = episode.id, id > 0 else {
+        failedSeasons.insert(season)
+        continue
+      }
+      if !numbers.insert(number).inserted || !ids.insert(id).inserted { failedSeasons.insert(season) }
+      let position = Position(season: season, number: number)
+      entries[position, default: [:]][id, default: []].append(Entry(group: group, episode: episode))
+    }
+    // 集数来自同一组同一季的分集数组，缩短和增长都表示两份资料尚未对齐。
+    if list.isEmpty || (count.map { $0 != list.count } ?? false) { failedSeasons.insert(season) }
+  }
+
+  /// 先收齐同一个文件在各套编号中的解释，再过滤本服已有的集。否则已命中集会把二选一误变成唯一。
+  func applying(
+    to original: ServerEpisodeIndex, hints: Hints, manual: Bool = false, unverified: Set<Int> = [],
+    superseded: Set<Int> = [], evidence: [Int: Evidence] = [:]
+  ) -> ServerEpisodeIndex {
+    var result = original
+    result.checkingGroups = false
+    result.recoveryFailures = failedSeasons.union(unverified).union(superseded)
+    // 同一副本同一季已核实的单集可以反驳编排。合并文件只用首集，不能用覆盖到的后续集反驳首集。
+    var contradicted: [ServerEpisodeIndex.SeasonCopy: Set<String>] = [:]
+    var placed = Set<String>()
+    for (id, files) in original.confirmed {
+      for file in files {
+        placed.insert(file.id)
+        guard let position = Position(file), let alternatives = entries[position],
+          file.tmdbEpisodeID.map({ $0 == id }) ?? (original.coverageByFile[file.id] == nil) else { continue }
+        let copy = ServerEpisodeIndex.SeasonCopy(file, listedSeriesIDs: original.listedSeriesIDs)
+        for (other, sources) in alternatives where other != id {
+          contradicted[copy, default: []].formUnion(sources.map(\.group))
+        }
+      }
+    }
+    var candidates: [Int: [ServerEpisodeIndex.UncertainFile]] = [:]
+    var proofs: [String: Evidence] = [:]
+    for input in original.recoveryInputs where !placed.contains(input.item.id) {
+      let file = input.item, position = input.position
+      guard !superseded.contains(position.season), let possible = entries[position] else { continue }
+      let copy = ServerEpisodeIndex.SeasonCopy(file, listedSeriesIDs: original.listedSeriesIDs)
+      let rejected = contradicted[copy] ?? []
+      for (id, sources) in possible {
+        guard let entry = sources.min(by: { $0.group < $1.group }) else { continue }
+        let dates = sources.map { AirDateCheck.compare(server: file.premiereDate, moviePilot: $0.episode.airDate) }
+        let conflict = dates.first { if case .differs = $0 { return true }; return false }
+        let date = conflict ?? (dates.contains(.matches) ? .matches : .unknown)
+        // MP 与媒体库可能使用不同译名或繁简版本，标题差异本身不能推翻唯一的编号对应。
+        let state: UncertainEpisodeMatch.Recovery
+        if input.restriction == .records || input.restriction == .sharedPath {
+          state = .conflict
+        } else if input.restriction == .externalID || manual || possible.count != 1 || result.recoveryFailures.contains(position.season) {
+          state = .ambiguous
+        } else if conflict != nil || sources.allSatisfy({ rejected.contains($0.group) }) {
+          state = .conflict
+        } else {
+          state = date == .matches ? .dated : .numbered
+        }
+        let match = UncertainEpisodeMatch(
+          season: position.season, episode: position.number, episodeGroup: entry.group, airDate: date,
+          serverHasNoMetadata: file.externalIDs.isEmpty && file.premiereDate == nil,
+          numberingConflict: input.restriction == .records, pathConflict: input.restriction == .sharedPath,
+          recovery: state, preferredByHistory: state != .conflict && sources.contains { hints.supports($0.group, at: position) })
+        if var proof = evidence[position.season] {
+          // 只给自动落位的文件保留日期依据，转为本集首选后仍随同一份文件复核。
+          if !match.requiresManualConfirmation { proof.dates = Dates(values: Set(sources.compactMap(\.episode.airDate))) }
+          proofs[file.id] = proof
+        }
+        candidates[id, default: []].append(.init(item: file, match: match))
+      }
+    }
+    for (id, files) in candidates { result.addRecovered(files, for: id, evidence: proofs) }
+    return result
+  }
+
+  /// 每个任务依次读一组的季表和相关分集表。组内季号取季表的 order，不能用单集原季号。
+  @MainActor
+  static func read(
+    _ request: Scope, groups: [EpisodeGroup], preferred: @MainActor () -> Set<String>, reads: MoviePilotReads,
+    onPartial: @MainActor (Self) async throws -> Void
+  ) async throws -> Self {
+    var result = Self()
+    let seasons = request.seasons
+    var seen: Set<String> = []
+    let ids = groups.compactMap { group -> String? in
+      guard group.episode_count != 0 else { return nil }
+      guard let id = group.id.nilIfBlank, id.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" })
+      else { result.failedSeasons = seasons; return nil }
+      return seen.insert(id).inserted ? id : nil
+    }
+    let base = result
+    var responses: [String: GroupRead] = [:]
+    try await readGroups(ids, request: request, covering: [], preferred: preferred, reads: reads) { id, group, remaining in
+      responses[id] = group
+      result.merge(group.value)
+      if remaining > 0, !group.value.entries.isEmpty {
+        var interim = result
+        interim.failedSeasons = seasons
+        try await onPartial(interim)
+      }
+    }
+
+    let uncovered = request.uncoveredSeasons(in: result)
+    let retry = ids.filter { id in
+      guard let group = responses[id], !group.absent.isDisjoint(with: uncovered) else { return false }
+      return reads.canRefreshCatalog(id)
+    }
+    guard !retry.isEmpty else { return result }
+    try await readGroups(retry, request: request, covering: uncovered, preferred: preferred, reads: reads) { id, group, _ in
+      responses[id] = group
+    }
+    // 复核可能同时撤销旧目录里的位置。每组只使用最新的一份，保留其他组已经核实的结果。
+    result = base
+    for id in ids {
+      if let group = responses[id] { result.merge(group.value) }
+    }
+    return result
+  }
+
+  private mutating func merge(_ other: Self) {
+    failedSeasons.formUnion(other.failedSeasons)
+    for (position, byID) in other.entries {
+      for (id, sources) in byID {
+        entries[position, default: [:]][id, default: []].append(contentsOf: sources)
+      }
+    }
+  }
+
+  private struct GroupRead: Sendable {
+    let value: EpisodeGroupRecovery
+    var absent: Set<Int> = []
+  }
+
+  @MainActor
+  private static func readGroups(
+    _ ids: [String], request: Scope, covering seasons: Set<Int>, preferred: @MainActor () -> Set<String>,
+    reads: MoviePilotReads, receive: @MainActor (String, GroupRead, Int) async throws -> Void
+  ) async throws {
+    try await withThrowingTaskGroup(of: (String, GroupRead).self) { tasks in
+      var waiting = ids[...]
+      var remaining = ids.count
+      // 本人历史可能晚于首批季表请求返回，只调整还没派发的组。
+      func submitNext(_ priority: Set<String>) {
+        let index = waiting.firstIndex(where: priority.contains) ?? waiting.startIndex
+        let id = waiting.remove(at: index)
+        tasks.addTask { (id, try await readGroup(id, request: request, covering: seasons, reads: reads)) }
+      }
+      let initial = preferred()
+      for _ in 0..<min(ids.count, EpisodeMatchLoader.concurrentListReads) { submitNext(initial) }
+      while let (id, group) = try await tasks.next() {
+        try Task.checkCancellation()
+        remaining -= 1
+        if !waiting.isEmpty { submitNext(preferred()) }
+        try await receive(id, group, remaining)
+      }
+    }
+  }
+
+  @MainActor
+  private static func readGroup(
+    _ id: String, request: Scope, covering required: Set<Int>, reads: MoviePilotReads
+  ) async throws -> GroupRead {
+    let seasons = request.seasons
+    let catalog: [TmdbSeason]
+    do {
+      catalog = try await reads.seasons(episodeGroup: id, covering: required)
+    } catch {
+      try Task.checkCancellation()
+      return GroupRead(value: .unavailable(seasons))
+    }
+    guard !catalog.isEmpty else { return GroupRead(value: .unavailable(seasons)) }
+    let initial = try await readLists(id, numbers: request.numbers, catalog: catalog, reads: reads)
+    guard initial.mismatch else {
+      return GroupRead(value: initial.result, absent: seasons.subtracting(catalog.compactMap(\.season_number)))
+    }
+
+    // 追更时分集表可能先更新。整组共用一次季表复核，按最新目录重新判断哪些季存在，分集表沿用本轮快照。
+    let latest = try await reads.seasons(episodeGroup: id, rechecking: true)
+    guard latest != catalog else { return GroupRead(value: initial.result) }
+    let updated = try await readLists(id, numbers: request.numbers, catalog: latest, reads: reads)
+    return GroupRead(value: updated.result)
+  }
+
+  @MainActor
+  private static func readLists(
+    _ id: String, numbers: [Int: Set<Int>], catalog: [TmdbSeason], reads: MoviePilotReads
+  ) async throws -> (result: Self, mismatch: Bool) {
+    var result = Self()
+    var mismatch = false
+    var found: Set<Int> = []
+    for entry in catalog {
+      guard let season = entry.season_number, season >= 0 else { result.failedSeasons = Set(numbers.keys); continue }
+      guard let required = numbers[season] else { continue }
+      guard found.insert(season).inserted else { result.failedSeasons.insert(season); continue }
+      do {
+        let key = EpisodeListKey(episodeGroup: id, season: season)
+        let list = try await reads.seasonList(key, covering: required)
+        if let count = entry.episode_count, count != list.count { mismatch = true }
+        result.include(group: id, season: season, list: list, count: entry.episode_count)
+      } catch {
+        try Task.checkCancellation()
+        result.failedSeasons.insert(season)
+      }
+    }
+    return (result, mismatch)
+  }
+
+  static func unavailable(_ seasons: Set<Int>) -> Self {
+    var result = Self()
+    result.failedSeasons = seasons
+    return result
+  }
+}

@@ -11,6 +11,8 @@ final class EpisodeGroupCatalog {
   let owner: APIServiceSessionSnapshot
   private var loadedGroups: [EpisodeGroup]?
   var groups: [EpisodeGroup] { loadedGroups ?? [] }
+  /// 零集的组仍可在分季行选择。只有成功读到空列表才能省略整行。
+  var hasNoGroups: Bool { loadedGroups?.isEmpty == true }
   var hasOnlyDefaultOrder: Bool { loadedGroups?.allSatisfy { $0.episode_count == 0 } == true }
   private(set) var hasLoadFailed = false
   /// 手动重试时递增，界面把它放进加载任务的 id 以重新发起读取。

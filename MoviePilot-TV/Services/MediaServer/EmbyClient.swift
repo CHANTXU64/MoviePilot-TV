@@ -56,6 +56,23 @@ struct EmbyClient {
   let deviceID: String
   private let apiKey: String
   private let session: URLSession
+  var panelRead: PlaybackPanelRead?
+  /// 只给本次连接副本首次定位用，后续请求共享面板的剩余时间。
+  @MainActor final class AddressProbe {
+    nonisolated deinit {}
+
+    private var checked = false
+    func claim() -> Bool {
+      defer { checked = true }
+      return !checked
+    }
+  }
+  var addressProbe: AddressProbe?
+
+  private func lookupTimeout(_ requested: TimeInterval?) -> TimeInterval? {
+    guard let panelRead else { return requested }
+    return addressProbe?.claim() == true ? min(Self.quickTimeout, panelRead.requestTimeout) : panelRead.requestTimeout
+  }
 
   init(
     baseURL: URL, apiKey: String, deviceID: String = PlaybackDevice.id,
@@ -97,6 +114,22 @@ struct EmbyClient {
   /// 章节截图地址，规则同 `imageURL`。
   func chapterImageURL(itemID: String, index: Int, tag: String) -> URL? {
     try? url(["Items", itemID, "Images", "Chapter", String(index)], query: ["tag": tag, "maxWidth": "640", "quality": "90"])
+  }
+
+  /// 只取本次已选版本的目标地址。服务器密钥既不能附加，也不能由片源带去第三方。
+  func strmURL(for version: PlaybackVersion, source: EmbyMediaSource) -> URL? {
+    guard version.uniqueSourceID == source.id,
+      source.isUnresolvedSTRM || (version.source.itemID == version.item.id
+        && version.item.path?.lowercased().hasSuffix(".strm") == true),
+      let url = source.directSTRMCandidate, !apiKey.isEmpty,
+      // 原生 HLS 不提供逐跳校验，已知播放列表直接交给 Emby 取流。
+      !["m3u8", "m3u", "hls"].contains(source.container?.lowercased() ?? ""),
+      !["m3u8", "m3u"].contains(url.pathExtension.lowercased()),
+      url.absoluteString.range(of: apiKey, options: .caseInsensitive) == nil,
+      let decoded = url.absoluteString.removingPercentEncoding,
+      decoded.range(of: apiKey, options: .caseInsensitive) == nil
+    else { return nil }
+    return url
   }
 
   /// 直接播放原文件的流地址。密钥放在 query 里，此地址不得写入日志。
@@ -172,7 +205,7 @@ struct EmbyClient {
   /// 404 或返回了其他条目时，所请求的条目不可用。播放和进度写回都不能借用其他条目的数据。
   func item(id: String, userID: String, timeout: TimeInterval? = nil) async throws -> EmbyItem? {
     do {
-      let data = try await send(url(["Users", userID, "Items", id]), timeout: timeout)
+      let data = try await send(url(["Users", userID, "Items", id]), timeout: lookupTimeout(timeout))
       let item = try await Self.decode(EmbyItem.self, from: data)
       return item.id == id ? item : nil
     } catch EmbyClientError.http(404) {
@@ -181,48 +214,92 @@ struct EmbyClient {
   }
 
   /// 分段列表必须完整，跳过无法解码的项会改变后续段的位置。
-  func additionalParts(itemID: String, userID: String) async throws -> [EmbyItem] {
+  func additionalParts(itemID: String, userID: String) async throws -> [EmbyAdditionalPart] {
     let data = try await send(
-      url(["Videos", itemID, "AdditionalParts"], query: ["UserId": userID]), timeout: Self.quickTimeout)
+      url(["Videos", itemID, "AdditionalParts"], query: ["UserId": userID, "Fields": "Chapters"]),
+      timeout: panelRead?.requestTimeout ?? Self.quickTimeout)
     return try await Self.decode(AdditionalParts.self, from: data).items
   }
 
   nonisolated private struct AdditionalParts: Decodable, Sendable {
-    let items: [EmbyItem]
+    let items: [EmbyAdditionalPart]
     enum CodingKeys: String, CodingKey { case items = "Items" }
   }
 
-  /// 一次读多个条目（首页「最近添加」看哪些刮到了外部编号）。不在这台服务器上的不返回。
-  func items(ids: [String], userID: String, timeout: TimeInterval? = nil) async throws -> [EmbyItem] {
+  /// 批量补查清单外的副本。电影需要和外部编号查询一致的版本、分卷及进度字段。
+  func items(
+    ids: [String], userID: String, includingMediaSources: Bool = false, timeout: TimeInterval? = nil
+  ) async throws -> [EmbyItem] {
+    let fields = includingMediaSources ? Self.searchFields(true) : "ProviderIds,DateCreated"
     let data = try await send(
-      url(["Users", userID, "Items"], query: ["Ids": ids.joined(separator: ","), "Fields": "ProviderIds,DateCreated"]),
-      timeout: timeout)
+      url(["Users", userID, "Items"], query: ["Ids": ids.joined(separator: ","), "Fields": fields]),
+      timeout: panelRead?.requestTimeout ?? timeout)
     return try await Self.decode(EmbyItemsPage.self, from: data).items
+  }
+
+  private static func searchFields(_ includingMediaSources: Bool) -> String {
+    "ProviderIds,Overview,PremiereDate,PartCount,Path" + (includingMediaSources ? ",MediaSources,UserDataLastPlayedDate" : "")
   }
 
   /// 按外部编号找条目（`AnyProviderIdEquals`，如 `tmdb.12345`），返回的是这台服务器自己的条目 ID。
   /// 不认识这个参数的服务器会返回不相干的条目，调用方须再核对返回条目的类型和编号。
   /// 带上简介和首播日期，MoviePilot 缺展示信息时用。
-  /// `includingMediaSources`：详情页进度分母修正要按版本列表取回正片片长（花絮排首位时）；起播和查找条目
-  /// 只需要编号和展示信息，不带版本列表，减少回包和解析开销。
+  /// 起播需要条目路径来识别已经解析出真实容器的 STRM。电影详情页额外读取版本列表和最后播放时间，
+  /// 用正片片长计算进度，合并同一文件的多个版本，并从几份文件中选出最近看的那份。
   func items(
     withAnyProviderID keys: [String], type: String?, userID: String, includingMediaSources: Bool = false,
     timeout: TimeInterval? = nil
-  ) async throws -> [EmbyItem] {
-    // 列表只返回显式请求的分卷数量，单条目查询则默认带上。
-    let fields = "ProviderIds,Overview,PremiereDate,PartCount" + (includingMediaSources ? ",MediaSources" : "")
-    let data = try await send(
-      url(
-        ["Users", userID, "Items"],
-        query: [
-          "Recursive": "true",
-          "AnyProviderIdEquals": keys.joined(separator: ","),
-          "IncludeItemTypes": type,
-          "Fields": fields,
-          "Limit": "20",
-        ]),
-      timeout: timeout)
-    return try await Self.decode(EmbyItemsPage.self, from: data).items
+  ) async throws -> (items: [EmbyItem], hasMore: Bool) {
+    let fields = Self.searchFields(includingMediaSources)
+    let matches = Set(keys.map { $0.lowercased() })
+    let limit = 20
+    @MainActor @Sendable
+    func fetch(_ start: Int) async throws -> EmbyItemsPage {
+      let data = try await send(
+        url(["Users", userID, "Items"], query: [
+          "Recursive": "true", "AnyProviderIdEquals": keys.joined(separator: ","),
+          "IncludeItemTypes": type, "Fields": fields, "Limit": String(limit),
+          "StartIndex": start == 0 ? nil : String(start),
+        ]), timeout: start == 0 ? lookupTimeout(timeout) : panelRead?.requestTimeout)
+      return try await Self.decode(EmbyItemsPage.self, from: data)
+    }
+    var seen = Set<String>()
+    var result: [EmbyItem] = []
+    var offset = 0
+    var incomplete = false
+    var page = try await fetch(0)
+    while true {
+      try Task.checkCancellation()
+      let new = page.items.filter { seen.insert($0.id).inserted }
+      result += new
+      offset += page.rawCount
+      if panelRead != nil, new.count < page.rawCount { incomplete = true }
+      let more = page.total.map { offset < $0 } ?? (page.rawCount == limit)
+      guard more else { return (result, incomplete) }
+      // 有的服务忽略编号过滤或分页。只在这一页确实返回新命中时继续。
+      guard let panelRead, new.contains(where: { item in
+        ExternalMediaID.normalizedTable(item.providerIDs).contains { matches.contains("\($0.key).\($0.value)".lowercased()) }
+      }) else { return (result, true) }
+      // 后页不能耗尽首批文件建立集索引和发布的时间，预留本轮剩余时间的一成，最多一秒。
+      let remaining = panelRead.remaining
+      guard remaining > .zero else { return (result, true) }
+      let next: Result<EmbyItemsPage, Error>? = await PlaybackMetadataLookup.withinTimeout(
+        remaining - min(.seconds(1), remaining / 10)
+      ) { [offset] in
+        do { return .success(try await fetch(offset)) } catch { return .failure(error) }
+      }
+      try Task.checkCancellation()
+      guard let next else { return (result, true) }
+      do {
+        page = try next.get()
+      } catch let error as EmbyClientError {
+        switch error {
+        case .http(401), .http(403): throw error
+        case .unreachable(false), .invalidResponse, .http: return (result, true)
+        default: throw error
+        }
+      }
+    }
   }
 
   /// 剧集的全部集（按 Emby 顺序，带用户观看数据、外部编号、文件路径和首播日期），不含缺失的集。
@@ -236,7 +313,7 @@ struct EmbyClient {
         query: [
           "UserId": userID, "IsMissing": "false",
           "Fields": "ProviderIds,Path,PremiereDate,Overview,UserDataLastPlayedDate,PartCount",
-        ]))
+        ]), timeout: panelRead?.requestTimeout)
     return try await Self.decode(EmbyItemsPage.self, from: data).items
   }
 
@@ -283,7 +360,7 @@ struct EmbyClient {
         ]),
       ])
     ])
-    let data = try await send(target, semantics: .queryPost, body: profile)
+    let data = try await send(target, semantics: .queryPost, body: profile, timeout: panelRead?.requestTimeout)
     return try await Self.decode(EmbyPlaybackInfo.self, from: data)
   }
 

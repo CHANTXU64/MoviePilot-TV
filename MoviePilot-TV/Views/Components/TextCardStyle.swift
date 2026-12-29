@@ -6,24 +6,33 @@ import SwiftUI
 ///
 /// `emphasizesFocus` 给一排、一列外观相近的卡片（资源、字幕结果、短评等）用：
 /// 「聚焦增强显示」生效时，聚焦底板再提亮到 30% 白并描一圈白边。单独一块的卡片（简介、占位）不传。
+///
+/// 整行宽的卡片（下载、整理记录）按 1.06 倍会伸出屏幕边距一大截，用 `focusedScale`、`pressedScale` 传小一点的倍数。
 struct TextCardFocusAppearance: ViewModifier {
   let isFocused: Bool
   var isPressed = false
   var emphasizesFocus = false
+  let focusedScale: CGFloat
+  let pressedScale: CGFloat
 
   private var focusEmphasis = FocusEmphasisSetting()
 
   static let cornerRadius: CGFloat = 24
-  static let focusedScale: CGFloat = 1.06
-  static let pressedScale: CGFloat = 1.03
+  static let defaultFocusedScale: CGFloat = 1.06
+  static let defaultPressedScale: CGFloat = 1.03
   static let fillOpacity = 0.08
   static let focusedFillOpacity = 0.2
   static let emphasizedFocusedFillOpacity = 0.3
 
-  init(isFocused: Bool, isPressed: Bool = false, emphasizesFocus: Bool = false) {
+  init(
+    isFocused: Bool, isPressed: Bool = false, emphasizesFocus: Bool = false,
+    focusedScale: CGFloat = Self.defaultFocusedScale, pressedScale: CGFloat = Self.defaultPressedScale
+  ) {
     self.isFocused = isFocused
     self.isPressed = isPressed
     self.emphasizesFocus = emphasizesFocus
+    self.focusedScale = focusedScale
+    self.pressedScale = pressedScale
   }
 
   private var isEmphasized: Bool { emphasizesFocus && focusEmphasis.isActive }
@@ -35,7 +44,7 @@ struct TextCardFocusAppearance: ViewModifier {
       .background(shape.fill(Color.white.opacity(isFocused ? focusedFill : Self.fillOpacity)))
       .focusEmphasisRing(isActive: isEmphasized, isFocused: isFocused, shape: shape)
       .clipShape(shape)
-      .scaleEffect(isFocused ? (isPressed ? Self.pressedScale : Self.focusedScale) : 1)
+      .scaleEffect(isFocused ? (isPressed ? pressedScale : focusedScale) : 1)
       .shadow(color: .black.opacity(isFocused ? 0.45 : 0), radius: 24, y: 14)
       .animation(.easeOut(duration: 0.18), value: isFocused)
       .animation(.easeInOut(duration: 0.1), value: isPressed)

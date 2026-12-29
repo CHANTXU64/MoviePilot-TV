@@ -217,6 +217,21 @@ final class EpisodePlaybackModelTests: XCTestCase {
     [EpisodeListKey(episodeGroup: nil, season: 1): defaultSeason(count: 12, firstID: 101)]
   }
 
+  func testMostRecentVerifiedFileWinsAcrossServersRegardlessOfCatalogOrder() {
+    let first = serverEpisode("a", tmdb: 101)
+    let second = serverEpisode("b", tmdb: 101)
+    var a = ServerEpisodeIndex(serverName: "A", hasSeries: true, episodes: [first])
+    var b = ServerEpisodeIndex(serverName: "B", hasSeries: true, episodes: [second])
+    a.preferVerified(first, for: 101, order: 0)
+    b.preferVerified(second, for: 101, order: 1)
+    let choices: [ServerEpisodeLookup] = [.loaded(a), .loaded(b)]
+    for list in [choices, Array(choices.reversed())] {
+      XCTAssertEqual(EpisodeAvailability.resolve(episode(101), lookups: list), .playable(server: "B"))
+      XCTAssertEqual(EpisodeAvailability.serverFile(episode(101), lookups: list)?.item.id, "b")
+    }
+    XCTAssertEqual(EpisodeAvailability.serverFile(episode(101), lookups: [.loaded(a)])?.item.id, "a")
+  }
+
   func testMultiEpisodeFileCoversTheLaterEpisodesWhenNumberingMatches() {
     // S01E09-E10 只记了 E09 的 TMDB 单集 ID（109）；按默认顺序列表核对后，E10（110）也在这个文件里。
     let file = multiFile("e9-10", tmdb: 109, from: 9, to: 10)
@@ -227,7 +242,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
     XCTAssertEqual(index.availability(of: 111), .notOnServer, "文件之外的集照常按没有")
     XCTAssertEqual(index.summary.byEpisodeID, 2, "一个文件只算一次")
     XCTAssertEqual(
-      ServerEpisodeIndex.requiredLists(for: [serverEpisode("e8", tmdb: 108), file], records: []),
+      ServerEpisodeIndex.listRequest(for: [serverEpisode("e8", tmdb: 108), file], records: []).all,
       [EpisodeListKey(episodeGroup: nil, season: 1)])
   }
 
@@ -235,8 +250,17 @@ final class EpisodePlaybackModelTests: XCTestCase {
     // 文件的 TMDB 单集 ID 在默认顺序里是第 8 集，和文件名的 E09 对不上：不知道文件按哪套编号，不推算。
     let file = multiFile("e9-10", tmdb: 108, from: 9, to: 10)
     let index = ServerEpisodeIndex(serverName: "emby", hasSeries: true, episodes: [file], lists: defaultLists)
-    XCTAssertEqual(index.availability(of: 110), .notOnServer)
-    XCTAssertEqual(index.availability(of: 109), .notOnServer)
+    XCTAssertEqual(index.availability(of: 108), .playable(server: "emby"))
+    for id in [109, 110] {
+      guard case .failed = index.availability(of: id) else { return XCTFail("合并范围未核实不能判缺") }
+      XCTAssertNil(index.playableEpisode(tmdbEpisodeID: id))
+      XCTAssertFalse(index.availability(of: id).allowsTrial)
+    }
+    XCTAssertEqual(index.availability(of: 111), .notOnServer)
+    let episode = MoviePilotEpisode(TmdbEpisode(id: 110, episodeNumber: 10), season: 1, index: 9)
+    guard case .unknown = EpisodeQueueStatus.resolve(episode, current: .loaded(index), others: []) else {
+      return XCTFail("不能静默跳过可能在合并文件里的集")
+    }
     let unread = ServerEpisodeIndex(serverName: "emby", hasSeries: true, episodes: [multiFile("f", tmdb: 109, from: 9, to: 10)])
     XCTAssertEqual(unread.availability(of: 110), .notOnServer, "没给默认顺序列表时不推算")
   }
@@ -330,52 +354,55 @@ final class EpisodePlaybackModelTests: XCTestCase {
   @MainActor
   func testPlaybackSettingRowsFollowBackendVersionAndToggle() {
     let old = playback(BackendVersion("v3.3.1"), admin: false)
-    XCTAssertEqual(SystemViewModel.playbackSettingRows(availability: old, inAppPlaybackEnabled: true, supportsTrueHD: true), [.versionRequirement])
+    XCTAssertEqual(SystemViewModel.playbackSettingRows(availability: old, inAppPlaybackEnabled: true), [.versionRequirement])
     XCTAssertEqual(old.versionRequirementText(rawVersion: nil).summary, "需要 v3.3.2")
-    let current = playback(BackendVersion("v3.3.2").pending, admin: false)
-    let commonRows: [SystemViewModel.PlaybackSettingRow] = [
-      .inAppPlayback, .upscalesFullHDVideo, .anime4K, .preferAtmos, .losslessSurroundAudio, .trueHD,
-        .fastStart, .audioLanguage, .subtitleLanguage,
-      .subtitleMode, .defaultTextStyle, .clearTrackMemory, .clearVersionMemory,
+    let sections: [SystemViewModel.PlaybackSettingSection] = [
+      .init(title: "播放", rows: [.inAppPlayback]),
+      .init(title: "画面", rows: [.upscalesFullHDVideo, .anime4K, .preferAtmos]),
+      .init(title: "声音", rows: [.losslessSurroundAudio]),
+      .init(title: "播放记忆", rows: [.clearMemory]),
     ]
+    let preferences: [SystemViewModel.PlaybackSettingSection] = [
+      .init(title: "语言与字幕", rows: [.audioLanguage, .subtitleLanguage, .subtitleMode, .defaultTextStyle]),
+      .init(title: "片头片尾", rows: [.skip(.intro), .skip(.credits)]),
+    ]
+    XCTAssertEqual(SystemViewModel.playbackPreferenceSections(availability: old, inAppPlaybackEnabled: true), [])
+    let diagnostics: [SystemViewModel.PlaybackSettingRow] = [.discScanDiagnostics, .nativeVideoFrameDiagnostics]
+    XCTAssertEqual(SystemViewModel.advancedSettingRows(availability: old, inAppPlaybackEnabled: true), [])
     for admin in [true, false] {
       let account = playback(BackendVersion("v3.3.2").pending, admin: admin)
       XCTAssertEqual(
-        SystemViewModel.playbackSettingRows(availability: account, inAppPlaybackEnabled: true, supportsTrueHD: true),
-        commonRows + [.moviePilotOnly], "支持经 MoviePilot 播放时所有账号都能看到开发者开关")
+        SystemViewModel.playbackSettingSections(availability: account, inAppPlaybackEnabled: true), sections)
       XCTAssertEqual(
-        SystemViewModel.playbackSettingRows(availability: account, inAppPlaybackEnabled: false, supportsTrueHD: true), [.inAppPlayback])
+        SystemViewModel.playbackPreferenceSections(availability: account, inAppPlaybackEnabled: true), preferences)
+      XCTAssertEqual(
+        SystemViewModel.playbackPreferenceSections(availability: account, inAppPlaybackEnabled: false), [],
+        "关掉应用内播放后播放偏好都不起作用，入口也不显示")
+      XCTAssertEqual(
+        SystemViewModel.advancedSettingRows(availability: account, inAppPlaybackEnabled: true),
+        [.fastStart, .moviePilotOnly] + diagnostics,
+        "支持经 MoviePilot 播放时所有账号都能看到「只使用 MoviePilot 播放」")
+      XCTAssertEqual(
+        SystemViewModel.playbackSettingRows(availability: account, inAppPlaybackEnabled: false), [.inAppPlayback])
+      XCTAssertEqual(
+        SystemViewModel.advancedSettingRows(availability: account, inAppPlaybackEnabled: false), [],
+        "关掉应用内播放后，高级里和播放有关的选项都不起作用")
     }
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(availability: current, inAppPlaybackEnabled: true, supportsTrueHD: true).last, .moviePilotOnly)
+      SystemViewModel.advancedSettingRows(availability: playback(BackendVersion("v3.3.1")), inAppPlaybackEnabled: true),
+      [.fastStart] + diagnostics, "管理员直连可用但后端不支持经 MoviePilot 播放时不显示「只使用 MoviePilot 播放」")
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.3.1")), inAppPlaybackEnabled: true, supportsTrueHD: true),
-      commonRows, "管理员直连可用但后端不支持经 MoviePilot 播放时不显示开发者开关")
-    XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.5")), inAppPlaybackEnabled: true, supportsTrueHD: true), [.versionRequirement],
+      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.5")), inAppPlaybackEnabled: true), [.versionRequirement],
       "旧后端只有版本说明，开关打不开")
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion(nil)), inAppPlaybackEnabled: true, supportsTrueHD: true), [.versionRequirement])
+      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion(nil)), inAppPlaybackEnabled: true), [.versionRequirement])
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: true, supportsTrueHD: true),
-      [.inAppPlayback, .upscalesFullHDVideo, .anime4K, .preferAtmos, .losslessSurroundAudio, .trueHD,
-        .fastStart, .audioLanguage, .subtitleLanguage,
-        .subtitleMode, .defaultTextStyle, .clearTrackMemory, .clearVersionMemory])
+      SystemViewModel.playbackSettingSections(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: true),
+      sections)
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: false, supportsTrueHD: true),
+      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: false),
       [.inAppPlayback],
       "关掉应用内播放后只留应用内播放开关：1080p 上采样和无损环绕声都只作用于应用内播放器")
-    let withoutClock = SystemViewModel.playbackSettingRows(
-      availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: true, supportsTrueHD: false)
-    let withClock = SystemViewModel.playbackSettingRows(
-      availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: true, supportsTrueHD: true)
-    XCTAssertTrue(withClock.contains(.trueHD))
-    XCTAssertEqual(withoutClock, withClock.filter { $0 != .trueHD })
-    #if targetEnvironment(simulator)
-    XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: true),
-      withoutClock)
-    #endif
   }
 
   @MainActor
@@ -734,6 +761,21 @@ final class EpisodeNavigatorTests: XCTestCase {
     EpisodeQueueEntry(episode: episode, item: item(itemID), seasonEpisodes: list)
   }
 
+  func testDiscreteCombinedEpisodesSkipOnlyCoveredContentAcrossTwoTransitions() async throws {
+    let list = list(season: 1, ids: [101, 102, 103, 104])
+    var start = queued(list[0], seasons: [1], known: list)
+    start.coverage = .init(ids: [101, 103], firstID: 101)
+    let second = try await EpisodeNavigator.adjacent(
+      .next, from: start, currentItemID: "combined", loadSeason: { _ in list },
+      status: { _ in .playable(self.item("second")) })
+    guard case .play(let next, false) = second else { return XCTFail("应接播第 2 集") }
+    XCTAssertEqual(next.episode.tmdbEpisodeID, 102)
+    let fourth = try await EpisodeNavigator.adjacent(
+      .next, from: next.queued(in: start.context), currentItemID: next.item.id, loadSeason: { _ in list },
+      status: { episode in .playable(self.item(episode.tmdbEpisodeID == 103 ? "combined" : "fourth")) })
+    XCTAssertEqual(fourth, .play(entry(list[3], "fourth", in: list), skippedMissing: false))
+  }
+
   func testNextSkipsMissingEpisodesAndTheSameFile() async throws {
     let season1 = list(season: 1, ids: [10, 11, 12, 13])
     let outcome = try await navigate(
@@ -1068,6 +1110,9 @@ final class EpisodeQueueTimingTests: XCTestCase {
     try await waitUntil { host.source.isWaiting(.next("e2")) }
     host.source.answer(.next("e2"), with: .episode(episode("e4"), skippedMissing: true))
     try await waitUntil { queue.nextNeedsRecheck }
+    let playbackQueue: any MediaPlayerQueue = queue
+    XCTAssertEqual(playbackQueue.nextItem?.item.id, "e4")
+    XCTAssertNil(playbackQueue.confirmedNextItem)
 
     // 播完后正在重新查下一集，用户在队列里手动选了第 5 集。
     let lookup = Task { await queue.lookUpNext() }
@@ -1081,6 +1126,7 @@ final class EpisodeQueueTimingTests: XCTestCase {
     guard case .play(let late) = await lookup.value else { return XCTFail("查询本身照常返回第 2 集的下一集") }
     XCTAssertEqual(late.item.id, "e3", "由 MediaSession 发现已换集后丢弃")
     XCTAssertEqual(queue.nextItem?.item.id, "e6", "旧查询不能改第 5 集的下一集")
+    XCTAssertEqual(playbackQueue.confirmedNextItem?.item.id, "e6")
     XCTAssertFalse(queue.nextNeedsRecheck)
     token.cancel()
   }

@@ -5,6 +5,13 @@ extension PreparedPlayback {
   var progressKey: PlaybackProgressKey {
     PlaybackProgressKey(item, on: connection, versionItemID: versionSource.itemID)
   }
+
+  /// 剧集与播放器共用片尾起点。电影仍只认服务器的原生片尾标记。
+  fileprivate func creditsStartForProgress(duration: Double?) -> Double? {
+    guard item.kind == .episode else { return stream.source.creditsStartSeconds }
+    guard let duration, isFinalFile, !isExtraVersion else { return nil }
+    return segments(for: duration).first { $0.kind == .credits }?.start
+  }
 }
 
 /// 向媒体服务器发送播放状态上报和观看进度写回的队列。由协调器持有，所有播放会话共用，按排队顺序逐条发送：
@@ -211,7 +218,7 @@ extension PlaybackReporter.Update {
   init(for playback: PreparedPlayback, position: Double, viewingStart: Double, playerSeconds: Double?) {
     let duration = playback.durationSeconds(playerSeconds: playerSeconds)
     let completion = PlaybackResumePolicy.completionSeconds(
-      durationSeconds: duration, creditsStartSeconds: playback.stream.source.creditsStartSeconds)
+      durationSeconds: duration, creditsStartSeconds: playback.creditsStartForProgress(duration: duration))
     // 从片尾续播时仍按通常的 90% 判断，避免刚打开就清掉续播点。
     let reachedCredits = completion.map { viewingStart < $0 && position >= $0 } ?? false
     let progress = WatchProgress(

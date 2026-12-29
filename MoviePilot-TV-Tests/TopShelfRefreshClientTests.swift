@@ -804,7 +804,14 @@ final class TopShelfRefreshClientTests: XCTestCase {
   }
 
   func testRetainedSeasonDetailDismissesItsSubscriptionSheetOnExternalOpen() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(TopShelfRefreshURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(TopShelfRefreshURLProtocol.self) }
     let service = APIService.isolatedTestingInstance()
+    let member = Token(
+      access_token: "test", token_type: "bearer", super_user: FlexibleBool(false),
+      permissions: ["subscribe": true], user_id: 803, user_name: "subscriber", avatar: nil)
+    service.replaceSessionForTesting(baseURL: "http://shelf.local/mp", token: "test", currentUser: member)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
     let model = SubscribeSeasonViewModel(
       mediaInfo: MediaInfo(tmdb_id: 42, title: "保留的分季页", type: "电视剧"), apiService: service)
     let coordinator = ImageNavigationCoordinator(apiService: service)
@@ -824,8 +831,8 @@ final class TopShelfRefreshClientTests: XCTestCase {
     }
     try await Task.sleep(for: .milliseconds(150))
     model.prepareSubscription(seasonNumber: 1)
-    try await Task.sleep(for: .milliseconds(500))
-    XCTAssertNotNil(host.presentedViewController)
+    XCTAssertEqual(model.sheetSubscribe?.season, 1)
+    _ = try await waitForPresentedController(on: host)
     NotificationCenter.default.post(
       name: .imageNavigationPresentationWillReset, object: service)
     for _ in 0..<60 {
@@ -892,22 +899,26 @@ final class TopShelfRefreshClientTests: XCTestCase {
     defer { APIService.removeURLProtocolForTesting(TopShelfRefreshURLProtocol.self) }
     let service = APIService.isolatedTestingInstance()
     let token = Token(
-      access_token: "test", token_type: "bearer", super_user: FlexibleBool(false),
-      permissions: ["discovery": true, "subscribe": true], user_id: 801, user_name: "preview",
-      avatar: nil)
+      access_token: "test", token_type: "bearer", super_user: FlexibleBool(true),
+      permissions: ["discovery": true, "search": true, "subscribe": true, "manage": true], user_id: 801,
+      user_name: "preview", avatar: nil)
     service.replaceSessionForTesting(
       baseURL: "http://shelf.local/mp", token: "test", currentUser: token)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.10")
     let manager = TopShelfManager(manager: service.fixtureManager, store: store)
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
+    let accounts = SettingsAccountBook()
     for page: SystemSettingsPage in [
       .root, .topShelfSelection, .topShelfRecommendations, .topShelfExplore,
       .topShelfExploreSources, .topShelfExploreField("sort"),
+      .displayAndPages, .detail, .search, .about, .advanced, .playback, .playbackPreferences,
     ] {
       let window = UIWindow(windowScene: scene)
       let host = UIHostingController(
         rootView:
-          SystemView(isSelected: false, apiService: service, initialPage: page)
+          SettingsInTabBar(service: service, page: page)
+          .environment(\.accountBook, accounts)
           .environmentObject(service)
           .environmentObject(manager).background(Color(white: 0.1))
       )
@@ -928,6 +939,48 @@ final class TopShelfRefreshClientTests: XCTestCase {
     }
     previous?.makeKey()
   }
+}
+
+/// 设置页在真实界面里排在标签栏下面，截图也带上标签栏，才能看出一屏放得下多少。
+private struct SettingsInTabBar: View {
+  let service: APIService
+  let page: SystemSettingsPage
+  @State private var selection = "设置"
+
+  var body: some View {
+    TabView(selection: $selection) {
+      ForEach(["媒体库", "订阅", "推荐", "探索"], id: \.self) { title in
+        Tab(title, systemImage: AppSymbol.tabHome, value: title) { Color.clear }
+      }
+      Tab("设置", systemImage: AppSymbol.tabSettings, value: "设置") {
+        SystemView(isSelected: false, apiService: service, initialPage: page)
+      }
+    }
+  }
+}
+
+@MainActor @Observable
+private final class SettingsAccountBook: AccountBook {
+  nonisolated deinit {}
+
+  let accounts = [
+    AccountSummary(
+      id: UUID(), loginID: UUID(), owner: nil, username: "preview", loginName: "preview",
+      serverURL: "http://shelf.local/mp", avatar: nil, isAdministrator: false, credential: .keychain,
+      backendVersion: "v3.3.10")
+  ]
+  var currentAccountID: UUID? { accounts[0].id }
+  var lastUsedAccountID: UUID? { accounts[0].id }
+  var selectsAccountAtLaunch = false
+  let awaitsLaunchSelection = false
+  let signInTarget: AccountSummary? = nil
+
+  func switchAccount(to id: UUID) -> AccountSummary? { nil }
+  func consumeSignInTarget() {}
+  func addAccount(serverURL: String, username: String, password: String) async throws {}
+  func relogin(_ account: AccountSummary, username: String, password: String) async throws {}
+  func logout(_ account: AccountSummary) {}
+  func remove(_ account: AccountSummary) -> Bool { false }
 }
 
 private final class UnsynchronizedDefaults: UserDefaults, @unchecked Sendable {

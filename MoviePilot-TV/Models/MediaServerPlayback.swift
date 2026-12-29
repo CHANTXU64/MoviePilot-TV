@@ -90,6 +90,26 @@ nonisolated enum MediaServerBaseURL {
     return url
   }
 
+  /// MP 资源地址使用表单编码，先还原空格，保留 %2B 表示的加号。
+  static func moviePilotResourceQuery(_ components: URLComponents) -> [URLQueryItem]? {
+    var parts = components
+    parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%20")
+    return parts.queryItems
+  }
+
+  /// 核对上游表单编码的全部参数，按本机配置的 MoviePilot 地址和反代前缀重建受保护资源。
+  static func moviePilotResource(
+    _ components: URLComponents, path: String, expected: [String: String], base: String
+  ) -> URL? {
+    guard let query = moviePilotResourceQuery(components), query.count == expected.count,
+      Set(query.map(\.name)).count == expected.count, query.allSatisfy({ expected[$0.name] == $0.value && $0.value != nil }),
+      let endpoint = try? relativeBackendEndpoint(path: "/mediaserver/" + path, params: expected),
+      let root = URL(string: base), let result = resolve("/api/v1" + endpoint, under: root),
+      isMoviePilotAPIURL(result, baseURL: base)
+    else { return nil }
+    return result
+  }
+
   static func normalized(_ raw: String?) -> URL? {
     guard var value = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
       return nil
@@ -122,10 +142,25 @@ nonisolated enum PlaybackDevice {
   }()
 }
 
-/// 直连媒体服务器共用的网络会话：不缓存、不存 Cookie，单个请求最多等 15 秒。
+/// 一轮播放面板的读取预算。只传给本轮使用的连接副本，不随通知、缓存连接或后台任务传给首屏。
+nonisolated struct PlaybackPanelRead: Sendable {
+  let flightGroup = UUID()
+  let deadline: ContinuousClock.Instant
+  init(timeout: Duration) { deadline = .now.advanced(by: timeout) }
+  var remaining: Duration { max(.zero, ContinuousClock.now.duration(to: deadline)) }
+  var requestTimeout: TimeInterval {
+    let parts = remaining.components
+    return max(0.001, Double(parts.seconds) + Double(parts.attoseconds) / 1e18)
+  }
+}
+
+/// 直连媒体服务器共用的网络会话：不缓存、不存 Cookie，单个请求默认最多等 15 秒。
 nonisolated enum MediaServerHTTP {
   /// 探测地址、用缓存连接发出的第一个请求所用的超时：地址失效时尽快改用其他地址，不等普通请求的 15 秒。
   static let quickTimeout: TimeInterval = 3
+
+  /// 原站视频 401 的总等待上限，涵盖资源探测、会话重试和必要的重新登录。
+  static let videoAuthorizationTimeout: TimeInterval = 20
   /// 内网、外网地址都连通时，排在前面的（内网）可以晚到这么久仍被选中（见 `PreferredReachability`）。
   static let preferredAddressGrace: Duration = .milliseconds(500)
 
@@ -182,6 +217,8 @@ nonisolated struct InAppPlaybackAvailability {
     let canReadMediaRows: Bool
     let isSupported: Bool
     let supportsMoviePilotPlayback: Bool
+    var canReadLatest = true
+    var supportsLocalMediaServer = false
   }
 
   /// 管理员在旧版也能浏览和跳转媒体库。浏览不受本机播放开关影响。
@@ -367,6 +404,10 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
 
   /// 服务器自己的条目 ID
   let id: String
+  /// 与这份电影合并为多版本的其他条目。只在列出已核对的电影文件时合并。
+  var linkedMovieIDs: Set<String> = []
+  /// 列表里只有一份明确的视频时供文件菜单预览，选版仍以播放信息为准。
+  var movieResolution: PlaybackVersionPolicy.Resolution?
   /// 媒体服务器上的添加日期，不采用影片首映日期。
   var addedAt: Date?
   var partCount: Int?
@@ -374,6 +415,23 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   var partMediaSourceID: String?
   /// 季集摘要可能省略外部编号和分段数，起播详情可以补齐。
   var isEpisodeSummary = false
+  var episodeSeasonID: String?
+  var episodeListingReadAt: Date?
+  var isActivePlaybackItem = false
+  var hasEpisodeListing: Bool { episodeListingReadAt != nil }
+
+  /// 起播时核对的目标随播放副本进入选版和换源，不写入共享详情。
+  struct EpisodeTarget: Equatable, Sendable {
+    enum Source: Equatable, Sendable {
+      case summary
+      case direct(seriesID: String?, path: String?)
+    }
+    let source: Source
+    let id: Int
+    let coverage: EpisodeCoverage
+    let recoveryDates: EpisodeGroupRecovery.Dates
+  }
+  var episodeTarget: EpisodeTarget?
   /// 分段数量是服务器声明的事实，列表不可用时仍保留，不能据首段推断整部已看完。
   var partList: PlaybackPartList = .unresolved
   /// 选中独立首段时保留该文件的记录，不改写主条目的 UserData。
@@ -394,9 +452,9 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   let seriesName: String?
   /// 服务器上的季号、集号（来自文件名或 NFO，不一定是 MoviePilot 详情页显示的编号）。
   /// 一个文件包含多集时，`episodeNumberEnd` 是其中最后一集。
-  let seasonNumber: Int?
-  let episodeNumber: Int?
-  let episodeNumberEnd: Int?
+  private(set) var seasonNumber: Int?
+  private(set) var episodeNumber: Int?
+  private(set) var episodeNumberEnd: Int?
   /// 片长（秒）；服务器还没分析出时为 nil。
   private(set) var runtimeSeconds: Double?
   /// 服务器记录的续播位置（秒），没有时为 0。
@@ -412,11 +470,11 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   /// 剧集的单集条目上，`tmdb` 是 TMDB 单集 ID，不是剧的 ID。
   private(set) var externalIDs: [String: String]
   /// 服务器看到的文件路径；服务器没给（或这个用户看不到）时为 nil。单集对应拿它和 MoviePilot 的整理记录比。
-  let path: String?
+  private(set) var path: String?
   /// 首播日期，服务器给的原样（如 `2025-01-05T00:00:00.0000000Z`）；单集对应按季号集号对上时用来核对。
   private(set) var premiereDate: String?
   /// 单集所属剧在这台服务器上的条目 ID；按剧的外部编号去 MoviePilot 取信息时用。
-  let seriesID: String?
+  private(set) var seriesID: String?
   /// 以下是服务器自己的展示信息。播放界面以 MoviePilot 的为准，MoviePilot 没有这个条目（如手动下载、认不出的资源）
   /// 或缺某一项时才用这里的（见 `PlaybackMetadata`）。
   let overview: String?
@@ -458,6 +516,71 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
     self.officialRating = trimmedNonEmpty([officialRating])
     self.posterURL = posterURL
     self.thumbnailURL = thumbnailURL
+  }
+
+  func admitted(as judgement: EpisodeFileJudgement?) -> Self {
+    guard let judgement else { return self }
+    var result = usingListing(judgement.file)
+    guard let id = judgement.tmdbEpisodeID else { return result }
+    let source: EpisodeTarget.Source
+    if let file = judgement.file, !file.isEpisodeSummary {
+      guard judgement.recovery != nil else { return result }
+      source = .direct(seriesID: file.seriesID ?? judgement.listedSeriesID ?? seriesID, path: file.path ?? path)
+    } else {
+      source = .summary
+    }
+    result.episodeTarget = EpisodeTarget(
+      source: source, id: id, coverage: judgement.coverage, recoveryDates: judgement.recoveryDates)
+    return result
+  }
+
+  /// 在选版、换源时沿用初次起播的单集判断，防止同条目重刮削后换到另一集。
+  func admitsDetail(_ detail: Self) -> Bool {
+    if isEpisodeSummary || hasEpisodeListing {
+      guard ServerEpisodeIndex.matchesSummary(self, detail) else { return false }
+    }
+    guard let episodeTarget else { return true }
+    // 直连详情即使缺整剧编号，仍有本人清单中的文件可复核。中转摘要不依赖路径。
+    let recorded: Self?
+    var owner: String?
+    switch episodeTarget.source {
+    case .direct(let seriesID, let path):
+      guard detail.id == id, detail.kind == .episode, detail.hasFile,
+        path == nil || detail.path == nil || detail.path == path else { return false }
+      recorded = self
+      owner = seriesID
+    case .summary:
+      var summary = self
+      summary.isEpisodeSummary = seriesID != nil
+      recorded = summary.isEpisodeSummary ? summary : nil
+    }
+    return ServerEpisodeIndex.admit(detail, as: EpisodeFileJudgement(
+      file: recorded, tmdbEpisodeID: episodeTarget.id, coverage: episodeTarget.coverage,
+      listedSeriesID: owner, recoveryDates: episodeTarget.recoveryDates)) == .same
+  }
+
+  /// 只在当前播放副本上传递已核实的季列表归属，详情缓存保持原样。
+  func usingListing(_ listed: ServerMediaItem?) -> Self {
+    guard let listed else { return self }
+    var result = self
+    result.episodeTarget = listed.episodeTarget
+    guard listed.hasEpisodeListing, ServerEpisodeIndex.matchesSummary(listed, self) else { return result }
+    result.seriesID = listed.seriesID
+    result.episodeSeasonID = listed.episodeSeasonID ?? episodeSeasonID
+    result.episodeListingReadAt = listed.episodeListingReadAt
+    return result
+  }
+
+  /// 同条目换版可能只返回观看数据。已复核的归属仅保留在播放副本上，供下一次换版使用。
+  mutating func keepEpisodeIdentity(from previous: Self) {
+    guard kind == .episode, previous.kind == .episode, id == previous.id else { return }
+    seriesID = seriesID ?? previous.seriesID
+    episodeSeasonID = episodeSeasonID ?? previous.episodeSeasonID
+    seasonNumber = seasonNumber ?? previous.seasonNumber
+    episodeNumber = episodeNumber ?? previous.episodeNumber
+    episodeNumberEnd = episodeNumberEnd ?? previous.episodeNumberEnd
+    path = path ?? previous.path
+    externalIDs.merge(previous.externalIDs) { current, _ in current }
   }
 
   /// 只补齐同一集的判断依据，保留本轮读取和本机待写合并后的观看记录。
@@ -661,6 +784,12 @@ nonisolated struct ServerTrack: Equatable, Sendable, Identifiable {
   /// 轨道标题：只用片源写的 `Title`；服务器拼的 `DisplayTitle` 不当标题，没写时为 nil。
   let title: String?
   let channels: Int?
+  /// 以下三项只供起播前显示，服务器没给时为 nil。编码档次如 `DTS-HD MA`，全景声也只写在这里。
+  let profile: String?
+  /// 声道布局，如 `5.1(side)`。
+  let channelLayout: String?
+  /// 码率（比特每秒）。
+  let bitrate: Int?
   /// 文件里的默认标记（Emby `MediaStream.IsDefault`）。服务器按用户算出的默认轨另存
   /// （`ServerMediaSource.defaultAudioStreamIndex` / `defaultSubtitleStreamIndex`），两者不是一回事。
   let isDefault: Bool
@@ -674,7 +803,8 @@ nonisolated struct ServerTrack: Equatable, Sendable, Identifiable {
   init(
     kind: Kind, serverStreamIndex: Int?, position: Int, codec: String? = nil, language: String? = nil,
     title: String? = nil, channels: Int? = nil, isDefault: Bool = false, isForced: Bool? = nil,
-    isHearingImpaired: Bool? = nil, isExternal: Bool = false
+    isHearingImpaired: Bool? = nil, isExternal: Bool = false, profile: String? = nil,
+    channelLayout: String? = nil, bitrate: Int? = nil
   ) {
     self.id =
       serverStreamIndex.map { "\(kind.identifier):\($0)" } ?? "\(kind.identifier):pos\(position)"
@@ -684,6 +814,9 @@ nonisolated struct ServerTrack: Equatable, Sendable, Identifiable {
     self.language = language
     self.title = title
     self.channels = channels
+    self.profile = profile
+    self.channelLayout = channelLayout
+    self.bitrate = bitrate
     self.isDefault = isDefault
     self.isForced = isForced
     self.isHearingImpaired = isHearingImpaired
@@ -691,7 +824,7 @@ nonisolated struct ServerTrack: Equatable, Sendable, Identifiable {
   }
 }
 
-/// 服务器检测出的片头、片尾位置。现在只建数据，播放界面以后用它做跳过片头和片尾「下一集」。
+/// 服务器检测出的片头、片尾位置。供播放器跳过片头或在片尾播放下一集。
 nonisolated struct PlaybackMarker: Equatable, Sendable {
   enum Kind: Equatable, Sendable {
     case intro, credits
@@ -718,6 +851,17 @@ nonisolated struct ServerStream: Equatable, Sendable {
 
 /// 条目的一个版本（片源）。
 nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
+  /// 主视频流的参数，只供起播前显示。服务器没给的项为 nil。
+  struct Video: Equatable, Sendable {
+    var codec: String?
+    var width: Int?
+    var height: Int?
+    var bitDepth: Int?
+    var frameRate: Double?
+    var bitrate: Int?
+    var isInterlaced: Bool?
+  }
+
   let id: String
   /// 该版本所属条目，用于读取其分段。与媒体源 ID 各自独立。
   let itemID: String?
@@ -728,6 +872,8 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   let versionLabel: String?
   let videoWidth: Int?
   let dynamicRange: PlaybackVersionPolicy.DynamicRange?
+  /// 片源没有视频流（未分析的文件）时为 nil。
+  let video: Video?
   /// 不能直连原文件的原因；nil 表示可以直连。
   let unsupportedReason: PlaybackUnsupported?
   /// 服务器是否从远端取源、是否声明可以直放。只用于取流失败时区分提示。
@@ -762,7 +908,8 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
     streams: [ServerStream] = [], droppedMediaStreams: Bool = false, tracks: [ServerTrack] = [],
     defaultAudioStreamIndex: Int? = nil,
     defaultSubtitleStreamIndex: Int? = nil, versionHint: PlaybackVersionPolicy.Hint? = nil,
-    versionLabel: String? = nil, videoWidth: Int? = nil, dynamicRange: PlaybackVersionPolicy.DynamicRange? = nil
+    versionLabel: String? = nil, videoWidth: Int? = nil, dynamicRange: PlaybackVersionPolicy.DynamicRange? = nil,
+    video: Video? = nil
   ) {
     self.id = id
     self.name = name
@@ -771,6 +918,7 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
     self.versionLabel = versionLabel
     self.videoWidth = videoWidth
     self.dynamicRange = dynamicRange
+    self.video = video
     self.unsupportedReason = unsupportedReason
     self.isRemote = isRemote
     self.supportsDirectPlay = supportsDirectPlay
@@ -823,7 +971,22 @@ nonisolated struct ServerChapter: Equatable, Sendable {
   /// 引擎按光盘标题内的章节编号校正跳转时间轴，普通文件直接按秒跳转。
   let discChapterID: Int?
 
-  init(name: String?, startSeconds: Double, imageURL: URL? = nil, discChapterID: Int? = nil) {
+  /// 自动补出的段首或时间点只按时间跳转。没有标题的真实章节仍属于原片源。
+  let isGenerated: Bool
+
+  /// 排序去重、补段首、焦点身份和引擎定位共用微秒精度。
+  var navigationStart: Duration? {
+    guard startSeconds >= 0, startSeconds < PlaybackChapters.maximumStartSeconds else { return nil }
+    return .microseconds(Int64(startSeconds * 1_000_000))
+  }
+
+  func isNavigable(duration: Double?) -> Bool {
+    navigationStart != nil && startSeconds < (PlaybackDuration.valid(duration) ?? .infinity)
+      && !MediaSegment.isStrmAssistantMarker(self)
+  }
+
+  init(name: String?, startSeconds: Double, imageURL: URL? = nil, discChapterID: Int? = nil, isGenerated: Bool = false) {
+    self.isGenerated = isGenerated
     self.discChapterID = discChapterID
     self.name = trimmedNonEmpty([name])
     self.startSeconds = startSeconds
@@ -1020,12 +1183,49 @@ nonisolated enum PlaybackEpisodeProgress {
   /// 有文件的正片集；有季号集号齐全的正片时只用这些：缺编号的排不进顺序，混进来会被当成最后一集，
   /// 看过它就以为整部看完了，没看过又会被当成最后一集的下一集。没有编号齐全的正片时退回不排除缺编号的，
   /// 再没有时用全部（只有特别篇）。
-  private static func episodePool(_ items: [ServerMediaItem]) -> [ServerMediaItem] {
+  static func episodePool(_ items: [ServerMediaItem]) -> [ServerMediaItem] {
     let available = items.filter { $0.kind == .episode && $0.hasFile }
     let numbered = available.filter { ($0.seasonNumber ?? 0) > 0 && $0.episodeNumber != nil }
     if !numbered.isEmpty { return numbered }
     let regular = available.filter { ($0.seasonNumber ?? 1) > 0 }
     return regular.isEmpty ? available : regular
+  }
+
+  /// 媒体库可同时返回已看标记和旧的续播点，必须保留副本比较后的结论。
+  struct Reached: Equatable, Sendable {
+    let file: ServerMediaItem
+    let resumes: Bool
+
+    /// 多份已看文件拼出的进度不一定等于任何一份文件本身的覆盖范围。跨季补读会改变下标，只传单集 ID。
+    struct Completion: Equatable, Sendable {
+      let throughID: Int
+      let laterIDs: Set<Int>
+    }
+    var completion: Completion?
+  }
+
+  /// 原生顺序和剧集组顺序只决定哪些文件对应同一集。两者用相同规则判断副本是否正在重看。
+  static func reachedCopy(in copies: [ServerMediaItem], coveringDates: [Date?]) -> Reached? {
+    let isCovered = !coveringDates.isEmpty
+    let resumable = copies.filter { $0.watchState.resumes }
+    // 重新在看：看到一半的那份比每一份看完的都播得晚（时间都读得到）。
+    let rewatched = resumable.filter { copy in
+      guard let resumedAt = copy.watchState.lastPlayedAt,
+        isCovered || copies.contains(where: \.watchState.completed)
+      else { return false }
+      return coveringDates.allSatisfy { $0.map { resumedAt > $0 } ?? false }
+        && copies.filter(\.watchState.completed).allSatisfy { $0.watchState.lastPlayedAt.map { resumedAt > $0 } ?? false }
+    }
+    if let latest = rewatched.max(by: {
+      ($0.watchState.lastPlayedAt ?? .distantPast) < ($1.watchState.lastPlayedAt ?? .distantPast)
+    }) {
+      return Reached(file: latest, resumes: true)
+    }
+    if let watched = copies.filter(\.watchState.completed).max(by: { (lastEpisode($0) ?? 0) < (lastEpisode($1) ?? 0) }) {
+      return Reached(file: watched, resumes: false)
+    }
+    if isCovered { return nil }
+    return resumable.max(by: { $0.watchState.watchedSeconds < $1.watchState.watchedSeconds }).map { Reached(file: $0, resumes: true) }
   }
 
   /// 有文件的正片集按季号集号排好。先把看完的文件包含的集都记下来，再逐集判断看完、看到一半，
@@ -1061,29 +1261,10 @@ nonisolated enum PlaybackEpisodeProgress {
       let coveringWatched = first.seasonNumber.flatMap { season in
         first.episodeNumber.map { episode in covered[season]?.filter { $0.range.contains(episode) } ?? [] }
       } ?? []
-      let isCovered = !coveringWatched.isEmpty
-      let resumable = copies.filter { $0.watchState.resumes }
-      // 重新在看：看到一半的那份比每一份看完的都播得晚（时间都读得到）。
-      let rewatched = resumable.filter { copy in
-        guard let resumedAt = copy.watchState.lastPlayedAt,
-          isCovered || copies.contains(where: \.watchState.completed)
-        else { return false }
-        return coveringWatched.allSatisfy { $0.playedAt.map { resumedAt > $0 } ?? false }
-          && copies.filter(\.watchState.completed).allSatisfy { $0.watchState.lastPlayedAt.map { resumedAt > $0 } ?? false }
+      guard let reached = reachedCopy(in: copies, coveringDates: coveringWatched.map(\.playedAt)) else {
+        return Slot(item: first, watched: false, covered: !coveringWatched.isEmpty, resumable: false)
       }
-      if let latest = rewatched.max(by: {
-        ($0.watchState.lastPlayedAt ?? .distantPast) < ($1.watchState.lastPlayedAt ?? .distantPast)
-      }) {
-        return Slot(item: latest, watched: false, covered: false, resumable: true)
-      }
-      if let watched = copies.filter(\.watchState.completed).max(by: { (lastEpisode($0) ?? 0) < (lastEpisode($1) ?? 0) }) {
-        return Slot(item: watched, watched: true, covered: false, resumable: false)
-      }
-      if isCovered { return Slot(item: first, watched: false, covered: true, resumable: false) }
-      if let resumed = resumable.max(by: { $0.watchState.watchedSeconds < $1.watchState.watchedSeconds }) {
-        return Slot(item: resumed, watched: false, covered: false, resumable: true)
-      }
-      return Slot(item: first, watched: false, covered: false, resumable: false)
+      return Slot(item: reached.file, watched: !reached.resumes, covered: false, resumable: reached.resumes)
     }
     return slots.enumerated().sorted { lhs, rhs in
       let left = (lhs.element.item.seasonNumber ?? Int.max, lhs.element.item.episodeNumber ?? Int.max, lhs.offset)
@@ -1095,22 +1276,27 @@ nonisolated enum PlaybackEpisodeProgress {
 
 /// 正在播放的那个文件有多长。续播点、进度条、跳转上限、跳过片头片尾、信息面板和看完判定都用它，不各取各的。
 nonisolated enum PlaybackDuration {
+  static func valid(_ seconds: Double?) -> Double? {
+    guard let seconds, seconds.isFinite, seconds > 0 else { return nil }
+    return seconds
+  }
+
   /// 依次取播放器读到的时长、所选片源的时长、条目的时长，跳过 nil、0、负数和非有限值；都没有时为 nil。
   /// 起播后播放器读到的就是正在播的文件，最准：服务器的记录可能过时（文件被洗版换成更长的版本、还没重新分析）。
   /// 起播前（算续播点时）还没有实测值，用片源的；条目的时长只对应其中一个版本，选了长短不同的版本时不准，排最后。
   static func seconds(player: Double?, source: Double?, item: Double?) -> Double? {
-    [player, source, item].lazy.compactMap { $0 }.first { $0.isFinite && $0 > 0 }
+    valid(player) ?? valid(source) ?? valid(item)
   }
 }
 
 /// 播放界面的章节，依次取：
 /// 1. 光盘标题使用引擎给的章节。普通文件优先用媒体服务器给所播片源的章节；
-/// 2. 文件里内嵌、播放器读到的章节（服务器还没分析出章节时）。要等播放器读完文件，之前界面先显示「正在读取」；
+/// 2. 播放器读到的内嵌章节。等待读取时，整片时间轴先显示已有章节和各段入口，单文件列表显示「正在读取」；
 /// 3. 都没有时按片长每 10 分钟分一段，名字和 Emby 自动分段的一样（「章节 N」），没有截图。几个小时的片子只靠进度条很难定位。
 /// 片长取 `PlaybackDuration`：起播后以播放器读到的为准，章节随之重算。
 nonisolated enum PlaybackChapters {
   enum Resolution: Equatable {
-    /// 服务器没有章节，播放器还没读完文件。
+    /// 只显示当前文件时，服务器章节不足以分章，播放器还没读完。
     case waitingForPlayer
     /// 空表示不显示章节。
     case chapters([ServerChapter])
@@ -1124,39 +1310,75 @@ nonisolated enum PlaybackChapters {
   /// 起点超过这个值（约 3 年）的章节当作坏数据，片长未知时也能挡住。
   static let maximumStartSeconds: Double = 100_000_000
 
-  /// `embedded` 为 nil 表示播放器还没读完文件。
-  static func resolve(
-    server: [ServerChapter], embedded: [ServerChapter]?, durationSeconds: Double?
-  ) -> Resolution {
-    let duration = durationSeconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
-    if embedded?.first?.discChapterID != nil, let embedded, let chapters = usable(embedded, duration: duration) {
-      return .chapters(chapters)
-    }
-    if let chapters = usable(server, duration: duration) { return .chapters(chapters) }
-    guard let embedded else { return .waitingForPlayer }
-    if let chapters = usable(embedded, duration: duration) { return .chapters(chapters) }
-    return .chapters(generated(duration: duration))
+  /// 只有跳过标记、坏起点的响应不能覆盖同一文件已有的章节。
+  static func preferredServerList(
+    _ chapters: [ServerChapter], duration: Double?, fallback: () -> [ServerChapter]
+  ) -> [ServerChapter] {
+    chapters.contains { $0.isNavigable(duration: duration) } ? chapters : fallback()
   }
 
-  /// 按起点排序，去掉片尾之后的（文件换了更短的版本、服务器还没重新分析时会有）和起点重复的。
-  /// 不足两个时没有可跳的位置，当作没有章节。没有名字的章节按位置叫「章节 N」。
-  private static func usable(_ chapters: [ServerChapter], duration: Double?) -> [ServerChapter]? {
-    let limit = min(duration ?? maximumStartSeconds, maximumStartSeconds)
+  enum Scope: Equatable {
+    case file
+    case localPart
+    case timeline(numberOffset: Int)
+  }
+
+  /// `embedded` 为 nil 表示播放器还没读完文件。
+  static func resolve(
+    server: [ServerChapter], embedded: [ServerChapter]?, durationSeconds: Double?, scope: Scope = .file
+  ) -> Resolution {
+    let numberOffset: Int? = if case .timeline(let offset) = scope { offset } else { nil }
+    let duration = PlaybackDuration.valid(durationSeconds)
+    let remote = usable(server, duration: duration)
+    var chapters: [ServerChapter]
+    if remote.count > 1, embedded?.first?.discChapterID == nil {
+      chapters = remote
+    } else if let embedded {
+      let local = usable(embedded, duration: duration)
+      if local.count > 1 {
+        chapters = local
+      } else if remote.count > 1 {
+        chapters = remote
+      } else if scope != .file, let only = remote.first ?? local.first {
+        chapters = only.navigationStart == .zero ? generated(duration: duration) : []
+        if chapters.isEmpty {
+          chapters = [only]
+        } else {
+          // 段首可沿用标题和截图，定位仍和其余自动分段一样按时间跳转。
+          chapters[0] = ServerChapter(name: only.name, startSeconds: 0, imageURL: only.imageURL, isGenerated: true)
+        }
+      } else {
+        chapters = generated(duration: duration)
+      }
+    } else if case .timeline = scope {
+      // 当前段还在读取，先保留真实章节，按片长分章要等引擎确认。
+      chapters = remote
+    } else {
+      return .waitingForPlayer
+    }
+    // 整片列表需要每段的入口。只显示本段时，有章节才补段首。
+    if scope != .file, numberOffset != nil || !chapters.isEmpty, chapters.first?.navigationStart != .zero {
+      chapters.insert(ServerChapter(name: nil, startSeconds: 0, isGenerated: true), at: 0)
+    }
+    return .chapters(chapters.enumerated().map { index, chapter in
+      let number = numberOffset.map { $0 + index + 1 }
+      let localized = chapter.name.map { TranslationHelper.translateChapter(for: $0, numberOverride: number) } ?? ""
+      return ServerChapter(
+        name: localized.isEmpty ? TranslationHelper.chapterName(number ?? index + 1) : localized,
+        startSeconds: chapter.startSeconds, imageURL: chapter.imageURL, discChapterID: chapter.discChapterID,
+        isGenerated: chapter.isGenerated)
+    })
+  }
+
+  /// 按起点排序，去掉片尾之后的、重复的和仅供自动跳过识别的标记。
+  private static func usable(_ chapters: [ServerChapter], duration: Double?) -> [ServerChapter] {
+    let valid = chapters.filter { $0.isNavigable(duration: duration) }
     var result: [ServerChapter] = []
-    for chapter in chapters.sorted(by: { $0.startSeconds < $1.startSeconds })
-    where chapter.startSeconds.isFinite && chapter.startSeconds >= 0 && chapter.startSeconds < limit
-      && chapter.startSeconds != result.last?.startSeconds
-    {
+    for chapter in valid.sorted(by: { $0.startSeconds < $1.startSeconds })
+    where chapter.navigationStart != result.last?.navigationStart {
       result.append(chapter)
     }
-    guard result.count > 1 else { return nil }
-    return result.enumerated().map { index, chapter in
-      // 没有名字或名字全是空白的按位置命名；服务器/文件自带的默认英文名（Chapter 01）本地化；真实章节名保真。
-      let localized = chapter.name.map(TranslationHelper.translateChapter(for:)) ?? ""
-      return ServerChapter(
-        name: localized.isEmpty ? name(at: index) : localized, startSeconds: chapter.startSeconds,
-        imageURL: chapter.imageURL, discChapterID: chapter.discChapterID)
-    }
+    return result
   }
 
   private static func generated(duration: Double?) -> [ServerChapter] {
@@ -1167,12 +1389,10 @@ nonisolated enum PlaybackChapters {
     // 先按浮点数算段数：片长大到离谱时再逐段生成会卡住主线程。
     let count = (lastStart / generatedInterval).rounded(.down) + 1
     guard count > 1, count <= Double(maximumGeneratedCount) else { return [] }
-    return stride(from: 0, through: lastStart, by: generatedInterval).enumerated().map {
-      ServerChapter(name: name(at: $0.offset), startSeconds: $0.element)
+    return stride(from: 0, through: lastStart, by: generatedInterval).map {
+      ServerChapter(name: nil, startSeconds: $0, isGenerated: true)
     }
   }
-
-  private static func name(at index: Int) -> String { "章节 \(index + 1)" }
 }
 
 /// 已保存的续播点按原有进度规则解释。片尾标记仅用于判断正在观看的条目是否看完。

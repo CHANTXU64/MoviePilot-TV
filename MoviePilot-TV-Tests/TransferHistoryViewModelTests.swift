@@ -1341,6 +1341,33 @@ final class TransferHistoryViewModelTests: XCTestCase {
     XCTAssertFalse(viewModel.isSelectionMode)
   }
 
+  func testLiteDoesNotExposeOrSubmitSingleOrBatchAIRedo() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
+    await TransferHistoryURLProtocol.stub.reset()
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://transfer-history-tests.local"
+    configureManageUser(service)
+    service.settingsForTesting = GlobalSettings(
+      BACKEND_VERSION: "v3.4.0", APP_EDITION: "lite", AI_AGENT_ENABLE: FlexibleBool(true))
+    let model = TransferHistoryViewModel(apiService: service)
+    XCTAssertFalse(model.isAiRedoEnabled)
+    for single in [true, false] {
+      do {
+        if single {
+          _ = try await service.aiRedoTransferHistory(id: 10)
+        } else {
+          _ = try await service.aiRedoTransferHistories(ids: [10, 11])
+        }
+        XCTFail("Lite 没有 AI 整理接口")
+      } catch APIError.requestRejected(let reason) {
+        XCTAssertTrue(reason.contains("Lite"))
+      }
+    }
+    let paths = await TransferHistoryURLProtocol.stub.requestPaths()
+    XCTAssertFalse(paths.contains { $0.contains("/ai-redo") })
+  }
+
   func testAIRedoUsesWebSingleAndBatchRoutesAndShowsFailures() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }

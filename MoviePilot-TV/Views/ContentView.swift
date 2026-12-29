@@ -7,6 +7,7 @@ struct ContentView: View {
   @EnvironmentObject private var topShelfManager: TopShelfManager
   @EnvironmentObject private var notificationManager: NotificationManager
   @Environment(\.accountBook) private var accountBook
+  @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
   @State private var spinnerSpots = AccountSpinnerSpots()
 
   init(viewModel: @autoclosure @escaping () -> ContentViewModel) {
@@ -19,7 +20,7 @@ struct ContentView: View {
         AccountPickerView(book: accountBook)
       } else if viewModel.canPresentContent {
         let client = viewModel.sessionManager.current
-        MainContentView(viewModel: viewModel, apiService: client)
+        MainContentView(viewModel: viewModel, apiService: client, voiceOverEnabled: voiceOverEnabled)
           .environmentObject(client)
           .environmentObject(notificationManager.sender(for: client))
           .id(viewModel.sessionInstanceID)
@@ -165,6 +166,7 @@ struct SessionAlerts: ViewModifier {
     case consent(PlaintextConsentRequest)
     case permission(AccountPermissionWarning)
     case version(BackendVersionWarningPresentation)
+    case update(CompatibilityUpdateNotice)
     case trialTrackingStopped
 
     var title: String {
@@ -172,6 +174,7 @@ struct SessionAlerts: ViewModifier {
       case .consent: "允许明文保存登录信息吗？"
       case .permission(let warning): warning.title
       case .version(let presentation): presentation.warning.title
+      case .update(let notice): notice.title
       case .trialTrackingStopped: "已停止跟踪试看进度"
       }
     }
@@ -182,6 +185,7 @@ struct SessionAlerts: ViewModifier {
         return "钥匙串不可用。当前账号的密码和登录令牌将以明文保存在这台 Apple TV 上，有泄露风险。若不保存，下次需重新登录。"
       case .permission(let warning): return warning.message
       case .version(let presentation): return presentation.warning.message
+      case .update(let notice): return notice.message
       case .trialTrackingStopped: return "管理员账号不可用，已停止跟踪本次试看进度。已提交的下载不受影响。"
       }
     }
@@ -198,11 +202,28 @@ struct SessionAlerts: ViewModifier {
       viewModel.accountPermissionWarning.map(Prompt.permission),
       viewModel.backendVersionWarningPresentation.map(Prompt.version),
       viewModel.trialTrackingStopped ? Prompt.trialTrackingStopped : nil,
+      viewModel.compatibilityUpdateNotice.map(Prompt.update),
     ].compactMap { $0 }
   }
 
+  private struct UpdateCheck: Equatable {
+    let connection: CompatibilityUpdateNotice.Connection
+    // 长时间留在前台时，切换任意标签都能重查。服务层合并在途请求并限制检查频率。
+    let tab: ContentViewModel.Tab
+  }
+
+  private var updateCheck: UpdateCheck? {
+    guard scenePhase == .active, !manager.awaitsLaunchSelection, !manager.manualSwitch,
+      let connection = viewModel.compatibilityConnection else { return nil }
+    return UpdateCheck(connection: connection, tab: viewModel.selectedTab)
+  }
+
   func body(content: Content) -> some View {
-    content
+    let check = updateCheck
+    return content
+      .task(id: check) {
+        if let check { await viewModel.checkCompatibilityUpdate(for: check.connection) }
+      }
       .background(PresentationReadyAction(
         isEnabled: scenePhase == .active && presented == nil && !prompts.isEmpty,
         action: { presented = prompts.first }
@@ -223,6 +244,8 @@ struct SessionAlerts: ViewModifier {
           Button("继续使用", role: .cancel) { viewModel.acknowledgeAccountPermissionWarning(warning) }
         case .version(let presentation):
           Button("继续使用", role: .cancel) { viewModel.acknowledgeBackendVersionWarning(presentation) }
+        case .update(let notice):
+          Button("知道了", role: .cancel) { viewModel.acknowledgeCompatibilityUpdate(notice) }
         case .trialTrackingStopped:
           Button("知道了", role: .cancel) { viewModel.trialTrackingStopped = false }
         }
@@ -234,13 +257,15 @@ struct SessionAlerts: ViewModifier {
 
 struct MainContentView: View {
   private let apiService: APIService
+  private let voiceOverEnabled: Bool
   @ObservedObject var viewModel: ContentViewModel
   private var initialTopShelfRoute: PendingTopShelfRoute? { viewModel.topShelfRoute }
   @State private var mediaActionHandler: MediaActionHandler
 
-  init(viewModel: ContentViewModel, apiService: APIService) {
+  init(viewModel: ContentViewModel, apiService: APIService, voiceOverEnabled: Bool) {
     self.viewModel = viewModel
     self.apiService = apiService
+    self.voiceOverEnabled = voiceOverEnabled
     _mediaActionHandler = State(initialValue: MediaActionHandler(apiService: apiService))
   }
 
@@ -250,8 +275,27 @@ struct MainContentView: View {
   private var selectedTab: ContentViewModel.Tab { viewModel.selectedTab }
   private var allowsRequests: Bool { !viewModel.isPreparingStartupSession }
 
+  /// tvOS 的原生标签栏从标题读取按钮名称，VoiceOver 开启时提供完整标题。
+  @ViewBuilder
+  private func iconTabLabel(_ title: LocalizedStringKey, systemImage: String) -> some View {
+    if voiceOverEnabled {
+      Label(title, systemImage: systemImage)
+    } else {
+      Image(systemName: systemImage)
+    }
+  }
+
   var body: some View {
     TabView(selection: $viewModel.selectedTab) {
+      if viewModel.visibleTabs.contains(.search) {
+        Tab(value: ContentViewModel.Tab.search) {
+          if allowsRequests { SearchView(apiService: apiService, isSelected: selectedTab == .search) }
+        } label: {
+          iconTabLabel("搜索", systemImage: AppSymbol.search)
+        }
+        .accessibilityLabel("搜索")
+      }
+
       Tab("媒体库", systemImage: AppSymbol.tabHome, value: ContentViewModel.Tab.home) {
         if allowsRequests { HomeView(apiService: apiService, isSelected: selectedTab == .home) }
       }
@@ -283,23 +327,21 @@ struct MainContentView: View {
             onOpenSettings: { viewModel.openSettings(.exploreContent) })
         }
       }
-      if viewModel.visibleTabs.contains(.search) {
-        Tab("搜索", systemImage: AppSymbol.search, value: ContentViewModel.Tab.search) {
-          if allowsRequests { SearchView(apiService: apiService, isSelected: selectedTab == .search) }
-        }
-      }
       if viewModel.visibleTabs.contains(.status) {
         Tab("状态", systemImage: AppSymbol.tabStatus, value: ContentViewModel.Tab.status) {
           if allowsRequests { StatusView(apiService: apiService, isSelected: selectedTab == .status) }
         }
       }
-      Tab("设置", systemImage: AppSymbol.tabSettings, value: ContentViewModel.Tab.system) {
+      Tab(value: ContentViewModel.Tab.system) {
         if allowsRequests {
           SystemView(
-            isSelected: selectedTab == .system, apiService: apiService,
+            isSelected: selectedTab == .system, apiService: apiService, versionChecks: viewModel.versionChecks,
             pendingPage: $viewModel.pendingSettingsPage, accountForm: $viewModel.accountForm)
         }
+      } label: {
+        iconTabLabel("设置", systemImage: AppSymbol.tabSettings)
       }
+      .accessibilityLabel("设置")
     }
     .foregroundColor(.primary)
     .onChange(of: initialTopShelfRoute?.id) { _, id in

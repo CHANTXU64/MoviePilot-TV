@@ -247,6 +247,9 @@ nonisolated struct TmdbSeason: Codable, Identifiable, Hashable {
 
   var id: Int { season_number ?? 0 }
 
+  /// 只有明确的非负季号可以读写订阅。0 是特别篇。
+  var subscriptionSeason: Int? { MediaIdentifier.validSeason(season_number) }
+
   enum CodingKeys: String, CodingKey {
     case air_date, episode_count, name, overview, poster_path, season_number, vote_average
   }
@@ -590,6 +593,12 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
   let popularity: Double?
   /// 季详情
   let season_info: [TmdbSeason]?
+  /// 详情明确带有剧集组时，即使后续查询返回空列表，也不能判作无剧集组。
+  var reportsEpisodeGroups: Bool {
+    guard case .array(let groups) = rawPayload?["episode_groups"] else { return false }
+    return !groups.isEmpty
+  }
+
   /// TMDB 报告的常规季总数，缺失时无法据此判断季清单是否完整。
   var reportedSeasonCount: Int? {
     guard case .int(let count) = rawPayload?["number_of_seasons"], count > 0 else { return nil }
@@ -620,6 +629,8 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
   /// 从首页「最近添加」打开时，那张卡在媒体服务器上的条目（只在本机导航时带着，不编码、不参与身份比较）。
   /// 只携带可核对的服务器条目编号。入库查询暂时查不到时，详情页用它播放，起播前照常核对。
   var libraryItemHint: MediaServerItemRef? = nil
+  /// 默认详情从来源卡片切到已确认的 TMDB 目标时，只沿用首帧按钮布局，不带入服务器条目。
+  var sourceCardStatusQuery: MediaStatusQuery? = nil
   /// 上面这张卡片带来的「跳转媒体库」快照（只在本机导航时带着，不编码、不参与身份比较）。
   var libraryJumpSnapshot: LibraryJumpSnapshot? = nil
   /// 共享映射指定的 TMDB 季号，交给目标详情的剧集行选季。只在本机导航时携带。
@@ -1088,6 +1099,9 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
       return true
     }
   }
+
+  /// 新建订阅的入口、查重权限与请求正文共用这个类型。只有缺失类型时才按电影处理。
+  var subscriptionRequestType: String { type ?? "电影" }
 
   /// 判断媒体是否可以直接订阅，无需选择季。
   /// Web 只将明确的电视剧放入分季流程，合集不提供订阅入口；音乐走独立订阅链，TV 暂不跟进。
@@ -1611,6 +1625,7 @@ nonisolated struct MediaServerType: RawRepresentable, Codable, Hashable, Equatab
   init(rawValue: String) { self.rawValue = rawValue }
 
   static let emby = MediaServerType(rawValue: "emby")
+  static let local = MediaServerType(rawValue: "local")
   static let jellyfin = MediaServerType(rawValue: "jellyfin")
   static let plex = MediaServerType(rawValue: "plex")
   static let trimemedia = MediaServerType(rawValue: "trimemedia")
@@ -2323,7 +2338,7 @@ nonisolated struct Subscribe: Decodable, Identifiable, Hashable {
 }
 
 /// 剧集分组信息（分季订阅逻辑）
-struct EpisodeGroup: Codable, Identifiable, Hashable {
+nonisolated struct EpisodeGroup: Codable, Identifiable, Hashable, Sendable {
   let id: String
   let name: String
   let group_count: Int
@@ -2790,6 +2805,7 @@ struct NotExistMediaInfo: Codable {
 /// 系统环境变量
 struct SystemEnv: Codable {
   let VERSION: String?
+  var APP_EDITION: String?
 }
 
 /// 全局应用设置
@@ -2798,6 +2814,9 @@ struct GlobalSettings: Codable {
   var BANGUMI_PROXY_ENABLE: FlexibleBool?
   var BANGUMI_IMAGE_DOMAIN: String?
   var BACKEND_VERSION: String?
+  var APP_EDITION: String?
+  var edition: MoviePilotEdition { MoviePilotEdition(APP_EDITION) }
+  var isAiRedoEnabled: Bool { edition != .lite && AI_AGENT_ENABLE?.value == true }
   var FRONTEND_VERSION: String?
   var BACKEND_DEV: Bool?
   /// ⚠️ **注意：请勿直接使用此值！**
@@ -2815,6 +2834,7 @@ struct GlobalSettings: Codable {
     case BANGUMI_PROXY_ENABLE
     case BANGUMI_IMAGE_DOMAIN
     case BACKEND_VERSION
+    case APP_EDITION
     case FRONTEND_VERSION
     case BACKEND_DEV
     case GLOBAL_IMAGE_CACHE
@@ -2830,7 +2850,7 @@ struct GlobalSettings: Codable {
     RECOGNIZE_SOURCE = userSettings.RECOGNIZE_SOURCE ?? RECOGNIZE_SOURCE
     USER_UNIQUE_ID = userSettings.USER_UNIQUE_ID ?? USER_UNIQUE_ID
     SUBSCRIBE_SHARE_MANAGE = userSettings.SUBSCRIBE_SHARE_MANAGE ?? SUBSCRIBE_SHARE_MANAGE
-    AI_AGENT_ENABLE = userSettings.AI_AGENT_ENABLE ?? AI_AGENT_ENABLE
+    AI_AGENT_ENABLE = edition == .lite ? nil : userSettings.AI_AGENT_ENABLE ?? AI_AGENT_ENABLE
   }
 }
 

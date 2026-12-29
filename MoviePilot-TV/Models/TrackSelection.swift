@@ -6,6 +6,24 @@ nonisolated struct LoadPreferences: Equatable, Sendable {
   var audioSourceStreamIndex: Int32?
 }
 
+/// 起播前在单集面板里指定的音轨和字幕。只用于这一次起播的那个片源，没指定的项照常按记忆和设置选。
+nonisolated struct RequestedTracks: Equatable, Sendable {
+  enum Subtitle: Equatable, Sendable {
+    case off
+    case track(ServerTrack)
+  }
+
+  var audio: ServerTrack?
+  var subtitle: Subtitle?
+
+  mutating func removeRequest(for choice: ManualTrackChoice) {
+    switch choice {
+    case .audio: audio = nil
+    case .subtitle: subtitle = nil
+    }
+  }
+}
+
 /// 一个条目一次载入的输入。起播前只用服务器数据，载入后只在引擎实际能选的轨道中决策。
 nonisolated struct TrackSelectionPolicy: Sendable {
   var source: ServerMediaSource?
@@ -15,6 +33,8 @@ nonisolated struct TrackSelectionPolicy: Sendable {
   /// （`PlaybackTrackIndexMap.candidate` 换算出的就是它）。音频桥没有输出时引擎在出错状态下拒绝换轨，
   /// 只能整条重载并在载入时指定音轨。只对这一次载入有效，不是用户的选择，不写选轨记忆。
   var forcedAudioStreamIndex: Int32?
+  /// 排在记忆和设置前面。轨道表里找不到指定的那条时照常往下选。
+  var requested = RequestedTracks()
 
   struct SubtitleDecision: Equatable {
     let id: Int?
@@ -25,7 +45,8 @@ nonisolated struct TrackSelectionPolicy: Sendable {
   }
 
   func loadPreferences() -> LoadPreferences {
-    let languages = [memory.audio?.language, settings.audio.language].compactMap { $0 }
+    let requestedLanguage = requested.audio.flatMap { TrackFeatures($0).language }
+    let languages = [requestedLanguage ?? memory.audio?.language, settings.audio.language].compactMap { $0 }
     var options = LoadPreferences(audioLanguages: languages)
     // 强制音轨压过记忆、语言和服务器默认：这次载入就是为换到它而重建的。
     // 光盘副标题没有片源轨道表（`source` 为空），这道判断必须在它之前。
@@ -34,6 +55,12 @@ nonisolated struct TrackSelectionPolicy: Sendable {
       return options
     }
     guard let source else { return options }
+    if let audio = requested.audio, source.tracks.contains(audio),
+      let index = PlaybackTrackIndexMap.candidate(audio.serverStreamIndex, in: source, kind: .audio)
+    {
+      options.audioSourceStreamIndex = Int32(exactly: index)
+      return options
+    }
     let tracks = source.tracks.filter { $0.kind == .audio && !$0.isExternal }
     let remembered = memory.audio.flatMap { feature -> ServerTrack? in
       let matches = tracks.filter { TrackFeatures($0).matchesServerTrack(feature) }
@@ -55,6 +82,7 @@ nonisolated struct TrackSelectionPolicy: Sendable {
   func audioDecision(tracks: [PlayerTrack], map: PlaybackTrackIndexMap, selected: Int?) -> Int? {
     // 强制音轨记的就是文件里的流编号，和引擎给播放器的轨道编号是同一个数。
     if let forcedAudioStreamIndex { return Int(forcedAudioStreamIndex) }
+    if let id = requestedAudioID(tracks: tracks, map: map) { return id }
     let choices = tracks.map(Choice.init)
     if let id = Self.remembered(memory.audio, ordinal: memory.audioOrdinal, in: choices, selected: selected) { return id }
     if let language = settings.audio.language, let id = Self.preferred(language, in: choices, selected: selected) { return id }
@@ -88,6 +116,9 @@ nonisolated struct TrackSelectionPolicy: Sendable {
   func subtitleDecision(
     tracks: [PlayerTrack], map: PlaybackTrackIndexMap, excluding: Set<Int> = []
   ) -> SubtitleDecision {
+    if let decision = requestedSubtitle(tracks: tracks, map: map), decision.id.map(excluding.contains) != true {
+      return decision
+    }
     let all = tracks.map(Choice.init)
     switch memory.subtitle {
     case .off: return .off
@@ -128,6 +159,39 @@ nonisolated struct TrackSelectionPolicy: Sendable {
       guard let fallback = choices.first(where: { $0.track.isDefault }) else { return .off }
       return SubtitleDecision(id: fallback.track.id, mode: .on)
     }
+  }
+
+  /// 指定的音轨在播放器里的编号。没有指定，或轨道表里认不出那一条时为 nil。
+  func requestedAudioID(tracks: [PlayerTrack], map: PlaybackTrackIndexMap) -> Int? {
+    requested.audio.flatMap { playerID(of: $0, in: tracks, map: map) }
+  }
+
+  func requestedSubtitle(tracks: [PlayerTrack], map: PlaybackTrackIndexMap) -> SubtitleDecision? {
+    switch requested.subtitle {
+    case .off: .off
+    case .track(let track):
+      playerID(of: track, in: tracks, map: map).map { SubtitleDecision(id: $0, mode: .on) }
+    case nil: nil
+    }
+  }
+
+  /// 指定的轨道取自打开面板时的列表，起播会重新读一次。新列表里还有同一条时才能沿用它的编号：先用核对过的，
+  /// 核对不出来（如两条完全相同的音轨）再用候选编号上特征相符的那条。其余按特征找唯一的一条。
+  /// 服务器没给的信息不参与比较：MoviePilot 不说哪条是听障字幕，引擎却读得到。
+  private func playerID(of track: ServerTrack, in tracks: [PlayerTrack], map: PlaybackTrackIndexMap) -> Int? {
+    let keepsNumber = source?.tracks.contains(track) == true
+    if keepsNumber, let id = map.playerID(track) { return id }
+    let feature = TrackFeatures(track)
+    let matches = tracks.map(Choice.init).filter {
+      $0.track.isExternal == track.isExternal && feature.corresponds(to: $0.feature)
+        && feature.acceptsCandidate($0.feature, declaredBy: track)
+    }
+    let sameTitle = matches.filter { $0.feature.title == feature.title }
+    if sameTitle.count == 1 { return sameTitle[0].track.id }
+    guard keepsNumber, !track.isExternal, let source,
+      let candidate = PlaybackTrackIndexMap.candidate(track.serverStreamIndex, in: source, kind: track.kind)
+    else { return nil }
+    return matches.first { $0.track.id == candidate }?.track.id
   }
 
   private struct Choice {

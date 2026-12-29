@@ -15,6 +15,9 @@ struct CapsuleSliderStyle: SliderContainerStyle {
     var showsProgressWhenUnfocused = true
     var neutralProgress: Double?
     var partRanges: [Range<Double>] = []
+    var currentPart: Int?
+    var segments: [MediaSegment] = []
+    var fileDuration: Double?
 
     func makeBody(configuration: SliderContainerStyleConfiguration) -> some View {
         let progress = configuration.progress
@@ -49,7 +52,7 @@ struct CapsuleSliderStyle: SliderContainerStyle {
                         track(
                             progress: clamp((committedProgress - range.lowerBound) / length, min: 0, max: 1),
                             pending: pendingProgress.map { clamp(($0 - range.lowerBound) / length, min: 0, max: 1) },
-                            tick: tick, showsProgress: showsProgress
+                            tick: tick, showsProgress: showsProgress, part: index
                         )
                         .frame(width: max(0, width * length - leading - trailing), height: geometry.size.height)
                         .offset(x: width * range.lowerBound + leading)
@@ -67,14 +70,18 @@ struct CapsuleSliderStyle: SliderContainerStyle {
         #endif
     }
 
-    private func track(progress: Double, pending: Double?, tick: Double?, showsProgress: Bool) -> some View {
+    private func track(
+        progress: Double, pending: Double?, tick: Double?, showsProgress: Bool, part: Int? = nil
+    ) -> some View {
         ProgressView(value: progress, total: 1)
             .progressViewStyle(CapsuleProgressViewStyle(
                 secondaryProgress: pending,
                 cornerStyle: .round,
                 tickProgress: tick,
                 showsProgress: showsProgress,
-                neutralProgress: neutralProgress
+                neutralProgress: neutralProgress,
+                segments: part == currentPart ? segments : [],
+                fileDuration: fileDuration
             ))
     }
 }

@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-23T15:14:05+00:00",
+  "generatedAt": "2026-12-29T06:47:13+00:00",
   "versions": [
     {
       "tag": "v3.0.4",
@@ -344,6 +344,30 @@
       "sha256": "f9968b8df812f42ebe24e20847c1d308a1ec21d73d6a31a4421e2bf8ba21c2b0",
       "pathCount": 480,
       "schemaCount": 850
+    },
+    {
+      "tag": "v3.3.10",
+      "commit": "8c5ded6522ed1560c263c2b915235832d46db9df",
+      "appVersion": "v3.3.10",
+      "sha256": "a029f0d916ce9244e2a16ba0cee1f1fe4d82343ce0b927f972f5c360e7ecf521",
+      "pathCount": 483,
+      "schemaCount": 852
+    },
+    {
+      "tag": "v3.4.0",
+      "commit": "dae0e5b8ef99e045c96545256641e703a5b87ba6",
+      "appVersion": "v3.4.0",
+      "sha256": "b6f4af29e403a5be6a0117692e9f5f5c4d4c7a3f4c7ab7ce1b156b758d8c6d4e",
+      "pathCount": 489,
+      "schemaCount": 874
+    },
+    {
+      "tag": "lite-v3.4.0",
+      "commit": "2ac76d40c4276fec1952093957d04c07dbe9cf6b",
+      "appVersion": "v3.4.0",
+      "pathCount": 455,
+      "schemaCount": 767,
+      "sha256": "3cd8dc3a264c7027df47056500d3febfee6b25ef546b3a4897e0fdf8d13fa396"
     }
   ]
 }

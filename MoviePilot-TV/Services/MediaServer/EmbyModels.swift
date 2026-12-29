@@ -156,6 +156,9 @@ nonisolated struct EmbyItem: Decodable, Sendable {
   let runTimeTicks: Int64?
   /// 正片时长。明确属于花絮的条目时长不能用来计算续播点，即使正片尚未探测。
   private let playbackRuntimeTicks: Int64?
+  /// 版本列表里属于别的条目的版本，记那些条目的 ID。
+  private let linkedItemIDs: Set<String>
+  private let movieResolution: PlaybackVersionPolicy.Resolution?
   /// 原样保留的用户数据（续播位置等）。剧集列表里的 `PlayCount` 恒为 0，写回观看进度以重新读取的单条条目为准
   /// （见 `EmbyServerConnection.writeProgress`）。
   let userData: [String: JSONValue]?
@@ -216,8 +219,15 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     type = try? container.decodeIfPresent(String.self, forKey: .type)
     partCount = try? container.decodeIfPresent(Int.self, forKey: .partCount)
     runTimeTicks = try? container.decodeIfPresent(Int64.self, forKey: .runTimeTicks)
-    if let ticks = runTimeTicks, ticks > 0,
-      let sources = try? LossyDecodable<EmbyMediaSource>.decodeArray(in: container, forKey: .mediaSources) {
+    let sources = try? LossyDecodable<EmbyMediaSource>.decodeArray(in: container, forKey: .mediaSources)
+    linkedItemIDs = Set((sources ?? []).compactMap { $0.itemID?.nilIfBlank }).subtracting([id])
+    if type == "Movie", (try? container.nestedUnkeyedContainer(forKey: .mediaSources).count) == 1,
+      let source = sources?.first, source.itemID == nil || source.itemID == id {
+      movieResolution = .init(width: source.mediaStreams.first(where: { $0.streamType == "video" })?.width)
+    } else {
+      movieResolution = nil
+    }
+    if let ticks = runTimeTicks, ticks > 0, let sources {
       playbackRuntimeTicks = EmbyDirectPlay.mainRuntime(for: ticks, in: sources)
     } else {
       playbackRuntimeTicks = runTimeTicks
@@ -298,6 +308,8 @@ nonisolated struct EmbyItem: Decodable, Sendable {
       posterURL: posterURL(kind: kind, image: image),
       thumbnailURL: thumbnailURL(kind: kind, image: image))
     item.addedAt = dateCreated.flatMap(EmbyDate.parse)
+    if kind == .movie { item.linkedMovieIDs = linkedItemIDs }
+    item.movieResolution = movieResolution
     item.partCount = partCount
     return item
   }
@@ -336,6 +348,15 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
   let isInterlaced: Bool?
   /// 画面宽度，选版本时比较分辨率用。
   let width: Int?
+  /// 以下几项只供起播前显示。`averageFrameRate` 是全片平均值，`realFrameRate` 是流里标的。
+  let height: Int?
+  let bitDepth: Int?
+  let averageFrameRate: Double?
+  let realFrameRate: Double?
+  /// 码率（比特每秒）。
+  let bitRate: Int?
+  /// 声道布局，如 `5.1(side)`。
+  let channelLayout: String?
   /// HDR 类型：`None`、`Hdr10`、`Hdr10Plus`、`HyperLogGamma`、`DolbyVision`，选版本时不让 HDR 被换掉。
   let extendedVideoType: String?
   /// 流在文件里的序号（`Index`），选轨和上报选轨序号用。
@@ -360,7 +381,8 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
     width: Int? = nil, extendedVideoType: String? = nil, index: Int? = nil, language: String? = nil,
     title: String? = nil, channels: Int? = nil, isForced: Bool? = nil,
     isHearingImpaired: Bool? = nil, isExternal: Bool? = nil, deliveryMethod: String? = nil,
-    deliveryURL: String? = nil
+    deliveryURL: String? = nil, height: Int? = nil, bitDepth: Int? = nil, averageFrameRate: Double? = nil,
+    realFrameRate: Double? = nil, bitRate: Int? = nil, channelLayout: String? = nil
   ) {
     self.type = type
     self.codec = codec
@@ -368,6 +390,12 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
     self.profile = profile
     self.isInterlaced = isInterlaced
     self.width = width
+    self.height = height
+    self.bitDepth = bitDepth
+    self.averageFrameRate = averageFrameRate
+    self.realFrameRate = realFrameRate
+    self.bitRate = bitRate
+    self.channelLayout = channelLayout
     self.extendedVideoType = extendedVideoType
     self.index = index
     self.language = language
@@ -387,6 +415,12 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
     case profile = "Profile"
     case isInterlaced = "IsInterlaced"
     case width = "Width"
+    case height = "Height"
+    case bitDepth = "BitDepth"
+    case averageFrameRate = "AverageFrameRate"
+    case realFrameRate = "RealFrameRate"
+    case bitRate = "BitRate"
+    case channelLayout = "ChannelLayout"
     case extendedVideoType = "ExtendedVideoType"
     case index = "Index"
     case language = "Language"
@@ -407,6 +441,12 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
     profile = try? container.decodeIfPresent(String.self, forKey: .profile)
     isInterlaced = try? container.decodeIfPresent(Bool.self, forKey: .isInterlaced)
     width = try? container.decodeIfPresent(Int.self, forKey: .width)
+    height = try? container.decodeIfPresent(Int.self, forKey: .height)
+    bitDepth = try? container.decodeIfPresent(Int.self, forKey: .bitDepth)
+    averageFrameRate = try? container.decodeIfPresent(Double.self, forKey: .averageFrameRate)
+    realFrameRate = try? container.decodeIfPresent(Double.self, forKey: .realFrameRate)
+    bitRate = try? container.decodeIfPresent(Int.self, forKey: .bitRate)
+    channelLayout = try? container.decodeIfPresent(String.self, forKey: .channelLayout)
     extendedVideoType = try? container.decodeIfPresent(String.self, forKey: .extendedVideoType)
     index = ServerStream.normalizedIndex(try? container.decodeIfPresent(Int.self, forKey: .index))
     language = try? container.decodeIfPresent(String.self, forKey: .language)
@@ -427,6 +467,8 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
   let container: String?
   let `protocol`: String?
   let isRemoteFlag: Bool?
+  /// 仅留在本次 PlaybackInfo 的原始片源中，不能进入条目、选版记忆或日志。
+  let directSTRMCandidate: URL?
   let supportsDirectPlay: Bool?
   let mediaStreams: [EmbyMediaStream]
   private let droppedMediaStreams: Bool
@@ -450,6 +492,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     self.container = container
     self.protocol = `protocol`
     isRemoteFlag = nil
+    directSTRMCandidate = nil
     supportsDirectPlay = nil
     self.mediaStreams = mediaStreams
     droppedMediaStreams = false
@@ -468,6 +511,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     case container = "Container"
     case `protocol` = "Protocol"
     case isRemoteFlag = "IsRemote"
+    case requiredHTTPHeaders = "RequiredHttpHeaders"
     case mediaStreams = "MediaStreams"
     case path = "Path"
     case videoType = "VideoType"
@@ -501,6 +545,21 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     supportsDirectPlay = try? container.decode(Bool.self, forKey: .supportsDirectPlay)
     self.protocol = try? container.decodeIfPresent(String.self, forKey: .protocol)
     isRemoteFlag = try? container.decodeIfPresent(Bool.self, forKey: .isRemoteFlag)
+    // 已解析的 STRM 常被标成 mkv。附加头和不明格式的鉴权要求留给 Emby 自己处理。
+    let noHeaders: Bool
+    do {
+      noHeaders = try container.decodeIfPresent([String: String].self, forKey: .requiredHTTPHeaders)?.isEmpty ?? true
+    } catch {
+      noHeaders = false
+    }
+    let transport = self.protocol?.nilIfBlank?.lowercased()
+    let http = transport == "http" || transport == "https"
+    if noHeaders, supportsDirectPlay != false, let path,
+      http || (transport == nil && (isRemoteFlag == true || normalizedFormat == "strm")) {
+      directSTRMCandidate = Self.directSTRMURL(path)
+    } else {
+      directSTRMCandidate = nil
+    }
     let streams = try? container.decodeIfPresent([LossyDecodable<EmbyMediaStream>].self, forKey: .mediaStreams)
     mediaStreams = streams?.compactMap(\.value) ?? []
     // 尾部流损坏时，剩余流仍可能恰好连号。保留这条信息，不改变选轨使用的位置。
@@ -512,15 +571,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
       try? container.decodeIfPresent(Int.self, forKey: .defaultAudioStreamIndex))
     // 字幕默认轨保留原始值：nil = 服务器没给，-1 = 服务器表示关闭字幕，>=0 = 流序号。
     defaultSubtitleStreamIndex = try? container.decodeIfPresent(Int.self, forKey: .defaultSubtitleStreamIndex)
-    // 没有 `ChapterIndex` 时截图序号按服务器列表里的位置，要在丢掉读不出的条目之前记下。
-    let chapters = try? container.decodeIfPresent([LossyDecodable<EmbyChapter>].self, forKey: .chapters)
-    self.chapters = (chapters ?? []).enumerated().compactMap { offset, entry in
-      entry.value.map { chapter in
-        var chapter = chapter
-        chapter.chapterIndex = chapter.chapterIndex ?? offset
-        return chapter
-      }
-    }
+    chapters = EmbyChapter.decodeList(in: container, forKey: .chapters)
   }
 
   var isISO: Bool { ServerMediaSource.discImageFormat(container) != nil }
@@ -552,7 +603,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
       isRemote: isRemote,
       supportsDirectPlay: supportsDirectPlay,
       runtimeSeconds: runTimeTicks.map(EmbyTicks.seconds), fileSize: size,
-      chapters: serverChapters(itemID: ownerID, image: chapterImage),
+      chapters: EmbyChapter.serverChapters(chapters, itemID: ownerID, image: chapterImage),
       markers: markers,
       streams: mediaStreams.map {
         ServerStream(index: $0.index, type: $0.streamType, isExternal: $0.isExternal == true)
@@ -561,7 +612,13 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
       tracks: tracks(playableExternalSubtitlePositions: playableExternalSubtitlePositions),
       defaultAudioStreamIndex: usesUserData ? defaultAudioStreamIndex : nil,
       defaultSubtitleStreamIndex: usesUserData ? defaultSubtitleStreamIndex : nil, versionHint: versionHint,
-      versionLabel: version.label, videoWidth: video?.width, dynamicRange: video?.dynamicRange)
+      versionLabel: version.label, videoWidth: video?.width, dynamicRange: video?.dynamicRange,
+      video: video.map {
+        .init(
+          codec: $0.codec, width: $0.width, height: $0.height, bitDepth: $0.bitDepth,
+          frameRate: [$0.averageFrameRate, $0.realFrameRate].compactMap { $0 }.first { $0.isFinite && $0 > 0 },
+          bitrate: $0.bitRate, isInterlaced: $0.isInterlaced)
+      })
   }
 
   /// 片头、片尾标记：`IntroStart` 与它后面最近的 `IntroEnd` 配成片头区间，只有起点时终点为空；
@@ -612,7 +669,8 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
           kind: .audio, serverStreamIndex: stream.index, position: position, codec: stream.codec,
           language: stream.language, title: title, channels: stream.channels,
           isDefault: stream.isDefault ?? false, isForced: stream.isForced,
-          isHearingImpaired: stream.isHearingImpaired, isExternal: false)
+          isHearingImpaired: stream.isHearingImpaired, isExternal: false, profile: stream.profile,
+          channelLayout: stream.channelLayout, bitrate: stream.bitRate)
       case "subtitle":
         if stream.isExternal == true {
           guard stream.isPlayableExternalSubtitle,
@@ -627,18 +685,6 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
       default:
         return nil
       }
-    }
-  }
-
-  /// 只取普通章节。Emby 把片头、片尾检测的标记（`IntroStart`、`CreditsStart` 等）也放在章节列表里，它们不是章节。
-  private func serverChapters(itemID: String?, image: ((String, Int, String) -> URL?)?) -> [ServerChapter] {
-    chapters.compactMap { chapter in
-      guard chapter.markerType == nil || chapter.markerType == "Chapter", let ticks = chapter.startPositionTicks
-      else { return nil }
-      let imageURL = trimmedNonEmpty([chapter.imageTag]).flatMap { tag in
-        itemID.flatMap { id in chapter.chapterIndex.flatMap { image?(id, $0, tag) } }
-      }
-      return ServerChapter(name: chapter.name, startSeconds: EmbyTicks.seconds(ticks), imageURL: imageURL)
     }
   }
 }
@@ -733,6 +779,68 @@ nonisolated struct EmbyChapter: Decodable, Sendable, Equatable {
     chapterIndex = try? container.decodeIfPresent(Int.self, forKey: .chapterIndex)
     imageTag = try? container.decodeIfPresent(String.self, forKey: .imageTag)
   }
+
+  static func decodeList<Key>(in container: KeyedDecodingContainer<Key>, forKey key: Key) -> [EmbyChapter] {
+    // 没有 `ChapterIndex` 时截图序号按服务器列表里的位置，要在丢掉读不出的条目之前记下。
+    let chapters = try? container.decodeIfPresent([LossyDecodable<EmbyChapter>].self, forKey: key)
+    return (chapters ?? []).enumerated().compactMap { offset, entry in
+      entry.value.map { chapter in
+        var chapter = chapter
+        chapter.chapterIndex = chapter.chapterIndex ?? offset
+        return chapter
+      }
+    }
+  }
+
+  /// 只取普通章节。Emby 把片头、片尾检测的标记（`IntroStart`、`CreditsStart` 等）也放在章节列表里，它们不是章节。
+  static func serverChapters(_ chapters: [EmbyChapter], itemID: String?, image: ((String, Int, String) -> URL?)?) -> [ServerChapter] {
+    chapters.compactMap { chapter in
+      guard chapter.markerType == nil || chapter.markerType == "Chapter", let ticks = chapter.startPositionTicks
+      else { return nil }
+      let imageURL = trimmedNonEmpty([chapter.imageTag]).flatMap { tag in
+        itemID.flatMap { id in chapter.chapterIndex.flatMap { image?(id, $0, tag) } }
+      }
+      return ServerChapter(name: chapter.name, startSeconds: EmbyTicks.seconds(ticks), imageURL: imageURL)
+    }
+  }
+}
+
+/// 只有分卷响应需要条目级章节。一个条目含有多个片源时，不能预判实际取流会选中哪一个。
+nonisolated struct EmbyAdditionalPart: Decodable, Sendable {
+  let item: EmbyItem
+  private var sourceChapters: [EmbyChapter] = []
+  private var itemChapters: [EmbyChapter] = []
+  private var sourceID: String?
+
+  private enum CodingKeys: String, CodingKey {
+    case chapters = "Chapters"
+    case sources = "MediaSources"
+    case count = "MediaSourceCount"
+  }
+
+  init(from decoder: Decoder) throws {
+    item = try EmbyItem(from: decoder)
+    let fields = try decoder.container(keyedBy: CodingKeys.self)
+    if let count = try? fields.decode(Int.self, forKey: .count), count > 1 { return }
+    guard let sources = try? (fields.decodeIfPresent([EmbyMediaSource].self, forKey: .sources) ?? []),
+      sources.count <= 1 else { return }
+    if let source = sources.first {
+      guard source.itemID == nil || source.itemID == item.id else { return }
+      sourceID = source.id.nilIfBlank
+      sourceChapters = source.chapters
+    }
+    itemChapters = EmbyChapter.decodeList(in: fields, forKey: .chapters)
+  }
+
+  func part(usesUserData: Bool, image: @escaping (String, Int, String) -> URL?) -> PlaybackPart {
+    var result = PlaybackPart(item.serverItem(usesUserData: usesUserData))
+    let source = EmbyChapter.serverChapters(sourceChapters, itemID: item.id, image: image)
+    let chapters = PlaybackChapters.preferredServerList(source, duration: result.runtimeSeconds) {
+      EmbyChapter.serverChapters(itemChapters, itemID: item.id, image: image)
+    }
+    result.chapterPreview = .init(sourceID: sourceID, server: chapters)
+    return result
+  }
 }
 
 nonisolated struct EmbyPlaybackInfo: Decodable, Sendable {
@@ -766,12 +874,16 @@ nonisolated struct EmbyPlaybackInfo: Decodable, Sendable {
 /// 只有确实读到 `Items: []` 才是空列表。部分条目坏掉时保留能读到的条目。
 nonisolated struct EmbyItemsPage: Decodable, Sendable {
   let items: [EmbyItem]
+  let rawCount: Int
+  let total: Int?
 
-  private enum CodingKeys: String, CodingKey { case items = "Items" }
+  private enum CodingKeys: String, CodingKey { case items = "Items", total = "TotalRecordCount" }
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     items = try LossyDecodable<EmbyItem>.decodeArray(in: container, forKey: .items)
+    rawCount = (try? container.nestedUnkeyedContainer(forKey: .items).count) ?? items.count
+    total = try? container.decode(Int.self, forKey: .total)
   }
 }
 

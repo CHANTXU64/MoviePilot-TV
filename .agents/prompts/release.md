@@ -10,10 +10,6 @@
 4. `MoviePilot-TV/Models/AppChangelog.swift` 是版本说明的唯一来源。GitHub Release Notes 从 `main` 中对应的 `AppChangelogEntry` 逐项复制，不要重新从提交记录生成或二次改写。
 5. 发布是 `AGENTS.md` Git 工作流的唯一例外：新版本信息（下方「新版本信息」列的文件）直接在最新 `main` 上修改，不建分支，不开 PR。待发布的业务功能仍须事先按普通流程合并到 `main`。commit、Push、创建 Release 分别需要用户明确授权。
 
-## 分发渠道
-
-本流程发布 GitHub 侧载 IPA，保留 AetherEngine 的 `BitstreamMediaClock`。如果另行准备 TestFlight 或 App Store 构建，按[苹果渠道构建检查](../../docs/signing-and-packaging.md#苹果渠道构建检查)在对应工作区取消该包特性，运行 `python3 scripts/check-apple-distribution.py`，通过后重新归档。仅关闭应用内 TrueHD 开关或忽略归档警告都无法移除非公开接口。
-
 ## 流程
 
 1. 拿到版本号，确认本地 `main` 与 `origin/main` 一致、待发布的业务 PR 都已合并、CI 通过。
@@ -30,7 +26,7 @@
 1. `README.md`：顶部 Release 徽章和安装示例里的 `git checkout tags/v...` 改为新版本号。
 2. `Configuration/Base.xcconfig`：唯一一处 `MARKETING_VERSION` 改为不带 `v` 的版本号（发布 `v0.3.1` 写 `0.3.1`），主 App 与 Top Shelf 扩展的三种配置都继承它，不要在别处重复定义。不改 `CURRENT_PROJECT_VERSION`（用户要求递增 build number 时除外），不改 `Configuration/Tests.xcconfig` 的 `MARKETING_VERSION = 1.0`。
 3. `MoviePilot-TV/Models/AppChangelog.swift`：新条目放在 `entries` 第一项。`version` 与发布版本号一致，`releaseDate` 用发布日期，`compatibleMoviePilotVersion` 只写内置登记表的最新版本（例如 `v3.3.7`）。已确认的 `highlights`、`updates`、`fixes`、`optimizations` 不再改写。同步 `AppChangelogTests` 里的版本断言。
-4. `compatibility.json`：加一段三段 `tvVersion`（不带 `v`），数组只写本版内置登记表的最新版本，与 `compatibleMoviePilotVersion` 一致。内置登记表里已有的版本不用写，旧 TV 版本的段可以删掉（撤销过登记的段除外），原因见 `docs/backend-version-compatibility.md`「远端兼容清单」。
+4. `compatibility.json`：加一段三段 `tvVersion`（不带 `v`），数组只写本版内置登记表的最新版本，与 `compatibleMoviePilotVersion` 一致。新段不继承旧段的 `incompatibleMoviePilotFrom`。保留撤销过登记或设置过不兼容起点的旧段，原因见 `docs/backend-version-compatibility.md`「远端兼容清单」。
 
 发布之外验证了新的 MoviePilot 版本、或要撤销一个远端登记时，只改 `compatibility.json`，走普通分支和 Pull Request，合并到 `main` 后客户端才拉得到。
 

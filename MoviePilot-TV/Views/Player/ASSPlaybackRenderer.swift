@@ -1,6 +1,8 @@
 import CoreGraphics
+import CryptoKit
 import Foundation
 import SwiftLibass
+import UIKit
 
 /// 引擎交出的一条 ASS 事件（`preserveASSMarkup` 的原始行），时间是片源时间轴上的秒。
 nonisolated struct ASSSubtitleEvent: Equatable, Sendable {
@@ -39,8 +41,8 @@ final class ASSPlaybackRenderer {
   nonisolated(unsafe) private let library: OpaquePointer
   nonisolated(unsafe) private let renderer: OpaquePointer
   nonisolated(unsafe) private var track: UnsafeMutablePointer<ASS_Track>?
-  /// 当前轨的脚本头。换字体后要按它重建 track。
-  private var header: String?
+  /// 当前轨只保留一份可直接交给 libass 的脚本头。修正事件时复用字节和摘要。
+  private var header: (bytes: ContiguousArray<CChar>, digest: SHA256.Digest)?
   /// 已经喂给 libass 的事件行，字体换掉后要按新字体重排，换轨时清空。
   /// 引擎淘汰的历史事件仍留在这里：它们都在播放头之后，清掉只会换来整轨重建。
   private var chunks: [(timecode: Int64, duration: Int64, text: String)] = []
@@ -72,6 +74,11 @@ final class ASSPlaybackRenderer {
   /// 已经加进 libass 的字体。引擎重建时会把 `fontAttachments` 清空再重发同一批字体，
   /// libass 的库不随引擎重建，所以只注入没见过的，避免 10–30MB 的字体重复复制。
   private var injectedFontSignatures: Set<String> = []
+  /// [Fonts] 的数据由 libass 从脚本头提取到库里，重建轨道时仍在。只记摘要，不额外保留大脚本。
+  private var extractedFontHeaders: Set<SHA256.Digest> = []
+  #if TESTING
+    var libraryForTesting: OpaquePointer { library }
+  #endif
   // libass 的句柄和 track 都只在主线程使用（播放界面和播放器都是主线程），不跨线程传递。
 
   /// 每次追加事件加一；播放界面据此让 libass 检查当前帧，暂停时新到的事件也能显示。
@@ -82,13 +89,13 @@ final class ASSPlaybackRenderer {
   private(set) var appendedChunkCount = 0
   /// 最近一次设置的字幕画布尺寸（像素）。
   private(set) var frameSize = CGSize.zero
+  private var croppedInsets = UIEdgeInsets.zero
 
   init?(chunkLimit: Int = 20_000) {
     guard let library = ass_library_init() else {
       Logger.warning("[Playback] libass 库初始化失败")
       return nil
     }
-    ass_set_extract_fonts(library, 1)
     guard let renderer = ass_renderer_init(library) else {
       Logger.warning("[Playback] libass 渲染器初始化失败")
       ass_library_done(library)
@@ -182,12 +189,19 @@ final class ASSPlaybackRenderer {
 
   /// 换到一条 ASS 轨：新建 track（样式头属于这条轨），把已经拿到的事件都补进去。
   func activate(header: String, events: [ASSSubtitleEvent]) {
-    let normalized = header.replacingOccurrences(of: "\0", with: "")
+    var normalized = header.replacingOccurrences(of: "\0", with: "")
     guard !normalized.isEmpty else {
       deactivate()
       return
     }
-    self.header = normalized
+    // MKV 的 CodecPrivate 可能止于最后一个 Style，补出 ass_process_chunk 所需的事件格式。
+    if !normalized.contains("[Events]") {
+      normalized += "\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    }
+    let bytes = normalized.utf8CString
+    var digest = SHA256()
+    bytes.withUnsafeBytes { digest.update(bufferPointer: $0) }
+    self.header = (bytes, digest.finalize())
     lastRenderTime = .nan
     chunks.removeAll()
     identities.removeAll()
@@ -314,16 +328,29 @@ final class ASSPlaybackRenderer {
   }
 
   /// 画面区域（不含黑边）、视频存储尺寸和变形片的像素宽高比，三项都按 libass 的建议设置。
-  func setGeometry(frameSize: CGSize, storageSize: CGSize, pixelAspect: CGFloat, scale: CGFloat) {
+  /// 改过画面比例时，像素宽高比仍传片源的，字不跟着画面拉伸。
+  /// 画面被裁切时画布只是看得见的部分：普通对白留在画布里，带定位的特效仍对准画面。
+  func setGeometry(
+    frameSize: CGSize, storageSize: CGSize, pixelAspect: CGFloat, croppedInsets: UIEdgeInsets = .zero,
+    scale: CGFloat
+  ) {
     // 非有限尺寸在下面的 Int32 转换处会 trap。
     guard frameSize.width.isFinite, frameSize.height.isFinite, scale.isFinite, scale > 0 else { return }
     let pixels = CGSize(
       width: (frameSize.width * scale).rounded(), height: (frameSize.height * scale).rounded())
     guard pixels.width > 0, pixels.height > 0 else { return }
-    let changed = pixels != self.frameSize
+    let cropped = UIEdgeInsets(
+      top: (croppedInsets.top * scale).rounded(), left: (croppedInsets.left * scale).rounded(),
+      bottom: (croppedInsets.bottom * scale).rounded(), right: (croppedInsets.right * scale).rounded())
+    let changed = pixels != self.frameSize || cropped != self.croppedInsets
     self.frameSize = pixels
+    self.croppedInsets = cropped
     if changed {
       ass_set_frame_size(renderer, Int32(pixels.width), Int32(pixels.height))
+      // libass 用负的边距表示画面超出画布。
+      ass_set_margins(
+        renderer, -Int32(cropped.top), -Int32(cropped.bottom), -Int32(cropped.left), -Int32(cropped.right))
+      ass_set_use_margins(renderer, cropped == .zero ? 0 : 1)
       lastFrameHasImage = false
       lastFrameWasCleared = false
     }
@@ -387,26 +414,18 @@ final class ASSPlaybackRenderer {
     guard let header, let newTrack = ass_new_track(library) else { return }
     // 真实文件的 ReadOrder 常写死为 0，去重由 `identities` 负责。
     ass_set_check_readorder(newTrack, 0)
-    feedHeader(header, to: newTrack)
+    let extract = extractedFontHeaders.insert(header.digest).inserted
+    ass_set_extract_fonts(library, extract ? 1 : 0)
+    header.bytes.withUnsafeBufferPointer { bytes in
+      ass_process_codec_private(newTrack, bytes.baseAddress, Int32(bytes.count - 1))
+    }
     track = newTrack
-  }
-
-  /// MKV 的 CodecPrivate 常常在最后一个 Style 之后就结束；补出 `[Events]` 段，
-  /// 否则 `ass_process_chunk` 没有事件格式可用。
-  private func feedHeader(_ header: String, to track: UnsafeMutablePointer<ASS_Track>) {
-    var text = header
-    if !text.contains("[Events]") {
-      text += "\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
-    }
-    feed(text) { base, size in
-      ass_process_codec_private(track, base, size)
-    }
   }
 
   private func appendChunk(timecode: Int64, duration: Int64, text: String) {
     guard let track else { return }
-    feed(text) { base, size in
-      ass_process_chunk(track, base, size, timecode, duration)
+    text.utf8CString.withUnsafeBufferPointer { bytes in
+      ass_process_chunk(track, bytes.baseAddress, Int32(bytes.count - 1), timecode, duration)
     }
   }
 
@@ -420,15 +439,6 @@ final class ASSPlaybackRenderer {
     invalidationGeneration += 1
     lastFrameHasImage = false
     lastFrameWasCleared = false
-  }
-
-  /// libass 的这几个接口都要 C 字符串；统一在这里转一次。
-  private func feed(_ text: String, _ body: (UnsafeMutablePointer<CChar>, Int32) -> Void) {
-    var bytes = Array(text.utf8CString)
-    bytes.withUnsafeMutableBufferPointer { buffer in
-      guard let base = buffer.baseAddress else { return }
-      body(base, Int32(buffer.count - 1))
-    }
   }
 
   /// 把 libass 的图层链表合成一张图。颜色是 `0xRRGGBBAA`，其中 A 是透明度（255 全透明）。

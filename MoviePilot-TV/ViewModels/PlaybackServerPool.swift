@@ -10,8 +10,9 @@ final class PlaybackScope {
   private let snapshot: APIServiceSessionSnapshot
 
   let items: PlaybackItemCache
+  let strmReachability = STRMReachability()
   let removedDestinations = PassthroughSubject<Set<PlaybackServer.Destination>, Never>()
-  fileprivate var catalog: PlaybackServerCatalog? {
+  fileprivate(set) var catalog: PlaybackServerCatalog? {
     didSet {
       let current = Set(catalog?.servers.map(\.destination) ?? [])
       bindings = bindings.filter { current.contains($0.key) }
@@ -28,6 +29,10 @@ final class PlaybackScope {
     fileprivate var account: EmbyAccountBinding?
     fileprivate var observedAt: ContinuousClock.Instant?
     fileprivate var accountReadAt: ContinuousClock.Instant?
+    /// Vyo 只使用配置账号。MP 在全服绑定列表中用 unsupported 表示它不提供个人绑定。
+    var allowsVyoSeasonMap: Bool {
+      loss == nil && (account == nil || account?.status == .unsupported || account?.status == .builtin || account?.status == .unbound)
+    }
     var hasPersonalBinding: Bool { account?.status == .bound && account?.isReadable == true && loss == nil }
 
     func needsCheck(after cutoff: ContinuousClock.Instant?, now: ContinuousClock.Instant = .now) -> Bool {
@@ -154,7 +159,10 @@ final class PlaybackScope {
     return entries
   }
 
+  let now: () -> Date
+
   init(apiService: APIService, now: @escaping () -> Date = Date.init) {
+    self.now = now
     items = PlaybackItemCache(now: now)
     owningService = apiService
     snapshot = apiService.sessionSnapshot()
@@ -352,6 +360,7 @@ final class PlaybackServerPool {
     adminProxyChanges = nil
     cancelConnectionChecks()
     scope.items.invalidateAll()
+    scope.strmReachability.reset()
     targets.removeAll()
     scope.catalog = nil
     connections.invalidateAll()
@@ -370,8 +379,113 @@ final class PlaybackServerPool {
       [server.name, target.server.type, config?.username ?? ""] + (config?.candidateBaseURLs.map(\.absoluteString) ?? []))
   }
 
+  // MARK: 电影和单集的首选文件归属
+
+  private func cachedLibraryInstances(for key: MediaLibraryServer) -> Set<String> {
+    let libraries = scope.apiService?.sessionScope.mediaServerLibrariesCache.cachedValue(for: key, allowExpired: true) ?? []
+    let ids = Set(libraries.compactMap { $0.serverID?.nilIfBlank })
+    return Set(ids.map { LibraryRecognitionHistory.digest([$0]) })
+  }
+
+  func presentedInstance(for server: PlaybackServer) -> String? {
+    guard server.access == .moviePilot else { return nil }
+    let known = cachedLibraryInstances(for: .init(name: server.name, destination: server.destination))
+    return known.count == 1 ? known.first : nil
+  }
+
+  func memoryUser(on connection: any MediaServerConnection) -> String? {
+    guard connection.delegatedAuthorization == nil, connection.usesUserData else { return nil }
+    return connection.userID.nilIfBlank
+  }
+
+  /// 只使用连接或本次取流已经核实的身份，不为写入播放记录增加网络请求。
+  func playbackMemoryOwner(
+    on connection: any MediaServerConnection, destination: PlaybackServer.Destination, since start: ContinuousClock.Instant
+  ) -> FileMemoryOwner? {
+    guard let server = currentServer(named: connection.serverName, destination: destination) else { return nil }
+    if let mp = connection as? MoviePilotServerConnection, mp.client.requiresPersonalBinding {
+      let binding = scope.binding(for: server)
+      guard mp.client.server == server, binding.loss == nil, let checked = binding.accountReadAt, checked >= start else { return nil }
+    }
+    return knownMemoryOwner(for: server, on: connection)
+  }
+
+  private func knownMemoryOwner(for server: PlaybackServer, on connection: any MediaServerConnection) -> FileMemoryOwner? {
+    guard let namespace = recognitionNamespace(for: .init(name: server.name, destination: server.destination)),
+      let user = memoryUser(on: connection) else { return nil }
+    var identity = [namespace, server.type, user, connection.serverID ?? ""]
+    var instance: String?
+    if let mp = connection as? MoviePilotServerConnection {
+      identity.append("mp")
+      if mp.client.requiresPersonalBinding {
+        guard let binding = scope.latestBinding(for: server.name),
+          binding.status == .bound || binding.status == .unbound
+        else { return nil }
+        identity += [binding.status.rawValue, binding.remote_username ?? "", String(binding.updated_at ?? 0)]
+      }
+      let key = MediaLibraryServer(name: server.name, destination: server.destination)
+      let known = cachedLibraryInstances(for: key)
+      guard known.count <= 1 else { return nil }
+      instance = known.first
+    } else {
+      identity.append("direct")
+    }
+    return .init(key: LibraryRecognitionHistory.digest(identity), instance: instance)
+  }
+
+  func memoryOwner(
+    for server: PlaybackServer, on connection: any MediaServerConnection,
+    restoring records: [FileMemoryOwner] = [], presentedInstance: String? = nil
+  ) async throws -> FileMemoryOwner? {
+    guard memoryUser(on: connection) != nil else { return nil }
+    if let mp = connection as? MoviePilotServerConnection, mp.client.requiresPersonalBinding {
+      guard let status = await scope.personalBindingStatus(for: server), status == .bound || status == .unbound else { return nil }
+    }
+    try scope.check()
+    try checkDestination(server.destination)
+    guard let owner = knownMemoryOwner(for: server, on: connection) else { return nil }
+    // 只有面板或已有记忆核实过实例、且库列表已清空时才补读。正常过期不增加请求。
+    if connection is MoviePilotServerConnection, owner.instance == nil,
+      presentedInstance != nil || records.contains(where: { $0.key == owner.key && $0.instance != nil }),
+      let api = scope.apiService {
+      let key = MediaLibraryServer(name: server.name, destination: server.destination)
+      if api.sessionScope.mediaServerLibrariesCache.cachedValue(for: key, allowExpired: true) == nil, api.canBrowseLibrary(on: key) {
+        _ = await PlaybackMetadataLookup.withinTimeout(.seconds(MediaServerHTTP.quickTimeout)) {
+          try? await api.fetchMediaServerLibraries(server: key)
+        }
+        try scope.check()
+        try checkDestination(server.destination)
+        return knownMemoryOwner(for: server, on: connection)
+      }
+    }
+    return owner
+  }
+
+  func currentItem(
+    _ id: String, on connection: any MediaServerConnection
+  ) async throws -> ServerMediaItem? {
+    if let mp = connection as? MoviePilotServerConnection {
+      return try await mp.client.detail(id, forceRefresh: true)?.item()
+    }
+    return try await connection.item(id: id, timeout: MediaServerHTTP.quickTimeout)
+  }
+
+  // MARK: 服务器目录
+
   func isCurrent(_ destination: PlaybackServer.Destination) -> Bool {
     scope.catalog?.servers.contains { $0.destination == destination } == true
+  }
+
+  /// 立即撤下内置库，保留外部服务器的连接、目录身份和个人绑定。
+  func retireLocalMediaServer() -> PlaybackServer.Destination? {
+    guard let catalog = scope.catalog, let local = catalog.servers.first(where: \.isMoviePilotLocal) else { return nil }
+    if let target = targets[local.name], target.server == local {
+      targets[local.name] = nil
+      connections.invalidate { $0.identity == target.connectionID }
+    }
+    scope.items.invalidate(server: local.identity)
+    scope.catalog = catalog.excludingLocalMediaServer
+    return local.destination
   }
 
   /// 页面保留的本地编号和观看记录只能用于当时的目标。单纯换密钥时沿用原目标。
@@ -692,11 +806,22 @@ final class PlaybackServerPool {
   /// 目录决定候选顺序、ID 核对规则和每台服务器的连接。它变了就丢弃整轮读取，最多用新目录再算一次。
   /// 此处只接受读取和准备工作，媒体库刷新等写操作不给整轮重放。
   func withCatalog<T>(
-    startingAt initial: PlaybackServerCatalog? = nil, policy: ReadPolicy = .lookup,
+    startingAt initial: PlaybackServerCatalog? = nil, policy: ReadPolicy = .lookup, panel: PlaybackPanelRead? = nil,
     _ read: (PlaybackServerCatalog) async throws -> T
   ) async throws -> T {
     let first: PlaybackServerCatalog
-    if let initial { first = initial } else { first = try await catalog() }
+    if let initial {
+      first = initial
+    } else if let panel {
+      let result: Result<PlaybackServerCatalog, Error>? = await PlaybackMetadataLookup.withinTimeout(panel.remaining) {
+        do { return .success(try await self.catalog()) } catch { return .failure(error) }
+      }
+      try scope.check()
+      guard let result else { throw PlaybackError.episodeUnavailable("读取媒体服务器超时，请重新读取") }
+      first = try result.get()
+    } else {
+      first = try await catalog()
+    }
     let user = scope.apiService?.currentUserName
     func attempt(_ catalog: PlaybackServerCatalog, recheckIDs: Bool = false) async throws -> T {
       try checkCatalogUnchanged(catalog)
@@ -736,7 +861,7 @@ final class PlaybackServerPool {
   }
 
   /// 读取前后都核对目录。实例失效由 `scope.run` 自己兜住，这里只负责目录是否已被替换。
-  private func checkCatalogUnchanged(_ catalog: PlaybackServerCatalog) throws {
+  func checkCatalogUnchanged(_ catalog: PlaybackServerCatalog) throws {
     guard scope.catalog == catalog else { throw CatalogChange.superseded }
   }
 
@@ -801,13 +926,34 @@ final class PlaybackServerPool {
 
   /// 单台服务器只在原身份内重探地址。401 发现目录已变时，由目录读取者重建整个决策。
   func withConnection<T>(
-    to server: PlaybackServer, _ body: (any MediaServerConnection) async throws -> T
+    to server: PlaybackServer, panel: PlaybackPanelRead? = nil,
+    _ body: (any MediaServerConnection) async throws -> T
   ) async throws -> T {
     let original = try target(for: server)
     let snapshot = scope.catalog
+    // 连接池里始终是普通连接。只有缓存地址确实有备用地址时才缩短首次定位，重探后用本轮剩余时间。
+    func attempt(forceRefresh: Bool = false) async throws -> T {
+      let key = ConnectionKey(identity: original.connectionID, restrictedAddresses: nil)
+      let checkAddress = panel != nil && !forceRefresh && original.delegatedConnection == nil
+        && (original.configuration.config?.candidateBaseURLs.count ?? 0) > 1
+        && connections.cachedValue(for: key) != nil
+      return try await execute(on: original, forceRefresh: forceRefresh) { connection in
+        guard let panel else { return try await body(connection) }
+        if var direct = connection as? EmbyServerConnection {
+          direct.client.panelRead = panel
+          direct.client.addressProbe = checkAddress ? EmbyClient.AddressProbe() : nil
+          return try await body(direct)
+        }
+        if var proxy = connection as? MoviePilotServerConnection {
+          proxy.client.panelRead = panel
+          return try await body(proxy)
+        }
+        return try await body(connection)
+      }
+    }
     if original.delegatedConnection != nil {
       do {
-        return try await execute(on: original, body)
+        return try await attempt()
       } catch let error as MediaServerError where error.reason.isServerWide || error.reason == .forbidden {
         guard isCurrent(server) else { throw CatalogChange.superseded }
         targets[server.name]?.nextCheckAt = nextConnectionCheck(for: server.name, after: error)
@@ -817,9 +963,9 @@ final class PlaybackServerPool {
     }
     do {
       do {
-        return try await execute(on: original, body)
+        return try await attempt()
       } catch let error as MediaServerError where error.reason == .unreachable {
-        return try await execute(on: original, forceRefresh: true, body)
+        return try await attempt(forceRefresh: true)
       }
     } catch var failure as MediaServerError where failure.reason == .certificate {
       let addresses = original.configuration.config?.candidateBaseURLs ?? []
@@ -1014,6 +1160,16 @@ nonisolated struct PlaybackServer: Equatable, Sendable {
 
   var access: Access? { availability.access }
   var proxyOnly: Bool { availability == .proxyOnly }
+  static let localName = "MoviePilot Local"
+  static func isMoviePilotLocal(name: String, type: String) -> Bool {
+    name == localName && type.lowercased() == "local"
+  }
+  var isMoviePilotLocal: Bool { Self.isMoviePilotLocal(name: name, type: type) }
+
+  func playbackRestriction(sourceCount: Int) -> String? {
+    guard proxyOnly, !isMoviePilotLocal, sourceCount > 1 else { return nil }
+    return "影片有多个版本，MoviePilot 中转无法确认所选版本。请在 设置 > 关于 > 高级 关闭「只使用 MoviePilot 播放」。"
+  }
 
   /// 编号格式由媒体服务器类型决定，和连接方式无关。
   func playbackItemID(_ id: String) -> String {
@@ -1095,6 +1251,10 @@ nonisolated struct PlaybackServerCatalog: Equatable, Sendable {
     if let owner { source = server(named: owner) }
     else { source = playable.first.flatMap { itemIDPolicy(on: $0.name) == .single ? $0 : nil } }
     return source.map { .server($0.destination) } ?? .unconfirmed
+  }
+
+  var excludingLocalMediaServer: Self {
+    Self(servers: servers.filter { !$0.isMoviePilotLocal })
   }
 
   fileprivate init(servers: [PlaybackServer]) {

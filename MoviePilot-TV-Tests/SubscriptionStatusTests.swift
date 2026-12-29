@@ -547,6 +547,22 @@ final class SubscriptionStatusTests: XCTestCase {
     ])
   }
 
+  func testDeferredLibraryChecksKeepTheirReasonsSeparateFromRejectedResources() throws {
+    let offline = "部分媒体库暂不可用，暂缓判断缺失"
+    let indexing = "媒体库索引正在更新，暂缓判断缺失"
+    let events = [
+      try event("refresh", "not_submitted", at: "2026-12-24T11:00:00Z", details: ["reason": offline]),
+      try event("refresh", "not_submitted", at: "2026-12-24T10:00:00Z", counts: ["related": 2], details: ["reason": indexing]),
+      try event("refresh", "empty", at: "2026-12-24T09:00:00Z", counts: ["related": 2]),
+      try event("refresh", "not_submitted", at: "2026-12-24T08:00:00Z", counts: ["qualified": 1], details: ["reason": offline]),
+    ]
+    let days = SubscriptionActivityDay.days(
+      from: events, subscribedBy: nil, now: now, timeZone: TimeZone(secondsFromGMT: 8 * 3600)!)
+    let rows = try XCTUnwrap(days.first?.rows)
+    XCTAssertEqual(rows.map(\.text), ["检查了 2 次新资源，没有添加下载", "检查了新资源，没有添加下载", "检查了新资源，找到的都不合适"])
+    XCTAssertEqual(rows.map(\.notes), [[offline], [indexing], []])
+  }
+
   func testActivityMergesQuietChecksByDay() throws {
     let reason = "匹配到 12 个相关资源，均未通过过滤条件：不符合优先级过滤规则（8）；未包含关键字（4）"
     let events = [

@@ -45,6 +45,7 @@ extension VerificationFailure {
 nonisolated enum MutationRequirement: Sendable, Equatable {
   case fixed
   case subscription
+  case createSubscription(String)
   case subscriptionIdentity
   case v3Download
   case downloadScope
@@ -55,15 +56,26 @@ nonisolated enum MutationRequirement: Sendable, Equatable {
   @MainActor
   func requiresVersion(for user: Token?) -> Bool {
     switch self {
-    case .fixed, .fork: false
-    case .downloadScope: user?.canRequestSuperUserEndpoints != true
-    case .transfer(let reflink, let storage): reflink || storage
-    default: true
+    case .fixed, .fork: return false
+    case .createSubscription(let type):
+      // 只有分类允许、类型关闭时，新旧版本才有不同的写入权限。
+      let access = AccessPolicy(user: user, version: .unknown)
+      return access.canSubscribe && !access.canSubscribe(to: type)
+    case .downloadScope: return user?.canRequestSuperUserEndpoints != true
+    case .transfer(let reflink, let storage): return reflink || storage
+    default: return true
     }
   }
 
   @MainActor
   func validate(from original: BackendVersion, to current: BackendVersion, user: Token?) throws {
+    if case .createSubscription(let type) = self {
+      if current.confirmed == nil, requiresVersion(for: user) { throw APIError.backendVersionUnavailable }
+      guard AccessPolicy(user: user, version: current).canSubscribe(to: type) else {
+        throw APIError.requestRejected("当前账号没有这类订阅的权限")
+      }
+      return
+    }
     if self == .fork {
       guard BackendCapabilities.capability(
         for: .forkSubscription, version: current).isAvailable
@@ -93,7 +105,7 @@ nonisolated enum MutationRequirement: Sendable, Equatable {
       let minimum = access.isAdministrator
         ? EpisodeTrialAvailability.minimumBackendVersion : EpisodeTrialAvailability.memberMinimumVersion
       guard current.confirmedSupports(minimum) else { throw BackendChanged.server }
-      guard access.isAdministrator || (user != nil && access.canSubscribe) else {
+      guard access.isAdministrator || (user != nil && access.canSubscribe(to: "电视剧")) else {
         throw APIError.requestRejected("当前账号没有订阅权限")
       }
     case .transfer(let reflink, let storage):
@@ -105,7 +117,7 @@ nonisolated enum MutationRequirement: Sendable, Equatable {
       if storage && original.supportsReading(minimum) != current.confirmedSupports(minimum) {
         throw BackendChanged.transferStorage
       }
-    case .fixed, .fork: break
+    case .fixed, .fork, .createSubscription: break
     }
   }
 }

@@ -22,6 +22,35 @@ final class StatusDashboardSnapshotTests: XCTestCase {
     XCTAssertEqual(StatusView.episodeCountText(6), "6")
   }
 
+  func testStorageRowDistinguishesUnavailableCapacityFromZeroUsageAcrossRefreshes() async {
+    let model = StatusViewModel(apiService: makeService())
+    var row: StorageOverviewRow {
+      StorageOverviewRow(storage: model.storage, unavailableValueText: model.unavailableValueText)
+    }
+    XCTAssertEqual(row.capacityText, "正在获取…")
+    XCTAssertEqual(row.voiceOverValue, "正在获取…")
+
+    let stub = StatusDashboardURLProtocol.stub
+    let path = "/api/v1/dashboard/storage"
+    stub.setBody(for: path, #"{"total_storage":100,"used_storage":96}"#)
+    await model.refreshAllData()
+    XCTAssertEqual(row.capacityText, "96 B / 100 B")
+    XCTAssertEqual(row.voiceOverValue, "96 B / 100 B，已用 96%")
+
+    stub.setBody(for: path, #"{"total_storage":0,"used_storage":0}"#)
+    await model.refreshAllData()
+    XCTAssertNil(model.refreshFailureReason)
+    XCTAssertNil(row.ratio)
+    XCTAssertEqual(row.capacityText, "未获取")
+    XCTAssertEqual(row.voiceOverValue, "未获取")
+
+    stub.setBody(for: path, #"{"total_storage":100,"used_storage":0}"#)
+    await model.refreshAllData()
+    XCTAssertEqual(row.ratio, 0)
+    XCTAssertEqual(row.capacityText, "0 B / 100 B")
+    XCTAssertEqual(row.voiceOverValue, "0 B / 100 B，已用 0%")
+  }
+
   private func makeService(superUser: Bool = true) -> APIService {
     let service = APIService.isolatedTestingInstance()
     service.baseURLForTesting = "https://status-dashboard-tests.local"

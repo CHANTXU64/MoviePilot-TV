@@ -23,9 +23,7 @@ nonisolated struct TrackFeatures: Codable, Hashable, Sendable {
   }
 
   init(_ track: ServerTrack) {
-    self.init(PlayerTrack(
-      id: 0, title: track.title, language: track.language, codec: track.codec ?? "",
-      isForced: track.isForced ?? false, isHearingImpaired: track.isHearingImpaired ?? false, channels: track.channels))
+    self.init(PlayerTrack(track, id: 0))
   }
 
   static func language(_ tag: String?, title: String? = nil) -> String? {
@@ -65,6 +63,9 @@ nonisolated struct TrackFeatures: Codable, Hashable, Sendable {
     case "ssa", "ass": "ass"
     case "dvbsub", "dvb_subtitle": "dvb"
     case "dca", "dts": "dts"
+    // 引擎给的是解码器名，服务器给的是编码名。
+    case "mp3float": "mp3"
+    case "mp2float": "mp2"
     default: name.lowercased()
     }
   }
@@ -96,9 +97,21 @@ nonisolated struct TrackFeatures: Codable, Hashable, Sendable {
   }
 }
 
+nonisolated extension PlayerTrack {
+  /// 起播前没有播放器的轨道，用服务器的顶替：同一套选轨规则和显示文字都按 `PlayerTrack` 算。
+  init(_ track: ServerTrack, id: Int) {
+    self.init(
+      id: id, title: track.title, language: track.language, codec: track.codec ?? "", isDefault: track.isDefault,
+      isForced: track.isForced ?? false, isExternal: track.isExternal,
+      isHearingImpaired: track.isHearingImpaired ?? false, channels: track.channels)
+  }
+}
+
 nonisolated struct PlaybackTrackIndexMap: Equatable, Sendable {
   private var audio: [Int: Int] = [:]
   private var subtitles: [Int: Int] = [:]
+  /// 由 TV 下载的外挂字幕：下载标识 → 菜单编号。Plex 的外挂字幕没有流序号，只能靠它对上。
+  private var downloads: [String: Int] = [:]
 
   /// 只用服务器列表。按 Index 判断先后，不能用过滤后的可播列表，也不能假设响应按编号排序。
   static func candidate(_ index: Int?, in source: ServerMediaSource, kind: ServerTrack.Kind) -> Int? {
@@ -116,6 +129,17 @@ nonisolated struct PlaybackTrackIndexMap: Equatable, Sendable {
   }
 
   init() {}
+
+  /// 起播前预测选轨用：轨道编号就是它在 `tracks` 里的位置，不用核对。
+  init(expecting tracks: [ServerTrack]) {
+    for (position, track) in tracks.enumerated() {
+      guard let index = track.serverStreamIndex else { continue }
+      switch track.kind {
+      case .audio: audio[index] = audio[index] ?? position
+      case .subtitle: subtitles[index] = subtitles[index] ?? position
+      }
+    }
+  }
 
   /// 选轨策略使用菜单编号。上报和重试只认唯一、非负的服务器流序号。
   @MainActor
@@ -138,6 +162,11 @@ nonisolated struct PlaybackTrackIndexMap: Equatable, Sendable {
     for (index, id) in Self.externalSubtitleIDs(external, source: source) {
       guard subtitles.contains(where: { $0.isExternal && $0.id == id }) else { continue }
       self.subtitles[index] = id
+    }
+    for (offset, track) in external.enumerated() {
+      guard let downloadID = track.downloadID else { continue }
+      let id = track.menuID(at: offset)
+      if subtitles.contains(where: { $0.isExternal && $0.id == id }) { downloads[downloadID] = id }
     }
   }
 
@@ -172,6 +201,10 @@ nonisolated struct PlaybackTrackIndexMap: Equatable, Sendable {
 
   func playerID(_ index: Int?, kind: ServerTrack.Kind) -> Int? {
     index.flatMap { (kind == .audio ? audio : subtitles)[$0] }
+  }
+
+  func playerID(_ track: ServerTrack) -> Int? {
+    playerID(track.serverStreamIndex, kind: track.kind) ?? track.subtitleID.flatMap { downloads[$0] }
   }
 
   func serverIndex(_ id: Int?, kind: ServerTrack.Kind) -> Int? {

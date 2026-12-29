@@ -28,14 +28,14 @@ final class SubscriptionsViewModelTests: XCTestCase {
 
   private func makeService(
     version: String = "v3.3.7", permissions: [String: Bool] = ["subscribe": true, "manage": true],
-    administrator: Bool? = nil
+    administrator: Bool? = nil, features: [String: Bool] = [:]
   ) -> APIService {
     let service = APIService.testingInstance(defaults: defaults)
     service.baseURLForTesting = "https://subscription-page-tests.local"
     service.tokenForTesting = "token"
     service.currentUserForTesting = Token(
       access_token: "token", token_type: "bearer", super_user: FlexibleBool(administrator ?? (permissions["manage"] == true)),
-      permissions: permissions, user_id: 31, user_name: "me", avatar: nil)
+      permissions: permissions, features: features, user_id: 31, user_name: "me", avatar: nil)
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: version)
     return service
   }
@@ -455,6 +455,26 @@ final class SubscriptionsViewModelTests: XCTestCase {
       access_token: "token", token_type: "bearer", super_user: FlexibleBool(false),
       permissions: ["subscribe": true], user_id: 32, user_name: "mom", avatar: nil)
     XCTAssertEqual(makeViewModel(service).pageMode, .list, "别的账号不受影响")
+  }
+
+  func testCalendarPermissionDoesNotHideSubscriptionsOrReadDatesAfterUpgrade() async {
+    respondWithLists()
+    let service = makeService(
+      version: "v3.3.10", permissions: ["subscribe": true], features: ["subscribe.calendar": false])
+    let model = makeViewModel(service)
+    await model.loadData()
+    await model.loadCalendar()
+    XCTAssertNotNil(model.calendarKey)
+    XCTAssertFalse(stub.queries("/subscribe/calendar").isEmpty)
+    let reads = stub.queries("/subscribe/calendar").count
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
+    await model.loadCalendar()
+    XCTAssertFalse(model.supportsCalendar)
+    XCTAssertNil(model.calendarKey)
+    XCTAssertFalse(model.cards.isEmpty)
+    XCTAssertEqual(stub.queries("/subscribe/calendar").count, reads)
+    XCTAssertTrue(makeViewModel(makeService(version: "v3.4.0", permissions: ["subscribe": true])).supportsCalendar)
+    XCTAssertTrue(makeViewModel(makeService(version: "v3.4.0", features: ["subscribe.calendar": false])).supportsCalendar)
   }
 
   func testOldBackendsAreNotAskedForTheCalendar() async {

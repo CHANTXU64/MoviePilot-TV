@@ -2,8 +2,7 @@ import Foundation
 
 /// 仓库根目录 `compatibility.json` 的格式与匹配规则。
 ///
-/// 远端清单只用于设置页展示：不发版也能更新“最新兼容 MoviePilot 版本”，并让已验证的版本不再显示“未经测试”，
-/// 包括补上内置登记表遗漏的中间版本。
+/// 精确登记用于设置页展示。只有明确标注的不兼容起点才会触发全局更新提醒。
 /// 它不改变任何功能可用性，也不影响首页的“版本过低”弹窗。
 nonisolated enum CompatibilityManifest {
   struct Document: Decodable, Equatable {
@@ -13,12 +12,42 @@ nonisolated enum CompatibilityManifest {
   struct Segment: Decodable, Equatable {
     let tvVersion: String
     let compatibleMoviePilotVersions: [String]
+    let incompatibleMoviePilotFrom: String?
 
-    var versions: [MoviePilotVersion]? {
+    var snapshot: Snapshot? {
       let versions = compatibleMoviePilotVersions.compactMap { MoviePilotVersion($0) }
       guard versions.count == compatibleMoviePilotVersions.count else { return nil }
-      return Set(versions).sorted()
+      let threshold = MoviePilotVersion(incompatibleMoviePilotFrom)
+      if incompatibleMoviePilotFrom != nil {
+        guard let threshold, versions.allSatisfy({ $0 < threshold }) else { return nil }
+      }
+      return Snapshot(versions: Set(versions).sorted(), incompatibleFrom: threshold)
     }
+  }
+
+  struct Snapshot: Equatable, Sendable {
+    let versions: [MoviePilotVersion]
+    let incompatibleFrom: MoviePilotVersion?
+    var updateRules: [String: UpdateRule] = [:]
+
+    static let empty = Snapshot(versions: [], incompatibleFrom: nil)
+
+    func isIncompatible(_ version: MoviePilotVersion) -> Bool {
+      guard let incompatibleFrom else { return false }
+      return version >= incompatibleFrom
+    }
+
+    func isIncompatible(_ version: MoviePilotVersion, withUpdate tag: String) -> Bool {
+      guard let tv = TVVersion(appVersion: tag),
+        let rule = updateRules[tv.key] ?? updateRules[tv.rangeKey],
+        let threshold = MoviePilotVersion(rule.incompatibleFrom) else { return false }
+      return version >= threshold
+    }
+  }
+
+  /// 精确段即使没有起点也要保留，它会覆盖同系列的兜底规则。
+  struct UpdateRule: Codable, Equatable, Sendable {
+    let incompatibleFrom: String?
   }
 
   struct TVVersion: Hashable {
@@ -43,9 +72,8 @@ nonisolated enum CompatibilityManifest {
       self = version
     }
 
-    var key: String {
-      "\(major).\(minor)" + (patch.map { ".\($0)" } ?? "")
-    }
+    var rangeKey: String { "\(major).\(minor)" }
+    var key: String { rangeKey + (patch.map { ".\($0)" } ?? "") }
 
     func includes(_ appVersion: Self) -> Bool {
       major == appVersion.major && minor == appVersion.minor && (patch == nil || patch == appVersion.patch)
@@ -145,99 +173,5 @@ nonisolated enum CompatibilityManifestClient {
       Logger.info("[CompatibilityManifest] 拉取远端兼容清单失败：\(error.localizedDescription)")
       return .failed
     }
-  }
-}
-
-/// 远端清单按 TV 版本分桶。缺段、无效数据或拉取失败时保留上次成功结果。
-@MainActor
-struct CompatibilityManifestService {
-  static let shared = CompatibilityManifestService()
-  private static let inFlight = InFlightCheck<[MoviePilotVersion]>()
-
-  private static let storeKey = "compatibilityManifestSegmentsByTVVersion"
-  private static let legacyStoreKey = "compatibilityManifestVersionsByTVVersion"
-
-  private struct CachedSegment: Codable {
-    let versions: [String]
-    let wasExactMatch: Bool
-
-    var parsedVersions: [MoviePilotVersion] {
-      versions.compactMap { MoviePilotVersion($0) }.sorted()
-    }
-  }
-
-  let defaults: UserDefaults
-  let now: () -> Date
-  let fetch: @Sendable () async -> CompatibilityManifestFetchResult
-
-  init(
-    defaults: UserDefaults = .standard,
-    now: @escaping () -> Date = { Date() },
-    fetch: @escaping @Sendable () async -> CompatibilityManifestFetchResult = {
-      await CompatibilityManifestClient.fetch()
-    }
-  ) {
-    self.defaults = defaults
-    self.now = now
-    self.fetch = fetch
-  }
-
-  func cachedVersions(appVersion: String) -> [MoviePilotVersion] {
-    guard let version = CompatibilityManifest.TVVersion(appVersion: appVersion) else { return [] }
-    return storedSegments()[version.key]?.parsedVersions ?? []
-  }
-
-  @discardableResult
-  func refreshIfNeeded(appVersion: String) async -> [MoviePilotVersion] {
-    guard let version = CompatibilityManifest.TVVersion(appVersion: appVersion) else { return [] }
-    let key = "compatibility-\(ObjectIdentifier(defaults))-\(version.key)"
-    return await Self.inFlight.run(key) { await performRefresh(version: version) }
-  }
-
-  private func performRefresh(version: CompatibilityManifest.TVVersion) async -> [MoviePilotVersion] {
-    let bucket = version.key
-    let cached = storedSegments()[bucket]
-    let schedule = VersionCheckSchedule(key: "compatibilityManifestLastCheckedAt.\(bucket)")
-    guard schedule.shouldCheck(defaults: defaults, now: now()) else {
-      return cached?.parsedVersions ?? []
-    }
-
-    let result = await fetch()
-    guard case .document(let data) = result, let document = CompatibilityManifest.supportedDocument(from: data) else {
-      schedule.record(result == .notFound ? .settled : .retrySoon, in: defaults, at: now())
-      return cached?.parsedVersions ?? []
-    }
-    guard let match = CompatibilityManifest.matchingSegment(in: document, appVersion: version),
-      match.isExact || cached?.wasExactMatch != true
-    else {
-      schedule.record(.settled, in: defaults, at: now())
-      return cached?.parsedVersions ?? []
-    }
-    guard let fetched = match.segment.versions else {
-      schedule.record(.retrySoon, in: defaults, at: now())
-      return cached?.parsedVersions ?? []
-    }
-
-    var store = storedSegments()
-    store[bucket] = CachedSegment(versions: fetched.map(\.description), wasExactMatch: match.isExact)
-    if let encoded = try? JSONEncoder().encode(store) {
-      defaults.set(encoded, forKey: Self.storeKey)
-    }
-    schedule.record(.settled, in: defaults, at: now())
-    return fetched
-  }
-
-  private func storedSegments() -> [String: CachedSegment] {
-    let decoder = JSONDecoder()
-    if let data = defaults.data(forKey: Self.storeKey),
-      let store = try? decoder.decode([String: CachedSegment].self, from: data)
-    {
-      return store
-    }
-    // 旧缓存未记录匹配来源。只允许新的精确段覆盖，保留可能已应用的撤销。
-    guard let data = defaults.data(forKey: Self.legacyStoreKey),
-      let legacy = try? decoder.decode([String: [String]].self, from: data)
-    else { return [:] }
-    return legacy.mapValues { CachedSegment(versions: $0, wasExactMatch: true) }
   }
 }

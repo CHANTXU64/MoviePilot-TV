@@ -17,6 +17,8 @@ struct BestResultCard: View {
   /// 降尺寸海报加载失败时回退的原始海报 URL。
   let posterFallbackUrl: URL?
   let subtitle: String?
+  let libraryQuery: MediaStatusQuery?
+  @State private var libraryHit: MediaStatusQuery?
   let loadsImage: Bool
   let action: () -> Void
 
@@ -30,6 +32,7 @@ struct BestResultCard: View {
     posterUrl: URL? = nil,
     posterFallbackUrl: URL? = nil,
     subtitle: String? = nil,
+    libraryQuery: MediaStatusQuery? = nil,
     loadsImage: Bool = true,
     action: @escaping () -> Void
   ) {
@@ -38,6 +41,7 @@ struct BestResultCard: View {
     self.posterUrl = posterUrl
     self.posterFallbackUrl = posterFallbackUrl
     self.subtitle = subtitle
+    self.libraryQuery = libraryQuery
     self.loadsImage = loadsImage
     self.action = action
   }
@@ -63,9 +67,20 @@ struct BestResultCard: View {
               .foregroundStyle(.secondary)
           }
         }
+        .padding(.trailing, libraryQuery == nil ? 0 : 24)
       }
       .padding(20)
       .frame(width: 500, alignment: .leading)
+      .background {
+        if let libraryQuery {
+          CardLibraryLookup(query: libraryQuery, active: loadsImage, hit: $libraryHit)
+        }
+      }
+      .overlay(alignment: .topTrailing) {
+        if let libraryHit, libraryHit == libraryQuery {
+          LibraryCheckmark().padding(12)
+        }
+      }
     }
     .buttonStyle(TextCardButtonStyle(emphasizesFocus: true))
     .focused($isFocused)

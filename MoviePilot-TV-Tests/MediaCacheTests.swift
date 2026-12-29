@@ -66,6 +66,34 @@ final class MediaCacheTests: XCTestCase {
     XCTAssertEqual(stub.requestCount("/api/v1/media/seasons"), 2)
   }
 
+  func testGroupRecoverySeparatesStaleEpisodeListsFromStaleSeasonCatalogs() async throws {
+    let group = "split"
+    let catalog = "/api/v1/media/group/seasons/split"
+    let seasons = #"[{"season_number":3},{"season_number":4}]"#
+    stubResponse("/api/v1/media/groups/110", #"[{"id":"split","name":"季","group_count":2,"episode_count":2}]"#)
+    stubResponse(catalog, seasons)
+    _ = try await service.fetchEpisodeGroups(tmdbId: 110)
+    _ = try await service.getGroupSeasons(groupId: group)
+    for season in [3, 4] {
+      stubResponse("/api/v1/tmdb/110/\(season)", #"[{"id":\#(season),"episode_number":1}]"#)
+      _ = try await service.fetchTmdbEpisodes(tmdbID: 110, season: season, episodeGroup: group)
+    }
+    let fresh = service.groupListCacheStatus(tmdbID: 110, seasons: [3, 4])
+    XCTAssertTrue(fresh.loaded)
+    XCTAssertTrue(fresh.unverified.isEmpty)
+    stubResponse("/api/v1/tmdb/110/4", "[]")
+    _ = try await service.fetchTmdbEpisodes(tmdbID: 110, season: 4, episodeGroup: group, forceRefresh: true)
+    XCTAssertEqual(service.groupListCacheStatus(tmdbID: 110, seasons: [3, 4]).unverified, [4])
+    let visible = try await service.fetchTmdbEpisodes(tmdbID: 110, season: 4, episodeGroup: group)
+    XCTAssertEqual(visible.first?.id, 4)
+    stubResponse(catalog, "[]")
+    _ = try await service.getGroupSeasons(groupId: group, forceRefresh: true)
+    XCTAssertEqual(service.groupListCacheStatus(tmdbID: 110, seasons: [3, 4]).unverified, [3, 4])
+    stubResponse(catalog, seasons)
+    _ = try await service.getGroupSeasons(groupId: group, forceRefresh: true)
+    XCTAssertEqual(service.groupListCacheStatus(tmdbID: 110, seasons: [3, 4]).unverified, [4])
+  }
+
   func testEmptyGroupSeasonsRefreshDoesNotReplaceCachedSeasons() async throws {
     stubResponse("/api/v1/media/group/seasons/group-1", #"{"success":true,"data":[{"season_number":2}]}"#)
     let first = try await service.getGroupSeasons(groupId: "group-1")

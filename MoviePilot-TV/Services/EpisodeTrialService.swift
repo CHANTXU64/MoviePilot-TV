@@ -64,6 +64,8 @@ final class EpisodeTrialService: ObservableObject {
   private static let unconfirmedLimit = 20
   /// 保存的结局按条数只留最近这么多条。
   nonisolated static let endingLimit = 50
+  /// 订阅提醒按季只留最近这么多条。
+  nonisolated static let reminderLimit = 100
 
   @Published private(set) var progress: [String: EpisodeTrialProgress] = [:]
   /// 当前账号保存的试看规则；没保存过时是默认规则，引用自动创建的优先级规则组，其余沿用 MoviePilot 的默认设置。
@@ -98,6 +100,8 @@ final class EpisodeTrialService: ObservableObject {
   /// 用户再次发起或这一集入库前一直显示，刷新不会把它改回「可以试看」。按账号保存，App 重启后仍在；从旧到新排列。
   /// 卡片不刷新进度，没有进度时显示这里保存的结局。
   @Published private(set) var endings: [EpisodeTrialStoredEnding] = []
+  /// 提交过试看下载的季，从旧到新排列。下载跟踪会在入库或等待超时后清掉，播放器靠它认出这一集是试看来的。
+  private var reminders: [EpisodeTrialSubscribeReminder] = []
   private var seasonRuns: [String: SeasonRun] = [:]
   private var driveLoop: Task<Void, Never>?
   private var adminProxyUpdates: AnyCancellable?
@@ -248,8 +252,8 @@ final class EpisodeTrialService: ObservableObject {
     var reconciled: EpisodeTrialProgress? = nil
     /// 整理成功时记录的文件位置：等待入库期间每次轮询都据此继续按路径扫描，超过兜底间隔再叫全库刷新。
     var libraryScanLocation: TransferredFileLocation? = nil
-    /// 等待入库期间，媒体服务器从什么时候起连续确认没有这一集；只在本会话有效。
-    var libraryMissingSince: Date? = nil
+    /// 连续确认缺集和连续发现冲突分别计时。只在本会话有效。
+    var libraryWait: (since: Date, conflict: Bool)?
     /// 用户在 TV 的「下载任务」页删掉了这份下载：整理队列和整理记录都查不到这一集时直接结束，不等
     /// `missingDownloadLimit`。只在本会话有效，重启后按查不到下载的期限处理。
     var deletedInTV = false
@@ -406,6 +410,13 @@ final class EpisodeTrialService: ObservableObject {
         Logger.warning("[试看] 保存的试看结局读不出来，按没有结局处理：\(error.localizedDescription)")
       }
     }
+    if let data = accountData.readTrialData(.reminders, for: account) {
+      do {
+        reminders = try JSONDecoder().decode([EpisodeTrialSubscribeReminder].self, from: data)
+      } catch {
+        Logger.warning("[试看] 保存的订阅提醒读不出来，按没有提醒处理：\(error.localizedDescription)")
+      }
+    }
   }
 
   func resumeIfVerified() {
@@ -541,6 +552,40 @@ final class EpisodeTrialService: ObservableObject {
     }
   }
 
+  // MARK: - 播放中提醒订阅
+
+  /// 搜索确认提交或拿到下载回执后才记下这一集。仅为核对下载历史而保留的跟踪不算。
+  private func rememberTrial(_ target: EpisodeTrialTarget) {
+    updateReminder(seasonKey: target.seasonKey) { $0.episodeKeys.insert(target.episodeKey) }
+  }
+
+  /// 正在播的这一集是不是本机试看来的，并且这一季还没提醒过订阅。
+  func remindsSubscription(episodeKey: String, seasonKey: String) -> Bool {
+    reminders.contains { $0.seasonKey == seasonKey && !$0.isDone && $0.episodeKeys.contains(episodeKey) } && canMaintain
+  }
+
+  /// 用户看完倒计时或打开订阅面板后，这一季不再提醒。
+  func finishSubscribeReminder(seasonKey: String) {
+    updateReminder(seasonKey: seasonKey) { $0.isDone = true }
+  }
+
+  private func updateReminder(seasonKey: String, _ change: (inout EpisodeTrialSubscribeReminder) -> Void) {
+    let old = reminders.last { $0.seasonKey == seasonKey }
+    var reminder = old ?? EpisodeTrialSubscribeReminder(seasonKey: seasonKey)
+    change(&reminder)
+    guard reminder != old, canMaintain, let openedAccount else { return }
+    var updated = reminders.filter { $0.seasonKey != seasonKey }
+    updated.append(reminder)
+    updated.removeFirst(max(0, updated.count - Self.reminderLimit))
+    do {
+      try accountData.writeTrialData(
+        try JSONEncoder().encode(updated), to: .reminders, for: openedAccount, policy: .maintenance)
+      reminders = updated
+    } catch {
+      Logger.warning("[试看] 订阅提醒没有保存：\(error.localizedDescription)")
+    }
+  }
+
   // MARK: - 订阅卡片和季订阅页
 
   /// 这条订阅是不是本机正在试看的订阅。别的设备留下的、带标记的订阅不算，按普通订阅处理。
@@ -634,6 +679,7 @@ final class EpisodeTrialService: ObservableObject {
     credentials.removeAll()
     observations.removeAll()
     endings.removeAll()
+    reminders.removeAll()
     progress.removeAll()
   }
 
@@ -1026,25 +1072,31 @@ final class EpisodeTrialService: ObservableObject {
       if mayCreate { clearEnding(key) }
     }
 
-    // 只按季号集号对上也算入库：这一步只看媒体服务器上有没有这一集的文件（试看订阅在搜索结束时已经删掉），
-    // 可能不是这一集，由单集面板说明。
+    // 按季集号匹配且外部编号没有指向别剧时也算入库，具体依据在单集面板说明。
     if let ready = Self.ready(library) {
       clearObservation(key)
       clearEnding(key)
       return ready
     }
-    // 整理成功后在等入库：媒体服务器连续确认没有这一集时启动宽限，避免整理记录/文件被删后永远停在等待入库。
-    // .waitingForLibrary 每轮都会 fresh 查库；读取失败、还在核对或只认得不确定的文件都不计数。
-    if progress[key] == .waitingForLibrary, observations[key] != nil {
-      if library == .notOnServer {
+    // 先给后台编号核对留出按位置扫描的等待时间。仍然冲突时结束跟踪，不能用整库扫描解决编号矛盾。
+    if fresh, progress[key] == .waitingForLibrary, observations[key] != nil {
+      let conflict: Bool
+      if case .uncertain(_, let match) = library { conflict = match.requiresManualConfirmation }
+      else { conflict = false }
+      if library == .notOnServer || conflict {
         let checkedAt = now()
-        let since = observations[key]?.libraryMissingSince ?? checkedAt
-        observations[key]?.libraryMissingSince = since
+        let wait = observations[key]?.libraryWait
+        let since = wait.flatMap { $0.conflict == conflict ? $0.since : nil } ?? checkedAt
+        observations[key]?.libraryWait = (since, conflict)
+        if conflict {
+          guard checkedAt.timeIntervalSince(since) >= Self.libraryScanFallbackDelay else { return .waitingForLibrary }
+          return conclude(key, .concluded(.libraryConflict))
+        }
         if checkedAt.timeIntervalSince(since) >= Self.libraryWaitLimit {
           return conclude(key, Self.libraryWaitExpired)
         }
       } else {
-        observations[key]?.libraryMissingSince = nil
+        observations[key]?.libraryWait = nil
       }
     }
     if let observation = observations[key] {
@@ -1072,7 +1124,7 @@ final class EpisodeTrialService: ObservableObject {
   private static func ready(_ library: EpisodeAvailability?) -> EpisodeTrialProgress? {
     switch library {
     case .playable(let server): .ready(server: server)
-    case .uncertain(let server, let match): .ready(server: server, uncertain: match)
+    case .uncertain(let server, let match) where !match.requiresManualConfirmation: .ready(server: server, uncertain: match)
     default: nil
     }
   }
@@ -1334,6 +1386,7 @@ final class EpisodeTrialService: ObservableObject {
     }
     try operation.check()
     try remove(credential, following: submitted == false ? Self.removedElsewhere : Self.untrackable)
+    if submitted == true { rememberTrial(credential.target) }
     return .ended(submitted == true ? .downloading(progress: nil) : .submissionUnconfirmed)
   }
 
@@ -1568,6 +1621,7 @@ final class EpisodeTrialService: ObservableObject {
     let submitted = (batch?.submittedCount ?? 0) > 0
     let missingRecord = submitted ? Self.untrackable : (batchLost ? outcome ?? Self.batchLost : nil)
     try remove(credential, following: missingRecord)
+    if submitted { rememberTrial(credential.target) }
     NotificationCenter.default.post(name: .subscriptionDidUpdate, object: nil)
     if submitted { return .ended(.downloading(progress: nil)) }
     if batchLost { return .ended(.submissionUnconfirmed) }
@@ -1714,6 +1768,9 @@ final class EpisodeTrialService: ObservableObject {
     } else {
       observations[key] = observation
     }
+    if let observation, observation.isOwnTrial, observation.receipt != nil {
+      rememberTrial(observation.target)
+    }
   }
 
   private func clearObservation(_ key: String) {
@@ -1859,7 +1916,7 @@ final class EpisodeTrialService: ObservableObject {
       }
       observations[key]?.reconciled = nil
       observations[key]?.libraryScanLocation = nil
-      observations[key]?.libraryMissingSince = nil
+      observations[key]?.libraryWait = nil
     }
     if isLocalReceipt, let task = downloads.task {
       try setMissingSince(nil, for: key)
@@ -2125,7 +2182,7 @@ final class EpisodeTrialService: ObservableObject {
     guard !isTornDown, observations[key]?.receipt?.hash == receipt.hash, !isCancelling(key) else { return false }
     observations[key]?.reconciled = .waitingForLibrary
     observations[key]?.libraryScanLocation = location
-    observations[key]?.libraryMissingSince = nil
+    observations[key]?.libraryWait = nil
     progress[key] = .waitingForLibrary
     if let request {
       requestLibraryScan(key: key, context: request.playbackContext, file: location)
@@ -2149,7 +2206,7 @@ final class EpisodeTrialService: ObservableObject {
     else { return false }
     observations[key]?.reconciled = .organizing
     observations[key]?.libraryScanLocation = nil
-    observations[key]?.libraryMissingSince = nil
+    observations[key]?.libraryWait = nil
     progress[key] = .organizing
     return true
   }
@@ -2187,7 +2244,7 @@ final class EpisodeTrialService: ObservableObject {
     ) else { return }
     observations[key]?.reconciled = nil
     observations[key]?.libraryScanLocation = nil
-    observations[key]?.libraryMissingSince = nil
+    observations[key]?.libraryWait = nil
     if let task = downloads.task, receipt.downloader != nil {
       progress[key] = downloadProgress(key, active: task, operation: operation)
     }
@@ -2443,6 +2500,19 @@ extension EpisodeTrialService {
       let occupied = active.union(resumed).union(kept.map(\.key))
       let old = try rows(EpisodeTrialStoredEnding.self, ".endings", source)
       result[".endings"] = try encoder.encode(old.filter { !occupied.contains($0.key) } + kept)
+    }
+    if source[".reminders"] != nil {
+      var merged = try rows(EpisodeTrialSubscribeReminder.self, ".reminders", source)
+      for current in try rows(EpisodeTrialSubscribeReminder.self, ".reminders", target) {
+        var kept = current
+        if let index = merged.firstIndex(where: { $0.seasonKey == current.seasonKey }) {
+          let old = merged.remove(at: index)
+          kept.episodeKeys.formUnion(old.episodeKeys)
+          kept.isDone = kept.isDone || old.isDone
+        }
+        merged.append(kept)
+      }
+      result[".reminders"] = try encoder.encode(merged.suffix(Self.reminderLimit))
     }
     if target[".rule"] == nil { result[".rule"] = source[".rule"] }
     return result

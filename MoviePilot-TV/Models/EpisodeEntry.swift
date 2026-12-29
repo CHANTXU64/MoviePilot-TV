@@ -104,7 +104,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   /// 确定能播的服务器：查到确定能播，或试看的这一集已经入库、而且确定是这一集。
   var playableServer: String? {
     if case .playable(let server) = availability { return server }
-    if case .ready(let server, nil) = trial.progress { return server }
+    if availability?.requiresManualConfirmation != true, case .ready(let server, nil) = trial.progress { return server }
     return nil
   }
 
@@ -119,13 +119,16 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     return nil
   }
 
-  /// 卡片上显示播放角标、面板里有「播放」：确定能播，或按季号集号找到了文件。
+  /// 有冲突的文件也可以在面板里手动确认，不能从卡片直接起播。
   var offersPlayback: Bool { isPlayable || uncertainMatch != nil }
+
+  /// 按其他编排找到的文件不能证明当前原生季已经查全。
+  var needsSeasonSupplement: Bool { !offersPlayback || uncertainMatch?.match.recovery != nil }
 
   /// 在单集面板按「播放」「仍要播放」时给起播的许可：按此刻面板显示的说明。
   var panelPlaybackAcceptance: EpisodeMatchAcceptance {
     guard let uncertain = uncertainMatch else { return .confirmedOnly }
-    return uncertain.match.identityConflict ? .identityConflicts : .numberMatches
+    return uncertain.match.requiresManualConfirmation || uncertain.match.acceptsCardPlayback ? .confirmedOnly : .numberMatches
   }
 
   /// 遥控器播放键在不能播的集上提示的原因；能播（含按季号集号找到了文件）时为 nil。
@@ -209,10 +212,12 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   }
 
   var cardStatus: CardStatus? {
+    if uncertainMatch?.match.requiresManualConfirmation == true { return .attention }
     if offersPlayback { return .playable }
     if trial.isInProgress, let indicator = Self.trialIndicator(trial) { return .trialInProgress(indicator) }
     if let stoppedEnding { return .trialStopped(stoppedEnding) }
     switch availability {
+    case .cached(_, let checking): return checking ? .playable : .attention
     case .unmatched, .unverified, .unidentifiable: return .attention
     default: return nil
     }
@@ -250,7 +255,9 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   /// 读屏读到的状态，跟在单集信息后面。
   var accessibilityStatus: String? {
     switch cardStatus {
-    case .playable: return isPlayable ? "可以播放" : "可以播放，可能不是这一集"
+    case .playable:
+      if case .cached(_, checking: true) = availability { return availability?.message }
+      return isPlayable ? "可以播放" : "可以播放，可能不是这一集"
     case .trialInProgress(let indicator):
       let percent = indicator.percentageText.map { "，\($0)" } ?? ""
       return "试看中，\(indicator.accessibilityLabel)\(percent)"
@@ -268,7 +275,11 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   }
 
   /// 默认只直接播放已确认的文件。候选来自缺少可靠单集编号的列表时，沿用该候选的季集号准入判断。
-  private var canPlayFromCard: Bool { isPlayable || uncertainMatch?.match.acceptsCardPlayback == true }
+  private var canPlayFromCard: Bool {
+    // 正在核对时点击会等待当前查询，核对失败则让用户在面板里重试。
+    if case .cached(_, true) = availability { return !trial.isInProgress }
+    return isPlayable || uncertainMatch?.match.acceptsCardPlayback == true
+  }
 
   var primaryAction: PrimaryAction { canPlayFromCard ? .play : .openPanel }
 
@@ -283,6 +294,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   var playPauseAction: PlayPauseAction? {
     if canPlayFromCard { return .play }
     if uncertainMatch != nil { return .openPanel }
+    if hasCachedCandidate { return .openPanel }
     return notPlayableMessage.map(PlayPauseAction.explain)
   }
 
@@ -314,7 +326,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     case play
     /// `isRetry` 时按钮写「重新试看」：上一次试看已经结束或没发起成功。
     case startTrial(isRetry: Bool)
-    /// 现在不能试看：按钮照样显示、但不能按，让用户知道有这个功能。原因在面板说明或 `Panel.trialNote` 里。
+    /// 现在不能试看：按钮照样显示、也能聚焦，让用户知道有这个功能；按下只高亮原因。原因在面板说明或 `Panel.trialNote` 里。
     case trialUnavailable(isRetry: Bool)
     case cancelTrial(subscriptionID: Int)
     /// 重新查这一集能不能播。
@@ -369,11 +381,16 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
         trialNote: trialNote)
     }
 
-    /// 打开面板时默认聚焦的按钮：第一个能按的。都不能按时为 nil，焦点给简介。
-    var defaultButtonIndex: Int? { buttons.firstIndex(where: \.isEnabled) }
+    /// 打开面板时默认聚焦的按钮：第一个能用的，都用不了时是第一个（按下会高亮原因）。没有按钮时为 nil，焦点给简介。
+    var defaultButtonIndex: Int? { buttons.firstIndex(where: \.isEnabled) ?? buttons.indices.first }
 
     /// 拼成一句的说明（读屏、测试用）。
     var message: String? { headline.map { StatusText(headline: $0, detail: detail).joined } }
+  }
+
+  private var hasCachedCandidate: Bool {
+    if case .cached = availability { return true }
+    return false
   }
 
   var panel: Panel {
@@ -382,9 +399,13 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     }
     if let uncertain = uncertainMatch {
       let text = uncertain.match.statusText(server: uncertain.server, allowsSeasonDateOffset: allowsSeasonDateOffset)
+      if uncertain.match.requiresManualConfirmation {
+        return Panel(.caution, text, buttons: [.recheck, .play], proceedsDespiteWarning: true)
+      }
       let detail = trial.progress?.isReady == true ? "试看的这一集已经入库。" + (text.detail ?? "") : text.detail
       // 服务器上没有资料的，刷新元数据后要能在这里重新检查。
-      let buttons: [PanelButton] = uncertain.match.serverHasNoMetadata ? [.play, .recheck] : [.play]
+      let recheck = uncertain.match.serverHasNoMetadata || trial.progress == .concluded(.libraryConflict)
+      let buttons: [PanelButton] = recheck ? [.play, .recheck] : [.play]
       return Panel(.caution, text.headline, detail, buttons: buttons, proceedsDespiteWarning: true)
     }
     if trial.isStarting {
@@ -412,7 +433,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     // 不能重新试看时按钮灰着留在原位，下面写原因。
     let retry: [PanelButton] = [canStartTrial ? .startTrial(isRetry: true) : .trialUnavailable(isRetry: true)]
     let retryNote = canStartTrial ? nil : trialUnavailableReason
-    if case .concluded(let ending) = trial.progress {
+    if case .concluded(let ending) = trial.progress, !hasCachedCandidate {
       // 服务器读取失败时留着「重新检查」：查成了才能重新试看。
       return explained(.info, "试看结束", ending.message, (availabilityFailed ? [.recheck] : []) + retry, note: retryNote)
     }
@@ -433,6 +454,9 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
       return Panel(
         .caution, availability.statusText ?? StatusText(headline: "检查失败"),
         buttons: (availabilityFailed ? [.recheck] : []) + unavailable, trialNote: trialUnavailableReason)
+    case .cached(_, let checking):
+      return Panel(checking ? .working : .caution, availability.statusText ?? StatusText(headline: "待核对"),
+        buttons: checking ? [.play] : [.recheck])
     case .checking:
       // 正在核对：核对完自动更新，不用重试。
       return Panel(.working, availability.statusText ?? StatusText(headline: "正在核对"), buttons: [])
@@ -489,7 +513,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     }
   }
 
-  private var availabilityFailed: Bool {
+  var availabilityFailed: Bool {
     if case .failed = availability { return true }
     return false
   }

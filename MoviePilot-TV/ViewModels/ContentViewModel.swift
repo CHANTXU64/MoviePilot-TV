@@ -1,4 +1,5 @@
 import Combine
+import CryptoKit
 import Foundation
 import SwiftUI
 
@@ -26,6 +27,7 @@ class ContentViewModel: ObservableObject {
   nonisolated deinit {}
 
   private static let backendVersionAcknowledgementsKey = "acknowledgedBackendVersionWarnings"
+  private static let updateAcknowledgementsKey = "acknowledgedCompatibilityUpdates"
 
   enum Tab: Int, Equatable, Hashable {
     case home = 0
@@ -41,6 +43,8 @@ class ContentViewModel: ObservableObject {
   @Published var isPreparingStartupSession = false
   @Published var backendVersionWarning: BackendVersionWarning?
   @Published private(set) var pendingBackendVersionWarning: BackendVersionWarningPresentation?
+  @Published private var checkedConnection: CompatibilityUpdateNotice.Connection?
+  @Published private var updateNotice: CompatibilityUpdateNotice?
   @Published var accountPermissionWarning: AccountPermissionWarning?
   @Published var trialTrackingStopped = false
   @Published private(set) var currentUser: Token?
@@ -63,7 +67,8 @@ class ContentViewModel: ObservableObject {
   var focusEmphasisEnabled: Bool { sessionManager.focusEmphasisEnabled }
   let sessionManager: SessionManager
   private let warningDefaults: UserDefaults
-  private let appVersion: String
+  let versionChecks: AppVersionChecks
+  private var appVersion: String { versionChecks.appVersion }
   private let compatibilityRegistry: BackendCompatibilityRegistry
   private var cancellables = Set<AnyCancellable>()
   /// 权限变化后仍可打开的主屏入口，等新导航栈就绪再续接。
@@ -93,13 +98,14 @@ class ContentViewModel: ObservableObject {
     manager: SessionManager,
     warningDefaults: UserDefaults = .standard,
     appVersion: String = AppVersionInfo.currentAppVersion(),
-    compatibilityRegistry: BackendCompatibilityRegistry = .current
+    compatibilityRegistry: BackendCompatibilityRegistry = .current,
+    appUpdateService: AppUpdateService = .shared
   ) {
     self.sessionManager = manager
     let apiService = manager.current
     self.warningDefaults = warningDefaults
-    self.appVersion = appVersion
     self.compatibilityRegistry = compatibilityRegistry
+    versionChecks = AppVersionChecks(appVersion: appVersion, service: appUpdateService)
     recommendNavigation = ImageNavigationCoordinator(apiService: apiService)
     exploreNavigation = ImageNavigationCoordinator(apiService: apiService)
     // 初始状态
@@ -109,6 +115,10 @@ class ContentViewModel: ObservableObject {
     currentUser = apiService.currentUser
     sessionInstanceID = apiService.session.instanceID
     updateAccountPermissionWarning(for: currentUser)
+
+    versionChecks.objectWillChange
+      .sink { [weak self] in self?.objectWillChange.send() }
+      .store(in: &cancellables)
 
     sessionManager.accountUpdates
       .sink { [weak self] in self?.objectWillChange.send() }
@@ -220,12 +230,29 @@ class ContentViewModel: ObservableObject {
       }
       .store(in: &cancellables)
 
+    // 基础设置也可能由后台补核或设置页重查发布。只用本轮确认的版本，不用冷启动时恢复的历史值。
+    sessionManager.$current
+      .map { client in
+        client.$settings.map { settings in
+          CompatibilityUpdateNotice.Connection(client.session, edition: settings?.edition ?? .standard)
+        }
+      }
+      .switchToLatest()
+      .sink { [weak self] connection in
+        guard let self, checkedConnection != connection else { return }
+        if updateNotice != nil { updateNotice = nil }
+        checkedConnection = connection
+      }
+      .store(in: &cancellables)
+
     // 监听应用进入前台 -> 如果已登录则刷新设置
     NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)
       .sink { [weak self] _ in
         guard let self, self.isLoggedIn, self.didPrepareStartup,
           !self.isRefreshingStartupSession
         else { return }
+        self.checkedConnection = nil
+        self.updateNotice = nil
         self.scheduleSettingsRefresh(checkBackendVersion: false)
       }
       .store(in: &cancellables)
@@ -233,6 +260,46 @@ class ContentViewModel: ObservableObject {
 
   func logout() {
     sessionManager.logout()
+  }
+
+  var compatibilityConnection: CompatibilityUpdateNotice.Connection? {
+    guard !isPreparingStartupSession, let connection = checkedConnection,
+      connection == CompatibilityUpdateNotice.Connection(apiService.session, edition: apiService.backendEdition),
+      connection.backendVersion >= compatibilityRegistry.minimumVersion
+    else { return nil }
+    return connection
+  }
+
+  var compatibilityUpdateNotice: CompatibilityUpdateNotice? {
+    guard let updateNotice, updateNotice.connection == compatibilityConnection,
+      versionChecks.compatibilityUpdate(for: updateNotice.connection.backendVersion) == updateNotice.updateVersion
+    else { return nil }
+    return updateNotice
+  }
+
+  func checkCompatibilityUpdate(for connection: CompatibilityUpdateNotice.Connection) async {
+    guard !Task.isCancelled, connection == compatibilityConnection else { return }
+    await versionChecks.refreshIfNeeded()
+    guard !Task.isCancelled, connection == compatibilityConnection else { return }
+    let notice = versionChecks.confirmedUpdate(for: connection.backendVersion).map {
+      CompatibilityUpdateNotice(connection: connection, appVersion: appVersion, updateVersion: $0)
+    }
+    let acknowledged = warningDefaults.stringArray(forKey: Self.updateAcknowledgementsKey) ?? []
+    let pending = notice.flatMap { acknowledged.contains(updateAcknowledgementID($0)) ? nil : $0 }
+    if updateNotice != pending { updateNotice = pending }
+  }
+
+  private func updateAcknowledgementID(_ notice: CompatibilityUpdateNotice) -> String {
+    let key = "\(apiService.baseURL)|\(notice.appVersion)|\(notice.connection.backendVersion)|\(notice.updateVersion)"
+    return Data(SHA256.hash(data: Data(key.utf8))).base64EncodedString()
+  }
+
+  func acknowledgeCompatibilityUpdate(_ notice: CompatibilityUpdateNotice) {
+    guard notice == compatibilityUpdateNotice else { return }
+    var ids = warningDefaults.stringArray(forKey: Self.updateAcknowledgementsKey) ?? []
+    ids.append(updateAcknowledgementID(notice))
+    warningDefaults.set(ids, forKey: Self.updateAcknowledgementsKey)
+    updateNotice = nil
   }
 
   var backendVersionWarningPresentation: BackendVersionWarningPresentation? {
@@ -589,19 +656,18 @@ class ContentViewModel: ObservableObject {
   }
 
   static func visibleTabs(for token: Token?) -> [Tab] {
-    var tabs: [Tab] = [.home]
     let access = AccessPolicy(user: token, version: .unknown)
+    var tabs: [Tab] = access.canSearch ? [.search, .home] : [.home]
     if access.canViewSubscriptions { tabs.append(.subscriptions) }
     if access.canRecommend { tabs.append(.recommend) }
     if access.canExplore { tabs.append(.explore) }
-    if access.canSearch { tabs.append(.search) }
     if access.canViewStatus { tabs.append(.status) }
     tabs.append(.system)
     return tabs
   }
 
   static func resolvedSelectedTab(_ selectedTab: Tab, visibleTabs: [Tab]) -> Tab {
-    visibleTabs.contains(selectedTab) ? selectedTab : (visibleTabs.first ?? .home)
+    visibleTabs.contains(selectedTab) ? selectedTab : .home
   }
 
   func prepareStartupIfNeeded() async {

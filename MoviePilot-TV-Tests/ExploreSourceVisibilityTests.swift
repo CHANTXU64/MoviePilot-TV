@@ -183,6 +183,52 @@ final class ExploreSourceVisibilityTests: XCTestCase {
     XCTAssertNotNil(browse.paginator, "目录失败时保留已有网格，页面提供原地重试")
   }
 
+  func testPopularSubscriptionPermissionChangesRetireOldPagesAndKeepSavedChoice() async throws {
+    let api = makeService()
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.10")
+    var saved = ExploreConfiguration(source: .popular)
+    saved.popularMinRating = 7
+    api.accountData.save(saved, for: .exploreDefault)
+    let browse = ExploreViewModel.makeBrowseViewModel(apiService: api)
+    let settings = ExploreViewModel(apiService: api, sourcePolicy: .contentSettings)
+    let draft = ExploreViewModel(apiService: api, configuration: saved, sourcePolicy: .topShelf)
+    try await waitForItems(in: browse)
+    let old = try XCTUnwrap(browse.paginator)
+    XCTAssertEqual(browse.selectedSource, .popular)
+    XCTAssertFalse(settings.availableSources.contains(.subscriptionShare))
+    let count = { ExploreVisibilityURLProtocol.requests.filter { $0.url?.path == "/api/v1/subscribe/popular" }.count }
+    XCTAssertEqual(count(), 1)
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
+    for model in [browse, settings, draft] {
+      XCTAssertFalse(model.availableSources.contains(.popular))
+      XCTAssertNotEqual(model.selectedSource, .popular)
+    }
+    XCTAssertTrue(old.isRetired)
+    XCTAssertTrue(old.items.isEmpty)
+    await old.refresh()
+    try await waitForItems(in: browse)
+    XCTAssertEqual(count(), 1)
+    XCTAssertEqual(browse.storedDefault, saved)
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.10")
+    XCTAssertTrue(settings.availableSources.contains(.popular))
+    XCTAssertEqual(browse.configuration, saved)
+  }
+
+  func testPopularSubscriptionDefaultWaitsForOldVersionWithoutOverridingNewChoice() async throws {
+    let api = makeService()
+    let saved = ExploreConfiguration(source: .popular)
+    api.accountData.save(saved, for: .exploreDefault)
+    let first = ExploreViewModel.makeBrowseViewModel(apiService: api)
+    let second = ExploreViewModel.makeBrowseViewModel(apiService: api)
+    XCTAssertFalse(first.availableSources.contains(.popular))
+    second.selectSource(.douban)
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.10")
+    try await waitForItems(in: first)
+    XCTAssertEqual(first.selectedSource, .popular)
+    XCTAssertEqual(second.selectedSource, .douban)
+    XCTAssertTrue(ExploreVisibilityURLProtocol.requests.contains { $0.url?.path == "/api/v1/subscribe/popular" })
+  }
+
   func testSubscriptionShareRequiresSubscribePermission() async throws {
     let withoutSubscribe = ExploreViewModel(apiService: makeService())
     await withoutSubscribe.refreshSources()

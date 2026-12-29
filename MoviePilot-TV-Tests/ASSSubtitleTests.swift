@@ -638,6 +638,38 @@ final class ASSSubtitleTests: XCTestCase {
     }
   }
 
+  @MainActor
+  func testEmbeddedFontsAreExtractedOnlyOncePerScriptAcrossTrackRebuilds() throws {
+    let renderer = try XCTUnwrap(ASSPlaybackRenderer())
+    renderer.setGeometry(
+      frameSize: CGSize(width: 384, height: 216), storageSize: CGSize(width: 384, height: 216),
+      pixelAspect: 1, scale: 1)
+    // 故意用两个同名等长、可提取但打不开的字体。libass 在首次渲染新入库的字体时逐一报告，
+    // 因而能从原生回调判断是否漏提取或重复入库，不依赖渲染器内部的去重记录。
+    let header = Self.assHeader + "\n[Fonts]\nfontname: subset.ttf\n"
+    let first = header + "!!!!\n"
+    let second = header + "!!!#\n"
+    let line = ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,Hello", start: 0, end: 3)
+    var count = 0
+    withUnsafeMutablePointer(to: &count) { observed in
+      ass_set_message_cb(renderer.libraryForTesting, { _, format, _, context in
+        if let format, let context, String(cString: format).hasPrefix("Error opening memory font") {
+          context.assumingMemoryBound(to: Int.self).pointee += 1
+        }
+      }, observed)
+      defer { ass_set_message_cb(renderer.libraryForTesting, { _, _, _, _ in }, nil) }
+      for (script, expected) in [(first, 1), (first, 1), (second, 2), (first, 2)] {
+        renderer.activate(header: script, events: [line])
+        renderer.consume([ASSSubtitleEvent(text: line.text, start: 0, end: 4)])
+        guard case .image = renderer.render(at: 3.5, force: true) else {
+          return XCTFail("复用字体仍应重建样式和事件")
+        }
+        XCTAssertEqual(observed.pointee, expected)
+        renderer.deactivate()
+      }
+    }
+  }
+
   /// 注入一份真实的系统字体附件后再渲染：验证 `ass_add_font` → 重新 `ass_set_fonts` 的注入路径
   /// 不影响后续排版。系统字体路径只在模拟器可读，读不到时跳过。
   @MainActor

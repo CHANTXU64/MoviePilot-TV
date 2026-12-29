@@ -4,8 +4,8 @@ import SwiftUI
 
 // 移植自 Swiftfin 的播放界面读取的是 Jellyfin SDK 的数据类型（BaseItemDto、ChapterInfo、BaseItemPerson、MediaStream…）。
 // 这里按同名提供只含界面用到成员的适配类型，移植文件不用改类型名；数据来自与服务器无关的 `ServerMediaItem`、`ServerMediaSource`。
-// 目前只填播放本身已有的数据（标题、季集号、片长、章节、播放器读到的音轨字幕、可选的版本）。演职员、片源详情、
-// 片头片尾等元数据暂不接入，保持为空，界面大多按 Swiftfin 原逻辑自然隐藏。
+// 目前只填播放本身已有的数据（标题、季集号、片长、章节、播放器读到的音轨字幕、可选的版本）。演职员、片源详情
+// 等元数据暂不接入。片头片尾直接读取当前文件的服务器数据。
 // 从详情页按集播放时，标题、季集号用 MoviePilot 集列表的，上一集/下一集和同季列表也按它走（见 `UserSession`）；
 // 其他入口（首页“最近添加”、整剧从第一集播）没有集列表，队列为空。
 
@@ -130,7 +130,7 @@ nonisolated struct BaseItemDto: Identifiable {
   /// 起播后播放器读出的时长由 `MediaSession.runtime` 给出。
   @MainActor
   static func playback(_ prepared: PreparedPlayback) -> BaseItemDto {
-    var dto = BaseItemDto(item: prepared.item, metadata: prepared.metadata, episode: prepared.episode)
+    var dto = BaseItemDto(item: prepared.item, metadata: prepared.metadata, episode: prepared.isManualOnly ? nil : prepared.episode)
     dto.runTimeTicks = prepared.durationSeconds(playerSeconds: nil).map(Self.ticks(seconds:))
     return dto
   }
@@ -345,34 +345,31 @@ extension BaseItemPerson: Poster {
 
 /// 与 Jellyfin `ChapterInfo` 同名的章节适配。
 nonisolated struct ChapterInfo: Hashable {
-  var name: String?
-  var startPositionTicks: Int?
-  var imageURL: URL?
-
-  var discChapterID: Int?
-
-  init(name: String?, startPositionTicks: Int?, imageURL: URL? = nil) {
-    self.name = name
-    self.startPositionTicks = startPositionTicks
-    self.imageURL = imageURL
-  }
+  let name: String?
+  let startSeconds: Duration?
+  let imageURL: URL?
+  let discChapterID: Int?
+  let isGenerated: Bool
 
   init(_ chapter: ServerChapter) {
-    self.init(
-      name: chapter.name, startPositionTicks: BaseItemDto.ticks(seconds: chapter.startSeconds),
-      imageURL: chapter.imageURL)
+    name = chapter.name
+    startSeconds = chapter.navigationStart
+    imageURL = chapter.imageURL
     discChapterID = chapter.discChapterID
+    isGenerated = chapter.isGenerated
   }
 
-  /// 与 Swiftfin `fullChapterInfo(using:)` 相同：按起点排序，附上章节图。没有截图的章节卡片显示 `placeholderSymbol`。
-  static func fullInfo(_ chapters: [ServerChapter], placeholderSymbol: String) -> [ChapterInfo.FullInfo] {
-    chapters
-      .sorted { $0.startSeconds < $1.startSeconds }
-      .map(ChapterInfo.init)
-      .map {
-        ChapterInfo.FullInfo(
-          chapterInfo: $0, imageSource: $0.imageURL.map { ImageSource(url: $0) }, systemImage: placeholderSymbol)
-      }
+  /// 各段已按起点排序，保留原文件的章节编号和截图。
+  static func fullInfo(
+    _ chapters: [ServerChapter], placeholderSymbol: String, partNumber: Int?,
+    currentFileID: String, segment: PlaybackTimeline.Segment?
+  ) -> [ChapterInfo.FullInfo] {
+    let suffix = partNumber.map { " · \(TranslationHelper.currentLanguage == .en ? "Part" : L10n.part) \($0)" }
+    return chapters.map {
+      ChapterInfo.FullInfo(
+        chapterInfo: ChapterInfo($0), imageSource: $0.imageURL.map { ImageSource(url: $0) },
+        systemImage: placeholderSymbol, currentFileID: currentFileID, segment: segment, titleSuffix: suffix)
+    }
   }
 }
 
@@ -434,26 +431,6 @@ nonisolated struct PlaybackMediaSourceInfo: Identifiable, Hashable {
   }
 }
 
-// MARK: - 片头/片尾
-
-nonisolated enum MediaSegmentType: String {
-  case unknown = "Unknown"
-  case commercial = "Commercial"
-  case preview = "Preview"
-  case recap = "Recap"
-  case outro = "Outro"
-  case intro = "Intro"
-}
-
-/// 与 Jellyfin `MediaSegmentDto` 同名的片段适配。片头/片尾数据暂不接入（接入点：`UserSession.mediaSegments`）。
-nonisolated struct MediaSegmentDto {
-  var id: String?
-  var itemID: String?
-  var type: MediaSegmentType?
-  var startTicks: Int?
-  var endTicks: Int?
-}
-
 // MARK: - 队列条目与播放意图
 
 /// 与 Swiftfin `ItemEntry` 同名：队列里的一项。
@@ -499,7 +476,7 @@ extension ItemEntry: Poster {
 }
 
 /// 与 Swiftfin `MediaPlaybackConfiguration` 同名的播放配置（只含界面用到的字段）。
-struct MediaPlaybackConfiguration {
+struct MediaPlaybackConfiguration: Equatable {
   var startSeconds: Duration?
   private(set) var mediaSourceID: String?
 
@@ -540,7 +517,7 @@ enum AdjacentEpisode {
 }
 
 /// 与 Swiftfin `UserSession` 同名：当前播放会话的服务器连接与队列数据。
-/// 上一集、下一集和同季列表按 MoviePilot 集列表走，只在当前服务器上找（见 `EpisodeNavigator`）；片头片尾暂不接入。
+/// 上一集、下一集和同季列表按 MoviePilot 集列表走，只在当前服务器上找（见 `EpisodeNavigator`）。
 @MainActor
 @Observable
 final class UserSession {
@@ -563,9 +540,6 @@ final class UserSession {
     self.session = session
   }
 
-  /// 接入点：片头/片尾片段。
-  func mediaSegments(itemID: String) async throws -> [MediaSegmentDto] { [] }
-
   /// 同一季里能在当前服务器上播的集（队列面板）。
   func seasonEpisodes(seriesID: String, seasonID: String) async throws -> [BaseItemDto] {
     guard let session, let queue = session.episodeQueue, let context = session.episode?.context,
@@ -573,7 +547,7 @@ final class UserSession {
     else { return [] }
     return try await session.scope.withAPI { api in
       try await queue.playableEpisodes(inSeason: season, from: session.playback).map {
-        let episode = QueuedEpisode(context: context, episode: $0.episode, seasonEpisodes: $0.seasonEpisodes)
+        let episode = $0.queued(in: context)
         return BaseItemDto.playback($0.item, episode: episode, api: api)
       }
     }
@@ -590,7 +564,7 @@ final class UserSession {
     switch try await queue.adjacentEpisode(direction, from: session.playback, refresh: refresh) {
     case .play(let entry, let skippedMissing):
       return try await session.scope.withAPI { api in
-        let episode = QueuedEpisode(context: context, episode: entry.episode, seasonEpisodes: entry.seasonEpisodes)
+        let episode = entry.queued(in: context)
         return .episode(BaseItemDto.playback(entry.item, episode: episode, api: api), skippedMissing: skippedMissing)
       }
     case .stop(let reason):

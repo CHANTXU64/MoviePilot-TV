@@ -26,8 +26,8 @@ final class PlaybackSubtitleFiles {
     try check()
     guard case .download(let id) = track.delivery, tracks.contains(track) else { throw PlaybackError.notFound }
     if let cached = files[id] { return cached }
-    let limit = (track.formatHint == "sup" ? 64 : 16) * 1024 * 1024
-    let data = try await connection.downloadSubtitle(track, limit: limit)
+    // 文本轨也可能包含内嵌字体，实际内容不一定是服务器标出的 SRT。
+    let data = try await connection.downloadSubtitle(track, limit: 64 * 1024 * 1024)
     try check()
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let local = directory.appendingPathComponent(UUID().uuidString).appendingPathExtension(track.formatHint ?? "txt")
@@ -40,6 +40,12 @@ final class PlaybackSubtitleFiles {
     }
     files[id] = local
     return local
+  }
+
+  /// 非空的文字字幕要等引擎解码才知道是否可用。撤销注册后只丢弃这一轨的文件。
+  func discard(_ track: ExternalSubtitle) {
+    guard let id = track.downloadID, let file = files.removeValue(forKey: id) else { return }
+    try? FileManager.default.removeItem(at: file)
   }
 
   @concurrent private nonisolated static func save(_ data: Data, to url: URL) async throws {

@@ -144,7 +144,7 @@ enum TVAPIContractSourceScanner {
   private static func isCatalogued(_ raw: String) -> Bool {
     let normalized = normalizeSourcePath(raw)
     if TVAPIContractCatalog.operations.contains(where: {
-      OpenAPIPathIndex.pathsMatch($0.pathTemplate, normalized)
+      OpenAPIPathIndex.templatesMatch($0.pathTemplate, normalized)
         || concreteSettingPathMatches(catalog: $0.pathTemplate, source: normalized)
     }) {
       return true
@@ -152,7 +152,7 @@ enum TVAPIContractSourceScanner {
     let mapped = mappedTemplates(from: raw)
     return mapped.contains { template in
       TVAPIContractCatalog.operations.contains {
-        OpenAPIPathIndex.pathsMatch($0.pathTemplate, template)
+        OpenAPIPathIndex.templatesMatch($0.pathTemplate, template)
       }
     }
   }
@@ -160,7 +160,7 @@ enum TVAPIContractSourceScanner {
   private static func concreteSettingPathMatches(catalog: String, source: String) -> Bool {
     let knownKeys = [
       "Storages", "Directories", "IndexerSites", "MediaServers",
-      "UserFilterRuleGroups", "CustomFilterRules",
+      "UserFilterRuleGroups", "CustomFilterRules", "SubscribeFilterRuleGroups", "DefaultTvSubscribeConfig",
     ]
     for key in knownKeys {
       if source == catalog.replacingOccurrences(of: "{key}", with: key) {
@@ -173,6 +173,8 @@ enum TVAPIContractSourceScanner {
   private static func mappedTemplates(from raw: String) -> [String] {
     let normalized = normalizeSourcePath(raw)
     switch normalized {
+    case "/douban/{param}/{param}/{param}":
+      return ["interests", "reviews"].map { "/douban/\($0)/{doubanid}/{type_name}" }
     case "/media":
       return ["/media/{media_id}"]
     case "/search/media":

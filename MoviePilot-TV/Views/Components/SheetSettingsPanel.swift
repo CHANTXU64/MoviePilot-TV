@@ -169,11 +169,10 @@ struct SheetQuickPanel<Info: View, Controls: View>: View {
   }
 }
 
-/// 单列快速面板（新增订阅、复用订阅共用）：宽 860，只看信息、按一下主按钮就完成。
+/// 单列快速面板（新增订阅、复用订阅共用）：只看信息、按一下主按钮就完成。
 struct SheetCompactPanel<Content: View>: View {
+  var width: CGFloat = 860
   @ViewBuilder let content: () -> Content
-
-  static var width: CGFloat { 860 }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
@@ -181,7 +180,7 @@ struct SheetCompactPanel<Content: View>: View {
     }
     .padding(.horizontal, 56)
     .padding(.vertical, 52)
-    .frame(width: Self.width, alignment: .topLeading)
+    .frame(width: width, alignment: .topLeading)
     .applySheetStyles()
   }
 }

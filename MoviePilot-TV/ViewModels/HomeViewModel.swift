@@ -68,7 +68,12 @@ class HomeViewModel: ObservableObject {
     isLoading && continueWatchingServers.isEmpty && latestMediaServers.isEmpty
   }
   var canReadMediaRows: Bool { apiService.playbackAvailability.canReadMediaRows }
-  var mediaRowScope: InAppPlaybackAvailability.HomeMediaRowScope { apiService.playbackAvailability.homeMediaRowScope }
+  var mediaRowScope: InAppPlaybackAvailability.HomeMediaRowScope {
+    var scope = apiService.playbackAvailability.homeMediaRowScope
+    scope.canReadLatest = apiService.accessPolicy.canReadLatestMedia
+    scope.supportsLocalMediaServer = apiService.supportsLocalMediaServer
+    return scope
+  }
   /// 能列出库和库里内容的服务器，按配置顺序；MoviePilot 版本不够时为空。
   var mediaLibraryServers: [MediaLibraryServer] {
     guard apiService.playbackAvailability.canBrowseLibraries, let mediaCatalog else { return [] }
@@ -133,13 +138,21 @@ class HomeViewModel: ObservableObject {
     // 跨越可用版本或播放能力门槛时让首页刷新目录。普通账号降级时即使页面不可见也要撤销在途刷新和旧卡片。
     service.backendVersionChanges
       .prepend(service.backendVersion)
-      .map(\.readable)
       .removeDuplicates()
       .dropFirst()
       .sink { [weak self] _ in
         guard let self else { return }
-        if self.canReadMediaRows { self.objectWillChange.send() } else { self.clearMediaRows() }
+        guard self.canReadMediaRows else { return self.clearMediaRows() }
+        if !self.mediaRowScope.canReadLatest {
+          self.rowLoads.removeValue(forKey: .latest)?.task?.cancel()
+          self.clearLatestMedia()
+        }
+        self.objectWillChange.send()
       }
+      .store(in: &cancellables)
+
+    service.localMediaServerAvailabilityChanges
+      .sink { [weak self] in self?.localMediaServerAvailabilityChanged() }
       .store(in: &cancellables)
 
     // 设置里的应用内播放开关变了：重绘卡片的点击方式和长按菜单（是否能在应用内播放每次都现读）。
@@ -233,18 +246,35 @@ class HomeViewModel: ObservableObject {
     }
   }
 
-  /// 一轮只取一次目录。单独刷新「继续观看」也必须同时更新可播放的服务器。
-  private func clearMediaRows() {
+  private func cancelRowLoads() {
     for load in rowLoads.values { load.task?.cancel() }
     rowLoads.removeAll()
+  }
+
+  /// 即使首页藏在导航栈下，也不能继续展示已撤销的本地库。可见时由 mediaRowScope 触发重读。
+  private func localMediaServerAvailabilityChanged() {
+    cancelRowLoads()
+    objectWillChange.send()
+    guard !apiService.supportsLocalMediaServer, let catalog = mediaCatalog,
+      catalog.servers.contains(where: \.isMoviePilotLocal) else { return }
+    let remaining = catalog.excludingLocalMediaServer
+    updateCatalog(remaining)
+    if mediaRowScope.canReadLatest {
+      applyLatestMedia(ServerItemsRead(), catalog: remaining, session: apiService.sessionSnapshot())
+    }
+    applyContinueWatching(ServerItemsRead(), catalog: remaining, keepsShownOrder: false)
+  }
+
+  private func clearMediaRows() {
+    cancelRowLoads()
     mediaCatalog = nil
     catalogFailureReason = nil
-    libraryLinksTask?.cancel()
     cardResolver.clear()
     clearLatestMedia()
     clearContinueWatching()
   }
 
+  /// 一轮只取一次目录。单独刷新「继续观看」也必须同时更新可播放的服务器。
   private func refreshMedia(_ refresh: MediaRefresh) async {
     guard canReadMediaRows else {
       clearMediaRows()
@@ -254,10 +284,12 @@ class HomeViewModel: ObservableObject {
     let request = UUID()
     let previous = rowLoads.mapValues(\.request)
     func claim(_ row: MediaServerItemRow) {
+      guard row != .latest || mediaRowScope.canReadLatest else { return }
       rowLoads[row]?.task?.cancel()
       rowLoads[row] = RowLoad(request: request)
     }
     for row in refresh.rows { claim(row) }
+    guard rowLoads.values.contains(where: { $0.request == request }) else { return }
     let catalog: PlaybackServerCatalog?
     var failureReason: String?
     do {
@@ -536,6 +568,7 @@ class HomeViewModel: ObservableObject {
 
   /// 当前账号不能读取目录时清空两行，不算加载失败。
   private func clearLatestMedia() {
+    libraryLinksTask?.cancel()
     latestMediaByServer = [:]
     latestMediaServers = []
     latestLoadFailed = false

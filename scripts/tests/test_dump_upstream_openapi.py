@@ -871,6 +871,28 @@ class CliTests(unittest.TestCase):
         self.assertIn("v3.3.1 (baseline) -> v3.3.2", stdout)
         self.assertIn("无结构差异", stdout)
 
+    def test_lite_tag_uses_its_own_baseline_unless_explicitly_overridden(self):
+        paths = {"/api/v1/shared": {"get": {}}}
+        schemas = {"A": {"properties": {}}}
+        self.module.DEFAULT_BASELINE = self.write_baseline(
+            "openapi-baseline.json",
+            {"info": {"version": "v3.4.0"}, "paths": {"/api/v1/only-standard": {}}, "components": {"schemas": schemas}},
+        )
+        self.write_baseline(
+            "openapi-lite-baseline.json",
+            {"info": {"version": "v3.4.0"}, "paths": paths, "components": {"schemas": schemas}},
+        )
+        self.write_snapshot("lite-v3.4.0", paths, schemas)
+        args = ["--diff-baseline", "lite-v3.4.0", "--fail-on-difference"]
+        code, stdout, stderr = self.run_cli(args)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("无结构差异", stdout)
+        code, stdout, stderr = self.run_cli(args + ["--baseline", str(self.module.DEFAULT_BASELINE)])
+        self.assertEqual(code, 1, stderr)
+        self.assertIn("/api/v1/only-standard", stdout)
+        tags = ["lite-v3.4.10", "v3.4.0", "lite-v3.4.2"]
+        self.assertEqual(sorted(tags, key=self.module.version_sort_key), ["v3.4.0", "lite-v3.4.2", "lite-v3.4.10"])
+
     def test_diff_baseline_rejects_invalid_baseline_and_untrusted_target(self):
         self.write_snapshot("v3.3.2", {"/api/v1/a": {}}, {"A": {}})
 

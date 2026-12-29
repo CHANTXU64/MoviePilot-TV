@@ -36,7 +36,7 @@ struct MediaContextMenuItems: View {
   var onSubscribe: ((MediaInfo) -> Void)? = nil
 
   private var canSubscribeMedia: Bool {
-    apiService.accessPolicy.canSubscribe
+    apiService.accessPolicy.canSubscribe(to: subscribeTarget.subscriptionRequestType)
   }
 
   private var canSearchResources: Bool {
@@ -168,9 +168,7 @@ struct MediaContextMenuItems: View {
           if subscribeItem.canDirectlySubscribe, subscribed {
             Label("已订阅", systemImage: AppSymbol.subscribed)
           } else {
-            Label(
-              subscribeItem.canDirectlySubscribe ? "订阅" : "分季订阅",
-              systemImage: subscribeItem.canDirectlySubscribe ? AppSymbol.subscribe : AppSymbol.chooseSeasons)
+            Label(subscribeItem.canDirectlySubscribe ? "订阅" : "分季订阅", systemImage: AppSymbol.subscribe)
           }
         }
       }

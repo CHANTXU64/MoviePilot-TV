@@ -119,6 +119,34 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     }
   }
 
+  func testLiteUsesPublicEditionAcrossUserSettingsAndSameVersionChanges() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(CompatibilityEndpointURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    let stub = CompatibilityEndpointURLProtocol.stub
+    await stub.reset()
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "https://compatibility-endpoint-tests.local"
+    service.tokenForTesting = "token"
+    let model = SystemViewModel(apiService: service)
+    let standard = Data(#"{"success":true,"data":{"BACKEND_VERSION":"v3.4.0"}}"#.utf8)
+    let lite = Data(#"{"success":true,"data":{"BACKEND_VERSION":"v3.4.0","APP_EDITION":"lite"}}"#.utf8)
+    for (body, edition) in [(standard, MoviePilotEdition.standard), (lite, .lite), (standard, .standard)] {
+      await stub.setPublicSettingsResponse(body)
+      let settings = try await service.fetchSettings()
+      XCTAssertEqual(service.backendEdition, edition)
+      XCTAssertEqual(settings.isAiRedoEnabled, edition == .standard)
+      XCTAssertEqual(settings.RECOGNIZE_SOURCE, "douban")
+      XCTAssertEqual(model.backendVersionText, edition == .lite ? "Lite v3.4.0" : "v3.4.0")
+      XCTAssertNil(model.backendVersionStatusLine)
+    }
+    await stub.setPublicSettingsResponse(lite)
+    await stub.setUserSettingsFailure(statusCode: 403)
+    let settings = try await service.fetchSettings()
+    XCTAssertEqual(settings.edition, .lite)
+    XCTAssertFalse(settings.isAiRedoEnabled)
+    XCTAssertEqual(model.latestCompatibleMoviePilotVersion, "Lite v3.4.0")
+  }
+
   func testFetchSettingsMergesLoggedInUserSettings() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(CompatibilityEndpointURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }

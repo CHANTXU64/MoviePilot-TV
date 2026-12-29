@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import XCTest
 
@@ -816,6 +817,418 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     await viewModel.fetchSeasons()
     XCTAssertEqual(viewModel.seasonInfos.compactMap(\.season_number), [2])
     XCTAssertEqual(viewModel.defaultSeasonInfos.compactMap(\.season_number), [1])
+  }
+
+  private func singleSeasonService() throws -> APIService {
+    let suite = "SingleSeasonTests.\(UUID())"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+    let service = APIService.testingInstance(defaults: defaults)
+    service.baseURLForTesting = "http://subscription-snapshot-tests.local"
+    configureSubscriptionSnapshotAccess(service)
+    return service
+  }
+
+  func testSingleSeasonDetailWaitsForGroupsAndSharesTheAccountSetting() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
+    let service = try singleSeasonService()
+    let stub = SubscriptionSnapshotURLProtocol.stub
+    await stub.reset()
+    try await stub.setDefaultSubscriptions([])
+    let gate = SubscriptionSnapshotAsyncGate()
+    await stub.setEpisodeGroupsGate(gate)
+    let season = try makeSeason(number: 3)
+    let media = MediaInfo(tmdb_id: 1234, title: "唯一一季", type: "电视剧", season_info: [season])
+    let task = MediaPreloadTask(partialMedia: media, apiService: service)
+    task.fullDetail = media
+    task.start()
+    defer { task.cancel() }
+    try await waitUntil { task.isSeasonDataLoaded }
+    let seasons = try XCTUnwrap(task.seasonViewModel)
+    let settings = SystemViewModel(apiService: service)
+    XCTAssertTrue(settings.simplifySingleSeason)
+    XCTAssertEqual(seasons.detailSeasonPresentation(), .checking)
+    let initial = MediaDetailView.subscriptionLabel(
+      detail: media, presentation: .shelf, seasons: nil, simplifySingleSeason: settings.simplifySingleSeason,
+      subscribed: false, resolving: true)
+    let checking = MediaDetailView.subscriptionLabel(
+      detail: media, presentation: seasons.detailSeasonPresentation(), seasons: seasons,
+      simplifySingleSeason: settings.simplifySingleSeason, subscribed: false, resolving: false)
+    XCTAssertEqual(initial, checking)
+    XCTAssertTrue(checking.loading)
+    XCTAssertTrue(seasons.hasSubscriptionSnapshot, "组目录不应阻塞订阅状态")
+    await gate.open()
+    try await waitUntil { seasons.detailSeasonPresentation() == .single(season) }
+    let presentation = seasons.detailSeasonPresentation()
+    let ready = MediaDetailView.subscriptionLabel(
+      detail: media, presentation: presentation, seasons: seasons, simplifySingleSeason: settings.simplifySingleSeason,
+      subscribed: false, resolving: false)
+    XCTAssertEqual(ready.title, "订阅")
+    XCTAssertFalse(ready.loading)
+    XCTAssertEqual(MediaDetailView.headerSubscribeButtonTitle(
+      isSubscribed: true, detail: media, seasonPresentation: presentation), "已订阅")
+    XCTAssertEqual(MediaDetailView.headerSubscribeButtonTitle(
+      isSubscribed: false, detail: media, seasonPresentation: presentation), "订阅")
+    XCTAssertEqual(seasons.detailSeasonPresentation(episodeSeasons: [season, try makeSeason(number: 1)]), .shelf)
+    XCTAssertEqual(seasons.detailSeasonPresentation(episodeSeasons: [try makeSeason(number: 1)]), .shelf)
+    let detail = MediaDetailViewModel(detail: media, apiService: service)
+    defer { detail.cancelForPop() }
+    var changed = false
+    let observer = detail.objectWillChange.first().sink { changed = true }
+    settings.simplifySingleSeason = false
+    XCTAssertTrue(changed, "切换偏好时已打开的详情重绘")
+    observer.cancel()
+    XCTAssertFalse(SystemViewModel(apiService: service).simplifySingleSeason)
+    XCTAssertEqual(seasons.detailSeasonPresentation(), .shelf)
+    let coldShelf = MediaDetailView.subscriptionLabel(
+      detail: media, presentation: .shelf, seasons: nil, simplifySingleSeason: settings.simplifySingleSeason,
+      subscribed: false, resolving: true)
+    let readyShelf = MediaDetailView.subscriptionLabel(
+      detail: media, presentation: seasons.detailSeasonPresentation(), seasons: seasons,
+      simplifySingleSeason: settings.simplifySingleSeason, subscribed: false, resolving: false)
+    XCTAssertEqual(coldShelf.title, "分季订阅")
+    XCTAssertEqual(coldShelf.title, readyShelf.title)
+    XCTAssertTrue(coldShelf.loading)
+    XCTAssertFalse(readyShelf.loading)
+    XCTAssertEqual(readyShelf.icon, AppSymbol.subscribe)
+    XCTAssertEqual(MediaDetailView.subscriptionLabel(
+      detail: MediaInfo(title: "电影", type: "电影"), presentation: .shelf, seasons: nil,
+      simplifySingleSeason: settings.simplifySingleSeason, subscribed: false, resolving: true).title, "订阅")
+    settings.simplifySingleSeason = true
+    XCTAssertEqual(seasons.detailSeasonPresentation(), .single(season))
+    seasons.selectedGroupId = "alternate"
+    XCTAssertEqual(seasons.detailSeasonPresentation(), .shelf)
+  }
+
+  func testSingleSeasonRequiresCompleteDefaultSeasonsAndSuccessfulEmptyGroups() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
+    let service = try singleSeasonService()
+    let stub = SubscriptionSnapshotURLProtocol.stub
+    await stub.reset()
+    let season = try makeSeason(number: 1)
+    let special = try makeSeason(number: 0)
+    let invalid = try JSONDecoder().decode(TmdbSeason.self, from: Data("{}".utf8))
+    func model(_ id: Int, _ seasons: [TmdbSeason], count: Int? = nil) -> SubscribeSeasonViewModel {
+      SubscribeSeasonViewModel(mediaInfo: MediaInfo(
+        tmdb_id: id, type: "电视剧", season_info: seasons,
+        rawPayload: count.map { ["number_of_seasons": .int($0)] }), apiService: service)
+    }
+    for invalidSeasons in [[], [season, special], [season, season], [invalid], [try makeSeason(number: -1)]] {
+      let vm = model(51, invalidSeasons)
+      try await vm.loadEpisodeGroups()
+      XCTAssertEqual(vm.detailSeasonPresentation(), .shelf)
+    }
+    let partial = model(51, [season], count: 2)
+    try await partial.loadEpisodeGroups()
+    XCTAssertEqual(partial.detailSeasonPresentation(), .shelf)
+    let scoped = SubscribeSeasonViewModel(
+      mediaInfo: MediaInfo(tmdb_id: 51, type: "电视剧", season: 1), apiService: service)
+    try await stub.setDefaultSubscriptions([])
+    await scoped.loadData()
+    try await scoped.loadEpisodeGroups()
+    XCTAssertEqual(scoped.detailSeasonPresentation(), .shelf)
+    let page = MediaDetailViewModel(detail: scoped.mediaInfo, apiService: service)
+    defer { page.cancelForPop() }
+    func presentation() -> DetailSeasonPresentation {
+      scoped.detailSeasonPresentation(
+        episodeSeasons: page.episodeSeasons, awaitingFullSeasonList: page.awaitingFullSeasonList)
+    }
+    XCTAssertEqual(presentation(), .checking, "单季范围查询不能提前决定头部文案")
+    page.episodeRowCannotReportSeasonDidChange(true, tmdbID: 51)
+    XCTAssertEqual(presentation(), .shelf, "空季表或加载失败时应回到分季入口")
+    page.episodeRowCannotReportSeasonDidChange(false, tmdbID: 51)
+    XCTAssertEqual(presentation(), .checking)
+    let all = try await MediaDetailEpisodeSeasons.fetch(media: scoped.mediaInfo, forceRefresh: false, apiService: service)
+    page.receivedEpisodeSeasons(all, tmdbID: 52)
+    XCTAssertNil(page.episodeSeasons)
+    page.receivedEpisodeSeasons(all, tmdbID: 51)
+    XCTAssertEqual(presentation().singleSeason?.season_number, 1)
+    let withGroups = try JSONDecoder().decode(MediaInfo.self, from: Data(#"""
+      {"tmdb_id":51,"type":"电视剧","season_info":[{"season_number":1}],"episode_groups":[{"id":"story"}]}
+      """#.utf8))
+    let conflict = SubscribeSeasonViewModel(mediaInfo: withGroups, apiService: service)
+    try await conflict.loadEpisodeGroups()
+    XCTAssertTrue(conflict.episodeGroupCatalog.hasNoGroups)
+    XCTAssertEqual(conflict.detailSeasonPresentation(), .shelf)
+    let mismatched = SubscribeSeasonViewModel(mediaInfo: MediaInfo(
+      tmdb_id: 51, source: "themoviedb", media_id: "99", type: "电视剧", season_info: [season]), apiService: service)
+    try await mismatched.loadEpisodeGroups()
+    XCTAssertTrue(mismatched.episodeGroupCatalog.hasNoGroups)
+    XCTAssertEqual(mismatched.detailSeasonPresentation(), .shelf)
+    let specials = model(51, [special])
+    try await specials.loadEpisodeGroups()
+    XCTAssertEqual(specials.detailSeasonPresentation(), .single(special))
+    await stub.setEpisodeGroupsResponse(#"[{"id":"empty","name":"空组","group_count":0,"episode_count":0}]"#)
+    let grouped = model(52, [season])
+    try await grouped.loadEpisodeGroups()
+    XCTAssertEqual(grouped.detailSeasonPresentation(), .shelf)
+    await stub.failEpisodeGroupRequests(1, status: 404)
+    let failed = model(53, [season])
+    try await failed.loadEpisodeGroups()
+    XCTAssertTrue(failed.episodeGroupCatalog.hasLoadFailed)
+    XCTAssertEqual(failed.detailSeasonPresentation(), .shelf)
+    await stub.setEpisodeGroupsResponse("[]")
+    failed.episodeGroupCatalog.retryLoad()
+    try await failed.loadEpisodeGroups()
+    XCTAssertEqual(failed.detailSeasonPresentation(), .single(season))
+  }
+
+  func testSingleSeasonActionRechecksIntentUsesActualSeasonAndFreezesCancellation() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
+    let service = try singleSeasonService()
+    let stub = SubscriptionSnapshotURLProtocol.stub
+    await stub.reset()
+    try await stub.setDefaultSubscriptions([])
+    let season = try makeSeason(number: 3)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    let media = MediaInfo(tmdb_id: 1234, title: "第三季", type: "电视剧", season_info: [season])
+    let model = SubscribeSeasonViewModel(mediaInfo: media, apiService: service)
+    try await model.loadEpisodeGroups()
+    await model.loadData()
+    let target = try XCTUnwrap(model.detailSeasonPresentation().singleSeason)
+    let gate = SubscriptionSnapshotAsyncGate()
+    try await stub.enqueueSubscriptions([], waitFor: gate)
+    let first = try XCTUnwrap(model.startSeasonAction(season: target, isSubscribed: false) { true })
+    XCTAssertNil(model.startSeasonAction(season: target, isSubscribed: false) { true })
+    await gate.waitForWaiter()
+    XCTAssertTrue(model.isSeasonSubscribing(3))
+    await gate.open()
+    await first.value
+    let form = try XCTUnwrap(model.sheetSubscribe)
+    XCTAssertEqual(form.season, 3)
+    XCTAssertEqual(form.mediaid, "tmdb:1234")
+    XCTAssertNil(form.episode_group)
+    XCTAssertEqual(form.best_version_full, 1)
+    XCTAssertFalse(model.isSeasonSubscribing(3))
+    model.sheetSubscribe = nil
+    let subscription = Subscribe(id: 92, name: "第三季", type: "电视剧", season: 3, tmdbid: 1234)
+    try await stub.setDefaultSubscriptions([subscription])
+    await model.startSeasonAction(season: target, isSubscribed: false) { true }?.value
+    XCTAssertNil(model.sheetSubscribe)
+    XCTAssertNil(model.showUnsubscribeConfirm, "按下订阅时状态已变，不能反向取消")
+    XCTAssertTrue(model.isSeasonSubscribed(3))
+    await model.startSeasonAction(season: target, isSubscribed: true) { true }?.value
+    let confirmation = try XCTUnwrap(model.showUnsubscribeConfirm)
+    XCTAssertEqual(confirmation.season, 3)
+    XCTAssertEqual(confirmation.id, 92)
+    try await stub.setDefaultSubscriptions([])
+    await model.unsubscribeSeason(confirmation)
+    XCTAssertNil(model.errorMessage)
+    XCTAssertNil(model.showUnsubscribeConfirm)
+    let deletes = await stub.deleteRequestCount()
+    XCTAssertEqual(deletes, 0)
+  }
+
+  func testSingleSeasonLabelWaitsForSnapshotAndExplainsRetryAndTrialCancellation() throws {
+    let service = try singleSeasonService()
+    let season = try makeSeason(number: 1)
+    let media = MediaInfo(tmdb_id: 55, title: "订阅", type: "电视剧", season_info: [season])
+    let seasons = SubscribeSeasonViewModel(mediaInfo: media, apiService: service)
+    func label(_ presentation: DetailSeasonPresentation, resolving: Bool) -> MediaDetailView.SubscriptionLabel {
+      MediaDetailView.subscriptionLabel(
+        detail: media, presentation: presentation, seasons: seasons, simplifySingleSeason: true,
+        subscribed: false, resolving: resolving)
+    }
+    let pending = label(.shelf, resolving: true)
+    XCTAssertEqual(label(.checking, resolving: false), pending)
+    XCTAssertEqual(label(.single(season), resolving: true), pending)
+    let retry = label(.single(season), resolving: false)
+    XCTAssertEqual(retry.title, "重试订阅状态")
+    XCTAssertEqual(retry.icon, AppSymbol.retry)
+    XCTAssertEqual(retry.value, "订阅状态加载失败")
+    seasons.seasonSubscriptions = [1: .init(id: 91, season: 1, episodeGroup: nil, trialState: .cancelling)]
+    let stopping = label(.single(season), resolving: false)
+    XCTAssertEqual(stopping.title, "取消试看中")
+    XCTAssertTrue(stopping.loading)
+    let multi = label(.shelf, resolving: false)
+    XCTAssertEqual(multi.title, "分季订阅")
+    XCTAssertEqual(multi.icon, AppSymbol.subscribe)
+  }
+
+  func testLateSeasonActionCannotReplaceAnOpenPresentation() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
+    let service = try singleSeasonService()
+    let stub = SubscriptionSnapshotURLProtocol.stub
+    await stub.reset()
+    let first = try makeSeason(number: 1)
+    let second = try makeSeason(number: 2)
+    let media = MediaInfo(tmdb_id: 1234, title: "两季", type: "电视剧", season_info: [first, second])
+    let model = SubscribeSeasonViewModel(mediaInfo: media, apiService: service)
+    let gate = SubscriptionSnapshotAsyncGate()
+    try await stub.enqueueSubscriptions([], waitFor: gate)
+    let later = try XCTUnwrap(model.startSeasonAction(season: second, isSubscribed: false) { true })
+    await gate.waitForWaiter()
+    model.prepareSubscription(seasonNumber: 1)
+    XCTAssertEqual(model.sheetSubscribe?.season, 1)
+    await gate.open()
+    await later.value
+    XCTAssertEqual(model.sheetSubscribe?.season, 1, "第二季刷新完成后不能覆盖第一季的表单")
+    XCTAssertFalse(model.isSeasonSubscribing(2))
+  }
+
+  func testSingleSeasonLeavesHeroDuringRefreshAndCannotPresentALateSheet() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
+    let service = try singleSeasonService()
+    let stub = SubscriptionSnapshotURLProtocol.stub
+    await stub.reset()
+    let season = try makeSeason(number: 2)
+    let media = MediaInfo(tmdb_id: 1234, title: "移到集行", type: "电视剧", season_info: [season])
+    let model = SubscribeSeasonViewModel(mediaInfo: media, apiService: service)
+    try await model.loadEpisodeGroups()
+    let target = try XCTUnwrap(model.detailSeasonPresentation().singleSeason)
+    let gate = SubscriptionSnapshotAsyncGate()
+    try await stub.enqueueSubscriptions([], waitFor: gate)
+    let pending = try XCTUnwrap(model.startSeasonAction(season: target, isSubscribed: false) { true })
+    await gate.waitForWaiter()
+    pending.cancel()
+    await gate.open()
+    await pending.value
+    XCTAssertNil(model.sheetSubscribe)
+    XCTAssertFalse(model.isSeasonSubscribing(2))
+    try await stub.setDefaultSubscriptions([])
+    await model.startSeasonAction(season: target, isSubscribed: nil) { true }?.value
+    XCTAssertNil(model.sheetSubscribe, "只重试查询时不打开表单")
+    XCTAssertTrue(model.hasSubscriptionSnapshot)
+    await model.startSeasonAction(season: target, isSubscribed: false) { true }?.value
+    XCTAssertEqual(model.sheetSubscribe?.season, 2, "回到按钮再次按下可以正常打开")
+  }
+
+  func testSimplifiedDetailPresentsSubscriptionAndReturnsFocusToHeroWithoutSeasonCards() async throws {
+    try await checkSingleSeasonEntry(press: .ready)
+  }
+
+  func testExplicitSeasonEntryKeepsItsCardWhenEmptyGroupListArrives() async throws {
+    try await checkSingleSeasonEntry(press: .checkingGroups)
+  }
+
+  func testPressBeforeDetailIsReadyDoesNotForceSeasonShelfOrOpenSubscription() async throws {
+    try await checkSingleSeasonEntry(press: .beforeDetail)
+  }
+
+  private enum SubscriptionPress { case beforeDetail, checkingGroups, ready }
+
+  private func checkSingleSeasonEntry(press timing: SubscriptionPress) async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
+    let service = try singleSeasonService()
+    let stub = SubscriptionSnapshotURLProtocol.stub
+    await stub.reset()
+    try await stub.setDefaultSubscriptions([])
+    let season = try makeSeason(number: 1)
+    let gate = SubscriptionSnapshotAsyncGate()
+    if timing == .checkingGroups { await stub.setEpisodeGroupsGate(gate) }
+    defer { Task { await gate.open() } }
+    let media = MediaInfo(tmdb_id: 23, title: "单季订阅", type: "电视剧", season_info: [season])
+    let entry = ImageNavigationEntry(route: .media(media))
+    let coordinator = ImageNavigationCoordinator(
+      apiService: service, initialEntry: entry, startsInitialMediaLoad: false)
+    coordinator.setStackForeground(true)
+    let task = MediaPreloadTask(partialMedia: media, apiService: service)
+    func revealDetail() async throws {
+      task.fullDetail = media
+      task.isDetailReady = true
+      task.start()
+      try await waitUntil {
+        task.isSeasonDataLoaded && (timing == .checkingGroups || task.seasonViewModel?.episodeGroupCatalog.hasNoGroups == true)
+      }
+    }
+    if timing != .beforeDetail { try await revealDetail() }
+    let probe = DetailButtonProbe()
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let host = UIHostingController(rootView: NavigationStack {
+      MediaDetailContainerView(
+        media: media, preloadTask: task, routeID: entry.id, imageLifecycle: coordinator.lifecycle(for: entry))
+    }
+    .buttonStyle(DetailPressStyle(probe: probe))
+    .environmentObject(coordinator)
+    .environmentObject(NotificationManager(manager: service.fixtureManager))
+    .environmentObject(MediaActionHandler(apiService: service))
+    .environmentObject(service)
+    .environment(\.scenePhase, .active))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      task.cancel()
+      coordinator.retire()
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    defer { probe.press = nil }
+    let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+    var pressedHero: (any UIFocusItem)?
+    if timing == .beforeDetail {
+      try await waitUntil(timeout: 3) { system.focusedItem != nil && probe.press != nil }
+      pressedHero = try XCTUnwrap(system.focusedItem)
+      XCTAssertNil(task.fullDetail)
+      try XCTUnwrap(probe.press)()
+      try await revealDetail()
+    }
+    let model = try XCTUnwrap(task.seasonViewModel)
+    XCTAssertEqual(model.detailSeasonPresentation(), timing == .checkingGroups ? .checking : .single(season))
+    // 此剧只有集行能横向滚动。它应该在 Hero 底部露出，不能隔着一行季卡或标题。
+    func episodes(in view: UIView) -> UIScrollView? {
+      if let scroll = view as? UIScrollView, scroll.contentSize.width > window.bounds.width { return scroll }
+      for child in view.subviews {
+        if let row = episodes(in: child) { return row }
+      }
+      return nil
+    }
+    try await waitUntil(timeout: 3) {
+      guard let row = episodes(in: window), system.focusedItem != nil, probe.press != nil else { return false }
+      let top = row.convert(row.bounds, to: window).minY
+      return top > window.bounds.midY && top < window.bounds.maxY
+    }
+    let hero = try XCTUnwrap(system.focusedItem)
+    if timing == .beforeDetail {
+      // 等待翻页动画的时间，排除先露出集行再执行先前按键的情况。
+      try await Task.sleep(for: .milliseconds(550))
+      let row = try XCTUnwrap(episodes(in: window))
+      let top = row.convert(row.bounds, to: window).minY
+      XCTAssertGreaterThan(top, window.bounds.midY)
+      XCTAssertLessThan(top, window.bounds.maxY)
+      XCTAssertTrue(system.focusedItem === pressedHero)
+      XCTAssertNil(host.presentedViewController)
+      XCTAssertNil(model.sheetSubscribe)
+      return
+    }
+    let press = try XCTUnwrap(probe.press)
+    press()
+    if timing == .checkingGroups {
+      await gate.open()
+      try await waitUntil(timeout: 3) {
+        guard let focused = system.focusedItem else { return false }
+        return model.episodeGroupCatalog.hasNoGroups && focused !== hero && focused.frame.height > 200
+      }
+      let card = try XCTUnwrap(system.focusedItem)
+      try await Task.sleep(for: .milliseconds(550))
+      XCTAssertTrue(system.focusedItem === card)
+      XCTAssertNil(host.presentedViewController)
+      XCTAssertNil(model.sheetSubscribe)
+      return
+    }
+    try await waitUntil(timeout: 3) {
+      guard let sheet = host.presentedViewController, sheet.transitionCoordinator == nil,
+        let item = system.focusedItem else { return false }
+      return sheet.contains(item)
+    }
+    XCTAssertEqual(model.sheetSubscribe?.season, 1)
+    model.sheetSubscribe = nil
+    try await waitUntil(timeout: 3) { host.presentedViewController == nil && system.focusedItem === hero }
+    let settings = SystemViewModel(apiService: service)
+    settings.simplifySingleSeason = false
+    try await waitUntil(timeout: 3) {
+      guard let row = episodes(in: window) else { return false }
+      return row.convert(row.bounds, to: window).minY > window.bounds.maxY
+    }
+    XCTAssertTrue(system.focusedItem === hero)
   }
 
   func testSuccessfulEmptyEpisodeGroupCatalogDoesNotRetry() async throws {
@@ -2620,6 +3033,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
 
   func testPrepareSubscriptionUsesSelectedPickerGroupForNewSubscriptionOnly() {
     let media = MediaInfo(tmdb_id: 12345, title: "航海王", type: "电视剧")
+    configureSubscriptionSnapshotAccess(fixtureClient)
     let viewModel = SubscribeSeasonViewModel(mediaInfo: media, apiService: fixtureClient)
     viewModel.selectedGroupId = "group-a"
     viewModel.seasonSubscriptions = [
@@ -2635,6 +3049,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
 
   func testUnknownSeasonAvailabilityDoesNotDisplayBadgeOrDefaultToBestVersion() {
     let media = MediaInfo(tmdb_id: 12345, title: "航海王", type: "电视剧")
+    configureSubscriptionSnapshotAccess(fixtureClient)
     let viewModel = SubscribeSeasonViewModel(mediaInfo: media, apiService: fixtureClient)
 
     XCTAssertNil(viewModel.getStatusText(season: 2))
@@ -2642,12 +3057,14 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
 
     viewModel.prepareSubscription(seasonNumber: 2)
 
+    XCTAssertEqual(viewModel.sheetSubscribe?.season, 2)
     XCTAssertNil(viewModel.sheetSubscribe?.best_version)
     XCTAssertNil(viewModel.sheetSubscribe?.best_version_full)
   }
 
   func testLoadedEmptySeasonAvailabilityStillDisplaysAsAvailableAndDefaultsToFullBestVersion() {
     let media = MediaInfo(tmdb_id: 12345, title: "航海王", type: "电视剧")
+    configureSubscriptionSnapshotAccess(fixtureClient)
     let viewModel = SubscribeSeasonViewModel(mediaInfo: media, apiService: fixtureClient)
     viewModel.isSeasonAvailabilityLoaded = true
 
@@ -2662,12 +3079,14 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
 
   func testPartialSeasonAvailabilityUsesBackendDefaultSubscribeMode() {
     let media = MediaInfo(tmdb_id: 12345, title: "航海王", type: "电视剧")
+    configureSubscriptionSnapshotAccess(fixtureClient)
     let viewModel = SubscribeSeasonViewModel(mediaInfo: media, apiService: fixtureClient)
     viewModel.isSeasonAvailabilityLoaded = true
     viewModel.seasonsNotExisted[2] = 1
 
     viewModel.prepareSubscription(seasonNumber: 2)
 
+    XCTAssertEqual(viewModel.sheetSubscribe?.season, 2)
     XCTAssertNil(viewModel.sheetSubscribe?.best_version)
     XCTAssertNil(viewModel.sheetSubscribe?.best_version_full)
   }
@@ -2684,6 +3103,68 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     XCTAssertTrue(MediaInfo(tmdb_id: 5, title: "未知", type: "未知").canDirectlySubscribe)
     XCTAssertTrue(MediaInfo(tmdb_id: 6, title: "无合集 ID 的系列", type: "系列").canDirectlySubscribe)
     XCTAssertFalse(MediaInfo(source: "musicbrainz", media_id: "mb-1", title: "专辑", type: "音乐").canDirectlySubscribe)
+  }
+
+  func testUnknownSeasonsCannotReadOrSubmitSpecialsActions() async throws {
+    let seasons = try JSONDecoder().decode([TmdbSeason].self,
+      from: Data(#"[{},{"season_number":null},{"season_number":-1}]"#.utf8))
+    for season in seasons {
+      for subscribed in [false, true] {
+        SubscribeSeasonContentView.performSeasonPrimaryAction(
+          season: season, isSubscribed: subscribed, onSeasonTap: nil,
+          showUnsubscribeConfirm: { XCTFail("未知季不能取消第 \($0) 季") },
+          prepareSubscription: { XCTFail("未知季不能订阅第 \($0) 季") })
+        await SubscribeSeasonViewModel.performSeasonPrimaryAction(
+          season: season, isSubscribed: subscribed,
+          refreshSubscribedState: { number in
+            XCTFail("未知季不能查询第 \(number) 季")
+            return subscribed
+          },
+          showUnsubscribeConfirm: { XCTFail("未知季不能取消第 \($0) 季") },
+          prepareSubscription: { XCTFail("未知季不能订阅第 \($0) 季") })
+      }
+    }
+  }
+
+  func testSeasonCardsKeepUnknownSeasonsReadOnlyAndSpecialsActionable() async throws {
+    configureSubscriptionSnapshotAccess(fixtureClient)
+    let seasons = try JSONDecoder().decode([TmdbSeason].self, from: Data(
+      #"[{"season_number":1},{"season_number":0},{},{"season_number":-1},{"season_number":null}]"#.utf8))
+    let model = SubscribeSeasonViewModel(
+      mediaInfo: MediaInfo(title: "分季", type: "电视剧", season_info: seasons), apiService: fixtureClient)
+    model.isSeasonAvailabilityLoaded = true
+    model.seasonsNotExisted = [0: 1, -1: 2]
+    model.seasonSubscriptions = [0: SeasonSubscriptionSummary(id: 8, season: 0, episodeGroup: nil)]
+    let view = SubscribeSeasonContentView(viewModel: model)
+    let cards = view.seasonCards(model.seasonInfos[...])
+    XCTAssertEqual(Set(cards.map(\.id)).count, seasons.count)
+    XCTAssertEqual(view.seasonCards(model.seasonInfos[2...]).map(\.id), Array(cards.dropFirst(2)).map(\.id))
+    let regular = try XCTUnwrap(cards.first { $0.season.season_number == 1 })
+    let specials = try XCTUnwrap(cards.first { $0.season.season_number == 0 })
+    XCTAssertEqual(view.seasonPanel(for: regular.season).action, .subscribe)
+    let panel = view.seasonPanel(for: specials.season)
+    XCTAssertEqual(panel.libraryStatus, "部分缺失")
+    XCTAssertEqual(panel.subscriptionBadge, "已订阅")
+    XCTAssertEqual(panel.action, .unsubscribe)
+
+    await SubscribeSeasonViewModel.performSeasonPrimaryAction(
+      season: specials.season, isSubscribed: true,
+      refreshSubscribedState: { model.isSeasonSubscribed($0) },
+      showUnsubscribeConfirm: { model.requestUnsubscribe(season: $0) },
+      prepareSubscription: { _ in XCTFail("已有特别篇订阅") })
+    XCTAssertEqual(model.showUnsubscribeConfirm?.id, 8)
+    model.seasonSubscriptions[0] = SeasonSubscriptionSummary(id: 9, season: 0, episodeGroup: nil, trialState: .active)
+    XCTAssertEqual(view.seasonPanel(for: specials.season).subscriptionBadge, "试看中")
+    for card in cards where (card.season.season_number ?? -1) < 0 {
+      XCTAssertEqual(view.seasonPanel(for: card.season), .init(), "未知季不借用入库状态、试看或订阅操作")
+    }
+    model.seasonSubscriptions = [:]
+    await SubscribeSeasonViewModel.performSeasonPrimaryAction(
+      season: specials.season, isSubscribed: false,
+      refreshSubscribedState: { model.isSeasonSubscribed($0) },
+      showUnsubscribeConfirm: { _ in XCTFail("特别篇没有订阅") },
+      prepareSubscription: { model.prepareSubscription(seasonNumber: $0) })
+    XCTAssertEqual(model.sheetSubscribe?.season, 0)
   }
 
   func testSeasonPrimaryActionSubscribesSeasonWhenNavigationHandlerIsProvided() throws {
@@ -2732,7 +3213,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     var unsubscribedSeason: Int?
     var preparedSeason: Int?
 
-    await SubscribeSeasonContentView.performSeasonPrimaryAction(
+    await SubscribeSeasonViewModel.performSeasonPrimaryAction(
       season: season,
       isSubscribed: true,
       refreshSubscribedState: { seasonNumber in
@@ -2756,7 +3237,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     var unsubscribedSeason: Int?
     var preparedSeason: Int?
 
-    await SubscribeSeasonContentView.performSeasonPrimaryAction(
+    await SubscribeSeasonViewModel.performSeasonPrimaryAction(
       season: season,
       isSubscribed: true,
       refreshSubscribedState: { seasonNumber in
@@ -2780,7 +3261,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     var unsubscribedSeason: Int?
     var preparedSeason: Int?
 
-    await SubscribeSeasonContentView.performSeasonPrimaryAction(
+    await SubscribeSeasonViewModel.performSeasonPrimaryAction(
       season: season,
       isSubscribed: false,
       refreshSubscribedState: { seasonNumber in
@@ -2804,7 +3285,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     var unsubscribedSeason: Int?
     var preparedSeason: Int?
 
-    await SubscribeSeasonContentView.performSeasonPrimaryAction(
+    await SubscribeSeasonViewModel.performSeasonPrimaryAction(
       season: season,
       isSubscribed: false,
       refreshSubscribedState: { seasonNumber in
@@ -2826,7 +3307,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     var unsubscribedSeason: Int?
     var preparedSeason: Int?
 
-    await SubscribeSeasonContentView.performSeasonPrimaryAction(
+    await SubscribeSeasonViewModel.performSeasonPrimaryAction(
       season: season,
       isSubscribed: false,
       refreshSubscribedState: { seasonNumber in
@@ -2951,7 +3432,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
   }
 
   private func waitUntil(
-    timeout: TimeInterval = 1,
+    timeout: TimeInterval = 1, file: StaticString = #filePath, line: UInt = #line,
     condition: @escaping () -> Bool
   ) async throws {
     let deadline = Date().addingTimeInterval(timeout)
@@ -2961,7 +3442,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
       }
       try await Task.sleep(nanoseconds: 20_000_000)
     }
-    XCTFail("Condition was not satisfied before timeout")
+    XCTFail("Condition was not satisfied before timeout", file: file, line: line)
   }
 
   @MainActor
@@ -2999,6 +3480,36 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
       user_name: userName,
       avatar: nil
     )
+  }
+}
+
+/// 只取当前焦点按钮的 SwiftUI 原生动作，测试不构造订阅草稿，也不直接改写表单来打开它。
+@MainActor
+private final class DetailButtonProbe {
+  nonisolated deinit {}
+  var press: (() -> Void)?
+}
+
+private struct DetailPressStyle: PrimitiveButtonStyle {
+  let probe: DetailButtonProbe
+
+  func makeBody(configuration: Configuration) -> some View {
+    Target(configuration: configuration, probe: probe)
+  }
+
+  private struct Target: View {
+    let configuration: PrimitiveButtonStyleConfiguration
+    let probe: DetailButtonProbe
+    @FocusState private var focused: Bool
+
+    var body: some View {
+      Button(configuration)
+        .buttonStyle(.automatic)
+        .focused($focused)
+        .onChange(of: focused, initial: true) { _, value in
+          if value { probe.press = { configuration.trigger() } }
+        }
+    }
   }
 }
 
@@ -3327,6 +3838,10 @@ private actor SubscriptionSnapshotURLProtocolStub {
       throw URLError(.badServerResponse)
     }
 
+    if path == "/api/v1/tmdb/23/1" || path == "/api/v1/tmdb/1234/3" {
+      let episodes = (1...8).map { #"{"episode_number":\#($0),"name":"第\#($0)集"}"# }
+      return try jsonResponse("[" + episodes.joined(separator: ",") + "]")
+    }
     if path.hasPrefix("/api/v1/media/groups/") {
       if let episodeGroupsGate {
         await episodeGroupsGate.wait()

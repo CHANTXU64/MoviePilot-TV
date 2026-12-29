@@ -147,7 +147,7 @@ struct HomeView: View {
         libraryRows.setNeedsReload()
         await viewModel.loadData()
 
-        guard !Task.isCancelled, viewModel.canReadMediaRows else { return }
+        guard !Task.isCancelled, viewModel.canReadMediaRows, viewModel.mediaRowScope.canReadLatest else { return }
         #if TESTING
           pollingChangedForTesting?(viewModel, true)
           defer { pollingChangedForTesting?(viewModel, false) }
@@ -254,10 +254,12 @@ struct HomeView: View {
   private struct LibraryListLoad: Equatable {
     let servers: [MediaLibraryServer]
     let retries: Int
+    let editingSessionID: Int
   }
 
   private var libraryListLoad: LibraryListLoad? {
-    isSelected ? LibraryListLoad(servers: viewModel.mediaLibraryServers, retries: libraryListRetries) : nil
+    isSelected ? LibraryListLoad(
+      servers: viewModel.mediaLibraryServers, retries: libraryListRetries, editingSessionID: libraryList.editingSessionID) : nil
   }
 
   // MARK: - 动作

@@ -4,6 +4,7 @@ import fcntl
 import importlib.util
 import json
 import os
+import platform
 import re
 from pathlib import Path
 import shutil
@@ -91,10 +92,13 @@ if tool == "xcrun":
             if mode == "ambiguous_create_output":
                 matches.append(dict(listed, udid="bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"))
         print(json.dumps({"devices": groups}))
-    elif args[:2] in (["simctl", "shutdown"], ["simctl", "delete"]):
+    elif args[0] == "simctl" and args[1] in ("bootstatus", "get_app_container", "uninstall", "keychain",
+                                             "shutdown", "delete"):
         known = {device["udid"] for device in load_devices()}
         if args[2] not in known:
             raise SystemExit("Unexpected simulator operation: " + str(args))
+        if args[1] == "bootstatus" and mode == "boot_failure":
+            sys.exit(1)
         if args[1] == "delete" and os.environ.get("TVOS_RUNNER_TEST_DELETE_FAILURE"):
             (root / "delete-failed").touch()
             sys.exit(1)
@@ -102,7 +106,7 @@ if tool == "xcrun":
         raise SystemExit("Unexpected simulator operation: " + str(args))
 elif tool == "xcodebuild":
     current_runtime = ""
-    if "-destination" in args:
+    if "-destination" in args and "generic/platform=tvOS Simulator" not in args:
         udid = args[args.index("-destination") + 1].split("id=")[1]
         matches = [device["runtime"] for device in load_devices() if device["udid"] == udid]
         current_runtime = matches[0] if matches else ""
@@ -191,8 +195,11 @@ class TestTVOSRunnerTests(unittest.TestCase):
             path = self.root / tool
             path.write_text(COMMAND)
             path.chmod(0o755)
-        self.environment = dict(os.environ, TVOS_RUNNER_TEST_DIR=str(self.root),
+        self.lock_dir = self.root / "home/Library/Caches/org.chantxu.MoviePilot-TV.test-tvos"
+        self.environment = dict(os.environ, TVOS_RUNNER_TEST_DIR=str(self.root), HOME=str(self.root / "home"),
                                 PATH=str(self.root) + os.pathsep + os.environ["PATH"], TMPDIR=str(self.root))
+        self.environment.pop("CI", None)
+        self.environment.pop("XCODE_XCCONFIG_FILE", None)
         # A user's persistent state must survive every run, including failure and cancellation.
         self.sentinel = self.root / "daily-simulator-data"
         self.sentinel.write_text("saved session and password")
@@ -207,6 +214,29 @@ class TestTVOSRunnerTests(unittest.TestCase):
         full_args = ["--full"] if full and "--only-testing" not in arguments else []
         return subprocess.run([sys.executable, str(self.script), *runtime_args, *full_args, *arguments], env=self.environment,
                               capture_output=True, text=True, timeout=20)
+
+    def start_runner(self, name, *arguments, script=None, **environment):
+        log = self.root / (name + ".log")
+        with log.open("w") as output:
+            process = subprocess.Popen([sys.executable, str(script or self.script), *arguments],
+                                       env=dict(self.environment, **environment),
+                                       stdout=output, stderr=subprocess.STDOUT)
+
+        def stop():
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=15)
+
+        self.addCleanup(stop)
+        return process, log
+
+    def wait_for_output(self, path, text, count=1):
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            if path.exists() and path.read_text().count(text) >= count:
+                return
+            time.sleep(0.02)
+        self.fail(f"Missing {text!r} in {path}: {path.read_text() if path.exists() else ''}")
 
     def assert_owned_cleanup(self):
         mutations = [call["args"] for call in self.calls()
@@ -248,10 +278,12 @@ class TestTVOSRunnerTests(unittest.TestCase):
         excluded = subprocess.run(["xattr", "-p", "com.apple.metadata:com_apple_backup_excludeItem", str(cache)],
                                   capture_output=True, text=True)
         self.assertEqual(excluded.returncode, 0, "the rebuildable cache is kept out of Time Machine backups")
-        creates = [call["args"] for call in self.calls() if call["args"][:2] == ["simctl", "create"]]
-        self.assertEqual(len(creates), 1)
-        self.assertTrue(creates[0][4].endswith("tvOS-28-0"))
-        self.assert_owned_cleanup()
+        self.assertEqual(builds[0][builds[0].index("-destination") + 1], "generic/platform=tvOS Simulator")
+        self.assertIn(f"ARCHS={platform.machine()}", builds[0])
+        self.assertIn("ONLY_ACTIVE_ARCH=YES", builds[0])
+        self.assertNotIn("SWIFT_OPTIMIZATION_LEVEL=-Onone", builds[0])
+        self.assertEqual([call["args"][:2] for call in self.calls() if call["tool"] == "xcrun"],
+                         [["simctl", "list"]])
 
     def test_targeted_tests_use_one_runtime_and_do_not_build_debug(self):
         result = self.run_script("success", "--only-testing", "MoviePilot-TV-Tests/TestIsolationTests", matrix=True, full=False)
@@ -260,10 +292,46 @@ class TestTVOSRunnerTests(unittest.TestCase):
         self.assertEqual([args[0] for args in builds], ["build-for-testing", "test-without-building"])
         self.assertIn("-only-testing:MoviePilot-TV-Tests/TestIsolationTests", builds[1])
         self.assertTrue(all("Testing" in args for args in builds))
+        self.assertIn("generic/platform=tvOS Simulator", builds[0])
+        self.assertIn(f"platform=tvOS Simulator,id={OWNED_DEVICE}", builds[1])
+        for args in builds:
+            self.assertIn("SWIFT_OPTIMIZATION_LEVEL=-Onone", args)
+            self.assertIn("SWIFT_COMPILATION_MODE=singlefile", args)
         # Testing keeps the plain per-version directory, whose SourcePackages the Debug build points at.
         self.assertTrue(all(Path(args[args.index("-derivedDataPath") + 1]).name == "tvos-28.0" for args in builds))
         self.assertTrue(all("-clonedSourcePackagesDirPath" not in args for args in builds))
-        self.assert_owned_cleanup()
+        result = self.run_script("success", "--only-testing", "Suite", matrix=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [call["args"] for call in self.calls() if call["tool"] == "xcrun"]
+        self.assertEqual(sum(args[1] == "create" for args in calls), 1)
+        self.assertEqual(calls.count(["simctl", "bootstatus", OWNED_DEVICE, "-b"]), 2)
+        self.assertIn(["simctl", "uninstall", OWNED_DEVICE, "org.chantxu.MoviePilot-TV.Testing"], calls)
+        self.assertIn(["simctl", "keychain", OWNED_DEVICE, "reset"], calls)
+        self.assertFalse(any(args[1] in ("shutdown", "delete", "erase") for args in calls))
+
+    def test_failed_boot_replaces_only_the_failed_daily_device_on_next_run(self):
+        result = self.run_script("boot_failure", "--only-testing", "Suite")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any("test-without-building" in call["args"] for call in self.calls()))
+        result = self.run_script("success", "--only-testing", "Suite")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deletes = [c["args"] for c in self.calls() if c["args"][:2] == ["simctl", "delete"]]
+        self.assertEqual(deletes, [["simctl", "delete", OWNED_DEVICE]])
+
+    def assert_no_swift_overrides(self):
+        for call in self.calls():
+            if call["tool"] == "xcodebuild":
+                self.assertFalse(any(arg.startswith(("SWIFT_OPTIMIZATION_LEVEL=", "SWIFT_COMPILATION_MODE="))
+                                     for arg in call["args"]))
+
+    def test_targeted_ci_and_custom_config_preserve_build_settings(self):
+        for key in ("CI", "XCODE_XCCONFIG_FILE"):
+            with self.subTest(key=key):
+                self.environment[key] = "1"
+                result = self.run_script("success", "--only-testing", "Suite")
+                self.environment.pop(key)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_no_swift_overrides()
 
     def top_shelf_test_classes(self):
         """MoviePilot-TV-Tests 里真实存在的 TopShelf* XCTestCase 类名。"""
@@ -411,6 +479,90 @@ class TestTVOSRunnerTests(unittest.TestCase):
         self.assertIn("构建目录正在使用", result.stderr)
         self.assertEqual(self.calls(), [])
 
+    def test_busy_default_directory_waits_then_reuses_the_same_cache(self):
+        cache = self.root / ".test-tvos-cache"
+        cache.mkdir()
+        with (cache / "DerivedData.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            runner, log = self.start_runner("retry", "--only-testing", "Suite/A", "--only-testing", "Suite/B")
+            self.wait_for_output(log, "等待复用构建目录")
+            self.assertEqual(self.calls(), [])
+        self.assertEqual(runner.wait(timeout=15), 0, log.read_text())
+        builds = [call["args"] for call in self.calls() if call["tool"] == "xcodebuild"]
+        self.assertEqual([args[0] for args in builds], ["build-for-testing", "test-without-building"])
+        for args in builds:
+            self.assertEqual(args[args.index("-derivedDataPath") + 1],
+                             str(cache.resolve() / "DerivedData/tvos-28.0"))
+        self.assertIn("-only-testing:Suite/A", builds[-1])
+        self.assertIn("-only-testing:Suite/B", builds[-1])
+        self.assertIn(f"platform=tvOS Simulator,id={OWNED_DEVICE}", builds[-1])
+
+    def test_parallel_builds_share_two_slots_with_standalone_copy_and_release_before_tests(self):
+        linked = self.root / "linked tree"
+        script = linked / "scripts/test-tvos.py"
+        script.parent.mkdir(parents=True)
+        shutil.copy(SCRIPT, script)
+
+        matrix, matrix_log = self.start_runner("matrix", "--full", "--parallel",
+                                               TVOS_RUNNER_TEST_SLOW_BUILD="1",
+                                               TVOS_RUNNER_TEST_BUILD_BARRIER="1")
+        self.wait_for_output(self.root / "build-arrived", "SimRuntime", count=2)
+        runner, log = self.start_runner("linked", "--only-testing", "Suite", script=script,
+                                        TMPDIR=str(linked), TVOS_RUNNER_TEST_MODE="interrupt")
+        self.wait_for_output(log, "等待编译名额")
+        self.assertFalse(any("build-for-testing" in call["args"] for call in self.calls()))
+        matrix.terminate()
+        self.assertEqual(matrix.wait(timeout=15), 130, matrix_log.read_text())
+        self.wait_for_output(log, "已取得编译名额")
+        self.wait_for_output(self.root / "calls.jsonl", "test-without-building")
+        testing = next(call["args"] for call in self.calls() if "build-for-testing" in call["args"])
+        self.assertEqual(testing[testing.index("-derivedDataPath") + 1],
+                         str(linked.resolve() / ".test-tvos-cache/DerivedData/tvos-28.0"))
+        # The isolated simulator still owns its cache, but both compile slots are free.
+        for slot in range(2):
+            with (self.lock_dir / f"compile-{slot}.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        runner.terminate()
+        self.assertEqual(runner.wait(timeout=15), 130, log.read_text())
+        self.assertEqual(len(self.assert_cleanup_pairs()), 2)
+
+    def test_cancel_parallel_waiters_cleans_devices_without_launching_builds(self):
+        self.lock_dir.mkdir(parents=True)
+        with (self.lock_dir / "compile-0.lock").open("a") as first, (self.lock_dir / "compile-1.lock").open("a") as second:
+            for lock in (first, second):
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            runner, log = self.start_runner("queued", "--full", "--skip-build", "--parallel",
+                                            "--derived-data-path", str(self.root / "custom"))
+            self.wait_for_output(log, "等待编译名额", count=2)
+            runner.terminate()
+            self.assertEqual(runner.wait(timeout=10), 130, log.read_text())
+        self.assertFalse(any(call["tool"] == "xcodebuild" for call in self.calls()))
+        self.assertEqual(len(self.assert_cleanup_pairs()), 2)
+
+    def test_five_daily_slots_allow_parallel_tests_and_sixth_waits_after_building(self):
+        self.lock_dir.mkdir(parents=True)
+        locks = []
+        for index in range(5):
+            lock = (self.lock_dir / f"test-{index}.lock").open("a")
+            self.addCleanup(lock.close)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            locks.append(lock)
+        with locks[4]:
+            with (self.lock_dir / "compile-0.lock").open("a") as build:
+                fcntl.flock(build, fcntl.LOCK_EX)
+                runner, log = self.start_runner("daily", "--only-testing", "Suite")
+                self.wait_for_output(log, "等待测试名额")
+                self.assertEqual([call["args"][0] for call in self.calls() if call["tool"] == "xcodebuild"],
+                                 ["build-for-testing"])
+                self.assertFalse(any(c["args"][:2] == ["simctl", "create"] for c in self.calls()))
+                with (self.lock_dir / "compile-1.lock").open("a") as second:
+                    fcntl.flock(second, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertEqual(runner.wait(timeout=15), 0, log.read_text())
+        self.assertEqual([call["args"][0] for call in self.calls() if call["tool"] == "xcodebuild"],
+                         ["build-for-testing", "test-without-building"])
+        create = next(c["args"] for c in self.calls() if c["args"][:2] == ["simctl", "create"])
+        self.assertTrue(create[2].startswith("MoviePilot-TV Daily 5 "))
+
     def test_skip_build_cannot_implicitly_start_full_tests(self):
         result = self.run_script("success", "--skip-build", full=False)
         self.assertEqual(result.returncode, 2)
@@ -427,6 +579,7 @@ class TestTVOSRunnerTests(unittest.TestCase):
     def test_success_builds_debug_and_tests_isolated_configuration(self):
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_no_swift_overrides()
         builds = [call["args"] for call in self.calls() if call["tool"] == "xcodebuild"]
         self.assertIn("-resolvePackageDependencies", builds[0])
         self.assertIn("Debug", builds[1])
@@ -634,6 +787,7 @@ class TestTVOSRunnerTests(unittest.TestCase):
         result = self.run_script("success", "--include-backend-tests",
                                  "--only-testing", "MoviePilot-TV-Tests/BackendCompatibilityReadOnlyTests")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_no_swift_overrides()
         test = next(call for call in self.calls() if call["tool"] == "xcodebuild" and "test-without-building" in call["args"])
         self.assertEqual(test["test_environment"]["TEST_RUNNER_MOVIEPILOT_COMPAT_ENV_FILE"],
                          "/tmp/config with spaces.env")

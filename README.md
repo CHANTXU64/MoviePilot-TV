@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="https://github.com/CHANTXU64/MoviePilot-TV/releases"><img src="https://img.shields.io/badge/Release-v0.100.2-blue?style=flat-square" alt="release"></a>
-  <a href="https://github.com/jxxghp/MoviePilot"><img src="https://img.shields.io/badge/MoviePilot-v3.3.9-darkviolet?style=flat-square" alt="MoviePilot Backend Version"></a>
+  <a href="https://github.com/jxxghp/MoviePilot"><img src="https://img.shields.io/badge/MoviePilot-v3.4.0-darkviolet?style=flat-square" alt="MoviePilot Backend Version"></a>
   <img src="https://img.shields.io/badge/platform-tvOS_18%2B-lightgrey.svg" alt="Platform">
   <a href="#协议声明"><img src="https://img.shields.io/badge/license-CC0--1.0_%2B_MPL--2.0-blue.svg?style=flat-square" alt="License: CC0-1.0 + MPL-2.0"></a>
 </p>
@@ -36,20 +36,22 @@
 ## ⚠️ 兼容性与已知问题
 
 - **tvOS 版本**: 支持 **tvOS 18.4+**。本项目主要在 **tvOS 26.0+** 环境下开发，建议使用最新的 tvOS 系统获得最佳体验。
-- **MoviePilot 版本**: 最低兼容 MoviePilot **v2.15.6**，具体见[已验证的兼容版本](docs/backend-version-records.json)。
+- **MoviePilot 版本**: 最低兼容 MoviePilot **v2.15.6**，本分支已适配到 **v3.4.0**。具体版本请查阅[已验证的兼容版本](docs/backend-version-records.json)。
+- **MoviePilot Lite**　已适配 **v3.4.0**。按原有方式登录，设置页会显示 `Lite v3.4.0`。可使用已配置的外部媒体服务器。Lite 不提供内置本地媒体库和 AI 重新整理。
+- **更新提醒**　如果当前连接的 MoviePilot 与这版 TV 已确认不兼容，且有新版 TV 可下载，App 会提醒你在原安装渠道查看更新。若新版也已确认不兼容，App 不会推荐它。点「知道了」可以继续使用。仅超出已验证范围时，可在设置页查看兼容风险。
 - **应用内播放**: 需要先在 MoviePilot 中配置好媒体服务器，其中 Emby 服务器要能被 Apple TV 访问到。管理员账号播放 Emby 需要 MoviePilot **v3.2.6 或更高版本**，播放 Plex 或使用普通账号播放需要 **v3.3.2 或更高版本**。
+- **MoviePilot 本地媒体库**　从 MoviePilot 标准版 **v3.4.0** 起，普通账号可在已获授权的分库中播放设备支持的原画。暂不保存本地库观看进度，也不支持转码版本。管理员账号的媒体服务器列表暂不显示本地库。
 - **Plex 观看进度**: 要保存 Plex 的观看进度，请在 MoviePilot 网页「个人信息 → 账号绑定」里点「绑定媒体服务器账号」。在 MoviePilot 里配置服务器时填的 X-Plex-Token 不算绑定。
 - **兼容原则**: TV 端以 MoviePilot Web 前端和 MoviePilot 后端当前行为为准，通常不会额外兜底修复。
 - **账号登录**: **不支持**已开启双因素认证 (MFA/2FA) 的账号，请在关闭双因素认证后再登录。
 
 ### 应用内播放选项
 
-在「设置 → 播放设置」中调整，下一次载入影片时生效。
+在「设置 → 播放」中调整，下一次载入影片时生效。
 
-- **快速起播和续播**默认开启。播放器会尝试提前结束缓冲，并缩小续播时的首次视频请求。部分服务器会因此多一次请求，感觉变慢或容易卡顿时可以关掉。
+- **快速起播和续播**在「设置 → 关于 → 高级」中，默认开启。播放器会尝试提前结束缓冲，并缩小续播时的首次视频请求。部分服务器会因此多一次请求，感觉变慢或容易卡顿时可以关掉。
 - **Anime4K 动画超分**默认关闭。支持超分的设备可选修复线条、柔和修复、降噪或仅放大，再选小、中、大模型。开启后会优先用于符合条件的 1080P 及以下 SDR 视频，真人影片也会受影响。
 - **超分时优先保留全景声**默认关闭。开启后，若超分会损失起播音轨中的杜比数字增强版全景声，播放器会为这次播放跳过超分。中途换轨不会重新判断。
-- **TrueHD 直通（实验）**默认关闭，仅供 Apple TV 通过 HDMI 直连支持 TrueHD 的功放试用。请先调低音量，关闭 Apple TV 的连续音频连接和导航音效。不兼容的设备可能产生强烈噪声或无声，切换音响前请关闭直通。直通时画面也会切换播放路径，换集可能短暂黑屏。该路径的杜比视界画面尚未在杜比视界电视上实测。
 
 ## 安装指南
 
@@ -84,8 +86,6 @@ https://testflight.apple.com/join/UK3qEnVU
 > 不保证长期更新、持续可用或与最新源码版本保持一致；测试名额、构建有效期及后续维护均由提供者决定。
 
 ### 方式三：通过 Xcode 源码构建
-
-> 默认配置供侧载使用。准备 TestFlight 或 App Store 版本时，请按[苹果渠道构建检查](docs/signing-and-packaging.md#苹果渠道构建检查)移除 TrueHD 直通所需的非公开系统属性并重新归档。仅关闭应用内开关仍会编入该代码。
 
 #### 准备工作
 
@@ -134,7 +134,7 @@ UI 预览测试请切到 `ai/ui-preview-mode` 分支，该分支不计划合并�
 
 本项目原创代码基于 **[CC0 1.0 Universal](LICENSE)** 协议发布（公有领域）。可自由复制、修改、发布和商业使用。
 
-播放界面的部分代码改自 [Swiftfin](https://github.com/jellyfin/Swiftfin)，这些文件按 MPL-2.0 提供。应用还内置了播放内核 [AetherEngine](https://github.com/superuser404notfound/AetherEngine)、FFmpeg 等第三方组件，各自遵循原有许可，完整列表和许可原文见应用内「设置 → 第三方软件许可」。
+播放界面的部分代码改自 [Swiftfin](https://github.com/jellyfin/Swiftfin)，这些文件按 MPL-2.0 提供。应用还内置了播放内核 [AetherEngine](https://github.com/superuser404notfound/AetherEngine)、FFmpeg 等第三方组件，各自遵循原有许可，完整列表和许可原文见应用内「设置 → 关于 → 第三方软件许可」。
 
 两类文件在仓库里并存，仓库整体不能按其中一种协议理解：改自 Swiftfin 的文件在头部标注了 MPL-2.0，其余本项目原创代码（未标注的文件）适用根目录的 CC0 1.0 Universal。
 

@@ -15,6 +15,7 @@ enum PermissionFeature: String, CaseIterable {
   case movie = "subscribe.movie"
   case tv = "subscribe.tv"
   case share = "subscribe.share"
+  case calendar = "subscribe.calendar"
   case downloading = "manage.downloading"
   case history = "manage.history"
   case fileManager = "manage.filemanager"

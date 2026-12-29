@@ -13,6 +13,27 @@
 
 ## 待评估功能
 
+### 订阅活动中的优先级规则明细
+
+- MoviePilot `v3.4.0`（后端 `60cc752`、Web `0b98c833`）为被排除的资源增加 `details.resources[].priority_levels`。TV 的「最近活动」已有整体原因和数量，可在状态面板按资源展开档位、表达式和未命中原因，方便查清为什么没下载。
+- Lite `lite-v3.4.0`（后端 `89349437`、Web `3ad9712b`）同样提供明细。仅在 `>= v3.4.0` 且确实返回明细时显示。历史记录用当时的表达式，不能拿现在的规则解释旧结果。缺少明细时保留原摘要。
+
+### 本地媒体库的展示、搜索和续播
+
+- 仅评估标准版。Lite `lite-v3.4.0` 没有内置本地媒体库、索引、壁纸或兼容转码服务。不能只看相同的数字版本开启这些入口。
+
+- MoviePilot `v3.4.0`（后端 `5c492a3`、`6136ccc`、`e6aecc7`、`81cd712`、`9ed2dc8`，Web `4c8fd04e`、`e768c1c3`、`21f4a254`）新增成员授权的本地分库。TV 的普通账号可从 `/mediaserver/clients` 取得该库，沿用分库浏览和原画播放。管理员的外部服务器配置不包含这条虚拟记录。以下扩展只在 `>= v3.4.0` 且当前成员可见时评估。
+- 管理员可按成员目录补入本地库，不能把虚拟条目写回服务器配置。可在分库卡片区分 `index_state` 的首次建库和离线。搜索和详情保留合并作品的具体分库、版本与分集编号，识别重复片源时仍按当前成员的可见范围选片。
+- 可在播放时按本地库成员保存进度，退出后刷新继续观看。仅适用于 `MoviePilot Local` 的本地 `userdata`，按实际条目、片源、服务端会话和序号发送，核对 `reported`。整季或整剧标记已看需确认影响的可见集数。不能给外部服务器的 `userdata` 开启同样的写回。
+- 可在拖动时使用 `preview_only` 采样图。原画无法直放时再评估 `compatible_source_id`、SMB 转码和烧录字幕，需先解决受保护 HLS 分段鉴权。不得把凭据传给外站。
+- 成员壁纸可从 `/mediaserver/wallpapers` 读取，适合已登录的媒体库背景。响应要求 `private, no-store`，不能在登录页或其他账号下复用。
+- 本地音乐可单独评估专辑、曲目和迷你播放器。用 `artist`、`album`、`disc_number` 和 `track_number` 排列曲目，歌词带所选片源，不能把音频混进影视播放队列。
+
+### 删除外部媒体库条目
+
+- MoviePilot `v3.4.0`（后端 `335a9e7`）和 Lite `lite-v3.4.0`（后端 `1ae2e77b`）新增 `POST /mediaserver/delete`。TV 目前只能管理下载和整理记录，可评估在条目详情中清理错误版本。删除会影响媒体服务器及其他成员，需明确显示服务器、条目和影响范围，单独确认。
+- 仅在 `>= v3.4.0` 评估，排除只读本地库。普通用户需要有删除权的个人绑定，管理员无绑定时后端可能使用配置凭据。必须核对 `success` 与 `data` 均为真，结果不明时不自动重发。
+
 ### 单集试看区分本次提交和已有下载
 
 - 来源见 MoviePilot 后端 `v3.3.5` [#7892](https://github.com/jxxghp/MoviePilot/pull/7892)。自动整理会保留下载用户名，供入库通知使用。TV 能读到的 `/history/download` 可选字段 `username` 在试看支持的最低版本 `v3.2.10` 已有。整理队列和整理历史仍未返回下载用户。
@@ -29,17 +50,11 @@
   - 是否增加限速、标签、后缀等高级操作。
   - 是否保持 TV 下载页轻量，避免变成完整下载器管理后台。
 
-### 媒体卡片状态批量查询
+### 媒体卡片的订阅状态
 
-- 来源：MoviePilot Backend `v3.2.1` 新增 `POST /media/status`（单次最多 50 项，按输入顺序返回 `item_id`、`subscribed` 和同来源各季订阅模式）；`v3.3.1` 起该端点对非 TMDB 来源会用已有 TMDB 关系回查本地媒体库（`b1bacd883`）。配套 Web `v3.2.2` 用它把媒体详情页和首页/探索页卡片的入库与订阅状态合并成一次请求，并在 `v3.2.1` 以下回退旧的 `/mediaserver/exists` + `/subscribe/media/{media_id}`。`v3.3.8`（`809de6b55`、`7017dc05c`）改为一次读出整批卡片需要的媒体库和订阅记录再逐项匹配，普通用户仍只能查到自己的订阅；豆瓣、Bangumi 等条目对应哪个 TMDB 条目，只用 MoviePilot 本机已缓存的对应关系，不再联网查询。配套 Web 同步改为多批并发、独立超时和失败重试。
-- 当前判断：不属于兼容必修，暂时不跟进。TV 端目前只在媒体详情页查询状态，且只对电影发 `/mediaserver/exists`；详情页主体 `/media/{id}` 和应用内头像、订阅列表、分季页都走其他请求，改为批量接口最多只是把两个后台并行请求合成一个，每页省一次 DB 往返，用户可见的首屏速度、加载遮罩和按钮文案都没有变化。TV 的媒体卡片、媒体网格和首页目前不展示订阅或入库角标，不存在 Web 那种“每屏几十张卡片各查两次状态”的场景。
-- 可评估方向：
-  - 触发条件：TV 端决定在媒体卡片或分季页展示订阅/入库角标，或详情页 `/media/{id}` 不再返回订阅相关字段、迫使客户端拆出状态查询时，再重新评估。
-  - 新接口只查本地数据库、不访问外部媒体服务器，与现有 `/mediaserver/exists` 的口径不同；切换前必须确认两条路径在“已入库/未入库/查询失败”三种结果上一致，不一致就保留旧路径。
-  - 它返回的 `seasons` 只有季号与洗版模式、没有订阅记录 ID，不能替代分季页依赖的 `/subscribe/` 快照，也不能替代取消订阅前的严格身份确认；迁移只应覆盖“是否已订阅/是否已入库”这类布尔状态读取。
-  - 这是 `v3.2.1` 起才成立的新行为，必须按后端版本做 `>= v3.2.1` 门禁：低于该版本、版本读不出或无法解析时走现有请求，未登记的更高版本（含热修复）可以启用。
-  - 接口对 `media_source` / `media_id` 要求成对提供，单边身份或 `media_id` 为 `0` 会 422；豆瓣、Bangumi 来源识别出 TMDB ID 后的补查仍需等第一次结果返回后再发，不能合并进同一批。
-  - `v3.3.8` 起该接口不再联网查询跨来源对应关系，本机没有缓存时，非 TMDB 条目可能显示为未入库或未订阅；整部剧的对应关系可以用来匹配具体某一季的卡片。
+- MoviePilot 后端从 `v3.2.1` 起提供 `POST /media/status`，配套 Web `v3.2.2` 已用它查询卡片的入库和订阅状态。TV 已使用批量查询显示入库角标，并在详情页复用入库结果。批量结果从 `v3.2.8` 起才带所属服务器名。
+- 后续如需在普通影视卡片上区分已订阅的作品，可评估复用同批返回的 `subscribed` 和 `seasons`。应先确认角标与评分、入库标记能否放在同一张海报上，并验证订阅变更、用户权限、跨来源映射和季号变化后的刷新行为。
+- `seasons` 只包含季号与洗版模式，缺少订阅记录 ID。取消和编辑订阅仍需核实具体记录。`v3.3.8` 起批量查询只用本机已缓存的跨来源关系，尚未匹配 TMDB 的来源条目可能缺少订阅状态。
 
 ### 搜索筛选新增“源”与“字幕（中字/特效）”维度
 
@@ -63,15 +78,6 @@
   - 规则级提示可用 `rule_ids` 指到具体的自定义过滤规则：该字段 `v3.2.6` 起才有，展示规则 ID 或「去规则组查看」这类跳转提示时按 `>= v3.2.6` 门禁，低于该版本或字段缺失时只显示 `rule_group` 与原因文本，不能把空数组当成「规则不存在」。
   - 若同时评估「继续上次搜索」：`/search/last/context` 现在按登录用户隔离，TV 必须同时处理登录身份切换后的上下文隔离，不能跨账号复用同一份上次搜索结果。
 
-### 订阅执行状态与最近搜索状态
-
-- 来源：MoviePilot Backend `v3.2.4` 给 `SubscriptionExecutionStatus` 新增 `submitted_count`（`int = 0`，「本次任务已添加的下载数量」，用于区分「已添加下载」与「暂无资源」）；配套 Web `v3.2.4` 在订阅卡片上显示可操作的搜索状态（`226dd892 fix(subscribe): show actionable search status on subscription cards`，即 #904）。
-- 当前判断：不属于兼容必修。TV 的 `Subscribe` 模型只解码订阅记录本体，完全不读 `execution_status`（Swift 源码中没有该字段引用，只有写回测试夹具里作为 `null` 出现），订阅列表目前只显示订阅状态与进度，用户看不出「刚搜过但没有资源」「站点还在等待」「已提交下载 N 个」的区别。
-- 可评估方向：
-  - 在订阅卡片或订阅详情展示最近一次执行结果：状态（等待中/执行中/失败）、已提交下载数量、上次搜索时间与错误摘要；Web 的三种状态文案可作为对照。
-  - `submitted_count` 只在 `v3.2.4` 起存在，旧后端会缺该字段或返回默认 0；「已添加下载 N 个」必须按后端版本做 `>= v3.2.4` 门禁，低版本或版本读不出时不展示该行，不能把默认 0 当成「暂无资源」。「上次执行时间/错误」等既有字段可评估放宽到更低版本，但要先确认旧后端字段完整。
-  - `execution_status` 是后端自动调度的执行快照，不是订阅记录本身：展示时要区分「等待下次执行/正在执行/执行失败」，不要把状态文案写回订阅，也不要据此触发新的搜索或取消。
-
 ### 订阅日历与特殊季显示
 
 - 来源：Web 在订阅日历、特殊季标签、订阅进度展示上有持续优化；`v3.2.12` 给 `CalendarSubscription` 增加可选 `start_episode`，并把 `completed_episode` 的派生计算改为把起始集之前的集数视为无需下载，不再重复计入缺集（同时影响订阅列表和 `/subscribe/calendar` 的响应值）。`v3.3.6`（`a3b643811`）把 `/subscribe/calendar` 的电影日期改为优先取 TMDB `release_dates` 中 `type=4` 的数字发行日、缺失才回退 `release_date`，响应字段和类型不变。
@@ -83,12 +89,12 @@
 ### 媒体服务器流式播放与搜索
 
 - 来源：MoviePilot Backend `v3.2.7` 新增 `POST /mediaserver/stream-ticket`、`GET /mediaserver/search`、`GET /mediaserver/stream-info`、`POST /mediaserver/stream-info/music`、`GET /mediaserver/stream`、`/stream-subtitle`、`/stream-lyrics` 与 `/mediaserver/episodes*`；`v3.2.8` 的原生流改为优先代理媒体服务器上游，并新增 `GET /mediaserver/episode-metadata`（Web 媒体库搜索的选集弹层使用）；`v3.2.10` 又新增 `GET /mediaserver/browse`、`/filters`、`/detail`、`/seasons`、`/season-episodes` 和 `POST /mediaserver/progress`，并扩展 `/mediaserver/search` 的媒体类型、服务器和媒体库过滤；`v3.2.13` 给 `stream-info` 增加无凭据 STRM 直链 `strm_url` 和媒体源 `direct_url`；`v3.2.14` 新增 `/mediaserver/account-bindings`，`stream-info` 增加播放路由、播放会话和进度同步字段，`/stream` 接受 HEAD，`/progress` 增加会话事件；`v3.3.6`（`89749914e`）新增 `GET /mediaserver/browse/index` 全库名称首字母索引，并给 `MediaServerBrowsePage` 增加可选 `next_start_index`。
-- 当前判断：`library`、`browse`、`filters` 已接入（媒体库页的库卡片、每个库的行和浏览页，`>= v3.2.10`），其余仍不跟进。TV 播放器直连 Emby/Jellyfin/Plex，不经过后端的原生流代理，`/mediaserver/stream*` 对其没有收益；`v3.2.14` 的账号绑定和实时会话同步同样服务于 MP 代理播放，TV 没有对应需求。`episode-metadata` 与 TV 已有的 TMDB 季集、媒体服务器集标识重叠，不构成兼容缺口。浏览页按下条目仍走「最近添加」同一套规则（TMDB 详情页，认不出时直接播放），没有另做媒体服务器条目的详情页，所以 `/mediaserver/search`、`/detail` 等入口没有必须补的场景。TV 现有 `/mediaserver/exists`、`/mediaserver/notexists`、`/mediaserver/latest`、`/mediaserver/playing` 和 `/mediaserver/play` 路径未受影响。
+- 当前判断：TV 已有分库浏览、服务器详情读取、经 MoviePilot 取流和部分服务器的进度上报。普通账号和管理员的可用路径见 README。仍可评估跨库搜索与浏览索引。
 - 可评估方向：
-  - 等上游接口和 Web 调用稳定后，再评估是否用 `/mediaserver/search` 跨服务器搜索、用 `/stream-info`/`/stream` 接入原生播放器，以及 `/mediaserver/episodes*` 是否能替代 TV 当前的季集标识计算。`episode-metadata` 只有在未来出现「媒体库搜索直接选集」的大屏入口时再评估，不单独立项。
-  - `v3.2.10` 的 `detail`/`seasons`/`season-episodes`/`progress` 属于该版本起的新行为，若未来接入必须按 `>= v3.2.10` 门禁；`strm_url`/`direct_url` 属于 `v3.2.13` 起的新行为，必须单独按 `>= v3.2.13` 门禁；`playback_routes`/`play_session_id`/`progress_sync_mode` 和 `/mediaserver/account-bindings` 属于 `v3.2.14` 起的新行为，若未来接入必须单独按 `>= v3.2.14` 门禁；现有 `stream*` 仍按 `>= v3.2.7`，`episode-metadata` 仍按 `>= v3.2.8`。低版本、版本读不出或无法解析时保留现有路径，不能把新增字段当必填。
+  - 可评估通过 `/mediaserver/search` 跨服务器搜索，保留服务器名和条目 ID；跨库搜索选集时再核对 `episode-metadata` 和已有集号映射。
+  - 仅当 `>= v3.2.10` 时使用扩展的类型、服务器和分库过滤。低版本没有这些过滤参数，不能把部分匹配当作全库唯一结果。
   - `v3.3.6` 的 `/mediaserver/browse/index` 是字母跳转入口，旧后端没有该路径（404），若未来接入必须按 `>= v3.3.6` 门禁；索引按登录账号隔离（响应 `Cache-Control: private, no-store`），TV 端要复用会话账号维度的缓存，不能跨账号共享。
-  - STRM 直链只作为现有播放器起播/直连优化的候选，不改变 TV 直连 Emby/Jellyfin/Plex 的主路径；媒体服务器条目的详情入口若要跟进，先评估它是否会与 TMDB 详情页重复。
+  - 本地分库权限、原画和兼容版本的差异见「本地媒体库的展示、搜索和续播」。
 
 ### 弹幕播放
 
@@ -103,7 +109,7 @@
 ### 媒体服务器条目的已播放状态
 
 - 来源：MoviePilot Backend `v3.2.16` 新增 `POST /mediaserver/played`（body 为 `server`/`item_id`/`played`，`extra="forbid"`，`item_id` 只接受字母、数字、下划线和连字符，需要当前用户已绑定有效的媒体服务器账号）；同一版本起 `/mediaserver/latest` 带 `played`、`unplayed_count`、`item_type`（`percent` 字段更早就有，但此前 `latest` 不返回）。v3.3.0 只是让端点内部按绑定账号的 `remote_user_id` 传参，请求字段仍是 `server`/`item_id`/`played`。
-- 当前判断：不属于兼容必修。TV 没有个人媒体服务器账号绑定流程，也未实现「标记已播放」入口；播放器直连 Emby/Jellyfin/Plex 上报进度，不走该接口。
+- 当前判断：TV 已有部分绑定账号播放结束后的自动已看上报，尚无手动切换已看状态的入口。外部服务器的个人绑定与 `v3.4.0` 本地库成员记录分开处理。
 - 可评估方向：
   - 只有绑定账号可用时才有意义：未绑定会返回 403，不能把 403 当成「已播放」，也不能因为一次失败就把入口置灰；绑定失效时的提示要与 Web 绑定弹窗口径一致。
   - 入口放在媒体详情页或播放器退出的操作行，用遥控器长按/菜单触发，不做列表级批量操作，避免误触把整季标记已看。
@@ -157,6 +163,29 @@
   - 必须按 `>= v3.3.9` 处理新行为版本门禁：低版本、版本读不出或无法解析时不显示入口；仅 `userStore.superUser`/`is_superuser` 为真时显示，非超管的 403 不能当成「暂无数据」。
   - 入口可见性以后端 `campaign.entry_visible` 和 `expires_at` 为准（Web `visibility.ts` 的 `ANNUAL_REPORT_EXPIRES_AT` 截至本地时间 2027-02-28 23:59:59），过期后不再展示，不要在 TV 端另算截止时间。
   - 数据来自新增的只读超管接口 `GET /api/v1/annual-report` 在服务端聚合后的脱敏结果（含整理/下载历史、订阅、媒体服务器、消息、插件、站点用户数据等，全部只读 `select`）；TV 只消费该接口返回的聚合，不需要直读底层数据或新增写接口，也不应写回订阅或触发任何搜索。站点用户数据仅在服务端经该接口读取，TV 自己的站点调用仍只有 `/site/`、`/site/rss`。
+
+### 媒体库条目收藏
+
+- MoviePilot `v3.4.0`（`335a9e7`）和 Lite `lite-v3.4.0`（`1ae2e77b`）在最近入库、继续观看和浏览卡片等列表增加可选 `favorite`。配套 Web 的本地库详情已能切换收藏，TV 暂无收藏标识。若跟进，可直接按卡片显示，未返回时保留未知，避免逐条查询。低版本继续按下述详情和列表接口评估。
+
+- 来源：MoviePilot Backend `v3.3.10`（`863dfcf1d` 新增 `POST /api/v1/mediaserver/favorite`、`GET /api/v1/mediaserver/favorites`、`GET /api/v1/mediaserver/favorites/status` 与 `MediaServerFavoriteRequest`，并在 `MediaServerItemDetail` 增加可选 `favorite`；`6f120b7ec`/`2233aa3a4`/`99a0f051a`/`557086d30` 为同批模块整理）。收藏存于独立表，按 MoviePilot 登录用户归属，`favorites` 返回与 `/mediaserver/latest` 同结构的 `MediaServerPlayItem` 卡片（带 `X-Result-Count`/`X-Page`/`X-Page-Size`），实时补齐海报与未看集数。配套 Web `v3.3.10` 的 `src/` 里还没有收藏入口，只有后端接口。
+- 当前判断：不属于兼容必修。TV 没有收藏入口，也不调用这三条接口。经 MoviePilot 播放时会读 `/mediaserver/detail`，但不解码新增的 `favorite`，不影响播放。
+- 可评估方向：
+  - 入口放在媒体库页的条目卡片（长按菜单），做“收藏/取消收藏”和“我的收藏”一行；收藏是跨服务器、跨条目的个人列表，和大屏“我的片单”场景契合。
+  - 必须按 `>= v3.3.10` 门禁：低版本没有这三条路径，版本读不出或无法解析时不显示收藏入口，也不能把 404/405 当成“未收藏”。
+  - 单个条目的收藏状态可直接取 `/mediaserver/detail` 的 `favorite`，不必另发 `/favorites/status`；`null` 表示后端没能读到，不等于未收藏。
+  - 收藏身份是 MoviePilot 登录用户（`userinfo.sub`），不是媒体服务器账号；换账号或换服务器后列表必须重新读取，不能跨账号复用缓存。
+  - `/mediaserver/favorites` 的 `count` 上限 100、`page` 从 1 起，且响应头带真实分页信息；不要照搬 `/mediaserver/latest` 的 200 条上限假设。
+  - 请求体 `extra="forbid"`，`favorite` 为严格布尔；元数据快照字段（`title`/`year`/`item_type` 等）可省略，省略时后端会自己回查条目详情，TV 不应自行拼造。
+
+### 媒体服务器顺序按绑定账号优先
+
+- 来源：MoviePilot Web `v3.3.10`（`0ddf8095`）在首页“继续观看 / 媒体库 / 最近入库”三块里先读 `/mediaserver/account-bindings`，把当前用户已绑定个人账号的服务器稳定排到前面，其余保持原配置顺序；后端侧 `63f273e90` 同时给 Jellyfin/Plex 的查询用户回退链补了“媒体服务器配置指定用户名”一级。
+- 当前判断：不属于兼容必修。TV 媒体库页并发读取各台服务器，按配置顺序（管理员读 `/system/setting/MediaServers`，普通账号读 `/mediaserver/clients`）排列服务器选择器，顺序不影响正确性。
+- 可评估方向：
+  - TV 播放时已经在读 `/mediaserver/account-bindings`（`EmbyAccountBinding.minimumVersion`，`>= v3.3.0`），若跟进可复用这份结果做稳定排序（已绑定优先），让媒体库页先出现能看到个人观看进度的服务器，沿用同一版本门禁；低于该版本或请求失败时退回配置顺序。
+  - 只在排序层生效：不改变每台服务器的请求参数、条数上限和行内卡片语义，也不因绑定状态隐藏未绑定的服务器。
+  - 绑定状态属于账号维度，随登录用户变化；切换账号后必须重新读取，不能沿用上一个账号的顺序缓存。
 
 ## 暂不作为 TV 功能待办
 

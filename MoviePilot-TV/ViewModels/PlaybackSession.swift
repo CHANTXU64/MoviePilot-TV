@@ -43,9 +43,9 @@ final class PlaybackSession: Identifiable {
   private var loggedEngineMessages = 0
   /// 登记给引擎在系统日志里遮盖的值（见 `PlaybackEngineLog.register`），换条目或停止时注销。
   private var registeredLogSecrets: [String] = []
-  private var routeIndex = 0
+  private var routes: PlaybackRoutes
   private var routeCredentials: (any PlaybackRouteCredentials)?
-  private var currentRoute: PlaybackRoute { prepared.stream.allRoutes[routeIndex] }
+  private var currentRoute: PlaybackRoute { routes.current }
   /// 会话确定当前文件还能否恢复，协调器统一决定等待用户的请求、自动恢复或退出。
   struct Failure {
     let message: String
@@ -68,6 +68,7 @@ final class PlaybackSession: Identifiable {
   /// 取流和引擎载入都可以在中断面板中被另一项操作取代。首帧前仍以最后实际看过的文件为准。
   private struct Restart {
     let original: PreparedPlayback
+    let requestedTracks: RequestedTracks
     let progress: MainProgressGuard
     let viewing: ViewingState
     let interruption: Interruption
@@ -84,18 +85,26 @@ final class PlaybackSession: Identifiable {
   var onNotice: ((String) -> Void)?
   /// 首帧前自动换上的版本已就绪，播放界面要重新准备并起播。手动换版仍走原来的 completion。
   var onAutomaticItemReplaced: (() -> Void)?
+  /// 仅在正片确认播放后记住实际文件。准备、换源和花絮都不触发。
+  var onFirstMainPosition: ((_ series: Int?) -> Void)?
   /// 按集播放时，播放界面的队列从这里取上一集、下一集和同季列表。
   weak var episodeQueue: (any EpisodeQueueProviding)?
 
   private var prepared: PreparedPlayback
   private(set) var partLoad: Task<Void, Never>?
   private(set) var episodeContextLoad: Task<Void, Never>?
-  var onEpisodeContextLoaded: (() -> Void)?
+  var onEpisodeContextResolved: (() -> Void)?
 
   /// 已知文件可直接起播。队列和展示信息只交给发起查询的这一集。
   func loadEpisodeContext(includingQueue: Bool) {
     episodeContextLoad = Task { [weak self, item, connection, scope] in
-      defer { if !Task.isCancelled { self?.episodeContextLoad = nil } }
+      defer {
+        if !Task.isCancelled, let self {
+          episodeContextLoad = nil
+          // 未能补齐整剧编号时，仍可按服务器剧号设置本剧偏好。
+          if scope.isActive, !isStopped { onEpisodeContextResolved?() }
+        }
+      }
       guard scope.canContinue, (try? connection.validateForReading()) != nil,
         let result = await PlaybackMetadataLookup.metadata(
           for: item, media: nil, on: connection, scope: scope, includingQueue: includingQueue),
@@ -104,8 +113,17 @@ final class PlaybackSession: Identifiable {
       prepared.episode = result.episode
       prepared.moviePilot = result.metadata
       prepared.workTMDBID = result.workTMDBID
-      onEpisodeContextLoaded?()
+      recordMainPlaybackIfReady()
     }
+  }
+
+  /// 中转单集在起播后才补整剧编号。正片位置和编号都已核实才交给协调器，先到哪一个都只写一次。
+  private func recordMainPlaybackIfReady() {
+    guard let record = onFirstMainPosition, mainProgress.confirmed != nil, !isPlayingExtra, !isStopped else { return }
+    let series = item.kind == .episode ? (episode?.context.tmdbID ?? prepared.workTMDBID) : nil
+    guard item.kind == .movie || series != nil else { return }
+    onFirstMainPosition = nil
+    record(series)
   }
 
   private func cancelEpisodeContextLoad() {
@@ -150,12 +168,18 @@ final class PlaybackSession: Identifiable {
   private let versionStore: PlaybackVersionStore
   private var currentFile: ServerFileRef { ServerFileRef(server: connection.serverName, itemID: item.id) }
   private var startup: PlaybackStartup?
+  /// 正片尚未确认的面板预选。切回正片时，已确认的轨道按记忆选择。
+  private var requestedTracks: RequestedTracks
   var trackKey: TrackMemoryStore.Key? {
     isPlayingExtra ? nil : mainTrackIdentity?.key
   }
 
+  var skipSeries: TrackMemoryStore.Identity? {
+    item.kind == .episode ? mainTrackIdentity : nil
+  }
+
   private var mainTrackIdentity: TrackMemoryStore.Identity? {
-    guard !mainProgress.isExtraVersion else { return nil }
+    guard !mainProgress.isExtraVersion, !prepared.isManualOnly else { return nil }
     return TrackMemoryStore.Identity(
       item: item, server: connection.serverName,
       workTMDBID: episode?.context.tmdbID ?? prepared.workTMDBID)
@@ -170,12 +194,14 @@ final class PlaybackSession: Identifiable {
       explainedProgress = (prepared.connection.reportingIdentity, message)
     }
     self.trackStore = trackStore
-    self.versionStore = versionStore
+    self.versionStore = prepared.isManualOnly ? .disabled : versionStore
     self.startup = startup
     #if TESTING
       startupPrewarmForTesting = startup.prewarm
     #endif
     self.prepared = prepared.forPlayback()
+    requestedTracks = prepared.requestedTracks
+    routes = PlaybackRoutes(prepared, history: reporter.scope.strmReachability)
     mainProgress = .firstLoad(prepared, at: startPosition)
     self.reporter = reporter
     settingsObservation = scope.apiService?.accountData.changes(for: [.trackSettings])
@@ -199,7 +225,7 @@ final class PlaybackSession: Identifiable {
   var connection: any MediaServerConnection { prepared.connection }
   var userID: String { prepared.connection.userID }
   var item: ServerMediaItem { prepared.item }
-  var episode: QueuedEpisode? { prepared.episode }
+  var episode: QueuedEpisode? { prepared.isManualOnly ? nil : prepared.episode }
   var mediaSource: ServerMediaSource { prepared.stream.source }
   var mediaSources: [ServerMediaSource] { prepared.versionSources }
   var startSeconds: Double { mainProgress.start }
@@ -237,14 +263,19 @@ final class PlaybackSession: Identifiable {
 
   private var currentSeconds: Double { mainProgress.position }
 
+  /// 跳转后已落定、尚未计入观看进度的位置。暂停时可能没有下一次时钟采样。
+  var positionAfterSeek: Double? {
+    guard case .afterSeek(_, let latest) = viewingState else { return nil }
+    return latest
+  }
+
   private var recoveryPosition: Double {
     if isPlayingSecondaryTitle, let player {
       // 光盘重开时引擎先把时钟清零，副标题第一次确认位置前沿用请求的落点。
       let time = mainProgress.disc?.secondaryPosition ?? player.loadedStartTime ?? player.position
       return time.isFinite ? max(0, time) : 0
     }
-    if case .afterSeek(_, let latest?) = viewingState { return latest }
-    return currentSeconds
+    return positionAfterSeek ?? currentSeconds
   }
 
   /// 首帧前退出时，继续使用起播位置作为观看进度。
@@ -259,7 +290,6 @@ final class PlaybackSession: Identifiable {
     let player = makePlayer()
     if playerObservation == nil { observe(player) }
     PlaybackEngineLog.attach(self)
-    routeIndex = 0
     let subtitles = currentRoute.payload.externalSubtitles
     if subtitles.contains(where: { $0.delivery != .engine }) {
       player.subtitleFiles = PlaybackSubtitleFiles(connection: prepared.connection, tracks: subtitles)
@@ -292,7 +322,7 @@ final class PlaybackSession: Identifiable {
 
   private func registerSecrets(_ payload: PlaybackPayload) {
     let previous = registeredLogSecrets
-    registeredLogSecrets = PlaybackEngineLog.register(secretsIn: payload)
+    registeredLogSecrets = PlaybackEngineLog.register(secretsIn: payload, routeKind: currentRoute.kind)
     PlaybackEngineLog.unregister(previous)
   }
 
@@ -329,9 +359,9 @@ final class PlaybackSession: Identifiable {
   private func tryNextRoute(_ failure: PlaybackFailure) -> Bool {
     // 中断面板取回的是新清单，重试光盘副标题也一样。盘内切标题本身不重开路由。
     guard isItemLoaded, mainProgress.isStarting, mainProgress.disc == nil || restart != nil,
-      let player, player.firstFrameAt == nil, prepared.stream.allRoutes.indices.contains(routeIndex + 1),
-      PlaybackFailureMessage.canTryNextRoute(failure) else { return false }
-    routeIndex += 1
+      let player, player.firstFrameAt == nil,
+      routes.advance(after: failure, connectionError: player.initialConnectionError(for: failure)) else { return false }
+    Logger.info("[Playback] 首帧前改用同一版本的备用线路")
     let payload = activateRoute(on: player)
     player.retryRoute(payload)
     return true
@@ -374,11 +404,24 @@ final class PlaybackSession: Identifiable {
     player.adoptStoredStyle(adopted)
   }
 
+  /// 这部片（剧集取整部剧）手动选过的画面比例。没选过、花絮版本或认不出作品时为 nil。
+  var rememberedVideoScale: VideoScale? {
+    guard let identity = mainTrackIdentity else { return nil }
+    return trackStore.memory(for: identity.key, serverKey: identity.serverKey).videoScale
+  }
+
+  /// 花絮版本和光盘副标题不写记忆，只对这次播放生效。
+  func rememberVideoScale(_ scale: VideoScale) {
+    guard !isStopped, scope.canContinue, !isPlayingExtra, let identity = mainTrackIdentity else { return }
+    trackStore.rememberVideoScale(scale, for: identity.key, serverKey: identity.serverKey)
+  }
+
   private func trackSelection(forMainTitle: Bool) -> TrackSelectionPolicy {
     let identity = forMainTitle ? mainTrackIdentity : nil
     return TrackSelectionPolicy(
       source: forMainTitle ? mediaSource : nil, settings: trackStore.settings,
-      memory: trackStore.memory(for: identity?.key, serverKey: identity?.serverKey))
+      memory: trackStore.memory(for: identity?.key, serverKey: identity?.serverKey),
+      requested: forMainTitle ? requestedTracks : .init())
   }
 
   /// 切光盘标题只重建引擎管线。返回正片时直接从保存的位置打开，避免先从头播放再与自动换轨争抢跳转。
@@ -484,14 +527,15 @@ final class PlaybackSession: Identifiable {
         let target = next.progressKey
         ended.apply(to: &next.item, for: target)
       }
-      next.retainPartDurations(from: prepared, measured: measured)
+      next.retainPartMetadata(
+        from: prepared, measured: measured, embedded: isPlayingSecondaryTitle ? nil : player?.chapters)
     default:
       break
     }
     let progress = mainProgress.replacing(with: next, ended: ended, leaving: prepared, measured: measured)
     if case .restart(let restartMode) = operation, let interruption {
       restart = Restart(
-        original: prepared, progress: mainProgress, viewing: viewingState,
+        original: prepared, requestedTracks: requestedTracks, progress: mainProgress, viewing: viewingState,
         interruption: interruption, sameSource: restartMode == .sameFile)
     } else {
       restart = nil
@@ -501,7 +545,9 @@ final class PlaybackSession: Identifiable {
     loggedEngineMessages = 0
     self.startup = startup
     prepared = next.forPlayback()
-    routeIndex = 0
+    // 同文件重开时沿用尚未确认的面板选择，已确认的轨道由中断快照恢复。
+    if restart?.sameSource != true { requestedTracks = .init() }
+    routes = PlaybackRoutes(prepared, history: scope.strmReachability)
     mainProgress = progress
     if restart?.sameSource == true, case .afterSeek = viewingState {
       viewingState = .afterSeek()
@@ -527,7 +573,8 @@ final class PlaybackSession: Identifiable {
     var original = restart.original
     carryContext(into: &original)
     prepared = original
-    routeIndex = 0
+    requestedTracks = restart.requestedTracks
+    routes = PlaybackRoutes(prepared, history: scope.strmReachability)
     mainProgress = restart.progress
     viewingState = restart.viewing
     interruption = restart.interruption
@@ -555,7 +602,8 @@ final class PlaybackSession: Identifiable {
     restart = nil
     onNotice = nil
     onAutomaticItemReplaced = nil
-    onEpisodeContextLoaded = nil
+    onFirstMainPosition = nil
+    onEpisodeContextResolved = nil
   }
 
   /// 失败版本仍需结束服务器上的播放会话。后台保存和停止共用同一个写回判断。
@@ -623,6 +671,13 @@ final class PlaybackSession: Identifiable {
     func watchProgress(at position: Double) -> WatchProgress { watchUpdate(at: position).progress }
   #endif
 
+  /// 用本次播放采样判断，片尾动作和进度上报收到同一采样的先后顺序不影响结果。
+  func canAdoptPlayingPosition(_ position: Double) -> Bool {
+    guard case .afterSeek(let first, _) = viewingState else { return true }
+    guard let first else { return false }
+    return position - first >= Self.minimumPlaybackAfterSeek
+  }
+
   private func confirmViewingPosition(_ position: Double, isPlaying: Bool) {
     let returningToMain = mainProgress.isAwayFromMainTitle
     if returningToMain {
@@ -637,8 +692,8 @@ final class PlaybackSession: Identifiable {
     if case .afterSeek(let firstPlayingPosition, _) = viewingState {
       // 跳转后连续播满一小段才采用新位置，落在片尾里也一样：跳到片尾看几秒就退出、拖到最后几秒直接播完，
       // 都保留跳转前的进度；跳过尾声后接着看下去（含看完片尾）照常算看完。
-      let first = isPlaying ? min(firstPlayingPosition ?? position, position) : firstPlayingPosition
-      guard isPlaying, let first, position - first >= Self.minimumPlaybackAfterSeek else {
+      guard isPlaying, canAdoptPlayingPosition(position) else {
+        let first = isPlaying ? min(firstPlayingPosition ?? position, position) : firstPlayingPosition
         viewingState = .afterSeek(firstPlayingPosition: first, latestPosition: position)
         return
       }
@@ -652,6 +707,7 @@ final class PlaybackSession: Identifiable {
         id, for: currentFile, series: item.kind == .episode ? mainTrackIdentity : nil, in: mediaSources)
     }
     mainProgress.confirm(position)
+    if first { recordMainPlaybackIfReady() }
 
     // 重试后可能在返回正片时才首次采用位置。已有会话才需要额外刷新正片状态。
     let event: PlaybackReportEvent
@@ -713,7 +769,8 @@ final class PlaybackSession: Identifiable {
       Logger.error(
         "[Playback] 版本 \(mediaSource.id) 播放失败: \(failure.kind ?? "unknown") \(failure.underlyingDomain ?? "") "
           + "\(failure.underlyingCode.map(String.init) ?? "") \(PlaybackEngineLog.redacted(failure.message))")
-      let policy = PlaybackFailureMessage.firstFrameRecovery(for: failure)
+      let resolved = mainProgress.isStarting && player?.firstFrameAt == nil ? routes.resolvedFailure(failure) : failure
+      let policy = PlaybackFailureMessage.firstFrameRecovery(for: resolved)
       // 音轨属于当前文件，任一段都可原位恢复。换版本的资格仍由起播状态决定。
       if isItemLoaded, policy == .retryAudio, retryAudioAfterNoOutput() { return }
       if player?.firstFrameAt != nil {
@@ -723,7 +780,7 @@ final class PlaybackSession: Identifiable {
       if tryNextRoute(failure) { return }
       let beforeFirstFrame = mainProgress.isStarting
       let message = PlaybackFailureMessage.message(
-        for: failure, source: mediaSource, beforeFirstFrame: beforeFirstFrame)
+        for: resolved, source: mediaSource, beforeFirstFrame: beforeFirstFrame)
       // 首帧前恢复失败只更新面板原因。后续段的文件名和时钟都可能与所选版本不同。
       if restart != nil {
         cancelRestart()
@@ -734,7 +791,7 @@ final class PlaybackSession: Identifiable {
       var recovery = isItemLoaded ? mainProgress.fail() : nil
       // 菜单切到花絮失败仍可回切原版本。没有可回切目标时，不把正片当作花絮的替代品。
       if case .next = recovery {
-        if !isPlayingExtra { forgetRememberedVersionIfNeeded(failure) }
+        if !isPlayingExtra { forgetRememberedVersionIfNeeded(resolved) }
         if isPlayingExtra || policy != .switchVersion { recovery = nil }
       }
       if canRestart {
@@ -764,6 +821,11 @@ final class PlaybackSession: Identifiable {
       confirmViewingPosition(position, isPlaying: isPlaying)
     case .tracksConfirmed(let choice):
       guard isItemLoaded, !isPlayingExtra else { return }
+      if let choice, player?.didConfirmInitialTracks == false {
+        requestedTracks.removeRequest(for: choice)
+      } else {
+        requestedTracks = .init()
+      }
       if let choice, let identity = mainTrackIdentity {
         let tracks = switch choice {
         case .audio: player?.audioTracks
@@ -780,6 +842,7 @@ final class PlaybackSession: Identifiable {
       report(.progress(progress), isPaused: player?.status == .paused, kind: .tracks)
     case .updated:
       if player?.firstFrameAt != nil {
+        routes.receivedFirstFrame()
         mainProgress.didShowFrame()
         restart = nil
         observeProgressNotices()

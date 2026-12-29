@@ -18,7 +18,7 @@ nonisolated enum PlaybackPartList: Equatable, Sendable {
   }
 }
 
-/// 列表里的段只需要条目身份和观看记录。媒体源、播放会话和轨道在切到该段时现取。
+/// 分段保留观看记录和章节预览。播放会话和轨道在切到该段时现取。
 nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
   let id: String
   /// 片长只随实际测量的片源迁移。分段列表和用户进度都不能替片源确认身份。
@@ -35,8 +35,18 @@ nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
     func matching(_ id: String?) -> Self? { id == sourceID ? self : nil }
   }
 
+  /// Emby 的分卷列表可能只指明条目，取流时须确认它只有一个片源。
+  struct ChapterPreview: Equatable, Sendable {
+    let sourceID: String?
+    let server: [ServerChapter]
+    /// nil 表示还没读完该文件，空列表表示已确认没有内嵌章节。
+    var embedded: [ServerChapter]?
+  }
+  var chapterPreview: ChapterPreview?
+
   private let listedSeconds: Double?
-  private let mediaSourceID: String?
+  let mediaSourceID: String?
+  private let path: String?
   /// 列表片长始终保留给下次取流。预览独立文件时，菜单版本还不能确定实际片源。
   enum Source: Equatable, Sendable {
     case preview(duration: Double?)
@@ -63,6 +73,7 @@ nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
   init(_ item: ServerMediaItem, id: String? = nil) {
     mediaSourceID = item.partMediaSourceID
     self.id = id ?? item.id
+    path = self.id == item.id ? item.path : nil
     listedSeconds = item.runtimeSeconds
     source = .preview(duration: item.runtimeSeconds)
     position = item.resumePositionSeconds
@@ -100,7 +111,7 @@ nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
   var streamItem: ServerMediaItem {
     var file = ServerMediaItem(
       id: id, kind: .other, runtimeSeconds: listedSeconds, resumePositionSeconds: position,
-      played: played, lastPlayedAt: lastPlayedAt)
+      played: played, lastPlayedAt: lastPlayedAt, path: path)
     file.partMediaSourceID = mediaSourceID
     return file
   }
@@ -144,8 +155,14 @@ nonisolated struct PlaybackTimeline: Equatable, Sendable {
     segments.map { ($0.start / duration)..<($0.end / duration) }
   }
 
-  func elapsed(_ local: Duration) -> Duration {
-    min(offset + max(.zero, local), segments[index].end)
+  func elapsed(_ local: Duration, forChapters: Bool = false) -> Duration {
+    let end = segments[index].end
+    let position = min(offset + max(.zero, local), end)
+    // 进度可停在分界点。文件还没交接时，章节定位仍属于当前段的半开区间。
+    if forChapters, index + 1 < segments.count, position == end {
+      return end - Duration(secondsComponent: 0, attosecondsComponent: 1)
+    }
+    return position
   }
 
   /// 内部分界点归下一段。整部片尾仍落在最后一段。
@@ -184,8 +201,8 @@ nonisolated struct PlaybackWatchState: Equatable, Sendable {
       watchedSeconds = position
       completed = first.played || PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: duration)
       fraction = PlaybackResumePolicy.progressFraction(positionSeconds: position, durationSeconds: duration)
-      resumes = item.kind == .movie ? fraction != nil
-        : PlaybackResumePolicy.resumePosition(positionSeconds: position, durationSeconds: duration) != nil
+      // 片长未知时仍可从有效位置续播，只是不显示百分比。
+      resumes = first.resumePosition != nil
       return
     }
 
@@ -206,5 +223,9 @@ nonisolated struct PlaybackWatchState: Equatable, Sendable {
 
 nonisolated extension ServerMediaItem {
   var watchState: PlaybackWatchState { PlaybackWatchState(self) }
+  var needsPartRetry: Bool {
+    if case .loaded = partList { return false }
+    return hasMultipleParts || partList == .unverified
+  }
   var hasMultipleParts: Bool { (partCount ?? 0) > 1 && hasFile && (kind == .movie || kind == .episode) }
 }

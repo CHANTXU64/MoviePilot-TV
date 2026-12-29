@@ -39,7 +39,7 @@ nonisolated enum EpisodeTrialAvailability {
     if let reason = unavailableReason(canRequestSuperUserEndpoints: false, backendVersion: api.backendVersion) {
       return reason
     }
-    guard api.accessPolicy.canSubscribe else { return "当前账号没有订阅权限" }
+    guard api.accessPolicy.canSubscribe(to: "电视剧") else { return "当前账号没有订阅权限" }
     guard api.playbackAvailability.isEnabled() else { return "请先开启应用内播放" }
     return nil
   }
@@ -497,6 +497,7 @@ nonisolated enum EpisodeTrialEnding: Codable, Equatable, Sendable {
   /// MoviePilot 跳过或没做完这次搜索，说明写明是哪种。
   case searchIncomplete(String)
   case organizationFailed
+  case libraryConflict
   /// 跟不下去了：找不到下载记录、搜索记录，下载任务不见了，或整理完成后一直没入库。说明写明是哪种。
   case lostTrack(String)
   /// 试看订阅在别处被删掉了。
@@ -518,6 +519,7 @@ nonisolated enum EpisodeTrialEnding: Codable, Equatable, Sendable {
     switch self {
     case .cancelled: "已取消试看，可以重新试看"
     case .noEligibleResource: "没有找到符合试看规则的资源，可以在设置里调整试看订阅规则后重新试看"
+    case .libraryConflict: "整理已完成，但媒体库中的文件与这一集的信息不符，请在单集详情中重新核对"
     case .searchIncomplete(let message), .lostTrack(let message), .failed(let message): message
     case .organizationFailed: "下载完成了，但 MoviePilot 整理失败，可以在整理记录里查看原因"
     case .removedElsewhere: "试看订阅在别处被删除了，可以重新试看"
@@ -532,6 +534,7 @@ nonisolated enum EpisodeTrialEnding: Codable, Equatable, Sendable {
     case .noEligibleResource: "没找到资源"
     case .searchIncomplete: "搜索失败"
     case .organizationFailed: "整理失败"
+    case .libraryConflict: "需要核对"
     case .lostTrack: "无法跟踪"
     case .removedElsewhere: "订阅已删"
     case .modifiedElsewhere: "订阅已改"
@@ -553,6 +556,14 @@ nonisolated struct EpisodeTrialStoredEnding: Codable, Equatable, Sendable {
   let key: String
   let ending: EpisodeTrialEnding
   let endedAt: Date
+}
+
+/// 一季里提交过试看下载的集，播放器据此在看过一半时提醒订阅这一季。提醒过一次就不再提醒。随账号保存。
+nonisolated struct EpisodeTrialSubscribeReminder: Codable, Equatable, Sendable {
+  let seasonKey: String
+  /// 与 `EpisodeTrialRequest.key` 相同。
+  var episodeKeys: Set<String> = []
+  var isDone = false
 }
 
 /// 证明服务器上某条订阅是本机为试看建的。只在 TV 核对后删掉了它、读到订阅列表里已经没有它，

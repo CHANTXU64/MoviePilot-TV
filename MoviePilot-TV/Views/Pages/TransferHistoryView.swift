@@ -32,11 +32,11 @@ struct TransferHistoryView: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
-      HStack {
+      HStack(spacing: 16) {
         Text("媒体整理历史")
-          .font(.body)
-          .bold()
+          .font(.callout.bold())
           .foregroundStyle(.secondary)
+          .accessibilityAddTraits(.isHeader)
           .padding(.leading, 8)
 
         Spacer()
@@ -78,10 +78,12 @@ struct TransferHistoryView: View {
         EmptyDataView(title: "没有数据")
       } else {
         // 使用 LazyVStack 提高性能
-        LazyVStack {
+        LazyVStack(spacing: 16) {
           ForEach(viewModel.items.prefix(mountedRowCount)) { item in
+            let isRowSelected = viewModel.selectedIds.contains(item.id)
             ActionRow(
               actions: actionDescriptors(for: item),
+              isSelected: isRowSelected,
               onTap: {
                 viewModel.toggleSelection(id: item.id)
               },
@@ -89,21 +91,23 @@ struct TransferHistoryView: View {
                 itemForInfoSheet = item
               }
             ) { isFocused in
-              HStack(spacing: 10) {
-                // 多选勾选框
+              HStack(alignment: .center, spacing: 18) {
+                // 多选勾选框。是否选中由 `ActionRow` 的 `isSelected` 告诉旁白。
                 Image(
-                  systemName: viewModel.selectedIds.contains(item.id)
-                    ? AppSymbol.selected : AppSymbol.unselected
+                  systemName: isRowSelected ? AppSymbol.selected : AppSymbol.unselected
                 )
-                .font(.caption)
-                .foregroundColor(.secondary)
+                .font(.body)
+                .foregroundStyle(isRowSelected ? .primary : .secondary)
+                .frame(width: 36)
+                .accessibilityHidden(true)
 
                 TransferHistoryRowView(
                   item: item, isFocused: isFocused, storageDict: viewModel.storageDict
                 )
                 .frame(maxWidth: .infinity, alignment: .topLeading)
               }
-              .padding()
+              .padding(.horizontal, 26)
+              .padding(.vertical, 20)
               .contentShape(Rectangle())
             }
             .focused($focusedHistoryId, equals: item.id)
@@ -112,7 +116,7 @@ struct TransferHistoryView: View {
             ListLoadingFooter()
           }
         }
-        .padding(.top, 25)
+        .padding(.top, 24)
         .padding(.bottom, 30)
         .onChange(of: focusedHistoryId) { _, newId in
           guard isSelected, let newId else { return }
@@ -374,17 +378,18 @@ struct TransferHistoryView: View {
     var actions: [ActionDescriptor] = []
     // 卡片创建动作时就绑定来源会话，不能等异步 Task 真正启动后再取当前账号。
     let sourceSession = viewModel.captureMutationSession()
+    // 多选后按钮作用于所有选中的记录：标题不变，「批量」和数量放第二行，按钮不变宽。
+    let batchSubtitle = viewModel.selectedIds.isEmpty ? nil : "批量 \(viewModel.selectedIds.count)"
 
     if viewModel.isAiRedoEnabled {
       let isSingleItemPending = viewModel.aiRedoingIds.contains(item.id)
-      let title = viewModel.selectedIds.isEmpty
-        ? (isSingleItemPending ? "AI 整理中" : "AI 自动整理")
-        : "批量 AI 整理(\(viewModel.selectedIds.count))"
-      
+      let title = viewModel.selectedIds.isEmpty && isSingleItemPending ? "AI 整理中" : "AI 自动整理"
+
       actions.append(
         ActionDescriptor(
           id: "ai-redo",
           title: title,
+          subtitle: batchSubtitle,
           icon: AppSymbol.aiReorganize,
           isEnabled: !viewModel.isMutatingHistory,
           action: {
@@ -412,8 +417,8 @@ struct TransferHistoryView: View {
     actions.append(
       ActionDescriptor(
         id: "redo",
-        title: viewModel.selectedIds.isEmpty
-          ? "重新整理" : "重新批量整理(\(viewModel.selectedIds.count))",
+        title: "重新整理",
+        subtitle: batchSubtitle,
         icon: AppSymbol.retry,
         isEnabled: !viewModel.isMutatingHistory,
         action: {
@@ -438,8 +443,8 @@ struct TransferHistoryView: View {
     actions.append(
       ActionDescriptor(
         id: "delete",
-        title: viewModel.selectedIds.isEmpty
-          ? "删除" : "批量删除(\(viewModel.selectedIds.count))",
+        title: "删除",
+        subtitle: batchSubtitle,
         icon: AppSymbol.delete,
         isEnabled: !viewModel.isMutatingHistory,
         role: .destructive,
@@ -497,94 +502,131 @@ private struct TransferHistoryRowView: View {
   let isFocused: Bool
   let storageDict: [String: String]
 
-  var body: some View {
-    // 1. 核心信息
-    VStack(alignment: .leading, spacing: 8) {
-      HStack(spacing: 20) {
-        Text(item.title ?? "未知标题")
-          .foregroundColor(isFocused ? .primary : .primary.opacity(0.6))
-        if let seasonEpisode = item.seasonEpisodeDisplay {
-          Text(seasonEpisode)
-            .foregroundColor(.secondary)
-        }
-      }
-      .font(.headline)
-      .lineLimit(1)
-
-      let srcStorageName =
-        item.src_storage.flatMap {
-          $0.isEmpty ? nil : "[\(storageDict[$0] ?? $0)] "
-        } ?? ""
-      let srcText = srcStorageName + (item.src ?? "N/A")
-      Text("源: \(srcText)")
-        .font(.caption2)
-        .foregroundColor(.secondary)
-        .lineLimit(1)
-
-      let destStorageName =
-        item.dest_storage.flatMap {
-          $0.isEmpty ? nil : "[\(storageDict[$0] ?? $0)] "
-        } ?? ""
-      let destText = destStorageName + (item.dest ?? "N/A")
-      Text("目标: \(destText)")
-        .font(.caption2)
-        .foregroundColor(.secondary)
-        .lineLimit(1)
-
-      // 3. 状态与元数据
-      HStack(spacing: 20) {
-        statusChip
-
-        // 失败记录直接带后端失败原因，截取 20 字符；成功/空白原因不显示，列表保持紧凑。
-        if let reason = item.failureReason(maxLength: 20) {
-          Text(reason)
-            .font(.caption)
-            .foregroundColor(.red)
-            .lineLimit(1)
-        }
-
-        if let category = item.category, !category.isEmpty {
-          Text(category)
-            .font(.caption)
-            .foregroundColor(.secondary)
-        }
-
-        if let mode = item.mode, !mode.isEmpty {
-          Text(transferModeDisplayName(for: mode))
-            .font(.caption)
-            .foregroundColor(.secondary)
-        }
-        Text(item.date ?? "")
-          .font(.caption)
-          .foregroundColor(.secondary)
-        if let size = item.src_fileitem?.size {
-          Text(size.formattedBytes())
-            .font(.caption)
-            .foregroundColor(.secondary)
-        }
-      }
-    }
+  private struct MetadataPart {
+    let text: String
+    let isFixedSize: Bool
   }
 
-  @ViewBuilder
-  private var statusChip: some View {
-    if item.status.value {
-      Text("成功")
-        .font(.caption)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 3)
-        .background(Color.green.opacity(0.3))
-        .foregroundColor(.green)
-        .cornerRadius(6)
-    } else {
-      Text("失败")
-        .font(.caption)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 3)
-        .background(Color.red.opacity(0.3))
-        .foregroundColor(.red)
-        .cornerRadius(6)
+  private var metadataSummary: [MetadataPart] {
+    var parts: [MetadataPart] = []
+    if let category = trimmedNonEmpty([item.category]) {
+      // 分类名称由用户自定义，可能较长，允许优先截断而不挤掉失败原因或文件大小。
+      parts.append(MetadataPart(text: category, isFixedSize: false))
     }
+    if let mode = trimmedNonEmpty([item.mode]) {
+      parts.append(MetadataPart(text: transferModeDisplayName(for: mode), isFixedSize: true))
+    }
+    if let size = item.src_fileitem?.size {
+      parts.append(MetadataPart(text: size.formattedBytes(), isFixedSize: true))
+    }
+    return parts
+  }
+
+  private func storageDisplayName(for key: String?) -> String? {
+    guard let key = trimmedNonEmpty([key]) else { return nil }
+    return storageDict[key] ?? key
+  }
+
+  /// 行激活后底板变亮，次要文字跟着调亮，保持看得清。
+  private var secondary: Color { isFocused ? .primary.opacity(0.8) : .secondary }
+
+  var body: some View {
+    let failureReason = item.failureReason(maxLength: 20)
+
+    VStack(alignment: .leading, spacing: 10) {
+      // 1. 标题、季集标签与右侧时间
+      HStack(spacing: 16) {
+        Text(item.title ?? "未知标题")
+          .font(.headline)
+          .foregroundStyle(isFocused ? Color.primary : Color.primary.opacity(0.9))
+          .lineLimit(1)
+
+        if let seasonEpisode = item.seasonEpisodeDisplay {
+          TorrentCardTag(text: seasonEpisode)
+            .font(.caption)
+            .foregroundStyle(secondary)
+            .fixedSize()
+        }
+
+        Spacer(minLength: 16)
+
+        if let date = trimmedNonEmpty([item.date]) {
+          Text(date)
+            .font(.caption)
+            .monospacedDigit()
+            .foregroundStyle(secondary)
+            .fixedSize()
+        }
+      }
+
+      // 2. 对齐的源路径与目标路径（中间截断，保留文件名）
+      VStack(alignment: .leading, spacing: 6) {
+        TransferPathLine(
+          role: "源",
+          storage: storageDisplayName(for: item.src_storage),
+          path: item.src ?? "N/A"
+        )
+        TransferPathLine(
+          role: "目标",
+          storage: storageDisplayName(for: item.dest_storage),
+          path: item.dest ?? "N/A"
+        )
+      }
+      .foregroundStyle(secondary)
+
+      // 3. 状态、失败原因与次要元数据
+      HStack(spacing: 12) {
+        StatusBadge(
+          text: item.status.value ? "成功" : "失败",
+          color: item.status.value ? .green : .red,
+          isRowFocused: isFocused
+        )
+
+        // 失败记录直接带后端失败原因，截取 20 字符；成功/空白原因不显示，列表保持紧凑。
+        if let failureReason {
+          Text(failureReason)
+            .foregroundStyle(isFocused ? Color.primary : Color.red)
+        }
+
+        ForEach(Array(metadataSummary.enumerated()), id: \.offset) { index, part in
+          if index > 0 || failureReason != nil {
+            Text("·")
+              .accessibilityHidden(true)
+          }
+          Text(part.text)
+            .fixedSize(horizontal: part.isFixedSize, vertical: false)
+        }
+      }
+      .font(.caption)
+      .monospacedDigit()
+      .lineLimit(1)
+      .foregroundStyle(secondary)
+    }
+  }
+}
+
+/// 整理记录的源/目标路径行：角色文字留出相同宽度，让两行路径左对齐；路径中间截断，保留文件名。
+private struct TransferPathLine: View {
+  let role: String
+  let storage: String?
+  let path: String
+
+  var body: some View {
+    HStack(spacing: 12) {
+      Text(role)
+        .frame(minWidth: 52, alignment: .leading)
+        .fixedSize()
+
+      if let storage {
+        Text(storage)
+          .fixedSize()
+      }
+
+      Text(path)
+        .truncationMode(.middle)
+    }
+    .font(.caption2)
+    .lineLimit(1)
   }
 }
 
@@ -629,4 +671,3 @@ struct TransferHistoryDetailSheet: View {
     return blocks
   }
 }
-

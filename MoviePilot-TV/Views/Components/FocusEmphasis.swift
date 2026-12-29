@@ -4,10 +4,10 @@ import SwiftUI
 /// 豆瓣短评、下载和整理记录）在聚焦时加一圈描边。单独一块的卡片（人物简介、加载占位）、
 /// 一眼能看清是哪一行的整理预览列表，以及聚焦时本来就变白底的按钮（Sheet 按钮、货架胶囊、播放界面玻璃按钮）不加。
 ///
-/// 设置里打开，或系统打开「增强对比度」时生效。
+/// 默认打开，可在设置里关闭。系统打开「增强对比度」时一直生效。
 /// 只管聚焦：播放界面选集、章节里正在播的那一项另有标记（见 `StillCard`），不受这个开关影响。
 enum FocusEmphasis {
-  static let defaultEnabled = false
+  static let defaultEnabled = true
 
   /// 白色描边的宽度，画在卡片边缘以内，不占布局。
   static let lineWidth: CGFloat = 3.5

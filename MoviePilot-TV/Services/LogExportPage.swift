@@ -1,5 +1,7 @@
 import Foundation
 
+/// 网页、复制和 TXT 用同一份正文。局域网 HTTP 下浏览器通常不开放 Clipboard API，
+/// 复制只能用 `execCommand`，失败时提示手动复制。
 nonisolated struct LogExportPage: Sendable {
   let summary: String
   let warning: String?

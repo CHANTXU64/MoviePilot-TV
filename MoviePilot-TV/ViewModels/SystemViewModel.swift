@@ -56,82 +56,88 @@ class SystemViewModel: ObservableObject {
   // MARK: - 系统信息
   @Published var serverURL: String = ""
   @Published var username: String = ""
-  @Published private var versionInfo: (value: String?, environmentCredential: UUID?) = (nil, nil)
+  @Published private var versionInfo: (value: String?, edition: MoviePilotEdition, environmentCredential: UUID?) =
+    (nil, .standard, nil)
   /// 管理员读取的环境版本只用于展示，不代替基础设置对写入协议的确认。
   var backendVersion: String? {
     get { versionInfo.value }
-    set { versionInfo = (newValue, nil) }
+    set { versionInfo = (newValue, apiService.backendEdition, nil) }
+  }
+
+  private var isHistoricalBackendVersion: Bool {
+    if let credential = versionInfo.environmentCredential {
+      return credential != apiService.session.credentialID || apiService.session.ownership.credentialRejected == true
+    }
+    if case .provisional = apiService.backendVersion { return true }
+    return false
   }
 
   var backendVersionText: String {
     guard let backendVersion else { return "未知" }
-    if case .provisional = apiService.backendVersion,
-      versionInfo.environmentCredential != apiService.session.credentialID {
-      return backendVersion + "（上次确认）"
-    }
-    return backendVersion
+    let text = versionInfo.edition.versionText(backendVersion)
+    return isHistoricalBackendVersion ? text + "（上次确认）" : text
   }
   private let apiService: APIService
 
-  private let appUpdateService: AppUpdateService
-  private let manifestService: CompatibilityManifestService
+  private let versionChecks: AppVersionChecks
   private var cancellables = Set<AnyCancellable>()
 
-  var appVersion: String {
-    AppVersionInfo.currentAppVersion()
-  }
+  var appVersion: String { versionChecks.appVersion }
 
   var latestCompatibleMoviePilotVersion: String {
-    displayCompatibilityRegistry.latestVersion.description
+    guard let version = displayCompatibilityRegistry.versions.last(where: { !compatibility.isIncompatible($0) })
+    else { return "暂无" }
+    return versionInfo.edition.versionText(version.description)
   }
 
   // MARK: - 设置页版本状态
 
-  /// GitHub 上最新发布的版本号；是否提示在显示时再和当前版本比较。
-  @Published private(set) var latestAppReleaseTag: String? = nil
-
-  /// 远端兼容清单给本机 TV 版本段登记的全部精确版本；空表示沿用内置登记表。
-  @Published private(set) var remoteCompatibleMoviePilotVersions: [MoviePilotVersion] = []
+  private var compatibility: CompatibilityManifest.Snapshot { versionChecks.compatibility }
 
   /// 展示用登记表：在内置登记表上追加远端已验证的新版本。
   /// 功能可用性、已知缺陷门禁和“版本过低”弹窗仍只看 `BackendCompatibilityRegistry.current`。
-  var displayCompatibilityRegistry: BackendCompatibilityRegistry {
-    CompatibilityManifest.displayRegistry(adding: remoteCompatibleMoviePilotVersions)
+  private var displayCompatibilityRegistry: BackendCompatibilityRegistry {
+    if versionInfo.edition == .lite { return .lite }
+    return CompatibilityManifest.displayRegistry(adding: compatibility.versions)
+  }
+
+  struct StatusLine: Hashable {
+    let text: String
+    var isIncompatible = false
+  }
+
+  private var confirmedDisplayVersion: MoviePilotVersion? {
+    if versionInfo.environmentCredential != nil {
+      return isHistoricalBackendVersion ? nil : MoviePilotVersion(backendVersion)
+    }
+    return apiService.backendVersion.confirmed
   }
 
   /// 设置页 Logo 下方的后端状态行；nil 表示不显示。
-  var backendVersionStatusLine: String? {
-    BackendVersionStatusText.line(for: backendVersion, registry: displayCompatibilityRegistry)
+  var backendVersionStatusLine: StatusLine? {
+    guard !isHistoricalBackendVersion else { return nil }
+    if let version = MoviePilotVersion(backendVersion), version >= BackendCompatibilityRegistry.current.minimumVersion,
+      compatibility.isIncompatible(version)
+    {
+      guard confirmedDisplayVersion == version else { return nil }
+      return StatusLine(text: "当前连接的 \(versionInfo.edition.name) \(version) 与此版本的 MoviePilot-TV 不兼容", isIncompatible: true)
+    }
+    return BackendVersionStatusText.line(for: backendVersion, registry: displayCompatibilityRegistry, edition: versionInfo.edition)
+      .map { StatusLine(text: $0) }
   }
 
-  /// 已发布的最新版本比当前 App 新时才返回版本号。
-  var availableAppUpdateVersion: String? {
-    AppUpdatePolicy.updateVersion(
-      latestTag: latestAppReleaseTag,
-      currentVersion: appVersion
-    )
-  }
+  var availableAppUpdateVersion: String? { versionChecks.availableUpdate(for: confirmedDisplayVersion) }
 
   /// 设置页 Logo 下方最多两行：后端一行，App 更新一行；都没事时不显示。
-  var versionStatusLines: [String] {
+  var versionStatusLines: [StatusLine] {
     [
       backendVersionStatusLine,
-      availableAppUpdateVersion.map { "有新版本 \($0)，可前往 GitHub 下载" },
+      availableAppUpdateVersion.map { StatusLine(text: "有新版本 \($0)，请在原安装渠道查看更新") },
     ].compactMap { $0 }
   }
 
-  /// 进入设置页或在设置页回到前台时检查。节流由 `AppUpdateService` 负责，失败静默。
-  func checkAppUpdateIfNeeded() async {
-    let tag = await appUpdateService.refreshIfNeeded()
-    guard !Task.isCancelled, latestAppReleaseTag != tag else { return }
-    latestAppReleaseTag = tag
-  }
-
-  /// 进入设置页时刷新远端兼容清单；失败时沿用上次成功结果，没有缓存才用内置登记表。
-  func checkCompatibilityManifestIfNeeded() async {
-    let versions = await manifestService.refreshIfNeeded(appVersion: appVersion)
-    guard !Task.isCancelled, versions != remoteCompatibleMoviePilotVersions else { return }
-    remoteCompatibleMoviePilotVersions = versions
+  func checkVersionsIfNeeded() async {
+    await versionChecks.refreshIfNeeded()
   }
 
   // MARK: - 详情页设置
@@ -162,6 +168,11 @@ class SystemViewModel: ObservableObject {
     didSet {
       UserDefaults.standard.set(preloadTMDBDetails, forKey: Self.preloadTMDBDetailsKey)
     }
+  }
+
+  var simplifySingleSeason: Bool {
+    get { apiService.accountData.bool(for: .simplifySingleSeason) }
+    set { apiService.accountData.setBool(newValue, for: .simplifySingleSeason) }
   }
 
   /// 详情页是否显示豆瓣短评/影评。默认开启。
@@ -229,9 +240,15 @@ class SystemViewModel: ObservableObject {
     setTrackSetting(\.defaultTextStyle, to: style)
   }
 
-  enum PlaybackMemory: String {
-    case tracks = "清除选轨记忆"
-    case versions = "清除选版记忆"
+  func skipMode(_ kind: PlaybackSkipKind) -> PlaybackSkipMode {
+    kind.mode(in: apiService.accountData)
+  }
+
+  func setSkipMode(_ mode: PlaybackSkipMode, for kind: PlaybackSkipKind) -> Bool {
+    let account = apiService.accountData
+    guard let trackPartitionID, trackPartitionID == account.preferencePartitionID,
+      account.setString(mode.rawValue, for: kind.preference, policy: .userIntent) else { return false }
+    return account.string(for: kind.preference) == mode.rawValue
   }
 
   @Published private(set) var playbackMemoryStatusLine: String?
@@ -243,21 +260,31 @@ class SystemViewModel: ObservableObject {
       return
     }
     let kinds = dates.filter { Calendar.current.isDate($0.value, inSameDayAs: latest) }
-    let name = kinds.count == 2 ? "选轨和选版" : (kinds[.trackMemory] != nil ? "选轨" : "选版")
+    let labels: [(AccountPreferenceID, String)] = [
+      (.trackMemory, "选轨"), (.playbackVersionMemory, "选版"), (.seriesSkipMemory, "片头片尾"),
+    ]
+    let names = labels.compactMap { kinds[$0.0] == nil ? nil : $0.1 }
+    let name = names.joined(separator: names.count == 2 ? "和" : "、")
     let date = latest.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh_CN")))
     playbackMemoryStatusLine = "\(date)发现\(name)记忆丢失"
   }
 
-  func clearPlaybackMemory(_ memory: PlaybackMemory, for snapshot: APIServiceSessionSnapshot) {
+  func clearPlaybackMemory(for snapshot: APIServiceSessionSnapshot) {
+    let account = apiService.accountData
     guard apiService.isSessionUnchanged(from: snapshot),
-      let trackPartitionID, trackPartitionID == apiService.accountData.preferencePartitionID
+      let trackPartitionID, trackPartitionID == account.preferencePartitionID
     else { return }
-    let cleared = switch memory {
-    case .tracks: TrackMemoryStore(accountData: apiService.accountData).clear()
-    case .versions: PlaybackVersionStore(accountData: apiService.accountData).clear()
+    var failed: [String] = []
+    if !TrackMemoryStore(accountData: account).clear() { failed.append("选轨") }
+    if !PlaybackVersionStore(accountData: account).clear() { failed.append("选版") }
+    if !SeriesSkipStore(accountData: account).clear() { failed.append("片头片尾") }
+    let episodeFiles = EpisodeFileMemory(data: account).clear()
+    if !episodeFiles.clearedSeries.isEmpty {
+      apiService.sessionScope.playbackCoordinator.episodeFilePreferencesCleared(for: episodeFiles.clearedSeries)
     }
-    guard cleared else {
-      playbackMemoryStatusLine = "\(memory.rawValue)未完成，请重试"
+    if !MovieFileMemory(data: account).clear() || !episodeFiles.succeeded { failed.append("首选文件") }
+    guard failed.isEmpty else {
+      playbackMemoryStatusLine = "清除\(failed.joined(separator: "、"))记忆未完成，请重试"
       return
     }
     reloadPlaybackMemoryStatus()
@@ -280,46 +307,98 @@ class SystemViewModel: ObservableObject {
   }
 
   /// 「播放」设置页的行。
-  enum PlaybackSettingRow: Equatable {
+  enum PlaybackSettingRow: Hashable {
     /// 后端版本不够：说明版本要求，按下重新读取后端版本（升级后不用重启 App）。
     case versionRequirement
     case inAppPlayback
     /// 1080p 上采样到显示尺寸。只在应用内播放可用时才列出：它只作用于应用内播放器。
     case upscalesFullHDVideo
-    case anime4K, preferAtmos, fastStart, trueHD
+    case anime4K, preferAtmos, fastStart
     /// 无损环绕声。同样只作用于应用内播放器。
     case losslessSurroundAudio
-    case audioLanguage, subtitleLanguage, subtitleMode, defaultTextStyle, clearTrackMemory,
-      clearVersionMemory
+    case skip(PlaybackSkipKind)
+    case audioLanguage, subtitleLanguage, subtitleMode, defaultTextStyle
+    case clearMemory
     /// 强制经 MoviePilot 中转。只在后端支持经 MoviePilot 播放时列出，所有账号都能看到。
     case moviePilotOnly
+    #if DEBUG || TESTING
+    case discScanDiagnostics, nativeVideoFrameDiagnostics
+    #endif
+  }
+
+  /// 「播放」设置页的分组。
+  struct PlaybackSettingSection: Equatable, Identifiable {
+    let title: String
+    let rows: [PlaybackSettingRow]
+    var id: String { title }
+  }
+
+  var playbackSettingSections: [PlaybackSettingSection] {
+    Self.playbackSettingSections(
+      availability: apiService.playbackAvailability, inAppPlaybackEnabled: inAppPlaybackEnabled)
   }
 
   var playbackSettingRows: [PlaybackSettingRow] {
-    Self.playbackSettingRows(
-      availability: apiService.playbackAvailability, inAppPlaybackEnabled: inAppPlaybackEnabled)
+    playbackSettingSections.flatMap(\.rows)
   }
 
   /// 当前账号的后端版本不满足要求时只有版本说明，开关打不开；开关关着时，「1080p 上采样」「无损环绕声」都不显示
   /// ——它们都只作用于应用内播放器，功能没启用时摆出来没有意义。
-  static func playbackSettingRows(
-    availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool,
-    supportsTrueHD: Bool = AetherPlayer.supportsTrueHD
+  static func playbackSettingSections(
+    availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool
+  ) -> [PlaybackSettingSection] {
+    guard availability.isSupported else { return [.init(title: "播放", rows: [.versionRequirement])] }
+    guard inAppPlaybackEnabled else { return [.init(title: "播放", rows: [.inAppPlayback])] }
+    return [
+      .init(title: "播放", rows: [.inAppPlayback]),
+      .init(title: "画面", rows: [.upscalesFullHDVideo, .anime4K, .preferAtmos]),
+      .init(title: "声音", rows: [.losslessSurroundAudio]),
+      .init(title: "播放记忆", rows: [.clearMemory]),
+    ]
+  }
+
+  var playbackPreferenceSections: [PlaybackSettingSection] {
+    Self.playbackPreferenceSections(
+      availability: apiService.playbackAvailability, inAppPlaybackEnabled: inAppPlaybackEnabled)
+  }
+
+  /// 「播放偏好」设置页的分组。都只作用于应用内播放器，用不了应用内播放时为空，入口也不显示。
+  static func playbackPreferenceSections(
+    availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool
+  ) -> [PlaybackSettingSection] {
+    guard availability.isSupported, inAppPlaybackEnabled else { return [] }
+    return [
+      .init(title: "语言与字幕", rows: [.audioLanguage, .subtitleLanguage, .subtitleMode, .defaultTextStyle]),
+      .init(title: "片头片尾", rows: [.skip(.intro), .skip(.credits)]),
+    ]
+  }
+
+  var advancedSettingRows: [PlaybackSettingRow] {
+    Self.advancedSettingRows(
+      availability: apiService.playbackAvailability, inAppPlaybackEnabled: inAppPlaybackEnabled)
+  }
+
+  /// 「关于 > 高级」里和播放有关的行，用来排查播放问题。都只作用于应用内播放器，用不了应用内播放时为空。
+  static func advancedSettingRows(
+    availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool
   ) -> [PlaybackSettingRow] {
-    guard availability.isSupported else { return [.versionRequirement] }
-    guard inAppPlaybackEnabled else { return [.inAppPlayback] }
-    var rows: [PlaybackSettingRow] = [
-      .inAppPlayback, .upscalesFullHDVideo, .anime4K, .preferAtmos, .losslessSurroundAudio,
-    ]
-    if supportsTrueHD { rows.append(.trueHD) }
-    rows += [
-      .fastStart, .audioLanguage, .subtitleLanguage, .subtitleMode, .defaultTextStyle, .clearTrackMemory,
-      .clearVersionMemory,
-    ]
+    guard availability.isSupported, inAppPlaybackEnabled else { return [] }
+    var rows: [PlaybackSettingRow] = [.fastStart]
     if availability.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
       rows.append(.moviePilotOnly)
     }
+    #if DEBUG || TESTING
+    rows += [.discScanDiagnostics, .nativeVideoFrameDiagnostics]
+    #endif
     return rows
+  }
+
+  static func playbackSettingRows(
+    availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool
+  ) -> [PlaybackSettingRow] {
+    playbackSettingSections(
+      availability: availability, inAppPlaybackEnabled: inAppPlaybackEnabled
+    ).flatMap(\.rows)
   }
 
   @Published private(set) var isCheckingBackendVersion = false
@@ -438,22 +517,24 @@ class SystemViewModel: ObservableObject {
     return customFilterRules.first { $0.id == ruleId }
   }
 
-  init(
-    apiService: APIService,
-    appUpdateService: AppUpdateService = .shared,
-    manifestService: CompatibilityManifestService = .shared
-  ) {
+  convenience init(apiService: APIService, appUpdateService: AppUpdateService = .shared) {
+    self.init(apiService: apiService, versionChecks: AppVersionChecks(service: appUpdateService))
+  }
+
+  init(apiService: APIService, versionChecks: AppVersionChecks) {
     self.apiService = apiService
     self.siteFilter = SiteFilterViewModel(apiService: apiService)
-    self.appUpdateService = appUpdateService
-    self.manifestService = manifestService
-    latestAppReleaseTag = appUpdateService.cachedLatestTag
-    remoteCompatibleMoviePilotVersions = manifestService.cachedVersions(
-      appVersion: AppVersionInfo.currentAppVersion())
+    self.versionChecks = versionChecks
     preloadTMDBDetails = Self.shouldPreloadTMDBDetails
     defaultOpenTMDBDetail = Self.shouldDefaultOpenTMDBDetail
     inAppPlaybackEnabled = PlaybackPreferences.isInAppPlaybackEnabled
     reloadTrackSettings()
+    versionChecks.objectWillChange
+      .sink { [weak self] in self?.objectWillChange.send() }
+      .store(in: &cancellables)
+    apiService.backendVersionChanges
+      .sink { [weak self] _ in self?.objectWillChange.send() }
+      .store(in: &cancellables)
     siteFilter.objectWillChange
       .sink { [weak self] in self?.objectWillChange.send() }
       .store(in: &cancellables)
@@ -465,8 +546,8 @@ class SystemViewModel: ObservableObject {
     // 账号偏好通过仓库更新时同步刷新设置页展示。
     apiService.accountData.changes(for: [
       .defaultSearchSites, .defaultSubtitleSearchSites, .defaultMediaSearchSource,
-      .hardFilterRuleID, .softFilterRuleID, .trackSettings, .focusEmphasis,
-      .doubanComments, .doubanRecommendations, .autoSearchNewSubscriptions, .autoRecognizeLibraryItems,
+      .hardFilterRuleID, .softFilterRuleID, .trackSettings, .skipIntro, .playNextAtCredits, .focusEmphasis,
+      .simplifySingleSeason, .doubanComments, .doubanRecommendations, .autoSearchNewSubscriptions, .autoRecognizeLibraryItems,
     ])
     .sink { [weak self] ids in
       guard let self else { return }
@@ -478,8 +559,11 @@ class SystemViewModel: ObservableObject {
 
     // 页面因换号退场时不能加载新账号的音轨和字幕偏好。
     activeManager?.sessions
-      .sink { [weak self] _ in
+      .sink { [weak self] session in
         guard let self else { return }
+        if session.ownership.credentialRejected == true, self.versionInfo.environmentCredential != nil {
+          self.objectWillChange.send()
+        }
         let partitionID = self.apiService.accountData.preferencePartitionID
         if self.trackPartitionID != partitionID {
           self.reloadTrackSettings()
@@ -498,8 +582,10 @@ class SystemViewModel: ObservableObject {
       .sink { [weak self] settings in
         guard let self else { return }
         let version = normalizedBackendVersion(settings?.BACKEND_VERSION)
-        guard backendVersion != version || versionInfo.environmentCredential != nil else { return }
-        backendVersion = version
+        let edition = settings?.edition ?? .standard
+        guard backendVersion != version || versionInfo.edition != edition || versionInfo.environmentCredential != nil
+        else { return }
+        versionInfo = (version, edition, nil)
       }
       .store(in: &cancellables)
   }
@@ -525,7 +611,7 @@ class SystemViewModel: ObservableObject {
         guard apiService.isSessionUnchanged(from: sessionSnapshot),
           apiService.session.credentialID == credential else { return }
         if let envVersion = normalizedBackendVersion(env.VERSION) {
-          versionInfo = (envVersion, credential)
+          versionInfo = (envVersion, MoviePilotEdition(env.APP_EDITION), credential)
           return
         }
       } catch {

@@ -68,7 +68,7 @@ final class AuthRecovery {
   private var authentication: SharedAttempt<Outcome>?
   private var checking: (attempt: SharedAttempt<Outcome>, trigger: Trigger)?
   private var login: SharedAttempt<Token>?
-  private var scheduled: Task<Void, Never>?
+  private var scheduled: SharedAttempt<Void>?
   private var bearer = Budget()
   private var supplement = Budget()
   private var lastFailure: Error?
@@ -123,7 +123,7 @@ final class AuthRecovery {
   }
 
   func reset() {
-    scheduled?.cancel()
+    scheduled?.task.cancel()
     scheduled = nil
     authentication?.task.cancel()
     checking?.attempt.task.cancel()
@@ -147,6 +147,28 @@ final class AuthRecovery {
   }
 
   func waitForRenewal() async throws -> Token? { try await login?.value() }
+
+  /// 只跟随会话已经发起或排定的凭据恢复。截止时间限制加入下一轮，不中止其他请求共享的认证。
+  func waitForPendingAuthentication(until deadline: Date) async {
+    while !Task.isCancelled, deadline > Date() {
+      if let authentication {
+        _ = try? await authentication.value()
+      } else if let login {
+        _ = try? await login.value()
+      } else if let retry = bearer.retry, retry.timeIntervalSince(now) < deadline.timeIntervalSinceNow {
+        // 独立补查在途时，schedule() 要等它结束才能安装已经排定的认证重试。
+        if let checking {
+          _ = try? await checking.attempt.value()
+        } else if let scheduled {
+          _ = try? await scheduled.value()
+        } else {
+          return
+        }
+      } else {
+        return
+      }
+    }
+  }
 
   /// 并发调用共享密码请求。登录的提交与密码、MFA 拒绝均由同一候选编号裁决。
   func renew() async throws -> Token {
@@ -244,7 +266,7 @@ final class AuthRecovery {
   }
 
   func schedule() {
-    scheduled?.cancel()
+    scheduled?.task.cancel()
     scheduled = nil
     guard let service, service.isValid, service.token != nil, !isRecovering, checking == nil,
       service.authenticationOwner?.candidate == nil, blocked == nil, !delays.isEmpty else { return }
@@ -260,7 +282,7 @@ final class AuthRecovery {
     }
     guard let due else { return }
     let delay = max(0, due.timeIntervalSince(now))
-    scheduled = Task { [weak self] in
+    scheduled = SharedAttempt { [weak self] _ in
       do { try await Task.sleep(for: .seconds(delay)) } catch { return }
       guard let self, !Task.isCancelled else { return }
       self.scheduled = nil
@@ -315,7 +337,7 @@ final class AuthRecovery {
     let lookup = !challenged && needsLookup()
     guard probe || lookup else { return .valid }
 
-    scheduled?.cancel()
+    scheduled?.task.cancel()
     scheduled = nil
     // 取走已经到期的定时任务。若传输随后取消，不能按原来的到期时间立即循环。
     if probe, let retry = bearer.retry, retry <= now { bearer.retry = nil }

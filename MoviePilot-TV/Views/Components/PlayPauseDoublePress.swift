@@ -1,5 +1,17 @@
 import SwiftUI
 
+/// 日历按两次触发计时，播放器按第一次松开到第二次按下计时。
+struct PlayPauseDoublePressWindow {
+  let first: ContinuousClock.Instant
+  let interval: Duration
+
+  var deadline: ContinuousClock.Instant { first + interval }
+
+  func contains(_ instant: ContinuousClock.Instant) -> Bool {
+    instant >= first && instant < deadline
+  }
+}
+
 /// 播放键连按两下：给没有合适位置放按钮的页面级动作用（如日历回到今天）。
 ///
 /// 挂在页面内容上，里面任何一个控件有焦点时都能收到。单按不响应。
@@ -11,7 +23,7 @@ private struct PlayPauseDoublePress: ViewModifier {
   /// 第二下最晚隔多久。
   private static let interval: Duration = .milliseconds(450)
 
-  @State private var lastPress: ContinuousClock.Instant?
+  @State private var lastPress: PlayPauseDoublePressWindow?
 
   func body(content: Content) -> some View {
     let handler: (() -> Void)? = isEnabled ? { press() } : nil
@@ -20,11 +32,11 @@ private struct PlayPauseDoublePress: ViewModifier {
 
   private func press() {
     let now = ContinuousClock.now
-    if let lastPress, now - lastPress < Self.interval {
+    if let lastPress, lastPress.contains(now) {
       self.lastPress = nil
       action()
     } else {
-      lastPress = now
+      lastPress = .init(first: now, interval: Self.interval)
     }
   }
 }
@@ -46,8 +58,6 @@ struct PlayPauseDoublePressHint: View {
         .accessibilityLabel("播放键")
       Text(text)
     }
-    .font(.caption)
-    .foregroundStyle(.secondary)
     .accessibilityElement(children: .combine)
   }
 }

@@ -14,6 +14,13 @@
 
 ## 订阅权限与快照
 
+- MoviePilot v3.4.0 起，`POST` 和 `PUT /subscribe/` 对请求正文的 `type` 追加电影、电视剧或音乐权限检查。普通账号须有 `subscribe` 分类，对应功能键缺省时继承分类，显式关闭时返回 403。重查详情、卡片长按、分季、新增、历史重新订阅与试看。差量 PUT 未改类型时不发送 `type`，后端此时只检查分类，不要为了校验补发原值。
+- 同版起，日历和列表卡片的日期都依赖 `subscribe.calendar`，分享、热门与复用依赖 `subscribe.share`。订阅列表、按媒体查询、按编号维护和删除仍按订阅分类及记录归属判断。`/tmdb/{tmdbid}/{season}` 接受发现或订阅分类，关闭日历不应一并禁用单集资料。旧版日历继续按 v3.2.1 的可用性判断。
+- v3.4.0 起，`GET /subscribe/popular` 要求 `subscribe.share`。探索、来源设置、搜索热门行与 Top Shelf 都要核对权限，热门订阅仍走普通媒体分页。版本待核实时按受限处理，确认是 v3.3.10 后恢复旧范围，不覆盖用户手动改过的来源。
+- 详情已打开后才确认旧版本时，检查同一个预载任务是否能补查分季和电影订阅状态。权限收回、切换账号或退出页面后，旧结果不能回填。
+- Lite `lite-v3.4.0` 与同号标准版的订阅类型、日历、分享及规则权限一致。Lite 的订阅查重和文件核对只涉及外部媒体服务器，不存在内置本地库索引暂缓的情形。
+- 标准版 v3.4.0 在启用本地库时按成员授权查重。普通账号的 `/subscribe/files/{id}` 可能没有独立文件扫描结果，不能据此清空已下载集或扩大到管理员视图。`/mediaserver/notexists` 在媒体库查询未完成时可返回 503，不能按空缺集列表处理。后台也可能暂缓查重。自动检查的 `not_submitted` 在 v3.3.10 可以表示已有合适资源但未提交，在 v3.4.0 还可能表示查重暂缓。按 `details.reason` 分开显示，不能仅凭候选数判断为没有资源或全部被过滤。
+
 - 重新核对登录响应中 `permissions.subscribe` 的字段、真假值和 Web 入口判断；TV 只同步配套 Web 实际采用的订阅权限规则。
 - 核对 `GET /subscribe/` 是否仍向普通用户返回本人订阅、向超级用户返回其可管理范围内的订阅，以及无 owner 旧记录的可见范围。MoviePilot v3.3.2 起，后端对非超级用户改为按 `owner_identity` 过滤（对应迁移 `62c91ad8b057` 仅自动回填用户名能唯一映射到单个本地账号的旧记录）；回填不上的旧记录对普通账号暂不可见（配套 Web 同样按 `ownership_pending` 过滤并呈现空列表），直到管理员在 Web 通过 `/subscribe/ownership/*` 确认归属后恢复可见。TV 跟随上游权限模型，不在客户端单独兜底。
 - `/subscribe/` 仍是首页、详情页和分季页的共享状态来源。若后端改为分页、筛选、增量同步或默认排除某些状态，必须同步重做 TV 快照和刷新逻辑。
@@ -21,6 +28,8 @@
 - 普通用户与超级用户的订阅归属、更新和删除范围以目标版本后端与配套 Web 为准。客户端入口隐藏不能替代后端当前实际授权，也不能据此要求 TV 单独修补上游授权设计。
 
 ## 订阅状态与更新日期
+
+- v3.4.0 起订阅活动的 `details.resources[].priority_levels` 只在有逐档证据时随被排除的资源返回。未返回该字段不代表规则未运行。TV 继续按整体状态、计数和 `details.reason` 展示，不从某一条资源反推整次任务结果。
 
 订阅页的卡片状态、摘要、日历、历史和状态面板都依赖下面的接口。上游改变含义时，TV 会把正常的订阅误报成「没有合适资源」，或者反过来漏报。
 
@@ -71,7 +80,7 @@
 - MoviePilot v3.1.6 对尚无已有剧集的普通电视剧订阅，首次下载先尝试完整包，失败后再按集下载；站点本地流控按限流窗口退避。这发生在后端搜索任务内。`POST /subscribe/search/{id}` 仍只表示受理，TV 不写入页码、策略或活动记录。
 - MoviePilot v3.1.8 修复 `GET /subscribe/popular` 把共享统计的 `year` 写成整数导致的 500（`4f98486e`）；响应模型 `year` 仍是可选字符串，TV 使用同一接口，不需要客户端转换，从 v3.1.8 起不再出错。
 - MoviePilot v3.1.9 把 `media_category`、`media_category_id` 加入公共可写可选字段，并把文本表单带回的“空稳定 ID + 非空路径”按旧路径输入处理（`0a429cd8`）。TV 的 `SubscriptionWriteDTO.encodeCategory` 在路径变化时只发送 `media_category` 并省略旧 ID，路径未变时才按 ID 变化单独发送，不会产生该组合，分类写回语义不变。
-- MoviePilot v3.2.1 没有改动订阅 schema、数据库迁移和写入契约：`GET /subscribe/` 省略 `page`/`count` 仍返回完整快照并保持原有 owner 范围，`PUT /subscribe/` 的 `exclude_unset=True` 裁剪、`GET|DELETE /subscribe/media/{media_id}` 的身份与标题年份回退、`/subscribe/{id}`、状态、搜索、重置、Fork 与分享均未变，因此 v3.2.0 的身份唯一键和进度重置副作用继续按原门禁生效。同期新增的 `GET /subscribe/calendar` 只返回日期窗口内的精简日历事件，其中 `subscribe.id` 是订阅记录 ID，但字段不全，不能替代 TV 依赖的 `/subscribe/` 快照或取消订阅前的严格身份确认；`GET /subscribe/list` 的 API_TOKEN 校验改为必填依赖，TV 不调用该端点。Web v3.2.2 的订阅列表与日历改用 `/media/status` 批量状态和 `/subscribe/calendar`，TV 继续沿用 `/subscribe/media/{media_id}` 与 `/mediaserver/exists`，批量端点是否跟进记在 `docs/frontend-update-todo.md`。
+- MoviePilot v3.2.1 没有改动订阅 schema、数据库迁移和写入契约：`GET /subscribe/` 省略 `page`/`count` 仍返回完整快照并保持原有 owner 范围，`PUT /subscribe/` 的 `exclude_unset=True` 裁剪、`GET|DELETE /subscribe/media/{media_id}` 的身份与标题年份回退、`/subscribe/{id}`、状态、搜索、重置、Fork 与分享均未变，因此 v3.2.0 的身份唯一键和进度重置副作用继续按原门禁生效。同期新增的 `GET /subscribe/calendar` 只返回日期窗口内的精简日历事件，其中 `subscribe.id` 是订阅记录 ID，但字段不全，不能替代 TV 依赖的 `/subscribe/` 快照或取消订阅前的严格身份确认；`GET /subscribe/list` 的 API_TOKEN 校验改为必填依赖，TV 不调用该端点。Web v3.2.2 的订阅列表与日历改用 `/media/status` 批量状态和 `/subscribe/calendar`，TV 从 v3.2.1 起通过 `POST /media/status` 批量读取卡片入库状态。v3.2.8 起结果含所属服务器，详情页可以复用命中的条目。未命中时仍通过 `/mediaserver/exists` 核实。早期 v3.3.0 构建不支持按已有 TMDB 关系回查，因此 TV 从 v3.3.1 起才在来源映射补齐后刷新未命中的卡片和详情。订阅状态和取消目标继续由订阅接口确认。
 - MoviePilot v3.2.2 同样没有改动订阅端点、`app/schemas/subscribe.py`、数据库迁移和写入契约，v3.2.0 的身份唯一键与「修改身份字段重置进度」确认继续按原极性生效；该版本的整理链路去重只作用于自动发现整理（`not (manual or preview or recovery_admission)`），不改变 TV 的订阅搜索、取消订阅与整理历史重做路径。上游于 2026-10-31 重指 v3.2.2 标签（后端 `f2857c35b` → `c609abc78`，Web `3e92547b` → `7c695cf7`；`a533457e` 之后的 #897、#898 只影响 Web/iOS 原生壳）后追加的改动仍不影响 TV：`/subscribe/share/{id}` DELETE 与 `/subscribe/follow` 收紧为 manage 用户权限（TV 只调用 `/subscribe/shares` 与 `/subscribe/fork`），`app/chain/subscribe/match.py` 改为严格核对候选媒体身份与类型，属后端自动匹配策略，不改变订阅搜索的请求与返回结构。
 - MoviePilot v3.2.3 没有改动订阅端点、`app/schemas/subscribe.py`、数据库迁移和写入契约，v3.2.0 的身份唯一键与「修改身份字段重置进度」确认继续按原极性生效；`app/chain/download/existence.py` 的缺失季集重算只在请求携带剧集组时按该组重新识别季集结构，属于下载存在性判断的内部修正，不改变 `/subscribe/*` 与 `/download/*` 的请求与返回结构。TV 的订阅写回、取消确认与整理历史重做路径继续沿用既有门禁。
 - MoviePilot v3.2.4 没有改动订阅端点、`app/schemas/subscribe.py` 的既有字段、数据库迁移和写入契约：该文件唯一的变化是给 `SubscriptionExecutionStatus` 追加带默认值的 `submitted_count`（`int = 0`，「本次任务已添加的下载数量」），旧后端缺该字段时 TV 按不知道添加数处理（见上文「最近一次搜索」）；`#7294` 的「显式累计集号」匹配、`9eaaf5f71` 的整理入库后同步订阅事实与 `5de950fb7` 的「失败站点不再拖住订阅下载」都是后端搜索与调度策略，不改变 `/subscribe/*` 与 `/download/*` 的请求与返回结构。v3.2.0 的身份唯一键与「修改身份字段重置进度」确认继续按原极性生效。

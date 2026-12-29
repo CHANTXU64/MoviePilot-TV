@@ -40,8 +40,6 @@ nonisolated enum AppSymbol {
   /// 在 MoviePilot 上添加试看规则组。
   static let addFilterGroup = "plus.circle"
   static let unsubscribe = "minus.circle"
-  /// 电视剧按季选择订阅。
-  static let chooseSeasons = "list.bullet.circle"
   /// 已订阅就是「已加进来」：和操作成功同一个对勾。
   static let subscribed = success
   static let forkSubscription = "document.on.document"
@@ -162,6 +160,9 @@ nonisolated enum AppSymbol {
   static let playbackPaused = pause
   /// 跳过片头、片尾等片段；上一集、下一集用 `previousItem` / `nextItem`。
   static let skipSegment = "forward.end.alt.fill"
+  static let seriesSkip = "slider.horizontal.3"
+  /// 电影详情页起播前改选文件、版本和轨道。
+  static let playbackOptions = "film.stack"
   static let nextItem = "forward.end.fill"
   static let previousItem = "backward.end.fill"
   static let nextChapter = "forward.frame.fill"
@@ -184,6 +185,7 @@ nonisolated enum AppSymbol {
   static let pictureInPicture = "pip.enter"
   static let exitPictureInPicture = "pip.exit"
   static let playbackSpeed = "speedometer"
+  static let videoScale = "aspectratio"
   /// 更多播放操作；带圈的省略号已是 `loading`，这里用不带圈的。
   static let playerMenu = "ellipsis"
   static let closePlayer = "xmark"

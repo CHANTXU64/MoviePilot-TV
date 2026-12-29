@@ -6,6 +6,8 @@ import Foundation
 import Network
 
 /// 一个设置弹窗持有一个服务。所有连接回调和关闭操作在主线程串行交接，响应正文提前在后台生成。
+/// 用局域网明文 HTTP 分享，拿到链接就能看，所以地址和令牌不能写进日志。
+/// tvOS 没有本地网络隐私授权（Apple TN3179），这里也不用 Bonjour，Info.plist 不需要加权限说明。
 @MainActor
 final class LogExportServer: ObservableObject {
   struct Share {
@@ -226,6 +228,7 @@ final class LogExportServer: ObservableObject {
         case "GET \(self.path) HTTP/1.1", "GET \(self.path) HTTP/1.0":
           response = page.html
         case "GET \(self.path.dropLast()) HTTP/1.1", "GET \(self.path.dropLast()) HTTP/1.0":
+          // 手输网址常漏掉末尾的 /，跳到带 / 的地址，网页里的相对下载链接才有效。
           let redirect = "HTTP/1.1 302 Found\r\nLocation: \(self.path)\r\nCache-Control: no-store\r\n"
           response = Data((redirect + "Content-Length: 0\r\nConnection: close\r\n\r\n").utf8)
         case "GET \(self.path)download HTTP/1.1", "GET \(self.path)download HTTP/1.0":

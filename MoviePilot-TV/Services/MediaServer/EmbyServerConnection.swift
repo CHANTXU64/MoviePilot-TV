@@ -97,7 +97,7 @@ struct EmbyConnector: MediaServerConnector {
 struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   let cacheIdentity = UUID()
   let serverName: String
-  let client: EmbyClient
+  var client: EmbyClient
   let userID: String
   private(set) var serverID: String? = nil
   private(set) var account: EmbyPlaybackAccount? = nil
@@ -123,6 +123,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   }
 
   var reportingIdentity: PlaybackReportingIdentity { .init(server: client.baseURL, userID: userID) }
+  var panelRead: PlaybackPanelRead? { client.panelRead }
   var additionalPartsCache: AdditionalPartsCachePolicy { .independent }
   var filePreparation: PlaybackFilePreparation { .withContext }
   /// Emby 直连的能力全开。
@@ -155,35 +156,39 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   func additionalParts(itemID: String, sourceID: String?) async throws -> [PlaybackPart] {
     try await perform(.readItem) {
       try await client.additionalParts(itemID: itemID, userID: userID)
-    }.map { PlaybackPart($0.serverItem(usesUserData: usesUserData)) }
+    }.map { $0.part(usesUserData: usesUserData, image: chapterImageURL) }
   }
 
-  func items(ids: [String]) async throws -> [ServerMediaItem] {
+  func items(ids: [String], includingMediaSources: Bool) async throws -> [ServerMediaItem] {
     guard !ids.isEmpty else { return [] }
     return try await perform(.readItem) {
-      try await client.items(ids: ids, userID: userID, timeout: EmbyClient.quickTimeout)
+      try await client.items(
+        ids: ids, userID: userID, includingMediaSources: includingMediaSources, timeout: EmbyClient.quickTimeout)
     }.map { $0.serverItem(usesUserData: usesUserData, image: imageURL) }
   }
 
-  func items(
+  func searchItems(
     matching expected: LibraryItemExpectation, includingMediaSources: Bool
-  ) async throws -> [ServerMediaItem] {
+  ) async throws -> ServerItemSearch {
     let keys = Self.providerSearchKeys(for: expected)
-    guard !keys.isEmpty else { return [] }
-    return try await perform(.search) {
+    guard !keys.isEmpty else { return .init() }
+    let found = try await perform(.search) {
       try await client.items(
         withAnyProviderID: keys, type: Self.itemType(expected.kind), userID: userID,
         includingMediaSources: includingMediaSources, timeout: EmbyClient.quickTimeout)
-    }.map { $0.serverItem(usesUserData: usesUserData, image: imageURL) }
+    }
+    return ServerItemSearch(
+      items: found.items.map { $0.serverItem(usesUserData: usesUserData, image: imageURL) }, hasMore: found.hasMore)
   }
 
   /// 这一份剧已经删了（HTTP 404）时当作没有集；其他错误照常抛出。
-  func episodes(seriesID: String) async throws -> [ServerMediaItem] {
+  func episodes(seriesID: String) async throws -> ServerEpisodeRead {
     do {
-      return try await perform(.readEpisodes) { try await client.episodes(seriesID: seriesID, userID: userID) }
+      let items = try await perform(.readEpisodes) { try await client.episodes(seriesID: seriesID, userID: userID) }
         .map { $0.serverItem(defaultKind: .episode, usesUserData: usesUserData, image: imageURL) }
+      return ServerEpisodeRead(items: items)
     } catch let error as MediaServerError where error.reason == .notFound {
-      return []
+      return ServerEpisodeRead(items: [])
     }
   }
 
@@ -247,12 +252,10 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     selection: EmbyDirectPlay.Selection, preference: PlaybackVersionPolicy.Preference
   ) -> PlaybackSelection {
     let version = PlaybackVersion(
-      item: item, sources: sources, choice: selection.choice, preference: preference, firstFile: .primary)
+      item: item, sources: sources, choice: selection.choice, preference: preference, firstFile: .primary,
+      hasSingleSource: info.hasSingleSource)
     let playSessionID = info.playSessionID
     return PlaybackSelection(version: version) {
-      if selection.source.isUnresolvedSTRM {
-        Logger.info("[Playback] Emby 尚未读到 STRM 的媒体信息，尝试由服务器取流")
-      }
       let streamURL = try await perform(.readPlaybackInfo) {
         try client.directStreamURL(itemID: item.id, selection: selection, playSessionID: playSessionID)
       }
@@ -260,15 +263,24 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       logSkippedExternalSubtitles(in: selection.source, resolvedPositions: Set(subtitles.map { $0.position }))
       // 选源时可兼容缺少 Protocol 的旧回包，省略附件读取则需要明确的本地文件声明。
       let localFile = selection.source.protocol?.nilIfBlank?.lowercased() == "file" && !selection.source.isRemote
+      let sidecars = externalSubtitles(subtitles)
+      let server = PlaybackRoute(
+        payload: PlaybackPayload(
+          media: .url(streamURL, verifiedMediaSourceID: localFile ? version.uniqueSourceID : nil),
+          firstByteTimeout: selection.source.isRemote ? 10 : nil, externalSubtitles: sidecars),
+        sourceDescription: "直连 Emby")
+      let direct = client.strmURL(for: version, source: selection.source).map { url in
+        PlaybackRoute(
+          kind: .strmDirect,
+          payload: PlaybackPayload(
+            media: .url(url), firstByteTimeout: 3, sizeProbeTimeout: 2, checksSTRMRedirects: true,
+            externalSubtitles: sidecars),
+          sourceDescription: "STRM 直链")
+      }
       return PreparedStream(
         version: version, reporting: .independent(sessionID: playSessionID, capabilities: usesUserData ? .all : []),
-        primary: PlaybackRoute(
-          payload: PlaybackPayload(
-            media: .url(streamURL, verifiedMediaSourceID: localFile ? version.uniqueSourceID : nil),
-            firstByteTimeout: selection.source.isRemote ? 10 : nil,
-            externalSubtitles: externalSubtitles(subtitles)),
-          sourceDescription: "直连 Emby"),
-        fallbacks: [], progressNotice: progressNotice)
+        primary: direct ?? server, fallbacks: direct == nil ? [] : [server],
+        routePolicy: direct == nil ? .ordered : .directSTRMWithServerFallback, progressNotice: progressNotice)
     }
   }
 

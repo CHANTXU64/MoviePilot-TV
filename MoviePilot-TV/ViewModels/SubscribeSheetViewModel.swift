@@ -277,7 +277,10 @@ class SubscribeSheetViewModel: ObservableObject {
   func loadData() async -> Bool {
     guard !isLoading, ownsCurrentSession else { return false }
     if case .loading = ruleGroupOptions { return false }
-    guard apiService.accessPolicy.canSubscribe else {
+    guard apiService.accessPolicy.canSubscribe,
+      !isNewSubscription || apiService.accessPolicy.canSubscribe(to: subscribe.type)
+    else {
+      if isNewSubscription { loadErrorMessage = "当前账号没有这类订阅的权限" }
       clearLoadedOptions()
       return false
     }

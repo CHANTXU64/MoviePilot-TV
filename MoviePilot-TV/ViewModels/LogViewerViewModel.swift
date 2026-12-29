@@ -132,6 +132,7 @@ final class LogViewerViewModel: ObservableObject {
     )
   }
 
+  /// 导出当前筛选下的全部记录，不受列表显示条数限制。
   func makeExportRequest() -> LogExportSnapshot.Request {
     var query = makeQuery()
     query.limit = .max

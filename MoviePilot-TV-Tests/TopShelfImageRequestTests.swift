@@ -19,6 +19,45 @@ final class TopShelfImageRequestTests: XCTestCase {
     try await super.tearDown()
   }
 
+  func testLocalCoverRechecksResourceCookieWithoutStoringMemberArtwork() async throws {
+    let service = makeService()
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
+    _ = try await service.fetchRecommend(path: "seed-cookie")
+    let raw = "/api/v1/mediaserver/chapter-image?server=MoviePilot+Local&itemid=0123456789abcdef0123456789abcdef&index=-4"
+    let url = try XCTUnwrap(service.getMediaServerPosterImageURL(image: raw, useCookies: nil))
+    try await assertMemberImageRequiresAuthorization(url, service: service)
+  }
+
+  func testLocalChapterRechecksAuthorizationWhileExternalChaptersKeepSharedKeys() async throws {
+    let service = makeService()
+    let other = makeService()
+    _ = try await service.fetchRecommend(path: "seed-cookie")
+    let path = "https://image-test.local/api/v1/mediaserver/chapter-image?itemid=42&media_source_id=B&index=0&server="
+    for server in ["MoviePilot%20Local", "MoviePilot+Local"] {
+      let url = try XCTUnwrap(URL(string: path + server))
+      XCTAssertNotEqual(service.imageSource(for: url).cacheKey, other.imageSource(for: url).cacheKey)
+      try await assertMemberImageRequiresAuthorization(url, service: service)
+    }
+    for server in ["Emby", "MoviePilot%2BLocal"] {
+      let url = try XCTUnwrap(URL(string: path + server))
+      XCTAssertEqual(service.imageSource(for: url).cacheKey, other.imageSource(for: url).cacheKey)
+      XCTAssertFalse(service.isLocalMediaArtwork(url))
+    }
+  }
+
+  private func assertMemberImageRequiresAuthorization(_ url: URL, service: APIService) async throws {
+    let source = service.imageSource(for: url)
+    for _ in 0..<2 {
+      TopShelfImageURLProtocol.reset()
+      let loaded = try await KingfisherManager.shared.retrieveImage(
+        with: source, options: service.imageOptions(for: url) + [.waitForCache])
+      XCTAssertEqual(loaded.image.size.width, 1)
+      let request = try XCTUnwrap(TopShelfImageURLProtocol.receivedRequest(named: "chapter"))
+      XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "resource_cookie=session-a")
+      XCTAssertFalse(ImageCache.default.isCached(forKey: source.cacheKey))
+    }
+  }
+
   func testChapterImagesUseProtectedTransportOnlyOnExactMoviePilotEndpoint() async throws {
     let service = makeService()
     _ = try await service.fetchRecommend(path: "seed-cookie")

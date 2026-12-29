@@ -84,7 +84,7 @@ final class AccountSwitchingTests: XCTestCase {
     let first = manager.current
     let priorPlayback = first.sessionScope.playbackCoordinator
     first.accountData.recordSearch("甲")
-    first.accountData.setBool(true, for: .focusEmphasis)
+    first.accountData.setBool(false, for: .focusEmphasis)
     let b = try login(manager, id: 2)
     let second = manager.current
     XCTAssertFalse(first.isValid)
@@ -100,7 +100,7 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(manager.storedPassword, "pw-1")
     XCTAssertEqual(third.token, "token-1")
     XCTAssertEqual(third.accountData.recentSearches, ["甲"])
-    XCTAssertTrue(manager.focusEmphasisEnabled)
+    XCTAssertFalse(manager.focusEmphasisEnabled)
     XCTAssertTrue(manager.session.ownership.pending)
     XCTAssertFalse(manager.session.canMaintainAccount)
     XCTAssertEqual(accounts.accounts.map(\.id), [a.id, b.id])
@@ -111,7 +111,7 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(manager.current.token, "token-2")
     XCTAssertFalse(manager.current.currentUser?.canRequestSuperUserEndpoints == true)
     XCTAssertTrue(manager.current.accountData.recentSearches.isEmpty)
-    XCTAssertFalse(manager.focusEmphasisEnabled)
+    XCTAssertTrue(manager.focusEmphasisEnabled)
   }
 
   func testPermissionWarningIsShownOncePerAccountUntilMissingPermissionsChange() throws {
@@ -292,9 +292,40 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertTrue(home.continueWatching.isEmpty)
   }
 
+  func testDelegatedHistoryRechecksOnlyNewCoverageUnderTheMembersSession() async throws {
+    let manager = launch()
+    try login(manager, id: 1)
+    let member = try login(manager, id: 2)
+    let pool = try await familyPool(manager)
+    _ = try await pool.catalog()
+    let proxy = try XCTUnwrap(manager.current.adminSessionProxy)
+    XCTAssertFalse(manager.current.accessPolicy.canViewHistory)
+    await stub.respond("/history/transfer", json:
+      #"{"list":[{"id":1,"media_source":"themoviedb","media_id":"100","type":"电视剧","seasons":"S01","episodes":"E01","dest":"/show/one.mkv","status":true}],"total":1}"#)
+    let targets: Set<TransferRecordQuery.Target> = [
+      .init(server: "Living", itemID: "one", path: "/show/one.mkv"),
+      .init(server: "Living", itemID: "two", path: "/show/two.mkv", needsRecord: false, coverageKey: "second"),
+    ]
+    let first = try await proxy.transferRecords(
+      queries: ["剧名*", "Original*"], tmdbID: 100, previous: [:],
+      pageSize: 500, budget: .init(10), targets: targets, checkedCoverage: [])
+    XCTAssertEqual(first.order, ["剧名*", "Original*"])
+    XCTAssertTrue(first.complete)
+    let again = try await proxy.transferRecords(
+      queries: ["剧名*", "Original*"], tmdbID: 100, previous: first.queries,
+      pageSize: 500, budget: .init(10), targets: targets, checkedCoverage: ["second"])
+    XCTAssertEqual(again.order, ["剧名*"])
+    XCTAssertEqual(again.records, first.records)
+    let authorization = await stub.header(named: "Authorization", forPath: "/api/v1/history/transfer")
+    XCTAssertEqual(authorization, "Bearer token-1")
+    XCTAssertEqual(manager.recordID, member.id)
+    XCTAssertFalse(manager.current.accessPolicy.canViewHistory)
+  }
+
   func testFamilyDirectUsesOnlyMembersInvalidBindingAndRevokesOnRemoval() async throws {
     let manager = launch()
     let admin = try login(manager, id: 1)
+    let adminCache = try XCTUnwrap(manager.current.accountData.transferRecords(for: "100|show"))
     let member = try login(manager, id: 2)
     let index = manager.store.index
     let pool = try await familyPool(manager, status: "invalid")
@@ -321,7 +352,11 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(manager.recordID, member.id)
     let playing = try XCTUnwrap(connection as? EmbyServerConnection).forPlayback()
     pool.activeConnection = { playing }
+    XCTAssertFalse(manager.current.accessPolicy.canViewHistory)
+    let memberCache = try XCTUnwrap(manager.current.accountData.transferRecords(for: "100|show"))
+    XCTAssertNotEqual(memberCache.url, adminCache.url)
     XCTAssertTrue(manager.removeAccount(admin))
+    XCTAssertNil(manager.current.accountData.transferRecords(for: "100|show"))
     XCTAssertFalse(proxy.isReady)
     XCTAssertTrue(manager.current.isValid)
     XCTAssertEqual(manager.current.token, "token-2")
@@ -1292,17 +1327,17 @@ final class AccountSwitchingTests: XCTestCase {
   func testRemoveLastUsedRowWhileWaitingClearsFocusButDoesNotEnterRemainingAccount() throws {
     let (a, b) = try seedPicker()
     let key = AccountPreferenceID.focusEmphasis.storageKey(profileKey: b.profileKey)
-    defaults.set(true, forKey: key)
+    defaults.set(false, forKey: key)
     let manager = launch()
     let content = ContentViewModel(manager: manager)
     let accounts = book(manager)
     var updates = 0
     let observation = content.objectWillChange.sink { updates += 1 }
     defer { observation.cancel() }
-    XCTAssertTrue(content.focusEmphasisEnabled)
+    XCTAssertFalse(content.focusEmphasisEnabled)
     XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.account(b.id))))
     XCTAssertGreaterThan(updates, 0)
-    XCTAssertFalse(content.focusEmphasisEnabled)
+    XCTAssertTrue(content.focusEmphasisEnabled)
     XCTAssertNil(manager.recordID)
     XCTAssertNil(accounts.signInTarget)
     XCTAssertNil(try shelf.loadState()?.activeSessionID)
@@ -1447,11 +1482,11 @@ final class AccountSwitchingTests: XCTestCase {
     let notifications = NotificationManager(manager: manager)
     let row = try login(manager, id: 1)
     let key = AccountPreferenceID.focusEmphasis.storageKey(profileKey: row.profileKey)
-    manager.current.accountData.setBool(true, for: .focusEmphasis)
+    manager.current.accountData.setBool(false, for: .focusEmphasis)
     defaults.blocked = key
     XCTAssertFalse(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
     XCTAssertTrue(notifications.isShowing)
-    XCTAssertTrue(defaults.bool(forKey: key))
+    XCTAssertEqual(defaults.object(forKey: key) as? Bool, false)
     XCTAssertNil(manager.session.token)
     let restarted = launch()
     let rows = book(restarted)
@@ -1462,7 +1497,7 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertNil(defaults.object(forKey: key))
     let replacement = try login(restarted, id: 1)
     XCTAssertNotEqual(row.id, replacement.id)
-    XCTAssertFalse(restarted.focusEmphasisEnabled)
+    XCTAssertTrue(restarted.focusEmphasisEnabled)
   }
 
   func testLegacyMemoryDeleteFailureCannotFinishAccountRemovalOrResurrectChoices() throws {
@@ -1514,13 +1549,17 @@ final class AccountSwitchingTests: XCTestCase {
     let tracks = TrackMemoryStore(accountData: manager.current.accountData)
     let key = TrackMemoryStore.Key.server(name: "Emby", type: "movie", id: "1")
     tracks.remember(.subtitle(nil), for: key)
+    let versions = PlaybackVersionStore(accountData: manager.current.accountData)
+    let file = ServerFileRef(server: "Emby", itemID: "1")
+    versions.remember("original", for: file)
     defaults.blocked = "saved." + AccountPreferenceID.trackMemory.storageKey(profileKey: row.profileKey)
     let snapshot = manager.current.sessionSnapshot()
-    settings.clearPlaybackMemory(.tracks, for: snapshot)
+    settings.clearPlaybackMemory(for: snapshot)
     XCTAssertEqual(settings.playbackMemoryStatusLine, "清除选轨记忆未完成，请重试")
     XCTAssertEqual(tracks.memory(for: key).subtitle, .off)
+    XCTAssertEqual(versions.preference(for: file), .automatic, "选轨记忆清除失败时仍应清除其他记忆")
     defaults.blocked = nil
-    settings.clearPlaybackMemory(.tracks, for: snapshot)
+    settings.clearPlaybackMemory(for: snapshot)
     XCTAssertNil(settings.playbackMemoryStatusLine)
     XCTAssertEqual(tracks.memory(for: key), TrackMemory())
   }
@@ -1541,12 +1580,12 @@ final class AccountSwitchingTests: XCTestCase {
     do {
       try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder)
       defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder) }
-      settings.clearPlaybackMemory(.versions, for: snapshot)
+      settings.clearPlaybackMemory(for: snapshot)
       XCTAssertEqual(settings.playbackMemoryStatusLine, "清除选版记忆未完成，请重试")
       XCTAssertEqual(versions.preference(for: file), .remembered("new"))
       XCTAssertEqual(manager.current.accountData.playbackMemoryLossDates()[.playbackVersionMemory], date)
     }
-    settings.clearPlaybackMemory(.versions, for: snapshot)
+    settings.clearPlaybackMemory(for: snapshot)
     XCTAssertNil(settings.playbackMemoryStatusLine)
     XCTAssertEqual(versions.preference(for: file), .automatic)
     XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
@@ -1582,7 +1621,7 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(settings.playbackMemoryStatusLine, notice)
   }
 
-  func testPlaybackSettingsKeepLossDateThroughNewChoicesAndClearOnlyAffectedHistory() throws {
+  func testPlaybackSettingsKeepLossDateThroughNewChoicesAndClearAllPlaybackHistoryNotices() throws {
     let manager = launch()
     let row = try login(manager, id: 1)
     let settings = SystemViewModel(apiService: manager.current)
@@ -1609,12 +1648,11 @@ final class AccountSwitchingTests: XCTestCase {
     restored.reloadPlaybackSettings()
     XCTAssertTrue(try XCTUnwrap(restored.playbackMemoryStatusLine).contains("发现选轨和选版记忆丢失"))
     let snapshot = restarted.current.sessionSnapshot()
-    restored.clearPlaybackMemory(.versions, for: snapshot)
-    XCTAssertTrue(try XCTUnwrap(restored.playbackMemoryStatusLine).contains("发现选轨记忆丢失"))
-    restored.clearPlaybackMemory(.tracks, for: snapshot)
+    restored.clearPlaybackMemory(for: snapshot)
     XCTAssertNil(restored.playbackMemoryStatusLine)
+    XCTAssertTrue(restarted.current.accountData.playbackMemoryLossDates().isEmpty)
     PlaybackVersionStore(accountData: restarted.current.accountData).remember("ok", for: file)
-    restored.clearPlaybackMemory(.versions, for: snapshot)
+    restored.clearPlaybackMemory(for: snapshot)
     restored.reloadPlaybackSettings()
     XCTAssertNil(restored.playbackMemoryStatusLine)
   }
@@ -1639,6 +1677,118 @@ final class AccountSwitchingTests: XCTestCase {
     let newSettings = SystemViewModel(apiService: manager.current)
     newSettings.reloadPlaybackSettings()
     XCTAssertNil(newSettings.playbackMemoryStatusLine)
+  }
+
+  func testSeriesSkipMemorySharesSeasonsButKeepsSeriesAndAccountsSeparate() throws {
+    let manager = launch()
+    let first = try login(manager, id: 1)
+    let store = SeriesSkipStore(accountData: manager.current.accountData)
+    func series(_ number: Int = 1, server: String = "Emby", tmdb: Int? = 10) throws -> TrackMemoryStore.Identity {
+      let item = ServerMediaItem(id: "e", kind: .episode, seasonNumber: number, externalIDs: ["tmdb": "999"], seriesID: "s")
+      return try XCTUnwrap(TrackMemoryStore.Identity(item: item, server: server, workTMDBID: tmdb))
+    }
+    let local = try series(tmdb: nil)
+    let main = try series()
+    XCTAssertTrue(store.setMode(.off, for: local))
+    XCTAssertNil(try store.selection(for: series(server: "Other", tmdb: nil)).mode)
+    XCTAssertEqual(try store.selection(for: main).mode, .off)
+    XCTAssertEqual(try store.selection(for: series(2, server: "Other")).mode, .off)
+    XCTAssertTrue(store.setMode(.manual, for: try series(2)))
+    XCTAssertEqual(try store.selection(for: local).mode, .manual)
+    XCTAssertTrue(store.setMode(.afterFirst, for: local))
+    XCTAssertEqual(try store.selection(for: main).mode, .afterFirst)
+    XCTAssertNil(try store.selection(for: series(tmdb: 11)).mode)
+    XCTAssertNil(try store.selection(for: local).mode, "服务器编号改绑后不能沿用上一部剧的设置")
+    XCTAssertEqual(try store.selection(for: main).mode, .afterFirst)
+
+    try login(manager, id: 2)
+    XCTAssertFalse(store.setMode(.manual, for: main))
+    XCTAssertNil(try SeriesSkipStore(accountData: manager.current.accountData).selection(for: main).mode)
+    let restarted = launch()
+    XCTAssertNil(book(restarted).switchAccount(to: first.id))
+    restarted.finishAccountRestoration()
+    let restored = SeriesSkipStore(accountData: restarted.current.accountData)
+    XCTAssertEqual(try restored.selection(for: local).mode, .afterFirst)
+    XCTAssertTrue(restored.setMode(nil, for: main))
+    XCTAssertNil(try restored.selection(for: local).mode)
+    XCTAssertNil(try restored.selection(for: series(server: "Other", tmdb: nil)).mode)
+  }
+
+  func testSeriesSkipFollowingPresetsRetainsLossHistoryUntilExplicitClear() throws {
+    let manager = launch()
+    let row = try login(manager, id: 1)
+    let account = manager.current.accountData
+    let settings = SystemViewModel(apiService: manager.current)
+    let store = SeriesSkipStore(accountData: account)
+    let series = try XCTUnwrap(TrackMemoryStore.Identity(
+      item: ServerMediaItem(id: "e", kind: .episode, seriesID: "s"), server: "Emby", workTMDBID: nil))
+    let url = manager.accountData.playbackMemory.file(.seriesSkipMemory, profile: row.profileKey)
+    XCTAssertTrue(store.setMode(.manual, for: series))
+    try FileManager.default.removeItem(at: url)
+    XCTAssertTrue(store.setMode(nil, for: series))
+    let date = try XCTUnwrap(account.playbackMemoryLossDates()[.seriesSkipMemory], "空操作不能掩盖尚未发现的丢失")
+    XCTAssertTrue(store.setMode(.off, for: series))
+    XCTAssertTrue(store.setMode(nil, for: series))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    XCTAssertEqual(account.playbackMemoryLossDates()[.seriesSkipMemory], date)
+    settings.reloadPlaybackSettings()
+    XCTAssertTrue(try XCTUnwrap(settings.playbackMemoryStatusLine).contains("片头片尾记忆丢失"))
+    settings.clearPlaybackMemory(for: manager.current.sessionSnapshot())
+    XCTAssertNil(account.playbackMemoryLossDates()[.seriesSkipMemory])
+    XCTAssertNil(settings.playbackMemoryStatusLine)
+  }
+
+  func testSeriesSkipMemoryLossAndClearPreservePresets() throws {
+    let manager = launch()
+    let row = try login(manager, id: 1)
+    let service = manager.current
+    let account = service.accountData
+    let settings = SystemViewModel(apiService: service)
+    XCTAssertTrue(settings.setSkipMode(.off, for: .intro))
+    let series = try XCTUnwrap(TrackMemoryStore.Identity(
+      item: ServerMediaItem(id: "e", kind: .episode, seriesID: "s"), server: "Emby", workTMDBID: nil))
+    let store = SeriesSkipStore(accountData: account)
+    XCTAssertTrue(store.setMode(.manual, for: series))
+    try FileManager.default.removeItem(at: manager.accountData.playbackMemory.file(.seriesSkipMemory, profile: row.profileKey))
+    settings.reloadPlaybackSettings()
+    XCTAssertTrue(try XCTUnwrap(settings.playbackMemoryStatusLine).contains("发现片头片尾记忆丢失"))
+    for corrupt in [PlaybackMemoryCodec.header, Data("invalid".utf8), try PlaybackMemoryCodec.packed(Data("{}".utf8))] {
+      XCTAssertTrue(account.setData(corrupt, for: .seriesSkipMemory))
+      XCTAssertNil(try store.selection(for: series).mode)
+      XCTAssertTrue(store.setMode(nil, for: series))
+      XCTAssertEqual(try account.readData(for: .seriesSkipMemory), corrupt, "读取和跟随预设都不改写损坏的文件")
+      XCTAssertTrue(store.setMode(.manual, for: series))
+      XCTAssertEqual(try store.selection(for: series).mode, .manual)
+      XCTAssertNotNil(account.playbackMemoryLossDates()[.seriesSkipMemory])
+    }
+    settings.clearPlaybackMemory(for: service.sessionSnapshot())
+    XCTAssertNil(settings.playbackMemoryStatusLine)
+    XCTAssertNil(try account.readData(for: .seriesSkipMemory))
+    XCTAssertEqual(settings.skipMode(.intro), .off)
+    XCTAssertTrue(store.setMode(.afterFirst, for: series))
+  }
+
+  func testClearEpisodeFilePreferencesIsBoundToTheConfirmedAccount() throws {
+    let manager = launch()
+    let first = try login(manager, id: 1)
+    let previous = SystemViewModel(apiService: manager.current)
+    previous.reloadPlaybackSettings()
+    let snapshot = manager.current.sessionSnapshot()
+    let firstKey = AccountPreferenceID.episodeFileMemory.storageKey(profileKey: first.profileKey)
+    let firstData = Data("unreadable first account".utf8)
+    XCTAssertTrue(manager.current.accountData.setData(firstData, for: .episodeFileMemory))
+    try login(manager, id: 2)
+    let secondData = Data("unreadable second account".utf8)
+    XCTAssertTrue(manager.current.accountData.setData(secondData, for: .episodeFileMemory))
+
+    previous.clearPlaybackMemory(for: snapshot)
+    XCTAssertEqual(defaults.data(forKey: firstKey), firstData)
+    XCTAssertEqual(manager.current.accountData.data(for: .episodeFileMemory), secondData)
+    let current = SystemViewModel(apiService: manager.current)
+    current.reloadPlaybackSettings()
+    current.clearPlaybackMemory(for: manager.current.sessionSnapshot())
+    XCTAssertNil(manager.current.accountData.data(for: .episodeFileMemory))
+    XCTAssertEqual(defaults.data(forKey: firstKey), firstData)
   }
 
   func testPlaybackMemoryFilesStayIsolatedAcrossSwitchClearAndRemoval() throws {
@@ -2114,17 +2264,17 @@ final class AccountSwitchingTests: XCTestCase {
     defaults.set(true, forKey: flag)
     defaults.blocked = flag
     manager.current.accountData.recordSearch("旧")
-    manager.current.accountData.setBool(true, for: .focusEmphasis)
+    manager.current.accountData.setBool(false, for: .focusEmphasis)
     XCTAssertTrue(accounts.remove(try XCTUnwrap(accounts.currentAccount)))
     XCTAssertNil(manager.session.token)
     XCTAssertNil(manager.store.restoreAccount(row.id))
     let replacement = try login(manager, id: 1)
     XCTAssertNotEqual(row.id, replacement.id)
     let scope = manager.current.accountData
-    XCTAssertFalse(scope.focusEmphasisEnabled)
+    XCTAssertTrue(scope.focusEmphasisEnabled)
     XCTAssertTrue(scope.recentSearches.isEmpty)
     scope.recordSearch("新")
-    scope.setBool(true, for: .focusEmphasis)
+    scope.setBool(false, for: .focusEmphasis)
     XCTAssertNil(scope.openTrialPartition())
     XCTAssertFalse(scope.canMaintainTrial(for: identity))
     XCTAssertFalse(scope.readTrialFlag(.filterGroupSeen, for: identity))
@@ -2135,7 +2285,7 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertNotNil(scope.openTrialPartition())
     XCTAssertNil(defaults.object(forKey: flag))
     XCTAssertEqual(scope.recentSearches, ["新"])
-    XCTAssertTrue(scope.focusEmphasisEnabled)
+    XCTAssertFalse(scope.focusEmphasisEnabled)
     XCTAssertTrue(scope.setTrialFlag(true, for: .filterGroupSeen, account: identity))
     await Task.yield()
     XCTAssertTrue(defaults.bool(forKey: flag))
@@ -2401,19 +2551,41 @@ final class AccountSwitchingTests: XCTestCase {
 
   /// 核对账号时转圈在按下的头像上。留住的画面不能妨碍新的主界面拿到焦点，否则遥控器会没有反应。
   func testChoosingAccountSpinsOnItsAvatarThenFocusesMainTabBar() async throws {
+    let seed = launch()
+    let account = try login(seed, id: 1, administrator: true)
+    _ = try login(seed, id: 2, administrator: true)
+    book(seed).selectsAccountAtLaunch = true
+    try await assertLaunchFocusesLibrary(selecting: account, delayVerification: true)
+  }
+
+  func testColdLaunchFocusesLibraryWithSearchFirst() async throws {
+    try login(launch(), id: 1)
+    try await assertLaunchFocusesLibrary(delayVerification: false)
+  }
+
+  func testColdLaunchFocusesLibraryAfterDelayedAccountCheck() async throws {
+    try login(launch(), id: 1)
+    try await assertLaunchFocusesLibrary(delayVerification: true)
+  }
+
+  private func assertLaunchFocusesLibrary(
+    selecting account: StoredAccount? = nil, delayVerification: Bool
+  ) async throws {
     let defaults = UserDefaults.standard
     let presentedVersion = defaults.string(forKey: AppChangelog.presentedVersionKey)
     defaults.set("99.0.0", forKey: AppChangelog.presentedVersionKey)
     defer { defaults.set(presentedVersion, forKey: AppChangelog.presentedVersionKey) }
-    let seed = launch()
-    let a = try login(seed, id: 1, administrator: true)
-    _ = try login(seed, id: 2, administrator: true)
-    book(seed).selectsAccountAtLaunch = true
-    await stub.respond("/user/current", json: #"{"id":1,"name":"home","is_superuser":true,"permissions":{}}"#)
-    await stub.holdNext("/user/current")
+    await configureLogin(id: 1, name: "same")
+    await stub.respond("/system/setting/MediaServers", json: #"{"data":{"value":[]}}"#)
+    if delayVerification { await stub.holdNext("/user/current") }
     let manager = launch()
     let accounts = book(manager)
-    let model = ContentViewModel(manager: manager)
+    let model = ContentViewModel(
+      manager: manager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry(extraVersions: ["v3.3.5"]))
+    if account == nil {
+      XCTAssertFalse(accounts.awaitsLaunchSelection)
+      XCTAssertTrue(model.isAwaitingRoot)
+    }
     let root = ContentView(viewModel: model)
       .environment(\.accountBook, accounts)
       .environment(\.scenePhase, .active)
@@ -2432,17 +2604,24 @@ final class AccountSwitchingTests: XCTestCase {
       previous?.makeKey()
     }
     let focus = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
-    try await waitFor { host.appeared && accounts.awaitsLaunchSelection && focus.focusedItem != nil }
-
-    XCTAssertNil(accounts.switchAccount(to: a.id))
-
     var spinner: UIView? { window.subviews.first { $0.subviews.first is UIActivityIndicatorView } }
-    try await waitFor { spinner != nil }
-    XCTAssertGreaterThanOrEqual(try XCTUnwrap(spinner).frame.width, 240)
-    XCTAssertFalse(model.canPresentContent)
+    if let account {
+      try await waitFor { host.appeared && accounts.awaitsLaunchSelection && focus.focusedItem != nil }
+      XCTAssertNil(accounts.switchAccount(to: account.id))
+      try await waitFor { spinner != nil }
+      XCTAssertGreaterThanOrEqual(try XCTUnwrap(spinner).frame.width, 240)
+    }
+    await stub.waitForRequest(path: "/api/v1/user/current")
+    if delayVerification {
+      XCTAssertFalse(model.canPresentContent)
+      await stub.resumeHeld()
+    }
 
-    await stub.resumeHeld()
     try await waitFor { model.canPresentContent && spinner == nil && isInTabBar(focus.focusedItem) }
+    XCTAssertEqual(model.visibleTabs.first, .search)
+    XCTAssertEqual(model.selectedTab, .home)
+    let focused = try XCTUnwrap(focus.focusedItem as? UIView)
+    XCTAssertEqual(focused.accessibilityLabel, "媒体库")
   }
 
   private func isInTabBar(_ item: (any UIFocusItem)?) -> Bool {

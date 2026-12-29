@@ -137,7 +137,9 @@ struct PlaybackProgressRead {
     let budget = previewDeadline.map { ContinuousClock.now.duration(to: $0) } ?? .seconds(MediaServerHTTP.quickTimeout)
     let additional: [PlaybackPart]? = await PlaybackMetadataLookup.withinTimeout(budget) { [self] in
       do {
-        return try await scope.items.additionalParts(for: key, forceRefresh: forceRefresh, validate: scope.check) {
+        return try await scope.items.additionalParts(
+          for: key, forceRefresh: forceRefresh, panel: connection.panelRead, validate: scope.check
+        ) {
           let result = try await connection.additionalParts(itemID: id, sourceID: key.sourceID)
           var ids: Set<String> = [id, item.id]
           guard result.count == key.count - 1,
@@ -260,9 +262,14 @@ extension PlaybackVersion {
     } else if item.partList.versionItemID != source.itemID || item.firstFileID != firstFileID {
       result.partList = .unresolved
     } else if !item.parts.isEmpty {
-      result.parts[0].select(firstSource)
+      selectFirstSource(in: &result.parts[0])
     }
     return result
+  }
+
+  private func selectFirstSource(in part: inout PlaybackPart, pending: PlaybackPart.Measurement? = nil) {
+    part.select(firstSource, measurement: pending)
+    if case .primary = firstFile { part.updateChapters(from: self) }
   }
 
   func firstPart(in item: ServerMediaItem, pending: PlaybackPart.Measurement? = nil) -> PlaybackPart? {
@@ -275,7 +282,7 @@ extension PlaybackVersion {
       guard file.id == id else { return nil }
       first = item.independentFirstPart.flatMap { $0.id == id ? $0 : nil } ?? file
     }
-    first.select(firstSource, measurement: pending)
+    selectFirstSource(in: &first, pending: pending)
     return first
   }
 }
@@ -291,7 +298,7 @@ extension PlaybackPlan {
       try read.scope.check()
       let refreshed = PlaybackPlan(
         connection: connection, selection: changed.selection, episode: episode,
-        moviePilot: moviePilot, workTMDBID: workTMDBID)
+        moviePilot: moviePilot, workTMDBID: workTMDBID, pick: pick, groupEvidence: groupEvidence)
       return try await refreshed.openSelectedFile(using: read, for: transition)
     }
   }
@@ -334,6 +341,7 @@ extension PlaybackPlan {
       }
     }
     let stream = try await read.scope.run {
+      try groupEvidence?.check()
       if partIndex > 0 {
         let file = item.parts[partIndex].streamItem
         if let target {
@@ -346,13 +354,33 @@ extension PlaybackPlan {
       if let target { return try await selection.prepareStream(reopening: target.file) }
       return try await selection.openFile()
     }
+    try groupEvidence?.check()
     var result = PreparedPlayback(
       connection: connection, stream: stream, episode: episode, moviePilot: moviePilot,
       mainVersion: version, partIndex: partIndex, transition: transition, read: read)
     result.item = item
     result.workTMDBID = workTMDBID
+    result.pick = pick
     result.selectCurrentPartSource(measurement: target?.measurement ?? (partIndex == 0 ? pending : nil))
     return result
+  }
+}
+
+extension PlaybackPart {
+  /// 条目级章节只归未合并版本的文件。列表没带片源时，不能靠过滤后的版本数量判断。
+  func acceptsChapters(of file: PlaybackVersion) -> Bool {
+    if let expected = chapterPreview?.sourceID { return file.uniqueSourceID == expected }
+    return file.hasSingleSource && file.source.itemID == id
+  }
+
+  fileprivate mutating func updateChapters(from file: PlaybackVersion, embedded: [ServerChapter]? = nil) {
+    let preview = acceptsChapters(of: file) ? chapterPreview : nil
+    let server = PlaybackChapters.preferredServerList(file.source.chapters, duration: runtimeSeconds) {
+      preview?.server ?? []
+    }
+    chapterPreview = file.uniqueSourceID.map {
+      .init(sourceID: $0, server: server, embedded: embedded ?? preview?.embedded)
+    }
   }
 }
 
@@ -363,6 +391,14 @@ extension PreparedPlayback {
 
   var needsParts: Bool {
     item.hasMultipleParts && !isExtraVersion && item.partList == .unresolved
+  }
+
+  /// 只有单文件或已核对的末段才能用片尾结束整集。
+  var isFinalFile: Bool {
+    guard item.partList != .unverified else { return false }
+    guard item.hasMultipleParts else { return true }
+    guard let index = currentPartIndex else { return false }
+    return index + 1 == item.parts.count
   }
 
   /// 首段可能有独立观看记录。片长和后续段都归所选版本。
@@ -379,17 +415,15 @@ extension PreparedPlayback {
   }
 
   /// 同一版本内的时间轴和续播判断共用实测片长，即使离开该段时还不能写进度。
-  mutating func retainPartDurations(from previous: Self, measured: Double?) {
+  mutating func retainPartMetadata(from previous: Self, measured: Double?, embedded: [ServerChapter]?) {
     let measurement = previous.measurement(playerSeconds: measured)
-    if previous.stream.item.id == stream.item.id {
-      selectCurrentPartSource(measurement: measurement)
-      return
-    }
+    let sameFile = previous.stream.item.id == stream.item.id
     if let index = previous.currentPartIndex, item.parts.indices.contains(index),
       item.parts[index].id == previous.item.parts[index].id {
       item.parts[index].select(previous.selectedFileSource, measurement: measurement)
+      item.parts[index].updateChapters(from: previous.stream.version, embedded: embedded)
     }
-    selectCurrentPartSource(measurement: nil)
+    selectCurrentPartSource(measurement: sameFile ? measurement : nil)
   }
 
   fileprivate mutating func selectCurrentPartSource(measurement: PlaybackPart.Measurement?) {
@@ -415,6 +449,9 @@ extension PreparedPlayback {
       }
       let stream = try await connection.prepareStream(for: item.parts[index].streamItem, version: .automatic)
       return (stream, version)
+    }
+    if case .chapter = start, !item.parts[index].acceptsChapters(of: next.version) {
+      throw PlaybackError.server("无法确认章节版本，请在「分段」中切到第 \(index + 1) 段再选章")
     }
     // 单纯切段不算手选版本。
     var main = selected
