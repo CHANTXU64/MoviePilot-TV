@@ -12111,19 +12111,12 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let coordinator = makeCoordinator(makeService())
     let reporter = coordinator.reporterForTesting
     let session = try await startEpisodeSession(coordinator)
-    session.onFailure = { _ in }
-    let signals = EngineSignalsStandIn()
-    let player = AetherPlayer(signalsForTesting: signals.signals)
-    session.usePlayerForTesting(player)
-    let screen = MediaSession(
-      session: session,
-      onExit: { _ in coordinator.endSession(session) },
-      onSwitchItem: { _, completion in completion(.discarded) })
-    defer {
-      screen.stop()
-      coordinator.endCurrentSession()
-    }
-    screen.start()
+    var finishSwitch: ((PlaybackCoordinator.SwitchResult) -> Void)?
+    let (screen, signals) = partScreen(coordinator, session, onSwitchItem: { _, completion in
+      finishSwitch = completion
+    })
+    defer { screen.stop() }
+    let player = screen.enginePlayer
     try await signals.waitUntilEngineTakesOver(player)
     signals.finishReading(chapters: [])
     signals.hasFirstFrame = true
@@ -12165,13 +12158,25 @@ final class PlaybackCoordinatorTests: XCTestCase {
     try await stall()
     try await stall()
     XCTAssertNil(screen.playbackNotice)
+
+    // 第三次缓冲正等着补查。换集期间旧引擎不再发事件，切换失败后仍可在原文件提示。
+    play()
+    player.isShortOfSourceDataForTesting = false
+    try await setBuffering(true)
+    player.isShortOfSourceDataForTesting = true
+    screen.playNewItem(intent: PlaybackIntent(item: BaseItemDto(id: "e2")))
+    XCTAssertEqual(screen.state, .loadingItem)
+    try await Task.sleep(for: .milliseconds(1400))
+    XCTAssertNil(screen.playbackNotice, "换集准备期间不提示旧文件网速慢")
+    try XCTUnwrap(finishSwitch)(.failed("模拟换集失败"))
+    try await setBuffering(false)
+
     try await stall()
     XCTAssertEqual(screen.consumePlaybackNotice(), "网速慢，播放可能会反复卡顿")
     for _ in 0..<4 { try await stall() }
     XCTAssertNil(screen.playbackNotice)
 
     screen.stop()
-    coordinator.endCurrentSession()
     await reporter.waitForQueued()
   }
 

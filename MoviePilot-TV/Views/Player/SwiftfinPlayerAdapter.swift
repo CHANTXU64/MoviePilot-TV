@@ -972,6 +972,7 @@ final class MediaSession {
       cancelPendingSeek()
     }
     isSwitchingItem = true
+    slowSource.update(.interrupted)
     onSwitchItem(request) {
       [weak self] result in
       guard let self, !self.isStopped else { return }
