@@ -185,12 +185,31 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
   /// 文件的日期依据随单集身份保留，目录的有效性只约束本次开流。
   struct Dates: Equatable, Sendable {
     var values: Set<String> = []
+    /// 非 nil 表示靠日期区分了多个单集。详情复核时也必须能排除其余编排。
+    var alternatives: Set<String>?
+
+    static func rulesOut(_ airDate: String?, for date: String?) -> Bool {
+      if case .differs = AirDateCheck.compare(server: date, moviePilot: airDate) { return true }
+      return false
+    }
+
+    func comparison(with date: String?) -> AirDateCheck {
+      var result = AirDateCheck.unknown
+      for value in values.sorted() {
+        let check = AirDateCheck.compare(server: date, moviePilot: value)
+        if case .differs = check { return check }
+        if check == .matches { result = .matches }
+      }
+      return result
+    }
 
     func conflict(with detail: ServerMediaItem) -> AirDateCheck? {
       guard detail.tmdbEpisodeID == nil else { return nil }
-      for date in values.sorted() {
-        let check = AirDateCheck.compare(server: detail.premiereDate, moviePilot: date)
-        if case .differs = check { return check }
+      let check = comparison(with: detail.premiereDate)
+      if case .differs = check { return check }
+      if let alternatives {
+        guard check == .matches, alternatives.allSatisfy({ Self.rulesOut($0, for: detail.premiereDate) })
+        else { return .unknown }
       }
       return nil
     }
@@ -237,6 +256,27 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
     if list.isEmpty || (count.map { $0 != list.count } ?? false) { failedSeasons.insert(season) }
   }
 
+  /// 按单集 ID 比较。一个 ID 可由多组支持，只有每个仍成立的来源都明确错期时才能排除它。
+  private func uniqueMatch(
+    in possible: [Int: [Entry]], excluding rejected: Set<String>, date: String
+  ) -> (id: Int, sources: [Entry], alternatives: Set<String>)? {
+    var winner: (id: Int, sources: [Entry])?
+    var alternatives = Set<String>()
+    for (id, sources) in possible {
+      let active = sources.filter { !rejected.contains($0.group) }
+      guard !active.isEmpty else { continue }
+      let values = Set(active.compactMap(\.episode.airDate))
+      if active.allSatisfy({ Dates.rulesOut($0.episode.airDate, for: date) }) {
+        alternatives.formUnion(values)
+      } else {
+        guard winner == nil, Dates(values: values).comparison(with: date) == .matches else { return nil }
+        winner = (id, active)
+      }
+    }
+    guard let winner else { return nil }
+    return (winner.id, winner.sources, alternatives)
+  }
+
   /// 先收齐同一个文件在各套编号中的解释，再过滤本服已有的集。否则已命中集会把二选一误变成唯一。
   func applying(
     to original: ServerEpisodeIndex, hints: Hints, manual: Bool = false, unverified: Set<Int> = [],
@@ -263,21 +303,29 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
     var proofs: [String: Evidence] = [:]
     for input in original.recoveryInputs where !placed.contains(input.item.id) {
       let file = input.item, position = input.position
-      guard !superseded.contains(position.season), let possible = entries[position] else { continue }
+      guard !superseded.contains(position.season), var possible = entries[position] else { continue }
       let copy = ServerEpisodeIndex.SeasonCopy(file, listedSeriesIDs: original.listedSeriesIDs)
       let rejected = contradicted[copy] ?? []
+      let incomplete = manual || result.recoveryFailures.contains(position.season)
+      var alternatives: Set<String>?
+      if possible.count > 1, input.restriction == nil, !incomplete, let date = file.premiereDate,
+        let winner = uniqueMatch(in: possible, excluding: rejected, date: date) {
+        possible = [winner.id: winner.sources]
+        alternatives = winner.alternatives
+      }
       for (id, sources) in possible {
         guard let entry = sources.min(by: { $0.group < $1.group }) else { continue }
-        let dates = sources.map { AirDateCheck.compare(server: file.premiereDate, moviePilot: $0.episode.airDate) }
-        let conflict = dates.first { if case .differs = $0 { return true }; return false }
-        let date = conflict ?? (dates.contains(.matches) ? .matches : .unknown)
+        let dates = Dates(values: Set(sources.compactMap(\.episode.airDate)), alternatives: alternatives)
+        let date = dates.comparison(with: file.premiereDate)
         // MP 与媒体库可能使用不同译名或繁简版本，标题差异本身不能推翻唯一的编号对应。
         let state: UncertainEpisodeMatch.Recovery
         if input.restriction == .records || input.restriction == .sharedPath {
           state = .conflict
-        } else if input.restriction == .externalID || manual || possible.count != 1 || result.recoveryFailures.contains(position.season) {
+        } else if input.restriction == .externalID || incomplete || possible.count != 1 {
           state = .ambiguous
-        } else if conflict != nil || sources.allSatisfy({ rejected.contains($0.group) }) {
+        } else if case .differs = date {
+          state = .conflict
+        } else if sources.allSatisfy({ rejected.contains($0.group) }) {
           state = .conflict
         } else {
           state = date == .matches ? .dated : .numbered
@@ -289,7 +337,7 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
           recovery: state, preferredByHistory: state != .conflict && sources.contains { hints.supports($0.group, at: position) })
         if var proof = evidence[position.season] {
           // 只给自动落位的文件保留日期依据，转为本集首选后仍随同一份文件复核。
-          if !match.requiresManualConfirmation { proof.dates = Dates(values: Set(sources.compactMap(\.episode.airDate))) }
+          if !match.requiresManualConfirmation { proof.dates = dates }
           proofs[file.id] = proof
         }
         candidates[id, default: []].append(.init(item: file, match: match))

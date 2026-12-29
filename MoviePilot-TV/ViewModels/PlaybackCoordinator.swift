@@ -1301,7 +1301,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
               let file = MovieFile(
                 id: id, destination: server.destination, item: read.applying(to: item, on: connection),
                 memoryOwner: owner, requiresExternalMatch: verified)
-              return MovieFileOption(file: file, details: nil, isReadingDetails: panel != nil, requiresSourceCheck: server.proxyOnly)
+              return MovieFileOption(file: file, details: nil, isReadingDetails: panel != nil)
             }
           }
           @MainActor func show(_ options: [MovieFileOption], searching: Bool) throws {
@@ -1397,9 +1397,6 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
                 guard let index = list.servers[position].options.firstIndex(where: { $0.id.itemID == id }) else { continue }
                 list.servers[position].options[index].details = details
                 list.servers[position].options[index].isReadingDetails = false
-                list.servers[position].options[index].playbackRestriction = details.flatMap {
-                  server.playbackRestriction(sourceCount: $0.sources.count)
-                }
               }
               try publish()
             }

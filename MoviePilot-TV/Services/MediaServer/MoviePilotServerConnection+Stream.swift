@@ -98,7 +98,7 @@ extension MoviePilotServerConnection {
           url = direct
           if route.kind == "strm_direct" {
             kind = .strmDirect
-            guard !target.proxyOnly, !multi, route.headers?.isEmpty != false else { return nil }
+            guard !multi, route.headers?.isEmpty != false else { return nil }
           } else {
             kind = .mediaServer
             let match = sourceMatch(url)
@@ -108,7 +108,6 @@ extension MoviePilotServerConnection {
               // 文件被替换后 MP 仍可回显请求编号，并让代理退回新文件。旧详情里的唯一版本也须重新核对。
               throw StaleSource()
             }
-            guard !target.proxyOnly else { return nil }
             // 只接受已知的服务器认证头及公开的客户端标识。
             let allowed: Set<String> = [
               "authorization", "x-emby-token", "x-emby-authorization", "x-mediabrowser-token",
@@ -200,9 +199,6 @@ extension MoviePilotServerConnection {
         info.server_type == nil || info.server_type?.lowercased() == type, info.media_type == nil || info.media_type == "video"
       else { throw PlaybackError.notFound }
       if let id = version.uniqueSourceID, id != info.media_source_id { throw StaleSource() }
-      if let restriction = target.playbackRestriction(sourceCount: version.sources.count) {
-        throw PlaybackError.server(restriction)
-      }
       var candidates = try routes()
       guard !candidates.isEmpty else {
         if version.sources.count > 1 {
@@ -212,7 +208,6 @@ extension MoviePilotServerConnection {
           }
           throw StaleSource()
         }
-        if target.proxyOnly { throw PlaybackError.server("本次没有可用的 MoviePilot 中转地址") }
         throw PlaybackError.server("本次媒体流不可用")
       }
       var result = version

@@ -280,7 +280,7 @@ nonisolated enum PlaybackPreferences {
 
   static let moviePilotOnlyKey = "moviePilotOnlyPlayback"
 
-  /// 直连出问题（或测试经 MP 播放）时由用户打开：有完整直连配置也不直连，所有服务器都经 MoviePilot。默认关，存本机不随账号。
+  /// 打开时跳过 Emby 专用连接，按 MoviePilot 下发的播放地址取流。默认关，存本机不随账号。
   /// 只在后端支持经 MP 播放时生效（见 `PlaybackServerPool.availability`）。
   static var moviePilotOnly: Bool {
     bool(forKey: moviePilotOnlyKey, default: false)

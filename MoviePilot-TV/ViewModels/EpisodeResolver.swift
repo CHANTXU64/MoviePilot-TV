@@ -596,7 +596,7 @@ final class EpisodeResolver {
   }
 
   private static var recoveryDateChanged: PlaybackError {
-    .episodeUnavailable("文件详情的播出日期与这一集不符，请打开单集面板确认")
+    .episodeUnavailable("无法根据文件详情的播出日期确认这一集，请打开单集面板确认")
   }
 
   private func verifiedFile(
@@ -1820,7 +1820,8 @@ final class EpisodeResolver {
       if previousRecoveries.count > Self.indexCapacity { previousRecoveries.removeFirst() }
     }
     if native.checkingGroups {
-      Logger.info("[Playback] 核对其他分季顺序：\(seasons.count) 季，找回 \(result.episodeIDs.subtracting(native.episodeIDs).count) 个候选位置，未核实 \(result.recoveryFailures.count) 季")
+      let resolved = result.recoveryEvidence.values.filter { $0.dates.alternatives != nil }.count
+      Logger.info("[Playback] 核对其他分季顺序：\(seasons.count) 季，找回 \(result.episodeIDs.subtracting(native.episodeIDs).count) 个候选位置，按日期区分 \(resolved) 个文件，未核实 \(result.recoveryFailures.count) 季")
     }
     return result
   }

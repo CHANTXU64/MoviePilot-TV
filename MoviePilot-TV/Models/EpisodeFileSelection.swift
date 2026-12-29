@@ -32,7 +32,7 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
     guard !confirmed, !isManualOnly, var match, match.recovery != nil,
       let conflict = recoveryDates.conflict(with: detail) else { return self }
     match.airDate = conflict
-    match.recovery = .conflict
+    match.recovery = conflict == .unknown ? .ambiguous : .conflict
     var copy = self
     copy.match = match
     copy.usesCardPermission = false
