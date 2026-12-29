@@ -495,20 +495,18 @@ class TestTVOSRunnerTests(unittest.TestCase):
         self.assertFalse(any(call["tool"] == "xcodebuild" for call in self.calls()))
         self.assertEqual(len(self.assert_cleanup_pairs()), 2)
 
-    def test_daily_builds_and_tests_queue_separately_without_manual_cache_selection(self):
+    def test_second_daily_build_can_compile_while_simulator_tests_stay_serial(self):
         self.lock_dir.mkdir(parents=True)
         with (self.lock_dir / "test-0.lock").open("a") as test:
             fcntl.flock(test, fcntl.LOCK_EX)
             with (self.lock_dir / "compile-0.lock").open("a") as build:
                 fcntl.flock(build, fcntl.LOCK_EX)
                 runner, log = self.start_runner("daily", "--only-testing", "Suite")
-                self.wait_for_output(log, "等待编译名额")
-                self.assertFalse(any(call["tool"] == "xcodebuild" for call in self.calls()))
-            self.wait_for_output(log, "等待测试名额")
-            self.assertEqual([call["args"][0] for call in self.calls() if call["tool"] == "xcodebuild"],
-                             ["build-for-testing"])
-            with (self.lock_dir / "compile-0.lock").open("a") as build:
-                fcntl.flock(build, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.wait_for_output(log, "等待测试名额")
+                self.assertEqual([call["args"][0] for call in self.calls() if call["tool"] == "xcodebuild"],
+                                 ["build-for-testing"])
+                with (self.lock_dir / "compile-1.lock").open("a") as second:
+                    fcntl.flock(second, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.assertEqual(runner.wait(timeout=15), 0, log.read_text())
         self.assertEqual([call["args"][0] for call in self.calls() if call["tool"] == "xcodebuild"],
                          ["build-for-testing", "test-without-building"])

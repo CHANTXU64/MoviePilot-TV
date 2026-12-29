@@ -1,5 +1,7 @@
 """Reuse the local simulator build of AetherEngine, never a device or release binary."""
 
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
@@ -116,6 +118,23 @@ class EngineCache:
         return (all(path.is_file() and path.stat().st_size for path in files)
                 and (root / "Package.swift").read_bytes() == self.package.encode())
 
+    @contextmanager
+    def populate_if_missing(self, emit):
+        # Serialize only producers of this exact engine variant. A waiting build
+        # can reuse the published framework, or take over after a failed producer.
+        if not self.complete():
+            self.root.parent.mkdir(parents=True, exist_ok=True)
+            with (self.root.parent / "populate.lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    emit(f"等待复用 {self.configuration} 的 AetherEngine…")
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                if not self.complete():
+                    yield True
+                    return
+        yield False
+
     def workspace(self, repo, derived, source_packages, binary_packages):
         # Once a tree has a native source build, leave that incremental graph alone.
         if (derived / "Build/Products" / (self.configuration + "-appletvsimulator") / "AetherEngine.o").exists():
@@ -172,7 +191,7 @@ class EngineCache:
                       str(products / "AetherEngine.o"), "-o", str(framework / ENGINE))
             read_tool("xcodebuild", "-create-xcframework", "-allow-internal-distribution",
                       "-framework", str(framework), "-output", str(stage / "AetherEngine.xcframework"))
-            # The runner holds the compile lock. Only retire a broken entry once
+            # The runner holds the per-engine lock. Only retire a broken entry once
             # its replacement has passed the same checks used by readers.
             if not self.complete(stage):
                 raise OSError("新生成的引擎缓存不完整")

@@ -12,7 +12,7 @@ XCTest inside one version stays serial. Real-backend runs stay one version at a 
 """
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 import json
 import os
@@ -49,8 +49,9 @@ TOP_SHELF_SUITES = (
 )
 
 
-# Daily invocations share one build lane and one independent test lane.
-# An explicit parallel matrix can use the second slot in each phase.
+# Two worktrees may build at once. Only an explicit parallel matrix
+# may also run two simulator test sessions at once.
+MAX_CONCURRENT_BUILDS = 2
 MAX_PARALLEL_VERSIONS = 2
 RUNNER_CACHE = Path.home() / "Library/Caches/org.chantxu.MoviePilot-TV.test-tvos"
 
@@ -329,7 +330,9 @@ def phase_slot(command, gate, prefix):
     # waiting: cancellation must be able to drain the active process groups.
     testing = command[1] == "test-without-building"
     phase, label = ("test", "测试") if testing else ("compile", "编译")
-    limit = MAX_PARALLEL_VERSIONS if gate is not None else 1
+    limit = MAX_CONCURRENT_BUILDS
+    if testing:
+        limit = MAX_PARALLEL_VERSIONS if gate is not None else 1
     RUNNER_CACHE.mkdir(parents=True, exist_ok=True)
     waiting_since = None
     while True:
@@ -571,13 +574,16 @@ def run_on_simulator(args, runtime, device, result_path, derived_path, packages_
 
         def build(action, configuration, output, flags):
             command = ["xcodebuild", action, "-configuration", configuration]
-            with phase_slot(command, gate, prefix):
+            with ExitStack() as stack:
                 engine = workspace = None
+                publish = False
                 if not args.full and not args.include_backend_tests and (REPO / "MoviePilot-TV.xcodeproj").exists():
                     import tvos_engine_cache
                     try:
                         engine = tvos_engine_cache.prepare(REPO, RUNNER_CACHE / "engines", configuration)
                         if engine:
+                            # Wait for a shared cold build before claiming a compiler slot.
+                            publish = stack.enter_context(engine.populate_if_missing(emit))
                             workspace = engine.workspace(REPO, output, source_packages, binary_packages)
                     except (OSError, ValueError, KeyError, subprocess.CalledProcessError):
                         engine = None
@@ -588,8 +594,9 @@ def run_on_simulator(args, runtime, device, result_path, derived_path, packages_
                     # native builds intact when only one configuration has a binary.
                     flags[:] = ["-workspace", str(workspace), *base[2:], "-derivedDataPath", str(output),
                                 *package_flags(binary_packages)]
+                stack.enter_context(phase_slot(command, gate, prefix))
                 run([*command, *flags], gate=gate, prefix=prefix)
-                if engine and not workspace:
+                if engine and publish and not workspace:
                     try:
                         engine.publish(output, source_packages)
                     except (OSError, subprocess.CalledProcessError):
