@@ -422,6 +422,11 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
 
   /// 起播时核对的目标随播放副本进入选版和换源，不写入共享详情。
   struct EpisodeTarget: Equatable, Sendable {
+    enum Source: Equatable, Sendable {
+      case summary
+      case direct(seriesID: String?, path: String?)
+    }
+    let source: Source
     let id: Int
     let coverage: EpisodeCoverage
     let recoveryDates: EpisodeGroupRecovery.Dates
@@ -516,10 +521,16 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   func admitted(as judgement: EpisodeFileJudgement?) -> Self {
     guard let judgement else { return self }
     var result = usingListing(judgement.file)
-    if let id = judgement.tmdbEpisodeID,
-      judgement.file?.isEpisodeSummary == true || judgement.file == nil || judgement.recovery != nil {
-      result.episodeTarget = EpisodeTarget(id: id, coverage: judgement.coverage, recoveryDates: judgement.recoveryDates)
+    guard let id = judgement.tmdbEpisodeID else { return result }
+    let source: EpisodeTarget.Source
+    if let file = judgement.file, !file.isEpisodeSummary {
+      guard judgement.recovery != nil else { return result }
+      source = .direct(seriesID: file.seriesID ?? judgement.listedSeriesID ?? seriesID, path: file.path ?? path)
+    } else {
+      source = .summary
     }
+    result.episodeTarget = EpisodeTarget(
+      source: source, id: id, coverage: judgement.coverage, recoveryDates: judgement.recoveryDates)
     return result
   }
 
@@ -529,11 +540,23 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
       guard ServerEpisodeIndex.matchesSummary(self, detail) else { return false }
     }
     guard let episodeTarget else { return true }
-    var recorded = self
-    recorded.isEpisodeSummary = seriesID != nil
+    // 直连详情即使缺整剧编号，仍有本人清单中的文件可复核。中转摘要不依赖路径。
+    let recorded: Self?
+    var owner: String?
+    switch episodeTarget.source {
+    case .direct(let seriesID, let path):
+      guard detail.id == id, detail.kind == .episode, detail.hasFile,
+        path == nil || detail.path == nil || detail.path == path else { return false }
+      recorded = self
+      owner = seriesID
+    case .summary:
+      var summary = self
+      summary.isEpisodeSummary = seriesID != nil
+      recorded = summary.isEpisodeSummary ? summary : nil
+    }
     return ServerEpisodeIndex.admit(detail, as: EpisodeFileJudgement(
-      file: recorded.isEpisodeSummary ? recorded : nil, tmdbEpisodeID: episodeTarget.id,
-      coverage: episodeTarget.coverage, recoveryDates: episodeTarget.recoveryDates)) == .same
+      file: recorded, tmdbEpisodeID: episodeTarget.id, coverage: episodeTarget.coverage,
+      listedSeriesID: owner, recoveryDates: episodeTarget.recoveryDates)) == .same
   }
 
   /// 只在当前播放副本上传递已核实的季列表归属，详情缓存保持原样。

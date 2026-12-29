@@ -99,7 +99,7 @@ struct MoviePilotServerConnection: MediaServerConnection {
     let raw = detail.media_sources ?? []
     let candidates = detail.candidates
     let sources = detail.sources(for: fresh, candidates: candidates)
-    return PlaybackVersions(sources: sources) { preference in
+    return PlaybackVersions(sources: sources, detail: fresh) { preference in
       var preference = preference
       if case .automatic = preference, let source = item.partMediaSourceID, excluding.isEmpty {
         preference = .manual(source)

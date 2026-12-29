@@ -1,6 +1,6 @@
 import Foundation
 
-/// 一次播放判断内共享 MoviePilot 的读取结果。除剧集组季表与分集表集数不符时定向核对季表外，成功、
+/// 一次播放判断内共享 MoviePilot 的读取结果。追更越过旧集表或季表集数不符时，各自只定向核对一次。其余成功、
 /// 空列表、出错都留到这一次结束，详情页和各台集索引都从这里取，看到的必定是同一份（不会一处读到失败、另一处稍后读到
 /// 恢复后的列表）。`forced`（按「播放」重试）时第一次读跳过会话缓存。下一次判断用新的一份，重新读。
 /// 集列表按剧集组和季号区分，季列表按剧集组区分。调用方取消后不再发起新的读取；已发出的照常读完（会话缓存里共享）。
@@ -10,7 +10,8 @@ final class MoviePilotReads {
   private let context: EpisodePlaybackContext
   private let forced: Bool
   private let refreshingList: EpisodeListKey?
-  private var lists: [EpisodeListKey: Task<Result<[TmdbEpisode], Error>, Never>] = [:]
+  private typealias ListRead = Task<Result<[TmdbEpisode], Error>, Never>
+  private var lists: [EpisodeListKey: (task: ListRead, fromCache: Bool)] = [:]
   private var groups: Task<Result<[EpisodeGroup], Error>, Never>?
   private typealias CatalogRead = Task<Result<[TmdbSeason], Error>, Never>
   private var catalogs: [String: (task: CatalogRead, refreshed: Bool)] = [:]
@@ -81,45 +82,52 @@ final class MoviePilotReads {
     return value
   }
 
-  /// 一份集列表（`key.episodeGroup` 为 nil 是默认顺序）。
-  func seasonList(_ key: EpisodeListKey) async throws -> [TmdbEpisode] {
+  /// 本轮先按整理记录读到的缓存，后来也可能需要覆盖新入库的文件。仅缓存命中允许升级为网络读取。
+  func seasonList(_ key: EpisodeListKey, through lastNumber: Int? = nil) async throws -> [TmdbEpisode] {
     try scope.check()
-    let read: Task<Result<[TmdbEpisode], Error>, Never>
-    if let existing = lists[key] {
-      read = existing
-    } else {
-      let scope = scope, tmdbID = context.tmdbID, forced = forced
-      let refreshing = key == refreshingList
-      read = Task {
-        do {
-          return .success(try await scope.withAPI { api in
-            // 播完只重读当前季。失败时仍让已知的原生文件使用缓存。
-            let endpoint = try api.tmdbEpisodesEndpoint(tmdbID: tmdbID, season: key.season, episodeGroup: key.episodeGroup)
-            let prior = refreshing ? api.sessionScope.tmdbEpisodesCache.cachedValue(for: endpoint) : nil
-            do {
-              let list = try await api.fetchTmdbEpisodes(
-                tmdbID: tmdbID, season: key.season, episodeGroup: key.episodeGroup, forceRefresh: forced || refreshing)
-              return list.isEmpty ? prior ?? list : list
-            } catch {
-              guard let prior, !(error is CancellationError) else { throw error }
-              return prior
-            }
-          })
-        } catch {
-          return .failure(error)
-        }
+    guard let api = scope.apiService else { throw CancellationError() }
+    let endpoint = try api.tmdbEpisodesEndpoint(tmdbID: context.tmdbID, season: key.season, episodeGroup: key.episodeGroup)
+    let cache = api.sessionScope.tmdbEpisodesCache
+    if lists[key] == nil {
+      let refresh = key == refreshingList
+      let prior = refreshingList != nil && (refresh || key.episodeGroup != nil) ? cache.cachedValue(for: endpoint) : nil
+      let read = readList(key, refresh: forced || refresh, fallback: refresh ? prior : nil)
+      lists[key] = (read, !forced && !refresh && prior != nil)
+    }
+    while let read = lists[key] {
+      let result = await read.task.value
+      try scope.check()
+      // 同轮并行的调用者可能已按更新的集号升级读取，所有等待者共用该次核对。
+      guard lists[key]?.task == read.task else { continue }
+      let value = try result.get()
+      if read.fromCache, let lastNumber, !value.contains(where: { ($0.episodeNumber ?? 0) >= lastNumber }) {
+        lists[key] = (readList(key, refresh: true, fallback: value), false)
+        listReads[key] = nil
+        continue
       }
-      lists[key] = read
+      if listReads[key] == nil, key.episodeGroup == nil || !value.isEmpty {
+        if value.isEmpty { emptyLists.insert(key) }
+        listReads[key] = cache.observe(value, for: endpoint, allowUncached: value.isEmpty)
+      }
+      return value
     }
-    let result = await read.value
-    try scope.check()
-    let value = try result.get()
-    if listReads[key] == nil, let api = scope.apiService, key.episodeGroup == nil || !value.isEmpty {
-      let endpoint = try api.tmdbEpisodesEndpoint(tmdbID: context.tmdbID, season: key.season, episodeGroup: key.episodeGroup)
-      if value.isEmpty { emptyLists.insert(key) }
-      listReads[key] = api.sessionScope.tmdbEpisodesCache.observe(value, for: endpoint, allowUncached: value.isEmpty)
+    throw CancellationError()
+  }
+
+  private func readList(_ key: EpisodeListKey, refresh: Bool, fallback: [TmdbEpisode]?) -> ListRead {
+    let scope = scope, tmdbID = context.tmdbID
+    return Task {
+      do {
+        let list = try await scope.withAPI { api in
+          try await api.fetchTmdbEpisodes(
+            tmdbID: tmdbID, season: key.season, episodeGroup: key.episodeGroup, forceRefresh: refresh)
+        }
+        return .success(list.isEmpty ? fallback ?? list : list)
+      } catch {
+        if let fallback, !(error is CancellationError) { return .success(fallback) }
+        return .failure(error)
+      }
     }
-    return value
   }
 
   /// 一套编号有哪几季：`episodeGroup` 为 nil 是 MoviePilot 给的全部季（默认顺序，含特别篇第 0 季）。

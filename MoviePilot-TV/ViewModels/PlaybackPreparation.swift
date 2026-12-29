@@ -190,16 +190,24 @@ enum PlaybackPreparation {
   ) async throws -> EpisodeFileDetails {
     let server = connection.serverName
     let versions = try await connection.playbackVersions(for: item, isPlayback: false)
+    // 中转列版本时已有详情。直连的 PlaybackInfo 只给片源，仅给需要核对日期的找回候选补读单集。
+    var detail = versions.detail
+    if detail == nil, let candidate, !candidate.confirmed, !candidate.isManualOnly,
+      candidate.match?.recovery != nil, !candidate.recoveryDates.values.isEmpty {
+      detail = try await connection.item(id: item.id, timeout: MediaServerHTTP.quickTimeout)
+    }
+    let reviewed = candidate?.reviewing(detail ?? item)
+    let allowsMemory = useMemory && reviewed?.isManualOnly != true
     let selection = try selectVersion(
-      from: versions, item: item, server: server, scope: scope, workTMDBID: workTMDBID, useMemory: useMemory)
+      from: versions, item: item, server: server, scope: scope, workTMDBID: workTMDBID, useMemory: allowsMemory)
     guard let api = scope.apiService else { throw CancellationError() }
     let store = TrackMemoryStore(accountData: api.accountData)
     let identity = TrackMemoryStore.Identity(item: item, server: server, workTMDBID: workTMDBID)
     return EpisodeFileDetails(
       file: ServerFileRef(server: server, itemID: item.id), sources: versions.sources,
       defaultChoice: selection.version.choice, settings: store.settings,
-      memory: useMemory ? store.memory(for: identity?.key, serverKey: identity?.serverKey) : TrackMemory(),
-      candidate: candidate?.reviewing(selection.version.item))
+      memory: allowsMemory ? store.memory(for: identity?.key, serverKey: identity?.serverKey) : TrackMemory(),
+      candidate: reviewed)
   }
 
   /// 电影、单集直接播；整部剧接着看到的那一集播（不带集列表上下文，没有上一集、下一集）。
