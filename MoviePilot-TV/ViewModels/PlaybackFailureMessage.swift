@@ -10,6 +10,7 @@ nonisolated enum PlaybackFailureMessage {
   static let missingVideoKind = "playerMissingVideo"
   static let firstFrameTimeoutKind = "playerFirstFrameTimeout"
   static let playbackStartTimeoutKind = "playerPlaybackStartTimeout"
+  static let versionMismatchKind = "proxyVersionMismatch"
 
   /// 引擎的每个已知类别都对应一句话；`default` 只接引擎下一个版本新加的类别。
   static func message(
@@ -19,6 +20,7 @@ nonisolated enum PlaybackFailureMessage {
     if failure.kind == missingVideoKind { return "片源只有音频，没有视频轨道" }
     if failure.kind == firstFrameTimeoutKind { return "等待视频首帧超时" }
     if failure.kind == playbackStartTimeoutKind { return "视频未能及时开始播放" }
+    if failure.kind == versionMismatchKind { return "中转返回的文件与所选版本不符，请重新选择版本" }
     let kind = failure.kind.map(PlaybackErrorKind.init(rawValue:))
     if beforeFirstFrame, source?.container?.lowercased() == "bluray",
       kind == .sourceRefused || kind == .sourceOpenFailed || kind == .noPlayableTrackWithinBudget,

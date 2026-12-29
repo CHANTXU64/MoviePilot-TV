@@ -640,7 +640,7 @@ final class EpisodeResolver {
 
   private func verifiedFile(
     _ candidate: EpisodeFileCandidate, in index: ServerEpisodeIndex, on connection: any MediaServerConnection,
-    saved: EpisodeFileMemory.Record? = nil, detail: ServerMediaItem? = nil
+    saved: EpisodeFileMemory.Record? = nil, detail: ServerMediaItem? = nil, forCard: Bool = false
   ) async throws -> ServerMediaItem {
     let item: ServerMediaItem?
     if let detail { item = detail } else { item = try await serverPool.currentItem(candidate.id.itemID, on: connection) }
@@ -658,7 +658,7 @@ final class EpisodeResolver {
     else { throw PlaybackError.notFound }
     // 未确认的合并集只核实文件本身，不能拿后续集的编号要求首集文件通过核对。
     let judgement = index.judgement(
-      of: candidate.item, as: candidate.match?.possibleCombined == true ? nil : candidate.episode)
+      of: candidate.item, as: candidate.match?.possibleCombined == true ? nil : candidate.episode, forCard: forCard)
     switch ServerEpisodeIndex.admit(fresh, as: judgement) {
     case .same: break
     case .recoveryDateConflict: throw Self.recoveryDateChanged
@@ -1727,9 +1727,7 @@ final class EpisodeResolver {
     reads: MoviePilotReads? = nil
   ) async throws -> ServerEpisodeIndex {
     guard native.needsRecovery(for: ids) else { return native }
-    var current = native
-    previousRecovery(for: current, series: context.tmdbID)?.apply(to: &current)
-    return try await recover(current, context: context, round: round, reads: reads, seeking: ids)
+    return try await recover(native, context: context, round: round, reads: reads, seeking: ids)
   }
 
   private func previousRecovery(for index: ServerEpisodeIndex, series: Int) -> EpisodeGroupRecovery.Previous? {
@@ -1789,6 +1787,9 @@ final class EpisodeResolver {
     _ native: ServerEpisodeIndex, context: EpisodePlaybackContext, round: RefreshRound?, reads: MoviePilotReads?,
     seeking ids: Set<Int>, onPartial: @MainActor (ServerEpisodeIndex) async throws -> Void = { _ in }
   ) async throws -> ServerEpisodeIndex {
+    var index = native
+    previousRecovery(for: index, series: context.tmdbID)?.apply(to: &index)
+    let native = index
     let request = EpisodeGroupRecovery.Scope(native, seeking: ids)
     let seasons = request.seasons
     guard !seasons.isEmpty else { return native }
@@ -2694,15 +2695,14 @@ final class EpisodeResolver {
         ).first(where: { $0.id == file }),
           choice?.stillMatches(current) ?? current.confirmed,
           !current.isManualOnly || queued.isManualOnly,
-          choice?.usesCardPermission != true || current.match == nil || queued.context.episodeGroup == nil
-            || current.match?.episodeGroup == queued.context.episodeGroup || current.match?.recovery == .dated,
+          choice?.usesCardPermission != true || current.confirmed || current.match?.acceptsCardPlayback == true,
           queued.pick == nil || queued.pick?.file == file
         else { throw PlaybackError.episodeUnavailable("播放文件已变化，请重新选择") }
         if queued.chosenFile != nil, !current.remembered {
           try await self.verifySelectedCopy(current, in: index, context: queued.context, on: connection)
         }
         let fresh = try await self.verifiedFile(
-          current, in: index, on: connection, detail: detail)
+          current, in: index, on: connection, detail: detail, forCard: choice?.usesCardPermission == true)
         var selected = queued
         selected.coverage = index.coverage(of: current.item)
         return try await PlaybackPreparation.prepare(
@@ -2883,7 +2883,7 @@ final class EpisodeResolver {
               let attempt = try await self.prepareFirstPlayable(
                 Self.preferringFile(index.rememberedOrder[tmdbEpisodeID] == nil ? queued.preferredFile : nil,
                                     in: files, on: connection.serverName), on: connection,
-                episode: queued, tmdbEpisodeID: tmdbEpisodeID, index: index)
+                episode: queued, tmdbEpisodeID: tmdbEpisodeID, index: index, forCard: acceptance == .confirmedOnly)
               // 按季号集号对上的文件起播前核对不过（重新刮削换了外部编号、季号集号或路径）：按新证据重建这台的索引，
               // 用同样的许可再试一次。这一轮已经重建过的不再重读。
               guard attempt.prepared == nil, attempt.foundStale, pass == .credible || pass == .uncertain,
@@ -2988,7 +2988,7 @@ final class EpisodeResolver {
   /// 未提供索引时候选只是条目 ID（播放中换集），条目上没有编号时留给调用方按集索引核对。
   private func prepareFirstPlayable(
     _ candidates: [ServerMediaItem], on connection: any MediaServerConnection, episode: QueuedEpisode,
-    tmdbEpisodeID: Int, index: ServerEpisodeIndex? = nil
+    tmdbEpisodeID: Int, index: ServerEpisodeIndex? = nil, forCard: Bool = false
   ) async throws -> EpisodeAttempt {
     var attempt = EpisodeAttempt()
     for candidate in candidates {
@@ -2996,7 +2996,7 @@ final class EpisodeResolver {
         guard let fresh = try await connection.item(id: candidate.id, timeout: nil), fresh.kind == .episode
         else { return .stale(nil) }
         try scope.check()
-        let judgement = index?.judgement(of: candidate, as: tmdbEpisodeID)
+        let judgement = index?.judgement(of: candidate, as: tmdbEpisodeID, forCard: forCard)
           ?? EpisodeFileJudgement(file: nil, tmdbEpisodeID: tmdbEpisodeID)
         if candidate.isEpisodeSummary, candidate.tmdbEpisodeID == nil, fresh.tmdbEpisodeID != nil,
           ServerEpisodeIndex.matchesSummary(candidate, fresh) {

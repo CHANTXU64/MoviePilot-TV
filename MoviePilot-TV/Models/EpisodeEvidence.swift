@@ -115,6 +115,15 @@ nonisolated struct EpisodeEvidence: Equatable, Sendable {
 
   var isEmpty: Bool { independentFiles.isEmpty && lookups.isEmpty && translatedSeasons.isEmpty && checkingFiles.isEmpty }
 
+  /// 首轮还在核对时不抢先选择文件。查询超时后可以独立比对日期，但不能把查不到当作编号查空。
+  func permitsDateMatch(for file: ServerMediaItem) -> Bool {
+    switch lookups[file.id] {
+    case .conflicting, .ambiguous, .found: false
+    case .unresolved: !checkingFiles.contains(file.id)
+    case .notFound, nil: true
+    }
+  }
+
   /// 反查到的这部剧的一集；单集资料可能来自 TMDB 的文件不算（编号可能是 TMDB 按季号集号给的）。
   func lookedUp(_ file: ServerMediaItem) -> ExternalEpisodeMatch? {
     guard independentFiles.contains(file.id), case .found(let match)? = lookups[file.id] else { return nil }

@@ -190,10 +190,10 @@ enum PlaybackPreparation {
   ) async throws -> EpisodeFileDetails {
     let server = connection.serverName
     let versions = try await connection.playbackVersions(for: item, isPlayback: false)
-    // 中转列版本时已有详情。直连的 PlaybackInfo 只给片源，仅给需要核对日期的找回候选补读单集。
+    // 中转列版本时已有详情。直连的 PlaybackInfo 只给片源，仅给依赖日期的候选补读单集。
     var detail = versions.detail
     if detail == nil, let candidate, !candidate.confirmed, !candidate.isManualOnly,
-      candidate.match?.recovery != nil, !candidate.recoveryDates.values.isEmpty {
+      candidate.match?.requiredCardDate != nil || candidate.recoveryDates.needsDetail {
       detail = try await connection.item(id: item.id, timeout: MediaServerHTTP.quickTimeout)
     }
     let reviewed = candidate?.reviewing(detail ?? item)

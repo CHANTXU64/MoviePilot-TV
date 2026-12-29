@@ -10,6 +10,8 @@ nonisolated struct PlaybackPayload: Sendable, Equatable {
   }
 
   var media: Media
+  /// 仅供需要核对版本的原文件代理使用，比较的是完整文件字节数。
+  var expectedFileSize: Int64? = nil
   /// HTTP 点播打开片源时等待首字节的秒数，nil 沿用引擎默认值。
   var firstByteTimeout: TimeInterval? = nil
   /// 初次取流无响应时，引擎再次尝试读取和确认文件大小的预算。

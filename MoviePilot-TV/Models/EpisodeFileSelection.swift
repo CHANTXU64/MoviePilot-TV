@@ -29,10 +29,18 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
   }
   /// 预览详情可能比季清单多出日期反证。面板要先展示风险，用户才能决定是否仍播这份文件。
   func reviewing(_ detail: ServerMediaItem) -> Self {
-    guard !confirmed, !isManualOnly, var match, match.recovery != nil,
-      let conflict = recoveryDates.conflict(with: detail) else { return self }
-    match.airDate = conflict
-    match.recovery = conflict == .unknown ? .ambiguous : .conflict
+    guard !confirmed, !isManualOnly, var match else { return self }
+    if let expected = match.requiredCardDate, detail.tmdbEpisodeID == nil {
+      let date = AirDateCheck.compare(server: detail.premiereDate, moviePilot: expected)
+      guard date != .matches else { return self }
+      // 原生按号匹配只撤销快捷起播，用户仍能像原来一样确认播放、续播和连播。
+      match.airDate = date
+      match.nativeAirDate = nil
+    } else {
+      guard match.recovery != nil, let conflict = recoveryDates.conflict(with: detail) else { return self }
+      match.airDate = conflict
+      match.recovery = conflict == .unknown ? .ambiguous : .conflict
+    }
     var copy = self
     copy.match = match
     copy.usesCardPermission = false

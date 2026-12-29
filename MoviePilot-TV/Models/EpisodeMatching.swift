@@ -394,6 +394,8 @@ nonisolated struct UncertainEpisodeMatch: Equatable, Sendable {
   var titleMatches = false
 
   var permitsNumberPlayback = false
+  /// 原生编号对应的 TMDB 日期。展示顺序改变时仍按同一个单集 ID 核实。
+  var nativeAirDate: String?
   var corroboratedByRecord = false
   var possibleCombined = false
   /// 补回的文件仍按号复核。编排唯一不等于媒体服务器给出了单集 ID。
@@ -405,7 +407,14 @@ nonisolated struct UncertainEpisodeMatch: Equatable, Sendable {
 
   /// 仅对当前候选适用，不能把同一集的其他副本一起放宽。
   var acceptsCardPlayback: Bool {
-    (recovery == .dated || corroboratedByRecord || (permitsNumberPlayback && episodeGroup == nil)) && !requiresManualConfirmation
+    (nativeAirDate != nil || recovery == .dated || corroboratedByRecord || (permitsNumberPlayback && episodeGroup == nil))
+      && !requiresManualConfirmation
+  }
+
+  /// 只有实际依赖日期获得快捷播放资格的候选需要复核，原本就能按号播的中转文件保持原规则。
+  var requiredCardDate: String? {
+    guard !permitsNumberPlayback, !corroboratedByRecord, !requiresManualConfirmation else { return nil }
+    return nativeAirDate
   }
 
   /// 仅在面板里明确选中这份文件后播放，不能以它自动接播或记住对应关系。
@@ -833,9 +842,10 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
         }
         let hasNoMetadata = file.externalIDs.isEmpty && AirDateCheck.day(file.premiereDate) == nil
         // 同剧原生编号和日期同时吻合时允许单集快捷播放，不改变文件归属和连播规则。
-        let datedNative = airDate == .matches && key.episodeGroup == nil && copy.seriesID != nil
+        let single = range.count == 1 && (file.episodeNumberEnd == nil || file.episodeNumberEnd == file.episodeNumber)
+        let datedNative = single && airDate == .matches && key.episodeGroup == nil && copy.seriesID != nil
           && file.seasonNumber == key.season && file.episodeNumber == range.lowerBound
-          && !plan.conflicts.contains(file.id) && evidence.lookups[file.id]?.leavesFileUnplaced != true
+          && !plan.conflicts.contains(file.id) && evidence.permitsDateMatch(for: file)
         var matched = false
         for number in range {
           guard let id = season.episodes[number]?.id else { continue }
@@ -844,8 +854,8 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
             hasConsistentSeasonOffset: hasOffset, serverHasNoMetadata: hasNoMetadata,
             identityConflict: evidence.conflicts(file), numberingConflict: plan.conflicts.contains(file.id),
             titleMatches: titleMatches,
-            permitsNumberPlayback: (datedNative || (permitsNumberPlayback && file.seriesID != nil)) && range.count == 1
-              && (file.episodeNumberEnd == nil || file.episodeNumberEnd == file.episodeNumber),
+            permitsNumberPlayback: permitsNumberPlayback && file.seriesID != nil && single,
+            nativeAirDate: datedNative ? first?.airDate : nil,
             corroboratedByRecord: plan.possibleCombinations[file.id] != nil && file.seriesID != nil)
           uncertain[id, default: []].append(UncertainFile(item: file, match: match))
           matched = true
@@ -1437,7 +1447,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
 
   /// 起播前现读的条目还能不能按之前的判断播。按集起播（`EpisodeResolver.prepareFirstPlayable`）和详情页
   /// 「继续播放」按服务器上这份续播（`PlaybackTarget.seriesFile`）都按这一处：
-  /// - 当成某一集播时复核条目仍对应目标单集。仅自动找回的文件需排除详情日期反证。
+  /// - 当成某一集播时复核条目仍对应目标单集。依赖日期自动选择的文件还要排除详情日期反证。
   /// - 对不到集列表的：按原文件播，复核同剧、季集范围和已有编号。摘要补出的编号没有指定的目标集要比对。
   static func admit(_ fresh: ServerMediaItem, as judgement: EpisodeFileJudgement) -> Recheck {
     if judgement.recoveryDates.conflict(with: fresh) != nil { return .recoveryDateConflict }
@@ -1483,12 +1493,17 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
   }
 
   /// 判断「这份文件按哪一集播」时，起播前复核要用的依据（见 `admit`）。`tmdbEpisodeID` 为 nil：对不到集列表。
-  func judgement(of file: ServerMediaItem, as tmdbEpisodeID: Int?) -> EpisodeFileJudgement {
+  func judgement(of file: ServerMediaItem, as tmdbEpisodeID: Int?, forCard: Bool = false) -> EpisodeFileJudgement {
     let proof = tmdbEpisodeID == nil ? nil : recoveryEvidence[file.id]
+    var dates = proof?.dates ?? .init()
+    if forCard, proof == nil, let id = tmdbEpisodeID,
+      let expected = uncertainEpisodes(tmdbEpisodeID: id).first(where: { $0.item.id == file.id })?.match.requiredCardDate {
+      dates = .init(values: [expected], alternatives: [])
+    }
     return EpisodeFileJudgement(
       file: file, tmdbEpisodeID: tmdbEpisodeID, basis: confirmedBy[file.id],
       coverage: coverage(of: file), listedSeriesID: listedSeriesIDs[file.id],
-      recovery: proof, recoveryDates: proof?.dates ?? .init())
+      recovery: proof, recoveryDates: dates)
   }
 
   struct WatchedFile: Sendable {

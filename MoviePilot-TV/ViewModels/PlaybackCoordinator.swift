@@ -1810,7 +1810,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       startup: PlaybackStartup(requested: requested, prewarm: prewarm))
     session.bindingNotice = { [weak self] connection in
       guard let server = self?.serverPool.takeBindingWarning(for: connection) else { return nil }
-      return "「\(server.name)」账号绑定已失效，观看进度照常保存。请在 MoviePilot 网页重新绑定。"
+      return EmbyServerConnection.bindingNotice(server: server.name, savesProgress: true)
     }
     if !prepared.isManualOnly { session.episodeQueue = self }
     if !prepared.isManualOnly, let destination = prepared.playbackDestination, let account = apiService?.accountData,

@@ -124,15 +124,16 @@ struct EpisodePanelSelection {
     }
     active = file?.request == request ? file?.selection : nil
     let preview = active?.details.candidate
-    let displayed = preview?.isManualOnly == true ? preview : current
+    let dateWarning = current?.match?.requiredCardDate != nil && preview?.match?.acceptsCardPlayback == false
+    let displayed = preview?.isManualOnly == true || dateWarning ? preview : current
     if pending.catalogUnavailable {
       // 试看入库状态可以跨重读保留，但不能替代本轮服务器目录。
       panel = .init(.caution, "未能读取媒体服务器配置", entry.availability?.message, buttons: [.recheck])
     } else {
-      panel = offersPlayback ? Self.panel(for: entry, chosen: selection, current: displayed) : entry.panel
+      panel = offersPlayback ? Self.panel(for: entry, chosen: dateWarning ? displayed : selection, current: displayed) : entry.panel
     }
     // 选轨已经绑定预览的文件。仅因仍在搜索、保留草稿而锁定它，不代表用户另选了副本。
-    let lockFile = displayed?.isManualOnly == true || pin?.selectedFromMenu == true
+    let lockFile = dateWarning || displayed?.isManualOnly == true || pin?.selectedFromMenu == true
       || (active?.pick == nil && (searching || selection != nil))
     choice = EpisodePlaybackChoice(file: displayed, isFileChosen: lockFile, pick: active?.pick)
   }

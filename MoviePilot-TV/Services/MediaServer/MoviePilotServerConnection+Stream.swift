@@ -131,25 +131,30 @@ extension MoviePilotServerConnection {
           makeCredentials: credentials, sourceDescription: sourceDescription(kind))
       }
       guard multi, !target.isMoviePilotLocal else { return routes }
-      // 有能独立核实版本的地址时，只在这些地址之间切换。明确的版本冲突也不能靠代理回显洗掉。
+      // 同一清单中可单独核实的直连优先。若有任何一条明确指错版本，保留其余正确的直连，但不信代理回显。
       let verified = routes.filter { $0.kind == .mediaServer }
-      if !verified.isEmpty { return verified }
-      if conflictingSource { throw StaleSource() }
-      return routes
+      if conflictingSource {
+        guard !verified.isEmpty else { throw StaleSource() }
+        return verified
+      }
+      return verified + routes.filter { $0.kind == .moviePilotProxy }
     }
 
     /// 外部代理可能回退到默认文件。开流前用本人最新详情核对实际版本，不能只信清单回显的编号。
-    private func verifyProxyVersion() async throws {
+    private func verifyProxyVersion() async throws -> Int64? {
       guard let id = version.uniqueSourceID,
         let detail = try await client.detail(version.firstFileID, forceRefresh: true),
-        let current = detail.item(), current.hasFile, current.kind == version.item.kind,
+        let current = detail.item(partSourceID: version.item.partMediaSourceID, partSeconds: version.item.runtimeSeconds),
+        current.hasFile, current.kind == version.item.kind,
         version.item.admitsDetail(current),
         let sources = detail.media_sources,
         let offset = PlaybackVersionPolicy.UniqueIDs(ids: sources.map(\.id))[id]
       else { throw StaleSource() }
-      if let size = version.source.fileSize, let latest = sources[offset].size, latest != size {
+      let latest = sources[offset].size.flatMap { $0 > 0 ? $0 : nil }
+      if let size = version.source.fileSize, size > 0, let latest, latest != size {
         throw StaleSource()
       }
+      return latest ?? version.source.fileSize
     }
 
     /// 只有代理路由经过 MoviePilot，其余由电视直接连到媒体服务器或 STRM 里写的地址。
@@ -231,8 +236,15 @@ extension MoviePilotServerConnection {
         }
         throw PlaybackError.server("本次媒体流不可用")
       }
-      if !target.isMoviePilotLocal, version.sources.count > 1, candidates.first?.kind == .moviePilotProxy {
-        try await verifyProxyVersion()
+      if !target.isMoviePilotLocal, version.sources.count > 1, candidates.contains(where: { $0.kind == .moviePilotProxy }) {
+        // 直连地址已明确指向所选版本时无需再查详情。代理实际返回的文件仍可能不同。
+        let size = candidates.first?.kind == .moviePilotProxy ? try await verifyProxyVersion() : version.source.fileSize
+        // STRM 的大小可能属于指针文件，不能用来核对真实视频。
+        if let size, size > 0, !version.source.isRemote, version.source.container?.lowercased() != "strm" {
+          for i in candidates.indices where candidates[i].kind == .moviePilotProxy {
+            candidates[i].payload.expectedFileSize = size
+          }
+        }
       }
       var result = version
       let external = sidecars()
