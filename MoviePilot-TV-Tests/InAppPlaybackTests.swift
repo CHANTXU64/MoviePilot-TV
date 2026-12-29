@@ -37088,7 +37088,7 @@ extension PlaybackCoordinatorTests {
 
   func testMPUserdataPromptsAfterFirstFrameAndNeverWritesForEitherRole() async throws {
     for admin in [true, false] {
-      for type in ["emby", "jellyfin"] {
+      for type in ["emby", "jellyfin", "ugreen"] {
         PlaybackURLProtocol.stub.reset()
         let (coordinator, _, session) = try await mpProgressSession(mode: "userdata", type: type, admin: admin)
         let (screen, engine) = partScreen(coordinator, session)
@@ -37100,7 +37100,9 @@ extension PlaybackCoordinatorTests {
         engine.hasFirstFrame = true
         try await waitUntil { player.firstFrameAt != nil && !screen.isPlayerCovered }
         session.handleCurrent(.updated)
-        XCTAssertEqual(screen.consumePlaybackNotice(), "本次不保存观看进度，请在 MoviePilot 网页的「个人信息」里绑定媒体服务器账号")
+        // 绿联不支持绑定个人账号，不能让人去绑定。
+        let advice = type == "ugreen" ? "" : "，请在 MoviePilot 网页的「个人信息」里绑定媒体服务器账号"
+        XCTAssertEqual(screen.consumePlaybackNotice(), "本次不保存观看进度" + advice)
         session.handleCurrent(.positionConfirmed(7000, isPlaying: true))
         session.handleCurrent(.statusChanged(.paused))
         session.handleCurrent(.tracksConfirmed(nil))
