@@ -1226,12 +1226,12 @@ nonisolated enum PlaybackDuration {
 
 /// 播放界面的章节，依次取：
 /// 1. 光盘标题使用引擎给的章节。普通文件优先用媒体服务器给所播片源的章节；
-/// 2. 文件里内嵌、播放器读到的章节（服务器还没分析出章节时）。要等播放器读完文件，之前界面先显示「正在读取」；
+/// 2. 播放器读到的内嵌章节。等待读取时，整片时间轴先显示已有章节和各段入口，单文件列表显示「正在读取」；
 /// 3. 都没有时按片长每 10 分钟分一段，名字和 Emby 自动分段的一样（「章节 N」），没有截图。几个小时的片子只靠进度条很难定位。
 /// 片长取 `PlaybackDuration`：起播后以播放器读到的为准，章节随之重算。
 nonisolated enum PlaybackChapters {
   enum Resolution: Equatable {
-    /// 服务器没有章节，播放器还没读完文件。
+    /// 只显示当前文件时，服务器章节不足以分章，播放器还没读完。
     case waitingForPlayer
     /// 空表示不显示章节。
     case chapters([ServerChapter])
@@ -1285,6 +1285,9 @@ nonisolated enum PlaybackChapters {
       } else {
         chapters = generated(duration: duration)
       }
+    } else if case .timeline = scope {
+      // 当前段还在读取，先保留真实章节，按片长分章要等引擎确认。
+      chapters = remote
     } else {
       return .waitingForPlayer
     }
