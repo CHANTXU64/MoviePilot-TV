@@ -181,7 +181,7 @@ nonisolated struct EpisodeFilePath: Sendable {
   let stemPath: String
 
   var filename: String { tail[tail.count - 1] }
-  private let basename: String
+  fileprivate let basename: String
   private let season: Int?
   private let episode: Int?
 
@@ -226,8 +226,6 @@ nonisolated struct EpisodeFilePath: Sendable {
     /// STRM 对应同名合并视频，只有服务器自己标明了相同的起止集才算数。
     var needsDeclaredRange = false
     var sharedVersion = false
-    /// 同一整理目标有互斥归属。多个不同目录的后缀同样接近，只表示找不到唯一记录。
-    var conflictingRecords = false
 
     var requiresCompleteHistory: Bool {
       rank != .exact && !needsDeclaredRange && (placement?.episodes.count ?? 0) > 1
@@ -246,8 +244,7 @@ nonisolated struct EpisodeFilePath: Sendable {
 
   /// 只比较同一台服务器上的文件。同一路径下集号或剧集组互相矛盾时不采信。
   static func matches(
-    _ records: [EpisodeTransferRecord], paths: [Self], unresolvedPaths: Set<String> = [],
-    conflictingPaths: Set<String> = []
+    _ records: [EpisodeTransferRecord], paths: [Self], unresolvedPaths: Set<String> = []
   ) -> [String: Match] {
     let byName = Dictionary(grouping: paths, by: \.filename).mapValues { Dictionary(grouping: $0, by: \.stemPath) }
     var best: [String: Match] = [:]
@@ -279,14 +276,12 @@ nonisolated struct EpisodeFilePath: Sendable {
           let uniquePath = ranks[stem] == strongest && unique
           let proposed = Match(
             rank: rank, placement: uniquePath && !unresolved ? placement : nil,
-            needsDeclaredRange: multi && !sameName, sharedVersion: hasOriginal && !sameName,
-            conflictingRecords: uniquePath && sameName && conflictingPaths.contains(path.fullPath))
+            needsDeclaredRange: multi && !sameName, sharedVersion: hasOriginal && !sameName)
           if let current = best[file.fullPath] {
             if current.rank > rank { continue }
             if current.rank == rank {
-              let conflict = current.conflictingRecords || proposed.conflictingRecords
-              if current.placement != proposed.placement || current.needsDeclaredRange != proposed.needsDeclaredRange || conflict {
-                best[file.fullPath] = Match(rank: rank, placement: nil, conflictingRecords: conflict)
+              if current.placement != proposed.placement || current.needsDeclaredRange != proposed.needsDeclaredRange {
+                best[file.fullPath] = Match(rank: rank, placement: nil)
                 continue
               }
               if !current.sharedVersion { continue }
@@ -686,8 +681,9 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
       return Self.episodeID(number: first, in: lists[placement.list])
     })
     let seasonEvidence = lists.mapValues(SeasonEvidence.init)
+    let transfers = history ?? .init(records: records)
     var plan = Plan(
-      episodes: episodes, history: history ?? .init(records: records), listedSeriesIDs: listedSeriesIDs, lists: seasonEvidence)
+      episodes: episodes, history: transfers, listedSeriesIDs: listedSeriesIDs, lists: seasonEvidence)
     self.incompleteReason = incompleteReason
     var confirmed: [Int: [ServerMediaItem]] = [:]
     var uncertain: [Int: [UncertainFile]] = [:]
@@ -877,7 +873,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
       }
     }
     recoveryInputs = EpisodeGroupRecovery.Input.prepare(
-      pending, evidence: evidence, conflictingRecords: plan.conflictingRecords,
+      pending, evidence: evidence, transfers: transfers, files: plan.files,
       occupied: {
         var paths = Set(confirmedByPath.keys)
         for files in uncertain.values { paths.formUnion(files.compactMap(\.item.path)) }
@@ -1095,7 +1091,6 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
     var comparisonLists = Set<EpisodeListKey>()
     var uncertainGroupEpisodes = Set<Int>()
     let conflicts: Set<String>
-    private(set) var conflictingRecords = Set<String>()
     var possibleCombinations: [String: EpisodePlacement] = [:]
 
     private struct Directory: Hashable {
@@ -1129,9 +1124,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
         }
       }
       let local = paths.map(\.path)
-      let matches = EpisodeFilePath.matches(
-        history.records, paths: local, unresolvedPaths: history.unresolvedPaths,
-        conflictingPaths: lists == nil ? [] : history.conflictingPaths)
+      let matches = EpisodeFilePath.matches(history.records, paths: local, unresolvedPaths: history.unresolvedPaths)
       let prefixMatches = history.completePrefixRecords.isEmpty ? [:]
         : EpisodeFilePath.matches(history.completePrefixRecords, paths: local)
       var resolved: [String: EpisodePlacement] = [:]
@@ -1139,7 +1132,6 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
       for file in paths {
         guard let match = file.path.match(in: matches) else { continue }
         guard let placement = match.placement else {
-          if match.conflictingRecords { conflictingRecords.insert(file.item.id) }
           if match.rank == .exact || file.item.tmdbEpisodeID == nil { conflicts.insert(file.item.id) }
           continue
         }
@@ -1568,15 +1560,30 @@ nonisolated struct EpisodeTransferEvidence: Sendable {
   var complete = true
   var unresolvedPaths = Set<String>()
   var priorConflicts = Set<String>()
-  var conflictingPaths: Set<String> {
-    priorConflicts.union(TransferRecordQuery.Batch.conflicts(in: records))
-  }
   var completePrefixRecords: [EpisodeTransferRecord] = []
   var isPreview = false
   var cachedSingles: [EpisodePlacement] = []
 }
 
 extension EpisodeTransferEvidence {
+  /// 同一路径的互斥历史只能限制找回，不能拿来给文件指定集号。即使本轮没有读到那一页也要独立核对。
+  /// 完整路径优先；跨挂载仅接受本服同名、同扩展名且目录后缀唯一的文件。
+  nonisolated func conflictingFiles(in files: [ServerMediaItem]) -> Set<String> {
+    let paths = priorConflicts.union(TransferRecordQuery.Batch.conflicts(in: records))
+    guard !paths.isEmpty else { return [] }
+    let local = Set(files.compactMap { $0.path.map(EpisodeFilePath.normalized) })
+    let byName = Dictionary(grouping: local.compactMap { EpisodeFilePath(path: $0) }, by: \.basename)
+    var conflicts = paths.intersection(local)
+    for path in paths.subtracting(local) {
+      guard let target = EpisodeFilePath(path: path), let candidates = byName[target.basename] else { continue }
+      let ranks = candidates.map { ($0.fullPath, $0.commonSuffixRank(with: target)) }
+      guard let best = ranks.max(by: { $0.1 < $1.1 }), best.1 >= 2,
+        ranks.count(where: { $0.1 == best.1 }) == 1 else { continue }
+      conflicts.insert(best.0)
+    }
+    return conflicts
+  }
+
   nonisolated init(batch: TransferRecordQuery.Batch, prefixes: Set<String>) {
     self.init(records: batch.records, complete: batch.complete)
     guard !complete else { return }

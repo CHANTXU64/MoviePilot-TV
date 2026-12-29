@@ -25,24 +25,25 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
     let restriction: Restriction?
 
     static func prepare(
-      _ files: [ServerMediaItem], evidence: EpisodeEvidence, conflictingRecords: Set<String>,
+      _ pending: [ServerMediaItem], evidence: EpisodeEvidence, transfers: EpisodeTransferEvidence, files: [ServerMediaItem],
       occupied: () -> Set<String>
     ) -> [Self] {
-      guard !files.isEmpty else { return [] }
+      guard !pending.isEmpty else { return [] }
       var positions: [String: Set<Position>] = [:]
-      for file in files {
+      for file in pending {
         guard let path = file.path, let position = Position(file) else { continue }
         positions[EpisodeFilePath.normalized(path), default: []].insert(position)
       }
       let placed = positions.isEmpty ? [] : Set(occupied().map(EpisodeFilePath.normalized))
-      return files.compactMap { file in
+      let conflicts = positions.isEmpty ? [] : transfers.conflictingFiles(in: files)
+      return pending.compactMap { file in
         guard let position = Position(file) else { return nil }
         let restriction: Restriction?
         let path = file.path.map(EpisodeFilePath.normalized)
         if let path, placed.contains(path) { return nil }
         if let path, (positions[path]?.count ?? 0) > 1 {
           restriction = .sharedPath
-        } else if conflictingRecords.contains(file.id) {
+        } else if let path, conflicts.contains(path) {
           restriction = .records
         } else if evidence.lookups[file.id]?.leavesFileUnplaced == true {
           restriction = .externalID
@@ -54,21 +55,61 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
     }
   }
 
+  /// 编排表按季共享，媒体库清单按副本核实。表覆盖了某季，不能说明所有副本的这一季都已读到。
+  struct Scope {
+    typealias Copy = ServerEpisodeIndex.SeasonCopy
+    private(set) var numbers: [Int: Set<Int>] = [:]
+    private var copies = Set<Copy>()
+    private let targets: Set<Int>
+    var seasons: Set<Int> { Set(numbers.keys) }
+
+    init(_ index: ServerEpisodeIndex, seeking ids: Set<Int> = []) {
+      targets = ids.isEmpty ? [] : ids.subtracting(index.episodeIDs)
+      for input in index.recoveryInputs {
+        let file = input.item, position = input.position
+        numbers[position.season, default: []].insert(position.number)
+        let copy = Copy(file, listedSeriesIDs: index.listedSeriesIDs)
+        guard let id = copy.seriesID, index.copyCoverage.covers(file, in: id) else { continue }
+        copies.insert(copy)
+      }
+    }
+
+    /// 只在本人实际有文件的位置核对目标。跨编排时显示季号无法限定原生季，目标只决定是否补查。
+    func uncoveredSeasons(in directory: EpisodeGroupRecovery) -> Set<Int> {
+      var missing = targets
+      var gaps = Set<Int>()
+      for (season, episodes) in numbers {
+        for number in episodes {
+          guard let mappings = directory.entries[Position(season: season, number: number)] else {
+            gaps.insert(season)
+            continue
+          }
+          if !missing.isEmpty { missing.subtract(mappings.keys) }
+        }
+      }
+      return missing.isEmpty ? gaps : seasons
+    }
+
+    func verifiedCopies(excluding failed: Set<Int>) -> Set<Copy> {
+      copies.filter { copy in copy.season.map { !failed.contains($0) } == true }
+    }
+  }
+
   /// 仅记录本次登录实际找回过的文件。展示顺序可变，文件和原生位置必须仍在本人清单中。
   struct Previous {
     let destination: PlaybackServer.Destination
     let series: Int
     private struct File: Hashable {
       let id: String
-      let copy: String?
+      let copy: Scope.Copy
       let path: String?
-      let position: Position?
+      let number: Int?
 
       init(_ item: ServerMediaItem, in index: ServerEpisodeIndex) {
         id = item.id
-        copy = item.seriesID ?? index.listedSeriesIDs[item.id]
+        copy = Scope.Copy(item, listedSeriesIDs: index.listedSeriesIDs)
         path = item.path
-        position = Position(item)
+        number = item.episodeNumber
       }
     }
     private var ids: [File: Set<Int>] = [:]
@@ -86,16 +127,13 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
 
     var isEmpty: Bool { ids.isEmpty }
 
-    mutating func update(from index: ServerEpisodeIndex, checkedSeasons: Set<Int>) {
-      // 原生季表失败的文件不会进入本轮找回，不能用另一季的成功清掉它们的判缺依据。
-      ids = ids.filter { file, _ in
-        guard let position = file.position else { return false }
-        return !checkedSeasons.contains(position.season)
-      }
+    mutating func update(from index: ServerEpisodeIndex, verified: Set<Scope.Copy>) {
+      ids = ids.filter { !verified.contains($0.key.copy) }
       for (episode, candidates) in index.uncertain {
         for candidate in candidates where candidate.match.recovery != nil {
-          guard let season = candidate.item.seasonNumber, checkedSeasons.contains(season) else { continue }
-          ids[File(candidate.item, in: index), default: []].insert(episode)
+          let file = File(candidate.item, in: index)
+          guard verified.contains(file.copy) else { continue }
+          ids[file, default: []].insert(episode)
         }
       }
     }
@@ -264,13 +302,11 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
   /// 每个任务依次读一组的季表和相关分集表。组内季号取季表的 order，不能用单集原季号。
   @MainActor
   static func read(
-    files: [ServerMediaItem], groups: [EpisodeGroup], preferred: @MainActor () -> Set<String>, reads: MoviePilotReads,
+    _ request: Scope, groups: [EpisodeGroup], preferred: @MainActor () -> Set<String>, reads: MoviePilotReads,
     onPartial: @MainActor (Self) async throws -> Void
   ) async throws -> Self {
     var result = Self()
-    let positions = files.compactMap(Position.init)
-    let lastNumbers = Dictionary(positions.map { ($0.season, $0.number) }, uniquingKeysWith: max)
-    let seasons = Set(lastNumbers.keys)
+    let seasons = request.seasons
     var seen: Set<String> = []
     let ids = groups.compactMap { group -> String? in
       guard group.episode_count != 0 else { return nil }
@@ -278,71 +314,113 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
       else { result.failedSeasons = seasons; return nil }
       return seen.insert(id).inserted ? id : nil
     }
-    try await withThrowingTaskGroup(of: Self.self) { tasks in
+    let base = result
+    var responses: [String: GroupRead] = [:]
+    try await readGroups(ids, request: request, covering: [], preferred: preferred, reads: reads) { id, group, remaining in
+      responses[id] = group
+      result.merge(group.value)
+      if remaining > 0, !group.value.entries.isEmpty {
+        var interim = result
+        interim.failedSeasons = seasons
+        try await onPartial(interim)
+      }
+    }
+
+    let uncovered = request.uncoveredSeasons(in: result)
+    let retry = ids.filter { id in
+      guard let group = responses[id], !group.absent.isDisjoint(with: uncovered) else { return false }
+      return reads.canRefreshCatalog(id)
+    }
+    guard !retry.isEmpty else { return result }
+    try await readGroups(retry, request: request, covering: uncovered, preferred: preferred, reads: reads) { id, group, _ in
+      responses[id] = group
+    }
+    // 复核可能同时撤销旧目录里的位置。每组只使用最新的一份，保留其他组已经核实的结果。
+    result = base
+    for id in ids {
+      if let group = responses[id] { result.merge(group.value) }
+    }
+    return result
+  }
+
+  private mutating func merge(_ other: Self) {
+    failedSeasons.formUnion(other.failedSeasons)
+    for (position, byID) in other.entries {
+      for (id, sources) in byID {
+        entries[position, default: [:]][id, default: []].append(contentsOf: sources)
+      }
+    }
+  }
+
+  private struct GroupRead: Sendable {
+    let value: EpisodeGroupRecovery
+    var absent: Set<Int> = []
+  }
+
+  @MainActor
+  private static func readGroups(
+    _ ids: [String], request: Scope, covering seasons: Set<Int>, preferred: @MainActor () -> Set<String>,
+    reads: MoviePilotReads, receive: @MainActor (String, GroupRead, Int) async throws -> Void
+  ) async throws {
+    try await withThrowingTaskGroup(of: (String, GroupRead).self) { tasks in
       var waiting = ids[...]
       var remaining = ids.count
       // 本人历史可能晚于首批季表请求返回，只调整还没派发的组。
       func submitNext(_ priority: Set<String>) {
         let index = waiting.firstIndex(where: priority.contains) ?? waiting.startIndex
         let id = waiting.remove(at: index)
-        tasks.addTask { try await readGroup(id, lastNumbers: lastNumbers, reads: reads) }
+        tasks.addTask { (id, try await readGroup(id, request: request, covering: seasons, reads: reads)) }
       }
       let initial = preferred()
       for _ in 0..<min(ids.count, EpisodeMatchLoader.concurrentListReads) { submitNext(initial) }
-      while let next = try await tasks.next() {
+      while let (id, group) = try await tasks.next() {
         try Task.checkCancellation()
         remaining -= 1
         if !waiting.isEmpty { submitNext(preferred()) }
-        result.failedSeasons.formUnion(next.failedSeasons)
-        for (position, byID) in next.entries {
-          for (id, values) in byID {
-            result.entries[position, default: [:]][id, default: []].append(contentsOf: values)
-          }
-        }
-        if remaining > 0, !next.entries.isEmpty {
-          var interim = result
-          interim.failedSeasons = seasons
-          try await onPartial(interim)
-        }
+        try await receive(id, group, remaining)
       }
     }
-    return result
   }
 
   @MainActor
-  private static func readGroup(_ id: String, lastNumbers: [Int: Int], reads: MoviePilotReads) async throws -> Self {
-    let seasons = Set(lastNumbers.keys)
+  private static func readGroup(
+    _ id: String, request: Scope, covering required: Set<Int>, reads: MoviePilotReads
+  ) async throws -> GroupRead {
+    let seasons = request.seasons
     let catalog: [TmdbSeason]
     do {
-      catalog = try await reads.seasons(episodeGroup: id)
+      catalog = try await reads.seasons(episodeGroup: id, covering: required)
     } catch {
       try Task.checkCancellation()
-      return .unavailable(seasons)
+      return GroupRead(value: .unavailable(seasons))
     }
-    guard !catalog.isEmpty else { return .unavailable(seasons) }
-    let initial = try await readLists(id, lastNumbers: lastNumbers, catalog: catalog, reads: reads)
-    guard initial.mismatch else { return initial.result }
+    guard !catalog.isEmpty else { return GroupRead(value: .unavailable(seasons)) }
+    let initial = try await readLists(id, numbers: request.numbers, catalog: catalog, reads: reads)
+    guard initial.mismatch else {
+      return GroupRead(value: initial.result, absent: seasons.subtracting(catalog.compactMap(\.season_number)))
+    }
 
     // 追更时分集表可能先更新。整组共用一次季表复核，按最新目录重新判断哪些季存在，分集表沿用本轮快照。
-    let latest = try await reads.seasons(episodeGroup: id, rechecking: catalog)
-    guard latest != catalog else { return initial.result }
-    return try await readLists(id, lastNumbers: lastNumbers, catalog: latest, reads: reads).result
+    let latest = try await reads.seasons(episodeGroup: id, rechecking: true)
+    guard latest != catalog else { return GroupRead(value: initial.result) }
+    let updated = try await readLists(id, numbers: request.numbers, catalog: latest, reads: reads)
+    return GroupRead(value: updated.result)
   }
 
   @MainActor
   private static func readLists(
-    _ id: String, lastNumbers: [Int: Int], catalog: [TmdbSeason], reads: MoviePilotReads
+    _ id: String, numbers: [Int: Set<Int>], catalog: [TmdbSeason], reads: MoviePilotReads
   ) async throws -> (result: Self, mismatch: Bool) {
     var result = Self()
     var mismatch = false
     var found: Set<Int> = []
     for entry in catalog {
-      guard let season = entry.season_number, season >= 0 else { result.failedSeasons = Set(lastNumbers.keys); continue }
-      guard let last = lastNumbers[season] else { continue }
+      guard let season = entry.season_number, season >= 0 else { result.failedSeasons = Set(numbers.keys); continue }
+      guard let required = numbers[season] else { continue }
       guard found.insert(season).inserted else { result.failedSeasons.insert(season); continue }
       do {
         let key = EpisodeListKey(episodeGroup: id, season: season)
-        let list = try await reads.seasonList(key, through: last)
+        let list = try await reads.seasonList(key, covering: required)
         if let count = entry.episode_count, count != list.count { mismatch = true }
         result.include(group: id, season: season, list: list, count: entry.episode_count)
       } catch {

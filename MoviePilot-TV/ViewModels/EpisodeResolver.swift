@@ -636,7 +636,7 @@ final class EpisodeResolver {
       if let recovery, recovered == nil, original.unplacedFiles.contains(where: {
         $0.id == record.item && $0.seriesID == record.copy
       }), !original.episodeIDs.contains(record.episode) {
-        recovered = try await recover(original, context: context, round: recovery, reads: nil)
+        recovered = try await recover(original, context: context, round: recovery, reads: nil, seeking: ids)
       }
       let matchIndex = recovered ?? original
       guard let candidate = matchIndex.candidates(for: record.episode, series: record.series, on: server)
@@ -1063,7 +1063,8 @@ final class EpisodeResolver {
       let offset = loaded.firstIndex(where: { $0.serverName == snapshot.server.name }),
       case .loaded(let native) = loaded[offset], native.unplacedFiles.contains(where: { $0.id == file.id }),
       let recovered: ServerEpisodeIndex = await PlaybackMetadataLookup.withinTimeout(PlaybackMetadataLookup.timeout, {
-        try? await self.recover(native, context: context, round: round, reads: reads)
+        // 这里从观看记录的文件反查对应集，尚无目标单集 ID。
+        try? await self.recover(native, context: context, round: round, reads: reads, seeking: [])
       }), let target = recovered.recoveredJudgement(for: file), target.recovery?.verified == true {
       var updated = loaded
       updated[offset] = .loaded(recovered)
@@ -1592,7 +1593,7 @@ final class EpisodeResolver {
     for position in pending {
       guard case .loaded(let native) = lookups[position] else { continue }
       let missing = ids.subtracting(native.episodeIDs)
-      let result = try await recover(native, context: context, round: round, reads: reads) { partial in
+      let result = try await recover(native, context: context, round: round, reads: reads, seeking: missing) { partial in
         guard native.checkingGroups, !missing.isDisjoint(with: partial.uncertain.keys) else { return }
         var update = lookups
         update[position] = .loaded(partial)
@@ -1613,7 +1614,7 @@ final class EpisodeResolver {
     guard native.needsRecovery(for: ids) else { return native }
     var current = native
     previousRecovery(for: current, series: context.tmdbID)?.apply(to: &current)
-    return try await recover(current, context: context, round: round, reads: reads)
+    return try await recover(current, context: context, round: round, reads: reads, seeking: ids)
   }
 
   private func previousRecovery(for index: ServerEpisodeIndex, series: Int) -> EpisodeGroupRecovery.Previous? {
@@ -1671,9 +1672,10 @@ final class EpisodeResolver {
 
   private func recover(
     _ native: ServerEpisodeIndex, context: EpisodePlaybackContext, round: RefreshRound?, reads: MoviePilotReads?,
-    onPartial: @MainActor (ServerEpisodeIndex) async throws -> Void = { _ in }
+    seeking ids: Set<Int>, onPartial: @MainActor (ServerEpisodeIndex) async throws -> Void = { _ in }
   ) async throws -> ServerEpisodeIndex {
-    let seasons = Set(native.unplacedFiles.compactMap(\.seasonNumber))
+    let request = EpisodeGroupRecovery.Scope(native, seeking: ids)
+    let seasons = request.seasons
     guard !seasons.isEmpty else { return native }
     let forced = round?.forced == true
     let reads = reads ?? MoviePilotReads(scope: scope, context: context, forced: forced)
@@ -1712,7 +1714,7 @@ final class EpisodeResolver {
     do {
       // 用户确认一份文件时只需核实这组中的位置，不等待仍在查询的其他组。
       let selected = manual.map { id in groups.filter { $0.id == id } } ?? groups
-      directory = try await EpisodeGroupRecovery.read(files: native.unplacedFiles, groups: selected, preferred: priority, reads: reads) { part in
+      directory = try await EpisodeGroupRecovery.read(request, groups: selected, preferred: priority, reads: reads) { part in
         var preview = part.applying(to: native, hints: .init())
         preview.checkingGroups = true
         try await onPartial(preview)
@@ -1731,12 +1733,12 @@ final class EpisodeResolver {
       to: native, hints: hints ?? .init(), manual: manual != nil,
       unverified: seasons.filter { evidence[$0]?.verified != true },
       superseded: seasons.filter { evidence[$0]?.superseded == true }, evidence: evidence)
-    let checkedSeasons = seasons.subtracting(result.recoveryFailures)
-    if manual == nil, !checkedSeasons.isEmpty, let destination,
+    let verified = request.verifiedCopies(excluding: result.recoveryFailures)
+    if manual == nil, !verified.isEmpty, let destination,
       serverPool.currentServer(named: native.serverName, destination: destination) != nil {
       var known = previousRecovery(for: native, series: context.tmdbID)
         ?? .init(destination: destination, series: context.tmdbID)
-      known.update(from: result, checkedSeasons: checkedSeasons)
+      known.update(from: result, verified: verified)
       previousRecoveries.removeAll { $0.series == context.tmdbID && $0.destination == destination }
       if !known.isEmpty { previousRecoveries.append(known) }
       if previousRecoveries.count > Self.indexCapacity { previousRecoveries.removeFirst() }
@@ -2085,7 +2087,8 @@ final class EpisodeResolver {
     }
 
     func evidence(for targets: Set<TransferRecordQuery.Target>) -> EpisodeTransferEvidence {
-      let checked = verified ?? .init(failed: true)
+      var checked = verified ?? .init(failed: true)
+      if fromDisk { checked.preserveConflicts(from: batch) }
       var result = EpisodeTransferEvidence(batch: checked, prefixes: prefixes)
       result.isPreview = fromDisk
       // 已核实记录提供正向证据。快照只参与路径消歧和单集预览。
@@ -2188,12 +2191,15 @@ final class EpisodeResolver {
         }
       } catch {
         try validate()
+        // 读取失败只保留同分区内有效的反证，不重发请求，也不能据此恢复旧的正向归属。
+        let incomplete: Bool
         switch error {
-        case APIError.networkError, APIError.httpStatus(500...599, _, _), APIError.decodingError, is DecodingError:
-          guard incremental, !forceRefresh, prior != nil else { throw error }
-          fresh = .init(failed: true)
-        default: throw error
+        case APIError.decodingError, is DecodingError: incomplete = true
+        case let failure as APIError: incomplete = failure.canRetryRead
+        default: incomplete = false
         }
+        guard incomplete, let prior, (incremental && !forceRefresh) || !prior.batch.conflictingPaths.isEmpty else { throw error }
+        fresh = .init(failed: true)
       }
       try validate()
       if fresh.complete { onRead() }

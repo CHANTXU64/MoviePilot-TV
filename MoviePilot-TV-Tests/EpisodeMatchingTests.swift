@@ -56,6 +56,52 @@ final class EpisodeMatchingTests: XCTestCase {
     }
   }
 
+  func testRecoveryCanReplaceOnlyTheCopiesAndSeasonsActuallyChecked() {
+    let files = ["a", "b"].flatMap { (copy: String) in
+      [3, 4].map { (season: Int) in
+        file("\(copy)-\(season)", season: season, episode: 1, seriesID: copy)
+      }
+    }
+    let baseline = ServerEpisodeIndex(serverName: "emby", hasSeries: true, episodes: files)
+    func covered(_ coverage: EpisodeCopyCoverage, failed: Set<Int> = []) -> Set<String> {
+      var index = baseline
+      index.copyCoverage = coverage
+      let checked = EpisodeGroupRecovery.Scope(index).verifiedCopies(excluding: failed)
+      return Set(checked.compactMap { copy -> String? in
+        guard let id = copy.seriesID, let season = copy.season else { return nil }
+        return "\(id)-\(season)"
+      })
+    }
+    XCTAssertEqual(covered(.init()), ["a-3", "a-4", "b-3", "b-4"])
+    XCTAssertEqual(covered(.init(searched: ["b"])), ["b-3", "b-4"])
+    XCTAssertEqual(covered(.init(failed: ["b"])), ["a-3", "a-4"])
+    let partial = EpisodeCopyCoverage(unreadSeasons: ["a": [.init(id: nil, number: 4)]])
+    XCTAssertEqual(covered(partial), ["a-3", "b-3", "b-4"])
+    XCTAssertEqual(covered(partial, failed: [3]), ["b-4"])
+    XCTAssertTrue(covered(.init(), failed: [3, 4]).isEmpty)
+  }
+
+  func testRecoveryConflictSurvivesPartialHistoryOnlyForTheSameFile() throws {
+    let path = "/mp/Show/File.mkv"
+    let records = [record(path, season: "S04", episodes: "E01"), record(path, season: "S04", episodes: "E02")]
+    let full = TransferRecordQuery.Batch(
+      queries: ["A": .init(records: records, seenIDs: nil, total: 2)], order: ["A"])
+    var partial = TransferRecordQuery.Batch(exhausted: true)
+    partial.preserveConflicts(from: full)
+    var retry = TransferRecordQuery.Batch(failed: true)
+    retry.preserveConflicts(from: partial)
+    let evidence = EpisodeTransferEvidence(batch: retry, prefixes: [])
+    let direct = file("direct", season: 4, episode: 1, path: path, seriesID: "s")
+    let moved = file("other", season: 4, episode: 1, path: "/tv/Show/File.mkv", seriesID: "t")
+    let sibling = file("sibling", season: 4, episode: 1, path: "/tv/Show/File.mp4", seriesID: "t")
+    let tied = file("tied", season: 4, episode: 1, path: "/tv2/Show/File.mkv", seriesID: "u")
+    XCTAssertEqual(evidence.conflictingFiles(in: [direct, moved]), [path])
+    XCTAssertEqual(evidence.conflictingFiles(in: [moved, sibling]), [try XCTUnwrap(moved.path)])
+    XCTAssertTrue(evidence.conflictingFiles(in: [moved, tied]).isEmpty)
+    XCTAssertTrue(evidence.conflictingFiles(in: [sibling]).isEmpty)
+    XCTAssertTrue(EpisodeTransferEvidence().conflictingFiles(in: [direct]).isEmpty)
+  }
+
   func testOnlyConflictingRecordsForOnePathRestrictGroupRecovery() throws {
     let path = "/emby/Show/s04.mkv"
     let video = file("old", season: 4, episode: 1, path: path, premiere: "2025-01-04", seriesID: "s")

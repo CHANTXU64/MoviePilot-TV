@@ -583,6 +583,10 @@ nonisolated struct EpisodeCopyCoverage: Equatable, Sendable {
   func missing(_ id: String) -> Bool {
     failed.contains(id) || searched?.contains(id) == false
   }
+
+  func covers(_ item: ServerMediaItem, in copy: String) -> Bool {
+    !missing(copy) && unreadSeasons[copy]?.contains { $0.contains(item) } != true
+  }
 }
 
 nonisolated struct PendingEpisodeFiles: Equatable, Sendable {
@@ -594,7 +598,7 @@ nonisolated struct PendingEpisodeFiles: Equatable, Sendable {
   func contains(_ file: EpisodeFileCandidate) -> Bool {
     if servers.contains(file.destination) { return true }
     guard let copy = file.ownerID, let coverage = copies[file.destination] else { return false }
-    return coverage.missing(copy) || coverage.unreadSeasons[copy]?.contains { $0.contains(file.item) } == true
+    return !coverage.covers(file.item, in: copy)
       || coverage.unreadSupplements.contains { $0.contains(file) }
   }
 }
