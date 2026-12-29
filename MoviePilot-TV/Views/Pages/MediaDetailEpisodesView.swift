@@ -18,6 +18,7 @@ struct MediaDetailEpisodesView: View {
   var panelRequest: EpisodePanelRequest? = nil
   /// 「继续播放」用的默认顺序季目录（`MediaDetailViewModel.episodeSeasons`）：有时本行按它显示季，两边看到的季一样。
   var defaultSeasons: [TmdbSeason]? = nil
+  var onDefaultSeasonsLoaded: (([TmdbSeason]) -> Void)? = nil
   let allowsRequests: Bool
   let isContentVisible: Bool
   /// 第一页底部只露出卡片：本行是第二页首行时，行头在翻到第二页后才出现，与其他行一致。
@@ -55,6 +56,7 @@ struct MediaDetailEpisodesView: View {
       rowHint: rowHint,
       panelRequest: panelRequest,
       defaultSeasons: defaultSeasons,
+      onDefaultSeasonsLoaded: onDefaultSeasonsLoaded,
       showDefaultSeasons: showDefaultSeasons,
       onSeasonChange: onSeasonChange,
       onCannotReportSeasonChange: onCannotReportSeasonChange
@@ -156,10 +158,13 @@ enum EpisodeShelfHeader {
     seasonNumber != nil && seasonCount > 1
   }
 
-  /// 移进这一行时要不要跳过行头：左边没有选季控件、右边却确实有可聚焦控件时才跳。
-  /// 行头只有文字标题时本来就直接进卡片，不用跳。
-  static func redirectsFocusDown(seasonNumber: Int?, seasonCount: Int, hasHeaderControls: Bool) -> Bool {
-    hasHeaderControls && !showsSeasonControls(seasonNumber: seasonNumber, seasonCount: seasonCount)
+  /// Hero 下移时，预露的单季集行直接进入续播集或上次浏览的集，不按头部按钮的横坐标猜集号。
+  /// 其余行只有行头右侧有控件、左侧没有选季按钮时才需要跳过行头。
+  static func prefersEpisode(
+    showsHeader: Bool, seasonNumber: Int?, seasonCount: Int, hasHeaderControls: Bool
+  ) -> Bool {
+    if !showsHeader { return seasonCount == 1 }
+    return hasHeaderControls && !showsSeasonControls(seasonNumber: seasonNumber, seasonCount: seasonCount)
   }
 
   /// 进度只决定初始位置。操作行头期间忽略新提示，浏览单集、选季或翻页后保留用户的位置。
@@ -231,6 +236,7 @@ private struct EpisodeBrowser: View {
   var panelRequest: EpisodePanelRequest? = nil
   /// 默认顺序的季目录（和「继续播放」用的同一份）；有时优先用它，不再自己补读季列表。
   var defaultSeasons: [TmdbSeason]? = nil
+  var onDefaultSeasonsLoaded: (([TmdbSeason]) -> Void)? = nil
   /// 切回默认分季（不选剧集组）：`panelRequest` 指的是默认顺序里的集，选着剧集组时先切回来。
   var showDefaultSeasons: (() -> Void)? = nil
   /// 当前季变化时通知外面（详情页用它重新解析豆瓣条目）。
@@ -486,11 +492,12 @@ private struct EpisodeBrowser: View {
     return visibleEpisodes(episodes).first?.id
   }
 
-  /// 行头左边只有文字标题、右边却有按钮时，从上方下移跳过行头，直接落到集卡片。
-  private var skipsHeaderOnFocusDown: Bool {
-    EpisodeShelfHeader.redirectsFocusDown(
-      seasonNumber: seasonNumber, seasonCount: seasonOptions.count,
+  private func shelfEntryFocus(showsHeader: Bool) -> EpisodeRowFocus? {
+    guard EpisodeShelfHeader.prefersEpisode(
+      showsHeader: showsHeader, seasonNumber: seasonNumber, seasonCount: seasonOptions.count,
       hasHeaderControls: hasFocusableHeaderControls)
+    else { return nil }
+    return headerEntryEpisodeID.map { .episode($0) }
   }
 
   /// 行头右边是否真有可聚焦控件；条件与行头渲染共用，门禁和画面不会不一致。
@@ -571,14 +578,8 @@ private struct EpisodeBrowser: View {
             .zIndex(2)
         }
         .focusLiftRow(cardImageSize: EpisodeCardLayout.stillSize)
-        // 行头左边只有文字标题、右边只有按钮时，焦点从别的行移进来直接落到入口那一集，
-        // 不停在右侧按钮上（否则再下移会落到按钮正下方的那一集）。行内移动不受影响，往上照常能到行头按钮。
-        // 行头没显示（第二页首行在第一页底部预露）时没有按钮要躲，照常落到正下方的卡片。
-        // 用系统的默认焦点而不是落地后再用代码转交：代码转交会让系统在页面按行滚动之后再补滚一次，把它盖掉。
-        .defaultFocus(
-          $focus,
-          showsHeader && skipsHeaderOnFocusDown ? headerEntryEpisodeID.map { .episode($0) } : nil,
-          priority: .userInitiated)
+        // 让系统在进入本行时直接选择卡片。落地后再改焦点会触发第二次滚动，盖掉整行定位。
+        .defaultFocus($focus, shelfEntryFocus(showsHeader: showsHeader), priority: .userInitiated)
       }
     }
     .task(id: allowsRequests && needsSeasonLookup
@@ -668,10 +669,14 @@ private struct EpisodeBrowser: View {
       panelEpisode = nil
       showsTrialGroupDeletedAlert = false
     }
-    // 焦点停在状态卡上时集列表到了：交给第一集，状态卡被移除时焦点不会跳出本行。
+    // 集列表晚到时，状态卡也交给同一个入口。续播集可能在第二页，第一页的首集并未挂载。
     .onChange(of: firstEpisodeID) { _, firstID in
       guard let firstID, focus == .status else { return }
-      focus = .episode(firstID)
+      if case .shelf = layout {
+        focus = .episode(headerEntryEpisodeID ?? firstID)
+      } else {
+        focus = .episode(firstID)
+      }
     }
     .onChange(of: panelRequest?.id) { _, _ in
       guard let request = panelRequest else { return }
@@ -1287,6 +1292,7 @@ private struct EpisodeBrowser: View {
         )
         guard canPublish(session) else { return }
         group.loadedSeasons = result
+        onDefaultSeasonsLoaded?(result)
       }
       guard canPublish(session) else { return }
       group.seasonLoad = .loaded(())

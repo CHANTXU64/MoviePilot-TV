@@ -117,9 +117,16 @@ class MediaDetailViewModel: ObservableObject {
   @Published private(set) var isPlayLabelReady = false
   /// 集列表默认显示的季和停在哪一集：看过的剧停在接着看的那一集；没看过时是服务器上最新入库的那一季。
   @Published private(set) var episodeRowHint: EpisodeRowHint?
-  /// 「继续播放」用的默认顺序季目录（读到 MoviePilot 的全部季时才有）：集列表行按它显示季，
-  /// 结论指向的季集列表行一定有（见 `MediaDetailEpisodeSeasons.catalog`）。
+  /// 集行和「继续播放」补齐的默认顺序季目录。订阅不能把按季查询的结果当作整剧。
   @Published private(set) var episodeSeasons: [TmdbSeason]?
+
+  func receivedEpisodeSeasons(_ seasons: [TmdbSeason], tmdbID: Int) {
+    guard !isPopped, MediaDetailEpisodeSeasons.tmdbID(for: detail) == tmdbID,
+      episodeSeasons == nil, !MediaDetailEpisodeSeasons.needsLookup(seasons, media: detail)
+    else { return }
+    episodeSeasons = seasons
+  }
+
   /// 「继续播放」指向服务器上还没有的下一集时，按下请集列表打开那一集的面板（每次按下一个新请求）。
   @Published private(set) var episodePanelRequest: EpisodePanelRequest?
 
@@ -432,6 +439,10 @@ class MediaDetailViewModel: ObservableObject {
       .store(in: &cancellables)
 
     self.siteFilter.objectWillChange
+      .sink { [weak self] _ in self?.objectWillChange.send() }
+      .store(in: &cancellables)
+
+    apiService.accountData.changes(for: [.simplifySingleSeason])
       .sink { [weak self] _ in self?.objectWillChange.send() }
       .store(in: &cancellables)
 

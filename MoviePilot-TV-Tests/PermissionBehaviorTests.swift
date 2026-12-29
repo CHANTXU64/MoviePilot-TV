@@ -348,7 +348,7 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
         apiService: service
       )
 
-      await SubscribeSeasonContentView.performSeasonPrimaryAction(
+      await SubscribeSeasonViewModel.performSeasonPrimaryAction(
         season: try permissionBehaviorSeason(number: 1),
         isSubscribed: false,
         refreshSubscribedState: { seasonNumber in
@@ -516,7 +516,7 @@ final class PermissionDirectGuardTests: XCTestCase {
       ]
       viewModel.subscribedSeasons = [1]
 
-      await SubscribeSeasonContentView.performSeasonPrimaryAction(
+      await SubscribeSeasonViewModel.performSeasonPrimaryAction(
         season: try permissionBehaviorSeason(number: 1),
         isSubscribed: false,
         refreshSubscribedState: { seasonNumber in

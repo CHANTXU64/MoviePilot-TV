@@ -267,6 +267,34 @@ final class MediaPreloadPermissionTests: XCTestCase {
     XCTAssertFalse(task.isSeasonDataLoaded)
   }
 
+  func testPreloadWarmsEpisodesForSimplifiedSingleSeasonOnly() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(MediaPreloadPermissionURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(MediaPreloadPermissionURLProtocol.self) }
+    let stub = MediaPreloadPermissionURLProtocol.stub
+    for enabled in [true, false] {
+      stub.reset()
+      let suite = "SingleSeasonPreload.\(UUID())"
+      let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+      defer { defaults.removePersistentDomain(forName: suite) }
+      let service = APIService.testingInstance(defaults: defaults)
+      configureStandardSubscriber(service)
+      SystemViewModel(apiService: service).simplifySingleSeason = enabled
+      let task = MediaPreloadTask(
+        partialMedia: MediaInfo(tmdb_id: 127, title: "单季详情", type: "电视剧"), apiService: service)
+      task.start()
+      defer { task.cancel() }
+      try await waitUntil("季订阅状态") { task.isSeasonDataLoaded }
+      if enabled {
+        try await waitUntil("集行预览") { stub.requestPaths().contains("/api/v1/tmdb/127/2") }
+        XCTAssertEqual(task.seasonViewModel?.detailSeasonPresentation().singleSeason?.season_number, 2)
+      } else {
+        XCTAssertEqual(task.seasonViewModel?.detailSeasonPresentation(), .shelf)
+      }
+      XCTAssertEqual(stub.requestPaths().filter { $0 == "/api/v1/media/groups/127" }.count, enabled ? 1 : 0)
+      XCTAssertEqual(stub.requestPaths().filter { $0.hasPrefix("/api/v1/tmdb/127/") }.count, enabled ? 1 : 0)
+    }
+  }
+
   /// 卡片指定第 1 季、完整详情带第 2 季：按卡片指定的季预热，和详情页剧集行初始季一致，且只预热这一季。
   func testSamePreloadResumesSeasonAndMovieChecksWhenOldVersionIsConfirmed() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(MediaPreloadPermissionURLProtocol.self))
@@ -1189,6 +1217,12 @@ private final class MediaPreloadPermissionURLProtocolStub: @unchecked Sendable {
     switch path {
     case "/api/v1/media/123":
       return (200, jsonData(#"{"tmdb_id":123,"title":"Limited Show","type":"电视剧"}"#))
+    case "/api/v1/media/127":
+      return (200, jsonData(#"{"tmdb_id":127,"title":"单季详情","type":"电视剧","season_info":[{"season_number":2}]}"#))
+    case "/api/v1/media/groups/127":
+      return (200, jsonData("[]"))
+    case "/api/v1/tmdb/127/2":
+      return (200, jsonData(#"[{"episode_number":1,"name":"唯一一季第一集"}]"#))
     case "/api/v1/media/124":
       return (
         200, jsonData(#"""

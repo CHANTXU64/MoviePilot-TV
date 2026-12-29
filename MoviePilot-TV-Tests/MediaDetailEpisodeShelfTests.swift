@@ -210,15 +210,24 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
     XCTAssertFalse(adopts(next, selectedSeason: true), "已有浏览位置，离开横排也不再跟随")
   }
 
+  func testSingleSeasonHeroEntersEpisodesAtTheBrowseOrResumeAnchorEvenWithoutAHeader() {
+    for hasControls in [true, false] {
+      XCTAssertTrue(EpisodeShelfHeader.prefersEpisode(
+        showsHeader: false, seasonNumber: 1, seasonCount: 1, hasHeaderControls: hasControls))
+      XCTAssertFalse(EpisodeShelfHeader.prefersEpisode(
+        showsHeader: false, seasonNumber: 1, seasonCount: 2, hasHeaderControls: hasControls))
+    }
+  }
+
   /// 只有行头右边有按钮、左边没有选季控件时，移进这一行才跳过行头。
   func testFocusDownRedirectOnlyWhenTheHeaderHasControlsButNoSeasonPicker() {
-    XCTAssertTrue(EpisodeShelfHeader.redirectsFocusDown(seasonNumber: 1, seasonCount: 1, hasHeaderControls: true))
-    XCTAssertTrue(EpisodeShelfHeader.redirectsFocusDown(seasonNumber: nil, seasonCount: 3, hasHeaderControls: true))
+    XCTAssertTrue(EpisodeShelfHeader.prefersEpisode(showsHeader: true, seasonNumber: 1, seasonCount: 1, hasHeaderControls: true))
+    XCTAssertTrue(EpisodeShelfHeader.prefersEpisode(showsHeader: true, seasonNumber: nil, seasonCount: 3, hasHeaderControls: true))
     XCTAssertFalse(
-      EpisodeShelfHeader.redirectsFocusDown(seasonNumber: 1, seasonCount: 1, hasHeaderControls: false),
+      EpisodeShelfHeader.prefersEpisode(showsHeader: true, seasonNumber: 1, seasonCount: 1, hasHeaderControls: false),
       "行头只有文字标题时本来就直接进卡片")
     XCTAssertFalse(
-      EpisodeShelfHeader.redirectsFocusDown(seasonNumber: 1, seasonCount: 2, hasHeaderControls: true),
+      EpisodeShelfHeader.prefersEpisode(showsHeader: true, seasonNumber: 1, seasonCount: 2, hasHeaderControls: true),
       "有选季控件时照常进入行头")
   }
 
@@ -241,9 +250,9 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
     let modifiers = source[end.upperBound...].prefix(600)
     XCTAssertTrue(
       modifiers.contains(".defaultFocus(")
-        && modifiers.contains("showsHeader && skipsHeaderOnFocusDown ? headerEntryEpisodeID.map { .episode($0) } : nil")
+        && modifiers.contains("shelfEntryFocus(showsHeader: showsHeader)")
         && modifiers.contains("priority: .userInitiated"),
-      "行头显示时，用户移进这一行由系统默认焦点落到入口那一集")
+      "用户移进这一行由系统默认焦点落到入口那一集")
 
     let contentStart = try XCTUnwrap(source.range(of: "private var shelfContent: some View {"))
     let statusStart = try XCTUnwrap(

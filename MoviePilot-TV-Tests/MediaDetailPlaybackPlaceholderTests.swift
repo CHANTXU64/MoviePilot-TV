@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import XCTest
 
 @testable import MoviePilot_TV
@@ -32,6 +33,75 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
       UserDefaults.standard.removeObject(forKey: PlaybackPreferences.inAppPlaybackKey)
     }
     try await super.tearDown()
+  }
+
+  func testHeaderPrefersPlayableTargetAndSkipsMissingActions() {
+    for subscribe in [false, true] {
+      for search in [false, true] {
+        XCTAssertEqual(MediaDetailView.headerFocus(canPlay: true, canSubscribe: subscribe, canSearch: search), .play)
+        XCTAssertEqual(MediaDetailView.headerFocus(canPlay: false, canSubscribe: subscribe, canSearch: search),
+          subscribe ? .subscribe : (search ? .search : .otherInfo))
+      }
+    }
+  }
+
+  func testDetailHandsUntouchedFocusFromSubscriptionToLeadingPlayAfterConfirmation() async throws {
+    DetailPlaceholderURLProtocol.stub.configure {
+      $0.mediaServers = Self.embyServerJSON
+      $0.existsResponse = Self.existsJSON(itemID: "m1", server: "Emby")
+    }
+    let service = makeService()
+    var movie = movie(title: "播放优先")
+    movie.libraryItemHint = MediaServerItemRef(itemID: "m1", server: "Emby")
+    let entry = ImageNavigationEntry(route: .media(movie))
+    let coordinator = ImageNavigationCoordinator(
+      apiService: service, initialEntry: entry, startsInitialMediaLoad: false)
+    coordinator.setStackForeground(true)
+    let task = MediaPreloadTask(partialMedia: movie, apiService: service)
+    task.fullDetail = movie
+    task.isSubscribed = false
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let host = UIHostingController(rootView: NavigationStack {
+      MediaDetailContainerView(
+        media: movie, preloadTask: task, routeID: entry.id, imageLifecycle: coordinator.lifecycle(for: entry))
+    }
+    .environmentObject(coordinator)
+    .environmentObject(NotificationManager(manager: service.fixtureManager))
+    .environmentObject(MediaActionHandler(apiService: service))
+    .environmentObject(service)
+    .environment(\.scenePhase, .active))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      coordinator.retire()
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+    func frame() -> CGRect? {
+      guard let item = system.focusedItem else { return nil }
+      if let view = item as? UIView { return view.convert(view.bounds, to: window) }
+      var parent = item.parentFocusEnvironment
+      while let current = parent, current.focusItemContainer == nil {
+        parent = current.parentFocusEnvironment
+      }
+      return parent?.focusItemContainer?.coordinateSpace.convert(item.frame, to: window)
+    }
+    let entered = await waitUntil { frame().map { $0.minX > 170 && $0.midY > window.bounds.midY } == true }
+    XCTAssertTrue(entered, "加载期间保留可聚焦的订阅按钮，实际焦点 \(String(describing: frame()))")
+    let subscription = try XCTUnwrap(system.focusedItem)
+    task.isDetailReady = true
+    let transferred = await waitUntil {
+      system.focusedItem !== subscription && frame().map { $0.minX < 140 && $0.midY > window.bounds.midY } == true
+    }
+    XCTAssertTrue(transferred, "确认可播后首焦点应在最左侧播放按钮，实际焦点 \(String(describing: frame()))")
+    let play = try XCTUnwrap(system.focusedItem)
+    task.isSubscribed = true
+    try await Task.sleep(for: .milliseconds(420))
+    XCTAssertTrue(system.focusedItem === play, "订阅状态更新不应重建播放按钮")
   }
 
   // MARK: - 播放占位

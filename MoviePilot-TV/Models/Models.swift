@@ -247,6 +247,9 @@ nonisolated struct TmdbSeason: Codable, Identifiable, Hashable {
 
   var id: Int { season_number ?? 0 }
 
+  /// 只有明确的非负季号可以读写订阅。0 是特别篇。
+  var subscriptionSeason: Int? { MediaIdentifier.validSeason(season_number) }
+
   enum CodingKeys: String, CodingKey {
     case air_date, episode_count, name, overview, poster_path, season_number, vote_average
   }
@@ -590,6 +593,12 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
   let popularity: Double?
   /// 季详情
   let season_info: [TmdbSeason]?
+  /// 详情明确带有剧集组时，即使后续查询返回空列表，也不能判作无剧集组。
+  var reportsEpisodeGroups: Bool {
+    guard case .array(let groups) = rawPayload?["episode_groups"] else { return false }
+    return !groups.isEmpty
+  }
+
   /// TMDB 报告的常规季总数，缺失时无法据此判断季清单是否完整。
   var reportedSeasonCount: Int? {
     guard case .int(let count) = rawPayload?["number_of_seasons"], count > 0 else { return nil }

@@ -368,6 +368,8 @@ struct MediaDetailView: View {
   #if TESTING
     var seasonFocusChangedForTesting: ((Bool) -> Void)?
   #endif
+  /// 进入分季行后保留到回到 Hero，避免重试剧集组或迟到的查询撤掉焦点与季面板。
+  @State private var keepsSeasonShelf = false
   /// 这一页替换了刚确认完目标的来源页：首帧照来源页摆跳转按钮（来源页有 TMDB 就摆，豆瓣和来源不摆），
   /// 出现后在一次动画里换成本页的，看起来是 TMDB 按钮原位换成豆瓣或来源、或者淡出。
   @State private var showsReplacedSourceButtons: Bool
@@ -417,6 +419,9 @@ struct MediaDetailView: View {
     case play, subscribe, search, otherInfo
   }
   @FocusState private var focusedButton: ButtonField?
+  /// 只接替最初承接焦点的按钮。用户移动、按下或离开过后，晚到的播放目标只更新布局。
+  @State private var prefersInitialPlay = true
+  @State private var singleSeasonAction: Task<Void, Never>?
   /// Hero 里另外几个可聚焦按钮：播放选项、TMDB、豆瓣、来源条目（Bangumi / AniList）、跳转媒体库。
   ///
   /// 它们不进 `ButtonField`：那个枚举是「首选焦点 / 播放后焦点恢复」的目标集合，TMDB 识别期与
@@ -493,10 +498,24 @@ struct MediaDetailView: View {
   }
 
   private var preferredHeaderFocus: ButtonField? {
-    if canSubscribeMedia { return .subscribe }
-    if canSearchResources { return .search }
-    if shouldShowOtherInfo { return .otherInfo }
-    return nil
+    Self.headerFocus(
+      canPlay: allowsRequests && !isEntryLoading && viewModel.inAppPlaybackTarget != nil,
+      canSubscribe: canSubscribeMedia, canSearch: canSearchResources)
+  }
+
+  static func headerFocus(canPlay: Bool, canSubscribe: Bool, canSearch: Bool) -> ButtonField {
+    if canPlay { return .play }
+    if canSubscribe { return .subscribe }
+    return canSearch ? .search : .otherInfo
+  }
+
+  private var fallbackHeaderFocus: ButtonField {
+    Self.headerFocus(canPlay: false, canSubscribe: canSubscribeMedia, canSearch: canSearchResources)
+  }
+
+  private var handsInitialFocusToPlay: Bool {
+    prefersInitialPlay && preferredHeaderFocus == .play && focusedButton == fallbackHeaderFocus
+      && focusedAuxiliaryHeader == nil && !showContentPage && !isContentFocused && !requestsSeasonFocus
   }
 
   /// 第一页 ⇄ 第二页的翻页动画。
@@ -566,9 +585,16 @@ struct MediaDetailView: View {
     )
   }
 
-  /// 第二页各行是否存在。行自己的 `if` 和插入动画的键共用这一份判断：
-  /// 两边分开写迟早漂移，键说在、`if` 说不在时动画就空转或干脆不出现。
-  private var showsSeasonRow: Bool { shouldShowSeasonSubscriptionSection }
+  private var seasonPresentation: DetailSeasonPresentation {
+    guard shouldShowSeasonSubscriptionSection, !isAwaitingDetailTarget, !requestsSeasonFocus,
+      !keepsSeasonShelf, let seasons = preloadTask.seasonViewModel,
+      seasons.mediaInfo.identity == viewModel.detail.identity
+    else { return .shelf }
+    return seasons.detailSeasonPresentation(episodeSeasons: viewModel.episodeSeasons)
+  }
+
+  /// 行内容与插入动画共用同一份可见性判断。
+  private var showsSeasonRow: Bool { shouldShowSeasonSubscriptionSection && seasonPresentation == .shelf }
   private var showsEpisodesRow: Bool { episodeTMDBID != nil }
   private var showsDoubanDiscussionRow: Bool { showsDoubanDiscussionSection }
   private var showsCreditsRow: Bool { creditKind != nil }
@@ -604,6 +630,7 @@ struct MediaDetailView: View {
   }
 
   private var seasonIsPlaceholder: Bool {
+    guard showsSeasonRow else { return true }
     if (requestsSeasonFocus || focusedContentRow == "season") && isSeasonInformationUnavailable { return false }
     return preloadTask.seasonViewModel?.seasonShelfHasFocusTarget(showsHeader: showContentPage) != true
   }
@@ -643,9 +670,22 @@ struct MediaDetailView: View {
     )
   }
 
-  /// 从 ViewModel 读取的订阅状态（ViewModel 代理到 preloadTask）
   private var isSubscribed: Bool {
-    viewModel.isSubscribed
+    if let number = seasonPresentation.singleSeason?.season_number {
+      return preloadTask.seasonViewModel?.isSeasonSubscribed(number) == true
+    }
+    return viewModel.isSubscribed
+  }
+
+  private var headerSubscriptionTitle: String {
+    let presentation = seasonPresentation
+    if let number = presentation.singleSeason?.season_number, let seasons = preloadTask.seasonViewModel {
+      if seasons.isSeasonCancellingTrial(number) { return "取消试看中" }
+      if seasons.isSeasonHeldByEpisodeTrial(number) { return "试看中" }
+      if !seasons.hasSubscriptionSnapshot { return preloadTask.isSeasonDataLoaded ? "重试订阅状态" : "订阅状态" }
+    }
+    return Self.headerSubscribeButtonTitle(
+      isSubscribed: isSubscribed, detail: viewModel.detail, seasonPresentation: presentation)
   }
 
   private var heroPlayLabel: HeroPlayLabel? {
@@ -674,7 +714,7 @@ struct MediaDetailView: View {
       showsLibraryApp: viewModel.libraryJumpState != .hidden,
       showsDouban: viewModel.doubanJumpButtonState != .hidden,
       showsSource: viewModel.sourceJumpTarget != nil,
-      isSubscribed: isSubscribed,
+      subscriptionTitle: headerSubscriptionTitle,
       showsReplacedSourceButtons: keepsReplacedSourceButtons
     )
   }
@@ -849,7 +889,7 @@ struct MediaDetailView: View {
                 // 避免第一页底部露出的那一截先空等前 40%；已有行后再晚到新行才触发让位和延迟淡入。
                 let layout = contentLayout
                 if !layout.rows.isEmpty {
-                  let collapseSeason = !showContentPage && layout.seasonUnavailable
+                  let collapseSeason = !showsSeasonRow || (!showContentPage && layout.seasonUnavailable)
                   VStack(alignment: .leading, spacing: collapseSeason ? 0 : 30) {
                     if showsSeasonRow {
                       contentRow("season") { seasonSubscriptionSection(collapsed: collapseSeason) }
@@ -872,6 +912,7 @@ struct MediaDetailView: View {
                             rowHint: viewModel.episodeRowHint,
                             panelRequest: viewModel.episodePanelRequest,
                             defaultSeasons: viewModel.episodeSeasons,
+                            onDefaultSeasonsLoaded: { viewModel.receivedEpisodeSeasons($0, tmdbID: episodeTMDBID) },
                             allowsRequests: allowsRequests,
                             isContentVisible: showContentPage,
                             showsHeader: showContentPage || firstVisibleRow != "episodes",
@@ -926,6 +967,7 @@ struct MediaDetailView: View {
             .onChange(of: isHeroFocused) { _, focused in
               guard focused else { return }
               didReceiveInitialFocus = true
+              keepsSeasonShelf = false
               imageLifecycle.setDetailBackdropVisible(true)
               withAnimation(reduceMotion ? nil : Self.pageTransitionAnimation) {
                 showContentPage = false
@@ -943,6 +985,7 @@ struct MediaDetailView: View {
             // 只处理焦点在第二页内换行。焦点从页外进来（Hero 下移、返回、关掉弹窗、回到 App）时不滚：
             // 翻页有自己的滚动；其余几种焦点回到原来的位置，页面也该留在原处，不在转场中途另起滚动。
             .onChange(of: focusedContentRow) { oldRow, row in
+              if row == "season" { keepsSeasonShelf = true }
               guard showContentPage, oldRow != nil, let row else { return }
               scheduleScroll(.row(row), proxy: proxy)
             }
@@ -970,10 +1013,20 @@ struct MediaDetailView: View {
     .onChange(of: background, initial: true) { _, request in
       imageLifecycle.updateDetailBackground(request)
     }
+    .background {
+      if viewModel.hasAppliedFullDetail, shouldShowSeasonSubscriptionSection, let seasons = preloadTask.seasonViewModel {
+        SeasonSubscriptionPresentation(
+          viewModel: seasons,
+          allowsEpisodeGroupRequests: allowsRequests
+            && (!preloadTask.preloadsEpisodeGroups || seasons.episodeGroupCatalog.loadRequest > 0))
+      }
+    }
     .environmentObject(subscriptionHandler)
     .ignoresSafeArea()
     .onDisappear {
       rowScroll.reset()
+      prefersInitialPlay = false
+      singleSeasonAction?.cancel()
       requestsSeasonFocus = false
       tmdbJumpTask?.cancel()
       handleRouteRemovalIfNeeded()
@@ -1062,19 +1115,26 @@ struct MediaDetailView: View {
       seasonFocusChangedForTesting?(requested)
     }
     #endif
-    .onChange(of: focusedButton) { _, value in
-      if value != .subscribe { requestsSeasonFocus = false }
+    .onChange(of: focusedButton) { previous, value in
+      if previous != nil || value != fallbackHeaderFocus { prefersInitialPlay = false }
+      if value != .subscribe {
+        requestsSeasonFocus = false
+        singleSeasonAction?.cancel()
+        singleSeasonAction = nil
+      }
       if value != nil {
         onEntryFocusReady()
       }
     }
     .onChange(of: focusedAuxiliaryHeader) { _, value in
       if value != nil {
+        prefersInitialPlay = false
         onEntryFocusReady()
       }
     }
     .onChange(of: isContentFocused) { _, focused in
       if focused {
+        prefersInitialPlay = false
         onEntryFocusReady()
       }
     }
@@ -1089,6 +1149,7 @@ struct MediaDetailView: View {
       viewModel.detailLoadDidFail()
     }
     .onChange(of: scenePhase) { _, phase in
+      if phase != .active { prefersInitialPlay = false }
       guard pageRequestsAllowed else { return }
       Task { @MainActor in
         await Self.refreshActiveSubscriptionStatusOnSceneActivation(
@@ -1234,10 +1295,11 @@ struct MediaDetailView: View {
     }
     // 普通推入时先请求一次，转场中没接住才补写。直达时只在转场完成后交接。
     .background(InitialFocusAction(
-      isEnabled: (presentationStyle == .direct ? !hasAppeared : allowsRequests && !didReceiveInitialFocus)
+      isEnabled: (handsInitialFocusToPlay
+        || (presentationStyle == .direct ? !hasAppeared : allowsRequests && !didReceiveInitialFocus))
         && preferredHeaderFocus != nil && scenePhase == .active
         && navigationCoordinator.isStackInteractive && navigationCoordinator.topEntryID == routeID,
-      contentFocusMatches: isHeroFocused || isContentFocused,
+      contentFocusMatches: !handsInitialFocusToPlay && (isHeroFocused || isContentFocused),
       onContentFocus: {
         hasAppeared = true
         didReceiveInitialFocus = true
@@ -1444,13 +1506,12 @@ struct MediaDetailView: View {
 
   // Xcode 27.2 的 Release 优化器内联此判断时可能触发 SIL 校验崩溃。
   @inline(never)
-  /// 能订阅的剧一直显示分季订阅行：加载中、加载失败（可重试）、没有分季（说明查不到）都在这一行里显示，
-  /// 头部「分季订阅」按下后总能在第二页看到结果。
+  /// 使用季订阅模型的剧。简化时仍由同一模型提供订阅状态、试看和确认框。
   static func shouldShowSeasonSubscriptionSection(canSubscribeMedia: Bool, detail: MediaInfo) -> Bool {
     canSubscribeMedia && detail.type == "电视剧" && !detail.canDirectlySubscribe
   }
 
-  static func shouldShowOtherInfo(
+  nonisolated static func shouldShowOtherInfo(
     canSubscribeMedia: Bool,
     canSearchResources: Bool
   ) -> Bool {
@@ -1469,9 +1530,10 @@ struct MediaDetailView: View {
       && isSeasonDataLoaded && (seasonCount ?? 0) == 0 && !hasSeasonLoadError && !isSeasonLoading
   }
 
-  /// 剧的文案固定是「分季订阅」：加载中、加载失败、没有分季只换前导图标，按钮宽度不变。
-  static func headerSubscribeButtonTitle(isSubscribed: Bool, detail: MediaInfo) -> String {
-    if detail.canDirectlySubscribe {
+  static func headerSubscribeButtonTitle(
+    isSubscribed: Bool, detail: MediaInfo, seasonPresentation: DetailSeasonPresentation = .shelf
+  ) -> String {
+    if detail.canDirectlySubscribe || seasonPresentation.singleSeason != nil {
       return isSubscribed ? "已订阅" : "订阅"
     }
     return "分季订阅"
@@ -1530,13 +1592,42 @@ struct MediaDetailView: View {
     let accessibilityLabel: String
   }
 
+  /// 播放在最左边。先按普通播放胶囊留宽，进度和集号一起淡入，不先挤出一个小圆钮。
+  struct HeroPlayButtonLabel: View {
+    let label: HeroPlayLabel?
+
+    var body: some View {
+      ZStack {
+        HStack(spacing: 14) {
+          Image(systemName: AppSymbol.play)
+          Text("播放")
+        }
+        .hidden()
+        .accessibilityHidden(true)
+        HStack(spacing: 14) {
+          Image(systemName: AppSymbol.play)
+          if let progress = label?.progress {
+            PlaybackProgressBar(fraction: progress)
+              .transition(.opacity)
+          }
+          if let title = label?.title {
+            Text(title)
+              .monospacedDigit()
+              .contentTransition(.opacity)
+              .transition(.opacity)
+          }
+        }
+      }
+    }
+  }
+
   struct HeroButtonsAnimationKey: Equatable {
     let showsPlay: Bool
     let playLabel: HeroPlayLabel?
     let showsLibraryApp: Bool
     let showsDouban: Bool
     let showsSource: Bool
-    let isSubscribed: Bool
+    let subscriptionTitle: String
     let showsReplacedSourceButtons: Bool
   }
 
@@ -1555,7 +1646,88 @@ struct MediaDetailView: View {
     return HeroPlayLabel(title: "播放", accessibilityLabel: "播放")
   }
 
-  private func handleHeaderSubscribe() {
+  private var headerSubscribeButton: some View {
+    let detail = viewModel.detail
+    let presentation = seasonPresentation
+    let season = presentation.singleSeason
+    let seasons = preloadTask.seasonViewModel
+    let number = season?.season_number
+    let subscribed = isSubscribed
+    let isTrial = number.map { seasons?.isSeasonHeldByEpisodeTrial($0) == true } == true
+    let isBusy = number.map { seasons?.isSeasonSubscribing($0) == true } == true
+    let waiting = presentation == .checking || isBusy || Self.headerSubscribeShowsLoadingIcon(
+      isDirect: detail.canDirectlySubscribe,
+      isEntryLoading: isEntryLoading,
+      isAwaitingDetailTarget: isAwaitingDetailTarget,
+      isDirectSubscriptionStatusPending: preloadTask.isDirectSubscriptionStatusPending,
+      isSeasonLoading: isSeasonLoading,
+      isSeasonDataLoaded: preloadTask.isSeasonDataLoaded,
+      hasSeasonLoadError: hasSeasonLoadError,
+      isDetailFailed: preloadTask.isDetailFailed
+    )
+    let icon: String
+    if isTrial {
+      icon = AppSymbol.subscriptionTrial
+    } else if detail.canDirectlySubscribe || season != nil {
+      icon = subscribed ? AppSymbol.subscribed : AppSymbol.subscribe
+    } else {
+      icon = hasSeasonLoadError ? AppSymbol.warning : (isSeasonInformationUnavailable ? AppSymbol.info : AppSymbol.chooseSeasons)
+    }
+
+    return Button {
+      guard allowsRequests, !isAwaitingDetailTarget, !preloadTask.isDetailFailed else { return }
+      prefersInitialPlay = false
+      if let season, let seasons {
+        guard !isEntryLoading, !waiting, let number, !seasons.isSeasonCancellingTrial(number) else { return }
+        let source = navigationCoordinator.sourceToken()
+        if let action = seasons.startSeasonAction(
+          season: season, isSubscribed: seasons.hasSubscriptionSnapshot ? subscribed : nil,
+          isCurrent: {
+            navigationCoordinator.isCurrent(source) && preloadTask.seasonViewModel === seasons
+              && focusedButton == .subscribe && seasonPresentation.singleSeason == season
+          }
+        ) {
+          singleSeasonAction = action
+        }
+      } else if !detail.canDirectlySubscribe {
+        // 组目录慢时仍可主动选季，不能在查询返回后把这次按下改成订阅。
+        guard detail.type == "电视剧" else { return }
+        requestsSeasonFocus = true
+      } else {
+        guard !isEntryLoading,
+          !Self.blocksHeaderSubscribe(
+            detail: detail, isUnsubscribing: viewModel.isUnsubscribing, preloadTask: preloadTask)
+        else { return }
+        handleHeaderSubscribe(isSubscribed: subscribed)
+      }
+    } label: {
+      if detail.canDirectlySubscribe && viewModel.isUnsubscribing {
+        Label {
+          Text("取消订阅中")
+        } icon: {
+          LoadingIcon(systemImage: AppSymbol.subscribed, isLoading: true)
+        }
+      } else {
+        Label {
+          Text(headerSubscriptionTitle)
+            .contentTransition(.opacity)
+        } icon: {
+          LoadingIcon(systemImage: icon, isLoading: waiting)
+        }
+        .foregroundStyle(.primary)
+        .opacity(isEntryLoading ? 0.35 : 1)
+      }
+    }
+    .focused($focusedButton, equals: .subscribe)
+    .transition(.opacity)
+    .accessibilityValue(
+      isEntryStillLoading || waiting ? "加载中"
+        : number.map { SeasonDisplayFormatter.name(seasonNumber: $0, rawName: season?.name) }
+          ?? (hasSeasonLoadError ? "分季信息加载失败" : (isSeasonInformationUnavailable ? "暂无分季信息" : ""))
+    )
+  }
+
+  private func handleHeaderSubscribe(isSubscribed: Bool) {
     let source = navigationCoordinator.sourceToken()
     Task { @MainActor in
       await Self.performHeaderSubscribeAction(
@@ -1701,77 +1873,6 @@ struct MediaDetailView: View {
               .font(.caption).foregroundStyle(.secondary)
           }
           HStack(spacing: 20) {
-            if canSubscribeMedia {
-              let isDirect = detail.canDirectlySubscribe
-              // 分季按钮：进页面就转，等 TMDB 目标期间也保持转圈（见 helper 注释），
-              // 免得上一个预载任务的分季回来停一下、目标页又重新加载。
-              // 直订条目不先显示「订阅」再变「已订阅」；详情加载失败时不转，避免和失败提示同时出现。
-              let showsLoadingIcon = Self.headerSubscribeShowsLoadingIcon(
-                isDirect: isDirect,
-                isEntryLoading: isEntryLoading,
-                isAwaitingDetailTarget: isAwaitingDetailTarget,
-                isDirectSubscriptionStatusPending: preloadTask.isDirectSubscriptionStatusPending,
-                isSeasonLoading: isSeasonLoading,
-                isSeasonDataLoaded: preloadTask.isSeasonDataLoaded,
-                hasSeasonLoadError: hasSeasonLoadError,
-                isDetailFailed: preloadTask.isDetailFailed
-              )
-              // Primary subscribe button — 使用预加载的订阅状态
-              Button(action: {
-                guard allowsRequests else { return }
-                if !isDirect {
-                  // 只记住本页的分季导航意图。目标仍在切换时不能沿用来源页的请求。
-                  guard detail.type == "电视剧", !isAwaitingDetailTarget, !preloadTask.isDetailFailed else { return }
-                  requestsSeasonFocus = true
-                  return
-                }
-                guard !isEntryLoading,
-                  !Self.blocksHeaderSubscribe(
-                    detail: detail, isUnsubscribing: viewModel.isUnsubscribing, preloadTask: preloadTask)
-                else { return }
-                handleHeaderSubscribe()
-              }) {
-                if detail.canDirectlySubscribe && viewModel.isUnsubscribing {
-                  Label {
-                    Text("取消订阅中")
-                  } icon: {
-                    LoadingIcon(systemImage: AppSymbol.subscribed, isLoading: true)
-                  }
-                  .foregroundColor(.primary)
-                  .opacity(isEntryLoading ? 0.35 : 1)
-                } else {
-                  let label = Self.headerSubscribeButtonTitle(isSubscribed: isSubscribed, detail: detail)
-                  let icon =
-                    isDirect
-                    ? (isSubscribed ? AppSymbol.subscribed : AppSymbol.subscribe)
-                    : (
-                      hasSeasonLoadError
-                        ? AppSymbol.warning
-                        : (isSeasonInformationUnavailable ? AppSymbol.info : AppSymbol.chooseSeasons)
-                    )
-
-                  Label {
-                    Text(label)
-                  } icon: {
-                    LoadingIcon(systemImage: icon, isLoading: showsLoadingIcon)
-                  }
-                  .foregroundColor(.primary)
-                  .opacity(isEntryLoading ? 0.35 : 1)
-                }
-              }
-              .focused($focusedButton, equals: .subscribe)
-              .transition(.opacity)
-              // 文案固定，加载中、加载失败、没有分季只换前导图标，状态靠无障碍值告诉 VoiceOver。
-              .accessibilityValue(
-                isEntryStillLoading || showsLoadingIcon
-                  ? "加载中"
-                  : (!isDirect && hasSeasonLoadError
-                    ? "分季信息加载失败" : (!isDirect && isSeasonInformationUnavailable ? "暂无分季信息" : ""))
-              )
-              // 取消订阅中保持可聚焦：tvOS 上聚焦元素变 disabled 会导致焦点跳走并触发滚动；
-              // 点击已由 action 内 guard 忽略。
-            }
-
             // 首页带入库快照时首帧先占位（禁用态），等原有详情流程核对出播放目标再启用；
             // 没有快照的入口仍按原行为，目标确认后才出现。
             let playbackTarget = viewModel.inAppPlaybackTarget
@@ -1788,15 +1889,7 @@ struct MediaDetailView: View {
                   viewModel.playFromHeader(playbackTarget)
                 }
               }) {
-                HStack(spacing: 14) {
-                  Image(systemName: AppSymbol.play)
-                  if let progress = label?.progress {
-                    PlaybackProgressBar(fraction: progress)
-                  }
-                  if let title = label?.title {
-                    Text(title)
-                  }
-                }
+                HeroPlayButtonLabel(label: label)
                 .foregroundStyle(.primary)
                 .opacity(isEntryLoading ? 0.35 : 1)
               }
@@ -1827,6 +1920,10 @@ struct MediaDetailView: View {
                 .accessibilityLabel("播放选项")
                 .accessibilityValue(isEntryStillLoading || playbackTarget == nil ? "加载中" : "")
               }
+            }
+
+            if canSubscribeMedia {
+              headerSubscribeButton
             }
 
             // TMDB Jump Button：完整详情有编号用完整详情，没有时卡片有编号才用卡片，
@@ -2117,8 +2214,8 @@ struct MediaDetailView: View {
           // 按钮文字一律单行：按钮多时宁可截断，也不折成两行撑高按钮。
           .lineLimit(1)
           .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: heroButtonsAnimationKey)
-          .animation(.easeInOut(duration: 0.3), value: isEntryLoading)
-          .animation(.easeInOut(duration: 0.3), value: preloadTask.fullDetail != nil)
+          .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: isEntryLoading)
+          .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: preloadTask.fullDetail != nil)
           // 首帧按来源页摆好，推迟一轮主线程再换成本页的跳转按钮：同一轮改会和首帧合并，看不到动画。
           // 变化走上面的按钮动画。
           .onAppear {
@@ -2208,7 +2305,7 @@ struct MediaDetailView: View {
           showBadges: showContentPage,
           loadsImages: true,
           seasonEntry: $requestsSeasonFocus,
-          allowsEpisodeGroupRequests: allowsRequests,
+          hostsSubscriptionActions: false,
           onSeasonTap: { season in
             let request = SubscribeSeasonRequest(
               mediaInfo: viewModel.detail,

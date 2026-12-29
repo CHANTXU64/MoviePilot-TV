@@ -170,6 +170,11 @@ class SystemViewModel: ObservableObject {
     }
   }
 
+  var simplifySingleSeason: Bool {
+    get { apiService.accountData.bool(for: .simplifySingleSeason) }
+    set { apiService.accountData.setBool(newValue, for: .simplifySingleSeason) }
+  }
+
   /// 详情页是否显示豆瓣短评/影评。默认开启。
   var doubanCommentsInDetail: Bool {
     get { apiService.accountData.bool(for: .doubanComments) }
@@ -487,7 +492,7 @@ class SystemViewModel: ObservableObject {
     apiService.accountData.changes(for: [
       .defaultSearchSites, .defaultSubtitleSearchSites, .defaultMediaSearchSource,
       .hardFilterRuleID, .softFilterRuleID, .trackSettings, .skipIntro, .playNextAtCredits, .focusEmphasis,
-      .doubanComments, .doubanRecommendations, .autoSearchNewSubscriptions, .autoRecognizeLibraryItems,
+      .simplifySingleSeason, .doubanComments, .doubanRecommendations, .autoSearchNewSubscriptions, .autoRecognizeLibraryItems,
     ])
     .sink { [weak self] ids in
       guard let self else { return }

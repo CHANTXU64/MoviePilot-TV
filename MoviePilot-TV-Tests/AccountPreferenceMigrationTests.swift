@@ -59,6 +59,19 @@ final class AccountPreferenceMigrationTests: XCTestCase {
     defaults.set(false, forKey: "preloadTMDBDetails")
   }
 
+  func testSimplifiedSeasonPreferenceFollowsTheAccountAfterRelaunch() {
+    let manager = launch()
+    login(manager, id: 1, owner: ownerA)
+    let first = SystemViewModel(apiService: manager.current)
+    XCTAssertTrue(first.simplifySingleSeason)
+    first.simplifySingleSeason = false
+    login(manager, id: 2, owner: ownerB)
+    XCTAssertTrue(SystemViewModel(apiService: manager.current).simplifySingleSeason)
+    login(manager, id: 1, owner: ownerA)
+    let restored = launch()
+    XCTAssertFalse(SystemViewModel(apiService: restored.current).simplifySingleSeason)
+  }
+
   func testTokenOnlyWaitsForIDThenAdoptsAllGlobalsWithoutOwner() throws {
     try seedGlobals()
     let record = StoredSessionRecord(formatVersion: 1, revision: 2, baseURL: server, token: "token",

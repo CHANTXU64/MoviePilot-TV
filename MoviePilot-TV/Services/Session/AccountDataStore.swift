@@ -59,6 +59,7 @@ nonisolated enum AccountPreferenceID: String, Hashable, CaseIterable {
   case topShelfExploration
   case autoSearchNewSubscriptions
   case focusEmphasis
+  case simplifySingleSeason
   case doubanComments
   case doubanRecommendations
   /// 用户点过“继续使用”的账号权限提示，保存当时缺少的权限。
