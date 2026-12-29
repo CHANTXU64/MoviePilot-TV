@@ -171,9 +171,12 @@ extension VideoPlayer {
                 Group {
                     OverlayToastView(proxy: viewState.toastProxy) { playbackControls }
                         .overlay(alignment: .topTrailing) {
-                            SegmentHint(toast: viewState.toastProxy)
-                                .padding(.top, viewState.supplementInsets.top)
-                                .padding(.trailing, viewState.supplementInsets.trailing)
+                            ZStack(alignment: .topTrailing) {
+                                SegmentHint(toast: viewState.toastProxy)
+                                TrialSubscribeHint(toast: viewState.toastProxy)
+                            }
+                            .padding(.top, viewState.supplementInsets.top)
+                            .padding(.trailing, viewState.supplementInsets.trailing)
                         }
                 }
             }
@@ -1095,11 +1098,11 @@ extension VideoPlayer {
 
         private struct Press {
             let generation: UInt64
-            let action: MediaSegmentObserver.Action?
+            let action: MediaSession.PlayPauseShortcut?
         }
 
         private var down: Press?
-        private var waiting: (action: MediaSegmentObserver.Action, window: PlayPauseDoublePressWindow)?
+        private var waiting: (action: MediaSession.PlayPauseShortcut, generation: UInt64, window: PlayPauseDoublePressWindow)?
         private var pendingPause: Task<Void, Never>?
         var isHandlingPlayPause: Bool { down != nil || waiting != nil }
 
@@ -1121,10 +1124,12 @@ extension VideoPlayer {
             down = nil
         }
 
-        private func waitForSecondPress(_ action: MediaSegmentObserver.Action, at now: ContinuousClock.Instant, for interval: Duration) {
+        private func waitForSecondPress(
+            _ action: MediaSession.PlayPauseShortcut, generation: UInt64, at now: ContinuousClock.Instant, for interval: Duration
+        ) {
             pendingPause?.cancel()
             let window = PlayPauseDoublePressWindow(first: now, interval: interval)
-            waiting = (action, window)
+            waiting = (action, generation, window)
             pendingPause = Task { [weak self] in
                 do { try await Task.sleep(until: window.deadline, clock: .continuous) }
                 catch { return }
@@ -1137,7 +1142,7 @@ extension VideoPlayer {
         func settlePause() {
             guard let waiting else { return }
             cancelPlayPause()
-            guard acceptsPlaybackPress, mediaSession.enginePlayer.generation == waiting.action.generation,
+            guard acceptsPlaybackPress, mediaSession.enginePlayer.generation == waiting.generation,
                   mediaSession.state == .playback, mediaSession.playbackRequestStatus == .playing, !mediaSession.isSeeking,
                   !viewState.isScrubbing, !viewState.isPresentingSupplement else { return }
             handlePlaybackButton(.playPause)
@@ -1149,15 +1154,15 @@ extension VideoPlayer {
             if let waiting {
                 if waiting.window.contains(now) {
                     // 第二下已经按下。留出松开时间，长按不当作双击。
-                    down = Press(generation: waiting.action.generation, action: waiting.action)
-                    waitForSecondPress(waiting.action, at: now, for: .milliseconds(200))
+                    down = Press(generation: waiting.generation, action: waiting.action)
+                    waitForSecondPress(waiting.action, generation: waiting.generation, at: now, for: .milliseconds(200))
                     return
                 }
                 settlePause()
             }
             down = Press(
                 generation: mediaSession.enginePlayer.generation,
-                action: viewState.allowsSkipShortcut ? mediaSession.segments.action : nil
+                action: viewState.allowsSkipShortcut ? mediaSession.playPauseShortcut(at: now) : nil
             )
         }
 
@@ -1167,12 +1172,12 @@ extension VideoPlayer {
             self.down = nil
             if let waiting {
                 guard waiting.window.contains(now), viewState.allowsSkipShortcut,
-                      waiting.action == mediaSession.segments.action else { return settlePause() }
+                      mediaSession.accepts(waiting.action) else { return settlePause() }
                 cancelPlayPause()
-                mediaSession.segments.perform(waiting.action)
+                mediaSession.perform(waiting.action)
                 viewState.refreshAutoDismiss()
-            } else if let action = down.action, viewState.allowsSkipShortcut, action == mediaSession.segments.action {
-                waitForSecondPress(action, at: now, for: .milliseconds(220))
+            } else if let action = down.action, viewState.allowsSkipShortcut, mediaSession.accepts(action) {
+                waitForSecondPress(action, generation: down.generation, at: now, for: .milliseconds(220))
             } else {
                 handlePlaybackButton(.playPause)
             }

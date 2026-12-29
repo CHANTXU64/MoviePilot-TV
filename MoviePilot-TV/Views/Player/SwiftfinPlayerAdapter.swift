@@ -80,6 +80,15 @@ struct InAppPlaybackScreen: View {
         PlaybackInterruptionView(mediaSession: mediaSession)
       }
     }
+    // 试看到一半连按两下播放键打开。面板开着时暂停，关掉后接着播。
+    .sheet(item: Binding(
+      get: { mediaSession?.trialReminder.editing },
+      set: { if $0 == nil { mediaSession?.trialReminder.endEditing() } }
+    )) { offer in
+      if let api = mediaSession?.session.scope.apiService {
+        SubscribeSheet(apiService: api, subscribe: offer.draft, isNewSubscription: true)
+      }
+    }
   }
 }
 
@@ -270,9 +279,13 @@ final class MediaSession {
   private(set) var interruptionElapsed: Duration = .zero
   /// 只在首次起播时盖住播放界面。揭开后换集、换版本保留当前画面和控制条。
   private(set) var isWaitingForFirstFrame = true
-  /// 起播遮挡或中断面板盖在播放器上：底层播放界面不接焦点、按键和无障碍，提示也等揭开后再出。
+  var isPresentingPlaybackSheet: Bool {
+    interruptionMessage != nil || trialReminder.editing != nil
+  }
+
+  /// 起播遮挡或面板盖在播放器上时，底层不接焦点、按键和无障碍，提示也等揭开后再出。
   var isPlayerCovered: Bool {
-    isWaitingForFirstFrame || interruptionMessage != nil
+    isWaitingForFirstFrame || isPresentingPlaybackSheet
   }
   /// 当前文件的提示。起播遮挡揭开前，换版和分段提示可能先后到达。
   private(set) var playbackNotice: String?
@@ -287,6 +300,7 @@ final class MediaSession {
   @ObservationIgnored private var eventObservation: AnyCancellable?
   @ObservationIgnored private var positionObservation: AnyCancellable?
   let segments = MediaSegmentObserver()
+  let trialReminder = TrialSubscribeReminder()
   @ObservationIgnored private lazy var slowSource = SlowSourceMonitor(
     isShortOfData: { [enginePlayer] in enginePlayer.isShortOfSourceData },
     notify: { [weak self] in self?.postNotice("网速慢，播放可能会反复卡顿") })
@@ -529,6 +543,7 @@ final class MediaSession {
     eventObservation = nil
     positionObservation = nil
     segments.stop()
+    trialReminder.stop()
     slowSource.update(.interrupted)
     queueObservation = nil
     onExit(notice)
@@ -578,6 +593,7 @@ final class MediaSession {
     // 同一文件原位重试时不动，没写进记忆的选择（花絮、光盘副标题）也保留。
     if previous == nil { videoScale = session.rememberedVideoScale ?? .original }
     segments.prepare(self)
+    trialReminder.prepare(self)
 
     updateQueue()
   }
@@ -604,6 +620,33 @@ final class MediaSession {
     /// 按集播放，但还不知道下一集，或已知的下一集是跳过还没入库的集找到的：重新查一次再决定。
     case lookUpNext
     case exit
+  }
+
+  /// 播放键连按两下能做的事。
+  enum PlayPauseShortcut: Equatable {
+    case segment(MediaSegmentObserver.Action)
+    case subscribe(TrialSubscribeReminder.Offer)
+  }
+
+  /// 第一下按下时优先跳过片段，即使刚好落在订阅提示的宽限期内。
+  func playPauseShortcut(at now: ContinuousClock.Instant) -> PlayPauseShortcut? {
+    if let action = segments.action { return .segment(action) }
+    return trialReminder.offer(at: now).map(PlayPauseShortcut.subscribe)
+  }
+
+  /// 第一下之后，到松开和第二下时那件事是否仍然成立。
+  func accepts(_ shortcut: PlayPauseShortcut) -> Bool {
+    switch shortcut {
+    case .segment(let action): segments.action == action
+    case .subscribe(let offer): trialReminder.accepts(offer)
+    }
+  }
+
+  func perform(_ shortcut: PlayPauseShortcut) {
+    switch shortcut {
+    case .segment(let action): segments.perform(action)
+    case .subscribe(let offer): trialReminder.perform(offer)
+    }
   }
 
   /// 播完后怎么做：有下一集就接着播，否则退出（与 Swiftfin `MediaSession.ended` 相同）。
@@ -884,6 +927,11 @@ final class MediaSession {
       interruptedItem = playbackItem
       interruptionElapsed = timeline?.elapsed(local) ?? local
       interruptionMessage = message
+      if trialReminder.editing != nil {
+        // 面板临时暂停的播放由重试接续，不再唤醒已中断的文件。
+        trialReminder.endEditing(resumePlayback: false)
+        playbackRequestStatus = .playing
+      }
     case .restartFailed(let reason):
       restoreInterruptedItem()
       interruptionMessage = pendingVersion.map { version in
@@ -1055,6 +1103,7 @@ final class MediaSession {
       syncPlaybackRequestStatus()
     case .positionConfirmed(let position, let playing):
       segments.confirm(position, playing: playing, generation: generation)
+      trialReminder.confirm(position, playing: playing)
       if playing, isUninterrupted { slowSource.playbackAdvanced(to: position) }
     case .seekStarted:
       segments.seekStarted()

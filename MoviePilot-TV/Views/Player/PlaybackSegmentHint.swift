@@ -36,7 +36,8 @@ extension VideoPlayer {
     @State private var visible: MediaSegmentObserver.Action?
 
     private var action: MediaSegmentObserver.Action? {
-      guard scenePhase == .active, !toast.isPresenting, viewState.allowsSkipShortcut else { return nil }
+      guard scenePhase == .active, !toast.isPresenting, viewState.allowsSkipShortcut,
+        mediaSession.trialReminder.visibleOffer == nil else { return nil }
       return mediaSession.segments.action
     }
 

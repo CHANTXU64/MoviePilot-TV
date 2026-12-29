@@ -558,6 +558,14 @@ nonisolated struct EpisodeTrialStoredEnding: Codable, Equatable, Sendable {
   let endedAt: Date
 }
 
+/// 一季里提交过试看下载的集，播放器据此在看过一半时提醒订阅这一季。提醒过一次就不再提醒。随账号保存。
+nonisolated struct EpisodeTrialSubscribeReminder: Codable, Equatable, Sendable {
+  let seasonKey: String
+  /// 与 `EpisodeTrialRequest.key` 相同。
+  var episodeKeys: Set<String> = []
+  var isDone = false
+}
+
 /// 证明服务器上某条订阅是本机为试看建的。只在 TV 核对后删掉了它、读到订阅列表里已经没有它，
 /// 或者发现它在别处被改过时消失。订阅结束后的下载跟踪由试看服务接手。
 nonisolated struct EpisodeTrialCredential: Codable, Equatable, Sendable {
