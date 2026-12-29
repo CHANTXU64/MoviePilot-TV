@@ -5,6 +5,7 @@ The offline matrix runs tvOS 18.5, 26.5, and the latest 27.x one version at a ti
 Two versions building and testing at once starve the CPU/GPU: offscreen subtitle rendering
 (ImageRenderer) draws blank or drifts, yield-based scheduling tests race, and a simulator can
 fail to launch. Serial keeps the matrix reproducible; pass --parallel to trade that for speed.
+Each worktree owns its DerivedData. Local builds can reuse a matching prebuilt simulator engine.
 Each version keeps its own DerivedData so the builds do not share build.db, and within a version
 the Debug build and the Testing stages use separate DerivedData (see run_on_simulator).
 XCTest inside one version stays serial. Real-backend runs stay one version at a time.
@@ -48,9 +49,10 @@ TOP_SHELF_SUITES = (
 )
 
 
-# Only used with --parallel. Limits load on the Mac: each version builds and tests on its own
-# simulator. The third version starts when one of the first two has finished and removed its simulator.
+# Daily invocations share one build lane and one independent test lane.
+# An explicit parallel matrix can use the second slot in each phase.
 MAX_PARALLEL_VERSIONS = 2
+RUNNER_CACHE = Path.home() / "Library/Caches/org.chantxu.MoviePilot-TV.test-tvos"
 
 
 def emit(message, *, error=False):
@@ -234,6 +236,7 @@ def run(command, *, capture=False, check=True, quiet=False, env=None, gate=None,
         stderr = None
     process = None
     registered = False
+    started = time.monotonic()
     try:
         process = subprocess.Popen(
             command, cwd=REPO, start_new_session=True, stdout=stdout, stderr=stderr,
@@ -263,6 +266,8 @@ def run(command, *, capture=False, check=True, quiet=False, env=None, gate=None,
     finally:
         if registered and gate is not None:
             gate.discard(process.pid)
+    if command[0] == "xcodebuild":
+        emit(f"{prefix}{command[1]} 耗时 {time.monotonic() - started:.1f} 秒")
     if check and returncode:
         raise subprocess.CalledProcessError(returncode, command)
     return output if capture else returncode
@@ -319,12 +324,40 @@ def exclude_from_backup(path):
 
 
 @contextmanager
+def phase_slot(command, gate, prefix):
+    # Each matrix worker competes for one slot. Never reserve a Gate start while
+    # waiting: cancellation must be able to drain the active process groups.
+    testing = command[1] == "test-without-building"
+    phase, label = ("test", "测试") if testing else ("compile", "编译")
+    limit = MAX_PARALLEL_VERSIONS if gate is not None else 1
+    RUNNER_CACHE.mkdir(parents=True, exist_ok=True)
+    waiting_since = None
+    while True:
+        if gate is not None and gate.is_cancelling():
+            raise subprocess.CalledProcessError(-signal.SIGTERM, command)
+        for index in range(limit):
+            with (RUNNER_CACHE / f"{phase}-{index}.lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                if waiting_since is not None:
+                    emit(f"{prefix}已取得{label}名额，等待 {time.monotonic() - waiting_since:.1f} 秒")
+                yield
+                return
+        if waiting_since is None:
+            waiting_since = time.monotonic()
+            emit(f"{prefix}等待{label}名额…")
+        time.sleep(0.25)
+
+
+@contextmanager
 def build_directory(requested_path):
     if requested_path:
         directory = Path(requested_path).resolve()
     else:
         if not DEFAULT_CACHE.exists():
-            DEFAULT_CACHE.mkdir()
+            DEFAULT_CACHE.mkdir(exist_ok=True)
             exclude_from_backup(DEFAULT_CACHE)
         directory = DEFAULT_CACHE / "DerivedData"
     directory.mkdir(parents=True, exist_ok=True)
@@ -333,7 +366,10 @@ def build_directory(requested_path):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
-            raise RuntimeError(f"测试构建目录正在使用，请等待该任务结束或指定另一目录：{directory}") from error
+            if requested_path:
+                raise RuntimeError(f"测试构建目录正在使用，请等待该任务结束：{directory}") from error
+            emit(f"本工作树正在验证，等待复用构建目录：{directory}")
+            fcntl.flock(lock, fcntl.LOCK_EX)
         emit(f"独立构建目录：{directory}")
         yield directory
 
@@ -356,7 +392,7 @@ def main(argv=None):
                         help="离线三版本矩阵改为最多两个同时运行（更快，但渲染/调度类用例可能因资源争用抖动）")
     parser.add_argument("--serial", action="store_true",
                         help="离线三版本矩阵逐个运行（已是默认，保留以兼容旧命令）；真实后端矩阵始终逐个运行")
-    parser.add_argument("--derived-data-path", help="专用构建缓存目录，默认与日常 Xcode 隔离")
+    parser.add_argument("--derived-data-path", help="显式指定专用目录，日常使用本工作树的默认缓存")
     parser.add_argument("--result-bundle-path", help="测试结果包路径；只构建时不产生结果包")
     args = parser.parse_args(argv)
     runs_tests = args.full or args.only_testing
@@ -524,22 +560,47 @@ def run_on_simulator(args, runtime, device, result_path, derived_path, packages_
             "CODE_SIGNING_ALLOWED=YES", "CODE_SIGN_IDENTITY=-", "-skipPackagePluginValidation",
         ]
         common = [*base, "-derivedDataPath", str(derived_path), *package_flags(packages_dir)]
-        # The Debug build gets its own DerivedData. Sharing one with the Testing build makes each
-        # configuration invalidate the other's package modules: after any Debug build the next
-        # build-for-testing recompiled all of AetherEngine (~135 s on an M1 Pro) instead of ~5 s.
-        # Package checkouts stay shared, so the Debug directory does not clone them again.
+        # Share checkouts but keep Debug and Testing build databases separate
+        # so switching configurations doesn't invalidate package modules.
         debug_derived = derived_path.with_name(derived_path.name + "-debug")
         debug = [*base, "-derivedDataPath", str(debug_derived), *(
             package_flags(packages_dir) if packages_dir is not None
             else ["-clonedSourcePackagesDirPath", str(derived_path / "SourcePackages")])]
-        if args.full and not args.skip_build:
-            if packages_dir is None:
+
+        def build(action, configuration, output, flags):
+            command = ["xcodebuild", action, "-configuration", configuration]
+            with phase_slot(command, gate, prefix):
+                engine = workspace = None
+                checkouts = derived_path / "SourcePackages"
+                if not args.full and not args.include_backend_tests and (REPO / "MoviePilot-TV.xcodeproj").exists():
+                    import tvos_engine_cache
+                    try:
+                        engine = tvos_engine_cache.prepare(REPO, RUNNER_CACHE / "engines", configuration)
+                        if engine:
+                            workspace = engine.workspace(REPO, output, checkouts)
+                    except (OSError, ValueError, KeyError, subprocess.CalledProcessError):
+                        engine = None
+                        emit("无法确认本机引擎缓存，使用源码构建。")
+                if workspace:
+                    emit(f"{configuration} 使用预编译 AetherEngine")
+                    # SwiftPM removes overridden source checkouts. Keep those used by
+                    # native builds intact when only one configuration has a binary.
+                    flags[:] = ["-workspace", str(workspace), *base[2:], "-derivedDataPath", str(output),
+                                *package_flags(derived_path / "BinaryPackages")]
+                run([*command, *flags], gate=gate, prefix=prefix)
+                if engine and not workspace:
+                    try:
+                        engine.publish(output, checkouts)
+                    except (OSError, subprocess.CalledProcessError):
+                        emit("本次未生成可复用的引擎缓存，保留源码构建结果。")
+
+        if not args.skip_build and not args.only_testing:
+            if args.full and packages_dir is None:
                 run(["xcodebuild", "-resolvePackageDependencies", *debug], gate=gate, prefix=prefix)
-            run(["xcodebuild", "build", "-configuration", "Debug", *debug], gate=gate, prefix=prefix)
-        elif not args.full and not args.only_testing:
-            run(["xcodebuild", "build", "-configuration", "Debug", *debug], gate=gate, prefix=prefix)
-            return
-        run(["xcodebuild", "build-for-testing", "-configuration", "Testing", *common], gate=gate, prefix=prefix)
+            build("build", "Debug", debug_derived, debug)
+            if not args.full:
+                return
+        build("build-for-testing", "Testing", derived_path, common)
         # Without the two serial flags XCTest may clone the simulator ("Clone N of Apple TV") and run
         # suites in parallel. Failure details live in the .xcresult; skip the slow `simctl diagnose`.
         test = [
@@ -559,7 +620,8 @@ def run_on_simulator(args, runtime, device, result_path, derived_path, packages_
         for key, value in os.environ.items():
             if key.startswith("MOVIEPILOT_COMPAT_"):
                 test_environment[f"TEST_RUNNER_{key}"] = value
-        run(test, env=test_environment, gate=gate, prefix=prefix)
+        with phase_slot(test, gate, prefix):
+            run(test, env=test_environment, gate=gate, prefix=prefix)
     finally:
         pending_error = sys.exc_info()[1]
         if creation_started and simulator is None:

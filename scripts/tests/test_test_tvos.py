@@ -191,7 +191,8 @@ class TestTVOSRunnerTests(unittest.TestCase):
             path = self.root / tool
             path.write_text(COMMAND)
             path.chmod(0o755)
-        self.environment = dict(os.environ, TVOS_RUNNER_TEST_DIR=str(self.root),
+        self.lock_dir = self.root / "home/Library/Caches/org.chantxu.MoviePilot-TV.test-tvos"
+        self.environment = dict(os.environ, TVOS_RUNNER_TEST_DIR=str(self.root), HOME=str(self.root / "home"),
                                 PATH=str(self.root) + os.pathsep + os.environ["PATH"], TMPDIR=str(self.root))
         # A user's persistent state must survive every run, including failure and cancellation.
         self.sentinel = self.root / "daily-simulator-data"
@@ -207,6 +208,29 @@ class TestTVOSRunnerTests(unittest.TestCase):
         full_args = ["--full"] if full and "--only-testing" not in arguments else []
         return subprocess.run([sys.executable, str(self.script), *runtime_args, *full_args, *arguments], env=self.environment,
                               capture_output=True, text=True, timeout=20)
+
+    def start_runner(self, name, *arguments, script=None, **environment):
+        log = self.root / (name + ".log")
+        with log.open("w") as output:
+            process = subprocess.Popen([sys.executable, str(script or self.script), *arguments],
+                                       env=dict(self.environment, **environment),
+                                       stdout=output, stderr=subprocess.STDOUT)
+
+        def stop():
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=15)
+
+        self.addCleanup(stop)
+        return process, log
+
+    def wait_for_output(self, path, text, count=1):
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            if path.exists() and path.read_text().count(text) >= count:
+                return
+            time.sleep(0.02)
+        self.fail(f"Missing {text!r} in {path}: {path.read_text() if path.exists() else ''}")
 
     def assert_owned_cleanup(self):
         mutations = [call["args"] for call in self.calls()
@@ -410,6 +434,85 @@ class TestTVOSRunnerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("构建目录正在使用", result.stderr)
         self.assertEqual(self.calls(), [])
+
+    def test_busy_default_directory_waits_then_reuses_the_same_cache(self):
+        cache = self.root / ".test-tvos-cache"
+        cache.mkdir()
+        with (cache / "DerivedData.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            runner, log = self.start_runner("retry", "--only-testing", "Suite/A", "--only-testing", "Suite/B")
+            self.wait_for_output(log, "等待复用构建目录")
+            self.assertEqual(self.calls(), [])
+        self.assertEqual(runner.wait(timeout=15), 0, log.read_text())
+        builds = [call["args"] for call in self.calls() if call["tool"] == "xcodebuild"]
+        self.assertEqual([args[0] for args in builds], ["build-for-testing", "test-without-building"])
+        for args in builds:
+            self.assertEqual(args[args.index("-derivedDataPath") + 1],
+                             str(cache.resolve() / "DerivedData/tvos-28.0"))
+        self.assertIn("-only-testing:Suite/A", builds[-1])
+        self.assertIn("-only-testing:Suite/B", builds[-1])
+        self.assert_owned_cleanup()
+
+    def test_parallel_builds_share_two_slots_with_standalone_copy_and_release_before_tests(self):
+        linked = self.root / "linked tree"
+        script = linked / "scripts/test-tvos.py"
+        script.parent.mkdir(parents=True)
+        shutil.copy(SCRIPT, script)
+
+        matrix, matrix_log = self.start_runner("matrix", "--full", "--parallel",
+                                               TVOS_RUNNER_TEST_SLOW_BUILD="1",
+                                               TVOS_RUNNER_TEST_BUILD_BARRIER="1")
+        self.wait_for_output(self.root / "build-arrived", "SimRuntime", count=2)
+        runner, log = self.start_runner("linked", "--only-testing", "Suite", script=script,
+                                        TMPDIR=str(linked), TVOS_RUNNER_TEST_MODE="interrupt")
+        self.wait_for_output(log, "等待编译名额")
+        self.assertFalse(any("build-for-testing" in call["args"] for call in self.calls()))
+        matrix.terminate()
+        self.assertEqual(matrix.wait(timeout=15), 130, matrix_log.read_text())
+        self.wait_for_output(log, "已取得编译名额")
+        self.wait_for_output(self.root / "calls.jsonl", "test-without-building")
+        testing = next(call["args"] for call in self.calls() if "build-for-testing" in call["args"])
+        self.assertEqual(testing[testing.index("-derivedDataPath") + 1],
+                         str(linked.resolve() / ".test-tvos-cache/DerivedData/tvos-28.0"))
+        # The isolated simulator still owns its cache, but both compile slots are free.
+        for slot in range(2):
+            with (self.lock_dir / f"compile-{slot}.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        runner.terminate()
+        self.assertEqual(runner.wait(timeout=15), 130, log.read_text())
+        self.assertEqual(len(self.assert_cleanup_pairs()), 3)
+
+    def test_cancel_parallel_waiters_cleans_devices_without_launching_builds(self):
+        self.lock_dir.mkdir(parents=True)
+        with (self.lock_dir / "compile-0.lock").open("a") as first, (self.lock_dir / "compile-1.lock").open("a") as second:
+            for lock in (first, second):
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            runner, log = self.start_runner("queued", "--full", "--skip-build", "--parallel",
+                                            "--derived-data-path", str(self.root / "custom"))
+            self.wait_for_output(log, "等待编译名额", count=2)
+            runner.terminate()
+            self.assertEqual(runner.wait(timeout=10), 130, log.read_text())
+        self.assertFalse(any(call["tool"] == "xcodebuild" for call in self.calls()))
+        self.assertEqual(len(self.assert_cleanup_pairs()), 2)
+
+    def test_daily_builds_and_tests_queue_separately_without_manual_cache_selection(self):
+        self.lock_dir.mkdir(parents=True)
+        with (self.lock_dir / "test-0.lock").open("a") as test:
+            fcntl.flock(test, fcntl.LOCK_EX)
+            with (self.lock_dir / "compile-0.lock").open("a") as build:
+                fcntl.flock(build, fcntl.LOCK_EX)
+                runner, log = self.start_runner("daily", "--only-testing", "Suite")
+                self.wait_for_output(log, "等待编译名额")
+                self.assertFalse(any(call["tool"] == "xcodebuild" for call in self.calls()))
+            self.wait_for_output(log, "等待测试名额")
+            self.assertEqual([call["args"][0] for call in self.calls() if call["tool"] == "xcodebuild"],
+                             ["build-for-testing"])
+            with (self.lock_dir / "compile-0.lock").open("a") as build:
+                fcntl.flock(build, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertEqual(runner.wait(timeout=15), 0, log.read_text())
+        self.assertEqual([call["args"][0] for call in self.calls() if call["tool"] == "xcodebuild"],
+                         ["build-for-testing", "test-without-building"])
+        self.assert_owned_cleanup()
 
     def test_skip_build_cannot_implicitly_start_full_tests(self):
         result = self.run_script("success", "--skip-build", full=False)

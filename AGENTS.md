@@ -76,41 +76,18 @@
 
 ### 0. 本项目标准验证命令
 
-本项目是 Xcode tvOS App 工程（`MoviePilot-TV.xcodeproj`，Scheme `MoviePilot-TV`），不是 Swift Package。**`swift build`、`swift test`、`swift package resolve` 都不算验证**，`generic/platform=tvOS` 的归档式编译也不能代替本机 Simulator 构建和测试。
+**日常只在改代码的工作树根目录执行以下一条命令。缓存、排队和模拟器由脚本自动管理。**
 
-**多个 AI 可以同时构建和测试。** 同一仓库共用主工作树下最多 10 个固定缓存目录，按需创建。每次调用只占一个，优先复用已有的 `DerivedData`，忙就立即试下一份。脚本退出时释放锁，保留缓存给下次使用。按调用分配，不给某个 AI 或分支长期占用。
+- 只构建运行 `python3 scripts/test-tvos.py`。
+- 定向回归运行 `python3 scripts/test-tvos.py --only-testing <用例或套件>`。多个用例重复加 `--only-testing`，不用再单独构建。
 
-在当前工作树根目录执行。把下表中的 `python3 scripts/test-tvos.py` 换成 `run_moviepilot_tvos`，参数原样保留。在同一条 shell 命令中定义并调用以下函数。
+直接验证当前改动。不要为验证或 A/B 对照另开工作树、复制工程到 `/tmp`、切换分支或另选缓存。不要动他人的改动、任务、缓存或日常模拟器。小修复只跑相关用例，文档或 Prompt 改动只做轻量检查。Swift Package 命令和通用设备构建不能替代 tvOS 模拟器验证。
 
-```sh
-run_moviepilot_tvos() {
-  local main_worktree suffix cache errors code
-  main_worktree=$(git -c core.quotePath=false worktree list --porcelain | sed -n '1s/^worktree //p')
-  test -n "$main_worktree" || return 1
-  for suffix in '' -2 -3 -4 -5 -6 -7 -8 -9 -10; do
-    cache="$main_worktree/.test-tvos-cache/DerivedData$suffix"
-    code=0
-    errors=$(python3 scripts/test-tvos.py --derived-data-path "$cache" "$@" 2>&1 >&3) || code=$?
-    case "$code:$errors" in
-      "1:测试构建目录正在使用，"*) continue ;;
-    esac
-    test -z "$errors" || printf '%s\n' "$errors" >&2
-    return "$code"
-  done
-  echo '10 个构建目录都在使用，尚未执行验证' >&2
-  return 75
-} 3>&1
-```
-
-- 直接验证当前工作树的源码和未提交改动。不要为构建、测试或排除无关改动而复制仓库、用 `git archive` 解包、另建工作树或切换主工作树的分支。无关改动影响验证时说明范围，不得擅自还原或暂存。
-- 由脚本实际加锁决定目录是否空闲，不能看 `.lock` 文件是否存在。只有锁被占用才换目录，构建或测试失败按原规则处理。10 个全忙时先做其他工作，稍后重新尝试全部目录。不要另开第 11 份、删锁、清缓存或中断别人的任务。
-- 小修复只选直接相关的回归用例，多个 `--only-testing` 合到同一次调用。除非需要复现才能定位问题，不先在旧版本跑一轮。只改文档或 Prompt 时做轻量检查，不启动 Xcode。
-- **只共享构建缓存。** 模拟器仍由脚本每次新建并在结束后删除本次设备。不要用日常模拟器，不要 `erase`、`shutdown all`、`delete all`，不要清理用户日常的 DerivedData。手动调用 `xcodebuild` 时同样要用自己新建的设备、独立构建目录、`-configuration Testing`，并带 `-parallel-testing-enabled NO -maximum-concurrent-test-simulator-destinations 1`。
+**特殊验收**
 
 | 场景 | 命令 |
 | --- | --- |
-| 日常修改、提交（commit） | `python3 scripts/test-tvos.py`（单版本 Debug 构建，不跑测试）；需要定向回归时加 `--only-testing <用例或套件>` |
-| `develop` 线：在 `develop` 上、从 `develop` 拉出的分支、目标是 `develop` 的 PR，以及它们的后续修复 | 接手、Commit、Push 或开 PR 时，已有提交说明或会话记录写明该改动跑过测试，就不再重复构建或测试。未验证的改动只跑上一行的单版本构建，按需加 `--only-testing`。不跑 `--full` 或三版本矩阵，覆盖下面几行 |
+| `develop` 线：在 `develop` 上、从 `develop` 拉出的分支、目标是 `develop` 的 PR，以及它们的后续修复 | 接手、Commit、Push 或开 PR 时，已有提交说明或会话记录写明该改动跑过测试，就不再重复构建或测试。未验证的改动按上面的日常命令验证。不跑 `--full` 或三版本矩阵，覆盖下面几行 |
 | 用户明确说 Push（`develop` 线之外） | `python3 scripts/test-tvos.py --full --runtime 27.2`（单版本全套，与 CI 相同） |
 | 同一分支后续 Push，没改 Top Shelf（`TopShelfShared/`、`MoviePilot-TV-TopShelf/`、`TopShelf*`） | 上一条加 `--skip-top-shelf`；只登记兼容版本的分支第一次 Push 也可以用 |
 | 改动涉及渲染、布局、调度、播放或系统版本门禁 | `python3 scripts/test-tvos.py --full`（tvOS 18.5、26.5、最新 27.x 三版本矩阵，不接受 `--skip-top-shelf`） |
