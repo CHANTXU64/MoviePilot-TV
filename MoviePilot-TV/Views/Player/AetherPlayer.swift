@@ -358,14 +358,6 @@ final class AetherPlayer {
   /// 音频偏移能调到的最大幅度（秒）：引擎把音频延迟限制在 ±2 秒。
   static let audioOffsetLimit: Double = 2
 
-  static var supportsTrueHD: Bool {
-    #if targetEnvironment(simulator)
-    false
-    #else
-    AetherEngine.OptionalComponent.bitstreamMediaClock.isBuiltIn
-    #endif
-  }
-
   /// 跳过附件后无法在切换样式时补读。直连地址与流表须指向同一份本地 MKV，且每条字幕都不依赖字体。
   /// MoviePilot 的版本编号不能排除远端 STRM，中转也可能回退到条目路径。
   private static func canSkipSubtitleFonts(_ source: ServerMediaSource?, payload: PlaybackPayload) -> Bool {
@@ -400,8 +392,7 @@ final class AetherPlayer {
     upscalePreference: Bool = PlaybackPreferences.upscalesFullHDVideo,
     upscaleSupported: Bool = UpscaleAvailability.isSupported,
     losslessAudioPreference: Bool = PlaybackPreferences.losslessSurroundAudio,
-    tuning: PlaybackTuning = .read(),
-    trueHDSupported: Bool = AetherPlayer.supportsTrueHD
+    tuning: PlaybackTuning = .read()
   ) -> LoadOptions {
     var options = LoadOptions()
     options.httpHeaders = payload.headers
@@ -461,12 +452,6 @@ final class AetherPlayer {
       options.vodStartsPromptly = tuning.fastStart
       options.sharesSourceBytes = true
       options.sourceByteStoreMemoryBytes = 32 << 20
-    }
-    if trueHDSupported, tuning.trueHD {
-      options.audioBitstreamPassthroughCodecs = [.trueHD]
-      options.audioBitstreamMediaClock = true
-      // 直通会让画面走软件播放路径。H.264 和 HEVC 优先交给 VideoToolbox，不支持时由引擎回退。
-      options.softwarePathHardwareDecode = true
     }
     options.audioBridgeMode = losslessAudioPreference ? .lossless : .surroundCompat
     return options
@@ -832,6 +817,23 @@ final class AetherPlayer {
 
   var isBuffering: Bool { isBufferingForTesting ?? engine?.isBuffering ?? false }
 
+  /// 引擎自己取流时平常存着 8 到 16 MiB，不到这么多就是数据没跟上。
+  private static let shortSourceBytes = 1 << 20
+  /// 停下来缓冲时，片源的数据是不是还没到。读不出来的片源（如引擎直接读的光盘镜像）按没缺算。
+  var isShortOfSourceData: Bool {
+    #if TESTING
+      if let isShortOfSourceDataForTesting { return isShortOfSourceDataForTesting }
+    #endif
+    if let reader = active.videoReader { return reader.isShortOfData }
+    // 远程 HLS 由 AVPlayer 直接取流，停下来就是缺数据。
+    if active.videoRoute == .remoteBypass { return true }
+    guard let ahead = engine?.liveTelemetry?.readerWindowAheadBytes else { return false }
+    return ahead < Self.shortSourceBytes
+  }
+  #if TESTING
+    @ObservationIgnored var isShortOfSourceDataForTesting: Bool?
+  #endif
+
   struct PreviewFrame {
     let image: CGImage
     let validRange: Range<Double>?
@@ -1118,6 +1120,7 @@ final class AetherPlayer {
   private func handToEngine(_ loadGeneration: UInt64) -> Bool {
     guard generation == loadGeneration else { return false }
     active.isHandedToEngine = true
+    if isOpeningSTRM { updateStartupWait() }
     return true
   }
 
@@ -1979,7 +1982,7 @@ final class AetherPlayer {
     receive(signals.isSessionReady) { player, ready in
       player.active.isSessionReady = ready
       // 引擎可以在同一轮内拆除并重建会话，新画面不能沿用旧会话的截止时间。
-      if !ready { player.cancelStartupWait() }
+      if !ready, !player.isOpeningSTRM { player.cancelStartupWait() }
       player.scheduleUpdate()
     }
     receive(signals.duration) { player, duration in
@@ -2077,7 +2080,10 @@ final class AetherPlayer {
       player.active.hasFirstFrame = ready
       // 引擎载入开头先复位首帧；换光盘标题沿用这次起播的首帧记录（载入已返回过）。
       if !ready, player.active.returnedAt == nil { player.active.firstFrameAt = nil }
-      if ready, player.active.firstFrameAt == nil { player.active.firstFrameAt = .now }
+      if ready {
+        if player.active.firstFrameAt == nil { player.active.firstFrameAt = .now }
+        player.active.videoReader?.didPresentFirstFrame()
+      }
       player.scheduleUpdate()
     }
     receive(signals.activeAudioTrackIndex) { player, id in
@@ -2261,11 +2267,18 @@ final class AetherPlayer {
     scheduleUpdate()
   }
 
-  /// 当前管线就绪后才开始计时。同片重载可以保留首次起播时间，但需要重新等待播放。
+  /// 直链可能已经收到首包，但在打开容器或后续 Range 上停住。首帧前共用一次起播等待。
+  private var isOpeningSTRM: Bool {
+    active.isHandedToEngine && active.payload?.checksSTRMRedirects == true && active.firstFrameAt == nil
+  }
+
   private var isWaitingForPlaybackStart: Bool {
-    guard active.isReturned, active.isSessionReady, !active.isFailureReported,
+    guard !active.isFailureReported,
       !isSeeking, !isAwaitingDisplaySwitch, UIApplication.shared.applicationState == .active
     else { return false }
+    if isOpeningSTRM { return true }
+    // 其他线路和同片重载仍从当前管线就绪后计时。
+    guard active.isReturned, active.isSessionReady else { return false }
     switch status {
     case .playing, .paused: return !active.hasFirstFrame
     // 远端 HLS 可以已有画面但仍在等待 AVPlayer 开始播放，首帧到达不重置这段等待。
@@ -2298,6 +2311,10 @@ final class AetherPlayer {
   private func failStartup(kind: String) {
     // 自动换版还要重新解析地址。先停掉仍在出声的引擎，保留本次载入的编号交给会话处理失败。
     reportFailure(PlaybackFailure(kind: kind, message: kind), generation: generation)
+    if isOpeningSTRM, !active.isReturned {
+      loadTask?.cancel()
+      active.videoReader?.retire()
+    }
     engine?.stop(resetDisplayCriteria: false)
     setStatus(.failed)
   }

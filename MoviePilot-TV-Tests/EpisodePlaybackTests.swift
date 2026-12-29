@@ -354,11 +354,11 @@ final class EpisodePlaybackModelTests: XCTestCase {
   @MainActor
   func testPlaybackSettingRowsFollowBackendVersionAndToggle() {
     let old = playback(BackendVersion("v3.3.1"), admin: false)
-    XCTAssertEqual(SystemViewModel.playbackSettingRows(availability: old, inAppPlaybackEnabled: true, supportsTrueHD: true), [.versionRequirement])
+    XCTAssertEqual(SystemViewModel.playbackSettingRows(availability: old, inAppPlaybackEnabled: true), [.versionRequirement])
     XCTAssertEqual(old.versionRequirementText(rawVersion: nil).summary, "需要 v3.3.2")
     let current = playback(BackendVersion("v3.3.2").pending, admin: false)
     let commonRows: [SystemViewModel.PlaybackSettingRow] = [
-      .inAppPlayback, .upscalesFullHDVideo, .anime4K, .preferAtmos, .losslessSurroundAudio, .trueHD,
+      .inAppPlayback, .upscalesFullHDVideo, .anime4K, .preferAtmos, .losslessSurroundAudio,
         .fastStart, .audioLanguage, .subtitleLanguage,
       .subtitleMode, .defaultTextStyle, .skip(.intro), .skip(.credits),
       .clearMemory,
@@ -366,42 +366,31 @@ final class EpisodePlaybackModelTests: XCTestCase {
     for admin in [true, false] {
       let account = playback(BackendVersion("v3.3.2").pending, admin: admin)
       XCTAssertEqual(
-        SystemViewModel.playbackSettingRows(availability: account, inAppPlaybackEnabled: true, supportsTrueHD: true),
+        SystemViewModel.playbackSettingRows(availability: account, inAppPlaybackEnabled: true),
         commonRows + [.moviePilotOnly], "支持经 MoviePilot 播放时所有账号都能看到开发者开关")
       XCTAssertEqual(
-        SystemViewModel.playbackSettingRows(availability: account, inAppPlaybackEnabled: false, supportsTrueHD: true), [.inAppPlayback])
+        SystemViewModel.playbackSettingRows(availability: account, inAppPlaybackEnabled: false), [.inAppPlayback])
     }
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(availability: current, inAppPlaybackEnabled: true, supportsTrueHD: true).last, .moviePilotOnly)
+      SystemViewModel.playbackSettingRows(availability: current, inAppPlaybackEnabled: true).last, .moviePilotOnly)
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.3.1")), inAppPlaybackEnabled: true, supportsTrueHD: true),
+      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.3.1")), inAppPlaybackEnabled: true),
       commonRows, "管理员直连可用但后端不支持经 MoviePilot 播放时不显示开发者开关")
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.5")), inAppPlaybackEnabled: true, supportsTrueHD: true), [.versionRequirement],
+      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.5")), inAppPlaybackEnabled: true), [.versionRequirement],
       "旧后端只有版本说明，开关打不开")
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion(nil)), inAppPlaybackEnabled: true, supportsTrueHD: true), [.versionRequirement])
+      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion(nil)), inAppPlaybackEnabled: true), [.versionRequirement])
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: true, supportsTrueHD: true),
-      [.inAppPlayback, .upscalesFullHDVideo, .anime4K, .preferAtmos, .losslessSurroundAudio, .trueHD,
+      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: true),
+      [.inAppPlayback, .upscalesFullHDVideo, .anime4K, .preferAtmos, .losslessSurroundAudio,
         .fastStart, .audioLanguage, .subtitleLanguage,
         .subtitleMode, .defaultTextStyle, .skip(.intro), .skip(.credits),
         .clearMemory])
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: false, supportsTrueHD: true),
+      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: false),
       [.inAppPlayback],
       "关掉应用内播放后只留应用内播放开关：1080p 上采样和无损环绕声都只作用于应用内播放器")
-    let withoutClock = SystemViewModel.playbackSettingRows(
-      availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: true, supportsTrueHD: false)
-    let withClock = SystemViewModel.playbackSettingRows(
-      availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: true, supportsTrueHD: true)
-    XCTAssertTrue(withClock.contains(.trueHD))
-    XCTAssertEqual(withoutClock, withClock.filter { $0 != .trueHD })
-    #if targetEnvironment(simulator)
-    XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: true),
-      withoutClock)
-    #endif
   }
 
   @MainActor

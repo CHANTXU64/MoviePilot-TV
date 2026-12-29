@@ -40,6 +40,9 @@ nonisolated enum AccountPreferenceID: String, Hashable, CaseIterable {
   case trackMemory
   case playbackVersionMemory
   case episodeFileMemory
+  case movieFileMemory
+  case lastPlayedMovieFiles
+  case lastPlayedSeriesServers
   case recommendVisibility
   case recommendOrder
   case exploreVisibility
@@ -66,7 +69,7 @@ nonisolated enum AccountPreferenceID: String, Hashable, CaseIterable {
     .exploreVisibility: "MP_EXPLORE_VISIBILITY", .exploreOrder: "MP_EXPLORE_ORDER",
     .exploreDefault: "MP_EXPLORE_DEFAULT", .topShelfSelection: "MP_TOP_SHELF_SELECTION",
     .topShelfDisabled: "MP_TOP_SHELF_DISABLED", .topShelfExploration: "MP_TOP_SHELF_EXPLORATION",
-    .autoSearchNewSubscriptions: "autoSearchNewSubscriptions", .focusEmphasis: "focusEmphasisEnabled",
+    .autoSearchNewSubscriptions: "autoSearchNewSubscriptions",
     .doubanComments: "detailDoubanComments", .doubanRecommendations: "detailDoubanRecommendations",
   ]
 
@@ -82,6 +85,8 @@ nonisolated enum AccountPreferenceID: String, Hashable, CaseIterable {
     case .trackSettings: "playback.trackSettings.\(profileKey)"
     case .trackMemory: "playback.trackMemory.\(profileKey)"
     case .playbackVersionMemory: "playback.versionMemory.\(profileKey)"
+    // 改为默认打开后换了键名，旧版存下的开关（含全局的 `focusEmphasisEnabled`）都不再读取。
+    case .focusEmphasis: "account.preference.focusEmphasis.v2.\(profileKey)"
     default: "account.preference.\(rawValue).\(profileKey)"
     }
   }

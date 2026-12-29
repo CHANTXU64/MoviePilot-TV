@@ -1,0 +1,395 @@
+import SwiftUI
+
+/// 文件和轨道一起选择。重读时按服务器目标和条目核对，用户指定的文件失效后要等用户重新选。
+struct MoviePlaybackPanel {
+  private enum Phase { case initial, reading, refreshing, ready, failed }
+  private var phase = Phase.initial
+  private(set) var options: [MovieFileOption] = []
+  private var unreadServers: [String] = []
+  private var partialServers: [String] = []
+  private(set) var preferred: MovieFilePreference?
+  private var automatic: ServerFileRef?
+  private var editedPreference = false
+  private(set) var searching = true
+  private(set) var verifying: Set<String> = []
+  private var chosen: MovieFile?
+  private var selections: [ServerFileRef: EpisodeFileSelection] = [:]
+
+  var current: MovieFileOption? {
+    if let chosen { return options.first { chosen.matches($0.file) } }
+    return options.first { $0.id == automatic }
+  }
+
+  var isLoading: Bool { phase == .initial || phase == .refreshing }
+  var isRefreshing: Bool { phase == .refreshing }
+  var needsReselection: Bool { !searching && !options.isEmpty && chosen != nil && current == nil }
+  private var noFiles: Bool { phase == .ready && options.isEmpty && unreadServers.isEmpty }
+  var canPlay: Bool {
+    guard !isRefreshing else { return false }
+    if let current { return current.playbackRestriction == nil }
+    return chosen == nil && !noFiles
+  }
+  var unverifiedPreferred: ServerFileRef? {
+    guard let preferred, preferred.owner != nil, !verifying.contains(preferred.file.server),
+      options.contains(where: { $0.id == preferred.file && $0.file.memoryOwner == nil }) else { return nil }
+    return preferred.file
+  }
+  var missingPreferred: ServerFileRef? {
+    guard !searching, let preferred, !verifying.contains(preferred.file.server),
+      unverifiedPreferred == nil, !options.contains(where: \.file.isPreferred) else { return nil }
+    return preferred.file
+  }
+  var showsFileRow: Bool {
+    guard let current else { return false }
+    return options.count > 1 || (!searching && (current.file.isPreferred || missingPreferred != nil))
+  }
+  var offersRetry: Bool {
+    isRefreshing || (!isLoading && phase != .reading && (unreadMessage != nil || needsReselection || missingPreferred != nil))
+  }
+  var selection: EpisodeFileSelection? {
+    guard let current, !current.isReadingDetails, current.playbackRestriction == nil else { return nil }
+    return selections[current.id]
+  }
+  var choice: MoviePlaybackSheet.Choice? {
+    guard canPlay, let current else { return nil }
+    return .init(file: current.file, isFileChosen: chosen != nil, pick: selection?.pick)
+  }
+
+  var unreadMessage: String? {
+    if phase == .initial { return "正在读取播放文件…" }
+    if isRefreshing || phase == .reading { return nil }
+    if phase == .failed {
+      return options.isEmpty ? "未能读取播放文件，请重新读取" : "重新读取失败，仍显示上次的文件"
+    }
+    if noFiles { return "未找到这部电影的可播放文件" }
+    var messages: [String] = []
+    if let unverifiedPreferred {
+      messages.append("未能核实“\(unverifiedPreferred.server)”上的首选文件归属，已保留首选，请重新读取")
+    }
+    if !unreadServers.isEmpty {
+      messages.append("没有读到\(unreadServers.map { "“\($0)”" }.joined(separator: "、"))上的文件")
+    }
+    if !partialServers.isEmpty {
+      messages.append("未能读取\(partialServers.map { "“\($0)”" }.joined(separator: "、"))上的全部文件")
+    }
+    if let current, current.details == nil {
+      messages.append("未能读取当前文件信息，仍可直接播放")
+    }
+    return messages.joined(separator: "。").nilIfBlank
+  }
+
+  mutating func beginRefresh() {
+    editedPreference = false
+    phase = .refreshing
+    searching = true
+  }
+
+  mutating func load(_ list: MovieFileList?, header: MovieFileTarget? = nil, partial: Bool = false) {
+    // 首次打开逐份显示。主动重读期间保留上次的完整面板，成功后统一核对草稿。
+    if isRefreshing && partial { return }
+    guard var list else {
+      searching = false
+      verifying = []
+      editedPreference = false
+      for index in options.indices where options[index].isReadingDetails {
+        options[index].isReadingDetails = false
+        selections[options[index].id] = nil
+      }
+      phase = .failed
+      return
+    }
+    if editedPreference { list.preferred = preferred }
+    if !partial { editedPreference = false }
+    phase = partial ? .reading : .ready
+    searching = !list.searching.isEmpty
+    verifying = list.verifying
+    let previous = options
+    let previousFile = current?.file
+    options = list.keepingUnread(from: previous)
+    automatic = list.automatic(in: options, header: header, retaining: partial ? nil : previousFile)?.id
+    unreadServers = list.unreadServers
+    partialServers = list.partialServers
+    preferred = list.preferred
+    if chosen != nil, let current { chosen = current.file }
+    var updated: [ServerFileRef: EpisodeFileSelection] = [:]
+    for option in options where option.playbackRestriction == nil {
+      let draft = previous.contains { $0.file.matches(option.file) } ? selections[option.id] : nil
+      if option.isReadingDetails || draft?.details == option.details {
+        updated[option.id] = draft
+      } else {
+        updated[option.id] = option.details.map { EpisodeFileSelection($0, preserving: draft) }
+      }
+    }
+    selections = updated
+  }
+
+  mutating func choose(_ file: MovieFile) {
+    guard !isLoading else { return }
+    chosen = file
+  }
+
+  mutating func update(_ value: EpisodeFileSelection, for file: MovieFile) {
+    guard !isLoading, let current, file.matches(current.file), value.details == selection?.details else { return }
+    selections[file.id] = value
+    if value.pick != nil { chosen = current.file }
+  }
+
+  /// 确认框打开时，轨道和分卷仍可能返回。只核对本次操作绑定的文件、归属和动作。
+  func canConfirmPreference(_ option: MovieFileOption?, previous: MovieFilePreference?) -> Bool {
+    guard !isLoading, previous == preferred else { return false }
+    guard let option else { return !searching && (missingPreferred != nil || unverifiedPreferred != nil) }
+    guard let current, option.file.matches(current.file), option.file.memoryOwner != nil,
+      option.file.memoryOwner == current.file.memoryOwner, option.file.isPreferred == current.file.isPreferred else { return false }
+    return current.canChangePreference
+  }
+
+  mutating func setPreferred(_ file: MovieFile?, enabled: Bool) {
+    if let file { chosen = file }
+    editedPreference = phase == .reading
+    preferred = enabled ? file?.preference : nil
+    for index in options.indices {
+      options[index].file.isPreferred = preferred?.matches(options[index].file) == true
+    }
+  }
+}
+
+/// 电影详情页的「播放选项」：版式和单集面板相同，右栏底部可以改选文件、版本、音频和字幕（见 `EpisodeFileSection`）。
+/// 没改的项显示起播时会自动选的那个；改了的只交给面板里的「播放」，直接关掉不生效。
+struct MoviePlaybackSheet: View {
+  /// 按下「播放」时面板上显示的那一份。
+  struct Choice {
+    let file: MovieFile
+    /// 用户指定过文件或轨道。保持自动时，这一份播不了可以照常找别的。
+    let isFileChosen: Bool
+    let pick: EpisodeFilePick?
+  }
+
+  let movie: MediaInfo
+  /// 首屏「播放」现在会接着播。文件读出来之前按钮按它写。
+  let resumes: Bool
+  let header: MovieFileTarget?
+  let loadFiles: (@escaping @MainActor (MovieFileList) -> Void) async -> MovieFileList?
+  /// 传入新文件和确认时的首选。新文件为 nil 时取消首选。
+  let setPreferred: ((MovieFile?, MovieFilePreference?) -> Bool)?
+  /// 文件没读出来时为 nil，按首屏「播放」播。
+  let onPlay: (Choice?) -> Void
+
+  @FocusState private var focusesPlay: Bool
+  @State private var panel = MoviePlaybackPanel()
+  @State private var retry = 0
+  private struct PreferenceChange {
+    let option: MovieFileOption?
+    let previous: MovieFilePreference?
+    var isRemoval: Bool { option?.file.isPreferred ?? true }
+    var description: String {
+      guard let option else { return previous.map { "“\($0.file.server)”上的首选文件记录" } ?? "" }
+      return [option.title, option.detail].compactMap { $0 }.joined(separator: "\n")
+    }
+  }
+  @State private var pending: PreferenceChange?
+  @State private var problem: String?
+
+  private var current: MovieFileOption? { panel.current }
+  private var options: [MovieFileOption] { panel.options }
+
+  var body: some View {
+    ReadingSheet(
+      title: movie.cleanedTitle ?? movie.title, blocks: Self.blocks(for: movie),
+      focusesBodyByDefault: false, size: .expanded, minimumReadingHeight: 160
+    ) {
+      sidebar
+    } footer: {
+      fileControls
+    }
+    .task(id: retry) {
+      let loaded = await loadFiles { list in
+        panel.load(list, header: header, partial: true)
+      }
+      guard !Task.isCancelled else { return }
+      panel.load(loaded, header: header)
+    }
+    .alert(
+      pending?.isRemoval == true ? "不再优先播放这个文件？" : "以后优先播放这个文件？",
+      isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }), presenting: pending
+    ) { change in
+      Button(change.isRemoval ? "取消首选" : "设为首选") { apply(change) }
+      Button(change.isRemoval ? "保留首选" : "取消", role: .cancel) {}
+    } message: { change in
+      let message = change.isRemoval
+        ? "当前账号播放这部电影时，将不再优先选择这个文件。"
+        : "以后用当前账号播放这部电影时，会优先选择这个文件。"
+      Text("\(message)\n\n\(change.description)")
+    }
+    // 挂在整个面板上：只挂在左栏时，打开面板的默认焦点仍会落到右栏。
+    .defaultFocus($focusesPlay, true)
+  }
+
+  private func apply(_ change: PreferenceChange) {
+    guard let setPreferred, panel.canConfirmPreference(change.option, previous: change.previous) else {
+      problem = "播放文件已变化，请重新选择"
+      return
+    }
+    guard setPreferred(change.isRemoval ? nil : change.option?.file, change.previous) else {
+      problem = "未能保存首选文件，请重新读取后重试"
+      return
+    }
+    problem = nil
+    panel.setPreferred(change.option?.file, enabled: !change.isRemoval)
+  }
+
+  static func blocks(for movie: MediaInfo) -> [ReadingBlock] {
+    let overview = movie.overview.map(ReadingSheetLayout.paragraphs) ?? []
+    return overview.isEmpty ? [ReadingBlock("暂无简介", style: .secondary)] : overview.map { ReadingBlock($0) }
+  }
+
+  private var sidebar: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      VStack(alignment: .leading, spacing: 14) {
+        if let date = trimmedNonEmpty([movie.release_date, movie.year]) {
+          SheetInfoTag(systemImage: AppSymbol.time, text: date)
+        }
+        if let runtime = movie.runtime, runtime > 0 {
+          SheetInfoTag(systemImage: AppSymbol.duration, text: "\(runtime) 分钟")
+        }
+      }
+      .font(.caption)
+      .foregroundStyle(.secondary)
+      .monospacedDigit()
+      .accessibilityElement(children: .combine)
+
+      Spacer(minLength: 24)
+
+      VStack(spacing: 20) {
+        SheetActionButton(
+          title: current?.file.watchState.resumes ?? resumes ? "继续播放" : "播放", systemImage: AppSymbol.play,
+          loadingTitle: "", isLoading: false, isDisabled: !panel.canPlay,
+          closesSheet: !panel.searching && current?.playbackRestriction != nil && options.count == 1, focus: $focusesPlay
+        ) {
+          guard panel.canPlay else { return }
+          onPlay(panel.choice)
+        }
+        // 重读期间按钮不能消失，否则焦点会跳走。
+        if panel.offersRetry || problem != nil {
+          SheetActionButton(
+            title: "重新读取", systemImage: AppSymbol.retry, loadingTitle: "读取中", isLoading: panel.isRefreshing
+          ) {
+            problem = nil
+            panel.beginRefresh()
+            retry += 1
+          }
+        }
+      }
+    }
+  }
+
+  private var fileControls: some View {
+    VStack(alignment: .leading, spacing: 16) {
+      if panel.needsReselection || (current == nil && options.count > 1) {
+        if panel.needsReselection {
+          Text("选中的文件已不可用，请重新选择文件或重新读取。").font(.caption)
+        }
+        Menu(panel.needsReselection ? "重新选择文件" : "选择文件") {
+          ForEach(fileOptions) { option in
+            Button { choose(option.value) } label: { option.menuLabel(truncatesTitle: false) }
+          }
+        }
+        .applySheetStyles()
+      } else if let current, panel.showsFileRow {
+        fileRow(current)
+      }
+      if !panel.searching, let saved = panel.missingPreferred ?? panel.unverifiedPreferred, setPreferred != nil {
+        Button(panel.unverifiedPreferred == nil
+          ? "取消“\(saved.server)”上不可用的首选文件" : "取消“\(saved.server)”上未核实归属的首选文件") {
+          pending = PreferenceChange(option: nil, previous: panel.preferred)
+        }
+        .applySheetStyles()
+      }
+      if let restriction = current?.playbackRestriction {
+        Text(restriction).font(.caption)
+      }
+      if let problem {
+        Text(problem).font(.caption).foregroundStyle(.secondary)
+      }
+      if panel.searching {
+        PlaybackFileLoading(message: options.isEmpty ? "正在查找播放文件" : "正在查找其他文件")
+      } else if current == nil, !panel.verifying.isEmpty {
+        PlaybackFileLoading(message: "正在核对播放文件")
+      } else if let current, panel.verifying.contains(current.id.server), options.count > 1 || panel.preferred != nil {
+        PlaybackFileLoading(message: "正在核对首选文件")
+      } else if let message = panel.unreadMessage {
+        Text(message).font(.caption).foregroundStyle(.secondary)
+      }
+      if current?.isReadingDetails == true {
+        PlaybackFileLoading(message: "正在读取版本和轨道")
+      } else if let file = current?.file, let visible = panel.selection {
+        EpisodeFileSection(selection: Binding {
+          if let current, file.matches(current.file), let selection = panel.selection { return selection }
+          return visible
+        } set: { panel.update($0, for: file) })
+        .transition(.opacity)
+      }
+    }
+    .disabled(panel.isLoading)
+    .animation(.default, value: panel.isLoading)
+    .padding(.top, 24)
+  }
+
+  private var fileOptions: [PickerOption<ServerFileRef>] {
+    options.enumerated().map { index, option in
+      PickerOption(title: "文件 \(index + 1) · \(option.title)", value: option.id, detail: option.detail)
+    }
+  }
+
+  private func choose(_ id: ServerFileRef) {
+    guard let option = options.first(where: { $0.id == id }) else { return }
+    panel.choose(option.file)
+    problem = nil
+  }
+
+  private func fileRow(_ current: MovieFileOption) -> some View {
+    HStack(spacing: 20) {
+      if options.count > 1 {
+        EpisodeFileRow(
+          title: "文件", value: current.file.id.server, detail: current.rowDetail(in: options),
+          options: fileOptions, selection: Binding(get: { current.id }, set: choose))
+      } else {
+        Text(current.file.isPreferred ? "首选文件" : current.title).font(.caption).foregroundStyle(.secondary)
+        Spacer()
+      }
+      if setPreferred != nil, current.file.memoryOwner != nil {
+        Button(current.file.isPreferred ? "取消首选" : "设为首选") {
+          pending = PreferenceChange(option: current, previous: panel.preferred)
+        }
+        .disabled(!current.canChangePreference)
+      }
+    }
+    .applySheetStyles()
+  }
+}
+
+extension MovieFileOption {
+  private var duration: String? {
+    guard let seconds = file.watchState.duration, seconds >= 60 else { return nil }
+    return "\(Int(min(seconds / 60, 99999))) 分钟"
+  }
+
+  var title: String { [file.id.server, duration].compactMap { $0 }.joined(separator: " · ") }
+
+  /// 首选和观看进度决定首屏「播放」用哪一份，和画质一起写出来。
+  var detail: String? {
+    let state = file.watchState
+    let watched = state.resumes ? state.fraction.map { "已看 \(Int($0 * 100))%" } ?? "看过一部分"
+      : state.completed ? "已看完" : nil
+    let source = details.map { $0.sources[$0.defaultChoice.index] }
+    let resolution = PlaybackVersionPolicy.Resolution(width: source?.videoWidth)
+      ?? ((details?.sources.count ?? 0) <= 1 ? file.item.movieResolution : nil)
+    let version = source.flatMap { PlaybackMediaInfo.versionDetail($0, isBrief: true) }
+    return [file.isPreferred ? "首选" : nil, watched, resolution?.menuLabel, version]
+      .compactMap { $0 }.joined(separator: " · ").nilIfBlank
+  }
+
+  func rowDetail(in options: [MovieFileOption]) -> String? {
+    guard let index = options.firstIndex(where: { $0.id == id }) else { return nil }
+    return [duration, "文件 \(index + 1)（共 \(options.count) 份）"].compactMap { $0 }.joined(separator: " · ")
+  }
+}

@@ -1,13 +1,19 @@
 import Foundation
 
+/// 媒体服务器、访问方式和用户的稳定摘要。已核实过实例的记忆需要同一实例才能复用。
+nonisolated struct FileMemoryOwner: Codable, Equatable, Sendable {
+  let key: String
+  let instance: String?
+
+  func matches(_ current: Self?) -> Bool {
+    guard let current else { return false }
+    return key == current.key && (instance == nil || instance == current.instance)
+  }
+}
+
 /// 存在当前 MP 账号的偏好分区。只保留复核所需的标识和特征摘要。
 @MainActor
 struct EpisodeFileMemory {
-  struct Owner: Equatable {
-    let key: String
-    let instance: String?
-  }
-
   struct Record: Codable, Equatable {
     let series: Int
     let episode: Int
@@ -21,16 +27,16 @@ struct EpisodeFileMemory {
     let coverage: Set<Int>?
     let evidence: Set<String>?
 
-    func belongs(to scope: Owner) -> Bool {
-      owner == scope.key && (instance == nil || instance == scope.instance)
-    }
+    var memoryOwner: FileMemoryOwner { .init(key: owner, instance: instance) }
+
+    func belongs(to scope: FileMemoryOwner) -> Bool { memoryOwner.matches(scope) }
 
     func verifies(_ saved: Record) -> Bool {
       fingerprint == saved.fingerprint && coverage == saved.coverage
         && (saved.evidence ?? []).isSubset(of: evidence ?? [])
     }
 
-    init?(_ candidate: EpisodeFileCandidate, owner: Owner, fresh: ServerMediaItem) {
+    init?(_ candidate: EpisodeFileCandidate, owner: FileMemoryOwner, fresh: ServerMediaItem) {
       guard candidate.canRemember, let copy = candidate.item.seriesID,
         fresh.seriesID == copy, fresh.id == candidate.id.itemID,
         let season = fresh.seasonNumber, let number = fresh.episodeNumber else { return nil }
@@ -56,6 +62,31 @@ struct EpisodeFileMemory {
 
   let data: AccountDataScope
 
+  /// 同一部剧下一集的文件会变。只记实际播放的服务器，集号和续播点始终重读。
+  struct LastServer: Codable, Equatable {
+    let series: Int
+    let server: String
+    let owner: FileMemoryOwner
+  }
+
+  private func serverHistory() throws -> [LastServer] {
+    guard let raw = try data.readData(for: .lastPlayedSeriesServers) else { return [] }
+    return (try? JSONDecoder().decode([LastServer].self, from: raw)) ?? []
+  }
+
+  func lastServer(for series: Int) -> LastServer? {
+    try? serverHistory().first { $0.series == series }
+  }
+
+  func recordPlayback(series: Int, server: String, owner: FileMemoryOwner) {
+    guard series > 0, var history = try? serverHistory() else { return }
+    if let previous = history.first(where: { $0.series == series }), previous.owner.key == owner.key,
+      previous.owner.instance != nil, owner.instance == nil { return }
+    history.removeAll { $0.series == series }
+    history.append(LastServer(series: series, server: server, owner: owner))
+    _ = data.save(Array(history.suffix(PlaybackMemoryCodec.entryLimit)), for: .lastPlayedSeriesServers, policy: .maintenance)
+  }
+
   private func read() throws -> [Record] {
     guard let saved = try data.readData(for: .episodeFileMemory) else { return [] }
     // 读取失败仍抛出，不能覆盖读不到的偏好。损坏的内容只在用户再次保存时被替换。
@@ -66,11 +97,16 @@ struct EpisodeFileMemory {
     (try? read())?.filter { $0.series == series } ?? []
   }
 
-  /// 显式清除也能删除损坏的偏好。成功后返回需要重算选集和续播的整剧编号。
-  func clear() -> Set<Int>? {
+  /// 两类记忆独立清除。即使另一项失败，也要立即通知已清除的剧集，重试时这些编号已经不在存储里。
+  func clear() -> (clearedSeries: Set<Int>, succeeded: Bool) {
     let saved = (try? read()) ?? []
-    guard data.setData(nil, for: .episodeFileMemory), data.data(for: .episodeFileMemory) == nil else { return nil }
-    return Set(saved.map(\.series))
+    let history = (try? serverHistory()) ?? []
+    let clearedHistory = data.setData(nil, for: .lastPlayedSeriesServers) && data.data(for: .lastPlayedSeriesServers) == nil
+    let clearedFiles = data.setData(nil, for: .episodeFileMemory) && data.data(for: .episodeFileMemory) == nil
+    var series = Set<Int>()
+    if clearedHistory { series.formUnion(history.map(\.series)) }
+    if clearedFiles { series.formUnion(saved.map(\.series)) }
+    return (series, clearedHistory && clearedFiles)
   }
 
   /// 写入前重新取当前分区。撤销只能移除用户看到的那条，迟到的清理不能删除刚改过的选择。

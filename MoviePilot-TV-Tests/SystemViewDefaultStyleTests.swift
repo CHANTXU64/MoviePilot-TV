@@ -442,6 +442,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       [
         "isEntryLoading || locksContentPage",  // 第二页内容
         "playbackTarget == nil || isEntryLoading || !allowsRequests",  // 播放
+        "playbackTarget == nil || isEntryLoading || !allowsRequests",  // 播放选项（只有电影有）
         "!isDoubanButtonReady || isEntryLoading",  // 豆瓣
         "isEntryLoading || !allowsRequests",  // 来源跳转
         "libraryAppURL == nil || isEntryLoading || !allowsRequests",  // 跳转媒体库
@@ -612,7 +613,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       XCTAssertFalse(source.contains("feedbackMessage:"))
     }
     XCTAssertTrue(forkSource.contains("SheetActionButton("))
-    XCTAssertTrue(forkSource.contains("SheetCompactPanel {"))
+    XCTAssertTrue(forkSource.contains("SheetCompactPanel("))
     XCTAssertTrue(subscribePanelSource.contains("title: isNew ? \"订阅\" : \"保存\""))
     XCTAssertTrue(subscribeSheetSource.contains("@State private var isSaveAttemptInFlight = false"))
     XCTAssertTrue(subscribeSheetSource.contains("isSaving: isSaveAttemptInFlight"))

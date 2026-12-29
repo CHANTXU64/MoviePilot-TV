@@ -78,7 +78,34 @@
 
 本项目是 Xcode tvOS App 工程（`MoviePilot-TV.xcodeproj`，Scheme `MoviePilot-TV`），不是 Swift Package。**`swift build`、`swift test`、`swift package resolve` 都不算验证**，`generic/platform=tvOS` 的归档式编译也不能代替本机 Simulator 构建和测试。
 
-所有构建和测试都走 `scripts/test-tvos.py`。它在自己新建的临时模拟器和隔离的构建目录里运行，跑完只删除自己建的设备；构建目录、串行、签名等实现原因见脚本注释。手动调用 `xcodebuild` 时同样要用自己新建的设备、独立构建目录、`-configuration Testing`，并带 `-parallel-testing-enabled NO -maximum-concurrent-test-simulator-destinations 1`；不要用日常模拟器，不要 `erase`、`shutdown all`、`delete all`，不要清理用户日常的 DerivedData。
+**多个 AI 可以同时构建和测试。** 同一仓库共用主工作树下最多 10 个固定缓存目录，按需创建。每次调用只占一个，优先复用已有的 `DerivedData`，忙就立即试下一份。脚本退出时释放锁，保留缓存给下次使用。按调用分配，不给某个 AI 或分支长期占用。
+
+在当前工作树根目录执行。把下表中的 `python3 scripts/test-tvos.py` 换成 `run_moviepilot_tvos`，参数原样保留。在同一条 shell 命令中定义并调用以下函数。
+
+```sh
+run_moviepilot_tvos() {
+  local main_worktree suffix cache errors code
+  main_worktree=$(git -c core.quotePath=false worktree list --porcelain | sed -n '1s/^worktree //p')
+  test -n "$main_worktree" || return 1
+  for suffix in '' -2 -3 -4 -5 -6 -7 -8 -9 -10; do
+    cache="$main_worktree/.test-tvos-cache/DerivedData$suffix"
+    code=0
+    errors=$(python3 scripts/test-tvos.py --derived-data-path "$cache" "$@" 2>&1 >&3) || code=$?
+    case "$code:$errors" in
+      "1:测试构建目录正在使用，"*) continue ;;
+    esac
+    test -z "$errors" || printf '%s\n' "$errors" >&2
+    return "$code"
+  done
+  echo '10 个构建目录都在使用，尚未执行验证' >&2
+  return 75
+} 3>&1
+```
+
+- 直接验证当前工作树的源码和未提交改动。不要为构建、测试或排除无关改动而复制仓库、用 `git archive` 解包、另建工作树或切换主工作树的分支。无关改动影响验证时说明范围，不得擅自还原或暂存。
+- 由脚本实际加锁决定目录是否空闲，不能看 `.lock` 文件是否存在。只有锁被占用才换目录，构建或测试失败按原规则处理。10 个全忙时先做其他工作，稍后重新尝试全部目录。不要另开第 11 份、删锁、清缓存或中断别人的任务。
+- 小修复只选直接相关的回归用例，多个 `--only-testing` 合到同一次调用。除非需要复现才能定位问题，不先在旧版本跑一轮。只改文档或 Prompt 时做轻量检查，不启动 Xcode。
+- **只共享构建缓存。** 模拟器仍由脚本每次新建并在结束后删除本次设备。不要用日常模拟器，不要 `erase`、`shutdown all`、`delete all`，不要清理用户日常的 DerivedData。手动调用 `xcodebuild` 时同样要用自己新建的设备、独立构建目录、`-configuration Testing`，并带 `-parallel-testing-enabled NO -maximum-concurrent-test-simulator-destinations 1`。
 
 | 场景 | 命令 |
 | --- | --- |

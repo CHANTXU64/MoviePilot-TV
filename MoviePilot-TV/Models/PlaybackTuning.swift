@@ -32,7 +32,6 @@ nonisolated struct PlaybackTuning: Equatable, Sendable {
   var modelSize: ModelSize = .small
   var preferAtmos = false
   var fastStart = true
-  var trueHD = false
 
   private static let key = "playbackTuning"
 
@@ -43,7 +42,6 @@ nonisolated struct PlaybackTuning: Equatable, Sendable {
     tuning.modelSize = ModelSize(rawValue: values["size"] as? String ?? "") ?? .small
     tuning.preferAtmos = values["preferAtmos"] as? Bool ?? tuning.preferAtmos
     tuning.fastStart = values["fastStart"] as? Bool ?? tuning.fastStart
-    tuning.trueHD = values["trueHD"] as? Bool ?? tuning.trueHD
     return tuning
   }
 
@@ -51,7 +49,6 @@ nonisolated struct PlaybackTuning: Equatable, Sendable {
     defaults.set([
       "animation": animeMode.rawValue, "size": modelSize.rawValue,
       "preferAtmos": preferAtmos, "fastStart": fastStart,
-      "trueHD": trueHD,
     ] as [String: Any], forKey: Self.key)
   }
 }

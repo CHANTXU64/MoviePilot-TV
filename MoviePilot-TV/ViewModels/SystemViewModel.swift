@@ -267,11 +267,11 @@ class SystemViewModel: ObservableObject {
     if !TrackMemoryStore(accountData: account).clear() { failed.append("选轨") }
     if !PlaybackVersionStore(accountData: account).clear() { failed.append("选版") }
     if !SeriesSkipStore(accountData: account).clear() { failed.append("片头片尾") }
-    if let cleared = EpisodeFileMemory(data: account).clear() {
-      if !cleared.isEmpty { apiService.sessionScope.playbackCoordinator.episodeFilePreferencesCleared(for: cleared) }
-    } else {
-      failed.append("本集首选文件")
+    let episodeFiles = EpisodeFileMemory(data: account).clear()
+    if !episodeFiles.clearedSeries.isEmpty {
+      apiService.sessionScope.playbackCoordinator.episodeFilePreferencesCleared(for: episodeFiles.clearedSeries)
     }
+    if !MovieFileMemory(data: account).clear() || !episodeFiles.succeeded { failed.append("首选文件") }
     guard failed.isEmpty else {
       playbackMemoryStatusLine = "清除\(failed.joined(separator: "、"))记忆未完成，请重试"
       return
@@ -302,7 +302,7 @@ class SystemViewModel: ObservableObject {
     case inAppPlayback
     /// 1080p 上采样到显示尺寸。只在应用内播放可用时才列出：它只作用于应用内播放器。
     case upscalesFullHDVideo
-    case anime4K, preferAtmos, fastStart, trueHD
+    case anime4K, preferAtmos, fastStart
     /// 无损环绕声。同样只作用于应用内播放器。
     case losslessSurroundAudio
     case skip(PlaybackSkipKind)
@@ -320,16 +320,12 @@ class SystemViewModel: ObservableObject {
   /// 当前账号的后端版本不满足要求时只有版本说明，开关打不开；开关关着时，「1080p 上采样」「无损环绕声」都不显示
   /// ——它们都只作用于应用内播放器，功能没启用时摆出来没有意义。
   static func playbackSettingRows(
-    availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool,
-    supportsTrueHD: Bool = AetherPlayer.supportsTrueHD
+    availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool
   ) -> [PlaybackSettingRow] {
     guard availability.isSupported else { return [.versionRequirement] }
     guard inAppPlaybackEnabled else { return [.inAppPlayback] }
     var rows: [PlaybackSettingRow] = [
       .inAppPlayback, .upscalesFullHDVideo, .anime4K, .preferAtmos, .losslessSurroundAudio,
-    ]
-    if supportsTrueHD { rows.append(.trueHD) }
-    rows += [
       .fastStart, .audioLanguage, .subtitleLanguage, .subtitleMode, .defaultTextStyle,
       .skip(.intro), .skip(.credits), .clearMemory,
     ]
