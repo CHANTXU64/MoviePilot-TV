@@ -358,14 +358,6 @@ final class AetherPlayer {
   /// 音频偏移能调到的最大幅度（秒）：引擎把音频延迟限制在 ±2 秒。
   static let audioOffsetLimit: Double = 2
 
-  static var supportsTrueHD: Bool {
-    #if targetEnvironment(simulator)
-    false
-    #else
-    AetherEngine.OptionalComponent.bitstreamMediaClock.isBuiltIn
-    #endif
-  }
-
   /// 跳过附件后无法在切换样式时补读。直连地址与流表须指向同一份本地 MKV，且每条字幕都不依赖字体。
   /// MoviePilot 的版本编号不能排除远端 STRM，中转也可能回退到条目路径。
   private static func canSkipSubtitleFonts(_ source: ServerMediaSource?, payload: PlaybackPayload) -> Bool {
@@ -400,8 +392,7 @@ final class AetherPlayer {
     upscalePreference: Bool = PlaybackPreferences.upscalesFullHDVideo,
     upscaleSupported: Bool = UpscaleAvailability.isSupported,
     losslessAudioPreference: Bool = PlaybackPreferences.losslessSurroundAudio,
-    tuning: PlaybackTuning = .read(),
-    trueHDSupported: Bool = AetherPlayer.supportsTrueHD
+    tuning: PlaybackTuning = .read()
   ) -> LoadOptions {
     var options = LoadOptions()
     options.httpHeaders = payload.headers
@@ -461,12 +452,6 @@ final class AetherPlayer {
       options.vodStartsPromptly = tuning.fastStart
       options.sharesSourceBytes = true
       options.sourceByteStoreMemoryBytes = 32 << 20
-    }
-    if trueHDSupported, tuning.trueHD {
-      options.audioBitstreamPassthroughCodecs = [.trueHD]
-      options.audioBitstreamMediaClock = true
-      // 直通会让画面走软件播放路径。H.264 和 HEVC 优先交给 VideoToolbox，不支持时由引擎回退。
-      options.softwarePathHardwareDecode = true
     }
     options.audioBridgeMode = losslessAudioPreference ? .lossless : .surroundCompat
     return options

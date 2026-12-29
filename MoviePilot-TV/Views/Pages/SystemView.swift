@@ -39,7 +39,6 @@ struct SystemView: View {
   @State private var updateNotice: AppChangelogEntry?
   @State private var showLogoutConfirmation = false
   @State private var revokingPlaintext: APIServiceSessionSnapshot?
-  @State private var confirmingTrueHD = false
   #if DEBUG || TESTING
   @AppStorage(PlaybackPreferences.discScanDiagnosticsKey) private var discScanDiagnostics = false
   @AppStorage(PlaybackPreferences.nativeVideoFrameDiagnosticsKey) private var nativeVideoFrameDiagnostics = false
@@ -221,7 +220,6 @@ struct SystemView: View {
       updateNotice = nil
       showLogoutConfirmation = false
       revokingPlaintext = nil
-      confirmingTrueHD = false
       clearingMemory = nil
       showsEpisodeTrialRule = false
       accountConfirmation = nil
@@ -338,16 +336,6 @@ struct SystemView: View {
     } message: { _ in
       Text("调整过的顺序会被清除，显示和隐藏的设置不受影响。")
     }
-    .alert("开启 TrueHD 直通？", isPresented: $confirmingTrueHD) {
-      Button("取消", role: .cancel) {}
-      Button("开启", role: .destructive) {
-        if viewModel.playbackSettingRows.contains(.trueHD) {
-          viewModel.playbackTuning.trueHD = true
-        }
-      }
-    } message: {
-      Text("仅供 HDMI 直连支持 TrueHD 的功放试用。请先调低音量，关闭 Apple TV 的连续音频连接和导航音效。不兼容时可能出现强烈噪声或无声。更换音响前请关闭直通。直通时画面也会切换播放路径，换集可能短暂黑屏。")
-    }
     .alert(
       "清除播放记忆？",
       isPresented: Binding(get: { clearingMemory != nil }, set: { if !$0 { clearingMemory = nil } }),
@@ -436,7 +424,7 @@ struct SystemView: View {
   private var settingsCanHandleExit: Bool {
     !topShelfPresentation.blocksInteraction && isSelected
       && !showAppInfo && updateNotice == nil && selectedDetail == nil
-      && !showLogoutConfirmation && !confirmingTrueHD && clearingMemory == nil && !showsEpisodeTrialRule
+      && !showLogoutConfirmation && clearingMemory == nil && !showsEpisodeTrialRule
       && accountConfirmation == nil && accountForm == nil && revokingPlaintext == nil && orderResetPage == nil
   }
 
@@ -1489,7 +1477,6 @@ struct SystemView: View {
     if !route.isEmpty {
       navigationRevision += 1
       movingContentID = nil
-      confirmingTrueHD = false
       clearingMemory = nil
       updateRoute([], displayedRoute: [])
       pageOffsetDepth = 0
@@ -1764,14 +1751,6 @@ struct SystemView: View {
           }
         case .fastStart:
           playbackToggle("快速起播和续播", isOn: $viewModel.playbackTuning.fastStart, focus: .fastStart)
-        case .trueHD:
-          playbackToggle("TrueHD 直通（实验）", isOn: Binding(
-            get: { viewModel.playbackTuning.trueHD },
-            set: { enabled in
-              if enabled { confirmingTrueHD = true }
-              else { viewModel.playbackTuning.trueHD = false }
-            }
-          ), focus: .trueHD)
         case .losslessSurroundAudio:
           Toggle(
             isOn: Binding(
@@ -2021,7 +2000,6 @@ struct SystemView: View {
     guard !route.isEmpty else { return }
     isOrderingContent = false
     movingContentID = nil
-    confirmingTrueHD = false
     clearingMemory = nil
 
     navigationRevision += 1
@@ -2307,8 +2285,6 @@ struct SystemView: View {
     case (.playback, .discScanDiagnostics):
       return "下次打开播放器时，若有蓝光扫描结果，在下方面板显示跳过的播放列表和扫描中止原因。"
     #endif
-    case (.playback, .trueHD):
-      return "下次载入时把 TrueHD 音轨交给直连功放解码。设备不兼容可能产生强烈噪声。直通时换集可能短暂黑屏，杜比视界画面尚未在支持它的电视上验证。"
     case (.playback, .losslessSurroundAudio):
       return "需要功放或支持 eARC 的回音壁。只支持 ARC 时会变成双声道。"
     case (.playback, .audioLanguage), (.playback, .subtitleLanguage):
@@ -2501,7 +2477,7 @@ enum SystemSettingsFocus: Hashable {
     guard accountCount > 1 else { return false }
     switch self {
     case .selectAccountAtLaunch, .preloadTMDBDetails, .memoryOptimization, .logRecording, .losslessSurroundAudio,
-      .moviePilotOnly, .fastStart, .trueHD:
+      .moviePilotOnly, .fastStart:
       return true
     #if DEBUG || TESTING
     case .discScanDiagnostics, .nativeVideoFrameDiagnostics:
@@ -2568,7 +2544,7 @@ enum SystemSettingsFocus: Hashable {
   case playbackSettings
   case inAppPlayback
   case upscalesFullHDVideo
-  case anime4K, preferAtmos, fastStart, trueHD
+  case anime4K, preferAtmos, fastStart
   #if DEBUG || TESTING
   case discScanDiagnostics, nativeVideoFrameDiagnostics
   #endif
