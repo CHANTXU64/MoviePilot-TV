@@ -147,6 +147,40 @@ final class PlaybackTrackSelectionTests: XCTestCase {
     }
   }
 
+  func testDiscWithoutDefaultAudioFallsBackToOriginalLanguage() {
+    func languages(
+      _ source: ServerMediaSource?, _ original: String?, preference: TrackSettings.Audio = .automatic,
+      memory: String? = nil
+    ) -> [String] {
+      let remembered = memory.map { TrackFeatures(PlayerTrack(id: 9, language: $0, codec: "ac3")) }
+      return TrackSelectionPolicy(
+        source: source, settings: .init(audio: preference), memory: TrackMemory(audio: remembered),
+        originalLanguage: original
+      ).loadPreferences().audioLanguages
+    }
+    let iso = ServerMediaSource(id: "v", container: "iso")
+    XCTAssertEqual(languages(iso, "en"), ["en"])
+    XCTAssertEqual(languages(iso, "zh"), ["zh", "yue"])
+    XCTAssertEqual(languages(iso, "cn"), ["yue", "zh"], "TMDB 的 cn 是粤语，盘里只标中文时也要选中")
+    XCTAssertEqual(languages(iso, nil), [], "不知道原始语言时仍由引擎选")
+    XCTAssertEqual(languages(nil, "ja"), ["ja"], "光盘副标题同样没有默认音轨")
+    XCTAssertEqual(languages(iso, "ja", preference: .english, memory: "deu"), ["de", "en", "ja"], "记忆和首选语言在前")
+
+    let mkv = ServerMediaSource(id: "v", container: "mkv")
+    XCTAssertEqual(languages(mkv, "zh"), [], "文件可能自带默认标记")
+    let analyzed = ServerMediaSource(id: "v", container: "bluray", tracks: [
+      ServerTrack(kind: .audio, serverStreamIndex: 1, position: 1, codec: "dts", language: "ger")
+    ], defaultAudioStreamIndex: 1)
+    XCTAssertEqual(languages(analyzed, "zh"), [], "服务器给了默认音轨")
+
+    // 载入后没有更可靠的依据，保留引擎按语言选中的那条，不再换轨。
+    let tracks = [
+      PlayerTrack(id: 1, language: "deu", codec: "eac3"), PlayerTrack(id: 2, language: "zho", codec: "truehd"),
+    ]
+    let policy = TrackSelectionPolicy(source: iso, originalLanguage: "zh")
+    XCTAssertEqual(policy.audioDecision(tracks: tracks, map: .init(), selected: 2), 2)
+  }
+
   func testAudioMemoryUsesCurrentFileIndexAndPrefersMainTrack() {
     let remembered = PlayerTrack(id: 71, title: "日语", language: "jpn", codec: "aac")
     let source = ServerMediaSource(id: "v", container: "mkv", tracks: [

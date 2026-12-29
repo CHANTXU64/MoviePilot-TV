@@ -690,11 +690,13 @@ nonisolated struct PlaybackMetadata: Equatable, Sendable {
   var posterURL: URL?
   /// 横版图；单集是这一集的剧照或截图。
   var thumbnailURL: URL?
+  /// 电影或所属剧的原始语言，沿用 TMDB 的写法，只有 MoviePilot 有。界面不显示，选音轨用（见 `TrackSelectionPolicy`）。
+  var originalLanguage: String?
 
   init(
     title: String? = nil, seriesName: String? = nil, seasonNumber: Int? = nil, episodeNumber: Int? = nil,
     overview: String? = nil, premiereDate: String? = nil, communityRating: Double? = nil,
-    officialRating: String? = nil, posterURL: URL? = nil, thumbnailURL: URL? = nil
+    officialRating: String? = nil, posterURL: URL? = nil, thumbnailURL: URL? = nil, originalLanguage: String? = nil
   ) {
     self.title = trimmedNonEmpty([title])
     self.seriesName = trimmedNonEmpty([seriesName])
@@ -706,6 +708,7 @@ nonisolated struct PlaybackMetadata: Equatable, Sendable {
     self.officialRating = trimmedNonEmpty([officialRating])
     self.posterURL = posterURL
     self.thumbnailURL = thumbnailURL
+    self.originalLanguage = trimmedNonEmpty([originalLanguage])
   }
 
   /// 0 分是“没有评分”（TMDB 没人打分时就是 0），不显示。
@@ -721,7 +724,8 @@ nonisolated struct PlaybackMetadata: Equatable, Sendable {
       overview: overview ?? fallback.overview, premiereDate: premiereDate ?? fallback.premiereDate,
       communityRating: communityRating ?? fallback.communityRating,
       officialRating: officialRating ?? fallback.officialRating, posterURL: posterURL ?? fallback.posterURL,
-      thumbnailURL: thumbnailURL ?? fallback.thumbnailURL)
+      thumbnailURL: thumbnailURL ?? fallback.thumbnailURL,
+      originalLanguage: originalLanguage ?? fallback.originalLanguage)
   }
 
   /// 播放器标题：电影只有片名；剧集主标题是「第 N 季 第 M 集 · 集名」，副标题是剧名。

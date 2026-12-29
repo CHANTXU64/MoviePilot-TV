@@ -29,6 +29,8 @@ nonisolated struct TrackSelectionPolicy: Sendable {
   var source: ServerMediaSource?
   var settings = TrackSettings()
   var memory = TrackMemory()
+  /// 影片的原始语言，沿用 TMDB 的写法。只在光盘没有默认音轨时用，见 `originalAudioLanguages`。
+  var originalLanguage: String?
   /// 本次载入强制使用的音轨：文件里的流编号，和引擎给播放器的轨道编号是同一个数
   /// （`PlaybackTrackIndexMap.candidate` 换算出的就是它）。音频桥没有输出时引擎在出错状态下拒绝换轨，
   /// 只能整条重载并在载入时指定音轨。只对这一次载入有效，不是用户的选择，不写选轨记忆。
@@ -47,7 +49,7 @@ nonisolated struct TrackSelectionPolicy: Sendable {
   func loadPreferences() -> LoadPreferences {
     let requestedLanguage = requested.audio.flatMap { TrackFeatures($0).language }
     let languages = [requestedLanguage ?? memory.audio?.language, settings.audio.language].compactMap { $0 }
-    var options = LoadPreferences(audioLanguages: languages)
+    var options = LoadPreferences(audioLanguages: languages + originalAudioLanguages)
     // 强制音轨压过记忆、语言和服务器默认：这次载入就是为换到它而重建的。
     // 光盘副标题没有片源轨道表（`source` 为空），这道判断必须在它之前。
     if let forcedAudioStreamIndex {
@@ -77,6 +79,20 @@ nonisolated struct TrackSelectionPolicy: Sendable {
     options.audioSourceStreamIndex = PlaybackTrackIndexMap.candidate(index, in: source, kind: .audio)
       .flatMap(Int32.init(exactly:))
     return options
+  }
+
+  /// 光盘里没有默认音轨标记，服务器也没给时，引擎不看语言，常选中码率更高的配音。
+  /// 记忆和首选语言都没命中时改按原始语言选。其他片源的文件可能自带默认标记，不参与，免得载入后又换回默认轨。
+  private var originalAudioLanguages: [String] {
+    // 光盘副标题没有片源轨道表（`source` 为空），同样没有默认音轨。
+    if let source, !source.isOpticalDisc || source.defaultAudioStreamIndex != nil { return [] }
+    // TMDB 用 cn 表示粤语、zh 表示国语。蓝光常把两种都只标成中文，也可能只有其中一种，所以互相兜底。
+    return switch originalLanguage?.lowercased() {
+    case nil: []
+    case "cn": ["yue", "zh"]
+    case "zh": ["zh", "yue"]
+    case let code?: [code]
+    }
   }
 
   func audioDecision(tracks: [PlayerTrack], map: PlaybackTrackIndexMap, selected: Int?) -> Int? {

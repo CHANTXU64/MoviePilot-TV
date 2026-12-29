@@ -8,17 +8,20 @@ enum PlaybackMetadataLookup {
   /// 查询最多等这么久。MoviePilot 慢或连不上时不拖慢起播，界面先用媒体服务器的信息。
   nonisolated static let timeout: Duration = .seconds(3)
 
-  /// 详情页集列表里的一集：集名、简介、播出日期、评分和剧照来自集列表，剧名和海报来自详情页。
+  /// 详情页集列表里的一集：集名、简介、播出日期、评分和剧照来自集列表，剧名、海报和原始语言来自详情页。
   static func metadata(for queued: QueuedEpisode, api: APIService) -> PlaybackMetadata {
-    metadata(for: queued.episode, seriesName: queued.context.seriesName, poster: queued.context.seriesPosterPath, api: api)
+    metadata(
+      for: queued.episode, seriesName: queued.context.seriesName, poster: queued.context.seriesPosterPath,
+      originalLanguage: queued.context.originalLanguage, api: api)
   }
 
   static func metadata(
-    for episode: MoviePilotEpisode, seriesName: String?, poster: String?, api: APIService
+    for episode: MoviePilotEpisode, seriesName: String?, poster: String?, originalLanguage: String?, api: APIService
   ) -> PlaybackMetadata {
     var metadata = episode.playbackMetadata(
       seriesName: seriesName, stillURL: api.getSeasonPosterURL(posterPath: episode.stillPath, mediaPosterPath: nil))
     metadata.posterURL = api.getPosterImageUrl(posterPath: poster)
+    metadata.originalLanguage = trimmedNonEmpty([originalLanguage])
     return metadata
   }
 
@@ -124,7 +127,8 @@ enum PlaybackMetadataLookup {
     let metadata = PlaybackMetadata(
       title: detail.title, overview: detail.overview, premiereDate: detail.release_date,
       communityRating: detail.vote_average, posterURL: api.getPosterImageUrl(posterPath: detail.poster_path),
-      thumbnailURL: api.getBackdropImageUrl(backdropPath: detail.backdrop_path))
+      thumbnailURL: api.getBackdropImageUrl(backdropPath: detail.backdrop_path),
+      originalLanguage: detail.original_language)
     return Resolution(metadata: metadata, workTMDBID: MediaIdentifier.validNumericIdentifier(detail.tmdb_id))
   }
 
@@ -230,10 +234,14 @@ enum PlaybackMetadataLookup {
 
     @MainActor func metadata(api: APIService) -> PlaybackMetadata {
       guard let found else {
-        return PlaybackMetadata(seriesName: detail.title, posterURL: api.getPosterImageUrl(posterPath: detail.poster_path))
+        return PlaybackMetadata(
+          seriesName: detail.title, posterURL: api.getPosterImageUrl(posterPath: detail.poster_path),
+          originalLanguage: detail.original_language)
       }
       let episode = MoviePilotEpisode(found.list[found.index], season: found.season, index: found.index)
-      return PlaybackMetadataLookup.metadata(for: episode, seriesName: detail.title, poster: detail.poster_path, api: api)
+      return PlaybackMetadataLookup.metadata(
+        for: episode, seriesName: detail.title, poster: detail.poster_path,
+        originalLanguage: detail.original_language, api: api)
     }
   }
 

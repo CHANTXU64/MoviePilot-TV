@@ -25873,6 +25873,59 @@ extension PlaybackCoordinatorTests {
     coordinator.endCurrentSession()
   }
 
+  /// Emby 不分析 ISO。首页、详情页和单集入口都要在载入前把原始语言交给引擎，载入后再换会重建一次。
+  func testDiscLoadsWithOriginalLanguageFromEveryEntry() async throws {
+    let service = makeService()
+    let store = TrackMemoryStore(profile: service.profileKey)
+    let previousSettings = store.settings
+    store.clear()
+    store.settings = TrackSettings()
+    defer {
+      store.clear()
+      store.settings = previousSettings
+    }
+    func languages(
+      _ target: PlaybackTarget, media: MediaInfo? = nil, container: String = "iso"
+    ) async throws -> [String]? {
+      PlaybackURLProtocol.stub.configure {
+        $0.playbackInfo = #"{"PlaySessionId":"ps1","MediaSources":[{"Id":"src1","Container":"\#(container)","Protocol":"File"}]}"#
+      }
+      let coordinator = makeCoordinator(service)
+      coordinator.play(target, media: media)
+      await coordinator.resolveTaskForTesting?.value
+      XCTAssertNil(coordinator.failure)
+      let session = try XCTUnwrap(coordinator.session)
+      let (screen, _) = try await startScreenWithEngineStandIn(session)
+      let languages = session.player?.loadedPreferences?.audioLanguages
+      screen.stop()
+      coordinator.endCurrentSession()
+      await coordinator.reporterForTesting.waitForQueued()
+      return languages
+    }
+
+    configurePrewarmMovie()
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/media/777"] =
+        #"{"tmdb_id":777,"source":"themoviedb","type":"电影","title":"MP 电影","original_language":"zh"}"#
+    }
+    let movie = PlaybackTarget.serverItem(serverName: "emby", itemID: "e1")
+    let fromHome = try await languages(movie)
+    XCTAssertEqual(fromHome, ["zh", "yue"])
+    let detail = MediaInfo(tmdb_id: 777, source: "themoviedb", title: "MP 电影", type: "电影", original_language: "ko")
+    let fromDetail = try await languages(movie, media: detail)
+    XCTAssertEqual(fromDetail, ["ko"])
+    let file = try await languages(movie, container: "mkv")
+    XCTAssertEqual(file, [], "普通文件仍用自带的默认音轨")
+
+    configureResumableEpisode()
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/media/100"] =
+        #"{"tmdb_id":100,"source":"themoviedb","type":"电视剧","title":"MP 剧名","original_language":"ja","season_info":[{"season_number":1}]}"#
+    }
+    let episode = try await languages(.serverEpisode(serverName: "emby", itemID: "e1"))
+    XCTAssertEqual(episode, ["ja"])
+  }
+
   private func configurePrewarmMovie() {
     configureResumableEpisode()
     PlaybackURLProtocol.stub.configure {

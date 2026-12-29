@@ -208,7 +208,9 @@ enum PlaybackPreparation {
     // 这份文件已通过起播复核。使用判断时匹配的单集信息，不另建播放队列。
     if case .seriesFile(_, _, let tmdbID, _, let episode?) = target, let api = scope.apiService {
       return Details(resolution: .init(
-        metadata: PlaybackMetadataLookup.metadata(for: episode, seriesName: media?.title, poster: media?.poster_path, api: api),
+        metadata: PlaybackMetadataLookup.metadata(
+          for: episode, seriesName: media?.title, poster: media?.poster_path,
+          originalLanguage: media?.original_language, api: api),
         workTMDBID: tmdbID))
     }
     let resolved = await PlaybackMetadataLookup.metadata(
