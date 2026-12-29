@@ -158,15 +158,25 @@ final class EpisodeResolver {
   struct SeriesProgress: Equatable, Sendable {
     let serverName: String
     let destination: PlaybackServer.Destination
-    /// 接着看的那一集；没看过或已看完时为 nil。
-    let upNext: PlaybackEpisodeProgress.UpNext?
+    let nativeNext: PlaybackEpisodeProgress.UpNext?
     /// 服务器上有文件的最新正片季。
     let latestSeason: Int?
-    /// 看完了的最靠后一集（`upNext` 不是接着看到一半的那一集时才有），见 `PlaybackEpisodeProgress.lastWatched`。
-    /// 详情页据此核对下一集：服务器上它后面的文件不是 MoviePilot 集列表里紧接着的那一集时，指向那一集。
-    var lastWatched: ServerMediaItem? = nil
+    let nativeLastWatched: ServerMediaItem?
 
-    /// 核对分季位置和跨服比较必须使用同一份实际观看记录，不能用媒体库推荐的未看文件替代。
+    /// 分季位置核实后，选服、预读、页外补查和接播都从同一份观看记录出发。
+    var orderedWatch: PlaybackEpisodeProgress.Reached?
+    var upNext: PlaybackEpisodeProgress.UpNext? {
+      guard let orderedWatch else { return nativeNext }
+      if orderedWatch.resumes { return .init(episode: orderedWatch.file, resumes: true) }
+      // 已看完时只保留服务器推荐的未看文件，不能重新用上原生顺序中的旧续播点。
+      return nativeNext?.resumes == true ? nil : nativeNext
+    }
+
+    var lastWatched: ServerMediaItem? {
+      guard let orderedWatch else { return nativeLastWatched }
+      return orderedWatch.resumes ? nil : orderedWatch.file
+    }
+
     var watched: ServerMediaItem? { upNext?.resumes == true ? upNext?.episode : lastWatched }
   }
 
@@ -185,7 +195,7 @@ final class EpisodeResolver {
     let server: PlaybackServer
     let series: SeriesRead
     let read: PlaybackProgressRead
-    let progress: SeriesProgress
+    var progress: SeriesProgress
     var remembered = false
 
     /// 原入库目标被移除后，只有本轮匹配到的整剧条目能作为后续重读的入口。
@@ -247,8 +257,8 @@ final class EpisodeResolver {
   ) -> SeriesProgress {
     let upNext = PlaybackEpisodeProgress.upNext(in: episodes)
     let progress = SeriesProgress(
-      serverName: server.name, destination: server.destination, upNext: upNext, latestSeason: PlaybackEpisodeProgress.latestSeason(in: episodes),
-      lastWatched: upNext?.resumes == true ? nil : PlaybackEpisodeProgress.lastWatched(in: episodes))
+      serverName: server.name, destination: server.destination, nativeNext: upNext, latestSeason: PlaybackEpisodeProgress.latestSeason(in: episodes),
+      nativeLastWatched: upNext?.resumes == true ? nil : PlaybackEpisodeProgress.lastWatched(in: episodes))
     Logger.info(seriesProgressSummary(progress, episodes: episodes, connection: connection))
     return progress
   }
@@ -817,7 +827,7 @@ final class EpisodeResolver {
   }
 
   private struct SeriesResult {
-    let snapshot: SeriesSnapshot?
+    var snapshot: SeriesSnapshot?
     let lookup: ServerEpisodeLookup?
 
     var watched: ServerMediaItem? { snapshot?.progress.watched }
@@ -872,6 +882,8 @@ final class EpisodeResolver {
     }
   }
 
+  typealias OrderHistory = (SeriesContinuation.WatchHistory) async throws -> PlaybackEpisodeProgress.Reached?
+
   /// 临时判断只查影响当前进度的季，跨季搜索等进度来源确定后再做。
   typealias ChooseEpisode = (SeriesProgress, [ServerEpisodeLookup], _ provisional: Bool) async throws -> SeriesContinuation.Choice?
 
@@ -881,7 +893,7 @@ final class EpisodeResolver {
     visibleSource: PlaybackServer.Destination?,
     reads: MoviePilotReads, refresh: RefreshRound, onAvailability: (PlaybackCoordinator.HeaderAvailability) -> Void,
     onDecision: (SeriesContinuationRead) -> Bool,
-    choose: ChooseEpisode,
+    orderHistory: OrderHistory, choose: ChooseEpisode,
     prefetch: (SeriesProgress, MoviePilotReads) async -> Void
   ) async throws -> SeriesContinuationRead? {
     let servers = catalog.playable(preferring: context.libraryItem?.server)
@@ -897,11 +909,13 @@ final class EpisodeResolver {
     var currentDecision: SeriesContinuationRead?
     var prefetched = false
     guard let initial = scope.catalog else { throw CancellationError() }
+    func prepare(_ progress: SeriesProgress) async {
+      guard !prefetched else { return }
+      await prefetch(progress, reads)
+      prefetched = true
+    }
     func resolve(_ snapshot: SeriesSnapshot, provisional: Bool) async throws -> SeriesContinuationRead {
-      if !prefetched {
-        await prefetch(snapshot.progress, reads)
-        prefetched = true
-      }
+      await prepare(snapshot.progress)
       let decision = try await resolveContinuation(
         context, snapshot: snapshot, lookups: lookups.compactMap { $0 }, catalog: catalog,
         round: refresh, reads: reads, retaining: published?.progress == snapshot.progress ? published?.server : nil,
@@ -928,12 +942,22 @@ final class EpisodeResolver {
         try PlaybackServerPool.rethrowIfInterrupted(error)
         return SeriesResult(snapshot: nil, lookup: .failed(server: server.name, message: PlaybackError.message(for: error)))
       }
-    } consume: { index, result, pending in
+    } consume: { index, incoming, pending in
+      var result = incoming
       // 新结果到达后需要用完整索引收尾，不能把先前占位的超时当成最终结果。
       currentDecision = nil
       lookups[index] = result.lookup
-      if let snapshot = result.snapshot {
+      if var snapshot = result.snapshot {
         if winner == nil { onAvailability(.available(snapshot.libraryItem)) }
+        // 同一轮按完成顺序消费各服结果，共用详情页已经在读的集表。比较时间、可信度和发布按钮都用同一份进度。
+        if let original = snapshot.progress.watched, case .loaded(let source) = result.lookup,
+          let history = SeriesContinuation.WatchHistory(original: original, index: source), history.files.count > 1 {
+          await prepare(snapshot.progress)
+          snapshot.progress.orderedWatch = try await orderHistory(history)
+          try self.scope.check()
+          try self.serverPool.checkCatalogUnchanged(initial)
+          result.snapshot = snapshot
+        }
         if case .sameEpisode(let id) = result.history, snapshot.progress.upNext?.resumes == true {
           // 只在同一集内比较已核实的实播来源、按钮上的续播来源和目录顺序。
           let rank = (snapshot.remembered ? 0 : 1, snapshot.server.destination == visibleSource ? 0 : 1, index)
@@ -998,7 +1022,7 @@ final class EpisodeResolver {
     _ context: EpisodePlaybackContext, forceRefresh: Bool = false, visibleSource: PlaybackServer.Destination? = nil,
     onAvailability: (PlaybackCoordinator.HeaderAvailability) -> Void = { _ in },
     onDecision: ((SeriesContinuationRead) -> Bool)? = nil,
-    choose: ChooseEpisode = { _, _, _ in nil },
+    orderHistory: OrderHistory = { _ in nil }, choose: ChooseEpisode = { _, _, _ in nil },
     prefetch: (SeriesProgress, MoviePilotReads) async -> Void = { _, _ in }
   ) async -> SeriesContinuationRead? {
     let reads = MoviePilotReads(scope: scope, context: context, forced: forceRefresh)
@@ -1018,7 +1042,7 @@ final class EpisodeResolver {
           reads: reads, refresh: refresh, onAvailability: { state in
             if case .available = state { opened = true }
             onAvailability(state)
-          }, onDecision: onDecision, choose: choose, prefetch: prefetch)
+          }, onDecision: onDecision, orderHistory: orderHistory, choose: choose, prefetch: prefetch)
       }
       guard let snapshot = try await self.firstSeries(
         context, in: catalog, forceRefresh: forceRefresh, onMissing: onAvailability) else { return nil }

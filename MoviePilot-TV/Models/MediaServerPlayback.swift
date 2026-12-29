@@ -1192,7 +1192,10 @@ nonisolated enum PlaybackEpisodeProgress {
   }
 
   /// 媒体库可同时返回已看标记和旧的续播点，必须保留副本比较后的结论。
-  typealias Reached = (file: ServerMediaItem, resumes: Bool)
+  struct Reached: Equatable, Sendable {
+    let file: ServerMediaItem
+    let resumes: Bool
+  }
 
   /// 原生顺序和剧集组顺序只决定哪些文件对应同一集。两者用相同规则判断副本是否正在重看。
   static func reachedCopy(in copies: [ServerMediaItem], coveringDates: [Date?]) -> Reached? {
@@ -1209,13 +1212,13 @@ nonisolated enum PlaybackEpisodeProgress {
     if let latest = rewatched.max(by: {
       ($0.watchState.lastPlayedAt ?? .distantPast) < ($1.watchState.lastPlayedAt ?? .distantPast)
     }) {
-      return (latest, true)
+      return Reached(file: latest, resumes: true)
     }
     if let watched = copies.filter(\.watchState.completed).max(by: { (lastEpisode($0) ?? 0) < (lastEpisode($1) ?? 0) }) {
-      return (watched, false)
+      return Reached(file: watched, resumes: false)
     }
     if isCovered { return nil }
-    return resumable.max(by: { $0.watchState.watchedSeconds < $1.watchState.watchedSeconds }).map { ($0, true) }
+    return resumable.max(by: { $0.watchState.watchedSeconds < $1.watchState.watchedSeconds }).map { Reached(file: $0, resumes: true) }
   }
 
   /// 有文件的正片集按季号集号排好。先把看完的文件包含的集都记下来，再逐集判断看完、看到一半，

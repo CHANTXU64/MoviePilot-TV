@@ -2822,7 +2822,8 @@ class MediaDetailViewModel: ObservableObject {
         unread.subtract(reads.finished)
         let outcome = SeriesContinuation.decide(
           upNext: progress.upNext, lastWatched: progress.lastWatched, serverName: progress.serverName, lookups: lookups,
-          seasons: reads.seasons, unread: unread, knownSeasons: lists.known, catalogComplete: lists.catalogComplete)
+          seasons: reads.seasons, unread: unread, knownSeasons: lists.known, catalogComplete: lists.catalogComplete,
+          orderedWatch: progress.orderedWatch)
         switch outcome {
         case .decided(let choice): return choice
         case .needs(let wanted):
@@ -2892,6 +2893,29 @@ class MediaDetailViewModel: ObservableObject {
             decision.progress, tmdbContext: tmdbContext, continuation: decision, lists: prefetched?.lists)
           self.isPlayLabelReady = true
           return !self.headerSelectionFrozen
+        }, orderHistory: { history in
+          guard isCurrent(), let (lists, reads) = prefetched else { throw CancellationError() }
+          // 先复用已读集表，再读有观看记录的季和默认首季。跨季重排仍缺位置时，沿用原有的就近顺序和预读额度。
+          let regular = Set(lists.known.filter { $0 > 0 })
+          var related = Set(history.files.values.compactMap { $0.file.seasonNumber }).intersection(regular)
+          if let first = regular.min() { related.insert(first) }
+          let reserve = Self.continuationSeasonReadLimit / 2
+          while true {
+            var incomplete = false
+            let reached = history.resolve(in: .init(reads.seasons)) { incomplete = true }
+            if !incomplete { return reached }
+            if !related.isEmpty {
+              reads.start(related.sorted(), reserving: reserve)
+              related.removeAll()
+            }
+            if reads.inFlight.isEmpty {
+              let remaining = regular.subtracting(reads.finished)
+              guard let next = SeriesContinuation.readingOrder(remaining, near: history.original.seasonNumber).first else { return nil }
+              reads.start([next], reserving: reserve)
+              if reads.inFlight.isEmpty { return nil }
+            }
+            guard await reads.next(), isCurrent() else { throw CancellationError() }
+          }
         }, choose: choose
       ) { progress, moviePilot in
         prefetched?.reads.finish()

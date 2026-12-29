@@ -1122,14 +1122,14 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     _ context: EpisodePlaybackContext, forceRefresh: Bool = false, visibleSource: PlaybackServer.Destination? = nil,
     onAvailability: (HeaderAvailability) -> Void = { _ in },
     onDecision: ((EpisodeResolver.SeriesContinuationRead) -> Bool)? = nil,
-    choose: EpisodeResolver.ChooseEpisode = { _, _, _ in nil },
+    orderHistory: EpisodeResolver.OrderHistory = { _ in nil }, choose: EpisodeResolver.ChooseEpisode = { _, _, _ in nil },
     prefetch: (EpisodeResolver.SeriesProgress, MoviePilotReads) async -> Void = { _, _ in }
   ) async -> EpisodeResolver.SeriesContinuationRead? {
     guard scope.canContinue, allowsPlayback else { return nil }
     await reporter.waitForQueued(atMost: Self.pendingReportWait)
     return await episodeResolver.seriesContinuation(
       context, forceRefresh: forceRefresh, visibleSource: visibleSource,
-      onAvailability: onAvailability, onDecision: onDecision, choose: choose, prefetch: prefetch)
+      onAvailability: onAvailability, onDecision: onDecision, orderHistory: orderHistory, choose: choose, prefetch: prefetch)
   }
 
   /// 试看的这一集整理好了：叫媒体服务器马上入库，不等它自己发现新文件（规则见 `EpisodeResolver.requestLibraryScan`）。

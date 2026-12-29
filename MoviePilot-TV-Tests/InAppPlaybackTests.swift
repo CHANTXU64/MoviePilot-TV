@@ -21577,6 +21577,92 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(coordinator.session?.startSeconds, 1600)
   }
 
+  func testMixedHeaderComparesTimesAtTheResolvedEpisodeBeforeChoosingServer() async throws {
+    try await checkMixedHeaderAcrossServers(recoveredHour: 10, nativeHour: 12, otherHour: 11, expected: 6)
+  }
+
+  func testMixedHeaderReplacesEarlyChoiceWhenLaterServerNeedsAnotherSeasonToOrderHistory() async throws {
+    try await checkMixedHeaderAcrossServers(
+      recoveredHour: 10, nativeHour: 12, otherHour: 11, resume: true, otherFirst: true, expected: 5)
+  }
+
+  func testMixedHeaderUsesConfirmedResumeBeforeSlowerServerWithoutDates() async throws {
+    try await checkMixedHeaderAcrossServers(resume: true, expected: 5)
+  }
+
+  func testMixedHeaderDoesNotUseLatestTimestampFromAnEarlierEpisode() async throws {
+    try await checkMixedHeaderAcrossServers(recoveredHour: 14, nativeHour: 10, otherHour: 11, expected: 4)
+  }
+
+  private func checkMixedHeaderAcrossServers(
+    recoveredHour: Int? = nil, nativeHour: Int? = nil, otherHour: Int? = nil, resume: Bool = false,
+    otherFirst: Bool = false, expected: Int
+  ) async throws {
+    func date(_ hour: Int?) -> String? { hour.map { "2026-12-01T\($0):00:00Z" } }
+    // 甲服原生最后一集 S04E01 对到 E02，实际已看到 E05。乙服看到 E03。
+    let recovered = Self.watchedEpisode("split", season: 4, episode: 1, tmdb: 12, played: true, playedAt: date(recoveredHour))
+      .replacingOccurrences(of: #""ProviderIds":{"Tmdb":"12"}"#, with: #""Path":"/show/S04E01.mkv","PremiereDate":"2025-03-12T00:00:00Z""#)
+    // 乙服先返回时也覆盖跨季场景。甲服只有 S03、S04，找回的 S04E01 实际在默认 S02。
+    let nativeSeason = otherFirst ? 3 : 1
+    let fifth = Self.watchedEpisode(
+      "a5", season: nativeSeason, episode: 5, tmdb: 15, played: !resume, position: resume ? 600 : 0, playedAt: date(nativeHour))
+    let sixth = Self.watchedEpisode("a6", season: nativeSeason, episode: 6, tmdb: 16)
+    let third = Self.watchedEpisode("b3", episode: 3, tmdb: 13, played: true, playedAt: date(otherHour))
+    let fourth = Self.watchedEpisode("b4", episode: 4, tmdb: 14)
+    let release = holdMovieSearch(otherFirst ? Self.lan : Self.wan)
+    defer { release() }
+    let seasons = otherFirst
+      ? #"[{"season_number":1,"episode_count":4},{"season_number":2,"episode_count":1},{"season_number":3,"episode_count":6}]"#
+      : #"[{"season_number":1,"episode_count":6}]"#
+    let (model, api) = try makeContinueWatchingDetailViewModel(recovered, fifth, sixth, seasonInfo: seasons) {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan)),\(Self.embyServer(name: "second", host: Self.wan))]"
+      $0.providerSearch["\(Self.wan)|tmdb.100"] = Self.series()
+      $0.episodes["\(Self.wan)|s1"] = Self.embyEpisodes(third, fourth)
+      $0.items["\(Self.wan)|s1"] = Self.series()
+      $0.items["\(Self.lan)|a5"] = fifth
+      $0.items["\(Self.lan)|a6"] = sixth
+      $0.items["\(Self.wan)|b4"] = fourth
+      $0.playbackInfo = Self.playbackInfo()
+      $0.transferHistory = "[]"
+      func list(_ ids: [Int]) -> String {
+        let entries = ids.enumerated().map { #"{"id":\#($0.element),"episode_number":\#($0.offset + 1)}"# }
+        return "[\(entries.joined(separator: ","))]"
+      }
+      $0.tmdbEpisodes["/api/v1/tmdb/100/1"] = list(otherFirst ? [11, 102, 13, 14] : [11, 12, 13, 14, 15, 16])
+      if otherFirst {
+        $0.tmdbEpisodes["/api/v1/tmdb/100/2"] = list([12])
+        $0.tmdbEpisodes["/api/v1/tmdb/100/3"] = list([31, 32, 33, 34, 15, 16])
+      }
+      $0.tmdbEpisodes["/api/v1/tmdb/100/4"] = "[]"
+      $0.tmdbEpisodes["/api/v1/media/groups/100"] = #"[{"id":"split","name":"季","group_count":4,"episode_count":6}]"#
+      $0.tmdbEpisodes["/api/v1/media/group/seasons/split"] = #"[{"season_number":4,"episode_count":1}]"#
+      $0.tmdbEpisodes["/api/v1/tmdb/100/4?episode_group=split"] = #"[{"id":12,"episode_number":1,"air_date":"2025-03-12"}]"#
+    }
+    let coordinator = api.sessionScope.playbackCoordinator
+    defer { model.cancelForPop(); coordinator.endCurrentSession() }
+    try await waitUntil { model.inAppPlaybackTarget != nil }
+    if otherFirst {
+      try await waitUntil { self.headerEpisode(model)?.episode.tmdbEpisodeID == 14 }
+    } else if resume {
+      try await waitUntil { self.headerEpisode(model)?.preferredFile?.itemID == "a5" }
+    }
+    release()
+    await model.waitForMediaServerCheckForTesting()
+    await model.waitForSeriesProgressForTesting()
+    XCTAssertEqual(headerEpisode(model)?.episode.tmdbEpisodeID, 10 + expected)
+    let requests = PlaybackURLProtocol.stub.requests()
+    XCTAssertEqual(requests.filter { $0.url.path.hasSuffix("/Shows/s1/Episodes") }.count, 2)
+    for season in 1...nativeSeason {
+      XCTAssertEqual(requests.filter { $0.url.path == "/api/v1/tmdb/100/\(season)" && $0.url.query == nil }.count, 1)
+    }
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.connection.serverName, expected == 4 ? "second" : "emby")
+    XCTAssertEqual(session.item.id, expected == 4 ? "b4" : "a\(expected)")
+    XCTAssertEqual(session.startSeconds, resume ? 600 : 0)
+  }
+
   func testSeriesHeaderUsesViewingTimeInsteadOfLargestEpisodeNumber() async throws {
     let release = holdMovieSearch(Self.wan)
     let (model, _) = try twoServerSeries(
