@@ -708,7 +708,7 @@ class MediaPreloadTask: ObservableObject {
     guard let apiService else { return }
     subscriptionAccessObservation = apiService.backendVersionChanges
       .prepend(apiService.backendVersion)
-      .map { [weak apiService] _ in apiService?.accessPolicy.canSubscribe(to: detail.type) == true }
+      .map { [weak apiService] _ in apiService?.accessPolicy.canSubscribe(to: detail.subscriptionRequestType) == true }
       .removeDuplicates()
       .sink { [weak self] allowed in
         guard let self, !self.isFrozenForRemoval, self.apiService?.isValid == true else { return }
@@ -739,7 +739,7 @@ class MediaPreloadTask: ObservableObject {
 
   private func loadSeasonData(for detail: MediaInfo) async {
     guard let apiService else { return }
-    guard apiService.accessPolicy.canSubscribe(to: detail.type) else { return }
+    guard apiService.accessPolicy.canSubscribe(to: detail.subscriptionRequestType) else { return }
     guard detail.type == "电视剧" else { return }
 
     let vm = SubscribeSeasonViewModel(mediaInfo: detail, apiService: apiService)
@@ -755,7 +755,7 @@ class MediaPreloadTask: ObservableObject {
     guard !didStartEpisodePreview else { return }
     guard let apiService, let tmdbID = MediaDetailEpisodeSeasons.tmdbID(for: detail) else { return }
     guard !MediaDetailView.shouldShowSeasonSubscriptionSection(
-      canSubscribeMedia: apiService.accessPolicy.canSubscribe(to: detail.type), detail: detail
+      canSubscribeMedia: apiService.accessPolicy.canSubscribe(to: detail.subscriptionRequestType), detail: detail
     ) else { return }
 
     let seasons = MediaDetailEpisodeSeasons.selectable(detail.season_info ?? []).compactMap(\.season_number)
@@ -810,7 +810,7 @@ class MediaPreloadTask: ObservableObject {
     // 页面已离场、任务已冻结：不再发起查询，迟到的结果也不写回。
     guard !isFrozenForRemoval else { return false }
     guard let apiService else { return false }
-    guard apiService.accessPolicy.canSubscribe(to: detail.type) else {
+    guard apiService.accessPolicy.canSubscribe(to: detail.subscriptionRequestType) else {
       isSubscribed = false
       return true
     }
@@ -824,7 +824,7 @@ class MediaPreloadTask: ObservableObject {
     }
     func canPublish() -> Bool {
       !Task.isCancelled && !isFrozenForRemoval && subscriptionLoad == load
-        && apiService.isSessionUnchanged(from: snapshot) && apiService.accessPolicy.canSubscribe(to: detail.type)
+        && apiService.isSessionUnchanged(from: snapshot) && apiService.accessPolicy.canSubscribe(to: detail.subscriptionRequestType)
     }
     do {
       var subscribed = try await apiService.checkSubscription(
@@ -851,7 +851,7 @@ class MediaPreloadTask: ObservableObject {
   func refreshSubscriptionStatus(forceRefreshSeasonSnapshot: Bool = true) async {
     guard let apiService else { return }
     let detail = fullDetail ?? partialMedia
-    guard apiService.accessPolicy.canSubscribe(to: detail.type) else {
+    guard apiService.accessPolicy.canSubscribe(to: detail.subscriptionRequestType) else {
       self.isSubscribed = false
       return
     }

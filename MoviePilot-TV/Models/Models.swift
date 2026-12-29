@@ -1089,6 +1089,9 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
     }
   }
 
+  /// 新建订阅的入口、查重权限与请求正文共用这个类型。只有缺失类型时才按电影处理。
+  var subscriptionRequestType: String { type ?? "电影" }
+
   /// 判断媒体是否可以直接订阅，无需选择季。
   /// Web 只将明确的电视剧放入分季流程，合集不提供订阅入口；音乐走独立订阅链，TV 暂不跟进。
   var canDirectlySubscribe: Bool {

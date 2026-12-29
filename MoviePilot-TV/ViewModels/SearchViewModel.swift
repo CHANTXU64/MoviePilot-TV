@@ -1666,7 +1666,7 @@ class SearchViewModel: ObservableObject {
       id: nil,
       name: media.title ?? "",
       year: media.year,
-      type: media.type ?? "电影",
+      type: media.subscriptionRequestType,
       season: media.season,
       poster: media.poster_path,
       state: "N",

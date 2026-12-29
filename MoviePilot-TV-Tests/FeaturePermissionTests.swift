@@ -260,6 +260,73 @@ final class FeaturePermissionTests: XCTestCase {
     XCTAssertTrue(service(user(["subscribe.tv": false], admin: true), version: "v3.4.0").accessPolicy.canSubscribe(to: "电视剧"))
   }
 
+  func testMissingMediaTypeUsesMoviePermissionBeforeLookupAndCreation() async throws {
+    let api = service(user(["subscribe.movie": false]), version: "v3.4.0")
+    let media = MediaInfo(tmdb_id: 17, title: "未标注类型")
+    let handler = SubscriptionHandler(apiService: api)
+    let task = MediaPreloadTask(partialMedia: media, apiService: api)
+    let model = MediaDetailViewModel(detail: media, apiService: api)
+    model.preloadTask = task
+    defer { model.cancelForPop(); task.cancel() }
+
+    XCTAssertNil(media.type)
+    XCTAssertEqual(model.buildSubscribeRequest().type, "电影")
+    XCTAssertFalse(api.accessPolicy.canSubscribe(to: media.subscriptionRequestType))
+    handler.handleSubscribe(media, expectedSubscribed: false)
+    _ = await model.refreshSubscriptionStatus()
+    _ = await task.refreshDirectSubscription(for: media)
+    XCTAssertEqual(task.isSubscribed, false)
+    XCTAssertNil(handler.editorRequest)
+    XCTAssertFalse(FeaturePermissionProtocol.requests.contains { $0.path.contains("/subscribe") })
+
+    let unknown = MediaInfo(tmdb_id: 18, title: "其他类型", type: "未知")
+    XCTAssertEqual(unknown.subscriptionRequestType, "未知")
+    XCTAssertTrue(api.accessPolicy.canSubscribe(to: unknown.subscriptionRequestType))
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.10")
+    XCTAssertTrue(api.accessPolicy.canSubscribe(to: media.subscriptionRequestType))
+  }
+
+  func testColdDetailRevealsRelatedRowsIfSeasonAccessIsRevokedDuringLoading() async throws {
+    for revokeEarly in [true, false] {
+      let api = service(user(["subscribe.tv": false]), version: "v3.3.10", mode: "season")
+      let card = MediaInfo(tmdb_id: 124, title: "分季未完成", type: "电视剧")
+      let task = MediaPreloadTask(partialMedia: card, apiService: api)
+      let model = MediaDetailViewModel(detail: card, apiService: api)
+      model.preloadTask = task
+      defer {
+        FeaturePermissionProtocol.takePending()?.failRefresh()
+        model.cancelForPop()
+        task.cancel()
+      }
+      task.start()
+      let deadline = ContinuousClock.now + .seconds(3)
+      while !(task.isDetailReady && FeaturePermissionProtocol.waitingForResponse), ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      XCTAssertTrue(FeaturePermissionProtocol.waitingForResponse)
+      XCTAssertNotNil(task.seasonViewModel)
+      XCTAssertFalse(task.isSeasonDataLoaded)
+      model.applyFullDetail(try XCTUnwrap(task.fullDetail))
+      let updated = GlobalSettings(BACKEND_VERSION: "v3.4.0")
+      if revokeEarly { api.settingsForTesting = updated }
+      XCTAssertFalse(model.isFirstRowReady)
+      let relatedDeadline = ContinuousClock.now + .seconds(3)
+      while !model.isRelatedRowReady, ContinuousClock.now < relatedDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      XCTAssertTrue(model.isRelatedRowReady)
+      if !revokeEarly {
+        XCTAssertFalse(model.isFirstRowReady, "仍有分季权限时应继续等待")
+        api.settingsForTesting = updated
+      }
+      XCTAssertNil(task.seasonViewModel)
+      XCTAssertFalse(task.isSeasonDataLoaded)
+      XCTAssertTrue(MediaDetailLoadingCover.isReady(
+        fullDetailLoaded: task.fullDetail != nil, usesLoadingTransition: true, wasPreloaded: false,
+        detailReady: task.isDetailReady, contentReady: model.isFirstRowReady))
+    }
+  }
+
   func testPopularUsesSharePermissionOnlySince340AndKeepsMediaResponse() async throws {
     let selection = TopShelfSelection(exploration: ExploreConfiguration(source: .popular))
     XCTAssertFalse(selection.isSubscriptionShare)
@@ -990,6 +1057,11 @@ private final class FeaturePermissionProtocol: URLProtocol {
     case "rule/groups": body = #"{"success":true,"data":{"rule_groups":[{"name":"首选"}]}}"#
     case "subscribe": body = #"[{"id":1,"name":"电影","type":"电影"},{"id":2,"name":"剧集","type":"电视剧"}]"#
     case "search/title/stream": body = "data: {\"type\":\"done\"}\n\n"
+    case "media/124" where url.pathComponents[1] == "season":
+      body = #"{"tmdb_id":124,"title":"分季未完成","type":"电视剧","season_info":[{"season_number":1}]}"#
+    case "mediaserver/notexists" where url.pathComponents[1] == "season":
+      Self.lock.withLock { Self.pending = self }
+      return
     case "media/17": body = #"{"tmdb_id":17,"title":"订阅资料","type":"电影"}"#
     case let other where other.hasPrefix("search/subtitle/") || other.hasPrefix("discover/"): body = "[]"
     default: status = 404; body = "{}"
