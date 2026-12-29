@@ -447,7 +447,7 @@ extension PreparedPlayback {
       return (stream, version)
     }
     if case .chapter = start, !item.parts[index].acceptsChapters(of: next.version) {
-      throw PlaybackError.server("无法确认章节对应的片源，请先从分段菜单切换到该段")
+      throw PlaybackError.server("无法确认章节版本，请在「分段」中切到第 \(index + 1) 段再选章")
     }
     // 单纯切段不算手选版本。
     var main = selected
