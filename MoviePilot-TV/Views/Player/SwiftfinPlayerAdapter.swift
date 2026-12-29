@@ -877,6 +877,7 @@ final class MediaSession {
 
   private func presentInterruption(_ event: PlaybackSession.InterruptionEvent) {
     guard !isStopped else { return }
+    slowSource.update(.interrupted)
     switch event {
     case .interrupted(let message):
       let local = Duration.seconds(session.interruption?.position ?? 0)

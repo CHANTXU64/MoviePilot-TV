@@ -12175,6 +12175,52 @@ final class PlaybackCoordinatorTests: XCTestCase {
     await reporter.waitForQueued()
   }
 
+  func testSlowSourceRecheckStopsAtInterruptionAndWorksAfterRetry() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSessionWithUserData(coordinator)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    let player = screen.enginePlayer
+    func ready() async throws {
+      try await engine.waitUntilEngineTakesOver(player)
+      engine.finishReading(chapters: [])
+      engine.hasFirstFrame = true
+      try await waitUntil { screen.state == .playback && !screen.isWaitingForFirstFrame && player.loadReturnedAt != nil }
+    }
+    func stall(at position: Double, short: Bool) {
+      player.isBufferingForTesting = false
+      screen.handlePlayerEvent(.updated, generation: player.generation)
+      for time in [position, position + 1] {
+        player.clockDidChange(time, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+      }
+      player.isShortOfSourceDataForTesting = short
+      player.isBufferingForTesting = true
+      screen.handlePlayerEvent(.updated, generation: player.generation)
+    }
+
+    try await ready()
+    stall(at: 10, short: true)
+    stall(at: 15, short: true)
+    stall(at: 20, short: false)
+    player.isShortOfSourceDataForTesting = true
+    engine.publishTransport(.error("模拟播放中断"))
+    try await waitUntil { screen.state == .error }
+    try await Task.sleep(for: .milliseconds(1400))
+    XCTAssertNil(screen.playbackNotice, "中断面板不能消耗本文件的提示机会")
+
+    player.isBufferingForTesting = false
+    screen.retryPlayback()
+    await coordinator.switchTaskForTesting?.value
+    try await ready()
+    stall(at: 25, short: false)
+    XCTAssertNil(screen.playbackNotice)
+    player.isShortOfSourceDataForTesting = true
+    try await waitUntil { screen.playbackNotice != nil }
+    XCTAssertEqual(screen.consumePlaybackNotice(), "网速慢，播放可能会反复卡顿")
+    screen.stop()
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
   /// 首帧前保持转圈。出画后只在持续缓冲时露出进度条，短暂抖动不打断操作。
   func testStartupWaitsForPictureAndBufferingRevealsProgressWithoutFlicker() async throws {
     let coordinator = makeCoordinator(makeService())

@@ -10,35 +10,35 @@ nonisolated struct PlaybackStallHistory {
 
   private var count = 0
   private var lastEnd: ContinuousClock.Instant?
-  private var current: ContinuousClock.Instant?
+  private var current: (start: ContinuousClock.Instant, count: Int)?
+  var isStalling: Bool { current != nil }
   private var windowStart: ContinuousClock.Instant?
   private var stalled: Duration = .zero
 
   /// 开始一次卡顿，返回再卡多久就该提示；次数已经够了时为零。
   mutating func begin(at now: ContinuousClock.Instant, continuing: Bool = false) -> Duration {
     let isConsecutive = lastEnd.map { $0.duration(to: now) < Self.maximumGap } ?? false
-    if !isConsecutive { count = 1 }
-    else if !continuing { count += 1 }
+    // 先按这次卡顿判断是否提示，结束时才记入历史，断线时直接丢弃。
+    let nextCount = isConsecutive ? count + (continuing ? 0 : 1) : 1
     if windowStart.map({ $0.duration(to: now) > Self.window }) ?? true {
       windowStart = now
       stalled = .zero
     }
-    current = now
-    return count >= Self.countLimit ? .zero : max(.zero, Self.durationLimit - stalled)
+    current = (now, nextCount)
+    return nextCount >= Self.countLimit ? .zero : max(.zero, Self.durationLimit - stalled)
   }
 
   mutating func end(at now: ContinuousClock.Instant) {
-    guard let start = current else { return }
-    current = nil
+    guard let current else { return }
+    self.current = nil
+    count = current.count
     lastEnd = now
-    stalled += start.duration(to: now)
+    stalled += current.start.duration(to: now)
   }
 
   /// 后来发现是断线，这一次不算。
   mutating func discard() {
-    guard current != nil else { return }
     current = nil
-    count -= 1
   }
 }
 
@@ -90,7 +90,8 @@ final class SlowSourceMonitor {
 
   /// 画面走到了这里（秒）。
   func playbackAdvanced(to position: Double) {
-    guard progress != .settled else { return }
+    // 位置可能先于缓冲结束事件到达，不能据此重复开始同一次卡顿。
+    guard progress != .settled, pendingNotice == nil, !history.isStalling else { return }
     guard let playedFrom, position >= playedFrom else {
       playedFrom = position
       return
@@ -101,15 +102,19 @@ final class SlowSourceMonitor {
   func update(_ playback: Playback, at now: ContinuousClock.Instant = .now) {
     switch playback {
     case .running:
-      if pendingNotice != nil { progress = .recovering }
+      if history.isStalling { progress = .recovering }
       endStall(at: now)
     case .stalled:
       guard progress != .waiting else { return }
       let continuing = progress == .recovering
       waitUntilSettled()
-      // 数据到了却放不动是解码跟不上，与 mpv 一样不算缓冲不足。
-      guard !didNotify, isShortOfData() else { return }
-      scheduleNotice(after: history.begin(at: now, continuing: continuing))
+      guard !didNotify else { return }
+      // 引擎每秒刷新一次余量。首次看起来不缺数据时，持续缓冲才补查一次。
+      let delay: Duration = isShortOfData() ? .zero : .seconds(1)
+      checkAfter(delay) { monitor in
+        let remaining = monitor.history.begin(at: now, continuing: continuing) - delay
+        monitor.checkAfter(remaining) { $0.present() }
+      }
     case .disconnected:
       history.discard()
       endStall(at: now)
@@ -120,12 +125,14 @@ final class SlowSourceMonitor {
     }
   }
 
-  private func scheduleNotice(after remaining: Duration) {
-    guard remaining > .zero else { return present() }
+  /// 刚确认过缺数据时直接执行。只要等过，就在执行前再看一次。
+  private func checkAfter(_ delay: Duration, perform: @escaping (SlowSourceMonitor) -> Void) {
+    guard delay > .zero else { return perform(self) }
     pendingNotice = Task { [weak self] in
-      try? await Task.sleep(for: remaining)
-      guard !Task.isCancelled, let self, self.isShortOfData() else { return }
-      self.present()
+      try? await Task.sleep(for: delay)
+      guard !Task.isCancelled, let self else { return }
+      self.pendingNotice = nil
+      if self.isShortOfData() { perform(self) }
     }
   }
 

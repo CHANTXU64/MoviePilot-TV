@@ -94,6 +94,38 @@ final class SlowSourceMonitorTests: XCTestCase {
     XCTAssertEqual(screening.notices, 0)
   }
 
+  func testDisconnectDuringBriefRecoveryKeepsThePreviousStall() {
+    let screening = Screening()
+    screening.play(5)
+    screening.stall()
+    screening.play(0.2)
+    screening.stall()
+    screening.stall(as: .disconnected)
+    screening.play(5)
+    screening.stall()
+    XCTAssertEqual(screening.notices, 0)
+    screening.play(5)
+    screening.stall()
+    XCTAssertEqual(screening.notices, 1, "续卡没增加次数，断线时也不该扣掉前一次")
+  }
+
+  func testEarlyClockSamplesCannotStartAnotherTimerDuringBuffering() async throws {
+    let screening = Screening()
+    screening.play(5)
+    screening.stall(19.9)
+    screening.play(5)
+    screening.stall()
+    // 恢复时位置先到，界面还没收到缓冲结束的事件。
+    for position in [10.0, 10.6] {
+      screening.monitor.playbackAdvanced(to: position)
+      screening.stall()
+    }
+    XCTAssertEqual(screening.notices, 0)
+    screening.monitor.reset()
+    try await Task.sleep(for: .milliseconds(500))
+    XCTAssertEqual(screening.notices, 0, "换文件后旧计时器也不能弹出提示")
+  }
+
   func testOneStallIsCountedOnceWhileBufferingFlickers() {
     let screening = Screening()
     screening.play(5)
