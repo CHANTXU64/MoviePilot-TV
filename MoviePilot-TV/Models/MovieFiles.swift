@@ -166,6 +166,8 @@ nonisolated struct MovieFileList: Equatable, Sendable {
     func pending(_ record: MovieFilePreference?) -> Bool {
       guard let record, record.owner != nil,
         let server = servers.first(where: { $0.name == record.file.server }) else { return false }
+      // 只看本轮已核实的文件。仍在补读同服的其他副本时，沿用的旧文件不能抢先命中。
+      if server.options.contains(where: { record.matches($0.file) }) { return false }
       return searching.contains(server.destination)
         || (verifying.contains(server.name) && server.options.contains { $0.id == record.file })
     }
@@ -176,7 +178,9 @@ nonisolated struct MovieFileList: Equatable, Sendable {
     if let previous, unreadServers.contains(previous.id.server),
       let retained = options.first(where: { previous.matches($0.file) }) { return retained }
     if let header, header.file != preferred?.file, header.file != lastPlayed?.file {
-      if searching.contains(header.destination) { return nil }
+      if searching.contains(header.destination),
+        let server = servers.first(where: { $0.destination == header.destination }),
+        headerOption(header, in: server.options) == nil { return nil }
       if let current = headerOption(header, in: options) { return current }
     }
     let copies = firstServer.map { name in options.filter { $0.id.server == name } } ?? options

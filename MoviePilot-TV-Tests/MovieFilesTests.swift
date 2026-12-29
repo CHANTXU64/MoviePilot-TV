@@ -157,6 +157,10 @@ final class MovieFilesTests: XCTestCase {
     files.lastPlayed = second.preference
     panel.load(files, partial: true)
     XCTAssertEqual(panel.current?.id, first.id, "已确认首选，不用等上次播放")
+    files.searching.insert(first.destination)
+    panel.load(files, partial: true)
+    XCTAssertEqual(panel.current?.id, first.id, "同服还在补查其他条目，也能用本轮已核实的首选")
+    files.searching.remove(first.destination)
 
     files.preferred = second.preference
     files.lastPlayed = first.preference
@@ -246,6 +250,8 @@ final class MovieFilesTests: XCTestCase {
     panel.load(partial, partial: true)
     XCTAssertTrue(panel.searching)
     XCTAssertTrue(panel.canPlay)
+    XCTAssertTrue(panel.offersRetry)
+    XCTAssertTrue(panel.isRefreshing)
     panel.choose(b)
     XCTAssertEqual(panel.choice?.file.id, b.id)
     panel.load(list([ready(a), ready(b)]))

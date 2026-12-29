@@ -57,11 +57,19 @@ struct EmbyClient {
   private let apiKey: String
   private let session: URLSession
   var panelRead: PlaybackPanelRead?
-  var checkingCachedAddress = false
+  /// 只给本次连接副本首次定位用，后续请求共享面板的剩余时间。
+  @MainActor final class AddressProbe {
+    private var checked = false
+    func claim() -> Bool {
+      defer { checked = true }
+      return !checked
+    }
+  }
+  var addressProbe: AddressProbe?
 
   private func lookupTimeout(_ requested: TimeInterval?) -> TimeInterval? {
     guard let panelRead else { return requested }
-    return checkingCachedAddress ? min(Self.quickTimeout, panelRead.requestTimeout) : panelRead.requestTimeout
+    return addressProbe?.claim() == true ? min(Self.quickTimeout, panelRead.requestTimeout) : panelRead.requestTimeout
   }
 
   init(
@@ -216,12 +224,19 @@ struct EmbyClient {
     enum CodingKeys: String, CodingKey { case items = "Items" }
   }
 
-  /// 一次读多个条目（首页「最近添加」看哪些刮到了外部编号）。不在这台服务器上的不返回。
-  func items(ids: [String], userID: String, timeout: TimeInterval? = nil) async throws -> [EmbyItem] {
+  /// 批量补查清单外的副本。电影需要和外部编号查询一致的版本、分卷及进度字段。
+  func items(
+    ids: [String], userID: String, includingMediaSources: Bool = false, timeout: TimeInterval? = nil
+  ) async throws -> [EmbyItem] {
+    let fields = includingMediaSources ? Self.searchFields(true) : "ProviderIds,DateCreated"
     let data = try await send(
-      url(["Users", userID, "Items"], query: ["Ids": ids.joined(separator: ","), "Fields": "ProviderIds,DateCreated"]),
-      timeout: timeout)
+      url(["Users", userID, "Items"], query: ["Ids": ids.joined(separator: ","), "Fields": fields]),
+      timeout: panelRead?.requestTimeout ?? timeout)
     return try await Self.decode(EmbyItemsPage.self, from: data).items
+  }
+
+  private static func searchFields(_ includingMediaSources: Bool) -> String {
+    "ProviderIds,Overview,PremiereDate,PartCount,Path" + (includingMediaSources ? ",MediaSources,UserDataLastPlayedDate" : "")
   }
 
   /// 按外部编号找条目（`AnyProviderIdEquals`，如 `tmdb.12345`），返回的是这台服务器自己的条目 ID。
@@ -233,8 +248,8 @@ struct EmbyClient {
     withAnyProviderID keys: [String], type: String?, userID: String, includingMediaSources: Bool = false,
     timeout: TimeInterval? = nil
   ) async throws -> (items: [EmbyItem], hasMore: Bool) {
-    let fields = "ProviderIds,Overview,PremiereDate,PartCount,Path"
-      + (includingMediaSources ? ",MediaSources,UserDataLastPlayedDate" : "")
+    let fields = Self.searchFields(includingMediaSources)
+    let matches = Set(keys.map { $0.lowercased() })
     let limit = 20
     @MainActor @Sendable
     func fetch(_ start: Int) async throws -> EmbyItemsPage {
@@ -261,7 +276,7 @@ struct EmbyClient {
       guard more else { return (result, incomplete) }
       // 有的服务忽略编号过滤或分页。只在这一页确实返回新命中时继续。
       guard let panelRead, new.contains(where: { item in
-        ExternalMediaID.normalizedTable(item.providerIDs).contains { keys.contains("\($0.key).\($0.value)") }
+        ExternalMediaID.normalizedTable(item.providerIDs).contains { matches.contains("\($0.key).\($0.value)".lowercased()) }
       }) else { return (result, true) }
       // 后页不能耗尽首批文件建立集索引和发布的时间，预留本轮剩余时间的一成，最多一秒。
       let remaining = panelRead.remaining

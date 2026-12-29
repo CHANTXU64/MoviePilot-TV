@@ -2461,8 +2461,7 @@ class MediaDetailViewModel: ObservableObject {
       return
     }
     let movie = choice.file.target(expected: expected, pick: choice.pick)
-    let isAutomatic = !choice.isFileChosen && choice.pick == nil
-    apiService.sessionScope.playbackCoordinator.play(.movieFile(movie, fallback: isAutomatic ? target : nil), media: detail)
+    apiService.sessionScope.playbackCoordinator.play(.movieFile(movie, fallback: choice.allowsFallback ? target : nil), media: detail)
   }
 
   /// 播放结束、进度写回发完后重读（见 `PlaybackCoordinator.watchStateUpdates`）。播的是别的片时不动。

@@ -458,10 +458,10 @@ final class EpisodeFileSelectionTests: XCTestCase {
     XCTAssertEqual(next.selection?.subtitle, .off)
     XCTAssertEqual(next.selection?.pick?.candidate, updated)
     let entry = EpisodeEntry(availability: .playable(server: "other"))
-    let lost = EpisodeActionSheet.panel(for: entry, chosen: old, current: nil)
+    let lost = EpisodePanelSelection.panel(for: entry, chosen: old, current: nil)
     XCTAssertEqual(lost.headline, "选中的文件已不可用")
     XCTAssertEqual(lost.buttons, [.recheck])
-    XCTAssertEqual(EpisodeActionSheet.panel(for: entry, chosen: nil, current: nil), entry.panel)
+    XCTAssertEqual(EpisodePanelSelection.panel(for: entry, chosen: nil, current: nil), entry.panel)
   }
 
   func testRecheckingKeepsChosenFileAndItsTracksWhileOnlyOtherServerHasReturned() async throws {
@@ -470,7 +470,8 @@ final class EpisodeFileSelectionTests: XCTestCase {
       .init(id: id, destination: .init(), series: 100, episode: 101,
             item: ServerMediaItem(id: id.itemID, kind: .episode), coverage: [], match: nil, remembered: false)
     }
-    let chosen = file(details.file)
+    var chosen = file(details.file)
+    chosen.listedSeriesID = "s2"
     let first = file(.init(server: "other", itemID: "first"))
     let original = EpisodePanelFile(.init(episode: 101, candidate: chosen, availability: .playable(server: "emby")))
     await original.load { _ in details }
@@ -481,23 +482,75 @@ final class EpisodeFileSelectionTests: XCTestCase {
     let pick = try XCTUnwrap(edited.pick)
 
     var result = EpisodePlaybackLookup(availability: [.playable(server: "other")], serverRuntimeSeconds: [nil],
-      candidates: [101: [first]], pendingDestinations: [chosen.destination])
+      candidates: [101: [first]], pendingFiles: .init(servers: [chosen.destination]))
     let previous = [101: [first, chosen]]
     let files = try XCTUnwrap(result.keepingPending(from: previous)[101])
     XCTAssertEqual(files, [first, chosen])
     let retained = try XCTUnwrap(files.first(where: chosen.stillMatches))
     let entry = EpisodeEntry(availability: result.availability.first)
-    XCTAssertTrue(EpisodeActionSheet.panel(for: entry, chosen: chosen, current: retained).buttons.contains(.play))
+    XCTAssertTrue(EpisodePanelSelection.panel(for: entry, chosen: chosen, current: retained).buttons.contains(.play))
     let request = EpisodePanelFile.Request(episode: 101, candidate: retained, availability: entry.availability, retry: 1)
-    XCTAssertEqual(request.retainingDraft(from: original.request, pending: result.pendingDestinations), original.request)
-    result.pendingDestinations = []
+    XCTAssertEqual(request.retainingDraft(from: original.request, pending: result.pendingFiles), original.request)
+    let offline = EpisodePanelSelection(
+      entry: EpisodeEntry(availability: .failed("暂时没有响应")), episode: 101, current: retained, chosen: chosen,
+      file: original, pending: result.pendingFiles, retry: 1, searching: false)
+    XCTAssertTrue(offline.panel.buttons.contains(.play))
+    XCTAssertTrue(offline.offersPlayback)
+    XCTAssertEqual(offline.request, original.request)
+    XCTAssertEqual(offline.active?.pick, pick)
+    XCTAssertEqual(offline.choice.pick, pick)
+    XCTAssertFalse(offline.choice.allowsFallback)
+    for coverage in [EpisodeCopyCoverage(failed: ["s2"]), EpisodeCopyCoverage(searched: ["s1"])] {
+      result.pendingFiles = .init(copies: [chosen.destination: coverage])
+      let held = try XCTUnwrap(result.keepingPending(from: previous)[101]?.last)
+      let partial = EpisodePanelSelection(
+        entry: entry, episode: 101, current: held, chosen: chosen, file: original, pending: result.pendingFiles,
+        retry: 1, searching: false)
+      XCTAssertEqual(partial.choice.file?.id, chosen.id)
+      XCTAssertEqual(partial.choice.pick, pick)
+    }
+    result.pendingFiles = .init()
     XCTAssertEqual(result.keepingPending(from: previous)[101], [first], "旧服务器确认缺失后不能补回文件")
-    result.pendingDestinations = [.init()]
+    result.pendingFiles.servers = [.init()]
     XCTAssertEqual(result.keepingPending(from: previous)[101], [first], "同名服务器更换后不能补回旧文件")
-    let fresh = EpisodePanelFile(request.retainingDraft(from: original.request, pending: []))
+    let fresh = EpisodePanelFile(request.retainingDraft(from: original.request, pending: .init()))
     XCTAssertNotEqual(fresh.request, original.request)
     await fresh.load(preserving: original) { _ in details }
     XCTAssertEqual(fresh.selection?.pick, pick)
+  }
+
+  func testEvidenceUpdatesKeepDeadlineWhileLookingUpFilesOrTracks() async {
+    func begin() -> PlaybackPanelRead { PlaybackPanelRead(timeout: .seconds(30)) }
+    let panel = EpisodePanelRead(begin())
+    let first = panel.listing
+    for state in [PlaybackPanelLoad.refreshing, .reading(retry: true), .reading(retry: false)] {
+      let updated = panel.updating(state, begin: begin)
+      XCTAssertEqual(updated.listing.deadline, first.deadline)
+      XCTAssertEqual(updated.tracks.flightGroup, first.flightGroup)
+    }
+    panel.tracks = begin()
+    XCTAssertNotEqual(panel.tracks.flightGroup, first.flightGroup)
+    _ = await panel.details { active in
+      let updated = panel.updating(.ready, begin: begin)
+      XCTAssertEqual(updated.listing.flightGroup, first.flightGroup)
+      XCTAssertEqual(updated.tracks.flightGroup, active.flightGroup)
+      return nil
+    }
+    let next = panel.updating(.ready, begin: begin)
+    XCTAssertNotEqual(next.listing.flightGroup, first.flightGroup)
+    XCTAssertEqual(next.listing.flightGroup, next.tracks.flightGroup)
+  }
+
+  func testReloadKeepsRetryUntilAllFilesFinishAndPartFailuresBelongToOneEpisode() {
+    let loading = PlaybackPanelLoad.refreshing.publishing(partial: true)
+    XCTAssertTrue(loading.isRetrying)
+    XCTAssertFalse(loading.blocksControls)
+    XCTAssertFalse(loading.publishing(partial: false).isRetrying)
+    XCTAssertFalse(PlaybackPanelLoad.initial.publishing(partial: true).isRetrying)
+    let issues = EpisodeReadIssues(servers: ["甲"], parts: [101: "乙", 103: "甲"])
+    XCTAssertEqual(issues.servers(for: 101), ["甲", "乙"])
+    XCTAssertEqual(issues.servers(for: 102), ["甲"])
+    XCTAssertEqual(issues.servers(for: 103), ["甲"])
   }
 
   func testRecheckingOnlyRestoresTheDraftForTheSameFileAndTracks() async throws {
@@ -616,8 +669,8 @@ final class EpisodeFileSelectionTests: XCTestCase {
     let sheet = EpisodeActionSheet(
       episode: MoviePilotEpisode(TmdbEpisode(id: 101, episodeNumber: 1), season: 1, index: 0), seriesTitle: "剧名",
       entry: EpisodeEntry(availability: .notOnServer, trialBlock: .unsupported("试看需要管理员账号")),
-      isCancellingTrial: false, isRechecking: false, candidates: [], loadFile: { _ in nil },
-      onRemember: { _ in }, onAction: { _, _, _ in })
+      isCancellingTrial: false, candidates: [], loadFile: { _ in nil },
+      onRemember: { _ in }, onAction: { _, _ in })
     let stops = try await focusStops(in: sheet)
     XCTAssertEqual(stops, 1, "用不了的「试看」也要能聚焦，按下才能提示原因")
   }
@@ -660,8 +713,8 @@ final class EpisodeFileSelectionTests: XCTestCase {
         EpisodeActionSheet(
           episode: MoviePilotEpisode(TmdbEpisode(id: 101, episodeNumber: 1), season: 1, index: 0), seriesTitle: "剧名",
           entry: EpisodeEntry(availability: model.availability, trialBlock: nil),
-          isCancellingTrial: false, isRechecking: false, candidates: [], loadFile: { _ in details },
-          onRemember: { _ in }, onAction: { _, _, _ in })
+          isCancellingTrial: false, candidates: [], loadFile: { _ in details },
+          onRemember: { _ in }, onAction: { _, _ in })
       }
     }
     let model = Model()

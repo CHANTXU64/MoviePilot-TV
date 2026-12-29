@@ -124,6 +124,7 @@ nonisolated enum PlaybackDevice {
 
 /// 一轮播放面板的读取预算。只传给本轮使用的连接副本，不随通知、缓存连接或后台任务传给首屏。
 nonisolated struct PlaybackPanelRead: Sendable {
+  let flightGroup = UUID()
   let deadline: ContinuousClock.Instant
   init(timeout: Duration) { deadline = .now.advanced(by: timeout) }
   var remaining: Duration { max(.zero, ContinuousClock.now.duration(to: deadline)) }

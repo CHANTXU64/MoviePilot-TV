@@ -63,6 +63,8 @@ nonisolated struct ServerEpisodeRead: Sendable {
 nonisolated struct ServerItemSearch: Sendable {
   var items: [ServerMediaItem] = []
   var hasMore = false
+  var failures: [Error] = []
+  var incomplete: Bool { hasMore || !failures.isEmpty }
 }
 
 /// 一台媒体服务器上的播放连接。目录选择访问方式，连接负责数据转换、准备策略和上报身份。
@@ -70,6 +72,7 @@ nonisolated struct ServerItemSearch: Sendable {
 protocol MediaServerConnection: Sendable {
   /// 连接实例的不透明身份。依赖这条连接读到的集索引不能跨重连共用。
   var cacheIdentity: UUID { get }
+  var panelRead: PlaybackPanelRead? { get }
   /// 用于同一会话内的写回队列和待写快照，重连到同一目标时保持稳定。
   var reportingIdentity: PlaybackReportingIdentity { get }
   /// 分段列表含观看记录。由条目详情派生时只合并在途请求，不另外延长其有效期。
@@ -96,7 +99,7 @@ protocol MediaServerConnection: Sendable {
   /// 只下载当前文件清单中需由应用交付的外挂字幕。连接负责在发送和认证重发前核对目标。
   func downloadSubtitle(_ track: ExternalSubtitle, limit: Int) async throws -> Data
   /// 一次读多个条目，不在这台服务器上的不返回。
-  func items(ids: [String]) async throws -> [ServerMediaItem]
+  func items(ids: [String], includingMediaSources: Bool) async throws -> [ServerMediaItem]
   /// 按外部编号搜索的候选条目，调用方须再用 `LibraryItemExpectation.accepts` 核对。没有能搜的编号时返回空。
   /// 服务器报错、连不上等照常抛出，不能当作搜不到：调用方据此区分“这台上没有”和“无法确认”。
   /// `includingMediaSources`：详情页进度分母修正要读每个版本的片长，起播时从播放信息读取版本列表。
@@ -305,6 +308,12 @@ struct PlaybackSelection: Sendable {
 extension MediaServerConnection {
   func saveProgress(_ stream: PreparedStream, progress: WatchProgress) async {
     await saveProgress(stream, progress: progress, tracks: .init())
+  }
+
+  var panelRead: PlaybackPanelRead? { nil }
+
+  func items(ids: [String]) async throws -> [ServerMediaItem] {
+    try await items(ids: ids, includingMediaSources: false)
   }
 
   var userID: String { reportingIdentity.userID }

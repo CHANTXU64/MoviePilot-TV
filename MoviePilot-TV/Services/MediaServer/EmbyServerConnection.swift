@@ -123,6 +123,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   }
 
   var reportingIdentity: PlaybackReportingIdentity { .init(server: client.baseURL, userID: userID) }
+  var panelRead: PlaybackPanelRead? { client.panelRead }
   var additionalPartsCache: AdditionalPartsCachePolicy { .independent }
   var filePreparation: PlaybackFilePreparation { .withContext }
   /// Emby 直连的能力全开。
@@ -158,10 +159,11 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     }.map { $0.part(usesUserData: usesUserData, image: chapterImageURL) }
   }
 
-  func items(ids: [String]) async throws -> [ServerMediaItem] {
+  func items(ids: [String], includingMediaSources: Bool) async throws -> [ServerMediaItem] {
     guard !ids.isEmpty else { return [] }
     return try await perform(.readItem) {
-      try await client.items(ids: ids, userID: userID, timeout: EmbyClient.quickTimeout)
+      try await client.items(
+        ids: ids, userID: userID, includingMediaSources: includingMediaSources, timeout: EmbyClient.quickTimeout)
     }.map { $0.serverItem(usesUserData: usesUserData, image: imageURL) }
   }
 

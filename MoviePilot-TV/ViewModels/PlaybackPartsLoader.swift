@@ -137,7 +137,9 @@ struct PlaybackProgressRead {
     let budget = previewDeadline.map { ContinuousClock.now.duration(to: $0) } ?? .seconds(MediaServerHTTP.quickTimeout)
     let additional: [PlaybackPart]? = await PlaybackMetadataLookup.withinTimeout(budget) { [self] in
       do {
-        return try await scope.items.additionalParts(for: key, forceRefresh: forceRefresh, validate: scope.check) {
+        return try await scope.items.additionalParts(
+          for: key, forceRefresh: forceRefresh, panel: connection.panelRead, validate: scope.check
+        ) {
           let result = try await connection.additionalParts(itemID: id, sourceID: key.sourceID)
           var ids: Set<String> = [id, item.id]
           guard result.count == key.count - 1,

@@ -2513,13 +2513,13 @@ final class PlaybackCoordinatorTests: XCTestCase {
 
   private func makeCoordinator(
     _ service: APIService, prewarmTiming: PlaybackPrewarmTiming = PlaybackPrewarmTiming(),
-    panelReadTimeout: Duration = .seconds(30), now: @escaping () -> Date = Date.init
+    panelReadTimeout: Duration = .seconds(30), serverReadTimeout: Duration = .seconds(10), now: @escaping () -> Date = Date.init
   ) -> PlaybackCoordinator {
     services.append(service)
     let enabled = enabledInSettings
     return PlaybackCoordinator(
       apiService: service, mediaServerSession: PlaybackURLProtocol.session, isEnabledInSettings: { enabled },
-      tmdbDirectory: OfflineTmdbDirectory(), prewarmTiming: prewarmTiming, panelReadTimeout: panelReadTimeout, now: now)
+      tmdbDirectory: OfflineTmdbDirectory(), prewarmTiming: prewarmTiming, panelReadTimeout: panelReadTimeout, serverReadTimeout: serverReadTimeout, now: now)
   }
 
   /// 测试不直接请求 TMDB。
@@ -5594,8 +5594,10 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let audio = try XCTUnwrap(selection.audioTracks.first)
     selection.selectAudio(audio.id)
     panel.update(selection, for: try XCTUnwrap(panel.current?.file))
-    // 普通服务器晚于首份文件 3 秒返回，仍应补入菜单，且不能冲掉已选轨道。
-    try await Task.sleep(for: .milliseconds(3200))
+    let slower = try XCTUnwrap(PlaybackURLProtocol.stub.requests().first {
+      $0.url.host == Self.lan && $0.url.path.hasSuffix("/Items")
+    })
+    XCTAssertGreaterThan(slower.timeout, 15)
     release()
     let result = await task.value
     panel.load(try XCTUnwrap(result))
@@ -5706,7 +5708,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertTrue(panel.canPlay)
     XCTAssertNil(panel.current?.file.watchState.fraction)
     XCTAssertFalse(try XCTUnwrap(panel.current?.file.watchState.completed))
-    try await Task.sleep(for: .milliseconds(3200))
+    XCTAssertGreaterThan(try XCTUnwrap(partRequests.first).timeout, 15)
     gate.signal()
     let result = await task.value
     panel.load(try XCTUnwrap(result))
@@ -5879,6 +5881,100 @@ final class PlaybackCoordinatorTests: XCTestCase {
     }
     await run(coordinator, try XCTUnwrap(decision?.target))
     XCTAssertEqual(coordinator.failure?.message, PlaybackError.unsupported(.noSource).errorDescription, "第一份实际取流失败时保留原错误")
+  }
+
+  func testMovieHeaderRecoversOffPagePreferenceLastPlayAndVisibleResume() async throws {
+    configureMovieCopies()
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "甲", host: Self.lan))]"
+      $0.providerSearch["\(Self.lan)|tmdb.222"] = (1...21).map {
+        Self.movieCopy("a\($0)", position: $0 == 21 ? 900 : 0)
+      }.joined(separator: ",")
+      $0.items["\(Self.lan)|a21"] = Self.movieCopy("a21", position: 900)
+    }
+    let api = makeService()
+    let coordinator = makeCoordinator(api)
+    let expected = expectation(tmdb: "222")
+    let target = PlaybackTarget.libraryItem(itemID: "42", expected: expected)
+    let memory = MovieFileMemory(data: api.accountData)
+    defer { _ = memory.clear() }
+    let panel = await coordinator.movieFileOptions(for: target, workTMDBID: 222)
+    let file = try XCTUnwrap(panel?.options.first { $0.id.itemID == "a21" }?.file)
+    let preference = try XCTUnwrap(file.preference)
+    let visible = await coordinator.movieSelection(for: target, resuming: file.target(expected: expected))
+    XCTAssertEqual(movieFile(visible?.target), file.id)
+    XCTAssertTrue(visible?.watchState.resumes == true)
+    XCTAssertTrue(memory.setPreferred(preference, for: expected))
+    let preferred = await coordinator.movieSelection(for: target)
+    XCTAssertEqual(movieFile(preferred?.target), file.id)
+    XCTAssertTrue(memory.setPreferred(nil, for: expected))
+    memory.recordPlayback(preference, for: expected)
+    let recent = await coordinator.movieSelection(for: target)
+    XCTAssertEqual(movieFile(recent?.target), file.id)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|a21"] = Self.movieCopy("a21").replacingOccurrences(of: "222", with: "999")
+    }
+    let changed = await coordinator.movieSelection(for: target)
+    XCTAssertEqual(movieFile(changed?.target)?.itemID, "a1")
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.query?.contains("StartIndex=20") == true }.count, 1)
+  }
+
+  func testPreferredFirstPageMovieDoesNotWaitForLastPlayAndPanelKeepsFilesDuringStalledLookup() async throws {
+    configureMovieCopies()
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "甲", host: Self.lan))]"
+      $0.providerSearch["\(Self.lan)|tmdb.222"] = (1...21).map { Self.movieCopy("a\($0)") }.joined(separator: ",")
+    }
+    let api = makeService()
+    let coordinator = makeCoordinator(api, panelReadTimeout: .seconds(1))
+    let expected = expectation(tmdb: "222")
+    let target = PlaybackTarget.libraryItem(itemID: "42", expected: expected)
+    let memory = MovieFileMemory(data: api.accountData)
+    defer { _ = memory.clear() }
+    let loaded = await coordinator.movieFileOptions(for: target, workTMDBID: 222)
+    let first = try XCTUnwrap(loaded?.options.first { $0.id.itemID == "a1" }?.file.preference)
+    let recent = try XCTUnwrap(loaded?.options.first { $0.id.itemID == "a21" }?.file.preference)
+    XCTAssertTrue(memory.setPreferred(first, for: expected))
+    memory.recordPlayback(recent, for: expected)
+    func lookups() -> Int {
+      PlaybackURLProtocol.stub.requests().filter { $0.url.query?.contains("Ids=a21") == true }.count
+    }
+    let before = lookups()
+    let decision = await coordinator.movieSelection(for: target)
+    XCTAssertEqual(movieFile(decision?.target), first.file)
+    XCTAssertEqual(lookups(), before)
+    PlaybackURLProtocol.stub.configure {
+      $0.laterSearchPage = .status(500)
+      $0.stallCopyLookup = true
+    }
+    var early = false
+    let partial = await coordinator.movieFileOptions(for: target, workTMDBID: 222) { update in
+      if !update.searching.isEmpty, update.options.count == 20 { early = true }
+    }
+    XCTAssertTrue(early)
+    XCTAssertEqual(lookups(), before + 1)
+    XCTAssertEqual(partial?.options.count, 20)
+    XCTAssertEqual(partial?.partialServers, ["甲"])
+    var sheet = MoviePlaybackPanel()
+    sheet.load(partial)
+    XCTAssertEqual(sheet.current?.id, first.file)
+    XCTAssertTrue(sheet.offersRetry)
+    XCTAssertTrue(sheet.canPlay)
+  }
+
+  func testMoviePanelPaginatesIMDbRegardlessOfIDCase() async throws {
+    configureMovieCopies()
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "甲", host: Self.lan))]"
+      $0.providerSearch["\(Self.lan)|imdb.tt222"] = (1...21).map {
+        Self.movieCopy("a\($0)").replacingOccurrences(of: #""Tmdb":"222""#, with: #""Imdb":"TT222""#)
+      }.joined(separator: ",")
+    }
+    let coordinator = makeCoordinator(makeService())
+    let expected = LibraryItemExpectation(mediaType: "电影", externalIDs: ["imdb": "tt222"])
+    let list = await coordinator.movieFileOptions(for: .libraryItem(itemID: "42", expected: expected), workTMDBID: nil)
+    XCTAssertEqual(list?.options.count, 21)
+    XCTAssertEqual(list?.partialServers, [])
   }
 
   func testMoviePanelIncludesCopiesBeyondHeaderSearchLimit() async throws {
@@ -17644,6 +17740,99 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(restored?.candidates[555]?.first?.coverage, [555, 556])
   }
 
+  func testEpisodePanelDefaultCardAndQueueRetainOffPageCopyAfterRefresh() async throws {
+    configureDefaultOrderLibrary()
+    var now = Date()
+    let coordinator = makeCoordinator(makeService(), now: { now })
+    defer { coordinator.endCurrentSession() }
+    let target = try queued(0)
+    let first = Self.embyEpisode("first", season: 2, episode: 3, tmdb: 555)
+    let next = Self.embyEpisode("next", season: 2, episode: 4, tmdb: 556)
+    PlaybackURLProtocol.stub.configure {
+      $0.providerSearch["\(Self.lan)|tmdb.100"] = (1...21).map { Self.series(id: "s\($0)") }.joined(separator: ",")
+      $0.episodes = ["\(Self.lan)|s21": Self.embyEpisodes(first, next)]
+      $0.items["\(Self.lan)|s21"] = Self.series(id: "s21")
+      $0.items["\(Self.lan)|first"] = first
+      $0.items["\(Self.lan)|next"] = next
+    }
+    let warm = await coordinator.episodePlaybackLookup(for: target.seasonEpisodes, context: target.context)
+    XCTAssertNil(warm?.candidates[555])
+    let listing = await coordinator.episodePlaybackLookup(
+      for: target.seasonEpisodes, context: target.context, panel: coordinator.beginPanelRead())
+    let file = try XCTUnwrap(listing?.candidates[555]?.first)
+    XCTAssertEqual(file.ownerID, "s21")
+    let sheet = EpisodePanelSelection(
+      entry: EpisodeEntry(availability: listing?.availability.first), episode: 555,
+      current: file, chosen: nil, file: nil, pending: .init(), retry: 0, searching: false)
+    XCTAssertTrue(sheet.choice.allowsFallback)
+    let card = EpisodePlaybackChoice(file: file, isFileChosen: false, pick: nil)
+    for (round, choice) in [sheet.choice, card].enumerated() {
+      let selected = QueuedEpisode.fromDetail(
+        context: target.context, episode: target.episode, seasonEpisodes: target.seasonEpisodes, choice: choice)
+      XCTAssertNil(selected.chosenFile)
+      coordinator.playEpisodeFromDetail(selected, accepting: .confirmedOnly, availability: listing?.availability.first) { _, _ in
+        XCTFail("已确认的集不应再要求手选")
+      }
+      await coordinator.resolveTaskForTesting?.value
+      let session = try XCTUnwrap(coordinator.session)
+      XCTAssertEqual(session.item.id, "first")
+      now += EpisodeResolver.episodeIndexTTL + 1
+      let queue: [EpisodeQueueEntry]
+      if round == 0 {
+        queue = try await coordinator.playableEpisodes(inSeason: 1, from: session.playback)
+      } else {
+        // 卡片先查前 20 份，播放器同时重建队列。卡片的索引没有 s21，不能直接交给播放器。
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        let baseline = PlaybackURLProtocol.stub.requests().count
+        PlaybackURLProtocol.stub.configure { $0.episodesGates[Self.lan] = gate }
+        let cards = Task { await coordinator.episodePlaybackLookup(for: target.seasonEpisodes, context: target.context) }
+        try await waitUntil {
+          PlaybackURLProtocol.stub.requests().dropFirst(baseline).contains { $0.url.path.hasSuffix("/Episodes") }
+        }
+        PlaybackURLProtocol.stub.configure { $0.episodesGates[Self.lan] = nil }
+        let player = Task { try await coordinator.playableEpisodes(inSeason: 1, from: session.playback) }
+        await Task.yield()
+        gate.signal()
+        let list = await cards.value
+        XCTAssertNil(list?.candidates[555])
+        queue = try await player.value
+      }
+      XCTAssertEqual(queue.map(\.item.id), ["first", "next"])
+      let outcome = try await coordinator.adjacentEpisode(.next, from: session.playback, refresh: true)
+      guard case .play(let entry, _) = outcome else { return XCTFail("刷新后找不到下一集") }
+      XCTAssertEqual(entry.item.id, "next")
+      coordinator.endCurrentSession()
+    }
+  }
+
+  func testPartialEpisodeReadPreservesFailedCopyButNotConfirmedRemovalOnSameServer() async throws {
+    configureDefaultOrderLibrary()
+    let coordinator = makeCoordinator(makeService())
+    let target = try queued(0)
+    PlaybackURLProtocol.stub.configure {
+      $0.providerSearch["\(Self.lan)|tmdb.100"] = [Self.series(id: "s1"), Self.series(id: "s2")].joined(separator: ",")
+      for id in ["s1", "s2"] {
+        $0.episodes["\(Self.lan)|\(id)"] = Self.embyEpisodes(Self.embyEpisode("e-\(id)", season: 2, episode: 3, tmdb: 555))
+      }
+    }
+    func lookup() async -> EpisodePlaybackLookup? {
+      await coordinator.episodePlaybackLookup(
+        for: target.seasonEpisodes, context: target.context, forceRefresh: true, panel: coordinator.beginPanelRead())
+    }
+    let first = await lookup()
+    let old = try XCTUnwrap(first?.candidates)
+    let second = try XCTUnwrap(old[555]?.first { $0.ownerID == "s2" })
+    PlaybackURLProtocol.stub.configure { $0.episodesStatus["\(Self.lan)|s2"] = 502 }
+    let partial = await lookup()
+    XCTAssertEqual(partial?.candidates[555]?.map(\.id.itemID), ["e-s1"])
+    XCTAssertTrue(partial?.pendingFiles.contains(second) == true)
+    XCTAssertEqual(partial?.keepingPending(from: old)[555]?.map(\.id.itemID), ["e-s1", "e-s2"])
+    PlaybackURLProtocol.stub.configure { $0.episodesStatus["\(Self.lan)|s2"] = 404 }
+    let removed = await lookup()
+    XCTAssertEqual(removed?.keepingPending(from: old)[555]?.map(\.id.itemID), ["e-s1"])
+  }
+
   func testEpisodePanelPlaysAndRemembersCopyBeyondFirstSearchPage() async throws {
     configureDefaultOrderLibrary()
     let api = makeService()
@@ -21561,7 +21750,12 @@ extension PlaybackCoordinatorTests {
     var pressed: EpisodeFileCandidate?
     let load = Task {
       await coordinator.episodePlaybackLookup(for: episodes, context: show) { partial in
-        pressed = EpisodeActionSheet.fileForPlayback(current: partial.candidates[11]?.first, chosen: nil, isSearching: true)
+        let view = EpisodePanelSelection(
+          entry: EpisodeEntry(availability: partial.availability.first), episode: 11,
+          current: partial.candidates[11]?.first, chosen: nil, file: nil, pending: partial.pendingFiles,
+          retry: 0, searching: true)
+        XCTAssertFalse(view.choice.allowsFallback)
+        pressed = view.choice.file
       }
     }
     defer { release(); load.cancel(); coordinator.endCurrentSession() }
@@ -21616,15 +21810,16 @@ extension PlaybackCoordinatorTests {
       $0.providerSearch["\(Self.lan)|tmdb.100"] = [Self.series(), Self.series(id: "second")].joined(separator: ",")
       $0.episodesGates[Self.lan] = gate
     }
-    let coordinator = makeCoordinator(makeService(), panelReadTimeout: .milliseconds(100))
+    let coordinator = makeCoordinator(
+      makeService(), panelReadTimeout: .milliseconds(100), serverReadTimeout: .milliseconds(150))
     let target = try queued(0)
     let cards = Task {
       await coordinator.episodePlaybackLookup(for: target.seasonEpisodes, context: target.context) { _ in }
     }
-    // 单台 Emby 的两份清单各花 5 秒多，每个请求均在正常时限内。
+    // 单服不受多服汇总或面板预算限制。
     for count in 1...2 {
       try await waitUntil { PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/Episodes") }.count == count }
-      try await Task.sleep(for: .milliseconds(5100))
+      try await Task.sleep(for: .milliseconds(120))
       gate.signal()
     }
     let result = await cards.value
@@ -21681,7 +21876,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(result?.candidates[11]?.map(\.id.itemID), ["a"])
     let retained = result?.keepingPending(from: previous?.candidates ?? [:])
     XCTAssertEqual(retained?[11]?.last?.id, selected.id)
-    XCTAssertTrue(result?.pendingDestinations.contains(selected.destination) == true)
+    XCTAssertTrue(result?.pendingFiles.contains(selected) == true)
     guard case .failed = result?.availability.last else { return XCTFail("超时不能判定缺集") }
 
     release()
@@ -26380,7 +26575,7 @@ extension PlaybackCoordinatorTests {
       itemLookupCalls += 1
       return filesByID[id] ?? itemToReturn
     }
-    func items(ids: [String]) async throws -> [ServerMediaItem] {
+    func items(ids: [String], includingMediaSources: Bool) async throws -> [ServerMediaItem] {
       batchLookupCalls += 1
       return []
     }
@@ -26965,6 +27160,7 @@ private final class PlaybackStub: @unchecked Sendable {
     var searchGates: [String: DispatchSemaphore] = [:]
     /// 模拟请求直到被取消都不返回，避免与信号量自身的 10 秒保护超时竞争。
     var stalledMovieSearch: String?
+    var stallCopyLookup = false
     enum LaterPage { case status(Int), repeated, stalled }
     var laterSearchPage: LaterPage?
     /// `host|seriesID` → 读这部剧的集时回的 HTTP 错误码
@@ -27238,6 +27434,7 @@ private final class PlaybackURLProtocol: URLProtocol {
       }
       let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
       if let ids = query.first(where: { $0.name == "Ids" })?.value?.split(separator: ",") {
+        if scenario.stallCopyLookup { return }
         // 一次读多个条目：不在这台服务器上的不返回。
         let found = ids.compactMap { scenario.items["\(host)|\($0)"] }
         respond(200, #"{"Items":[\#(found.joined(separator: ","))]}"#)
@@ -32519,6 +32716,27 @@ extension PlaybackCoordinatorTests {
       XCTAssertTrue(streams.selected.isEmpty)
       assertNoAdministrativePlaybackRequests()
     }
+  }
+
+  func testMPPanelDoesNotJoinShortHeaderRequestButSharesCompletedDetail() async throws {
+    let (coordinator, _, _) = mpPlayback()
+    let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.browseGates["mp|detail|42"] = gate }
+    let header = Task { await coordinator.movieSelection(for: target) }
+    try await waitUntil { !self.mpReads.isEmpty }
+    PlaybackURLProtocol.stub.configure { $0.browseGates["mp|detail|42"] = nil }
+    let panel = Task { await coordinator.movieFileOptions(for: target, workTMDBID: 222) }
+    try await waitUntil { self.mpReads.count == 2 }
+    gate.signal()
+    let result = await panel.value
+    _ = await header.value
+    XCTAssertNotNil(result?.options.first?.details)
+    XCTAssertEqual(mpReads.first?.timeout, MediaServerHTTP.quickTimeout)
+    XCTAssertGreaterThan(try XCTUnwrap(mpReads.last).timeout, 15)
+    _ = await coordinator.movieSelection(for: target)
+    XCTAssertEqual(mpReads.count, 2)
   }
 
   func testMPMoviePrewarmUsesOnlyDetailAndSharesSelectedVersion() async throws {

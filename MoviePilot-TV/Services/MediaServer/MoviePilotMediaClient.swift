@@ -301,7 +301,9 @@ struct MoviePilotMediaClient: Sendable {
     let key = PlaybackItemCache.Key(server: server, itemID: id)
     do {
       return try await browse(cached: true) {
-        try await scope.items.moviePilotDetails.value(for: key, forceRefresh: forceRefresh, validate: check) {
+        try await scope.items.moviePilotDetails.value(
+          for: key, forceRefresh: forceRefresh, flightGroup: panelRead?.flightGroup, validate: check
+        ) {
           let started = ContinuousClock.now
           let response: MoviePilotMediaItem = try await read(
             "/mediaserver/detail", itemID: key.itemID, timeout: timeout, semantics: forceRefresh ? .freshRead : .read)
@@ -430,7 +432,7 @@ struct MoviePilotMediaClient: Sendable {
   private func episodeIDs(in season: ServerEpisodeRead.Season, forceRefresh: Bool) async throws -> PlaybackItemCache.SeasonMap {
     let key = mapKey(season)
     return try await scope.items.episodeMaps.value(
-      for: key, forceRefresh: forceRefresh, validate: checkSeasonMapAccess
+      for: key, forceRefresh: forceRefresh, flightGroup: panelRead?.flightGroup, validate: checkSeasonMapAccess
     ) {
       let id = key.series.itemID
       guard !id.isEmpty, id != ".", id != "..", let segment = encodeMediaIDPathSegment(id),

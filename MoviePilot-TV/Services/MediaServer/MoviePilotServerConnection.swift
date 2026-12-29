@@ -24,6 +24,7 @@ struct MoviePilotServerConnection: MediaServerConnection {
   var client: MoviePilotMediaClient
   let reportingIdentity: PlaybackReportingIdentity
   let stream: MoviePilotConnector.StreamLoader?
+  var panelRead: PlaybackPanelRead? { client.panelRead }
   var additionalPartsCache: AdditionalPartsCachePolicy { .derivedFromItem }
   var filePreparation: PlaybackFilePreparation { .itemOnly }
   func validateForReading() throws { try client.check() }
@@ -41,7 +42,7 @@ struct MoviePilotServerConnection: MediaServerConnection {
     try await client.detail(id, timeout: timeout)?.item()
   }
 
-  func items(ids: [String]) async throws -> [ServerMediaItem] { [] }
+  func items(ids: [String], includingMediaSources: Bool) async throws -> [ServerMediaItem] { [] }
 
   func searchItems(
     matching expected: LibraryItemExpectation, includingMediaSources: Bool

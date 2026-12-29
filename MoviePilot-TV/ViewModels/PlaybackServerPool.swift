@@ -929,7 +929,7 @@ final class PlaybackServerPool {
         guard let panel else { return try await body(connection) }
         if var direct = connection as? EmbyServerConnection {
           direct.client.panelRead = panel
-          direct.client.checkingCachedAddress = checkAddress
+          direct.client.addressProbe = checkAddress ? EmbyClient.AddressProbe() : nil
           return try await body(direct)
         }
         if var proxy = connection as? MoviePilotServerConnection {
