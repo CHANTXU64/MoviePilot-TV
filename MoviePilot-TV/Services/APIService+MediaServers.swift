@@ -64,12 +64,16 @@ extension APIService {
       base: baseURL)
   }
 
-  /// 成员图片每次下载都需要重新授权，避免与普通服务器代理图或正数索引的章节图共用缓存策略。
+  /// 本地库的封面和按文件授权的章节图每次都要重新鉴权。外部服务器的章节图沿用共享缓存。
   func isLocalMediaArtwork(_ url: URL) -> Bool {
     guard url.lastPathComponent == "chapter-image",
       moviePilotImageEndpointSegments(url, baseURL: baseURL) == ["mediaserver", "chapter-image"],
-      let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return false }
-    return query.contains { $0.name == "index" && $0.value?.hasPrefix("-") == true }
+      let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+      let query = MediaServerBaseURL.moviePilotResourceQuery(parts) else { return false }
+    return query.contains {
+      ($0.name == "index" && $0.value?.hasPrefix("-") == true)
+        || ($0.name == "server" && $0.value == PlaybackServer.localName)
+    }
   }
 
   /// 获取媒体服务器配置

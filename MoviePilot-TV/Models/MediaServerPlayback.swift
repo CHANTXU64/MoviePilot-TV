@@ -90,14 +90,18 @@ nonisolated enum MediaServerBaseURL {
     return url
   }
 
+  /// MP 资源地址使用表单编码，先还原空格，保留 %2B 表示的加号。
+  static func moviePilotResourceQuery(_ components: URLComponents) -> [URLQueryItem]? {
+    var parts = components
+    parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%20")
+    return parts.queryItems
+  }
+
   /// 核对上游表单编码的全部参数，按本机配置的 MoviePilot 地址和反代前缀重建受保护资源。
   static func moviePilotResource(
     _ components: URLComponents, path: String, expected: [String: String], base: String
   ) -> URL? {
-    var parts = components
-    // 先还原表单空格，保留 %2B 表示的加号。
-    parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%20")
-    guard let query = parts.queryItems, query.count == expected.count,
+    guard let query = moviePilotResourceQuery(components), query.count == expected.count,
       Set(query.map(\.name)).count == expected.count, query.allSatisfy({ expected[$0.name] == $0.value && $0.value != nil }),
       let endpoint = try? relativeBackendEndpoint(path: "/mediaserver/" + path, params: expected),
       let root = URL(string: base), let result = resolve("/api/v1" + endpoint, under: root),
