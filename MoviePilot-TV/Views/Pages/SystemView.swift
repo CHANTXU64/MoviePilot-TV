@@ -695,6 +695,12 @@ struct SystemView: View {
           .font(.body.bold())
           .focused($focusedItem, equals: .preloadTMDBDetails)
 
+          if canConfigureSubscriptions {
+            Toggle("简化单季订阅", isOn: $viewModel.simplifySingleSeason)
+              .font(.body.bold())
+              .focused($focusedItem, equals: .simplifySingleSeason)
+          }
+
           if DoubanDiscussionAvailability.supports(
             backendVersion: apiService.backendVersion)
           {
@@ -2244,6 +2250,8 @@ struct SystemView: View {
       return "打开豆瓣、Bangumi 或 AniList 的详情页后，提前加载 TMDB 详情。"
     case (.root, .defaultOpenTMDBDetail):
       return "豆瓣、Bangumi 和 AniList 的影片也直接打开 TMDB 详情页。"
+    case (.root, .simplifySingleSeason):
+      return "电视剧只有一季且没有剧集组时，在详情页顶部直接订阅，向下就能选集。"
     case (.root, .doubanCommentsInDetail), (.root, .doubanRecommendationsInDetail):
       return "在 TMDB 详情页也显示。"
     case (.root, .memoryOptimization):
@@ -2556,6 +2564,7 @@ enum SystemSettingsFocus: Hashable {
   case defaultOpenTMDBDetail
   case preloadTMDBDetails
   case focusEmphasis
+  case simplifySingleSeason
   case doubanCommentsInDetail
   case doubanRecommendationsInDetail
   case hardFilter

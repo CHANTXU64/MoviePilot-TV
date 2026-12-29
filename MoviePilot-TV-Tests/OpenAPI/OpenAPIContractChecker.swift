@@ -377,7 +377,7 @@ enum OpenAPIContractChecker {
     into report: inout OpenAPIContractReport
   ) {
     guard !catalog.bodyFields.isEmpty || live.requestBodySchema != nil else { return }
-    guard let schema = live.requestBodySchema else {
+    guard var schema = live.requestBodySchema else {
       if !catalog.bodyFields.isEmpty {
         report.findings.append(
           OpenAPIFinding(
@@ -404,6 +404,15 @@ enum OpenAPIContractChecker {
       return
     }
 
+    if catalog.isBatch {
+      guard schema.kind == .array, let item = schema.items?.schema, item.kind == .object else {
+        report.findings.append(OpenAPIFinding(
+          severity: .failure, kind: .bodyFieldTypeMismatch, operationID: catalog.operationID,
+          path: "body", message: "批量查询的请求体必须是对象数组"))
+        return
+      }
+      schema = item
+    }
     let properties = schema.properties
     for field in catalog.bodyFields {
       guard let property = properties[field.name] else {
@@ -551,6 +560,12 @@ enum OpenAPIContractChecker {
           )
         )
       }
+      return
+    }
+    if catalog.isBatch && (schema.kind != .array || schema.items?.schema.kind != .object) {
+      report.findings.append(OpenAPIFinding(
+        severity: .failure, kind: .responseStructureChanged, operationID: catalog.operationID,
+        path: "response", message: "批量查询的结果必须是对象数组"))
       return
     }
     if catalog.responseKind == .moviePilotEnvelope,

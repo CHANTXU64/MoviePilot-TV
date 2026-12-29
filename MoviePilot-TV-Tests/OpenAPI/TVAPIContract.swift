@@ -77,6 +77,8 @@ struct TVAPIOperation: Equatable {
   let dynamic: Bool
   let coverage: TVAPITestCoverage
   let notes: String?
+  /// 请求和响应都是对象数组，字段目录对应每个元素。
+  var isBatch = false
 
   var operationID: String {
     OpenAPIPathIndex.operationID(method: method, path: pathTemplate)
@@ -375,6 +377,24 @@ enum TVAPIContractCatalog {
     items.append(contentsOf: systemOperations)
     items.append(contentsOf: dashboardOperations)
     items.append(contentsOf: mediaOperations(backendVersion: backendVersion, edition: edition))
+    let version = BackendVersion(backendVersion)
+    if version.supportsReading(APIService.mediaStatusMinimumVersion) {
+      var result = [TVAPIFields.field("item_id", .string), TVAPIFields.field("subscribed", .boolean)]
+      if version.supportsReading(APIService.mediaStatusServerMinimumVersion) {
+        result.append(TVAPIFields.field("server", .string))
+      }
+      var status = TVAPIOperationBuilder.mutation(
+        "POST", "/media/status",
+        body: [
+          TVAPIFields.field("media_source", .string), TVAPIFields.field("media_id", .string),
+          TVAPIFields.field("title", .string), TVAPIFields.field("year", .string),
+          TVAPIFields.field("mtype", .string, alwaysSent: true), TVAPIFields.field("season", .integer),
+        ],
+        response: .moviePilotEnvelope, dependedResponse: result, coverage: [.urlProtocol, .unitDecoding],
+        notes: "只读，按请求顺序返回每张卡片的状态。")
+      status.isBatch = true
+      items.append(status)
+    }
     items.append(contentsOf: playbackOperations(backendVersion: backendVersion))
     items.append(contentsOf: mediaMappingOperations(backendVersion: backendVersion))
     items.append(contentsOf: discoverOperations(backendVersion: backendVersion))
@@ -585,6 +605,12 @@ enum TVAPIContractCatalog {
         "/media/group/seasons/{episode_group}",
         pathParams: [TVAPIParam.path("episode_group")],
         coverage: read
+      ),
+      TVAPIOperationBuilder.get(
+        "/tmdb/{tmdbid}/{season}",
+        query: [TVAPIParam.query("episode_group")],
+        pathParams: [TVAPIParam.path("tmdbid", type: .integer), TVAPIParam.path("season", type: .integer)],
+        coverage: [.urlProtocol, .unitDecoding]
       ),
       TVAPIOperationBuilder.get(
         "/tmdb/collection/{collection_id}",

@@ -286,6 +286,7 @@ class MediaPreloadTask: ObservableObject {
   private var subscriptionAccessObservation: AnyCancellable?
   private var subscriptionLoad: Task<Void, Never>?
   private var didStartEpisodePreview = false
+  @Published private(set) var preloadsEpisodeGroups = false
 
   /// 当前正在进行的 Kingfisher 图片下载任务（用于取消时中断 HTTP 请求）
   /// nonisolated(unsafe) 因为需要在 withTaskCancellationHandler 的 onCancel 闭包中访问，
@@ -738,17 +739,34 @@ class MediaPreloadTask: ObservableObject {
   }
 
   private func loadSeasonData(for detail: MediaInfo) async {
-    guard let apiService else { return }
+    guard !Task.isCancelled, let apiService else { return }
     guard apiService.accessPolicy.canSubscribe(to: detail.subscriptionRequestType) else { return }
     guard detail.type == "电视剧" else { return }
 
     let vm = SubscribeSeasonViewModel(mediaInfo: detail, apiService: apiService)
+    // 单季剧的首行取决于剧集组，和入库、订阅并行读。即使它很慢，也不延后详情揭示。
+    preloadsEpisodeGroups = vm.detailSeasonPresentation() == .checking
     self.seasonViewModel = vm
+    async let groups: Void = preloadGroupsIfNeeded(for: vm)
     await vm.loadData(forceRefreshSubscriptions: false)
     // 页面已离场、任务被取消：不要写"分季已加载"，退场里的「分季订阅」要停在转圈那一帧，
     // 也不能让分季信息被判定成"查不到"而闪成提示图标。
     guard !Task.isCancelled, seasonViewModel === vm, !isFrozenForRemoval else { return }
     self.isSeasonDataLoaded = true
+    await groups
+  }
+
+  private func preloadGroupsIfNeeded(for seasons: SubscribeSeasonViewModel) async {
+    guard preloadsEpisodeGroups, !Task.isCancelled else { return }
+    do {
+      try await seasons.loadEpisodeGroups()
+    } catch {
+      // 查询被缓存失效打断时，仍在展示的页面可以接着读取。
+      if !Task.isCancelled { preloadsEpisodeGroups = false }
+      return
+    }
+    guard !Task.isCancelled, seasons.detailSeasonPresentation().singleSeason != nil else { return }
+    startEpisodePreviewIfNeeded(for: seasons.mediaInfo)
   }
 
   private func startEpisodePreviewIfNeeded(for detail: MediaInfo) {
@@ -756,7 +774,7 @@ class MediaPreloadTask: ObservableObject {
     guard let apiService, let tmdbID = MediaDetailEpisodeSeasons.tmdbID(for: detail) else { return }
     guard !MediaDetailView.shouldShowSeasonSubscriptionSection(
       canSubscribeMedia: apiService.accessPolicy.canSubscribe(to: detail.subscriptionRequestType), detail: detail
-    ) else { return }
+    ) || seasonViewModel?.detailSeasonPresentation().singleSeason != nil else { return }
 
     let seasons = MediaDetailEpisodeSeasons.selectable(detail.season_info ?? []).compactMap(\.season_number)
     guard let season = MediaDetailEpisodeSeasons.current(

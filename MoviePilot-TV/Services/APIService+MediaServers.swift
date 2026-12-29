@@ -216,7 +216,7 @@ extension APIService {
   ///   （Web 读 `result.item?.id`）；v2 才把命中结果放在 `success` 上。两者都以 `data.item.id` 为准。
   ///   v3.2.6 起 `data.item.server` 是条目所属服务器的配置名称，与 ID 取自同一条记录；更早的版本或旧缓存没有这个键，
   ///   这时配置多台服务器需要调用方逐台确认归属。服务器名称只是候选，不代替逐台查找。
-  func fetchMediaServerItemRef(media: MediaInfo) async throws -> MediaServerItemRef? {
+  func fetchMediaServerItemRef(media: MediaInfo, sourceSeason: Int? = nil) async throws -> MediaServerItemRef? {
     struct MediaServerExistsData: Decodable {
       let item: [String: String]?
     }
@@ -225,7 +225,9 @@ extension APIService {
     let data = try await bearerRequest {
       endpoints = backendEndpoints
       let spec = endpoints.mediaServerExistsEndpoint(identity: identity, media: media)
-      return try buildEndpoint(path: spec.path, params: spec.params)
+      var params = spec.params
+      if let sourceSeason { params["season"] = String(sourceSeason) }
+      return try buildEndpoint(path: spec.path, params: params)
     }
     let result: MediaServerExistsData
     guard type(of: endpoints) == type(of: backendEndpoints) else { throw CancellationError() }
@@ -245,14 +247,21 @@ extension APIService {
     return MediaServerItemRef(itemID: itemID, server: trimmedNonEmpty([result.item?["server"]]))
   }
 
+  /// 换票后要等当前凭据确认发行版，不能沿用上一份凭据的按名查询能力。
+  private var supportsNamedPlayLink: Bool {
+    supportsLocalMediaServer && backendVersion.supportsReadScope(since: "v3.4.0")
+  }
+
   /// 媒体服务器上这个条目的播放页面地址和服务器类型，详情页生成「跳转媒体库」深链用。
   /// - 对应前端: MoviePilot-Frontend/src/views/discover/MediaDetailView.vue（`playMediaServerItem`，`mediaserver/play/{itemid}`）
   /// 标准版 v3.4.0 起按来源定位。Lite 仍只接收条目号并逐台查找。
   func fetchMediaServerPlayLink(itemID: String, server: String? = nil) async throws -> MediaServerPlayLink {
     guard let encoded = encodeMediaIDPathSegment(itemID), !encoded.isEmpty else { throw APIError.invalidURL }
+    // 重登后若已切到 Lite，不能把指定来源的查询重发成逐台查找。
+    let scopedServer = supportsNamedPlayLink ? server : nil
     let data = try await bearerRequest {
-      let name = self.supportsLocalMediaServer ? server : nil
-      return try self.buildEndpoint(path: "/mediaserver/play/\(encoded)", params: ["server": name])
+      guard scopedServer == nil || self.supportsNamedPlayLink else { throw CancellationError() }
+      return try self.buildEndpoint(path: "/mediaserver/play/\(encoded)", params: ["server": scopedServer])
     }
     return try await decodeOrUnwrap(MediaServerPlayLink.self, from: data)
   }
@@ -270,15 +279,25 @@ extension APIService {
         MediaLibraryAppLink.isSupported(serverType: serverType)
       else { return .unsupportedServer }
       if serverID != nil, serverType != .emby { return .noItemLink }
-      // MP 逐台查找同号条目。只有一台启用时详情页可以沿用配置归属，多台时须有实际连接的编号。
-      if serverType == .emby, serverID == nil, servers.filter(\.isEnabled).count > 1 { return .noItemLink }
+      // 无连接编号时，多台服务器间的同号条目只能用支持按名称限定来源的接口区分。
+      let enabled = servers.filter(\.isEnabled)
+      let requiresNamedServer = serverType == .emby && serverID == nil && enabled.count > 1
+      if requiresNamedServer {
+        guard supportsNamedPlayLink, let serverName, serverName.nilIfBlank != nil,
+          enabled.filter({ $0.name == serverName }).count == 1
+        else { return .noItemLink }
+      }
       guard let url = try await fetchMediaServerPlayLink(itemID: itemID, server: serverName).appURL(serverType: serverType)
       else { return .noItemLink }
+      if requiresNamedServer && !supportsNamedPlayLink { return .noItemLink }
       // 核对最终传给 App 的目标，包含从网页链接的片段补出的编号。
       if serverType == .emby {
         let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
         guard query?.first(where: { $0.name == "itemId" })?.value == itemID else { return .noItemLink }
-        if let serverID, query?.first(where: { $0.name == "serverId" })?.value != serverID { return .noItemLink }
+        let linkedServer = query?.first(where: { $0.name == "serverId" })?.value
+        if let serverID, linkedServer != serverID { return .noItemLink }
+        // 配置名只用于 MP 查询。交给 Emby App 的链接也要能区分不同 Emby 上的同号条目。
+        if linkedServer == nil, enabled.filter({ $0.type.lowercased() == "emby" }).count > 1 { return .noItemLink }
       }
       return playbackAvailability.canReadMediaRows ? .ready(url) : .unavailable
     } catch is CancellationError {

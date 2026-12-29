@@ -29,7 +29,11 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     let group: UUID?
   }
 
+  /// 页面交接在同步创建下一页和异步开始等结果之间，也算有人需要这次加载。
+  final class PendingInterest: Sendable {}
+
   private final class Flight {
+    weak var pendingInterest: PendingInterest?
     let group: UUID?
     var mayStore = true
     let generation: UInt64
@@ -204,6 +208,21 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   /// 只适合“有别的权威来源会先被读到”的场景（例如映射的未命中缓存，读取时先查确认关系）。
   func removeCachedValue(forKey key: Key) {
     entries.removeValue(forKey: key)
+  }
+
+  /// 分批读取只派发仍有页面等待的键。已派发的请求可由随后进入的详情接手。
+  func hasWaiters(for key: Key) -> Bool {
+    let identifier = FlightKey(item: key, group: nil)
+    return activeCallers[identifier] != nil || latest(for: identifier)?.pendingInterest != nil
+  }
+
+  /// 不启动新加载，也不保留页面。最后一个持有者离开时自动解除。
+  func reservePendingLoad(for key: Key) -> PendingInterest? {
+    guard let flight = latest(for: FlightKey(item: key, group: nil)),
+      !flight.isFinished, !flight.isAbandoned, flight.generation == generation else { return nil }
+    let interest = flight.pendingInterest ?? PendingInterest()
+    flight.pendingInterest = interest
+    return interest
   }
 
   /// 取得此刻在途加载的等待入口。稍后开始等时，即使加载已结束或作废，也不会发起新加载。

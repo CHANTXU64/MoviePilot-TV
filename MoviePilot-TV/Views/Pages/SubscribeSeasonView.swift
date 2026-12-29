@@ -33,13 +33,6 @@ enum SeasonLayout {
   case grid(PageImageLifecycle)
 }
 
-private extension TmdbSeason {
-  /// 只有明确的非负季号可以读写订阅。0 是特别篇。
-  var subscriptionSeason: Int? {
-    season_number.flatMap { $0 >= 0 ? $0 : nil }
-  }
-}
-
 extension SubscribeSeasonViewModel {
   var seasonShelfHasHeaderControls: Bool {
     EpisodeGroupMenu.isVisible(in: episodeGroupCatalog) || seasonInfos.count > 10
@@ -49,6 +42,92 @@ extension SubscribeSeasonViewModel {
   func seasonShelfHasFocusTarget(showsHeader: Bool) -> Bool {
     if showsHeader && seasonShelfHasHeaderControls { return true }
     return !showsLoadingState && (hasSeasonLoadError || !seasonInfos.isEmpty)
+  }
+}
+
+/// 季订阅弹窗和数据刷新跟随所属页面。详情页可以独立增删分季行，不影响已打开的表单和确认框。
+struct SeasonSubscriptionPresentation: View {
+  @EnvironmentObject private var apiService: APIService
+  @EnvironmentObject private var notificationManager: NotificationManager
+  @Environment(\.scenePhase) private var scenePhase
+  @ObservedObject var viewModel: SubscribeSeasonViewModel
+  let allowsEpisodeGroupRequests: Bool
+
+  /// 提示框对应的那一季已经在取消试看：只说明，不再提供取消。
+  private var noticeIsCancelling: Bool {
+    viewModel.episodeTrialNoticeSeason.map(viewModel.isSeasonCancellingTrial) == true
+  }
+
+  var body: some View {
+    let session = apiService.sessionSnapshot()
+    Color.clear
+      .allowsHitTesting(false)
+      .task(id: allowsEpisodeGroupRequests ? viewModel.episodeGroupCatalog.loadKey(session: session) : nil) {
+        guard allowsEpisodeGroupRequests, apiService.isSessionUnchanged(from: session) else { return }
+        try? await viewModel.loadEpisodeGroups()
+      }
+      .onReceive(apiService.navigationResets) { _ in
+        viewModel.sheetSubscribe = nil
+        viewModel.showUnsubscribeConfirm = nil
+        viewModel.episodeTrialNoticeSeason = nil
+      }
+      .sheet(item: $viewModel.sheetSubscribe) { subscribe in
+        SubscribeSheet(apiService: apiService, subscribe: subscribe, isNewSubscription: true) {
+          Task {
+            await viewModel.checkSeasonsStatus()
+            await viewModel.checkSubscriptionStatus(forceRefresh: true)
+          }
+        }
+      }
+      .alert(
+        SubscriptionCancelConfirmation.title,
+        isPresented: Binding(
+          get: { viewModel.showUnsubscribeConfirm != nil },
+          set: { if !$0 { viewModel.showUnsubscribeConfirm = nil } }
+        ),
+        // 按钮拿到的是打开确认框时的那一份：点按时确认框可能已经先把状态清掉了。
+        presenting: viewModel.showUnsubscribeConfirm
+      ) { confirmed in
+        Button("取消", role: .cancel) {}
+        Button(SubscriptionCancelConfirmation.confirmButtonTitle, role: .destructive) {
+          Task { await viewModel.unsubscribeSeason(confirmed) }
+        }
+      } message: { confirmed in
+        Text(viewModel.unsubscribeConfirmationMessage(for: confirmed))
+      }
+      .episodeTrialNotice(
+        isPresented: Binding(
+          get: { viewModel.episodeTrialNoticeSeason != nil },
+          set: { if !$0 { viewModel.episodeTrialNoticeSeason = nil } }
+        ),
+        context: .manage, isCancelling: noticeIsCancelling, canCancel: viewModel.canCancelEpisodeTrial
+      ) {
+        guard let season = viewModel.episodeTrialNoticeSeason else { return }
+        Task { await viewModel.cancelEpisodeTrial(season: season) }
+      }
+      .onChange(of: scenePhase) { _, phase in
+        guard phase == .active else { return }
+        Task {
+          // 前台恢复同时重查"每季入库状态"：后台期间媒体库可能已变化，陈旧
+          // availability 不只让角标过时，还会作为 best_version 默认进入新建订阅。
+          await viewModel.checkSeasonsStatus()
+          await viewModel.checkSubscriptionStatus(forceRefresh: true)
+        }
+      }
+      .onReceive(NotificationCenter.default.publisher(for: .subscriptionDidUpdate)) { update in
+        guard update.object as? SubscribeSeasonViewModel !== viewModel else { return }
+        Task {
+          await viewModel.checkSubscriptionStatus(forceRefresh: true)
+        }
+      }
+      .task { await viewModel.followEpisodeTrials() }
+      .task { await viewModel.followEpisodeTrialReadiness() }
+      .onChange(of: viewModel.errorMessage, initial: true) { _, newValue in
+        if let message = newValue {
+          notificationManager.show(message: message, type: .error)
+          viewModel.errorMessage = nil
+        }
+      }
   }
 }
 
@@ -63,11 +142,11 @@ struct SubscribeSeasonContentView: View {
   var showBadges: Bool = true
   var loadsImages: Bool = true
   var seasonEntry: Binding<Bool>?
+  var hostsSubscriptionActions = true
   var allowsEpisodeGroupRequests = true
   var onSeasonTap: ((TmdbSeason) -> Void)? = nil
   var onMoreTapped: (() -> Void)? = nil
 
-  @EnvironmentObject private var notificationManager: NotificationManager
   @Environment(\.scenePhase) private var scenePhase
   /// 打开着季面板的那一季：按下季卡片打开，订阅、取消订阅都在面板里。
   @State private var selectedSeasonDetail: SeasonCard?
@@ -105,16 +184,8 @@ struct SubscribeSeasonContentView: View {
 
   private func performSeasonAction(_ season: TmdbSeason, isSubscribed: Bool) {
     let source = navigationCoordinator.sourceToken()
-    Task { @MainActor in
-      await Self.performSeasonPrimaryAction(
-        season: season, isSubscribed: isSubscribed,
-        refreshSubscribedState: { seasonNumber in
-          let refreshed = await viewModel.checkSubscriptionStatus(forceRefresh: true)
-          guard refreshed, navigationCoordinator.isCurrent(source) else { return nil }
-          return viewModel.isSeasonSubscribed(seasonNumber)
-        },
-        showUnsubscribeConfirm: { viewModel.requestUnsubscribe(season: $0) },
-        prepareSubscription: { viewModel.prepareSubscription(seasonNumber: $0) })
+    viewModel.startSeasonAction(season: season, isSubscribed: isSubscribed) {
+      navigationCoordinator.isCurrent(source) && selectedSeasonDetail == nil && afterSeasonSheetDismiss == nil
     }
   }
 
@@ -133,50 +204,7 @@ struct SubscribeSeasonContentView: View {
     }
   }
 
-  static func performSeasonPrimaryAction(
-    season: TmdbSeason,
-    isSubscribed: Bool,
-    refreshSubscribedState: (Int) async -> Bool?,
-    showUnsubscribeConfirm: (Int) -> Void,
-    prepareSubscription: (Int) -> Void
-  ) async {
-    guard let seasonNumber = season.subscriptionSeason,
-      let latestSubscribedState = await refreshSubscribedState(seasonNumber) else {
-      return
-    }
-    performSeasonPrimaryAction(
-      seasonNumber: seasonNumber,
-      isSubscribed: isSubscribed,
-      latestSubscribedState: latestSubscribedState,
-      showUnsubscribeConfirm: showUnsubscribeConfirm,
-      prepareSubscription: prepareSubscription
-    )
-  }
-
-  private static func performSeasonPrimaryAction(
-    seasonNumber: Int,
-    isSubscribed: Bool,
-    latestSubscribedState: Bool,
-    showUnsubscribeConfirm: (Int) -> Void,
-    prepareSubscription: (Int) -> Void
-  ) {
-    guard latestSubscribedState == isSubscribed else {
-      return
-    }
-    if latestSubscribedState {
-      showUnsubscribeConfirm(seasonNumber)
-    } else {
-      prepareSubscription(seasonNumber)
-    }
-  }
-
-  /// 提示框对应的那一季已经在取消试看：只说明，不再提供取消。
-  private var noticeIsCancelling: Bool {
-    viewModel.episodeTrialNoticeSeason.map(viewModel.isSeasonCancellingTrial) == true
-  }
-
   var body: some View {
-    let session = apiService.sessionSnapshot()
     Group {
       switch layout {
       case .shelf:
@@ -198,78 +226,19 @@ struct SubscribeSeasonContentView: View {
         expandedGrid(imageLifecycle: imageLifecycle)
       }
     }
-    .task(id: allowsEpisodeGroupRequests ? viewModel.episodeGroupCatalog.loadKey(session: session) : nil) {
-      guard allowsEpisodeGroupRequests, apiService.isSessionUnchanged(from: session) else { return }
-      try? await viewModel.loadEpisodeGroups()
+    .background {
+      if hostsSubscriptionActions {
+        SeasonSubscriptionPresentation(viewModel: viewModel, allowsEpisodeGroupRequests: allowsEpisodeGroupRequests)
+      }
     }
     .onReceive(apiService.navigationResets) { _ in
       afterSeasonSheetDismiss = nil
       selectedSeasonDetail = nil
-      viewModel.sheetSubscribe = nil
-      viewModel.showUnsubscribeConfirm = nil
-      viewModel.episodeTrialNoticeSeason = nil
     }
     .sheet(item: $selectedSeasonDetail, onDismiss: runAfterSeasonSheetDismiss) { card in
       let season = card.season
       SeasonDetailSheet(season: season, mediaInfo: viewModel.mediaInfo, panel: seasonPanel(for: season)) { action in
         performPanelAction(action, on: season)
-      }
-    }
-    .sheet(item: $viewModel.sheetSubscribe) { subscribe in
-      SubscribeSheet(apiService: apiService, subscribe: subscribe, isNewSubscription: true) {
-        Task {
-          await viewModel.checkSeasonsStatus()
-          await viewModel.checkSubscriptionStatus(forceRefresh: true)
-        }
-      }
-    }
-    .alert(
-      SubscriptionCancelConfirmation.title,
-      isPresented: Binding(
-        get: { viewModel.showUnsubscribeConfirm != nil },
-        set: { if !$0 { viewModel.showUnsubscribeConfirm = nil } }
-      ),
-      // 按钮拿到的是打开确认框时的那一份：点按时确认框可能已经先把状态清掉了。
-      presenting: viewModel.showUnsubscribeConfirm
-    ) { confirmed in
-      Button("取消", role: .cancel) {}
-      Button(SubscriptionCancelConfirmation.confirmButtonTitle, role: .destructive) {
-        Task { await viewModel.unsubscribeSeason(confirmed) }
-      }
-    } message: { confirmed in
-      Text(viewModel.unsubscribeConfirmationMessage(for: confirmed))
-    }
-    .episodeTrialNotice(
-      isPresented: Binding(
-        get: { viewModel.episodeTrialNoticeSeason != nil },
-        set: { if !$0 { viewModel.episodeTrialNoticeSeason = nil } }
-      ),
-      context: .manage, isCancelling: noticeIsCancelling, canCancel: viewModel.canCancelEpisodeTrial
-    ) {
-      guard let season = viewModel.episodeTrialNoticeSeason else { return }
-      Task { await viewModel.cancelEpisodeTrial(season: season) }
-    }
-    .onChange(of: scenePhase) { _, phase in
-      guard phase == .active else { return }
-      Task {
-        // 前台恢复同时重查"每季入库状态"：后台期间媒体库可能已变化，陈旧
-        // availability 不只让角标过时，还会作为 best_version 默认进入新建订阅。
-        await viewModel.checkSeasonsStatus()
-        await viewModel.checkSubscriptionStatus(forceRefresh: true)
-      }
-    }
-    .onReceive(NotificationCenter.default.publisher(for: .subscriptionDidUpdate)) { update in
-      guard update.object as? SubscribeSeasonViewModel !== viewModel else { return }
-      Task {
-        await viewModel.checkSubscriptionStatus(forceRefresh: true)
-      }
-    }
-    .task { await viewModel.followEpisodeTrials() }
-    .task { await viewModel.followEpisodeTrialReadiness() }
-    .onChange(of: viewModel.errorMessage) { _, newValue in
-      if let message = newValue {
-        notificationManager.show(message: message, type: .error)
-        viewModel.errorMessage = nil
       }
     }
   }

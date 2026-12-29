@@ -514,6 +514,7 @@ class APIService: ObservableObject {
       supportsLocalMediaServer = supportsLocal
       // 同号发行版互换不会产生版本通知。先让旧目录和目标失效，再让已打开的页面重读。
       mediaServerConfigCache.invalidateAll()
+      activeSessionScope?.invalidateCardStatuses()
       if !supportsLocalMediaServer { activeSessionScope?.retireLocalMediaServer() }
       localMediaServerChanges.send()
     }
@@ -910,6 +911,18 @@ class APIService: ObservableObject {
       previous != backendVersion else { return }
     objectWillChange.send()
     versionChanges.send(backendVersion)
+  }
+
+  /// 卡片角标只是辅助显示，认证挑战交给正常页面请求处理，不主动重登。
+  func fetchMediaCardStatuses(_ queries: [MediaStatusQuery], timeout: TimeInterval) async throws -> [MediaCardStatus] {
+    guard canReadCardStatus, (1...50).contains(queries.count) else { throw CancellationError() }
+    let data = try await performRequest(
+      endpoint: "/media/status", semantics: .queryPost, body: JSONEncoder().encode(queries),
+      timeoutInterval: timeout, lease: currentLease(), requireCurrentLease: true
+    ).bodyWithoutRecovery()
+    let results = try await decodeOrUnwrap([MediaCardStatus].self, from: data)
+    guard results.count == queries.count else { throw APIError.invalidResponse("媒体状态响应数量不匹配") }
+    return results
   }
 
   private enum RequestOutcome {
@@ -1504,10 +1517,12 @@ class APIService: ObservableObject {
   /// v3.2.9 起调用方继续按需查找，低版本回退名称识别。
   /// 确认到的关系写进 `MediaMappingStore`（30 天、按服务器隔离）；只有“没查到”才短暂记在接口缓存里。
   /// 每条读取路径都先查确认关系、再查未命中缓存，GET 晚到的空结果不会盖掉已确认的关系。
+  /// `cacheOnly` 只读取本机确认关系，不发请求，也不重复发布映射通知。
   func fetchMediaMapping(
     identity: MediaIdentity,
     type: String,
-    season: Int? = nil
+    season: Int? = nil,
+    cacheOnly: Bool = false
   ) async throws -> MediaMapping? {
     guard supportsSharedMediaMapping,
       let query = mediaMappingLookupQuery(identity: identity, type: type, season: season)
@@ -1530,6 +1545,7 @@ class APIService: ObservableObject {
       return confirmed
     }
     try validateSessionSnapshot(snapshot)
+    guard !cacheOnly else { return nil }
     let missCache = sessionScope.mediaMappingCache
     let entry = try await credentialBoundValue(missCache, key: forwardKey) { [weak self] attempt in
       guard let self else { throw CancellationError() }
@@ -1549,15 +1565,8 @@ class APIService: ObservableObject {
       guard self.session.credentialID == credential else { throw CancellationError() }
       let mapping = try self.decodeOptionalOrUnwrap(MediaMapping.self, from: data)
       if let mapping {
-        let stored = await self.mediaMappingStore.record(
-          mapping,
-          source: query.source,
-          mediaID: query.mediaId,
-          mediaType: query.mediaType,
-          requestedSeason: query.season,
-          serverKey: serverKey)
-        Self.removeMediaMappingMisses(forForwardKey: forwardKey, in: missCache)
-        return .mapping(stored)
+        return await self.recordMapping(
+          mapping, for: query, forwardKey: forwardKey, serverKey: serverKey, cache: missCache, snapshot: snapshot)
       }
       // 这条请求在途时，另一条路径（GET / POST）可能刚确认了关系：返回未命中前复查一次，
       // 让当前调用方也直接用上，不必等下一次读取。会话校验仍由外层缓存负责。
@@ -1574,14 +1583,23 @@ class APIService: ObservableObject {
     }
   }
 
-  /// 确认关系写进 `MediaMappingStore` 后，清掉 GET、POST 两条未命中缓存。之后两条读取路径都会先命中确认关系。
-  /// `cache` 由调用方在发请求前取好：请求期间换了会话，只清发起请求那个会话的缓存。
-  private static func removeMediaMappingMisses(
-    forForwardKey forwardKey: String,
-    in cache: CoalescingCache<String, MediaMappingCacheEntry>
-  ) {
+  /// 两个读取入口确认关系后，清掉 GET、POST 未命中及本会话里可能已能匹配的卡片。
+  private func recordMapping(
+    _ mapping: MediaMapping, for query: MediaMappingLookupQuery, forwardKey: String, serverKey: String,
+    cache: CoalescingCache<String, MediaMappingCacheEntry>, snapshot: APIServiceSessionSnapshot
+  ) async -> MediaMappingCacheEntry {
+    let stored = await mediaMappingStore.record(
+      mapping, source: query.source, mediaID: query.mediaId, mediaType: query.mediaType,
+      requestedSeason: query.season, serverKey: serverKey)
     cache.removeCachedValue(forKey: forwardKey)
     cache.removeCachedValue(forKey: "match|" + forwardKey)
+    if isSessionUnchanged(from: snapshot), supportsMediaStatusMapping, MediaMapping.acceptsEcho(
+      stored, source: query.source, mediaID: query.mediaId, mediaType: query.mediaType, requestedSeason: query.season
+    ) {
+      sessionScope.mappingDidResolve(
+        identity: MediaIdentity(source: query.source, mediaId: query.mediaId), type: query.mediaType)
+    }
+    return .mapping(stored)
   }
 
   /// 条目能否按需查找：v3.2.9 起，且来源在后端有内置的 TMDB 转换、请求合法。
@@ -1639,15 +1657,8 @@ class APIService: ObservableObject {
       guard self.session.credentialID == credential else { throw CancellationError() }
       let mapping = try self.decodeOptionalOrUnwrap(MediaMapping.self, from: data)
       if let mapping {
-        let stored = await self.mediaMappingStore.record(
-          mapping,
-          source: query.source,
-          mediaID: query.mediaId,
-          mediaType: query.mediaType,
-          requestedSeason: query.season,
-          serverKey: serverKey)
-        Self.removeMediaMappingMisses(forForwardKey: forwardKey, in: missCache)
-        return .mapping(stored)
+        return await self.recordMapping(
+          mapping, for: query, forwardKey: forwardKey, serverKey: serverKey, cache: missCache, snapshot: snapshot)
       }
       if let confirmed = await self.mediaMappingStore.confirmedMapping(
         forwardKey: forwardKey, serverKey: serverKey)

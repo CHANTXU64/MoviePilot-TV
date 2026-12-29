@@ -211,6 +211,7 @@ final class HomeViewModelMediaServerLinkTests: XCTestCase {
   func testSupportsMediaLibraryDeepLinkKnownCapabilities() {
     XCTAssertTrue(HomeViewModel.supportsMediaLibraryDeepLink(serverType: .emby))
     XCTAssertTrue(HomeViewModel.supportsMediaLibraryDeepLink(serverType: .plex))
+    XCTAssertFalse(HomeViewModel.supportsMediaLibraryDeepLink(serverType: .local))
     XCTAssertTrue(HomeViewModel.supportsMediaLibraryDeepLink(serverType: nil))
     XCTAssertTrue(
       HomeViewModel.supportsMediaLibraryDeepLink(serverType: MediaServerType(rawValue: "future-type")))
