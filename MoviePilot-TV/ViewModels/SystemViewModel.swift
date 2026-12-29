@@ -321,29 +321,84 @@ class SystemViewModel: ObservableObject {
     case clearMemory
     /// 强制经 MoviePilot 中转。只在后端支持经 MoviePilot 播放时列出，所有账号都能看到。
     case moviePilotOnly
+    #if DEBUG || TESTING
+    case discScanDiagnostics, nativeVideoFrameDiagnostics
+    #endif
+  }
+
+  /// 「播放」设置页的分组。
+  struct PlaybackSettingSection: Equatable, Identifiable {
+    let title: String
+    let rows: [PlaybackSettingRow]
+    var id: String { title }
+  }
+
+  var playbackSettingSections: [PlaybackSettingSection] {
+    Self.playbackSettingSections(
+      availability: apiService.playbackAvailability, inAppPlaybackEnabled: inAppPlaybackEnabled)
   }
 
   var playbackSettingRows: [PlaybackSettingRow] {
-    Self.playbackSettingRows(
-      availability: apiService.playbackAvailability, inAppPlaybackEnabled: inAppPlaybackEnabled)
+    playbackSettingSections.flatMap(\.rows)
   }
 
   /// 当前账号的后端版本不满足要求时只有版本说明，开关打不开；开关关着时，「1080p 上采样」「无损环绕声」都不显示
   /// ——它们都只作用于应用内播放器，功能没启用时摆出来没有意义。
-  static func playbackSettingRows(
+  static func playbackSettingSections(
+    availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool
+  ) -> [PlaybackSettingSection] {
+    guard availability.isSupported else { return [.init(title: "播放", rows: [.versionRequirement])] }
+    guard inAppPlaybackEnabled else { return [.init(title: "播放", rows: [.inAppPlayback])] }
+    return [
+      .init(title: "播放", rows: [.inAppPlayback]),
+      .init(title: "画面", rows: [.upscalesFullHDVideo, .anime4K, .preferAtmos]),
+      .init(title: "声音", rows: [.losslessSurroundAudio]),
+      .init(title: "播放记忆", rows: [.clearMemory]),
+    ]
+  }
+
+  var playbackPreferenceSections: [PlaybackSettingSection] {
+    Self.playbackPreferenceSections(
+      availability: apiService.playbackAvailability, inAppPlaybackEnabled: inAppPlaybackEnabled)
+  }
+
+  /// 「播放偏好」设置页的分组。都只作用于应用内播放器，用不了应用内播放时为空，入口也不显示。
+  static func playbackPreferenceSections(
+    availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool
+  ) -> [PlaybackSettingSection] {
+    guard availability.isSupported, inAppPlaybackEnabled else { return [] }
+    return [
+      .init(title: "语言与字幕", rows: [.audioLanguage, .subtitleLanguage, .subtitleMode, .defaultTextStyle]),
+      .init(title: "片头片尾", rows: [.skip(.intro), .skip(.credits)]),
+    ]
+  }
+
+  var advancedSettingRows: [PlaybackSettingRow] {
+    Self.advancedSettingRows(
+      availability: apiService.playbackAvailability, inAppPlaybackEnabled: inAppPlaybackEnabled)
+  }
+
+  /// 「关于 > 高级」里和播放有关的行，用来排查播放问题。都只作用于应用内播放器，用不了应用内播放时为空。
+  static func advancedSettingRows(
     availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool
   ) -> [PlaybackSettingRow] {
-    guard availability.isSupported else { return [.versionRequirement] }
-    guard inAppPlaybackEnabled else { return [.inAppPlayback] }
-    var rows: [PlaybackSettingRow] = [
-      .inAppPlayback, .upscalesFullHDVideo, .anime4K, .preferAtmos, .losslessSurroundAudio,
-      .fastStart, .audioLanguage, .subtitleLanguage, .subtitleMode, .defaultTextStyle,
-      .skip(.intro), .skip(.credits), .clearMemory,
-    ]
+    guard availability.isSupported, inAppPlaybackEnabled else { return [] }
+    var rows: [PlaybackSettingRow] = [.fastStart]
     if availability.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
       rows.append(.moviePilotOnly)
     }
+    #if DEBUG || TESTING
+    rows += [.discScanDiagnostics, .nativeVideoFrameDiagnostics]
+    #endif
     return rows
+  }
+
+  static func playbackSettingRows(
+    availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool
+  ) -> [PlaybackSettingRow] {
+    playbackSettingSections(
+      availability: availability, inAppPlaybackEnabled: inAppPlaybackEnabled
+    ).flatMap(\.rows)
   }
 
   @Published private(set) var isCheckingBackendVersion = false

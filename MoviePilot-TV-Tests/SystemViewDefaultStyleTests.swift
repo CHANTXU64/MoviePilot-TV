@@ -4,31 +4,35 @@ import XCTest
 @testable import MoviePilot_TV
 
 final class SystemViewDefaultStyleTests: XCTestCase {
-  func testTopShelfSelectionHasIndependentRootSectionInSource() throws {
+  func testTopShelfSelectionHasIndependentRootEntryInSource() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/SystemView.swift")
     let start = try XCTUnwrap(source.range(of: "private var recommendationPage:"))
     let end = try XCTUnwrap(source.range(of: "private var topShelfSelectionOptions:"))
     let recommendationPage = source[start.lowerBound..<end.lowerBound]
     XCTAssertFalse(recommendationPage.contains("topShelfManager"))
     XCTAssertFalse(recommendationPage.contains("Picker("))
-    XCTAssertTrue(source.contains("section(\"Apple TV 主屏\")"))
-    XCTAssertTrue(source.contains("\"主屏显示内容\""))
+    XCTAssertTrue(source.contains("section(\"主屏显示内容\")"))
     let rootStart = try XCTUnwrap(source.range(of: "private var rootPage:"))
-    let rootEnd = try XCTUnwrap(source.range(of: "private var connectionPage:"))
-    XCTAssertTrue(source[rootStart.lowerBound..<rootEnd.lowerBound].contains("topShelfSettings"))
+    let rootEnd = try XCTUnwrap(source.range(of: "private var displayAndPagesPage:"))
+    let rootPage = source[rootStart.lowerBound..<rootEnd.lowerBound]
+    XCTAssertTrue(rootPage.contains("if canConfigureTopShelf"))
+    XCTAssertTrue(rootPage.contains("\"Apple TV 主屏\""))
+    XCTAssertTrue(rootPage.contains("push(.topShelfSelection)"))
   }
 
-  func testTopShelfSettingsLeadsRootSettingsSectionsInSource() throws {
+  func testTopShelfSettingsLeadsFeatureEntriesOnRootPageInSource() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/SystemView.swift")
     let rootStart = try XCTUnwrap(source.range(of: "private var rootPage:"))
-    let rootEnd = try XCTUnwrap(source.range(of: "private var connectionPage:"))
+    let rootEnd = try XCTUnwrap(source.range(of: "private var displayAndPagesPage:"))
     let rootPage = source[rootStart.lowerBound..<rootEnd.lowerBound]
-    let topShelf = try XCTUnwrap(rootPage.range(of: "topShelfSettings"))
-    let subscriptions = try XCTUnwrap(rootPage.range(of: "if canConfigureSubscriptions"))
-    let recommendation = try XCTUnwrap(rootPage.range(of: "section(\"推荐页\")"))
+    let topShelf = try XCTUnwrap(rootPage.range(of: "push(.topShelfSelection)"))
+    let playback = try XCTUnwrap(rootPage.range(of: "push(.playback)"))
+    let displayAndPages = try XCTUnwrap(rootPage.range(of: "push(.displayAndPages)"))
+    let search = try XCTUnwrap(rootPage.range(of: "push(.search)"))
 
-    XCTAssertLessThan(topShelf.lowerBound, subscriptions.lowerBound)
-    XCTAssertLessThan(topShelf.lowerBound, recommendation.lowerBound)
+    XCTAssertLessThan(topShelf.lowerBound, playback.lowerBound)
+    XCTAssertLessThan(topShelf.lowerBound, displayAndPages.lowerBound)
+    XCTAssertLessThan(topShelf.lowerBound, search.lowerBound)
   }
 
   func testSystemViewDoesNotUsePrivateSettingsImplementation() throws {
@@ -102,8 +106,8 @@ final class SystemViewDefaultStyleTests: XCTestCase {
   func testSystemViewKeepsConnectionAppInfoAndChangelogEntryPoints() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/SystemView.swift")
 
-    XCTAssertTrue(source.contains("\"连接与APP信息\""))
-    XCTAssertTrue(source.contains("\"连接\""))
+    XCTAssertTrue(source.contains("push(.connection)"))
+    XCTAssertTrue(source.contains("push(.about)"))
     XCTAssertTrue(source.contains("\"APP 信息\""))
     XCTAssertTrue(source.contains("\"版本更新历史\""))
     XCTAssertTrue(source.contains("row(\"版本更新历史\", showsDisclosure: true)"))
@@ -151,7 +155,13 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(
       containsTokensInOrder(
         systemSource,
-        ["case .mediaSourceSelection:", "if canConfigureRecommendations {"]
+        ["case .search:", "if canConfigureSearchPage {"]
+      )
+    )
+    XCTAssertTrue(
+      containsTokensInOrder(
+        systemSource,
+        ["case .mediaSourceSelection:", "if apiService.accessPolicy.canSearchMedia {"]
       )
     )
     XCTAssertTrue(
@@ -160,17 +170,14 @@ final class SystemViewDefaultStyleTests: XCTestCase {
         ["case .siteSelection:", "if canConfigureSearch {"]
       )
     )
+    // 聚合搜索、资源搜索、字幕搜索、搜索记录在搜索页里的先后顺序。
+    let searchStart = try XCTUnwrap(systemSource.range(of: "private var searchPage:"))
+    let searchEnd = try XCTUnwrap(systemSource.range(of: "private var aboutPage:"))
+    let searchPage = String(systemSource[searchStart.lowerBound..<searchEnd.lowerBound])
     XCTAssertTrue(
       containsTokensInOrder(
-        systemSource,
-        ["if canConfigureRecommendations {", "section(\"聚合搜索\")"]
-      )
-    )
-    // 搜索页、资源搜索、字幕搜索三个分区在设置页里的先后顺序。
-    XCTAssertTrue(
-      containsTokensInOrder(
-        systemSource,
-        ["section(\"聚合搜索\")", "section(\"资源搜索\")", "section(\"字幕搜索\")"]
+        searchPage,
+        ["section(\"聚合搜索\")", "section(\"资源搜索\")", "section(\"字幕搜索\")", "section(\"搜索记录\")"]
       )
     )
     // 搜索类型放进系统范围栏，提示文字与操作行都跟当前标签走；页面不再提供来源选择。
@@ -273,16 +280,21 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertEqual(emptyStateMatches.count - 1, 1)
   }
 
-  func testSystemViewExposesLogViewerAtBottomOfRootPageInSource() throws {
+  func testSystemViewExposesLogViewerAtBottomOfAboutPageInSource() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/SystemView.swift")
     let rootStart = try XCTUnwrap(source.range(of: "private var rootPage:"))
-    let rootEnd = try XCTUnwrap(source.range(of: "private var connectionPage:"))
+    let rootEnd = try XCTUnwrap(source.range(of: "private var displayAndPagesPage:"))
     let rootPage = source[rootStart.lowerBound..<rootEnd.lowerBound]
+    let aboutStart = try XCTUnwrap(source.range(of: "private var aboutPage:"))
+    let aboutEnd = try XCTUnwrap(source.range(of: "private var connectionPage:"))
+    let aboutPage = source[aboutStart.lowerBound..<aboutEnd.lowerBound]
 
     XCTAssertFalse(rootPage.contains("section(\"诊断\")"))
-    XCTAssertTrue(rootPage.contains("section(accountBook?.currentAccount == nil ? \"连接与APP信息\" : \"关于\")"))
-    XCTAssertTrue(rootPage.contains("\"查看日志\""))
-    XCTAssertTrue(rootPage.contains("push(.logs)"))
+    XCTAssertFalse(aboutPage.contains("section(\"诊断\")"))
+    XCTAssertTrue(rootPage.contains("push(.about)"))
+    XCTAssertTrue(aboutPage.contains("section(\"关于\")"))
+    XCTAssertTrue(aboutPage.contains("\"查看日志\""))
+    XCTAssertTrue(aboutPage.contains("push(.logs)"))
     XCTAssertTrue(source.contains("if page == .logs"))
     XCTAssertNotNil(source.range(of: "LogViewerView("))
     XCTAssertTrue(source.contains("viewModel: logViewerViewModel"))
@@ -298,14 +310,211 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertFalse(source.contains("isPresentingLogDetail"))
     XCTAssertFalse(source.contains("case logEntry"))
     XCTAssertNil(source.range(of: "equals: .logEntry"))
-    XCTAssertNotNil(source.range(of: "target = .logRecording"))
     XCTAssertTrue(source.contains("case logRecording"))
 
-    let section = try XCTUnwrap(rootPage.range(of: "\"连接与APP信息\""))
-    let changelog = try XCTUnwrap(rootPage.range(of: "push(.changelog)"))
-    let logs = try XCTUnwrap(rootPage.range(of: "push(.logs)"))
+    let section = try XCTUnwrap(aboutPage.range(of: "section(\"关于\")"))
+    let changelog = try XCTUnwrap(aboutPage.range(of: "push(.changelog)"))
+    let logs = try XCTUnwrap(aboutPage.range(of: "push(.logs)"))
     XCTAssertLessThan(section.lowerBound, changelog.lowerBound)
     XCTAssertLessThan(changelog.lowerBound, logs.lowerBound)
+  }
+
+  @MainActor
+  func testSettingsNavigationFirstFocusRespectsPermissions() {
+    let full = SystemSettingsAvailability(
+      hasCurrentAccount: true,
+      canConfigureTopShelf: true,
+      canConfigureMediaLibraries: true,
+      canConfigureLibraryRecognition: true,
+      canConfigureRecommendations: true,
+      canConfigureExplore: true,
+      canViewDetails: true,
+      canSearchMedia: true,
+      canConfigureSearch: true,
+      canConfigureCustomFilters: true,
+      canConfigureSearchHistory: true,
+      canConfigureSubscriptions: true,
+      canConfigureEpisodeTrial: true,
+      hasPlaybackPreferences: true
+    )
+
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .root, availability: full), .accounts)
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .displayAndPages, availability: full), .mediaLibraries)
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .detail, availability: full), .defaultOpenTMDBDetail)
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .search, availability: full), .mediaSourceSelection)
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .about, availability: full), .appInfo)
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .playback, availability: full), .inAppPlayback)
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .logs, availability: full), .logRecording)
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .advanced, availability: full), .memoryOptimization)
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .playbackPreferences, availability: full), .audioLanguage)
+
+    var narrowed = full
+    narrowed.hasCurrentAccount = false
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .root, availability: narrowed), .connection)
+
+    narrowed.canConfigureMediaLibraries = false
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .displayAndPages, availability: narrowed), .autoRecognizeLibraryItems)
+    narrowed.canConfigureLibraryRecognition = false
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .displayAndPages, availability: narrowed), .recommendation)
+    narrowed.canConfigureRecommendations = false
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .displayAndPages, availability: narrowed), .exploreContent)
+    // 主屏、详情页和聚合搜索都跟着探索权限走，要一起关。
+    narrowed.canConfigureExplore = false
+    narrowed.canConfigureTopShelf = false
+    narrowed.canViewDetails = false
+    narrowed.canSearchMedia = false
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .displayAndPages, availability: narrowed), .focusEmphasis)
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .search, availability: narrowed), .siteSelection)
+    narrowed.canConfigureSearch = false
+    narrowed.canConfigureCustomFilters = false
+    narrowed.canConfigureSearchHistory = false
+    // 只有订阅权限的账号没有搜索项，也要能进这一页改订阅设置。
+    XCTAssertTrue(narrowed.canConfigureSearchPage)
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .search, availability: narrowed), .autoSearch)
+    XCTAssertEqual(
+      SystemSettingsNavigation.focusAfterPop(from: .search, to: .root, availability: narrowed), .searchSettings)
+    narrowed.canConfigureSubscriptions = false
+    narrowed.canConfigureEpisodeTrial = false
+    XCTAssertFalse(narrowed.canConfigureSearchPage)
+  }
+
+  @MainActor
+  func testSettingsNavigationFocusAfterPopRestoresEntryOrFallsBack() {
+    let full = SystemSettingsAvailability(
+      hasCurrentAccount: true,
+      canConfigureTopShelf: true,
+      canConfigureMediaLibraries: true,
+      canConfigureLibraryRecognition: true,
+      canConfigureRecommendations: true,
+      canConfigureExplore: true,
+      canViewDetails: true,
+      canSearchMedia: true,
+      canConfigureSearch: true,
+      canConfigureCustomFilters: true,
+      canConfigureSearchHistory: true,
+      canConfigureSubscriptions: true,
+      canConfigureEpisodeTrial: true,
+      hasPlaybackPreferences: true
+    )
+
+    // 一级分类页返回首页，焦点回到对应入口。
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .accounts, to: .root, availability: full), .accounts)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .topShelfSelection, to: .root, availability: full), .topShelfRecommendation)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .playback, to: .root, availability: full), .playbackSettings)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .displayAndPages, to: .root, availability: full), .displayAndPages)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .detail, to: .root, availability: full), .detailSettings)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .search, to: .root, availability: full), .searchSettings)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .playbackPreferences, to: .root, availability: full), .playbackPreferences)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .about, to: .root, availability: full), .about)
+
+    // 三级页返回二级分类页，焦点回到进入它的那一行。
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .mediaLibraries, to: .displayAndPages, availability: full), .mediaLibraries)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .recommendation, to: .displayAndPages, availability: full), .recommendation)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .exploreContent, to: .displayAndPages, availability: full), .exploreContent)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .mediaSourceSelection, to: .search, availability: full), .mediaSourceSelection)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .siteSelection, to: .search, availability: full), .siteSelection)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .subtitleSiteSelection, to: .search, availability: full), .subtitleSiteSelection)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .hardFilter, to: .search, availability: full), .hardFilter)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .softFilter, to: .search, availability: full), .softFilter)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .changelog, to: .about, availability: full), .changelog)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .licenses, to: .about, availability: full), .licenses)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .logs, to: .about, availability: full), .logs)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .advanced, to: .about, availability: full), .advanced)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .memoryOptimization, to: .advanced, availability: full), .memoryOptimization)
+
+    // 权限或账号状态变化后返回，不能停在已经消失的行。
+    var revoked = full
+    revoked.canConfigureMediaLibraries = false
+    XCTAssertEqual(
+      SystemSettingsNavigation.focusAfterPop(from: .mediaLibraries, to: .displayAndPages, availability: revoked),
+      .autoRecognizeLibraryItems)
+    revoked.hasPlaybackPreferences = false
+    XCTAssertEqual(
+      SystemSettingsNavigation.focusAfterPop(from: .playbackPreferences, to: .root, availability: revoked), .playbackSettings)
+    revoked.canConfigureCustomFilters = false
+    XCTAssertEqual(
+      SystemSettingsNavigation.focusAfterPop(from: .hardFilter, to: .search, availability: revoked),
+      .mediaSourceSelection)
+    revoked.canConfigureLibraryRecognition = false
+    revoked.canConfigureExplore = false
+    revoked.canConfigureTopShelf = false
+    revoked.canViewDetails = false
+    revoked.canSearchMedia = false
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .detail, to: .root, availability: revoked), .accounts)
+    XCTAssertEqual(
+      SystemSettingsNavigation.focusAfterPop(from: .connection, to: .root, availability: full),
+      .accounts)
+  }
+
+  @MainActor
+  func testSettingsNavigationPendingRouteAndSummariesRespectPermissions() {
+    let full = SystemSettingsAvailability(
+      hasCurrentAccount: true,
+      canConfigureTopShelf: true,
+      canConfigureMediaLibraries: true,
+      canConfigureLibraryRecognition: true,
+      canConfigureRecommendations: true,
+      canConfigureExplore: true,
+      canViewDetails: true,
+      canSearchMedia: true,
+      canConfigureSearch: true,
+      canConfigureCustomFilters: true,
+      canConfigureSearchHistory: true,
+      canConfigureSubscriptions: true,
+      canConfigureEpisodeTrial: true,
+      hasPlaybackPreferences: true
+    )
+
+    XCTAssertEqual(
+      SystemSettingsNavigation.pendingRoute(for: .recommendation, availability: full),
+      [.displayAndPages, .recommendation])
+    XCTAssertEqual(
+      SystemSettingsNavigation.pendingRoute(for: .exploreContent, availability: full),
+      [.displayAndPages, .exploreContent])
+    XCTAssertNil(SystemSettingsNavigation.pendingRoute(for: .playback, availability: full))
+
+    XCTAssertEqual(
+      SystemSettingsNavigation.rootCategorySummary(for: .displayAndPages, availability: full),
+      "媒体库、推荐、探索和聚焦增强显示。")
+    XCTAssertEqual(
+      SystemSettingsNavigation.rootCategorySummary(for: .detailSettings, availability: full),
+      "TMDB 详情、单季订阅、豆瓣短评和豆瓣推荐。")
+    XCTAssertEqual(
+      SystemSettingsNavigation.rootCategorySummary(for: .searchSettings, availability: full),
+      "默认来源、搜索站点、过滤规则、新增订阅后立即搜索、试看订阅规则和搜索记录。")
+    XCTAssertEqual(
+      SystemSettingsNavigation.rootCategorySummary(for: .about, availability: full),
+      "APP 信息、版本更新历史、第三方软件许可、日志和高级选项。")
+
+    var minimal = SystemSettingsAvailability(
+      hasCurrentAccount: true,
+      canConfigureTopShelf: false,
+      canConfigureMediaLibraries: false,
+      canConfigureLibraryRecognition: false,
+      canConfigureRecommendations: false,
+      canConfigureExplore: false,
+      canViewDetails: false,
+      canSearchMedia: false,
+      canConfigureSearch: false,
+      canConfigureCustomFilters: false,
+      canConfigureSearchHistory: false,
+      canConfigureSubscriptions: true,
+      canConfigureEpisodeTrial: false,
+      hasPlaybackPreferences: false
+    )
+    XCTAssertNil(SystemSettingsNavigation.pendingRoute(for: .recommendation, availability: minimal))
+    XCTAssertNil(SystemSettingsNavigation.pendingRoute(for: .exploreContent, availability: minimal))
+    XCTAssertEqual(
+      SystemSettingsNavigation.rootCategorySummary(for: .displayAndPages, availability: minimal),
+      "聚焦增强显示。")
+    XCTAssertEqual(
+      SystemSettingsNavigation.rootCategorySummary(for: .about, availability: minimal),
+      "APP 信息、版本更新历史、第三方软件许可、日志和高级选项。")
+    XCTAssertEqual(
+      SystemSettingsNavigation.rootCategorySummary(for: .searchSettings, availability: minimal),
+      "新增订阅后立即搜索。")
+    minimal.canConfigureSubscriptions = false
+    XCTAssertNil(SystemSettingsNavigation.rootCategorySummary(for: .searchSettings, availability: minimal))
   }
 
   func testAppBootstrapsPersistentLoggingOutsideTestsInSource() throws {
@@ -366,7 +575,12 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     }
     XCTAssertEqual(artwork(.accounts, .addAccount, currentAccountID: nil), .logo)
 
-    XCTAssertEqual(artwork(.playback, .audioLanguage, currentAccountID: current), .logo)
+    XCTAssertEqual(artwork(.playbackPreferences, .audioLanguage, currentAccountID: current), .logo)
+    XCTAssertEqual(artwork(.displayAndPages, .focusEmphasis, currentAccountID: current), .logo)
+    XCTAssertEqual(artwork(.detail, .preloadTMDBDetails, currentAccountID: current), .logo)
+    XCTAssertEqual(artwork(.search, .siteSelection, currentAccountID: current), .logo)
+    XCTAssertEqual(artwork(.search, .autoSearch, currentAccountID: current), .logo)
+    XCTAssertEqual(artwork(.about, .appInfo, currentAccountID: current), .logo)
   }
 
   func testPreviewKeepsSettingsListAtOriginalLeadingPosition() throws {

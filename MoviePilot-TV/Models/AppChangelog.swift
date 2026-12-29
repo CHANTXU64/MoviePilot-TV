@@ -594,6 +594,6 @@ nonisolated enum AppChangelog {
 
   static func updateNoticeMessage(for entry: AppChangelogEntry) -> String {
     let highlights = entry.highlights.map { "• \($0)" }.joined(separator: "\n")
-    return "\(highlights)\n\n完整更新日志请前往“设置 > 版本更新历史”查看。"
+    return "\(highlights)\n\n完整更新日志请前往“设置 > 关于 > 版本更新历史”查看。"
   }
 }

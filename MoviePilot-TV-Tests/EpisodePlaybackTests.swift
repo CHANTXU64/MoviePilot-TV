@@ -356,37 +356,49 @@ final class EpisodePlaybackModelTests: XCTestCase {
     let old = playback(BackendVersion("v3.3.1"), admin: false)
     XCTAssertEqual(SystemViewModel.playbackSettingRows(availability: old, inAppPlaybackEnabled: true), [.versionRequirement])
     XCTAssertEqual(old.versionRequirementText(rawVersion: nil).summary, "需要 v3.3.2")
-    let current = playback(BackendVersion("v3.3.2").pending, admin: false)
-    let commonRows: [SystemViewModel.PlaybackSettingRow] = [
-      .inAppPlayback, .upscalesFullHDVideo, .anime4K, .preferAtmos, .losslessSurroundAudio,
-        .fastStart, .audioLanguage, .subtitleLanguage,
-      .subtitleMode, .defaultTextStyle, .skip(.intro), .skip(.credits),
-      .clearMemory,
+    let sections: [SystemViewModel.PlaybackSettingSection] = [
+      .init(title: "播放", rows: [.inAppPlayback]),
+      .init(title: "画面", rows: [.upscalesFullHDVideo, .anime4K, .preferAtmos]),
+      .init(title: "声音", rows: [.losslessSurroundAudio]),
+      .init(title: "播放记忆", rows: [.clearMemory]),
     ]
+    let preferences: [SystemViewModel.PlaybackSettingSection] = [
+      .init(title: "语言与字幕", rows: [.audioLanguage, .subtitleLanguage, .subtitleMode, .defaultTextStyle]),
+      .init(title: "片头片尾", rows: [.skip(.intro), .skip(.credits)]),
+    ]
+    XCTAssertEqual(SystemViewModel.playbackPreferenceSections(availability: old, inAppPlaybackEnabled: true), [])
+    let diagnostics: [SystemViewModel.PlaybackSettingRow] = [.discScanDiagnostics, .nativeVideoFrameDiagnostics]
+    XCTAssertEqual(SystemViewModel.advancedSettingRows(availability: old, inAppPlaybackEnabled: true), [])
     for admin in [true, false] {
       let account = playback(BackendVersion("v3.3.2").pending, admin: admin)
       XCTAssertEqual(
-        SystemViewModel.playbackSettingRows(availability: account, inAppPlaybackEnabled: true),
-        commonRows + [.moviePilotOnly], "支持经 MoviePilot 播放时所有账号都能看到开发者开关")
+        SystemViewModel.playbackSettingSections(availability: account, inAppPlaybackEnabled: true), sections)
+      XCTAssertEqual(
+        SystemViewModel.playbackPreferenceSections(availability: account, inAppPlaybackEnabled: true), preferences)
+      XCTAssertEqual(
+        SystemViewModel.playbackPreferenceSections(availability: account, inAppPlaybackEnabled: false), [],
+        "关掉应用内播放后播放偏好都不起作用，入口也不显示")
+      XCTAssertEqual(
+        SystemViewModel.advancedSettingRows(availability: account, inAppPlaybackEnabled: true),
+        [.fastStart, .moviePilotOnly] + diagnostics,
+        "支持经 MoviePilot 播放时所有账号都能看到「只使用 MoviePilot 播放」")
       XCTAssertEqual(
         SystemViewModel.playbackSettingRows(availability: account, inAppPlaybackEnabled: false), [.inAppPlayback])
+      XCTAssertEqual(
+        SystemViewModel.advancedSettingRows(availability: account, inAppPlaybackEnabled: false), [],
+        "关掉应用内播放后，高级里和播放有关的选项都不起作用")
     }
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(availability: current, inAppPlaybackEnabled: true).last, .moviePilotOnly)
-    XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.3.1")), inAppPlaybackEnabled: true),
-      commonRows, "管理员直连可用但后端不支持经 MoviePilot 播放时不显示开发者开关")
+      SystemViewModel.advancedSettingRows(availability: playback(BackendVersion("v3.3.1")), inAppPlaybackEnabled: true),
+      [.fastStart] + diagnostics, "管理员直连可用但后端不支持经 MoviePilot 播放时不显示「只使用 MoviePilot 播放」")
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.5")), inAppPlaybackEnabled: true), [.versionRequirement],
       "旧后端只有版本说明，开关打不开")
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(availability: playback(BackendVersion(nil)), inAppPlaybackEnabled: true), [.versionRequirement])
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: true),
-      [.inAppPlayback, .upscalesFullHDVideo, .anime4K, .preferAtmos, .losslessSurroundAudio,
-        .fastStart, .audioLanguage, .subtitleLanguage,
-        .subtitleMode, .defaultTextStyle, .skip(.intro), .skip(.credits),
-        .clearMemory])
+      SystemViewModel.playbackSettingSections(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: true),
+      sections)
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: false),
       [.inAppPlayback],
