@@ -212,16 +212,6 @@ private struct LibraryOverviewCard: View {
   let storage: Storage?
   let unavailableValueText: String
 
-  /// 平时用白色，快满时才变色提醒。
-  private var storageTint: Color {
-    guard let ratio = StatusDashboardMetrics.storageRatio(for: storage) else { return .secondary }
-    switch StatusDashboardMetrics.storageSeverity(for: ratio) {
-    case .normal: return .primary
-    case .warning: return .orange
-    case .critical: return .red
-    }
-  }
-
   var body: some View {
     OverviewCard {
       count(
@@ -234,18 +224,7 @@ private struct LibraryOverviewCard: View {
         "剧集", AppSymbol.episodes, statistic.map { StatusView.episodeCountText($0.episode_count) },
         isAvailable: statistic?.episode_count != nil)
     } secondLine: {
-      Text("存储")
-        .foregroundStyle(.secondary)
-      StatusProgressBar(
-        fraction: StatusDashboardMetrics.storageRatio(for: storage) ?? 0,
-        tint: storageTint,
-        height: 8
-      )
-      Text(storage.map {
-        "\(Int64($0.used_storage).formattedBytes()) / \(Int64($0.total_storage).formattedBytes())"
-      } ?? unavailableValueText)
-        .foregroundStyle(storage != nil ? .primary : .secondary)
-        .fixedSize()
+      StorageOverviewRow(storage: storage, unavailableValueText: unavailableValueText)
     }
   }
 
@@ -256,6 +235,51 @@ private struct LibraryOverviewCard: View {
       OverviewTitle(title: title, symbol: symbol)
     }
     .frame(maxWidth: .infinity, alignment: .leading)
+  }
+}
+
+struct StorageOverviewRow: View {
+  let ratio: Double?
+  let capacityText: String
+
+  init(storage: Storage?, unavailableValueText: String) {
+    ratio = StatusDashboardMetrics.storageRatio(for: storage)
+    if let storage, ratio != nil {
+      capacityText = "\(Int64(storage.used_storage).formattedBytes()) / \(Int64(storage.total_storage).formattedBytes())"
+    } else {
+      capacityText = unavailableValueText
+    }
+  }
+
+  var voiceOverValue: String {
+    guard let ratio else { return capacityText }
+    return "\(capacityText)，已用 \(Int((ratio * 100).rounded()))%"
+  }
+
+  var body: some View {
+    HStack(spacing: 16) {
+      Text("存储")
+        .foregroundStyle(.secondary)
+      if let ratio {
+        StatusProgressBar(fraction: ratio, tint: storageTint(for: ratio), height: 8)
+      } else {
+        Spacer(minLength: 0)
+      }
+      Text(capacityText)
+        .foregroundStyle(ratio != nil ? .primary : .secondary)
+        .fixedSize()
+    }
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel("存储")
+    .accessibilityValue(voiceOverValue)
+  }
+
+  private func storageTint(for ratio: Double) -> Color {
+    switch StatusDashboardMetrics.storageSeverity(for: ratio) {
+    case .normal: return .primary
+    case .warning: return .orange
+    case .critical: return .red
+    }
   }
 }
 
