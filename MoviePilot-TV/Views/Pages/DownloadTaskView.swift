@@ -1,5 +1,21 @@
 import SwiftUI
 
+/// 下载任务行的纯展示计算：进度条比例与百分比文案，抽成纯逻辑便于边界校验。
+nonisolated enum DownloadTaskRowMetrics {
+  /// 底部进度条的比例（0...1）；无进度或 <= 0 时返回 nil（不画进度条）。
+  static func progressFraction(_ progress: Double?) -> Double? {
+    guard let progress, progress > 0 else { return nil }
+    return min(1, progress / 100.0)
+  }
+
+  /// 右上角进度百分比文案；未提供进度时返回 nil，避免未知显示成 0%。
+  /// 与 Web 一样向下取整，没下完不会显示成 100%。
+  static func progressText(_ progress: Double?) -> String? {
+    guard let progress else { return nil }
+    return "\(Int(min(100, max(0, progress)).rounded(.down)))%"
+  }
+}
+
 struct DownloadTaskView: View {
   private let isSelected: Bool
   /// 焦点回到本区标题行时通知外层把页面滚回顶部（顶部锚点在 `StatusView`）。
@@ -26,12 +42,21 @@ struct DownloadTaskView: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 20) {
-      HStack {
-        Text("下载任务")
-          .font(.body)
-          .bold()
-          .foregroundStyle(.secondary)
-          .padding(.leading, 8)
+      HStack(spacing: 16) {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+          Text("下载任务")
+            .bold()
+            .accessibilityAddTraits(.isHeader)
+
+          if !viewModel.downloadsPermissionDenied && viewModel.canOperateDownloads {
+            Text(viewModel.downloads.count, format: .number.grouping(.never))
+              .monospacedDigit()
+              .accessibilityLabel("\(viewModel.downloads.count) 个任务")
+          }
+        }
+        .font(.callout)
+        .foregroundStyle(.secondary)
+        .padding(.leading, 8)
 
         Spacer()
 
@@ -60,37 +85,25 @@ struct DownloadTaskView: View {
       if isExpanded {
         if viewModel.canOperateDownloads, let notice = viewModel.downloadScopeNotice {
           Text(notice)
-            .font(.callout)
+            .font(.caption)
             .foregroundStyle(.secondary)
             .padding(.leading, 8)
         }
         if viewModel.downloadsPermissionDenied {
-          Text("当前账号无下载管理权限\n请联系管理员在 MoviePilot 后台开启")
-            .foregroundColor(.secondary)
-            .multilineTextAlignment(.center)
-            .padding()
-            .frame(maxWidth: .infinity, alignment: .center)
+          StatusNoticeCard(
+            message: "当前账号无下载管理权限，请联系管理员在 MoviePilot 后台开启。",
+            symbol: AppSymbol.warning
+          )
         } else if viewModel.downloads.isEmpty, let reason = viewModel.clientsLoadError {
-          Text(reason)
-            .foregroundColor(.secondary)
-            .padding()
-            .frame(maxWidth: .infinity, alignment: .center)
+          StatusNoticeCard(message: reason, symbol: AppSymbol.warning)
         } else if viewModel.pendingLoadState == .loading {
           // 当前下载器还没拿到结果：不显示上一个下载器的任务。
           FirstLoadIndicator(minHeight: nil)
             .padding()
         } else if viewModel.pendingLoadState == .failed, let reason = viewModel.downloadsLoadError {
-          Text(reason)
-            .foregroundColor(.secondary)
-            .padding()
-            .frame(maxWidth: .infinity, alignment: .center)
-        } else if viewModel.downloads.isEmpty {
-          Text(viewModel.downloadScopeNotice == nil ? "暂无下载任务" : "当前账号暂无下载任务")
-            .foregroundColor(.secondary)
-            .padding()
-            .frame(maxWidth: .infinity, alignment: .center)
-        } else {
-          LazyVStack(spacing: 15) {
+          StatusNoticeCard(message: reason, symbol: AppSymbol.warning)
+        } else if !viewModel.downloads.isEmpty {
+          LazyVStack(spacing: 16) {
             ForEach(viewModel.downloads) { item in
               DownloadTaskRow(
                 item: item,
@@ -100,6 +113,9 @@ struct DownloadTaskView: View {
               .disabled(!viewModel.canOperateDownloads)
             }
           }
+        } else if !viewModel.canOperateDownloads {
+          // 有下载器时标题旁的 0 已经说明没有任务；没有下载器时标题旁没有数字，才需要这句话。
+          StatusNoticeCard(message: "暂无下载任务", symbol: AppSymbol.empty)
         }
       }
     }
@@ -161,7 +177,7 @@ struct DownloadTaskView: View {
   }
 }
 
-/// 显示一个下载任务（种子）的行视图，包含封面、信息、进度和可交互的操作按钮。
+/// 显示一个下载任务（种子）的行视图，包含信息、进度和可交互的操作按钮。
 private struct DownloadTaskRow: View {
   @EnvironmentObject private var apiService: APIService
   @ObservedObject var item: DownloadingInfo
@@ -233,47 +249,66 @@ private struct DownloadTaskRow: View {
   }
 
   var body: some View {
+    let state = DownloadState(stateString: item.state)
+    let title = item.media?.title ?? item.name ?? "未知任务"
+    let torrentTitle = trimmedNonEmpty([item.title]).flatMap { $0 == title ? nil : $0 }
+    let progressText = DownloadTaskRowMetrics.progressText(item.progress)
+
     ActionRow(
       actions: actionDescriptors
     ) { isFocused in
       // MARK: - 主内容
-      VStack(alignment: .leading, spacing: 10) {
-        // 标题对齐 Vue: media.title || name
-        let title = item.media?.title ?? item.name ?? "未知任务"
+      // 行激活后底板变亮，次要文字跟着调亮，保持看得清。
+      let secondary = isFocused ? Color.primary.opacity(0.8) : Color.secondary
 
-        HStack(spacing: 20) {
+      VStack(alignment: .leading, spacing: 10) {
+        HStack(spacing: 16) {
           Text(title)
-            .foregroundColor(isFocused ? .primary : .primary.opacity(0.6))
+            .font(.headline)
+            .foregroundStyle(isFocused ? Color.primary : Color.primary.opacity(0.9))
+            .lineLimit(1)
+
           if let seasonEpisode = item.seasonEpisodeDisplay {
-            Text(seasonEpisode)
-              .foregroundColor(.secondary)
+            TorrentCardTag(text: seasonEpisode)
+              .font(.caption)
+              .foregroundStyle(secondary)
+              .fixedSize()
+          }
+
+          Spacer(minLength: 16)
+
+          if let progressText {
+            Text(progressText)
+              .font(.callout.bold())
+              .monospacedDigit()
+              .fixedSize()
           }
         }
-        .font(.headline)
-        .lineLimit(1)
 
-        Text(item.title ?? " ")
-          .font(.caption)
-          .foregroundColor(.secondary)
-          .lineLimit(1)
+        if let torrentTitle {
+          Text(torrentTitle)
+            .font(.caption)
+            .foregroundStyle(secondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+        }
 
         HStack(spacing: 20) {
-          StateBadge(stateString: item.state)
-          Text(downloadStatsText)
-            .font(.caption)
-            .lineLimit(1)
-            .foregroundColor(.secondary)
+          StatusBadge(text: state.displayText, color: state.color, isRowFocused: isFocused)
+          statsBar
+            .foregroundStyle(secondary)
         }
       }
-      .padding()
+      .padding(.horizontal, Self.horizontalPadding)
+      .padding(.top, 20)
+      .padding(.bottom, 32)
       .frame(maxWidth: .infinity, alignment: .topLeading)
     } progressBar: {
-      // MARK: - 进度条
-      if let progress = item.progress, progress > 0 {
-        ProgressView(value: progress, total: 100)
-          .progressViewStyle(.linear)
-          .tint(.green)
-          .padding(.bottom, -7)  // 微调使进度条紧贴底部
+      // 离底边留出距离，不会被「聚焦增强显示」的白边盖住。
+      if let fraction = DownloadTaskRowMetrics.progressFraction(item.progress) {
+        StatusProgressBar(fraction: fraction, tint: state.color, height: 5)
+          .padding(.horizontal, Self.horizontalPadding)
+          .padding(.bottom, 14)
       }
     }
     .onReceive(apiService.navigationResets) { _ in showingDeleteConfirm = false }
@@ -291,26 +326,32 @@ private struct DownloadTaskRow: View {
     }
   }
 
-  /// 格式化用于显示的下载统计信息文本。
-  private var downloadStatsText: String {
-    // 格式: {size} ↑ {upspeed}/s ↓ {dlspeed}/s {left_time}
-    var parts: [String] = []
+  private static let horizontalPadding: CGFloat = 26
 
-    if let size = item.size {
-      parts.append(size.formattedBytes())
+  private var statsBar: some View {
+    let timeLeft = trimmedNonEmpty([item.left_time]).flatMap { $0.contains("∞") ? nil : $0 }
+    let downloadSpeed = "\(item.dlspeed ?? "0B")/s"
+    let uploadSpeed = "\(item.upspeed ?? "0B")/s"
+
+    return HStack(spacing: 20) {
+      if let size = item.size {
+        Text(size.formattedBytes())
+      }
+      Text("↓ \(downloadSpeed)")
+        .accessibilityLabel("下载 \(downloadSpeed)")
+      Text("↑ \(uploadSpeed)")
+        .accessibilityLabel("上传 \(uploadSpeed)")
+      if let timeLeft {
+        Text("剩余 \(timeLeft)")
+      }
     }
-    parts.append("↑ \((item.upspeed ?? "0B"))/s")
-    parts.append("↓ \((item.dlspeed ?? "0B"))/s")
-
-    if let timeLeft = item.left_time, !timeLeft.contains("∞") {
-      parts.append(timeLeft)
-    }
-
-    return parts.joined(separator: "   ")
+    .font(.caption)
+    .monospacedDigit()
+    .lineLimit(1)
   }
 }
 
-// MARK: - 下载状态徽章 (StateBadge)
+// MARK: - 下载状态语义 (DownloadState)
 
 /// 表示下载状态的枚举，提供类型安全的替代方案来替代基于字符串的检查。
 private enum DownloadState {
@@ -376,24 +417,5 @@ private enum DownloadState {
     case .error, .missing: .red
     case .checking, .queued, .unknown: .secondary
     }
-  }
-}
-
-/// 一个根据下载状态显示不同颜色和文本的徽章视图。
-private struct StateBadge: View {
-  let state: DownloadState
-
-  init(stateString: String?) {
-    self.state = DownloadState(stateString: stateString)
-  }
-
-  var body: some View {
-    Text(state.displayText)
-      .font(.caption)
-      .padding(.horizontal, 10)
-      .padding(.vertical, 3)
-      .background(state.color.opacity(0.3))
-      .foregroundColor(state.color)
-      .cornerRadius(6)
   }
 }
