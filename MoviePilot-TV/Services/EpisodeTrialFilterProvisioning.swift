@@ -63,7 +63,7 @@ nonisolated enum EpisodeTrialFilterProvisioning {
     /// 试看规则里除了试看组还选了别的组时，按那些组搜索；只选了试看组时按 MoviePilot 默认订阅规则搜索。
     static func deletedAlert(hasOtherGroups: Bool) -> String {
       "「\(groupName)」规则组已在 MoviePilot 上删除，不会再自动添加。这次试看\(fallback(hasOtherGroups: hasOtherGroups))。"
-        + "需要的话可以到 设置 > 订阅 > 试看订阅规则 重新添加，或在 MoviePilot 网页端自己配置规则组。"
+        + "需要的话可以到 设置 > 搜索与订阅 > 试看订阅规则 重新添加，或在 MoviePilot 网页端自己配置规则组。"
     }
     static let present = "「\(groupName)」规则组按做种人数和分辨率优先选下载快的资源，可以在 MoviePilot 网页端调整。"
     static func deleted(hasOtherGroups: Bool) -> String {

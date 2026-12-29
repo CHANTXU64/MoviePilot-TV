@@ -287,7 +287,7 @@ final class AppChangelogTests: XCTestCase {
     let message = AppChangelog.updateNoticeMessage(for: entry)
 
     XCTAssertTrue(entry.highlights.allSatisfy { message.contains($0) })
-    XCTAssertTrue(message.contains("设置 > 版本更新历史"))
+    XCTAssertTrue(message.contains("设置 > 关于 > 版本更新历史"))
     XCTAssertTrue(entry.fixes.allSatisfy { !message.contains($0) })
   }
 }

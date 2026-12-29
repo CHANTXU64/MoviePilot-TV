@@ -1168,7 +1168,7 @@ nonisolated struct PlaybackServer: Equatable, Sendable {
 
   func playbackRestriction(sourceCount: Int) -> String? {
     guard proxyOnly, !isMoviePilotLocal, sourceCount > 1 else { return nil }
-    return "影片有多个版本，MoviePilot 中转无法确认所选版本。请尝试关闭「只使用 MoviePilot 播放」。"
+    return "影片有多个版本，MoviePilot 中转无法确认所选版本。请在 设置 > 关于 > 高级 关闭「只使用 MoviePilot 播放」。"
   }
 
   /// 编号格式由媒体服务器类型决定，和连接方式无关。
