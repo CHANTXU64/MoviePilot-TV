@@ -111,6 +111,6 @@ nonisolated struct CompatibilityUpdateNotice: Equatable {
 
   var title: String { "建议更新 MoviePilot-TV" }
   var message: String {
-    "当前连接的 MoviePilot \(connection.backendVersion) 与 MoviePilot-TV \(appVersion) 不兼容，部分功能可能无法正常使用。\n请前往 GitHub 下载并安装 MoviePilot-TV \(updateVersion)。"
+    "当前连接的 MoviePilot \(connection.backendVersion) 与 MoviePilot-TV \(appVersion) 不兼容，部分功能可能无法正常使用。\nMoviePilot-TV \(updateVersion) 已发布，请在原安装渠道查看更新。"
   }
 }

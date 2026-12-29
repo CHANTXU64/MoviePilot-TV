@@ -123,10 +123,18 @@ final class AppUpdateTests: XCTestCase {
     let result = await failing.refreshIfNeeded()
     XCTAssertEqual(result, "v1.0.1", "请求失败时保留上次的结果")
     XCTAssertEqual(failing.cachedLatestTag, "v1.0.1")
-    let checks = AppVersionChecks(appVersion: "v1.0.0", appUpdateService: failing)
+    let backend = try XCTUnwrap(MoviePilotVersion("v3.5.2"))
+    let manifest = CompatibilityManifestService(defaults: defaults, now: { clock }) {
+      .document(Data("""
+        {"segments":[{"tvVersion":"1.0.0","compatibleMoviePilotVersions":[],"incompatibleMoviePilotFrom":"v3.5.2"}]}
+        """.utf8))
+    }
+    let checks = AppVersionChecks(appVersion: "v1.0.0", manifestService: manifest, appUpdateService: failing)
+    await checks.refreshManifest()
     await checks.refreshRelease()
-    XCTAssertEqual(checks.availableUpdate, "v1.0.1")
-    XCTAssertNil(checks.confirmedUpdate, "上次发布检查失败，不能按旧缓存弹全局更新提示")
+    XCTAssertTrue(checks.compatibility.isIncompatible(backend))
+    XCTAssertEqual(checks.availableUpdate(for: backend), "v1.0.1")
+    XCTAssertNil(checks.confirmedUpdate(for: backend), "上次发布检查失败，不能按旧缓存弹全局更新提示")
     XCTAssertEqual(counter.count, 1)
 
     failingClock = failingClock.addingTimeInterval(60 * 60 - 1)
@@ -307,12 +315,12 @@ final class AppUpdateTests: XCTestCase {
       model.versionStatusLines,
       [
         .init(text: "当前连接的是较新的 MoviePilot \(newer)，可能有兼容性问题"),
-        .init(text: "有新版本 v999.0.0，可前往 GitHub 下载"),
+        .init(text: "有新版本 v999.0.0，请在原安装渠道查看更新"),
       ]
     )
 
     model.backendVersion = nil
-    XCTAssertEqual(model.versionStatusLines, [.init(text: "有新版本 v999.0.0，可前往 GitHub 下载")])
+    XCTAssertEqual(model.versionStatusLines, [.init(text: "有新版本 v999.0.0，请在原安装渠道查看更新")])
 
     model.backendVersion = "v2.15.5"
     XCTAssertEqual(

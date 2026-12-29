@@ -190,7 +190,7 @@ final class CompatibilityManifestServiceTests: XCTestCase {
     XCTAssertEqual(settings.versionStatusLines, [incompatible])
     XCTAssertNil(settings.availableAppUpdateVersion)
     await settings.checkAppUpdateIfNeeded()
-    let download = SystemViewModel.StatusLine(text: "有新版本 v999.0.0，可前往 GitHub 下载", isIncompatible: false)
+    let download = SystemViewModel.StatusLine(text: "有新版本 v999.0.0，请在原安装渠道查看更新", isIncompatible: false)
     XCTAssertEqual(settings.versionStatusLines, [incompatible, download])
     clock.addTimeInterval(VersionCheckSchedule.regularInterval)
     await settings.checkCompatibilityManifestIfNeeded()
@@ -571,6 +571,120 @@ final class CompatibilityUpdateNoticeTests: XCTestCase {
     XCTAssertNil(root.compatibilityUpdateNotice, "发布已撤下")
   }
 
+  func testIncompatibleReleaseIsSkippedUntilANewerReleaseIsAvailable() async throws {
+    let document = Data("""
+      {"segments":[
+        {"tvVersion":"0.99.1","compatibleMoviePilotVersions":[],"incompatibleMoviePilotFrom":"v3.5.2"},
+        {"tvVersion":"v0.99.2","compatibleMoviePilotVersions":["v3.5.2"],"incompatibleMoviePilotFrom":"v3.5.2-1"},
+        {"tvVersion":"0.99.3","compatibleMoviePilotVersions":["v3.6.0"]}
+      ]}
+      """.utf8)
+    let root = model(manifest: { .document(document) })
+    connect("v3.5.2")
+    try await refresh(root)
+    XCTAssertEqual(root.compatibilityUpdateNotice?.updateVersion, "v0.99.2", "尚未达到目标版本的不兼容起点")
+
+    connect("v3.5.2-1")
+    let settings = SystemViewModel(apiService: manager.current, versionChecks: root.versionChecks)
+    try await refresh(root)
+    XCTAssertNil(root.compatibilityUpdateNotice, "两个 TV 版本都不兼容时不推荐更新")
+    XCTAssertEqual(settings.versionStatusLines, [
+      .init(text: "当前连接的 MoviePilot v3.5.2-1 与此版本的 MoviePilot-TV 不兼容", isIncompatible: true),
+    ])
+
+    manager.logout()
+    let relaunched = model(manifest: { .failed }, release: { .installable("v0.99.3") })
+    connect("v3.6.0")
+    let reopened = SystemViewModel(apiService: manager.current, versionChecks: relaunched.versionChecks)
+    try await refresh(relaunched)
+    XCTAssertNil(relaunched.compatibilityUpdateNotice, "重启后仍按缓存判断目标版本")
+    XCTAssertNil(reopened.availableAppUpdateVersion)
+    clock.addTimeInterval(VersionCheckSchedule.regularInterval)
+    try await refresh(relaunched)
+    XCTAssertEqual(relaunched.compatibilityUpdateNotice?.updateVersion, "v0.99.3")
+    XCTAssertEqual(reopened.availableAppUpdateVersion, "v0.99.3")
+  }
+
+  func testTargetRulesRefreshIndependentlyAndExactRevocationOverridesRange() async throws {
+    let initial = rule
+    let calls = ManifestCallCounter()
+    let root = model(manifest: {
+      switch calls.increment() {
+      case 1: return .document(initial)
+      case 2:
+        return .document(Data("""
+          {"segments":[{"tvVersion":"0.99.x","compatibleMoviePilotVersions":[],"incompatibleMoviePilotFrom":"v3.5.2"}]}
+          """.utf8))
+      case 3: return .failed
+      default:
+        return .document(Data("""
+          {"segments":[{"tvVersion":"0.99.2","compatibleMoviePilotVersions":[],"incompatibleMoviePilotFrom":null}]}
+          """.utf8))
+      }
+    })
+    connect("v3.5.2")
+    let settings = SystemViewModel(apiService: manager.current, versionChecks: root.versionChecks)
+    await settings.checkCompatibilityManifestIfNeeded()
+    // 让清单先到期，确保撤下提示时发布检查仍有效。
+    clock.addTimeInterval(60)
+    try await refresh(root)
+    XCTAssertEqual(root.compatibilityUpdateNotice?.updateVersion, "v0.99.2", "缺少目标段不推断为不兼容")
+    clock.addTimeInterval(VersionCheckSchedule.regularInterval - 60)
+    XCTAssertNotNil(root.compatibilityUpdateNotice)
+    await settings.checkCompatibilityManifestIfNeeded()
+    XCTAssertNil(root.compatibilityUpdateNotice, "设置页拿到新的目标限制时撤下待展示的弹窗")
+    XCTAssertNil(settings.availableAppUpdateVersion)
+    XCTAssertEqual(settings.backendVersionStatusLine?.isIncompatible, true)
+    try await refresh(root)
+    XCTAssertNil(root.compatibilityUpdateNotice)
+    clock.addTimeInterval(VersionCheckSchedule.regularInterval)
+    try await refresh(root)
+    XCTAssertNil(root.compatibilityUpdateNotice, "清单请求失败不能丢掉已知的目标限制")
+    clock.addTimeInterval(VersionCheckSchedule.retryInterval)
+    try await refresh(root)
+    XCTAssertEqual(root.compatibilityUpdateNotice?.updateVersion, "v0.99.2")
+    XCTAssertEqual(settings.availableAppUpdateVersion, "v0.99.2")
+  }
+
+  func testInvalidOrMissingTargetKeepsBlockUntilItsThresholdIsRemoved() async throws {
+    let calls = ManifestCallCounter()
+    let root = model(manifest: {
+      let field: String
+      switch calls.increment() {
+      case 1: field = #","incompatibleMoviePilotFrom":"v3.5.2""#
+      case 2: field = #","incompatibleMoviePilotFrom":"v3.5.2-beta""#
+      case 3: return .document(ManifestFixture.document([("0.99.1", ["v3.5.2"])]))
+      default: field = ""
+      }
+      return .document(Data("""
+        {"segments":[{"tvVersion":"0.99.2","compatibleMoviePilotVersions":[]\(field)}]}
+        """.utf8))
+    })
+    connect("v3.5.2")
+    let settings = SystemViewModel(apiService: manager.current, versionChecks: root.versionChecks)
+    await settings.checkAppUpdateIfNeeded()
+    XCTAssertEqual(settings.availableAppUpdateVersion, "v0.99.2")
+    for _ in 0..<3 {
+      try await refresh(root)
+      XCTAssertNil(settings.availableAppUpdateVersion, "本机没有不兼容标记，也不能推荐明确不兼容的新版本")
+      clock.addTimeInterval(VersionCheckSchedule.regularInterval)
+    }
+    try await refresh(root)
+    XCTAssertEqual(settings.availableAppUpdateVersion, "v0.99.2")
+    XCTAssertNil(root.compatibilityUpdateNotice)
+  }
+
+  func testVisibleUpdateCanStillBeAcknowledgedWhenReleaseCheckExpires() async throws {
+    let root = model()
+    connect("v3.5.2")
+    try await refresh(root)
+    let presented = try XCTUnwrap(root.compatibilityUpdateNotice)
+    clock.addTimeInterval(VersionCheckSchedule.regularInterval)
+    root.acknowledgeCompatibilityUpdate(presented)
+    try await refresh(root)
+    XCTAssertNil(root.compatibilityUpdateNotice, "重新确认同一发布后不应再次提醒")
+  }
+
   func testAcknowledgementIsScopedToServerBackendAndRelease() async throws {
     let root = model()
     connect("v3.5.2")
@@ -649,7 +763,7 @@ final class CompatibilityUpdateNoticeTests: XCTestCase {
     XCTAssertEqual(root.compatibilityUpdateNotice?.updateVersion, "v0.99.3")
     XCTAssertEqual(settings.versionStatusLines, [
       .init(text: "当前连接的 MoviePilot v3.5.2 与此版本的 MoviePilot-TV 不兼容", isIncompatible: true),
-      .init(text: "有新版本 v0.99.3，可前往 GitHub 下载"),
+      .init(text: "有新版本 v0.99.3，请在原安装渠道查看更新"),
     ])
     clock.addTimeInterval(VersionCheckSchedule.regularInterval)
     try await refresh(root)
@@ -760,6 +874,8 @@ final class CompatibilityUpdateNoticeTests: XCTestCase {
     let alert = try await waitForAlert(containing: "MoviePilot-TV v0.99.2")
     XCTAssertEqual(alert.title, "建议更新 MoviePilot-TV")
     XCTAssertTrue(alert.message?.contains("MoviePilot v3.5.2") == true)
+    XCTAssertTrue(alert.message?.contains("请在原安装渠道查看更新") == true)
+    XCTAssertFalse(alert.message?.contains("GitHub") == true)
     XCTAssertEqual(alert.actions.map(\.title), ["知道了"])
     root.acknowledgeCompatibilityUpdate(try XCTUnwrap(root.compatibilityUpdateNotice))
     clock.addTimeInterval(VersionCheckSchedule.regularInterval)

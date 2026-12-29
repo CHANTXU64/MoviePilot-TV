@@ -101,28 +101,33 @@ class SystemViewModel: ObservableObject {
     var isIncompatible = false
   }
 
+  private var confirmedDisplayVersion: MoviePilotVersion? {
+    if let credential = versionInfo.environmentCredential {
+      return credential == apiService.session.credentialID ? MoviePilotVersion(backendVersion) : nil
+    }
+    return apiService.backendVersion.confirmed
+  }
+
   /// 设置页 Logo 下方的后端状态行；nil 表示不显示。
   var backendVersionStatusLine: StatusLine? {
     guard !isHistoricalBackendVersion else { return nil }
     if let version = MoviePilotVersion(backendVersion), version >= BackendCompatibilityRegistry.current.minimumVersion,
       compatibility.isIncompatible(version)
     {
-      guard apiService.backendVersion.confirmed == version ||
-        versionInfo.environmentCredential == apiService.session.credentialID else { return nil }
+      guard confirmedDisplayVersion == version else { return nil }
       return StatusLine(text: "当前连接的 MoviePilot \(version) 与此版本的 MoviePilot-TV 不兼容", isIncompatible: true)
     }
     return BackendVersionStatusText.line(for: backendVersion, registry: displayCompatibilityRegistry)
       .map { StatusLine(text: $0) }
   }
 
-  /// 已发布的最新版本比当前 App 新时才返回版本号。
-  var availableAppUpdateVersion: String? { versionChecks.availableUpdate }
+  var availableAppUpdateVersion: String? { versionChecks.availableUpdate(for: confirmedDisplayVersion) }
 
   /// 设置页 Logo 下方最多两行：后端一行，App 更新一行；都没事时不显示。
   var versionStatusLines: [StatusLine] {
     [
       backendVersionStatusLine,
-      availableAppUpdateVersion.map { StatusLine(text: "有新版本 \($0)，可前往 GitHub 下载") },
+      availableAppUpdateVersion.map { StatusLine(text: "有新版本 \($0)，请在原安装渠道查看更新") },
     ].compactMap { $0 }
   }
 

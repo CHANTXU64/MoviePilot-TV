@@ -28,6 +28,7 @@ nonisolated enum CompatibilityManifest {
   struct Snapshot: Equatable, Sendable {
     let versions: [MoviePilotVersion]
     let incompatibleFrom: MoviePilotVersion?
+    var updateRules: [String: UpdateRule] = [:]
 
     static let empty = Snapshot(versions: [], incompatibleFrom: nil)
 
@@ -35,6 +36,18 @@ nonisolated enum CompatibilityManifest {
       guard let incompatibleFrom else { return false }
       return version >= incompatibleFrom
     }
+
+    func isIncompatible(_ version: MoviePilotVersion, withUpdate tag: String) -> Bool {
+      guard let tv = TVVersion(appVersion: tag),
+        let rule = updateRules[tv.key] ?? updateRules[tv.rangeKey],
+        let threshold = MoviePilotVersion(rule.incompatibleFrom) else { return false }
+      return version >= threshold
+    }
+  }
+
+  /// 精确段即使没有起点也要保留，它会覆盖同系列的兜底规则。
+  struct UpdateRule: Codable, Equatable, Sendable {
+    let incompatibleFrom: String?
   }
 
   struct TVVersion: Hashable {
@@ -59,9 +72,8 @@ nonisolated enum CompatibilityManifest {
       self = version
     }
 
-    var key: String {
-      "\(major).\(minor)" + (patch.map { ".\($0)" } ?? "")
-    }
+    var rangeKey: String { "\(major).\(minor)" }
+    var key: String { rangeKey + (patch.map { ".\($0)" } ?? "") }
 
     func includes(_ appVersion: Self) -> Bool {
       major == appVersion.major && minor == appVersion.minor && (patch == nil || patch == appVersion.patch)
@@ -179,13 +191,14 @@ struct CompatibilityManifestService {
   private static let legacyStoreKey = "compatibilityManifestVersionsByTVVersion"
 
   private struct CachedSegment: Codable {
-    let versions: [String]
-    let wasExactMatch: Bool
+    var versions: [String]
+    var wasExactMatch: Bool
     var incompatibleFrom: String?
+    var updateRules: [String: CompatibilityManifest.UpdateRule]?
 
     var snapshot: CompatibilityManifest.Snapshot {
       .init(versions: versions.compactMap { MoviePilotVersion($0) }.sorted(),
-        incompatibleFrom: MoviePilotVersion(incompatibleFrom))
+        incompatibleFrom: MoviePilotVersion(incompatibleFrom), updateRules: updateRules ?? [:])
     }
   }
 
@@ -230,26 +243,36 @@ struct CompatibilityManifestService {
       schedule.record(result == .notFound ? .settled : .retrySoon, in: defaults, at: now())
       return cached?.snapshot ?? .empty
     }
-    guard let match = CompatibilityManifest.matchingSegment(in: document, appVersion: version),
-      match.isExact || cached?.wasExactMatch != true
-    else {
-      schedule.record(.settled, in: defaults, at: now())
-      return cached?.snapshot ?? .empty
-    }
-    guard let fetched = match.segment.snapshot else {
-      schedule.record(.retrySoon, in: defaults, at: now())
-      return cached?.snapshot ?? .empty
+    var updated = cached ?? CachedSegment(versions: [], wasExactMatch: false)
+    var outcome = VersionCheckSchedule.Outcome.settled
+    if let match = CompatibilityManifest.matchingSegment(in: document, appVersion: version),
+      match.isExact || !updated.wasExactMatch
+    {
+      if let fetched = match.segment.snapshot {
+        updated.versions = fetched.versions.map(\.description)
+        updated.wasExactMatch = match.isExact
+        updated.incompatibleFrom = fetched.incompatibleFrom?.description
+      } else {
+        outcome = .retrySoon
+      }
     }
 
+    // 发布检查可能比清单晚到。本机段缺失时也要接收新版的规则，各段独立保留上次有效值。
+    var rules = updated.updateRules ?? [:]
+    for segment in document.segments {
+      guard let tv = CompatibilityManifest.TVVersion(segment: segment.tvVersion),
+        tv.key != bucket, let snapshot = segment.snapshot else { continue }
+      rules[tv.key] = .init(incompatibleFrom: snapshot.incompatibleFrom?.description)
+    }
+    updated.updateRules = rules
+
     var store = storedSegments()
-    store[bucket] = CachedSegment(
-      versions: fetched.versions.map(\.description), wasExactMatch: match.isExact,
-      incompatibleFrom: fetched.incompatibleFrom?.description)
+    store[bucket] = updated
     if let encoded = try? JSONEncoder().encode(store) {
       defaults.set(encoded, forKey: Self.storeKey)
     }
-    schedule.record(.settled, in: defaults, at: now())
-    return fetched
+    schedule.record(outcome, in: defaults, at: now())
+    return updated.snapshot
   }
 
   private func storedSegments() -> [String: CachedSegment] {

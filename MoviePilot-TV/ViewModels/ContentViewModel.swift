@@ -118,6 +118,10 @@ class ContentViewModel: ObservableObject {
     sessionInstanceID = apiService.session.instanceID
     updateAccountPermissionWarning(for: currentUser)
 
+    versionChecks.objectWillChange
+      .sink { [weak self] in self?.objectWillChange.send() }
+      .store(in: &cancellables)
+
     sessionManager.accountUpdates
       .sink { [weak self] in self?.objectWillChange.send() }
       .store(in: &cancellables)
@@ -267,7 +271,9 @@ class ContentViewModel: ObservableObject {
   }
 
   var compatibilityUpdateNotice: CompatibilityUpdateNotice? {
-    guard let updateNotice, updateNotice.connection == compatibilityConnection else { return nil }
+    guard let updateNotice, updateNotice.connection == compatibilityConnection,
+      versionChecks.compatibilityUpdate(for: updateNotice.connection.backendVersion) == updateNotice.updateVersion
+    else { return nil }
     return updateNotice
   }
 
@@ -279,8 +285,7 @@ class ContentViewModel: ObservableObject {
       await versionChecks.refreshRelease()
       guard !Task.isCancelled, connection == compatibilityConnection else { return }
     }
-    let latest = versionChecks.compatibility.isIncompatible(connection.backendVersion) ? versionChecks.confirmedUpdate : nil
-    let notice = latest.map {
+    let notice = versionChecks.confirmedUpdate(for: connection.backendVersion).map {
       CompatibilityUpdateNotice(connection: connection, appVersion: appVersion, updateVersion: $0)
     }
     let acknowledged = warningDefaults.stringArray(forKey: Self.updateAcknowledgementsKey) ?? []

@@ -203,13 +203,20 @@ final class AppVersionChecks: ObservableObject {
     latestReleaseTag = appUpdateService.cachedLatestTag
   }
 
-  var availableUpdate: String? {
-    AppUpdatePolicy.updateVersion(latestTag: latestReleaseTag, currentVersion: appVersion)
+  func availableUpdate(for backend: MoviePilotVersion?) -> String? {
+    guard let update = AppUpdatePolicy.updateVersion(latestTag: latestReleaseTag, currentVersion: appVersion)
+    else { return nil }
+    if let backend, compatibility.isIncompatible(backend, withUpdate: update) { return nil }
+    return update
   }
 
-  /// 设置页断网时可保留旧提示。全局弹窗需要最近一次检查确认有可下载的安装包。
-  var confirmedUpdate: String? {
-    appUpdateService.hasRecentResult ? availableUpdate : nil
+  func compatibilityUpdate(for backend: MoviePilotVersion) -> String? {
+    compatibility.isIncompatible(backend) ? availableUpdate(for: backend) : nil
+  }
+
+  /// 生成弹窗时必须有近期确认的安装包。已展示的提醒仍能在检查间隔到期后确认。
+  func confirmedUpdate(for backend: MoviePilotVersion) -> String? {
+    appUpdateService.hasRecentResult ? compatibilityUpdate(for: backend) : nil
   }
 
   func refreshManifest() async {
