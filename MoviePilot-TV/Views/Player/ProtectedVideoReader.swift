@@ -107,7 +107,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
 
     var session: URLSession { strmPolicy == nil ? MediaServerHTTP.sharedSession : Self.strmSession }
     let url: URL
-    let expectedFileSize: Int64?
+    let otherVersionSizes: Set<Int64>
     let condition = NSCondition()
     let readers = NSHashTable<ProtectedVideoReader>.weakObjects()
     let refused: Renewal?
@@ -130,9 +130,9 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     }
     var renewal: AuthorizationWait?
 
-    init(url: URL, headers: [String: String], cookieVault: ResourceCookieVault?, expectedFileSize: Int64?,
+    init(url: URL, headers: [String: String], cookieVault: ResourceCookieVault?, otherVersionSizes: Set<Int64>,
       strmPolicy: SourceOpenPolicy?, diagnostics: PlaybackDiagnostics?, refused: Renewal?) {
-      self.expectedFileSize = expectedFileSize
+      self.otherVersionSizes = otherVersionSizes
       self.strmPolicy = strmPolicy
       self.diagnostics = diagnostics
       self.url = url
@@ -261,10 +261,10 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
 
   init(
     url: URL, headers: [String: String], cookieVault: ResourceCookieVault? = nil,
-    probeDisc: Bool, expectedFileSize: Int64? = nil, sharedByteLimit: Int = 0, boundsInitialFetch: Bool = false,
+    probeDisc: Bool, otherVersionSizes: Set<Int64> = [], sharedByteLimit: Int = 0, boundsInitialFetch: Bool = false,
     strmPolicy: SourceOpenPolicy? = nil, diagnostics: PlaybackDiagnostics? = nil, refused: Renewal? = nil
   ) {
-    source = Source(url: url, headers: headers, cookieVault: cookieVault, expectedFileSize: expectedFileSize,
+    source = Source(url: url, headers: headers, cookieVault: cookieVault, otherVersionSizes: otherVersionSizes,
       strmPolicy: strmPolicy, diagnostics: diagnostics, refused: refused)
     readRole = PlaybackSourceSample.protectedRead
     openingSTRM = strmPolicy
@@ -651,7 +651,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
 
   /// 即使代理在重连、跳转或拖动后才换了文件，也不能把另一版本的字节交给原解码器。
   private func acceptsFileSize(_ size: Int64) -> Bool {
-    guard let expected = source.expectedFileSize, size >= 0, size != expected else { return true }
+    guard source.otherVersionSizes.contains(size) else { return true }
     source.window = nil
     error = PlaybackFailure(kind: PlaybackFailureMessage.versionMismatchKind, message: "文件大小与所选版本不符")
     stop()

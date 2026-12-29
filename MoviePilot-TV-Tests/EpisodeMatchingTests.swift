@@ -294,10 +294,32 @@ final class EpisodeMatchingTests: XCTestCase {
     }
     var missing = groups
     missing.include(group: "empty", season: 4, list: [], count: 1)
-    assertManual(missing.applying(to: native, hints: .init()))
+    let partial = missing.applying(to: native, hints: .init())
+    XCTAssertEqual(partial.numberMatches["f"]?[104]?.recovery, .dated)
+    XCTAssertTrue(partial.uncertainEpisodes(tmdbEpisodeID: 201).isEmpty)
+    XCTAssertTrue(partial.recoveryFailures.contains(4), "允许起播不代表能判定其他集缺失")
+    assertManual(missing.applying(to: native, hints: .init(), unverified: [4]))
+    var knownConflict = native
+    knownConflict.previousRecoveryIDs["f"] = [104, 201]
+    assertManual(missing.applying(to: knownConflict, hints: .init()))
     var inconsistent = groups
     inconsistent.include(group: "extra", season: 4, list: [TmdbEpisode(id: 104, episodeNumber: 1, airDate: "2021-01-01")], count: 1)
     assertManual(inconsistent.applying(to: native, hints: .init()))
+  }
+
+  func testFailedGroupCannotWinOrHideAnotherPositiveDate() {
+    let native = ServerEpisodeIndex(serverName: "mp", hasSeries: true, episodes: [
+      file("f", season: 4, episode: 1, premiere: "2025-01-04", seriesID: "show")
+    ], permitsNumberPlayback: true)
+    for rival: String? in [nil, "2021-01-01", "2025-01-04"] {
+      var groups = EpisodeGroupRecovery()
+      groups.include(group: "split", season: 4, list: groupSeason1, count: 2)
+      // 分集表与季表长度不符，仍可显示手选文件，但不能据此授予自动播放许可。
+      groups.include(group: "other", season: 4, list: [TmdbEpisode(id: 201, episodeNumber: 1, airDate: rival)], count: 2)
+      let row = groups.applying(to: native, hints: .init())
+      XCTAssertEqual(row.numberMatches["f"]?[104]?.acceptsCardPlayback == true, rival != "2025-01-04")
+      XCTAssertNil(row.playableEpisode(tmdbEpisodeID: 201))
+    }
   }
 
   func testOnlyAnchorsInTheSameCopyCanEliminateACompetingOrder() {

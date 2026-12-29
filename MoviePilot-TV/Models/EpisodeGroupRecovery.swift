@@ -255,12 +255,9 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
   /// 整个目录未就绪时不能提前决定编号。单组失败仍影响判缺，但不否定另一组独立核实的日期。
   private var incomplete = Set<Int>()
   private var failedGroups: [Int: Set<String>] = [:]
-  /// 已在季表中见到该季时，分集表失败不能当作该组与本季无关。
-  private var declaredGroups: [Int: Set<String>] = [:]
   var failedSeasons: Set<Int> { incomplete.union(failedGroups.keys) }
 
   mutating func include(group: String, season: Int, list: [TmdbEpisode], count: Int?) {
-    declaredGroups[season, default: []].insert(group)
     var numbers: Set<Int> = []
     var ids: Set<Int> = []
     for episode in list {
@@ -278,17 +275,21 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
 
   /// 按单集 ID 比较。一个 ID 可由多组支持，只有每个仍成立的来源都明确错期时才能排除它。
   private func uniqueMatch(
-    in possible: [Int: [Entry]], excluding rejected: Set<String>, date: String
+    in possible: [Int: [Entry]], excluding rejected: Set<String>, failed: Set<String>, date: String
   ) -> (id: Int, sources: [Entry], alternatives: Set<String>)? {
     var winner: (id: Int, sources: [Entry])?
     var alternatives = Set<String>()
     for (id, sources) in possible {
-      let active = sources.filter { !rejected.contains($0.group) }
-      guard !active.isEmpty else { continue }
-      let values = Set(active.compactMap(\.episode.airDate))
+      let remaining = sources.filter { !rejected.contains($0.group) }
+      let active = remaining.filter { !failed.contains($0.group) }
       if active.allSatisfy({ Dates.rulesOut($0.episode.airDate, for: date) }) {
-        alternatives.formUnion(values)
+        // 失败组不能胜出。若旧表已经给出另一个日期同样吻合的单集，仍须本人确认。
+        if remaining.contains(where: {
+          failed.contains($0.group) && AirDateCheck.compare(server: date, moviePilot: $0.episode.airDate) == .matches
+        }) { return nil }
+        alternatives.formUnion(active.compactMap(\.episode.airDate))
       } else {
+        let values = Set(active.compactMap(\.episode.airDate))
         guard winner == nil, Dates(values: values).comparison(with: date) == .matches else { return nil }
         winner = (id, active)
       }
@@ -389,11 +390,8 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
       var alternatives: Set<String>?
       var seasonalAlternatives = Set<String>()
       if canResolve, possible.count > 1 || !failed.isEmpty, let date = file.premiereDate?.nilIfBlank {
-        // 每个已知解释都要有可用来源。另一组全无结果时仍可按日期核实，旧表本身不能胜出或排除对手。
-        let usable = possible.mapValues { $0.filter { !failed.contains($0.group) } }
-        let missingCompetition = !failed.isDisjoint(with: declaredGroups[position.season] ?? [])
-        if !missingCompetition, usable.values.allSatisfy({ !$0.isEmpty }),
-          let winner = uniqueMatch(in: usable, excluding: rejected, date: date),
+        // 仅按本文件判断。未读到其他组的分集表时，仍保留上一次核实过的不同归属。
+        if let winner = uniqueMatch(in: possible, excluding: rejected, failed: failed, date: date),
           failed.isEmpty || (original.previousRecoveryIDs[file.id]?.isSubset(of: [winner.id]) ?? true) {
           possible = [winner.id: winner.sources]
           alternatives = winner.alternatives
@@ -491,7 +489,6 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
   }
 
   private mutating func merge(_ other: Self, group: String) {
-    for season in other.declaredGroups.keys { declaredGroups[season, default: []].insert(group) }
     for season in other.failedSeasons { failedGroups[season, default: []].insert(group) }
     for (position, byID) in other.entries {
       for (id, sources) in byID {
@@ -549,19 +546,14 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
     }
 
     // 追更时分集表可能先更新。整组共用一次季表复核，按最新目录重新判断哪些季存在，分集表沿用本轮快照。
-    func unavailable() -> GroupRead {
-      var result = Self.unavailable(seasons)
-      result.declaredGroups = initial.result.declaredGroups
-      return GroupRead(value: result)
-    }
     let latest: [TmdbSeason]
     do {
       latest = try await reads.seasons(episodeGroup: id, rechecking: true)
     } catch {
       try Task.checkCancellation()
-      return unavailable()
+      return GroupRead(value: .unavailable(seasons))
     }
-    guard !latest.isEmpty else { return unavailable() }
+    guard !latest.isEmpty else { return GroupRead(value: .unavailable(seasons)) }
     guard latest != catalog else { return GroupRead(value: initial.result) }
     let updated = try await readLists(id, numbers: request.numbers, catalog: latest, reads: reads)
     return GroupRead(value: updated.result)
@@ -585,7 +577,6 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
         result.include(group: id, season: season, list: list, count: entry.episode_count)
       } catch {
         try Task.checkCancellation()
-        result.declaredGroups[season, default: []].insert(id)
         result.incomplete.insert(season)
       }
     }

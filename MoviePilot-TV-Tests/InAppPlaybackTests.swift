@@ -37036,6 +37036,41 @@ extension PlaybackCoordinatorTests {
     XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/media/group/seasons/empty" })
   }
 
+  func testOneMissingFourthSeasonListStillAllowsDatedResumeAndNextEpisode() async throws {
+    let (coordinator, _, _) = mpPlayback(admin: false)
+    defer { coordinator.endCurrentSession() }
+    let episodes = try missingFourthSeason(count: 2)
+    let context = context(group: "split", libraryServer: "mp")
+    PlaybackURLProtocol.stub.configure { Self.addCompetingFourthSeason(to: &$0, episodes: "[]") }
+    func checkCards(refresh: Bool) async throws {
+      let result = await coordinator.episodePlaybackLookup(for: episodes, context: context, forceRefresh: refresh)
+      let row = try XCTUnwrap(result)
+      for (index, availability) in row.availability.enumerated() {
+        XCTAssertEqual(EpisodeEntry(availability: availability).primaryAction, .play)
+        XCTAssertEqual(row.candidates[401 + index]?.first?.match?.recovery, .dated)
+      }
+    }
+    try await checkCards(refresh: false)
+    // 另一组曾将同一位置映到不同年份，刷新失败不能让旧表否决健康组的日期。
+    PlaybackURLProtocol.stub.configure {
+      Self.addCompetingFourthSeason(to: &$0, episodes: """
+        [{"id":501,"episode_number":1,"air_date":"2021-04-05"},{"id":502,"episode_number":2,"air_date":"2021-04-12"}]
+        """)
+    }
+    try await checkCards(refresh: true)
+    PlaybackURLProtocol.stub.configure { Self.addCompetingFourthSeason(to: &$0, episodes: "[]") }
+    try await checkCards(refresh: true)
+    let target = QueuedEpisode(context: context, episode: episodes[0], seasonEpisodes: episodes)
+    await run(coordinator, .episode(target, accepting: .confirmedOnly))
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.item.id, "f1")
+    XCTAssertEqual(session.startSeconds, 60)
+    guard case .play(let next, _) = try await coordinator.adjacentEpisode(.next, from: session.playback, refresh: true)
+    else { return XCTFail("另一组读取失败时，已按日期找回的集应能连播") }
+    XCTAssertEqual(next.item.id, "f2")
+    assertNoAdministrativePlaybackRequests()
+  }
+
   func testMissingCompetingGroupCannotTurnAnAmbiguousFileIntoAutomaticPlayback() async throws {
     let (coordinator, _, _) = mpPlayback(admin: false)
     defer { coordinator.endCurrentSession() }
@@ -40019,6 +40054,37 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(history.prefersServer(key), "MoviePilot 下发的顺序不参与 Emby 直链可达性判断")
   }
 
+  func testProxyOnlyComparesOtherKnownSizesFromTheRecheckedVersionList() async throws {
+    let (coordinator, _, _) = mpPlayback(servers: [Self.vyoLibrary], admin: false, version: "v3.4.0")
+    coordinator.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
+    let connection = try await mpConnection(coordinator)
+    let versions = try await mpVersions(#"{"id":"A","size":12},{"id":"B","size":20}"#, on: connection)
+    let selection = try versions.select(.manual("B"))
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|stream-info|42|B"] = Self.manifest(source: "B").replacingOccurrences(of: "jellyfin", with: "mediavault")
+    }
+    let cases: [(String, Set<Int64>)] = [
+      (#"{"id":"B","size":20},{"id":"A","size":16},{"id":"C","size":24}"#, [16, 24]),
+      (#"{"id":"A","size":20},{"id":"B","size":20}"#, []),
+      (#"{"id":"A","size":16},{"id":"B"}"#, []),
+      (#"{"id":"A"},{"id":"B","size":20},{"id":"C","size":0}"#, []),
+      (#"{"id":"A","size":16,"container":"strm"},{"id":"B","size":20}"#, []),
+      (#"{"id":"A","size":16},{"id":"B","size":128,"direct_url":"https://files/B"}"#, [])
+    ]
+    for (sources, sizes) in cases {
+      PlaybackURLProtocol.stub.configure {
+        $0.browse["mp|detail|42"] = """
+          {"item_id":"42","item_type":"Movie","title":"电影","media_sources":[\(sources)]}
+          """
+      }
+      let stream = try await selection.prepareStream()
+      XCTAssertEqual(stream.primary.kind, .moviePilotProxy)
+      XCTAssertEqual(stream.source.id, "B")
+      XCTAssertEqual(stream.primary.payload.otherVersionSizes, sizes, sources)
+    }
+    assertNoAdministrativePlaybackRequests()
+  }
+
   func testMultiVersionLANFailureRetriesSelectedVersionOnMoviePilotProxy() async throws {
     let (coordinator, api) = mpStreaming()
     let versions = PlaybackVersionStore(accountData: api.accountData)
@@ -40040,8 +40106,8 @@ extension PlaybackCoordinatorTests {
     defer { screen.stop() }
     try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
     XCTAssertEqual(session.streamURL?.host, "lan")
-    XCTAssertNil(session.playback.stream.primary.payload.expectedFileSize)
-    XCTAssertEqual(session.playback.stream.fallbacks.first?.payload.expectedFileSize, 62534725632)
+    XCTAssertTrue(session.playback.stream.primary.payload.otherVersionSizes.isEmpty)
+    XCTAssertEqual(session.playback.stream.fallbacks.first?.payload.otherVersionSizes, [12345])
     session.handleCurrent(.failed(.init(kind: "sourceOpenFailed", message: "")))
     try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
     XCTAssertEqual(session.streamURL?.lastPathComponent, "stream")
@@ -40063,7 +40129,7 @@ extension PlaybackCoordinatorTests {
         """
       $0.browse["mp|detail|43"] = """
         {"item_id":"43","item_type":"Video","can_play":true,"title":"第二段","duration_ms":3600000,
-         "resume_position_ms":76000,"media_sources":[{"id":"other"},{"id":"b","size":131072,"duration_ms":3600000}]}
+         "resume_position_ms":76000,"media_sources":[{"id":"other","size":65536},{"id":"b","size":131072,"duration_ms":3600000}]}
         """
       $0.browse["mp|stream-info|43|b"] = Self.manifest("43", source: "b", routes: """
         {"kind":"mp_proxy","url":"http://internal/api/v1/mediaserver/stream?itemid=43&server=mp&media_source_id=b&play_session_id=p43","requires_same_origin_auth":true}
@@ -40075,7 +40141,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(session.startSeconds, 76)
     XCTAssertEqual(session.mediaSource.id, "b")
     XCTAssertEqual(session.playback.stream.primary.kind, .moviePilotProxy)
-    XCTAssertEqual(session.playback.stream.primary.payload.expectedFileSize, 131072)
+    XCTAssertEqual(session.playback.stream.primary.payload.otherVersionSizes, [65536])
   }
 
   func testMPFirstFrameTimeoutRetriesSameVersionOnBackupRoute() async throws {

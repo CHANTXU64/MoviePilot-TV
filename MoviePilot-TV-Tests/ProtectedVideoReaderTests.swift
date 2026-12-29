@@ -44,24 +44,26 @@ final class ProtectedVideoReaderTests: XCTestCase {
     return Data(fields.utf8) + data[start...end].prefix(disconnectAfter ?? count)
   }
 
-  func testProxyVerifiesFullVersionSizeBeforeDeliveringAnyBytes() async throws {
+  func testProxyRejectsOnlyFullSizeOfAnotherVersionBeforeDeliveringAnyBytes() async throws {
     for partial in [true, false] {
       let server = try await PlaybackHTTPFixture.start { request in
         if partial { return Self.range(request, data: Data(1...16), limit: 4) }
         return Data("HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\n".utf8) + Data(1...16)
       }
       defer { server.cancel() }
-      for expected: Int64 in [16, 4] {
-        let reader = ProtectedVideoReader(url: try url(server), headers: [:], probeDisc: false, expectedFileSize: expected)
+      // 4 是分段长度，16 才是完整文件大小。没有其他版本吻合时允许登记值过期。
+      let cases: [(Set<Int64>, Bool)] = [([], false), ([4, 32], false), ([16, 32], true)]
+      for (sizes, reject) in cases {
+        let reader = ProtectedVideoReader(url: try url(server), headers: [:], probeDisc: false, otherVersionSizes: sizes)
         defer { reader.retire() }
         let (count, byte) = await Task.detached {
           var byte: UInt8 = 0
           let count = reader.read(&byte, size: 1)
           return (count, byte)
         }.value
-        XCTAssertEqual(count, expected == 16 ? 1 : -1)
-        XCTAssertEqual(byte, expected == 16 ? 1 : 0)
-        XCTAssertEqual(reader.failure?.kind, expected == 16 ? nil : PlaybackFailureMessage.versionMismatchKind)
+        XCTAssertEqual(count, reject ? -1 : 1)
+        XCTAssertEqual(byte, reject ? 0 : 1)
+        XCTAssertEqual(reader.failure?.kind, reject ? PlaybackFailureMessage.versionMismatchKind : nil)
       }
     }
   }
