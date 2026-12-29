@@ -1,6 +1,6 @@
 import Foundation
 
-/// 一次播放判断（详情页「继续播放」的一次读取、集列表行的一次重试）里读 MoviePilot 的结果：每个查询只读一次，成功、
+/// 一次播放判断内共享 MoviePilot 的读取结果。除剧集组季表与分集表集数不符时定向核对季表外，成功、
 /// 空列表、出错都留到这一次结束，详情页和各台集索引都从这里取，看到的必定是同一份（不会一处读到失败、另一处稍后读到
 /// 恢复后的列表）。`forced`（按「播放」重试）时第一次读跳过会话缓存。下一次判断用新的一份，重新读。
 /// 集列表按剧集组和季号区分，季列表按剧集组区分。调用方取消后不再发起新的读取；已发出的照常读完（会话缓存里共享）。
@@ -12,19 +12,19 @@ final class MoviePilotReads {
   private let refreshingList: EpisodeListKey?
   private var lists: [EpisodeListKey: Task<Result<[TmdbEpisode], Error>, Never>] = [:]
   private var groups: Task<Result<[EpisodeGroup], Error>, Never>?
-  private var catalogs: [String: Task<Result<[TmdbSeason], Error>, Never>] = [:]
+  private typealias CatalogRead = Task<Result<[TmdbSeason], Error>, Never>
+  private var catalogs: [String: (task: CatalogRead, refreshed: Bool)] = [:]
 
   private var groupRead: CoalescingCache<String, [EpisodeGroup]>.Observation?
   private var catalogReads: [String: CoalescingCache<String, [TmdbSeason]>.Observation] = [:]
   private var listReads: [EpisodeListKey: CoalescingCache<String, [TmdbEpisode]>.Observation] = [:]
   private var emptyLists = Set<EpisodeListKey>()
   private var nativeCatalog: CoalescingCache<SessionScope.SeasonQuery, [TmdbSeason]>.Observation?
-  private var history: [String: Task<Void, Never>] = [:]
+  private var requestedHistory = Set<String>()
 
-  /// 线索只调整尚未派发的组和同档候选的次序。整轮最多发起一次，选集不等历史读完。
-  func startHistory(for key: String, load: @escaping @MainActor () async -> Void) {
-    guard history[key] == nil else { return }
-    history[key] = Task { await load() }
+  /// 同一轮可能跨服务器或连续跳过缺集，只有第一次需要发起编排线索查询。
+  func claimHistory(for key: String) -> Bool {
+    requestedHistory.insert(key).inserted
   }
 
   func nativeEvidence(for season: Int) -> EpisodeGroupRecovery.Native? {
@@ -53,9 +53,7 @@ final class MoviePilotReads {
     refreshingList = refreshingSeason.map { EpisodeListKey(episodeGroup: context.episodeGroup, season: $0) }
   }
 
-  nonisolated deinit {
-    for task in history.values { task.cancel() }
-  }
+  nonisolated deinit {}
 
   /// 上一集、下一集一次可能跨过多个缺集。和季表一样，失败也只读一次。
   func episodeGroups() async throws -> [EpisodeGroup] {
@@ -125,24 +123,28 @@ final class MoviePilotReads {
   }
 
   /// 一套编号有哪几季：`episodeGroup` 为 nil 是 MoviePilot 给的全部季（默认顺序，含特别篇第 0 季）。
-  func seasons(episodeGroup: String?) async throws -> [TmdbSeason] {
+  func seasons(episodeGroup: String?, rechecking previous: [TmdbSeason]? = nil) async throws -> [TmdbSeason] {
     let key = episodeGroup ?? ""
     try scope.check()
-    let read: Task<Result<[TmdbSeason], Error>, Never>
-    if let existing = catalogs[key] {
-      read = existing
+    let read: CatalogRead
+    if let existing = catalogs[key], previous == nil || existing.refreshed {
+      read = existing.task
     } else {
-      let scope = scope, context = context, forced = forced
+      let scope = scope, context = context, refresh = forced || previous != nil
       read = Task {
         do {
-          return .success(try await scope.withAPI {
-            try await Self.seasons(of: context, episodeGroup: episodeGroup, apiService: $0, forceRefresh: forced)
-          })
+          let catalog = try await scope.withAPI {
+            try await Self.seasons(of: context, episodeGroup: episodeGroup, apiService: $0, forceRefresh: refresh)
+          }
+          return .success(catalog.isEmpty ? previous ?? catalog : catalog)
         } catch {
+          // 补查失败时保留原先可手选的文件，失败的强刷不能恢复自动播放资格。
+          if let previous, !(error is CancellationError) { return .success(previous) }
           return .failure(error)
         }
       }
-      catalogs[key] = read
+      catalogs[key] = (read, refresh)
+      catalogReads[key] = nil
     }
     let result = await read.value
     try scope.check()

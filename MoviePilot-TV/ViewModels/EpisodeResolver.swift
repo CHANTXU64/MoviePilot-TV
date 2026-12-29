@@ -33,6 +33,7 @@ final class EpisodeResolver {
   private let reporter: PlaybackReporter
   private let episodeIndexes: CoalescingCache<String, ServerEpisodeIndex>
   private let groupHints: CoalescingCache<String, EpisodeGroupRecovery.Hints>
+  private var groupHintUpdates: [String: Task<Void, Never>] = [:]
   /// 同一账号与授权来源下，按 TMDB 整剧编号和查询词合并各台服务器的读取。
   private let transferRecords: CoalescingCache<String, SeriesTransferRecords>
   /// 各部剧上次读到的整理记录和要过记录的文件，过了 `transferRecordTTL` 也留着，下次从这里增量读。
@@ -126,6 +127,8 @@ final class EpisodeResolver {
   }
 
   func tearDown() {
+    groupHintUpdates.values.forEach { $0.cancel() }
+    groupHintUpdates.removeAll()
     groupHints.invalidateAll()
     episodeIndexes.invalidateAll()
     transferUpdates.values.forEach { $0.cancel() }
@@ -1480,20 +1483,25 @@ final class EpisodeResolver {
       return !index.copyCoverage.missing(copy.id)
     }
 
-    // 仅选轨或选版时，可沿用刚刚成功展示该集的完整清单。不能加入面板的限时请求，也不延长缓存。
-    func coversPanelFile(_ index: ServerEpisodeIndex, episode: Int) -> Bool {
-      if index.episodeIDs.contains(episode) { return true }
-      // 原生索引不保存找回结果。只复用包含所选文件的本人清单，编排和起播归属仍需核对。
-      guard let panelFile, panelFile.match?.recovery != nil, panelFile.episode == episode,
-        panelFile.id.server == index.serverName else { return false }
-      return index.unplacedFiles.contains { $0.id == panelFile.id.itemID && $0.seriesID == panelFile.ownerID }
-    }
+    // 选轨、选版绑定面板展示的文件。卡片清单可能早于新文件入库，不能只按集号判断它是否适用。
     let panelKey = base + "|panel"
-    if refresh == nil, let id = target?.tmdbEpisodeID, context.copy != nil,
-      episodeIndexes.cachedValue(for: key) == nil, !episodeIndexes.isRefreshFallback(for: panelKey),
-      let preview = episodeIndexes.cachedValue(for: panelKey), preview.incompleteReason == nil,
-      coversPanelFile(preview, episode: id), accepts(preview) {
-      return preview.forDisplay(group: context.episodeGroup)
+    if refresh == nil, let file = panelFile, file.episode == target?.tmdbEpisodeID,
+      let copy = context.copy, copy.id == file.ownerID, copy.destination == file.destination,
+      let server = serverPool.currentServer(named: connection.serverName, destination: file.destination),
+      let preview = episodeIndexes.cachedValue(for: panelKey), !episodeIndexes.isRefreshFallback(for: panelKey),
+      preview.incompleteReason == nil, accepts(preview) {
+      func coversFile(_ index: ServerEpisodeIndex) -> Bool {
+        let candidates = index.forDisplay(group: context.episodeGroup).candidates(
+          for: file.episode, series: context.tmdbID, on: server)
+        if !candidates.isEmpty { return candidates.contains(where: file.matchesFile) }
+        // 原生索引只保留未归位的文件。复用清单后仍需核对编排和单集详情。
+        return file.match?.recovery != nil && index.unplacedFiles.contains {
+          $0.id == file.id.itemID && $0.seriesID == copy.id
+        }
+      }
+      if coversFile(preview), episodeIndexes.cachedValue(for: key).map(coversFile) != true {
+        return preview.forDisplay(group: context.episodeGroup)
+      }
     }
     let native = try await episodeIndexes.value(
       for: key, forceRefresh: refresh?.forced == true, flightGroup: connection.panelRead?.flightGroup,
@@ -1609,32 +1617,35 @@ final class EpisodeResolver {
       tmdbID: context.tmdbID, seasons: Set(index.unplacedFiles.compactMap(\.seasonNumber))).loaded
   }
 
-  /// 只读本人允许看的整理历史。这里没有供路径消歧的目标，也不允许借用管理员身份。
-  private func personalGroupHints(
-    _ context: EpisodePlaybackContext, round: RefreshRound?
-  ) async throws -> EpisodeGroupRecovery.Hints {
-    guard let api = scope.apiService, api.accessPolicy.canViewHistory, !context.transferNames.isEmpty else { return .init() }
-    let key = transferKey(context)
+  /// 只用本人历史给候选排序。查询随会话结束，当前轮不等结果，后续轮次可复用。
+  private func startGroupHints(
+    _ context: EpisodePlaybackContext, key: String, round: RefreshRound?
+  ) {
+    let forced = round?.forced == true
+    guard !context.transferNames.isEmpty,
+      forced || (groupHintUpdates[key] == nil && groupHints.cachedValue(for: key) == nil)
+    else { return }
     let names = context.transferNames
     let queries = names.map { $0 + "*" } + names.map(Self.containingQuery(for:))
     let valid = { @MainActor [weak self] in
       self?.scope.apiService?.accessPolicy.canViewHistory == true && self?.transferKey(context) == key
     }
-    let forced = round?.forced == true
     let prior = transferRecords.cachedValue(for: key)
     let shared = (!forced || prior?.budget === round?.budget) ? prior?.verified : nil
-    do {
-      let hints = try await groupHints.value(
+    groupHintUpdates[key]?.cancel()
+    groupHintUpdates[key] = Task { [weak self, groupHints, scope] in
+      defer { if !Task.isCancelled { self?.groupHintUpdates[key] = nil } }
+      _ = try? await groupHints.value(
         for: key, forceRefresh: forced, validate: scope.check, shouldStore: valid
-      ) { [weak self] in
-        guard let self, valid() else { throw CancellationError() }
+      ) {
+        guard valid() else { throw CancellationError() }
         let reusable = queries.filter { shared?.queries[$0]?.complete == true }
         let missing = queries.filter { !reusable.contains($0) }
         let batch = try await TransferRecordQuery.readBatch(
           queries: missing, tmdbID: context.tmdbID, previous: [:], pageSize: Self.transferRecordPageSize,
           budget: round?.hintBudget ?? .init(Self.transferRecordPageLimit)
         ) { query, page in
-          try await self.scope.withAPI { service in
+          try await scope.withAPI { service in
             guard valid(), service.accessPolicy.canViewHistory else { throw CancellationError() }
             return try await service.fetchEpisodeMatchTransferRecords(
               title: query, page: page, count: Self.transferRecordPageSize)
@@ -1643,10 +1654,6 @@ final class EpisodeResolver {
         let rows = reusable.flatMap { shared?.queries[$0]?.records ?? [] } + batch.records
         return EpisodeGroupRecovery.Hints(records: rows, complete: batch.searchedAll(missing))
       }
-      return valid() ? hints : .init()
-    } catch {
-      try scope.check()
-      return .init()
     }
   }
 
@@ -1673,10 +1680,8 @@ final class EpisodeResolver {
     func canUseHistory() -> Bool {
       manual == nil && scope.apiService?.accessPolicy.canViewHistory == true && key == transferKey(context)
     }
-    if canUseHistory() {
-      reads.startHistory(for: key) { [weak self] in
-        _ = try? await self?.personalGroupHints(context, round: round)
-      }
+    if canUseHistory(), reads.claimHistory(for: key) {
+      startGroupHints(context, key: key, round: round)
     }
     func priority() -> Set<String> {
       var groups = Set([context.episodeGroup].compactMap { $0 })

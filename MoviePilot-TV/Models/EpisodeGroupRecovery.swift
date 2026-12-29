@@ -221,7 +221,6 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
 
   @MainActor
   private static func readGroup(_ id: String, seasons: Set<Int>, reads: MoviePilotReads) async throws -> Self {
-    var result = Self()
     let catalog: [TmdbSeason]
     do {
       catalog = try await reads.seasons(episodeGroup: id)
@@ -230,6 +229,21 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
       return .unavailable(seasons)
     }
     guard !catalog.isEmpty else { return .unavailable(seasons) }
+    let initial = try await readLists(id, seasons: seasons, catalog: catalog, reads: reads)
+    guard initial.mismatch else { return initial.result }
+
+    // 追更时分集表可能先更新。整组共用一次季表复核，按最新目录重新判断哪些季存在，分集表沿用本轮快照。
+    let latest = try await reads.seasons(episodeGroup: id, rechecking: catalog)
+    guard latest != catalog else { return initial.result }
+    return try await readLists(id, seasons: seasons, catalog: latest, reads: reads).result
+  }
+
+  @MainActor
+  private static func readLists(
+    _ id: String, seasons: Set<Int>, catalog: [TmdbSeason], reads: MoviePilotReads
+  ) async throws -> (result: Self, mismatch: Bool) {
+    var result = Self()
+    var mismatch = false
     var found: Set<Int> = []
     for entry in catalog {
       guard let season = entry.season_number, season >= 0 else { result.failedSeasons = seasons; continue }
@@ -238,13 +252,14 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
       do {
         let key = EpisodeListKey(episodeGroup: id, season: season)
         let list = try await reads.seasonList(key)
+        if let count = entry.episode_count, count != list.count { mismatch = true }
         result.include(group: id, season: season, list: list, count: entry.episode_count)
       } catch {
         try Task.checkCancellation()
         result.failedSeasons.insert(season)
       }
     }
-    return result
+    return (result, mismatch)
   }
 
   static func unavailable(_ seasons: Set<Int>) -> Self {
