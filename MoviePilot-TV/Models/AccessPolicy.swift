@@ -50,6 +50,25 @@ struct AccessPolicy {
   var canReadMediaMetadata: Bool { canReadEpisodeSchedule || canSearchResources }
 
   var canViewShares: Bool { allows(.share) }
+
+  /// v3.4.0 起热门订阅也要求分享权限，返回值仍是普通媒体列表。
+  var canReadPopularSubscriptions: Bool { !checksOperationPermissions || canViewShares }
+
+  func canUseExploreSource(_ source: DiscoverSource) -> Bool {
+    guard canExplore else { return false }
+    switch source {
+    case .popular: return canReadPopularSubscriptions
+    case .subscriptionShare: return canViewShares
+    default: return true
+    }
+  }
+
+  /// 推荐接口也接收旧货架及插件保存的相对路径，不能只靠当前来源的枚举判断。
+  func canReadRecommendation(path: String) -> Bool {
+    if canReadPopularSubscriptions { return true }
+    return URLComponents(string: path)?.path.split(separator: "/") != ["subscribe", "popular"]
+  }
+
   var canViewMovieSubscriptions: Bool { allows(.movie) }
   var canViewTVSubscriptions: Bool { allows(.tv) }
   var canViewSubscriptions: Bool { canViewMovieSubscriptions || canViewTVSubscriptions }
@@ -81,8 +100,9 @@ struct AccessPolicy {
     guard canViewDetails else { return false }
     // 关闭展示时仍可在设置读取推荐目录，不请求卡片。
     guard let selection else { return canRecommend }
-    if selection.isSubscriptionShare { return canViewShares }
-    return selection.exploration != nil || canRecommend
+    guard canReadRecommendation(path: selection.requestPath) else { return false }
+    if let exploration = selection.exploration { return canUseExploreSource(exploration.selectedSource) }
+    return canRecommend
   }
 
   enum DownloadScope { case all, own, unavailable }

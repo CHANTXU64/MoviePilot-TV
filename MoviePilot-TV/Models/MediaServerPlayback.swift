@@ -90,6 +90,22 @@ nonisolated enum MediaServerBaseURL {
     return url
   }
 
+  /// 核对上游表单编码的全部参数，按本机配置的 MoviePilot 地址和反代前缀重建受保护资源。
+  static func moviePilotResource(
+    _ components: URLComponents, path: String, expected: [String: String], base: String
+  ) -> URL? {
+    var parts = components
+    // 先还原表单空格，保留 %2B 表示的加号。
+    parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%20")
+    guard let query = parts.queryItems, query.count == expected.count,
+      Set(query.map(\.name)).count == expected.count, query.allSatisfy({ expected[$0.name] == $0.value && $0.value != nil }),
+      let endpoint = try? relativeBackendEndpoint(path: "/mediaserver/" + path, params: expected),
+      let root = URL(string: base), let result = resolve("/api/v1" + endpoint, under: root),
+      isMoviePilotAPIURL(result, baseURL: base)
+    else { return nil }
+    return result
+  }
+
   static func normalized(_ raw: String?) -> URL? {
     guard var value = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
       return nil

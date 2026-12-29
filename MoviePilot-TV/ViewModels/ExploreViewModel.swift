@@ -692,6 +692,8 @@ class ExploreViewModel: ObservableObject {
   /// 上次触发 Paginator 重建的 "sourceID\0path" 键，用于在 sink 内代替
   /// removeDuplicates 做去重（元组不满足 Equatable 协议，无法直接入链）。
   private var lastPaginatorReloadKey: String?
+  /// 旧服待核实或切换到受限版本时暂用其他来源。用户改过来源或筛选后不再替他切回。
+  private var deferredPopular: (saved: ExploreConfiguration, fallback: ExploreConfiguration)?
 
   init(
     apiService: APIService,
@@ -704,6 +706,17 @@ class ExploreViewModel: ObservableObject {
     loadLocalConfig()
     pluginFilterControls = PluginFilterControlParser.parse(configuration.selectedSource.descriptor?.filter_ui ?? [])
     applySources()
+    apiService.popularSubscriptionAccessChanges.sink { [weak self] allowed in
+      guard let self else { return }
+      if allowed, let deferred = self.deferredPopular {
+        self.deferredPopular = nil
+        if self.configuration == deferred.fallback {
+          self.teardownPaginator()
+          self.configuration = deferred.saved
+        }
+      }
+      self.applySources()
+    }.store(in: &cancellables)
     apiService.accountData.changes(for: [.exploreVisibility, .exploreOrder, .exploreDefault])
       .sink { [weak self] ids in
         guard let self else { return }
@@ -1079,14 +1092,9 @@ class ExploreViewModel: ObservableObject {
   private func setupPaginator(for path: String) {
     paginator?.cancel()
     paginatorCancellable?.cancel()
-    guard apiService.accessPolicy.canExplore else {
-      paginator = nil
-      return
-    }
-
     var seenKeys = Set<String>()
     let source = selectedSource
-    guard source != .subscriptionShare || apiService.accessPolicy.canViewShares else {
+    guard apiService.accessPolicy.canUseExploreSource(source) else {
       paginator = nil
       return
     }
@@ -1151,7 +1159,8 @@ class ExploreViewModel: ObservableObject {
   /// 恢复配置、解析最新描述等程序化写入不走这里，不会被重置。
   func selectSource(_ source: DiscoverSource) {
     let previous = selectedSource
-    guard source != previous else { return }
+    guard source != previous, apiService.accessPolicy.canUseExploreSource(source) else { return }
+    deferredPopular = nil
     selectedSource = source
     onSourceChanged(from: previous)
   }
@@ -1206,6 +1215,7 @@ class ExploreViewModel: ObservableObject {
   }
 
   func restoreConfiguration(_ saved: ExploreConfiguration) {
+    deferredPopular = nil
     configuration = saved
     pluginFilterControls = PluginFilterControlParser.parse(saved.selectedSource.descriptor?.filter_ui ?? [])
     applySources()
@@ -1213,12 +1223,15 @@ class ExploreViewModel: ObservableObject {
 
   // MARK: - 本地显隐/顺序/默认配置
 
-  /// 插件来源要出现在最近一次成功的目录里才允许保存；内置来源始终可保存。
-  var canSaveCurrentConfigurationAsDefault: Bool { isSelectedPluginInCatalog }
+  /// 只保存可用来源，插件还要出现在最近一次成功的目录里。
+  var canSaveCurrentConfigurationAsDefault: Bool {
+    isSelectedPluginInCatalog && apiService.accessPolicy.canUseExploreSource(selectedSource)
+  }
 
   /// 把正在看的来源/类型/筛选存为默认；当前页面已经生效。
   func saveCurrentConfigurationAsDefault() {
     guard canSaveCurrentConfigurationAsDefault else { return }
+    deferredPopular = nil
     apiService.accountData.save(configuration, for: .exploreDefault)
   }
 
@@ -1379,9 +1392,8 @@ class ExploreViewModel: ObservableObject {
       if loadsResults { teardownPaginator() }
       return
     }
-    var sources = DiscoverSource.allCases.filter {
-      $0 != .subscriptionShare || apiService.accessPolicy.canViewShares
-    }
+    let policy = apiService.accessPolicy
+    var sources = DiscoverSource.allCases.filter { policy.canUseExploreSource($0) }
     sources.append(contentsOf: extraSourceSnapshot.map(DiscoverSource.custom))
 
     if sourcePolicy != .topShelf {
@@ -1396,7 +1408,7 @@ class ExploreViewModel: ObservableObject {
     if !loadsResults {
       if let latest = sources.first(where: { $0.id == selectedSource.id }) {
         applyDescriptor(of: latest)
-      } else if selectedSource == .subscriptionShare && !apiService.accessPolicy.canViewShares {
+      } else if !policy.canUseExploreSource(selectedSource) {
         if let fallback = sources.first { selectSource(fallback) }
       } else {
         // 目录里已经没有这个来源：保留旧描述供 Top Shelf 草稿继续展示和编辑。
@@ -1406,8 +1418,17 @@ class ExploreViewModel: ObservableObject {
       return
     }
 
+    let previous = configuration
+    if !policy.canReadPopularSubscriptions, lastPaginatorReloadKey?.hasPrefix("\(DiscoverSource.popular.id)\u{0}") == true {
+      paginator?.clear()
+      paginator?.retire()
+      teardownPaginator()
+    }
     availableSources = sources
     reconcileBrowseSelection()
+    if previous.selectedSource == .popular, !policy.canReadPopularSubscriptions {
+      deferredPopular = (previous, configuration)
+    }
   }
 
   /// 用目录里的最新来源描述替换当前来源，保留已保存的插件筛选值。

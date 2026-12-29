@@ -1,4 +1,5 @@
 import Foundation
+import Kingfisher
 import XCTest
 
 @testable import MoviePilot_TV
@@ -54,6 +55,56 @@ final class ImageProxyEncodingTests: XCTestCase {
 
     XCTAssertNotEqual(uncached, cached)
     XCTAssertEqual(cached.path, "/api/v1/system/cache/image")
+  }
+
+  func testLocalMediaArtworkUsesProtectedMemberEndpointUnderProxyPrefix() throws {
+    let service = fixtureClient
+    service.baseURLForTesting = "https://images.local/reverse/mp"
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
+    let id = "0123456789abcdef0123456789abcdef"
+    for index in -4 ... -1 {
+      let raw = "/api/v1/mediaserver/chapter-image?server=MoviePilot+Local&itemid=\(id)&index=\(index)"
+      let item = MediaServerPlayItem(id: id, title: "本地", image: raw, server_type: .init(rawValue: "local"))
+      let url = try XCTUnwrap(item.imageURLs(cardPosterPixelWidth: 384, using: service).image)
+      XCTAssertEqual(url.path, "/reverse/mp/api/v1/mediaserver/chapter-image")
+      XCTAssertEqual(url.host, "images.local")
+      XCTAssertEqual(url, item.imageURLs(using: service).image)
+      XCTAssertEqual(thumbnailQuery(url), ["server": "MoviePilot Local", "itemid": id, "index": String(index)])
+      XCTAssertNotNil(service.imageRequestModifier(for: url))
+      XCTAssertNotNil(service.imageRedirectHandler(for: url))
+      XCTAssertNotNil(service.imageDownloader(for: url))
+      let options = KingfisherParsedOptionsInfo(service.imageOptions(for: url))
+      XCTAssertTrue(options.cacheMemoryOnly)
+      XCTAssertTrue(options.forceRefresh)
+      let other = APIService.isolatedTestingInstance()
+      other.baseURLForTesting = service.baseURL
+      other.settingsForTesting = service.settingsForTesting
+      XCTAssertNotEqual(service.imageSource(for: url).cacheKey, other.imageSource(for: url).cacheKey)
+    }
+  }
+
+  func testLocalArtworkRejectsUntrustedPathsAndUnavailableEditions() throws {
+    let api = fixtureClient
+    api.baseURLForTesting = "https://images.local/mp"
+    let path = "/api/v1/mediaserver/chapter-image"
+    let id = "0123456789abcdef0123456789abcdef"
+    let query = "?server=MoviePilot%20Local&itemid=\(id)&index=-1"
+    func poster(_ image: String) -> URL? { api.getMediaServerPosterImageURL(image: image, useCookies: true) }
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0-1")
+    XCTAssertNotNil(poster(path + query))
+    for bad in [
+      path + query + "&token=test", path + query + "&index=-2", path + query + "#test",
+      path + query.replacingOccurrences(of: "-1", with: "0"), path + query.replacingOccurrences(of: "-1", with: "-5"),
+      path + query.replacingOccurrences(of: id, with: "../test"), path + query.replacingOccurrences(of: "MoviePilot", with: "Other"),
+      "//other.local" + path + query, "/api/v1/system/env" + query, path + "/../chapter-image" + query,
+    ] {
+      XCTAssertNil(poster(bad), bad)
+    }
+    for settings in [GlobalSettings(BACKEND_VERSION: "v3.4.0", APP_EDITION: "lite"),
+                     GlobalSettings(BACKEND_VERSION: "v3.3.10"), GlobalSettings(BACKEND_VERSION: "dev")] {
+      api.settingsForTesting = settings
+      XCTAssertNil(poster(path + query))
+    }
   }
 
   func testMediaServerPosterProxyPreservesNestedQueryAndFragment() throws {

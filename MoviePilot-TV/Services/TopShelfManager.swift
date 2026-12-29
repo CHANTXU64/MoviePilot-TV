@@ -139,7 +139,11 @@ final class TopShelfManager: ObservableObject {
           self?.handleSettingsChange(settings)
         }
         self.backendVersionObservation = self.apiService.backendVersionChanges.sink { [weak self] _ in
-          self?.updateBackendAvailability()
+          guard let self, self.updateBackendAvailability(), self.selection != nil,
+            !self.isSelectionPermitted(in: self.apiService.session) else { return }
+          self.refreshTask?.cancel()
+          self.refreshTask = nil
+          self.stronglyInvalidate(for: self.apiService.session)
         }
       }
       if self.selectionProfile != state.profileKey { self.reloadSelection() }

@@ -1221,7 +1221,7 @@ struct SystemView: View {
         topShelfManager.select(TopShelfSelection(exploration: topShelfExplore.configuration), from: apiService)
         pop()
       } label: { row("保存") }
-        .disabled(topShelfExplore.selectedSource == .subscriptionShare && !apiService.accessPolicy.canViewShares)
+        .disabled(!apiService.accessPolicy.canUseExploreSource(topShelfExplore.selectedSource))
         .focused($focusedItem, equals: .topShelfExploreSave)
     }
   }
@@ -1237,7 +1237,7 @@ struct SystemView: View {
         } label: {
           row(source.title, value: topShelfExplore.selectedSource.id == source.id ? "已选择" : nil)
         }
-        .disabled(source == .subscriptionShare && !apiService.accessPolicy.canViewShares)
+        .disabled(!apiService.accessPolicy.canUseExploreSource(source))
         .focused($focusedItem, equals: .topShelfExploreSourceOption(source.id))
       }
     }

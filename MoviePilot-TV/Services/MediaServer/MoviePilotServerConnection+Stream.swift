@@ -31,7 +31,7 @@ extension MoviePilotServerConnection {
       _ address: String, base: String, path: String, extra: [String: String] = [:]
     ) -> URL? {
       guard let url = routeURL(address),
-        var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+        let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
         parts.percentEncodedPath.hasSuffix("/api/v1/mediaserver/" + path)
       else { return nil }
       var expected = extra.merging(["itemid": info.item_id, "server": target.name]) { _, value in value }
@@ -40,15 +40,7 @@ extension MoviePilotServerConnection {
         guard let source = version.uniqueSourceID, source == info.media_source_id else { return nil }
         expected["media_source_id"] = source
       }
-      // Starlette 的 include_query_params 采用表单编码。先还原空格，保留 %2B 表示的加号。
-      parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%20")
-      guard let query = parts.queryItems, query.count == expected.count,
-        Set(query.map(\.name)).count == expected.count, query.allSatisfy({ expected[$0.name] == $0.value && $0.value != nil }),
-        let endpoint = try? relativeBackendEndpoint(path: "/mediaserver/" + path, params: expected),
-        let root = URL(string: base), let result = MediaServerBaseURL.resolve("/api/v1" + endpoint, under: root),
-        isMoviePilotAPIURL(result, baseURL: base)
-      else { return nil }
-      return result
+      return MediaServerBaseURL.moviePilotResource(parts, path: path, expected: expected, base: base)
     }
 
     /// 只有上游实际取流地址可以独立指认文件。缺少文件编号的地址不提供身份依据。

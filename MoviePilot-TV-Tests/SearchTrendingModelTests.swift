@@ -80,6 +80,31 @@ final class SearchTrendingModelTests: XCTestCase {
     XCTAssertNil(model.errorMessage)
   }
 
+  func testPopularTrendingRevocationClearsResultsAndBlocksLegacyRequest() async throws {
+    let api = makeService(subscribe: true, features: ["subscribe.share": false])
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.10")
+    let recorder = TrendingFetchRecorder()
+    let model = SearchTrendingModel(apiService: api, fetchRecommend: { path in
+      recorder.paths.append(path)
+      return [MediaInfo(tmdb_id: 7, title: "热门订阅", type: "电影")]
+    })
+    let config = ExploreConfiguration(source: .popular)
+    var request = makeRequest(api, path: config.apiPath)
+    request.selection = TopShelfSelection(exploration: config)
+    await model.load(request)
+    XCTAssertEqual(model.items.first?.tmdb_id, 7)
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
+    XCTAssertTrue(model.items.isEmpty)
+    await model.load(request)
+    await model.load(makeRequest(api, path: "/" + config.apiPath))
+    XCTAssertEqual(recorder.paths, [config.apiPath])
+    XCTAssertTrue(model.items.isEmpty)
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.10")
+    await model.load(request)
+    XCTAssertEqual(model.items.first?.tmdb_id, 7)
+    XCTAssertEqual(recorder.paths.count, 2)
+  }
+
   func testTrendingUsesSubscriptionSharesForShareShelves() async throws {
     let service = makeService(subscribe: true)
     let recorder = TrendingFetchRecorder()

@@ -32,6 +32,7 @@ final class SearchTrendingModel: ObservableObject {
   @Published private var loadedRequest: Request?
   @Published private(set) var interruptedRequest: Request?
   private var displayedRequest: Request?
+  private var accessObservation: AnyCancellable?
 
   init(
     apiService: APIService,
@@ -48,6 +49,10 @@ final class SearchTrendingModel: ObservableObject {
         try await apiService.fetchSubscriptionShares(path: path, page: 1)
       }
     self.runs = SearchRunGate(apiService: apiService, permission: .discovery)
+    accessObservation = apiService.popularSubscriptionAccessChanges.sink { [weak self] _ in
+      guard let self, let request = self.displayedRequest, !self.canPublish(request) else { return }
+      self.clearRequest()
+    }
   }
 
   /// 首次加载和手动重试都由搜索页同一个可取消的可见性任务执行。
@@ -74,31 +79,31 @@ final class SearchTrendingModel: ObservableObject {
   private func canPublish(_ request: Request) -> Bool {
     guard let selection = request.selection else {
       // 旧调用方没有货架信息：入口权限要和发布门禁一致，发布门禁还要求能搜媒体。
-      guard apiService.accessPolicy.canSearchMedia else { return false }
+      guard apiService.accessPolicy.canSearchMedia,
+        apiService.accessPolicy.canReadRecommendation(path: request.requestPath) else { return false }
       return !request.isSubscriptionShare || apiService.accessPolicy.canViewShares
     }
     return apiService.accessPolicy.canPublish(selection)
   }
 
-  func reload(_ request: Request) async {
+  private func clearRequest() {
+    runs.end()
+    items = []
+    errorMessage = nil
+    isLoading = false
+    loadedRequest = nil
     interruptedRequest = nil
-    guard canPublish(request) else {
-      // 权限变化可能让此前在途的运行仍被当成 current，这里一并作废。
-      // 屏幕已经空掉，已加载身份也要清掉：切回有权限的那一档必须能重新拉，
-      // 不能因为 `loadedRequest` 还停在上一档被 `load` 的去重挡住。
-      runs.end()
-      items = []
-      errorMessage = nil
-      isLoading = false
-      loadedRequest = nil
-      displayedRequest = nil
-      return
-    }
+    displayedRequest = nil
+  }
+
+  func reload(_ request: Request) async {
+    guard canPublish(request) else { return clearRequest() }
+    interruptedRequest = nil
 
     // 同一档重试保留已有卡片，切换货架时撤下不匹配的内容。
     if displayedRequest != request {
       items = []
-      displayedRequest = nil
+      displayedRequest = request
     }
     loadedRequest = nil
     let run = runs.begin()
@@ -128,7 +133,6 @@ final class SearchTrendingModel: ObservableObject {
       // 分享转成普通媒体后，同一影片的多个分享会共用卡片身份。
       var seen = Set<String>()
       items = MediaInfo.deduplicate(fetched, existingKeys: &seen)
-      displayedRequest = request
       loadedRequest = request
       // 热门行和推荐页一样是浏览到的卡片，名字收进补全库。
       if request.isSubscriptionShare {

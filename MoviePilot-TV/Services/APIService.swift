@@ -353,6 +353,11 @@ class APIService: ObservableObject {
   /// 重登成功后发出新状态；重登失败而版本已变时，也会发出一次当前版本。
   /// 只关心版本号的订阅方要按 `readable` 去重。
   var backendVersionChanges: AnyPublisher<BackendVersion, Never> { versionChanges.eraseToAnyPublisher() }
+  var popularSubscriptionAccessChanges: AnyPublisher<Bool, Never> {
+    backendVersionChanges.map { [weak self] _ in self?.accessPolicy.canReadPopularSubscriptions == true }
+      .prepend(accessPolicy.canReadPopularSubscriptions).removeDuplicates().dropFirst().eraseToAnyPublisher()
+  }
+
   /// 规则读取权变化时发出，不含当前值。变为 `.pendingVersion` 表示当前凭据还没核实版本，不能沿用之前读到的规则。
   var ruleAccessChanges: AnyPublisher<AccessPolicy.RuleAccess, Never> {
     backendVersionChanges.compactMap { [weak self] _ in self?.accessPolicy.ruleAccess }
@@ -542,7 +547,7 @@ class APIService: ObservableObject {
 
   var imageConfigurationIdentity: String {
     let bangumiProxyEnabled = settings?.BANGUMI_PROXY_ENABLE?.value == true
-    return "\(baseURL)|\(useImageCache)|\(settings?.TMDB_IMAGE_DOMAIN ?? "")|\(bangumiProxyEnabled)|\(settings?.BANGUMI_IMAGE_DOMAIN ?? "")|\(mediaServerThumbnailSupported)"
+    return "\(baseURL)|\(useImageCache)|\(settings?.TMDB_IMAGE_DOMAIN ?? "")|\(bangumiProxyEnabled)|\(settings?.BANGUMI_IMAGE_DOMAIN ?? "")|\(mediaServerThumbnailSupported)|\(supportsLocalMediaServer)"
   }
 
   /// 接口缓存随会话作用域存活；尚未创建作用域时没有缓存可失效。
@@ -2195,8 +2200,13 @@ class APIService: ObservableObject {
   ///   3. 详情页面逻辑支撑：作为 fetchMediaRecommendations 和 fetchMediaSimilar 的底层实现，详情页不能直接调用。
   func fetchRecommend(path: String, page: Int = 1) async throws -> [MediaInfo] {
     let endpoint = try relativeBackendEndpoint(path: path, params: ["page": String(page)])
-    let data = try await bearerRequest(endpoint: endpoint)
-    return try await decodeOrUnwrap([MediaInfo].self, from: data)
+    let data = try await bearerRequest {
+      guard self.accessPolicy.canReadRecommendation(path: endpoint) else { throw CancellationError() }
+      return endpoint
+    }
+    let items = try await decodeOrUnwrap([MediaInfo].self, from: data)
+    guard accessPolicy.canReadRecommendation(path: endpoint) else { throw CancellationError() }
+    return items
   }
 
   func fetchDiscoverSources() async throws -> [DiscoverSourceDescriptor] {
@@ -4524,6 +4534,7 @@ class APIService: ObservableObject {
     image: String?, useCookies: Bool?, cardPosterPixelWidth: Int? = nil
   ) -> URL? {
     guard let path = image, !path.isEmpty else { return nil }
+    if path.hasPrefix("/") { return localMediaArtworkURL(path) }
     guard let encodedUrl = encodeURIComponent(path)
     else {
       return nil
@@ -4651,19 +4662,24 @@ class APIService: ObservableObject {
     }
   }
 
-  /// 已下载图片按完整地址共享内存和磁盘缓存；受保护图片的凭据、下载器和跳转仍归当前会话实例。
-  /// 前提：MoviePilot 图片接口（`/system/img`、`/system/cache/image`）不按用户区分同一地址的返回内容，
-  /// 若后端改为按用户校验图片权限或返回不同内容，须重新评估缓存分区。
+  /// 普通图片代理按完整地址共享缓存，成员专属图片的展示身份随会话实例隔离。
   func imageSource(for url: URL) -> Source {
     if url.isFileURL {
       return .provider(LocalFileImageDataProvider(fileURL: url))
+    }
+    if isLocalMediaArtwork(url) {
+      return .network(KF.ImageResource(downloadURL: url, cacheKey: "\(session.instanceID)|\(url.absoluteString)"))
     }
     return .network(KF.ImageResource(downloadURL: url))
   }
 
   func imageOptions(for url: URL) -> KingfisherOptionsInfo {
     guard let handler = imageRedirectHandler(for: url) else { return [] }
-    return [.downloader(runtime.imageDownloader), .redirectHandler(handler)]
+    var options: KingfisherOptionsInfo = [.downloader(runtime.imageDownloader), .redirectHandler(handler)]
+    if isLocalMediaArtwork(url) {
+      options += [.forceRefresh, .cacheMemoryOnly, TransientDecodedImage.skipMemoryCache]
+    }
+    return options
   }
 
   /// 受保护图片的跳转状态（一次下载一份）；公开图片不带凭据，不需要。

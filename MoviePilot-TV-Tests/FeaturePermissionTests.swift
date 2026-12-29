@@ -260,6 +260,34 @@ final class FeaturePermissionTests: XCTestCase {
     XCTAssertTrue(service(user(["subscribe.tv": false], admin: true), version: "v3.4.0").accessPolicy.canSubscribe(to: "电视剧"))
   }
 
+  func testPopularUsesSharePermissionOnlySince340AndKeepsMediaResponse() async throws {
+    let selection = TopShelfSelection(exploration: ExploreConfiguration(source: .popular))
+    XCTAssertFalse(selection.isSubscriptionShare)
+    for token in [user(["subscribe.share": false]), user(categories: ["discovery": true])] {
+      let old = BackendVersion("v3.3.10")
+      XCTAssertTrue(AccessPolicy(user: token, version: old).canPublish(selection))
+      XCTAssertTrue(AccessPolicy(user: token, version: old.afterRefreshFailure).canPublish(selection))
+      for version in [old.pending, .unknown, BackendVersion("v3.4.0"), BackendVersion("v3.4.0-1")] {
+        let policy = AccessPolicy(user: token, version: version)
+        XCTAssertFalse(policy.canUseExploreSource(.popular))
+        XCTAssertFalse(policy.canPublish(selection))
+        XCTAssertTrue(policy.canPublish(TopShelfSelection(exploration: ExploreConfiguration(source: .themoviedb))))
+      }
+      let api = service(token, version: "v3.4.0")
+      do {
+        _ = try await api.fetchRecommend(path: selection.requestPath)
+        XCTFail("无分享权限不应请求热门订阅")
+      } catch is CancellationError {}
+    }
+    XCTAssertTrue(FeaturePermissionProtocol.requests.isEmpty)
+    for token in [user(), user(["subscribe.share": false], admin: true)] {
+      let api = service(token, version: "v3.4.0")
+      XCTAssertTrue(api.accessPolicy.canPublish(selection))
+      let items = try await api.fetchRecommend(path: selection.requestPath)
+      XCTAssertEqual(items.first?.tmdb_id, 7)
+    }
+  }
+
   func testOperationPermissionsRequireCurrentCredentialAndWriteRecheck() throws {
     let token = user(["subscribe.tv": false, "subscribe.calendar": false], categories: ["subscribe": true])
     let old = BackendVersion("v3.3.10")
@@ -916,6 +944,7 @@ private final class FeaturePermissionProtocol: URLProtocol {
     let body: String
     switch path {
     case _ where url.pathComponents[1] == "denied": status = 403; body = "{}"
+    case "subscribe/popular": body = #"[{"tmdb_id":7,"type":"电影","title":"热门订阅"}]"#
     case "site":
       if url.pathComponents[1] == "reenter" || url.pathComponents[1] == "late"
         || (url.pathComponents[1] == "refresh" && Self.requests.count > 1)

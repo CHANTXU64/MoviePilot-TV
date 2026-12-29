@@ -49,6 +49,29 @@ extension APIService {
       canRequestSuperUserEndpoints: canRequestSuperUserEndpoints, backendVersion: backendVersion)
   }
 
+  /// 标准版本地库卡片仅返回站内相对地址。-1/-2/-3 分别为海报、背景、缩略图，-4 为分库封面。
+  func localMediaArtworkURL(_ path: String) -> URL? {
+    guard supportsLocalMediaServer, path.hasPrefix("/api/v1/mediaserver/chapter-image?"),
+      let parts = URLComponents(string: path), parts.fragment == nil,
+      let query = parts.queryItems,
+      let id = query.first(where: { $0.name == "itemid" })?.value,
+      id.utf8.count == 32, id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+      let index = query.first(where: { $0.name == "index" })?.value,
+      ["-1", "-2", "-3", "-4"].contains(index)
+    else { return nil }
+    return MediaServerBaseURL.moviePilotResource(
+      parts, path: "chapter-image", expected: ["server": PlaybackServer.localName, "itemid": id, "index": index],
+      base: baseURL)
+  }
+
+  /// 成员图片每次下载都需要重新授权，避免与普通服务器代理图或正数索引的章节图共用缓存策略。
+  func isLocalMediaArtwork(_ url: URL) -> Bool {
+    guard url.lastPathComponent == "chapter-image",
+      moviePilotImageEndpointSegments(url, baseURL: baseURL) == ["mediaserver", "chapter-image"],
+      let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return false }
+    return query.contains { $0.name == "index" && $0.value?.hasPrefix("-") == true }
+  }
+
   /// 获取媒体服务器配置
   /// - 对应前端: MoviePilot-Frontend/src/views/setting/AccountSettingSystem.vue, src/views/dashboard/MediaServerLatest.vue 等
   /// - 应用场景: 获取已配置的媒体服务器（Emby/Jellyfin/Plex）列表。该接口是首页仪表盘展示“最新入库”、“正在播放”及“媒体库统计”的基础数据源。
