@@ -397,15 +397,17 @@ struct MoviePilotMediaClient: Sendable {
       try Task.checkCancellation()
       try check()
       // 账号和权限错误中止整轮。单季数据异常时也保留其他季，唯一一季无法读取则保留原错误。
-      guard hasOtherSeasons else { throw error }
-      switch error as? APIError {
-      case .httpStatus(500...599, _, _), .httpStatus(404, _, _), .httpStatus(408, _, _), .httpStatus(429, _, _),
-        .networkError, .decodingError, .invalidResponse: break
-      default:
-        guard let failure = error as? MediaServerError, failure.reason == .invalidResponse else { throw error }
-      }
+      guard hasOtherSeasons, Self.isUnreadListing(error) else { throw error }
       let failure = gap(season.season_number, PlaybackError.message(for: error))
       return ServerEpisodeRead(items: [], unreadSeasons: [unread], gaps: [failure])
+    }
+  }
+
+  private static func isUnreadListing(_ error: Error) -> Bool {
+    switch error as? APIError {
+    case .httpStatus(500...599, _, _), .httpStatus(404, _, _), .httpStatus(408, _, _), .httpStatus(429, _, _),
+      .networkError, .decodingError, .invalidResponse: return true
+    default: return (error as? MediaServerError)?.reason == .invalidResponse
     }
   }
 
@@ -476,7 +478,8 @@ struct MoviePilotMediaClient: Sendable {
     if context.episodeGroup == nil, let target, let id = target.tmdbEpisodeID, !index.episodeIDs.contains(id) {
       do {
         _ = try await verifiedSupplement(
-          target, series: context.tmdbID, in: seasons, refreshMap: forceRefresh, refreshDetail: forceRefresh, onGap: onGap)
+          target, series: context.tmdbID, in: seasons, refreshMap: forceRefresh, refreshDetail: forceRefresh,
+          onUnread: { result.copyCoverage.unreadSupplements.append($0) }, onGap: onGap)
       } catch {
         try PlaybackServerPool.rethrowIfInterrupted(error)
         try check()
@@ -499,7 +502,8 @@ struct MoviePilotMediaClient: Sendable {
   /// 续播只接收本轮核实的那一集。同季可复用映射，各集仍分别核对详情和观看状态。
   func verifiedSupplement(
     _ target: MoviePilotEpisode, series: Int, in seasons: [ServerEpisodeRead.Season],
-    refreshMap: Bool, refreshDetail: Bool, onGap: () -> Void
+    refreshMap: Bool, refreshDetail: Bool,
+    onUnread: (EpisodeCopyCoverage.UnreadSupplement) -> Void = { _ in }, onGap: () -> Void
   ) async throws -> ServerMediaItem? {
     try checkSeasonMapAccess()
     guard let number = target.episodeNumber, number >= 0, let id = target.tmdbEpisodeID else { throw invalidEpisodes }
@@ -508,28 +512,48 @@ struct MoviePilotMediaClient: Sendable {
     // 其他季的缺口只能阻止判缺，不能否定在目标季查到的文件。
     var unresolved = seasons.contains { $0.number == nil }
     for season in candidates {
-      let snapshot = try await episodeIDs(in: season, forceRefresh: refreshMap)
+      func unread(_ itemID: String? = nil) {
+        onUnread(.init(season: season, episodeID: id, number: number, itemID: itemID))
+      }
+      let snapshot: PlaybackItemCache.SeasonMap
+      do {
+        snapshot = try await episodeIDs(in: season, forceRefresh: refreshMap)
+      } catch {
+        if Self.isUnreadListing(error) { unread() }
+        throw error
+      }
       // 增量映射不会推翻已列出的文件。已有条目发生冲突才撤销旧的整剧动作。
       let comparison = snapshot.compare(to: season)
       switch comparison {
       case .conflictingIDs:
         if snapshot.notifiedSeries.insert(series).inserted { onGap() }
         throw invalidEpisodes
-      case .incomplete: throw invalidEpisodes
+      case .incomplete:
+        unread(snapshot.entries[number])
+        throw invalidEpisodes
       case .same, .additional: break
       }
       let map = snapshot.entries
-      guard !map.isEmpty else { throw invalidEpisodes }
       guard let itemID = map[number] else {
-        unresolved = unresolved || capped(map.count) || comparison == .additional
+        if map.isEmpty || capped(map.count) || comparison == .additional {
+          unread()
+          unresolved = true
+        }
         continue
       }
       // 详情比季映射更早过期。新核对失败时不能再用旧的文件归属。
       snapshot.verified[number] = nil
       // 同一 ID 映射到多集时，不能只凭一份起始集详情推断其余内容。
       guard !seasons.contains(where: { $0.listed[itemID] != nil }),
-        map.values.filter({ $0 == itemID }).count == 1,
-        let detail = try await detail(itemID, forceRefresh: refreshDetail), detail.can_play == true,
+        map.values.filter({ $0 == itemID }).count == 1 else { throw invalidEpisodes }
+      let response: MoviePilotMediaItem?
+      do {
+        response = try await detail(itemID, forceRefresh: refreshDetail)
+      } catch {
+        if Self.isUnreadListing(error) { unread(itemID) }
+        throw error
+      }
+      guard let detail = response, detail.can_play == true,
         var file = detail.item(), file.kind == .episode, file.hasFile, file.id == itemID,
         file.seriesID == season.seriesID, file.seasonNumber == season.number, file.episodeNumber == number,
         file.episodeSeasonID == nil || season.id == nil || file.episodeSeasonID == season.id,

@@ -89,7 +89,12 @@ struct EpisodePanelSelection {
     let retained = current.map(pending.contains) == true
     offersPlayback = !pending.catalogUnavailable && (entry.offersPlayback || retained)
     let selection = chosen ?? (retained ? current : nil)
-    panel = offersPlayback ? Self.panel(for: entry, chosen: selection, current: current) : entry.panel
+    if pending.catalogUnavailable {
+      // 试看入库状态可以跨重读保留，但不能替代本轮服务器目录。
+      panel = .init(.caution, "未能读取媒体服务器配置", entry.availability?.message, buttons: [.recheck])
+    } else {
+      panel = offersPlayback ? Self.panel(for: entry, chosen: selection, current: current) : entry.panel
+    }
     if offersPlayback, selection == nil || current != nil {
       request = EpisodePanelFile.Request(
         episode: episode, candidate: current, availability: entry.availability, retry: retry
@@ -442,7 +447,7 @@ struct EpisodeActionSheet: View {
   }
 
   private var canPlay: Bool {
-    !isRechecking && saving == nil && Self.canStartPlayback(
+    selectedPanel.buttons.contains(.play) && !isRechecking && saving == nil && Self.canStartPlayback(
       chosen: chosen, current: current, needsConfirmation: entry.uncertainMatch?.match.requiresManualConfirmation == true,
       file: file, request: fileRequest)
   }

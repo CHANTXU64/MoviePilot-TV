@@ -531,6 +531,22 @@ nonisolated struct EpisodeCopyCoverage: Equatable, Sendable {
   var failed: Set<String> = []
   var unreadSeasons: [String: Set<ServerEpisodeRead.UnreadSeason>] = [:]
 
+  /// 页外补查只影响指定的这一集。映射已返回时，不能把旧选择带到新条目上。
+  struct UnreadSupplement: Equatable, Sendable {
+    let season: ServerEpisodeRead.Season
+    let episodeID: Int
+    let number: Int
+    let itemID: String?
+
+    func contains(_ file: EpisodeFileCandidate) -> Bool {
+      file.ownerID == season.seriesID && file.episode == episodeID
+        && file.item.seasonNumber == season.number && file.item.episodeNumber == number
+        && (file.item.episodeSeasonID == nil || season.id == nil || file.item.episodeSeasonID == season.id)
+        && season.listed[file.id.itemID] == nil && (itemID == nil || itemID == file.id.itemID)
+    }
+  }
+  var unreadSupplements: [UnreadSupplement] = []
+
   func missing(_ id: String) -> Bool {
     failed.contains(id) || searched?.contains(id) == false
   }
@@ -546,6 +562,7 @@ nonisolated struct PendingEpisodeFiles: Equatable, Sendable {
     if servers.contains(file.destination) { return true }
     guard let copy = file.ownerID, let coverage = copies[file.destination] else { return false }
     return coverage.missing(copy) || coverage.unreadSeasons[copy]?.contains { $0.contains(file.item) } == true
+      || coverage.unreadSupplements.contains { $0.contains(file) }
   }
 }
 

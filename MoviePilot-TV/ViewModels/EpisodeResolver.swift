@@ -325,8 +325,14 @@ final class EpisodeResolver {
     panel: PlaybackPanelRead?, pending: Set<String> = [], includeParts: Bool = true
   ) async throws -> EpisodePlaybackLookup {
     let searching = catalog.playable.first { pending.contains($0.name) }
-    let waiting = Set((pending.isEmpty ? [] : fileMemory?.records(for: context.tmdbID) ?? []).compactMap {
-      pending.contains($0.server) ? $0.episode : nil
+    // 同服其他副本还在读取时，已核实的首选只需等优先级更高的记录。
+    let saved = pending.isEmpty ? [] : fileMemory?.records(for: context.tmdbID) ?? []
+    let waiting = Set(saved.enumerated().compactMap { order, record -> Int? in
+      guard pending.contains(record.server) else { return nil }
+      for case .loaded(let index) in lookups where (index.rememberedOrder[record.episode] ?? -1) >= order {
+        return nil
+      }
+      return record.episode
     })
     let availability = episodes.map { episode in
       let live = EpisodeAvailability.resolve(episode, lookups: lookups)
@@ -1069,7 +1075,28 @@ final class EpisodeResolver {
     if (progressive && targets.count > 1) || servers != nil || round.panel != nil {
       var results = Array<ServerEpisodeLookup?>(repeating: nil, count: targets.count)
       try await readServers(targets, timeout: round.panel?.remaining) { server, publish -> ServerEpisodeLookup in
-        let index = try await lookup(server) { publish(.loaded($0)) }
+        let records = round.panel == nil ? [] : self.fileMemory?.records(for: context.tmdbID).filter {
+          $0.server == server.name && ids.contains($0.episode)
+        } ?? []
+        // 清单和首选复核分别推进。只有最新清单的复核结果可以回填，不能让慢详情阻塞下一个副本。
+        var verification: Task<Void, Never>?
+        defer { verification?.cancel() }
+        let index = try await lookup(server) { partial in
+          verification?.cancel()
+          publish(.loaded(partial))
+          guard records.contains(where: { record in
+            partial.candidates(for: record.episode, series: record.series, on: server).contains {
+              $0.id.itemID == record.item && $0.item.seriesID == record.copy
+            }
+          }) else { return }
+          verification = Task { @MainActor in
+            guard let checked = try? await self.applyingMemory(
+              to: [.loaded(partial)], for: ids, context: context, targets: [server], panel: round.panel
+            ).first, case .loaded = checked, !Task.isCancelled else { return }
+            publish(checked)
+          }
+        }
+        verification?.cancel()
         return try await self.applyingMemory(to: [index], for: ids, context: context, targets: [server], panel: round.panel)[0]
       } consume: { position, result, pending in
         results[position] = result
