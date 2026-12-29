@@ -113,6 +113,13 @@ final class CompatibilityManifestTests: XCTestCase {
 
 @MainActor
 final class CompatibilityManifestServiceTests: XCTestCase {
+  private func makeService(
+    defaults: UserDefaults, now: @escaping () -> Date = { Date() },
+    fetch: @escaping @Sendable () async -> CompatibilityManifestFetchResult = { .failed }
+  ) -> AppUpdateService {
+    AppUpdateService(defaults: defaults, now: now, fetchManifest: fetch, fetchRelease: { .noRelease })
+  }
+
   func testIncompatibleThresholdMatchesExactTVVersionAndCanBeRevoked() async throws {
     let suite = "CompatibilityManifestTests.\(UUID().uuidString)"
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -126,8 +133,8 @@ final class CompatibilityManifestServiceTests: XCTestCase {
           {"tvVersion":"0.99.1", "compatibleMoviePilotVersions":["v3.2.17"]\(field)}
         ]}
         """.utf8)
-      let service = CompatibilityManifestService(defaults: defaults, now: { clock }) { .document(data) }
-      return await service.refreshIfNeeded(appVersion: tv)
+      let service = makeService(defaults: defaults, now: { clock }) { .document(data) }
+      return await service.refreshIfNeeded(appVersion: tv).compatibility
     }
 
     let threshold = #","incompatibleMoviePilotFrom":"v3.2.18-1""#
@@ -136,7 +143,7 @@ final class CompatibilityManifestServiceTests: XCTestCase {
     for version in ["v3.2.18-1", "3.2.18-2", "v3.2.19", "v4.0.0"] {
       XCTAssertTrue(first.isIncompatible(try XCTUnwrap(MoviePilotVersion(version))))
     }
-    let restored = CompatibilityManifestService(defaults: defaults).cachedSnapshot(appVersion: "0.99.1")
+    let restored = makeService(defaults: defaults).cachedSnapshot(appVersion: "0.99.1").compatibility
     XCTAssertEqual(restored, first)
     let otherApp = await refresh(threshold, tv: "0.99.2")
     XCTAssertNil(otherApp.incompatibleFrom)
@@ -150,7 +157,7 @@ final class CompatibilityManifestServiceTests: XCTestCase {
     _ = await refresh(threshold)
     let removed = await refresh("")
     XCTAssertNil(removed.incompatibleFrom)
-    XCTAssertEqual(removed, CompatibilityManifestService(defaults: defaults).cachedSnapshot(appVersion: "v0.99.1"))
+    XCTAssertEqual(removed, makeService(defaults: defaults).cachedSnapshot(appVersion: "v0.99.1").compatibility)
   }
 
   func testOldSegmentCacheHasNoIncompatibilityThreshold() throws {
@@ -159,7 +166,7 @@ final class CompatibilityManifestServiceTests: XCTestCase {
     defer { defaults.removePersistentDomain(forName: suite) }
     defaults.set(Data(#"{"0.99.1":{"versions":["v3.2.16"],"wasExactMatch":true}}"#.utf8),
       forKey: "compatibilityManifestSegmentsByTVVersion")
-    let restored = CompatibilityManifestService(defaults: defaults).cachedSnapshot(appVersion: "v0.99.1")
+    let restored = makeService(defaults: defaults).cachedSnapshot(appVersion: "v0.99.1").compatibility
     XCTAssertEqual(restored.versions.map(\.description), ["v3.2.16"])
     XCTAssertNil(restored.incompatibleFrom)
   }
@@ -175,25 +182,21 @@ final class CompatibilityManifestServiceTests: XCTestCase {
       """.utf8)
     let cleared = ManifestFixture.document([(ManifestFixture.appSegment, [])])
     let calls = ManifestCallCounter()
-    let manifest = CompatibilityManifestService(defaults: defaults, now: { clock }) {
-      .document(calls.increment() == 1 ? rule : cleared)
-    }
+    let service = AppUpdateService(defaults: defaults, now: { clock },
+      fetchManifest: { .document(calls.increment() == 1 ? rule : cleared) },
+      fetchRelease: { .installable("v999.0.0") })
     let client = APIService.isolatedTestingInstance()
-    let settings = SystemViewModel(apiService: client,
-      appUpdateService: AppUpdateService(defaults: defaults, fetch: { .installable("v999.0.0") }), manifestService: manifest)
+    let settings = SystemViewModel(apiService: client, appUpdateService: service)
     client.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v99.0.0")
     let unverified = try XCTUnwrap(settings.backendVersionStatusLine)
     XCTAssertFalse(unverified.isIncompatible)
-    await settings.checkCompatibilityManifestIfNeeded()
+    await settings.checkVersionsIfNeeded()
     let incompatible = SystemViewModel.StatusLine(
       text: "当前连接的 MoviePilot v99.0.0 与此版本的 MoviePilot-TV 不兼容", isIncompatible: true)
-    XCTAssertEqual(settings.versionStatusLines, [incompatible])
-    XCTAssertNil(settings.availableAppUpdateVersion)
-    await settings.checkAppUpdateIfNeeded()
     let download = SystemViewModel.StatusLine(text: "有新版本 v999.0.0，请在原安装渠道查看更新", isIncompatible: false)
     XCTAssertEqual(settings.versionStatusLines, [incompatible, download])
     clock.addTimeInterval(VersionCheckSchedule.regularInterval)
-    await settings.checkCompatibilityManifestIfNeeded()
+    await settings.checkVersionsIfNeeded()
     XCTAssertEqual(settings.versionStatusLines, [unverified, download])
   }
 
@@ -207,7 +210,7 @@ final class CompatibilityManifestServiceTests: XCTestCase {
     let data = ManifestFixture.document([
       (ManifestFixture.appSegment, ["v3.2.15", "v3.2.16"])
     ])
-    let service = CompatibilityManifestService(
+    let service = makeService(
       defaults: defaults,
       now: { clock },
       fetch: {
@@ -215,16 +218,16 @@ final class CompatibilityManifestServiceTests: XCTestCase {
         return .document(data)
       })
 
-    XCTAssertTrue(service.cachedSnapshot(appVersion: ManifestFixture.appVersion).versions.isEmpty)
+    XCTAssertTrue(service.cachedSnapshot(appVersion: ManifestFixture.appVersion).compatibility.versions.isEmpty)
 
-    let first = await service.refreshIfNeeded(appVersion: ManifestFixture.appVersion)
+    let first = await service.refreshIfNeeded(appVersion: ManifestFixture.appVersion).compatibility
     XCTAssertEqual(first.versions.map(\.description), ["v3.2.15", "v3.2.16"])
     XCTAssertEqual(counter.count, 1)
     XCTAssertEqual(
-      service.cachedSnapshot(appVersion: ManifestFixture.appVersion).versions.map(\.description),
+      service.cachedSnapshot(appVersion: ManifestFixture.appVersion).compatibility.versions.map(\.description),
       ["v3.2.15", "v3.2.16"])
 
-    let throttled = await service.refreshIfNeeded(appVersion: ManifestFixture.appVersion)
+    let throttled = await service.refreshIfNeeded(appVersion: ManifestFixture.appVersion).compatibility
     XCTAssertEqual(throttled.versions.count, 2)
     XCTAssertEqual(counter.count, 1, "节流期内不得重复请求")
 
@@ -242,12 +245,12 @@ final class CompatibilityManifestServiceTests: XCTestCase {
     let appVersion = ManifestFixture.appVersion
     func refresh(_ data: Data) async -> [String] {
       clock = clock.addingTimeInterval(VersionCheckSchedule.regularInterval + 1)
-      let service = CompatibilityManifestService(defaults: defaults, now: { clock }, fetch: { .document(data) })
-      return await service.refreshIfNeeded(appVersion: appVersion).versions.map(\.description)
+      let service = makeService(defaults: defaults, now: { clock }, fetch: { .document(data) })
+      return await service.refreshIfNeeded(appVersion: appVersion).compatibility.versions.map(\.description)
     }
     func cached() -> [String] {
-      CompatibilityManifestService(defaults: defaults)
-        .cachedSnapshot(appVersion: appVersion).versions.map(\.description)
+      makeService(defaults: defaults)
+        .cachedSnapshot(appVersion: appVersion).compatibility.versions.map(\.description)
     }
 
     let first = await refresh(
@@ -284,19 +287,19 @@ final class CompatibilityManifestServiceTests: XCTestCase {
     defer { defaults.removePersistentDomain(forName: suite) }
     let date = Date(timeIntervalSince1970: 1_800_000_000)
     let beforePruning = ManifestFixture.document([("0.99", ["v3.2.16"]), ("0.99.1", [])])
-    let first = CompatibilityManifestService(defaults: defaults, now: { date }, fetch: { .document(beforePruning) })
-    let revoked = await first.refreshIfNeeded(appVersion: "v0.99.1")
-    let fallback = await first.refreshIfNeeded(appVersion: "v0.99.2")
+    let first = makeService(defaults: defaults, now: { date }, fetch: { .document(beforePruning) })
+    let revoked = await first.refreshIfNeeded(appVersion: "v0.99.1").compatibility
+    let fallback = await first.refreshIfNeeded(appVersion: "v0.99.2").compatibility
     XCTAssertTrue(revoked.versions.isEmpty)
     XCTAssertEqual(fallback.versions.map(\.description), ["v3.2.16"])
 
     let pruned = ManifestFixture.document([("0.99.x", ["v3.2.16", "v3.2.17"])])
-    let later = CompatibilityManifestService(
+    let later = makeService(
       defaults: defaults, now: { date.addingTimeInterval(VersionCheckSchedule.regularInterval) }, fetch: { .document(pruned) })
-    let exactWasPruned = await later.refreshIfNeeded(appVersion: "v0.99.1")
-    let refreshedFallback = await later.refreshIfNeeded(appVersion: "v0.99.2")
+    let exactWasPruned = await later.refreshIfNeeded(appVersion: "v0.99.1").compatibility
+    let refreshedFallback = await later.refreshIfNeeded(appVersion: "v0.99.2").compatibility
     XCTAssertTrue(exactWasPruned.versions.isEmpty, "删掉精确段不能恢复已撤销的版本")
-    XCTAssertTrue(later.cachedSnapshot(appVersion: "v0.99.1").versions.isEmpty)
+    XCTAssertTrue(later.cachedSnapshot(appVersion: "v0.99.1").compatibility.versions.isEmpty)
     XCTAssertEqual(refreshedFallback.versions.map(\.description), ["v3.2.16", "v3.2.17"])
   }
 
@@ -308,20 +311,20 @@ final class CompatibilityManifestServiceTests: XCTestCase {
 
     var clock = Date(timeIntervalSince1970: 1_800_000_000)
     let malformed = Data("not json".utf8)
-    let failure = CompatibilityManifestService(defaults: defaults, now: { clock }, fetch: { .document(malformed) })
-    let cachedOnFailure = await failure.refreshIfNeeded(appVersion: "v0.99.2")
+    let failure = makeService(defaults: defaults, now: { clock }, fetch: { .document(malformed) })
+    let cachedOnFailure = await failure.refreshIfNeeded(appVersion: "v0.99.2").compatibility
     XCTAssertEqual(cachedOnFailure.versions.map(\.description), ["v3.2.14"])
 
     let newDocument = ManifestFixture.document([("0.99", ["v3.2.16"]), ("0.99.2", ["v3.2.15"])])
-    let retry = CompatibilityManifestService(defaults: defaults, now: { clock }, fetch: { .document(newDocument) })
+    let retry = makeService(defaults: defaults, now: { clock }, fetch: { .document(newDocument) })
     clock = clock.addingTimeInterval(60 * 60 - 1)
-    let stillCached = await retry.refreshIfNeeded(appVersion: "v0.99.2")
+    let stillCached = await retry.refreshIfNeeded(appVersion: "v0.99.2").compatibility
     XCTAssertEqual(stillCached.versions.map(\.description), ["v3.2.14"])
 
     clock = clock.addingTimeInterval(1)
-    let newExact = await retry.refreshIfNeeded(appVersion: "v0.99.2")
+    let newExact = await retry.refreshIfNeeded(appVersion: "v0.99.2").compatibility
     XCTAssertEqual(newExact.versions.map(\.description), ["v3.2.15"])
-    let legacyRevoked = await retry.refreshIfNeeded(appVersion: "v0.99.1")
+    let legacyRevoked = await retry.refreshIfNeeded(appVersion: "v0.99.1").compatibility
     XCTAssertTrue(legacyRevoked.versions.isEmpty, "迁移后保留旧缓存中的显式撤销")
   }
 
@@ -334,28 +337,28 @@ final class CompatibilityManifestServiceTests: XCTestCase {
     let counter = ManifestCallCounter()
     let initial = ManifestFixture.document([("0.99.1", ["v3.2.14"])])
     let updated = ManifestFixture.document([("0.99.1", ["v3.2.15"])])
-    let service = CompatibilityManifestService(defaults: defaults, now: { clock }) {
+    let service = makeService(defaults: defaults, now: { clock }) {
       switch counter.increment() {
       case 1: return .init(data: initial, statusCode: 200)
       case 2: return .init(data: Data(), statusCode: 404)
       default: return .init(data: updated, statusCode: 200)
       }
     }
-    let first = await service.refreshIfNeeded(appVersion: "v0.99.1")
+    let first = await service.refreshIfNeeded(appVersion: "v0.99.1").compatibility
     XCTAssertEqual(first.versions.map(\.description), ["v3.2.14"])
 
     clock = clock.addingTimeInterval(VersionCheckSchedule.regularInterval)
-    let missing = await service.refreshIfNeeded(appVersion: "v0.99.1")
+    let missing = await service.refreshIfNeeded(appVersion: "v0.99.1").compatibility
     XCTAssertEqual(missing, first)
-    XCTAssertEqual(service.cachedSnapshot(appVersion: "v0.99.1"), first)
+    XCTAssertEqual(service.cachedSnapshot(appVersion: "v0.99.1").compatibility, first)
 
     clock = clock.addingTimeInterval(VersionCheckSchedule.regularInterval - 1)
-    let throttled = await service.refreshIfNeeded(appVersion: "v0.99.1")
+    let throttled = await service.refreshIfNeeded(appVersion: "v0.99.1").compatibility
     XCTAssertEqual(throttled, first)
     XCTAssertEqual(counter.count, 2)
 
     clock = clock.addingTimeInterval(1)
-    let refreshed = await service.refreshIfNeeded(appVersion: "v0.99.1")
+    let refreshed = await service.refreshIfNeeded(appVersion: "v0.99.1").compatibility
     XCTAssertEqual(refreshed.versions.map(\.description), ["v3.2.15"])
     XCTAssertEqual(counter.count, 3)
   }
@@ -370,7 +373,7 @@ final class CompatibilityManifestServiceTests: XCTestCase {
     let data = ManifestFixture.document([
       ("0.98.3", ["v3.2.14"]), ("0.98.4", ["v3.2.15"]),
     ])
-    let service = CompatibilityManifestService(
+    let service = makeService(
       defaults: defaults,
       now: { clock },
       fetch: {
@@ -378,11 +381,11 @@ final class CompatibilityManifestServiceTests: XCTestCase {
         return .document(data)
       })
 
-    let old = await service.refreshIfNeeded(appVersion: "0.98.3")
+    let old = await service.refreshIfNeeded(appVersion: "0.98.3").compatibility
     XCTAssertEqual(old.versions.map(\.description), ["v3.2.14"])
 
     // 刚升级 App：新版本那份还是空的，不能被旧版本刚拉过的时间挡住。
-    let upgraded = await service.refreshIfNeeded(appVersion: "0.98.4")
+    let upgraded = await service.refreshIfNeeded(appVersion: "0.98.4").compatibility
     XCTAssertEqual(upgraded.versions.map(\.description), ["v3.2.15"])
     XCTAssertEqual(counter.count, 2)
 
@@ -397,11 +400,11 @@ final class CompatibilityManifestServiceTests: XCTestCase {
 
     let base = Date(timeIntervalSince1970: 1_800_000_000)
     let data = ManifestFixture.document([(ManifestFixture.appSegment, ["v3.2.15"])])
-    let first = CompatibilityManifestService(defaults: defaults, now: { base }, fetch: { .document(data) })
+    let first = makeService(defaults: defaults, now: { base }, fetch: { .document(data) })
     _ = await first.refreshIfNeeded(appVersion: ManifestFixture.appVersion)
 
     let counter = ManifestCallCounter()
-    let rolledBack = CompatibilityManifestService(
+    let rolledBack = makeService(
       defaults: defaults,
       now: { base.addingTimeInterval(-3600) },
       fetch: {
@@ -420,14 +423,14 @@ final class CompatibilityManifestServiceTests: XCTestCase {
     let gate = ManifestFetchGate()
     let counter = ManifestCallCounter()
     let data = ManifestFixture.document([(ManifestFixture.appSegment, ["v3.2.15"])])
-    let first = CompatibilityManifestService(
+    let first = makeService(
       defaults: defaults,
       fetch: {
         _ = counter.increment()
         await gate.wait()
         return .document(data)
       })
-    let inFlight = Task { await first.refreshIfNeeded(appVersion: ManifestFixture.appVersion) }
+    let inFlight = Task { await first.refreshIfNeeded(appVersion: ManifestFixture.appVersion).compatibility }
 
     var waited = 0
     while counter.count == 0, waited < 200 {
@@ -437,14 +440,14 @@ final class CompatibilityManifestServiceTests: XCTestCase {
     XCTAssertEqual(counter.count, 1, "第一次请求应已进入网络阶段")
 
     let rebuiltCounter = ManifestCallCounter()
-    let rebuilt = CompatibilityManifestService(
+    let rebuilt = makeService(
       defaults: defaults,
       fetch: {
         _ = rebuiltCounter.increment()
         return .document(data)
       })
     let rebuiltTask = Task {
-      await rebuilt.refreshIfNeeded(appVersion: String(ManifestFixture.appVersion.dropFirst()))
+      await rebuilt.refreshIfNeeded(appVersion: String(ManifestFixture.appVersion.dropFirst())).compatibility
     }
     try await Task.sleep(for: .milliseconds(50))
 
@@ -471,19 +474,16 @@ final class CompatibilityManifestServiceTests: XCTestCase {
     let empty = ManifestFixture.document([(ManifestFixture.appSegment, [])])
     let calls = ManifestCallCounter()
     var clock = Date(timeIntervalSince1970: 1_800_000_000)
-    let manifest = CompatibilityManifestService(defaults: defaults, now: { clock }) {
+    let manifest = makeService(defaults: defaults, now: { clock }) {
       .document(calls.increment() == 1 ? data : empty)
     }
-    let model = SystemViewModel(
-      apiService: service,
-      appUpdateService: AppUpdateService(defaults: defaults, fetch: { .failed }),
-      manifestService: manifest)
+    let model = SystemViewModel(apiService: service, appUpdateService: manifest)
 
     model.backendVersion = firstRemote
     XCTAssertEqual(model.latestCompatibleMoviePilotVersion, latest.description)
     XCTAssertNotNil(model.backendVersionStatusLine)
 
-    await model.checkCompatibilityManifestIfNeeded()
+    await model.checkVersionsIfNeeded()
 
     XCTAssertEqual(model.latestCompatibleMoviePilotVersion, secondRemote)
     XCTAssertNil(model.backendVersionStatusLine)
@@ -495,7 +495,7 @@ final class CompatibilityManifestServiceTests: XCTestCase {
 
     model.backendVersion = firstRemote
     clock = clock.addingTimeInterval(VersionCheckSchedule.regularInterval)
-    await model.checkCompatibilityManifestIfNeeded()
+    await model.checkVersionsIfNeeded()
     XCTAssertEqual(model.latestCompatibleMoviePilotVersion, latest.description)
     XCTAssertNotNil(model.backendVersionStatusLine, "撤销远端登记后恢复提示")
 
@@ -524,9 +524,8 @@ final class CompatibilityUpdateNoticeTests: XCTestCase {
   ) -> ContentViewModel {
     let rule = rule
     return ContentViewModel(manager: manager, warningDefaults: defaults, appVersion: "v0.99.1",
-      manifestService: CompatibilityManifestService(defaults: defaults, now: { self.clock },
-        fetch: manifest ?? { .document(rule) }),
-      appUpdateService: AppUpdateService(defaults: defaults, now: { self.clock }, fetch: release))
+      appUpdateService: AppUpdateService(defaults: defaults, now: { self.clock },
+        fetchManifest: manifest ?? { .document(rule) }, fetchRelease: release))
   }
 
   private func connect(_ version: String, server: String = "one") {
@@ -542,7 +541,7 @@ final class CompatibilityUpdateNoticeTests: XCTestCase {
     await model.checkCompatibilityUpdate(for: connection)
   }
 
-  func testOnlyExplicitThresholdChecksForReleaseAndOnlyNewIPAAlerts() async throws {
+  func testCombinedCheckOnlyAlertsForExplicitThresholdAndNewIPA() async throws {
     let counter = ManifestCallCounter()
     let root = model(release: {
       switch counter.increment() {
@@ -555,7 +554,7 @@ final class CompatibilityUpdateNoticeTests: XCTestCase {
     connect("v3.5.1")
     try await refresh(root)
     XCTAssertNil(root.compatibilityUpdateNotice, "仅超过最新兼容版本不弹窗")
-    XCTAssertEqual(counter.count, 0)
+    XCTAssertEqual(counter.count, 1, "未命中不兼容起点时也一起检查新版")
     connect("v3.5.2")
     try await refresh(root)
     XCTAssertEqual(counter.count, 1)
@@ -569,6 +568,70 @@ final class CompatibilityUpdateNoticeTests: XCTestCase {
     clock.addTimeInterval(VersionCheckSchedule.regularInterval)
     try await refresh(root)
     XCTAssertNil(root.compatibilityUpdateNotice, "发布已撤下")
+  }
+
+  func testIPARetryRefreshesBothChecksBeforeRecommendingTheNewRelease() async throws {
+    let initial = Data("""
+      {"segments":[
+        {"tvVersion":"0.99.1","compatibleMoviePilotVersions":[],"incompatibleMoviePilotFrom":"v3.5.2"},
+        {"tvVersion":"0.99.2","compatibleMoviePilotVersions":[]}
+      ]}
+      """.utf8)
+    let blocked = Data("""
+      {"segments":[
+        {"tvVersion":"0.99.1","compatibleMoviePilotVersions":[],"incompatibleMoviePilotFrom":"v3.5.2"},
+        {"tvVersion":"0.99.2","compatibleMoviePilotVersions":[],"incompatibleMoviePilotFrom":"v3.5.2"}
+      ]}
+      """.utf8)
+    let manifests = ManifestCallCounter()
+    let releases = ManifestCallCounter()
+    let gate = ManifestFetchGate()
+    let root = model(manifest: {
+      if manifests.increment() == 2 {
+        await gate.wait()
+        return .document(blocked)
+      }
+      return .document(initial)
+    }, release: {
+      releases.increment() == 1 ? .waitingForIPA : .installable("v0.99.2")
+    })
+    connect("v3.5.2")
+    let settings = SystemViewModel(apiService: manager.current, versionChecks: root.versionChecks)
+    try await refresh(root)
+    XCTAssertEqual(settings.backendVersionStatusLine?.isIncompatible, true)
+    XCTAssertNil(root.compatibilityUpdateNotice)
+    clock.addTimeInterval(VersionCheckSchedule.retryInterval - 1)
+    await settings.checkVersionsIfNeeded()
+    XCTAssertEqual(manifests.count, 1)
+    XCTAssertEqual(releases.count, 1)
+
+    clock.addTimeInterval(1)
+    let connection = try XCTUnwrap(root.compatibilityConnection)
+    let globalCheck = Task { await root.checkCompatibilityUpdate(for: connection) }
+    let settingsCheck = Task { await settings.checkVersionsIfNeeded() }
+    let deadline = ContinuousClock.now + .seconds(2)
+    while (manifests.count < 2 || releases.count < 2), ContinuousClock.now < deadline { await Task.yield() }
+    XCTAssertEqual(manifests.count, 2)
+    XCTAssertEqual(releases.count, 2, "清单尚未返回时发布请求也应已发出")
+    XCTAssertNil(settings.availableAppUpdateVersion, "不能先展示发布信息再等待清单")
+    await gate.open()
+    await globalCheck.value
+    await settingsCheck.value
+    XCTAssertNil(root.compatibilityUpdateNotice)
+    XCTAssertNil(settings.availableAppUpdateVersion)
+    XCTAssertEqual(settings.versionStatusLines.count, 1)
+    XCTAssertEqual(settings.backendVersionStatusLine?.isIncompatible, true)
+
+    clock.addTimeInterval(VersionCheckSchedule.regularInterval - 1)
+    try await refresh(root)
+    XCTAssertEqual(manifests.count, 2)
+    XCTAssertEqual(releases.count, 2)
+    clock.addTimeInterval(1)
+    try await refresh(root)
+    XCTAssertEqual(manifests.count, 3)
+    XCTAssertEqual(releases.count, 3)
+    XCTAssertEqual(root.compatibilityUpdateNotice?.updateVersion, "v0.99.2")
+    XCTAssertEqual(settings.availableAppUpdateVersion, "v0.99.2")
   }
 
   func testIncompatibleReleaseIsSkippedUntilANewerReleaseIsAvailable() async throws {
@@ -593,7 +656,9 @@ final class CompatibilityUpdateNoticeTests: XCTestCase {
     ])
 
     manager.logout()
-    let relaunched = model(manifest: { .failed }, release: { .installable("v0.99.3") })
+    let retries = ManifestCallCounter()
+    let relaunched = model(manifest: { retries.increment() == 1 ? .failed : .document(document) },
+      release: { .installable("v0.99.3") })
     connect("v3.6.0")
     let reopened = SystemViewModel(apiService: manager.current, versionChecks: relaunched.versionChecks)
     try await refresh(relaunched)
@@ -601,11 +666,15 @@ final class CompatibilityUpdateNoticeTests: XCTestCase {
     XCTAssertNil(reopened.availableAppUpdateVersion)
     clock.addTimeInterval(VersionCheckSchedule.regularInterval)
     try await refresh(relaunched)
+    XCTAssertNil(relaunched.compatibilityUpdateNotice, "不能用旧清单推荐新出现的发布")
+    XCTAssertNil(reopened.availableAppUpdateVersion)
+    clock.addTimeInterval(VersionCheckSchedule.retryInterval)
+    try await refresh(relaunched)
     XCTAssertEqual(relaunched.compatibilityUpdateNotice?.updateVersion, "v0.99.3")
     XCTAssertEqual(reopened.availableAppUpdateVersion, "v0.99.3")
   }
 
-  func testTargetRulesRefreshIndependentlyAndExactRevocationOverridesRange() async throws {
+  func testSettingsRefreshWithdrawsBlockedTargetAndExactRevocationOverridesRange() async throws {
     let initial = rule
     let calls = ManifestCallCounter()
     let root = model(manifest: {
@@ -624,14 +693,11 @@ final class CompatibilityUpdateNoticeTests: XCTestCase {
     })
     connect("v3.5.2")
     let settings = SystemViewModel(apiService: manager.current, versionChecks: root.versionChecks)
-    await settings.checkCompatibilityManifestIfNeeded()
-    // 让清单先到期，确保撤下提示时发布检查仍有效。
-    clock.addTimeInterval(60)
     try await refresh(root)
     XCTAssertEqual(root.compatibilityUpdateNotice?.updateVersion, "v0.99.2", "缺少目标段不推断为不兼容")
-    clock.addTimeInterval(VersionCheckSchedule.regularInterval - 60)
+    clock.addTimeInterval(VersionCheckSchedule.regularInterval)
     XCTAssertNotNil(root.compatibilityUpdateNotice)
-    await settings.checkCompatibilityManifestIfNeeded()
+    await settings.checkVersionsIfNeeded()
     XCTAssertNil(root.compatibilityUpdateNotice, "设置页拿到新的目标限制时撤下待展示的弹窗")
     XCTAssertNil(settings.availableAppUpdateVersion)
     XCTAssertEqual(settings.backendVersionStatusLine?.isIncompatible, true)
@@ -662,8 +728,6 @@ final class CompatibilityUpdateNoticeTests: XCTestCase {
     })
     connect("v3.5.2")
     let settings = SystemViewModel(apiService: manager.current, versionChecks: root.versionChecks)
-    await settings.checkAppUpdateIfNeeded()
-    XCTAssertEqual(settings.availableAppUpdateVersion, "v0.99.2")
     for _ in 0..<3 {
       try await refresh(root)
       XCTAssertNil(settings.availableAppUpdateVersion, "本机没有不兼容标记，也不能推荐明确不兼容的新版本")
@@ -742,13 +806,12 @@ final class CompatibilityUpdateNoticeTests: XCTestCase {
     let old = ManifestFixture.document([("0.99.1", ["v3.5.0"])])
     let rule = rule
     let root = model(manifest: { .document(manifestCalls.increment() == 2 ? rule : old) }, release: {
-      .installable(releaseCalls.increment() == 1 ? "v0.99.2" : "v0.99.3")
+      .installable("v0.99.\(releaseCalls.increment() + 1)")
     })
     connect("v3.2.5")
     let client = manager.current
     let settings = SystemViewModel(apiService: client, versionChecks: root.versionChecks)
-    await settings.checkCompatibilityManifestIfNeeded()
-    await settings.checkAppUpdateIfNeeded()
+    await settings.checkVersionsIfNeeded()
     XCTAssertEqual(settings.playbackSettingRows, [.versionRequirement])
     XCTAssertEqual(settings.availableAppUpdateVersion, "v0.99.2")
     clock.addTimeInterval(VersionCheckSchedule.regularInterval)
@@ -769,7 +832,9 @@ final class CompatibilityUpdateNoticeTests: XCTestCase {
     try await refresh(root)
     XCTAssertNil(root.compatibilityUpdateNotice)
     XCTAssertEqual(settings.backendVersionStatusLine?.isIncompatible, false)
-    XCTAssertEqual(releaseCalls.count, 2)
+    XCTAssertEqual(settings.availableAppUpdateVersion, "v0.99.4", "撤销标记后设置页仍显示同轮检查到的新版")
+    XCTAssertEqual(manifestCalls.count, 3)
+    XCTAssertEqual(releaseCalls.count, manifestCalls.count)
   }
 
   func testExplicitIncompatibilityOverridesBuiltInLatestForDisplayUntilRevoked() async throws {
@@ -836,7 +901,7 @@ final class CompatibilityUpdateNoticeTests: XCTestCase {
     clock.addTimeInterval(VersionCheckSchedule.regularInterval)
     try await refresh(root)
     XCTAssertNil(root.compatibilityUpdateNotice)
-    XCTAssertEqual(calls.count, 1, "撤销后不再查询发布")
+    XCTAssertEqual(calls.count, 2, "撤销起点的这一轮也会一起检查发布")
   }
 
   func testRootPresentsAwayFromSettingsAndWithdrawsOnBackendChange() async throws {

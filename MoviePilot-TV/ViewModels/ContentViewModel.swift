@@ -99,15 +99,13 @@ class ContentViewModel: ObservableObject {
     warningDefaults: UserDefaults = .standard,
     appVersion: String = AppVersionInfo.currentAppVersion(),
     compatibilityRegistry: BackendCompatibilityRegistry = .current,
-    manifestService: CompatibilityManifestService = .shared,
     appUpdateService: AppUpdateService = .shared
   ) {
     self.sessionManager = manager
     let apiService = manager.current
     self.warningDefaults = warningDefaults
     self.compatibilityRegistry = compatibilityRegistry
-    versionChecks = AppVersionChecks(
-      appVersion: appVersion, manifestService: manifestService, appUpdateService: appUpdateService)
+    versionChecks = AppVersionChecks(appVersion: appVersion, service: appUpdateService)
     recommendNavigation = ImageNavigationCoordinator(apiService: apiService)
     exploreNavigation = ImageNavigationCoordinator(apiService: apiService)
     // 初始状态
@@ -279,12 +277,8 @@ class ContentViewModel: ObservableObject {
 
   func checkCompatibilityUpdate(for connection: CompatibilityUpdateNotice.Connection) async {
     guard !Task.isCancelled, connection == compatibilityConnection else { return }
-    await versionChecks.refreshManifest()
+    await versionChecks.refreshIfNeeded()
     guard !Task.isCancelled, connection == compatibilityConnection else { return }
-    if versionChecks.compatibility.isIncompatible(connection.backendVersion) {
-      await versionChecks.refreshRelease()
-      guard !Task.isCancelled, connection == compatibilityConnection else { return }
-    }
     let notice = versionChecks.confirmedUpdate(for: connection.backendVersion).map {
       CompatibilityUpdateNotice(connection: connection, appVersion: appVersion, updateVersion: $0)
     }

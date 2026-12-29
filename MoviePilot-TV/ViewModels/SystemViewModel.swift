@@ -65,7 +65,7 @@ class SystemViewModel: ObservableObject {
 
   private var isHistoricalBackendVersion: Bool {
     if let credential = versionInfo.environmentCredential {
-      return credential != apiService.session.credentialID
+      return credential != apiService.session.credentialID || apiService.session.ownership.credentialRejected == true
     }
     if case .provisional = apiService.backendVersion { return true }
     return false
@@ -102,8 +102,8 @@ class SystemViewModel: ObservableObject {
   }
 
   private var confirmedDisplayVersion: MoviePilotVersion? {
-    if let credential = versionInfo.environmentCredential {
-      return credential == apiService.session.credentialID ? MoviePilotVersion(backendVersion) : nil
+    if versionInfo.environmentCredential != nil {
+      return isHistoricalBackendVersion ? nil : MoviePilotVersion(backendVersion)
     }
     return apiService.backendVersion.confirmed
   }
@@ -131,14 +131,8 @@ class SystemViewModel: ObservableObject {
     ].compactMap { $0 }
   }
 
-  /// 进入设置页或在设置页回到前台时检查。节流由 `AppUpdateService` 负责，失败静默。
-  func checkAppUpdateIfNeeded() async {
-    await versionChecks.refreshRelease()
-  }
-
-  /// 进入设置页时刷新远端兼容清单；失败时沿用上次成功结果，没有缓存才用内置登记表。
-  func checkCompatibilityManifestIfNeeded() async {
-    await versionChecks.refreshManifest()
+  func checkVersionsIfNeeded() async {
+    await versionChecks.refreshIfNeeded()
   }
 
   // MARK: - 详情页设置
@@ -458,13 +452,8 @@ class SystemViewModel: ObservableObject {
     return customFilterRules.first { $0.id == ruleId }
   }
 
-  convenience init(
-    apiService: APIService,
-    appUpdateService: AppUpdateService = .shared,
-    manifestService: CompatibilityManifestService = .shared
-  ) {
-    self.init(apiService: apiService, versionChecks: AppVersionChecks(
-      manifestService: manifestService, appUpdateService: appUpdateService))
+  convenience init(apiService: APIService, appUpdateService: AppUpdateService = .shared) {
+    self.init(apiService: apiService, versionChecks: AppVersionChecks(service: appUpdateService))
   }
 
   init(apiService: APIService, versionChecks: AppVersionChecks) {
@@ -505,8 +494,11 @@ class SystemViewModel: ObservableObject {
 
     // 页面因换号退场时不能加载新账号的音轨和字幕偏好。
     activeManager?.sessions
-      .sink { [weak self] _ in
+      .sink { [weak self] session in
         guard let self else { return }
+        if session.ownership.credentialRejected == true, self.versionInfo.environmentCredential != nil {
+          self.objectWillChange.send()
+        }
         let partitionID = self.apiService.accountData.preferencePartitionID
         if self.trackPartitionID != partitionID {
           self.reloadTrackSettings()

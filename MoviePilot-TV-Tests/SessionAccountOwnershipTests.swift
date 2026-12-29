@@ -527,12 +527,15 @@ final class SessionAccountOwnershipTests: XCTestCase {
 
   private func settingsWithIncompatibleBackend(_ client: APIService) async -> SystemViewModel {
     let data = Data("""
-      {"segments":[{"tvVersion":"\(AppVersionInfo.currentAppVersion())",
-        "compatibleMoviePilotVersions":[], "incompatibleMoviePilotFrom":"v3.3.5"}]}
+      {"segments":[
+        {"tvVersion":"\(AppVersionInfo.currentAppVersion())","compatibleMoviePilotVersions":[],"incompatibleMoviePilotFrom":"v3.3.5"},
+        {"tvVersion":"999.0.0","compatibleMoviePilotVersions":[],"incompatibleMoviePilotFrom":"v3.3.6"}
+      ]}
       """.utf8)
     let settings = SystemViewModel(apiService: client,
-      manifestService: CompatibilityManifestService(defaults: defaults, fetch: { .document(data) }))
-    await settings.checkCompatibilityManifestIfNeeded()
+      appUpdateService: AppUpdateService(defaults: defaults,
+        fetchManifest: { .document(data) }, fetchRelease: { .installable("v999.0.0") }))
+    await settings.checkVersionsIfNeeded()
     return settings
   }
 
@@ -567,7 +570,18 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertEqual(settings.backendVersion, "v3.3.6")
     XCTAssertEqual(settings.backendVersionText, "v3.3.6")
     XCTAssertEqual(settings.backendVersionStatusLine?.isIncompatible, true)
+    XCTAssertNil(settings.availableAppUpdateVersion, "凭据有效时环境版本可用于排除不兼容的更新")
     XCTAssertNil(api.backendVersion.confirmed)
+
+    let credential = api.session.credentialID
+    await stub.respond("/user/current", status: 401, headers: ["WWW-Authenticate": "Bearer"])
+    await stub.respond("/login/access-token", status: 503)
+    await api.verifyAccount(.foreground)
+    XCTAssertEqual(api.session.credentialID, credential)
+    XCTAssertEqual(api.session.ownership.credentialRejected, true)
+    XCTAssertEqual(settings.backendVersionText, "v3.3.6（上次确认）")
+    XCTAssertNil(settings.backendVersionStatusLine)
+    XCTAssertEqual(settings.availableAppUpdateVersion, "v999.0.0", "失效凭据下的历史版本不能决定普通更新提示")
   }
 
   func testVersionRecheckCannotExpandDownloadActionScope() async throws {

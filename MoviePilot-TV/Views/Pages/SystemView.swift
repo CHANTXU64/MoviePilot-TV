@@ -260,9 +260,7 @@ struct SystemView: View {
     .task(id: shouldCheckVersions) {
       guard shouldCheckVersions else { return }
       if activePage == .playback { viewModel.reloadPlaybackSettings() }
-      async let appUpdate: Void = viewModel.checkAppUpdateIfNeeded()
-      async let compatibility: Void = viewModel.checkCompatibilityManifestIfNeeded()
-      _ = await (appUpdate, compatibility)
+      await viewModel.checkVersionsIfNeeded()
     }
     .task {
       await viewModel.loadSystemInfo()
