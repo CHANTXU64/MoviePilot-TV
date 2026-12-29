@@ -99,7 +99,7 @@ struct PlaybackRoutes {
     if history.prefersServer(key) { routes.swapAt(0, 1) }
   }
 
-  private var isDirectSTRM: Bool { target != nil && current.kind == .strmDirect }
+  private var isDirectSTRM: Bool { current.kind == .strmDirect }
 
   mutating func advance(after failure: PlaybackFailure, connectionError: Int? = nil) -> Bool {
     guard routes.indices.contains(index + 1),

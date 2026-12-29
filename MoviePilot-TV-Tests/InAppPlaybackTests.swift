@@ -40041,7 +40041,6 @@ extension PlaybackCoordinatorTests {
     let key = STRMReachability.Target(
       connection: session.connection.cacheIdentity, origin: .init(try XCTUnwrap(session.streamURL)))
     var routes = PlaybackRoutes(session.playback, history: history)
-    XCTAssertFalse(routes.advance(after: .init(kind: "sourceRefused", underlyingCode: 403, message: "")))
     XCTAssertTrue(routes.advance(after: .init(kind: "sourceOpenFailed", message: ""),
       connectionError: NSURLErrorCannotFindHost))
     XCTAssertEqual(routes.current.payload.url?.host, "wan")
@@ -40052,6 +40051,85 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(ordered.current.payload.url?.host, "files")
     ordered.receivedFirstFrame()
     XCTAssertTrue(history.prefersServer(key), "MoviePilot 下发的顺序不参与 Emby 直链可达性判断")
+  }
+
+  private func startMPDirectSTRM(bound: Bool) async throws -> (PlaybackCoordinator, PlaybackSession) {
+    let (coordinator, _, _) = mpPlayback(admin: false, version: "v3.4.0")
+    coordinator.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
+    let server = bound ? #"{"kind":"server_wan","url":"https://wan/Videos/42/stream?MediaSourceId=v42","priority":30},"# : ""
+    PlaybackURLProtocol.stub.configure {
+      $0.bindings = bound ? "[\(Self.mpBound())]" : "[]"
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest(routes: """
+        {"kind":"strm_direct","url":"https://files/film.mkv","priority":10},
+        \(server)
+        {"kind":"mp_proxy","url":"http://internal/api/v1/mediaserver/stream?itemid=42&server=mp&media_source_id=v42&play_session_id=p42","priority":100,"requires_same_origin_auth":true}
+        """)
+    }
+    await run(coordinator, .serverItem(serverName: "mp", itemID: "42"))
+    return (coordinator, try XCTUnwrap(coordinator.session))
+  }
+
+  func testMPDirectSTRMRefusalKeepsResumePointOnServerOrProxy() async throws {
+    for bound in [true, false] {
+      let before = mpManifests.count
+      let (coordinator, session) = try await startMPDirectSTRM(bound: bound)
+      let (screen, engine) = partScreen(coordinator, session)
+      defer { screen.stop() }
+      let player = screen.enginePlayer
+      try await engine.waitUntilEngineTakesOver(player)
+      XCTAssertEqual(session.streamURL?.host, "files")
+      XCTAssertEqual(player.loadedStartTime, 61)
+      let first = player.generation
+      session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 403, message: "")))
+      XCTAssertEqual(session.streamURL?.host, bound ? "wan" : "mp.playback-tests.local")
+      guard coordinator.session === session else { XCTFail("STRM 直链被拒后中断了播放会话"); continue }
+      try await engine.waitUntilEngineTakesOver(player)
+      XCTAssertNotEqual(player.generation, first)
+      XCTAssertEqual(player.loadedPayload?.url, session.streamURL)
+      XCTAssertEqual(player.loadedStartTime, 61)
+      XCTAssertEqual(session.mediaSource.id, "v42")
+      XCTAssertEqual(session.playback.stream.playSessionID, "p42")
+      XCTAssertEqual(session.playback.stream.capabilities.contains(.writesProgress), bound)
+      engine.finishReading(chapters: [])
+      engine.hasFirstFrame = true
+      try await waitUntil { player.firstFrameAt != nil }
+      XCTAssertNil(coordinator.failure)
+      XCTAssertEqual(mpManifests.count, before + 1)
+      assertNoAdministrativePlaybackRequests()
+    }
+  }
+
+  func testMPOnlyDirectSTRMCanRetryAuthenticationRateLimitAndCertificateFailures() async throws {
+    let (coordinator, session) = try await startMPDirectSTRM(bound: true)
+    defer { coordinator.endCurrentSession() }
+    XCTAssertEqual(session.playback.stream.allRoutes.map(\.kind), [.strmDirect, .mediaServer, .moviePilotProxy])
+    let failures: [PlaybackFailure] = [
+      .init(kind: "sourceRefused", underlyingCode: 401, message: ""),
+      .init(kind: "sourceRefused", underlyingCode: 403, message: ""),
+      .init(kind: "sourceRateLimited", underlyingCode: 429, message: ""),
+      .init(kind: "sourceCertificateRejected", underlyingDomain: NSURLErrorDomain,
+        underlyingCode: NSURLErrorServerCertificateUntrusted, message: "")
+    ]
+    for failure in failures {
+      var routes = PlaybackRoutes(session.playback, history: session.scope.strmReachability)
+      XCTAssertTrue(routes.advance(after: failure))
+      XCTAssertEqual(routes.current.kind, .mediaServer)
+      XCTAssertFalse(routes.advance(after: failure), "媒体服务器拒绝访问时仍应停止")
+    }
+  }
+
+  func testMPDirectSTRMRefusalAfterFirstFrameDoesNotRestartPlayback() async throws {
+    let (coordinator, session) = try await startMPDirectSTRM(bound: false)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    let player = screen.enginePlayer
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.finishReading(chapters: [])
+    engine.hasFirstFrame = true
+    try await waitUntil { player.firstFrameAt != nil }
+    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 403, message: "")))
+    XCTAssertEqual(session.streamURL?.host, "files")
+    XCTAssertNotNil(session.interruption)
   }
 
   func testProxyOnlyComparesOtherKnownSizesFromTheRecheckedVersionList() async throws {
