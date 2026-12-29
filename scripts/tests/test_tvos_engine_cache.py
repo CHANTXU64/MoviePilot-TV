@@ -103,7 +103,8 @@ class EngineCacheTests(unittest.TestCase):
         runner.REPO = self.repo
         runner.RUNNER_CACHE = self.repo / "cache"
         runner.DEFAULT_CACHE = self.repo
-        cache = engine.prepare(self.repo, runner.RUNNER_CACHE / "engines", "Testing")
+        cache = engine.prepare(self.repo, runner.RUNNER_CACHE / "engines", "Testing", runner.DAILY_TESTING_FLAGS)
+        self.assertNotEqual(cache.root, engine.prepare(self.repo, runner.RUNNER_CACHE / "engines", "Testing").root)
         self.source_build()
         cache.publish(self.output, self.packages)
 
@@ -129,6 +130,8 @@ class EngineCacheTests(unittest.TestCase):
                         self.assertEqual(binary.name, "BinaryPackages")
                         (binary / "checkouts/LibDovi").mkdir(parents=True)
                     for cmd in builds:
+                        self.assertIn("SWIFT_OPTIMIZATION_LEVEL=-Onone", cmd)
+                        self.assertIn("SWIFT_COMPILATION_MODE=singlefile", cmd)
                         if state in ("dirty", "wrong"):
                             self.assertIn("-project", cmd)
                             self.assertNotIn("-workspace", cmd)

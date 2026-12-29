@@ -69,7 +69,7 @@ let package = Package(
 """
 
 
-def prepare(repo, cache, configuration):
+def prepare(repo, cache, configuration, swift_flags=()):
     if configuration not in ("Debug", "Testing") or platform.machine() != "arm64" or any(os.environ.get(k) for k in (
         "CI", "XCODE_XCCONFIG_FILE", "TOOLCHAINS", "SWIFT_EXEC", "SDKROOT",
     )):
@@ -94,7 +94,7 @@ def prepare(repo, cache, configuration):
     inputs = [read_tool("git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"),
               read_tool("xcodebuild", "-version"), read_tool("xcrun", "--sdk", "appletvsimulator",
                                                            "--show-sdk-build-version"),
-              configuration, package, "v1"]
+              configuration, package, "v1", *swift_flags]
     key = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
     return EngineCache(cache / key / ENGINE, package, resolved, mirror.read_bytes(), configuration)
 

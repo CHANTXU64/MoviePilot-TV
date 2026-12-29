@@ -4,6 +4,7 @@ import fcntl
 import importlib.util
 import json
 import os
+import platform
 import re
 from pathlib import Path
 import shutil
@@ -102,7 +103,7 @@ if tool == "xcrun":
         raise SystemExit("Unexpected simulator operation: " + str(args))
 elif tool == "xcodebuild":
     current_runtime = ""
-    if "-destination" in args:
+    if "-destination" in args and "generic/platform=tvOS Simulator" not in args:
         udid = args[args.index("-destination") + 1].split("id=")[1]
         matches = [device["runtime"] for device in load_devices() if device["udid"] == udid]
         current_runtime = matches[0] if matches else ""
@@ -194,6 +195,8 @@ class TestTVOSRunnerTests(unittest.TestCase):
         self.lock_dir = self.root / "home/Library/Caches/org.chantxu.MoviePilot-TV.test-tvos"
         self.environment = dict(os.environ, TVOS_RUNNER_TEST_DIR=str(self.root), HOME=str(self.root / "home"),
                                 PATH=str(self.root) + os.pathsep + os.environ["PATH"], TMPDIR=str(self.root))
+        self.environment.pop("CI", None)
+        self.environment.pop("XCODE_XCCONFIG_FILE", None)
         # A user's persistent state must survive every run, including failure and cancellation.
         self.sentinel = self.root / "daily-simulator-data"
         self.sentinel.write_text("saved session and password")
@@ -272,10 +275,12 @@ class TestTVOSRunnerTests(unittest.TestCase):
         excluded = subprocess.run(["xattr", "-p", "com.apple.metadata:com_apple_backup_excludeItem", str(cache)],
                                   capture_output=True, text=True)
         self.assertEqual(excluded.returncode, 0, "the rebuildable cache is kept out of Time Machine backups")
-        creates = [call["args"] for call in self.calls() if call["args"][:2] == ["simctl", "create"]]
-        self.assertEqual(len(creates), 1)
-        self.assertTrue(creates[0][4].endswith("tvOS-28-0"))
-        self.assert_owned_cleanup()
+        self.assertEqual(builds[0][builds[0].index("-destination") + 1], "generic/platform=tvOS Simulator")
+        self.assertIn(f"ARCHS={platform.machine()}", builds[0])
+        self.assertIn("ONLY_ACTIVE_ARCH=YES", builds[0])
+        self.assertNotIn("SWIFT_OPTIMIZATION_LEVEL=-Onone", builds[0])
+        self.assertEqual([call["args"][:2] for call in self.calls() if call["tool"] == "xcrun"],
+                         [["simctl", "list"]])
 
     def test_targeted_tests_use_one_runtime_and_do_not_build_debug(self):
         result = self.run_script("success", "--only-testing", "MoviePilot-TV-Tests/TestIsolationTests", matrix=True, full=False)
@@ -284,10 +289,29 @@ class TestTVOSRunnerTests(unittest.TestCase):
         self.assertEqual([args[0] for args in builds], ["build-for-testing", "test-without-building"])
         self.assertIn("-only-testing:MoviePilot-TV-Tests/TestIsolationTests", builds[1])
         self.assertTrue(all("Testing" in args for args in builds))
+        for args in builds:
+            self.assertIn(f"platform=tvOS Simulator,id={OWNED_DEVICE}", args)
+            self.assertIn("SWIFT_OPTIMIZATION_LEVEL=-Onone", args)
+            self.assertIn("SWIFT_COMPILATION_MODE=singlefile", args)
         # Testing keeps the plain per-version directory, whose SourcePackages the Debug build points at.
         self.assertTrue(all(Path(args[args.index("-derivedDataPath") + 1]).name == "tvos-28.0" for args in builds))
         self.assertTrue(all("-clonedSourcePackagesDirPath" not in args for args in builds))
         self.assert_owned_cleanup()
+
+    def assert_no_swift_overrides(self):
+        for call in self.calls():
+            if call["tool"] == "xcodebuild":
+                self.assertFalse(any(arg.startswith(("SWIFT_OPTIMIZATION_LEVEL=", "SWIFT_COMPILATION_MODE="))
+                                     for arg in call["args"]))
+
+    def test_targeted_ci_and_custom_config_preserve_build_settings(self):
+        for key in ("CI", "XCODE_XCCONFIG_FILE"):
+            with self.subTest(key=key):
+                self.environment[key] = "1"
+                result = self.run_script("success", "--only-testing", "Suite")
+                self.environment.pop(key)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_no_swift_overrides()
 
     def top_shelf_test_classes(self):
         """MoviePilot-TV-Tests 里真实存在的 TopShelf* XCTestCase 类名。"""
@@ -528,6 +552,7 @@ class TestTVOSRunnerTests(unittest.TestCase):
     def test_success_builds_debug_and_tests_isolated_configuration(self):
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_no_swift_overrides()
         builds = [call["args"] for call in self.calls() if call["tool"] == "xcodebuild"]
         self.assertIn("-resolvePackageDependencies", builds[0])
         self.assertIn("Debug", builds[1])
@@ -735,6 +760,7 @@ class TestTVOSRunnerTests(unittest.TestCase):
         result = self.run_script("success", "--include-backend-tests",
                                  "--only-testing", "MoviePilot-TV-Tests/BackendCompatibilityReadOnlyTests")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_no_swift_overrides()
         test = next(call for call in self.calls() if call["tool"] == "xcodebuild" and "test-without-building" in call["args"])
         self.assertEqual(test["test_environment"]["TEST_RUNNER_MOVIEPILOT_COMPAT_ENV_FILE"],
                          "/tmp/config with spaces.env")
