@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 复用订阅：只看的快速面板，版式与新增订阅的快速面板一致（宽 860，单列）。
+/// 复用订阅：只看的快速面板，版式与新增订阅的快速面板一致（单列），说明文字多，放宽到 1040。
 ///
 /// 不放海报：只会从订阅分享卡片或它的长按菜单进来，进来前已经看过海报。
 /// 内容与 Web 复用订阅对话框对齐：分享标题、分享说明，下面一排是分享人、时间、复用次数，
@@ -21,7 +21,7 @@ struct ForkSubscribeSheet: View {
   @FocusState private var isConfirmFocused: Bool
 
   var body: some View {
-    SheetCompactPanel {
+    SheetCompactPanel(width: 1040) {
       header
 
       SheetRetryingMessage(
@@ -110,7 +110,7 @@ struct ForkSubscribeSheet: View {
         title: share.displayTitle ?? "复用订阅", type: share.type, year: share.year, lineLimit: 6)
 
       if let comment {
-        ClampedText(text: comment, lineLimit: 4)
+        ClampedText(text: comment, lineLimit: 6)
           .font(.caption)
           .foregroundStyle(.secondary)
           .padding(.top, 16)
