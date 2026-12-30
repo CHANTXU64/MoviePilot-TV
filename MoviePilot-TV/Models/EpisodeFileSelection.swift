@@ -16,6 +16,9 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
   var recoveryDates = EpisodeGroupRecovery.Dates()
   var ownerID: String? { item.seriesID ?? listedSeriesID }
 
+  /// 只用于当前单集面板。文件、轨道和播放许可始终按媒体库的原始候选复核。
+  enum Sidecar: Equatable, Sendable { case unavailable, canCheck, matched }
+  var sidecar: Sidecar = .unavailable
   var confirmed: Bool { match == nil || remembered }
   /// 卡片快捷起播只影响面板提示和启动时复核。
   private(set) var usesCardPermission = false
@@ -43,6 +46,7 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
     }
     var copy = self
     copy.match = match
+    if copy.sidecar == .matched { copy.sidecar = .canCheck }
     copy.usesCardPermission = false
     return copy
   }
@@ -87,6 +91,8 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
     var parts: [String] = []
     if remembered {
       parts.append("本集首选")
+    } else if sidecar == .matched {
+      parts.append("NFO 单集编号一致")
     } else if let match {
       if match.identityConflict { parts.append("编号属于另一部剧") }
       else if match.pathConflict { parts.append("另一集也指向此文件") }

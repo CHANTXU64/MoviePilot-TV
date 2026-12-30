@@ -2,6 +2,18 @@
 
 标准版矩阵按相邻登记版本比较接口定义，Lite 在下方单独列出。数据由 `scripts/dump-upstream-openapi.py` 从 `../MoviePilot` 的 tag 直接生成 OpenAPI 后逐版对比得到（截至 2026-12-30，标准版登记 47 个版本，其中 46 个可生成。Lite 登记 1 个版本，可生成）。
 
+## 蓝光文件夹读取
+
+TV 从支持应用内直连播放的 v3.2.6 起使用以下只读接口。目录配置来自 `GET /storage/directories`，按 `media_type`、`library_type_folder` 和 `library_category_folder` 确定查找范围。
+
+| 请求 | 用途 |
+| --- | --- |
+| `POST /storage/list` | 本人查询本地文件及目录 |
+| `POST /storage/agent/list` | 代读时由服务器核实目录和文件 |
+| `POST /storage/download` | 下载元数据并分段读取视频，验证 HTTP 206 和 Content-Range |
+
+v3.3.5 起 TV 允许有文件管理权限的普通账号直接读盘。此前只使用管理员读盘权限。OpenAPI 只能检查请求与响应结构，不能验证目录授权、Range 和断线恢复。
+
 ## 怎么读
 
 - 对比口径：只比接口定义，忽略 `description`/`title`/`examples` 这类**展示元数据**。只忽略出现在 schema 关键字位置的键；`properties` 里叫 `title`/`description`/`summary`/`content` 的是业务字段，照常参与比较，这些字段值里的 `default`/`const`/`enum` 也按原值比较。

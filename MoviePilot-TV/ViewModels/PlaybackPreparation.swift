@@ -3,7 +3,17 @@ import Foundation
 /// 已确定条目、版本和剧集上下文，尚未为任何一段构造播放载荷。
 struct PlaybackPlan: Sendable {
   let connection: any MediaServerConnection
-  let selection: PlaybackSelection
+  var selection: PlaybackSelection
+  var recentAlternative: PlaybackSelection?
+  var findDisc = false
+  /// 只有详情页手动查找才允许枚举媒体库，自动读盘只核对已有线索。
+  var searchLibrary = false
+  /// 队列切集时不弹选盘。只有已绑定 discProgram 的分集必须沿用同一张盘。
+  var fromDiscQueue = false
+  var resumeDiscWithOriginal = false
+  var resumeDirectory = false
+  var discExpectation: LibraryItemExpectation?
+  var movieInventory: DiscInventory?
   var episode: QueuedEpisode?
   var moviePilot: PlaybackMetadata?
   var workTMDBID: Int?
@@ -11,6 +21,35 @@ struct PlaybackPlan: Sendable {
   var pick: EpisodeFilePick?
   /// 只在本次起播前有效，已开始播放的会话和后续换版不再依赖这批目录。
   var groupEvidence: EpisodeGroupRecovery.Evidence?
+
+  /// MP 取流被拒和播放器首帧前被拒共用一次读盘机会。手动回切仍由持有原文件的调用方处理。
+  func recoverDisc(using read: PlaybackProgressRead, for transition: PlaybackTransition, triedDirectory: Bool,
+    fallback: PlaybackSwitch.Recovery, start: PlaybackStart) async throws -> PreparedPlayback {
+    try read.scope.check()
+    let version = selection.version
+    guard !findDisc, version.canRecoverFirstFile, episode?.discProgram == nil, version.source.isBluRayFolder else {
+      throw DiscError.missing
+    }
+    do {
+      guard read.scope.apiService?.canOfferDiscSearch == true else { throw DiscError.unavailable }
+      guard !triedDirectory, case .ready(var disc) = try await prepareDiscIfNeeded(using: read, for: transition, recovering: true)
+      else { throw DiscError.missing }
+      read.scope.rememberDiscRecovery(version, on: connection)
+      disc.discExpectation = discExpectation
+      return disc
+    } catch is CancellationError { throw CancellationError() }
+    catch {
+      try read.scope.check()
+      try connection.validateForReading()
+      guard case .next(var tried) = fallback, DiscError.allowsServerFallback(error) else { throw error }
+      tried.insert(version.source.id)
+      guard let next = try await version.selectDiscFallback(on: connection, excluding: tried),
+        tried.insert(next.version.source.id).inserted else { throw error }
+      let plan = PlaybackPlan(connection: connection, selection: next, fromDiscQueue: fromDiscQueue, discExpectation: discExpectation,
+        episode: episode, moviePilot: moviePilot, workTMDBID: workTMDBID, groupEvidence: groupEvidence)
+      return try await plan.prepareStream(using: read, for: transition.retry(after: version, attempted: tried, start: start))
+    }
+  }
 }
 
 /// 从媒体服务器条目准备一次播放：电影、单集直接播，整部剧接着看到的那一集播；按集播放时沿用集列表的 MoviePilot 信息。
@@ -28,7 +67,8 @@ enum PlaybackPreparation {
   /// 版本列表和显示信息并行读取。文件入口可能只有后者能确定剧编号，选版时复用查询结果。
   static func prepare(
     _ requested: ServerMediaItem, on connection: any MediaServerConnection, media: MediaInfo?, read: PlaybackProgressRead,
-    target: PlaybackTarget, server: PlaybackServer, prewarm: PlaybackPrewarmRequest
+    target: PlaybackTarget, server: PlaybackServer, prewarm: PlaybackPrewarmRequest,
+    localDisc context: LocalWatchPositions.Context? = nil
   ) async throws -> (playback: PlaybackPlan, prewarm: PlaybackPrewarmState?) {
     let scope = read.scope
     // 服务器文件入口没有第二个候选。读回另一个 ID 时不能替用户播放那一份。
@@ -41,6 +81,30 @@ enum PlaybackPreparation {
     if requested.kind == .series, target.requiresFile {
       throw PlaybackError.notFound
     }
+    var localDisc = context
+    if localDisc == nil, requested.kind == .movie, target.serverFile != nil, media?.type == "电影" {
+      localDisc = await DiscWatchProgress.latest(requested, on: connection, scope: scope)?.context
+    }
+    let current: ServerMediaItem
+    var savedInventory: DiscInventory?
+    if let localDisc {
+      await DiscWatchProgress.checkBinding(on: connection, scope: scope)
+      try scope.check()
+      let automaticCopy: Bool
+      if case .movieFile(_, .some) = target { automaticCopy = true } else { automaticCopy = false }
+      current = try await VerifiedPlaybackTarget.fresh(requested, connection: connection, automaticCopy: automaticCopy)
+      guard let store = DiscWatchProgress.positions(on: connection, scope: scope), store.server == localDisc.partition
+      else { throw DiscError.changed }
+      guard current.id == localDisc.itemID, DiscWatchProgress.identity(of: current) == localDisc.identity else {
+        if automaticCopy { throw PlaybackError.notFound }
+        throw DiscError.changed
+      }
+      if localDisc.discBookmark != nil, target.movieFile?.pick == nil {
+        guard let saved = DiscHomeBookmark.movie(for: localDisc, in: store, positions: store.all)
+        else { throw DiscError.changed }
+        savedInventory = saved.inventory
+      }
+    } else { current = requested }
     let type = requested.kind == .movie ? "电影" : "电视剧"
     let known = media?.type == type ? MediaIdentifier.validNumericIdentifier(media?.tmdb_id) : nil
     // 只预热文件时，电影编号来自已核对的文件详情，独立于后续的展示查询。单集编号不代表所属剧。
@@ -48,11 +112,33 @@ enum PlaybackPreparation {
     let workID = requested.kind == .series || fileMovie ? requested.externalIDs["tmdb"].flatMap(Int.init) : nil
     let knownWork = known ?? MediaIdentifier.validNumericIdentifier(workID)
     let item = try await scope.run {
-      try await playableItem(requested, on: connection, read: read, workTMDBID: knownWork)
+      try await playableItem(current, on: connection, read: read, workTMDBID: knownWork)
     }
     async let lookup = details(
       for: item, on: connection, media: media, scope: scope, target: target, server: server, prewarm: prewarm)
-    let versions = try await connection.playbackVersions(for: item, isPlayback: true)
+    let versions: PlaybackVersions
+    let canTryDirectory = item.kind == .movie && target.movieFile?.pick == nil && scope.apiService?.canOfferDiscSearch == true
+    let checkDirectory = (localDisc != nil && localDisc?.sourceID == nil || canTryDirectory)
+      && (!item.hasFile || connection is EmbyServerConnection)
+    if savedInventory != nil || checkDirectory {
+      let available: PlaybackVersions?
+      if savedInventory == nil, item.hasFile, let emby = connection as? EmbyServerConnection {
+        available = try await emby.versionsAllowingDisc(for: item, discRequested: localDisc != nil)
+      } else { available = nil }
+      guard let available else {
+        let details = await lookup
+        try scope.check()
+        var plan = PlaybackPlan.discOnly(item, on: connection)
+        plan.movieInventory = savedInventory
+        plan.discExpectation = target.discExpectation(media: media)
+        plan.moviePilot = details.resolution?.metadata
+        plan.workTMDBID = knownWork ?? details.resolution?.workTMDBID
+        return (plan, details.prewarm)
+      }
+      versions = available
+    } else {
+      versions = try await connection.playbackVersions(for: item, isPlayback: true)
+    }
     let details = await lookup
     try scope.check()
     let workTMDBID: Int?
@@ -63,12 +149,25 @@ enum PlaybackPreparation {
     }
     let episode = details.resolution?.episode
     let pick = target.movieFile?.pick
-    let selection = try selectVersion(
-      from: versions, item: item, server: connection.serverName, scope: scope,
+    let selection = try await selectForPlayback(
+      from: versions, item: item, on: connection, scope: scope,
       workTMDBID: episode?.context.tmdbID ?? workTMDBID,
-      preferredSourceID: pick?.versionID(for: ServerFileRef(server: connection.serverName, itemID: item.id)))
+      preferredSourceID: pick?.versionID(for: ServerFileRef(server: connection.serverName, itemID: item.id)),
+      localDisc: localDisc)
+    let version = selection.version
+    let resumeDirectory = localDisc?.readsDirectory == true && pick == nil
+      && version.uniqueSourceID != nil && localDisc?.directoryID(in: version.sources) == version.uniqueSourceID
+    let resumeLookup = localDisc != nil && pick == nil && !resumeDirectory
+      && (localDisc?.readsDirectory == true || version.choice.reason != .remembered)
+      && scope.apiService?.canOfferDiscSearch == true
     let prepared = PlaybackPlan(
-      connection: connection, selection: selection, episode: episode, moviePilot: details.resolution?.metadata,
+      connection: connection, selection: selection,
+      recentAlternative: localDisc == nil && pick == nil
+        ? scope.recentAlternative(for: selection.version, in: versions, on: connection) : nil,
+      resumeDiscWithOriginal: resumeLookup,
+      resumeDirectory: resumeDirectory,
+      discExpectation: item.kind == .movie ? target.discExpectation(media: media) : nil,
+      episode: episode, moviePilot: details.resolution?.metadata,
       workTMDBID: workTMDBID, pick: pick)
     return (prepared, details.prewarm)
   }
@@ -129,44 +228,123 @@ enum PlaybackPreparation {
     switch action {
     case .stop:
       throw PlaybackError.server(reason)
-    case .next(var tried):
-      let remaining = PlaybackVersionPolicy.playable(original.versionSources).contains {
-        $0.role != .extra && $0.source.versionHint != .extra && !tried.contains($0.source.id)
+    case .disc(let fallback):
+      guard original.versionSource.isBluRayFolder, original.stream.discAttempt?.triedDirectory != true else { throw DiscError.changed }
+      // 保留失败版本，定位时重新核实条目和片源。此恢复路径不能再次打开相同的静态流。
+      let discSelection = PlaybackSelection(version: original.version, discReporting: original.stream.reporting) {
+        throw DiscError.missing
       }
-      guard remaining, let next = try await connection.selectFallbackVersion(for: original.item, excluding: tried),
-        tried.insert(next.version.source.id).inserted
-      else { throw PlaybackSwitch.Exhausted(reason: reason, count: tried.count) }
+      let plan = PlaybackPlan(connection: connection, selection: discSelection, discExpectation: original.discExpectation,
+        episode: original.episode, moviePilot: original.moviePilot, workTMDBID: original.workTMDBID)
+      do {
+        return try await plan.recoverDisc(using: read, for: original.transition, triedDirectory: false,
+          fallback: fallback, start: original.isIndependentDisc ? .resume(.item) : original.transition.start)
+      } catch {
+        try read.scope.check()
+        try connection.validateForReading()
+        if case .previous = fallback {
+          return try await prepare(origin, recovering: fallback, reason: reason, read: read)
+        }
+        if error is CancellationError || error is PlaybackSwitch.Exhausted { throw error }
+        throw PlaybackError.server(reason + "。蓝光原盘读取失败，" + PlaybackError.message(for: error))
+      }
+    case .next(var tried):
+      // 同一轮恢复中，即便已经切到普通文件，也不能再改播下一张碟。
+      let fromDisc = original.versionSource.isBluRayFolder || original.versionSources.contains {
+        tried.contains($0.id) && $0.isBluRayFolder
+      }
+      let next: PlaybackSelection?
+      if fromDisc {
+        next = try await original.version.selectDiscFallback(on: connection, excluding: tried)
+      } else {
+        let remaining = PlaybackVersionPolicy.playable(original.versionSources).contains {
+          $0.role != .extra && $0.source.versionHint != .extra && !tried.contains($0.source.id)
+        }
+        next = remaining ? try await connection.selectFallbackVersion(for: original.item, excluding: tried) : nil
+      }
+      guard let next, tried.insert(next.version.source.id).inserted else {
+        throw PlaybackSwitch.Exhausted(reason: reason, count: tried.count)
+      }
       selection = next
       // 保留起播请求。即便共用观看记录，另一版本的首段也可能已看完，需要重新选段。
-      transition = .init(operation: .retry(attempted: tried), start: original.transition.start)
+      transition = original.transition.retry(after: original.version, attempted: tried,
+        start: original.isIndependentDisc ? .resume(.item) : original.transition.start)
     case .previous(let target):
+      if target.disc != nil, target.identity.sourceID.isEmpty {
+        return try await PlaybackPlan.discOnly(target.item, on: connection).prepareStream(using: read, for: .restore(target))
+      }
       let versions = try await connection.playbackVersions(for: target.item, isPlayback: true)
       selection = try versions.reopen(target.identity)
       transition = .restore(target)
     }
-    let plan = PlaybackPlan(connection: connection, selection: selection, episode: original.episode, pick: original.pick)
+    let plan = PlaybackPlan(connection: connection, selection: selection, discExpectation: original.discExpectation, episode: original.episode, pick: original.pick)
     return try await plan.prepareStream(using: read, for: transition)
   }
 
   /// 按集播放（`episode` 不为 nil）时条目信息来自集列表；换版本时由调用方沿用原来的。
   static func prepare(
     _ requested: ServerMediaItem, on connection: any MediaServerConnection, read: PlaybackProgressRead,
-    preferredSourceID: String? = nil, episode: QueuedEpisode? = nil, groupEvidence: EpisodeGroupRecovery.Evidence? = nil
+    preferredSourceID: String? = nil, episode: QueuedEpisode? = nil, groupEvidence: EpisodeGroupRecovery.Evidence? = nil,
+    findDisc: Bool = false
   ) async throws -> PlaybackPlan {
     try groupEvidence?.check()
     let scope = read.scope
     let item = try await scope.run {
       try await playableItem(requested, on: connection, read: read, workTMDBID: episode?.context.tmdbID)
     }
-    let versions = try await connection.playbackVersions(for: item, isPlayback: true)
-    let selection = try selectVersion(
-      from: versions, item: item, server: connection.serverName, scope: scope,
-      workTMDBID: episode?.context.tmdbID, preferredSourceID: preferredSourceID, useMemory: episode?.isManualOnly != true)
+    let versions: PlaybackVersions?
+    if findDisc, item.kind == .episode, let emby = connection as? EmbyServerConnection {
+      versions = try await emby.versionsAllowingDisc(for: item, discRequested: true, isPlayback: false)
+    } else {
+      versions = try await connection.playbackVersions(for: item, isPlayback: true)
+    }
+    let selection: PlaybackSelection
+    if let versions {
+      selection = try await selectForPlayback(
+        from: versions, item: item, on: connection, scope: scope,
+        workTMDBID: episode?.context.tmdbID, preferredSourceID: preferredSourceID ?? episode?.discProgram?.sourceID,
+        useMemory: episode?.isManualOnly != true)
+    } else {
+      guard preferredSourceID == nil, episode?.discProgram == nil else { throw DiscError.changed }
+      selection = PlaybackPlan.discOnly(item, on: connection).selection
+    }
     guard let api = scope.apiService else { throw CancellationError() }
     return PlaybackPlan(
-      connection: connection, selection: selection, episode: episode,
-      moviePilot: episode.map { PlaybackMetadataLookup.metadata(for: $0, api: api) }, pick: episode?.pick,
+      connection: connection, selection: selection,
+      recentAlternative: findDisc || episode?.isManualOnly == true || episode?.pick != nil
+        ? nil : versions.flatMap { scope.recentAlternative(for: selection.version, in: $0, on: connection) },
+      findDisc: findDisc, searchLibrary: findDisc,
+      episode: episode, moviePilot: episode.map { PlaybackMetadataLookup.metadata(for: $0, api: api) }, pick: episode?.pick,
       groupEvidence: groupEvidence)
+  }
+
+  /// 手选和有效版本记忆优先。混合普通文件和蓝光时，只有明确的本机续播入口可以换到蓝光。
+  private static func selectForPlayback(
+    from versions: PlaybackVersions, item: ServerMediaItem, on connection: any MediaServerConnection,
+    scope: PlaybackScope, workTMDBID: Int?, preferredSourceID: String? = nil, useMemory: Bool = true,
+    localDisc: LocalWatchPositions.Context? = nil
+  ) async throws -> PlaybackSelection {
+    let selected = try selectVersion(from: versions, item: item, server: connection.serverName,
+      scope: scope, workTMDBID: workTMDBID, preferredSourceID: preferredSourceID, useMemory: useMemory)
+    guard item.kind == .movie, useMemory, preferredSourceID == nil, localDisc != nil || selected.version.choice.reason != .remembered
+    else { return selected }
+    let context: LocalWatchPositions.Context?
+    if let localDisc {
+      context = localDisc
+    } else {
+      guard versions.sources.count > 1, versions.sources.allSatisfy(\.isBluRayFolder) else { return selected }
+      context = await DiscWatchProgress.latest(item, on: connection, scope: scope)?.context
+    }
+    try scope.check()
+    guard let context else { return selected }
+    guard let id = context.directoryID(in: versions.sources),
+      let index = PlaybackVersionPolicy.UniqueIDs(versions.sources)[id],
+      versions.sources[index].isDirectlyPlayable, versions.sources[index].versionHint != .extra else {
+      if localDisc != nil, let label = context.label, let actual = selected.version.source.discEdition.label,
+        selected.version.source.isBluRayFolder, label != actual { throw DiscError.changed }
+      return selected
+    }
+    return try versions.select(.remembered(id))
   }
 
   /// 整剧已解析到实际单集，多个媒体库副本也已选定本次要试的条目。
@@ -186,7 +364,7 @@ enum PlaybackPreparation {
   /// 面板里一份文件的各个版本、不改选时会播的那个，以及选轨用的设置和记忆，与起播时同一套规则。
   static func fileDetails(
     of item: ServerMediaItem, on connection: any MediaServerConnection, scope: PlaybackScope, workTMDBID: Int?,
-    useMemory: Bool = true, candidate: EpisodeFileCandidate? = nil
+    useMemory: Bool = true, candidate: EpisodeFileCandidate? = nil, localDisc: LocalWatchPositions.Context? = nil
   ) async throws -> EpisodeFileDetails {
     let server = connection.serverName
     let versions = try await connection.playbackVersions(for: item, isPlayback: false)
@@ -198,8 +376,9 @@ enum PlaybackPreparation {
     }
     let reviewed = candidate?.reviewing(detail ?? item)
     let allowsMemory = useMemory && reviewed?.isManualOnly != true
-    let selection = try selectVersion(
-      from: versions, item: item, server: server, scope: scope, workTMDBID: workTMDBID, useMemory: allowsMemory)
+    let selection = try await selectForPlayback(
+      from: versions, item: item, on: connection, scope: scope, workTMDBID: workTMDBID, useMemory: allowsMemory,
+      localDisc: localDisc)
     guard let api = scope.apiService else { throw CancellationError() }
     let store = TrackMemoryStore(accountData: api.accountData)
     let identity = TrackMemoryStore.Identity(item: item, server: server, workTMDBID: workTMDBID)
@@ -291,6 +470,17 @@ struct PlaybackTransition {
 
   let operation: Operation
   let start: PlaybackStart
+  var failedAutomaticDisc: String?
+
+  func retry(after version: PlaybackVersion, attempted: Set<String>, start: PlaybackStart) -> Self {
+    var result = Self(operation: .retry(attempted: attempted), start: start)
+    if case .retry = operation {
+      result.failedAutomaticDisc = failedAutomaticDisc
+    } else if version.source.isBluRayFolder, version.choice.reason != .manual {
+      result.failedAutomaticDisc = version.uniqueSourceID
+    }
+    return result
+  }
 
   static let resume = Self(operation: .item, start: .resume(.item))
 
@@ -355,16 +545,21 @@ enum PlaybackSwitch {
     let position: Double
     let mainPosition: Double
     let measurement: PlaybackPart.Measurement?
+    var disc: BluRayDisc?
+    var discAttempt: DiscAttempt?
   }
 
   enum Recovery {
     case next(attempted: Set<String>)
     case previous(ReturnTarget)
+    indirect case disc(then: Recovery)
     case stop
 
     /// 后续段禁止自动试其他版本。手动换版失败后恢复原文件由 previous 独立决定。
     static func automatic(for playback: PreparedPlayback, attempted: Set<String> = []) -> Self {
-      guard !playback.isAdditionalPart else { return .stop }
+      guard !playback.isAdditionalPart,
+        playback.stream.discAttempt == nil || (playback.versionSource.isBluRayFolder && !playback.version.discAlternatives.isSubset(of: attempted))
+      else { return .stop }
       // 首段章节也只属于选定的剪辑，不能把章节起点带到备用版本。
       if case .part(.chapter) = playback.transition.operation { return .stop }
       return .next(attempted: attempted.union([playback.versionSource.id]))
@@ -380,6 +575,12 @@ enum PlaybackSwitch {
     let interruptedAt: Double
 
     func manualStart(for version: PlaybackVersion, requested: Double) -> PlaybackStart {
+      if playback.displayedVersionID == nil, version.identity == playback.version.identity, !version.source.isBluRayFolder {
+        return .resume(.item)
+      }
+      if playback.stream.discAttempt?.independent == true || version.isSeparateDisc && version.source.isBluRayFolder {
+        return .resume(.item)
+      }
       if playback.isAdditionalPart { return .resume(.item) }
       return .fixed(.carryOver(requested: retained ?? (version.isExtra ? position : requested)))
     }
@@ -397,6 +598,11 @@ enum PlaybackSwitch {
     }
   }
 
+  var isDiscRecovery: Bool {
+    if case .recovery(.disc, _) = self { return true }
+    return false
+  }
+
   var isRestart: Bool {
     if case .restart = self { return true }
     return false
@@ -407,7 +613,7 @@ enum PlaybackSwitch {
     let unique = PlaybackVersionPolicy.UniqueIDs(playback.versionSources)
     return playback.versionSources.filter {
       $0.isDirectlyPlayable && $0.versionHint != .extra && unique[$0.id] != nil
-        && $0.id != (versionID ?? playback.versionSource.id)
+        && $0.id != (versionID ?? playback.displayedVersionID)
     }
   }
 
@@ -471,22 +677,30 @@ enum PlaybackSwitch {
         let version = selection.version
         guard version.source.id == versionID, version.source.versionHint != .extra, !version.isExtra
         else { throw PlaybackError.notFound }
-        let plan = PlaybackPlan(connection: connection, selection: selection, episode: original.episode, pick: original.pick)
+        let plan = PlaybackPlan(connection: connection, selection: selection, discExpectation: original.discExpectation,
+          episode: original.episode, pick: original.pick)
         let start = origin.manualStart(for: version, requested: origin.interruptedAt)
         var next = try await plan.prepareStream(using: read, for: .init(operation: .restart(.version), start: start))
         next.item.keepEpisodeIdentity(from: original.item)
         return next
       }
       // 重新请求 PlaybackInfo，使用新的播放会话和地址。后续段必须按自己的文件和流编号取流。
+      if let disc = original.stream.primary.payload.disc {
+        try await disc.recheck()
+        try read.scope.check()
+        return PreparedPlayback(connection: connection, stream: original.stream, continuing: original,
+          transition: .reopen(origin.restartPosition), read: read)
+      }
       let previous = original.isAdditionalPart ? original.stream.version : original.version
       let item = original.isAdditionalPart ? original.stream.item : original.item
       let versions = try await connection.playbackVersions(for: item, isPlayback: true)
       let selection = try versions.reopen(previous.identity)
       let selected = selection.version
       let transition = PlaybackTransition.reopen(origin.restartPosition)
-      let stream = try await read.scope.run {
+      var stream = try await read.scope.run {
         try await selection.prepareStream(reopening: original.stream.version.identity)
       }
+      if let attempt = original.stream.discAttempt { stream.applyDiscFallback(attempt, on: connection) }
       var version = original.isAdditionalPart ? original.version : selected
       version.preference = original.version.preference
       return PreparedPlayback(
@@ -500,12 +714,22 @@ enum PlaybackSwitch {
       var queued = episode.flatMap { requested in
         original.episode.map {
           QueuedEpisode(context: $0.context, episode: requested.episode, seasonEpisodes: requested.seasonEpisodes,
-                        previouslyCovered: requested.previouslyCovered)
+                        discProgram: requested.discProgram, previouslyCovered: requested.previouslyCovered)
         }
       }
-      let plan: PlaybackPlan
+      var plan: PlaybackPlan
       if let queued, sourceID == nil {
-        plan = try await resolver.prepareSwitchedEpisode(id, queued, on: connection)
+        if let local = connection as? DiscLibraryConnection {
+          guard let inventory = local.queue?.inventory, case .playable(let item) = inventory.queueStatus(queued.episode),
+            item.id == id else { throw DiscError.changed }
+          plan = try await local.plan(for: queued, fromQueue: true)
+        } else {
+          if let program = queued.discProgram {
+            guard program == original.episode?.discProgram, program.itemID == id else { throw DiscError.changed }
+          }
+          plan = try await resolver.prepareSwitchedEpisode(id, queued, on: connection)
+          plan.fromDiscQueue = true
+        }
       } else {
         let item: ServerMediaItem
         if sourceID != nil, id == original.item.id {
@@ -521,6 +745,7 @@ enum PlaybackSwitch {
       let version = plan.selection.version
       let transition: PlaybackTransition
       if sourceID != nil, version.item.id == original.item.id {
+        plan.discExpectation = original.discExpectation
         transition = .init(operation: .version, start: origin.manualStart(for: version, requested: position))
       } else {
         transition = version.item.hasMultipleParts ? .resume : .item(position)

@@ -230,11 +230,23 @@ extension MoviePilotServerConnection {
       }
     }
 
-    func prepare() async throws -> PreparedStream {
+    private func checkTarget() throws {
       guard info.server == target.name, target.playbackItemID(info.item_id) == version.firstFileID,
         info.server_type == nil || info.server_type?.lowercased() == type, info.media_type == nil || info.media_type == "video"
       else { throw PlaybackError.notFound }
       if let id = version.uniqueSourceID, id != info.media_source_id { throw StaleSource() }
+    }
+
+    func discReporting() async throws -> PlaybackReporting? {
+      try checkTarget()
+      guard info.play_session_id?.nilIfBlank != nil, info.progress_sync_mode == "session",
+        version.uniqueSourceID != nil, version.sources.count == 1 else { return nil }
+      let (reporting, _) = try await reportingForPlayback(version)
+      return version.canReportDisc(using: reporting) ? reporting : nil
+    }
+
+    func prepare() async throws -> PreparedStream {
+      try checkTarget()
       var candidates = try routes()
       guard !candidates.isEmpty else {
         if version.sources.count > 1 {
@@ -259,6 +271,13 @@ extension MoviePilotServerConnection {
       result.sources[version.choice.index].tracks.removeAll { $0.isExternal && !ids.contains($0.subtitleID ?? "") }
       result.sources[version.choice.index].chapters = illustratedChapters()
       for i in candidates.indices { candidates[i].payload.externalSubtitles = external }
+      let (reporting, notice) = try await reportingForPlayback(result)
+      return PreparedStream(
+        version: result, reporting: reporting, primary: candidates[0], fallbacks: Array(candidates.dropFirst()),
+        progressNotice: notice)
+    }
+
+    private func reportingForPlayback(_ result: PlaybackVersion) async throws -> (PlaybackReporting, String?) {
       // session 没有标明远端账号。只给确实可播的正片查询个人绑定，后续上报持有这一份绑定。
       let personal = client.requiresPersonalBinding && info.progress_sync_mode == "session" && !result.isExtra
       let bindingStatus: EmbyAccountBinding.Status?
@@ -287,9 +306,7 @@ extension MoviePilotServerConnection {
           notice = "本次不保存观看进度"
         }
       }
-      return PreparedStream(
-        version: result, reporting: reporting, primary: candidates[0], fallbacks: Array(candidates.dropFirst()),
-        progressNotice: notice)
+      return (reporting, notice)
     }
   }
 }

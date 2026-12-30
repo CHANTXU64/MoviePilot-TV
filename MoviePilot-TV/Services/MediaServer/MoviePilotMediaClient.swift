@@ -10,6 +10,7 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
   let season_number, episode_number, part_count, child_count: Int?
   let rating, duration_ms, resume_position_ms: Double?
   let played, can_play: Bool?
+  let discMetadata: BluRayMetadata
   let tmdb_id, tvdb_id, imdb_id, douban_id: String?
   let media_sources: [Source]?
   let chapters: [Chapter]?
@@ -17,6 +18,7 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
 
   private enum CodingKeys: String, CodingKey {
     case item_id, series_id, season_id, server, server_type, item_type, title, series_name, overview
+    case original_title, year, media_source, media_id
     case premiere_date, official_rating, season_number, episode_number, part_count, child_count, rating
     case duration_ms, resume_position_ms, played, can_play, tmdb_id, tvdb_id, imdb_id, douban_id
     case media_sources, chapters, parts
@@ -44,6 +46,11 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
     resume_position_ms = try fields.decodeIfPresent(Double.self, forKey: .resume_position_ms)
     played = try fields.decodeIfPresent(Bool.self, forKey: .played)
     can_play = try fields.decodeIfPresent(Bool.self, forKey: .can_play)
+    discMetadata = BluRayMetadata(
+      originalTitle: try? fields.decode(String.self, forKey: .original_title),
+      year: (try? fields.decode(FlexibleString.self, forKey: .year))?.value,
+      source: try? fields.decode(String.self, forKey: .media_source),
+      mediaID: (try? fields.decode(FlexibleString.self, forKey: .media_id))?.value)
     tmdb_id = try fields.decodeIfPresent(String.self, forKey: .tmdb_id)
     tvdb_id = try fields.decodeIfPresent(String.self, forKey: .tvdb_id)
     imdb_id = try fields.decodeIfPresent(String.self, forKey: .imdb_id)
@@ -186,12 +193,14 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
     // Emby 的后续段可能是 Video。只有分卷列表点名的文件才可用它取流，不能作为独立正片。
     let partVideo = partSourceID != nil && item_type.lowercased() == "video"
     let ids = ["tmdb": tmdb_id, "tvdb": tvdb_id, "imdb": imdb_id, "douban": douban_id]
+    let normalizedIDs = ExternalMediaID.normalizedTable(ids.compactMapValues { $0 })
+    let movieIDs = kind == .movie ? discMetadata.identities(normalizedIDs) : nil
     var item = ServerMediaItem(
       id: id, kind: kind, name: title, seriesName: series_name, seasonNumber: season_number ?? season,
       episodeNumber: episode_number, runtimeSeconds: seconds,
       resumePositionSeconds: max(0, resume_position_ms ?? 0) / 1000, played: played == true,
       hasFile: (kind == .movie || kind == .episode || partVideo) && can_play != false,
-      externalIDs: ExternalMediaID.normalizedTable(ids.compactMapValues { $0 }),
+      externalIDs: movieIDs ?? normalizedIDs,
       premiereDate: premiere_date, seriesID: series_id ?? seriesID, overview: overview,
       communityRating: rating, officialRating: official_rating)
     if let parts, parts.count > 1 {
@@ -200,6 +209,13 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
       item.partCount = part_count
     }
     item.partMediaSourceID = partSourceID
+    if kind == .movie || kind == .series { item.discMetadata = discMetadata }
+    if kind == .movie {
+      let sources = media_sources ?? []
+      item.discMetadata.hasOrdinarySource = sources.isEmpty || sources.contains {
+        !BluRayHint(rawName: $0.name).matches(container: $0.container, remote: false)
+      }
+    }
     item.isEpisodeSummary = seriesID != nil
     item.episodeSeasonID = season_id
     return item
@@ -300,6 +316,28 @@ struct MoviePilotMediaClient: Sendable {
     guard scope.apiService?.backendVersion.confirmedSupports(InAppPlaybackAvailability.moviePilotMinimumVersion) == true
     else { return }
     scope.updateBindingInvalid(false, for: server, observedAt: started)
+  }
+
+  /// 没有批量条目接口时，只核实已有本地续播点的少量电影。一个条目失效不能清空整行。
+  func localResumeItems(_ ids: [String]) async -> (items: [ServerMediaItem], pending: Set<String>) {
+    await withTaskGroup(of: (ServerMediaItem?, String?).self) { group in
+      var items: [ServerMediaItem] = []
+      var pending = Set<String>()
+      func append(_ result: (ServerMediaItem?, String?)) {
+        if let item = result.0 { items.append(item) }
+        if let id = result.1 { pending.insert(id) }
+      }
+      for (index, id) in ids.enumerated() {
+        if index >= Self.seasonConcurrency, let result = await group.next() { append(result) }
+        guard !Task.isCancelled, (try? check()) != nil else { group.cancelAll(); return ([], []) }
+        group.addTask {
+          do { return (try await self.detail(id, timeout: MediaServerHTTP.quickTimeout, forceRefresh: true)?.item(), nil) }
+          catch { return (nil, MoviePilotDiscLocator.temporaryCheckFailure(error) ? id : nil) }
+        }
+      }
+      for await result in group { append(result) }
+      return (items, pending)
+    }
   }
 
   func detail(_ id: String, timeout: TimeInterval? = nil, forceRefresh: Bool = false) async throws -> MoviePilotMediaItem? {

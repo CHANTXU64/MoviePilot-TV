@@ -5,6 +5,99 @@ import Foundation
 /// 只认创建时的所属 `APIService`：实例失效（换人、登出或有效权限变化）后作用域随之作废，同账号换票继续沿用。
 @MainActor
 final class PlaybackScope {
+  let discPicker = DiscPicker()
+  let discSearch = DiscSearchStore()
+  private var recoveredSource: (connection: UUID, item: DiscItem, source: String, edition: String, date: Date)?
+
+  func rememberDiscRecovery(_ version: PlaybackVersion, on connection: any MediaServerConnection) {
+    guard let source = version.uniqueSourceID, version.source.isBluRayFolder else { return }
+    recoveredSource = (connection.cacheIdentity, discItem(version.item.id, on: connection), source,
+      DiscMemory.editionKey(for: version.source, additionalIDs: [:]), now())
+  }
+
+  func prefersDisc(_ version: PlaybackVersion, on connection: any MediaServerConnection) -> Bool {
+    guard let hit = recoveredSource, hit.connection == connection.cacheIdentity,
+      hit.item == discItem(version.item.id, on: connection),
+      hit.source == version.uniqueSourceID, now().timeIntervalSince(hit.date) < 600,
+      hit.edition == DiscMemory.editionKey(for: version.source, additionalIDs: [:]) else { return false }
+    return true
+  }
+
+  // 只保存本次会话里已确认播放的替代版本，手选、换人或片源变化时回到正常选版。
+  private struct DiscItem: Hashable {
+    let server: UUID
+    let owner: PlaybackReportingIdentity
+    let instance: String?
+    let item: String
+  }
+
+  private func discItem(_ item: String, on connection: any MediaServerConnection) -> DiscItem {
+    // 直连重探后连接对象会换新，目录目标、服务器和用户没有变化时继续沿用已出画的版本。
+    let server = catalog?.server(named: connection.serverName)
+    let identity = connection is EmbyServerConnection && server?.access == .embyDirect ? server?.identity : nil
+    return DiscItem(server: identity ?? connection.cacheIdentity, owner: connection.reportingIdentity,
+      instance: connection.serverID, item: item)
+  }
+
+  private struct DiscFallback {
+    let failed, alternate: String
+    let failedEdition, alternateEdition: String
+  }
+  private var discFallbacks: [DiscItem: DiscFallback] = [:]
+
+  func confirmDiscFallback(_ playback: PreparedPlayback) {
+    guard canContinue, !playback.isManualOnly, !playback.isAdditionalPart else { return }
+    let version = playback.version
+    let key = discItem(version.item.id, on: playback.connection)
+    if version.choice.reason == .manual || discFallbacks[key]?.failed == version.source.id {
+      discFallbacks[key] = nil
+    }
+    guard let failed = playback.transition.failedAutomaticDisc, let alternate = version.uniqueSourceID,
+      let index = PlaybackVersionPolicy.UniqueIDs(version.sources)[failed],
+      version.sources[index].isBluRayFolder, failed != alternate, !playback.isIndependentDisc else { return }
+    discFallbacks[key] = DiscFallback(failed: failed, alternate: alternate,
+      failedEdition: DiscMemory.editionKey(for: version.sources[index], additionalIDs: [:]),
+      alternateEdition: DiscMemory.editionKey(for: version.source, additionalIDs: [:]))
+  }
+
+  func recentAlternative(for version: PlaybackVersion, in versions: PlaybackVersions,
+    on connection: any MediaServerConnection) -> PlaybackSelection? {
+    let key = discItem(version.item.id, on: connection)
+    guard let hit = discFallbacks[key], hit.failed == version.uniqueSourceID,
+      version.choice.reason != .remembered, version.choice.reason != .manual else { return nil }
+    guard version.discAlternatives.contains(hit.alternate),
+      hit.failedEdition == DiscMemory.editionKey(for: version.source, additionalIDs: [:]),
+      let next = try? versions.select(.fallback(hit.alternate)),
+      hit.alternateEdition == DiscMemory.editionKey(for: next.version.source, additionalIDs: [:]) else {
+      discFallbacks[key] = nil
+      return nil
+    }
+    return next
+  }
+
+  // 只保留小型播放列表和片段描述。上限 512 × 64 KiB，清单和视频始终重新取。
+  let discMetadata = CoalescingCache<DiscMetadataKey, Data>(ttl: 1800, capacity: 512,
+    renewsTTLOnAccess: false, cancelsAbandonedLoads: true)
+  let discHints: CoalescingCache<String, (requestedAt: Date, records: [DiscSearchStore.Record], partial: Bool)>
+  let discRecords: CoalescingCache<DiscWorkKey, (rows: [DiscHistory], partial: Bool)>
+  let discInventories: CoalescingCache<DiscWork, (checkedAt: Date, result: DiscInventory)>
+
+  func libraryHints(for work: DiscWork) -> [DiscPath] {
+    guard let api = apiService, let catalog else { return [] }
+    return catalog.playable.flatMap { server -> [DiscPath] in
+      let key = MediaLibraryServer(name: server.name, destination: server.destination)
+      let libraries = api.sessionScope.mediaServerLibrariesCache.cachedValue(for: key) ?? []
+      return libraries.filter { $0.type == work.type || $0.kind == .mixed }.flatMap(\.storageHints)
+    }
+  }
+
+  /// 实例号只取本会话已见过的媒体库证据。不能把配置名、随机目录目标当成服务器实例号。
+  func cachedLibraryInstances(for key: MediaLibraryServer) -> Set<String> {
+    let libraries = apiService?.sessionScope.mediaServerLibrariesCache.cachedValue(for: key, allowExpired: true) ?? []
+    let ids = Set(libraries.compactMap { $0.serverID?.nilIfBlank })
+    return Set(ids.map { LibraryRecognitionHistory.digest([$0]) })
+  }
+
   private weak var owningService: APIService?
   /// 创建时所属实例的快照。同一个客户端对象后来被装成新实例时，旧作用域也不能复活。
   private let snapshot: APIServiceSessionSnapshot
@@ -14,10 +107,16 @@ final class PlaybackScope {
   let removedDestinations = PassthroughSubject<Set<PlaybackServer.Destination>, Never>()
   fileprivate(set) var catalog: PlaybackServerCatalog? {
     didSet {
+      if let catalog { discSearch.updateServers(catalog.servers) }
       let current = Set(catalog?.servers.map(\.destination) ?? [])
       bindings = bindings.filter { current.contains($0.key) }
       let removed = Set(oldValue?.servers.map(\.destination) ?? []).subtracting(current)
-      if !removed.isEmpty { removedDestinations.send(removed) }
+      if !removed.isEmpty {
+        let retired = Set(oldValue?.servers.filter { removed.contains($0.destination) }.map(\.identity) ?? [])
+        discFallbacks = discFallbacks.filter { !retired.contains($0.key.server) }
+        if let hit = recoveredSource, retired.contains(hit.item.server) { recoveredSource = nil }
+        removedDestinations.send(removed)
+      }
     }
   }
 
@@ -35,9 +134,13 @@ final class PlaybackScope {
     }
     var hasPersonalBinding: Bool { account?.status == .bound && account?.isReadable == true && loss == nil }
 
+    func checked(since cutoff: ContinuousClock.Instant?) -> Bool {
+      guard let accountReadAt else { return false }
+      return cutoff.map { accountReadAt >= $0 } ?? true
+    }
+
     func needsCheck(after cutoff: ContinuousClock.Instant?, now: ContinuousClock.Instant = .now) -> Bool {
-      guard let accountReadAt else { return true }
-      if let cutoff, accountReadAt < cutoff { return true }
+      guard let accountReadAt, checked(since: cutoff) else { return true }
       return accountReadAt.duration(to: now) >= .seconds(PlaybackServerPool.connectionTTL)
     }
   }
@@ -75,6 +178,10 @@ final class PlaybackScope {
         || (next.isPersonal && (next.remote_username != previous.remote_username || next.isNewBinding(after: previous)))
     } else {
       changed = false
+    }
+    if changed || invalid {
+      discFallbacks = discFallbacks.filter { $0.key.server != server.identity }
+      if recoveredSource?.item.server == server.identity { recoveredSource = nil }
     }
     if changed || (current.loss != nil && !invalid) {
       // 旧流始终保留旧对象。只有已确认的用户变化才替换目录目标，恢复读取不复活旧流。
@@ -163,6 +270,13 @@ final class PlaybackScope {
 
   init(apiService: APIService, now: @escaping () -> Date = Date.init) {
     self.now = now
+    // 展示名和原名独立刷新。浏览时可沿用上次命中，播放仍须重新验盘。
+    discHints = CoalescingCache(ttl: 300, capacity: 96, renewsTTLOnAccess: false,
+      retainsExpiredValues: true, cancelsAbandonedLoads: true, now: now)
+    discRecords = CoalescingCache(ttl: 60, capacity: 16, renewsTTLOnAccess: false,
+      cancelsAbandonedLoads: true, ttlForValue: { $0.partial ? nil : 60 }, now: now)
+    discInventories = CoalescingCache(ttl: 60, capacity: 24, renewsTTLOnAccess: false, retainsExpiredValues: true,
+      cancelsAbandonedLoads: true, ttlForValue: { $0.result.partial ? nil : 60 }, now: now)
     items = PlaybackItemCache(now: now)
     owningService = apiService
     snapshot = apiService.sessionSnapshot()
@@ -224,6 +338,16 @@ final class DelegatedPlaybackAuthorization {
   }
 
   var permitsNewPlayback: Bool { pool?.provides(self) == true }
+
+  /// 仅保留正在核盘的直连身份。续期期间 provides 仍拒绝读请求，不授予已开播权限。
+  private var discPreparations = 0
+  fileprivate var preparingDisc: Bool { discPreparations > 0 }
+
+  func duringDiscPreparation<T>(_ operation: @MainActor () async throws -> T) async throws -> T {
+    discPreparations += 1
+    defer { discPreparations -= 1 }
+    return try await operation()
+  }
 
   func validate(continuing: Bool = false) throws {
     if permitsNewPlayback { return }
@@ -359,6 +483,10 @@ final class PlaybackServerPool {
   func tearDown() {
     adminProxyChanges = nil
     cancelConnectionChecks()
+    scope.discRecords.invalidateAll()
+    scope.discHints.invalidateAll()
+    scope.discMetadata.invalidateAll()
+    scope.discInventories.invalidateAll()
     scope.items.invalidateAll()
     scope.strmReachability.reset()
     targets.removeAll()
@@ -382,9 +510,7 @@ final class PlaybackServerPool {
   // MARK: 电影和单集的首选文件归属
 
   private func cachedLibraryInstances(for key: MediaLibraryServer) -> Set<String> {
-    let libraries = scope.apiService?.sessionScope.mediaServerLibrariesCache.cachedValue(for: key, allowExpired: true) ?? []
-    let ids = Set(libraries.compactMap { $0.serverID?.nilIfBlank })
-    return Set(ids.map { LibraryRecognitionHistory.digest([$0]) })
+    scope.cachedLibraryInstances(for: key)
   }
 
   func presentedInstance(for server: PlaybackServer) -> String? {
@@ -505,10 +631,22 @@ final class PlaybackServerPool {
     let catalog = scope.catalog ?? initial
     guard proxy.status == .checking || proxy.isReady else { return catalog }
     if adminProxyChanges == nil {
-      adminProxyChanges = proxy.changes.sink { [weak self] status in
+      adminProxyChanges = proxy.changes.sink { [weak self, weak proxy] status in
         guard let self else { return }
-        if status == .ready { resetDelegatedConnectionChecks() }
-        else { withdrawConnections() }
+        if status == .ready {
+          resetDelegatedConnectionChecks()
+        } else if status == .unavailable, let proxy, proxy.isRenewingAdminCredential,
+          targets.values.contains(where: { $0.delegatedConnection?.delegatedAuthorization?.preparingDisc == true }) {
+          // 准备操作按整个目录核对结果。此时撤下其他服务器也会丢掉已经选好的盘。
+          cancelConnectionChecks()
+          Task { [weak self, weak proxy] in
+            guard let proxy else { return }
+            await proxy.waitForCurrentAdminRenewal()
+            guard let self, scope.apiService?.adminSessionProxy === proxy,
+              !proxy.isReady, !proxy.isRenewingAdminCredential else { return }
+            withdrawConnections()
+          }
+        } else { withdrawConnections() }
       }
     }
     let checks = catalog.playable.compactMap { server -> SharedAttempt<Void>? in

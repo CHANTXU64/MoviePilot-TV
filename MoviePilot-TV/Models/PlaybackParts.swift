@@ -181,6 +181,17 @@ nonisolated struct PlaybackWatchState: Equatable, Sendable {
   let duration: Double?
   let watchedSeconds: Double
   let lastPlayedAt: Date?
+  var localDisc: LocalWatchPositions.Context?
+
+  init(local: LocalWatchPositions.Position) {
+    completed = false
+    resumes = true
+    duration = local.duration
+    watchedSeconds = local.seconds
+    fraction = local.fraction
+    lastPlayedAt = local.updatedAt
+    localDisc = local.context
+  }
 
   init(_ item: ServerMediaItem) {
     let parts = item.parts

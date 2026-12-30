@@ -718,6 +718,19 @@ final class EpisodePlaybackModelTests: XCTestCase {
 final class EpisodeNavigatorTests: XCTestCase {
   private struct LoadFailure: Error {}
 
+  func testLocalDiscStopsAtTheBoundaryOfItsSeason() async throws {
+    let episodes = list(season: 2, ids: [20])
+    let current = queued(try XCTUnwrap(episodes.first), seasons: [1, 2, 3], known: episodes)
+    for direction in [EpisodeNavigator.Direction.next, .previous] {
+      let result = try await EpisodeNavigator.adjacent(direction, from: current, currentItemID: "disc",
+        currentSeasonOnly: true, loadSeason: { number in
+          XCTAssertEqual(number, 2)
+          return episodes
+        }, status: { _ in .absent })
+      guard case .end = result else { return XCTFail("当前季结束时不能伪造跨季读取错误") }
+    }
+  }
+
   /// 记下读过哪些季的集列表。
   private final class SeasonLoads {
     var seasons: [Int] = []
@@ -975,7 +988,13 @@ private final class QueueSourceStub: EpisodeQueueSource {
 
   private var waiting: [Request: [CheckedContinuation<AdjacentEpisode, Error>]] = [:]
 
-  func seasonEpisodes(seriesID: String, seasonID: String) async throws -> [BaseItemDto] { [] }
+  var seasonItems: [BaseItemDto] = []
+  private(set) var seasonReads = 0
+
+  func seasonEpisodes(seriesID: String, seasonID: String) async throws -> [BaseItemDto] {
+    seasonReads += 1
+    return seasonItems
+  }
 
   func adjacentEpisode(
     _ direction: EpisodeNavigator.Direction, itemID: String, refresh: Bool
@@ -1035,6 +1054,42 @@ final class EpisodeQueueTimingTests: XCTestCase {
   /// 让已经放行的查询把结果处理完。
   private func settle() async throws {
     try await Task.sleep(for: .milliseconds(50))
+  }
+
+  func testSameSeasonQueueReloadsOnlyWhenEnteringOrLeavingSeparateDiscPrograms() async throws {
+    let host = QueueHostStub()
+    let context = try XCTUnwrap(EpisodePlaybackContext(
+      media: MediaInfo(tmdb_id: 100, source: "themoviedb", media_id: "100", title: "剧集", type: "电视剧"),
+      episodeGroup: nil, seasons: [1], libraryItem: nil))
+    let list = MoviePilotEpisode.list([1, 2, 3].map { TmdbEpisode(id: $0, episodeNumber: $0) }, season: 1)
+    let range = try XCTUnwrap(DiscEpisodeRange.parse("S01E01-E02", season: 1))
+    let program = DiscEpisodeProgram(itemID: "a", sourceID: "disc", discID: "a", range: range)
+    func disc(_ index: Int) -> BaseItemDto {
+      var item = episode(program.queueID(list[index]))
+      item.queuedEpisode = QueuedEpisode(context: context, episode: list[index], seasonEpisodes: list, discProgram: program)
+      return item
+    }
+    let regular = episode("e3")
+    let first = disc(0), second = disc(1)
+    host.source.seasonItems = [episode("a"), regular]
+    host.currentItem = regular
+    let queue = MoviePilotEpisodeQueue()
+    let token = queue.follow(host)
+    defer { token.cancel(); host.source.answerRemaining() }
+    try await waitUntil { queue.items.count == 2 }
+    host.source.seasonItems = [first, second, regular]
+    host.currentItem = first
+    try await waitUntil { queue.items.count == 3 }
+    XCTAssertEqual(queue.currentEntryID, queue.items.first?.id)
+    host.currentItem = second
+    try await waitUntil { host.source.isWaiting(.next(program.queueID(list[1]))) }
+    XCTAssertEqual(host.source.seasonReads, 2)
+    XCTAssertEqual(queue.currentEntryID, queue.items.dropFirst().first?.id)
+    host.source.seasonItems = [episode("a"), regular]
+    host.currentItem = regular
+    try await waitUntil { queue.items.count == 2 }
+    XCTAssertEqual(host.source.seasonReads, 3)
+    XCTAssertEqual(queue.items.map(\.itemID), ["a", "e3"])
   }
 
   func testNextIsShownWhilePreviousIsStillLoading() async throws {

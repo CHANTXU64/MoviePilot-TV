@@ -144,13 +144,23 @@ struct EpisodePanelSelection {
     if chosen != nil, current == nil, entry.offersPlayback {
       return .init(.caution, "选中的文件已不可用", "请重新选择文件，或重新核对这一集。", buttons: [.recheck])
     }
-    guard let current, chosen != nil || current.isManualOnly else { return entry.panel }
-    if !current.confirmed, let match = current.match {
-      return EpisodeEntry(
+    guard let current else { return entry.panel }
+    if current.sidecar == .matched {
+      return .init(.ready, "可以播放", "同名 NFO 中的单集编号与本集一致", buttons: [.play, .recheck])
+    }
+    let panel: EpisodeEntry.Panel
+    if chosen == nil && !current.isManualOnly {
+      panel = entry.panel
+    } else if !current.confirmed, let match = current.match {
+      panel = EpisodeEntry(
         availability: .uncertain(server: current.id.server, match: match),
         allowsSeasonDateOffset: entry.allowsSeasonDateOffset).panel
+    } else {
+      panel = EpisodeEntry(availability: .playable(server: current.id.server)).panel
     }
-    return EpisodeEntry(availability: .playable(server: current.id.server)).panel
+    guard current.sidecar == .canCheck, !panel.buttons.contains(.recheck) else { return panel }
+    return .init(panel.tone, panel.headline, panel.detail, buttons: panel.buttons + [.recheck],
+      proceedsDespiteWarning: panel.proceedsDespiteWarning, trialNote: panel.trialNote)
   }
 }
 
@@ -175,6 +185,7 @@ struct EpisodeActionSheet: View {
   let candidates: [EpisodeFileCandidate]
   var episodeNumbers: [Int: Int] = [:]
   var onSelectFile: () -> Void = {}
+  var discSearch: ((EpisodePlaybackChoice) -> DiscSearch?)? = nil
   let loadFile: (EpisodeFileCandidate?) async -> EpisodeFileDetails?
   let onRemember: (EpisodeFileCandidate) async throws -> Void
   let onAction: (EpisodeEntry.PanelButton, EpisodePlaybackChoice) -> Void
@@ -237,16 +248,17 @@ struct EpisodeActionSheet: View {
 
   var body: some View {
     let panel = selectedPanel
+    let searchDisc = discSearch?(presentation.choice)
     ReadingSheet(
       title: episode.cardTitle, blocks: Self.blocks(for: episode),
       // 能播时一打开就用大一号的，文件信息读到后面板不再变大。
-      focusesBodyByDefault: panel.defaultButtonIndex == nil, size: presentation.offersPlayback ? .expanded : .compact,
-      minimumReadingHeight: presentation.offersPlayback ? 160 : nil
+      focusesBodyByDefault: panel.defaultButtonIndex == nil, size: presentation.offersPlayback || searchDisc != nil ? .expanded : .compact,
+      minimumReadingHeight: presentation.offersPlayback || searchDisc != nil ? 160 : nil
     ) {
       sidebar(panel)
     } footer: {
-      if presentation.offersPlayback {
-        fileControls
+      if presentation.offersPlayback || searchDisc != nil {
+        fileControls(searchDisc)
       } else if entry.isCheckingAvailability || isSearching {
         PlaybackFileLoading(message: "正在查找播放文件")
       }
@@ -311,8 +323,13 @@ struct EpisodeActionSheet: View {
     }
   }
 
-  private var fileControls: some View {
+  private func fileControls(_ searchDisc: DiscSearch?) -> some View {
     VStack(alignment: .leading, spacing: 16) {
+      if let searchDisc {
+        DiscSearchButton(search: searchDisc)
+          .applySheetStyles()
+          .disabled(isRechecking || saving != nil)
+      }
       if isSearching { PlaybackFileLoading(message: "正在查找其他文件") }
       if !isSearching && !isRechecking && !incompleteServers.isEmpty {
         Text("未能读取\(incompleteServers.map { "“\($0)”" }.joined(separator: "、"))上的全部文件")
@@ -342,7 +359,7 @@ struct EpisodeActionSheet: View {
       if canChoose { filePicker }
       if let candidate = presentation.choice.file,
         candidate.remembered || activeFile?.details.supportsFileMemory == true
-          && candidate.canRemember && (candidates.count > 1 || !candidate.confirmed) {
+          && candidate.canRemember && (candidates.count > 1 || candidate.match != nil) {
         if !canChoose {
           Text(candidate.remembered ? "本集首选文件" : "确认是这一集后，可设为首选")
             .font(.caption).foregroundStyle(.secondary)

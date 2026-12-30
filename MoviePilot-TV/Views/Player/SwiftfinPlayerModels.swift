@@ -80,6 +80,7 @@ nonisolated struct BaseItemDto: Identifiable {
   var landscapeImageURL: URL?
   /// 从详情页按集播放时，MoviePilot 集列表里的这一集和它所在那一季的列表；换集时随条目交给协调器。
   var queuedEpisode: QueuedEpisode?
+  var playbackItemID: String? { queuedEpisode?.discProgram?.itemID ?? id }
 
   // 直播、节目、附加内容相关，直连播放不出现。
   var currentProgram: ProgramInfo? { nil }
@@ -121,6 +122,7 @@ nonisolated struct BaseItemDto: Identifiable {
     landscapeImageURL = metadata.thumbnailURL
     if let episode {
       queuedEpisode = episode
+      if let program = episode.discProgram { id = program.queueID(episode.episode) }
       seriesID = String(episode.context.tmdbID)
       seasonID = UserSession.queueSeasonID(episode.episode.seasonNumber)
     }
@@ -558,7 +560,7 @@ final class UserSession {
   func adjacentEpisode(
     _ direction: EpisodeNavigator.Direction, itemID: String, refresh: Bool = false
   ) async throws -> AdjacentEpisode {
-    guard let session, session.item.id == itemID, let queue = session.episodeQueue,
+    guard let session, session.playback.queueItemID == itemID, let queue = session.episodeQueue,
       let context = session.episode?.context
     else { return .none }
     switch try await queue.adjacentEpisode(direction, from: session.playback, refresh: refresh) {

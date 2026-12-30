@@ -478,6 +478,19 @@ extension URLRequest {
 }
 
 actor SessionRefreshURLProtocolStub {
+  private var discListings: [String: Data] = [:]
+  private var discFiles: [String: Data] = [:]
+
+  func respondToDiscDownload(_ file: DiscFileItem, bytes: Data) throws {
+    try respondToDiscList(file.path, items: [file])
+    discFiles[file.path] = bytes
+  }
+  private(set) var discRequests: [String] = []
+
+  func respondToDiscList(_ path: String, items: [DiscFileItem]) throws {
+    discListings[path] = try JSONEncoder().encode(items)
+  }
+
   func readCachePolicy(for path: String) -> URLRequest.CachePolicy? {
     requests.last { $0.httpMethod == "GET" && $0.url?.path == "/api/v1" + path }?.cachePolicy
   }
@@ -553,6 +566,9 @@ actor SessionRefreshURLProtocolStub {
 
   func reset() {
     requests.removeAll()
+    discListings.removeAll()
+    discFiles.removeAll()
+    discRequests.removeAll()
     missingSeasonQueryBodies.removeAll()
     lastLoginName = nil
     lastLoginPassword = nil
@@ -678,6 +694,27 @@ actor SessionRefreshURLProtocolStub {
       throw URLError(.badURL)
     }
 
+    if url.path == "/api/v1/storage/download", !discFiles.isEmpty, let body = request.readBodyForTesting() {
+      let path = try JSONDecoder().decode(DiscFileItem.self, from: body).path
+      if let bytes = discFiles[path] {
+        let start = request.value(forHTTPHeaderField: "Range").flatMap { Int($0.dropFirst(6).dropLast()) }
+        let offset = start ?? 0
+        guard bytes.indices.contains(offset) else { throw URLError(.badServerResponse) }
+        var headers = ["Content-Length": String(bytes.count - offset), "ETag": "\"disc-1\""]
+        if start != nil { headers["Content-Range"] = "bytes \(offset)-\(bytes.count - 1)/\(bytes.count)" }
+        if let http = HTTPURLResponse(url: url, statusCode: start == nil ? 200 : 206, httpVersion: nil, headerFields: headers) {
+          return (http, Data(bytes.dropFirst(offset)))
+        }
+      }
+    }
+    if url.path == "/api/v1/storage/agent/list" || url.path == "/api/v1/storage/list",
+      !discListings.isEmpty, let body = request.readBodyForTesting() {
+      let path = try JSONDecoder().decode(DiscFileItem.self, from: body).path
+      discRequests.append(path)
+      if let data = discListings[path], let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil) {
+        return (response, data)
+      }
+    }
     if url.path == "/api/v1/mediaserver/notexists", let body = request.readBodyForTesting() {
       missingSeasonQueryBodies.append(body)
     }

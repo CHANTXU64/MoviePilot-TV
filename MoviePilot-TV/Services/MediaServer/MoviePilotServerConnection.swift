@@ -114,7 +114,8 @@ struct MoviePilotServerConnection: MediaServerConnection {
           throw PlaybackVersions.selectionError(.noSource, for: preference, in: sources)
         }
       } else {
-        switch PlaybackVersionPolicy.choose(from: candidates, preference: preference, excluding: excluding) {
+        let firstDiscID = PlaybackVersionPolicy.firstDiscID(for: fresh, in: sources)
+        switch PlaybackVersionPolicy.choose(from: candidates, preference: preference, excluding: excluding, firstDiscID: firstDiscID) {
         case .failure(let reason): throw PlaybackVersions.selectionError(reason, for: preference, in: sources)
         case .success(let value): choice = value
         }
@@ -154,10 +155,17 @@ struct MoviePilotServerConnection: MediaServerConnection {
     }
   }
 
+  /// 中转可能在交付播放地址之前就拒绝蓝光原流。只有该接口的 404/501 可以触发目录恢复。
+  struct FolderStreamUnavailable: Error { var triedDirectory = false }
+
   private func loadStream(_ version: PlaybackVersion) async throws -> PreparedStream {
     let info: MoviePilotStreamInfo
     do {
       info = try await client.streamInfo(for: version)
+    } catch APIError.httpStatus(let status, _, _) where (status == 404 || status == 501)
+      && version.source.isBluRayFolder
+      && (client.scope.apiService?.canOfferDiscSearch == true || !version.discAlternatives.isEmpty) {
+      throw FolderStreamUnavailable()
     } catch APIError.httpStatus(404, _, _) {
       throw StaleSource()
     } catch APIError.httpStatus(501, _, _) {
@@ -263,7 +271,7 @@ nonisolated extension MoviePilotMediaItem {
       let version = PlaybackVersionPolicy.versionName(
         name: name, container: source.container, width: candidate.width, range: candidate.range)
       let video = source.streams.lazy.compactMap { $0 }.first { $0.type == "video" }
-      return ServerMediaSource(
+      var result = ServerMediaSource(
         id: source.id, itemID: belongs && (!item.hasMultipleParts || first != nil) ? item.id : nil,
         name: version.name, container: source.container,
         unsupportedReason: candidate.unsupported, isRemote: candidate.isRemote, runtimeSeconds: candidate.seconds,
@@ -280,6 +288,8 @@ nonisolated extension MoviePilotMediaItem {
         video: video.map {
           .init(codec: $0.codec, width: $0.width, height: $0.height, bitrate: hasBitrate ? $0.bitrate : nil)
         })
+      result.discHint.rawName = source.name
+      return result
     }
   }
 }

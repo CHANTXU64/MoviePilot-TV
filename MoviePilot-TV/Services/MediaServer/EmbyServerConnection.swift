@@ -208,10 +208,28 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     { [client] itemID, index, tag in client.chapterImageURL(itemID: itemID, index: index, tag: tag) }
   }
 
-  private func playbackInfo(for item: ServerMediaItem, isPlayback: Bool = true) async throws -> EmbyPlaybackInfo {
-    let info = try await perform(.readPlaybackInfo) {
+  private func requestPlaybackInfo(for item: ServerMediaItem, isPlayback: Bool) async throws -> EmbyPlaybackInfo {
+    try await perform(.readPlaybackInfo) {
       try await client.playbackInfo(itemID: item.id, userID: userID, isPlayback: isPlayback)
     }
+  }
+
+  /// 主动找盘可在没有兼容单流时继续。已有路径也必须服从服务器对当前用户的播放限制。
+  func movieDiscRoots(for item: ServerMediaItem) async throws -> Set<DiscPath> {
+    let info: EmbyPlaybackInfo
+    do { info = try await requestPlaybackInfo(for: item, isPlayback: false) }
+    catch let error as MediaServerError where error.reason == .notFound || error.reason == .serverError(501) {
+      // 老服务端没有此单流接口时，仍可使用本人刚核实的电影详情。
+      return item.discMetadata.movieRoots
+    }
+    if let code = info.errorCode?.nilIfBlank, code.caseInsensitiveCompare("NoCompatibleStream") != .orderedSame {
+      throw DiscError.playbackDenied
+    }
+    return item.discMetadata.movieRoots.union(info.mediaSources.compactMap(\.discFolder))
+  }
+
+  private func playbackInfo(for item: ServerMediaItem, isPlayback: Bool = true) async throws -> EmbyPlaybackInfo {
+    let info = try await requestPlaybackInfo(for: item, isPlayback: isPlayback)
     if let code = info.errorCode, !code.isEmpty, info.mediaSources.isEmpty {
       throw PlaybackError.server("媒体服务器“\(serverName)”拒绝播放：\(code)")
     }
@@ -229,11 +247,26 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   }
 
   func playbackVersions(for item: ServerMediaItem, isPlayback: Bool) async throws -> PlaybackVersions {
-    let info = try await playbackInfo(for: item, isPlayback: isPlayback)
+    versions(for: item, info: try await playbackInfo(for: item, isPlayback: isPlayback))
+  }
+
+  /// 原盘续播和主动查找允许没有兼容单流，明确的访问限制仍然阻止读盘。
+  func versionsAllowingDisc(for item: ServerMediaItem, discRequested: Bool, isPlayback: Bool = true) async throws -> PlaybackVersions? {
+    let info = try await requestPlaybackInfo(for: item, isPlayback: isPlayback)
+    if !discRequested, !info.mediaSources.isEmpty { return versions(for: item, info: info) }
+    if let code = info.errorCode?.nilIfBlank, code.caseInsensitiveCompare("NoCompatibleStream") != .orderedSame {
+      if discRequested { throw DiscError.playbackDenied }
+      throw PlaybackError.server("媒体服务器“\(serverName)”拒绝播放：\(code)")
+    }
+    return info.mediaSources.isEmpty ? nil : versions(for: item, info: info)
+  }
+
+  private func versions(for item: ServerMediaItem, info: EmbyPlaybackInfo) -> PlaybackVersions {
     let sources = sources(in: info, for: item)
     return PlaybackVersions(sources: sources) { preference in
       let selection: EmbyDirectPlay.Selection
-      switch EmbyDirectPlay.select(from: info.mediaSources, preference: preference) {
+      let firstDiscID = PlaybackVersionPolicy.firstDiscID(for: item, in: sources)
+      switch EmbyDirectPlay.select(from: info.mediaSources, preference: preference, firstDiscID: firstDiscID) {
       case .success(let value): selection = value
       case .failure(let reason):
         throw PlaybackVersions.selectionError(reason, for: preference, in: sources)
@@ -263,7 +296,8 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       item: item, sources: sources, choice: selection.choice, preference: preference, firstFile: .primary,
       hasSingleSource: info.hasSingleSource)
     let playSessionID = info.playSessionID
-    return PlaybackSelection(version: version) {
+    let reporting = PlaybackReporting.independent(sessionID: playSessionID, capabilities: usesUserData ? .all : [])
+    return PlaybackSelection(version: version, discReporting: reporting) {
       let streamURL = try await perform(.readPlaybackInfo) {
         try client.directStreamURL(itemID: item.id, selection: selection, playSessionID: playSessionID)
       }
@@ -286,7 +320,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
           sourceDescription: "STRM 直链")
       }
       return PreparedStream(
-        version: version, reporting: .independent(sessionID: playSessionID, capabilities: usesUserData ? .all : []),
+        version: version, reporting: reporting,
         primary: direct ?? server, fallbacks: direct == nil ? [] : [server],
         routePolicy: direct == nil ? .ordered : .directSTRMWithServerFallback, progressNotice: progressNotice)
     }

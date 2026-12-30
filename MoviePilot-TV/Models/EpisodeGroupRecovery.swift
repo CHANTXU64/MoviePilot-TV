@@ -225,6 +225,8 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
   struct Evidence: Equatable, Sendable {
     let native: Native
     var dates = Dates()
+    /// 仅在本文件的这个季集位置指向同一单集 ID，不代表整季编排相同。
+    var matchingGroups = Set<String>()
     let groups: CoalescingCache<String, [EpisodeGroup]>.Observation
     let catalogs: [String: CoalescingCache<String, [TmdbSeason]>.Observation]
     let lists: [EpisodeListKey: CoalescingCache<String, [TmdbEpisode]>.Observation]
@@ -432,6 +434,7 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
           // 只给自动落位的文件保留日期依据，转为本集首选后仍随同一份文件复核。
           if !match.requiresManualConfirmation {
             proof.dates = dates
+            proof.matchingGroups = Set(sources.map(\.group)).subtracting(rejected).subtracting(failed)
           } else {
             proof.excludedGroups.removeAll()
           }

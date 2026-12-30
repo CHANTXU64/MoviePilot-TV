@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Observation
 
 /// 代当前普通账号执行受限的管理员操作。每次会话至多选定一位同服管理员，登录和客户端只在此文件内使用。
 @MainActor
@@ -23,12 +24,24 @@ final class AdminSessionProxy {
   private weak var member: APIService?
   private weak var manager: SessionManager?
   private var login: BackgroundAdminLogin?
-  private var selected = false
+  private var selectedAccountID: UUID?
+  private var selected: Bool { selectedAccountID != nil }
   private var stopped = false
   private var rejected: Set<UUID> = []
   private var checking: SharedAttempt<Void>?
+  /// SwiftUI 在读取 availability 时只跟踪登录状态，无需把凭据和后台请求暴露给视图。
+  @Observable fileprivate final class LoginState {
+    nonisolated deinit {}
+    var status: Status = .absent
+  }
+  private let state = LoginState()
   private(set) var status: Status {
-    didSet { if status != oldValue { changes.send(availability) } }
+    get { state.status }
+    set {
+      guard newValue != state.status else { return }
+      state.status = newValue
+      changes.send(availability)
+    }
   }
   let changes = PassthroughSubject<Status, Never>()
 
@@ -94,6 +107,11 @@ final class AdminSessionProxy {
     _ = begin(.foreground)
   }
 
+  /// 仅检查过查找按钮是否可见时，还没有要恢复的后台登录。
+  func resumeIfStarted() {
+    if login != nil || checking != nil { resume() }
+  }
+
   func resetPlaybackConfiguration() {
     failedConfigurations.removeAll()
     login?.client.mediaServerConfigCache.invalidateAll()
@@ -143,7 +161,7 @@ final class AdminSessionProxy {
       status = selected ? .signInRequired : .checking
       if !selected { _ = begin(.startup) }
     } else if source.ready {
-      selected = true
+      selectedAccountID = source.row.id
       status = .ready
     } else if selected {
       status = .unavailable
@@ -152,7 +170,7 @@ final class AdminSessionProxy {
 
   func removingAccount(_ id: UUID) {
     rejected.insert(id)
-    if login?.row.id == id || (!selected && login == nil && !candidates.contains(where: { $0.id != id })) {
+    if selectedAccountID == id || login?.row.id == id || (!selected && login == nil && !candidates.contains(where: { $0.id != id })) {
       stop(removed: true)
     }
   }
@@ -176,6 +194,25 @@ final class AdminSessionProxy {
   }
 
   var isReady: Bool { availability == .ready }
+
+  /// 只供已核实的原盘继续读取。换票、归属待核实和初次连接不能借用旧版本。
+  var discAuthorization: DiscAuthorization {
+    guard !stopped, selected, let member = currentMember, let login, let reader = login.client, reader.isValid else { return .revoked }
+    let minimum = InAppPlaybackAvailability.moviePilotMinimumVersion
+    let states = [member, reader].map { DiscAuthorization.status(for: $0, since: minimum) }
+    if states.contains(.revoked) { return .revoked }
+    return login.canContinueDisc && !states.contains(.waiting) ? .valid : .waiting
+  }
+
+  var isRenewingAdminCredential: Bool {
+    guard active, status == .unavailable, let client = login?.client else { return false }
+    return client.isValid && client.session.ownership.credentialRejected == true && client.authRecovery.isRecovering
+  }
+
+  func waitForCurrentAdminRenewal() async {
+    guard isRenewingAdminCredential, let client = login?.client else { return }
+    _ = try? await client.authRecovery.run(SessionOperation.challengeTrigger)
+  }
 
   /// 断线时保留跟踪，等正常登录核实。管理员已被移除或要求重新登录时直接结束。
   var canKeepTrackingDownloads: Bool {
@@ -259,6 +296,26 @@ final class AdminSessionProxy {
     return LibraryRecognitionHistory.digest([account.key])
   }
 
+  /// 代理仅接受由本人媒体连接核实的电影或单集。调用方无法指定路径、文件名或管理员凭据。
+  func prepareBluRayPlayback(for target: VerifiedPlaybackTarget) async throws -> BluRayDisc {
+    guard let member = currentMember, member === target.scope.apiService else { throw DiscError.scope }
+    // 点播需要这次核实的结果。已有核实时加入它，失败后再次点播才主动重连。
+    if !isReady { try await begin(.foreground)?.value() }
+    try target.scope.check()
+    guard isReady, let login else { throw DiscLookupMiss(reason: .unavailable) }
+    func locate() async throws -> BluRayDisc {
+      // 新请求必须已就绪。准备期间及交付时由同一份 DiscAccess 等待续登并复核双方身份。
+      try await SessionOperation.$verifiedMutation.withValue(nil) {
+        try await MoviePilotDiscLocator.prepare(target, using: login.client, proxy: self) { [weak self, weak login] in
+          guard let self, let login, self.discAuthorization == .valid, self.login === login,
+            self.currentMember === target.scope.apiService else { throw DiscError.scope }
+        }
+      }
+    }
+    guard let access = target.connection.delegatedAuthorization else { return try await locate() }
+    return try await access.duringDiscPreparation(locate)
+  }
+
   func transferRecords(
     queries: [String], tmdbID: Int, previous: [String: TransferRecordQuery],
     pageSize: Int, budget: TransferRecordQuery.Budget, targets: Set<TransferRecordQuery.Target>, checkedCoverage: Set<String>
@@ -311,9 +368,12 @@ private final class BackgroundAdminLogin: AuthenticationOwner {
     client = manager.backgroundClient(for: stored.state, login: self)
   }
 
-  var ready: Bool {
+  var canContinueDisc: Bool {
     client.isValid && verifiedUser && client.session.canMaintainAccount && client.canRequestSuperUserEndpoints
-      && client.backendVersion.confirmedSupports(InAppPlaybackAvailability.moviePilotMinimumVersion)
+  }
+
+  var ready: Bool {
+    canContinueDisc && client.backendVersion.confirmedSupports(InAppPlaybackAvailability.moviePilotMinimumVersion)
   }
 
   func requireReauthentication(reason: LoginDraftReason) {

@@ -81,10 +81,14 @@ final class MoviePilotEpisodeQueue: MediaPlayerQueue {
     @ObservationIgnored
     private var currentPreviousTask: AnyCancellable?
 
+    private struct Season: Equatable {
+        let seriesID: String
+        let seasonID: String
+        let program: DiscEpisodeProgram?
+    }
+
     @ObservationIgnored
-    private var seasonID: String?
-    @ObservationIgnored
-    private var seasonSeriesID: String?
+    private var season: Season?
     @ObservationIgnored
     private var seasonTask: AnyCancellable?
 
@@ -134,19 +138,19 @@ final class MoviePilotEpisodeQueue: MediaPlayerQueue {
     }
 
     func refresh() {
-        guard let seasonID, let seasonSeriesID, let source = host?.episodeSource else { return }
+        guard let season, let source = host?.episodeSource else { return }
 
         state = .loading
 
         seasonTask = Task { [weak self] in
             do {
-                let episodes = try await source.seasonEpisodes(seriesID: seasonSeriesID, seasonID: seasonID)
-                guard !Task.isCancelled, let self, self.seasonID == seasonID else { return }
+                let episodes = try await source.seasonEpisodes(seriesID: season.seriesID, seasonID: season.seasonID)
+                guard !Task.isCancelled, let self, self.season == season else { return }
 
                 items = episodes.map { ItemEntry(item: $0) }
                 state = .content
             } catch {
-                guard !Task.isCancelled, let self, self.seasonID == seasonID else { return }
+                guard !Task.isCancelled, let self, self.season == season else { return }
 
                 state = .error
             }
@@ -183,26 +187,22 @@ final class MoviePilotEpisodeQueue: MediaPlayerQueue {
     }
 
     private func updateSeason(for item: BaseItemDto) {
-        guard item.type == .episode, let seasonID = item.seasonID?.nilIfBlank, host != nil else {
+        guard item.type == .episode, let seasonID = item.seasonID?.nilIfBlank, let seriesID = item.seriesID, host != nil else {
             resetSeason()
             return
         }
 
-        // Keep the list and its loading work when playback moves within the same season.
-        guard self.seasonID != seasonID else { return }
-
+        // 同一季内切入、离开分集原盘会改变合并条目的展开方式。同盘换集仍可复用列表。
+        let next = Season(seriesID: seriesID, seasonID: seasonID, program: item.queuedEpisode?.discProgram)
+        guard next != season else { return }
         resetSeason()
-
-        self.seasonID = seasonID
-        self.seasonSeriesID = item.seriesID
-
+        season = next
         refresh()
     }
 
     private func resetSeason() {
         seasonTask = nil
-        seasonID = nil
-        seasonSeriesID = nil
+        season = nil
         items = []
         state = .initial
     }

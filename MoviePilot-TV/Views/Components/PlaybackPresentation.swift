@@ -48,6 +48,7 @@ struct PlaybackPresentationModifier: ViewModifier {
         }
       ) { request in
         InAppPlaybackScreen(coordinator: coordinator, request: request)
+          .modifier(DiscPickerHost(picker: coordinator.discPicker, host: .player))
           .presentationBackground(.clear)
       }
       .transaction(value: presented?.id) { $0.disablesAnimations = true }

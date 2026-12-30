@@ -164,12 +164,15 @@ nonisolated enum PlaybackVersionPolicy {
   enum Hint: Sendable {
     case ordinary, part, extra
 
-    init(name: String?, container: String?, path: String? = nil) {
+    init(name: String?, container: String?, path: String? = nil, ignoringDisc: Bool = false) {
       // 只看文件名，不让上级目录、地址参数或服务器的条目 ID 参与识别。
       let file = path?.split(whereSeparator: { $0 == "?" || $0 == "#" }).first?
         .split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init)
       let labels = [name, file].compactMap { $0?.lowercased() }
-      let hasPartLabel = labels.contains { $0.range(of: Self.partPattern, options: .regularExpression) != nil }
+      let hasPartLabel = labels.contains {
+        $0.range(of: Self.partPattern, options: .regularExpression) != nil
+          || (!ignoringDisc && $0.range(of: Self.discPattern, options: .regularExpression) != nil)
+      }
       let hasExtraLabel = labels.contains { $0.range(of: Self.extraPattern, options: .regularExpression) != nil }
       let isDiscContainer = ServerMediaSource.isOpticalDiscContainer(container)
         || ServerMediaSource.discImageFormat(inPath: file) != nil
@@ -179,15 +182,17 @@ nonisolated enum PlaybackVersionPolicy {
         self = .part
       } else if hasExtraLabel {
         self = .extra
-      } else if isDiscContainer {
+      } else if !ignoringDisc && isDiscContainer {
         self = .part
       } else {
         self = .ordinary
       }
     }
 
+    private static let discPattern =
+      #"(?:^|[^\p{L}\d])(?:disc|disk|cd)[ ._-]*\d+|第[一二三四五六七八九十\d]+[碟盘]"#
     private static let partPattern =
-      #"(?:^|[^\p{L}\d])(?:disc|disk|cd|part|pt|vol(?:ume)?)[ ._-]*\d+|第[一二三四五六七八九十\d]+[碟盘部卷]|[上中下][集部篇卷]"#
+      #"(?:^|[^\p{L}\d])(?:part|pt|vol(?:ume)?)[ ._-]*\d+|第[一二三四五六七八九十\d]+[部卷]|[上中下][集部篇卷]"#
     private static let extraPattern =
       #"(?:^|[^\p{L}\d])(?:trailers?|samples?|featurettes?|extras?)(?:$|[^\p{L}])|花絮|预告片?|预览片|样片"#
   }
@@ -257,9 +262,25 @@ nonisolated enum PlaybackVersionPolicy {
     let reason: Reason
   }
 
+  /// 同一部电影的全部版本都明确标出不同的蓝光盘号时，才有可靠的第一盘。
+  /// 保留服务器原始顺序，沿用源 ID 选中目标，避免改变菜单、取流和重试的对应关系。
+  static func firstDiscID(for item: ServerMediaItem, in sources: [ServerMediaSource]) -> String? {
+    guard item.kind == .movie, sources.count > 1, sources.allSatisfy(\.isBluRayFolder) else { return nil }
+    var numbers = Set<Int>()
+    let ids = UniqueIDs(sources)
+    var first: String?
+    for source in sources {
+      guard source.isDirectlyPlayable, source.versionHint != .extra, ids[source.id] != nil else { return nil }
+      let edition = source.discEdition
+      guard !edition.conflict, let number = edition.number, numbers.insert(number).inserted else { return nil }
+      if number == 1 { first = source.id }
+    }
+    return first
+  }
+
   /// 先判断角色。已试过的正片仍参与片长对比，随后才排除。
   static func choose(
-    from sources: [Candidate], preference: Preference = .automatic, excluding: Set<String> = []
+    from sources: [Candidate], preference: Preference = .automatic, excluding: Set<String> = [], firstDiscID: String? = nil
   ) -> Result<Choice, PlaybackUnsupported> {
     let playable = playableRoles(sources.map { ($0.seconds, $0.hint, $0.unsupported) })
     typealias Version = (index: Int, source: Candidate, role: Role)
@@ -292,6 +313,9 @@ nonisolated enum PlaybackVersionPolicy {
     if case .remembered(let id) = preference, let index = UniqueIDs(ids: sources.map(\.id))[id],
       let remembered = candidates.first(where: { $0.index == index }) {
       return pick(remembered, .remembered)
+    }
+    if excluding.isEmpty, let firstDiscID, let firstDisc = candidates.first(where: { $0.source.id == firstDiscID }) {
+      return pick(firstDisc, .disc)
     }
     let resolved = candidates.filter { !$0.source.isUnresolvedSTRM }
     guard !resolved.isEmpty else {

@@ -1598,10 +1598,14 @@ final class HomeContinueWatchingRowTests: XCTestCase {
   /// 源码守卫（只证明接线，不代表 UI 行为）：卡片必须同时拿到兜底 URL 和缺图回调，否则补图永远不会发生。
   func testContinueWatchingCardWiresFallbackInSource() throws {
     let source = try Self.homeViewSource()
-    let start = try XCTUnwrap(source.range(of: "ContinueWatchingCard("))
-    let call = String(source[start.lowerBound...].prefix(1400))
-    XCTAssertTrue(call.contains("fallbackURL:"), "缺图时要有替代图")
-    XCTAssertTrue(call.contains("onImageUnavailable:"), "缺图时要能触发补图")
+    let start = try XCTUnwrap(source.range(of: "private func continueWatchingCard("))
+    let body = source[start.upperBound...]
+    let end = try XCTUnwrap(body.range(of: "\n  }"))
+    let call = body[..<end.lowerBound]
+    XCTAssertTrue(call.contains("ContinueWatchingCard("))
+    XCTAssertTrue(call.contains("fallbackURL: images.fallback"), "缺图时要有替代图")
+    let callback = try XCTUnwrap(call.range(of: "onImageUnavailable:"))
+    XCTAssertTrue(call[callback.upperBound...].contains("loadContinueWatchingPosterFallback("), "缺图时要能触发补图")
   }
 
   /// 刷新信号的接线（源码守卫，不代表真机验收）：数据刷新等进度写回完成，焦点恢复仍用播放器刚关那个信号。

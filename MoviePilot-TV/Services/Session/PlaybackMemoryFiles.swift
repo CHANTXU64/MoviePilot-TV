@@ -7,7 +7,8 @@ struct PlaybackMemoryFiles {
   private static let legacyKinds: [AccountPreferenceID] = [.trackMemory, .playbackVersionMemory]
   static let kinds = legacyKinds + [.seriesSkipMemory]
   /// 自动积累的历史也按账号存文件、随账号清理，不在播放设置显示丢失日期。
-  static let fileKinds = kinds + [.libraryRecognitionHistory, .lastPlayedMovieFiles, .lastPlayedSeriesServers]
+  private static let discKinds: [AccountPreferenceID] = [.localWatchPositions, .bluRayMemory, .bluRayPlaylists]
+  static let fileKinds = kinds + discKinds + [.libraryRecognitionHistory, .lastPlayedMovieFiles, .lastPlayedSeriesServers, .discSearchResults]
   private let defaults: UserDefaults
   let directory: URL
 
@@ -118,12 +119,17 @@ struct PlaybackMemoryFiles {
   /// 旧版可能留有不再登录的账号。只搬运字节，不合并作品或改变淘汰顺序。
   func migrateLegacy() {
     let keys = defaults.dictionaryRepresentation().keys
-    for kind in Self.legacyKinds {
+    for kind in Self.legacyKinds + Self.discKinds {
       let prefix = kind.storageKey(profileKey: "")
       for key in keys where key.hasPrefix(prefix) && key != prefix {
         guard let legacy = defaults.data(forKey: key) else { continue }
         let profile = String(key.dropFirst(prefix.count))
         do {
+          if Self.discKinds.contains(kind) {
+            // 续播位置和选盘一直使用未压缩的 JSON，保留原编码及账号分区。
+            try write(legacy, to: file(kind, profile: profile), legacyKey: key, trackLoss: false)
+            continue
+          }
           let packed = legacy.starts(with: PlaybackMemoryCodec.header)
           let url = file(kind, profile: profile)
           if let json = PlaybackMemoryCodec.json(from: legacy), isEmptyLegacyMemory(json) {
