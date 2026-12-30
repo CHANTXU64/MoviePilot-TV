@@ -137,12 +137,25 @@ nonisolated struct FavoriteChild: Equatable, Sendable {
     let seriesID: Int
     let id: Int
     let listing: [MoviePilotEpisode]?
+    var groupID: String?
     var file: EpisodeFileCandidate?
+  }
+
+  struct GroupSeason: Equatable, Sendable {
+    let context: EpisodePlaybackContext
+    let count: Int?
+  }
+
+  struct Resolved {
+    let target: FavoriteTarget
+    /// 自定义分季下标明实际收藏的媒体库季，多个分组可以共用一个条目。
+    var librarySeason: Int?
   }
 
   let series: FavoriteTarget
   let season: Int
   var episode: Episode?
+  var groupSeason: GroupSeason?
 
   func selecting(_ file: EpisodeFileCandidate?) -> Self {
     var child = self

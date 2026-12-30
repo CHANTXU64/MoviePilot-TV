@@ -11,19 +11,23 @@ extension MediaFavorites {
   }
 
   /// 条目已经不在媒体库时为 nil，不显示按钮。`target` 是「这一季」这类补充，首屏按钮不带。
-  func presentation(of itemID: FavoriteTarget, target: String = "", listed: Bool? = nil) -> Presentation? {
+  func presentation(
+    of itemID: FavoriteTarget, target: String = "", listed: Bool? = nil, librarySeason: Int? = nil
+  ) -> Presentation? {
+    let season = librarySeason.map { $0 == 0 ? "媒体库特别篇" : "媒体库第 \($0) 季" }
+    let title = "收藏" + (season ?? target)
     let isLoading = isSaving(itemID)
     let status = status(of: itemID)
     switch status == .unknown ? listed.map(Status.known) ?? status : status {
     case .missing:
       return nil
     case .unknown:
-      return Presentation(title: "收藏\(target)", systemImage: AppSymbol.favorite, isLoading: true)
+      return Presentation(title: title, systemImage: AppSymbol.favorite, isLoading: true)
     case .failed:
       return Presentation(title: "重新读取收藏状态", systemImage: AppSymbol.retry, isLoading: isLoading)
     case .known(let isFavorite):
       return Presentation(
-        title: isFavorite ? "取消收藏" : "收藏\(target)",
+        title: isFavorite ? "取消收藏" + (season ?? "") : title,
         systemImage: isFavorite ? AppSymbol.favorited : AppSymbol.favorite,
         isLoading: isLoading, target: !isFavorite)
     }
@@ -54,12 +58,14 @@ extension MediaFavorites {
 struct ChildFavoriteButton: View {
   let favorites: MediaFavorites
   let child: FavoriteChild
-  @State private var resolved: (child: FavoriteChild, target: FavoriteTarget)?
+  @State private var resolved: (child: FavoriteChild, result: FavoriteChild.Resolved)?
 
   var body: some View {
     VStack(spacing: 0) {
       if let resolved, resolved.child == child, favorites.status(of: child.series) != .missing {
-        SheetFavoriteButton(favorites: favorites, itemID: resolved.target, target: child.episode == nil ? "这一季" : "这一集")
+        SheetFavoriteButton(
+          favorites: favorites, itemID: resolved.result.target, target: child.episode == nil ? "这一季" : "这一集",
+          librarySeason: resolved.result.librarySeason)
       }
     }
     .task(id: child) {
@@ -76,6 +82,7 @@ struct SheetFavoriteButton: View {
   let itemID: FavoriteTarget
   /// 「这一季」或「这一集」。
   let target: String
+  var librarySeason: Int?
   /// 需要默认聚焦时传入。
   var focus: FocusState<Bool>.Binding? = nil
 
@@ -84,7 +91,7 @@ struct SheetFavoriteButton: View {
   var body: some View {
     // 条目不在媒体库时容器仍保留，下次打开面板还会重新读取。
     VStack(alignment: .leading, spacing: 12) {
-      if let presentation = favorites.presentation(of: itemID, target: target) {
+      if let presentation = favorites.presentation(of: itemID, target: target, librarySeason: librarySeason) {
         SheetActionButton(
           title: presentation.title, systemImage: presentation.systemImage,
           loadingTitle: favorites.isSaving(itemID) ? "正在保存" : "正在读取收藏状态", isLoading: presentation.isLoading,

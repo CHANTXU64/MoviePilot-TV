@@ -1275,14 +1275,13 @@ private struct EpisodeBrowser: View {
     group.availabilityRetries[season, default: 0] += 1
   }
 
-  /// 剧集组里的季号、集号和媒体库的对不上，只在默认分季时收藏。
   private func episodeFavorite(for episode: MoviePilotEpisode) -> FavoriteChild? {
-    guard allowsRequests, groupID == nil, let favoriteSeries, let id = episode.tmdbEpisodeID,
+    guard allowsRequests, let favoriteSeries, let id = episode.tmdbEpisodeID,
       case .loaded(let list) = group.episodeStates[episode.seasonNumber] else { return nil }
     let browse = !apiService.playbackAvailability.offers(mediaType: media.type)
       || currentAvailability(season: episode.seasonNumber)?.isOffered == false
     return FavoriteChild(series: favoriteSeries, season: episode.seasonNumber,
-      episode: .init(seriesID: tmdbID, id: id, listing: browse ? list : nil))
+      episode: .init(seriesID: tmdbID, id: id, listing: browse ? list : nil, groupID: groupID))
   }
 
   @ViewBuilder

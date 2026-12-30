@@ -255,26 +255,32 @@ struct SubscribeSeasonContentView: View {
       let favorites = apiService.sessionScope.favorites
       SeasonDetailSheet(
         season: season, mediaInfo: viewModel.mediaInfo, panel: seasonPanel(for: season),
-        favorites: favorites, favoriteChild: seasonFavorite(for: season)
+        favorites: favorites, favoriteChild: card.favoriteChild(series: favoriteSeries, viewModel: viewModel)
       ) { action in
         performPanelAction(action, on: season)
       }
     }
   }
 
-  /// 剧集组里的季号和媒体库的对不上，只在默认分季时收藏。
-  private func seasonFavorite(for season: TmdbSeason) -> FavoriteChild? {
-    guard viewModel.selectedGroupId.isEmpty, let favoriteSeries, let number = season.season_number else { return nil }
-    return FavoriteChild(series: favoriteSeries, season: number)
-  }
-
   /// 货架、网格和季面板共用卡片身份，缺号、特别篇和重复季号各自独立。
   struct SeasonCard: Identifiable {
     let id: String
     let season: TmdbSeason
+    let group: String
+
+    func favoriteChild(series: FavoriteTarget?, viewModel: SubscribeSeasonViewModel) -> FavoriteChild? {
+      guard let series, let number = season.subscriptionSeason, group == viewModel.selectedGroupId else { return nil }
+      guard !group.isEmpty else { return FavoriteChild(series: series, season: number) }
+      let ref = MediaServerItemRef(itemID: series.itemID, server: series.server,
+        origin: series.destination.map(LibraryItemOrigin.server) ?? .current)
+      guard let context = EpisodePlaybackContext(media: viewModel.mediaInfo, episodeGroup: group,
+        seasons: viewModel.seasonInfos.compactMap(\.subscriptionSeason), libraryItem: ref) else { return nil }
+      return FavoriteChild(series: series, season: number, groupSeason: .init(context: context, count: season.episode_count))
+    }
 
     init(_ season: TmdbSeason, group: String, index: Int) {
       self.season = season
+      self.group = group
       let number = season.season_number.map(String.init) ?? "missing"
       id = "season:\(group):\(number):\(index)"
     }

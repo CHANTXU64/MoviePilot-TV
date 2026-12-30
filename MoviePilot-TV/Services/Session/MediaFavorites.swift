@@ -138,7 +138,7 @@ final class MediaFavorites {
 
   // MARK: - 单季和单集
 
-  func resolve(_ child: FavoriteChild) async -> FavoriteTarget? {
+  func resolve(_ child: FavoriteChild) async -> FavoriteChild.Resolved? {
     guard let apiService, apiService.canFavorite(child.series), child.season >= 0,
       status(of: child.series) != .missing else { return nil }
     let coordinator = apiService.sessionScope.playbackCoordinator
@@ -149,16 +149,22 @@ final class MediaFavorites {
       guard let server = catalog.server(named: child.series.server), server.isEnabled,
         let series = child.series.bound(to: server), apiService.canListFavorite(series) else { return nil }
       let target: FavoriteTarget?
+      var librarySeason: Int?
       if let episode = child.episode {
         target = try await resolveEpisode(episode, season: child.season, series: series, server: server, api: apiService)
       } else {
         let ids = try await apiService.sessionCachedValue(seasons, key: series) {
           try await apiService.fetchFavoriteSeasons(series)
         }
-        target = series.child(ids[child.season])
+        if let group = child.groupSeason {
+          guard let number = try await groupedSeason(group, displayed: child.season, ids: ids,
+            series: series, server: server, api: apiService) else { return nil }
+          librarySeason = number
+        }
+        target = series.child(ids[librarySeason ?? child.season])
       }
-      guard !Task.isCancelled, apiService.canListFavorite(series), status(of: series) != .missing else { return nil }
-      return target
+      guard let target, !Task.isCancelled, apiService.canListFavorite(series), status(of: series) != .missing else { return nil }
+      return FavoriteChild.Resolved(target: target, librarySeason: librarySeason)
     } catch {
       if !(error is CancellationError) {
         Logger.warning("读取媒体库季集编号失败: \(APIError.diagnosticCategory(error))")
@@ -167,39 +173,156 @@ final class MediaFavorites {
     }
   }
 
+  /// 组内集号被重新编排，season_number 仍是 TMDB 原季号。
+  private func groupedSeason(
+    _ group: FavoriteChild.GroupSeason, displayed: Int, ids: [Int: String],
+    series: FavoriteTarget, server: PlaybackServer, api: APIService
+  ) async throws -> Int? {
+    guard !ids.isEmpty, let groupID = group.context.episodeGroup else { return nil }
+    let rows = try await api.fetchTmdbEpisodes(tmdbID: group.context.tmdbID, season: displayed, episodeGroup: groupID)
+    guard !rows.isEmpty, group.count == nil || group.count == rows.count,
+      rows.allSatisfy({ ($0.seasonNumber ?? -1) >= 0 }) else { return nil }
+    let originals = Set(rows.compactMap(\.seasonNumber))
+    let original = originals.count == 1 ? originals.first : nil
+    let fallback = original.flatMap { ids[$0] == nil ? nil : $0 }
+    if ids.count == 1, let fallback { return fallback }
+    guard api.canListFavorite(series), !Task.isCancelled else { return nil }
+
+    // 服务器可以采用第三种分季。没有确认结果时仍可共用默认季，已确认跨季时不能回退。
+    if let lookup = await api.sessionScope.playbackCoordinator.episodePlaybackLookup(
+      for: MoviePilotEpisode.list(rows, season: displayed), context: group.context) {
+      return Self.matchedSeason(lookup, ids: ids, series: series, seriesID: group.context.tmdbID,
+        server: server, fallback: fallback)
+    }
+
+    // 关闭应用内播放时只核对本组涉及的两个季，不扫描整部剧。
+    guard let original, displayed != original, ids[displayed] != nil else { return fallback }
+    let episodeIDs = Set(rows.compactMap(\.id))
+    var matched: Int?
+    for number in [displayed, original] where ids[number] != nil {
+      let match = try await supplementaryRead {
+        let order = number == displayed ? rows
+          : try await api.fetchTmdbEpisodes(tmdbID: group.context.tmdbID, season: original, episodeGroup: nil)
+        return try await browseMatch(in: number, order: order, episodeIDs: episodeIDs, forSeason: true,
+          seriesID: group.context.tmdbID, series: series, server: server, api: api)
+      }
+      guard let match, match.confirmed else { continue }
+      guard matched == nil, match.seasonID == nil || match.seasonID == ids[number].map(server.playbackItemID)
+      else { return nil }
+      matched = number
+    }
+    return matched ?? fallback
+  }
+
+  static func matchedSeason(
+    _ lookup: EpisodePlaybackLookup, ids: [Int: String], series: FavoriteTarget, seriesID: Int, server: PlaybackServer,
+    fallback: Int? = nil
+  ) -> Int? {
+    var matched: Int?
+    for (episode, candidates) in lookup.candidates {
+      for file in candidates where file.confirmed && file.episode == episode && file.series == seriesID
+        && file.belongsToFavoriteSeries(series, on: server) {
+        guard let number = file.item.seasonNumber, let seasonID = ids[number],
+          matched == nil || matched == number else { return nil }
+        if let parent = file.item.episodeSeasonID, server.playbackItemID(parent) != server.playbackItemID(seasonID) {
+          return nil
+        }
+        matched = number
+      }
+    }
+    return matched ?? fallback
+  }
+
   private func resolveEpisode(
     _ episode: FavoriteChild.Episode, season: Int, series: FavoriteTarget, server: PlaybackServer, api: APIService
   ) async throws -> FavoriteTarget? {
-    let file: EpisodeFileCandidate
     if let selected = episode.file {
-      file = selected
-    } else {
-      guard let list = episode.listing else { return nil }
-      let files = try await api.sessionCachedValue(episodes, key: SeasonKey(series: series, season: season)) {
-        try await api.fetchFavoriteEpisodes(series, season: season, on: server)
-      }
-      let tmdb = list.map { TmdbEpisode(id: $0.tmdbEpisodeID, episodeNumber: $0.episodeNumber,
-        seasonNumber: $0.seasonNumber, name: $0.name, airDate: $0.airDate) }
-      let index = ServerEpisodeIndex(serverName: series.server, hasSeries: true, episodes: files,
-        lists: [.init(episodeGroup: nil, season: season): tmdb], permitsNumberPlayback: true)
-      let candidates = index.candidates(for: episode.id, series: episode.seriesID, on: server)
-      let confirmed = candidates.filter(\.confirmed)
-      let choices = confirmed.isEmpty ? candidates : confirmed
-      guard choices.count == 1, let only = choices.first else { return nil }
-      file = only
+      guard selected.series == episode.seriesID, selected.episode == episode.id else { return nil }
+      return try await verify(selected, fromGroupPanel: episode.groupID != nil,
+        series: series, server: server, api: api)?.target
     }
-    guard file.series == episode.seriesID, file.episode == episode.id, file.destination == server.destination,
-      file.id.server == series.server, file.ownerID.map(server.playbackItemID) == series.itemID,
+    guard let list = episode.listing else { return nil }
+    func match(_ number: Int, _ order: [TmdbEpisode]) async throws -> FileMatch? {
+      try await browseMatch(in: number, order: order, episodeIDs: [episode.id], forSeason: false,
+        seriesID: episode.seriesID, series: series, server: server, api: api)
+    }
+    guard let groupID = episode.groupID else {
+      let order = list.map { TmdbEpisode(id: $0.tmdbEpisodeID, episodeNumber: $0.episodeNumber,
+        seasonNumber: $0.seasonNumber, name: $0.name, airDate: $0.airDate) }
+      return try await match(season, order)?.target
+    }
+
+    let grouped = try await api.fetchTmdbEpisodes(tmdbID: episode.seriesID, season: season, episodeGroup: groupID)
+    let rows = grouped.filter { $0.id == episode.id }
+    guard rows.count == 1, let original = rows.first?.seasonNumber, original >= 0 else { return nil }
+    let native = try await supplementaryRead { () async throws -> FileMatch? in
+      let order = try await api.fetchTmdbEpisodes(tmdbID: episode.seriesID, season: original, episodeGroup: nil)
+      guard order.filter({ $0.id == episode.id }).count == 1 else { return nil }
+      return try await match(original, order)
+    }
+    if let native, native.confirmed { return native.target }
+    // 同一季内也可能重排了集号。组内编号只用于找候选，确认单集身份后才覆盖默认匹配。
+    let displayed = try await supplementaryRead { try await match(season, grouped) }
+    if let displayed, displayed.confirmed { return displayed.target }
+    return native?.target
+  }
+
+  private struct FileMatch {
+    let target: FavoriteTarget
+    let seasonID: String?
+    let confirmed: Bool
+  }
+
+  private func browseMatch(
+    in season: Int, order: [TmdbEpisode], episodeIDs: Set<Int>, forSeason: Bool,
+    seriesID: Int, series: FavoriteTarget, server: PlaybackServer, api: APIService
+  ) async throws -> FileMatch? {
+    guard !episodeIDs.isEmpty, api.canListFavorite(series) else { return nil }
+    let files = try await api.sessionCachedValue(episodes, key: SeasonKey(series: series, season: season)) {
+      try await api.fetchFavoriteEpisodes(series, season: season, on: server)
+    }
+    let index = ServerEpisodeIndex(serverName: series.server, hasSeries: true, episodes: files,
+      lists: [.init(episodeGroup: nil, season: season): order], permitsNumberPlayback: true)
+    let candidates = episodeIDs.sorted().flatMap { index.candidates(for: $0, series: seriesID, on: server) }
+    let confirmed = candidates.filter(\.confirmed)
+    let choices = confirmed.isEmpty ? candidates : confirmed
+    // 季面板只需核实该季是否包含本组的集，摘要缺编号时每季至多补读一条详情。
+    guard let file = choices.first, forSeason || choices.count == 1 else { return nil }
+    return try await verify(file, fromGroupPanel: false, series: series, server: server, api: api)
+  }
+
+  /// 补查某一套分季失败不抹掉另一套的结果。取消、撤权和会话变化仍终止整个查找。
+  private func supplementaryRead(_ read: () async throws -> FileMatch?) async throws -> FileMatch? {
+    try Task.checkCancellation()
+    do { return try await read() }
+    catch is DecodingError { return nil }
+    catch let error as APIError {
+      switch error {
+      case .invalidResponse, .decodingError, .serverMessage: return nil
+      default:
+        if error.canRetryRead || error.isNotFound { return nil }
+        throw error
+      }
+    }
+  }
+
+  private func verify(
+    _ file: EpisodeFileCandidate, fromGroupPanel: Bool, series: FavoriteTarget, server: PlaybackServer, api: APIService
+  ) async throws -> FileMatch? {
+    guard file.belongsToFavoriteSeries(series, on: server),
       !file.isManualOnly, let target = series.child(file.id.itemID) else { return nil }
-    if file.confirmed { return target }
+    let seasonID = file.item.episodeSeasonID.map(server.playbackItemID)
+    if file.confirmed { return FileMatch(target: target, seasonID: seasonID, confirmed: true) }
     // 仅按编号命中的浏览摘要没有单集外部编号，详情补回的编号不能指向另一集。
-    guard let match = file.match, match.acceptsCardPlayback, match.hasNoContraryEvidence, !match.numberingConflict else { return nil }
+    guard let match = file.match, match.hasNoContraryEvidence, !match.numberingConflict,
+      match.acceptsCardPlayback || fromGroupPanel else { return nil }
     let detail = try await api.fetchFavoriteDetail(target).normalized(for: server)
     guard detail.belongs(to: server), let fresh = detail.item(), fresh.kind == .episode,
       fresh.seriesID == nil || fresh.seriesID == series.itemID,
-      ServerEpisodeIndex.recheck(fresh.usingListing(file.item), recorded: file.item, tmdbEpisodeID: episode.id) == .same
+      ServerEpisodeIndex.recheck(fresh.usingListing(file.item), recorded: file.item, tmdbEpisodeID: file.episode) == .same
     else { return nil }
-    return target
+    return FileMatch(target: target, seasonID: seasonID ?? fresh.episodeSeasonID.map(server.playbackItemID),
+      confirmed: fresh.tmdbEpisodeID == file.episode)
   }
 
   /// 不是从详情页打开的分季页面，自己查这部剧是不是在媒体库里。
@@ -233,5 +356,11 @@ final class MediaFavorites {
     episodes.invalidateAll()
     saving.removeAll()
     statuses.removeAll()
+  }
+}
+
+private extension EpisodeFileCandidate {
+  nonisolated func belongsToFavoriteSeries(_ series: FavoriteTarget, on server: PlaybackServer) -> Bool {
+    destination == server.destination && id.server == series.server && ownerID.map(server.playbackItemID) == series.itemID
   }
 }
