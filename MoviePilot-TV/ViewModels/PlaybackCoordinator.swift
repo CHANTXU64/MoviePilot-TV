@@ -1258,6 +1258,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     return try await withPlaybackAccess { try await episodeResolver.playableEpisodes(inSeason: season, from: playback) }
   }
 
+  func hideLocalDiscCard(_ card: DiscHomeCard) -> Bool {
+    guard allowsPlayback, scope.canContinue, let connection = try? DiscLibraryConnection(scope: scope),
+      let store = DiscWatchProgress.positions(on: connection, scope: scope) else { return false }
+    return DiscHomeBookmark.hide(card, in: store)
+  }
+
   func localDiscCards(limit: Int) -> [MediaServerPlayItem] {
     guard allowsPlayback, scope.canContinue, let connection = try? DiscLibraryConnection(scope: scope),
       let store = DiscWatchProgress.positions(on: connection, scope: scope) else { return [] }

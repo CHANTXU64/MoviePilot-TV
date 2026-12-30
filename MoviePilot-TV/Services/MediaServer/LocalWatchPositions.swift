@@ -63,6 +63,18 @@ struct LocalWatchPositions {
     return account.save(library, for: storage, policy: .userIntent)
   }
 
+  /// 只移除首页入口。下次主动从详情页播放仍可续播并生成新书签。
+  func hideBookmarks(_ keys: [String]) -> Bool {
+    var library = saved
+    guard !keys.isEmpty, var positions = library[server] else { return false }
+    for key in keys {
+      guard positions[key]?.context?.discBookmark != nil else { return false }
+      positions[key]?.context?.discBookmark = nil
+    }
+    library[server] = positions
+    return account.save(library, for: storage)
+  }
+
   /// 只在来源给出完整清单时调用。缺页或查询失败不能作为删除依据。
   func removeAll(except ids: Set<String>) {
     var library = saved

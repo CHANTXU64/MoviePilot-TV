@@ -447,7 +447,7 @@ class HomeViewModel: ObservableObject {
     continueWatchingCatalog = catalog
     if continueWatchingConfigFailed { continueWatchingConfigFailed = false }
     displayedContinueWatchingServer = merged.selected
-    applyContinueWatchingSelection()
+    applyContinueWatchingSelection(keepingOrder: keepsShownOrder)
   }
 
   /// 页面显示期间不挪动已显示的卡：服务器按最后播放时间排序，刚播的那条会排到第一位，照搬会让聚焦的卡
@@ -637,12 +637,22 @@ class HomeViewModel: ObservableObject {
     let next = keepingOrder ? Self.keepingShownOrder(cards, shown: localDiscCards) : cards
     guard localDiscCards != next else { return }
     localDiscCards = next
-    applyContinueWatchingSelection()
+    applyContinueWatchingSelection(keepingOrder: keepingOrder)
   }
 
-  private func applyContinueWatchingSelection() {
-    let newItems = Self.selectedItems(
-      selectedContinueWatchingServer, byServer: continueWatchingByServer) + localDiscCards
+  func hideLocalDiscCard(_ card: DiscHomeCard) -> Bool {
+    guard apiService.isValid, localDiscCards.contains(where: { $0.discHomeCard == card }) else { return false }
+    let saved = apiService.sessionScope.playbackCoordinator.hideLocalDiscCard(card)
+    refreshLocalDiscs(keepingOrder: true)
+    return saved
+  }
+
+  private func applyContinueWatchingSelection(keepingOrder: Bool = false) {
+    let remote = Self.selectedItems(selectedContinueWatchingServer, byServer: continueWatchingByServer)
+    // 服务器只给顺序，不提供时间。首次进入时将最近一张本地盘放到前面，保留服务器内部顺序。
+    let merged = Array(localDiscCards.prefix(1)) + remote + Array(localDiscCards.dropFirst())
+    let newItems = keepingOrder && !localDiscCards.isEmpty
+      ? Self.keepingShownOrder(merged, shown: continueWatching) : merged
     if continueWatching != newItems { continueWatching = newItems }
   }
 

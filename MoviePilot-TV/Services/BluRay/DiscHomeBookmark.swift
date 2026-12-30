@@ -71,6 +71,19 @@ nonisolated struct DiscHomeBookmark: Codable, Sendable {
   }
 
   @MainActor static func cards(in store: LocalWatchPositions, limit: Int) -> [MediaServerPlayItem] {
+    readCards(in: store, limit: limit, newestOnly: true)
+  }
+
+  /// 每部剧只显示最近一集。移除时同时隐藏这部剧较早的入口，保留各集和各盘的实际进度。
+  @MainActor static func hide(_ card: DiscHomeCard, in store: LocalWatchPositions) -> Bool {
+    guard card.inventory.resume?.partition == store.server else { return false }
+    let matching = readCards(in: store, limit: .max, newestOnly: false)
+      .compactMap(\.discHomeCard).filter { $0.id == card.id }
+    guard matching.first == card else { return false }
+    return store.hideBookmarks(matching.compactMap { $0.inventory.resume?.key })
+  }
+
+  @MainActor private static func readCards(in store: LocalWatchPositions, limit: Int, newestOnly: Bool) -> [MediaServerPlayItem] {
     guard let secret = store.account.decoded(Data.self, for: .bluRayBookmarkKey), secret.count == 32 else { return [] }
     let positions = store.all.sorted {
       let lhs = $0.value.updatedAt ?? .distantPast, rhs = $1.value.updatedAt ?? .distantPast
@@ -85,7 +98,7 @@ nonisolated struct DiscHomeBookmark: Codable, Sendable {
         let box = try? AES.GCM.SealedBox(combined: data),
         let bytes = try? AES.GCM.open(box, using: SymmetricKey(data: secret), authenticating: binding(store.server, key)),
         let record = try? JSONDecoder().decode(Self.self, from: bytes),
-        let card = record.card(context: context, key: key, data: data), seen.insert(card.id).inserted else { continue }
+        let card = record.card(context: context, key: key, data: data), !newestOnly || seen.insert(card.id).inserted else { continue }
       items.append(MediaServerPlayItem(disc: card, percent: fraction * 100))
     }
     return items

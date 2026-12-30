@@ -928,6 +928,13 @@ private struct MediaSectionView: View {
           Label("详情", systemImage: AppSymbol.details)
         }
       }
+      Button {
+        if !viewModel.hideLocalDiscCard(card) {
+          notificationManager.show(message: "原盘记录已变化或无法保存，请刷新后重试", type: .error)
+        }
+      } label: {
+        Label("从继续观看移除", systemImage: "minus.circle")
+      }
     }
   }
 
