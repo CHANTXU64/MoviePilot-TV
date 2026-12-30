@@ -42,7 +42,7 @@ extension BluRayPlaybackTests {
     XCTAssertEqual(picked.clips.map(\.clipID), ["00002"])
   }
 
-  func testDiscIndexReadsPastOrdinaryFilesAndKeepsOnlyUnverifiedSeasonCandidates() async throws {
+  func testDiscHintsIgnoreOrdinaryFilesAndKeepOnlyUnverifiedSeasonCandidates() throws {
     let first = try JSONDecoder().decode(DiscHistory.Page.self, from: Data(#"""
       {"total":2,"list":[{"id":1,"type":"电影","status":true,"dest_storage":"local","dest":"/films/foo.mkv"}]}
       """#.utf8))
@@ -50,12 +50,7 @@ extension BluRayPlaybackTests {
       {"total":2,"list":[{"id":2,"type":"电视剧","media_source":"themoviedb","media_id":"42","status":true,
       "seasons":"S04","episodes":"E16-E19","dest_storage":"local","dest":"/TV/Example/Season 04/S04E16-E19/"}]}
       """#.utf8))
-    var pages = [Int]()
-    let records = try await DiscIndex.read(pageSize: 1) { page, _ in
-      pages.append(page)
-      return page == 1 ? first : next
-    }
-    XCTAssertEqual(pages, [1, 2])
+    let records = (first.list + next.list).compactMap(DiscSearchStore.Record.init)
     XCTAssertEqual(records.count, 1)
     let media = MediaInfo(tmdb_id: 42, source: "themoviedb", media_id: "42", title: "Example", type: "电视剧")
     let record = try XCTUnwrap(records.first)
@@ -68,11 +63,16 @@ extension BluRayPlaybackTests {
     let inventory = DiscInventory(work: work, entries: [entry], partial: false)
     let episode = MoviePilotEpisode(TmdbEpisode(id: 433, episodeNumber: 17), season: 4, index: 16)
     XCTAssertEqual(inventory.candidates(for: episode), [entry])
-    XCTAssertFalse(inventory.covers(episode))
-    do {
-      _ = try await DiscIndex.read(pageSize: 1) { _, _ in first }
-      XCTFail("重复页不能完成对账")
-    } catch { XCTAssertEqual(error as? DiscError, .incompleteSearch) }
+    XCTAssertFalse(inventory.candidates(for: episode).contains(where: \.verified))
+  }
+
+  func testDiscNumberIsNotASeason() {
+    for name in ["第2碟", "第2盘", "第2集", "第2", "第 2 碟"] {
+      XCTAssertNil(DiscEpisodeRange.seasonNumber(name), name)
+      XCTAssertEqual(DiscEpisodeRange.seasonNumber("Season 01/" + name), 1, name)
+    }
+    XCTAssertEqual(DiscEpisodeRange.seasonNumber("第 4 季/第2盘"), 4)
+    XCTAssertEqual(DiscEpisodeRange.seasonNumber("S04E16-E19"), 4)
   }
 
   func testKodiPlayAllUsesClipRangesInsteadOfDurationOrPlaylistOrder() throws {
@@ -153,30 +153,24 @@ extension BluRayPlaybackTests {
     }
   }
 
-  func testDiscInventoryNeverTakesOverPlayableOrUncertainFiles() throws {
+  func testDiscSearchSettingExplainsSharingOnlyForMultipleAccounts() {
+    let single = BluRaySettingsView.searchDescription(shared: false)
+    XCTAssertTrue(single.contains("Emby"))
+    XCTAssertTrue(single.contains("隐藏"))
+    XCTAssertFalse(single.contains("账号共用"))
+    XCTAssertEqual(BluRaySettingsView.searchDescription(shared: true), single + "所有账号共用这项设置。")
+  }
+
+  func testDiscQueueRequiresVerifiedEpisodeRange() throws {
     let series = MediaInfo(tmdb_id: 42, source: "themoviedb", media_id: "42", title: "Show", type: "电视剧")
     let work = try XCTUnwrap(DiscWork(series, season: 1))
     let episode = MoviePilotEpisode(TmdbEpisode(id: 500, episodeNumber: 5), season: 1, index: 4)
     let path = try XCTUnwrap(DiscPath("/library/Show/Season 01/Disc 2"))
     let range = try XCTUnwrap(DiscEpisodeRange(season: 1, numbers: [5, 6]))
     let inventory = DiscInventory(work: work, entries: [.init(root: path, range: range, verified: true)], partial: false)
-    let missing = EpisodeEntry(availability: .notOnServer)
-    let supplement = missing.supplementing(inventory, episode: episode, hasServer: false)
-    XCTAssertEqual(supplement.primaryAction, .play)
-    XCTAssertEqual(supplement.localDisc, inventory)
-    XCTAssertFalse(supplement.needsFilePreview)
-    let ready = EpisodeEntry(availability: .notOnServer, trial: .init(progress: .ready(server: "Emby")))
-    XCTAssertEqual(ready.supplementing(inventory, episode: episode, hasServer: true), ready)
-    XCTAssertTrue(ready.needsFilePreview)
-    let tracking = EpisodeEntry(availability: .unmatched(server: "Emby"), trial: .init(subscriptionID: 12), canCancelTrial: true)
-    XCTAssertEqual(tracking.supplementing(inventory, episode: episode, hasServer: true), tracking)
-    XCTAssertTrue(inventory.fillsMissing(episode, availability: .notOnServer, hasServer: true))
-    XCTAssertFalse(inventory.fillsMissing(episode, availability: .playable(server: "mp"), hasServer: true))
-    XCTAssertFalse(inventory.fillsMissing(episode, availability: .cached(server: "mp", checking: false), hasServer: true))
-    XCTAssertFalse(inventory.fillsMissing(episode, availability: .checking(server: "mp", files: 1), hasServer: true))
-    XCTAssertFalse(inventory.fillsMissing(episode, availability: .failed("未核实"), hasServer: true))
+    let hint = DiscInventory(work: work, entries: [.init(root: path, range: range, verified: false)], partial: false)
+    if case .unknown = hint.queueStatus(episode) {} else { XCTFail("未核实的盘不能自动连播") }
     let unknown = DiscInventory(work: work, entries: [.init(root: path, range: nil, verified: true)], partial: false)
-    XCTAssertFalse(unknown.covers(episode))
     if case .playable(let item) = inventory.queueStatus(episode) {
       XCTAssertEqual(item.id, work.item(for: episode).id)
     } else { XCTFail("有明确范围的单集应加入队列") }

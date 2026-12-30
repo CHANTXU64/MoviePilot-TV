@@ -489,14 +489,16 @@ struct MoviePilotDiscLocator {
     let libraries = try await access.nfoLibraries()
     guard !libraries.isEmpty else { throw DiscError.missing }
     var history = [DiscInventory.Entry]()
+    var historyIncomplete = false
     if api.accessPolicy.canViewHistory {
       do {
-        let records = try await records(for: work, scope: scope, api: api)
-        history = records.compactMap { row in
+        let records = try await records(for: work, scope: scope, api: api, refresh: search)
+        historyIncomplete = records.partial
+        history = records.rows.compactMap { row in
           guard let root = row.root, row.matches(ids: work.ids, title: work.titles.first,
             year: work.year, allowTitle: true, additionalIDs: target.additionalIDs, mediaType: work.type),
             libraries.contains(where: { root.inside($0) }) else { return nil }
-          guard let record = DiscIndex.Record(row), record.season == work.season, record.group == work.group else { return nil }
+          guard let record = DiscSearchStore.Record(row), record.season == work.season, record.group == work.group else { return nil }
           let range = record.range
           return .init(root: root, range: range, verified: !work.ids.isEmpty)
         }
@@ -504,21 +506,23 @@ struct MoviePilotDiscLocator {
         try scope.check()
         try connection.validateForReading()
         if error is CancellationError { throw error }
+        historyIncomplete = true
       }
     }
     let result = try await access.nfoFinder(for: target).inventory(work: work, libraries: libraries,
       history: history, hints: scope.libraryHints(for: work), search: search)
     try connection.validateForReading()
-    return result
+    return DiscInventory(work: work, entries: result.entries, partial: result.partial || historyIncomplete)
   }
 
-  private static func records(for work: DiscWork, scope: PlaybackScope, api: APIService) async throws -> [DiscHistory] {
-    let key = DiscWorkKey(ids: work.ids, titles: work.titles, type: work.type)
-    return try await scope.discRecords.value(for: key, validate: { try scope.check() }) {
+  private static func records(for work: DiscWork, scope: PlaybackScope, api: APIService,
+    refresh: Bool) async throws -> (rows: [DiscHistory], partial: Bool) {
+    try await scope.discRecords.value(for: work.historyKey, forceRefresh: refresh, validate: { try scope.check() }) {
       var records = [DiscHistory]()
       var terms = (work.titles.map { $0 + "*" } + work.titles).map { ($0, 1) }
       let budget = TransferRecordQuery.Budget(10)
       var ids = Set<Int>()
+      var partial = false
       while !terms.isEmpty, await budget.take() {
         let (name, page) = terms.removeFirst()
         try scope.check()
@@ -527,10 +531,14 @@ struct MoviePilotDiscLocator {
           if let id = row.id, !ids.insert(id).inserted { continue }
           records.append(row)
         }
-        if batch.list.count == 100, batch.total.map({ page * 100 < $0 }) ?? true { terms.append((name, page + 1)) }
+        if batch.list.count == 100, batch.total.map({ page * 100 < $0 }) ?? true {
+          terms.append((name, page + 1))
+        } else if let total = batch.total, total != (page - 1) * 100 + batch.list.count {
+          partial = true
+        }
       }
       try scope.check()
-      return records
+      return (records, partial || !terms.isEmpty)
     }
   }
 
@@ -579,9 +587,12 @@ struct MoviePilotDiscLocator {
     let selector = episode?.episode.episodeNumber.map { number in
       DiscEpisodeSelector(number: number, range: chosen.range, runtime: episode?.episode.runtimeMinutes.map { Double($0) * 60 }, fromQueue: fromQueue)
     }
-    return try await BluRayDisc.prepare(snapshot, independent: true, target: target, selector: selector) {
+    let disc = try await BluRayDisc.prepare(snapshot, independent: true, target: target, selector: selector) {
       guard try await DiscMemory.fingerprint(reload()) == DiscMemory.fingerprint(snapshot) else { throw DiscError.changed }
     }
+    try connection.validateForReading()
+    try connection.confirm(chosen, discID: disc.discID, range: disc.episodeRange, fromQueue: fromQueue)
+    return disc
   }
 
   private func roots(named alias: String? = nil) async throws -> (paths: [DiscPath], partial: Bool) {

@@ -35,35 +35,7 @@ nonisolated struct DiscWork: Codable, Hashable, Sendable {
     self.group = group
   }
 
-  @MainActor init?(playing playback: PreparedPlayback) {
-    guard !playback.isManualOnly, !playback.version.isExtra else { return nil }
-    if let local = playback.connection as? DiscLibraryConnection, let work = local.inventory?.work {
-      self = work
-      return
-    }
-    if playback.item.kind == .episode {
-      guard let queued = playback.episode else { return nil }
-      let context = queued.context
-      ids = context.expected.externalIDs
-      titles = context.transferNames
-      year = context.seriesYear
-      season = queued.episode.seasonNumber
-      group = context.episodeGroup
-    } else {
-      guard playback.item.kind == .movie,
-        var known = playback.item.discMetadata.identities(playback.item.externalIDs) else { return nil }
-      if let id = playback.workTMDBID {
-        guard known["tmdb"] == nil || known["tmdb"] == String(id) else { return nil }
-        known["tmdb"] = String(id)
-      }
-      ids = known
-      titles = [playback.item.name, playback.item.discMetadata.originalTitle].compactMap { $0?.nilIfBlank }
-      year = playback.item.discMetadata.year
-      season = nil
-      group = nil
-    }
-    guard !titles.isEmpty, !ids.isEmpty else { return nil }
-  }
+  var historyKey: DiscWorkKey { DiscWorkKey(ids: ids, titles: titles, type: type) }
 
   var identity: String {
     let sources = ids.keys.sorted().flatMap { [$0, ids[$0] ?? ""] }
@@ -118,7 +90,8 @@ nonisolated struct DiscEpisodeRange: Codable, Hashable, Sendable {
   }
 
   static func seasonNumber(_ raw: String) -> Int? {
-    guard let token = raw.uppercased().firstMatch(of: /(?:^|[^A-Z0-9])(?:SEASON[ ._-]*|S|第)([0-9]{1,3})(?=季|E[0-9]|[^A-Z0-9]|$)/)
+    if let token = raw.firstMatch(of: /第\s*([0-9]{1,3})\s*季/) { return Int(token.1) }
+    guard let token = raw.uppercased().firstMatch(of: /(?:^|[^A-Z0-9])(?:SEASON[ ._-]*|S)([0-9]{1,3})(?=季|E[0-9]|[^A-Z0-9]|$)/)
     else { return nil }
     return Int(token.1)
   }
@@ -152,20 +125,6 @@ nonisolated struct DiscInventory: Codable, Equatable, Sendable {
     return .playable(work.item(for: episode))
   }
 
-  func covers(_ episode: MoviePilotEpisode) -> Bool {
-    candidates(for: episode).contains { $0.verified && $0.range != nil }
-  }
-
-  /// 普通文件和不确定但允许起播的文件仍优先。范围未知的盘只出现在单集选项里。
-  func fillsMissing(_ episode: MoviePilotEpisode, availability: EpisodeAvailability?, hasServer: Bool) -> Bool {
-    guard covers(episode) else { return false }
-    if !hasServer { return true }
-    switch availability {
-    case .notOnServer, .unmatched: return true
-    default: return false
-    }
-  }
-
   @MainActor func target(_ queued: QueuedEpisode? = nil) -> PlaybackTarget? {
     guard !candidates(for: queued?.episode).isEmpty else { return nil }
     return .localDisc(self, queued)
@@ -186,6 +145,22 @@ final class DiscLibraryConnection: MediaServerConnection {
   private let scope: PlaybackScope
 
   let inventory: DiscInventory?
+  private(set) var queue: (inventory: DiscInventory, discID: String)?
+
+  /// 只把当前已按播放列表核实过的这张盘交给队列。下一集重新开盘时核对盘和节目范围。
+  func confirm(_ entry: DiscInventory.Entry, discID: String, range: DiscEpisodeRange?, fromQueue: Bool) throws {
+    guard let inventory, let range, range.numbers.count > 1, range == entry.range,
+      range.season == inventory.work.season, inventory.entries.contains(where: { $0.root == entry.root }) else {
+      if fromQueue { throw DiscError.changed }
+      return
+    }
+    let selected = DiscInventory.Entry(root: entry.root, range: range, verified: true)
+    if fromQueue {
+      guard queue?.discID == discID, queue?.inventory.entries == [selected] else { throw DiscError.changed }
+    } else {
+      queue = (DiscInventory(work: inventory.work, entries: [selected], partial: false), discID)
+    }
+  }
 
   init(scope: PlaybackScope, inventory: DiscInventory? = nil) throws {
     self.inventory = inventory
@@ -208,6 +183,7 @@ final class DiscLibraryConnection: MediaServerConnection {
     var plan = PlaybackPlan.discOnly(item, on: self)
     plan.fromDiscQueue = fromQueue
     plan.episode = episode
+    plan.episode?.coverage = EpisodeCoverage()
     plan.workTMDBID = inventory.work.ids["tmdb"].flatMap(Int.init)
     if let episode {
       plan.moviePilot = PlaybackMetadataLookup.metadata(for: episode, api: api)

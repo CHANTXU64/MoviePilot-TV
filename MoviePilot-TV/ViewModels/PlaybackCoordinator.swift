@@ -262,7 +262,7 @@ struct PreparedPlayback {
       self.transition = transition
     } else if discOnly, case .restart(.sameFile) = transition.operation {
       self.transition = transition
-    } else if discOnly, case .fixed(.carryOver(0)) = transition.start {
+    } else if discOnly, case .item = transition.operation, case .fixed(.carryOver(0)) = transition.start {
       self.transition = transition
     } else if discOnly {
       self.transition = .init(operation: transition.operation, start: .resume(.item))
@@ -476,23 +476,38 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   private var scope: PlaybackScope { serverPool.scope }
   var discPicker: DiscPicker { scope.discPicker }
-  var discIndex: DiscIndex { scope.discIndex }
+  var discSearch: DiscSearchStore { scope.discSearch }
 
   var offersDiscSearch: Bool {
     guard allowsPlayback, let api = scope.apiService else { return false }
-    return discIndex.offersSearch(api)
+    return discSearch.offersSearch(api)
   }
 
-  func updateDiscIndex() {
-    if allowsPlayback { discIndex.refresh(scope, manual: true) }
+  /// 浏览时只查询本片的整理记录。整剧各季复用同一批记录，目录访问留到用户查找或播放时。
+  func loadDiscHints(for media: MediaInfo, season: Int? = nil, group: String? = nil) async {
+    guard offersDiscSearch, discSearch.otherLibrary, let api = scope.apiService, api.accessPolicy.canViewHistory,
+      let work = DiscWork(media, season: season, group: group), !work.ids.isEmpty else { return }
+    for title in work.titles.prefix(2) {
+      guard !Task.isCancelled, offersDiscSearch, discSearch.otherLibrary, api.accessPolicy.canViewHistory else { return }
+      _ = try? await scope.discHints.value(for: title, validate: { try self.scope.check() }) {
+        let requestedAt = self.scope.now()
+        let page = try await api.transferHistoryPage(DiscHistory.Page.self, page: 1, count: 100, title: title, status: true)
+        if page.list.isEmpty, let total = page.total, total != 0 { throw DiscError.incompleteSearch }
+        return (requestedAt, page.list.compactMap(DiscSearchStore.Record.init))
+      }
+    }
   }
 
   func cachedDiscs(for media: MediaInfo, season: Int? = nil, group: String? = nil) -> DiscInventory? {
-    guard allowsPlayback, let api = scope.apiService, api.canReadLocalDisc,
+    guard allowsPlayback, let api = scope.apiService, api.canReadLocalDisc, PlaybackPreferences.discSearchMode != .hide,
       let work = DiscWork(media, season: season, group: group) else { return nil }
-    discIndex.refresh(scope)
-    return discIndex.candidates(work, api: api)
+    // 只用比最近一次完整查找更新的线索。早发晚到的记录不能恢复已排除的盘，也不影响其他季。
+    let checkedAt = scope.discInventories.cachedValue(for: work, allowExpired: true)?.checkedAt
+    let hints = work.titles.compactMap { scope.discHints.cachedValue(for: $0, allowExpired: true) }
+      .filter { $0.requestedAt > (checkedAt ?? .distantPast) }.flatMap(\.records)
+    return discSearch.candidates(work, api: api, hints: hints)
   }
+
   private var apiService: APIService? { scope.apiService }
   /// 所有播放会话共用的上报队列：上一次播放的写回不会晚于下一次播放的上报和写回。
   private let reporter: PlaybackReporter
@@ -637,12 +652,13 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       let work = DiscWork(media, season: season, group: group) else { throw DiscError.unavailable }
     let result = try await scope.discInventories.value(for: work, forceRefresh: forceRefresh,
       validate: { try self.scope.check() }) {
-      try await MoviePilotDiscLocator.inventory(work, scope: self.scope)
-    }
+      let inventory = try await MoviePilotDiscLocator.inventory(work, scope: self.scope)
+      return (self.scope.now(), inventory)
+    }.result
     try scope.check()
     guard allowsPlayback, api.canReadLocalDisc else { throw DiscError.unavailable }
+    scope.discSearch.remember(result, api: api)
     guard !result.entries.isEmpty else { throw result.partial ? DiscError.incompleteSearch : DiscError.missing }
-    scope.discIndex.remember(result, api: api)
     return result
   }
 
@@ -1201,9 +1217,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     _ direction: EpisodeNavigator.Direction, from playback: PreparedPlayback, refresh: Bool = false
   ) async throws -> EpisodeNavigator.Outcome {
     guard !playback.isManualOnly else { return .end }
-    if let local = playback.connection as? DiscLibraryConnection, let inventory = local.inventory, let queued = playback.episode {
+    if let local = playback.connection as? DiscLibraryConnection, let queued = playback.episode {
       return try await withPlaybackAccess {
         try local.validateForReading()
+        guard let inventory = local.queue?.inventory else { return .end }
         return try await EpisodeNavigator.adjacent(direction, from: queued, currentItemID: playback.item.id,
           currentSeasonOnly: true, loadSeason: { _ in queued.seasonEpisodes },
           status: { inventory.queueStatus($0) })
@@ -1214,8 +1231,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   func playableEpisodes(inSeason season: Int, from playback: PreparedPlayback) async throws -> [EpisodeQueueEntry] {
     guard !playback.isManualOnly else { return [] }
-    if let local = playback.connection as? DiscLibraryConnection, let inventory = local.inventory, let queued = playback.episode {
-      guard season == inventory.work.season else { return [] }
+    if let local = playback.connection as? DiscLibraryConnection, let queued = playback.episode {
+      guard let inventory = local.queue?.inventory, season == inventory.work.season else { return [] }
       return try await withPlaybackAccess {
         try local.validateForReading()
         return try await EpisodeNavigator.playableEntries(in: queued.seasonEpisodes, status: { inventory.queueStatus($0) })

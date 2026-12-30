@@ -433,7 +433,6 @@ struct PlaybackTransition {
 enum PlaybackSwitch {
   case item(String, sourceID: String?, position: Double, episode: QueuedEpisode?)
   case part(String, PartStart)
-  case searchDisc
   case recovery(Recovery, reason: String)
   /// 中断后由用户发起。nil 重取当前文件，指定版本时按手动选版处理。
   case restart(versionID: String?)
@@ -490,7 +489,7 @@ enum PlaybackSwitch {
         return .resume(.item)
       }
       if playback.stream.discAttempt?.independent == true || version.isSeparateDisc && version.source.isBluRayFolder {
-        return .fixed(.carryOver(requested: 0))
+        return .resume(.item)
       }
       if playback.isAdditionalPart { return .resume(.item) }
       return .fixed(.carryOver(requested: retained ?? (version.isExtra ? position : requested)))
@@ -541,7 +540,6 @@ enum PlaybackSwitch {
     case .item(let id, let sourceID, _, _): sourceID != nil && id == original.item.id
     case .recovery(.previous(let target), _): target.item.id == original.item.id
     case .part, .restart, .recovery: true
-    case .searchDisc: false
     }
   }
 
@@ -573,23 +571,6 @@ enum PlaybackSwitch {
     let original = origin.playback
     if original.isManualOnly, !continues(original) { throw PlaybackError.notFound }
     switch self {
-    case .searchDisc:
-      guard let api = read.scope.apiService, read.scope.discIndex.offersSearch(api),
-        let work = DiscWork(playing: original) else { throw DiscError.unavailable }
-      let inventory = try await MoviePilotDiscLocator.inventory(work, scope: read.scope)
-      try read.scope.check()
-      guard read.scope.discIndex.offersSearch(api) else { throw CancellationError() }
-      guard !inventory.candidates(for: original.episode?.episode).isEmpty else {
-        throw inventory.partial ? DiscError.incompleteSearch : DiscError.missing
-      }
-      read.scope.discIndex.remember(inventory, api: api)
-      // 播放中即使只有一个结果也先让用户选，取消时原播放不动。
-      let options = inventory.entries.map { DiscInventory.Entry(root: $0.root, range: $0.range, verified: false) }
-      let local = try DiscLibraryConnection(scope: read.scope,
-        inventory: DiscInventory(work: work, entries: options, partial: inventory.partial))
-      var plan = try await local.plan(for: original.episode)
-      plan.moviePilot = original.moviePilot
-      return try await plan.prepareStream(using: read)
     case .restart(let versionID):
       if let versionID {
         guard Self.alternatives(to: original).contains(where: { $0.id == versionID }) else {
@@ -644,7 +625,7 @@ enum PlaybackSwitch {
       var plan: PlaybackPlan
       if let queued, sourceID == nil {
         if let local = connection as? DiscLibraryConnection {
-          guard let inventory = local.inventory, case .playable(let item) = inventory.queueStatus(queued.episode),
+          guard let inventory = local.queue?.inventory, case .playable(let item) = inventory.queueStatus(queued.episode),
             item.id == id else { throw DiscError.changed }
           plan = try await local.plan(for: queued, fromQueue: true)
         } else {

@@ -605,10 +605,13 @@ private struct EpisodeBrowser: View {
     }
     .task(id: availabilityRequest) {
       guard let request = availabilityRequest, canPublish(request.session) else { return }
-      group.discs[request.season] = apiService.sessionScope.playbackCoordinator.cachedDiscs(
-        for: media, season: request.season, group: groupID)
+      let coordinator = apiService.sessionScope.playbackCoordinator
+      group.discs[request.season] = coordinator.cachedDiscs(for: media, season: request.season, group: groupID)
+      await coordinator.loadDiscHints(for: media, season: request.season, group: groupID)
+      guard !Task.isCancelled, request == availabilityRequest, canPublish(request.session) else { return }
+      group.discs[request.season] = coordinator.cachedDiscs(for: media, season: request.season, group: groupID)
     }
-    .onReceive(apiService.sessionScope.playbackCoordinator.discIndex.changes) {
+    .onReceive(apiService.sessionScope.playbackCoordinator.discSearch.changes) {
       guard let request = availabilityRequest, canPublish(request.session) else { return }
       group.discs[request.season] = apiService.sessionScope.playbackCoordinator.cachedDiscs(
         for: media, season: request.season, group: groupID)
@@ -1086,12 +1089,11 @@ private struct EpisodeBrowser: View {
       availability: state?.results?[episode.id], isCheckingAvailability: state?.results == nil,
       trial: snapshot, trialBlock: block, canCancelTrial: trial.canCancelTrial,
       allowsSeasonDateOffset: groupID == nil && catalog.hasOnlyDefaultOrder)
-      .supplementing(discOption(episode), episode: episode, hasServer: state?.isOffered != false)
   }
 
   private func select(_ episode: MoviePilotEpisode) {
     if entry(for: episode)?.primaryAction == .play {
-      play(episode, accepting: .confirmedOnly, disc: entry(for: episode)?.localDisc)
+      play(episode, accepting: .confirmedOnly)
     } else {
       presentEpisode(episode)
     }
@@ -1100,7 +1102,7 @@ private struct EpisodeBrowser: View {
   /// 遥控器播放键（见 `EpisodeEntry.playPauseAction`）。没有应用内播放时不响应。
   private func playPause(_ episode: MoviePilotEpisode) {
     switch entry(for: episode)?.playPauseAction {
-    case .play: play(episode, accepting: .confirmedOnly, disc: entry(for: episode)?.localDisc)
+    case .play: play(episode, accepting: .confirmedOnly)
     case .openPanel: presentEpisode(episode)
     case .explain(let message): notificationManager.show(message: message, type: .info)
     case nil: break
@@ -1109,7 +1111,7 @@ private struct EpisodeBrowser: View {
 
   private func perform(_ action: EpisodeEntry.MenuAction, on episode: MoviePilotEpisode) {
     switch action {
-    case .play: play(episode, accepting: .confirmedOnly, disc: entry(for: episode)?.localDisc)
+    case .play: play(episode, accepting: .confirmedOnly)
     case .startTrial: startTrial(episode)
     case .cancelTrial(let id): cancelTrial(id)
     case .details: presentEpisode(episode)
@@ -1126,7 +1128,7 @@ private struct EpisodeBrowser: View {
       let snapshot = apiService.sessionSnapshot()
       afterPanelDismiss = {
         guard apiService.isSessionUnchanged(from: snapshot) else { return }
-        play(episode, accepting: acceptance, choice: choice, disc: entry.localDisc)
+        play(episode, accepting: acceptance, choice: choice)
       }
       panelEpisode = nil
     case .startTrial:
@@ -1256,8 +1258,7 @@ private struct EpisodeBrowser: View {
     let pollsTrial = request != nil && !entry.offersPlayback
       && (entry.availability?.allowsTrial == true || entry.trial.isTracked || entry.trial.progress != nil)
     let availability = currentAvailability(season: episode.seasonNumber)
-    let candidates = entry.localDisc == nil ? episode.tmdbEpisodeID.flatMap { availability?.candidates[$0] } ?? [] : []
-    let alternateDisc = entry.localDisc == nil ? discOption(episode) : nil
+    let candidates = episode.tmdbEpisodeID.flatMap { availability?.candidates[$0] } ?? []
     let numbers: [Int: Int] = if candidates.count > 1, candidates.contains(where: { $0.coverage.count > 1 }),
       case .loaded(let episodes) = group.episodeStates[episode.seasonNumber] {
       EpisodePlaybackLookup.episodeNumbers(in: episodes)
@@ -1272,12 +1273,12 @@ private struct EpisodeBrowser: View {
       incompleteServers: availability?.issues.servers(for: episode.tmdbEpisodeID) ?? [], retry: availability?.retry ?? 0,
       candidates: candidates, episodeNumbers: numbers,
       onSelectFile: { panelRead?.selectedTracks = apiService.sessionScope.playbackCoordinator.beginPanelRead() },
-      searchDisc: playback == nil ? nil : DiscSearch(apiService, media: media, episode: episode, group: groupID),
-      onPlayDisc: alternateDisc == nil ? nil : {
+      searchDisc: playback == nil ? nil : DiscSearch(apiService, media: media, episode: episode, group: groupID,
+        available: discOption(episode)) { inventory in
         let session = apiService.sessionSnapshot()
         afterPanelDismiss = {
           guard apiService.isSessionUnchanged(from: session) else { return }
-          play(episode, accepting: .confirmedOnly, disc: alternateDisc)
+          play(episode, accepting: .confirmedOnly, disc: inventory)
         }
         panelEpisode = nil
       },

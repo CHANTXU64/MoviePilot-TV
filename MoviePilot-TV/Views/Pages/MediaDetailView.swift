@@ -1310,7 +1310,7 @@ struct MediaDetailView: View {
         avatarURL: apiService.getDoubanCommentAvatarImageUrl(entry.avatar)
       )
     }
-    .onReceive(apiService.sessionScope.playbackCoordinator.discIndex.changes) {
+    .onReceive(apiService.sessionScope.playbackCoordinator.discSearch.changes) {
       viewModel.refreshMovieDiscs()
     }
     .onChange(of: viewModel.inAppPlaybackTarget) { old, _ in
@@ -1325,19 +1325,6 @@ struct MediaDetailView: View {
         loadFiles: { await viewModel.movieFileOptions(onUpdate: $0) },
         setPreferred: viewModel.movieFilePreferenceWriter,
         searchDisc: movieSearch,
-        onPlayDisc: viewModel.movieDisc?.target().map { target in
-          {
-            let snapshot = apiService.sessionSnapshot()
-            afterPlaybackOptions = {
-              guard viewModel.movieDisc?.target() == target, apiService.isSessionUnchanged(from: snapshot) else { return }
-              let coordinator = apiService.sessionScope.playbackCoordinator
-              playbackFocusHandoff.play(returningTo: .detailHeader(routeID: routeID), on: coordinator) {
-                coordinator.play(target, media: viewModel.detail)
-              }
-            }
-            showsPlaybackOptions = false
-          }
-        },
         onPlay: { choice in
           let snapshot = apiService.sessionSnapshot()
           let target = viewModel.inAppPlaybackTarget
@@ -1754,7 +1741,24 @@ struct MediaDetailView: View {
 
   private var movieSearch: DiscSearch? {
     guard allowsRequests, !isEntryLoading, viewModel.detail.type == "电影" else { return nil }
-    return DiscSearch(apiService, media: viewModel.detail)
+    return DiscSearch(apiService, media: viewModel.detail, available: viewModel.movieDisc) { inventory in
+      let snapshot = apiService.sessionSnapshot()
+      let play = {
+        guard apiService.isSessionUnchanged(from: snapshot), let target = inventory.target() else { return }
+        let coordinator = apiService.sessionScope.playbackCoordinator
+        guard viewModel.movieDisc == inventory || coordinator.cachedDiscs(for: viewModel.detail) == inventory else {
+          coordinator.inform("原盘已变化，请重新进入详情页")
+          return
+        }
+        playbackFocusHandoff.play(returningTo: .detailHeader(routeID: routeID), on: coordinator) {
+          coordinator.play(target, media: viewModel.detail)
+        }
+      }
+      if showsPlaybackOptions {
+        afterPlaybackOptions = play
+        showsPlaybackOptions = false
+      } else { play() }
+    }
   }
 
   @ViewBuilder

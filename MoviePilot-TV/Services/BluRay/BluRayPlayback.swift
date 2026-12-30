@@ -36,9 +36,9 @@ extension PlaybackVersion {
     if labels.contains(where: { $0.number != nil || $0.conflict }) { return true }
     if sources.count == 1 { return false }
     if Set(labels.map(\.cut)).count > 1 { return true }
-    let seconds = sources.compactMap(\.runtimeSeconds)
-    if let min = seconds.min(), let max = seconds.max(), min > 0, max > min * 1.05 { return true }
-    return sources.contains(where: \.isBluRayFolder) && (seconds.count != sources.count || sources.contains { !$0.isBluRayFolder })
+    let seconds = sources.compactMap(\.runtimeSeconds).filter { $0.isFinite && $0 > 0 }
+    if let min = seconds.min(), let max = seconds.max(), max > min * 1.05 { return true }
+    return sources.contains(where: \.isBluRayFolder) && seconds.count != sources.count
   }
 }
 
@@ -96,7 +96,8 @@ extension PlaybackPlan {
 
   func prepareDiscIfNeeded(using read: PlaybackProgressRead, for transition: PlaybackTransition, recovering: Bool = false) async throws -> PreparedPlayback? {
     let version = selection.version
-    if let local = connection as? DiscLibraryConnection, let inventory = local.inventory, case .item = transition.operation {
+    if let local = connection as? DiscLibraryConnection, case .item = transition.operation {
+      guard let inventory = fromDiscQueue ? local.queue?.inventory : local.inventory else { throw DiscError.changed }
       let disc = try await MoviePilotDiscLocator.open(inventory, episode: episode, connection: local, scope: read.scope, fromQueue: fromDiscQueue)
       return try await open(disc, read: read, transition: transition, forceIndependent: true)
     }
@@ -144,15 +145,12 @@ extension PlaybackPlan {
       catch {
         try read.scope.check()
         try connection.validateForReading()
-        if recovering || laterEpisode || program != nil || (error as? DiscError).map({ [.scope, .changed, .playbackDenied].contains($0) }) == true { throw error }
+        if recovering || program != nil || (error as? DiscError).map({ [.scope, .changed, .playbackDenied].contains($0) }) == true { throw error }
         if case .episodeUnavailable? = error as? PlaybackError { throw error }
         return nil
       }
       if let program, selected?.program(for: version) != program { throw DiscError.changed }
-      guard let selected else {
-        if laterEpisode { throw PlaybackError.episodeUnavailable("无法定位本集，请从合集的第一集播放") }
-        return nil
-      }
+      guard let selected else { return nil }
       return try await open(selected, read: read, transition: transition, forceIndependent: true)
     }
     let disc: BluRayDisc

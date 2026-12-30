@@ -22,8 +22,8 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
   let main: TitleInfo
   let independent: Bool
   let timeline: String
-  private let discID: String
-  private let episodeRange: DiscEpisodeRange?
+  let discID: String
+  let episodeRange: DiscEpisodeRange?
 
   func program(for version: PlaybackVersion) -> DiscEpisodeProgram? {
     guard let episodeRange, episodeRange.numbers.count > 1 else { return nil }

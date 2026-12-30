@@ -6,12 +6,10 @@ import Foundation
 @MainActor
 final class PlaybackScope {
   let discPicker = DiscPicker()
-  let discIndex = DiscIndex()
-  let discRecords = CoalescingCache<DiscWorkKey, [DiscHistory]>(
-    ttl: 60, capacity: 16, renewsTTLOnAccess: false, cancelsAbandonedLoads: true)
-  let discInventories = CoalescingCache<DiscWork, DiscInventory>(
-    ttl: 60, capacity: 24, renewsTTLOnAccess: false, cancelsAbandonedLoads: true,
-    ttlForValue: { $0.entries.isEmpty || $0.partial ? 10 : 60 })
+  let discSearch = DiscSearchStore()
+  let discHints: CoalescingCache<String, (requestedAt: Date, records: [DiscSearchStore.Record])>
+  let discRecords: CoalescingCache<DiscWorkKey, (rows: [DiscHistory], partial: Bool)>
+  let discInventories: CoalescingCache<DiscWork, (checkedAt: Date, result: DiscInventory)>
 
   func libraryHints(for work: DiscWork) -> [DiscPath] {
     guard let api = apiService, let catalog else { return [] }
@@ -38,7 +36,7 @@ final class PlaybackScope {
   let removedDestinations = PassthroughSubject<Set<PlaybackServer.Destination>, Never>()
   fileprivate(set) var catalog: PlaybackServerCatalog? {
     didSet {
-      if let catalog { discIndex.updateServers(catalog.servers) }
+      if let catalog { discSearch.updateServers(catalog.servers) }
       let current = Set(catalog?.servers.map(\.destination) ?? [])
       bindings = bindings.filter { current.contains($0.key) }
       let removed = Set(oldValue?.servers.map(\.destination) ?? []).subtracting(current)
@@ -192,6 +190,13 @@ final class PlaybackScope {
 
   init(apiService: APIService, now: @escaping () -> Date = Date.init) {
     self.now = now
+    // 展示名和原名独立刷新。浏览时可沿用上次命中，播放仍须重新验盘。
+    discHints = CoalescingCache(ttl: 300, capacity: 96, renewsTTLOnAccess: false,
+      retainsExpiredValues: true, cancelsAbandonedLoads: true, now: now)
+    discRecords = CoalescingCache(ttl: 60, capacity: 16, renewsTTLOnAccess: false,
+      cancelsAbandonedLoads: true, ttlForValue: { $0.partial ? nil : 60 }, now: now)
+    discInventories = CoalescingCache(ttl: 60, capacity: 24, renewsTTLOnAccess: false, retainsExpiredValues: true,
+      cancelsAbandonedLoads: true, ttlForValue: { $0.result.partial ? nil : 60 }, now: now)
     items = PlaybackItemCache(now: now)
     owningService = apiService
     snapshot = apiService.sessionSnapshot()
@@ -399,7 +404,7 @@ final class PlaybackServerPool {
     adminProxyChanges = nil
     cancelConnectionChecks()
     scope.discRecords.invalidateAll()
-    scope.discIndex.cancel()
+    scope.discHints.invalidateAll()
     scope.discInventories.invalidateAll()
     scope.items.invalidateAll()
     scope.strmReachability.reset()

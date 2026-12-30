@@ -642,6 +642,8 @@ class MediaDetailViewModel: ObservableObject {
       await self?.loadMediaServerExists(lookup)
       if let self, !Task.isCancelled, self.detail.type == "电影", self.hasAppliedFullDetail {
         self.refreshMovieDiscs()
+        await self.apiService.sessionScope.playbackCoordinator.loadDiscHints(for: self.detail)
+        if !Task.isCancelled { self.refreshMovieDiscs() }
       }
       // 被取代的查询已取消，不能清掉新查询的句柄。
       guard !Task.isCancelled else { return }

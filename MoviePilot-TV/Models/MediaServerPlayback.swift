@@ -278,6 +278,23 @@ nonisolated enum PlaybackPreferences {
     NotificationCenter.default.post(name: inAppPlaybackDidChangeNotification, object: nil)
   }
 
+  enum DiscSearchMode: String, CaseIterable {
+    case automatic, show, hide
+
+    var title: String {
+      switch self {
+      case .automatic: "自动"
+      case .show: "始终显示"
+      case .hide: "隐藏"
+      }
+    }
+  }
+
+  static let discSearchModeKey = "playback.discSearchMode"
+  static var discSearchMode: DiscSearchMode {
+    UserDefaults.standard.string(forKey: discSearchModeKey).flatMap(DiscSearchMode.init(rawValue:)) ?? .automatic
+  }
+
   static let moviePilotOnlyKey = "moviePilotOnlyPlayback"
 
   /// 打开时跳过 Emby 专用连接，按 MoviePilot 下发的播放地址取流。默认关，存本机不随账号。

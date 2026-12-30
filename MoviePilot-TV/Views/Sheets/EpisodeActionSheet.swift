@@ -115,7 +115,7 @@ struct EpisodePanelSelection {
     let retained = current.map(pending.contains) == true
     offersPlayback = !pending.catalogUnavailable && (entry.offersPlayback || retained)
     let selection = pin?.candidate ?? (retained ? current : nil)
-    if offersPlayback, entry.localDisc == nil, selection == nil || current != nil {
+    if offersPlayback, selection == nil || current != nil {
       request = EpisodePanelFile.Request(
         episode: episode, candidate: current, availability: entry.availability, retry: retry
       ).retainingDraft(from: file?.request, pending: pending)
@@ -141,7 +141,6 @@ struct EpisodePanelSelection {
   static func panel(
     for entry: EpisodeEntry, chosen: EpisodeFileCandidate?, current: EpisodeFileCandidate?
   ) -> EpisodeEntry.Panel {
-    if entry.localDisc != nil { return entry.panel }
     if chosen != nil, current == nil, entry.offersPlayback {
       return .init(.caution, "选中的文件已不可用", "请重新选择文件，或重新核对这一集。", buttons: [.recheck])
     }
@@ -187,7 +186,6 @@ struct EpisodeActionSheet: View {
   var episodeNumbers: [Int: Int] = [:]
   var onSelectFile: () -> Void = {}
   var searchDisc: DiscSearch? = nil
-  var onPlayDisc: (() -> Void)? = nil
   let loadFile: (EpisodeFileCandidate?) async -> EpisodeFileDetails?
   let onRemember: (EpisodeFileCandidate) async throws -> Void
   let onAction: (EpisodeEntry.PanelButton, EpisodePlaybackChoice) -> Void
@@ -253,12 +251,12 @@ struct EpisodeActionSheet: View {
     ReadingSheet(
       title: episode.cardTitle, blocks: Self.blocks(for: episode),
       // 能播时一打开就用大一号的，文件信息读到后面板不再变大。
-      focusesBodyByDefault: panel.defaultButtonIndex == nil, size: presentation.offersPlayback || onPlayDisc != nil || searchDisc != nil ? .expanded : .compact,
-      minimumReadingHeight: presentation.offersPlayback || onPlayDisc != nil || searchDisc != nil ? 160 : nil
+      focusesBodyByDefault: panel.defaultButtonIndex == nil, size: presentation.offersPlayback || searchDisc != nil ? .expanded : .compact,
+      minimumReadingHeight: presentation.offersPlayback || searchDisc != nil ? 160 : nil
     ) {
       sidebar(panel)
     } footer: {
-      if (presentation.offersPlayback && entry.localDisc == nil) || onPlayDisc != nil || searchDisc != nil {
+      if presentation.offersPlayback || searchDisc != nil {
         fileControls
       } else if entry.isCheckingAvailability || isSearching {
         PlaybackFileLoading(message: "正在查找播放文件")
@@ -326,10 +324,10 @@ struct EpisodeActionSheet: View {
 
   private var fileControls: some View {
     VStack(alignment: .leading, spacing: 16) {
-      if let searchDisc { DiscSearchButton(search: searchDisc) }
-      if let onPlayDisc {
-        Button("播放蓝光原盘", systemImage: "opticaldisc", action: onPlayDisc)
-          .applySheetStyles().disabled(isRechecking || saving != nil)
+      if let searchDisc {
+        DiscSearchButton(search: searchDisc)
+          .applySheetStyles()
+          .disabled(isRechecking || saving != nil)
       }
       if isSearching { PlaybackFileLoading(message: "正在查找其他文件") }
       if !isSearching && !isRechecking && !incompleteServers.isEmpty {
@@ -431,7 +429,7 @@ struct EpisodeActionSheet: View {
 
       VStack(spacing: 20) {
         // 按位置标识按钮：状态变化时（试看 → 取消试看）第一个按钮还是同一个位置，焦点不跳走。
-        let needsCheck = readingRetry || !incompleteServers.isEmpty || (presentation.offersPlayback && entry.localDisc == nil && (panel.proceedsDespiteWarning || fileProblem != nil))
+        let needsCheck = readingRetry || !incompleteServers.isEmpty || (presentation.offersPlayback && (panel.proceedsDespiteWarning || fileProblem != nil))
         let buttons = needsCheck && !panel.buttons.contains(.recheck) ? panel.buttons + [.recheck] : panel.buttons
         ForEach(Array(buttons.enumerated()), id: \.offset) { index, button in
           actionButton(button, index: index)

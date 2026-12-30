@@ -14,7 +14,15 @@ struct BluRaySettingsView: View {
   @State private var loaded = false
   @State private var retry = 0
   @State private var hasMemory = false
-  @State private var mode = DiscIndex.Mode.automatic
+  @Environment(\.accountBook) private var accountBook
+  @AppStorage(PlaybackPreferences.discSearchModeKey) private var mode = PlaybackPreferences.DiscSearchMode.automatic
+
+  private var sharesSettings: Bool { (accountBook?.accounts.count ?? 0) > 1 }
+
+  static func searchDescription(shared: Bool) -> String {
+    let text = "选择“自动”时，启用 Emby 以外的媒体库就会显示查找按钮。选择“隐藏”后，只显示媒体服务器已收录的原盘。"
+    return shared ? text + "所有账号共用这项设置。" : text
+  }
 
   private var admin: Bool { api.canRequestSuperUserEndpoints && api.canReadLocalDisc }
 
@@ -22,20 +30,17 @@ struct BluRaySettingsView: View {
     NavigationStack {
       List {
         Section {
-          Text("已有片源照常播放。仅使用 Emby 时默认隐藏手动查找，接入其他媒体库时自动显示。")
-            .fixedSize(horizontal: false, vertical: true)
           if api.canReadLocalDisc {
-            Picker("手动查找蓝光原盘", selection: Binding(get: { mode }, set: { next in
-              if api.accountData.save(next, for: .discSearchMode) {
-                mode = next
-                api.sessionScope.playbackCoordinator.discIndex.changes.send()
-              } else { message = "无法保存，请核实当前账号" }
-            })) {
-              ForEach(DiscIndex.Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            Picker(selection: $mode) {
+              ForEach(PlaybackPreferences.DiscSearchMode.allCases, id: \.self) { Text($0.title).tag($0) }
+            } label: {
+              SettingTitle("查找蓝光原盘", isShared: sharesSettings)
             }
-            if api.accessPolicy.canViewHistory {
-              DiscIndexSettings(api: api, index: api.sessionScope.playbackCoordinator.discIndex)
+            .onChange(of: mode) {
+              api.sessionScope.playbackCoordinator.discSearch.changes.send()
             }
+            Text(Self.searchDescription(shared: sharesSettings))
+              .fixedSize(horizontal: false, vertical: true)
           }
           Button("清除我的选盘记忆") {
             if api.accountData.save([DiscMemory](), for: .bluRayMemory) {
@@ -111,7 +116,6 @@ struct BluRaySettingsView: View {
   }
 
   private func load() async {
-    mode = api.accountData.decoded(DiscIndex.Mode.self, for: .discSearchMode) ?? .automatic
     hasMemory = api.accountData.decoded([DiscMemory].self, for: .bluRayMemory)?.isEmpty == false
     guard admin else { return }
     settings = api.verifiedDiscSettings
@@ -131,38 +135,25 @@ struct BluRaySettingsView: View {
   }
 }
 
-private struct DiscIndexSettings: View {
-  let api: APIService
-  @ObservedObject var index: DiscIndex
-
-  var body: some View {
-    Button(index.updating ? "正在更新蓝光索引…" : "更新蓝光索引") {
-      api.sessionScope.playbackCoordinator.updateDiscIndex()
-    }
-    .disabled(index.updating)
-    if let message = index.message {
-      Text(message)
-    } else if let date = index.lastUpdate(api) {
-      Text("上次更新 \(date.formatted())")
-    } else {
-      Text("只读取 MoviePilot 的成功整理记录。手动查找会访问媒体库目录，可能唤醒存储设备。")
-    }
-  }
-}
-
-/// 在当前页面内查找，选盘仍通过现有的播放入口进行。
+/// 详情页只把盘作为另一种播放选择，不替换媒体服务器的默认文件。
 struct DiscSearch {
   let coordinator: PlaybackCoordinator
   let media: MediaInfo
   let episode: MoviePilotEpisode?
   let group: String?
+  let available: DiscInventory?
+  let play: (DiscInventory) -> Void
 
-  init?(_ api: APIService, media: MediaInfo, episode: MoviePilotEpisode? = nil, group: String? = nil) {
+  init?(_ api: APIService, media: MediaInfo, episode: MoviePilotEpisode? = nil, group: String? = nil,
+    available: DiscInventory?, play: @escaping (DiscInventory) -> Void) {
     coordinator = api.sessionScope.playbackCoordinator
-    guard coordinator.offersDiscSearch, DiscWork(media, season: episode?.seasonNumber, group: group) != nil else { return nil }
+    guard available != nil || coordinator.offersDiscSearch,
+      DiscWork(media, season: episode?.seasonNumber, group: group) != nil else { return nil }
     self.media = media
     self.episode = episode
     self.group = group
+    self.available = available
+    self.play = play
   }
 }
 
@@ -173,27 +164,46 @@ struct DiscSearchButton: View {
   @State private var result: String?
 
   var body: some View {
-    Button(running ? "取消查找" : "查找蓝光原盘", systemImage: "opticaldisc") {
-      running.toggle()
+    let available = compact ? nil : search.available
+    Button(running ? "取消查找" : available == nil ? searchTitle : "播放蓝光原盘", systemImage: "opticaldisc") {
+      if !running, let available { search.play(available) }
+      else { running.toggle() }
     }
     .task(id: running) {
       guard running else { return }
-      do {
-        let inventory = try await search.coordinator.searchDiscs(for: search.media,
-          season: search.episode?.seasonNumber, group: search.group)
-        try Task.checkCancellation()
-        let count = inventory.candidates(for: search.episode).count
-        if count == 0 { result = inventory.partial ? "部分目录无法核实，暂未找到可用原盘" : "没有找到对应的蓝光原盘" }
-        else if compact { result = "已找到 \(count) 个候选，请在播放选项中选择" }
-        else { result = "已找到 \(count) 个候选，请选择「播放蓝光原盘」" }
-      } catch {
-        guard !Task.isCancelled else { return }
-        result = (error as? DiscError)?.errorDescription ?? "查找失败，请检查媒体库权限和网络"
-      }
-      running = false
+      defer { if !Task.isCancelled { running = false } }
+      await find()
     }
     .alert(result ?? "", isPresented: Binding(get: { result != nil }, set: { if !$0 { result = nil } })) {
       Button("好") { result = nil }
     }
+    if available != nil, search.coordinator.offersDiscSearch {
+      Button(searchTitle, systemImage: "arrow.clockwise") { running = true }
+        .disabled(running)
+    }
   }
+
+  private var searchTitle: String { search.available == nil ? "查找蓝光原盘" : "重新查找蓝光原盘" }
+
+  private func find() async {
+    do {
+      let coordinator = search.coordinator
+      let found = try await coordinator.searchDiscs(for: search.media,
+        season: search.episode?.seasonNumber, group: search.group)
+      try Task.checkCancellation()
+      let count = found.candidates(for: search.episode).count
+      if count == 0 {
+        result = found.partial ? "部分目录无法核实，暂未找到可用原盘" : missing
+      } else if count > 1, let current = coordinator.cachedDiscs(for: search.media,
+        season: search.episode?.seasonNumber, group: search.group), current.candidates(for: search.episode).count > 1 {
+        search.play(current)
+      }
+    } catch {
+      guard !Task.isCancelled else { return }
+      let error = error as? DiscError
+      result = error == .missing ? missing : error?.errorDescription ?? "查找失败，请检查媒体库权限和网络"
+    }
+  }
+
+  private var missing: String { search.episode == nil ? "没有找到这部片的蓝光原盘" : "没有找到这一集的蓝光原盘" }
 }
