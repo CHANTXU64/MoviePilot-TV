@@ -436,6 +436,24 @@ final class EpisodeEntryTests: XCTestCase {
 
   private let numberMatch = UncertainEpisodeMatch(season: 1, episode: 5, episodeGroup: nil, airDate: .matches)
 
+  func testUnavailableLocalIndexAllowsRecheckWithoutPlayingOrDownloadingAnOldTrial() {
+    for state in [MediaServerLibrary.IndexState.indexing, .offline] {
+      let unavailable = EpisodeAvailability.localIndexUnavailable(state)
+      XCTAssertTrue(unavailable.canRetryLibraryRead)
+      for match in [nil, numberMatch] {
+        let saved = trial(.ready(server: PlaybackServer.localName, uncertain: match))
+        let current = entry(unavailable, trial: saved)
+        XCTAssertFalse(current.offersPlayback)
+        XCTAssertFalse(current.canStartTrial)
+        XCTAssertTrue(current.panel.buttons.contains(.recheck))
+        XCTAssertTrue(entry(.playable(server: PlaybackServer.localName), trial: saved).offersPlayback)
+      }
+      XCTAssertTrue(entry(unavailable, trial: trial(.ready(server: "客厅"))).isPlayable)
+    }
+    XCTAssertTrue(EpisodeAvailability.failed("读取失败").canRetryLibraryRead)
+    XCTAssertFalse(EpisodeAvailability.notOnServer.canRetryLibraryRead)
+  }
+
   func testDiscLookupFollowsVisibleEpisodesIncludingNumberMatches() {
     XCTAssertTrue(entry(.playable(server: "客厅")).canLocateDisc)
     XCTAssertTrue(entry(.uncertain(server: "客厅", match: numberMatch)).canLocateDisc)

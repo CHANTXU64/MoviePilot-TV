@@ -27,7 +27,8 @@ struct MediaLibraryCard: View {
   @State private var unavailableCover: String?
 
   private var detailText: String {
-    [showsServerName && !library.isFavorites ? library.server.name : nil, library.info.itemCount.map(library.countText)]
+    [showsServerName && !library.isFavorites ? library.server.name : nil,
+     library.indexState?.label ?? library.info.itemCount.map(library.countText)]
       .compactMap { $0 }.joined(separator: " · ")
   }
 

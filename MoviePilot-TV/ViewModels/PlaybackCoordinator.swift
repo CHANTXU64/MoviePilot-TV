@@ -353,6 +353,8 @@ struct PreparedPlayback {
   var isIndependentDisc: Bool { stream.discAttempt?.independent == true }
   var isTemporary: Bool { isManualOnly || isIndependentDisc }
 
+  var resumePolicy: PlaybackResumePolicy { isIndependentDisc ? .standard : item.resumePolicy }
+
   var savedPosition: Double {
     if isIndependentDisc { return stream.discAttempt?.local?.resume ?? 0 }
     let remote = currentPartIndex.map { item.parts[$0].position } ?? firstPart?.position
@@ -364,7 +366,7 @@ struct PreparedPlayback {
 
   var resumePosition: Double? {
     return PlaybackResumePolicy.resumePosition(
-      positionSeconds: savedPosition, durationSeconds: durationSeconds(playerSeconds: nil))
+      positionSeconds: savedPosition, durationSeconds: durationSeconds(playerSeconds: nil), policy: resumePolicy)
   }
 
   /// 片长优先采用本次实测，其次是同一片源上次的实测，最后才看服务器声明。
@@ -2222,7 +2224,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     let requested = ContinuousClock.now
     let origin = session.switchOrigin
     let read = reporter.progressRead
-    session.cancelSwitch()
+    session.beginSwitch()
     session.switchTask = Task { [weak self, weak session] in
       let outcome: Result<PreparedPlayback, Error>
       do {
@@ -2245,7 +2247,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       } else {
         switch outcome {
         case .success(let prepared):
-          session.replaceItem(with: prepared, startup: PlaybackStartup(requested: requested))
+          session.replaceItem(with: prepared, startup: PlaybackStartup(requested: requested),
+            skippingCredits: request.skipsCredits)
           result = .switched
         case .failure(is CancellationError) where request.isDiscRecovery:
           self.finishSession(session, next: .idle)
@@ -2271,6 +2274,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           result = .failed(message)
         }
       }
+      if case .failure = outcome { session.resumeProgressNoticesAfterFailedSwitch() }
       completion(result)
     }
   }

@@ -531,7 +531,7 @@ private struct EpisodeBrowser: View {
 
   private var showsAvailabilityRetry: Bool {
     guard let seasonNumber, let state = currentAvailability(season: seasonNumber) else { return false }
-    return state.results?.values.contains(where: { if case .failed = $0 { true } else { false } }) == true
+    return state.results?.values.contains(where: \.canRetryLibraryRead) == true
   }
 
   private func shelfRowID(for page: ArraySlice<MoviePilotEpisode>) -> EpisodeShelfHeader.RowID {
@@ -824,7 +824,7 @@ private struct EpisodeBrowser: View {
       Button("重试播放状态", systemImage: AppSymbol.warning) {
         retryAvailability(season: seasonNumber)
       }
-      .accessibilityLabel("播放状态读取失败，重试")
+      .accessibilityLabel("重试播放状态")
     }
   }
 

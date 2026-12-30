@@ -418,7 +418,7 @@ enum PlaybackStart {
 
 /// 目标段确定后的段内位置。取得实际片长后再裁剪。
 enum PlaybackPosition {
-  case resume(saved: Double)
+  case resume(saved: Double, policy: PlaybackResumePolicy = .standard)
   case carryOver(requested: Double)
   case partSeek(target: Double)
   case interrupted(at: Double)
@@ -426,8 +426,8 @@ enum PlaybackPosition {
   /// 短版可能需要从头播放。只有用户确认了新位置，才能替换原来的正片落点。
   var requestedMainPosition: Double? {
     switch self {
-    case .resume(let saved):
-      PlaybackResumePolicy.resumePosition(positionSeconds: saved, durationSeconds: nil)
+    case .resume(let saved, let policy):
+      PlaybackResumePolicy.resumePosition(positionSeconds: saved, durationSeconds: nil, policy: policy)
     case .carryOver(let time), .partSeek(let time), .interrupted(let time):
       time
     }
@@ -435,8 +435,8 @@ enum PlaybackPosition {
 
   func position(for duration: Double?) -> Double {
     switch self {
-    case .resume(let saved):
-      return PlaybackResumePolicy.resumePosition(positionSeconds: saved, durationSeconds: duration) ?? 0
+    case .resume(let saved, let policy):
+      return PlaybackResumePolicy.resumePosition(positionSeconds: saved, durationSeconds: duration, policy: policy) ?? 0
     case .carryOver(let requested), .partSeek(let requested):
       if let duration, restarts(from: requested, duration: duration) { return 0 }
       return requested
@@ -448,7 +448,8 @@ enum PlaybackPosition {
   func restarts(from position: Double, duration: Double) -> Bool {
     guard position > 0, duration > 0 else { return false }
     switch self {
-    case .resume: return PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: duration)
+    case .resume(_, let policy):
+      return PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: duration, policy: policy)
     case .carryOver, .partSeek, .interrupted: return position >= duration
     }
   }
@@ -509,7 +510,7 @@ struct PlaybackTransition {
   func resolve(in playback: PreparedPlayback) -> (intent: PlaybackPosition, seconds: Double) {
     switch start {
     case .resume:
-      let intent = PlaybackPosition.resume(saved: playback.savedPosition)
+      let intent = PlaybackPosition.resume(saved: playback.savedPosition, policy: playback.resumePolicy)
       return (intent, intent.position(for: playback.durationSeconds(playerSeconds: nil)))
     case .fixed(let intent):
       if case .restart(.sameFile) = operation { return (intent, intent.position(for: nil)) }
@@ -519,11 +520,16 @@ struct PlaybackTransition {
 }
 
 enum PlaybackSwitch {
-  case item(String, sourceID: String?, position: Double, episode: QueuedEpisode?)
+  case item(String, sourceID: String?, position: Double, episode: QueuedEpisode?, skippingCredits: Bool = false)
   case part(String, PartStart)
   case recovery(Recovery, reason: String)
   /// 中断后由用户发起。nil 重取当前文件，指定版本时按手动选版处理。
   case restart(versionID: String?)
+
+  var skipsCredits: Bool {
+    if case .item(_, _, _, _, true) = self { return true }
+    return false
+  }
 
   /// 顺序连播不能跳过下一段的片头，菜单选段沿用该段的续播点，跨段拖动只采用指定的段内时间。
   enum PartStart: Equatable {
@@ -632,7 +638,7 @@ enum PlaybackSwitch {
 
   private func continues(_ original: PreparedPlayback) -> Bool {
     switch self {
-    case .item(let id, let sourceID, _, _): sourceID != nil && id == original.item.id
+    case .item(let id, let sourceID, _, _, _): sourceID != nil && id == original.item.id
     case .recovery(.previous(let target), _): target.item.id == original.item.id
     case .part, .restart, .recovery: true
     }
@@ -710,7 +716,7 @@ enum PlaybackSwitch {
       return try await PlaybackPreparation.prepare(origin, recovering: action, reason: reason, read: read)
     case .part(let id, let start):
       return try await original.switchingPart(to: id, start: start, using: read)
-    case .item(let id, let sourceID, let position, let episode):
+    case .item(let id, let sourceID, let position, let episode, _):
       var queued = episode.flatMap { requested in
         original.episode.map {
           QueuedEpisode(context: $0.context, episode: requested.episode, seasonEpisodes: requested.seasonEpisodes,

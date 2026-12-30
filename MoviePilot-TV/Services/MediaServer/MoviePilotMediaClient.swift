@@ -2,6 +2,7 @@ import Foundation
 
 /// MP 列表和详情共用的字段。列表没有用户最后观看时间和单集外部编号。
 nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
+  private var isMoviePilotLocal = false
   private(set) var item_id, series_id, season_id: String?
   let server: String?
   private(set) var server_type: String?
@@ -142,6 +143,7 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
 
   func normalized(for server: PlaybackServer) -> Self {
     var copy = self
+    copy.isMoviePilotLocal = server.isMoviePilotLocal
     copy.server_type = server_type ?? server.type
     copy.item_id = item_id.map(server.playbackItemID)
     copy.series_id = series_id.map(server.playbackItemID)
@@ -194,13 +196,14 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
     let partVideo = partSourceID != nil && item_type.lowercased() == "video"
     let ids = ["tmdb": tmdb_id, "tvdb": tvdb_id, "imdb": imdb_id, "douban": douban_id]
     let normalizedIDs = ExternalMediaID.normalizedTable(ids.compactMapValues { $0 })
-    let movieIDs = kind == .movie ? discMetadata.identities(normalizedIDs) : nil
+    // Local 的整剧编号可能只在 media_source / media_id 里。分集不能继承这对作品编号。
+    let workIDs = kind == .movie || (kind == .series && isMoviePilotLocal) ? discMetadata.identities(normalizedIDs) : nil
     var item = ServerMediaItem(
       id: id, kind: kind, name: title, seriesName: series_name, seasonNumber: season_number ?? season,
       episodeNumber: episode_number, runtimeSeconds: seconds,
       resumePositionSeconds: max(0, resume_position_ms ?? 0) / 1000, played: played == true,
       hasFile: (kind == .movie || kind == .episode || partVideo) && can_play != false,
-      externalIDs: movieIDs ?? normalizedIDs,
+      externalIDs: workIDs ?? normalizedIDs,
       premiereDate: premiere_date, seriesID: series_id ?? seriesID, overview: overview,
       communityRating: rating, officialRating: official_rating)
     if let parts, parts.count > 1 {
@@ -208,6 +211,7 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
     } else {
       item.partCount = part_count
     }
+    item.resumePolicy = isMoviePilotLocal ? .moviePilotLocal : .standard
     item.partMediaSourceID = partSourceID
     if kind == .movie || kind == .series { item.discMetadata = discMetadata }
     if kind == .movie {

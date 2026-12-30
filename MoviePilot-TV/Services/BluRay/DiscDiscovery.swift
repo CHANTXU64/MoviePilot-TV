@@ -119,8 +119,14 @@ nonisolated struct DiscInventory: Codable, Equatable, Sendable {
   var confirmedDiscs: [DiscPath: String] = [:]
 
   func fillsGap(_ episode: MoviePilotEpisode, entry: EpisodeEntry, hasServer: Bool) -> Bool {
-    guard !confirmedDiscs.isEmpty, !partial, !entry.offersPlayback, !entry.trial.isInProgress,
-      !hasServer || (entry.availability == .notOnServer && !entry.isCheckingAvailability) else { return false }
+    guard !confirmedDiscs.isEmpty, !partial, !entry.offersPlayback, !entry.trial.isInProgress else { return false }
+    if hasServer {
+      guard !entry.isCheckingAvailability else { return false }
+      switch entry.availability {
+      case .notOnServer, .localIndexUnavailable: break
+      default: return false
+      }
+    }
     let options = candidates(for: episode)
     return options.count == 1 && options[0].verified && options[0].range != nil && confirmedDiscs[options[0].root] != nil
   }

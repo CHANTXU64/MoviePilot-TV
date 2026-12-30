@@ -1055,10 +1055,15 @@ final class MediaSession {
 
   /// 改播另一集或另一个版本（Swiftfin 的 `playNewItem`）。取代仍在进行的播完查询。
   func playNewItem(intent: PlaybackIntent) {
+    playNewItem(intent: intent, skippingCredits: false)
+  }
+
+  func playNewItem(intent: PlaybackIntent, skippingCredits: Bool) {
     guard !isStopped, interruptionMessage == nil, let itemID = intent.item.playbackItemID else { return }
     switchPlayback(.item(
       itemID, sourceID: intent.configuration.mediaSourceID,
-      position: intent.configuration.startSeconds?.seconds ?? 0, episode: intent.item.queuedEpisode))
+      position: intent.configuration.startSeconds?.seconds ?? 0, episode: intent.item.queuedEpisode,
+      skippingCredits: skippingCredits))
   }
 
   private func switchPlayback(_ request: PlaybackSwitch) {

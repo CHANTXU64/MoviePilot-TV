@@ -315,7 +315,7 @@ final class EpisodeResolver {
           guard let onUpdate else { return }
           let partial = try await self.displayLookup(
             episodes, context: context, lookups: lookups, catalog: catalog, forDisplay: true,
-            progressRead: progressRead, forceRefresh: forceRefresh, panel: panel, pending: pending, includeParts: false)
+            progressRead: progressRead, round: round, pending: pending, includeParts: false)
           try self.scope.check()
           onUpdate(partial)
         }
@@ -326,7 +326,7 @@ final class EpisodeResolver {
           guard let onUpdate, !forceRefresh else { return }
           let update = try await self.displayLookup(
             episodes, context: context, lookups: partial, catalog: catalog, forDisplay: forDisplay,
-            progressRead: progressRead, forceRefresh: false, panel: panel, includeParts: panel == nil)
+            progressRead: progressRead, round: round, includeParts: panel == nil)
           try self.scope.check()
           onUpdate(update)
         }
@@ -336,7 +336,7 @@ final class EpisodeResolver {
         })
         return try await self.displayLookup(
           episodes, context: context, lookups: lookups, catalog: catalog, forDisplay: forDisplay,
-          progressRead: progressRead, forceRefresh: forceRefresh, panel: panel, checking: target, checkingFile: checkingFile)
+          progressRead: progressRead, round: round, checking: target, checkingFile: checkingFile)
       }
     } catch {
       if error is CancellationError || !scope.canContinue { return nil }
@@ -355,12 +355,39 @@ final class EpisodeResolver {
     return result
   }
 
+  /// Local 建库或离线时会返回成功的空列表。没有分库归属时，只有所有可见分库
+  /// 都不可用才能据此推迟缺集判断。这个信号不参与选片、续播和队列。
+  private func localIndexGap(
+    context: EpisodePlaybackContext, lookups: [ServerEpisodeLookup], catalog: PlaybackServerCatalog,
+    round: RefreshRound
+  ) async throws -> MediaServerLibrary.IndexState? {
+    guard let local = catalog.playable.first(where: \.isMoviePilotLocal),
+      context.libraryItem?.server == local.name || (context.libraryItem?.server == nil && catalog.playable.count == 1),
+      case .loaded(let index)? = lookups.first(where: { $0.serverName == local.name }),
+      index.episodeIDs.isEmpty, let api = scope.apiService, api.supportsLocalMediaServer else { return nil }
+    let server = MediaLibraryServer(name: local.name, destination: local.destination)
+    guard api.canBrowseLibrary(on: server) else { return nil }
+    if round.localLibraries == nil {
+      let previous = api.sessionScope.mediaServerLibrariesCache.cachedValue(for: server, allowExpired: true)
+      let libraries = await PlaybackMetadataLookup.withinTimeout(round.panel?.remaining ?? PlaybackMetadataLookup.timeout) {
+        try? await api.fetchMediaServerLibraries(server: server, forceRefresh: round.forced)
+      }
+      try scope.check()
+      try serverPool.checkDestination(local.destination)
+      round.localLibraries = libraries ?? previous ?? []
+    }
+    guard let visible = round.localLibraries, !visible.isEmpty, visible.allSatisfy({ $0.indexState != nil }) else { return nil }
+    return visible.contains { $0.indexState == .indexing } ? .indexing : .offline
+  }
+
   private func displayLookup(
     _ episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, lookups: [ServerEpisodeLookup],
-    catalog: PlaybackServerCatalog, forDisplay: Bool, progressRead: PlaybackProgressRead, forceRefresh: Bool,
-    panel: PlaybackPanelRead?, checking target: MoviePilotEpisode? = nil, checkingFile: ServerFileRef? = nil,
+    catalog: PlaybackServerCatalog, forDisplay: Bool, progressRead: PlaybackProgressRead, round: RefreshRound,
+    checking target: MoviePilotEpisode? = nil, checkingFile: ServerFileRef? = nil,
     pending: Set<String> = [], includeParts: Bool = true
   ) async throws -> EpisodePlaybackLookup {
+    let panel = round.panel
+    let forceRefresh = round.forced
     let searching = catalog.playable.first { pending.contains($0.name) }
     // 同服其他副本还在读取时，已核实的首选只需等优先级更高的记录。
     let saved = pending.isEmpty ? [] : fileMemory?.records(for: context.tmdbID) ?? []
@@ -376,7 +403,7 @@ final class EpisodeResolver {
       guard case .loaded(let index) = lookup else { return nil }
       return index.unresolvedTrialStatus
     }.first
-    let availability = episodes.map { episode in
+    var availability = episodes.map { episode in
       let live = EpisodeAvailability.resolve(episode, lookups: lookups)
       let checked = live.allowsTrial ? (trialStatus ?? live) : live
       guard forDisplay, let id = episode.tmdbEpisodeID else { return checked }
@@ -396,6 +423,10 @@ final class EpisodeResolver {
         return .cached(server: index.serverName, checking: index.usesHistoryPreview)
       }
       return checked
+    }
+    if pending.isEmpty, availability.contains(.notOnServer),
+      let gap = try await localIndexGap(context: context, lookups: lookups, catalog: catalog, round: round) {
+      availability = availability.map { $0 == .notOnServer ? .localIndexUnavailable(gap) : $0 }
     }
     guard forDisplay else {
       return EpisodePlaybackLookup(availability: availability, serverRuntimeSeconds: episodes.map { _ in nil })
@@ -1557,6 +1588,8 @@ final class EpisodeResolver {
     // 无路径的编排提示不能消耗精确路径核对所需的分页额度。
     let hintBudget = TransferRecordQuery.Budget(EpisodeResolver.transferRecordPageLimit)
     var manualGroup: String?
+    /// 同一轮面板的中间结果和最终结果共用一次分库核对。空数组也表示本轮已查过。
+    var localLibraries: [MediaServerLibrary]?
 
     /// 只有集列表可以先展示上次核对的记录。续播、队列和起播都要等当前查询。
     let allowsPreview: Bool

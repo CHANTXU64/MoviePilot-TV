@@ -690,6 +690,61 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertEqual(stub.queries("/clients").count, 2)
   }
 
+  func testLocalIndexStateIsPerLibraryAndClearsOnRefresh() async throws {
+    let api = memberService()
+    try await refreshEdition(.standard, on: api)
+    let list = MediaLibraryListModel(apiService: api)
+    stub.respond("/clients", #"[{"name":"家里","type":"emby"},{"name":"MoviePilot Local","type":"local"}]"#)
+    stub.respond("/library", """
+      [{"id":"a","name":"新库","type":"mixed","index_state":"indexing"},
+       {"id":"b","name":"离线库","type":"mixed","index_state":"offline"},
+       {"id":"c","name":"电影","type":"mixed","item_count":2},
+       {"id":"d","name":"其他","type":"mixed","index_state":"future"}]
+      """)
+    await list.loadForSettings()
+    let local = list.libraries.filter { $0.server.name == "MoviePilot Local" && !$0.isFavorites }
+    XCTAssertEqual(local.count, 4)
+    XCTAssertEqual(local.first { $0.info.id == "a" }?.indexState, .indexing)
+    XCTAssertEqual(local.first { $0.info.id == "b" }?.indexState, .offline)
+    XCTAssertNil(local.first { $0.info.id == "c" }?.indexState)
+    XCTAssertNil(local.first { $0.info.id == "d" }?.indexState)
+    XCTAssertFalse(list.libraries.contains { $0.server.name == "家里" && $0.indexState != nil })
+    let rows = MediaLibraryRowsModel(apiService: api)
+    XCTAssertEqual(Set(rows.prefetchWindow(in: local, after: nil).libraries.map(\.info.id)), ["c", "d"])
+    stub.respond("/library", #"[{"id":"b","name":"离线库","type":"mixed","item_count":6}]"#)
+    await list.loadForSettings(forceRefresh: true)
+    let recovered = try XCTUnwrap(list.libraries.first { $0.server.name == "MoviePilot Local" && $0.info.id == "b" })
+    XCTAssertNil(recovered.indexState)
+    XCTAssertEqual(recovered.info.itemCount, 6)
+    XCTAssertFalse(rows.isHidden(recovered))
+  }
+
+  func testLocalBrowseDropsInitialIndexWarningAfterLoadingContent() async throws {
+    let api = memberService()
+    try await refreshEdition(.standard, on: api)
+    let list = MediaLibraryListModel(apiService: api)
+    stub.respond("/clients", #"[{"name":"MoviePilot Local","type":"local"}]"#)
+    stub.respond("/library", """
+      [{"id":"a","name":"新库","type":"mixed","index_state":"indexing"},
+       {"id":"b","name":"离线库","type":"mixed","index_state":"offline"}]
+      """)
+    stub.respond("/filters", #"{"success":true,"data":{"genres":["动作"]}}"#)
+    await list.loadForSettings()
+    for id in ["a", "b"] {
+      let library = try XCTUnwrap(list.libraries.first { $0.info.id == id })
+      let model = MediaLibraryBrowseViewModel(request: .init(library: library), apiService: api)
+      XCTAssertTrue(model.emptyText.contains(id == "a" ? "索引" : "离线"))
+      stub.respond("/browse", Self.page(0..<2, hasMore: false))
+      await model.loadInitialData()
+      try await waitUntil { model.paginator.items.count == 2 }
+      stub.respond("/browse", Self.page(0..<0, hasMore: false))
+      model.search("没有这个标题")
+      try await waitUntil { model.paginator.items.isEmpty && !model.paginator.isFirstLoading }
+      XCTAssertFalse(model.paginator.hasError)
+      XCTAssertEqual(model.emptyText, "没有符合条件的内容")
+    }
+  }
+
   func testLocalLibraryRetiresAndReturnsWithNewDestinationAcrossEditions() async throws {
     let api = memberService()
     let servers = #"[{"name":"家里","type":"emby"},{"name":"MoviePilot Local","type":"local"}]"#

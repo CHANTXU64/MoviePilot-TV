@@ -417,6 +417,10 @@ extension PlaybackPlan {
     var result = PreparedPlayback(
       connection: connection, stream: stream, episode: episode, moviePilot: moviePilot,
       mainVersion: version, partIndex: partIndex, transition: transition, read: read)
+    if case .resume = transition.start, result.pendingUpdate == nil, stream.discAttempt == nil,
+      !item.hasMultipleParts, let seconds = stream.manifestResumeSeconds {
+      item.applyManifestResume(seconds)
+    }
     result.item = item
     result.workTMDBID = workTMDBID
     result.pick = pick
