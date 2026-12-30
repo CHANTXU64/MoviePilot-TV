@@ -1247,6 +1247,7 @@ struct MediaDetailView: View {
       Task { @MainActor in
         await Self.refreshActiveSubscriptionStatusOnSceneActivation(
           scenePhase: phase,
+          refreshUnsubscribedMovie: { viewModel.refreshMovieLibraryForSubscription() },
           shouldRefresh: {
             Self.shouldRefreshActiveSubscriptionStatus(
               preloadTask: preloadTask,
@@ -1544,12 +1545,16 @@ struct MediaDetailView: View {
   @MainActor
   static func refreshActiveSubscriptionStatusOnSceneActivation(
     scenePhase: ScenePhase,
+    refreshUnsubscribedMovie: () -> Void = {},
     shouldRefresh: () -> Bool,
     refresh: () async -> Void
   ) async {
     guard scenePhase == .active else { return }
-    guard shouldRefresh() else { return }
-    await refresh()
+    if shouldRefresh() {
+      await refresh()
+    } else {
+      refreshUnsubscribedMovie()
+    }
   }
 
   /// 能直接订阅的条目按下订阅时先不动：正在取消订阅，或按钮还在转圈，等订阅状态和电影入库的结论。
@@ -1577,31 +1582,12 @@ struct MediaDetailView: View {
   static func performHeaderSubscribeAction(
     isSubscribed: Bool,
     refreshSubscribedState: () async -> Bool?,
-    showUnsubscribeConfirm: () -> Void,
+    showUnsubscribeConfirm: () async -> Void,
     startSubscribe: () -> Void
   ) async {
-    guard let latestSubscribedState = await refreshSubscribedState() else {
-      return
-    }
-    performHeaderSubscribeAction(
-      isSubscribed: isSubscribed,
-      latestSubscribedState: latestSubscribedState,
-      showUnsubscribeConfirm: showUnsubscribeConfirm,
-      startSubscribe: startSubscribe
-    )
-  }
-
-  static func performHeaderSubscribeAction(
-    isSubscribed: Bool,
-    latestSubscribedState: Bool,
-    showUnsubscribeConfirm: () -> Void,
-    startSubscribe: () -> Void
-  ) {
-    guard latestSubscribedState == isSubscribed else {
-      return
-    }
-    if latestSubscribedState {
-      showUnsubscribeConfirm()
+    guard await refreshSubscribedState() == isSubscribed, !Task.isCancelled else { return }
+    if isSubscribed {
+      await showUnsubscribeConfirm()
     } else {
       startSubscribe()
     }
@@ -2004,11 +1990,12 @@ struct MediaDetailView: View {
   static func startHeaderSubscribeAction(
     viewModel: MediaDetailViewModel, isSubscribed: Bool,
     isCurrent: @escaping @MainActor () -> Bool,
-    showUnsubscribeConfirm: @escaping @MainActor () -> Void,
+    showUnsubscribeConfirm: @escaping @MainActor () async -> Void,
     startSubscribe: @escaping @MainActor (Subscribe) -> Void
-  ) -> Task<Void, Never> {
+  ) -> Task<Void, Never>? {
     let request = isSubscribed ? nil : viewModel.buildSubscribeRequest()
-    return Task { @MainActor in
+    return viewModel.startHeaderSubscription {
+      guard isCurrent() else { return }
       await Self.performHeaderSubscribeAction(
         isSubscribed: isSubscribed,
         refreshSubscribedState: {
@@ -2023,34 +2010,30 @@ struct MediaDetailView: View {
   }
 
   private func handleHeaderSubscribe(isSubscribed: Bool) {
+    guard sheetSubscribe == nil, !showUnsubscribeConfirm else { return }
     let source = navigationCoordinator.sourceToken()
     Self.startHeaderSubscribeAction(
       viewModel: viewModel, isSubscribed: isSubscribed,
-      isCurrent: { navigationCoordinator.isCurrent(source) },
+      isCurrent: { navigationCoordinator.isCurrent(source) && sheetSubscribe == nil && !showUnsubscribeConfirm },
       showUnsubscribeConfirm: {
-        Task { @MainActor in
-          do {
-            let confirmation = try await viewModel.prepareHeaderUnsubscribeConfirmation()
-            guard navigationCoordinator.isCurrent(source) else { return }
-            if let confirmation {
-              unsubscribeConfirmation = confirmation
-              showUnsubscribeConfirm = true
-            } else {
-              notificationManager.show(
-                message: SubscriptionCancelConfirmation.unresolvedMessage(
-                  for: viewModel.detail, access: apiService.accessPolicy),
-                type: .error
-              )
-            }
-          } catch is CancellationError {
-            return
-          } catch {
-            guard navigationCoordinator.isCurrent(source) else { return }
+        do {
+          let confirmation = try await viewModel.prepareHeaderUnsubscribeConfirmation()
+          guard !Task.isCancelled, navigationCoordinator.isCurrent(source), viewModel.isSubscribed else { return }
+          if let confirmation {
+            unsubscribeConfirmation = confirmation
+            showUnsubscribeConfirm = true
+          } else {
             notificationManager.show(
-              message: SubscriptionCancelConfirmation.failureMessage,
+              message: SubscriptionCancelConfirmation.unresolvedMessage(
+                for: viewModel.detail, access: apiService.accessPolicy),
               type: .error
             )
           }
+        } catch is CancellationError {
+          return
+        } catch {
+          guard !Task.isCancelled, navigationCoordinator.isCurrent(source) else { return }
+          notificationManager.show(message: SubscriptionCancelConfirmation.failureMessage, type: .error)
         }
       },
       startSubscribe: { sheetSubscribe = $0 }

@@ -121,6 +121,11 @@ indirect enum PlaybackTarget: Equatable {
     }
   }
 
+  var libraryItemRef: MediaServerItemRef? {
+    guard case .libraryItem(let id, _, let owner, let origin) = self else { return nil }
+    return MediaServerItemRef(itemID: id, server: owner, origin: origin)
+  }
+
   var requiresFile: Bool {
     switch self {
     case .serverItem(_, _, _, let fileOnly): fileOnly
@@ -1114,47 +1119,55 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   /// 同 `locateLibraryItem(_:expected:preferredServer:)`，目录由调用方传入（同一次判断里已经读过，不重复读配置）。
   func locateLibraryItem(
-    _ ref: MediaServerItemRef, expected: LibraryItemExpectation, catalog: PlaybackServerCatalog
+    _ ref: MediaServerItemRef, expected: LibraryItemExpectation, catalog: PlaybackServerCatalog,
+    onRejected: () -> Void = {}
   ) async throws -> PlaybackTarget? {
     guard scope.canContinue, allowsPlayback else { throw CancellationError() }
     // 首次定位沿用传入线索的规则。换目录重算或保留待确认的入口时，编号仍属于首次定位时的目标。
     let original = ref.bound(in: catalog)
-    return try await serverPool.withCatalog(startingAt: catalog) { current in
+    let result = try await serverPool.withCatalog(startingAt: catalog) { current in
       try await self.locateLibraryItem(
         original, expected: expected, in: current, lookupOrigin: current == catalog ? ref.origin : original.origin)
     }
+    if result.rejected { onRejected() }
+    return result.target
   }
 
   private func locateLibraryItem(
     _ ref: MediaServerItemRef, expected: LibraryItemExpectation, in catalog: PlaybackServerCatalog,
     lookupOrigin: LibraryItemOrigin
-  ) async throws -> PlaybackTarget? {
+  ) async throws -> (target: PlaybackTarget?, rejected: Bool) {
     let playable = catalog.playable(preferring: ref.server)
-    guard !playable.isEmpty else { return nil }
+    guard !playable.isEmpty else { return (nil, false) }
     let libraryItem = PlaybackTarget.libraryItem(
       itemID: ref.itemID, expected: expected, owner: ref.server, origin: ref.origin)
     // 单台服务器只保留入口，不在这里读取旧编号。读进度和起播时仍按原目标核对。
     if playable.count == 1, let only = playable.first, ref.server == nil || ref.server == only.name,
       catalog.itemIDPolicy(on: only.name, owner: ref.server) == .single
     {
-      return libraryItem
+      return (libraryItem, false)
     }
     var isUncertain = false
+    var rejectedBy = Set<PlaybackServer.Destination>()
     for server in playable {
       do {
         let found = try await serverPool.withConnection(to: server) {
-          try await self.findLibraryItem(
+          try await self.libraryItems(
             ref.itemID, expected: expected, owner: ref.server, catalog: catalog, origin: lookupOrigin, on: $0)
         }
-        if let found {
-          return .libraryItem(itemID: found.id, expected: expected, owner: server.name, origin: .server(server.destination))
+        if let item = found.items.first {
+          return (.libraryItem(itemID: item.id, expected: expected, owner: server.name, origin: .server(server.destination)), false)
+        }
+        if found.rejectedOriginalID, !found.incomplete, found.discOnlyID == nil {
+          rejectedBy.insert(server.destination)
         }
       } catch {
         try PlaybackServerPool.rethrowIfInterrupted(error)
         isUncertain = true
       }
     }
-    return isUncertain ? libraryItem : nil
+    if isUncertain { return (libraryItem, false) }
+    return (nil, catalog.rejectsLibraryItem(owner: ref.server, origin: ref.origin, rejectedBy: rejectedBy))
   }
 
   /// 读详情页这部剧（`target` 是入库查询找到的整剧条目）在可播放服务器上的集和观看记录，第一台找到这部剧的为准。
@@ -1366,14 +1379,16 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   func movieSelection(
     for target: PlaybackTarget, resuming: MovieFileTarget? = nil,
     onDiscOnly: ((MediaServerItemRef?) -> Void)? = nil,
+    onRejected: () -> Void = {},
     onAvailability: (@MainActor (HeaderAvailability) -> Void)? = nil,
     onReplacement: (@MainActor (MediaServerItemRef) -> Void)? = nil,
     onDecision: MovieDecisionHandler? = nil
   ) async -> MoviePlayDecision? {
-    guard let (list, resumed) = await readMovieFiles(
+    guard let (list, resumed, rejected) = await readMovieFiles(
       target, resuming: resuming, onAvailability: onAvailability, onDecision: onDecision) else { return nil }
     onDiscOnly?(list.discOnly)
     guard let file = resumed ?? list.automatic(in: list.options)?.file else {
+      if rejected, list.unreadServers.isEmpty, list.discOnly == nil { onRejected() }
       // 确认所有服务器都没有才收起入口。未读到时仍可按入库线索重试。
       onAvailability?(list.unreadServers.isEmpty ? .unavailable : .available(nil))
       return nil
@@ -1428,7 +1443,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     _ target: PlaybackTarget, panel: MoviePanelRead? = nil, resuming: MovieFileTarget? = nil,
     onAvailability: (@MainActor (HeaderAvailability) -> Void)? = nil,
     onDecision: MovieDecisionHandler? = nil
-  ) async -> (list: MovieFileList, resumed: MovieFile?)? {
+  ) async -> (list: MovieFileList, resumed: MovieFile?, rejected: Bool)? {
     guard scope.canContinue, allowsPlayback else { return nil }
     await reporter.waitForQueued(atMost: min(Self.pendingReportWait, panel?.read.remaining ?? Self.pendingReportWait))
     let read = reporter.progressRead
@@ -1439,7 +1454,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       opened = false
       onAvailability?(.rechecking)
     }
-    let result = try? await serverPool.withCatalog(panel: panel?.read) { catalog -> (MovieFileList, MovieFile?)? in
+    let result = try? await serverPool.withCatalog(panel: panel?.read) { catalog -> (MovieFileList, MovieFile?, Bool)? in
       retract()
       guard let lookup = try LibraryLookup(target, in: catalog), !lookup.servers.isEmpty,
         let api = self.apiService else { return nil }
@@ -1451,6 +1466,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         servers: lookup.servers.map { .init(name: $0.name, destination: $0.destination, options: [], incomplete: true) },
         preferred: preferred, lastPlayed: last, searching: Set(lookup.servers.map(\.destination)))
       let firstFiles = SharedResult<Void>()
+      var rejectedBy = Set<PlaybackServer.Destination>()
       @MainActor func checkRead() throws {
         try self.scope.check()
         guard lookup.servers.allSatisfy({ self.serverPool.isCurrent($0) }) else {
@@ -1483,6 +1499,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
             let found = try await self.libraryItems(lookup, catalog: catalog, includingMediaSources: true, on: connection)
             return (found, connection)
           }
+          if found.rejectedOriginalID { rejectedBy.insert(server.destination) }
           if let id = found.discOnlyID, list.discOnly == nil || lookup.owner == server.name {
             list.discOnly = MediaServerItemRef(itemID: id, server: server.name, origin: .server(server.destination))
           }
@@ -1682,7 +1699,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         let known = Set(finishedFiles.map(\.id))
         resumed = first.improvedResume(in: finishedFiles + completed.filter { !known.contains($0.id) }) ?? first
       }
-      return (list, resumed)
+      let rejected = catalog.rejectsLibraryItem(owner: lookup.owner, origin: lookup.origin, rejectedBy: rejectedBy)
+      return (list, resumed, rejected)
     }
     if result == nil { retract() }
     return result
@@ -1830,14 +1848,6 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       serverPool.currentServer(named: serverName, destination: server.destination) != nil
     else { return nil }
     return (identity, verified.title, verified.type, verified.itemID)
-  }
-
-  private func findLibraryItem(
-    _ itemID: String, expected: LibraryItemExpectation?, owner: String?, catalog: PlaybackServerCatalog,
-    origin: LibraryItemOrigin = .current, on connection: any MediaServerConnection
-  ) async throws -> ServerMediaItem? {
-    try await libraryItems(
-      itemID, expected: expected, owner: owner, catalog: catalog, origin: origin, on: connection).items.first
   }
 
   private func libraryItems(

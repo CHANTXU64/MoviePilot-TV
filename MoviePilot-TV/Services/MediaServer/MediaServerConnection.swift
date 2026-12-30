@@ -74,6 +74,8 @@ nonisolated struct ServerEpisodeRead: Sendable {
 /// 已返回的副本和后续页的读取状态。只有主动翻页的面板才把未读全作为重试提示。
 nonisolated struct ServerItemSearch: Sendable {
   var items: [ServerMediaItem] = []
+  /// 已按原编号读过条目，且条目不存在或身份明确冲突。缺少可播文件不等于条目不存在。
+  var rejectedOriginalID = false
   /// 本人能看到但没有普通流的电影，仅供显式查找原盘时复核。
   var discOnlyID: String?
   var hasMore = false

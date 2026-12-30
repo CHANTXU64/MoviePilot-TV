@@ -1404,6 +1404,15 @@ nonisolated struct PlaybackServerCatalog: Equatable, Sendable {
 
   nonisolated var hasPlayableServer: Bool { !playableNames.isEmpty }
 
+  /// 只认实际按原编号核对过的服务器。无归属的旧记录需要排除每个可能的来源。
+  func rejectsLibraryItem(owner: String?, origin: LibraryItemOrigin, rejectedBy: Set<PlaybackServer.Destination>) -> Bool {
+    guard !rejectedBy.isEmpty else { return false }
+    guard let owner else { return servers.allSatisfy { !$0.isEnabled || rejectedBy.contains($0.destination) } }
+    guard let server = server(named: owner), rejectedBy.contains(server.destination) else { return false }
+    if case .server(let destination) = origin { return server.destination == destination }
+    return true
+  }
+
   /// 本轮用过的目录中只要有一份启用了多台服务器，无归属的条目 ID 就可能撞号。
   /// 由此得出的每台服务器的核对规则也是集索引缓存键的一部分。
   fileprivate(set) var requiresStrictMatch: Bool

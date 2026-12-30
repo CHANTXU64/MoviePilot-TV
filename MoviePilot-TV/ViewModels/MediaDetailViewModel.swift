@@ -178,6 +178,10 @@ class MediaDetailViewModel: ObservableObject {
   /// 媒体服务器响应慢时，订阅按钮最多为入库查询等这么久。
   static let movieLibraryWait: Duration = .seconds(3)
   private var movieLibraryDeadline: Task<Void, Never>?
+  private var movieLibraryRefresh: Task<Void, Never>?
+  private var subscriptionObservation: AnyCancellable?
+  /// 最近核对的条目。服务器已否定时也保留编号，避免回前台从尚未同步的记录恢复洗版。
+  private var movieLibraryItem: MediaServerItemRef?
   /// 订阅按钮已经停转。之后重查入库不再转圈，查到新结果直接换字。
   private var hasSettledMovieButton = false
   private var seriesProgressTask: Task<PlaybackTarget?, Never>?
@@ -511,7 +515,7 @@ class MediaDetailViewModel: ObservableObject {
         if self.hasAppliedFullDetail, !self.isPopped { self.startMediaServerExistsCheck(.fresh) }
       }.store(in: &cancellables)
 
-    if isConfirmedLibraryCard { movieLibrary = .present }
+    if isConfirmedLibraryCard { recordMovieLibraryItem(libraryJumpSnapshot?.itemRef) }
     installHintBasedHeaderState()
     if let identity = self.routeMedia.identity, identity.source != "themoviedb",
       let type = MediaIdentifier.normalizedTMDBType(self.routeMedia.type), libraryItemHint == nil, libraryJumpSnapshot == nil {
@@ -608,6 +612,7 @@ class MediaDetailViewModel: ObservableObject {
 
   /// 入库查询、跳转链接和进度都依赖当前可见的服务器。新查询失败时也不能沿用旧目标。
   private func resetLibraryPlayback() {
+    movieLibraryRefresh?.cancel()
     // 收藏入口也跟着本地库的可用状态变，从卡片进来的没有别的已发布属性会变。
     objectWillChange.send()
     libraryFavorite = .lookup()
@@ -648,7 +653,7 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   private enum LibraryLookup {
-    case fresh, existingCard, resolvedMapping
+    case fresh, existingCard, resolvedMapping, subscription
   }
 
   private struct CardHit {
@@ -668,13 +673,14 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   private func startMediaServerExistsCheck(_ lookup: LibraryLookup = .fresh) {
+    movieLibraryRefresh?.cancel()
     mediaServerExistsTask?.cancel()
     // 来源映射补齐后会再查一次。按钮还没停转时继续等，不先写「订阅」再改成「洗版」。
     if movieLibrary == .absent, !hasSettledMovieButton { movieLibrary = .checking }
     mediaServerExistsTask = Task { [weak self] in
       await self?.loadMediaServerExists(lookup)
       guard let self, !Task.isCancelled else { return }
-      self.endMovieLibraryWait()
+      if self.awaitsMovieLibrary { self.setMovieLibraryPresence(false) }
       if self.detail.type == "电影", self.hasAppliedFullDetail {
         self.refreshMovieDiscs()
         await self.apiService.sessionScope.playbackCoordinator.loadDiscHints(for: self.detail)
@@ -688,7 +694,8 @@ class MediaDetailViewModel: ObservableObject {
       guard !Task.isCancelled else { return }
       self.mediaServerExistsTask = nil
     }
-    guard awaitsMovieLibrary, movieLibraryDeadline == nil else { return }
+    // 同一首屏的来源映射和补查共用 3 秒，先有结果时也不重新计时。
+    guard awaitsMovieLibrary, !hasSettledMovieButton, movieLibraryDeadline == nil else { return }
     movieLibraryDeadline = Task { [weak self] in
       guard (try? await Task.sleep(for: Self.movieLibraryWait)) != nil else { return }
       self?.endMovieLibraryWait()
@@ -705,12 +712,12 @@ class MediaDetailViewModel: ObservableObject {
 
   /// 按钮停转时调用。
   func settleMovieButton() {
-    if movieLibrary != .checking { hasSettledMovieButton = true }
+    if movieLibrary != .checking { endMovieLibraryWait() }
   }
 
-  /// 播放入口也会为待核实的线索保留。只有确认入库或实际找到文件，才能默认洗版。
   private func endMovieLibraryWait() {
     guard !isPopped else { return }
+    hasSettledMovieButton = true
     movieLibraryDeadline?.cancel()
     movieLibraryDeadline = nil
     if awaitsMovieLibrary { movieLibrary = .absent }
@@ -720,6 +727,58 @@ class MediaDetailViewModel: ObservableObject {
     guard detail.type == "电影" else { return }
     let state: MovieLibraryState = present ? .present : .absent
     if movieLibrary != state { movieLibrary = state }
+  }
+
+  private func recordMovieLibraryItem(_ item: MediaServerItemRef?, refreshing: Bool = false) {
+    guard detail.type == "电影" else { return }
+    let candidate = item ?? (isConfirmedLibraryCard ? libraryJumpSnapshot?.itemRef : nil)
+    if refreshing, movieLibrary == .absent, let candidate, matchesMovieLibraryItem(candidate) { return }
+    movieLibraryItem = candidate
+    setMovieLibraryPresence(candidate != nil)
+  }
+
+  private func matchesMovieLibraryItem(_ item: MediaServerItemRef) -> Bool {
+    guard let current = movieLibraryItem, current.server == item.server else { return false }
+    guard let catalog = apiService.sessionScope.playbackCoordinator.favoriteCatalog else { return current == item }
+    return current.bound(in: catalog) == item.bound(in: catalog)
+  }
+
+  /// 播放侧只否定实际核对的那份。另一台服务器上的首页卡片和更新的查库结果仍然有效。
+  private func rejectMovieLibraryItem(_ item: MediaServerItemRef) {
+    guard matchesMovieLibraryItem(item) else { return }
+    if isConfirmedLibraryCard, let snapshot = libraryJumpSnapshot, !snapshot.matches(item) {
+      recordMovieLibraryItem(snapshot.itemRef)
+    } else {
+      setMovieLibraryPresence(false)
+    }
+  }
+
+  /// 前台激活或订阅结束时只重查入库。播放、收藏和按钮等待状态沿用当前页面的结果。
+  @discardableResult
+  func refreshMovieLibraryForSubscription() -> Task<Void, Never>? {
+    guard !isPopped, hasAppliedFullDetail, detail.type == "电影", let identity = detail.identity,
+      apiService.accessPolicy.canSubscribe(to: "电影") else { return nil }
+    movieLibraryRefresh?.cancel()
+    let snapshot = apiService.sessionSnapshot()
+    let pending = mediaServerExistsTask
+    movieLibraryRefresh = Task { [weak self] in
+      await pending?.value
+      guard let self, !Task.isCancelled else { return }
+      defer { if !Task.isCancelled { self.movieLibraryRefresh = nil } }
+      do {
+        try self.apiService.validateSessionSnapshot(snapshot)
+        guard self.detail.identity == identity else { return }
+        let result = try await self.lookupLibraryItem(.subscription, offersPlayback: false, snapshot: snapshot)
+        try self.apiService.validateSessionSnapshot(snapshot)
+        guard self.detail.identity == identity, self.apiService.accessPolicy.canSubscribe(to: "电影") else { return }
+        self.recordMovieLibraryItem(result.item, refreshing: true)
+      } catch is CancellationError {
+        return
+      } catch {
+        Logger.error("刷新电影入库状态失败: \(error)")
+      }
+    }
+    return movieLibraryRefresh
   }
 
   /// 首页卡片已按条目自带编号确认过是这部作品，它就在媒体库里。MoviePilot 可能还没同步到，查询说没有也不算。
@@ -2271,6 +2330,10 @@ class MediaDetailViewModel: ObservableObject {
   /// 转场中 SwiftUI 还会重绘这一页 `PresentationTransitionRetention.duration` 那么久，
   /// 出栈时落下的状态会在退场画面里闪一下。
   func cancelForPop() {
+    headerSubscriptionTask?.cancel()
+    subscriptionObservation = nil
+    movieLibraryRefresh?.cancel()
+    movieLibraryRefresh = nil
     playbackAvailabilityObservation = nil
     cardMappingObservation = nil
     cardInterest = nil
@@ -2306,8 +2369,9 @@ class MediaDetailViewModel: ObservableObject {
     // 清掉这份引用只会让 `isSubscribed` 在转场里读成未订阅，把「已订阅」翻回「订阅」。
   }
 
-  /// 详情最终加载失败：结束两个待定占位；已确认的播放目标和跳转链接由原流程处置。
+  /// 详情最终加载失败：结束待定占位；已确认的播放目标和跳转链接由原流程处置。
   func detailLoadDidFail() {
+    endMovieLibraryWait()
     endPendingLibraryJump()
     endPlayButtonPlaceholder()
   }
@@ -2346,10 +2410,32 @@ class MediaDetailViewModel: ObservableObject {
     }
     // 已确认映射时由共享缓存接续换票后的新批次。设置变化要重读，仍可加入同键的在途请求。
     if try await hasStatusMapping(for: query) {
+      if lookup == .subscription { return try await apiService.mediaCardStatus(for: query, refresh: true) }
       return try? await apiService.mediaCardStatus(for: query, refresh: lookup == .fresh)
     }
     guard matchesCard else { return nil }
     return try await apiService.existingCardStatus(for: query)
+  }
+
+  /// 只有条目、来源映射和服务器目录都仍有效时，卡片命中才能代替详情查询。
+  private func lookupLibraryItem(
+    _ lookup: LibraryLookup, offersPlayback: Bool, snapshot: APIServiceSessionSnapshot
+  ) async throws -> (item: MediaServerItemRef?, card: CardHit?) {
+    if offersPlayback || needsMovieLibrary || lookup == .subscription || (needsFavoriteLookup && lookup == .resolvedMapping),
+      let query = detailStatusQuery,
+      apiService.backendVersion.supportsReading(APIService.mediaStatusServerMinimumVersion),
+      let status = try await libraryCardStatus(lookup, query: query, offersPlayback: offersPlayback),
+      let item = status.item {
+      // 等齐连接核对再取缓存。同名服务器改指别处时，目录更新会作废旧条目。
+      let catalog = offersPlayback ? try await apiService.sessionScope.playbackCoordinator.playbackServerCatalog() : nil
+      try apiService.validateSessionSnapshot(snapshot)
+      if query == detailStatusQuery, apiService.sessionScope.mediaCardStatuses.cachedValue(for: query) == status {
+        return (item, catalog.map { CardHit(query: query, item: item, catalog: $0) })
+      }
+    }
+    // 卡片未命中可能早于入库或来源映射，不能据此省略详情核对。
+    try apiService.validateSessionSnapshot(snapshot)
+    return (try await apiService.fetchMediaServerItemRef(media: detail, sourceSeason: sourceLookupSeason), nil)
   }
 
   private func loadMediaServerExists(_ lookup: LibraryLookup) async {
@@ -2364,34 +2450,11 @@ class MediaDetailViewModel: ObservableObject {
     let snapshot = apiService.sessionSnapshot()
     let itemRef: MediaServerItemRef?
     let favoriteCatalog = apiService.sessionScope.playbackCoordinator.favoriteCatalog
-    var cardHit: CardHit?
+    let cardHit: CardHit?
     do {
-      // 补齐的片名、年份也会影响匹配，仅完全相同的查询可以代替首次入库读取。
-      // 订阅和收藏也需要已确认的来源映射。单独查库无需读取播放目录。
-      var matchedItem: MediaServerItemRef?
-      if offersPlayback || needsMovieLibrary || (needsFavoriteLookup && lookup == .resolvedMapping),
-        let query = detailStatusQuery,
-        apiService.backendVersion.supportsReading(APIService.mediaStatusServerMinimumVersion),
-        let status = try await libraryCardStatus(lookup, query: query, offersPlayback: offersPlayback),
-        let item = status.item {
-        // 卡片未命中可能早于入库或来源映射，不能据此省略详情核对。
-        // 等齐连接核对再取缓存。同名服务器改指别处时，目录更新会作废旧条目。
-        let catalog = offersPlayback ? try await apiService.sessionScope.playbackCoordinator.playbackServerCatalog() : nil
-        try apiService.validateSessionSnapshot(snapshot)
-        if query == detailStatusQuery,
-          apiService.sessionScope.mediaCardStatuses.cachedValue(for: query) == status {
-          matchedItem = item
-          if let catalog { cardHit = CardHit(query: query, item: item, catalog: catalog) }
-        }
-      }
-      if let matchedItem {
-        itemRef = matchedItem
-        if canPreviewCardPlayback, !showsPlayButtonPlaceholder {
-          showsPlayButtonPlaceholder = true
-        }
-      } else {
-        try apiService.validateSessionSnapshot(snapshot)
-        itemRef = try await apiService.fetchMediaServerItemRef(media: detail, sourceSeason: sourceLookupSeason)
+      (itemRef, cardHit) = try await lookupLibraryItem(lookup, offersPlayback: offersPlayback, snapshot: snapshot)
+      if cardHit != nil, canPreviewCardPlayback, !showsPlayButtonPlaceholder {
+        showsPlayButtonPlaceholder = true
       }
     } catch is CancellationError {
       return
@@ -2411,7 +2474,7 @@ class MediaDetailViewModel: ObservableObject {
       return
     }
     guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) else { return }
-    setMovieLibraryPresence(itemRef != nil || isConfirmedLibraryCard)
+    recordMovieLibraryItem(itemRef)
     let coordinator = apiService.sessionScope.playbackCoordinator
     let catalog = cardHit?.catalog ?? favoriteCatalog ?? coordinator.favoriteCatalog
     let needsCatalog = catalog == nil && needsFavoriteLookup && itemRef?.server != nil
@@ -2581,21 +2644,28 @@ class MediaDetailViewModel: ObservableObject {
         }
         return
       }
-      let target = try await coordinator.locateLibraryItem(libraryRef, expected: expected, catalog: catalog)
+      var rejected = false
+      let target = try await coordinator.locateLibraryItem(
+        libraryRef, expected: expected, catalog: catalog, onRejected: { rejected = true })
       guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) else { return }
-      if target == nil, let cardHit {
+      let missing = target == nil && (detail.type != "电影" || rejected)
+      if missing, let cardHit {
         let replacement = await refreshMissingCardItem(cardHit)
         guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) else { return }
-        setMovieLibraryPresence(replacement != nil)
+        if let replacement { recordMovieLibraryItem(replacement) }
+        else { rejectMovieLibraryItem(libraryRef) }
         updateLibraryFavorite(replacement, catalog: cardHit.catalog)
         await publishPlaybackTarget(replacement, snapshot: snapshot)
         return
       }
-      if case .libraryItem(let id, _, let owner, let origin) = target,
-        id != libraryRef.itemID || owner != libraryRef.server {
-        acceptLibraryReplacement(MediaServerItemRef(itemID: id, server: owner, origin: origin))
-      } else if target == nil, let owner = libraryRef.server, catalog.playableServer(named: owner) != nil {
-        acceptLibraryReplacement(nil)
+      if let replacement = target?.libraryItemRef,
+        replacement.itemID != libraryRef.itemID || replacement.server != libraryRef.server {
+        acceptLibraryReplacement(replacement)
+      } else if missing {
+        rejectMovieLibraryItem(libraryRef)
+        if let owner = libraryRef.server, catalog.playableServer(named: owner) != nil {
+          acceptLibraryReplacement(nil)
+        }
       }
       installPlaybackTarget(target)
       if let target { startWatchProgressLoad(target, cardHit: cardHit) }
@@ -2683,6 +2753,7 @@ class MediaDetailViewModel: ObservableObject {
       guard let self else { return nil }
       let snapshot = self.apiService.sessionSnapshot()
       // nil 仅代表媒体服务器已确认没有匹配条目。网络或进度读取失败仍保留原目标。
+      var rejectedMovie: MediaServerItemRef?
       @MainActor func read(_ current: PlaybackTarget, locating: Bool) async -> PlaybackTarget? {
         switch self.detail.type {
         case "电视剧":
@@ -2691,13 +2762,16 @@ class MediaDetailViewModel: ObservableObject {
             refreshingVisibleProgress: refreshingVisibleProgress)
         case "电影":
           let resume = refreshingVisibleProgress && self.movieWatchState?.resumes == true ? self.moviePlayDecision?.target.movieFile : nil
-          return await self.loadMovieProgress(current, locating: locating, loadID: id, resuming: resume, verifying: cardHit != nil)
+          return await self.loadMovieProgress(current, locating: locating, loadID: id, resuming: resume, verifying: cardHit != nil) {
+            rejectedMovie = current.libraryItemRef
+          }
         default: return current
         }
       }
       var resolved = await read(target, locating: locating)
       // 与首屏共用同一次进度读取。快速按下播放也会等到替换后的目标，补查结果不再触发补查。
-      if resolved == nil, let cardHit, self.seriesProgressLoadID == id, !Task.isCancelled,
+      if resolved == nil, self.detail.type != "电影" || rejectedMovie != nil,
+        let cardHit, self.seriesProgressLoadID == id, !Task.isCancelled,
         self.apiService.isSessionUnchanged(from: snapshot) {
         let replacement = await self.refreshMissingCardItem(cardHit)
         guard !Task.isCancelled, self.seriesProgressLoadID == id, !self.isPopped,
@@ -2708,6 +2782,8 @@ class MediaDetailViewModel: ObservableObject {
         let ref = replacement?.bound(in: cardHit.catalog)
         if self.detail.type == "电视剧" { self.episodePlayback = EpisodePlaybackSource(libraryItem: ref) }
         if let ref {
+          rejectedMovie = nil
+          self.recordMovieLibraryItem(ref)
           let next = PlaybackTarget.libraryItem(
             itemID: ref.itemID, expected: LibraryItemExpectation(media: self.detail), owner: ref.server, origin: ref.origin)
           if self.inAppPlaybackTarget != nil { self.installPlaybackTarget(next) }
@@ -2716,9 +2792,12 @@ class MediaDetailViewModel: ObservableObject {
       }
       guard self.seriesProgressLoadID == id else { return nil }
       self.seriesProgressLoadID = nil
+      if let rejectedMovie, !Task.isCancelled, self.apiService.isSessionUnchanged(from: snapshot) {
+        self.rejectMovieLibraryItem(rejectedMovie)
+      }
       if resolved == nil && (locating || cardHit != nil) {
         if !Task.isCancelled && self.apiService.isSessionUnchanged(from: snapshot) {
-          self.acceptLibraryReplacement(nil)
+          if self.detail.type != "电影" || rejectedMovie != nil { self.acceptLibraryReplacement(nil) }
           self.installPlaybackTarget(nil)
         }
         return nil
@@ -2753,7 +2832,8 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   private func loadMovieProgress(
-    _ target: PlaybackTarget, locating: Bool, loadID: UUID, resuming: MovieFileTarget?, verifying: Bool
+    _ target: PlaybackTarget, locating: Bool, loadID: UUID, resuming: MovieFileTarget?, verifying: Bool,
+    onRejected: () -> Void
   ) async -> PlaybackTarget? {
     let snapshot = apiService.sessionSnapshot()
     let coordinator = apiService.sessionScope.playbackCoordinator
@@ -2770,7 +2850,7 @@ class MediaDetailViewModel: ObservableObject {
       self.movieDiscSearchTarget = ref.map {
         .libraryItem(itemID: $0.itemID, expected: LibraryItemExpectation(media: self.detail), owner: $0.server, origin: $0.origin)
       }
-    }, onAvailability: { [weak self] availability in
+    }, onRejected: onRejected, onAvailability: { [weak self] availability in
       guard let self, isCurrent(), locating || verifying else { return }
       switch availability {
       case .available, .retryable:
@@ -2797,6 +2877,7 @@ class MediaDetailViewModel: ObservableObject {
       return true
     })
     if isCurrent(), decision != nil || movieDiscSearchTarget != nil {
+      if movieLibraryItem == nil { movieLibraryItem = target.libraryItemRef }
       setMovieLibraryPresence(true)
     }
     if missing { return nil }
@@ -3383,12 +3464,35 @@ class MediaDetailViewModel: ObservableObject {
 
   /// 取消订阅状态标记
   @Published var isUnsubscribing = false
+  private var headerSubscriptionTask: Task<Void, Never>?
+
+  /// 查重和准备取消确认共用一次按下。同步占用，避免连续按下分别打开两个表单。
+  func startHeaderSubscription(_ action: @escaping @MainActor () async -> Void) -> Task<Void, Never>? {
+    guard !isPopped, !isUnsubscribing, headerSubscriptionTask == nil else { return nil }
+    let task = Task { @MainActor in
+      defer { self.headerSubscriptionTask = nil }
+      guard !Task.isCancelled else { return }
+      await action()
+    }
+    headerSubscriptionTask = task
+    return task
+  }
+
   /// 上一次取消订阅失败的具体原因。跳转被拒绝时要让用户去改服务器地址或反向代理，
   /// 不能只给一句通用失败提示；其余错误保持通用提示。
   @Published private(set) var unsubscribeFailureMessage: String?
 
   /// 预加载任务引用（由 View 注入，共享识别结果和订阅状态）
-  var preloadTask: MediaPreloadTask?
+  var preloadTask: MediaPreloadTask? {
+    didSet {
+      // 首次查到未订阅由详情本身查库。轮询、通知、手动取消都可能结束已有订阅。
+      subscriptionObservation = preloadTask?.$isSubscribed
+        .compactMap { $0 }.removeDuplicates().dropFirst()
+        .sink { [weak self] subscribed in
+          if !subscribed { self?.refreshMovieLibraryForSubscription() }
+        }
+    }
+  }
   /// 从首页「最近添加」打开时那张卡在媒体服务器上的条目（见 `MediaInfo.libraryItemHint`）：入库查询查不到时用它播放。
   /// 只保留能核对归属的服务器条目编号。
   var libraryItemHint: MediaServerItemRef?
@@ -3401,7 +3505,7 @@ class MediaDetailViewModel: ObservableObject {
 
   /// 仅替换查库中被明确否定的编号。播放首选、续播点和服务器响应顺序不决定收藏归属。
   private func acceptLibraryReplacement(_ item: MediaServerItemRef?) {
-    setMovieLibraryPresence(item != nil || movieDiscSearchTarget != nil)
+    if let item { recordMovieLibraryItem(item) }
     guard needsFavoriteLookup, routeMedia.libraryCardServer == nil else { return }
     updateLibraryFavorite(item, catalog: apiService.sessionScope.playbackCoordinator.favoriteCatalog)
   }

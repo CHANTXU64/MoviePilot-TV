@@ -33458,6 +33458,94 @@ extension PlaybackCoordinatorTests {
     }
   }
 
+  func testMovieOutsidePlaybackCatalogKeepsUpgradeAndCardCache() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let detail = MediaInfo(tmdb_id: 100, source: "themoviedb", title: "电影", type: "电影")
+    let key = try XCTUnwrap(MediaStatusQuery(detail))
+    let first = Self.embyServer(name: "甲", host: Self.lan)
+    let second = Self.embyServer(name: "乙", host: Self.wan)
+    for (servers, cached, owner) in [
+      ([first], true, "plex"), ([first, second], false, "plex"), ([first, second], true, "plex"),
+      ([first, second], false, "")
+    ] {
+      PlaybackURLProtocol.stub.reset()
+      let (coordinator, api, _) = mpPlayback(servers: servers + [Self.plexServer], version: "v3.3.1")
+      PlaybackURLProtocol.stub.configure {
+        $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
+        $0.mediaDetails["/api/v1/media/status"] = #"[{"item_id":"42","server":"plex"}]"#
+        $0.mediaServerExists = #"{"success":true,"data":{"item":{"id":"42","server":"\#(owner)"}}}"#
+      }
+      if cached { _ = try await api.mediaCardStatus(for: key) }
+      let model = MediaDetailViewModel(detail: detail, apiService: api, allowsLibraryJump: false)
+      defer { model.cancelForPop() }
+      model.applyFullDetail(detail)
+      await model.waitForMediaServerCheckForTesting()
+      await model.waitForSeriesProgressForTesting()
+      let catalog = try await coordinator.playbackServerCatalog()
+      XCTAssertEqual(catalog.playable.count, servers.count)
+      XCTAssertNil(catalog.playableServer(named: "plex"))
+      XCTAssertNil(model.inAppPlaybackTarget)
+      XCTAssertTrue(model.offersMovieUpgrade)
+      XCTAssertEqual(model.buildSubscribeRequest().addRequest.best_version, 1)
+      if cached {
+        XCTAssertEqual(api.sessionScope.mediaCardStatuses.cachedValue(for: key)?.item?.server, "plex")
+        XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/mediaserver/exists") })
+      }
+    }
+  }
+
+  func testSingleMovieLookupWithdrawsUpgradeOnlyOnConfirmedDeletion() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let detail = MediaInfo(tmdb_id: 100, source: "themoviedb", title: "电影", type: "电影")
+    for status in [404, 503, 200] {
+      PlaybackURLProtocol.stub.reset()
+      let (_, api, _) = mpPlayback(version: "v3.4.0")
+      PlaybackURLProtocol.stub.configure {
+        $0.mediaServerExists = #"{"success":true,"data":{"item":{"id":"42","server":"mp"}}}"#
+        $0.browseStatus["mp|detail|42"] = status
+      }
+      let model = MediaDetailViewModel(detail: detail, apiService: api, allowsLibraryJump: false)
+      defer { model.cancelForPop() }
+      model.applyFullDetail(detail)
+      await model.waitForMediaServerCheckForTesting()
+      await model.waitForSeriesProgressForTesting()
+      XCTAssertTrue(mpReads.contains { mpQuery($0)["itemid"] == "42" })
+      XCTAssertNotNil(model.inAppPlaybackTarget, "保留单服重试入口")
+      XCTAssertEqual(model.offersMovieUpgrade, status != 404)
+      XCTAssertEqual(model.buildSubscribeRequest().addRequest.best_version, status == 404 ? nil : 1)
+      if status == 404 {
+        await model.refreshMovieLibraryForSubscription()?.value
+        XCTAssertFalse(model.offersMovieUpgrade, "回前台不能用同步表的同一旧编号恢复洗版")
+        PlaybackURLProtocol.stub.configure {
+          $0.mediaServerExists = #"{"success":true,"data":{"item":{"id":"43","server":"mp"}}}"#
+        }
+        await model.refreshMovieLibraryForSubscription()?.value
+        XCTAssertEqual(model.buildSubscribeRequest().addRequest.best_version, 1, "重新入库的新编号仍然有效")
+      }
+    }
+  }
+
+  func testConfirmedMovieOnAnotherServerSurvivesRejectedLookup() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (_, api, _) = mpPlayback(servers: [Self.mpLibrary, Self.plexServer], version: "v3.4.0")
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServerExists = #"{"success":true,"data":{"item":{"id":"42","server":"mp"}}}"#
+      $0.browseStatus["mp|detail|42"] = 404
+    }
+    let detail = MediaInfo(tmdb_id: 100, source: "themoviedb", title: "电影", type: "电影")
+    let card = LibraryJumpSnapshot(
+      server: "plex", serverType: .plex, itemID: "42", appLink: nil, isConfirmedByNavigation: true)
+    let model = MediaDetailViewModel(
+      detail: detail, apiService: api, libraryJumpSnapshot: card, allowsLibraryJump: false)
+    defer { model.cancelForPop() }
+    model.applyFullDetail(detail)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertTrue(mpReads.contains { mpQuery($0)["server"] == "mp" })
+    XCTAssertFalse(mpReads.contains { mpQuery($0)["server"] == "plex" })
+    XCTAssertTrue(model.offersMovieUpgrade)
+    XCTAssertEqual(model.buildSubscribeRequest().addRequest.best_version, 1)
+  }
+
   func testRejectedMovieCardWithoutReplacementWithdrawsUpgrade() async throws {
     enableInAppPlaybackPreferenceForTest()
     let (_, api, _) = mpPlayback(version: "v3.4.0")
