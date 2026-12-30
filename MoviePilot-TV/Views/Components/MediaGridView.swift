@@ -267,6 +267,28 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
     PosterCardFocus.extraTopClearance(forImageSize: MediaCard.defaultPosterSize, existingInset: 20)
   }
 
+  private func continuationFooter(_ load: @escaping () -> Void) -> some View {
+    VStack(spacing: 12) {
+      if hasError && !isLoadingMore {
+        Text(failureReason ?? "加载更多内容失败，请重试。")
+          .font(.body)
+          .foregroundStyle(.secondary)
+      }
+      Button {
+        guard !isLoadingMore else { return }
+        if hasError { onRetry() } else { load() }
+      } label: {
+        HStack(spacing: 12) {
+          if isLoadingMore { ProgressView().controlSize(.small) }
+          Text(isLoadingMore ? "正在加载" : hasError ? "重试" : "继续加载")
+        }
+      }
+    }
+    .frame(maxWidth: .infinity, minHeight: 120)
+    .padding(.bottom, 20)
+    .focusSection()
+  }
+
   var body: some View {
     let currentItemIDs = items.map(\.id)
     let retainedItemCount = domRetention.retainedItemCount(
@@ -283,7 +305,7 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
           EmptyView()
         } else if items.isEmpty {
           if let onContinueLoading {
-            Button("继续加载", action: onContinueLoading).focusSection()
+            continuationFooter(onContinueLoading)
           } else if hasError {
             // 首屏加载失败没有卡片可触底，「加载更多」那条自动重试路径到不了这里。
             VStack(spacing: 12) {
@@ -345,7 +367,7 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
           .padding(.bottom, 20)
 
           if let onContinueLoading, retainedItemCount == items.count {
-            Button("继续加载", action: onContinueLoading).focusSection()
+            continuationFooter(onContinueLoading)
           } else {
             GridLastRowRedirector(
               focusedItemID: $focusedItemID,
@@ -355,7 +377,7 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
           }
 
           // 加载更多指示器
-          if isLoadingMore && retainedItemCount == items.count {
+          if isLoadingMore && onContinueLoading == nil && retainedItemCount == items.count {
             ListLoadingFooter()
           }
         }

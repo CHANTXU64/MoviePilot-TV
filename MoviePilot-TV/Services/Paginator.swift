@@ -518,8 +518,8 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     let currentGeneration = generation
     lastLoadWasCancelled = false
     isLoading = true
-    needsContinuation = false
-    if page == 1 {
+    // 手动续载在本轮有进展或确认到底后才收起，等待、失败和取消都保留原入口。
+    if page == 1 && !needsContinuation {
       isFirstLoading = true
     } else {
       isLoadingMore = true
@@ -590,7 +590,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
 
         if let more = batch.hasMore {
           hasMore = more
-          if !more { return }
+          if !more { break }
           if !hasNewContent && pagesScannedForNewContent >= maxPagesToScanForNewContent {
             needsContinuation = true
             return
@@ -620,6 +620,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
       }
     }
 
+    if currentError == nil && needsContinuation { needsContinuation = false }
     if !hasNewContent && currentError == nil {
       // 有 total 时累计条数与空批次已在循环内判终；这里只剩连续重复达到上限一种情况。
       if total == nil {

@@ -92,7 +92,7 @@
 ### 媒体服务器流式播放与搜索
 
 - 来源：MoviePilot Backend `v3.2.7` 新增 `POST /mediaserver/stream-ticket`、`GET /mediaserver/search`、`GET /mediaserver/stream-info`、`POST /mediaserver/stream-info/music`、`GET /mediaserver/stream`、`/stream-subtitle`、`/stream-lyrics` 与 `/mediaserver/episodes*`；`v3.2.8` 的原生流改为优先代理媒体服务器上游，并新增 `GET /mediaserver/episode-metadata`（Web 媒体库搜索的选集弹层使用）；`v3.2.10` 又新增 `GET /mediaserver/browse`、`/filters`、`/detail`、`/seasons`、`/season-episodes` 和 `POST /mediaserver/progress`，并扩展 `/mediaserver/search` 的媒体类型、服务器和媒体库过滤；`v3.2.13` 给 `stream-info` 增加无凭据 STRM 直链 `strm_url` 和媒体源 `direct_url`；`v3.2.14` 新增 `/mediaserver/account-bindings`，`stream-info` 增加播放路由、播放会话和进度同步字段，`/stream` 接受 HEAD，`/progress` 增加会话事件；`v3.3.6`（`89749914e`）新增 `GET /mediaserver/browse/index` 全库名称首字母索引，并给 `MediaServerBrowsePage` 增加可选 `next_start_index`。
-- 当前判断：TV 已有分库浏览、服务器详情读取、经 MoviePilot 取流和部分服务器的进度上报。普通账号和管理员的可用路径见 README。分库按名称排序时已支持首字母跳转。仍可评估跨库搜索。
+- 当前判断：TV 已有分库浏览、服务器详情读取、经 MoviePilot 取流和部分服务器的进度上报。普通账号和管理员的可用路径见 README。分库按名称排序时可选择起始字母并按当前顺序往后浏览。仍可评估跨库搜索。
 - 可评估方向：
   - 可评估通过 `/mediaserver/search` 跨服务器搜索，保留服务器名和条目 ID；跨库搜索选集时再核对 `episode-metadata` 和已有集号映射。
   - 仅当 `>= v3.2.10` 时使用扩展的类型、服务器和分库过滤。低版本没有这些过滤参数，不能把部分匹配当作全库唯一结果。

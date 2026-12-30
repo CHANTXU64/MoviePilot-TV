@@ -212,6 +212,7 @@ nonisolated struct MediaServerBrowseItem: Decodable, Equatable, Sendable {
 /// 名称索引按 MP 的拼音和原始分页位置生成。跳转时还要复核条目编号。
 nonisolated struct MediaLibraryNameIndex: Decodable, Sendable {
   static let minimumVersion = "v3.3.6"
+  static let letters = "#ABCDEFGHIJKLMNOPQRSTUVWXYZ".map(String.init)
 
   struct Entry: Decodable, Identifiable, Sendable, Equatable {
     let letter: String
@@ -231,7 +232,7 @@ nonisolated struct MediaLibraryNameIndex: Decodable, Sendable {
     let rows = try LossyDecodable<Entry>.decodeArray(in: fields, forKey: .entries)
     var seen = Set<String>()
     entries = rows.filter { entry in
-      entry.letter.utf8.count == 1 && "#ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(entry.letter)
+      Self.letters.contains(entry.letter)
         && entry.itemID.nilIfBlank != nil && entry.offset >= 0 && entry.offset <= Int.max - 100
         && seen.insert(entry.letter).inserted
     }
@@ -272,7 +273,7 @@ nonisolated struct MediaServerFilterOptions: Decodable, Equatable, Sendable {
 }
 
 /// 一个库的排序和筛选，每个库各记一份。搜索词不保存。
-nonisolated struct MediaLibraryBrowseOptions: Codable, Equatable, Sendable {
+nonisolated struct MediaLibraryBrowseOptions: Codable, Hashable, Sendable {
   enum Sort: String, Codable, CaseIterable, Sendable {
     case dateAdded = "date_created"
     case releaseDate = "premiere_date"
@@ -315,7 +316,7 @@ nonisolated struct MediaLibraryBrowseOptions: Codable, Equatable, Sendable {
 }
 
 /// 一次浏览请求。
-nonisolated struct MediaServerBrowseQuery: Equatable, Sendable {
+nonisolated struct MediaServerBrowseQuery: Hashable, Sendable {
   let server: MediaLibraryServer
   let libraryID: String
   /// 合集编号；有值时只取合集里的内容。
