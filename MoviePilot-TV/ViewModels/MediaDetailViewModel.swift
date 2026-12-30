@@ -102,7 +102,11 @@ class MediaDetailViewModel: ObservableObject {
   /// 条目在（或无法确认不在）可在应用内播放的服务器上时，应用内播放的目标。
   @Published private(set) var inAppPlaybackTarget: PlaybackTarget?
   @Published private(set) var movieDiscSearchTarget: PlaybackTarget?
-  @Published private(set) var movieDisc: DiscInventory?
+  @Published private var foundMovieDisc: DiscInventory?
+  /// 电影在本人媒体库里的条目，包括只有蓝光原盘的。
+  var movieServerTarget: PlaybackTarget? { moviePlayDecision?.target ?? inAppPlaybackTarget ?? movieDiscSearchTarget }
+  /// 借用管理员登录读盘时，只播放本人媒体库里看得到的电影。
+  var movieDisc: DiscInventory? { apiService.canReadLocalDisc || movieServerTarget != nil ? foundMovieDisc : nil }
   var displayedPlaybackTarget: PlaybackTarget? { inAppPlaybackTarget ?? movieDisc?.target() }
   /// 电视剧集列表的按集播放和试看，应用内播放可用时才有；这部剧不在媒体库里时也有（每集都可以试看）。
   /// 入库查询结束后才给出，集列表据此查每集能不能播，不会在还不知道入库条目时先把每集都当成不在库。
@@ -624,7 +628,7 @@ class MediaDetailViewModel: ObservableObject {
       episodePlayback = nil
       inAppPlaybackTarget = nil
       movieDiscSearchTarget = nil
-      movieDisc = nil
+      foundMovieDisc = nil
       endPlayButtonPlaceholder()
       seriesPlayAction = nil
       moviePlayDecision = nil
@@ -654,7 +658,7 @@ class MediaDetailViewModel: ObservableObject {
 
   func refreshMovieDiscs() {
     guard hasAppliedFullDetail, detail.type == "电影", apiService.isValid else { return }
-    movieDisc = apiService.sessionScope.playbackCoordinator.cachedDiscs(for: detail)
+    foundMovieDisc = apiService.sessionScope.playbackCoordinator.cachedDiscs(for: detail)
   }
 
   private func startMediaServerExistsCheck(_ lookup: LibraryLookup = .fresh) {

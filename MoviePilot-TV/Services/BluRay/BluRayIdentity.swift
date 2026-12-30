@@ -304,11 +304,14 @@ nonisolated enum DiscError: LocalizedError, Equatable, Sendable {
   case unavailable, missing, incompleteSearch, scope, mapping, memory, changed, malformed, budget, invalidTitle, cuts
   case range, downloadRejected, interrupted, http(Int), fileMismatch(Int)
   case probeLimit, probeTimeout, playbackDenied
+  /// 本机管理员登录暂时不能用，附上原因和办法。
+  case adminLogin(String)
   var errorDescription: String? {
     switch self {
     case .playbackDenied: "媒体服务器拒绝播放，请检查当前用户的播放权限"
     case .probeLimit: "蓝光标题探测超出读取上限"
     case .probeTimeout: "蓝光标题探测超时，请检查连接后重试"
+    case .adminLogin(let reason): reason
     case .unavailable: "当前账号没有可用的 MoviePilot 本地读盘权限"
     case .incompleteSearch: "只完成了部分查找，未找到可核实的原盘，请检查媒体库目录和整理记录"
     case .missing: "未找到对应的完整蓝光原盘，请检查本地媒体库挂载和整理记录"

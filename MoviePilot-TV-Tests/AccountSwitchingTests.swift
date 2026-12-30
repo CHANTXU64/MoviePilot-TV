@@ -67,10 +67,10 @@ final class AccountSwitchingTests: XCTestCase {
   private func login(_ manager: SessionManager, id: Int, base: String? = nil,
     owner: String? = "a", name: String = "same", avatar: String? = nil,
     source: SessionManager.SessionUpdate = .login, administrator: Bool = false,
-    backendVersion: String = "v3.3.5") throws -> StoredAccount {
+    backendVersion: String = "v3.3.5", permissions: [String: Bool] = ["discovery": true, "search": true]) throws -> StoredAccount {
     let token = "token-\(id)"
     let user = Token(access_token: token, token_type: "bearer", super_user: FlexibleBool(id == 1 || administrator),
-      permissions: ["discovery": true, "search": true], user_id: id, user_name: name, avatar: avatar)
+      permissions: permissions, user_id: id, user_name: name, avatar: avatar)
     manager.replaceSession(baseURL: base ?? server, token: token, currentUser: user, username: name,
       password: "pw-\(id)", persist: true, verifiedPermissions: true, source: source,
       check: AccountCheck(owner: owner.map { .owner(String(repeating: $0, count: 32)) } ?? .unavailable,
@@ -2888,11 +2888,12 @@ extension AccountSwitchingTests {
   }
 
   private func memberPlayback(
-    _ manager: SessionManager, secondServer: Bool = false, prepareAdmin: ((APIService) throws -> Void)? = nil
+    _ manager: SessionManager, secondServer: Bool = false,
+    permissions: [String: Bool] = ["discovery": true, "search": true], prepareAdmin: ((APIService) throws -> Void)? = nil
   ) async throws -> (PlaybackCoordinator, PlaybackServer, EmbyServerConnection) {
     try login(manager, id: 1)
     try prepareAdmin?(manager.current)
-    try login(manager, id: 2, name: "viewer")
+    try login(manager, id: 2, name: "viewer", permissions: permissions)
     let session = await familySession(secondServer: secondServer)
     let api = manager.current
     api.makePlaybackCoordinatorForTesting = { PlaybackCoordinator(apiService: $0, mediaServerSession: session) }
@@ -3067,7 +3068,7 @@ extension AccountSwitchingTests {
     XCTAssertEqual(writes.count, 2)
   }
 
-  func testMemberDiscRechecksSupplementedHistoryTitleForRememberedMKV() async throws {
+  func testMemberDiscReopensRememberedFolderWithoutQueryingHistoryAgain() async throws {
     let manager = launch()
     defer { manager.current.invalidate() }
     let secret = Data(repeating: 2, count: 32)
@@ -3081,7 +3082,7 @@ extension AccountSwitchingTests {
     await stub.respond("/Users/personal/Items/42", json: #"{"Id":"42","Name":"Film","Type":"Movie","ProviderIds":{"Tmdb":"42"}}"#)
     await stub.respond("/Items/42/PlaybackInfo", json: #"{"MediaSources":[{"Id":"file","Name":"DISC2","Container":"mkv","Protocol":"File"}]}"#)
     await stub.respond("/storage/directories", json: #"[{"library_storage":"local","library_path":"/data/movies"}]"#)
-    await stub.respond("/storage/agent/list", status: 403)
+    await stub.respond("/storage/list", status: 403)
     await stub.respond("/history/transfer", json: #"""
       {"success":true,"data":{"list":[{"status":true,"type":"电影","media_source":"themoviedb","media_id":42,
         "dest_storage":"local","dest":"/data/movies/Other/DISC2/"}],"total":1}}
@@ -3095,8 +3096,8 @@ extension AccountSwitchingTests {
       instance: connection.serverID.map { LibraryRecognitionHistory.digest([$0]) },
       owner: LibraryRecognitionHistory.digest(["direct", connection.reportingIdentity.userID]))
     var saved = DiscMemory(key: key, ids: ["tmdb": "42"], location: DiscMemory.digest([root.value]), fingerprint: Data())
+    // 旧版本给普通用户记的锚点，不能让已经记住的盘失效。
     saved.nfo = .history
-    saved.historyTitle = "Other"
     let profile = LibraryRecognitionHistory.digest([try XCTUnwrap(api.discAccount), try XCTUnwrap(admin)])
     try saved.seal(root, secret: secret, profile: profile, edition: DiscMemory.editionKey(for: version.source, additionalIDs: [:]))
     XCTAssertTrue(api.accountData.save([saved], for: .bluRayMemory))
@@ -3104,8 +3105,8 @@ extension AccountSwitchingTests {
       explicit: false, pickerHost: .player, expected: nil)
     XCTAssertNil(result)
     let queries = await stub.queries("/history/transfer")
-    XCTAssertEqual(queries.compactMap { $0["title"] }, ["Other*", "Other"])
-    let reads = await stub.calls(under: "/storage/agent/list")
+    XCTAssertTrue(queries.isEmpty)
+    let reads = await stub.calls(under: "/storage/list")
     XCTAssertFalse(reads.isEmpty)
     XCTAssertNil(app.discPicker.request)
   }
@@ -3182,6 +3183,7 @@ extension AccountSwitchingTests {
       await stub.respond("/mediaserver/detail", json:
         #"{"success":true,"data":{"item_id":"42","title":"Film","item_type":"Movie","tmdb_id":"42","media_sources":[{"id":"one","container":"bluray"}]}}"#)
       await stub.respond("/storage/directories", json: "[]")
+      await stub.respond("/history/transfer", json: #"{"success":true,"data":{"list":[],"total":0}}"#)
       await stub.holdNext("/user/current")
       if inFlight { proxy.resume() }
       app.findDisc(for: .serverItem(serverName: "Living", itemID: "42"))
@@ -3195,8 +3197,41 @@ extension AccountSwitchingTests {
       let probes = await stub.calls(under: "/user/current")
       XCTAssertEqual(probes.count, 2)
       let reads = await stub.calls(under: "/storage/directories")
-      XCTAssertEqual(reads.count, 1, "管理员恢复后应继续本次找盘")
+      XCTAssertFalse(reads.isEmpty, "管理员恢复后应继续本次找盘")
     }
+  }
+
+  func testMemberMovieDiscSearchRetriesUnavailableAdministrator() async throws {
+    let manager = launch()
+    defer { manager.current.invalidate() }
+    try login(manager, id: 1)
+    try login(manager, id: 2)
+    let session = await familySession()
+    let api = manager.current
+    api.makePlaybackCoordinatorForTesting = {
+      PlaybackCoordinator(apiService: $0, mediaServerSession: session, isEnabledInSettings: { true })
+    }
+    let app = api.sessionScope.playbackCoordinator
+    let proxy = try XCTUnwrap(api.adminSessionProxy)
+    let movie = MediaInfo(tmdb_id: 42, title: "Film", type: "电影")
+    func search() async -> DiscError? {
+      do { _ = try await app.searchDiscs(for: movie) } catch { return error as? DiscError }
+      return nil
+    }
+    await stub.respond("/storage/directories", json: "[]")
+    await stub.respond("/history/transfer", json: #"{"success":true,"data":{"list":[],"total":0}}"#)
+    await stub.respond("/user/current", status: 503)
+    await proxy.prepare()
+    XCTAssertEqual(proxy.status, .unavailable)
+    XCTAssertTrue(api.canOfferDiscSearch)
+    let offline = await search()
+    XCTAssertEqual(offline, .adminLogin("暂时无法核实本机管理员登录，请稍后再试"), "说明是管理员登录的问题")
+    let probes = await stub.calls(under: "/user/current")
+    XCTAssertEqual(probes.count, 2, "主动查找要重新核实一次")
+    await stub.respond("/user/current", json: #"{"id":1,"name":"same","is_superuser":true}"#)
+    let recovered = await search()
+    XCTAssertEqual(recovered, .missing, "管理员恢复后照常查找")
+    XCTAssertTrue(proxy.isReady)
   }
 
   private func playableMemberDisc(_ manager: SessionManager, stream: Data? = nil) async throws -> BluRayDisc {
@@ -3405,24 +3440,24 @@ extension AccountSwitchingTests {
     XCTAssertNil(directory.failure.error)
     XCTAssertEqual(bytes, data)
     let requests = await stub.calls(under: "/storage/").dropFirst(start)
-    XCTAssertEqual(requests.filter { $0.hasSuffix("/directories") }.count, 1)
-    XCTAssertEqual(requests.filter { $0.hasSuffix("/agent/list") }.count, 1)
+    XCTAssertEqual(requests.filter { $0.hasSuffix("/directories") }.count, 0)
+    XCTAssertEqual(requests.filter { $0.hasSuffix("/storage/list") }.count, 1)
     XCTAssertEqual(requests.filter { $0.hasSuffix("/download") }.count, 2)
     let ifRange = await stub.header(named: "If-Range", forPath: "/api/v1/storage/download")
     let range = await stub.header(named: "Range", forPath: "/api/v1/storage/download")
     XCTAssertEqual(ifRange, "\"disc-1\"")
     XCTAssertEqual(range, "bytes=8388608-")
-    // 跳回已退窗的位置。媒体库已移除时必须终止，不能再发起视频请求。
+    // 跳回已退窗的位置要重新核对文件。和管理员自己播放一样，媒体库目录改了不影响正在播的盘。
     await stub.respond("/storage/directories", json: "[]")
     let count = await Task.detached {
       var byte: UInt8 = 0
       _ = reader.seek(offset: 0, whence: SEEK_SET)
       return reader.read(&byte, size: 1)
     }.value
-    XCTAssertEqual(count, -1)
-    XCTAssertTrue(disc.revoked)
+    XCTAssertEqual(count, 1)
+    XCTAssertFalse(disc.revoked)
     let last = await stub.calls(under: "/storage/").dropFirst(start + requests.count)
-    XCTAssertEqual(Array(last), ["GET /api/v1/storage/directories"])
+    XCTAssertEqual(Array(last), ["POST /api/v1/storage/list", "POST /api/v1/storage/download"])
   }
 
   func testMemberDiscVersionRefreshFailurePreservesAuthorizedReaderButNotNewAccess() async throws {
@@ -3551,7 +3586,7 @@ extension AccountSwitchingTests {
     let other = try XCTUnwrap(season.child("DISC2"))
     let bdmv = try await stubMemberDisc(root)
     await stub.respond("/storage/directories", json: #"[{"library_storage":"local","library_path":"/data/shows"}]"#)
-    await stub.respond("/storage/agent/list", status: 403)
+    await stub.respond("/storage/list", status: 403)
     let provider = tvdbOnly ? #"{"Tvdb":"321"}"# : #"{"Tmdb":"100"}"#
     await stub.respond("/Users/personal/Items/s1", json:
       #"{"Id":"s1","Name":"Example","Type":"Series","PremiereDate":"2016-04-01","ProviderIds":\#(provider)}"#)
@@ -3598,8 +3633,6 @@ extension AccountSwitchingTests {
       XCTAssertEqual(paths.contains { $0.hasPrefix(bdmv.value + "/") && $0 != bdmv.value + "/" }, shouldRead, "metadata=\(metadata ?? "-"), paths=\(paths)")
       XCTAssertFalse(paths.contains { $0.hasPrefix(other.value) || $0 == movie.path || $0 == "/data/shows/" })
     }
-    let unverified = await stub.calls(under: "/storage/list")
-    XCTAssertTrue(unverified.isEmpty)
     XCTAssertNil(app.discPicker.request)
   }
 
@@ -3620,7 +3653,7 @@ extension AccountSwitchingTests {
     await stub.respond("/Items/42/PlaybackInfo", json: sources)
     await stub.respond("/storage/directories", json: #"[{"library_storage":"local","library_path":"/data/movies"}]"#)
     await stub.respond("/history/transfer", json: #"{"success":true,"data":{"list":[],"total":0}}"#)
-    await stub.respond("/storage/agent/list", status: 403)
+    await stub.respond("/storage/list", status: 403)
     let fresh = try await connection.item(id: "42", timeout: nil)
     let item = try XCTUnwrap(fresh)
     let versions = try await connection.playbackVersions(for: item, isPlayback: true)
@@ -3735,8 +3768,6 @@ extension AccountSwitchingTests {
     try await readMemberDisc(disc)
     let paths = await stub.discRequests
     XCTAssertTrue(paths.contains(root.value + "/BDMV/PLAYLIST/"))
-    let bypass = await stub.calls(under: "/storage/list")
-    XCTAssertTrue(bypass.isEmpty)
   }
 
   func testMemberDiscManualEpisodeLookupFindsNamedFolderOnlyWhenRequested() async throws {
@@ -3755,7 +3786,7 @@ extension AccountSwitchingTests {
       #"{"MediaSources":[{"Id":"file","Name":"1080p","Container":"mkv","Protocol":"File"}]}"#)
     await stub.respond("/storage/directories", json: #"[{"library_storage":"local","library_path":"/data/shows"}]"#)
     await stub.respond("/history/transfer", json: #"{"success":true,"data":{"list":[],"total":0}}"#)
-    await stub.respond("/storage/agent/list", status: 403)
+    await stub.respond("/storage/list", status: 403)
     try await stub.respondToDiscList("/data/shows/", items: [.directory(show)])
     try await stub.respondToDiscList(show.value + "/", items: [.directory(season)])
     try await stub.respondToDiscList(season.value + "/", items: [.directory(disc)])
@@ -3811,10 +3842,7 @@ extension AccountSwitchingTests {
       XCTAssertNil(inventory)
       app.findDisc(for: target)
     })
-    XCTAssertTrue(search.viaServer)
-    await app.loadDiscHints(for: media)
-    let history = await stub.calls(under: "/history/transfer")
-    XCTAssertTrue(history.isEmpty)
+    XCTAssertFalse(search.viaServer, "电影和管理员一样先查找，再选择播放")
     await stub.respond("/mediaserver/detail", status: 404)
     search.play(nil)
     await app.resolvingTask?.value
@@ -3839,12 +3867,12 @@ extension AccountSwitchingTests {
     let request = try XCTUnwrap(app.discPicker.request, "\(String(describing: app.failure))")
     XCTAssertEqual(request.options.count, 1)
     XCTAssertFalse(request.options.contains { $0.label.contains("/data") })
-    XCTAssertNotEqual(request.input, .localFolder)
+    XCTAssertTrue(request.acceptsFolder)
     let paths = await stub.discRequests
     XCTAssertTrue(paths.contains("/data/movies/"))
     XCTAssertTrue(paths.contains("/data/movies/Film/BDMV/"))
     let detailToken = await stub.header(named: "Authorization", forPath: "/api/v1/mediaserver/detail")
-    let discToken = await stub.header(named: "Authorization", forPath: "/api/v1/storage/agent/list")
+    let discToken = await stub.header(named: "Authorization", forPath: "/api/v1/storage/list")
     XCTAssertEqual(detailToken, "Bearer token-2")
     XCTAssertNotEqual(discToken, detailToken)
     app.discPicker.finish(request.id, cancelled: true)
@@ -3865,7 +3893,8 @@ extension AccountSwitchingTests {
     await stub.respond("/Items/42/PlaybackInfo", json: sources)
     await stub.respond("/storage/directories", json: #"[{"library_storage":"local","library_path":"/data/movies"}]"#)
     await stub.respond("/history/transfer", json: #"{"success":true,"data":{"list":[],"total":0}}"#)
-    await stub.respond("/storage/agent/list", status: 403)
+    await stub.respond("/storage/list", status: 403)
+    try await stub.respondToDiscList("/unused/", items: [])
     let fresh = try await connection.item(id: "42", timeout: nil)
     let item = try XCTUnwrap(fresh)
     let versions = try await connection.playbackVersions(for: item, isPlayback: true)
@@ -3876,14 +3905,13 @@ extension AccountSwitchingTests {
         scope: scope, explicit: false, pickerHost: .player, expected: nil)
       XCTFail("已拒绝的目录不能播放")
     } catch let miss as DiscLookupMiss {
-      XCTAssertEqual(miss.reason, .http(403))
+      XCTAssertEqual(miss.reason, .incompleteSearch)
     }
-    let files = await stub.calls(under: "/storage/agent/list")
-    XCTAssertEqual(files.count, 1, "仅允许自动映射后的本人盘根，不尝试原始挂载路径或枚举整库")
-    let token = await stub.header(named: "Authorization", forPath: "/api/v1/storage/agent/list")
+    let tried = await stub.discRequests
+    XCTAssertTrue(tried.contains("/data/movies/Film/DISC1/"))
+    XCTAssertFalse(tried.contains("/data/movies/"), "普通播放不枚举整库 \(tried)")
+    let token = await stub.header(named: "Authorization", forPath: "/api/v1/storage/list")
     XCTAssertTrue(["Bearer token-1", "Bearer fresh"].contains(token ?? ""))
-    let bypass = await stub.calls(under: "/storage/list")
-    XCTAssertTrue(bypass.isEmpty)
     XCTAssertNil(app.discPicker.request)
     await stub.respond("/storage/directories", json: #"[{"library_storage":"local","library_path":"/data/other"}]"#)
     await stub.respond("/history/transfer", json: #"""
@@ -3901,12 +3929,135 @@ extension AccountSwitchingTests {
     for _ in 0..<150 where app.discPicker.request == nil { try await Task.sleep(for: .milliseconds(5)) }
     let request = try XCTUnwrap(app.discPicker.request)
     XCTAssertEqual(request.options.count, 1)
-    XCTAssertEqual(request.input, .movieName)
+    XCTAssertTrue(request.acceptsFolder)
     app.discPicker.finish(request.id, cancelled: true)
     _ = try? await lookup.value
     let paths = await stub.discRequests
     XCTAssertTrue(paths.contains(candidate.value + "/"))
     XCTAssertFalse(paths.contains { $0.contains("DISC2") || $0 == "/data/other/" })
+  }
+
+  func testMemberUsesAdministratorMappingAndAnyMappedFolderWhateverTheirOwnFileAccess() async throws {
+    let viewer = ["discovery": true, "search": true]
+    for (permissions, lite) in [(viewer, false), (viewer, true), (viewer.merging(["manage": true]) { $1 }, false)] {
+      let manager = launch()
+      defer { manager.current.invalidate() }
+      let (app, server, connection) = try await memberPlayback(manager, permissions: permissions) { admin in
+        // 只有管理员能设映射，目标也可以不在 MP 媒体库目录里。
+        XCTAssertTrue(admin.accountData.save(DiscSettings(account: admin.discAccount,
+          mappings: [.init(server: "Living", source: "/emby", destination: "/nas/films")]), for: .bluRaySettings))
+      }
+      let api = manager.current
+      if lite { api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0", APP_EDITION: "lite") }
+      let ownAccess = permissions["manage"] == true
+      XCTAssertEqual(api.canReadLocalDisc, ownAccess)
+      XCTAssertTrue(api.canOfferDiscSearch, "读盘用的是管理员也在用的接口，Lite 也有")
+      let pool = app.serverPoolForTesting
+      await stub.respond("/Users/personal/Items/42", json: #"{"Id":"42","Name":"Film","Type":"Movie","ProviderIds":{"Tmdb":"42"}}"#)
+      await stub.respond("/Items/42/PlaybackInfo", json:
+        #"{"MediaSources":[{"Id":"one","Name":"Film/Bluray","Container":"bluray","Path":"/emby/Film"}]}"#)
+      await stub.respond("/storage/directories", json: #"[{"library_storage":"local","library_path":"/data/movies"}]"#)
+      try await stubPlayableDisc(XCTUnwrap(DiscPath("/nas/films/Film")))
+      let item = try await connection.item(id: "42", timeout: nil)
+      let versions = try await connection.playbackVersions(for: XCTUnwrap(item), isPlayback: true)
+      let result = try await VerifiedPlaybackTarget.resolve(versions.select(.automatic).version, connection: connection,
+        scope: pool.scope, explicit: false, pickerHost: .player, expected: nil)
+      XCTAssertNotNil(result)
+      XCTAssertNil(app.discPicker.request)
+      for path in ["/api/v1/storage/list", "/api/v1/storage/download"] {
+        let token = await stub.header(named: "Authorization", forPath: path)
+        XCTAssertTrue(["Bearer token-1", "Bearer fresh"].contains(token ?? ""), "\(path) \(token ?? "-")")
+      }
+      // 借用的直连也能记住文件和设首选，按本人的 Emby 用户归属。
+      XCTAssertEqual(pool.memoryUser(on: connection), "personal")
+      XCTAssertNotNil(pool.playbackMemoryOwner(on: connection, destination: server.destination, since: .now))
+      // 管理员移除后，有权限的人退回自己的权限，没有的人不能再读。
+      api.adminSessionProxy?.stop(removed: true)
+      if ownAccess {
+        let usesOwnLogin = try await api.readingDiscs { $0 === api }
+        XCTAssertTrue(usesOwnLogin)
+      } else {
+        do {
+          _ = try await api.readingDiscs { _ in true }
+          XCTFail("没有可用的读盘账号")
+        } catch { XCTAssertEqual(error as? DiscError, .adminLogin("请先在这台 Apple TV 登录同一台 MoviePilot 的管理员账号")) }
+      }
+    }
+  }
+
+  func testMemberReusesFoundMovieDiscOnlyForVisibleItem() async throws {
+    let previous = PlaybackPreferences.moviePilotOnly
+    let defaults = UserDefaults.standard
+    let key = PlaybackPreferences.discSearchModeKey
+    let old = defaults.object(forKey: key)
+    defer {
+      PlaybackPreferences.setMoviePilotOnly(previous)
+      defaults.set(old, forKey: key)
+    }
+    PlaybackPreferences.setMoviePilotOnly(true)
+    defaults.set("automatic", forKey: key)
+    let manager = launch()
+    try login(manager, id: 1)
+    try login(manager, id: 2)
+    let session = await familySession()
+    let api = manager.current
+    defer { api.invalidate() }
+    api.makePlaybackCoordinatorForTesting = {
+      PlaybackCoordinator(apiService: $0, mediaServerSession: session, isEnabledInSettings: { true })
+    }
+    let app = api.sessionScope.playbackCoordinator
+    defer { app.cancelResolving() }
+    let catalog = try await app.playbackServerCatalog()
+    let server = try XCTUnwrap(catalog.playable.first)
+    let media = MediaInfo(tmdb_id: 42, title: "Film", type: "电影")
+    let root = try XCTUnwrap(DiscPath("/data/movies/Film"))
+    await stub.respond("/storage/directories", json: #"[{"library_storage":"local","library_path":"/data/movies"}]"#)
+    await stub.respond("/history/transfer", json: #"""
+      {"success":true,"data":{"list":[{"id":1,"status":true,"type":"电影","media_source":"themoviedb","media_id":42,
+       "title":"Film","dest_storage":"local","dest":"/data/movies/Film/"}],"total":1}}
+      """#)
+    try await stub.respondToDiscList("/data/movies/", items: [.directory(root)])
+    try await stubPlayableDisc(root)
+
+    await app.loadDiscHints(for: media)
+    let historyToken = await stub.header(named: "Authorization", forPath: "/api/v1/history/transfer")
+    XCTAssertTrue(["Bearer token-1", "Bearer fresh"].contains(historyToken ?? ""), historyToken ?? "-")
+    let browsing = await stub.calls(under: "/storage/")
+    XCTAssertTrue(browsing.isEmpty, "浏览时只查整理记录")
+    let hinted = try XCTUnwrap(app.cachedDiscs(for: media))
+    XCTAssertEqual(hinted.entries.map(\.root), [root])
+    XCTAssertNil(DiscSearch(api, media: media, available: hinted, play: { _ in }), "本人看不到的电影不给入口")
+    let search = try XCTUnwrap(DiscSearch(api, media: media, available: hinted, hasServerItem: true, play: { _ in }))
+    XCTAssertEqual(search.available, hinted)
+
+    let found = try await app.searchDiscs(for: media)
+    XCTAssertEqual(found.entries.map(\.root), [root])
+    XCTAssertEqual(app.cachedDiscs(for: media)?.entries.map(\.root), [root], "查找结果要留在本人账号里")
+
+    let target = PlaybackTarget.serverItem(serverName: server.name, itemID: "42", destination: server.destination)
+    let searched = await stub.calls(under: "/storage/").count
+    await stub.respond("/mediaserver/detail", status: 404)
+    app.findDisc(for: target, media: media, inventory: found)
+    await app.resolvingTask?.value
+    app.dismissFailure(try XCTUnwrap(app.failure).id)
+    app.play(try XCTUnwrap(found.target()), media: media)
+    await app.resolvingTask?.value
+    app.dismissFailure(try XCTUnwrap(app.failure).id)
+    let refused = await stub.calls(under: "/storage/").count
+    XCTAssertEqual(refused, searched, "条目看不到时，不能凭找到的盘直接播放")
+
+    await stub.respond("/mediaserver/detail", json: """
+      {"success":true,"data":{"item_id":"42","title":"Film","item_type":"Movie","tmdb_id":"42",
+        "media_sources":[{"id":"one","container":"bluray"}]}}
+      """)
+    app.findDisc(for: target, media: media, inventory: found)
+    for _ in 0..<200 where app.discPicker.request == nil && app.failure == nil && app.session == nil {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertNil(app.failure, app.failure?.message ?? "")
+    let downloads = await stub.calls(under: "/storage/download")
+    XCTAssertFalse(downloads.isEmpty, "看得到的条目直接打开已找到的盘")
+    if let request = app.discPicker.request { app.discPicker.finish(request.id, cancelled: true) }
   }
 
   func testDiscPreparationPausesDelegatedReadsDuringAdminRenewal() async throws {

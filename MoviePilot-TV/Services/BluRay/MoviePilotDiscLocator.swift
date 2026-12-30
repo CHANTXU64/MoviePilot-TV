@@ -28,12 +28,10 @@ nonisolated struct DiscMemory: Codable, Equatable, Sendable {
   var bookmark: Data?
   var originalMapping: Data?
   var nfo: DiscNFOAnchor?
-  var historyTitle: String?
 
   private func context(profile: String, edition: String) -> Data {
     var fields = [profile, key.server, key.type, key.item, key.source, key.instance ?? "", key.owner ?? "",
       location.base64EncodedString(), fingerprint.base64EncodedString(), edition, originalMapping?.base64EncodedString() ?? "", nfo?.rawValue ?? ""]
-    if let historyTitle { fields += ["historyTitle", historyTitle] }
     for id in ids.keys.sorted() { fields += [id, ids[id] ?? ""] }
     return Self.digest(fields)
   }
@@ -242,9 +240,15 @@ final class VerifiedPlaybackTarget {
   }
 
   private func locate(using owner: APIService) async throws -> BluRayDisc {
-    if owner.canReadLocalDisc { return try await MoviePilotDiscLocator.prepare(self, using: owner) }
-    guard owner.canOfferDiscSearch, let proxy = owner.adminSessionProxy else { throw DiscLookupMiss(reason: .unavailable) }
-    return try await proxy.prepareBluRayPlayback(for: self)
+    // 本机有同服管理员登录时一律用管理员的权限、路径映射和整理记录。没有才用本人的读盘权限。
+    if let proxy = owner.adminSessionProxy, proxy.availability != .absent {
+      do { return try await proxy.prepareBluRayPlayback(for: self) }
+      catch let miss as DiscLookupMiss where !proxy.isReady && owner.canReadLocalDisc {
+        Logger.info("[Playback] 本机管理员登录不可用，改用本人权限读盘：\(miss.reason)")
+      }
+    }
+    guard owner.canReadLocalDisc else { throw DiscLookupMiss(reason: .unavailable) }
+    return try await MoviePilotDiscLocator.prepare(self, using: owner)
   }
 
   fileprivate func locateEpisode(using access: DiscAccess, api: APIService) async throws -> BluRayDisc {
@@ -255,7 +259,7 @@ final class VerifiedPlaybackTarget {
       let pinned = access.settings.hasMapping(for: path, server: connection.serverName)
       let paths = [mapped] + (pinned ? [path] : []) + path.remapped(under: libraries).filter { $0 != mapped }
       var valid = [MoviePilotDiscDirectoryLoader]()
-      for root in paths where access.allows(root) && (root == mapped || work != nil) {
+      for root in paths where root == mapped || work != nil {
         if let loader = try? await access.episodeLoader(at: root, target: self, in: libraries, selected: root == mapped) {
           valid.append(loader)
           if root == mapped { break }
@@ -341,7 +345,7 @@ final class VerifiedPlaybackTarget {
     try scope.check()
     guard let ids = item.discMetadata.identities(item.externalIDs),
       expected?.accepts(item, strict: false) != false else { throw DiscError.scope }
-    // 只补媒体库没有返回的来源。代读、自动选盘和记忆资格仍只看本人查到的编号。
+    // 只补媒体库没有返回的来源。自动选盘和记忆资格仍只看本人查到的编号。
     let additional = expected?.externalIDs.filter { ids[$0.key] == nil } ?? [:]
     let target = Self(scope: scope, connection: connection, version: version, item: item,
       ids: ids, additionalIDs: additional, explicit: explicit, pickerHost: pickerHost, memoryKey: key, offersOriginal: offersOriginal)
@@ -354,7 +358,7 @@ final class VerifiedPlaybackTarget {
         try await target.verifySelection(on: item)
       }
       if let inventory {
-        guard explicit, owner.canReadLocalDisc, version.sources.isEmpty, inventory.work.matchesMovie(ids)
+        guard explicit, owner.canOfferDiscSearch, version.sources.isEmpty, inventory.work.matchesMovie(ids)
         else { throw DiscError.changed }
         target.movieInventory = inventory
       }
@@ -454,11 +458,9 @@ struct MoviePilotDiscLocator {
     var suggested = false
     var remembered = false
     var nfo: DiscNFOAnchor?
-    var historyTitle: String?
     var location: Data { DiscMemory.digest([loader.root.value]) }
     var origin: String {
       if remembered { return "已记忆的位置" }
-      if nfo == .history { return "整理记录" }
       if nfo == .named { return "目录同名" }
       if nfo == .tagged { return "目录编号" }
       if nfo == .entered { return suggested ? "目录同名" : "手动核实" }
@@ -490,32 +492,16 @@ struct MoviePilotDiscLocator {
   private let history: APIService?
   private let readerData: AccountDataScope
   private let bookmarkScope: String?
-  private let delegated: Bool
 
   static func prepare(_ target: VerifiedPlaybackTarget, using api: APIService, proxy: AdminSessionProxy? = nil,
     verify: @escaping @MainActor () throws -> Void = {}) async throws -> BluRayDisc {
     guard let owner = target.scope.apiService else { throw CancellationError() }
-    let delegated = proxy != nil
-    let settings = api.canRequestSuperUserEndpoints ? api.verifiedDiscSettings : DiscSettings()
-    var libraries = Set<DiscPath>()
-    if delegated {
-      guard api.canRequestSuperUserEndpoints, !target.edition.conflict,
-        api.baseURL == owner.baseURL else { throw DiscLookupMiss(reason: .unavailable) }
-      let current: [DiscLibrary]
-      do { current = try await api.discLibraries() }
-      catch { throw try DiscLookupMiss.classify(error) }
-      try target.scope.check()
-      try verify()
-      libraries = Set(current.compactMap(\.root))
-      guard !libraries.isEmpty else { throw DiscLookupMiss(reason: .unavailable) }
-    }
     let access = DiscAccess(api: api, owner: owner, target: target, proxy: proxy,
-      libraries: libraries, settings: settings, verify: verify)
+      settings: api.verifiedDiscSettings, verify: verify)
     let disc: BluRayDisc
     if target.item.kind == .episode {
       disc = try await target.locateEpisode(using: access, api: api)
     } else if let inventory = target.movieInventory {
-      guard !delegated else { throw DiscError.scope }
       disc = try await open(inventory, episode: nil, access: access, connection: nil, fromQueue: false)
     } else {
       let history = api.accessPolicy.canViewHistory ? api : nil
@@ -523,7 +509,7 @@ struct MoviePilotDiscLocator {
         api.discAccount.map { reader in LibraryRecognitionHistory.digest([member, reader]) }
       }
       let locator = Self(target: target, access: access, owner: owner, history: history,
-        readerData: api.accountData, bookmarkScope: identity, delegated: delegated)
+        readerData: api.accountData, bookmarkScope: identity)
       disc = try await locator.prepare()
     }
     try await access.checkAuthorization()
@@ -533,13 +519,15 @@ struct MoviePilotDiscLocator {
   /// 只有用户发起的查找才允许在具体目标之外枚举媒体库。
   static func inventory(_ work: DiscWork, scope: PlaybackScope, search: Bool = true,
     additionalIDs: [String: String] = [:]) async throws -> DiscInventory {
-    guard let api = scope.apiService, api.canReadLocalDisc else { throw DiscError.unavailable }
-    let connection = try DiscLibraryConnection(scope: scope)
-    let target = VerifiedPlaybackTarget.local(work: work, episode: nil, connection: connection, scope: scope,
-      additionalIDs: additionalIDs)
-    let access = DiscAccess(api: api, owner: api, target: target, proxy: nil,
-      settings: api.verifiedDiscSettings, verify: {})
-    return try await inventory(work, target: target, access: access, api: api, search: search)
+    guard let owner = scope.apiService else { throw DiscError.unavailable }
+    return try await owner.readingDiscs(retry: search) { api in
+      let connection = try DiscLibraryConnection(scope: scope, searching: true)
+      let target = VerifiedPlaybackTarget.local(work: work, episode: nil, connection: connection, scope: scope,
+        additionalIDs: additionalIDs)
+      let access = DiscAccess(api: api, owner: owner, target: target, proxy: api === owner ? nil : owner.adminSessionProxy,
+        settings: api.verifiedDiscSettings, verify: {})
+      return try await inventory(work, target: target, access: access, api: api, search: search)
+    }
   }
 
   fileprivate static func inventory(_ work: DiscWork, target: VerifiedPlaybackTarget, access: DiscAccess,
@@ -603,8 +591,6 @@ struct MoviePilotDiscLocator {
       try scope.check()
       return (records, partial || !terms.isEmpty)
     }
-    // 代读查询只供当前播放使用，不把管理员的整理记录留在成员缓存里。
-    if api !== scope.apiService { return try await query() }
     return try await scope.discRecords.value(for: work.historyKey, forceRefresh: refresh, validate: { try scope.check() }) {
       try await query()
     }
@@ -628,7 +614,7 @@ struct MoviePilotDiscLocator {
     connection: DiscLibraryConnection?, fromQueue: Bool) async throws -> BluRayDisc {
     let target = access.target
     let scope = target.scope
-    guard let api = scope.apiService, api.canReadLocalDisc else { throw DiscError.unavailable }
+    guard let api = scope.apiService else { throw DiscError.unavailable }
     let work = inventory.work
     let options = inventory.candidates(for: episode?.episode)
     guard let first = options.first else { throw DiscError.missing }
@@ -688,13 +674,12 @@ struct MoviePilotDiscLocator {
     return disc
   }
 
-  private func roots(named alias: String? = nil) async throws -> (paths: [DiscPath], partial: Bool) {
+  private func roots() async throws -> (paths: [DiscPath], partial: Bool) {
     guard let history else { return ([], false) }
     var names: [String] = []
     for title in [target.item.name, target.item.discMetadata.originalTitle] {
       if let title = title?.nilIfBlank, !names.contains(title) { names.append(title) }
     }
-    if let alias { names = [alias] }
     let terms = names.map { $0 + "*" } + names.map { $0.contains("*") || $0.contains("?") ? "*\($0)*" : $0 }
     var queue = terms.map { ($0, 1) }
     let budget = TransferRecordQuery.Budget(10)
@@ -710,12 +695,12 @@ struct MoviePilotDiscLocator {
       for record in batch.list {
         if let id = record.id, !ids.insert(id).inserted { continue }
         guard let root = record.root, !paths.contains(root),
-          record.matches(ids: target.ids, title: item.name, year: year, allowTitle: alias == nil,
+          record.matches(ids: target.ids, title: item.name, year: year, allowTitle: true,
             additionalIDs: target.additionalIDs) else { continue }
         let edition = DiscEdition(root.editionLabel)
         guard !target.edition.conflicts(with: edition) else { continue }
         if paths.count >= 16 { partial = true; continue }
-        if access.allows(root) { paths.append(root) }
+        paths.append(root)
       }
       if let total = batch.total, (page - 1) * 100 + batch.list.count < total, batch.list.count < 100 { partial = true }
       if batch.list.count == 100, batch.total.map({ page * 100 < $0 }) ?? true { queue.append((term, page + 1)) }
@@ -727,12 +712,11 @@ struct MoviePilotDiscLocator {
     DiscMemory.editionKey(for: target.version.source, additionalIDs: target.additionalIDs)
   }
 
-  // 代读密钥只进入读盘方的账号分区。切换管理员后不能解开另一位管理员确认的路径。
+  // 密钥只进入读盘账号的分区。切换管理员后不能解开另一位管理员确认的路径。
   private func sealedMemory(for candidate: Candidate, key: DiscMemory.Key, fingerprint: Data) throws -> DiscMemory {
     guard let profile = bookmarkScope else { throw DiscError.memory }
     var record = DiscMemory(key: key, ids: target.ids, location: candidate.location, fingerprint: fingerprint)
     record.nfo = candidate.nfo
-    record.historyTitle = candidate.historyTitle
     let secret = try DiscMemory.bookmarkSecret(in: readerData)
     do { try record.seal(candidate.loader.root, secret: secret, profile: profile, edition: editionKey, mapped: mappedSource()) }
     catch { throw DiscError.memory }
@@ -758,15 +742,15 @@ struct MoviePilotDiscLocator {
   /// 直达路径、本人整理记录和旧书签可能没有 NFO 锚点，也必须排除当前目录的明确反证。
   private func movieLoader(_ root: DiscPath, anchor: DiscNFOAnchor?, selected: Bool = true) async throws -> MoviePilotDiscDirectoryLoader? {
     guard let loader = try await MoviePilotDiscDirectoryLoader.locate(root, access: access, selected: selected) else { return nil }
-    if anchor == nil || anchor == .history {
+    if anchor == nil {
       var libraries = Set<DiscPath>()
-      if delegated || root.possibleMovieParent != nil {
+      if root.possibleMovieParent != nil {
         do { libraries = try await access.mountLibraries() }
         catch {
           try target.scope.check()
           try target.connection.validateForReading()
-          // 本人已获准读取盘根。库列表暂时不可用时只核对盘内元数据。
-          guard !delegated, Self.temporaryCheckFailure(error) else { throw error }
+          // 盘根已获准读取。库列表暂时不可用时只核对盘内元数据。
+          guard Self.temporaryCheckFailure(error) else { throw error }
         }
       }
       guard try await access.inspectMount(root, target: target, libraries: libraries, loaded: loader) != .rejected
@@ -797,25 +781,19 @@ struct MoviePilotDiscLocator {
       guard !target.edition.conflicts(with: edition),
         let loader = try await movieLoader(root, anchor: nfo, selected: exact || remembered) else { return }
       candidates.append(Candidate(loader: loader, edition: edition, exact: exact, suggested: suggested,
-        remembered: remembered, nfo: nfo, historyTitle: remembered ? saved?.historyTitle : nil))
+        remembered: remembered, nfo: nfo))
     }
-    var previousSearch: (paths: [DiscPath], partial: Bool)?
     if let saved, let profile = bookmarkScope,
       let secret = readerData.decoded(Data.self, for: .bluRayBookmarkKey),
       let root = saved.root(secret: secret, profile: profile, edition: editionKey, mapped: mapped), !pinned || paths.contains(root) {
-      var eligible = access.allows(root)
-      if delegated, saved.nfo == .history || (saved.nfo == nil && root != mapped) {
-        // 无论原版本是普通文件还是蓝光，书签本身都不能授予权限。按原片名重新查证编号与版本。
-        let search = try await roots(named: saved.historyTitle)
-        if saved.historyTitle == nil { previousSearch = search }
-        eligible = search.paths.contains(root) && access.allows(root)
-      } else if possibleSavedMounts.contains(root) || saved.nfo == .mount || saved.nfo == .identifiedMount {
+      // 旧版本给普通用户记过「整理记录」锚点，和没有锚点一样按当前目录核对。
+      let anchor = saved.nfo == .history ? nil : saved.nfo
+      var eligible = true
+      if possibleSavedMounts.contains(root) || anchor == .mount || anchor == .identifiedMount {
         let evidence = try await access.inspectMount(root, target: target, libraries: access.mountLibraries())
         eligible = possibleSavedMounts.contains(root) && (evidence == .identified
-          || (saved.nfo != .identifiedMount && evidence == .unmarked))
-      } else if saved.nfo == .history {
-        eligible = false
-      } else if eligible, let anchor = saved.nfo {
+          || (anchor != .identifiedMount && evidence == .unmarked))
+      } else if let anchor {
         let finder = access.nfoFinder(for: target)
         let roots = try await access.nfoLibraries()
         eligible = try await finder.confirm(root, anchor: anchor, libraries: roots)
@@ -825,7 +803,7 @@ struct MoviePilotDiscLocator {
         }
       }
       if eligible {
-        do { try await add(root, exact: mapped == root, remembered: true, nfo: saved.nfo) }
+        do { try await add(root, exact: mapped == root, remembered: true, nfo: anchor) }
         catch {
           try target.scope.check()
           guard DiscError.sanitized(error) == .http(404) else { throw error }
@@ -836,7 +814,7 @@ struct MoviePilotDiscLocator {
     }
     if !target.explicit, !target.version.source.isBluRayFolder { return ([], false) }
     var scan = Discovery()
-    for root in paths where access.allows(root) {
+    for root in paths {
       do { try await add(root, exact: root == mapped) }
       catch { try target.scope.check(); try scan.skip(error) }
     }
@@ -870,17 +848,14 @@ struct MoviePilotDiscLocator {
         if !candidates.isEmpty { return (candidates, pinned || mappedScan.partial) }
         // 猜测的目录不存在时 MP 也可能回 403，不能挡住其他库的路径选项。
         scan.partial = scan.partial || mappedScan.partial
-        if delegated { scan.denied = scan.denied || mappedScan.denied }
       } catch { try target.scope.check(); try scan.skip(error) }
     }
-    let found: (paths: [DiscPath], partial: Bool)
-    if let previousSearch { found = previousSearch }
-    else { found = try await roots() }
+    let found = try await roots()
     // 其他挂载点没查完不影响已找到的明确整理记录，但不能用空结果清除版本记忆。
     let incompleteMounts = scan.partial
     scan.partial = pinned || found.partial
     for root in found.paths {
-      do { try await add(root, exact: false, nfo: delegated ? .history : nil) }
+      do { try await add(root, exact: false) }
       catch {
         try target.scope.check()
         try scan.skip(error)
@@ -927,13 +902,12 @@ struct MoviePilotDiscLocator {
       throw try DiscLookupMiss.classify(error)
     }
     if candidates.isEmpty, target.offersOriginal || !target.explicit {
-      let complete = !partial && !delegated && history != nil && target.item.name?.nilIfBlank != nil
+      let complete = !partial && history != nil && target.item.name?.nilIfBlank != nil
       throw DiscLookupMiss(reason: partial ? .incompleteSearch : .missing, confirmedAbsent: complete)
     }
     if candidates.isEmpty {
       // 只有存在可操作的补查范围才打断自动播放。被拒绝、无库、无可用身份仍走原通道。
       guard target.version.source.isBluRayFolder || target.explicit && !target.ids.isEmpty,
-        !delegated || history != nil && target.edition.label != nil,
         !((try? await access.mountLibraries()) ?? []).isEmpty else {
         try target.scope.check()
         throw DiscLookupMiss(reason: partial ? .incompleteSearch : .missing)
@@ -947,7 +921,7 @@ struct MoviePilotDiscLocator {
       switch $0.nfo {
       case .mount, .identifiedMount: return true
       case .tagged: return target.edition.identifies($0.edition)
-      case nil, .history: return $0.exact || target.edition.identifies($0.edition)
+      case nil: return $0.exact || target.edition.identifies($0.edition)
       default: return false
       }
     }
@@ -982,7 +956,7 @@ struct MoviePilotDiscLocator {
     if let preloaded {
       snapshot = preloaded
     } else if target.explicit || !confirmed {
-      try await access.confirmLibrary(selected.loader.root)
+      try await access.checkAuthorization()
       try await access.confirmNFO(selected.nfo, root: selected.loader.root, target: target)
       guard let fresh = try await movieLoader(selected.loader.root, anchor: selected.nfo)
       else { throw DiscError.changed }
@@ -991,7 +965,7 @@ struct MoviePilotDiscLocator {
     // 记住的是选盘意图，不能因此把单流的进度升级成整盘进度。
     let numberedCopy = selected.edition.number != nil && !selected.exact && !target.edition.identifies(selected.edition)
     let independent = target.version.isSeparateDisc || numberedCopy
-      || (selected.nfo != nil && selected.nfo != .history) || (!selected.exact && (!confirmed || selected.remembered || selected.edition.cut != target.edition.cut))
+      || selected.nfo != nil || (!selected.exact && (!confirmed || selected.remembered || selected.edition.cut != target.edition.cut))
     let disc = try await BluRayDisc.prepare(snapshot, independent: independent, access: access) {
       [target, access, root = selected.loader.root, nfo = selected.nfo] in
       try await access.revalidate(checkingMovieRoots: !target.movieRoots.isEmpty)
@@ -1031,7 +1005,7 @@ struct MoviePilotDiscLocator {
 
   private func enteredCandidate(at path: DiscPath, suggested: Bool) async throws -> Candidate? {
     let edition = DiscEdition(path.editionLabel)
-    guard (suggested || !delegated), !target.edition.conflicts(with: edition),
+    guard !target.edition.conflicts(with: edition),
       let loader = try await MoviePilotDiscDirectoryLoader.locate(path, access: access) else { return nil }
     let libraries = try await access.nfoLibraries()
     guard try await access.nfoFinder(for: target).confirm(path, anchor: .entered, libraries: libraries) else { return nil }
@@ -1041,22 +1015,10 @@ struct MoviePilotDiscLocator {
   private func supplement(_ text: String, excluding candidates: [Candidate]) async throws -> [Candidate] {
     try await access.revalidate(checkingMovieRoots: true)
     let known = Set(candidates.map { $0.loader.root })
-    if !delegated {
-      guard let path = DiscPath.root(text, directory: true),
-        try await access.mountLibraries().contains(where: { path.inside($0) }) else { throw DiscError.mapping }
-      guard !known.contains(path), let match = try await enteredCandidate(at: path, suggested: false) else { return [] }
-      return [match]
-    }
-    // 代读时只接受片名。影片编号、盘号和读取范围必须由服务端数据提供。
-    guard !text.contains("/"), !text.contains("\\"), !text.contains("*"), !text.contains("?"),
-      text.count <= 200 else { throw DiscError.mapping }
-    let found = try await roots(named: text)
-    var matches = [Candidate]()
-    for path in found.paths where !known.contains(path) {
-      guard let loader = try await movieLoader(path, anchor: .history, selected: false) else { continue }
-      matches.append(Candidate(loader: loader, edition: DiscEdition(path.editionLabel), exact: false, nfo: .history, historyTitle: text))
-    }
-    return matches
+    guard let path = DiscPath.root(text, directory: true),
+      try await access.mountLibraries().contains(where: { path.inside($0) }) else { throw DiscError.mapping }
+    guard !known.contains(path), let match = try await enteredCandidate(at: path, suggested: false) else { return [] }
+    return [match]
   }
 
   private func prompt(_ candidates: [Candidate], partial: Bool) async throws -> (Candidate, Bool) {
@@ -1074,7 +1036,7 @@ struct MoviePilotDiscLocator {
           canRemember: target.memoryKey != nil && bookmarkScope != nil && !target.ids.isEmpty)
       }
       let decision = try await target.scope.discPicker.choose(options, partial: incomplete, host: target.pickerHost,
-        input: delegated ? (history == nil ? nil : .movieName) : .localFolder,
+        acceptsFolder: true,
         canUseOriginal: target.offersOriginal || (!target.explicit && target.version.source.isBluRayFolder), feedback: feedback)
       feedback = nil
       if decision.original {

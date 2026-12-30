@@ -2,7 +2,8 @@ import Combine
 import Foundation
 import Observation
 
-/// 代当前普通账号执行受限的管理员操作。每次会话至多选定一位同服管理员，登录和客户端只在此文件内使用。
+/// 代当前普通账号执行受限的管理员操作。每次会话至多选定一位同服管理员，登录只在此文件内使用，
+/// 客户端只在读盘、NFO 和整理记录的闭包里使用，不交给界面。
 @MainActor
 final class AdminSessionProxy {
   nonisolated deinit {}
@@ -298,13 +299,19 @@ final class AdminSessionProxy {
     return LibraryRecognitionHistory.digest([account.key])
   }
 
-  /// 代理仅接受由本人媒体连接核实的电影或单集。调用方无法指定路径、文件名或管理员凭据。
+  /// 点播和用户主动查找需要这次核实的结果。已有核实时加入它，失败后再次操作才主动重连。
+  fileprivate func prepareForDisc() async throws {
+    if !isReady { try await begin(.foreground)?.value() }
+  }
+
+  fileprivate var discFailure: DiscError { availability.reason.map(DiscError.adminLogin) ?? .unavailable }
+
+  /// 播放只接受由本人媒体连接核实的电影或单集，调用方拿不到管理员凭据。读盘规则和管理员自己播放时一样。
   func prepareBluRayPlayback(for target: VerifiedPlaybackTarget) async throws -> BluRayDisc {
     guard let member = currentMember, member === target.scope.apiService else { throw DiscError.scope }
-    // 点播需要这次核实的结果。已有核实时加入它，失败后再次点播才主动重连。
-    if !isReady { try await begin(.foreground)?.value() }
+    try await prepareForDisc()
     try target.scope.check()
-    guard isReady, let login else { throw DiscLookupMiss(reason: .unavailable) }
+    guard isReady, let login else { throw DiscLookupMiss(reason: discFailure) }
     func locate() async throws -> BluRayDisc {
       // 新请求必须已就绪。准备期间及交付时由同一份 DiscAccess 等待续登并复核双方身份。
       try await SessionOperation.$verifiedMutation.withValue(nil) {
@@ -459,6 +466,27 @@ private final class BackgroundAdminLogin: AuthenticationOwner {
     state.backendVersion = basic.map { BackendVersion($0.BACKEND_VERSION) } ?? state.backendVersion.afterRefreshFailure
     service.installBaseSettings(basic, state: state, failure: failure)
     changed(self)
+  }
+}
+
+extension APIService {
+  /// 找盘、整理记录和 NFO 都由这里选读取账号：本机有可用的同服管理员登录就用管理员，没有才用本人权限。
+  /// 管理员自己登录时没有代理，直接用本人。
+  /// `retry` 用于用户主动查找：管理员登录暂时不可用时先重新核实一次。
+  func readingDiscs<T>(retry: Bool = false, _ body: (APIService) async throws -> T) async throws -> T {
+    if let proxy = adminSessionProxy {
+      if retry { try await proxy.prepareForDisc() } else { await proxy.prepare() }
+      if proxy.isReady { return try await proxy.use(body) }
+    }
+    guard canReadLocalDisc else { throw adminSessionProxy?.discFailure ?? .unavailable }
+    return try await body(self)
+  }
+
+  /// MP 给每个有权限的账号返回同样的整理记录。本人能看就用本人，不能看时由本机的同服管理员登录代查。
+  func readingTransferHistory<T>(_ body: (APIService) async throws -> T) async throws -> T {
+    if accessPolicy.canViewHistory { return try await body(self) }
+    guard let adminSessionProxy else { throw CancellationError() }
+    return try await adminSessionProxy.use(body)
   }
 }
 

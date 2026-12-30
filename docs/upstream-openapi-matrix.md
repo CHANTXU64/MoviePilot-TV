@@ -8,8 +8,8 @@ TV 从支持应用内直连播放的 v3.2.6 起使用以下只读接口。目录
 
 | 请求 | 用途 |
 | --- | --- |
-| `POST /storage/list` | 本人查询本地文件及目录 |
-| `POST /storage/agent/list` | 代读时由服务器核实目录和文件 |
+| `POST /storage/list` | 查询本地文件及目录，普通账号可由本机的同服管理员登录代查 |
+| `POST /storage/agent/list` | 核对单集 NFO 时由服务器核实目录和文件，Lite 没有此接口，不做这项核对 |
 | `POST /storage/download` | 下载元数据并分段读取视频，验证 HTTP 206 和 Content-Range |
 
 v3.3.5 起 TV 允许有文件管理权限的普通账号直接读盘。此前只使用管理员读盘权限。OpenAPI 只能检查请求与响应结构，不能验证目录授权、Range 和断线恢复。

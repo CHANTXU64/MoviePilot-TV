@@ -216,16 +216,21 @@ final class DiscLibraryConnection: MediaServerConnection {
     }
   }
 
-  init(scope: PlaybackScope, inventory: DiscInventory? = nil) throws {
+  /// 查找可以借用管理员登录。直接播放没有媒体服务器条目的盘，仍要本人有读盘权限。
+  private let searching: Bool
+
+  init(scope: PlaybackScope, inventory: DiscInventory? = nil, searching: Bool = false) throws {
     self.inventory = inventory
-    guard let api = scope.apiService, api.canReadLocalDisc, let url = URL(string: api.baseURL) else { throw DiscError.unavailable }
+    self.searching = searching
+    guard let api = scope.apiService, searching ? api.canReadDiscs : api.canReadLocalDisc, let url = URL(string: api.baseURL) else { throw DiscError.unavailable }
     self.scope = scope
     reportingIdentity = PlaybackReportingIdentity(server: url, userID: api.discAccount ?? "", namespace: "mp.local.bdmv")
   }
 
   func validateForReading() throws {
     try scope.check()
-    guard let api = scope.apiService, api.discAuthorization == .valid, (api.discAccount ?? "") == reportingIdentity.userID
+    guard let api = scope.apiService, (api.discAccount ?? "") == reportingIdentity.userID,
+      api.discAuthorization == .valid || (searching && api.adminSessionProxy?.discAuthorization == .valid)
     else { throw DiscError.scope }
   }
 

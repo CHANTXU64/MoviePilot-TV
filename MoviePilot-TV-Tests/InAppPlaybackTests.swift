@@ -36445,7 +36445,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(prompt.options.count, 1)
     XCTAssertTrue(prompt.options.first?.label.contains("目录同名") == true)
     XCTAssertFalse(prompt.canUseOriginal)
-    XCTAssertEqual(prompt.input, .localFolder)
+    XCTAssertTrue(prompt.acceptsFolder)
     app.discPicker.finish(prompt.id)
     await app.switchTaskForTesting?.value
     XCTAssertNil(app.session)
@@ -36570,7 +36570,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(request.options[0].label.contains("家庭库"))
     XCTAssertTrue(request.options[1].label.contains("收藏库"))
     XCTAssertFalse(request.options.contains { $0.label.contains("/movies") })
-    XCTAssertEqual(request.input, .localFolder)
+    XCTAssertTrue(request.acceptsFolder)
     XCTAssertFalse(request.canUseOriginal)
     app.discPicker.submit("/first/movies/../forbidden", for: request.id)
     app.discPicker.finish(request.id)

@@ -523,7 +523,7 @@ final class PlaybackServerPool {
   }
 
   func memoryUser(on connection: any MediaServerConnection) -> String? {
-    guard connection.delegatedAuthorization == nil, connection.usesUserData else { return nil }
+    guard connection.usesUserData else { return nil }
     return connection.userID.nilIfBlank
   }
 

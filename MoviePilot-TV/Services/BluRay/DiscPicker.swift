@@ -18,13 +18,13 @@ final class DiscPicker: ObservableObject {
     let label: String
     let canRemember: Bool
   }
-  enum Input { case movieName, localFolder }
   struct Request: Identifiable {
     let id: UUID
     let options: [Option]
     let partial: Bool
     let host: DiscPicker.Host
-    let input: Input?
+    /// 可以输入一个原盘目录来核对。
+    let acceptsFolder: Bool
     let canUseOriginal: Bool
     let feedback: String?
     let episodeNumber: Int?
@@ -48,18 +48,18 @@ final class DiscPicker: ObservableObject {
   private var decision: Decision?
 
   func choose(_ options: [Option], partial: Bool, host: DiscPicker.Host,
-    input: Input? = nil, canUseOriginal: Bool = false, feedback: String? = nil, episodeNumber: Int? = nil,
+    acceptsFolder: Bool = false, canUseOriginal: Bool = false, feedback: String? = nil, episodeNumber: Int? = nil,
     playlist: Bool = false) async throws -> Decision {
     try Task.checkCancellation()
     guard DiscInteraction.current != .silent else { throw DiscError.incompleteSearch }
-    guard request == nil, !options.isEmpty || input != nil else { throw DiscError.missing }
+    guard request == nil, !options.isEmpty || acceptsFolder else { throw DiscError.missing }
     let id = UUID()
     return try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { reply in
         self.reply = reply
         decision = nil
         request = Request(id: id, options: options, partial: partial, host: host,
-          input: input,
+          acceptsFolder: acceptsFolder,
           canUseOriginal: canUseOriginal && DiscInteraction.current != .afterFailure, feedback: feedback, episodeNumber: episodeNumber, playlist: playlist)
       }
     } onCancel: {
@@ -78,7 +78,7 @@ final class DiscPicker: ObservableObject {
   }
 
   func submit(_ raw: String, for id: UUID) {
-    guard request?.id == id, request?.input != nil, let text = raw.nilIfBlank else { return }
+    guard request?.id == id, request?.acceptsFolder == true, let text = raw.nilIfBlank else { return }
     decision = Decision(id: nil, remember: false, text: text)
   }
 
@@ -175,11 +175,10 @@ struct DiscPickerHost: ViewModifier {
               close()
             }
           }
-          if let input = request.input {
-            SheetTextField(title: input == .movieName ? "片名" : "目录",
-              placeholder: input == .movieName ? "整理时的电影名称" : "MoviePilot 媒体库中的原盘目录", text: $inputText)
+          if request.acceptsFolder {
+            SheetTextField(title: "目录", placeholder: "MoviePilot 媒体库中的原盘目录", text: $inputText)
               .textInputAutocapitalization(.never).autocorrectionDisabled()
-            Button(input == .movieName ? "用这个片名重新查找" : "核对这个目录") {
+            Button("核对这个目录") {
               picker.submit(inputText, for: request.id)
               close()
             }

@@ -503,7 +503,7 @@ final class EpisodeResolver {
       instances[server.destination] = self.serverPool.presentedInstance(for: server)
     }
     var candidates: [Int: [EpisodeFileCandidate]] = [:]
-    let canCheckNFO = scope.apiService?.canReadLocalDisc == true
+    let canCheckNFO = scope.apiService?.canReadDiscs == true
     for (offset, episode) in episodes.enumerated() {
       guard let id = episode.tmdbEpisodeID, pending.isEmpty || availability[offset].isPlayable else { continue }
       var options: [EpisodeFileCandidate] = []
@@ -1836,7 +1836,7 @@ final class EpisodeResolver {
       tmdbID: context.tmdbID, seasons: Set(index.unplacedFiles.compactMap(\.seasonNumber))).loaded
   }
 
-  /// 只用本人历史给候选排序。查询随会话结束，当前轮不等结果，后续轮次可复用。
+  /// 只用整理记录给候选排序。查询随会话结束，当前轮不等结果，后续轮次可复用。
   private func startGroupHints(
     _ context: EpisodePlaybackContext, key: String, round: RefreshRound?
   ) {
@@ -1847,7 +1847,7 @@ final class EpisodeResolver {
     let names = context.transferNames
     let queries = names.map { $0 + "*" } + names.map(Self.containingQuery(for:))
     let valid = { @MainActor [weak self] in
-      self?.scope.apiService?.accessPolicy.canViewHistory == true && self?.transferKey(context) == key
+      self?.scope.apiService?.canReadTransferHistory == true && self?.transferKey(context) == key
     }
     let prior = transferRecords.cachedValue(for: key)
     let shared = (!forced || prior?.budget === round?.budget) ? prior?.verified : nil
@@ -1865,9 +1865,10 @@ final class EpisodeResolver {
           budget: round?.hintBudget ?? .init(Self.transferRecordPageLimit)
         ) { query, page in
           try await scope.withAPI { service in
-            guard valid(), service.accessPolicy.canViewHistory else { throw CancellationError() }
-            return try await service.fetchEpisodeMatchTransferRecords(
-              title: query, page: page, count: Self.transferRecordPageSize)
+            guard valid() else { throw CancellationError() }
+            return try await service.readingTransferHistory {
+              try await $0.fetchEpisodeMatchTransferRecords(title: query, page: page, count: Self.transferRecordPageSize)
+            }
           }
         }
         let rows = reusable.flatMap { shared?.queries[$0]?.records ?? [] } + batch.records
@@ -1907,7 +1908,7 @@ final class EpisodeResolver {
     // 直连已按路径查过整理记录，不再发起中转专用的无路径线索查询。
     let needsHints = native.unplacedFiles.contains { $0.path?.nilIfBlank == nil }
     func canUseHistory() -> Bool {
-      needsHints && manual == nil && scope.apiService?.accessPolicy.canViewHistory == true && key == transferKey(context)
+      needsHints && manual == nil && scope.apiService?.canReadTransferHistory == true && key == transferKey(context)
     }
     if canUseHistory(), reads.claimHistory(for: key) {
       startGroupHints(context, key: key, round: round)
@@ -1974,7 +1975,7 @@ final class EpisodeResolver {
   ) -> EpisodeMatchingSources {
     let key = transferKey(context)
     let profile = Self.profileKey(connection)
-    let canRead = scope.apiService.map { $0.accessPolicy.canViewHistory || $0.adminSessionProxy?.isReady == true } ?? false
+    let canRead = scope.apiService?.canReadTransferHistory == true
     // 共享 MP 查询结果，但其他服务器单独发起的查询不能改变本服已编号文件的覆盖范围。
     let cached: SeriesTransferRecords? = canRead ? transferRecords.cachedValue(for: key).flatMap { result in
       guard !result.fromDisk, result.snapshot.valid(at: now()),
@@ -2027,7 +2028,7 @@ final class EpisodeResolver {
       transferRecords: { [weak self] _ in
         guard let self else { throw CancellationError() }
         guard let api = self.scope.apiService,
-          api.accessPolicy.canViewHistory || api.adminSessionProxy?.isReady == true else { return EpisodeTransferEvidence() }
+          api.canReadTransferHistory else { return EpisodeTransferEvidence() }
         return try await self.seriesTransferRecords(context, files: targets, round: refresh)
       },
       evidence: { [weak self] episodes, local in
